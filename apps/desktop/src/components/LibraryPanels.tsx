@@ -98,7 +98,7 @@ export function ModelsPanel({ models, onClose, onRefresh }: PanelProps & { model
   );
 }
 
-/** 插件面板：从本机文件夹 / zip 安装专家技能包，支持覆盖安装与卸载 */
+/** 插件面板：从引擎侧文件夹 / zip 安装专家技能包，支持覆盖安装与卸载 */
 export function PluginsPanel({
   plugins,
   onClose,
@@ -134,7 +134,7 @@ export function PluginsPanel({
         <input
           className="dropdown-input"
           style={{ flex: 1 }}
-          placeholder="技能包路径：本机文件夹或 .zip（内含专家 *.md，可选 plugin.json）"
+          placeholder="技能包路径：引擎侧文件夹或 .zip（内含专家 *.md，可选 plugin.json）"
           value={source}
           onChange={(e) => setSource(e.target.value)}
           onKeyDown={(e) => {

@@ -6,7 +6,7 @@
 export async function POST() {
   return Response.json(
     {
-      error: "此接口已下线：对话推理统一经桌面端 Daemon 模型池路由，请使用 WebSocket RPC chat.send（见 apps/web/src/lib/use-daemon-chat.ts）"
+      error: "此接口已下线：对话推理统一经云端引擎模型池路由，请使用 WebSocket RPC chat.send（见 apps/web/src/lib/use-daemon-chat.ts）"
     },
     { status: 410 }
   );

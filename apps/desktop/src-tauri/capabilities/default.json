@@ -12,15 +12,6 @@
     {
       "identifier": "http:default",
       "allow": [{ "url": "https://**" }]
-    },
-    {
-      "identifier": "shell:allow-spawn",
-      "allow": [
-        {
-          "name": "binaries/agent-daemon",
-          "sidecar": true
-        }
-      ]
     }
   ]
 }

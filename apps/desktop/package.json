@@ -1,22 +1,20 @@
 {
   "name": "@myagent/desktop",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "private": true,
   "type": "module",
   "scripts": {
     "dev": "vite --port 1420",
     "build": "tsc && vite build",
     "typecheck": "tsc --noEmit",
-    "build:sidecar": "node scripts/build-sidecar.mjs",
     "tauri:dev": "tauri dev",
-    "tauri:build": "pnpm build:sidecar && tauri build"
+    "tauri:build": "tauri build"
   },
   "dependencies": {
     "@myagent/protocol-sdk": "workspace:*",
     "@tauri-apps/api": "^2.2.0",
     "@tauri-apps/plugin-http": "^2.5.0",
     "@tauri-apps/plugin-process": "^2.4.0",
-    "@tauri-apps/plugin-shell": "^2.2.0",
     "@tauri-apps/plugin-updater": "^2.14.1",
     "lucide-react": "^0.474.0",
     "react": "^19.0.0",

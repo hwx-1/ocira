@@ -1,39 +1,32 @@
 import React, { useState } from "react";
-import { Eye, EyeOff, KeyRound, Loader2, Lock, ShieldCheck } from "lucide-react";
+import { Eye, EyeOff, KeyRound, Loader2, Lock } from "lucide-react";
 
 interface LoginPageProps {
-  mode: "setup" | "login";
   busy: boolean;
   error: string | null;
-  onSubmit: (password: string) => void;
+  onSubmit: (email: string, password: string) => void;
 }
 
-export function LoginPage({ mode, busy, error, onSubmit }: LoginPageProps) {
+export function LoginPage({ busy, error, onSubmit }: LoginPageProps) {
+  const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
-  const [confirm, setConfirm] = useState("");
   const [showPassword, setShowPassword] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
 
-  const isSetup = mode === "setup";
   const displayError = localError ?? error;
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     setLocalError(null);
-    if (isSetup) {
-      if (password.length < 8) {
-        setLocalError("访问密码至少 8 位");
-        return;
-      }
-      if (password !== confirm) {
-        setLocalError("两次输入的密码不一致");
-        return;
-      }
-    } else if (!password) {
-      setLocalError("请输入访问密码");
+    if (!email.trim()) {
+      setLocalError("请输入云账户邮箱");
       return;
     }
-    onSubmit(password);
+    if (!password) {
+      setLocalError("请输入密码");
+      return;
+    }
+    onSubmit(email, password);
   };
 
   return (
@@ -46,24 +39,43 @@ export function LoginPage({ mode, busy, error, onSubmit }: LoginPageProps) {
         </svg>
         <div style={{ textAlign: "center" }}>
           <div style={{ fontSize: 17, fontWeight: 600, lineHeight: 1.3 }}>MyAgent 桌面端</div>
-          <div style={{ fontSize: 12, color: "var(--text-tertiary)", marginTop: 2 }}>本机 Agent 执行引擎 · 跨端远程审批</div>
+          <div style={{ fontSize: 12, color: "var(--text-tertiary)", marginTop: 2 }}>云端 Agent 执行引擎 · 跨端远程审批</div>
         </div>
       </div>
 
       <form className="auth-card" onSubmit={handleSubmit}>
         <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 6 }}>
-          {isSetup ? <ShieldCheck size={16} color="#1a7f37" /> : <Lock size={16} color="#5d5d5d" />}
-          <span style={{ fontSize: 14, fontWeight: 600 }}>{isSetup ? "首次使用 · 设置访问密码" : "欢迎回来 · 登录"}</span>
+          <Lock size={16} color="#5d5d5d" />
+          <span style={{ fontSize: 14, fontWeight: 600 }}>登录云端账号</span>
         </div>
         <p style={{ margin: "0 0 14px", fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.6 }}>
-          {isSetup
-            ? "为本机 Agent 引擎设置访问密码。设置后，所有设备（Web / 手机 / CLI）连接本机都必须登录。"
-            : "输入访问密码解锁本机 Agent 引擎，登录后 30 天内免密进入。"}
+          使用云端账号登录（与 Web 工作台同一账号）。登录后自动连接云端引擎，30 天内免密进入。
         </p>
 
         <div style={{ marginBottom: 12 }}>
+          <label className="auth-label" htmlFor="myagent-email">
+            云账户邮箱
+          </label>
+          <input
+            id="myagent-email"
+            type="email"
+            className="auth-input"
+            style={{ paddingRight: 12 }}
+            value={email}
+            autoFocus
+            autoComplete="username"
+            placeholder="you@example.com"
+            onChange={(e) => {
+              setEmail(e.target.value);
+              setLocalError(null);
+            }}
+            disabled={busy}
+          />
+        </div>
+
+        <div style={{ marginBottom: 12 }}>
           <label className="auth-label" htmlFor="myagent-password">
-            {isSetup ? "访问密码（至少 8 位）" : "访问密码"}
+            密码
           </label>
           <div style={{ position: "relative" }}>
             <input
@@ -71,9 +83,8 @@ export function LoginPage({ mode, busy, error, onSubmit }: LoginPageProps) {
               type={showPassword ? "text" : "password"}
               className="auth-input"
               value={password}
-              autoFocus
-              autoComplete={isSetup ? "new-password" : "current-password"}
-              placeholder={isSetup ? "设置一个仅本机使用的密码" : "请输入访问密码"}
+              autoComplete="current-password"
+              placeholder="请输入密码"
               onChange={(e) => {
                 setPassword(e.target.value);
                 setLocalError(null);
@@ -103,39 +114,17 @@ export function LoginPage({ mode, busy, error, onSubmit }: LoginPageProps) {
           </div>
         </div>
 
-        {isSetup && (
-          <div style={{ marginBottom: 12 }}>
-            <label className="auth-label" htmlFor="myagent-confirm">
-              确认密码
-            </label>
-            <input
-              id="myagent-confirm"
-              type={showPassword ? "text" : "password"}
-              className="auth-input"
-              style={{ paddingRight: 12 }}
-              value={confirm}
-              autoComplete="new-password"
-              placeholder="再次输入密码"
-              onChange={(e) => {
-                setConfirm(e.target.value);
-                setLocalError(null);
-              }}
-              disabled={busy}
-            />
-          </div>
-        )}
-
         {displayError && <div className="auth-error">{displayError}</div>}
 
         <button type="submit" className="auth-submit" disabled={busy}>
           {busy ? <Loader2 size={15} className="spin" /> : <KeyRound size={15} />}
-          <span>{busy ? "处理中..." : isSetup ? "设置密码并进入" : "登录"}</span>
+          <span>{busy ? "登录中..." : "登录"}</span>
         </button>
       </form>
 
       <div style={{ marginTop: 16, display: "flex", alignItems: "center", gap: 6, fontSize: 11, color: "var(--text-tertiary)" }}>
         <span className="status-dot" style={{ background: "#1a7f37" }} />
-        <span>本机引擎已连接 · 密码 scrypt 加盐存储，永不离开本机</span>
+        <span>没有账号？前往 Web 工作台（app.hwxzi.top）注册后再登录</span>
       </div>
     </div>
   );

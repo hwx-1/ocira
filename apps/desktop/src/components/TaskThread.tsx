@@ -260,7 +260,7 @@ function WorktreeRow({
           <GitBranch size={14} color="#5d5d5d" />
           <span>
             已创建隔离工作树 <code style={{ fontFamily: "var(--font-mono)", fontSize: 11.5 }}>{item.branch}</code>
-            ，变更不会影响本地工作区
+            ，变更不会影响主工作区
           </span>
         </div>
       );
@@ -283,7 +283,7 @@ function WorktreeRow({
       return (
         <div className="finished-row">
           <GitMerge size={14} color="#1a7f37" />
-          <span>已把 {item.changedFiles} 个文件的变更应用到本地工作区（暂存未提交）</span>
+          <span>已把 {item.changedFiles} 个文件的变更应用到主工作区（暂存未提交）</span>
         </div>
       );
     case "discarded":

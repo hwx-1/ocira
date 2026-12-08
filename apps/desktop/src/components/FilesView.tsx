@@ -12,7 +12,7 @@ interface OpenFile extends FsReadResult {
   draft: string;
 }
 
-/** 本地文件视图：选目录 → 浏览树 → 真实读取 / 编辑改写 / 新建 / 重命名 / 删除（全部经 daemon 落盘） */
+/** 云端文件视图：选目录 → 浏览树 → 真实读取 / 编辑改写 / 新建 / 重命名 / 删除（全部经 daemon 落盘） */
 export function FilesView({ projects, disabled }: FilesViewProps) {
   const [extraRoots, setExtraRoots] = useState<string[]>([]);
   const [rootInput, setRootInput] = useState("");
@@ -226,7 +226,7 @@ export function FilesView({ projects, disabled }: FilesViewProps) {
         <div className="files-root-add">
           <input
             className="dropdown-input"
-            placeholder="输入本机绝对路径添加目录…"
+            placeholder="输入云端绝对路径添加目录…"
             value={rootInput}
             onChange={(e) => setRootInput(e.target.value)}
             onKeyDown={(e) => e.key === "Enter" && void addRoot()}
@@ -261,7 +261,7 @@ export function FilesView({ projects, disabled }: FilesViewProps) {
           </div>
         )}
         <div className="files-tree-scroll">
-          {activeRoot ? renderDir(activeRoot, 0) : <div className="sidebar-empty">选择或添加一个本机目录开始浏览</div>}
+          {activeRoot ? renderDir(activeRoot, 0) : <div className="sidebar-empty">选择或添加一个云端目录开始浏览</div>}
         </div>
       </div>
 
@@ -332,7 +332,7 @@ export function FilesView({ projects, disabled }: FilesViewProps) {
         ) : (
           <div className="chat-empty">
             <FolderOpen size={26} color="#b8b8b8" />
-            <h3>本地文件</h3>
+            <h3>云端文件</h3>
             <p>左侧选择目录与文件：真实读取磁盘内容，编辑后保存即写回（原子替换），支持新建 / 重命名 / 删除。⌘S 快捷保存。</p>
           </div>
         )}

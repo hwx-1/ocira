@@ -5,7 +5,6 @@ import {
   Bot,
   Cpu,
   FolderGit2,
-  KeyRound,
   Loader2,
   LogOut,
   Play,
@@ -19,7 +18,6 @@ import {
 import type { DagExecutionPlan, ExpertConfig } from "@myagent/protocol-sdk";
 import { DagVisualizer, type VisualDagNode } from "@/components/DagVisualizer";
 import { DiffViewer } from "@/components/DiffViewer";
-import { rpcErrorMessage } from "@/lib/workspace-tabs";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -46,15 +44,9 @@ export interface ActiveTaskItem {
 }
 
 interface DaemonConsoleProps {
-  wsUrl: string;
-  onWsUrlChange: (value: string) => void;
   daemonConnected: boolean;
   onReconnect: () => void;
-  /** 云端中继模式：登录走「账号与设备」页，隐藏本机密码表单 */
-  cloudMode?: boolean;
   authRequired: boolean;
-  authInitialized: boolean;
-  onLogin: (password: string) => Promise<void>;
   onLogout: () => Promise<void>;
   experts: ExpertConfig[];
   onNewExpert: () => void;
@@ -81,14 +73,9 @@ interface DaemonConsoleProps {
 }
 
 export function DaemonConsole({
-  wsUrl,
-  onWsUrlChange,
   daemonConnected,
   onReconnect,
-  cloudMode = false,
   authRequired,
-  authInitialized,
-  onLogin,
   onLogout,
   experts,
   onNewExpert,
@@ -117,24 +104,7 @@ export function DaemonConsole({
   const logRef = useRef<HTMLPreElement>(null);
   const logPinnedRef = useRef(true);
 
-  // 登录表单本地状态
-  const [password, setPassword] = useState("");
   const [authBusy, setAuthBusy] = useState(false);
-  const [authError, setAuthError] = useState<string | null>(null);
-
-  const handleLogin = async () => {
-    if (!password || authBusy) return;
-    setAuthBusy(true);
-    setAuthError(null);
-    try {
-      await onLogin(password);
-      setPassword("");
-    } catch (err) {
-      setAuthError(rpcErrorMessage(err, "登录失败，请重试"));
-    } finally {
-      setAuthBusy(false);
-    }
-  };
 
   const handleLogout = async () => {
     if (authBusy) return;
@@ -166,16 +136,10 @@ export function DaemonConsole({
           <CardHeader className="pb-2">
             <CardTitle className="flex items-center gap-2 text-sm">
               <Cpu className="h-4 w-4" />
-              Daemon 连接状态
+              云端引擎连接状态
             </CardTitle>
           </CardHeader>
           <CardContent className="space-y-2">
-            <Input
-              value={wsUrl}
-              onChange={(e) => onWsUrlChange(e.target.value)}
-              aria-label="Daemon WebSocket 地址"
-              className="text-xs"
-            />
             <Button size="sm" variant="secondary" onClick={onReconnect} className="w-full gap-1.5">
               <RefreshCw className="h-3.5 w-3.5" />
               重新连接
@@ -185,60 +149,21 @@ export function DaemonConsole({
               className="w-full justify-center"
             >
               {!daemonConnected
-                ? cloudMode
-                  ? "云端中继未连接"
-                  : "未检测到本地 Daemon"
+                ? "云端中继未连接"
                 : authRequired
                   ? "已连接 · 需要登录"
-                  : authInitialized
-                    ? cloudMode
-                      ? "云端账号已登录 · 中继长连接"
-                      : "已登录 · JSON-RPC 长连接"
-                    : "开放接入（未设置访问密码）"}
+                  : "云端账号已登录 · 中继长连接"}
             </Badge>
 
-            {authRequired && cloudMode && (
+            {authRequired && (
               <div className="space-y-2 rounded-lg border border-border bg-surface p-2.5">
                 <p className="text-caption text-muted-foreground leading-relaxed">
-                  云端模式使用云端账号登录（邮箱密码 / GitHub / Google）。请前往「账号与设备」页完成登录，并确保已添加桌面设备。
+                  使用云端账号登录（邮箱密码 / GitHub / Google）。请前往「账号与设备」页完成登录，并确认云端引擎已接入。
                 </p>
               </div>
             )}
 
-            {daemonConnected && authRequired && !cloudMode && (
-              <div className="space-y-2 rounded-lg border border-border bg-surface p-2.5">
-                <p className="text-caption text-muted-foreground leading-relaxed">
-                  本机引擎已启用访问密码（在桌面端设置）。输入密码登录后即可远程派发任务与审批。
-                </p>
-                <Input
-                  type="password"
-                  value={password}
-                  onChange={(e) => {
-                    setPassword(e.target.value);
-                    setAuthError(null);
-                  }}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter") void handleLogin();
-                  }}
-                  placeholder="访问密码"
-                  aria-label="Daemon 访问密码"
-                  autoComplete="current-password"
-                  className="text-xs"
-                  disabled={authBusy}
-                />
-                {authError && (
-                  <div className="rounded-lg border border-red-200 bg-red-50 px-2.5 py-1.5 text-caption text-red-700">
-                    {authError}
-                  </div>
-                )}
-                <Button size="sm" onClick={() => void handleLogin()} disabled={!password || authBusy} className="w-full gap-1.5">
-                  {authBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <KeyRound className="h-3.5 w-3.5" />}
-                  {authBusy ? "登录中..." : "登录"}
-                </Button>
-              </div>
-            )}
-
-            {daemonConnected && !authRequired && authInitialized && (
+            {daemonConnected && !authRequired && (
               <Button size="sm" variant="ghost" onClick={() => void handleLogout()} disabled={authBusy} className="w-full gap-1.5 text-muted-foreground">
                 <LogOut className="h-3.5 w-3.5" />
                 退出登录
@@ -260,7 +185,7 @@ export function DaemonConsole({
           </CardHeader>
           <CardContent className="space-y-2 text-xs">
             {experts.length === 0 ? (
-              <p className="text-muted-foreground leading-relaxed">连接 Daemon 后自动同步本地 experts/*.md 配置</p>
+              <p className="text-muted-foreground leading-relaxed">连接云端引擎后自动同步 experts/*.md 配置</p>
             ) : (
               experts.map((ex) => (
                 <div key={ex.id} className="rounded-lg border border-border bg-surface p-2.5">
@@ -346,8 +271,8 @@ export function DaemonConsole({
               <Input
                 value={workspacePath}
                 onChange={(e) => onWorkspacePathChange(e.target.value)}
-                placeholder="桌面端项目绝对路径"
-                aria-label="桌面端项目绝对路径"
+                placeholder="云端项目绝对路径"
+                aria-label="云端项目绝对路径"
                 className="min-w-[220px] flex-1"
               />
               <select
@@ -383,13 +308,11 @@ export function DaemonConsole({
               </Button>
             </div>
             {!daemonConnected && (
-              <p className="text-caption text-amber-700">未连接桌面端 Daemon，建立连接后才能派发任务。</p>
+              <p className="text-caption text-amber-700">未连接云端引擎，建立连接后才能派发任务。</p>
             )}
             {daemonConnected && authRequired && (
               <p className="text-caption text-amber-700">
-                {cloudMode
-                  ? "连接已建立但尚未登录云端账号，请前往「账号与设备」页登录。"
-                  : "连接已建立但尚未登录，请在左侧「Daemon 连接状态」卡片中输入访问密码。"}
+                连接已建立但尚未登录云端账号，请前往「账号与设备」页登录。
               </p>
             )}
           </CardContent>
@@ -465,7 +388,7 @@ export function DaemonConsole({
               onScroll={handleLogScroll}
               className="max-h-[420px] min-h-[280px] overflow-y-auto rounded-lg bg-[var(--gray-12)] p-3 text-xs leading-relaxed text-[var(--gray-5)] whitespace-pre-wrap"
             >
-              {logs.length > 0 ? logs.join("") : "等待任务下发，桌面端专家输出与伪终端日志将在此实时推流..."}
+              {logs.length > 0 ? logs.join("") : "等待任务下发，云端专家输出与伪终端日志将在此实时推流..."}
             </pre>
           </CardContent>
         </Card>

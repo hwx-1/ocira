@@ -8,6 +8,8 @@ import type { BillingOverview, BillingRedeemResult, CloudSession } from "@myagen
 const SESSION_KEY = "myagent.cloud.session";
 const CACHE_KEY = "myagent.cloud.overview";
 
+export const DEVICE_NAME = "Mac 桌面端";
+
 export interface CloudOverviewCache {
   planName: string;
   balance: number;
@@ -146,6 +148,13 @@ async function freshToken(base: string, session: CloudSession): Promise<string> 
   const next = await request<CloudSession>(base, "/v1/auth/refresh", { method: "POST", body: { refreshToken: session.refreshToken } });
   saveCloudSession(next);
   return next.accessToken;
+}
+
+/** 取有效 accessToken：临期自动静默续期；无会话时抛错由调用方引导登录 */
+export async function ensureCloudAccessToken(base: string): Promise<string> {
+  const session = loadCloudSession();
+  if (!session) throw new Error("尚未登录云端账号");
+  return freshToken(base, session);
 }
 
 export async function cloudOverview(base: string, session: CloudSession): Promise<BillingOverview> {

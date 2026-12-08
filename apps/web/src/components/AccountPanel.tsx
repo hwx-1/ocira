@@ -12,7 +12,6 @@ import {
   Loader2,
   LogOut,
   Mail,
-  MonitorSmartphone,
   Plus,
   Trash2,
   UserRound
@@ -22,8 +21,8 @@ import { cloudApi, ensureAccessToken, startOAuth } from "@/lib/cloud-api";
 import {
   clearCloudSession,
   loadCloudSession,
-  saveCloudSession,
-  type ConnMode
+  notifyCloudSessionChanged,
+  saveCloudSession
 } from "@/lib/cloud-session";
 import { webConfig } from "@/lib/app-config";
 import { rpcErrorMessage } from "@/lib/workspace-tabs";
@@ -32,19 +31,14 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 
-interface AccountPanelProps {
-  connMode: ConnMode;
-  onConnModeChange: (mode: ConnMode) => void;
-}
-
 type AuthView = "login" | "register" | "verify" | "reset";
 
 /**
- * 账号与设备（商业化云端模式）：
+ * 账号与设备（云端模式）：
  * 注册 / 邮箱验证码激活 / 登录 / GitHub & Google OAuth；
- * 设备注册（生成桌面 Daemon 接入凭证）与移动端离线推送渠道配置。
+ * 设备注册（生成云端引擎接入凭证）与移动端离线推送渠道配置。
  */
-export function AccountPanel({ connMode, onConnModeChange }: AccountPanelProps) {
+export function AccountPanel() {
   const [user, setUser] = useState<CloudUserProfile | null>(null);
   const [view, setView] = useState<AuthView>("login");
   const [email, setEmail] = useState("");
@@ -187,7 +181,7 @@ export function AccountPanel({ connMode, onConnModeChange }: AccountPanelProps) 
       setUser(null);
       setDevices([]);
       setIssuedToken(null);
-      onConnModeChange(connMode); // 触发客户端重建回到未登录态
+      notifyCloudSessionChanged(); // 触发客户端重建回到未登录态
     });
 
   const handleCreateDevice = () =>
@@ -235,42 +229,6 @@ export function AccountPanel({ connMode, onConnModeChange }: AccountPanelProps) 
 
   return (
     <div className="max-w-5xl mx-auto px-4 py-6 space-y-4">
-      {/* 连接模式 */}
-      <Card>
-        <CardHeader className="pb-3">
-          <CardTitle className="text-base flex items-center gap-2">
-            <MonitorSmartphone className="h-4 w-4" />
-            连接模式
-          </CardTitle>
-        </CardHeader>
-        <CardContent className="space-y-3">
-          <div className="flex flex-wrap gap-2">
-            <Button
-              variant={connMode === "local" ? "default" : "outline"}
-              size="sm"
-              onClick={() => onConnModeChange("local")}
-              className="gap-1.5"
-            >
-              <Laptop className="h-3.5 w-3.5" />
-              本地直连（同一网络 / Tailscale）
-            </Button>
-            <Button
-              variant={connMode === "cloud" ? "default" : "outline"}
-              size="sm"
-              onClick={() => onConnModeChange("cloud")}
-              className="gap-1.5"
-            >
-              <Globe className="h-3.5 w-3.5" />
-              云端中继（4G/5G 远程控制）
-            </Button>
-          </div>
-          <p className="text-caption text-muted-foreground leading-relaxed">
-            云端模式下，手机与桌面通过云端中继（{webConfig.cloudApiUrl}）打通：桌面 Daemon 主动出站连接中继，
-            手机浏览器登录同一账号即可远程派发任务与审批，无需公网 IP 或内网穿透。
-          </p>
-        </CardContent>
-      </Card>
-
       {/* 未登录：注册 / 登录 / 验证 */}
       {!user && (
         <Card>
@@ -445,7 +403,7 @@ export function AccountPanel({ connMode, onConnModeChange }: AccountPanelProps) 
             <CardHeader className="pb-3">
               <CardTitle className="text-base flex items-center gap-2">
                 <Laptop className="h-4 w-4" />
-                桌面设备
+                引擎设备
               </CardTitle>
             </CardHeader>
             <CardContent className="space-y-3">
@@ -476,7 +434,7 @@ export function AccountPanel({ connMode, onConnModeChange }: AccountPanelProps) 
               {issuedToken && (
                 <div className="rounded-lg border border-amber-300 bg-amber-50 dark:bg-amber-950/30 dark:border-amber-800 p-3 space-y-2">
                   <p className="text-caption font-medium text-amber-800 dark:text-amber-300">
-                    「{issuedToken.deviceName}」的接入凭证仅展示这一次，请立即保存。在桌面端启动 Daemon 时配置：
+                    「{issuedToken.deviceName}」的接入凭证仅展示这一次，请立即保存。在云端引擎（agent-daemon）启动时配置：
                   </p>
                   <code className="block break-all rounded bg-background/80 border border-border p-2 text-xs">
                     CLOUD_RELAY_URL={webConfig.cloudApiUrl} CLOUD_DEVICE_TOKEN={issuedToken.token}
@@ -489,7 +447,7 @@ export function AccountPanel({ connMode, onConnModeChange }: AccountPanelProps) 
               )}
 
               {devices.length === 0 && (
-                <p className="text-caption text-muted-foreground">还没有设备。添加后把凭证配置到桌面 Daemon，即可从手机远程控制。</p>
+                <p className="text-caption text-muted-foreground">还没有设备。添加后把凭证配置到云端引擎（agent-daemon），即可远程派发任务与审批。</p>
               )}
               <ul className="space-y-2">
                 {devices.map((device) => (

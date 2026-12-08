@@ -16,22 +16,27 @@ import type {
 import { webConfig } from "./app-config";
 import { cloudApi, ensureAccessToken } from "./cloud-api";
 import { clearCloudSession, loadCloudSession, notifyCloudSessionChanged } from "./cloud-session";
-import type { DaemonAuthState } from "./daemon-client";
 
 type ClientEvent = DaemonEvent | { type: "approval.resolved"; approvalId: string; taskId?: string; approved: boolean };
 type EventListener = (event: ClientEvent) => void;
 type ConnectionListener = (connected: boolean) => void;
-type AuthListener = (state: DaemonAuthState) => void;
 type DevicesListener = (devices: CloudDevice[]) => void;
 
+/** 连接级鉴权状态：required = 尚未登录云端账号 */
+export interface DaemonAuthState {
+  required: boolean;
+  initialized: boolean;
+}
+type AuthListener = (state: DaemonAuthState) => void;
+
+/** 工作台统一客户端接口：业务组件只依赖此公开面 */
+export type AgentRpcClient = { [K in keyof CloudRelayClient]: CloudRelayClient[K] };
+
 /**
- * 云端中继客户端：与 DaemonRpcClient 同构的公开接口（AgentRpcClient），
- * 工作台组件零改动即可在「本地直连 / 云端中继」两种模式间切换。
- *
- * 差异仅在传输层：
- * - 鉴权用云端账号 accessToken（短期 JWT，自动静默续期），不再走 auth.* 本机密码；
+ * 云端中继客户端（唯一传输通道，引擎已全面上云）：
+ * - 鉴权用云端账号 accessToken（短期 JWT，自动静默续期）；
  * - 业务 RPC 包上中继信封 { kind:"rpc", deviceId, request }，由 RelayHub 按 userId 路由；
- * - 事件从 { kind:"event", deviceId, event } 信封解包，seq 去重 / 断线补拉逻辑与本地一致。
+ * - 事件从 { kind:"event", deviceId, event } 信封解包，seq 去重 / 断线补拉。
  */
 export class CloudRelayClient {
   private ws: WebSocket | null = null;
@@ -222,7 +227,7 @@ export class CloudRelayClient {
     }
   }
 
-  // ---------- 与 DaemonRpcClient 对齐的鉴权状态接口 ----------
+  // ---------- 连接级鉴权状态接口 ----------
 
   public getAuthState(): DaemonAuthState {
     return this.authState;
@@ -238,10 +243,7 @@ export class CloudRelayClient {
     this.authListeners.forEach((fn) => fn(state));
   }
 
-  /** 云端模式的登录在「账号与设备」页完成（邮箱密码 / OAuth），此处仅引导 */
-  public async login(_password: string): Promise<void> {
-    throw new Error("云端模式请在「账号与设备」页登录云端账号");
-  }
+  /** 云端登录在「账号与设备」页完成（邮箱密码 / OAuth），此处不提供密码登录 */
 
   public async logout(): Promise<void> {
     const session = loadCloudSession();
@@ -314,7 +316,7 @@ export class CloudRelayClient {
         return;
       }
       if (!this.deviceId && method !== "relay.devices" && method !== "relay.ping") {
-        reject({ code: CLOUD_ERRORS.DEVICE_OFFLINE, message: "账号名下暂无桌面设备，请先在「账号与设备」页添加并启动桌面端" });
+        reject({ code: CLOUD_ERRORS.DEVICE_OFFLINE, message: "账号名下暂无云端设备，请在「账号与设备」页确认云端引擎已接入" });
         return;
       }
       const id = this.reqId++;
@@ -326,7 +328,7 @@ export class CloudRelayClient {
     });
   }
 
-  // ---------- 业务封装（与 DaemonRpcClient 完全同名同签名） ----------
+  // ---------- 业务封装（与 protocol-sdk RPC 契约同名同签名） ----------
 
   public listExperts() {
     return this.call<ExpertConfig[]>("experts.list");

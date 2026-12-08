@@ -2,8 +2,6 @@ import React, { useCallback, useEffect, useState } from "react";
 import { RefreshCw } from "lucide-react";
 import type { BillingOverview, CloudSession } from "@myagent/protocol-sdk";
 import {
-  cloudLogin,
-  cloudLogout,
   cloudOverview,
   cloudRedeem,
   loadCloudSession,
@@ -35,16 +33,13 @@ function Stat({ value, label }: { value: string; label: string }) {
   );
 }
 
-/** Codex 式个人页：账户 / 额度与用量（云计费 + 本地引擎）/ 个性化设置 */
+/** Codex 式个人页：账户 / 云端额度与用量 / 个性化设置 */
 export function SettingsView({ overview, disabled, onRefreshLocal }: SettingsViewProps) {
   const [prefs, setPrefs] = useState<DesktopPrefs>(() => loadPrefs());
   const [session, setSession] = useState<CloudSession | null>(() => loadCloudSession());
   const [cloud, setCloud] = useState<BillingOverview | null>(null);
   const [cloudLoading, setCloudLoading] = useState(false);
   const [cloudError, setCloudError] = useState<string | null>(null);
-  const [email, setEmail] = useState("");
-  const [password, setPassword] = useState("");
-  const [loginBusy, setLoginBusy] = useState(false);
   const [redeemCode, setRedeemCode] = useState("");
   const [redeemBusy, setRedeemBusy] = useState(false);
   const [redeemMsg, setRedeemMsg] = useState<string | null>(null);
@@ -83,21 +78,6 @@ export function SettingsView({ overview, disabled, onRefreshLocal }: SettingsVie
     if (current) void refreshCloud(current, loadPrefs().cloudRelayUrl);
   }, [refreshCloud]);
 
-  const handleLogin = async () => {
-    setLoginBusy(true);
-    setCloudError(null);
-    try {
-      const next = await cloudLogin(prefs.cloudRelayUrl, email.trim(), password, "Mac 桌面端");
-      setSession(next);
-      setPassword("");
-      await refreshCloud(next, prefs.cloudRelayUrl);
-    } catch (err) {
-      setCloudError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setLoginBusy(false);
-    }
-  };
-
   const handleRedeem = async () => {
     if (!session) return;
     setRedeemBusy(true);
@@ -117,14 +97,6 @@ export function SettingsView({ overview, disabled, onRefreshLocal }: SettingsVie
     } finally {
       setRedeemBusy(false);
     }
-  };
-
-  const handleUnlink = async () => {
-    if (!session) return;
-    await cloudLogout(prefs.cloudRelayUrl, session);
-    setSession(null);
-    setCloud(null);
-    notifyCloudChanged();
   };
 
   const refreshAll = () => {
@@ -159,9 +131,8 @@ export function SettingsView({ overview, disabled, onRefreshLocal }: SettingsVie
                 onChange={(e) => update({ nickname: e.target.value })}
               />
               <div className="settings-meta">
-                {session ? `${session.user.email} · 已绑定云账户` : "未绑定云账户"}
-                {overview ? ` · 本地引擎 v${overview.device.version} · ${overview.device.name}` : ""}
-                {overview?.cloud.linked ? " · 设备已接入云中继" : ""}
+                {session ? `${session.user.email} · 云端账号` : "未登录云端账号"}
+                {overview ? ` · 云端引擎 v${overview.device.version} · ${overview.device.name}` : ""}
               </div>
             </div>
           </div>
@@ -216,9 +187,6 @@ export function SettingsView({ overview, disabled, onRefreshLocal }: SettingsVie
                 >
                   兑换
                 </button>
-                <button type="button" className="btn btn-outline" onClick={() => void handleUnlink()}>
-                  解绑
-                </button>
               </div>
               {redeemMsg && <div className="settings-note ok">{redeemMsg}</div>}
             </div>
@@ -228,72 +196,10 @@ export function SettingsView({ overview, disabled, onRefreshLocal }: SettingsVie
             </div>
           ) : (
             <div className="quota-block">
-              <p className="settings-note">绑定云账户后显示算力点额度、周期用量与模型费率；兑换码可开通套餐或充值算力点。</p>
-              <div className="quota-login">
-                <input
-                  className="dropdown-input"
-                  type="email"
-                  value={email}
-                  placeholder="云账户邮箱"
-                  onChange={(e) => setEmail(e.target.value)}
-                />
-                <input
-                  className="dropdown-input"
-                  type="password"
-                  value={password}
-                  placeholder="密码"
-                  onChange={(e) => setPassword(e.target.value)}
-                />
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  disabled={loginBusy || disabled || !email.trim() || !password}
-                  onClick={() => void handleLogin()}
-                >
-                  绑定云账户
-                </button>
-              </div>
-              <input
-                className="dropdown-input"
-                value={prefs.cloudRelayUrl}
-                placeholder="云中继地址 https://…"
-                onChange={(e) => update({ cloudRelayUrl: e.target.value })}
-              />
+              <p className="settings-note">登录云端账号后显示算力点额度、周期用量与模型费率；兑换码可开通套餐或充值算力点。</p>
             </div>
           )}
           {cloudError && <div className="settings-note err">{cloudError}</div>}
-
-          <div className="quota-local">
-            <div className="settings-subhead">本地引擎（BYOK 免费，不占云额度）</div>
-            {overview ? (
-              <>
-                <div className="quota-grid">
-                  <Stat value={formatCount(overview.usage30d.requests)} label="请求数（30 天）" />
-                  <Stat value={formatCount(overview.usage30d.inputTokens)} label="输入 token" />
-                  <Stat value={formatCount(overview.usage30d.outputTokens)} label="输出 token" />
-                  <Stat value={`${Math.round(overview.usage30d.successRate * 100)}%`} label="成功率" />
-                </div>
-                {overview.byModel.length > 0 && (
-                  <div className="quota-models">
-                    {overview.byModel.map((m) => (
-                      <div className="quota-model-row" key={m.modelId}>
-                        <span className="quota-model-name">{m.modelId}</span>
-                        <span>{m.requests} 次</span>
-                        <span>
-                          {formatCount(m.inputTokens)} / {formatCount(m.outputTokens)} token
-                        </span>
-                      </div>
-                    ))}
-                  </div>
-                )}
-                <div className="settings-meta">
-                  任务累计 {overview.tasks.total} · 进行中 {overview.tasks.active} · 近 30 天完成 {overview.tasks.done30d}
-                </div>
-              </>
-            ) : (
-              <div className="settings-meta">引擎未连接，暂无本地用量</div>
-            )}
-          </div>
         </section>
 
         <section className="settings-card">

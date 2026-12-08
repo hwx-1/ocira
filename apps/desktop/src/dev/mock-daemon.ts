@@ -1,13 +1,19 @@
 /**
- * 仅供 UI 开发预览的 Mock Daemon（mock.html 入口专用）。
- * 拦截 ws://127.0.0.1:9527 连接并回放脚本化任务事件，绝不连接真实引擎；
+ * 仅供 UI 开发预览的 Mock 云端引擎（mock.html 入口专用）。
+ * 拦截云中继 /v1/relay/client WebSocket 连接并回放脚本化任务事件，绝不连接真实引擎；
  * 其余 WebSocket（如 Vite HMR）原样放行。不参与生产构建入口。
  */
 
 type Listener = ((ev: { data?: string }) => void) | null;
 
-const DAEMON_URL = "ws://127.0.0.1:9527";
+const RELAY_PATH = "/v1/relay/client";
+const MOCK_DEVICE_ID = "dev_mock_cloud";
 const RealWebSocket = window.WebSocket;
+
+/** 云中继事件信封：与真实 RelayHub 的 { kind:"event", deviceId, event } 一致 */
+function eventEnvelope(event: Record<string, unknown>): string {
+  return JSON.stringify({ kind: "event", deviceId: MOCK_DEVICE_ID, event });
+}
 
 let seq = 0;
 const sockets = new Set<FakeDaemonSocket>();
@@ -176,7 +182,7 @@ function broadcast(event: Record<string, unknown>) {
     const gt = groupTaskMap.get(taskId);
     if (gt) relayGroup(gt, withSeq);
   }
-  const payload = JSON.stringify({ jsonrpc: "2.0", method: "daemon.event", params: withSeq });
+  const payload = eventEnvelope(withSeq);
   for (const s of sockets) s.onmessage?.({ data: payload });
 }
 
@@ -202,13 +208,13 @@ function postGroupMessage(groupId: string, sender: "user" | "bot" | "system", bo
   groupMessages.push(message);
   const g = groups.find((x) => x.id === groupId);
   if (g) g.updatedAt = Date.now();
-  const payload = JSON.stringify({ jsonrpc: "2.0", method: "daemon.event", params: { type: "group.message", groupId, message } });
+  const payload = eventEnvelope({ type: "group.message", groupId, message });
   for (const s of sockets) s.onmessage?.({ data: payload });
   return message;
 }
 
 function emitMemberStatus(groupId: string, botId: string, taskId: string | null, status: string) {
-  const payload = JSON.stringify({ jsonrpc: "2.0", method: "daemon.event", params: { type: "group.member_status", groupId, botId, taskId, status } });
+  const payload = eventEnvelope({ type: "group.member_status", groupId, botId, taskId, status });
   for (const s of sockets) s.onmessage?.({ data: payload });
 }
 
@@ -255,9 +261,9 @@ function mockMemberStatuses(groupId: string) {
   });
 }
 
-/** 只发给单个 socket 的事件（对话流），与真实 daemon 的 sendTo 行为一致 */
+/** 只发给单个 socket 的事件（对话流），与真实中继的定向转发行为一致 */
 function sendTo(socket: FakeDaemonSocket, event: Record<string, unknown>) {
-  socket.onmessage?.({ data: JSON.stringify({ jsonrpc: "2.0", method: "daemon.event", params: event }) });
+  socket.onmessage?.({ data: eventEnvelope(event) });
 }
 
 // ---------- 多项目 / 附件 / 插件 / 记忆 / 对话 的 mock 状态 ----------
@@ -319,12 +325,6 @@ fsSeed("/Users/dev/projects/agent-platform/notes.md", false, "# notes\n\n- paral
 
 function handleRpc(method: string, params: Record<string, unknown>, socket: FakeDaemonSocket): unknown {
   switch (method) {
-    case "auth.status":
-      return { initialized: true, authenticated: true };
-    case "auth.verify":
-      return { valid: true };
-    case "auth.logout":
-      return { ok: true };
     case "system.ping":
       return { status: "alive", mode: "personal", ts: Date.now() };
     case "task.list":
@@ -915,21 +915,36 @@ class FakeDaemonSocket {
       this.readyState = 1;
       sockets.add(this);
       this.onopen?.({});
+      // 与真实 RelayHub 一致：连接建立即下发 welcome + 设备列表
+      this.onmessage?.({
+        data: JSON.stringify({
+          kind: "welcome",
+          devices: [
+            { id: MOCK_DEVICE_ID, deviceName: "Mock 云端引擎", platform: "linux", online: true, lastOnlineAt: Date.now(), createdAt: now }
+          ]
+        })
+      });
     }, 40);
   }
 
   send(raw: string) {
-    const msg = JSON.parse(raw) as { id: number; method: string; params?: Record<string, unknown> };
+    const envelope = JSON.parse(raw) as { kind: string; deviceId: string; request: { id: number; method: string; params?: Record<string, unknown> } };
+    const msg = envelope.request;
+    const deviceId = envelope.deviceId ?? MOCK_DEVICE_ID;
     setTimeout(() => {
       try {
         const result = handleRpc(msg.method, msg.params ?? {}, this);
-        this.onmessage?.({ data: JSON.stringify({ jsonrpc: "2.0", id: msg.id, result }) });
+        this.onmessage?.({ data: JSON.stringify({ kind: "rpc.response", deviceId, response: { jsonrpc: "2.0", id: msg.id, result } }) });
       } catch (err) {
         this.onmessage?.({
           data: JSON.stringify({
-            jsonrpc: "2.0",
-            id: msg.id,
-            error: { code: -32603, message: err instanceof Error ? err.message : String(err) }
+            kind: "rpc.response",
+            deviceId,
+            response: {
+              jsonrpc: "2.0",
+              id: msg.id,
+              error: { code: -32603, message: err instanceof Error ? err.message : String(err) }
+            }
           })
         });
       }
@@ -946,16 +961,23 @@ class FakeDaemonSocket {
 export function installMockDaemon() {
   const Patched = function (url: string | URL, protocols?: string | string[]) {
     const u = String(url);
-    if (u.startsWith(DAEMON_URL)) return new FakeDaemonSocket(u);
+    if (u.includes(RELAY_PATH)) return new FakeDaemonSocket(u);
     return new RealWebSocket(u, protocols);
   } as unknown as typeof WebSocket;
   Object.assign(Patched, { CONNECTING: 0, OPEN: 1, CLOSING: 2, CLOSED: 3 });
   window.WebSocket = Patched;
 
-  // 预置会话，跳过登录页直达工作台
-  localStorage.setItem("myagent.auth.token", "mock-token");
-  localStorage.setItem("myagent.auth.expiresAt", String(Date.now() + 86_400_000));
-  localStorage.setItem("myagent.auth.deviceName", "Mac 桌面端（预览）");
+  // 预置云账户会话，跳过登录页直达工作台
+  localStorage.setItem(
+    "myagent.cloud.session",
+    JSON.stringify({
+      accessToken: "mock-access-token",
+      refreshToken: "mock-refresh-token",
+      accessExpiresAt: Date.now() + 86_400_000,
+      refreshExpiresAt: Date.now() + 30 * 86_400_000,
+      user: { id: "u_mock", email: "demo@myagent.dev", emailVerified: true, displayName: "演示用户（预览）", createdAt: now - 90 * 86_400_000 }
+    })
+  );
   if (!localStorage.getItem("myagent.desktop.workspace")) {
     localStorage.setItem("myagent.desktop.workspace", "/Users/dev/projects/fitness-tracker");
   }

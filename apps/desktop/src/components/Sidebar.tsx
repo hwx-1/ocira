@@ -211,7 +211,7 @@ export function Sidebar(props: SidebarProps) {
 
       <div className="sidebar-scroll">
         {groups.length === 0 && (
-          <div className="sidebar-empty">还没有项目。点击上方 + 添加本机项目文件夹，或直接在下方输入目录派发第一个工程任务。</div>
+          <div className="sidebar-empty">还没有项目。点击上方 + 添加云端项目目录，或直接在下方输入目录派发第一个工程任务。</div>
         )}
         {groups.map(([path, list]) => {
           const isCollapsed = collapsed.has(path);
@@ -262,7 +262,7 @@ export function Sidebar(props: SidebarProps) {
             className="status-dot"
             style={{ background: connState === "open" ? "#1a7f37" : "#cf222e" }}
           />
-          <span>{connState === "open" ? "本地引擎运行中 · 9527" : "引擎连接断开，重连中…"}</span>
+          <span>{connState === "open" ? "云端引擎已连接" : "云端连接断开，重连中…"}</span>
         </div>
         <div className="account-wrap" ref={accountWrapRef}>
           {accountMenuOpen && (
@@ -315,7 +315,7 @@ export function Sidebar(props: SidebarProps) {
           >
             <span className="account-avatar">{(nickname || deviceName || "M").slice(0, 1).toUpperCase()}</span>
             <span className="account-name" title={nickname || deviceName}>
-              {nickname || deviceName || "本机设备"}
+              {nickname || deviceName || "云端账户"}
             </span>
             <span className="account-chip">{accountChip}</span>
             <ChevronUp size={13} className={accountMenuOpen ? "" : "account-chevron-closed"} />

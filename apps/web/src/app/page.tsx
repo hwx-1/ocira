@@ -3,10 +3,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useDaemonChat } from "@/lib/use-daemon-chat";
 import type { CreateEndpointInput, DagExecutionPlan, ExpertConfig, ModelPoolSnapshot } from "@myagent/protocol-sdk";
-import { webConfig } from "@/lib/app-config";
-import { DaemonRpcClient, type AgentRpcClient, type DaemonAuthState } from "@/lib/daemon-client";
-import { CloudRelayClient } from "@/lib/cloud-client";
-import { CLOUD_SESSION_EVENT, loadConnMode, saveConnMode, type ConnMode } from "@/lib/cloud-session";
+import { CloudRelayClient, type AgentRpcClient, type DaemonAuthState } from "@/lib/cloud-client";
+import { CLOUD_SESSION_EVENT } from "@/lib/cloud-session";
 import { TAB_HASH, tabFromHash, rpcErrorMessage, type WorkspaceTab } from "@/lib/workspace-tabs";
 import type { VisualDagNode } from "@/components/DagVisualizer";
 import { AccountPanel } from "@/components/AccountPanel";
@@ -26,13 +24,10 @@ export default function HomePage() {
   const [expertModalOpen, setExpertModalOpen] = useState(false);
 
   const clientRef = useRef<AgentRpcClient | null>(null);
-  const [wsUrl, setWsUrl] = useState(webConfig.defaultDaemonWsUrl);
   const [daemonConnected, setDaemonConnected] = useState(false);
-  const [authState, setAuthState] = useState<DaemonAuthState>({ required: false, initialized: false });
-  // 连接模式：local = 本地/Tailscale 直连；cloud = 云端中继（手机 4G/5G 远程控制）
-  const [connMode, setConnMode] = useState<ConnMode>("local");
+  const [authState, setAuthState] = useState<DaemonAuthState>({ required: true, initialized: true });
   const [clientEpoch, setClientEpoch] = useState(0);
-  // 业务可用性 = 传输已连接 且 已通过连接级鉴权（未设密码时开放接入）
+  // 业务可用性 = 传输已连接 且 已登录云端账号
   const daemonReady = daemonConnected && !authState.required;
 
   // 对话推理统一走 Daemon 模型池（核壳分离基线）；挂在页面级，切换标签页记录不丢失
@@ -44,7 +39,7 @@ export default function HomePage() {
   const [experts, setExperts] = useState<ExpertConfig[]>([]);
   const [modelSnapshot, setModelSnapshot] = useState<ModelPoolSnapshot | null>(null);
   const [selectedExpert, setSelectedExpert] = useState("");
-  const [workspacePath, setWorkspacePath] = useState("/Users/hhhwenxin/XORE/my-agent-platform");
+  const [workspacePath, setWorkspacePath] = useState("/srv/my-agent-platform");
   const [taskPrompt, setTaskPrompt] = useState("");
   const [dispatching, setDispatching] = useState(false);
   const [taskError, setTaskError] = useState<string | null>(null);
@@ -108,23 +103,17 @@ export default function HomePage() {
     }).catch(() => {});
   }, []);
 
-  // 云端会话 / 连接模式变化（登录、登出、切换模式）→ 重建客户端
+  // 云端会话变化（登录、登出、会话失效）→ 重建客户端
   useEffect(() => {
-    setConnMode(loadConnMode());
     const onSessionChange = () => {
-      setConnMode(loadConnMode());
       setClientEpoch((e) => e + 1);
     };
     window.addEventListener(CLOUD_SESSION_EVENT, onSessionChange);
     return () => window.removeEventListener(CLOUD_SESSION_EVENT, onSessionChange);
   }, []);
 
-  const handleConnModeChange = useCallback((mode: ConnMode) => {
-    saveConnMode(mode);
-  }, []);
-
   useEffect(() => {
-    const client: AgentRpcClient = connMode === "cloud" ? new CloudRelayClient() : new DaemonRpcClient(wsUrl);
+    const client: AgentRpcClient = new CloudRelayClient();
     clientRef.current = client;
 
     const unsubConn = client.onConnectionChange((ok) => {
@@ -226,7 +215,7 @@ export default function HomePage() {
       clientRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [appendLog, refreshDaemonState, connMode, clientEpoch]);
+  }, [appendLog, refreshDaemonState, clientEpoch]);
 
   // 进入模型池视图时刷新一次快照
   useEffect(() => {
@@ -236,12 +225,11 @@ export default function HomePage() {
   }, [activeTab, daemonReady]);
 
   const handleReconnect = () => {
-    if (connMode === "cloud") clientRef.current?.connect();
-    else clientRef.current?.connect(wsUrl);
+    clientRef.current?.connect();
   };
 
   const handleSaveExpert = async (newExpert: ExpertConfig) => {
-    if (!clientRef.current) throw new Error("桌面端 Daemon 未连接，无法保存专家配置");
+    if (!clientRef.current) throw new Error("云端引擎未连接，无法保存专家配置");
     await clientRef.current.saveExpert(newExpert);
     const updated = await clientRef.current.listExperts();
     setExperts(updated || []);
@@ -254,7 +242,7 @@ export default function HomePage() {
     setTaskError(null);
     setDagPlan(null);
     setDagNodes({});
-    setLogs([`▶ 下发任务至桌面端工作区 [${workspacePath}]: ${prompt}\n`]);
+    setLogs([`▶ 下发任务至云端工作区 [${workspacePath}]: ${prompt}\n`]);
     try {
       await clientRef.current.startTask({
         prompt,
@@ -263,7 +251,7 @@ export default function HomePage() {
       });
       setTaskPrompt("");
     } catch (err) {
-      setTaskError(rpcErrorMessage(err, "任务下发失败，请检查桌面端 Daemon 状态"));
+      setTaskError(rpcErrorMessage(err, "任务下发失败，请检查云端引擎状态"));
     } finally {
       setDispatching(false);
     }
@@ -320,25 +308,15 @@ export default function HomePage() {
 
       {activeTab === "billing" && <BillingPanel onGoAccount={() => switchTab("account")} />}
 
-      {activeTab === "account" && (
-        <AccountPanel connMode={connMode} onConnModeChange={handleConnModeChange} />
-      )}
+      {activeTab === "account" && <AccountPanel />}
 
       {activeTab === "remote-daemon" && (
         <DaemonConsole
-          wsUrl={wsUrl}
-          onWsUrlChange={setWsUrl}
           daemonConnected={daemonConnected}
           onReconnect={handleReconnect}
-          cloudMode={connMode === "cloud"}
           authRequired={authState.required}
-          authInitialized={authState.initialized}
-          onLogin={async (password) => {
-            if (!clientRef.current) throw new Error("桌面端 Daemon 未连接");
-            await clientRef.current.login(password);
-          }}
           onLogout={async () => {
-            if (!clientRef.current) throw new Error("桌面端 Daemon 未连接");
+            if (!clientRef.current) throw new Error("云端引擎未连接");
             await clientRef.current.logout();
           }}
           experts={experts}
@@ -379,15 +357,15 @@ export default function HomePage() {
           connected={daemonReady}
           refreshTick={jobRefreshTick}
           onListJobs={async () => {
-            if (!clientRef.current) throw new Error("桌面端 Daemon 未连接");
+            if (!clientRef.current) throw new Error("云端引擎未连接");
             return clientRef.current.listJobs();
           }}
           onJobOutput={async (jobId, offset) => {
-            if (!clientRef.current) throw new Error("桌面端 Daemon 未连接");
+            if (!clientRef.current) throw new Error("云端引擎未连接");
             return clientRef.current.jobOutput(jobId, offset);
           }}
           onKillJob={async (jobId) => {
-            if (!clientRef.current) throw new Error("桌面端 Daemon 未连接");
+            if (!clientRef.current) throw new Error("云端引擎未连接");
             return clientRef.current.killJob(jobId);
           }}
         />
@@ -399,17 +377,17 @@ export default function HomePage() {
             snapshot={modelSnapshot}
             connected={daemonReady}
             onAddEndpoint={async (inp: CreateEndpointInput) => {
-              if (!clientRef.current) throw new Error("桌面端 Daemon 未连接");
+              if (!clientRef.current) throw new Error("云端引擎未连接");
               const snap = await clientRef.current.addModelEndpoint(inp);
               setModelSnapshot(snap);
             }}
             onToggleEndpoint={async (id, enabled) => {
-              if (!clientRef.current) throw new Error("桌面端 Daemon 未连接");
+              if (!clientRef.current) throw new Error("云端引擎未连接");
               const snap = await clientRef.current.toggleModelEndpoint(id, enabled);
               setModelSnapshot(snap);
             }}
             onDeleteEndpoint={async (id) => {
-              if (!clientRef.current) throw new Error("桌面端 Daemon 未连接");
+              if (!clientRef.current) throw new Error("云端引擎未连接");
               const snap = await clientRef.current.deleteModelEndpoint(id);
               setModelSnapshot(snap);
             }}
@@ -421,25 +399,25 @@ export default function HomePage() {
               return res;
             }}
             onCreateLogicalModel={async (input) => {
-              if (!clientRef.current) throw new Error("桌面端 Daemon 未连接");
+              if (!clientRef.current) throw new Error("云端引擎未连接");
               const snap = await clientRef.current.createLogicalModel(input);
               setModelSnapshot(snap);
             }}
             onDeleteLogicalModel={async (id) => {
-              if (!clientRef.current) throw new Error("桌面端 Daemon 未连接");
+              if (!clientRef.current) throw new Error("云端引擎未连接");
               const snap = await clientRef.current.deleteLogicalModel(id);
               setModelSnapshot(snap);
             }}
             onFetchRemoteModels={async (input) => {
-              if (!clientRef.current) return { ok: false, models: [], message: "桌面端 Daemon 未连接" };
+              if (!clientRef.current) return { ok: false, models: [], message: "云端引擎未连接" };
               return clientRef.current.fetchRemoteModels(input);
             }}
             onScanLocalAgents={async () => {
-              if (!clientRef.current) throw new Error("桌面端 Daemon 未连接");
+              if (!clientRef.current) throw new Error("云端引擎未连接");
               return clientRef.current.scanLocalAgents();
             }}
             onImportLocalAgent={async (input) => {
-              if (!clientRef.current) throw new Error("桌面端 Daemon 未连接");
+              if (!clientRef.current) throw new Error("云端引擎未连接");
               const snap = await clientRef.current.importLocalAgent(input);
               setModelSnapshot(snap);
             }}

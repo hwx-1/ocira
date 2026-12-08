@@ -22,7 +22,7 @@ function NavTabs({ activeTab, daemonConnected, onSelect, variant }: NavTabsProps
     { tab: "chat" as const, label: "对话台", icon: MessageSquare },
     {
       tab: "remote-daemon" as const,
-      label: variant === "mobile" ? "桌面控制" : "桌面控制与审批",
+      label: variant === "mobile" ? "云端控制" : "云端控制与审批",
       icon: Terminal
     },
     { tab: "jobs" as const, label: variant === "mobile" ? "后台任务" : "后台任务", icon: Activity },
@@ -59,8 +59,8 @@ function NavTabs({ activeTab, daemonConnected, onSelect, variant }: NavTabsProps
             {tab === "remote-daemon" && (
               <span
                 role="status"
-                aria-label={daemonConnected ? "桌面端已连接" : "桌面端未连接"}
-                title={daemonConnected ? "桌面端已连接" : "桌面端未连接"}
+                aria-label={daemonConnected ? "云端引擎已连接" : "云端引擎未连接"}
+                title={daemonConnected ? "云端引擎已连接" : "云端引擎未连接"}
                 className={`h-1.5 w-1.5 rounded-full shrink-0 ${
                   daemonConnected ? "bg-emerald-500" : "bg-red-500"
                 }`}

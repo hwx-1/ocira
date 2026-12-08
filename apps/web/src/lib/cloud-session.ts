@@ -6,11 +6,8 @@ import type { CloudSession } from "@myagent/protocol-sdk";
  */
 
 const SESSION_KEY = "myagent.cloud.session";
-const MODE_KEY = "myagent.cloud.connMode";
 
-export type ConnMode = "local" | "cloud";
-
-/** 会话 / 连接模式变更事件：page 监听后重建客户端 */
+/** 会话变更事件：page 监听后重建客户端 */
 export const CLOUD_SESSION_EVENT = "myagent-cloud-session-changed";
 
 export function notifyCloudSessionChanged() {
@@ -48,21 +45,4 @@ export function clearCloudSession() {
   } catch {
     /* noop */
   }
-}
-
-export function loadConnMode(): ConnMode {
-  try {
-    return localStorage.getItem(MODE_KEY) === "cloud" ? "cloud" : "local";
-  } catch {
-    return "local";
-  }
-}
-
-export function saveConnMode(mode: ConnMode) {
-  try {
-    localStorage.setItem(MODE_KEY, mode);
-  } catch {
-    /* noop */
-  }
-  notifyCloudSessionChanged();
 }

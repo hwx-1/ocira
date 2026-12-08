@@ -1,6 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
-import type { StoredSession } from "../lib/auth-storage";
-import { DEVICE_NAME } from "../lib/auth-storage";
+import type { CloudSession } from "@myagent/protocol-sdk";
 import { useWorkspace } from "../hooks/useWorkspace";
 import { useChat } from "../hooks/useChat";
 import { useCollab } from "../hooks/useCollab";
@@ -14,25 +13,25 @@ import { SettingsView } from "./SettingsView";
 import { ChangesPanel, type WorktreeDiffState } from "./ChangesPanel";
 import { Composer, type PendingAttachment } from "./Composer";
 import { BotsPanel, ExpertsPanel, MemoryPanel, ModelsPanel, PluginsPanel } from "./LibraryPanels";
-import { loadCloudSession, loadOverviewCache } from "../lib/cloud-client";
+import { DEVICE_NAME, loadCloudSession, loadOverviewCache } from "../lib/cloud-client";
 import { loadPrefs } from "../lib/prefs";
 import { formatCount, type AccountOverview } from "../lib/workspace-types";
 import { daemonRpc } from "../lib/daemon-rpc";
 
 const WORKSPACE_STORAGE_KEY = "myagent.desktop.workspace";
 const ISOLATION_STORAGE_KEY = "myagent.desktop.isolation";
-const WEB_WORKBENCH_URL = "http://localhost:3000";
+const WEB_WORKBENCH_URL = "https://app.hwxzi.top";
 
-/** 左下角账户芯片：云账户显示算力点余额，否则本地引擎 */
+/** 左下角账户芯片：显示云账户算力点余额 */
 function computeChip(): string {
   const session = loadCloudSession();
-  if (!session) return "本地引擎";
+  if (!session) return "云账户";
   const cache = loadOverviewCache();
   return cache ? `${formatCount(cache.balance)} 点` : "云账户";
 }
 
 interface WorkspaceProps {
-  session: StoredSession | null;
+  session: CloudSession | null;
   busy: boolean;
   onLogout: () => void;
 }
@@ -366,7 +365,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
         filesActive={view === "files"}
         settingsActive={view === "settings"}
         connState={ws.connState}
-        deviceName={session?.deviceName ?? DEVICE_NAME}
+        deviceName={session?.user.displayName ?? DEVICE_NAME}
         nickname={nickname}
         accountChip={accountChip}
         busy={busy}

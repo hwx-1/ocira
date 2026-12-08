@@ -1,7 +1,7 @@
 [package]
 name = "myagent-desktop"
-version = "0.2.1"
-description = "MyAgent Desktop Shell with Sidecar & System Tray"
+version = "0.2.2"
+description = "MyAgent Desktop Shell with System Tray (cloud engine via relay)"
 authors = ["MyAgent"]
 edition = "2021"
 
@@ -14,7 +14,6 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 tauri = { version = "2", features = ["tray-icon"] }
-tauri-plugin-shell = "2"
 tauri-plugin-updater = "2"
 tauri-plugin-process = "2"
 tauri-plugin-http = "2"

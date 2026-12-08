@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState, type ChangeEvent, type FormEvent, type RefObject } from "react";
-import type { AgentRpcClient } from "./daemon-client";
+import type { AgentRpcClient } from "./cloud-client";
 
 export interface DaemonChatMessage {
   id: string;
@@ -74,7 +74,7 @@ export function useDaemonChat(
   // 连接断开时终止进行中的请求状态，避免 UI 永远转圈
   useEffect(() => {
     if (!connected && isLoading) {
-      setError(new Error("与桌面端 Daemon 的连接已断开，请重连后重试"));
+      setError(new Error("与云端引擎的连接已断开，请重连后重试"));
       setIsLoading(false);
       chatIdRef.current = null;
     }
@@ -85,7 +85,7 @@ export function useDaemonChat(
     async (text: string, historyOverride?: DaemonChatMessage[]) => {
       const client = clientRef.current;
       if (!client || !connected) {
-        setError(new Error("桌面端 Daemon 未连接，对话推理需经本地模型池路由，请先启动并连接 Daemon"));
+        setError(new Error("云端引擎未连接，请先在「账号与设备」页登录云端账号"));
         return;
       }
 

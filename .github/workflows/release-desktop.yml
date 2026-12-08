@@ -12,14 +12,15 @@ jobs:
       contents: write
     strategy:
       fail-fast: false
+      # 串行构建：tauri-action 会下载并合并 Release 里已有的 latest.json，
+      # 串行避免两个平台同时写入互相覆盖（保证 updater manifest 同时含 darwin 与 windows）
+      max-parallel: 1
       matrix:
         include:
           - platform: macos-latest
             args: "--target universal-apple-darwin"
-            sidecarArgs: "--target universal-apple-darwin"
           - platform: windows-latest
             args: "--bundles nsis"
-            sidecarArgs: ""
 
     runs-on: ${{ matrix.platform }}
 
@@ -27,40 +28,59 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: 22
-
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v4
-        with:
-          version: 9
-
-      - name: Setup Bun (for single-binary Sidecar compilation)
-        uses: oven-sh/setup-bun@v2
+          cache: pnpm
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || 'x86_64-pc-windows-msvc' }}
 
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop/src-tauri
+
       - name: Install workspace dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Compile Agent Daemon Sidecar Binary
-        working-directory: apps/desktop
-        run: pnpm build:sidecar ${{ matrix.sidecarArgs }}
+      - name: Build protocol SDK (desktop 依赖其 dist 产物)
+        run: pnpm --filter @myagent/protocol-sdk build
 
       - name: Build Tauri Installer (.dmg & -setup.exe)
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
         with:
           projectPath: apps/desktop
           tagName: v__VERSION__
           releaseName: "MyAgent Desktop v__VERSION__"
-          releaseBody: "跨平台原生桌面安装包：macOS (.dmg) 与 Windows 安装向导 (-setup.exe)，内置 Agent Daemon 与系统托盘守护。"
+          releaseBody: "跨平台原生桌面安装包：macOS (.dmg，universal) 与 Windows 安装向导 (-setup.exe)。引擎已全面上云，安装即用，Codex 风格工作台双端一致，支持应用内自动更新。"
           releaseDraft: true
           prerelease: false
           args: ${{ matrix.args }}
+
+  publish-release:
+    # 两个平台都构建成功后才转正 Release：
+    # updater 端点走 releases/latest/download/latest.json，草稿不算 latest
+    needs: build-desktop
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Publish release (draft -> latest)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          gh release edit "$TAG" --draft=false
+          echo "Published https://github.com/${GH_REPO}/releases/tag/${TAG}"

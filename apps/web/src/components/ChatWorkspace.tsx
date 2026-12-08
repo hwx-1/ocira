@@ -76,12 +76,12 @@ export function ChatWorkspace({
   return (
     <div className="max-w-4xl mx-auto px-4 py-6 flex flex-col gap-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <p className="text-body text-muted-foreground">多模型对话 · 统一经桌面端 Daemon 模型池路由</p>
+        <p className="text-body text-muted-foreground">多模型对话 · 统一经云端引擎模型池路由</p>
       </div>
 
       {!daemonConnected && (
         <div className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-caption text-amber-700">
-          未连接桌面端 Daemon：对话推理需经本地模型池路由，请先启动 Daemon（pnpm daemon:dev）并确认连接。
+          未连接云端引擎：请先在「账号与设备」页登录云端账号，并确认云端引擎已接入。
         </div>
       )}
 
@@ -105,7 +105,7 @@ export function ChatWorkspace({
             <div className="flex h-full flex-col items-center justify-center gap-2 text-center text-body text-muted-foreground">
               <Cpu className="h-8 w-8 text-[var(--gray-7)]" />
               <p className="max-w-md">
-                选择模型（或保持智能路由）后直接提问；若需修改本地项目代码或执行终端命令，请切换至「桌面控制与审批」。
+                选择模型（或保持智能路由）后直接提问；若需修改项目代码或执行终端命令，请切换至「云端控制与审批」。
               </p>
             </div>
           ) : (

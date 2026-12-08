@@ -6,7 +6,7 @@
  *   node scripts/release.mjs --version 0.2.1 --notes "更新说明"
  *   node scripts/release.mjs --version 0.2.0 --no-publish --no-commit   # 只构建签名留档
  *
- * 流程：bump 三处版本 → commit+push → build sidecar + tauri（自动签名 updater 产物）
+ * 流程：bump 三处版本 → commit+push → tauri build（自动签名 updater 产物）
  *       → 收集 .app.tar.gz/.sig/dmg → 生成 latest.json → gh release 上传 → push tag。
  *
  * 签名私钥：~/.myagent/updater.key（不入库）；发布凭证复用 git credential 中存储的 GitHub PAT。
@@ -62,7 +62,7 @@ if (!flag("--no-commit")) {
   run(`git push origin HEAD`);
 }
 
-// 3. 构建 sidecar + Tauri  bundle（updater 产物自动签名）
+// 3. 构建 Tauri bundle（updater 产物自动签名）
 if (!fs.existsSync(KEY_PATH)) {
   console.error(`[release] 缺少签名私钥 ${KEY_PATH}，先运行: pnpm --filter @myagent/desktop exec tauri signer generate -w ${KEY_PATH} -p ""`);
   process.exit(1);
@@ -73,7 +73,6 @@ const signEnv = {
   TAURI_SIGNING_PRIVATE_KEY_PATH: KEY_PATH,
   TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
 };
-run(`pnpm --filter @myagent/desktop build:sidecar`, { env: signEnv });
 // 清理上次失败构建残留的 DMG 挂载（只卸载本项目 target 目录产生的镜像，不动用户其他卷）
 try {
   const info = execSync("hdiutil info", { encoding: "utf8" });

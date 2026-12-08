@@ -87,9 +87,9 @@ export function ChangesPanel(props: ChangesPanelProps) {
             )}
             {wtState === "active" && (
               <div className="approval-actions">
-                <button type="button" className="btn btn-primary" disabled={Boolean(worktreeBusy) || running} onClick={onApply} title="把任务分支变更暂存到本地工作区（不自动提交）">
+                <button type="button" className="btn btn-primary" disabled={Boolean(worktreeBusy) || running} onClick={onApply} title="把任务分支变更暂存到主工作区（不自动提交）">
                   {worktreeBusy === "apply" ? <Loader2 size={13} className="spin" /> : <GitMerge size={13} />}
-                  应用到本地
+                  应用到工作区
                 </button>
                 <button type="button" className="btn btn-danger-outline" disabled={Boolean(worktreeBusy) || running} onClick={onDiscard} title="删除工作树与任务分支（不可恢复）">
                   {worktreeBusy === "discard" ? <Loader2 size={13} className="spin" /> : <Trash2 size={13} />}

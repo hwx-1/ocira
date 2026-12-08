@@ -51,8 +51,8 @@ const CAPABILITIES = [
   },
   {
     icon: Lock,
-    title: "本地沙箱隔离",
-    body: "每个专家只能访问白名单内的工具。路径越界与危险命令在物理层面被拦截，代码不出本机。"
+    title: "云端沙箱隔离",
+    body: "每个专家只能访问白名单内的工具。路径越界与危险命令在物理层面被拦截，执行环境按账号硬隔离。"
   },
   {
     icon: Smartphone,
@@ -96,7 +96,7 @@ export function LandingShowcase({ onEnterWorkspace }: LandingShowcaseProps) {
       <section className="max-w-6xl mx-auto px-4 pt-20 pb-16 text-center">
         <p className="mb-5 inline-flex items-center gap-2 rounded-full border border-border bg-background px-3 py-1 text-caption text-foreground-secondary">
           <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
-          云端大脑 · 本地执行引擎
+          云端大脑 · 云端执行引擎
         </p>
 
         <h1 className="mx-auto max-w-3xl text-balance text-display font-semibold text-foreground">
@@ -106,7 +106,7 @@ export function LandingShowcase({ onEnterWorkspace }: LandingShowcaseProps) {
         </h1>
 
         <p className="mx-auto mt-5 max-w-xl text-pretty text-lead text-muted-foreground">
-          云端多模型协同思考，代码与终端在你的本地沙箱执行。高危操作实时推送到手机，一键审批后继续。
+          云端多模型协同思考，代码与终端在云端沙箱执行。高危操作实时推送到手机，一键审批后继续。
         </p>
 
         <div className="mt-10 flex flex-wrap items-center justify-center gap-3">
@@ -305,9 +305,9 @@ export function LandingShowcase({ onEnterWorkspace }: LandingShowcaseProps) {
       <section className="max-w-6xl mx-auto px-4 py-16">
         <div className="max-w-2xl space-y-3">
           <p className="text-caption font-medium text-muted-foreground">版本与定价</p>
-          <h2 className="text-display-sm font-semibold tracking-tight">开源自用，或云端全托管</h2>
+          <h2 className="text-display-sm font-semibold tracking-tight">云端全托管，开箱即用</h2>
           <p className="text-lead text-muted-foreground">
-            自带 API Key 免费本地运行，也可切换官方聚合模型池与公网穿透服务。
+            引擎与模型池全部运行在云端，登录账号即可使用，按算力点计费。
           </p>
         </div>
 
@@ -316,12 +316,12 @@ export function LandingShowcase({ onEnterWorkspace }: LandingShowcaseProps) {
             <CardHeader>
               <CardTitle className="flex items-center gap-2 text-title-sm">
                 <Laptop className="h-4 w-4" />
-                个人自用版
+                个人版
               </CardTitle>
-              <CardDescription>完全本地运行，自带 API Key，无费用与调用限制。</CardDescription>
+              <CardDescription>云端引擎全托管，免费模型档满足日常轻量使用。</CardDescription>
             </CardHeader>
             <CardContent className="space-y-2 text-body text-foreground-secondary">
-              <div className="flex items-center gap-2"><CheckCircle2 className="h-4 w-4 text-emerald-600" /><span>本地 Daemon 与沙箱执行</span></div>
+              <div className="flex items-center gap-2"><CheckCircle2 className="h-4 w-4 text-emerald-600" /><span>云端引擎与沙箱执行</span></div>
               <div className="flex items-center gap-2"><CheckCircle2 className="h-4 w-4 text-emerald-600" /><span>自定义 AI 专家 Markdown 配置</span></div>
               <div className="flex items-center gap-2"><CheckCircle2 className="h-4 w-4 text-emerald-600" /><span>CLI / Web / 手机端远程审批</span></div>
             </CardContent>
@@ -350,7 +350,7 @@ export function LandingShowcase({ onEnterWorkspace }: LandingShowcaseProps) {
           <div className="flex items-center gap-2 text-body text-foreground">
             <ShieldCheck className="h-4 w-4" />
             <span className="font-semibold">MyAgent Platform</span>
-            <span className="text-muted-foreground">· 云端大脑与本地执行引擎</span>
+            <span className="text-muted-foreground">· 云端大脑与云端执行引擎</span>
           </div>
           <p className="text-caption text-muted-foreground">安全沙箱隔离规范 · 模型服务合规预留接口</p>
         </div>
