@@ -115,7 +115,7 @@ export function LandingShowcase({ onEnterWorkspace }: LandingShowcaseProps) {
             <ArrowRight className="h-4 w-4" />
           </Button>
           <Button size="lg" variant="outline" asChild className="gap-2 w-full sm:w-auto">
-            <a href={webConfig.downloads.macArm64}>
+            <a href={webConfig.downloads.macUniversal}>
               <Download className="h-4 w-4" />
               macOS (.dmg)
             </a>
