@@ -1,4 +1,4 @@
-export type WorkspaceTab = "landing" | "chat" | "remote-daemon" | "jobs" | "model-pool" | "account";
+export type WorkspaceTab = "landing" | "chat" | "remote-daemon" | "jobs" | "model-pool" | "billing" | "account";
 
 export const TAB_HASH: Record<WorkspaceTab, string> = {
   landing: "",
@@ -6,6 +6,7 @@ export const TAB_HASH: Record<WorkspaceTab, string> = {
   "remote-daemon": "#console",
   jobs: "#jobs",
   "model-pool": "#models",
+  billing: "#billing",
   account: "#account"
 };
 
@@ -14,6 +15,7 @@ export function tabFromHash(hash: string): WorkspaceTab {
   if (hash === "#console") return "remote-daemon";
   if (hash === "#jobs") return "jobs";
   if (hash === "#models") return "model-pool";
+  if (hash === "#billing") return "billing";
   if (hash === "#account") return "account";
   return "landing";
 }

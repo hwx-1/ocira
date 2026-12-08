@@ -72,7 +72,10 @@ export const relayConfig = {
     barkServer: process.env.BARK_SERVER || "https://api.day.app",
     /** 审批推送里附带的直达链接基准（默认跳 Web 审批中心） */
     approvalLinkBase: process.env.APPROVAL_LINK_BASE || ""
-  }
+  },
+
+  /** 管理端密钥（生成兑换码 / 调账 / 人工完成订单）；空 = 管理端接口全部关闭 */
+  adminApiKey: process.env.ADMIN_API_KEY || ""
 };
 
 export type RelayConfig = typeof relayConfig;

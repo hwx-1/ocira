@@ -10,6 +10,7 @@ import { CLOUD_SESSION_EVENT, loadConnMode, saveConnMode, type ConnMode } from "
 import { TAB_HASH, tabFromHash, rpcErrorMessage, type WorkspaceTab } from "@/lib/workspace-tabs";
 import type { VisualDagNode } from "@/components/DagVisualizer";
 import { AccountPanel } from "@/components/AccountPanel";
+import { BillingPanel } from "@/components/BillingPanel";
 import { AppHeader } from "@/components/AppHeader";
 import { ChatWorkspace } from "@/components/ChatWorkspace";
 import { DaemonConsole, type ActiveTaskItem, type PendingApprovalItem } from "@/components/DaemonConsole";
@@ -316,6 +317,8 @@ export default function HomePage() {
           onManageModels={() => switchTab("model-pool")}
         />
       )}
+
+      {activeTab === "billing" && <BillingPanel onGoAccount={() => switchTab("account")} />}
 
       {activeTab === "account" && (
         <AccountPanel connMode={connMode} onConnModeChange={handleConnModeChange} />

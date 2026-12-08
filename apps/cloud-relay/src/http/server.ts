@@ -1,7 +1,11 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { CLOUD_ERRORS, CloudLogoutInputSchema, CloudOAuthExchangeInputSchema, CloudRefreshInputSchema } from "@myagent/protocol-sdk";
+import { timingSafeEqual } from "node:crypto";
+import { BILLING_ERRORS, CLOUD_ERRORS, CloudLogoutInputSchema, CloudOAuthExchangeInputSchema, CloudRefreshInputSchema } from "@myagent/protocol-sdk";
+import { AiGateway } from "../ai/gateway.js";
 import { AccountService, CloudApiError } from "../auth/service.js";
 import { verifyAccessToken } from "../auth/tokens.js";
+import { BillingService } from "../billing/service.js";
+import { BILLING_PLANS } from "../billing/plans.js";
 import { relayConfig } from "../config.js";
 import { applyCors } from "../push/notifier.js";
 
@@ -78,9 +82,11 @@ interface Route {
   pattern: RegExp;
   keys: string[];
   handler: Handler;
+  /** true = 跳过统一 JSON body 解析（流式网关自行读原始 body，上限更大） */
+  rawBody?: boolean;
 }
 
-function route(method: string, path: string, handler: Handler): Route {
+function route(method: string, path: string, handler: Handler, opts?: { rawBody?: boolean }): Route {
   const keys: string[] = [];
   const pattern = new RegExp(
     "^" +
@@ -90,10 +96,30 @@ function route(method: string, path: string, handler: Handler): Route {
       }) +
       "$"
   );
-  return { method, pattern, keys, handler };
+  return { method, pattern, keys, handler, rawBody: opts?.rawBody };
 }
 
-export function createHttpServer(accounts: AccountService): Server {
+function queryLimit(req: IncomingMessage, fallback: number): number {
+  const url = new URL(req.url ?? "/", "http://localhost");
+  const raw = Number(url.searchParams.get("limit") ?? fallback);
+  return Number.isFinite(raw) && raw > 0 ? raw : fallback;
+}
+
+/** 管理端鉴权：x-admin-key 与 ADMIN_API_KEY 恒时比较；未配置密钥则整体关闭 */
+function requireAdmin(ctx: RequestContext) {
+  const expected = relayConfig.adminApiKey;
+  const provided = String(ctx.req.headers["x-admin-key"] ?? "");
+  if (!expected || !provided) {
+    throw new CloudApiError(BILLING_ERRORS.ADMIN_UNAUTHORIZED, 401, "管理端未启用或密钥缺失");
+  }
+  const a = Buffer.from(provided);
+  const b = Buffer.from(expected);
+  if (a.length !== b.length || !timingSafeEqual(a, b)) {
+    throw new CloudApiError(BILLING_ERRORS.ADMIN_UNAUTHORIZED, 401, "管理端密钥错误");
+  }
+}
+
+export function createHttpServer(accounts: AccountService, billing: BillingService, gateway: AiGateway): Server {
   const routes: Route[] = [
     route("GET", "/healthz", async (ctx) => sendJson(ctx.res, 200, { status: "alive", ts: Date.now() })),
 
@@ -170,6 +196,72 @@ export function createHttpServer(accounts: AccountService): Server {
     route("PUT", "/v1/push", async (ctx) => {
       const userId = await requireUser(ctx);
       sendJson(ctx.res, 200, await accounts.savePushSettings(userId, ctx.body));
+    }),
+
+    // ---------- 商业化计费 ----------
+    route("GET", "/v1/billing/plans", async (ctx) => {
+      sendJson(ctx.res, 200, { plans: BILLING_PLANS });
+    }),
+    route("GET", "/v1/billing/overview", async (ctx) => {
+      const userId = await requireUser(ctx);
+      sendJson(ctx.res, 200, { ...(await billing.overview(userId)), pricing: gateway.getPricing() });
+    }),
+    route("GET", "/v1/billing/usage", async (ctx) => {
+      const userId = await requireUser(ctx);
+      sendJson(ctx.res, 200, { usage: await billing.listUsage(userId, queryLimit(ctx.req, 50)) });
+    }),
+    route("GET", "/v1/billing/ledger", async (ctx) => {
+      const userId = await requireUser(ctx);
+      sendJson(ctx.res, 200, { ledger: await billing.listLedger(userId, queryLimit(ctx.req, 50)) });
+    }),
+    route("POST", "/v1/billing/redeem", async (ctx) => {
+      assertRateLimit(ctx.req);
+      const userId = await requireUser(ctx);
+      sendJson(ctx.res, 200, await billing.redeem(userId, ctx.body));
+    }),
+    route("POST", "/v1/billing/orders", async (ctx) => {
+      const userId = await requireUser(ctx);
+      const productId = String(ctx.body.productId ?? "");
+      sendJson(ctx.res, 200, await billing.createOrder(userId, productId));
+    }),
+    route("GET", "/v1/billing/orders", async (ctx) => {
+      const userId = await requireUser(ctx);
+      sendJson(ctx.res, 200, { orders: await billing.listOrders(userId, queryLimit(ctx.req, 20)) });
+    }),
+
+    // ---------- official-cloud 云网关（OpenAI 兼容） ----------
+    route("GET", "/v1/ai/models", async (ctx) => {
+      await gateway.handleModels(ctx.req, ctx.res);
+    }),
+    route(
+      "POST",
+      "/v1/ai/chat/completions",
+      async (ctx) => {
+        await gateway.handleChat(ctx.req, ctx.res);
+      },
+      { rawBody: true }
+    ),
+
+    // ---------- 管理端（ADMIN_API_KEY） ----------
+    route("POST", "/v1/admin/redeem-codes", async (ctx) => {
+      requireAdmin(ctx);
+      sendJson(ctx.res, 200, await billing.adminCreateRedeemCodes(ctx.body));
+    }),
+    route("GET", "/v1/admin/redeem-codes", async (ctx) => {
+      requireAdmin(ctx);
+      sendJson(ctx.res, 200, { codes: await billing.adminListRedeemCodes(queryLimit(ctx.req, 100)) });
+    }),
+    route("POST", "/v1/admin/users/:id/balance", async (ctx) => {
+      requireAdmin(ctx);
+      const amount = Number(ctx.body.amount);
+      if (!Number.isInteger(amount) || amount === 0) {
+        throw new CloudApiError(-32602, 400, "amount 必须为非零整数");
+      }
+      sendJson(ctx.res, 200, await billing.adminAdjustBalance(ctx.params.id, amount, ctx.body.note ? String(ctx.body.note) : undefined));
+    }),
+    route("POST", "/v1/admin/orders/:id/complete", async (ctx) => {
+      requireAdmin(ctx);
+      sendJson(ctx.res, 200, await billing.adminCompleteOrder(ctx.params.id));
     })
   ];
 
@@ -188,7 +280,7 @@ export function createHttpServer(accounts: AccountService): Server {
         if (!match) continue;
         const params: Record<string, string> = {};
         r.keys.forEach((key, i) => (params[key] = decodeURIComponent(match[i + 1])));
-        const body = await readBody(req);
+        const body = r.rawBody ? {} : await readBody(req);
         await r.handler({ req, res, params, body });
         return;
       }

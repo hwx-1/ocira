@@ -1,4 +1,10 @@
 import type {
+  BillingLedgerRow,
+  BillingOrder,
+  BillingOverview,
+  BillingPlan,
+  BillingRedeemResult,
+  BillingUsageRow,
   CloudCreateDeviceInput,
   CloudCreateDeviceResult,
   CloudDevice,
@@ -66,7 +72,21 @@ export const cloudApi = {
   getPushSettings: (token: string) => request<CloudPushSettings>("/v1/push", { token }),
 
   savePushSettings: (token: string, settings: CloudPushSettings) =>
-    request<CloudPushSettings>("/v1/push", { method: "PUT", body: settings, token })
+    request<CloudPushSettings>("/v1/push", { method: "PUT", body: settings, token }),
+
+  // ---------- 商业化计费 ----------
+
+  billingPlans: () => request<{ plans: BillingPlan[] }>("/v1/billing/plans"),
+
+  billingOverview: (token: string) => request<BillingOverview>("/v1/billing/overview", { token }),
+
+  billingUsage: (token: string, limit = 50) => request<{ usage: BillingUsageRow[] }>(`/v1/billing/usage?limit=${limit}`, { token }),
+
+  billingLedger: (token: string, limit = 30) => request<{ ledger: BillingLedgerRow[] }>(`/v1/billing/ledger?limit=${limit}`, { token }),
+
+  billingRedeem: (token: string, code: string) => request<BillingRedeemResult>("/v1/billing/redeem", { body: { code }, token }),
+
+  billingOrders: (token: string) => request<{ orders: BillingOrder[] }>("/v1/billing/orders", { token })
 };
 
 /** 取有效 accessToken：临期（<60s）自动用 refreshToken 静默续期 */

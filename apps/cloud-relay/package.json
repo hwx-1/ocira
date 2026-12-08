@@ -10,6 +10,7 @@
     "typecheck": "tsc --noEmit",
     "start": "node --env-file-if-exists=.env dist/index.js",
     "smoke": "node scripts/smoke-relay.mjs",
+    "smoke:billing": "node scripts/smoke-billing.mjs",
     "check:prod": "node --env-file-if-exists=.env scripts/preflight.mjs"
   },
   "dependencies": {

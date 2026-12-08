@@ -1,6 +1,6 @@
 "use client";
 
-import { Activity, Globe, Layers, MessageSquare, ShieldAlert, Terminal, UserRound } from "lucide-react";
+import { Activity, Globe, Layers, MessageSquare, ShieldAlert, Terminal, UserRound, Wallet } from "lucide-react";
 import { webConfig } from "@/lib/app-config";
 import type { WorkspaceTab } from "@/lib/workspace-tabs";
 import { Button } from "@/components/ui/button";
@@ -27,6 +27,7 @@ function NavTabs({ activeTab, daemonConnected, onSelect, variant }: NavTabsProps
     },
     { tab: "jobs" as const, label: variant === "mobile" ? "后台任务" : "后台任务", icon: Activity },
     { tab: "model-pool" as const, label: variant === "mobile" ? "模型池" : "模型池", icon: Layers },
+    { tab: "billing" as const, label: variant === "mobile" ? "账单" : "账单与订阅", icon: Wallet },
     { tab: "account" as const, label: variant === "mobile" ? "账号" : "账号与设备", icon: UserRound }
   ];
 
