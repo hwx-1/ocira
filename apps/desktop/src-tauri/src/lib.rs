@@ -26,6 +26,8 @@ fn daemon_already_running() -> bool {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
         .manage(SidecarState(Mutex::new(None)))
         .setup(|app| {
             // 1. 启动后台 Agent Daemon Sidecar 守护进程（若已有服务化实例在监听则直接复用）

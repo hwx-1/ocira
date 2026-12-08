@@ -1,0 +1,164 @@
+import React, { useCallback, useEffect, useState } from "react";
+import { getVersion } from "@tauri-apps/api/app";
+import { check, type Update } from "@tauri-apps/plugin-updater";
+import { relaunch } from "@tauri-apps/plugin-process";
+import { ArrowUpCircle, Loader2, RefreshCw, X } from "lucide-react";
+
+/** Tauri 壳内才走真实更新器；mock.html 预览走演示后端；纯 web 部署隐藏 */
+const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+const isMockPreview = typeof window !== "undefined" && window.location.pathname.includes("mock.html");
+
+type Phase = "idle" | "checking" | "available" | "downloading" | "ready" | "error";
+
+interface UpdateLike {
+  version: string;
+  body?: string;
+  downloadAndInstall: (onEvent: (ev: { event: string; data?: { contentLength?: number; chunkLength?: number } }) => void) => Promise<void>;
+}
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/** mock 预览演示后端：模拟检查到新版本与下载进度 */
+const mockUpdate: UpdateLike = {
+  version: "0.3.0",
+  body: "演示更新包：群聊协作 + 应用内更新链路",
+  async downloadAndInstall(onEvent) {
+    onEvent({ event: "Started", data: { contentLength: 24_000_000 } });
+    for (let i = 0; i < 10; i++) {
+      await sleep(140);
+      onEvent({ event: "Progress", data: { chunkLength: 2_400_000 } });
+    }
+    onEvent({ event: "Finished" });
+  }
+};
+
+/**
+ * 应用内更新横幅：启动时静默检查 GitHub Releases 的 latest.json；
+ * 发现新版本 → 下载（带进度）→ 安装 → 一键重启完成更新。
+ */
+export function UpdateBanner() {
+  const [phase, setPhase] = useState<Phase>("idle");
+  const [update, setUpdate] = useState<UpdateLike | null>(null);
+  const [current, setCurrent] = useState("");
+  const [percent, setPercent] = useState(0);
+  const [error, setError] = useState<string | null>(null);
+  const [dismissed, setDismissed] = useState(false);
+
+  const doCheck = useCallback(async () => {
+    if (!isTauri && !isMockPreview) return;
+    setPhase("checking");
+    setError(null);
+    setDismissed(false);
+    try {
+      if (isMockPreview) {
+        setCurrent("0.2.0");
+        setUpdate(mockUpdate);
+        setPhase("available");
+        return;
+      }
+      setCurrent(await getVersion());
+      const found: Update | null = await check();
+      if (found) {
+        setUpdate(found as unknown as UpdateLike);
+        setPhase("available");
+      } else {
+        setUpdate(null);
+        setPhase("idle");
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+      setPhase("error");
+    }
+  }, []);
+
+  useEffect(() => {
+    void doCheck();
+    const manual = () => void doCheck();
+    window.addEventListener("myagent:check-update", manual);
+    return () => window.removeEventListener("myagent:check-update", manual);
+  }, [doCheck]);
+
+  const install = async () => {
+    if (!update) return;
+    setPhase("downloading");
+    setPercent(0);
+    let total = 0;
+    let done = 0;
+    try {
+      await update.downloadAndInstall((ev) => {
+        if (ev.event === "Started") total = ev.data?.contentLength ?? 0;
+        else if (ev.event === "Progress") {
+          done += ev.data?.chunkLength ?? 0;
+          if (total > 0) setPercent(Math.min(99, Math.round((done / total) * 100)));
+        } else if (ev.event === "Finished") setPercent(100);
+      });
+      setPhase("ready");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+      setPhase("error");
+    }
+  };
+
+  const restart = async () => {
+    if (isMockPreview) {
+      window.location.reload();
+      return;
+    }
+    await relaunch();
+  };
+
+  if ((!isTauri && !isMockPreview) || dismissed || phase === "idle" || phase === "checking") return null;
+
+  return (
+    <div className="update-banner" role="status">
+      {phase === "available" && update && (
+        <>
+          <ArrowUpCircle size={15} color="#d97706" />
+          <span className="update-text">
+            发现新版本 <b>v{update.version}</b>
+            {current && <span className="update-cur">（当前 v{current}）</span>}
+            {update.body ? ` · ${update.body.slice(0, 60)}` : ""}
+          </span>
+          <button type="button" className="btn btn-primary" onClick={() => void install()}>
+            下载并更新
+          </button>
+          <button type="button" className="icon-btn" title="稍后提醒" onClick={() => setDismissed(true)}>
+            <X size={12} />
+          </button>
+        </>
+      )}
+      {phase === "downloading" && (
+        <>
+          <Loader2 size={14} className="spin" color="#5d5d5d" />
+          <span className="update-text">正在下载并安装 v{update?.version}…</span>
+          <span className="update-progress">
+            <span className="update-progress-fill" style={{ width: `${percent}%` }} />
+          </span>
+          <span className="update-cur">{percent}%</span>
+        </>
+      )}
+      {phase === "ready" && (
+        <>
+          <ArrowUpCircle size={15} color="#1a7f37" />
+          <span className="update-text">v{update?.version} 已安装，重启后生效</span>
+          <button type="button" className="btn btn-primary" onClick={() => void restart()}>
+            <RefreshCw size={12} />
+            立即重启
+          </button>
+        </>
+      )}
+      {phase === "error" && (
+        <>
+          <X size={14} color="#cf222e" />
+          <span className="update-text">检查更新失败：{error}</span>
+          <button type="button" className="btn" onClick={() => void doCheck()}>
+            重试
+          </button>
+          <button type="button" className="icon-btn" onClick={() => setDismissed(true)}>
+            <X size={12} />
+          </button>
+        </>
+      )}
+    </div>
+  );
+}

@@ -12,6 +12,7 @@ import {
   LogOut,
   MessageSquare,
   Package,
+  RefreshCw,
   Shapes,
   SquarePen,
   Users,
@@ -237,6 +238,14 @@ export function Sidebar(props: SidebarProps) {
           <span className="account-name" title={deviceName}>
             {deviceName || "本机设备"}
           </span>
+          <button
+            type="button"
+            className="icon-btn"
+            title="检查应用更新"
+            onClick={() => window.dispatchEvent(new CustomEvent("myagent:check-update"))}
+          >
+            <RefreshCw size={14} />
+          </button>
           <button type="button" className="icon-btn" onClick={onLogout} disabled={busy} title="退出登录">
             <LogOut size={14} />
           </button>

@@ -22,3 +22,6 @@ DerivedData/
 
 # Logs
 *.log
+
+# 发布产物留档（大文件不入库）
+release/
