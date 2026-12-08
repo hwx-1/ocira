@@ -87,7 +87,7 @@ export function AppHeader({ activeTab, daemonConnected, approvalCount, onSelect 
             <Terminal className="h-3.5 w-3.5" />
           </div>
           <div className="leading-tight">
-            <div className="text-sm font-semibold tracking-tight">MyAgent</div>
+            <div className="text-sm font-semibold tracking-tight">Ocira</div>
             <div className="text-[10px] text-muted-foreground">
               {webConfig.mode === "personal" ? "Personal Dev" : "Cloud Edition"}
             </div>

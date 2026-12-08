@@ -38,7 +38,7 @@ export function LoginPage({ busy, error, onSubmit }: LoginPageProps) {
           <path d="M4.2 16.5l15.6-9" />
         </svg>
         <div style={{ textAlign: "center" }}>
-          <div style={{ fontSize: 17, fontWeight: 600, lineHeight: 1.3 }}>MyAgent 桌面端</div>
+          <div style={{ fontSize: 17, fontWeight: 600, lineHeight: 1.3 }}>Ocira 桌面端</div>
           <div style={{ fontSize: 12, color: "var(--text-tertiary)", marginTop: 2 }}>云端 Agent 执行引擎 · 跨端远程审批</div>
         </div>
       </div>

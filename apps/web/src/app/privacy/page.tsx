@@ -1,8 +1,8 @@
 import type { Metadata } from "next";
 
 export const metadata: Metadata = {
-  title: "隐私政策 — MyAgent",
-  description: "MyAgent 隐私政策：我们收集哪些数据、如何使用与保护你的信息。"
+  title: "隐私政策 — Ocira",
+  description: "Ocira 隐私政策：我们收集哪些数据、如何使用与保护你的信息。"
 };
 
 const EFFECTIVE_DATE = "2026年12月8日";
@@ -15,7 +15,7 @@ export default function PrivacyPage() {
       <p className="mt-2 text-sm text-[color:var(--muted-foreground)]">生效日期：{EFFECTIVE_DATE}</p>
 
       <p className="mt-6">
-        MyAgent（以下简称“本服务”，站点 app.hwxzi.top 与中继服务 relay.hwxzi.top）尊重并保护你的个人隐私。
+        Ocira（以下简称“本服务”，站点 app.hwxzi.top 与中继服务 relay.hwxzi.top）尊重并保护你的个人隐私。
         本政策说明我们收集哪些信息、如何使用与存储这些信息，以及你享有的权利。
       </p>
 
@@ -60,7 +60,7 @@ export default function PrivacyPage() {
       </p>
 
       <p className="mt-10 text-sm text-[color:var(--muted-foreground)]">
-        <a className="underline" href="/">返回 MyAgent 首页</a>
+        <a className="underline" href="/">返回 Ocira 首页</a>
       </p>
     </main>
   );

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * MyAgent 桌面端版本发布流水线（macOS host）。
+ * Ocira 桌面端版本发布流水线（macOS host）。
  *
  * 用法：
  *   node scripts/release.mjs --version 0.2.1 --notes "更新说明"
@@ -31,7 +31,7 @@ const opt = (name, dflt) => {
   return i >= 0 && argv[i + 1] ? argv[i + 1] : dflt;
 };
 const version = opt("--version");
-const notes = opt("--notes", `MyAgent v${version}`);
+const notes = opt("--notes", `Ocira v${version}`);
 if (!version || !/^\d+\.\d+\.\d+$/.test(version)) {
   console.error("用法: node scripts/release.mjs --version <x.y.z> [--notes ...] [--no-publish] [--no-commit]");
   process.exit(1);
@@ -105,7 +105,7 @@ if (!platformKey) {
   process.exit(1);
 }
 const macosDir = path.join(bundleDir, "macos");
-const tar = path.join(macosDir, "MyAgent.app.tar.gz");
+const tar = path.join(macosDir, "Ocira.app.tar.gz");
 const sig = `${tar}.sig`;
 if (!fs.existsSync(tar) || !fs.existsSync(sig)) {
   console.error("[release] 未找到 updater 产物（.app.tar.gz / .sig），检查 bundle.createUpdaterArtifacts 与签名环境变量");
@@ -117,8 +117,8 @@ const dmg = fs.existsSync(path.join(bundleDir, "dmg"))
 
 const outDir = path.join(ROOT, "release", tag);
 fs.mkdirSync(outDir, { recursive: true });
-fs.copyFileSync(tar, path.join(outDir, "MyAgent.app.tar.gz"));
-fs.copyFileSync(sig, path.join(outDir, "MyAgent.app.tar.gz.sig"));
+fs.copyFileSync(tar, path.join(outDir, "Ocira.app.tar.gz"));
+fs.copyFileSync(sig, path.join(outDir, "Ocira.app.tar.gz.sig"));
 if (dmg) fs.copyFileSync(dmg, path.join(outDir, path.basename(dmg)));
 
 // 5. latest.json（Tauri updater 端点 manifest）
@@ -129,7 +129,7 @@ const manifest = {
   platforms: {
     [platformKey]: {
       signature: fs.readFileSync(sig, "utf8").trim(),
-      url: `https://github.com/${REPO}/releases/download/${tag}/MyAgent.app.tar.gz`
+      url: `https://github.com/${REPO}/releases/download/${tag}/Ocira.app.tar.gz`
     }
   }
 };
@@ -145,12 +145,12 @@ if (!flag("--no-publish")) {
     process.exit(1);
   }
   const ghEnv = { ...process.env, GH_TOKEN: token };
-  const assets = [path.join(outDir, "MyAgent.app.tar.gz"), path.join(outDir, "MyAgent.app.tar.gz.sig"), path.join(outDir, "latest.json"), ...(dmg ? [path.join(outDir, path.basename(dmg))] : [])];
+  const assets = [path.join(outDir, "Ocira.app.tar.gz"), path.join(outDir, "Ocira.app.tar.gz.sig"), path.join(outDir, "latest.json"), ...(dmg ? [path.join(outDir, path.basename(dmg))] : [])];
   const exists = execSync(`gh release view ${tag} --repo ${REPO} >/dev/null 2>&1 && echo yes || echo no`, { encoding: "utf8", env: ghEnv }).trim();
   if (exists === "yes") {
     run(`gh release upload ${tag} --repo ${REPO} --clobber ${assets.map((a) => `"${a}"`).join(" ")}`, { env: ghEnv });
   } else {
-    run(`gh release create ${tag} --repo ${REPO} --target main --title "MyAgent ${tag}" --notes "${notes.replace(/"/g, '\\"')}" ${assets.map((a) => `"${a}"`).join(" ")}`, { env: ghEnv });
+    run(`gh release create ${tag} --repo ${REPO} --target main --title "Ocira ${tag}" --notes "${notes.replace(/"/g, '\\"')}" ${assets.map((a) => `"${a}"`).join(" ")}`, { env: ghEnv });
   }
   run(`git tag -f ${tag}`);
   run(`git push origin ${tag} --force`);

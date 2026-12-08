@@ -62,7 +62,7 @@ jobs:
         with:
           projectPath: apps/desktop
           tagName: v__VERSION__
-          releaseName: "MyAgent Desktop v__VERSION__"
+          releaseName: "Ocira Desktop v__VERSION__"
           releaseBody: "跨平台原生桌面安装包：macOS (.dmg，universal) 与 Windows 安装向导 (-setup.exe)。引擎已全面上云，安装即用，Codex 风格工作台双端一致，支持应用内自动更新。"
           releaseDraft: true
           prerelease: false

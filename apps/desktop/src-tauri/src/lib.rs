@@ -13,8 +13,8 @@ pub fn run() {
         .setup(|app| {
             // 创建系统托盘菜单（macOS 顶部状态栏 / Windows 右下角托盘）
             // 引擎已全面上云：桌面壳不再拉起本地 Sidecar，业务经云端中继连接
-            let show_i = MenuItem::with_id(app, "show", "打开 MyAgent 面板", true, None::<&str>)?;
-            let quit_i = MenuItem::with_id(app, "quit", "退出 MyAgent", true, None::<&str>)?;
+            let show_i = MenuItem::with_id(app, "show", "打开 Ocira 面板", true, None::<&str>)?;
+            let quit_i = MenuItem::with_id(app, "quit", "退出 Ocira", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&show_i, &quit_i])?;
 
             let _tray = TrayIconBuilder::new()

@@ -352,7 +352,7 @@ export function LandingShowcase({ onEnterWorkspace }: LandingShowcaseProps) {
         <div className="max-w-6xl mx-auto flex flex-col items-center gap-2 px-4 py-10 text-center">
           <div className="flex items-center gap-2 text-body text-foreground">
             <ShieldCheck className="h-4 w-4" />
-            <span className="font-semibold">MyAgent Platform</span>
+            <span className="font-semibold">Ocira</span>
             <span className="text-muted-foreground">· 云端大脑与云端执行引擎</span>
           </div>
           <p className="text-caption text-muted-foreground">安全沙箱隔离规范 · 模型服务合规预留接口</p>

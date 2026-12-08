@@ -1,8 +1,8 @@
 import type { Metadata } from "next";
 
 export const metadata: Metadata = {
-  title: "服务条款 — MyAgent",
-  description: "MyAgent 服务条款：账号、可接受使用、服务可用性与责任限制。"
+  title: "服务条款 — Ocira",
+  description: "Ocira 服务条款：账号、可接受使用、服务可用性与责任限制。"
 };
 
 const EFFECTIVE_DATE = "2026年12月8日";
@@ -15,7 +15,7 @@ export default function TermsPage() {
       <p className="mt-2 text-sm text-[color:var(--muted-foreground)]">生效日期：{EFFECTIVE_DATE}</p>
 
       <p className="mt-6">
-        欢迎使用 MyAgent（以下简称“本服务”，站点 app.hwxzi.top 与中继服务 relay.hwxzi.top）。
+        欢迎使用 Ocira（以下简称“本服务”，站点 app.hwxzi.top 与中继服务 relay.hwxzi.top）。
         注册或使用本服务即表示你同意以下条款。
       </p>
 
@@ -57,7 +57,7 @@ export default function TermsPage() {
       </p>
 
       <p className="mt-10 text-sm text-[color:var(--muted-foreground)]">
-        <a className="underline" href="/">返回 MyAgent 首页</a>
+        <a className="underline" href="/">返回 Ocira 首页</a>
       </p>
     </main>
   );

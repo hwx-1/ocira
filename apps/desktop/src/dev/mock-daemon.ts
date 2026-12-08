@@ -316,7 +316,7 @@ fsSeed("/Users/dev/projects/fitness-tracker/src", true);
 fsSeed("/Users/dev/projects/fitness-tracker/src/lib", true);
 fsSeed("/Users/dev/projects/fitness-tracker/src/lib/api.ts", false, "export async function fetchUser(id: string) {\n  const res = await fetch(`/api/users/${id}`);\n  return res.json();\n}\n");
 fsSeed("/Users/dev/projects/fitness-tracker/src/lib/api.test.ts", false, "import { describe, it, expect } from 'vitest';\n\ndescribe('fetchUser', () => {\n  it('returns user', async () => {\n    expect(true).toBe(true);\n  });\n});\n");
-fsSeed("/Users/dev/projects/fitness-tracker/README.md", false, "# fitness-tracker\n\nDemo project for MyAgent preview.\n");
+fsSeed("/Users/dev/projects/fitness-tracker/README.md", false, "# fitness-tracker\n\nDemo project for Ocira preview.\n");
 fsSeed("/Users/dev/projects/fitness-tracker/package.json", false, '{\n  "name": "fitness-tracker",\n  "version": "0.1.0"\n}\n');
 fsSeed("/Users/dev/projects/fitness-tracker/assets", true);
 fsSeed("/Users/dev/projects/fitness-tracker/assets/logo.png", false, "\u0000PNG\u0000\u0001binary-demo");
