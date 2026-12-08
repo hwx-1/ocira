@@ -37,7 +37,7 @@ interface AccountPanelProps {
   onConnModeChange: (mode: ConnMode) => void;
 }
 
-type AuthView = "login" | "register" | "verify";
+type AuthView = "login" | "register" | "verify" | "reset";
 
 /**
  * 账号与设备（商业化云端模式）：
@@ -164,6 +164,21 @@ export function AccountPanel({ connMode, onConnModeChange }: AccountPanelProps) 
       setNotice("验证码已重新发送");
     });
 
+  const handleForgot = () =>
+    run(async () => {
+      await cloudApi.forgotPassword(email);
+      setNotice("若该邮箱已注册，重置验证码已发送，10 分钟内有效");
+    });
+
+  const handleReset = () =>
+    run(async () => {
+      await cloudApi.resetPassword(email, code, password);
+      setCode("");
+      setPassword("");
+      setView("login");
+      setNotice("密码已重置，所有设备已下线，请用新密码登录");
+    });
+
   const handleLogout = () =>
     run(async () => {
       const session = loadCloudSession();
@@ -262,11 +277,11 @@ export function AccountPanel({ connMode, onConnModeChange }: AccountPanelProps) 
           <CardHeader className="pb-3">
             <CardTitle className="text-base flex items-center gap-2">
               <UserRound className="h-4 w-4" />
-              {view === "register" ? "注册云端账号" : view === "verify" ? "验证邮箱" : "登录云端账号"}
+              {view === "register" ? "注册云端账号" : view === "verify" ? "验证邮箱" : view === "reset" ? "重置密码" : "登录云端账号"}
             </CardTitle>
           </CardHeader>
           <CardContent className="space-y-3 max-w-md">
-            {view !== "verify" && (
+            {(view === "login" || view === "register") && (
               <>
                 <Input type="email" placeholder="邮箱" value={email} onChange={(e) => setEmail(e.target.value)} aria-label="邮箱" />
                 <Input
@@ -302,16 +317,69 @@ export function AccountPanel({ connMode, onConnModeChange }: AccountPanelProps) 
                     Google 登录
                   </Button>
                 </div>
+                <div className="flex items-center justify-between">
+                  <button
+                    type="button"
+                    className="text-caption text-muted-foreground hover:text-foreground underline underline-offset-2"
+                    onClick={() => {
+                      setView(view === "register" ? "login" : "register");
+                      setError(null);
+                      setNotice(null);
+                    }}
+                  >
+                    {view === "register" ? "已有账号？直接登录" : "没有账号？注册一个"}
+                  </button>
+                  {view === "login" && (
+                    <button
+                      type="button"
+                      className="text-caption text-muted-foreground hover:text-foreground underline underline-offset-2"
+                      onClick={() => {
+                        setView("reset");
+                        setError(null);
+                        setNotice(null);
+                      }}
+                    >
+                      忘记密码？
+                    </button>
+                  )}
+                </div>
+              </>
+            )}
+            {view === "reset" && (
+              <>
+                <Input type="email" placeholder="注册邮箱" value={email} onChange={(e) => setEmail(e.target.value)} aria-label="注册邮箱" />
+                <Button variant="outline" onClick={handleForgot} disabled={busy || !email} className="w-full gap-1.5">
+                  {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Mail className="h-4 w-4" />}
+                  发送重置验证码
+                </Button>
+                <Input
+                  placeholder="6 位验证码"
+                  value={code}
+                  maxLength={6}
+                  onChange={(e) => setCode(e.target.value.replace(/\D/g, ""))}
+                  aria-label="重置验证码"
+                />
+                <Input
+                  type="password"
+                  placeholder="新密码（8~128 位）"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  aria-label="新密码"
+                />
+                <Button onClick={handleReset} disabled={busy || code.length !== 6 || password.length < 8 || !email} className="w-full gap-1.5">
+                  {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <KeyRound className="h-4 w-4" />}
+                  重置密码
+                </Button>
                 <button
                   type="button"
                   className="text-caption text-muted-foreground hover:text-foreground underline underline-offset-2"
                   onClick={() => {
-                    setView(view === "register" ? "login" : "register");
+                    setView("login");
                     setError(null);
                     setNotice(null);
                   }}
                 >
-                  {view === "register" ? "已有账号？直接登录" : "没有账号？注册一个"}
+                  返回登录
                 </button>
               </>
             )}

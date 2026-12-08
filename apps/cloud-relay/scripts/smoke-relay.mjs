@@ -117,10 +117,29 @@ async function main() {
   assert(refreshed.status === 200 && refreshed.data.refreshToken !== session.refreshToken, "refreshToken 旋转刷新");
   const replay = await api("/v1/auth/refresh", { body: { refreshToken: session.refreshToken } });
   assert(replay.status === 401, "旧 refreshToken 重放被拒（并吊销全部会话）");
-  const active = refreshed.data;
+  let active = refreshed.data;
 
   const me = await api("/v1/auth/me", { token: active.accessToken });
   assert(me.status === 200 && me.data.email === email, "Bearer accessToken 获取用户信息");
+
+  // ---------- 找回密码 ----------
+  relayLog = "";
+  const forgot = await api("/v1/auth/forgot-password", { body: { email } });
+  assert(forgot.status === 200, "发送重置验证码");
+  const resetCode = await waitFor(async () => {
+    const match = relayLog.match(new RegExp(`${email.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}: (\\d{6})`));
+    return match?.[1];
+  }, 10_000, "重置验证码");
+  const newPassword = "smoke-newpass-456";
+  const reset = await api("/v1/auth/reset-password", { body: { email, code: resetCode, newPassword } });
+  assert(reset.status === 200 && reset.data.reset, "验证码核验并重置密码");
+  const oldLogin = await api("/v1/auth/login", { body: { email, password } });
+  assert(oldLogin.status === 401, "旧密码已失效");
+  const oldRefresh = await api("/v1/auth/refresh", { body: { refreshToken: active.refreshToken } });
+  assert(oldRefresh.status === 401, "重置后旧会话全部吊销");
+  const newLogin = await api("/v1/auth/login", { body: { email, password: newPassword, deviceName: "smoke-phone" } });
+  assert(newLogin.status === 200, "新密码登录成功");
+  active = newLogin.data;
 
   // ---------- 设备注册 + 真实 Daemon 接入 ----------
   const created = await api("/v1/devices", { body: { deviceName: "冒烟工作站", platform: "macos" }, token: active.accessToken });

@@ -1,11 +1,13 @@
 import {
   CLOUD_ERRORS,
   CloudCreateDeviceInputSchema,
+  CloudForgotPasswordInputSchema,
   CloudLoginInputSchema,
   CloudOAuthProviderSchema,
   CloudPushSettingsSchema,
   CloudRegisterInputSchema,
   CloudResendCodeInputSchema,
+  CloudResetPasswordInputSchema,
   CloudVerifyEmailInputSchema,
   type CloudCreateDeviceResult,
   type CloudDevice,
@@ -117,9 +119,18 @@ export class AccountService {
 
   public async verifyEmail(raw: unknown): Promise<CloudSession> {
     const input = CloudVerifyEmailInputSchema.parse(raw);
+    await this.consumeEmailCode(input.email, input.code, "register");
+    await this.db.query("UPDATE users SET email_verified = TRUE WHERE email = $1", [input.email]);
+    const user = await this.mustFindUserByEmail(input.email);
+    // 验证通过即登录，免二次输入密码
+    return this.issueSession(user, "Web 工作台");
+  }
+
+  /** 核验并消费验证码（注册激活 / 重置密码共用），限次防爆破 */
+  private async consumeEmailCode(email: string, code: string, purpose: "register" | "reset") {
     const rows = await this.db.query<{ code_hash: string; expires_at: number; attempts: number }>(
       "SELECT code_hash, expires_at, attempts FROM email_codes WHERE email = $1 AND purpose = $2",
-      [input.email, "register"]
+      [email, purpose]
     );
     const record = rows[0];
     if (!record || Number(record.expires_at) <= Date.now()) {
@@ -128,18 +139,14 @@ export class AccountService {
     if (record.attempts >= relayConfig.emailCodeMaxAttempts) {
       throw new CloudApiError(CLOUD_ERRORS.RATE_LIMITED, 429, "试错次数过多，请重新获取验证码");
     }
-    if (sha256(input.code) !== record.code_hash) {
+    if (sha256(code) !== record.code_hash) {
       await this.db.query("UPDATE email_codes SET attempts = attempts + 1 WHERE email = $1 AND purpose = $2", [
-        input.email,
-        "register"
+        email,
+        purpose
       ]);
       throw new CloudApiError(CLOUD_ERRORS.INVALID_CODE, 400, "验证码错误");
     }
-    await this.db.query("UPDATE users SET email_verified = TRUE WHERE email = $1", [input.email]);
-    await this.db.query("DELETE FROM email_codes WHERE email = $1 AND purpose = $2", [input.email, "register"]);
-    const user = await this.mustFindUserByEmail(input.email);
-    // 验证通过即登录，免二次输入密码
-    return this.issueSession(user, "Web 工作台");
+    await this.db.query("DELETE FROM email_codes WHERE email = $1 AND purpose = $2", [email, purpose]);
   }
 
   public async resendCode(raw: unknown): Promise<{ sent: boolean }> {
@@ -161,7 +168,7 @@ export class AccountService {
     return { sent: true };
   }
 
-  private async issueEmailCode(email: string, purpose: string) {
+  private async issueEmailCode(email: string, purpose: "register" | "reset") {
     const code = randomNumericCode(6);
     const now = Date.now();
     await this.db.query(
@@ -170,7 +177,41 @@ export class AccountService {
        ON CONFLICT (email, purpose) DO UPDATE SET code_hash = EXCLUDED.code_hash, expires_at = EXCLUDED.expires_at, attempts = 0, created_at = EXCLUDED.created_at`,
       [email, purpose, sha256(code), now + relayConfig.emailCodeTtlMs, now]
     );
-    await sendVerificationEmail(email, code);
+    await sendVerificationEmail(email, code, purpose);
+  }
+
+  // ---------- 找回密码 ----------
+
+  /** 发送重置验证码：不暴露邮箱是否存在；60s 内重复请求静默忽略 */
+  public async forgotPassword(raw: unknown): Promise<{ sent: boolean }> {
+    const input = CloudForgotPasswordInputSchema.parse(raw);
+    const user = await this.findUserByEmail(input.email);
+    if (!user || user.status !== "active") return { sent: true };
+    const rows = await this.db.query<{ created_at: number }>(
+      "SELECT created_at FROM email_codes WHERE email = $1 AND purpose = $2",
+      [input.email, "reset"]
+    );
+    if (rows[0] && Date.now() - Number(rows[0].created_at) < 60_000) return { sent: true };
+    await this.issueEmailCode(input.email, "reset");
+    return { sent: true };
+  }
+
+  /** 重置密码：验证码证明邮箱所有权 → 设置新密码 + 标记邮箱已验证 + 吊销全部会话 */
+  public async resetPassword(raw: unknown): Promise<{ reset: boolean }> {
+    const input = CloudResetPasswordInputSchema.parse(raw);
+    await this.consumeEmailCode(input.email, input.code, "reset");
+    const user = await this.findUserByEmail(input.email);
+    if (!user) {
+      throw new CloudApiError(CLOUD_ERRORS.INVALID_CODE, 400, "账号不存在，请先注册");
+    }
+    const salt = newSalt();
+    await this.db.query(
+      "UPDATE users SET password_hash = $1, password_salt = $2, email_verified = TRUE WHERE id = $3",
+      [hashPassword(input.newPassword, salt), salt, user.id]
+    );
+    // 密码已变更：所有旧会话（含 refreshToken）立即失效，全端重新登录
+    await this.db.query("UPDATE auth_sessions SET revoked = TRUE WHERE user_id = $1", [user.id]);
+    return { reset: true };
   }
 
   // ---------- 密码登录 / 会话 ----------

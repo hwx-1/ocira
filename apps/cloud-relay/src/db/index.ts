@@ -48,7 +48,10 @@ async function runMigrations(db: RelayDb) {
     "CREATE TABLE IF NOT EXISTS schema_migrations (version TEXT PRIMARY KEY, applied_at BIGINT NOT NULL)"
   );
   const dir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../migrations");
-  const files = fs.readdirSync(dir).filter((f) => f.endsWith(".sql")).sort();
+  const files = fs
+    .readdirSync(dir)
+    .filter((f) => f.endsWith(".sql") && !f.startsWith("."))
+    .sort();
   for (const file of files) {
     const version = file.replace(/\.sql$/, "");
     const applied = await db.query("SELECT version FROM schema_migrations WHERE version = $1", [version]);

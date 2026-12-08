@@ -51,9 +51,17 @@ export const relayConfig = {
   authRateWindowMs: Number(process.env.AUTH_RATE_WINDOW_MS || 60_000),
   authRateMaxRequests: Number(process.env.AUTH_RATE_MAX_REQUESTS || 20),
 
-  /** 邮件发送：配置 Resend API Key 走真实发信，否则验证码打印到服务端控制台（开发模式） */
+  /** 邮件发送优先级：SMTP（现有邮箱授权码）> Resend API > 控制台打印（开发模式） */
+  smtp: {
+    host: process.env.SMTP_HOST || "",
+    port: Number(process.env.SMTP_PORT || 465),
+    user: process.env.SMTP_USER || "",
+    pass: process.env.SMTP_PASS || "",
+    /** 465 默认 true（隐式 TLS）；587 走 STARTTLS 设为 false */
+    secure: process.env.SMTP_SECURE ? process.env.SMTP_SECURE === "1" : Number(process.env.SMTP_PORT || 465) === 465
+  },
   resendApiKey: process.env.RESEND_API_KEY || "",
-  emailFrom: process.env.EMAIL_FROM || "MyAgent <noreply@myagent.dev>",
+  emailFrom: process.env.EMAIL_FROM || (process.env.SMTP_USER ? `MyAgent <${process.env.SMTP_USER}>` : "MyAgent <noreply@myagent.dev>"),
 
   oauth: {
     github: {

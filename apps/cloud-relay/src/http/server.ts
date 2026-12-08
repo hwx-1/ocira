@@ -136,6 +136,14 @@ export function createHttpServer(accounts: AccountService, billing: BillingServi
       assertRateLimit(ctx.req);
       sendJson(ctx.res, 200, await accounts.resendCode(ctx.body));
     }),
+    route("POST", "/v1/auth/forgot-password", async (ctx) => {
+      assertRateLimit(ctx.req);
+      sendJson(ctx.res, 200, await accounts.forgotPassword(ctx.body));
+    }),
+    route("POST", "/v1/auth/reset-password", async (ctx) => {
+      assertRateLimit(ctx.req);
+      sendJson(ctx.res, 200, await accounts.resetPassword(ctx.body));
+    }),
     route("POST", "/v1/auth/login", async (ctx) => {
       assertRateLimit(ctx.req);
       sendJson(ctx.res, 200, await accounts.login(ctx.body));

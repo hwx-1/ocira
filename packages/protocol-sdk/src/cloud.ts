@@ -45,6 +45,18 @@ export type CloudVerifyEmailInput = z.infer<typeof CloudVerifyEmailInputSchema>;
 export const CloudResendCodeInputSchema = z.object({ email: CloudEmailSchema });
 export type CloudResendCodeInput = z.infer<typeof CloudResendCodeInputSchema>;
 
+/** 找回密码：发送重置验证码（不暴露邮箱是否存在） */
+export const CloudForgotPasswordInputSchema = z.object({ email: CloudEmailSchema });
+export type CloudForgotPasswordInput = z.infer<typeof CloudForgotPasswordInputSchema>;
+
+/** 重置密码：验证码核验通过后设置新密码，并吊销该账号全部会话 */
+export const CloudResetPasswordInputSchema = z.object({
+  email: CloudEmailSchema,
+  code: z.string().regex(/^\d{6}$/),
+  newPassword: CloudPasswordSchema
+});
+export type CloudResetPasswordInput = z.infer<typeof CloudResetPasswordInputSchema>;
+
 export const CloudLoginInputSchema = z.object({
   email: CloudEmailSchema,
   password: z.string().min(1).max(128),

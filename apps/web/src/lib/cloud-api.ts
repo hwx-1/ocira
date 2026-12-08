@@ -50,6 +50,11 @@ export const cloudApi = {
 
   resendCode: (email: string) => request<{ sent: boolean }>("/v1/auth/resend-code", { body: { email } }),
 
+  forgotPassword: (email: string) => request<{ sent: boolean }>("/v1/auth/forgot-password", { body: { email } }),
+
+  resetPassword: (email: string, code: string, newPassword: string) =>
+    request<{ reset: boolean }>("/v1/auth/reset-password", { body: { email, code, newPassword } }),
+
   login: (input: CloudLoginInput) => request<CloudSession>("/v1/auth/login", { body: input }),
 
   refresh: (refreshToken: string) => request<CloudSession>("/v1/auth/refresh", { body: { refreshToken } }),
