@@ -265,5 +265,10 @@ export type {
   PluginInfo,
   ChatSessionInfo,
   ChatMessageView,
-  MemoryEntry
+  MemoryEntry,
+  BotInfo,
+  GroupInfo,
+  GroupMessageView,
+  GroupMemberStatus,
+  GroupMemberState
 } from "@myagent/protocol-sdk";

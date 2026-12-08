@@ -1,7 +1,7 @@
 import React from "react";
-import { Brain, Check, Cpu, Loader2, Package, Pencil, Plus, RefreshCw, Shapes, Trash2, X } from "lucide-react";
+import { Bot, Brain, Check, Cpu, Loader2, Package, Pencil, Plus, RefreshCw, Shapes, Trash2, X } from "lucide-react";
 import type { ExpertConfig, LogicalModel } from "@myagent/protocol-sdk";
-import type { MemoryEntry, PluginInfo, ProjectInfo } from "../lib/workspace-types";
+import type { BotInfo, MemoryEntry, PluginInfo, ProjectInfo } from "../lib/workspace-types";
 import { baseName } from "../lib/workspace-types";
 
 interface PanelProps {
@@ -188,10 +188,11 @@ export function PluginsPanel({
   );
 }
 
-/** 记忆面板：全局用户偏好 + 项目级约定，自动注入任务与对话上下文 */
+/** 记忆面板：全局用户偏好 + 项目级约定 + 机器人岗位经验，自动注入任务与对话上下文 */
 export function MemoryPanel({
   memories,
   projects,
+  bots,
   onClose,
   onRefresh,
   onAdd,
@@ -200,13 +201,15 @@ export function MemoryPanel({
 }: PanelProps & {
   memories: MemoryEntry[];
   projects: ProjectInfo[];
-  onAdd: (content: string, scope: "global" | "project", projectPath?: string) => Promise<unknown>;
+  bots: BotInfo[];
+  onAdd: (content: string, scope: "global" | "project" | "bot", projectPath?: string, botId?: string) => Promise<unknown>;
   onUpdate: (id: string, content: string) => Promise<unknown>;
   onDelete: (id: string) => Promise<unknown>;
 }) {
   const [draft, setDraft] = React.useState("");
-  const [scope, setScope] = React.useState<"global" | "project">("global");
+  const [scope, setScope] = React.useState<"global" | "project" | "bot">("global");
   const [projectPath, setProjectPath] = React.useState(projects[0]?.path ?? "");
+  const [botId, setBotId] = React.useState(bots[0]?.id ?? "");
   const [busy, setBusy] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
   const [editingId, setEditingId] = React.useState<string | null>(null);
@@ -218,10 +221,14 @@ export function MemoryPanel({
       setError("项目级记忆需要选择项目");
       return;
     }
+    if (scope === "bot" && !botId) {
+      setError("机器人级记忆需要选择机器人");
+      return;
+    }
     setBusy(true);
     setError(null);
     try {
-      await onAdd(draft.trim(), scope, scope === "project" ? projectPath : undefined);
+      await onAdd(draft.trim(), scope, scope === "project" ? projectPath : undefined, scope === "bot" ? botId : undefined);
       setDraft("");
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -242,9 +249,10 @@ export function MemoryPanel({
           onChange={(e) => setDraft(e.target.value)}
         />
         <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
-          <select className="dropdown-input" value={scope} onChange={(e) => setScope(e.target.value as "global" | "project")}>
+          <select className="dropdown-input" value={scope} onChange={(e) => setScope(e.target.value as "global" | "project" | "bot")}>
             <option value="global">全局（跨项目）</option>
             <option value="project">项目级</option>
+            <option value="bot">机器人级</option>
           </select>
           {scope === "project" && (
             <select className="dropdown-input" style={{ flex: 1 }} value={projectPath} onChange={(e) => setProjectPath(e.target.value)}>
@@ -252,6 +260,16 @@ export function MemoryPanel({
               {projects.map((p) => (
                 <option key={p.path} value={p.path}>
                   {baseName(p.path)}
+                </option>
+              ))}
+            </select>
+          )}
+          {scope === "bot" && (
+            <select className="dropdown-input" style={{ flex: 1 }} value={botId} onChange={(e) => setBotId(e.target.value)}>
+              {bots.length === 0 && <option value="">先创建机器人</option>}
+              {bots.map((b) => (
+                <option key={b.id} value={b.id}>
+                  {b.avatar} {b.name}
                 </option>
               ))}
             </select>
@@ -270,7 +288,7 @@ export function MemoryPanel({
         <div className="list-card" key={m.id}>
           <div className="lc-title">
             <span className={`chip ${m.scope === "global" ? "chip-green" : "chip-gray"}`}>
-              {m.scope === "global" ? "全局" : baseName(m.projectPath ?? "")}
+              {m.scope === "global" ? "全局" : m.scope === "bot" ? `${bots.find((b) => b.id === m.botId)?.avatar ?? "🤖"} ${bots.find((b) => b.id === m.botId)?.name ?? "机器人"}` : baseName(m.projectPath ?? "")}
             </span>
             <div className="spacer" />
             {editingId === m.id ? (
@@ -311,6 +329,143 @@ export function MemoryPanel({
           ) : (
             <div className="lc-sub" style={{ whiteSpace: "pre-wrap" }}>{m.content}</div>
           )}
+        </div>
+      ))}
+    </ModalShell>
+  );
+}
+
+const BOT_AVATARS = ["\u{1F916}", "\u{1F6E0}\u{FE0F}", "\u{1F9EA}", "\u{1F3A8}", "\u{1F6E1}\u{FE0F}", "\u{1F4DA}", "\u{1F427}", "\u{1F989}"];
+
+/** 机器人面板：自定义持久身份（头像 + Soul 补充设定 + 专家基座 + 模型偏好），可拉入群聊并行工作 */
+export function BotsPanel({
+  bots,
+  experts,
+  models,
+  onClose,
+  onRefresh,
+  onCreate,
+  onUpdate,
+  onDelete
+}: PanelProps & {
+  bots: BotInfo[];
+  experts: ExpertConfig[];
+  models: LogicalModel[];
+  onCreate: (params: { name: string; avatar?: string; expertId: string; persona?: string; preferredModelId?: string }) => Promise<unknown>;
+  onUpdate: (botId: string, patch: Partial<{ name: string; avatar: string; expertId: string; persona: string; preferredModelId: string | null }>) => Promise<unknown>;
+  onDelete: (botId: string) => Promise<unknown>;
+}) {
+  const [name, setName] = React.useState("");
+  const [avatar, setAvatar] = React.useState(BOT_AVATARS[0]);
+  const [expertId, setExpertId] = React.useState(experts[0]?.id ?? "");
+  const [persona, setPersona] = React.useState("");
+  const [modelId, setModelId] = React.useState("");
+  const [editingId, setEditingId] = React.useState<string | null>(null);
+  const [busy, setBusy] = React.useState(false);
+  const [error, setError] = React.useState<string | null>(null);
+
+  const reset = () => {
+    setName("");
+    setAvatar(BOT_AVATARS[0]);
+    setExpertId(experts[0]?.id ?? "");
+    setPersona("");
+    setModelId("");
+    setEditingId(null);
+  };
+
+  const save = async () => {
+    if (!name.trim() || !expertId || busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      if (editingId) {
+        await onUpdate(editingId, { name: name.trim(), avatar, expertId, persona, preferredModelId: modelId || null });
+      } else {
+        await onCreate({ name: name.trim(), avatar, expertId, persona, preferredModelId: modelId || undefined });
+      }
+      reset();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <ModalShell title={`机器人（${bots.length}）`} icon={<Bot size={16} color="#5d5d5d" />} onClose={onClose} onRefresh={onRefresh}>
+      <div style={{ display: "flex", flexDirection: "column", gap: 6, marginBottom: 10 }}>
+        <div style={{ display: "flex", gap: 6 }}>
+          <select className="dropdown-input" style={{ maxWidth: 76 }} value={avatar} onChange={(e) => setAvatar(e.target.value)} title="吉祥物头像">
+            {BOT_AVATARS.map((a) => (
+              <option key={a} value={a}>{a}</option>
+            ))}
+          </select>
+          <input className="dropdown-input" style={{ flex: 1 }} placeholder="机器人名称，如：前端审查官" value={name} onChange={(e) => setName(e.target.value)} />
+        </div>
+        <div style={{ display: "flex", gap: 6 }}>
+          <select className="dropdown-input" style={{ flex: 1 }} value={expertId} onChange={(e) => setExpertId(e.target.value)} title="专家基座（Soul / 工具权限）">
+            {experts.length === 0 && <option value="">先创建专家</option>}
+            {experts.map((e) => (
+              <option key={e.id} value={e.id}>{e.name}</option>
+            ))}
+          </select>
+          <select className="dropdown-input" style={{ flex: 1 }} value={modelId} onChange={(e) => setModelId(e.target.value)} title="模型偏好（留空自动路由）">
+            <option value="">自动路由</option>
+            {models.map((m) => (
+              <option key={m.id} value={m.id}>{m.displayName}</option>
+            ))}
+          </select>
+        </div>
+        <textarea
+          className="dropdown-input"
+          rows={2}
+          style={{ resize: "vertical" }}
+          placeholder="岗位设定（Soul 补充）：职责边界、交接格式、禁区…例如：只负责代码审查，输出结构化评分，不改代码"
+          value={persona}
+          onChange={(e) => setPersona(e.target.value)}
+        />
+        {error && <div style={{ color: "var(--red)", fontSize: 12 }}>{error}</div>}
+        <div style={{ display: "flex", gap: 6 }}>
+          <button type="button" className="btn btn-primary" disabled={!name.trim() || !expertId || busy} onClick={() => void save()}>
+            {busy ? <Loader2 size={13} className="spin" /> : editingId ? <Check size={13} /> : <Plus size={13} />}
+            {editingId ? "保存修改" : "创建机器人"}
+          </button>
+          {editingId && (
+            <button type="button" className="btn" onClick={reset}>取消编辑</button>
+          )}
+        </div>
+      </div>
+      {bots.length === 0 && (
+        <p style={{ color: "#8f8f8f", fontSize: 12.5 }}>还没有机器人。创建后拉入群聊，即可多机器人同群并行工作。</p>
+      )}
+      {bots.map((b) => (
+        <div className="list-card" key={b.id}>
+          <div className="lc-title">
+            <span className="group-avatar" style={{ fontSize: 16 }}>{b.avatar}</span>
+            <span>{b.name}</span>
+            <span className="chip chip-gray">{experts.find((e) => e.id === b.expertId)?.name ?? b.expertId}</span>
+            {b.preferredModelId && <span className="chip chip-gray">{models.find((m) => m.id === b.preferredModelId)?.displayName ?? b.preferredModelId}</span>}
+            <div className="spacer" />
+            <button
+              type="button"
+              className="icon-btn"
+              title="编辑"
+              onClick={() => {
+                setEditingId(b.id);
+                setName(b.name);
+                setAvatar(b.avatar);
+                setExpertId(b.expertId);
+                setPersona(b.persona);
+                setModelId(b.preferredModelId ?? "");
+              }}
+            >
+              <Pencil size={12} />
+            </button>
+            <button type="button" className="icon-btn" title="删除机器人（同时移出所有群聊）" onClick={() => void onDelete(b.id)}>
+              <Trash2 size={12} />
+            </button>
+          </div>
+          {b.persona && <div className="lc-sub" style={{ whiteSpace: "pre-wrap" }}>{b.persona}</div>}
         </div>
       ))}
     </ModalShell>

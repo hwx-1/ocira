@@ -363,8 +363,8 @@ export function useWorkspace(enabled: boolean) {
 
   // ---------- 记忆管理 ----------
 
-  const addMemory = useCallback(async (content: string, scope: "global" | "project", projectPath?: string) => {
-    const entry = await daemonRpc.request<MemoryEntry>("memory.add", { content, scope, projectPath });
+  const addMemory = useCallback(async (content: string, scope: "global" | "project" | "bot", projectPath?: string, botId?: string) => {
+    const entry = await daemonRpc.request<MemoryEntry>("memory.add", { content, scope, projectPath, botId });
     setMemories((prev) => [...prev, entry]);
     return entry;
   }, []);

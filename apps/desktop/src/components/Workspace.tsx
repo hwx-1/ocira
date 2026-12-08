@@ -3,13 +3,15 @@ import type { StoredSession } from "../lib/auth-storage";
 import { DEVICE_NAME } from "../lib/auth-storage";
 import { useWorkspace } from "../hooks/useWorkspace";
 import { useChat } from "../hooks/useChat";
+import { useCollab } from "../hooks/useCollab";
 import { Sidebar } from "./Sidebar";
 import { TaskThread } from "./TaskThread";
 import { NewThread } from "./NewThread";
 import { ChatView } from "./ChatView";
+import { GroupChatView } from "./GroupChatView";
 import { ChangesPanel, type WorktreeDiffState } from "./ChangesPanel";
 import { Composer, type PendingAttachment } from "./Composer";
-import { ExpertsPanel, MemoryPanel, ModelsPanel, PluginsPanel } from "./LibraryPanels";
+import { BotsPanel, ExpertsPanel, MemoryPanel, ModelsPanel, PluginsPanel } from "./LibraryPanels";
 
 const WORKSPACE_STORAGE_KEY = "myagent.desktop.workspace";
 const ISOLATION_STORAGE_KEY = "myagent.desktop.isolation";
@@ -35,11 +37,12 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [changesOpen, setChangesOpen] = useState(false);
-  const [panel, setPanel] = useState<"experts" | "models" | "plugins" | "memory" | null>(null);
-  const [view, setView] = useState<"tasks" | "chat">("tasks");
+  const [panel, setPanel] = useState<"experts" | "models" | "plugins" | "memory" | "bots" | null>(null);
+  const [view, setView] = useState<"tasks" | "chat" | "groups">("tasks");
   const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
   const [attaching, setAttaching] = useState(false);
   const chat = useChat(ws.connState === "open");
+  const collab = useCollab(ws.connState === "open");
   const [approvalBusy, setApprovalBusy] = useState<Record<string, "approve" | "reject">>({});
   const [worktreeDiff, setWorktreeDiff] = useState<WorktreeDiffState>({ loading: false, data: null, error: null });
   const [worktreeBusy, setWorktreeBusy] = useState<"apply" | "discard" | null>(null);
@@ -305,18 +308,31 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
         onOpenExperts={() => setPanel("experts")}
         onOpenModels={() => setPanel("models")}
         onOpenChat={() => setView("chat")}
+        onOpenGroups={() => setView("groups")}
+        onOpenBots={() => setPanel("bots")}
         onOpenPlugins={() => setPanel("plugins")}
         onOpenMemory={() => setPanel("memory")}
         onAddProject={(p) => ws.addProject(p)}
         onRemoveProject={(p) => ws.removeProject(p)}
         chatActive={view === "chat"}
+        groupsActive={view === "groups"}
         connState={ws.connState}
         deviceName={session?.deviceName ?? DEVICE_NAME}
         busy={busy}
         onLogout={onLogout}
       />
 
-      {view === "chat" ? (
+      {view === "groups" ? (
+        <GroupChatView
+          collab={collab}
+          projects={ws.projects}
+          approvals={ws.approvals}
+          approvalBusy={approvalBusy}
+          onResolve={(id, approved) => void handleResolve(id, approved)}
+          onOpenTask={handleSelect}
+          disabled={ws.connState !== "open"}
+        />
+      ) : view === "chat" ? (
         <ChatView chat={chat} models={ws.models} disabled={ws.connState !== "open"} />
       ) : selectedTask ? (
         <TaskThread
@@ -373,11 +389,24 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
         <MemoryPanel
           memories={ws.memories}
           projects={ws.projects}
+          bots={collab.bots}
           onClose={() => setPanel(null)}
           onRefresh={ws.refreshMemories}
-          onAdd={(content, scope, projectPath) => ws.addMemory(content, scope, projectPath)}
+          onAdd={(content, scope, projectPath, botId) => ws.addMemory(content, scope, projectPath, botId)}
           onUpdate={(id, content) => ws.updateMemory(id, content)}
           onDelete={(id) => ws.deleteMemory(id)}
+        />
+      )}
+      {panel === "bots" && (
+        <BotsPanel
+          bots={collab.bots}
+          experts={ws.experts}
+          models={ws.models}
+          onClose={() => setPanel(null)}
+          onRefresh={collab.refreshBots}
+          onCreate={(params) => collab.createBot(params)}
+          onUpdate={(id, patch) => collab.updateBot(id, patch)}
+          onDelete={(id) => collab.deleteBot(id)}
         />
       )}
     </div>

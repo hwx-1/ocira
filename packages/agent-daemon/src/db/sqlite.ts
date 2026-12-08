@@ -245,6 +245,47 @@ class DaemonDatabase {
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS bots (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        avatar TEXT NOT NULL DEFAULT '🤖',
+        expert_id TEXT NOT NULL,
+        persona TEXT NOT NULL DEFAULT '',
+        preferred_model_id TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS groups (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        project_path TEXT NOT NULL,
+        isolation TEXT NOT NULL DEFAULT 'worktree',
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS group_members (
+        group_id TEXT NOT NULL,
+        bot_id TEXT NOT NULL,
+        added_at INTEGER NOT NULL,
+        PRIMARY KEY (group_id, bot_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS group_messages (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        group_id TEXT NOT NULL,
+        sender TEXT NOT NULL,
+        bot_id TEXT,
+        kind TEXT NOT NULL DEFAULT 'text',
+        content TEXT NOT NULL,
+        task_id TEXT,
+        meta TEXT,
+        created_at INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_group_messages_group ON group_messages(group_id, id);
     `);
 
     // 迁移：老库的 model_endpoints 补充 extra_config 列（Azure/Bedrock 附加凭据 JSON）
@@ -282,6 +323,18 @@ class DaemonDatabase {
     // 迁移：任务图片附件引用（JSON 数组字符串）
     if (!taskCols.some((c) => c.name === "attachment_ids")) {
       this.db.exec("ALTER TABLE tasks ADD COLUMN attachment_ids TEXT");
+    }
+    // 迁移：群聊派发的任务归属（群 id + 执行机器人 id）
+    if (!taskCols.some((c) => c.name === "group_id")) {
+      this.db.exec(`
+        ALTER TABLE tasks ADD COLUMN group_id TEXT;
+        ALTER TABLE tasks ADD COLUMN bot_id TEXT;
+      `);
+    }
+    // 迁移：机器人级记忆 scope
+    const memCols = this.db.prepare("PRAGMA table_info(memories)").all() as { name: string }[];
+    if (!memCols.some((c) => c.name === "bot_id")) {
+      this.db.exec("ALTER TABLE memories ADD COLUMN bot_id TEXT");
     }
   }
 
@@ -450,12 +503,14 @@ class DaemonDatabase {
     claimMode?: "auto" | "manual";
     expertId?: string;
     attachmentIds?: string[];
+    groupId?: string;
+    botId?: string;
   }) {
     const now = Date.now();
     this.db
       .prepare(
-        `INSERT INTO tasks (id, prompt, workspace_path, status, isolation, worktree_path, branch_name, base_ref, worktree_state, priority, claimed_by, parent_task_id, claim_mode, expert_id, attachment_ids, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO tasks (id, prompt, workspace_path, status, isolation, worktree_path, branch_name, base_ref, worktree_state, priority, claimed_by, parent_task_id, claim_mode, expert_id, attachment_ids, group_id, bot_id, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         record.id,
@@ -473,6 +528,8 @@ class DaemonDatabase {
         record.claimMode ?? "auto",
         record.expertId ?? null,
         record.attachmentIds && record.attachmentIds.length > 0 ? JSON.stringify(record.attachmentIds) : null,
+        record.groupId ?? null,
+        record.botId ?? null,
         now,
         now
       );
@@ -806,13 +863,13 @@ class DaemonDatabase {
     return rows.reverse().map((r) => ({ ...r, images: r.images ? (JSON.parse(r.images) as string[]) : null }));
   }
 
-  // ---------- 记忆（全局 / 项目级） ----------
+  // ---------- 记忆（全局 / 项目级 / 机器人级） ----------
 
-  public addMemory(row: { id: string; scope: "global" | "project"; projectPath: string | null; content: string }) {
+  public addMemory(row: { id: string; scope: "global" | "project" | "bot"; projectPath: string | null; botId?: string | null; content: string }) {
     const now = Date.now();
     this.db
-      .prepare("INSERT INTO memories (id, scope, project_path, content, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)")
-      .run(row.id, row.scope, row.projectPath, row.content, now, now);
+      .prepare("INSERT INTO memories (id, scope, project_path, bot_id, content, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+      .run(row.id, row.scope, row.projectPath, row.botId ?? null, row.content, now, now);
   }
 
   public updateMemory(id: string, content: string): boolean {
@@ -823,15 +880,151 @@ class DaemonDatabase {
     return this.db.prepare("DELETE FROM memories WHERE id = ?").run(id).changes > 0;
   }
 
-  public listMemories(projectPath?: string): MemoryRow[] {
-    return (projectPath
-      ? this.db.prepare(`${MEMORY_SELECT} WHERE scope = 'global' OR project_path = ? ORDER BY created_at ASC`).all(projectPath)
-      : this.db.prepare(`${MEMORY_SELECT} ORDER BY created_at ASC`).all()) as MemoryRow[];
+  public deleteMemoriesByBot(botId: string): number {
+    return this.db.prepare("DELETE FROM memories WHERE scope = 'bot' AND bot_id = ?").run(botId).changes;
+  }
+
+  public listMemories(projectPath?: string, botId?: string): MemoryRow[] {
+    const rows = this.db.prepare(`${MEMORY_SELECT} ORDER BY created_at ASC`).all() as MemoryRow[];
+    if (!projectPath && !botId) return rows;
+    return rows.filter(
+      (m) =>
+        m.scope === "global" ||
+        (m.scope === "project" && projectPath && m.projectPath === projectPath) ||
+        (m.scope === "bot" && botId && m.botId === botId)
+    );
+  }
+
+  // ---------- 自定义机器人（持久身份） ----------
+
+  public createBot(row: { id: string; name: string; avatar: string; expertId: string; persona: string; preferredModelId: string | null }) {
+    const now = Date.now();
+    this.db
+      .prepare("INSERT INTO bots (id, name, avatar, expert_id, persona, preferred_model_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+      .run(row.id, row.name, row.avatar, row.expertId, row.persona, row.preferredModelId, now, now);
+  }
+
+  public getBot(id: string): BotRow | undefined {
+    return this.db.prepare("SELECT * FROM bots WHERE id = ?").get(id) as BotRow | undefined;
+  }
+
+  public listBots(): BotRow[] {
+    return this.db.prepare("SELECT * FROM bots ORDER BY created_at ASC").all() as BotRow[];
+  }
+
+  public updateBot(id: string, patch: { name?: string; avatar?: string; expertId?: string; persona?: string; preferredModelId?: string | null }): boolean {
+    const cur = this.getBot(id);
+    if (!cur) return false;
+    this.db
+      .prepare("UPDATE bots SET name = ?, avatar = ?, expert_id = ?, persona = ?, preferred_model_id = ?, updated_at = ? WHERE id = ?")
+      .run(
+        patch.name ?? cur.name,
+        patch.avatar ?? cur.avatar,
+        patch.expertId ?? cur.expert_id,
+        patch.persona ?? cur.persona,
+        patch.preferredModelId === undefined ? cur.preferred_model_id : patch.preferredModelId,
+        Date.now(),
+        id
+      );
+    return true;
+  }
+
+  public deleteBot(id: string): boolean {
+    this.db.prepare("DELETE FROM group_members WHERE bot_id = ?").run(id);
+    this.deleteMemoriesByBot(id);
+    return this.db.prepare("DELETE FROM bots WHERE id = ?").run(id).changes > 0;
+  }
+
+  // ---------- 群聊房间 ----------
+
+  public createGroup(row: { id: string; name: string; projectPath: string; isolation: "local" | "worktree" }) {
+    const now = Date.now();
+    this.db
+      .prepare("INSERT INTO groups (id, name, project_path, isolation, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)")
+      .run(row.id, row.name, row.projectPath, row.isolation, now, now);
+  }
+
+  public getGroup(id: string): GroupRow | undefined {
+    return this.db.prepare("SELECT * FROM groups WHERE id = ?").get(id) as GroupRow | undefined;
+  }
+
+  public listGroups(): (GroupRow & { memberIds: string[] })[] {
+    const rows = this.db.prepare("SELECT * FROM groups ORDER BY created_at ASC").all() as GroupRow[];
+    return rows.map((g) => ({ ...g, memberIds: this.listGroupMembers(g.id) }));
+  }
+
+  public renameGroup(id: string, name: string): boolean {
+    return this.db.prepare("UPDATE groups SET name = ?, updated_at = ? WHERE id = ?").run(name, Date.now(), id).changes > 0;
+  }
+
+  public deleteGroup(id: string): boolean {
+    this.db.prepare("DELETE FROM group_messages WHERE group_id = ?").run(id);
+    this.db.prepare("DELETE FROM group_members WHERE group_id = ?").run(id);
+    return this.db.prepare("DELETE FROM groups WHERE id = ?").run(id).changes > 0;
+  }
+
+  public addGroupMember(groupId: string, botId: string): boolean {
+    return (
+      this.db
+        .prepare("INSERT INTO group_members (group_id, bot_id, added_at) VALUES (?, ?, ?) ON CONFLICT(group_id, bot_id) DO NOTHING")
+        .run(groupId, botId, Date.now()).changes > 0
+    );
+  }
+
+  public removeGroupMember(groupId: string, botId: string): boolean {
+    return this.db.prepare("DELETE FROM group_members WHERE group_id = ? AND bot_id = ?").run(groupId, botId).changes > 0;
+  }
+
+  public listGroupMembers(groupId: string): string[] {
+    return (this.db.prepare("SELECT bot_id FROM group_members WHERE group_id = ? ORDER BY added_at ASC").all(groupId) as { bot_id: string }[]).map(
+      (r) => r.bot_id
+    );
+  }
+
+  public appendGroupMessage(row: {
+    groupId: string;
+    sender: "user" | "bot" | "system";
+    botId: string | null;
+    kind: "text" | "progress" | "result" | "approval";
+    content: string;
+    taskId: string | null;
+    meta?: Record<string, unknown> | null;
+  }): GroupMessageRow {
+    const now = Date.now();
+    const res = this.db
+      .prepare("INSERT INTO group_messages (group_id, sender, bot_id, kind, content, task_id, meta, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+      .run(row.groupId, row.sender, row.botId, row.kind, row.content, row.taskId, row.meta ? JSON.stringify(row.meta) : null, now);
+    this.db.prepare("UPDATE groups SET updated_at = ? WHERE id = ?").run(now, row.groupId);
+    return {
+      id: Number(res.lastInsertRowid),
+      groupId: row.groupId,
+      sender: row.sender,
+      botId: row.botId,
+      kind: row.kind,
+      content: row.content,
+      taskId: row.taskId,
+      meta: row.meta ?? null,
+      createdAt: now
+    };
+  }
+
+  public getGroupMessages(groupId: string, limit = 300): GroupMessageRow[] {
+    const rows = this.db
+      .prepare("SELECT id, group_id as groupId, sender, bot_id as botId, kind, content, task_id as taskId, meta, created_at as createdAt FROM group_messages WHERE group_id = ? ORDER BY id DESC LIMIT ?")
+      .all(groupId, limit) as (Omit<GroupMessageRow, "meta"> & { meta: string | null })[];
+    return rows.reverse().map((r) => ({ ...r, meta: r.meta ? (JSON.parse(r.meta) as Record<string, unknown>) : null }));
+  }
+
+  /** 群内某机器人最近一次派发任务（成员状态计算的事实来源） */
+  public latestGroupTask(groupId: string, botId: string): TaskRow | undefined {
+    return this.db
+      .prepare(`${TASK_SELECT} WHERE group_id = ? AND bot_id = ? ORDER BY created_at DESC LIMIT 1`)
+      .get(groupId, botId) as TaskRow | undefined;
   }
 }
 
 const TASK_SELECT =
-  "SELECT id, prompt, workspace_path as workspacePath, status, isolation, worktree_path as worktreePath, branch_name as branchName, base_ref as baseRef, worktree_state as worktreeState, round, priority, claimed_by as claimedBy, parent_task_id as parentTaskId, claim_mode as claimMode, expert_id as expertId, attachment_ids as attachmentIdsJson, created_at as createdAt, updated_at as updatedAt FROM tasks";
+  "SELECT id, prompt, workspace_path as workspacePath, status, isolation, worktree_path as worktreePath, branch_name as branchName, base_ref as baseRef, worktree_state as worktreeState, round, priority, claimed_by as claimedBy, parent_task_id as parentTaskId, claim_mode as claimMode, expert_id as expertId, attachment_ids as attachmentIdsJson, group_id as groupId, bot_id as botId, created_at as createdAt, updated_at as updatedAt FROM tasks";
 
 export interface TaskRow {
   id: string;
@@ -850,6 +1043,8 @@ export interface TaskRow {
   claimMode: "auto" | "manual";
   expertId: string | null;
   attachmentIdsJson: string | null;
+  groupId: string | null;
+  botId: string | null;
   createdAt: number;
   updatedAt: number;
 }
@@ -866,15 +1061,48 @@ export interface PluginRow {
 }
 
 const MEMORY_SELECT =
-  "SELECT id, scope, project_path as projectPath, content, created_at as createdAt, updated_at as updatedAt FROM memories";
+  "SELECT id, scope, project_path as projectPath, bot_id as botId, content, created_at as createdAt, updated_at as updatedAt FROM memories";
 
 export interface MemoryRow {
   id: string;
-  scope: "global" | "project";
+  scope: "global" | "project" | "bot";
   projectPath: string | null;
+  botId: string | null;
   content: string;
   createdAt: number;
   updatedAt: number;
+}
+
+export interface BotRow {
+  id: string;
+  name: string;
+  avatar: string;
+  expert_id: string;
+  persona: string;
+  preferred_model_id: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface GroupRow {
+  id: string;
+  name: string;
+  project_path: string;
+  isolation: "local" | "worktree";
+  created_at: number;
+  updated_at: number;
+}
+
+export interface GroupMessageRow {
+  id: number;
+  groupId: string;
+  sender: "user" | "bot" | "system";
+  botId: string | null;
+  kind: "text" | "progress" | "result" | "approval";
+  content: string;
+  taskId: string | null;
+  meta: Record<string, unknown> | null;
+  createdAt: number;
 }
 
 const JOB_SELECT =

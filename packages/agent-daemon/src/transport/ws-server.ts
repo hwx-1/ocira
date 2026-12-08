@@ -3,10 +3,10 @@ import fs from "node:fs";
 import path from "node:path";
 import { WebSocketServer, WebSocket } from "ws";
 import type { CoreMessage } from "ai";
-import { AUTH_RPC_ERRORS, ChatSendInputSchema, RpcRequestSchema, type SystemToolName } from "@myagent/protocol-sdk";
+import { AUTH_RPC_ERRORS, ChatSendInputSchema, RpcRequestSchema, type BotInfo, type GroupInfo, type GroupMemberState, type SystemToolName } from "@myagent/protocol-sdk";
 import { AuthRpcError, authService } from "../auth/service.js";
 import { daemonConfig } from "../config.js";
-import { daemonDb, type TaskRow } from "../db/sqlite.js";
+import { daemonDb, type BotRow, type GroupRow, type TaskRow } from "../db/sqlite.js";
 import { expertRegistry } from "../experts/loader.js";
 import { modelPool } from "../model-pool/gateway.js";
 import { scanLocalAgents } from "../model-pool/local-agents.js";
@@ -84,6 +84,8 @@ export class DaemonControlHub {
   private activeTasks = new Map<string, { controller: AbortController; started: boolean }>();
   /** 认领客户端 -> 其认领且尚未开跑的任务；断线时释放回共享队列 */
   private queueClaims = new Map<WebSocket, Set<string>>();
+  /** 群聊派发的任务 -> 归属群与机器人（任务事件聚合进群消息流的事实来源） */
+  private groupTasks = new Map<string, { groupId: string; botId: string }>();
 
   /** 端口绑定结果：true = 启动成功；false = 端口被占用（已有实例）或启动失败 */
   public ready: Promise<boolean>;
@@ -167,13 +169,94 @@ export class DaemonControlHub {
       } catch (err) {
         console.error(`[Daemon] 事件持久化失败（不影响广播）: ${String(err)}`);
       }
+      // 群聊任务：把执行事件聚合为群内进度/结果/审批消息与成员状态
+      try {
+        this.relayGroupEvent(event.taskId, outbound);
+      } catch (err) {
+        console.error(`[Daemon] 群事件聚合失败（不影响广播）: ${String(err)}`);
+      }
     }
-    const payload = JSON.stringify({ jsonrpc: "2.0", method: "daemon.event", params: outbound });
+    this.emit(outbound);
+  }
+
+  /** 仅广播不持久化（群消息/成员状态等已有独立持久化通道的事件） */
+  private emit(event: Record<string, unknown>) {
+    const payload = JSON.stringify({ jsonrpc: "2.0", method: "daemon.event", params: event });
     for (const client of this.clients) {
       if (client.readyState === WebSocket.OPEN && this.isAuthed(client)) {
         client.send(payload);
       }
     }
+  }
+
+  /**
+   * 群聊进度同步：任务事件 → 群消息（持久化）+ 成员状态 pill（实时）。
+   * 确定性状态机语义：只有关键状态跃迁落群消息，过程流（node running/pty 输出）不刷屏。
+   */
+  private relayGroupEvent(taskId: string, event: Record<string, unknown>) {
+    let gt = this.groupTasks.get(taskId);
+    if (!gt) {
+      const task = daemonDb.getTask(taskId);
+      if (!task?.groupId || !task.botId) return;
+      gt = { groupId: task.groupId, botId: task.botId };
+      this.groupTasks.set(taskId, gt);
+    }
+    const { groupId, botId } = gt;
+    const post = (kind: "progress" | "result" | "approval", content: string, meta?: Record<string, unknown>) => {
+      const message = daemonDb.appendGroupMessage({ groupId, sender: "bot", botId, kind, content, taskId, meta: meta ?? null });
+      this.emit({ type: "group.message", groupId, message });
+    };
+    const setStatus = (status: GroupMemberState) => this.emit({ type: "group.member_status", groupId, botId, taskId, status });
+    const type = String(event.type);
+    if (type === "task.queued") {
+      setStatus("queued");
+      post("progress", "已进入执行队列，等待空闲槽位", { status: "queued" });
+    } else if (type === "task.started") {
+      setStatus("running");
+      post("progress", "开始执行任务", { status: "running" });
+    } else if (type === "dag.node_update") {
+      const status = String(event.status ?? "");
+      const title = typeof event.title === "string" && event.title ? event.title : String(event.nodeId ?? "");
+      if (status === "completed") post("progress", `步骤完成：${title}`, { status, nodeTitle: title });
+      else if (status === "failed") post("progress", `步骤失败：${title}`, { status, nodeTitle: title });
+    } else if (type === "task.vision_analyzed") {
+      post("progress", `已分析 ${Array.isArray(event.attachmentIds) ? event.attachmentIds.length : 0} 张图片附件，视觉产出并入上下文`, {
+        status: "running"
+      });
+    } else if (type === "approval.required") {
+      setStatus("awaiting_approval");
+      post("approval", String(event.summary ?? "等待人工审批"), {
+        approvalId: String(event.approvalId ?? ""),
+        riskLevel: event.riskLevel as "medium" | "high",
+        actionType: String(event.actionType ?? ""),
+        command: (event.payload as { command?: string })?.command,
+        filePath: (event.payload as { filePath?: string })?.filePath
+      });
+    } else if (type === "approval.resolved") {
+      const approved = Boolean(event.approved);
+      post("progress", approved ? "审批已允许，继续执行" : "审批已拒绝", { status: approved ? "running" : "failed" });
+      setStatus(this.groupMemberStateOf(daemonDb.getTask(taskId)));
+    } else if (type === "worktree.committed") {
+      post("progress", `工作树变更已提交到分支 ${String(event.branch ?? "")}（${Number(event.changedFiles ?? 0)} 个文件）`, {
+        changedFiles: Number(event.changedFiles ?? 0),
+        branch: String(event.branch ?? "")
+      });
+    } else if (type === "task.finished") {
+      const status = String(event.status ?? "failed") as GroupMemberState;
+      setStatus(status);
+      const label = status === "completed" ? "任务完成" : status === "cancelled" ? "任务已取消" : "任务失败";
+      post("result", label, { status });
+    }
+  }
+
+  /** 成员状态事实来源：最近一次群派发任务的状态 + 挂起审批 */
+  private groupMemberStateOf(task: TaskRow | undefined): GroupMemberState {
+    if (!task) return "idle";
+    if (task.status === "running" || task.status === "queued") {
+      const pending = daemonDb.listPendingApprovals().some((a) => a.taskId === task.id);
+      return pending ? "awaiting_approval" : task.status;
+    }
+    return task.status;
   }
 
   /** 对话流事件只发给发起请求的客户端，避免多端互串 */
@@ -565,17 +648,20 @@ export class DaemonControlHub {
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: res }));
           } else if (method === "memory.list") {
             const projectPath = params.projectPath ? path.resolve(String(params.projectPath)) : undefined;
-            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: daemonDb.listMemories(projectPath) }));
+            const botId = params.botId ? String(params.botId) : undefined;
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: daemonDb.listMemories(projectPath, botId) }));
           } else if (method === "memory.add") {
             const content = String(params.content || "").trim();
             if (!content) throw new Error("记忆内容不能为空");
-            const scope = params.scope === "project" ? "project" : "global";
+            const scope = params.scope === "project" ? "project" : params.scope === "bot" ? "bot" : "global";
             const projectPath = scope === "project" ? path.resolve(String(params.projectPath || "").trim()) : null;
             if (scope === "project" && !projectPath) throw new Error("项目级记忆必须指定 projectPath");
+            const botId = scope === "bot" ? String(params.botId || "").trim() : null;
+            if (scope === "bot" && !daemonDb.getBot(botId!)) throw new Error("机器人级记忆必须指定存在的 botId");
             const memId = `mem_${randomUUID().slice(0, 8)}`;
-            daemonDb.addMemory({ id: memId, scope, projectPath, content: content.slice(0, 500) });
+            daemonDb.addMemory({ id: memId, scope, projectPath, botId, content: content.slice(0, 500) });
             this.broadcast({ type: "memory.updated" });
-            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { id: memId, scope, projectPath, content, createdAt: Date.now(), updatedAt: Date.now() } }));
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { id: memId, scope, projectPath, botId, content, createdAt: Date.now(), updatedAt: Date.now() } }));
           } else if (method === "memory.update") {
             const content = String(params.content || "").trim();
             if (!content) throw new Error("记忆内容不能为空");
@@ -587,6 +673,171 @@ export class DaemonControlHub {
             const ok = daemonDb.deleteMemory(String(params.id || ""));
             if (ok) this.broadcast({ type: "memory.updated" });
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { deleted: ok } }));
+          } else if (method === "bot.create") {
+            const name = String(params.name || "").trim();
+            if (!name) throw new Error("机器人名称不能为空");
+            const expertId = String(params.expertId || "");
+            if (!expertRegistry.listExperts().some((e) => e.id === expertId)) throw new Error(`专家不存在: ${expertId}`);
+            const botId = `bot_${randomUUID().slice(0, 8)}`;
+            daemonDb.createBot({
+              id: botId,
+              name: name.slice(0, 40),
+              avatar: String(params.avatar || "🤖").slice(0, 8),
+              expertId,
+              persona: String(params.persona || "").slice(0, 2000),
+              preferredModelId: params.preferredModelId ? String(params.preferredModelId) : null
+            });
+            this.emit({ type: "bot.updated", botId });
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: this.botView(daemonDb.getBot(botId)!) }));
+          } else if (method === "bot.update") {
+            const botId = String(params.botId || "");
+            if (!daemonDb.getBot(botId)) throw new Error(`机器人不存在: ${botId}`);
+            const patch: { name?: string; avatar?: string; expertId?: string; persona?: string; preferredModelId?: string | null } = {};
+            if (params.name !== undefined) {
+              const name = String(params.name).trim();
+              if (!name) throw new Error("机器人名称不能为空");
+              patch.name = name.slice(0, 40);
+            }
+            if (params.avatar !== undefined) patch.avatar = String(params.avatar).slice(0, 8);
+            if (params.expertId !== undefined) {
+              const expertId = String(params.expertId);
+              if (!expertRegistry.listExperts().some((e) => e.id === expertId)) throw new Error(`专家不存在: ${expertId}`);
+              patch.expertId = expertId;
+            }
+            if (params.persona !== undefined) patch.persona = String(params.persona).slice(0, 2000);
+            if (params.preferredModelId !== undefined) patch.preferredModelId = params.preferredModelId ? String(params.preferredModelId) : null;
+            daemonDb.updateBot(botId, patch);
+            this.emit({ type: "bot.updated", botId });
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: this.botView(daemonDb.getBot(botId)!) }));
+          } else if (method === "bot.delete") {
+            const botId = String(params.botId || "");
+            const affected = daemonDb.listGroups().filter((g) => g.memberIds.includes(botId)).map((g) => g.id);
+            const ok = daemonDb.deleteBot(botId);
+            if (ok) {
+              this.emit({ type: "bot.updated", botId });
+              for (const groupId of affected) this.emit({ type: "group.updated", groupId });
+            }
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { deleted: ok } }));
+          } else if (method === "bot.list") {
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: daemonDb.listBots().map((b) => this.botView(b)) }));
+          } else if (method === "group.create") {
+            const name = String(params.name || "").trim();
+            if (!name) throw new Error("群聊名称不能为空");
+            const projectPath = path.resolve(String(params.projectPath || "").trim());
+            if (!fs.existsSync(projectPath) || !fs.statSync(projectPath).isDirectory()) throw new Error(`项目目录不存在: ${projectPath}`);
+            const isolation = params.isolation === "local" ? "local" : "worktree";
+            if (!daemonDb.listProjects().some((p) => p.path === projectPath)) {
+              daemonDb.addProject(projectPath, path.basename(projectPath));
+              this.broadcast({ type: "project.added", path: projectPath, name: path.basename(projectPath) });
+            }
+            const groupId = `grp_${randomUUID().slice(0, 8)}`;
+            daemonDb.createGroup({ id: groupId, name: name.slice(0, 60), projectPath, isolation });
+            for (const botId of Array.isArray(params.memberIds) ? params.memberIds.map(String) : []) {
+              if (daemonDb.getBot(botId)) daemonDb.addGroupMember(groupId, botId);
+            }
+            this.emit({ type: "group.updated", groupId });
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: this.groupView(daemonDb.getGroup(groupId)!) }));
+          } else if (method === "group.rename") {
+            const groupId = String(params.groupId || "");
+            const name = String(params.name || "").trim();
+            if (!name) throw new Error("群聊名称不能为空");
+            if (!daemonDb.renameGroup(groupId, name.slice(0, 60))) throw new Error("群聊不存在");
+            this.emit({ type: "group.updated", groupId });
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { renamed: true } }));
+          } else if (method === "group.delete") {
+            const groupId = String(params.groupId || "");
+            const ok = daemonDb.deleteGroup(groupId);
+            if (ok) this.emit({ type: "group.updated", groupId });
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { deleted: ok } }));
+          } else if (method === "group.list") {
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: daemonDb.listGroups().map((g) => this.groupView(g)) }));
+          } else if (method === "group.addMember") {
+            const groupId = String(params.groupId || "");
+            const botId = String(params.botId || "");
+            if (!daemonDb.getGroup(groupId)) throw new Error("群聊不存在");
+            if (!daemonDb.getBot(botId)) throw new Error("机器人不存在");
+            const added = daemonDb.addGroupMember(groupId, botId);
+            if (added) this.emit({ type: "group.updated", groupId });
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { added } }));
+          } else if (method === "group.removeMember") {
+            const groupId = String(params.groupId || "");
+            const removed = daemonDb.removeGroupMember(groupId, String(params.botId || ""));
+            if (removed) this.emit({ type: "group.updated", groupId });
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { removed } }));
+          } else if (method === "group.messages") {
+            const groupId = String(params.groupId || "");
+            if (!daemonDb.getGroup(groupId)) throw new Error("群聊不存在");
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { groupId, messages: daemonDb.getGroupMessages(groupId, Number(params.limit || 300)) } }));
+          } else if (method === "group.members") {
+            const groupId = String(params.groupId || "");
+            if (!daemonDb.getGroup(groupId)) throw new Error("群聊不存在");
+            const members = daemonDb.listGroupMembers(groupId).map((botId) => {
+              const task = daemonDb.latestGroupTask(groupId, botId);
+              return { botId, taskId: task?.id ?? null, status: this.groupMemberStateOf(task), updatedAt: task?.updatedAt ?? 0 };
+            });
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: members }));
+          } else if (method === "group.send") {
+            const groupId = String(params.groupId || "");
+            const group = daemonDb.getGroup(groupId);
+            if (!group) throw new Error("群聊不存在");
+            const content = String(params.content || "").trim();
+            if (!content) throw new Error("消息内容不能为空");
+            const bots = daemonDb
+              .listGroupMembers(groupId)
+              .map((id) => daemonDb.getBot(id))
+              .filter((b): b is BotRow => Boolean(b));
+            if (bots.length === 0) throw new Error("群内还没有机器人，请先添加成员");
+            // @ 路由：显式 @ 的机器人接力；无 @ = 全员并行开工（Orca Bot Group 语义）
+            const mentioned = bots.filter((b) => content.includes(`@${b.name}`));
+            const targets = mentioned.length > 0 ? mentioned : bots;
+            const userMsg = daemonDb.appendGroupMessage({ groupId, sender: "user", botId: null, kind: "text", content, taskId: null, meta: null });
+            this.emit({ type: "group.message", groupId, message: userMsg });
+            const groupCtx = this.buildGroupContext(groupId);
+            const dispatches: { botId: string; botName: string; taskId: string; status: string }[] = [];
+            for (const bot of bots.filter((b) => targets.includes(b))) {
+              const taskId = `task_${randomUUID().slice(0, 8)}`;
+              try {
+                let worktree: WorktreeInfo | null = null;
+                if (group.isolation === "worktree") worktree = createWorktree(group.project_path, taskId);
+                daemonDb.createTask({
+                  id: taskId,
+                  prompt: content,
+                  workspacePath: group.project_path,
+                  isolation: group.isolation,
+                  worktreePath: worktree?.worktreePath,
+                  branchName: worktree?.branch,
+                  baseRef: worktree?.baseRef,
+                  worktreeState: worktree ? "active" : undefined,
+                  expertId: bot.expert_id,
+                  groupId,
+                  botId: bot.id
+                });
+                this.groupTasks.set(taskId, { groupId, botId: bot.id });
+                if (worktree) {
+                  this.broadcast({ type: "worktree.created", taskId, worktreePath: worktree.worktreePath, branch: worktree.branch, baseRef: worktree.baseRef });
+                }
+                const memory = buildMemoryContext(path.resolve(group.project_path), bot.id);
+                const persona = bot.persona ? `【你的角色设定（Soul）】\n${bot.persona}\n\n` : "";
+                const effectivePrompt = `${persona}${memory ? `${memory}\n\n` : ""}${groupCtx}【群聊任务指令】${content}`;
+                const modelSelection = bot.preferred_model_id ? { preferredModelId: bot.preferred_model_id, strict: false } : undefined;
+                const status = this.launchTask(taskId, effectivePrompt, worktree?.worktreePath ?? group.project_path, bot.expert_id, modelSelection, 1, []);
+                dispatches.push({ botId: bot.id, botName: bot.name, taskId, status });
+              } catch (err) {
+                // 单个机器人派发失败不阻断其他成员：失败原因作为系统消息落群
+                const message = daemonDb.appendGroupMessage({
+                  groupId,
+                  sender: "system",
+                  botId: bot.id,
+                  kind: "text",
+                  content: `派发 ${bot.name} 失败：${err instanceof Error ? err.message : String(err)}`,
+                  taskId: null,
+                  meta: { error: err instanceof Error ? err.message : String(err) }
+                });
+                this.emit({ type: "group.message", groupId, message });
+                dispatches.push({ botId: bot.id, botName: bot.name, taskId, status: "failed" });
+              }
+            }
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { groupId, messageId: userMsg.id, dispatches } }));
           } else if (method === "approval.resolve") {
             const ok = this.resolveApproval(String(params.approvalId), Boolean(params.approved));
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { resolved: ok } }));
@@ -1006,6 +1257,42 @@ export class DaemonControlHub {
         });
     });
     return willQueue ? "queued" : "accepted";
+  }
+
+  private botView(row: BotRow): BotInfo {
+    return {
+      id: row.id,
+      name: row.name,
+      avatar: row.avatar,
+      expertId: row.expert_id,
+      persona: row.persona,
+      preferredModelId: row.preferred_model_id,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at
+    };
+  }
+
+  private groupView(row: GroupRow): GroupInfo {
+    return {
+      id: row.id,
+      name: row.name,
+      projectPath: row.project_path,
+      isolation: row.isolation,
+      memberIds: daemonDb.listGroupMembers(row.id),
+      createdAt: row.created_at,
+      updatedAt: row.updated_at
+    };
+  }
+
+  /** 群聊上下文：最近的用户/机器人发言节选，让每个 Bot 接力时知道群里已讨论到什么 */
+  private buildGroupContext(groupId: string): string {
+    const rows = daemonDb.getGroupMessages(groupId, 60).filter((m) => m.kind === "text");
+    const recent = rows.slice(-12);
+    if (recent.length === 0) return "";
+    const names = new Map(daemonDb.listBots().map((b) => [b.id, b.name]));
+    const lines = recent.map((m) => `- ${m.sender === "user" ? "用户" : names.get(m.botId ?? "") ?? "系统"}: ${m.content.slice(0, 200)}`);
+    const text = `【群聊上下文（最近发言）】\n${lines.join("\n")}\n\n`;
+    return text.length > 2500 ? `${text.slice(0, 2500)}\n…(群上下文已截断)\n\n` : text;
   }
 
   /** 续跑上下文：聚合历史轮次的需求、追加指令与各节点产出节选，拼入新一轮主控提示词 */

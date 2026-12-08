@@ -173,9 +173,86 @@ function broadcast(event: Record<string, unknown>) {
   if (taskId) {
     const task = tasks.find((t) => t.id === taskId);
     task?.events.push(withSeq);
+    const gt = groupTaskMap.get(taskId);
+    if (gt) relayGroup(gt, withSeq);
   }
   const payload = JSON.stringify({ jsonrpc: "2.0", method: "daemon.event", params: withSeq });
   for (const s of sockets) s.onmessage?.({ data: payload });
+}
+
+// ---------- 群聊（Bot Group）mock 状态 ----------
+
+interface MockBot { id: string; name: string; avatar: string; expertId: string; persona: string; preferredModelId: string | null; createdAt: number; updatedAt: number }
+interface MockGroup { id: string; name: string; projectPath: string; isolation: "local" | "worktree"; memberIds: string[]; createdAt: number; updatedAt: number }
+interface MockGroupMessage { id: number; groupId: string; sender: "user" | "bot" | "system"; botId: string | null; kind: "text" | "progress" | "result" | "approval"; content: string; taskId: string | null; meta: Record<string, unknown> | null; createdAt: number }
+
+const bots: MockBot[] = [
+  { id: "bot_demo01", name: "前端审查官", avatar: "\u{1F3A8}", expertId: "backend-expert", persona: "只负责界面实现与样式规格落地，输出结构化变更清单。", preferredModelId: null, createdAt: now - 3_600_000, updatedAt: now - 3_600_000 },
+  { id: "bot_demo02", name: "后端运维", avatar: "\u{1F6E0}\u{FE0F}", expertId: "test-expert", persona: "负责接口与验证，跑测试并回报结果。", preferredModelId: null, createdAt: now - 3_600_000, updatedAt: now - 3_600_000 }
+];
+const groups: MockGroup[] = [
+  { id: "grp_demo01", name: "登录页攻坚群", projectPath: "/Users/dev/projects/fitness-tracker", isolation: "worktree", memberIds: ["bot_demo01", "bot_demo02"], createdAt: now - 1_800_000, updatedAt: now - 1_800_000 }
+];
+let groupMsgSeq = 0;
+const groupMessages: MockGroupMessage[] = [];
+const groupTaskMap = new Map<string, { groupId: string; botId: string }>();
+
+function postGroupMessage(groupId: string, sender: "user" | "bot" | "system", botId: string | null, kind: MockGroupMessage["kind"], content: string, taskId: string | null, meta: Record<string, unknown> | null = null) {
+  const message: MockGroupMessage = { id: ++groupMsgSeq, groupId, sender, botId, kind, content, taskId, meta, createdAt: Date.now() };
+  groupMessages.push(message);
+  const g = groups.find((x) => x.id === groupId);
+  if (g) g.updatedAt = Date.now();
+  const payload = JSON.stringify({ jsonrpc: "2.0", method: "daemon.event", params: { type: "group.message", groupId, message } });
+  for (const s of sockets) s.onmessage?.({ data: payload });
+  return message;
+}
+
+function emitMemberStatus(groupId: string, botId: string, taskId: string | null, status: string) {
+  const payload = JSON.stringify({ jsonrpc: "2.0", method: "daemon.event", params: { type: "group.member_status", groupId, botId, taskId, status } });
+  for (const s of sockets) s.onmessage?.({ data: payload });
+}
+
+/** 与真实 daemon 同语义：任务事件 → 群进度/结果/审批消息 + 成员状态 */
+function relayGroup(gt: { groupId: string; botId: string }, event: Record<string, unknown>) {
+  const taskId = String(event.taskId);
+  const type = String(event.type);
+  if (type === "task.started") {
+    emitMemberStatus(gt.groupId, gt.botId, taskId, "running");
+    postGroupMessage(gt.groupId, "bot", gt.botId, "progress", "开始执行任务", taskId, { status: "running" });
+  } else if (type === "dag.node_update" && event.status === "completed") {
+    postGroupMessage(gt.groupId, "bot", gt.botId, "progress", `步骤完成：${String(event.title ?? event.nodeId ?? "")}`, taskId, { status: "completed", nodeTitle: String(event.title ?? "") });
+  } else if (type === "approval.required") {
+    emitMemberStatus(gt.groupId, gt.botId, taskId, "awaiting_approval");
+    postGroupMessage(gt.groupId, "bot", gt.botId, "approval", String(event.summary ?? "等待人工审批"), taskId, {
+      approvalId: String(event.approvalId ?? ""),
+      riskLevel: event.riskLevel,
+      actionType: String(event.actionType ?? ""),
+      command: (event.payload as { command?: string })?.command
+    });
+  } else if (type === "approval.resolved") {
+    postGroupMessage(gt.groupId, "bot", gt.botId, "progress", event.approved ? "审批已允许，继续执行" : "审批已拒绝", taskId, { status: event.approved ? "running" : "failed" });
+    emitMemberStatus(gt.groupId, gt.botId, taskId, event.approved ? "running" : "failed");
+  } else if (type === "worktree.committed") {
+    postGroupMessage(gt.groupId, "bot", gt.botId, "progress", `工作树变更已提交到分支 ${String(event.branch ?? "")}（${Number(event.changedFiles ?? 0)} 个文件）`, taskId, { changedFiles: Number(event.changedFiles ?? 0), branch: String(event.branch ?? "") });
+  } else if (type === "task.finished") {
+    const status = String(event.status);
+    emitMemberStatus(gt.groupId, gt.botId, taskId, status);
+    postGroupMessage(gt.groupId, "bot", gt.botId, "result", status === "completed" ? "任务完成" : status === "cancelled" ? "任务已取消" : "任务失败", taskId, { status });
+  }
+}
+
+function mockMemberStatuses(groupId: string) {
+  return (groups.find((g) => g.id === groupId)?.memberIds ?? []).map((botId) => {
+    const entries = [...groupTaskMap.entries()].filter(([, v]) => v.groupId === groupId && v.botId === botId);
+    const taskId = entries.length ? entries[entries.length - 1][0] : null;
+    const task = taskId ? tasks.find((t) => t.id === taskId) : undefined;
+    let status = task?.status ?? "idle";
+    if (task && (status === "running" || status === "queued")) {
+      const pending = task.events.some((e) => e.type === "approval.required" && !task.events.some((r) => r.type === "approval.resolved" && r.approvalId === e.approvalId));
+      if (pending) status = "awaiting_approval";
+    }
+    return { botId, taskId, status, updatedAt: task?.updatedAt ?? 0 };
+  });
 }
 
 /** 只发给单个 socket 的事件（对话流），与真实 daemon 的 sendTo 行为一致 */
@@ -194,8 +271,8 @@ const attachments = new Map<string, { id: string; name: string; mimeType: string
 
 const plugins: { id: string; name: string; version: string; description: string; expertIds: string[]; source: string; createdAt: number }[] = [];
 
-const memories: { id: string; scope: "global" | "project"; projectPath: string | null; content: string; createdAt: number; updatedAt: number }[] = [
-  { id: "mem_demo01", scope: "global", projectPath: null, content: "回复与提交信息统一使用中文", createdAt: now - 3_600_000, updatedAt: now - 3_600_000 }
+const memories: { id: string; scope: "global" | "project" | "bot"; projectPath: string | null; botId?: string | null; content: string; createdAt: number; updatedAt: number }[] = [
+  { id: "mem_demo01", scope: "global", projectPath: null, botId: null, content: "回复与提交信息统一使用中文", createdAt: now - 3_600_000, updatedAt: now - 3_600_000 }
 ];
 
 interface MockChatSession { id: string; title: string; createdAt: number; updatedAt: number }
@@ -260,7 +337,17 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
       const owner = tasks.find((t) => t.events.some((e) => e.type === "approval.required" && e.approvalId === approvalId));
       if (owner) {
         broadcast({ type: "approval.resolved", approvalId, taskId: owner.id, approved: Boolean(params.approved) });
-        if (params.approved) {
+        if (params.approved && groupTaskMap.has(owner.id)) {
+          // 群任务审批通过：只推进该机器人自己的节点并收尾
+          setTimeout(() => {
+            broadcast({ type: "dag.node_update", taskId: owner.id, nodeId: "step_1", expertId: "backend-expert", status: "completed", outputChunk: "变更已落盘。\n" });
+            if (owner.isolation === "worktree") {
+              broadcast({ type: "worktree.committed", taskId: owner.id, branch: owner.branchName, changedFiles: 2, diffStat: "2 files changed", hasChanges: true });
+            }
+            broadcast({ type: "task.finished", taskId: owner.id, status: "completed" });
+            owner.status = "completed";
+          }, 1500);
+        } else if (params.approved) {
           setTimeout(() => {
             broadcast({ type: "dag.node_update", taskId: owner.id, nodeId: "step_1", expertId: "backend-expert", status: "running", outputChunk: "变更已落盘，继续执行...\n" });
           }, 500);
@@ -466,8 +553,16 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
     case "memory.add": {
       const content = String(params.content ?? "").trim();
       if (!content) throw new Error("记忆内容不能为空");
-      const scope = params.scope === "project" ? "project" : "global";
-      const entry = { id: `mem_${Math.random().toString(36).slice(2, 8)}`, scope: scope as "global" | "project", projectPath: scope === "project" ? String(params.projectPath ?? "") : null, content, createdAt: Date.now(), updatedAt: Date.now() };
+      const scope = params.scope === "project" ? "project" : params.scope === "bot" ? "bot" : "global";
+      const entry = {
+        id: `mem_${Math.random().toString(36).slice(2, 8)}`,
+        scope: scope as "global" | "project" | "bot",
+        projectPath: scope === "project" ? String(params.projectPath ?? "") : null,
+        botId: scope === "bot" ? String(params.botId ?? "") : null,
+        content,
+        createdAt: Date.now(),
+        updatedAt: Date.now()
+      };
       memories.push(entry);
       broadcast({ type: "memory.updated" });
       return entry;
@@ -543,6 +638,163 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
         }, 60);
       }, 300);
       return { chatId, sessionId, status: "accepted" };
+    }
+    case "bot.list":
+      return bots;
+    case "bot.create": {
+      const name = String(params.name ?? "").trim();
+      if (!name) throw new Error("机器人名称不能为空");
+      const expertId = String(params.expertId ?? "");
+      if (!experts.some((e) => e.id === expertId)) throw new Error(`专家不存在: ${expertId}`);
+      const bot: MockBot = {
+        id: `bot_mock${Math.random().toString(36).slice(2, 8)}`,
+        name,
+        avatar: String(params.avatar ?? "\u{1F916}"),
+        expertId,
+        persona: String(params.persona ?? ""),
+        preferredModelId: params.preferredModelId ? String(params.preferredModelId) : null,
+        createdAt: Date.now(),
+        updatedAt: Date.now()
+      };
+      bots.push(bot);
+      broadcast({ type: "bot.updated", botId: bot.id });
+      return bot;
+    }
+    case "bot.update": {
+      const bot = bots.find((b) => b.id === String(params.botId ?? ""));
+      if (!bot) throw new Error("机器人不存在");
+      if (params.name !== undefined) bot.name = String(params.name);
+      if (params.avatar !== undefined) bot.avatar = String(params.avatar);
+      if (params.expertId !== undefined) bot.expertId = String(params.expertId);
+      if (params.persona !== undefined) bot.persona = String(params.persona);
+      if (params.preferredModelId !== undefined) bot.preferredModelId = params.preferredModelId ? String(params.preferredModelId) : null;
+      bot.updatedAt = Date.now();
+      broadcast({ type: "bot.updated", botId: bot.id });
+      return bot;
+    }
+    case "bot.delete": {
+      const id = String(params.botId ?? "");
+      const idx = bots.findIndex((b) => b.id === id);
+      if (idx >= 0) bots.splice(idx, 1);
+      for (const g of groups) g.memberIds = g.memberIds.filter((m) => m !== id);
+      broadcast({ type: "bot.updated", botId: id });
+      return { deleted: idx >= 0 };
+    }
+    case "group.list":
+      return groups;
+    case "group.create": {
+      const name = String(params.name ?? "").trim();
+      if (!name) throw new Error("群聊名称不能为空");
+      const projectPath = String(params.projectPath ?? "");
+      if (!projects.some((p) => p.path === projectPath)) throw new Error(`项目目录不存在: ${projectPath}`);
+      const g: MockGroup = {
+        id: `grp_mock${Math.random().toString(36).slice(2, 8)}`,
+        name,
+        projectPath,
+        isolation: params.isolation === "local" ? "local" : "worktree",
+        memberIds: Array.isArray(params.memberIds) ? params.memberIds.map(String).filter((id) => bots.some((b) => b.id === id)) : [],
+        createdAt: Date.now(),
+        updatedAt: Date.now()
+      };
+      groups.push(g);
+      broadcast({ type: "group.updated", groupId: g.id });
+      return g;
+    }
+    case "group.rename": {
+      const g = groups.find((x) => x.id === String(params.groupId ?? ""));
+      if (!g) throw new Error("群聊不存在");
+      g.name = String(params.name ?? "");
+      broadcast({ type: "group.updated", groupId: g.id });
+      return { renamed: true };
+    }
+    case "group.delete": {
+      const id = String(params.groupId ?? "");
+      const idx = groups.findIndex((x) => x.id === id);
+      if (idx >= 0) groups.splice(idx, 1);
+      for (let i = groupMessages.length - 1; i >= 0; i--) if (groupMessages[i].groupId === id) groupMessages.splice(i, 1);
+      broadcast({ type: "group.updated", groupId: id });
+      return { deleted: idx >= 0 };
+    }
+    case "group.addMember": {
+      const g = groups.find((x) => x.id === String(params.groupId ?? ""));
+      const botId = String(params.botId ?? "");
+      if (!g || !bots.some((b) => b.id === botId)) throw new Error("群聊或机器人不存在");
+      if (!g.memberIds.includes(botId)) g.memberIds.push(botId);
+      broadcast({ type: "group.updated", groupId: g.id });
+      return { added: true };
+    }
+    case "group.removeMember": {
+      const g = groups.find((x) => x.id === String(params.groupId ?? ""));
+      if (!g) throw new Error("群聊不存在");
+      g.memberIds = g.memberIds.filter((m) => m !== String(params.botId ?? ""));
+      broadcast({ type: "group.updated", groupId: g.id });
+      return { removed: true };
+    }
+    case "group.messages": {
+      const groupId = String(params.groupId ?? "");
+      if (!groups.some((g) => g.id === groupId)) throw new Error("群聊不存在");
+      return { groupId, messages: groupMessages.filter((m) => m.groupId === groupId) };
+    }
+    case "group.members":
+      return mockMemberStatuses(String(params.groupId ?? ""));
+    case "group.send": {
+      const groupId = String(params.groupId ?? "");
+      const g = groups.find((x) => x.id === groupId);
+      if (!g) throw new Error("群聊不存在");
+      const content = String(params.content ?? "").trim();
+      if (!content) throw new Error("消息内容不能为空");
+      const members = g.memberIds.map((id) => bots.find((b) => b.id === id)).filter((b): b is MockBot => Boolean(b));
+      if (members.length === 0) throw new Error("群内还没有机器人，请先添加成员");
+      const mentioned = members.filter((b) => content.includes(`@${b.name}`));
+      const targets = mentioned.length > 0 ? mentioned : members;
+      const userMsg = postGroupMessage(groupId, "user", null, "text", content, null);
+      const dispatches: { botId: string; botName: string; taskId: string; status: string }[] = [];
+      targets.forEach((bot, i) => {
+        const taskId = `task_mock${Math.random().toString(36).slice(2, 8)}`;
+        const task: MockTask = {
+          id: taskId,
+          prompt: content,
+          workspacePath: g.projectPath,
+          status: "running",
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+          events: [],
+          isolation: g.isolation,
+          branchName: g.isolation === "worktree" ? `myagent/${taskId}` : null,
+          worktreePath: g.isolation === "worktree" ? `${g.projectPath}/.git/myagent-worktrees/${taskId}` : null,
+          baseRef: g.isolation === "worktree" ? "a1b2c3d4e5f6" : null,
+          worktreeState: g.isolation === "worktree" ? "active" : null,
+          round: 1
+        };
+        tasks.unshift(task);
+        groupTaskMap.set(taskId, { groupId, botId: bot.id });
+        dispatches.push({ botId: bot.id, botName: bot.name, taskId, status: "accepted" });
+        setTimeout(() => broadcast({ type: "task.started", taskId }), 200 + i * 150);
+        if (g.isolation === "worktree") {
+          setTimeout(() => broadcast({ type: "worktree.created", taskId, worktreePath: task.worktreePath, branch: task.branchName, baseRef: task.baseRef }), 350 + i * 150);
+        }
+        setTimeout(() => broadcast({ type: "dag.node_update", taskId, nodeId: "step_1", expertId: bot.expertId, title: `${bot.name}：分析群指令并开工`, status: "running", outputChunk: "读取群上下文与项目结构...\n" }), 1000 + i * 200);
+        setTimeout(() => broadcast({ type: "dag.node_update", taskId, nodeId: "step_1", expertId: bot.expertId, title: `${bot.name}：分析群指令并开工`, status: "completed", outputChunk: "方案已产出。\n" }), 2000 + i * 250);
+        if (i === 0) {
+          // 首个机器人触发审批卡片，演示群内人工卡点
+          setTimeout(() => broadcast({
+            type: "approval.required",
+            taskId,
+            approvalId: `app_${taskId.slice(-6)}`,
+            riskLevel: "high",
+            actionType: "pty.execCommand",
+            summary: `${bot.name} 请求执行非只读命令：pnpm install`,
+            payload: { command: "pnpm install" }
+          }), 2600);
+        } else {
+          setTimeout(() => {
+            if (g.isolation === "worktree") broadcast({ type: "worktree.committed", taskId, branch: task.branchName, changedFiles: 2, diffStat: "2 files changed", hasChanges: true });
+            broadcast({ type: "task.finished", taskId, status: "completed" });
+            task.status = "completed";
+          }, 3200 + i * 250);
+        }
+      });
+      return { groupId, messageId: userMsg.id, dispatches };
     }
     case "chat.cancel":
       return { cancelled: true };

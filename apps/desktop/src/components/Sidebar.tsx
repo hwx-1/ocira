@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from "react";
 import {
+  Bot,
   Brain,
   ChevronDown,
   ChevronRight,
@@ -13,6 +14,7 @@ import {
   Package,
   Shapes,
   SquarePen,
+  Users,
   X
 } from "lucide-react";
 import type { ConnectionState } from "../lib/daemon-rpc";
@@ -28,11 +30,14 @@ interface SidebarProps {
   onOpenExperts: () => void;
   onOpenModels: () => void;
   onOpenChat: () => void;
+  onOpenGroups: () => void;
+  onOpenBots: () => void;
   onOpenPlugins: () => void;
   onOpenMemory: () => void;
   onAddProject: (path: string) => Promise<unknown>;
   onRemoveProject: (path: string) => Promise<unknown>;
   chatActive: boolean;
+  groupsActive: boolean;
   connState: ConnectionState;
   deviceName: string;
   busy: boolean;
@@ -43,7 +48,7 @@ interface SidebarProps {
 export function Sidebar(props: SidebarProps) {
   const {
     tasks, approvals, projects, selectedId, onSelect, onNewThread, onOpenExperts, onOpenModels,
-    onOpenChat, onOpenPlugins, onOpenMemory, onAddProject, onRemoveProject, chatActive,
+    onOpenChat, onOpenGroups, onOpenBots, onOpenPlugins, onOpenMemory, onAddProject, onRemoveProject, chatActive, groupsActive,
     connState, deviceName, busy, onLogout
   } = props;
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
@@ -105,6 +110,10 @@ export function Sidebar(props: SidebarProps) {
           <MessageSquare size={15} />
           <span>对话</span>
         </button>
+        <button type="button" className={`nav-item${groupsActive ? " active" : ""}`} onClick={onOpenGroups}>
+          <Users size={15} />
+          <span>群聊</span>
+        </button>
         <button type="button" className="nav-item" onClick={onOpenExperts}>
           <Shapes size={15} />
           <span>专家库</span>
@@ -116,6 +125,10 @@ export function Sidebar(props: SidebarProps) {
         <button type="button" className="nav-item" onClick={onOpenPlugins}>
           <Package size={15} />
           <span>插件</span>
+        </button>
+        <button type="button" className="nav-item" onClick={onOpenBots}>
+          <Bot size={15} />
+          <span>机器人</span>
         </button>
         <button type="button" className="nav-item" onClick={onOpenMemory}>
           <Brain size={15} />

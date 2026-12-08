@@ -50,6 +50,19 @@ export const RpcRequestSchema = z.object({
     "memory.add",
     "memory.update",
     "memory.delete",
+    "bot.create",
+    "bot.update",
+    "bot.delete",
+    "bot.list",
+    "group.create",
+    "group.rename",
+    "group.delete",
+    "group.list",
+    "group.addMember",
+    "group.removeMember",
+    "group.send",
+    "group.messages",
+    "group.members",
     "system.ping",
     "relay.devices",
     "relay.ping",
@@ -245,6 +258,28 @@ export type DaemonEvent = (
       summary: string;
       attachmentIds: string[];
     }
+  | {
+      type: "bot.updated";
+      botId: string;
+    }
+  | {
+      type: "group.updated";
+      groupId: string;
+    }
+  | {
+      /** 群内新消息（用户发言 / Bot 进度 / 结果 / 审批卡片），已持久化 */
+      type: "group.message";
+      groupId: string;
+      message: GroupMessageView;
+    }
+  | {
+      /** 群成员实时状态（驱动成员状态 pill，不持久化） */
+      type: "group.member_status";
+      groupId: string;
+      botId: string;
+      taskId: string | null;
+      status: GroupMemberState;
+    }
 ) & {
   /** 任务级事件由 daemon 持久化后附带的全局递增序号，客户端据此做断线续传去重 */
   seq?: number;
@@ -336,12 +371,83 @@ export interface ChatMessageView {
   createdAt: number;
 }
 
-/** 记忆条目：global = 跨项目用户偏好；project = 指定项目约定（memory.list） */
+/** 记忆条目：global = 跨项目用户偏好；project = 指定项目约定；bot = 指定机器人经验（memory.list） */
 export interface MemoryEntry {
   id: string;
-  scope: "global" | "project";
+  scope: "global" | "project" | "bot";
   projectPath: string | null;
+  botId: string | null;
   content: string;
   createdAt: number;
   updatedAt: number;
+}
+
+/** 自定义机器人（持久身份）：expert 提供 Soul 基座，persona 为岗位补充设定 */
+export interface BotInfo {
+  id: string;
+  name: string;
+  /** 吉祥物头像（emoji 或短字符） */
+  avatar: string;
+  expertId: string;
+  persona: string;
+  preferredModelId: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+/** 群聊房间：多个 Bot 在同一项目下并行工作 */
+export interface GroupInfo {
+  id: string;
+  name: string;
+  projectPath: string;
+  /** 群内派发任务的隔离模式（worktree = 每个 Bot 独立工作树，互不踩踏） */
+  isolation: TaskIsolation;
+  memberIds: string[];
+  createdAt: number;
+  updatedAt: number;
+}
+
+/** 群成员实时状态（group.members / group.member_status） */
+export type GroupMemberState =
+  | "idle"
+  | "queued"
+  | "running"
+  | "awaiting_approval"
+  | "completed"
+  | "failed"
+  | "cancelled"
+  | "interrupted";
+
+export interface GroupMemberStatus {
+  botId: string;
+  taskId: string | null;
+  status: GroupMemberState;
+  updatedAt: number;
+}
+
+/** 群消息附加信息（进度 / 结果 / 审批卡片渲染用） */
+export interface GroupMessageMeta {
+  status?: string;
+  nodeTitle?: string;
+  approvalId?: string;
+  riskLevel?: "medium" | "high";
+  actionType?: string;
+  command?: string;
+  filePath?: string;
+  changedFiles?: number;
+  branch?: string;
+  error?: string;
+}
+
+/** 群内单条消息（group.messages / group.message） */
+export interface GroupMessageView {
+  id: number;
+  groupId: string;
+  sender: "user" | "bot" | "system";
+  botId: string | null;
+  kind: "text" | "progress" | "result" | "approval";
+  content: string;
+  taskId: string | null;
+  meta: GroupMessageMeta | null;
+  createdAt: number;
 }

@@ -1312,3 +1312,135 @@ button {
     width: 180px;
   }
 }
+
+/* ---------- 群聊（Bot Group） ---------- */
+.group-create-form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 0 10px 10px;
+}
+.group-create-members {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 132px;
+  overflow-y: auto;
+}
+.group-member-check {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  color: #3d3d3d;
+}
+.group-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--border);
+}
+.group-title {
+  font-size: 13.5px;
+  font-weight: 600;
+}
+.group-members {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--border);
+  background: #fafafa;
+}
+.group-member-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: #fff;
+  font-size: 12px;
+  color: #3d3d3d;
+}
+.group-member-state {
+  color: #8f8f8f;
+  font-size: 11px;
+}
+.group-avatar {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
+  background: #f0f0f0;
+  font-size: 12px;
+  flex: none;
+}
+.group-progress {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin: 3px 0;
+  padding: 4px 10px;
+  border-radius: 8px;
+  background: #f7f7f7;
+  font-size: 12px;
+  color: #5d5d5d;
+}
+.group-progress-name {
+  font-weight: 600;
+  color: #3d3d3d;
+  flex: none;
+}
+.group-progress-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.group-result {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin: 6px 0;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: #fff;
+  font-size: 12.5px;
+}
+.group-approval {
+  margin: 6px 0;
+  padding: 10px 12px;
+  border: 1px solid #f0d9a8;
+  border-radius: 10px;
+  background: #fdf6e3;
+}
+.group-approval-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-bottom: 6px;
+}
+.group-approval-cmd {
+  display: block;
+  margin-top: 6px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  background: #f4ecd4;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11.5px;
+  color: #6b5b2e;
+}
+.group-system {
+  margin: 6px auto;
+  padding: 4px 12px;
+  border-radius: 999px;
+  background: #f0f0f0;
+  color: #8f8f8f;
+  font-size: 11.5px;
+  text-align: center;
+  max-width: 80%;
+}
