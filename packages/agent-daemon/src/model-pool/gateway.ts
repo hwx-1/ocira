@@ -1,0 +1,979 @@
+import { randomUUID } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
+import { createOpenAI } from "@ai-sdk/openai";
+import { createAnthropic } from "@ai-sdk/anthropic";
+import { createGoogleGenerativeAI } from "@ai-sdk/google";
+import { createAzure } from "@ai-sdk/azure";
+import { createAmazonBedrock } from "@ai-sdk/amazon-bedrock";
+import {
+  generateObject,
+  generateText,
+  streamText,
+  type CoreMessage,
+  type LanguageModelV1,
+  type CoreTool
+} from "ai";
+import type { z } from "zod";
+import {
+  CreateEndpointInputSchema,
+  CreateLogicalModelInputSchema,
+  EndpointExtraConfigSchema,
+  ImportLocalAgentInputSchema,
+  OfficialModelsConfigSchema,
+  type EndpointExtraConfig,
+  type EndpointStatusView,
+  type LocalCliKind,
+  type LogicalModel,
+  type ModelCapability,
+  type ModelPoolSnapshot,
+  type ProviderType
+} from "@myagent/protocol-sdk";
+import { daemonDb } from "../db/sqlite.js";
+import { collectLocalCliText, runLocalCliStream, type LocalCliMessage } from "./local-cli-runner.js";
+
+export interface ProviderEndpoint {
+  endpointId: string;
+  logicalModelId: string;
+  providerType: ProviderType;
+  baseUrl?: string;
+  actualModelName: string;
+  apiKey: string;
+  weight: number;
+  enabled: boolean;
+  circuitOpenUntil: number;
+  consecutiveFailures: number;
+  extraConfig?: EndpointExtraConfig;
+  /** 官方供给通道（env / official-models.json）：用户不可删除，仅可禁用 */
+  official?: boolean;
+}
+
+function maskApiKey(key: string): string {
+  if (!key || key === "ollama") return "local-no-key";
+  if (key.length <= 8) return "****";
+  return `${key.slice(0, 4)}••••${key.slice(-4)}`;
+}
+
+function parseExtraConfig(raw: string | null): EndpointExtraConfig | undefined {
+  if (!raw) return undefined;
+  try {
+    return EndpointExtraConfigSchema.parse(JSON.parse(raw));
+  } catch {
+    return undefined;
+  }
+}
+
+/** 从本机 CLI 的纯文本回复中提取 JSON 对象（容忍 Markdown 代码块与前后解释文字） */
+function extractJsonFromText(text: string): unknown {
+  const fenced = text.match(/```(?:json)?\s*([\s\S]*?)```/);
+  const candidate = (fenced ? fenced[1] : text).trim();
+  const start = candidate.indexOf("{");
+  const end = candidate.lastIndexOf("}");
+  if (start >= 0 && end > start) {
+    return JSON.parse(candidate.slice(start, end + 1));
+  }
+  return JSON.parse(candidate);
+}
+
+export class ModelPoolGateway {
+  private logicalModels = new Map<string, LogicalModel>();
+  private endpoints: ProviderEndpoint[] = [];
+  private rrCounter = 0;
+
+  constructor() {
+    this.bootstrapDefaultPool();
+  }
+
+  private bootstrapDefaultPool() {
+    // ---------- 出厂官方模型目录（展示层）：无 Key 时展示为「待激活」，而非消失 ----------
+    this.registerLogicalModel({
+      id: "claude-sonnet",
+      displayName: "Claude Sonnet (强推理与架构拆解)",
+      capabilities: ["reasoning", "coding", "tool_use"],
+      contextWindow: 200000,
+      fallbackIds: ["deepseek-coder", "gpt-4o", "local-ollama"],
+      builtIn: true,
+      official: true,
+      priceTier: "premium",
+      description: "Anthropic 旗舰推理，复杂架构拆解与重构首选"
+    });
+
+    this.registerLogicalModel({
+      id: "deepseek-coder",
+      displayName: "DeepSeek V3/Coder (主力全栈编码)",
+      capabilities: ["coding", "reasoning", "fast", "tool_use"],
+      contextWindow: 128000,
+      fallbackIds: ["claude-sonnet", "gpt-4o", "local-ollama"],
+      builtIn: true,
+      official: true,
+      priceTier: "low",
+      description: "性价比主力编码模型，日常工程任务首选"
+    });
+
+    this.registerLogicalModel({
+      id: "gpt-4o",
+      displayName: "OpenAI GPT-4o / o3 (通用多模态)",
+      capabilities: ["reasoning", "coding", "vision", "tool_use"],
+      contextWindow: 128000,
+      fallbackIds: ["claude-sonnet", "deepseek-coder"],
+      builtIn: true,
+      official: true,
+      priceTier: "standard",
+      description: "OpenAI 通用多模态，支持图像理解"
+    });
+
+    this.registerLogicalModel({
+      id: "local-ollama",
+      displayName: "本地 Ollama 离线免费模型",
+      capabilities: ["fast", "coding", "reasoning"],
+      contextWindow: 32000,
+      fallbackIds: [],
+      builtIn: true,
+      official: true,
+      priceTier: "free",
+      description: "本地离线推理，零成本、数据不出机，需安装 Ollama"
+    });
+
+    this.registerLogicalModel({
+      id: "glm-flash",
+      displayName: "智谱 GLM-4-Flash (免费档)",
+      capabilities: ["fast", "coding", "tool_use"],
+      contextWindow: 128000,
+      fallbackIds: ["local-ollama"],
+      builtIn: true,
+      official: true,
+      priceTier: "free",
+      description: "智谱免费模型，填 Key 即零成本使用，适合日常对话与轻量任务"
+    });
+
+    this.registerLogicalModel({
+      id: "kimi-k2",
+      displayName: "Moonshot Kimi K2 (长上下文编码)",
+      capabilities: ["coding", "reasoning", "fast", "tool_use"],
+      contextWindow: 256000,
+      fallbackIds: ["deepseek-coder", "local-ollama"],
+      builtIn: true,
+      official: true,
+      priceTier: "low",
+      description: "月之暗面 K2，超长上下文与 Agent 编码能力强"
+    });
+
+    this.registerLogicalModel({
+      id: "qwen-coder",
+      displayName: "通义千问 Coder (阿里云百炼)",
+      capabilities: ["coding", "fast", "tool_use"],
+      contextWindow: 256000,
+      fallbackIds: ["deepseek-coder", "local-ollama"],
+      builtIn: true,
+      official: true,
+      priceTier: "low",
+      description: "通义 Qwen3-Coder，国内访问稳定，编码性价比高"
+    });
+
+    // 用户自定义逻辑模型（持久化），可覆盖内置同名之外的任意 ID
+    for (const row of daemonDb.listLogicalModels()) {
+      try {
+        this.registerLogicalModel({
+          id: row.id,
+          displayName: row.display_name,
+          capabilities: JSON.parse(row.capabilities),
+          contextWindow: row.context_window,
+          fallbackIds: JSON.parse(row.fallback_ids),
+          builtIn: false
+        });
+      } catch (err) {
+        console.warn(`[ModelPool] 逻辑模型 ${row.id} 持久化数据损坏，已跳过: ${String(err)}`);
+      }
+    }
+
+    if (process.env.ANTHROPIC_API_KEY) {
+      this.registerEndpoint({
+        endpointId: "ep-env-anthropic",
+        logicalModelId: "claude-sonnet",
+        providerType: "anthropic",
+        actualModelName: "claude-3-7-sonnet-20250219",
+        apiKey: process.env.ANTHROPIC_API_KEY,
+        weight: 10,
+        enabled: true,
+        circuitOpenUntil: 0,
+        consecutiveFailures: 0,
+        official: true
+      });
+    }
+
+    if (process.env.DEEPSEEK_API_KEY) {
+      this.registerEndpoint({
+        endpointId: "ep-env-deepseek",
+        logicalModelId: "deepseek-coder",
+        providerType: "openai-compatible",
+        baseUrl: "https://api.deepseek.com",
+        actualModelName: "deepseek-chat",
+        apiKey: process.env.DEEPSEEK_API_KEY,
+        weight: 10,
+        enabled: true,
+        circuitOpenUntil: 0,
+        consecutiveFailures: 0,
+        official: true
+      });
+    }
+
+    if (process.env.OPENAI_API_KEY) {
+      this.registerEndpoint({
+        endpointId: "ep-env-openai",
+        logicalModelId: "gpt-4o",
+        providerType: "openai-compatible",
+        baseUrl: process.env.OPENAI_BASE_URL || "https://api.openai.com/v1",
+        actualModelName: "gpt-4o",
+        apiKey: process.env.OPENAI_API_KEY,
+        weight: 10,
+        enabled: true,
+        circuitOpenUntil: 0,
+        consecutiveFailures: 0,
+        official: true
+      });
+    }
+
+    this.registerEndpoint({
+      endpointId: "ep-local-ollama",
+      logicalModelId: "local-ollama",
+      providerType: "openai-compatible",
+      baseUrl: process.env.OLLAMA_BASE_URL || "http://127.0.0.1:11434/v1",
+      actualModelName: process.env.OLLAMA_MODEL || "qwen2.5-coder:7b",
+      apiKey: "ollama",
+      weight: 5,
+      enabled: true,
+      circuitOpenUntil: 0,
+      consecutiveFailures: 0,
+      official: true
+    });
+
+    const persisted = daemonDb.listPersistedEndpoints();
+    for (const row of persisted) {
+      this.registerEndpoint({
+        endpointId: row.endpoint_id,
+        logicalModelId: row.logical_model_id,
+        providerType: row.provider_type,
+        baseUrl: row.base_url || undefined,
+        actualModelName: row.actual_model_name,
+        apiKey: row.api_key,
+        weight: row.weight,
+        enabled: row.enabled === 1,
+        circuitOpenUntil: 0,
+        consecutiveFailures: 0,
+        extraConfig: parseExtraConfig(row.extra_config)
+      });
+    }
+
+    this.loadOfficialChannels();
+  }
+
+  /**
+   * 官方通道供给（两步走第一步）：运维方在 Daemon 侧配置 official-models.json 一次，
+   * 所有接入的 Web/CLI/移动端开箱即用。通道标记 official，用户不可删除仅可禁用。
+   * 商业模式（第二步）：channels 指向 official-cloud 云网关，平台厂商 Key 不落本地。
+   */
+  private loadOfficialChannels() {
+    const configPath = process.env.OFFICIAL_MODELS_CONFIG || "./official-models.json";
+    if (!existsSync(configPath)) return;
+
+    try {
+      const parsed = OfficialModelsConfigSchema.parse(JSON.parse(readFileSync(configPath, "utf-8")));
+      parsed.channels.forEach((ch, idx) => {
+        if (!this.logicalModels.has(ch.logicalModelId)) {
+          console.warn(`[ModelPool] 官方通道 #${idx} 引用了不存在的逻辑模型 "${ch.logicalModelId}"，已跳过`);
+          return;
+        }
+        this.registerEndpoint({
+          endpointId: ch.endpointId?.trim() || `ep-official-${idx}`,
+          logicalModelId: ch.logicalModelId,
+          providerType: ch.providerType,
+          baseUrl: ch.baseUrl?.trim() || undefined,
+          actualModelName: ch.actualModelName.trim(),
+          apiKey: ch.apiKey.trim(),
+          weight: ch.weight,
+          enabled: true,
+          circuitOpenUntil: 0,
+          consecutiveFailures: 0,
+          extraConfig: ch.extraConfig,
+          official: true
+        });
+      });
+      console.log(`[ModelPool] 已加载官方供给通道 ${parsed.channels.length} 条 (${configPath})`);
+    } catch (err) {
+      console.warn(`[ModelPool] 官方通道配置 ${configPath} 解析失败，已忽略: ${String(err)}`);
+    }
+  }
+
+  public registerLogicalModel(model: LogicalModel) {
+    this.logicalModels.set(model.id, model);
+  }
+
+  /** 用户在线新建逻辑模型：zod 强校验 + SQLite 持久化，重启不丢 */
+  public createLogicalModel(rawInput: unknown): ModelPoolSnapshot {
+    const parsed = CreateLogicalModelInputSchema.parse(rawInput);
+    if (this.logicalModels.has(parsed.id)) {
+      throw new Error(`逻辑模型 ID "${parsed.id}" 已存在，请换一个 ID`);
+    }
+    for (const fb of parsed.fallbackIds) {
+      if (fb !== parsed.id && !this.logicalModels.has(fb)) {
+        throw new Error(`降级链引用了不存在的逻辑模型 "${fb}"`);
+      }
+    }
+
+    const model: LogicalModel = { ...parsed, builtIn: false };
+    daemonDb.upsertLogicalModel({
+      id: model.id,
+      display_name: model.displayName,
+      capabilities: JSON.stringify(model.capabilities),
+      context_window: model.contextWindow,
+      fallback_ids: JSON.stringify(model.fallbackIds)
+    });
+    this.registerLogicalModel(model);
+    return this.getSnapshot();
+  }
+
+  /** 删除自定义逻辑模型：内置模型与仍挂有通道的模型禁止删除，防止降级链悬空 */
+  public deleteLogicalModel(logicalModelId: string): ModelPoolSnapshot {
+    const model = this.logicalModels.get(logicalModelId);
+    if (!model) throw new Error(`逻辑模型 "${logicalModelId}" 不存在`);
+    if (model.builtIn) throw new Error("内置逻辑模型不可删除，可禁用其下全部通道");
+    if (this.endpoints.some((e) => e.logicalModelId === logicalModelId)) {
+      throw new Error("该逻辑模型下仍挂有 API 通道，请先删除或迁移通道");
+    }
+
+    this.logicalModels.delete(logicalModelId);
+    daemonDb.deleteLogicalModel(logicalModelId);
+    return this.getSnapshot();
+  }
+
+  public registerEndpoint(ep: ProviderEndpoint) {
+    const idx = this.endpoints.findIndex((e) => e.endpointId === ep.endpointId);
+    if (idx >= 0) {
+      this.endpoints[idx] = ep;
+    } else {
+      this.endpoints.push(ep);
+    }
+  }
+
+  public addAndPersistEndpoint(rawInput: unknown) {
+    const parsed = CreateEndpointInputSchema.parse(rawInput);
+    if (!this.logicalModels.has(parsed.logicalModelId)) {
+      throw new Error(`逻辑模型 "${parsed.logicalModelId}" 不存在，请先在模型目录中新建`);
+    }
+    const endpointId = parsed.endpointId?.trim() || `ep-${randomUUID().slice(0, 8)}`;
+
+    const ep: ProviderEndpoint = {
+      endpointId,
+      logicalModelId: parsed.logicalModelId,
+      providerType: parsed.providerType,
+      baseUrl: parsed.baseUrl?.trim() || undefined,
+      actualModelName: parsed.actualModelName.trim(),
+      apiKey: parsed.apiKey.trim(),
+      weight: parsed.weight,
+      enabled: true,
+      circuitOpenUntil: 0,
+      consecutiveFailures: 0,
+      extraConfig: parsed.extraConfig
+    };
+
+    daemonDb.upsertEndpoint({
+      endpoint_id: ep.endpointId,
+      logical_model_id: ep.logicalModelId,
+      provider_type: ep.providerType,
+      base_url: ep.baseUrl ?? null,
+      actual_model_name: ep.actualModelName,
+      api_key: ep.apiKey,
+      weight: ep.weight,
+      enabled: 1,
+      extra_config: ep.extraConfig ? JSON.stringify(ep.extraConfig) : null
+    });
+
+    this.registerEndpoint(ep);
+    return this.getSnapshot();
+  }
+
+  /** Orca 式一键接入：把本机已安装的 Agent CLI 注册为逻辑模型 + local-cli 通道（复用其登录态，无需 API Key） */
+  public importLocalAgent(rawInput: unknown): ModelPoolSnapshot {
+    const parsed = ImportLocalAgentInputSchema.parse(rawInput);
+    const meta: Record<LocalCliKind, { displayName: string; contextWindow: number }> = {
+      "claude-code": { displayName: "本机 Claude Code（复用订阅登录）", contextWindow: 200_000 },
+      codex: { displayName: "本机 Codex CLI（复用 ChatGPT 订阅）", contextWindow: 200_000 },
+      "gemini-cli": { displayName: "本机 Gemini CLI（复用 Google 登录）", contextWindow: 1_000_000 }
+    };
+    const logicalModelId = `local-${parsed.kind}`;
+    if (!this.logicalModels.has(logicalModelId)) {
+      this.createLogicalModel({
+        id: logicalModelId,
+        displayName: meta[parsed.kind].displayName,
+        capabilities: ["reasoning", "coding", "tool_use"],
+        contextWindow: meta[parsed.kind].contextWindow,
+        fallbackIds: []
+      });
+    }
+    return this.addAndPersistEndpoint({
+      endpointId: `ep-local-${parsed.kind}`,
+      logicalModelId,
+      providerType: "local-cli",
+      actualModelName: parsed.model?.trim() || "default",
+      apiKey: "",
+      weight: 10,
+      extraConfig: { cliKind: parsed.kind, cliPath: parsed.binPath }
+    });
+  }
+
+  public toggleEndpoint(endpointId: string, enabled: boolean) {
+    const target = this.endpoints.find((e) => e.endpointId === endpointId);
+    if (target) {
+      target.enabled = enabled;
+      if (enabled) {
+        target.circuitOpenUntil = 0;
+        target.consecutiveFailures = 0;
+      }
+      daemonDb.setEndpointEnabled(endpointId, enabled);
+    }
+    return this.getSnapshot();
+  }
+
+  public deleteEndpoint(endpointId: string) {
+    const target = this.endpoints.find((e) => e.endpointId === endpointId);
+    if (target?.official) {
+      throw new Error("官方内置通道不可删除（由运营方配置供给），如不需要可将其禁用");
+    }
+    this.endpoints = this.endpoints.filter((e) => e.endpointId !== endpointId);
+    daemonDb.deleteEndpoint(endpointId);
+    return this.getSnapshot();
+  }
+
+  public async probeEndpoint(endpointId: string): Promise<{ ok: boolean; latencyMs: number; message: string }> {
+    const ep = this.endpoints.find((e) => e.endpointId === endpointId);
+    if (!ep) return { ok: false, latencyMs: 0, message: "通道不存在" };
+
+    const start = Date.now();
+    try {
+      if (ep.providerType === "local-cli") {
+        await collectLocalCliText({
+          cliKind: ep.extraConfig!.cliKind!,
+          cliPath: ep.extraConfig!.cliPath!,
+          model: ep.actualModelName,
+          messages: [{ role: "user", content: "Reply with OK" }]
+        });
+      } else {
+        const model = this.createLanguageModel(ep);
+        await generateText({
+          model,
+          prompt: "Reply with OK",
+          maxTokens: 5
+        });
+      }
+      const latencyMs = Date.now() - start;
+      this.markSuccess(ep);
+      return { ok: true, latencyMs, message: `连通正常 (${latencyMs}ms)` };
+    } catch (err) {
+      const latencyMs = Date.now() - start;
+      this.markFailure(ep);
+      return { ok: false, latencyMs, message: String(err) };
+    }
+  }
+
+  /** 拉取三方厂商可用模型列表（填 Key 后免手填模型名）；不支持的协议返回友好提示 */
+  public async fetchRemoteModels(rawInput: {
+    providerType: string;
+    baseUrl?: string;
+    apiKey?: string;
+    extraConfig?: EndpointExtraConfig;
+  }): Promise<{ ok: boolean; models: string[]; message: string }> {
+    const { providerType, apiKey, extraConfig } = rawInput;
+    const baseUrl = rawInput.baseUrl?.trim().replace(/\/+$/, "");
+    const timeout = AbortSignal.timeout(10_000);
+
+    try {
+      if (providerType === "local-cli") {
+        return { ok: false, models: [], message: "本机 CLI 不提供模型列表接口，模型名留 default 即沿用该 CLI 自身配置的默认模型" };
+      }
+      if (providerType === "bedrock") {
+        return { ok: false, models: [], message: "Bedrock 暂不支持自动拉取，请手动填写模型 ID（如 anthropic.claude-sonnet-4-5-20250929-v1:0）" };
+      }
+      if (providerType === "local-cli") {
+        return { ok: false, models: [], message: "本机 CLI 通道沿用其自身默认模型，无需拉取列表" };
+      }
+
+      let url: string;
+      let headers: Record<string, string>;
+      let extract: (data: any) => string[];
+
+      if (providerType === "anthropic") {
+        url = `${baseUrl || "https://api.anthropic.com"}/v1/models`;
+        headers = { "x-api-key": apiKey || "", "anthropic-version": "2023-06-01" };
+        extract = (d) => (d.data ?? []).map((m: any) => String(m.id));
+      } else if (providerType === "google") {
+        url = `${baseUrl || "https://generativelanguage.googleapis.com/v1beta"}/models?key=${encodeURIComponent(apiKey || "")}`;
+        headers = {};
+        extract = (d) => (d.models ?? []).map((m: any) => String(m.name).replace(/^models\//, ""));
+      } else if (providerType === "azure") {
+        const root = baseUrl || (extraConfig?.azureResourceName ? `https://${extraConfig.azureResourceName}.openai.azure.com` : "");
+        if (!root) return { ok: false, models: [], message: "请先填写 Azure resourceName 或 baseUrl" };
+        url = `${root}/openai/deployments?api-version=${extraConfig?.azureApiVersion || "2023-05-15"}`;
+        headers = { "api-key": apiKey || "" };
+        extract = (d) => (d.data ?? []).map((m: any) => String(m.id));
+      } else {
+        if (!baseUrl) return { ok: false, models: [], message: "请先填写 Base URL" };
+        url = `${baseUrl}/models`;
+        headers = apiKey && apiKey !== "ollama" ? { Authorization: `Bearer ${apiKey}` } : {};
+        extract = (d) => (d.data ?? []).map((m: any) => String(m.id));
+      }
+
+      const res = await fetch(url, { headers, signal: timeout });
+      if (!res.ok) {
+        return { ok: false, models: [], message: `厂商接口返回 HTTP ${res.status}，请检查 Key / Base URL` };
+      }
+      const models = extract(await res.json()).filter(Boolean).sort();
+      return { ok: true, models, message: `拉取成功，共 ${models.length} 个模型` };
+    } catch (err) {
+      return { ok: false, models: [], message: `拉取失败：${String(err)}` };
+    }
+  }
+
+  public getSnapshot(): ModelPoolSnapshot {
+    const now = Date.now();
+    const stats = daemonDb.getUsageStats();
+
+    const endpointViews: EndpointStatusView[] = this.endpoints.map((ep) => {
+      const isCircuitOpen = ep.circuitOpenUntil > now;
+      const epStat = stats.perEndpoint.get(ep.endpointId);
+      return {
+        endpointId: ep.endpointId,
+        logicalModelId: ep.logicalModelId,
+        providerType: ep.providerType,
+        baseUrl: ep.baseUrl,
+        actualModelName: ep.actualModelName,
+        maskedKey:
+          ep.providerType === "local-cli"
+            ? "本机 CLI · 复用登录态"
+            : ep.providerType === "bedrock"
+              ? maskApiKey(ep.extraConfig?.bedrockAccessKeyId || "")
+              : maskApiKey(ep.apiKey),
+        weight: ep.weight,
+        enabled: ep.enabled,
+        official: ep.official || undefined,
+        status: isCircuitOpen ? "circuit_open" : ep.consecutiveFailures > 0 ? "degraded" : "healthy",
+        consecutiveFailures: ep.consecutiveFailures,
+        circuitOpenRemainingSec: isCircuitOpen ? Math.ceil((ep.circuitOpenUntil - now) / 1000) : 0,
+        totalCalls: epStat?.calls ?? 0,
+        avgLatencyMs: Math.round(epStat?.avgLatency ?? 0)
+      };
+    });
+
+    return {
+      logicalModels: Array.from(this.logicalModels.values()),
+      endpoints: endpointViews,
+      usageSummary: {
+        totalCalls: stats.totalCalls,
+        totalInputTokens: stats.totalInputTokens,
+        totalOutputTokens: stats.totalOutputTokens
+      }
+    };
+  }
+
+  private resolveCandidateEndpoints(options: {
+    tier?: ModelCapability;
+    preferredModelId?: string;
+    /** 锁定模式：只用用户所选逻辑模型，故障不降级 */
+    strict?: boolean;
+  }): ProviderEndpoint[] {
+    const now = Date.now();
+    const candidateLogicalIds: string[] = [];
+
+    if (options.strict && options.preferredModelId) {
+      candidateLogicalIds.push(options.preferredModelId);
+    } else {
+      if (options.preferredModelId && this.logicalModels.has(options.preferredModelId)) {
+        candidateLogicalIds.push(options.preferredModelId);
+      }
+
+      if (options.tier) {
+        for (const m of this.logicalModels.values()) {
+          if (m.capabilities.includes(options.tier) && !candidateLogicalIds.includes(m.id)) {
+            candidateLogicalIds.push(m.id);
+          }
+        }
+      }
+    }
+
+    const expandedIds = new Set<string>();
+    for (const id of candidateLogicalIds) {
+      expandedIds.add(id);
+      if (!(options.strict && options.preferredModelId)) {
+        const lm = this.logicalModels.get(id);
+        lm?.fallbackIds.forEach((fb) => expandedIds.add(fb));
+      }
+    }
+
+    const result: ProviderEndpoint[] = [];
+    this.rrCounter = (this.rrCounter + 1) % 10000;
+
+    for (const lid of expandedIds) {
+      const healthyEps = this.endpoints
+        .filter((e) => e.enabled && e.logicalModelId === lid && e.circuitOpenUntil <= now)
+        .sort((a, b) => b.weight - a.weight);
+      if (healthyEps.length > 1) {
+        const offset = this.rrCounter % healthyEps.length;
+        const rotated = [...healthyEps.slice(offset), ...healthyEps.slice(0, offset)];
+        result.push(...rotated);
+      } else {
+        result.push(...healthyEps);
+      }
+    }
+    return result;
+  }
+
+  private createLanguageModel(ep: ProviderEndpoint): LanguageModelV1 {
+    if (ep.providerType === "anthropic") {
+      const anthropic = createAnthropic({ apiKey: ep.apiKey, baseURL: ep.baseUrl });
+      return anthropic(ep.actualModelName);
+    }
+    if (ep.providerType === "google") {
+      const google = createGoogleGenerativeAI({ apiKey: ep.apiKey, baseURL: ep.baseUrl });
+      return google(ep.actualModelName);
+    }
+    if (ep.providerType === "azure") {
+      const azure = createAzure({
+        apiKey: ep.apiKey,
+        resourceName: ep.extraConfig?.azureResourceName,
+        baseURL: ep.baseUrl ? `${ep.baseUrl.replace(/\/+$/, "")}/openai` : undefined,
+        apiVersion: ep.extraConfig?.azureApiVersion
+      });
+      return azure(ep.actualModelName);
+    }
+    if (ep.providerType === "bedrock") {
+      const bedrock = createAmazonBedrock({
+        region: ep.extraConfig?.bedrockRegion,
+        accessKeyId: ep.extraConfig?.bedrockAccessKeyId,
+        secretAccessKey: ep.extraConfig?.bedrockSecretAccessKey,
+        sessionToken: ep.extraConfig?.bedrockSessionToken
+      });
+      return bedrock(ep.actualModelName);
+    }
+    if (ep.providerType === "local-cli") {
+      // local-cli 通道由本机 Agent CLI 执行器处理（见 local-agents.ts），不经 LLM SDK
+      throw new Error(`通道 ${ep.endpointId} 为 local-cli 类型，请使用本机 CLI 执行链路`);
+    }
+    const openai = createOpenAI({ apiKey: ep.apiKey, baseURL: ep.baseUrl, compatibility: "compatible" });
+    return openai(ep.actualModelName);
+  }
+
+  /** 把上层消息压平为纯文本消息（本机 CLI headless 只支持文本对话） */
+  private toLocalCliMessages(prompt?: string, messages?: CoreMessage[]): LocalCliMessage[] {
+    const flatten = (content: CoreMessage["content"]): string => {
+      if (typeof content === "string") return content;
+      if (Array.isArray(content)) {
+        return content
+          .map((part: any) => (typeof part === "string" ? part : part?.type === "text" ? part.text : ""))
+          .join("");
+      }
+      return String(content ?? "");
+    };
+    if (messages && messages.length > 0) {
+      return messages.map((m) => ({ role: m.role as LocalCliMessage["role"], content: flatten(m.content) }));
+    }
+    return [{ role: "user", content: prompt ?? "" }];
+  }
+
+  private localCliParams(ep: ProviderEndpoint, params: { system: string; prompt?: string; messages?: CoreMessage[]; abortSignal?: AbortSignal }) {
+    if (!ep.extraConfig?.cliKind || !ep.extraConfig?.cliPath) {
+      throw new Error(`[LocalCLI] 通道 ${ep.endpointId} 缺少 cliKind / cliPath 配置，请重新扫描接入`);
+    }
+    return {
+      cliKind: ep.extraConfig.cliKind,
+      cliPath: ep.extraConfig.cliPath,
+      model: ep.actualModelName,
+      system: params.system,
+      messages: this.toLocalCliMessages(params.prompt, params.messages),
+      abortSignal: params.abortSignal
+    };
+  }
+
+  private markSuccess(ep: ProviderEndpoint) {
+    ep.consecutiveFailures = 0;
+    ep.circuitOpenUntil = 0;
+  }
+
+  private markFailure(ep: ProviderEndpoint) {
+    ep.consecutiveFailures += 1;
+    if (ep.consecutiveFailures >= 3) {
+      ep.circuitOpenUntil = Date.now() + 60_000;
+      console.warn(`[ModelPool] 通道 ${ep.endpointId} 连续异常，已触发 60s 熔断`);
+    }
+  }
+
+  public async generateStructuredWithFallback<T>(params: {
+    traceId: string;
+    expertId: string;
+    tier?: ModelCapability;
+    preferredModelId?: string;
+    strict?: boolean;
+    schema: z.ZodType<T>;
+    system: string;
+    prompt: string;
+    abortSignal?: AbortSignal;
+  }): Promise<{ object: T; usedEndpoint: string }> {
+    const candidates = this.resolveCandidateEndpoints({
+      tier: params.tier ?? "reasoning",
+      preferredModelId: params.preferredModelId,
+      strict: params.strict
+    });
+    if (candidates.length === 0) {
+      throw new Error(
+        params.strict && params.preferredModelId
+          ? `[ModelPool] 已锁定模型 "${params.preferredModelId}"，但其无可用健康通道（未配置 Key / 已禁用 / 熔断中）`
+          : "[ModelPool] 无可用健康推理模型通道，请在模型池面板添加或启用 API Key"
+      );
+    }
+
+    let lastError: unknown;
+    for (const ep of candidates) {
+      const startTime = Date.now();
+      try {
+        if (ep.providerType === "local-cli") {
+          // 本机 CLI 无原生结构化输出：以 JSON Schema 约束提示 + 文本提取 + zod 强校验兜底
+          const { zodToJsonSchema } = await import("zod-to-json-schema");
+          const schemaText = JSON.stringify(zodToJsonSchema(params.schema as any, { target: "openAi" }));
+          const res = await collectLocalCliText(
+            this.localCliParams(ep, {
+              system: params.system,
+              prompt: `${params.prompt}\n\n请只输出一个符合以下 JSON Schema 的 JSON 对象，不要输出解释、Markdown 代码块或任何其他文本：\n${schemaText}`,
+              abortSignal: params.abortSignal
+            })
+          );
+          const object = params.schema.parse(extractJsonFromText(res.text));
+          this.markSuccess(ep);
+          daemonDb.recordUsage({
+            traceId: params.traceId,
+            expertId: params.expertId,
+            logicalModelId: ep.logicalModelId,
+            endpointId: ep.endpointId,
+            inputTokens: res.usage.promptTokens,
+            outputTokens: res.usage.completionTokens,
+            latencyMs: Date.now() - startTime,
+            isSuccess: true
+          });
+          return { object: object as T, usedEndpoint: ep.endpointId };
+        }
+        const model = this.createLanguageModel(ep);
+        const res = await generateObject({
+          model,
+          schema: params.schema,
+          system: params.system,
+          prompt: params.prompt,
+          temperature: 0.1,
+          abortSignal: params.abortSignal
+        });
+
+        this.markSuccess(ep);
+        daemonDb.recordUsage({
+          traceId: params.traceId,
+          expertId: params.expertId,
+          logicalModelId: ep.logicalModelId,
+          endpointId: ep.endpointId,
+          inputTokens: res.usage?.promptTokens ?? 0,
+          outputTokens: res.usage?.completionTokens ?? 0,
+          latencyMs: Date.now() - startTime,
+          isSuccess: true
+        });
+        return { object: res.object as T, usedEndpoint: ep.endpointId };
+      } catch (err) {
+        // 用户取消：立即上抛，不再降级尝试其他通道，也不计入通道故障
+        if (params.abortSignal?.aborted) throw err;
+        lastError = err;
+        this.markFailure(ep);
+      }
+    }
+    throw lastError;
+  }
+
+  public async generateWithFallback(params: {
+    traceId: string;
+    expertId: string;
+    tier?: ModelCapability;
+    preferredModelId?: string;
+    strict?: boolean;
+    system: string;
+    prompt: string;
+    temperature?: number;
+    tools?: Record<string, CoreTool>;
+    maxSteps?: number;
+  }) {
+    const hasTools = Boolean(params.tools && Object.keys(params.tools).length > 0);
+    const candidates = this.resolveCandidateEndpoints({
+      tier: params.tier,
+      preferredModelId: params.preferredModelId,
+      strict: params.strict
+    }).filter((ep) => !hasTools || ep.providerType !== "local-cli");
+
+    if (candidates.length === 0) {
+      throw new Error(
+        hasTools && params.strict && params.preferredModelId?.startsWith("local-")
+          ? "[ModelPool] 本机 CLI 通道不支持平台工具调用（沙箱执行），请选择平台模型池模型执行该任务"
+          : "[ModelPool] 无可用健康模型通道"
+      );
+    }
+
+    let lastError: unknown;
+    for (const ep of candidates) {
+      const startTime = Date.now();
+      try {
+        if (ep.providerType === "local-cli") {
+          const res = await collectLocalCliText(this.localCliParams(ep, { system: params.system, prompt: params.prompt }));
+          this.markSuccess(ep);
+          daemonDb.recordUsage({
+            traceId: params.traceId,
+            expertId: params.expertId,
+            logicalModelId: ep.logicalModelId,
+            endpointId: ep.endpointId,
+            inputTokens: res.usage.promptTokens,
+            outputTokens: res.usage.completionTokens,
+            latencyMs: Date.now() - startTime,
+            isSuccess: true
+          });
+          return { text: res.text, steps: [], usedEndpoint: ep.endpointId };
+        }
+        const model = this.createLanguageModel(ep);
+        const res = await generateText({
+          model,
+          system: params.system,
+          prompt: params.prompt,
+          temperature: params.temperature ?? 0.2,
+          tools: params.tools,
+          maxSteps: params.maxSteps ?? 8
+        });
+
+        this.markSuccess(ep);
+        daemonDb.recordUsage({
+          traceId: params.traceId,
+          expertId: params.expertId,
+          logicalModelId: ep.logicalModelId,
+          endpointId: ep.endpointId,
+          inputTokens: res.usage?.promptTokens ?? 0,
+          outputTokens: res.usage?.completionTokens ?? 0,
+          latencyMs: Date.now() - startTime,
+          isSuccess: true
+        });
+        return { text: res.text, steps: res.steps, usedEndpoint: ep.endpointId };
+      } catch (err) {
+        lastError = err;
+        this.markFailure(ep);
+      }
+    }
+    throw lastError;
+  }
+
+  public streamWithFallback(params: {
+    traceId: string;
+    expertId: string;
+    tier?: ModelCapability;
+    preferredModelId?: string;
+    strict?: boolean;
+    system: string;
+    prompt?: string;
+    messages?: CoreMessage[];
+    temperature?: number;
+    tools?: Record<string, CoreTool>;
+    maxSteps?: number;
+    abortSignal?: AbortSignal;
+    /** 路由确定后回调实际命中的通道（供上层向用户披露真实使用的模型） */
+    onRoute?: (info: { endpointId: string; logicalModelId: string }) => void;
+  }) {
+    const hasTools = Boolean(params.tools && Object.keys(params.tools).length > 0);
+    const candidates = this.resolveCandidateEndpoints({
+      tier: params.tier,
+      preferredModelId: params.preferredModelId,
+      strict: params.strict
+    }).filter((ep) => !hasTools || ep.providerType !== "local-cli");
+
+    if (candidates.length === 0) {
+      throw new Error(
+        hasTools && params.strict && params.preferredModelId?.startsWith("local-")
+          ? `[ModelPool] 本机 CLI 通道 "${params.preferredModelId}" 不支持平台工具调用（沙箱执行），请选择平台模型池模型执行该任务`
+          : params.strict && params.preferredModelId
+            ? `[ModelPool] 已锁定模型 "${params.preferredModelId}"，但其无可用健康通道（未配置 Key / 已禁用 / 熔断中）`
+            : "[ModelPool] 无可用健康模型通道，请在模型池面板配置 API Key"
+      );
+    }
+
+    const ep = candidates[0];
+    params.onRoute?.({ endpointId: ep.endpointId, logicalModelId: ep.logicalModelId });
+    const startTime = Date.now();
+
+    if (ep.providerType === "local-cli") {
+      const local = runLocalCliStream(this.localCliParams(ep, params));
+      const markFailure = this.markFailure.bind(this);
+      async function* wrapped(): AsyncIterable<string> {
+        try {
+          for await (const chunk of local.textStream) yield chunk;
+        } catch (err) {
+          markFailure(ep);
+          throw err;
+        }
+      }
+      const usage = local.usage.then((u) => {
+        this.markSuccess(ep);
+        daemonDb.recordUsage({
+          traceId: params.traceId,
+          expertId: params.expertId,
+          logicalModelId: ep.logicalModelId,
+          endpointId: ep.endpointId,
+          inputTokens: u.promptTokens,
+          outputTokens: u.completionTokens,
+          latencyMs: Date.now() - startTime,
+          isSuccess: true
+        });
+        return { promptTokens: u.promptTokens, completionTokens: u.completionTokens, totalTokens: u.promptTokens + u.completionTokens };
+      });
+      // 与 ai SDK fullStream 对齐的最小子集：text-delta / error / finish（ws-server 消费）
+      async function* fullStream(): AsyncIterable<
+        | { type: "text-delta"; textDelta: string }
+        | { type: "error"; error: unknown }
+        | { type: "finish"; usage: { promptTokens: number; completionTokens: number; totalTokens: number } }
+      > {
+        try {
+          for await (const chunk of local.textStream) {
+            yield { type: "text-delta", textDelta: chunk };
+          }
+          yield { type: "finish", usage: await usage };
+        } catch (err) {
+          markFailure(ep);
+          yield { type: "error", error: err };
+        }
+      }
+      return { textStream: wrapped(), fullStream: fullStream(), usage };
+    }
+
+    const model = this.createLanguageModel(ep);
+
+    return streamText({
+      model,
+      system: params.system,
+      ...(params.messages ? { messages: params.messages } : { prompt: params.prompt ?? "" }),
+      temperature: params.temperature ?? 0.2,
+      tools: params.tools,
+      maxSteps: params.maxSteps ?? 10,
+      abortSignal: params.abortSignal,
+      onFinish: ({ usage }) => {
+        this.markSuccess(ep);
+        daemonDb.recordUsage({
+          traceId: params.traceId,
+          expertId: params.expertId,
+          logicalModelId: ep.logicalModelId,
+          endpointId: ep.endpointId,
+          inputTokens: usage?.promptTokens ?? 0,
+          outputTokens: usage?.completionTokens ?? 0,
+          latencyMs: Date.now() - startTime,
+          isSuccess: true
+        });
+      },
+      onError: () => {
+        this.markFailure(ep);
+      }
+    });
+  }
+}
+
+export const modelPool = new ModelPoolGateway();

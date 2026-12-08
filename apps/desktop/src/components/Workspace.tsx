@@ -1,0 +1,385 @@
+import React, { useCallback, useEffect, useMemo, useState } from "react";
+import type { StoredSession } from "../lib/auth-storage";
+import { DEVICE_NAME } from "../lib/auth-storage";
+import { useWorkspace } from "../hooks/useWorkspace";
+import { useChat } from "../hooks/useChat";
+import { Sidebar } from "./Sidebar";
+import { TaskThread } from "./TaskThread";
+import { NewThread } from "./NewThread";
+import { ChatView } from "./ChatView";
+import { ChangesPanel, type WorktreeDiffState } from "./ChangesPanel";
+import { Composer, type PendingAttachment } from "./Composer";
+import { ExpertsPanel, MemoryPanel, ModelsPanel, PluginsPanel } from "./LibraryPanels";
+
+const WORKSPACE_STORAGE_KEY = "myagent.desktop.workspace";
+const ISOLATION_STORAGE_KEY = "myagent.desktop.isolation";
+const WEB_WORKBENCH_URL = "http://localhost:3000";
+
+interface WorkspaceProps {
+  session: StoredSession | null;
+  busy: boolean;
+  onLogout: () => void;
+}
+
+/** 登录后的 Codex 式工作台：左侧任务线程 + 中央对话流（支持同任务续跑）+ 右侧变更面板 */
+export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
+  const ws = useWorkspace(true);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [prompt, setPrompt] = useState("");
+  const [workspace, setWorkspace] = useState(() => localStorage.getItem(WORKSPACE_STORAGE_KEY) ?? "");
+  const [isolation, setIsolation] = useState<"local" | "worktree">(
+    () => (localStorage.getItem(ISOLATION_STORAGE_KEY) === "local" ? "local" : "worktree")
+  );
+  const [expertId, setExpertId] = useState("");
+  const [modelId, setModelId] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
+  const [changesOpen, setChangesOpen] = useState(false);
+  const [panel, setPanel] = useState<"experts" | "models" | "plugins" | "memory" | null>(null);
+  const [view, setView] = useState<"tasks" | "chat">("tasks");
+  const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
+  const [attaching, setAttaching] = useState(false);
+  const chat = useChat(ws.connState === "open");
+  const [approvalBusy, setApprovalBusy] = useState<Record<string, "approve" | "reject">>({});
+  const [worktreeDiff, setWorktreeDiff] = useState<WorktreeDiffState>({ loading: false, data: null, error: null });
+  const [worktreeBusy, setWorktreeBusy] = useState<"apply" | "discard" | null>(null);
+  const [worktreeMessage, setWorktreeMessage] = useState<string | null>(null);
+
+  const selectedTask = ws.tasks.find((t) => t.id === selectedId) ?? null;
+  const detail = selectedId ? ws.details[selectedId] : undefined;
+  const taskRunning = selectedTask?.status === "running" || selectedTask?.status === "queued";
+
+  const recentWorkspaces = useMemo(() => {
+    const set = new Set<string>();
+    if (workspace.trim()) set.add(workspace.trim());
+    for (const t of ws.tasks) set.add(t.workspacePath);
+    return [...set].slice(0, 8);
+  }, [ws.tasks, workspace]);
+
+  useEffect(() => {
+    if (selectedId) void ws.ensureDetail(selectedId);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedId]);
+
+  // 重连成功后强制按 seq 回放重建当前任务，补齐断线期间错过的事件
+  useEffect(() => {
+    if (ws.connState === "open" && selectedId) void ws.ensureDetail(selectedId, true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ws.connState]);
+
+  const refreshWorktreeDiff = useCallback(async () => {
+    if (!selectedTask || selectedTask.isolation !== "worktree") return;
+    setWorktreeDiff((prev) => ({ ...prev, loading: true, error: null }));
+    try {
+      const data = await ws.fetchWorktreeDiff(selectedTask.id);
+      setWorktreeDiff({ loading: false, data, error: null });
+    } catch (err) {
+      setWorktreeDiff({ loading: false, data: null, error: err instanceof Error ? err.message : String(err) });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedTask?.id, selectedTask?.isolation]);
+
+  // 打开面板 / 切换任务 / 工作树提交或应用后，自动拉取分支 Diff
+  const wtChangedFiles = detail?.worktree?.changedFiles;
+  const wtState = selectedTask?.worktreeState;
+  useEffect(() => {
+    setWorktreeDiff({ loading: false, data: null, error: null });
+    setWorktreeMessage(null);
+    if (changesOpen && selectedTask?.isolation === "worktree" && wtState !== "discarded") {
+      void refreshWorktreeDiff();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [changesOpen, selectedId, wtChangedFiles, wtState]);
+
+  const handleSelect = (taskId: string) => {
+    setView("tasks");
+    setSelectedId(taskId);
+    setSubmitError(null);
+    setPrompt("");
+    const task = ws.tasks.find((t) => t.id === taskId);
+    if (task) setWorkspace(task.workspacePath);
+  };
+
+  /** 图片附件：读取为 dataURL → 上传 daemon 登记 → 派发时以 id 引用 */
+  const handleAttach = useCallback(
+    async (files: File[]) => {
+      setAttaching(true);
+      setSubmitError(null);
+      try {
+        for (const file of files.slice(0, 4)) {
+          const dataURL = await new Promise<string>((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(String(reader.result));
+            reader.onerror = () => reject(new Error("图片读取失败"));
+            reader.readAsDataURL(file);
+          });
+          const info = await ws.uploadAttachment({ name: file.name, mimeType: file.type, data: dataURL });
+          setAttachments((prev) => [...prev, { id: info.id, name: info.name, dataURL }]);
+        }
+      } catch (err) {
+        setSubmitError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setAttaching(false);
+      }
+    },
+    [ws]
+  );
+
+  const handleWorkspaceChange = (v: string) => {
+    setWorkspace(v);
+    localStorage.setItem(WORKSPACE_STORAGE_KEY, v);
+  };
+
+  const handleIsolationChange = (v: "local" | "worktree") => {
+    setIsolation(v);
+    localStorage.setItem(ISOLATION_STORAGE_KEY, v);
+  };
+
+  const handleSubmit = useCallback(async () => {
+    const text = prompt.trim() || (attachments.length > 0 ? "请分析附件图片，理解需求后完成相应处理" : "");
+    if (!text || submitting || taskRunning) return;
+    setSubmitting(true);
+    setSubmitError(null);
+    const attachmentIds = attachments.map((a) => a.id);
+    try {
+      if (selectedTask) {
+        // 同任务续跑：携带历史上下文在原工作目录 / 工作树上继续
+        await ws.followUp(selectedTask.id, text, expertId, modelId, attachmentIds);
+      } else {
+        if (!workspace.trim()) return;
+        localStorage.setItem(WORKSPACE_STORAGE_KEY, workspace.trim());
+        const taskId = await ws.startTask({
+          prompt: text,
+          workspace: workspace.trim(),
+          expertId,
+          preferredModelId: modelId,
+          isolation,
+          attachmentIds
+        });
+        setSelectedId(taskId);
+      }
+      setPrompt("");
+      setAttachments([]);
+    } catch (err) {
+      setSubmitError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSubmitting(false);
+    }
+  }, [prompt, attachments, submitting, taskRunning, selectedTask, workspace, expertId, modelId, isolation, ws]);
+
+  const handleStop = useCallback(async () => {
+    if (!selectedTask) return;
+    try {
+      await ws.cancelTask(selectedTask.id);
+    } catch (err) {
+      setSubmitError(err instanceof Error ? err.message : String(err));
+    }
+  }, [selectedTask, ws]);
+
+  const handleResolve = useCallback(
+    async (approvalId: string, approved: boolean) => {
+      setApprovalBusy((prev) => ({ ...prev, [approvalId]: approved ? "approve" : "reject" }));
+      try {
+        await ws.resolveApproval(approvalId, approved);
+      } catch (err) {
+        setSubmitError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setApprovalBusy((prev) => {
+          const next = { ...prev };
+          delete next[approvalId];
+          return next;
+        });
+      }
+    },
+    [ws]
+  );
+
+  const handleApplyWorktree = useCallback(async () => {
+    if (!selectedTask || worktreeBusy) return;
+    setWorktreeBusy("apply");
+    setWorktreeMessage(null);
+    try {
+      const res = await ws.applyWorktree(selectedTask.id);
+      setWorktreeMessage(res.message);
+    } catch (err) {
+      setWorktreeDiff((prev) => ({ ...prev, error: err instanceof Error ? err.message : String(err) }));
+    } finally {
+      setWorktreeBusy(null);
+    }
+  }, [selectedTask, worktreeBusy, ws]);
+
+  const handleDiscardWorktree = useCallback(async () => {
+    if (!selectedTask || worktreeBusy) return;
+    setWorktreeBusy("discard");
+    setWorktreeMessage(null);
+    try {
+      await ws.discardWorktree(selectedTask.id);
+      setWorktreeDiff({ loading: false, data: null, error: null });
+    } catch (err) {
+      setWorktreeDiff((prev) => ({ ...prev, error: err instanceof Error ? err.message : String(err) }));
+    } finally {
+      setWorktreeBusy(null);
+    }
+  }, [selectedTask, worktreeBusy, ws]);
+
+  const handleRefresh = useCallback(() => {
+    void ws.reload();
+    if (selectedId) void ws.ensureDetail(selectedId, true);
+    if (changesOpen) void refreshWorktreeDiff();
+  }, [ws, selectedId, changesOpen, refreshWorktreeDiff]);
+
+  const composer = (
+    <Composer
+      value={prompt}
+      onChange={setPrompt}
+      onSubmit={() => void handleSubmit()}
+      submitting={submitting}
+      disabled={ws.connState !== "open"}
+      placeholder={
+        selectedTask
+          ? taskRunning
+            ? "任务执行中，可先起草下一轮指令…"
+            : "追加上下文，继续同一任务（Enter 发送）…"
+          : "描述要交给专家团队的工程任务…"
+      }
+      workspace={workspace}
+      onWorkspaceChange={handleWorkspaceChange}
+      recentWorkspaces={recentWorkspaces}
+      experts={ws.experts}
+      expertId={expertId}
+      onExpertChange={setExpertId}
+      models={ws.models}
+      modelId={modelId}
+      onModelChange={setModelId}
+      mode={selectedTask ? "followUp" : "new"}
+      isolation={selectedTask ? selectedTask.isolation ?? "local" : isolation}
+      onIsolationChange={handleIsolationChange}
+      branchName={selectedTask?.branchName}
+      running={Boolean(taskRunning)}
+      onStop={() => void handleStop()}
+      attachments={attachments}
+      attaching={attaching}
+      onAttach={(files) => void handleAttach(files)}
+      onRemoveAttachment={(id) => setAttachments((prev) => prev.filter((a) => a.id !== id))}
+    />
+  );
+
+  const errorBanner = (submitError || ws.error) && (
+    <div
+      style={{
+        maxWidth: 760,
+        margin: "0 auto 8px",
+        padding: "7px 12px",
+        borderRadius: 10,
+        background: "var(--red-bg)",
+        border: "1px solid #ffd7d5",
+        color: "var(--red)",
+        fontSize: 12
+      }}
+    >
+      {submitError ?? ws.error}
+    </div>
+  );
+
+  const composerBlock = (
+    <>
+      {errorBanner}
+      {composer}
+    </>
+  );
+
+  return (
+    <div className="app-shell">
+      <Sidebar
+        tasks={ws.tasks}
+        approvals={ws.approvals}
+        projects={ws.projects}
+        selectedId={view === "tasks" ? selectedId : null}
+        onSelect={handleSelect}
+        onNewThread={() => {
+          setView("tasks");
+          setSelectedId(null);
+          setSubmitError(null);
+          setPrompt("");
+        }}
+        onOpenExperts={() => setPanel("experts")}
+        onOpenModels={() => setPanel("models")}
+        onOpenChat={() => setView("chat")}
+        onOpenPlugins={() => setPanel("plugins")}
+        onOpenMemory={() => setPanel("memory")}
+        onAddProject={(p) => ws.addProject(p)}
+        onRemoveProject={(p) => ws.removeProject(p)}
+        chatActive={view === "chat"}
+        connState={ws.connState}
+        deviceName={session?.deviceName ?? DEVICE_NAME}
+        busy={busy}
+        onLogout={onLogout}
+      />
+
+      {view === "chat" ? (
+        <ChatView chat={chat} models={ws.models} disabled={ws.connState !== "open"} />
+      ) : selectedTask ? (
+        <TaskThread
+          task={selectedTask}
+          detail={detail}
+          experts={ws.experts}
+          pendingApprovals={ws.approvals.filter((a) => a.taskId === selectedTask.id)}
+          approvalBusy={approvalBusy}
+          onResolve={(id, approved) => void handleResolve(id, approved)}
+          onRefresh={handleRefresh}
+          onOpenWeb={() => window.open(WEB_WORKBENCH_URL, "_blank", "noreferrer")}
+          changesOpen={changesOpen}
+          onToggleChanges={() => setChangesOpen((v) => !v)}
+          onOpenChanges={() => setChangesOpen(true)}
+          composer={composerBlock}
+        />
+      ) : (
+        <NewThread workspace={workspace} composer={composerBlock} onSuggestion={setPrompt} />
+      )}
+
+      {view === "tasks" && changesOpen && selectedTask && (
+        <ChangesPanel
+          task={selectedTask}
+          detail={detail}
+          pendingApprovals={ws.approvals.filter((a) => a.taskId === selectedTask.id)}
+          approvalBusy={approvalBusy}
+          onResolve={(id, approved) => void handleResolve(id, approved)}
+          onClose={() => setChangesOpen(false)}
+          worktreeDiff={worktreeDiff}
+          onRefreshDiff={() => void refreshWorktreeDiff()}
+          onApply={() => void handleApplyWorktree()}
+          onDiscard={() => void handleDiscardWorktree()}
+          worktreeBusy={worktreeBusy}
+          worktreeMessage={worktreeMessage}
+        />
+      )}
+
+      {panel === "experts" && (
+        <ExpertsPanel experts={ws.experts} onClose={() => setPanel(null)} onRefresh={ws.refreshExperts} />
+      )}
+      {panel === "models" && (
+        <ModelsPanel models={ws.models} onClose={() => setPanel(null)} onRefresh={ws.refreshModels} />
+      )}
+      {panel === "plugins" && (
+        <PluginsPanel
+          plugins={ws.plugins}
+          onClose={() => setPanel(null)}
+          onRefresh={ws.refreshPlugins}
+          onInstall={(source) => ws.installPlugin(source)}
+          onUninstall={(id) => ws.uninstallPlugin(id)}
+        />
+      )}
+      {panel === "memory" && (
+        <MemoryPanel
+          memories={ws.memories}
+          projects={ws.projects}
+          onClose={() => setPanel(null)}
+          onRefresh={ws.refreshMemories}
+          onAdd={(content, scope, projectPath) => ws.addMemory(content, scope, projectPath)}
+          onUpdate={(id, content) => ws.updateMemory(id, content)}
+          onDelete={(id) => ws.deleteMemory(id)}
+        />
+      )}
+    </div>
+  );
+}

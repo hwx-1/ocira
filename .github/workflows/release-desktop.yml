@@ -1,0 +1,66 @@
+name: Build & Release Desktop (macOS .dmg & Windows .exe)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+jobs:
+  build-desktop:
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-latest
+            args: "--target universal-apple-darwin"
+            sidecarArgs: "--target universal-apple-darwin"
+          - platform: windows-latest
+            args: "--bundles nsis"
+            sidecarArgs: ""
+
+    runs-on: ${{ matrix.platform }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - name: Setup Bun (for single-binary Sidecar compilation)
+        uses: oven-sh/setup-bun@v2
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || 'x86_64-pc-windows-msvc' }}
+
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Compile Agent Daemon Sidecar Binary
+        working-directory: apps/desktop
+        run: pnpm build:sidecar ${{ matrix.sidecarArgs }}
+
+      - name: Build Tauri Installer (.dmg & -setup.exe)
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: apps/desktop
+          tagName: v__VERSION__
+          releaseName: "MyAgent Desktop v__VERSION__"
+          releaseBody: "跨平台原生桌面安装包：macOS (.dmg) 与 Windows 安装向导 (-setup.exe)，内置 Agent Daemon 与系统托盘守护。"
+          releaseDraft: true
+          prerelease: false
+          args: ${{ matrix.args }}

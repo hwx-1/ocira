@@ -1,0 +1,10 @@
+**/node_modules
+**/.next
+**/.turbo
+**/dist
+**/target
+**/*.tsbuildinfo
+.git
+.github
+apps/cloud-relay/.env
+docs

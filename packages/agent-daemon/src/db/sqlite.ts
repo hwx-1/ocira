@@ -1,0 +1,897 @@
+import type Database from "better-sqlite3";
+import { createRequire } from "node:module";
+import { daemonConfig } from "../config.js";
+
+const nodeRequire = createRequire(import.meta.url);
+
+// Bun 单文件编译（bun build --compile）产物中，better-sqlite3 的原生 bindings
+// 无法在 /$bunfs/ 虚拟路径下解析模块根目录，构造时直接崩溃。
+// 因此 Bun 运行时改用内置 bun:sqlite，并补齐本文件用到的 better-sqlite3 API
+// （exec / pragma / prepare().run/get/all / transaction）的最小兼容层；
+// Node/tsx 开发环境仍走 better-sqlite3，行为不变。
+function openDatabase(dbPath: string): Database.Database {
+  if (process.versions.bun) {
+    const { Database: BunDatabase } = nodeRequire("bun:sqlite");
+    const raw = new BunDatabase(dbPath);
+    // better-sqlite3 不允许绑定 undefined，调用方均以 null 表达空值；
+    // bun:sqlite 遇 undefined 会抛错，这里统一归一化，保持两侧语义一致。
+    const normalizeArgs = (args: unknown[]) => args.map((a) => (a === undefined ? null : a));
+    const adapter = {
+      exec: (sql: string) => raw.exec(sql),
+      pragma: (source: string) => raw.query(`PRAGMA ${source}`).all(),
+      prepare: (sql: string) => {
+        const stmt = raw.prepare(sql);
+        return {
+          run: (...args: unknown[]) => stmt.run(...normalizeArgs(args)),
+          // better-sqlite3 无结果时返回 undefined，bun:sqlite 返回 null，对齐前者
+          get: (...args: unknown[]) => stmt.get(...normalizeArgs(args)) ?? undefined,
+          all: (...args: unknown[]) => stmt.all(...normalizeArgs(args))
+        };
+      },
+      transaction: (fn: (...args: unknown[]) => unknown) => raw.transaction(fn),
+      close: () => raw.close()
+    };
+    return adapter as unknown as Database.Database;
+  }
+  const BetterSqlite3 = nodeRequire("better-sqlite3");
+  return new BetterSqlite3(dbPath);
+}
+
+export interface UsageLogInput {
+  traceId: string;
+  expertId: string;
+  logicalModelId: string;
+  endpointId: string;
+  inputTokens: number;
+  cachedInputTokens?: number;
+  outputTokens: number;
+  latencyMs: number;
+  isSuccess: boolean;
+}
+
+export interface PersistedEndpointRow {
+  endpoint_id: string;
+  logical_model_id: string;
+  provider_type: "anthropic" | "openai-compatible" | "google" | "azure" | "bedrock" | "local-cli" | "official-cloud";
+  base_url: string | null;
+  actual_model_name: string;
+  api_key: string;
+  weight: number;
+  enabled: number;
+  extra_config: string | null;
+  created_at: number;
+}
+
+export interface PersistedLogicalModelRow {
+  id: string;
+  display_name: string;
+  capabilities: string;
+  context_window: number;
+  fallback_ids: string;
+  created_at: number;
+}
+
+class DaemonDatabase {
+  public db: Database.Database;
+
+  constructor(dbPath: string) {
+    this.db = openDatabase(dbPath);
+    this.db.pragma("journal_mode = WAL");
+    this.initSchema();
+  }
+
+  private initSchema() {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS sessions (
+        id TEXT PRIMARY KEY,
+        workspace_path TEXT NOT NULL,
+        title TEXT,
+        created_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS dag_nodes (
+        id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL,
+        expert_id TEXT NOT NULL,
+        status TEXT NOT NULL,
+        input_payload TEXT,
+        output_payload TEXT,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS approvals (
+        id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL,
+        action_type TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        payload TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        resolved_by TEXT,
+        created_at INTEGER NOT NULL,
+        resolved_at INTEGER
+      );
+
+      CREATE TABLE IF NOT EXISTS usage_logs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        trace_id TEXT NOT NULL,
+        expert_id TEXT NOT NULL,
+        logical_model_id TEXT NOT NULL,
+        endpoint_id TEXT NOT NULL,
+        input_tokens INTEGER NOT NULL,
+        cached_input_tokens INTEGER NOT NULL DEFAULT 0,
+        output_tokens INTEGER NOT NULL,
+        latency_ms INTEGER NOT NULL,
+        is_success INTEGER NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS model_endpoints (
+        endpoint_id TEXT PRIMARY KEY,
+        logical_model_id TEXT NOT NULL,
+        provider_type TEXT NOT NULL,
+        base_url TEXT,
+        actual_model_name TEXT NOT NULL,
+        api_key TEXT NOT NULL,
+        weight INTEGER NOT NULL DEFAULT 10,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        created_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS logical_models (
+        id TEXT PRIMARY KEY,
+        display_name TEXT NOT NULL,
+        capabilities TEXT NOT NULL,
+        context_window INTEGER NOT NULL DEFAULT 128000,
+        fallback_ids TEXT NOT NULL DEFAULT '[]',
+        created_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS tasks (
+        id TEXT PRIMARY KEY,
+        prompt TEXT NOT NULL DEFAULT '',
+        workspace_path TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'running',
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS task_events (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        task_id TEXT NOT NULL,
+        event_json TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_task_events_task ON task_events(task_id, seq);
+
+      CREATE TABLE IF NOT EXISTS auth_credential (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        password_hash TEXT NOT NULL,
+        salt TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS auth_sessions (
+        token_hash TEXT PRIMARY KEY,
+        device_name TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL,
+        last_seen_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS jobs (
+        id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL,
+        workspace_path TEXT NOT NULL,
+        command TEXT NOT NULL,
+        pid INTEGER,
+        status TEXT NOT NULL DEFAULT 'running',
+        exit_code INTEGER,
+        log_path TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS projects (
+        path TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS attachments (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        mime_type TEXT NOT NULL,
+        size INTEGER NOT NULL,
+        file_path TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS plugins (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        version TEXT NOT NULL DEFAULT '0.0.0',
+        description TEXT NOT NULL DEFAULT '',
+        expert_ids TEXT NOT NULL DEFAULT '[]',
+        files TEXT NOT NULL DEFAULT '[]',
+        source TEXT NOT NULL DEFAULT '',
+        created_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS chat_sessions (
+        id TEXT PRIMARY KEY,
+        title TEXT NOT NULL DEFAULT '新对话',
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS chat_messages (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id TEXT NOT NULL,
+        role TEXT NOT NULL,
+        content TEXT NOT NULL,
+        images TEXT,
+        created_at INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_chat_messages_session ON chat_messages(session_id, id);
+
+      CREATE TABLE IF NOT EXISTS memories (
+        id TEXT PRIMARY KEY,
+        scope TEXT NOT NULL DEFAULT 'global',
+        project_path TEXT,
+        content TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+    `);
+
+    // 迁移：老库的 model_endpoints 补充 extra_config 列（Azure/Bedrock 附加凭据 JSON）
+    const cols = this.db.prepare("PRAGMA table_info(model_endpoints)").all() as { name: string }[];
+    if (!cols.some((c) => c.name === "extra_config")) {
+      this.db.exec("ALTER TABLE model_endpoints ADD COLUMN extra_config TEXT");
+    }
+
+    // 迁移：tasks 补充 worktree 隔离与续跑轮次字段
+    const taskCols = this.db.prepare("PRAGMA table_info(tasks)").all() as { name: string }[];
+    if (!taskCols.some((c) => c.name === "isolation")) {
+      this.db.exec(`
+        ALTER TABLE tasks ADD COLUMN isolation TEXT NOT NULL DEFAULT 'local';
+        ALTER TABLE tasks ADD COLUMN worktree_path TEXT;
+        ALTER TABLE tasks ADD COLUMN branch_name TEXT;
+        ALTER TABLE tasks ADD COLUMN base_ref TEXT;
+        ALTER TABLE tasks ADD COLUMN worktree_state TEXT;
+        ALTER TABLE tasks ADD COLUMN round INTEGER NOT NULL DEFAULT 1;
+      `);
+    }
+
+    // 迁移：tasks 补充共享队列字段（优先级 / 认领者 / 父任务 / 认领模式）
+    if (!taskCols.some((c) => c.name === "claimed_by")) {
+      this.db.exec(`
+        ALTER TABLE tasks ADD COLUMN priority INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE tasks ADD COLUMN claimed_by TEXT;
+        ALTER TABLE tasks ADD COLUMN parent_task_id TEXT;
+        ALTER TABLE tasks ADD COLUMN claim_mode TEXT NOT NULL DEFAULT 'auto';
+      `);
+    }
+    // 迁移：定向派发的子任务需持久化指定专家，派发泵启动时才能按指定专家执行
+    if (!taskCols.some((c) => c.name === "expert_id")) {
+      this.db.exec("ALTER TABLE tasks ADD COLUMN expert_id TEXT");
+    }
+    // 迁移：任务图片附件引用（JSON 数组字符串）
+    if (!taskCols.some((c) => c.name === "attachment_ids")) {
+      this.db.exec("ALTER TABLE tasks ADD COLUMN attachment_ids TEXT");
+    }
+  }
+
+  public listLogicalModels(): PersistedLogicalModelRow[] {
+    return this.db.prepare("SELECT * FROM logical_models ORDER BY created_at ASC").all() as PersistedLogicalModelRow[];
+  }
+
+  public upsertLogicalModel(row: Omit<PersistedLogicalModelRow, "created_at">) {
+    this.db
+      .prepare(
+        `INSERT INTO logical_models (id, display_name, capabilities, context_window, fallback_ids, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           display_name = excluded.display_name,
+           capabilities = excluded.capabilities,
+           context_window = excluded.context_window,
+           fallback_ids = excluded.fallback_ids`
+      )
+      .run(row.id, row.display_name, row.capabilities, row.context_window, row.fallback_ids, Date.now());
+  }
+
+  public deleteLogicalModel(id: string) {
+    this.db.prepare("DELETE FROM logical_models WHERE id = ?").run(id);
+  }
+
+  public listPersistedEndpoints(): PersistedEndpointRow[] {
+    return this.db.prepare("SELECT * FROM model_endpoints ORDER BY created_at ASC").all() as PersistedEndpointRow[];
+  }
+
+  public upsertEndpoint(row: Omit<PersistedEndpointRow, "created_at">) {
+    const stmt = this.db.prepare(`
+      INSERT INTO model_endpoints (
+        endpoint_id, logical_model_id, provider_type, base_url, actual_model_name, api_key, weight, enabled, extra_config, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(endpoint_id) DO UPDATE SET
+        logical_model_id = excluded.logical_model_id,
+        provider_type = excluded.provider_type,
+        base_url = excluded.base_url,
+        actual_model_name = excluded.actual_model_name,
+        api_key = excluded.api_key,
+        weight = excluded.weight,
+        enabled = excluded.enabled,
+        extra_config = excluded.extra_config
+    `);
+    stmt.run(
+      row.endpoint_id,
+      row.logical_model_id,
+      row.provider_type,
+      row.base_url,
+      row.actual_model_name,
+      row.api_key,
+      row.weight,
+      row.enabled,
+      row.extra_config,
+      Date.now()
+    );
+  }
+
+  public setEndpointEnabled(endpointId: string, enabled: boolean) {
+    this.db.prepare("UPDATE model_endpoints SET enabled = ? WHERE endpoint_id = ?").run(enabled ? 1 : 0, endpointId);
+  }
+
+  public deleteEndpoint(endpointId: string) {
+    this.db.prepare("DELETE FROM model_endpoints WHERE endpoint_id = ?").run(endpointId);
+  }
+
+  public getUsageStats() {
+    const totalRow = this.db
+      .prepare(
+        "SELECT COUNT(*) as calls, COALESCE(SUM(input_tokens), 0) as inTok, COALESCE(SUM(output_tokens), 0) as outTok FROM usage_logs"
+      )
+      .get() as { calls: number; inTok: number; outTok: number };
+
+    const perEndpoint = this.db
+      .prepare(
+        "SELECT endpoint_id as endpointId, COUNT(*) as calls, COALESCE(AVG(latency_ms), 0) as avgLatency FROM usage_logs GROUP BY endpoint_id"
+      )
+      .all() as { endpointId: string; calls: number; avgLatency: number }[];
+
+    return {
+      totalCalls: totalRow?.calls ?? 0,
+      totalInputTokens: totalRow?.inTok ?? 0,
+      totalOutputTokens: totalRow?.outTok ?? 0,
+      perEndpoint: new Map(perEndpoint.map((r) => [r.endpointId, r]))
+    };
+  }
+
+  public upsertDagNode(record: {
+    id: string;
+    taskId: string;
+    expertId: string;
+    status: string;
+    inputPayload?: string;
+    outputPayload?: string;
+  }) {
+    const stmt = this.db.prepare(`
+      INSERT INTO dag_nodes (id, task_id, expert_id, status, input_payload, output_payload, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        status = excluded.status,
+        output_payload = COALESCE(excluded.output_payload, dag_nodes.output_payload),
+        updated_at = excluded.updated_at
+    `);
+    stmt.run(
+      record.id,
+      record.taskId,
+      record.expertId,
+      record.status,
+      record.inputPayload ?? null,
+      record.outputPayload ?? null,
+      Date.now()
+    );
+  }
+
+  public recordUsage(log: UsageLogInput) {
+    const stmt = this.db.prepare(`
+      INSERT INTO usage_logs (
+        trace_id, expert_id, logical_model_id, endpoint_id,
+        input_tokens, cached_input_tokens, output_tokens, latency_ms, is_success, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    stmt.run(
+      log.traceId,
+      log.expertId,
+      log.logicalModelId,
+      log.endpointId,
+      log.inputTokens,
+      log.cachedInputTokens ?? 0,
+      log.outputTokens,
+      log.latencyMs,
+      log.isSuccess ? 1 : 0,
+      Date.now()
+    );
+  }
+
+  public createApproval(record: { id: string; taskId: string; actionType: string; summary: string; payload: unknown }) {
+    const stmt = this.db.prepare(`
+      INSERT INTO approvals (id, task_id, action_type, summary, payload, status, created_at)
+      VALUES (?, ?, ?, ?, ?, 'pending', ?)
+    `);
+    stmt.run(record.id, record.taskId, record.actionType, record.summary, JSON.stringify(record.payload), Date.now());
+  }
+
+  public resolveApproval(id: string, approved: boolean, resolvedBy = "user") {
+    const stmt = this.db.prepare(`
+      UPDATE approvals SET status = ?, resolved_by = ?, resolved_at = ? WHERE id = ?
+    `);
+    stmt.run(approved ? "approved" : "rejected", resolvedBy, Date.now(), id);
+  }
+
+  // ---------- 任务生命周期 & 断线续传回放缓冲 ----------
+
+  public createTask(record: {
+    id: string;
+    prompt: string;
+    workspacePath: string;
+    status?: "queued" | "running";
+    isolation?: "local" | "worktree";
+    worktreePath?: string;
+    branchName?: string;
+    baseRef?: string;
+    worktreeState?: "active" | "applied" | "discarded";
+    priority?: number;
+    claimedBy?: string;
+    parentTaskId?: string;
+    claimMode?: "auto" | "manual";
+    expertId?: string;
+    attachmentIds?: string[];
+  }) {
+    const now = Date.now();
+    this.db
+      .prepare(
+        `INSERT INTO tasks (id, prompt, workspace_path, status, isolation, worktree_path, branch_name, base_ref, worktree_state, priority, claimed_by, parent_task_id, claim_mode, expert_id, attachment_ids, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        record.id,
+        record.prompt,
+        record.workspacePath,
+        record.status ?? "running",
+        record.isolation ?? "local",
+        record.worktreePath ?? null,
+        record.branchName ?? null,
+        record.baseRef ?? null,
+        record.worktreeState ?? null,
+        record.priority ?? 0,
+        record.claimedBy ?? null,
+        record.parentTaskId ?? null,
+        record.claimMode ?? "auto",
+        record.expertId ?? null,
+        record.attachmentIds && record.attachmentIds.length > 0 ? JSON.stringify(record.attachmentIds) : null,
+        now,
+        now
+      );
+  }
+
+  public getTask(id: string): TaskRow | undefined {
+    return this.db.prepare(`${TASK_SELECT} WHERE id = ?`).get(id) as TaskRow | undefined;
+  }
+
+  public setTaskWorktreeState(id: string, state: "active" | "applied" | "discarded") {
+    this.db.prepare("UPDATE tasks SET worktree_state = ?, updated_at = ? WHERE id = ?").run(state, Date.now(), id);
+  }
+
+  /** 同任务续跑：轮次 +1 并返回新轮次（用于节点 ID 命名空间隔离） */
+  public incrementTaskRound(id: string): number {
+    this.db.prepare("UPDATE tasks SET round = round + 1, updated_at = ? WHERE id = ?").run(Date.now(), id);
+    const row = this.db.prepare("SELECT round FROM tasks WHERE id = ?").get(id) as { round: number } | undefined;
+    return row?.round ?? 1;
+  }
+
+  public updateTaskStatus(id: string, status: "queued" | "running" | "completed" | "failed" | "cancelled" | "interrupted") {
+    this.db.prepare("UPDATE tasks SET status = ?, updated_at = ? WHERE id = ?").run(status, Date.now(), id);
+  }
+
+  public listTasks(limit = 50) {
+    return this.db.prepare(`${TASK_SELECT} ORDER BY created_at DESC LIMIT ?`).all(limit);
+  }
+
+  /**
+   * 进程重启后的任务恢复语义：
+   * - running → interrupted（执行现场已丢失）
+   * - queued 且已被认领 → 释放认领、保留 queued（回到共享队列等待重新派发）
+   * - queued 未认领 → 原样保留（持久化积压任务跨重启存活，由派发泵恢复消化）
+   */
+  public markRunningTasksInterrupted(): number {
+    this.db.prepare("UPDATE tasks SET claimed_by = NULL, updated_at = ? WHERE status = 'queued' AND claimed_by IS NOT NULL").run(Date.now());
+    return this.db.prepare("UPDATE tasks SET status = 'interrupted', updated_at = ? WHERE status = 'running'").run(Date.now()).changes;
+  }
+
+  // ---------- 共享任务队列：入队 / 原子认领 / 释放 ----------
+
+  /** 待认领队列：queued 且未被认领，按优先级降序、入队时间升序 */
+  public listQueueTasks(limit = 100): TaskRow[] {
+    return this.db
+      .prepare(`${TASK_SELECT} WHERE status = 'queued' AND claimed_by IS NULL ORDER BY priority DESC, created_at ASC LIMIT ?`)
+      .all(limit) as TaskRow[];
+  }
+
+  /**
+   * 原子认领下一个可执行任务（单条 UPDATE 的条件即互斥锁，better-sqlite3 同步执行保证无竞态）。
+   * excludeIds：已在内存调度中的任务（如 task.start 直接排队的），避免重复派发。
+   * onlyAuto：派发泵只认领 auto 模式任务；worker 显式认领时不限。
+   */
+  public claimNextTask(workerId: string, excludeIds: string[], onlyAuto: boolean): TaskRow | undefined {
+    const placeholders = excludeIds.map(() => "?").join(",");
+    const notIn = excludeIds.length > 0 ? `AND id NOT IN (${placeholders})` : "";
+    const modeCond = onlyAuto ? "AND claim_mode = 'auto'" : "";
+    const tx = this.db.transaction((): TaskRow | undefined => {
+      const next = this.db
+        .prepare(
+          `SELECT id FROM tasks WHERE status = 'queued' AND claimed_by IS NULL ${modeCond} ${notIn}
+           ORDER BY priority DESC, created_at ASC LIMIT 1`
+        )
+        .get(...excludeIds) as { id: string } | undefined;
+      if (!next) return undefined;
+      const changed = this.db
+        .prepare("UPDATE tasks SET claimed_by = ?, updated_at = ? WHERE id = ? AND status = 'queued' AND claimed_by IS NULL")
+        .run(workerId, Date.now(), next.id).changes;
+      return changed === 1 ? this.getTask(next.id) : undefined;
+    });
+    return tx();
+  }
+
+  /** 定向认领指定任务（Web 队列卡片点选认领），条件更新保证原子性 */
+  public claimTaskById(id: string, workerId: string): boolean {
+    return (
+      this.db
+        .prepare("UPDATE tasks SET claimed_by = ?, updated_at = ? WHERE id = ? AND status = 'queued' AND claimed_by IS NULL")
+        .run(workerId, Date.now(), id).changes === 1
+    );
+  }
+
+  /** 释放认领回队列（仅限尚未开跑的 queued 任务） */
+  public releaseClaim(id: string): boolean {
+    return this.db.prepare("UPDATE tasks SET claimed_by = NULL, updated_at = ? WHERE id = ? AND status = 'queued'").run(Date.now(), id).changes === 1;
+  }
+
+  /** 某任务派生的子任务列表（task.query 无参时按父任务聚合） */
+  public listChildTasks(parentTaskId: string): TaskRow[] {
+    return this.db.prepare(`${TASK_SELECT} WHERE parent_task_id = ? ORDER BY created_at ASC`).all(parentTaskId) as TaskRow[];
+  }
+
+  /** 追加任务事件到回放缓冲，返回全局递增 seq */
+  public appendTaskEvent(taskId: string, event: Record<string, unknown>): number {
+    const res = this.db
+      .prepare("INSERT INTO task_events (task_id, event_json, created_at) VALUES (?, ?, ?)")
+      .run(taskId, JSON.stringify(event), Date.now());
+    return Number(res.lastInsertRowid);
+  }
+
+  public getTaskEvents(params: { taskId?: string; sinceSeq?: number; limit?: number }) {
+    const sinceSeq = params.sinceSeq ?? 0;
+    const limit = Math.min(params.limit ?? 500, 2000);
+    const rows = params.taskId
+      ? this.db
+          .prepare("SELECT seq, task_id, event_json FROM task_events WHERE task_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?")
+          .all(params.taskId, sinceSeq, limit)
+      : this.db
+          .prepare("SELECT seq, task_id, event_json FROM task_events WHERE seq > ? ORDER BY seq ASC LIMIT ?")
+          .all(sinceSeq, limit);
+    return (rows as { seq: number; task_id: string; event_json: string }[]).map((r) => ({
+      seq: r.seq,
+      taskId: r.task_id,
+      event: JSON.parse(r.event_json) as Record<string, unknown>
+    }));
+  }
+
+  /** 裁剪回放缓冲：只保留最近 maxRows 条，防止长期运行后无限膨胀 */
+  public pruneTaskEvents(maxRows: number) {
+    this.db
+      .prepare("DELETE FROM task_events WHERE seq <= (SELECT MAX(seq) FROM task_events) - ?")
+      .run(maxRows);
+  }
+
+  public listPendingApprovals() {
+    const rows = this.db
+      .prepare("SELECT id, task_id, action_type, summary, payload, created_at FROM approvals WHERE status = 'pending' ORDER BY created_at ASC")
+      .all() as { id: string; task_id: string; action_type: string; summary: string; payload: string; created_at: number }[];
+    return rows.map((r) => ({
+      approvalId: r.id,
+      taskId: r.task_id,
+      actionType: r.action_type,
+      summary: r.summary,
+      payload: JSON.parse(r.payload),
+      createdAt: r.created_at
+    }));
+  }
+
+  /** 进程重启后，过期上一进程遗留的挂起审批（内存 Promise 已丢失，无法再被唤醒），返回处理条数 */
+  public expireStaleApprovals(): number {
+    return this.db
+      .prepare("UPDATE approvals SET status = 'expired', resolved_by = 'daemon-restart', resolved_at = ? WHERE status = 'pending'")
+      .run(Date.now()).changes;
+  }
+
+  // ---------- 访问鉴权（本机密码 + 会话 Token） ----------
+
+  public getAuthCredential(): { password_hash: string; salt: string } | undefined {
+    return this.db
+      .prepare("SELECT password_hash, salt FROM auth_credential WHERE id = 1")
+      .get() as { password_hash: string; salt: string } | undefined;
+  }
+
+  public setAuthCredential(passwordHash: string, salt: string) {
+    const now = Date.now();
+    this.db
+      .prepare(
+        `INSERT INTO auth_credential (id, password_hash, salt, created_at, updated_at)
+         VALUES (1, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           password_hash = excluded.password_hash,
+           salt = excluded.salt,
+           updated_at = excluded.updated_at`
+      )
+      .run(passwordHash, salt, now, now);
+  }
+
+  public createAuthSession(row: { tokenHash: string; deviceName: string; expiresAt: number }) {
+    const now = Date.now();
+    this.db
+      .prepare(
+        "INSERT INTO auth_sessions (token_hash, device_name, created_at, expires_at, last_seen_at) VALUES (?, ?, ?, ?, ?)"
+      )
+      .run(row.tokenHash, row.deviceName, now, row.expiresAt, now);
+  }
+
+  public getAuthSession(tokenHash: string): { device_name: string; expires_at: number } | undefined {
+    return this.db
+      .prepare("SELECT device_name, expires_at FROM auth_sessions WHERE token_hash = ?")
+      .get(tokenHash) as { device_name: string; expires_at: number } | undefined;
+  }
+
+  public touchAuthSession(tokenHash: string) {
+    this.db.prepare("UPDATE auth_sessions SET last_seen_at = ? WHERE token_hash = ?").run(Date.now(), tokenHash);
+  }
+
+  public deleteAuthSession(tokenHash: string): number {
+    return this.db.prepare("DELETE FROM auth_sessions WHERE token_hash = ?").run(tokenHash).changes;
+  }
+
+  public deleteAllAuthSessions(): number {
+    return this.db.prepare("DELETE FROM auth_sessions").run().changes;
+  }
+
+  public pruneExpiredAuthSessions(): number {
+    return this.db.prepare("DELETE FROM auth_sessions WHERE expires_at <= ?").run(Date.now()).changes;
+  }
+
+  // ---------- 后台长命令 Job ----------
+
+  public createJob(record: { id: string; taskId: string; workspacePath: string; command: string; pid: number | null; logPath: string }) {
+    const now = Date.now();
+    this.db
+      .prepare("INSERT INTO jobs (id, task_id, workspace_path, command, pid, status, log_path, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'running', ?, ?, ?)")
+      .run(record.id, record.taskId, record.workspacePath, record.command, record.pid, record.logPath, now, now);
+  }
+
+  public updateJob(id: string, status: string, exitCode: number | null) {
+    this.db.prepare("UPDATE jobs SET status = ?, exit_code = ?, updated_at = ? WHERE id = ?").run(status, exitCode, Date.now(), id);
+  }
+
+  public getJob(id: string): JobRow | undefined {
+    return this.db.prepare(`${JOB_SELECT} WHERE id = ?`).get(id) as JobRow | undefined;
+  }
+
+  public listJobs(taskId?: string, limit = 50): JobRow[] {
+    return (taskId
+      ? this.db.prepare(`${JOB_SELECT} WHERE task_id = ? ORDER BY created_at DESC LIMIT ?`).all(taskId, limit)
+      : this.db.prepare(`${JOB_SELECT} ORDER BY created_at DESC LIMIT ?`).all(limit)) as JobRow[];
+  }
+
+  public listRunningJobs(): JobRow[] {
+    return this.db.prepare(`${JOB_SELECT} WHERE status IN ('running', 'terminating')`).all() as JobRow[];
+  }
+
+  // ---------- 多文件夹项目注册 ----------
+
+  public addProject(path: string, name: string) {
+    this.db
+      .prepare("INSERT INTO projects (path, name, created_at) VALUES (?, ?, ?) ON CONFLICT(path) DO UPDATE SET name = excluded.name")
+      .run(path, name, Date.now());
+  }
+
+  public removeProject(path: string): boolean {
+    return this.db.prepare("DELETE FROM projects WHERE path = ?").run(path).changes > 0;
+  }
+
+  public listProjects(): { path: string; name: string; createdAt: number }[] {
+    return this.db
+      .prepare("SELECT path, name, created_at as createdAt FROM projects ORDER BY created_at ASC")
+      .all() as { path: string; name: string; createdAt: number }[];
+  }
+
+  // ---------- 图片附件 ----------
+
+  public createAttachment(row: { id: string; name: string; mimeType: string; size: number; filePath: string }) {
+    this.db
+      .prepare("INSERT INTO attachments (id, name, mime_type, size, file_path, created_at) VALUES (?, ?, ?, ?, ?, ?)")
+      .run(row.id, row.name, row.mimeType, row.size, row.filePath, Date.now());
+  }
+
+  public getAttachment(id: string): { id: string; name: string; mimeType: string; size: number; filePath: string; createdAt: number } | undefined {
+    return this.db
+      .prepare("SELECT id, name, mime_type as mimeType, size, file_path as filePath, created_at as createdAt FROM attachments WHERE id = ?")
+      .get(id) as { id: string; name: string; mimeType: string; size: number; filePath: string; createdAt: number } | undefined;
+  }
+
+  // ---------- 插件（专家技能包） ----------
+
+  public upsertPlugin(row: { id: string; name: string; version: string; description: string; expertIds: string[]; files: string[]; source: string }) {
+    this.db
+      .prepare(
+        `INSERT INTO plugins (id, name, version, description, expert_ids, files, source, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           name = excluded.name, version = excluded.version, description = excluded.description,
+           expert_ids = excluded.expert_ids, files = excluded.files, source = excluded.source`
+      )
+      .run(row.id, row.name, row.version, row.description, JSON.stringify(row.expertIds), JSON.stringify(row.files), row.source, Date.now());
+  }
+
+  public getPlugin(id: string): PluginRow | undefined {
+    return this.db.prepare("SELECT * FROM plugins WHERE id = ?").get(id) as PluginRow | undefined;
+  }
+
+  public listPlugins(): PluginRow[] {
+    return this.db.prepare("SELECT * FROM plugins ORDER BY created_at ASC").all() as PluginRow[];
+  }
+
+  public deletePlugin(id: string): boolean {
+    return this.db.prepare("DELETE FROM plugins WHERE id = ?").run(id).changes > 0;
+  }
+
+  // ---------- 多轮对话会话 ----------
+
+  public createChatSession(id: string, title: string) {
+    const now = Date.now();
+    this.db.prepare("INSERT INTO chat_sessions (id, title, created_at, updated_at) VALUES (?, ?, ?, ?)").run(id, title, now, now);
+  }
+
+  public getChatSession(id: string): { id: string; title: string; createdAt: number; updatedAt: number } | undefined {
+    return this.db
+      .prepare("SELECT id, title, created_at as createdAt, updated_at as updatedAt FROM chat_sessions WHERE id = ?")
+      .get(id) as { id: string; title: string; createdAt: number; updatedAt: number } | undefined;
+  }
+
+  public touchChatSession(id: string) {
+    this.db.prepare("UPDATE chat_sessions SET updated_at = ? WHERE id = ?").run(Date.now(), id);
+  }
+
+  public renameChatSession(id: string, title: string): boolean {
+    return this.db.prepare("UPDATE chat_sessions SET title = ?, updated_at = ? WHERE id = ?").run(title, Date.now(), id).changes > 0;
+  }
+
+  public deleteChatSession(id: string): boolean {
+    this.db.prepare("DELETE FROM chat_messages WHERE session_id = ?").run(id);
+    return this.db.prepare("DELETE FROM chat_sessions WHERE id = ?").run(id).changes > 0;
+  }
+
+  public listChatSessions(limit = 100): { id: string; title: string; createdAt: number; updatedAt: number; messageCount: number }[] {
+    return this.db
+      .prepare(
+        `SELECT s.id, s.title, s.created_at as createdAt, s.updated_at as updatedAt,
+                (SELECT COUNT(*) FROM chat_messages m WHERE m.session_id = s.id) as messageCount
+         FROM chat_sessions s ORDER BY s.updated_at DESC LIMIT ?`
+      )
+      .all(limit) as { id: string; title: string; createdAt: number; updatedAt: number; messageCount: number }[];
+  }
+
+  public appendChatMessage(row: { sessionId: string; role: "user" | "assistant"; content: string; images?: string[] }) {
+    this.db
+      .prepare("INSERT INTO chat_messages (session_id, role, content, images, created_at) VALUES (?, ?, ?, ?, ?)")
+      .run(row.sessionId, row.role, row.content, row.images && row.images.length > 0 ? JSON.stringify(row.images) : null, Date.now());
+    this.touchChatSession(row.sessionId);
+  }
+
+  public getChatMessages(sessionId: string, limit = 200): { id: number; sessionId: string; role: "user" | "assistant"; content: string; images: string[] | null; createdAt: number }[] {
+    const rows = this.db
+      .prepare("SELECT id, session_id as sessionId, role, content, images, created_at as createdAt FROM chat_messages WHERE session_id = ? ORDER BY id DESC LIMIT ?")
+      .all(sessionId, limit) as { id: number; sessionId: string; role: "user" | "assistant"; content: string; images: string | null; createdAt: number }[];
+    return rows.reverse().map((r) => ({ ...r, images: r.images ? (JSON.parse(r.images) as string[]) : null }));
+  }
+
+  // ---------- 记忆（全局 / 项目级） ----------
+
+  public addMemory(row: { id: string; scope: "global" | "project"; projectPath: string | null; content: string }) {
+    const now = Date.now();
+    this.db
+      .prepare("INSERT INTO memories (id, scope, project_path, content, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)")
+      .run(row.id, row.scope, row.projectPath, row.content, now, now);
+  }
+
+  public updateMemory(id: string, content: string): boolean {
+    return this.db.prepare("UPDATE memories SET content = ?, updated_at = ? WHERE id = ?").run(content, Date.now(), id).changes > 0;
+  }
+
+  public deleteMemory(id: string): boolean {
+    return this.db.prepare("DELETE FROM memories WHERE id = ?").run(id).changes > 0;
+  }
+
+  public listMemories(projectPath?: string): MemoryRow[] {
+    return (projectPath
+      ? this.db.prepare(`${MEMORY_SELECT} WHERE scope = 'global' OR project_path = ? ORDER BY created_at ASC`).all(projectPath)
+      : this.db.prepare(`${MEMORY_SELECT} ORDER BY created_at ASC`).all()) as MemoryRow[];
+  }
+}
+
+const TASK_SELECT =
+  "SELECT id, prompt, workspace_path as workspacePath, status, isolation, worktree_path as worktreePath, branch_name as branchName, base_ref as baseRef, worktree_state as worktreeState, round, priority, claimed_by as claimedBy, parent_task_id as parentTaskId, claim_mode as claimMode, expert_id as expertId, attachment_ids as attachmentIdsJson, created_at as createdAt, updated_at as updatedAt FROM tasks";
+
+export interface TaskRow {
+  id: string;
+  prompt: string;
+  workspacePath: string;
+  status: "queued" | "running" | "completed" | "failed" | "cancelled" | "interrupted";
+  isolation: "local" | "worktree";
+  worktreePath: string | null;
+  branchName: string | null;
+  baseRef: string | null;
+  worktreeState: "active" | "applied" | "discarded" | null;
+  round: number;
+  priority: number;
+  claimedBy: string | null;
+  parentTaskId: string | null;
+  claimMode: "auto" | "manual";
+  expertId: string | null;
+  attachmentIdsJson: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface PluginRow {
+  id: string;
+  name: string;
+  version: string;
+  description: string;
+  expert_ids: string;
+  files: string;
+  source: string;
+  created_at: number;
+}
+
+const MEMORY_SELECT =
+  "SELECT id, scope, project_path as projectPath, content, created_at as createdAt, updated_at as updatedAt FROM memories";
+
+export interface MemoryRow {
+  id: string;
+  scope: "global" | "project";
+  projectPath: string | null;
+  content: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+const JOB_SELECT =
+  "SELECT id, task_id as taskId, workspace_path as workspacePath, command, pid, status, exit_code as exitCode, log_path as logPath, created_at as createdAt, updated_at as updatedAt FROM jobs";
+
+export interface JobRow {
+  id: string;
+  taskId: string;
+  workspacePath: string;
+  command: string;
+  pid: number | null;
+  status: string;
+  exitCode: number | null;
+  logPath: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+// FIX: 原脚本此处混入「请谨慎使用此类代码。」且整段掉缩进，已还原
+export const daemonDb = new DaemonDatabase(daemonConfig.dbPath);

@@ -1,0 +1,347 @@
+import { z } from "zod";
+import type { DagExecutionPlan, DagNodeStatus } from "./dag.js";
+
+export const RpcRequestSchema = z.object({
+  jsonrpc: z.literal("2.0"),
+  id: z.union([z.string(), z.number()]),
+  method: z.enum([
+    "task.start",
+    "task.cancel",
+    "task.list",
+    "task.events",
+    "task.followUp",
+    "task.enqueue",
+    "task.claim",
+    "task.release",
+    "worktree.diff",
+    "worktree.apply",
+    "worktree.discard",
+    "job.list",
+    "job.output",
+    "job.kill",
+    "approval.resolve",
+    "approval.list",
+    "experts.list",
+    "experts.save",
+    "models.snapshot",
+    "models.addEndpoint",
+    "models.toggleEndpoint",
+    "models.deleteEndpoint",
+    "models.probeEndpoint",
+    "models.createLogicalModel",
+    "models.deleteLogicalModel",
+    "models.fetchRemoteModels",
+    "local.scanAgents",
+    "local.importAgent",
+    "chat.send",
+    "chat.cancel",
+    "chat.sessions",
+    "chat.history",
+    "chat.renameSession",
+    "chat.deleteSession",
+    "project.add",
+    "project.remove",
+    "project.list",
+    "attachment.upload",
+    "plugin.list",
+    "plugin.install",
+    "plugin.uninstall",
+    "memory.list",
+    "memory.add",
+    "memory.update",
+    "memory.delete",
+    "system.ping",
+    "relay.devices",
+    "relay.ping",
+    "auth.status",
+    "auth.setup",
+    "auth.login",
+    "auth.logout",
+    "auth.verify"
+  ]),
+  params: z.record(z.unknown()).optional()
+});
+
+export type RpcRequest = z.infer<typeof RpcRequestSchema>;
+
+/** 任务执行隔离模式：local = 直接在项目目录执行；worktree = Git worktree 隔离分支执行 */
+export type TaskIsolation = "local" | "worktree";
+
+/** worktree 生命周期状态（tasks.worktree_state） */
+export type WorktreeState = "active" | "applied" | "discarded";
+
+/** worktree.diff 返回：工作树相对基线提交的完整 Diff（含未提交变更） */
+export interface WorktreeDiffResult {
+  taskId: string;
+  branch: string;
+  baseRef: string;
+  worktreePath: string;
+  state: WorktreeState;
+  changedFiles: number;
+  diffStat: string;
+  diff: string;
+}
+
+export type DaemonEvent = (
+  | {
+      type: "dag.plan_created";
+      taskId: string;
+      plan: DagExecutionPlan;
+    }
+  | {
+      type: "dag.node_update";
+      taskId: string;
+      nodeId: string;
+      expertId: string;
+      title?: string;
+      status: DagNodeStatus;
+      outputChunk?: string;
+    }
+  | {
+      type: "task.enqueued";
+      taskId: string;
+      prompt: string;
+      priority: number;
+      /** auto = 空闲槽位自动派发；manual = 仅等待 worker 显式认领 */
+      claimMode: "auto" | "manual";
+      parentTaskId?: string;
+    }
+  | {
+      type: "task.claimed";
+      taskId: string;
+      workerId: string;
+    }
+  | {
+      type: "task.released";
+      taskId: string;
+      reason: string;
+    }
+  | {
+      type: "task.queued";
+      taskId: string;
+      /** 前方还有多少个任务在等待执行槽位 */
+      position: number;
+    }
+  | {
+      type: "task.started";
+      taskId: string;
+    }
+  | {
+      type: "task.finished";
+      taskId: string;
+      status: "completed" | "failed" | "cancelled";
+    }
+  | {
+      type: "task.follow_up";
+      taskId: string;
+      prompt: string;
+      round: number;
+    }
+  | {
+      type: "worktree.created";
+      taskId: string;
+      worktreePath: string;
+      branch: string;
+      baseRef: string;
+    }
+  | {
+      type: "worktree.committed";
+      taskId: string;
+      branch: string;
+      changedFiles: number;
+      diffStat: string;
+      hasChanges: boolean;
+    }
+  | {
+      type: "worktree.applied";
+      taskId: string;
+      branch: string;
+      changedFiles: number;
+    }
+  | {
+      type: "worktree.discarded";
+      taskId: string;
+      branch: string;
+    }
+  | {
+      type: "job.started";
+      taskId: string;
+      jobId: string;
+      command: string;
+    }
+  | {
+      type: "job.finished";
+      taskId: string;
+      jobId: string;
+      status: "completed" | "failed" | "killed" | "exited" | "interrupted";
+      exitCode: number | null;
+    }
+  | {
+      type: "approval.required";
+      approvalId: string;
+      taskId: string;
+      riskLevel: "medium" | "high";
+      actionType: "pty.execCommand" | "fs.writeFile";
+      summary: string;
+      payload: { command?: string; filePath?: string; unifiedDiff?: string };
+    }
+  | {
+      type: "pty.stdout";
+      taskId: string;
+      chunk: string;
+    }
+  | {
+      type: "chat.delta";
+      chatId: string;
+      sessionId?: string;
+      delta: string;
+    }
+  | {
+      type: "chat.done";
+      chatId: string;
+      sessionId?: string;
+      logicalModelId: string;
+      endpointId: string;
+      /** 实际使用的模型与用户所选不一致时，说明发生了自动降级 */
+      fellBack: boolean;
+      usage?: { inputTokens: number; outputTokens: number };
+    }
+  | {
+      type: "chat.error";
+      chatId: string;
+      sessionId?: string;
+      message: string;
+    }
+  | {
+      type: "models.updated";
+    }
+  | {
+      type: "project.added";
+      path: string;
+      name: string;
+    }
+  | {
+      type: "project.removed";
+      path: string;
+    }
+  | {
+      type: "plugin.installed";
+      pluginId: string;
+      name: string;
+      expertIds: string[];
+    }
+  | {
+      type: "plugin.uninstalled";
+      pluginId: string;
+      expertIds: string[];
+    }
+  | {
+      type: "memory.updated";
+    }
+  | {
+      type: "task.vision_analyzed";
+      taskId: string;
+      /** 视觉模型对附件图片的分析摘要（已并入任务上下文） */
+      summary: string;
+      attachmentIds: string[];
+    }
+) & {
+  /** 任务级事件由 daemon 持久化后附带的全局递增序号，客户端据此做断线续传去重 */
+  seq?: number;
+};
+
+/** task.list 返回的任务摘要（共享队列字段供 Web 队列卡片 / CLI /queue 使用） */
+export interface TaskSummary {
+  id: string;
+  prompt: string;
+  workspacePath: string;
+  status: "queued" | "running" | "completed" | "failed" | "cancelled" | "interrupted";
+  priority: number;
+  claimedBy: string | null;
+  parentTaskId: string | null;
+  claimMode: "auto" | "manual";
+  expertId: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+/** 后台长命令 job 的对外视图（job.list / job.output RPC 与 job.* 事件共用） */
+export interface BackgroundJobInfo {
+  id: string;
+  taskId: string;
+  workspacePath: string;
+  command: string;
+  pid: number | null;
+  status: "running" | "terminating" | "completed" | "failed" | "killed" | "exited" | "interrupted";
+  exitCode: number | null;
+  logPath: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface JobOutputResult {
+  content?: string;
+  nextOffset?: number;
+  size?: number;
+  status?: BackgroundJobInfo["status"];
+  exitCode?: number | null;
+  error?: string;
+}
+
+/** 注册的多文件夹项目（project.list / project.add） */
+export interface ProjectInfo {
+  path: string;
+  name: string;
+  createdAt: number;
+}
+
+/** 上传的图片附件（attachment.upload 返回；任务派发时以 attachmentIds 引用） */
+export interface AttachmentInfo {
+  id: string;
+  name: string;
+  mimeType: string;
+  size: number;
+  createdAt: number;
+}
+
+/** 已安装的专家技能包插件（plugin.list） */
+export interface PluginInfo {
+  id: string;
+  name: string;
+  version: string;
+  description: string;
+  /** 插件提供的专家配置 id 列表 */
+  expertIds: string[];
+  /** 安装来源（本机文件夹 / zip 路径） */
+  source: string;
+  createdAt: number;
+}
+
+/** 持久化对话会话（chat.sessions） */
+export interface ChatSessionInfo {
+  id: string;
+  title: string;
+  createdAt: number;
+  updatedAt: number;
+  messageCount: number;
+}
+
+/** 会话内单条消息（chat.history）；images 为 dataURL 列表（仅用户消息可能携带） */
+export interface ChatMessageView {
+  id: number;
+  sessionId: string;
+  role: "user" | "assistant";
+  content: string;
+  images?: string[];
+  createdAt: number;
+}
+
+/** 记忆条目：global = 跨项目用户偏好；project = 指定项目约定（memory.list） */
+export interface MemoryEntry {
+  id: string;
+  scope: "global" | "project";
+  projectPath: string | null;
+  content: string;
+  createdAt: number;
+  updatedAt: number;
+}

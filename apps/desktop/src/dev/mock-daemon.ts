@@ -1,0 +1,618 @@
+/**
+ * 仅供 UI 开发预览的 Mock Daemon（mock.html 入口专用）。
+ * 拦截 ws://127.0.0.1:9527 连接并回放脚本化任务事件，绝不连接真实引擎；
+ * 其余 WebSocket（如 Vite HMR）原样放行。不参与生产构建入口。
+ */
+
+type Listener = ((ev: { data?: string }) => void) | null;
+
+const DAEMON_URL = "ws://127.0.0.1:9527";
+const RealWebSocket = window.WebSocket;
+
+let seq = 0;
+const sockets = new Set<FakeDaemonSocket>();
+
+interface MockTask {
+  id: string;
+  prompt: string;
+  workspacePath: string;
+  status: "queued" | "running" | "completed" | "failed" | "cancelled" | "interrupted";
+  createdAt: number;
+  updatedAt: number;
+  events: Record<string, unknown>[];
+  isolation: "local" | "worktree";
+  branchName: string | null;
+  worktreePath: string | null;
+  baseRef: string | null;
+  worktreeState: "active" | "applied" | "discarded" | null;
+  round: number;
+  attachmentIds?: string[];
+}
+
+const now = Date.now();
+
+const DIFF_SAMPLE = [
+  "--- a/src/lib/api.ts",
+  "+++ b/src/lib/api.ts",
+  "@@ -12,7 +12,9 @@ export async function fetchUser(id: string) {",
+  "   const res = await fetch(`/api/users/${id}`);",
+  "-  return res.json();",
+  "+  if (!res.ok) {",
+  "+    throw new Error(`HTTP ${res.status}`);",
+  "+  }",
+  "+  return res.json();",
+  " }"
+].join("\n");
+
+function ev(taskId: string, event: Record<string, unknown>) {
+  return { ...event, taskId, seq: ++seq };
+}
+
+const tasks: MockTask[] = [
+  {
+    id: "task_live001",
+    prompt: "为登录接口补充错误处理与单元测试，并修复 CI 中的类型报错",
+    workspacePath: "/Users/dev/projects/fitness-tracker",
+    status: "running",
+    createdAt: now - 4 * 60_000,
+    updatedAt: now,
+    events: [],
+    isolation: "worktree",
+    branchName: "myagent/task_live001",
+    worktreePath: "/Users/dev/projects/fitness-tracker/.git/myagent-worktrees/task_live001",
+    baseRef: "a1b2c3d4e5f6",
+    worktreeState: "active",
+    round: 1
+  },
+  {
+    id: "task_done01",
+    prompt: "梳理项目结构并生成 README",
+    workspacePath: "/Users/dev/projects/fitness-tracker",
+    status: "completed",
+    createdAt: now - 2 * 3_600_000,
+    updatedAt: now - 3_500_000,
+    events: [],
+    isolation: "local",
+    branchName: null,
+    worktreePath: null,
+    baseRef: null,
+    worktreeState: null,
+    round: 1
+  },
+  {
+    id: "task_fail01",
+    prompt: "升级依赖到最新版本并修复破坏性变更",
+    workspacePath: "/Users/dev/projects/agent-platform",
+    status: "failed",
+    createdAt: now - 26 * 3_600_000,
+    updatedAt: now - 25 * 3_600_000,
+    events: [],
+    isolation: "local",
+    branchName: null,
+    worktreePath: null,
+    baseRef: null,
+    worktreeState: null,
+    round: 1
+  }
+];
+
+const plan = {
+  goalSummary: "将需求拆解为「补充错误处理 → 编写单元测试 → 运行验证」三个步骤，前两步可并行，验证步骤依赖全部前置节点。",
+  nodes: [
+    { id: "step_1", title: "为 fetchUser 补充 HTTP 错误处理", expertId: "backend-expert", instruction: "", dependsOn: [], isVerificationStep: false },
+    { id: "step_2", title: "编写 api.ts 单元测试", expertId: "test-expert", instruction: "", dependsOn: [], isVerificationStep: false },
+    { id: "step_3", title: "运行测试与类型检查", expertId: "test-expert", instruction: "", dependsOn: ["step_1", "step_2"], isVerificationStep: true }
+  ]
+};
+
+// 进行中任务的历史事件
+const live = tasks[0];
+live.events.push(
+  ev(live.id, { type: "worktree.created", worktreePath: live.worktreePath, branch: live.branchName, baseRef: live.baseRef }),
+  ev(live.id, { type: "dag.plan_created", plan }),
+  ev(live.id, { type: "dag.node_update", nodeId: "step_1", expertId: "backend-expert", status: "running" }),
+  ev(live.id, { type: "dag.node_update", nodeId: "step_1", expertId: "backend-expert", status: "running", outputChunk: "读取 src/lib/api.ts ...\n分析现有错误处理路径：fetch 未检查 res.ok，网络错误会静默返回 undefined。\n" }),
+  ev(live.id, {
+    type: "approval.required",
+    approvalId: "app_mock001",
+    riskLevel: "high",
+    actionType: "fs.writeFile",
+    summary: "写入 src/lib/api.ts：为 fetchUser 增加 HTTP 状态码检查",
+    payload: { filePath: "src/lib/api.ts", unifiedDiff: DIFF_SAMPLE }
+  }),
+  ev(live.id, { type: "dag.node_update", nodeId: "step_1", expertId: "backend-expert", status: "waiting_approval" }),
+  ev(live.id, { type: "dag.node_update", nodeId: "step_2", expertId: "test-expert", status: "running" }),
+  ev(live.id, { type: "dag.node_update", nodeId: "step_2", expertId: "test-expert", status: "running", outputChunk: "创建 src/lib/api.test.ts，覆盖 2xx / 4xx / 5xx 三类响应...\n" })
+);
+
+// 已完成任务
+const done = tasks[1];
+done.events.push(
+  ev(done.id, {
+    type: "dag.plan_created",
+    plan: { goalSummary: "扫描目录结构，归纳模块职责，生成 README。", nodes: [{ id: "step_1", title: "扫描目录并生成 README", expertId: "docs-expert", instruction: "", dependsOn: [], isVerificationStep: false }] }
+  }),
+  ev(done.id, { type: "dag.node_update", nodeId: "step_1", expertId: "docs-expert", status: "running", outputChunk: "扫描 42 个源码文件...\n归纳出 4 个核心模块。\n" }),
+  ev(done.id, { type: "pty.stdout", chunk: "$ tree -L 2\napps/\npackages/\nREADME.md\n" }),
+  ev(done.id, { type: "dag.node_update", nodeId: "step_1", expertId: "docs-expert", status: "completed", outputChunk: "README.md 已生成（128 行）。\n" }),
+  ev(done.id, { type: "task.finished", status: "completed" })
+);
+
+// 失败任务
+const failed = tasks[2];
+failed.events.push(
+  ev(failed.id, {
+    type: "dag.plan_created",
+    plan: { goalSummary: "升级全部依赖并修复破坏性变更。", nodes: [{ id: "step_1", title: "升级依赖并编译验证", expertId: "backend-expert", instruction: "", dependsOn: [], isVerificationStep: true }] }
+  }),
+  ev(failed.id, { type: "dag.node_update", nodeId: "step_1", expertId: "backend-expert", status: "running" }),
+  ev(failed.id, { type: "pty.stdout", chunk: "$ pnpm update --latest\nERR_PNPM_PEER_DEP_ISSUES  unmet peer react@^19\n" }),
+  ev(failed.id, { type: "dag.node_update", nodeId: "step_1", expertId: "backend-expert", status: "failed", outputChunk: "依赖冲突无法自动解决：react 19 与 react-native-renderer 不兼容。\n" }),
+  ev(failed.id, { type: "task.finished", status: "failed" })
+);
+
+const experts = [
+  { id: "backend-expert", name: "后端工程专家", description: "API / 数据库 / 服务端逻辑", modelPreference: { tier: "coding", temperature: 0.2 }, allowedTools: ["fs.readFile", "fs.writeFile", "pty.execCommand"], routingTriggers: [], systemPrompt: "..." },
+  { id: "test-expert", name: "测试与验证专家", description: "单元测试 / 编译 / CI 验证", modelPreference: { tier: "fast", temperature: 0.1 }, allowedTools: ["fs.readFile", "fs.writeFile", "pty.execCommand"], routingTriggers: [], systemPrompt: "..." },
+  { id: "docs-expert", name: "文档专家", description: "README / 注释 / 架构文档", modelPreference: { tier: "fast", temperature: 0.3 }, allowedTools: ["fs.readFile", "fs.writeFile"], routingTriggers: [], systemPrompt: "..." }
+];
+
+const snapshot = {
+  logicalModels: [
+    { id: "claude-sonnet", displayName: "Claude Sonnet 4.5", capabilities: ["coding", "reasoning", "tool_use"], contextWindow: 200000, fallbackIds: ["deepseek-v3"], official: true },
+    { id: "deepseek-v3", displayName: "DeepSeek V3.1", capabilities: ["coding", "fast"], contextWindow: 128000, fallbackIds: [] },
+    { id: "glm-flash", displayName: "GLM-4 Flash", capabilities: ["fast"], contextWindow: 128000, fallbackIds: [], official: true }
+  ],
+  endpoints: [],
+  usageSummary: { totalCalls: 0, totalInputTokens: 0, totalOutputTokens: 0 }
+};
+
+function broadcast(event: Record<string, unknown>) {
+  const withSeq = { ...event, seq: ++seq };
+  const taskId = typeof event.taskId === "string" ? event.taskId : null;
+  if (taskId) {
+    const task = tasks.find((t) => t.id === taskId);
+    task?.events.push(withSeq);
+  }
+  const payload = JSON.stringify({ jsonrpc: "2.0", method: "daemon.event", params: withSeq });
+  for (const s of sockets) s.onmessage?.({ data: payload });
+}
+
+/** 只发给单个 socket 的事件（对话流），与真实 daemon 的 sendTo 行为一致 */
+function sendTo(socket: FakeDaemonSocket, event: Record<string, unknown>) {
+  socket.onmessage?.({ data: JSON.stringify({ jsonrpc: "2.0", method: "daemon.event", params: event }) });
+}
+
+// ---------- 多项目 / 附件 / 插件 / 记忆 / 对话 的 mock 状态 ----------
+
+const projects: { path: string; name: string; createdAt: number }[] = [
+  { path: "/Users/dev/projects/fitness-tracker", name: "fitness-tracker", createdAt: now - 86_400_000 },
+  { path: "/Users/dev/projects/agent-platform", name: "agent-platform", createdAt: now - 86_400_000 }
+];
+
+const attachments = new Map<string, { id: string; name: string; mimeType: string; size: number; createdAt: number }>();
+
+const plugins: { id: string; name: string; version: string; description: string; expertIds: string[]; source: string; createdAt: number }[] = [];
+
+const memories: { id: string; scope: "global" | "project"; projectPath: string | null; content: string; createdAt: number; updatedAt: number }[] = [
+  { id: "mem_demo01", scope: "global", projectPath: null, content: "回复与提交信息统一使用中文", createdAt: now - 3_600_000, updatedAt: now - 3_600_000 }
+];
+
+interface MockChatSession { id: string; title: string; createdAt: number; updatedAt: number }
+interface MockChatMessage { id: number; sessionId: string; role: "user" | "assistant"; content: string; images?: string[]; createdAt: number }
+const chatSessions: MockChatSession[] = [
+  { id: "cs_demo01", title: "如何给 Vite 项目加 PWA", createdAt: now - 7_200_000, updatedAt: now - 7_000_000 }
+];
+let chatMsgSeq = 0;
+const chatMessages: MockChatMessage[] = [
+  { id: ++chatMsgSeq, sessionId: "cs_demo01", role: "user", content: "如何给 Vite 项目加 PWA？", createdAt: now - 7_200_000 },
+  { id: ++chatMsgSeq, sessionId: "cs_demo01", role: "assistant", content: "可以用 vite-plugin-pwa：安装后在 vite.config.ts 注册插件，配置 manifest 与 workbox 缓存策略即可。需要我派发一个工程任务帮你接入吗？", createdAt: now - 7_000_000 }
+];
+
+function pendingApprovals() {
+  const items: Record<string, unknown>[] = [];
+  for (const t of tasks) {
+    for (const e of t.events) {
+      if (e.type === "approval.required") {
+        const resolved = t.events.some((r) => r.type === "approval.resolved" && r.approvalId === e.approvalId);
+        if (!resolved) {
+          items.push({ approvalId: e.approvalId, taskId: t.id, actionType: e.actionType, summary: e.summary, payload: e.payload, createdAt: now });
+        }
+      }
+    }
+  }
+  return items;
+}
+
+function handleRpc(method: string, params: Record<string, unknown>, socket: FakeDaemonSocket): unknown {
+  switch (method) {
+    case "auth.status":
+      return { initialized: true, authenticated: true };
+    case "auth.verify":
+      return { valid: true };
+    case "auth.logout":
+      return { ok: true };
+    case "system.ping":
+      return { status: "alive", mode: "personal", ts: Date.now() };
+    case "task.list":
+      return tasks.map(({ events: _events, ...rest }) => rest);
+    case "task.events": {
+      const taskId = String(params.taskId ?? "");
+      const sinceSeq = Number(params.sinceSeq ?? 0);
+      const rows: { seq: number; taskId: string; event: Record<string, unknown> }[] = [];
+      for (const t of tasks) {
+        if (taskId && t.id !== taskId) continue;
+        for (const e of t.events) {
+          if ((e.seq as number) > sinceSeq) rows.push({ seq: e.seq as number, taskId: t.id, event: e });
+        }
+      }
+      rows.sort((a, b) => a.seq - b.seq);
+      return { events: rows };
+    }
+    case "experts.list":
+      return experts;
+    case "models.snapshot":
+      return snapshot;
+    case "approval.list":
+      return pendingApprovals();
+    case "approval.resolve": {
+      const approvalId = String(params.approvalId);
+      const owner = tasks.find((t) => t.events.some((e) => e.type === "approval.required" && e.approvalId === approvalId));
+      if (owner) {
+        broadcast({ type: "approval.resolved", approvalId, taskId: owner.id, approved: Boolean(params.approved) });
+        if (params.approved) {
+          setTimeout(() => {
+            broadcast({ type: "dag.node_update", taskId: owner.id, nodeId: "step_1", expertId: "backend-expert", status: "running", outputChunk: "变更已落盘，继续执行...\n" });
+          }, 500);
+          setTimeout(() => {
+            broadcast({ type: "dag.node_update", taskId: owner.id, nodeId: "step_1", expertId: "backend-expert", status: "completed", outputChunk: "错误处理已补充。\n" });
+            broadcast({ type: "dag.node_update", taskId: owner.id, nodeId: "step_2", expertId: "test-expert", status: "completed", outputChunk: "6 个用例全部通过。\n" });
+            broadcast({ type: "dag.node_update", taskId: owner.id, nodeId: "step_3", expertId: "test-expert", status: "running" });
+            broadcast({ type: "pty.stdout", taskId: owner.id, chunk: "$ pnpm test && pnpm typecheck\nPASS src/lib/api.test.ts (6 tests)\n" });
+          }, 1600);
+          setTimeout(() => {
+            broadcast({ type: "dag.node_update", taskId: owner.id, nodeId: "step_3", expertId: "test-expert", status: "completed", outputChunk: "测试与类型检查全部通过。\n" });
+            if (owner.isolation === "worktree") {
+              broadcast({ type: "worktree.committed", taskId: owner.id, branch: owner.branchName, changedFiles: 2, diffStat: "src/lib/api.ts | 6 +++++-\nsrc/lib/api.test.ts | 42 ++++++++++", hasChanges: true });
+            }
+            broadcast({ type: "task.finished", taskId: owner.id, status: "completed" });
+            owner.status = "completed";
+          }, 3200);
+        }
+      }
+      return { resolved: true };
+    }
+    case "task.start": {
+      const taskId = `task_mock${Math.random().toString(36).slice(2, 8)}`;
+      const isolation = params.isolation === "worktree" ? "worktree" : "local";
+      const workspace = String(params.workspace ?? "/Users/dev/projects/demo");
+      if (isolation === "worktree" && workspace.includes("not-git")) {
+        throw new Error("该项目不是 Git 仓库，无法使用工作树隔离。请切换为「本地目录」模式。");
+      }
+      const attachmentIds = Array.isArray(params.attachmentIds) ? params.attachmentIds.map(String) : [];
+      for (const id of attachmentIds) {
+        if (!attachments.has(id)) throw new Error(`图片附件不存在或已被清理: ${id}`);
+      }
+      if (!projects.some((p) => p.path === workspace)) {
+        const name = workspace.split("/").pop() || workspace;
+        projects.push({ path: workspace, name, createdAt: Date.now() });
+        broadcast({ type: "project.added", path: workspace, name });
+      }
+      const task: MockTask = {
+        id: taskId,
+        prompt: String(params.prompt ?? ""),
+        workspacePath: workspace,
+        status: "running",
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+        events: [],
+        isolation,
+        branchName: isolation === "worktree" ? `myagent/${taskId}` : null,
+        worktreePath: isolation === "worktree" ? `${workspace}/.git/myagent-worktrees/${taskId}` : null,
+        baseRef: isolation === "worktree" ? "a1b2c3d4e5f6" : null,
+        worktreeState: isolation === "worktree" ? "active" : null,
+        round: 1,
+        attachmentIds
+      };
+      tasks.unshift(task);
+      if (attachmentIds.length > 0) {
+        setTimeout(() => broadcast({ type: "task.vision_analyzed", taskId, summary: "截图为设置页：左侧导航 + 右侧表单，主色 #1a7f37，按钮圆角 8px。已提取布局与样式规格供后续节点使用。", attachmentIds }), 500);
+      }
+      if (isolation === "worktree") {
+        setTimeout(() => broadcast({ type: "worktree.created", taskId, worktreePath: task.worktreePath, branch: task.branchName, baseRef: task.baseRef }), 300);
+      }
+      setTimeout(() => broadcast({ type: "dag.plan_created", taskId, plan }), 800);
+      setTimeout(() => broadcast({ type: "dag.node_update", taskId, nodeId: "step_1", expertId: "backend-expert", status: "running", outputChunk: "开始分析任务上下文...\n" }), 1600);
+      setTimeout(() => broadcast({ type: "pty.stdout", taskId, chunk: "$ ls -la\nsrc/  package.json  tsconfig.json\n" }), 2600);
+      setTimeout(() => {
+        broadcast({
+          type: "approval.required",
+          taskId,
+          approvalId: `app_${taskId.slice(-6)}`,
+          riskLevel: "high",
+          actionType: "pty.execCommand",
+          summary: "执行非只读命令：pnpm install",
+          payload: { command: "pnpm install" }
+        });
+        broadcast({ type: "dag.node_update", taskId, nodeId: "step_1", expertId: "backend-expert", status: "waiting_approval" });
+      }, 3600);
+      return { taskId, status: "accepted", isolation, branch: task.branchName ?? undefined };
+    }
+    case "task.followUp": {
+      const taskId = String(params.taskId ?? "");
+      const task = tasks.find((t) => t.id === taskId);
+      if (!task) throw new Error(`任务不存在: ${taskId}`);
+      if (task.status === "running" || task.status === "queued") throw new Error("任务正在执行中，请等待本轮完成后再追加上下文");
+      if (task.worktreeState === "discarded") throw new Error("该任务的隔离工作树已丢弃，无法续跑，请新建任务");
+      task.round += 1;
+      task.status = "running";
+      const round = task.round;
+      const prompt = String(params.prompt ?? "");
+      const fuAttachments = Array.isArray(params.attachmentIds) ? params.attachmentIds.map(String) : [];
+      broadcast({ type: "task.follow_up", taskId, prompt, round });
+      if (fuAttachments.length > 0) {
+        setTimeout(() => broadcast({ type: "task.vision_analyzed", taskId, summary: "续跑附件已分析：新增报错截图中的堆栈指向 src/lib/api.ts:42。", attachmentIds: fuAttachments }), 400);
+      }
+      const rPlan = {
+        goalSummary: `基于上一轮成果继续：${prompt}`,
+        nodes: [
+          { id: `r${round}_step_1`, title: `续跑：${prompt.slice(0, 24)}`, expertId: "backend-expert", instruction: "", dependsOn: [], isVerificationStep: false }
+        ]
+      };
+      setTimeout(() => broadcast({ type: "dag.plan_created", taskId, plan: rPlan }), 700);
+      setTimeout(() => broadcast({ type: "dag.node_update", taskId, nodeId: `r${round}_step_1`, expertId: "backend-expert", status: "running", outputChunk: "已读取上一轮变更，在其基础上继续...\n" }), 1500);
+      setTimeout(() => {
+        broadcast({ type: "dag.node_update", taskId, nodeId: `r${round}_step_1`, expertId: "backend-expert", status: "completed", outputChunk: "本轮追加指令已完成。\n" });
+        if (task.isolation === "worktree") {
+          broadcast({ type: "worktree.committed", taskId, branch: task.branchName, changedFiles: 3, diffStat: "3 files changed", hasChanges: true });
+        }
+        broadcast({ type: "task.finished", taskId, status: "completed" });
+        task.status = "completed";
+      }, 3000);
+      return { taskId, round, status: "accepted" };
+    }
+    case "task.cancel": {
+      const taskId = String(params.taskId ?? "");
+      const task = tasks.find((t) => t.id === taskId);
+      if (!task || (task.status !== "running" && task.status !== "queued")) return { cancelled: false };
+      task.status = "cancelled";
+      broadcast({ type: "task.finished", taskId, status: "cancelled" });
+      return { cancelled: true, taskId };
+    }
+    case "worktree.diff": {
+      const task = tasks.find((t) => t.id === String(params.taskId ?? ""));
+      if (!task || task.isolation !== "worktree") throw new Error("该任务未使用工作树隔离");
+      return {
+        taskId: task.id,
+        branch: task.branchName,
+        baseRef: task.baseRef,
+        worktreePath: task.worktreePath,
+        state: task.worktreeState ?? "active",
+        changedFiles: 2,
+        diffStat: "src/lib/api.ts | 6 +++++-\nsrc/lib/api.test.ts | 42 ++++++++++",
+        diff: DIFF_SAMPLE
+      };
+    }
+    case "worktree.apply": {
+      const task = tasks.find((t) => t.id === String(params.taskId ?? ""));
+      if (!task || task.isolation !== "worktree") throw new Error("该任务未使用工作树隔离");
+      if (task.worktreeState === "applied") throw new Error("变更已应用过，请勿重复操作");
+      if (task.worktreeState === "discarded") throw new Error("工作树已丢弃，无可应用变更");
+      task.worktreeState = "applied";
+      broadcast({ type: "worktree.applied", taskId: task.id, branch: task.branchName, changedFiles: 2 });
+      return { applied: true, changedFiles: 2, message: "已把 2 个文件的变更暂存到本地工作区（未提交），请审查后自行 commit" };
+    }
+    case "worktree.discard": {
+      const task = tasks.find((t) => t.id === String(params.taskId ?? ""));
+      if (!task || task.isolation !== "worktree") throw new Error("该任务未使用工作树隔离");
+      task.worktreeState = "discarded";
+      broadcast({ type: "worktree.discarded", taskId: task.id, branch: task.branchName });
+      return { discarded: true };
+    }
+    case "project.list":
+      return projects;
+    case "project.add": {
+      const p = String(params.path ?? "").trim();
+      if (!p.startsWith("/")) throw new Error(`项目目录不存在或不是文件夹: ${p}`);
+      const name = String(params.name ?? "") || p.split("/").pop() || p;
+      if (!projects.some((x) => x.path === p)) {
+        projects.push({ path: p, name, createdAt: Date.now() });
+        broadcast({ type: "project.added", path: p, name });
+      }
+      return { path: p, name, createdAt: Date.now() };
+    }
+    case "project.remove": {
+      const p = String(params.path ?? "");
+      const idx = projects.findIndex((x) => x.path === p);
+      if (idx >= 0) projects.splice(idx, 1);
+      broadcast({ type: "project.removed", path: p });
+      return { removed: idx >= 0 };
+    }
+    case "attachment.upload": {
+      const id = `att_mock${Math.random().toString(36).slice(2, 8)}`;
+      const data = String(params.data ?? "");
+      const info = { id, name: String(params.name ?? "图片.png"), mimeType: String(params.mimeType ?? "image/png"), size: Math.round(data.length * 0.75), createdAt: Date.now() };
+      attachments.set(id, info);
+      return info;
+    }
+    case "plugin.list":
+      return plugins;
+    case "plugin.install": {
+      const source = String(params.source ?? "").trim();
+      if (!source) throw new Error("安装来源不能为空");
+      const id = (source.split("/").pop() || "plugin").replace(/\.zip$/i, "").toLowerCase().replace(/[^a-z0-9-_]+/g, "-");
+      const info = { id, name: id, version: "1.0.0", description: "示例技能包（mock）：包含 1 个专家", expertIds: [`${id}-expert`], source, createdAt: Date.now() };
+      const idx = plugins.findIndex((p) => p.id === id);
+      if (idx >= 0) plugins[idx] = info;
+      else plugins.push(info);
+      experts.push({ id: `${id}-expert`, name: `${id} 专家`, description: "来自插件的专家", modelPreference: { tier: "coding", temperature: 0.2 }, allowedTools: ["fs.readFile"], routingTriggers: [], systemPrompt: "..." });
+      broadcast({ type: "plugin.installed", pluginId: id, name: info.name, expertIds: info.expertIds });
+      return info;
+    }
+    case "plugin.uninstall": {
+      const id = String(params.pluginId ?? "");
+      const idx = plugins.findIndex((p) => p.id === id);
+      if (idx < 0) throw new Error(`插件不存在: ${id}`);
+      const [removed] = plugins.splice(idx, 1);
+      for (const eid of removed.expertIds) {
+        const ei = experts.findIndex((e) => e.id === eid);
+        if (ei >= 0) experts.splice(ei, 1);
+      }
+      broadcast({ type: "plugin.uninstalled", pluginId: id, expertIds: removed.expertIds });
+      return { uninstalled: true, expertIds: removed.expertIds };
+    }
+    case "memory.list":
+      return params.projectPath ? memories.filter((m) => m.scope === "global" || m.projectPath === params.projectPath) : memories;
+    case "memory.add": {
+      const content = String(params.content ?? "").trim();
+      if (!content) throw new Error("记忆内容不能为空");
+      const scope = params.scope === "project" ? "project" : "global";
+      const entry = { id: `mem_${Math.random().toString(36).slice(2, 8)}`, scope: scope as "global" | "project", projectPath: scope === "project" ? String(params.projectPath ?? "") : null, content, createdAt: Date.now(), updatedAt: Date.now() };
+      memories.push(entry);
+      broadcast({ type: "memory.updated" });
+      return entry;
+    }
+    case "memory.update": {
+      const m = memories.find((x) => x.id === String(params.id ?? ""));
+      if (!m) throw new Error("记忆条目不存在");
+      m.content = String(params.content ?? "");
+      m.updatedAt = Date.now();
+      broadcast({ type: "memory.updated" });
+      return { updated: true };
+    }
+    case "memory.delete": {
+      const idx = memories.findIndex((x) => x.id === String(params.id ?? ""));
+      if (idx >= 0) memories.splice(idx, 1);
+      broadcast({ type: "memory.updated" });
+      return { deleted: idx >= 0 };
+    }
+    case "chat.sessions":
+      return chatSessions
+        .map((s) => ({ ...s, messageCount: chatMessages.filter((m) => m.sessionId === s.id).length }))
+        .sort((a, b) => b.updatedAt - a.updatedAt);
+    case "chat.history": {
+      const sessionId = String(params.sessionId ?? "");
+      if (!chatSessions.some((s) => s.id === sessionId)) throw new Error(`会话不存在: ${sessionId}`);
+      return { sessionId, messages: chatMessages.filter((m) => m.sessionId === sessionId) };
+    }
+    case "chat.renameSession": {
+      const s = chatSessions.find((x) => x.id === String(params.sessionId ?? ""));
+      if (!s) throw new Error("会话不存在");
+      s.title = String(params.title ?? "").slice(0, 60);
+      s.updatedAt = Date.now();
+      return { renamed: true };
+    }
+    case "chat.deleteSession": {
+      const id = String(params.sessionId ?? "");
+      const idx = chatSessions.findIndex((x) => x.id === id);
+      if (idx >= 0) chatSessions.splice(idx, 1);
+      for (let i = chatMessages.length - 1; i >= 0; i--) {
+        if (chatMessages[i].sessionId === id) chatMessages.splice(i, 1);
+      }
+      return { deleted: idx >= 0 };
+    }
+    case "chat.send": {
+      const chatId = `chat_mock${Math.random().toString(36).slice(2, 8)}`;
+      const msgs = (params.messages ?? []) as { role: string; content: unknown }[];
+      const last = msgs[msgs.length - 1];
+      const textOf = (c: unknown) => typeof c === "string" ? c : Array.isArray(c) ? c.filter((p: any) => p?.type === "text").map((p: any) => p.text).join("\n") : "";
+      const imagesOf = (c: unknown): string[] => Array.isArray(c) ? c.filter((p: any) => p?.type === "image").map((p: any) => p.image) : [];
+      const text = textOf(last?.content);
+      const images = imagesOf(last?.content);
+      let sessionId = String(params.sessionId ?? "");
+      if (!chatSessions.some((s) => s.id === sessionId)) {
+        sessionId = `cs_${Math.random().toString(36).slice(2, 8)}`;
+        chatSessions.push({ id: sessionId, title: text.trim().slice(0, 40) || "新对话", createdAt: Date.now(), updatedAt: Date.now() });
+      }
+      chatMessages.push({ id: ++chatMsgSeq, sessionId, role: "user", content: text, images: images.length ? images : undefined, createdAt: Date.now() });
+      const reply = images.length > 0
+        ? `我看到了 ${images.length} 张图片。这是一张界面截图：顶部为导航栏，中部是卡片列表，底部有主操作按钮。建议按以下顺序处理：1) 提取配色与间距规格；2) 对照现有组件库实现；3) 补充响应式断点。需要派发工程任务的话，把图片作为附件提交即可。`
+        : `收到（${text.slice(0, 30)}${text.length > 30 ? "…" : ""}）。这是 mock 引擎的演示回复：真实环境下这里会由模型池路由到所选逻辑模型流式生成，并自动携带本会话的历史上下文与全局记忆。`;
+      setTimeout(() => {
+        let i = 0;
+        const timer = setInterval(() => {
+          i += 6;
+          sendTo(socket, { type: "chat.delta", chatId, sessionId, delta: reply.slice(i - 6, i) });
+          if (i >= reply.length) {
+            clearInterval(timer);
+            chatMessages.push({ id: ++chatMsgSeq, sessionId, role: "assistant", content: reply, createdAt: Date.now() });
+            const s = chatSessions.find((x) => x.id === sessionId);
+            if (s) s.updatedAt = Date.now();
+            sendTo(socket, { type: "chat.done", chatId, sessionId, logicalModelId: "claude-sonnet", endpointId: "mock", fellBack: false });
+          }
+        }, 60);
+      }, 300);
+      return { chatId, sessionId, status: "accepted" };
+    }
+    case "chat.cancel":
+      return { cancelled: true };
+    default:
+      return {};
+  }
+}
+
+class FakeDaemonSocket {
+  static CONNECTING = 0;
+  static OPEN = 1;
+  static CLOSING = 2;
+  static CLOSED = 3;
+  CONNECTING = 0;
+  OPEN = 1;
+  CLOSING = 2;
+  CLOSED = 3;
+  readyState = 0;
+  onopen: Listener = null;
+  onmessage: Listener = null;
+  onclose: Listener = null;
+  onerror: Listener = null;
+
+  constructor(_url: string) {
+    setTimeout(() => {
+      this.readyState = 1;
+      sockets.add(this);
+      this.onopen?.({});
+    }, 40);
+  }
+
+  send(raw: string) {
+    const msg = JSON.parse(raw) as { id: number; method: string; params?: Record<string, unknown> };
+    setTimeout(() => {
+      try {
+        const result = handleRpc(msg.method, msg.params ?? {}, this);
+        this.onmessage?.({ data: JSON.stringify({ jsonrpc: "2.0", id: msg.id, result }) });
+      } catch (err) {
+        this.onmessage?.({
+          data: JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg.id,
+            error: { code: -32603, message: err instanceof Error ? err.message : String(err) }
+          })
+        });
+      }
+    }, 25);
+  }
+
+  close() {
+    this.readyState = 3;
+    sockets.delete(this);
+    this.onclose?.({});
+  }
+}
+
+export function installMockDaemon() {
+  const Patched = function (url: string | URL, protocols?: string | string[]) {
+    const u = String(url);
+    if (u.startsWith(DAEMON_URL)) return new FakeDaemonSocket(u);
+    return new RealWebSocket(u, protocols);
+  } as unknown as typeof WebSocket;
+  Object.assign(Patched, { CONNECTING: 0, OPEN: 1, CLOSING: 2, CLOSED: 3 });
+  window.WebSocket = Patched;
+
+  // 预置会话，跳过登录页直达工作台
+  localStorage.setItem("myagent.auth.token", "mock-token");
+  localStorage.setItem("myagent.auth.expiresAt", String(Date.now() + 86_400_000));
+  localStorage.setItem("myagent.auth.deviceName", "Mac 桌面端（预览）");
+  if (!localStorage.getItem("myagent.desktop.workspace")) {
+    localStorage.setItem("myagent.desktop.workspace", "/Users/dev/projects/fitness-tracker");
+  }
+}

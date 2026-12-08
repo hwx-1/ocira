@@ -1,0 +1,21 @@
+# MyAgent Cloud Relay — Caddy 反代样例（自动 HTTPS + WebSocket 透传）
+# 用法：替换域名后放到服务器 /etc/caddy/Caddyfile，caddy reload。
+# Caddy 默认透传 WebSocket Upgrade，无需额外配置。
+
+relay.example.com {
+	# cloud-relay：REST(/v1/*) 与 WSS(/v1/relay/*) 同端口
+	reverse_proxy 127.0.0.1:9600
+}
+
+# Web 工作台（Next.js，另行部署；OAuth 回跳与 CORS 依赖它）
+app.example.com {
+	reverse_proxy 127.0.0.1:3000
+}
+
+# 对应环境变量：
+#   CLOUD_RELAY_PUBLIC_URL=https://relay.example.com
+#   WEB_APP_URL=https://app.example.com
+#   Web 构建注入 NEXT_PUBLIC_CLOUD_API_URL=https://relay.example.com
+# OAuth 回调地址（在 GitHub / Google 后台填写）：
+#   https://relay.example.com/v1/auth/oauth/github/callback
+#   https://relay.example.com/v1/auth/oauth/google/callback

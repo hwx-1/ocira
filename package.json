@@ -1,0 +1,24 @@
+{
+  "name": "my-agent-platform",
+  "private": true,
+  "packageManager": "pnpm@9.15.0",
+  "scripts": {
+    "dev": "turbo run dev",
+    "build": "turbo run build",
+    "typecheck": "turbo run typecheck",
+    "daemon:dev": "pnpm --filter @myagent/daemon dev",
+    "relay:dev": "pnpm --filter @myagent/cloud-relay dev",
+    "relay:smoke": "pnpm --filter @myagent/cloud-relay smoke",
+    "cli": "pnpm --filter @myagent/cli start",
+    "desktop:dev": "pnpm --filter @myagent/desktop tauri:dev",
+    "desktop:build": "pnpm --filter @myagent/desktop tauri:build",
+    "ios:build": "cd apps/mobile-ios && xcodebuild -project MyAgent.xcodeproj -scheme MyAgent -configuration Debug -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' -derivedDataPath build/DerivedData build && bash ../../scripts/ios-resign.sh",
+    "ios:resign": "bash scripts/ios-resign.sh",
+    "ios:install": "xcrun simctl install booted apps/mobile-ios/build/DerivedData/Build/Products/Debug-iphonesimulator/MyAgent.app && xcrun simctl launch booted com.myagent.ios",
+    "ios:uitest": "cd apps/mobile-ios && xcodebuild build-for-testing -project MyAgent.xcodeproj -scheme MyAgent -configuration Debug -sdk iphonesimulator -destination 'platform=iOS Simulator,name=iPhone 17 Pro' -derivedDataPath build/DerivedData && bash ../../scripts/ios-resign.sh && rm -rf /tmp/myagent-uitest.xcresult && xcodebuild test-without-building -project MyAgent.xcodeproj -scheme MyAgent -destination 'platform=iOS Simulator,name=iPhone 17 Pro' -derivedDataPath build/DerivedData -resultBundlePath /tmp/myagent-uitest.xcresult"
+  },
+  "devDependencies": {
+    "turbo": "^2.4.0",
+    "typescript": "^5.7.3"
+  }
+}

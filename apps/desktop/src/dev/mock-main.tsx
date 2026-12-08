@@ -1,0 +1,13 @@
+import React from "react";
+import ReactDOM from "react-dom/client";
+import { installMockDaemon } from "./mock-daemon";
+import { App } from "../App";
+import "../styles/codex.css";
+
+installMockDaemon();
+
+ReactDOM.createRoot(document.getElementById("root")!).render(
+  <React.StrictMode>
+    <App />
+  </React.StrictMode>
+);

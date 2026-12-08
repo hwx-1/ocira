@@ -1,0 +1,71 @@
+import { createHash, randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
+import { SignJWT, jwtVerify } from "jose";
+import { relayConfig } from "../config.js";
+
+/** 密码 / Token 原语：与 daemon 本地鉴权同规格（scrypt 加盐 + SHA-256 摘要） */
+
+const SCRYPT_KEYLEN = 64;
+
+export function hashPassword(password: string, saltHex: string): string {
+  return scryptSync(password, Buffer.from(saltHex, "hex"), SCRYPT_KEYLEN).toString("hex");
+}
+
+export function newSalt(): string {
+  return randomBytes(16).toString("hex");
+}
+
+export function verifyPassword(password: string, saltHex: string, expectedHex: string): boolean {
+  const candidate = Buffer.from(hashPassword(password, saltHex), "hex");
+  const expected = Buffer.from(expectedHex, "hex");
+  return candidate.length === expected.length && timingSafeEqual(candidate, expected);
+}
+
+export function sha256(value: string): string {
+  return createHash("sha256").update(value).digest("hex");
+}
+
+export function randomToken(bytes = 32): string {
+  return randomBytes(bytes).toString("hex");
+}
+
+export function randomId(prefix: string): string {
+  return `${prefix}_${randomBytes(12).toString("hex")}`;
+}
+
+export function randomNumericCode(digits = 6): string {
+  let out = "";
+  const buf = randomBytes(digits);
+  for (let i = 0; i < digits; i++) out += String(buf[i] % 10);
+  return out;
+}
+
+// ---------- accessToken（JWT, HS256） ----------
+
+const jwtKey = new TextEncoder().encode(relayConfig.jwtSecret);
+
+export interface AccessTokenClaims {
+  sub: string;
+  email: string;
+}
+
+export async function signAccessToken(userId: string, email: string): Promise<{ token: string; expiresAt: number }> {
+  const expiresAt = Date.now() + relayConfig.accessTokenTtlMs;
+  const token = await new SignJWT({ email })
+    .setProtectedHeader({ alg: "HS256" })
+    .setSubject(userId)
+    .setIssuer("myagent-cloud-relay")
+    .setIssuedAt()
+    .setExpirationTime(Math.floor(expiresAt / 1000))
+    .sign(jwtKey);
+  return { token, expiresAt };
+}
+
+export async function verifyAccessToken(token: string): Promise<AccessTokenClaims | null> {
+  try {
+    const { payload } = await jwtVerify(token, jwtKey, { issuer: "myagent-cloud-relay" });
+    if (!payload.sub || typeof payload.email !== "string") return null;
+    return { sub: payload.sub, email: payload.email };
+  } catch {
+    return null;
+  }
+}

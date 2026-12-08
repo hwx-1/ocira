@@ -1,0 +1,508 @@
+import {
+  CLOUD_ERRORS,
+  CloudCreateDeviceInputSchema,
+  CloudLoginInputSchema,
+  CloudOAuthProviderSchema,
+  CloudPushSettingsSchema,
+  CloudRegisterInputSchema,
+  CloudResendCodeInputSchema,
+  CloudVerifyEmailInputSchema,
+  type CloudCreateDeviceResult,
+  type CloudDevice,
+  type CloudOAuthProvider,
+  type CloudPushSettings,
+  type CloudSession,
+  type CloudUserProfile
+} from "@myagent/protocol-sdk";
+import { relayConfig } from "../config.js";
+import type { RelayDb } from "../db/index.js";
+import { sendVerificationEmail } from "../email/mailer.js";
+import {
+  hashPassword,
+  newSalt,
+  randomId,
+  randomNumericCode,
+  randomToken,
+  sha256,
+  signAccessToken,
+  verifyPassword
+} from "./tokens.js";
+
+/** 携带云端错误码 + HTTP 状态的业务异常，由 HTTP 层统一序列化 */
+export class CloudApiError extends Error {
+  constructor(public code: number, public httpStatus: number, message: string) {
+    super(message);
+    this.name = "CloudApiError";
+  }
+}
+
+interface UserRow {
+  id: string;
+  email: string;
+  password_hash: string | null;
+  password_salt: string | null;
+  email_verified: boolean;
+  display_name: string;
+  status: string;
+  created_at: number;
+  last_login_at: number | null;
+}
+
+interface SessionRow {
+  token_hash: string;
+  user_id: string;
+  device_name: string;
+  expires_at: number;
+  revoked: boolean;
+  replaced_by: string | null;
+}
+
+interface DeviceRow {
+  id: string;
+  user_id: string;
+  device_name: string;
+  platform: CloudDevice["platform"];
+  device_token_hash: string;
+  created_at: number;
+  last_online_at: number | null;
+}
+
+function toProfile(row: UserRow): CloudUserProfile {
+  return {
+    id: row.id,
+    email: row.email,
+    emailVerified: row.email_verified,
+    displayName: row.display_name,
+    createdAt: Number(row.created_at)
+  };
+}
+
+/**
+ * 云端账号业务层：注册（邮箱验证码激活）/ 密码登录 / OAuth / 双 Token 会话 / 设备注册。
+ * 数据全部落 Postgres（生产 Supabase，开发 PGlite），密码与长期凭证只存哈希。
+ */
+export class AccountService {
+  /** 在线设备查询由中继 Hub 注入（避免账号层反向依赖传输层） */
+  public onlineDeviceIds: () => Set<string> = () => new Set();
+
+  constructor(private db: RelayDb) {}
+
+  // ---------- 注册与邮箱验证 ----------
+
+  public async register(raw: unknown): Promise<{ email: string; verificationRequired: boolean }> {
+    const input = CloudRegisterInputSchema.parse(raw);
+    const existing = await this.findUserByEmail(input.email);
+    if (existing && existing.email_verified) {
+      throw new CloudApiError(CLOUD_ERRORS.EMAIL_TAKEN, 409, "该邮箱已注册，请直接登录");
+    }
+    const salt = newSalt();
+    const hash = hashPassword(input.password, salt);
+    if (existing) {
+      // 未激活的旧注册：允许覆盖密码并重发验证码
+      await this.db.query("UPDATE users SET password_hash = $1, password_salt = $2, display_name = $3 WHERE id = $4", [
+        hash,
+        salt,
+        input.displayName ?? existing.display_name,
+        existing.id
+      ]);
+    } else {
+      await this.db.query(
+        "INSERT INTO users (id, email, password_hash, password_salt, email_verified, display_name, created_at) VALUES ($1, $2, $3, $4, FALSE, $5, $6)",
+        [randomId("usr"), input.email, hash, salt, input.displayName ?? input.email.split("@")[0], Date.now()]
+      );
+    }
+    await this.issueEmailCode(input.email, "register");
+    return { email: input.email, verificationRequired: true };
+  }
+
+  public async verifyEmail(raw: unknown): Promise<CloudSession> {
+    const input = CloudVerifyEmailInputSchema.parse(raw);
+    const rows = await this.db.query<{ code_hash: string; expires_at: number; attempts: number }>(
+      "SELECT code_hash, expires_at, attempts FROM email_codes WHERE email = $1 AND purpose = $2",
+      [input.email, "register"]
+    );
+    const record = rows[0];
+    if (!record || Number(record.expires_at) <= Date.now()) {
+      throw new CloudApiError(CLOUD_ERRORS.INVALID_CODE, 400, "验证码不存在或已过期，请重新获取");
+    }
+    if (record.attempts >= relayConfig.emailCodeMaxAttempts) {
+      throw new CloudApiError(CLOUD_ERRORS.RATE_LIMITED, 429, "试错次数过多，请重新获取验证码");
+    }
+    if (sha256(input.code) !== record.code_hash) {
+      await this.db.query("UPDATE email_codes SET attempts = attempts + 1 WHERE email = $1 AND purpose = $2", [
+        input.email,
+        "register"
+      ]);
+      throw new CloudApiError(CLOUD_ERRORS.INVALID_CODE, 400, "验证码错误");
+    }
+    await this.db.query("UPDATE users SET email_verified = TRUE WHERE email = $1", [input.email]);
+    await this.db.query("DELETE FROM email_codes WHERE email = $1 AND purpose = $2", [input.email, "register"]);
+    const user = await this.mustFindUserByEmail(input.email);
+    // 验证通过即登录，免二次输入密码
+    return this.issueSession(user, "Web 工作台");
+  }
+
+  public async resendCode(raw: unknown): Promise<{ sent: boolean }> {
+    const input = CloudResendCodeInputSchema.parse(raw);
+    const user = await this.findUserByEmail(input.email);
+    if (!user) {
+      // 不暴露邮箱是否存在
+      return { sent: true };
+    }
+    if (user.email_verified) return { sent: true };
+    const rows = await this.db.query<{ created_at: number }>(
+      "SELECT created_at FROM email_codes WHERE email = $1 AND purpose = $2",
+      [input.email, "register"]
+    );
+    if (rows[0] && Date.now() - Number(rows[0].created_at) < 60_000) {
+      throw new CloudApiError(CLOUD_ERRORS.RATE_LIMITED, 429, "发送过于频繁，请 1 分钟后再试");
+    }
+    await this.issueEmailCode(input.email, "register");
+    return { sent: true };
+  }
+
+  private async issueEmailCode(email: string, purpose: string) {
+    const code = randomNumericCode(6);
+    const now = Date.now();
+    await this.db.query(
+      `INSERT INTO email_codes (email, purpose, code_hash, expires_at, attempts, created_at)
+       VALUES ($1, $2, $3, $4, 0, $5)
+       ON CONFLICT (email, purpose) DO UPDATE SET code_hash = EXCLUDED.code_hash, expires_at = EXCLUDED.expires_at, attempts = 0, created_at = EXCLUDED.created_at`,
+      [email, purpose, sha256(code), now + relayConfig.emailCodeTtlMs, now]
+    );
+    await sendVerificationEmail(email, code);
+  }
+
+  // ---------- 密码登录 / 会话 ----------
+
+  public async login(raw: unknown): Promise<CloudSession> {
+    const input = CloudLoginInputSchema.parse(raw);
+    const user = await this.findUserByEmail(input.email);
+    if (!user || !user.password_hash || !user.password_salt) {
+      throw new CloudApiError(CLOUD_ERRORS.INVALID_CREDENTIALS, 401, "邮箱或密码错误");
+    }
+    if (!verifyPassword(input.password, user.password_salt, user.password_hash)) {
+      throw new CloudApiError(CLOUD_ERRORS.INVALID_CREDENTIALS, 401, "邮箱或密码错误");
+    }
+    if (!user.email_verified) {
+      throw new CloudApiError(CLOUD_ERRORS.EMAIL_NOT_VERIFIED, 403, "邮箱尚未验证，请先完成验证码激活");
+    }
+    if (user.status !== "active") {
+      throw new CloudApiError(CLOUD_ERRORS.UNAUTHORIZED, 403, "账号已被禁用");
+    }
+    await this.db.query("UPDATE users SET last_login_at = $1 WHERE id = $2", [Date.now(), user.id]);
+    return this.issueSession(user, input.deviceName ?? "未命名设备");
+  }
+
+  /** 旋转式刷新：旧 refreshToken 即刻作废；检测到已作废 token 被重放时吊销该用户全部会话 */
+  public async refresh(rawRefreshToken: string): Promise<CloudSession> {
+    const tokenHash = sha256(rawRefreshToken);
+    const rows = await this.db.query<SessionRow>("SELECT * FROM auth_sessions WHERE token_hash = $1", [tokenHash]);
+    const session = rows[0];
+    if (!session) {
+      throw new CloudApiError(CLOUD_ERRORS.INVALID_REFRESH_TOKEN, 401, "会话不存在，请重新登录");
+    }
+    if (session.revoked) {
+      // 旋转后的旧 token 再次出现 = 凭证泄露重放，全端下线保护
+      await this.db.query("UPDATE auth_sessions SET revoked = TRUE WHERE user_id = $1", [session.user_id]);
+      throw new CloudApiError(CLOUD_ERRORS.INVALID_REFRESH_TOKEN, 401, "检测到会话重放，已吊销全部会话，请重新登录");
+    }
+    if (Number(session.expires_at) <= Date.now()) {
+      throw new CloudApiError(CLOUD_ERRORS.INVALID_REFRESH_TOKEN, 401, "会话已过期，请重新登录");
+    }
+    const user = await this.mustFindUserById(session.user_id);
+    const next = await this.issueSession(user, session.device_name);
+    await this.db.query("UPDATE auth_sessions SET revoked = TRUE, replaced_by = $1 WHERE token_hash = $2", [
+      sha256(next.refreshToken),
+      tokenHash
+    ]);
+    return next;
+  }
+
+  public async logout(rawRefreshToken: string): Promise<{ revoked: boolean }> {
+    const result = await this.db.query(
+      "UPDATE auth_sessions SET revoked = TRUE WHERE token_hash = $1 AND revoked = FALSE RETURNING token_hash",
+      [sha256(rawRefreshToken)]
+    );
+    return { revoked: result.length > 0 };
+  }
+
+  public async me(userId: string): Promise<CloudUserProfile> {
+    return toProfile(await this.mustFindUserById(userId));
+  }
+
+  private async issueSession(user: UserRow, deviceName: string): Promise<CloudSession> {
+    const refreshToken = randomToken(32);
+    const now = Date.now();
+    const refreshExpiresAt = now + relayConfig.refreshTokenTtlMs;
+    await this.db.query(
+      "INSERT INTO auth_sessions (token_hash, user_id, device_name, expires_at, created_at, last_seen_at) VALUES ($1, $2, $3, $4, $5, $5)",
+      [sha256(refreshToken), user.id, deviceName, refreshExpiresAt, now]
+    );
+    const access = await signAccessToken(user.id, user.email);
+    return {
+      accessToken: access.token,
+      refreshToken,
+      accessExpiresAt: access.expiresAt,
+      refreshExpiresAt,
+      user: toProfile(user)
+    };
+  }
+
+  // ---------- OAuth（GitHub / Google 授权码流程） ----------
+
+  public oauthConfigured(provider: CloudOAuthProvider): boolean {
+    const conf = relayConfig.oauth[provider];
+    return Boolean(conf.clientId && conf.clientSecret);
+  }
+
+  public async oauthStart(rawProvider: string, publicUrl: string): Promise<{ authorizeUrl: string }> {
+    const provider = CloudOAuthProviderSchema.parse(rawProvider);
+    if (!this.oauthConfigured(provider)) {
+      throw new CloudApiError(CLOUD_ERRORS.OAUTH_NOT_CONFIGURED, 503, `服务端尚未配置 ${provider} OAuth 应用`);
+    }
+    const state = randomToken(24);
+    await this.db.query(
+      "INSERT INTO oauth_flows (state, provider, expires_at, created_at) VALUES ($1, $2, $3, $4)",
+      [state, provider, Date.now() + 10 * 60_000, Date.now()]
+    );
+    const redirectUri = `${publicUrl}/v1/auth/oauth/${provider}/callback`;
+    const conf = relayConfig.oauth[provider];
+    const url =
+      provider === "github"
+        ? `https://github.com/login/oauth/authorize?client_id=${conf.clientId}&redirect_uri=${encodeURIComponent(redirectUri)}&state=${state}&scope=${encodeURIComponent("read:user user:email")}`
+        : `https://accounts.google.com/o/oauth2/v2/auth?client_id=${conf.clientId}&redirect_uri=${encodeURIComponent(redirectUri)}&response_type=code&state=${state}&scope=${encodeURIComponent("openid email profile")}`;
+    return { authorizeUrl: url };
+  }
+
+  /** 提供商回调：换 token → 拉取邮箱 → 建号/绑定 → 生成一次性兑换码 otc */
+  public async oauthCallback(rawProvider: string, code: string, state: string, publicUrl: string): Promise<{ otc: string }> {
+    const provider = CloudOAuthProviderSchema.parse(rawProvider);
+    const flows = await this.db.query<{ state: string; expires_at: number; consumed: boolean }>(
+      "SELECT state, expires_at, consumed FROM oauth_flows WHERE state = $1 AND provider = $2",
+      [state, provider]
+    );
+    const flow = flows[0];
+    if (!flow || flow.consumed || Number(flow.expires_at) <= Date.now()) {
+      throw new CloudApiError(CLOUD_ERRORS.UNAUTHORIZED, 400, "OAuth 状态无效或已过期，请重新发起登录");
+    }
+    const redirectUri = `${publicUrl}/v1/auth/oauth/${provider}/callback`;
+    const identity =
+      provider === "github" ? await this.fetchGithubIdentity(code, redirectUri) : await this.fetchGoogleIdentity(code, redirectUri);
+
+    const user = await this.findOrCreateOAuthUser(provider, identity);
+    const otc = randomToken(24);
+    await this.db.query(
+      "UPDATE oauth_flows SET otc_hash = $1, user_id = $2, expires_at = $3 WHERE state = $4",
+      [sha256(otc), user.id, Date.now() + 5 * 60_000, state]
+    );
+    return { otc };
+  }
+
+  /** Web 端凭 otc 一次性兑换双 Token 会话（otc 走 URL，短时效 + 单次消费防截获复用） */
+  public async oauthExchange(rawOtc: string, deviceName?: string): Promise<CloudSession> {
+    const rows = await this.db.query<{ state: string; user_id: string | null; expires_at: number; consumed: boolean }>(
+      "SELECT state, user_id, expires_at, consumed FROM oauth_flows WHERE otc_hash = $1",
+      [sha256(rawOtc)]
+    );
+    const flow = rows[0];
+    if (!flow || flow.consumed || !flow.user_id || Number(flow.expires_at) <= Date.now()) {
+      throw new CloudApiError(CLOUD_ERRORS.UNAUTHORIZED, 400, "兑换码无效或已使用，请重新登录");
+    }
+    await this.db.query("UPDATE oauth_flows SET consumed = TRUE WHERE state = $1", [flow.state]);
+    const user = await this.mustFindUserById(flow.user_id);
+    await this.db.query("UPDATE users SET last_login_at = $1 WHERE id = $2", [Date.now(), user.id]);
+    return this.issueSession(user, deviceName ?? "OAuth 登录");
+  }
+
+  private async fetchGithubIdentity(code: string, redirectUri: string): Promise<{ providerUserId: string; email: string; name: string }> {
+    const conf = relayConfig.oauth.github;
+    const tokenRes = await fetch("https://github.com/login/oauth/access_token", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify({ client_id: conf.clientId, client_secret: conf.clientSecret, code, redirect_uri: redirectUri })
+    });
+    const tokenJson = (await tokenRes.json()) as { access_token?: string; error_description?: string };
+    if (!tokenJson.access_token) {
+      throw new CloudApiError(CLOUD_ERRORS.UNAUTHORIZED, 400, `GitHub 授权失败: ${tokenJson.error_description ?? "无 access_token"}`);
+    }
+    const headers = { Authorization: `Bearer ${tokenJson.access_token}`, "User-Agent": "myagent-cloud-relay" };
+    const userRes = await fetch("https://api.github.com/user", { headers });
+    const ghUser = (await userRes.json()) as { id: number; login: string; name?: string; email?: string };
+    let email = ghUser.email ?? "";
+    if (!email) {
+      const emailsRes = await fetch("https://api.github.com/user/emails", { headers });
+      const emails = (await emailsRes.json()) as { email: string; primary: boolean; verified: boolean }[];
+      email = emails.find((e) => e.primary && e.verified)?.email ?? emails.find((e) => e.verified)?.email ?? "";
+    }
+    if (!email) {
+      throw new CloudApiError(CLOUD_ERRORS.UNAUTHORIZED, 400, "GitHub 账号未提供已验证邮箱，无法注册");
+    }
+    return { providerUserId: String(ghUser.id), email: email.toLowerCase(), name: ghUser.name || ghUser.login };
+  }
+
+  private async fetchGoogleIdentity(code: string, redirectUri: string): Promise<{ providerUserId: string; email: string; name: string }> {
+    const conf = relayConfig.oauth.google;
+    const body = new URLSearchParams({
+      code,
+      client_id: conf.clientId,
+      client_secret: conf.clientSecret,
+      redirect_uri: redirectUri,
+      grant_type: "authorization_code"
+    });
+    const tokenRes = await fetch("https://oauth2.googleapis.com/token", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body
+    });
+    const tokenJson = (await tokenRes.json()) as { access_token?: string; error_description?: string };
+    if (!tokenJson.access_token) {
+      throw new CloudApiError(CLOUD_ERRORS.UNAUTHORIZED, 400, `Google 授权失败: ${tokenJson.error_description ?? "无 access_token"}`);
+    }
+    const infoRes = await fetch("https://openidconnect.googleapis.com/v1/userinfo", {
+      headers: { Authorization: `Bearer ${tokenJson.access_token}` }
+    });
+    const info = (await infoRes.json()) as { sub: string; email?: string; email_verified?: boolean; name?: string };
+    if (!info.email || !info.email_verified) {
+      throw new CloudApiError(CLOUD_ERRORS.UNAUTHORIZED, 400, "Google 账号未提供已验证邮箱，无法注册");
+    }
+    return { providerUserId: info.sub, email: info.email.toLowerCase(), name: info.name || info.email.split("@")[0] };
+  }
+
+  private async findOrCreateOAuthUser(
+    provider: CloudOAuthProvider,
+    identity: { providerUserId: string; email: string; name: string }
+  ): Promise<UserRow> {
+    const bound = await this.db.query<{ user_id: string }>(
+      "SELECT user_id FROM oauth_accounts WHERE provider = $1 AND provider_user_id = $2",
+      [provider, identity.providerUserId]
+    );
+    if (bound[0]) return this.mustFindUserById(bound[0].user_id);
+
+    // 同邮箱已有账号：直接绑定（邮箱已由提供商验证）；否则创建免密新账号
+    let user = await this.findUserByEmail(identity.email);
+    if (!user) {
+      const id = randomId("usr");
+      await this.db.query(
+        "INSERT INTO users (id, email, email_verified, display_name, created_at) VALUES ($1, $2, TRUE, $3, $4)",
+        [id, identity.email, identity.name, Date.now()]
+      );
+      user = await this.mustFindUserById(id);
+    } else if (!user.email_verified) {
+      await this.db.query("UPDATE users SET email_verified = TRUE WHERE id = $1", [user.id]);
+      user = await this.mustFindUserById(user.id);
+    }
+    await this.db.query(
+      "INSERT INTO oauth_accounts (provider, provider_user_id, user_id, email, created_at) VALUES ($1, $2, $3, $4, $5) ON CONFLICT (provider, provider_user_id) DO NOTHING",
+      [provider, identity.providerUserId, user.id, identity.email, Date.now()]
+    );
+    return user;
+  }
+
+  // ---------- 设备注册（桌面 Daemon 接入凭证） ----------
+
+  public async listDevices(userId: string): Promise<CloudDevice[]> {
+    const rows = await this.db.query<DeviceRow>(
+      "SELECT * FROM devices WHERE user_id = $1 ORDER BY created_at DESC",
+      [userId]
+    );
+    const online = this.onlineDeviceIds();
+    return rows.map((row) => this.toDevice(row, online));
+  }
+
+  public async createDevice(userId: string, raw: unknown): Promise<CloudCreateDeviceResult> {
+    const input = CloudCreateDeviceInputSchema.parse(raw);
+    const deviceToken = `dev_${randomToken(32)}`;
+    const id = randomId("dev");
+    const now = Date.now();
+    await this.db.query(
+      "INSERT INTO devices (id, user_id, device_name, platform, device_token_hash, created_at) VALUES ($1, $2, $3, $4, $5, $6)",
+      [id, userId, input.deviceName, input.platform, sha256(deviceToken), now]
+    );
+    return {
+      device: {
+        id,
+        deviceName: input.deviceName,
+        platform: input.platform,
+        createdAt: now,
+        lastOnlineAt: null,
+        online: false
+      },
+      deviceToken
+    };
+  }
+
+  public async deleteDevice(userId: string, deviceId: string): Promise<{ deleted: boolean }> {
+    const rows = await this.db.query(
+      "DELETE FROM devices WHERE id = $1 AND user_id = $2 RETURNING id",
+      [deviceId, userId]
+    );
+    return { deleted: rows.length > 0 };
+  }
+
+  /** 中继鉴权：deviceToken → 设备归属（只查哈希，明文不落盘） */
+  public async findDeviceByToken(deviceToken: string): Promise<DeviceRow | null> {
+    const rows = await this.db.query<DeviceRow>("SELECT * FROM devices WHERE device_token_hash = $1", [sha256(deviceToken)]);
+    return rows[0] ?? null;
+  }
+
+  public async touchDeviceOnline(deviceId: string) {
+    await this.db.query("UPDATE devices SET last_online_at = $1 WHERE id = $2", [Date.now(), deviceId]);
+  }
+
+  private toDevice(row: DeviceRow, online: Set<string>): CloudDevice {
+    return {
+      id: row.id,
+      deviceName: row.device_name,
+      platform: row.platform,
+      createdAt: Number(row.created_at),
+      lastOnlineAt: row.last_online_at === null ? null : Number(row.last_online_at),
+      online: online.has(row.id)
+    };
+  }
+
+  // ---------- 推送设置 ----------
+
+  public async getPushSettings(userId: string): Promise<CloudPushSettings> {
+    const rows = await this.db.query<{ bark_key: string | null; telegram_chat_id: string | null; feishu_webhook: string | null }>(
+      "SELECT bark_key, telegram_chat_id, feishu_webhook FROM push_settings WHERE user_id = $1",
+      [userId]
+    );
+    const row = rows[0];
+    return {
+      barkKey: row?.bark_key ?? undefined,
+      telegramChatId: row?.telegram_chat_id ?? undefined,
+      feishuWebhook: row?.feishu_webhook ?? undefined
+    };
+  }
+
+  public async savePushSettings(userId: string, raw: unknown): Promise<CloudPushSettings> {
+    const input = CloudPushSettingsSchema.parse(raw);
+    await this.db.query(
+      `INSERT INTO push_settings (user_id, bark_key, telegram_chat_id, feishu_webhook, updated_at)
+       VALUES ($1, $2, $3, $4, $5)
+       ON CONFLICT (user_id) DO UPDATE SET bark_key = EXCLUDED.bark_key, telegram_chat_id = EXCLUDED.telegram_chat_id, feishu_webhook = EXCLUDED.feishu_webhook, updated_at = EXCLUDED.updated_at`,
+      [userId, input.barkKey ?? null, input.telegramChatId ?? null, input.feishuWebhook ?? null, Date.now()]
+    );
+    return input;
+  }
+
+  // ---------- 内部查询 ----------
+
+  private async findUserByEmail(email: string): Promise<UserRow | null> {
+    const rows = await this.db.query<UserRow>("SELECT * FROM users WHERE email = $1", [email]);
+    return rows[0] ?? null;
+  }
+
+  private async mustFindUserByEmail(email: string): Promise<UserRow> {
+    const user = await this.findUserByEmail(email);
+    if (!user) throw new CloudApiError(CLOUD_ERRORS.UNAUTHORIZED, 404, "用户不存在");
+    return user;
+  }
+
+  private async mustFindUserById(id: string): Promise<UserRow> {
+    const rows = await this.db.query<UserRow>("SELECT * FROM users WHERE id = $1", [id]);
+    if (!rows[0]) throw new CloudApiError(CLOUD_ERRORS.UNAUTHORIZED, 404, "用户不存在");
+    return rows[0];
+  }
+}

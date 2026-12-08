@@ -1,0 +1,78 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { randomBytes } from "node:crypto";
+
+/**
+ * 云端中继配置。
+ * - 生产：DATABASE_URL 指向 Supabase Postgres（连接串见 Supabase Dashboard → Connect）；
+ * - 开发：不配 DATABASE_URL 时自动使用内嵌 PGlite（真 Postgres 语义，数据落本地目录）。
+ */
+
+const homeDir = process.env.CLOUD_RELAY_HOME || path.join(os.homedir(), ".myagent-cloud-relay");
+fs.mkdirSync(homeDir, { recursive: true });
+
+/** JWT 签名密钥：生产必须显式注入；开发缺省时生成一次并落盘复用（重启不掉线） */
+function resolveJwtSecret(): string {
+  if (process.env.AUTH_JWT_SECRET) return process.env.AUTH_JWT_SECRET;
+  const secretFile = path.join(homeDir, "jwt-secret");
+  if (fs.existsSync(secretFile)) return fs.readFileSync(secretFile, "utf8").trim();
+  const secret = randomBytes(48).toString("hex");
+  fs.writeFileSync(secretFile, secret, { mode: 0o600 });
+  console.log("[CloudRelay] 未配置 AUTH_JWT_SECRET，已生成开发用密钥并落盘（生产环境必须显式注入）");
+  return secret;
+}
+
+export const relayConfig = {
+  host: process.env.CLOUD_RELAY_HOST || "0.0.0.0",
+  port: Number(process.env.CLOUD_RELAY_PORT || 9600),
+  homeDir,
+
+  /** Supabase / 任意 Postgres 连接串；空则启用本地 PGlite */
+  databaseUrl: process.env.DATABASE_URL || "",
+  pgliteDir: path.join(homeDir, "pgdata"),
+
+  /** Web 工作台地址：OAuth 回跳与 CORS 白名单基准 */
+  webAppUrl: (process.env.WEB_APP_URL || "http://localhost:3000").replace(/\/$/, ""),
+
+  /** 本服务对公网可达的地址（OAuth redirect_uri 拼接基准），生产必配 https 域名 */
+  publicUrl: (process.env.CLOUD_RELAY_PUBLIC_URL || `http://localhost:${Number(process.env.CLOUD_RELAY_PORT || 9600)}`).replace(/\/$/, ""),
+
+  jwtSecret: resolveJwtSecret(),
+  /** accessToken 有效期（默认 15 分钟），到期由 refreshToken 静默续期 */
+  accessTokenTtlMs: Number(process.env.ACCESS_TOKEN_TTL_MS || 15 * 60_000),
+  /** refreshToken 有效期（默认 30 天），每次刷新旋转 */
+  refreshTokenTtlMs: Number(process.env.REFRESH_TOKEN_TTL_MS || 30 * 24 * 3600_000),
+  /** 邮箱验证码有效期与试错上限 */
+  emailCodeTtlMs: Number(process.env.EMAIL_CODE_TTL_MS || 10 * 60_000),
+  emailCodeMaxAttempts: Number(process.env.EMAIL_CODE_MAX_ATTEMPTS || 5),
+
+  /** 登录 / 注册限流：单 IP 滑动窗口 */
+  authRateWindowMs: Number(process.env.AUTH_RATE_WINDOW_MS || 60_000),
+  authRateMaxRequests: Number(process.env.AUTH_RATE_MAX_REQUESTS || 20),
+
+  /** 邮件发送：配置 Resend API Key 走真实发信，否则验证码打印到服务端控制台（开发模式） */
+  resendApiKey: process.env.RESEND_API_KEY || "",
+  emailFrom: process.env.EMAIL_FROM || "MyAgent <noreply@myagent.dev>",
+
+  oauth: {
+    github: {
+      clientId: process.env.GITHUB_OAUTH_CLIENT_ID || "",
+      clientSecret: process.env.GITHUB_OAUTH_CLIENT_SECRET || ""
+    },
+    google: {
+      clientId: process.env.GOOGLE_OAUTH_CLIENT_ID || "",
+      clientSecret: process.env.GOOGLE_OAUTH_CLIENT_SECRET || ""
+    }
+  },
+
+  /** 全局推送兜底（用户未在账号面板配置个人渠道时使用） */
+  push: {
+    telegramBotToken: process.env.TELEGRAM_BOT_TOKEN || "",
+    barkServer: process.env.BARK_SERVER || "https://api.day.app",
+    /** 审批推送里附带的直达链接基准（默认跳 Web 审批中心） */
+    approvalLinkBase: process.env.APPROVAL_LINK_BASE || ""
+  }
+};
+
+export type RelayConfig = typeof relayConfig;

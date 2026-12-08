@@ -1,0 +1,211 @@
+import os from "node:os";
+import { spawn } from "node:child_process";
+import { createRequire } from "node:module";
+import { tool } from "ai";
+import { z } from "zod";
+import { daemonConfig } from "../config.js";
+import { isSeatbeltAvailable, wrapWithSeatbelt } from "./seatbelt.js";
+import type { BackgroundJobManager } from "./background-jobs.js";
+
+const nodeRequire = createRequire(import.meta.url);
+
+/** runCommand 实际用到的最小进程接口，node-pty 与 child_process 回退都满足 */
+interface SpawnedProcess {
+  onData(cb: (data: string) => void): void;
+  onExit(cb: (event: { exitCode: number }) => void): void;
+  kill(): void;
+}
+
+// node-pty 是原生模块，在 Bun 单文件编译产物（/$bunfs/）中无法加载 pty.node，
+// 顶层 import 会让整个 daemon 启动即崩溃。改为懒加载：
+// 可用时走真 PTY；不可用时回退 child_process 管道（无 TTY，但命令执行、
+// 输出捕获、Seatbelt 沙箱包装与审批策略均不受影响）。
+let cachedPty: { spawn: typeof import("node-pty").spawn } | null | undefined;
+
+function loadPty(): { spawn: typeof import("node-pty").spawn } | null {
+  if (cachedPty !== undefined) return cachedPty;
+  try {
+    cachedPty = nodeRequire("node-pty");
+  } catch {
+    cachedPty = null;
+    console.warn("[Sandbox] node-pty 不可用（如 Bun 单文件发行构建），终端命令回退到 child_process 管道模式");
+  }
+  return cachedPty ?? null;
+}
+
+function spawnWithPipes(file: string, args: string[], opts: { cwd: string; env: Record<string, string> }): SpawnedProcess {
+  const child = spawn(file, args, { cwd: opts.cwd, env: opts.env });
+  return {
+    onData(cb) {
+      child.stdout?.on("data", (d: Buffer) => cb(d.toString()));
+      child.stderr?.on("data", (d: Buffer) => cb(d.toString()));
+    },
+    onExit(cb) {
+      child.on("error", () => cb({ exitCode: -1 }));
+      child.on("close", (code) => cb({ exitCode: code ?? -1 }));
+    },
+    kill() {
+      child.kill("SIGKILL");
+    }
+  };
+}
+
+type StdoutBroadcaster = (taskId: string, chunk: string) => void;
+
+type CommandApprovalRequester = (params: {
+  taskId: string;
+  riskLevel: "medium" | "high";
+  actionType: "pty.execCommand";
+  summary: string;
+  payload: { command: string };
+}) => Promise<boolean>;
+
+const SAFE_READONLY_PREFIXES = [
+  "ls", "pwd", "cat ", "head ", "tail ", "grep ", "rg ",
+  "git status", "git log", "git diff", "git branch",
+  "node -v", "pnpm -v", "npm -v", "tsc --noEmit"
+];
+
+function isSafeReadOnlyCommand(cmd: string): boolean {
+  const trimmed = cmd.trim();
+  if (/[;&|><`$]/.test(trimmed)) return false;
+  return SAFE_READONLY_PREFIXES.some((prefix) => trimmed === prefix.trim() || trimmed.startsWith(prefix));
+}
+
+/**
+ * 传给子 shell 的环境变量白名单：
+ * daemon 进程环境里持有模型 API Key 等敏感凭据，不能整体透传给任意命令。
+ */
+const ENV_WHITELIST = new Set([
+  "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "LC_CTYPE",
+  "TERM", "TMPDIR", "TZ", "PWD", "OLDPWD", "SHLVL", "_",
+  "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY",
+  "http_proxy", "https_proxy", "no_proxy", "all_proxy",
+  "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME",
+  "npm_config_registry", "PNPM_HOME", "NVM_DIR", "VOLTA_HOME", "BUN_INSTALL"
+]);
+
+function buildChildEnv(): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (typeof value === "string" && ENV_WHITELIST.has(key)) env[key] = value;
+  }
+  env.TERM = "xterm-color";
+  return env;
+}
+
+export { buildChildEnv };
+
+let sandboxFallbackWarned = false;
+
+export class PtySandboxRunner {
+  constructor(
+    private broadcastStdout: StdoutBroadcaster,
+    private requestApproval: CommandApprovalRequester
+  ) {}
+
+  public runCommand(workspaceRoot: string, taskId: string, command: string, timeoutMs = 60_000, abortSignal?: AbortSignal): Promise<{ exitCode: number; output: string }> {
+    return new Promise((resolve) => {
+      if (abortSignal?.aborted) {
+        resolve({ exitCode: -1, output: "[Cancelled] 任务已取消，命令未执行" });
+        return;
+      }
+      const shell = os.platform() === "win32" ? "powershell.exe" : process.env.SHELL || "/bin/zsh";
+      const shellArgs = os.platform() === "win32" ? ["-Command", command] : ["-lc", command];
+
+      // OS 级沙箱：macOS Seatbelt 包装；其他平台回退到策略层（白名单 + 审批）
+      const sandboxed = wrapWithSeatbelt(shell, shellArgs, {
+        workspaceRoot,
+        mode: daemonConfig.sandboxMode,
+        allowNetwork: daemonConfig.sandboxAllowNetwork
+      });
+      if (!sandboxed && daemonConfig.sandboxMode !== "full-access" && !isSeatbeltAvailable() && !sandboxFallbackWarned) {
+        sandboxFallbackWarned = true;
+        console.warn(`[Sandbox] 当前平台（${os.platform()}）暂不支持 OS 级沙箱，已回退到策略层审批防护`);
+      }
+
+      let output = "";
+      const spawnFile = sandboxed ? sandboxed.file : shell;
+      const spawnArgs = sandboxed ? sandboxed.args : shellArgs;
+      const ptyMod = loadPty();
+      const ptyProcess: SpawnedProcess = ptyMod
+        ? ptyMod.spawn(spawnFile, spawnArgs, {
+            name: "xterm-color",
+            cols: 120,
+            rows: 30,
+            cwd: workspaceRoot,
+            env: buildChildEnv()
+          })
+        : spawnWithPipes(spawnFile, spawnArgs, { cwd: workspaceRoot, env: buildChildEnv() });
+
+      let settled = false;
+      const onAbort = () => {
+        ptyProcess.kill();
+        finish({ exitCode: -1, output: output + "\n[Cancelled] 任务已取消，命令被终止" });
+      };
+      const finish = (result: { exitCode: number; output: string }) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        abortSignal?.removeEventListener("abort", onAbort);
+        sandboxed?.cleanup();
+        resolve(result);
+      };
+      abortSignal?.addEventListener("abort", onAbort, { once: true });
+
+      const timer = setTimeout(() => {
+        ptyProcess.kill();
+        finish({ exitCode: -1, output: output + "\n[Timeout] 命令执行超时已强制终止" });
+      }, timeoutMs);
+
+      ptyProcess.onData((data) => {
+        output += data;
+        this.broadcastStdout(taskId, data);
+      });
+
+      ptyProcess.onExit(({ exitCode }) => {
+        finish({ exitCode, output: output.slice(-20000) });
+      });
+    });
+  }
+
+  public createExecTool(workspaceRoot: string, taskId: string, jobManager?: BackgroundJobManager, abortSignal?: AbortSignal) {
+    return tool({
+      description:
+        "在项目目录下执行 Shell 终端命令（用于运行测试、构建、安装依赖或检查环境）。" +
+        "预计超过 1 分钟的长命令（完整构建、训练、大型依赖安装等）请传 background=true，" +
+        "命令会在后台持续运行并返回 jobId，之后用 job.status / job.output 查询进度与输出，用 job.kill 终止。",
+      parameters: z.object({
+        command: z.string().describe("要执行的完整 Shell 命令"),
+        reason: z.string().describe("执行该命令的目的"),
+        background: z.boolean().optional().describe("长命令请设为 true：后台运行，立即返回 jobId，不受前台超时限制"),
+        timeoutSec: z.number().optional().describe("前台命令超时秒数，默认 60，最大 600；background=true 时忽略")
+      }),
+      execute: async ({ command, reason, background, timeoutSec }) => {
+        if (abortSignal?.aborted) {
+          return { exitCode: -1, status: "cancelled", output: "任务已取消，命令未执行" };
+        }
+        if (!isSafeReadOnlyCommand(command)) {
+          const approved = await this.requestApproval({
+            taskId,
+            riskLevel: "high",
+            actionType: "pty.execCommand",
+            summary: `${background ? "后台执行" : "执行"}终端命令: ${command} (${reason})`,
+            payload: { command }
+          });
+          if (!approved) {
+            return { exitCode: -1, status: "rejected", output: "用户拒绝执行此终端命令" };
+          }
+        }
+        if (background) {
+          if (!jobManager) return { error: "当前环境未启用后台 job 系统" };
+          const { jobId, pid } = jobManager.start(workspaceRoot, taskId, command);
+          return { status: "running", jobId, pid, hint: "使用 job.status / job.output 查询进度与输出；注意：后台 job 独立于任务生命周期，任务取消后仍继续运行，可用 job.kill 终止" };
+        }
+        const timeoutMs = Math.min(Math.max((timeoutSec ?? 60) * 1000, 1000), 600_000);
+        const res = await this.runCommand(workspaceRoot, taskId, command, timeoutMs, abortSignal);
+        return res;
+      }
+    });
+  }
+}
