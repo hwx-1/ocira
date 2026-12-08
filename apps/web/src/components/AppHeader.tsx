@@ -83,9 +83,7 @@ export function AppHeader({ activeTab, daemonConnected, approvalCount, onSelect 
           className="flex items-center gap-2.5 text-left"
           aria-label="返回首页"
         >
-          <div className="grid h-7 w-7 place-items-center rounded-lg bg-primary text-primary-foreground">
-            <Terminal className="h-3.5 w-3.5" />
-          </div>
+          <img src="/icon.png" alt="Ocira" className="h-7 w-7 rounded-lg" />
           <div className="leading-tight">
             <div className="text-sm font-semibold tracking-tight">Ocira</div>
             <div className="text-[10px] text-muted-foreground">

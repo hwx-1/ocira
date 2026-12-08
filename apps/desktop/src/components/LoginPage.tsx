@@ -32,11 +32,7 @@ export function LoginPage({ busy, error, onSubmit }: LoginPageProps) {
   return (
     <div className="auth-screen">
       <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 10, marginBottom: 20 }}>
-        <svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="#0d0d0d" strokeWidth="1.7" strokeLinecap="round">
-          <path d="M12 3v18" />
-          <path d="M4.2 7.5l15.6 9" />
-          <path d="M4.2 16.5l15.6-9" />
-        </svg>
+        <img src="/icon.png" alt="Ocira" width={44} height={44} style={{ borderRadius: 10 }} />
         <div style={{ textAlign: "center" }}>
           <div style={{ fontSize: 17, fontWeight: 600, lineHeight: 1.3 }}>Ocira 桌面端</div>
           <div style={{ fontSize: 12, color: "var(--text-tertiary)", marginTop: 2 }}>云端 Agent 执行引擎 · 跨端远程审批</div>

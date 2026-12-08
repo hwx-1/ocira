@@ -10,11 +10,7 @@ interface ConnectingScreenProps {
 export function ConnectingScreen({ offline, onRetry }: ConnectingScreenProps) {
   return (
     <div className="auth-screen" style={{ gap: 14 }}>
-      <svg width="38" height="38" viewBox="0 0 24 24" fill="none" stroke="#0d0d0d" strokeWidth="1.7" strokeLinecap="round">
-        <path d="M12 3v18" />
-        <path d="M4.2 7.5l15.6 9" />
-        <path d="M4.2 16.5l15.6-9" />
-      </svg>
+      <img src="/icon.png" alt="Ocira" width={48} height={48} style={{ borderRadius: 11 }} />
 
       {offline ? (
         <>
