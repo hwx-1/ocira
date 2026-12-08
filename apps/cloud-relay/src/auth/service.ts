@@ -297,12 +297,16 @@ export class AccountService {
     return Boolean(conf.clientId && conf.clientSecret);
   }
 
-  public async oauthStart(rawProvider: string, publicUrl: string): Promise<{ authorizeUrl: string }> {
+  public async oauthStart(rawProvider: string, publicUrl: string, desktopFlowId?: string): Promise<{ authorizeUrl: string }> {
     const provider = CloudOAuthProviderSchema.parse(rawProvider);
     if (!this.oauthConfigured(provider)) {
       throw new CloudApiError(CLOUD_ERRORS.OAUTH_NOT_CONFIGURED, 503, `服务端尚未配置 ${provider} OAuth 应用`);
     }
-    const state = randomToken(24);
+    // 桌面端 Codex 式浏览器授权：flowId 编入 state，回调侧据此暂存会话供桌面轮询
+    if (desktopFlowId !== undefined && !/^[A-Za-z0-9_-]{16,64}$/.test(desktopFlowId)) {
+      throw new CloudApiError(CLOUD_ERRORS.UNAUTHORIZED, 400, "桌面授权 flowId 非法");
+    }
+    const state = desktopFlowId === undefined ? randomToken(24) : `df.${desktopFlowId}`;
     await this.db.query(
       "INSERT INTO oauth_flows (state, provider, expires_at, created_at) VALUES ($1, $2, $3, $4)",
       [state, provider, Date.now() + 10 * 60_000, Date.now()]
@@ -317,7 +321,7 @@ export class AccountService {
   }
 
   /** 提供商回调：换 token → 拉取邮箱 → 建号/绑定 → 生成一次性兑换码 otc */
-  public async oauthCallback(rawProvider: string, code: string, state: string, publicUrl: string): Promise<{ otc: string }> {
+  public async oauthCallback(rawProvider: string, code: string, state: string, publicUrl: string): Promise<{ otc: string; desktopFlowId: string | null }> {
     const provider = CloudOAuthProviderSchema.parse(rawProvider);
     const flows = await this.db.query<{ state: string; expires_at: number; consumed: boolean }>(
       "SELECT state, expires_at, consumed FROM oauth_flows WHERE state = $1 AND provider = $2",
@@ -337,7 +341,44 @@ export class AccountService {
       "UPDATE oauth_flows SET otc_hash = $1, user_id = $2, expires_at = $3 WHERE state = $4",
       [sha256(otc), user.id, Date.now() + 5 * 60_000, state]
     );
-    return { otc };
+    const suffix = state.match(/^df\.([A-Za-z0-9_-]{16,64})$/);
+    return { otc, desktopFlowId: suffix ? suffix[1] : null };
+  }
+
+  /** 桌面授权发起：生成 flowId 与授权 URL（公开入口，限流防滥用） */
+  public async startDesktopFlow(rawProvider: string, publicUrl: string): Promise<{ flowId: string; authUrl: string }> {
+    const flowId = randomToken(24);
+    const { authorizeUrl } = await this.oauthStart(rawProvider, publicUrl, flowId);
+    return { flowId, authUrl: authorizeUrl };
+  }
+
+  /** 回调侧：otc 立即兑换会话并暂存（5 分钟、单次消费），浏览器展示完成页 */
+  public async completeDesktopFlow(flowId: string, otc: string): Promise<void> {
+    const session = await this.oauthExchange(otc, "Ocira 桌面端");
+    await this.db.query(
+      "INSERT INTO desktop_auth_pending (flow_id, session_json, expires_at, consumed, created_at) VALUES ($1, $2, $3, FALSE, $4)",
+      [flowId, JSON.stringify(session), Date.now() + 5 * 60_000, Date.now()]
+    );
+  }
+
+  /** 桌面轮询：pending → success（一次性取走）/ expired */
+  public async pollDesktopFlow(flowId: string): Promise<{ status: "pending" | "success" | "expired"; session?: CloudSession }> {
+    const rows = await this.db.query<{ session_json: string; expires_at: number; consumed: boolean }>(
+      "SELECT session_json, expires_at, consumed FROM desktop_auth_pending WHERE flow_id = $1",
+      [flowId]
+    );
+    const row = rows[0];
+    if (!row || row.consumed) return { status: "pending" };
+    if (Number(row.expires_at) <= Date.now()) return { status: "expired" };
+    await this.db.query("UPDATE desktop_auth_pending SET consumed = TRUE WHERE flow_id = $1", [flowId]);
+    return { status: "success", session: JSON.parse(row.session_json) as CloudSession };
+  }
+
+  public async cancelDesktopFlow(flowId: string): Promise<boolean> {
+    const rows = await this.db.query<{ flow_id: string }>("SELECT flow_id FROM desktop_auth_pending WHERE flow_id = $1", [flowId]);
+    if (rows.length === 0) return false;
+    await this.db.query("UPDATE desktop_auth_pending SET consumed = TRUE WHERE flow_id = $1", [flowId]);
+    return true;
   }
 
   /** Web 端凭 otc 一次性兑换双 Token 会话（otc 走 URL，短时效 + 单次消费防截获复用） */

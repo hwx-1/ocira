@@ -17,7 +17,7 @@ export interface CloudOverviewCache {
 }
 
 const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
-const isMockPreview = typeof window !== "undefined" && window.location.pathname.includes("mock.html");
+export const isMockPreview = typeof window !== "undefined" && window.location.pathname.includes("mock.html");
 
 export function loadCloudSession(): CloudSession | null {
   try {
@@ -180,4 +180,61 @@ export async function cloudLogout(base: string, session: CloudSession): Promise<
     await request(base, "/v1/auth/logout", { method: "POST", body: { refreshToken: session.refreshToken } }).catch(() => undefined);
   }
   clearCloudSession();
+}
+
+// ---------- 浏览器授权（Codex 式：relay 中介 + 桌面轮询） ----------
+
+export interface OAuthProviderInfo {
+  id: "github" | "google";
+  configured: boolean;
+}
+
+export async function fetchOAuthProviders(base: string): Promise<OAuthProviderInfo[]> {
+  if (isMockPreview) return [{ id: "github", configured: true }, { id: "google", configured: false }];
+  const json = await request<{ providers: OAuthProviderInfo[] }>(base, "/v1/auth/oauth/providers", {});
+  return json.providers ?? [];
+}
+
+export interface DesktopFlowStart {
+  flowId: string;
+  authUrl: string;
+}
+
+export async function startDesktopOAuth(base: string, provider: string): Promise<DesktopFlowStart> {
+  if (isMockPreview) {
+    mockFlowStartedAt = Date.now();
+    return { flowId: "mock-desktop-flow-0001", authUrl: "https://github.com/login/oauth/authorize?demo=ocira" };
+  }
+  return request<DesktopFlowStart>(base, "/v1/auth/oauth/desktop-start", { method: "POST", body: { provider } });
+}
+
+export interface DesktopFlowPoll {
+  status: "pending" | "success" | "expired";
+  session?: CloudSession;
+}
+
+let mockFlowStartedAt = 0;
+
+export async function pollDesktopOAuth(base: string, flowId: string): Promise<DesktopFlowPoll> {
+  if (isMockPreview) {
+    // 演示：1.5s 后模拟浏览器授权完成
+    if (Date.now() - mockFlowStartedAt < 1500) return { status: "pending" };
+    return { status: "success", session: demoSession };
+  }
+  return request<DesktopFlowPoll>(base, `/v1/auth/oauth/desktop-poll?flow_id=${encodeURIComponent(flowId)}`, {});
+}
+
+export async function cancelDesktopOAuth(base: string, flowId: string): Promise<void> {
+  if (isMockPreview) return;
+  await request(base, "/v1/auth/oauth/desktop-cancel", { method: "POST", body: { flowId } }).catch(() => undefined);
+}
+
+/** 唤起系统默认浏览器完成授权；Tauri 走 shell open，web 走新标签 */
+export async function openExternal(url: string): Promise<void> {
+  if (isTauri) {
+    const { open } = await import("@tauri-apps/plugin-shell");
+    await open(url);
+    return;
+  }
+  window.open(url, "_blank", "noopener");
 }

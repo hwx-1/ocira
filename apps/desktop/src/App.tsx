@@ -17,7 +17,17 @@ export function App() {
 
   let screen: React.ReactNode;
   if (auth.phase === "login") {
-    screen = <LoginPage busy={auth.busy} error={auth.error} onSubmit={auth.login} />;
+    screen = (
+      <LoginPage
+        busy={auth.busy}
+        error={auth.error}
+        onSubmit={auth.login}
+        browserWaiting={auth.browserWaiting !== null}
+        browserError={auth.browserError}
+        onBrowserLogin={(provider) => void auth.startBrowserLogin(provider)}
+        onCancelBrowser={auth.cancelBrowserLogin}
+      />
+    );
   } else if (auth.phase === "connecting" || auth.phase === "offline") {
     screen = <ConnectingScreen offline={auth.phase === "offline"} onRetry={auth.retryConnect} />;
   } else {

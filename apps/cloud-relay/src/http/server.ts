@@ -162,16 +162,48 @@ export function createHttpServer(accounts: AccountService, billing: BillingServi
     }),
 
     // ---------- OAuth ----------
+    route("GET", "/v1/auth/oauth/providers", async (ctx) => {
+      sendJson(ctx.res, 200, {
+        providers: (["github", "google"] as const).map((id) => ({ id, configured: accounts.oauthConfigured(id) }))
+      });
+    }),
     route("GET", "/v1/auth/oauth/:provider/start", async (ctx) => {
       const { authorizeUrl } = await accounts.oauthStart(ctx.params.provider, relayConfig.publicUrl);
       ctx.res.writeHead(302, { Location: authorizeUrl });
       ctx.res.end();
     }),
+    // ---------- 桌面端 Codex 式浏览器授权 ----------
+    route("POST", "/v1/auth/oauth/desktop-start", async (ctx) => {
+      assertRateLimit(ctx.req);
+      const provider = String((ctx.body as Record<string, unknown>)?.provider ?? "github");
+      sendJson(ctx.res, 200, await accounts.startDesktopFlow(provider, relayConfig.publicUrl));
+    }),
+    route("GET", "/v1/auth/oauth/desktop-poll", async (ctx) => {
+      const url = new URL(ctx.req.url ?? "/", relayConfig.publicUrl);
+      const flowId = url.searchParams.get("flow_id") ?? "";
+      if (!/^[A-Za-z0-9_-]{16,64}$/.test(flowId)) {
+        throw new CloudApiError(CLOUD_ERRORS.UNAUTHORIZED, 400, "flow_id 非法");
+      }
+      sendJson(ctx.res, 200, await accounts.pollDesktopFlow(flowId));
+    }),
+    route("POST", "/v1/auth/oauth/desktop-cancel", async (ctx) => {
+      const flowId = String((ctx.body as Record<string, unknown>)?.flowId ?? "");
+      sendJson(ctx.res, 200, { cancelled: await accounts.cancelDesktopFlow(flowId) });
+    }),
     route("GET", "/v1/auth/oauth/:provider/callback", async (ctx) => {
       const url = new URL(ctx.req.url ?? "/", relayConfig.publicUrl);
       const code = url.searchParams.get("code") ?? "";
       const state = url.searchParams.get("state") ?? "";
-      const { otc } = await accounts.oauthCallback(ctx.params.provider, code, state, relayConfig.publicUrl);
+      const { otc, desktopFlowId } = await accounts.oauthCallback(ctx.params.provider, code, state, relayConfig.publicUrl);
+      if (desktopFlowId !== null) {
+        // 桌面浏览器授权：会话暂存供桌面轮询一次性取走，浏览器展示完成页
+        await accounts.completeDesktopFlow(desktopFlowId, otc);
+        ctx.res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+        ctx.res.end(
+          `<!doctype html><html lang="zh"><head><meta charset="utf-8"><title>授权完成</title><style>body{font-family:-apple-system,"PingFang SC",sans-serif;background:#f9f9f9;display:flex;align-items:center;justify-content:center;height:100vh;margin:0}.card{background:#fff;border:1px solid #e3e3e3;border-radius:16px;padding:36px 44px;text-align:center}h1{font-size:18px;margin:0 0 10px}p{font-size:13px;color:#5d5d5d;margin:0}</style></head><body><div class="card"><h1>授权完成</h1><p>可以关闭本页面，回到 Ocira 桌面端继续。</p></div></body></html>`
+        );
+        return;
+      }
       // 回到 Web 账号页，用一次性 otc 兑换会话（token 不进 URL）
       ctx.res.writeHead(302, { Location: `${relayConfig.webAppUrl}/?otc=${otc}#account` });
       ctx.res.end();

@@ -12,6 +12,10 @@
     {
       "identifier": "http:default",
       "allow": [{ "url": "https://**" }]
+    },
+    {
+      "identifier": "shell:allow-open",
+      "allow": [{ "url": "https://**" }]
     }
   ]
 }

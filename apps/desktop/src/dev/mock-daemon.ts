@@ -967,17 +967,19 @@ export function installMockDaemon() {
   Object.assign(Patched, { CONNECTING: 0, OPEN: 1, CLOSING: 2, CLOSED: 3 });
   window.WebSocket = Patched;
 
-  // 预置云账户会话，跳过登录页直达工作台
-  localStorage.setItem(
-    "myagent.cloud.session",
-    JSON.stringify({
-      accessToken: "mock-access-token",
-      refreshToken: "mock-refresh-token",
-      accessExpiresAt: Date.now() + 86_400_000,
-      refreshExpiresAt: Date.now() + 30 * 86_400_000,
-      user: { id: "u_mock", email: "demo@myagent.dev", emailVerified: true, displayName: "演示用户（预览）", createdAt: now - 90 * 86_400_000 }
-    })
-  );
+  // 预置云账户会话，跳过登录页直达工作台（?login=1 保留登录页用于冒烟）
+  if (!new URLSearchParams(window.location.search).has("login")) {
+    localStorage.setItem(
+      "myagent.cloud.session",
+      JSON.stringify({
+        accessToken: "mock-access-token",
+        refreshToken: "mock-refresh-token",
+        accessExpiresAt: Date.now() + 86_400_000,
+        refreshExpiresAt: Date.now() + 30 * 86_400_000,
+        user: { id: "u_mock", email: "demo@myagent.dev", emailVerified: true, displayName: "演示用户（预览）", createdAt: now - 90 * 86_400_000 }
+      })
+    );
+  }
   if (!localStorage.getItem("myagent.desktop.workspace")) {
     localStorage.setItem("myagent.desktop.workspace", "/Users/dev/projects/fitness-tracker");
   }
