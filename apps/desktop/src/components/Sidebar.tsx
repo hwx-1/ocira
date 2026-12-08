@@ -6,6 +6,7 @@ import {
   ChevronRight,
   Cpu,
   Folder,
+  FolderOpen,
   FolderPlus,
   GitBranch,
   Loader2,
@@ -32,6 +33,7 @@ interface SidebarProps {
   onOpenModels: () => void;
   onOpenChat: () => void;
   onOpenGroups: () => void;
+  onOpenFiles: () => void;
   onOpenBots: () => void;
   onOpenPlugins: () => void;
   onOpenMemory: () => void;
@@ -39,6 +41,7 @@ interface SidebarProps {
   onRemoveProject: (path: string) => Promise<unknown>;
   chatActive: boolean;
   groupsActive: boolean;
+  filesActive: boolean;
   connState: ConnectionState;
   deviceName: string;
   busy: boolean;
@@ -49,7 +52,7 @@ interface SidebarProps {
 export function Sidebar(props: SidebarProps) {
   const {
     tasks, approvals, projects, selectedId, onSelect, onNewThread, onOpenExperts, onOpenModels,
-    onOpenChat, onOpenGroups, onOpenBots, onOpenPlugins, onOpenMemory, onAddProject, onRemoveProject, chatActive, groupsActive,
+    onOpenChat, onOpenGroups, onOpenFiles, onOpenBots, onOpenPlugins, onOpenMemory, onAddProject, onRemoveProject, chatActive, groupsActive, filesActive,
     connState, deviceName, busy, onLogout
   } = props;
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
@@ -114,6 +117,10 @@ export function Sidebar(props: SidebarProps) {
         <button type="button" className={`nav-item${groupsActive ? " active" : ""}`} onClick={onOpenGroups}>
           <Users size={15} />
           <span>群聊</span>
+        </button>
+        <button type="button" className={`nav-item${filesActive ? " active" : ""}`} onClick={onOpenFiles}>
+          <FolderOpen size={15} />
+          <span>文件</span>
         </button>
         <button type="button" className="nav-item" onClick={onOpenExperts}>
           <Shapes size={15} />

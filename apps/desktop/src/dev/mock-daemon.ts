@@ -301,6 +301,22 @@ function pendingApprovals() {
   return items;
 }
 
+// ---------- 本地文件 mock 文件系统 ----------
+
+const mockFs = new Map<string, { dir: boolean; content: string; mtime: number }>();
+const fsSeed = (p: string, dir: boolean, content = "") => mockFs.set(p, { dir, content, mtime: now - 600_000 });
+fsSeed("/Users/dev/projects/fitness-tracker", true);
+fsSeed("/Users/dev/projects/fitness-tracker/src", true);
+fsSeed("/Users/dev/projects/fitness-tracker/src/lib", true);
+fsSeed("/Users/dev/projects/fitness-tracker/src/lib/api.ts", false, "export async function fetchUser(id: string) {\n  const res = await fetch(`/api/users/${id}`);\n  return res.json();\n}\n");
+fsSeed("/Users/dev/projects/fitness-tracker/src/lib/api.test.ts", false, "import { describe, it, expect } from 'vitest';\n\ndescribe('fetchUser', () => {\n  it('returns user', async () => {\n    expect(true).toBe(true);\n  });\n});\n");
+fsSeed("/Users/dev/projects/fitness-tracker/README.md", false, "# fitness-tracker\n\nDemo project for MyAgent preview.\n");
+fsSeed("/Users/dev/projects/fitness-tracker/package.json", false, '{\n  "name": "fitness-tracker",\n  "version": "0.1.0"\n}\n');
+fsSeed("/Users/dev/projects/fitness-tracker/assets", true);
+fsSeed("/Users/dev/projects/fitness-tracker/assets/logo.png", false, "\u0000PNG\u0000\u0001binary-demo");
+fsSeed("/Users/dev/projects/agent-platform", true);
+fsSeed("/Users/dev/projects/agent-platform/notes.md", false, "# notes\n\n- parallel bots\n- group routing\n");
+
 function handleRpc(method: string, params: Record<string, unknown>, socket: FakeDaemonSocket): unknown {
   switch (method) {
     case "auth.status":
@@ -795,6 +811,70 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
         }
       });
       return { groupId, messageId: userMsg.id, dispatches };
+    }
+    case "fs.list": {
+      const dir = String(params.path ?? "");
+      if (!mockFs.has(dir) || !mockFs.get(dir)!.dir) throw new Error(`不是目录: ${dir}`);
+      const entries = [...mockFs.entries()]
+        .filter(([p]) => p !== dir && p.slice(0, p.lastIndexOf("/")) === dir)
+        .filter(([p]) => params.showHidden || !p.slice(p.lastIndexOf("/") + 1).startsWith("."))
+        .map(([p, v]) => ({ name: p.slice(p.lastIndexOf("/") + 1), path: p, isDir: v.dir, size: v.content.length, mtime: v.mtime }))
+        .sort((a, b) => (a.isDir === b.isDir ? a.name.localeCompare(b.name) : a.isDir ? -1 : 1));
+      return entries;
+    }
+    case "fs.read": {
+      const p = String(params.path ?? "");
+      const e = mockFs.get(p);
+      if (!e) throw new Error(`文件不存在: ${p}`);
+      if (e.dir) throw new Error(`是目录而非文件: ${p}`);
+      const binary = e.content.includes("\u0000");
+      return { path: p, content: binary ? "" : e.content, size: e.content.length, mtime: e.mtime, truncated: false, binary };
+    }
+    case "fs.write": {
+      const p = String(params.path ?? "");
+      const parent = p.slice(0, p.lastIndexOf("/"));
+      if (!mockFs.has(parent)) {
+        if (!params.createParents) throw new Error(`父目录不存在: ${parent}`);
+        mockFs.set(parent, { dir: true, content: "", mtime: Date.now() });
+      }
+      mockFs.set(p, { dir: false, content: String(params.content ?? ""), mtime: Date.now() });
+      broadcast({ type: "fs.changed", path: p, kind: "write" });
+      return { path: p, bytes: String(params.content ?? "").length, mtime: Date.now() };
+    }
+    case "fs.create": {
+      const p = String(params.path ?? "");
+      if (mockFs.has(p)) throw new Error(`已存在: ${p}`);
+      const parent = p.slice(0, p.lastIndexOf("/"));
+      if (!mockFs.has(parent)) throw new Error(`父目录不存在: ${parent}`);
+      mockFs.set(p, { dir: params.kind === "dir", content: "", mtime: Date.now() });
+      broadcast({ type: "fs.changed", path: p, kind: "create" });
+      const e = mockFs.get(p)!;
+      return { name: p.slice(p.lastIndexOf("/") + 1), path: p, isDir: e.dir, size: 0, mtime: e.mtime };
+    }
+    case "fs.rename": {
+      const p = String(params.path ?? "");
+      const to = String(params.newPath ?? "");
+      if (!mockFs.has(p)) throw new Error(`不存在: ${p}`);
+      if (mockFs.has(to)) throw new Error(`目标已存在: ${to}`);
+      const moved: [string, { dir: boolean; content: string; mtime: number }][] = [];
+      for (const [k, v] of mockFs.entries()) {
+        if (k === p || k.startsWith(p + "/")) moved.push([to + k.slice(p.length), v]);
+      }
+      for (const [k] of moved) mockFs.delete(k === to ? p : p + k.slice(to.length));
+      for (const [k, v] of moved) mockFs.set(k, v);
+      broadcast({ type: "fs.changed", path: p, kind: "rename" });
+      return { path: p, newPath: to };
+    }
+    case "fs.delete": {
+      const p = String(params.path ?? "");
+      const e = mockFs.get(p);
+      if (!e) throw new Error(`不存在: ${p}`);
+      const kids = [...mockFs.keys()].filter((k) => k.startsWith(p + "/"));
+      if (e.dir && kids.length > 0 && !params.recursive) throw new Error("目录非空：需显式 recursive 才能递归删除");
+      mockFs.delete(p);
+      for (const k of kids) mockFs.delete(k);
+      broadcast({ type: "fs.changed", path: p, kind: "delete" });
+      return { deleted: true, path: p };
     }
     case "chat.cancel":
       return { cancelled: true };

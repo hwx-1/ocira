@@ -31,6 +31,7 @@ import { createQueueTools } from "../system/queue-tools.js";
 import { requireAttachments, saveAttachment } from "../system/attachments.js";
 import { installPlugin, listPlugins, uninstallPlugin } from "../system/plugins.js";
 import { buildMemoryContext } from "../system/memory-context.js";
+import { createEntry, deleteEntry, listDir, readFile, renameEntry, writeFile } from "../system/fs-ops.js";
 
 interface PendingApproval {
   resolve: (approved: boolean) => void;
@@ -838,6 +839,27 @@ export class DaemonControlHub {
               }
             }
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { groupId, messageId: userMsg.id, dispatches } }));
+          } else if (method === "fs.list") {
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: listDir(String(params.path || ""), Boolean(params.showHidden)) }));
+          } else if (method === "fs.read") {
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: readFile(String(params.path || "")) }));
+          } else if (method === "fs.write") {
+            const result = writeFile(String(params.path || ""), String(params.content ?? ""), Boolean(params.createParents));
+            this.broadcast({ type: "fs.changed", path: result.path, kind: "write" });
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result }));
+          } else if (method === "fs.create") {
+            const kind = params.kind === "dir" ? "dir" : "file";
+            const entry = createEntry(String(params.path || ""), kind);
+            this.broadcast({ type: "fs.changed", path: entry.path, kind: "create" });
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: entry }));
+          } else if (method === "fs.rename") {
+            const result = renameEntry(String(params.path || ""), String(params.newPath || ""));
+            this.broadcast({ type: "fs.changed", path: result.path, kind: "rename" });
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result }));
+          } else if (method === "fs.delete") {
+            const result = deleteEntry(String(params.path || ""), Boolean(params.recursive));
+            this.broadcast({ type: "fs.changed", path: result.path, kind: "delete" });
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result }));
           } else if (method === "approval.resolve") {
             const ok = this.resolveApproval(String(params.approvalId), Boolean(params.approved));
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { resolved: ok } }));

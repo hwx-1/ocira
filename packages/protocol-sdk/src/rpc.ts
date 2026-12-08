@@ -63,6 +63,12 @@ export const RpcRequestSchema = z.object({
     "group.send",
     "group.messages",
     "group.members",
+    "fs.list",
+    "fs.read",
+    "fs.write",
+    "fs.create",
+    "fs.rename",
+    "fs.delete",
     "system.ping",
     "relay.devices",
     "relay.ping",
@@ -280,6 +286,12 @@ export type DaemonEvent = (
       taskId: string | null;
       status: GroupMemberState;
     }
+  | {
+      /** 用户级文件操作落盘通知（多窗口刷新用） */
+      type: "fs.changed";
+      path: string;
+      kind: "write" | "create" | "rename" | "delete";
+    }
 ) & {
   /** 任务级事件由 daemon 持久化后附带的全局递增序号，客户端据此做断线续传去重 */
   seq?: number;
@@ -450,4 +462,24 @@ export interface GroupMessageView {
   taskId: string | null;
   meta: GroupMessageMeta | null;
   createdAt: number;
+}
+
+/** 目录条目（fs.list） */
+export interface FsEntry {
+  name: string;
+  path: string;
+  isDir: boolean;
+  size: number;
+  mtime: number;
+}
+
+/** 文件读取结果（fs.read）：二进制文件不返回内容 */
+export interface FsReadResult {
+  path: string;
+  content: string;
+  size: number;
+  mtime: number;
+  /** 超过编辑上限被截断 */
+  truncated: boolean;
+  binary: boolean;
 }

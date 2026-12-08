@@ -270,5 +270,7 @@ export type {
   GroupInfo,
   GroupMessageView,
   GroupMemberStatus,
-  GroupMemberState
+  GroupMemberState,
+  FsEntry,
+  FsReadResult
 } from "@myagent/protocol-sdk";

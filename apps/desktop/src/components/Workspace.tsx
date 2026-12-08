@@ -9,6 +9,7 @@ import { TaskThread } from "./TaskThread";
 import { NewThread } from "./NewThread";
 import { ChatView } from "./ChatView";
 import { GroupChatView } from "./GroupChatView";
+import { FilesView } from "./FilesView";
 import { ChangesPanel, type WorktreeDiffState } from "./ChangesPanel";
 import { Composer, type PendingAttachment } from "./Composer";
 import { BotsPanel, ExpertsPanel, MemoryPanel, ModelsPanel, PluginsPanel } from "./LibraryPanels";
@@ -38,7 +39,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [changesOpen, setChangesOpen] = useState(false);
   const [panel, setPanel] = useState<"experts" | "models" | "plugins" | "memory" | "bots" | null>(null);
-  const [view, setView] = useState<"tasks" | "chat" | "groups">("tasks");
+  const [view, setView] = useState<"tasks" | "chat" | "groups" | "files">("tasks");
   const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
   const [attaching, setAttaching] = useState(false);
   const chat = useChat(ws.connState === "open");
@@ -309,6 +310,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
         onOpenModels={() => setPanel("models")}
         onOpenChat={() => setView("chat")}
         onOpenGroups={() => setView("groups")}
+        onOpenFiles={() => setView("files")}
         onOpenBots={() => setPanel("bots")}
         onOpenPlugins={() => setPanel("plugins")}
         onOpenMemory={() => setPanel("memory")}
@@ -316,13 +318,16 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
         onRemoveProject={(p) => ws.removeProject(p)}
         chatActive={view === "chat"}
         groupsActive={view === "groups"}
+        filesActive={view === "files"}
         connState={ws.connState}
         deviceName={session?.deviceName ?? DEVICE_NAME}
         busy={busy}
         onLogout={onLogout}
       />
 
-      {view === "groups" ? (
+      {view === "files" ? (
+        <FilesView projects={ws.projects} disabled={ws.connState !== "open"} />
+      ) : view === "groups" ? (
         <GroupChatView
           collab={collab}
           projects={ws.projects}
