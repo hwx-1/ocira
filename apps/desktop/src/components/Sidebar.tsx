@@ -1,9 +1,10 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   Bot,
   Brain,
   ChevronDown,
   ChevronRight,
+  ChevronUp,
   Cpu,
   Folder,
   FolderOpen,
@@ -14,6 +15,7 @@ import {
   MessageSquare,
   Package,
   RefreshCw,
+  Settings,
   Shapes,
   SquarePen,
   Users,
@@ -37,13 +39,17 @@ interface SidebarProps {
   onOpenBots: () => void;
   onOpenPlugins: () => void;
   onOpenMemory: () => void;
+  onOpenSettings: () => void;
   onAddProject: (path: string) => Promise<unknown>;
   onRemoveProject: (path: string) => Promise<unknown>;
   chatActive: boolean;
   groupsActive: boolean;
   filesActive: boolean;
+  settingsActive: boolean;
   connState: ConnectionState;
   deviceName: string;
+  nickname: string;
+  accountChip: string;
   busy: boolean;
   onLogout: () => void;
 }
@@ -52,13 +58,31 @@ interface SidebarProps {
 export function Sidebar(props: SidebarProps) {
   const {
     tasks, approvals, projects, selectedId, onSelect, onNewThread, onOpenExperts, onOpenModels,
-    onOpenChat, onOpenGroups, onOpenFiles, onOpenBots, onOpenPlugins, onOpenMemory, onAddProject, onRemoveProject, chatActive, groupsActive, filesActive,
-    connState, deviceName, busy, onLogout
+    onOpenChat, onOpenGroups, onOpenFiles, onOpenBots, onOpenPlugins, onOpenMemory, onOpenSettings, onAddProject, onRemoveProject, chatActive, groupsActive, filesActive, settingsActive,
+    connState, deviceName, nickname, accountChip, busy, onLogout
   } = props;
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
   const [addingProject, setAddingProject] = useState(false);
   const [projectDraft, setProjectDraft] = useState("");
   const [projectError, setProjectError] = useState<string | null>(null);
+  const [accountMenuOpen, setAccountMenuOpen] = useState(false);
+  const accountWrapRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!accountMenuOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (accountWrapRef.current && !accountWrapRef.current.contains(e.target as Node)) setAccountMenuOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setAccountMenuOpen(false);
+    };
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [accountMenuOpen]);
 
   const groups = useMemo(() => {
     const map = new Map<string, TaskSummary[]>();
@@ -240,21 +264,61 @@ export function Sidebar(props: SidebarProps) {
           />
           <span>{connState === "open" ? "本地引擎运行中 · 9527" : "引擎连接断开，重连中…"}</span>
         </div>
-        <div className="account-row">
-          <span className="account-avatar">{(deviceName || "M").slice(0, 1).toUpperCase()}</span>
-          <span className="account-name" title={deviceName}>
-            {deviceName || "本机设备"}
-          </span>
+        <div className="account-wrap" ref={accountWrapRef}>
+          {accountMenuOpen && (
+            <div className="account-menu" role="menu">
+              <button
+                type="button"
+                role="menuitem"
+                className={`account-menu-item${settingsActive ? " active" : ""}`}
+                onClick={() => {
+                  setAccountMenuOpen(false);
+                  onOpenSettings();
+                }}
+              >
+                <Settings size={14} />
+                <span>个人设置</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="account-menu-item"
+                onClick={() => {
+                  setAccountMenuOpen(false);
+                  window.dispatchEvent(new CustomEvent("myagent:check-update"));
+                }}
+              >
+                <RefreshCw size={14} />
+                <span>检查应用更新</span>
+              </button>
+              <div className="account-menu-sep" />
+              <button
+                type="button"
+                role="menuitem"
+                className="account-menu-item danger"
+                disabled={busy}
+                onClick={() => {
+                  setAccountMenuOpen(false);
+                  onLogout();
+                }}
+              >
+                <LogOut size={14} />
+                <span>退出登录</span>
+              </button>
+            </div>
+          )}
           <button
             type="button"
-            className="icon-btn"
-            title="检查应用更新"
-            onClick={() => window.dispatchEvent(new CustomEvent("myagent:check-update"))}
+            className="account-row account-button"
+            title="账户与个人设置"
+            onClick={() => setAccountMenuOpen((v) => !v)}
           >
-            <RefreshCw size={14} />
-          </button>
-          <button type="button" className="icon-btn" onClick={onLogout} disabled={busy} title="退出登录">
-            <LogOut size={14} />
+            <span className="account-avatar">{(nickname || deviceName || "M").slice(0, 1).toUpperCase()}</span>
+            <span className="account-name" title={nickname || deviceName}>
+              {nickname || deviceName || "本机设备"}
+            </span>
+            <span className="account-chip">{accountChip}</span>
+            <ChevronUp size={13} className={accountMenuOpen ? "" : "account-chevron-closed"} />
           </button>
         </div>
       </div>

@@ -3,6 +3,7 @@ import { getVersion } from "@tauri-apps/api/app";
 import { check, type Update } from "@tauri-apps/plugin-updater";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { ArrowUpCircle, Loader2, RefreshCw, X } from "lucide-react";
+import { loadPrefs } from "../lib/prefs";
 
 /** Tauri 壳内才走真实更新器；mock.html 预览走演示后端；纯 web 部署隐藏 */
 const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -72,7 +73,8 @@ export function UpdateBanner() {
   }, []);
 
   useEffect(() => {
-    void doCheck();
+    // 个性化设置可关闭启动自动检查；手动「检查应用更新」不受影响
+    if (loadPrefs().autoCheckUpdate) void doCheck();
     const manual = () => void doCheck();
     window.addEventListener("myagent:check-update", manual);
     return () => window.removeEventListener("myagent:check-update", manual);

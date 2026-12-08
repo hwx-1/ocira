@@ -69,6 +69,7 @@ export const RpcRequestSchema = z.object({
     "fs.create",
     "fs.rename",
     "fs.delete",
+    "account.overview",
     "system.ping",
     "relay.devices",
     "relay.ping",
@@ -482,4 +483,19 @@ export interface FsReadResult {
   /** 超过编辑上限被截断 */
   truncated: boolean;
   binary: boolean;
+}
+
+/** 个人页账户总览（account.overview）：本地引擎真实用量 + 云链路状态 */
+export interface AccountOverview {
+  device: { name: string; version: string; platform: string };
+  cloud: { linked: boolean; relayUrl: string };
+  usage30d: {
+    requests: number;
+    inputTokens: number;
+    outputTokens: number;
+    cachedInputTokens: number;
+    successRate: number;
+  };
+  byModel: Array<{ modelId: string; requests: number; inputTokens: number; outputTokens: number }>;
+  tasks: { total: number; active: number; done30d: number };
 }

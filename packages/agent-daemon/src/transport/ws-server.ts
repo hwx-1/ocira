@@ -32,6 +32,7 @@ import { requireAttachments, saveAttachment } from "../system/attachments.js";
 import { installPlugin, listPlugins, uninstallPlugin } from "../system/plugins.js";
 import { buildMemoryContext } from "../system/memory-context.js";
 import { createEntry, deleteEntry, listDir, readFile, renameEntry, writeFile } from "../system/fs-ops.js";
+import { buildAccountOverview } from "../system/account.js";
 
 interface PendingApproval {
   resolve: (approved: boolean) => void;
@@ -860,6 +861,8 @@ export class DaemonControlHub {
             const result = deleteEntry(String(params.path || ""), Boolean(params.recursive));
             this.broadcast({ type: "fs.changed", path: result.path, kind: "delete" });
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result }));
+          } else if (method === "account.overview") {
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: buildAccountOverview() }));
           } else if (method === "approval.resolve") {
             const ok = this.resolveApproval(String(params.approvalId), Boolean(params.approved));
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { resolved: ok } }));

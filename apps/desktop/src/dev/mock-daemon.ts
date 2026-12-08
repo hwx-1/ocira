@@ -876,6 +876,18 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
       broadcast({ type: "fs.changed", path: p, kind: "delete" });
       return { deleted: true, path: p };
     }
+    case "account.overview":
+      return {
+        device: { name: "mock-mac.local", version: "0.2.1", platform: "darwin" },
+        cloud: { linked: false, relayUrl: "" },
+        usage30d: { requests: 186, inputTokens: 412_300, outputTokens: 96_800, cachedInputTokens: 51_200, successRate: 0.978 },
+        byModel: [
+          { modelId: "glm-4-flash", requests: 120, inputTokens: 210_400, outputTokens: 41_200 },
+          { modelId: "claude-sonnet", requests: 44, inputTokens: 152_600, outputTokens: 43_100 },
+          { modelId: "local-ollama", requests: 22, inputTokens: 49_300, outputTokens: 12_500 }
+        ],
+        tasks: { total: 42, active: 1, done30d: 17 }
+      };
     case "chat.cancel":
       return { cancelled: true };
     default:

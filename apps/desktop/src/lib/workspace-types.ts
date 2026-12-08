@@ -259,6 +259,14 @@ export function baseName(path: string): string {
 }
 
 export type { ExpertConfig, LogicalModel };
+
+/** 大数字缩写：1286400 → 128.6万 / 412300 → 41.2万 / 980 → 980 */
+export function formatCount(n: number): string {
+  if (n >= 100_000_000) return `${(n / 100_000_000).toFixed(1)}亿`;
+  if (n >= 10_000) return `${(n / 10_000).toFixed(1)}万`;
+  return String(Math.round(n));
+}
+
 export type {
   ProjectInfo,
   AttachmentInfo,
@@ -272,5 +280,6 @@ export type {
   GroupMemberStatus,
   GroupMemberState,
   FsEntry,
-  FsReadResult
+  FsReadResult,
+  AccountOverview
 } from "@myagent/protocol-sdk";

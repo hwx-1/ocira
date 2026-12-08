@@ -10,13 +10,26 @@ import { NewThread } from "./NewThread";
 import { ChatView } from "./ChatView";
 import { GroupChatView } from "./GroupChatView";
 import { FilesView } from "./FilesView";
+import { SettingsView } from "./SettingsView";
 import { ChangesPanel, type WorktreeDiffState } from "./ChangesPanel";
 import { Composer, type PendingAttachment } from "./Composer";
 import { BotsPanel, ExpertsPanel, MemoryPanel, ModelsPanel, PluginsPanel } from "./LibraryPanels";
+import { loadCloudSession, loadOverviewCache } from "../lib/cloud-client";
+import { loadPrefs } from "../lib/prefs";
+import { formatCount, type AccountOverview } from "../lib/workspace-types";
+import { daemonRpc } from "../lib/daemon-rpc";
 
 const WORKSPACE_STORAGE_KEY = "myagent.desktop.workspace";
 const ISOLATION_STORAGE_KEY = "myagent.desktop.isolation";
 const WEB_WORKBENCH_URL = "http://localhost:3000";
+
+/** 左下角账户芯片：云账户显示算力点余额，否则本地引擎 */
+function computeChip(): string {
+  const session = loadCloudSession();
+  if (!session) return "本地引擎";
+  const cache = loadOverviewCache();
+  return cache ? `${formatCount(cache.balance)} 点` : "云账户";
+}
 
 interface WorkspaceProps {
   session: StoredSession | null;
@@ -39,7 +52,10 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [changesOpen, setChangesOpen] = useState(false);
   const [panel, setPanel] = useState<"experts" | "models" | "plugins" | "memory" | "bots" | null>(null);
-  const [view, setView] = useState<"tasks" | "chat" | "groups" | "files">("tasks");
+  const [view, setView] = useState<"tasks" | "chat" | "groups" | "files" | "settings">("tasks");
+  const [account, setAccount] = useState<AccountOverview | null>(null);
+  const [nickname, setNickname] = useState(() => loadPrefs().nickname);
+  const [accountChip, setAccountChip] = useState(() => computeChip());
   const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
   const [attaching, setAttaching] = useState(false);
   const chat = useChat(ws.connState === "open");
@@ -63,6 +79,34 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
   useEffect(() => {
     if (selectedId) void ws.ensureDetail(selectedId);
     // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedId]);
+
+  const refreshAccount = useCallback(() => {
+    daemonRpc
+      .request<AccountOverview>("account.overview")
+      .then(setAccount)
+      .catch(() => setAccount(null));
+  }, []);
+
+  useEffect(() => {
+    if (ws.connState === "open") refreshAccount();
+  }, [ws.connState, refreshAccount]);
+
+  // 设置页 / 云账户变化：昵称、账户芯片、默认隔离即时同步
+  useEffect(() => {
+    const onPrefs = () => {
+      setNickname(loadPrefs().nickname);
+      if (!selectedId) {
+        setIsolation(localStorage.getItem(ISOLATION_STORAGE_KEY) === "local" ? "local" : "worktree");
+      }
+    };
+    const onCloud = () => setAccountChip(computeChip());
+    window.addEventListener("myagent:prefs-changed", onPrefs);
+    window.addEventListener("myagent:cloud-changed", onCloud);
+    return () => {
+      window.removeEventListener("myagent:prefs-changed", onPrefs);
+      window.removeEventListener("myagent:cloud-changed", onCloud);
+    };
   }, [selectedId]);
 
   // 重连成功后强制按 seq 回放重建当前任务，补齐断线期间错过的事件
@@ -314,18 +358,24 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
         onOpenBots={() => setPanel("bots")}
         onOpenPlugins={() => setPanel("plugins")}
         onOpenMemory={() => setPanel("memory")}
+        onOpenSettings={() => setView("settings")}
         onAddProject={(p) => ws.addProject(p)}
         onRemoveProject={(p) => ws.removeProject(p)}
         chatActive={view === "chat"}
         groupsActive={view === "groups"}
         filesActive={view === "files"}
+        settingsActive={view === "settings"}
         connState={ws.connState}
         deviceName={session?.deviceName ?? DEVICE_NAME}
+        nickname={nickname}
+        accountChip={accountChip}
         busy={busy}
         onLogout={onLogout}
       />
 
-      {view === "files" ? (
+      {view === "settings" ? (
+        <SettingsView overview={account} disabled={ws.connState !== "open"} onRefreshLocal={refreshAccount} />
+      ) : view === "files" ? (
         <FilesView projects={ws.projects} disabled={ws.connState !== "open"} />
       ) : view === "groups" ? (
         <GroupChatView
