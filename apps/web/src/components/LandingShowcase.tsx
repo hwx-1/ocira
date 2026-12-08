@@ -127,6 +127,9 @@ export function LandingShowcase({ onEnterWorkspace }: LandingShowcaseProps) {
             </a>
           </Button>
         </div>
+        <p className="mt-3 text-caption text-muted-foreground">
+          桌面端始终下载最新版 · macOS 支持 Intel 与 Apple Silicon · 安装后支持应用内自动更新
+        </p>
 
         {/* ==================== 工作台实机预览 ==================== */}
         <div className="mx-auto mt-14 max-w-5xl text-left">
