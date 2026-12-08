@@ -1,0 +1,86 @@
+name: Deploy to hwxzi (relay + web)
+
+# 推送 main 即自动部署：runner 上构建（服务器 2G 内存不参与构建），
+# 产物 rsync 到 /srv/my-agent-platform，服务器只装生产依赖并重启服务。
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "docs/**"
+      - "**.md"
+      - "apps/desktop/**"
+      - "apps/mobile-ios/**"
+      - "apps/cli/**"
+      - "packages/agent-daemon/**"
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+env:
+  DEPLOY_HOST: 103.185.249.235
+  DEPLOY_DIR: /srv/my-agent-platform
+  NEXT_PUBLIC_CLOUD_API_URL: https://relay.hwxzi.top
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies (relay + web subtrees)
+        run: pnpm install --frozen-lockfile --filter "@myagent/cloud-relay..." --filter "@myagent/web..."
+
+      - name: Build sdk / relay / web
+        run: |
+          pnpm --filter @myagent/protocol-sdk build
+          pnpm --filter @myagent/cloud-relay build
+          pnpm --filter @myagent/web build
+
+      - name: Setup SSH
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "${{ secrets.DEPLOY_SSH_KEY }}" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -H "$DEPLOY_HOST" >> ~/.ssh/known_hosts 2>/dev/null
+
+      - name: Sync source & build artifacts
+        run: |
+          rsync -az --delete \
+            --exclude=node_modules --exclude=.git --exclude=.turbo \
+            --exclude=.next/cache --exclude=target --exclude=build \
+            --exclude=DerivedData --exclude=.env --exclude=.DS_Store \
+            -e "ssh -i ~/.ssh/deploy_key" \
+            ./ "root@$DEPLOY_HOST:$DEPLOY_DIR/"
+
+      - name: Install prod deps & restart services
+        run: |
+          ssh -i ~/.ssh/deploy_key "root@$DEPLOY_HOST" "
+            cd $DEPLOY_DIR &&
+            pnpm install --frozen-lockfile --filter '@myagent/cloud-relay...' --filter '@myagent/web...' &&
+            systemctl restart cloud-relay myagent-web &&
+            sleep 3 &&
+            systemctl is-active cloud-relay myagent-web &&
+            curl -sf http://127.0.0.1:9600/healthz &&
+            curl -sf -o /dev/null http://127.0.0.1:3000
+          "
+
+      - name: Public smoke check
+        run: |
+          sleep 2
+          curl -sf https://relay.hwxzi.top/healthz
+          curl -sf -o /dev/null https://app.hwxzi.top
