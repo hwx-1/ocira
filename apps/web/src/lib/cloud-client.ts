@@ -243,7 +243,7 @@ export class CloudRelayClient {
     this.authListeners.forEach((fn) => fn(state));
   }
 
-  /** 云端登录在「账号与设备」页完成（邮箱密码 / OAuth），此处不提供密码登录 */
+  /** 云端登录在「账号与设备」页完成（邮箱验证码 / OAuth），此处不提供登录表单 */
 
   public async logout(): Promise<void> {
     const session = loadCloudSession();

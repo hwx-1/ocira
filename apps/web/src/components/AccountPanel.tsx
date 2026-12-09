@@ -7,7 +7,6 @@ import {
   Check,
   Github,
   Globe,
-  KeyRound,
   Laptop,
   Loader2,
   LogOut,
@@ -31,20 +30,19 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 
-type AuthView = "login" | "register" | "verify" | "reset";
+type AuthView = "email" | "code";
 
 /**
  * 账号与设备（云端模式）：
- * 注册 / 邮箱验证码激活 / 登录 / GitHub & Google OAuth；
+ * 邮箱验证码免密登录（未注册邮箱自动建号）/ GitHub & Google OAuth；
  * 设备注册（生成云端引擎接入凭证）与移动端离线推送渠道配置。
  */
 export function AccountPanel() {
   const [user, setUser] = useState<CloudUserProfile | null>(null);
-  const [view, setView] = useState<AuthView>("login");
+  const [view, setView] = useState<AuthView>("email");
   const [email, setEmail] = useState("");
-  const [password, setPassword] = useState("");
-  const [displayName, setDisplayName] = useState("");
   const [code, setCode] = useState("");
+  const [cooldown, setCooldown] = useState(0);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -128,49 +126,36 @@ export function AccountPanel() {
     }
   };
 
-  const handleRegister = () =>
+  // 验证码重发倒计时（服务端 60s 限频，前端同步倒计时避免误触）
+  useEffect(() => {
+    if (cooldown <= 0) return;
+    const timer = setTimeout(() => setCooldown((s) => s - 1), 1000);
+    return () => clearTimeout(timer);
+  }, [cooldown]);
+
+  const handleSendCode = () =>
     run(async () => {
-      await cloudApi.register({ email, password, displayName: displayName || undefined });
-      setView("verify");
+      await cloudApi.sendEmailCode(email);
+      setView("code");
+      setCode("");
+      setCooldown(60);
       setNotice("验证码已发送：生产环境请查收邮件；开发模式查看 cloud-relay 控制台输出");
-    });
-
-  const handleVerify = () =>
-    run(async () => {
-      const session = await cloudApi.verifyEmail(email, code);
-      saveCloudSession(session);
-      setUser(session.user);
-      setNotice("邮箱验证成功，已自动登录");
-      await loadAccountState();
-    });
-
-  const handleLogin = () =>
-    run(async () => {
-      const session = await cloudApi.login({ email, password, deviceName: "Web 工作台" });
-      saveCloudSession(session);
-      setUser(session.user);
-      await loadAccountState();
     });
 
   const handleResend = () =>
     run(async () => {
-      await cloudApi.resendCode(email);
+      await cloudApi.sendEmailCode(email);
+      setCooldown(60);
       setNotice("验证码已重新发送");
     });
 
-  const handleForgot = () =>
+  const handleCodeLogin = () =>
     run(async () => {
-      await cloudApi.forgotPassword(email);
-      setNotice("若该邮箱已注册，重置验证码已发送，10 分钟内有效");
-    });
-
-  const handleReset = () =>
-    run(async () => {
-      await cloudApi.resetPassword(email, code, password);
-      setCode("");
-      setPassword("");
-      setView("login");
-      setNotice("密码已重置，所有设备已下线，请用新密码登录");
+      const session = await cloudApi.loginWithEmailCode(email, code, "Web 工作台");
+      saveCloudSession(session);
+      setUser(session.user);
+      setNotice("登录成功");
+      await loadAccountState();
     });
 
   const handleLogout = () =>
@@ -229,119 +214,29 @@ export function AccountPanel() {
 
   return (
     <div className="max-w-5xl mx-auto px-4 py-6 space-y-4">
-      {/* 未登录：注册 / 登录 / 验证 */}
+      {/* 未登录：邮箱验证码免密登录 / OAuth */}
       {!user && (
         <Card>
           <CardHeader className="pb-3">
             <CardTitle className="text-base flex items-center gap-2">
               <UserRound className="h-4 w-4" />
-              {view === "register" ? "注册云端账号" : view === "verify" ? "验证邮箱" : view === "reset" ? "重置密码" : "登录云端账号"}
+              {view === "code" ? "输入验证码" : "登录 / 注册云端账号"}
             </CardTitle>
           </CardHeader>
           <CardContent className="space-y-3 max-w-md">
-            {(view === "login" || view === "register") && (
+            {view === "email" && (
               <>
                 <Input type="email" placeholder="邮箱" value={email} onChange={(e) => setEmail(e.target.value)} aria-label="邮箱" />
-                <Input
-                  type="password"
-                  placeholder="密码（8~128 位）"
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  aria-label="密码"
-                />
-                {view === "register" && (
-                  <Input
-                    placeholder="昵称（可选）"
-                    value={displayName}
-                    onChange={(e) => setDisplayName(e.target.value)}
-                    aria-label="昵称"
-                  />
-                )}
-                <Button
-                  onClick={view === "register" ? handleRegister : handleLogin}
-                  disabled={busy || !email || !password}
-                  className="w-full gap-1.5"
-                >
-                  {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : view === "register" ? <Mail className="h-4 w-4" /> : <KeyRound className="h-4 w-4" />}
-                  {view === "register" ? "注册并发送验证码" : "登录"}
-                </Button>
-                <div className="flex items-center gap-2">
-                  <Button variant="outline" size="sm" onClick={() => startOAuth("github")} className="flex-1 gap-1.5">
-                    <Github className="h-3.5 w-3.5" />
-                    GitHub 登录
-                  </Button>
-                  <Button variant="outline" size="sm" onClick={() => startOAuth("google")} className="flex-1 gap-1.5">
-                    <Globe className="h-3.5 w-3.5" />
-                    Google 登录
-                  </Button>
-                </div>
-                <div className="flex items-center justify-between">
-                  <button
-                    type="button"
-                    className="text-caption text-muted-foreground hover:text-foreground underline underline-offset-2"
-                    onClick={() => {
-                      setView(view === "register" ? "login" : "register");
-                      setError(null);
-                      setNotice(null);
-                    }}
-                  >
-                    {view === "register" ? "已有账号？直接登录" : "没有账号？注册一个"}
-                  </button>
-                  {view === "login" && (
-                    <button
-                      type="button"
-                      className="text-caption text-muted-foreground hover:text-foreground underline underline-offset-2"
-                      onClick={() => {
-                        setView("reset");
-                        setError(null);
-                        setNotice(null);
-                      }}
-                    >
-                      忘记密码？
-                    </button>
-                  )}
-                </div>
-              </>
-            )}
-            {view === "reset" && (
-              <>
-                <Input type="email" placeholder="注册邮箱" value={email} onChange={(e) => setEmail(e.target.value)} aria-label="注册邮箱" />
-                <Button variant="outline" onClick={handleForgot} disabled={busy || !email} className="w-full gap-1.5">
+                <p className="text-caption text-muted-foreground">
+                  验证码将发送至该邮箱，验证通过即登录；未注册的邮箱会自动创建账号，无需设置密码。
+                </p>
+                <Button onClick={handleSendCode} disabled={busy || !email} className="w-full gap-1.5">
                   {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Mail className="h-4 w-4" />}
-                  发送重置验证码
+                  发送验证码
                 </Button>
-                <Input
-                  placeholder="6 位验证码"
-                  value={code}
-                  maxLength={6}
-                  onChange={(e) => setCode(e.target.value.replace(/\D/g, ""))}
-                  aria-label="重置验证码"
-                />
-                <Input
-                  type="password"
-                  placeholder="新密码（8~128 位）"
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  aria-label="新密码"
-                />
-                <Button onClick={handleReset} disabled={busy || code.length !== 6 || password.length < 8 || !email} className="w-full gap-1.5">
-                  {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <KeyRound className="h-4 w-4" />}
-                  重置密码
-                </Button>
-                <button
-                  type="button"
-                  className="text-caption text-muted-foreground hover:text-foreground underline underline-offset-2"
-                  onClick={() => {
-                    setView("login");
-                    setError(null);
-                    setNotice(null);
-                  }}
-                >
-                  返回登录
-                </button>
               </>
             )}
-            {view === "verify" && (
+            {view === "code" && (
               <>
                 <p className="text-caption text-muted-foreground">
                   验证码已发送至 <span className="font-medium text-foreground">{email}</span>，10 分钟内有效。
@@ -353,20 +248,44 @@ export function AccountPanel() {
                   onChange={(e) => setCode(e.target.value.replace(/\D/g, ""))}
                   aria-label="邮箱验证码"
                 />
-                <Button onClick={handleVerify} disabled={busy || code.length !== 6} className="w-full gap-1.5">
+                <Button onClick={handleCodeLogin} disabled={busy || code.length !== 6} className="w-full gap-1.5">
                   {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Check className="h-4 w-4" />}
-                  验证并登录
+                  登录 / 注册
                 </Button>
                 <div className="flex gap-3">
-                  <button type="button" className="text-caption text-muted-foreground hover:text-foreground underline underline-offset-2" onClick={handleResend}>
-                    重新发送
+                  <button
+                    type="button"
+                    className="text-caption text-muted-foreground hover:text-foreground underline underline-offset-2 disabled:no-underline disabled:opacity-60"
+                    onClick={handleResend}
+                    disabled={busy || cooldown > 0}
+                  >
+                    {cooldown > 0 ? `重新发送（${cooldown}s）` : "重新发送"}
                   </button>
-                  <button type="button" className="text-caption text-muted-foreground hover:text-foreground underline underline-offset-2" onClick={() => setView("register")}>
-                    返回修改
+                  <button
+                    type="button"
+                    className="text-caption text-muted-foreground hover:text-foreground underline underline-offset-2"
+                    onClick={() => {
+                      setView("email");
+                      setCode("");
+                      setError(null);
+                      setNotice(null);
+                    }}
+                  >
+                    返回修改邮箱
                   </button>
                 </div>
               </>
             )}
+            <div className="flex items-center gap-2">
+              <Button variant="outline" size="sm" onClick={() => startOAuth("github")} className="flex-1 gap-1.5">
+                <Github className="h-3.5 w-3.5" />
+                GitHub 登录
+              </Button>
+              <Button variant="outline" size="sm" onClick={() => startOAuth("google")} className="flex-1 gap-1.5">
+                <Globe className="h-3.5 w-3.5" />
+                Google 登录
+              </Button>
+            </div>
             {error && <p className="text-caption text-red-600">{error}</p>}
             {notice && <p className="text-caption text-emerald-700">{notice}</p>}
           </CardContent>

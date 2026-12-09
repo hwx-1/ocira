@@ -5,7 +5,8 @@ import { RpcRequestSchema } from "./rpc.js";
  * 商业化云端账号与跨端中继契约（唯一真源）。
  *
  * 身份体系（apps/cloud-relay）：
- * - 注册登录：邮箱 + 密码（邮箱验证码激活）与 GitHub / Google OAuth；
+ * - 注册登录：邮箱验证码免密登录（未注册邮箱验证通过即自动建号）与 GitHub / Google OAuth；
+ *   邮箱 + 密码旧接口仅为兼容历史客户端保留，Web / 桌面端已不再使用；
  * - 凭证：短期 accessToken（JWT）+ 长期 refreshToken（旋转式，服务端只存哈希）；
  * - 数据：Supabase 云 Postgres（users / oauth_accounts / auth_sessions / devices 等表）。
  *
@@ -29,6 +30,19 @@ export const CloudUserProfileSchema = z.object({
 });
 export type CloudUserProfile = z.infer<typeof CloudUserProfileSchema>;
 
+/** 邮箱验证码免密登录：发送登录验证码（60s 限频，不暴露邮箱是否已注册） */
+export const CloudEmailCodeSendInputSchema = z.object({ email: CloudEmailSchema });
+export type CloudEmailCodeSendInput = z.infer<typeof CloudEmailCodeSendInputSchema>;
+
+/** 邮箱验证码免密登录：核验通过即登录，未注册邮箱自动创建账号 */
+export const CloudEmailCodeLoginInputSchema = z.object({
+  email: CloudEmailSchema,
+  code: z.string().regex(/^\d{6}$/),
+  deviceName: z.string().min(1).max(64).optional()
+});
+export type CloudEmailCodeLoginInput = z.infer<typeof CloudEmailCodeLoginInputSchema>;
+
+/** @deprecated 邮箱密码注册已下线（Web / 桌面端），仅为历史客户端兼容保留 */
 export const CloudRegisterInputSchema = z.object({
   email: CloudEmailSchema,
   password: CloudPasswordSchema,
@@ -45,11 +59,11 @@ export type CloudVerifyEmailInput = z.infer<typeof CloudVerifyEmailInputSchema>;
 export const CloudResendCodeInputSchema = z.object({ email: CloudEmailSchema });
 export type CloudResendCodeInput = z.infer<typeof CloudResendCodeInputSchema>;
 
-/** 找回密码：发送重置验证码（不暴露邮箱是否存在） */
+/** @deprecated 找回密码已随密码登录下线，仅为历史客户端兼容保留：发送重置验证码（不暴露邮箱是否存在） */
 export const CloudForgotPasswordInputSchema = z.object({ email: CloudEmailSchema });
 export type CloudForgotPasswordInput = z.infer<typeof CloudForgotPasswordInputSchema>;
 
-/** 重置密码：验证码核验通过后设置新密码，并吊销该账号全部会话 */
+/** @deprecated 重置密码已随密码登录下线，仅为历史客户端兼容保留：核验后设置新密码并吊销全部会话 */
 export const CloudResetPasswordInputSchema = z.object({
   email: CloudEmailSchema,
   code: z.string().regex(/^\d{6}$/),
@@ -57,6 +71,7 @@ export const CloudResetPasswordInputSchema = z.object({
 });
 export type CloudResetPasswordInput = z.infer<typeof CloudResetPasswordInputSchema>;
 
+/** @deprecated 邮箱密码登录已下线（Web / 桌面端改用邮箱验证码），仅为历史客户端兼容保留 */
 export const CloudLoginInputSchema = z.object({
   email: CloudEmailSchema,
   password: z.string().min(1).max(128),

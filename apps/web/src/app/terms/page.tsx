@@ -23,7 +23,7 @@ export default function TermsPage() {
       <ul className="mt-2 list-disc space-y-1 pl-6">
         <li>你须使用真实有效的邮箱注册，或通过 GitHub / Google 账号授权登录，并妥善保管凭证。</li>
         <li>账号仅限本人使用；因你主动泄露凭证造成的损失由你自行承担。</li>
-        <li>发现异常登录时可通过找回密码重置凭证，系统将吊销既有会话。</li>
+        <li>发现异常登录时可退出登录使会话失效；登录凭证为邮箱验证码或第三方授权，无需保管密码。</li>
       </ul>
 
       <h2 className="mt-8 text-lg font-semibold">2. 可接受使用</h2>

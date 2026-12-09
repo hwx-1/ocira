@@ -21,7 +21,6 @@ export function App() {
       <LoginPage
         busy={auth.busy}
         error={auth.error}
-        onSubmit={auth.login}
         browserWaiting={auth.browserWaiting !== null}
         browserError={auth.browserError}
         onBrowserLogin={(provider) => void auth.startBrowserLogin(provider)}

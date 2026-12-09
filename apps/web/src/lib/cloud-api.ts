@@ -8,9 +8,7 @@ import type {
   CloudCreateDeviceInput,
   CloudCreateDeviceResult,
   CloudDevice,
-  CloudLoginInput,
   CloudPushSettings,
-  CloudRegisterInput,
   CloudSession,
   CloudUserProfile
 } from "@myagent/protocol-sdk";
@@ -43,19 +41,12 @@ async function request<T>(path: string, options: { method?: string; body?: unkno
 }
 
 export const cloudApi = {
-  register: (input: CloudRegisterInput) =>
-    request<{ email: string; verificationRequired: boolean }>("/v1/auth/register", { body: input }),
+  /** 邮箱验证码免密登录：发送验证码（60s 限频） */
+  sendEmailCode: (email: string) => request<{ sent: boolean }>("/v1/auth/email-code/send", { body: { email } }),
 
-  verifyEmail: (email: string, code: string) => request<CloudSession>("/v1/auth/verify-email", { body: { email, code } }),
-
-  resendCode: (email: string) => request<{ sent: boolean }>("/v1/auth/resend-code", { body: { email } }),
-
-  forgotPassword: (email: string) => request<{ sent: boolean }>("/v1/auth/forgot-password", { body: { email } }),
-
-  resetPassword: (email: string, code: string, newPassword: string) =>
-    request<{ reset: boolean }>("/v1/auth/reset-password", { body: { email, code, newPassword } }),
-
-  login: (input: CloudLoginInput) => request<CloudSession>("/v1/auth/login", { body: input }),
+  /** 邮箱验证码免密登录：核验即登录，未注册邮箱自动创建账号 */
+  loginWithEmailCode: (email: string, code: string, deviceName?: string) =>
+    request<CloudSession>("/v1/auth/email-code/login", { body: { email, code, deviceName } }),
 
   refresh: (refreshToken: string) => request<CloudSession>("/v1/auth/refresh", { body: { refreshToken } }),
 

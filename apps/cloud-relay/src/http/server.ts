@@ -123,7 +123,17 @@ export function createHttpServer(accounts: AccountService, billing: BillingServi
   const routes: Route[] = [
     route("GET", "/healthz", async (ctx) => sendJson(ctx.res, 200, { status: "alive", ts: Date.now() })),
 
-    // ---------- 注册 / 验证 / 登录 ----------
+    // ---------- 邮箱验证码免密登录（Web / 桌面端主入口） ----------
+    route("POST", "/v1/auth/email-code/send", async (ctx) => {
+      assertRateLimit(ctx.req);
+      sendJson(ctx.res, 200, await accounts.sendLoginCode(ctx.body));
+    }),
+    route("POST", "/v1/auth/email-code/login", async (ctx) => {
+      assertRateLimit(ctx.req);
+      sendJson(ctx.res, 200, await accounts.loginWithEmailCode(ctx.body));
+    }),
+
+    // ---------- 注册 / 验证 / 密码登录（历史客户端兼容） ----------
     route("POST", "/v1/auth/register", async (ctx) => {
       assertRateLimit(ctx.req);
       sendJson(ctx.res, 200, await accounts.register(ctx.body));

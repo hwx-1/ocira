@@ -3,9 +3,7 @@ import type { CloudSession } from "@myagent/protocol-sdk";
 import { daemonRpc, type ConnectionState } from "../lib/daemon-rpc";
 import {
   cancelDesktopOAuth,
-  cloudLogin,
   cloudLogout,
-  DEVICE_NAME,
   isMockPreview,
   loadCloudSession,
   notifyCloudChanged,
@@ -18,7 +16,7 @@ import { loadPrefs } from "../lib/prefs";
 
 /**
  * 云账户登录状态机：
- * login（邮箱密码登录云端账号）-> connecting（连接云端引擎中）-> authenticated
+ * login（浏览器 OAuth 授权登录云端账号）-> connecting（连接云端引擎中）-> authenticated
  * 云端长时间连不上则进入 offline，可手动重试。
  * 已登录状态下断线不丢会话：重连成功后自动用云账户 Token 续期恢复。
  */
@@ -97,22 +95,6 @@ export function useCloudAuth() {
     };
   }, []);
 
-  const login = useCallback(async (email: string, password: string) => {
-    setBusy(true);
-    setError(null);
-    try {
-      const next = await cloudLogin(loadPrefs().cloudRelayUrl, email.trim(), password, DEVICE_NAME);
-      setSession(next);
-      setPhase("connecting");
-      notifyCloudChanged();
-      daemonRpc.retryNow();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
-    }
-  }, []);
-
   const logout = useCallback(async () => {
     setBusy(true);
     try {
@@ -184,7 +166,6 @@ export function useCloudAuth() {
     busy,
     error,
     session,
-    login,
     logout,
     retryConnect,
     browserWaiting,

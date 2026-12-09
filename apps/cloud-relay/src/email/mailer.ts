@@ -27,10 +27,10 @@ function getSmtpTransport(): nodemailer.Transporter | null {
   return smtpTransport;
 }
 
-export async function sendVerificationEmail(email: string, code: string, purpose: "register" | "reset" = "register"): Promise<void> {
-  const action = purpose === "reset" ? "重置密码" : "注册激活";
-  const subject = `MyAgent ${action}验证码`;
-  const text = `你正在进行 MyAgent ${action}，验证码是 ${code}，10 分钟内有效。如非本人操作请忽略本邮件。`;
+export async function sendVerificationEmail(email: string, code: string, purpose: "login" | "register" | "reset" = "login"): Promise<void> {
+  const action = purpose === "reset" ? "重置密码" : purpose === "register" ? "注册激活" : "登录";
+  const subject = `Ocira ${action}验证码`;
+  const text = `你正在进行 Ocira ${action}，验证码是 ${code}，10 分钟内有效。如非本人操作请忽略本邮件。`;
 
   const smtp = getSmtpTransport();
   if (smtp) {

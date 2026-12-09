@@ -10,7 +10,7 @@
 | 问题 | 决策 | 理由 |
 | :--- | :--- | :--- |
 | 数据存哪 | **Supabase 云 Postgres**（生产）；开发期内嵌 **PGlite** 自动兜底 | 同一份 `migrations/001_init.sql` 驱动两种环境，零外部依赖即可本地跑通；后续迁自建 Postgres 只改 `DATABASE_URL`，业务代码零改动 |
-| 用什么注册登录 | **邮箱 + 密码**（验证码激活）+ **GitHub / Google OAuth** | 邮箱通道零成本先行（开发期验证码打控制台，上线接 Resend）；OAuth 走标准授权码流程，凭证配好即生效 |
+| 用什么注册登录 | **邮箱验证码免密登录**（未注册邮箱自动建号）+ **GitHub / Google OAuth** | 无密码体系，邮箱通道零成本先行（开发期验证码打控制台，上线接 SMTP/Resend）；OAuth 走标准授权码流程，凭证配好即生效。旧密码接口仅为历史客户端兼容保留 |
 | 手机怎么与桌面打通 | **云端 WebSocket 中继**：桌面 Daemon 主动出站连接，手机经同一中继按账号路由 | 出站连接彻底绕过 NAT，无需公网 IP / Tailscale；业务消息复用既有 JSON-RPC 契约，中继只转发信封不解析业务 |
 
 本地 personal 模式（本机访问密码 + Tailscale 直连）**原样保留**，Web「账号与设备」页可一键切换两种连接模式。
@@ -18,7 +18,7 @@
 ## 二、账号与凭证设计
 
 ### 数据表（`apps/cloud-relay/migrations/001_init.sql`）
-- `users`：邮箱唯一；密码 **scrypt 加盐哈希**，明文永不落盘
+- `users`：邮箱唯一；新账号一律免密（历史密码列为 scrypt 加盐哈希，仅供旧客户端兼容）
 - `oauth_accounts`：GitHub / Google 身份绑定（同邮箱自动合并账号）
 - `auth_sessions`：refreshToken 只存 **SHA-256 摘要**；旋转式刷新，旧 token 重放 → **吊销该用户全部会话**
 - `email_codes`：验证码哈希 + 10 分钟时效 + 5 次试错上限
@@ -32,7 +32,9 @@
 - 登录限流：单 IP 滑动窗口（默认 60s / 20 次）
 
 ### REST 接口（前缀 `/v1`）
-`auth/register` · `auth/verify-email` · `auth/resend-code` · `auth/login` · `auth/refresh` · `auth/logout` · `auth/me` · `auth/oauth/:provider/start|callback` · `auth/oauth/exchange` · `devices`(GET/POST/DELETE) · `push`(GET/PUT)
+`auth/email-code/send` · `auth/email-code/login` · `auth/refresh` · `auth/logout` · `auth/me` · `auth/oauth/:provider/start|callback` · `auth/oauth/exchange` · `devices`(GET/POST/DELETE) · `push`(GET/PUT)
+
+历史客户端兼容（Web / 桌面端已不再调用）：`auth/register` · `auth/verify-email` · `auth/resend-code` · `auth/login` · `auth/forgot-password` · `auth/reset-password`
 
 错误码统一沉淀在 `protocol-sdk` 的 `CLOUD_ERRORS`（-33001 ~ -33010）。
 

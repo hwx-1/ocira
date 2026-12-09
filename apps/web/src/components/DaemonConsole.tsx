@@ -158,7 +158,7 @@ export function DaemonConsole({
             {authRequired && (
               <div className="space-y-2 rounded-lg border border-border bg-surface p-2.5">
                 <p className="text-caption text-muted-foreground leading-relaxed">
-                  使用云端账号登录（邮箱密码 / GitHub / Google）。请前往「账号与设备」页完成登录，并确认云端引擎已接入。
+                  使用云端账号登录（邮箱验证码 / GitHub / Google）。请前往「账号与设备」页完成登录，并确认云端引擎已接入。
                 </p>
               </div>
             )}

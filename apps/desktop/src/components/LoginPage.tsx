@@ -1,12 +1,11 @@
-import React, { useEffect, useState } from "react";
-import { Eye, EyeOff, Globe, KeyRound, Loader2, X } from "lucide-react";
+import { useEffect, useState } from "react";
+import { Globe, Loader2, X } from "lucide-react";
 import { fetchOAuthProviders, type OAuthProviderInfo } from "../lib/cloud-client";
 import { loadPrefs } from "../lib/prefs";
 
 interface LoginPageProps {
   busy: boolean;
   error: string | null;
-  onSubmit: (email: string, password: string) => void;
   browserWaiting: boolean;
   browserError: string | null;
   onBrowserLogin: (provider: string) => void;
@@ -15,13 +14,8 @@ interface LoginPageProps {
 
 const PROVIDER_LABEL: Record<string, string> = { github: "GitHub", google: "Google" };
 
-/** Codex 式登录页：居中卡片 + 浏览器授权主入口 + 邮箱密码折叠备选 */
-export function LoginPage({ busy, error, onSubmit, browserWaiting, browserError, onBrowserLogin, onCancelBrowser }: LoginPageProps) {
-  const [email, setEmail] = useState("");
-  const [password, setPassword] = useState("");
-  const [showPassword, setShowPassword] = useState(false);
-  const [localError, setLocalError] = useState<string | null>(null);
-  const [showLocal, setShowLocal] = useState(false);
+/** Codex 式登录页：居中卡片 + 浏览器授权（GitHub / Google）；邮箱验证码登录在 Web 工作台完成 */
+export function LoginPage({ busy, error, browserWaiting, browserError, onBrowserLogin, onCancelBrowser }: LoginPageProps) {
   const [providers, setProviders] = useState<OAuthProviderInfo[] | null>(null);
 
   useEffect(() => {
@@ -38,22 +32,8 @@ export function LoginPage({ busy, error, onSubmit, browserWaiting, browserError,
     };
   }, []);
 
-  const displayError = localError ?? error ?? browserError;
+  const displayError = error ?? browserError;
   const configured = (providers ?? []).filter((p) => p.configured);
-
-  const handleSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    setLocalError(null);
-    if (!email.trim()) {
-      setLocalError("请输入云账户邮箱");
-      return;
-    }
-    if (!password) {
-      setLocalError("请输入密码");
-      return;
-    }
-    onSubmit(email, password);
-  };
 
   return (
     <div className="auth-screen">
@@ -94,91 +74,14 @@ export function LoginPage({ busy, error, onSubmit, browserWaiting, browserError,
         )}
 
         {providers !== null && configured.length === 0 && !browserWaiting && (
-          <p className="login-note">云端尚未配置 OAuth 应用，请使用邮箱密码登录。</p>
+          <p className="login-note">云端尚未配置 OAuth 应用，请前往 Web 工作台使用邮箱验证码登录。</p>
         )}
 
         {displayError && <div className="auth-error">{displayError}</div>}
 
-        {!showLocal ? (
-          <button type="button" className="login-alt" onClick={() => setShowLocal(true)}>
-            <KeyRound size={13} />
-            使用邮箱密码登录
-          </button>
-        ) : (
-          <form className="login-local" onSubmit={handleSubmit}>
-            <div style={{ marginBottom: 10 }}>
-              <label className="auth-label" htmlFor="ocira-email">
-                云账户邮箱
-              </label>
-              <input
-                id="ocira-email"
-                type="email"
-                className="auth-input"
-                style={{ paddingRight: 12 }}
-                value={email}
-                autoFocus
-                autoComplete="username"
-                placeholder="you@example.com"
-                onChange={(e) => {
-                  setEmail(e.target.value);
-                  setLocalError(null);
-                }}
-                disabled={busy}
-              />
-            </div>
-            <div style={{ marginBottom: 10 }}>
-              <label className="auth-label" htmlFor="ocira-password">
-                密码
-              </label>
-              <div style={{ position: "relative" }}>
-                <input
-                  id="ocira-password"
-                  type={showPassword ? "text" : "password"}
-                  className="auth-input"
-                  value={password}
-                  autoComplete="current-password"
-                  placeholder="请输入密码"
-                  onChange={(e) => {
-                    setPassword(e.target.value);
-                    setLocalError(null);
-                  }}
-                  disabled={busy}
-                />
-                <button
-                  type="button"
-                  tabIndex={-1}
-                  onClick={() => setShowPassword((v) => !v)}
-                  style={{
-                    position: "absolute",
-                    right: 8,
-                    top: "50%",
-                    transform: "translateY(-50%)",
-                    background: "none",
-                    border: "none",
-                    padding: 2,
-                    cursor: "pointer",
-                    color: "var(--text-tertiary)",
-                    display: "flex"
-                  }}
-                  aria-label={showPassword ? "隐藏密码" : "显示密码"}
-                >
-                  {showPassword ? <EyeOff size={15} /> : <Eye size={15} />}
-                </button>
-              </div>
-            </div>
-            <button type="submit" className="auth-submit" disabled={busy}>
-              {busy ? <Loader2 size={15} className="spin" /> : <KeyRound size={15} />}
-              <span>{busy ? "登录中..." : "登录"}</span>
-            </button>
-            <button type="button" className="login-alt" onClick={() => setShowLocal(false)}>
-              返回浏览器授权
-            </button>
-          </form>
-        )}
-
         <div className="login-foot">
           <span className="status-dot" style={{ background: "#1a7f37" }} />
-          <span>没有账号？前往 Web 工作台（app.hwxzi.top）注册后再登录</span>
+          <span>也可在 Web 工作台（app.hwxzi.top）用邮箱验证码登录，账号全端通用</span>
         </div>
       </div>
     </div>

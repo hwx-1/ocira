@@ -120,7 +120,7 @@ export default function HomePage() {
       setDaemonConnected(ok);
     });
 
-    // 鉴权引导完成后（开放接入 / Token 续验 / 密码登录）再拉取业务快照
+    // 鉴权引导完成后（开放接入 / Token 续验 / 验证码登录）再拉取业务快照
     const unsubAuth = client.onAuthChange((state) => {
       setAuthState(state);
       if (!state.required) {

@@ -2,7 +2,7 @@ import type { CloudSession } from "@myagent/protocol-sdk";
 
 /**
  * 云端账号会话持久化（浏览器 localStorage）。
- * accessToken 短期有效，refreshToken 用于静默续期；密码明文永不落盘。
+ * accessToken 短期有效，refreshToken 用于静默续期；登录采用邮箱验证码 / OAuth，本地不存任何密码。
  */
 
 const SESSION_KEY = "myagent.cloud.session";

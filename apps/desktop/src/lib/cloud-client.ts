@@ -130,18 +130,6 @@ const demoOverview: BillingOverview = {
 
 // ---------- 对外 API ----------
 
-export async function cloudLogin(base: string, email: string, password: string, deviceName: string): Promise<CloudSession> {
-  if (isMockPreview) {
-    if (!email.trim() || !password) throw new Error("请输入邮箱与密码");
-    const session = { ...demoSession, user: { ...demoSession.user, email: email.trim() } };
-    saveCloudSession(session);
-    return session;
-  }
-  const session = await request<CloudSession>(base, "/v1/auth/login", { method: "POST", body: { email, password, deviceName } });
-  saveCloudSession(session);
-  return session;
-}
-
 async function freshToken(base: string, session: CloudSession): Promise<string> {
   if (session.accessExpiresAt > Date.now() + 60_000) return session.accessToken;
   if (isMockPreview) return session.accessToken;

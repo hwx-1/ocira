@@ -1,6 +1,8 @@
 import {
   CLOUD_ERRORS,
   CloudCreateDeviceInputSchema,
+  CloudEmailCodeLoginInputSchema,
+  CloudEmailCodeSendInputSchema,
   CloudForgotPasswordInputSchema,
   CloudLoginInputSchema,
   CloudOAuthProviderSchema,
@@ -80,8 +82,9 @@ function toProfile(row: UserRow): CloudUserProfile {
 }
 
 /**
- * 云端账号业务层：注册（邮箱验证码激活）/ 密码登录 / OAuth / 双 Token 会话 / 设备注册。
- * 数据全部落 Postgres（生产 Supabase，开发 PGlite），密码与长期凭证只存哈希。
+ * 云端账号业务层：邮箱验证码免密登录（自动注册）/ OAuth / 双 Token 会话 / 设备注册。
+ * 密码注册登录仅为历史客户端兼容保留，Web / 桌面端已全面改用验证码与 OAuth。
+ * 数据全部落 Postgres（生产 Supabase，开发 PGlite），长期凭证只存哈希。
  */
 export class AccountService {
   /** 在线设备查询由中继 Hub 注入（避免账号层反向依赖传输层） */
@@ -89,7 +92,46 @@ export class AccountService {
 
   constructor(private db: RelayDb) {}
 
-  // ---------- 注册与邮箱验证 ----------
+  // ---------- 邮箱验证码免密登录（Web / 桌面端主入口） ----------
+
+  /** 发送登录验证码：不区分注册/登录（不暴露邮箱是否已注册）；60s 限频 */
+  public async sendLoginCode(raw: unknown): Promise<{ sent: boolean }> {
+    const input = CloudEmailCodeSendInputSchema.parse(raw);
+    const rows = await this.db.query<{ created_at: number }>(
+      "SELECT created_at FROM email_codes WHERE email = $1 AND purpose = $2",
+      [input.email, "login"]
+    );
+    if (rows[0] && Date.now() - Number(rows[0].created_at) < 60_000) {
+      throw new CloudApiError(CLOUD_ERRORS.RATE_LIMITED, 429, "发送过于频繁，请 1 分钟后再试");
+    }
+    await this.issueEmailCode(input.email, "login");
+    return { sent: true };
+  }
+
+  /** 验证码登录：证明邮箱所有权即登录；未注册邮箱自动建号（免密、邮箱已验证） */
+  public async loginWithEmailCode(raw: unknown): Promise<CloudSession> {
+    const input = CloudEmailCodeLoginInputSchema.parse(raw);
+    await this.consumeEmailCode(input.email, input.code, "login");
+    let user = await this.findUserByEmail(input.email);
+    if (!user) {
+      const id = randomId("usr");
+      await this.db.query(
+        "INSERT INTO users (id, email, email_verified, display_name, created_at) VALUES ($1, $2, TRUE, $3, $4)",
+        [id, input.email, input.email.split("@")[0], Date.now()]
+      );
+      user = await this.mustFindUserById(id);
+    } else if (!user.email_verified) {
+      await this.db.query("UPDATE users SET email_verified = TRUE WHERE id = $1", [user.id]);
+      user = await this.mustFindUserById(user.id);
+    }
+    if (user.status !== "active") {
+      throw new CloudApiError(CLOUD_ERRORS.UNAUTHORIZED, 403, "账号已被禁用");
+    }
+    await this.db.query("UPDATE users SET last_login_at = $1 WHERE id = $2", [Date.now(), user.id]);
+    return this.issueSession(user, input.deviceName ?? "Web 工作台");
+  }
+
+  // ---------- 注册与邮箱验证（历史客户端兼容） ----------
 
   public async register(raw: unknown): Promise<{ email: string; verificationRequired: boolean }> {
     const input = CloudRegisterInputSchema.parse(raw);
@@ -126,8 +168,8 @@ export class AccountService {
     return this.issueSession(user, "Web 工作台");
   }
 
-  /** 核验并消费验证码（注册激活 / 重置密码共用），限次防爆破 */
-  private async consumeEmailCode(email: string, code: string, purpose: "register" | "reset") {
+  /** 核验并消费验证码（免密登录 / 注册激活 / 重置密码共用），限次防爆破 */
+  private async consumeEmailCode(email: string, code: string, purpose: "login" | "register" | "reset") {
     const rows = await this.db.query<{ code_hash: string; expires_at: number; attempts: number }>(
       "SELECT code_hash, expires_at, attempts FROM email_codes WHERE email = $1 AND purpose = $2",
       [email, purpose]
@@ -168,7 +210,7 @@ export class AccountService {
     return { sent: true };
   }
 
-  private async issueEmailCode(email: string, purpose: "register" | "reset") {
+  private async issueEmailCode(email: string, purpose: "login" | "register" | "reset") {
     const code = randomNumericCode(6);
     const now = Date.now();
     await this.db.query(
@@ -214,8 +256,9 @@ export class AccountService {
     return { reset: true };
   }
 
-  // ---------- 密码登录 / 会话 ----------
+  // ---------- 会话（login 为历史客户端兼容的密码登录） ----------
 
+  /** @deprecated 密码登录仅为历史客户端兼容保留，新客户端一律走 loginWithEmailCode / OAuth */
   public async login(raw: unknown): Promise<CloudSession> {
     const input = CloudLoginInputSchema.parse(raw);
     const user = await this.findUserByEmail(input.email);
