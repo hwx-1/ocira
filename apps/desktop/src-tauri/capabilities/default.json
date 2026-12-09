@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Default capabilities for MyAgent Desktop",
+  "description": "Default capabilities for Ocira Desktop",
   "windows": [
     "main"
   ],

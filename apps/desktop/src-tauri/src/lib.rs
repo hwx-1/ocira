@@ -10,6 +10,8 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_http::init())
+        // shell 仅用于 openExternal 唤起系统浏览器完成授权（capabilities 限定 https open，无 spawn）
+        .plugin(tauri_plugin_shell::init())
         .setup(|app| {
             // 创建系统托盘菜单（macOS 顶部状态栏 / Windows 右下角托盘）
             // 引擎已全面上云：桌面壳不再拉起本地 Sidecar，业务经云端中继连接
