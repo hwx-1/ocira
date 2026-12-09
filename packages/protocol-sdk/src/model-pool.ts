@@ -5,7 +5,8 @@ export const ModelCapabilitySchema = z.enum([
   "coding",
   "fast",
   "vision",
-  "tool_use"
+  "tool_use",
+  "structured_output"
 ]);
 
 export type ModelCapability = z.infer<typeof ModelCapabilitySchema>;
@@ -153,12 +154,61 @@ export interface EndpointStatusView {
 export interface ModelPoolSnapshot {
   logicalModels: LogicalModel[];
   endpoints: EndpointStatusView[];
+  taskModels?: TaskModelOption[];
   usageSummary: {
     totalCalls: number;
     totalInputTokens: number;
     totalOutputTokens: number;
   };
 }
+
+export const ModelPricingSchema = z.object({
+  input_per_1k: z.number().finite().nonnegative(),
+  output_per_1k: z.number().finite().nonnegative()
+});
+
+export const OfficialModelDirectorySchema = z.object({
+  data: z.array(z.object({
+    id: z.string().min(1),
+    display_name: z.string().min(1),
+    capabilities: z.array(ModelCapabilitySchema).default([]),
+    context_window: LogicalModelSchema.shape.contextWindow,
+    price_tier: ModelPriceTierSchema.optional(),
+    pricing: ModelPricingSchema,
+    available: z.boolean().default(true)
+  }))
+});
+
+export type OfficialModelEntry = z.infer<typeof OfficialModelDirectorySchema>["data"][number];
+
+export interface TaskModelOption {
+  id: string;
+  displayName: string;
+  source: "official" | "byok";
+  actualModelName: string;
+  capabilities: ModelCapability[];
+  priceTier?: ModelPriceTier;
+  pricing?: z.infer<typeof ModelPricingSchema>;
+  enabled: boolean;
+  available: boolean;
+  unavailableReason?: string;
+}
+
+export const TaskModelChoiceSchema = z.discriminatedUnion("mode", [
+  z.object({ mode: z.literal("auto") }),
+  z.object({ mode: z.literal("manual"), modelId: z.string().min(1).max(256) })
+]);
+export type TaskModelChoice = z.infer<typeof TaskModelChoiceSchema>;
+
+export const AddPersonalModelInputSchema = z.object({
+  displayName: LogicalModelSchema.shape.displayName.trim().min(1),
+  providerType: z.enum(["openai-compatible", "anthropic", "google"]).default("openai-compatible"),
+  baseUrl: z.string().trim().url(),
+  actualModelName: z.string().trim().min(1).max(256),
+  apiKey: z.string().trim().min(1),
+  vision: z.boolean().default(false)
+});
+export type AddPersonalModelInput = z.input<typeof AddPersonalModelInputSchema>;
 
 /** 对话消息内容部分：纯文本或图片（dataURL / base64），支持多模态识图 */
 export const ChatContentPartSchema = z.union([

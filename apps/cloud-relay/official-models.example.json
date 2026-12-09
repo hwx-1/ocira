@@ -1,45 +1,36 @@
 {
-  "$comment": "official-cloud 云网关模型供给配置。复制为 official-models.json 放在 CLOUD_RELAY_HOME（默认 ~/.myagent-cloud-relay），或用 OFFICIAL_MODELS_CONFIG 指定路径。平台厂商 Key 只存云服务器，绝不下发用户本地。inputPer1k/outputPer1k 为每 1K token 消耗的算力点，0/0 = 免费模型。",
   "models": [
     {
-      "id": "glm-4-flash",
-      "displayName": "GLM-4-Flash（免费档）",
-      "baseUrl": "https://open.bigmodel.cn/api/paas/v4",
-      "apiKey": "填入你的智谱 Key",
-      "upstreamModel": "glm-4-flash",
-      "inputPer1k": 0,
-      "outputPer1k": 0,
-      "enabled": true
+      "id": "agent-fast",
+      "displayName": "日常 Agent",
+      "capabilities": ["fast", "coding", "tool_use", "structured_output"],
+      "priceTier": "low",
+      "inputPer1k": 1,
+      "outputPer1k": 3,
+      "channels": [
+        {
+          "id": "primary",
+          "baseUrl": "https://provider.example/v1",
+          "upstreamModel": "replace-with-fast-model-id",
+          "apiKeyEnv": "MYAGENT_UPSTREAM_API_KEY"
+        }
+      ]
     },
     {
-      "id": "deepseek-chat",
-      "displayName": "DeepSeek V3（低价主力）",
-      "baseUrl": "https://api.deepseek.com/v1",
-      "apiKey": "填入你的 DeepSeek Key",
-      "upstreamModel": "deepseek-chat",
+      "id": "agent-vision",
+      "displayName": "视觉 Agent",
+      "capabilities": ["reasoning", "coding", "tool_use", "structured_output", "vision"],
+      "priceTier": "standard",
       "inputPer1k": 2,
       "outputPer1k": 8,
-      "enabled": true
-    },
-    {
-      "id": "kimi-k2-0905-preview",
-      "displayName": "Kimi K2（长上下文）",
-      "baseUrl": "https://api.moonshot.cn/v1",
-      "apiKey": "填入你的 Moonshot Key",
-      "upstreamModel": "kimi-k2-0905-preview",
-      "inputPer1k": 4,
-      "outputPer1k": 16,
-      "enabled": true
-    },
-    {
-      "id": "claude-sonnet",
-      "displayName": "Claude Sonnet（旗舰）",
-      "baseUrl": "https://api.anthropic.com/v1",
-      "apiKey": "填入你的 Anthropic Key",
-      "upstreamModel": "claude-sonnet-4-5",
-      "inputPer1k": 30,
-      "outputPer1k": 150,
-      "enabled": false
+      "channels": [
+        {
+          "id": "primary",
+          "baseUrl": "https://provider.example/v1",
+          "upstreamModel": "replace-with-vision-model-id",
+          "apiKeyEnv": "MYAGENT_UPSTREAM_API_KEY"
+        }
+      ]
     }
   ]
 }

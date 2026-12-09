@@ -27,6 +27,10 @@ export interface DagEngineHooks {
 export interface TaskModelSelection {
   preferredModelId?: string;
   strict?: boolean;
+  endpointId?: string;
+  actualModelName?: string;
+  displayName?: string;
+  source?: "official" | "byok";
 }
 
 export class MultiExpertDagOrchestrator {
@@ -87,6 +91,9 @@ ${expertsCatalogText}
       tier: "reasoning",
       preferredModelId: modelSelection?.preferredModelId,
       strict: modelSelection?.strict,
+      endpointId: modelSelection?.endpointId,
+      actualModelName: modelSelection?.actualModelName,
+      source: modelSelection?.source,
       abortSignal,
       schema: DagExecutionPlanSchema,
       system: plannerSystem,
@@ -271,6 +278,10 @@ ${expertsCatalogText}
       .join("\n\n");
 
     const scopedTools = expertRegistry.filterToolsForExpert(expert, allSystemTools);
+    // 模型 API 的函数名使用下划线，保留工具本身的权限与执行回调。
+    const tools = modelSelection?.endpointId
+      ? Object.fromEntries(Object.entries(scopedTools).map(([name, tool]) => [name.replaceAll(".", "_"), tool]))
+      : scopedTools;
 
     const promptWithContext = [
       `【当前子任务目标】${node.title}`,
@@ -290,10 +301,14 @@ ${expertsCatalogText}
         tier: expert.modelPreference.tier,
         preferredModelId: modelSelection?.preferredModelId ?? expert.modelPreference.preferredModelId,
         strict: modelSelection?.strict,
+        endpointId: modelSelection?.endpointId,
+        actualModelName: modelSelection?.actualModelName,
+        source: modelSelection?.source,
         temperature: expert.modelPreference.temperature,
-        system: `${expert.systemPrompt}\n\n当前项目工作目录: ${workspaceRoot}`,
+        system: `${expert.systemPrompt}\n\n当前项目工作目录: ${workspaceRoot}`
+          + (modelSelection?.endpointId ? "\n调用工具时，工具名称中的点对应下划线。" : ""),
         prompt: promptWithContext,
-        tools: scopedTools,
+        tools,
         maxSteps: 10,
         abortSignal
       });

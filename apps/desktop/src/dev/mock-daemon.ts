@@ -4,6 +4,8 @@
  * 其余 WebSocket（如 Vite HMR）原样放行。不参与生产构建入口。
  */
 
+import type { TaskModelChoice, TaskModelOption } from "@myagent/protocol-sdk";
+
 type Listener = ((ev: { data?: string }) => void) | null;
 
 const DAEMON_URL = "ws://127.0.0.1:9527";
@@ -32,6 +34,9 @@ interface MockTask {
   worktreeState: "active" | "applied" | "discarded" | null;
   round: number;
   attachmentIds?: string[];
+  modelChoice?: TaskModelChoice;
+  modelName?: string;
+  modelSource?: TaskModelOption["source"];
 }
 
 const now = Date.now();
@@ -162,6 +167,15 @@ const experts = [
   { id: "docs-expert", name: "文档专家", description: "README / 注释 / 架构文档", modelPreference: { tier: "fast", temperature: 0.3 }, allowedTools: ["fs.readFile", "fs.writeFile"], routingTriggers: [], systemPrompt: "..." }
 ];
 
+const taskModels: TaskModelOption[] = [
+  { id: "ep-demo-fast", displayName: "日常 Agent", source: "official", actualModelName: "agent-fast",
+    capabilities: ["tool_use", "structured_output"], priceTier: "low", enabled: true, available: true,
+    pricing: { input_per_1k: 1, output_per_1k: 3 } },
+  { id: "ep-demo-vision", displayName: "视觉 Agent", source: "official", actualModelName: "agent-vision",
+    capabilities: ["vision", "tool_use", "structured_output"], priceTier: "standard", enabled: true, available: true,
+    pricing: { input_per_1k: 2, output_per_1k: 8 } }
+];
+
 const snapshot = {
   logicalModels: [
     { id: "claude-sonnet", displayName: "Claude Sonnet 4.5", capabilities: ["coding", "reasoning", "tool_use"], contextWindow: 200000, fallbackIds: ["deepseek-v3"], official: true },
@@ -169,6 +183,7 @@ const snapshot = {
     { id: "glm-flash", displayName: "GLM-4 Flash", capabilities: ["fast"], contextWindow: 128000, fallbackIds: [], official: true }
   ],
   endpoints: [],
+  taskModels,
   usageSummary: { totalCalls: 0, totalInputTokens: 0, totalOutputTokens: 0 }
 };
 
@@ -377,6 +392,23 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
       return experts;
     case "models.snapshot":
       return snapshot;
+    case "models.addPersonal":
+      taskModels.push({
+        id: "ep-demo-personal-" + taskModels.length, source: "byok",
+        displayName: String(params.displayName), actualModelName: String(params.actualModelName),
+        capabilities: params.vision ? ["vision", "tool_use", "structured_output"] : ["tool_use", "structured_output"],
+        enabled: true, available: true
+      });
+      return snapshot;
+    case "models.toggleEndpoint": {
+      const model = taskModels.find((entry) => entry.id === params.endpointId);
+      if (model) {
+        model.enabled = Boolean(params.enabled);
+        model.available = model.enabled;
+        model.unavailableReason = model.enabled ? undefined : "通道暂不可用";
+      }
+      return snapshot;
+    }
     case "approval.list":
       return pendingApprovals();
     case "approval.resolve": {
@@ -432,6 +464,9 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
         projects.push({ path: workspace, name, createdAt: Date.now() });
         broadcast({ type: "project.added", path: workspace, name });
       }
+      const modelChoice = params.modelChoice as TaskModelChoice | undefined;
+      const model = modelChoice?.mode === "manual" ? taskModels.find((entry) => entry.id === modelChoice.modelId)
+        : taskModels[attachmentIds.length > 0 ? 1 : 0];
       const task: MockTask = {
         id: taskId,
         prompt: String(params.prompt ?? ""),
@@ -446,7 +481,10 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
         baseRef: isolation === "worktree" ? "a1b2c3d4e5f6" : null,
         worktreeState: isolation === "worktree" ? "active" : null,
         round: 1,
-        attachmentIds
+        attachmentIds,
+        modelChoice,
+        modelName: model?.displayName,
+        modelSource: model?.source
       };
       tasks.unshift(task);
       if (attachmentIds.length > 0) {
@@ -470,7 +508,8 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
         });
         broadcast({ type: "dag.node_update", taskId, nodeId: "step_1", expertId: "backend-expert", status: "waiting_approval" });
       }, 3600);
-      return { taskId, status: "accepted", isolation, branch: task.branchName ?? undefined };
+      return { taskId, status: "accepted", isolation, branch: task.branchName ?? undefined,
+        modelChoice, modelName: task.modelName, modelSource: task.modelSource };
     }
     case "task.followUp": {
       const taskId = String(params.taskId ?? "");
@@ -483,6 +522,12 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
       const round = task.round;
       const prompt = String(params.prompt ?? "");
       const fuAttachments = Array.isArray(params.attachmentIds) ? params.attachmentIds.map(String) : [];
+      const modelChoice = (params.modelChoice as TaskModelChoice | undefined) ?? task.modelChoice;
+      const model = modelChoice?.mode === "manual" ? taskModels.find((entry) => entry.id === modelChoice.modelId)
+        : taskModels[fuAttachments.length > 0 ? 1 : 0];
+      task.modelChoice = modelChoice;
+      task.modelName = model?.displayName;
+      task.modelSource = model?.source;
       broadcast({ type: "task.follow_up", taskId, prompt, round });
       if (fuAttachments.length > 0) {
         setTimeout(() => broadcast({ type: "task.vision_analyzed", taskId, summary: "续跑附件已分析：新增报错截图中的堆栈指向 src/lib/api.ts:42。", attachmentIds: fuAttachments }), 400);
@@ -503,7 +548,7 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
         broadcast({ type: "task.finished", taskId, status: "completed" });
         task.status = "completed";
       }, 3000);
-      return { taskId, round, status: "accepted" };
+      return { taskId, round, status: "accepted", modelChoice, modelName: task.modelName, modelSource: task.modelSource };
     }
     case "task.cancel": {
       const taskId = String(params.taskId ?? "");

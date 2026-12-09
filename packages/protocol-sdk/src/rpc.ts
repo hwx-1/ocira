@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type { DagExecutionPlan, DagNodeStatus } from "./dag.js";
+import type { TaskModelChoice, TaskModelOption } from "./model-pool.js";
 
 export const RpcRequestSchema = z.object({
   jsonrpc: z.literal("2.0"),
@@ -24,6 +25,7 @@ export const RpcRequestSchema = z.object({
     "experts.list",
     "experts.save",
     "models.snapshot",
+    "models.addPersonal",
     "models.addEndpoint",
     "models.toggleEndpoint",
     "models.deleteEndpoint",
@@ -145,6 +147,14 @@ export type DaemonEvent = (
   | {
       type: "task.started";
       taskId: string;
+    }
+  | {
+      type: "task.model_selected";
+      taskId: string;
+      round: number;
+      modelName: string;
+      modelSource?: TaskModelOption["source"];
+      modelId?: string;
     }
   | {
       type: "task.finished";
@@ -309,6 +319,9 @@ export interface TaskSummary {
   parentTaskId: string | null;
   claimMode: "auto" | "manual";
   expertId: string | null;
+  modelChoice?: TaskModelChoice;
+  modelName?: string;
+  modelSource?: TaskModelOption["source"];
   createdAt: number;
   updatedAt: number;
 }

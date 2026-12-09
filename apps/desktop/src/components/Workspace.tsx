@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
-import type { CloudSession } from "@myagent/protocol-sdk";
+import type { CloudSession, TaskModelChoice } from "@myagent/protocol-sdk";
 import { useWorkspace } from "../hooks/useWorkspace";
 import { useChat } from "../hooks/useChat";
 import { useCollab } from "../hooks/useCollab";
@@ -46,7 +46,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
     () => (localStorage.getItem(ISOLATION_STORAGE_KEY) === "local" ? "local" : "worktree")
   );
   const [expertId, setExpertId] = useState("");
-  const [modelId, setModelId] = useState("");
+  const [modelDraft, setModelDraft] = useState<{ taskId: string | null; modelId: string } | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [changesOpen, setChangesOpen] = useState(false);
@@ -65,6 +65,10 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
   const [worktreeMessage, setWorktreeMessage] = useState<string | null>(null);
 
   const selectedTask = ws.tasks.find((t) => t.id === selectedId) ?? null;
+  const savedModel = selectedTask?.modelChoice;
+  const modelId = modelDraft && modelDraft.taskId === selectedId
+    ? modelDraft.modelId
+    : savedModel?.mode === "manual" ? savedModel.modelId : "";
   const detail = selectedId ? ws.details[selectedId] : undefined;
   const taskRunning = selectedTask?.status === "running" || selectedTask?.status === "queued";
 
@@ -141,6 +145,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
   const handleSelect = (taskId: string) => {
     setView("tasks");
     setSelectedId(taskId);
+    setModelDraft(null);
     setSubmitError(null);
     setPrompt("");
     const task = ws.tasks.find((t) => t.id === taskId);
@@ -188,18 +193,21 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
     setSubmitting(true);
     setSubmitError(null);
     const attachmentIds = attachments.map((a) => a.id);
+    const modelChoice: TaskModelChoice | undefined = ws.taskModels === null
+      ? undefined
+      : modelId ? { mode: "manual", modelId } : { mode: "auto" };
+    const selection = { expertId, modelChoice, preferredModelId: modelChoice ? undefined : modelId, attachmentIds };
     try {
       if (selectedTask) {
         // 同任务续跑：携带历史上下文在原工作目录 / 工作树上继续
-        await ws.followUp(selectedTask.id, text, expertId, modelId, attachmentIds);
+        await ws.followUp(selectedTask.id, text, selection);
       } else {
         if (!workspace.trim()) return;
         localStorage.setItem(WORKSPACE_STORAGE_KEY, workspace.trim());
         const taskId = await ws.startTask({
           prompt: text,
           workspace: workspace.trim(),
-          expertId,
-          preferredModelId: modelId,
+          ...selection,
           isolation,
           attachmentIds
         });
@@ -207,6 +215,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
       }
       setPrompt("");
       setAttachments([]);
+      setModelDraft(null);
     } catch (err) {
       setSubmitError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -296,8 +305,11 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
       expertId={expertId}
       onExpertChange={setExpertId}
       models={ws.models}
+      taskModels={ws.taskModels}
       modelId={modelId}
-      onModelChange={setModelId}
+      modelName={selectedTask?.modelName}
+      onModelChange={(id) => setModelDraft({ taskId: selectedId, modelId: id })}
+      onManageModels={() => setPanel("models")}
       mode={selectedTask ? "followUp" : "new"}
       isolation={selectedTask ? selectedTask.isolation ?? "local" : isolation}
       onIsolationChange={handleIsolationChange}
@@ -346,6 +358,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
         onNewThread={() => {
           setView("tasks");
           setSelectedId(null);
+          setModelDraft(null);
           setSubmitError(null);
           setPrompt("");
         }}
@@ -373,7 +386,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
       />
 
       {view === "settings" ? (
-        <SettingsView overview={account} disabled={ws.connState !== "open"} onRefreshLocal={refreshAccount} />
+        <SettingsView overview={account} disabled={ws.connState !== "open"} onRefreshLocal={refreshAccount} onManageModels={() => setPanel("models")} />
       ) : view === "files" ? (
         <FilesView projects={ws.projects} disabled={ws.connState !== "open"} />
       ) : view === "groups" ? (
@@ -428,7 +441,10 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
         <ExpertsPanel experts={ws.experts} onClose={() => setPanel(null)} onRefresh={ws.refreshExperts} />
       )}
       {panel === "models" && (
-        <ModelsPanel models={ws.models} onClose={() => setPanel(null)} onRefresh={ws.refreshModels} />
+        <ModelsPanel
+          models={ws.models} taskModels={ws.taskModels} onAddPersonal={ws.addPersonalModel}
+          onToggle={ws.toggleModel} onClose={() => setPanel(null)} onRefresh={ws.refreshModels}
+        />
       )}
       {panel === "plugins" && (
         <PluginsPanel

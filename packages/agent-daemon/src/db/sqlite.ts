@@ -1,6 +1,8 @@
 import type Database from "better-sqlite3";
 import { createRequire } from "node:module";
+import type { TaskModelChoice } from "@myagent/protocol-sdk";
 import { daemonConfig } from "../config.js";
+import type { TaskModelSelection } from "../orchestrator/dag-engine.js";
 
 const nodeRequire = createRequire(import.meta.url);
 
@@ -69,6 +71,14 @@ export interface PersistedLogicalModelRow {
   context_window: number;
   fallback_ids: string;
   created_at: number;
+}
+
+export interface TaskRoundExecution {
+  prompt: string;
+  expertId?: string;
+  attachmentIds: string[];
+  modelChoice?: TaskModelChoice;
+  modelSelection?: TaskModelSelection;
 }
 
 class DaemonDatabase {
@@ -160,6 +170,13 @@ class DaemonDatabase {
         task_id TEXT NOT NULL,
         event_json TEXT NOT NULL,
         created_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS task_rounds (
+        task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+        round INTEGER NOT NULL,
+        execution TEXT NOT NULL,
+        PRIMARY KEY (task_id, round)
       );
 
       CREATE INDEX IF NOT EXISTS idx_task_events_task ON task_events(task_id, seq);
@@ -360,6 +377,16 @@ class DaemonDatabase {
     this.db.prepare("DELETE FROM logical_models WHERE id = ?").run(id);
   }
 
+  public saveModelWithEndpoint(
+    model: Omit<PersistedLogicalModelRow, "created_at">,
+    endpoint: Omit<PersistedEndpointRow, "created_at">
+  ) {
+    this.db.transaction(() => {
+      this.upsertLogicalModel(model);
+      this.upsertEndpoint(endpoint);
+    })();
+  }
+
   public listPersistedEndpoints(): PersistedEndpointRow[] {
     return this.db.prepare("SELECT * FROM model_endpoints ORDER BY created_at ASC").all() as PersistedEndpointRow[];
   }
@@ -507,34 +534,38 @@ class DaemonDatabase {
     attachmentIds?: string[];
     groupId?: string;
     botId?: string;
+    execution?: TaskRoundExecution;
   }) {
-    const now = Date.now();
-    this.db
-      .prepare(
-        `INSERT INTO tasks (id, prompt, workspace_path, status, isolation, worktree_path, branch_name, base_ref, worktree_state, priority, claimed_by, parent_task_id, claim_mode, expert_id, attachment_ids, group_id, bot_id, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      )
-      .run(
-        record.id,
-        record.prompt,
-        record.workspacePath,
-        record.status ?? "running",
-        record.isolation ?? "local",
-        record.worktreePath ?? null,
-        record.branchName ?? null,
-        record.baseRef ?? null,
-        record.worktreeState ?? null,
-        record.priority ?? 0,
-        record.claimedBy ?? null,
-        record.parentTaskId ?? null,
-        record.claimMode ?? "auto",
-        record.expertId ?? null,
-        record.attachmentIds && record.attachmentIds.length > 0 ? JSON.stringify(record.attachmentIds) : null,
-        record.groupId ?? null,
-        record.botId ?? null,
-        now,
-        now
-      );
+    this.db.transaction(() => {
+      const now = Date.now();
+      this.db
+        .prepare(
+          `INSERT INTO tasks (id, prompt, workspace_path, status, isolation, worktree_path, branch_name, base_ref, worktree_state, priority, claimed_by, parent_task_id, claim_mode, expert_id, attachment_ids, group_id, bot_id, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          record.id,
+          record.prompt,
+          record.workspacePath,
+          record.status ?? "running",
+          record.isolation ?? "local",
+          record.worktreePath ?? null,
+          record.branchName ?? null,
+          record.baseRef ?? null,
+          record.worktreeState ?? null,
+          record.priority ?? 0,
+          record.claimedBy ?? null,
+          record.parentTaskId ?? null,
+          record.claimMode ?? "auto",
+          record.expertId ?? null,
+          record.attachmentIds && record.attachmentIds.length > 0 ? JSON.stringify(record.attachmentIds) : null,
+          record.groupId ?? null,
+          record.botId ?? null,
+          now,
+          now
+        );
+      if (record.execution) this.saveTaskRound(record.id, 1, record.execution);
+    })();
   }
 
   public getTask(id: string): TaskRow | undefined {
@@ -545,11 +576,27 @@ class DaemonDatabase {
     this.db.prepare("UPDATE tasks SET worktree_state = ?, updated_at = ? WHERE id = ?").run(state, Date.now(), id);
   }
 
-  /** 同任务续跑：轮次 +1 并返回新轮次（用于节点 ID 命名空间隔离） */
-  public incrementTaskRound(id: string): number {
-    this.db.prepare("UPDATE tasks SET round = round + 1, updated_at = ? WHERE id = ?").run(Date.now(), id);
-    const row = this.db.prepare("SELECT round FROM tasks WHERE id = ?").get(id) as { round: number } | undefined;
-    return row?.round ?? 1;
+  private saveTaskRound(id: string, round: number, execution: TaskRoundExecution) {
+    this.db.prepare("INSERT INTO task_rounds (task_id, round, execution) VALUES (?, ?, ?)")
+      .run(id, round, JSON.stringify(execution));
+  }
+
+  public getTaskRound(id: string, round: number): TaskRoundExecution | undefined {
+    const row = this.db.prepare("SELECT execution FROM task_rounds WHERE task_id = ? AND round = ?")
+      .get(id, round) as { execution: string } | undefined;
+    return row ? JSON.parse(row.execution) as TaskRoundExecution : undefined;
+  }
+
+  public queueTaskFollowUp(id: string, previousRound: number, execution: TaskRoundExecution): number {
+    return this.db.transaction(() => {
+      const changed = this.db.prepare(
+        "UPDATE tasks SET round = round + 1, status = 'queued', claimed_by = NULL, updated_at = ? WHERE id = ? AND round = ? AND status NOT IN ('running', 'queued')"
+      ).run(Date.now(), id, previousRound);
+      if (!changed.changes) throw new Error("任务状态已变化，请刷新后续跑");
+      const round = previousRound + 1;
+      this.saveTaskRound(id, round, execution);
+      return round;
+    })();
   }
 
   public updateTaskStatus(id: string, status: "queued" | "running" | "completed" | "failed" | "cancelled" | "interrupted") {

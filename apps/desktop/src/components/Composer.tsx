@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
-import { ArrowUp, Bot, Folder, GitBranch, ImagePlus, Loader2, Monitor, Sparkles, Square, X } from "lucide-react";
-import type { ExpertConfig, LogicalModel } from "@myagent/protocol-sdk";
+import { ArrowUp, Bot, Folder, GitBranch, ImagePlus, Loader2, Monitor, Settings2, Sparkles, Square, X } from "lucide-react";
+import type { ExpertConfig, LogicalModel, TaskModelOption } from "@myagent/protocol-sdk";
+import { MODEL_GROUPS, modelUnavailableReason, taskModelSummary } from "../lib/task-models";
 import { baseName } from "../lib/workspace-types";
 import { MenuItem, Picker } from "./Picker";
 
@@ -24,8 +25,11 @@ export interface ComposerProps {
   expertId: string;
   onExpertChange: (v: string) => void;
   models: LogicalModel[];
+  taskModels: TaskModelOption[] | null;
   modelId: string;
+  modelName?: string;
   onModelChange: (v: string) => void;
+  onManageModels: () => void;
   /** new = 派发新任务（可选隔离模式）；followUp = 同任务续跑（目录/隔离已锁定） */
   mode: "new" | "followUp";
   isolation: "local" | "worktree";
@@ -57,8 +61,11 @@ export function Composer(props: ComposerProps) {
     expertId,
     onExpertChange,
     models,
+    taskModels,
     modelId,
+    modelName,
     onModelChange,
+    onManageModels,
     mode,
     isolation,
     onIsolationChange,
@@ -94,11 +101,21 @@ export function Composer(props: ComposerProps) {
     return () => observer.disconnect();
   }, [value]);
 
+  const hasImages = attachments.length > 0;
+  const selectedModel = taskModels?.find((model) => model.id === modelId);
+  const autoAvailable = taskModels?.some((model) =>
+    model.source === "official" && model.priceTier !== "premium" && !modelUnavailableReason(model, hasImages));
+  const autoUnavailable = hasImages ? "暂无支持图片的官方模型，请手动选择" : "暂无可用官方模型，请手动选择或添加模型";
+  const modelIssue = taskModels === null ? undefined
+    : !modelId ? (autoAvailable ? undefined : autoUnavailable)
+    : selectedModel ? modelUnavailableReason(selectedModel, hasImages) : "所选模型已不可用，请重新选择";
+
   const canSend =
     !disabled &&
     !submitting &&
     !running &&
     !attaching &&
+    !modelIssue &&
     (value.trim().length > 0 || attachments.length > 0) &&
     (mode === "followUp" || workspace.trim().length > 0);
 
@@ -123,7 +140,9 @@ export function Composer(props: ComposerProps) {
   };
 
   const expertLabel = expertId ? experts.find((x) => x.id === expertId)?.name ?? expertId : "自动匹配专家";
-  const modelLabel = modelId ? models.find((m) => m.id === modelId)?.displayName ?? modelId : "自动路由";
+  const modelLabel = modelId
+    ? selectedModel?.displayName ?? models.find((m) => m.id === modelId)?.displayName ?? modelName ?? "已选模型"
+    : "Auto";
 
   return (
     <div
@@ -308,19 +327,42 @@ export function Composer(props: ComposerProps) {
 
         <div className="spacer" />
 
-        <Picker icon={<Sparkles size={13} />} label={modelLabel} alignRight title="选择逻辑模型">
+        <Picker icon={<Sparkles size={13} />} label={modelLabel} alignRight menuClassName="task-model-menu" title="选择任务模型">
           {(close) => (
             <>
               <MenuItem
-                primary="自动路由"
-                sub="Orca 模型池按能力标签调度"
+                primary="Auto"
+                sub={taskModels === null ? "由执行引擎自动选择"
+                  : !autoAvailable ? autoUnavailable : "优先使用合适的低成本官方模型"}
+                disabled={taskModels !== null && !autoAvailable}
                 selected={!modelId}
                 onClick={() => {
                   onModelChange("");
                   close();
                 }}
               />
-              {models.map((m) => (
+              {taskModels !== null ? MODEL_GROUPS.map(({ source, label }) => (
+                <React.Fragment key={source}>
+                  <div className="model-menu-heading">{label}</div>
+                  {taskModels.filter((model) => model.source === source).map((model) => {
+                    const reason = modelUnavailableReason(model, hasImages);
+                    return (
+                      <MenuItem
+                        key={model.id}
+                        primary={model.displayName}
+                        sub={reason ?? taskModelSummary(model)}
+                        selected={model.id === modelId}
+                        disabled={Boolean(reason)}
+                        onClick={() => {
+                          onModelChange(model.id);
+                          close();
+                        }}
+                      />
+                    );
+                  })}
+                  {!taskModels.some((model) => model.source === source) && <div className="model-menu-empty">暂无模型</div>}
+                </React.Fragment>
+              )) : models.map((m) => (
                 <MenuItem
                   key={m.id}
                   primary={m.displayName}
@@ -332,6 +374,10 @@ export function Composer(props: ComposerProps) {
                   }}
                 />
               ))}
+              <MenuItem primary="管理模型" icon={<Settings2 size={14} />} onClick={() => {
+                close();
+                onManageModels();
+              }} />
             </>
           )}
         </Picker>
@@ -352,6 +398,7 @@ export function Composer(props: ComposerProps) {
           </button>
         )}
       </div>
+      {modelIssue && !disabled && !running && <p className="composer-model-note" role="status">{modelIssue}</p>}
     </div>
   );
 }

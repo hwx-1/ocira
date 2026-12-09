@@ -1866,3 +1866,47 @@ button {
   color: var(--text-tertiary);
   text-align: center;
 }
+
+/* Agent model selection and connection settings */
+.task-model-menu { min-width: min(272px, calc(100vw - 28px)); }
+.model-menu-heading {
+  margin-top: 5px;
+  padding: 7px 9px 3px;
+  color: var(--text-secondary);
+  font-size: 11px;
+  border-top: 1px solid var(--border);
+}
+.model-menu-empty { padding: 5px 9px; color: var(--text-tertiary); font-size: 12px; }
+.dropdown-item:disabled { opacity: .58; cursor: default; }
+.composer-model-note { margin: 4px 4px 0; font-size: 11.5px; color: var(--text-secondary); }
+.task-model-chip { max-width: 168px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.model-settings-group + .model-settings-group { margin-top: 18px; }
+.model-settings-heading, .model-settings-row, .personal-model-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.model-settings-heading { margin-bottom: 8px; }
+.model-settings-heading h3 { margin: 0; font-size: 13px; }
+.model-settings-row { border-top: 1px solid var(--border); padding: 9px 0; }
+.model-settings-row > div { min-width: 0; overflow-wrap: anywhere; }
+.model-settings-row button { flex-shrink: 0; }
+.personal-model-form { margin: 6px 0 12px; padding: 12px; border: 1px solid var(--border); border-radius: var(--radius-s); }
+.personal-model-form fieldset {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  border: 0;
+  padding: 0;
+  margin: 0;
+  min-width: 0;
+}
+.personal-model-form label { display: grid; gap: 4px; min-width: 0; font-size: 12px; }
+.personal-model-form .dropdown-input { width: 100%; }
+.personal-model-wide { grid-column: 1 / -1; }
+.personal-model-form .personal-model-check { display: flex; align-items: center; }
+.personal-model-actions { justify-content: flex-end; margin-top: 12px; }
+@media (max-width: 480px) {
+  .personal-model-form fieldset { grid-template-columns: minmax(0, 1fr); }
+}

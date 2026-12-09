@@ -76,6 +76,7 @@ async function api(pathname, { method = "GET", body, token, adminKey } = {}) {
 
 // ---------- mock OpenAI 兼容上游 ----------
 const USAGE = { prompt_tokens: 1200, completion_tokens: 800, total_tokens: 2000 };
+const attempts = [];
 const upstreamServer = createServer(async (req, res) => {
   if (req.method !== "POST" || !req.url.endsWith("/chat/completions")) {
     res.writeHead(404).end();
@@ -84,6 +85,17 @@ const upstreamServer = createServer(async (req, res) => {
   const chunks = [];
   for await (const c of req) chunks.push(c);
   const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  const prompt = body.messages?.[0]?.content;
+  const primary = req.headers.authorization === "Bearer mock-primary-key";
+  if (prompt === "测试首包前切换" || prompt === "测试首包后中断") {
+    attempts.push({ prompt, primary, model: body.model });
+    if (primary && body.stream) {
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      const delta = prompt === "测试首包后中断" ? { content: "已输出" } : { role: "assistant" };
+      res.end(`data: ${JSON.stringify({ choices: [{ delta, finish_reason: null }] })}\n\n`);
+      return;
+    }
+  }
   if (body.stream) {
     res.writeHead(200, { "Content-Type": "text/event-stream" });
     const chunkBase = { id: "chatcmpl-mock", object: "chat.completion.chunk", created: Math.floor(Date.now() / 1000), model: body.model };
@@ -111,7 +123,14 @@ await new Promise((r) => upstreamServer.listen(UPSTREAM_PORT, "127.0.0.1", r));
 const modelsConfig = path.join(tmpHome, "official-models.json");
 fs.writeFileSync(modelsConfig, JSON.stringify({
   models: [
-    { id: "test-paid", displayName: "计量测试模型", baseUrl: UPSTREAM, apiKey: "mock-platform-key", upstreamModel: "mock-upstream", inputPer1k: 2, outputPer1k: 8 },
+    {
+      id: "test-paid", displayName: "计量测试模型", capabilities: ["tool_use", "structured_output", "vision"],
+      priceTier: "low", inputPer1k: 2, outputPer1k: 8,
+      channels: [
+        { id: "primary", baseUrl: UPSTREAM, apiKey: "mock-primary-key", upstreamModel: "mock-upstream" },
+        { id: "backup", baseUrl: UPSTREAM, apiKey: "mock-backup-key", upstreamModel: "mock-upstream" }
+      ]
+    },
     { id: "test-free", displayName: "免费测试模型", baseUrl: UPSTREAM, apiKey: "mock-platform-key", upstreamModel: "mock-upstream", inputPer1k: 0, outputPer1k: 0 }
   ]
 }));
@@ -167,8 +186,9 @@ async function main() {
   const token = session.accessToken;
   const plans = await api("/v1/billing/plans");
   assert(plans.data.plans?.length === 3, "套餐目录返回 free/pro/team");
-  const ov0 = await overview(token);
-  assert(ov0.plan.id === "free" && ov0.balance === 100_000, "免费档自动开户并发放 10 万算力点", JSON.stringify(ov0));
+  const [ov0, concurrentOverview] = await Promise.all([overview(token), overview(token)]);
+  assert(ov0.plan.id === "free" && ov0.balance === 100_000 && concurrentOverview.balance === 100_000,
+    "并发开户只发放一次免费档算力点", JSON.stringify(ov0));
   assert(ov0.pricing.length === 2 && ov0.pricing.find((p) => p.modelId === "test-free")?.free === true, "模型费率公示（含免费档）");
 
   console.log("— 阶段 2：管理端与兑换码");
@@ -262,6 +282,26 @@ async function main() {
   const ledger = await api("/v1/billing/ledger?limit=100", { token });
   const kinds = new Set(ledger.data.ledger.map((l) => l.kind));
   assert(["grant", "redeem", "usage", "adjust"].every((k) => kinds.has(k)), "账本四类流水齐全（发放/兑换/扣减/调账）");
+
+  console.log("— 阶段 7：首包前的同模型通道切换");
+  const chatStream = (content) => api("/v1/ai/chat/completions", {
+    token, body: { model: "test-paid", stream: true, messages: [{ role: "user", content }] }
+  });
+  const beforeFallback = await overview(token);
+  const fallback = await chatStream("测试首包前切换");
+  const fallbackAttempts = attempts.filter((attempt) => attempt.prompt === "测试首包前切换");
+  assert(fallback.data.raw.includes("你好") && fallback.data.raw.includes("[DONE]")
+    && fallbackAttempts.length === 2 && fallbackAttempts[0].primary && !fallbackAttempts[1].primary
+    && fallbackAttempts.every((attempt) => attempt.model === "mock-upstream"), "首个有效 SSE 事件前切换至同型号备用通道");
+  const afterFallback = await overview(token);
+  assert(afterFallback.balance === beforeFallback.balance - 9
+    && afterFallback.usage30d.requests === beforeFallback.usage30d.requests + 1, "通道切换只记一笔用量和扣点");
+
+  await sleep(5100); // 主通道冷却结束，再单独模拟已发送内容后的断流。
+  const broken = await chatStream("测试首包后中断");
+  assert(broken.data.raw.includes("已输出") && broken.data.raw.includes("myagent_gateway_error")
+    && attempts.filter((attempt) => attempt.prompt === "测试首包后中断").length === 1,
+  "首包已发送时返回流式错误，避免重放");
 
   console.log(`\n🎉 计费全链路冒烟通过：${passed} 项断言全绿\n`);
 }

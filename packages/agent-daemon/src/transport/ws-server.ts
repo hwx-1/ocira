@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { WebSocketServer, WebSocket } from "ws";
 import type { CoreMessage } from "ai";
-import { AUTH_RPC_ERRORS, ChatSendInputSchema, RpcRequestSchema, type BotInfo, type GroupInfo, type GroupMemberState, type SystemToolName } from "@myagent/protocol-sdk";
+import { AUTH_RPC_ERRORS, ChatSendInputSchema, RpcRequestSchema, TaskModelChoiceSchema, type BotInfo, type GroupInfo, type GroupMemberState, type SystemToolName } from "@myagent/protocol-sdk";
 import { AuthRpcError, authService } from "../auth/service.js";
 import { daemonConfig } from "../config.js";
 import { daemonDb, type BotRow, type GroupRow, type TaskRow } from "../db/sqlite.js";
@@ -525,16 +525,24 @@ export class DaemonControlHub {
             const saved = expertRegistry.saveExpertToDisk(params);
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: saved }));
           } else if (method === "models.snapshot") {
+            await modelPool.syncOfficialModels();
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: modelPool.getSnapshot() }));
+          } else if (method === "models.addPersonal") {
+            const snap = await modelPool.addPersonalModel(params);
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: snap }));
+            this.broadcast({ type: "models.updated" });
           } else if (method === "models.addEndpoint") {
             const snap = modelPool.addAndPersistEndpoint(params);
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: snap }));
+            this.broadcast({ type: "models.updated" });
           } else if (method === "models.toggleEndpoint") {
             const snap = modelPool.toggleEndpoint(String(params.endpointId), Boolean(params.enabled));
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: snap }));
+            this.broadcast({ type: "models.updated" });
           } else if (method === "models.deleteEndpoint") {
             const snap = modelPool.deleteEndpoint(String(params.endpointId));
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: snap }));
+            this.broadcast({ type: "models.updated" });
           } else if (method === "models.probeEndpoint") {
             const res = await modelPool.probeEndpoint(String(params.endpointId));
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: res }));
@@ -881,10 +889,16 @@ export class DaemonControlHub {
           } else if (method === "task.list") {
             const limit = Number(params.limit || 50);
             const rows = daemonDb.listTasks(limit) as (TaskRow & { attachmentIdsJson?: string | null })[];
-            const tasks = rows.map((r) => ({
-              ...r,
-              attachmentIds: r.attachmentIdsJson ? (JSON.parse(r.attachmentIdsJson) as string[]) : []
-            }));
+            const tasks = rows.map((r) => {
+              const execution = daemonDb.getTaskRound(r.id, r.round);
+              return {
+                ...r,
+                attachmentIds: r.attachmentIdsJson ? (JSON.parse(r.attachmentIdsJson) as string[]) : [],
+                modelChoice: execution?.modelChoice,
+                modelName: execution?.modelSelection?.displayName,
+                modelSource: execution?.modelSelection?.source
+              };
+            });
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: tasks }));
           } else if (method === "job.list") {
             const jobs = daemonDb.listJobs(params.taskId ? String(params.taskId) : undefined, Number(params.limit || 50));
@@ -909,14 +923,19 @@ export class DaemonControlHub {
             const workspace = String(params.workspace || process.cwd());
             const expertId = params.expertId ? String(params.expertId) : undefined;
             const isolation = params.isolation === "worktree" ? "worktree" : "local";
-            const modelSelection = params.preferredModelId
-              ? { preferredModelId: String(params.preferredModelId), strict: Boolean(params.strict) }
-              : undefined;
             const attachmentIds = Array.isArray(params.attachmentIds) ? params.attachmentIds.map(String) : [];
             if (attachmentIds.length > 0) requireAttachments(attachmentIds);
+            const modelChoice = params.modelChoice === undefined ? undefined : TaskModelChoiceSchema.parse(params.modelChoice);
+            const modelSelection: TaskModelSelection | undefined = modelChoice
+              ? await modelPool.selectTaskModel(modelChoice, attachmentIds.length > 0)
+              : params.preferredModelId
+                ? { preferredModelId: String(params.preferredModelId), strict: Boolean(params.strict) }
+                : undefined;
 
             // 派发即注册项目：侧栏多项目列表与任务分组共用同一事实来源
             const projectPath = path.resolve(workspace);
+            const memory = buildMemoryContext(projectPath);
+            const effectivePrompt = memory ? `${memory}\n\n【任务指令】${prompt}` : prompt;
             if (!daemonDb.listProjects().some((p) => p.path === projectPath)) {
               const name = path.basename(projectPath);
               daemonDb.addProject(projectPath, name);
@@ -931,13 +950,16 @@ export class DaemonControlHub {
             daemonDb.createTask({
               id: taskId,
               prompt,
+              status: "queued",
               workspacePath: workspace,
               isolation,
               worktreePath: worktree?.worktreePath,
               branchName: worktree?.branch,
               baseRef: worktree?.baseRef,
               worktreeState: worktree ? "active" : undefined,
-              attachmentIds
+              attachmentIds,
+              expertId,
+              execution: { prompt: effectivePrompt, expertId, attachmentIds, modelChoice, modelSelection }
             });
             if (worktree) {
               this.broadcast({
@@ -948,10 +970,11 @@ export class DaemonControlHub {
                 baseRef: worktree.baseRef
               });
             }
-            const memory = buildMemoryContext(projectPath);
-            const effectivePrompt = memory ? `${memory}\n\n【任务指令】${prompt}` : prompt;
             const status = this.launchTask(taskId, effectivePrompt, worktree?.worktreePath ?? workspace, expertId, modelSelection, 1, attachmentIds);
-            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { taskId, status, isolation, branch: worktree?.branch } }));
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: {
+              taskId, status, isolation, branch: worktree?.branch, modelChoice,
+              modelName: modelSelection?.displayName, modelSource: modelSelection?.source
+            } }));
           } else if (method === "task.followUp") {
             const taskId = String(params.taskId || "");
             const prompt = String(params.prompt || "").trim();
@@ -969,19 +992,27 @@ export class DaemonControlHub {
               throw new Error("隔离工作树目录已不存在（可能被手动清理），请新建任务");
             }
             const expertId = params.expertId ? String(params.expertId) : undefined;
-            const modelSelection = params.preferredModelId
-              ? { preferredModelId: String(params.preferredModelId), strict: Boolean(params.strict) }
-              : undefined;
-
-            const round = daemonDb.incrementTaskRound(taskId);
             const attachmentIds = Array.isArray(params.attachmentIds) ? params.attachmentIds.map(String) : [];
             if (attachmentIds.length > 0) requireAttachments(attachmentIds);
+            const modelChoice = params.modelChoice !== undefined
+              ? TaskModelChoiceSchema.parse(params.modelChoice)
+              : params.preferredModelId ? undefined : daemonDb.getTaskRound(taskId, task.round)?.modelChoice;
+            const modelSelection: TaskModelSelection | undefined = modelChoice
+              ? await modelPool.selectTaskModel(modelChoice, attachmentIds.length > 0)
+              : params.preferredModelId
+                ? { preferredModelId: String(params.preferredModelId), strict: Boolean(params.strict) }
+                : undefined;
             const memory = buildMemoryContext(path.resolve(task.workspacePath));
-            const enrichedPrompt = this.buildFollowUpContext(task, prompt, round);
+            const enrichedPrompt = this.buildFollowUpContext(task, prompt, task.round + 1);
             const effectivePrompt = memory ? `${memory}\n\n${enrichedPrompt}` : enrichedPrompt;
+            const round = daemonDb.queueTaskFollowUp(taskId, task.round, {
+              prompt: effectivePrompt, expertId, attachmentIds, modelChoice, modelSelection
+            });
             this.broadcast({ type: "task.follow_up", taskId, prompt, round });
             const status = this.launchTask(taskId, effectivePrompt, executionRoot, expertId, modelSelection, round, attachmentIds);
-            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { taskId, round, status } }));
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: {
+              taskId, round, status, modelChoice, modelName: modelSelection?.displayName, modelSource: modelSelection?.source
+            } }));
           } else if (method === "worktree.diff") {
             const task = this.requireWorktreeTask(String(params.taskId || ""));
             const info = this.worktreeInfoOf(task);
@@ -1090,7 +1121,7 @@ export class DaemonControlHub {
               if (!set) this.queueClaims.set(ws, (set = new Set()));
               set.add(claimed.id);
               this.broadcast({ type: "task.claimed", taskId: claimed.id, workerId });
-              const status = this.launchTask(claimed.id, claimed.prompt, claimed.worktreePath ?? claimed.workspacePath, claimed.expertId ?? undefined);
+              const status = this.launchQueuedTask(claimed);
               ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { claimed: true, taskId: claimed.id, status, prompt: claimed.prompt } }));
             }
           } else if (method === "task.release") {
@@ -1127,7 +1158,7 @@ export class DaemonControlHub {
       if (ok) {
         console.log(`🚀 [Agent Daemon] 启动成功 | 模式: ${daemonConfig.mode} | 沙箱: ${daemonConfig.sandboxMode} | 监听: ws://${daemonConfig.host}:${daemonConfig.port}`);
         // 启动稍后恢复消化持久化积压队列（等 index.ts 的重启清理先完成）
-        setTimeout(() => this.pumpQueue(), 500);
+        setTimeout(() => void modelPool.syncOfficialModels().then(() => this.pumpQueue()), 500);
       }
     });
   }
@@ -1142,8 +1173,17 @@ export class DaemonControlHub {
       const claimed = daemonDb.claimNextTask("auto", [...this.activeTasks.keys()], true);
       if (!claimed) break;
       this.broadcast({ type: "task.claimed", taskId: claimed.id, workerId: "auto" });
-      this.launchTask(claimed.id, claimed.prompt, claimed.worktreePath ?? claimed.workspacePath, claimed.expertId ?? undefined);
+      this.launchQueuedTask(claimed);
     }
+  }
+
+  private launchQueuedTask(task: TaskRow) {
+    const execution = daemonDb.getTaskRound(task.id, task.round);
+    return this.launchTask(
+      task.id, execution?.prompt ?? task.prompt, task.worktreePath ?? task.workspacePath,
+      execution ? execution.expertId : task.expertId ?? undefined, execution?.modelSelection, task.round,
+      execution?.attachmentIds ?? (task.attachmentIdsJson ? JSON.parse(task.attachmentIdsJson) as string[] : [])
+    );
   }
 
   /**
@@ -1168,6 +1208,7 @@ export class DaemonControlHub {
   private spawnSubTask(params: { parentTaskId: string; workspaceRoot: string; prompt: string; expertId?: string; priority?: number }) {
     const childId = `task_${randomUUID().slice(0, 8)}`;
     const parent = daemonDb.getTask(params.parentTaskId);
+    const execution = parent ? daemonDb.getTaskRound(parent.id, parent.round) : undefined;
     const priority = Math.max(0, Math.min(10, params.priority ?? Math.min(10, (parent?.priority ?? 0) + 1)));
     daemonDb.createTask({
       id: childId,
@@ -1177,7 +1218,11 @@ export class DaemonControlHub {
       priority,
       parentTaskId: params.parentTaskId,
       claimMode: "auto",
-      expertId: params.expertId
+      expertId: params.expertId,
+      execution: execution?.modelChoice ? {
+        prompt: params.prompt, expertId: params.expertId, attachmentIds: [],
+        modelChoice: execution.modelChoice, modelSelection: execution.modelSelection
+      } : undefined
     });
     this.broadcast({ type: "task.enqueued", taskId: childId, prompt: params.prompt, priority, claimMode: "auto", parentTaskId: params.parentTaskId });
     this.pumpQueue();
@@ -1263,10 +1308,18 @@ export class DaemonControlHub {
       // 图片附件：先经视觉模型分析，把结构化描述并入主控上下文后再编排。
       // 分析步骤与编排同处一条 Promise 链，失败也走统一的 catch/finally（终态 + 释放槽位）
       const run = async () => {
+        if (modelSelection?.source === "official") await modelPool.syncOfficialModels();
+        if (modelSelection?.displayName) {
+          this.broadcast({
+            type: "task.model_selected", taskId, round,
+            modelName: modelSelection.displayName, modelSource: modelSelection.source,
+            modelId: modelSelection.actualModelName
+          });
+        }
         let finalPrompt = prompt;
         if (attachmentIds.length > 0) {
           const rows = requireAttachments(attachmentIds);
-          const summary = await analyzeImages(rows, prompt, controller.signal);
+          const summary = await analyzeImages(rows, prompt, controller.signal, modelSelection);
           finalPrompt = `【附件图片分析（视觉模型产出，共 ${rows.length} 张）】\n${summary}\n\n${prompt}`;
           this.broadcast({ type: "task.vision_analyzed", taskId, summary: summary.slice(0, 2000), attachmentIds });
         }

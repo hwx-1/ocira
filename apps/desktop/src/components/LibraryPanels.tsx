@@ -1,8 +1,9 @@
 import React from "react";
 import { Bot, Brain, Check, Cpu, Loader2, Package, Pencil, Plus, RefreshCw, Shapes, Trash2, X } from "lucide-react";
-import type { ExpertConfig, LogicalModel } from "@myagent/protocol-sdk";
+import type { AddPersonalModelInput, ExpertConfig, LogicalModel, TaskModelOption } from "@myagent/protocol-sdk";
 import type { BotInfo, MemoryEntry, PluginInfo, ProjectInfo } from "../lib/workspace-types";
 import { baseName } from "../lib/workspace-types";
+import { MODEL_GROUPS, taskModelSummary } from "../lib/task-models";
 
 interface PanelProps {
   onClose: () => void;
@@ -73,7 +74,141 @@ export function ExpertsPanel({ experts, onClose, onRefresh }: PanelProps & { exp
   );
 }
 
-export function ModelsPanel({ models, onClose, onRefresh }: PanelProps & { models: LogicalModel[] }) {
+const PERSONAL_PROVIDERS = {
+  "openai-compatible": { label: "OpenAI 兼容", url: "https://api.openai.com/v1" },
+  anthropic: { label: "Anthropic", url: "https://api.anthropic.com/v1" },
+  google: { label: "Google Gemini", url: "https://generativelanguage.googleapis.com/v1beta" }
+};
+
+export function ModelsPanel({ models, taskModels, onAddPersonal, onToggle, onClose, onRefresh }: PanelProps & {
+  models: LogicalModel[];
+  taskModels: TaskModelOption[] | null;
+  onAddPersonal: (input: AddPersonalModelInput) => Promise<void>;
+  onToggle: (id: string, enabled: boolean) => Promise<void>;
+}) {
+  const [adding, setAdding] = React.useState(false);
+  const [draft, setDraft] = React.useState<AddPersonalModelInput>({
+    providerType: "openai-compatible", baseUrl: PERSONAL_PROVIDERS["openai-compatible"].url,
+    displayName: "", actualModelName: "", apiKey: "", vision: false
+  });
+  const [busy, setBusy] = React.useState<string | null>(null);
+  const [error, setError] = React.useState<string | null>(null);
+  const [success, setSuccess] = React.useState<string | null>(null);
+
+  const save = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (busy) return;
+    setBusy("add");
+    setError(null);
+    setSuccess(null);
+    try {
+      await onAddPersonal(draft);
+      setSuccess(`${draft.displayName} 已通过验证，可以在任务输入框中选择。`);
+      setDraft((prev) => ({ ...prev, displayName: "", actualModelName: "", apiKey: "", vision: false }));
+      setAdding(false);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const toggle = async (model: TaskModelOption) => {
+    setBusy(model.id);
+    setError(null);
+    setSuccess(null);
+    try {
+      await onToggle(model.id, !model.enabled);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  if (taskModels !== null) {
+    return (
+      <ModalShell title="模型" icon={<Cpu size={16} />} onClose={onClose} onRefresh={onRefresh}>
+        {error && <p className="settings-note err" role="alert">{error}</p>}
+        {success && <p className="settings-note ok" role="status">{success}</p>}
+        {MODEL_GROUPS.map(({ source, label }) => (
+          <section className="model-settings-group" key={source}>
+            <div className="model-settings-heading">
+              <h3>{label}</h3>
+              {source === "byok" && !adding && (
+                <button type="button" className="btn" onClick={() => { setAdding(true); setError(null); setSuccess(null); }}>
+                  <Plus size={13} /> 添加模型
+                </button>
+              )}
+            </div>
+            {source === "byok" && adding && (
+              <form className="personal-model-form" onSubmit={(event) => void save(event)}>
+                <fieldset disabled={busy !== null}>
+                  <label>名称
+                    <input className="dropdown-input" required maxLength={128} value={draft.displayName}
+                      onChange={(e) => setDraft({ ...draft, displayName: e.target.value })} />
+                  </label>
+                  <label>协议
+                    <select className="dropdown-input" value={draft.providerType} onChange={(e) => {
+                      const providerType = e.target.value as keyof typeof PERSONAL_PROVIDERS;
+                      setDraft({ ...draft, providerType, baseUrl: PERSONAL_PROVIDERS[providerType].url });
+                    }}>
+                      {Object.entries(PERSONAL_PROVIDERS).map(([id, provider]) => <option key={id} value={id}>{provider.label}</option>)}
+                    </select>
+                  </label>
+                  <label className="personal-model-wide">API 地址
+                    <input className="dropdown-input" required type="url" value={draft.baseUrl}
+                      onChange={(e) => setDraft({ ...draft, baseUrl: e.target.value })} />
+                  </label>
+                  <label>模型 ID
+                    <input className="dropdown-input" required maxLength={256} value={draft.actualModelName}
+                      onChange={(e) => setDraft({ ...draft, actualModelName: e.target.value })} />
+                  </label>
+                  <label>API Key
+                    <input className="dropdown-input" required type="password" autoComplete="new-password" value={draft.apiKey}
+                      onChange={(e) => setDraft({ ...draft, apiKey: e.target.value })} />
+                  </label>
+                  <label className="personal-model-check personal-model-wide">
+                    <input type="checkbox" checked={draft.vision} onChange={(e) => setDraft({ ...draft, vision: e.target.checked })} />
+                    支持图片输入
+                  </label>
+                </fieldset>
+                <div className="personal-model-actions">
+                  <button type="button" className="btn" disabled={busy !== null} onClick={() => {
+                    setAdding(false);
+                    setDraft((prev) => ({ ...prev, apiKey: "" }));
+                    setError(null);
+                  }}>取消</button>
+                  <button type="submit" className="btn btn-primary" disabled={busy !== null}>
+                    {busy === "add" && <Loader2 size={13} className="spin" />}
+                    {busy === "add" ? "正在验证模型" : "测试并添加"}
+                  </button>
+                </div>
+              </form>
+            )}
+            {taskModels.filter((model) => model.source === source).map((model) => (
+              <div className="model-settings-row" key={model.id}>
+                <div>
+                  <strong>{model.displayName}</strong>
+                  <div className="lc-meta">{model.unavailableReason ?? taskModelSummary(model)}</div>
+                </div>
+                {source === "byok" && (
+                  <button type="button" className="btn" disabled={busy !== null} onClick={() => void toggle(model)}
+                    aria-label={`${model.enabled ? "停用" : "启用"} ${model.displayName}`}>
+                    {model.enabled ? "停用" : "启用"}
+                  </button>
+                )}
+              </div>
+            ))}
+            {!taskModels.some((model) => model.source === source) && (source === "official" || !adding) && (
+              <p className="settings-note">{source === "official" ? "当前引擎没有同步到官方模型。" : "添加自己的 API Key 即可在任务中选择。"}</p>
+            )}
+          </section>
+        ))}
+      </ModalShell>
+    );
+  }
+
   return (
     <ModalShell title={`模型池（${models.length}）`} icon={<Cpu size={16} color="#5d5d5d" />} onClose={onClose} onRefresh={onRefresh}>
       {models.length === 0 && <p style={{ color: "#8f8f8f", fontSize: 12.5 }}>模型池为空，请在 Web 工作台「模型池管理」中接入通道。</p>}

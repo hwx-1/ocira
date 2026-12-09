@@ -84,19 +84,27 @@ export class BillingService {
     const paidExpired =
       current.plan_id !== "free" && current.plan_expires_at !== null && num(current.plan_expires_at) <= now;
     if (paidExpired) {
-      await this.db.query(
-        "UPDATE billing_accounts SET plan_id = 'free', plan_expires_at = NULL, period_started_at = 0, updated_at = $2 WHERE user_id = $1",
+      const rows = await this.db.query<BillingAccountRow>(
+        `UPDATE billing_accounts SET plan_id = 'free', plan_expires_at = NULL, period_started_at = 0, updated_at = $2
+         WHERE user_id = $1 AND plan_id <> 'free' AND plan_expires_at <= $2 RETURNING *`,
         [userId, now]
       );
-      current = { ...current, plan_id: "free", plan_expires_at: null, period_started_at: 0 };
+      current = rows[0] ?? await this.ensureAccount(userId);
     }
 
     const plan = getPlan(current.plan_id);
     if (now - num(current.period_started_at) >= plan.periodDays * DAY_MS) {
-      const balanceAfter = await this.atomicAdd(userId, plan.periodCredits);
-      await this.db.query("UPDATE billing_accounts SET period_started_at = $2, updated_at = $2 WHERE user_id = $1", [userId, now]);
-      await this.appendLedger(userId, "grant", plan.periodCredits, balanceAfter, null, `${plan.name}周期发放`);
-      current = { ...current, balance: balanceAfter, period_started_at: now };
+      const rows = await this.db.query<BillingAccountRow>(
+        `WITH grant_credits AS (
+           UPDATE billing_accounts SET balance = balance + $3, period_started_at = $2, updated_at = $2
+           WHERE user_id = $1 AND plan_id = $4 AND period_started_at = $5 RETURNING *
+         ), ledger AS (
+           INSERT INTO billing_ledger (id, user_id, kind, amount, balance_after, note, created_at)
+           SELECT $6, user_id, 'grant', $3, balance, $7, $2 FROM grant_credits
+         ) SELECT * FROM grant_credits`,
+        [userId, now, plan.periodCredits, plan.id, num(current.period_started_at), randomId("led"), `${plan.name}周期发放`]
+      );
+      current = rows[0] ?? await this.ensureAccount(userId);
     }
     return current;
   }
@@ -192,15 +200,9 @@ export class BillingService {
     }
   }
 
-  /** 请求后扣减（原子，允许小幅透支，下次预检拦截）并落账本 */
-  public async charge(userId: string, credits: number, usageId: string, note: string): Promise<number> {
-    if (credits <= 0) return num((await this.ensureAccount(userId)).balance);
-    const balanceAfter = await this.atomicAdd(userId, -credits);
-    await this.appendLedger(userId, "usage", -credits, balanceAfter, usageId, note);
-    return balanceAfter;
-  }
-
-  public async recordUsage(row: {
+  /** 一次推理请求的用量、余额与账本一起提交。相同请求 ID 重试结算时只扣一次。 */
+  public async settleUsage(row: {
+    id: string;
     userId: string;
     modelId: string;
     upstreamModel: string;
@@ -209,14 +211,22 @@ export class BillingService {
     credits: number;
     latencyMs: number;
     status: "ok" | "upstream_error" | "aborted";
-  }): Promise<string> {
-    const id = randomId("use");
+  }): Promise<void> {
     await this.db.query(
-      `INSERT INTO ai_usage_logs (id, user_id, model_id, upstream_model, input_tokens, output_tokens, credits, latency_ms, status, created_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
-      [id, row.userId, row.modelId, row.upstreamModel, row.inputTokens, row.outputTokens, row.credits, row.latencyMs, row.status, Date.now()]
+      `WITH usage AS (
+         INSERT INTO ai_usage_logs (id, user_id, model_id, upstream_model, input_tokens, output_tokens, credits, latency_ms, status, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+         ON CONFLICT (id) DO NOTHING RETURNING id, user_id, credits, created_at
+       ), debit AS (
+         UPDATE billing_accounts AS account SET balance = account.balance - usage.credits, updated_at = usage.created_at
+         FROM usage WHERE account.user_id = usage.user_id AND usage.credits > 0
+         RETURNING account.user_id, account.balance, usage.id, usage.credits, usage.created_at
+       )
+       INSERT INTO billing_ledger (id, user_id, kind, amount, balance_after, ref_id, note, created_at)
+       SELECT $11, user_id, 'usage', -credits, balance, id, $12, created_at FROM debit`,
+      [row.id, row.userId, row.modelId, row.upstreamModel, row.inputTokens, row.outputTokens, row.credits,
+        row.latencyMs, row.status, Date.now(), randomId("led"), `${row.modelId} 用量扣减`]
     );
-    return id;
   }
 
   // ---------- 兑换码 ----------

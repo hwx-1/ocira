@@ -79,6 +79,11 @@ export function TaskThread(props: TaskThreadProps) {
           {task.prompt}
         </span>
         <span className="header-sub">{baseName(task.workspacePath)}</span>
+        {task.modelName && (
+          <span className="chip chip-gray task-model-chip" title={task.modelSource === "official" ? "本轮使用官方模型" : "本轮使用自带 Key"}>
+            {task.modelName}
+          </span>
+        )}
         {task.isolation === "worktree" && task.branchName && (
           <span className="chip chip-gray" title={`隔离分支: ${task.branchName}`}>
             <GitBranch size={10} />

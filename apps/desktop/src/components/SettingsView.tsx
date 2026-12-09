@@ -15,6 +15,7 @@ interface SettingsViewProps {
   overview: AccountOverview | null;
   disabled: boolean;
   onRefreshLocal: () => void;
+  onManageModels: () => void;
 }
 
 const ACCENTS: Array<{ id: DesktopPrefs["accent"]; label: string; color: string }> = [
@@ -34,7 +35,7 @@ function Stat({ value, label }: { value: string; label: string }) {
 }
 
 /** Codex 式个人页：账户 / 云账号额度与用量 / 个性化设置 */
-export function SettingsView({ overview, disabled, onRefreshLocal }: SettingsViewProps) {
+export function SettingsView({ overview, disabled, onRefreshLocal, onManageModels }: SettingsViewProps) {
   const [prefs, setPrefs] = useState<DesktopPrefs>(() => loadPrefs());
   const [session, setSession] = useState<CloudSession | null>(() => loadCloudSession());
   const [cloud, setCloud] = useState<BillingOverview | null>(null);
@@ -200,6 +201,14 @@ export function SettingsView({ overview, disabled, onRefreshLocal }: SettingsVie
             </div>
           )}
           {cloudError && <div className="settings-note err">{cloudError}</div>}
+        </section>
+
+        <section className="settings-card">
+          <div className="settings-card-head">
+            <h3>模型</h3>
+            <button type="button" className="btn" disabled={disabled} onClick={onManageModels}>管理模型</button>
+          </div>
+          <p className="settings-note">查看可用的官方模型，或添加自己的 API Key。</p>
         </section>
 
         <section className="settings-card">
