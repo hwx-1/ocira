@@ -12,6 +12,22 @@ interface OpenFile extends FsReadResult {
   draft: string;
 }
 
+/** 守护进程可能运行在 Windows（反斜杠路径），路径拼接与父子判断必须兼容两种分隔符 */
+function parentDir(path: string): string {
+  const idx = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));
+  return idx > 0 ? path.slice(0, idx) : "";
+}
+
+function joinPath(dir: string, name: string): string {
+  const sep = dir.includes("\\") ? "\\" : "/";
+  return `${dir.replace(/[/\\]+$/, "")}${sep}${name}`;
+}
+
+function isInside(child: string, dir: string): boolean {
+  const base = dir.replace(/[/\\]+$/, "");
+  return child === dir || child.startsWith(`${base}/`) || child.startsWith(`${base}\\`);
+}
+
 /** 云端文件视图：选目录 → 浏览树 → 真实读取 / 编辑改写 / 新建 / 重命名 / 删除（全部经 daemon 落盘） */
 export function FilesView({ projects, disabled }: FilesViewProps) {
   const [extraRoots, setExtraRoots] = useState<string[]>([]);
@@ -62,7 +78,7 @@ export function FilesView({ projects, disabled }: FilesViewProps) {
       setTree((prev) => {
         const next = { ...prev };
         for (const dir of Object.keys(next)) {
-          if (changed === dir || changed.startsWith(dir + "/")) void loadDir(dir);
+          if (isInside(changed, dir)) void loadDir(dir);
         }
         return next;
       });
@@ -138,7 +154,7 @@ export function FilesView({ projects, disabled }: FilesViewProps) {
 
   const createEntry = async () => {
     if (!creating || !createName.trim() || !activeRoot) return;
-    const full = `${activeRoot.replace(/\/$/, "")}/${createName.trim()}`;
+    const full = joinPath(activeRoot, createName.trim());
     setError(null);
     try {
       await daemonRpc.request("fs.create", { path: full, kind: creating });
@@ -153,10 +169,10 @@ export function FilesView({ projects, disabled }: FilesViewProps) {
 
   const doRename = async () => {
     if (!open || !renameName.trim()) return;
-    const parent = open.path.slice(0, open.path.lastIndexOf("/"));
+    const parent = parentDir(open.path);
     setError(null);
     try {
-      const res = await daemonRpc.request<{ path: string; newPath: string }>("fs.rename", { path: open.path, newPath: `${parent}/${renameName.trim()}` });
+      const res = await daemonRpc.request<{ path: string; newPath: string }>("fs.rename", { path: open.path, newPath: joinPath(parent, renameName.trim()) });
       setOpen({ ...open, path: res.newPath });
       setRenaming(false);
       await loadDir(parent);
@@ -171,7 +187,7 @@ export function FilesView({ projects, disabled }: FilesViewProps) {
     setError(null);
     try {
       await daemonRpc.request("fs.delete", { path: open.path, recursive: true });
-      const parent = open.path.slice(0, open.path.lastIndexOf("/"));
+      const parent = parentDir(open.path);
       setOpen(null);
       setDeleteArmed(false);
       await loadDir(parent);

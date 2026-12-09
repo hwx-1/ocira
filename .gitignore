@@ -23,6 +23,9 @@ DerivedData/
 # Logs
 *.log
 
+# TypeScript 增量编译缓存（每次 typecheck 都会变动，不入库）
+*.tsbuildinfo
+
 # 发布产物留档（大文件不入库）
 release/
 

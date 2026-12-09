@@ -51,7 +51,15 @@ export default function TermsPage() {
         可停止使用并联系我们删除账号。严重违反本条款的账号可能被暂停或终止。
       </p>
 
-      <h2 className="mt-8 text-lg font-semibold">6. 联系方式</h2>
+      <h2 className="mt-8 text-lg font-semibold">6. 计费与算力点</h2>
+      <ul className="mt-2 list-disc space-y-1 pl-6">
+        <li>本服务以“算力点”为统一计量单位：订阅套餐按周期发放算力点，云网关按模型费率（每 1K token 折算算力点）实时扣减。</li>
+        <li>套餐目录与价格以官网及登录后“账单与订阅”页公示为准；在线支付渠道开通前，付费套餐通过兑换码开通。</li>
+        <li>你自带模型密钥（BYOK）时，推理请求不经云网关，不消耗算力点。</li>
+        <li>算力点不可提现、不可转让；因本服务原因造成的误扣可联系我们核实后补发。</li>
+      </ul>
+
+      <h2 className="mt-8 text-lg font-semibold">7. 联系方式</h2>
       <p className="mt-2">
         任何疑问请联系：<a className="underline" href={`mailto:${CONTACT}`}>{CONTACT}</a>。
       </p>

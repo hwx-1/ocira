@@ -1,6 +1,7 @@
 "use client";
 
 import { useState } from "react";
+import Link from "next/link";
 import {
   ArrowRight,
   Check,
@@ -8,21 +9,13 @@ import {
   Cpu,
   Download,
   GitFork,
-  Laptop,
   Lock,
   ShieldAlert,
-  ShieldCheck,
-  Smartphone,
-  Zap
+  Smartphone
 } from "lucide-react";
 import { webConfig } from "@/lib/app-config";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-
-interface LandingShowcaseProps {
-  onEnterWorkspace: (tab: "chat" | "remote-daemon") => void;
-}
 
 const DEMO_DIFF_TEXT = [
   "--- a/src/middleware/auth.ts",
@@ -81,7 +74,7 @@ function DemoDiff() {
   );
 }
 
-export function LandingShowcase({ onEnterWorkspace }: LandingShowcaseProps) {
+export function LandingShowcase() {
   const [demoStep, setDemoStep] = useState<0 | 1 | 2>(0);
   const [demoDecision, setDemoDecision] = useState<"approved" | "rejected" | null>(null);
 
@@ -110,9 +103,11 @@ export function LandingShowcase({ onEnterWorkspace }: LandingShowcaseProps) {
         </p>
 
         <div className="mt-10 flex flex-wrap items-center justify-center gap-3">
-          <Button size="lg" onClick={() => onEnterWorkspace("chat")} className="gap-2 w-full sm:w-auto">
-            进入对话台
-            <ArrowRight className="h-4 w-4" />
+          <Button size="lg" asChild className="gap-2 w-full sm:w-auto">
+            <Link href="/app">
+              进入工作台
+              <ArrowRight className="h-4 w-4" />
+            </Link>
           </Button>
           <Button size="lg" variant="outline" asChild className="gap-2 w-full sm:w-auto">
             <a href={webConfig.downloads.macUniversal}>
@@ -225,9 +220,11 @@ export function LandingShowcase({ onEnterWorkspace }: LandingShowcaseProps) {
                     <p className="text-body text-muted-foreground">
                       桌面端触发高危命令或文件覆写时，移动端实时弹出补丁预览卡片，点击放行立即恢复执行。
                     </p>
-                    <Button size="sm" onClick={() => onEnterWorkspace("remote-daemon")} className="gap-1.5">
-                      <Smartphone className="h-3.5 w-3.5" />
-                      打开远程控制台
+                    <Button size="sm" asChild className="gap-1.5">
+                      <Link href="/app#console">
+                        <Smartphone className="h-3.5 w-3.5" />
+                        打开远程控制台
+                      </Link>
                     </Button>
                   </div>
                   <div className="space-y-2.5 rounded-lg border border-amber-200 bg-amber-50/50 p-4 md:col-span-7">
@@ -304,60 +301,7 @@ export function LandingShowcase({ onEnterWorkspace }: LandingShowcaseProps) {
         </div>
       </section>
 
-      {/* ==================== 双版本 ==================== */}
-      <section className="max-w-6xl mx-auto px-4 py-16">
-        <div className="max-w-2xl space-y-3">
-          <p className="text-caption font-medium text-muted-foreground">版本与定价</p>
-          <h2 className="text-display-sm font-semibold tracking-tight">云端全托管，开箱即用</h2>
-          <p className="text-lead text-muted-foreground">
-            引擎与模型池全部运行在云端，登录账号即可使用，按算力点计费。
-          </p>
-        </div>
-
-        <div className="mt-12 grid max-w-4xl gap-4 md:grid-cols-2">
-          <Card className="transition-[box-shadow,border-color] duration-150 hover:border-border-strong hover:shadow-popover">
-            <CardHeader>
-              <CardTitle className="flex items-center gap-2 text-title-sm">
-                <Laptop className="h-4 w-4" />
-                个人版
-              </CardTitle>
-              <CardDescription>云端引擎全托管，免费模型档满足日常轻量使用。</CardDescription>
-            </CardHeader>
-            <CardContent className="space-y-2 text-body text-foreground-secondary">
-              <div className="flex items-center gap-2"><CheckCircle2 className="h-4 w-4 text-emerald-600" /><span>云端引擎与沙箱执行</span></div>
-              <div className="flex items-center gap-2"><CheckCircle2 className="h-4 w-4 text-emerald-600" /><span>自定义 AI 专家 Markdown 配置</span></div>
-              <div className="flex items-center gap-2"><CheckCircle2 className="h-4 w-4 text-emerald-600" /><span>CLI / Web / 手机端远程审批</span></div>
-            </CardContent>
-          </Card>
-
-          <Card className="transition-[box-shadow,border-color] duration-150 hover:border-border-strong hover:shadow-popover">
-            <CardHeader>
-              <CardTitle className="flex items-center gap-2 text-title-sm">
-                <Zap className="h-4 w-4" />
-                云端商业版
-              </CardTitle>
-              <CardDescription>官方聚合模型池与公网穿透中继，开箱即用。</CardDescription>
-            </CardHeader>
-            <CardContent className="space-y-2 text-body text-foreground-secondary">
-              <div className="flex items-center gap-2"><CheckCircle2 className="h-4 w-4 text-emerald-600" /><span>多模型密钥托管与计费审计</span></div>
-              <div className="flex items-center gap-2"><CheckCircle2 className="h-4 w-4 text-emerald-600" /><span>跨设备实时审批中继服务</span></div>
-              <div className="flex items-center gap-2"><CheckCircle2 className="h-4 w-4 text-emerald-600" /><span>团队共享专家库与用量看板</span></div>
-            </CardContent>
-          </Card>
-        </div>
-      </section>
-
-      {/* ==================== 页脚 ==================== */}
-      <footer className="border-t border-border mt-8">
-        <div className="max-w-6xl mx-auto flex flex-col items-center gap-2 px-4 py-10 text-center">
-          <div className="flex items-center gap-2 text-body text-foreground">
-            <ShieldCheck className="h-4 w-4" />
-            <span className="font-semibold">Ocira</span>
-            <span className="text-muted-foreground">· 云端大脑与云端执行引擎</span>
-          </div>
-          <p className="text-caption text-muted-foreground">安全沙箱隔离规范 · 模型服务合规预留接口</p>
-        </div>
-      </footer>
+      {/* 定价与页脚由 page.tsx 组合（服务端组件：中继套餐目录 / 合规公示） */}
     </div>
   );
 }

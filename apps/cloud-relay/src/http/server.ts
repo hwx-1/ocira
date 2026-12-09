@@ -204,19 +204,25 @@ export function createHttpServer(accounts: AccountService, billing: BillingServi
       const url = new URL(ctx.req.url ?? "/", relayConfig.publicUrl);
       const code = url.searchParams.get("code") ?? "";
       const state = url.searchParams.get("state") ?? "";
-      const { otc, desktopFlowId } = await accounts.oauthCallback(ctx.params.provider, code, state, relayConfig.publicUrl);
-      if (desktopFlowId !== null) {
-        // 桌面浏览器授权：会话暂存供桌面轮询一次性取走，浏览器展示完成页
-        await accounts.completeDesktopFlow(desktopFlowId, otc);
-        ctx.res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-        ctx.res.end(
-          `<!doctype html><html lang="zh"><head><meta charset="utf-8"><title>授权完成</title><style>body{font-family:-apple-system,"PingFang SC",sans-serif;background:#f9f9f9;display:flex;align-items:center;justify-content:center;height:100vh;margin:0}.card{background:#fff;border:1px solid #e3e3e3;border-radius:16px;padding:36px 44px;text-align:center}h1{font-size:18px;margin:0 0 10px}p{font-size:13px;color:#5d5d5d;margin:0}</style></head><body><div class="card"><h1>授权完成</h1><p>可以关闭本页面，回到 Ocira 桌面端继续。</p></div></body></html>`
-        );
-        return;
+      const isDesktopFlow = state.startsWith("df.");
+      try {
+        const { otc, desktopFlowId } = await accounts.oauthCallback(ctx.params.provider, code, state, relayConfig.publicUrl);
+        if (desktopFlowId !== null) {
+          // 桌面浏览器授权：会话暂存供桌面轮询一次性取走，浏览器跳 Web 完成页
+          await accounts.completeDesktopFlow(desktopFlowId, otc);
+          ctx.res.writeHead(302, { Location: `${relayConfig.webAppUrl}/auth/desktop-done` });
+          ctx.res.end();
+          return;
+        }
+        // 回到 Web 工作台，用一次性 otc 兑换会话（token 不进 URL）
+        ctx.res.writeHead(302, { Location: `${relayConfig.webAppUrl}/app?otc=${otc}` });
+        ctx.res.end();
+      } catch {
+        // 授权失败也要给浏览器一个可读页面，不能把 JSON 错误体甩给用户
+        const target = isDesktopFlow ? `${relayConfig.webAppUrl}/auth/desktop-done?error=1` : `${relayConfig.webAppUrl}/login?error=oauth`;
+        ctx.res.writeHead(302, { Location: target });
+        ctx.res.end();
       }
-      // 回到 Web 账号页，用一次性 otc 兑换会话（token 不进 URL）
-      ctx.res.writeHead(302, { Location: `${relayConfig.webAppUrl}/?otc=${otc}#account` });
-      ctx.res.end();
     }),
     route("POST", "/v1/auth/oauth/exchange", async (ctx) => {
       assertRateLimit(ctx.req);

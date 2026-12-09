@@ -153,5 +153,13 @@ export function useDaemonChat(
     void send(lastUser.content, truncated);
   }, [isLoading, send]);
 
-  return { messages, input, handleInputChange, handleSubmit, isLoading, stop, error, reload };
+  const clear = useCallback(() => {
+    chatIdRef.current = null;
+    assistantIdRef.current = null;
+    setMessages([]);
+    setError(null);
+    setIsLoading(false);
+  }, []);
+
+  return { messages, input, handleInputChange, handleSubmit, isLoading, stop, error, reload, clear };
 }

@@ -456,15 +456,17 @@ class DaemonDatabase {
         input_tokens, cached_input_tokens, output_tokens, latency_ms, is_success, created_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
+    // 部分 OpenAI 兼容网关不回传 usage，SDK 会算出 NaN；better-sqlite3 把非有限数绑成 NULL 触发 NOT NULL 报错
+    const tokens = (v: number | undefined) => (Number.isFinite(v) ? Math.max(0, Math.trunc(v as number)) : 0);
     stmt.run(
       log.traceId,
       log.expertId,
       log.logicalModelId,
       log.endpointId,
-      log.inputTokens,
-      log.cachedInputTokens ?? 0,
-      log.outputTokens,
-      log.latencyMs,
+      tokens(log.inputTokens),
+      tokens(log.cachedInputTokens),
+      tokens(log.outputTokens),
+      tokens(log.latencyMs),
       log.isSuccess ? 1 : 0,
       Date.now()
     );

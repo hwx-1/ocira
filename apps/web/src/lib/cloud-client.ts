@@ -22,6 +22,9 @@ type EventListener = (event: ClientEvent) => void;
 type ConnectionListener = (connected: boolean) => void;
 type DevicesListener = (devices: CloudDevice[]) => void;
 
+/** 单次 RPC 超时：响应丢失时及时失败，避免调用方永久挂起 */
+const REQUEST_TIMEOUT_MS = 60_000;
+
 /** 连接级鉴权状态：required = 尚未登录云端账号 */
 export interface DaemonAuthState {
   required: boolean;
@@ -41,7 +44,10 @@ export type AgentRpcClient = { [K in keyof CloudRelayClient]: CloudRelayClient[K
 export class CloudRelayClient {
   private ws: WebSocket | null = null;
   private reqId = 1;
-  private pending = new Map<string, { resolve: (val: unknown) => void; reject: (err: unknown) => void }>();
+  private pending = new Map<
+    string,
+    { resolve: (val: unknown) => void; reject: (err: unknown) => void; timer: ReturnType<typeof setTimeout> }
+  >();
   private eventListeners = new Set<EventListener>();
   private connListeners = new Set<ConnectionListener>();
   private authListeners = new Set<AuthListener>();
@@ -55,6 +61,8 @@ export class CloudRelayClient {
   private connecting = false;
   private lastSeq = 0;
   private resyncing = false;
+  /** welcome/devices 已到达：首次置位业务可用（重连后重新等待） */
+  private announced = false;
 
   public connect() {
     void this.openSocket();
@@ -80,12 +88,11 @@ export class CloudRelayClient {
 
       this.ws.onopen = () => {
         this.reconnectDelay = 3000;
-        this.setAuthState({ required: false, initialized: true });
-        this.notifyConn(true);
-        void this.resync();
+        // 业务可用性等 welcome/devices 到达并选定设备后再置位，保证首次快照拉取时 deviceId 已就绪
       };
 
       this.ws.onclose = (ev) => {
+        this.announced = false;
         this.notifyConn(false);
         this.rejectAllPending(new Error("与云端中继的连接已断开"));
         if (ev.code === 4401) {
@@ -130,6 +137,12 @@ export class CloudRelayClient {
       this.devices = (data.devices as CloudDevice[]) ?? [];
       this.pickDevice();
       this.devicesListeners.forEach((fn) => fn(this.devices));
+      if (!this.announced) {
+        this.announced = true;
+        this.setAuthState({ required: false, initialized: true });
+        this.notifyConn(true);
+        void this.resync();
+      }
       return;
     }
     if (kind === "rpc.response") {
@@ -138,6 +151,7 @@ export class CloudRelayClient {
       const entry = this.pending.get(key);
       if (!entry) return;
       this.pending.delete(key);
+      clearTimeout(entry.timer);
       if (response.error) entry.reject(response.error);
       else entry.resolve(response.result);
       return;
@@ -153,6 +167,7 @@ export class CloudRelayClient {
         const entry = this.pending.get(key);
         if (entry) {
           this.pending.delete(key);
+          clearTimeout(entry.timer);
           entry.reject({ code: data.code, message: data.message });
           return;
         }
@@ -176,6 +191,10 @@ export class CloudRelayClient {
 
   public getDevices(): CloudDevice[] {
     return this.devices;
+  }
+
+  public getDeviceId(): string | null {
+    return this.deviceId;
   }
 
   public onDevicesChange(fn: DevicesListener) {
@@ -255,6 +274,7 @@ export class CloudRelayClient {
   }
 
   private closeSocket() {
+    this.announced = false;
     if (this.ws) {
       this.ws.onopen = null;
       this.ws.onclose = null;
@@ -270,7 +290,10 @@ export class CloudRelayClient {
   }
 
   private rejectAllPending(err: Error) {
-    this.pending.forEach(({ reject }) => reject(err));
+    this.pending.forEach(({ reject, timer }) => {
+      clearTimeout(timer);
+      reject(err);
+    });
     this.pending.clear();
   }
 
@@ -321,7 +344,16 @@ export class CloudRelayClient {
       }
       const id = this.reqId++;
       const deviceId = this.deviceId ?? "relay";
-      this.pending.set(`${deviceId}:${id}`, { resolve: resolve as (v: unknown) => void, reject });
+      const key = `${deviceId}:${id}`;
+      const timer = setTimeout(() => {
+        this.pending.delete(key);
+        reject(new Error(`请求 ${method} 超时`));
+      }, REQUEST_TIMEOUT_MS);
+      this.pending.set(key, {
+        resolve: resolve as (v: unknown) => void,
+        reject,
+        timer
+      });
       this.ws.send(
         JSON.stringify({ kind: "rpc", deviceId, request: { jsonrpc: "2.0", id, method, params } })
       );

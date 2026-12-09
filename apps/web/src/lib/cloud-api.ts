@@ -55,6 +55,9 @@ export const cloudApi = {
   exchangeOAuth: (otc: string, deviceName?: string) =>
     request<CloudSession>("/v1/auth/oauth/exchange", { body: { otc, deviceName } }),
 
+  oauthProviders: () =>
+    request<{ providers: { id: "github" | "google"; configured: boolean }[] }>("/v1/auth/oauth/providers"),
+
   me: (token: string) => request<CloudUserProfile>("/v1/auth/me", { token }),
 
   listDevices: (token: string) => request<{ devices: CloudDevice[] }>("/v1/devices", { token }),
