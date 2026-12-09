@@ -1,6 +1,6 @@
 [package]
 name = "myagent-desktop"
-version = "0.2.3"
+version = "0.2.4"
 description = "Ocira Desktop Shell with System Tray (cloud engine via relay)"
 authors = ["Ocira"]
 edition = "2021"
