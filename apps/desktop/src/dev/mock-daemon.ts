@@ -1,18 +1,17 @@
 /**
- * 仅供 UI 开发预览的 Mock 云端引擎（mock.html 入口专用）。
- * 拦截云中继 /v1/relay/client WebSocket 连接并回放脚本化任务事件，绝不连接真实引擎；
+ * 仅供 UI 开发预览的 Mock 本机引擎（mock.html 入口专用）。
+ * 拦截 ws://127.0.0.1:9527 的 JSON-RPC 连接并回放脚本化任务事件，绝不连接真实引擎；
  * 其余 WebSocket（如 Vite HMR）原样放行。不参与生产构建入口。
  */
 
 type Listener = ((ev: { data?: string }) => void) | null;
 
-const RELAY_PATH = "/v1/relay/client";
-const MOCK_DEVICE_ID = "dev_mock_cloud";
+const DAEMON_URL = "ws://127.0.0.1:9527";
 const RealWebSocket = window.WebSocket;
 
-/** 云中继事件信封：与真实 RelayHub 的 { kind:"event", deviceId, event } 一致 */
+/** daemon.event 通知：与真实 ws-server 的 JSON-RPC notification 一致 */
 function eventEnvelope(event: Record<string, unknown>): string {
-  return JSON.stringify({ kind: "event", deviceId: MOCK_DEVICE_ID, event });
+  return JSON.stringify({ jsonrpc: "2.0", method: "daemon.event", params: event });
 }
 
 let seq = 0;
@@ -261,7 +260,7 @@ function mockMemberStatuses(groupId: string) {
   });
 }
 
-/** 只发给单个 socket 的事件（对话流），与真实中继的定向转发行为一致 */
+/** 只发给单个 socket 的事件（对话流），与真实 daemon 的定向推送行为一致 */
 function sendTo(socket: FakeDaemonSocket, event: Record<string, unknown>) {
   socket.onmessage?.({ data: eventEnvelope(event) });
 }
@@ -323,10 +322,42 @@ fsSeed("/Users/dev/projects/fitness-tracker/assets/logo.png", false, "\u0000PNG\
 fsSeed("/Users/dev/projects/agent-platform", true);
 fsSeed("/Users/dev/projects/agent-platform/notes.md", false, "# notes\n\n- parallel bots\n- group routing\n");
 
+/** 云账号会话状态（cloud.session 写入，account.overview 读取） */
+let mockCloud: { linked: boolean; cloudUrl: string; email?: string; displayName?: string; accessExpiresAt?: number } = {
+  linked: false,
+  cloudUrl: ""
+};
+
+function mockCloudStatus() {
+  return { ...mockCloud };
+}
+
 function handleRpc(method: string, params: Record<string, unknown>, socket: FakeDaemonSocket): unknown {
   switch (method) {
     case "system.ping":
       return { status: "alive", mode: "personal", ts: Date.now() };
+    case "auth.status":
+      return { initialized: false, authenticated: true, mode: "personal" };
+    case "auth.verify":
+      return { valid: true };
+    case "auth.login":
+      return { token: "mock-local-token", expiresAt: Date.now() + 30 * 86_400_000, deviceName: "Ocira 桌面端" };
+    case "cloud.status":
+      return mockCloudStatus();
+    case "cloud.session": {
+      const session = params.session as { user?: { email?: string; displayName?: string }; accessExpiresAt?: number } | null | undefined;
+      mockCloud = session
+        ? {
+            linked: true,
+            cloudUrl: String(params.cloudUrl ?? ""),
+            email: session.user?.email,
+            displayName: session.user?.displayName,
+            accessExpiresAt: session.accessExpiresAt
+          }
+        : { linked: false, cloudUrl: "" };
+      broadcast({ type: "models.updated" });
+      return mockCloudStatus();
+    }
     case "task.list":
       return tasks.map(({ events: _events, ...rest }) => rest);
     case "task.events": {
@@ -879,7 +910,7 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
     case "account.overview":
       return {
         device: { name: "mock-mac.local", version: "0.2.1", platform: "darwin" },
-        cloud: { linked: false, relayUrl: "" },
+        cloud: { linked: mockCloud.linked, cloudUrl: mockCloud.cloudUrl },
         usage30d: { requests: 186, inputTokens: 412_300, outputTokens: 96_800, cachedInputTokens: 51_200, successRate: 0.978 },
         byModel: [
           { modelId: "glm-4-flash", requests: 120, inputTokens: 210_400, outputTokens: 41_200 },
@@ -915,36 +946,21 @@ class FakeDaemonSocket {
       this.readyState = 1;
       sockets.add(this);
       this.onopen?.({});
-      // 与真实 RelayHub 一致：连接建立即下发 welcome + 设备列表
-      this.onmessage?.({
-        data: JSON.stringify({
-          kind: "welcome",
-          devices: [
-            { id: MOCK_DEVICE_ID, deviceName: "Mock 云端引擎", platform: "linux", online: true, lastOnlineAt: Date.now(), createdAt: now }
-          ]
-        })
-      });
     }, 40);
   }
 
   send(raw: string) {
-    const envelope = JSON.parse(raw) as { kind: string; deviceId: string; request: { id: number; method: string; params?: Record<string, unknown> } };
-    const msg = envelope.request;
-    const deviceId = envelope.deviceId ?? MOCK_DEVICE_ID;
+    const msg = JSON.parse(raw) as { id: number; method: string; params?: Record<string, unknown> };
     setTimeout(() => {
       try {
         const result = handleRpc(msg.method, msg.params ?? {}, this);
-        this.onmessage?.({ data: JSON.stringify({ kind: "rpc.response", deviceId, response: { jsonrpc: "2.0", id: msg.id, result } }) });
+        this.onmessage?.({ data: JSON.stringify({ jsonrpc: "2.0", id: msg.id, result }) });
       } catch (err) {
         this.onmessage?.({
           data: JSON.stringify({
-            kind: "rpc.response",
-            deviceId,
-            response: {
-              jsonrpc: "2.0",
-              id: msg.id,
-              error: { code: -32603, message: err instanceof Error ? err.message : String(err) }
-            }
+            jsonrpc: "2.0",
+            id: msg.id,
+            error: { code: -32603, message: err instanceof Error ? err.message : String(err) }
           })
         });
       }
@@ -961,7 +977,7 @@ class FakeDaemonSocket {
 export function installMockDaemon() {
   const Patched = function (url: string | URL, protocols?: string | string[]) {
     const u = String(url);
-    if (u.includes(RELAY_PATH)) return new FakeDaemonSocket(u);
+    if (u.startsWith(DAEMON_URL)) return new FakeDaemonSocket(u);
     return new RealWebSocket(u, protocols);
   } as unknown as typeof WebSocket;
   Object.assign(Patched, { CONNECTING: 0, OPEN: 1, CLOSING: 2, CLOSED: 3 });

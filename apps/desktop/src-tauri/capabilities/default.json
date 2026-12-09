@@ -16,6 +16,15 @@
     {
       "identifier": "shell:allow-open",
       "allow": [{ "url": "https://**" }]
+    },
+    {
+      "identifier": "shell:allow-spawn",
+      "allow": [
+        {
+          "name": "binaries/agent-daemon",
+          "sidecar": true
+        }
+      ]
     }
   ]
 }

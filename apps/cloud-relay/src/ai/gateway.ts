@@ -3,7 +3,7 @@ import path from "node:path";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { z } from "zod";
 import { BILLING_ERRORS, CLOUD_ERRORS, type BillingModelPrice } from "@myagent/protocol-sdk";
-import { AccountService, CloudApiError } from "../auth/service.js";
+import { CloudApiError } from "../auth/service.js";
 import { verifyAccessToken } from "../auth/tokens.js";
 import type { BillingService } from "../billing/service.js";
 import { relayConfig } from "../config.js";
@@ -12,9 +12,7 @@ import { relayConfig } from "../config.js";
  * official-cloud 云网关（OpenAI 兼容）。
  *
  * 安全红线：平台厂商 Key 只存本服务（official-models.json / 环境变量注入），绝不下发。
- * 用户侧（本地 Daemon 的 official-cloud 通道 / Web）只持有平台签发的 token：
- * - accessToken（JWT，Web 短期会话）
- * - deviceToken（设备长期凭证，与中继接入同一枚，Daemon 通道 apiKey 直接填它）
+ * 用户侧（本地 Daemon 的 official-cloud 通道 / Web / 手机）只持有平台签发的 accessToken。
  *
  * 计费：请求前预检余额（免费模型放行）；请求后按上游 usage 计量，
  * 以「每 1K token 折算算力点」原子扣减并落用量账本。BYOK 不经本网关，永远免费。
@@ -61,7 +59,6 @@ function loadUpstreams(): UpstreamModel[] {
 
 interface GatewayIdentity {
   userId: string;
-  deviceId: string | null;
 }
 
 function sendJson(res: ServerResponse, status: number, data: unknown) {
@@ -92,7 +89,7 @@ async function readChatBody(req: IncomingMessage): Promise<Record<string, unknow
 export class AiGateway {
   private models: UpstreamModel[];
 
-  constructor(private accounts: AccountService, private billing: BillingService) {
+  constructor(private billing: BillingService) {
     this.models = loadUpstreams();
   }
 
@@ -108,16 +105,14 @@ export class AiGateway {
       }));
   }
 
-  /** Bearer token → 用户身份：accessToken（Web）或 deviceToken（Daemon） */
+  /** Bearer accessToken → 用户身份（一个账号通三端，与设备无关） */
   private async authenticate(req: IncomingMessage): Promise<GatewayIdentity> {
     const header = req.headers.authorization ?? "";
     const token = header.startsWith("Bearer ") ? header.slice(7) : "";
     if (!token) throw new CloudApiError(CLOUD_ERRORS.UNAUTHORIZED, 401, "缺少 Bearer token");
     const claims = await verifyAccessToken(token);
-    if (claims) return { userId: claims.sub, deviceId: null };
-    const device = await this.accounts.findDeviceByToken(token);
-    if (device) return { userId: device.user_id, deviceId: device.id };
-    throw new CloudApiError(CLOUD_ERRORS.UNAUTHORIZED, 401, "token 无效或已撤销");
+    if (!claims) throw new CloudApiError(CLOUD_ERRORS.UNAUTHORIZED, 401, "登录凭证无效或已过期，请重新登录");
+    return { userId: claims.sub };
   }
 
   /** GET /v1/ai/models — OpenAI 兼容模型目录 */
@@ -176,7 +171,6 @@ export class AiGateway {
       clearTimeout(timeout);
       await this.billing.recordUsage({
         userId: identity.userId,
-        deviceId: identity.deviceId,
         modelId: model.id,
         upstreamModel: model.upstreamModel,
         inputTokens: 0,
@@ -193,7 +187,6 @@ export class AiGateway {
       const text = await upstream.text().catch(() => "");
       await this.billing.recordUsage({
         userId: identity.userId,
-        deviceId: identity.deviceId,
         modelId: model.id,
         upstreamModel: model.upstreamModel,
         inputTokens: 0,
@@ -211,7 +204,6 @@ export class AiGateway {
       const credits = free ? 0 : Math.ceil((inputTokens / 1000) * model.inputPer1k + (outputTokens / 1000) * model.outputPer1k);
       const usageId = await this.billing.recordUsage({
         userId: identity.userId,
-        deviceId: identity.deviceId,
         modelId: model.id,
         upstreamModel: model.upstreamModel,
         inputTokens,

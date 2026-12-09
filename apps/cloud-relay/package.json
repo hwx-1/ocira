@@ -9,7 +9,7 @@
     "build": "tsc",
     "typecheck": "tsc --noEmit",
     "start": "node --env-file-if-exists=.env dist/index.js",
-    "smoke": "node scripts/smoke-relay.mjs",
+    "smoke": "node scripts/smoke-account.mjs",
     "smoke:billing": "node scripts/smoke-billing.mjs",
     "check:prod": "node --env-file-if-exists=.env scripts/preflight.mjs"
   },
@@ -19,13 +19,11 @@
     "jose": "^5.9.6",
     "nodemailer": "^6.9.16",
     "postgres": "^3.4.5",
-    "ws": "^8.18.0",
     "zod": "^3.24.1"
   },
   "devDependencies": {
     "@types/node": "^22.10.5",
     "@types/nodemailer": "^6.4.17",
-    "@types/ws": "^8.5.14",
     "tsx": "^4.19.2",
     "typescript": "^5.7.3"
   }

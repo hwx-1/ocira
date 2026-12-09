@@ -15,7 +15,7 @@ export default function TermsPage() {
       <p className="mt-2 text-sm text-[color:var(--muted-foreground)]">生效日期：{EFFECTIVE_DATE}</p>
 
       <p className="mt-6">
-        欢迎使用 Ocira（以下简称“本服务”，站点 app.hwxzi.top 与中继服务 relay.hwxzi.top）。
+        欢迎使用 Ocira（以下简称“本服务”，站点 app.hwxzi.top 与云服务 relay.hwxzi.top）。
         注册或使用本服务即表示你同意以下条款。
       </p>
 
@@ -30,7 +30,7 @@ export default function TermsPage() {
       <ul className="mt-2 list-disc space-y-1 pl-6">
         <li>不得利用本服务从事违反法律法规、侵害他人权益的活动。</li>
         <li>不得对本服务进行恶意攻击、逆向滥用、超频请求或干扰其他用户。</li>
-        <li>你对经由本服务下发到自有设备的指令及其执行结果负责。</li>
+        <li>你对经由本服务发起或执行的指令及其执行结果负责。</li>
       </ul>
 
       <h2 className="mt-8 text-lg font-semibold">3. 服务可用性</h2>

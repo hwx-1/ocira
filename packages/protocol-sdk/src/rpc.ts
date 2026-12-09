@@ -71,8 +71,8 @@ export const RpcRequestSchema = z.object({
     "fs.delete",
     "account.overview",
     "system.ping",
-    "relay.devices",
-    "relay.ping",
+    "cloud.session",
+    "cloud.status",
     "auth.status",
     "auth.setup",
     "auth.login",
@@ -485,10 +485,10 @@ export interface FsReadResult {
   binary: boolean;
 }
 
-/** 个人页账户总览（account.overview）：本地引擎真实用量 + 云链路状态 */
+/** 个人页账户总览（account.overview）：本机引擎真实用量 + 云账号会话状态 */
 export interface AccountOverview {
   device: { name: string; version: string; platform: string };
-  cloud: { linked: boolean; relayUrl: string };
+  cloud: { linked: boolean; cloudUrl: string };
   usage30d: {
     requests: number;
     inputTokens: number;

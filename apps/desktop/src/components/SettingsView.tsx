@@ -33,7 +33,7 @@ function Stat({ value, label }: { value: string; label: string }) {
   );
 }
 
-/** Codex 式个人页：账户 / 云端额度与用量 / 个性化设置 */
+/** Codex 式个人页：账户 / 云账号额度与用量 / 个性化设置 */
 export function SettingsView({ overview, disabled, onRefreshLocal }: SettingsViewProps) {
   const [prefs, setPrefs] = useState<DesktopPrefs>(() => loadPrefs());
   const [session, setSession] = useState<CloudSession | null>(() => loadCloudSession());
@@ -132,7 +132,7 @@ export function SettingsView({ overview, disabled, onRefreshLocal }: SettingsVie
               />
               <div className="settings-meta">
                 {session ? `${session.user.email} · 云端账号` : "未登录云端账号"}
-                {overview ? ` · 云端引擎 v${overview.device.version} · ${overview.device.name}` : ""}
+                {overview ? ` · 本机引擎 v${overview.device.version} · ${overview.device.name}` : ""}
               </div>
             </div>
           </div>

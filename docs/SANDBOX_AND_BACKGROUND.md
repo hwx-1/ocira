@@ -50,7 +50,7 @@ pnpm service status | start | stop | restart | uninstall
 ```
 
 - 注册为用户级 LaunchAgent（`com.myagent.daemon`）：登录自启（RunAtLoad）、崩溃自动拉起（KeepAlive.SuccessfulExit=false）、10s 重启节流。
-- 服务默认监听 `127.0.0.1:9527`（比开发默认 `0.0.0.0` 更收敛）；需要手机/局域网接入时 `--host 0.0.0.0` 重装。
+- 服务默认监听 `127.0.0.1:9527`（比开发默认 `0.0.0.0` 更收敛）；需要局域网内其他客户端接入时 `--host 0.0.0.0` 重装。
 - 数据与日志统一在 `MYAGENT_HOME`（默认 `~/.myagent`）：`agent-daemon.db`、`experts/`、`logs/daemon.{out,err}.log`。开发目录下已有的 db/experts 仍优先沿用（向后兼容）。
 - Windows 服务化（计划任务 / WinSW）为后续规划。
 
@@ -132,7 +132,7 @@ pnpm service status | start | stop | restart | uninstall
 - 排队中任务取消：立即移出队列并终结为 `cancelled`，不占执行槽位；运行中任务取消：节点标 `⏹ 任务已取消`，不触发自动修复闭环，终态 `cancelled`。
 - 取消时该任务名下挂起审批全部自动拒绝（resolvedBy=`task-cancelled`），不留僵尸审批。
 - 后台 job 独立于任务生命周期：任务取消后 job 继续运行（工具 hint 已注明），需 `job.kill` 单独终止。
-- 客户端：Web 派发控制台新增「进行中任务」卡片（运行中/排队中徽章 + 取消按钮）；CLI 新增 `/cancel`（取消最近一次任务），排队时有提示；云端中继客户端同步补齐 `cancelTask`。
+- 客户端：桌面端面板新增「进行中任务」卡片（运行中/排队中徽章 + 取消按钮）；CLI 新增 `/cancel`（取消最近一次任务），排队时有提示。
 
 ### 4. 第四批验证记录
 - 并发/锁/取消综合冒烟 16/16：信号量挂起/移交/恢复 ✅ 同 key 文件锁串行 ✅ 慢审批写冲突被阻止且保留先落盘内容 ✅ 并发上限 1 时第二任务 queued ✅ 取消排队任务立即 cancelled ✅ 取消运行任务终态 cancelled ✅ 挂起审批自动拒绝 ✅ 取消后槽位回收（新任务最终开跑）✅
@@ -160,7 +160,7 @@ pnpm service status | start | stop | restart | uninstall
 ### 3. 客户端
 - Web 派发控制台「任务队列」卡片：运行中/排队中/待认领/积压徽章 + 优先级 + 指令摘要；积压任务可「认领执行」，全部可取消；连接建立时从 task.list 种子化（回放窗口外的积压也可见）。
 - CLI 新命令：`/queue`（队列清单）、`/claim [taskId]`（认领下一个或定向认领）、`/enqueue [--manual] <指令>`（入队）。
-- 协议 SDK 增 `TaskSummary` 共享类型；本地直连与云端中继客户端同步补齐 listTasks/enqueueTask/claimTask/releaseTask。
+- 协议 SDK 增 `TaskSummary` 共享类型；本机直连客户端（桌面端 / CLI）同步补齐 listTasks/enqueueTask/claimTask/releaseTask。
 
 ### 4. 第五批验证记录
 - 队列综合冒烟 23/23：auto 入队即派发 ✅ manual 不被自动派发 ✅ 槽位满积压 ✅ 槽位满仍可认领排队 ✅ 并发抢同一任务互斥 ✅ 主动释放回队列 ✅ 断线自动释放 ✅ 槽位空出积压自动接力 ✅ 积压直接取消 ✅ 子任务父关联/优先级继承/指定专家 ✅ task.query 两种形态 ✅ 重启三种恢复语义 ✅
@@ -170,4 +170,4 @@ pnpm service status | start | stop | restart | uninstall
 - Windows OS 级隔离（受限 Token + Job Object 或 WSL2）：需 Windows 实机开发验证，当前 Windows 保持策略层审批防护。
 - Windows 防休眠（SetThreadExecutionState 原生调用）与 toast 通知。
 - Windows 服务化脚本（`pnpm service:win`）实机验证。
-- 跨机器多 daemon 实例共享队列：当前队列/认领在单 daemon 内闭环（多客户端抢任务）；跨实例需经 cloud-relay 做队列同步与租约，待有真实多机场景再设计。
+- 跨机器多 daemon 实例共享队列：当前队列/认领在单 daemon 内闭环（多客户端抢任务）；跨实例同步与租约机制待有真实多机场景再设计。

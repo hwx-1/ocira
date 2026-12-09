@@ -55,15 +55,7 @@ export const daemonConfig = {
 
   /** 登录限流：滑动窗口内连续失败达到上限后临时拒绝登录尝试 */
   authLoginMaxFailures: Number(process.env.AUTH_LOGIN_MAX_FAILURES || 5),
-  authLoginLockMs: Number(process.env.AUTH_LOGIN_LOCK_MS || 60_000),
-
-  /**
-   * 商业化云端中继：配置后 Daemon 主动出站 WSS 连接 cloud-relay，
-   * 手机 / 远端 Web 经云端中继即可远程控制本机（无需公网 IP / Tailscale）。
-   * deviceToken 在 Web「账号与设备」页创建设备时生成，仅展示一次。
-   */
-  cloudRelayUrl: process.env.CLOUD_RELAY_URL || "",
-  cloudDeviceToken: process.env.CLOUD_DEVICE_TOKEN || ""
+  authLoginLockMs: Number(process.env.AUTH_LOGIN_LOCK_MS || 60_000)
 };
 
 // 确保服务化运行所需目录存在

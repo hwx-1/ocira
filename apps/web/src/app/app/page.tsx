@@ -1,10 +1,9 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { Loader2, PanelLeftOpen } from "lucide-react";
-import { useDaemonChat } from "@/lib/use-daemon-chat";
-import type { CloudDevice, CreateEndpointInput, ModelPoolSnapshot } from "@myagent/protocol-sdk";
-import { CloudRelayClient, type AgentRpcClient, type DaemonAuthState } from "@/lib/cloud-client";
+import { fetchCloudModels, type CloudModel } from "@/lib/cloud-ai";
+import { useCloudChat } from "@/lib/use-cloud-chat";
 import { cloudApi } from "@/lib/cloud-api";
 import { CLOUD_SESSION_EVENT, loadCloudSession, saveCloudSession } from "@/lib/cloud-session";
 import { TAB_HASH, tabFromHash, type WorkspaceTab } from "@/lib/workspace-tabs";
@@ -15,11 +14,10 @@ import { AppSidebar, TAB_LABELS } from "@/components/AppSidebar";
 import { Button } from "@/components/ui/button";
 import { BillingPanel } from "@/components/BillingPanel";
 import { ChatWorkspace } from "@/components/ChatWorkspace";
-import { ModelPoolManager } from "@/components/ModelPoolManager";
 import { SettingsPanel } from "@/components/SettingsPanel";
 
 /**
- * 网页工作台：只做 AI 对话。读写本地文件、执行终端命令等能力仅桌面端提供。
+ * 网页工作台：只做 AI 对话（经云网关）。读写本地文件、执行终端命令等能力仅桌面端提供。
  */
 export default function WorkspacePage() {
   const [sessionReady, setSessionReady] = useState(false);
@@ -27,29 +25,16 @@ export default function WorkspacePage() {
   const [signedIn, setSignedIn] = useState(false);
   const [authDialogOpen, setAuthDialogOpen] = useState(false);
   const [activeTab, setActiveTab] = useState<WorkspaceTab>("chat");
-  const [selectedModel, setSelectedModel] = useState("auto");
-  const [lockModel, setLockModel] = useState(false);
+  const [models, setModels] = useState<CloudModel[]>([]);
+  const [modelsLoading, setModelsLoading] = useState(false);
+  const [selectedModel, setSelectedModel] = useState("");
   // 侧栏：桌面可收起，移动端为抽屉
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [prefs, setPrefs] = useState<WebPrefs>(DEFAULT_PREFS);
 
-  const clientRef = useRef<AgentRpcClient | null>(null);
-  const [client, setClient] = useState<AgentRpcClient | null>(null);
-  const [daemonConnected, setDaemonConnected] = useState(false);
-  const [authState, setAuthState] = useState<DaemonAuthState>({ required: true, initialized: true });
-  const [clientEpoch, setClientEpoch] = useState(0);
-  const [devices, setDevices] = useState<CloudDevice[]>([]);
-  const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
-  const [modelSnapshot, setModelSnapshot] = useState<ModelPoolSnapshot | null>(null);
-  // 业务可用性 = 传输已连接 且 已登录云端账号
-  const daemonReady = daemonConnected && !authState.required;
-
-  // 对话推理统一走 Daemon 模型池（核壳分离基线）；挂在页面级，切换标签页记录不丢失
-  const chat = useDaemonChat(clientRef, daemonReady, {
-    preferredModelId: selectedModel === "auto" ? undefined : selectedModel,
-    strict: lockModel
-  });
+  // 对话统一走云网关；挂在页面级，切换标签页记录不丢失
+  const chat = useCloudChat(selectedModel);
 
   // ---------- 登录门禁 + OAuth 回跳 otc 兑换 ----------
   // 未登录不跳转：工作台以访客身份可浏览，只有真正开始对话时才弹登录
@@ -78,12 +63,9 @@ export default function WorkspacePage() {
       });
   }, []);
 
-  // 会话建立 / 失效 → 重建客户端；失效时回到访客态而不是跳走
+  // 会话建立 / 失效 → 同步登录态
   useEffect(() => {
-    const onSessionChange = () => {
-      setSignedIn(Boolean(loadCloudSession()));
-      setClientEpoch((e) => e + 1);
-    };
+    const onSessionChange = () => setSignedIn(Boolean(loadCloudSession()));
     window.addEventListener(CLOUD_SESSION_EVENT, onSessionChange);
     return () => window.removeEventListener(CLOUD_SESSION_EVENT, onSessionChange);
   }, []);
@@ -103,6 +85,34 @@ export default function WorkspacePage() {
     applyPrefs(loaded);
   }, []);
 
+  // ---------- 账号可见的模型目录 ----------
+  useEffect(() => {
+    if (!sessionReady || !signedIn) {
+      setModels([]);
+      setSelectedModel("");
+      return;
+    }
+    let cancelled = false;
+    setModelsLoading(true);
+    fetchCloudModels()
+      .then((list) => {
+        if (cancelled) return;
+        setModels(list);
+        setSelectedModel((prev) => (list.some((m) => m.id === prev) ? prev : (list[0]?.id ?? "")));
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setModels([]);
+        setSelectedModel("");
+      })
+      .finally(() => {
+        if (!cancelled) setModelsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [sessionReady, signedIn]);
+
   const switchTab = useCallback((tab: WorkspaceTab) => {
     const hash = TAB_HASH[tab];
     if ((window.location.hash || "") !== hash) {
@@ -116,75 +126,6 @@ export default function WorkspacePage() {
     setPrefs(next);
   }, []);
 
-  const refreshDaemonState = useCallback((c: AgentRpcClient) => {
-    c.getModelPoolSnapshot().then((snap) => setModelSnapshot(snap)).catch(() => {});
-  }, []);
-
-  useEffect(() => {
-    if (!sessionReady) return;
-    const c: AgentRpcClient = new CloudRelayClient();
-    clientRef.current = c;
-    setClient(c);
-
-    const unsubConn = c.onConnectionChange((ok) => {
-      setDaemonConnected(ok);
-    });
-
-    const unsubDevices = c.onDevicesChange((list) => {
-      setDevices(list);
-      setSelectedDeviceId(c.getDeviceId());
-    });
-
-    // 鉴权引导完成后（开放接入 / Token 续验 / 密码登录）再拉取业务快照
-    const unsubAuth = c.onAuthChange((state) => {
-      setAuthState(state);
-      if (!state.required) {
-        refreshDaemonState(c);
-      }
-    });
-
-    const unsubEvent = c.onEvent((ev) => {
-      if (ev.type === "models.updated") {
-        c.getModelPoolSnapshot().then((snap) => setModelSnapshot(snap)).catch(() => {});
-      }
-    });
-
-    c.connect();
-    return () => {
-      unsubConn();
-      unsubDevices();
-      unsubAuth();
-      unsubEvent();
-      c.dispose();
-      clientRef.current = null;
-      setClient(null);
-      setDevices([]);
-      setSelectedDeviceId(null);
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [refreshDaemonState, clientEpoch, sessionReady]);
-
-  // 进入模型池视图时刷新一次快照
-  useEffect(() => {
-    if (activeTab === "model-pool" && daemonReady && clientRef.current) {
-      clientRef.current.getModelPoolSnapshot().then(setModelSnapshot).catch(() => {});
-    }
-  }, [activeTab, daemonReady]);
-
-  const handleSelectDevice = useCallback(
-    (deviceId: string) => {
-      const c = clientRef.current;
-      if (!c || deviceId === selectedDeviceId) return;
-      c.selectDevice(deviceId);
-      setSelectedDeviceId(deviceId);
-      // 上一台设备的对话与模型快照全部清空：离线设备加载会失败，残留数据会被误读成当前设备的
-      chat.clear();
-      setModelSnapshot(null);
-      refreshDaemonState(c);
-    },
-    [selectedDeviceId, chat.clear, refreshDaemonState]
-  );
-
   if (!sessionReady) {
     return (
       <div className="flex min-h-screen items-center justify-center bg-background text-muted-foreground">
@@ -197,10 +138,6 @@ export default function WorkspacePage() {
     <div className="flex h-dvh overflow-hidden bg-background text-foreground">
       <AppSidebar
         activeTab={activeTab}
-        daemonConnected={daemonConnected}
-        devices={devices}
-        selectedDeviceId={selectedDeviceId}
-        onSelectDevice={handleSelectDevice}
         onSelect={switchTab}
         signedIn={signedIn}
         onLogin={() => setAuthDialogOpen(true)}
@@ -253,14 +190,10 @@ export default function WorkspacePage() {
             {activeTab === "chat" && (
               <ChatWorkspace
                 chat={chat}
+                models={models}
+                modelsLoading={modelsLoading}
                 selectedModel={selectedModel}
                 onModelChange={setSelectedModel}
-                lockModel={lockModel}
-                onLockChange={setLockModel}
-                logicalModels={modelSnapshot?.logicalModels ?? []}
-                endpoints={modelSnapshot?.endpoints ?? []}
-                daemonConnected={daemonReady}
-                onManageModels={() => switchTab("model-pool")}
                 requireAuth={!signedIn}
                 onRequireAuth={() => setAuthDialogOpen(true)}
               />
@@ -270,71 +203,7 @@ export default function WorkspacePage() {
 
             {activeTab === "account" && <AccountPanel />}
 
-            {activeTab === "settings" && (
-              <SettingsPanel
-                client={client}
-                connected={daemonReady}
-                devices={devices}
-                selectedDeviceId={selectedDeviceId}
-                onSelectDevice={handleSelectDevice}
-                prefs={prefs}
-                onSavePrefs={handleSavePrefs}
-              />
-            )}
-
-            {activeTab === "model-pool" && (
-              <div className="pt-4">
-                <ModelPoolManager
-                  snapshot={modelSnapshot}
-                  connected={daemonReady}
-                  onAddEndpoint={async (inp: CreateEndpointInput) => {
-                    if (!clientRef.current) throw new Error("云端引擎未连接");
-                    const snap = await clientRef.current.addModelEndpoint(inp);
-                    setModelSnapshot(snap);
-                  }}
-                  onToggleEndpoint={async (id, enabled) => {
-                    if (!clientRef.current) throw new Error("云端引擎未连接");
-                    const snap = await clientRef.current.toggleModelEndpoint(id, enabled);
-                    setModelSnapshot(snap);
-                  }}
-                  onDeleteEndpoint={async (id) => {
-                    if (!clientRef.current) throw new Error("云端引擎未连接");
-                    const snap = await clientRef.current.deleteModelEndpoint(id);
-                    setModelSnapshot(snap);
-                  }}
-                  onProbeEndpoint={async (id) => {
-                    if (!clientRef.current) return { ok: false, latencyMs: 0, message: "未连接" };
-                    const res = await clientRef.current.probeModelEndpoint(id);
-                    const snap = await clientRef.current.getModelPoolSnapshot();
-                    setModelSnapshot(snap);
-                    return res;
-                  }}
-                  onCreateLogicalModel={async (input) => {
-                    if (!clientRef.current) throw new Error("云端引擎未连接");
-                    const snap = await clientRef.current.createLogicalModel(input);
-                    setModelSnapshot(snap);
-                  }}
-                  onDeleteLogicalModel={async (id) => {
-                    if (!clientRef.current) throw new Error("云端引擎未连接");
-                    const snap = await clientRef.current.deleteLogicalModel(id);
-                    setModelSnapshot(snap);
-                  }}
-                  onFetchRemoteModels={async (input) => {
-                    if (!clientRef.current) return { ok: false, models: [], message: "云端引擎未连接" };
-                    return clientRef.current.fetchRemoteModels(input);
-                  }}
-                  onScanLocalAgents={async () => {
-                    if (!clientRef.current) throw new Error("云端引擎未连接");
-                    return clientRef.current.scanLocalAgents();
-                  }}
-                  onImportLocalAgent={async (input) => {
-                    if (!clientRef.current) throw new Error("云端引擎未连接");
-                    const snap = await clientRef.current.importLocalAgent(input);
-                    setModelSnapshot(snap);
-                  }}
-                />
-              </div>
-            )}
+            {activeTab === "settings" && <SettingsPanel prefs={prefs} onSavePrefs={handleSavePrefs} />}
           </main>
         </div>
       </div>

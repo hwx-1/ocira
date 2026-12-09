@@ -1,20 +1,15 @@
 import {
   CLOUD_ERRORS,
-  CloudCreateDeviceInputSchema,
   CloudEmailCodeLoginInputSchema,
   CloudEmailCodeSendInputSchema,
   CloudForgotPasswordInputSchema,
   CloudLoginInputSchema,
   CloudOAuthProviderSchema,
-  CloudPushSettingsSchema,
   CloudRegisterInputSchema,
   CloudResendCodeInputSchema,
   CloudResetPasswordInputSchema,
   CloudVerifyEmailInputSchema,
-  type CloudCreateDeviceResult,
-  type CloudDevice,
   type CloudOAuthProvider,
-  type CloudPushSettings,
   type CloudSession,
   type CloudUserProfile
 } from "@myagent/protocol-sdk";
@@ -61,16 +56,6 @@ interface SessionRow {
   replaced_by: string | null;
 }
 
-interface DeviceRow {
-  id: string;
-  user_id: string;
-  device_name: string;
-  platform: CloudDevice["platform"];
-  device_token_hash: string;
-  created_at: number;
-  last_online_at: number | null;
-}
-
 function toProfile(row: UserRow): CloudUserProfile {
   return {
     id: row.id,
@@ -82,14 +67,12 @@ function toProfile(row: UserRow): CloudUserProfile {
 }
 
 /**
- * 云端账号业务层：邮箱验证码免密登录（自动注册）/ OAuth / 双 Token 会话 / 设备注册。
+ * 云端账号业务层：邮箱验证码免密登录（自动注册）/ OAuth / 双 Token 会话。
+ * 一个账号通三端：Web / 桌面 / 手机共用同一套会话，云端不涉及任何本机设备接入。
  * 密码注册登录仅为历史客户端兼容保留，Web / 桌面端已全面改用验证码与 OAuth。
  * 数据全部落 Postgres（生产 Supabase，开发 PGlite），长期凭证只存哈希。
  */
 export class AccountService {
-  /** 在线设备查询由中继 Hub 注入（避免账号层反向依赖传输层） */
-  public onlineDeviceIds: () => Set<string> = () => new Set();
-
   constructor(private db: RelayDb) {}
 
   // ---------- 邮箱验证码免密登录（Web / 桌面端主入口） ----------
@@ -275,7 +258,7 @@ export class AccountService {
       throw new CloudApiError(CLOUD_ERRORS.UNAUTHORIZED, 403, "账号已被禁用");
     }
     await this.db.query("UPDATE users SET last_login_at = $1 WHERE id = $2", [Date.now(), user.id]);
-    return this.issueSession(user, input.deviceName ?? "未命名设备");
+    return this.issueSession(user, input.deviceName ?? "未命名客户端");
   }
 
   /** 旋转式刷新：旧 refreshToken 即刻作废；检测到已作废 token 被重放时吊销该用户全部会话 */
@@ -522,94 +505,6 @@ export class AccountService {
       [provider, identity.providerUserId, user.id, identity.email, Date.now()]
     );
     return user;
-  }
-
-  // ---------- 设备注册（桌面 Daemon 接入凭证） ----------
-
-  public async listDevices(userId: string): Promise<CloudDevice[]> {
-    const rows = await this.db.query<DeviceRow>(
-      "SELECT * FROM devices WHERE user_id = $1 ORDER BY created_at DESC",
-      [userId]
-    );
-    const online = this.onlineDeviceIds();
-    return rows.map((row) => this.toDevice(row, online));
-  }
-
-  public async createDevice(userId: string, raw: unknown): Promise<CloudCreateDeviceResult> {
-    const input = CloudCreateDeviceInputSchema.parse(raw);
-    const deviceToken = `dev_${randomToken(32)}`;
-    const id = randomId("dev");
-    const now = Date.now();
-    await this.db.query(
-      "INSERT INTO devices (id, user_id, device_name, platform, device_token_hash, created_at) VALUES ($1, $2, $3, $4, $5, $6)",
-      [id, userId, input.deviceName, input.platform, sha256(deviceToken), now]
-    );
-    return {
-      device: {
-        id,
-        deviceName: input.deviceName,
-        platform: input.platform,
-        createdAt: now,
-        lastOnlineAt: null,
-        online: false
-      },
-      deviceToken
-    };
-  }
-
-  public async deleteDevice(userId: string, deviceId: string): Promise<{ deleted: boolean }> {
-    const rows = await this.db.query(
-      "DELETE FROM devices WHERE id = $1 AND user_id = $2 RETURNING id",
-      [deviceId, userId]
-    );
-    return { deleted: rows.length > 0 };
-  }
-
-  /** 中继鉴权：deviceToken → 设备归属（只查哈希，明文不落盘） */
-  public async findDeviceByToken(deviceToken: string): Promise<DeviceRow | null> {
-    const rows = await this.db.query<DeviceRow>("SELECT * FROM devices WHERE device_token_hash = $1", [sha256(deviceToken)]);
-    return rows[0] ?? null;
-  }
-
-  public async touchDeviceOnline(deviceId: string) {
-    await this.db.query("UPDATE devices SET last_online_at = $1 WHERE id = $2", [Date.now(), deviceId]);
-  }
-
-  private toDevice(row: DeviceRow, online: Set<string>): CloudDevice {
-    return {
-      id: row.id,
-      deviceName: row.device_name,
-      platform: row.platform,
-      createdAt: Number(row.created_at),
-      lastOnlineAt: row.last_online_at === null ? null : Number(row.last_online_at),
-      online: online.has(row.id)
-    };
-  }
-
-  // ---------- 推送设置 ----------
-
-  public async getPushSettings(userId: string): Promise<CloudPushSettings> {
-    const rows = await this.db.query<{ bark_key: string | null; telegram_chat_id: string | null; feishu_webhook: string | null }>(
-      "SELECT bark_key, telegram_chat_id, feishu_webhook FROM push_settings WHERE user_id = $1",
-      [userId]
-    );
-    const row = rows[0];
-    return {
-      barkKey: row?.bark_key ?? undefined,
-      telegramChatId: row?.telegram_chat_id ?? undefined,
-      feishuWebhook: row?.feishu_webhook ?? undefined
-    };
-  }
-
-  public async savePushSettings(userId: string, raw: unknown): Promise<CloudPushSettings> {
-    const input = CloudPushSettingsSchema.parse(raw);
-    await this.db.query(
-      `INSERT INTO push_settings (user_id, bark_key, telegram_chat_id, feishu_webhook, updated_at)
-       VALUES ($1, $2, $3, $4, $5)
-       ON CONFLICT (user_id) DO UPDATE SET bark_key = EXCLUDED.bark_key, telegram_chat_id = EXCLUDED.telegram_chat_id, feishu_webhook = EXCLUDED.feishu_webhook, updated_at = EXCLUDED.updated_at`,
-      [userId, input.barkKey ?? null, input.telegramChatId ?? null, input.feishuWebhook ?? null, Date.now()]
-    );
-    return input;
   }
 
   // ---------- 内部查询 ----------

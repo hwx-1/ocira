@@ -28,7 +28,7 @@ const DEMO_DIFF_TEXT = [
 const DEMO_STEPS = [
   { idx: 0 as const, label: "主控拆解" },
   { idx: 1 as const, label: "并行执行" },
-  { idx: 2 as const, label: "远程审批" }
+  { idx: 2 as const, label: "高危审批" }
 ];
 
 const CAPABILITIES = [
@@ -44,13 +44,13 @@ const CAPABILITIES = [
   },
   {
     icon: Lock,
-    title: "云端沙箱隔离",
-    body: "每个专家只能访问白名单内的工具。路径越界与危险命令在物理层面被拦截，执行环境按账号硬隔离。"
+    title: "本机权限隔离",
+    body: "每个专家只能访问白名单内的工具。路径越界与危险命令在引擎层被拦截，执行全程留在你的本机。"
   },
   {
     icon: Smartphone,
-    title: "跨端人机审批",
-    body: "Diff 预览与高危命令自动挂起，Web、CLI 或手机任意在线终端一键放行，执行流即时恢复。"
+    title: "人机审批",
+    body: "Diff 预览与高危命令自动挂起，在桌面端一键放行，执行流即时恢复。"
   }
 ];
 
@@ -89,7 +89,7 @@ export function LandingShowcase() {
       <section className="max-w-6xl mx-auto px-4 pt-20 pb-16 text-center">
         <p className="mb-5 inline-flex items-center gap-2 rounded-full border border-border bg-background px-3 py-1 text-caption text-foreground-secondary">
           <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
-          云端大脑 · 云端执行引擎
+          多模型协同大脑 · 本机执行引擎
         </p>
 
         <h1 className="mx-auto max-w-3xl text-balance text-display font-semibold text-foreground">
@@ -99,7 +99,7 @@ export function LandingShowcase() {
         </h1>
 
         <p className="mx-auto mt-5 max-w-xl text-pretty text-lead text-muted-foreground">
-          云端多模型协同思考，代码与终端在云端沙箱执行。高危操作实时推送到手机，一键审批后继续。
+          多模型协同思考，桌面端在你的机器上读写代码与执行终端；网页与手机随时对话。
         </p>
 
         <div className="mt-10 flex flex-wrap items-center justify-center gap-3">
@@ -194,10 +194,10 @@ export function LandingShowcase() {
               {demoStep === 1 && (
                 <>
                   <div className="space-y-3 md:col-span-5">
-                    <Badge variant="success">沙箱与自愈</Badge>
-                    <h3 className="text-title-sm font-semibold">权限物理隔离，报错自动修复</h3>
+                    <Badge variant="success">权限与自愈</Badge>
+                    <h3 className="text-title-sm font-semibold">权限隔离，报错自动修复</h3>
                     <p className="text-body text-muted-foreground">
-                      只读审计专家在物理层面无法调用写文件工具；测试节点捕获编译报错时，编排器自动插入修复节点直至测试通过。
+                      只读审计专家无法调用写文件工具；测试节点捕获编译报错时，编排器自动插入修复节点直至测试通过。
                     </p>
                     <Button size="sm" variant="secondary" onClick={() => gotoDemoStep(2)} className="gap-1.5">
                       查看高危审批
@@ -216,9 +216,9 @@ export function LandingShowcase() {
                 <>
                   <div className="space-y-3 md:col-span-5">
                     <Badge variant="warning">Human-in-the-Loop</Badge>
-                    <h3 className="text-title-sm font-semibold">离开电脑，手机随时审批</h3>
+                    <h3 className="text-title-sm font-semibold">高危操作，先审批再执行</h3>
                     <p className="text-body text-muted-foreground">
-                      桌面端触发高危命令或文件覆写时，移动端实时弹出补丁预览卡片，点击放行立即恢复执行。
+                      桌面端触发高危命令或文件覆写时自动挂起，弹出补丁预览卡片，点击放行立即恢复执行。
                     </p>
                     <Button size="sm" asChild className="gap-1.5">
                       <Link href="/download">
@@ -283,7 +283,7 @@ export function LandingShowcase() {
           <p className="text-caption font-medium text-muted-foreground">架构与能力</p>
           <h2 className="text-display-sm font-semibold tracking-tight">专为复杂工程打造的技术底座</h2>
           <p className="text-lead text-muted-foreground">
-            从多模型熔断路由到跨端沙箱审批，每一层都为可靠自动化与人机协同而设计。
+            从多模型熔断路由到人机审批，每一层都为可靠自动化与人机协同而设计。
           </p>
         </div>
 
@@ -301,7 +301,7 @@ export function LandingShowcase() {
         </div>
       </section>
 
-      {/* 定价与页脚由 page.tsx 组合（服务端组件：中继套餐目录 / 合规公示） */}
+      {/* 定价与页脚由 page.tsx 组合（服务端组件：云服务套餐目录 / 合规公示） */}
     </div>
   );
 }

@@ -1,6 +1,6 @@
 # MyAgent Platform — 开发蓝图与技术框架全景
 
-> **架构愿景**：Cloud Brain（云端多模型协同大脑）· Local Execution（本地项目安全执行）· Cross-Device Approval（跨端随时审批）
+> **架构愿景**：One Account（三端同账号同额度）· Cloud Gateway（云端模型网关）· Local Execution（桌面端本机项目安全执行）
 
 ---
 
@@ -10,10 +10,10 @@
 +======================================================================================+
 
 | 第 6 层：客户端表现与交互层 (Multi-Platform Clients)                                   |
-|  ├─ [Web 旗舰端] Next.js 15 + Tailwind + shadcn/ui (官网门面 / 纯对话 / 远程控制台)    |
+|  ├─ [Web 旗舰端] Next.js 15 + Tailwind + shadcn/ui (官网门面 / 纯对话工作台)             |
 |  ├─ [终端 CLI]   Ink 5 (React for CLI) -> 开发者本地终端 TUI 交互与 Y/N 快捷键审批      |
 |  ├─ [桌面外壳]   Tauri 2 (Rust Core) -> 系统托盘常驻 + Sidecar 守护 + 原生安装包分发   |
-|  └─ [移动端遥控] Phase 1: 响应式 Web + Webhook 推送 | Phase 2: Flutter-OH 三端原生    |
+|  └─ [手机端]     SwiftUI 原生对话端（iOS 已落地；Android / 鸿蒙后续）                  |
 +==========================================|===========================================+
                                            | 全双工 JSON-RPC 2.0 over WebSocket
                                            v
@@ -21,8 +21,8 @@
 
 | 第 5 层：跨端通信与网络穿透层 (Transport Abstraction Layer)                           |
 |  ├─ [统一协议] JSON-RPC 2.0 (Request/Response + Event Stream + 心跳保活 + 断线重连)     |
-|  ├─ [自用模式] Tailscale 虚拟局域网内网直连 (ws://100.x.x.x:9527，零服务器成本)         |
-|  └─ [商业模式] Cloud Relay Gateway (桌面端 Outbound WSS 连云端，彻底绕过 NAT 穿透)      |
+|  ├─ [本机] 桌面端 / CLI 直连本机引擎 (ws://127.0.0.1:9527，零服务器成本)                 |
+|  └─ [云端] Web / 手机端 HTTPS 直连 cloud-relay 云网关 (/v1/ai/*，Bearer accessToken)    |
 +==========================================|===========================================+
                                            | 本地 IPC / 内网 WSS
                                            v
@@ -59,7 +59,7 @@
 
 | 第 1 层：商业化云端与自动化分发基建 (Cloud & CI/CD Infrastructure)                       |
 |  ├─ [自动化构建] GitHub Actions 双系统矩阵自动编译 Sidecar 并打包 macOS .dmg / Win .exe |
-|  └─ [商业化底座] 多租户账号鉴权、云端中继转发、中心化模型池计费与算法备案/大模型登记接口   |
+|  └─ [商业化底座] 多租户账号鉴权、OpenAI 兼容 AI 云网关与算力点计费、算法备案/大模型登记接口 |
 +======================================================================================+
 ```
 
@@ -74,7 +74,7 @@
        ▼
 [主控强模型 Planner] ──(扫描 experts/*.md 目录)──> 生成 JSON DAG 拓扑图
        │
-       ├──(Stage 1 并行)──> [全栈编程专家] (写代码 -> 生成 Diff -> 挂起等待手机审批)
+       ├──(Stage 1 并行)──> [全栈编程专家] (写代码 -> 生成 Diff -> 挂起等待桌面端审批)
        ├──(Stage 1 并行)──> [安全审计专家] (仅只读权限 -> 扫描代码漏洞)
        │
        ▼ (依赖汇聚)
@@ -85,11 +85,11 @@
                           [动态插入自动修复节点] ──> [动态插入复测节点] (最多重试 2 次)
 ```
 
-### 2. 跨端高危操作审批异步锁机制（Human-in-the-Loop）
+### 2. 高危操作审批异步锁机制（Human-in-the-Loop）
 1. 本地工具（`fs.writeFile` 或 `pty.execCommand`）拦截到写操作或高危命令。
 2. `DaemonControlHub.requestApproval()` 生成唯一 `approvalId` 写入 SQLite，并创建一个未决 `Promise<boolean>` 存入内存 Map，同时通过 WebSocket 向所有在线端广播 `approval.required` 事件。
 3. 执行协程在此 `await` 挂起（不占用 CPU，不阻塞其他并行节点）。
-4. 用户在手机浏览器、Web 工作台或终端 CLI（按 `Y`/`N`）确认后，发送 `approval.resolve` RPC 请求。
+4. 用户在桌面端面板或终端 CLI（按 `Y`/`N`）确认后，发送 `approval.resolve` RPC 请求。
 5. Daemon 查表唤醒对应的 `Promise.resolve(true/false)`，工具继续落盘执行或向大模型返回“用户已拒绝”。
 
 ---
@@ -101,15 +101,14 @@
 * **网络方案**：本机直连（`127.0.0.1`）或 Tailscale 虚拟内网（`100.x.x.x`）。
 * **交付物**：可运行的 Monorepo 全栈代码库、macOS `.dmg` 与 Windows `.exe` 构建流水线。
 
-### Phase 2：移动端离线触达与团队专家生态（近期演进）
-* **移动端推送**：在 `requestApproval` 挂起时触发 Webhook（飞书/Bark/Telegram），手机锁屏收到通知后点击直达审批卡片。
+### Phase 2：团队专家生态与代码感知增强（近期演进）
 * **代码感知增强**：引入 `tree-sitter` AST 解析生成紧凑型 Repo Map，提升超大型代码库的上下文命中率与 Token 节省率。
 * **专家模板库**：沉淀前端架构、数据库调优、单元测试、安全审计等开箱即用专家包。
 
-### Phase 3：商业化公网穿透与多租户计费（商业化启动）
-* **云端中继网关（`apps/cloud-relay`）**：部署 Go / Node.js 高并发 WebSocket 中继服务 + Redis 离线队列，让普通用户在 4G/5G 网络下无需配置 Tailscale 即可远程控制家里/公司的电脑。
-* **中心化模型池计费**：基于 `usage_logs` 表结构升级为云端实时余额扣减与订阅制计费中心，同时保留用户自带 Key（BYOK）免费通道。
+### Phase 3：商业化账号、云网关与多租户计费（商业化启动）
+* **云服务（`apps/cloud-relay`）**：账号体系（邮箱验证码 / GitHub / Google OAuth）+ 双 Token 会话 + OpenAI 兼容 AI 云网关（`/v1/ai/*`）。Web 与手机端直连云网关对话；桌面端本机引擎持云账号会话调用同一网关。
+* **云端计费**：套餐周期发放算力点、请求前余额预检、按上游 usage 原子扣减，同时保留用户自带 Key（BYOK）免费通道。
 * **合规与分发**：完成企业主体认证、算法备案与大模型登记材料申报，接入苹果与微软代码签名证书实现自动热更新（Tauri Updater）。
 
 ### Phase 4：全平台原生移动端（规模化扩张）
-* **Flutter-OH 原生客户端**：基于共享的 `protocol-sdk` 契约，封装 iOS / Android / 纯血鸿蒙（HarmonyOS NEXT）原生控制端，接入 APNs / FCM / 华为 Push Kit 实现系统级长连接保活与推送。
+* **Flutter-OH 原生客户端**：基于共享的 `protocol-sdk` 契约，封装 iOS / Android / 纯血鸿蒙（HarmonyOS NEXT）原生对话端，三端共用同一账号与额度。

@@ -17,7 +17,7 @@
 | BYOK | 用户自带 Key 走本地 Daemon 直连厂商，**不经云网关、永远免费** |
 | 收款 | 当前兑换码运营；`billing_orders` 表与下单/确认接口已预留，接 Stripe/微信/支付宝时由支付回调触发同一 `adminCompleteOrder` 发放逻辑 |
 
-安全红线：**平台厂商 Key 只存云服务器**（`official-models.json`），绝不下发；用户侧只持有平台签发的 accessToken / deviceToken。兑换码、deviceToken 服务端只存 SHA-256 摘要。
+安全红线：**平台厂商 Key 只存云服务器**（`official-models.json`），绝不下发；用户侧只持有平台签发的 accessToken。兑换码与 refreshToken 服务端只存 SHA-256 摘要。
 
 ## 二、接口清单
 
@@ -30,7 +30,7 @@
 - `POST /v1/billing/orders` `{ productId }` 下单（预留，返回 paymentEnabled=false）
 - `GET /v1/billing/orders` 我的订单
 
-### 云网关（OpenAI 兼容；Bearer accessToken 或 deviceToken）
+### 云网关（OpenAI 兼容；Bearer accessToken）
 - `GET /v1/ai/models` 模型目录（含费率）
 - `POST /v1/ai/chat/completions` 对话（支持 SSE 流式，自动注入 `stream_options.include_usage`）
 
@@ -65,12 +65,12 @@ curl -sX POST $RELAY/v1/billing/redeem -H "Authorization: Bearer <accessToken>" 
 
 复制 `apps/cloud-relay/official-models.example.json` 为服务器上的 `official-models.json`（默认放 `CLOUD_RELAY_HOME`，或 `OFFICIAL_MODELS_CONFIG` 指定路径），填入平台厂商 Key 与费率后重启。所有上游走 OpenAI 兼容协议（DeepSeek / Kimi / 智谱 / OpenAI / Anthropic 兼容端点均可）。
 
-用户桌面 Daemon 接入（模型池「新增通道」选 official-cloud 预设）：
-- `baseUrl` = `https://relay.你的域名/v1/ai`
-- `apiKey` = 该设备的 `CLOUD_DEVICE_TOKEN`（与中继接入同一枚，Web 账号页创建设备时签发）
+三端接入方式：
+- **Web / 手机端**：登录云账号后直接请求 `https://relay.你的域名/v1/ai/models` 与 `/v1/ai/chat/completions`（Bearer accessToken）
+- **桌面端**：登录云账号后由桌面端通过 `cloud.session` RPC 把会话推给本机 Agent 引擎，引擎自动续期并调用云网关；模型池「新增通道」选 official-cloud 预设时 `baseUrl` = `https://relay.你的域名/v1/ai`，`apiKey` 固定 `cloud-session`（由引擎注入当前 accessToken）
 - 熔断降级 / 加权轮询等模型池能力全部复用，Daemon 零改动。
 
-## 五、部署增量（在既有账号/中继部署之上）
+## 五、部署增量（在既有账号部署之上）
 
 1. 代码更新后重新构建镜像（`apps/cloud-relay/Dockerfile` 不变）；`002_billing.sql` 随服务启动**自动迁移**，无需手工执行
 2. `.env` 新增：`ADMIN_API_KEY`（`openssl rand -hex 32`）、`OFFICIAL_MODELS_CONFIG`（可选）
@@ -80,7 +80,7 @@ curl -sX POST $RELAY/v1/billing/redeem -H "Authorization: Bearer <accessToken>" 
 
 ## 六、已知边界
 
-- 扣减为单实例原子 UPDATE；中继横向扩展（Redis Pub/Sub）时账本无需改造，Postgres 行级原子性天然跨实例安全
+- 扣减为单实例原子 UPDATE；横向扩展时账本无需改造，Postgres 行级原子性天然跨实例安全
 - 在线支付未接入（需商户资质）；订单表与发放逻辑已预留，接入时只加「创建支付单 + 回调验签」两段
 - 流式请求客户端中途断开：上游立即中止，已产生内容按 usage/估算计量，状态记 `aborted`
-- 套餐的设备数上限（1/3/10 台）当前为展示口径，未在 devices 接口强制校验（后续按 plan 校验即可）
+- 套餐权益按「算力点 + 同账号三端可用」口径展示，不限设备台数

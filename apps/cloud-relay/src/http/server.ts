@@ -7,7 +7,7 @@ import { verifyAccessToken } from "../auth/tokens.js";
 import { BillingService } from "../billing/service.js";
 import { BILLING_PLANS } from "../billing/plans.js";
 import { relayConfig } from "../config.js";
-import { applyCors } from "../push/notifier.js";
+import { applyCors } from "./cors.js";
 
 /**
  * 账号 REST 层（node:http 轻量路由，零 Web 框架依赖）。
@@ -228,30 +228,6 @@ export function createHttpServer(accounts: AccountService, billing: BillingServi
       assertRateLimit(ctx.req);
       const input = CloudOAuthExchangeInputSchema.parse(ctx.body);
       sendJson(ctx.res, 200, await accounts.oauthExchange(input.otc, input.deviceName));
-    }),
-
-    // ---------- 设备管理 ----------
-    route("GET", "/v1/devices", async (ctx) => {
-      const userId = await requireUser(ctx);
-      sendJson(ctx.res, 200, { devices: await accounts.listDevices(userId) });
-    }),
-    route("POST", "/v1/devices", async (ctx) => {
-      const userId = await requireUser(ctx);
-      sendJson(ctx.res, 200, await accounts.createDevice(userId, ctx.body));
-    }),
-    route("DELETE", "/v1/devices/:id", async (ctx) => {
-      const userId = await requireUser(ctx);
-      sendJson(ctx.res, 200, await accounts.deleteDevice(userId, ctx.params.id));
-    }),
-
-    // ---------- 推送设置 ----------
-    route("GET", "/v1/push", async (ctx) => {
-      const userId = await requireUser(ctx);
-      sendJson(ctx.res, 200, await accounts.getPushSettings(userId));
-    }),
-    route("PUT", "/v1/push", async (ctx) => {
-      const userId = await requireUser(ctx);
-      sendJson(ctx.res, 200, await accounts.savePushSettings(userId, ctx.body));
     }),
 
     // ---------- 商业化计费 ----------

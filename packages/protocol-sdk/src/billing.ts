@@ -69,7 +69,6 @@ export const BillingUsageRowSchema = z.object({
   credits: z.number(),
   latencyMs: z.number(),
   status: z.enum(["ok", "upstream_error", "aborted"]),
-  deviceId: z.string().nullable(),
   createdAt: z.number()
 });
 export type BillingUsageRow = z.infer<typeof BillingUsageRowSchema>;

@@ -15,7 +15,7 @@ export default function PrivacyPage() {
       <p className="mt-2 text-sm text-[color:var(--muted-foreground)]">生效日期：{EFFECTIVE_DATE}</p>
 
       <p className="mt-6">
-        Ocira（以下简称“本服务”，站点 app.hwxzi.top 与中继服务 relay.hwxzi.top）尊重并保护你的个人隐私。
+        Ocira（以下简称“本服务”，站点 app.hwxzi.top 与云服务 relay.hwxzi.top）尊重并保护你的个人隐私。
         本政策说明我们收集哪些信息、如何使用与存储这些信息，以及你享有的权利。
       </p>
 
@@ -23,33 +23,32 @@ export default function PrivacyPage() {
       <ul className="mt-2 list-disc space-y-1 pl-6">
         <li>账号信息：注册邮箱与昵称。登录采用邮箱验证码或 GitHub / Google 授权，我们不设置也不保存账号密码。</li>
         <li>第三方登录信息：当你选择 GitHub 或 Google 登录时，我们仅获取其提供的基础资料（用户标识、邮箱、昵称/头像），用于创建或关联你的账号。我们不会获取你在第三方平台的密码。</li>
-        <li>设备与连接信息：你主动登记的桌面设备名称、设备令牌摘要，以及为维持消息中继所必需的连接状态。</li>
-        <li>通知设置：你自愿配置的推送通道（如 Bark、Telegram、飞书）标识，仅用于向你发送审批与提醒。</li>
+        <li>会话信息：登录时标注的客户端名称（如“Web 工作台”“桌面端”），用于你识别各端会话并可随时吊销。</li>
+        <li>用量信息：经云网关发起的对话所消耗的模型与 token 数量，用于按账号计费与展示账单。</li>
       </ul>
 
       <h2 className="mt-8 text-lg font-semibold">2. 信息的使用</h2>
       <ul className="mt-2 list-disc space-y-1 pl-6">
         <li>提供注册、登录、会话管理与账号安全（登录验证邮件）。</li>
-        <li>在你的移动端与桌面端之间转发指令与结果（消息中继）。中继内容按账号隔离，我们不会将其用于其他目的。</li>
-        <li>向你发送你请求的通知与审批提醒。</li>
+        <li>在你的 Web、桌面端与手机端之间提供同一账号的对话与用量（云网关）。内容按账号隔离，我们不会将其用于其他目的。</li>
       </ul>
 
       <h2 className="mt-8 text-lg font-semibold">3. 信息的存储与保护</h2>
       <ul className="mt-2 list-disc space-y-1 pl-6">
-        <li>数据存储于服务端数据库；设备令牌与验证码仅以不可逆摘要形式保存。</li>
-        <li>全部对外通信通过 HTTPS / WSS 加密传输。</li>
+        <li>数据存储于服务端数据库；会话令牌与验证码仅以不可逆摘要形式保存。</li>
+        <li>全部对外通信通过 HTTPS 加密传输。</li>
         <li>会话令牌短时效并支持吊销；检测到刷新令牌重放时会吊销全部会话。</li>
       </ul>
 
       <h2 className="mt-8 text-lg font-semibold">4. 信息的共享</h2>
       <p className="mt-2">
         我们不出售、不出租你的个人信息。仅在以下情形共享必要信息：为你发送邮件所使用的邮件服务商；
-        你主动配置的推送通道服务商；法律法规要求的情形。
+        为完成对话而请求的模型服务商；法律法规要求的情形。
       </p>
 
       <h2 className="mt-8 text-lg font-semibold">5. 你的权利</h2>
       <p className="mt-2">
-        你可以在账号页管理或移除已登记设备、退出全部会话；如需删除账号及关联数据，请通过下方邮箱联系我们，
+        你可以随时退出登录、吊销会话；如需删除账号及关联数据，请通过下方邮箱联系我们，
         我们将在合理期限内处理。
       </p>
 

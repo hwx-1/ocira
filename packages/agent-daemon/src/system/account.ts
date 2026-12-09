@@ -1,8 +1,8 @@
 import fs from "node:fs";
 import os from "node:os";
 import type { AccountOverview } from "@myagent/protocol-sdk";
-import { daemonConfig } from "../config.js";
 import { daemonDb } from "../db/sqlite.js";
+import { cloudSession } from "./cloud-session.js";
 
 /**
  * 个人页「账户与额度」本地侧数据源：
@@ -41,12 +41,10 @@ export function buildAccountOverview(): AccountOverview {
     )
     .get(since) as { total: number; active: number | null; done30d: number | null };
   const requests = u?.requests ?? 0;
+  const cloud = cloudSession.status();
   return {
     device: { name: os.hostname(), version: pkg.version ?? "0.0.0", platform: process.platform },
-    cloud: {
-      linked: Boolean(daemonConfig.cloudRelayUrl && daemonConfig.cloudDeviceToken),
-      relayUrl: daemonConfig.cloudRelayUrl
-    },
+    cloud: { linked: cloud.linked, cloudUrl: cloud.cloudUrl },
     usage30d: {
       requests,
       inputTokens: u?.inputTokens ?? 0,

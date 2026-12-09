@@ -29,6 +29,7 @@ import {
   type ProviderType
 } from "@myagent/protocol-sdk";
 import { daemonDb } from "../db/sqlite.js";
+import { cloudSession } from "../system/cloud-session.js";
 import { collectLocalCliText, runLocalCliStream, type LocalCliMessage } from "./local-cli-runner.js";
 
 export interface ProviderEndpoint {
@@ -354,6 +355,75 @@ export class ModelPoolGateway {
     }
   }
 
+  /**
+   * 把云网关目录（GET {cloudUrl}/v1/ai/models）同步为官方通道：
+   * 平台厂商 Key 不落本地，通道凭云账号 accessToken 动态鉴权；未登录时清空云通道。
+   */
+  public async syncCloudModels(): Promise<ModelPoolSnapshot> {
+    const cloudUrl = cloudSession.getCloudUrl();
+    const token = await cloudSession.getAccessToken();
+    let models: Array<{ id: string; displayName: string; free: boolean }> = [];
+
+    if (token && cloudUrl) {
+      try {
+        const res = await fetch(`${cloudUrl}/v1/ai/models`, {
+          headers: { Authorization: `Bearer ${token}` },
+          signal: AbortSignal.timeout(15_000)
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = (await res.json()) as {
+          data?: Array<{ id?: string; display_name?: string; pricing?: { input_per_1k?: number; output_per_1k?: number } }>;
+        };
+        models = (data.data ?? [])
+          .filter((m): m is { id: string; display_name?: string; pricing?: { input_per_1k?: number; output_per_1k?: number } } =>
+            typeof m.id === "string" && m.id.length > 0
+          )
+          .map((m) => ({
+            id: m.id,
+            displayName: m.display_name || m.id,
+            free: (m.pricing?.input_per_1k ?? 0) === 0 && (m.pricing?.output_per_1k ?? 0) === 0
+          }));
+        console.log(`[ModelPool] 云网关目录同步完成：${models.length} 个官方模型`);
+      } catch (err) {
+        console.warn(`[ModelPool] 云网关目录拉取失败，保留既有云通道: ${String(err)}`);
+        return this.getSnapshot();
+      }
+    }
+
+    const alive = new Set(models.map((m) => `ep-cloud-${m.id}`));
+    this.endpoints = this.endpoints.filter((e) => !e.endpointId.startsWith("ep-cloud-") || alive.has(e.endpointId));
+
+    for (const m of models) {
+      const logicalModelId = `cloud-${m.id}`;
+      this.registerLogicalModel({
+        id: logicalModelId,
+        displayName: `${m.displayName}（云网关）`,
+        capabilities: ["reasoning", "coding", "fast", "tool_use"],
+        contextWindow: 128_000,
+        fallbackIds: [],
+        builtIn: true,
+        official: true,
+        priceTier: m.free ? "free" : "standard",
+        description: "云账号官方供给，按账号计费，厂商 Key 不落本机"
+      });
+      const endpointId = `ep-cloud-${m.id}`;
+      this.registerEndpoint({
+        endpointId,
+        logicalModelId,
+        providerType: "official-cloud",
+        baseUrl: `${cloudUrl}/v1/ai`,
+        actualModelName: m.id,
+        apiKey: "",
+        weight: 10,
+        enabled: this.endpoints.find((e) => e.endpointId === endpointId)?.enabled ?? true,
+        circuitOpenUntil: 0,
+        consecutiveFailures: 0,
+        official: true
+      });
+    }
+    return this.getSnapshot();
+  }
+
   public addAndPersistEndpoint(rawInput: unknown) {
     const parsed = CreateEndpointInputSchema.parse(rawInput);
     if (!this.logicalModels.has(parsed.logicalModelId)) {
@@ -548,9 +618,11 @@ export class ModelPoolGateway {
         maskedKey:
           ep.providerType === "local-cli"
             ? "本机 CLI · 复用登录态"
-            : ep.providerType === "bedrock"
-              ? maskApiKey(ep.extraConfig?.bedrockAccessKeyId || "")
-              : maskApiKey(ep.apiKey),
+            : ep.providerType === "official-cloud"
+              ? "云账号会话 · 动态注入"
+              : ep.providerType === "bedrock"
+                ? maskApiKey(ep.extraConfig?.bedrockAccessKeyId || "")
+                : maskApiKey(ep.apiKey),
         weight: ep.weight,
         enabled: ep.enabled,
         official: ep.official || undefined,
@@ -655,6 +727,22 @@ export class ModelPoolGateway {
     if (ep.providerType === "local-cli") {
       // local-cli 通道由本机 Agent CLI 执行器处理（见 local-agents.ts），不经 LLM SDK
       throw new Error(`通道 ${ep.endpointId} 为 local-cli 类型，请使用本机 CLI 执行链路`);
+    }
+    if (ep.providerType === "official-cloud") {
+      // 云网关通道：平台厂商 Key 不落本地，每次请求现取云账号 accessToken（临期自动续期）
+      const openai = createOpenAI({
+        apiKey: "cloud-session",
+        baseURL: ep.baseUrl,
+        compatibility: "compatible",
+        fetch: async (input, init) => {
+          const token = await cloudSession.getAccessToken();
+          if (!token) throw new Error("云端账号未登录或会话已失效，请在桌面端「账号」页重新登录");
+          const headers = new Headers(init?.headers);
+          headers.set("Authorization", `Bearer ${token}`);
+          return fetch(input, { ...init, headers });
+        }
+      });
+      return openai(ep.actualModelName);
     }
     const openai = createOpenAI({ apiKey: ep.apiKey, baseURL: ep.baseUrl, compatibility: "compatible" });
     return openai(ep.actualModelName);

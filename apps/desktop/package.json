@@ -7,9 +7,10 @@
     "dev": "vite --port 1420",
     "build": "tsc && vite build",
     "typecheck": "tsc --noEmit",
+    "build:sidecar": "node scripts/build-sidecar.mjs",
     "tauri": "tauri",
     "tauri:dev": "tauri dev",
-    "tauri:build": "tauri build"
+    "tauri:build": "pnpm build:sidecar && tauri build"
   },
   "dependencies": {
     "@myagent/protocol-sdk": "workspace:*",

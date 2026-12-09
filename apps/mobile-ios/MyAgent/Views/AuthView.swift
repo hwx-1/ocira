@@ -44,9 +44,9 @@ struct AuthView: View {
                         .font(.system(size: 30, weight: .semibold))
                         .foregroundStyle(Color(.systemBackground))
                 }
-            Text("MyAgent")
+            Text("Ocira")
                 .font(.system(size: 34, weight: .bold))
-            Text("远程控制你的桌面 Agent\n派发任务 · 审批高危操作 · 审查变更")
+            Text("一个账号通 Web · 桌面端 · 手机端\n手机端只做对话，本机文件读写请用桌面端")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -170,7 +170,7 @@ struct AuthView: View {
                 }
                 .font(.caption)
                 .tint(.primary)
-                Text("模拟器可用 127.0.0.1 直连本机中继；真机填 Mac 的局域网 / Tailscale IP 或公网 HTTPS 域名")
+                Text("模拟器可用 127.0.0.1 直连本机服务；真机填 Mac 的局域网 / Tailscale IP 或公网 HTTPS 域名")
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
             }

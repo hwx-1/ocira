@@ -47,7 +47,7 @@ interface SidebarProps {
   filesActive: boolean;
   settingsActive: boolean;
   connState: ConnectionState;
-  deviceName: string;
+  accountName: string;
   nickname: string;
   accountChip: string;
   busy: boolean;
@@ -59,7 +59,7 @@ export function Sidebar(props: SidebarProps) {
   const {
     tasks, approvals, projects, selectedId, onSelect, onNewThread, onOpenExperts, onOpenModels,
     onOpenChat, onOpenGroups, onOpenFiles, onOpenBots, onOpenPlugins, onOpenMemory, onOpenSettings, onAddProject, onRemoveProject, chatActive, groupsActive, filesActive, settingsActive,
-    connState, deviceName, nickname, accountChip, busy, onLogout
+    connState, accountName, nickname, accountChip, busy, onLogout
   } = props;
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
   const [addingProject, setAddingProject] = useState(false);
@@ -211,7 +211,7 @@ export function Sidebar(props: SidebarProps) {
 
       <div className="sidebar-scroll">
         {groups.length === 0 && (
-          <div className="sidebar-empty">还没有项目。点击上方 + 添加云端项目目录，或直接在下方输入目录派发第一个工程任务。</div>
+          <div className="sidebar-empty">还没有项目。点击上方 + 添加本机项目目录，或直接在下方输入目录派发第一个工程任务。</div>
         )}
         {groups.map(([path, list]) => {
           const isCollapsed = collapsed.has(path);
@@ -262,7 +262,7 @@ export function Sidebar(props: SidebarProps) {
             className="status-dot"
             style={{ background: connState === "open" ? "#1a7f37" : "#cf222e" }}
           />
-          <span>{connState === "open" ? "云端引擎已连接" : "云端连接断开，重连中…"}</span>
+          <span>{connState === "open" ? "本机引擎已连接" : "本机引擎连接断开，重连中…"}</span>
         </div>
         <div className="account-wrap" ref={accountWrapRef}>
           {accountMenuOpen && (
@@ -313,9 +313,9 @@ export function Sidebar(props: SidebarProps) {
             title="账户与个人设置"
             onClick={() => setAccountMenuOpen((v) => !v)}
           >
-            <span className="account-avatar">{(nickname || deviceName || "M").slice(0, 1).toUpperCase()}</span>
-            <span className="account-name" title={nickname || deviceName}>
-              {nickname || deviceName || "云端账户"}
+            <span className="account-avatar">{(nickname || accountName || "M").slice(0, 1).toUpperCase()}</span>
+            <span className="account-name" title={nickname || accountName}>
+              {nickname || accountName || "云端账户"}
             </span>
             <span className="account-chip">{accountChip}</span>
             <ChevronUp size={13} className={accountMenuOpen ? "" : "account-chevron-closed"} />

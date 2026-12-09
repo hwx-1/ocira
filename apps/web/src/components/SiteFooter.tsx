@@ -22,11 +22,11 @@ export function SiteFooter() {
           <div className="flex items-center gap-2 text-body text-foreground">
             <ShieldCheck className="h-4 w-4" />
             <span className="font-semibold">{SITE_NAME}</span>
-            <span className="text-muted-foreground">· 云端大脑与云端执行引擎</span>
+            <span className="text-muted-foreground">· 多模型协同大脑与本机执行引擎</span>
           </div>
           <p className="max-w-md text-caption leading-relaxed text-muted-foreground">
             合规公示：模型推理由第三方模型厂商或其授权网关提供，Ocira 仅负责路由、计量与审计；
-            算力点计费与兑换规则见服务条款。安全沙箱隔离规范随桌面端一并提供。
+            算力点计费与兑换规则见服务条款。权限隔离规范随桌面端一并提供。
           </p>
         </div>
 

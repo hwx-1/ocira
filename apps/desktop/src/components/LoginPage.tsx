@@ -40,7 +40,7 @@ export function LoginPage({ busy, error, browserWaiting, browserError, onBrowser
       <div className="login-card">
         <img src="/icon.png" alt="Ocira" width={56} height={56} style={{ borderRadius: 14 }} />
         <h1 className="login-title">登录 Ocira</h1>
-        <p className="login-sub">云端 Agent 执行引擎 · 与 Web 工作台同一账号</p>
+        <p className="login-sub">一个账号通 Web · 桌面端 · 手机端</p>
 
         {browserWaiting ? (
           <div className="login-waiting">
@@ -81,7 +81,7 @@ export function LoginPage({ busy, error, browserWaiting, browserError, onBrowser
 
         <div className="login-foot">
           <span className="status-dot" style={{ background: "#1a7f37" }} />
-          <span>也可在 Web 工作台（app.hwxzi.top）用邮箱验证码登录，账号全端通用</span>
+          <span>也可在 Web 工作台（app.hwxzi.top）用邮箱验证码登录，账号全端通用；本机文件读写仅桌面端可用</span>
         </div>
       </div>
     </div>

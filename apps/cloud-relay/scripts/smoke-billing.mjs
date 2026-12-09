@@ -4,7 +4,7 @@
  *   2. 启动 cloud-relay（PGlite + 管理端密钥 + 云网关模型供给指向 mock 上游）
  *   3. 注册登录 → 套餐目录 / 账单总览（免费档首发算力点）
  *   4. 管理端生成兑换码 → 兑换开通套餐 / 充值 / 重复兑换拦截 / 兑完拦截
- *   5. 云网关：accessToken 与 deviceToken 双凭证、非流式 / 流式计量扣减对账、
+ *   5. 云网关：accessToken 账号直连（无需任何设备接入）、非流式 / 流式计量扣减对账、
  *      免费模型不扣点、余额不足 402 拦截、未知模型 404
  *   6. 用 Daemon 同款 @ai-sdk/openai 适配器走云网关流式对话（official-cloud 通道等价验证）
  *   7. 订单预留位：下单 → 管理端人工确认收款 → 套餐权益发放
@@ -190,13 +190,9 @@ async function main() {
   const badCode = await api("/v1/billing/redeem", { body: { code: "MYA-0000-0000-0000" }, token });
   assert(badCode.data.error?.code === -33013, "无效兑换码拦截");
 
-  console.log("— 阶段 3：云网关计量扣减（accessToken / deviceToken 双凭证）");
-  const created = await api("/v1/devices", { body: { deviceName: "计费冒烟工作站", platform: "macos" }, token });
-  assert(created.status === 200 && created.data.deviceToken, "创建设备签发 deviceToken");
-  const deviceToken = created.data.deviceToken;
-
-  const models = await api("/v1/ai/models", { token: deviceToken });
-  assert(models.status === 200 && models.data.data?.length === 2, "deviceToken 拉取 OpenAI 兼容模型目录");
+  console.log("— 阶段 3：云网关计量扣减（账号 accessToken 直连，无需设备）");
+  const models = await api("/v1/ai/models", { token });
+  assert(models.status === 200 && models.data.data?.length === 2, "accessToken 拉取 OpenAI 兼容模型目录");
   const noAuth = await api("/v1/ai/models");
   assert(noAuth.status === 401, "无凭证拒绝");
 
@@ -209,11 +205,11 @@ async function main() {
 
   const streamRes = await fetch(`${API}/v1/ai/chat/completions`, {
     method: "POST",
-    headers: { "Content-Type": "application/json", Authorization: `Bearer ${deviceToken}` },
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
     body: JSON.stringify({ model: "test-paid", stream: true, messages: [{ role: "user", content: "hi" }] })
   });
   const sseText = await streamRes.text();
-  assert(streamRes.status === 200 && sseText.includes("[DONE]") && sseText.includes("你好"), "deviceToken 流式对话 SSE 透传");
+  assert(streamRes.status === 200 && sseText.includes("[DONE]") && sseText.includes("你好"), "流式对话 SSE 透传");
   const ov3 = await overview(token);
   assert(ov3.balance === 2_100_000 - 18, "流式请求按 usage  chunk 计量扣减", `balance=${ov3.balance}`);
 
@@ -227,7 +223,7 @@ async function main() {
   const daemonRequire = createRequire(path.join(repoDir, "packages/agent-daemon/package.json"));
   const { createOpenAI } = daemonRequire("@ai-sdk/openai");
   const { streamText } = daemonRequire("ai");
-  const provider = createOpenAI({ apiKey: deviceToken, baseURL: `${API}/v1/ai`, compatibility: "compatible" });
+  const provider = createOpenAI({ apiKey: token, baseURL: `${API}/v1/ai`, compatibility: "compatible" });
   const result = streamText({ model: provider("test-paid"), messages: [{ role: "user", content: "用一句话打招呼" }] });
   let text = "";
   for await (const delta of result.textStream) text += delta;

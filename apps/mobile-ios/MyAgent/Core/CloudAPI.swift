@@ -1,6 +1,6 @@
 import Foundation
 
-/// cloud-relay 账号 REST 客户端（/v1/auth/*、/v1/devices）
+/// cloud-relay 账号 REST 客户端（/v1/auth/*）+ 云网关（/v1/ai/*）
 /// 双 Token 会话：accessToken 临期（<60s）自动静默续期；refreshToken 旋转式。
 @MainActor
 final class CloudAPI {
@@ -83,10 +83,88 @@ final class CloudAPI {
         persist(nil)
     }
 
-    func listDevices() async throws -> [CloudDevice] {
-        struct Wrapper: Codable { let devices: [CloudDevice] }
-        let w: Wrapper = try await authedRequest("GET", "/v1/devices")
-        return w.devices
+    // MARK: - 云网关（OpenAI 兼容）
+
+    /// 模型目录：GET /v1/ai/models
+    func fetchModels() async throws -> [CloudModel] {
+        struct Wrapper: Decodable {
+            struct Item: Decodable {
+                struct Pricing: Decodable {
+                    let inputPer1k: Double?
+                    let outputPer1k: Double?
+                    enum CodingKeys: String, CodingKey {
+                        case inputPer1k = "input_per_1k"
+                        case outputPer1k = "output_per_1k"
+                    }
+                }
+                let id: String
+                let displayName: String?
+                let pricing: Pricing?
+                enum CodingKeys: String, CodingKey {
+                    case id
+                    case displayName = "display_name"
+                    case pricing
+                }
+            }
+            let data: [Item]?
+        }
+        let wrapper: Wrapper = try await authedRequest("GET", "/v1/ai/models")
+        return (wrapper.data ?? []).map {
+            CloudModel(
+                id: $0.id,
+                displayName: $0.displayName?.isEmpty == false ? $0.displayName! : $0.id,
+                inputPer1k: $0.pricing?.inputPer1k ?? 0,
+                outputPer1k: $0.pricing?.outputPer1k ?? 0
+            )
+        }
+    }
+
+    /// 流式对话：POST /v1/ai/chat/completions（SSE 透传，data: 行内含 delta.content）
+    func streamChat(
+        model: String,
+        messages: [[String: String]],
+        onDelta: @escaping @MainActor (String) -> Void
+    ) async throws {
+        let token = try await validAccessToken()
+        var req = URLRequest(url: baseURL.appendingPathComponent("/v1/ai/chat/completions"))
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        req.httpBody = try JSONSerialization.data(
+            withJSONObject: ["model": model, "messages": messages, "stream": true]
+        )
+
+        let (bytes, response) = try await urlSession.bytes(for: req)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        if status != 200 {
+            var body = Data()
+            for try await byte in bytes { body.append(byte) }
+            let json = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any]
+            if let err = json?["error"] as? [String: Any] {
+                throw RpcError(
+                    code: JSONUtil.int(err, "code") ?? -32603,
+                    message: JSONUtil.string(err, "message") ?? "对话请求失败（HTTP \(status)）"
+                )
+            }
+            if status == 401 { throw RpcError(code: CloudErrorCode.unauthorized, message: "登录凭证已失效，请重新登录") }
+            throw RpcError(code: -32603, message: "对话请求失败（HTTP \(status)）")
+        }
+
+        for try await line in bytes.lines {
+            guard line.hasPrefix("data:") else { continue }
+            let payload = String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces)
+            if payload.isEmpty || payload == "[DONE]" { continue }
+            guard let data = payload.data(using: .utf8),
+                  let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { continue }
+            if let err = obj["error"] as? [String: Any], let message = JSONUtil.string(err, "message") {
+                throw RpcError(code: JSONUtil.int(err, "code") ?? -32603, message: message)
+            }
+            guard let choices = obj["choices"] as? [[String: Any]],
+                  let delta = choices.first?["delta"] as? [String: Any],
+                  let content = delta["content"] as? String, !content.isEmpty else { continue }
+            await onDelta(content)
+        }
     }
 
     // MARK: - Token 管理

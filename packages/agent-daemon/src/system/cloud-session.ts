@@ -1,0 +1,120 @@
+import fs from "node:fs";
+import path from "node:path";
+import { CloudSessionSchema, type CloudSession } from "@myagent/protocol-sdk";
+import { daemonConfig } from "../config.js";
+
+/**
+ * 云端账号会话（一个账号通三端）：桌面端登录后把会话交给本机引擎，
+ * 引擎据此直连云网关（/v1/ai/*）使用官方模型，无需任何「设备接入」凭证。
+ * 会话落 ~/.myagent/cloud-session.json（0600），accessToken 临期自动静默续期。
+ */
+
+const SESSION_FILE = path.join(daemonConfig.homeDir, "cloud-session.json");
+/** 提前续期窗口：避免请求发出瞬间 token 刚好过期 */
+const REFRESH_SKEW_MS = 60_000;
+
+interface StoredSession {
+  cloudUrl: string;
+  session: CloudSession;
+}
+
+export interface CloudSessionStatus {
+  linked: boolean;
+  cloudUrl: string;
+  email?: string;
+  displayName?: string;
+  accessExpiresAt?: number;
+}
+
+class CloudSessionStore {
+  private stored: StoredSession | null;
+  private refreshing: Promise<string | null> | null = null;
+
+  constructor() {
+    this.stored = this.read();
+  }
+
+  private read(): StoredSession | null {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(SESSION_FILE, "utf8")) as { cloudUrl?: unknown; session?: unknown };
+      const cloudUrl = typeof parsed.cloudUrl === "string" ? parsed.cloudUrl.trim().replace(/\/+$/, "") : "";
+      if (!cloudUrl) return null;
+      return { cloudUrl, session: CloudSessionSchema.parse(parsed.session) };
+    } catch {
+      return null;
+    }
+  }
+
+  private write(next: StoredSession | null) {
+    this.stored = next;
+    try {
+      if (!next) {
+        fs.rmSync(SESSION_FILE, { force: true });
+        return;
+      }
+      fs.writeFileSync(SESSION_FILE, JSON.stringify(next), { encoding: "utf8", mode: 0o600 });
+    } catch (err) {
+      console.error(`[CloudSession] 会话落盘失败: ${String(err)}`);
+    }
+  }
+
+  /** 桌面端登录 / 续期后同步会话；session 缺省表示退出云账号 */
+  public set(cloudUrl: string, rawSession: unknown): CloudSessionStatus {
+    if (rawSession === null || rawSession === undefined) {
+      this.write(null);
+      return this.status();
+    }
+    const url = cloudUrl.trim().replace(/\/+$/, "");
+    if (!/^https?:\/\//.test(url)) throw new Error("cloudUrl 必须是 http(s) 地址");
+    this.write({ cloudUrl: url, session: CloudSessionSchema.parse(rawSession) });
+    return this.status();
+  }
+
+  public status(): CloudSessionStatus {
+    if (!this.stored) return { linked: false, cloudUrl: "" };
+    const { cloudUrl, session } = this.stored;
+    return {
+      linked: true,
+      cloudUrl,
+      email: session.user.email,
+      displayName: session.user.displayName,
+      accessExpiresAt: session.accessExpiresAt
+    };
+  }
+
+  public getCloudUrl(): string {
+    return this.stored?.cloudUrl ?? "";
+  }
+
+  /** 取可用 accessToken（临期自动续期）；未登录或续期失败返回 null */
+  public async getAccessToken(): Promise<string | null> {
+    const stored = this.stored;
+    if (!stored) return null;
+    if (stored.session.accessExpiresAt - REFRESH_SKEW_MS > Date.now()) return stored.session.accessToken;
+    this.refreshing ??= this.refresh(stored).finally(() => {
+      this.refreshing = null;
+    });
+    return this.refreshing;
+  }
+
+  private async refresh(stored: StoredSession): Promise<string | null> {
+    try {
+      const res = await fetch(`${stored.cloudUrl}/v1/auth/refresh`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ refreshToken: stored.session.refreshToken }),
+        signal: AbortSignal.timeout(15_000)
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const session = CloudSessionSchema.parse(await res.json());
+      this.write({ cloudUrl: stored.cloudUrl, session });
+      return session.accessToken;
+    } catch (err) {
+      console.error(`[CloudSession] 会话续期失败，已清除本地云会话: ${String(err)}`);
+      this.write(null);
+      return null;
+    }
+  }
+}
+
+export const cloudSession = new CloudSessionStore();

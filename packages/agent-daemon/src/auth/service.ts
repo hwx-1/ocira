@@ -108,14 +108,6 @@ export class AuthService {
     return Boolean(session && session.expires_at > Date.now());
   }
 
-  /**
-   * 进程内可信组件（cloud-link 回环接入）专用：直接签发本地会话。
-   * 仅限同进程调用，不对外暴露任何 RPC 入口。
-   */
-  public createTrustedSession(deviceName: string): AuthSession {
-    return this.issueSession(deviceName);
-  }
-
   private issueSession(deviceName: string): AuthSession {
     const token = randomBytes(32).toString("hex");
     const expiresAt = Date.now() + daemonConfig.authTokenTtlMs;

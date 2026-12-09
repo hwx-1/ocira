@@ -1,24 +1,14 @@
 "use client";
 
 import Link from "next/link";
-import {
-  Download,
-  Layers,
-  MessageSquare,
-  PanelLeftClose,
-  Settings,
-  UserRound,
-  Wallet
-} from "lucide-react";
-import type { CloudDevice } from "@myagent/protocol-sdk";
+import { Download, MessageSquare, PanelLeftClose, Settings, UserRound, Wallet } from "lucide-react";
 import type { WorkspaceTab } from "@/lib/workspace-tabs";
 import { Button } from "@/components/ui/button";
 
 export const TAB_LABELS: Record<WorkspaceTab, string> = {
   chat: "对话",
-  "model-pool": "模型池",
   billing: "账单与订阅",
-  account: "账号与设备",
+  account: "账号",
   settings: "个人设置"
 };
 
@@ -26,10 +16,6 @@ const NAV_GROUPS: { title: string; items: { tab: WorkspaceTab; icon: typeof Mess
   {
     title: "对话",
     items: [{ tab: "chat", icon: MessageSquare }]
-  },
-  {
-    title: "模型",
-    items: [{ tab: "model-pool", icon: Layers }]
   },
   {
     title: "账号",
@@ -43,10 +29,6 @@ const NAV_GROUPS: { title: string; items: { tab: WorkspaceTab; icon: typeof Mess
 
 interface AppSidebarProps {
   activeTab: WorkspaceTab;
-  daemonConnected: boolean;
-  devices: CloudDevice[];
-  selectedDeviceId: string | null;
-  onSelectDevice: (deviceId: string) => void;
   onSelect: (tab: WorkspaceTab) => void;
   signedIn: boolean;
   onLogin: () => void;
@@ -60,10 +42,6 @@ interface AppSidebarProps {
 
 export function AppSidebar({
   activeTab,
-  daemonConnected,
-  devices,
-  selectedDeviceId,
-  onSelectDevice,
   onSelect,
   signedIn,
   onLogin,
@@ -124,16 +102,6 @@ export function AppSidebar({
                       >
                         <Icon className="h-4 w-4 shrink-0" />
                         <span className="truncate">{TAB_LABELS[tab]}</span>
-                        {tab === "chat" && (
-                          <span
-                            role="status"
-                            aria-label={daemonConnected ? "云端引擎已连接" : "云端引擎未连接"}
-                            title={daemonConnected ? "云端引擎已连接" : "云端引擎未连接"}
-                            className={`ml-auto h-1.5 w-1.5 shrink-0 rounded-full ${
-                              daemonConnected ? "bg-emerald-500" : "bg-red-500"
-                            }`}
-                          />
-                        )}
                       </button>
                     );
                   })}
@@ -143,25 +111,6 @@ export function AppSidebar({
           </nav>
 
           <div className="space-y-2 border-t border-border p-3">
-            {devices.length > 0 && (
-              <div>
-                <p className="pb-1 text-[11px] text-muted-foreground">远控设备</p>
-                <select
-                  value={selectedDeviceId ?? ""}
-                  onChange={(e) => onSelectDevice(e.target.value)}
-                  aria-label="选择云端设备"
-                  title="切换远控的云端设备"
-                  className="h-8 w-full rounded-lg border border-input bg-background px-2 text-caption text-foreground focus:outline-none focus:ring-2 focus:ring-ring"
-                >
-                  {devices.map((d) => (
-                    <option key={d.id} value={d.id}>
-                      {d.online ? "● " : "○ "}
-                      {d.deviceName}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            )}
             {!signedIn && (
               <Button size="sm" onClick={onLogin} className="h-8 w-full rounded-lg text-caption">
                 登录 / 注册

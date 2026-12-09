@@ -19,8 +19,10 @@ jobs:
         include:
           - platform: macos-latest
             args: "--target universal-apple-darwin"
+            sidecarTarget: universal-apple-darwin
           - platform: windows-latest
             args: "--bundles nsis"
+            sidecarTarget: x86_64-pc-windows-msvc
 
     runs-on: ${{ matrix.platform }}
 
@@ -53,6 +55,15 @@ jobs:
       - name: Build protocol SDK (desktop 依赖其 dist 产物)
         run: pnpm --filter @myagent/protocol-sdk build
 
+      - name: Setup Bun (编译单文件 Sidecar)
+        uses: oven-sh/setup-bun@v2
+
+      - name: Build agent daemon sidecar
+        working-directory: apps/desktop
+        env:
+          SIDECAR_TARGET: ${{ matrix.sidecarTarget }}
+        run: pnpm build:sidecar
+
       - name: Build Tauri Installer (.dmg & -setup.exe)
         uses: tauri-apps/tauri-action@v0
         env:
@@ -63,7 +74,7 @@ jobs:
           projectPath: apps/desktop
           tagName: v__VERSION__
           releaseName: "Ocira Desktop v__VERSION__"
-          releaseBody: "跨平台原生桌面安装包：macOS (.dmg，universal) 与 Windows 安装向导 (-setup.exe)。引擎已全面上云，安装即用，Codex 风格工作台双端一致，支持应用内自动更新。"
+          releaseBody: "跨平台原生桌面安装包：macOS (.dmg，universal) 与 Windows 安装向导 (-setup.exe)。内置本机 Agent 执行引擎（Sidecar），可读写本机项目文件，账号与 Web / 手机端互通，支持应用内自动更新。"
           releaseDraft: true
           prerelease: false
           args: ${{ matrix.args }}

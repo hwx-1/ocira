@@ -24,7 +24,7 @@
 	<true/>
 	<key>NSAppTransportSecurity</key>
 	<dict>
-		<!-- 开发期允许 http 直连本机/Tailscale 中继；商业发版前收紧为仅 HTTPS + 本地例外 -->
+		<!-- 开发期允许 http 直连本机 cloud-relay；商业发版前收紧为仅 HTTPS + 本地例外 -->
 		<key>NSAllowsArbitraryLoads</key>
 		<true/>
 		<key>NSAllowsLocalNetworking</key>

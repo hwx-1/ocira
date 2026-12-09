@@ -205,12 +205,12 @@ export function Composer(props: ComposerProps) {
           <Picker
             icon={<Monitor size={13} />}
             label={workspace.trim() ? baseName(workspace) : "选择项目目录"}
-            title={workspace || "输入云端项目绝对路径"}
+            title={workspace || "输入本机项目绝对路径"}
           >
             {(close) => (
               <div style={{ padding: 4 }}>
                 <div className="dropdown-label" style={{ padding: "2px 4px 5px" }}>
-                  云端项目目录（绝对路径）
+                  本机项目目录（绝对路径）
                 </div>
                 <input
                   className="dropdown-input"

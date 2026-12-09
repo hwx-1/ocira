@@ -33,6 +33,7 @@ import { installPlugin, listPlugins, uninstallPlugin } from "../system/plugins.j
 import { buildMemoryContext } from "../system/memory-context.js";
 import { createEntry, deleteEntry, listDir, readFile, renameEntry, writeFile } from "../system/fs-ops.js";
 import { buildAccountOverview } from "../system/account.js";
+import { cloudSession } from "../system/cloud-session.js";
 
 interface PendingApproval {
   resolve: (approved: boolean) => void;
@@ -863,6 +864,14 @@ export class DaemonControlHub {
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result }));
           } else if (method === "account.overview") {
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: buildAccountOverview() }));
+          } else if (method === "cloud.status") {
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: cloudSession.status() }));
+          } else if (method === "cloud.session") {
+            // 桌面端登录云账号后把会话交给本机引擎：云网关官方模型随之可用（无需设备接入凭证）
+            const status = cloudSession.set(String(params.cloudUrl ?? ""), params.session ?? null);
+            await modelPool.syncCloudModels();
+            this.broadcast({ type: "models.updated" });
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: status }));
           } else if (method === "approval.resolve") {
             const ok = this.resolveApproval(String(params.approvalId), Boolean(params.approved));
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { resolved: ok } }));

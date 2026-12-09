@@ -4,7 +4,7 @@
  * 检查项：
  *   [必须] DATABASE_URL / AUTH_JWT_SECRET / CLOUD_RELAY_PUBLIC_URL(https) / WEB_APP_URL
  *   [必须] 数据库连通 + 迁移可执行
- *   [警告] Resend 发信、GitHub/Google OAuth、Telegram 推送（缺省则对应功能降级）
+ *   [警告] Resend 发信、GitHub/Google OAuth（缺省则对应功能降级）
  */
 import postgres from "postgres";
 
@@ -70,12 +70,12 @@ if (env.DATABASE_URL && /^postgres(ql)?:\/\//.test(env.DATABASE_URL)) {
     await sql.unsafe("SELECT 1");
     ok("数据库连通");
     const tables = await sql.unsafe(
-      "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_name IN ('users','auth_sessions','devices','oauth_accounts','email_codes','oauth_flows','push_settings','schema_migrations')"
+      "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_name IN ('users','auth_sessions','oauth_accounts','email_codes','oauth_flows','schema_migrations')"
     );
-    if (tables.length >= 8) {
-      ok("核心数据表齐全", `${tables.length}/8`);
+    if (tables.length >= 6) {
+      ok("核心数据表齐全", `${tables.length}/6`);
     } else {
-      warn("核心数据表", `仅 ${tables.length}/8 张已建（服务首次启动会自动执行迁移，或手动执行 migrations/001_init.sql）`);
+      warn("核心数据表", `仅 ${tables.length}/6 张已建（服务首次启动会自动执行迁移，或手动执行 migrations/001_init.sql）`);
     }
   } catch (err) {
     fail("数据库连通", String(err.message ?? err).slice(0, 200));
@@ -95,9 +95,6 @@ else warn("GitHub OAuth", "未配置：账号页 GitHub 登录按钮将提示未
 
 if (env.GOOGLE_OAUTH_CLIENT_ID && env.GOOGLE_OAUTH_CLIENT_SECRET) ok("Google OAuth");
 else warn("Google OAuth", "未配置：账号页 Google 登录按钮将提示未开通");
-
-if (env.TELEGRAM_BOT_TOKEN) ok("Telegram 推送兜底");
-else warn("TELEGRAM_BOT_TOKEN", "未配置：Telegram 渠道不可用（Bark / 飞书渠道不受影响）");
 
 console.log("");
 if (failures > 0) {

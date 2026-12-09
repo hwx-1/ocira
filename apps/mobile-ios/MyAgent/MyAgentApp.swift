@@ -22,7 +22,7 @@ struct RootView: View {
             if model.session == nil {
                 AuthView()
             } else {
-                HomeView()
+                ChatView()
             }
         }
         .overlay(alignment: .top) {

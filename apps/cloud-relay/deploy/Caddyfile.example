@@ -1,9 +1,9 @@
-# MyAgent Cloud Relay — Caddy 反代样例（自动 HTTPS + WebSocket 透传）
+# MyAgent Cloud Relay — Caddy 反代样例（自动 HTTPS）
 # 用法：替换域名后放到服务器 /etc/caddy/Caddyfile，caddy reload。
-# Caddy 默认透传 WebSocket Upgrade，无需额外配置。
+# SSE 流式对话（/v1/ai/chat/completions）需关闭缓冲，Caddy 默认不缓冲，无需额外配置。
 
 relay.example.com {
-	# cloud-relay：REST(/v1/*) 与 WSS(/v1/relay/*) 同端口
+	# cloud-relay：账号 REST(/v1/auth/*) · 计费(/v1/billing/*) · 云网关(/v1/ai/*)
 	reverse_proxy 127.0.0.1:9600
 }
 

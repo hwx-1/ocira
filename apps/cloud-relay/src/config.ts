@@ -4,7 +4,7 @@ import path from "node:path";
 import { randomBytes } from "node:crypto";
 
 /**
- * 云端中继配置。
+ * 云服务（账号 + 计费 + AI 云网关）配置。
  * - 生产：DATABASE_URL 指向 Supabase Postgres（连接串见 Supabase Dashboard → Connect）；
  * - 开发：不配 DATABASE_URL 时自动使用内嵌 PGlite（真 Postgres 语义，数据落本地目录）。
  */
@@ -72,14 +72,6 @@ export const relayConfig = {
       clientId: process.env.GOOGLE_OAUTH_CLIENT_ID || "",
       clientSecret: process.env.GOOGLE_OAUTH_CLIENT_SECRET || ""
     }
-  },
-
-  /** 全局推送兜底（用户未在账号面板配置个人渠道时使用） */
-  push: {
-    telegramBotToken: process.env.TELEGRAM_BOT_TOKEN || "",
-    barkServer: process.env.BARK_SERVER || "https://api.day.app",
-    /** 审批推送里附带的直达链接基准（默认跳 Web 审批中心） */
-    approvalLinkBase: process.env.APPROVAL_LINK_BASE || ""
   },
 
   /** 管理端密钥（生成兑换码 / 调账 / 人工完成订单）；空 = 管理端接口全部关闭 */

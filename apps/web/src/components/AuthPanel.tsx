@@ -23,7 +23,7 @@ interface AuthPanelProps {
 }
 
 /** 登录面板：OAuth 为主入口，邮箱验证码免密登录作为备选（未注册邮箱自动建号）。登录页与工作台内弹窗共用。 */
-export function AuthPanel({ onSuccess, title = "登录 Ocira", subtitle = "云端 Agent 执行引擎 · 与桌面端同一账号" }: AuthPanelProps) {
+export function AuthPanel({ onSuccess, title = "登录 Ocira", subtitle = "一个账号通 Web · 桌面端 · 手机端" }: AuthPanelProps) {
   const [view, setView] = useState<AuthView>("email");
   const [email, setEmail] = useState("");
   const [code, setCode] = useState("");

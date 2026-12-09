@@ -37,8 +37,8 @@ const PLATFORMS = [
 
 const NOTES = [
   { icon: RefreshCw, text: "下载入口始终指向最新 Release，安装后由应用内自动更新，无需重新下载。" },
-  { icon: ShieldCheck, text: "桌面端只负责展示与远控：代码与终端在云端沙箱执行，本地不落盘你的项目副本。" },
-  { icon: Terminal, text: "登录账号后桌面端经云端中继接入引擎；Web 工作台只提供 AI 对话，读写本地文件请用桌面端。" }
+  { icon: ShieldCheck, text: "桌面端在本机运行执行引擎：读写本地文件、执行终端命令都在你自己的机器上完成。" },
+  { icon: Terminal, text: "登录同一账号即可在桌面端、网页与手机端使用；Web 工作台只提供 AI 对话。" }
 ];
 
 export default async function DownloadPage() {
@@ -54,7 +54,7 @@ export default async function DownloadPage() {
           <p className="text-caption font-medium text-muted-foreground">桌面端</p>
           <h1 className="text-display-sm font-semibold tracking-tight">下载 Ocira 桌面端</h1>
           <p className="max-w-2xl text-lead text-muted-foreground">
-            桌面端是云端执行引擎的本地入口：登录账号即可接入云端模型池与沙箱，随时发起任务、查看时间线并处理高危审批。
+            桌面端在本机运行执行引擎：登录账号即可使用官方模型供给，随时发起任务、读写本地项目、查看时间线并处理高危审批。
           </p>
           <div className="flex flex-wrap items-center gap-2 pt-1">
             {release ? (

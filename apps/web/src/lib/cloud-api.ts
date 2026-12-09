@@ -5,15 +5,11 @@ import type {
   BillingPlan,
   BillingRedeemResult,
   BillingUsageRow,
-  CloudCreateDeviceInput,
-  CloudCreateDeviceResult,
-  CloudDevice,
-  CloudPushSettings,
   CloudSession,
   CloudUserProfile
 } from "@myagent/protocol-sdk";
 import { webConfig } from "./app-config";
-import { clearCloudSession, loadCloudSession, saveCloudSession } from "./cloud-session";
+import { clearCloudSession, loadCloudSession, notifyCloudSessionChanged, saveCloudSession } from "./cloud-session";
 
 /** 云端账号 REST 客户端：统一错误体 { error: { code, message } } */
 
@@ -60,19 +56,6 @@ export const cloudApi = {
 
   me: (token: string) => request<CloudUserProfile>("/v1/auth/me", { token }),
 
-  listDevices: (token: string) => request<{ devices: CloudDevice[] }>("/v1/devices", { token }),
-
-  createDevice: (token: string, input: CloudCreateDeviceInput) =>
-    request<CloudCreateDeviceResult>("/v1/devices", { body: input, token }),
-
-  deleteDevice: (token: string, deviceId: string) =>
-    request<{ deleted: boolean }>(`/v1/devices/${deviceId}`, { method: "DELETE", token }),
-
-  getPushSettings: (token: string) => request<CloudPushSettings>("/v1/push", { token }),
-
-  savePushSettings: (token: string, settings: CloudPushSettings) =>
-    request<CloudPushSettings>("/v1/push", { method: "PUT", body: settings, token }),
-
   // ---------- 商业化计费 ----------
 
   billingPlans: () => request<{ plans: BillingPlan[] }>("/v1/billing/plans"),
@@ -99,11 +82,12 @@ export async function ensureAccessToken(): Promise<string> {
     return next.accessToken;
   } catch (err) {
     clearCloudSession();
+    notifyCloudSessionChanged(); // 会话彻底失效：工作台回到访客态并提示重新登录
     throw err;
   }
 }
 
-/** OAuth 入口：整页跳转到中继的 start 端点（由中继 302 到 GitHub / Google） */
+/** OAuth 入口：整页跳转到云服务的 start 端点（由云服务 302 到 GitHub / Google） */
 export function startOAuth(provider: "github" | "google") {
   window.location.href = `${webConfig.cloudApiUrl}/v1/auth/oauth/${provider}/start`;
 }

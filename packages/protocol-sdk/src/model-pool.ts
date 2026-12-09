@@ -101,6 +101,13 @@ export const CreateEndpointInputSchema = z
           message: "Bedrock 通道必须提供 region / accessKeyId / secretAccessKey"
         });
       }
+    } else if (val.providerType === "official-cloud") {
+      if (!val.baseUrl?.trim()) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: "official-cloud 通道必须提供云网关地址 baseUrl"
+        });
+      }
     } else if (!val.apiKey.trim()) {
       ctx.addIssue({ code: z.ZodIssueCode.custom, message: "该协议类型必须提供 API Key" });
     }
@@ -108,12 +115,6 @@ export const CreateEndpointInputSchema = z
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         message: "Azure 通道必须提供 resourceName 或 baseUrl"
-      });
-    }
-    if (val.providerType === "official-cloud" && !val.baseUrl?.trim()) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        message: "official-cloud 通道必须提供云网关地址 baseUrl（apiKey 填平台签发的用户 token）"
       });
     }
   });

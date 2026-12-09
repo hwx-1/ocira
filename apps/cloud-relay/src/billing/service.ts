@@ -163,7 +163,6 @@ export class BillingService {
       credits: num(r.credits as number),
       latencyMs: num(r.latency_ms as number),
       status: r.status as BillingUsageRow["status"],
-      deviceId: (r.device_id as string | null) ?? null,
       createdAt: num(r.created_at as number)
     }));
   }
@@ -203,7 +202,6 @@ export class BillingService {
 
   public async recordUsage(row: {
     userId: string;
-    deviceId: string | null;
     modelId: string;
     upstreamModel: string;
     inputTokens: number;
@@ -214,9 +212,9 @@ export class BillingService {
   }): Promise<string> {
     const id = randomId("use");
     await this.db.query(
-      `INSERT INTO ai_usage_logs (id, user_id, device_id, model_id, upstream_model, input_tokens, output_tokens, credits, latency_ms, status, created_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
-      [id, row.userId, row.deviceId, row.modelId, row.upstreamModel, row.inputTokens, row.outputTokens, row.credits, row.latencyMs, row.status, Date.now()]
+      `INSERT INTO ai_usage_logs (id, user_id, model_id, upstream_model, input_tokens, output_tokens, credits, latency_ms, status, created_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+      [id, row.userId, row.modelId, row.upstreamModel, row.inputTokens, row.outputTokens, row.credits, row.latencyMs, row.status, Date.now()]
     );
     return id;
   }

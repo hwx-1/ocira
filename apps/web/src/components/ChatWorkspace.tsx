@@ -3,22 +3,18 @@
 import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { ArrowDown, Cpu, Play, RefreshCw, Square } from "lucide-react";
-import type { EndpointStatusView, LogicalModel } from "@myagent/protocol-sdk";
-import type { useDaemonChat } from "@/lib/use-daemon-chat";
+import type { CloudModel } from "@/lib/cloud-ai";
+import type { useCloudChat } from "@/lib/use-cloud-chat";
 import { MarkdownMessage } from "@/components/MarkdownMessage";
 import { ModelPicker } from "@/components/ModelPicker";
 import { Button } from "@/components/ui/button";
 
 interface ChatWorkspaceProps {
-  chat: ReturnType<typeof useDaemonChat>;
+  chat: ReturnType<typeof useCloudChat>;
+  models: CloudModel[];
+  modelsLoading: boolean;
   selectedModel: string;
   onModelChange: (modelId: string) => void;
-  lockModel: boolean;
-  onLockChange: (locked: boolean) => void;
-  logicalModels: LogicalModel[];
-  endpoints: EndpointStatusView[];
-  daemonConnected: boolean;
-  onManageModels: () => void;
   /** 访客态：允许输入，但发送时先要求登录 */
   requireAuth?: boolean;
   onRequireAuth?: () => void;
@@ -26,14 +22,10 @@ interface ChatWorkspaceProps {
 
 export function ChatWorkspace({
   chat,
+  models,
+  modelsLoading,
   selectedModel,
   onModelChange,
-  lockModel,
-  onLockChange,
-  logicalModels,
-  endpoints,
-  daemonConnected,
-  onManageModels,
   requireAuth = false,
   onRequireAuth
 }: ChatWorkspaceProps) {
@@ -77,13 +69,15 @@ export function ChatWorkspace({
     el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
   }, [input]);
 
+  const noModel = !requireAuth && !modelsLoading && models.length === 0;
+
   return (
     <div className="flex h-full flex-col">
-      {(error || (!daemonConnected && !requireAuth)) && (
+      {(error || noModel) && (
         <div className="mx-auto w-full max-w-3xl space-y-2 px-4 pt-4">
-          {!daemonConnected && !requireAuth && (
+          {noModel && (
             <div className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-caption text-amber-700">
-              未连接云端引擎：请先在「账号与设备」页登录云端账号，并确认云端引擎已接入。
+              云网关暂未提供可用模型，请稍后再试。
             </div>
           )}
 
@@ -107,7 +101,7 @@ export function ChatWorkspace({
               <div className="flex min-h-[50vh] flex-col items-center justify-center gap-2 text-center text-body text-muted-foreground">
                 <Cpu className="h-8 w-8 text-[var(--gray-7)]" />
                 <p className="max-w-md">
-                  选择模型（或保持智能路由）后直接提问。网页端只提供 AI 对话，读写本地文件与执行终端命令请使用桌面端。
+                  选择模型后直接提问。网页端只提供 AI 对话，读写本地文件与执行终端命令请使用桌面端。
                 </p>
                 <Link
                   href="/download"
@@ -127,13 +121,12 @@ export function ChatWorkspace({
                 ) : (
                   <div key={m.id} className="space-y-1.5">
                     <div className="flex items-center gap-2 text-caption text-muted-foreground">
-                      <span className="font-medium">AI 模型池</span>
-                      {m.usedModelId && (
+                      <span className="font-medium">AI</span>
+                      {m.modelId && (
                         <span className="rounded-full border border-border bg-surface px-2 py-0.5 text-[10px] font-mono text-foreground-secondary">
-                          {m.usedModelId}
+                          {m.modelId}
                         </span>
                       )}
-                      {m.fellBack && <span className="text-[10px] text-amber-600">所选模型故障，已自动降级</span>}
                     </div>
                     <MarkdownMessage content={m.content} />
                   </div>
@@ -185,22 +178,18 @@ export function ChatWorkspace({
             className="w-full resize-none bg-transparent px-2 py-1.5 text-sm leading-6 text-foreground placeholder:text-muted-foreground focus:outline-none"
           />
           <div className="flex items-center justify-between gap-2 px-1 pt-1">
-            <ModelPicker
-              logicalModels={logicalModels}
-              endpoints={endpoints}
-              selectedModel={selectedModel}
-              onSelect={onModelChange}
-              lockModel={lockModel}
-              onLockChange={onLockChange}
-              onManageModels={onManageModels}
-            />
+            <ModelPicker models={models} selectedModel={selectedModel} onSelect={onModelChange} />
             {isLoading ? (
               <Button type="button" variant="outline" onClick={() => stop()} className="gap-1.5">
                 <Square className="h-3.5 w-3.5" />
                 停止
               </Button>
             ) : (
-              <Button type="submit" disabled={!input.trim() || (!requireAuth && !daemonConnected)} className="gap-1.5">
+              <Button
+                type="submit"
+                disabled={!input.trim() || (!requireAuth && !selectedModel)}
+                className="gap-1.5"
+              >
                 <Play className="h-4 w-4" />
                 发送
               </Button>

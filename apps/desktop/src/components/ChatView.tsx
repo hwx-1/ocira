@@ -129,7 +129,7 @@ export function ChatView({ chat, models, disabled }: ChatViewProps) {
             <div className="chat-empty">
               <MessageSquare size={26} color="#b8b8b8" />
               <h2>开始对话</h2>
-              <p>多轮上下文由云端引擎持久化，可随时续聊；粘贴截图即可识图问答。</p>
+              <p>多轮上下文由本机引擎持久化，可随时续聊；粘贴截图即可识图问答。</p>
             </div>
           )}
           {chat.loadingHistory && (

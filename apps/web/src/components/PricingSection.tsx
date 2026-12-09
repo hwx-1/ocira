@@ -6,7 +6,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 
-/** 套餐目录由中继下发（唯一真源）；中继不可达时回退为「以登录后账单页为准」，不展示可能过期的硬编码价格 */
+/** 套餐目录由云服务下发（唯一真源）；云服务不可达时回退为「以登录后账单页为准」，不展示可能过期的硬编码价格 */
 async function fetchPlans(): Promise<BillingPlan[] | null> {
   try {
     const res = await fetch(`${webConfig.cloudApiUrl}/v1/billing/plans`, {
@@ -41,9 +41,9 @@ export async function PricingSection() {
     <section className="mx-auto max-w-6xl px-4 py-16">
       <div className="max-w-2xl space-y-3">
         <p className="text-caption font-medium text-muted-foreground">版本与定价</p>
-        <h2 className="text-display-sm font-semibold tracking-tight">云端全托管，按算力点计费</h2>
+        <h2 className="text-display-sm font-semibold tracking-tight">官方模型按算力点计费</h2>
         <p className="text-lead text-muted-foreground">
-          引擎与模型池全部运行在云端，登录账号即可使用。订阅套餐按周期发放算力点，自带模型 Key（BYOK）永久免费。
+          官方模型供给由云网关提供，登录账号即可在网页、桌面端与手机端使用。订阅套餐按周期发放算力点，桌面端自带模型 Key（BYOK）永久免费。
         </p>
       </div>
 

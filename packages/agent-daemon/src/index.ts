@@ -2,8 +2,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { daemonConfig } from "./config.js";
 import { daemonDb } from "./db/sqlite.js";
+import { modelPool } from "./model-pool/gateway.js";
 import { DaemonControlHub } from "./transport/ws-server.js";
-import { CloudLink } from "./transport/cloud-link.js";
 
 const pidFile = path.join(daemonConfig.homeDir, "daemon.pid");
 
@@ -43,14 +43,12 @@ async function bootstrap() {
 
   writePidFile();
 
-  // 商业化云端链路：配置 CLOUD_RELAY_URL + CLOUD_DEVICE_TOKEN 后自动出站接入
-  const cloudLink = new CloudLink();
-  cloudLink.start();
+  // 云账号已登录时，把云网关官方模型目录同步进模型池（平台 Key 不落本地）
+  void modelPool.syncCloudModels();
 
   process.on("exit", cleanupPidFile);
   for (const sig of ["SIGINT", "SIGTERM"] as const) {
     process.on(sig, () => {
-      cloudLink.stop();
       cleanupPidFile();
       process.exit(0);
     });

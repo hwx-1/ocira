@@ -2,7 +2,7 @@ import Foundation
 
 // ============================================================
 // Swift 侧契约模型 —— 与 packages/protocol-sdk 唯一真源逐字段对齐
-// 对齐文件：cloud.ts / rpc.ts / dag.ts + daemon db/sqlite.ts TaskRow
+// 对齐文件：cloud.ts（账号会话）+ 云网关 /v1/ai/*（OpenAI 兼容）
 // 修改协议时必须同步更新本文件
 // ============================================================
 
@@ -30,16 +30,7 @@ struct CloudRegisterResult: Codable {
     let verificationRequired: Bool
 }
 
-struct CloudDevice: Codable, Equatable, Identifiable {
-    let id: String
-    let deviceName: String
-    let platform: String
-    let createdAt: Double
-    let lastOnlineAt: Double?
-    let online: Bool
-}
-
-/// CLOUD_ERRORS（-33001 ~ -33010）
+/// CLOUD_ERRORS（-33001 ~ -33009）
 enum CloudErrorCode {
     static let emailTaken = -33001
     static let emailNotVerified = -33002
@@ -47,87 +38,41 @@ enum CloudErrorCode {
     static let invalidCode = -33004
     static let rateLimited = -33005
     static let unauthorized = -33006
-    static let deviceOffline = -33007
     static let invalidRefreshToken = -33009
-    static let deviceNotFound = -33010
 }
 
-// MARK: - 任务（daemon TaskRow / rpc.ts）
+// MARK: - 云网关模型目录（/v1/ai/models）
 
-struct TaskRow: Codable, Equatable, Identifiable {
+struct CloudModel: Equatable, Identifiable {
     let id: String
-    let prompt: String
-    let workspacePath: String
-    var status: String            // queued | running | completed | failed | cancelled | interrupted
-    let isolation: String         // local | worktree
-    let worktreePath: String?
-    let branchName: String?
-    let baseRef: String?
-    var worktreeState: String?    // active | applied | discarded
-    var round: Int
-    let createdAt: Double
-    var updatedAt: Double
+    let displayName: String
+    let inputPer1k: Double
+    let outputPer1k: Double
 
-    var isActive: Bool { status == "running" || status == "queued" }
-    var workspaceName: String {
-        let trimmed = workspacePath.hasSuffix("/") ? String(workspacePath.dropLast()) : workspacePath
-        return (trimmed as NSString).lastPathComponent
+    var isFree: Bool { inputPer1k == 0 && outputPer1k == 0 }
+
+    var priceText: String {
+        if isFree { return "免费" }
+        return "\(Self.format(inputPer1k)) / \(Self.format(outputPer1k)) 点每千 token"
+    }
+
+    private static func format(_ value: Double) -> String {
+        value == value.rounded() ? String(Int(value)) : String(format: "%.2f", value)
     }
 }
 
-// MARK: - DAG（dag.ts）
+// MARK: - 对话消息
 
-struct DagNodePlan: Codable, Equatable, Identifiable {
-    let id: String
-    let title: String
-    let expertId: String
-    let instruction: String
-    let dependsOn: [String]
-    let isVerificationStep: Bool
-}
+struct ChatMessage: Identifiable, Equatable {
+    enum Role: String {
+        case user
+        case assistant
+    }
 
-struct DagPlan: Codable, Equatable {
-    let goalSummary: String
-    let nodes: [DagNodePlan]
-}
-
-// MARK: - 审批（rpc.ts approval.required 事件 + approval.list 结果）
-
-struct ApprovalPayload: Codable, Equatable {
-    let command: String?
-    let filePath: String?
-    let unifiedDiff: String?
-}
-
-struct ApprovalItem: Codable, Equatable, Identifiable {
-    var id: String { approvalId }
-    let approvalId: String
-    let taskId: String
-    let actionType: String        // pty.execCommand | fs.writeFile
-    let summary: String
-    let payload: ApprovalPayload
-    /// approval.required 事件携带；approval.list 补拉时缺省
-    var riskLevel: String?
-    /// approval.list 携带；实时事件缺省
-    var createdAt: Double?
-    /// 客户端本地状态：resolved 后保留在时间线中展示结论
-    var resolved: Bool? = nil
-    var approved: Bool? = nil
-
-    var isHighRisk: Bool { riskLevel == "high" }
-}
-
-// MARK: - 工作树 Diff（rpc.ts WorktreeDiffResult）
-
-struct WorktreeDiffResult: Codable, Equatable {
-    let taskId: String
-    let branch: String
-    let baseRef: String
-    let worktreePath: String
-    let state: String
-    let changedFiles: Int
-    let diffStat: String
-    let diff: String
+    let id = UUID()
+    let role: Role
+    var content: String
+    var modelId: String?
 }
 
 // MARK: - JSON 工具
@@ -146,6 +91,12 @@ enum JSONUtil {
     static func int(_ dict: [String: Any], _ key: String) -> Int? {
         if let v = dict[key] as? Int { return v }
         if let v = dict[key] as? Double { return Int(v) }
+        return nil
+    }
+
+    static func double(_ dict: [String: Any], _ key: String) -> Double? {
+        if let v = dict[key] as? Double { return v }
+        if let v = dict[key] as? Int { return Double(v) }
         return nil
     }
 }

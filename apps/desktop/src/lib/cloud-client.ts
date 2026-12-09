@@ -1,5 +1,5 @@
 /**
- * 云账户客户端：桌面端持用户会话直连 cloud-relay 计费 API（额度 / 账单 / 兑换码）。
+ * 云账号客户端：桌面端持用户会话直连 cloud-relay 计费 API（额度 / 账单 / 兑换码）。
  * Tauri 壳内走 plugin-http（绕过 WebView CORS）；mock.html 预览走演示数据；纯 web 开发走 fetch。
  * 会话双 Token 存 localStorage，accessToken 临期自动 refresh。
  */
@@ -7,8 +7,6 @@ import type { BillingOverview, BillingRedeemResult, CloudSession } from "@myagen
 
 const SESSION_KEY = "myagent.cloud.session";
 const CACHE_KEY = "myagent.cloud.overview";
-
-export const DEVICE_NAME = "Mac 桌面端";
 
 export interface CloudOverviewCache {
   planName: string;
@@ -115,7 +113,7 @@ const demoOverview: BillingOverview = {
     currency: "CNY",
     periodDays: 30,
     periodCredits: 2_000_000,
-    features: ["每 30 天发放 200 万算力点", "旗舰模型全量开放", "3 台桌面设备接入"],
+    features: ["每 30 天发放 200 万算力点", "旗舰模型全量开放", "Web / 桌面端 / 手机端同账号"],
     highlight: true
   },
   planExpiresAt: Date.now() + 21 * 86400_000,
@@ -136,13 +134,6 @@ async function freshToken(base: string, session: CloudSession): Promise<string> 
   const next = await request<CloudSession>(base, "/v1/auth/refresh", { method: "POST", body: { refreshToken: session.refreshToken } });
   saveCloudSession(next);
   return next.accessToken;
-}
-
-/** 取有效 accessToken：临期自动静默续期；无会话时抛错由调用方引导登录 */
-export async function ensureCloudAccessToken(base: string): Promise<string> {
-  const session = loadCloudSession();
-  if (!session) throw new Error("尚未登录云端账号");
-  return freshToken(base, session);
 }
 
 export async function cloudOverview(base: string, session: CloudSession): Promise<BillingOverview> {

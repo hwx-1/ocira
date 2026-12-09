@@ -51,6 +51,9 @@
       "dmg",
       "nsis"
     ],
+    "externalBin": [
+      "binaries/agent-daemon"
+    ],
     "macOS": {
       "minimumSystemVersion": "11.0"
     },

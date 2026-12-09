@@ -13,7 +13,7 @@ import { SettingsView } from "./SettingsView";
 import { ChangesPanel, type WorktreeDiffState } from "./ChangesPanel";
 import { Composer, type PendingAttachment } from "./Composer";
 import { BotsPanel, ExpertsPanel, MemoryPanel, ModelsPanel, PluginsPanel } from "./LibraryPanels";
-import { DEVICE_NAME, loadCloudSession, loadOverviewCache } from "../lib/cloud-client";
+import { loadCloudSession, loadOverviewCache } from "../lib/cloud-client";
 import { loadPrefs } from "../lib/prefs";
 import { formatCount, type AccountOverview } from "../lib/workspace-types";
 import { daemonRpc } from "../lib/daemon-rpc";
@@ -365,7 +365,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
         filesActive={view === "files"}
         settingsActive={view === "settings"}
         connState={ws.connState}
-        deviceName={session?.user.displayName ?? DEVICE_NAME}
+        accountName={session?.user.displayName ?? "云端账户"}
         nickname={nickname}
         accountChip={accountChip}
         busy={busy}
