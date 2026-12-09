@@ -1,7 +1,8 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { ArrowDown, ArrowUpRight, Cpu, Play, RefreshCw, Square } from "lucide-react";
+import Link from "next/link";
+import { ArrowDown, Cpu, Play, RefreshCw, Square } from "lucide-react";
 import type { EndpointStatusView, LogicalModel } from "@myagent/protocol-sdk";
 import type { useDaemonChat } from "@/lib/use-daemon-chat";
 import { MarkdownMessage } from "@/components/MarkdownMessage";
@@ -17,7 +18,6 @@ interface ChatWorkspaceProps {
   logicalModels: LogicalModel[];
   endpoints: EndpointStatusView[];
   daemonConnected: boolean;
-  onForwardToDesktop: (aiContent: string) => void;
   onManageModels: () => void;
   /** 访客态：允许输入，但发送时先要求登录 */
   requireAuth?: boolean;
@@ -33,7 +33,6 @@ export function ChatWorkspace({
   logicalModels,
   endpoints,
   daemonConnected,
-  onForwardToDesktop,
   onManageModels,
   requireAuth = false,
   onRequireAuth
@@ -108,8 +107,14 @@ export function ChatWorkspace({
               <div className="flex min-h-[50vh] flex-col items-center justify-center gap-2 text-center text-body text-muted-foreground">
                 <Cpu className="h-8 w-8 text-[var(--gray-7)]" />
                 <p className="max-w-md">
-                  选择模型（或保持智能路由）后直接提问；若需修改项目代码或执行终端命令，请切换至「控制台与审批」。
+                  选择模型（或保持智能路由）后直接提问。网页端只提供 AI 对话，读写本地文件与执行终端命令请使用桌面端。
                 </p>
+                <Link
+                  href="/download"
+                  className="text-caption text-foreground-secondary underline-offset-4 hover:text-foreground hover:underline"
+                >
+                  下载桌面端
+                </Link>
               </div>
             ) : (
               messages.map((m) =>
@@ -121,26 +126,14 @@ export function ChatWorkspace({
                   </div>
                 ) : (
                   <div key={m.id} className="space-y-1.5">
-                    <div className="flex items-center justify-between gap-2 text-caption text-muted-foreground">
-                      <span className="flex items-center gap-2 font-medium">
-                        AI 模型池
-                        {m.usedModelId && (
-                          <span className="rounded-full border border-border bg-surface px-2 py-0.5 text-[10px] font-mono text-foreground-secondary">
-                            {m.usedModelId}
-                          </span>
-                        )}
-                        {m.fellBack && <span className="text-[10px] text-amber-600">所选模型故障，已自动降级</span>}
-                      </span>
-                      {m.content && (
-                        <button
-                          type="button"
-                          onClick={() => onForwardToDesktop(m.content)}
-                          className="flex items-center gap-1 text-caption text-foreground-secondary underline-offset-4 hover:text-foreground hover:underline"
-                        >
-                          <ArrowUpRight className="h-3 w-3" />
-                          转交桌面执行
-                        </button>
+                    <div className="flex items-center gap-2 text-caption text-muted-foreground">
+                      <span className="font-medium">AI 模型池</span>
+                      {m.usedModelId && (
+                        <span className="rounded-full border border-border bg-surface px-2 py-0.5 text-[10px] font-mono text-foreground-secondary">
+                          {m.usedModelId}
+                        </span>
                       )}
+                      {m.fellBack && <span className="text-[10px] text-amber-600">所选模型故障，已自动降级</span>}
                     </div>
                     <MarkdownMessage content={m.content} />
                   </div>

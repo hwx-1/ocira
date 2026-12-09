@@ -1,41 +1,34 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Loader2, PanelLeftOpen, ShieldAlert } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { Loader2, PanelLeftOpen } from "lucide-react";
 import { useDaemonChat } from "@/lib/use-daemon-chat";
-import type { CloudDevice, CreateEndpointInput, DagExecutionPlan, ExpertConfig, ModelPoolSnapshot } from "@myagent/protocol-sdk";
+import type { CloudDevice, CreateEndpointInput, ModelPoolSnapshot } from "@myagent/protocol-sdk";
 import { CloudRelayClient, type AgentRpcClient, type DaemonAuthState } from "@/lib/cloud-client";
 import { cloudApi } from "@/lib/cloud-api";
 import { CLOUD_SESSION_EVENT, loadCloudSession, saveCloudSession } from "@/lib/cloud-session";
-import { TAB_HASH, tabFromHash, rpcErrorMessage, type WorkspaceTab } from "@/lib/workspace-tabs";
+import { TAB_HASH, tabFromHash, type WorkspaceTab } from "@/lib/workspace-tabs";
 import { applyPrefs, DEFAULT_PREFS, loadPrefs, savePrefs, type WebPrefs } from "@/lib/prefs";
-import { useWorkspace } from "@/lib/use-workspace";
-import { useCollab } from "@/lib/use-collab";
-import type { VisualDagNode } from "@/components/DagVisualizer";
 import { AccountPanel } from "@/components/AccountPanel";
 import { AuthDialog } from "@/components/AuthDialog";
 import { AppSidebar, TAB_LABELS } from "@/components/AppSidebar";
 import { Button } from "@/components/ui/button";
 import { BillingPanel } from "@/components/BillingPanel";
 import { ChatWorkspace } from "@/components/ChatWorkspace";
-import { DaemonConsole, type ActiveTaskItem, type PendingApprovalItem } from "@/components/DaemonConsole";
-import { ExpertCreatorModal } from "@/components/ExpertCreatorModal";
-import { FilesPanel } from "@/components/FilesPanel";
-import { GroupChatPanel } from "@/components/GroupChatPanel";
-import { JobConsole } from "@/components/JobConsole";
 import { ModelPoolManager } from "@/components/ModelPoolManager";
 import { SettingsPanel } from "@/components/SettingsPanel";
-import { TaskThreadsPanel } from "@/components/TaskThreadsPanel";
 
+/**
+ * 网页工作台：只做 AI 对话。读写本地文件、执行终端命令等能力仅桌面端提供。
+ */
 export default function WorkspacePage() {
   const [sessionReady, setSessionReady] = useState(false);
   // 未登录 = 访客浏览：界面可见，触发实际动作时才要求登录
   const [signedIn, setSignedIn] = useState(false);
   const [authDialogOpen, setAuthDialogOpen] = useState(false);
-  const [activeTab, setActiveTab] = useState<WorkspaceTab>("threads");
+  const [activeTab, setActiveTab] = useState<WorkspaceTab>("chat");
   const [selectedModel, setSelectedModel] = useState("auto");
   const [lockModel, setLockModel] = useState(false);
-  const [expertModalOpen, setExpertModalOpen] = useState(false);
   // 侧栏：桌面可收起，移动端为抽屉
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
@@ -48,10 +41,7 @@ export default function WorkspacePage() {
   const [clientEpoch, setClientEpoch] = useState(0);
   const [devices, setDevices] = useState<CloudDevice[]>([]);
   const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
-  // 切换设备后任务 / 群聊面板整体重挂载，避免展示上一台设备的缓存
-  const [deviceEpoch, setDeviceEpoch] = useState(0);
-  // 选中的任务线程：页面级持有，切换标签页不丢失
-  const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
+  const [modelSnapshot, setModelSnapshot] = useState<ModelPoolSnapshot | null>(null);
   // 业务可用性 = 传输已连接 且 已登录云端账号
   const daemonReady = daemonConnected && !authState.required;
 
@@ -61,34 +51,8 @@ export default function WorkspacePage() {
     strict: lockModel
   });
 
-  const workspace = useWorkspace(client, daemonReady);
-  const collab = useCollab(client, daemonReady);
-
-  const [experts, setExperts] = useState<ExpertConfig[]>([]);
-  const [modelSnapshot, setModelSnapshot] = useState<ModelPoolSnapshot | null>(null);
-  const [selectedExpert, setSelectedExpert] = useState("");
-  const [workspacePath, setWorkspacePath] = useState("/srv/my-agent-platform");
-  const [taskPrompt, setTaskPrompt] = useState("");
-  const [dispatching, setDispatching] = useState(false);
-  const [taskError, setTaskError] = useState<string | null>(null);
-  const [logs, setLogs] = useState<string[]>([]);
-  const [approvals, setApprovals] = useState<PendingApprovalItem[]>([]);
-  const [approvalPending, setApprovalPending] = useState<Record<string, "approve" | "reject">>({});
-  const [approvalError, setApprovalError] = useState<string | null>(null);
-  const [dagPlan, setDagPlan] = useState<DagExecutionPlan | null>(null);
-  const [dagNodes, setDagNodes] = useState<Record<string, VisualDagNode>>({});
-  // job.started / job.finished 事件驱动后台任务面板刷新
-  const [jobRefreshTick, setJobRefreshTick] = useState(0);
-  // 运行/排队中的任务（task.queued / task.started / task.finished 事件维护）
-  const [activeTasks, setActiveTasks] = useState<ActiveTaskItem[]>([]);
-
-  const pendingApprovalIds = useMemo(
-    () => new Set(workspace.approvals.map((a) => a.approvalId)),
-    [workspace.approvals]
-  );
-
   // ---------- 登录门禁 + OAuth 回跳 otc 兑换 ----------
-  // 未登录不跳转：工作台以访客身份可浏览，只有真正开始对话 / 派发任务时才弹登录
+  // 未登录不跳转：工作台以访客身份可浏览，只有真正开始对话时才弹登录
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const otc = params.get("otc");
@@ -132,7 +96,7 @@ export default function WorkspacePage() {
     return () => window.removeEventListener("hashchange", applyHash);
   }, []);
 
-  // ---------- 个人偏好（字号 / 昵称 / 默认隔离） ----------
+  // ---------- 个人偏好（字号 / 昵称） ----------
   useEffect(() => {
     const loaded = loadPrefs();
     setPrefs(loaded);
@@ -152,37 +116,8 @@ export default function WorkspacePage() {
     setPrefs(next);
   }, []);
 
-  // ---------- 日志追加（带上限，避免长任务把内存撑爆） ----------
-  const appendLog = useCallback((chunk: string) => {
-    setLogs((prev) => {
-      const next = [...prev, chunk];
-      return next.length > 4000 ? next.slice(-3000) : next;
-    });
-  }, []);
-
   const refreshDaemonState = useCallback((c: AgentRpcClient) => {
-    c.listExperts().then((list) => setExperts(list || [])).catch(() => {});
     c.getModelPoolSnapshot().then((snap) => setModelSnapshot(snap)).catch(() => {});
-    // 共享队列种子：事件回放窗口外的积压任务也能出现在队列卡片（queued 未认领视为可认领积压）
-    c.listTasks(50).then((rows) => {
-      const live = (rows || []).filter((r) => r.status === "queued" || r.status === "running");
-      if (live.length === 0) return;
-      setActiveTasks((prev) => {
-        const known = new Set(prev.map((t) => t.taskId));
-        const seeded: ActiveTaskItem[] = live
-          .filter((r) => !known.has(r.id))
-          .map((r) => ({
-            taskId: r.id,
-            status: r.status === "running" ? "running" : r.claimedBy ? "queued" : "enqueued",
-            prompt: r.prompt,
-            priority: r.priority,
-            claimedBy: r.claimedBy,
-            claimMode: r.claimMode,
-            parentTaskId: r.parentTaskId
-          }));
-        return seeded.length > 0 ? [...prev, ...seeded] : prev;
-      });
-    }).catch(() => {});
   }, []);
 
   useEffect(() => {
@@ -209,80 +144,8 @@ export default function WorkspacePage() {
     });
 
     const unsubEvent = c.onEvent((ev) => {
-      if (ev.type === "dag.plan_created") {
-        setDagPlan(ev.plan);
-        const initialMap: Record<string, VisualDagNode> = {};
-        for (const n of ev.plan.nodes) {
-          initialMap[n.id] = {
-            id: n.id,
-            title: n.title,
-            expertId: n.expertId,
-            dependsOn: n.dependsOn || [],
-            isVerificationStep: n.isVerificationStep,
-            status: "pending"
-          };
-        }
-        setDagNodes(initialMap);
-      } else if (ev.type === "dag.node_update") {
-        if (!["planner", "summary", "orchestrator-error"].includes(ev.nodeId)) {
-          setDagNodes((prev) => {
-            const existing = prev[ev.nodeId];
-            return {
-              ...prev,
-              [ev.nodeId]: {
-                id: ev.nodeId,
-                title: ev.title || existing?.title || ev.nodeId,
-                expertId: ev.expertId,
-                dependsOn: existing?.dependsOn || [],
-                isVerificationStep: existing?.isVerificationStep || ev.nodeId.startsWith("reverify_"),
-                status: ev.status,
-                lastChunk: ev.outputChunk ? ev.outputChunk : existing?.lastChunk
-              }
-            };
-          });
-        }
-        if (ev.outputChunk) {
-          appendLog(ev.outputChunk);
-        }
-        if (ev.status === "completed" || ev.status === "failed") {
-          c.getModelPoolSnapshot().then((snap) => setModelSnapshot(snap)).catch(() => {});
-        }
-      } else if (ev.type === "pty.stdout") {
-        appendLog(ev.chunk);
-      } else if (ev.type === "job.started" || ev.type === "job.finished") {
-        setJobRefreshTick((t) => t + 1);
-      } else if (ev.type === "task.enqueued") {
-        setActiveTasks((prev) => {
-          const rest = prev.filter((t) => t.taskId !== ev.taskId);
-          return [...rest, { taskId: ev.taskId, status: "enqueued", prompt: ev.prompt, priority: ev.priority, claimMode: ev.claimMode, claimedBy: null, parentTaskId: ev.parentTaskId ?? null }];
-        });
-      } else if (ev.type === "task.claimed") {
-        setActiveTasks((prev) => prev.map((t) => t.taskId === ev.taskId ? { ...t, status: "queued", claimedBy: ev.workerId } : t));
-      } else if (ev.type === "task.released") {
-        setActiveTasks((prev) => prev.map((t) => t.taskId === ev.taskId ? { ...t, status: "enqueued", claimedBy: null } : t));
-      } else if (ev.type === "task.queued") {
-        setActiveTasks((prev) => {
-          const existing = prev.find((t) => t.taskId === ev.taskId);
-          if (existing) return prev.map((t) => t.taskId === ev.taskId ? { ...t, status: "queued" } : t);
-          return [...prev, { taskId: ev.taskId, status: "queued" }];
-        });
-      } else if (ev.type === "task.started") {
-        setActiveTasks((prev) => {
-          const existing = prev.find((t) => t.taskId === ev.taskId);
-          const rest = prev.filter((t) => t.taskId !== ev.taskId);
-          return [...rest, { ...existing, taskId: ev.taskId, status: "running" }];
-        });
-      } else if (ev.type === "task.finished") {
-        setActiveTasks((prev) => prev.filter((t) => t.taskId !== ev.taskId));
-      } else if (ev.type === "models.updated") {
+      if (ev.type === "models.updated") {
         c.getModelPoolSnapshot().then((snap) => setModelSnapshot(snap)).catch(() => {});
-      } else if (ev.type === "approval.required") {
-        // 重连补拉可能重复推送同一审批，按 approvalId 去重
-        setApprovals((prev) =>
-          prev.some((a) => a.approvalId === ev.approvalId) ? prev : [...prev, ev]
-        );
-      } else if (ev.type === "approval.resolved") {
-        setApprovals((prev) => prev.filter((a) => a.approvalId !== ev.approvalId));
       }
     });
 
@@ -299,7 +162,7 @@ export default function WorkspacePage() {
       setSelectedDeviceId(null);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [appendLog, refreshDaemonState, clientEpoch, sessionReady]);
+  }, [refreshDaemonState, clientEpoch, sessionReady]);
 
   // 进入模型池视图时刷新一次快照
   useEffect(() => {
@@ -308,104 +171,19 @@ export default function WorkspacePage() {
     }
   }, [activeTab, daemonReady]);
 
-  // 设备掉线后重新上线（如守护进程重启）：重拉快照，避免残留上一进程的挂起审批
-  const selectedDeviceOnline = useMemo(
-    () => devices.find((d) => d.id === selectedDeviceId)?.online ?? false,
-    [devices, selectedDeviceId]
-  );
-  const deviceOnlineRef = useRef(true);
-  useEffect(() => {
-    if (selectedDeviceOnline && !deviceOnlineRef.current) {
-      void workspace.reload();
-    }
-    deviceOnlineRef.current = selectedDeviceOnline;
-  }, [selectedDeviceOnline, workspace]);
-
-  const handleReconnect = () => {
-    clientRef.current?.connect();
-  };
-
   const handleSelectDevice = useCallback(
     (deviceId: string) => {
       const c = clientRef.current;
       if (!c || deviceId === selectedDeviceId) return;
       c.selectDevice(deviceId);
       setSelectedDeviceId(deviceId);
-      setSelectedTaskId(null);
-      setDeviceEpoch((e) => e + 1);
-      // 上一台设备的缓存全部清空：离线设备加载会失败，残留数据会被误读成当前设备的
-      workspace.reset();
-      collab.reset();
+      // 上一台设备的对话与模型快照全部清空：离线设备加载会失败，残留数据会被误读成当前设备的
       chat.clear();
-      setActiveTasks([]);
-      setApprovals([]);
-      setApprovalPending({});
-      setApprovalError(null);
-      setDagPlan(null);
-      setDagNodes({});
-      setLogs([]);
-      setTaskError(null);
-      setExperts([]);
       setModelSnapshot(null);
       refreshDaemonState(c);
-      void workspace.reload();
-      void collab.refreshBots().catch(() => undefined);
-      void collab.refreshGroups().catch(() => undefined);
     },
-    [selectedDeviceId, workspace, collab, chat.clear, refreshDaemonState]
+    [selectedDeviceId, chat.clear, refreshDaemonState]
   );
-
-  const handleSaveExpert = async (newExpert: ExpertConfig) => {
-    if (!clientRef.current) throw new Error("云端引擎未连接，无法保存专家配置");
-    await clientRef.current.saveExpert(newExpert);
-    const updated = await clientRef.current.listExperts();
-    setExperts(updated || []);
-  };
-
-  const handleDispatchTask = async () => {
-    const prompt = taskPrompt.trim();
-    if (!prompt || !clientRef.current || dispatching) return;
-    setDispatching(true);
-    setTaskError(null);
-    setDagPlan(null);
-    setDagNodes({});
-    setLogs([`▶ 下发任务至云端工作区 [${workspacePath}]: ${prompt}\n`]);
-    try {
-      await clientRef.current.startTask({
-        prompt,
-        workspace: workspacePath,
-        expertId: selectedExpert || undefined
-      });
-      setTaskPrompt("");
-    } catch (err) {
-      setTaskError(rpcErrorMessage(err, "任务下发失败，请检查云端引擎状态"));
-    } finally {
-      setDispatching(false);
-    }
-  };
-
-  const handleForwardChatToDesktop = (aiContent: string) => {
-    setTaskPrompt(`请基于以下设计方案在当前工作区落地实现并验证：\n${aiContent.slice(0, 1500)}`);
-    switchTab("remote-daemon");
-  };
-
-  const handleApproval = async (approvalId: string, approved: boolean) => {
-    if (approvalPending[approvalId]) return;
-    setApprovalPending((prev) => ({ ...prev, [approvalId]: approved ? "approve" : "reject" }));
-    setApprovalError(null);
-    try {
-      await clientRef.current?.resolveApproval(approvalId, approved);
-      setApprovals((prev) => prev.filter((a) => a.approvalId !== approvalId));
-    } catch (err) {
-      setApprovalError(rpcErrorMessage(err, "审批提交失败，请重试"));
-    } finally {
-      setApprovalPending((prev) => {
-        const next = { ...prev };
-        delete next[approvalId];
-        return next;
-      });
-    }
-  };
 
   if (!sessionReady) {
     return (
@@ -420,7 +198,6 @@ export default function WorkspacePage() {
       <AppSidebar
         activeTab={activeTab}
         daemonConnected={daemonConnected}
-        approvalCount={workspace.approvals.length}
         devices={devices}
         selectedDeviceId={selectedDeviceId}
         onSelectDevice={handleSelectDevice}
@@ -448,16 +225,6 @@ export default function WorkspacePage() {
             <PanelLeftOpen className="h-4 w-4" />
           </button>
           <span className="truncate text-sm font-medium">{TAB_LABELS[activeTab]}</span>
-          {workspace.approvals.length > 0 && (
-            <button
-              type="button"
-              onClick={() => switchTab("remote-daemon")}
-              className="ml-auto flex shrink-0 items-center gap-1.5 rounded-full bg-destructive px-2.5 py-1 text-caption font-medium text-destructive-foreground"
-            >
-              <ShieldAlert className="h-3.5 w-3.5" />
-              {workspace.approvals.length} 项待审批
-            </button>
-          )}
         </header>
 
         <div className="relative flex min-h-0 flex-1 flex-col">
@@ -476,202 +243,103 @@ export default function WorkspacePage() {
           <main className="min-h-0 flex-1 overflow-y-auto">
             {!signedIn && (
               <div className="flex flex-wrap items-center gap-3 border-b border-border bg-surface px-4 py-2.5">
-                <span className="text-caption text-muted-foreground">
-                  正在以访客身份浏览：登录后即可开始对话、派发任务与远程审批。
-                </span>
+                <span className="text-caption text-muted-foreground">正在以访客身份浏览：登录后即可开始对话。</span>
                 <Button size="sm" onClick={() => setAuthDialogOpen(true)} className="h-7 rounded-full text-caption">
                   登录 / 注册
                 </Button>
               </div>
             )}
 
-            {activeTab === "threads" && (
-          <TaskThreadsPanel
-            key={`threads-${deviceEpoch}`}
-            workspace={workspace}
-            experts={experts}
-            models={modelSnapshot?.logicalModels ?? []}
-            connected={daemonReady}
-            defaultIsolation={prefs.defaultIsolation}
-            selectedId={selectedTaskId}
-            onSelect={setSelectedTaskId}
-          />
-        )}
+            {activeTab === "chat" && (
+              <ChatWorkspace
+                chat={chat}
+                selectedModel={selectedModel}
+                onModelChange={setSelectedModel}
+                lockModel={lockModel}
+                onLockChange={setLockModel}
+                logicalModels={modelSnapshot?.logicalModels ?? []}
+                endpoints={modelSnapshot?.endpoints ?? []}
+                daemonConnected={daemonReady}
+                onManageModels={() => switchTab("model-pool")}
+                requireAuth={!signedIn}
+                onRequireAuth={() => setAuthDialogOpen(true)}
+              />
+            )}
 
-        {activeTab === "chat" && (
-          <ChatWorkspace
-            chat={chat}
-            selectedModel={selectedModel}
-            onModelChange={setSelectedModel}
-            lockModel={lockModel}
-            onLockChange={setLockModel}
-            logicalModels={modelSnapshot?.logicalModels ?? []}
-            endpoints={modelSnapshot?.endpoints ?? []}
-            daemonConnected={daemonReady}
-            onForwardToDesktop={handleForwardChatToDesktop}
-            onManageModels={() => switchTab("model-pool")}
-            requireAuth={!signedIn}
-            onRequireAuth={() => setAuthDialogOpen(true)}
-          />
-        )}
+            {activeTab === "billing" && <BillingPanel onGoAccount={() => switchTab("account")} />}
 
-        {activeTab === "group" && (
-          <GroupChatPanel
-            key={`group-${deviceEpoch}`}
-            collab={collab}
-            experts={experts}
-            projects={workspace.projects}
-            connected={daemonReady}
-            pendingApprovalIds={pendingApprovalIds}
-            onResolveApproval={(approvalId, approved) => void workspace.resolveApproval(approvalId, approved)}
-          />
-        )}
+            {activeTab === "account" && <AccountPanel />}
 
-        {activeTab === "files" && (
-          <FilesPanel key={`files-${deviceEpoch}`} client={client} projects={workspace.projects} connected={daemonReady} />
-        )}
+            {activeTab === "settings" && (
+              <SettingsPanel
+                client={client}
+                connected={daemonReady}
+                devices={devices}
+                selectedDeviceId={selectedDeviceId}
+                onSelectDevice={handleSelectDevice}
+                prefs={prefs}
+                onSavePrefs={handleSavePrefs}
+              />
+            )}
 
-        {activeTab === "billing" && <BillingPanel onGoAccount={() => switchTab("account")} />}
-
-        {activeTab === "account" && <AccountPanel />}
-
-        {activeTab === "settings" && (
-          <SettingsPanel
-            client={client}
-            connected={daemonReady}
-            devices={devices}
-            selectedDeviceId={selectedDeviceId}
-            onSelectDevice={handleSelectDevice}
-            prefs={prefs}
-            onSavePrefs={handleSavePrefs}
-          />
-        )}
-
-        {activeTab === "remote-daemon" && (
-          <DaemonConsole
-            daemonConnected={daemonConnected}
-            onReconnect={handleReconnect}
-            authRequired={authState.required}
-            onLogout={async () => {
-              if (!clientRef.current) throw new Error("云端引擎未连接");
-              await clientRef.current.logout();
-            }}
-            experts={experts}
-            onNewExpert={() => setExpertModalOpen(true)}
-            workspacePath={workspacePath}
-            onWorkspacePathChange={setWorkspacePath}
-            selectedExpert={selectedExpert}
-            onSelectedExpertChange={setSelectedExpert}
-            taskPrompt={taskPrompt}
-            onTaskPromptChange={setTaskPrompt}
-            dispatching={dispatching}
-            taskError={taskError}
-            onDispatch={handleDispatchTask}
-            approvals={approvals}
-            approvalPending={approvalPending}
-            approvalError={approvalError}
-            onApproval={handleApproval}
-            dagPlan={dagPlan}
-            dagNodes={dagNodes}
-            logs={logs}
-            onClearLogs={() => setLogs([])}
-            activeTasks={activeTasks}
-            onCancelTask={(taskId) => {
-              clientRef.current?.cancelTask(taskId).catch((err) => setTaskError(rpcErrorMessage(err, "取消任务失败")));
-            }}
-            onClaimTask={(taskId) => {
-              clientRef.current?.claimTask({ taskId, workerId: "web" })
-                .then((res) => {
-                  if (!res.claimed) setTaskError(res.message || "认领失败");
-                })
-                .catch((err) => setTaskError(rpcErrorMessage(err, "认领任务失败")));
-            }}
-          />
-        )}
-
-        {activeTab === "jobs" && (
-          <JobConsole
-            connected={daemonReady}
-            refreshTick={jobRefreshTick}
-            onListJobs={async () => {
-              if (!clientRef.current) throw new Error("云端引擎未连接");
-              return clientRef.current.listJobs();
-            }}
-            onJobOutput={async (jobId, offset) => {
-              if (!clientRef.current) throw new Error("云端引擎未连接");
-              return clientRef.current.jobOutput(jobId, offset);
-            }}
-            onKillJob={async (jobId) => {
-              if (!clientRef.current) throw new Error("云端引擎未连接");
-              return clientRef.current.killJob(jobId);
-            }}
-          />
-        )}
-
-        {activeTab === "model-pool" && (
-          <div className="pt-4">
-            <ModelPoolManager
-              snapshot={modelSnapshot}
-              connected={daemonReady}
-              onAddEndpoint={async (inp: CreateEndpointInput) => {
-                if (!clientRef.current) throw new Error("云端引擎未连接");
-                const snap = await clientRef.current.addModelEndpoint(inp);
-                setModelSnapshot(snap);
-              }}
-              onToggleEndpoint={async (id, enabled) => {
-                if (!clientRef.current) throw new Error("云端引擎未连接");
-                const snap = await clientRef.current.toggleModelEndpoint(id, enabled);
-                setModelSnapshot(snap);
-              }}
-              onDeleteEndpoint={async (id) => {
-                if (!clientRef.current) throw new Error("云端引擎未连接");
-                const snap = await clientRef.current.deleteModelEndpoint(id);
-                setModelSnapshot(snap);
-              }}
-              onProbeEndpoint={async (id) => {
-                if (!clientRef.current) return { ok: false, latencyMs: 0, message: "未连接" };
-                const res = await clientRef.current.probeModelEndpoint(id);
-                const snap = await clientRef.current.getModelPoolSnapshot();
-                setModelSnapshot(snap);
-                return res;
-              }}
-              onCreateLogicalModel={async (input) => {
-                if (!clientRef.current) throw new Error("云端引擎未连接");
-                const snap = await clientRef.current.createLogicalModel(input);
-                setModelSnapshot(snap);
-              }}
-              onDeleteLogicalModel={async (id) => {
-                if (!clientRef.current) throw new Error("云端引擎未连接");
-                const snap = await clientRef.current.deleteLogicalModel(id);
-                setModelSnapshot(snap);
-              }}
-              onFetchRemoteModels={async (input) => {
-                if (!clientRef.current) return { ok: false, models: [], message: "云端引擎未连接" };
-                return clientRef.current.fetchRemoteModels(input);
-              }}
-              onScanLocalAgents={async () => {
-                if (!clientRef.current) throw new Error("云端引擎未连接");
-                return clientRef.current.scanLocalAgents();
-              }}
-              onImportLocalAgent={async (input) => {
-                if (!clientRef.current) throw new Error("云端引擎未连接");
-                const snap = await clientRef.current.importLocalAgent(input);
-                setModelSnapshot(snap);
-              }}
-            />
-          </div>
-        )}
+            {activeTab === "model-pool" && (
+              <div className="pt-4">
+                <ModelPoolManager
+                  snapshot={modelSnapshot}
+                  connected={daemonReady}
+                  onAddEndpoint={async (inp: CreateEndpointInput) => {
+                    if (!clientRef.current) throw new Error("云端引擎未连接");
+                    const snap = await clientRef.current.addModelEndpoint(inp);
+                    setModelSnapshot(snap);
+                  }}
+                  onToggleEndpoint={async (id, enabled) => {
+                    if (!clientRef.current) throw new Error("云端引擎未连接");
+                    const snap = await clientRef.current.toggleModelEndpoint(id, enabled);
+                    setModelSnapshot(snap);
+                  }}
+                  onDeleteEndpoint={async (id) => {
+                    if (!clientRef.current) throw new Error("云端引擎未连接");
+                    const snap = await clientRef.current.deleteModelEndpoint(id);
+                    setModelSnapshot(snap);
+                  }}
+                  onProbeEndpoint={async (id) => {
+                    if (!clientRef.current) return { ok: false, latencyMs: 0, message: "未连接" };
+                    const res = await clientRef.current.probeModelEndpoint(id);
+                    const snap = await clientRef.current.getModelPoolSnapshot();
+                    setModelSnapshot(snap);
+                    return res;
+                  }}
+                  onCreateLogicalModel={async (input) => {
+                    if (!clientRef.current) throw new Error("云端引擎未连接");
+                    const snap = await clientRef.current.createLogicalModel(input);
+                    setModelSnapshot(snap);
+                  }}
+                  onDeleteLogicalModel={async (id) => {
+                    if (!clientRef.current) throw new Error("云端引擎未连接");
+                    const snap = await clientRef.current.deleteLogicalModel(id);
+                    setModelSnapshot(snap);
+                  }}
+                  onFetchRemoteModels={async (input) => {
+                    if (!clientRef.current) return { ok: false, models: [], message: "云端引擎未连接" };
+                    return clientRef.current.fetchRemoteModels(input);
+                  }}
+                  onScanLocalAgents={async () => {
+                    if (!clientRef.current) throw new Error("云端引擎未连接");
+                    return clientRef.current.scanLocalAgents();
+                  }}
+                  onImportLocalAgent={async (input) => {
+                    if (!clientRef.current) throw new Error("云端引擎未连接");
+                    const snap = await clientRef.current.importLocalAgent(input);
+                    setModelSnapshot(snap);
+                  }}
+                />
+              </div>
+            )}
           </main>
         </div>
       </div>
 
       <AuthDialog open={authDialogOpen} onClose={() => setAuthDialogOpen(false)} />
-
-      <ExpertCreatorModal
-        open={expertModalOpen}
-        onClose={() => setExpertModalOpen(false)}
-        onSave={handleSaveExpert}
-      />
     </div>
   );
 }

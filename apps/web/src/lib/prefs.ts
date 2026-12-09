@@ -1,6 +1,6 @@
 /**
- * 工作台个性化偏好：localStorage 持久化 + 立即生效（字号 / 昵称 / 默认隔离）。
- * 字号通过 <html> 的 zoom 缩放；默认隔离决定新建任务的初始执行方式。
+ * 工作台个性化偏好：localStorage 持久化 + 立即生效（字号 / 昵称）。
+ * 字号通过 <html> 的 zoom 缩放。
  */
 
 export type FontSizePref = "s" | "m" | "l";
@@ -8,13 +8,11 @@ export type FontSizePref = "s" | "m" | "l";
 export interface WebPrefs {
   fontSize: FontSizePref;
   nickname: string;
-  defaultIsolation: "local" | "worktree";
 }
 
 export const DEFAULT_PREFS: WebPrefs = {
   fontSize: "m",
-  nickname: "",
-  defaultIsolation: "worktree"
+  nickname: ""
 };
 
 const KEY = "myagent.web.prefs";
@@ -44,7 +42,7 @@ export function applyPrefs(prefs: WebPrefs) {
   document.documentElement.style.zoom = ZOOM[prefs.fontSize] ?? "1";
 }
 
-/** 偏好变更广播：侧栏昵称 / 新建任务默认隔离等跨组件即时刷新 */
+/** 偏好变更广播：侧栏昵称等跨组件即时刷新 */
 export const PREFS_EVENT = "myagent:prefs-changed";
 
 export function notifyPrefsChanged() {

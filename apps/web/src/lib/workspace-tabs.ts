@@ -1,22 +1,7 @@
-export type WorkspaceTab =
-  | "threads"
-  | "chat"
-  | "group"
-  | "files"
-  | "remote-daemon"
-  | "jobs"
-  | "model-pool"
-  | "billing"
-  | "account"
-  | "settings";
+export type WorkspaceTab = "chat" | "model-pool" | "billing" | "account" | "settings";
 
 export const TAB_HASH: Record<WorkspaceTab, string> = {
-  threads: "#tasks",
   chat: "#chat",
-  group: "#group",
-  files: "#files",
-  "remote-daemon": "#console",
-  jobs: "#jobs",
   "model-pool": "#models",
   billing: "#billing",
   account: "#account",
@@ -25,16 +10,6 @@ export const TAB_HASH: Record<WorkspaceTab, string> = {
 
 export function tabFromHash(hash: string): WorkspaceTab {
   switch (hash) {
-    case "#chat":
-      return "chat";
-    case "#group":
-      return "group";
-    case "#files":
-      return "files";
-    case "#console":
-      return "remote-daemon";
-    case "#jobs":
-      return "jobs";
     case "#models":
       return "model-pool";
     case "#billing":
@@ -44,7 +19,7 @@ export function tabFromHash(hash: string): WorkspaceTab {
     case "#settings":
       return "settings";
     default:
-      return "threads";
+      return "chat";
   }
 }
 

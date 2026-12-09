@@ -10,7 +10,7 @@ interface AuthDialogProps {
   onClose: () => void;
 }
 
-/** 工作台内登录弹窗：访客可以先浏览与输入，真正开始对话 / 派发任务时才弹出。 */
+/** 工作台内登录弹窗：访客可以先浏览与输入，真正开始对话时才弹出。 */
 export function AuthDialog({ open, onClose }: AuthDialogProps) {
   if (!open) return null;
   return (
@@ -33,7 +33,7 @@ export function AuthDialog({ open, onClose }: AuthDialogProps) {
         <CardContent className="p-6">
           <AuthPanel
             title="登录后开始"
-            subtitle="登录即可开始对话、派发任务与远程审批"
+            subtitle="登录即可开始对话"
             onSuccess={(session) => {
               saveCloudSession(session);
               onClose();

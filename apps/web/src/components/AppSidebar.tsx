@@ -2,16 +2,12 @@
 
 import Link from "next/link";
 import {
-  Activity,
-  FolderTree,
+  Download,
   Layers,
-  ListChecks,
   MessageSquare,
   PanelLeftClose,
   Settings,
-  Terminal,
   UserRound,
-  Users,
   Wallet
 } from "lucide-react";
 import type { CloudDevice } from "@myagent/protocol-sdk";
@@ -19,35 +15,21 @@ import type { WorkspaceTab } from "@/lib/workspace-tabs";
 import { Button } from "@/components/ui/button";
 
 export const TAB_LABELS: Record<WorkspaceTab, string> = {
-  threads: "任务线程",
-  chat: "对话台",
-  group: "群聊协作",
-  files: "云端文件",
-  "remote-daemon": "控制台与审批",
-  jobs: "后台任务",
+  chat: "对话",
   "model-pool": "模型池",
   billing: "账单与订阅",
   account: "账号与设备",
   settings: "个人设置"
 };
 
-const NAV_GROUPS: { title: string; items: { tab: WorkspaceTab; icon: typeof ListChecks }[] }[] = [
+const NAV_GROUPS: { title: string; items: { tab: WorkspaceTab; icon: typeof MessageSquare }[] }[] = [
   {
-    title: "工作区",
-    items: [
-      { tab: "threads", icon: ListChecks },
-      { tab: "chat", icon: MessageSquare },
-      { tab: "group", icon: Users },
-      { tab: "files", icon: FolderTree }
-    ]
+    title: "对话",
+    items: [{ tab: "chat", icon: MessageSquare }]
   },
   {
-    title: "运维",
-    items: [
-      { tab: "remote-daemon", icon: Terminal },
-      { tab: "jobs", icon: Activity },
-      { tab: "model-pool", icon: Layers }
-    ]
+    title: "模型",
+    items: [{ tab: "model-pool", icon: Layers }]
   },
   {
     title: "账号",
@@ -62,7 +44,6 @@ const NAV_GROUPS: { title: string; items: { tab: WorkspaceTab; icon: typeof List
 interface AppSidebarProps {
   activeTab: WorkspaceTab;
   daemonConnected: boolean;
-  approvalCount: number;
   devices: CloudDevice[];
   selectedDeviceId: string | null;
   onSelectDevice: (deviceId: string) => void;
@@ -80,7 +61,6 @@ interface AppSidebarProps {
 export function AppSidebar({
   activeTab,
   daemonConnected,
-  approvalCount,
   devices,
   selectedDeviceId,
   onSelectDevice,
@@ -144,20 +124,15 @@ export function AppSidebar({
                       >
                         <Icon className="h-4 w-4 shrink-0" />
                         <span className="truncate">{TAB_LABELS[tab]}</span>
-                        {tab === "remote-daemon" && (
-                          <span className="ml-auto flex shrink-0 items-center gap-1.5">
-                            <span
-                              role="status"
-                              aria-label={daemonConnected ? "云端引擎已连接" : "云端引擎未连接"}
-                              title={daemonConnected ? "云端引擎已连接" : "云端引擎未连接"}
-                              className={`h-1.5 w-1.5 rounded-full ${daemonConnected ? "bg-emerald-500" : "bg-red-500"}`}
-                            />
-                            {approvalCount > 0 && (
-                              <span className="rounded-full bg-destructive px-1.5 py-0.5 text-[11px] font-medium leading-none text-destructive-foreground">
-                                {approvalCount}
-                              </span>
-                            )}
-                          </span>
+                        {tab === "chat" && (
+                          <span
+                            role="status"
+                            aria-label={daemonConnected ? "云端引擎已连接" : "云端引擎未连接"}
+                            title={daemonConnected ? "云端引擎已连接" : "云端引擎未连接"}
+                            className={`ml-auto h-1.5 w-1.5 shrink-0 rounded-full ${
+                              daemonConnected ? "bg-emerald-500" : "bg-red-500"
+                            }`}
+                          />
                         )}
                       </button>
                     );
@@ -192,6 +167,13 @@ export function AppSidebar({
                 登录 / 注册
               </Button>
             )}
+            <Link
+              href="/download"
+              className="flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-caption text-muted-foreground transition-colors hover:bg-background hover:text-foreground"
+            >
+              <Download className="h-3.5 w-3.5 shrink-0" />
+              下载桌面端（读写本地文件）
+            </Link>
             <Link
               href="/"
               className="block rounded-lg px-2.5 py-1.5 text-caption text-muted-foreground transition-colors hover:bg-background hover:text-foreground"

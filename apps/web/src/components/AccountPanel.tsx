@@ -225,7 +225,7 @@ export function AccountPanel() {
           )}
 
           {devices.length === 0 && (
-            <p className="text-caption text-muted-foreground">还没有设备。添加后把凭证配置到云端引擎（agent-daemon），即可远程派发任务与审批。</p>
+            <p className="text-caption text-muted-foreground">还没有设备。添加后把凭证配置到云端引擎（agent-daemon），即可在网页端使用该设备的模型池对话。</p>
           )}
           <ul className="space-y-2">
             {devices.map((device) => (
@@ -257,7 +257,7 @@ export function AccountPanel() {
         </CardHeader>
         <CardContent className="space-y-3 max-w-md">
           <p className="text-caption text-muted-foreground leading-relaxed">
-            高危操作挂起等待审批、且你没有任何在线客户端时，中继会向以下渠道推送通知，点击直达审批中心。
+            高危操作挂起等待审批、且你没有任何在线客户端时，中继会向以下渠道推送通知。
           </p>
           <Input
             placeholder="Bark Key（iOS Bark App）"

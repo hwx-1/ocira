@@ -221,9 +221,9 @@ export function LandingShowcase() {
                       桌面端触发高危命令或文件覆写时，移动端实时弹出补丁预览卡片，点击放行立即恢复执行。
                     </p>
                     <Button size="sm" asChild className="gap-1.5">
-                      <Link href="/app#console">
+                      <Link href="/download">
                         <Smartphone className="h-3.5 w-3.5" />
-                        打开远程控制台
+                        下载桌面端
                       </Link>
                     </Button>
                   </div>

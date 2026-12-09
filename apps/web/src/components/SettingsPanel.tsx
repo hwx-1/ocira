@@ -27,7 +27,7 @@ const FONT_SIZES: { value: FontSizePref; label: string }[] = [
   { value: "l", label: "宽松" }
 ];
 
-/** 个人设置：偏好（字号 / 昵称 / 默认隔离）+ 云端设备切换 + 本地引擎用量 */
+/** 个人设置：偏好（字号 / 昵称）+ 云端设备切换 + 本地引擎用量 */
 export function SettingsPanel({
   client,
   connected,
@@ -107,21 +107,6 @@ export function SettingsPanel({
                 </Button>
               ))}
             </div>
-          </div>
-
-          <div className="space-y-1.5">
-            <label htmlFor="pref-isolation" className="block text-caption font-medium">
-              新建任务默认隔离方式
-            </label>
-            <select
-              id="pref-isolation"
-              value={prefs.defaultIsolation}
-              onChange={(e) => onSavePrefs({ ...prefs, defaultIsolation: e.target.value === "local" ? "local" : "worktree" })}
-              className="h-9 rounded-lg border border-input bg-background px-3 text-caption text-foreground focus:outline-none focus:ring-2 focus:ring-ring"
-            >
-              <option value="worktree">隔离工作树（改动不污染主工作区）</option>
-              <option value="local">直接在项目目录执行</option>
-            </select>
           </div>
         </CardContent>
       </Card>

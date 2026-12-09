@@ -38,7 +38,7 @@ const PLATFORMS = [
 const NOTES = [
   { icon: RefreshCw, text: "下载入口始终指向最新 Release，安装后由应用内自动更新，无需重新下载。" },
   { icon: ShieldCheck, text: "桌面端只负责展示与远控：代码与终端在云端沙箱执行，本地不落盘你的项目副本。" },
-  { icon: Terminal, text: "登录账号后桌面端经云端中继接入引擎；审批可在 Web 工作台或手机端完成。" }
+  { icon: Terminal, text: "登录账号后桌面端经云端中继接入引擎；Web 工作台只提供 AI 对话，读写本地文件请用桌面端。" }
 ];
 
 export default async function DownloadPage() {

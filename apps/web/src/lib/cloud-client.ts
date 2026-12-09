@@ -1,23 +1,19 @@
 import { CLOUD_ERRORS, type CloudDevice, type DaemonEvent } from "@myagent/protocol-sdk";
 import type {
-  BackgroundJobInfo,
   ChatMessage,
   CreateEndpointInput,
   CreateLogicalModelInput,
   EndpointExtraConfig,
-  ExpertConfig,
   ImportLocalAgentInput,
-  JobOutputResult,
   LocalScanResult,
   ModelPoolSnapshot,
-  ProviderType,
-  TaskSummary
+  ProviderType
 } from "@myagent/protocol-sdk";
 import { webConfig } from "./app-config";
-import { cloudApi, ensureAccessToken } from "./cloud-api";
+import { ensureAccessToken } from "./cloud-api";
 import { clearCloudSession, loadCloudSession, notifyCloudSessionChanged } from "./cloud-session";
 
-type ClientEvent = DaemonEvent | { type: "approval.resolved"; approvalId: string; taskId?: string; approved: boolean };
+type ClientEvent = DaemonEvent;
 type EventListener = (event: ClientEvent) => void;
 type ConnectionListener = (connected: boolean) => void;
 type DevicesListener = (devices: CloudDevice[]) => void;
@@ -39,7 +35,8 @@ export type AgentRpcClient = { [K in keyof CloudRelayClient]: CloudRelayClient[K
  * 云端中继客户端（唯一传输通道，引擎已全面上云）：
  * - 鉴权用云端账号 accessToken（短期 JWT，自动静默续期）；
  * - 业务 RPC 包上中继信封 { kind:"rpc", deviceId, request }，由 RelayHub 按 userId 路由；
- * - 事件从 { kind:"event", deviceId, event } 信封解包，seq 去重 / 断线补拉。
+ * - 事件从 { kind:"event", deviceId, event } 信封解包，按 seq 去重。
+ * 网页端只承载对话与模型池配置，不提供任何触及设备本地文件的 RPC。
  */
 export class CloudRelayClient {
   private ws: WebSocket | null = null;
@@ -60,7 +57,6 @@ export class CloudRelayClient {
   private reconnectDelay = 3000;
   private connecting = false;
   private lastSeq = 0;
-  private resyncing = false;
   /** welcome/devices 已到达：首次置位业务可用（重连后重新等待） */
   private announced = false;
 
@@ -141,7 +137,6 @@ export class CloudRelayClient {
         this.announced = true;
         this.setAuthState({ required: false, initialized: true });
         this.notifyConn(true);
-        void this.resync();
       }
       return;
     }
@@ -186,7 +181,6 @@ export class CloudRelayClient {
   public selectDevice(deviceId: string) {
     this.deviceId = deviceId;
     this.lastSeq = 0;
-    void this.resync();
   }
 
   public getDevices(): CloudDevice[] {
@@ -211,41 +205,6 @@ export class CloudRelayClient {
     this.eventListeners.forEach((fn) => fn(ev));
   }
 
-  /** 断线补拉：复用 Daemon 的 task.events(seq) / approval.list 持久化回放 */
-  private async resync() {
-    if (this.resyncing || !this.deviceId) return;
-    this.resyncing = true;
-    try {
-      if (this.lastSeq > 0) {
-        const { events } = await this.call<{ events: { seq: number; event: Record<string, unknown> }[] }>("task.events", {
-          sinceSeq: this.lastSeq,
-          limit: 2000
-        });
-        for (const row of events) this.consumeEvent({ ...row.event, seq: row.seq } as ClientEvent);
-      }
-      const pending = await this.call<
-        { approvalId: string; taskId: string; actionType: string; summary: string; payload: Record<string, unknown> }[]
-      >("approval.list");
-      for (const row of pending) {
-        this.eventListeners.forEach((fn) =>
-          fn({
-            type: "approval.required",
-            approvalId: row.approvalId,
-            taskId: row.taskId,
-            riskLevel: row.actionType === "pty.execCommand" ? "high" : "medium",
-            actionType: row.actionType as "pty.execCommand" | "fs.writeFile",
-            summary: row.summary,
-            payload: row.payload
-          })
-        );
-      }
-    } catch {
-      // 桌面设备离线等场景：静默降级为纯实时模式
-    } finally {
-      this.resyncing = false;
-    }
-  }
-
   // ---------- 连接级鉴权状态接口 ----------
 
   public getAuthState(): DaemonAuthState {
@@ -262,16 +221,7 @@ export class CloudRelayClient {
     this.authListeners.forEach((fn) => fn(state));
   }
 
-  /** 云端登录在「账号与设备」页完成（邮箱验证码 / OAuth），此处不提供登录表单 */
-
-  public async logout(): Promise<void> {
-    const session = loadCloudSession();
-    if (session) await cloudApi.logout(session.refreshToken).catch(() => undefined);
-    clearCloudSession();
-    this.closeSocket();
-    this.setAuthState({ required: true, initialized: true });
-    notifyCloudSessionChanged();
-  }
+  /** 云端登录 / 退出登录在「账号与设备」页完成（邮箱验证码 / OAuth），此处不提供登录表单 */
 
   private closeSocket() {
     this.announced = false;
@@ -362,14 +312,6 @@ export class CloudRelayClient {
 
   // ---------- 业务封装（与 protocol-sdk RPC 契约同名同签名） ----------
 
-  public listExperts() {
-    return this.call<ExpertConfig[]>("experts.list");
-  }
-
-  public saveExpert(expert: ExpertConfig) {
-    return this.call<ExpertConfig>("experts.save", expert as unknown as Record<string, unknown>);
-  }
-
   public getModelPoolSnapshot() {
     return this.call<ModelPoolSnapshot>("models.snapshot");
   }
@@ -424,45 +366,5 @@ export class CloudRelayClient {
 
   public cancelChat(chatId: string) {
     return this.call<{ cancelled: boolean }>("chat.cancel", { chatId });
-  }
-
-  public startTask(params: { prompt: string; workspace: string; expertId?: string; preferredModelId?: string; strict?: boolean }) {
-    return this.call<{ taskId: string; status: string }>("task.start", params);
-  }
-
-  public cancelTask(taskId: string) {
-    return this.call<{ cancelled: boolean; taskId?: string; message?: string }>("task.cancel", { taskId });
-  }
-
-  public listTasks(limit = 50) {
-    return this.call<TaskSummary[]>("task.list", { limit });
-  }
-
-  public enqueueTask(params: { prompt: string; workspace: string; expertId?: string; priority?: number; claimMode?: "auto" | "manual" }) {
-    return this.call<{ taskId: string; status: string; priority: number; claimMode: string }>("task.enqueue", params);
-  }
-
-  public claimTask(params: { workerId?: string; taskId?: string } = {}) {
-    return this.call<{ claimed: boolean; taskId?: string; status?: string; prompt?: string; message?: string }>("task.claim", params);
-  }
-
-  public releaseTask(taskId: string) {
-    return this.call<{ released: boolean; taskId?: string; message?: string }>("task.release", { taskId });
-  }
-
-  public resolveApproval(approvalId: string, approved: boolean) {
-    return this.call<{ resolved: boolean }>("approval.resolve", { approvalId, approved });
-  }
-
-  public listJobs(taskId?: string) {
-    return this.call<BackgroundJobInfo[]>("job.list", taskId ? { taskId } : undefined);
-  }
-
-  public jobOutput(jobId: string, offset = 0) {
-    return this.call<JobOutputResult>("job.output", { jobId, offset });
-  }
-
-  public killJob(jobId: string) {
-    return this.call<{ status?: string; jobId?: string; message?: string; error?: string }>("job.kill", { jobId });
   }
 }
