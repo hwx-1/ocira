@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
+import { createServer, type Server } from "node:http";
 import path from "node:path";
+import { createInterface } from "node:readline";
 import { WebSocketServer, WebSocket } from "ws";
 import type { CoreMessage } from "ai";
 import { AUTH_RPC_ERRORS, ChatSendInputSchema, RpcRequestSchema, TaskModelChoiceSchema, type BotInfo, type GroupInfo, type GroupMemberState, type SystemToolName } from "@myagent/protocol-sdk";
@@ -13,6 +15,8 @@ import { scanLocalAgents } from "../model-pool/local-agents.js";
 import { analyzeImages } from "../model-pool/vision.js";
 import { MultiExpertDagOrchestrator, type TaskModelSelection } from "../orchestrator/dag-engine.js";
 import { createWorkspaceTools } from "../sandbox/fs-safe.js";
+import type { ApprovalDecision } from "../sandbox/approvals.js";
+import { APP_VERSION, DAEMON_VERSION } from "../version.js";
 import {
   applyWorktreeToWorkspace,
   commitWorktreeChanges,
@@ -36,7 +40,7 @@ import { buildAccountOverview } from "../system/account.js";
 import { cloudSession } from "../system/cloud-session.js";
 
 interface PendingApproval {
-  resolve: (approved: boolean) => void;
+  resolve: (decision: ApprovalDecision) => void;
   taskId: string;
   timer?: NodeJS.Timeout;
 }
@@ -69,8 +73,40 @@ interface ActiveChat {
   owner: WebSocket;
 }
 
+/**
+ * stdio 模式下的虚拟客户端：只实现 ws-server 用到的那部分 WebSocket 成员
+ * （send / readyState / on），让 1400 行 RPC 处理逻辑无需区分传输层。
+ * 发送 = 写入 stdout 一行；接收 = stdin 每行投递一次 message。
+ */
+class StdioClient {
+  public readyState: number = WebSocket.OPEN;
+  private messageHandlers: ((raw: unknown) => void)[] = [];
+  private closeHandlers: (() => void)[] = [];
+
+  public send(data: string) {
+    process.stdout.write(`${data}\n`);
+  }
+
+  public on(event: "message" | "close", handler: (arg?: unknown) => void) {
+    if (event === "message") this.messageHandlers.push(handler as (raw: unknown) => void);
+    else this.closeHandlers.push(handler as () => void);
+  }
+
+  public deliver(line: string) {
+    for (const handler of this.messageHandlers) handler(line);
+  }
+
+  public disconnect() {
+    this.readyState = WebSocket.CLOSED;
+    for (const handler of this.closeHandlers) handler();
+    this.closeHandlers = [];
+  }
+}
+
 export class DaemonControlHub {
   private wss: WebSocketServer;
+  /** stdio 模式下不创建 HTTP server（零端口） */
+  private httpServer: Server | null = null;
   private clients = new Set<WebSocket>();
   /** 已完成连接级鉴权的 socket -> 会话 Token（未初始化密码时所有连接视为已鉴权） */
   private authedSockets = new Map<WebSocket, string>();
@@ -93,21 +129,57 @@ export class DaemonControlHub {
   /** 端口绑定结果：true = 启动成功；false = 端口被占用（已有实例）或启动失败 */
   public ready: Promise<boolean>;
 
-  constructor() {
-    this.wss = new WebSocketServer({ host: daemonConfig.host, port: daemonConfig.port });
-    this.ready = new Promise<boolean>((resolve) => {
-      this.wss.once("listening", () => resolve(true));
-      this.wss.once("error", (err: NodeJS.ErrnoException) => {
-        if (err.code === "EADDRINUSE") {
-          console.log(
-            `[Daemon] 端口 ${daemonConfig.port} 已被占用：已有 daemon 实例在运行，本进程退出（单实例保护）`
+  /**
+   * 传输方式：
+   * - ws：独立服务（CLI / 服务化部署），监听端口，保留 /health 与单实例守卫；
+   * - stdio：桌面端持有的子进程，不监听任何端口，由 Tauri 经 stdin/stdout 驱动同一条连接。
+   */
+  private transport: "ws" | "stdio";
+
+  constructor(transport: "ws" | "stdio" = "ws") {
+    this.transport = transport;
+    this.wss = new WebSocketServer({ noServer: true });
+    if (transport === "stdio") {
+      // 零端口模式：连接在 attachStdio() 时接入
+      this.ready = Promise.resolve(true);
+    } else {
+      // 裸 HTTP 只提供一个无鉴权的 /health（版本/存活探测），其余请求仍要求升级为 WebSocket
+      const httpServer = createServer((req, res) => {
+        if (req.method === "GET" && req.url?.split("?")[0] === "/health") {
+          res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+          res.end(
+            JSON.stringify({
+              service: "agent-daemon",
+              version: DAEMON_VERSION,
+              appVersion: APP_VERSION,
+              pid: process.pid,
+              uptimeSec: Math.round(process.uptime())
+            })
           );
-        } else {
-          console.error(`[Daemon] WebSocket 服务启动失败: ${err.message}`);
+          return;
         }
-        resolve(false);
+        res.writeHead(426, { "Content-Type": "text/plain; charset=utf-8" });
+        res.end("Upgrade Required");
       });
-    });
+      this.httpServer = httpServer;
+      httpServer.on("upgrade", (req, socket, head) => {
+        this.wss.handleUpgrade(req, socket, head, (ws) => this.wss.emit("connection", ws, req));
+      });
+      this.ready = new Promise<boolean>((resolve) => {
+        httpServer.once("listening", () => resolve(true));
+        httpServer.once("error", (err: NodeJS.ErrnoException) => {
+          if (err.code === "EADDRINUSE") {
+            console.log(
+              `[Daemon] 端口 ${daemonConfig.port} 已被占用：已有 daemon 实例在运行，本进程退出（单实例保护）`
+            );
+          } else {
+            console.error(`[Daemon] WebSocket 服务启动失败: ${err.message}`);
+          }
+          resolve(false);
+        });
+        httpServer.listen(daemonConfig.port, daemonConfig.host);
+      });
+    }
     this.ptyRunner = new PtySandboxRunner(
       (taskId, chunk) => this.broadcast({ type: "pty.stdout", taskId, chunk }),
       (req) => this.requestApproval(req)
@@ -137,6 +209,28 @@ export class DaemonControlHub {
       }
     });
     this.bindEvents();
+  }
+
+  /**
+   * stdio 模式启动：把 stdin 的每一行投递给与 WebSocket 完全相同的连接处理逻辑，
+   * 响应与事件写回 stdout。父进程（桌面端）退出导致 stdin EOF 时，本进程同步退出，
+   * 因此不会留下孤儿引擎。
+   */
+  public attachStdio() {
+    if (this.transport !== "stdio") throw new Error("attachStdio 仅适用于 stdio 传输模式");
+    const client = new StdioClient();
+    // 复用同一条连接处理链路：直接向 wss 投递一次 connection 事件
+    this.wss.emit("connection", client as unknown as WebSocket, { socket: { remoteAddress: "stdio" } });
+
+    const reader = createInterface({ input: process.stdin, crlfDelay: Infinity });
+    reader.on("line", (line) => {
+      if (!line.trim()) return;
+      client.deliver(line);
+    });
+    reader.on("close", () => {
+      client.disconnect();
+      process.exit(0);
+    });
   }
 
   /**
@@ -375,7 +469,7 @@ export class DaemonControlHub {
     actionType: "pty.execCommand" | "fs.writeFile";
     summary: string;
     payload: { command?: string; filePath?: string; unifiedDiff?: string };
-  }): Promise<boolean> {
+  }): Promise<ApprovalDecision> {
     const approvalId = `app_${randomUUID().slice(0, 8)}`;
     daemonDb.createApproval({
       id: approvalId,
@@ -396,7 +490,7 @@ export class DaemonControlHub {
       notifyDesktop("MyAgent 等待审批", params.summary);
     }
 
-    return new Promise<boolean>((resolve) => {
+    return new Promise<ApprovalDecision>((resolve) => {
       const pending: PendingApproval = { resolve, taskId: params.taskId };
       // 中风险审批超时自动拒绝，避免后台任务被永久卡死；高风险始终等待人工决策
       if (params.riskLevel === "medium" && daemonConfig.approvalTimeoutMs > 0) {
@@ -409,14 +503,15 @@ export class DaemonControlHub {
     });
   }
 
-  public resolveApproval(approvalId: string, approved: boolean, resolvedBy = "client") {
+  /** content：逐块接受时由客户端回传的最终文件内容（仅 fs.writeFile 审批使用） */
+  public resolveApproval(approvalId: string, approved: boolean, resolvedBy = "client", content?: string) {
     const pending = this.pendingApprovals.get(approvalId);
     if (!pending) return false;
 
     this.pendingApprovals.delete(approvalId);
     if (pending.timer) clearTimeout(pending.timer);
     daemonDb.resolveApproval(approvalId, approved, resolvedBy);
-    pending.resolve(approved);
+    pending.resolve(approved && typeof content === "string" ? { approved: true, content } : { approved });
 
     this.broadcast({
       type: "approval.resolved",
@@ -881,7 +976,12 @@ export class DaemonControlHub {
             this.broadcast({ type: "models.updated" });
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: status }));
           } else if (method === "approval.resolve") {
-            const ok = this.resolveApproval(String(params.approvalId), Boolean(params.approved));
+            const ok = this.resolveApproval(
+              String(params.approvalId),
+              Boolean(params.approved),
+              "client",
+              typeof params.content === "string" ? params.content : undefined
+            );
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { resolved: ok } }));
           } else if (method === "approval.list") {
             // 重连补拉：当前仍在等待人工决策的审批（含其他客户端触发的）
@@ -1156,7 +1256,8 @@ export class DaemonControlHub {
 
     void this.ready.then((ok) => {
       if (ok) {
-        console.log(`🚀 [Agent Daemon] 启动成功 | 模式: ${daemonConfig.mode} | 沙箱: ${daemonConfig.sandboxMode} | 监听: ws://${daemonConfig.host}:${daemonConfig.port}`);
+        const listenDesc = this.transport === "stdio" ? "stdio（桌面端托管，零端口）" : `ws://${daemonConfig.host}:${daemonConfig.port}`;
+        console.log(`🚀 [Agent Daemon] 启动成功 | 模式: ${daemonConfig.mode} | 沙箱: ${daemonConfig.sandboxMode} | 传输: ${listenDesc}`);
         // 启动稍后恢复消化持久化积压队列（等 index.ts 的重启清理先完成）
         setTimeout(() => void modelPool.syncOfficialModels().then(() => this.pumpQueue()), 500);
       }

@@ -19,6 +19,15 @@ interface UpdateLike {
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+/** 更新源在部分网络下不可达（GitHub Releases），把底层报错转成可读文案 */
+function updateErrorMessage(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  if (/sending request|dns|timed? ?out|connect|network/i.test(raw)) {
+    return "无法连接更新服务器，请检查网络或代理后重试";
+  }
+  return raw;
+}
+
 /** mock 预览演示后端：模拟检查到新版本与下载进度 */
 const mockUpdate: UpdateLike = {
   version: "0.3.0",
@@ -45,7 +54,7 @@ export function UpdateBanner() {
   const [error, setError] = useState<string | null>(null);
   const [dismissed, setDismissed] = useState(false);
 
-  const doCheck = useCallback(async () => {
+  const doCheck = useCallback(async (manual = false) => {
     if (!isTauri && !isMockPreview) return;
     setPhase("checking");
     setError(null);
@@ -67,7 +76,13 @@ export function UpdateBanner() {
         setPhase("idle");
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      // 启动自动检查失败多半是断网/更新源不可达：静默跳过，不打扰使用；
+      // 只有用户手动点「检查应用更新」时才把原因显示出来。
+      if (!manual) {
+        setPhase("idle");
+        return;
+      }
+      setError(updateErrorMessage(err));
       setPhase("error");
     }
   }, []);
@@ -75,7 +90,7 @@ export function UpdateBanner() {
   useEffect(() => {
     // 个性化设置可关闭启动自动检查；手动「检查应用更新」不受影响
     if (loadPrefs().autoCheckUpdate) void doCheck();
-    const manual = () => void doCheck();
+    const manual = () => void doCheck(true);
     window.addEventListener("myagent:check-update", manual);
     return () => window.removeEventListener("myagent:check-update", manual);
   }, [doCheck]);
@@ -153,7 +168,7 @@ export function UpdateBanner() {
         <>
           <X size={14} color="#cf222e" />
           <span className="update-text">检查更新失败：{error}</span>
-          <button type="button" className="btn" onClick={() => void doCheck()}>
+          <button type="button" className="btn" onClick={() => void doCheck(true)}>
             重试
           </button>
           <button type="button" className="icon-btn" onClick={() => setDismissed(true)}>

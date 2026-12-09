@@ -335,8 +335,9 @@ export function useWorkspace(enabled: boolean) {
     return res;
   }, []);
 
-  const resolveApproval = useCallback(async (approvalId: string, approved: boolean) => {
-    await daemonRpc.request("approval.resolve", { approvalId, approved });
+  /** content：逐块接受时把合并后的最终内容交给引擎（仅 fs.writeFile 审批使用） */
+  const resolveApproval = useCallback(async (approvalId: string, approved: boolean, content?: string) => {
+    await daemonRpc.request("approval.resolve", content === undefined ? { approvalId, approved } : { approvalId, approved, content });
     setApprovals((prev) => prev.filter((a) => a.approvalId !== approvalId));
     // 乐观更新已加载时间线中的审批卡片（广播到达后按 seq 幂等覆盖）
     setDetails((prev) => {

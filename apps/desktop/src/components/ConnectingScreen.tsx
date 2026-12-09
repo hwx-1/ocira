@@ -19,7 +19,7 @@ export function ConnectingScreen({ offline, onRetry }: ConnectingScreenProps) {
             <span>本机 Agent 引擎未就绪</span>
           </div>
           <p style={{ margin: 0, fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.7, maxWidth: 320 }}>
-            本机守护进程可能仍在启动或已退出。请确认应用托盘图标常驻后重试连接（ws://127.0.0.1:9527）。
+            本机引擎进程可能已退出。点「重试连接」会重新拉起引擎；若仍失败，请完全退出应用（含托盘图标）后重新打开。
           </p>
           <button type="button" className="btn btn-primary" onClick={onRetry}>
             <RefreshCw size={14} />

@@ -1,44 +1,236 @@
-use std::net::{SocketAddr, TcpStream};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
+
+use serde_json::{json, Value};
 use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    Manager, WindowEvent,
+    AppHandle, Emitter, Manager, RunEvent, WindowEvent,
 };
-use tauri_plugin_shell::{process::CommandChild, ShellExt};
+use tauri_plugin_shell::{
+    process::{CommandChild, CommandEvent},
+    ShellExt,
+};
+use tokio::sync::oneshot;
 
-struct SidecarState(Mutex<Option<CommandChild>>);
+/// 本机引擎（Agent Daemon）状态。
+/// 引擎由桌面端自己拉起，走 stdio 传输：请求写 stdin、响应与事件读 stdout，
+/// 全程不监听端口，也不需要单实例端口守卫（引擎侧用 engine.lock 兜底）。
+struct EngineState {
+    child: Mutex<Option<CommandChild>>,
+    pending: Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>,
+    next_id: AtomicU64,
+    alive: Mutex<bool>,
+}
 
-/// 探测本机是否已有 daemon 在监听（服务化实例或另一个桌面端进程）。
-/// 已有实例则复用，避免重复拉起 sidecar 造成端口冲突。
-fn daemon_already_running() -> bool {
-    let port: u16 = std::env::var("DAEMON_PORT")
-        .ok()
-        .and_then(|p| p.parse().ok())
-        .unwrap_or(9527);
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    TcpStream::connect_timeout(&addr, Duration::from_millis(400)).is_ok()
+impl Default for EngineState {
+    fn default() -> Self {
+        Self {
+            child: Mutex::new(None),
+            pending: Mutex::new(HashMap::new()),
+            next_id: AtomicU64::new(0),
+            alive: Mutex::new(false),
+        }
+    }
+}
+
+fn set_alive(app: &AppHandle, alive: bool) {
+    let state = app.state::<EngineState>();
+    *state.alive.lock().unwrap() = alive;
+}
+
+fn reject_all_pending(app: &AppHandle, reason: &str) {
+    let state = app.state::<EngineState>();
+    let mut pending = state.pending.lock().unwrap();
+    for (_, sender) in pending.drain() {
+        let _ = sender.send(Err(reason.to_string()));
+    }
+}
+
+/// 处理引擎 stdout 的一行：JSON-RPC 响应按 id 回填，daemon.event 转发给前端。
+fn handle_engine_line(app: &AppHandle, line: &str) {
+    let line = line.trim();
+    if line.is_empty() {
+        return;
+    }
+    let Ok(msg) = serde_json::from_str::<Value>(line) else {
+        // 协议外的输出不应出现（stdout 已专用于 RPC），保留日志便于排查
+        eprintln!("[engine:stdout] {line}");
+        return;
+    };
+
+    if msg.get("method").and_then(Value::as_str) == Some("daemon.event") {
+        let payload = msg.get("params").cloned().unwrap_or(Value::Null);
+        if std::env::var("MYAGENT_RPC_TRACE").is_ok() {
+            eprintln!("[engine:event] {payload}");
+        }
+        // Tauri 事件名不允许点号，统一用连字符
+        let _ = app.emit("daemon-event", payload);
+        return;
+    }
+
+    let Some(id) = msg.get("id").and_then(Value::as_u64) else {
+        return;
+    };
+    let state = app.state::<EngineState>();
+    let sender = state.pending.lock().unwrap().remove(&id);
+    if let Some(sender) = sender {
+        let result = match msg.get("error") {
+            Some(err) => Err(err
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("引擎调用失败")
+                .to_string()),
+            None => Ok(msg.get("result").cloned().unwrap_or(Value::Null)),
+        };
+        let _ = sender.send(result);
+    }
+}
+
+/// 拉起引擎子进程（stdio 传输），并把 stdout 流接到事件循环。
+fn spawn_engine(app: &AppHandle) -> Result<(), String> {
+    let app_version = app.package_info().version.to_string();
+    let command = app
+        .shell()
+        .sidecar("agent-daemon")
+        .map_err(|e| format!("未找到内置引擎: {e}"))?;
+    let command = command
+        .env("MYAGENT_TRANSPORT", "stdio")
+        .env("MYAGENT_APP_VERSION", app_version);
+
+    let (mut rx, child) = command.spawn().map_err(|e| format!("引擎拉起失败: {e}"))?;
+    {
+        let state = app.state::<EngineState>();
+        *state.child.lock().unwrap() = Some(child);
+        *state.alive.lock().unwrap() = true;
+    }
+
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        while let Some(event) = rx.recv().await {
+            match event {
+                CommandEvent::Stdout(bytes) => {
+                    handle_engine_line(&handle, &String::from_utf8_lossy(&bytes));
+                }
+                CommandEvent::Stderr(bytes) => {
+                    eprintln!("[engine] {}", String::from_utf8_lossy(&bytes).trim_end());
+                }
+                CommandEvent::Error(err) => {
+                    eprintln!("[engine] 进程错误: {err}");
+                }
+                CommandEvent::Terminated(payload) => {
+                    set_alive(&handle, false);
+                    reject_all_pending(&handle, "本机引擎已退出");
+                    let _ = handle.emit(
+                        "daemon-state",
+                        json!({ "state": "closed", "code": payload.code }),
+                    );
+                    eprintln!("[engine] 进程退出: code={:?}", payload.code);
+                }
+                _ => {}
+            }
+        }
+    });
+
+    Ok(())
+}
+
+fn stop_engine(app: &AppHandle) {
+    let state = app.state::<EngineState>();
+    if let Some(child) = state.child.lock().unwrap().take() {
+        let _ = child.kill();
+    }
+    set_alive(app, false);
+    reject_all_pending(app, "本机引擎已停止");
+}
+
+/// 前端统一入口：一次 JSON-RPC 调用（替代原先的 ws://127.0.0.1:9527）
+#[tauri::command]
+async fn daemon_rpc(
+    app: AppHandle,
+    state: tauri::State<'_, EngineState>,
+    method: String,
+    params: Option<Value>,
+) -> Result<Value, String> {
+    let id = state.next_id.fetch_add(1, Ordering::SeqCst) + 1;
+    if std::env::var("MYAGENT_RPC_TRACE").is_ok() {
+        eprintln!("[engine:rpc] {method}");
+    }
+    let payload = json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": method,
+        "params": params.unwrap_or_else(|| json!({}))
+    });
+
+    let (tx, rx) = oneshot::channel();
+    state.pending.lock().unwrap().insert(id, tx);
+    {
+        let mut guard = state.child.lock().unwrap();
+        let child = guard.as_mut().ok_or_else(|| "本机引擎未运行".to_string())?;
+        child
+            .write(format!("{payload}\n").as_bytes())
+            .map_err(|e| format!("写入引擎失败: {e}"))?;
+    }
+
+    match tokio::time::timeout(Duration::from_secs(120), rx).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(_)) => Err("本机引擎连接已断开".to_string()),
+        Err(_) => {
+            state.pending.lock().unwrap().remove(&id);
+            let _ = app.emit("daemon-state", json!({ "state": "timeout" }));
+            Err("引擎响应超时".to_string())
+        }
+    }
+}
+
+/// 引擎是否在运行（前端建立连接态时查询）
+#[tauri::command]
+fn daemon_state(state: tauri::State<'_, EngineState>) -> String {
+    let alive = *state.alive.lock().unwrap();
+    if std::env::var("MYAGENT_RPC_TRACE").is_ok() {
+        eprintln!("[engine:state] alive={alive}");
+    }
+    if alive {
+        "open".to_string()
+    } else {
+        "closed".to_string()
+    }
+}
+
+/// 前端「重试连接」：重启引擎子进程
+#[tauri::command]
+fn daemon_restart(app: AppHandle) -> Result<(), String> {
+    stop_engine(&app);
+    spawn_engine(&app)
+}
+
+/// 前端诊断日志出口（webview 控制台在发行版不可见，统一转到终端）
+#[tauri::command]
+fn daemon_log(message: String) {
+    eprintln!("[ui] {message}");
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_http::init())
-        .manage(SidecarState(Mutex::new(None)))
+        .manage(EngineState::default())
+        .invoke_handler(tauri::generate_handler![
+            daemon_rpc,
+            daemon_state,
+            daemon_restart,
+            daemon_log
+        ])
         .setup(|app| {
-            // 1. 拉起本机 Agent Daemon Sidecar（若已有实例在监听则直接复用）
-            if daemon_already_running() {
-                println!("[Tauri] 检测到已有 Agent Daemon 在运行，直接复用");
-            } else if let Ok(sidecar_cmd) = app.shell().sidecar("agent-daemon") {
-                if let Ok((_rx, child)) = sidecar_cmd.spawn() {
-                    let state = app.state::<SidecarState>();
-                    *state.0.lock().unwrap() = Some(child);
-                    println!("[Tauri] Agent Daemon Sidecar 已在后台成功拉起");
-                }
+            // 1. 拉起本机引擎（stdio，零端口）；失败不阻塞界面，前端会显示离线态并可重试
+            if let Err(err) = spawn_engine(&app.handle().clone()) {
+                println!("[Tauri] {err}");
             }
 
             // 2. 创建系统托盘菜单（macOS 顶部状态栏 / Windows 右下角托盘）
@@ -58,12 +250,8 @@ pub fn run() {
                         }
                     }
                     "quit" => {
-                        // 彻底退出前优雅清理 Sidecar 子进程
-                        let state = app.state::<SidecarState>();
-                        let mut guard = state.0.lock().unwrap();
-                        if let Some(child) = guard.take() {
-                            let _ = child.kill();
-                        }
+                        // 彻底退出前优雅清理引擎子进程
+                        stop_engine(app);
                         app.exit(0);
                     }
                     _ => {}
@@ -93,6 +281,13 @@ pub fn run() {
                 api.prevent_close();
             }
         })
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application");
+
+    // 4. 应用真正退出时回收引擎，避免残留子进程
+    app.run(|app_handle, event| {
+        if let RunEvent::Exit = event {
+            stop_engine(app_handle);
+        }
+    });
 }

@@ -1,4 +1,5 @@
 import os from "node:os";
+import type { ApprovalDecision } from "./approvals.js";
 import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
 import { tool } from "ai";
@@ -58,7 +59,7 @@ type CommandApprovalRequester = (params: {
   actionType: "pty.execCommand";
   summary: string;
   payload: { command: string };
-}) => Promise<boolean>;
+}) => Promise<ApprovalDecision>;
 
 const SAFE_READONLY_PREFIXES = [
   "ls", "pwd", "cat ", "head ", "tail ", "grep ", "rg ",
@@ -186,14 +187,14 @@ export class PtySandboxRunner {
           return { exitCode: -1, status: "cancelled", output: "任务已取消，命令未执行" };
         }
         if (!isSafeReadOnlyCommand(command)) {
-          const approved = await this.requestApproval({
+          const decision = await this.requestApproval({
             taskId,
             riskLevel: "high",
             actionType: "pty.execCommand",
             summary: `${background ? "后台执行" : "执行"}终端命令: ${command} (${reason})`,
             payload: { command }
           });
-          if (!approved) {
+          if (!decision.approved) {
             return { exitCode: -1, status: "rejected", output: "用户拒绝执行此终端命令" };
           }
         }

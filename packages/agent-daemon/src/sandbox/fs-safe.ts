@@ -5,6 +5,7 @@ import { createTwoFilesPatch } from "diff";
 import { tool } from "ai";
 import { z } from "zod";
 import { withFileLock } from "./file-locks.js";
+import type { ApprovalDecision } from "./approvals.js";
 
 type ApprovalRequester = (params: {
   taskId: string;
@@ -12,7 +13,7 @@ type ApprovalRequester = (params: {
   actionType: "fs.writeFile";
   summary: string;
   payload: { filePath: string; unifiedDiff: string };
-}) => Promise<boolean>;
+}) => Promise<ApprovalDecision>;
 
 function resolveSafePath(workspaceRoot: string, targetPath: string): string {
   const root = fs.realpathSync(path.resolve(workspaceRoot));
@@ -109,20 +110,23 @@ export function createWorkspaceTools(workspaceRoot: string, taskId: string, requ
         const fullPath = resolveSafePath(workspaceRoot, filePath);
         const oldContent = fs.existsSync(fullPath) ? fs.readFileSync(fullPath, "utf8") : "";
         const unifiedDiff = createTwoFilesPatch(filePath, filePath, oldContent, newContent);
-        const approved = await requestApproval({
+        const decision = await requestApproval({
           taskId,
           riskLevel: "medium",
           actionType: "fs.writeFile",
           summary: `修改文件 ${filePath}: ${reason}`,
           payload: { filePath, unifiedDiff }
         });
-        if (!approved) {
+        if (!decision.approved) {
           return { status: "rejected", message: "用户拒绝了此次文件写入操作" };
         }
         if (abortSignal?.aborted) return { status: "cancelled", message: "任务已取消，写入未执行" };
 
         // 按真实路径加锁串行化写入；审批等待期间文件可能被其他并发节点/任务修改，
         // 落盘前重读校验，防止基于过期内容的写入悄悄覆盖他人变更（lost update）
+        // 逐块接受：用户可能只勾选了部分 hunk，按回传内容落盘而不是模型提案
+        const finalContent = typeof decision.content === "string" ? decision.content : newContent;
+
         return withFileLock(fullPath, () => {
           const currentContent = fs.existsSync(fullPath) ? fs.readFileSync(fullPath, "utf8") : "";
           if (currentContent !== oldContent) {
@@ -133,7 +137,7 @@ export function createWorkspaceTools(workspaceRoot: string, taskId: string, requ
             };
           }
           fs.mkdirSync(path.dirname(fullPath), { recursive: true });
-          fs.writeFileSync(fullPath, newContent, "utf8");
+          fs.writeFileSync(fullPath, finalContent, "utf8");
           return { status: "applied", filePath };
         });
       }

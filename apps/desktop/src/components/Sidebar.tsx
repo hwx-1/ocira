@@ -45,6 +45,8 @@ interface SidebarProps {
   chatActive: boolean;
   groupsActive: boolean;
   filesActive: boolean;
+  /** 待审阅的引擎文件改动数量（编辑器角标） */
+  filesBadge?: number;
   settingsActive: boolean;
   connState: ConnectionState;
   accountName: string;
@@ -58,7 +60,7 @@ interface SidebarProps {
 export function Sidebar(props: SidebarProps) {
   const {
     tasks, approvals, projects, selectedId, onSelect, onNewThread, onOpenExperts, onOpenModels,
-    onOpenChat, onOpenGroups, onOpenFiles, onOpenBots, onOpenPlugins, onOpenMemory, onOpenSettings, onAddProject, onRemoveProject, chatActive, groupsActive, filesActive, settingsActive,
+    onOpenChat, onOpenGroups, onOpenFiles, onOpenBots, onOpenPlugins, onOpenMemory, onOpenSettings, onAddProject, onRemoveProject, chatActive, groupsActive, filesActive, filesBadge, settingsActive,
     connState, accountName, nickname, accountChip, busy, onLogout
   } = props;
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
@@ -142,9 +144,10 @@ export function Sidebar(props: SidebarProps) {
           <Users size={15} />
           <span>群聊</span>
         </button>
-        <button type="button" className={`nav-item${filesActive ? " active" : ""}`} onClick={onOpenFiles}>
+        <button type="button" className={`nav-item${filesActive ? " active" : ""}`} onClick={onOpenFiles} title="编辑器：浏览 / 编辑本机文件与审阅 Agent 改动">
           <FolderOpen size={15} />
-          <span>文件</span>
+          <span>编辑器</span>
+          {filesBadge ? <span className="nav-badge" title={`${filesBadge} 处 Agent 改动待审阅`}>{filesBadge}</span> : null}
         </button>
         <button type="button" className="nav-item" onClick={onOpenExperts}>
           <Shapes size={15} />

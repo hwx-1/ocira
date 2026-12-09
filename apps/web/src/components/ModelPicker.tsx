@@ -4,10 +4,33 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Check, ChevronUp } from "lucide-react";
 import type { CloudModel } from "@/lib/cloud-ai";
-import { vendorMetaOf } from "@/lib/model-vendor";
+import { VENDOR_GROUPS, vendorKeyOf, vendorMetaOf } from "@/lib/model-vendor";
 
 /** SSR 安全的布局副作用（服务端退化为 useEffect，避免 Next SSR 告警） */
 const useIsoLayoutEffect = typeof window !== "undefined" ? useLayoutEffect : useEffect;
+
+/** 弹层宽度：比旧下拉更宽，容纳能力标签与价格行 */
+const PANEL_WIDTH = 380;
+
+const TIER_LABEL: Record<NonNullable<CloudModel["priceTier"]>, string> = {
+  free: "免费",
+  low: "低价",
+  standard: "标准",
+  premium: "旗舰"
+};
+
+/** 能力 + 上下文，与桌面模型池卡片同一信息结构 */
+function metaText(m: CloudModel): string {
+  const ctx = m.contextWindow ? `ctx ${Math.round(m.contextWindow / 1000)}k` : "";
+  return [m.capabilities.join(" / "), ctx].filter(Boolean).join(" · ");
+}
+
+/** 价格档 + 每千 token 算力点，口径与计费页一致 */
+function costText(m: CloudModel): string {
+  if (m.free) return "免费";
+  const tier = m.priceTier && m.priceTier !== "free" ? `${TIER_LABEL[m.priceTier]} · ` : "";
+  return `${tier}入 ${m.inputPer1k} · 出 ${m.outputPer1k} 点每千 token`;
+}
 
 interface ModelPickerProps {
   models: CloudModel[];
@@ -30,10 +53,9 @@ export function ModelPicker({ models, selectedModel, onSelect }: ModelPickerProp
       const el = triggerRef.current;
       if (!el) return;
       const r = el.getBoundingClientRect();
-      const W = 320;
-      const left = Math.min(Math.max(r.right - W, 8), Math.max(window.innerWidth - W - 8, 8));
+      const left = Math.min(Math.max(r.right - PANEL_WIDTH, 8), Math.max(window.innerWidth - PANEL_WIDTH - 8, 8));
       // 上方空间足够则向上弹出，否则翻转到触发器下方
-      if (r.top >= 400) setPos({ left, bottom: window.innerHeight - r.top + 8 });
+      if (r.top >= 420) setPos({ left, bottom: window.innerHeight - r.top + 8 });
       else setPos({ left, top: r.bottom + 8 });
     };
     place();
@@ -76,6 +98,12 @@ export function ModelPicker({ models, selectedModel, onSelect }: ModelPickerProp
     );
   };
 
+  // 厂商分组顺序与桌面「官方推荐」分区一致
+  const groups = VENDOR_GROUPS.map((vendor) => ({
+    vendor,
+    items: models.filter((m) => vendorKeyOf(m.id) === vendor.key)
+  })).filter((g) => g.items.length > 0);
+
   return (
     <div ref={rootRef} className="relative">
       <button
@@ -97,42 +125,57 @@ export function ModelPicker({ models, selectedModel, onSelect }: ModelPickerProp
             ref={panelRef}
             role="listbox"
             aria-label="模型列表"
-            style={{ position: "fixed", left: pos.left, top: pos.top, bottom: pos.bottom, width: 320, zIndex: 100 }}
-            className="max-h-[400px] overflow-y-auto rounded-xl border border-border bg-background py-1 shadow-popover"
+            style={{
+              position: "fixed",
+              left: pos.left,
+              top: pos.top,
+              bottom: pos.bottom,
+              width: PANEL_WIDTH,
+              zIndex: 100
+            }}
+            className="max-h-[480px] overflow-y-auto rounded-xl border border-border bg-background py-1 shadow-popover"
           >
             {models.length === 0 ? (
               <p className="px-3 py-3 text-caption text-muted-foreground">云网关暂未提供可用模型。</p>
             ) : (
-              models.map((m) => (
-                <button
-                  key={m.id}
-                  type="button"
-                  onClick={() => {
-                    onSelect(m.id);
-                    setOpen(false);
-                  }}
-                  className={`flex w-full items-center gap-2.5 px-3 py-2 text-left transition-colors hover:bg-surface ${
-                    m.id === selectedModel ? "bg-surface" : ""
-                  }`}
-                >
-                  <span className="flex h-6 w-6 shrink-0 items-center justify-center">{badgeOf(m)}</span>
-                  <span className="min-w-0 flex-1">
-                    <span className="block truncate text-[13px] font-medium text-foreground">{m.displayName}</span>
-                    <span className="block truncate font-mono text-[10px] text-muted-foreground">{m.id}</span>
-                    <span className="mt-0.5 flex items-center gap-1">
-                      <span
-                        className={`rounded border px-1 py-px text-[9px] ${
-                          m.free
-                            ? "border-emerald-200 bg-emerald-50 text-emerald-700"
-                            : "border-border bg-background text-muted-foreground"
-                        }`}
-                      >
-                        {m.free ? "免费" : `${m.inputPer1k} / ${m.outputPer1k} 点每千 token`}
+              groups.map((group) => (
+                <div key={group.vendor.key}>
+                  <p className="px-3 pb-1 pt-2 text-[10px] font-medium uppercase tracking-wide text-muted-foreground">
+                    {group.vendor.label}
+                  </p>
+                  {group.items.map((m) => (
+                    <button
+                      key={m.id}
+                      type="button"
+                      role="option"
+                      aria-selected={m.id === selectedModel}
+                      onClick={() => {
+                        onSelect(m.id);
+                        setOpen(false);
+                      }}
+                      className={`flex w-full items-center gap-2.5 px-3 py-2 text-left transition-colors hover:bg-surface ${
+                        m.id === selectedModel ? "bg-surface" : ""
+                      }`}
+                    >
+                      <span className="flex h-6 w-6 shrink-0 items-center justify-center">{badgeOf(m)}</span>
+                      <span className="min-w-0 flex-1">
+                        <span className="block truncate text-[13px] font-medium text-foreground">{m.displayName}</span>
+                        <span className="block truncate font-mono text-[10px] text-muted-foreground">{m.id}</span>
+                        {metaText(m) && (
+                          <span className="block truncate text-[10px] text-muted-foreground">{metaText(m)}</span>
+                        )}
+                        <span
+                          className={`block truncate text-[10px] ${
+                            m.free ? "text-emerald-600" : "text-muted-foreground"
+                          }`}
+                        >
+                          {costText(m)}
+                        </span>
                       </span>
-                    </span>
-                  </span>
-                  {m.id === selectedModel && <Check className="h-4 w-4 shrink-0 text-emerald-600" />}
-                </button>
+                      {m.id === selectedModel && <Check className="h-4 w-4 shrink-0 text-emerald-600" />}
+                    </button>
+                  ))}
+                </div>
               ))
             )}
           </div>,

@@ -1,15 +1,13 @@
-import fs from "node:fs";
 import os from "node:os";
 import type { AccountOverview } from "@myagent/protocol-sdk";
 import { daemonDb } from "../db/sqlite.js";
+import { APP_VERSION, DAEMON_VERSION } from "../version.js";
 import { cloudSession } from "./cloud-session.js";
 
 /**
  * 个人页「账户与额度」本地侧数据源：
  * 真实聚合 usage_logs / tasks（近 30 天），云侧额度由桌面端持云会话直连 relay 计费 API。
  */
-
-const pkg = JSON.parse(fs.readFileSync(new URL("../../package.json", import.meta.url), "utf8")) as { version?: string };
 
 const DAY_MS = 86_400_000;
 
@@ -43,7 +41,8 @@ export function buildAccountOverview(): AccountOverview {
   const requests = u?.requests ?? 0;
   const cloud = cloudSession.status();
   return {
-    device: { name: os.hostname(), version: pkg.version ?? "0.0.0", platform: process.platform },
+    // 打包版读不到 package.json 时用桌面端注入的 appVersion 兜底，保证「设备版本」显示真实版本
+    device: { name: os.hostname(), version: APP_VERSION || DAEMON_VERSION, platform: process.platform },
     cloud: { linked: cloud.linked, cloudUrl: cloud.cloudUrl },
     usage30d: {
       requests,

@@ -42,16 +42,18 @@ interface MockTask {
 const now = Date.now();
 
 const DIFF_SAMPLE = [
-  "--- a/src/lib/api.ts",
-  "+++ b/src/lib/api.ts",
-  "@@ -12,7 +12,9 @@ export async function fetchUser(id: string) {",
-  "   const res = await fetch(`/api/users/${id}`);",
-  "-  return res.json();",
-  "+  if (!res.ok) {",
-  "+    throw new Error(`HTTP ${res.status}`);",
-  "+  }",
-  "+  return res.json();",
-  " }"
+  "--- a/src/lib/api.test.ts",
+  "+++ b/src/lib/api.test.ts",
+  "@@ -4,3 +4,8 @@ describe('fetchUser', () => {",
+  "   it('returns user', async () => {",
+  "-    expect(true).toBe(true);",
+  "+    const user = await fetchUser('u_1');",
+  "+    expect(user.id).toBe('u_1');",
+  "   });",
+  "+",
+  "+  it('throws on 5xx', async () => {",
+  "+    await expect(fetchUser('u_2')).rejects.toThrow('HTTP 500');",
+  "+  });"
 ].join("\n");
 
 function ev(taskId: string, event: Record<string, unknown>) {
@@ -127,8 +129,8 @@ live.events.push(
     approvalId: "app_mock001",
     riskLevel: "high",
     actionType: "fs.writeFile",
-    summary: "写入 src/lib/api.ts：为 fetchUser 增加 HTTP 状态码检查",
-    payload: { filePath: "src/lib/api.ts", unifiedDiff: DIFF_SAMPLE }
+    summary: "写入 src/lib/api.test.ts：补真实断言与 5xx 用例",
+    payload: { filePath: "src/lib/api.test.ts", unifiedDiff: DIFF_SAMPLE }
   }),
   ev(live.id, { type: "dag.node_update", nodeId: "step_1", expertId: "backend-expert", status: "waiting_approval" }),
   ev(live.id, { type: "dag.node_update", nodeId: "step_2", expertId: "test-expert", status: "running" }),
@@ -328,7 +330,23 @@ const fsSeed = (p: string, dir: boolean, content = "") => mockFs.set(p, { dir, c
 fsSeed("/Users/dev/projects/fitness-tracker", true);
 fsSeed("/Users/dev/projects/fitness-tracker/src", true);
 fsSeed("/Users/dev/projects/fitness-tracker/src/lib", true);
-fsSeed("/Users/dev/projects/fitness-tracker/src/lib/api.ts", false, "export async function fetchUser(id: string) {\n  const res = await fetch(`/api/users/${id}`);\n  return res.json();\n}\n");
+fsSeed("/Users/dev/projects/fitness-tracker/src/lib/api.ts", false, [
+  "export async function fetchUser(id: string) {",
+  "  const res = await fetch(`/api/users/${id}`);",
+  "  return res.json();",
+  "}",
+  "",
+  "export async function fetchUsers(page = 1) {",
+  "  const res = await fetch(`/api/users?page=${page}`);",
+  "  return res.json();",
+  "}",
+  "",
+  "export async function updateUser(id: string, patch: Partial<User>) {",
+  '  const res = await fetch(`/api/users/${id}`, { method: "PATCH", body: JSON.stringify(patch) });',
+  "  return res.json();",
+  "}",
+  ""
+].join("\n"));
 fsSeed("/Users/dev/projects/fitness-tracker/src/lib/api.test.ts", false, "import { describe, it, expect } from 'vitest';\n\ndescribe('fetchUser', () => {\n  it('returns user', async () => {\n    expect(true).toBe(true);\n  });\n});\n");
 fsSeed("/Users/dev/projects/fitness-tracker/README.md", false, "# fitness-tracker\n\nDemo project for Ocira preview.\n");
 fsSeed("/Users/dev/projects/fitness-tracker/package.json", false, '{\n  "name": "fitness-tracker",\n  "version": "0.1.0"\n}\n');
@@ -1019,6 +1037,53 @@ class FakeDaemonSocket {
   }
 }
 
+/** `/mock.html?review=1`：预置一条 fs.writeFile 审批，用于预览编辑器内的改动审阅 */
+const REVIEW_PATCH = [
+  "--- src/lib/api.ts",
+  "+++ src/lib/api.ts",
+  "@@ -1,4 +1,11 @@",
+  "-export async function fetchUser(id: string) {",
+  "-  const res = await fetch(`/api/users/${id}`);",
+  "-  return res.json();",
+  "-}",
+  "+export async function fetchUser(id: string, timeoutMs = 8000) {",
+  "+  const controller = new AbortController();",
+  "+  const timer = setTimeout(() => controller.abort(), timeoutMs);",
+  "+  try {",
+  "+    const res = await fetch(`/api/users/${id}`, { signal: controller.signal });",
+  "+    if (!res.ok) throw new Error(`HTTP ${res.status}`);",
+  "+    return res.json();",
+  "+  } finally {",
+  "+    clearTimeout(timer);",
+  "+  }",
+  "+}",
+  "@@ -11,4 +18,9 @@",
+  " export async function updateUser(id: string, patch: Partial<User>) {",
+  '-  const res = await fetch(`/api/users/${id}`, { method: "PATCH", body: JSON.stringify(patch) });',
+  "+  const res = await fetch(`/api/users/${id}`, {",
+  '+    method: "PATCH",',
+  '+    headers: { "Content-Type": "application/json" },',
+  "+    body: JSON.stringify(patch)",
+  "+  });",
+  "+  if (!res.ok) throw new Error(`HTTP ${res.status}`);",
+  "   return res.json();",
+  " }"
+].join("\n");
+
+function scheduleReviewFixture() {
+  window.setTimeout(() => {
+    broadcast({
+      type: "approval.required",
+      taskId: "task_live001",
+      approvalId: "app_review_demo",
+      riskLevel: "medium",
+      actionType: "fs.writeFile",
+      summary: "修改文件 src/lib/api.ts: 补超时、非 2xx 报错与 AbortSignal",
+      payload: { filePath: "src/lib/api.ts", unifiedDiff: REVIEW_PATCH }
+    });
+  }, 1500);
+}
+
 export function installMockDaemon() {
   const Patched = function (url: string | URL, protocols?: string | string[]) {
     const u = String(url);
@@ -1027,6 +1092,7 @@ export function installMockDaemon() {
   } as unknown as typeof WebSocket;
   Object.assign(Patched, { CONNECTING: 0, OPEN: 1, CLOSING: 2, CLOSED: 3 });
   window.WebSocket = Patched;
+  if (new URLSearchParams(window.location.search).get("review") === "1") scheduleReviewFixture();
 
   // 预置云账户会话，跳过登录页直达工作台（?login=1 保留登录页用于冒烟）
   if (!new URLSearchParams(window.location.search).has("login")) {

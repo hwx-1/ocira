@@ -211,7 +211,7 @@ export function ModelsPanel({ models, taskModels, onAddPersonal, onToggle, onClo
 
   return (
     <ModalShell title={`模型池（${models.length}）`} icon={<Cpu size={16} color="#5d5d5d" />} onClose={onClose} onRefresh={onRefresh}>
-      {models.length === 0 && <p style={{ color: "#8f8f8f", fontSize: 12.5 }}>模型池为空，请在 Web 工作台「模型池管理」中接入通道。</p>}
+      {models.length === 0 && <p style={{ color: "#8f8f8f", fontSize: 12.5 }}>模型池为空：在「设置 → 模型」点「管理模型」添加自己的 Key，或登录云账号同步官方模型。</p>}
       {models.map((m) => (
         <div className="list-card" key={m.id}>
           <div className="lc-title">

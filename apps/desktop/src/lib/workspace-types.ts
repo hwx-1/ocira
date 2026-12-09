@@ -261,6 +261,32 @@ export function baseName(path: string): string {
   return parts[parts.length - 1] || path;
 }
 
+/** 引擎提议的文件改动（fs.writeFile 审批）：编辑器内联审阅用 */
+export interface FileProposal {
+  approvalId: string;
+  taskId: string;
+  /** 任务工作区根（绝对路径） */
+  root: string;
+  /** 相对工作区路径，用于展示 */
+  relPath: string;
+  /** 已与工作区根拼接的绝对路径，编辑器据此读写 */
+  filePath: string;
+  summary: string;
+  unifiedDiff: string;
+  createdAt?: number;
+}
+
+/** POSIX / Windows 双兼容路径拼接 */
+export function joinPath(dir: string, name: string): string {
+  const sep = dir.includes("\\") ? "\\" : "/";
+  return `${dir.replace(/[/\\]+$/, "")}${sep}${name.replace(/^[/\\]+/, "")}`;
+}
+
+/** 绝对路径判定（POSIX / 盘符 / UNC 均视为绝对） */
+export function isAbsolutePath(path: string): boolean {
+  return /^([A-Za-z]:[\\/]|[\\/])/.test(path);
+}
+
 export type { ExpertConfig, LogicalModel };
 
 /** 大数字缩写：1286400 → 128.6万 / 412300 → 41.2万 / 980 → 980 */

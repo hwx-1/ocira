@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useState } from "react";
 import type { CloudSession, TaskModelChoice } from "@myagent/protocol-sdk";
 import { useWorkspace } from "../hooks/useWorkspace";
 import { useChat } from "../hooks/useChat";
@@ -8,14 +8,15 @@ import { TaskThread } from "./TaskThread";
 import { NewThread } from "./NewThread";
 import { ChatView } from "./ChatView";
 import { GroupChatView } from "./GroupChatView";
-import { FilesView } from "./FilesView";
+// 编辑器（Monaco ~3MB）按需加载：只有第一次进「编辑器」才拉产物，不拖慢启动
+const FilesView = lazy(() => import("./FilesView").then((m) => ({ default: m.FilesView })));
 import { SettingsView } from "./SettingsView";
 import { ChangesPanel, type WorktreeDiffState } from "./ChangesPanel";
 import { Composer, type PendingAttachment } from "./Composer";
 import { BotsPanel, ExpertsPanel, MemoryPanel, ModelsPanel, PluginsPanel } from "./LibraryPanels";
 import { loadCloudSession, loadOverviewCache } from "../lib/cloud-client";
 import { loadPrefs } from "../lib/prefs";
-import { formatCount, type AccountOverview } from "../lib/workspace-types";
+import { formatCount, isAbsolutePath, joinPath, type AccountOverview, type FileProposal } from "../lib/workspace-types";
 import { daemonRpc } from "../lib/daemon-rpc";
 
 const WORKSPACE_STORAGE_KEY = "myagent.desktop.workspace";
@@ -52,6 +53,8 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
   const [changesOpen, setChangesOpen] = useState(false);
   const [panel, setPanel] = useState<"experts" | "models" | "plugins" | "memory" | "bots" | null>(null);
   const [view, setView] = useState<"tasks" | "chat" | "groups" | "files" | "settings">("tasks");
+  /** 首次进入编辑器后常驻挂载：切走再切回保留标签页与草稿 */
+  const [editorMounted, setEditorMounted] = useState(false);
   const [account, setAccount] = useState<AccountOverview | null>(null);
   const [nickname, setNickname] = useState(() => loadPrefs().nickname);
   const [accountChip, setAccountChip] = useState(() => computeChip());
@@ -72,12 +75,37 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
   const detail = selectedId ? ws.details[selectedId] : undefined;
   const taskRunning = selectedTask?.status === "running" || selectedTask?.status === "queued";
 
+  /** 待审阅的引擎文件改动：fs.writeFile 审批 → 编辑器内联 diff（绝对路径按任务工作区还原） */
+  const fileProposals = useMemo<FileProposal[]>(() => {
+    return ws.approvals
+      .filter((a) => a.actionType === "fs.writeFile" && Boolean(a.payload.filePath))
+      .map((a) => {
+        const relPath = String(a.payload.filePath);
+        const task = ws.tasks.find((t) => t.id === a.taskId);
+        const root = task?.workspacePath ?? workspace;
+        return {
+          approvalId: a.approvalId,
+          taskId: a.taskId,
+          root,
+          relPath,
+          filePath: isAbsolutePath(relPath) ? relPath : joinPath(root, relPath),
+          summary: a.summary,
+          unifiedDiff: a.payload.unifiedDiff ?? "",
+          createdAt: a.createdAt
+        };
+      });
+  }, [ws.approvals, ws.tasks, workspace]);
+
   const recentWorkspaces = useMemo(() => {
     const set = new Set<string>();
     if (workspace.trim()) set.add(workspace.trim());
     for (const t of ws.tasks) set.add(t.workspacePath);
     return [...set].slice(0, 8);
   }, [ws.tasks, workspace]);
+
+  useEffect(() => {
+    if (view === "files") setEditorMounted(true);
+  }, [view]);
 
   useEffect(() => {
     if (selectedId) void ws.ensureDetail(selectedId);
@@ -223,6 +251,29 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
     }
   }, [prompt, attachments, submitting, taskRunning, selectedTask, workspace, expertId, modelId, isolation, ws]);
 
+  /** 编辑器「AI 改写」：把选中代码 + 指令派发成任务，模型走任务输入框同一份模型池 */
+  const handleEditorEdit = useCallback(
+    async ({ root, prompt: instruction, modelId: editorModelId }: { root: string; prompt: string; modelId: string }) => {
+      const text = instruction.trim();
+      if (!text) throw new Error("请先描述要改什么");
+      if (!root.trim()) throw new Error("请先在编辑器左侧打开一个项目目录");
+      const modelChoice: TaskModelChoice | undefined = ws.taskModels === null
+        ? undefined
+        : editorModelId ? { mode: "manual", modelId: editorModelId } : { mode: "auto" };
+      const taskId = await ws.startTask({
+        prompt: text,
+        workspace: root.trim(),
+        // 编辑器就在这些文件上操作：本地目录执行，写盘仍走 fs.writeFile 审批 → 回到编辑器 diff 审阅
+        isolation: "local",
+        modelChoice,
+        preferredModelId: ws.taskModels === null && editorModelId ? editorModelId : undefined,
+        attachmentIds: []
+      });
+      return { taskId };
+    },
+    [ws]
+  );
+
   const handleStop = useCallback(async () => {
     if (!selectedTask) return;
     try {
@@ -233,10 +284,10 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
   }, [selectedTask, ws]);
 
   const handleResolve = useCallback(
-    async (approvalId: string, approved: boolean) => {
+    async (approvalId: string, approved: boolean, content?: string) => {
       setApprovalBusy((prev) => ({ ...prev, [approvalId]: approved ? "approve" : "reject" }));
       try {
-        await ws.resolveApproval(approvalId, approved);
+        await ws.resolveApproval(approvalId, approved, content);
       } catch (err) {
         setSubmitError(err instanceof Error ? err.message : String(err));
       } finally {
@@ -376,6 +427,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
         chatActive={view === "chat"}
         groupsActive={view === "groups"}
         filesActive={view === "files"}
+        filesBadge={fileProposals.length}
         settingsActive={view === "settings"}
         connState={ws.connState}
         accountName={session?.user.displayName ?? "云端账户"}
@@ -385,10 +437,8 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
         onLogout={onLogout}
       />
 
-      {view === "settings" ? (
+      {view === "files" ? null : view === "settings" ? (
         <SettingsView overview={account} disabled={ws.connState !== "open"} onRefreshLocal={refreshAccount} onManageModels={() => setPanel("models")} />
-      ) : view === "files" ? (
-        <FilesView projects={ws.projects} disabled={ws.connState !== "open"} />
       ) : view === "groups" ? (
         <GroupChatView
           collab={collab}
@@ -418,6 +468,29 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
         />
       ) : (
         <NewThread workspace={workspace} composer={composerBlock} onSuggestion={setPrompt} />
+      )}
+
+      {/* 编辑器常驻挂载（其余视图时隐藏）：切走再切回不丢标签页、撤销栈与未保存草稿 */}
+      {editorMounted && (
+        <Suspense fallback={<div className="editor-loading">正在加载编辑器…</div>}>
+          <FilesView
+            hidden={view !== "files"}
+            projects={ws.projects}
+            disabled={ws.connState !== "open"}
+            proposals={fileProposals}
+            resolving={approvalBusy}
+            onResolveProposal={(id, approved, content) => void handleResolve(id, approved, content)}
+            defaultRoot={workspace}
+            models={ws.models}
+            taskModels={ws.taskModels}
+            onDispatchEdit={handleEditorEdit}
+            onManageModels={() => setPanel("models")}
+            onOpenTask={(taskId) => {
+              setView("tasks");
+              setSelectedId(taskId);
+            }}
+          />
+        </Suspense>
       )}
 
       {view === "tasks" && changesOpen && selectedTask && (

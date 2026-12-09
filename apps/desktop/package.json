@@ -10,7 +10,8 @@
     "build:sidecar": "node scripts/build-sidecar.mjs",
     "tauri": "tauri",
     "tauri:dev": "tauri dev",
-    "tauri:build": "pnpm build:sidecar && tauri build"
+    "tauri:build": "pnpm build:sidecar && tauri build",
+    "test": "vitest run"
   },
   "dependencies": {
     "@myagent/protocol-sdk": "workspace:*",
@@ -20,6 +21,7 @@
     "@tauri-apps/plugin-shell": "^2.2.0",
     "@tauri-apps/plugin-updater": "^2.14.1",
     "lucide-react": "^0.474.0",
+    "monaco-editor": "^0.52.2",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"
   },
@@ -30,6 +32,7 @@
     "@types/react-dom": "^19.0.3",
     "@vitejs/plugin-react": "^4.3.4",
     "typescript": "^5.7.3",
-    "vite": "^6.0.11"
+    "vite": "^6.0.11",
+    "vitest": "^5.1.2"
   }
 }

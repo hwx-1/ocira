@@ -2,7 +2,7 @@ import type { ComponentType } from "react";
 import { Claude, DeepSeek, Kimi, Ollama, OpenAI, Qwen, Zhipu } from "@lobehub/icons";
 
 /**
- * 模型厂商分类（模型池管理页分组 + 选择器徽标共用唯一真源）。
+ * 模型厂商分类（Web 模型选择器分组与徽标共用唯一真源）。
  * 按逻辑模型 ID 关键词归类；真实 logo 用 @lobehub/icons Avatar 变体。
  */
 

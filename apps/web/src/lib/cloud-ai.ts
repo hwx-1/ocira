@@ -13,6 +13,10 @@ export interface CloudModel {
   inputPer1k: number;
   outputPer1k: number;
   free: boolean;
+  /** 能力标签，与桌面模型池同源（reasoning / coding / fast / vision / tool_use / structured_output） */
+  capabilities: string[];
+  contextWindow: number;
+  priceTier?: "free" | "low" | "standard" | "premium";
 }
 
 interface GatewayError {
@@ -32,19 +36,30 @@ export async function fetchCloudModels(): Promise<CloudModel[]> {
   });
   if (!res.ok) await gatewayError(res, "拉取模型目录失败");
   const data = (await res.json()) as {
-    data?: Array<{ id?: string; display_name?: string; pricing?: { input_per_1k?: number; output_per_1k?: number } }>;
+    data?: Array<{
+      id?: string;
+      display_name?: string;
+      capabilities?: string[];
+      context_window?: number;
+      price_tier?: CloudModel["priceTier"];
+      pricing?: { input_per_1k?: number; output_per_1k?: number };
+      available?: boolean;
+    }>;
   };
   return (data.data ?? [])
-    .filter((m): m is { id: string } & typeof m => typeof m.id === "string" && m.id.length > 0)
+    .filter((m) => typeof m.id === "string" && m.id.length > 0 && m.available !== false)
     .map((m) => {
       const inputPer1k = m.pricing?.input_per_1k ?? 0;
       const outputPer1k = m.pricing?.output_per_1k ?? 0;
       return {
-        id: m.id,
-        displayName: m.display_name || m.id,
+        id: m.id as string,
+        displayName: m.display_name || (m.id as string),
         inputPer1k,
         outputPer1k,
-        free: inputPer1k === 0 && outputPer1k === 0
+        free: inputPer1k === 0 && outputPer1k === 0,
+        capabilities: m.capabilities ?? [],
+        contextWindow: m.context_window ?? 128_000,
+        priceTier: m.price_tier
       };
     });
 }
