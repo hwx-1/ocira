@@ -47,7 +47,7 @@ interface FilesViewProps {
   /** 引擎提议的文件改动（fs.writeFile 审批） */
   proposals?: FileProposal[];
   resolving?: Record<string, "approve" | "reject">;
-  onResolveProposal?: (approvalId: string, approved: boolean, content?: string) => void;
+  onResolveProposal?: (approvalId: string, approved: boolean, content?: string, feedback?: string) => void;
   /** 默认打开的工作区根（当前任务的 workspacePath） */
   defaultRoot?: string;
   /** 与任务输入框同源的逻辑模型（引擎未上报任务模型时的兜底列表） */
@@ -667,7 +667,7 @@ export function FilesView({
               theme={theme}
               disabled={disabled}
               busy={resolving?.[reviewProposal.approvalId]}
-              onResolve={(approved, content) => onResolveProposal?.(reviewProposal.approvalId, approved, content)}
+              onResolve={(approved, content, feedback) => onResolveProposal?.(reviewProposal.approvalId, approved, content, feedback)}
               onClose={() => setReviewId(null)}
             />
           ) : activeTab ? (

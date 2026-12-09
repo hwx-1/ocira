@@ -2,7 +2,7 @@ import React from "react";
 import { GitBranch, GitCompareArrows, GitMerge, Loader2, RefreshCw, Trash2, X } from "lucide-react";
 import type { WorktreeDiffResult } from "@myagent/protocol-sdk";
 import type { ApprovalItem, TaskDetail, TaskSummary, TimelineItem } from "../lib/workspace-types";
-import { DiffView } from "./DiffView";
+import { DiffAnnotator } from "./DiffAnnotator";
 import { ApprovalCard } from "./TaskThread";
 
 export interface WorktreeDiffState {
@@ -24,13 +24,16 @@ interface ChangesPanelProps {
   onDiscard: () => void;
   worktreeBusy: "apply" | "discard" | null;
   worktreeMessage: string | null;
+  /** 行级批注汇总后回灌给 Agent（同任务续跑） */
+  onSendReview: (feedback: string) => void | Promise<void>;
+  reviewBusy?: boolean;
 }
 
 type ApprovalTimelineItem = Extract<TimelineItem, { kind: "approval" }>;
 
 /** 右侧「变更」面板：worktree 分支 Diff / 应用 / 丢弃 + 文件与命令审批（对齐 Codex Proposed changes） */
 export function ChangesPanel(props: ChangesPanelProps) {
-  const { task, detail, pendingApprovals, approvalBusy, onResolve, onClose, worktreeDiff, onRefreshDiff, onApply, onDiscard, worktreeBusy, worktreeMessage } = props;
+  const { task, detail, pendingApprovals, approvalBusy, onResolve, onClose, worktreeDiff, onRefreshDiff, onApply, onDiscard, worktreeBusy, worktreeMessage, onSendReview, reviewBusy } = props;
   const items = (detail?.items ?? []).filter((it): it is ApprovalTimelineItem => it.kind === "approval");
   const pendingIds = new Set(pendingApprovals.map((a) => a.approvalId));
   const sorted = [...items].sort((a, b) => {
@@ -100,7 +103,22 @@ export function ChangesPanel(props: ChangesPanelProps) {
           </div>
         )}
 
-        {isWorktree && worktreeDiff.data?.diff && <DiffView diffText={worktreeDiff.data.diff} />}
+        {isWorktree && worktreeDiff.data?.diff && (
+          <DiffAnnotator
+            diffText={worktreeDiff.data.diff}
+            onSubmit={onSendReview}
+            submitLabel="回灌给 Agent"
+            disabled={running || wtState === "discarded"}
+            busy={reviewBusy}
+            hint={
+              running
+                ? "任务执行中，本轮结束后才能回灌批注"
+                : wtState === "discarded"
+                  ? "工作树已丢弃，无法回灌"
+                  : undefined
+            }
+          />
+        )}
 
         {sorted.length === 0 && !isWorktree && (
           <div className="changes-empty">

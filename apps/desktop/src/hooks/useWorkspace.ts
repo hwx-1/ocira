@@ -335,9 +335,14 @@ export function useWorkspace(enabled: boolean) {
     return res;
   }, []);
 
-  /** content：逐块接受时把合并后的最终内容交给引擎（仅 fs.writeFile 审批使用） */
-  const resolveApproval = useCallback(async (approvalId: string, approved: boolean, content?: string) => {
-    await daemonRpc.request("approval.resolve", content === undefined ? { approvalId, approved } : { approvalId, approved, content });
+  /** content：逐块接受时把合并后的最终内容交给引擎（仅 fs.writeFile 审批使用）；feedback：拒绝时附带的行级批注 */
+  const resolveApproval = useCallback(async (approvalId: string, approved: boolean, content?: string, feedback?: string) => {
+    await daemonRpc.request("approval.resolve", {
+      approvalId,
+      approved,
+      ...(content === undefined ? {} : { content }),
+      ...(feedback ? { feedback } : {})
+    });
     setApprovals((prev) => prev.filter((a) => a.approvalId !== approvalId));
     // 乐观更新已加载时间线中的审批卡片（广播到达后按 seq 幂等覆盖）
     setDetails((prev) => {

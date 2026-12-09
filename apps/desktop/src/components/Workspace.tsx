@@ -66,6 +66,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
   const [worktreeDiff, setWorktreeDiff] = useState<WorktreeDiffState>({ loading: false, data: null, error: null });
   const [worktreeBusy, setWorktreeBusy] = useState<"apply" | "discard" | null>(null);
   const [worktreeMessage, setWorktreeMessage] = useState<string | null>(null);
+  const [reviewBusy, setReviewBusy] = useState(false);
 
   const selectedTask = ws.tasks.find((t) => t.id === selectedId) ?? null;
   const savedModel = selectedTask?.modelChoice;
@@ -284,10 +285,10 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
   }, [selectedTask, ws]);
 
   const handleResolve = useCallback(
-    async (approvalId: string, approved: boolean, content?: string) => {
+    async (approvalId: string, approved: boolean, content?: string, feedback?: string) => {
       setApprovalBusy((prev) => ({ ...prev, [approvalId]: approved ? "approve" : "reject" }));
       try {
-        await ws.resolveApproval(approvalId, approved, content);
+        await ws.resolveApproval(approvalId, approved, content, feedback);
       } catch (err) {
         setSubmitError(err instanceof Error ? err.message : String(err));
       } finally {
@@ -299,6 +300,23 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
       }
     },
     [ws]
+  );
+
+  /** 变更面板的行级批注：汇总成指令回灌给 Agent（同任务续跑，模型与专家沿用上一轮） */
+  const handleSendReview = useCallback(
+    async (feedback: string) => {
+      if (!selectedTask) return;
+      setReviewBusy(true);
+      setSubmitError(null);
+      try {
+        await ws.followUp(selectedTask.id, feedback, { attachmentIds: [] });
+      } catch (err) {
+        setSubmitError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setReviewBusy(false);
+      }
+    },
+    [selectedTask, ws]
   );
 
   const handleApplyWorktree = useCallback(async () => {
@@ -479,7 +497,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
             disabled={ws.connState !== "open"}
             proposals={fileProposals}
             resolving={approvalBusy}
-            onResolveProposal={(id, approved, content) => void handleResolve(id, approved, content)}
+            onResolveProposal={(id, approved, content, feedback) => void handleResolve(id, approved, content, feedback)}
             defaultRoot={workspace}
             models={ws.models}
             taskModels={ws.taskModels}
@@ -507,6 +525,8 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
           onDiscard={() => void handleDiscardWorktree()}
           worktreeBusy={worktreeBusy}
           worktreeMessage={worktreeMessage}
+          onSendReview={(feedback) => void handleSendReview(feedback)}
+          reviewBusy={reviewBusy}
         />
       )}
 

@@ -128,3 +128,97 @@ export function diffStat(patch: string): { added: number; removed: number } {
   }
   return { added, removed };
 }
+
+/** 审阅视图的一行：带所属文件与可批注的行号 */
+export interface DiffRow {
+  kind: "meta" | "hunk" | "add" | "del" | "ctx";
+  text: string;
+  /** 稳定的行标识，批注按它挂载 */
+  key: string;
+  file?: string;
+  /** 新增 / 上下文行取新侧行号，删除行取旧侧行号 */
+  line?: number;
+  side?: "old" | "new";
+}
+
+/** 把 unified diff 拆成可交互的行（支持多文件补丁，行号按 hunk 头重新起算） */
+export function parseDiffRows(patch: string): DiffRow[] {
+  const rows: DiffRow[] = [];
+  let file = "";
+  let oldLine = 0;
+  let newLine = 0;
+  let index = 0;
+  for (const text of patch.split("\n")) {
+    const key = `r${index++}`;
+    if (text.startsWith("diff --git")) {
+      file = "";
+      rows.push({ kind: "meta", text, key });
+      continue;
+    }
+    if (text.startsWith("+++")) {
+      const head = /^\+\+\+\s+(?:b\/)?(.+)$/.exec(text);
+      if (head && head[1] !== "/dev/null") file = head[1];
+      rows.push({ kind: "meta", text, key, file });
+      continue;
+    }
+    if (text.startsWith("---")) {
+      rows.push({ kind: "meta", text, key, file });
+      continue;
+    }
+    const hunk = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(text);
+    if (hunk) {
+      oldLine = Number(hunk[1]);
+      newLine = Number(hunk[2]);
+      rows.push({ kind: "hunk", text, key, file });
+      continue;
+    }
+    if (text.startsWith("\\")) {
+      rows.push({ kind: "meta", text, key, file });
+      continue;
+    }
+    if (text.startsWith("+")) {
+      rows.push({ kind: "add", text, key, file, line: newLine, side: "new" });
+      newLine++;
+      continue;
+    }
+    if (text.startsWith("-")) {
+      rows.push({ kind: "del", text, key, file, line: oldLine, side: "old" });
+      oldLine++;
+      continue;
+    }
+    if (text.startsWith(" ")) {
+      rows.push({ kind: "ctx", text, key, file, line: newLine, side: "new" });
+      oldLine++;
+      newLine++;
+      continue;
+    }
+    rows.push({ kind: "meta", text, key, file });
+  }
+  return rows;
+}
+
+/** 用户在某一行上留下的批注 */
+export interface ReviewNote {
+  key: string;
+  file: string;
+  line: number;
+  side: "old" | "new";
+  /** 被批注的那一行原文（含 diff 前缀），便于模型定位 */
+  code: string;
+  text: string;
+}
+
+/** 把批注汇总成回灌给 Agent 的指令：按 文件:行号 定位，逐条给出意见 */
+export function buildReviewFeedback(notes: ReviewNote[]): string {
+  const lines = [
+    "以下是用户对本次改动的行级审阅意见，请逐条处理（只改涉及的位置，不要顺手改其他代码）：",
+    ""
+  ];
+  notes.forEach((note, i) => {
+    lines.push(`${i + 1}. ${note.file}:${note.line}${note.side === "old" ? "（被删除的行）" : ""}`);
+    if (note.code.trim()) lines.push(`   ${note.code}`);
+    lines.push(`   意见：${note.text}`);
+  });
+  lines.push("", "改完后重新提交，等待审批。");
+  return lines.join("\n");
+}

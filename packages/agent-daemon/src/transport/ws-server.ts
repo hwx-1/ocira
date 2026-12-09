@@ -503,15 +503,19 @@ export class DaemonControlHub {
     });
   }
 
-  /** content：逐块接受时由客户端回传的最终文件内容（仅 fs.writeFile 审批使用） */
-  public resolveApproval(approvalId: string, approved: boolean, resolvedBy = "client", content?: string) {
+  /** content：逐块接受时由客户端回传的最终文件内容（仅 fs.writeFile 审批使用）；feedback：拒绝时附带的审阅意见 */
+  public resolveApproval(approvalId: string, approved: boolean, resolvedBy = "client", content?: string, feedback?: string) {
     const pending = this.pendingApprovals.get(approvalId);
     if (!pending) return false;
 
     this.pendingApprovals.delete(approvalId);
     if (pending.timer) clearTimeout(pending.timer);
     daemonDb.resolveApproval(approvalId, approved, resolvedBy);
-    pending.resolve(approved && typeof content === "string" ? { approved: true, content } : { approved });
+    pending.resolve({
+      approved,
+      ...(approved && typeof content === "string" ? { content } : {}),
+      ...(feedback ? { feedback } : {})
+    });
 
     this.broadcast({
       type: "approval.resolved",
@@ -980,7 +984,8 @@ export class DaemonControlHub {
               String(params.approvalId),
               Boolean(params.approved),
               "client",
-              typeof params.content === "string" ? params.content : undefined
+              typeof params.content === "string" ? params.content : undefined,
+              typeof params.feedback === "string" ? params.feedback : undefined
             );
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { resolved: ok } }));
           } else if (method === "approval.list") {

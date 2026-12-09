@@ -195,7 +195,13 @@ export class PtySandboxRunner {
             payload: { command }
           });
           if (!decision.approved) {
-            return { exitCode: -1, status: "rejected", output: "用户拒绝执行此终端命令" };
+            return {
+              exitCode: -1,
+              status: "rejected",
+              output: decision.feedback
+                ? `用户拒绝执行此终端命令，并给出以下审阅意见：\n${decision.feedback}`
+                : "用户拒绝执行此终端命令"
+            };
           }
         }
         if (background) {

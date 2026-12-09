@@ -2391,3 +2391,81 @@ button {
   font-size: 11px;
   color: var(--text-tertiary);
 }
+
+/* 行级 diff 审阅 */
+.diff-annotator {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+.annotator-lines {
+  max-height: none;
+}
+.diff-line.annotatable {
+  display: flex;
+  gap: 10px;
+  cursor: pointer;
+}
+.diff-line.annotatable:hover {
+  background: var(--bg-hover);
+}
+.diff-line.annotatable.active {
+  box-shadow: 0 0 0 1px var(--amber-border) inset;
+}
+.diff-ln {
+  flex: 0 0 40px;
+  text-align: right;
+  color: var(--text-tertiary);
+  user-select: none;
+}
+.diff-code {
+  white-space: pre;
+}
+.diff-note-editor {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  background: var(--bg-subtle);
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+}
+.diff-note-editor input {
+  flex: 1;
+  min-width: 0;
+  padding: 5px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-s);
+  background: var(--bg-main);
+  color: var(--text-primary);
+  font-size: 12px;
+  outline: none;
+}
+.diff-note-editor input:focus {
+  border-color: var(--amber-border);
+}
+.diff-note {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  background: var(--amber-bg);
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+.diff-note span {
+  flex: 1;
+  min-width: 0;
+  word-break: break-word;
+}
+.diff-annotator-foot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-top: 1px solid var(--border);
+}
+.diff-annotator-foot .review-hint-inline {
+  flex: 1;
+  min-width: 0;
+}

@@ -118,7 +118,12 @@ export function createWorkspaceTools(workspaceRoot: string, taskId: string, requ
           payload: { filePath, unifiedDiff }
         });
         if (!decision.approved) {
-          return { status: "rejected", message: "用户拒绝了此次文件写入操作" };
+          return {
+            status: "rejected",
+            message: decision.feedback
+              ? `用户拒绝了此次文件写入，并给出以下审阅意见：\n${decision.feedback}\n请逐条处理后重新提交写入。`
+              : "用户拒绝了此次文件写入操作"
+          };
         }
         if (abortSignal?.aborted) return { status: "cancelled", message: "任务已取消，写入未执行" };
 

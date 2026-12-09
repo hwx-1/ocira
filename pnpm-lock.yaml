@@ -141,6 +141,22 @@ importers:
         specifier: ^5.1.2
         version: 5.1.2(@opentelemetry/api@1.9.0)(@types/node@22.20.7)(vite@6.4.6(@types/node@22.20.7)(jiti@1.21.7)(tsx@4.23.15))
 
+  apps/terminal-agent:
+    dependencies:
+      '@myagent/protocol-sdk':
+        specifier: workspace:*
+        version: link:../../packages/protocol-sdk
+    devDependencies:
+      '@types/node':
+        specifier: ^22.10.5
+        version: 22.20.7
+      tsx:
+        specifier: ^4.19.2
+        version: 4.23.15
+      typescript:
+        specifier: ^5.7.3
+        version: 5.9.3
+
   apps/web:
     dependencies:
       '@ai-sdk/anthropic':
