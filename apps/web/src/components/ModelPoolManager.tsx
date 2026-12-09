@@ -41,14 +41,15 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Input } from "@/components/ui/input";
 import { VENDOR_GROUPS, vendorKeyOf, vendorMetaOf, type VendorKey } from "@/lib/model-vendor";
 
-const ALL_CAPABILITIES: ModelCapability[] = ["reasoning", "coding", "fast", "vision", "tool_use"];
+const ALL_CAPABILITIES: ModelCapability[] = ["reasoning", "coding", "fast", "vision", "tool_use", "structured_output"];
 
 const CAP_LABEL: Record<ModelCapability, string> = {
   reasoning: "推理",
   coding: "编码",
   fast: "快速",
   vision: "视觉",
-  tool_use: "工具"
+  tool_use: "工具",
+  structured_output: "结构化输出"
 };
 
 const PRICE_LABEL: Record<string, string> = { free: "免费", low: "低价", standard: "标准", premium: "旗舰" };

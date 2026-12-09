@@ -63,12 +63,12 @@ curl -sX POST $RELAY/v1/billing/redeem -H "Authorization: Bearer <accessToken>" 
 
 ## 四、云网关供给配置
 
-复制 `apps/cloud-relay/official-models.example.json` 为服务器上的 `official-models.json`（默认放 `CLOUD_RELAY_HOME`，或 `OFFICIAL_MODELS_CONFIG` 指定路径），填入平台厂商 Key 与费率后重启。所有上游走 OpenAI 兼容协议（DeepSeek / Kimi / 智谱 / OpenAI / Anthropic 兼容端点均可）。
+复制 `apps/cloud-relay/official-models.example.json` 为服务器上的 `official-models.json`。默认位置是 `CLOUD_RELAY_HOME`，也可用 `OFFICIAL_MODELS_CONFIG` 指定路径。配置完成后重启 Cloud Relay。
 
-用户桌面 Daemon 接入（模型池「新增通道」选 official-cloud 预设）：
-- `baseUrl` = `https://relay.你的域名/v1/ai`
-- `apiKey` = 该设备的 `CLOUD_DEVICE_TOKEN`（与中继接入同一枚，Web 账号页创建设备时签发）
-- 熔断降级 / 加权轮询等模型池能力全部复用，Daemon 零改动。
+- 填写两款模型各自的真实 `upstreamModel`、OpenAI 兼容 `baseUrl`、每千输入和输出 token 的算力点费率。用 `apiKeyEnv` 指向服务端环境变量，也可沿用现有配置文件里的 `apiKey`。
+- 公开 `id` 决定用户选中的型号。同一 ID 下的 `channels` 可接入多个等价通道。相同上游账号的并发和冷却状态共享，首个有效 SSE 事件前可切换备用通道。旧版单通道配置仍可读取。
+- 官方模型上桌面 Agent 菜单前，按实际测试结果填写 `tool_use`、`structured_output` 和 `vision` 能力。自动选择使用有可用通道且匹配任务能力的非旗舰模型。
+- 已配对的 Daemon 用现有 `CLOUD_RELAY_URL` 和 `CLOUD_DEVICE_TOKEN` 同步官方目录。自带模型在桌面「设置 → 模型」测试并添加，推理通过引擎直连供应商。
 
 ## 五、部署增量（在既有账号/中继部署之上）
 

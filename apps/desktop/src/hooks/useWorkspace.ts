@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { ExpertConfig, LogicalModel, ModelPoolSnapshot, WorktreeDiffResult } from "@myagent/protocol-sdk";
+import type { AddPersonalModelInput, ExpertConfig, LogicalModel, ModelPoolSnapshot, TaskModelChoice, TaskModelOption, WorktreeDiffResult } from "@myagent/protocol-sdk";
 import { daemonRpc, type ConnectionState } from "../lib/daemon-rpc";
 import {
   applyTaskEvent,
@@ -27,6 +27,7 @@ export function useWorkspace(enabled: boolean) {
   const [details, setDetails] = useState<Record<string, TaskDetail>>({});
   const [experts, setExperts] = useState<ExpertConfig[]>([]);
   const [models, setModels] = useState<LogicalModel[]>([]);
+  const [taskModels, setTaskModels] = useState<TaskModelOption[] | null>(null);
   const [approvals, setApprovals] = useState<ApprovalItem[]>([]);
   const [projects, setProjects] = useState<ProjectInfo[]>([]);
   const [plugins, setPlugins] = useState<PluginInfo[]>([]);
@@ -54,10 +55,22 @@ export function useWorkspace(enabled: boolean) {
     setExperts(list);
   }, []);
 
-  const refreshModels = useCallback(async () => {
-    const snap = await daemonRpc.request<ModelPoolSnapshot>("models.snapshot");
+  const applyModelSnapshot = useCallback((snap: ModelPoolSnapshot) => {
     setModels(snap.logicalModels);
+    setTaskModels(snap.taskModels ?? null);
   }, []);
+
+  const refreshModels = useCallback(async () => {
+    applyModelSnapshot(await daemonRpc.request<ModelPoolSnapshot>("models.snapshot"));
+  }, [applyModelSnapshot]);
+
+  const addPersonalModel = useCallback(async (input: AddPersonalModelInput) => {
+    applyModelSnapshot(await daemonRpc.request<ModelPoolSnapshot>("models.addPersonal", input));
+  }, [applyModelSnapshot]);
+
+  const toggleModel = useCallback(async (endpointId: string, enabled: boolean) => {
+    applyModelSnapshot(await daemonRpc.request<ModelPoolSnapshot>("models.toggleEndpoint", { endpointId, enabled }));
+  }, [applyModelSnapshot]);
 
   const refreshApprovals = useCallback(async () => {
     const list = await daemonRpc.request<ApprovalItem[]>("approval.list");
@@ -192,6 +205,11 @@ export function useWorkspace(enabled: boolean) {
           prev.map((t) => (t.id === taskId ? { ...t, status, updatedAt: Date.now() } : t))
         );
       }
+      if (type === "task.model_selected") {
+        setTasks((prev) => prev.map((t) => t.id === taskId
+          ? { ...t, modelName: String(ev.modelName), modelSource: ev.modelSource as TaskSummary["modelSource"] }
+          : t));
+      }
       if (type === "worktree.applied" || type === "worktree.discarded") {
         const worktreeState = type === "worktree.applied" ? "applied" : "discarded";
         setTasks((prev) => prev.map((t) => (t.id === taskId ? { ...t, worktreeState } : t)));
@@ -215,9 +233,13 @@ export function useWorkspace(enabled: boolean) {
     });
 
     if (daemonRpc.getState() === "open") void loadBasics();
+    const modelsTimer = window.setInterval(() => {
+      if (daemonRpc.getState() === "open") void refreshModels().catch(() => undefined);
+    }, 30_000);
     return () => {
       unsubState();
       unsubEvent();
+      window.clearInterval(modelsTimer);
     };
   }, [enabled, loadBasics, refreshTasks, refreshModels, refreshProjects, refreshPlugins, refreshExperts, refreshMemories]);
 
@@ -227,16 +249,18 @@ export function useWorkspace(enabled: boolean) {
       workspace: string;
       expertId?: string;
       preferredModelId?: string;
+      modelChoice?: TaskModelChoice;
       isolation?: "local" | "worktree";
       attachmentIds?: string[];
     }) => {
-      const res = await daemonRpc.request<{ taskId: string; status: string; isolation?: string; branch?: string }>(
+      const res = await daemonRpc.request<Pick<TaskSummary, "modelChoice" | "modelName" | "modelSource"> & { taskId: string; status: string; isolation?: string; branch?: string }>(
         "task.start",
         {
           prompt: params.prompt,
           workspace: params.workspace,
           expertId: params.expertId || undefined,
           preferredModelId: params.preferredModelId || undefined,
+          modelChoice: params.modelChoice,
           isolation: params.isolation ?? "local",
           attachmentIds: params.attachmentIds && params.attachmentIds.length > 0 ? params.attachmentIds : undefined
         }
@@ -253,7 +277,10 @@ export function useWorkspace(enabled: boolean) {
         branchName: res.branch ?? null,
         worktreeState: res.branch ? "active" : null,
         round: 1,
-        attachmentIds: params.attachmentIds ?? []
+        attachmentIds: params.attachmentIds ?? [],
+        modelChoice: res.modelChoice,
+        modelName: res.modelName,
+        modelSource: res.modelSource
       };
       setTasks((prev) => [summary, ...prev.filter((t) => t.id !== res.taskId)]);
       setDetails((prev) => ({ ...prev, [res.taskId]: emptyDetail(true) }));
@@ -264,18 +291,20 @@ export function useWorkspace(enabled: boolean) {
 
   /** 同任务续跑：携带历史上下文在同一工作目录 / 工作树上继续执行 */
   const followUp = useCallback(
-    async (taskId: string, prompt: string, expertId?: string, preferredModelId?: string, attachmentIds?: string[]) => {
-      const res = await daemonRpc.request<{ taskId: string; round: number; status: string }>("task.followUp", {
+    async (taskId: string, prompt: string, options: { expertId?: string; preferredModelId?: string; modelChoice?: TaskModelChoice; attachmentIds: string[] }) => {
+      const res = await daemonRpc.request<Pick<TaskSummary, "modelChoice" | "modelName" | "modelSource"> & { taskId: string; round: number; status: string }>("task.followUp", {
         taskId,
         prompt,
-        expertId: expertId || undefined,
-        preferredModelId: preferredModelId || undefined,
-        attachmentIds: attachmentIds && attachmentIds.length > 0 ? attachmentIds : undefined
+        expertId: options.expertId || undefined,
+        preferredModelId: options.preferredModelId || undefined,
+        modelChoice: options.modelChoice,
+        attachmentIds: options.attachmentIds
       });
       setTasks((prev) =>
         prev.map((t) =>
           t.id === taskId
-            ? { ...t, status: res.status === "queued" ? "queued" : "running", round: res.round, updatedAt: Date.now() }
+            ? { ...t, status: res.status === "queued" ? "queued" : "running", round: res.round, updatedAt: Date.now(),
+                modelChoice: res.modelChoice, modelName: res.modelName, modelSource: res.modelSource }
             : t
         )
       );
@@ -385,6 +414,9 @@ export function useWorkspace(enabled: boolean) {
     details,
     experts,
     models,
+    taskModels,
+    addPersonalModel,
+    toggleModel,
     approvals,
     projects,
     plugins,

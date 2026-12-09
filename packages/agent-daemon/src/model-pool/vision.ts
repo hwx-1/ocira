@@ -1,6 +1,7 @@
 import type { CoreMessage } from "ai";
 import { modelPool } from "./gateway.js";
 import { attachmentDataURL } from "../system/attachments.js";
+import type { TaskModelSelection } from "../orchestrator/dag-engine.js";
 
 /**
  * 图片识别：把附件图片交给模型池中具备 vision 能力的通道分析，
@@ -10,7 +11,8 @@ import { attachmentDataURL } from "../system/attachments.js";
 export async function analyzeImages(
   attachments: { filePath: string; mimeType: string; name: string }[],
   userPrompt: string,
-  abortSignal?: AbortSignal
+  abortSignal?: AbortSignal,
+  modelSelection?: TaskModelSelection
 ): Promise<string> {
   const parts: CoreMessage["content"] = [
     {
@@ -32,6 +34,9 @@ export async function analyzeImages(
     traceId: `vision_${Date.now()}`,
     expertId: "vision-analyzer",
     tier: "vision",
+    endpointId: modelSelection?.endpointId,
+    actualModelName: modelSelection?.actualModelName,
+    source: modelSelection?.source,
     system: "你是严谨的视觉分析助手，负责把图片内容转写为工程任务可用的结构化上下文。",
     messages: [{ role: "user", content: parts }],
     abortSignal

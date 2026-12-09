@@ -2,7 +2,7 @@
  * 桌面端工作台视图模型：任务列表 / 任务时间线 / 审批。
  * 仅做展示态聚合，不含业务逻辑（核壳分离基线），全部事实来自 Daemon 事件。
  */
-import type { DagExecutionPlan, DagNodeStatus, ExpertConfig, LogicalModel } from "@myagent/protocol-sdk";
+import type { DagExecutionPlan, DagNodeStatus, ExpertConfig, LogicalModel, TaskModelChoice, TaskModelOption } from "@myagent/protocol-sdk";
 
 export interface TaskSummary {
   id: string;
@@ -18,6 +18,9 @@ export interface TaskSummary {
   worktreeState?: "active" | "applied" | "discarded" | null;
   round?: number;
   attachmentIds?: string[];
+  modelChoice?: TaskModelChoice;
+  modelName?: string;
+  modelSource?: TaskModelOption["source"];
 }
 
 export interface ApprovalItem {

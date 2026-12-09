@@ -26,18 +26,17 @@
 
 **边界**：Key 明文存于这台机器（env / 配置文件 / SQLite），仅适用于自用或可信小团队。给不可信用户分发 = 公开你的账单。
 
-## 三、第二步：official-cloud 云网关（商业模式，协议已预留）
+## 三、第二步：official-cloud 云网关（商业模式）
 
-契约层已预留 `official-cloud` 协议类型与预设，后续接云网关零重写：
+已配对的 Daemon 用现有设备凭证同步 Cloud Relay 官方目录，并在桌面端显示可用模型。
 
 ```text
 用户客户端 ──(用户 token)──> 本地 Daemon ──(OpenAI 兼容 + Bearer 用户token)──> 云网关 ──(平台厂商 Key)──> 厂商 API
 ```
 
-- 平台厂商 Key 只存云服务器；本地 `official-models.json` 的 `official-cloud` 通道里只放**平台签发的用户 token**。
-- 云网关按 `usage_logs` 口径做实时余额扣减 / 订阅计费（对接蓝图 Phase 3 `apps/cloud-relay`）。
-- 传输协议就是 OpenAI 兼容（`/chat/completions` + `/models`），Daemon 侧复用现有 openai-compatible 适配与熔断降级，无需新 SDK。
-- 用户 token 泄露只影响该用户额度，不暴露平台 Key。
+- 平台厂商 Key 配在 Cloud Relay。设备同步和推理使用 `CLOUD_DEVICE_TOKEN`。旧的手工 `official-cloud` 通道可继续用于此前的模型入口。
+- 云网关按模型费率结算算力点，同型号可配置多个等价通道。
+- 桌面 Agent 按轮次保存用户选择和实际通道。新任务默认 Auto，续跑默认沿用该任务上轮的选择。
 
 ## 四、行为约定
 

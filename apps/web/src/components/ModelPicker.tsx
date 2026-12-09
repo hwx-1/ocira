@@ -20,7 +20,8 @@ const CAP_LABEL: Record<ModelCapability, string> = {
   coding: "编码",
   fast: "快速",
   vision: "视觉",
-  tool_use: "工具"
+  tool_use: "工具",
+  structured_output: "结构化输出"
 };
 
 const PRICE_LABEL: Record<string, { text: string; cls: string }> = {

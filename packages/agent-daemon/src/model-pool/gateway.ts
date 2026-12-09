@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { createOpenAI } from "@ai-sdk/openai";
 import { createAnthropic } from "@ai-sdk/anthropic";
@@ -13,12 +13,14 @@ import {
   type LanguageModelV1,
   type CoreTool
 } from "ai";
-import type { z } from "zod";
+import { z } from "zod";
 import {
+  AddPersonalModelInputSchema,
   CreateEndpointInputSchema,
   CreateLogicalModelInputSchema,
   EndpointExtraConfigSchema,
   ImportLocalAgentInputSchema,
+  OfficialModelDirectorySchema,
   OfficialModelsConfigSchema,
   type EndpointExtraConfig,
   type EndpointStatusView,
@@ -26,8 +28,12 @@ import {
   type LogicalModel,
   type ModelCapability,
   type ModelPoolSnapshot,
-  type ProviderType
+  type OfficialModelEntry,
+  type ProviderType,
+  type TaskModelChoice,
+  type TaskModelOption
 } from "@myagent/protocol-sdk";
+import { daemonConfig } from "../config.js";
 import { daemonDb } from "../db/sqlite.js";
 import { collectLocalCliText, runLocalCliStream, type LocalCliMessage } from "./local-cli-runner.js";
 
@@ -78,9 +84,193 @@ export class ModelPoolGateway {
   private logicalModels = new Map<string, LogicalModel>();
   private endpoints: ProviderEndpoint[] = [];
   private rrCounter = 0;
+  private cloudModels = new Map<string, OfficialModelEntry>();
+  private cloudRefresh?: Promise<void>;
+  private cloudRefreshAfter = 0;
 
   constructor() {
     this.bootstrapDefaultPool();
+  }
+
+  public async syncOfficialModels() {
+    if (this.cloudRefresh) return this.cloudRefresh;
+    const { cloudRelayUrl, cloudDeviceToken } = daemonConfig;
+    if (!cloudRelayUrl || !cloudDeviceToken || Date.now() < this.cloudRefreshAfter) return;
+    this.cloudRefresh = (async () => {
+      try {
+        const baseUrl = cloudRelayUrl.replace(/\/+$/, "") + "/v1/ai";
+        const response = await fetch(baseUrl + "/models", {
+          headers: { Authorization: `Bearer ${cloudDeviceToken}` },
+          signal: AbortSignal.timeout(5000)
+        });
+        // 撤销的设备凭证立即清掉已同步通道。
+        const data = response.status === 401 || response.status === 403
+          ? []
+          : OfficialModelDirectorySchema.parse(await response.json()).data;
+        if (!response.ok && response.status !== 401 && response.status !== 403) return;
+        const next = new Map<string, OfficialModelEntry>();
+        for (const model of data) {
+          const id = "cloud-" + createHash("sha256").update(model.id).digest("hex").slice(0, 24);
+          const endpointId = "ep-" + id;
+          next.set(id, model);
+          this.registerLogicalModel({
+            id, displayName: model.display_name, capabilities: model.capabilities,
+            contextWindow: model.context_window, fallbackIds: [],
+            official: true, builtIn: true, priceTier: model.price_tier
+          });
+          const existing = this.endpoints.find((ep) => ep.endpointId === endpointId);
+          this.registerEndpoint({
+            endpointId, logicalModelId: id, providerType: "official-cloud",
+            baseUrl, actualModelName: model.id, apiKey: cloudDeviceToken,
+            enabled: model.available, weight: 10, official: true,
+            consecutiveFailures: existing?.consecutiveFailures ?? 0,
+            circuitOpenUntil: existing?.circuitOpenUntil ?? 0
+          });
+        }
+        for (const id of this.cloudModels.keys()) {
+          if (!next.has(id)) {
+            this.logicalModels.delete(id);
+            this.endpoints = this.endpoints.filter((ep) => ep.endpointId !== "ep-" + id);
+          }
+        }
+        this.cloudModels = next;
+        this.cloudRefreshAfter = Date.now() + 30_000;
+      } catch {
+        // 网络故障时保留上次目录，让当前任务收到实际网关错误。
+        this.cloudRefreshAfter = Date.now() + 5000;
+      }
+    })();
+    try {
+      await this.cloudRefresh;
+    } finally {
+      this.cloudRefresh = undefined;
+    }
+  }
+
+  private taskModelSource(ep: ProviderEndpoint): TaskModelOption["source"] | undefined {
+    if (ep.providerType === "local-cli") return undefined;
+    if (ep.providerType !== "official-cloud") return "byok";
+    if (this.cloudModels.has(ep.logicalModelId) && ep.endpointId === "ep-" + ep.logicalModelId) return "official";
+  }
+
+  private getTaskModels(): TaskModelOption[] {
+    const result: TaskModelOption[] = [];
+    for (const ep of this.endpoints) {
+      const model = this.logicalModels.get(ep.logicalModelId);
+      const cloud = this.cloudModels.get(ep.logicalModelId);
+      const source = this.taskModelSource(ep);
+      if (!model || !source) continue;
+      if (ep.endpointId === "ep-local-ollama" && !process.env.OLLAMA_BASE_URL) continue;
+      const supportsAgent = model.capabilities.includes("tool_use")
+        && (source === "byok" || model.capabilities.includes("structured_output"));
+      const unavailableReason = !ep.enabled ? "通道暂不可用"
+        : ep.circuitOpenUntil > Date.now() ? "通道故障恢复中"
+        : !supportsAgent ? "需要工具调用和结构化规划能力" : undefined;
+      result.push({
+        id: ep.endpointId, displayName: model.displayName, actualModelName: ep.actualModelName,
+        source, capabilities: model.capabilities,
+        priceTier: source === "official" ? cloud?.price_tier : undefined,
+        pricing: source === "official" ? cloud?.pricing : undefined,
+        enabled: ep.enabled, available: !unavailableReason, unavailableReason
+      });
+    }
+    return result;
+  }
+
+  public async selectTaskModel(choice: TaskModelChoice, hasImages: boolean) {
+    await this.syncOfficialModels();
+    const options = this.getTaskModels();
+    const selected = choice.mode === "manual"
+      ? options.find((m) => m.id === choice.modelId)
+      : options.filter((m) => m.source === "official" && m.available && m.priceTier !== "premium"
+        && (!hasImages || m.capabilities.includes("vision")))
+        .sort((a, b) => (a.pricing!.input_per_1k + a.pricing!.output_per_1k)
+          - (b.pricing!.input_per_1k + b.pricing!.output_per_1k))[0];
+    if (!selected) {
+      throw new Error(choice.mode === "auto"
+        ? `Auto 当前没有可用的${hasImages ? "视觉" : ""}官方模型，请手动选择一个模型`
+        : "所选模型已下架或被删除，请重新选择");
+    }
+    if (!selected.available) throw new Error(selected.unavailableReason ?? "所选模型不可用");
+    if (hasImages && !selected.capabilities.includes("vision")) throw new Error("所选模型无法读取图片，请改选支持视觉的模型");
+    return {
+      endpointId: selected.id,
+      strict: true,
+      actualModelName: selected.actualModelName,
+      displayName: selected.displayName,
+      source: selected.source
+    };
+  }
+
+  public async addPersonalModel(rawInput: unknown): Promise<ModelPoolSnapshot> {
+    const input = AddPersonalModelInputSchema.parse(rawInput);
+    const url = new URL(input.baseUrl);
+    if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
+      throw new Error("请输入 HTTP(S) 基础地址，凭证请填写在 API Key 字段");
+    }
+    const logicalId = `personal-${randomUUID()}`;
+    const ep: ProviderEndpoint = {
+      endpointId: `ep-${logicalId}`, logicalModelId: logicalId,
+      providerType: input.providerType, baseUrl: input.baseUrl.replace(/\/+$/, ""),
+      actualModelName: input.actualModelName, apiKey: input.apiKey, enabled: true, weight: 10,
+      consecutiveFailures: 0, circuitOpenUntil: 0
+    };
+    const model = this.createLanguageModel(ep);
+    const abortSignal = AbortSignal.timeout(35_000);
+    try {
+      await generateObject({
+        model, schema: z.object({ ready: z.literal(true) }), temperature: 0.1,
+        prompt: "Return a JSON object with ready set to true.", maxRetries: 0, abortSignal
+      });
+    } catch {
+      throw new Error("结构化规划测试失败，请检查接口地址、API Key 和模型 ID，或换一个支持结构化输出的模型");
+    }
+    try {
+      const result = streamText({
+        model, prompt: "Call verify_connection with ready set to true.",
+        tools: { verify_connection: { parameters: z.object({ ready: z.literal(true) }) } },
+        toolChoice: { type: "tool", toolName: "verify_connection" }, maxRetries: 0, abortSignal
+      });
+      let called = false;
+      for await (const part of result.fullStream) {
+        if (part.type === "error") throw part.error;
+        if (part.type === "tool-call" && part.toolName === "verify_connection") called = true;
+      }
+      if (!called) throw new Error("缺少验证工具调用");
+    } catch {
+      throw new Error("流式工具调用测试失败，请选择支持 Agent 工具调用的模型");
+    }
+    if (input.vision) {
+      try {
+        await generateText({
+          model, maxRetries: 0, abortSignal,
+          messages: [{ role: "user", content: [
+            { type: "text", text: "What color is this image? Reply with one word." },
+            { type: "image", image: new Uint8Array(Buffer.from(
+              "iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAAAAACPAi4CAAAAKUlEQVR4nO3MQREAAAwCIPuX1hD77SAA6VEEAoFAIBAIBAKBQCAQfA8Gpwvw4pr3blgAAAAASUVORK5CYII=", "base64"
+            )), mimeType: "image/png" }
+          ] }]
+        });
+      } catch {
+        throw new Error("图片输入测试失败，请检查模型的视觉能力");
+      }
+    }
+    const capabilities: ModelCapability[] = ["coding", "reasoning", "tool_use", "structured_output"];
+    if (input.vision) capabilities.push("vision");
+    const logical: LogicalModel = {
+      id: logicalId, displayName: input.displayName, capabilities, fallbackIds: [], contextWindow: 128_000
+    };
+    daemonDb.saveModelWithEndpoint({
+      id: logicalId, display_name: input.displayName, capabilities: JSON.stringify(capabilities),
+      context_window: logical.contextWindow, fallback_ids: "[]"
+    }, {
+      endpoint_id: ep.endpointId, logical_model_id: logicalId, provider_type: ep.providerType,
+      base_url: ep.baseUrl ?? null, actual_model_name: ep.actualModelName, api_key: ep.apiKey,
+      weight: ep.weight, enabled: 1, extra_config: null
+    });
+    this.registerLogicalModel(logical);
+    this.registerEndpoint(ep);
+    return this.getSnapshot();
   }
 
   private bootstrapDefaultPool() {
@@ -360,6 +550,9 @@ export class ModelPoolGateway {
       throw new Error(`逻辑模型 "${parsed.logicalModelId}" 不存在，请先在模型目录中新建`);
     }
     const endpointId = parsed.endpointId?.trim() || `ep-${randomUUID().slice(0, 8)}`;
+    if (this.cloudModels.has(parsed.logicalModelId) || this.endpoints.some((ep) => ep.endpointId === endpointId && this.cloudModels.has(ep.logicalModelId))) {
+      throw new Error("官方云模型由云网关管理，请为自带 Key 选择独立的模型");
+    }
 
     const ep: ProviderEndpoint = {
       endpointId,
@@ -423,6 +616,7 @@ export class ModelPoolGateway {
   public toggleEndpoint(endpointId: string, enabled: boolean) {
     const target = this.endpoints.find((e) => e.endpointId === endpointId);
     if (target) {
+      if (this.cloudModels.has(target.logicalModelId)) throw new Error("官方云模型由云网关管理");
       target.enabled = enabled;
       if (enabled) {
         target.circuitOpenUntil = 0;
@@ -546,7 +740,9 @@ export class ModelPoolGateway {
         baseUrl: ep.baseUrl,
         actualModelName: ep.actualModelName,
         maskedKey:
-          ep.providerType === "local-cli"
+          this.cloudModels.has(ep.logicalModelId)
+            ? "平台设备凭证"
+            : ep.providerType === "local-cli"
             ? "本机 CLI · 复用登录态"
             : ep.providerType === "bedrock"
               ? maskApiKey(ep.extraConfig?.bedrockAccessKeyId || "")
@@ -565,6 +761,7 @@ export class ModelPoolGateway {
     return {
       logicalModels: Array.from(this.logicalModels.values()),
       endpoints: endpointViews,
+      taskModels: this.getTaskModels(),
       usageSummary: {
         totalCalls: stats.totalCalls,
         totalInputTokens: stats.totalInputTokens,
@@ -574,12 +771,20 @@ export class ModelPoolGateway {
   }
 
   private resolveCandidateEndpoints(options: {
+    endpointId?: string;
+    actualModelName?: string;
+    source?: TaskModelOption["source"];
     tier?: ModelCapability;
     preferredModelId?: string;
     /** 锁定模式：只用用户所选逻辑模型，故障不降级 */
     strict?: boolean;
   }): ProviderEndpoint[] {
     const now = Date.now();
+    if (options.endpointId) {
+      return this.endpoints.filter((ep) => ep.endpointId === options.endpointId && ep.enabled && ep.circuitOpenUntil <= now
+        && (!options.actualModelName || ep.actualModelName === options.actualModelName)
+        && (!options.source || this.taskModelSource(ep) === options.source));
+    }
     const candidateLogicalIds: string[] = [];
 
     if (options.strict && options.preferredModelId) {
@@ -591,7 +796,7 @@ export class ModelPoolGateway {
 
       if (options.tier) {
         for (const m of this.logicalModels.values()) {
-          if (m.capabilities.includes(options.tier) && !candidateLogicalIds.includes(m.id)) {
+          if (!this.cloudModels.has(m.id) && m.capabilities.includes(options.tier) && !candidateLogicalIds.includes(m.id)) {
             candidateLogicalIds.push(m.id);
           }
         }
@@ -696,7 +901,9 @@ export class ModelPoolGateway {
     ep.circuitOpenUntil = 0;
   }
 
-  private markFailure(ep: ProviderEndpoint) {
+  private markFailure(ep: ProviderEndpoint, error?: unknown) {
+    // 账户余额不足与通道可用性独立，充值后可立即恢复。
+    if (error && typeof error === "object" && "statusCode" in error && error.statusCode === 402) return;
     ep.consecutiveFailures += 1;
     if (ep.consecutiveFailures >= 3) {
       ep.circuitOpenUntil = Date.now() + 60_000;
@@ -705,6 +912,9 @@ export class ModelPoolGateway {
   }
 
   public async generateStructuredWithFallback<T>(params: {
+    endpointId?: string;
+    actualModelName?: string;
+    source?: TaskModelOption["source"];
     traceId: string;
     expertId: string;
     tier?: ModelCapability;
@@ -716,13 +926,18 @@ export class ModelPoolGateway {
     abortSignal?: AbortSignal;
   }): Promise<{ object: T; usedEndpoint: string }> {
     const candidates = this.resolveCandidateEndpoints({
+      endpointId: params.endpointId,
+      actualModelName: params.actualModelName,
+      source: params.source,
       tier: params.tier ?? "reasoning",
       preferredModelId: params.preferredModelId,
       strict: params.strict
     });
     if (candidates.length === 0) {
       throw new Error(
-        params.strict && params.preferredModelId
+        params.endpointId
+          ? "本轮选定的模型不可用，请检查模型列表"
+          : params.strict && params.preferredModelId
           ? `[ModelPool] 已锁定模型 "${params.preferredModelId}"，但其无可用健康通道（未配置 Key / 已禁用 / 熔断中）`
           : "[ModelPool] 无可用健康推理模型通道，请在模型池面板添加或启用 API Key"
       );
@@ -783,7 +998,7 @@ export class ModelPoolGateway {
         // 用户取消：立即上抛，不再降级尝试其他通道，也不计入通道故障
         if (params.abortSignal?.aborted) throw err;
         lastError = err;
-        this.markFailure(ep);
+        this.markFailure(ep, err);
       }
     }
     throw lastError;
@@ -866,6 +1081,9 @@ export class ModelPoolGateway {
   }
 
   public streamWithFallback(params: {
+    endpointId?: string;
+    actualModelName?: string;
+    source?: TaskModelOption["source"];
     traceId: string;
     expertId: string;
     tier?: ModelCapability;
@@ -883,6 +1101,9 @@ export class ModelPoolGateway {
   }) {
     const hasTools = Boolean(params.tools && Object.keys(params.tools).length > 0);
     const candidates = this.resolveCandidateEndpoints({
+      endpointId: params.endpointId,
+      actualModelName: params.actualModelName,
+      source: params.source,
       tier: params.tier,
       preferredModelId: params.preferredModelId,
       strict: params.strict
@@ -890,7 +1111,9 @@ export class ModelPoolGateway {
 
     if (candidates.length === 0) {
       throw new Error(
-        hasTools && params.strict && params.preferredModelId?.startsWith("local-")
+        params.endpointId
+          ? "本轮选定的模型不可用，请检查模型列表"
+          : hasTools && params.strict && params.preferredModelId?.startsWith("local-")
           ? `[ModelPool] 本机 CLI 通道 "${params.preferredModelId}" 不支持平台工具调用（沙箱执行），请选择平台模型池模型执行该任务`
           : params.strict && params.preferredModelId
             ? `[ModelPool] 已锁定模型 "${params.preferredModelId}"，但其无可用健康通道（未配置 Key / 已禁用 / 熔断中）`
@@ -969,8 +1192,8 @@ export class ModelPoolGateway {
           isSuccess: true
         });
       },
-      onError: () => {
-        this.markFailure(ep);
+      onError: ({ error }) => {
+        if (!params.abortSignal?.aborted) this.markFailure(ep, error);
       }
     });
   }
