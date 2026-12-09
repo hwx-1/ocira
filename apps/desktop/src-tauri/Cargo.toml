@@ -1,6 +1,6 @@
 [package]
 name = "myagent-desktop"
-version = "0.2.6"
+version = "0.2.7"
 description = "Ocira Desktop Shell with System Tray (local agent daemon sidecar)"
 authors = ["Ocira"]
 edition = "2021"
