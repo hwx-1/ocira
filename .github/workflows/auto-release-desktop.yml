@@ -1,0 +1,63 @@
+name: Auto Release Desktop (patch bump + tag)
+
+# 桌面端自动化发版：main 上 desktop / protocol-sdk 有变更 → 自动 patch bump
+# 四处版本号 → 提交回 main → 打 v* tag → 触发 release-desktop.yml 构建发布。
+# 用户桌面 App 启动检查 / 手动检查更新即可升到新版。
+#
+# 防循环：bump 提交消息带 "chore(release):"，下方 if 直接跳过；
+# 手动发版（release.mjs / 手工 bump + tag）的提交同样带此前缀，不会重复发版。
+# 注意：必须用 PAT 推送 tag —— GITHUB_TOKEN 推送不会触发其他工作流。
+on:
+  push:
+    branches: [main]
+    paths:
+      - "apps/desktop/**"
+      - "packages/protocol-sdk/**"
+  workflow_dispatch:
+
+concurrency:
+  group: auto-release-desktop
+  cancel-in-progress: false
+
+jobs:
+  bump-and-tag:
+    if: "!contains(github.event.head_commit.message, 'chore(release):')"
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.RELEASE_PAT }}
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Bump patch version (package.json / tauri.conf.json / Cargo.toml / Cargo.lock)
+        id: bump
+        run: |
+          VERSION=$(node scripts/bump-desktop-version.mjs)
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Bumped to v$VERSION"
+
+      - name: Commit bump & push tag
+        env:
+          VERSION: ${{ steps.bump.outputs.version }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add apps/desktop/package.json apps/desktop/src-tauri/tauri.conf.json apps/desktop/src-tauri/Cargo.toml apps/desktop/src-tauri/Cargo.lock
+          if git diff --cached --quiet; then
+            echo "No version changes, skip."
+            exit 0
+          fi
+          git commit -m "chore(release): v${VERSION} [auto]"
+          git push origin HEAD:main
+          git tag "v${VERSION}"
+          git push origin "v${VERSION}"
+          echo "Tagged v${VERSION} — release-desktop.yml will build & publish."
