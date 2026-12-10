@@ -12,10 +12,13 @@
     "cli": "pnpm --filter @myagent/cli start",
     "desktop:dev": "pnpm --filter @myagent/desktop tauri:dev",
     "desktop:build": "pnpm --filter @myagent/desktop tauri:build",
-    "ios:build": "cd apps/mobile-ios && xcodebuild -project MyAgent.xcodeproj -scheme MyAgent -configuration Debug -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' -derivedDataPath build/DerivedData build && bash ../../scripts/ios-resign.sh",
-    "ios:resign": "bash scripts/ios-resign.sh",
-    "ios:install": "xcrun simctl install booted apps/mobile-ios/build/DerivedData/Build/Products/Debug-iphonesimulator/MyAgent.app && xcrun simctl launch booted com.myagent.ios",
-    "ios:uitest": "cd apps/mobile-ios && xcodebuild build-for-testing -project MyAgent.xcodeproj -scheme MyAgent -configuration Debug -sdk iphonesimulator -destination 'platform=iOS Simulator,name=iPhone 17 Pro' -derivedDataPath build/DerivedData && bash ../../scripts/ios-resign.sh && rm -rf /tmp/myagent-uitest.xcresult && xcodebuild test-without-building -project MyAgent.xcodeproj -scheme MyAgent -destination 'platform=iOS Simulator,name=iPhone 17 Pro' -derivedDataPath build/DerivedData -resultBundlePath /tmp/myagent-uitest.xcresult",
+    "mobile:start": "cd apps/mobile && npx expo start",
+    "mobile:ios": "cd apps/mobile && npx expo run:ios",
+    "mobile:ios:device": "cd apps/mobile && npx expo run:ios --device",
+    "mobile:ios:release": "cd apps/mobile && npx expo run:ios --device --configuration Release",
+    "mobile:ios:open": "cd apps/mobile && npm run ios:open",
+    "mobile:ios:sync": "cd apps/mobile && npm run ios:sync",
+    "mobile:typecheck": "cd apps/mobile && npx tsc --noEmit",
     "test": "turbo run test"
   },
   "devDependencies": {

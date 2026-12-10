@@ -44,7 +44,7 @@
 | **`apps/cli`** | 终端原生交互界面（对齐 Claude Code） | Ink 5 (React for CLI) + `ws` | ✅ **90% 完成** | • 自动绑定当前终端目录 (`process.cwd()`)<br>• 实时渲染 DAG 节点矩阵与流式输出<br>• 支持快捷键 `Y`（放行）/ `N`（拒绝）闪电审批 |
 | **`apps/desktop`** | 跨平台原生桌面外壳 + 内置 AI 编辑器（对齐 Cursor）与安装包构建 | Tauri 2 + Rust + Vite + Monaco + GitHub Actions | ✅ **90% 完成** | • Rust 侧以 stdio 子进程托管本机引擎（零端口）与系统托盘常驻保活（关闭窗口不杀后台引擎）<br>• **编辑器模式**：文件树 + 多标签 Monaco（本地打包、深浅色跟随外壳）+ ⌘P 快速打开（子序列匹配，索引 30s 缓存）+ ⌘S 保存 + 状态栏；引擎 `fs.writeFile` 审批以左右对比内联审阅，支持**逐块接受**（只写入选中的 hunk，其余保留磁盘原样）、拒绝回传专家重规划，磁盘被并发改动时退回补丁视图；补丁合并逻辑 `unified-diff` 有 9 条 vitest 单测<br>• 本机访问密码解锁 + 云账号登录，云会话经 `cloud.session` 推给引擎；配置 macOS (`.dmg`) 与 Windows NSIS 安装向导 (`-setup.exe`) 构建脚本与 GitHub Actions 流水线（Bun 编译单文件 Sidecar） |
 | **`apps/cloud-relay`** | 商业化云端账号体系 + 计费 + AI 云网关 | Node.js + `jose` + Supabase Postgres（开发期内嵌 PGlite） | ✅ **90% 完成** | • 账号层：邮箱验证码免密登录、GitHub / Google OAuth、双 Token 会话（JWT accessToken + 旋转式 refreshToken，重放检测全端下线）<br>• 数据层：`migrations/*.sql` 唯一 schema 真源，生产 Supabase / 开发 PGlite 双驱动<br>• AI 云网关：`/v1/ai/models` + `/v1/ai/chat/completions`（SSE 透传、usage 计量、余额预检与原子扣减）<br>• 端到端冒烟测试 `scripts/smoke-account.mjs` / `smoke-billing.mjs` 全绿 |
-| **`apps/mobile-ios`** | iOS 原生对话端（一个账号通三端） | SwiftUI + URLSession + Keychain | ✅ **v0.2 落地** | • 账号：邮箱注册/登录、双 Token Keychain 持久化与静默续期<br>• 对话：云网关模型目录与费率、模型选择记忆、多轮上下文、SSE 流式回复、Markdown 渲染、中途停止、清空会话<br>• 韧性：流式请求带请求标识（旧请求收尾不覆盖新状态）、停止/清空/登出立即放弃当前流、前台回归刷新模型目录<br>• 契约：Swift 模型与 protocol-sdk / 云网关逐字段对齐<br>• 验证：`pnpm ios:uitest` 三项 UI 自动化（对话主流程 / Keychain 杀进程重启持久化 / 深色模式） |
+| **`apps/mobile`** | 移动端（iOS）云端对话 + 远程操作桌面端 | React Native (Expo) + expo-router + lucide 矢量图标 | ✅ **v0.1 落地** | • 账号：邮箱验证码免密登录、双 Token 存 Keychain 与静默续期<br>• 对话：云网关模型目录与费率、模型选择记忆、多轮上下文、SSE 流式回复、Markdown 渲染、中途停止、清空会话<br>• 远程操作：扫码 / 粘贴链接配对桌面宿主，中继 WebSocket + AES-256-GCM 端到端加密；任务列表与进度、审批处理、追加指令、停止任务、变更 diff 与后台命令输出<br>• 韧性：流式请求带请求标识（旧请求收尾不覆盖新状态）、停止/清空立即放弃当前流、远控断线指数退避重连、换号或登出作废本机配对<br>• 契约：TS 类型与 protocol-sdk / 云网关逐字段对齐（`src/lib/types.ts`） |
 
 ---
 
@@ -53,5 +53,5 @@
 1. **云端账号与 AI 云网关（`apps/cloud-relay`）**：✅ 已落地（账号体系 + 双 Token 会话 + `/v1/ai` 云网关 + 算力点计费）。剩余：生产部署（Supabase 连接串 + OAuth 应用凭证 + Resend 发信 + HTTPS 域名）。
 2. **三端同账号（Web / 桌面端 / 手机端）**：✅ 已落地。Web 与手机端直连云网关纯对话；桌面端本机引擎 + 云账号会话，读写本机文件与任务执行只在桌面端。云端不承载任何设备注册、跨端中继或离线推送。
 3. **代码签名与公证（Code Signing & Notarization）**：商业发版前接入 Apple Developer 证书与 Windows 代码签名证书。
-4. **原生移动端 App**：✅ iOS 端已先行落地（`apps/mobile-ios`，SwiftUI 原生，复用 cloud-relay 账号与云网关契约）；Android / 纯血鸿蒙后续按 Flutter-OH 一套代码补齐。
+4. **移动端 App**：✅ iOS 端已先行落地（`apps/mobile`，React Native + Expo，复用 cloud-relay 账号、云网关与远控中继契约）；Android / 纯血鸿蒙后续按同一套 RN 代码补齐。
 5. **云端计费中心**：✅ 已落地（套餐周期发放、余额预检、按 usage 原子扣减、兑换码与人工调账）。剩余：接入在线支付（需商户资质）。

@@ -18,7 +18,23 @@ export const REMOTE_ERRORS = {
   PAIRING_CLAIMED: -34004,
   PAIRING_REVOKED: -34005,
   INVALID_TOKEN: -34006,
-  TOO_MANY_ATTEMPTS: -34007
+  TOO_MANY_ATTEMPTS: -34007,
+  /** 端到端握手失败（格式 / 转录 / pin 不符等） */
+  E2EE_HANDSHAKE_FAILED: -34008,
+  /** 宿主或客户端不支持对方声明的协议版本 */
+  E2EE_VERSION_UNSUPPORTED: -34009,
+  /** 客户端协议版本低于宿主要求的最低版本 */
+  CLIENT_TOO_OLD: -34010,
+  /** 宿主协议版本低于客户端要求的最低版本 */
+  SERVER_TOO_OLD: -34011,
+  /** 帧 counter 不连续（重放 / 乱序 / 会话错位） */
+  E2EE_REPLAY: -34012,
+  /** 客户端持有的快照已被淘汰，需要全量重拉 */
+  SNAPSHOT_EXPIRED: -34013,
+  /** streamToken 无效或不属于本配对 */
+  STREAM_TOKEN_INVALID: -34014,
+  /** 请求的能力位宿主不支持 */
+  CAPABILITY_UNSUPPORTED: -34015
 } as const;
 
 export type RemoteErrorCode = (typeof REMOTE_ERRORS)[keyof typeof REMOTE_ERRORS];
@@ -47,7 +63,9 @@ export const RemotePairingSchema = z.object({
   pairedAt: z.number().nullable(),
   /** 配对码失效时间（已兑换的配对不再受它影响） */
   expiresAt: z.number(),
-  revoked: z.boolean()
+  revoked: z.boolean(),
+  /** 配对时宿主声明的协议版本（缺省 = v1 静态密钥） */
+  protocolVersion: z.number().int().min(1).max(64).optional()
 });
 export type RemotePairing = z.infer<typeof RemotePairingSchema>;
 
@@ -64,7 +82,15 @@ export interface RemoteRegisterHostResult {
 }
 
 export const RemoteCreatePairingInputSchema = z.object({
-  hostToken: z.string().min(16).max(256)
+  hostToken: z.string().min(16).max(256),
+  /** v2 配对：宿主长期 X25519 公钥（标准 base64，32 字节），客户端据此 pin */
+  hostPublicKeyB64: z.string().max(4096).optional(),
+  /** 宿主协议版本（v2 = 2；不传 = v1） */
+  protocolVersion: z.number().int().min(1).max(64).optional(),
+  /** 宿主能力位 */
+  capabilities: z.array(z.string().max(64)).max(32).optional(),
+  /** 宿主要求的最低客户端协议版本 */
+  minClientProtocolVersion: z.number().int().min(1).max(64).optional()
 });
 export type RemoteCreatePairingInput = z.infer<typeof RemoteCreatePairingInputSchema>;
 
@@ -72,6 +98,10 @@ export interface RemoteCreatePairingResult {
   pairingId: string;
   code: string;
   expiresAt: number;
+  hostPublicKeyB64?: string;
+  protocolVersion?: number;
+  capabilities?: string[];
+  minClientProtocolVersion?: number;
 }
 
 export const RemoteClaimPairingInputSchema = z.object({
@@ -87,6 +117,11 @@ export interface RemoteClaimPairingResult {
   platform: z.infer<typeof RemoteHostSchema>["platform"];
   /** 客户端接入中继的长期凭证，只在兑换时返回一次 */
   clientToken: string;
+  /** 宿主长期公钥（客户端必须校验与配对链接 #pk= 一致） */
+  hostPublicKeyB64?: string;
+  protocolVersion?: number;
+  capabilities?: string[];
+  minClientProtocolVersion?: number;
 }
 
 // ---------- 引擎 ↔ 桌面端契约（settings 之外的远程操作 RPC） ----------
@@ -101,6 +136,8 @@ export interface RemotePairingView {
   revoked: boolean;
   /** 该配对的远端客户端当前是否在线 */
   online: boolean;
+  /** 配对使用的协议版本（1 = 静态密钥，2 = 握手式端到端加密） */
+  protocol: 1 | 2;
 }
 
 export interface RemoteStatus {
@@ -115,6 +152,18 @@ export interface RemoteStatus {
   connected: boolean;
   lastError: string | null;
   pairings: RemotePairingView[];
+  /** 宿主协议版本 */
+  protocolVersion: number;
+  /** 宿主要求的最低客户端协议版本 */
+  minClientProtocolVersion: number;
+  /** 宿主能力位 */
+  capabilities: string[];
+  e2ee: {
+    /** 宿主长期公钥指纹（用于桌面端展示与核对） */
+    hostPublicKeyFingerprint: string | null;
+    /** 是否已锁定 v2（锁定后拒绝 v1 帧） */
+    latchV2: boolean;
+  };
 }
 
 export interface RemotePairResult {
@@ -122,8 +171,12 @@ export interface RemotePairResult {
   code: string;
   expiresAt: number;
   /**
-   * 扫码 / 点击即配对的链接。端到端密钥在 # 片段里，浏览器不会把它发给中继，
-   * 因此中继全程拿不到明文密钥。
+   * 扫码 / 点击即配对的链接。端到端密钥材料在 # 片段里，浏览器不会把它发给中继，
+   * 因此中继全程拿不到：v1 = 静态对称密钥（#k=），v2 = 宿主长期公钥（#pk=）。
    */
   url: string;
+  /** 配对链接使用的协议版本 */
+  offerVersion: 1 | 2;
+  /** v2 配对时回传的宿主长期公钥（标准 base64） */
+  hostPublicKeyB64?: string;
 }

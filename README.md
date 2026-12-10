@@ -112,7 +112,7 @@
 |  ├─ [Web]      Next.js 15 + React 19 + Tailwind + shadcn/ui  官网 + /app 纯对话工作台  |
 |  ├─ [CLI]      Ink 5 (React for CLI)  终端 TUI、Y/N 快捷审批、队列与认领命令           |
 |  ├─ [Desktop]  Tauri 2 (Rust) + Vite + Monaco  对话 / 任务 / 文件 / 编辑器 / 设置     |
-|  └─ [iOS]      SwiftUI 原生对话端（Android / 鸿蒙后续）                                |
+|  └─ [Mobile]   React Native (Expo)  云端对话 + 远程操作桌面端（Android / 鸿蒙后续）     |
 +==========================================|===========================================+
                                            | JSON-RPC 2.0（Request/Response + Event Stream）
                                            v
@@ -189,7 +189,7 @@ Web 浏览器 ──HTTPS Bearer accessToken──▶ ┌───────�
 | `apps/desktop` | 桌面外壳 + 内置 AI 编辑器 | Tauri 2 + Rust + Vite + Monaco | 完成 |
 | `apps/cli` | 终端原生交互界面 | Ink 5 + ws | 完成 |
 | `apps/cloud-relay` | 账号 + 计费 + AI 云网关 | Node.js + jose + Postgres（开发期内嵌 PGlite） | 完成（待生产部署） |
-| `apps/mobile-ios` | iOS 原生对话端 | SwiftUI + URLSession + Keychain | v0.2 落地 |
+| `apps/mobile` | 移动端（iOS）云端对话 + 远程操作 | React Native (Expo) + expo-router + lucide 矢量图标 | v0.1 落地 |
 
 ---
 
@@ -389,12 +389,12 @@ my-agent-platform/
 │   ├── desktop/        Tauri 2 外壳 + Monaco 编辑器（src-tauri 为 Rust 侧）
 │   ├── cli/            Ink 5 终端界面
 │   ├── cloud-relay/    账号 + 计费 + AI 云网关（migrations/ 为唯一 schema 真源）
-│   └── mobile-ios/     SwiftUI 原生对话端
+│   └── mobile/         React Native 移动端（云端对话 + 远程操作）
 ├── packages/
 │   ├── protocol-sdk/   跨端契约唯一真源（rpc / model-pool / expert / dag / cloud / billing / auth）
 │   └── agent-daemon/   无头执行引擎（model-pool / orchestrator / sandbox / system / transport / db）
 ├── docs/               设计手册与 41 张全端截图
-├── scripts/            冒烟测试、版本 bump、发布、iOS 重签
+├── scripts/            冒烟测试、版本 bump、发布
 ├── release/            历史发布产物留档（不入库）
 └── .github/workflows/  自动发版 / 构建发布 / 自动部署
 ```
@@ -426,7 +426,8 @@ pnpm relay:smoke             # 账号 / 会话安全端到端冒烟
 pnpm --filter @myagent/cloud-relay smoke:billing   # 计费 34 项断言
 pnpm --filter @myagent/cloud-relay check:prod      # 上线预检（实测数据库连通与表结构）
 pnpm desktop:build           # 打包桌面端（含 sidecar 编译）
-pnpm ios:uitest              # iOS 模拟器 UI 自动化
+pnpm mobile:start            # 移动端 Expo 开发服务器（apps/mobile 需先 npm install）
+pnpm mobile:ios              # 构建并运行 iOS 模拟器
 pnpm --filter @myagent/daemon service install      # 引擎注册为 macOS LaunchAgent
 ```
 
@@ -522,5 +523,4 @@ pnpm --filter @myagent/daemon service install      # 引擎注册为 macOS Launc
 | [BILLING_AND_GATEWAY.md](docs/BILLING_AND_GATEWAY.md) | 计费模型、接口清单、兑换码运营、云网关供给配置 |
 | [OFFICIAL_MODEL_POOL.md](docs/OFFICIAL_MODEL_POOL.md) | 官方模型目录与供给机制（目录层 / 供给层 / 兜底层） |
 | [SANDBOX_AND_BACKGROUND.md](docs/SANDBOX_AND_BACKGROUND.md) | 沙箱体系、后台运行、断线续传、并发治理、共享队列 |
-| [apps/mobile-ios/README.md](apps/mobile-ios/README.md) | iOS 端功能、代码结构、UI 自动化与契约对齐 |
 | `docs/screenshots/` | 41 张全端界面截图 |

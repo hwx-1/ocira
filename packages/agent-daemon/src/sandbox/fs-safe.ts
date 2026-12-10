@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { execSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { createTwoFilesPatch } from "diff";
 import { tool } from "ai";
 import { z } from "zod";
@@ -12,15 +12,58 @@ type ApprovalRequester = (params: {
   riskLevel: "medium" | "high";
   actionType: "fs.writeFile";
   summary: string;
-  payload: { filePath: string; unifiedDiff: string };
+  payload: { filePath: string; unifiedDiff: string; rootPath?: string; rootName?: string };
 }) => Promise<ApprovalDecision>;
 
-function resolveSafePath(workspaceRoot: string, targetPath: string): string {
-  const root = fs.realpathSync(path.resolve(workspaceRoot));
-  const resolved = path.resolve(root, targetPath);
+/**
+ * 多根工作区：primary = 主目录（终端 cwd / 工作树基准），extra = 附加根
+ * （各自独立 Git 仓库，直接访问原目录、无工作树隔离）。
+ */
+export interface WorkspaceRoots {
+  primary: string;
+  extra: string[];
+}
 
-  // 防软链接逃逸：字符串前缀判断挡不住指向工作区外的 symlink。
-  // 找到最深的已存在祖先目录，realpath 解析其真实位置后拼回剩余路径再校验。
+interface RootEntry {
+  /** realpath 后的绝对路径 */
+  path: string;
+  name: string;
+  role: "primary" | "extra";
+}
+
+export interface ResolvedPath {
+  root: RootEntry;
+  fullPath: string;
+}
+
+function toRoots(input: WorkspaceRoots | string): WorkspaceRoots {
+  return typeof input === "string" ? { primary: input, extra: [] } : input;
+}
+
+/** 归一化根目录列表：realpath、去重，主根永远排第一 */
+function listRoots(roots: WorkspaceRoots): RootEntry[] {
+  const seen = new Set<string>();
+  const entries: RootEntry[] = [];
+  const push = (raw: string, role: RootEntry["role"]) => {
+    const trimmed = String(raw || "").trim();
+    if (!trimmed) return;
+    const real = fs.realpathSync(path.resolve(trimmed));
+    if (seen.has(real)) return;
+    seen.add(real);
+    entries.push({ path: real, name: path.basename(real) || real, role });
+  };
+  push(roots.primary, "primary");
+  for (const extra of roots.extra) push(extra, "extra");
+  if (entries.length === 0) throw new Error("[Security] 工作区根目录为空");
+  return entries;
+}
+
+/**
+ * 解析目标路径的真实位置：防软链接逃逸（字符串前缀判断挡不住指向工作区外的 symlink）。
+ * 找到最深的已存在祖先目录，realpath 解析其真实位置后拼回剩余路径。
+ */
+function resolveRealPath(base: string, targetPath: string): string {
+  const resolved = path.resolve(base, targetPath);
   let existing = resolved;
   const tail: string[] = [];
   while (!fs.existsSync(existing)) {
@@ -29,56 +72,105 @@ function resolveSafePath(workspaceRoot: string, targetPath: string): string {
     if (parent === existing) break;
     existing = parent;
   }
-  const real = path.join(fs.realpathSync(existing), ...tail);
-
-  if (real !== root && !real.startsWith(root + path.sep)) {
-    throw new Error(`[Security] 拒绝访问工作区之外的路径: ${targetPath}`);
-  }
-  return real;
+  return path.join(fs.realpathSync(existing), ...tail);
 }
 
-export function createWorkspaceTools(workspaceRoot: string, taskId: string, requestApproval: ApprovalRequester, abortSignal?: AbortSignal) {
+function isInside(root: string, real: string): boolean {
+  return real === root || real.startsWith(root + path.sep);
+}
+
+/**
+ * 多根路径解析（逐根校验，不做「任一命中即放行」的宽松合并）：
+ * - root 显式给出（根名或绝对路径）→ 只在该根内解析；
+ * - root 缺省且为绝对路径 → 取 realpath 前缀匹配最长的根；
+ * - root 缺省且为相对路径 → 主目录。
+ * 任一根之外的路径一律拒绝。
+ */
+export function resolveSafePathInRoots(
+  roots: WorkspaceRoots | string,
+  rootSelector: string | undefined,
+  targetPath: string
+): ResolvedPath {
+  const entries = listRoots(toRoots(roots));
+  const selector = rootSelector?.trim();
+
+  if (selector) {
+    const wanted = fs.existsSync(selector) ? fs.realpathSync(path.resolve(selector)) : path.resolve(selector);
+    const entry = entries.find((e) => e.path === wanted || e.name === selector);
+    if (!entry) throw new Error(`未知的根目录: ${selector}`);
+    const fullPath = resolveRealPath(entry.path, targetPath);
+    if (!isInside(entry.path, fullPath)) {
+      throw new Error(`[Security] 拒绝访问工作区之外的路径: ${targetPath}`);
+    }
+    return { root: entry, fullPath };
+  }
+
+  if (path.isAbsolute(targetPath)) {
+    const real = resolveRealPath(entries[0].path, targetPath);
+    const hits = entries.filter((e) => isInside(e.path, real)).sort((a, b) => b.path.length - a.path.length);
+    if (hits.length === 0) {
+      throw new Error(`[Security] 拒绝访问工作区之外的路径: ${targetPath}`);
+    }
+    return { root: hits[0], fullPath: real };
+  }
+
+  const primary = entries[0];
+  const fullPath = resolveRealPath(primary.path, targetPath);
+  if (!isInside(primary.path, fullPath)) {
+    throw new Error(`[Security] 拒绝访问工作区之外的路径: ${targetPath}`);
+  }
+  return { root: primary, fullPath };
+}
+
+export function createWorkspaceTools(
+  roots: WorkspaceRoots | string,
+  taskId: string,
+  requestApproval: ApprovalRequester,
+  abortSignal?: AbortSignal
+) {
+  const multiRoot = toRoots(roots).extra.length > 0;
+  const rootParam = z.string().optional().describe("根目录名或绝对路径；缺省 = 主目录");
+
   return {
     "fs.readFile": tool({
       description: "读取项目工作区内的指定文件内容",
       parameters: z.object({
-        filePath: z.string().describe("相对于项目根目录的文件路径")
+        filePath: z.string().describe("相对于根目录的文件路径（也可用落在任一根内的绝对路径）"),
+        root: rootParam
       }),
-      execute: async ({ filePath }) => {
-        const fullPath = resolveSafePath(workspaceRoot, filePath);
+      execute: async ({ filePath, root }) => {
+        const { root: entry, fullPath } = resolveSafePathInRoots(roots, root, filePath);
         if (!fs.existsSync(fullPath)) return { error: `文件不存在: ${filePath}` };
         const content = fs.readFileSync(fullPath, "utf8");
-        return { filePath, content: content.slice(0, 30000) };
+        return { filePath, root: entry.name, content: content.slice(0, 30000) };
       }
     }),
 
     "fs.searchCode": tool({
       description: "在项目工作区内搜索关键词或函数定义",
       parameters: z.object({
-        query: z.string().describe("要搜索的字符串或正则表达式")
+        query: z.string().describe("要搜索的字符串或正则表达式"),
+        root: rootParam
       }),
-      execute: async ({ query }) => {
+      execute: async ({ query, root }) => {
+        const { root: entry } = resolveSafePathInRoots(roots, root, ".");
         try {
-          // FIX: 原脚本此处 \\" 转义层级不足且 $ 未处理，已用 JSON.stringify 生成 shell 安全字符串
-          const safeQuery = JSON.stringify(query);
-          const out = execSync(`git grep -n -I ${safeQuery} | head -n 40`, {
-            cwd: workspaceRoot,
-            encoding: "utf8"
-          });
-          return { matches: out || "未找到匹配项" };
+          const out = execFileSync("git", ["grep", "-n", "-I", query], { cwd: entry.path, encoding: "utf8" });
+          return { root: entry.name, matches: out.split("\n").slice(0, 40).join("\n") || "未找到匹配项" };
         } catch {
-          return { matches: "未找到匹配项或当前目录非 Git 仓库" };
+          return { root: entry.name, matches: "未找到匹配项或当前目录非 Git 仓库" };
         }
       }
     }),
 
     "git.diff": tool({
       description: "查看当前工作区未提交的 Git Diff 代码变更",
-      parameters: z.object({}),
-      execute: async () => {
+      parameters: z.object({ root: rootParam }),
+      execute: async ({ root }) => {
+        const { root: entry } = resolveSafePathInRoots(roots, root, ".");
         try {
-          const diff = execSync("git diff", { cwd: workspaceRoot, encoding: "utf8" });
-          return { diff: diff.slice(0, 30000) || "工作区干净，暂无未提交变更" };
+          const diff = execFileSync("git", ["diff"], { cwd: entry.path, encoding: "utf8" });
+          return { root: entry.name, diff: diff.slice(0, 30000) || "工作区干净，暂无未提交变更" };
         } catch (err) {
           return { error: String(err) };
         }
@@ -87,11 +179,12 @@ export function createWorkspaceTools(workspaceRoot: string, taskId: string, requ
 
     "git.status": tool({
       description: "查看当前项目 Git 状态",
-      parameters: z.object({}),
-      execute: async () => {
+      parameters: z.object({ root: rootParam }),
+      execute: async ({ root }) => {
+        const { root: entry } = resolveSafePathInRoots(roots, root, ".");
         try {
-          const status = execSync("git status --short", { cwd: workspaceRoot, encoding: "utf8" });
-          return { status: status || "工作区干净" };
+          const status = execFileSync("git", ["status", "--short"], { cwd: entry.path, encoding: "utf8" });
+          return { root: entry.name, status: status || "工作区干净" };
         } catch (err) {
           return { error: String(err) };
         }
@@ -101,21 +194,22 @@ export function createWorkspaceTools(workspaceRoot: string, taskId: string, requ
     "fs.writeFile": tool({
       description: "创建或覆盖修改项目文件（会先生成 Diff 补丁并请求用户审批；并发写入同一文件时自动串行化并检测冲突）",
       parameters: z.object({
-        filePath: z.string().describe("相对于项目根目录的目标文件路径"),
+        filePath: z.string().describe("相对于根目录的目标文件路径"),
         newContent: z.string().describe("完整的最新文件内容"),
-        reason: z.string().describe("本次修改的简要说明")
+        reason: z.string().describe("本次修改的简要说明"),
+        root: rootParam
       }),
-      execute: async ({ filePath, newContent, reason }) => {
+      execute: async ({ filePath, newContent, reason, root }) => {
         if (abortSignal?.aborted) return { status: "cancelled", message: "任务已取消，写入未执行" };
-        const fullPath = resolveSafePath(workspaceRoot, filePath);
+        const { root: entry, fullPath } = resolveSafePathInRoots(roots, root, filePath);
         const oldContent = fs.existsSync(fullPath) ? fs.readFileSync(fullPath, "utf8") : "";
         const unifiedDiff = createTwoFilesPatch(filePath, filePath, oldContent, newContent);
         const decision = await requestApproval({
           taskId,
           riskLevel: "medium",
           actionType: "fs.writeFile",
-          summary: `修改文件 ${filePath}: ${reason}`,
-          payload: { filePath, unifiedDiff }
+          summary: multiRoot ? `[${entry.name}] 修改文件 ${filePath}: ${reason}` : `修改文件 ${filePath}: ${reason}`,
+          payload: { filePath, unifiedDiff, rootPath: entry.path, rootName: entry.name }
         });
         if (!decision.approved) {
           return {
@@ -143,9 +237,17 @@ export function createWorkspaceTools(workspaceRoot: string, taskId: string, requ
           }
           fs.mkdirSync(path.dirname(fullPath), { recursive: true });
           fs.writeFileSync(fullPath, finalContent, "utf8");
-          return { status: "applied", filePath };
+          return { status: "applied", filePath, root: entry.name };
         });
       }
+    }),
+
+    "fs.listRoots": tool({
+      description: "列出本次任务可访问的全部根目录（主目录 + 附加目录）",
+      parameters: z.object({}),
+      execute: async () => ({
+        roots: listRoots(toRoots(roots)).map((entry) => ({ name: entry.name, path: entry.path, role: entry.role }))
+      })
     })
   };
 }

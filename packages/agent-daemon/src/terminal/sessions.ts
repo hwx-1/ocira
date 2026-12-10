@@ -57,7 +57,10 @@ function clamp(value: unknown, fallback: number, min: number, max: number): numb
 }
 
 export class TerminalManager {
-  private readonly sessions = new Map<string, { info: TerminalInfo; proc: import("node-pty").IPty }>();
+  private readonly sessions = new Map<
+    string,
+    { info: TerminalInfo; proc: import("node-pty").IPty; buffer: string }
+  >();
 
   constructor(private readonly emit: (event: Record<string, unknown>) => void) {}
 
@@ -78,8 +81,13 @@ export class TerminalManager {
     const proc = pty.spawn(shell, [], { name: "xterm-256color", cols, rows, cwd, env: buildTerminalEnv() });
     const terminalId = `term_${randomUUID().slice(0, 8)}`;
     const info: TerminalInfo = { terminalId, cwd, shell, pid: proc.pid, cols, rows };
-    this.sessions.set(terminalId, { info, proc });
-    proc.onData((data) => this.emit({ type: "terminal.output", terminalId, data }));
+    const session = { info, proc, buffer: "" };
+    this.sessions.set(terminalId, session);
+    proc.onData((data) => {
+      // 滚屏缓冲：远控 attach 时回放最近输出（上限 64KB）
+      session.buffer = (session.buffer + data).slice(-64 * 1024);
+      this.emit({ type: "terminal.output", terminalId, data });
+    });
     proc.onExit(({ exitCode }) => {
       this.sessions.delete(terminalId);
       this.emit({ type: "terminal.exit", terminalId, exitCode });
@@ -115,6 +123,16 @@ export class TerminalManager {
 
   list(): TerminalInfo[] {
     return [...this.sessions.values()].map((session) => session.info);
+  }
+
+  /** 终端信息（attach 校验用） */
+  info(terminalId: string): TerminalInfo | null {
+    return this.sessions.get(terminalId)?.info ?? null;
+  }
+
+  /** 挂上镜像时回放最近输出 */
+  snapshot(terminalId: string): string | null {
+    return this.sessions.get(terminalId)?.buffer ?? null;
   }
 
   closeAll(): void {

@@ -12,5 +12,16 @@ export async function pickFolder(title = "选择要引入的文件夹"): Promise
   return typeof picked === "string" ? picked : null;
 }
 
+/**
+ * 打开系统文件夹选择器并允许多选（多根工作区）。
+ * 浏览器预览下没有原生能力：返回 null，调用方退回「粘贴本机绝对路径」输入框。
+ */
+export async function pickFolders(title = "选择要引入的文件夹（可多选）"): Promise<string[] | null> {
+  if (!isTauri) return null;
+  const picked = await open({ directory: true, multiple: true, title });
+  if (typeof picked === "string") return [picked];
+  return Array.isArray(picked) ? picked.filter((p): p is string => typeof p === "string") : null;
+}
+
 /** 是否可用原生选择器（用于决定 UI 文案与是否显示路径输入框） */
 export const canPickFolder = isTauri;

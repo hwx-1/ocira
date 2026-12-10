@@ -7,13 +7,18 @@ interface PickerProps {
   alignRight?: boolean;
   /** 追加给弹层的工具类（如模型菜单需要更宽的最小宽度） */
   menuClassName?: string;
+  /** chip = 带边框的上下文胶囊（输入框上方的上下文行）；缺省为工具条里的无边框胶囊 */
+  variant?: "chip";
   children: (close: () => void) => React.ReactNode;
   title?: string;
 }
 
 /** Composer 底部的胶囊选择器 + 上弹菜单（对齐 Codex 输入框工具条交互） */
-export function Picker({ icon, label, alignRight, menuClassName, children, title }: PickerProps) {
+export function Picker({ icon, label, alignRight, menuClassName, variant, children, title }: PickerProps) {
   const [open, setOpen] = useState(false);
+  const trigger = variant === "chip"
+    ? `border px-2.5 text-[12px] ${open ? "border-line-strong bg-hover text-fg" : "border-line bg-subtle text-fg-muted hover:bg-hover"}`
+    : open ? "bg-hover text-fg" : "text-fg-muted hover:bg-hover";
   return (
     <div className="relative" onKeyDown={(event) => {
       if (event.key === "Escape" && open) {
@@ -26,9 +31,7 @@ export function Picker({ icon, label, alignRight, menuClassName, children, title
         title={title}
         aria-expanded={open}
         onClick={() => setOpen((v) => !v)}
-        className={`flex h-7 min-w-0 max-w-[220px] items-center gap-1.5 rounded-full px-2 text-xs ${
-          open ? "bg-hover text-fg" : "text-fg-muted hover:bg-hover"
-        }`}
+        className={`flex h-7 min-w-0 max-w-[220px] items-center gap-1.5 rounded-full px-2 text-xs ${trigger}`}
       >
         {icon}
         <span className="truncate" title={label}>{label}</span>

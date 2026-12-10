@@ -526,5 +526,19 @@ export const en: Record<string, string> = {
   "computerUse.openSettings": "Open System Settings",
   "computerUse.visionNote": "A screenshot also produces a screen description (from the vision channel) plus the image itself; without a vision channel the model is told explicitly that it cannot see the screen.",
   "computerUse.unsupported": "Unsupported",
-  "computerUse.unsupportedDesc": "Computer use is macOS only for now."
+  "computerUse.unsupportedDesc": "Computer use is macOS only for now.",
+
+  // Composer · project folders (multi-root workspace)
+  "composer.workspaceRoots": "Project folders (multi-select)",
+  "composer.pickFolder": "Choose project folder",
+  "composer.pickFolderHint": "Opens the system file picker; multiple folders can be selected at once",
+  "composer.pickFolderTitle": "Choose a local project folder",
+  "composer.primaryRoot": "Primary",
+  "composer.makePrimary": "Make primary",
+  "composer.removeRoot": "Remove this folder",
+  "composer.recentProjects": "Recent projects",
+  "composer.workspaceHint.run": "The task will run in {name}",
+  "composer.workspaceHint.fallback": "No project selected: it will use the out-of-project folder {name}",
+  "composer.workspaceHint.home": "No project selected: it will use your home directory",
+  "composer.extraRootRisk": "Extra folders are accessed in place: they are not covered by worktree isolation and their changes will not show up in the changes panel"
 };

@@ -253,6 +253,8 @@ export function useWorkspace(enabled: boolean) {
     async (params: {
       prompt: string;
       workspace: string;
+      /** 附加根：与主目录共同访问的其它本机文件夹（各自独立 Git 仓库，直接访问原目录） */
+      extraRoots?: string[];
       expertId?: string;
       preferredModelId?: string;
       modelChoice?: TaskModelChoice;
@@ -264,6 +266,7 @@ export function useWorkspace(enabled: boolean) {
         {
           prompt: params.prompt,
           workspace: params.workspace,
+          extraRoots: params.extraRoots && params.extraRoots.length > 0 ? params.extraRoots : undefined,
           expertId: params.expertId || undefined,
           preferredModelId: params.preferredModelId || undefined,
           modelChoice: params.modelChoice,
@@ -276,6 +279,7 @@ export function useWorkspace(enabled: boolean) {
         id: res.taskId,
         prompt: params.prompt,
         workspacePath: params.workspace,
+        extraRoots: params.extraRoots && params.extraRoots.length > 0 ? params.extraRoots : undefined,
         status: res.status === "queued" ? "queued" : "running",
         createdAt: now,
         updatedAt: now,

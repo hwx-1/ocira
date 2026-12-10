@@ -6,5 +6,7 @@ export * from "./auth.js";
 export * from "./billing.js";
 export * from "./cloud.js";
 export * from "./remote.js";
+export * from "./remote-e2ee.js";
+export * from "./remote-sync.js";
 export * from "./git.js";
 export * from "./settings.js";

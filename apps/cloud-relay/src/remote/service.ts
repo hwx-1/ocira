@@ -1,8 +1,10 @@
 import {
   REMOTE_ERRORS,
+  REMOTE_E2EE_KEY_LENGTH,
   RemoteClaimPairingInputSchema,
   RemoteCreatePairingInputSchema,
   RemoteRegisterHostInputSchema,
+  decodeCanonicalBase64,
   type RemoteClaimPairingResult,
   type RemoteCreatePairingResult,
   type RemoteHost,
@@ -42,6 +44,20 @@ interface PairingRow {
   revoked: boolean;
   host_name: string;
   platform: string;
+  host_public_key: string | null;
+  protocol_version: number | null;
+  capabilities: string | null;
+  min_client_protocol_version: number | null;
+}
+
+function parseCapabilities(raw: string | null): string[] | undefined {
+  if (!raw) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === "string") : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function hostView(row: HostRow, online: boolean): RemoteHost {
@@ -65,12 +81,14 @@ function pairingView(row: PairingRow): RemotePairing {
     createdAt: Number(row.created_at),
     pairedAt: row.paired_at === null ? null : Number(row.paired_at),
     expiresAt: Number(row.expires_at),
-    revoked: Boolean(row.revoked)
+    revoked: Boolean(row.revoked),
+    ...(row.protocol_version === null ? {} : { protocolVersion: Number(row.protocol_version) })
   };
 }
 
 const PAIRING_SELECT = `
   SELECT p.id, p.user_id, p.host_id, p.client_name, p.attempts, p.created_at, p.expires_at, p.paired_at, p.revoked,
+         p.host_public_key, p.protocol_version, p.capabilities, p.min_client_protocol_version,
          h.device_name AS host_name, h.platform AS platform
   FROM remote_pairings p
   JOIN remote_hosts h ON h.id = p.host_id
@@ -149,16 +167,45 @@ export class RemoteService {
     const host = hosts[0];
     if (!host) throw new CloudApiError(REMOTE_ERRORS.INVALID_TOKEN, 401, "宿主凭证无效或不属于当前账号");
 
+    // v2 配对必须带规范编码的 32 字节长期公钥（客户端据此 pin，中继只透传不解释）
+    if (input.hostPublicKeyB64 !== undefined && !decodeCanonicalBase64(input.hostPublicKeyB64, REMOTE_E2EE_KEY_LENGTH)) {
+      throw new CloudApiError(-32602, 400, "hostPublicKeyB64 必须是规范编码的 32 字节公钥");
+    }
+    if ((input.protocolVersion ?? 1) >= 2 && input.hostPublicKeyB64 === undefined) {
+      throw new CloudApiError(-32602, 400, "v2 配对必须提供宿主长期公钥");
+    }
+
     const pairingId = randomId("pair");
     const code = randomPairingCode();
     const now = Date.now();
     const expiresAt = now + relayConfig.remotePairingTtlMs;
     await this.db.query(
-      `INSERT INTO remote_pairings (id, user_id, host_id, client_name, code_hash, created_at, expires_at)
-       VALUES ($1, $2, $3, '', $4, $5, $6)`,
-      [pairingId, userId, host.id, sha256(code), now, expiresAt]
+      `INSERT INTO remote_pairings
+         (id, user_id, host_id, client_name, code_hash, created_at, expires_at,
+          host_public_key, protocol_version, capabilities, min_client_protocol_version)
+       VALUES ($1, $2, $3, '', $4, $5, $6, $7, $8, $9, $10)`,
+      [
+        pairingId,
+        userId,
+        host.id,
+        sha256(code),
+        now,
+        expiresAt,
+        input.hostPublicKeyB64 ?? null,
+        input.protocolVersion ?? null,
+        input.capabilities ? JSON.stringify(input.capabilities) : null,
+        input.minClientProtocolVersion ?? null
+      ]
     );
-    return { pairingId, code, expiresAt };
+    return {
+      pairingId,
+      code,
+      expiresAt,
+      ...(input.hostPublicKeyB64 ? { hostPublicKeyB64: input.hostPublicKeyB64 } : {}),
+      ...(input.protocolVersion ? { protocolVersion: input.protocolVersion } : {}),
+      ...(input.capabilities ? { capabilities: input.capabilities } : {}),
+      ...(input.minClientProtocolVersion ? { minClientProtocolVersion: input.minClientProtocolVersion } : {})
+    };
   }
 
   /** 客户端用同一账号兑换配对码：成功即建立持久绑定，后续凭 clientToken 接入 */
@@ -197,7 +244,13 @@ export class RemoteService {
       hostId: pairing.host_id,
       hostName: pairing.host_name,
       platform: pairing.platform,
-      clientToken
+      clientToken,
+      ...(pairing.host_public_key ? { hostPublicKeyB64: pairing.host_public_key } : {}),
+      ...(pairing.protocol_version === null ? {} : { protocolVersion: Number(pairing.protocol_version) }),
+      ...(parseCapabilities(pairing.capabilities) ? { capabilities: parseCapabilities(pairing.capabilities) } : {}),
+      ...(pairing.min_client_protocol_version === null
+        ? {}
+        : { minClientProtocolVersion: Number(pairing.min_client_protocol_version) })
     };
   }
 

@@ -17,9 +17,12 @@ import {
   savePairing,
   RemoteEngineClient,
   type PendingApproval,
+  type RemoteConnectionState,
   type RemotePairing,
   type RemoteProject,
-  type RemoteTask
+  type RemoteSubscribeResult,
+  type RemoteTask,
+  type TaskListSyncResult
 } from "@/lib/remote-client";
 
 /**
@@ -70,19 +73,78 @@ export default function RemotePage() {
   const [workspace, setWorkspace] = useState("");
   const [prompt, setPrompt] = useState("");
   const [logs, setLogs] = useState<LogLine[]>([]);
+  const [protocol, setProtocol] = useState<1 | 2>(1);
+  const [connState, setConnState] = useState<RemoteConnectionState>("idle");
 
   const clientRef = useRef<RemoteEngineClient | null>(null);
+  const snapshotIdRef = useRef<string | undefined>(undefined);
+  const rowsRef = useRef<RemoteTask[]>([]);
+  const streamRef = useRef<{ token?: string; lastSeq: number; unacked: number }>({ lastSeq: 0, unacked: 0 });
+
+  const flushAck = useCallback(async () => {
+    const client = clientRef.current;
+    const stream = streamRef.current;
+    if (!client || !stream.token || stream.unacked === 0) return;
+    stream.unacked = 0;
+    try {
+      await client.request("remote.ack", { streamToken: stream.token, seq: stream.lastSeq });
+    } catch {
+      stream.token = undefined;
+    }
+  }, []);
+
+  const ensureSubscription = useCallback(async () => {
+    const client = clientRef.current;
+    if (!client || !client.connected) return;
+    if (!client.capabilities.includes("remote.events.ack.v1")) return;
+    const stream = streamRef.current;
+    try {
+      const result = await client.request<RemoteSubscribeResult>(
+        "remote.subscribe",
+        stream.token ? { resume: { streamToken: stream.token, lastSeq: stream.lastSeq } } : {}
+      );
+      stream.token = result.streamToken;
+    } catch {
+      stream.token = undefined;
+    }
+  }, []);
 
   const refresh = useCallback(async () => {
     const client = clientRef.current;
     if (!client) return;
     try {
-      const [taskList, approvalList, projectList] = await Promise.all([
-        client.request<RemoteTask[]>("task.list", { limit: 20 }),
+      const syncCapable = client.capabilities.includes("remote.tasks.snapshot.v1");
+      const taskResult = syncCapable
+        ? await client.request<TaskListSyncResult>("task.list", {
+            limit: 20,
+            acceptRowDelta: true,
+            ...(snapshotIdRef.current ? { afterSnapshotId: snapshotIdRef.current } : {})
+          })
+        : null;
+      const [approvalList, projectList] = await Promise.all([
         client.request<PendingApproval[]>("approval.list", {}),
         client.request<RemoteProject[]>("project.list", {})
       ]);
-      setTasks(taskList ?? []);
+      if (taskResult) {
+        snapshotIdRef.current = taskResult.snapshotId;
+        if (!taskResult.unchanged) {
+          if (taskResult.rows) {
+            rowsRef.current = taskResult.rows;
+          } else if (taskResult.delta) {
+            const byId = new Map(rowsRef.current.map((task) => [task.id, task]));
+            for (const row of taskResult.delta.upserts) byId.set(row.id, row);
+            for (const id of taskResult.delta.removes) byId.delete(id);
+            rowsRef.current = taskResult.order
+              ? taskResult.order.map((id) => byId.get(id)).filter((task): task is RemoteTask => task !== undefined)
+              : [...byId.values()].sort((a, b) => b.createdAt - a.createdAt);
+          }
+        }
+      } else {
+        const rows = await client.request<RemoteTask[]>("task.list", { limit: 20 });
+        rowsRef.current = rows ?? [];
+        snapshotIdRef.current = undefined;
+      }
+      setTasks(rowsRef.current);
       setApprovals(approvalList ?? []);
       setProjects(projectList ?? []);
       setWorkspace((prev) => prev || projectList?.[0]?.path || "");
@@ -100,32 +162,32 @@ export default function RemotePage() {
     return () => window.removeEventListener(CLOUD_SESSION_EVENT, onSession);
   }, []);
 
-  const pair = useCallback(async (code: string, key: string, relay: string) => {
-    setBusy(true);
-    setError(null);
-    try {
-      const token = await ensureAccessToken();
-      const pairing = await claimPairing(relay, token, code, key, navigator.userAgent.slice(0, 60));
-      savePairing(pairing);
-      setPairings(loadPairings());
-      setActive(pairing);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
-    }
-  }, []);
+  const pair = useCallback(
+    async (code: string, material: { key?: string; hostPublicKeyB64?: string }, relay: string) => {
+      setBusy(true);
+      setError(null);
+      try {
+        const token = await ensureAccessToken();
+        const pairing = await claimPairing(relay, token, code, material, navigator.userAgent.slice(0, 60));
+        savePairing(pairing);
+        setPairings(loadPairings());
+        setActive(pairing);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setBusy(false);
+      }
+    },
+    []
+  );
 
-  // 扫码进来：URL 上带 code + #k=，登录后自动兑换
+  // 扫码进来：URL 上带 code + #k=（v1）/ #pk=（v2），登录后自动兑换
   useEffect(() => {
     if (!signedIn) return;
-    const params = new URLSearchParams(window.location.search);
-    const code = params.get("code") ?? "";
-    const key = /k=([A-Za-z0-9_-]+)/.exec(window.location.hash)?.[1] ?? "";
-    if (!code || !key) return;
-    const relay = params.get("relay") || webConfig.cloudApiUrl;
+    const parsed = parsePairingLink(window.location.href);
+    if (!parsed) return;
     window.history.replaceState(null, "", window.location.pathname);
-    void pair(code, key, relay);
+    void pair(parsed.code, { key: parsed.key, hostPublicKeyB64: parsed.hostPublicKeyB64 }, parsed.relay || webConfig.cloudApiUrl);
   }, [signedIn, pair]);
 
   // 连接当前配对
@@ -133,30 +195,65 @@ export default function RemotePage() {
     if (!active) return;
     const client = new RemoteEngineClient();
     clientRef.current = client;
+    snapshotIdRef.current = undefined;
+    rowsRef.current = [];
+    streamRef.current = { lastSeq: 0, unacked: 0 };
+    const offState = client.onState((next, message) => {
+      setConnState(next);
+      setProtocol(client.protocol);
+      if (next === "failed" && message) setError(message);
+      if (next === "connected") {
+        setError(null);
+        void ensureSubscription();
+        void refresh();
+      }
+    });
     const offPeer = client.onPeer((online) => {
       setPeerOnline(online);
-      if (online) void refresh();
+      if (online && client.protocol === 1) void refresh();
     });
     const offEvent = client.onEvent((event) => {
       const text = describeEvent(event);
       if (text) setLogs((prev) => [{ id: crypto.randomUUID(), text }, ...prev].slice(0, 40));
       const type = String(event.type ?? "");
-      if (type.startsWith("task.") || type.startsWith("approval.")) void refresh();
+      const seq = typeof event.seq === "number" ? event.seq : 0;
+      if (seq > 0) {
+        const stream = streamRef.current;
+        stream.lastSeq = Math.max(stream.lastSeq, seq);
+        stream.unacked += 1;
+        if (stream.unacked >= 20) void flushAck();
+      }
+      if (type === "remote.stream_gap") {
+        void client
+          .request<{ events?: Array<{ seq: number; event: Record<string, unknown> }> }>("task.events", {
+            sinceSeq: Math.max(0, Number(event.fromSeq ?? 0) - 1),
+            limit: 500
+          })
+          .then((result) => {
+            for (const record of result.events ?? []) {
+              const line = describeEvent(record.event);
+              if (line) setLogs((prev) => [{ id: crypto.randomUUID(), text: line }, ...prev].slice(0, 40));
+            }
+          })
+          .catch(() => undefined);
+        return;
+      }
+      if (type.startsWith("task.") || type.startsWith("approval.") || type === "remote.rows_changed") void refresh();
     });
     setPeerOnline(false);
     setLogs([]);
-    void client
-      .connect(active)
-      .then(() => undefined)
-      .catch((err) => setError(err instanceof Error ? err.message : String(err)));
+    setConnState("connecting");
+    void client.connect(active).catch((err) => setError(err instanceof Error ? err.message : String(err)));
     return () => {
+      offState();
       offPeer();
       offEvent();
       client.disconnect();
       clientRef.current = null;
       setPeerOnline(false);
+      setConnState("idle");
     };
-  }, [active, refresh]);
+  }, [active, ensureSubscription, flushAck, refresh]);
 
   const dispatchTask = async () => {
     const client = clientRef.current;
@@ -237,10 +334,14 @@ export default function RemotePage() {
                 onClick={() => {
                   const parsed = parsePairingLink(linkInput);
                   if (!parsed) {
-                    setError("配对链接不完整（需要包含配对码与密钥）");
+                    setError("配对链接不完整（需要包含配对码与端到端密钥材料）");
                     return;
                   }
-                  void pair(parsed.code, parsed.key, parsed.relay || webConfig.cloudApiUrl);
+                  void pair(
+                    parsed.code,
+                    { key: parsed.key, hostPublicKeyB64: parsed.hostPublicKeyB64 },
+                    parsed.relay || webConfig.cloudApiUrl
+                  );
                 }}
               >
                 {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <PlugZap className="h-4 w-4" />}
@@ -255,6 +356,11 @@ export default function RemotePage() {
                 {pairings.map((item) => (
                   <div key={item.pairingId} className="flex items-center gap-2 rounded-lg border border-border px-3 py-2 text-xs">
                     <span className="min-w-0 flex-1 truncate">{item.hostName}</span>
+                    {item.v === 2 && item.hostPublicKeyB64 ? null : (
+                      <span className="shrink-0 rounded-full bg-amber-500/10 px-2 py-0.5 text-[11px] text-amber-600">
+                        旧版配对
+                      </span>
+                    )}
                     <Button size="sm" variant="outline" onClick={() => setActive(item)}>
                       连接
                     </Button>
@@ -276,7 +382,14 @@ export default function RemotePage() {
               <CardTitle className="text-sm">
                 {active.hostName}
                 <span className={`ml-2 text-xs font-normal ${peerOnline ? "text-emerald-600" : "text-muted-foreground"}`}>
-                  {peerOnline ? "在线" : "桌面端离线"}
+                  {connState === "handshaking" ? "握手中" : peerOnline ? "在线" : "桌面端离线"}
+                </span>
+                <span
+                  className={`ml-2 rounded-full px-2 py-0.5 text-[11px] font-normal ${
+                    protocol === 2 ? "bg-emerald-500/10 text-emerald-600" : "bg-amber-500/10 text-amber-600"
+                  }`}
+                >
+                  {protocol === 2 ? "端到端 v2" : "端到端 v1"}
                 </span>
               </CardTitle>
               <Button size="sm" variant="ghost" onClick={() => setActive(null)}>

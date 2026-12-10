@@ -526,5 +526,19 @@ export const zh: Record<string, string> = {
   "computerUse.openSettings": "打开系统设置",
   "computerUse.visionNote": "截屏会同时产出画面描述（由视觉通道生成）与截图内容；没有视觉通道时会明确提示模型看不到画面。",
   "computerUse.unsupported": "不支持",
-  "computerUse.unsupportedDesc": "电脑操控目前只支持 macOS。"
+  "computerUse.unsupportedDesc": "电脑操控目前只支持 macOS。",
+
+  // 任务输入框 · 项目目录（多根工作区）
+  "composer.workspaceRoots": "项目目录（可多选）",
+  "composer.pickFolder": "选择项目目录",
+  "composer.pickFolderHint": "打开系统文件管理器选择文件夹，可一次选多个",
+  "composer.pickFolderTitle": "选择本机项目目录",
+  "composer.primaryRoot": "主目录",
+  "composer.makePrimary": "设为主目录",
+  "composer.removeRoot": "移除该目录",
+  "composer.recentProjects": "最近项目",
+  "composer.workspaceHint.run": "任务将在 {name} 执行",
+  "composer.workspaceHint.fallback": "未选项目：将使用项目外任务目录 {name}",
+  "composer.workspaceHint.home": "未选项目：将使用系统主目录",
+  "composer.extraRootRisk": "附加目录直接访问原目录，不在工作树隔离内，改动不会出现在变更面板"
 };

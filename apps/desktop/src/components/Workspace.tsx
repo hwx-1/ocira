@@ -4,6 +4,7 @@ import { useWorkspace } from "../hooks/useWorkspace";
 import { useChat } from "../hooks/useChat";
 import { useCollab } from "../hooks/useCollab";
 import { Sidebar } from "./Sidebar";
+import { RightRail } from "./RightRail";
 import { TaskThread } from "./TaskThread";
 import { NewThread } from "./NewThread";
 import { ChatView } from "./ChatView";
@@ -28,8 +29,20 @@ import { subscribeVoice } from "../lib/voice";
 import { PetOverlay } from "./PetOverlay";
 
 const WORKSPACE_STORAGE_KEY = "myagent.desktop.workspace";
+const EXTRA_ROOTS_STORAGE_KEY = "myagent.desktop.extraRoots";
 const ISOLATION_STORAGE_KEY = "myagent.desktop.isolation";
 const WEB_WORKBENCH_URL = "https://app.hwxzi.top";
+
+/** 读取持久化的附加根（多根工作区），脏数据一律回落为空数组 */
+function loadExtraRoots(): string[] {
+  try {
+    const raw = localStorage.getItem(EXTRA_ROOTS_STORAGE_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed.filter((p): p is string => typeof p === "string" && p.trim().length > 0) : [];
+  } catch {
+    return [];
+  }
+}
 
 /** 左下角账户芯片：显示云账户算力点余额 */
 function computeChip(): string {
@@ -51,6 +64,8 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [prompt, setPrompt] = useState("");
   const [workspace, setWorkspace] = useState(() => localStorage.getItem(WORKSPACE_STORAGE_KEY) ?? "");
+  /** 附加根（多根工作区）：与主目录共同访问的其它本机文件夹，各自独立 Git 仓库 */
+  const [extraRoots, setExtraRoots] = useState<string[]>(loadExtraRoots);
   /** 设置页「项目外任务目录」：未选项目时任务落到这里（留空则由引擎兜底到主目录） */
   const [defaultWorkspace, setDefaultWorkspace] = useState(() => loadPrefs().defaultWorkspace);
   const effectiveWorkspace = workspace.trim() || defaultWorkspace.trim();
@@ -105,7 +120,8 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
       .map((a) => {
         const relPath = String(a.payload.filePath);
         const task = ws.tasks.find((t) => t.id === a.taskId);
-        const root = task?.workspacePath ?? workspace;
+        // 多根工作区：引擎在审批里带出该改动所属的根，缺省回落任务主目录
+        const root = a.payload.rootPath ?? task?.workspacePath ?? workspace;
         return {
           approvalId: a.approvalId,
           taskId: a.taskId,
@@ -275,6 +291,12 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
     localStorage.setItem(WORKSPACE_STORAGE_KEY, v);
   };
 
+  const handleExtraRootsChange = (roots: string[]) => {
+    const next = roots.filter((p) => p.trim() && p !== workspace.trim());
+    setExtraRoots(next);
+    localStorage.setItem(EXTRA_ROOTS_STORAGE_KEY, JSON.stringify(next));
+  };
+
   const handleIsolationChange = (v: "local" | "worktree") => {
     setIsolation(v);
     localStorage.setItem(ISOLATION_STORAGE_KEY, v);
@@ -297,14 +319,15 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
         const result = await ws.followUp(selectedTask.id, text, selection);
         if (result.queued) setQueueNotice(`已排队（第 ${result.position ?? 1} 条），本轮结束后自动续跑`);
       } else {
-        if (!effectiveWorkspace) return;
-        localStorage.setItem(WORKSPACE_STORAGE_KEY, effectiveWorkspace);
+        // 未选项目目录也允许派发：任务落到「项目外任务目录」（留空由引擎兜底到主目录）
+        if (effectiveWorkspace) localStorage.setItem(WORKSPACE_STORAGE_KEY, effectiveWorkspace);
         const taskId = await ws.startTask({
           prompt: text,
           workspace: effectiveWorkspace,
           ...selection,
           isolation,
-          attachmentIds
+          attachmentIds,
+          extraRoots: effectiveWorkspace ? extraRoots : []
         });
         setSelectedId(taskId);
       }
@@ -316,7 +339,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
     } finally {
       setSubmitting(false);
     }
-  }, [prompt, attachments, submitting, selectedTask, effectiveWorkspace, expertId, modelId, isolation, ws]);
+  }, [prompt, attachments, submitting, selectedTask, effectiveWorkspace, extraRoots, expertId, modelId, isolation, ws]);
 
   /** 编辑器「AI 改写」：把选中代码 + 指令派发成任务，模型走任务输入框同一份模型池 */
   const handleEditorEdit = useCallback(
@@ -471,6 +494,9 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
       }
       workspace={effectiveWorkspace}
       onWorkspaceChange={handleWorkspaceChange}
+      fallbackWorkspace={defaultWorkspace}
+      extraRoots={extraRoots}
+      onExtraRootsChange={handleExtraRootsChange}
       recentWorkspaces={recentWorkspaces}
       experts={ws.experts}
       expertId={expertId}
@@ -537,10 +563,6 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
         onOpenModels={() => setPanel("models")}
         onOpenChat={() => setView("chat")}
         onOpenGroups={() => setView("groups")}
-        onOpenFiles={() => setView("files")}
-        onOpenWorkspace={() => setView("workspace")}
-        onOpenWorktrees={() => setView("worktrees")}
-        onOpenGit={() => setView("git")}
         onOpenBots={() => setPanel("bots")}
         onOpenPlugins={() => setPanel("plugins")}
         onOpenMemory={() => setPanel("memory")}
@@ -549,11 +571,6 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
         onRemoveProject={(p) => ws.removeProject(p)}
         chatActive={view === "chat"}
         groupsActive={view === "groups"}
-        filesActive={view === "files"}
-        workspaceActive={view === "workspace"}
-        worktreesActive={view === "worktrees"}
-        gitActive={view === "git"}
-        filesBadge={fileProposals.length}
         settingsActive={view === "settings"}
         connState={ws.connState}
         accountName={session?.user.displayName ?? "云端账户"}
@@ -741,6 +758,25 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
           onDelete={(id) => collab.deleteBot(id)}
         />
       )}
+
+      <RightRail
+        filesActive={view === "files"}
+        workspaceActive={view === "workspace"}
+        worktreesActive={view === "worktrees"}
+        gitActive={view === "git"}
+        changesActive={view === "tasks" && changesOpen}
+        filesBadge={fileProposals.length}
+        onOpenFiles={() => setView("files")}
+        onOpenWorkspace={() => setView("workspace")}
+        onOpenBrowser={() => openInShell({ kind: "browser" })}
+        onOpenWorktrees={() => setView("worktrees")}
+        onOpenGit={() => setView("git")}
+        onToggleChanges={() => {
+          // 变更面板只在任务视图里渲染：先切回任务视图再开关
+          if (view !== "tasks") setView("tasks");
+          setChangesOpen((v) => !v);
+        }}
+      />
 
       <PetOverlay tasks={ws.tasks} />
 

@@ -8,10 +8,8 @@ import {
   ChevronUp,
   Cpu,
   Folder,
-  FolderOpen,
   FolderPlus,
   GitBranch,
-  GitPullRequest,
   Loader2,
   LogOut,
   MessageSquare,
@@ -20,11 +18,11 @@ import {
   Settings,
   Shapes,
   SquarePen,
-  Terminal,
   Users,
   X
 } from "lucide-react";
 import type { ConnectionState } from "../lib/daemon-rpc";
+import { canPickFolder, pickFolders } from "../lib/folder-picker";
 import { t, useI18n } from "../lib/i18n";
 import { baseName, relativeTime, type ApprovalItem, type ProjectInfo, type TaskSummary } from "../lib/workspace-types";
 
@@ -41,10 +39,6 @@ interface SidebarProps {
   onOpenModels: () => void;
   onOpenChat: () => void;
   onOpenGroups: () => void;
-  onOpenFiles: () => void;
-  onOpenWorkspace: () => void;
-  onOpenWorktrees: () => void;
-  onOpenGit: () => void;
   onOpenBots: () => void;
   onOpenPlugins: () => void;
   onOpenMemory: () => void;
@@ -53,12 +47,6 @@ interface SidebarProps {
   onRemoveProject: (path: string) => Promise<unknown>;
   chatActive: boolean;
   groupsActive: boolean;
-  filesActive: boolean;
-  workspaceActive: boolean;
-  worktreesActive: boolean;
-  gitActive: boolean;
-  /** 待审阅的引擎文件改动数量（编辑器角标） */
-  filesBadge?: number;
   settingsActive: boolean;
   connState: ConnectionState;
   accountName: string;
@@ -108,7 +96,7 @@ function NavButton({
 export function Sidebar(props: SidebarProps) {
   const {
     tasks, approvals, projects, selectedId, onSelect, onArchiveTask, onNewThread, onOpenExperts, onOpenModels,
-    onOpenChat, onOpenGroups, onOpenFiles, onOpenWorkspace, onOpenWorktrees, onOpenGit, onOpenBots, onOpenPlugins, onOpenMemory, onOpenSettings, onAddProject, onRemoveProject, chatActive, groupsActive, filesActive, workspaceActive, worktreesActive, gitActive, filesBadge, settingsActive,
+    onOpenChat, onOpenGroups, onOpenBots, onOpenPlugins, onOpenMemory, onOpenSettings, onAddProject, onRemoveProject, chatActive, groupsActive, settingsActive,
     connState, accountName, nickname, accountChip, busy, onLogout
   } = props;
   // 订阅语言切换（导航文案走 i18n）
@@ -161,6 +149,19 @@ export function Sidebar(props: SidebarProps) {
     });
   };
 
+  /** 原生文件管理器选择（可多选）：逐个注册为项目 */
+  const addProjectsByPicker = async () => {
+    setProjectError(null);
+    const picked = await pickFolders("添加项目文件夹（可多选）");
+    if (!picked || picked.length === 0) return;
+    try {
+      for (const p of picked) await onAddProject(p);
+      setAddingProject(false);
+    } catch (err) {
+      setProjectError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
   const renderStatus = (t: TaskSummary) => {
     if (approvalTaskIds.has(t.id)) {
       return <span className="h-1.5 w-1.5 rounded-full bg-amber" title="等待审批" />;
@@ -185,35 +186,6 @@ export function Sidebar(props: SidebarProps) {
         <NavButton icon={<SquarePen size={15} />} label={t("nav.newTask")} onClick={onNewThread} />
         <NavButton icon={<MessageSquare size={15} />} label={t("nav.chat")} active={chatActive} onClick={onOpenChat} />
         <NavButton icon={<Users size={15} />} label={t("nav.groups")} active={groupsActive} onClick={onOpenGroups} />
-        <NavButton
-          icon={<FolderOpen size={15} />}
-          label={t("nav.editor")}
-          active={filesActive}
-          badge={filesBadge}
-          title="编辑器：浏览 / 编辑本机文件与审阅 Agent 改动"
-          onClick={onOpenFiles}
-        />
-        <NavButton
-          icon={<Terminal size={15} />}
-          label={t("nav.workspace")}
-          active={workspaceActive}
-          title="工作区：多标签 + 分屏，可放终端、编辑器与变更审阅"
-          onClick={onOpenWorkspace}
-        />
-        <NavButton
-          icon={<GitBranch size={15} />}
-          label={t("nav.worktrees")}
-          active={worktreesActive}
-          title="并行工作树：一次派发多条隔离任务，逐个审阅 diff 后应用或丢弃"
-          onClick={onOpenWorktrees}
-        />
-        <NavButton
-          icon={<GitPullRequest size={15} />}
-          label={t("nav.git")}
-          active={gitActive}
-          title="Git：AI 提交信息 / 提交 / 推送 / 起草与创建 PR / 回灌失败检查与评审意见"
-          onClick={onOpenGit}
-        />
         <NavButton icon={<Shapes size={15} />} label={t("nav.experts")} onClick={onOpenExperts} />
         <NavButton icon={<Cpu size={15} />} label={t("nav.models")} onClick={onOpenModels} />
         <NavButton icon={<Package size={15} />} label={t("nav.plugins")} onClick={onOpenPlugins} />
@@ -226,8 +198,12 @@ export function Sidebar(props: SidebarProps) {
         <button
           type="button"
           className="flex h-[26px] w-[26px] items-center justify-center rounded-md text-fg-muted hover:bg-hover hover:text-fg"
-          title="添加项目文件夹"
+          title={canPickFolder ? "添加项目文件夹（可多选）" : "添加项目文件夹"}
           onClick={() => {
+            if (canPickFolder) {
+              void addProjectsByPicker();
+              return;
+            }
             setAddingProject((v) => !v);
             setProjectError(null);
           }}
@@ -236,7 +212,7 @@ export function Sidebar(props: SidebarProps) {
         </button>
       </div>
 
-      {addingProject && (
+      {addingProject && !canPickFolder && (
         <div className="px-2 pb-1.5">
           <input
             className="w-full rounded-lg border border-line-strong bg-surface px-2 py-1.5 text-xs text-fg outline-none focus:border-amber-border"
@@ -265,11 +241,13 @@ export function Sidebar(props: SidebarProps) {
       <div className="min-h-0 flex-1 overflow-y-auto">
         {groups.length === 0 && (
           <div className="px-2 py-1.5 text-xs leading-[1.7] text-fg-faint">
-            还没有项目。点击上方 + 添加本机项目目录，或直接在下方输入目录派发第一个工程任务。
+            还没有项目。点击上方 + 选择本机项目目录，或直接发文字派发第一个任务。
           </div>
         )}
         {groups.map(([path, list]) => {
           const isCollapsed = collapsed.has(path);
+          // 多根工作区：组内任务带附加目录时在组头提示数量
+          const extraCount = list.reduce((max, task) => Math.max(max, task.extraRoots?.length ?? 0), 0);
           return (
             <div key={path}>
               <div className="group flex items-center">
@@ -282,6 +260,14 @@ export function Sidebar(props: SidebarProps) {
                   {isCollapsed ? <ChevronRight size={13} className="shrink-0" /> : <ChevronDown size={13} className="shrink-0" />}
                   <Folder size={14} className="shrink-0" />
                   <span className="min-w-0 truncate">{baseName(path)}</span>
+                  {extraCount > 0 && (
+                    <span
+                      className="shrink-0 rounded-full bg-hover px-1 text-[10.5px] text-fg-faint"
+                      title={`含 ${extraCount} 个附加目录`}
+                    >
+                      +{extraCount}
+                    </span>
+                  )}
                 </button>
                 {registeredPaths.has(path) && (
                   <button

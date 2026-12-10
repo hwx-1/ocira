@@ -9,7 +9,7 @@ on:
       - "docs/**"
       - "**.md"
       - "apps/desktop/**"
-      - "apps/mobile-ios/**"
+      - "apps/mobile/**"
       - "apps/cli/**"
       - "packages/agent-daemon/**"
   workflow_dispatch:

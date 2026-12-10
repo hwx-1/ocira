@@ -94,7 +94,14 @@ export class PtySandboxRunner {
     private requestApproval: CommandApprovalRequester
   ) {}
 
-  public runCommand(workspaceRoot: string, taskId: string, command: string, timeoutMs = 60_000, abortSignal?: AbortSignal): Promise<{ exitCode: number; output: string }> {
+  public runCommand(
+    workspaceRoot: string,
+    taskId: string,
+    command: string,
+    timeoutMs = 60_000,
+    abortSignal?: AbortSignal,
+    extraRoots: string[] = []
+  ): Promise<{ exitCode: number; output: string }> {
     return new Promise((resolve) => {
       if (abortSignal?.aborted) {
         resolve({ exitCode: -1, output: "[Cancelled] 任务已取消，命令未执行" });
@@ -108,6 +115,7 @@ export class PtySandboxRunner {
       const sandbox = engineSettings.get().sandbox;
       const sandboxed = wrapWithSeatbelt(shell, shellArgs, {
         workspaceRoot,
+        extraRoots,
         mode: sandbox.mode,
         allowNetwork: sandbox.allowNetwork
       });
@@ -161,7 +169,13 @@ export class PtySandboxRunner {
     });
   }
 
-  public createExecTool(workspaceRoot: string, taskId: string, jobManager?: BackgroundJobManager, abortSignal?: AbortSignal) {
+  public createExecTool(
+    workspaceRoot: string,
+    taskId: string,
+    jobManager?: BackgroundJobManager,
+    abortSignal?: AbortSignal,
+    extraRoots: string[] = []
+  ) {
     return tool({
       description:
         "在项目目录下执行 Shell 终端命令（用于运行测试、构建、安装依赖或检查环境）。" +
@@ -196,11 +210,11 @@ export class PtySandboxRunner {
         }
         if (background) {
           if (!jobManager) return { error: "当前环境未启用后台 job 系统" };
-          const { jobId, pid } = jobManager.start(workspaceRoot, taskId, command);
+          const { jobId, pid } = jobManager.start(workspaceRoot, taskId, command, extraRoots);
           return { status: "running", jobId, pid, hint: "使用 job.status / job.output 查询进度与输出；注意：后台 job 独立于任务生命周期，任务取消后仍继续运行，可用 job.kill 终止" };
         }
         const timeoutMs = Math.min(Math.max((timeoutSec ?? 60) * 1000, 1000), 600_000);
-        const res = await this.runCommand(workspaceRoot, taskId, command, timeoutMs, abortSignal);
+        const res = await this.runCommand(workspaceRoot, taskId, command, timeoutMs, abortSignal, extraRoots);
         return res;
       }
     });

@@ -39,6 +39,10 @@ export async function sendVerificationEmail(email: string, code: string, purpose
   }
 
   if (!relayConfig.resendApiKey) {
+    // 生产环境没有任何发信通道时必须报错：否则接口照样返回 sent=true，用户永远等不到验证码
+    if (process.env.NODE_ENV === "production") {
+      throw new Error("验证码发信通道未配置：请配置 SMTP_HOST/SMTP_USER/SMTP_PASS 或 RESEND_API_KEY");
+    }
     console.log(`[CloudRelay][DEV] ${action}验证码 → ${email}: ${code}（10 分钟内有效）`);
     return;
   }

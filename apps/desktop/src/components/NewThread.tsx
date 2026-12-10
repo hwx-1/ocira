@@ -24,10 +24,9 @@ export function NewThread({ workspace, composer, onSuggestion }: NewThreadProps)
           <path d="M4.2 7.5l15.6 9" />
           <path d="M4.2 16.5l15.6-9" />
         </svg>
-        <h1 className="m-0 text-[22px] font-semibold tracking-[-0.01em] text-fg">开始构建</h1>
-        <p className="-mt-1.5 mb-2 text-[13px] text-fg-faint">
-          {workspace.trim() ? baseName(workspace) : "选择本机项目目录，派发第一个工程任务"}
-        </p>
+        <h1 className="m-0 mb-3 text-[22px] font-semibold tracking-[-0.01em] text-fg">
+          {workspace.trim() ? `你想让我们在 ${baseName(workspace)} 中构建什么？` : "你想让我们构建什么？"}
+        </h1>
         <div className="w-full">{composer}</div>
         <div className="mt-2.5 flex w-full max-w-[760px] flex-col gap-0.5">
           {SUGGESTIONS.map((s) => (

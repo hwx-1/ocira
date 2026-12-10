@@ -81,7 +81,7 @@ export class BackgroundJobManager {
     }
   }
 
-  public start(workspaceRoot: string, taskId: string, command: string): { jobId: string; pid: number | null; logPath: string } {
+  public start(workspaceRoot: string, taskId: string, command: string, extraRoots: string[] = []): { jobId: string; pid: number | null; logPath: string } {
     const jobId = `job_${randomUUID().slice(0, 8)}`;
     const jobsLogDir = path.join(daemonConfig.logsDir, "jobs");
     fs.mkdirSync(jobsLogDir, { recursive: true });
@@ -93,6 +93,7 @@ export class BackgroundJobManager {
     const sandbox = engineSettings.get().sandbox;
     const sandboxed = wrapWithSeatbelt(shell, shellArgs, {
       workspaceRoot,
+      extraRoots,
       mode: sandbox.mode,
       allowNetwork: sandbox.allowNetwork
     });

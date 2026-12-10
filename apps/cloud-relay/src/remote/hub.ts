@@ -1,5 +1,6 @@
 import type { Server as HttpServer } from "node:http";
 import { WebSocket, WebSocketServer } from "ws";
+import { REMOTE_PROTOCOL_VERSION } from "@myagent/protocol-sdk";
 import type { RemoteService } from "./service.js";
 
 /**
@@ -57,6 +58,14 @@ export class RemoteHub {
     const role = url.searchParams.get("role");
     const token = url.searchParams.get("token") ?? "";
     const pairingId = url.searchParams.get("pairingId") ?? "";
+
+    // 协议版本闸门：未声明 = v1；超出中继支持的版本直接拒绝（两端再按能力位细粒度协商）
+    const protocol = Number(url.searchParams.get("protocol") ?? "1");
+    if (!Number.isInteger(protocol) || protocol < 1 || protocol > REMOTE_PROTOCOL_VERSION) {
+      ws.send(JSON.stringify({ sys: "error", message: "中继不支持该远控协议版本" }));
+      ws.close(4402, "unsupported-protocol");
+      return;
+    }
 
     const auth =
       role === "host" && token && pairingId

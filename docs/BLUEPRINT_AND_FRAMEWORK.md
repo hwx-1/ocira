@@ -13,7 +13,7 @@
 |  ├─ [Web 旗舰端] Next.js 15 + Tailwind + shadcn/ui (官网门面 / 纯对话工作台)             |
 |  ├─ [终端 CLI]   Ink 5 (React for CLI) -> 开发者本地终端 TUI 交互与 Y/N 快捷键审批      |
 |  ├─ [桌面外壳]   Tauri 2 (Rust Core) -> 系统托盘常驻 + Sidecar 守护 + 原生安装包分发   |
-|  └─ [手机端]     SwiftUI 原生对话端（iOS 已落地；Android / 鸿蒙后续）                  |
+|  └─ [手机端]     React Native (Expo) -> 云端对话 + 远程操作桌面端（iOS 已落地）        |
 +==========================================|===========================================+
                                            | 全双工 JSON-RPC 2.0 over WebSocket
                                            v

@@ -16,10 +16,6 @@ apps/desktop/src-tauri/binaries/
 # Bun build temp files
 *.bun-build
 
-# iOS build artifacts
-apps/mobile-ios/build/
-DerivedData/
-
 # Logs
 *.log
 

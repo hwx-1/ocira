@@ -3,22 +3,44 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { WebSocket } from "ws";
-import type { RemotePairResult, RemotePairing, RemotePairingView, RemoteStatus } from "@myagent/protocol-sdk";
+import {
+  REMOTE_CAPABILITIES,
+  REMOTE_ERRORS,
+  REMOTE_MIN_CLIENT_PROTOCOL_VERSION,
+  REMOTE_PROTOCOL_VERSION,
+  remoteE2eeRejectCode,
+  type RemoteCreatePairingResult,
+  type RemotePairing,
+  type RemotePairingView,
+  type RemotePairResult,
+  type RemoteStatus,
+  type RemoteE2eeRejectReason
+} from "@myagent/protocol-sdk";
 import { daemonConfig } from "../config.js";
 import { cloudSession } from "./cloud-session.js";
 import { engineSettings } from "./settings.js";
+import {
+  HostSession,
+  frameEnvelope,
+  loadOrCreateHostKey,
+  parseFrameEnvelope,
+  readHostKeyFingerprint
+} from "./remote-e2ee.js";
+import { pushManager } from "./push.js";
 
 /**
  * 远程操作（设置页「连接 → 远程操作」）：让手机 / 另一台电脑经云中继操作本机引擎。
  *
  * - 宿主向中继注册（hostToken 落 ~/.myagent/remote.json，0600），生成一次性限时配对码；
- * - 端到端密钥由本机生成，只出现在配对链接的 # 片段里，中继拿不到；两端帧全部 AES-256-GCM 加密；
+ * - 端到端密钥材料只出现在配对链接的 # 片段里，中继拿不到：
+ *   v1 = 静态对称密钥（#k=，旧客户端）；v2 = 宿主长期 X25519 公钥（#pk=），每次连接再做握手派生会话密钥；
  * - 远端帧解密后喂进与本地客户端完全相同的 RPC 分发（DaemonControlHub.attachClient），
  *   事件与审批原样加密回推；
  * - 远端能做什么由设置页「同步范围」决定：白名单方法 + 是否允许下发任务 / 处理审批 / 限定工作区。
  */
 
 const STORE_FILE = path.join(daemonConfig.homeDir, "remote.json");
+const HANDSHAKE_TIMEOUT_MS = 10_000;
 
 /** 远端可读的方法（只读，不改变本机状态） */
 const READ_ONLY_METHODS = new Set([
@@ -40,7 +62,10 @@ const READ_ONLY_METHODS = new Set([
   "worktree.list",
   "git.status",
   "git.diff",
-  "remote.status"
+  "remote.status",
+  "remote.subscribe",
+  "remote.ack",
+  "remote.unsubscribe"
 ]);
 
 /** 需要「允许下发任务」开关放行的方法 */
@@ -52,9 +77,26 @@ const APPROVAL_METHODS = new Set(["approval.resolve"]);
 /** 停止类操作始终放行（让远端能把跑偏的任务停下来） */
 const ALWAYS_ALLOWED_METHODS = new Set(["task.cancel", "chat.cancel"]);
 
+/** 终端镜像：受「允许远程终端」开关约束（输入还需持有租约） */
+const TERMINAL_METHODS = new Set([
+  "terminal.list",
+  "terminal.attach",
+  "terminal.detach",
+  "terminal.claimInput",
+  "terminal.releaseInput",
+  "terminal.input"
+]);
+
+/** 只影响该配对自身状态的方法（推送凭证注册），不涉及本机业务数据 */
+const CLIENT_STATE_METHODS = new Set(["notifications.registerPush", "notifications.unregisterPush"]);
+
 interface StoredPairing {
-  /** 端到端密钥（base64url），只存本机 */
-  key: string;
+  /** 1 = 静态对称密钥（#k=）；2 = 握手式端到端加密（#pk= 宿主长期公钥）。缺省按 1 处理 */
+  v?: 1 | 2;
+  /** v1：端到端对称密钥（base64url 32 字节），只存本机 */
+  key?: string;
+  /** v2：配对时使用的宿主长期公钥（标准 base64），仅用于展示与核对 */
+  hostPublicKeyB64?: string;
   createdAt: number;
   expiresAt: number;
   clientName: string;
@@ -63,22 +105,27 @@ interface StoredPairing {
 }
 
 interface RemoteStore {
+  schemaVersion?: number;
   hostId: string | null;
   hostToken: string | null;
   deviceName: string;
   /** 注册宿主时的云账号（邮箱）；换号后旧注册与配对全部作废 */
   account: string | null;
+  /** 是否已锁定 v2（锁定后拒绝 v1 帧） */
+  latchV2?: boolean;
   pairings: Record<string, StoredPairing>;
 }
 
-/** 中继帧：sys = 中继自己的控制帧；其余为端到端密文 */
+/** 中继帧：sys = 中继自己的控制帧；type = v2 明文握手帧；其余为端到端密文 */
 interface RelayFrame {
   sys?: string;
   online?: boolean;
   message?: string;
+  type?: string;
   v?: number;
   iv?: string;
   ct?: string;
+  f?: string;
 }
 
 function seal(key: Buffer, plaintext: string): string {
@@ -116,7 +163,7 @@ class RemoteVirtualClient {
 
   public on(event: "message" | "close", handler: (arg?: unknown) => void) {
     if (event === "message") this.messageHandlers.push(handler as (raw: unknown) => void);
-    else this.closeHandlers.push(handler as () => void);
+    else this.closeHandlers.push(handler as (() => void));
   }
 
   public deliver(line: string) {
@@ -127,21 +174,30 @@ class RemoteVirtualClient {
     if (this.readyState === WebSocket.CLOSED) return;
     this.readyState = WebSocket.CLOSED;
     for (const handler of this.closeHandlers) handler();
-    this.closeHandlers = [];
   }
 }
 
 interface PairingLink {
   ws: WebSocket | null;
-  key: Buffer;
+  /** v1 静态对称密钥 */
+  key: Buffer | null;
+  /** v2 会话（握手通过后才有） */
+  session: HostSession | null;
+  protocol: 1 | 2;
   client: RemoteVirtualClient | null;
+  /** 是否已挂进 RPC 分发（v2 需握手 + 鉴权通过后才挂） */
+  attached: boolean;
+  handshakeTimer: NodeJS.Timeout | null;
   peerOnline: boolean;
   retryTimer: NodeJS.Timeout | null;
   retries: number;
 }
 
 export interface RemoteHubLike {
-  attachClient(client: WebSocket, opts?: { trusted?: boolean; remoteAddress?: string }): void;
+  attachClient(
+    client: WebSocket,
+    opts?: { trusted?: boolean; remoteAddress?: string; pairingId?: string }
+  ): void;
 }
 
 class RemoteManager {
@@ -169,15 +225,34 @@ class RemoteManager {
   // ---------- 落盘状态 ----------
 
   private readStore(): RemoteStore {
-    const fallback: RemoteStore = { hostId: null, hostToken: null, deviceName: os.hostname(), account: null, pairings: {} };
+    const fallback: RemoteStore = {
+      hostId: null,
+      hostToken: null,
+      deviceName: os.hostname(),
+      account: null,
+      latchV2: false,
+      pairings: {}
+    };
     try {
       const parsed = JSON.parse(fs.readFileSync(STORE_FILE, "utf8")) as Partial<RemoteStore>;
+      const pairings: Record<string, StoredPairing> = {};
+      for (const [id, pairing] of Object.entries(parsed.pairings ?? {})) {
+        if (!pairing || typeof pairing !== "object") continue;
+        const record = pairing as StoredPairing;
+        pairings[id] = {
+          ...record,
+          // 迁移：旧记录没有 v 字段，一律按 v1 静态密钥处理
+          v: record.v === 2 ? 2 : 1
+        };
+      }
       return {
+        schemaVersion: 2,
         hostId: typeof parsed.hostId === "string" ? parsed.hostId : null,
         hostToken: typeof parsed.hostToken === "string" ? parsed.hostToken : null,
         deviceName: typeof parsed.deviceName === "string" && parsed.deviceName ? parsed.deviceName : os.hostname(),
         account: typeof parsed.account === "string" ? parsed.account : null,
-        pairings: parsed.pairings && typeof parsed.pairings === "object" ? parsed.pairings : {}
+        latchV2: parsed.latchV2 === true,
+        pairings
       };
     } catch {
       return fallback;
@@ -257,6 +332,7 @@ class RemoteManager {
         this.lastError = "尚未登录云账号：远程操作需要云中继做账号鉴权与密文转发";
         return;
       }
+      this.syncLatch();
       await this.ensureHostRegistered();
       for (const [pairingId, pairing] of Object.entries(this.store.pairings)) {
         if (!pairing.revoked) this.connectPairing(pairingId, pairing);
@@ -282,11 +358,29 @@ class RemoteManager {
     this.connected = false;
   }
 
+  /** 设置页把端到端模式切到 only 时锁定 v2（拒绝 v1 帧）；切回 on/off 时解除 */
+  private syncLatch(): void {
+    const mode = engineSettings.get().remote.e2eeV2;
+    const latched = mode === "only";
+    if (this.store.latchV2 !== latched) {
+      this.store.latchV2 = latched;
+      this.writeStore();
+    }
+  }
+
+  private isLatched(): boolean {
+    return this.store.latchV2 === true || engineSettings.get().remote.e2eeV2 === "only";
+  }
+
   private closeLink(link: PairingLink) {
     if (link.retryTimer) clearTimeout(link.retryTimer);
     link.retryTimer = null;
+    if (link.handshakeTimer) clearTimeout(link.handshakeTimer);
+    link.handshakeTimer = null;
     link.client?.disconnect();
     link.client = null;
+    link.attached = false;
+    link.session = null;
     link.peerOnline = false;
     if (link.ws) {
       try {
@@ -297,6 +391,7 @@ class RemoteManager {
       }
       link.ws = null;
     }
+    this.connected = [...this.links.values()].some((item) => item.ws?.readyState === WebSocket.OPEN);
   }
 
   // ---------- WebSocket 链路 ----------
@@ -308,12 +403,26 @@ class RemoteManager {
     const base = cloudSession.getCloudUrl();
     if (!hostToken || !base) return;
 
-    const key = Buffer.from(pairing.key, "base64url");
-    const link: PairingLink = existing ?? { ws: null, key, client: null, peerOnline: false, retryTimer: null, retries: 0 };
+    const protocol: 1 | 2 = pairing.v === 2 ? 2 : 1;
+    const key = protocol === 1 && pairing.key ? Buffer.from(pairing.key, "base64url") : null;
+    if (protocol === 1 && !key) return; // v1 配对缺密钥：只能重新配对
+    const link: PairingLink = existing ?? {
+      ws: null,
+      key: null,
+      session: null,
+      protocol,
+      client: null,
+      attached: false,
+      handshakeTimer: null,
+      peerOnline: false,
+      retryTimer: null,
+      retries: 0
+    };
     link.key = key;
+    link.protocol = protocol;
     this.links.set(pairingId, link);
 
-    const url = `${base.replace(/^http/, "ws")}/v1/remote/ws?role=host&pairingId=${encodeURIComponent(pairingId)}&token=${encodeURIComponent(hostToken)}`;
+    const url = `${base.replace(/^http/, "ws")}/v1/remote/ws?role=host&pairingId=${encodeURIComponent(pairingId)}&token=${encodeURIComponent(hostToken)}&protocol=${protocol}`;
     let ws: WebSocket;
     try {
       ws = new WebSocket(url);
@@ -349,6 +458,10 @@ class RemoteManager {
       link.ws = null;
       link.client?.disconnect();
       link.client = null;
+      link.attached = false;
+      link.session = null;
+      if (link.handshakeTimer) clearTimeout(link.handshakeTimer);
+      link.handshakeTimer = null;
       link.peerOnline = false;
       this.connected = [...this.links.values()].some((l) => l.ws?.readyState === WebSocket.OPEN);
       if (engineSettings.get().remote.enabled) this.scheduleReconnect(pairingId, link);
@@ -378,17 +491,51 @@ class RemoteManager {
     }
     if (frame.sys !== "peer") return;
     if (frame.online) {
-      if (link.client) return;
+      if (link.client) {
+        // 远端重连：中继已把旧连接替换掉，必须销毁旧会话重新握手，否则两条连接会争抢同一 counter
+        if (link.handshakeTimer) clearTimeout(link.handshakeTimer);
+        link.handshakeTimer = null;
+        link.client.disconnect();
+        link.client = null;
+        link.attached = false;
+        link.session = null;
+      }
       const client = new RemoteVirtualClient((data) => {
-        if (link.ws?.readyState === WebSocket.OPEN) link.ws.send(seal(link.key, data));
+        if (link.ws?.readyState !== WebSocket.OPEN) return;
+        if (link.protocol === 2) {
+          // v2：握手完成前不发送任何业务帧
+          const sealed = link.session?.seal(Uint8Array.from(Buffer.from(data, "utf8")), "text");
+          if (!sealed) return;
+          link.ws.send(frameEnvelope(sealed));
+          return;
+        }
+        if (!link.key) return;
+        link.ws.send(seal(link.key, data));
       });
       link.client = client;
       link.peerOnline = true;
-      console.log(`[Remote] 远端已接入（配对 ${pairingId}）`);
-      this.hub?.attachClient(client as unknown as WebSocket, { trusted: true, remoteAddress: "remote" });
+
+      if (link.protocol === 1) {
+        link.attached = true;
+        console.log(`[Remote] 远端已接入（配对 ${pairingId}，v1 静态密钥）`);
+        this.hub?.attachClient(client as unknown as WebSocket, { trusted: true, remoteAddress: "remote", pairingId });
+        return;
+      }
+
+      // v2：等客户端先发 e2ee_hello，握手 + 密文鉴权通过后才挂进 RPC 分发
+      link.attached = false;
+      link.session = null;
+      link.handshakeTimer = setTimeout(() => {
+        link.handshakeTimer = null;
+        this.failHandshake(pairingId, link, "malformed");
+      }, HANDSHAKE_TIMEOUT_MS);
     } else {
+      if (link.handshakeTimer) clearTimeout(link.handshakeTimer);
+      link.handshakeTimer = null;
       link.client?.disconnect();
       link.client = null;
+      link.attached = false;
+      link.session = null;
       link.peerOnline = false;
       console.log(`[Remote] 远端已断开（配对 ${pairingId}）`);
     }
@@ -396,9 +543,38 @@ class RemoteManager {
 
   private handleClientFrame(pairingId: string, link: PairingLink, frame: RelayFrame) {
     if (!link.client) return;
+    if (link.protocol === 2) {
+      this.handleV2Frame(pairingId, link, frame);
+      return;
+    }
+
+    // v1 链路：收到 v2 握手帧说明两端对协议版本理解不一致，直接断开让客户端重新配对
+    if (typeof frame.type === "string" || frame.f !== undefined) {
+      this.lastError = "远端在 v1 配对上发起了 v2 握手，请重新配对";
+      this.closeLink(link);
+      return;
+    }
+    if (this.isLatched()) {
+      this.lastError = "宿主已锁定端到端加密 v2，拒绝 v1 帧";
+      try {
+        link.ws?.send(
+          JSON.stringify({
+            type: "e2ee_reject",
+            v: 2,
+            reason: "legacy-disabled",
+            code: remoteE2eeRejectCode("legacy-disabled")
+          })
+        );
+      } catch {
+        /* 发送失败直接断开 */
+      }
+      this.closeLink(link);
+      return;
+    }
+
     let plaintext: string;
     try {
-      plaintext = open(link.key, frame);
+      plaintext = open(link.key as Buffer, frame);
     } catch (err) {
       console.error(`[Remote] 配对 ${pairingId} 的帧解密失败（密钥不匹配或被篡改）: ${String(err)}`);
       return;
@@ -419,10 +595,107 @@ class RemoteManager {
     link.client.deliver(plaintext);
   }
 
+  /** v2 链路：明文握手帧 + 密文数据帧（严格 counter，失败即断链） */
+  private handleV2Frame(pairingId: string, link: PairingLink, frame: RelayFrame) {
+    if (typeof frame.type === "string") {
+      if (frame.type !== "e2ee_hello" || link.session) {
+        this.failHandshake(pairingId, link, "malformed");
+        return;
+      }
+      const session = new HostSession({
+        hostKey: loadOrCreateHostKey(daemonConfig.homeDir),
+        pairingId,
+        transport: "relay",
+        relayHostId: this.store.hostId ?? undefined
+      });
+      const result = session.handleHello(frame);
+      if (result.kind === "reject") {
+        this.failHandshake(pairingId, link, result.reason);
+        return;
+      }
+      link.session = session;
+      link.ws?.send(JSON.stringify(result.value));
+      return;
+    }
+
+    const frameBytes = parseFrameEnvelope(frame);
+    const session = link.session;
+    if (!frameBytes || !session) {
+      this.failHandshake(pairingId, link, "malformed");
+      return;
+    }
+    const plaintext = session.open(frameBytes, "text");
+    if (!plaintext) {
+      // counter 不匹配 / 认证失败 / 会话错位：一律断链，客户端按退避重连并重新握手
+      this.failHandshake(pairingId, link, "malformed", session.isReady ? REMOTE_ERRORS.E2EE_REPLAY : undefined);
+      return;
+    }
+    const text = Buffer.from(plaintext).toString("utf8");
+
+    if (!session.isReady) {
+      let auth: unknown;
+      try {
+        auth = JSON.parse(text);
+      } catch {
+        this.failHandshake(pairingId, link, "malformed");
+        return;
+      }
+      const result = session.handleAuth(auth);
+      if (result.kind === "reject") {
+        this.failHandshake(pairingId, link, result.reason);
+        return;
+      }
+      const sealed = session.seal(Uint8Array.from(Buffer.from(JSON.stringify(result.value), "utf8")), "text");
+      if (sealed) link.ws?.send(frameEnvelope(sealed));
+      this.attachV2Client(pairingId, link);
+      return;
+    }
+
+    let request: { id?: string | number; method?: string; params?: Record<string, unknown> };
+    try {
+      request = JSON.parse(text) as typeof request;
+    } catch {
+      return;
+    }
+    const denial = this.checkScope(request.method ?? "", request.params ?? {});
+    if (denial) {
+      link.client?.send(
+        JSON.stringify({ jsonrpc: "2.0", id: request.id ?? null, error: { code: -32001, message: denial } })
+      );
+      return;
+    }
+    link.client?.deliver(text);
+  }
+
+  private attachV2Client(pairingId: string, link: PairingLink) {
+    if (!link.client || link.attached) return;
+    if (link.handshakeTimer) clearTimeout(link.handshakeTimer);
+    link.handshakeTimer = null;
+    link.attached = true;
+    console.log(`[Remote] 远端已完成 v2 握手（配对 ${pairingId}）`);
+    this.hub?.attachClient(link.client as unknown as WebSocket, { trusted: true, remoteAddress: "remote", pairingId });
+  }
+
+  private failHandshake(pairingId: string, link: PairingLink, reason: RemoteE2eeRejectReason, code?: number) {
+    this.lastError = `远控握手失败：${reason}`;
+    try {
+      link.ws?.send(JSON.stringify({ type: "e2ee_reject", v: 2, reason, code: code ?? remoteE2eeRejectCode(reason) }));
+    } catch {
+      /* 发送失败直接断开 */
+    }
+    this.closeLink(link);
+    // 握手失败后仍按退避重连：远端可能只是重连过快或临时状态不一致
+    if (engineSettings.get().remote.enabled) this.scheduleReconnect(pairingId, link);
+  }
+
   /** 同步范围校验：返回拒绝原因，放行则返回 null */
   private checkScope(method: string, params: Record<string, unknown>): string | null {
     const scope = engineSettings.get().remote;
     if (ALWAYS_ALLOWED_METHODS.has(method) || READ_ONLY_METHODS.has(method)) return null;
+    if (CLIENT_STATE_METHODS.has(method)) return null;
+    if (TERMINAL_METHODS.has(method)) {
+      return scope.allowTerminal ? null : "桌面端未开放远程终端镜像";
+    }
     if (APPROVAL_METHODS.has(method)) {
       return scope.allowApprovals ? null : "桌面端未开放远程审批：审批只能在桌面端处理";
     }
@@ -447,25 +720,64 @@ class RemoteManager {
     if (!engineSettings.get().remote.enabled) throw new Error("请先打开远程操作开关");
     if (!this.syncAccount()) throw new Error("尚未登录云账号：远程操作需要云中继做账号鉴权与密文转发");
     await this.ensureHostRegistered();
-    const created = await this.relayFetch<{ pairingId: string; code: string; expiresAt: number }>("/v1/remote/pairings", {
+
+    const mode = engineSettings.get().remote.e2eeV2;
+    if (mode === "off") {
+      const created = await this.relayFetch<RemoteCreatePairingResult>("/v1/remote/pairings", {
+        method: "POST",
+        body: { hostToken: this.store.hostToken }
+      });
+      const key = randomBytes(32).toString("base64url");
+      this.store.pairings[created.pairingId] = {
+        v: 1,
+        key,
+        createdAt: Date.now(),
+        expiresAt: created.expiresAt,
+        clientName: "",
+        pairedAt: null,
+        revoked: false
+      };
+      this.writeStore();
+      this.connectPairing(created.pairingId, this.store.pairings[created.pairingId]);
+      // 端到端密钥放在 # 片段：浏览器不会把它发给中继
+      const url = `${cloudSession.getCloudUrl()}/v1/remote/pair?code=${encodeURIComponent(created.code)}#k=${key}`;
+      return { pairingId: created.pairingId, code: created.code, expiresAt: created.expiresAt, url, offerVersion: 1 };
+    }
+
+    // v2：配对只 pin 宿主长期公钥，会话密钥由每次连接的握手派生
+    const hostKey = loadOrCreateHostKey(daemonConfig.homeDir);
+    const hostPublicKeyB64 = Buffer.from(hostKey.publicKey).toString("base64");
+    const created = await this.relayFetch<RemoteCreatePairingResult>("/v1/remote/pairings", {
       method: "POST",
-      body: { hostToken: this.store.hostToken }
+      body: {
+        hostToken: this.store.hostToken,
+        hostPublicKeyB64,
+        protocolVersion: REMOTE_PROTOCOL_VERSION,
+        capabilities: [...REMOTE_CAPABILITIES],
+        minClientProtocolVersion: REMOTE_MIN_CLIENT_PROTOCOL_VERSION
+      }
     });
-    const key = randomBytes(32).toString("base64url");
-    const pairing: StoredPairing = {
-      key,
+    this.store.pairings[created.pairingId] = {
+      v: 2,
+      hostPublicKeyB64,
       createdAt: Date.now(),
       expiresAt: created.expiresAt,
       clientName: "",
       pairedAt: null,
       revoked: false
     };
-    this.store.pairings[created.pairingId] = pairing;
     this.writeStore();
-    this.connectPairing(created.pairingId, pairing);
-    // 端到端密钥放在 # 片段：浏览器不会把它发给中继
-    const url = `${cloudSession.getCloudUrl()}/v1/remote/pair?code=${encodeURIComponent(created.code)}#k=${key}`;
-    return { pairingId: created.pairingId, code: created.code, expiresAt: created.expiresAt, url };
+    this.connectPairing(created.pairingId, this.store.pairings[created.pairingId]);
+    // 宿主长期公钥放在 # 片段：浏览器不会把它发给中继，客户端据此 pin
+    const url = `${cloudSession.getCloudUrl()}/v1/remote/pair?code=${encodeURIComponent(created.code)}#pk=${Buffer.from(hostKey.publicKey).toString("base64url")}`;
+    return {
+      pairingId: created.pairingId,
+      code: created.code,
+      expiresAt: created.expiresAt,
+      url,
+      offerVersion: 2,
+      hostPublicKeyB64
+    };
   }
 
   public async revoke(pairingId: string): Promise<{ revoked: boolean }> {
@@ -487,6 +799,33 @@ class RemoteManager {
       // 中继侧撤销失败不影响本机：本地密钥已删，链路已断
       console.error(`[Remote] 中继侧撤销配对失败: ${String(err)}`);
       return { revoked: Boolean(local) };
+    }
+  }
+
+  /** 事件触发推送：只推给「已注册推送凭证且当前不在线」的配对（在线时手机自己弹本地通知） */
+  public async notifyEvent(event: Record<string, unknown>): Promise<void> {
+    const type = String(event.type ?? "");
+    const message =
+      type === "approval.required"
+        ? {
+            title: "需要审批",
+            body: String(event.summary ?? "桌面端等待你的确认"),
+            data: { type, taskId: String(event.taskId ?? ""), approvalId: String(event.approvalId ?? "") }
+          }
+        : type === "task.finished"
+          ? {
+              title: "任务已结束",
+              body: `状态：${String(event.status ?? "")}`,
+              data: { type, taskId: String(event.taskId ?? "") }
+            }
+          : null;
+    if (!message) return;
+
+    for (const [pairingId, pairing] of Object.entries(this.store.pairings)) {
+      if (pairing.revoked) continue;
+      if (this.links.get(pairingId)?.peerOnline) continue;
+      if (!pushManager.tokenOf(pairingId)) continue;
+      await pushManager.send(pairingId, message);
     }
   }
 
@@ -533,7 +872,8 @@ class RemoteManager {
       pairedAt: pairing.pairedAt,
       expiresAt: pairing.expiresAt,
       revoked: pairing.revoked,
-      online: Boolean(this.links.get(id)?.peerOnline)
+      online: Boolean(this.links.get(id)?.peerOnline),
+      protocol: pairing.v === 2 ? 2 : 1
     }));
 
     return {
@@ -544,7 +884,14 @@ class RemoteManager {
       deviceName: this.store.deviceName,
       connected: this.connected,
       lastError: this.lastError,
-      pairings
+      pairings,
+      protocolVersion: REMOTE_PROTOCOL_VERSION,
+      minClientProtocolVersion: REMOTE_MIN_CLIENT_PROTOCOL_VERSION,
+      capabilities: [...REMOTE_CAPABILITIES],
+      e2ee: {
+        hostPublicKeyFingerprint: readHostKeyFingerprint(daemonConfig.homeDir),
+        latchV2: this.isLatched()
+      }
     };
   }
 }

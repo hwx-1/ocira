@@ -143,7 +143,14 @@ export const EngineSettingsSchema = z.object({
     /** 允许远端处理审批（关闭后审批只能在桌面端处理） */
     allowApprovals: z.boolean().default(true),
     /** 开放给远端的工作区（留空 = 全部已注册项目） */
-    allowedProjects: z.array(z.string()).default([])
+    allowedProjects: z.array(z.string()).default([]),
+    /** 允许远端镜像交互终端并（凭输入租约）写入 */
+    allowTerminal: z.boolean().default(true),
+    /**
+     * 端到端加密模式：off = 配对只发 v1 静态密钥；on = 新配对走 v2 握手（已配对的 v1 设备仍可用）；
+     * only = 锁定 v2，拒绝一切 v1 帧（需在两个客户端都发版后再打开）
+     */
+    e2eeV2: z.enum(["off", "on", "only"]).default("off")
   }).default({})
 });
 

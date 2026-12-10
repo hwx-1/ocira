@@ -1,9 +1,10 @@
 import React, { useEffect, useRef, useState } from "react";
-import { ArrowUp, Bot, Folder, GitBranch, ImagePlus, Loader2, Mic, Monitor, Settings2, Sparkles, Square, X } from "lucide-react";
+import { ArrowUp, Bot, Folder, FolderPlus, GitBranch, Loader2, Mic, Monitor, Settings2, Sparkles, Square, X } from "lucide-react";
 import type { ExpertConfig, LogicalModel, TaskModelOption, UsageStats } from "@myagent/protocol-sdk";
 import { MODEL_GROUPS, modelUnavailableReason, taskModelName, taskModelSummary } from "../lib/task-models";
 import { usePrefs } from "../hooks/usePrefs";
 import { daemonRpc } from "../lib/daemon-rpc";
+import { canPickFolder, pickFolders } from "../lib/folder-picker";
 import { t } from "../lib/i18n";
 import { getVoiceState, startRecording, stopRecording, subscribeVoice, type VoiceState } from "../lib/voice";
 import { baseName } from "../lib/workspace-types";
@@ -24,6 +25,11 @@ export interface ComposerProps {
   placeholder: string;
   workspace: string;
   onWorkspaceChange: (v: string) => void;
+  /** 未选项目目录时的兜底目录（设置页「项目外任务目录」），仅用于提示文案 */
+  fallbackWorkspace?: string;
+  /** 附加根：与主目录共同访问的其它本机文件夹（各自独立 Git 仓库，直接访问原目录） */
+  extraRoots?: string[];
+  onExtraRootsChange?: (roots: string[]) => void;
   recentWorkspaces: string[];
   experts: ExpertConfig[];
   expertId: string;
@@ -64,6 +70,9 @@ export function Composer(props: ComposerProps) {
     placeholder,
     workspace,
     onWorkspaceChange,
+    fallbackWorkspace,
+    extraRoots = [],
+    onExtraRootsChange,
     recentWorkspaces,
     experts,
     expertId,
@@ -89,7 +98,6 @@ export function Composer(props: ComposerProps) {
   } = props;
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
-  const fileInputRef = useRef<HTMLInputElement>(null);
   const { prefs } = usePrefs();
   const sendShortcut = prefs.sendShortcut;
   const [pathDraft, setPathDraft] = useState(workspace);
@@ -97,6 +105,8 @@ export function Composer(props: ComposerProps) {
   const [contextTokens, setContextTokens] = useState<number | null>(null);
   const [voiceState, setVoiceState] = useState<VoiceState>(getVoiceState());
   const [voiceError, setVoiceError] = useState<string | null>(null);
+  /** 点击缩略图预览大图时的附件 id（Esc / 点击遮罩关闭） */
+  const [previewId, setPreviewId] = useState<string | null>(null);
 
   // 语音输入：订阅录音状态；热键识别结果通过事件注入（别的输入框有焦点时不抢）
   const latest = useRef({ value, onChange });
@@ -173,6 +183,15 @@ export function Composer(props: ComposerProps) {
   }, [value]);
 
   const hasImages = attachments.length > 0;
+  const previewAttachment = attachments.find((a) => a.id === previewId) ?? null;
+  useEffect(() => {
+    if (!previewId) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setPreviewId(null);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [previewId]);
   const selectedModel = taskModels?.find((model) => model.id === modelId);
   const autoAvailable = taskModels?.some((model) =>
     model.source === "official" && model.priceTier !== "premium" && !modelUnavailableReason(model, hasImages));
@@ -187,8 +206,52 @@ export function Composer(props: ComposerProps) {
     !attaching &&
     !modelIssue &&
     (!running || (mode === "followUp" && Boolean(queueWhileRunning))) &&
-    (value.trim().length > 0 || attachments.length > 0) &&
-    (mode === "followUp" || workspace.trim().length > 0);
+    (value.trim().length > 0 || attachments.length > 0);
+
+  /** 原生多选：未选主目录时第一个作为主目录，其余作为附加根；已选主目录则全部作为附加根 */
+  const browseFolders = async () => {
+    const picked = await pickFolders();
+    if (!picked || picked.length === 0) return;
+    const unique = [...new Set(picked.map((p) => p.trim()).filter(Boolean))];
+    if (!workspace.trim()) {
+      onWorkspaceChange(unique[0]);
+      onExtraRootsChange?.(unique.slice(1));
+      return;
+    }
+    const next = [...extraRoots];
+    for (const p of unique) {
+      if (p !== workspace.trim() && !next.includes(p)) next.push(p);
+    }
+    onExtraRootsChange?.(next);
+  };
+
+  /** 移除根目录：移除主目录时由剩余第一个附加根顶替 */
+  const removeRoot = (path: string) => {
+    if (path !== workspace.trim()) {
+      onExtraRootsChange?.(extraRoots.filter((p) => p !== path));
+      return;
+    }
+    const [next, ...rest] = extraRoots;
+    onWorkspaceChange(next ?? "");
+    onExtraRootsChange?.(rest);
+  };
+
+  /** 附加根提升为主目录，原主目录降为附加根 */
+  const promoteRoot = (path: string) => {
+    const primary = workspace.trim();
+    const rest = extraRoots.filter((p) => p !== path);
+    onWorkspaceChange(path);
+    onExtraRootsChange?.(primary ? [primary, ...rest] : rest);
+  };
+
+  const workspaceHint = mode !== "new"
+    ? null
+    : workspace.trim()
+      ? t("composer.workspaceHint.run", { name: baseName(workspace) })
+      : fallbackWorkspace?.trim()
+        ? t("composer.workspaceHint.fallback", { name: baseName(fallbackWorkspace) })
+        : t("composer.workspaceHint.home");
+  const showExtraRootRisk = mode === "new" && isolation === "worktree" && extraRoots.length > 0;
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (e.key !== "Enter" || e.nativeEvent.isComposing) return;
@@ -220,7 +283,7 @@ export function Composer(props: ComposerProps) {
 
   return (
     <div
-      className={`mx-auto w-full max-w-[760px] rounded-[20px] border bg-surface px-3 pt-2.5 pb-2 focus-within:border-fg-faint ${
+      className={`mx-auto w-full max-w-[760px] rounded-[22px] border bg-surface px-3.5 pt-3 pb-2.5 focus-within:border-fg-faint ${
         dragOver ? "border-accent shadow-[0_0_0_3px_rgba(0,0,0,0.06)]" : "border-line-strong shadow-[0_2px_10px_rgba(0,0,0,0.04)]"
       }`}
       onDragOver={(e) => {
@@ -242,9 +305,16 @@ export function Composer(props: ComposerProps) {
             <span
               className="relative inline-flex h-[52px] w-[52px] items-center justify-center overflow-hidden rounded-lg border border-line-strong bg-hover"
               key={a.id}
-              title={a.name}
+              title={`${a.name}（点击预览）`}
             >
-              <img src={a.dataURL} alt={a.name} className="h-full w-full object-cover" />
+              <button
+                type="button"
+                className="h-full w-full cursor-zoom-in"
+                title="预览图片"
+                onClick={() => setPreviewId(a.id)}
+              >
+                <img src={a.dataURL} alt={a.name} className="h-full w-full object-cover" />
+              </button>
               <button
                 type="button"
                 className="absolute top-0.5 right-0.5 flex h-4 w-4 items-center justify-center rounded-full bg-black/60 text-white"
@@ -262,87 +332,115 @@ export function Composer(props: ComposerProps) {
           )}
         </div>
       )}
-      <textarea
-        ref={textareaRef}
-        rows={1}
-        className="max-h-[200px] w-full resize-none border-0 bg-transparent px-1 py-0.5 text-[13px] leading-[1.6] text-fg outline-none placeholder:text-fg-faint disabled:opacity-50"
-        value={value}
-        placeholder={placeholder}
-        disabled={disabled}
-        onChange={(e) => onChange(e.target.value)}
-        onKeyDown={handleKeyDown}
-        onPaste={handlePaste}
-      />
-      <input
-        ref={fileInputRef}
-        type="file"
-        accept="image/png,image/jpeg,image/webp,image/gif"
-        multiple
-        className="hidden"
-        onChange={(e) => {
-          pickImages(Array.from(e.target.files ?? []));
-          e.target.value = "";
-        }}
-      />
-      <div className="mt-1.5 flex flex-wrap items-center gap-1">
-        <button
-          type="button"
-          className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-fg-muted hover:bg-hover disabled:opacity-50"
-          title="添加图片（粘贴 / 拖拽截图亦可）"
-          disabled={disabled || attaching}
-          onClick={() => fileInputRef.current?.click()}
+      {previewAttachment && (
+        <div
+          className="fixed inset-0 z-[80] flex items-center justify-center bg-black/60 p-6"
+          role="dialog"
+          aria-modal="true"
+          onClick={() => setPreviewId(null)}
         >
-          {attaching ? <Loader2 size={13} className="animate-spin" /> : <ImagePlus size={13} />}
-        </button>
-        <button
-          type="button"
-          className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-fg-muted hover:bg-hover disabled:opacity-50"
-          title={
-            voiceState === "recording" ? t("voice.recording") : voiceState === "transcribing" ? t("voice.transcribing") : t("voice.record")
-          }
-          disabled={disabled || voiceState === "transcribing"}
-          onClick={() => void toggleVoice()}
-        >
-          {voiceState === "recording" ? (
-            <span className="h-2.5 w-2.5 animate-pulse rounded-full bg-red" />
-          ) : voiceState === "transcribing" ? (
-            <Loader2 size={13} className="animate-spin" />
-          ) : (
-            <Mic size={13} />
-          )}
-        </button>
+          <img
+            src={previewAttachment.dataURL}
+            alt={previewAttachment.name}
+            className="max-h-full max-w-full rounded-lg shadow-lg"
+            onClick={(e) => e.stopPropagation()}
+          />
+        </div>
+      )}
+      {/* 上下文 chip 行（Codex 式）：项目目录 / 附加目录 / 执行专家 */}
+      <div className="mb-1.5 flex flex-wrap items-center gap-1.5">
         {mode === "followUp" ? (
-          <span className="flex h-7 min-w-0 max-w-[220px] items-center gap-1.5 rounded-full px-2 text-xs text-fg-faint" title={workspace}>
-            {isolation === "worktree" ? <GitBranch size={13} /> : <Monitor size={13} />}
+          <span
+            className="flex h-7 min-w-0 max-w-[220px] items-center gap-1.5 rounded-full border border-line bg-subtle px-2.5 text-[12px] text-fg-muted"
+            title={workspace}
+          >
+            <Folder size={13} className="shrink-0" />
             <span className="truncate">
               {isolation === "worktree" ? branchName ?? baseName(workspace) : baseName(workspace)}
             </span>
           </span>
         ) : (
           <Picker
-            icon={<Monitor size={13} />}
-            label={workspace.trim() ? baseName(workspace) : "选择项目目录"}
-            title={workspace || "输入本机项目绝对路径"}
+            variant="chip"
+            icon={<Folder size={13} />}
+            label={workspace.trim() ? baseName(workspace) : t("composer.pickFolder")}
+            title={workspace || t("composer.pickFolderTitle")}
           >
             {(close) => (
               <div className="p-1">
-                <div className="px-2 pt-1 pb-1.5 text-[11px] text-fg-faint">
-                  本机项目目录（绝对路径）
-                </div>
-                <input
-                  className="mb-1 w-full rounded-lg border border-line-strong bg-surface px-2 py-1.5 text-xs text-fg outline-none focus:border-amber-border"
-                  value={pathDraft}
-                  autoFocus
-                  placeholder="/path/to/project"
-                  onChange={(e) => setPathDraft(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" && pathDraft.trim()) {
-                      onWorkspaceChange(pathDraft.trim());
-                      close();
-                    }
-                  }}
-                />
-                {recentWorkspaces.length > 0 && <div className="px-2 pt-1.5 pb-1 text-[11px] text-fg-faint">最近项目</div>}
+                <div className="px-2 pt-1 pb-1.5 text-[11px] text-fg-faint">{t("composer.workspaceRoots")}</div>
+                {canPickFolder && (
+                  <button
+                    type="button"
+                    className="mb-1 flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[12.5px] text-fg hover:bg-hover"
+                    onClick={() => void browseFolders()}
+                  >
+                    <FolderPlus size={13} className="shrink-0 text-fg-faint" />
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate">{t("composer.pickFolder")}</span>
+                      <span className="block truncate text-[11px] text-fg-faint">{t("composer.pickFolderHint")}</span>
+                    </span>
+                  </button>
+                )}
+                {workspace.trim() && (
+                  <div className="flex items-center gap-1 rounded-lg bg-active px-2 py-1.5 text-[12.5px] text-fg">
+                    <Folder size={13} className="shrink-0 text-fg-faint" />
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate" title={workspace}>{baseName(workspace)}</span>
+                      <span className="block truncate text-[11px] text-fg-faint" title={workspace}>{workspace}</span>
+                    </span>
+                    <span className="shrink-0 text-[11px] text-fg-faint">{t("composer.primaryRoot")}</span>
+                    <button
+                      type="button"
+                      className="flex h-5 w-5 shrink-0 items-center justify-center rounded text-fg-faint hover:bg-hover hover:text-fg"
+                      title={t("composer.removeRoot")}
+                      onClick={() => removeRoot(workspace.trim())}
+                    >
+                      <X size={12} />
+                    </button>
+                  </div>
+                )}
+                {extraRoots.map((p) => (
+                  <div key={p} className="flex items-center gap-1 rounded-lg px-2 py-1.5 text-[12.5px] text-fg hover:bg-hover">
+                    <Folder size={13} className="shrink-0 text-fg-faint" />
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate" title={p}>{baseName(p)}</span>
+                      <span className="block truncate text-[11px] text-fg-faint" title={p}>{p}</span>
+                    </span>
+                    <button
+                      type="button"
+                      className="shrink-0 rounded px-1 text-[11px] text-fg-faint hover:bg-hover hover:text-fg"
+                      title={t("composer.makePrimary")}
+                      onClick={() => promoteRoot(p)}
+                    >
+                      {t("composer.makePrimary")}
+                    </button>
+                    <button
+                      type="button"
+                      className="flex h-5 w-5 shrink-0 items-center justify-center rounded text-fg-faint hover:bg-hover hover:text-fg"
+                      title={t("composer.removeRoot")}
+                      onClick={() => removeRoot(p)}
+                    >
+                      <X size={12} />
+                    </button>
+                  </div>
+                ))}
+                {!canPickFolder && (
+                  <input
+                    className="mt-1 mb-1 w-full rounded-lg border border-line-strong bg-surface px-2 py-1.5 text-xs text-fg outline-none focus:border-amber-border"
+                    value={pathDraft}
+                    autoFocus
+                    placeholder="/path/to/project"
+                    onChange={(e) => setPathDraft(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && pathDraft.trim()) {
+                        onWorkspaceChange(pathDraft.trim());
+                        close();
+                      }
+                    }}
+                  />
+                )}
+                {recentWorkspaces.length > 0 && <div className="px-2 pt-1.5 pb-1 text-[11px] text-fg-faint">{t("composer.recentProjects")}</div>}
                 {recentWorkspaces.map((p) => (
                   <MenuItem
                     key={p}
@@ -361,7 +459,64 @@ export function Composer(props: ComposerProps) {
             )}
           </Picker>
         )}
-
+        {mode === "new" && extraRoots.map((p) => (
+          <span
+            key={p}
+            className="flex h-7 min-w-0 max-w-[180px] items-center gap-1 rounded-full border border-line bg-subtle px-2.5 text-[12px] text-fg-muted"
+            title={p}
+          >
+            <Folder size={13} className="shrink-0" />
+            <span className="truncate">{baseName(p)}</span>
+            <button
+              type="button"
+              className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-fg-faint hover:bg-hover hover:text-fg"
+              title={t("composer.removeRoot")}
+              onClick={() => removeRoot(p)}
+            >
+              <X size={11} />
+            </button>
+          </span>
+        ))}
+        <Picker variant="chip" icon={<Bot size={13} />} label={expertLabel} title="选择执行专家">
+          {(close) => (
+            <>
+              <MenuItem
+                primary="自动匹配专家"
+                sub="由主控按任务语义路由"
+                selected={!expertId}
+                onClick={() => {
+                  onExpertChange("");
+                  close();
+                }}
+              />
+              {experts.map((ex) => (
+                <MenuItem
+                  key={ex.id}
+                  primary={ex.name}
+                  sub={ex.description}
+                  selected={ex.id === expertId}
+                  onClick={() => {
+                    onExpertChange(ex.id);
+                    close();
+                  }}
+                />
+              ))}
+            </>
+          )}
+        </Picker>
+      </div>
+      <textarea
+        ref={textareaRef}
+        rows={1}
+        className="max-h-[200px] min-h-[46px] w-full resize-none border-0 bg-transparent px-1 py-1 text-[13px] leading-[1.6] text-fg outline-none placeholder:text-fg-faint disabled:opacity-50"
+        value={value}
+        placeholder={placeholder}
+        disabled={disabled}
+        onChange={(e) => onChange(e.target.value)}
+        onKeyDown={handleKeyDown}
+        onPaste={handlePaste}
+      />
+      <div className="mt-2 flex items-center gap-1">
         {mode === "new" && (
           <Picker
             icon={<GitBranch size={13} />}
@@ -394,34 +549,6 @@ export function Composer(props: ComposerProps) {
             )}
           </Picker>
         )}
-
-        <Picker icon={<Bot size={13} />} label={expertLabel} title="选择执行专家">
-          {(close) => (
-            <>
-              <MenuItem
-                primary="自动匹配专家"
-                sub="由主控按任务语义路由"
-                selected={!expertId}
-                onClick={() => {
-                  onExpertChange("");
-                  close();
-                }}
-              />
-              {experts.map((ex) => (
-                <MenuItem
-                  key={ex.id}
-                  primary={ex.name}
-                  sub={ex.description}
-                  selected={ex.id === expertId}
-                  onClick={() => {
-                    onExpertChange(ex.id);
-                    close();
-                  }}
-                />
-              ))}
-            </>
-          )}
-        </Picker>
 
         <div className="flex-1" />
 
@@ -489,6 +616,24 @@ export function Composer(props: ComposerProps) {
           )}
         </Picker>
 
+        <button
+          type="button"
+          className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-fg-muted hover:bg-hover disabled:opacity-50"
+          title={
+            voiceState === "recording" ? t("voice.recording") : voiceState === "transcribing" ? t("voice.transcribing") : t("voice.record")
+          }
+          disabled={disabled || voiceState === "transcribing"}
+          onClick={() => void toggleVoice()}
+        >
+          {voiceState === "recording" ? (
+            <span className="h-2.5 w-2.5 animate-pulse rounded-full bg-red" />
+          ) : voiceState === "transcribing" ? (
+            <Loader2 size={13} className="animate-spin" />
+          ) : (
+            <Mic size={13} />
+          )}
+        </button>
+
         {mode === "followUp" && running ? (
           <button
             type="button"
@@ -517,6 +662,8 @@ export function Composer(props: ComposerProps) {
           </button>
         )}
       </div>
+      {workspaceHint && !disabled && <p className="mt-1 px-1 text-[11.5px] text-fg-faint" role="status">{workspaceHint}</p>}
+      {showExtraRootRisk && !disabled && <p className="mt-1 px-1 text-[11.5px] text-amber" role="status">{t("composer.extraRootRisk")}</p>}
       {modelIssue && !disabled && !running && <p className="mt-1 px-1 text-[11.5px] text-fg-muted" role="status">{modelIssue}</p>}
       {voiceError && <p className="mt-1 px-1 text-[11.5px] text-red" role="status">{voiceError}</p>}
     </div>

@@ -37,10 +37,13 @@ function realpathOrSelf(p: string): string {
 
 export function buildSeatbeltProfile(opts: {
   workspaceRoot: string;
+  /** 附加根（多根工作区）：与主根同等放行写权限 */
+  extraRoots?: string[];
   mode: Exclude<SandboxMode, "full-access">;
   allowNetwork: boolean;
 }): string {
   const workspace = realpathOrSelf(path.resolve(opts.workspaceRoot));
+  const extras = (opts.extraRoots ?? []).map((root) => realpathOrSelf(path.resolve(root)));
   const tmpDir = realpathOrSelf(os.tmpdir());
 
   // 终端与基础设备：node-pty 下 shell 需要写 /dev/ttysN 才能回显输出
@@ -65,7 +68,7 @@ export function buildSeatbeltProfile(opts: {
   }
 
   if (opts.mode === "workspace-write") {
-    const writableRoots = [workspace, tmpDir, "/private/tmp"];
+    const writableRoots = [workspace, ...extras, tmpDir, "/private/tmp"];
     for (const root of writableRoots) {
       lines.push(`(allow file-write* (subpath "${sbEscape(root)}"))`);
     }
@@ -87,12 +90,13 @@ export interface SandboxedSpawn {
 export function wrapWithSeatbelt(
   shell: string,
   shellArgs: string[],
-  opts: { workspaceRoot: string; mode: SandboxMode; allowNetwork: boolean }
+  opts: { workspaceRoot: string; extraRoots?: string[]; mode: SandboxMode; allowNetwork: boolean }
 ): SandboxedSpawn | null {
   if (opts.mode === "full-access" || !isSeatbeltAvailable()) return null;
 
   const profile = buildSeatbeltProfile({
     workspaceRoot: opts.workspaceRoot,
+    extraRoots: opts.extraRoots,
     mode: opts.mode,
     allowNetwork: opts.allowNetwork
   });
