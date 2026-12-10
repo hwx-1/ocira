@@ -6,10 +6,47 @@ import path from "node:path";
 import { createInterface } from "node:readline";
 import { WebSocketServer, WebSocket } from "ws";
 import type { CoreMessage } from "ai";
-import { AUTH_RPC_ERRORS, ChatSendInputSchema, RpcRequestSchema, TaskModelChoiceSchema, type BotInfo, type GroupInfo, type GroupMemberState, type SystemToolName } from "@myagent/protocol-sdk";
+import { tool } from "ai";
+import { z } from "zod";
+import {
+  AUTH_RPC_ERRORS,
+  ChatSendInputSchema,
+  NOT_IMPLEMENTED_RPC_ERROR,
+  REMOTE_ERRORS,
+  RpcRequestSchema,
+  TaskModelChoiceSchema,
+  TaskStartParamsSchema,
+  type BotInfo,
+  type GroupInfo,
+  type GroupMemberState,
+  type MailboxMessage,
+  type RunDetail,
+  type RunInfo,
+  type RunTaskInfo,
+  type SystemToolName,
+  type TaskModelChoice,
+  type WorkerAuditEntry,
+  type WorkerInfo,
+  type WorkerInstruction,
+  type WorkerReadResult,
+  type WorkerState,
+  type WorkerTranscriptItem,
+  type WorkerWaitResult
+} from "@myagent/protocol-sdk";
 import { AuthRpcError, authService } from "../auth/service.js";
 import { daemonConfig } from "../config.js";
-import { daemonDb, type BotRow, type GroupRow, type TaskRow } from "../db/sqlite.js";
+import {
+  daemonDb,
+  type BotRow,
+  type GroupRow,
+  type MailboxMessageRow,
+  type RunRow,
+  type RunTaskRow,
+  type TaskRow,
+  type WorkerAuditRow,
+  type WorkerInstructionRow,
+  type WorkerRow
+} from "../db/sqlite.js";
 import { expertRegistry } from "../experts/loader.js";
 import { modelPool } from "../model-pool/gateway.js";
 import { scanLocalAgents } from "../model-pool/local-agents.js";
@@ -32,6 +69,7 @@ import {
 } from "../sandbox/git-worktree.js";
 import { PtySandboxRunner } from "../sandbox/pty-runner.js";
 import { TerminalManager } from "../terminal/sessions.js";
+import { WorkerCliRuntime } from "../workers/cli-runtime.js";
 import {
   draftCommitMessage,
   draftPullRequest,
@@ -63,12 +101,53 @@ import { createComputerUseTools, detectComputerPermissions, frontAppBundleId, ty
 import { cloudSession } from "../system/cloud-session.js";
 import { engineSettings } from "../system/settings.js";
 import { remoteManager } from "../system/remote.js";
+import { remoteStream } from "../system/remote-stream.js";
+import { terminalLeases } from "../system/terminal-lease.js";
+import { pushManager } from "../system/push.js";
+import { SnapshotStore, buildTaskListSync } from "../system/remote-sync.js";
 import { importExternalSession, scanExternalSessions, type ExternalTool } from "../system/history-import.js";
 
 interface PendingApproval {
   resolve: (decision: ApprovalDecision) => void;
   taskId: string;
   timer?: NodeJS.Timeout;
+}
+
+/** 二期（experimental）能力被调用时抛出：客户端据此提示「暂未支持」而不是参数错误 */
+class NotImplementedError extends Error {
+  public readonly code = NOT_IMPLEMENTED_RPC_ERROR;
+  constructor(message: string) {
+    super(message);
+    this.name = "NotImplementedError";
+  }
+}
+
+/** 会引起 worker 状态变化的任务事件（其余过程流不触发状态广播，避免刷屏） */
+const WORKER_STATUS_EVENTS = new Set([
+  "task.queued",
+  "task.started",
+  "task.finished",
+  "task.follow_up",
+  "approval.required",
+  "approval.resolved"
+]);
+
+/** 邮箱唤醒语义：仅这三类消息驱动对方；status / worker_done / escalation 只留痕不唤醒 */
+const WAKING_MAILBOX_TYPES = new Set(["question", "handoff", "dispatch"]);
+
+/** 邮箱允许的消息类型（不做 decision_gate：审批复用现有三档流） */
+const MAILBOX_TYPES = ["status", "question", "dispatch", "handoff", "worker_done", "escalation"] as const;
+
+/** cli 运行时：静默多久视为 TUI 空闲（回合结束） */
+const CLI_IDLE_MS = 1500;
+/** cli 运行时：单回合最长等待；超时按失败结算，不自动重试 */
+const CLI_TURN_TIMEOUT_MS = 10 * 60_000;
+
+/** worker.wait 等待者：按等待目标（回合结束 / worker 退出）分别唤醒 */
+interface WorkerWaiter {
+  kind: "turn_complete" | "exit";
+  resolve: (outcome: "turn_complete" | "exit") => void;
+  timer: NodeJS.Timeout;
 }
 
 /** 给工具的 execute 包一层：记录调用次数（用量分析「工具活动」）+ 跑 pre/post-tool 钩子；统计失败不影响工具本身 */
@@ -163,10 +242,21 @@ export class DaemonControlHub {
   private authedSockets = new Map<WebSocket, string>();
   /** 远程操作配对进来的连接：配对即授权（能力范围由远程同步范围白名单约束） */
   private trustedSockets = new WeakSet<WebSocket>();
+  /** 远控连接 -> 配对 id（事件流背压 / 订阅归属用） */
+  private remotePairingIds = new WeakMap<WebSocket, string>();
+  /** 远控连接 -> 已 attach 的终端 id（只向该连接推送这些终端的输出） */
+  private remoteTerminals = new WeakMap<WebSocket, Set<string>>();
+  /** 任务列表快照缓存（远控「快照 + 行增量」同步用） */
+  private taskSnapshots = new SnapshotStore();
+  private rowsChangedTimer: NodeJS.Timeout | null = null;
+  private pendingChangedIds = new Set<string>();
+  private pendingRemovedIds = new Set<string>();
   private pendingApprovals = new Map<string, PendingApproval>();
   private activeChats = new Map<string, ActiveChat>();
   private ptyRunner: PtySandboxRunner;
   private terminals: TerminalManager;
+  /** cli 运行时（外部 agent + 真 PTY） */
+  private cliRuntime: WorkerCliRuntime;
   private orchestrator: MultiExpertDagOrchestrator;
   private jobManager: BackgroundJobManager;
   private keepAwake = new KeepAwake();
@@ -179,6 +269,14 @@ export class DaemonControlHub {
   private queueClaims = new Map<WebSocket, Set<string>>();
   /** 群聊派发的任务 -> 归属群与机器人（任务事件聚合进群消息流的事实来源） */
   private groupTasks = new Map<string, { groupId: string; botId: string }>();
+  /** worker 当前执行中的指令 id（回合结算时据此落指令状态并投递 worker_done） */
+  private workerCurrentInstruction = new Map<string, number>();
+  /** worker 起轮互斥标记：避免并发 instruct / continue 重复起轮 */
+  private workerStarting = new Set<string>();
+  /** worker.wait 等待者（按 worker + 等待目标分组） */
+  private workerWaiters = new Map<string, Set<WorkerWaiter>>();
+  /** Run 推进互斥：同一 Run 同时只允许一个 pump（避免重复派发） */
+  private runPumping = new Set<string>();
 
   /** 端口绑定结果：true = 启动成功；false = 端口被占用（已有实例）或启动失败 */
   public ready: Promise<boolean>;
@@ -241,6 +339,9 @@ export class DaemonControlHub {
     // 交互式终端：输出以事件流广播；进程退出时兜底清理，避免遗留 PTY 子进程
     this.terminals = new TerminalManager((event) => this.broadcast(event));
     process.on("exit", () => this.terminals.closeAll());
+    // cli 运行时：worker 的外部 agent PTY（输出走 worker.output，不进任务事件缓冲）
+    this.cliRuntime = new WorkerCliRuntime((event) => this.emit(event));
+    process.on("exit", () => this.cliRuntime.stopAll());
     // 后台长命令 job：与任务共用防休眠引用计数
     this.jobManager = new BackgroundJobManager(
       (event) => this.broadcast(event),
@@ -248,26 +349,103 @@ export class DaemonControlHub {
     );
     this.orchestrator = new MultiExpertDagOrchestrator({
       broadcast: (event) => this.broadcast(event),
-      getAllSystemTools: (workspaceRoot, taskId, abortSignal) => {
-        const fsTools = createWorkspaceTools(workspaceRoot, taskId, (req) => this.requestApproval(req), abortSignal);
+      getAllSystemTools: (roots, taskId, abortSignal) => {
+        const { primary, extra } = roots;
+        const fsTools = createWorkspaceTools(roots, taskId, (req) => this.requestApproval(req), abortSignal);
         const tools = {
           ...fsTools,
-          "pty.execCommand": this.ptyRunner.createExecTool(workspaceRoot, taskId, this.jobManager, abortSignal),
-          ...this.jobManager.createTools(workspaceRoot, taskId),
+          "pty.execCommand": this.ptyRunner.createExecTool(primary, taskId, this.jobManager, abortSignal, extra),
+          ...this.jobManager.createTools(primary, taskId),
           // 电脑操控（设置页「电脑操控」）：开关关闭 / 未授权应用 / 未审批都会在工具内部拒绝
-          ...createComputerUseTools(taskId, (req) => this.requestApproval(req), abortSignal, workspaceRoot),
+          ...createComputerUseTools(taskId, (req) => this.requestApproval(req), abortSignal, primary),
           ...createQueueTools(
             {
               spawn: (p) => this.spawnSubTask(p),
               query: (currentTaskId, targetTaskId) => this.queryTaskStatus(currentTaskId, targetTaskId)
             },
-            workspaceRoot,
+            primary,
             taskId
-          )
+          ),
+          // worker 邮箱（一期最小集）：向协调者提问，非阻塞，投递后本轮继续
+          "worker.ask": tool({
+            description: "向协调者（用户 / 桌面端）提问并留痕到 worker 邮箱；非阻塞，本轮继续执行，等待答复后由协调者追加指令",
+            parameters: z.object({
+              question: z.string().describe("要问协调者的问题"),
+              subject: z.string().optional().describe("问题标题（可选）")
+            }),
+            execute: async ({ question, subject }) => this.askFromTask(taskId, question, subject)
+          }),
+          // 完整邮箱（二期）：worker ↔ worker / 协调者
+          "worker.message": tool({
+            description:
+              "向其他 worker 或协调者发邮箱消息（只追加）。to 支持 coordinator、worker:<id>、@all、@idle、@worktree:<id>；type = status | question | dispatch | handoff | worker_done | escalation，其中仅 question / handoff / dispatch 会唤醒对方",
+            parameters: z.object({
+              to: z.string().describe("收件地址：coordinator | worker:<id> | @all | @idle | @worktree:<id>"),
+              type: z.enum(["status", "question", "dispatch", "handoff", "worker_done", "escalation"]),
+              subject: z.string().optional(),
+              body: z.string(),
+              delivery: z.enum(["queue", "immediate"]).optional()
+            }),
+            execute: async (args) => {
+              const task = daemonDb.getTask(taskId);
+              if (!task?.workerId) return { error: "当前任务不属于任何 worker，无法使用 worker 邮箱" };
+              return this.sendMailbox({ fromWorkerId: task.workerId, ...args });
+            }
+          }),
+          "worker.inbox": tool({
+            description: "读取发给本 worker 的邮箱消息（peek，不标记已处理）；wait=true 时挂起当前回合直到有新消息或超时",
+            parameters: z.object({
+              pendingOnly: z.boolean().optional(),
+              limit: z.number().optional(),
+              wait: z.boolean().optional(),
+              timeoutMs: z.number().optional()
+            }),
+            execute: async ({ pendingOnly, limit, wait, timeoutMs }) => {
+              const task = daemonDb.getTask(taskId);
+              if (!task?.workerId) return { messages: [] };
+              const addr = `worker:${task.workerId}`;
+              const read = () =>
+                daemonDb
+                  .listMailboxMessages({ to: addr, pendingOnly: pendingOnly === true, limit: limit ?? 50 })
+                  .map((r) => this.mailboxView(r));
+              if (!wait) return { messages: read() };
+              const baseline = read().reduce((max, m) => Math.max(max, m.id), 0);
+              const deadline = Date.now() + Math.max(500, Math.min(600_000, timeoutMs ?? 120_000));
+              while (Date.now() < deadline) {
+                await new Promise((resolve) => setTimeout(resolve, 500));
+                const now = read();
+                if (now.some((m) => m.id > baseline)) return { messages: now, waited: true };
+              }
+              return { messages: read(), waited: true, timedOut: true };
+            }
+          }),
+          // 协调者能力（二期阶段 4）：挂起当前回合等另一个 worker 结算 / TUI 空闲 / 退出
+          "worker.wait": tool({
+            description:
+              "等待另一个 worker 的回合结束 / TUI 空闲 / 退出（协调者用）：会挂起当前回合直到目标结算或超时；不能等待自己",
+            parameters: z.object({
+              workerId: z.string().describe("目标 worker id"),
+              for: z.enum(["turn_complete", "tui-idle", "exit"]).optional(),
+              timeoutMs: z.number().optional()
+            }),
+            execute: async ({ workerId: targetId, for: kind, timeoutMs }) => {
+              const self = daemonDb.getTask(taskId)?.workerId ?? null;
+              if (self && self === targetId) return { error: "不能等待自己" };
+              const target = daemonDb.getWorker(targetId);
+              if (!target) return { error: `worker 不存在: ${targetId}` };
+              const cap = Math.max(1000, Math.min(600_000, timeoutMs ?? 120_000));
+              if (target.agent_kind === "cli" && kind !== "exit") {
+                const waited = await this.cliRuntime.waitForIdle(targetId, CLI_IDLE_MS, cap);
+                return { workerId: targetId, outcome: waited === "idle" ? "tui_idle" : waited };
+              }
+              const outcome = await this.waitForWorker(targetId, kind === "exit" ? "exit" : "turn_complete", cap);
+              return { workerId: targetId, outcome };
+            }
+          })
         } as Record<string, any>;
         // 统一在这里包一层：记录工具调用次数（用量分析「工具活动」）+ 跑工具钩子，统计失败不影响执行
         return Object.fromEntries(
-          Object.entries(tools).map(([name, entry]) => [name, countToolCalls(entry, taskId, name, workspaceRoot)])
+          Object.entries(tools).map(([name, entry]) => [name, countToolCalls(entry, taskId, name, primary)])
         ) as Record<SystemToolName, any>;
       }
     });
@@ -324,8 +502,9 @@ export class DaemonControlHub {
    * 接入一条非 WebSocket 传输的连接（远程操作配对客户端）。
    * 与 stdio 虚拟客户端同路：直接向 wss 投递 connection 事件，RPC 分发逻辑完全复用。
    */
-  public attachClient(client: WebSocket, opts?: { trusted?: boolean; remoteAddress?: string }) {
+  public attachClient(client: WebSocket, opts?: { trusted?: boolean; remoteAddress?: string; pairingId?: string }) {
     if (opts?.trusted) this.trustedSockets.add(client);
+    if (opts?.pairingId) this.remotePairingIds.set(client, opts.pairingId);
     this.wss.emit("connection", client, { socket: { remoteAddress: opts?.remoteAddress ?? "virtual" } });
   }
 
@@ -353,17 +532,64 @@ export class DaemonControlHub {
       } catch (err) {
         console.error(`[Daemon] 群事件聚合失败（不影响广播）: ${String(err)}`);
       }
+      // worker 任务：关键状态跃迁同步 worker 状态（过程流不触发）
+      try {
+        this.relayWorkerEvent(event.taskId, outbound);
+      } catch (err) {
+        console.error(`[Daemon] worker 状态同步失败（不影响广播）: ${String(err)}`);
+      }
+      // 远控列表同步：任务 / 工作树状态变化后合并提示一次，客户端据此拉一次增量
+      const type = String(event.type ?? "");
+      if (type.startsWith("task.") || type.startsWith("worktree.")) {
+        this.scheduleRowsChanged(event.taskId, false);
+      }
     }
     this.emit(outbound);
+    // 手机不在线时由宿主直接推一次（在线时手机自己弹本地通知，避免重复）
+    const eventType = String(event.type ?? "");
+    if (eventType === "approval.required" || eventType === "task.finished") {
+      void remoteManager.notifyEvent(event);
+    }
+  }
+
+  /** 合并 250ms 内的任务行变化，下发一条 remote.rows_changed（只是提示，权威仍是快照行） */
+  private scheduleRowsChanged(taskId: string, removed: boolean) {
+    if (removed) this.pendingRemovedIds.add(taskId);
+    else this.pendingChangedIds.add(taskId);
+    if (this.rowsChangedTimer) return;
+    this.rowsChangedTimer = setTimeout(() => {
+      this.rowsChangedTimer = null;
+      const changedIds = [...this.pendingChangedIds];
+      const removedIds = [...this.pendingRemovedIds];
+      this.pendingChangedIds.clear();
+      this.pendingRemovedIds.clear();
+      this.emit({
+        type: "remote.rows_changed",
+        scope: "active",
+        snapshotId: this.taskSnapshots.latestId("active") ?? "",
+        changedIds,
+        removedIds
+      });
+    }, 250);
   }
 
   /** 仅广播不持久化（群消息/成员状态等已有独立持久化通道的事件） */
   private emit(event: Record<string, unknown>) {
     const payload = JSON.stringify({ jsonrpc: "2.0", method: "daemon.event", params: event });
+    const seq = typeof event.seq === "number" ? event.seq : undefined;
+    const type = String(event.type ?? "");
+    const terminalId = String(event.terminalId ?? "");
+    const terminalEvent = type === "terminal.output" || type === "terminal.exit";
     for (const client of this.clients) {
-      if (client.readyState === WebSocket.OPEN && this.isAuthed(client)) {
-        client.send(payload);
+      if (client.readyState !== WebSocket.OPEN || !this.isAuthed(client)) continue;
+      const pairingId = this.remotePairingIds.get(client);
+      if (pairingId) {
+        // 远控只收到自己 attach 的终端输出，其他终端内容不外泄
+        if (terminalEvent && !this.remoteTerminals.get(client)?.has(terminalId)) continue;
+        remoteStream.deliver(pairingId, client, payload, seq);
+        continue;
       }
+      client.send(payload);
     }
   }
 
@@ -548,7 +774,7 @@ export class DaemonControlHub {
   public requestApproval(params: {
     taskId: string;
     riskLevel: "medium" | "high";
-    actionType: "pty.execCommand" | "fs.writeFile" | ComputerActionType;
+    actionType: "pty.execCommand" | "fs.writeFile" | "terminal.input" | ComputerActionType;
     summary: string;
     payload: { command?: string; filePath?: string; unifiedDiff?: string };
   }): Promise<ApprovalDecision> {
@@ -567,7 +793,7 @@ export class DaemonControlHub {
     const outcome = forced
       ? { decision: "ask" as const, reason: "电脑操控强制审批" }
       : decideApproval({
-          actionType: params.actionType as "pty.execCommand" | "fs.writeFile",
+          actionType: params.actionType as "pty.execCommand" | "fs.writeFile" | "terminal.input",
           riskLevel: params.riskLevel,
           command: params.payload.command,
           filePath: params.payload.filePath
@@ -641,6 +867,10 @@ export class DaemonControlHub {
       ws.on("close", () => {
         this.clients.delete(ws);
         this.authedSockets.delete(ws);
+        // 远控连接断开：释放它持有的输入租约与终端挂载
+        const pairingId = this.remotePairingIds.get(ws);
+        if (pairingId) terminalLeases.releaseAll(pairingId);
+        this.remoteTerminals.delete(ws);
         // ws 模式下最后一个客户端断开：交互式终端失去宿主，统一关闭避免遗留 PTY 子进程
         if (this.transport === "ws" && this.clients.size === 0) this.terminals.closeAll();
         // 该客户端断开时终止其名下所有进行中的对话流，避免空转烧 Token
@@ -1129,36 +1359,24 @@ export class DaemonControlHub {
             const userMsg = daemonDb.appendGroupMessage({ groupId, sender: "user", botId: null, kind: "text", content, taskId: null, meta: null });
             this.emit({ type: "group.message", groupId, message: userMsg });
             const groupCtx = this.buildGroupContext(groupId);
-            const dispatches: { botId: string; botName: string; taskId: string; status: string }[] = [];
+            const dispatches: { botId: string; botName: string; workerId: string; taskId: string; status: string }[] = [];
             for (const bot of bots.filter((b) => targets.includes(b))) {
-              const taskId = `task_${randomUUID().slice(0, 8)}`;
               try {
-                let worktree: WorktreeInfo | null = null;
-                if (group.isolation === "worktree") worktree = createWorktree(group.project_path, taskId);
-                daemonDb.createTask({
-                  id: taskId,
-                  prompt: content,
-                  workspacePath: group.project_path,
-                  isolation: group.isolation,
-                  worktreePath: worktree?.worktreePath,
-                  branchName: worktree?.branch,
-                  baseRef: worktree?.baseRef,
-                  worktreeState: worktree ? "active" : undefined,
-                  expertId: bot.expert_id,
-                  groupId,
-                  botId: bot.id
-                });
-                this.groupTasks.set(taskId, { groupId, botId: bot.id });
-                if (worktree) {
-                  this.broadcast({ type: "worktree.created", taskId, worktreePath: worktree.worktreePath, branch: worktree.branch, baseRef: worktree.baseRef });
-                }
                 const memory = buildMemoryContext(path.resolve(group.project_path), bot.id);
                 const persona = bot.persona ? `【你的角色设定（Soul）】\n${bot.persona}\n\n` : "";
                 const directives = buildDirectives();
                 const effectivePrompt = `${persona}${memory ? `${memory}\n\n` : ""}${directives ? `${directives}\n\n` : ""}${groupCtx}【群聊任务指令】${content}`;
                 const modelSelection = bot.preferred_model_id ? { preferredModelId: bot.preferred_model_id, strict: false } : undefined;
-                const status = this.launchTask(taskId, effectivePrompt, worktree?.worktreePath ?? group.project_path, bot.expert_id, modelSelection, 1, []);
-                dispatches.push({ botId: bot.id, botName: bot.name, taskId, status });
+                // 每个 bot 一个 worker：强制独立 worktree（不共享、不落主工作区），首条指令即第 1 轮
+                const dispatched = this.dispatchWorker({
+                  groupId,
+                  bot,
+                  projectPath: group.project_path,
+                  prompt: content,
+                  effectivePrompt,
+                  modelSelection
+                });
+                dispatches.push({ botId: bot.id, botName: bot.name, workerId: dispatched.workerId, taskId: dispatched.taskId, status: dispatched.status });
               } catch (err) {
                 // 单个机器人派发失败不阻断其他成员：失败原因作为系统消息落群
                 const message = daemonDb.appendGroupMessage({
@@ -1171,10 +1389,330 @@ export class DaemonControlHub {
                   meta: { error: err instanceof Error ? err.message : String(err) }
                 });
                 this.emit({ type: "group.message", groupId, message });
-                dispatches.push({ botId: bot.id, botName: bot.name, taskId, status: "failed" });
+                dispatches.push({ botId: bot.id, botName: bot.name, workerId: "", taskId: "", status: "failed" });
               }
             }
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { groupId, messageId: userMsg.id, dispatches } }));
+          } else if (method === "worker.list") {
+            const workers = daemonDb
+              .listWorkers({
+                groupId: params.groupId ? String(params.groupId) : undefined,
+                includeReleased: params.includeReleased === true,
+                limit: Number(params.limit || 200)
+              })
+              .map((row) => this.workerView(row));
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: workers }));
+          } else if (method === "worker.show") {
+            const worker = this.requireWorker(String(params.workerId || ""));
+            const limit = Number(params.limit || 100);
+            ws.send(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id,
+                result: {
+                  worker: this.workerView(worker),
+                  instructions: daemonDb.listWorkerInstructions(worker.id, limit).map((r) => this.instructionView(r)),
+                  audit: daemonDb.listWorkerAudit(worker.id, limit).map((r) => this.auditView(r)),
+                  mailbox: daemonDb.listMailboxMessages({ workerId: worker.id, limit }).map((r) => this.mailboxView(r))
+                }
+              })
+            );
+          } else if (method === "worker.read") {
+            const worker = this.requireWorker(String(params.workerId || ""));
+            if (params.source === "screen") {
+              const screen = this.cliRuntime.screen(worker.id, Number(params.maxLines || 200));
+              if (screen === null) {
+                throw new Error("该 worker 没有可用的屏幕帧（仅 cli 运行时提供；内置运行时请用转录读取）");
+              }
+              const bytes = this.cliRuntime.info(worker.id)?.outputBytes ?? 0;
+              const screenResult: WorkerReadResult = {
+                workerId: worker.id,
+                source: "screen",
+                items: [],
+                screen,
+                oldestCursor: 0,
+                nextCursor: bytes,
+                latestCursor: bytes,
+                truncated: false,
+                limited: false
+              };
+              ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: screenResult }));
+              return;
+            }
+            const result = this.readWorkerTranscript(worker, Number(params.cursor || 0), Math.max(1, Math.min(500, Number(params.limit || 200))));
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result }));
+          } else if (method === "worker.wait") {
+            const worker = this.requireWorker(String(params.workerId || ""));
+            const timeoutMs = Math.max(1000, Math.min(55_000, Number(params.timeoutMs ?? 30_000)));
+            let outcome: WorkerWaitResult["outcome"];
+            if (params.for === "tui-idle") {
+              // cli 运行时：静默 idleMs 视为 TUI 空闲（回合结束）
+              const idleMs = Math.max(200, Number(params.idleMs ?? 1500));
+              const waited = await this.cliRuntime.waitForIdle(worker.id, idleMs, timeoutMs);
+              outcome = waited === "idle" ? "tui_idle" : waited === "exit" ? "exit" : "timed_out";
+            } else {
+              const kind: "turn_complete" | "exit" = params.for === "exit" ? "exit" : "turn_complete";
+              const view = this.workerView(worker);
+              const busy = view.state === "running" || view.state === "queued" || view.state === "awaiting_approval";
+              if (kind === "exit" && worker.released_at) outcome = "exit";
+              else if (kind === "turn_complete" && !busy) outcome = "turn_complete";
+              else outcome = await this.waitForWorker(worker.id, kind, timeoutMs);
+            }
+            const latest = this.workerView(daemonDb.getWorker(worker.id)!);
+            const result: WorkerWaitResult = { workerId: worker.id, outcome, state: latest.state, round: latest.round };
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result }));
+          } else if (method === "worker.instruct") {
+            const workerId = String(params.workerId || "");
+            const result = await this.instructWorker(workerId, {
+              prompt: String(params.prompt || ""),
+              source: params.source === "coordinator" || params.source === "run" ? params.source : "user",
+              requestId: params.requestId ? String(params.requestId) : null,
+              expertId: params.expertId ? String(params.expertId) : undefined,
+              attachmentIds: Array.isArray(params.attachmentIds) ? params.attachmentIds.map(String) : [],
+              modelChoice: params.modelChoice !== undefined ? TaskModelChoiceSchema.parse(params.modelChoice) : undefined,
+              actor: params.actor ? String(params.actor) : "user"
+            });
+            ws.send(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id,
+                result: { workerId, instruction: result.instruction, position: result.position, duplicated: result.duplicated }
+              })
+            );
+          } else if (method === "worker.override") {
+            const result = await this.overrideWorker(String(params.workerId || ""), {
+              prompt: String(params.prompt || ""),
+              reason: params.reason ? String(params.reason) : undefined,
+              actor: params.actor ? String(params.actor) : "user",
+              requestId: params.requestId ? String(params.requestId) : null
+            });
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result }));
+          } else if (method === "worker.interrupt") {
+            const worker = this.requireWorker(String(params.workerId || ""));
+            daemonDb.setWorkerFlags(worker.id, { paused: true });
+            daemonDb.appendWorkerAudit({
+              workerId: worker.id,
+              action: "interrupt",
+              actor: params.actor ? String(params.actor) : "user",
+              reason: params.reason ? String(params.reason) : null
+            });
+            const interrupted =
+              worker.agent_kind === "cli"
+                ? this.abortCliTurn(worker)
+                : worker.task_id
+                  ? this.abortWorkerRound(worker.task_id)
+                  : false;
+            this.emitWorkerStatus(worker.id);
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { workerId: worker.id, interrupted, paused: true } }));
+          } else if (method === "worker.stop") {
+            const result = this.stopWorker(String(params.workerId || ""), {
+              reason: params.reason ? String(params.reason) : undefined,
+              actor: params.actor ? String(params.actor) : "user"
+            });
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result }));
+          } else if (method === "worker.abandon") {
+            const worker = this.requireWorker(String(params.workerId || ""));
+            const cancelled = daemonDb.cancelQueuedWorkerInstructions(worker.id);
+            daemonDb.appendWorkerAudit({
+              workerId: worker.id,
+              action: "abandon",
+              actor: params.actor ? String(params.actor) : "user",
+              reason: params.reason ? String(params.reason) : null
+            });
+            const interrupted =
+              worker.agent_kind === "cli"
+                ? this.abortCliTurn(worker)
+                : worker.task_id
+                  ? this.abortWorkerRound(worker.task_id)
+                  : false;
+            if (worker.agent_kind === "cli") this.cliRuntime.stop(worker.id);
+            this.releaseWorker(worker.id, params.reason ? String(params.reason) : "abandon");
+            ws.send(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id,
+                result: { workerId: worker.id, abandoned: true, cancelledInstructions: cancelled, interrupted }
+              })
+            );
+          } else if (method === "worker.release") {
+            const worker = this.requireWorker(String(params.workerId || ""));
+            if (worker.task_id && this.activeTasks.has(worker.task_id)) {
+              throw new Error("worker 仍在执行回合，请先 stop / interrupt 再释放");
+            }
+            if (worker.agent_kind === "cli" && this.workerCurrentInstruction.has(worker.id)) {
+              throw new Error("worker 仍在执行回合，请先 stop / interrupt 再释放");
+            }
+            const cancelled = daemonDb.cancelQueuedWorkerInstructions(worker.id);
+            daemonDb.appendWorkerAudit({
+              workerId: worker.id,
+              action: "release",
+              actor: params.actor ? String(params.actor) : "user",
+              reason: params.reason ? String(params.reason) : null
+            });
+            if (worker.agent_kind === "cli") this.cliRuntime.stop(worker.id);
+            this.releaseWorker(worker.id, params.reason ? String(params.reason) : "release");
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { workerId: worker.id, released: true, cancelledInstructions: cancelled } }));
+          } else if (method === "worker.keepOpen") {
+            const worker = this.requireWorker(String(params.workerId || ""));
+            const keepOpen = params.keepOpen !== false;
+            daemonDb.setWorkerFlags(worker.id, { keepOpen });
+            daemonDb.appendWorkerAudit({
+              workerId: worker.id,
+              action: "keep_open",
+              actor: params.actor ? String(params.actor) : "user",
+              newPrompt: keepOpen ? "on" : "off"
+            });
+            this.emitWorkerStatus(worker.id);
+            // 关掉 keepOpen 且队列已空、当前无回合：按默认语义自动释放
+            if (!keepOpen) void this.continueWorkerInstructions(worker.id);
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { workerId: worker.id, keepOpen } }));
+          } else if (method === "worker.audit") {
+            const worker = this.requireWorker(String(params.workerId || ""));
+            ws.send(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id,
+                result: daemonDb.listWorkerAudit(worker.id, Number(params.limit || 100)).map((r) => this.auditView(r))
+              })
+            );
+          } else if (method === "mailbox.send") {
+            const result = this.sendMailbox({
+              fromWorkerId: params.workerId ? String(params.workerId) : null,
+              to: params.to ? String(params.to) : "coordinator",
+              type: String(params.type || ""),
+              subject: params.subject ? String(params.subject) : "",
+              body: String(params.body || ""),
+              priority: Number(params.priority || 0),
+              delivery: params.delivery === "immediate" ? "immediate" : "queue",
+              requestId: params.requestId ? String(params.requestId) : null
+            });
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { messages: result.messages, duplicated: result.duplicated } }));
+          } else if (method === "mailbox.check") {
+            const messages = daemonDb.listMailboxMessages({
+              to: params.to ? String(params.to) : "coordinator",
+              workerId: params.workerId ? String(params.workerId) : undefined,
+              pendingOnly: params.pendingOnly === true,
+              limit: Number(params.limit || 200)
+            });
+            // 监控方只允许 peek：标记已处理只能通过 mailbox.reply（消费式 check 属于二期）
+            ws.send(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id,
+                result: { messages: messages.map((r) => this.mailboxView(r)), ackSupported: false }
+              })
+            );
+          } else if (method === "mailbox.reply") {
+            const original = daemonDb.getMailboxMessage(Number(params.id || 0));
+            if (!original) throw new Error(`邮箱消息不存在: ${String(params.id || "")}`);
+            const body = String(params.body || "").trim();
+            if (!body) throw new Error("回复内容不能为空");
+            daemonDb.markMailboxHandled(original.id);
+            const reply = daemonDb.appendMailboxMessage({
+              workerId: null,
+              to: original.worker_id ? `worker:${original.worker_id}` : "coordinator",
+              type: "status",
+              subject: `回复 #${original.id}`,
+              body,
+              replyTo: original.id
+            });
+            this.emit({ type: "mailbox.message", message: this.mailboxView(reply) });
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { replied: true, originalId: original.id, message: this.mailboxView(reply) } }));
+          } else if (method === "mailbox.requestShow") {
+            const requestId = String(params.requestId || "");
+            if (!requestId) throw new Error("requestId 不能为空");
+            const message = daemonDb.findMailboxByRequestId(requestId);
+            if (message) {
+              ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { requestId, state: message.state === "handled" ? "completed" : "pending" } }));
+              return;
+            }
+            const instruction = daemonDb.findWorkerInstructionByRequestId(requestId);
+            if (instruction) {
+              const done = ["done", "failed", "cancelled", "overridden"].includes(instruction.state);
+              ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { requestId, state: done ? "completed" : "pending" } }));
+              return;
+            }
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { requestId, state: "absent" } }));
+          } else if (method === "run.create") {
+            const objective = String(params.objective || "").trim();
+            if (!objective) throw new Error("Run 目标不能为空");
+            const projectPath = params.projectPath ? path.resolve(String(params.projectPath)) : null;
+            if (projectPath && (!fs.existsSync(projectPath) || !fs.statSync(projectPath).isDirectory())) {
+              throw new Error(`项目目录不存在: ${projectPath}`);
+            }
+            const runId = `run_${randomUUID().slice(0, 8)}`;
+            daemonDb.createRun({ id: runId, objective, projectPath });
+            this.emit({ type: "run.updated", runId, status: "active" });
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: this.runView(daemonDb.getRun(runId)!) }));
+          } else if (method === "run.list") {
+            ws.send(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id,
+                result: daemonDb.listRuns(Number(params.limit || 50)).map((r) => this.runView(r))
+              })
+            );
+          } else if (method === "run.taskCreate") {
+            const run = daemonDb.getRun(String(params.runId || ""));
+            if (!run) throw new Error("Run 不存在");
+            const spec = String(params.spec || "").trim();
+            if (!spec) throw new Error("任务指令不能为空");
+            const deps = Array.isArray(params.deps) ? params.deps.map(String) : [];
+            for (const dep of deps) {
+              const depRow = daemonDb.getRunTask(dep);
+              if (!depRow || depRow.run_id !== run.id) throw new Error(`依赖任务不存在或不属于该 Run: ${dep}`);
+            }
+            const runTaskId = `rt_${randomUUID().slice(0, 8)}`;
+            daemonDb.createRunTask({
+              id: runTaskId,
+              runId: run.id,
+              spec,
+              deps,
+              expertId: params.expertId ? String(params.expertId) : null,
+              preferredModelId: params.preferredModelId ? String(params.preferredModelId) : null,
+              retryOf: params.retryOf ? String(params.retryOf) : null
+            });
+            this.emitRunTaskUpdate(daemonDb.getRunTask(runTaskId)!);
+            await this.pumpRun(run.id);
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: this.runTaskView(daemonDb.getRunTask(runTaskId)!) }));
+          } else if (method === "run.taskList") {
+            const run = daemonDb.getRun(String(params.runId || ""));
+            if (!run) throw new Error("Run 不存在");
+            const detail: RunDetail = {
+              run: this.runView(run),
+              tasks: daemonDb.listRunTasks(run.id).map((t) => this.runTaskView(t))
+            };
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: detail }));
+          } else if (method === "run.taskUpdate") {
+            const runTask = daemonDb.getRunTask(String(params.id || ""));
+            if (!runTask) throw new Error("Run 任务不存在");
+            const status = params.status ? String(params.status) : undefined;
+            if (status && !["pending", "ready", "dispatched", "completed", "failed", "blocked"].includes(status)) {
+              throw new Error(`非法状态: ${status}`);
+            }
+            daemonDb.updateRunTask(runTask.id, {
+              status,
+              note: params.note !== undefined ? (params.note ? String(params.note) : null) : undefined,
+              result: params.result !== undefined ? (params.result ? String(params.result) : null) : undefined
+            });
+            this.emitRunTaskUpdate(daemonDb.getRunTask(runTask.id)!);
+            await this.pumpRun(runTask.run_id);
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: this.runTaskView(daemonDb.getRunTask(runTask.id)!) }));
+          } else if (method === "worker.start") {
+            const started = await this.startCliWorker({
+              spec: String(params.spec || ""),
+              agent: params.agent ? String(params.agent) : undefined,
+              command: Array.isArray(params.command) ? params.command.map(String) : undefined,
+              model: params.model ? String(params.model) : undefined,
+              effort: params.effort ? String(params.effort) : undefined,
+              projectPath: params.projectPath ? String(params.projectPath) : undefined,
+              groupId: params.groupId ? String(params.groupId) : undefined,
+              botId: params.botId ? String(params.botId) : undefined,
+              runId: params.runId ? String(params.runId) : undefined,
+              runTaskId: params.runTaskId ? String(params.runTaskId) : undefined,
+              keepOpen: params.keepOpen === true
+            });
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: started }));
           } else if (method === "fs.list") {
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: listDir(String(params.path || ""), Boolean(params.showHidden)) }));
           } else if (method === "fs.read") {
@@ -1231,8 +1769,75 @@ export class DaemonControlHub {
             // 生成一次性限时配对码 + 端到端密钥（密钥只在返回的链接 # 片段里，不经过中继）
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: await remoteManager.pair() }));
           } else if (method === "remote.revoke") {
-            const result = await remoteManager.revoke(String(params.pairingId || ""));
+            const pairingId = String(params.pairingId || "");
+            const result = await remoteManager.revoke(pairingId);
+            remoteStream.dropPairing(pairingId);
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result }));
+          } else if (method === "remote.subscribe") {
+            // 远控事件流订阅 / 续订：token 绑定 pairingId，跨配对或跨进程一律拒绝
+            const pairingId = this.remotePairingIds.get(ws);
+            if (!pairingId) {
+              ws.send(JSON.stringify({ jsonrpc: "2.0", id, error: { code: REMOTE_ERRORS.STREAM_TOKEN_INVALID, message: "仅远控连接可订阅事件流" } }));
+              return;
+            }
+            const headSeq = daemonDb.getMaxTaskEventSeq();
+            // 客户端声明了能力位却没带 ack：说明它不支持续订语义，直接拒绝而不是静默降级
+            const declared = Array.isArray(params.capabilities) ? (params.capabilities as unknown[]) : null;
+            if (declared && !declared.includes("remote.events.ack.v1")) {
+              ws.send(
+                JSON.stringify({
+                  jsonrpc: "2.0",
+                  id,
+                  error: { code: REMOTE_ERRORS.CAPABILITY_UNSUPPORTED, message: "客户端未声明 remote.events.ack.v1" }
+                })
+              );
+              return;
+            }
+            const resume = params.resume as { streamToken?: unknown; lastSeq?: unknown } | undefined;
+            const result = resume && typeof resume.streamToken === "string"
+              ? remoteStream.resume(pairingId, resume.streamToken, Number(resume.lastSeq ?? 0), headSeq)
+              : remoteStream.mint(pairingId, params.taskId ? String(params.taskId) : null, headSeq);
+            if (!result) {
+              ws.send(JSON.stringify({ jsonrpc: "2.0", id, error: { code: REMOTE_ERRORS.STREAM_TOKEN_INVALID, message: "streamToken 无效或已过期，请重新订阅" } }));
+              return;
+            }
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result }));
+          } else if (method === "remote.ack") {
+            const result = remoteStream.ack(String(params.streamToken || ""), Number(params.seq || 0));
+            if (!result) {
+              ws.send(JSON.stringify({ jsonrpc: "2.0", id, error: { code: REMOTE_ERRORS.STREAM_TOKEN_INVALID, message: "streamToken 无效或已过期" } }));
+              return;
+            }
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result }));
+          } else if (method === "remote.unsubscribe") {
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { unsubscribed: remoteStream.unsubscribe(String(params.streamToken || "")) } }));
+          } else if (method === "notifications.registerPush") {
+            const pairingId = this.remotePairingIds.get(ws);
+            if (!pairingId) {
+              ws.send(
+                JSON.stringify({
+                  jsonrpc: "2.0",
+                  id,
+                  error: { code: REMOTE_ERRORS.CAPABILITY_UNSUPPORTED, message: "仅远控连接可注册推送凭证" }
+                })
+              );
+              return;
+            }
+            pushManager.register(pairingId, {
+              token: String(params.token || ""),
+              platform: String(params.platform || "ios"),
+              clientName: typeof params.clientName === "string" ? params.clientName : undefined
+            });
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { registered: true } }));
+          } else if (method === "notifications.unregisterPush") {
+            const pairingId = this.remotePairingIds.get(ws);
+            ws.send(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id,
+                result: { unregistered: pairingId ? pushManager.unregister(pairingId) : false }
+              })
+            );
           } else if (method === "approval.resolve") {
             const ok = this.resolveApproval(
               String(params.approvalId),
@@ -1252,15 +1857,29 @@ export class DaemonControlHub {
             })[];
             const tasks = rows.map((r) => {
               const execution = daemonDb.getTaskRound(r.id, r.round);
+              const { attachmentIdsJson, extraRootsJson, ...rest } = r;
               return {
-                ...r,
-                attachmentIds: r.attachmentIdsJson ? (JSON.parse(r.attachmentIdsJson) as string[]) : [],
+                ...rest,
+                attachmentIds: attachmentIdsJson ? (JSON.parse(attachmentIdsJson) as string[]) : [],
+                extraRoots: extraRootsJson ? (JSON.parse(extraRootsJson) as string[]) : [],
                 modelChoice: execution?.modelChoice,
                 modelName: execution?.modelSelection?.displayName,
                 modelSource: execution?.modelSelection?.source
               };
             });
-            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: tasks }));
+            if (params.acceptRowDelta === true) {
+              // 远控「快照 + 行增量」：不带该标志的旧客户端（桌面端 / CLI / 旧移动端）仍拿数组
+              const result = buildTaskListSync({
+                scope: params.archived ? "archived" : "active",
+                rows: tasks,
+                afterSnapshotId: typeof params.afterSnapshotId === "string" ? params.afterSnapshotId : undefined,
+                store: this.taskSnapshots,
+                now: Date.now()
+              });
+              ws.send(JSON.stringify({ jsonrpc: "2.0", id, result }));
+            } else {
+              ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: tasks }));
+            }
           } else if (method === "task.archive" || method === "task.unarchive") {
             const taskId = String(params.taskId || "");
             const task = daemonDb.getTask(taskId);
@@ -1278,6 +1897,7 @@ export class DaemonControlHub {
               }
             }
             const ok = daemonDb.setTaskArchived(taskId, archiving);
+            this.scheduleRowsChanged(taskId, archiving);
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { taskId, archived: archiving, updated: ok } }));
           } else if (method === "job.list") {
             const jobs = daemonDb.listJobs(params.taskId ? String(params.taskId) : undefined, Number(params.limit || 50));
@@ -1297,7 +1917,23 @@ export class DaemonControlHub {
             });
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: info }));
           } else if (method === "terminal.input") {
-            const ok = this.terminals.input(String(params.terminalId || ""), String(params.data ?? ""));
+            const terminalId = String(params.terminalId || "");
+            const pairingId = this.remotePairingIds.get(ws);
+            if (pairingId) {
+              // 远控写入必须持有输入租约（同一时刻只允许一端写）
+              if (!terminalLeases.holds(terminalId, pairingId)) {
+                ws.send(
+                  JSON.stringify({
+                    jsonrpc: "2.0",
+                    id,
+                    error: { code: -32001, message: "未持有该终端的输入租约，请先申请" }
+                  })
+                );
+                return;
+              }
+              terminalLeases.touch(terminalId, pairingId);
+            }
+            const ok = this.terminals.input(terminalId, String(params.data ?? ""));
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { ok } }));
           } else if (method === "terminal.resize") {
             const ok = this.terminals.resize(String(params.terminalId || ""), Number(params.cols), Number(params.rows));
@@ -1307,6 +1943,40 @@ export class DaemonControlHub {
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { ok } }));
           } else if (method === "terminal.list") {
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { terminals: this.terminals.list() } }));
+          } else if (method === "terminal.attach") {
+            // 远控镜像：挂上后宿主只把该终端的输出推给这条连接，并回放最近输出快照
+            const terminalId = String(params.terminalId || "");
+            const info = this.terminals.info(terminalId);
+            if (!info) throw new Error(`终端不存在: ${terminalId}`);
+            if (this.remotePairingIds.has(ws)) {
+              const attached = this.remoteTerminals.get(ws) ?? new Set<string>();
+              attached.add(terminalId);
+              this.remoteTerminals.set(ws, attached);
+            }
+            ws.send(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id,
+                result: { terminalId, info, snapshot: this.terminals.snapshot(terminalId) ?? "" }
+              })
+            );
+          } else if (method === "terminal.detach") {
+            const terminalId = String(params.terminalId || "");
+            const pairingId = this.remotePairingIds.get(ws);
+            this.remoteTerminals.get(ws)?.delete(terminalId);
+            if (pairingId) terminalLeases.release(terminalId, pairingId);
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { detached: true } }));
+          } else if (method === "terminal.claimInput") {
+            const pairingId = this.remotePairingIds.get(ws);
+            if (!pairingId) throw new Error("仅远控连接可申请输入租约");
+            const terminalId = String(params.terminalId || "");
+            if (!this.terminals.info(terminalId)) throw new Error(`终端不存在: ${terminalId}`);
+            const result = terminalLeases.claim(terminalId, pairingId, String(params.clientId || pairingId));
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result }));
+          } else if (method === "terminal.releaseInput") {
+            const pairingId = this.remotePairingIds.get(ws);
+            const released = pairingId ? terminalLeases.release(String(params.terminalId || ""), pairingId) : false;
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { released } }));
           } else if (method === "git.status") {
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: gitStatus(String(params.cwd || "")) }));
           } else if (method === "git.diff") {
@@ -1368,13 +2038,28 @@ export class DaemonControlHub {
 
             // 派发即注册项目：侧栏多项目列表与任务分组共用同一事实来源
             const projectPath = path.resolve(workspace);
+            // 附加根（多根工作区）：归一化 + 去重 + 校验存在且为目录；不满足则整体报错，不静默丢弃
+            const parsedStart = TaskStartParamsSchema.safeParse(params);
+            const extraRoots: string[] = [];
+            for (const raw of parsedStart.success ? parsedStart.data.extraRoots ?? [] : []) {
+              const trimmed = String(raw || "").trim();
+              if (!trimmed) continue;
+              const resolved = path.resolve(trimmed);
+              if (resolved === projectPath || extraRoots.includes(resolved)) continue;
+              if (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) {
+                throw new Error(`附加目录不存在或不是文件夹: ${resolved}`);
+              }
+              extraRoots.push(resolved);
+            }
             const memory = buildMemoryContext(projectPath);
             const directives = buildDirectives();
             const effectivePrompt = [memory, directives, `【任务指令】${prompt}`].filter(Boolean).join("\n\n");
-            if (!daemonDb.listProjects().some((p) => p.path === projectPath)) {
-              const name = path.basename(projectPath);
-              daemonDb.addProject(projectPath, name);
-              this.broadcast({ type: "project.added", path: projectPath, name });
+            for (const root of [projectPath, ...extraRoots]) {
+              if (!daemonDb.listProjects().some((p) => p.path === root)) {
+                const name = path.basename(root);
+                daemonDb.addProject(root, name);
+                this.broadcast({ type: "project.added", path: root, name });
+              }
             }
 
             // worktree 隔离：先建工作树再落任务记录，失败则整个请求报错（不产生脏任务）
@@ -1387,6 +2072,7 @@ export class DaemonControlHub {
               prompt,
               status: "queued",
               workspacePath: workspace,
+              extraRoots,
               isolation,
               worktreePath: worktree?.worktreePath,
               branchName: worktree?.branch,
@@ -1405,7 +2091,7 @@ export class DaemonControlHub {
                 baseRef: worktree.baseRef
               });
             }
-            const status = this.launchTask(taskId, effectivePrompt, worktree?.worktreePath ?? workspace, expertId, modelSelection, 1, attachmentIds);
+            const status = this.launchTask(taskId, effectivePrompt, worktree?.worktreePath ?? workspace, expertId, modelSelection, 1, attachmentIds, extraRoots);
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: {
               taskId, status, isolation, branch: worktree?.branch, modelChoice,
               modelName: modelSelection?.displayName, modelSource: modelSelection?.source
@@ -1416,6 +2102,32 @@ export class DaemonControlHub {
             if (!prompt) throw new Error("追加内容不能为空");
             const task = daemonDb.getTask(taskId);
             if (!task) throw new Error(`任务不存在: ${taskId}`);
+            // worker 任务：追加指令走 worker 指令队列（可覆盖），不再走 task_followups
+            if (task.workerId) {
+              const forwarded = await this.instructWorker(task.workerId, {
+                prompt,
+                source: "user",
+                requestId: params.requestId ? String(params.requestId) : null,
+                expertId: params.expertId ? String(params.expertId) : undefined,
+                attachmentIds: Array.isArray(params.attachmentIds) ? params.attachmentIds.map(String) : [],
+                modelChoice: params.modelChoice !== undefined ? TaskModelChoiceSchema.parse(params.modelChoice) : undefined
+              });
+              ws.send(
+                JSON.stringify({
+                  jsonrpc: "2.0",
+                  id,
+                  result: {
+                    taskId,
+                    forwarded: true,
+                    workerId: task.workerId,
+                    instructionId: forwarded.instruction.id,
+                    position: forwarded.position,
+                    duplicated: forwarded.duplicated
+                  }
+                })
+              );
+              return;
+            }
             const active = this.activeTasks.has(taskId) || task.status === "running" || task.status === "queued";
             if (active) {
               // 执行中：设置页「追问行为」为排队时入队，本轮结束后自动续跑；否则维持原语义
@@ -1456,7 +2168,7 @@ export class DaemonControlHub {
               prompt: effectivePrompt, expertId, attachmentIds, modelChoice, modelSelection
             });
             this.broadcast({ type: "task.follow_up", taskId, prompt, round });
-            const status = this.launchTask(taskId, effectivePrompt, executionRoot, expertId, modelSelection, round, attachmentIds);
+            const status = this.launchTask(taskId, effectivePrompt, executionRoot, expertId, modelSelection, round, attachmentIds, task.extraRootsJson ? JSON.parse(task.extraRootsJson) as string[] : []);
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: {
               taskId, round, status, modelChoice, modelName: modelSelection?.displayName, modelSource: modelSelection?.source
             } }));
@@ -1546,6 +2258,13 @@ export class DaemonControlHub {
             }
           } else if (method === "task.cancel") {
             const taskId = String(params.taskId || "");
+            const cancelTarget = daemonDb.getTask(taskId);
+            if (cancelTarget?.workerId) {
+              // worker 任务：取消 = 停止 worker（取消排队指令 + 打断当前回合；worktree 保留供审阅）
+              const stopped = this.stopWorker(cancelTarget.workerId, { reason: "task.cancel", actor: "client" });
+              ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { ...stopped, cancelled: true, taskId } }));
+              return;
+            }
             const entry = this.activeTasks.get(taskId);
             if (!entry) {
               // 共享队列中尚未派发的积压任务也可以直接取消
@@ -1628,6 +2347,8 @@ export class DaemonControlHub {
           // 鉴权业务错误 / 参数校验错误映射为明确的 JSON-RPC 错误码，便于客户端精准提示
           if (err instanceof AuthRpcError) {
             ws.send(JSON.stringify({ jsonrpc: "2.0", id: requestId ?? null, error: { code: err.code, message: err.message } }));
+          } else if (err instanceof NotImplementedError) {
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id: requestId ?? null, error: { code: err.code, message: err.message } }));
           } else if (err instanceof Error && err.name === "ZodError") {
             ws.send(JSON.stringify({ jsonrpc: "2.0", id: requestId ?? null, error: { code: -32602, message: `参数不合法: ${err.message}` } }));
           } else {
@@ -1666,7 +2387,8 @@ export class DaemonControlHub {
     return this.launchTask(
       task.id, execution?.prompt ?? task.prompt, task.worktreePath ?? task.workspacePath,
       execution ? execution.expertId : task.expertId ?? undefined, execution?.modelSelection, task.round,
-      execution?.attachmentIds ?? (task.attachmentIdsJson ? JSON.parse(task.attachmentIdsJson) as string[] : [])
+      execution?.attachmentIds ?? (task.attachmentIdsJson ? JSON.parse(task.attachmentIdsJson) as string[] : []),
+      task.extraRootsJson ? JSON.parse(task.extraRootsJson) as string[] : []
     );
   }
 
@@ -1764,7 +2486,8 @@ export class DaemonControlHub {
     expertId?: string,
     modelSelection?: TaskModelSelection,
     round = 1,
-    attachmentIds: string[] = []
+    attachmentIds: string[] = [],
+    extraRoots: string[] = []
   ): "queued" | "accepted" {
     const controller = new AbortController();
     this.activeTasks.set(taskId, { controller, started: false });
@@ -1817,7 +2540,7 @@ export class DaemonControlHub {
           finalPrompt = `【附件图片分析（视觉模型产出，共 ${rows.length} 张）】\n${summary}\n\n${prompt}`;
           this.broadcast({ type: "task.vision_analyzed", taskId, summary: summary.slice(0, 2000), attachmentIds });
         }
-        return this.orchestrator.executeTask(taskId, finalPrompt, executionRoot, expertId, modelSelection, controller.signal, round);
+        return this.orchestrator.executeTask(taskId, finalPrompt, executionRoot, expertId, modelSelection, controller.signal, round, extraRoots);
       };
 
       return run()
@@ -1835,7 +2558,10 @@ export class DaemonControlHub {
           // 槽位空出后立即尝试派发共享队列中的积压任务
           this.pumpQueue();
           // 排队中的追问：清场之后起下一轮（必须在 activeTasks 清理之后，否则新轮次会被旧 finally 误删）
-          void this.continueQueuedFollowUp(taskId);
+          // worker 任务改由 worker 指令队列续跑（指令可被覆盖，普通追问队列不可）
+          const settled = daemonDb.getTask(taskId);
+          if (settled?.workerId) void this.continueWorkerInstructions(settled.workerId);
+          else void this.continueQueuedFollowUp(taskId);
         });
     });
     return willQueue ? "queued" : "accepted";
@@ -1993,6 +2719,8 @@ export class DaemonControlHub {
   private finishTask(taskId: string, status: "completed" | "failed" | "cancelled") {
     // post-task 钩子（设置页「钩子」）：只记录结果，不改变任务终态
     const task = daemonDb.getTask(taskId);
+    // worker 任务：先结算本轮指令（指令状态 / worker_done 邮箱 / wait 唤醒）
+    this.settleWorkerRound(taskId, status);
     if (task) {
       const post = runHooks("post-task", { taskId, cwd: task.worktreePath ?? task.workspacePath });
       if (!post.ok) console.error(`[Hooks] post-task 钩子失败（任务 ${taskId}）: ${post.failure?.reason}`);
@@ -2069,15 +2797,1218 @@ export class DaemonControlHub {
         modelSelection
       });
       this.broadcast({ type: "task.follow_up", taskId, prompt: next.prompt, round });
-      this.launchTask(taskId, effectivePrompt, task.worktreePath ?? task.workspacePath, next.expertId, modelSelection, round, attachmentIds);
+      this.launchTask(taskId, effectivePrompt, task.worktreePath ?? task.workspacePath, next.expertId, modelSelection, round, attachmentIds, task.extraRootsJson ? JSON.parse(task.extraRootsJson) as string[] : []);
     } catch (err) {
       console.error(`[Daemon] 排队追问续跑失败（任务 ${taskId}）: ${String(err)}`);
       this.broadcast({ type: "task.finished", taskId, status: "failed" });
     }
   }
 
+  // ---------- Worker：身份 / 指令队列 / 读取 / 覆盖改写 / 生命周期 / 邮箱 ----------
+
+  private requireWorker(workerId: string): WorkerRow {
+    const worker = workerId ? daemonDb.getWorker(workerId) : undefined;
+    if (!worker) throw new Error(`worker 不存在: ${workerId}`);
+    return worker;
+  }
+
+  /** worker 状态事实来源：任务状态 + 挂起审批 + 队列暂停标记（不单独存状态，避免漂移） */
+  private workerStateOf(row: WorkerRow, task: TaskRow | undefined): WorkerState {
+    if (row.released_at) return "released";
+    if (!task) return "idle";
+    if (task.status === "running" || task.status === "queued") {
+      const pending = daemonDb.listPendingApprovals().some((a) => a.taskId === task.id);
+      return pending ? "awaiting_approval" : task.status;
+    }
+    // 队列被暂停（interrupt / stop 之后）：排队指令保留，等待 instruct / override 恢复
+    if (row.paused === 1) return "interrupted";
+    return task.status;
+  }
+
+  private workerView(row: WorkerRow): WorkerInfo {
+    const task = row.task_id ? daemonDb.getTask(row.task_id) : undefined;
+    return {
+      id: row.id,
+      agentKind: row.agent_kind === "cli" ? "cli" : "builtin",
+      agent: row.agent,
+      botId: row.bot_id,
+      groupId: row.group_id,
+      projectPath: row.project_path,
+      taskId: row.task_id,
+      runId: row.run_id,
+      runTaskId: row.run_task_id,
+      worktreePath: row.worktree_path,
+      branchName: row.branch_name,
+      baseRef: row.base_ref,
+      state: this.workerStateOf(row, task),
+      round: task?.round ?? 0,
+      keepOpen: row.keep_open === 1,
+      paused: row.paused === 1,
+      queuedInstructions: daemonDb.countQueuedWorkerInstructions(row.id),
+      currentInstructionId: this.workerCurrentInstruction.get(row.id) ?? null,
+      terminalId: row.terminal_id,
+      releasedAt: row.released_at,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at
+    };
+  }
+
+  private instructionView(row: WorkerInstructionRow): WorkerInstruction {
+    return {
+      id: row.id,
+      workerId: row.worker_id,
+      prompt: row.prompt,
+      source: row.source === "coordinator" || row.source === "run" ? row.source : "user",
+      state: row.state as WorkerInstruction["state"],
+      requestId: row.request_id,
+      round: row.round,
+      createdAt: row.created_at,
+      startedAt: row.started_at,
+      finishedAt: row.finished_at,
+      overriddenBy: row.overridden_by,
+      overriddenAt: row.overridden_at
+    };
+  }
+
+  private auditView(row: WorkerAuditRow): WorkerAuditEntry {
+    return {
+      id: row.id,
+      workerId: row.worker_id,
+      action: row.action as WorkerAuditEntry["action"],
+      actor: row.actor,
+      originalInstructionId: row.original_instruction_id,
+      originalPrompt: row.original_prompt,
+      newPrompt: row.new_prompt,
+      reason: row.reason,
+      createdAt: row.created_at
+    };
+  }
+
+  private mailboxView(row: MailboxMessageRow): MailboxMessage {
+    return {
+      id: row.id,
+      workerId: row.worker_id,
+      to: row.to_addr,
+      type: row.type as MailboxMessage["type"],
+      subject: row.subject,
+      body: row.body,
+      priority: row.priority,
+      delivery: row.delivery === "immediate" ? "immediate" : "queue",
+      replyTo: row.reply_to,
+      requestId: row.request_id,
+      state: row.state === "handled" ? "handled" : "pending",
+      createdAt: row.created_at,
+      handledAt: row.handled_at
+    };
+  }
+
+  private emitWorkerStatus(workerId: string) {
+    const row = daemonDb.getWorker(workerId);
+    if (!row) return;
+    const view = this.workerView(row);
+    this.emit({ type: "worker.status", workerId, state: view.state, taskId: view.taskId, round: view.round });
+  }
+
+  /** 任务关键事件 → worker 状态广播（过程流不触发，避免刷屏） */
+  private relayWorkerEvent(taskId: string, event: Record<string, unknown>) {
+    if (!WORKER_STATUS_EVENTS.has(String(event.type ?? ""))) return;
+    const task = daemonDb.getTask(taskId);
+    if (!task?.workerId) return;
+    this.emitWorkerStatus(task.workerId);
+  }
+
+  /**
+   * 建 worker（强制独立 worktree）+ 执行记录 + 首条指令并起第 1 轮。
+   * 群聊派发与 Run DAG 派发共用；cli 运行时由 PTY 路径接管（stage 3），此处仅 builtin。
+   */
+  private createWorkerAndLaunch(params: {
+    agentKind?: "builtin" | "cli";
+    agent?: string | null;
+    botId?: string | null;
+    groupId?: string | null;
+    projectPath: string;
+    prompt: string;
+    effectivePrompt: string;
+    expertId?: string;
+    modelSelection?: TaskModelSelection;
+    runId?: string | null;
+    runTaskId?: string | null;
+    keepOpen?: boolean;
+  }): { workerId: string; taskId: string; status: string } {
+    const workerId = `worker_${randomUUID().slice(0, 8)}`;
+    const taskId = `task_${randomUUID().slice(0, 8)}`;
+    // worker 一律独立 worktree：不共享、不落主工作区（group.isolation 的 local 仅保留给非 worker 旧任务）
+    const worktree = createWorktree(params.projectPath, workerId);
+    daemonDb.createWorker({
+      id: workerId,
+      agentKind: params.agentKind ?? "builtin",
+      agent: params.agent ?? null,
+      botId: params.botId ?? null,
+      groupId: params.groupId ?? null,
+      projectPath: params.projectPath,
+      taskId,
+      runId: params.runId ?? null,
+      runTaskId: params.runTaskId ?? null,
+      worktreePath: worktree.worktreePath,
+      branchName: worktree.branch,
+      baseRef: worktree.baseRef
+    });
+    daemonDb.createTask({
+      id: taskId,
+      prompt: params.prompt,
+      workspacePath: params.projectPath,
+      isolation: "worktree",
+      worktreePath: worktree.worktreePath,
+      branchName: worktree.branch,
+      baseRef: worktree.baseRef,
+      worktreeState: "active",
+      expertId: params.expertId,
+      groupId: params.groupId ?? undefined,
+      botId: params.botId ?? undefined,
+      workerId,
+      execution: {
+        prompt: params.effectivePrompt,
+        expertId: params.expertId,
+        attachmentIds: [],
+        modelSelection: params.modelSelection
+      }
+    });
+    if (params.keepOpen) daemonDb.setWorkerFlags(workerId, { keepOpen: true });
+    const { instruction } = daemonDb.enqueueWorkerInstruction(workerId, {
+      prompt: params.prompt,
+      source: params.runId ? "run" : "user",
+      expertId: params.expertId ?? null
+    });
+    daemonDb.markWorkerInstruction(instruction.id, { state: "running", round: 1, startedAt: Date.now() });
+    this.workerCurrentInstruction.set(workerId, instruction.id);
+    if (params.groupId && params.botId) this.groupTasks.set(taskId, { groupId: params.groupId, botId: params.botId });
+    this.broadcast({
+      type: "worktree.created",
+      taskId,
+      worktreePath: worktree.worktreePath,
+      branch: worktree.branch,
+      baseRef: worktree.baseRef
+    });
+    this.emit({ type: "worker.created", worker: this.workerView(daemonDb.getWorker(workerId)!) });
+    this.emit({ type: "worker.instruction_started", workerId, instructionId: instruction.id, taskId, round: 1 });
+    const status = this.launchTask(taskId, params.effectivePrompt, worktree.worktreePath, params.expertId, params.modelSelection, 1, [], []);
+    this.emitWorkerStatus(workerId);
+    return { workerId, taskId, status };
+  }
+
+  /** 群聊派发：为一个 bot 建立 worker（沿用 bot 的专家与首选模型） */
+  private dispatchWorker(params: {
+    groupId: string;
+    bot: BotRow;
+    projectPath: string;
+    prompt: string;
+    effectivePrompt: string;
+    modelSelection?: TaskModelSelection;
+  }): { workerId: string; taskId: string; status: string } {
+    return this.createWorkerAndLaunch({
+      botId: params.bot.id,
+      groupId: params.groupId,
+      projectPath: params.projectPath,
+      prompt: params.prompt,
+      effectivePrompt: params.effectivePrompt,
+      expertId: params.bot.expert_id,
+      modelSelection: params.modelSelection
+    });
+  }
+
+  /** 追加指令（requestId 幂等）：空闲则立刻起下一轮，执行中则排队等本轮结算后续跑 */
+  private async instructWorker(
+    workerId: string,
+    input: {
+      prompt: string;
+      source?: "user" | "coordinator" | "run";
+      requestId?: string | null;
+      expertId?: string;
+      attachmentIds?: string[];
+      modelChoice?: TaskModelChoice;
+      actor?: string;
+    }
+  ): Promise<{ instruction: WorkerInstruction; position: number; duplicated: boolean }> {
+    const worker = this.requireWorker(workerId);
+    if (worker.released_at) throw new Error("worker 已释放，无法追加指令（请重新派发，或在释放前开启 keepOpen）");
+    const prompt = input.prompt.trim();
+    if (!prompt) throw new Error("指令内容不能为空");
+    // 缺省沿用 worker 所属 bot 的专家：续跑轮次与首轮保持同一条执行路径（不退回主控规划器）
+    const bot = worker.bot_id ? daemonDb.getBot(worker.bot_id) : undefined;
+    const { instruction, position, duplicated } = daemonDb.enqueueWorkerInstruction(workerId, {
+      prompt,
+      source: input.source ?? "user",
+      requestId: input.requestId ?? null,
+      expertId: input.expertId ?? bot?.expert_id ?? null,
+      attachmentIds: input.attachmentIds ?? [],
+      modelChoice: input.modelChoice
+    });
+    if (duplicated) return { instruction: this.instructionView(instruction), position, duplicated: true };
+    daemonDb.setWorkerFlags(workerId, { paused: false });
+    daemonDb.appendWorkerAudit({ workerId, action: "instruct", actor: input.actor ?? "user", newPrompt: prompt });
+    this.emit({ type: "worker.instruction_queued", workerId, instruction: this.instructionView(instruction), position });
+    this.emitWorkerStatus(workerId);
+    void this.continueWorkerInstructions(workerId);
+    return { instruction: this.instructionView(instruction), position, duplicated: false };
+  }
+
+  /**
+   * 覆盖改写：作废排队中与执行中的指令（原文只进审计，不进入模型上下文），换成新指令。
+   * 新指令先入队再打断当前回合，回合结算时自动接上；无活跃回合则立刻起轮。
+   */
+  private async overrideWorker(
+    workerId: string,
+    input: { prompt: string; reason?: string; actor?: string; requestId?: string | null }
+  ): Promise<{ workerId: string; instruction: WorkerInstruction; overriddenIds: number[]; interrupted: boolean }> {
+    const worker = this.requireWorker(workerId);
+    if (worker.released_at) throw new Error("worker 已释放，无法覆盖指令");
+    const prompt = input.prompt.trim();
+    if (!prompt) throw new Error("指令内容不能为空");
+    const actor = input.actor ?? "user";
+    const overridden = daemonDb.overrideQueuedWorkerInstructions(workerId, actor);
+    const overriddenIds = overridden.map((r) => r.id);
+    const audited: WorkerInstructionRow[] = [...overridden];
+    const currentId = this.workerCurrentInstruction.get(workerId);
+    if (currentId !== undefined) {
+      const current = daemonDb.getWorkerInstruction(currentId);
+      if (current && current.state === "running") {
+        daemonDb.markWorkerInstruction(currentId, {
+          state: "overridden",
+          overriddenBy: actor,
+          overriddenAt: Date.now(),
+          finishedAt: Date.now()
+        });
+        overriddenIds.push(currentId);
+        audited.push(current);
+      }
+    }
+    const { instruction, duplicated } = daemonDb.enqueueWorkerInstruction(workerId, {
+      prompt,
+      source: "user",
+      requestId: input.requestId ?? null,
+      expertId: worker.bot_id ? (daemonDb.getBot(worker.bot_id)?.expert_id ?? null) : null
+    });
+    if (audited.length > 0) {
+      for (const row of audited) {
+        daemonDb.appendWorkerAudit({
+          workerId,
+          action: "override",
+          actor,
+          originalInstructionId: row.id,
+          originalPrompt: row.prompt,
+          newPrompt: prompt,
+          reason: input.reason ?? null
+        });
+      }
+    } else {
+      daemonDb.appendWorkerAudit({ workerId, action: "override", actor, newPrompt: prompt, reason: input.reason ?? null });
+    }
+    daemonDb.setWorkerFlags(workerId, { paused: false });
+    this.emit({
+      type: "worker.instruction_overridden",
+      workerId,
+      instructionId: instruction.id,
+      overriddenIds,
+      actor,
+      ...(input.reason ? { reason: input.reason } : {})
+    });
+    if (!duplicated) {
+      this.emit({
+        type: "worker.instruction_queued",
+        workerId,
+        instruction: this.instructionView(instruction),
+        position: daemonDb.countQueuedWorkerInstructions(workerId)
+      });
+    }
+    const interrupted =
+      worker.agent_kind === "cli"
+        ? this.abortCliTurn(worker)
+        : worker.task_id
+          ? this.abortWorkerRound(worker.task_id)
+          : false;
+    this.emitWorkerStatus(workerId);
+    if (!worker.task_id || !this.activeTasks.has(worker.task_id)) void this.continueWorkerInstructions(workerId);
+    return { workerId, instruction: this.instructionView(instruction), overriddenIds, interrupted };
+  }
+
+  /** 停止 worker：取消排队指令 + 打断当前回合；worker 与 worktree 保留（仍可读转录、审阅 diff） */
+  private stopWorker(
+    workerId: string,
+    opts: { reason?: string; actor?: string } = {}
+  ): { workerId: string; stopped: true; cancelledInstructions: number; interrupted: boolean } {
+    const worker = this.requireWorker(workerId);
+    const cancelled = daemonDb.cancelQueuedWorkerInstructions(workerId);
+    daemonDb.setWorkerFlags(workerId, { paused: true });
+    daemonDb.appendWorkerAudit({ workerId, action: "stop", actor: opts.actor ?? "user", reason: opts.reason ?? null });
+    const interrupted =
+      worker.agent_kind === "cli"
+        ? this.abortCliTurn(worker)
+        : worker.task_id
+          ? this.abortWorkerRound(worker.task_id)
+          : false;
+    if (worker.agent_kind === "cli") this.cliRuntime.stop(worker.id);
+    this.emitWorkerStatus(workerId);
+    return { workerId, stopped: true, cancelledInstructions: cancelled, interrupted };
+  }
+
+  private releaseWorker(workerId: string, reason: string) {
+    if (!daemonDb.releaseWorker(workerId)) return;
+    this.workerCurrentInstruction.delete(workerId);
+    this.emit({ type: "worker.released", workerId, reason });
+    this.emitWorkerStatus(workerId);
+    this.resolveWorkerWaiters(workerId, "exit");
+  }
+
+  /**
+   * 打断当前回合：取消模型回合 + 在跑的工具调用与前台命令 + 该任务名下挂起审批 + 后台 job。
+   * 返回是否真的打断了一个进行中的回合。
+   */
+  private abortWorkerRound(taskId: string): boolean {
+    const entry = this.activeTasks.get(taskId);
+    let interrupted = false;
+    if (entry) {
+      entry.controller.abort();
+      interrupted = true;
+      if (!entry.started) {
+        // 仍在等槽位：立即终结，不占用执行槽位
+        this.activeTasks.delete(taskId);
+        this.finishTask(taskId, "cancelled");
+      }
+    }
+    for (const [approvalId, pending] of this.pendingApprovals) {
+      if (pending.taskId === taskId) this.resolveApproval(approvalId, false, "worker-interrupt");
+    }
+    for (const job of daemonDb.listJobs(taskId)) {
+      if (job.status === "running" || job.status === "terminating") this.jobManager.kill(job.id);
+    }
+    return interrupted;
+  }
+
+  /** 回合结算后按指令队列续跑；队列清空则按默认语义自动释放（keepOpen 的 worker 保留待命） */
+  private async continueWorkerInstructions(workerId: string) {
+    if (this.workerStarting.has(workerId)) return;
+    const worker = daemonDb.getWorker(workerId);
+    if (!worker || worker.released_at || worker.paused === 1) return;
+    if (worker.agent_kind === "cli") {
+      await this.pumpCliWorker(worker);
+      return;
+    }
+    if (worker.task_id && this.activeTasks.has(worker.task_id)) return;
+    const next = daemonDb.nextQueuedWorkerInstruction(workerId);
+    if (!next) {
+      if (worker.keep_open !== 1) this.releaseWorker(workerId, "queue-drained");
+      else this.emitWorkerStatus(workerId);
+      return;
+    }
+    this.workerStarting.add(workerId);
+    try {
+      await this.startWorkerInstruction(worker, next);
+    } catch (err) {
+      console.error(`[Worker] 指令起轮失败（worker ${workerId}）: ${String(err)}`);
+      daemonDb.markWorkerInstruction(next.id, { state: "failed", finishedAt: Date.now() });
+      this.emit({ type: "worker.instruction_finished", workerId, instructionId: next.id, status: "failed", round: 0 });
+      this.emitWorkerStatus(workerId);
+    } finally {
+      this.workerStarting.delete(workerId);
+    }
+  }
+
+  /** 起下一轮：沿用任务轮次机制（queueTaskFollowUp + launchTask），上下文聚合历史轮次 */
+  private async startWorkerInstruction(worker: WorkerRow, instruction: WorkerInstructionRow) {
+    const task = worker.task_id ? daemonDb.getTask(worker.task_id) : undefined;
+    if (!task) throw new Error(`worker ${worker.id} 没有关联的执行记录`);
+    const attachmentIds = JSON.parse(instruction.attachment_ids) as string[];
+    // 模型沿用：显式选择 > 上一轮的选择 > 上一轮实际落地的通道（保持与首轮一致）
+    const previous = daemonDb.getTaskRound(task.id, task.round);
+    const modelChoice = instruction.model_choice
+      ? (JSON.parse(instruction.model_choice) as TaskModelChoice)
+      : previous?.modelChoice;
+    const modelSelection: TaskModelSelection | undefined = modelChoice
+      ? await modelPool.selectTaskModel(modelChoice, attachmentIds.length > 0)
+      : previous?.modelSelection;
+    const memory = buildMemoryContext(path.resolve(task.workspacePath));
+    const enriched = this.buildFollowUpContext(task, instruction.prompt, task.round + 1);
+    const effectivePrompt = [memory, buildDirectives(), enriched].filter(Boolean).join("\n\n");
+    const round = daemonDb.queueTaskFollowUp(task.id, task.round, {
+      prompt: effectivePrompt,
+      expertId: instruction.expert_id ?? undefined,
+      attachmentIds,
+      modelChoice,
+      modelSelection
+    });
+    daemonDb.markWorkerInstruction(instruction.id, { state: "running", round, startedAt: Date.now() });
+    this.workerCurrentInstruction.set(worker.id, instruction.id);
+    this.broadcast({ type: "task.follow_up", taskId: task.id, prompt: instruction.prompt, round });
+    this.emit({ type: "worker.instruction_started", workerId: worker.id, instructionId: instruction.id, taskId: task.id, round });
+    this.launchTask(
+      task.id,
+      effectivePrompt,
+      task.worktreePath ?? task.workspacePath,
+      instruction.expert_id ?? undefined,
+      modelSelection,
+      round,
+      attachmentIds,
+      task.extraRootsJson ? (JSON.parse(task.extraRootsJson) as string[]) : []
+    );
+    this.emitWorkerStatus(worker.id);
+  }
+
+  /** 回合结算：落指令状态（已被覆盖的保持 overridden）、投递 worker_done、唤醒 wait */
+  private settleWorkerRound(taskId: string, status: "completed" | "failed" | "cancelled") {
+    const task = daemonDb.getTask(taskId);
+    if (!task?.workerId) return;
+    const worker = daemonDb.getWorker(task.workerId);
+    if (!worker) return;
+    const instructionId = this.workerCurrentInstruction.get(worker.id);
+    this.workerCurrentInstruction.delete(worker.id);
+    if (instructionId !== undefined) {
+      const instruction = daemonDb.getWorkerInstruction(instructionId);
+      // 已被覆盖的指令不再改写状态，也不投递 worker_done
+      if (instruction && instruction.state === "running") {
+        const nextState = status === "completed" ? "done" : status === "cancelled" ? "cancelled" : "failed";
+        daemonDb.markWorkerInstruction(instructionId, { state: nextState, finishedAt: Date.now() });
+        this.emit({
+          type: "worker.instruction_finished",
+          workerId: worker.id,
+          instructionId,
+          status: nextState,
+          round: task.round
+        });
+        this.postWorkerDone(worker, instruction, status, task);
+      }
+    }
+    // Run DAG 结算：被覆盖的回合不结算（新指令会重新起轮），其余按完成 / 失败 / 取消结算
+    if (worker.run_task_id) {
+      const current = instructionId !== undefined ? daemonDb.getWorkerInstruction(instructionId) : undefined;
+      if (current?.state !== "overridden") this.settleRunTask(worker, status);
+    }
+    this.emitWorkerStatus(worker.id);
+    this.resolveWorkerWaiters(worker.id, "turn_complete");
+  }
+
+  /** 一期最小邮箱：回合结束自动投递 worker_done（requestId 幂等，重复结算不重复投递） */
+  private postWorkerDone(
+    worker: WorkerRow,
+    instruction: WorkerInstructionRow,
+    status: "completed" | "failed" | "cancelled",
+    task: TaskRow
+  ) {
+    const requestId = `worker_done:${instruction.id}`;
+    if (daemonDb.findMailboxByRequestId(requestId, "coordinator")) return;
+    const label = status === "completed" ? "完成" : status === "cancelled" ? "已取消" : "失败";
+    const message = daemonDb.appendMailboxMessage({
+      workerId: worker.id,
+      to: "coordinator",
+      type: "worker_done",
+      subject: `worker ${worker.id} 第 ${task.round} 轮${label}`,
+      body: `指令：${instruction.prompt.slice(0, 200)}`,
+      requestId
+    });
+    this.emit({ type: "mailbox.message", message: this.mailboxView(message) });
+  }
+
+  /** worker.read：转录级读取（游标 = task_events 全局 seq），不依赖屏幕 */
+  private readWorkerTranscript(worker: WorkerRow, cursor: number, limit: number): WorkerReadResult {
+    const rows = worker.task_id ? daemonDb.getTaskEvents({ taskId: worker.task_id, sinceSeq: cursor, limit }) : [];
+    const items: WorkerTranscriptItem[] = [];
+    for (const row of rows) {
+      const text = this.transcriptText(row.event);
+      if (!text) continue;
+      items.push({
+        cursor: row.seq,
+        taskId: row.taskId,
+        type: String(row.event.type ?? ""),
+        text,
+        createdAt: row.createdAt
+      });
+    }
+    const latestCursor = daemonDb.getMaxTaskEventSeq();
+    const nextCursor = rows.length > 0 ? rows[rows.length - 1].seq : cursor;
+    const limited = rows.length >= limit;
+    return {
+      workerId: worker.id,
+      source: "transcript",
+      items,
+      oldestCursor: items.length > 0 ? items[0].cursor : cursor,
+      nextCursor,
+      latestCursor,
+      truncated: limited,
+      limited
+    };
+  }
+
+  /** 任务事件 → 可读转录文本（无文本的过程事件返回空串，读取时过滤） */
+  private transcriptText(event: Record<string, unknown>): string {
+    switch (String(event.type ?? "")) {
+      case "dag.plan_created": {
+        const goal = (event.plan as { goalSummary?: string } | undefined)?.goalSummary;
+        return goal ? `计划：${goal}` : "已生成执行计划";
+      }
+      case "dag.node_update": {
+        const status = String(event.status ?? "");
+        const title = typeof event.title === "string" && event.title ? event.title : String(event.nodeId ?? "");
+        const chunk = typeof event.outputChunk === "string" ? event.outputChunk : "";
+        return `[${status}] ${title}${chunk ? `\n${chunk}` : ""}`;
+      }
+      case "pty.stdout":
+        return String(event.chunk ?? "");
+      case "job.started":
+        return `$ ${String(event.command ?? "")}`;
+      case "job.finished":
+        return `后台命令 ${String(event.jobId ?? "")} ${String(event.status ?? "")}`;
+      case "approval.required":
+        return `待审批：${String(event.summary ?? "")}`;
+      case "approval.resolved":
+        return `审批${event.approved ? "已允许" : "已拒绝"}`;
+      case "task.model_selected":
+        return `模型：${String(event.modelName ?? "")}`;
+      case "task.follow_up":
+        return `第 ${Number(event.round ?? 1)} 轮指令：${String(event.prompt ?? "")}`;
+      case "task.started":
+        return "回合开始";
+      case "task.finished":
+        return `回合结束：${String(event.status ?? "")}`;
+      case "worktree.created":
+        return `工作树已创建：${String(event.branch ?? "")}`;
+      case "worktree.committed":
+        return `工作树已提交（${Number(event.changedFiles ?? 0)} 个文件）\n${String(event.diffStat ?? "")}`;
+      case "task.vision_analyzed":
+        return String(event.summary ?? "");
+      default:
+        return "";
+    }
+  }
+
+  private waitForWorker(workerId: string, kind: "turn_complete" | "exit", timeoutMs: number): Promise<"turn_complete" | "exit" | "timed_out"> {
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.workerWaiters.get(workerId)?.delete(entry);
+        resolve("timed_out");
+      }, timeoutMs);
+      const entry: WorkerWaiter = {
+        kind,
+        timer,
+        resolve: (outcome) => {
+          clearTimeout(timer);
+          resolve(outcome);
+        }
+      };
+      const set = this.workerWaiters.get(workerId) ?? new Set<WorkerWaiter>();
+      set.add(entry);
+      this.workerWaiters.set(workerId, set);
+    });
+  }
+
+  private resolveWorkerWaiters(workerId: string, outcome: "turn_complete" | "exit") {
+    const set = this.workerWaiters.get(workerId);
+    if (!set) return;
+    for (const entry of [...set]) {
+      if (entry.kind !== outcome) continue;
+      set.delete(entry);
+      entry.resolve(outcome);
+    }
+    if (set.size === 0) this.workerWaiters.delete(workerId);
+  }
+
+  /** worker.ask 工具：向协调者提问（非阻塞，本轮继续；答复由协调者回复或追加指令） */
+  private askFromTask(taskId: string, question: string, subject?: string) {
+    const task = daemonDb.getTask(taskId);
+    const { messages } = this.sendMailbox({
+      fromWorkerId: task?.workerId ?? null,
+      to: "coordinator",
+      type: "question",
+      subject: subject ?? "worker 提问",
+      body: question
+    });
+    return {
+      messageId: messages[0]?.id ?? null,
+      delivered: true,
+      hint: "已投递到协调者邮箱；本轮不阻塞，等待答复后由协调者回复或追加指令"
+    };
+  }
+
+  // ---------- 跨任务 Run / Task DAG（二期） ----------
+
+  private runView(row: RunRow): RunInfo {
+    return {
+      id: row.id,
+      objective: row.objective,
+      projectPath: row.project_path,
+      status: row.status as RunInfo["status"],
+      taskCount: daemonDb.listRunTasks(row.id).length,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at
+    };
+  }
+
+  private runTaskView(row: RunTaskRow): RunTaskInfo {
+    let deps: string[] = [];
+    try {
+      deps = JSON.parse(row.deps) as string[];
+    } catch {
+      deps = [];
+    }
+    return {
+      id: row.id,
+      runId: row.run_id,
+      spec: row.spec,
+      deps,
+      status: row.status as RunTaskInfo["status"],
+      expertId: row.expert_id,
+      preferredModelId: row.preferred_model_id,
+      workerId: row.worker_id,
+      taskId: row.task_id,
+      retryOf: row.retry_of,
+      attempts: row.attempts,
+      note: row.note,
+      result: row.result,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at
+    };
+  }
+
+  private emitRunTaskUpdate(row: RunTaskRow) {
+    this.emit({
+      type: "run.task_update",
+      runId: row.run_id,
+      runTaskId: row.id,
+      status: row.status,
+      workerId: row.worker_id,
+      note: row.note
+    });
+  }
+
+  /** Run 的工作目录：显式指定 > 首个已注册项目 */
+  private runProjectPath(run: RunRow): string | null {
+    if (run.project_path && fs.existsSync(run.project_path)) return run.project_path;
+    return daemonDb.listProjects()[0]?.path ?? null;
+  }
+
+  /** 引擎自动推进：依赖满足 → ready；ready → 派发 worker；无活任务时结算 Run 终态 */
+  private async pumpRun(runId: string) {
+    if (this.runPumping.has(runId)) return;
+    this.runPumping.add(runId);
+    try {
+      const run = daemonDb.getRun(runId);
+      if (!run || run.status !== "active") return;
+      const depsOf = (row: RunTaskRow): string[] => {
+        try {
+          return JSON.parse(row.deps) as string[];
+        } catch {
+          return [];
+        }
+      };
+      // 1) 依赖全部完成 → ready；上游 failed / blocked → blocked
+      let tasks = daemonDb.listRunTasks(runId);
+      const byId = new Map(tasks.map((t) => [t.id, t] as const));
+      for (const t of tasks) {
+        if (t.status !== "pending") continue;
+        const deps = depsOf(t);
+        const blocked = deps.some((d) => {
+          const dep = byId.get(d);
+          return !dep || dep.status === "failed" || dep.status === "blocked";
+        });
+        if (blocked) daemonDb.updateRunTask(t.id, { status: "blocked", note: "上游任务失败或已熔断" });
+        else if (deps.every((d) => byId.get(d)?.status === "completed")) daemonDb.updateRunTask(t.id, { status: "ready" });
+        else continue;
+        this.emitRunTaskUpdate(daemonDb.getRunTask(t.id)!);
+      }
+      // 2) ready → 派发 worker
+      tasks = daemonDb.listRunTasks(runId);
+      for (const t of tasks) {
+        if (t.status !== "ready") continue;
+        this.dispatchRunTask(run, t);
+      }
+      // 3) 无活任务 → Run 终态
+      tasks = daemonDb.listRunTasks(runId);
+      const alive = tasks.some((t) => t.status === "pending" || t.status === "ready" || t.status === "dispatched");
+      if (!alive && tasks.length > 0) {
+        // 已确认 run 为 active（上方守卫），无活任务即进入终态
+        const next = tasks.every((t) => t.status === "completed") ? "completed" : "failed";
+        daemonDb.setRunStatus(runId, next);
+        this.emit({ type: "run.updated", runId, status: next });
+      }
+    } finally {
+      this.runPumping.delete(runId);
+    }
+  }
+
+  /** 派发一个 ready 的 Run 任务：建 worker（独立 worktree）+ 起第 1 轮 */
+  private dispatchRunTask(run: RunRow, runTask: RunTaskRow) {
+    const projectPath = this.runProjectPath(run);
+    const fail = (note: string) => {
+      daemonDb.updateRunTask(runTask.id, { status: "failed", note });
+      this.emitRunTaskUpdate(daemonDb.getRunTask(runTask.id)!);
+    };
+    if (!projectPath) {
+      fail("Run 没有可用的项目目录（run.create 需带 projectPath，或先注册项目）");
+      return;
+    }
+    const experts = expertRegistry.listExperts();
+    if (experts.length === 0) {
+      fail("没有可用的专家配置");
+      return;
+    }
+    const expertId = runTask.expert_id && expertRegistry.getExpert(runTask.expert_id) ? runTask.expert_id : experts[0].id;
+    // 指定模型优先（与群聊 bot 的首选模型同语义）；缺省按专家档位自动路由
+    const modelSelection: TaskModelSelection | undefined = runTask.preferred_model_id
+      ? { preferredModelId: runTask.preferred_model_id, strict: false }
+      : undefined;
+    const memory = buildMemoryContext(path.resolve(projectPath));
+    const effectivePrompt = [memory, buildDirectives(), `【Run 目标】${run.objective}`, `【本任务指令】${runTask.spec}`]
+      .filter(Boolean)
+      .join("\n\n");
+    try {
+      const dispatched = this.createWorkerAndLaunch({
+        projectPath,
+        prompt: runTask.spec,
+        effectivePrompt,
+        expertId,
+        modelSelection,
+        runId: run.id,
+        runTaskId: runTask.id
+      });
+      daemonDb.updateRunTask(runTask.id, {
+        status: "dispatched",
+        workerId: dispatched.workerId,
+        taskId: dispatched.taskId,
+        note: null
+      });
+    } catch (err) {
+      daemonDb.updateRunTask(runTask.id, {
+        status: "failed",
+        note: `派发失败：${err instanceof Error ? err.message : String(err)}`
+      });
+    }
+    this.emitRunTaskUpdate(daemonDb.getRunTask(runTask.id)!);
+  }
+
+  /**
+   * worker 回合结算 → 结算 Run 任务：
+   * - 完成：解锁下游（pumpRun 继续推进）
+   * - 失败：按重试链自动重试（同一链连续 3 次失败 → circuit_broken）
+   * - 取消 / unverifiable：不自动重试，留给人工用 run.taskUpdate 处理
+   */
+  private settleRunTask(
+    worker: WorkerRow,
+    outcome: "completed" | "failed" | "cancelled",
+    opts: { unverifiable?: boolean; detail?: string } = {}
+  ) {
+    if (!worker.run_task_id) return;
+    const runTask = daemonDb.getRunTask(worker.run_task_id);
+    if (!runTask || runTask.status !== "dispatched") return;
+    const runId = runTask.run_id;
+    if (outcome === "completed") {
+      daemonDb.updateRunTask(runTask.id, { status: "completed", result: opts.detail ?? null, note: null });
+    } else if (outcome === "cancelled") {
+      daemonDb.updateRunTask(runTask.id, { status: "failed", note: "worker 被取消（不自动重试）" });
+    } else if (opts.unverifiable) {
+      daemonDb.updateRunTask(runTask.id, {
+        status: "failed",
+        note: "unverifiable：进程状态不可证，不自动重试；请人工确认后用 run.taskUpdate 处理"
+      });
+    } else {
+      const failures = Math.max(runTask.attempts + 1, daemonDb.countRunTaskChainFailures(runTask.id) + 1);
+      if (failures >= 3) {
+        daemonDb.updateRunTask(runTask.id, {
+          status: "failed",
+          attempts: failures,
+          note: "circuit_broken：同一重试链连续 3 次失败"
+        });
+      } else {
+        daemonDb.updateRunTask(runTask.id, {
+          status: "ready",
+          attempts: failures,
+          workerId: null,
+          taskId: null,
+          note: `第 ${failures} 次失败，自动重试`
+        });
+      }
+    }
+    this.emitRunTaskUpdate(daemonDb.getRunTask(runTask.id)!);
+    void this.pumpRun(runId);
+  }
+
+  /** 邮箱收件人解析：coordinator | worker:<id> | @all | @idle | @worktree:<id> */
+  private resolveMailboxRecipients(from: WorkerRow | null, to: string): { coordinator: boolean; workers: WorkerRow[] } {
+    const addr = to.trim();
+    if (addr === "coordinator") return { coordinator: true, workers: [] };
+    const all = daemonDb.listWorkers({ includeReleased: false, limit: 500 });
+    const scope = () => {
+      const scoped = from?.run_id
+        ? all.filter((w) => w.run_id === from.run_id)
+        : from?.group_id
+          ? all.filter((w) => w.group_id === from.group_id)
+          : all;
+      return scoped.filter((w) => w.id !== from?.id);
+    };
+    if (addr === "@all") return { coordinator: false, workers: scope() };
+    if (addr === "@idle") {
+      return {
+        coordinator: false,
+        workers: scope().filter((w) => {
+          const view = this.workerView(w);
+          const busy = view.state === "running" || view.state === "queued" || view.state === "awaiting_approval";
+          return !busy && view.queuedInstructions === 0;
+        })
+      };
+    }
+    if (addr.startsWith("@worktree:")) {
+      const key = addr.slice("@worktree:".length).trim();
+      return {
+        coordinator: false,
+        workers: all.filter((w) => w.id !== from?.id && (w.id === key || (w.worktree_path ?? "").endsWith(key)))
+      };
+    }
+    if (addr.startsWith("worker:")) {
+      const worker = daemonDb.getWorker(addr.slice("worker:".length).trim());
+      if (!worker) throw new Error(`收件 worker 不存在: ${addr}`);
+      if (worker.released_at) throw new Error(`收件 worker 已释放: ${addr}`);
+      return { coordinator: false, workers: [worker] };
+    }
+    throw new Error(`无法解析收件地址: ${addr}`);
+  }
+
+  /**
+   * 投递邮箱消息（完整语义）：
+   * - 收件人按地址解析，群组地址一次投递多个收件人（每个收件人一行，便于按 worker 幂等与唤醒）
+   * - 幂等键 = 收件地址 + requestId
+   * - immediate 对忙 / 挂起 / 已释放的收件人直接拒发
+   * - 唤醒：仅 question / handoff / dispatch 会把消息体作为指令入队（source = coordinator）
+   */
+  private sendMailbox(input: {
+    fromWorkerId?: string | null;
+    to: string;
+    type: string;
+    subject?: string;
+    body?: string;
+    priority?: number;
+    delivery?: "queue" | "immediate";
+    requestId?: string | null;
+  }): { messages: MailboxMessage[]; duplicated: boolean } {
+    if (!(MAILBOX_TYPES as readonly string[]).includes(input.type)) {
+      throw new Error(`非法邮箱类型: ${input.type}（允许：${MAILBOX_TYPES.join(" / ")}）`);
+    }
+    const from: WorkerRow | null = input.fromWorkerId ? (daemonDb.getWorker(input.fromWorkerId) ?? null) : null;
+    if (input.fromWorkerId && !from) throw new Error(`发送方 worker 不存在: ${input.fromWorkerId}`);
+    const delivery: "queue" | "immediate" = input.delivery === "immediate" ? "immediate" : "queue";
+    const { coordinator, workers } = this.resolveMailboxRecipients(from, input.to);
+    if (!coordinator && workers.length === 0) throw new Error(`没有匹配的收件人: ${input.to}`);
+
+    const targets: { addr: string; worker: WorkerRow | null }[] = [];
+    if (coordinator) targets.push({ addr: "coordinator", worker: null });
+    for (const w of workers) targets.push({ addr: `worker:${w.id}`, worker: w });
+
+    if (delivery === "immediate") {
+      for (const t of targets) {
+        if (!t.worker) continue;
+        const view = this.workerView(t.worker);
+        if (view.state === "released") throw new Error(`immediate 投递被拒绝：${t.addr} 已释放`);
+        if (view.state === "running" || view.state === "queued" || view.state === "awaiting_approval") {
+          throw new Error(`immediate 投递被拒绝：${t.addr} 正在执行回合（忙 / 挂起），请改用 queue`);
+        }
+      }
+    }
+
+    const messages: MailboxMessage[] = [];
+    let duplicated = false;
+    for (const t of targets) {
+      if (input.requestId) {
+        const existing = daemonDb.findMailboxByRequestId(input.requestId, t.addr);
+        if (existing) {
+          duplicated = true;
+          messages.push(this.mailboxView(existing));
+          continue;
+        }
+      }
+      const row = daemonDb.appendMailboxMessage({
+        workerId: from?.id ?? null,
+        to: t.addr,
+        type: input.type,
+        subject: input.subject ?? "",
+        body: input.body ?? "",
+        priority: input.priority ?? 0,
+        delivery,
+        requestId: input.requestId ?? null
+      });
+      const view = this.mailboxView(row);
+      messages.push(view);
+      this.emit({ type: "mailbox.message", message: view });
+      if (t.worker && WAKING_MAILBOX_TYPES.has(input.type)) {
+        const prompt = [`【邮箱·${input.type}】${input.subject ?? ""}`.trim(), input.body ?? ""].filter(Boolean).join("\n");
+        const { instruction } = daemonDb.enqueueWorkerInstruction(t.worker.id, {
+          prompt,
+          source: "coordinator",
+          // 幂等键绑定消息 id：同一条消息重复结算不会重复起轮
+          requestId: `mail:${row.id}`,
+          expertId: t.worker.bot_id ? (daemonDb.getBot(t.worker.bot_id)?.expert_id ?? null) : null
+        });
+        daemonDb.setWorkerFlags(t.worker.id, { paused: false });
+        this.emit({
+          type: "worker.instruction_queued",
+          workerId: t.worker.id,
+          instruction: this.instructionView(instruction),
+          position: daemonDb.countQueuedWorkerInstructions(t.worker.id)
+        });
+        this.emitWorkerStatus(t.worker.id);
+        void this.continueWorkerInstructions(t.worker.id);
+      }
+    }
+    return { messages, duplicated };
+  }
+
+  // ---------- cli 运行时（外部 agent + 真 PTY，二期阶段 3） ----------
+
+  /** 解析外部 agent 命令：显式 command > 已知 agent（本机扫描到的 CLI） */
+  private async resolveCliCommand(input: {
+    agent?: string;
+    command?: string[];
+    model?: string;
+    effort?: string;
+  }): Promise<{ command: string[]; agent: string }> {
+    if (input.command && input.command.length > 0) {
+      return { command: input.command, agent: input.agent ?? "custom" };
+    }
+    if (!input.agent) throw new Error("需要指定 agent（claude / codex / gemini / kimi 等）或显式 command");
+    const scan = await scanLocalAgents();
+    const hit = scan.agents.find((a) => a.installed && a.binPath && (a.kind === input.agent || a.label.includes(input.agent!)));
+    if (!hit?.binPath) throw new Error(`本机未安装可用的 ${input.agent} CLI（可改用显式 command）`);
+    const args: string[] = [];
+    if (input.model) args.push("--model", input.model);
+    if (input.effort) args.push("--effort", input.effort);
+    return { command: [hit.binPath, ...args], agent: hit.kind };
+  }
+
+  /** worker.start：拉起 cli 运行时 worker（独立 worktree + 真 PTY，首条指令走 argv 槽位） */
+  private async startCliWorker(params: {
+    spec: string;
+    agent?: string;
+    command?: string[];
+    model?: string;
+    effort?: string;
+    projectPath?: string;
+    groupId?: string;
+    botId?: string;
+    runId?: string;
+    runTaskId?: string;
+    keepOpen?: boolean;
+  }): Promise<{ workerId: string; taskId: string; terminalId: string; agent: string; state: WorkerState }> {
+    const spec = params.spec.trim();
+    if (!spec) throw new Error("指令不能为空");
+    const projectPath = params.projectPath
+      ? path.resolve(params.projectPath)
+      : params.groupId
+        ? (daemonDb.getGroup(params.groupId)?.project_path ?? null)
+        : (daemonDb.listProjects()[0]?.path ?? null);
+    if (!projectPath || !fs.existsSync(projectPath)) {
+      throw new Error("项目目录不存在（请传 projectPath，或先注册项目）");
+    }
+    const { command, agent } = await this.resolveCliCommand(params);
+
+    const workerId = `worker_${randomUUID().slice(0, 8)}`;
+    const taskId = `task_${randomUUID().slice(0, 8)}`;
+    const worktree = createWorktree(projectPath, workerId);
+    daemonDb.createWorker({
+      id: workerId,
+      agentKind: "cli",
+      agent,
+      botId: params.botId ?? null,
+      groupId: params.groupId ?? null,
+      projectPath,
+      taskId,
+      runId: params.runId ?? null,
+      runTaskId: params.runTaskId ?? null,
+      worktreePath: worktree.worktreePath,
+      branchName: worktree.branch,
+      baseRef: worktree.baseRef
+    });
+    daemonDb.createTask({
+      id: taskId,
+      prompt: spec,
+      workspacePath: projectPath,
+      isolation: "worktree",
+      worktreePath: worktree.worktreePath,
+      branchName: worktree.branch,
+      baseRef: worktree.baseRef,
+      worktreeState: "active",
+      groupId: params.groupId ?? undefined,
+      botId: params.botId ?? undefined,
+      workerId,
+      execution: { prompt: spec, attachmentIds: [] }
+    });
+    if (params.keepOpen) daemonDb.setWorkerFlags(workerId, { keepOpen: true });
+    if (params.groupId && params.botId) this.groupTasks.set(taskId, { groupId: params.groupId, botId: params.botId });
+
+    const { instruction } = daemonDb.enqueueWorkerInstruction(workerId, { prompt: spec, source: params.runId ? "run" : "user" });
+    daemonDb.markWorkerInstruction(instruction.id, { state: "running", round: 1, startedAt: Date.now() });
+    this.workerCurrentInstruction.set(workerId, instruction.id);
+
+    // 首条指令走 argv 槽位（`<cmd> [args] -- "<spec>"`），后续指令才走 bracketed paste 注入
+    this.cliRuntime.start({ workerId, cwd: worktree.worktreePath, command, spec });
+    daemonDb.setWorkerTerminal(workerId, `cli:${workerId}`);
+    daemonDb.updateTaskStatus(taskId, "running");
+    this.broadcast({
+      type: "worktree.created",
+      taskId,
+      worktreePath: worktree.worktreePath,
+      branch: worktree.branch,
+      baseRef: worktree.baseRef
+    });
+    this.broadcast({ type: "task.started", taskId });
+    this.emit({ type: "worker.created", worker: this.workerView(daemonDb.getWorker(workerId)!) });
+    this.emit({ type: "worker.instruction_started", workerId, instructionId: instruction.id, taskId, round: 1 });
+    this.emitWorkerStatus(workerId);
+    void this.watchCliTurn(workerId, instruction.id, 1);
+    return {
+      workerId,
+      taskId,
+      terminalId: `cli:${workerId}`,
+      agent,
+      state: this.workerView(daemonDb.getWorker(workerId)!).state
+    };
+  }
+
+  /** cli worker 续跑：队列有指令就注入（走审批），队列清空按默认语义释放 */
+  private async pumpCliWorker(worker: WorkerRow) {
+    if (this.workerStarting.has(worker.id)) return;
+    if (!this.cliRuntime.info(worker.id)) return; // 进程已退出：不再注入
+    if (this.workerCurrentInstruction.has(worker.id)) return; // 仍有回合在跑
+    const next = daemonDb.nextQueuedWorkerInstruction(worker.id);
+    if (!next) {
+      if (worker.keep_open !== 1) this.releaseWorker(worker.id, "queue-drained");
+      else this.emitWorkerStatus(worker.id);
+      return;
+    }
+    this.workerStarting.add(worker.id);
+    try {
+      await this.startCliTurn(worker, next);
+    } catch (err) {
+      console.error(`[WorkerCLI] 注入指令失败（worker ${worker.id}）: ${String(err)}`);
+      daemonDb.markWorkerInstruction(next.id, { state: "failed", finishedAt: Date.now() });
+      this.emit({ type: "worker.instruction_finished", workerId: worker.id, instructionId: next.id, status: "failed", round: 0 });
+      this.emitWorkerStatus(worker.id);
+    } finally {
+      this.workerStarting.delete(worker.id);
+    }
+  }
+
+  /** 注入一条指令（bracketed paste）：先过审批（terminal.input，by-risk 下一律询问） */
+  private async startCliTurn(worker: WorkerRow, instruction: WorkerInstructionRow) {
+    const task = worker.task_id ? daemonDb.getTask(worker.task_id) : undefined;
+    if (!task) throw new Error(`worker ${worker.id} 没有关联的执行记录`);
+    const decision = await this.requestApproval({
+      taskId: task.id,
+      actionType: "terminal.input",
+      riskLevel: "high",
+      summary: `向 ${worker.agent ?? "外部 agent"} 的终端注入指令（worker ${worker.id}）`,
+      payload: { command: instruction.prompt.slice(0, 500) }
+    });
+    if (!decision.approved) {
+      daemonDb.markWorkerInstruction(instruction.id, { state: "cancelled", finishedAt: Date.now() });
+      this.emit({ type: "worker.instruction_finished", workerId: worker.id, instructionId: instruction.id, status: "cancelled", round: 0 });
+      this.emitWorkerStatus(worker.id);
+      return;
+    }
+    const round = daemonDb.listWorkerInstructions(worker.id, 200).reduce((max, i) => Math.max(max, i.round ?? 0), 0) + 1;
+    daemonDb.markWorkerInstruction(instruction.id, { state: "running", round, startedAt: Date.now() });
+    this.workerCurrentInstruction.set(worker.id, instruction.id);
+    daemonDb.updateTaskStatus(task.id, "running");
+    this.broadcast({ type: "task.started", taskId: task.id });
+    this.emit({ type: "worker.instruction_started", workerId: worker.id, instructionId: instruction.id, taskId: task.id, round });
+    if (!this.cliRuntime.paste(worker.id, instruction.prompt)) {
+      throw new Error("cli 终端已退出，无法注入指令");
+    }
+    this.emitWorkerStatus(worker.id);
+    void this.watchCliTurn(worker.id, instruction.id, round);
+  }
+
+  /** 等 TUI 空闲判定回合结束；进程退出且未确认完成 → unverifiable（不自动恢复） */
+  private async watchCliTurn(workerId: string, instructionId: number, round: number) {
+    const outcome = await this.cliRuntime.waitForIdle(workerId, CLI_IDLE_MS, CLI_TURN_TIMEOUT_MS);
+    const worker = daemonDb.getWorker(workerId);
+    if (!worker || worker.released_at) return;
+    const instruction = daemonDb.getWorkerInstruction(instructionId);
+    // 指令已被覆盖 / 取消：本次等待作废（覆盖路径会重新注入并重新等待）
+    if (!instruction || instruction.state !== "running") return;
+    if (outcome === "exit") this.settleCliRound(workerId, instructionId, round, "failed", { unverifiable: true });
+    else if (outcome === "timed_out") this.settleCliRound(workerId, instructionId, round, "failed", { detail: "回合超时未确认完成" });
+    else this.settleCliRound(workerId, instructionId, round, "completed");
+  }
+
+  /** cli 回合结算：指令状态 / worker_done / 工作树提交 / Run 结算 / wait 唤醒 / 续跑 */
+  private settleCliRound(
+    workerId: string,
+    instructionId: number,
+    round: number,
+    status: "completed" | "failed" | "cancelled",
+    opts: { unverifiable?: boolean; detail?: string } = {}
+  ) {
+    const worker = daemonDb.getWorker(workerId);
+    const task = worker?.task_id ? daemonDb.getTask(worker.task_id) : undefined;
+    if (!worker || !task) return;
+    const instruction = daemonDb.getWorkerInstruction(instructionId);
+    const overridden = instruction?.state === "overridden";
+    if (instruction && instruction.state === "running") {
+      const nextState = status === "completed" ? "done" : status === "cancelled" ? "cancelled" : "failed";
+      daemonDb.markWorkerInstruction(instructionId, { state: nextState, finishedAt: Date.now() });
+      this.emit({ type: "worker.instruction_finished", workerId, instructionId, status: nextState, round });
+      this.postWorkerDone(worker, instruction, status, task);
+    }
+    this.workerCurrentInstruction.delete(workerId);
+    daemonDb.updateTaskStatus(task.id, status);
+    try {
+      if (task.isolation === "worktree" && task.worktreeState === "active" && task.worktreePath && fs.existsSync(task.worktreePath)) {
+        const res = commitWorktreeChanges(this.worktreeInfoOf(task), `myagent(${task.id}): ${task.prompt.slice(0, 60)}`);
+        this.broadcast({
+          type: "worktree.committed",
+          taskId: task.id,
+          branch: task.branchName,
+          changedFiles: res.changedFiles,
+          diffStat: res.diffStat,
+          hasChanges: res.hasChanges
+        });
+      }
+    } catch (err) {
+      console.error(`[WorkerCLI] 工作树自动提交失败（worker ${workerId}）: ${String(err)}`);
+    }
+    if (worker.run_task_id && !overridden) {
+      this.settleRunTask(worker, status, { unverifiable: opts.unverifiable, detail: opts.detail });
+    }
+    this.broadcast({ type: "task.finished", taskId: task.id, status });
+    this.emitWorkerStatus(workerId);
+    this.resolveWorkerWaiters(workerId, "turn_complete");
+    void this.continueWorkerInstructions(workerId);
+  }
+
+  /** 打断 cli 回合：发中断键 + 拒绝该任务挂起审批 + 作废当前指令（已覆盖的保持 overridden） */
+  private abortCliTurn(worker: WorkerRow): boolean {
+    const interrupted = this.cliRuntime.interrupt(worker.id);
+    if (worker.task_id) {
+      for (const [approvalId, pending] of this.pendingApprovals) {
+        if (pending.taskId === worker.task_id) this.resolveApproval(approvalId, false, "worker-interrupt");
+      }
+    }
+    const currentId = this.workerCurrentInstruction.get(worker.id);
+    this.workerCurrentInstruction.delete(worker.id);
+    if (currentId !== undefined) {
+      const instruction = daemonDb.getWorkerInstruction(currentId);
+      if (instruction && instruction.state === "running") {
+        daemonDb.markWorkerInstruction(currentId, { state: "cancelled", finishedAt: Date.now() });
+        this.emit({
+          type: "worker.instruction_finished",
+          workerId: worker.id,
+          instructionId: currentId,
+          status: "cancelled",
+          round: instruction.round ?? 0
+        });
+      }
+    }
+    return interrupted;
+  }
+
   /** 是否有已鉴权的在线客户端（决定是否需要发系统通知兜底提醒） */
-  private hasOnlineClients(): boolean {    for (const client of this.clients) {
+  private hasOnlineClients(): boolean {
+    for (const client of this.clients) {
       if (client.readyState === WebSocket.OPEN && this.isAuthed(client)) return true;
     }
     return false;

@@ -1,17 +1,56 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { daemonRpc } from "../lib/daemon-rpc";
-import type { BotInfo, GroupInfo, GroupMemberStatus, GroupMessageView } from "../lib/workspace-types";
+import type {
+  BotInfo,
+  GroupInfo,
+  GroupMemberStatus,
+  GroupMessageView,
+  MailboxMessage,
+  RunDetail,
+  RunInfo,
+  RunTaskInfo,
+  WorkerAuditEntry,
+  WorkerInfo,
+  WorkerInstruction,
+  WorkerReadResult,
+  WorkerState,
+  WorkerTranscriptItem
+} from "../lib/workspace-types";
+
+/** 单个 worker 的抽屉详情（转录按游标增量累积） */
+export interface WorkerDetail {
+  worker: WorkerInfo;
+  instructions: WorkerInstruction[];
+  audit: WorkerAuditEntry[];
+  mailbox: MailboxMessage[];
+  transcript: WorkerTranscriptItem[];
+  cursor: number;
+  loaded: boolean;
+}
 
 /**
- * 群聊协作数据源：自定义机器人 + 群聊房间 + 群消息流 + 成员实时状态。
- * 群消息由 daemon 持久化并经 group.message 事件推送；成员状态 pill 走 group.member_status。
+ * 群聊协作数据源：自定义机器人 + 群聊房间 + 群消息流 + 成员实时状态 + worker（并行执行体）。
+ * 群消息由 daemon 持久化并经 group.message 事件推送；成员状态 pill 走 group.member_status；
+ * worker 状态走 worker.status，指令/邮箱/审计走 worker.* 与 mailbox.message 事件后按需重拉。
  */
 export function useCollab(enabled: boolean) {
   const [bots, setBots] = useState<BotInfo[]>([]);
   const [groups, setGroups] = useState<GroupInfo[]>([]);
   const [messages, setMessages] = useState<Record<string, GroupMessageView[]>>({});
   const [statuses, setStatuses] = useState<Record<string, GroupMemberStatus[]>>({});
+  const [workers, setWorkers] = useState<WorkerInfo[]>([]);
+  const [openWorkerId, setOpenWorkerId] = useState<string | null>(null);
+  const [workerDetail, setWorkerDetail] = useState<WorkerDetail | null>(null);
+  const [runs, setRuns] = useState<RunInfo[]>([]);
+  const [openRunId, setOpenRunId] = useState<string | null>(null);
+  const [runDetail, setRunDetail] = useState<RunDetail | null>(null);
   const loadedRef = useRef<Set<string>>(new Set());
+  /** 转录游标（事件驱动的增量拉取要读到最新值，不能依赖闭包里的 state） */
+  const cursorRef = useRef<Record<string, number>>({});
+  const openWorkerRef = useRef<string | null>(null);
+  openWorkerRef.current = openWorkerId;
+  const openRunRef = useRef<string | null>(null);
+  openRunRef.current = openRunId;
 
   const refreshBots = useCallback(async () => {
     setBots(await daemonRpc.request<BotInfo[]>("bot.list"));
@@ -39,6 +78,14 @@ export function useCollab(enabled: boolean) {
     }
   }, []);
 
+  const refreshWorkers = useCallback(async (groupId?: string) => {
+    const list = await daemonRpc.request<WorkerInfo[]>(
+      "worker.list",
+      groupId ? { groupId, includeReleased: true } : { includeReleased: true }
+    );
+    setWorkers(list);
+  }, []);
+
   /** 打开群：拉历史消息 + 成员状态（此后实时事件增量维护） */
   const openGroup = useCallback(async (groupId: string) => {
     const [msgRes, members] = await Promise.all([
@@ -55,12 +102,169 @@ export function useCollab(enabled: boolean) {
     setStatuses((prev) => ({ ...prev, [groupId]: members }));
   }, []);
 
+  // ---------- Worker：详情 / 转录 / 指令 / 生命周期 ----------
+
+  const pullTranscript = useCallback(async (workerId: string, reset: boolean) => {
+    const cursor = reset ? 0 : cursorRef.current[workerId] ?? 0;
+    const read = await daemonRpc.request<WorkerReadResult>("worker.read", { workerId, cursor, limit: 200 });
+    cursorRef.current[workerId] = read.nextCursor;
+    setWorkerDetail((prev) => {
+      if (!prev || prev.worker.id !== workerId) return prev;
+      return {
+        ...prev,
+        transcript: reset ? read.items : [...prev.transcript, ...read.items],
+        cursor: read.nextCursor
+      };
+    });
+  }, []);
+
+  const refreshWorkerDetail = useCallback(
+    async (workerId: string, opts: { resetTranscript?: boolean } = {}) => {
+      const show = await daemonRpc.request<{
+        worker: WorkerInfo;
+        instructions: WorkerInstruction[];
+        audit: WorkerAuditEntry[];
+        mailbox: MailboxMessage[];
+      }>("worker.show", { workerId });
+      setWorkerDetail((prev) => ({
+        worker: show.worker,
+        instructions: show.instructions,
+        audit: show.audit,
+        mailbox: show.mailbox,
+        transcript: prev && prev.worker.id === workerId && !opts.resetTranscript ? prev.transcript : [],
+        cursor: prev && prev.worker.id === workerId && !opts.resetTranscript ? prev.cursor : 0,
+        loaded: true
+      }));
+      setWorkers((prev) => prev.map((w) => (w.id === workerId ? show.worker : w)));
+      await pullTranscript(workerId, opts.resetTranscript === true);
+    },
+    [pullTranscript]
+  );
+
+  const openWorker = useCallback(
+    async (workerId: string) => {
+      setOpenWorkerId(workerId);
+      await refreshWorkerDetail(workerId, { resetTranscript: true });
+    },
+    [refreshWorkerDetail]
+  );
+
+  const closeWorker = useCallback(() => {
+    setOpenWorkerId(null);
+    setWorkerDetail(null);
+  }, []);
+
+  const instructWorker = useCallback(
+    async (workerId: string, prompt: string) => {
+      await daemonRpc.request("worker.instruct", { workerId, prompt, source: "user" });
+      await refreshWorkerDetail(workerId);
+    },
+    [refreshWorkerDetail]
+  );
+
+  const overrideWorker = useCallback(
+    async (workerId: string, prompt: string, reason?: string) => {
+      await daemonRpc.request("worker.override", { workerId, prompt, reason });
+      await refreshWorkerDetail(workerId);
+    },
+    [refreshWorkerDetail]
+  );
+
+  const interruptWorker = useCallback(
+    async (workerId: string) => {
+      await daemonRpc.request("worker.interrupt", { workerId });
+      await refreshWorkerDetail(workerId);
+    },
+    [refreshWorkerDetail]
+  );
+
+  const stopWorker = useCallback(
+    async (workerId: string) => {
+      await daemonRpc.request("worker.stop", { workerId });
+      await refreshWorkerDetail(workerId);
+    },
+    [refreshWorkerDetail]
+  );
+
+  const abandonWorker = useCallback(
+    async (workerId: string) => {
+      await daemonRpc.request("worker.abandon", { workerId });
+      await refreshWorkerDetail(workerId);
+      await refreshWorkers();
+    },
+    [refreshWorkerDetail, refreshWorkers]
+  );
+
+  const releaseWorker = useCallback(
+    async (workerId: string) => {
+      await daemonRpc.request("worker.release", { workerId });
+      await refreshWorkerDetail(workerId);
+      await refreshWorkers();
+    },
+    [refreshWorkerDetail, refreshWorkers]
+  );
+
+  const setWorkerKeepOpen = useCallback(
+    async (workerId: string, keepOpen: boolean) => {
+      await daemonRpc.request("worker.keepOpen", { workerId, keepOpen });
+      await refreshWorkerDetail(workerId);
+    },
+    [refreshWorkerDetail]
+  );
+
+  const replyMailbox = useCallback(
+    async (workerId: string, messageId: number, body: string) => {
+      await daemonRpc.request("mailbox.reply", { id: messageId, body });
+      await refreshWorkerDetail(workerId);
+    },
+    [refreshWorkerDetail]
+  );
+
+  // ---------- 跨任务 Run / Task DAG ----------
+
+  const refreshRuns = useCallback(async () => {
+    setRuns(await daemonRpc.request<RunInfo[]>("run.list", { limit: 50 }));
+  }, []);
+
+  const openRun = useCallback(async (runId: string) => {
+    setOpenRunId(runId);
+    setRunDetail(await daemonRpc.request<RunDetail>("run.taskList", { runId }));
+  }, []);
+
+  const createRun = useCallback(
+    async (params: { objective: string; projectPath?: string }) => {
+      const run = await daemonRpc.request<RunInfo>("run.create", params);
+      await refreshRuns();
+      return run;
+    },
+    [refreshRuns]
+  );
+
+  const createRunTask = useCallback(
+    async (params: { runId: string; spec: string; deps?: string[]; expertId?: string; preferredModelId?: string }) => {
+      const task = await daemonRpc.request<RunTaskInfo>("run.taskCreate", params);
+      await openRun(params.runId);
+      return task;
+    },
+    [openRun]
+  );
+
+  const updateRunTask = useCallback(
+    async (params: { id: string; status?: string; note?: string }) => {
+      const task = await daemonRpc.request<RunTaskInfo>("run.taskUpdate", params);
+      await openRun(task.runId);
+      return task;
+    },
+    [openRun]
+  );
+
   useEffect(() => {
     if (!enabled) return;
     const unsubState = daemonRpc.onState((state) => {
       if (state === "open") {
         void refreshBots().catch(() => undefined);
         void refreshGroups().catch(() => undefined);
+        void refreshWorkers().catch(() => undefined);
         for (const id of [...loadedRef.current]) void openGroup(id).catch(() => undefined);
       }
     });
@@ -100,17 +304,55 @@ export function useCollab(enabled: boolean) {
           };
           return { ...prev, [groupId]: list.map((s) => (s.botId === botId ? next : s)) };
         });
+        return;
+      }
+      if (type === "worker.created" || type === "worker.released") {
+        void refreshWorkers().catch(() => undefined);
+        const workerId = String(ev.workerId ?? "");
+        if (workerId && openWorkerRef.current === workerId) void refreshWorkerDetail(workerId).catch(() => undefined);
+        return;
+      }
+      if (type === "worker.status") {
+        // 状态高频事件：本地打补丁，不发 RPC
+        const workerId = String(ev.workerId ?? "");
+        setWorkers((prev) =>
+          prev.map((w) =>
+            w.id === workerId
+              ? {
+                  ...w,
+                  state: ev.state as WorkerState,
+                  taskId: typeof ev.taskId === "string" ? ev.taskId : w.taskId,
+                  round: Number(ev.round ?? w.round)
+                }
+              : w
+          )
+        );
+        return;
+      }
+      if (type.startsWith("worker.") || type === "mailbox.message") {
+        const message = ev.message as MailboxMessage | undefined;
+        const workerId = String(ev.workerId ?? message?.workerId ?? "");
+        if (workerId && openWorkerRef.current === workerId) void refreshWorkerDetail(workerId).catch(() => undefined);
+        return;
+      }
+      if (type === "run.updated" || type === "run.task_update") {
+        const runId = String(ev.runId ?? "");
+        if (type === "run.updated") void refreshRuns().catch(() => undefined);
+        if (runId && runId === openRunRef.current) void openRun(runId).catch(() => undefined);
+        return;
       }
     });
     if (daemonRpc.getState() === "open") {
       void refreshBots().catch(() => undefined);
       void refreshGroups().catch(() => undefined);
+      void refreshWorkers().catch(() => undefined);
+      void refreshRuns().catch(() => undefined);
     }
     return () => {
       unsubState();
       unsubEvent();
     };
-  }, [enabled, refreshBots, refreshGroups, openGroup, refreshStatuses]);
+  }, [enabled, refreshBots, refreshGroups, refreshWorkers, refreshRuns, openGroup, refreshStatuses, refreshWorkerDetail, openRun]);
 
   // ---------- 机器人 ----------
 
@@ -173,12 +415,13 @@ export function useCollab(enabled: boolean) {
     if (loadedRef.current.has(groupId)) await refreshStatuses(groupId);
   }, [refreshGroups, refreshStatuses]);
 
-  /** 群内发言：无 @ = 全员并行开工；@某机器人 = 定向接力 */
+  /** 群内发言：无 @ = 全员并行开工（每个 bot 一个 worker）；@某机器人 = 定向接力 */
   const sendGroupMessage = useCallback(async (groupId: string, content: string) => {
-    return daemonRpc.request<{ groupId: string; messageId: number; dispatches: { botId: string; botName: string; taskId: string; status: string }[] }>(
-      "group.send",
-      { groupId, content }
-    );
+    return daemonRpc.request<{
+      groupId: string;
+      messageId: number;
+      dispatches: { botId: string; botName: string; workerId: string; taskId: string; status: string }[];
+    }>("group.send", { groupId, content });
   }, []);
 
   return {
@@ -186,10 +429,33 @@ export function useCollab(enabled: boolean) {
     groups,
     messages,
     statuses,
+    workers,
+    openWorkerId,
+    workerDetail,
     refreshBots,
     refreshGroups,
+    refreshWorkers,
     openGroup,
     refreshStatuses,
+    openWorker,
+    closeWorker,
+    refreshWorkerDetail,
+    instructWorker,
+    overrideWorker,
+    interruptWorker,
+    stopWorker,
+    abandonWorker,
+    releaseWorker,
+    setWorkerKeepOpen,
+    replyMailbox,
+    runs,
+    openRunId,
+    runDetail,
+    refreshRuns,
+    openRun,
+    createRun,
+    createRunTask,
+    updateRunTask,
     createBot,
     updateBot,
     deleteBot,

@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import path from "node:path";
 import {
   DagExecutionPlanSchema,
   type DagNodeStatus,
@@ -20,9 +21,25 @@ export interface RuntimeDagNode extends PlannedDagNode {
   retryCount: number;
 }
 
+/** 任务可访问的根目录：primary = 主目录（cwd / 工作树），extra = 附加根（各自独立 Git 仓库） */
+export interface TaskRoots {
+  primary: string;
+  extra: string[];
+}
+
 export interface DagEngineHooks {
   broadcast: (event: Record<string, unknown>) => void;
-  getAllSystemTools: (workspaceRoot: string, taskId: string, abortSignal?: AbortSignal) => Record<SystemToolName, any>;
+  getAllSystemTools: (roots: TaskRoots, taskId: string, abortSignal?: AbortSignal) => Record<SystemToolName, any>;
+}
+
+/** 向模型描述多根工作区：主目录是 cwd，附加根需用工具的 root 参数显式指定 */
+function describeRoots(primary: string, extra: string[]): string {
+  const lines = [`当前项目工作目录（cwd、终端与命令执行位置）: ${primary}`];
+  if (extra.length > 0) {
+    lines.push("附加根（各自独立 Git 仓库，直接访问原目录、无工作树隔离；文件与 Git 工具可用 root 参数指定）:");
+    for (const root of extra) lines.push(`- ${path.basename(root) || root} → ${root}`);
+  }
+  return lines.join("\n");
 }
 
 /** 用户在客户端显式选择的模型（覆盖专家默认偏好）；strict=true 时故障不降级 */
@@ -36,7 +53,7 @@ export interface TaskModelSelection {
 }
 
 export class MultiExpertDagOrchestrator {
-  private maxFixRetries = 2;
+  private maxFixRetries = Number(process.env.DAG_MAX_FIX_RETRIES ?? 2);
 
   constructor(private hooks: DagEngineHooks) {}
 
@@ -46,7 +63,8 @@ export class MultiExpertDagOrchestrator {
     workspaceRoot: string,
     forcedExpertId?: string,
     modelSelection?: TaskModelSelection,
-    abortSignal?: AbortSignal
+    abortSignal?: AbortSignal,
+    extraRoots: string[] = []
   ) {
     const experts = expertRegistry.listExperts();
     if (experts.length === 0) {
@@ -100,7 +118,7 @@ ${expertsCatalogText}
       abortSignal,
       schema: DagExecutionPlanSchema,
       system: plannerSystem,
-      prompt: `工作区路径: ${workspaceRoot}\n用户需求: ${userPrompt}`
+      prompt: `${describeRoots(workspaceRoot, extraRoots)}\n用户需求: ${userPrompt}`
     });
 
     return plan;
@@ -114,7 +132,8 @@ ${expertsCatalogText}
     modelSelection?: TaskModelSelection,
     abortSignal?: AbortSignal,
     /** 同任务续跑轮次：>1 时所有节点 ID 加 r{round}_ 前缀，避免与历史轮次冲突 */
-    round = 1
+    round = 1,
+    extraRoots: string[] = []
   ) {
     const nid = (id: string) => (round > 1 ? `r${round}_${id}` : id);
     try {
@@ -129,7 +148,7 @@ ${expertsCatalogText}
         outputChunk: "🧠 [主控强模型] 正在分析需求并拆解多专家 DAG 协同计划...\n"
       });
 
-      const rawPlan = await this.planDag(taskId, userPrompt, workspaceRoot, forcedExpertId, modelSelection, abortSignal);
+      const rawPlan = await this.planDag(taskId, userPrompt, workspaceRoot, forcedExpertId, modelSelection, abortSignal, extraRoots);
       const plan =
         round > 1
           ? {
@@ -178,7 +197,7 @@ ${expertsCatalogText}
         });
       }
 
-      const allSystemTools = this.hooks.getAllSystemTools(workspaceRoot, taskId, abortSignal);
+      const allSystemTools = this.hooks.getAllSystemTools({ primary: workspaceRoot, extra: extraRoots }, taskId, abortSignal);
       // 节点级并发上限：依赖就绪的节点超过上限时排队获取许可
       const nodeSemaphore = new Semaphore(engineSettings.get().execution.maxNodesPerTask);
 
@@ -209,12 +228,30 @@ ${expertsCatalogText}
                 this.emitNodeStatus(taskId, node, "⏹ 任务已取消，节点未执行\n");
                 return;
               }
-              await this.runSingleExpertNode(taskId, node, nodeMap, workspaceRoot, allSystemTools, modelSelection, abortSignal);
+              await this.runSingleExpertNode(taskId, node, nodeMap, workspaceRoot, allSystemTools, modelSelection, abortSignal, extraRoots);
             } finally {
               nodeSemaphore.release();
             }
           })
         );
+      }
+
+      // 本轮结算语义（对齐 Orca：报告里有问题也算成功，但「什么都没跑成」必须算失败）：
+      // 全部节点失败（含自愈终止）时抛错，让上层把本轮标记为 failed，而不是被汇总节点伪装成 completed。
+      const workNodes = Array.from(nodeMap.values());
+      const succeeded = workNodes.filter((n) => n.status === "completed").length;
+      const failed = workNodes.filter((n) => n.status === "failed").length;
+      if (workNodes.length > 0 && succeeded === 0 && failed > 0) {
+        this.hooks.broadcast({
+          type: "dag.node_update",
+          taskId,
+          nodeId: nid("orchestrator-failed"),
+          expertId: "system-orchestrator",
+          title: "本轮失败",
+          status: "failed",
+          outputChunk: `\n❌ [本轮全部节点失败] ${failed} 个节点失败、0 个成功\n`
+        });
+        throw new Error(`本轮全部节点执行失败（${failed} 个失败，0 个成功）`);
       }
 
       this.hooks.broadcast({
@@ -266,7 +303,8 @@ ${expertsCatalogText}
     workspaceRoot: string,
     allSystemTools: Record<SystemToolName, any>,
     modelSelection?: TaskModelSelection,
-    abortSignal?: AbortSignal
+    abortSignal?: AbortSignal,
+    extraRoots: string[] = []
   ) {
     const expert = expertRegistry.getExpert(node.expertId) || expertRegistry.listExperts()[0];
     node.status = "running";
@@ -308,7 +346,7 @@ ${expertsCatalogText}
         actualModelName: modelSelection?.actualModelName,
         source: modelSelection?.source,
         temperature: expert.modelPreference.temperature,
-        system: `${expert.systemPrompt}\n\n当前项目工作目录: ${workspaceRoot}`
+        system: `${expert.systemPrompt}\n\n${describeRoots(workspaceRoot, extraRoots)}`
           + (modelSelection?.endpointId ? "\n调用工具时，工具名称中的点对应下划线。" : "")
           + (() => {
               const directives = buildDirectives();

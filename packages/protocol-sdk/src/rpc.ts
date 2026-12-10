@@ -1,6 +1,7 @@
 import { z } from "zod";
 import type { DagExecutionPlan, DagNodeStatus } from "./dag.js";
-import type { TaskModelChoice, TaskModelOption } from "./model-pool.js";
+import { TaskModelChoiceSchema, type TaskModelChoice, type TaskModelOption } from "./model-pool.js";
+import type { RemoteRowsChangedEvent, RemoteStreamGapEvent } from "./remote-sync.js";
 
 export const RpcRequestSchema = z.object({
   jsonrpc: z.literal("2.0"),
@@ -29,6 +30,10 @@ export const RpcRequestSchema = z.object({
     "terminal.resize",
     "terminal.close",
     "terminal.list",
+    "terminal.attach",
+    "terminal.detach",
+    "terminal.claimInput",
+    "terminal.releaseInput",
     "git.status",
     "git.diff",
     "git.commitMessage",
@@ -85,6 +90,29 @@ export const RpcRequestSchema = z.object({
     "group.send",
     "group.messages",
     "group.members",
+    "worker.list",
+    "worker.show",
+    "worker.read",
+    "worker.wait",
+    "worker.instruct",
+    "worker.override",
+    "worker.interrupt",
+    "worker.stop",
+    "worker.abandon",
+    "worker.release",
+    "worker.keepOpen",
+    "worker.audit",
+    "mailbox.send",
+    "mailbox.check",
+    "mailbox.reply",
+    "mailbox.requestShow",
+    // 二期（experimental）：跨任务 Run/Task DAG 与外部 CLI 运行时；一期仅定契约，未实现返回 not_implemented
+    "run.create",
+    "run.list",
+    "run.taskCreate",
+    "run.taskList",
+    "run.taskUpdate",
+    "worker.start",
     "fs.list",
     "fs.read",
     "fs.write",
@@ -105,6 +133,11 @@ export const RpcRequestSchema = z.object({
     "remote.status",
     "remote.pair",
     "remote.revoke",
+    "remote.subscribe",
+    "remote.ack",
+    "remote.unsubscribe",
+    "notifications.registerPush",
+    "notifications.unregisterPush",
     "settings.get",
     "settings.update",
     "settings.reset",
@@ -121,6 +154,25 @@ export const RpcRequestSchema = z.object({
 });
 
 export type RpcRequest = z.infer<typeof RpcRequestSchema>;
+
+/**
+ * task.start 入参（多根工作区）。
+ * 引擎侧用 safeParse 取值：未知字段放行，兼容旧客户端与后续扩展。
+ * workspace = 主根（缺省由引擎兜底）；extraRoots = 附加根，各自独立 Git 仓库、直接访问原目录。
+ */
+export const TaskStartParamsSchema = z
+  .object({
+    prompt: z.string().default(""),
+    workspace: z.string().optional(),
+    extraRoots: z.array(z.string()).optional(),
+    expertId: z.string().optional(),
+    preferredModelId: z.string().optional(),
+    strict: z.boolean().optional(),
+    modelChoice: TaskModelChoiceSchema.optional(),
+    isolation: z.enum(["local", "worktree"]).optional(),
+    attachmentIds: z.array(z.string()).optional()
+  })
+  .passthrough();
 
 /** 任务执行隔离模式：local = 直接在项目目录执行；worktree = Git worktree 隔离分支执行 */
 export type TaskIsolation = "local" | "worktree";
@@ -261,7 +313,9 @@ export type DaemonEvent = (
         | "computer.click"
         | "computer.type"
         | "computer.keys"
-        | "computer.scroll";
+        | "computer.scroll"
+        /** 向 worker 的 PTY 注入按键 / bracketed paste（cli 运行时的改写路径） */
+        | "terminal.input";
       summary: string;
       payload: { command?: string; filePath?: string; unifiedDiff?: string };
     }
@@ -363,6 +417,88 @@ export type DaemonEvent = (
       status: GroupMemberState;
     }
   | {
+      /** 新 worker 建立（群聊派发 / worker.start） */
+      type: "worker.created";
+      worker: WorkerInfo;
+    }
+  | {
+      /** worker 状态变化（不持久化；事实来源是任务状态 + 指令队列） */
+      type: "worker.status";
+      workerId: string;
+      state: WorkerState;
+      taskId: string | null;
+      round: number;
+    }
+  | {
+      /** 指令入队（追加或覆盖后的新指令） */
+      type: "worker.instruction_queued";
+      workerId: string;
+      instruction: WorkerInstruction;
+      position: number;
+    }
+  | {
+      /** 指令开始执行（对应一个新的任务轮次） */
+      type: "worker.instruction_started";
+      workerId: string;
+      instructionId: number;
+      taskId: string;
+      round: number;
+    }
+  | {
+      /** 覆盖改写：排队中与执行中的指令被作废，原文只进审计 */
+      type: "worker.instruction_overridden";
+      workerId: string;
+      instructionId: number;
+      overriddenIds: number[];
+      actor: string;
+      reason?: string;
+    }
+  | {
+      /** 指令回合结束 */
+      type: "worker.instruction_finished";
+      workerId: string;
+      instructionId: number;
+      status: "done" | "failed" | "cancelled";
+      round: number;
+    }
+  | {
+      /** worker 释放（队列清空且未 keepOpen，或显式 release / abandon） */
+      type: "worker.released";
+      workerId: string;
+    }
+  | {
+      /** cli 运行时 PTY 输出增量（不持久化；屏幕帧读取走 worker.read --source screen） */
+      type: "worker.output";
+      workerId: string;
+      data: string;
+    }
+  | {
+      /** cli 运行时进程退出（未确认回合完成时上层按 unverifiable 处理，不自动恢复） */
+      type: "worker.exit";
+      workerId: string;
+      exitCode: number | null;
+    }
+  | {
+      /** 邮箱新消息（worker → 协调者 的 worker_done / question，或协调者回复） */
+      type: "mailbox.message";
+      message: MailboxMessage;
+    }
+  | {
+      /** Run 状态变化（run.create / 全部任务结算 / 熔断） */
+      type: "run.updated";
+      runId: string;
+      status: RunStatus;
+    }
+  | {
+      /** Run 内任务状态跃迁（ready / dispatched / completed / failed / blocked） */
+      type: "run.task_update";
+      runId: string;
+      runTaskId: string;
+      status: RunTaskStatus;
+      workerId?: string | null;
+      note?: string | null;
+    }
+  | {
       /** 用户级文件操作落盘通知（多窗口刷新用） */
       type: "fs.changed";
       path: string;
@@ -380,6 +516,8 @@ export type DaemonEvent = (
       terminalId: string;
       exitCode: number;
     }
+  | RemoteRowsChangedEvent
+  | RemoteStreamGapEvent
 ) & {
   /** 任务级事件由 daemon 持久化后附带的全局递增序号，客户端据此做断线续传去重 */
   seq?: number;
@@ -389,7 +527,10 @@ export type DaemonEvent = (
 export interface TaskSummary {
   id: string;
   prompt: string;
+  /** 主根（任务工作目录 / 终端 cwd / 工作树基准） */
   workspacePath: string;
+  /** 附加根：各自独立 Git 仓库，直接访问原目录、无工作树隔离；缺省 = 单根 */
+  extraRoots?: string[];
   status: "queued" | "running" | "completed" | "failed" | "cancelled" | "interrupted";
   priority: number;
   claimedBy: string | null;
@@ -559,6 +700,208 @@ export interface GroupMessageView {
   createdAt: number;
 }
 
+// ---------- Worker（Orca 式并行执行体：Dispatch + 独立 worktree + agent） ----------
+
+/** worker 运行时：builtin = 内置模型流；cli = 外部 CLI agent + 真 PTY（二期） */
+export type WorkerAgentKind = "builtin" | "cli";
+
+/** worker 状态：执行态沿用群成员状态机；released = 已释放（不再接收指令） */
+export type WorkerState = GroupMemberState | "released";
+
+/** worker 视图（worker.list / worker.show / worker.created） */
+export interface WorkerInfo {
+  id: string;
+  agentKind: WorkerAgentKind;
+  /** cli 运行时实际拉起的 agent（claude / codex / gemini / kimi / custom） */
+  agent: string | null;
+  /** persona / 模型来源（群聊派发时为群成员机器人） */
+  botId: string | null;
+  groupId: string | null;
+  projectPath: string;
+  /** 执行记录（轮次载体）；worker 与 task 1:1，轮次记在 task_rounds */
+  taskId: string | null;
+  /** 归属的跨任务 Run / RunTask（DAG 派发时非空） */
+  runId: string | null;
+  runTaskId: string | null;
+  worktreePath: string | null;
+  branchName: string | null;
+  baseRef: string | null;
+  state: WorkerState;
+  round: number;
+  keepOpen: boolean;
+  /** 队列被暂停（interrupt 之后）：排队指令保留，需 instruct / override 恢复 */
+  paused: boolean;
+  queuedInstructions: number;
+  currentInstructionId: number | null;
+  /** cli 运行时的终端句柄（二期） */
+  terminalId: string | null;
+  releasedAt: number | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type WorkerInstructionState = "queued" | "running" | "done" | "failed" | "cancelled" | "overridden";
+
+/** 指令队列条目（可覆盖；邮箱消息不可覆盖） */
+export interface WorkerInstruction {
+  id: number;
+  workerId: string;
+  prompt: string;
+  source: "user" | "coordinator" | "run";
+  state: WorkerInstructionState;
+  /** 幂等键：同一 worker 内重复提交返回既有条目 */
+  requestId: string | null;
+  round: number | null;
+  createdAt: number;
+  startedAt: number | null;
+  finishedAt: number | null;
+  overriddenBy: string | null;
+  overriddenAt: number | null;
+}
+
+/** worker.read 的转录条目（source = transcript） */
+export interface WorkerTranscriptItem {
+  /** 全局递增游标（task_events.seq） */
+  cursor: number;
+  taskId: string;
+  type: string;
+  text: string;
+  createdAt: number;
+}
+
+export interface WorkerReadResult {
+  workerId: string;
+  source: "transcript" | "screen";
+  items: WorkerTranscriptItem[];
+  /** source = screen 时的当前屏幕文本（去转义后的可见缓冲尾部） */
+  screen?: string;
+  oldestCursor: number;
+  nextCursor: number;
+  latestCursor: number;
+  truncated: boolean;
+  limited: boolean;
+}
+
+export interface WorkerWaitResult {
+  workerId: string;
+  /** turn_complete = 内置运行时回合结束；tui_idle = cli 运行时 TUI 空闲；exit = 进程退出 / worker 已释放 */
+  outcome: "turn_complete" | "tui_idle" | "exit" | "timed_out";
+  state: WorkerState;
+  round: number;
+}
+
+export type MailboxMessageType = "status" | "question" | "dispatch" | "handoff" | "worker_done" | "escalation";
+
+/** 持久邮箱消息（只追加；一期仅 worker → 协调者 的 worker_done / question 与按 id 回复） */
+export interface MailboxMessage {
+  id: number;
+  /** 发送方 worker（协调者发出时为 null） */
+  workerId: string | null;
+  /** 收件地址：coordinator | worker:<id> */
+  to: string;
+  type: MailboxMessageType;
+  subject: string;
+  body: string;
+  priority: number;
+  delivery: "queue" | "immediate";
+  replyTo: number | null;
+  requestId: string | null;
+  state: "pending" | "handled";
+  createdAt: number;
+  handledAt: number | null;
+}
+
+export type WorkerAuditAction =
+  | "instruct"
+  | "override"
+  | "interrupt"
+  | "stop"
+  | "abandon"
+  | "release"
+  | "keep_open";
+
+/** 指令改写与生命周期审计（被覆盖的指令原文留痕，但不进入模型上下文） */
+export interface WorkerAuditEntry {
+  id: number;
+  workerId: string;
+  action: WorkerAuditAction;
+  actor: string;
+  originalInstructionId: number | null;
+  originalPrompt: string | null;
+  newPrompt: string | null;
+  reason: string | null;
+  createdAt: number;
+}
+
+/** 未实现（二期）能力的统一错误码：客户端据此提示「暂未支持」而不是参数错误 */
+export const NOT_IMPLEMENTED_RPC_ERROR = -32004;
+
+// ---------- 跨任务 Run / Task DAG（二期） ----------
+
+export type RunStatus = "active" | "completed" | "failed" | "cancelled";
+
+export interface RunInfo {
+  id: string;
+  objective: string;
+  /** Run 的工作目录（缺省时派发回落到首个已注册项目） */
+  projectPath: string | null;
+  status: RunStatus;
+  taskCount: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+/** pending = 依赖未满足；ready = 可派发；dispatched = 已起 worker；blocked = 上游失败/熔断 */
+export type RunTaskStatus = "pending" | "ready" | "dispatched" | "completed" | "failed" | "blocked";
+
+export interface RunTaskInfo {
+  id: string;
+  runId: string;
+  spec: string;
+  /** 依赖的 run task id 列表（全部 completed 才 ready） */
+  deps: string[];
+  status: RunTaskStatus;
+  /** 指定专家（缺省取第一个可用专家） */
+  expertId: string | null;
+  /** 指定模型（逻辑模型 id）；缺省按专家档位自动路由 */
+  preferredModelId: string | null;
+  workerId: string | null;
+  taskId: string | null;
+  /** 重试链：指向被重试的 run task */
+  retryOf: string | null;
+  /** 该重试链上已失败的次数（含本条） */
+  attempts: number;
+  note: string | null;
+  result: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface RunDetail {
+  run: RunInfo;
+  tasks: RunTaskInfo[];
+}
+
+/** worker.start：拉起 cli 运行时 worker（外部 agent + 真 PTY） */
+export interface WorkerStartParams {
+  /** 首条指令（Orca 式 argv 槽位：`<cmd> [args] -- "<spec>"`） */
+  spec: string;
+  /** 已知 agent：claude | codex | gemini | kimi；与 command 二选一 */
+  agent?: string;
+  /** 显式命令（自定义 / 联调用），优先于 agent；[file, ...args] */
+  command?: string[];
+  model?: string;
+  effort?: string;
+  /** 工作目录（缺省取群项目 / 首个已注册项目） */
+  projectPath?: string;
+  groupId?: string;
+  botId?: string;
+  runId?: string;
+  runTaskId?: string;
+  keepOpen?: boolean;
+}
+
+
 /** 目录条目（fs.list） */
 export interface FsEntry {
   name: string;
@@ -632,4 +975,42 @@ export interface UsageStats {
   activeDays: number;
   /** 最长会话时长（毫秒，按对话消息首末时间） */
   longestSessionMs: number;
+}
+
+// ---------- 交互终端镜像（远控） ----------
+
+/** 交互式终端会话（terminal.list / terminal.create） */
+export interface TerminalInfo {
+  terminalId: string;
+  cwd: string;
+  shell: string;
+  pid: number;
+  cols: number;
+  rows: number;
+}
+
+/** terminal.attach：挂上后宿主只把该终端的输出推给这条连接 */
+export interface TerminalAttachResult {
+  terminalId: string;
+  info: TerminalInfo;
+  /** 挂上时刻的输出快照（滚屏缓冲） */
+  snapshot: string;
+}
+
+/** 输入租约：同一时刻只允许一个远端写入某个终端 */
+export interface TerminalInputLease {
+  granted: boolean;
+  /** 当前持有者（clientId）；无持有者或已过期为 null */
+  holder: string | null;
+  expiresAt: number | null;
+}
+
+// ---------- 推送注册（远控） ----------
+
+export interface PushRegistration {
+  /** Expo Push Token（ExponentPushToken[...]） */
+  token: string;
+  platform: "ios" | "android" | "web";
+  /** 设备名，便于宿主侧展示与排错 */
+  clientName?: string;
 }

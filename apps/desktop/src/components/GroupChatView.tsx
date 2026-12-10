@@ -1,13 +1,16 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { AtSign, Bot, Check, GitBranch, Loader2, Plus, Send, Trash2, Users, X } from "lucide-react";
 import type { CollabApi } from "../hooks/useCollab";
+import { WorkerDrawer } from "./WorkerDrawer";
+import { RunsPanel } from "./RunsPanel";
 import {
   baseName,
   relativeTime,
   type ApprovalItem,
   type GroupMemberState,
   type GroupMessageView,
-  type ProjectInfo
+  type ProjectInfo,
+  type WorkerState
 } from "../lib/workspace-types";
 
 const STATE_LABEL: Record<GroupMemberState, string> = {
@@ -43,6 +46,10 @@ const STATE_CHIP: Record<GroupMemberState, string> = {
   interrupted: "bg-active text-fg-muted"
 };
 
+/** worker 状态在群成员状态机之上多一个 released */
+const WORKER_STATE_LABEL: Record<WorkerState, string> = { ...STATE_LABEL, released: "已释放" };
+const WORKER_STATE_DOT: Record<WorkerState, string> = { ...STATE_DOT, released: "bg-fg-faint" };
+
 const INPUT =
   "w-full rounded-lg border border-line-strong bg-surface px-2 py-1.5 text-xs text-fg outline-none focus:border-amber-border";
 const ICON_BTN =
@@ -67,10 +74,10 @@ interface GroupChatViewProps {
 /** Orca Bot Group 式群聊：多机器人同群并行开工，进度/结果/审批自动同步进群消息流 */
 export function GroupChatView({ collab, projects, approvals, approvalBusy, onResolve, onOpenTask, disabled }: GroupChatViewProps) {
   const [activeId, setActiveId] = useState<string | null>(null);
+  const [mode, setMode] = useState<"chat" | "runs">("chat");
   const [creating, setCreating] = useState(false);
   const [draftName, setDraftName] = useState("");
   const [draftProject, setDraftProject] = useState(projects[0]?.path ?? "");
-  const [draftIsolation, setDraftIsolation] = useState<"local" | "worktree">("worktree");
   const [draftMembers, setDraftMembers] = useState<string[]>([]);
   const [createError, setCreateError] = useState<string | null>(null);
   const [text, setText] = useState("");
@@ -82,6 +89,10 @@ export function GroupChatView({ collab, projects, approvals, approvalBusy, onRes
   const active = collab.groups.find((g) => g.id === activeId) ?? null;
   const messages = activeId ? collab.messages[activeId] ?? [] : [];
   const statuses = activeId ? collab.statuses[activeId] ?? [] : [];
+  const groupWorkers = useMemo(
+    () => (activeId ? collab.workers.filter((w) => w.groupId === activeId) : []),
+    [collab.workers, activeId]
+  );
   const botOf = useMemo(() => new Map(collab.bots.map((b) => [b.id, b])), [collab.bots]);
   const pendingApprovalIds = useMemo(() => new Set(approvals.map((a) => a.approvalId)), [approvals]);
 
@@ -90,7 +101,10 @@ export function GroupChatView({ collab, projects, approvals, approvalBusy, onRes
   }, [collab.groups, activeId]);
 
   useEffect(() => {
-    if (activeId) void collab.openGroup(activeId).catch(() => undefined);
+    if (activeId) {
+      void collab.openGroup(activeId).catch(() => undefined);
+      void collab.refreshWorkers().catch(() => undefined);
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeId]);
 
@@ -103,10 +117,11 @@ export function GroupChatView({ collab, projects, approvals, approvalBusy, onRes
     if (!draftName.trim() || !draftProject) return;
     setCreateError(null);
     try {
+      // worker 一律独立 worktree：群派发不再提供 local 隔离选项
       const g = await collab.createGroup({
         name: draftName.trim(),
         projectPath: draftProject,
-        isolation: draftIsolation,
+        isolation: "worktree",
         memberIds: draftMembers
       });
       setCreating(false);
@@ -125,6 +140,7 @@ export function GroupChatView({ collab, projects, approvals, approvalBusy, onRes
     try {
       await collab.sendGroupMessage(activeId, text.trim());
       setText("");
+      void collab.refreshWorkers().catch(() => undefined);
     } catch (err) {
       setSendError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -216,10 +232,35 @@ export function GroupChatView({ collab, projects, approvals, approvalBusy, onRes
   return (
     <div className="flex min-w-0 flex-1 bg-surface">
       <div className="flex w-[230px] shrink-0 flex-col border-r border-line bg-sidebar max-[900px]:w-[180px]">
+        <div className="mt-2.5 flex gap-1 px-2.5">
+          <button
+            type="button"
+            className={`flex-1 rounded-full px-2 py-1 text-[12px] ${
+              mode === "chat" ? "bg-active font-semibold text-fg" : "text-fg-muted hover:bg-hover"
+            }`}
+            onClick={() => setMode("chat")}
+          >
+            群聊
+          </button>
+          <button
+            type="button"
+            className={`flex-1 rounded-full px-2 py-1 text-[12px] ${
+              mode === "runs" ? "bg-active font-semibold text-fg" : "text-fg-muted hover:bg-hover"
+            }`}
+            onClick={() => {
+              setMode("runs");
+              void collab.refreshRuns().catch(() => undefined);
+            }}
+          >
+            运行
+          </button>
+        </div>
+        {mode === "chat" && (
         <button type="button" className={`${PRIMARY_BTN} mx-2.5 mt-2.5`} onClick={() => setCreating((v) => !v)}>
           <Plus size={14} />
           新建群聊
         </button>
+        )}
         {creating && (
           <div className="flex flex-col gap-1.5 px-2.5 pt-2 pb-2.5">
             <input className={INPUT} placeholder="群聊名称，如：登录页攻坚群" value={draftName} onChange={(e) => setDraftName(e.target.value)} />
@@ -229,10 +270,9 @@ export function GroupChatView({ collab, projects, approvals, approvalBusy, onRes
                 <option key={p.path} value={p.path}>{baseName(p.path)}</option>
               ))}
             </select>
-            <select className={INPUT} value={draftIsolation} onChange={(e) => setDraftIsolation(e.target.value as "local" | "worktree")}>
-              <option value="worktree">工作树隔离（推荐，并行互不踩踏）</option>
-              <option value="local">直接在项目目录执行</option>
-            </select>
+            <div className="rounded-lg border border-line bg-subtle px-2 py-1.5 text-[11px] leading-[1.6] text-fg-faint">
+              每个机器人一个 worker，独立工作树并行开工（不共享、不落主工作区）
+            </div>
             <div className="flex max-h-[132px] flex-col gap-1 overflow-y-auto">
               {collab.bots.length === 0 && <span className="text-xs text-fg-faint">还没有机器人，先到「机器人」面板创建</span>}
               {collab.bots.map((b) => (
@@ -286,6 +326,9 @@ export function GroupChatView({ collab, projects, approvals, approvalBusy, onRes
         </div>
       </div>
 
+      {mode === "runs" ? (
+        <RunsPanel collab={collab} projects={projects} />
+      ) : (
       <div className="flex min-w-0 flex-1 flex-col">
         {active ? (
           <>
@@ -349,6 +392,32 @@ export function GroupChatView({ collab, projects, approvals, approvalBusy, onRes
                 );
               })}
             </div>
+            {groupWorkers.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5 border-b border-line px-4 py-2">
+                <span className="text-[11px] text-fg-faint">worker（点击打开详情：读取 / 追加 / 覆盖）</span>
+                {groupWorkers.map((w) => {
+                  const bot = w.botId ? botOf.get(w.botId) : undefined;
+                  const selected = w.id === collab.openWorkerId;
+                  return (
+                    <button
+                      type="button"
+                      key={w.id}
+                      className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-1 text-xs ${
+                        selected ? "border-amber-border bg-amber-bg text-fg" : "border-line bg-surface text-fg-muted hover:bg-hover"
+                      }`}
+                      title={`${w.id} · 第 ${w.round} 轮 · 排队 ${w.queuedInstructions}${w.paused ? " · 队列已暂停" : ""}`}
+                      onClick={() => void collab.openWorker(w.id)}
+                    >
+                      <span className={AVATAR}>{bot?.avatar ?? "🤖"}</span>
+                      <span className="max-w-[120px] truncate">{bot?.name ?? w.id}</span>
+                      <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${WORKER_STATE_DOT[w.state]}`} />
+                      <span className="text-[11px] text-fg-faint">{WORKER_STATE_LABEL[w.state]}</span>
+                      {w.queuedInstructions > 0 && <span className="text-[11px] text-fg-faint">+{w.queuedInstructions}</span>}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
             <div className="flex min-h-0 flex-1 flex-col gap-3.5 overflow-y-auto px-5 pt-6 pb-3" ref={scrollRef}>
               {messages.length === 0 && (
                 <div className="m-auto flex flex-col items-center gap-2 text-center text-fg-faint">
@@ -418,6 +487,15 @@ export function GroupChatView({ collab, projects, approvals, approvalBusy, onRes
           </div>
         )}
       </div>
+      )}
+      {collab.openWorkerId && (
+        <WorkerDrawer
+          collab={collab}
+          workerId={collab.openWorkerId}
+          onClose={collab.closeWorker}
+          onOpenTask={onOpenTask}
+        />
+      )}
     </div>
   );
 }

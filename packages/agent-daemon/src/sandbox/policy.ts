@@ -53,7 +53,7 @@ export interface ApprovalOutcome {
 }
 
 export function decideApproval(params: {
-  actionType: "pty.execCommand" | "fs.writeFile";
+  actionType: "pty.execCommand" | "fs.writeFile" | "terminal.input";
   riskLevel: "medium" | "high";
   command?: string;
   filePath?: string;
@@ -61,6 +61,11 @@ export function decideApproval(params: {
   const { approval } = engineSettings.get();
   if (approval.policy === "always") return { decision: "ask", reason: "审批策略：全部询问" };
   if (approval.policy === "never") return { decision: "allow", reason: "审批策略：从不询问" };
+
+  // 向 worker 的 PTY 注入按键 / 指令：没有只读白名单可用，by-risk 下一律询问
+  if (params.actionType === "terminal.input") {
+    return { decision: "ask", reason: "向 worker 终端注入指令" };
+  }
 
   if (params.actionType === "pty.execCommand") {
     const command = params.command ?? "";
