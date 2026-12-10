@@ -1748,12 +1748,22 @@ export class DaemonControlHub {
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: cloudSession.status() }));
           } else if (method === "cloud.session") {
             // 桌面端登录云账号后把会话交给本机引擎：云网关官方模型随之可用（无需设备接入凭证）
-            const status = cloudSession.set(String(params.cloudUrl ?? ""), params.session ?? null);
+            cloudSession.set(String(params.cloudUrl ?? ""), params.session ?? null);
             await modelPool.syncCloudModels();
             // 账号变化会影响远程操作：换号后旧配对作废并按新账号重连
             await remoteManager.handleCloudSessionChanged();
             this.broadcast({ type: "models.updated" });
-            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: status }));
+            // 同步过程中 refreshToken 可能已失效并被清除，必须回读最新状态
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: cloudSession.status() }));
+          } else if (method === "cloud.token") {
+            // 云账号凭证的唯一持有者是本机引擎：桌面端计费/用量接口统一从这里取 accessToken，
+            // 避免桌面与引擎各持一份旋转 refreshToken 并发刷新触发云端「重放 → 全端下线」。
+            const accessToken = await cloudSession.getAccessToken();
+            if (!accessToken) {
+              await modelPool.syncCloudModels();
+              this.broadcast({ type: "models.updated" });
+            }
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { accessToken, status: cloudSession.status() } }));
           } else if (method === "history.scan") {
             // 设置页「导入」：扫描 Claude Code / Cursor 的本地会话历史（只读）
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: scanExternalSessions() }));

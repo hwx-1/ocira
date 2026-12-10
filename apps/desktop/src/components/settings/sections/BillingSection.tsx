@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { RefreshCw } from "lucide-react";
 import type { BillingOverview, CloudSession } from "@myagent/protocol-sdk";
-import { cloudOverview, cloudRedeem, loadCloudSession, notifyCloudChanged, saveOverviewCache } from "../../../lib/cloud-client";
+import { cloudOverview, cloudRedeem, loadCloudSession, saveOverviewCache } from "../../../lib/cloud-client";
 import { t, useI18n } from "../../../lib/i18n";
 import { formatCount } from "../../../lib/workspace-types";
 import { useSettings } from "../context";
@@ -37,7 +37,6 @@ export function BillingSection() {
       const overview = await cloudOverview(prefs.cloudRelayUrl, current);
       setCloud(overview);
       saveOverviewCache(overview);
-      notifyCloudChanged();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {

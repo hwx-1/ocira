@@ -105,13 +105,21 @@ class CloudSessionStore {
         body: JSON.stringify({ refreshToken: stored.session.refreshToken }),
         signal: AbortSignal.timeout(15_000)
       });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (!res.ok) {
+        // 只有凭证本身失效（401/403）才清会话；网络抖动 / 5xx 保留，下次再试
+        if (res.status === 401 || res.status === 403) {
+          console.error(`[CloudSession] 会话已失效（HTTP ${res.status}），已清除本地云会话`);
+          this.write(null);
+        } else {
+          console.error(`[CloudSession] 会话续期暂时失败（HTTP ${res.status}），保留本地云会话`);
+        }
+        return null;
+      }
       const session = CloudSessionSchema.parse(await res.json());
       this.write({ cloudUrl: stored.cloudUrl, session });
       return session.accessToken;
     } catch (err) {
-      console.error(`[CloudSession] 会话续期失败，已清除本地云会话: ${String(err)}`);
-      this.write(null);
+      console.error(`[CloudSession] 会话续期请求失败，保留本地云会话: ${String(err)}`);
       return null;
     }
   }

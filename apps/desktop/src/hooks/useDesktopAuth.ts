@@ -4,6 +4,7 @@ import { daemonRpc, RpcError, type ConnectionState } from "../lib/daemon-rpc";
 import { clearSession, DEVICE_NAME, loadSession, saveSession } from "../lib/auth-storage";
 import {
   cancelDesktopOAuth,
+  clearCloudSession,
   cloudLogout,
   isMockPreview,
   loadCloudSession,
@@ -54,14 +55,40 @@ export function useDesktopAuth() {
   const offlineTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const bootSeq = useRef(0);
 
-  /** 把云账号会话同步给本机引擎（null 表示退出云账号） */
-  const syncCloud = useCallback(async (seq: number) => {
+  /** 把本地云账号会话交给本机引擎（null 表示退出云账号） */
+  const pushCloud = useCallback(async (seq: number) => {
     const current = loadCloudSession();
-    await daemonRpc.request("cloud.session", { cloudUrl: loadPrefs().cloudRelayUrl, session: current });
+    const status = await daemonRpc.request<{ linked: boolean }>("cloud.session", {
+      cloudUrl: loadPrefs().cloudRelayUrl,
+      session: current
+    });
     if (seq !== bootSeq.current) return;
-    setSession(current);
-    setPhase(current ? "authenticated" : "login");
+    if (!status.linked) clearCloudSession();
+    setSession(status.linked ? current : null);
+    setPhase(status.linked ? "authenticated" : "login");
   }, []);
+
+  /**
+   * 启动引导：以本机引擎的会话为准。
+   * 引擎负责 refreshToken 旋转续期，桌面端本地缓存可能是旧 token，
+   * 若无条件回灌会把引擎已旋转的会话覆盖成失效凭证（云端判定重放后全端下线）。
+   */
+  const syncCloud = useCallback(async (seq: number) => {
+    const engine = await daemonRpc.request<{ linked: boolean }>("cloud.status");
+    if (seq !== bootSeq.current) return;
+    if (engine.linked && loadCloudSession()) {
+      setSession(loadCloudSession());
+      setPhase("authenticated");
+      return;
+    }
+    if (!engine.linked && !loadCloudSession()) {
+      setSession(null);
+      setPhase("login");
+      return;
+    }
+    // 引擎没有会话 → 用本地会话恢复；引擎有会话但本地无缓存 → 清掉引擎会话重新登录
+    await pushCloud(seq);
+  }, [pushCloud]);
 
   const bootstrap = useCallback(async () => {
     const seq = ++bootSeq.current;
@@ -119,7 +146,7 @@ export function useDesktopAuth() {
       setSession(loadCloudSession());
       if (daemonRpc.getState() !== "open") return;
       const seq = ++bootSeq.current;
-      void syncCloud(seq).catch((err) => {
+      void pushCloud(seq).catch((err) => {
         if (seq !== bootSeq.current) return;
         setError(friendlyAuthError(err));
       });
@@ -136,7 +163,7 @@ export function useDesktopAuth() {
         offlineTimer.current = null;
       }
     };
-  }, [bootstrap, syncCloud]);
+  }, [bootstrap, syncCloud, pushCloud]);
 
   /** 本机引擎已设访问密码时的解锁（auth.login 签发本机会话 Token） */
   const unlock = useCallback(async (password: string) => {

@@ -144,6 +144,7 @@ export const RpcRequestSchema = z.object({
     "settings.export",
     "cloud.session",
     "cloud.status",
+    "cloud.token",
     "auth.status",
     "auth.setup",
     "auth.login",

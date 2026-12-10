@@ -4,6 +4,7 @@
  * 会话双 Token 存 localStorage，accessToken 临期自动 refresh。
  */
 import type { BillingOverview, BillingRedeemResult, CloudSession } from "@myagent/protocol-sdk";
+import { daemonRpc } from "./daemon-rpc";
 
 const SESSION_KEY = "myagent.cloud.session";
 const CACHE_KEY = "myagent.cloud.overview";
@@ -129,8 +130,21 @@ const demoOverview: BillingOverview = {
 // ---------- 对外 API ----------
 
 async function freshToken(base: string, session: CloudSession): Promise<string> {
-  if (session.accessExpiresAt > Date.now() + 60_000) return session.accessToken;
   if (isMockPreview) return session.accessToken;
+  if (isTauri) {
+    // 凭证续期统一交给本机引擎：桌面端自己不刷新，避免两个进程用同一个旋转
+    // refreshToken 并发刷新，被云网关判定为重放而吊销全部会话。
+    const result = await daemonRpc
+      .request<{ accessToken?: string | null; status?: { linked?: boolean } }>("cloud.token")
+      .catch((err) => {
+        throw new Error(`无法从本机引擎获取云账号凭证：${err instanceof Error ? err.message : String(err)}`);
+      });
+    if (result?.accessToken) return result.accessToken;
+    clearCloudSession();
+    notifyCloudChanged();
+    throw new Error("云账号会话已失效，请重新登录");
+  }
+  if (session.accessExpiresAt > Date.now() + 60_000) return session.accessToken;
   const next = await request<CloudSession>(base, "/v1/auth/refresh", { method: "POST", body: { refreshToken: session.refreshToken } });
   saveCloudSession(next);
   return next.accessToken;
