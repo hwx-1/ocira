@@ -1,0 +1,163 @@
+{
+  "creditsPerUsd": 600000,
+  "models": [
+    {
+      "id": "gpt-6.2-sol",
+      "displayName": "gpt-6.2-sol",
+      "capabilities": ["reasoning", "coding", "tool_use", "structured_output"],
+      "protocol": "responses",
+      "priceTier": "standard",
+      "usdPerMillion": { "input": 2, "output": 10 },
+      "baseUrl": "https://run.fluxlane.ai/v1",
+      "upstreamModel": "gpt-6.2-sol",
+      "apiKeyEnv": "FLUXLANE_API_KEY"
+    },
+    {
+      "id": "gpt-6.2-astra",
+      "displayName": "gpt-6.2-astra",
+      "capabilities": ["reasoning", "coding", "tool_use", "structured_output"],
+      "protocol": "responses",
+      "priceTier": "premium",
+      "usdPerMillion": { "input": 8, "output": 40 },
+      "baseUrl": "https://run.fluxlane.ai/v1",
+      "upstreamModel": "gpt-6.2-astra",
+      "apiKeyEnv": "FLUXLANE_API_KEY"
+    },
+    {
+      "id": "claude-haiku-5-5",
+      "displayName": "claude-haiku-5-5",
+      "capabilities": ["fast", "coding", "vision", "tool_use", "structured_output"],
+      "protocol": "chat-completions",
+      "priceTier": "low",
+      "usdPerMillion": { "input": 0.1, "output": 0.5 },
+      "baseUrl": "https://run.fluxlane.ai/v1",
+      "upstreamModel": "claude-haiku-5-5",
+      "apiKeyEnv": "FLUXLANE_API_KEY"
+    },
+    {
+      "id": "claude-sonnet-5-5",
+      "displayName": "claude-sonnet-5-5",
+      "capabilities": ["reasoning", "coding", "vision", "tool_use", "structured_output"],
+      "protocol": "chat-completions",
+      "priceTier": "standard",
+      "usdPerMillion": { "input": 2, "output": 10 },
+      "baseUrl": "https://run.fluxlane.ai/v1",
+      "upstreamModel": "claude-sonnet-5-5",
+      "apiKeyEnv": "FLUXLANE_API_KEY"
+    },
+    {
+      "id": "claude-opus-5-5",
+      "displayName": "claude-opus-5-5",
+      "capabilities": ["reasoning", "coding", "vision", "tool_use", "structured_output"],
+      "protocol": "chat-completions",
+      "priceTier": "premium",
+      "usdPerMillion": { "input": 4, "output": 20 },
+      "baseUrl": "https://run.fluxlane.ai/v1",
+      "upstreamModel": "claude-opus-5-5",
+      "apiKeyEnv": "FLUXLANE_API_KEY"
+    },
+    {
+      "id": "claude-fable-5-2",
+      "displayName": "claude-fable-5-2",
+      "capabilities": ["reasoning", "coding", "vision", "tool_use", "structured_output"],
+      "protocol": "chat-completions",
+      "priceTier": "premium",
+      "usdPerMillion": { "input": 8, "output": 40 },
+      "baseUrl": "https://run.fluxlane.ai/v1",
+      "upstreamModel": "claude-fable-5-2",
+      "apiKeyEnv": "FLUXLANE_API_KEY"
+    },
+    {
+      "id": "gemini-4-argon",
+      "displayName": "gemini-4-argon",
+      "capabilities": ["reasoning", "coding", "vision", "tool_use", "structured_output"],
+      "contextWindow": 1000000,
+      "protocol": "gemini",
+      "priceTier": "premium",
+      "usdPerMillion": { "input": 4, "output": 20 },
+      "baseUrl": "https://run.fluxlane.ai/v1beta",
+      "upstreamModel": "gemini-4-argon",
+      "apiKeyEnv": "FLUXLANE_API_KEY"
+    },
+    {
+      "id": "gemini-3.8-flash",
+      "displayName": "gemini-3.8-flash",
+      "capabilities": ["fast", "reasoning", "coding", "vision", "tool_use", "structured_output"],
+      "contextWindow": 1000000,
+      "protocol": "gemini",
+      "priceTier": "standard",
+      "usdPerMillion": { "input": 0.75, "output": 3.75 },
+      "baseUrl": "https://run.fluxlane.ai/v1beta",
+      "upstreamModel": "gemini-3.8-flash",
+      "apiKeyEnv": "FLUXLANE_API_KEY"
+    },
+    {
+      "id": "deepseek-v4.1-flash",
+      "displayName": "deepseek-v4.1-flash",
+      "capabilities": ["fast", "reasoning", "coding", "vision", "tool_use", "structured_output"],
+      "protocol": "chat-completions",
+      "priceTier": "low",
+      "usdPerMillion": { "input": 0.3, "output": 1.2 },
+      "baseUrl": "https://run.fluxlane.ai/v1",
+      "upstreamModel": "deepseek-v4.1-flash",
+      "apiKeyEnv": "FLUXLANE_API_KEY"
+    },
+    {
+      "id": "glm-5.3",
+      "displayName": "glm-5.3",
+      "capabilities": ["reasoning", "coding", "tool_use", "structured_output"],
+      "protocol": "chat-completions",
+      "priceTier": "standard",
+      "usdPerMillion": { "input": 1.4, "output": 4.4 },
+      "baseUrl": "https://run.fluxlane.ai/v1",
+      "upstreamModel": "glm-5.3",
+      "apiKeyEnv": "FLUXLANE_API_KEY"
+    },
+    {
+      "id": "glm-5.3-flash",
+      "displayName": "glm-5.3-flash",
+      "capabilities": ["fast", "reasoning", "coding", "vision", "tool_use", "structured_output"],
+      "protocol": "chat-completions",
+      "priceTier": "low",
+      "usdPerMillion": { "input": 0.15, "output": 0.5 },
+      "baseUrl": "https://run.fluxlane.ai/v1",
+      "upstreamModel": "glm-5.3-flash",
+      "apiKeyEnv": "FLUXLANE_API_KEY"
+    },
+    {
+      "id": "kimi-k3.1-pro",
+      "displayName": "kimi-k3.1-pro",
+      "capabilities": ["reasoning", "coding", "tool_use", "structured_output"],
+      "contextWindow": 1000000,
+      "protocol": "chat-completions",
+      "priceTier": "standard",
+      "usdPerMillion": { "input": 2, "output": 10 },
+      "baseUrl": "https://run.fluxlane.ai/v1",
+      "upstreamModel": "kimi-k3.1-pro",
+      "apiKeyEnv": "FLUXLANE_API_KEY"
+    },
+    {
+      "id": "kimi-k3",
+      "displayName": "kimi-k3",
+      "capabilities": ["reasoning", "coding", "vision", "tool_use", "structured_output"],
+      "contextWindow": 1000000,
+      "protocol": "chat-completions",
+      "priceTier": "standard",
+      "usdPerMillion": { "input": 3, "output": 15 },
+      "baseUrl": "https://run.fluxlane.ai/v1",
+      "upstreamModel": "kimi-k3",
+      "apiKeyEnv": "FLUXLANE_API_KEY"
+    },
+    {
+      "id": "qwen3.7-max",
+      "displayName": "qwen3.7-max",
+      "capabilities": ["reasoning", "coding", "tool_use", "structured_output"],
+      "protocol": "chat-completions",
+      "priceTier": "standard",
+      "usdPerMillion": { "input": 2.5, "output": 7.5 },
+      "baseUrl": "https://run.fluxlane.ai/v1",
+      "upstreamModel": "qwen3.7-max",
+      "apiKeyEnv": "FLUXLANE_API_KEY"
+    }
+  ]
+}

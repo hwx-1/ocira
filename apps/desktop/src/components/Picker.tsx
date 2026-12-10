@@ -5,6 +5,7 @@ interface PickerProps {
   icon?: React.ReactNode;
   label: string;
   alignRight?: boolean;
+  /** 追加给弹层的工具类（如模型菜单需要更宽的最小宽度） */
   menuClassName?: string;
   children: (close: () => void) => React.ReactNode;
   title?: string;
@@ -14,21 +15,33 @@ interface PickerProps {
 export function Picker({ icon, label, alignRight, menuClassName, children, title }: PickerProps) {
   const [open, setOpen] = useState(false);
   return (
-    <div className="dropdown-anchor" onKeyDown={(event) => {
+    <div className="relative" onKeyDown={(event) => {
       if (event.key === "Escape" && open) {
         event.stopPropagation();
         setOpen(false);
       }
     }}>
-      <button type="button" className="picker-btn" title={title} aria-expanded={open} onClick={() => setOpen((v) => !v)}>
+      <button
+        type="button"
+        title={title}
+        aria-expanded={open}
+        onClick={() => setOpen((v) => !v)}
+        className={`flex h-7 min-w-0 max-w-[220px] items-center gap-1.5 rounded-full px-2 text-xs ${
+          open ? "bg-hover text-fg" : "text-fg-muted hover:bg-hover"
+        }`}
+      >
         {icon}
-        <span className="picker-label">{label}</span>
-        <ChevronDown size={12} />
+        <span className="truncate" title={label}>{label}</span>
+        <ChevronDown size={12} className="shrink-0" />
       </button>
       {open && (
         <>
-          <div className="dropdown-backdrop" onClick={() => setOpen(false)} />
-          <div className={`dropdown-menu${alignRight ? " align-right" : ""}${menuClassName ? " " + menuClassName : ""}`}>
+          <div className="fixed inset-0 z-50" onClick={() => setOpen(false)} />
+          <div
+            className={`absolute bottom-[calc(100%+6px)] z-[60] max-h-[300px] w-max max-w-[320px] overflow-y-auto rounded-xl border border-line bg-surface p-1 shadow-[0_8px_28px_rgba(0,0,0,0.12)] ${
+              alignRight ? "right-0" : "left-0"
+            } ${menuClassName ?? ""}`}
+          >
             {children(() => setOpen(false))}
           </div>
         </>
@@ -48,13 +61,19 @@ interface MenuItemProps {
 
 export function MenuItem({ selected, disabled, onClick, primary, sub, icon }: MenuItemProps) {
   return (
-    <button type="button" className={`dropdown-item${selected ? " selected" : ""}`} disabled={disabled} aria-pressed={selected} onClick={onClick}>
+    <button
+      type="button"
+      disabled={disabled}
+      aria-pressed={selected}
+      onClick={onClick}
+      className={`flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[12.5px] text-fg disabled:cursor-default disabled:opacity-60 ${
+        selected ? "bg-active" : "hover:bg-hover"
+      }`}
+    >
       {icon}
-      <span style={{ flex: 1, minWidth: 0 }}>
-        <span style={{ display: "block", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-          {primary}
-        </span>
-        {sub && <span className="item-sub">{sub}</span>}
+      <span className="min-w-0 flex-1">
+        <span className="block truncate" title={primary}>{primary}</span>
+        {sub && <span className="block truncate text-[11px] text-fg-faint">{sub}</span>}
       </span>
     </button>
   );

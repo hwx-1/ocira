@@ -75,7 +75,11 @@ export const relayConfig = {
   },
 
   /** 管理端密钥（生成兑换码 / 调账 / 人工完成订单）；空 = 管理端接口全部关闭 */
-  adminApiKey: process.env.ADMIN_API_KEY || ""
+  adminApiKey: process.env.ADMIN_API_KEY || "",
+
+  /** 远程操作：一次性配对码有效期（默认 5 分钟）与单个配对码的试错上限 */
+  remotePairingTtlMs: Number(process.env.REMOTE_PAIRING_TTL_MS || 5 * 60_000),
+  remotePairingMaxAttempts: Number(process.env.REMOTE_PAIRING_MAX_ATTEMPTS || 5)
 };
 
 export type RelayConfig = typeof relayConfig;

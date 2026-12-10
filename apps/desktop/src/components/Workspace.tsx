@@ -10,14 +10,22 @@ import { ChatView } from "./ChatView";
 import { GroupChatView } from "./GroupChatView";
 // 编辑器（Monaco ~3MB）按需加载：只有第一次进「编辑器」才拉产物，不拖慢启动
 const FilesView = lazy(() => import("./FilesView").then((m) => ({ default: m.FilesView })));
-import { SettingsView } from "./SettingsView";
+import { SettingsShell } from "./settings/SettingsShell";
 import { ChangesPanel, type WorktreeDiffState } from "./ChangesPanel";
+import { ShellWorkspace } from "./shell/ShellWorkspace";
+import { WorktreesView, type DispatchJob } from "./worktrees/WorktreesView";
+import { GitPanel } from "./git/GitPanel";
+import { useShell, type PaneInit } from "../store/shell";
 import { Composer, type PendingAttachment } from "./Composer";
 import { BotsPanel, ExpertsPanel, MemoryPanel, ModelsPanel, PluginsPanel } from "./LibraryPanels";
 import { loadCloudSession, loadOverviewCache } from "../lib/cloud-client";
-import { loadPrefs } from "../lib/prefs";
+import { loadPrefs, notifyPrefsChanged, savePrefs } from "../lib/prefs";
 import { formatCount, isAbsolutePath, joinPath, type AccountOverview, type FileProposal } from "../lib/workspace-types";
 import { daemonRpc } from "../lib/daemon-rpc";
+import { useShortcuts } from "../lib/shortcuts";
+import { useVoiceInput } from "../hooks/useVoiceInput";
+import { subscribeVoice } from "../lib/voice";
+import { PetOverlay } from "./PetOverlay";
 
 const WORKSPACE_STORAGE_KEY = "myagent.desktop.workspace";
 const ISOLATION_STORAGE_KEY = "myagent.desktop.isolation";
@@ -43,6 +51,9 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [prompt, setPrompt] = useState("");
   const [workspace, setWorkspace] = useState(() => localStorage.getItem(WORKSPACE_STORAGE_KEY) ?? "");
+  /** 设置页「项目外任务目录」：未选项目时任务落到这里（留空则由引擎兜底到主目录） */
+  const [defaultWorkspace, setDefaultWorkspace] = useState(() => loadPrefs().defaultWorkspace);
+  const effectiveWorkspace = workspace.trim() || defaultWorkspace.trim();
   const [isolation, setIsolation] = useState<"local" | "worktree">(
     () => (localStorage.getItem(ISOLATION_STORAGE_KEY) === "local" ? "local" : "worktree")
   );
@@ -52,9 +63,11 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [changesOpen, setChangesOpen] = useState(false);
   const [panel, setPanel] = useState<"experts" | "models" | "plugins" | "memory" | "bots" | null>(null);
-  const [view, setView] = useState<"tasks" | "chat" | "groups" | "files" | "settings">("tasks");
+  const [view, setView] = useState<"tasks" | "chat" | "groups" | "files" | "workspace" | "worktrees" | "git" | "settings">("tasks");
   /** 首次进入编辑器后常驻挂载：切走再切回保留标签页与草稿 */
   const [editorMounted, setEditorMounted] = useState(false);
+  /** 首次进入工作区后常驻挂载：切走再切回不重启 PTY 会话 */
+  const [shellMounted, setShellMounted] = useState(false);
   const [account, setAccount] = useState<AccountOverview | null>(null);
   const [nickname, setNickname] = useState(() => loadPrefs().nickname);
   const [accountChip, setAccountChip] = useState(() => computeChip());
@@ -62,11 +75,20 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
   const [attaching, setAttaching] = useState(false);
   const chat = useChat(ws.connState === "open");
   const collab = useCollab(ws.connState === "open");
+  // 语音输入热键（全局）：识别结果通过事件注入当前输入框
+  useVoiceInput(true);
+  const [voiceError, setVoiceError] = useState<string | null>(null);
+  useEffect(
+    () => subscribeVoice((state, message) => setVoiceError(state === "error" ? message ?? "语音输入失败" : null)),
+    []
+  );
   const [approvalBusy, setApprovalBusy] = useState<Record<string, "approve" | "reject">>({});
   const [worktreeDiff, setWorktreeDiff] = useState<WorktreeDiffState>({ loading: false, data: null, error: null });
   const [worktreeBusy, setWorktreeBusy] = useState<"apply" | "discard" | null>(null);
   const [worktreeMessage, setWorktreeMessage] = useState<string | null>(null);
   const [reviewBusy, setReviewBusy] = useState(false);
+  /** 执行中追问排队后的提示（下一轮自动续跑） */
+  const [queueNotice, setQueueNotice] = useState<string | null>(null);
 
   const selectedTask = ws.tasks.find((t) => t.id === selectedId) ?? null;
   const savedModel = selectedTask?.modelChoice;
@@ -99,19 +121,30 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
 
   const recentWorkspaces = useMemo(() => {
     const set = new Set<string>();
-    if (workspace.trim()) set.add(workspace.trim());
+    if (effectiveWorkspace) set.add(effectiveWorkspace);
     for (const t of ws.tasks) set.add(t.workspacePath);
     return [...set].slice(0, 8);
-  }, [ws.tasks, workspace]);
+  }, [ws.tasks, effectiveWorkspace]);
 
   useEffect(() => {
     if (view === "files") setEditorMounted(true);
+    if (view === "workspace") setShellMounted(true);
   }, [view]);
 
   useEffect(() => {
     if (selectedId) void ws.ensureDetail(selectedId);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedId]);
+
+  // 设置页「已归档会话」里恢复 / 删除后：侧栏任务与会话列表同步刷新
+  useEffect(() => {
+    const onArchived = () => {
+      void ws.reload();
+      void chat.refreshSessions();
+    };
+    window.addEventListener("myagent:archived-changed", onArchived);
+    return () => window.removeEventListener("myagent:archived-changed", onArchived);
+  }, [ws, chat]);
 
   const refreshAccount = useCallback(() => {
     daemonRpc
@@ -127,7 +160,9 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
   // 设置页 / 云账户变化：昵称、账户芯片、默认隔离即时同步
   useEffect(() => {
     const onPrefs = () => {
-      setNickname(loadPrefs().nickname);
+      const next = loadPrefs();
+      setNickname(next.nickname);
+      setDefaultWorkspace(next.defaultWorkspace);
       if (!selectedId) {
         setIsolation(localStorage.getItem(ISOLATION_STORAGE_KEY) === "local" ? "local" : "worktree");
       }
@@ -176,10 +211,39 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
     setSelectedId(taskId);
     setModelDraft(null);
     setSubmitError(null);
+    setQueueNotice(null);
     setPrompt("");
     const task = ws.tasks.find((t) => t.id === taskId);
     if (task) setWorkspace(task.workspacePath);
   };
+
+  /** 新建任务：回到空状态并清空草稿（侧栏入口与 ⌘N 共用） */
+  const startNewThread = useCallback(() => {
+    setView("tasks");
+    setSelectedId(null);
+    setModelDraft(null);
+    setSubmitError(null);
+    setQueueNotice(null);
+    setPrompt("");
+  }, []);
+
+  // 全局快捷键（可在设置页重绑定）：⌘, 打开设置；⌘N 新建任务；⌘⇧P 显示 / 隐藏宠物
+  useShortcuts({
+    "app.settings": () => {
+      setView("settings");
+      return true;
+    },
+    "app.newTask": () => {
+      startNewThread();
+      return true;
+    },
+    "app.togglePet": () => {
+      const prefs = loadPrefs();
+      savePrefs({ ...prefs, petVisible: !prefs.petVisible });
+      notifyPrefsChanged();
+      return true;
+    }
+  });
 
   /** 图片附件：读取为 dataURL → 上传 daemon 登记 → 派发时以 id 引用 */
   const handleAttach = useCallback(
@@ -218,9 +282,10 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
 
   const handleSubmit = useCallback(async () => {
     const text = prompt.trim() || (attachments.length > 0 ? "请分析附件图片，理解需求后完成相应处理" : "");
-    if (!text || submitting || taskRunning) return;
+    if (!text || submitting) return;
     setSubmitting(true);
     setSubmitError(null);
+    setQueueNotice(null);
     const attachmentIds = attachments.map((a) => a.id);
     const modelChoice: TaskModelChoice | undefined = ws.taskModels === null
       ? undefined
@@ -228,14 +293,15 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
     const selection = { expertId, modelChoice, preferredModelId: modelChoice ? undefined : modelId, attachmentIds };
     try {
       if (selectedTask) {
-        // 同任务续跑：携带历史上下文在原工作目录 / 工作树上继续
-        await ws.followUp(selectedTask.id, text, selection);
+        // 同任务续跑：携带历史上下文在原工作目录 / 工作树上继续；执行中则进入排队（本轮结束后自动续跑）
+        const result = await ws.followUp(selectedTask.id, text, selection);
+        if (result.queued) setQueueNotice(`已排队（第 ${result.position ?? 1} 条），本轮结束后自动续跑`);
       } else {
-        if (!workspace.trim()) return;
-        localStorage.setItem(WORKSPACE_STORAGE_KEY, workspace.trim());
+        if (!effectiveWorkspace) return;
+        localStorage.setItem(WORKSPACE_STORAGE_KEY, effectiveWorkspace);
         const taskId = await ws.startTask({
           prompt: text,
-          workspace: workspace.trim(),
+          workspace: effectiveWorkspace,
           ...selection,
           isolation,
           attachmentIds
@@ -250,7 +316,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
     } finally {
       setSubmitting(false);
     }
-  }, [prompt, attachments, submitting, taskRunning, selectedTask, workspace, expertId, modelId, isolation, ws]);
+  }, [prompt, attachments, submitting, selectedTask, effectiveWorkspace, expertId, modelId, isolation, ws]);
 
   /** 编辑器「AI 改写」：把选中代码 + 指令派发成任务，模型走任务输入框同一份模型池 */
   const handleEditorEdit = useCallback(
@@ -302,6 +368,15 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
     [ws]
   );
 
+  /** 把文件 / 任务变更送进工作区的分屏里，并切到工作区视图 */
+  const openInShell = useCallback((init: PaneInit) => {
+    // 设置页「默认终端位置」决定往哪边分屏：右侧 = row，底部 = column
+    const direction = loadPrefs().terminalPosition === "right" ? "row" : "column";
+    useShell.getState().openInSplit(init, direction);
+    setShellMounted(true);
+    setView("workspace");
+  }, []);
+
   /** 变更面板的行级批注：汇总成指令回灌给 Agent（同任务续跑，模型与专家沿用上一轮） */
   const handleSendReview = useCallback(
     async (feedback: string) => {
@@ -317,6 +392,33 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
       }
     },
     [selectedTask, ws]
+  );
+
+  /** 并行工作树：一次派发多条隔离任务（各自独立 worktree + 分支，超出并发上限自动排队） */
+  const handleDispatchWorktrees = useCallback(
+    async (jobs: DispatchJob[]) => {
+      const failed: string[] = [];
+      let started = 0;
+      await Promise.all(
+        jobs.map(async (job) => {
+          try {
+            await ws.startTask({
+              prompt: job.prompt,
+              workspace: job.workspace,
+              expertId: job.expertId,
+              modelChoice: job.modelChoice,
+              isolation: "worktree",
+              attachmentIds: []
+            });
+            started++;
+          } catch (err) {
+            failed.push(err instanceof Error ? err.message : String(err));
+          }
+        })
+      );
+      return { started, failed };
+    },
+    [ws]
   );
 
   const handleApplyWorktree = useCallback(async () => {
@@ -363,11 +465,11 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
       placeholder={
         selectedTask
           ? taskRunning
-            ? "任务执行中，可先起草下一轮指令…"
+            ? "任务执行中：发送则排队，本轮结束后自动续跑…"
             : "追加上下文，继续同一任务（Enter 发送）…"
           : "描述要交给专家团队的工程任务…"
       }
-      workspace={workspace}
+      workspace={effectiveWorkspace}
       onWorkspaceChange={handleWorkspaceChange}
       recentWorkspaces={recentWorkspaces}
       experts={ws.experts}
@@ -380,11 +482,13 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
       onModelChange={(id) => setModelDraft({ taskId: selectedId, modelId: id })}
       onManageModels={() => setPanel("models")}
       mode={selectedTask ? "followUp" : "new"}
+      taskId={selectedId}
       isolation={selectedTask ? selectedTask.isolation ?? "local" : isolation}
       onIsolationChange={handleIsolationChange}
       branchName={selectedTask?.branchName}
       running={Boolean(taskRunning)}
       onStop={() => void handleStop()}
+      queueWhileRunning
       attachments={attachments}
       attaching={attaching}
       onAttach={(files) => void handleAttach(files)}
@@ -393,18 +497,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
   );
 
   const errorBanner = (submitError || ws.error) && (
-    <div
-      style={{
-        maxWidth: 760,
-        margin: "0 auto 8px",
-        padding: "7px 12px",
-        borderRadius: 10,
-        background: "var(--red-bg)",
-        border: "1px solid #ffd7d5",
-        color: "var(--red)",
-        fontSize: 12
-      }}
-    >
+    <div className="mx-auto mb-2 max-w-[760px] rounded-[10px] border border-red/30 bg-red-bg px-3 py-2 text-xs text-red">
       {submitError ?? ws.error}
     </div>
   );
@@ -412,30 +505,42 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
   const composerBlock = (
     <>
       {errorBanner}
+      {queueNotice && (
+        <div className="mx-auto mb-2 max-w-[760px] rounded-[10px] border border-line bg-subtle px-3 py-2 text-xs text-fg-muted">
+          {queueNotice}
+        </div>
+      )}
       {composer}
     </>
   );
 
   return (
-    <div className="app-shell">
+    <div className="flex h-full min-h-0 overflow-hidden">
       <Sidebar
         tasks={ws.tasks}
         approvals={ws.approvals}
         projects={ws.projects}
         selectedId={view === "tasks" ? selectedId : null}
         onSelect={handleSelect}
-        onNewThread={() => {
-          setView("tasks");
-          setSelectedId(null);
-          setModelDraft(null);
-          setSubmitError(null);
-          setPrompt("");
+        onArchiveTask={(taskId) => {
+          void daemonRpc
+            .request("task.archive", { taskId })
+            .then(() => {
+              if (selectedId === taskId) startNewThread();
+              void ws.refreshTasks();
+              window.dispatchEvent(new CustomEvent("myagent:archived-changed"));
+            })
+            .catch((err) => setSubmitError(err instanceof Error ? err.message : String(err)));
         }}
+        onNewThread={startNewThread}
         onOpenExperts={() => setPanel("experts")}
         onOpenModels={() => setPanel("models")}
         onOpenChat={() => setView("chat")}
         onOpenGroups={() => setView("groups")}
         onOpenFiles={() => setView("files")}
+        onOpenWorkspace={() => setView("workspace")}
+        onOpenWorktrees={() => setView("worktrees")}
+        onOpenGit={() => setView("git")}
         onOpenBots={() => setPanel("bots")}
         onOpenPlugins={() => setPanel("plugins")}
         onOpenMemory={() => setPanel("memory")}
@@ -445,6 +550,9 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
         chatActive={view === "chat"}
         groupsActive={view === "groups"}
         filesActive={view === "files"}
+        workspaceActive={view === "workspace"}
+        worktreesActive={view === "worktrees"}
+        gitActive={view === "git"}
         filesBadge={fileProposals.length}
         settingsActive={view === "settings"}
         connState={ws.connState}
@@ -455,8 +563,16 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
         onLogout={onLogout}
       />
 
-      {view === "files" ? null : view === "settings" ? (
-        <SettingsView overview={account} disabled={ws.connState !== "open"} onRefreshLocal={refreshAccount} onManageModels={() => setPanel("models")} />
+      {view === "files" || view === "workspace" || view === "worktrees" || view === "git" ? null : view === "settings" ? (
+        <SettingsShell
+          connected={ws.connState === "open"}
+          overview={account}
+          session={session}
+          onRefreshLocal={refreshAccount}
+          onManageModels={() => setPanel("models")}
+          onLogout={onLogout}
+          onOpenWeb={() => window.open(WEB_WORKBENCH_URL, "_blank", "noreferrer")}
+        />
       ) : view === "groups" ? (
         <GroupChatView
           collab={collab}
@@ -468,7 +584,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
           disabled={ws.connState !== "open"}
         />
       ) : view === "chat" ? (
-        <ChatView chat={chat} models={ws.models} disabled={ws.connState !== "open"} />
+        <ChatView chat={chat} models={ws.models} taskModels={ws.taskModels} disabled={ws.connState !== "open"} />
       ) : selectedTask ? (
         <TaskThread
           task={selectedTask}
@@ -485,12 +601,12 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
           composer={composerBlock}
         />
       ) : (
-        <NewThread workspace={workspace} composer={composerBlock} onSuggestion={setPrompt} />
+        <NewThread workspace={effectiveWorkspace} composer={composerBlock} onSuggestion={setPrompt} />
       )}
 
       {/* 编辑器常驻挂载（其余视图时隐藏）：切走再切回不丢标签页、撤销栈与未保存草稿 */}
       {editorMounted && (
-        <Suspense fallback={<div className="editor-loading">正在加载编辑器…</div>}>
+        <Suspense fallback={<div className="flex h-full items-center justify-center text-xs text-fg-muted">正在加载编辑器…</div>}>
           <FilesView
             hidden={view !== "files"}
             projects={ws.projects}
@@ -498,7 +614,8 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
             proposals={fileProposals}
             resolving={approvalBusy}
             onResolveProposal={(id, approved, content, feedback) => void handleResolve(id, approved, content, feedback)}
-            defaultRoot={workspace}
+            onOpenInSplit={(path) => openInShell({ kind: "editor", filePath: path })}
+            defaultRoot={effectiveWorkspace}
             models={ws.models}
             taskModels={ws.taskModels}
             onDispatchEdit={handleEditorEdit}
@@ -509,6 +626,56 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
             }}
           />
         </Suspense>
+      )}
+
+      {/* 工作区常驻挂载：切走再切回不重启 PTY 会话 */}
+      {shellMounted && (
+        <div className={view === "workspace" ? "min-h-0 min-w-0 flex-1" : "hidden"}>
+          <ShellWorkspace defaultCwd={effectiveWorkspace} connected={ws.connState === "open"} tasks={ws.tasks} visible={view === "workspace"} />
+        </div>
+      )}
+
+      {view === "git" && (
+        <div className="min-h-0 min-w-0 flex-1">
+          <GitPanel
+            connected={ws.connState === "open"}
+            projects={ws.projects}
+            tasks={ws.tasks}
+            selectedTaskId={selectedId}
+            onFollowUp={async (taskId, prompt) => {
+              await ws.followUp(taskId, prompt, { attachmentIds: [] });
+            }}
+          />
+        </div>
+      )}
+
+      {view === "worktrees" && (
+        <div className="min-h-0 min-w-0 flex-1">
+          <WorktreesView
+            tasks={ws.tasks}
+            details={ws.details}
+            projects={ws.projects}
+            taskModels={ws.taskModels}
+            experts={ws.experts}
+            connected={ws.connState === "open"}
+            onDispatch={handleDispatchWorktrees}
+            onOpenTask={(taskId, openChanges) => {
+              setView("tasks");
+              setSelectedId(taskId);
+              if (openChanges) setChangesOpen(true);
+            }}
+            onApply={async (taskId) => {
+              await ws.applyWorktree(taskId);
+            }}
+            onDiscard={async (taskId) => {
+              await ws.discardWorktree(taskId);
+            }}
+            onCancel={async (taskId) => {
+              await ws.cancelTask(taskId);
+            }}
+            onEnsureDetail={(taskId) => void ws.ensureDetail(taskId)}
+          />
+        </div>
       )}
 
       {view === "tasks" && changesOpen && selectedTask && (
@@ -527,6 +694,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
           worktreeMessage={worktreeMessage}
           onSendReview={(feedback) => void handleSendReview(feedback)}
           reviewBusy={reviewBusy}
+          onOpenInSplit={(taskId) => openInShell({ kind: "diff", taskId })}
         />
       )}
 
@@ -536,6 +704,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
       {panel === "models" && (
         <ModelsPanel
           models={ws.models} taskModels={ws.taskModels} onAddPersonal={ws.addPersonalModel}
+          onLoadRemoteModels={ws.loadRemoteModels}
           onToggle={ws.toggleModel} onClose={() => setPanel(null)} onRefresh={ws.refreshModels}
         />
       )}
@@ -571,6 +740,17 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
           onUpdate={(id, patch) => collab.updateBot(id, patch)}
           onDelete={(id) => collab.deleteBot(id)}
         />
+      )}
+
+      <PetOverlay tasks={ws.tasks} />
+
+      {voiceError && (
+        <div
+          className="fixed bottom-4 left-1/2 z-50 -translate-x-1/2 rounded-full border border-red/30 bg-red-bg px-3 py-1.5 text-xs text-red"
+          role="status"
+        >
+          {voiceError}
+        </div>
       )}
     </div>
   );

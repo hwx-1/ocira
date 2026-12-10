@@ -1,0 +1,169 @@
+import { isDeepStrictEqual } from "node:util";
+import type { OfficialModelProtocol } from "@myagent/protocol-sdk";
+import { cloudSession } from "../system/cloud-session.js";
+
+interface GeminiPart {
+  functionCall?: { name: string; args?: unknown; id?: string };
+  functionResponse?: { name: string; id?: string };
+  thoughtSignature?: string;
+}
+
+interface GeminiContent {
+  role: string;
+  parts: GeminiPart[];
+}
+
+interface ResponsesItem {
+  type: string;
+  call_id?: string;
+}
+
+interface ChatMessage {
+  role?: string;
+  content?: unknown;
+  reasoning_content?: string;
+  tool_calls?: { id?: string }[];
+}
+
+/** Observe upstream frames before the SDK drops provider-specific continuation fields. */
+async function observeReply<T>(response: Response, stream: boolean, onData: (data: T) => void): Promise<Response> {
+  if (!response.ok) return response;
+  function readJson(data: string) {
+    let value: T;
+    try { value = JSON.parse(data) as T; } catch { return; }
+    if (value != null) onData(value);
+  }
+  if (!stream) {
+    readJson(await response.clone().text());
+    return response;
+  }
+  if (!response.body) return response;
+
+  const decoder = new TextDecoder();
+  let buffer = "";
+  function readFrame(frame: string) {
+    readJson(frame.split(/\r?\n/)
+      .filter((line) => line.startsWith("data:"))
+      .map((line) => line.slice(5).trimStart())
+      .join("\n"));
+  }
+  const body = response.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+    transform(bytes, controller) {
+      const frames = (buffer + decoder.decode(bytes, { stream: true })).split(/\r?\n\r?\n/);
+      buffer = frames.pop() ?? "";
+      frames.forEach(readFrame);
+      controller.enqueue(bytes);
+    },
+    flush() { readFrame(buffer + decoder.decode()); }
+  }));
+  return new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers });
+}
+
+function restoreGeminiTurn(contents: GeminiContent[], index: number, parts: GeminiPart[]) {
+  const turn = contents[index];
+  if (turn?.role !== "model") return;
+  const calls = parts.flatMap((part) => part.functionCall ? [part.functionCall] : []);
+  const promptCalls = turn.parts.flatMap((part) => part.functionCall ? [part.functionCall] : []);
+  if (!isDeepStrictEqual(promptCalls, calls.map(({ name, args }) => ({ name, args })))) return;
+  turn.parts = parts;
+  const results = contents[index + 1]?.parts;
+  results?.forEach((part, resultIndex) => {
+    const call = calls[resultIndex];
+    if (call?.id && part.functionResponse?.name === call.name) part.functionResponse.id = call.id;
+  });
+}
+
+export function createOfficialModelFetch(protocol: OfficialModelProtocol, modelId: string): typeof fetch {
+  // Each model instance is created for one generation with all of its tool steps.
+  const geminiTurns = new Map<number, GeminiPart[]>();
+  const responsesReasoning = new Map<string, ResponsesItem[]>();
+  const chatReasoning = new Map<string, string>();
+  const isGpt62 = modelId.startsWith("gpt-6.2-");
+  const isKimiK3 = modelId === "kimi-k3" || modelId === "kimi-k3.1-pro";
+  const isDeepSeekFlash = modelId === "deepseek-v4.1-flash";
+  const keepChatReasoning = isKimiK3 || isDeepSeekFlash || /^(glm-5\.3|qwen3\.7-)/.test(modelId);
+
+  return async (input, init) => {
+    const token = await cloudSession.getAccessToken();
+    if (!token) throw new Error("云端账号未登录或会话已失效，请在桌面端「账号」页重新登录");
+    const headers = new Headers(init?.headers);
+    headers.set("Authorization", `Bearer ${token}`);
+    headers.delete("x-goog-api-key");
+    const request = { ...init, headers };
+    if (typeof init?.body !== "string") return fetch(input, request);
+
+    if (protocol === "gemini") {
+      const body = JSON.parse(init.body) as { contents?: GeminiContent[]; tools?: unknown[] };
+      if (!body.tools?.length || !body.contents) return fetch(input, request);
+      const index = body.contents.length;
+      for (const [position, parts] of geminiTurns) restoreGeminiTurn(body.contents, position, parts);
+      const response = await fetch(input, { ...request, body: JSON.stringify(body) });
+      const stream = response.headers.get("Content-Type")?.includes("text/event-stream") ?? false;
+      const parts: GeminiPart[] = [];
+      return observeReply<{ candidates?: { content?: { parts?: GeminiPart[] } }[] }>(response, stream, (data) => {
+        parts.push(...(data.candidates?.[0]?.content?.parts ?? []));
+        if (parts.some((part) => part.thoughtSignature || part.functionCall?.id)) geminiTurns.set(index, parts);
+      });
+    }
+
+    if (protocol === "responses") {
+      const body = JSON.parse(init.body) as Record<string, unknown> & {
+        input?: ResponsesItem[];
+        tools?: { type: string; strict?: boolean }[];
+        text?: { format?: { type: string; strict?: boolean } };
+      };
+      if (isGpt62) {
+        delete body.temperature;
+        delete body.top_p;
+        body.store = false;
+        body.include = ["reasoning.encrypted_content"];
+        body.tools = body.tools?.map((tool) => tool.type === "function" ? { ...tool, strict: false } : tool);
+        if (body.text?.format?.type === "json_schema") body.text.format.strict = false;
+      }
+      if (Array.isArray(body.input)) {
+        body.input = body.input.flatMap((item) => item.type === "function_call" && item.call_id
+          ? [...(responsesReasoning.get(item.call_id) ?? []), item]
+          : [item]);
+      }
+      const response = await fetch(input, { ...request, body: JSON.stringify(body) });
+      if (!body.tools?.length) return response;
+      return observeReply<{ output?: ResponsesItem[]; response?: { output?: ResponsesItem[] } }>(response, body.stream === true, (data) => {
+        let reasoning: ResponsesItem[] = [];
+        for (const item of data.response?.output ?? data.output ?? []) {
+          if (item.type === "reasoning") reasoning.push(item);
+          if (item.type === "function_call" && item.call_id && reasoning.length > 0) {
+            responsesReasoning.set(item.call_id, reasoning);
+            reasoning = [];
+          }
+        }
+      });
+    }
+
+    if (!keepChatReasoning) return fetch(input, request);
+    const body = JSON.parse(init.body) as Record<string, unknown> & { messages?: ChatMessage[]; tools?: unknown[]; stream?: boolean };
+    if (isKimiK3) {
+      for (const key of ["temperature", "top_p", "n", "presence_penalty", "frequency_penalty"]) delete body[key];
+    }
+    for (const message of body.messages ?? []) {
+      const id = message.tool_calls?.[0]?.id;
+      if (message.role !== "assistant" || !id || !chatReasoning.has(id)) continue;
+      message.reasoning_content = chatReasoning.get(id);
+      if (isDeepSeekFlash) message.content ??= "";
+    }
+    const response = await fetch(input, { ...request, body: JSON.stringify(body) });
+    if (!body.tools?.length) return response;
+    let reasoning = "";
+    const toolIds = new Set<string>();
+    return observeReply<{ choices?: { delta?: ChatMessage; message?: ChatMessage }[] }>(response, body.stream === true, (data) => {
+      const message = data.choices?.[0]?.delta ?? data.choices?.[0]?.message;
+      if (!message) return;
+      reasoning += message.reasoning_content ?? "";
+      for (const call of message.tool_calls ?? []) {
+        if (call.id) toolIds.add(call.id);
+      }
+      if (reasoning || isKimiK3 || isDeepSeekFlash) {
+        for (const id of toolIds) chatReasoning.set(id, reasoning);
+      }
+    });
+  };
+}

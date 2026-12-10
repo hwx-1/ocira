@@ -51,6 +51,16 @@ export interface UsageLogInput {
   isSuccess: boolean;
 }
 
+/** 用量来源（用量分析「按入口」）：由 traceId 前缀推断，避免在每个调用点手写 */
+export function usageSourceOf(traceId: string): "task" | "chat" | "git" | "vision" | "memory" | "other" {
+  if (traceId.startsWith("task_")) return "task";
+  if (traceId.startsWith("chat_")) return "chat";
+  if (traceId.startsWith("git-")) return "git";
+  if (traceId.startsWith("vision_")) return "vision";
+  if (traceId.startsWith("memory-")) return "memory";
+  return "other";
+}
+
 export interface PersistedEndpointRow {
   endpoint_id: string;
   logical_model_id: string;
@@ -79,6 +89,27 @@ export interface TaskRoundExecution {
   attachmentIds: string[];
   modelChoice?: TaskModelChoice;
   modelSelection?: TaskModelSelection;
+}
+
+/** 执行中追问的排队记录（本轮结束后按入队顺序自动续跑） */
+export interface QueuedFollowUp {
+  id: number;
+  taskId: string;
+  prompt: string;
+  expertId?: string;
+  attachmentIds: string[];
+  modelChoice?: TaskModelChoice;
+  createdAt: number;
+}
+
+interface FollowUpRow {
+  id: number;
+  task_id: string;
+  prompt: string;
+  expert_id: string | null;
+  attachment_ids: string;
+  model_choice: string | null;
+  created_at: number;
 }
 
 class DaemonDatabase {
@@ -303,6 +334,27 @@ class DaemonDatabase {
       );
 
       CREATE INDEX IF NOT EXISTS idx_group_messages_group ON group_messages(group_id, id);
+
+      CREATE TABLE IF NOT EXISTS task_followups (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        task_id TEXT NOT NULL,
+        prompt TEXT NOT NULL,
+        expert_id TEXT,
+        attachment_ids TEXT NOT NULL DEFAULT '[]',
+        model_choice TEXT,
+        created_at INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_task_followups_task ON task_followups(task_id, id);
+
+      CREATE TABLE IF NOT EXISTS tool_calls (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        task_id TEXT NOT NULL,
+        tool_name TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_tool_calls_task ON tool_calls(task_id, id);
     `);
 
     // 迁移：老库的 model_endpoints 补充 extra_config 列（Azure/Bedrock 附加凭据 JSON）
@@ -352,6 +404,27 @@ class DaemonDatabase {
     const memCols = this.db.prepare("PRAGMA table_info(memories)").all() as { name: string }[];
     if (!memCols.some((c) => c.name === "bot_id")) {
       this.db.exec("ALTER TABLE memories ADD COLUMN bot_id TEXT");
+    }
+    // 迁移：usage_logs 补充来源列（用量分析按入口拆分；老数据按 trace_id 前缀回填）
+    const usageCols = this.db.prepare("PRAGMA table_info(usage_logs)").all() as { name: string }[];
+    if (!usageCols.some((c) => c.name === "source")) {
+      this.db.exec("ALTER TABLE usage_logs ADD COLUMN source TEXT");
+      const rows = this.db.prepare("SELECT id, trace_id FROM usage_logs WHERE source IS NULL").all() as { id: number; trace_id: string }[];
+      const update = this.db.prepare("UPDATE usage_logs SET source = ? WHERE id = ?");
+      for (const row of rows) update.run(usageSourceOf(row.trace_id), row.id);
+    }
+    // 迁移：归档（任务 / 对话会话）
+    if (!taskCols.some((c) => c.name === "archived_at")) {
+      this.db.exec("ALTER TABLE tasks ADD COLUMN archived_at INTEGER");
+    }
+    const chatCols = this.db.prepare("PRAGMA table_info(chat_sessions)").all() as { name: string }[];
+    if (!chatCols.some((c) => c.name === "archived_at")) {
+      this.db.exec("ALTER TABLE chat_sessions ADD COLUMN archived_at INTEGER");
+    }
+    // 迁移：插件启用开关
+    const pluginCols = this.db.prepare("PRAGMA table_info(plugins)").all() as { name: string }[];
+    if (!pluginCols.some((c) => c.name === "enabled")) {
+      this.db.exec("ALTER TABLE plugins ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1");
     }
   }
 
@@ -480,8 +553,8 @@ class DaemonDatabase {
     const stmt = this.db.prepare(`
       INSERT INTO usage_logs (
         trace_id, expert_id, logical_model_id, endpoint_id,
-        input_tokens, cached_input_tokens, output_tokens, latency_ms, is_success, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        input_tokens, cached_input_tokens, output_tokens, latency_ms, is_success, created_at, source
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     // 部分 OpenAI 兼容网关不回传 usage，SDK 会算出 NaN；better-sqlite3 把非有限数绑成 NULL 触发 NOT NULL 报错
     const tokens = (v: number | undefined) => (Number.isFinite(v) ? Math.max(0, Math.trunc(v as number)) : 0);
@@ -495,8 +568,14 @@ class DaemonDatabase {
       tokens(log.outputTokens),
       tokens(log.latencyMs),
       log.isSuccess ? 1 : 0,
-      Date.now()
+      Date.now(),
+      usageSourceOf(log.traceId)
     );
+  }
+
+  /** 记录一次工具调用（用量分析「工具活动」） */
+  public recordToolCall(taskId: string, toolName: string) {
+    this.db.prepare("INSERT INTO tool_calls (task_id, tool_name, created_at) VALUES (?, ?, ?)").run(taskId, toolName, Date.now());
   }
 
   public createApproval(record: { id: string; taskId: string; actionType: string; summary: string; payload: unknown }) {
@@ -603,8 +682,72 @@ class DaemonDatabase {
     this.db.prepare("UPDATE tasks SET status = ?, updated_at = ? WHERE id = ?").run(status, Date.now(), id);
   }
 
+  // ---------- 执行中追问排队 ----------
+
+  private followUpRow(row: FollowUpRow): QueuedFollowUp {
+    return {
+      id: row.id,
+      taskId: row.task_id,
+      prompt: row.prompt,
+      expertId: row.expert_id ?? undefined,
+      attachmentIds: JSON.parse(row.attachment_ids) as string[],
+      modelChoice: row.model_choice ? (JSON.parse(row.model_choice) as TaskModelChoice) : undefined,
+      createdAt: row.created_at
+    };
+  }
+
+  /** 入队一条追问，返回当前排队条数 */
+  public enqueueFollowUp(taskId: string, input: { prompt: string; expertId?: string; attachmentIds: string[]; modelChoice?: TaskModelChoice }): number {
+    this.db.prepare(
+      "INSERT INTO task_followups (task_id, prompt, expert_id, attachment_ids, model_choice, created_at) VALUES (?, ?, ?, ?, ?, ?)"
+    ).run(
+      taskId,
+      input.prompt,
+      input.expertId ?? null,
+      JSON.stringify(input.attachmentIds ?? []),
+      input.modelChoice ? JSON.stringify(input.modelChoice) : null,
+      Date.now()
+    );
+    return this.countQueuedFollowUps(taskId);
+  }
+
+  public countQueuedFollowUps(taskId: string): number {
+    const row = this.db.prepare("SELECT COUNT(*) AS n FROM task_followups WHERE task_id = ?").get(taskId) as { n: number };
+    return row.n;
+  }
+
+  /** 取出并删除最早的一条排队追问 */
+  public shiftQueuedFollowUp(taskId: string): QueuedFollowUp | undefined {
+    const row = this.db.prepare(
+      "SELECT id, task_id, prompt, expert_id, attachment_ids, model_choice, created_at FROM task_followups WHERE task_id = ? ORDER BY id LIMIT 1"
+    ).get(taskId) as FollowUpRow | undefined;
+    if (!row) return undefined;
+    this.db.prepare("DELETE FROM task_followups WHERE id = ?").run(row.id);
+    return this.followUpRow(row);
+  }
+
+  public clearQueuedFollowUps(taskId: string) {
+    this.db.prepare("DELETE FROM task_followups WHERE task_id = ?").run(taskId);
+  }
+
   public listTasks(limit = 50) {
-    return this.db.prepare(`${TASK_SELECT} ORDER BY created_at DESC LIMIT ?`).all(limit);
+    return this.db.prepare(`${TASK_SELECT} WHERE archived_at IS NULL ORDER BY created_at DESC LIMIT ?`).all(limit);
+  }
+
+  /** 已归档任务（设置页「已归档会话」）；按归档时间倒序 */
+  public listArchivedTasks(limit = 100) {
+    return this.db
+      .prepare(`${TASK_SELECT} WHERE archived_at IS NOT NULL ORDER BY archived_at DESC LIMIT ?`)
+      .all(limit);
+  }
+
+  /** 归档 / 取消归档（archived = false 时同时清掉归档时间） */
+  public setTaskArchived(id: string, archived: boolean): boolean {
+    return (
+      this.db
+        .prepare("UPDATE tasks SET archived_at = ?, updated_at = ? WHERE id = ?")
+        .run(archived ? Date.now() : null, Date.now(), id).changes > 0
+    );
   }
 
   /**
@@ -623,7 +766,9 @@ class DaemonDatabase {
   /** 待认领队列：queued 且未被认领，按优先级降序、入队时间升序 */
   public listQueueTasks(limit = 100): TaskRow[] {
     return this.db
-      .prepare(`${TASK_SELECT} WHERE status = 'queued' AND claimed_by IS NULL ORDER BY priority DESC, created_at ASC LIMIT ?`)
+      .prepare(
+        `${TASK_SELECT} WHERE status = 'queued' AND claimed_by IS NULL AND archived_at IS NULL ORDER BY priority DESC, created_at ASC LIMIT ?`
+      )
       .all(limit) as TaskRow[];
   }
 
@@ -858,6 +1003,10 @@ class DaemonDatabase {
     return this.db.prepare("SELECT * FROM plugins ORDER BY created_at ASC").all() as PluginRow[];
   }
 
+  public setPluginEnabled(id: string, enabled: boolean): boolean {
+    return this.db.prepare("UPDATE plugins SET enabled = ? WHERE id = ?").run(enabled ? 1 : 0, id).changes > 0;
+  }
+
   public deletePlugin(id: string): boolean {
     return this.db.prepare("DELETE FROM plugins WHERE id = ?").run(id).changes > 0;
   }
@@ -893,9 +1042,28 @@ class DaemonDatabase {
       .prepare(
         `SELECT s.id, s.title, s.created_at as createdAt, s.updated_at as updatedAt,
                 (SELECT COUNT(*) FROM chat_messages m WHERE m.session_id = s.id) as messageCount
-         FROM chat_sessions s ORDER BY s.updated_at DESC LIMIT ?`
+         FROM chat_sessions s WHERE s.archived_at IS NULL ORDER BY s.updated_at DESC LIMIT ?`
       )
       .all(limit) as { id: string; title: string; createdAt: number; updatedAt: number; messageCount: number }[];
+  }
+
+  /** 已归档会话（设置页「已归档会话」）；按归档时间倒序 */
+  public listArchivedChatSessions(limit = 100): { id: string; title: string; createdAt: number; updatedAt: number; messageCount: number }[] {
+    return this.db
+      .prepare(
+        `SELECT s.id, s.title, s.created_at as createdAt, s.updated_at as updatedAt,
+                (SELECT COUNT(*) FROM chat_messages m WHERE m.session_id = s.id) as messageCount
+         FROM chat_sessions s WHERE s.archived_at IS NOT NULL ORDER BY s.archived_at DESC LIMIT ?`
+      )
+      .all(limit) as { id: string; title: string; createdAt: number; updatedAt: number; messageCount: number }[];
+  }
+
+  public setChatSessionArchived(id: string, archived: boolean): boolean {
+    return (
+      this.db
+        .prepare("UPDATE chat_sessions SET archived_at = ? WHERE id = ?")
+        .run(archived ? Date.now() : null, id).changes > 0
+    );
   }
 
   public appendChatMessage(row: { sessionId: string; role: "user" | "assistant"; content: string; images?: string[] }) {
@@ -1073,7 +1241,7 @@ class DaemonDatabase {
 }
 
 const TASK_SELECT =
-  "SELECT id, prompt, workspace_path as workspacePath, status, isolation, worktree_path as worktreePath, branch_name as branchName, base_ref as baseRef, worktree_state as worktreeState, round, priority, claimed_by as claimedBy, parent_task_id as parentTaskId, claim_mode as claimMode, expert_id as expertId, attachment_ids as attachmentIdsJson, group_id as groupId, bot_id as botId, created_at as createdAt, updated_at as updatedAt FROM tasks";
+  "SELECT id, prompt, workspace_path as workspacePath, status, isolation, worktree_path as worktreePath, branch_name as branchName, base_ref as baseRef, worktree_state as worktreeState, round, priority, claimed_by as claimedBy, parent_task_id as parentTaskId, claim_mode as claimMode, expert_id as expertId, attachment_ids as attachmentIdsJson, group_id as groupId, bot_id as botId, archived_at as archivedAt, created_at as createdAt, updated_at as updatedAt FROM tasks";
 
 export interface TaskRow {
   id: string;
@@ -1094,6 +1262,8 @@ export interface TaskRow {
   attachmentIdsJson: string | null;
   groupId: string | null;
   botId: string | null;
+  /** 归档时间（null = 未归档）；归档任务不进侧栏列表与共享队列 */
+  archivedAt: number | null;
   createdAt: number;
   updatedAt: number;
 }
@@ -1106,6 +1276,7 @@ export interface PluginRow {
   expert_ids: string;
   files: string;
   source: string;
+  enabled: number;
   created_at: number;
 }
 

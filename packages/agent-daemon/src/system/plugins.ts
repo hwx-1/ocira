@@ -130,6 +130,8 @@ export function installPlugin(sourcePath: string): PluginInfo {
       description: String(manifest.description ?? `包含 ${experts.length} 个专家的技能包`),
       expertIds: experts.map((e) => e.id),
       source,
+      // 覆盖安装保留原来的启用状态
+      enabled: existing ? existing.enabled !== 0 : true,
       createdAt: existing?.created_at ?? Date.now()
     };
     daemonDb.upsertPlugin({ ...info, files });
@@ -161,6 +163,24 @@ export function listPlugins(): PluginInfo[] {
     description: row.description,
     expertIds: JSON.parse(row.expert_ids) as string[],
     source: row.source,
+    enabled: row.enabled !== 0,
     createdAt: row.created_at
   }));
+}
+
+/** 启用 / 停用插件：停用后其专家不参与路由（设置页「插件」） */
+export function setPluginEnabled(pluginId: string, enabled: boolean): PluginInfo {
+  const row = daemonDb.getPlugin(pluginId);
+  if (!row) throw new Error(`插件不存在: ${pluginId}`);
+  daemonDb.setPluginEnabled(pluginId, enabled);
+  return {
+    id: row.id,
+    name: row.name,
+    version: row.version,
+    description: row.description,
+    expertIds: JSON.parse(row.expert_ids) as string[],
+    source: row.source,
+    enabled,
+    createdAt: row.created_at
+  };
 }

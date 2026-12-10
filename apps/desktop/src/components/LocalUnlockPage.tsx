@@ -26,26 +26,26 @@ export function LocalUnlockPage({ busy, error, onSubmit }: LocalUnlockPageProps)
   };
 
   return (
-    <div className="auth-screen">
-      <div className="auth-card">
-        <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 6 }}>
-          <Lock size={16} color="#5d5d5d" />
-          <span style={{ fontSize: 14, fontWeight: 600 }}>解锁本机引擎</span>
+    <div className="flex h-full flex-col items-center justify-center bg-surface px-4 py-6 text-center">
+      <div className="w-[348px] max-w-full rounded-2xl border border-line bg-surface p-5.5 text-left shadow-[0_4px_24px_rgba(0,0,0,0.05)]">
+        <div className="mb-1.5 flex items-center gap-2">
+          <Lock size={16} className="shrink-0 text-fg-muted" />
+          <span className="text-sm font-semibold text-fg">解锁本机引擎</span>
         </div>
-        <p style={{ margin: "0 0 14px", fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.6 }}>
+        <p className="m-0 mb-3.5 text-xs leading-[1.6] text-fg-muted">
           本机 Agent 引擎已设置访问密码，输入后解锁并继续登录云端账号。
         </p>
 
         <form onSubmit={handleSubmit}>
-          <div style={{ marginBottom: 12 }}>
-            <label className="auth-label" htmlFor="myagent-password">
+          <div className="mb-3">
+            <label className="mb-1.5 block text-xs text-fg-muted" htmlFor="myagent-password">
               访问密码
             </label>
-            <div style={{ position: "relative" }}>
+            <div className="relative">
               <input
                 id="myagent-password"
                 type={showPassword ? "text" : "password"}
-                className="auth-input"
+                className="w-full rounded-[10px] border border-line-strong bg-surface py-2 pr-9 pl-3 text-[13px] text-fg outline-none focus:border-fg-faint"
                 value={password}
                 autoFocus
                 autoComplete="current-password"
@@ -60,18 +60,7 @@ export function LocalUnlockPage({ busy, error, onSubmit }: LocalUnlockPageProps)
                 type="button"
                 tabIndex={-1}
                 onClick={() => setShowPassword((v) => !v)}
-                style={{
-                  position: "absolute",
-                  right: 8,
-                  top: "50%",
-                  transform: "translateY(-50%)",
-                  background: "none",
-                  border: "none",
-                  padding: 2,
-                  cursor: "pointer",
-                  color: "var(--text-tertiary)",
-                  display: "flex"
-                }}
+                className="absolute top-1/2 right-2 flex -translate-y-1/2 p-0.5 text-fg-faint hover:text-fg"
                 aria-label={showPassword ? "隐藏密码" : "显示密码"}
               >
                 {showPassword ? <EyeOff size={15} /> : <Eye size={15} />}
@@ -79,10 +68,18 @@ export function LocalUnlockPage({ busy, error, onSubmit }: LocalUnlockPageProps)
             </div>
           </div>
 
-          {displayError && <div className="auth-error">{displayError}</div>}
+          {displayError && (
+            <div className="mb-3 rounded-lg border border-red/30 bg-red-bg px-2.5 py-2 text-xs leading-[1.5] text-red">
+              {displayError}
+            </div>
+          )}
 
-          <button type="submit" className="auth-submit" disabled={busy}>
-            {busy ? <Loader2 size={15} className="spin" /> : <KeyRound size={15} />}
+          <button
+            type="submit"
+            className="flex w-full items-center justify-center gap-2 rounded-full bg-accent px-3.5 py-2.5 text-[13px] font-semibold text-accent-contrast hover:opacity-90 disabled:opacity-60"
+            disabled={busy}
+          >
+            {busy ? <Loader2 size={15} className="animate-spin" /> : <KeyRound size={15} />}
             <span>{busy ? "处理中..." : "解锁并继续"}</span>
           </button>
         </form>

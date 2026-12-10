@@ -1,4 +1,6 @@
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import type { FsEntry, FsReadResult } from "@myagent/protocol-sdk";
 
@@ -172,4 +174,25 @@ export function deleteEntry(target: string, recursive = false): { deleted: boole
     fs.unlinkSync(full);
   }
   return { deleted: true, path: full };
+}
+
+/**
+ * 用外部应用打开本机文件（设置页「文件默认打开方式」）：
+ * 由用户在 UI 显式发起，不给模型当工具用；app 留空则交给系统默认程序。
+ */
+export function openExternal(target: string, app?: string): { opened: boolean; path: string; app: string } {
+  const full = resolveUserPath(target);
+  if (!fs.existsSync(full)) throw new Error(`不存在: ${full}`);
+  const wanted = String(app ?? "").trim();
+  const platform = os.platform();
+  const [cmd, args] =
+    platform === "darwin"
+      ? ["open", wanted ? ["-a", wanted, full] : [full]]
+      : platform === "win32"
+        ? ["cmd", ["/c", "start", "", full]]
+        : ["xdg-open", [full]];
+  const res = spawnSync(cmd, args as string[], { stdio: "ignore" });
+  if (res.error) throw new Error(`拉起外部应用失败: ${String(res.error.message ?? res.error)}`);
+  if (res.status !== 0) throw new Error(`外部应用退出码 ${res.status}（${wanted || "系统默认程序"}）`);
+  return { opened: true, path: full, app: wanted || "system" };
 }

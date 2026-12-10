@@ -39,6 +39,16 @@ export function randomNumericCode(digits = 6): string {
   return out;
 }
 
+/** 一次性配对码：去掉易混淆字符的 8 位字母数字（约 1.1e12 组合，配合限流与试错上限防爆破） */
+const PAIRING_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+
+export function randomPairingCode(length = 8): string {
+  let out = "";
+  const buf = randomBytes(length);
+  for (let i = 0; i < length; i++) out += PAIRING_ALPHABET[buf[i] % PAIRING_ALPHABET.length];
+  return out;
+}
+
 // ---------- accessToken（JWT, HS256） ----------
 
 const jwtKey = new TextEncoder().encode(relayConfig.jwtSecret);

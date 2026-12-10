@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
+import path from "node:path";
 import { createOpenAI } from "@ai-sdk/openai";
 import { createAnthropic } from "@ai-sdk/anthropic";
 import { createGoogleGenerativeAI } from "@ai-sdk/google";
@@ -21,6 +22,7 @@ import {
   EndpointExtraConfigSchema,
   ImportLocalAgentInputSchema,
   OfficialModelDirectorySchema,
+  OfficialModelProtocolSchema,
   OfficialModelsConfigSchema,
   type EndpointExtraConfig,
   type EndpointStatusView,
@@ -34,8 +36,11 @@ import {
   type TaskModelOption
 } from "@myagent/protocol-sdk";
 import { daemonDb } from "../db/sqlite.js";
+import { daemonConfig } from "../config.js";
 import { cloudSession } from "../system/cloud-session.js";
+import { engineSettings } from "../system/settings.js";
 import { collectLocalCliText, runLocalCliStream, type LocalCliMessage } from "./local-cli-runner.js";
+import { createOfficialModelFetch } from "./official-fetch.js";
 
 export interface ProviderEndpoint {
   endpointId: string;
@@ -108,12 +113,17 @@ export class ModelPoolGateway {
 
   private getTaskModels(): TaskModelOption[] {
     const result: TaskModelOption[] = [];
+    // 设置页「构成 → 模型能力筛选」：被隐藏的模型不进任务模型池（手动选择与 Auto 都不会命中）
+    const hidden = new Set(engineSettings.get().models.hiddenIds);
+    const listed = new Set<string>();
     for (const ep of this.endpoints) {
       const model = this.logicalModels.get(ep.logicalModelId);
       const cloud = this.cloudModels.get(ep.logicalModelId);
       const source = this.taskModelSource(ep);
       if (!model || !source) continue;
+      if (hidden.has(ep.endpointId) || hidden.has(ep.logicalModelId)) continue;
       if (ep.endpointId === "ep-local-ollama" && !process.env.OLLAMA_BASE_URL) continue;
+      listed.add(model.id);
       const supportsAgent = model.capabilities.includes("tool_use")
         && (source === "byok" || model.capabilities.includes("structured_output"));
       const unavailableReason = !ep.enabled ? "通道暂不可用"
@@ -121,10 +131,41 @@ export class ModelPoolGateway {
         : !supportsAgent ? "需要工具调用和结构化规划能力" : undefined;
       result.push({
         id: ep.endpointId, displayName: model.displayName, actualModelName: ep.actualModelName,
+        logicalModelId: model.id,
+        upstreamModelIds: cloud?.upstream_model_ids,
         source, capabilities: model.capabilities,
-        priceTier: source === "official" ? cloud?.price_tier : undefined,
+        // 官方云条目用云网关价格档；自带 Key 的内置模型沿用目录里的价格档（仅展示，不影响 Auto）
+        priceTier: source === "official" ? cloud?.price_tier : model.priceTier,
         pricing: source === "official" ? cloud?.pricing : undefined,
         enabled: ep.enabled, available: !unavailableReason, unavailableReason
+      });
+    }
+
+    // 目录层「待激活」：没配通道的内置 / 自定义模型也要出现在选择器里（禁选 + 引导去供给），
+    // 而不是静默消失。id 用 pending: 前缀，避免与真实通道 id 冲突。
+    for (const model of this.logicalModels.values()) {
+      if (listed.has(model.id) || hidden.has(model.id)) continue;
+      const endpoints = this.endpoints.filter((ep) => ep.logicalModelId === model.id);
+      let reason = "待激活：去模型池配 Key";
+      if (endpoints.length > 0) {
+        // 已有通道却没进选择器：只可能是 Ollama 未配置；其余是通道被隐藏，按隐藏处理
+        const ollamaSkipped = endpoints.some(
+          (ep) => ep.endpointId === "ep-local-ollama" && !process.env.OLLAMA_BASE_URL
+        );
+        if (!ollamaSkipped) continue;
+        reason = "待激活：安装并启动 Ollama（或设置 OLLAMA_BASE_URL）";
+      }
+      result.push({
+        id: `pending:${model.id}`,
+        displayName: model.displayName,
+        actualModelName: model.id,
+        logicalModelId: model.id,
+        source: model.official ? "official" : "byok",
+        capabilities: model.capabilities,
+        priceTier: model.priceTier,
+        enabled: false,
+        available: false,
+        unavailableReason: reason
       });
     }
     return result;
@@ -415,8 +456,13 @@ export class ModelPoolGateway {
    * 商业模式（第二步）：channels 指向 official-cloud 云网关，平台厂商 Key 不落本地。
    */
   private loadOfficialChannels() {
-    const configPath = process.env.OFFICIAL_MODELS_CONFIG || "./official-models.json";
-    if (!existsSync(configPath)) return;
+    // 默认读引擎主目录（~/.myagent/official-models.json），兼容旧的「当前工作目录」放法
+    const explicit = process.env.OFFICIAL_MODELS_CONFIG;
+    const candidates = explicit
+      ? [explicit]
+      : [path.join(daemonConfig.homeDir, "official-models.json"), "./official-models.json"];
+    const configPath = candidates.find((candidate) => existsSync(candidate));
+    if (!configPath) return;
 
     try {
       const parsed = OfficialModelsConfigSchema.parse(JSON.parse(readFileSync(configPath, "utf-8")));
@@ -508,7 +554,8 @@ export class ModelPoolGateway {
 
     if (token && cloudUrl) {
       try {
-        const res = await fetch(`${cloudUrl}/v1/ai/models`, {
+        const protocols = OfficialModelProtocolSchema.options.join(",");
+        const res = await fetch(`${cloudUrl}/v1/ai/models?protocols=${protocols}`, {
           headers: { Authorization: `Bearer ${token}` },
           signal: AbortSignal.timeout(15_000)
         });
@@ -696,7 +743,8 @@ export class ModelPoolGateway {
     apiKey?: string;
     extraConfig?: EndpointExtraConfig;
   }): Promise<{ ok: boolean; models: string[]; message: string }> {
-    const { providerType, apiKey, extraConfig } = rawInput;
+    const { providerType, extraConfig } = rawInput;
+    const apiKey = rawInput.apiKey?.trim();
     const baseUrl = rawInput.baseUrl?.trim().replace(/\/+$/, "");
     const timeout = AbortSignal.timeout(10_000);
 
@@ -707,43 +755,40 @@ export class ModelPoolGateway {
       if (providerType === "bedrock") {
         return { ok: false, models: [], message: "Bedrock 暂不支持自动拉取，请手动填写模型 ID（如 anthropic.claude-sonnet-4-5-20250929-v1:0）" };
       }
-      if (providerType === "local-cli") {
-        return { ok: false, models: [], message: "本机 CLI 通道沿用其自身默认模型，无需拉取列表" };
-      }
-
       let url: string;
       let headers: Record<string, string>;
-      let extract: (data: any) => string[];
+      let extract: (data: any) => unknown[];
 
       if (providerType === "anthropic") {
-        url = `${baseUrl || "https://api.anthropic.com"}/v1/models`;
+        url = `${(baseUrl || "https://api.anthropic.com").replace(/\/v1$/, "")}/v1/models`;
         headers = { "x-api-key": apiKey || "", "anthropic-version": "2023-06-01" };
-        extract = (d) => (d.data ?? []).map((m: any) => String(m.id));
+        extract = (d) => (d.data ?? []).map((m: any) => m?.id);
       } else if (providerType === "google") {
         url = `${baseUrl || "https://generativelanguage.googleapis.com/v1beta"}/models?key=${encodeURIComponent(apiKey || "")}`;
         headers = {};
-        extract = (d) => (d.models ?? []).map((m: any) => String(m.name).replace(/^models\//, ""));
+        extract = (d) => (d.models ?? []).map((m: any) => typeof m?.name === "string" ? m.name.replace(/^models\//, "") : undefined);
       } else if (providerType === "azure") {
         const root = baseUrl || (extraConfig?.azureResourceName ? `https://${extraConfig.azureResourceName}.openai.azure.com` : "");
         if (!root) return { ok: false, models: [], message: "请先填写 Azure resourceName 或 baseUrl" };
         url = `${root}/openai/deployments?api-version=${extraConfig?.azureApiVersion || "2023-05-15"}`;
         headers = { "api-key": apiKey || "" };
-        extract = (d) => (d.data ?? []).map((m: any) => String(m.id));
+        extract = (d) => (d.data ?? []).map((m: any) => m?.id);
       } else {
         if (!baseUrl) return { ok: false, models: [], message: "请先填写 Base URL" };
         url = `${baseUrl}/models`;
         headers = apiKey && apiKey !== "ollama" ? { Authorization: `Bearer ${apiKey}` } : {};
-        extract = (d) => (d.data ?? []).map((m: any) => String(m.id));
+        extract = (d) => (d.data ?? []).map((m: any) => m?.id);
       }
 
       const res = await fetch(url, { headers, signal: timeout });
       if (!res.ok) {
         return { ok: false, models: [], message: `厂商接口返回 HTTP ${res.status}，请检查 Key / Base URL` };
       }
-      const models = extract(await res.json()).filter(Boolean).sort();
+      const ids = extract(await res.json()).filter((id): id is string => typeof id === "string" && Boolean(id.trim()));
+      const models = [...new Set(ids)].sort();
       return { ok: true, models, message: `拉取成功，共 ${models.length} 个模型` };
-    } catch (err) {
-      return { ok: false, models: [], message: `拉取失败：${String(err)}` };
+    } catch {
+      return { ok: false, models: [], message: "读取模型列表失败，请检查 API 地址和网络连接" };
     }
   }
 
@@ -886,19 +931,19 @@ export class ModelPoolGateway {
     }
     if (ep.providerType === "official-cloud") {
       // 云网关通道：平台厂商 Key 不落本地，每次请求现取云账号 accessToken（临期自动续期）
+      const protocol = this.cloudModels.get(ep.logicalModelId)?.protocol ?? "chat-completions";
+      const fetch = createOfficialModelFetch(protocol, ep.actualModelName);
+      if (protocol === "gemini") {
+        const google = createGoogleGenerativeAI({ apiKey: "cloud-session", baseURL: `${ep.baseUrl}/gemini`, fetch });
+        return google(ep.actualModelName);
+      }
       const openai = createOpenAI({
         apiKey: "cloud-session",
         baseURL: ep.baseUrl,
         compatibility: "compatible",
-        fetch: async (input, init) => {
-          const token = await cloudSession.getAccessToken();
-          if (!token) throw new Error("云端账号未登录或会话已失效，请在桌面端「账号」页重新登录");
-          const headers = new Headers(init?.headers);
-          headers.set("Authorization", `Bearer ${token}`);
-          return fetch(input, { ...init, headers });
-        }
+        fetch
       });
-      return openai(ep.actualModelName);
+      return protocol === "responses" ? openai.responses(ep.actualModelName) : openai(ep.actualModelName);
     }
     const openai = createOpenAI({ apiKey: ep.apiKey, baseURL: ep.baseUrl, compatibility: "compatible" });
     return openai(ep.actualModelName);

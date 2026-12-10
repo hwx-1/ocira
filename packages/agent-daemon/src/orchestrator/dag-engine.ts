@@ -10,6 +10,8 @@ import { daemonDb } from "../db/sqlite.js";
 import { expertRegistry } from "../experts/loader.js";
 import { modelPool } from "../model-pool/gateway.js";
 import { Semaphore } from "../system/semaphore.js";
+import { engineSettings } from "../system/settings.js";
+import { buildDirectives } from "../system/directives.js";
 
 export interface RuntimeDagNode extends PlannedDagNode {
   status: DagNodeStatus;
@@ -74,6 +76,7 @@ export class MultiExpertDagOrchestrator {
       )
       .join("\n");
 
+    const plannerDirectives = buildDirectives();
     const plannerSystem = `你是一个高级研发任务主控调度器（Orchestrator）。
 你的职责是将用户的复杂工程需求拆解为一张有向无环图（DAG），合理分派给最合适的自定义专家协同完成。
 
@@ -83,7 +86,7 @@ ${expertsCatalogText}
 【拆解规则】
 1. 相互独立的子任务（如同时修改不同模块、或同时做代码搜索与依赖分析）必须设置相同的 dependsOn，以便调度器并发执行。
 2. 涉及代码修改后，若存在验证/测试/安全审计专家，应追加一个依赖编码节点的验证节点（设 isVerificationStep: true）。
-3. expertId 必须严格匹配上述可用专家列表中的 ID。`;
+3. expertId 必须严格匹配上述可用专家列表中的 ID。${plannerDirectives ? `\n\n${plannerDirectives}` : ""}`;
 
     const { object: plan } = await modelPool.generateStructuredWithFallback({
       traceId: taskId,
@@ -177,7 +180,7 @@ ${expertsCatalogText}
 
       const allSystemTools = this.hooks.getAllSystemTools(workspaceRoot, taskId, abortSignal);
       // 节点级并发上限：依赖就绪的节点超过上限时排队获取许可
-      const nodeSemaphore = new Semaphore(daemonConfig.maxNodesPerTask);
+      const nodeSemaphore = new Semaphore(engineSettings.get().execution.maxNodesPerTask);
 
       while (true) {
         this.throwIfAborted(abortSignal);
@@ -306,7 +309,11 @@ ${expertsCatalogText}
         source: modelSelection?.source,
         temperature: expert.modelPreference.temperature,
         system: `${expert.systemPrompt}\n\n当前项目工作目录: ${workspaceRoot}`
-          + (modelSelection?.endpointId ? "\n调用工具时，工具名称中的点对应下划线。" : ""),
+          + (modelSelection?.endpointId ? "\n调用工具时，工具名称中的点对应下划线。" : "")
+          + (() => {
+              const directives = buildDirectives();
+              return directives ? `\n\n${directives}` : "";
+            })(),
         prompt: promptWithContext,
         tools,
         maxSteps: 10,

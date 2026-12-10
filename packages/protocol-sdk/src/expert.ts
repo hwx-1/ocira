@@ -11,7 +11,12 @@ export const SystemToolNameSchema = z.enum([
   "job.output",
   "job.kill",
   "task.spawn",
-  "task.query"
+  "task.query",
+  "computer.screenshot",
+  "computer.click",
+  "computer.type",
+  "computer.keys",
+  "computer.scroll"
 ]);
 export type SystemToolName = z.infer<typeof SystemToolNameSchema>;
 export const ExpertConfigSchema = z.object({

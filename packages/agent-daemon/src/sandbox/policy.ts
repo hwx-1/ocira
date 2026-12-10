@@ -1,0 +1,78 @@
+import path from "node:path";
+import { engineSettings } from "../system/settings.js";
+
+/**
+ * 审批策略（设置页「构成 → 审批」）：
+ * - always：所有工具动作都要人工确认；
+ * - by-risk：只读命令与用户配置的免审前缀 / 可写路径自动放行，其余按风险询问；
+ * - never：全部自动放行（仍然写 approvals 审计并广播 approval.resolved）。
+ * 自动放行只影响「是否需要人点」，不改变沙箱档位与写盘前的丢失更新校验。
+ */
+
+const SAFE_READONLY_PREFIXES = [
+  "ls", "pwd", "cat ", "head ", "tail ", "grep ", "rg ",
+  "git status", "git log", "git diff", "git branch",
+  "node -v", "pnpm -v", "npm -v", "tsc --noEmit"
+];
+
+/** 只读命令白名单：含管道 / 重定向 / 命令替换的一律不算只读 */
+export function isSafeReadOnlyCommand(cmd: string): boolean {
+  const trimmed = cmd.trim();
+  if (/[;&|><`$]/.test(trimmed)) return false;
+  return SAFE_READONLY_PREFIXES.some((prefix) => trimmed === prefix.trim() || trimmed.startsWith(prefix));
+}
+
+function matchesCommandPrefix(command: string, prefixes: string[]): boolean {
+  const trimmed = command.trim();
+  return prefixes.some((prefix) => {
+    const p = prefix.trim();
+    return p.length > 0 && (trimmed === p || trimmed.startsWith(p));
+  });
+}
+
+/** 免审可写路径：支持精确匹配、目录前缀（以 / 结尾）与简单通配（*） */
+export function isAllowedWritePath(filePath: string, allowed: string[]): boolean {
+  if (allowed.length === 0) return false;
+  const target = path.normalize(filePath).replace(/^\.\//, "");
+  return allowed.some((raw) => {
+    const entry = path.normalize(raw.trim()).replace(/^\.\//, "");
+    if (!entry) return false;
+    if (entry.endsWith("/")) return target === entry.slice(0, -1) || target.startsWith(entry);
+    if (entry.includes("*")) {
+      const pattern = new RegExp(`^${entry.split("*").map((part) => part.replace(/[.+?^${}()|[\]\\]/g, "\\$&")).join(".*")}$`);
+      return pattern.test(target);
+    }
+    return target === entry;
+  });
+}
+
+export interface ApprovalOutcome {
+  decision: "ask" | "allow";
+  /** 审计用：为什么自动放行 / 为什么需要人工确认 */
+  reason: string;
+}
+
+export function decideApproval(params: {
+  actionType: "pty.execCommand" | "fs.writeFile";
+  riskLevel: "medium" | "high";
+  command?: string;
+  filePath?: string;
+}): ApprovalOutcome {
+  const { approval } = engineSettings.get();
+  if (approval.policy === "always") return { decision: "ask", reason: "审批策略：全部询问" };
+  if (approval.policy === "never") return { decision: "allow", reason: "审批策略：从不询问" };
+
+  if (params.actionType === "pty.execCommand") {
+    const command = params.command ?? "";
+    if (isSafeReadOnlyCommand(command)) return { decision: "allow", reason: "只读命令白名单" };
+    if (matchesCommandPrefix(command, approval.allowedCommandPrefixes)) {
+      return { decision: "allow", reason: "命中免审命令前缀" };
+    }
+    return { decision: "ask", reason: "非只读命令" };
+  }
+
+  if (params.filePath && isAllowedWritePath(params.filePath, approval.allowedWritePaths)) {
+    return { decision: "allow", reason: "命中免审可写路径" };
+  }
+  return { decision: "ask", reason: "文件写入" };
+}

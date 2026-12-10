@@ -1,29 +1,13 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import {
-  ArrowUp,
-  ChevronDown,
-  ChevronRight,
-  FilePlus2,
-  FileText,
-  Folder,
-  FolderOpen,
-  FolderPlus,
-  Loader2,
-  Pencil,
-  RefreshCw,
-  Save,
-  Search,
-  Settings2,
-  ShieldAlert,
-  Sparkles,
-  Trash2,
-  X
-} from "lucide-react";
+import { Settings2, ShieldAlert, Sparkles } from "lucide-react";
 import type { LogicalModel, TaskModelOption } from "@myagent/protocol-sdk";
 import { daemonRpc } from "../lib/daemon-rpc";
 import { currentTheme, languageLabel, languageOf, moveModel, releaseModel, type EditorTheme } from "../lib/monaco-setup";
-import { MODEL_GROUPS, modelUnavailableReason, taskModelSummary } from "../lib/task-models";
+import { MODEL_GROUPS, modelUnavailableReason, taskModelName, taskModelSummary } from "../lib/task-models";
 import { buildEditPrompt, EDITOR_MODEL_STORAGE_KEY, type EditorSelection } from "../lib/editor-ai";
+import { useShortcuts } from "../lib/shortcuts";
+import { loadPrefs } from "../lib/prefs";
+import { pickFolder as pickFolderPath } from "../lib/folder-picker";
 import {
   baseName,
   joinPath,
@@ -34,10 +18,17 @@ import {
   type ProjectInfo
 } from "../lib/workspace-types";
 import { CodeEditor, type CodeEditorHandle } from "./editor/CodeEditor";
-import { EditorTabs } from "./editor/EditorTabs";
+import { EditorTabBar } from "./editor/EditorTabBar";
+import { EditorSidebar } from "./editor/EditorSidebar";
+import { EditorToolbar } from "./editor/EditorToolbar";
+import { EditorStatusBar } from "./editor/EditorStatusBar";
+import { EditorEmptyState } from "./editor/EditorEmptyState";
+import { AiRewritePanel } from "./editor/AiRewritePanel";
 import { QuickOpen } from "./editor/QuickOpen";
 import { ProposalReview } from "./editor/ProposalReview";
 import { MenuItem, Picker } from "./Picker";
+
+const SIDEBAR_WIDTH_KEY = "myagent.editor.sidebarWidth";
 
 interface FilesViewProps {
   projects: ProjectInfo[];
@@ -58,6 +49,8 @@ interface FilesViewProps {
   onDispatchEdit?: (input: { root: string; prompt: string; modelId: string }) => Promise<{ taskId: string }>;
   onManageModels?: () => void;
   onOpenTask?: (taskId: string) => void;
+  /** 把当前文件送到工作区的分屏里（编辑器 pane） */
+  onOpenInSplit?: (filePath: string) => void;
 }
 
 const IS_MAC = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.userAgent);
@@ -114,10 +107,20 @@ export function FilesView({
   taskModels = null,
   onDispatchEdit,
   onManageModels,
-  onOpenTask
+  onOpenTask,
+  onOpenInSplit
 }: FilesViewProps) {
   const [extraRoots, setExtraRoots] = useState<string[]>([]);
-  const [rootInput, setRootInput] = useState("");
+  /** 侧栏宽度与折叠（持久化），⌘B 切换 */
+  const [sidebarWidth, setSidebarWidth] = useState(() => {
+    try {
+      return Math.min(Math.max(Number(localStorage.getItem(SIDEBAR_WIDTH_KEY)) || 264, 180), 480);
+    } catch {
+      return 264;
+    }
+  });
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const dragRef = useRef<{ startX: number; startWidth: number } | null>(null);
   const [activeRoot, setActiveRoot] = useState<string>(projects[0]?.path ?? defaultRoot ?? "");
   const [tree, setTree] = useState<Record<string, FsEntry[]>>({});
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
@@ -167,10 +170,9 @@ export function FilesView({
 
   /** AI 改写的派发目标：编辑器左侧选中的根，缺省用当前任务工作区 */
   const aiRoot = (activeRoot || defaultRoot || "").trim();
+  const selectedAiModel = taskModels?.find((model) => model.id === aiModelId);
   const aiModelLabel = aiModelId
-    ? taskModels?.find((m) => m.id === aiModelId)?.displayName
-      ?? models.find((m) => m.id === aiModelId)?.displayName
-      ?? "已选模型"
+    ? (selectedAiModel ? taskModelName(selectedAiModel) : models.find((m) => m.id === aiModelId)?.displayName ?? "已选模型")
     : "Auto";
 
   const pickAiModel = (id: string) => {
@@ -250,9 +252,11 @@ export function FilesView({
     }
   }, []);
 
+  // 引擎连上（或换了根目录）后加载目录：首次挂载时引擎可能还没连上，
+  // 之前只按 tree 是否已有缓存判断，连上后不会补拉，文件树会一直空着
   useEffect(() => {
-    if (activeRoot && !tree[activeRoot]) void loadDir(activeRoot);
-  }, [activeRoot, tree, loadDir]);
+    if (!disabled && activeRoot) void loadDir(activeRoot);
+  }, [disabled, activeRoot, loadDir]);
 
   // 主题跟随外壳（设置页切换 / 系统深浅色）
   useEffect(() => {
@@ -310,28 +314,25 @@ export function FilesView({
     if (reviewId && !list.some((p) => p.approvalId === reviewId)) setReviewId(null);
   }, [proposals, reviewId]);
 
-  // ⌘P / Ctrl+P 快速打开（编辑器视图隐藏时不劫持全局快捷键）
-  useEffect(() => {
-    if (hidden) return;
-    const onKey = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "p") {
-        e.preventDefault();
-        setQuickOpen(true);
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [hidden]);
-
-  const addRoot = async () => {
-    const p = rootInput.trim();
-    if (!p) return;
+  /** 引入一个本机文件夹（系统选择器或粘贴路径共用） */
+  const addRootPath = async (p: string) => {
+    const target = p.trim();
+    if (!target) return;
     setError(null);
     try {
-      await daemonRpc.request<FsEntry[]>("fs.list", { path: p });
-      if (!roots.includes(p)) setExtraRoots((prev) => [...prev, p]);
-      setActiveRoot(p);
-      setRootInput("");
+      await daemonRpc.request<FsEntry[]>("fs.list", { path: target });
+      if (!roots.includes(target)) setExtraRoots((prev) => [...prev, target]);
+      setActiveRoot(target);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  /** 系统文件夹选择器（浏览器预览下返回 null，交给侧栏的路径输入框） */
+  const pickFolder = async () => {
+    try {
+      const picked = await pickFolderPath();
+      if (picked) await addRootPath(picked);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
@@ -479,120 +480,186 @@ export function FilesView({
     }
   };
 
+  /** 用设置页「文件默认打开方式」配置的外部应用（留空 = 系统默认程序）打开当前文件 */
+  const doOpenExternal = async () => {
+    if (!activeTab) return;
+    setError(null);
+    try {
+      await daemonRpc.request("fs.openExternal", { path: activeTab.path, app: loadPrefs().defaultFileOpener });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
   const reviewProposal = (proposals ?? []).find((p) => p.approvalId === reviewId) ?? null;
 
-  // ⌘K / Ctrl+K：对当前选区（无选区则整文件）发起 AI 改写；编辑器隐藏 / 审阅中不劫持
-  useEffect(() => {
-    if (hidden) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (!(e.metaKey || e.ctrlKey) || e.shiftKey || e.altKey || e.key.toLowerCase() !== "k") return;
-      const target = e.target as HTMLElement | null;
-      const onEditor = Boolean(target?.closest(".monaco-editor")) || Boolean(target?.closest(".editor-ai"));
-      const tag = target?.tagName;
-      // 改名 / 添加目录等输入框里的 ⌘K 交给输入框自己
-      if (!onEditor && (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT")) return;
-      if (aiOpen || reviewProposal || !activeTab || disabled || !onDispatchEdit) return;
-      e.preventDefault();
-      e.stopPropagation();
-      openAi();
-    };
-    window.addEventListener("keydown", onKey, true);
-    return () => window.removeEventListener("keydown", onKey, true);
-  }, [hidden, aiOpen, reviewProposal, activeTab, disabled, onDispatchEdit]);
+  // 快捷键统一走注册表（设置页可重绑定）：⌘P 快速打开 / ⌘K AI 改写 / ⌘B 文件树；编辑器隐藏时不劫持
+  useShortcuts(
+    {
+      "editor.quickOpen": () => {
+        setQuickOpen(true);
+        return true;
+      },
+      "editor.aiRewrite": (e) => {
+        const target = e.target as HTMLElement | null;
+        const onEditor = Boolean(target?.closest(".monaco-editor")) || Boolean(target?.closest(".editor-ai"));
+        const tag = target?.tagName;
+        // 改名 / 添加目录等输入框里的 ⌘K 交给输入框自己
+        if (!onEditor && (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT")) return false;
+        if (aiOpen || reviewProposal || !activeTab || disabled || !onDispatchEdit) return false;
+        openAi();
+        return true;
+      },
+      "editor.toggleTree": () => {
+        setSidebarOpen((open) => !open);
+        return true;
+      }
+    },
+    !hidden
+  );
 
-  const renderDir = (dir: string, depth: number): React.ReactNode => {
-    const entries = tree[dir];
-    if (!entries) return null;
-    return entries.map((e) => {
-      const open = tabsRef.current.find((t) => t.path === e.path);
-      return (
-        <React.Fragment key={e.path}>
-          <button
-            type="button"
-            className={`tree-row${activePath === e.path && !reviewProposal ? " active" : ""}`}
-            style={{ paddingLeft: 8 + depth * 14 }}
-            onClick={() => (e.isDir ? toggleDir(e.path) : void openFile(e.path))}
-            title={e.path}
-          >
-            {e.isDir ? expanded.has(e.path) ? <ChevronDown size={12} /> : <ChevronRight size={12} /> : <span style={{ width: 12 }} />}
-            {e.isDir ? <Folder size={13} color="var(--text-tertiary)" /> : <FileText size={13} color="var(--text-tertiary)" />}
-            <span className="tree-name">{e.name}</span>
-            {open?.dirty && <span className="tree-dirty" title="未保存" />}
-            {!e.isDir && !open && <span className="tree-meta">{e.size > 1024 ? `${(e.size / 1024).toFixed(1)}k` : `${e.size}b`}</span>}
-            {loadingDir === e.path && <Loader2 size={11} className="spin" />}
-          </button>
-          {e.isDir && expanded.has(e.path) && renderDir(e.path, depth + 1)}
-        </React.Fragment>
-      );
-    });
+  const dirtyPaths = useMemo(() => new Set(tabs.filter((t) => t.dirty).map((t) => t.path)), [tabs]);
+  const openPaths = useMemo(() => new Set(tabs.map((t) => t.path)), [tabs]);
+
+  // 侧栏分隔条拖拽：只改宽度，松手时持久化
+  const onDividerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    dragRef.current = { startX: e.clientX, startWidth: sidebarWidth };
+    e.currentTarget.setPointerCapture(e.pointerId);
+  };
+  const onDividerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = dragRef.current;
+    if (!drag) return;
+    setSidebarWidth(Math.min(Math.max(drag.startWidth + (e.clientX - drag.startX), 180), 480));
+  };
+  const onDividerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    dragRef.current = null;
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) e.currentTarget.releasePointerCapture(e.pointerId);
+    try {
+      localStorage.setItem(SIDEBAR_WIDTH_KEY, String(sidebarWidth));
+    } catch {
+      /* 偏好写入失败不影响使用 */
+    }
   };
 
   const reviewCount = (proposals ?? []).length;
 
-  return (
-    <div className="files-view" style={hidden ? { display: "none" } : undefined}>
-      <div className="files-tree">
-        <div className="files-tree-head">
-          <FolderOpen size={14} color="var(--text-secondary)" />
-          <select className="dropdown-input" style={{ flex: 1 }} value={activeRoot} onChange={(e) => setActiveRoot(e.target.value)} disabled={disabled}>
-            {roots.length === 0 && <option value="">先添加项目或输入目录</option>}
-            {roots.map((r) => (
-              <option key={r} value={r}>
-                {baseName(r)}
-              </option>
-            ))}
-          </select>
-          <button type="button" className="icon-btn" title="快速打开文件（⌘P）" onClick={() => setQuickOpen(true)}>
-            <Search size={12} />
-          </button>
-          <button type="button" className="icon-btn" title="刷新当前目录" onClick={() => activeRoot && void loadDir(activeRoot)}>
-            <RefreshCw size={12} />
-          </button>
-        </div>
-        <div className="files-root-add">
-          <input
-            className="dropdown-input"
-            placeholder="输入本机绝对路径添加目录…"
-            value={rootInput}
-            onChange={(e) => setRootInput(e.target.value)}
-            onKeyDown={(e) => e.key === "Enter" && void addRoot()}
-            disabled={disabled}
+  /** AI 改写的模型选择器：与任务输入框同一个模型池 */
+  const modelPickerNode = (
+    <Picker
+      icon={<Sparkles size={12} />}
+      label={aiModelLabel}
+      alignRight
+      menuClassName="min-w-[272px]"
+      title="选择改写所用模型（与任务输入框同一个模型池）"
+    >
+      {(close) => (
+        <>
+          <MenuItem
+            primary="Auto"
+            sub={taskModels === null ? "由执行引擎自动选择" : "优先使用合适的低成本官方模型"}
+            selected={!aiModelId}
+            onClick={() => {
+              pickAiModel("");
+              close();
+            }}
           />
-          <button type="button" className="icon-btn" title="添加目录" onClick={() => void addRoot()} disabled={disabled}>
-            <FolderPlus size={13} />
-          </button>
-        </div>
-        <div className="files-tree-actions">
-          <button type="button" className="btn" disabled={disabled || !activeRoot} onClick={() => { setCreating("file"); setCreateName(""); }}>
-            <FilePlus2 size={12} />
-            新建文件
-          </button>
-          <button type="button" className="btn" disabled={disabled || !activeRoot} onClick={() => { setCreating("dir"); setCreateName(""); }}>
-            <FolderPlus size={12} />
-            新建文件夹
-          </button>
-        </div>
-        {creating && (
-          <div className="files-create-row">
-            <input
-              className="dropdown-input"
-              autoFocus
-              placeholder={creating === "dir" ? "文件夹名（可含子路径）" : "文件名，如 notes.md"}
-              value={createName}
-              onChange={(e) => setCreateName(e.target.value)}
-              onKeyDown={(e) => e.key === "Enter" && void createEntry()}
+          {taskModels !== null
+            ? MODEL_GROUPS.map(({ source, label }) => (
+                <React.Fragment key={source}>
+                  <div className="mt-1 border-t border-line px-2 pt-2 pb-1 text-[11px] text-fg-muted">{label}</div>
+                  {taskModels
+                    .filter((m) => m.source === source)
+                    .map((m) => {
+                      const reason = modelUnavailableReason(m, false);
+                      return (
+                        <MenuItem
+                          key={m.id}
+                          primary={taskModelName(m)}
+                          sub={reason ?? taskModelSummary(m)}
+                          selected={m.id === aiModelId}
+                          disabled={Boolean(reason)}
+                          onClick={() => {
+                            pickAiModel(m.id);
+                            close();
+                          }}
+                        />
+                      );
+                    })}
+                  {!taskModels.some((m) => m.source === source) && <div className="px-2 py-1 text-xs text-fg-faint">暂无模型</div>}
+                </React.Fragment>
+              ))
+            : models.map((m) => (
+                <MenuItem
+                  key={m.id}
+                  primary={m.displayName}
+                  sub={m.capabilities.join(" · ")}
+                  selected={m.id === aiModelId}
+                  onClick={() => {
+                    pickAiModel(m.id);
+                    close();
+                  }}
+                />
+              ))}
+          {onManageModels && (
+            <MenuItem
+              primary="管理模型"
+              icon={<Settings2 size={14} />}
+              onClick={() => {
+                close();
+                onManageModels();
+              }}
             />
-            <button type="button" className="btn btn-primary" onClick={() => void createEntry()}>创建</button>
-            <button type="button" className="icon-btn" onClick={() => setCreating(null)}><X size={12} /></button>
-          </div>
-        )}
-        <div className="files-tree-scroll">
-          {activeRoot ? renderDir(activeRoot, 0) : <div className="sidebar-empty">选择或添加一个本机目录开始浏览</div>}
-        </div>
-      </div>
+          )}
+        </>
+      )}
+    </Picker>
+  );
 
-      <div className="editor-main">
-        <EditorTabs
+  return (
+    <div className="flex h-full min-h-0 flex-1" style={hidden ? { display: "none" } : undefined}>
+      {sidebarOpen && (
+        <>
+          <EditorSidebar
+            width={sidebarWidth}
+            roots={roots}
+            activeRoot={activeRoot}
+            onSelectRoot={setActiveRoot}
+            tree={tree}
+            expanded={expanded}
+            loadingDir={loadingDir}
+            activePath={reviewProposal ? null : activePath}
+            dirtyPaths={dirtyPaths}
+            openPaths={openPaths}
+            disabled={disabled}
+            creating={creating}
+            createName={createName}
+            onCreateNameChange={setCreateName}
+            onStartCreate={(kind) => {
+              setCreating(kind);
+              setCreateName("");
+            }}
+            onCancelCreate={() => setCreating(null)}
+            onSubmitCreate={() => void createEntry()}
+            onToggleDir={toggleDir}
+            onOpenFile={(path) => void openFile(path)}
+            onRefresh={() => activeRoot && void loadDir(activeRoot)}
+            onQuickOpen={() => setQuickOpen(true)}
+            onAddRoot={addRootPath}
+            onPickFolder={pickFolder}
+            onCollapse={() => setSidebarOpen(false)}
+          />
+          <div
+            className="h-full w-1 shrink-0 cursor-col-resize bg-transparent hover:bg-amber-border"
+            onPointerDown={onDividerDown}
+            onPointerMove={onDividerMove}
+            onPointerUp={onDividerUp}
+            title="拖拽调整文件树宽度"
+          />
+        </>
+      )}
+
+      <div className="relative flex min-h-0 min-w-0 flex-1 flex-col bg-surface">
+        <EditorTabBar
           tabs={tabs.map((t) => ({ path: t.path, dirty: t.dirty, stale: t.stale }))}
           activePath={reviewProposal ? null : activePath}
           onSelect={selectTab}
@@ -600,82 +667,67 @@ export function FilesView({
         />
 
         {reviewCount > 0 && (
-          <button type="button" className={`review-chip${reviewProposal ? " active" : ""}`} onClick={() => setReviewId((proposals ?? [])[0].approvalId)}>
+          <button
+            type="button"
+            className="flex shrink-0 items-center gap-1.5 border-b border-line bg-amber-bg px-3 py-1 text-left text-xs text-amber"
+            onClick={() => setReviewId((proposals ?? [])[0].approvalId)}
+          >
             <ShieldAlert size={13} />
             待审阅 {reviewCount} 处 Agent 改动
           </button>
         )}
 
-        <div className="editor-toolbar">
-          {activeTab && !reviewProposal ? (
-            <>
-              <span className="files-path" title={activeTab.path}>{relToRoot(activeTab.path, activeRoot || parentDir(activeTab.path))}</span>
-              {dirty && <span className="chip chip-amber">未保存</span>}
-              {activeTab.stale && <span className="chip chip-amber">磁盘已变更</span>}
-              {activeTab.truncated && <span className="chip chip-amber">超限已截断</span>}
-              <div className="spacer" />
-              <span className="thread-time">{activeTab.size}b · {relativeTime(activeTab.mtime)}</span>
-              {renaming ? (
-                <>
-                  <input className="dropdown-input" style={{ width: 160 }} autoFocus value={renameName} onChange={(e) => setRenameName(e.target.value)} onKeyDown={(e) => e.key === "Enter" && void doRename()} />
-                  <button type="button" className="btn btn-primary" onClick={() => void doRename()}>确定</button>
-                  <button type="button" className="btn" onClick={() => setRenaming(false)}>取消</button>
-                </>
-              ) : (
-                <>
-                  <button type="button" className="icon-btn" title="从磁盘重载（丢弃本地修改）" onClick={() => void reloadPath(activeTab.path)} disabled={disabled}>
-                    <RefreshCw size={13} />
-                  </button>
-                  <button type="button" className="icon-btn" title="重命名" onClick={() => { setRenaming(true); setRenameName(baseName(activeTab.path)); }} disabled={disabled}>
-                    <Pencil size={13} />
-                  </button>
-                  {deleteArmed ? (
-                    <>
-                      <button type="button" className="btn btn-danger-outline" onClick={() => void doDelete()} disabled={disabled}>确认删除</button>
-                      <button type="button" className="btn" onClick={() => setDeleteArmed(false)}>取消</button>
-                    </>
-                  ) : (
-                    <button type="button" className="icon-btn" title="删除（二次确认）" onClick={() => setDeleteArmed(true)} disabled={disabled}>
-                      <Trash2 size={13} />
-                    </button>
-                  )}
-                  <button type="button" className="btn btn-ai" onClick={openAi} disabled={disabled || !onDispatchEdit || activeTab.binary} title={`用模型池里的模型改写当前文件（${AI_SHORTCUT_LABEL}）；派发给 Agent，改动以审批 diff 呈现`}>
-                    <Sparkles size={12} />
-                    AI 改写
-                  </button>
-                  <button type="button" className="btn btn-primary" onClick={() => void saveValue(editorRef.current?.getValue() ?? activeTab.content)} disabled={disabled || !dirty || activeTab.binary || saving}>
-                    {saving ? <Loader2 size={12} className="spin" /> : <Save size={12} />}
-                    保存
-                  </button>
-                </>
-              )}
-            </>
-          ) : reviewProposal ? (
-            <>
-              <ShieldAlert size={14} color="var(--amber)" />
-              <span className="files-path">引擎提议改动 · 审阅中</span>
-            </>
-          ) : (
-            <span className="files-path">未打开文件</span>
-          )}
-        </div>
+        <EditorToolbar
+          filePath={activeTab && !reviewProposal ? activeTab.path : null}
+          displayPath={activeTab ? relToRoot(activeTab.path, activeRoot || parentDir(activeTab.path)) : ""}
+          dirty={dirty}
+          stale={Boolean(activeTab?.stale)}
+          truncated={Boolean(activeTab?.truncated)}
+          sizeLabel={activeTab ? `${activeTab.size}b · ${relativeTime(activeTab.mtime)}` : ""}
+          reviewing={Boolean(reviewProposal)}
+          renaming={renaming}
+          renameName={renameName}
+          deleteArmed={deleteArmed}
+          saving={saving}
+          disabled={disabled}
+          binary={Boolean(activeTab?.binary)}
+          aiShortcut={AI_SHORTCUT_LABEL}
+          canDispatchEdit={Boolean(onDispatchEdit)}
+          canOpenInSplit={Boolean(onOpenInSplit)}
+          onRenameNameChange={setRenameName}
+          onStartRename={() => {
+            setRenaming(true);
+            setRenameName(baseName(activeTab?.path ?? ""));
+          }}
+          onSubmitRename={() => void doRename()}
+          onCancelRename={() => setRenaming(false)}
+          onReload={() => activeTab && void reloadPath(activeTab.path)}
+          onDelete={() => void doDelete()}
+          onArmDelete={() => setDeleteArmed(true)}
+          onCancelDelete={() => setDeleteArmed(false)}
+          onOpenInSplit={() => activeTab && onOpenInSplit?.(activeTab.path)}
+          onOpenExternal={() => void doOpenExternal()}
+          onOpenAi={openAi}
+          onSave={() => void saveValue(editorRef.current?.getValue() ?? activeTab?.content ?? "")}
+        />
 
-        <div className="editor-body">
+        <div className="relative min-h-0 flex-1">
           {reviewProposal ? (
             <ProposalReview
               proposal={reviewProposal}
               theme={theme}
               disabled={disabled}
               busy={resolving?.[reviewProposal.approvalId]}
-              onResolve={(approved, content, feedback) => onResolveProposal?.(reviewProposal.approvalId, approved, content, feedback)}
+              onResolve={(approved, content, feedback) =>
+                onResolveProposal?.(reviewProposal.approvalId, approved, content, feedback)
+              }
               onClose={() => setReviewId(null)}
             />
           ) : activeTab ? (
             activeTab.binary ? (
-              <div className="chat-empty">
-                <FileText size={26} color="var(--text-tertiary)" />
-                <h3>二进制文件</h3>
-                <p>{activeTab.size} 字节，不支持文本编辑。可重命名或删除。</p>
+              <div className="flex h-full flex-col items-center justify-center gap-2 px-6 text-center">
+                <div className="text-sm font-medium text-fg">二进制文件</div>
+                <p className="text-xs text-fg-muted">{activeTab.size} 字节，不支持文本编辑。可重命名或删除。</p>
               </div>
             ) : (
               <CodeEditor
@@ -690,140 +742,51 @@ export function FilesView({
               />
             )
           ) : (
-            <div className="chat-empty">
-              <FolderOpen size={26} color="var(--text-tertiary)" />
-              <h3>编辑器</h3>
-              <p>左侧选文件开始编辑：Monaco 语法高亮、多标签、⌘S 保存。Agent 提议的文件改动会在这里以左右对比出现，接受即写盘。</p>
-            </div>
+            <EditorEmptyState
+              hasRoot={Boolean(activeRoot)}
+              disabled={disabled}
+              aiShortcut={AI_SHORTCUT_LABEL}
+              onPickFolder={() => void pickFolder()}
+              onQuickOpen={() => setQuickOpen(true)}
+            />
+          )}
+
+          {aiOpen && activeTab && !reviewProposal && (
+            <AiRewritePanel
+              filePath={activeTab.path}
+              displayPath={relToRoot(activeTab.path, aiRoot)}
+              scopeText={
+                aiSelection
+                  ? `已选第 ${aiSelection.startLine}–${aiSelection.endLine} 行 · ${aiSelection.text.length} 字符`
+                  : "未选中代码：按指令改写整个文件"
+              }
+              rootLabel={baseName(aiRoot) || "未选择目录"}
+              instruction={aiInstruction}
+              onInstructionChange={setAiInstruction}
+              error={aiError}
+              dirty={dirty}
+              taskId={aiTaskId}
+              busy={aiBusy}
+              disabled={disabled}
+              canSubmit={Boolean(aiInstruction.trim()) && !aiBusy && !disabled && Boolean(aiRoot)}
+              shortcut={AI_SHORTCUT_LABEL}
+              modelPicker={modelPickerNode}
+              onSubmit={() => void submitAi()}
+              onClose={() => setAiOpen(false)}
+              onOpenTask={onOpenTask}
+            />
           )}
         </div>
 
-        {aiOpen && activeTab && (
-          <div className="editor-ai" role="dialog" aria-label="AI 改写">
-            <div className="editor-ai-head">
-              <Sparkles size={13} color="var(--accent)" />
-              <strong>AI 改写</strong>
-              <span className="editor-ai-kbd" title="快捷键">{AI_SHORTCUT_LABEL}</span>
-              <span className="editor-ai-file" title={activeTab.path}>{relToRoot(activeTab.path, aiRoot)}</span>
-              <button type="button" className="icon-btn" title="关闭" onClick={() => setAiOpen(false)}>
-                <X size={13} />
-              </button>
-            </div>
-            <div className="editor-ai-scope">
-              {aiSelection
-                ? `已选第 ${aiSelection.startLine}–${aiSelection.endLine} 行 · ${aiSelection.text.length} 字符`
-                : "未选中代码：按指令改写整个文件"}
-              <span className="editor-ai-scope-root" title={aiRoot}> · {baseName(aiRoot) || "未选择目录"}</span>
-            </div>
-            <textarea
-              className="editor-ai-input"
-              autoFocus
-              rows={3}
-              value={aiInstruction}
-              placeholder="要改什么？例如：把这段 useEffect 抽成自定义 hook，并补上清理逻辑"
-              onChange={(e) => setAiInstruction(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
-                  e.preventDefault();
-                  void submitAi();
-                }
-              }}
-            />
-            {aiError && <p className="editor-ai-error" role="alert">{aiError}</p>}
-            {dirty && <p className="editor-ai-warn">文件有未保存修改：Agent 读到的是磁盘版本，先 ⌘S 再派发更稳妥。</p>}
-            {aiTaskId && (
-              <p className="editor-ai-done" role="status">
-                已派发任务 <code>{aiTaskId.slice(0, 10)}</code>
-                {onOpenTask && (
-                  <button type="button" className="link-btn" onClick={() => onOpenTask(aiTaskId)}>查看任务</button>
-                )}
-              </p>
-            )}
-            <div className="editor-ai-bar">
-              <Picker
-                icon={<Sparkles size={12} />}
-                label={aiModelLabel}
-                alignRight
-                menuClassName="task-model-menu"
-                title="选择改写所用模型（与任务输入框同一个模型池）"
-              >
-                {(close) => (
-                  <>
-                    <MenuItem
-                      primary="Auto"
-                      sub={taskModels === null ? "由执行引擎自动选择" : "优先使用合适的低成本官方模型"}
-                      selected={!aiModelId}
-                      onClick={() => { pickAiModel(""); close(); }}
-                    />
-                    {taskModels !== null ? MODEL_GROUPS.map(({ source, label }) => (
-                      <React.Fragment key={source}>
-                        <div className="model-menu-heading">{label}</div>
-                        {taskModels.filter((m) => m.source === source).map((m) => {
-                          const reason = modelUnavailableReason(m, false);
-                          return (
-                            <MenuItem
-                              key={m.id}
-                              primary={m.displayName}
-                              sub={reason ?? taskModelSummary(m)}
-                              selected={m.id === aiModelId}
-                              disabled={Boolean(reason)}
-                              onClick={() => { pickAiModel(m.id); close(); }}
-                            />
-                          );
-                        })}
-                        {!taskModels.some((m) => m.source === source) && <div className="model-menu-empty">暂无模型</div>}
-                      </React.Fragment>
-                    )) : models.map((m) => (
-                      <MenuItem
-                        key={m.id}
-                        primary={m.displayName}
-                        sub={m.capabilities.join(" · ")}
-                        selected={m.id === aiModelId}
-                        onClick={() => { pickAiModel(m.id); close(); }}
-                      />
-                    ))}
-                    {onManageModels && (
-                      <MenuItem primary="管理模型" icon={<Settings2 size={14} />} onClick={() => { close(); onManageModels(); }} />
-                    )}
-                  </>
-                )}
-              </Picker>
-              <div className="spacer" />
-              <button
-                type="button"
-                className="btn btn-primary"
-                onClick={() => void submitAi()}
-                disabled={!aiInstruction.trim() || aiBusy || disabled || !aiRoot}
-                title="派发给 Agent（Enter）"
-              >
-                {aiBusy ? <Loader2 size={12} className="spin" /> : <ArrowUp size={13} />}
-                {aiBusy ? "派发中" : "派发"}
-              </button>
-            </div>
-          </div>
-        )}
-
-        <div className="editor-status">
-          <span className="status-item">{activeTab ? languageLabel(languageOf(activeTab.path)) : "—"}</span>
-          <button
-            type="button"
-            className="status-item status-model"
-            title={`编辑器 AI 模型：${aiModelLabel}（点击切换 / 发起 AI 改写）`}
-            onClick={openAi}
-            disabled={disabled || !activeTab || !onDispatchEdit || Boolean(activeTab.binary)}
-          >
-            <Sparkles size={11} />
-            {aiModelLabel}
-          </button>
-          <span className="status-item">UTF-8</span>
-          <span className="status-item">空格: 2</span>
-          <div className="spacer" />
-          {reviewProposal && <span className="status-item">审阅模式 · ⌘⏎ 接受 / Esc 关闭</span>}
-          <span className="status-item">Ln {cursor.line}, Col {cursor.column}</span>
-        </div>
-
-        {error && <div className="chat-error">{error}</div>}
-        {notice && <div className="files-notice">{notice}</div>}
+        <EditorStatusBar
+          language={activeTab ? languageLabel(languageOf(activeTab.path)) : "—"}
+          cursor={cursor}
+          hasFile={Boolean(activeTab)}
+          modelLabel={aiModelLabel}
+          notice={notice}
+          error={error}
+          onManageModels={onManageModels}
+        />
       </div>
 
       {quickOpen && (

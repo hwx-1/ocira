@@ -1,6 +1,6 @@
 # 商业化计费与 official-cloud 云网关 — 运营与部署手册
 
-> 更新日期：2026-12-08
+> 更新日期：2026-12-10
 > 对应模块：`apps/cloud-relay/src/billing` · `apps/cloud-relay/src/ai/gateway.ts` · `packages/protocol-sdk/src/billing.ts` · Web「账单与订阅」页
 
 ---
@@ -30,9 +30,11 @@
 - `POST /v1/billing/orders` `{ productId }` 下单（预留，返回 paymentEnabled=false）
 - `GET /v1/billing/orders` 我的订单
 
-### 云网关（OpenAI 兼容；Bearer accessToken）
-- `GET /v1/ai/models` 模型目录（含费率）
+### 云网关（Bearer accessToken）
+- `GET /v1/ai/models?protocols=responses,gemini` 模型目录，含完整型号、`protocol`、费率和可用状态。Chat Completions 默认可用，客户端通过 `protocols` 声明额外支持的协议。
 - `POST /v1/ai/chat/completions` 对话（支持 SSE 流式，自动注入 `stream_options.include_usage`）
+- `POST /v1/ai/responses` Responses 推理
+- `POST /v1/ai/gemini/models/{id}:generateContent` Gemini 原生推理，流式调用使用 `:streamGenerateContent?alt=sse`
 
 ### 管理端（`x-admin-key: <ADMIN_API_KEY>`；未配置密钥则整体关闭）
 - `POST /v1/admin/redeem-codes` 批量生成兑换码（明文仅本次返回）
@@ -63,26 +65,35 @@ curl -sX POST $RELAY/v1/billing/redeem -H "Authorization: Bearer <accessToken>" 
 
 ## 四、云网关供给配置
 
-复制 `apps/cloud-relay/official-models.example.json` 为服务器上的 `official-models.json`。默认位置是 `CLOUD_RELAY_HOME`，也可用 `OFFICIAL_MODELS_CONFIG` 指定路径。配置完成后重启 Cloud Relay。
+### FluxLane 官方目录
+
+`apps/cloud-relay/official-models.fluxlane.json` 包含 14 款型号、对应推理协议和 FluxLane 公示的每百万 token 美元费率。Cloud Relay 按 `OFFICIAL_MODELS_CONFIG`、`<CLOUD_RELAY_HOME>/official-models.json`、内置 FluxLane 目录的顺序读取配置。已有独立目录的部署可以合并所需条目，或通过 `OFFICIAL_MODELS_CONFIG` 指定内置目录的绝对路径。
+
+在 Cloud Relay 的服务环境中设置 `FLUXLANE_API_KEY`，确认这把 Key 的 `GET /v1/models` 返回 14 个所需 ID，然后更新 Cloud Relay 和桌面端引擎。登录用户可在任务输入区的「官方模型」里按完整型号选择。 [FluxLane 模型列表](https://doc.fluxlane.ai/api/models)
+
+首发计费按 1 美元上游用量折算 60 万算力点。输入、输出费率分别按 `美元价/百万 token × 600000 ÷ 1000` 生成每千 token 的算力点费率。可用 `MYAGENT_CREDITS_PER_USD` 覆盖折算比例。上游公示价格和 Key 所属分组的实际扣费在 FluxLane 控制台核对。 [FluxLane 模型价格](https://www.fluxlane.ai/pricing)
+
+### 自定义官方目录
+
+复制 `apps/cloud-relay/official-models.example.json` 为自定义的 `official-models.json`，填写供应商、模型 ID 和算力点费率，然后重启 Cloud Relay。
 
 三端接入方式：
-- **Web / 手机端**：登录云账号后直接请求 `https://relay.你的域名/v1/ai/models` 与 `/v1/ai/chat/completions`（Bearer accessToken）
-- **桌面端**：登录云账号后由桌面端通过 `cloud.session` RPC 把会话推给本机 Agent 引擎，引擎自动续期并调用云网关；模型池「新增通道」选 official-cloud 预设时 `baseUrl` = `https://relay.你的域名/v1/ai`，`apiKey` 固定 `cloud-session`（由引擎注入当前 accessToken）
-- 熔断降级 / 加权轮询等模型池能力全部复用，Daemon 零改动。
+- **Web / 手机端**在登录后使用 Bearer accessToken 请求目录并按条目的 `protocol` 调用相应接口。
+- **桌面端**通过 `cloud.session` 把登录会话同步给本机 Agent 引擎，由引擎同步目录、续期会话和调用云网关。
 
 官方目录配置要点：
-- 填写每款模型各自的真实 `upstreamModel`、OpenAI 兼容 `baseUrl`、每千输入和输出 token 的算力点费率。用 `apiKeyEnv` 指向服务端环境变量，也可沿用现有配置文件里的 `apiKey`。
-- 公开 `id` 决定用户选中的型号。同一 ID 下的 `channels` 可接入多个等价通道。相同上游账号的并发和冷却状态共享，首个有效 SSE 事件前可切换备用通道。旧版单通道配置仍可读取。
+- 填写每款模型的 `upstreamModel`、`baseUrl` 和每千输入与输出 token 的算力点费率。`protocol` 默认 `chat-completions`。用 `apiKeyEnv` 指向服务端环境变量，也可沿用配置文件里的 `apiKey`。
+- 公开 `id` 决定用户选中的型号。同一 ID 下的 `channels` 可接入多个等价通道。相同上游账号共享并发和限流状态，首个有效 SSE 事件前可切换备用通道。旧版单通道配置仍可读取。
 - 官方模型上桌面 Agent 菜单前，按实际测试结果填写 `tool_use`、`structured_output` 和 `vision` 能力。自动选择使用有可用通道且匹配任务能力的非旗舰模型。
 - 桌面端登录云账号后通过 `cloud.session` 同步官方目录；自带模型（BYOK）在桌面「设置 → 模型」测试并添加，推理通过引擎直连供应商。
 
 ## 五、部署增量（在既有账号部署之上）
 
 1. 代码更新后重新构建镜像（`apps/cloud-relay/Dockerfile` 不变）；`002_billing.sql` 随服务启动**自动迁移**，无需手工执行
-2. `.env` 新增：`ADMIN_API_KEY`（`openssl rand -hex 32`）、`OFFICIAL_MODELS_CONFIG`（可选）
-3. 服务器上放置 `official-models.json`（平台 Key），注意文件权限 600
+2. 在服务环境中设置 `FLUXLANE_API_KEY`。如有自定义目录，可设置 `OFFICIAL_MODELS_CONFIG`。
+3. 若配置文件内存放平台 Key，文件权限设为 600。
 4. Web 重新构建发布（新增「账单与订阅」页，`NEXT_PUBLIC_CLOUD_API_URL` 不变）
-5. 验证：`pnpm --filter @myagent/cloud-relay smoke:billing`（本地 34 项断言）；线上 `curl $RELAY/v1/billing/plans`
+5. 本地运行 `pnpm --filter @myagent/cloud-relay smoke:billing` 和 `node scripts/agent-model-smoke.mjs`。上线后用登录账号验证目录、实际工具调用和扣点。
 
 ## 六、已知边界
 

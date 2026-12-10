@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import { createServer, type Server } from "node:http";
+import os from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
 import { WebSocketServer, WebSocket } from "ws";
@@ -22,27 +23,77 @@ import {
   commitWorktreeChanges,
   createWorktree,
   discardWorktree,
+  listWorktrees,
+  removeWorktreeDir,
   repoRootOf,
   worktreeDiff,
+  worktreeRootOf,
   type WorktreeInfo
 } from "../sandbox/git-worktree.js";
 import { PtySandboxRunner } from "../sandbox/pty-runner.js";
+import { TerminalManager } from "../terminal/sessions.js";
+import {
+  draftCommitMessage,
+  draftPullRequest,
+  gitCommit,
+  gitDiffText,
+  gitPush,
+  gitStatus,
+  prCreate,
+  prStatus
+} from "../git/integration.js";
 import { BackgroundJobManager } from "../sandbox/background-jobs.js";
 import { KeepAwake } from "../system/keep-awake.js";
 import { notifyDesktop } from "../system/notify.js";
 import { Semaphore } from "../system/semaphore.js";
 import { createQueueTools } from "../system/queue-tools.js";
 import { requireAttachments, saveAttachment } from "../system/attachments.js";
-import { installPlugin, listPlugins, uninstallPlugin } from "../system/plugins.js";
+import { installPlugin, listPlugins, setPluginEnabled, uninstallPlugin } from "../system/plugins.js";
 import { buildMemoryContext } from "../system/memory-context.js";
-import { createEntry, deleteEntry, listDir, readFile, renameEntry, writeFile } from "../system/fs-ops.js";
+import { buildDirectives } from "../system/directives.js";
+import { createEntry, deleteEntry, listDir, openExternal, readFile, renameEntry, writeFile } from "../system/fs-ops.js";
 import { buildAccountOverview } from "../system/account.js";
+import { buildUsageStats } from "../system/usage.js";
+import { maybeGenerateMemories } from "../system/memory-auto.js";
+import { transcribeAudio, voiceChannelStatus } from "../system/voice.js";
+import { runHooks } from "../system/hooks.js";
+import { runProjectEnv } from "../system/project-env.js";
+import { decideApproval } from "../sandbox/policy.js";
+import { createComputerUseTools, detectComputerPermissions, frontAppBundleId, type ComputerActionType } from "../sandbox/computer-use.js";
 import { cloudSession } from "../system/cloud-session.js";
+import { engineSettings } from "../system/settings.js";
+import { remoteManager } from "../system/remote.js";
+import { importExternalSession, scanExternalSessions, type ExternalTool } from "../system/history-import.js";
 
 interface PendingApproval {
   resolve: (decision: ApprovalDecision) => void;
   taskId: string;
   timer?: NodeJS.Timeout;
+}
+
+/** 给工具的 execute 包一层：记录调用次数（用量分析「工具活动」）+ 跑 pre/post-tool 钩子；统计失败不影响工具本身 */
+function countToolCalls(entry: any, taskId: string, name: string, cwd: string) {
+  if (!entry || typeof entry.execute !== "function") return entry;
+  const execute = entry.execute.bind(entry);
+  return {
+    ...entry,
+    execute: async (...args: unknown[]) => {
+      // pre-tool 钩子失败 → 阻断本次工具调用（钩子默认关闭，开启即视为用户接受这层保护）
+      const pre = runHooks("pre-tool", { taskId, cwd, toolName: name });
+      if (!pre.ok) {
+        return { error: `pre-tool 钩子失败，已阻止调用 ${name}: ${pre.failure?.command} → ${pre.failure?.reason}` };
+      }
+      try {
+        daemonDb.recordToolCall(taskId, name);
+      } catch {
+        /* 统计写库失败不应阻断任务 */
+      }
+      const result = await execute(...args);
+      const post = runHooks("post-tool", { taskId, cwd, toolName: name });
+      if (!post.ok) console.error(`[Hooks] post-tool 钩子失败（任务 ${taskId} · ${name}）: ${post.failure?.reason}`);
+      return result;
+    }
+  };
 }
 
 const CHAT_SYSTEM_PROMPT =
@@ -110,15 +161,18 @@ export class DaemonControlHub {
   private clients = new Set<WebSocket>();
   /** 已完成连接级鉴权的 socket -> 会话 Token（未初始化密码时所有连接视为已鉴权） */
   private authedSockets = new Map<WebSocket, string>();
+  /** 远程操作配对进来的连接：配对即授权（能力范围由远程同步范围白名单约束） */
+  private trustedSockets = new WeakSet<WebSocket>();
   private pendingApprovals = new Map<string, PendingApproval>();
   private activeChats = new Map<string, ActiveChat>();
   private ptyRunner: PtySandboxRunner;
+  private terminals: TerminalManager;
   private orchestrator: MultiExpertDagOrchestrator;
   private jobManager: BackgroundJobManager;
   private keepAwake = new KeepAwake();
   private eventCountSincePrune = 0;
-  /** 全局任务并发上限；超出的任务排队等待槽位 */
-  private taskSemaphore = new Semaphore(daemonConfig.maxConcurrentTasks);
+  /** 全局任务并发上限；超出的任务排队等待槽位（随设置页「速度」动态调整） */
+  private taskSemaphore = new Semaphore(engineSettings.get().execution.maxConcurrentTasks);
   /** 运行/排队中的任务 -> 取消控制器与启动状态 */
   private activeTasks = new Map<string, { controller: AbortController; started: boolean }>();
   /** 认领客户端 -> 其认领且尚未开跑的任务；断线时释放回共享队列 */
@@ -184,6 +238,9 @@ export class DaemonControlHub {
       (taskId, chunk) => this.broadcast({ type: "pty.stdout", taskId, chunk }),
       (req) => this.requestApproval(req)
     );
+    // 交互式终端：输出以事件流广播；进程退出时兜底清理，避免遗留 PTY 子进程
+    this.terminals = new TerminalManager((event) => this.broadcast(event));
+    process.on("exit", () => this.terminals.closeAll());
     // 后台长命令 job：与任务共用防休眠引用计数
     this.jobManager = new BackgroundJobManager(
       (event) => this.broadcast(event),
@@ -193,10 +250,12 @@ export class DaemonControlHub {
       broadcast: (event) => this.broadcast(event),
       getAllSystemTools: (workspaceRoot, taskId, abortSignal) => {
         const fsTools = createWorkspaceTools(workspaceRoot, taskId, (req) => this.requestApproval(req), abortSignal);
-        return {
+        const tools = {
           ...fsTools,
           "pty.execCommand": this.ptyRunner.createExecTool(workspaceRoot, taskId, this.jobManager, abortSignal),
           ...this.jobManager.createTools(workspaceRoot, taskId),
+          // 电脑操控（设置页「电脑操控」）：开关关闭 / 未授权应用 / 未审批都会在工具内部拒绝
+          ...createComputerUseTools(taskId, (req) => this.requestApproval(req), abortSignal, workspaceRoot),
           ...createQueueTools(
             {
               spawn: (p) => this.spawnSubTask(p),
@@ -205,9 +264,19 @@ export class DaemonControlHub {
             workspaceRoot,
             taskId
           )
-        } as Record<SystemToolName, any>;
+        } as Record<string, any>;
+        // 统一在这里包一层：记录工具调用次数（用量分析「工具活动」）+ 跑工具钩子，统计失败不影响执行
+        return Object.fromEntries(
+          Object.entries(tools).map(([name, entry]) => [name, countToolCalls(entry, taskId, name, workspaceRoot)])
+        ) as Record<SystemToolName, any>;
       }
     });
+    // 设置页改动即时生效：并发上限调整到信号量；始终阻止休眠时立刻持有 caffeinate
+    engineSettings.onChange((settings) => {
+      this.taskSemaphore.setLimit(settings.execution.maxConcurrentTasks);
+      this.keepAwake.setAlways(settings.connection.keepAwakeAlways);
+    });
+    this.keepAwake.setAlways(engineSettings.get().connection.keepAwakeAlways);
     this.bindEvents();
   }
 
@@ -236,8 +305,11 @@ export class DaemonControlHub {
   /**
    * 连接是否已鉴权。未设置访问密码前保持开放接入（兼容历史 Web / CLI）；
    * 设置后必须 login / verify，且会话 Token 过期即失效。
+   * 经远程操作配对进来的连接（attachClient({ trusted: true })）视为已授权：
+   * 配对码由桌面端本人生成、中继已校验同一云账号，能力范围另由同步范围白名单约束。
    */
   private isAuthed(ws: WebSocket): boolean {
+    if (this.trustedSockets.has(ws)) return true;
     if (authService.isOpenAccess()) return true;
     const token = this.authedSockets.get(ws);
     if (!token) return false;
@@ -246,6 +318,15 @@ export class DaemonControlHub {
       return false;
     }
     return true;
+  }
+
+  /**
+   * 接入一条非 WebSocket 传输的连接（远程操作配对客户端）。
+   * 与 stdio 虚拟客户端同路：直接向 wss 投递 connection 事件，RPC 分发逻辑完全复用。
+   */
+  public attachClient(client: WebSocket, opts?: { trusted?: boolean; remoteAddress?: string }) {
+    if (opts?.trusted) this.trustedSockets.add(client);
+    this.wss.emit("connection", client, { socket: { remoteAddress: opts?.remoteAddress ?? "virtual" } });
   }
 
   /**
@@ -392,7 +473,8 @@ export class DaemonControlHub {
     });
     const hasImages = history.some((m) => m.images && m.images.length > 0);
     const memory = buildMemoryContext();
-    const system = memory ? `${CHAT_SYSTEM_PROMPT}\n\n${memory}` : CHAT_SYSTEM_PROMPT;
+    const directives = buildDirectives();
+    const system = [CHAT_SYSTEM_PROMPT, memory, directives].filter(Boolean).join("\n\n");
 
     let routed: { endpointId: string; logicalModelId: string } | null = null;
     let assistantText = "";
@@ -466,7 +548,7 @@ export class DaemonControlHub {
   public requestApproval(params: {
     taskId: string;
     riskLevel: "medium" | "high";
-    actionType: "pty.execCommand" | "fs.writeFile";
+    actionType: "pty.execCommand" | "fs.writeFile" | ComputerActionType;
     summary: string;
     payload: { command?: string; filePath?: string; unifiedDiff?: string };
   }): Promise<ApprovalDecision> {
@@ -478,6 +560,30 @@ export class DaemonControlHub {
       summary: params.summary,
       payload: params.payload
     });
+
+    // 电脑操控动作一律强制人工确认：审批策略「从不询问」也不放行
+    const forced = params.actionType.startsWith("computer.");
+    // 审批策略（设置页「构成」）：自动放行也要落审计并广播结论，客户端不弹审批卡片
+    const outcome = forced
+      ? { decision: "ask" as const, reason: "电脑操控强制审批" }
+      : decideApproval({
+          actionType: params.actionType as "pty.execCommand" | "fs.writeFile",
+          riskLevel: params.riskLevel,
+          command: params.payload.command,
+          filePath: params.payload.filePath
+        });
+    if (outcome.decision === "allow") {
+      daemonDb.resolveApproval(approvalId, true, `policy:${engineSettings.get().approval.policy}`);
+      this.broadcast({
+        type: "approval.resolved",
+        approvalId,
+        taskId: params.taskId,
+        approved: true,
+        auto: true,
+        reason: outcome.reason
+      });
+      return Promise.resolve({ approved: true });
+    }
 
     this.broadcast({
       type: "approval.required",
@@ -493,11 +599,12 @@ export class DaemonControlHub {
     return new Promise<ApprovalDecision>((resolve) => {
       const pending: PendingApproval = { resolve, taskId: params.taskId };
       // 中风险审批超时自动拒绝，避免后台任务被永久卡死；高风险始终等待人工决策
-      if (params.riskLevel === "medium" && daemonConfig.approvalTimeoutMs > 0) {
+      const approvalTimeoutMs = engineSettings.get().approval.timeoutMs;
+      if (params.riskLevel === "medium" && approvalTimeoutMs > 0) {
         pending.timer = setTimeout(() => {
-          console.log(`[Daemon] 审批 ${approvalId} 超时（${daemonConfig.approvalTimeoutMs}ms），自动视为拒绝`);
+          console.log(`[Daemon] 审批 ${approvalId} 超时（${approvalTimeoutMs}ms），自动视为拒绝`);
           this.resolveApproval(approvalId, false, "timeout");
-        }, daemonConfig.approvalTimeoutMs);
+        }, approvalTimeoutMs);
       }
       this.pendingApprovals.set(approvalId, pending);
     });
@@ -534,6 +641,8 @@ export class DaemonControlHub {
       ws.on("close", () => {
         this.clients.delete(ws);
         this.authedSockets.delete(ws);
+        // ws 模式下最后一个客户端断开：交互式终端失去宿主，统一关闭避免遗留 PTY 子进程
+        if (this.transport === "ws" && this.clients.size === 0) this.terminals.closeAll();
         // 该客户端断开时终止其名下所有进行中的对话流，避免空转烧 Token
         for (const [chatId, chat] of this.activeChats) {
           if (chat.owner === ws) chat.controller.abort();
@@ -612,12 +721,112 @@ export class DaemonControlHub {
                 result: {
                   status: "alive",
                   mode: daemonConfig.mode,
-                  sandboxMode: daemonConfig.sandboxMode,
+                  sandboxMode: engineSettings.get().sandbox.mode,
                   ts: Date.now(),
                   auth: authService.status(this.isAuthed(ws))
                 }
               })
             );
+          } else if (method === "system.diagnostics") {
+            // 设置页「构成 → 诊断」：版本、路径、当前档位与模型通道健康度（不含任何密钥）
+            const settings = engineSettings.get();
+            ws.send(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id,
+                result: {
+                  daemonVersion: DAEMON_VERSION,
+                  appVersion: APP_VERSION,
+                  platform: `${os.platform()} ${os.arch()}`,
+                  node: process.version,
+                  homeDir: daemonConfig.homeDir,
+                  dbPath: daemonConfig.dbPath,
+                  expertsDir: daemonConfig.expertsDir,
+                  settingsPath: engineSettings.filePath,
+                  settingsError: engineSettings.getLastError(),
+                  sandbox: settings.sandbox,
+                  approvalPolicy: settings.approval.policy,
+                  hooksEnabled: settings.hooks.enabled,
+                  counts: {
+                    tasks: daemonDb.listTasks(1000).length,
+                    archivedTasks: daemonDb.listArchivedTasks(1000).length,
+                    memories: daemonDb.listMemories().length,
+                    plugins: daemonDb.listPlugins().length,
+                    projects: daemonDb.listProjects().length
+                  },
+                  endpoints: modelPool.getSnapshot().endpoints.map((ep) => ({
+                    endpointId: ep.endpointId,
+                    logicalModelId: ep.logicalModelId,
+                    providerType: ep.providerType,
+                    enabled: ep.enabled,
+                    status: ep.status
+                  }))
+                }
+              })
+            );
+          } else if (method === "voice.transcribe") {
+            // 桌面端录音 → 文字（识别通道与密钥都在引擎侧，渲染层拿不到 API Key）
+            const res = await transcribeAudio({
+              audioBase64: String(params.audioBase64 || ""),
+              mimeType: typeof params.mimeType === "string" ? params.mimeType : undefined,
+              language: typeof params.language === "string" ? params.language : undefined
+            });
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: res }));
+          } else if (method === "computer.frontApp") {
+            // 设置页「电脑操控 → 添加当前应用」用：只读查询前台应用 bundle id
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { bundleId: frontAppBundleId() } }));
+          } else if (method === "system.selfcheck") {
+            // 设置页运行时自检：语音识别通道 / 视觉通道是否真的可用（不发起任何模型请求）
+            const snap = modelPool.getSnapshot();
+            const enabledByModel = new Map<string, string[]>();
+            for (const ep of snap.endpoints) {
+              if (!ep.enabled || ep.providerType === "official-cloud") continue;
+              enabledByModel.set(ep.logicalModelId, [...(enabledByModel.get(ep.logicalModelId) ?? []), ep.endpointId]);
+            }
+            const visionModels = snap.logicalModels.filter((m) => m.capabilities.includes("vision"));
+            const visionReady = visionModels.filter((m) => (enabledByModel.get(m.id)?.length ?? 0) > 0);
+            ws.send(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id,
+                result: {
+                  voice: voiceChannelStatus(),
+                  vision: {
+                    ok: visionReady.length > 0,
+                    detail:
+                      visionReady.length > 0
+                        ? `可用视觉通道：${visionReady.map((m) => m.displayName ?? m.id).join("、")}`
+                        : "没有可用的视觉通道：截图画面描述与图片附件分析会失败，请在模型池里启用一个支持视觉的模型"
+                  },
+                  checkedAt: Date.now()
+                }
+              })
+            );
+          } else if (method === "computer.permissions") {
+            // 设置页「电脑操控 → 一键测试」：跑真实探针（读前台应用 + 截一张图）并回传失败原因
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: detectComputerPermissions() }));
+          } else if (method === "settings.get") {
+            ws.send(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id,
+                result: {
+                  settings: engineSettings.get(),
+                  overrides: engineSettings.getOverrides(),
+                  defaults: engineSettings.getDefaults(),
+                  path: engineSettings.filePath,
+                  error: engineSettings.getLastError()
+                }
+              })
+            );
+          } else if (method === "settings.update") {
+            const settings = engineSettings.update(params.patch);
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { settings, overrides: engineSettings.getOverrides() } }));
+          } else if (method === "settings.reset") {
+            const settings = engineSettings.reset(params.scope ? String(params.scope) : undefined);
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { settings, overrides: engineSettings.getOverrides() } }));
+          } else if (method === "settings.export") {
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: engineSettings.export() }));
           } else if (method === "experts.list") {
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: expertRegistry.listExperts() }));
           } else if (method === "experts.save") {
@@ -704,7 +913,20 @@ export class DaemonControlHub {
             if (chat && chat.owner === ws) chat.controller.abort();
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { cancelled: Boolean(chat) } }));
           } else if (method === "chat.sessions") {
-            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: daemonDb.listChatSessions(Number(params.limit || 100)) }));
+            const limit = Number(params.limit || 100);
+            ws.send(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id,
+                result: params.archived ? daemonDb.listArchivedChatSessions(limit) : daemonDb.listChatSessions(limit)
+              })
+            );
+          } else if (method === "chat.archiveSession" || method === "chat.restoreSession") {
+            const sessionId = String(params.sessionId || "");
+            if (!daemonDb.getChatSession(sessionId)) throw new Error(`会话不存在: ${sessionId}`);
+            const archived = method === "chat.archiveSession";
+            const ok = daemonDb.setChatSessionArchived(sessionId, archived);
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { sessionId, archived, updated: ok } }));
           } else if (method === "chat.history") {
             const sessionId = String(params.sessionId || "");
             if (!daemonDb.getChatSession(sessionId)) throw new Error(`会话不存在: ${sessionId}`);
@@ -756,6 +978,10 @@ export class DaemonControlHub {
             const res = uninstallPlugin(String(params.pluginId || ""));
             this.broadcast({ type: "plugin.uninstalled", pluginId: String(params.pluginId), expertIds: res.expertIds });
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: res }));
+          } else if (method === "plugin.toggle") {
+            const info = setPluginEnabled(String(params.pluginId || ""), Boolean(params.enabled));
+            this.broadcast({ type: "plugin.toggled", pluginId: info.id, enabled: info.enabled });
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: info }));
           } else if (method === "memory.list") {
             const projectPath = params.projectPath ? path.resolve(String(params.projectPath)) : undefined;
             const botId = params.botId ? String(params.botId) : undefined;
@@ -928,7 +1154,8 @@ export class DaemonControlHub {
                 }
                 const memory = buildMemoryContext(path.resolve(group.project_path), bot.id);
                 const persona = bot.persona ? `【你的角色设定（Soul）】\n${bot.persona}\n\n` : "";
-                const effectivePrompt = `${persona}${memory ? `${memory}\n\n` : ""}${groupCtx}【群聊任务指令】${content}`;
+                const directives = buildDirectives();
+                const effectivePrompt = `${persona}${memory ? `${memory}\n\n` : ""}${directives ? `${directives}\n\n` : ""}${groupCtx}【群聊任务指令】${content}`;
                 const modelSelection = bot.preferred_model_id ? { preferredModelId: bot.preferred_model_id, strict: false } : undefined;
                 const status = this.launchTask(taskId, effectivePrompt, worktree?.worktreePath ?? group.project_path, bot.expert_id, modelSelection, 1, []);
                 dispatches.push({ botId: bot.id, botName: bot.name, taskId, status });
@@ -969,16 +1196,43 @@ export class DaemonControlHub {
             const result = deleteEntry(String(params.path || ""), Boolean(params.recursive));
             this.broadcast({ type: "fs.changed", path: result.path, kind: "delete" });
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result }));
+          } else if (method === "fs.openExternal") {
+            // 用户在编辑器里显式发起：用设置页配置的外部应用（或系统默认程序）打开文件
+            const result = openExternal(String(params.path || ""), typeof params.app === "string" ? params.app : undefined);
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result }));
           } else if (method === "account.overview") {
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: buildAccountOverview() }));
+          } else if (method === "usage.stats") {
+            const days = Math.max(1, Math.min(365, Number(params.days ?? 30) || 30));
+            const taskId = params.taskId ? String(params.taskId) : undefined;
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: buildUsageStats(days, taskId) }));
           } else if (method === "cloud.status") {
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: cloudSession.status() }));
           } else if (method === "cloud.session") {
             // 桌面端登录云账号后把会话交给本机引擎：云网关官方模型随之可用（无需设备接入凭证）
             const status = cloudSession.set(String(params.cloudUrl ?? ""), params.session ?? null);
             await modelPool.syncCloudModels();
+            // 账号变化会影响远程操作：换号后旧配对作废并按新账号重连
+            await remoteManager.handleCloudSessionChanged();
             this.broadcast({ type: "models.updated" });
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: status }));
+          } else if (method === "history.scan") {
+            // 设置页「导入」：扫描 Claude Code / Cursor 的本地会话历史（只读）
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: scanExternalSessions() }));
+          } else if (method === "history.import") {
+            const tool = String(params.tool || "") as ExternalTool;
+            const result = importExternalSession(tool, String(params.id || ""));
+            this.broadcast({ type: "chat.imported", sessionId: result.sessionId });
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result }));
+          } else if (method === "remote.status") {
+            // 设置页「连接 → 远程操作」：开关 / 中继连接态 / 已配对设备
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: await remoteManager.status() }));
+          } else if (method === "remote.pair") {
+            // 生成一次性限时配对码 + 端到端密钥（密钥只在返回的链接 # 片段里，不经过中继）
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: await remoteManager.pair() }));
+          } else if (method === "remote.revoke") {
+            const result = await remoteManager.revoke(String(params.pairingId || ""));
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result }));
           } else if (method === "approval.resolve") {
             const ok = this.resolveApproval(
               String(params.approvalId),
@@ -993,7 +1247,9 @@ export class DaemonControlHub {
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: daemonDb.listPendingApprovals() }));
           } else if (method === "task.list") {
             const limit = Number(params.limit || 50);
-            const rows = daemonDb.listTasks(limit) as (TaskRow & { attachmentIdsJson?: string | null })[];
+            const rows = (params.archived ? daemonDb.listArchivedTasks(limit) : daemonDb.listTasks(limit)) as (TaskRow & {
+              attachmentIdsJson?: string | null;
+            })[];
             const tasks = rows.map((r) => {
               const execution = daemonDb.getTaskRound(r.id, r.round);
               return {
@@ -1005,6 +1261,24 @@ export class DaemonControlHub {
               };
             });
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: tasks }));
+          } else if (method === "task.archive" || method === "task.unarchive") {
+            const taskId = String(params.taskId || "");
+            const task = daemonDb.getTask(taskId);
+            if (!task) throw new Error(`任务不存在: ${taskId}`);
+            const archiving = method === "task.archive";
+            if (archiving && (task.status === "running" || task.status === "queued" || this.activeTasks.has(taskId))) {
+              throw new Error("任务仍在执行或排队中，请先等它结束或取消后再归档");
+            }
+            // 归档时按设置清掉「已应用」的工作树目录（分支保留，可恢复）
+            if (archiving && engineSettings.get().worktrees.deleteOnArchive && task.worktreePath && task.worktreeState === "applied") {
+              try {
+                removeWorktreeDir(repoRootOf(task.workspacePath), task.worktreePath);
+              } catch (err) {
+                console.error(`[Daemon] 归档清理工作树失败（任务 ${taskId}）: ${String(err)}`);
+              }
+            }
+            const ok = daemonDb.setTaskArchived(taskId, archiving);
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { taskId, archived: archiving, updated: ok } }));
           } else if (method === "job.list") {
             const jobs = daemonDb.listJobs(params.taskId ? String(params.taskId) : undefined, Number(params.limit || 50));
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: jobs }));
@@ -1013,6 +1287,60 @@ export class DaemonControlHub {
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: res }));
           } else if (method === "job.kill") {
             const res = this.jobManager.kill(String(params.jobId || ""));
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: res }));
+          } else if (method === "terminal.create") {
+            const info = this.terminals.create({
+              cwd: typeof params.cwd === "string" ? params.cwd : undefined,
+              cols: params.cols as number | undefined,
+              rows: params.rows as number | undefined,
+              shell: typeof params.shell === "string" ? params.shell : undefined
+            });
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: info }));
+          } else if (method === "terminal.input") {
+            const ok = this.terminals.input(String(params.terminalId || ""), String(params.data ?? ""));
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { ok } }));
+          } else if (method === "terminal.resize") {
+            const ok = this.terminals.resize(String(params.terminalId || ""), Number(params.cols), Number(params.rows));
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { ok } }));
+          } else if (method === "terminal.close") {
+            const ok = this.terminals.close(String(params.terminalId || ""));
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { ok } }));
+          } else if (method === "terminal.list") {
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { terminals: this.terminals.list() } }));
+          } else if (method === "git.status") {
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: gitStatus(String(params.cwd || "")) }));
+          } else if (method === "git.diff") {
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { diff: gitDiffText(String(params.cwd || "")) } }));
+          } else if (method === "git.commitMessage") {
+            const res = await draftCommitMessage(String(params.cwd || ""), typeof params.modelId === "string" ? params.modelId : undefined);
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: res }));
+          } else if (method === "git.commit") {
+            const res = gitCommit(String(params.cwd || ""), String(params.message || ""), { all: params.all !== false });
+            this.broadcast({ type: "git.changed", cwd: String(params.cwd || ""), kind: "commit" });
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: res }));
+          } else if (method === "git.push") {
+            const res = gitPush(String(params.cwd || ""), {
+              remote: typeof params.remote === "string" ? params.remote : undefined,
+              branch: typeof params.branch === "string" ? params.branch : undefined,
+              setUpstream: params.setUpstream !== false
+            });
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: res }));
+          } else if (method === "git.prDraft") {
+            const res = await draftPullRequest(String(params.cwd || ""), {
+              base: typeof params.base === "string" ? params.base : undefined,
+              modelId: typeof params.modelId === "string" ? params.modelId : undefined
+            });
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: res }));
+          } else if (method === "git.prStatus") {
+            const res = prStatus(String(params.cwd || ""), params.pr ? Number(params.pr) : undefined);
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: res }));
+          } else if (method === "git.prCreate") {
+            const res = prCreate(String(params.cwd || ""), {
+              title: String(params.title || ""),
+              body: String(params.body || ""),
+              base: typeof params.base === "string" ? params.base : undefined,
+              draft: Boolean(params.draft)
+            });
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: res }));
           } else if (method === "task.events") {
             // 断线续传：按全局 seq 补拉错过的事件；taskId 可选（不传则拉全部任务）
@@ -1025,7 +1353,8 @@ export class DaemonControlHub {
           } else if (method === "task.start") {
             const taskId = `task_${randomUUID().slice(0, 8)}`;
             const prompt = String(params.prompt || "");
-            const workspace = String(params.workspace || process.cwd());
+            // 项目外任务目录：桌面端未给目录时落到系统主目录（设置页「项目外任务目录」留空的兜底）
+            const workspace = String(params.workspace || "").trim() || os.homedir();
             const expertId = params.expertId ? String(params.expertId) : undefined;
             const isolation = params.isolation === "worktree" ? "worktree" : "local";
             const attachmentIds = Array.isArray(params.attachmentIds) ? params.attachmentIds.map(String) : [];
@@ -1040,7 +1369,8 @@ export class DaemonControlHub {
             // 派发即注册项目：侧栏多项目列表与任务分组共用同一事实来源
             const projectPath = path.resolve(workspace);
             const memory = buildMemoryContext(projectPath);
-            const effectivePrompt = memory ? `${memory}\n\n【任务指令】${prompt}` : prompt;
+            const directives = buildDirectives();
+            const effectivePrompt = [memory, directives, `【任务指令】${prompt}`].filter(Boolean).join("\n\n");
             if (!daemonDb.listProjects().some((p) => p.path === projectPath)) {
               const name = path.basename(projectPath);
               daemonDb.addProject(projectPath, name);
@@ -1086,8 +1416,20 @@ export class DaemonControlHub {
             if (!prompt) throw new Error("追加内容不能为空");
             const task = daemonDb.getTask(taskId);
             if (!task) throw new Error(`任务不存在: ${taskId}`);
-            if (this.activeTasks.has(taskId) || task.status === "running" || task.status === "queued") {
-              throw new Error("任务正在执行中，请等待本轮完成后再追加上下文");
+            const active = this.activeTasks.has(taskId) || task.status === "running" || task.status === "queued";
+            if (active) {
+              // 执行中：设置页「追问行为」为排队时入队，本轮结束后自动续跑；否则维持原语义
+              if (engineSettings.get().followUp.mode !== "queue") {
+                throw new Error("任务正在执行中，请等待本轮完成后再追加上下文（或在设置里把追问行为改为「执行中排队」）");
+              }
+              const expertId = params.expertId ? String(params.expertId) : undefined;
+              const attachmentIds = Array.isArray(params.attachmentIds) ? params.attachmentIds.map(String) : [];
+              if (attachmentIds.length > 0) requireAttachments(attachmentIds);
+              const modelChoice = params.modelChoice !== undefined ? TaskModelChoiceSchema.parse(params.modelChoice) : undefined;
+              const position = daemonDb.enqueueFollowUp(taskId, { prompt, expertId, attachmentIds, modelChoice });
+              this.broadcast({ type: "task.follow_up_queued", taskId, prompt, position });
+              ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { taskId, queued: true, position } }));
+              return;
             }
             if (task.isolation === "worktree" && task.worktreeState === "discarded") {
               throw new Error("该任务的隔离工作树已丢弃，无法续跑，请新建任务");
@@ -1109,7 +1451,7 @@ export class DaemonControlHub {
                 : undefined;
             const memory = buildMemoryContext(path.resolve(task.workspacePath));
             const enrichedPrompt = this.buildFollowUpContext(task, prompt, task.round + 1);
-            const effectivePrompt = memory ? `${memory}\n\n${enrichedPrompt}` : enrichedPrompt;
+            const effectivePrompt = [memory, buildDirectives(), enrichedPrompt].filter(Boolean).join("\n\n");
             const round = daemonDb.queueTaskFollowUp(taskId, task.round, {
               prompt: effectivePrompt, expertId, attachmentIds, modelChoice, modelSelection
             });
@@ -1151,8 +1493,44 @@ export class DaemonControlHub {
             if (res.applied) {
               daemonDb.setTaskWorktreeState(task.id, "applied");
               this.broadcast({ type: "worktree.applied", taskId: task.id, branch: task.branchName, changedFiles: res.changedFiles });
+              // 设置页「Worktrees → 自动清理」：应用完成后按保留数量清掉旧工作树目录（分支保留）
+              if (engineSettings.get().worktrees.autoCleanup) {
+                try {
+                  this.pruneWorktrees(info.repoRoot);
+                } catch (err) {
+                  console.error(`[Daemon] 工作树自动清理失败（不影响本次应用）: ${String(err)}`);
+                }
+              }
             }
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: res }));
+          } else if (method === "worktree.list") {
+            const repoRoot = repoRootOf(String(params.cwd || ""));
+            const tasks = [...daemonDb.listTasks(500), ...daemonDb.listArchivedTasks(500)] as TaskRow[];
+            const real = (target: string) => {
+              try {
+                return fs.realpathSync(target);
+              } catch {
+                return path.resolve(target);
+              }
+            };
+            const byPath = new Map(
+              tasks.filter((t) => t.worktreePath).map((t) => [real(t.worktreePath!), t] as const)
+            );
+            const items = listWorktrees(repoRoot).map((item) => {
+              const task = byPath.get(real(item.worktreePath));
+              return {
+                ...item,
+                taskId: task?.id ?? null,
+                taskStatus: task?.status ?? null,
+                worktreeState: task?.worktreeState ?? null,
+                exists: fs.existsSync(item.worktreePath)
+              };
+            });
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { repoRoot, worktrees: items } }));
+          } else if (method === "worktree.prune") {
+            const repoRoot = repoRootOf(String(params.cwd || ""));
+            const keep = params.keep === undefined ? undefined : Number(params.keep);
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: this.pruneWorktrees(repoRoot, keep) }));
           } else if (method === "worktree.discard") {
             const task = this.requireWorktreeTask(String(params.taskId || ""));
             if (task.status === "running" || task.status === "queued" || this.activeTasks.has(task.id)) {
@@ -1262,7 +1640,7 @@ export class DaemonControlHub {
     void this.ready.then((ok) => {
       if (ok) {
         const listenDesc = this.transport === "stdio" ? "stdio（桌面端托管，零端口）" : `ws://${daemonConfig.host}:${daemonConfig.port}`;
-        console.log(`🚀 [Agent Daemon] 启动成功 | 模式: ${daemonConfig.mode} | 沙箱: ${daemonConfig.sandboxMode} | 传输: ${listenDesc}`);
+        console.log(`🚀 [Agent Daemon] 启动成功 | 模式: ${daemonConfig.mode} | 沙箱: ${engineSettings.get().sandbox.mode} | 传输: ${listenDesc}`);
         // 启动稍后恢复消化持久化积压队列（等 index.ts 的重启清理先完成）
         setTimeout(() => void modelPool.syncOfficialModels().then(() => this.pumpQueue()), 500);
       }
@@ -1274,7 +1652,7 @@ export class DaemonControlHub {
    * 触发点：入队 / 任务终态释放槽位 / 认领释放 / daemon 启动恢复。
    */
   private pumpQueue() {
-    if (!daemonConfig.queueAutoDispatch) return;
+    if (!engineSettings.get().execution.queueAutoDispatch) return;
     while (this.taskSemaphore.available > 0) {
       const claimed = daemonDb.claimNextTask("auto", [...this.activeTasks.keys()], true);
       if (!claimed) break;
@@ -1390,7 +1768,7 @@ export class DaemonControlHub {
   ): "queued" | "accepted" {
     const controller = new AbortController();
     this.activeTasks.set(taskId, { controller, started: false });
-    const willQueue = this.taskSemaphore.available === 0;
+    const willQueue = this.taskSemaphore.available <= 0;
     daemonDb.updateTaskStatus(taskId, willQueue ? "queued" : "running");
     if (willQueue) {
       this.broadcast({ type: "task.queued", taskId, position: this.taskSemaphore.queueLength + 1 });
@@ -1422,6 +1800,16 @@ export class DaemonControlHub {
             modelId: modelSelection.actualModelName
           });
         }
+        // 项目初始化脚本（设置页「环境」）：失败 / 超时直接让任务失败，避免在环境没就绪时继续执行
+        const env = runProjectEnv(executionRoot);
+        if (!env.ok) {
+          throw new Error(`项目初始化脚本失败（${env.projectPath}）：${env.reason}\n${env.output}`.trim());
+        }
+        // pre-task 钩子（设置页「钩子」）：失败即阻断本轮
+        const pre = runHooks("pre-task", { taskId, cwd: executionRoot });
+        if (!pre.ok) {
+          throw new Error(`pre-task 钩子失败：${pre.failure?.command} → ${pre.failure?.reason}\n${pre.output}`.trim());
+        }
         let finalPrompt = prompt;
         if (attachmentIds.length > 0) {
           const rows = requireAttachments(attachmentIds);
@@ -1439,14 +1827,15 @@ export class DaemonControlHub {
             this.finishTask(taskId, "cancelled");
           } else {
             console.error(`[Daemon] 任务 ${taskId} 异常: ${String(err)}`);
-            this.finishTask(taskId, "failed");
-          }
+            this.finishTask(taskId, "failed");          }
         })
         .finally(() => {
           this.activeTasks.delete(taskId);
           this.taskSemaphore.release();
           // 槽位空出后立即尝试派发共享队列中的积压任务
           this.pumpQueue();
+          // 排队中的追问：清场之后起下一轮（必须在 activeTasks 清理之后，否则新轮次会被旧 finally 误删）
+          void this.continueQueuedFollowUp(taskId);
         });
     });
     return willQueue ? "queued" : "accepted";
@@ -1549,10 +1938,73 @@ export class DaemonControlHub {
     };
   }
 
+  /**
+   * 清理旧工作树目录（设置页「Worktrees」）：
+   * - 只动「已应用 / 已丢弃 / 任务已不存在」的目录，运行中与未应用的一律跳过；
+   * - 按任务更新时间保留最近 keep 个，keep = 0 表示不清理；
+   * - 只删目录、保留分支，提交仍可通过分支恢复。
+   */
+  private pruneWorktrees(repoRoot: string, keepOverride?: number): { removed: string[]; skipped: string[] } {
+    const keep = keepOverride ?? engineSettings.get().worktrees.keep;
+    const removed: string[] = [];
+    const skipped: string[] = [];
+    if (keep <= 0) return { removed, skipped };
+
+    const root = worktreeRootOf(repoRoot);
+    // git 报的是真实路径（macOS 的 /var → /private/var），任务记录与工作树列表都 realpath 后再比
+    const real = (target: string) => {
+      try {
+        return fs.realpathSync(target);
+      } catch {
+        return path.resolve(target);
+      }
+    };
+    const tasks = [...daemonDb.listTasks(500), ...daemonDb.listArchivedTasks(500)] as TaskRow[];
+    const byPath = new Map(tasks.filter((t) => t.worktreePath).map((t) => [real(t.worktreePath!), t]));
+    const realRoot = real(root);
+    const items = listWorktrees(repoRoot)
+      .map((item) => ({ ...item, worktreePath: real(item.worktreePath) }))
+      .filter((item) => item.worktreePath.startsWith(realRoot + path.sep));
+
+    const candidates = items.filter((item) => {
+      const task = byPath.get(item.worktreePath);
+      if (!task) return true;
+      if (task.status === "running" || task.status === "queued") return false;
+      return task.worktreeState === "applied" || task.worktreeState === "discarded";
+    });
+    candidates.sort(
+      (a, b) => (byPath.get(b.worktreePath)?.updatedAt ?? 0) - (byPath.get(a.worktreePath)?.updatedAt ?? 0)
+    );
+
+    for (const item of items) {
+      if (!candidates.includes(item)) skipped.push(item.worktreePath);
+    }
+    for (const item of candidates.slice(keep)) {
+      try {
+        if (removeWorktreeDir(repoRoot, item.worktreePath)) removed.push(item.worktreePath);
+      } catch (err) {
+        console.error(`[Daemon] 清理工作树失败 ${item.worktreePath}: ${String(err)}`);
+        skipped.push(item.worktreePath);
+      }
+    }
+    return { removed, skipped };
+  }
+
   private finishTask(taskId: string, status: "completed" | "failed" | "cancelled") {
+    // post-task 钩子（设置页「钩子」）：只记录结果，不改变任务终态
+    const task = daemonDb.getTask(taskId);
+    if (task) {
+      const post = runHooks("post-task", { taskId, cwd: task.worktreePath ?? task.workspacePath });
+      if (!post.ok) console.error(`[Hooks] post-task 钩子失败（任务 ${taskId}）: ${post.failure?.reason}`);
+    }
+    // 取消即丢弃排队中的追问；否则若队列里还有追问，本轮不进终态，交给 continueQueuedFollowUp 起下一轮
+    if (status === "cancelled") daemonDb.clearQueuedFollowUps(taskId);
+    const continueNext =
+      status !== "cancelled" &&
+      engineSettings.get().followUp.mode === "queue" &&
+      daemonDb.countQueuedFollowUps(taskId) > 0;
     // worktree 隔离任务：终态时把工作树变更自动提交到任务分支，供变更面板审查与应用
     try {
-      const task = daemonDb.getTask(taskId);
       if (task?.isolation === "worktree" && task.worktreeState === "active" && task.worktreePath && fs.existsSync(task.worktreePath)) {
         const info = this.worktreeInfoOf(task);
         const res = commitWorktreeChanges(info, `myagent(${taskId}): ${task.prompt.slice(0, 60)}`);
@@ -1570,16 +2022,62 @@ export class DaemonControlHub {
     }
     daemonDb.updateTaskStatus(taskId, status);
     this.keepAwake.release();
+    if (continueNext) {
+      // 状态先落终态（queueTaskFollowUp 要求非 running/queued），后续轮次由 continueQueuedFollowUp 接手
+      return;
+    }
     this.broadcast({ type: "task.finished", taskId, status });
+    // 记忆自动生成（设置页「个性化」）：后台提炼，失败只记日志，不影响任务终态
+    if (status === "completed") {
+      void maybeGenerateMemories(taskId).then((added) => {
+        if (added > 0) this.broadcast({ type: "memory.updated" });
+      });
+    }
     if (!this.hasOnlineClients()) {
       const label = status === "completed" ? "已完成" : status === "cancelled" ? "已取消" : "执行失败";
       notifyDesktop("MyAgent 任务结束", `任务 ${taskId} ${label}，打开面板查看详情`);
     }
   }
 
+  /** 排队追问续跑：取出最早一条追问，按同任务续跑语义起下一轮（本轮结束后自动触发） */
+  private async continueQueuedFollowUp(taskId: string) {
+    if (engineSettings.get().followUp.mode !== "queue") return;
+    const next = daemonDb.shiftQueuedFollowUp(taskId);
+    if (!next) return;
+    const task = daemonDb.getTask(taskId);
+    if (!task) return;
+    const worktreeGone =
+      task.isolation === "worktree" && (task.worktreeState === "discarded" || !task.worktreePath || !fs.existsSync(task.worktreePath));
+    if (worktreeGone) {
+      daemonDb.clearQueuedFollowUps(taskId);
+      return;
+    }
+    try {
+      const attachmentIds = next.attachmentIds ?? [];
+      const modelChoice = next.modelChoice ?? daemonDb.getTaskRound(taskId, task.round)?.modelChoice;
+      const modelSelection: TaskModelSelection | undefined = modelChoice
+        ? await modelPool.selectTaskModel(modelChoice, attachmentIds.length > 0)
+        : undefined;
+      const memory = buildMemoryContext(path.resolve(task.workspacePath));
+      const enrichedPrompt = this.buildFollowUpContext(task, next.prompt, task.round + 1);
+      const effectivePrompt = [memory, buildDirectives(), enrichedPrompt].filter(Boolean).join("\n\n");
+      const round = daemonDb.queueTaskFollowUp(taskId, task.round, {
+        prompt: effectivePrompt,
+        expertId: next.expertId,
+        attachmentIds,
+        modelChoice,
+        modelSelection
+      });
+      this.broadcast({ type: "task.follow_up", taskId, prompt: next.prompt, round });
+      this.launchTask(taskId, effectivePrompt, task.worktreePath ?? task.workspacePath, next.expertId, modelSelection, round, attachmentIds);
+    } catch (err) {
+      console.error(`[Daemon] 排队追问续跑失败（任务 ${taskId}）: ${String(err)}`);
+      this.broadcast({ type: "task.finished", taskId, status: "failed" });
+    }
+  }
+
   /** 是否有已鉴权的在线客户端（决定是否需要发系统通知兜底提醒） */
-  private hasOnlineClients(): boolean {
-    for (const client of this.clients) {
+  private hasOnlineClients(): boolean {    for (const client of this.clients) {
       if (client.readyState === WebSocket.OPEN && this.isAuthed(client)) return true;
     }
     return false;

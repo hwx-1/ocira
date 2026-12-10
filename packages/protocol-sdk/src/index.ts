@@ -5,3 +5,6 @@ export * from "./rpc.js";
 export * from "./auth.js";
 export * from "./billing.js";
 export * from "./cloud.js";
+export * from "./remote.js";
+export * from "./git.js";
+export * from "./settings.js";

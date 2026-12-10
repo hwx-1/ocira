@@ -37,9 +37,9 @@ export function App() {
   }
 
   return (
-    <>
+    <div className="flex h-screen flex-col overflow-hidden">
       <UpdateBanner />
-      {screen}
-    </>
+      <div className="min-h-0 flex-1">{screen}</div>
+    </div>
   );
 }

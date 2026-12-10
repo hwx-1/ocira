@@ -5,6 +5,8 @@ import chokidar from "chokidar";
 import type { CoreTool } from "ai";
 import { ExpertConfigSchema, type ExpertConfig, type SystemToolName } from "@myagent/protocol-sdk";
 import { daemonConfig } from "../config.js";
+import { daemonDb } from "../db/sqlite.js";
+import { engineSettings } from "../system/settings.js";
 
 export class ExpertRegistry {
   private experts = new Map<string, ExpertConfig>();
@@ -91,11 +93,27 @@ export class ExpertRegistry {
   }
 
   public getExpert(id: string): ExpertConfig | undefined {
+    if (this.disabledExpertIds().has(id)) return undefined;
     return this.experts.get(id);
   }
 
   public listExperts(): ExpertConfig[] {
-    return Array.from(this.experts.values());
+    const disabled = this.disabledExpertIds();
+    return Array.from(this.experts.values()).filter((expert) => !disabled.has(expert.id));
+  }
+
+  /**
+   * 被停用的专家 id：插件单独停用，或设置页「插件 → 全局许可」关闭时的全部插件专家。
+   * 每次读取都重新算一遍：设置页改动后立即对后续路由生效。
+   */
+  private disabledExpertIds(): Set<string> {
+    const disabled = new Set<string>();
+    const allowAll = engineSettings.get().plugins.allowAll;
+    for (const row of daemonDb.listPlugins()) {
+      if (allowAll && row.enabled !== 0) continue;
+      for (const id of JSON.parse(row.expert_ids) as string[]) disabled.add(id);
+    }
+    return disabled;
   }
 
   public filterToolsForExpert(

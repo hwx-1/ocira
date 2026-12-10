@@ -8,7 +8,9 @@
   "permissions": [
     "core:default",
     "updater:default",
+    "global-shortcut:default",
     "process:allow-restart",
+    "dialog:allow-open",
     {
       "identifier": "http:default",
       "allow": [{ "url": "https://**" }]

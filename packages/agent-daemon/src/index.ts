@@ -5,6 +5,7 @@ import { daemonConfig } from "./config.js";
 import { daemonDb } from "./db/sqlite.js";
 import { modelPool } from "./model-pool/gateway.js";
 import { DaemonControlHub } from "./transport/ws-server.js";
+import { remoteManager } from "./system/remote.js";
 
 const pidFile = path.join(daemonConfig.homeDir, "daemon.pid");
 const lockFile = path.join(daemonConfig.homeDir, "engine.lock");
@@ -93,6 +94,8 @@ async function bootstrap() {
   }
 
   const hub = new DaemonControlHub(transport);
+  // 远程操作：把 hub 交给远程管理器（设置页开关打开时它才会连中继）
+  remoteManager.attachHub(hub);
   const started = await hub.ready;
   if (!started) {
     // 端口已被占用：已有 daemon 实例在运行，本进程静默退出（单实例保护）

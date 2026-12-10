@@ -1,0 +1,33 @@
+import React, { createContext, useContext } from "react";
+import type { CloudSession } from "@myagent/protocol-sdk";
+import type { DaemonSettingsState } from "../../hooks/useDaemonSettings";
+import type { DesktopPrefs } from "../../lib/prefs";
+import type { AccountOverview } from "../../lib/workspace-types";
+
+export interface SettingsContextValue {
+  /** 引擎设置（settings.* RPC） */
+  daemon: DaemonSettingsState;
+  /** 本机设备级偏好（localStorage） */
+  prefs: DesktopPrefs;
+  updatePrefs: (patch: Partial<DesktopPrefs>) => void;
+  /** 引擎是否已连接：未连接时引擎设置只读 */
+  connected: boolean;
+  overview: AccountOverview | null;
+  session: CloudSession | null;
+  onRefreshLocal: () => void;
+  onManageModels: () => void;
+  onLogout: () => void;
+  onOpenWeb: () => void;
+}
+
+const SettingsContext = createContext<SettingsContextValue | null>(null);
+
+export function SettingsProvider({ value, children }: { value: SettingsContextValue; children: React.ReactNode }) {
+  return <SettingsContext.Provider value={value}>{children}</SettingsContext.Provider>;
+}
+
+export function useSettings(): SettingsContextValue {
+  const value = useContext(SettingsContext);
+  if (!value) throw new Error("useSettings 只能在设置页内使用");
+  return value;
+}

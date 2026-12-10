@@ -5,6 +5,12 @@
  */
 
 import type { TaskModelChoice, TaskModelOption } from "@myagent/protocol-sdk";
+import {
+  DEFAULT_ENGINE_SETTINGS,
+  deepMerge,
+  resolveEngineSettings,
+  type EngineSettingsOverrides
+} from "@myagent/protocol-sdk";
 
 type Listener = ((ev: { data?: string }) => void) | null;
 
@@ -37,6 +43,7 @@ interface MockTask {
   modelChoice?: TaskModelChoice;
   modelName?: string;
   modelSource?: TaskModelOption["source"];
+  archivedAt?: number | null;
 }
 
 const now = Date.now();
@@ -171,11 +178,20 @@ const experts = [
 
 const taskModels: TaskModelOption[] = [
   { id: "ep-demo-fast", displayName: "日常 Agent", source: "official", actualModelName: "agent-fast",
+    logicalModelId: "claude-sonnet",
+    upstreamModelIds: ["glm-5.3"],
     capabilities: ["tool_use", "structured_output"], priceTier: "low", enabled: true, available: true,
     pricing: { input_per_1k: 1, output_per_1k: 3 } },
   { id: "ep-demo-vision", displayName: "视觉 Agent", source: "official", actualModelName: "agent-vision",
+    logicalModelId: "deepseek-v3",
+    upstreamModelIds: ["deepseek-v4.1-flash"],
     capabilities: ["vision", "tool_use", "structured_output"], priceTier: "standard", enabled: true, available: true,
-    pricing: { input_per_1k: 2, output_per_1k: 8 } }
+    pricing: { input_per_1k: 2, output_per_1k: 8 } },
+  // 目录层「待激活」：内置模型还没配通道时的展示（禁选 + 引导去模型池配 Key）
+  { id: "pending:glm-flash", displayName: "GLM-4 Flash", source: "official", actualModelName: "glm-flash",
+    logicalModelId: "glm-flash",
+    capabilities: ["fast"], priceTier: "free", enabled: false, available: false,
+    unavailableReason: "待激活：去模型池配 Key" }
 ];
 
 const snapshot = {
@@ -291,13 +307,13 @@ const projects: { path: string; name: string; createdAt: number }[] = [
 
 const attachments = new Map<string, { id: string; name: string; mimeType: string; size: number; createdAt: number }>();
 
-const plugins: { id: string; name: string; version: string; description: string; expertIds: string[]; source: string; createdAt: number }[] = [];
+const plugins: { id: string; name: string; version: string; description: string; expertIds: string[]; source: string; enabled: boolean; createdAt: number }[] = [];
 
 const memories: { id: string; scope: "global" | "project" | "bot"; projectPath: string | null; botId?: string | null; content: string; createdAt: number; updatedAt: number }[] = [
   { id: "mem_demo01", scope: "global", projectPath: null, botId: null, content: "回复与提交信息统一使用中文", createdAt: now - 3_600_000, updatedAt: now - 3_600_000 }
 ];
 
-interface MockChatSession { id: string; title: string; createdAt: number; updatedAt: number }
+interface MockChatSession { id: string; title: string; createdAt: number; updatedAt: number; archivedAt?: number | null }
 interface MockChatMessage { id: number; sessionId: string; role: "user" | "assistant"; content: string; images?: string[]; createdAt: number }
 const chatSessions: MockChatSession[] = [
   { id: "cs_demo01", title: "如何给 Vite 项目加 PWA", createdAt: now - 7_200_000, updatedAt: now - 7_000_000 }
@@ -361,6 +377,9 @@ let mockCloud: { linked: boolean; cloudUrl: string; email?: string; displayName?
   cloudUrl: ""
 };
 
+/** 引擎设置（settings.* RPC）的预览态：只在内存里保存用户改过的键 */
+let mockSettings: EngineSettingsOverrides = {};
+
 function mockCloudStatus() {
   return { ...mockCloud };
 }
@@ -368,7 +387,185 @@ function mockCloudStatus() {
 function handleRpc(method: string, params: Record<string, unknown>, socket: FakeDaemonSocket): unknown {
   switch (method) {
     case "system.ping":
-      return { status: "alive", mode: "personal", ts: Date.now() };
+      return { status: "alive", mode: "personal", sandboxMode: mockSettings.sandbox?.mode ?? DEFAULT_ENGINE_SETTINGS.sandbox.mode, ts: Date.now() };
+    case "system.diagnostics": {
+      const settings = resolveEngineSettings(mockSettings);
+      return {
+        daemonVersion: "0.2.9-mock",
+        appVersion: "0.2.9",
+        platform: "darwin arm64",
+        node: "v22.0.0",
+        homeDir: "~/.myagent",
+        dbPath: "~/.myagent/agent-daemon.db",
+        expertsDir: "~/.myagent/experts",
+        settingsPath: "~/.myagent/settings.json",
+        settingsError: null,
+        sandbox: settings.sandbox,
+        approvalPolicy: settings.approval.policy,
+        hooksEnabled: settings.hooks.enabled,
+        counts: { tasks: tasks.length, archivedTasks: tasks.filter((t) => t.archivedAt).length, memories: memories.length, plugins: plugins.length, projects: projects.length },
+        endpoints: [
+          { endpointId: "ep-demo-official", logicalModelId: "claude-sonnet", providerType: "official-cloud", enabled: true, status: "healthy" },
+          { endpointId: "ep-demo-personal", logicalModelId: "glm-flash", providerType: "openai-compatible", enabled: true, status: "degraded" }
+        ]
+      };
+    }
+    case "voice.transcribe":
+      // 预览环境不真的识别：回一段固定文本，方便验证「录音 → 文本进输入框」链路
+      return { text: "这是语音输入的预览文本", via: "endpoint", endpointId: "ep-demo-official" };
+    case "computer.frontApp":
+      return { bundleId: "com.google.Chrome" };
+    case "computer.permissions":
+      // 预览环境没有真实系统权限：给出明确原因而不是假装通过
+      return {
+        supported: true,
+        accessibility: { ok: false, reason: "预览模式：无法检测系统「辅助功能」权限" },
+        screenRecording: { ok: false, reason: "预览模式：无法检测系统「屏幕录制」权限" },
+        frontApp: "com.google.Chrome"
+      };
+    case "system.selfcheck":
+      return {
+        voice: { ok: true, channel: "endpoint", detail: "ep-demo-official" },
+        vision: { ok: true, detail: "可用视觉通道：Claude Sonnet" },
+        checkedAt: Date.now()
+      };
+    case "remote.status":
+      return {
+        enabled: resolveEngineSettings(mockSettings).remote.enabled,
+        cloudLinked: true,
+        cloudUrl: "https://cloud.example.com",
+        hostId: "host_demo",
+        deviceName: "演示设备",
+        connected: false,
+        lastError: "预览模式：不会真的连接云中继",
+        pairings: []
+      };
+    case "remote.pair":
+      return {
+        pairingId: "pair_demo",
+        code: "DEMO1234",
+        expiresAt: Date.now() + 300_000,
+        url: "https://cloud.example.com/v1/remote/pair?code=DEMO1234#k=demo"
+      };
+    case "remote.revoke":
+      return { revoked: true };
+    case "history.scan":
+      return {
+        tools: [
+          {
+            tool: "claude-code",
+            available: true,
+            detail: "~/.claude/projects（预览数据）",
+            sessions: [
+              {
+                tool: "claude-code",
+                id: "demo-session",
+                title: "演示会话",
+                projectPath: "/Users/demo/project",
+                messageCount: 12,
+                updatedAt: Date.now() - 3600_000,
+                imported: false
+              }
+            ]
+          },
+          { tool: "cursor", available: false, detail: "预览模式：不会读取本机 Cursor 数据文件", sessions: [] }
+        ]
+      };
+    case "history.import":
+      return { sessionId: "cs_ext_demo", imported: true, messageCount: 12, title: "Claude Code · 演示会话" };
+    case "worktree.list":
+      return {
+        repoRoot: String(params.cwd ?? ""),
+        worktrees: tasks
+          .filter((t) => t.worktreePath)
+          .map((t) => ({
+            worktreePath: t.worktreePath!,
+            branch: t.branchName,
+            taskId: t.id,
+            taskStatus: t.status,
+            worktreeState: t.worktreeState,
+            exists: true
+          }))
+      };
+    case "worktree.prune":
+      return { removed: [], skipped: [] };
+    case "settings.get":
+      return {
+        settings: resolveEngineSettings(mockSettings),
+        overrides: mockSettings,
+        defaults: DEFAULT_ENGINE_SETTINGS,
+        path: "~/.myagent/settings.json",
+        error: null
+      };
+    case "settings.update":
+      mockSettings = deepMerge(mockSettings, params.patch ?? {}) as EngineSettingsOverrides;
+      return { settings: resolveEngineSettings(mockSettings), overrides: mockSettings };
+    case "settings.reset": {
+      const scope = params.scope ? String(params.scope) : "";
+      if (scope) {
+        const next = { ...mockSettings } as Record<string, unknown>;
+        delete next[scope];
+        mockSettings = next as EngineSettingsOverrides;
+      } else {
+        mockSettings = {};
+      }
+      return { settings: resolveEngineSettings(mockSettings), overrides: mockSettings };
+    }
+    case "settings.export":
+      return {
+        path: "~/.myagent/settings.json",
+        content: JSON.stringify(mockSettings, null, 2),
+        overrides: mockSettings
+      };
+    case "usage.stats": {
+      const days = Math.max(1, Math.min(365, Number(params.days ?? 30) || 30));
+      const daily: Array<{ date: string; requests: number; inputTokens: number; outputTokens: number }> = [];
+      const today = new Date();
+      today.setHours(0, 0, 0, 0);
+      for (let i = days - 1; i >= 0; i--) {
+        const d = new Date(today.getTime() - i * 86_400_000);
+        const pad = (n: number) => String(n).padStart(2, "0");
+        const date = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+        const seed = (d.getDate() * 7 + d.getMonth() * 13) % 10;
+        daily.push(
+          seed === 0
+            ? { date, requests: 0, inputTokens: 0, outputTokens: 0 }
+            : { date, requests: 4 + seed * 3, inputTokens: 12_000 * seed, outputTokens: 3_400 * seed }
+        );
+      }
+      const sum = (key: "requests" | "inputTokens" | "outputTokens") => daily.reduce((n, d) => n + d[key], 0);
+      return {
+        days,
+        taskId: params.taskId ? String(params.taskId) : null,
+        totals: {
+          requests: sum("requests"),
+          inputTokens: sum("inputTokens"),
+          outputTokens: sum("outputTokens"),
+          cachedInputTokens: Math.round(sum("inputTokens") * 0.12),
+          successRate: 0.97
+        },
+        daily,
+        byModel: [
+          { key: "claude-sonnet", requests: 42, inputTokens: 310_000, outputTokens: 88_000 },
+          { key: "glm-flash", requests: 96, inputTokens: 210_400, outputTokens: 41_200 },
+          { key: "deepseek-v3", requests: 18, inputTokens: 64_000, outputTokens: 19_000 }
+        ],
+        bySource: [
+          { key: "task", requests: 88, inputTokens: 420_000, outputTokens: 96_000 },
+          { key: "chat", requests: 60, inputTokens: 152_000, outputTokens: 44_000 },
+          { key: "git", requests: 8, inputTokens: 12_400, outputTokens: 8_200 }
+        ],
+        tools: [
+          { key: "fs.readFile", requests: 64, inputTokens: 0, outputTokens: 0 },
+          { key: "pty.execCommand", requests: 31, inputTokens: 0, outputTokens: 0 },
+          { key: "fs.writeFile", requests: 17, inputTokens: 0, outputTokens: 0 },
+          { key: "fs.searchCode", requests: 12, inputTokens: 0, outputTokens: 0 }
+        ],
+        streakDays: 5,
+        activeDays: daily.filter((d) => d.requests > 0).length,
+        longestSessionMs: 3_780_000
+      };
+    }
     case "auth.status":
       return { initialized: false, authenticated: true, mode: "personal" };
     case "auth.verify":
@@ -392,7 +589,19 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
       return mockCloudStatus();
     }
     case "task.list":
-      return tasks.map(({ events: _events, ...rest }) => rest);
+      return tasks
+        .filter((t) => (params.archived ? Boolean(t.archivedAt) : !t.archivedAt))
+        .map(({ events: _events, ...rest }) => rest);
+    case "task.archive":
+    case "task.unarchive": {
+      const task = tasks.find((t) => t.id === String(params.taskId ?? ""));
+      if (!task) throw new Error(`任务不存在: ${String(params.taskId ?? "")}`);
+      if (method === "task.archive" && (task.status === "running" || task.status === "queued")) {
+        throw new Error("任务仍在执行或排队中，请先等它结束或取消后再归档");
+      }
+      task.archivedAt = method === "task.archive" ? Date.now() : null;
+      return { taskId: task.id, archived: method === "task.archive", updated: true };
+    }
     case "task.events": {
       const taskId = String(params.taskId ?? "");
       const sinceSeq = Number(params.sinceSeq ?? 0);
@@ -410,6 +619,8 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
       return experts;
     case "models.snapshot":
       return snapshot;
+    case "models.fetchRemoteModels":
+      return { ok: true, models: ["deepseek-v4.1-flash", "glm-5.3-flash", "kimi-k3"], message: "读取到 3 个型号" };
     case "models.addPersonal":
       taskModels.push({
         id: "ep-demo-personal-" + taskModels.length, source: "byok",
@@ -634,11 +845,18 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
     }
     case "plugin.list":
       return plugins;
+    case "plugin.toggle": {
+      const plugin = plugins.find((p) => p.id === String(params.pluginId ?? ""));
+      if (!plugin) throw new Error(`插件不存在: ${String(params.pluginId ?? "")}`);
+      plugin.enabled = Boolean(params.enabled);
+      broadcast({ type: "plugin.toggled", pluginId: plugin.id, enabled: plugin.enabled });
+      return plugin;
+    }
     case "plugin.install": {
       const source = String(params.source ?? "").trim();
       if (!source) throw new Error("安装来源不能为空");
       const id = (source.split("/").pop() || "plugin").replace(/\.zip$/i, "").toLowerCase().replace(/[^a-z0-9-_]+/g, "-");
-      const info = { id, name: id, version: "1.0.0", description: "示例技能包（mock）：包含 1 个专家", expertIds: [`${id}-expert`], source, createdAt: Date.now() };
+      const info = { id, name: id, version: "1.0.0", description: "示例技能包（mock）：包含 1 个专家", expertIds: [`${id}-expert`], source, enabled: true, createdAt: Date.now() };
       const idx = plugins.findIndex((p) => p.id === id);
       if (idx >= 0) plugins[idx] = info;
       else plugins.push(info);
@@ -693,8 +911,16 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
     }
     case "chat.sessions":
       return chatSessions
+        .filter((s) => (params.archived ? Boolean(s.archivedAt) : !s.archivedAt))
         .map((s) => ({ ...s, messageCount: chatMessages.filter((m) => m.sessionId === s.id).length }))
         .sort((a, b) => b.updatedAt - a.updatedAt);
+    case "chat.archiveSession":
+    case "chat.restoreSession": {
+      const s = chatSessions.find((x) => x.id === String(params.sessionId ?? ""));
+      if (!s) throw new Error(`会话不存在: ${String(params.sessionId ?? "")}`);
+      s.archivedAt = method === "chat.archiveSession" ? Date.now() : null;
+      return { sessionId: s.id, archived: method === "chat.archiveSession", updated: true };
+    }
     case "chat.history": {
       const sessionId = String(params.sessionId ?? "");
       if (!chatSessions.some((s) => s.id === sessionId)) throw new Error(`会话不存在: ${sessionId}`);
@@ -970,6 +1196,9 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
       broadcast({ type: "fs.changed", path: p, kind: "delete" });
       return { deleted: true, path: p };
     }
+    case "fs.openExternal":
+      // 预览环境不真的拉起外部应用，只回显会用什么打开
+      return { opened: true, path: String(params.path ?? ""), app: String(params.app || "system") };
     case "account.overview":
       return {
         device: { name: "mock-mac.local", version: "0.2.1", platform: "darwin" },

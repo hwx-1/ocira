@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
+  Archive,
   Bot,
   Brain,
   ChevronDown,
@@ -10,6 +11,7 @@ import {
   FolderOpen,
   FolderPlus,
   GitBranch,
+  GitPullRequest,
   Loader2,
   LogOut,
   MessageSquare,
@@ -18,10 +20,12 @@ import {
   Settings,
   Shapes,
   SquarePen,
+  Terminal,
   Users,
   X
 } from "lucide-react";
 import type { ConnectionState } from "../lib/daemon-rpc";
+import { t, useI18n } from "../lib/i18n";
 import { baseName, relativeTime, type ApprovalItem, type ProjectInfo, type TaskSummary } from "../lib/workspace-types";
 
 interface SidebarProps {
@@ -30,12 +34,17 @@ interface SidebarProps {
   projects: ProjectInfo[];
   selectedId: string | null;
   onSelect: (taskId: string) => void;
+  /** 归档任务（设置页「已归档会话」可恢复） */
+  onArchiveTask?: (taskId: string) => void;
   onNewThread: () => void;
   onOpenExperts: () => void;
   onOpenModels: () => void;
   onOpenChat: () => void;
   onOpenGroups: () => void;
   onOpenFiles: () => void;
+  onOpenWorkspace: () => void;
+  onOpenWorktrees: () => void;
+  onOpenGit: () => void;
   onOpenBots: () => void;
   onOpenPlugins: () => void;
   onOpenMemory: () => void;
@@ -45,6 +54,9 @@ interface SidebarProps {
   chatActive: boolean;
   groupsActive: boolean;
   filesActive: boolean;
+  workspaceActive: boolean;
+  worktreesActive: boolean;
+  gitActive: boolean;
   /** 待审阅的引擎文件改动数量（编辑器角标） */
   filesBadge?: number;
   settingsActive: boolean;
@@ -56,13 +68,51 @@ interface SidebarProps {
   onLogout: () => void;
 }
 
+/** 导航项：图标 + 文案 + 可选角标；激活态用 active 底色，其余 hover 才亮 */
+function NavButton({
+  icon,
+  label,
+  active,
+  title,
+  badge,
+  onClick
+}: {
+  icon: React.ReactNode;
+  label: string;
+  active?: boolean;
+  title?: string;
+  badge?: number;
+  onClick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      title={title}
+      onClick={onClick}
+      className={`flex h-8 w-full items-center gap-2 rounded-lg px-2 text-left text-[13px] ${
+        active ? "bg-active font-semibold text-fg" : "text-fg hover:bg-hover"
+      }`}
+    >
+      <span className="shrink-0 text-fg-muted">{icon}</span>
+      <span className="min-w-0 flex-1 truncate">{label}</span>
+      {badge ? (
+        <span className="shrink-0 rounded-full bg-amber-bg px-1.5 text-[11px] font-medium text-amber" title={`${badge} 处 Agent 改动待审阅`}>
+          {badge}
+        </span>
+      ) : null}
+    </button>
+  );
+}
+
 /** Codex 式左侧栏：新建任务 / 对话 / 专家 / 模型 / 插件 / 记忆 + 多项目分组任务线程 + 底部账户 */
 export function Sidebar(props: SidebarProps) {
   const {
-    tasks, approvals, projects, selectedId, onSelect, onNewThread, onOpenExperts, onOpenModels,
-    onOpenChat, onOpenGroups, onOpenFiles, onOpenBots, onOpenPlugins, onOpenMemory, onOpenSettings, onAddProject, onRemoveProject, chatActive, groupsActive, filesActive, filesBadge, settingsActive,
+    tasks, approvals, projects, selectedId, onSelect, onArchiveTask, onNewThread, onOpenExperts, onOpenModels,
+    onOpenChat, onOpenGroups, onOpenFiles, onOpenWorkspace, onOpenWorktrees, onOpenGit, onOpenBots, onOpenPlugins, onOpenMemory, onOpenSettings, onAddProject, onRemoveProject, chatActive, groupsActive, filesActive, workspaceActive, worktreesActive, gitActive, filesBadge, settingsActive,
     connState, accountName, nickname, accountChip, busy, onLogout
   } = props;
+  // 订阅语言切换（导航文案走 i18n）
+  useI18n();
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
   const [addingProject, setAddingProject] = useState(false);
   const [projectDraft, setProjectDraft] = useState("");
@@ -113,16 +163,16 @@ export function Sidebar(props: SidebarProps) {
 
   const renderStatus = (t: TaskSummary) => {
     if (approvalTaskIds.has(t.id)) {
-      return <span className="status-dot" style={{ background: "#d97706" }} title="等待审批" />;
+      return <span className="h-1.5 w-1.5 rounded-full bg-amber" title="等待审批" />;
     }
-    if (t.status === "running" || t.status === "queued") return <Loader2 size={12} className="spin" color="#8f8f8f" />;
-    if (t.status === "failed") return <span className="status-dot" style={{ background: "#cf222e" }} title="执行失败" />;
-    if (t.status === "cancelled") return <span className="status-dot" style={{ background: "#b8b8b8" }} title="已取消" />;
-    if (t.status === "interrupted") return <span className="status-dot" style={{ background: "#b8b8b8" }} title="已中断" />;
+    if (t.status === "running" || t.status === "queued") return <Loader2 size={12} className="animate-spin text-fg-faint" />;
+    if (t.status === "failed") return <span className="h-1.5 w-1.5 rounded-full bg-red" title="执行失败" />;
+    if (t.status === "cancelled") return <span className="h-1.5 w-1.5 rounded-full bg-fg-faint" title="已取消" />;
+    if (t.status === "interrupted") return <span className="h-1.5 w-1.5 rounded-full bg-fg-faint" title="已中断" />;
     if (t.isolation === "worktree" && t.worktreeState === "active") {
       return (
-        <span title={`隔离工作树: ${t.branchName ?? ""}`} style={{ display: "flex" }}>
-          <GitBranch size={11} color="#8f8f8f" />
+        <span title={`隔离工作树: ${t.branchName ?? ""}`} className="flex">
+          <GitBranch size={11} className="text-fg-faint" />
         </span>
       );
     }
@@ -130,52 +180,52 @@ export function Sidebar(props: SidebarProps) {
   };
 
   return (
-    <aside className="sidebar">
-      <nav className="sidebar-nav">
-        <button type="button" className="nav-item" onClick={onNewThread}>
-          <SquarePen size={15} />
-          <span>新建任务</span>
-        </button>
-        <button type="button" className={`nav-item${chatActive ? " active" : ""}`} onClick={onOpenChat}>
-          <MessageSquare size={15} />
-          <span>对话</span>
-        </button>
-        <button type="button" className={`nav-item${groupsActive ? " active" : ""}`} onClick={onOpenGroups}>
-          <Users size={15} />
-          <span>群聊</span>
-        </button>
-        <button type="button" className={`nav-item${filesActive ? " active" : ""}`} onClick={onOpenFiles} title="编辑器：浏览 / 编辑本机文件与审阅 Agent 改动">
-          <FolderOpen size={15} />
-          <span>编辑器</span>
-          {filesBadge ? <span className="nav-badge" title={`${filesBadge} 处 Agent 改动待审阅`}>{filesBadge}</span> : null}
-        </button>
-        <button type="button" className="nav-item" onClick={onOpenExperts}>
-          <Shapes size={15} />
-          <span>专家库</span>
-        </button>
-        <button type="button" className="nav-item" onClick={onOpenModels}>
-          <Cpu size={15} />
-          <span>模型池</span>
-        </button>
-        <button type="button" className="nav-item" onClick={onOpenPlugins}>
-          <Package size={15} />
-          <span>插件</span>
-        </button>
-        <button type="button" className="nav-item" onClick={onOpenBots}>
-          <Bot size={15} />
-          <span>机器人</span>
-        </button>
-        <button type="button" className="nav-item" onClick={onOpenMemory}>
-          <Brain size={15} />
-          <span>记忆</span>
-        </button>
+    <aside className="flex h-full w-[264px] shrink-0 flex-col border-r border-line bg-sidebar px-2.5 pt-2.5 pb-2 select-none max-[980px]:w-[216px]">
+      <nav className="mb-3.5 flex flex-col gap-px">
+        <NavButton icon={<SquarePen size={15} />} label={t("nav.newTask")} onClick={onNewThread} />
+        <NavButton icon={<MessageSquare size={15} />} label={t("nav.chat")} active={chatActive} onClick={onOpenChat} />
+        <NavButton icon={<Users size={15} />} label={t("nav.groups")} active={groupsActive} onClick={onOpenGroups} />
+        <NavButton
+          icon={<FolderOpen size={15} />}
+          label={t("nav.editor")}
+          active={filesActive}
+          badge={filesBadge}
+          title="编辑器：浏览 / 编辑本机文件与审阅 Agent 改动"
+          onClick={onOpenFiles}
+        />
+        <NavButton
+          icon={<Terminal size={15} />}
+          label={t("nav.workspace")}
+          active={workspaceActive}
+          title="工作区：多标签 + 分屏，可放终端、编辑器与变更审阅"
+          onClick={onOpenWorkspace}
+        />
+        <NavButton
+          icon={<GitBranch size={15} />}
+          label={t("nav.worktrees")}
+          active={worktreesActive}
+          title="并行工作树：一次派发多条隔离任务，逐个审阅 diff 后应用或丢弃"
+          onClick={onOpenWorktrees}
+        />
+        <NavButton
+          icon={<GitPullRequest size={15} />}
+          label={t("nav.git")}
+          active={gitActive}
+          title="Git：AI 提交信息 / 提交 / 推送 / 起草与创建 PR / 回灌失败检查与评审意见"
+          onClick={onOpenGit}
+        />
+        <NavButton icon={<Shapes size={15} />} label={t("nav.experts")} onClick={onOpenExperts} />
+        <NavButton icon={<Cpu size={15} />} label={t("nav.models")} onClick={onOpenModels} />
+        <NavButton icon={<Package size={15} />} label={t("nav.plugins")} onClick={onOpenPlugins} />
+        <NavButton icon={<Bot size={15} />} label={t("nav.bots")} onClick={onOpenBots} />
+        <NavButton icon={<Brain size={15} />} label={t("nav.memory")} onClick={onOpenMemory} />
       </nav>
 
-      <div className="sidebar-section-label">
-        <span>项目</span>
+      <div className="mt-1 mb-1.5 flex items-center justify-between px-2 text-xs text-fg-faint">
+        <span>{t("nav.projects")}</span>
         <button
           type="button"
-          className="icon-btn"
+          className="flex h-[26px] w-[26px] items-center justify-center rounded-md text-fg-muted hover:bg-hover hover:text-fg"
           title="添加项目文件夹"
           onClick={() => {
             setAddingProject((v) => !v);
@@ -187,9 +237,9 @@ export function Sidebar(props: SidebarProps) {
       </div>
 
       {addingProject && (
-        <div style={{ padding: "0 10px 6px" }}>
+        <div className="px-2 pb-1.5">
           <input
-            className="dropdown-input"
+            className="w-full rounded-lg border border-line-strong bg-surface px-2 py-1.5 text-xs text-fg outline-none focus:border-amber-border"
             autoFocus
             placeholder="/path/to/project（绝对路径）"
             value={projectDraft}
@@ -208,28 +258,35 @@ export function Sidebar(props: SidebarProps) {
               if (e.key === "Escape") setAddingProject(false);
             }}
           />
-          {projectError && <div style={{ color: "var(--red)", fontSize: 11, marginTop: 4 }}>{projectError}</div>}
+          {projectError && <div className="mt-1 text-[11px] text-red">{projectError}</div>}
         </div>
       )}
 
-      <div className="sidebar-scroll">
+      <div className="min-h-0 flex-1 overflow-y-auto">
         {groups.length === 0 && (
-          <div className="sidebar-empty">还没有项目。点击上方 + 添加本机项目目录，或直接在下方输入目录派发第一个工程任务。</div>
+          <div className="px-2 py-1.5 text-xs leading-[1.7] text-fg-faint">
+            还没有项目。点击上方 + 添加本机项目目录，或直接在下方输入目录派发第一个工程任务。
+          </div>
         )}
         {groups.map(([path, list]) => {
           const isCollapsed = collapsed.has(path);
           return (
-            <div className="project-group" key={path}>
-              <div className="project-header-row">
-                <button type="button" className="project-header" onClick={() => toggleGroup(path)} title={path}>
-                  {isCollapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
-                  <Folder size={14} />
-                  <span className="project-name">{baseName(path)}</span>
+            <div key={path}>
+              <div className="group flex items-center">
+                <button
+                  type="button"
+                  className="flex h-7 min-w-0 flex-1 items-center gap-1.5 rounded-md px-2 text-left text-xs text-fg-muted hover:bg-hover"
+                  onClick={() => toggleGroup(path)}
+                  title={path}
+                >
+                  {isCollapsed ? <ChevronRight size={13} className="shrink-0" /> : <ChevronDown size={13} className="shrink-0" />}
+                  <Folder size={14} className="shrink-0" />
+                  <span className="min-w-0 truncate">{baseName(path)}</span>
                 </button>
                 {registeredPaths.has(path) && (
                   <button
                     type="button"
-                    className="icon-btn project-remove"
+                    className="mr-1 flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded text-fg-faint opacity-0 hover:bg-hover hover:text-fg group-hover:opacity-100"
                     title="移除项目注册（不删除文件与任务）"
                     onClick={() => void onRemoveProject(path)}
                   >
@@ -238,90 +295,116 @@ export function Sidebar(props: SidebarProps) {
                 )}
               </div>
               {!isCollapsed && list.length === 0 && (
-                <div className="sidebar-empty" style={{ padding: "2px 12px 6px 30px" }}>暂无任务</div>
+                <div className="py-0.5 pr-3 pl-8 text-xs text-fg-faint">暂无任务</div>
               )}
               {!isCollapsed &&
-                list.map((t) => (
-                  <button
-                    type="button"
-                    key={t.id}
-                    className={`thread-row${t.id === selectedId ? " active" : ""}`}
-                    onClick={() => onSelect(t.id)}
-                    title={t.isolation === "worktree" && t.branchName ? `${t.prompt}\n分支: ${t.branchName}` : t.prompt}
-                  >
-                    <span className="thread-status">{renderStatus(t)}</span>
-                    <span className="thread-title">{t.prompt}</span>
-                    <span className="thread-time">{relativeTime(t.createdAt)}</span>
-                  </button>
+                list.map((task) => (
+                  <div key={task.id} className="group relative flex items-center">
+                    <button
+                      type="button"
+                      className={`flex h-7 w-full items-center gap-1.5 rounded-md px-2 text-left text-xs ${
+                        task.id === selectedId ? "bg-active text-fg" : "text-fg-muted hover:bg-hover"
+                      }`}
+                      onClick={() => onSelect(task.id)}
+                      title={
+                        task.isolation === "worktree" && task.branchName
+                          ? `${task.prompt}\n分支: ${task.branchName}`
+                          : task.prompt
+                      }
+                    >
+                      <span className="flex w-3 shrink-0 items-center justify-center">{renderStatus(task)}</span>
+                      <span className="min-w-0 flex-1 truncate">{task.prompt}</span>
+                      <span className="shrink-0 text-[11px] text-fg-faint group-hover:hidden">
+                        {relativeTime(task.createdAt)}
+                      </span>
+                    </button>
+                    {onArchiveTask && (
+                      <button
+                        type="button"
+                        className="absolute right-1 hidden h-5 w-5 items-center justify-center rounded text-fg-faint hover:bg-hover hover:text-fg group-hover:flex"
+                        title={t("archived.archiveTask")}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onArchiveTask(task.id);
+                        }}
+                      >
+                        <Archive size={11} />
+                      </button>
+                    )}
+                  </div>
                 ))}
             </div>
           );
         })}
       </div>
 
-      <div className="sidebar-footer">
-        <div className="conn-row">
-          <span
-            className="status-dot"
-            style={{ background: connState === "open" ? "#1a7f37" : "#cf222e" }}
-          />
-          <span>{connState === "open" ? "本机引擎已连接" : "本机引擎连接断开，重连中…"}</span>
+      <div className="mt-1.5 shrink-0 border-t border-line pt-2">
+        <div className="flex items-center gap-1.5 px-2 py-1 text-xs text-fg-muted">
+          <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${connState === "open" ? "bg-green" : "bg-red"}`} />
+          <span className="min-w-0 truncate">{connState === "open" ? t("nav.engineOnline") : t("nav.engineOffline")}</span>
         </div>
-        <div className="account-wrap" ref={accountWrapRef}>
+        <div className="relative" ref={accountWrapRef}>
           {accountMenuOpen && (
-            <div className="account-menu" role="menu">
+            <div
+              role="menu"
+              className="absolute right-2 bottom-[calc(100%+6px)] left-2 z-[60] rounded-xl border border-line bg-surface p-1 shadow-[0_8px_28px_rgba(0,0,0,0.16)]"
+            >
               <button
                 type="button"
                 role="menuitem"
-                className={`account-menu-item${settingsActive ? " active" : ""}`}
+                className={`flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[12.5px] ${
+                  settingsActive ? "bg-active text-fg" : "text-fg hover:bg-hover"
+                }`}
                 onClick={() => {
                   setAccountMenuOpen(false);
                   onOpenSettings();
                 }}
               >
-                <Settings size={14} />
-                <span>个人设置</span>
+                <Settings size={14} className="shrink-0 text-fg-muted" />
+                <span>{t("nav.settings")}</span>
               </button>
               <button
                 type="button"
                 role="menuitem"
-                className="account-menu-item"
+                className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[12.5px] text-fg hover:bg-hover"
                 onClick={() => {
                   setAccountMenuOpen(false);
                   window.dispatchEvent(new CustomEvent("myagent:check-update"));
                 }}
               >
-                <RefreshCw size={14} />
-                <span>检查应用更新</span>
+                <RefreshCw size={14} className="shrink-0 text-fg-muted" />
+                <span>{t("nav.checkUpdate")}</span>
               </button>
-              <div className="account-menu-sep" />
+              <div className="mx-1.5 my-1 h-px bg-line" />
               <button
                 type="button"
                 role="menuitem"
-                className="account-menu-item danger"
+                className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[12.5px] text-red hover:bg-red-bg disabled:opacity-50"
                 disabled={busy}
                 onClick={() => {
                   setAccountMenuOpen(false);
                   onLogout();
                 }}
               >
-                <LogOut size={14} />
-                <span>退出登录</span>
+                <LogOut size={14} className="shrink-0" />
+                <span>{t("nav.logout")}</span>
               </button>
             </div>
           )}
           <button
             type="button"
-            className="account-row account-button"
+            className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-fg hover:bg-hover"
             title="账户与个人设置"
             onClick={() => setAccountMenuOpen((v) => !v)}
           >
-            <span className="account-avatar">{(nickname || accountName || "M").slice(0, 1).toUpperCase()}</span>
-            <span className="account-name" title={nickname || accountName}>
+            <span className="flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-full bg-active text-[11px] font-semibold text-fg-muted">
+              {(nickname || accountName || "M").slice(0, 1).toUpperCase()}
+            </span>
+            <span className="min-w-0 flex-1 truncate text-[13px]" title={nickname || accountName}>
               {nickname || accountName || "云端账户"}
             </span>
-            <span className="account-chip">{accountChip}</span>
-            <ChevronUp size={13} className={accountMenuOpen ? "" : "account-chevron-closed"} />
+            <span className="shrink-0 rounded-full bg-active px-1.5 py-0.5 text-[10.5px] whitespace-nowrap text-fg-muted">{accountChip}</span>
+            <ChevronUp size={13} className={`shrink-0 text-fg-muted ${accountMenuOpen ? "" : "rotate-180"}`} />
           </button>
         </div>
       </div>

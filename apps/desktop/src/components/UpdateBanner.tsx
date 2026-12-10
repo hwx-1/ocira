@@ -127,38 +127,54 @@ export function UpdateBanner() {
   if ((!isTauri && !isMockPreview) || dismissed || phase === "idle" || phase === "checking") return null;
 
   return (
-    <div className="update-banner" role="status">
+    <div
+      role="status"
+      className="flex shrink-0 items-center justify-center gap-2 border-b border-line bg-subtle px-3 py-1.5 text-[12.5px]"
+    >
       {phase === "available" && update && (
         <>
-          <ArrowUpCircle size={15} color="#d97706" />
-          <span className="update-text">
-            发现新版本 <b>v{update.version}</b>
-            {current && <span className="update-cur">（当前 v{current}）</span>}
+          <ArrowUpCircle size={15} className="shrink-0 text-amber" />
+          <span className="min-w-0 truncate text-fg-muted">
+            发现新版本 <b className="text-fg">v{update.version}</b>
+            {current && <span className="text-[11.5px] text-fg-faint">（当前 v{current}）</span>}
             {update.body ? ` · ${update.body.slice(0, 60)}` : ""}
           </span>
-          <button type="button" className="btn btn-primary" onClick={() => void install()}>
+          <button
+            type="button"
+            className="flex shrink-0 items-center gap-1 rounded-full bg-accent px-3 py-1 text-xs font-medium text-accent-contrast hover:opacity-90"
+            onClick={() => void install()}
+          >
             下载并更新
           </button>
-          <button type="button" className="icon-btn" title="稍后提醒" onClick={() => setDismissed(true)}>
+          <button
+            type="button"
+            className="flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded text-fg-faint hover:bg-hover hover:text-fg"
+            title="稍后提醒"
+            onClick={() => setDismissed(true)}
+          >
             <X size={12} />
           </button>
         </>
       )}
       {phase === "downloading" && (
         <>
-          <Loader2 size={14} className="spin" color="#5d5d5d" />
-          <span className="update-text">正在下载并安装 v{update?.version}…</span>
-          <span className="update-progress">
-            <span className="update-progress-fill" style={{ width: `${percent}%` }} />
+          <Loader2 size={14} className="shrink-0 animate-spin text-fg-muted" />
+          <span className="min-w-0 truncate text-fg-muted">正在下载并安装 v{update?.version}…</span>
+          <span className="h-1.5 w-[140px] shrink-0 overflow-hidden rounded-full bg-active">
+            <span className="block h-full rounded-full bg-accent" style={{ width: `${percent}%` }} />
           </span>
-          <span className="update-cur">{percent}%</span>
+          <span className="shrink-0 text-[11.5px] text-fg-faint">{percent}%</span>
         </>
       )}
       {phase === "ready" && (
         <>
-          <ArrowUpCircle size={15} color="#1a7f37" />
-          <span className="update-text">v{update?.version} 已安装，重启后生效</span>
-          <button type="button" className="btn btn-primary" onClick={() => void restart()}>
+          <ArrowUpCircle size={15} className="shrink-0 text-green" />
+          <span className="min-w-0 truncate text-fg-muted">v{update?.version} 已安装，重启后生效</span>
+          <button
+            type="button"
+            className="flex shrink-0 items-center gap-1 rounded-full bg-accent px-3 py-1 text-xs font-medium text-accent-contrast hover:opacity-90"
+            onClick={() => void restart()}
+          >
             <RefreshCw size={12} />
             立即重启
           </button>
@@ -166,12 +182,20 @@ export function UpdateBanner() {
       )}
       {phase === "error" && (
         <>
-          <X size={14} color="#cf222e" />
-          <span className="update-text">检查更新失败：{error}</span>
-          <button type="button" className="btn" onClick={() => void doCheck(true)}>
+          <X size={14} className="shrink-0 text-red" />
+          <span className="min-w-0 truncate text-fg-muted">检查更新失败：{error}</span>
+          <button
+            type="button"
+            className="flex shrink-0 items-center gap-1 rounded-full border border-line px-3 py-1 text-xs text-fg-muted hover:bg-hover"
+            onClick={() => void doCheck(true)}
+          >
             重试
           </button>
-          <button type="button" className="icon-btn" onClick={() => setDismissed(true)}>
+          <button
+            type="button"
+            className="flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded text-fg-faint hover:bg-hover hover:text-fg"
+            onClick={() => setDismissed(true)}
+          >
             <X size={12} />
           </button>
         </>

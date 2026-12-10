@@ -5,7 +5,6 @@ import {
   baseName,
   relativeTime,
   type ApprovalItem,
-  type BotInfo,
   type GroupMemberState,
   type GroupMessageView,
   type ProjectInfo
@@ -22,16 +21,38 @@ const STATE_LABEL: Record<GroupMemberState, string> = {
   interrupted: "已中断"
 };
 
-const STATE_COLOR: Record<GroupMemberState, string> = {
-  idle: "#b8b8b8",
-  queued: "#8f8f8f",
-  running: "#1a7f37",
-  awaiting_approval: "#d97706",
-  completed: "#1a7f37",
-  failed: "#cf222e",
-  cancelled: "#b8b8b8",
-  interrupted: "#b8b8b8"
+const STATE_DOT: Record<GroupMemberState, string> = {
+  idle: "bg-fg-faint",
+  queued: "bg-fg-muted",
+  running: "bg-green",
+  awaiting_approval: "bg-amber",
+  completed: "bg-green",
+  failed: "bg-red",
+  cancelled: "bg-fg-faint",
+  interrupted: "bg-fg-faint"
 };
+
+const STATE_CHIP: Record<GroupMemberState, string> = {
+  idle: "bg-active text-fg-muted",
+  queued: "bg-active text-fg-muted",
+  running: "bg-green-bg text-green",
+  awaiting_approval: "bg-amber-bg text-amber",
+  completed: "bg-green-bg text-green",
+  failed: "bg-red-bg text-red",
+  cancelled: "bg-active text-fg-muted",
+  interrupted: "bg-active text-fg-muted"
+};
+
+const INPUT =
+  "w-full rounded-lg border border-line-strong bg-surface px-2 py-1.5 text-xs text-fg outline-none focus:border-amber-border";
+const ICON_BTN =
+  "flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded text-fg-faint hover:bg-hover hover:text-fg";
+const CHIP = "inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium whitespace-nowrap";
+const AVATAR = "inline-flex h-5 w-5 flex-none items-center justify-center rounded-md bg-active text-xs";
+const PRIMARY_BTN =
+  "flex items-center justify-center gap-1.5 rounded-full bg-accent px-3 py-1.5 text-[12.5px] font-medium text-accent-contrast hover:opacity-90 disabled:opacity-50";
+const SECONDARY_BTN =
+  "flex items-center justify-center gap-1.5 rounded-full border border-line px-3 py-1.5 text-[12.5px] font-medium text-fg-muted hover:bg-hover disabled:opacity-50";
 
 interface GroupChatViewProps {
   collab: CollabApi;
@@ -115,40 +136,44 @@ export function GroupChatView({ collab, projects, approvals, approvalBusy, onRes
     const bot = m.botId ? botOf.get(m.botId) : undefined;
     if (m.kind === "text" && m.sender === "user") {
       return (
-        <div className="chat-msg user" key={m.id}>
-          <div className="chat-bubble">{m.content}</div>
+        <div className="mx-auto flex w-full max-w-[760px] flex-col items-end gap-1.5" key={m.id}>
+          <div className="rounded-[14px] border border-line bg-hover px-3.5 py-2.5 text-[13.5px] leading-[1.7] break-words whitespace-pre-wrap">
+            {m.content}
+          </div>
         </div>
       );
     }
     if (m.kind === "text" && m.sender === "system") {
       return (
-        <div className="group-system" key={m.id}>
+        <div className="mx-auto my-1.5 max-w-[80%] rounded-full bg-active px-3 py-1 text-center text-[11.5px] text-fg-faint" key={m.id}>
           {m.content}
         </div>
       );
     }
     if (m.kind === "progress") {
       return (
-        <div className="group-progress" key={m.id}>
-          <span className="group-avatar" title={bot?.name}>{bot?.avatar ?? "🤖"}</span>
-          <span className="group-progress-name">{bot?.name ?? "机器人"}</span>
-          <span className="group-progress-text">{m.content}</span>
-          <span className="thread-time">{relativeTime(m.createdAt)}</span>
+        <div className="my-0.5 flex items-center gap-1.5 rounded-lg bg-subtle px-2.5 py-1 text-xs text-fg-muted" key={m.id}>
+          <span className={AVATAR} title={bot?.name}>{bot?.avatar ?? "🤖"}</span>
+          <span className="flex-none font-semibold text-fg">{bot?.name ?? "机器人"}</span>
+          <span className="min-w-0 flex-1 truncate">{m.content}</span>
+          <span className="shrink-0 text-[11px] text-fg-faint">{relativeTime(m.createdAt)}</span>
         </div>
       );
     }
     if (m.kind === "result") {
       const status = (m.meta?.status as GroupMemberState) ?? "completed";
       return (
-        <div className="group-result" key={m.id}>
-          <span className="group-avatar" title={bot?.name}>{bot?.avatar ?? "🤖"}</span>
-          <span className="group-progress-name">{bot?.name ?? "机器人"}</span>
-          <span className="chip" style={{ background: `${STATE_COLOR[status]}1a`, color: STATE_COLOR[status] }}>
-            {STATE_LABEL[status] ?? status}
-          </span>
-          <span className="group-progress-text">{m.content}</span>
+        <div className="my-1.5 flex items-center gap-1.5 rounded-[10px] border border-line bg-surface px-2.5 py-2 text-[12.5px]" key={m.id}>
+          <span className={AVATAR} title={bot?.name}>{bot?.avatar ?? "🤖"}</span>
+          <span className="flex-none font-semibold text-fg">{bot?.name ?? "机器人"}</span>
+          <span className={`${CHIP} ${STATE_CHIP[status] ?? STATE_CHIP.completed}`}>{STATE_LABEL[status] ?? status}</span>
+          <span className="min-w-0 flex-1 truncate text-fg-muted">{m.content}</span>
           {m.taskId && (
-            <button type="button" className="btn" style={{ marginLeft: "auto" }} onClick={() => onOpenTask(m.taskId!)}>
+            <button
+              type="button"
+              className="ml-auto flex shrink-0 items-center gap-1 rounded-full border border-line px-2.5 py-1 text-xs text-fg-muted hover:bg-hover"
+              onClick={() => onOpenTask(m.taskId!)}
+            >
               查看任务
             </button>
           )}
@@ -160,58 +185,58 @@ export function GroupChatView({ collab, projects, approvals, approvalBusy, onRes
     const pending = pendingApprovalIds.has(approvalId);
     const busy = approvalBusy[approvalId];
     return (
-      <div className="group-approval" key={m.id}>
-        <div className="group-approval-head">
-          <span className="group-avatar">{bot?.avatar ?? "🤖"}</span>
-          <span className="group-progress-name">{bot?.name ?? "机器人"}</span>
-          <span className="chip chip-amber">等待人工审批</span>
-          <div className="spacer" />
-          <span className="thread-time">{relativeTime(m.createdAt)}</span>
+      <div className="my-1.5 rounded-[10px] border border-amber-border bg-amber-bg p-3" key={m.id}>
+        <div className="mb-1.5 flex items-center gap-1.5">
+          <span className={AVATAR}>{bot?.avatar ?? "🤖"}</span>
+          <span className="flex-none font-semibold text-fg">{bot?.name ?? "机器人"}</span>
+          <span className={`${CHIP} bg-surface text-amber`}>等待人工审批</span>
+          <div className="flex-1" />
+          <span className="shrink-0 text-[11px] text-fg-faint">{relativeTime(m.createdAt)}</span>
         </div>
-        <div className="lc-sub" style={{ whiteSpace: "pre-wrap" }}>{m.content}</div>
-        {m.meta?.command && <code className="group-approval-cmd">$ {m.meta.command}</code>}
+        <div className="text-xs leading-[1.6] whitespace-pre-wrap text-fg-muted">{m.content}</div>
+        {m.meta?.command && <code className="mt-1.5 block rounded-md border border-line bg-surface px-2 py-1 font-code text-[11.5px] text-fg-muted">$ {m.meta.command}</code>}
         {pending ? (
-          <div style={{ display: "flex", gap: 6, marginTop: 8 }}>
-            <button type="button" className="btn btn-primary" disabled={Boolean(busy)} onClick={() => onResolve(approvalId, true)}>
-              {busy === "approve" ? <Loader2 size={13} className="spin" /> : <Check size={13} />}
+          <div className="mt-2 flex gap-1.5">
+            <button type="button" className={PRIMARY_BTN} disabled={Boolean(busy)} onClick={() => onResolve(approvalId, true)}>
+              {busy === "approve" ? <Loader2 size={13} className="animate-spin" /> : <Check size={13} />}
               允许执行
             </button>
-            <button type="button" className="btn" disabled={Boolean(busy)} onClick={() => onResolve(approvalId, false)}>
-              {busy === "reject" ? <Loader2 size={13} className="spin" /> : <X size={13} />}
+            <button type="button" className={SECONDARY_BTN} disabled={Boolean(busy)} onClick={() => onResolve(approvalId, false)}>
+              {busy === "reject" ? <Loader2 size={13} className="animate-spin" /> : <X size={13} />}
               拒绝
             </button>
           </div>
         ) : (
-          <div className="lc-sub" style={{ marginTop: 6 }}>审批已处理</div>
+          <div className="mt-1.5 text-xs text-fg-faint">审批已处理</div>
         )}
       </div>
     );
   };
 
   return (
-    <div className="chat-view">
-      <div className="chat-sessions">
-        <button type="button" className="btn btn-primary" style={{ margin: 10 }} onClick={() => setCreating((v) => !v)}>
+    <div className="flex min-w-0 flex-1 bg-surface">
+      <div className="flex w-[230px] shrink-0 flex-col border-r border-line bg-sidebar max-[900px]:w-[180px]">
+        <button type="button" className={`${PRIMARY_BTN} mx-2.5 mt-2.5`} onClick={() => setCreating((v) => !v)}>
           <Plus size={14} />
           新建群聊
         </button>
         {creating && (
-          <div className="group-create-form">
-            <input className="dropdown-input" placeholder="群聊名称，如：登录页攻坚群" value={draftName} onChange={(e) => setDraftName(e.target.value)} />
-            <select className="dropdown-input" value={draftProject} onChange={(e) => setDraftProject(e.target.value)}>
+          <div className="flex flex-col gap-1.5 px-2.5 pt-2 pb-2.5">
+            <input className={INPUT} placeholder="群聊名称，如：登录页攻坚群" value={draftName} onChange={(e) => setDraftName(e.target.value)} />
+            <select className={INPUT} value={draftProject} onChange={(e) => setDraftProject(e.target.value)}>
               {projects.length === 0 && <option value="">先添加项目</option>}
               {projects.map((p) => (
                 <option key={p.path} value={p.path}>{baseName(p.path)}</option>
               ))}
             </select>
-            <select className="dropdown-input" value={draftIsolation} onChange={(e) => setDraftIsolation(e.target.value as "local" | "worktree")}>
+            <select className={INPUT} value={draftIsolation} onChange={(e) => setDraftIsolation(e.target.value as "local" | "worktree")}>
               <option value="worktree">工作树隔离（推荐，并行互不踩踏）</option>
               <option value="local">直接在项目目录执行</option>
             </select>
-            <div className="group-create-members">
-              {collab.bots.length === 0 && <span className="lc-sub">还没有机器人，先到「机器人」面板创建</span>}
+            <div className="flex max-h-[132px] flex-col gap-1 overflow-y-auto">
+              {collab.bots.length === 0 && <span className="text-xs text-fg-faint">还没有机器人，先到「机器人」面板创建</span>}
               {collab.bots.map((b) => (
-                <label key={b.id} className="group-member-check">
+                <label key={b.id} className="flex items-center gap-1.5 text-[12.5px] text-fg-muted">
                   <input
                     type="checkbox"
                     checked={draftMembers.includes(b.id)}
@@ -220,18 +245,20 @@ export function GroupChatView({ collab, projects, approvals, approvalBusy, onRes
                     }
                   />
                   <span>{b.avatar}</span>
-                  <span>{b.name}</span>
+                  <span className="min-w-0 truncate">{b.name}</span>
                 </label>
               ))}
             </div>
-            {createError && <div style={{ color: "var(--red)", fontSize: 11 }}>{createError}</div>}
-            <button type="button" className="btn btn-primary" disabled={!draftName.trim() || !draftProject} onClick={() => void createGroup()}>
+            {createError && <div className="text-[11px] text-red">{createError}</div>}
+            <button type="button" className={PRIMARY_BTN} disabled={!draftName.trim() || !draftProject} onClick={() => void createGroup()}>
               创建
             </button>
           </div>
         )}
-        <div className="chat-session-list">
-          {collab.groups.length === 0 && !creating && <div className="sidebar-empty">还没有群聊。创建群并拉入机器人，一条消息全员并行开工。</div>}
+        <div className="min-h-0 flex-1 overflow-y-auto px-2 pt-2 pb-2.5">
+          {collab.groups.length === 0 && !creating && (
+            <div className="px-2 py-1.5 text-xs leading-[1.7] text-fg-faint">还没有群聊。创建群并拉入机器人，一条消息全员并行开工。</div>
+          )}
           {collab.groups.map((g) => {
             const gs = collab.statuses[g.id] ?? [];
             const working = gs.some((s) => s.status === "running" || s.status === "queued");
@@ -240,37 +267,40 @@ export function GroupChatView({ collab, projects, approvals, approvalBusy, onRes
               <button
                 type="button"
                 key={g.id}
-                className={`chat-session-row${g.id === activeId ? " active" : ""}`}
+                className={`flex w-full items-center gap-1.5 rounded-lg px-2 py-1.5 text-left text-[12.5px] ${
+                  g.id === activeId ? "bg-hover font-semibold text-fg" : "text-fg hover:bg-hover"
+                }`}
                 onClick={() => setActiveId(g.id)}
               >
-                <Users size={14} color="#8f8f8f" />
-                <span className="chat-session-title" title={g.name}>{g.name}</span>
+                <Users size={14} className="shrink-0 text-fg-faint" />
+                <span className="min-w-0 flex-1 truncate" title={g.name}>{g.name}</span>
                 {waiting ? (
-                  <span className="status-dot" style={{ background: "#d97706" }} title="有待审批" />
+                  <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber" title="有待审批" />
                 ) : working ? (
-                  <Loader2 size={12} className="spin" color="#8f8f8f" />
+                  <Loader2 size={12} className="shrink-0 animate-spin text-fg-faint" />
                 ) : null}
-                <span className="thread-time">{g.memberIds.length} bot</span>
+                <span className="shrink-0 text-[11px] font-normal text-fg-faint">{g.memberIds.length} bot</span>
               </button>
             );
           })}
         </div>
       </div>
 
-      <div className="chat-main">
+      <div className="flex min-w-0 flex-1 flex-col">
         {active ? (
           <>
-            <div className="group-header">
-              <Users size={15} color="#5d5d5d" />
-              <span className="group-title">{active.name}</span>
-              <span className="chip chip-gray">{baseName(active.projectPath)}</span>
+            <div className="flex items-center gap-2 border-b border-line px-4 py-2.5">
+              <Users size={15} className="shrink-0 text-fg-muted" />
+              <span className="min-w-0 truncate text-[13.5px] font-semibold text-fg">{active.name}</span>
+              <span className={`${CHIP} bg-active text-fg-muted`}>{baseName(active.projectPath)}</span>
               {active.isolation === "worktree" && (
-                <span className="chip chip-gray"><GitBranch size={11} /> 工作树隔离</span>
+                <span className={`${CHIP} bg-active text-fg-muted`}>
+                  <GitBranch size={11} /> 工作树隔离
+                </span>
               )}
-              <div className="spacer" />
+              <div className="flex-1" />
               <select
-                className="dropdown-input"
-                style={{ maxWidth: 150 }}
+                className={`${INPUT} max-w-[150px]`}
                 value={addingMember}
                 onChange={(e) => {
                   const botId = e.target.value;
@@ -285,7 +315,7 @@ export function GroupChatView({ collab, projects, approvals, approvalBusy, onRes
               </select>
               <button
                 type="button"
-                className="icon-btn"
+                className="flex h-[26px] w-[26px] shrink-0 items-center justify-center rounded-md text-fg-muted hover:bg-hover hover:text-fg"
                 title="删除群聊（不删除机器人与任务）"
                 onClick={() => {
                   void collab.deleteGroup(active.id);
@@ -295,44 +325,49 @@ export function GroupChatView({ collab, projects, approvals, approvalBusy, onRes
                 <Trash2 size={13} />
               </button>
             </div>
-            <div className="group-members">
-              {active.memberIds.length === 0 && <span className="lc-sub">群内还没有机器人，用右上角「拉机器人进群」添加成员</span>}
+            <div className="flex flex-wrap gap-1.5 border-b border-line bg-subtle px-4 py-2">
+              {active.memberIds.length === 0 && <span className="text-xs text-fg-faint">群内还没有机器人，用右上角「拉机器人进群」添加成员</span>}
               {active.memberIds.map((id) => {
                 const bot = botOf.get(id);
                 const st = statuses.find((s) => s.botId === id);
                 const state = st?.status ?? "idle";
                 return (
-                  <span className="group-member-pill" key={id} title={bot?.persona || bot?.name}>
-                    <span className="group-avatar">{bot?.avatar ?? "🤖"}</span>
-                    <span>{bot?.name ?? id}</span>
-                    <span className="status-dot" style={{ background: STATE_COLOR[state] }} />
-                    <span className="group-member-state">{STATE_LABEL[state]}</span>
+                  <span className="inline-flex items-center gap-1.5 rounded-full border border-line bg-surface px-2 py-1 text-xs text-fg-muted" key={id} title={bot?.persona || bot?.name}>
+                    <span className={AVATAR}>{bot?.avatar ?? "🤖"}</span>
+                    <span className="max-w-[140px] truncate">{bot?.name ?? id}</span>
+                    <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${STATE_DOT[state]}`} />
+                    <span className="text-[11px] text-fg-faint">{STATE_LABEL[state]}</span>
                     {st?.taskId && (state === "running" || state === "awaiting_approval") && (
-                      <button type="button" className="icon-btn" title="打开该机器人当前任务" onClick={() => onOpenTask(st.taskId!)}>
+                      <button type="button" className={ICON_BTN} title="打开该机器人当前任务" onClick={() => onOpenTask(st.taskId!)}>
                         <Send size={10} />
                       </button>
                     )}
-                    <button type="button" className="icon-btn" title="移出群聊" onClick={() => void collab.removeMember(active.id, id)}>
+                    <button type="button" className={ICON_BTN} title="移出群聊" onClick={() => void collab.removeMember(active.id, id)}>
                       <X size={10} />
                     </button>
                   </span>
                 );
               })}
             </div>
-            <div className="chat-scroll" ref={scrollRef}>
+            <div className="flex min-h-0 flex-1 flex-col gap-3.5 overflow-y-auto px-5 pt-6 pb-3" ref={scrollRef}>
               {messages.length === 0 && (
-                <div className="chat-empty">
-                  <Bot size={28} color="#b8b8b8" />
-                  <h3>群聊已就绪</h3>
-                  <p>发一条消息全员并行开工；用 @机器人名称 定向接力。每个机器人的进度、结果与审批会自动同步到群里。</p>
+                <div className="m-auto flex flex-col items-center gap-2 text-center text-fg-faint">
+                  <Bot size={28} />
+                  <h3 className="m-0 text-[19px] font-semibold text-fg">群聊已就绪</h3>
+                  <p className="m-0 max-w-[380px] text-[12.5px] leading-[1.7]">发一条消息全员并行开工；用 @机器人名称 定向接力。每个机器人的进度、结果与审批会自动同步到群里。</p>
                 </div>
               )}
               {messages.map(renderMessage)}
             </div>
-            {sendError && <div className="chat-error">{sendError}</div>}
-            <div className="composer chat-composer">
+            {sendError && (
+              <div className="mx-auto w-full max-w-[760px] rounded-[10px] border border-red/30 bg-red-bg px-3 py-2 text-[12.5px] text-red">
+                {sendError}
+              </div>
+            )}
+            <div className="mx-auto mt-2 mb-4 w-[calc(100%-44px)] max-w-[760px] rounded-[20px] border border-line-strong bg-surface px-3 pt-2.5 pb-2 shadow-[0_2px_10px_rgba(0,0,0,0.04)] focus-within:border-fg-faint">
               <textarea
                 rows={2}
+                className="max-h-[200px] w-full resize-none border-0 bg-transparent px-1 py-0.5 text-[13px] leading-[1.6] text-fg outline-none placeholder:text-fg-faint disabled:opacity-50"
                 placeholder="向群里派活（Enter 发送）；@机器人名称 定向接力，不 @ 则全员并行…"
                 value={text}
                 disabled={disabled}
@@ -344,7 +379,7 @@ export function GroupChatView({ collab, projects, approvals, approvalBusy, onRes
                   }
                 }}
               />
-              <div className="composer-bar">
+              <div className="mt-1.5 flex flex-wrap items-center gap-1">
                 {active.memberIds.map((id) => {
                   const bot = botOf.get(id);
                   if (!bot) return null;
@@ -352,28 +387,34 @@ export function GroupChatView({ collab, projects, approvals, approvalBusy, onRes
                     <button
                       type="button"
                       key={id}
-                      className="picker-btn"
+                      className="flex h-7 min-w-0 max-w-[220px] items-center gap-1.5 rounded-full px-2 text-xs text-fg-muted hover:bg-hover disabled:opacity-50"
                       title={`定向派给 ${bot.name}`}
                       disabled={disabled}
                       onClick={() => setText((v) => `${v}${v && !v.endsWith(" ") ? " " : ""}@${bot.name} `)}
                     >
                       <AtSign size={12} />
-                      {bot.name}
+                      <span className="truncate">{bot.name}</span>
                     </button>
                   );
                 })}
-                <div className="spacer" />
-                <button type="button" className="send-btn" disabled={!text.trim() || sending || disabled} title="发送（Enter）" onClick={() => void submit()}>
-                  {sending ? <Loader2 size={14} className="spin" /> : <Send size={14} />}
+                <div className="flex-1" />
+                <button
+                  type="button"
+                  className="flex h-[30px] w-[30px] shrink-0 items-center justify-center rounded-full bg-accent text-accent-contrast hover:opacity-90 disabled:bg-active disabled:text-fg-faint"
+                  disabled={!text.trim() || sending || disabled}
+                  title="发送（Enter）"
+                  onClick={() => void submit()}
+                >
+                  {sending ? <Loader2 size={14} className="animate-spin" /> : <Send size={14} />}
                 </button>
               </div>
             </div>
           </>
         ) : (
-          <div className="chat-empty">
-            <Users size={28} color="#b8b8b8" />
-            <h3>组建你的机器人小分队</h3>
-            <p>先在「机器人」面板自定义角色，再创建群聊拉入成员；群内一条消息即可让所有机器人并行工作。</p>
+          <div className="m-auto flex flex-col items-center gap-2 text-center text-fg-faint">
+            <Users size={28} />
+            <h3 className="m-0 text-[19px] font-semibold text-fg">组建你的机器人小分队</h3>
+            <p className="m-0 max-w-[380px] text-[12.5px] leading-[1.7]">先在「机器人」面板自定义角色，再创建群聊拉入成员；群内一条消息即可让所有机器人并行工作。</p>
           </div>
         )}
       </div>

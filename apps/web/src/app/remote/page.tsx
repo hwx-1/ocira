@@ -1,0 +1,387 @@
+"use client";
+
+import { useCallback, useEffect, useRef, useState } from "react";
+import { Loader2, PlugZap, Send, ShieldCheck, Square } from "lucide-react";
+import { AuthDialog } from "@/components/AuthDialog";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
+import { webConfig } from "@/lib/app-config";
+import { ensureAccessToken } from "@/lib/cloud-api";
+import { CLOUD_SESSION_EVENT, loadCloudSession } from "@/lib/cloud-session";
+import {
+  claimPairing,
+  loadPairings,
+  parsePairingLink,
+  removePairing,
+  savePairing,
+  RemoteEngineClient,
+  type PendingApproval,
+  type RemotePairing,
+  type RemoteProject,
+  type RemoteTask
+} from "@/lib/remote-client";
+
+/**
+ * 远控页：手机 / 另一台电脑扫码或粘贴配对链接后，操作已配对的桌面端引擎。
+ * 只做三件事：看任务与事件、处理审批、下发指令；其余能力由桌面端「同步范围」决定是否开放。
+ */
+
+interface LogLine {
+  id: string;
+  text: string;
+}
+
+function describeEvent(event: Record<string, unknown>): string | null {
+  const type = String(event.type ?? "");
+  const taskId = String(event.taskId ?? "");
+  switch (type) {
+    case "task.queued":
+      return `任务 ${taskId} 进入队列`;
+    case "task.started":
+      return `任务 ${taskId} 开始执行`;
+    case "task.finished":
+      return `任务 ${taskId} 结束：${String(event.status ?? "")}`;
+    case "approval.required":
+      return `需要审批：${String(event.summary ?? "")}`;
+    case "approval.resolved":
+      return `审批${event.approved ? "已允许" : "已拒绝"}（${taskId}）`;
+    case "dag.node_update":
+      return `节点 ${String(event.title ?? event.nodeId ?? "")}：${String(event.status ?? "")}`;
+    case "task.follow_up_queued":
+      return `追问已排队（${taskId}）`;
+    default:
+      return null;
+  }
+}
+
+export default function RemotePage() {
+  const [signedIn, setSignedIn] = useState(false);
+  const [authOpen, setAuthOpen] = useState(false);
+  const [pairings, setPairings] = useState<RemotePairing[]>([]);
+  const [active, setActive] = useState<RemotePairing | null>(null);
+  const [peerOnline, setPeerOnline] = useState(false);
+  const [linkInput, setLinkInput] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [tasks, setTasks] = useState<RemoteTask[]>([]);
+  const [approvals, setApprovals] = useState<PendingApproval[]>([]);
+  const [projects, setProjects] = useState<RemoteProject[]>([]);
+  const [workspace, setWorkspace] = useState("");
+  const [prompt, setPrompt] = useState("");
+  const [logs, setLogs] = useState<LogLine[]>([]);
+
+  const clientRef = useRef<RemoteEngineClient | null>(null);
+
+  const refresh = useCallback(async () => {
+    const client = clientRef.current;
+    if (!client) return;
+    try {
+      const [taskList, approvalList, projectList] = await Promise.all([
+        client.request<RemoteTask[]>("task.list", { limit: 20 }),
+        client.request<PendingApproval[]>("approval.list", {}),
+        client.request<RemoteProject[]>("project.list", {})
+      ]);
+      setTasks(taskList ?? []);
+      setApprovals(approvalList ?? []);
+      setProjects(projectList ?? []);
+      setWorkspace((prev) => prev || projectList?.[0]?.path || "");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  }, []);
+
+  // 登录态
+  useEffect(() => {
+    setSignedIn(Boolean(loadCloudSession()));
+    setPairings(loadPairings());
+    const onSession = () => setSignedIn(Boolean(loadCloudSession()));
+    window.addEventListener(CLOUD_SESSION_EVENT, onSession);
+    return () => window.removeEventListener(CLOUD_SESSION_EVENT, onSession);
+  }, []);
+
+  const pair = useCallback(async (code: string, key: string, relay: string) => {
+    setBusy(true);
+    setError(null);
+    try {
+      const token = await ensureAccessToken();
+      const pairing = await claimPairing(relay, token, code, key, navigator.userAgent.slice(0, 60));
+      savePairing(pairing);
+      setPairings(loadPairings());
+      setActive(pairing);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  }, []);
+
+  // 扫码进来：URL 上带 code + #k=，登录后自动兑换
+  useEffect(() => {
+    if (!signedIn) return;
+    const params = new URLSearchParams(window.location.search);
+    const code = params.get("code") ?? "";
+    const key = /k=([A-Za-z0-9_-]+)/.exec(window.location.hash)?.[1] ?? "";
+    if (!code || !key) return;
+    const relay = params.get("relay") || webConfig.cloudApiUrl;
+    window.history.replaceState(null, "", window.location.pathname);
+    void pair(code, key, relay);
+  }, [signedIn, pair]);
+
+  // 连接当前配对
+  useEffect(() => {
+    if (!active) return;
+    const client = new RemoteEngineClient();
+    clientRef.current = client;
+    const offPeer = client.onPeer((online) => {
+      setPeerOnline(online);
+      if (online) void refresh();
+    });
+    const offEvent = client.onEvent((event) => {
+      const text = describeEvent(event);
+      if (text) setLogs((prev) => [{ id: crypto.randomUUID(), text }, ...prev].slice(0, 40));
+      const type = String(event.type ?? "");
+      if (type.startsWith("task.") || type.startsWith("approval.")) void refresh();
+    });
+    setPeerOnline(false);
+    setLogs([]);
+    void client
+      .connect(active)
+      .then(() => undefined)
+      .catch((err) => setError(err instanceof Error ? err.message : String(err)));
+    return () => {
+      offPeer();
+      offEvent();
+      client.disconnect();
+      clientRef.current = null;
+      setPeerOnline(false);
+    };
+  }, [active, refresh]);
+
+  const dispatchTask = async () => {
+    const client = clientRef.current;
+    if (!client || !prompt.trim()) return;
+    setError(null);
+    try {
+      await client.request("task.start", { prompt: prompt.trim(), workspace });
+      setPrompt("");
+      await refresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const resolveApproval = async (approvalId: string, approved: boolean) => {
+    const client = clientRef.current;
+    if (!client) return;
+    setError(null);
+    try {
+      await client.request("approval.resolve", { approvalId, approved });
+      await refresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const cancelTask = async (taskId: string) => {
+    const client = clientRef.current;
+    if (!client) return;
+    try {
+      await client.request("task.cancel", { taskId });
+      await refresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const forget = (pairingId: string) => {
+    removePairing(pairingId);
+    setPairings(loadPairings());
+    if (active?.pairingId === pairingId) setActive(null);
+  };
+
+  return (
+    <main className="mx-auto flex min-h-dvh w-full max-w-2xl flex-col gap-4 px-4 py-6">
+      <header className="flex items-center justify-between gap-3">
+        <div>
+          <h1 className="text-lg font-semibold">远程操作</h1>
+          <p className="text-xs text-muted-foreground">经云中继端到端加密操作已配对的桌面端</p>
+        </div>
+        {!signedIn && (
+          <Button size="sm" onClick={() => setAuthOpen(true)}>
+            登录
+          </Button>
+        )}
+      </header>
+
+      {error && <p className="rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive">{error}</p>}
+
+      {!active && (
+        <Card>
+          <CardHeader>
+            <CardTitle className="text-sm">配对桌面端</CardTitle>
+          </CardHeader>
+          <CardContent className="flex flex-col gap-3">
+            <p className="text-xs text-muted-foreground">
+              在桌面端「设置 → 连接 → 远程操作」里生成配对码，用手机相机扫二维码，或把配对链接粘贴到下面。
+            </p>
+            <div className="flex gap-2">
+              <Input
+                value={linkInput}
+                placeholder="粘贴配对链接"
+                onChange={(e) => setLinkInput(e.target.value)}
+                disabled={!signedIn || busy}
+              />
+              <Button
+                disabled={!signedIn || busy || !linkInput.trim()}
+                onClick={() => {
+                  const parsed = parsePairingLink(linkInput);
+                  if (!parsed) {
+                    setError("配对链接不完整（需要包含配对码与密钥）");
+                    return;
+                  }
+                  void pair(parsed.code, parsed.key, parsed.relay || webConfig.cloudApiUrl);
+                }}
+              >
+                {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <PlugZap className="h-4 w-4" />}
+                配对
+              </Button>
+            </div>
+            {!signedIn && <p className="text-xs text-muted-foreground">配对需要与桌面端相同的云账号，请先登录。</p>}
+
+            {pairings.length > 0 && (
+              <div className="flex flex-col gap-1.5">
+                <span className="text-xs text-muted-foreground">已配对设备</span>
+                {pairings.map((item) => (
+                  <div key={item.pairingId} className="flex items-center gap-2 rounded-lg border border-border px-3 py-2 text-xs">
+                    <span className="min-w-0 flex-1 truncate">{item.hostName}</span>
+                    <Button size="sm" variant="outline" onClick={() => setActive(item)}>
+                      连接
+                    </Button>
+                    <Button size="sm" variant="ghost" onClick={() => forget(item.pairingId)}>
+                      移除
+                    </Button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </CardContent>
+        </Card>
+      )}
+
+      {active && (
+        <>
+          <Card>
+            <CardHeader className="flex-row items-center justify-between space-y-0">
+              <CardTitle className="text-sm">
+                {active.hostName}
+                <span className={`ml-2 text-xs font-normal ${peerOnline ? "text-emerald-600" : "text-muted-foreground"}`}>
+                  {peerOnline ? "在线" : "桌面端离线"}
+                </span>
+              </CardTitle>
+              <Button size="sm" variant="ghost" onClick={() => setActive(null)}>
+                断开
+              </Button>
+            </CardHeader>
+            <CardContent className="flex flex-col gap-2">
+              <label className="text-xs text-muted-foreground" htmlFor="remote-workspace">
+                工作区
+              </label>
+              <select
+                id="remote-workspace"
+                className="h-9 rounded-lg border border-input bg-background px-3 text-sm"
+                value={workspace}
+                onChange={(e) => setWorkspace(e.target.value)}
+              >
+                {projects.map((project) => (
+                  <option key={project.path} value={project.path}>
+                    {project.name}
+                  </option>
+                ))}
+              </select>
+              <div className="flex gap-2">
+                <Input
+                  value={prompt}
+                  placeholder="给桌面端下发一条指令"
+                  onChange={(e) => setPrompt(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") void dispatchTask();
+                  }}
+                  disabled={!peerOnline}
+                />
+                <Button onClick={() => void dispatchTask()} disabled={!peerOnline || !prompt.trim()}>
+                  <Send className="h-4 w-4" />
+                  派发
+                </Button>
+              </div>
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardHeader>
+              <CardTitle className="flex items-center gap-2 text-sm">
+                <ShieldCheck className="h-4 w-4" />
+                待审批（{approvals.length}）
+              </CardTitle>
+            </CardHeader>
+            <CardContent className="flex flex-col gap-2">
+              {approvals.length === 0 && <p className="text-xs text-muted-foreground">暂无待审批</p>}
+              {approvals.map((item) => (
+                <div key={item.approvalId} className="rounded-lg border border-border p-3 text-xs">
+                  <div className="font-medium">{item.summary}</div>
+                  {item.payload?.command && (
+                    <pre className="mt-1 overflow-x-auto rounded bg-muted px-2 py-1 font-code text-[11px]">{item.payload.command}</pre>
+                  )}
+                  <div className="mt-2 flex gap-2">
+                    <Button size="sm" variant="success" onClick={() => void resolveApproval(item.approvalId, true)}>
+                      允许
+                    </Button>
+                    <Button size="sm" variant="outline" onClick={() => void resolveApproval(item.approvalId, false)}>
+                      拒绝
+                    </Button>
+                  </div>
+                </div>
+              ))}
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardHeader>
+              <CardTitle className="text-sm">任务</CardTitle>
+            </CardHeader>
+            <CardContent className="flex flex-col gap-2">
+              {tasks.length === 0 && <p className="text-xs text-muted-foreground">还没有任务</p>}
+              {tasks.map((task) => (
+                <div key={task.id} className="flex items-center gap-2 rounded-lg border border-border px-3 py-2 text-xs">
+                  <span className="min-w-0 flex-1 truncate">{task.prompt}</span>
+                  <span className="shrink-0 text-muted-foreground">{task.status}</span>
+                  {(task.status === "running" || task.status === "queued") && (
+                    <Button size="sm" variant="ghost" onClick={() => void cancelTask(task.id)} aria-label="取消任务">
+                      <Square className="h-3.5 w-3.5" />
+                    </Button>
+                  )}
+                </div>
+              ))}
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardHeader>
+              <CardTitle className="text-sm">实时事件</CardTitle>
+            </CardHeader>
+            <CardContent className="flex flex-col gap-1">
+              {logs.length === 0 && <p className="text-xs text-muted-foreground">等待桌面端事件…</p>}
+              {logs.map((line) => (
+                <div key={line.id} className="truncate text-xs text-muted-foreground">
+                  {line.text}
+                </div>
+              ))}
+            </CardContent>
+          </Card>
+        </>
+      )}
+
+      <AuthDialog open={authOpen} onClose={() => setAuthOpen(false)} />
+    </main>
+  );
+}

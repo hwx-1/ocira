@@ -170,6 +170,19 @@ export function useChat(enabled: boolean) {
     [refreshSessions]
   );
 
+  const archiveSession = useCallback(
+    async (sessionId: string) => {
+      await daemonRpc.request("chat.archiveSession", { sessionId });
+      if (activeIdRef.current === sessionId) {
+        setActiveId(null);
+        setMessages([]);
+      }
+      void refreshSessions().catch(() => undefined);
+      window.dispatchEvent(new CustomEvent("myagent:archived-changed"));
+    },
+    [refreshSessions]
+  );
+
   return {
     sessions,
     activeId,
@@ -183,6 +196,7 @@ export function useChat(enabled: boolean) {
     newSession,
     renameSession,
     deleteSession,
+    archiveSession,
     refreshSessions
   };
 }

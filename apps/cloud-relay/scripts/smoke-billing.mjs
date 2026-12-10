@@ -74,17 +74,49 @@ async function api(pathname, { method = "GET", body, token, adminKey } = {}) {
   return { status: res.status, data };
 }
 
-// ---------- mock OpenAI 兼容上游 ----------
+// ---------- mock 官方模型上游 ----------
 const USAGE = { prompt_tokens: 1200, completion_tokens: 800, total_tokens: 2000 };
 const attempts = [];
 const upstreamServer = createServer(async (req, res) => {
-  if (req.method !== "POST" || !req.url.endsWith("/chat/completions")) {
-    res.writeHead(404).end();
-    return;
-  }
+  if (req.method !== "POST") return res.writeHead(404).end();
   const chunks = [];
   for await (const c of req) chunks.push(c);
   const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  const send = (output) => res.write(`data: ${JSON.stringify(output)}\n\n`);
+  if (req.url === "/v1/responses") {
+    if (req.headers.authorization !== "Bearer mock-primary-key" || body.model !== "mock-responses") {
+      return res.writeHead(400).end();
+    }
+    if (body.input === "无模型权限") return res.writeHead(403).end();
+    const reply = {
+      output: [{ type: "message", content: [{ type: "output_text", text: "Responses 结果" }] }],
+      usage: { input_tokens: USAGE.prompt_tokens, output_tokens: USAGE.completion_tokens }
+    };
+    if (!body.stream) return res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify(reply));
+    res.writeHead(200, { "Content-Type": "text/event-stream" });
+    send({ type: "response.output_text.delta", delta: "Responses 结果" });
+    send({ type: "response.completed", response: reply });
+    return res.end();
+  }
+  if (req.url.startsWith("/v1/models/mock-gemini:")) {
+    if (req.headers["x-goog-api-key"] !== "mock-primary-key" || req.headers.authorization || !body.contents) {
+      return res.writeHead(400).end();
+    }
+    const candidate = { content: { parts: [{ text: "Gemini 结果" }] } };
+    const usageMetadata = { promptTokenCount: 1200, candidatesTokenCount: 600, thoughtsTokenCount: 200 };
+    if (req.url.endsWith(":generateContent")) {
+      return res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({
+        candidates: [{ ...candidate, finishReason: "STOP" }], usageMetadata
+      }));
+    }
+    if (!req.url.endsWith(":streamGenerateContent?alt=sse")) return res.writeHead(400).end();
+    res.writeHead(200, { "Content-Type": "text/event-stream" });
+    send({ candidates: [candidate] });
+    send({ candidates: [{ finishReason: "STOP" }] });
+    send({ usageMetadata });
+    return res.end();
+  }
+  if (!req.url.endsWith("/chat/completions")) return res.writeHead(404).end();
   const prompt = body.messages?.[0]?.content;
   const primary = req.headers.authorization === "Bearer mock-primary-key";
   if (prompt === "测试首包前切换" || prompt === "测试首包后中断") {
@@ -131,7 +163,12 @@ fs.writeFileSync(modelsConfig, JSON.stringify({
         { id: "backup", baseUrl: UPSTREAM, apiKey: "mock-backup-key", upstreamModel: "mock-upstream" }
       ]
     },
-    { id: "test-free", displayName: "免费测试模型", baseUrl: UPSTREAM, apiKey: "mock-platform-key", upstreamModel: "mock-upstream", inputPer1k: 0, outputPer1k: 0 }
+    { id: "test-free", displayName: "免费测试模型", baseUrl: UPSTREAM, apiKey: "mock-platform-key", upstreamModel: "mock-upstream", inputPer1k: 0, outputPer1k: 0 },
+    ...["responses", "gemini"].map((protocol) => ({
+      id: `test-${protocol}`, displayName: protocol, protocol,
+      baseUrl: UPSTREAM, apiKey: "mock-primary-key", upstreamModel: `mock-${protocol}`,
+      inputPer1k: 2, outputPer1k: 8
+    }))
   ]
 }));
 
@@ -189,7 +226,7 @@ async function main() {
   const [ov0, concurrentOverview] = await Promise.all([overview(token), overview(token)]);
   assert(ov0.plan.id === "free" && ov0.balance === 100_000 && concurrentOverview.balance === 100_000,
     "并发开户只发放一次免费档算力点", JSON.stringify(ov0));
-  assert(ov0.pricing.length === 2 && ov0.pricing.find((p) => p.modelId === "test-free")?.free === true, "模型费率公示（含免费档）");
+  assert(ov0.pricing.length === 4 && ov0.pricing.find((p) => p.modelId === "test-free")?.free === true, "模型费率公示（含免费档）");
 
   console.log("— 阶段 2：管理端与兑换码");
   const noAdmin = await api("/v1/admin/redeem-codes", { body: { kind: "credits", credits: 100 } });
@@ -212,7 +249,9 @@ async function main() {
 
   console.log("— 阶段 3：云网关计量扣减（账号 accessToken 直连，无需设备）");
   const models = await api("/v1/ai/models", { token });
-  assert(models.status === 200 && models.data.data?.length === 2, "accessToken 拉取 OpenAI 兼容模型目录");
+  assert(models.status === 200 && models.data.data?.length === 4, "accessToken 拉取模型目录");
+  assert(models.data.data.find((model) => model.id === "test-paid")?.upstream_model_ids?.join(",") === "mock-upstream",
+    "目录保留请求 ID 并去重展示完整上游型号");
   const noAuth = await api("/v1/ai/models");
   assert(noAuth.status === 401, "无凭证拒绝");
 
@@ -302,6 +341,33 @@ async function main() {
   assert(broken.data.raw.includes("已输出") && broken.data.raw.includes("myagent_gateway_error")
     && attempts.filter((attempt) => attempt.prompt === "测试首包后中断").length === 1,
   "首包已发送时返回流式错误，避免重放");
+
+  console.log("— 阶段 8：Responses 与 Gemini 路由、流式计量和权限隔离");
+  const protocolListPath = "/v1/ai/models?protocols=responses,gemini";
+  const supported = await api(protocolListPath, { token });
+  assert(supported.data.data.filter((model) => model.protocol !== "chat-completions").every((model) => model.available)
+    && models.data.data.filter((model) => model.protocol !== "chat-completions").every((model) => !model.available),
+  "目录按客户端协议标记可用性，旧客户端仍可使用 Chat 模型");
+  const wrongProtocol = await api("/v1/ai/chat/completions", { token, body: { model: "test-responses", messages: [] } });
+  assert(wrongProtocol.status === 404, "模型仅可通过目录声明的协议调用");
+  const beforeProtocols = await overview(token);
+  const responseParams = { model: "test-responses", input: "测试" };
+  const plainResponse = await api("/v1/ai/responses", { token, body: responseParams });
+  assert(plainResponse.status === 200 && plainResponse.data.output?.[0]?.content?.[0]?.text === "Responses 结果", "Responses 非流式转发");
+  const streamingResponse = await api("/v1/ai/responses", { token, body: { ...responseParams, stream: true } });
+  assert(streamingResponse.status === 200 && streamingResponse.data.raw?.includes("response.completed"), "Responses SSE 终止事件透传");
+  const geminiPath = "/v1/ai/gemini/models/test-gemini";
+  const geminiBody = { contents: [{ role: "user", parts: [{ text: "测试" }] }] };
+  const plainGemini = await api(`${geminiPath}:generateContent`, { token, body: geminiBody });
+  assert(plainGemini.status === 200 && plainGemini.data.candidates?.[0]?.content?.parts?.[0]?.text === "Gemini 结果", "Gemini 原生非流式转发");
+  const streamingGemini = await api(`${geminiPath}:streamGenerateContent?alt=sse`, { token, body: geminiBody });
+  assert(streamingGemini.status === 200 && streamingGemini.data.raw?.includes("thoughtsTokenCount"), "Gemini 保留结束之后的用量事件");
+  const afterProtocols = await overview(token);
+  assert(afterProtocols.balance === beforeProtocols.balance - 36, "两种协议各两次请求按上游精确扣点（含 Gemini 推理 tokens）");
+  const restricted = await api("/v1/ai/responses", { token, body: { ...responseParams, input: "无模型权限" } });
+  const isolated = await api(protocolListPath, { token });
+  assert(restricted.status === 503 && isolated.data.data.find((model) => model.id === "test-responses")?.available === false
+    && isolated.data.data.find((model) => model.id === "test-gemini")?.available === true, "单型号 403 不停用共享密钥的其他模型");
 
   console.log(`\n🎉 计费全链路冒烟通过：${passed} 项断言全绿\n`);
 }

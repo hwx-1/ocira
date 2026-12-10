@@ -1,13 +1,13 @@
 import { randomUUID } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { BILLING_ERRORS, CLOUD_ERRORS, type BillingModelPrice } from "@myagent/protocol-sdk";
+import { BILLING_ERRORS, CLOUD_ERRORS, type BillingModelPrice, type OfficialModelProtocol } from "@myagent/protocol-sdk";
 import { CloudApiError } from "../auth/service.js";
 import { verifyAccessToken } from "../auth/tokens.js";
 import type { BillingService } from "../billing/service.js";
-import { forwardChatStream, updateUsage, type ChatUsage } from "./chat-stream.js";
-import { availableChannels, loadUpstreams, type UpstreamChannel } from "./upstreams.js";
+import { forwardModelStream, readModelReply, type ModelUsage } from "./model-stream.js";
+import { availableChannels, channelIsReady, loadUpstreams, type UpstreamChannel } from "./upstreams.js";
 
-const MAX_CHAT_BODY_BYTES = 4 * 1024 * 1024;
+const MAX_INFERENCE_BODY_BYTES = 4 * 1024 * 1024;
 const FIRST_RESPONSE_TIMEOUT_MS = 30_000;
 const STREAM_TIMEOUT_MS = 10 * 60_000;
 const REQUEST_TIMEOUT_MS = 3 * 60_000;
@@ -21,12 +21,12 @@ function sendJson(res: ServerResponse, status: number, data: unknown) {
   res.end(JSON.stringify(data));
 }
 
-async function readChatBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+async function readInferenceBody(req: IncomingMessage): Promise<Record<string, unknown>> {
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const chunk of req) {
     size += (chunk as Buffer).length;
-    if (size > MAX_CHAT_BODY_BYTES) throw new CloudApiError(-32600, 413, "请求体过大");
+    if (size > MAX_INFERENCE_BODY_BYTES) throw new CloudApiError(-32600, 413, "请求体过大");
     chunks.push(chunk as Buffer);
   }
   try {
@@ -38,11 +38,46 @@ async function readChatBody(req: IncomingMessage): Promise<Record<string, unknow
   }
 }
 
+function sendUpstream(
+  channel: UpstreamChannel,
+  protocol: OfficialModelProtocol,
+  body: Record<string, unknown>,
+  stream: boolean,
+  signal: AbortSignal
+) {
+  const headers = new Headers({ "Content-Type": "application/json" });
+  const upstreamBody: Record<string, unknown> = { ...body };
+  let path: string;
+  if (protocol === "gemini") {
+    const action = stream ? "streamGenerateContent?alt=sse" : "generateContent";
+    path = `/models/${encodeURIComponent(channel.upstreamModel)}:${action}`;
+    headers.set("x-goog-api-key", channel.apiKey);
+  } else {
+    path = protocol === "responses" ? "/responses" : "/chat/completions";
+    headers.set("Authorization", `Bearer ${channel.apiKey}`);
+    upstreamBody.model = channel.upstreamModel;
+    if (protocol === "chat-completions" && stream) {
+      upstreamBody.stream_options = {
+        ...(body.stream_options as Record<string, unknown> | undefined),
+        include_usage: true
+      };
+    }
+  }
+  return fetch(`${channel.baseUrl}${path}`, {
+    method: "POST", headers, body: JSON.stringify(upstreamBody), signal,
+    redirect: protocol === "gemini" ? "error" : "follow"
+  });
+}
+
 async function upstreamFailure(response: Response, channel: UpstreamChannel): Promise<CloudApiError> {
   const now = Date.now();
-  if ([401, 402, 403].includes(response.status)) {
+  if ([401, 402].includes(response.status)) {
     channel.account.retryAfter = Infinity;
     return new CloudApiError(-32603, 503, "上游通道的凭证或额度不可用");
+  }
+  if (response.status === 403) {
+    channel.retryAfter = now + 60_000;
+    return new CloudApiError(-32603, 503, "上游通道无权调用该模型或额度不足");
   }
   if (response.status === 429) {
     const body = await response.json().catch(() => null) as { error?: { code?: string; type?: string } } | null;
@@ -58,7 +93,6 @@ async function upstreamFailure(response: Response, channel: UpstreamChannel): Pr
     return new CloudApiError(-32603, 503, "上游模型正在限流");
   }
   if (response.status >= 500) {
-    channel.account.retryAfter = Math.max(channel.account.retryAfter, now + 5000);
     return new CloudApiError(-32603, 502, "上游模型服务暂时不可用");
   }
   return new CloudApiError(-32602, response.status, "上游模型拒绝了该请求，请检查模型能力和请求参数");
@@ -91,6 +125,7 @@ export class AiGateway {
 
   public async handleModels(req: IncomingMessage, res: ServerResponse) {
     await this.authenticate(req);
+    const requestedProtocols = new URLSearchParams(req.url?.split("?")[1]).get("protocols")?.split(",") ?? [];
     sendJson(res, 200, {
       object: "list",
       data: this.models.filter((m) => m.enabled).map((m) => ({
@@ -98,19 +133,30 @@ export class AiGateway {
         object: "model",
         owned_by: "myagent-official",
         display_name: m.displayName,
+        upstream_model_ids: [...new Set(m.channels.map((channel) => channel.upstreamModel))],
+        protocol: m.protocol,
         capabilities: m.capabilities,
         context_window: m.contextWindow,
         price_tier: m.priceTier,
-        available: m.channels.some((ch) => ch.enabled && ch.account.retryAfter <= Date.now()),
+        available: (m.protocol === "chat-completions" || requestedProtocols.includes(m.protocol))
+          && m.channels.some((ch) => channelIsReady(ch)),
         pricing: { input_per_1k: m.inputPer1k, output_per_1k: m.outputPer1k }
       }))
     });
   }
 
-  public async handleChat(req: IncomingMessage, res: ServerResponse) {
+  public async handleInference(req: IncomingMessage, res: ServerResponse, protocol: OfficialModelProtocol, modelAction?: string) {
     const identity = await this.authenticate(req);
-    const body = await readChatBody(req);
-    const model = this.models.find((m) => m.id === body.model && m.enabled);
+    const body = await readInferenceBody(req);
+    let modelId = body.model;
+    let stream = body.stream === true;
+    if (protocol === "gemini") {
+      const action = modelAction?.match(/^([^:]+):(generateContent|streamGenerateContent)$/);
+      if (!action) throw new CloudApiError(-32602, 400, "Gemini 推理路径无效");
+      modelId = action[1];
+      stream = action[2] === "streamGenerateContent";
+    }
+    const model = this.models.find((m) => m.id === modelId && m.protocol === protocol && m.enabled);
     if (!model) {
       throw new CloudApiError(BILLING_ERRORS.MODEL_NOT_AVAILABLE, 404, "云网关未提供该模型，请刷新模型列表");
     }
@@ -120,7 +166,6 @@ export class AiGateway {
     const candidates = availableChannels(model);
     if (candidates.length === 0) throw new CloudApiError(-32603, 503, "该模型的官方通道目前不可用或已满载");
 
-    const stream = body.stream === true;
     const requestId = randomUUID();
     const startedAt = Date.now();
     const controller = new AbortController();
@@ -133,7 +178,7 @@ export class AiGateway {
     res.setHeader("X-Request-Id", requestId);
 
     let used = candidates[0];
-    let usage: ChatUsage = { outputChars: 0 };
+    let usage: ModelUsage = { outputChars: 0 };
     let status: "ok" | "aborted" | "upstream_error" = "upstream_error";
     let failure = new CloudApiError(-32603, 503, "该模型的官方通道暂时不可用");
     let responseBody: unknown;
@@ -150,18 +195,7 @@ export class AiGateway {
           : undefined;
         const signal = AbortSignal.any([controller.signal, firstResponse.signal]);
         try {
-          const upstreamBody = { ...body, model: channel.upstreamModel };
-          if (stream) {
-            Object.assign(upstreamBody, {
-              stream_options: { ...(body.stream_options as Record<string, unknown> | undefined), include_usage: true }
-            });
-          }
-          const upstream = await fetch(`${channel.baseUrl}/chat/completions`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json", Authorization: `Bearer ${channel.apiKey}` },
-            body: JSON.stringify(upstreamBody),
-            signal
-          });
+          const upstream = await sendUpstream(channel, protocol, body, stream, signal);
           if (!upstream.ok) {
             const err = await upstreamFailure(upstream, channel);
             await upstream.body?.cancel().catch(() => undefined);
@@ -169,11 +203,10 @@ export class AiGateway {
           }
           if (stream) {
             if (!upstream.body) throw new Error("上游没有返回事件流");
-            await forwardChatStream(upstream.body, res, signal, usage, () => clearTimeout(firstTimer));
+            await forwardModelStream(upstream.body, res, signal, usage, protocol, () => clearTimeout(firstTimer));
           } else {
-            const reply = await upstream.json() as { choices?: unknown; usage?: unknown };
-            if (!reply || !Array.isArray(reply.choices)) throw new Error("上游返回的对话结果不完整");
-            updateUsage(usage, reply.usage);
+            const reply = await upstream.json();
+            readModelReply(reply, usage, protocol);
             responseBody = reply;
           }
           status = "ok";
@@ -184,7 +217,7 @@ export class AiGateway {
             ? err
             : new CloudApiError(-32603, 502, "上游模型未完整返回结果");
           if (failure.httpStatus >= 500) {
-            channel.account.retryAfter = Math.max(channel.account.retryAfter, Date.now() + 5000);
+            channel.retryAfter = Math.max(channel.retryAfter, Date.now() + 5000);
             console.warn("[CloudRelay] 官方通道失败", {
               requestId, modelId: model.id, channelId: channel.id,
               status: failure.httpStatus, streamed: res.headersSent
@@ -228,6 +261,13 @@ export class AiGateway {
     }
     if (status === "aborted") failure = new CloudApiError(-32603, 504, "模型调用超时");
     if (!res.headersSent) throw failure;
-    res.end(`data: ${JSON.stringify({ error: { message: failure.message, type: "myagent_gateway_error", code: failure.code } })}\n\n`);
+    if (protocol === "gemini") {
+      res.destroy(failure);
+      return;
+    }
+    const streamError = protocol === "responses"
+      ? { type: "error", message: failure.message, code: "myagent_gateway_error", sequence_number: 0 }
+      : { error: { message: failure.message, type: "myagent_gateway_error", code: failure.code } };
+    res.end(`data: ${JSON.stringify(streamError)}\n\n`);
   }
 }

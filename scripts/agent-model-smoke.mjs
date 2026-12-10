@@ -16,9 +16,10 @@ const require = createRequire(path.join(daemonDir, "package.json"));
 const WebSocket = require("ws");
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "myagent-task-model-"));
 const fixture = "iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAAAAACPAi4CAAAAKUlEQVR4nO3MQREAAAwCIPuX1hD77SAA6VEEAoFAIBAIBAKBQCAQfA8Gpwvw4pr3blgAAAAASUVORK5CYII=";
-const deviceToken = "smoke-device-token";
+const cloudAccessToken = "smoke-cloud-access-token";
 const ownKey = "smoke-own-key";
 const capabilities = ["coding", "tool_use", "structured_output"];
+const catalog = JSON.parse(fs.readFileSync(new URL("../apps/cloud-relay/official-models.fluxlane.json", import.meta.url), "utf8"));
 const plan = {
   goalSummary: "读取测试文件",
   nodes: [{ id: "read", title: "读取测试文件", instruction: "读取项目内的 fixture.txt",
@@ -27,29 +28,102 @@ const plan = {
 fs.writeFileSync(path.join(home, "fixture.txt"), "private smoke fixture");
 
 const calls = [];
+const fixtureArguments = { filePath: "fixture.txt" };
+const reasoningItem = { type: "reasoning", id: "rs_mock", encrypted_content: "opaque-reasoning", summary: [] };
+
 const upstream = createServer(async (req, res) => {
-  if (req.url === "/v1/ai/models") {
-    if (req.headers.authorization !== "Bearer " + deviceToken) return res.writeHead(401).end();
+  const url = new URL(req.url, "http://localhost");
+  if (url.pathname === "/v1/ai/models") {
+    if (req.headers.authorization !== "Bearer " + cloudAccessToken) return res.writeHead(401).end();
+    const protocols = url.searchParams.get("protocols")?.split(",") ?? [];
     res.writeHead(200, { "Content-Type": "application/json" });
     return res.end(JSON.stringify({
       data: [
         { id: "agent-fast", display_name: "日常 Agent", capabilities, price_tier: "low", pricing: { input_per_1k: 1, output_per_1k: 3 } },
-        { id: "agent-vision", display_name: "视觉 Agent", capabilities: [...capabilities, "vision"], price_tier: "standard", pricing: { input_per_1k: 2, output_per_1k: 6 } },
-        { id: "agent-premium", display_name: "旗舰 Agent", capabilities, price_tier: "premium", pricing: { input_per_1k: 0, output_per_1k: 0 } }
+        { id: "agent-vision", display_name: "视觉 Agent", upstream_model_ids: ["deepseek-v4.1-flash"],
+          capabilities: [...capabilities, "vision"], price_tier: "standard", pricing: { input_per_1k: 2, output_per_1k: 6 } },
+        { id: "agent-premium", display_name: "旗舰 Agent", capabilities, price_tier: "premium", pricing: { input_per_1k: 0, output_per_1k: 0 } },
+        ...catalog.models.map((model) => ({
+          id: model.id, display_name: model.displayName, upstream_model_ids: [model.upstreamModel],
+          protocol: model.protocol, available: protocols.includes(model.protocol),
+          capabilities: model.capabilities, price_tier: model.priceTier,
+          pricing: { input_per_1k: model.usdPerMillion.input * 600, output_per_1k: model.usdPerMillion.output * 600 }
+        }))
       ]
     }));
   }
+  if (req.method === "GET" && req.url === "/v1/models") {
+    if (req.headers.authorization !== "Bearer " + ownKey) return res.writeHead(401).end();
+    res.writeHead(200, { "Content-Type": "application/json" });
+    return res.end(JSON.stringify({ data: [{ id: "MiniMax-M3" }, { id: "deepseek-v4.1-flash" }, { id: "MiniMax-M3" }, {}] }));
+  }
 
-  const official = req.url === "/v1/ai/chat/completions";
+  const isResponses = url.pathname === "/v1/ai/responses";
+  const gemini = url.pathname.match(/^\/v1\/ai\/gemini\/models\/([^:]+):(streamGenerateContent|generateContent)$/);
+  const official = isResponses || Boolean(gemini) || req.url === "/v1/ai/chat/completions";
   if (req.method !== "POST" || (!official && req.url !== "/v1/chat/completions")) return res.writeHead(404).end();
-  if (req.headers.authorization !== "Bearer " + (official ? deviceToken : ownKey)) return res.writeHead(401).end();
+  if (req.headers.authorization !== "Bearer " + (official ? cloudAccessToken : ownKey)) return res.writeHead(401).end();
   let raw = "";
   for await (const chunk of req) raw += chunk;
   const body = JSON.parse(raw);
-  const image = body.messages.some((message) => Array.isArray(message.content) && message.content.some((part) => part.type === "image_url"));
   const toolResult = raw.includes("private smoke fixture");
+  const json = (value) => res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify(value));
+  const writeEvent = (value) => res.write(`data: ${JSON.stringify(value)}\n\n`);
+  const reject = (message) => res.writeHead(400, { "Content-Type": "application/json" }).end(JSON.stringify({ error: { message } }));
+  if (isResponses) {
+    if (body.temperature !== undefined || body.store !== false || !body.include?.includes("reasoning.encrypted_content")) {
+      return reject("GPT 6.2 请求参数不兼容");
+    }
+    const replayed = body.input.some((item) => item.encrypted_content === reasoningItem.encrypted_content);
+    if (toolResult && !replayed) return reject("Responses 缺少原始推理条目");
+    if (body.stream && body.tools?.some((tool) => tool.type === "function" && tool.strict !== false)) {
+      return reject("Agent 工具定义含可选字段");
+    }
+    calls.push({ official, model: body.model, protocol: "responses", stream: Boolean(body.stream), toolResult, replayed });
+    const response = { id: "resp_mock", created_at: 1, model: body.model,
+      incomplete_details: null, usage: { input_tokens: 20, output_tokens: 10 } };
+    const message = (text) => ({ type: "message", role: "assistant", content: [{ type: "output_text", text, annotations: [] }] });
+    if (!body.stream) return json({ ...response, output: [reasoningItem, message(JSON.stringify(plan))] });
+    res.writeHead(200, { "Content-Type": "text/event-stream" });
+    writeEvent({ type: "response.created", response });
+    if (!toolResult) {
+      const item = { type: "function_call", id: "tool_mock", call_id: "call_mock", name: "fs_readFile",
+        arguments: JSON.stringify(fixtureArguments), status: "completed" };
+      writeEvent({ type: "response.output_item.added", output_index: 1, item: { ...item, arguments: "" } });
+      writeEvent({ type: "response.output_item.done", output_index: 1, item });
+      writeEvent({ type: "response.completed", response: { ...response, output: [reasoningItem, item] } });
+    } else {
+      writeEvent({ type: "response.output_text.delta", delta: "测试任务完成" });
+      writeEvent({ type: "response.completed", response });
+    }
+    return res.end();
+  }
+  if (gemini) {
+    if (req.headers["x-goog-api-key"]) return reject("Google SDK 的占位密钥不能送到 Relay");
+    const stream = gemini[2] === "streamGenerateContent";
+    const image = body.contents.some((content) => content.parts.some((part) => part.inlineData?.mimeType === "image/png"));
+    const originalTurn = body.contents.find((content) => content.parts.some((part) => part.thoughtSignature === "gemini_signature"));
+    const responseId = body.contents.at(-1)?.parts[0]?.functionResponse?.id;
+    const replayed = Boolean(originalTurn) && responseId === "gemini_function_id";
+    if (toolResult && !replayed) return reject("Gemini 缺少原始 thoughtSignature 或 functionCall ID");
+    calls.push({ official, model: gemini[1], protocol: "gemini", stream, image, toolResult, replayed });
+    const usageMetadata = { promptTokenCount: 20, candidatesTokenCount: 10, totalTokenCount: 30 };
+    const result = (parts) => ({ candidates: [{ content: { parts }, finishReason: "STOP" }], usageMetadata });
+    if (!stream) return json(result([{ text: image ? "测试图片" : JSON.stringify(plan) }]));
+    res.writeHead(200, { "Content-Type": "text/event-stream" });
+    const parts = toolResult
+      ? [{ text: "测试任务完成" }]
+      : [{ functionCall: { id: "gemini_function_id", name: "fs_readFile", args: fixtureArguments }, thoughtSignature: "gemini_signature" }];
+    writeEvent(result(parts));
+    return res.end();
+  }
+  const image = body.messages.some((message) => Array.isArray(message.content) && message.content.some((part) => part.type === "image_url"));
   const names = (body.tools ?? []).map((tool) => tool.function.name);
-  calls.push({ official, model: body.model, image, stream: Boolean(body.stream), toolResult });
+  const replayed = body.messages.some((message) => message.reasoning_content === "工具推理内容");
+  if (body.model === "kimi-k3" && (body.temperature !== undefined || (toolResult && !replayed))) {
+    return reject("Kimi K3 需要默认温度和原始工具推理内容");
+  }
+  calls.push({ official, model: body.model, protocol: "chat-completions", image, stream: Boolean(body.stream), toolResult, replayed });
   if (names.some((name) => !/^[a-zA-Z0-9_-]+$/.test(name))) {
     res.writeHead(400, { "Content-Type": "application/json" });
     return res.end(JSON.stringify({ error: { message: "invalid function name" } }));
@@ -80,6 +154,7 @@ const upstream = createServer(async (req, res) => {
     : !toolResult && names.includes("fs_readFile") ? "fs_readFile" : null;
   if (tool) {
     const args = tool === "verify_connection" ? { ready: true } : { filePath: "fixture.txt" };
+    if (body.model === "kimi-k3") chunk({ reasoning_content: "工具推理内容" });
     chunk({ tool_calls: [{ index: 0, id: "call_1", type: "function",
       function: { name: tool, arguments: JSON.stringify(args) } }] });
     chunk({}, "tool_calls");
@@ -117,7 +192,7 @@ async function startDaemon() {
     cwd: daemonDir,
     env: { ...process.env, MYAGENT_HOME: home, DAEMON_DB_PATH: path.join(home, "agent.db"),
       DAEMON_PORT: String(daemonPort), DAEMON_HOST: "127.0.0.1", EXPERTS_DIR: path.join(daemonDir, "experts"),
-      TASK_QUEUE_AUTO: "1", MAX_CONCURRENT_TASKS: "1", CLOUD_RELAY_URL: baseUrl, CLOUD_DEVICE_TOKEN: deviceToken,
+      TASK_QUEUE_AUTO: "1", MAX_CONCURRENT_TASKS: "1",
       OFFICIAL_MODELS_CONFIG: path.join(home, "absent.json"),
       OPENAI_API_KEY: "", ANTHROPIC_API_KEY: "", DEEPSEEK_API_KEY: "", OLLAMA_BASE_URL: "" },
     stdio: ["ignore", "pipe", "pipe"]
@@ -180,12 +255,36 @@ const completed = (taskId) => until(async () => {
 
 try {
   await startDaemon();
+  const now = Date.now();
+  const cloud = await rpc("cloud.session", {
+    cloudUrl: baseUrl,
+    session: {
+      accessToken: cloudAccessToken, refreshToken: "smoke-cloud-refresh-token",
+      accessExpiresAt: now + 600_000, refreshExpiresAt: now + 3_600_000,
+      user: { id: "smoke-user", email: "smoke@example.test", emailVerified: true, displayName: "Smoke", createdAt: now }
+    }
+  });
+  assert.equal(cloud.linked, true);
   const snapshot = await rpc("models.snapshot");
   const fast = snapshot.taskModels.find((entry) => entry.actualModelName === "agent-fast");
   const vision = snapshot.taskModels.find((entry) => entry.actualModelName === "agent-vision");
   assert.equal(fast.source, "official");
   assert.equal(vision.available, true);
-  assert.ok(!JSON.stringify(snapshot).includes(deviceToken));
+  assert.deepEqual(vision.upstreamModelIds, ["deepseek-v4.1-flash"]);
+  assert.ok(!JSON.stringify(snapshot).includes(cloudAccessToken));
+  assert.equal(catalog.models.length, 14);
+  for (const model of catalog.models) {
+    const entry = snapshot.taskModels.find((option) => option.actualModelName === model.id);
+    assert.equal(entry?.displayName, model.id);
+    assert.deepEqual(entry.upstreamModelIds, [model.id]);
+    assert.equal(entry.source, "official");
+    assert.equal(entry.available, true);
+  }
+  const remote = await rpc("models.fetchRemoteModels", {
+    providerType: "openai-compatible", baseUrl: baseUrl + "/v1", apiKey: ownKey
+  });
+  assert.equal(remote.ok, true);
+  assert.deepEqual(remote.models, ["MiniMax-M3", "deepseek-v4.1-flash"]);
   const personal = await rpc("models.addPersonal", {
     displayName: "视觉 Agent", baseUrl: baseUrl + "/v1", actualModelName: "agent-vision", apiKey: ownKey, vision: true
   });
@@ -220,7 +319,21 @@ try {
   assert.equal(calls.at(-1).official, true);
   assert.equal(calls.at(-1).model, "agent-fast");
 
-  console.log("任务模型冒烟通过：目录同步、自带 Key 验证、视觉校验、重启恢复、续跑继承和 Auto 路由");
+  for (const [model, protocol] of [["gpt-6.2-sol", "responses"], ["gemini-4-argon", "gemini"], ["kimi-k3", "chat-completions"]]) {
+    const before = calls.length;
+    const selection = modelChoice(`ep-cloud-${model}`);
+    const task = await start(`验证 ${model} 的平台供给`, selection, protocol === "gemini" ? [attachment.id] : undefined);
+    const finished = await completed(task.taskId);
+    const taskCalls = calls.slice(before);
+    assert.equal(finished.modelSource, "official");
+    assert.deepEqual(finished.modelChoice, selection);
+    assert.ok(taskCalls.every((call) => call.protocol === protocol && call.model === model));
+    assert.ok(taskCalls.some((call) => !call.stream));
+    assert.ok(taskCalls.some((call) => call.stream && call.toolResult && call.replayed));
+    if (protocol === "gemini") assert.ok(taskCalls.some((call) => call.image));
+  }
+
+  console.log("任务模型冒烟通过：14 款目录、三种协议的规划和工具回传、视觉校验、重启恢复、续跑继承与 Auto 路由");
 } finally {
   await stopDaemon();
   upstream.closeAllConnections();

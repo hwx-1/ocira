@@ -7,7 +7,8 @@ use serde_json::{json, Value};
 use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    AppHandle, Emitter, Manager, RunEvent, WindowEvent,
+    webview::NewWindowResponse,
+    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, RunEvent, WebviewBuilder, WebviewUrl, WindowEvent,
 };
 use tauri_plugin_shell::{
     process::{CommandChild, CommandEvent},
@@ -213,19 +214,162 @@ fn daemon_log(message: String) {
     eprintln!("[ui] {message}");
 }
 
+// ---------- 内置浏览器：主窗口内的子 webview ----------
+
+/// 子 webview 的安全策略（来自设置页「浏览器」，由前端从引擎设置读取后传入）
+#[derive(Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BrowserOptions {
+    /// 允许的域名（留空 = 不限制）；命中黑名单优先拦截
+    allowed_domains: Vec<String>,
+    blocked_domains: Vec<String>,
+    enable_javascript: bool,
+    allow_downloads: bool,
+    allow_popups: bool,
+}
+
+fn host_of(url: &tauri::Url) -> String {
+    url.host_str().unwrap_or("").to_lowercase()
+}
+
+fn domain_matches(host: &str, pattern: &str) -> bool {
+    let p = pattern.trim().trim_start_matches('.').to_lowercase();
+    if p.is_empty() {
+        return false;
+    }
+    host == p || host.ends_with(&format!(".{p}"))
+}
+
+/// 导航放行判定：黑名单优先；白名单非空时必须命中
+fn navigation_allowed(url: &tauri::Url, options: &BrowserOptions) -> bool {
+    let scheme = url.scheme();
+    if scheme != "http" && scheme != "https" {
+        return false;
+    }
+    let host = host_of(url);
+    if options.blocked_domains.iter().any(|d| domain_matches(&host, d)) {
+        return false;
+    }
+    if options.allowed_domains.is_empty() {
+        return true;
+    }
+    options.allowed_domains.iter().any(|d| domain_matches(&host, d))
+}
+
+fn parse_url(raw: &str, options: &BrowserOptions) -> Result<tauri::Url, String> {
+    let url: tauri::Url = raw.parse().map_err(|e| format!("非法地址: {e}"))?;
+    if !navigation_allowed(&url, options) {
+        return Err(format!("地址被浏览器安全策略拦截: {url}"));
+    }
+    Ok(url)
+}
+
+/// 在主窗口里开一个子 webview（内置浏览器 pane）
+#[tauri::command]
+fn browser_open(
+    app: AppHandle,
+    label: String,
+    url: String,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    options: BrowserOptions,
+) -> Result<(), String> {
+    if app.get_webview(&label).is_some() {
+        return Err(format!("浏览器面板已存在: {label}"));
+    }
+    let window = app.get_window("main").ok_or("主窗口不存在")?;
+    let target = parse_url(&url, &options)?;
+
+    let nav_options = options.clone();
+    let download_options = options.clone();
+    let popup_options = options.clone();
+    let mut builder = WebviewBuilder::new(&label, WebviewUrl::External(target))
+        .on_navigation(move |next| navigation_allowed(next, &nav_options))
+        .on_download(move |_webview, _event| download_options.allow_downloads)
+        .on_new_window(move |next, _features| {
+            if popup_options.allow_popups && navigation_allowed(&next, &popup_options) {
+                NewWindowResponse::Allow
+            } else {
+                NewWindowResponse::Deny
+            }
+        });
+    if !options.enable_javascript {
+        builder = builder.disable_javascript();
+    }
+
+    window
+        .add_child(builder, LogicalPosition::new(x, y), LogicalSize::new(width, height))
+        .map_err(|e| format!("创建浏览器面板失败: {e}"))?;
+    Ok(())
+}
+
+/// 跟随布局调整子 webview 的位置与尺寸（逻辑像素）
+#[tauri::command]
+fn browser_set_bounds(app: AppHandle, label: String, x: f64, y: f64, width: f64, height: f64) -> Result<(), String> {
+    let webview = app.get_webview(&label).ok_or_else(|| format!("浏览器面板不存在: {label}"))?;
+    webview
+        .set_position(LogicalPosition::new(x, y))
+        .map_err(|e| format!("设置位置失败: {e}"))?;
+    webview
+        .set_size(LogicalSize::new(width.max(1.0), height.max(1.0)))
+        .map_err(|e| format!("设置尺寸失败: {e}"))?;
+    Ok(())
+}
+
+/// 标签切走 / 弹窗遮挡时把子 webview 挪出可视区（Webview 没有 set_visible，用位置 + 尺寸模拟隐藏）
+#[tauri::command]
+fn browser_set_visible(app: AppHandle, label: String, visible: bool) -> Result<(), String> {
+    if visible {
+        // 恢复可见由前端紧接着调用 browser_set_bounds 传回真实矩形
+        return Ok(());
+    }
+    let webview = app.get_webview(&label).ok_or_else(|| format!("浏览器面板不存在: {label}"))?;
+    webview
+        .set_position(LogicalPosition::new(-10_000.0, -10_000.0))
+        .map_err(|e| format!("隐藏失败: {e}"))?;
+    webview
+        .set_size(LogicalSize::new(1.0, 1.0))
+        .map_err(|e| format!("隐藏失败: {e}"))?;
+    Ok(())
+}
+
+#[tauri::command]
+fn browser_navigate(app: AppHandle, label: String, url: String, options: BrowserOptions) -> Result<(), String> {
+    let webview = app.get_webview(&label).ok_or_else(|| format!("浏览器面板不存在: {label}"))?;
+    let target = parse_url(&url, &options)?;
+    webview.navigate(target).map_err(|e| format!("导航失败: {e}"))
+}
+
+#[tauri::command]
+fn browser_close(app: AppHandle, label: String) -> Result<(), String> {
+    if let Some(webview) = app.get_webview(&label) {
+        webview.close().map_err(|e| format!("关闭浏览器面板失败: {e}"))?;
+    }
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_http::init())
+        .plugin(tauri_plugin_dialog::init())
         .manage(EngineState::default())
         .invoke_handler(tauri::generate_handler![
             daemon_rpc,
             daemon_state,
             daemon_restart,
-            daemon_log
+            daemon_log,
+            browser_open,
+            browser_set_bounds,
+            browser_set_visible,
+            browser_navigate,
+            browser_close
         ])
         .setup(|app| {
             // 1. 拉起本机引擎（stdio，零端口）；失败不阻塞界面，前端会显示离线态并可重试

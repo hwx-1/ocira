@@ -7,6 +7,8 @@ import { verifyAccessToken } from "../auth/tokens.js";
 import { BillingService } from "../billing/service.js";
 import { BILLING_PLANS } from "../billing/plans.js";
 import { relayConfig } from "../config.js";
+import { RemoteHub } from "../remote/hub.js";
+import { RemoteService } from "../remote/service.js";
 import { applyCors } from "./cors.js";
 
 /**
@@ -119,7 +121,12 @@ function requireAdmin(ctx: RequestContext) {
   }
 }
 
-export function createHttpServer(accounts: AccountService, billing: BillingService, gateway: AiGateway): Server {
+export function createHttpServer(
+  accounts: AccountService,
+  billing: BillingService,
+  gateway: AiGateway,
+  remote: RemoteService
+): { server: Server; remoteHub: RemoteHub } {
   const routes: Route[] = [
     route("GET", "/healthz", async (ctx) => sendJson(ctx.res, 200, { status: "alive", ts: Date.now() })),
 
@@ -261,7 +268,7 @@ export function createHttpServer(accounts: AccountService, billing: BillingServi
       sendJson(ctx.res, 200, { orders: await billing.listOrders(userId, queryLimit(ctx.req, 20)) });
     }),
 
-    // ---------- official-cloud 云网关（OpenAI 兼容） ----------
+    // ---------- official-cloud 云网关 ----------
     route("GET", "/v1/ai/models", async (ctx) => {
       await gateway.handleModels(ctx.req, ctx.res);
     }),
@@ -269,10 +276,75 @@ export function createHttpServer(accounts: AccountService, billing: BillingServi
       "POST",
       "/v1/ai/chat/completions",
       async (ctx) => {
-        await gateway.handleChat(ctx.req, ctx.res);
+        await gateway.handleInference(ctx.req, ctx.res, "chat-completions");
       },
       { rawBody: true }
     ),
+    route(
+      "POST",
+      "/v1/ai/responses",
+      async (ctx) => {
+        await gateway.handleInference(ctx.req, ctx.res, "responses");
+      },
+      { rawBody: true }
+    ),
+    route(
+      "POST",
+      "/v1/ai/gemini/models/:modelAction",
+      async (ctx) => {
+        await gateway.handleInference(ctx.req, ctx.res, "gemini", ctx.params.modelAction);
+      },
+      { rawBody: true }
+    ),
+
+    // ---------- 远程操作（设备中继） ----------
+    route("POST", "/v1/remote/hosts", async (ctx) => {
+      const userId = await requireUser(ctx);
+      sendJson(ctx.res, 200, await remote.registerHost(userId, ctx.body));
+    }),
+    route("GET", "/v1/remote/hosts", async (ctx) => {
+      const userId = await requireUser(ctx);
+      sendJson(ctx.res, 200, { hosts: await remote.listHosts(userId) });
+    }),
+    route("DELETE", "/v1/remote/hosts/:id", async (ctx) => {
+      const userId = await requireUser(ctx);
+      const pairingIds = await remote.pairingIdsOfHost(ctx.params.id);
+      const result = await remote.revokeHost(userId, ctx.params.id);
+      for (const pairingId of pairingIds) remoteHub.dropPairing(pairingId);
+      sendJson(ctx.res, 200, result);
+    }),
+    route("POST", "/v1/remote/pairings", async (ctx) => {
+      const userId = await requireUser(ctx);
+      sendJson(ctx.res, 200, await remote.createPairing(userId, ctx.body));
+    }),
+    route("GET", "/v1/remote/pairings", async (ctx) => {
+      const userId = await requireUser(ctx);
+      const pairings = await remote.listPairings(userId);
+      sendJson(ctx.res, 200, {
+        pairings: pairings.map((p) => ({ ...p, online: remoteHub.isClientOnline(p.id) }))
+      });
+    }),
+    route("POST", "/v1/remote/pairings/claim", async (ctx) => {
+      assertRateLimit(ctx.req);
+      const userId = await requireUser(ctx);
+      sendJson(ctx.res, 200, await remote.claimPairing(userId, ctx.body));
+    }),
+    route("DELETE", "/v1/remote/pairings/:id", async (ctx) => {
+      const userId = await requireUser(ctx);
+      const result = await remote.revokePairing(userId, ctx.params.id);
+      if (result.revoked) remoteHub.dropPairing(ctx.params.id);
+      sendJson(ctx.res, 200, result);
+    }),
+    // 扫码入口：302 到 Web 端远控页。浏览器会保留原 URL 的 # 片段（端到端密钥不经过中继）
+    route("GET", "/v1/remote/pair", async (ctx) => {
+      const url = new URL(ctx.req.url ?? "/", relayConfig.publicUrl);
+      const code = url.searchParams.get("code") ?? "";
+      const target = new URL(`${relayConfig.webAppUrl}/remote`);
+      if (code) target.searchParams.set("code", code);
+      target.searchParams.set("relay", relayConfig.publicUrl);
+      ctx.res.writeHead(302, { Location: target.toString() });
+      ctx.res.end();
+    }),
 
     // ---------- 管理端（ADMIN_API_KEY） ----------
     route("POST", "/v1/admin/redeem-codes", async (ctx) => {
@@ -297,7 +369,9 @@ export function createHttpServer(accounts: AccountService, billing: BillingServi
     })
   ];
 
-  return createServer(async (req, res) => {
+  const remoteHub = new RemoteHub(remote);
+
+  const server = createServer(async (req, res) => {
     applyCors(req, res);
     if (req.method === "OPTIONS") {
       res.writeHead(204);
@@ -328,4 +402,8 @@ export function createHttpServer(accounts: AccountService, billing: BillingServi
       }
     }
   });
+
+  // 远程操作 WebSocket 中枢：/v1/remote/ws 升级请求由它接管，其余路径直接断开
+  remoteHub.attach(server);
+  return { server, remoteHub };
 }

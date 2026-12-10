@@ -1,0 +1,194 @@
+import { z } from "zod";
+
+/**
+ * 本机引擎设置（设置页「构成 / 编码 / 集成」等分区落到引擎侧的项）。
+ * 桌面端与引擎共享同一份 schema：桌面端读默认值做 UI，引擎按 overrides 覆盖环境变量默认值。
+ * 落盘只存「用户改过的键」（~/.myagent/settings.json），有效值 = 环境变量默认 + overrides 深合并。
+ */
+
+export const SandboxModeSchema = z.enum(["read-only", "workspace-write", "full-access"]);
+/** 审批策略：always = 全部询问；by-risk = 只读免审、其余按风险询问；never = 全部自动允许（仍写审计） */
+export const ApprovalPolicySchema = z.enum(["always", "by-risk", "never"]);
+/** 执行节奏预设：只决定并发与节点上限，与模型选择/推理强度无关 */
+export const SpeedSchema = z.enum(["slow", "standard", "fast"]);
+export const OutputVerbositySchema = z.enum(["concise", "default", "detailed"]);
+export const MergeStrategySchema = z.enum(["squash", "merge", "rebase"]);
+export const HookEventSchema = z.enum(["pre-task", "post-task", "pre-tool", "post-tool"]);
+
+export const HookRuleSchema = z.object({
+  event: HookEventSchema,
+  /** 在任务工作目录执行的 shell 命令 */
+  command: z.string().min(1),
+  timeoutMs: z.number().int().min(1000).max(600_000).default(60_000)
+});
+
+export const ProjectEnvSchema = z.object({
+  /** 任务启动前在工作目录执行的初始化命令（留空表示不执行） */
+  setup: z.string().default(""),
+  timeoutMs: z.number().int().min(1000).max(600_000).default(120_000)
+});
+
+export const EngineSettingsSchema = z.object({
+  sandbox: z.object({
+    mode: SandboxModeSchema.default("workspace-write"),
+    allowNetwork: z.boolean().default(true)
+  }).default({}),
+
+  approval: z.object({
+    policy: ApprovalPolicySchema.default("by-risk"),
+    /** 中风险审批挂起超时（0 = 不超时）；高风险始终等待人工 */
+    timeoutMs: z.number().int().min(0).default(30 * 60_000),
+    /** by-risk 档下免审的命令前缀（只读白名单之外的补充） */
+    allowedCommandPrefixes: z.array(z.string()).default([]),
+    /** 免审可写路径（相对工作目录） */
+    allowedWritePaths: z.array(z.string()).default([])
+  }).default({}),
+
+  execution: z.object({
+    speed: SpeedSchema.default("standard"),
+    maxConcurrentTasks: z.number().int().min(1).max(16).default(3),
+    maxNodesPerTask: z.number().int().min(1).max(16).default(4),
+    queueAutoDispatch: z.boolean().default(true)
+  }).default({}),
+
+  followUp: z.object({
+    /** queue = 执行中追问排队，本轮结束后自动续跑；interrupt = 执行中禁止追加 */
+    mode: z.enum(["queue", "interrupt"]).default("queue")
+  }).default({}),
+
+  personalization: z.object({
+    customInstructions: z.string().default(""),
+    outputVerbosity: OutputVerbositySchema.default("default"),
+    /** 任务结束后后台从对话中提炼记忆（消耗模型额度） */
+    memoryAutoGenerate: z.boolean().default(false)
+  }).default({}),
+
+  terminal: z.object({
+    /** 集成终端 shell（留空 = 跟随 $SHELL） */
+    shell: z.string().default("")
+  }).default({}),
+
+  worktrees: z.object({
+    /** 工作树根目录（留空 = <git 公共目录>/myagent-worktrees） */
+    root: z.string().default(""),
+    /** 自动清理时保留的最近工作树数量（0 = 不限） */
+    keep: z.number().int().min(0).max(200).default(15),
+    autoCleanup: z.boolean().default(true),
+    /** 归档任务时删除工作树目录（分支保留，可恢复） */
+    deleteOnArchive: z.boolean().default(true)
+  }).default({}),
+
+  git: z.object({
+    /** 分支命名模板，支持 {taskId} 占位符 */
+    branchTemplate: z.string().min(1).default("myagent/{taskId}"),
+    mergeStrategy: MergeStrategySchema.default("squash"),
+    /** 创建 PR 后尝试开启自动合并（需要 gh 且仓库允许） */
+    prAutoMerge: z.boolean().default(false)
+  }).default({}),
+
+  plugins: z.object({
+    /** 全局插件许可：关闭后所有插件专家不参与路由 */
+    allowAll: z.boolean().default(true)
+  }).default({}),
+
+  hooks: z.object({
+    enabled: z.boolean().default(false),
+    events: z.array(HookRuleSchema).default([])
+  }).default({}),
+
+  environment: z.object({
+    /** 项目路径 -> 初始化脚本 */
+    projects: z.record(z.string(), ProjectEnvSchema).default({})
+  }).default({}),
+
+  models: z.object({
+    /** 任务模型池里隐藏的模型 id */
+    hiddenIds: z.array(z.string()).default([])
+  }).default({}),
+
+  voice: z.object({
+    /** 语音识别用的 openai-compatible 端点 id（model_endpoints），留空 = 自动挑一个 */
+    endpointId: z.string().default(""),
+    /** 本机 whisper 可执行文件（优先于端点） */
+    whisperPath: z.string().default(""),
+    /** 识别语言提示（如 zh / en），留空自动 */
+    language: z.string().default("")
+  }).default({}),
+
+  computerUse: z.object({
+    enabled: z.boolean().default(false),
+    /** 允许被操控的应用 bundle id 白名单（如 com.google.Chrome） */
+    allowedApps: z.array(z.string()).default([])
+  }).default({}),
+
+  browser: z.object({
+    allowDownloads: z.boolean().default(false),
+    allowPopups: z.boolean().default(false),
+    enableJavaScript: z.boolean().default(true),
+    /** 域名白名单（留空 = 不限制）；命中黑名单优先拦截 */
+    allowedDomains: z.array(z.string()).default([]),
+    blockedDomains: z.array(z.string()).default([])
+  }).default({}),
+
+  connection: z.object({
+    /** 始终阻止系统空闲休眠（否则仅任务/后台 job 运行期间阻止） */
+    keepAwakeAlways: z.boolean().default(false)
+  }).default({}),
+
+  remote: z.object({
+    /** 远程操作总开关：关闭时宿主不连中继，已配对设备全部失效 */
+    enabled: z.boolean().default(false),
+    /** 允许远端下发新任务 / 追问（关闭后远端只能看） */
+    allowDispatch: z.boolean().default(true),
+    /** 允许远端处理审批（关闭后审批只能在桌面端处理） */
+    allowApprovals: z.boolean().default(true),
+    /** 开放给远端的工作区（留空 = 全部已注册项目） */
+    allowedProjects: z.array(z.string()).default([])
+  }).default({})
+});
+
+export type EngineSettings = z.infer<typeof EngineSettingsSchema>;
+export type SandboxMode = z.infer<typeof SandboxModeSchema>;
+export type ApprovalPolicy = z.infer<typeof ApprovalPolicySchema>;
+export type Speed = z.infer<typeof SpeedSchema>;
+export type MergeStrategy = z.infer<typeof MergeStrategySchema>;
+export type HookRule = z.infer<typeof HookRuleSchema>;
+export type HookEvent = z.infer<typeof HookEventSchema>;
+
+/** 用户改过的键（深部分）；未出现的键沿用默认值 */
+export type EngineSettingsOverrides = {
+  [K in keyof EngineSettings]?: Partial<EngineSettings[K]>;
+};
+
+export const DEFAULT_ENGINE_SETTINGS: EngineSettings = EngineSettingsSchema.parse({});
+
+/** 速度预设 → 并发上限（UI 选档时同时写入这三个字段） */
+export const SPEED_PRESETS: Record<Speed, { maxConcurrentTasks: number; maxNodesPerTask: number }> = {
+  slow: { maxConcurrentTasks: 1, maxNodesPerTask: 2 },
+  standard: { maxConcurrentTasks: 3, maxNodesPerTask: 4 },
+  fast: { maxConcurrentTasks: 6, maxNodesPerTask: 8 }
+};
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** 深合并：对象递归合并，数组与标量整体覆盖 */
+export function deepMerge<T>(base: T, overrides: unknown): T {
+  if (!isPlainObject(overrides)) return (overrides === undefined ? base : (overrides as T));
+  const target: Record<string, unknown> = isPlainObject(base) ? { ...(base as Record<string, unknown>) } : {};
+  for (const [key, value] of Object.entries(overrides)) {
+    if (value === undefined) continue;
+    const current = target[key];
+    target[key] = isPlainObject(value) && isPlainObject(current) ? deepMerge(current, value) : value;
+  }
+  return target as T;
+}
+
+/** 有效设置 = 默认值 + overrides（结果再过一遍 schema，非法值直接报错而不是静默丢弃） */
+export function resolveEngineSettings(
+  overrides: unknown,
+  defaults: EngineSettings = DEFAULT_ENGINE_SETTINGS
+): EngineSettings {
+  return EngineSettingsSchema.parse(deepMerge(defaults, overrides ?? {}));
+}

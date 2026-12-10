@@ -68,6 +68,12 @@ export function useWorkspace(enabled: boolean) {
     applyModelSnapshot(await daemonRpc.request<ModelPoolSnapshot>("models.addPersonal", input));
   }, [applyModelSnapshot]);
 
+  const loadRemoteModels = useCallback(async (input: Pick<AddPersonalModelInput, "providerType" | "baseUrl" | "apiKey">) => {
+    const result = await daemonRpc.request<{ ok: boolean; models: string[]; message: string }>("models.fetchRemoteModels", input);
+    if (!result.ok) throw new Error(result.message);
+    return result.models;
+  }, []);
+
   const toggleModel = useCallback(async (endpointId: string, enabled: boolean) => {
     applyModelSnapshot(await daemonRpc.request<ModelPoolSnapshot>("models.toggleEndpoint", { endpointId, enabled }));
   }, [applyModelSnapshot]);
@@ -289,10 +295,22 @@ export function useWorkspace(enabled: boolean) {
     []
   );
 
-  /** 同任务续跑：携带历史上下文在同一工作目录 / 工作树上继续执行 */
+  /** 同任务续跑：携带历史上下文在同一工作目录 / 工作树上继续执行；执行中调用会进入排队（本轮结束后自动续跑） */
   const followUp = useCallback(
-    async (taskId: string, prompt: string, options: { expertId?: string; preferredModelId?: string; modelChoice?: TaskModelChoice; attachmentIds: string[] }) => {
-      const res = await daemonRpc.request<Pick<TaskSummary, "modelChoice" | "modelName" | "modelSource"> & { taskId: string; round: number; status: string }>("task.followUp", {
+    async (
+      taskId: string,
+      prompt: string,
+      options: { expertId?: string; preferredModelId?: string; modelChoice?: TaskModelChoice; attachmentIds: string[] }
+    ): Promise<{ queued: boolean; round?: number; position?: number }> => {
+      const res = await daemonRpc.request<
+        Pick<TaskSummary, "modelChoice" | "modelName" | "modelSource"> & {
+          taskId: string;
+          round?: number;
+          status?: string;
+          queued?: boolean;
+          position?: number;
+        }
+      >("task.followUp", {
         taskId,
         prompt,
         expertId: options.expertId || undefined,
@@ -300,15 +318,16 @@ export function useWorkspace(enabled: boolean) {
         modelChoice: options.modelChoice,
         attachmentIds: options.attachmentIds
       });
+      if (res.queued) return { queued: true, position: res.position ?? 1 };
       setTasks((prev) =>
         prev.map((t) =>
           t.id === taskId
-            ? { ...t, status: res.status === "queued" ? "queued" : "running", round: res.round, updatedAt: Date.now(),
+            ? { ...t, status: res.status === "queued" ? "queued" : "running", round: res.round ?? t.round, updatedAt: Date.now(),
                 modelChoice: res.modelChoice, modelName: res.modelName, modelSource: res.modelSource }
             : t
         )
       );
-      return res.round;
+      return { queued: false, round: res.round };
     },
     []
   );
@@ -422,6 +441,7 @@ export function useWorkspace(enabled: boolean) {
     models,
     taskModels,
     addPersonalModel,
+    loadRemoteModels,
     toggleModel,
     approvals,
     projects,

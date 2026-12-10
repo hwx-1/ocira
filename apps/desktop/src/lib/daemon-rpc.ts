@@ -27,7 +27,10 @@ interface PendingRequest {
   timer: ReturnType<typeof setTimeout>;
 }
 
-const DAEMON_URL = "ws://127.0.0.1:9527";
+/** 浏览器预览时可用 ?daemon=ws://host:port 指向别的引擎实例（默认本机 9527） */
+const DAEMON_URL =
+  (typeof window !== "undefined" && new URLSearchParams(window.location.search).get("daemon")) ||
+  "ws://127.0.0.1:9527";
 const RECONNECT_INTERVAL_MS = 2000;
 /** 引擎长时间不在线时指数退避，避免每 2 秒空打一次连接请求 */
 const MAX_RECONNECT_INTERVAL_MS = 15_000;

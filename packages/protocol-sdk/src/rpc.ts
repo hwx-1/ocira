@@ -14,12 +14,29 @@ export const RpcRequestSchema = z.object({
     "task.enqueue",
     "task.claim",
     "task.release",
+    "task.archive",
+    "task.unarchive",
     "worktree.diff",
     "worktree.apply",
     "worktree.discard",
+    "worktree.list",
+    "worktree.prune",
     "job.list",
     "job.output",
     "job.kill",
+    "terminal.create",
+    "terminal.input",
+    "terminal.resize",
+    "terminal.close",
+    "terminal.list",
+    "git.status",
+    "git.diff",
+    "git.commitMessage",
+    "git.commit",
+    "git.push",
+    "git.prDraft",
+    "git.prStatus",
+    "git.prCreate",
     "approval.resolve",
     "approval.list",
     "experts.list",
@@ -41,6 +58,8 @@ export const RpcRequestSchema = z.object({
     "chat.history",
     "chat.renameSession",
     "chat.deleteSession",
+    "chat.archiveSession",
+    "chat.restoreSession",
     "project.add",
     "project.remove",
     "project.list",
@@ -48,6 +67,7 @@ export const RpcRequestSchema = z.object({
     "plugin.list",
     "plugin.install",
     "plugin.uninstall",
+    "plugin.toggle",
     "memory.list",
     "memory.add",
     "memory.update",
@@ -71,8 +91,24 @@ export const RpcRequestSchema = z.object({
     "fs.create",
     "fs.rename",
     "fs.delete",
+    "fs.openExternal",
     "account.overview",
+    "usage.stats",
     "system.ping",
+    "system.diagnostics",
+    "voice.transcribe",
+    "computer.frontApp",
+    "computer.permissions",
+    "system.selfcheck",
+    "history.scan",
+    "history.import",
+    "remote.status",
+    "remote.pair",
+    "remote.revoke",
+    "settings.get",
+    "settings.update",
+    "settings.reset",
+    "settings.export",
     "cloud.session",
     "cloud.status",
     "auth.status",
@@ -168,6 +204,13 @@ export type DaemonEvent = (
       round: number;
     }
   | {
+      /** 执行中追问进入排队（本轮结束后自动续跑） */
+      type: "task.follow_up_queued";
+      taskId: string;
+      prompt: string;
+      position: number;
+    }
+  | {
       type: "worktree.created";
       taskId: string;
       worktreePath: string;
@@ -211,9 +254,25 @@ export type DaemonEvent = (
       approvalId: string;
       taskId: string;
       riskLevel: "medium" | "high";
-      actionType: "pty.execCommand" | "fs.writeFile";
+      actionType:
+        | "pty.execCommand"
+        | "fs.writeFile"
+        | "computer.screenshot"
+        | "computer.click"
+        | "computer.type"
+        | "computer.keys"
+        | "computer.scroll";
       summary: string;
       payload: { command?: string; filePath?: string; unifiedDiff?: string };
+    }
+  | {
+      /** 审批已出结论：人工决策，或被审批策略自动放行 / 超时拒绝（auto = 非人工） */
+      type: "approval.resolved";
+      approvalId: string;
+      taskId: string;
+      approved: boolean;
+      auto?: boolean;
+      reason?: string;
     }
   | {
       type: "pty.stdout";
@@ -266,6 +325,12 @@ export type DaemonEvent = (
       expertIds: string[];
     }
   | {
+      /** 插件启用状态变化（设置页「插件」） */
+      type: "plugin.toggled";
+      pluginId: string;
+      enabled: boolean;
+    }
+  | {
       type: "memory.updated";
     }
   | {
@@ -303,6 +368,18 @@ export type DaemonEvent = (
       path: string;
       kind: "write" | "create" | "rename" | "delete";
     }
+  | {
+      /** 交互式终端输出（不持久化，仅广播给在线客户端） */
+      type: "terminal.output";
+      terminalId: string;
+      data: string;
+    }
+  | {
+      /** 交互式终端进程退出 */
+      type: "terminal.exit";
+      terminalId: string;
+      exitCode: number;
+    }
 ) & {
   /** 任务级事件由 daemon 持久化后附带的全局递增序号，客户端据此做断线续传去重 */
   seq?: number;
@@ -322,6 +399,8 @@ export interface TaskSummary {
   modelChoice?: TaskModelChoice;
   modelName?: string;
   modelSource?: TaskModelOption["source"];
+  /** 归档时间（仅 task.list?archived=true 返回） */
+  archivedAt?: number | null;
   createdAt: number;
   updatedAt: number;
 }
@@ -375,6 +454,8 @@ export interface PluginInfo {
   expertIds: string[];
   /** 安装来源（本机文件夹 / zip 路径） */
   source: string;
+  /** 是否启用：停用后其专家不参与路由 */
+  enabled: boolean;
   createdAt: number;
 }
 
@@ -511,4 +592,44 @@ export interface AccountOverview {
   };
   byModel: Array<{ modelId: string; requests: number; inputTokens: number; outputTokens: number }>;
   tasks: { total: number; active: number; done30d: number };
+}
+
+/** 用量分析的单日聚合（usage.stats） */
+export interface UsageStatsDaily {
+  /** 本地时区日期 YYYY-MM-DD */
+  date: string;
+  requests: number;
+  inputTokens: number;
+  outputTokens: number;
+}
+
+/** 用量分析的分组切片（按模型 / 按入口 / 按工具） */
+export interface UsageStatsSlice {
+  key: string;
+  requests: number;
+  inputTokens: number;
+  outputTokens: number;
+}
+
+/** 设置页「简介 / 用量分析」数据（usage.stats）；taskId 传入时只统计该任务（输入框的上下文用量） */
+export interface UsageStats {
+  days: number;
+  taskId: string | null;
+  totals: {
+    requests: number;
+    inputTokens: number;
+    outputTokens: number;
+    cachedInputTokens: number;
+    successRate: number;
+  };
+  daily: UsageStatsDaily[];
+  byModel: UsageStatsSlice[];
+  bySource: UsageStatsSlice[];
+  tools: UsageStatsSlice[];
+  /** 连续使用天数 */
+  streakDays: number;
+  /** 统计区间内有消耗的天数 */
+  activeDays: number;
+  /** 最长会话时长（毫秒，按对话消息首末时间） */
+  longestSessionMs: number;
 }

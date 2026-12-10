@@ -7,6 +7,8 @@
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import type { MergeStrategy } from "@myagent/protocol-sdk";
+import { engineSettings } from "../system/settings.js";
 
 const GIT_TIMEOUT_MS = 30_000;
 const MAX_DIFF_CHARS = 200_000;
@@ -41,10 +43,29 @@ export interface WorktreeInfo {
   repoRoot: string;
 }
 
+/** 分支名净化：模板渲染后去掉 git ref 不允许的字符，避免 worktree add 直接报错 */
+function sanitizeBranch(raw: string): string {
+  const cleaned = raw
+    .replace(/[\s~^:?*[\\\x00-\x1f]+/g, "-")
+    .replace(/\/{2,}/g, "/")
+    .replace(/^[./-]+|[./-]+$/g, "")
+    .replace(/-+$/g, "");
+  if (!cleaned) throw new Error(`分支命名模板渲染结果非法: ${raw}`);
+  return cleaned;
+}
+
+/** 工作树根目录：设置页配置优先，否则落在 git 公共目录下的 myagent-worktrees */
+export function worktreeRootOf(repoRoot: string): string {
+  const configured = engineSettings.get().worktrees.root.trim();
+  if (configured) return path.resolve(configured);
+  const gitCommonDir = path.resolve(repoRoot, git(repoRoot, ["rev-parse", "--git-common-dir"]));
+  return path.join(gitCommonDir, "myagent-worktrees");
+}
+
 /**
  * 为任务创建隔离 worktree：
- * - 分支名 myagent/<taskId>，基于当前 HEAD；
- * - worktree 落在 git 公共目录下的 myagent-worktrees/<taskId>，不污染项目目录。
+ * - 分支名来自设置页「Git → 分支命名模板」（{taskId} 占位符），默认 myagent/<taskId>；
+ * - worktree 落在设置页「Worktrees → 根目录」或 git 公共目录下的 myagent-worktrees/<taskId>。
  */
 export function createWorktree(workspacePath: string, taskId: string): WorktreeInfo {
   if (!fs.existsSync(workspacePath)) {
@@ -62,9 +83,8 @@ export function createWorktree(workspacePath: string, taskId: string): WorktreeI
   }
 
   // submodule / linked worktree 场景下 .git 是文件，用 git-common-dir 定位真实 git 目录
-  const gitCommonDir = path.resolve(repoRoot, git(repoRoot, ["rev-parse", "--git-common-dir"]));
-  const worktreePath = path.join(gitCommonDir, "myagent-worktrees", taskId);
-  const branch = `myagent/${taskId}`;
+  const worktreePath = path.join(worktreeRootOf(repoRoot), taskId);
+  const branch = sanitizeBranch(engineSettings.get().git.branchTemplate.replace(/\{taskId\}/g, taskId));
 
   fs.mkdirSync(path.dirname(worktreePath), { recursive: true });
   git(repoRoot, ["worktree", "add", "-b", branch, worktreePath, baseRef]);
@@ -149,10 +169,17 @@ export interface WorktreeApplyResult {
 }
 
 /**
- * 把任务分支变更应用回主工作区（squash 合并，只暂存不提交，留给用户审查后自行 commit）。
+ * 把任务分支变更应用回主工作区，合并策略来自设置页「Git → 合并策略」：
+ * - squash：合并成一个暂存变更（不提交），与原行为一致；
+ * - merge：--no-commit --no-ff，保留分支历史但停在暂存态，由用户审查后自行 commit；
+ * - rebase：在工作树内把任务分支重放到主工作区 HEAD，主工作区再快进（会在主分支产生提交）。
  * 前置校验主工作区必须干净，冲突时回滚到应用前状态。
  */
-export function applyWorktreeToWorkspace(info: WorktreeInfo, commitMessage: string): WorktreeApplyResult {
+export function applyWorktreeToWorkspace(
+  info: WorktreeInfo,
+  commitMessage: string,
+  strategy: MergeStrategy = engineSettings.get().git.mergeStrategy
+): WorktreeApplyResult {
   const { repoRoot, worktreePath, branch } = info;
   const dirty = git(repoRoot, ["status", "--porcelain"]);
   if (dirty) {
@@ -162,16 +189,52 @@ export function applyWorktreeToWorkspace(info: WorktreeInfo, commitMessage: stri
   if (!summary.hasChanges) {
     return { applied: false, changedFiles: 0, message: "任务没有产生任何代码变更" };
   }
-  try {
-    git(repoRoot, ["merge", "--squash", branch]);
-  } catch (err) {
+
+  const rollback = () => {
     // 应用前已确认工作区干净：冲突回滚只会清除本次合并写入的内容
+    try {
+      git(repoRoot, ["merge", "--abort"]);
+    } catch {
+      /* 没有进行中的合并时 --abort 会报错，忽略 */
+    }
     try {
       git(repoRoot, ["reset", "--hard", "HEAD"]);
       git(repoRoot, ["clean", "-fd"]);
     } catch {
       /* 回滚尽力而为 */
     }
+  };
+
+  if (strategy === "rebase") {
+    const mainHead = git(repoRoot, ["rev-parse", "HEAD"]);
+    try {
+      // 任务分支被工作树检出，rebase 必须在工作树内做
+      git(worktreePath, ["rebase", "--onto", mainHead, info.baseRef]);
+    } catch (err) {
+      try {
+        git(worktreePath, ["rebase", "--abort"]);
+      } catch {
+        /* noop */
+      }
+      throw new Error(`任务变更与本地代码冲突（rebase），已中止。请手动处理分支 ${branch}。原始错误: ${String(err).slice(0, 300)}`);
+    }
+    try {
+      git(repoRoot, ["merge", "--ff-only", branch]);
+    } catch (err) {
+      throw new Error(`rebase 后快进失败，主工作区未改动。原始错误: ${String(err).slice(0, 300)}`);
+    }
+    return {
+      applied: true,
+      changedFiles: summary.changedFiles,
+      message: `已把 ${summary.changedFiles} 个文件的变更 rebase 到本地分支并快进（已提交）`
+    };
+  }
+
+  try {
+    if (strategy === "merge") git(repoRoot, ["merge", "--no-commit", "--no-ff", branch]);
+    else git(repoRoot, ["merge", "--squash", branch]);
+  } catch (err) {
+    rollback();
     throw new Error(`任务变更与本地代码冲突，已回滚。请手动合并分支 ${branch}。原始错误: ${String(err).slice(0, 300)}`);
   }
   return {
@@ -200,4 +263,45 @@ export function discardWorktree(info: WorktreeInfo): void {
       /* 分支可能已不存在 */
     }
   }
+}
+
+export interface WorktreeListItem {
+  worktreePath: string;
+  branch: string | null;
+}
+
+/** 仓库当前登记的全部工作树（git worktree list --porcelain） */
+export function listWorktrees(repoRoot: string): WorktreeListItem[] {
+  const out = git(repoRoot, ["worktree", "list", "--porcelain"]);
+  const items: WorktreeListItem[] = [];
+  let current: WorktreeListItem | null = null;
+  for (const line of out.split("\n")) {
+    if (line.startsWith("worktree ")) {
+      if (current) items.push(current);
+      current = { worktreePath: line.slice("worktree ".length).trim(), branch: null };
+    } else if (line.startsWith("branch ") && current) {
+      current.branch = line.slice("branch ".length).trim().replace(/^refs\/heads\//, "");
+    }
+  }
+  if (current) items.push(current);
+  return items;
+}
+
+/** 只删工作树目录、保留分支（自动清理 / 归档用：分支里的提交仍可恢复） */
+export function removeWorktreeDir(repoRoot: string, worktreePath: string): boolean {
+  if (!fs.existsSync(worktreePath)) {
+    try {
+      git(repoRoot, ["worktree", "prune"]);
+    } catch {
+      /* noop */
+    }
+    return false;
+  }
+  git(repoRoot, ["worktree", "remove", "--force", worktreePath]);
+  try {
+    git(repoRoot, ["worktree", "prune"]);
+  } catch {
+    /* noop */
+  }
+  return true;
 }

@@ -12,7 +12,7 @@ export const BILLING_PLANS: BillingPlan[] = [
     currency: "CNY",
     periodDays: 30,
     periodCredits: 100_000,
-    features: ["每 30 天发放 10 万算力点", "免费模型不限量（GLM-Flash / 本地 Ollama）", "BYOK 自带 Key 永久免费", "Web / 桌面端 / 手机端同账号"]
+    features: ["每 30 天发放 10 万算力点", "算力点可用于官方模型", "BYOK 自带 Key 永久免费", "Web / 桌面端 / 手机端同账号"]
   },
   {
     id: "pro",
@@ -21,7 +21,7 @@ export const BILLING_PLANS: BillingPlan[] = [
     currency: "CNY",
     periodDays: 30,
     periodCredits: 2_000_000,
-    features: ["每 30 天发放 200 万算力点", "旗舰模型全量开放（Claude / GPT / Kimi）", "Web / 桌面端 / 手机端同账号", "本机文件读写与任务执行（桌面端）"],
+    features: ["每 30 天发放 200 万算力点", "算力点可用于官方模型", "Web / 桌面端 / 手机端同账号", "本机文件读写与任务执行（桌面端）"],
     highlight: true
   },
   {
@@ -31,7 +31,7 @@ export const BILLING_PLANS: BillingPlan[] = [
     currency: "CNY",
     periodDays: 30,
     periodCredits: 10_000_000,
-    features: ["每 30 天发放 1000 万算力点", "旗舰模型全量开放（Claude / GPT / Kimi）", "团队成员共享算力池（后续开放）", "优先支持"]
+    features: ["每 30 天发放 1000 万算力点", "算力点可用于官方模型", "团队成员共享算力池（后续开放）", "优先支持"]
   }
 ];
 

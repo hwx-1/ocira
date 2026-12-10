@@ -5,6 +5,7 @@ import { createRequire } from "node:module";
 import { tool } from "ai";
 import { z } from "zod";
 import { daemonConfig } from "../config.js";
+import { engineSettings } from "../system/settings.js";
 import { isSeatbeltAvailable, wrapWithSeatbelt } from "./seatbelt.js";
 import type { BackgroundJobManager } from "./background-jobs.js";
 
@@ -61,18 +62,6 @@ type CommandApprovalRequester = (params: {
   payload: { command: string };
 }) => Promise<ApprovalDecision>;
 
-const SAFE_READONLY_PREFIXES = [
-  "ls", "pwd", "cat ", "head ", "tail ", "grep ", "rg ",
-  "git status", "git log", "git diff", "git branch",
-  "node -v", "pnpm -v", "npm -v", "tsc --noEmit"
-];
-
-function isSafeReadOnlyCommand(cmd: string): boolean {
-  const trimmed = cmd.trim();
-  if (/[;&|><`$]/.test(trimmed)) return false;
-  return SAFE_READONLY_PREFIXES.some((prefix) => trimmed === prefix.trim() || trimmed.startsWith(prefix));
-}
-
 /**
  * 传给子 shell 的环境变量白名单：
  * daemon 进程环境里持有模型 API Key 等敏感凭据，不能整体透传给任意命令。
@@ -115,12 +104,14 @@ export class PtySandboxRunner {
       const shellArgs = os.platform() === "win32" ? ["-Command", command] : ["-lc", command];
 
       // OS 级沙箱：macOS Seatbelt 包装；其他平台回退到策略层（白名单 + 审批）
+      // 档位每次执行都读设置：设置页切换后立即对后续命令生效
+      const sandbox = engineSettings.get().sandbox;
       const sandboxed = wrapWithSeatbelt(shell, shellArgs, {
         workspaceRoot,
-        mode: daemonConfig.sandboxMode,
-        allowNetwork: daemonConfig.sandboxAllowNetwork
+        mode: sandbox.mode,
+        allowNetwork: sandbox.allowNetwork
       });
-      if (!sandboxed && daemonConfig.sandboxMode !== "full-access" && !isSeatbeltAvailable() && !sandboxFallbackWarned) {
+      if (!sandboxed && sandbox.mode !== "full-access" && !isSeatbeltAvailable() && !sandboxFallbackWarned) {
         sandboxFallbackWarned = true;
         console.warn(`[Sandbox] 当前平台（${os.platform()}）暂不支持 OS 级沙箱，已回退到策略层审批防护`);
       }
@@ -186,23 +177,22 @@ export class PtySandboxRunner {
         if (abortSignal?.aborted) {
           return { exitCode: -1, status: "cancelled", output: "任务已取消，命令未执行" };
         }
-        if (!isSafeReadOnlyCommand(command)) {
-          const decision = await this.requestApproval({
-            taskId,
-            riskLevel: "high",
-            actionType: "pty.execCommand",
-            summary: `${background ? "后台执行" : "执行"}终端命令: ${command} (${reason})`,
-            payload: { command }
-          });
-          if (!decision.approved) {
-            return {
-              exitCode: -1,
-              status: "rejected",
-              output: decision.feedback
-                ? `用户拒绝执行此终端命令，并给出以下审阅意见：\n${decision.feedback}`
-                : "用户拒绝执行此终端命令"
-            };
-          }
+        // 是否需要人工确认由审批策略（设置页「构成」）统一判定：只读白名单 / 免审前缀自动放行并留审计
+        const decision = await this.requestApproval({
+          taskId,
+          riskLevel: "high",
+          actionType: "pty.execCommand",
+          summary: `${background ? "后台执行" : "执行"}终端命令: ${command} (${reason})`,
+          payload: { command }
+        });
+        if (!decision.approved) {
+          return {
+            exitCode: -1,
+            status: "rejected",
+            output: decision.feedback
+              ? `用户拒绝执行此终端命令，并给出以下审阅意见：\n${decision.feedback}`
+              : "用户拒绝执行此终端命令"
+          };
         }
         if (background) {
           if (!jobManager) return { error: "当前环境未启用后台 job 系统" };

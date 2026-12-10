@@ -1,0 +1,37 @@
+import type { PrStatusResult } from "@myagent/protocol-sdk";
+
+/** 把 PR 的失败检查与评审意见汇总成回灌给 Agent 的指令 */
+export function buildPrFeedback(status: PrStatusResult): string {
+  const pr = status.pr;
+  const lines: string[] = [`PR #${pr?.number ?? "?"}${pr?.title ? `「${pr.title}」` : ""} 有以下问题需要修复：`, ""];
+
+  const failed = status.checks.filter((check) => check.failed);
+  if (failed.length > 0) {
+    lines.push("## 失败的检查");
+    for (const check of failed) {
+      lines.push(`- ${check.name}：${check.conclusion ?? check.state}${check.url ? `（${check.url}）` : ""}`);
+    }
+    lines.push("");
+  }
+
+  if (status.reviewComments.length > 0) {
+    lines.push("## 评审意见（按文件与行号）");
+    status.reviewComments.forEach((comment, index) => {
+      lines.push(`${index + 1}. ${comment.author}：${comment.path ?? "（未指定文件）"}${comment.line ? `:${comment.line}` : ""}`);
+      lines.push(`   ${comment.body.trim().replace(/\n/g, "\n   ")}`);
+    });
+    lines.push("");
+  }
+
+  const others = status.comments.filter((comment) => comment.body.trim());
+  if (others.length > 0) {
+    lines.push("## PR 评论");
+    for (const comment of others) lines.push(`- ${comment.author}：${comment.body.trim()}`);
+    lines.push("");
+  }
+
+  lines.push(
+    "请逐条处理：先复现失败检查并修复，再按评审意见修改对应位置；改完后重新提交，并说明每条的处理结果。"
+  );
+  return lines.join("\n");
+}

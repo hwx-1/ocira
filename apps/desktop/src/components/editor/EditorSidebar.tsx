@@ -1,0 +1,314 @@
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import {
+  ChevronDown,
+  ChevronRight,
+  FilePlus2,
+  FileText,
+  Folder,
+  FolderOpen,
+  FolderPlus,
+  Loader2,
+  PanelLeftClose,
+  RefreshCw,
+  Search,
+  X
+} from "lucide-react";
+import type { FsEntry } from "@myagent/protocol-sdk";
+import { canPickFolder } from "../../lib/folder-picker";
+
+interface EditorSidebarProps {
+  width: number;
+  roots: string[];
+  activeRoot: string;
+  onSelectRoot: (path: string) => void;
+  tree: Record<string, FsEntry[]>;
+  expanded: Set<string>;
+  loadingDir: string | null;
+  activePath: string | null;
+  dirtyPaths: Set<string>;
+  openPaths: Set<string>;
+  disabled: boolean;
+  creating: "file" | "dir" | null;
+  createName: string;
+  onCreateNameChange: (value: string) => void;
+  onStartCreate: (kind: "file" | "dir") => void;
+  onCancelCreate: () => void;
+  onSubmitCreate: () => void;
+  onToggleDir: (path: string) => void;
+  onOpenFile: (path: string) => void;
+  onRefresh: () => void;
+  onQuickOpen: () => void;
+  onAddRoot: (path: string) => Promise<void>;
+  onPickFolder: () => Promise<void>;
+  onCollapse: () => void;
+}
+
+interface Row {
+  entry: FsEntry;
+  depth: number;
+}
+
+const baseName = (path: string) => path.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || path;
+const formatSize = (size: number) => (size > 1024 ? `${(size / 1024).toFixed(1)}k` : `${size}b`);
+
+/** 编辑器左侧：引入文件夹 + 文件树（Codex 风格：紧凑行、悬浮显示次要信息、键盘可导航） */
+export function EditorSidebar(props: EditorSidebarProps) {
+  const {
+    width,
+    roots,
+    activeRoot,
+    onSelectRoot,
+    tree,
+    expanded,
+    loadingDir,
+    activePath,
+    dirtyPaths,
+    openPaths,
+    disabled,
+    creating,
+    createName,
+    onCreateNameChange,
+    onStartCreate,
+    onCancelCreate,
+    onSubmitCreate,
+    onToggleDir,
+    onOpenFile,
+    onRefresh,
+    onQuickOpen,
+    onAddRoot,
+    onPickFolder,
+    onCollapse
+  } = props;
+
+  const [pathOpen, setPathOpen] = useState(!canPickFolder);
+  const [rootInput, setRootInput] = useState("");
+  const [focusIndex, setFocusIndex] = useState(0);
+  const listRef = useRef<HTMLDivElement | null>(null);
+
+  /** 展开状态下的可见行（扁平化后便于键盘导航） */
+  const rows = useMemo(() => {
+    const list: Row[] = [];
+    const walk = (dir: string, depth: number) => {
+      for (const entry of tree[dir] ?? []) {
+        list.push({ entry, depth });
+        if (entry.isDir && expanded.has(entry.path)) walk(entry.path, depth + 1);
+      }
+    };
+    if (activeRoot) walk(activeRoot, 0);
+    return list;
+  }, [tree, expanded, activeRoot]);
+
+  useEffect(() => {
+    setFocusIndex((index) => Math.min(index, Math.max(rows.length - 1, 0)));
+  }, [rows.length]);
+
+  const submitPath = async () => {
+    const value = rootInput.trim();
+    if (!value) return;
+    await onAddRoot(value);
+    setRootInput("");
+  };
+
+  const onKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (rows.length === 0) return;
+    const row = rows[focusIndex];
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      setFocusIndex((index) => Math.min(index + 1, rows.length - 1));
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      setFocusIndex((index) => Math.max(index - 1, 0));
+    } else if (e.key === "ArrowRight") {
+      if (row?.entry.isDir && !expanded.has(row.entry.path)) {
+        e.preventDefault();
+        onToggleDir(row.entry.path);
+      }
+    } else if (e.key === "ArrowLeft") {
+      if (row?.entry.isDir && expanded.has(row.entry.path)) {
+        e.preventDefault();
+        onToggleDir(row.entry.path);
+      }
+    } else if (e.key === "Enter" && row) {
+      e.preventDefault();
+      if (row.entry.isDir) onToggleDir(row.entry.path);
+      else onOpenFile(row.entry.path);
+    }
+  };
+
+  return (
+    <aside className="flex h-full shrink-0 flex-col border-r border-line bg-sidebar" style={{ width }}>
+      <div className="flex h-9 shrink-0 items-center gap-1 px-2">
+        <FolderOpen size={14} className="shrink-0 text-fg-muted" />
+        <select
+          className="min-w-0 flex-1 truncate rounded bg-transparent px-1 py-1 text-xs text-fg outline-none hover:bg-hover disabled:opacity-50"
+          value={activeRoot}
+          onChange={(e) => onSelectRoot(e.target.value)}
+          disabled={disabled}
+          title={activeRoot || "尚未引入文件夹"}
+        >
+          {roots.length === 0 && <option value="">尚未引入文件夹</option>}
+          {roots.map((root) => (
+            <option key={root} value={root}>
+              {baseName(root)}
+            </option>
+          ))}
+        </select>
+        <button type="button" className="rounded p-1 text-fg-muted hover:bg-hover" title="快速打开文件（⌘P）" onClick={onQuickOpen}>
+          <Search size={13} />
+        </button>
+        <button type="button" className="rounded p-1 text-fg-muted hover:bg-hover" title="刷新当前目录" onClick={onRefresh} disabled={!activeRoot}>
+          <RefreshCw size={13} />
+        </button>
+        <button type="button" className="rounded p-1 text-fg-muted hover:bg-hover" title="收起文件树（⌘B）" onClick={onCollapse}>
+          <PanelLeftClose size={13} />
+        </button>
+      </div>
+
+      <div className="flex shrink-0 items-center gap-1 px-2 pb-2">
+        <button
+          type="button"
+          className="flex min-w-0 flex-1 items-center gap-1 rounded border border-line px-2 py-1 text-xs text-fg-muted hover:bg-hover disabled:opacity-50"
+          onClick={() => (canPickFolder ? void onPickFolder() : setPathOpen(true))}
+          disabled={disabled}
+          title={canPickFolder ? "用系统选择器引入一个本机文件夹" : "浏览器预览下没有系统选择器：改用路径引入"}
+        >
+          <FolderPlus size={13} />
+          <span className="truncate">引入文件夹…</span>
+        </button>
+        <button type="button" className="rounded p-1 text-fg-muted hover:bg-hover" title="新建文件" onClick={() => onStartCreate("file")} disabled={disabled || !activeRoot}>
+          <FilePlus2 size={13} />
+        </button>
+        <button type="button" className="rounded p-1 text-fg-muted hover:bg-hover" title="新建文件夹" onClick={() => onStartCreate("dir")} disabled={disabled || !activeRoot}>
+          <FolderPlus size={13} />
+        </button>
+      </div>
+
+      {pathOpen && (
+        <div className="flex shrink-0 items-center gap-1 px-2 pb-2">
+          <input
+            className="min-w-0 flex-1 rounded border border-line bg-surface px-2 py-1 text-xs text-fg outline-none focus:border-amber-border"
+            placeholder="粘贴本机绝对路径，回车引入"
+            value={rootInput}
+            onChange={(e) => setRootInput(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") void submitPath();
+              if (e.key === "Escape") setRootInput("");
+            }}
+            disabled={disabled}
+          />
+          <button type="button" className="rounded p-1 text-fg-muted hover:bg-hover" title="引入该路径" onClick={() => void submitPath()} disabled={disabled || !rootInput.trim()}>
+            <FolderPlus size={13} />
+          </button>
+          {canPickFolder && (
+            <button type="button" className="rounded p-1 text-fg-faint hover:bg-hover" title="收起路径输入" onClick={() => setPathOpen(false)}>
+              <X size={12} />
+            </button>
+          )}
+        </div>
+      )}
+      {!pathOpen && canPickFolder && (
+        <button
+          type="button"
+          className="mx-2 mb-2 shrink-0 rounded px-2 py-1 text-left text-[11px] text-fg-faint hover:bg-hover"
+          onClick={() => setPathOpen(true)}
+        >
+          用路径引入…
+        </button>
+      )}
+
+      {creating && (
+        <div className="flex shrink-0 items-center gap-1 px-2 pb-2">
+          <input
+            className="min-w-0 flex-1 rounded border border-line bg-surface px-2 py-1 text-xs text-fg outline-none focus:border-amber-border"
+            autoFocus
+            placeholder={creating === "dir" ? "文件夹名（可含子路径）" : "文件名，如 notes.md"}
+            value={createName}
+            onChange={(e) => onCreateNameChange(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") onSubmitCreate();
+              if (e.key === "Escape") onCancelCreate();
+            }}
+          />
+          <button type="button" className="rounded bg-accent px-2 py-1 text-xs text-accent-contrast" onClick={onSubmitCreate}>
+            创建
+          </button>
+          <button type="button" className="rounded p-1 text-fg-muted hover:bg-hover" onClick={onCancelCreate}>
+            <X size={12} />
+          </button>
+        </div>
+      )}
+
+      <div
+        ref={listRef}
+        tabIndex={0}
+        role="tree"
+        aria-label="文件树"
+        className="min-h-0 flex-1 overflow-auto pb-2 outline-none"
+        onKeyDown={onKeyDown}
+      >
+        {activeRoot ? (
+          rows.map(({ entry, depth }, index) => {
+            const isOpen = entry.isDir && expanded.has(entry.path);
+            const active = !entry.isDir && activePath === entry.path;
+            const focused = index === focusIndex;
+            return (
+              <button
+                key={entry.path}
+                type="button"
+                role="treeitem"
+                aria-selected={active}
+                aria-expanded={entry.isDir ? isOpen : undefined}
+                className={`group flex h-7 w-full items-center gap-1 pr-2 text-left text-xs outline-none ${
+                  active ? "bg-active text-fg" : focused ? "bg-hover text-fg" : "text-fg-muted hover:bg-hover"
+                }`}
+                style={{ paddingLeft: 8 + depth * 14 }}
+                onClick={() => (entry.isDir ? onToggleDir(entry.path) : onOpenFile(entry.path))}
+                onMouseEnter={() => setFocusIndex(index)}
+                title={entry.path}
+              >
+                {entry.isDir ? (
+                  isOpen ? (
+                    <ChevronDown size={12} className="shrink-0 text-fg-faint" />
+                  ) : (
+                    <ChevronRight size={12} className="shrink-0 text-fg-faint" />
+                  )
+                ) : (
+                  <span className="w-3 shrink-0" />
+                )}
+                {entry.isDir ? (
+                  <Folder size={13} className="shrink-0 text-fg-faint" />
+                ) : (
+                  <FileText size={13} className="shrink-0 text-fg-faint" />
+                )}
+                <span className="min-w-0 flex-1 truncate">{entry.name}</span>
+                {dirtyPaths.has(entry.path) && <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber" title="未保存" />}
+                {loadingDir === entry.path && <Loader2 size={11} className="shrink-0 animate-spin" />}
+                {!entry.isDir && !openPaths.has(entry.path) && (
+                  <span className="shrink-0 text-[10px] text-fg-faint opacity-0 group-hover:opacity-100">{formatSize(entry.size)}</span>
+                )}
+              </button>
+            );
+          })
+        ) : (
+          <div className="flex h-full flex-col items-center justify-center gap-2 px-4 text-center">
+            <FolderOpen size={22} className="text-fg-faint" />
+            <div className="text-xs text-fg-muted">引入一个本机文件夹开始编辑</div>
+            <button
+              type="button"
+              className="rounded bg-accent px-3 py-1 text-xs text-accent-contrast disabled:opacity-50"
+              onClick={() => (canPickFolder ? void onPickFolder() : setPathOpen(true))}
+              disabled={disabled}
+            >
+              引入文件夹
+            </button>
+            {!pathOpen && (
+              <button type="button" className="text-[11px] text-fg-faint hover:underline" onClick={() => setPathOpen(true)}>
+                或粘贴本机绝对路径
+              </button>
+            )}
+          </div>
+        )}
+      </div>
+    </aside>
+  );
+}

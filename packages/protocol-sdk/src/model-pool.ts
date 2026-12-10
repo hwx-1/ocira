@@ -167,10 +167,15 @@ export const ModelPricingSchema = z.object({
   output_per_1k: z.number().finite().nonnegative()
 });
 
+export const OfficialModelProtocolSchema = z.enum(["chat-completions", "responses", "gemini"]);
+export type OfficialModelProtocol = z.infer<typeof OfficialModelProtocolSchema>;
+
 export const OfficialModelDirectorySchema = z.object({
   data: z.array(z.object({
     id: z.string().min(1),
     display_name: z.string().min(1),
+    upstream_model_ids: z.array(z.string().min(1)).optional(),
+    protocol: OfficialModelProtocolSchema.default("chat-completions"),
     capabilities: z.array(ModelCapabilitySchema).default([]),
     context_window: LogicalModelSchema.shape.contextWindow,
     price_tier: ModelPriceTierSchema.optional(),
@@ -186,6 +191,10 @@ export interface TaskModelOption {
   displayName: string;
   source: "official" | "byok";
   actualModelName: string;
+  /** 所属逻辑模型 id（待激活条目也带上，便于界面判断激活状态） */
+  logicalModelId?: string;
+  /** 完整上游型号。官方通道的 actualModelName 是云网关请求所用的目录 ID。 */
+  upstreamModelIds?: string[];
   capabilities: ModelCapability[];
   priceTier?: ModelPriceTier;
   pricing?: z.infer<typeof ModelPricingSchema>;

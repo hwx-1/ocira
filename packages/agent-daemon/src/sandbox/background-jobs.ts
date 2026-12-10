@@ -6,6 +6,7 @@ import { randomUUID } from "node:crypto";
 import { tool } from "ai";
 import { z } from "zod";
 import { daemonConfig } from "../config.js";
+import { engineSettings } from "../system/settings.js";
 import { daemonDb, type JobRow } from "../db/sqlite.js";
 import { buildChildEnv } from "./pty-runner.js";
 import { wrapWithSeatbelt } from "./seatbelt.js";
@@ -89,10 +90,11 @@ export class BackgroundJobManager {
 
     const shell = os.platform() === "win32" ? "powershell.exe" : process.env.SHELL || "/bin/zsh";
     const shellArgs = os.platform() === "win32" ? ["-Command", command] : ["-lc", command];
+    const sandbox = engineSettings.get().sandbox;
     const sandboxed = wrapWithSeatbelt(shell, shellArgs, {
       workspaceRoot,
-      mode: daemonConfig.sandboxMode,
-      allowNetwork: daemonConfig.sandboxAllowNetwork
+      mode: sandbox.mode,
+      allowNetwork: sandbox.allowNetwork
     });
 
     let child: ChildProcess;

@@ -1,0 +1,52 @@
+/* Tailwind 4：只引入 theme + utilities，**不引入 preflight**——现有 codex.css 体系不能被重置。
+   之后从 Orca 搬过来的组件可以直接用工具类，新 UI 与旧 UI 互不影响。 */
+@layer theme, base, components, utilities;
+@import "tailwindcss/theme.css" layer(theme);
+@import "tailwindcss/utilities.css" layer(utilities);
+
+/* 把现有设计变量桥接成 Tailwind token（inline：工具类直接输出 var(...)，明暗主题自动跟随） */
+@theme inline {
+  --color-surface: var(--bg-main);
+  --color-subtle: var(--bg-subtle);
+  --color-sidebar: var(--bg-sidebar);
+  --color-hover: var(--bg-hover);
+  --color-active: var(--bg-active);
+  --color-bubble: var(--bg-bubble);
+  --color-fg: var(--text-primary);
+  --color-fg-muted: var(--text-secondary);
+  --color-fg-faint: var(--text-tertiary);
+  --color-line: var(--border);
+  --color-line-strong: var(--border-strong);
+  --color-amber: var(--amber);
+  --color-amber-bg: var(--amber-bg);
+  --color-amber-border: var(--amber-border);
+  --color-green: var(--green);
+  --color-green-bg: var(--green-bg);
+  --color-red: var(--red);
+  --color-red-bg: var(--red-bg);
+  --color-blue: var(--blue);
+  --color-accent: var(--accent);
+  --color-accent-contrast: var(--accent-contrast);
+  --font-code: var(--font-mono);
+}
+
+/* 不引 preflight（不能重置现有 codex.css 体系），只补两条新组件依赖的最小基线：
+   1) 表单控件继承应用字体；
+   2) 按钮去掉浏览器默认的白底与粗边框——否则纯工具类写的按钮会带一圈黑边。
+      border 保留 solid 样式，只把宽度清零，工具类 border / border-line 仍能正常出线。 */
+@layer base {
+  input,
+  textarea,
+  select,
+  button {
+    font-family: inherit;
+  }
+
+  button {
+    border: 0 solid transparent;
+    background-color: transparent;
+    color: inherit;
+    padding: 0;
+    cursor: pointer;
+  }
+}

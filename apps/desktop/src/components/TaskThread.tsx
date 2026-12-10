@@ -45,6 +45,14 @@ interface TaskThreadProps {
   composer: React.ReactNode;
 }
 
+const ICON_BTN =
+  "flex h-[26px] w-[26px] shrink-0 items-center justify-center rounded-md text-fg-muted hover:bg-hover hover:text-fg disabled:opacity-40";
+const CHIP = "inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium whitespace-nowrap";
+const CHIP_GRAY = `${CHIP} bg-active text-fg-muted`;
+const CHIP_GREEN = `${CHIP} bg-green-bg text-green`;
+const CHIP_RED = `${CHIP} bg-red-bg text-red`;
+const META_ROW = "flex items-center gap-1.5 py-0.5 text-xs text-fg-faint";
+
 /** Codex 式任务线程：顶部标题栏 + 对话时间线 + 底部输入框 */
 export function TaskThread(props: TaskThreadProps) {
   const { task, detail, experts, pendingApprovals, approvalBusy, onResolve, onRefresh, onOpenWeb, changesOpen, onToggleChanges, onOpenChanges, composer } = props;
@@ -73,40 +81,43 @@ export function TaskThread(props: TaskThreadProps) {
   const expertName = (id: string) => experts.find((e) => e.id === id)?.name ?? id;
 
   return (
-    <div className="main-area">
-      <header className="thread-header">
-        <span className="header-title" title={task.prompt}>
+    <div className="flex min-w-0 flex-1 flex-col bg-surface">
+      <header className="flex h-[46px] shrink-0 items-center gap-2 border-b border-line px-3.5">
+        <span className="min-w-0 truncate text-[13px] font-semibold text-fg" title={task.prompt}>
           {task.prompt}
         </span>
-        <span className="header-sub">{baseName(task.workspacePath)}</span>
+        <span className="min-w-0 truncate text-xs text-fg-faint">{baseName(task.workspacePath)}</span>
         {task.modelName && (
-          <span className="chip chip-gray task-model-chip" title={task.modelSource === "official" ? "本轮使用官方模型" : "本轮使用自带 Key"}>
+          <span
+            className={`${CHIP_GRAY} max-w-[168px] overflow-hidden text-ellipsis`}
+            title={task.modelSource === "official" ? "本轮使用官方模型" : "本轮使用自带 Key"}
+          >
             {task.modelName}
           </span>
         )}
         {task.isolation === "worktree" && task.branchName && (
-          <span className="chip chip-gray" title={`隔离分支: ${task.branchName}`}>
+          <span className={CHIP_GRAY} title={`隔离分支: ${task.branchName}`}>
             <GitBranch size={10} />
             {task.branchName}
           </span>
         )}
         {task.status === "running" && (
-          <span className="chip chip-gray">
-            <Loader2 size={10} className="spin" />
+          <span className={CHIP_GRAY}>
+            <Loader2 size={10} className="animate-spin" />
             执行中
           </span>
         )}
-        {task.status === "queued" && <span className="chip chip-gray">排队中</span>}
-        <div className="header-spacer" />
-        <button type="button" className="icon-btn" onClick={onRefresh} title="刷新任务事件">
+        {task.status === "queued" && <span className={CHIP_GRAY}>排队中</span>}
+        <div className="flex-1" />
+        <button type="button" className={ICON_BTN} onClick={onRefresh} title="刷新任务事件">
           <RotateCw size={14} />
         </button>
-        <button type="button" className="icon-btn" onClick={onOpenWeb} title="打开 Web 完整工作台">
+        <button type="button" className={ICON_BTN} onClick={onOpenWeb} title="打开 Web 完整工作台">
           <ExternalLink size={14} />
         </button>
         <button
           type="button"
-          className={`icon-btn${changesOpen ? " toggled" : ""}`}
+          className={`${ICON_BTN} ${changesOpen ? "bg-active text-fg" : ""}`}
           onClick={onToggleChanges}
           title="变更与审批面板"
         >
@@ -114,15 +125,17 @@ export function TaskThread(props: TaskThreadProps) {
         </button>
       </header>
 
-      <div className="thread-scroll" ref={scrollRef} onScroll={handleScroll}>
-        <div className="thread-body">
-          <div className="user-bubble-row">
-            <div className="user-bubble">{task.prompt}</div>
+      <div className="min-h-0 flex-1 overflow-y-auto" ref={scrollRef} onScroll={handleScroll}>
+        <div className="mx-auto flex w-full max-w-[760px] flex-col gap-3.5 px-6 pt-6 pb-3 max-[980px]:px-3.5">
+          <div className="flex justify-end">
+            <div className="max-w-[85%] rounded-[18px] bg-bubble px-4 py-2.5 text-[13px] leading-[1.65] break-words whitespace-pre-wrap">
+              {task.prompt}
+            </div>
           </div>
 
           {!detail?.loaded && (
-            <div className="finished-row">
-              <Loader2 size={13} className="spin" />
+            <div className={META_ROW}>
+              <Loader2 size={13} className="animate-spin" />
               正在回放任务事件…
             </div>
           )}
@@ -141,15 +154,15 @@ export function TaskThread(props: TaskThreadProps) {
           ))}
 
           {detail?.loaded && detail.items.length === 0 && (task.status === "running" || task.status === "queued") && (
-            <div className="finished-row">
-              <Loader2 size={13} className="spin" />
+            <div className={META_ROW}>
+              <Loader2 size={13} className="animate-spin" />
               {task.status === "queued" ? "任务排队中，等待执行槽位…" : "主控专家正在拆解任务…"}
             </div>
           )}
         </div>
       </div>
 
-      <div className="composer-wrap">{composer}</div>
+      <div className="shrink-0 px-6 pt-1.5 pb-4 max-[980px]:px-3.5">{composer}</div>
     </div>
   );
 }
@@ -174,26 +187,28 @@ function TimelineRow({
   switch (item.kind) {
     case "follow_up":
       return (
-        <div className="user-bubble-row">
-          <div className="user-bubble">{item.prompt}</div>
+        <div className="flex justify-end">
+          <div className="max-w-[85%] rounded-[18px] bg-bubble px-4 py-2.5 text-[13px] leading-[1.65] break-words whitespace-pre-wrap">
+            {item.prompt}
+          </div>
         </div>
       );
     case "worktree":
       return <WorktreeRow item={item} onOpenChanges={onOpenChanges} />;
     case "vision":
       return (
-        <div className="plan-block">
-          <p className="plan-summary" style={{ whiteSpace: "pre-wrap" }}>
+        <div>
+          <p className="m-0 mb-1 text-[13px] leading-[1.65] whitespace-pre-wrap text-fg-muted">
             🖼 已分析 {item.attachmentIds.length} 张图片附件：{item.summary}
           </p>
-          <span className="plan-meta">视觉模型产出已并入任务上下文</span>
+          <span className="text-xs text-fg-faint">视觉模型产出已并入任务上下文</span>
         </div>
       );
     case "plan":
       return (
-        <div className="plan-block">
-          <p className="plan-summary">{item.plan.goalSummary}</p>
-          <span className="plan-meta">已拆解 {item.plan.nodes.length} 个执行步骤</span>
+        <div>
+          <p className="m-0 mb-1 text-[13px] leading-[1.65] whitespace-pre-wrap text-fg-muted">{item.plan.goalSummary}</p>
+          <span className="text-xs text-fg-faint">已拆解 {item.plan.nodes.length} 个执行步骤</span>
         </div>
       );
     case "node": {
@@ -214,37 +229,37 @@ function TimelineRow({
       );
     case "job":
       return (
-        <div className="job-row">
-          <Terminal size={13} color="#8f8f8f" />
-          <span className="job-cmd" title={item.command}>
+        <div className="flex items-center gap-2 rounded-xl border border-line px-3 py-2 text-[12.5px] text-fg-muted">
+          <Terminal size={13} className="shrink-0 text-fg-faint" />
+          <span className="min-w-0 flex-1 truncate font-code text-[11.5px]" title={item.command}>
             {item.command}
           </span>
           {item.status === "running" ? (
-            <span className="chip chip-gray">
-              <Loader2 size={10} className="spin" />
+            <span className={CHIP_GRAY}>
+              <Loader2 size={10} className="animate-spin" />
               后台运行
             </span>
           ) : item.status === "completed" ? (
-            <span className="chip chip-green">已完成</span>
+            <span className={CHIP_GREEN}>已完成</span>
           ) : (
-            <span className="chip chip-red">{item.status}</span>
+            <span className={CHIP_RED}>{item.status}</span>
           )}
         </div>
       );
     case "finished":
       return item.status === "completed" ? (
-        <div className="finished-row">
-          <CircleCheck size={14} color="#1a7f37" />
+        <div className={META_ROW}>
+          <CircleCheck size={14} className="text-green" />
           <span>任务已完成</span>
         </div>
       ) : item.status === "cancelled" ? (
-        <div className="finished-row">
-          <CircleSlash size={14} color="#8f8f8f" />
+        <div className={META_ROW}>
+          <CircleSlash size={14} className="text-fg-faint" />
           <span>任务已取消</span>
         </div>
       ) : (
-        <div className="finished-row">
-          <CircleX size={14} color="#cf222e" />
+        <div className={META_ROW}>
+          <CircleX size={14} className="text-red" />
           <span>任务执行失败，可查看详情定位问题后重新派发</span>
         </div>
       );
@@ -261,40 +276,44 @@ function WorktreeRow({
   switch (item.action) {
     case "created":
       return (
-        <div className="finished-row" title={item.worktreePath}>
-          <GitBranch size={14} color="#5d5d5d" />
+        <div className={META_ROW} title={item.worktreePath}>
+          <GitBranch size={14} className="shrink-0 text-fg-muted" />
           <span>
-            已创建隔离工作树 <code style={{ fontFamily: "var(--font-mono)", fontSize: 11.5 }}>{item.branch}</code>
+            已创建隔离工作树 <code className="font-code text-[11.5px]">{item.branch}</code>
             ，变更不会影响主工作区
           </span>
         </div>
       );
     case "committed":
       return item.hasChanges ? (
-        <button type="button" className="worktree-changes-btn" onClick={onOpenChanges}>
-          <GitBranch size={14} color="#5d5d5d" />
-          <span>
+        <button
+          type="button"
+          className="flex w-full items-center gap-2 rounded-xl border border-line px-3 py-2 text-left text-[12.5px] text-fg hover:bg-subtle"
+          onClick={onOpenChanges}
+        >
+          <GitBranch size={14} className="shrink-0 text-fg-muted" />
+          <span className="flex-1">
             变更了 {item.changedFiles} 个文件（已提交到 {item.branch}）
           </span>
-          <ChevronRight size={13} color="#8f8f8f" />
+          <ChevronRight size={13} className="shrink-0 text-fg-faint" />
         </button>
       ) : (
-        <div className="finished-row">
-          <GitBranch size={14} color="#8f8f8f" />
+        <div className={META_ROW}>
+          <GitBranch size={14} className="shrink-0 text-fg-faint" />
           <span>本轮未产生代码变更</span>
         </div>
       );
     case "applied":
       return (
-        <div className="finished-row">
-          <GitMerge size={14} color="#1a7f37" />
+        <div className={META_ROW}>
+          <GitMerge size={14} className="shrink-0 text-green" />
           <span>已把 {item.changedFiles} 个文件的变更应用到主工作区（暂存未提交）</span>
         </div>
       );
     case "discarded":
       return (
-        <div className="finished-row">
-          <Trash2 size={14} color="#8f8f8f" />
+        <div className={META_ROW}>
+          <Trash2 size={14} className="shrink-0 text-fg-faint" />
           <span>已丢弃隔离工作树与分支 {item.branch}</span>
         </div>
       );
@@ -304,15 +323,15 @@ function WorktreeRow({
 function NodeStatusIcon({ status }: { status: NodeState["status"] }) {
   switch (status) {
     case "running":
-      return <Loader2 size={14} className="spin" color="#5d5d5d" />;
+      return <Loader2 size={14} className="animate-spin text-fg-muted" />;
     case "waiting_approval":
-      return <ShieldAlert size={14} color="#d97706" />;
+      return <ShieldAlert size={14} className="text-amber" />;
     case "completed":
-      return <CircleCheck size={14} color="#1a7f37" />;
+      return <CircleCheck size={14} className="text-green" />;
     case "failed":
-      return <CircleX size={14} color="#cf222e" />;
+      return <CircleX size={14} className="text-red" />;
     default:
-      return <Circle size={14} color="#c2c2c2" />;
+      return <Circle size={14} className="text-fg-faint" />;
   }
 }
 
@@ -328,15 +347,18 @@ function NodeCard({ node, expertName }: { node: NodeState; expertName: (id: stri
   }, [node.output, open]);
 
   return (
-    <div className="node-card">
-      <button type="button" className="node-head" onClick={() => setManual(!open)}>
-        {open ? <ChevronDown size={13} color="#8f8f8f" /> : <ChevronRight size={13} color="#8f8f8f" />}
+    <div className="overflow-hidden rounded-xl border border-line">
+      <button type="button" className="flex w-full items-center gap-2 px-3 py-2 text-left text-[13px] text-fg hover:bg-subtle" onClick={() => setManual(!open)}>
+        {open ? <ChevronDown size={13} className="shrink-0 text-fg-faint" /> : <ChevronRight size={13} className="shrink-0 text-fg-faint" />}
         <NodeStatusIcon status={node.status} />
-        <span className="node-title">{node.title}</span>
-        <span className="node-expert">{expertName(node.expertId)}</span>
+        <span className="min-w-0 flex-1 truncate font-medium">{node.title}</span>
+        <span className="shrink-0 text-[11px] text-fg-faint">{expertName(node.expertId)}</span>
       </button>
       {open && node.output && (
-        <pre className="node-output" ref={outRef}>
+        <pre
+          className="m-0 max-h-[260px] overflow-y-auto border-t border-line bg-subtle p-3 font-code text-[11.5px] leading-[1.6] break-words whitespace-pre-wrap text-fg-muted"
+          ref={outRef}
+        >
           {node.output}
         </pre>
       )}
@@ -352,13 +374,13 @@ function TerminalBlock({ text }: { text: string }) {
     if (el && pinnedRef.current) el.scrollTop = el.scrollHeight;
   }, [text]);
   return (
-    <div className="terminal-block">
-      <div className="terminal-head">
+    <div className="overflow-hidden rounded-xl border border-line">
+      <div className="flex items-center gap-1.5 border-b border-line bg-subtle px-3 py-1.5 text-xs text-fg-muted">
         <Terminal size={12} />
         <span>终端输出</span>
       </div>
       <pre
-        className="terminal-output"
+        className="m-0 max-h-[240px] overflow-y-auto bg-subtle p-3 font-code text-[11.5px] leading-[1.6] break-words whitespace-pre-wrap text-fg-muted"
         ref={ref}
         onScroll={() => {
           const el = ref.current;
@@ -384,42 +406,51 @@ export function ApprovalCard({
 }) {
   const { approval, resolved, approved } = item;
   const isResolved = resolved || !pending;
-  const actionLabel = approval.actionType === "fs.writeFile" ? "写入文件" : "执行命令";
+  const actionLabel =
+    approval.actionType === "fs.writeFile"
+      ? "写入文件"
+      : approval.actionType.startsWith("computer.")
+        ? "电脑操控"
+        : "执行命令";
 
   return (
-    <div className={`approval-card${isResolved ? " resolved" : ""}`}>
-      <div className="approval-title">
+    <div className={`rounded-xl border p-3 ${isResolved ? "border-line bg-subtle" : "border-amber-border bg-amber-bg"}`}>
+      <div className={`mb-1.5 flex items-center gap-2 text-[13px] font-semibold ${isResolved ? "text-fg-muted" : "text-amber"}`}>
         {isResolved ? <ShieldCheck size={15} /> : <ShieldAlert size={15} />}
         <span>
           {isResolved ? `${actionLabel} · 已处理` : `${actionLabel} · 等待人工审批`}
         </span>
         {isResolved && (
-          <span className={`chip ${approved ? "chip-green" : "chip-red"}`}>{approved ? "已允许" : "已拒绝"}</span>
+          <span className={approved ? CHIP_GREEN : CHIP_RED}>{approved ? "已允许" : "已拒绝"}</span>
         )}
       </div>
-      <div className="approval-summary">{approval.summary}</div>
-      {approval.payload.command && <pre className="cmd-pre">$ {approval.payload.command}</pre>}
+      <div className="mb-2 text-[12.5px] leading-[1.6] break-words text-fg-muted">{approval.summary}</div>
+      {approval.payload.command && (
+        <pre className="m-0 rounded-lg border border-line bg-surface px-2.5 py-2 font-code text-[11.5px] break-all whitespace-pre-wrap text-fg">
+          $ {approval.payload.command}
+        </pre>
+      )}
       {approval.payload.unifiedDiff && (
         <DiffView diffText={approval.payload.unifiedDiff} filePath={approval.payload.filePath} />
       )}
       {!isResolved && (
-        <div className="approval-actions">
+        <div className="mt-2.5 flex gap-2">
           <button
             type="button"
-            className="btn btn-primary"
+            className="flex items-center gap-1.5 rounded-full bg-accent px-3.5 py-1.5 text-[12.5px] font-medium text-accent-contrast hover:opacity-90 disabled:opacity-50"
             disabled={Boolean(busy)}
             onClick={() => onResolve(approval.approvalId, true)}
           >
-            {busy === "approve" ? <Loader2 size={13} className="spin" /> : <Check size={13} />}
+            {busy === "approve" ? <Loader2 size={13} className="animate-spin" /> : <Check size={13} />}
             允许执行
           </button>
           <button
             type="button"
-            className="btn btn-danger-outline"
+            className="flex items-center gap-1.5 rounded-full border border-line-strong bg-surface px-3.5 py-1.5 text-[12.5px] font-medium text-red hover:bg-red-bg disabled:opacity-50"
             disabled={Boolean(busy)}
             onClick={() => onResolve(approval.approvalId, false)}
           >
-            {busy === "reject" ? <Loader2 size={13} className="spin" /> : <X size={13} />}
+            {busy === "reject" ? <Loader2 size={13} className="animate-spin" /> : <X size={13} />}
             拒绝
           </button>
         </div>
