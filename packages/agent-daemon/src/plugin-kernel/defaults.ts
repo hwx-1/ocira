@@ -9,7 +9,8 @@ import { registerCoreExtensions, type CoreExtensionDeps } from "./extensions.js"
 
 /**
  * 现有生产实现的引用适配。这里不复制业务逻辑，也不在模块加载时启动任务；
- * ws-server 注入 dag/transport/approvals 后形成完整清单。
+ * ws-server 注入 dag/transport/approvals 后形成完整清单。ws-server 默认经 `dag`
+ * 默认扩展分派任务（Task 17），其余扩展点目前仅用于契约与诊断。
  */
 export function createCoreExtensionDeps(overrides: Partial<CoreExtensionDeps> = {}): CoreExtensionDeps {
   const base: CoreExtensionDeps = {
@@ -68,7 +69,10 @@ export function createCoreExtensionDeps(overrides: Partial<CoreExtensionDeps> = 
   return { ...base, ...overrides };
 }
 
-/** 影子内核：只登记默认扩展供诊断/契约检查，不接管 Task 17 之前的生产任务链。 */
+/**
+ * 内核默认扩展容器。`dag` 默认实现由 ws-server 覆盖为真实 DAG 派发入口；
+ * 其余实现用于契约检查、诊断和后续替换，不代表已接管生产链路。
+ */
 export async function createShadowCoreKernel(overrides: Partial<CoreExtensionDeps> = {}): Promise<{
   kernel: PluginKernel;
   deps: CoreExtensionDeps;

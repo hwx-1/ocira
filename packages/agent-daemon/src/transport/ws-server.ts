@@ -320,6 +320,9 @@ export class DaemonControlHub {
   private coreKernel?: import("../plugin-kernel/kernel.js").PluginKernel;
   /** 内核默认扩展就绪；任务派发默认等待它完成。 */
   private coreKernelReady: Promise<import("../plugin-kernel/kernel.js").PluginKernel | undefined> = Promise.resolve(undefined);
+  private kernelError?: string;
+  /** 仅统计真正经内核 dag 扩展分派的任务，用于证明切换生效。 */
+  private kernelTaskDispatches = 0;
   private pluginRuntimeReady: Promise<{ started: string[]; errors: Array<{ pluginId: string; error: string }> } | { error: string }> = Promise.resolve({ started: [], errors: [] });
   private pluginApprovalInitialized = false;
   private pluginScanner = new PluginScanner({
@@ -417,7 +420,12 @@ export class DaemonControlHub {
               version: DAEMON_VERSION,
               appVersion: APP_VERSION,
               pid: process.pid,
-              uptimeSec: Math.round(process.uptime())
+              uptimeSec: Math.round(process.uptime()),
+              taskKernel: {
+                mode: taskExecutionKernelMode(),
+                dagReady: Boolean(this.coreKernel?.getDefault("dag")),
+                dispatchedTasks: this.kernelTaskDispatches
+              }
             })
           );
           return;
@@ -636,6 +644,7 @@ export class DaemonControlHub {
       },
       dag: {
         executeTask: async (taskId, prompt, workspace, options) => {
+          this.kernelTaskDispatches += 1;
           return this.orchestrator.executeTask(
             taskId,
             prompt,
@@ -678,7 +687,8 @@ export class DaemonControlHub {
       this.coreKernel = shadow.kernel;
       return shadow.kernel;
     }).catch((error) => {
-      console.warn(`[PluginKernel] 内核默认扩展注册失败: ${String(error)}`);
+      this.kernelError = error instanceof Error ? error.message : String(error);
+      console.warn(`[PluginKernel] 内核默认扩展注册失败: ${this.kernelError}`);
       return undefined;
     });
     // 设置页改动即时生效：并发上限调整到信号量；始终阻止休眠时立刻持有 caffeinate
@@ -1922,12 +1932,17 @@ export class DaemonControlHub {
             );
             const auditLimit = Math.min(500, Math.max(1, Number(params.auditLimit ?? 200)));
             const kernel = await this.coreKernelReady.catch(() => undefined);
+            const configured = taskExecutionKernelMode();
+            const dagReady = Boolean(kernel?.getDefault("dag"));
             const result = buildPluginDiagnosticsExport({
               plugins: records,
               audits: this.pluginCenter.audit(auditLimit, pluginId),
               kernel: {
-                taskExecution: taskExecutionKernelMode(),
-                dagExtension: Boolean(kernel?.getDefault("dag"))
+                taskExecution: configured,
+                effective: configured === "legacy" ? "legacy" : dagReady ? "v2" : "unavailable",
+                dagExtension: dagReady,
+                dispatchedTasks: this.kernelTaskDispatches,
+                ...(this.kernelError ? { error: this.kernelError } : {})
               }
             });
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result }));

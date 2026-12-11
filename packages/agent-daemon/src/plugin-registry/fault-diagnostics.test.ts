@@ -62,7 +62,7 @@ describe("插件故障分类与建议", () => {
       {
         name: "trust",
         input: record({
-          source: { kind: "project", sourceKey: "/tmp/p", root: "/tmp/p", projectPath: "/tmp/p" },
+          source: { kind: "project-agents", sourceKey: "/tmp/p", root: "/tmp/p" },
           projectPath: "/tmp/p",
           trusted: false
         }),
@@ -83,7 +83,7 @@ describe("插件故障分类与建议", () => {
         name: "compatibility",
         input: record({
           kinds: ["dsh-plugin"],
-          runtime: "dsh",
+          runtime: "dsh-child",
           compatibility: {
             status: "incompatible",
             reason: "缺少服务 private.sessions",
@@ -136,9 +136,14 @@ describe("插件故障分类与建议", () => {
     const result = buildPluginDiagnosticsExport({
       plugins: cases.map((item) => item.input),
       audits: [],
-      kernel: { taskExecution: "v2", dagExtension: true }
+      kernel: { taskExecution: "v2", effective: "v2", dagExtension: true, dispatchedTasks: 3 }
     });
-    expect(result.kernel).toEqual({ taskExecution: "v2", dagExtension: true });
+    expect(result.kernel).toEqual({
+      taskExecution: "v2",
+      effective: "v2",
+      dagExtension: true,
+      dispatchedTasks: 3
+    });
     expect(result.failures).toHaveLength(cases.length);
     for (const [index, item] of cases.entries()) {
       const failure = result.failures[index];

@@ -26,8 +26,14 @@ export interface PluginDiagnosticsExport {
   exportedAt: number;
   /** 当前任务执行链与内核扩展就绪状态；用于切换/回退演练与支持排查。 */
   kernel?: {
+    /** 用户显式配置（v2 默认，legacy 紧急回退）。 */
     taskExecution: "v2" | "legacy";
+    /** 实际可用的任务执行路径；dag 扩展不可用时为 unavailable，不伪报 v2。 */
+    effective: "v2" | "legacy" | "unavailable";
     dagExtension: boolean;
+    /** 经内核 dag 扩展实际分派的任务数；legacy 模式应保持为 0。 */
+    dispatchedTasks: number;
+    error?: string;
   };
   plugins: unknown[];
   failures: PluginFailureSummary[];

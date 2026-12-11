@@ -103,20 +103,6 @@ export interface CoreExtensionDeps {
  * 注册默认实现。每类使用 setDefaultExtension，测试/后续插件可替换并在 stop 后恢复。
  * tools/skills 是多实现扩展点，同时保留默认实现供解析。
  */
-export function coreExtensionImplementations(deps: CoreExtensionDeps): Array<[string, unknown]> {
-  return [
-    ["models", deps.models],
-    ["sessions", deps.sessions],
-    ["storage", deps.storage],
-    ["sandbox", deps.sandbox],
-    ["approvals", deps.approvals],
-    ["agent-loop", deps.loop],
-    ["dag", deps.dag],
-    ["scheduler", deps.scheduler],
-    ["transport", deps.transport],
-    ["ui", deps.ui]
-  ];
-}
 
 export function registerCoreExtensions(ctx: import("./types.js").PluginContext, deps: CoreExtensionDeps): void {
   const defaults: Array<[string, unknown]> = [

@@ -109,11 +109,22 @@ async function runTaskMode(mode: "v2" | "legacy") {
       .join("");
     expect(output).toContain("triad-ok skill=false mcp=missing");
 
-    const diagnostics = await daemon.rpc<{ kernel?: { taskExecution: string; dagExtension: boolean } }>(
-      "pluginV2.diagnostics.export",
-      {}
-    );
-    expect(diagnostics.kernel).toEqual({ taskExecution: mode, dagExtension: true });
+    const diagnostics = await daemon.rpc<{
+      kernel?: { taskExecution: string; effective: string; dagExtension: boolean; dispatchedTasks: number };
+    }>("pluginV2.diagnostics.export", {});
+    expect(diagnostics.kernel).toMatchObject({ taskExecution: mode, effective: mode, dagExtension: true });
+    // 只有 v2 真正经内核 dag 扩展分派；legacy 直接走旧链路，计数必须为 0。
+    expect(diagnostics.kernel?.dispatchedTasks).toBe(mode === "v2" ? 1 : 0);
+
+    const health = await fetch(`http://127.0.0.1:${daemon.port}/health`);
+    const healthBody = await health.json() as {
+      taskKernel?: { mode: string; dagReady: boolean; dispatchedTasks: number };
+    };
+    expect(healthBody.taskKernel).toMatchObject({
+      mode,
+      dagReady: true,
+      dispatchedTasks: mode === "v2" ? 1 : 0
+    });
 
     const port = daemon.port;
     await daemon.stop();
