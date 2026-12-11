@@ -6,7 +6,14 @@ import { analyzeDshCompatibility, type DshPackageMetadata } from "./compat.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const childEntry = path.join(here, "child-entry.ts");
-const tsxImport = createRequire(import.meta.url).resolve("tsx");
+
+function resolveTsxImport(): string {
+  try {
+    return createRequire(import.meta.url).resolve("tsx");
+  } catch {
+    throw new Error("当前打包环境未内置 tsx，暂不支持启动 TypeScript 版 DSH 插件子进程");
+  }
+}
 
 export interface DshRuntimeEntry {
   host: PluginProcessHost;
@@ -48,7 +55,7 @@ export class DshRuntime {
         metadata: {}
       },
       entry: childEntry,
-      nodeArgs: ["--import", tsxImport],
+      nodeArgs: ["--import", resolveTsxImport()],
       // tsx/esbuild 需要派生自身进程，无法在 Node permission 模型下同时禁止 child-process。
       // 因此开发模式只保证独立进程与能力代理，不宣称 OS 文件隔离；生产必须改用编译后 JS
       // 并传入仅含 Daemon SDK + 插件目录的 --allow-fs-read，且不开放 child-process。

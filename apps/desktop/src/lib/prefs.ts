@@ -11,6 +11,7 @@ export type ThemePref = "system" | "light" | "dark";
 export type AccentPref = "ink" | "blue" | "green" | "purple";
 export type FontSizePref = "s" | "m" | "l";
 export type LanguagePref = "system" | "zh" | "en";
+export type SendShortcut = "enter" | "modEnterMultiline" | "modEnter";
 
 export interface VoiceRecording {
   text: string;
@@ -36,7 +37,7 @@ export interface DesktopPrefs {
   /** 默认终端面板位置 */
   terminalPosition: "bottom" | "right";
   /** 输入框发送快捷键 */
-  sendShortcut: "enter" | "modEnter";
+  sendShortcut: SendShortcut;
   /** 输入框显示当前任务上下文用量 */
   showContextUsage: boolean;
   /** 项目外任务默认目录（空 = 系统主目录） */

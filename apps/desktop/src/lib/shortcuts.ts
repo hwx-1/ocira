@@ -1,4 +1,5 @@
 import React from "react";
+import type { SendShortcut } from "./prefs";
 
 /**
  * 全局快捷键注册表（设置页「键盘快捷键」的数据源）：
@@ -66,7 +67,7 @@ export function subscribeShortcuts(listener: () => void): () => void {
 /** 当前生效的绑定（用户覆盖优先） */
 export function bindingOf(id: string): string {
   const override = load()[id];
-  if (override) return override;
+  if (typeof override === "string") return override;
   return SHORTCUT_COMMANDS.find((c) => c.id === id)?.defaultKeys ?? "";
 }
 
@@ -77,7 +78,7 @@ export function overrides(): Record<string, string> {
 /** 设为 null 表示恢复默认 */
 export function setBinding(id: string, keys: string | null) {
   const next = { ...load() };
-  if (keys === null || keys === SHORTCUT_COMMANDS.find((c) => c.id === id)?.defaultKeys) delete next[id];
+  if (keys === null || sameShortcut(keys, SHORTCUT_COMMANDS.find((c) => c.id === id)?.defaultKeys ?? "")) delete next[id];
   else next[id] = keys;
   persist(next);
 }
@@ -86,10 +87,17 @@ export function resetBindings() {
   persist({});
 }
 
-/** 同 scope 内占用同一组键的其他命令 */
+/** 全局命令也会与编辑器或工作区中的快捷键争用。 */
 export function findConflicts(id: string, keys: string): ShortcutCommand[] {
   const scope = SHORTCUT_COMMANDS.find((c) => c.id === id)?.scope;
-  return SHORTCUT_COMMANDS.filter((c) => c.id !== id && c.scope === scope && bindingOf(c.id) === keys);
+  if (!keys) return [];
+  return SHORTCUT_COMMANDS.filter((c) =>
+    c.id !== id && (c.scope === scope || c.scope === "global" || scope === "global") && sameShortcut(bindingOf(c.id), keys)
+  );
+}
+
+export function sameShortcut(left: string, right: string): boolean {
+  return left.toLowerCase() === right.toLowerCase();
 }
 
 const MOD_LABEL = IS_MAC ? "⌘" : "Ctrl";
@@ -103,6 +111,7 @@ export function formatKeys(keys: string): string {
     if (part === "Shift") return IS_MAC ? "⇧" : "Shift";
     if (part === "Alt") return IS_MAC ? "⌥" : "Alt";
     if (part === "Control") return IS_MAC ? "⌃" : "Ctrl";
+    if (part === "Plus") return "+";
     if (part.length === 1) return part.toUpperCase();
     return part;
   });
@@ -112,13 +121,13 @@ export function formatKeys(keys: string): string {
 /** 把键盘事件规范成绑定写法；无法识别时返回 null */
 export function eventToKeys(e: KeyboardEvent): string | null {
   const key = e.key;
-  if (!key || ["Meta", "Control", "Shift", "Alt", "OS"].includes(key)) return null;
+  if (e.isComposing || !key || ["Meta", "Control", "Shift", "Alt", "OS", "Dead", "Process", "Unidentified"].includes(key)) return null;
   const parts: string[] = [];
   if (IS_MAC ? e.metaKey : e.ctrlKey) parts.push("Mod");
   if (IS_MAC && e.ctrlKey) parts.push("Control");
   if (e.altKey) parts.push("Alt");
   if (e.shiftKey) parts.push("Shift");
-  const name = key.length === 1 ? key.toLowerCase() : key;
+  const name = key === " " ? "Space" : key === "+" ? "Plus" : key.length === 1 ? key.toLowerCase() : key;
   parts.push(name);
   return parts.join("+");
 }
@@ -127,7 +136,14 @@ export function matchesBinding(e: KeyboardEvent, keys: string): boolean {
   if (!keys) return false;
   const normalized = eventToKeys(e);
   if (!normalized) return false;
-  return normalized === keys;
+  return sameShortcut(normalized, keys);
+}
+
+export function shouldSendPrompt(event: KeyboardEvent, setting: SendShortcut, text: string): boolean {
+  if (event.key !== "Enter" || event.isComposing || event.keyCode === 229 || event.shiftKey || event.altKey) return false;
+  const modified = event.metaKey || event.ctrlKey;
+  if (setting === "modEnter") return modified;
+  return setting !== "modEnterMultiline" || modified || !text.includes("\n");
 }
 
 export type ShortcutHandlers = Record<string, (e: KeyboardEvent) => boolean | void>;
@@ -144,6 +160,10 @@ export function useShortcuts(handlers: ShortcutHandlers, enabled = true) {
   React.useEffect(() => {
     if (!enabled) return;
     const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.repeat || e.isComposing) return;
+      const target = e.target instanceof Element ? e.target : null;
+      if (target?.closest("[data-shortcut-recorder]")) return;
+      if (!(e.metaKey || e.ctrlKey || e.altKey) && target?.closest("input, textarea, [contenteditable='true']")) return;
       for (const id of Object.keys(ref.current)) {
         if (!matchesBinding(e, bindingOf(id))) continue;
         const handled = ref.current[id](e);

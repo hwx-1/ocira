@@ -12,13 +12,11 @@ export function usePrefs() {
   }, []);
 
   const update = useCallback((patch: Partial<DesktopPrefs>) => {
-    setPrefs((prev) => {
-      const next = { ...prev, ...patch };
-      savePrefs(next);
-      applyPrefs(next);
-      notifyPrefsChanged();
-      return next;
-    });
+    const next = { ...loadPrefs(), ...patch };
+    savePrefs(next);
+    applyPrefs(next);
+    notifyPrefsChanged();
+    setPrefs(next);
   }, []);
 
   return { prefs, update };

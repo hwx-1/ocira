@@ -5,6 +5,7 @@ import { useChat } from "../hooks/useChat";
 import { relativeTime, type ChatMessageView, type ProjectInfo } from "../lib/workspace-types";
 import { usePrefs } from "../hooks/usePrefs";
 import { useI18n } from "../lib/i18n";
+import { shouldSendPrompt } from "../lib/shortcuts";
 import { MenuItem, Picker } from "./Picker";
 
 interface ChatViewProps {
@@ -411,10 +412,7 @@ export function ChatView({ chat, models, taskModels, disabled, botChat }: ChatVi
             disabled={composerDisabled}
             onChange={(e) => setDraft(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key !== "Enter" || e.nativeEvent.isComposing) return;
-              const mod = e.metaKey || e.ctrlKey;
-              const shouldSend = sendShortcut === "enter" ? !e.shiftKey : mod;
-              if (!shouldSend) return;
+              if (!shouldSendPrompt(e.nativeEvent, sendShortcut, draft)) return;
               e.preventDefault();
               void submit();
             }}

@@ -7,12 +7,12 @@ import {
   findConflicts,
   formatKeys,
   resetBindings,
+  sameShortcut,
   setBinding,
   subscribeShortcuts,
   type ShortcutScope
 } from "../../../lib/shortcuts";
-import { Button, Card, Note, Row, SectionHeader, TextInput } from "../primitives";
-import { KeyRecorder } from "../primitives";
+import { Button, Card, KeyRecorder, Note, Row, SectionHeader, Segmented, TextInput } from "../primitives";
 
 const SCOPES: ShortcutScope[] = ["global", "editor", "workspace"];
 
@@ -21,13 +21,19 @@ export function ShortcutsSection() {
   useI18n();
   const [, force] = useState(0);
   const [query, setQuery] = useState("");
+  const [searchBy, setSearchBy] = useState<"name" | "keys">("name");
   const [recording, setRecording] = useState<string | null>(null);
   const [conflict, setConflict] = useState<{ id: string; keys: string } | null>(null);
 
   useEffect(() => subscribeShortcuts(() => force((n) => n + 1)), []);
 
   const keyword = query.trim().toLowerCase();
-  const visible = SHORTCUT_COMMANDS.filter((cmd) => !keyword || t(cmd.titleKey).toLowerCase().includes(keyword) || cmd.id.includes(keyword));
+  const visible = SHORTCUT_COMMANDS.filter((cmd) => {
+    if (!keyword) return true;
+    return searchBy === "keys"
+      ? sameShortcut(bindingOf(cmd.id), query)
+      : t(cmd.titleKey).toLowerCase().includes(keyword) || cmd.id.toLowerCase().includes(keyword);
+  });
 
   const capture = (id: string, keys: string) => {
     setRecording(null);
@@ -44,15 +50,35 @@ export function ShortcutsSection() {
     <div>
       <SectionHeader title={t("shortcuts.title")} desc={t("shortcuts.desc")} />
 
-      <div className="mb-4 flex items-center gap-2">
+      <div className="mb-4 flex flex-wrap items-center gap-2">
+        <Segmented
+          value={searchBy}
+          options={[["name", t("shortcuts.searchByName")], ["keys", t("shortcuts.searchByKeys")]]}
+          onChange={(mode) => {
+            setSearchBy(mode);
+            setQuery("");
+            setRecording(null);
+          }}
+        />
         <div className="relative min-w-0 flex-1">
-          <Search size={13} className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-fg-faint" />
-          <TextInput
-            className="pl-7"
-            value={query}
-            placeholder={t("shortcuts.search")}
-            onChange={(e) => setQuery(e.target.value)}
-          />
+          {searchBy === "name" ? (
+            <>
+              <Search size={13} className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-fg-faint" />
+              <TextInput
+                className="pl-7"
+                value={query}
+                aria-label={t("shortcuts.search")}
+                placeholder={t("shortcuts.search")}
+                onChange={(e) => setQuery(e.target.value)}
+              />
+            </>
+          ) : (
+            <KeyRecorder
+              label={query ? formatKeys(query) : t("shortcuts.record")}
+              onCapture={setQuery}
+              onCancel={() => setQuery("")}
+            />
+          )}
         </div>
         <Button
           onClick={() => {
@@ -68,7 +94,7 @@ export function ShortcutsSection() {
       {conflict && (
         <Note tone="err">
           {t("shortcuts.conflict", { name: t(SHORTCUT_COMMANDS.find((c) => c.id === conflict.id)?.titleKey ?? conflict.id) })}
-          ：{formatKeys(conflict.keys)}
+          {" "}{formatKeys(conflict.keys)}
         </Note>
       )}
 
@@ -91,7 +117,15 @@ export function ShortcutsSection() {
                       {cmd.rebindable && (
                         <>
                           <Button onClick={() => setRecording(cmd.id)}>{t("common.edit")}</Button>
-                          <Button onClick={() => setBinding(cmd.id, null)}>{t("common.reset")}</Button>
+                          <Button disabled={sameShortcut(keys, cmd.defaultKeys)} onClick={() => {
+                            const clashes = findConflicts(cmd.id, cmd.defaultKeys);
+                            if (clashes.length) setConflict({ id: cmd.id, keys: cmd.defaultKeys });
+                            else { setConflict(null); setBinding(cmd.id, null); }
+                          }}>{t("common.reset")}</Button>
+                          <Button disabled={!keys} onClick={() => {
+                            setConflict(null);
+                            setBinding(cmd.id, "");
+                          }}>{t("shortcuts.clear")}</Button>
                         </>
                       )}
                     </div>
@@ -102,6 +136,7 @@ export function ShortcutsSection() {
           </Card>
         );
       })}
+      {visible.length === 0 && <Note>{t("shortcuts.noMatches")}</Note>}
     </div>
   );
 }

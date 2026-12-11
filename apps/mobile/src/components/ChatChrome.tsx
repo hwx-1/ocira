@@ -1,7 +1,7 @@
 import * as Haptics from "expo-haptics";
 import { useState, type ReactNode } from "react";
 import { StyleSheet, Text, TextInput, View, type StyleProp, type ViewStyle } from "react-native";
-import { ArrowUp, Check, ChevronLeft, ChevronRight, Mic, Plus, Square, X } from "lucide-react-native";
+import { ArrowUp, AudioLines, Check, ChevronLeft, ChevronRight, Plus, Square, X } from "lucide-react-native";
 import { useTheme } from "../theme/ThemeProvider";
 import { pressScale, radius, shadow, spacing, typeScale } from "../theme/tokens";
 import { PressableScale, StatusDot, type IconComponent } from "./ui";
@@ -437,10 +437,10 @@ export function PillComposer({
                   haptic={Haptics.ImpactFeedbackStyle.Light}
                   style={[
                     styles.composerPrimaryBtn,
-                    { backgroundColor: theme.accent }
+                    { backgroundColor: "#0a84ff" }
                   ]}
                 >
-                  <Mic size={17} color={theme.accentContrast} strokeWidth={2.1} />
+                  <AudioLines size={17} color="#ffffff" strokeWidth={2.2} />
                 </PressableScale>
               )}
             </View>

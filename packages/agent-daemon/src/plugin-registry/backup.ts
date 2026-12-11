@@ -21,6 +21,19 @@ function secureCopy(source: string, destination: string): void {
 }
 
 /**
+ * Bun 单文件编译产物（/$bunfs/）中无法加载 better-sqlite3 原生 addon，
+ * 因此 Bun 运行时使用内置 bun:sqlite，Node/tsx 环境保持 better-sqlite3。
+ */
+function openBackupSourceDb(dbPath: string): { exec(sql: string): unknown; close(): void } {
+  if (process.versions.bun) {
+    const { Database: BunDatabase } = nodeRequire("bun:sqlite");
+    return new BunDatabase(dbPath);
+  }
+  const BetterSqlite3 = nodeRequire("better-sqlite3");
+  return new BetterSqlite3(dbPath, { readonly: false });
+}
+
+/**
  * 在新插件表首次创建前调用。VACUUM INTO 生成事务一致的 SQLite 快照，
  * 比直接复制 -wal 更可靠；调用方负责保证这是迁移前的旧 schema。
  */
@@ -37,8 +50,7 @@ export function createPluginMigrationBackup(options: {
   try {
     fs.chmodSync(directory, 0o700);
     const databasePath = path.join(directory, "agent-daemon.db");
-    const BetterSqlite3 = nodeRequire("better-sqlite3");
-    const db = new BetterSqlite3(options.dbPath, { readonly: false });
+    const db = openBackupSourceDb(options.dbPath);
     try {
       db.exec(`VACUUM INTO '${escapeSqlString(databasePath)}'`);
     } finally {

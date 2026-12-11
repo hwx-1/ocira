@@ -1,4 +1,5 @@
 import * as ImagePicker from "expo-image-picker";
+import { Alert, Linking } from "react-native";
 import type { PickedImage } from "./attachments";
 import type { CloudApi } from "./cloud-api";
 
@@ -29,7 +30,16 @@ export async function pickImagesFromLibrary(existingCount: number): Promise<Pick
   if (remaining === 0) throw new Error(`单条消息最多附加 ${MAX_CHAT_IMAGES} 张图片`);
 
   const permission = await ImagePicker.requestMediaLibraryPermissionsAsync();
-  if (!permission.granted) throw new Error("需要相册权限才能选择图片");
+  if (!permission.granted) {
+    if (!permission.canAskAgain) {
+      Alert.alert("需要相册权限", "请在系统设置中允许 ocira 访问相册，以选择图片。", [
+        { text: "取消", style: "cancel" },
+        { text: "打开设置", onPress: () => void Linking.openSettings() }
+      ]);
+      return [];
+    }
+    throw new Error("需要相册权限才能选择图片");
+  }
 
   const result = await ImagePicker.launchImageLibraryAsync({
     mediaTypes: ["images"],
@@ -50,7 +60,16 @@ export async function pickImagesFromLibrary(existingCount: number): Promise<Pick
 export async function captureImageFromCamera(existingCount: number): Promise<PickedImage | null> {
   if (existingCount >= MAX_CHAT_IMAGES) throw new Error(`单条消息最多附加 ${MAX_CHAT_IMAGES} 张图片`);
   const permission = await ImagePicker.requestCameraPermissionsAsync();
-  if (!permission.granted) throw new Error("需要相机权限才能拍照");
+  if (!permission.granted) {
+    if (!permission.canAskAgain) {
+      Alert.alert("需要相机权限", "请在系统设置中允许 ocira 使用相机拍照。", [
+        { text: "取消", style: "cancel" },
+        { text: "打开设置", onPress: () => void Linking.openSettings() }
+      ]);
+      return null;
+    }
+    throw new Error("需要相机权限才能拍照");
+  }
 
   const result = await ImagePicker.launchCameraAsync({
     mediaTypes: ["images"],

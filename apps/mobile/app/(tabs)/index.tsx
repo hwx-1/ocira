@@ -19,7 +19,6 @@ import {
   Camera,
   Check,
   ChevronDown,
-  Cloud,
   Copy,
   FileEdit,
   Folder,
@@ -34,6 +33,7 @@ import {
   RefreshCw,
   Share2,
   ShieldCheck,
+  Smartphone,
   SquarePen,
   ThumbsDown,
   ThumbsUp,
@@ -436,25 +436,37 @@ export default function HomeChatScreen() {
     ]
   );
 
-  const handlePickLibrary = async () => {
+  /** 等底部抽屉 Modal 退出动画结束后再弹出原生选择器或下一个 Modal，避免 iOS 冲突导致无响应 */
+  const runAfterToolsClose = useCallback((action: () => void) => {
     setToolsOpen(false);
-    try {
-      const picked = await pickImagesFromLibrary(chatImages.length);
-      if (picked.length > 0) setChatImages((prev) => [...prev, ...picked]);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    }
-  };
+    setTimeout(action, 260);
+  }, []);
 
-  const handlePickCamera = async () => {
-    setToolsOpen(false);
-    try {
-      const photo = await captureImageFromCamera(chatImages.length);
-      if (photo) setChatImages((prev) => [...prev, photo]);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    }
-  };
+  const handlePickLibrary = useCallback(() => {
+    runAfterToolsClose(() => {
+      void (async () => {
+        try {
+          const picked = await pickImagesFromLibrary(chatImages.length);
+          if (picked.length > 0) setChatImages((prev) => [...prev, ...picked]);
+        } catch (err) {
+          setError(err instanceof Error ? err.message : String(err));
+        }
+      })();
+    });
+  }, [chatImages.length, runAfterToolsClose]);
+
+  const handlePickCamera = useCallback(() => {
+    runAfterToolsClose(() => {
+      void (async () => {
+        try {
+          const photo = await captureImageFromCamera(chatImages.length);
+          if (photo) setChatImages((prev) => [...prev, photo]);
+        } catch (err) {
+          setError(err instanceof Error ? err.message : String(err));
+        }
+      })();
+    });
+  }, [chatImages.length, runAfterToolsClose]);
 
   const handleCopy = async (id: string, content: string) => {
     await Clipboard.setStringAsync(content);
@@ -784,7 +796,7 @@ export default function HomeChatScreen() {
             target === "cloud"
               ? "给 ocira 发送消息"
               : !active
-                ? "请先配对桌面端"
+                ? "请先绑定电脑端"
                 : desktopMode === "task"
                   ? `给 ${active.hostName} 下发任务指令…`
                   : `向 ${active.hostName} 本机模型提问…`
@@ -814,9 +826,9 @@ export default function HomeChatScreen() {
                 ? "ocira 可能会出错，重要操作请先确认。"
                 : active && peerOnline
                   ? desktopMode === "task"
-                    ? `将在 ${basename(desktopWorkspace || projects[0]?.path || "工作区")} 由桌面 Agent 执行，高危操作需审批。`
+                    ? `将在 ${basename(desktopWorkspace || projects[0]?.path || "工作区")} 由电脑端 Agent 执行，高危操作需审批。`
                     : `经端到端加密直连 ${active.hostName} 本机引擎。`
-                  : "切换到「我的电脑」需要桌面端在线。"
+                  : "切换到「电脑」需要先绑定并保持电脑端在线。"
               : undefined
           }
           topSlot={
@@ -841,7 +853,7 @@ export default function HomeChatScreen() {
             <>
               <View style={[styles.targetSegment, { backgroundColor: theme.mode === "dark" ? theme.bgHover : theme.bgSubtle, borderColor: theme.border }]}>
                 <PressableScale
-                  accessibilityLabel="切换到云端对话"
+                  accessibilityLabel="切换到本机"
                   onPress={() => {
                     void Haptics.selectionAsync();
                     setTarget("cloud");
@@ -852,7 +864,7 @@ export default function HomeChatScreen() {
                     target === "cloud" && { backgroundColor: theme.bgElevated }
                   ]}
                 >
-                  <Cloud
+                  <Smartphone
                     size={13}
                     color={target === "cloud" ? theme.text : theme.textTertiary}
                     strokeWidth={2}
@@ -863,14 +875,18 @@ export default function HomeChatScreen() {
                       { color: target === "cloud" ? theme.text : theme.textTertiary }
                     ]}
                   >
-                    云端
+                    本机
                   </Text>
                 </PressableScale>
 
                 <PressableScale
-                  accessibilityLabel="切换到我的电脑"
+                  accessibilityLabel="切换到电脑端"
                   onPress={() => {
                     void Haptics.selectionAsync();
+                    if (!active) {
+                      router.push("/pair");
+                      return;
+                    }
                     setTarget("desktop");
                   }}
                   scaleTo={pressScale.subtle}
@@ -891,7 +907,7 @@ export default function HomeChatScreen() {
                     ]}
                     numberOfLines={1}
                   >
-                    {active ? "电脑" : "配对"}
+                    电脑
                   </Text>
                   {active ? (
                     <StatusDot color={peerOnline ? theme.green : theme.textTertiary} size={6} />
@@ -915,12 +931,12 @@ export default function HomeChatScreen() {
                 </PressableScale>
               ) : (
                 <PressableScale
-                  accessibilityLabel="去配对电脑"
+                  accessibilityLabel="绑定电脑端"
                   onPress={() => router.push("/pair")}
                   scaleTo={pressScale.subtle}
                   style={[styles.contextChip, { backgroundColor: theme.blueBg, borderColor: theme.blueBg }]}
                 >
-                  <Text style={[styles.contextChipText, { color: theme.blue }]}>扫码</Text>
+                  <Text style={[styles.contextChipText, { color: theme.blue }]}>去绑定</Text>
                 </PressableScale>
               )}
             </>
@@ -932,35 +948,33 @@ export default function HomeChatScreen() {
       <Sheet visible={toolsOpen} onClose={() => setToolsOpen(false)} title="添加内容">
         <View style={styles.sheetBody}>
           <Text style={[styles.sheetSub, { color: theme.textTertiary }]}>
-            云端对话与远程任务使用不同的执行环境
+            本机对话与电脑远程任务使用不同的执行环境
           </Text>
           <View style={styles.toolsGrid}>
             {[
               {
                 icon: Camera,
                 label: "拍照",
-                onPress: () => void handlePickCamera()
+                onPress: handlePickCamera
               },
               {
                 icon: ImageIcon,
                 label: "相册图片",
-                onPress: () => void handlePickLibrary()
+                onPress: handlePickLibrary
               },
               {
                 icon: Mic,
                 label: "语音输入",
-                onPress: () => {
-                  setToolsOpen(false);
-                  void voice.start();
-                }
+                onPress: () => runAfterToolsClose(() => void voice.start())
               },
               {
                 icon: ListChecks,
                 label: "远程任务",
-                onPress: () => {
-                  setToolsOpen(false);
-                  setNewTaskOpen(true);
-                }
+                onPress: () =>
+                  runAfterToolsClose(() => {
+                    if (!active) router.push("/pair");
+                    else setNewTaskOpen(true);
+                  })
               }
             ].map((tool) => {
               const Icon = tool.icon;
@@ -991,7 +1005,10 @@ export default function HomeChatScreen() {
             chevron
             onPress={() => {
               setMoreOpen(false);
-              setNewTaskOpen(true);
+              setTimeout(() => {
+                if (!active) router.push("/pair");
+                else setNewTaskOpen(true);
+              }, 260);
             }}
           />
           <ListRow

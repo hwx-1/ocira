@@ -204,8 +204,13 @@ interface CursorHeaderRow {
 }
 
 function openCursorDb(): any {
+  const file = cursorDbPath();
+  if (process.versions.bun) {
+    const { Database: BunDatabase } = nodeRequire("bun:sqlite");
+    return new BunDatabase(file, { readonly: true });
+  }
   const Database = nodeRequire("better-sqlite3") as new (file: string, opts: { readonly: boolean }) => any;
-  return new Database(cursorDbPath(), { readonly: true });
+  return new Database(file, { readonly: true });
 }
 
 function parseCursorSession(db: any, composerId: string, header: CursorHeaderRow): ParsedSession {

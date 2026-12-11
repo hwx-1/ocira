@@ -1,6 +1,7 @@
 import React from "react";
 import { Loader2 } from "lucide-react";
 import { t } from "../../lib/i18n";
+import { eventToKeys } from "../../lib/shortcuts";
 
 /** 设置页通用控件：全部走 Tailwind 工具类，风格与 Codex 设置页一致（紧凑行、分段控件、胶囊按钮） */
 
@@ -254,27 +255,32 @@ export function DangerConfirm({
 }
 
 /** 采集一组按键（按下即记录，Esc 取消） */
-export function KeyRecorder({ onCapture, onCancel }: { onCapture: (keys: string) => void; onCancel: () => void }) {
-  React.useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      e.preventDefault();
-      e.stopPropagation();
-      if (e.key === "Escape") {
-        onCancel();
-        return;
-      }
-      const parts: string[] = [];
-      if (e.metaKey || e.ctrlKey) parts.push("Mod");
-      if (e.altKey) parts.push("Alt");
-      if (e.shiftKey) parts.push("Shift");
-      if (["Meta", "Control", "Shift", "Alt", "OS"].includes(e.key)) return;
-      parts.push(e.key.length === 1 ? e.key.toLowerCase() : e.key);
-      onCapture(parts.join("+"));
-    };
-    window.addEventListener("keydown", onKey, true);
-    return () => window.removeEventListener("keydown", onKey, true);
-  }, [onCapture, onCancel]);
-  return <span className="text-xs text-fg-faint">{t("shortcuts.record")}</span>;
+export function KeyRecorder({ onCapture, onCancel, label = t("shortcuts.record") }: {
+  onCapture: (keys: string) => void;
+  onCancel: () => void;
+  label?: string;
+}) {
+  return (
+    <button
+      type="button"
+      autoFocus
+      data-shortcut-recorder
+      className="rounded-md border border-line bg-surface px-2.5 py-1.5 text-left text-xs text-fg outline-none focus:border-accent"
+      onKeyDown={(event) => {
+        if (event.key === "Tab" && !event.metaKey && !event.ctrlKey && !event.altKey) return;
+        event.preventDefault();
+        event.stopPropagation();
+        if (event.key === "Escape") {
+          onCancel();
+          return;
+        }
+        const keys = eventToKeys(event.nativeEvent);
+        if (keys) onCapture(keys);
+      }}
+    >
+      {label}
+    </button>
+  );
 }
 
 /** 尚未接入的分区：明确说明而不是放假开关 */

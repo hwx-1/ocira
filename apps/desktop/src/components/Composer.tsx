@@ -8,6 +8,7 @@ import { t } from "../lib/i18n";
 import { getVoiceState, startRecording, stopRecording, subscribeVoice, type VoiceState } from "../lib/voice";
 import { baseName } from "../lib/workspace-types";
 import { filterExperts, groupExpertsByDomain } from "../lib/expert-groups";
+import { shouldSendPrompt } from "../lib/shortcuts";
 import { ProjectPickerDialog } from "./ProjectPickerDialog";
 import { MenuItem, Picker } from "./Picker";
 
@@ -251,11 +252,7 @@ export function Composer(props: ComposerProps) {
   const showExtraRootRisk = mode === "new" && isolation === "worktree" && extraRoots.length > 0;
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
-    if (e.key !== "Enter" || e.nativeEvent.isComposing) return;
-    const mod = e.metaKey || e.ctrlKey;
-    // 发送快捷键（设置页「一般」）：enter = Enter 发送；modEnter = Enter 换行、⌘/Ctrl+Enter 发送
-    const shouldSend = sendShortcut === "enter" ? !e.shiftKey : mod;
-    if (!shouldSend) return;
+    if (!shouldSendPrompt(e.nativeEvent, sendShortcut, value)) return;
     e.preventDefault();
     if (canSend) onSubmit();
   };
