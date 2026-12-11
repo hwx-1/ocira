@@ -10,7 +10,7 @@
     "build:sidecar": "node scripts/build-sidecar.mjs",
     "tauri": "tauri",
     "tauri:dev": "tauri dev",
-    "tauri:build": "pnpm build:sidecar && tauri build",
+    "tauri:build": "node scripts/build-installer.mjs",
     "test": "vitest run"
   },
   "dependencies": {
