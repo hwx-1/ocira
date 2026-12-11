@@ -1,13 +1,23 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { ArrowRight, RefreshCw } from "lucide-react";
+import {
+  ArrowLeft,
+  ArrowRight,
+  ArrowUpRight,
+  Globe,
+  RefreshCw,
+  ShieldAlert,
+  Square
+} from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type { EngineSettings } from "@myagent/protocol-sdk";
 import { daemonRpc } from "../../lib/daemon-rpc";
+import { openExternal } from "../../lib/cloud-client";
 import { t } from "../../lib/i18n";
 
 /**
  * 内置浏览器 pane：
- * - Tauri 壳内：在主窗口里开一个子 webview，位置尺寸跟随布局，标签隐藏时挪出可视区；
+ * - Tauri 壳内：在主窗口里开一个子 webview，位置尺寸跟随布局，标签/页面隐藏时挪出可视区；
  *   域名黑白名单 / JS / 下载 / 弹窗开关由 Rust 侧按设置页「浏览器」强制执行。
  * - 浏览器预览：退化为 iframe（很多站点用 X-Frame-Options 禁止嵌入，会显示空白）。
  */
@@ -29,26 +39,55 @@ const DEFAULT_URL = "https://www.bing.com";
 function normalizeUrl(raw: string): string {
   const value = raw.trim();
   if (!value) return "";
-  if (/^https?:\/\//i.test(value)) return value;
-  return `https://${value}`;
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(value)) return value;
+  const looksLikeHost =
+    /^localhost(?::\d+)?(?:[/?#]|$)/i.test(value) ||
+    /^(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?(?:[/?#]|$)/.test(value) ||
+    /^[\w-]+(?:\.[\w-]+)+(?::\d+)?(?:[/?#]|$)/i.test(value);
+  if (looksLikeHost) return `https://${value}`;
+  return `https://www.bing.com/search?q=${encodeURIComponent(value)}`;
+}
+
+interface BrowserEventPayload {
+  label: string;
+  event: {
+    type: "loadStarted" | "loadFinished" | "blocked" | "downloadBlocked" | "downloadFinished";
+    url?: string;
+    path?: string | null;
+    success?: boolean;
+  };
 }
 
 interface BrowserPaneProps {
   paneId: string;
   url?: string;
-  /** 标签页是否可见：不可见时把子 webview 挪出可视区 */
+  /** 所属标签和整个工作区是否可见：不可见时必须隐藏原生子 webview */
   visible: boolean;
 }
 
 export function BrowserPane({ paneId, url, visible }: BrowserPaneProps) {
   const label = `browser-${paneId}`;
   const hostRef = useRef<HTMLDivElement>(null);
+  const addressRef = useRef<HTMLInputElement>(null);
   const openedRef = useRef(false);
-  const [address, setAddress] = useState(url ?? DEFAULT_URL);
-  const [current, setCurrent] = useState(url ?? DEFAULT_URL);
+  const visibleRef = useRef(visible);
+  const boundsFrameRef = useRef<number | null>(null);
+  /** 串行化 close/open：React StrictMode 重挂载时，过期的 close 不能关掉新实例 */
+  const lifecycleRef = useRef<Promise<void>>(Promise.resolve());
+  const browserGenerationRef = useRef(0);
+  const currentRef = useRef(normalizeUrl(url ?? DEFAULT_URL) || DEFAULT_URL);
+  const [address, setAddress] = useState(currentRef.current);
+  const [current, setCurrent] = useState(currentRef.current);
   const [options, setOptions] = useState<BrowserOptions | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
   const [reloadKey, setReloadKey] = useState(0);
+  const [openKey, setOpenKey] = useState(0);
+  const [nativeReady, setNativeReady] = useState(false);
+
+  // 同一标签的分屏会同时可见；focused 只决定键盘归属，不能隐藏另一个分屏的网页。
+  visibleRef.current = visible;
 
   // 读取引擎里的浏览器安全设置（单一事实来源在 settings.json）
   useEffect(() => {
@@ -61,59 +100,145 @@ export function BrowserPane({ paneId, url, visible }: BrowserPaneProps) {
       .catch(() => {
         if (!cancelled) setOptions(DEFAULT_OPTIONS);
       });
+    const onSettingsChanged = (event: Event) => {
+      const settings = (event as CustomEvent<EngineSettings>).detail;
+      if (settings?.browser) setOptions(settings.browser);
+    };
+    window.addEventListener("myagent:settings-changed", onSettingsChanged);
     return () => {
       cancelled = true;
+      window.removeEventListener("myagent:settings-changed", onSettingsChanged);
     };
   }, []);
 
   const syncBounds = useCallback(() => {
-    const el = hostRef.current;
-    if (!el || !isTauri || !openedRef.current) return;
-    const rect = el.getBoundingClientRect();
-    void invoke("browser_set_bounds", {
-      label,
-      x: rect.left,
-      y: rect.top,
-      width: rect.width,
-      height: rect.height
-    }).catch(() => undefined);
+    if (!isTauri || !openedRef.current) return;
+    if (boundsFrameRef.current !== null) cancelAnimationFrame(boundsFrameRef.current);
+    boundsFrameRef.current = requestAnimationFrame(() => {
+      boundsFrameRef.current = null;
+      const el = hostRef.current;
+      if (!el || !visibleRef.current) {
+        void invoke("browser_set_visible", { label, visible: false }).catch(() => undefined);
+        return;
+      }
+      const rect = el.getBoundingClientRect();
+      if (rect.width < 2 || rect.height < 2) {
+        void invoke("browser_set_visible", { label, visible: false }).catch(() => undefined);
+        return;
+      }
+      void invoke("browser_set_bounds", {
+        label,
+        x: rect.left,
+        y: rect.top,
+        width: rect.width,
+        height: rect.height
+      }).catch(() => undefined);
+    });
   }, [label]);
 
-  // 打开 / 关闭子 webview；安全策略变化时重开（策略只能在创建时生效）
+  // 页面加载 / 拦截 / 下载事件：地址栏跟随站内跳转，状态提示不依赖 React 覆盖原生视图。
+  useEffect(() => {
+    if (!isTauri) return;
+    let unlisten: UnlistenFn | null = null;
+    let cancelled = false;
+    void listen<BrowserEventPayload>("browser-event", (message) => {
+      if (cancelled || message.payload?.label !== label) return;
+      const event = message.payload.event;
+      if (!event) return;
+      if (event.type === "loadStarted") {
+        setLoading(true);
+        setError(null);
+        if (event.url) {
+          currentRef.current = event.url;
+          setCurrent(event.url);
+          if (document.activeElement !== addressRef.current) setAddress(event.url);
+        }
+      } else if (event.type === "loadFinished") {
+        setLoading(false);
+        if (event.url) {
+          currentRef.current = event.url;
+          setCurrent(event.url);
+          if (document.activeElement !== addressRef.current) setAddress(event.url);
+        }
+      } else if (event.type === "blocked") {
+        setLoading(false);
+        setError(`已按浏览器安全策略拦截：${event.url ?? "目标地址"}`);
+      } else if (event.type === "downloadBlocked") {
+        setNotice("下载已被安全策略拦截；可在「设置 → 浏览器」中允许下载。");
+      } else if (event.type === "downloadFinished") {
+        setNotice(
+          event.success
+            ? `下载完成：${event.path ?? event.url ?? "文件"}`
+            : `下载失败：${event.url ?? "文件"}`
+        );
+      }
+    }).then((fn) => {
+      if (cancelled) fn();
+      else unlisten = fn;
+    });
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [label]);
+
+  // 打开 / 安全策略变化时重建子 webview。current 不进依赖：地址变化走 navigate，避免丢页面状态。
   const optionsKey = options ? JSON.stringify(options) : "";
   useEffect(() => {
     if (!isTauri || !options) return;
     const el = hostRef.current;
     if (!el) return;
-    const rect = el.getBoundingClientRect();
+    let cancelled = false;
     openedRef.current = false;
-    void invoke("browser_open", {
-      label,
-      url: current,
-      x: rect.left,
-      y: rect.top,
-      width: rect.width,
-      height: rect.height,
-      options
-    })
-      .then(() => {
-        openedRef.current = true;
-        setError(null);
-      })
-      .catch((err) => setError(String(err)));
-    return () => {
-      openedRef.current = false;
-      void invoke("browser_close", { label }).catch(() => undefined);
-    };
-    // current 不进依赖：地址变化走 navigate，避免重开丢页面状态
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isTauri, label, optionsKey]);
+    setNativeReady(false);
+    setError(null);
 
-  // 地址变化：导航（同样受 Rust 侧策略校验）
-  useEffect(() => {
-    if (!isTauri || !openedRef.current || !options) return;
-    void invoke("browser_navigate", { label, url: current, options }).catch((err) => setError(String(err)));
-  }, [current, isTauri, label, options]);
+    const rect = el.getBoundingClientRect();
+    const initial = currentRef.current || DEFAULT_URL;
+    const generation = ++browserGenerationRef.current;
+    const previous = lifecycleRef.current;
+    const operation = previous
+      .catch(() => undefined)
+      .then(() => invoke("browser_close", { label }).catch(() => undefined))
+      .then(() => {
+        if (cancelled || generation !== browserGenerationRef.current) return;
+        return invoke("browser_open", {
+          label,
+          url: initial,
+          x: visibleRef.current ? rect.left : -10_000,
+          y: visibleRef.current ? rect.top : -10_000,
+          width: visibleRef.current ? Math.max(rect.width, 1) : 1,
+          height: visibleRef.current ? Math.max(rect.height, 1) : 1,
+          options
+        });
+      })
+      .then(() => {
+        if (cancelled || generation !== browserGenerationRef.current) return;
+        openedRef.current = true;
+        setNativeReady(true);
+        setLoading(true);
+        syncBounds();
+      })
+      .catch((err) => {
+        if (!cancelled && generation === browserGenerationRef.current) {
+          setError(err instanceof Error ? err.message : String(err));
+        }
+      });
+    lifecycleRef.current = operation.then(() => undefined);
+
+    return () => {
+      cancelled = true;
+      openedRef.current = false;
+      if (generation === browserGenerationRef.current) browserGenerationRef.current++;
+      if (boundsFrameRef.current !== null) cancelAnimationFrame(boundsFrameRef.current);
+      lifecycleRef.current = lifecycleRef.current
+        .catch(() => undefined)
+        .then(async () => {
+          await invoke("browser_close", { label }).catch(() => undefined);
+        });
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isTauri, label, optionsKey, openKey]);
 
   // 布局变化：尺寸 / 位置跟随
   useEffect(() => {
@@ -131,74 +256,194 @@ export function BrowserPane({ paneId, url, visible }: BrowserPaneProps) {
     };
   }, [syncBounds]);
 
-  // 标签切走：挪出可视区；切回：重新同步真实矩形
+  // 标签 / 整个工作区切走：挪出可视区；切回：恢复真实矩形。
   useEffect(() => {
     if (!isTauri || !openedRef.current) return;
-    void invoke("browser_set_visible", { label, visible }).catch(() => undefined);
-    if (visible) syncBounds();
-  }, [visible, label, syncBounds]);
+    if (visible) {
+      syncBounds();
+      void invoke("browser_focus", { label }).catch(() => undefined);
+    } else {
+      void invoke("browser_set_visible", { label, visible: false }).catch(() => undefined);
+    }
+  }, [visible, label, syncBounds, nativeReady]);
 
-  const go = () => {
-    const next = normalizeUrl(address);
-    if (!next) return;
-    setAddress(next);
-    setCurrent(next);
-  };
+  useEffect(() => {
+    if (!notice) return;
+    const timer = setTimeout(() => setNotice(null), 6000);
+    return () => clearTimeout(timer);
+  }, [notice]);
 
-  /** 刷新：壳内重新导航到当前地址；预览模式强制重建 iframe */
-  const reload = () => {
-    if (isTauri && openedRef.current && options) {
-      void invoke("browser_navigate", { label, url: current, options }).catch((err) => setError(String(err)));
+  const navigate = useCallback(
+    (raw: string) => {
+      const next = normalizeUrl(raw);
+      if (!next) return;
+      setError(null);
+      setNotice(null);
+      currentRef.current = next;
+      setCurrent(next);
+      setAddress(next);
+      if (!isTauri) {
+        setReloadKey((key) => key + 1);
+        return;
+      }
+      if (!openedRef.current || !options) {
+        setOpenKey((key) => key + 1);
+        return;
+      }
+      setLoading(true);
+      void invoke("browser_navigate", { label, url: next, options }).catch((err) => {
+        setLoading(false);
+        setError(err instanceof Error ? err.message : String(err));
+      });
+    },
+    [label, options]
+  );
+
+  const reload = useCallback(() => {
+    setError(null);
+    if (isTauri && openedRef.current) {
+      setLoading(true);
+      void invoke("browser_reload", { label }).catch((err) => {
+        setLoading(false);
+        setError(err instanceof Error ? err.message : String(err));
+      });
       return;
     }
-    setReloadKey((key) => key + 1);
-  };
+    if (isTauri) setOpenKey((key) => key + 1);
+    else setReloadKey((key) => key + 1);
+  }, [label]);
+
+  const history = useCallback(
+    (direction: "back" | "forward" | "stop") => {
+      if (!isTauri || !openedRef.current) return;
+      void invoke("browser_history", { label, direction }).catch((err) =>
+        setError(err instanceof Error ? err.message : String(err))
+      );
+    },
+    [label]
+  );
+
+  const iframeSandbox = [
+    options?.enableJavaScript !== false ? "allow-scripts" : "",
+    "allow-same-origin",
+    "allow-forms",
+    options?.allowPopups ? "allow-popups" : "",
+    options?.allowDownloads ? "allow-downloads" : ""
+  ]
+    .filter(Boolean)
+    .join(" ");
 
   return (
     <div className="flex h-full w-full min-h-0 flex-col bg-surface">
-      <div className="flex h-8 shrink-0 items-center gap-1.5 border-b border-line px-2">
-        <input
-          className="min-w-0 flex-1 rounded-md border border-line bg-surface px-2 py-1 text-xs text-fg outline-none focus:border-amber-border"
-          value={address}
-          placeholder="https://"
-          onChange={(e) => setAddress(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === "Enter") go();
-          }}
-        />
-        <button type="button" className="rounded p-1 text-fg-muted hover:bg-hover" title={t("browser.go")} onClick={go}>
+      <div className="flex h-9 shrink-0 items-center gap-1 border-b border-line px-2">
+        <button
+          type="button"
+          className="rounded p-1 text-fg-muted hover:bg-hover disabled:opacity-35"
+          title="后退"
+          disabled={!nativeReady && isTauri}
+          onClick={() => history("back")}
+        >
+          <ArrowLeft size={13} />
+        </button>
+        <button
+          type="button"
+          className="rounded p-1 text-fg-muted hover:bg-hover disabled:opacity-35"
+          title="前进"
+          disabled={!nativeReady && isTauri}
+          onClick={() => history("forward")}
+        >
           <ArrowRight size={13} />
         </button>
         <button
           type="button"
           className="rounded p-1 text-fg-muted hover:bg-hover"
-          title={t("common.refresh")}
-          onClick={reload}
+          title={loading ? "停止加载" : t("common.refresh")}
+          onClick={() => (loading ? history("stop") : reload())}
         >
-          <RefreshCw size={13} />
+          {loading ? <Square size={11} /> : <RefreshCw size={13} className={loading ? "animate-spin" : ""} />}
+        </button>
+        <form
+          className="flex min-w-0 flex-1 items-center gap-1.5 rounded-md border border-line bg-surface px-2 py-1 focus-within:border-amber-border"
+          onSubmit={(event) => {
+            event.preventDefault();
+            navigate(address);
+          }}
+        >
+          {error ? <ShieldAlert size={11} className="shrink-0 text-red" /> : <Globe size={11} className="shrink-0 text-fg-faint" />}
+          <input
+            ref={addressRef}
+            className="min-w-0 flex-1 bg-transparent text-xs text-fg outline-none"
+            value={address}
+            placeholder="搜索或输入网址"
+            spellCheck={false}
+            onChange={(event) => setAddress(event.target.value)}
+            onFocus={(event) => event.currentTarget.select()}
+            onKeyDown={(event) => {
+              if (event.key === "Escape") {
+                setAddress(currentRef.current);
+                event.currentTarget.blur();
+              }
+            }}
+          />
+        </form>
+        <button
+          type="button"
+          className="rounded p-1 text-fg-muted hover:bg-hover"
+          title={t("browser.go")}
+          onClick={() => navigate(address)}
+        >
+          <ArrowRight size={13} />
+        </button>
+        <button
+          type="button"
+          className="rounded p-1 text-fg-muted hover:bg-hover"
+          title="在系统浏览器中打开"
+          onClick={() => void openExternal(currentRef.current).catch((err) => setError(String(err)))}
+        >
+          <ArrowUpRight size={13} />
         </button>
       </div>
+
+      {error && (
+        <div className="flex shrink-0 items-start gap-2 border-b border-red/25 bg-red-bg px-3 py-1.5 text-[11px] leading-4 text-red">
+          <span className="min-w-0 flex-1 break-words">{error}</span>
+          <button type="button" className="shrink-0 underline" onClick={() => setError(null)}>
+            关闭
+          </button>
+        </div>
+      )}
+      {loading && <div className="h-0.5 shrink-0 animate-pulse bg-amber" />}
 
       <div className="relative min-h-0 flex-1">
         {/* 子 webview 覆盖在这个区域上（壳内）；预览模式用 iframe */}
         <div ref={hostRef} className="h-full w-full" />
         {!isTauri && (
           <iframe
-            key={reloadKey}
-            className="absolute inset-0 h-full w-full border-0"
+            key={`${current}-${reloadKey}`}
+            className="absolute inset-0 h-full w-full border-0 bg-white"
             src={current}
             title="browser-preview"
-            sandbox="allow-scripts allow-same-origin allow-forms"
+            sandbox={iframeSandbox}
+            onLoad={() => setLoading(false)}
+            onError={() => {
+              setLoading(false);
+              setError("页面加载失败；部分站点禁止 iframe 嵌入，请使用桌面端安装包。");
+            }}
           />
         )}
-        {error && (
-          <div className="absolute inset-x-0 top-0 bg-red-bg px-3 py-1.5 text-xs text-red">{error}</div>
-        )}
-        {!isTauri && (
-          <div className="pointer-events-none absolute inset-x-0 bottom-0 bg-subtle/90 px-3 py-1 text-[11px] text-fg-faint">
-            {t("browser.previewNote")}
+        {isTauri && !nativeReady && !error && (
+          <div className="pointer-events-none absolute inset-0 flex items-center justify-center text-xs text-fg-muted">
+            正在启动内置浏览器…
           </div>
         )}
+      </div>
+
+      <div className="flex h-6 shrink-0 items-center gap-2 border-t border-line bg-subtle px-2 text-[10px] text-fg-faint">
+        <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${error ? "bg-red" : loading ? "bg-amber" : "bg-green"}`} />
+        <span className="min-w-0 flex-1 truncate" title={notice ?? current}>
+          {notice ?? current}
+        </span>
+        {!isTauri && <span className="shrink-0">{t("browser.previewNote")}</span>}
       </div>
     </div>
   );

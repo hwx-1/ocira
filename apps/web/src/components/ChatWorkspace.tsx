@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { ArrowDown, Cpu, Play, RefreshCw, Square } from "lucide-react";
 import type { CloudModel } from "@/lib/cloud-ai";
+import type { SendShortcutPref } from "@/lib/prefs";
 import type { useCloudChat } from "@/lib/use-cloud-chat";
 import { MarkdownMessage } from "@/components/MarkdownMessage";
 import { ModelPicker } from "@/components/ModelPicker";
@@ -18,6 +19,7 @@ interface ChatWorkspaceProps {
   /** 访客态：允许输入，但发送时先要求登录 */
   requireAuth?: boolean;
   onRequireAuth?: () => void;
+  sendShortcut: SendShortcutPref;
 }
 
 export function ChatWorkspace({
@@ -27,7 +29,8 @@ export function ChatWorkspace({
   selectedModel,
   onModelChange,
   requireAuth = false,
-  onRequireAuth
+  onRequireAuth,
+  sendShortcut
 }: ChatWorkspaceProps) {
   const { messages, input, handleInputChange, handleSubmit, isLoading, stop, error, reload } = chat;
 
@@ -58,7 +61,7 @@ export function ChatWorkspace({
     setJumpVisible(false);
   };
 
-  // 输入框自适应高度 + Enter 发送（兼容中文输入法组合态）
+  // 输入框自适应高度 + 可配置发送快捷键（兼容中文输入法组合态）
   const formRef = useRef<HTMLFormElement>(null);
   const composerRef = useRef<HTMLTextAreaElement>(null);
 
@@ -76,13 +79,13 @@ export function ChatWorkspace({
       {(error || noModel) && (
         <div className="mx-auto w-full max-w-3xl space-y-2 px-4 pt-4">
           {noModel && (
-            <div className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-caption text-amber-700">
+            <div className="rounded-lg border border-[color:var(--warning-border)] bg-[color:var(--warning-bg)] px-3 py-2 text-caption text-[color:var(--warning-fg)]">
               云网关暂未提供可用模型，请稍后再试。
             </div>
           )}
 
           {error && (
-            <div className="flex items-center justify-between gap-3 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-caption text-red-700">
+            <div className="flex items-center justify-between gap-3 rounded-lg border border-[color:var(--danger-border)] bg-[color:var(--danger-bg)] px-3 py-2 text-caption text-[color:var(--danger-fg)]">
               <span>请求失败：{error.message || "模型服务暂时不可用"}</span>
               <Button size="sm" variant="outline" onClick={() => reload()} className="h-7 gap-1 shrink-0">
                 <RefreshCw className="h-3 w-3" />
@@ -167,10 +170,12 @@ export function ChatWorkspace({
             value={input}
             onChange={handleInputChange}
             onKeyDown={(e) => {
-              if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
-                e.preventDefault();
-                if (!isLoading && input.trim()) formRef.current?.requestSubmit();
-              }
+              if (e.key !== "Enter" || e.nativeEvent.isComposing) return;
+              const shouldSend =
+                sendShortcut === "enter" ? !e.shiftKey : Boolean(e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey;
+              if (!shouldSend) return;
+              e.preventDefault();
+              if (!isLoading && input.trim()) formRef.current?.requestSubmit();
             }}
             rows={1}
             placeholder="输入对话内容..."
@@ -196,7 +201,9 @@ export function ChatWorkspace({
             )}
           </div>
         </div>
-        <p className="mt-1.5 text-center text-caption text-muted-foreground">Enter 发送 · Shift + Enter 换行</p>
+        <p className="mt-1.5 text-center text-caption text-muted-foreground">
+          {sendShortcut === "enter" ? "Enter 发送 · Shift + Enter 换行" : "⌘ / Ctrl + Enter 发送 · Enter 换行"}
+        </p>
       </form>
     </div>
   );

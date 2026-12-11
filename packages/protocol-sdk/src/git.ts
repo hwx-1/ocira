@@ -3,10 +3,28 @@
  * 提交 / 推送 / 创建 PR 都由用户显式触发；引擎侧只用 execFileSync 参数数组，绝不 force push。
  */
 
+export type GitFileStatusCode = "M" | "A" | "D" | "R" | "C" | "U" | "?" | "!" | "X";
+
 export interface GitFileChange {
   /** porcelain 两位状态码，如 " M"、"A "、"??" */
   status: string;
   path: string;
+  /** 暂存区（X 列）与工作区（Y 列）状态；未跟踪为 "?" */
+  indexStatus?: GitFileStatusCode | string;
+  worktreeStatus?: GitFileStatusCode | string;
+  /** 重命名/复制前的路径 */
+  oldPath?: string;
+  /** 是否已有暂存内容；同一文件可能同时有暂存与未暂存改动 */
+  staged?: boolean;
+  /** 工作区是否还有未暂存改动 */
+  unstaged?: boolean;
+  untracked?: boolean;
+  conflict?: boolean;
+  additions?: number;
+  deletions?: number;
+  binary?: boolean;
+  /** 单文件统计超过上限，数字可能不完整 */
+  truncated?: boolean;
 }
 
 export interface GitStatusResult {
@@ -15,6 +33,69 @@ export interface GitStatusResult {
   dirty: boolean;
   files: GitFileChange[];
   remoteUrl: string | null;
+  /** 上游分支与领先/落后数量；没有 upstream 时为 null */
+  upstream?: string | null;
+  ahead?: number;
+  behind?: number;
+  headSha?: string | null;
+  /** 仓库还没有任何提交 */
+  unborn?: boolean;
+  truncated?: boolean;
+}
+
+/**
+ * 变更读取范围：
+ * - working：HEAD → 工作区（含已暂存与未暂存；无 HEAD 时为空树 → 工作区）
+ * - staged：HEAD → index
+ * - base：显式基线 → 工作区，用于 worktree 相对任务基线
+ */
+export type GitDiffScope = "working" | "staged" | "base";
+
+export interface GitChangesResult {
+  repoRoot: string;
+  branch: string;
+  baseRef?: string;
+  scope: GitDiffScope;
+  files: GitFileChange[];
+  totalAdditions: number;
+  totalDeletions: number;
+  generatedAt: number;
+  truncated?: boolean;
+}
+
+export interface GitFileDiffResult {
+  repoRoot: string;
+  path: string;
+  oldPath?: string;
+  status: string;
+  indexStatus?: string;
+  worktreeStatus?: string;
+  scope: GitDiffScope;
+  baseRef?: string;
+  /** 旧侧/新侧完整文本（受大小限制）；二进制或超大文件为空 */
+  oldText: string;
+  newText: string;
+  /** 单文件 unified patch，供批注解析与兜底展示 */
+  patch: string;
+  binary: boolean;
+  truncated: boolean;
+  additions: number;
+  deletions: number;
+  oldLineCount: number;
+  newLineCount: number;
+}
+
+export interface GitPathOperationParams {
+  cwd: string;
+  /** 仓库相对路径；all=true 时可省略 */
+  paths?: string[];
+  all?: boolean;
+}
+
+export interface GitPathOperationResult {
+  ok: boolean;
+  affected: string[];
+  status: GitStatusResult;
 }
 
 export interface GitCommitResult {

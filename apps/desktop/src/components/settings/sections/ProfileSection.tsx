@@ -56,7 +56,7 @@ export function ProfileSection() {
       >
         {stats ? (
           <>
-            <div className="grid grid-cols-4 gap-2.5">
+            <div className="grid grid-cols-2 gap-2.5 lg:grid-cols-4">
               <StatTile value={(totals!.inputTokens + totals!.outputTokens).toLocaleString()} label={t("profile.totalTokens")} />
               <StatTile value={String(totals!.requests)} label={t("profile.requests")} />
               <StatTile value={String(stats.streakDays)} label={t("profile.streak")} />

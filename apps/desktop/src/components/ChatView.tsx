@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from "react";
 import { Archive, ArrowUp, ImagePlus, Loader2, MessageSquare, Pencil, Plus, Sparkles, Square, Trash2, X } from "lucide-react";
 import type { LogicalModel, TaskModelOption } from "@myagent/protocol-sdk";
 import type { useChat } from "../hooks/useChat";
-import { relativeTime } from "../lib/workspace-types";
+import { relativeTime, type ChatMessageView } from "../lib/workspace-types";
 import { usePrefs } from "../hooks/usePrefs";
 import { MenuItem, Picker } from "./Picker";
 
@@ -24,6 +24,82 @@ function readAsDataURL(file: File): Promise<string> {
     reader.onerror = () => reject(new Error("图片读取失败"));
     reader.readAsDataURL(file);
   });
+}
+
+/**
+ * 打字机效果：把模型返回的增量按稳定节奏逐字铺开。
+ * 网络分片往往一次给出一大段（甚至整段），直接渲染会「突然出现」；
+ * 这里只在展示层做平滑追赶，不改变消息事实数据。
+ */
+function useTypewriter(text: string, animate: boolean) {
+  const [shown, setShown] = useState(() => (animate ? "" : text));
+  const shownRef = useRef(animate ? "" : text);
+  const targetRef = useRef(text);
+  targetRef.current = text;
+
+  useEffect(() => {
+    if (!animate) return;
+    let frame = 0;
+    let last = performance.now();
+    const tick = (now: number) => {
+      const target = targetRef.current;
+      const current = shownRef.current;
+      if (!target.startsWith(current)) {
+        // 内容被整体替换（重新生成 / 历史回填）：直接对齐，避免逐字回退
+        shownRef.current = target;
+        setShown(target);
+      } else if (current.length < target.length) {
+        const elapsed = Math.min(now - last, 100);
+        last = now;
+        const backlog = target.length - current.length;
+        // 积压越多追赶越快：既保留打字机观感，也不会长时间落后于真实输出
+        const cps = backlog > 400 ? 900 : backlog > 160 ? 520 : backlog > 40 ? 240 : 110;
+        const step = Math.max(1, Math.round((cps * elapsed) / 1000));
+        const next = target.slice(0, current.length + step);
+        shownRef.current = next;
+        setShown(next);
+      }
+      frame = requestAnimationFrame(tick);
+    };
+    frame = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(frame);
+  }, [animate]);
+
+  return animate ? shown : text;
+}
+
+/** 单条消息：助手流式消息按打字机节奏展示，其余消息直接渲染 */
+function ChatMessageItem({ message, streaming }: { message: ChatMessageView; streaming: boolean }) {
+  const typing = message.role === "assistant" && message.id === -1 && streaming;
+  const shown = useTypewriter(message.content, typing);
+
+  return (
+    <div
+      className={`mx-auto flex w-full max-w-[760px] flex-col gap-1.5 ${
+        message.role === "user" ? "items-end" : "items-start"
+      }`}
+    >
+      {message.images && message.images.length > 0 && (
+        <div className="flex flex-wrap gap-1.5">
+          {message.images.map((img, j) => (
+            <img key={j} src={img} alt="附件图片" className="max-h-[140px] max-w-[180px] rounded-[10px] border border-line-strong object-cover" />
+          ))}
+        </div>
+      )}
+      {(shown || typing) && (
+        <div
+          className={`rounded-[14px] border border-line px-3.5 py-2.5 text-[13.5px] leading-[1.7] break-words whitespace-pre-wrap ${
+            message.role === "user" ? "bg-hover" : "bg-surface"
+          }`}
+        >
+          {shown}
+          {typing && (
+            <span className="ml-0.5 inline-block h-[13px] w-[2px] translate-y-[2px] animate-pulse rounded-full bg-fg-muted align-baseline" />
+          )}
+        </div>
+      )}
+    </div>
+  );
 }
 
 /** 多轮对话视图：会话管理（新建 / 切换 / 重命名 / 删除）+ 流式消息 + 图片识图 */
@@ -54,6 +130,19 @@ export function ChatView({ chat, models, taskModels, disabled }: ChatViewProps) 
     const el = scrollRef.current;
     if (el) el.scrollTop = el.scrollHeight;
   }, [chat.messages, chat.streaming]);
+
+  // 打字机逐字铺开时消息高度持续增长：仅在用户停留在底部附近时跟随滚动
+  useEffect(() => {
+    if (!chat.streaming) return;
+    const el = scrollRef.current;
+    const content = el?.firstElementChild;
+    if (!el || !content) return;
+    const observer = new ResizeObserver(() => {
+      if (el.scrollHeight - el.scrollTop - el.clientHeight < 120) el.scrollTop = el.scrollHeight;
+    });
+    observer.observe(content);
+    return () => observer.disconnect();
+  }, [chat.streaming]);
 
   useEffect(() => {
     const el = textareaRef.current;
@@ -187,25 +276,7 @@ export function ChatView({ chat, models, taskModels, disabled }: ChatViewProps) 
             </div>
           )}
           {chat.messages.map((m, i) => (
-            <div key={`${m.id}_${i}`} className={`mx-auto flex w-full max-w-[760px] flex-col gap-1.5 ${m.role === "user" ? "items-end" : "items-start"}`}>
-              {m.images && m.images.length > 0 && (
-                <div className="flex flex-wrap gap-1.5">
-                  {m.images.map((img, j) => (
-                    <img key={j} src={img} alt="附件图片" className="max-h-[140px] max-w-[180px] rounded-[10px] border border-line-strong object-cover" />
-                  ))}
-                </div>
-              )}
-              {m.content && (
-                <div
-                  className={`rounded-[14px] border border-line px-3.5 py-2.5 text-[13.5px] leading-[1.7] break-words whitespace-pre-wrap ${
-                    m.role === "user" ? "bg-hover" : "bg-surface"
-                  }`}
-                >
-                  {m.content}
-                </div>
-              )}
-              {m.role === "assistant" && m.id === -1 && chat.streaming && <Loader2 size={12} className="animate-spin text-fg-faint" />}
-            </div>
+            <ChatMessageItem key={`${m.id}_${i}`} message={m} streaming={chat.streaming} />
           ))}
           {chat.error && (
             <div className="mx-auto w-full max-w-[760px] rounded-[10px] border border-red/30 bg-red-bg px-3 py-2 text-[12.5px] text-red">

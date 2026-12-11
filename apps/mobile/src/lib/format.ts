@@ -1,4 +1,4 @@
-import type { CloudModel, DaemonEvent, TaskStatus } from "./types";
+import type { CloudModel, DaemonEvent, TaskStatus, TaskSummary } from "./types";
 
 export type Tone = "neutral" | "green" | "red" | "amber" | "blue";
 
@@ -38,6 +38,18 @@ export function taskStatusTone(status: TaskStatus): Tone {
 
 export function isTaskActive(status: TaskStatus): boolean {
   return status === "running" || status === "queued";
+}
+
+/** 运行中的任务可能实际阻塞在人工决策点；列表与详情共用这一展示状态。 */
+export function taskAttentionLabel(
+  task: Pick<TaskSummary, "id" | "status">,
+  approvals: Array<{ taskId: string; actionType: string }>
+): string | null {
+  if (!isTaskActive(task.status)) return null;
+  const pending = approvals.filter((approval) => approval.taskId === task.id);
+  if (pending.some((approval) => approval.actionType === "plan.review")) return "待批准计划";
+  if (pending.length > 0) return "待审批";
+  return null;
 }
 
 function pad(value: number): string {
@@ -138,6 +150,16 @@ export function describeEvent(event: DaemonEvent): string | null {
       const status = DAG_STATUS_LABEL[String(event.status ?? "")] ?? String(event.status ?? "");
       return title ? `节点「${title}」：${status}` : `节点状态：${status}`;
     }
+    case "plan.review_required":
+      return "执行计划已生成，等待批准";
+    case "plan.review_resolved":
+      return event.approved ? "计划已批准，开始执行" : "计划已驳回，未执行修改";
+    case "task.renamed":
+      return null;
+    case "task.plan_approval_changed":
+      return event.required ? "后续轮次将先等待计划批准" : "已关闭执行前计划批准";
+    case "task.follow_ups_changed":
+      return null;
     case "approval.required":
       return `需要审批：${String(event.summary ?? "")}`;
     case "approval.resolved": {
@@ -223,6 +245,8 @@ export function actionTypeLabel(actionType: string): string {
       return "组合键";
     case "computer.scroll":
       return "滚动";
+    case "computer.session":
+      return "实时桌面会话授权";
     default:
       return actionType;
   }

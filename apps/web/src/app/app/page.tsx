@@ -7,7 +7,15 @@ import { useCloudChat } from "@/lib/use-cloud-chat";
 import { cloudApi } from "@/lib/cloud-api";
 import { CLOUD_SESSION_EVENT, loadCloudSession, saveCloudSession } from "@/lib/cloud-session";
 import { TAB_HASH, tabFromHash, type WorkspaceTab } from "@/lib/workspace-tabs";
-import { applyPrefs, DEFAULT_PREFS, loadPrefs, savePrefs, type WebPrefs } from "@/lib/prefs";
+import {
+  applyPrefs,
+  clearAppliedPrefs,
+  DEFAULT_PREFS,
+  loadPrefs,
+  PREFS_EVENT,
+  savePrefs,
+  type WebPrefs
+} from "@/lib/prefs";
 import { AccountPanel } from "@/components/AccountPanel";
 import { AuthDialog } from "@/components/AuthDialog";
 import { AppSidebar, TAB_LABELS } from "@/components/AppSidebar";
@@ -78,11 +86,32 @@ export default function WorkspacePage() {
     return () => window.removeEventListener("hashchange", applyHash);
   }, []);
 
-  // ---------- 个人偏好（字号 / 昵称） ----------
+  // ---------- 个人偏好（主题 / 字号 / 昵称 / 发送快捷键） ----------
   useEffect(() => {
     const loaded = loadPrefs();
     setPrefs(loaded);
     applyPrefs(loaded);
+
+    const media = window.matchMedia("(prefers-color-scheme: dark)");
+    const onSystemThemeChange = () => {
+      // 仅“跟随系统”需要响应；显式浅色/深色不被系统变化覆盖。
+      const current = loadPrefs();
+      if (current.theme === "system") applyPrefs(current);
+    };
+    media.addEventListener("change", onSystemThemeChange);
+
+    const onPrefsChange = () => {
+      const next = loadPrefs();
+      setPrefs(next);
+      applyPrefs(next);
+    };
+    window.addEventListener(PREFS_EVENT, onPrefsChange);
+
+    return () => {
+      media.removeEventListener("change", onSystemThemeChange);
+      window.removeEventListener(PREFS_EVENT, onPrefsChange);
+      clearAppliedPrefs();
+    };
   }, []);
 
   // ---------- 账号可见的模型目录 ----------
@@ -196,14 +225,31 @@ export default function WorkspacePage() {
                 onModelChange={setSelectedModel}
                 requireAuth={!signedIn}
                 onRequireAuth={() => setAuthDialogOpen(true)}
+                sendShortcut={prefs.sendShortcut}
               />
             )}
 
             {activeTab === "billing" && <BillingPanel onGoAccount={() => switchTab("account")} />}
 
-            {activeTab === "account" && <AccountPanel />}
+            {activeTab === "account" && (
+              <AccountPanel
+                signedIn={signedIn}
+                nickname={prefs.nickname}
+                onLogin={() => setAuthDialogOpen(true)}
+                onGoBilling={() => switchTab("billing")}
+                onGoSettings={() => switchTab("settings")}
+              />
+            )}
 
-            {activeTab === "settings" && <SettingsPanel prefs={prefs} onSavePrefs={handleSavePrefs} />}
+            {activeTab === "settings" && (
+              <SettingsPanel
+                prefs={prefs}
+                signedIn={signedIn}
+                onSavePrefs={handleSavePrefs}
+                onLogin={() => setAuthDialogOpen(true)}
+                onGoAccount={() => switchTab("account")}
+              />
+            )}
           </main>
         </div>
       </div>

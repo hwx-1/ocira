@@ -36,6 +36,10 @@ import {
   type TaskModelOption
 } from "@myagent/protocol-sdk";
 import { daemonDb } from "../db/sqlite.js";
+import { providerRegistry } from "../model-provider-runtime/global.js";
+import { isProviderModelId } from "../model-provider-runtime/protocol.js";
+import type { ProviderTaskModel } from "../model-provider-runtime/registry.js";
+import { runProviderTask } from "../model-provider-runtime/task-runner.js";
 import { daemonConfig } from "../config.js";
 import { cloudSession } from "../system/cloud-session.js";
 import { engineSettings } from "../system/settings.js";
@@ -56,6 +60,68 @@ export interface ProviderEndpoint {
   extraConfig?: EndpointExtraConfig;
   /** 官方供给通道（env / official-models.json）：用户不可删除，仅可禁用 */
   official?: boolean;
+}
+
+/** 第三方进程 Provider 的路由视图；密钥与子进程状态只由 ProviderRegistry 持有。 */
+export interface ProviderRouteEndpoint {
+  endpointId: string;
+  logicalModelId: string;
+  providerModel: ProviderTaskModel;
+  enabled: true;
+  circuitOpenUntil: 0;
+  consecutiveFailures: 0;
+}
+
+type CandidateEndpoint = ProviderEndpoint | ProviderRouteEndpoint;
+
+type ModelUsage = { promptTokens: number; completionTokens: number; totalTokens: number };
+
+interface ModelStreamPart {
+  type: string;
+  textDelta?: string;
+  error?: unknown;
+  usage?: ModelUsage;
+  toolName?: string;
+  [key: string]: unknown;
+}
+
+function streamFinishUsage(part: ModelStreamPart): ModelUsage | undefined {
+  if (part.type !== "finish" || !part.usage || typeof part.usage !== "object") return undefined;
+  const usage = part.usage as Partial<ModelUsage>;
+  if (typeof usage.promptTokens !== "number" || typeof usage.completionTokens !== "number") return undefined;
+  return {
+    promptTokens: usage.promptTokens,
+    completionTokens: usage.completionTokens,
+    totalTokens: typeof usage.totalTokens === "number"
+      ? usage.totalTokens
+      : usage.promptTokens + usage.completionTokens
+  };
+}
+
+interface StreamWithFallbackParams {
+  endpointId?: string;
+  actualModelName?: string;
+  source?: TaskModelOption["source"];
+  traceId: string;
+  expertId: string;
+  tier?: ModelCapability;
+  preferredModelId?: string;
+  logicalModelId?: string;
+  strict?: boolean;
+  system: string;
+  prompt?: string;
+  messages?: CoreMessage[];
+  temperature?: number;
+  tools?: Record<string, CoreTool>;
+  maxSteps?: number;
+  abortSignal?: AbortSignal;
+  onRoute?: (info: { endpointId: string; logicalModelId: string }) => void;
+  /** 内部：Provider 已产生文本或工具调用，禁止透明重试。 */
+  onCandidateCommit?: () => void;
+}
+
+function isProviderRoute(ep: CandidateEndpoint): ep is ProviderRouteEndpoint {
+  return "providerModel" in ep;
 }
 
 function maskApiKey(key: string): string {
@@ -106,9 +172,25 @@ export class ModelPoolGateway {
     await this.cloudRefresh;
   }
 
-  private taskModelSource(ep: ProviderEndpoint): TaskModelOption["source"] | undefined {
+  private taskModelSource(ep: CandidateEndpoint): TaskModelOption["source"] | undefined {
+    if (isProviderRoute(ep)) return "byok";
     if (ep.providerType === "local-cli") return undefined;
     return ep.providerType === "official-cloud" ? "official" : "byok";
+  }
+
+  private providerCandidates(): ProviderRouteEndpoint[] {
+    return providerRegistry.routableModels().map((providerModel) => ({
+      endpointId: providerModel.logicalModelId,
+      logicalModelId: providerModel.logicalModelId,
+      providerModel,
+      enabled: true as const,
+      circuitOpenUntil: 0 as const,
+      consecutiveFailures: 0 as const
+    }));
+  }
+
+  private providerMatchesTier(model: ProviderTaskModel, tier?: ModelCapability): boolean {
+    return !tier || model.capabilities.includes(tier);
   }
 
   private getTaskModels(): TaskModelOption[] {
@@ -168,28 +250,51 @@ export class ModelPoolGateway {
         unavailableReason: reason
       });
     }
+    // 第三方进程 Provider 只合并到展示/选择快照，不写入官方 logical_models 或云计费。
+    for (const providerModel of providerRegistry.taskModels()) {
+      if (hidden.has(providerModel.logicalModelId)) continue;
+      result.push({
+        id: providerModel.logicalModelId,
+        logicalModelId: providerModel.logicalModelId,
+        displayName: providerModel.displayName,
+        actualModelName: providerModel.actualModelName,
+        source: "byok",
+        providerId: providerModel.providerId,
+        capabilities: providerModel.capabilities,
+        enabled: providerModel.enabled,
+        available: providerModel.available,
+        unavailableReason: providerModel.unavailableReason
+      });
+    }
     return result;
   }
 
   public async selectTaskModel(choice: TaskModelChoice, hasImages: boolean) {
     await this.syncOfficialModels();
     const options = this.getTaskModels();
+    const autoOfficial = options.filter((m) => m.source === "official" && m.available && m.priceTier !== "premium"
+      && (!hasImages || m.capabilities.includes("vision")))
+      .sort((a, b) => (a.pricing?.input_per_1k ?? 0) + (a.pricing?.output_per_1k ?? 0)
+        - (b.pricing?.input_per_1k ?? 0) - (b.pricing?.output_per_1k ?? 0));
+    const autoProvider = options.filter((m) => m.providerId && m.available
+      && (!hasImages || m.capabilities.includes("vision")));
     const selected = choice.mode === "manual"
       ? options.find((m) => m.id === choice.modelId)
-      : options.filter((m) => m.source === "official" && m.available && m.priceTier !== "premium"
-        && (!hasImages || m.capabilities.includes("vision")))
-        .sort((a, b) => (a.pricing!.input_per_1k + a.pricing!.output_per_1k)
-          - (b.pricing!.input_per_1k + b.pricing!.output_per_1k))[0];
+      // 已配置官方通道时保持官方优先；无可用官方通道才使用健康的第三方 Provider。
+      : autoOfficial[0] ?? autoProvider[0];
     if (!selected) {
       throw new Error(choice.mode === "auto"
-        ? `Auto 当前没有可用的${hasImages ? "视觉" : ""}官方模型，请手动选择一个模型`
+        ? `Auto 当前没有可用的${hasImages ? "视觉" : ""}模型（官方或已启用 Provider），请手动选择一个模型`
         : "所选模型已下架或被删除，请重新选择");
     }
     if (!selected.available) throw new Error(selected.unavailableReason ?? "所选模型不可用");
     if (hasImages && !selected.capabilities.includes("vision")) throw new Error("所选模型无法读取图片，请改选支持视觉的模型");
     return {
       endpointId: selected.id,
-      strict: true,
+      logicalModelId: selected.logicalModelId,
+      preferredModelId: selected.logicalModelId,
+      // 手动选择保持锁定；Auto 允许在所选通道故障后沿既有 fallback 降级。
+      strict: choice.mode === "manual",
       actualModelName: selected.actualModelName,
       displayName: selected.displayName,
       source: selected.source
@@ -844,15 +949,70 @@ export class ModelPoolGateway {
     source?: TaskModelOption["source"];
     tier?: ModelCapability;
     preferredModelId?: string;
+    logicalModelId?: string;
     /** 锁定模式：只用用户所选逻辑模型，故障不降级 */
     strict?: boolean;
-  }): ProviderEndpoint[] {
+    /** 带工具/视觉等约束时，Provider 也必须声明对应能力。 */
+    requiredCapability?: ModelCapability;
+  }): CandidateEndpoint[] {
     const now = Date.now();
+    const providerRoutes = this.providerCandidates()
+      .filter((ep) => this.providerMatchesTier(ep.providerModel, options.requiredCapability));
+    const explicitLogicalId = options.preferredModelId ?? options.logicalModelId;
     if (options.endpointId) {
-      return this.endpoints.filter((ep) => ep.endpointId === options.endpointId && ep.enabled && ep.circuitOpenUntil <= now
+      const builtIn = this.endpoints.filter((ep) => ep.endpointId === options.endpointId && ep.enabled && ep.circuitOpenUntil <= now
         && (!options.actualModelName || ep.actualModelName === options.actualModelName)
         && (!options.source || this.taskModelSource(ep) === options.source));
+      const provider = providerRoutes.filter((ep) => ep.endpointId === options.endpointId
+        || (explicitLogicalId !== undefined && ep.logicalModelId === explicitLogicalId))
+        // actualModelName/source 描述的是首选物理通道；Auto 降级到其他来源时不能继承。
+        .filter((ep) => !options.strict || !options.actualModelName || ep.providerModel.actualModelName === options.actualModelName)
+        .filter((ep) => !options.strict || !options.source || this.taskModelSource(ep) === options.source);
+      if (options.strict) return [...builtIn, ...provider];
+      // Auto/非锁定选择：首选通道失败后允许逻辑模型 fallback 与健康 Provider 接力。
+      const preferredIds = [
+        explicitLogicalId,
+        ...builtIn.map((ep) => ep.logicalModelId),
+        ...provider.map((ep) => ep.logicalModelId)
+      ].filter((id): id is string => Boolean(id));
+      const expanded = new Set<string>();
+      for (const id of preferredIds) {
+        expanded.add(id);
+        this.logicalModels.get(id)?.fallbackIds.forEach((fallback) => expanded.add(fallback));
+      }
+      const fallbackBuiltIn = this.endpoints.filter((ep) => ep.enabled && ep.circuitOpenUntil <= now
+        && expanded.has(ep.logicalModelId)
+        && !builtIn.some((selected) => selected.endpointId === ep.endpointId))
+        .sort((a, b) => b.weight - a.weight);
+      const orderedBuiltIn = [...builtIn, ...fallbackBuiltIn];
+      if (orderedBuiltIn.length > 0 || provider.length > 0) {
+        return [...orderedBuiltIn, ...providerRoutes.filter((ep) => !provider.some((p) => p.endpointId === ep.endpointId))];
+      }
+      return [];
     }
+    const requestedProviderId = [options.preferredModelId, options.logicalModelId]
+      .find((id): id is string => Boolean(id && isProviderModelId(id)));
+    if (requestedProviderId) {
+      const preferred = providerRoutes.filter((ep) => ep.logicalModelId === requestedProviderId);
+      if (options.strict) return preferred;
+      // 非锁定任务先尝试所选 Provider；失败后继续使用内置模型与 fallback。
+      return [...preferred, ...this.resolveBuiltInCandidates(options, now)];
+    }
+    const builtIn = this.resolveBuiltInCandidates(options, now);
+    if (options.strict && options.preferredModelId) return builtIn;
+    if (options.preferredModelId) {
+      // 已识别的内置首选模型保持原顺序；Provider 只作为其后的独立降级候选。
+      return [...builtIn, ...providerRoutes];
+    }
+    // 未显式选择模型的后台任务维持官方/内置优先，第三方仅补充容量。
+    return [...builtIn, ...providerRoutes];
+  }
+
+  private resolveBuiltInCandidates(options: {
+    tier?: ModelCapability;
+    preferredModelId?: string;
+    strict?: boolean;
+  }, now: number): ProviderEndpoint[] {
     const candidateLogicalIds: string[] = [];
 
     if (options.strict && options.preferredModelId) {
@@ -980,12 +1140,20 @@ export class ModelPoolGateway {
     };
   }
 
-  private markSuccess(ep: ProviderEndpoint) {
+  private markSuccess(ep: CandidateEndpoint) {
+    if (isProviderRoute(ep)) {
+      providerRegistry.recordSuccess(ep.providerModel.providerId);
+      return;
+    }
     ep.consecutiveFailures = 0;
     ep.circuitOpenUntil = 0;
   }
 
-  private markFailure(ep: ProviderEndpoint, error?: unknown) {
+  private markFailure(ep: CandidateEndpoint, error?: unknown) {
+    if (isProviderRoute(ep)) {
+      // ProviderRegistry.generate 已按真实 IPC/上游结果记录失败与熔断；此处不重复计数。
+      return;
+    }
     // 账户余额不足与通道可用性独立，充值后可立即恢复。
     if (error && typeof error === "object" && "statusCode" in error && error.statusCode === 402) return;
     ep.consecutiveFailures += 1;
@@ -993,6 +1161,85 @@ export class ModelPoolGateway {
       ep.circuitOpenUntil = Date.now() + 60_000;
       console.warn(`[ModelPool] 通道 ${ep.endpointId} 连续异常，已触发 60s 熔断`);
     }
+  }
+
+  private recordUsage(ep: CandidateEndpoint, params: {
+    traceId: string;
+    expertId: string;
+    inputTokens: number;
+    outputTokens: number;
+    cachedInputTokens?: number;
+    latencyMs: number;
+    success: boolean;
+  }): void {
+    daemonDb.recordUsage({
+      traceId: params.traceId,
+      expertId: params.expertId,
+      logicalModelId: ep.logicalModelId,
+      endpointId: ep.endpointId,
+      inputTokens: params.inputTokens,
+      outputTokens: params.outputTokens,
+      ...(params.cachedInputTokens !== undefined ? { cachedInputTokens: params.cachedInputTokens } : {}),
+      latencyMs: params.latencyMs,
+      isSuccess: params.success
+    });
+  }
+
+  private async runProviderCandidate(ep: ProviderRouteEndpoint, params: {
+    system: string;
+    prompt?: string;
+    messages?: CoreMessage[];
+    temperature?: number;
+    tools?: Record<string, CoreTool>;
+    maxSteps?: number;
+    abortSignal?: AbortSignal;
+    traceId: string;
+    expertId: string;
+    onText?: (delta: string) => void;
+    onCommit?: () => void;
+    startedAt?: number;
+  }): Promise<{ text: string; usage: { inputTokens: number; outputTokens: number; cachedInputTokens: number }; sawUsage: boolean }> {
+    const providerMessages = params.messages
+      ? params.messages.map((message) => ({
+          role: message.role,
+          content: typeof message.content === "string" ? message.content : JSON.stringify(message.content)
+        })) as Array<{ role: "system" | "user" | "assistant" | "tool"; content: string }>
+      : undefined;
+    const usage = { inputTokens: 0, outputTokens: 0, cachedInputTokens: 0 };
+    let sawUsage = false;
+    const output = await runProviderTask({
+      logicalModelId: ep.logicalModelId,
+      system: params.system,
+      prompt: params.prompt ?? "",
+      ...(providerMessages ? { messages: providerMessages } : {}),
+      tools: params.tools ?? {},
+      temperature: params.temperature,
+      taskId: params.traceId,
+      abortSignal: params.abortSignal,
+      onText: params.onText ?? (() => undefined),
+      onToolCall: params.onCommit,
+      maxSteps: params.maxSteps,
+      recordUsage: false,
+      onUsage: (value) => {
+        usage.inputTokens += value.inputTokens;
+        usage.outputTokens += value.outputTokens;
+        usage.cachedInputTokens += value.cachedInputTokens ?? 0;
+        sawUsage = true;
+      }
+    });
+    this.markSuccess(ep);
+    if (sawUsage) {
+      this.recordUsage(ep, {
+        traceId: params.traceId,
+        expertId: params.expertId,
+        inputTokens: usage.inputTokens,
+        outputTokens: usage.outputTokens,
+        cachedInputTokens: usage.cachedInputTokens || undefined,
+        latencyMs: Date.now() - (params.startedAt ?? Date.now()),
+        success: true
+      });
+    }
+    return { text: output, usage, sawUsage };
   }
 
   public async generateStructuredWithFallback<T>(params: {
@@ -1003,6 +1250,7 @@ export class ModelPoolGateway {
     expertId: string;
     tier?: ModelCapability;
     preferredModelId?: string;
+    logicalModelId?: string;
     strict?: boolean;
     schema: z.ZodType<T>;
     system: string;
@@ -1015,6 +1263,7 @@ export class ModelPoolGateway {
       source: params.source,
       tier: params.tier ?? "reasoning",
       preferredModelId: params.preferredModelId,
+      logicalModelId: params.logicalModelId,
       strict: params.strict
     });
     if (candidates.length === 0) {
@@ -1031,6 +1280,23 @@ export class ModelPoolGateway {
     for (const ep of candidates) {
       const startTime = Date.now();
       try {
+        if (isProviderRoute(ep)) {
+          const { zodToJsonSchema } = await import("zod-to-json-schema");
+          const schemaText = JSON.stringify(zodToJsonSchema(params.schema as any, { target: "openAi" }));
+          const providerResult = await this.runProviderCandidate(ep, {
+            system: params.system,
+            prompt: `${params.prompt}\n\n请只输出一个符合以下 JSON Schema 的 JSON 对象，不要输出解释、Markdown 代码块或任何其他文本：\n${schemaText}`,
+            temperature: 0.1,
+            tools: {},
+            maxSteps: 1,
+            abortSignal: params.abortSignal,
+            traceId: params.traceId,
+            expertId: params.expertId,
+            startedAt: startTime
+          });
+          const object = params.schema.parse(extractJsonFromText(providerResult.text));
+          return { object, usedEndpoint: ep.endpointId };
+        }
         if (ep.providerType === "local-cli") {
           // 本机 CLI 无原生结构化输出：以 JSON Schema 约束提示 + 文本提取 + zod 强校验兜底
           const { zodToJsonSchema } = await import("zod-to-json-schema");
@@ -1093,6 +1359,7 @@ export class ModelPoolGateway {
     expertId: string;
     tier?: ModelCapability;
     preferredModelId?: string;
+    logicalModelId?: string;
     strict?: boolean;
     system: string;
     prompt: string;
@@ -1104,8 +1371,10 @@ export class ModelPoolGateway {
     const candidates = this.resolveCandidateEndpoints({
       tier: params.tier,
       preferredModelId: params.preferredModelId,
-      strict: params.strict
-    }).filter((ep) => !hasTools || ep.providerType !== "local-cli");
+      logicalModelId: params.logicalModelId,
+      strict: params.strict,
+      requiredCapability: hasTools ? "tool_use" : undefined
+    }).filter((ep) => !hasTools || isProviderRoute(ep) || ep.providerType !== "local-cli");
 
     if (candidates.length === 0) {
       throw new Error(
@@ -1119,6 +1388,19 @@ export class ModelPoolGateway {
     for (const ep of candidates) {
       const startTime = Date.now();
       try {
+        if (isProviderRoute(ep)) {
+          const providerResult = await this.runProviderCandidate(ep, {
+            system: params.system,
+            prompt: params.prompt,
+            temperature: params.temperature,
+            tools: params.tools,
+            maxSteps: params.maxSteps,
+            traceId: params.traceId,
+            expertId: params.expertId,
+            startedAt: startTime
+          });
+          return { text: providerResult.text, steps: [], usedEndpoint: ep.endpointId };
+        }
         if (ep.providerType === "local-cli") {
           const res = await collectLocalCliText(this.localCliParams(ep, { system: params.system, prompt: params.prompt }));
           this.markSuccess(ep);
@@ -1164,25 +1446,7 @@ export class ModelPoolGateway {
     throw lastError;
   }
 
-  public streamWithFallback(params: {
-    endpointId?: string;
-    actualModelName?: string;
-    source?: TaskModelOption["source"];
-    traceId: string;
-    expertId: string;
-    tier?: ModelCapability;
-    preferredModelId?: string;
-    strict?: boolean;
-    system: string;
-    prompt?: string;
-    messages?: CoreMessage[];
-    temperature?: number;
-    tools?: Record<string, CoreTool>;
-    maxSteps?: number;
-    abortSignal?: AbortSignal;
-    /** 路由确定后回调实际命中的通道（供上层向用户披露真实使用的模型） */
-    onRoute?: (info: { endpointId: string; logicalModelId: string }) => void;
-  }) {
+  public streamWithFallback(params: StreamWithFallbackParams) {
     const hasTools = Boolean(params.tools && Object.keys(params.tools).length > 0);
     const candidates = this.resolveCandidateEndpoints({
       endpointId: params.endpointId,
@@ -1190,8 +1454,10 @@ export class ModelPoolGateway {
       source: params.source,
       tier: params.tier,
       preferredModelId: params.preferredModelId,
-      strict: params.strict
-    }).filter((ep) => !hasTools || ep.providerType !== "local-cli");
+      logicalModelId: params.logicalModelId,
+      strict: params.strict,
+      requiredCapability: hasTools ? "tool_use" : params.tier
+    }).filter((ep) => !hasTools || isProviderRoute(ep) || ep.providerType !== "local-cli");
 
     if (candidates.length === 0) {
       throw new Error(
@@ -1205,9 +1471,167 @@ export class ModelPoolGateway {
       );
     }
 
+    // 仅在首个模型尚未产生文本或工具调用时允许透明切换，避免重复执行副作用。
+    if (!params.strict && candidates.length > 1) {
+      const first = candidates[0];
+      let committed = false;
+      const firstStream = this.streamWithFallback({
+        ...params,
+        endpointId: first.endpointId,
+        actualModelName: isProviderRoute(first) ? first.providerModel.actualModelName : first.actualModelName,
+        preferredModelId: first.logicalModelId,
+        logicalModelId: first.logicalModelId,
+        strict: true,
+        onCandidateCommit: () => { committed = true; params.onCandidateCommit?.(); }
+      });
+      const fallbackParams = {
+        ...params,
+        endpointId: undefined,
+        actualModelName: undefined,
+        source: undefined,
+        preferredModelId: params.preferredModelId,
+        logicalModelId: params.logicalModelId
+      };
+      const self = this;
+      let resolveUsage!: (usage: ModelUsage) => void;
+      let rejectUsage!: (error: unknown) => void;
+      const usage = new Promise<ModelUsage>((resolve, reject) => {
+        resolveUsage = resolve;
+        rejectUsage = reject;
+      });
+      usage.catch(() => undefined);
+      async function* fullStream(): AsyncIterable<ModelStreamPart> {
+        let failedBeforeCommit: unknown;
+        try {
+          for await (const part of firstStream.fullStream) {
+            if (part.type === "error") throw part.error instanceof Error ? part.error : new Error(String(part.error));
+            const finishUsage = streamFinishUsage(part as ModelStreamPart);
+            if (finishUsage) resolveUsage(finishUsage);
+            if (part.type === "text-delta" || (part.type === "tool-call" && "toolName" in part)) {
+              committed = true;
+              params.onCandidateCommit?.();
+            }
+            yield part as ModelStreamPart;
+          }
+          return;
+        } catch (error) {
+          if (committed || params.abortSignal?.aborted) {
+            rejectUsage(error);
+            throw error;
+          }
+          failedBeforeCommit = error;
+        }
+        for (let index = 1; index < candidates.length; index++) {
+          const ep = candidates[index];
+          params.onRoute?.({ endpointId: ep.endpointId, logicalModelId: ep.logicalModelId });
+          let candidateCommitted = false;
+          try {
+            const remaining = self.streamWithFallback({
+              ...fallbackParams,
+              endpointId: ep.endpointId,
+              actualModelName: isProviderRoute(ep) ? ep.providerModel.actualModelName : ep.actualModelName,
+              preferredModelId: ep.logicalModelId,
+              logicalModelId: ep.logicalModelId,
+              strict: true,
+              onCandidateCommit: () => { candidateCommitted = true; }
+            });
+            for await (const part of remaining.fullStream) {
+              const finishUsage = streamFinishUsage(part as ModelStreamPart);
+              if (finishUsage) resolveUsage(finishUsage);
+              if (part.type === "text-delta" || (part.type === "tool-call" && "toolName" in part)) {
+                candidateCommitted = true;
+              }
+              yield part as ModelStreamPart;
+            }
+            return;
+          } catch (error) {
+            if (candidateCommitted || params.abortSignal?.aborted) {
+              rejectUsage(error);
+              throw error;
+            }
+            failedBeforeCommit = error;
+          }
+        }
+        rejectUsage(failedBeforeCommit);
+        throw failedBeforeCommit;
+      }
+      async function* textStream(): AsyncIterable<string> {
+        for await (const part of fullStream()) {
+          if (part.type === "text-delta") yield String(part.textDelta ?? "");
+          if (part.type === "error") throw part.error instanceof Error ? part.error : new Error(String(part.error));
+        }
+      }
+      return { textStream: textStream(), fullStream: fullStream(), usage: usage as Promise<ModelUsage | undefined> };
+    }
+
     const ep = candidates[0];
     params.onRoute?.({ endpointId: ep.endpointId, logicalModelId: ep.logicalModelId });
     const startTime = Date.now();
+
+    if (isProviderRoute(ep)) {
+      const queue: ModelStreamPart[] = [];
+      let wake: (() => void) | undefined;
+      let done = false;
+      const notify = () => { const resolve = wake; wake = undefined; resolve?.(); };
+      const resultPromise = this.runProviderCandidate(ep, {
+        system: params.system,
+        prompt: params.prompt,
+        messages: params.messages,
+        temperature: params.temperature,
+        tools: params.tools,
+        maxSteps: params.maxSteps,
+        abortSignal: params.abortSignal,
+        traceId: params.traceId,
+        expertId: params.expertId,
+        startedAt: startTime,
+        onText: (delta) => {
+          params.onCandidateCommit?.();
+          queue.push({ type: "text-delta", textDelta: delta });
+          notify();
+        },
+        onCommit: () => params.onCandidateCommit?.()
+      }).then((result) => {
+        queue.push({
+          type: "finish",
+          usage: {
+            promptTokens: result.usage.inputTokens,
+            completionTokens: result.usage.outputTokens,
+            totalTokens: result.usage.inputTokens + result.usage.outputTokens
+          }
+        });
+        return result;
+      }).catch((error) => {
+        if (!params.abortSignal?.aborted) this.markFailure(ep, error);
+        queue.push({ type: "error", error });
+        throw error;
+      }).finally(() => {
+        done = true;
+        notify();
+      });
+      // 与 AI SDK 不同，调用方通常只消费 fullStream；避免 rejection 成为未处理 Promise。
+      resultPromise.catch(() => undefined);
+      const usage: Promise<ModelUsage> = resultPromise.then((result): ModelUsage => ({
+        promptTokens: result.usage.inputTokens,
+        completionTokens: result.usage.outputTokens,
+        totalTokens: result.usage.inputTokens + result.usage.outputTokens
+      }));
+      // 即使调用方不读取 usage，也不能让单次模型故障变成 unhandled rejection。
+      usage.catch(() => undefined);
+      async function* fullStream(): AsyncIterable<ModelStreamPart> {
+        while (true) {
+          while (queue.length > 0) yield queue.shift()!;
+          if (done) return;
+          await new Promise<void>((resolve) => { wake = resolve; });
+        }
+      }
+      async function* textStream(): AsyncIterable<string> {
+        for await (const part of fullStream()) {
+          if (part.type === "text-delta") yield String(part.textDelta ?? "");
+          else if (part.type === "error") throw part.error instanceof Error ? part.error : new Error(String(part.error));
+        }
+      }
+      return { textStream: textStream(), fullStream: fullStream(), usage: usage as Promise<ModelUsage | undefined> };
+    }
 
     if (ep.providerType === "local-cli") {
       const local = runLocalCliStream(this.localCliParams(ep, params));

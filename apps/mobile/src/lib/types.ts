@@ -51,6 +51,40 @@ export interface ChatWireMessage {
   content: string;
 }
 
+// ---------- 手机端云端对话（/v1/chat/*） ----------
+
+/** 会话列表项：标题取首条用户消息前 20 字，preview 为末条消息摘要 */
+export interface ChatConversationSummary {
+  id: string;
+  title: string;
+  preview: string;
+  messageCount: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+/** 云端历史消息：modelId 仅用于展示「由 xx 生成」 */
+export interface ChatHistoryMessage {
+  id: string;
+  role: "user" | "assistant" | "system";
+  content: string;
+  modelId: string | null;
+  createdAt: number;
+}
+
+export interface ChatMemoryItem {
+  id: string;
+  content: string;
+  createdAt: number;
+}
+
+export interface ChatBillingOverview {
+  plan: { id: string; name: string };
+  balance: number;
+  planExpiresAt: number | null;
+  usage30d: { requests: number; credits: number };
+}
+
 // ---------- 远程操作（remote.ts） ----------
 
 export interface RemotePairingRecord {
@@ -92,6 +126,8 @@ export type TaskStatus = "queued" | "running" | "completed" | "failed" | "cancel
 export interface TaskSummary {
   id: string;
   prompt: string;
+  title?: string | null;
+  requirePlanApproval?: boolean;
   workspacePath: string;
   /** 附加根：各自独立 Git 仓库，直接访问原目录、无工作树隔离；缺省 = 单根 */
   extraRoots?: string[];
@@ -113,12 +149,44 @@ export interface TaskSummary {
   updatedAt: number;
 }
 
+export interface DagPlanNode {
+  id: string;
+  title: string;
+  expertId: string;
+  instruction: string;
+  dependsOn: string[];
+  isVerificationStep: boolean;
+}
+
+export interface DagPlan {
+  goalSummary: string;
+  nodes: DagPlanNode[];
+}
+
 export interface PendingApproval {
   approvalId: string;
   taskId: string;
   actionType: string;
   summary: string;
-  payload: { command?: string; filePath?: string; unifiedDiff?: string; rootPath?: string; rootName?: string };
+  payload: {
+    command?: string;
+    filePath?: string;
+    unifiedDiff?: string;
+    rootPath?: string;
+    rootName?: string;
+    plan?: DagPlan;
+    round?: number;
+    frontApp?: string;
+    x?: number;
+    y?: number;
+    text?: string;
+    keys?: string;
+    direction?: "up" | "down";
+    amount?: number;
+    reason?: string;
+    source?: "agent" | "remote";
+  };
+  status?: "pending" | "approved" | "rejected" | "expired";
   createdAt: number;
 }
 
@@ -191,6 +259,51 @@ export interface TaskEventRecord {
 
 export interface TaskEventsResult {
   events: TaskEventRecord[];
+  hasMore?: boolean;
+  nextBeforeSeq?: number | null;
+  firstSeq?: number | null;
+  lastSeq?: number | null;
+}
+
+export interface QueuedFollowUp {
+  id: number;
+  taskId: string;
+  prompt: string;
+  expertId?: string;
+  attachmentIds: string[];
+  modelChoice?: TaskModelChoice;
+  createdAt: number;
+}
+
+export interface RemoteScreenshotResult {
+  dataUrl: string;
+  width: number;
+  height: number;
+  logicalWidth: number;
+  logicalHeight: number;
+  frontApp: string;
+  capturedAt: number;
+}
+
+export type RemoteComputerSessionMode = "view" | "control";
+
+export interface RemoteComputerSessionInfo {
+  active: boolean;
+  sessionId?: string;
+  mode?: RemoteComputerSessionMode;
+  createdAt?: number;
+  expiresAt?: number;
+  streaming?: boolean;
+  fps?: number;
+  frontApp?: string;
+}
+
+export interface AttachmentInfo {
+  id: string;
+  name: string;
+  mimeType: string;
+  size: number;
+  createdAt: number;
 }
 
 /** task.list 的「快照 + 行增量」同步结果（仅在带 acceptRowDelta 时返回） */
@@ -233,4 +346,25 @@ export interface TerminalInputLease {
   granted: boolean;
   holder: string | null;
   expiresAt: number | null;
+}
+
+/** 桌面端任务可选模型（models.snapshot.taskModels）：id = 通道/待激活条目 id，直接作为 modelChoice.modelId */
+export interface TaskModelOption {
+  id: string;
+  displayName: string;
+  source: "official" | "byok";
+  actualModelName: string;
+  logicalModelId?: string;
+  /** 第三方进程 Provider 的来源限定插件 ID；旧 Daemon 不返回此字段。 */
+  providerId?: string;
+  capabilities: string[];
+  pricing?: { inputPer1k: number; outputPer1k: number };
+  enabled: boolean;
+  available: boolean;
+  unavailableReason?: string;
+}
+
+export interface TaskModelChoice {
+  mode: "auto" | "manual";
+  modelId?: string;
 }

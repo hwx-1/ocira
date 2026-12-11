@@ -6,6 +6,7 @@ import { AccountService, CloudApiError } from "../auth/service.js";
 import { verifyAccessToken } from "../auth/tokens.js";
 import { BillingService } from "../billing/service.js";
 import { BILLING_PLANS } from "../billing/plans.js";
+import { ChatService } from "../chat/service.js";
 import { relayConfig } from "../config.js";
 import { RemoteHub } from "../remote/hub.js";
 import { RemoteService } from "../remote/service.js";
@@ -125,7 +126,8 @@ export function createHttpServer(
   accounts: AccountService,
   billing: BillingService,
   gateway: AiGateway,
-  remote: RemoteService
+  remote: RemoteService,
+  chat: ChatService
 ): { server: Server; remoteHub: RemoteHub } {
   const routes: Route[] = [
     route("GET", "/healthz", async (ctx) => sendJson(ctx.res, 200, { status: "alive", ts: Date.now() })),
@@ -296,6 +298,68 @@ export function createHttpServer(
       },
       { rawBody: true }
     ),
+    route(
+      "POST",
+      "/v1/ai/audio/transcriptions",
+      async (ctx) => {
+        await gateway.handleAudioTranscription(ctx.req, ctx.res);
+      },
+      { rawBody: true }
+    ),
+
+    // ---------- 手机端对话与记忆（云端落库） ----------
+    route("GET", "/v1/chat/conversations", async (ctx) => {
+      const userId = await requireUser(ctx);
+      sendJson(ctx.res, 200, { conversations: await chat.listConversations(userId, queryLimit(ctx.req, 50)) });
+    }),
+    route("GET", "/v1/chat/conversations/:id", async (ctx) => {
+      const userId = await requireUser(ctx);
+      if (!(await chat.ownsConversation(userId, ctx.params.id))) {
+        throw new CloudApiError(-32602, 404, "会话不存在或已删除");
+      }
+      const messages = await chat.listMessages(userId, ctx.params.id);
+      sendJson(ctx.res, 200, { conversationId: ctx.params.id, messages });
+    }),
+    route("DELETE", "/v1/chat/conversations/:id", async (ctx) => {
+      const userId = await requireUser(ctx);
+      const deleted = await chat.deleteConversation(userId, ctx.params.id);
+      if (!deleted) throw new CloudApiError(-32602, 404, "会话不存在或已删除");
+      sendJson(ctx.res, 200, { deleted: true });
+    }),
+    route("GET", "/v1/chat/memories", async (ctx) => {
+      const userId = await requireUser(ctx);
+      sendJson(ctx.res, 200, {
+        memories: await chat.listMemories(userId),
+        memoryEnabled: await chat.isMemoryEnabled(userId)
+      });
+    }),
+    route("DELETE", "/v1/chat/memories/:id", async (ctx) => {
+      const userId = await requireUser(ctx);
+      const deleted = await chat.deleteMemory(userId, ctx.params.id);
+      if (!deleted) throw new CloudApiError(-32602, 404, "记忆不存在或已删除");
+      sendJson(ctx.res, 200, { deleted: true });
+    }),
+    route("DELETE", "/v1/chat/memories", async (ctx) => {
+      const userId = await requireUser(ctx);
+      await chat.clearMemories(userId);
+      sendJson(ctx.res, 200, { cleared: true });
+    }),
+    route("GET", "/v1/chat/prefs", async (ctx) => {
+      const userId = await requireUser(ctx);
+      sendJson(ctx.res, 200, { memoryEnabled: await chat.isMemoryEnabled(userId) });
+    }),
+    route("PUT", "/v1/chat/prefs", async (ctx) => {
+      const userId = await requireUser(ctx);
+      const enabled = ctx.body.memoryEnabled;
+      if (typeof enabled !== "boolean") throw new CloudApiError(-32602, 400, "memoryEnabled 必须是布尔值");
+      await chat.setMemoryEnabled(userId, enabled);
+      sendJson(ctx.res, 200, { memoryEnabled: enabled });
+    }),
+    route("DELETE", "/v1/chat/data", async (ctx) => {
+      const userId = await requireUser(ctx);
+      await chat.clearAll(userId);
+      sendJson(ctx.res, 200, { cleared: true });
+    }),
 
     // ---------- 远程操作（设备中继） ----------
     route("POST", "/v1/remote/hosts", async (ctx) => {

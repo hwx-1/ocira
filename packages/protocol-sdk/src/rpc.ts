@@ -17,7 +17,14 @@ export const RpcRequestSchema = z.object({
     "task.release",
     "task.archive",
     "task.unarchive",
+    "task.rename",
+    "task.setPlanApproval",
+    "task.followUp.list",
+    "task.followUp.update",
+    "task.followUp.delete",
+    "task.followUp.prioritize",
     "worktree.diff",
+    "worktree.fileDiff",
     "worktree.apply",
     "worktree.discard",
     "worktree.list",
@@ -35,7 +42,12 @@ export const RpcRequestSchema = z.object({
     "terminal.claimInput",
     "terminal.releaseInput",
     "git.status",
+    "git.changes",
+    "git.fileDiff",
     "git.diff",
+    "git.stage",
+    "git.unstage",
+    "git.discard",
     "git.commitMessage",
     "git.commit",
     "git.push",
@@ -45,7 +57,15 @@ export const RpcRequestSchema = z.object({
     "approval.resolve",
     "approval.list",
     "experts.list",
+    "experts.get",
     "experts.save",
+    "experts.delete",
+    "experts.setEnabled",
+    "experts.duplicate",
+    "experts.resetBuiltin",
+    "experts.export",
+    "experts.import",
+    "experts.route",
     "models.snapshot",
     "models.addPersonal",
     "models.addEndpoint",
@@ -73,6 +93,28 @@ export const RpcRequestSchema = z.object({
     "plugin.install",
     "plugin.uninstall",
     "plugin.toggle",
+    "pluginV2.scan",
+    "pluginV2.cancelScan",
+    "pluginV2.list",
+    "pluginV2.get",
+    "pluginV2.install",
+    "pluginV2.uninstall",
+    "pluginV2.setEnabled",
+    "pluginV2.trustProject",
+    "pluginV2.setPriority",
+    "pluginV2.setSkillPinned",
+    "pluginV2.setPermissions",
+    "pluginV2.approvePermissions",
+    "pluginV2.restart",
+    "pluginV2.diagnostics",
+    "pluginV2.diagnostics.export",
+    "pluginV2.audit.list",
+    "pluginV2.registry.search",
+    "pluginV2.panel.open",
+    "pluginV2.panel.message",
+    "pluginV2.panel.close",
+    "pluginV2.provider.register",
+    "pluginV2.provider.setEnabled",
     "memory.list",
     "memory.add",
     "memory.update",
@@ -81,6 +123,20 @@ export const RpcRequestSchema = z.object({
     "bot.update",
     "bot.delete",
     "bot.list",
+    "bot.get",
+    "bot.files.get",
+    "bot.files.save",
+    "bot.automation.list",
+    "bot.automation.create",
+    "bot.automation.update",
+    "bot.automation.delete",
+    "bot.automation.runNow",
+    "bot.webhook.rotate",
+    "bot.webhook.secret",
+    "bot.run.list",
+    "bot.run.get",
+    "bot.run.cancel",
+    "bot.run.retry",
     "group.create",
     "group.rename",
     "group.delete",
@@ -127,6 +183,16 @@ export const RpcRequestSchema = z.object({
     "voice.transcribe",
     "computer.frontApp",
     "computer.permissions",
+    "computer.remoteScreenshot",
+    "computer.remoteClick",
+    "computer.remoteType",
+    "computer.remoteKeys",
+    "computer.remoteScroll",
+    "computer.sessionStart",
+    "computer.sessionStatus",
+    "computer.sessionStop",
+    "computer.streamStart",
+    "computer.streamStop",
     "system.selfcheck",
     "history.scan",
     "history.import",
@@ -171,7 +237,9 @@ export const TaskStartParamsSchema = z
     strict: z.boolean().optional(),
     modelChoice: TaskModelChoiceSchema.optional(),
     isolation: z.enum(["local", "worktree"]).optional(),
-    attachmentIds: z.array(z.string()).optional()
+    attachmentIds: z.array(z.string()).optional(),
+    /** 仅对显式开启的任务生效：DAG 生成后等待人工批准计划再执行 */
+    requirePlanApproval: z.boolean().optional()
   })
   .passthrough();
 
@@ -190,7 +258,11 @@ export interface WorktreeDiffResult {
   state: WorktreeState;
   changedFiles: number;
   diffStat: string;
+  /** 旧客户端使用的整段 patch；新 UI 优先使用 files + worktree.fileDiff */
   diff: string;
+  files?: import("./git.js").GitFileChange[];
+  totalAdditions?: number;
+  totalDeletions?: number;
 }
 
 export type DaemonEvent = (
@@ -207,6 +279,20 @@ export type DaemonEvent = (
       title?: string;
       status: DagNodeStatus;
       outputChunk?: string;
+    }
+  | {
+      /** 插件/MCP 动态工具的受控调用轨迹；参数与结果已脱敏、截断并进入任务回放。 */
+      type: "plugin.tool";
+      taskId: string;
+      pluginId: string;
+      serverName?: string;
+      toolName: string;
+      phase: "started" | "completed" | "failed" | "denied";
+      args?: unknown;
+      result?: unknown;
+      error?: string;
+      durationMs?: number;
+      seq?: number;
     }
   | {
       type: "task.enqueued";
@@ -262,6 +348,30 @@ export type DaemonEvent = (
       taskId: string;
       prompt: string;
       position: number;
+      followUpId?: number;
+    }
+  | {
+      /** 持久化追问队列发生编辑 / 删除 / 置顶（列表以 RPC 重新读取为准） */
+      type: "task.follow_ups_changed";
+      taskId: string;
+      reason: "created" | "updated" | "deleted" | "prioritized" | "shifted" | "cleared";
+      followUpId?: number;
+    }
+  | {
+      /** 计划已生成并等待人工决定；plan 与 dag.plan_created 一致 */
+      type: "plan.review_required";
+      taskId: string;
+      approvalId: string;
+      round: number;
+      plan: import("./dag.js").DagExecutionPlan;
+    }
+  | {
+      type: "plan.review_resolved";
+      taskId: string;
+      approvalId: string;
+      approved: boolean;
+      feedback?: string;
+      round: number;
     }
   | {
       type: "worktree.created";
@@ -315,8 +425,11 @@ export type DaemonEvent = (
         | "computer.type"
         | "computer.keys"
         | "computer.scroll"
+        | "computer.session"
         /** 向 worker 的 PTY 注入按键 / bracketed paste（cli 运行时的改写路径） */
-        | "terminal.input";
+        | "terminal.input"
+        /** MCP/插件工具调用：payload.pluginId/toolName/args 提供摘要，不伪装成 shell 或文件写入。 */
+        | "mcp.tool";
       summary: string;
       payload: { command?: string; filePath?: string; unifiedDiff?: string };
     }
@@ -328,6 +441,9 @@ export type DaemonEvent = (
       approved: boolean;
       auto?: boolean;
       reason?: string;
+      /** 人工拒绝时填写的审阅意见（随事件持久化，供下一轮续跑上下文使用） */
+      feedback?: string;
+      resolvedBy?: string;
     }
   | {
       type: "pty.stdout";
@@ -360,6 +476,10 @@ export type DaemonEvent = (
       type: "models.updated";
     }
   | {
+      type: "experts.updated";
+      expertId?: string;
+    }
+  | {
       type: "project.added";
       path: string;
       name: string;
@@ -386,6 +506,15 @@ export type DaemonEvent = (
       enabled: boolean;
     }
   | {
+      /** 统一插件中心：扫描进度/结果或单个插件状态变化；详情通过 pluginV2.list/get 读取。 */
+      type: "pluginV2.changed";
+      pluginId?: string;
+      scanId?: string;
+      phase: "scan-started" | "scan-progress" | "scan-finished" | "runtime" | "registry";
+      status?: "running" | "completed" | "canceled" | "error";
+      message?: string;
+    }
+  | {
       type: "memory.updated";
     }
   | {
@@ -398,6 +527,18 @@ export type DaemonEvent = (
   | {
       type: "bot.updated";
       botId: string;
+    }
+  | {
+      type: "bot.automation.updated";
+      botId: string;
+      automationId?: string;
+    }
+  | {
+      type: "bot.run.updated";
+      botId: string;
+      runId: string;
+      status: string;
+      taskId?: string | null;
     }
   | {
       type: "group.updated";
@@ -528,6 +669,10 @@ export type DaemonEvent = (
 export interface TaskSummary {
   id: string;
   prompt: string;
+  /** 用户可改的展示标题；缺省/null 时使用 prompt */
+  title?: string | null;
+  /** 本任务是否在 DAG 计划生成后等待人工批准 */
+  requirePlanApproval?: boolean;
   /** 主根（任务工作目录 / 终端 cwd / 工作树基准） */
   workspacePath: string;
   /** 附加根：各自独立 Git 仓库，直接访问原目录、无工作树隔离；缺省 = 单根 */
@@ -545,6 +690,71 @@ export interface TaskSummary {
   archivedAt?: number | null;
   createdAt: number;
   updatedAt: number;
+}
+
+/** task.events 单条持久化记录 */
+export interface TaskEventRecord {
+  seq: number;
+  taskId: string;
+  event: DaemonEvent & { seq?: number };
+  createdAt?: number;
+}
+
+/** task.events 分页结果；不带 tail/beforeSeq 时保留旧的 { events } 形态 */
+export interface TaskEventsResult {
+  events: TaskEventRecord[];
+  hasMore?: boolean;
+  nextBeforeSeq?: number | null;
+  firstSeq?: number | null;
+  lastSeq?: number | null;
+}
+
+/** 运行中任务的持久化追问 */
+export interface QueuedFollowUp {
+  id: number;
+  taskId: string;
+  prompt: string;
+  expertId?: string;
+  attachmentIds: string[];
+  modelChoice?: TaskModelChoice;
+  createdAt: number;
+}
+
+export interface QueuedFollowUpListResult {
+  items: QueuedFollowUp[];
+}
+
+/** 手机请求一张当前屏幕快照；必须先通过 computer.screenshot 人工审批 */
+export interface RemoteScreenshotResult {
+  /** data:image/jpeg;base64,...；只存在于密文 RPC 响应中 */
+  dataUrl: string;
+  width: number;
+  height: number;
+  /** 桌面逻辑坐标尺寸（点击映射基准） */
+  logicalWidth: number;
+  logicalHeight: number;
+  frontApp: string;
+  capturedAt: number;
+}
+
+export interface RemoteComputerActionResult {
+  executed: true;
+  frontApp: string;
+  [key: string]: unknown;
+}
+
+export type RemoteComputerSessionMode = "view" | "control";
+
+/** 会话级桌面授权状态（单次人工审批后在有效期内免逐次确认，可随时一键切断） */
+export interface RemoteComputerSessionInfo {
+  active: boolean;
+  sessionId?: string;
+  mode?: RemoteComputerSessionMode;
+  createdAt?: number;
+  expiresAt?: number;
+  streaming?: boolean;
+  fps?: number;
+  frontApp?: string;
 }
 
 /** 后台长命令 job 的对外视图（job.list / job.output RPC 与 job.* 事件共用） */
@@ -627,19 +837,6 @@ export interface MemoryEntry {
   projectPath: string | null;
   botId: string | null;
   content: string;
-  createdAt: number;
-  updatedAt: number;
-}
-
-/** 自定义机器人（持久身份）：expert 提供 Soul 基座，persona 为岗位补充设定 */
-export interface BotInfo {
-  id: string;
-  name: string;
-  /** 吉祥物头像（emoji 或短字符） */
-  avatar: string;
-  expertId: string;
-  persona: string;
-  preferredModelId: string | null;
   createdAt: number;
   updatedAt: number;
 }

@@ -73,6 +73,7 @@ export function useDaemonSettings(connected: boolean): DaemonSettingsState {
         { patch }
       );
       setState((prev) => ({ ...prev, settings: res.settings, overrides: res.overrides, error: null }));
+      window.dispatchEvent(new CustomEvent("myagent:settings-changed", { detail: res.settings }));
     },
     []
   );
@@ -83,6 +84,7 @@ export function useDaemonSettings(connected: boolean): DaemonSettingsState {
       scope ? { scope } : {}
     );
     setState((prev) => ({ ...prev, settings: res.settings, overrides: res.overrides, error: null }));
+    window.dispatchEvent(new CustomEvent("myagent:settings-changed", { detail: res.settings }));
   }, []);
 
   return { ...state, update, reset, refresh };

@@ -17,6 +17,7 @@ import {
   type RemoteE2eeRejectReason
 } from "@myagent/protocol-sdk";
 import { daemonConfig } from "../config.js";
+import { daemonDb } from "../db/sqlite.js";
 import { cloudSession } from "./cloud-session.js";
 import { engineSettings } from "./settings.js";
 import {
@@ -48,6 +49,7 @@ const READ_ONLY_METHODS = new Set([
   "system.diagnostics",
   "task.list",
   "task.events",
+  "task.followUp.list",
   "approval.list",
   "job.list",
   "job.output",
@@ -59,23 +61,53 @@ const READ_ONLY_METHODS = new Set([
   "usage.stats",
   "account.overview",
   "worktree.diff",
+  "worktree.fileDiff",
   "worktree.list",
   "git.status",
+  "git.changes",
+  "git.fileDiff",
   "git.diff",
   "remote.status",
   "remote.subscribe",
   "remote.ack",
-  "remote.unsubscribe"
+  "remote.unsubscribe",
+  "computer.sessionStatus"
 ]);
 
-/** 需要「允许下发任务」开关放行的方法 */
-const DISPATCH_METHODS = new Set(["task.start", "task.followUp", "task.enqueue", "chat.send"]);
+/** 需要「允许下发任务」开关放行的方法（会改变任务、工作树或上传附件） */
+const DISPATCH_METHODS = new Set([
+  "task.start",
+  "task.followUp",
+  "task.enqueue",
+  "chat.send",
+  "attachment.upload",
+  "task.rename",
+  "task.setPlanApproval",
+  "task.archive",
+  "task.unarchive",
+  "task.followUp.update",
+  "task.followUp.delete",
+  "task.followUp.prioritize",
+  "worktree.apply",
+  "worktree.discard",
+  "voice.transcribe"
+]);
 
-/** 需要「允许处理审批」开关放行的方法 */
-const APPROVAL_METHODS = new Set(["approval.resolve"]);
+/** 需要「允许处理审批」开关放行的方法（电脑动作本身还会逐次强制人工确认） */
+const APPROVAL_METHODS = new Set([
+  "approval.resolve",
+  "computer.remoteScreenshot",
+  "computer.remoteClick",
+  "computer.remoteType",
+  "computer.remoteKeys",
+  "computer.remoteScroll",
+  "computer.sessionStart",
+  "computer.streamStart",
+  "computer.streamStop"
+]);
 
-/** 停止类操作始终放行（让远端能把跑偏的任务停下来） */
-const ALWAYS_ALLOWED_METHODS = new Set(["task.cancel", "chat.cancel"]);
+/** 停止类操作始终放行（让远端能把跑偏的任务或实时桌面会话立刻停下来） */
+const ALWAYS_ALLOWED_METHODS = new Set(["task.cancel", "chat.cancel", "computer.sessionStop"]);
 
 /** 终端镜像：受「允许远程终端」开关约束（输入还需持有租约） */
 const TERMINAL_METHODS = new Set([
@@ -89,6 +121,9 @@ const TERMINAL_METHODS = new Set([
 
 /** 只影响该配对自身状态的方法（推送凭证注册），不涉及本机业务数据 */
 const CLIENT_STATE_METHODS = new Set(["notifications.registerPush", "notifications.unregisterPush"]);
+
+/** 插件安装/授权/信任/重启只允许本机或已验证桌面连接；远端仅可读取脱敏状态。 */
+const PLUGIN_READ_METHODS = new Set(["pluginV2.list", "pluginV2.get", "pluginV2.diagnostics"]);
 
 interface StoredPairing {
   /** 1 = 静态对称密钥（#k=）；2 = 握手式端到端加密（#pk= 宿主长期公钥）。缺省按 1 处理 */
@@ -691,27 +726,81 @@ class RemoteManager {
   /** 同步范围校验：返回拒绝原因，放行则返回 null */
   private checkScope(method: string, params: Record<string, unknown>): string | null {
     const scope = engineSettings.get().remote;
-    if (ALWAYS_ALLOWED_METHODS.has(method) || READ_ONLY_METHODS.has(method)) return null;
+    if (ALWAYS_ALLOWED_METHODS.has(method) || READ_ONLY_METHODS.has(method) || PLUGIN_READ_METHODS.has(method)) return null;
     if (CLIENT_STATE_METHODS.has(method)) return null;
+    if (method.startsWith("pluginV2.")) return "插件安装、信任、授权和运行控制仅允许在本机桌面端操作";
     if (TERMINAL_METHODS.has(method)) {
       return scope.allowTerminal ? null : "桌面端未开放远程终端镜像";
     }
     if (APPROVAL_METHODS.has(method)) {
-      return scope.allowApprovals ? null : "桌面端未开放远程审批：审批只能在桌面端处理";
+      if (!scope.allowApprovals) return "桌面端未开放远程审批：审批只能在桌面端处理";
+      if (scope.allowedProjects.length > 0 && method === "approval.resolve") {
+        const approvalId = String(params.approvalId ?? "");
+        const approval = approvalId ? daemonDb.getApproval(approvalId) : undefined;
+        if (!approval) return "审批不存在或已失效";
+        // remote_xxx 是无工作区归属的远程电脑动作；配置项目白名单后默认不开放，避免无法判定归属。
+        if (approval.taskId.startsWith("remote_")) return "已配置项目范围时，远程电脑操控仅允许在本机桌面端审批";
+        const denial = this.checkWorkspaceAllowed(daemonDb.getTask(approval.taskId)?.workspacePath, scope.allowedProjects);
+        if (denial) return denial;
+      }
+      return null;
     }
     if (DISPATCH_METHODS.has(method)) {
       if (!scope.allowDispatch) return "桌面端未开放远程下发任务";
-      if (scope.allowedProjects.length > 0 && method === "task.start") {
-        const workspace = path.resolve(String(params.workspace ?? "").trim() || os.homedir());
-        const allowed = scope.allowedProjects.some((p) => {
-          const root = path.resolve(p);
-          return workspace === root || workspace.startsWith(root + path.sep);
-        });
-        if (!allowed) return `工作区不在远程开放范围内: ${workspace}`;
+      if (scope.allowedProjects.length > 0) {
+        if (method === "task.start" || method === "task.enqueue") {
+          // 与 RPC 默认值保持一致：task.start 落 homedir，task.enqueue 落进程 cwd；缺省时不能按另一个目录放行。
+          const defaultWorkspace = method === "task.enqueue" ? process.cwd() : os.homedir();
+          const denial = this.checkWorkspaceAllowed(String(params.workspace ?? "").trim() || defaultWorkspace, scope.allowedProjects);
+          if (denial) return denial;
+          const extraRoots = Array.isArray(params.extraRoots) ? params.extraRoots : [];
+          for (const root of extraRoots) {
+            const extraDenial = this.checkWorkspaceAllowed(String(root ?? ""), scope.allowedProjects);
+            if (extraDenial) return extraDenial;
+          }
+          return null;
+        }
+        if (params.taskId) {
+          const task = daemonDb.getTask(String(params.taskId));
+          // 任务已删除 / ID 错误时不放宽范围；具体存在性由 RPC 统一报错。
+          if (!task) return "任务不存在、已失效或不在远程开放范围";
+          const denial = this.checkWorkspaceAllowed(task.workspacePath, scope.allowedProjects);
+          if (denial) return denial;
+          const extraRoots = task.extraRootsJson ? JSON.parse(task.extraRootsJson) as string[] : [];
+          for (const root of extraRoots) {
+            const extraDenial = this.checkWorkspaceAllowed(root, scope.allowedProjects);
+            if (extraDenial) return extraDenial;
+          }
+          return null;
+        }
+        // 附件尚未归属具体任务；其余无法确定项目的任务写方法默认拒绝。
+        if (method === "attachment.upload") return null;
+        return "无法确定任务所属工作区，已按远程项目范围拒绝";
       }
       return null;
     }
     return `远程操作未开放该能力: ${method}`;
+  }
+
+  private checkWorkspaceAllowed(workspace: string | undefined, allowedProjects: string[]): string | null {
+    if (!workspace) return "无法确定任务所属工作区，已按远程项目范围拒绝";
+    let resolved: string;
+    try {
+      // 必须解析真实路径：白名单目录中的 symlink 可以指向范围外，纯 path.resolve 无法识别。
+      resolved = fs.realpathSync.native(path.resolve(workspace));
+    } catch {
+      return "工作区不存在或无法解析真实路径，已按远程项目范围拒绝";
+    }
+    const allowed = allowedProjects.some((project) => {
+      let root: string;
+      try {
+        root = fs.realpathSync.native(path.resolve(project));
+      } catch {
+        return false;
+      }
+      return resolved === root || resolved.startsWith(root + path.sep);
+    });
+    return allowed ? null : `工作区不在远程开放范围内: ${resolved}`;
   }
 
   // ---------- 对外 RPC ----------
@@ -806,10 +895,10 @@ class RemoteManager {
   public async notifyEvent(event: Record<string, unknown>): Promise<void> {
     const type = String(event.type ?? "");
     const message =
-      type === "approval.required"
+      type === "approval.required" || type === "plan.review_required"
         ? {
-            title: "需要审批",
-            body: String(event.summary ?? "桌面端等待你的确认"),
+            title: type === "plan.review_required" ? "等待批准执行计划" : "需要审批",
+            body: String(event.summary ?? (type === "plan.review_required" ? "请查看计划并决定是否执行" : "桌面端等待你的确认")),
             data: { type, taskId: String(event.taskId ?? ""), approvalId: String(event.approvalId ?? "") }
           }
         : type === "task.finished"

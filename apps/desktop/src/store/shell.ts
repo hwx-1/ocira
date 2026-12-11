@@ -6,6 +6,7 @@ import { create } from "zustand";
  */
 
 export type PaneKind = "terminal" | "editor" | "diff" | "browser";
+export type DockTab = "files" | "changes" | "terminal" | "browser";
 
 export interface PaneInit {
   kind?: PaneKind;
@@ -36,12 +37,66 @@ export interface Tab {
   root: SplitNode;
 }
 
+const DOCK_PREFS_KEY = "myagent.desktop.rightDock";
+
+interface DockPrefs {
+  open: boolean;
+  tab: DockTab;
+  width: number;
+  maximized: boolean;
+}
+
+function loadDockPrefs(): DockPrefs {
+  const fallback: DockPrefs = { open: false, tab: "files", width: 620, maximized: false };
+  try {
+    const raw = localStorage.getItem(DOCK_PREFS_KEY);
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw) as Partial<DockPrefs>;
+    const tab = ["files", "changes", "terminal", "browser"].includes(String(parsed.tab))
+      ? (parsed.tab as DockTab)
+      : fallback.tab;
+    const width = Number(parsed.width);
+    return {
+      open: typeof parsed.open === "boolean" ? parsed.open : fallback.open,
+      tab,
+      width: Number.isFinite(width) ? Math.min(Math.max(width, 320), 960) : fallback.width,
+      maximized: Boolean(parsed.maximized)
+    };
+  } catch {
+    return fallback;
+  }
+}
+
+function persistDockPrefs(state: Pick<ShellState, "dockOpen" | "dockTab" | "dockWidth" | "dockMaximized">) {
+  try {
+    localStorage.setItem(
+      DOCK_PREFS_KEY,
+      JSON.stringify({ open: state.dockOpen, tab: state.dockTab, width: state.dockWidth, maximized: state.dockMaximized })
+    );
+  } catch {
+    /* 隐私模式下偏好无法持久化：仅影响下次启动的布局 */
+  }
+}
+
 interface ShellState {
   tabs: Tab[];
   activeTabId: string | null;
   panes: Record<string, Pane>;
   /** 当前聚焦的 pane：分屏与「在分屏中打开」以它为基准 */
   focusedPaneId: string | null;
+  /** 右侧工作面板：与中央对话并排，不在对话 / 编辑器页面之间来回替换 */
+  dockOpen: boolean;
+  dockTab: DockTab;
+  dockWidth: number;
+  dockMaximized: boolean;
+  setDockOpen: (open: boolean) => void;
+  setDockTab: (tab: DockTab) => void;
+  toggleDock: (tab?: DockTab) => void;
+  setDockWidth: (width: number, persist?: boolean) => void;
+  setDockMaximized: (maximized: boolean) => void;
+  toggleDockMaximized: () => void;
+  /** 右侧终端 / 浏览器标签：复用已有会话，没有时再创建 */
+  activateKind: (kind: "terminal" | "browser", cwd?: string) => void;
   openTab: (init?: PaneInit) => string;
   /** 在当前标签的聚焦 pane 旁开一个新 pane；没有可用标签时退化为新建标签 */
   openInSplit: (init: PaneInit, direction?: "row" | "column") => string;
@@ -133,11 +188,70 @@ function paneIds(node: SplitNode): string[] {
   return node.type === "pane" ? [node.paneId] : node.children.flatMap(paneIds);
 }
 
+const initialDockPrefs = loadDockPrefs();
+
 export const useShell = create<ShellState>((set, get) => ({
   tabs: [],
   activeTabId: null,
   panes: {},
   focusedPaneId: null,
+  dockOpen: initialDockPrefs.open,
+  dockTab: initialDockPrefs.tab,
+  dockWidth: initialDockPrefs.width,
+  dockMaximized: initialDockPrefs.maximized,
+
+  setDockOpen(open) {
+    // 关闭最大化面板时同时还原布局，避免下次从 Rail 打开仍然只剩右侧工作区
+    set(open ? { dockOpen: true } : { dockOpen: false, dockMaximized: false });
+    persistDockPrefs(get());
+  },
+
+  setDockTab(tab) {
+    set({ dockTab: tab, dockOpen: true });
+    persistDockPrefs(get());
+  },
+
+  toggleDock(tab) {
+    const state = get();
+    // 点击当前标签：开 / 关；点击其它标签：直接切换并展开
+    const nextOpen = tab ? !(state.dockOpen && state.dockTab === tab) : !state.dockOpen;
+    set({
+      dockOpen: nextOpen,
+      dockTab: tab ?? state.dockTab,
+      // 再次点击当前图标关闭时退出最大化，下次打开回到对话 + Dock
+      dockMaximized: nextOpen ? state.dockMaximized : false
+    });
+    persistDockPrefs(get());
+  },
+
+  setDockWidth(width, persist = false) {
+    const next = Math.min(Math.max(Math.round(width), 320), Math.max(480, window.innerWidth - 360));
+    set({ dockWidth: next });
+    if (persist) persistDockPrefs(get());
+  },
+
+  setDockMaximized(maximized) {
+    set({ dockMaximized: maximized });
+    persistDockPrefs(get());
+  },
+
+  toggleDockMaximized() {
+    get().setDockMaximized(!get().dockMaximized);
+  },
+
+  activateKind(kind, cwd) {
+    const init: PaneInit = kind === "browser" ? { kind, url: "https://www.bing.com" } : { kind, cwd };
+    const state = get();
+    const existing = Object.values(state.panes).find((pane) => pane.kind === kind);
+    if (existing) {
+      const tab = state.tabs.find((item) => paneIds(item.root).includes(existing.id));
+      if (tab) set({ activeTabId: tab.id, focusedPaneId: existing.id });
+    } else {
+      get().openTab(init);
+    }
+    set({ dockTab: kind, dockOpen: true });
+    persistDockPrefs(get());
+  },
 
   openTab(init) {
     const state = get();

@@ -1,6 +1,7 @@
 import { AiGateway } from "./ai/gateway.js";
 import { AccountService } from "./auth/service.js";
 import { BillingService } from "./billing/service.js";
+import { ChatService } from "./chat/service.js";
 import { relayConfig } from "./config.js";
 import { createDb } from "./db/index.js";
 import { createHttpServer } from "./http/server.js";
@@ -10,9 +11,10 @@ async function bootstrap() {
   const db = await createDb();
   const accounts = new AccountService(db);
   const billing = new BillingService(db);
-  const gateway = new AiGateway(billing);
+  const chat = new ChatService(db);
+  const gateway = new AiGateway(billing, chat);
   const remote = new RemoteService(db);
-  const { server } = createHttpServer(accounts, billing, gateway, remote);
+  const { server } = createHttpServer(accounts, billing, gateway, remote, chat);
 
   server.listen(relayConfig.port, relayConfig.host, () => {
     console.log(`🚀 [Cloud Relay] 启动成功 | HTTP: http://${relayConfig.host}:${relayConfig.port}`);

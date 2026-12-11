@@ -21,7 +21,7 @@ function CommitInput({
   useEffect(() => setDraft(value), [value]);
   return (
     <TextInput
-      className="w-[260px]"
+      className="w-[260px] max-w-full"
       value={draft}
       placeholder={placeholder}
       disabled={disabled}
@@ -52,18 +52,6 @@ export function GeneralSection() {
       <SectionHeader title={t("general.title")} desc={t("general.desc")} />
 
       <Card title={t("general.permission")}>
-        <Row label={t("general.mode")} desc={connected ? undefined : t("nav.engineOffline")}>
-          <Segmented
-            value={sandbox.mode}
-            disabled={!connected}
-            options={[
-              ["read-only", t("general.permission.readOnly")],
-              ["workspace-write", t("general.permission.workspaceWrite")],
-              ["full-access", t("general.permission.fullAccess")]
-            ]}
-            onChange={(mode) => void daemon.update({ sandbox: { mode } })}
-          />
-        </Row>
         <Row label={t("general.allowNetwork")} desc={t("general.allowNetworkDesc")}>
           <Switch
             checked={sandbox.allowNetwork}

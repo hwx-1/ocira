@@ -18,6 +18,8 @@ export interface SettingsContextValue {
   onManageModels: () => void;
   onLogout: () => void;
   onOpenWeb: () => void;
+  /** 个人主页的快捷入口：在设置分区之间跳转 */
+  onNavigate: (section: string) => void;
 }
 
 const SettingsContext = createContext<SettingsContextValue | null>(null);

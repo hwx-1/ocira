@@ -13,6 +13,7 @@ export function applyCors(req: IncomingMessage, res: ServerResponse) {
     res.setHeader("Vary", "Origin");
     res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
     res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
+    res.setHeader("Access-Control-Expose-Headers", "X-Conversation-Id, X-Request-Id");
     res.setHeader("Access-Control-Max-Age", "86400");
   }
 }

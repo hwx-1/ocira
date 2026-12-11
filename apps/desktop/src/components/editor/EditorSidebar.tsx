@@ -2,6 +2,8 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   ChevronDown,
   ChevronRight,
+  Eye,
+  EyeOff,
   FilePlus2,
   FileText,
   Folder,
@@ -15,6 +17,7 @@ import {
 } from "lucide-react";
 import type { FsEntry } from "@myagent/protocol-sdk";
 import { canPickFolder } from "../../lib/folder-picker";
+import { FileTypeIcon, GIT_TEXT_CLASS, gitStatusLabel, gitTone } from "../../lib/file-icons";
 
 interface EditorSidebarProps {
   width: number;
@@ -27,6 +30,10 @@ interface EditorSidebarProps {
   activePath: string | null;
   dirtyPaths: Set<string>;
   openPaths: Set<string>;
+  /** 引擎 Git 状态：返回 porcelain 两位码；普通目录为空 */
+  gitStatusFor?: (path: string, isDir: boolean) => string | undefined;
+  showHidden?: boolean;
+  onToggleHidden?: () => void;
   disabled: boolean;
   creating: "file" | "dir" | null;
   createName: string;
@@ -64,6 +71,9 @@ export function EditorSidebar(props: EditorSidebarProps) {
     activePath,
     dirtyPaths,
     openPaths,
+    gitStatusFor,
+    showHidden = false,
+    onToggleHidden,
     disabled,
     creating,
     createName,
@@ -82,21 +92,37 @@ export function EditorSidebar(props: EditorSidebarProps) {
 
   const [pathOpen, setPathOpen] = useState(!canPickFolder);
   const [rootInput, setRootInput] = useState("");
+  const [filter, setFilter] = useState("");
   const [focusIndex, setFocusIndex] = useState(0);
   const listRef = useRef<HTMLDivElement | null>(null);
 
-  /** 展开状态下的可见行（扁平化后便于键盘导航） */
+  /** 展开状态下的可见行；有筛选词时递归保留命中文件及其祖先目录 */
   const rows = useMemo(() => {
+    const query = filter.trim().toLowerCase();
     const list: Row[] = [];
-    const walk = (dir: string, depth: number) => {
+    const walk = (dir: string, depth: number): boolean => {
+      let descendantMatched = false;
       for (const entry of tree[dir] ?? []) {
-        list.push({ entry, depth });
-        if (entry.isDir && expanded.has(entry.path)) walk(entry.path, depth + 1);
+        const nameMatches = !query || entry.name.toLowerCase().includes(query);
+        if (entry.isDir) {
+          const previousLength = list.length;
+          list.push({ entry, depth });
+          // 筛选时递归搜索已加载目录；未加载的目录先保留目录名命中
+          const matched = expanded.has(entry.path) || (Boolean(query) && Boolean(tree[entry.path]))
+            ? walk(entry.path, depth + 1)
+            : false;
+          if (matched || nameMatches) descendantMatched = true;
+          else list.splice(previousLength);
+        } else if (nameMatches) {
+          list.push({ entry, depth });
+          descendantMatched = true;
+        }
       }
+      return descendantMatched;
     };
     if (activeRoot) walk(activeRoot, 0);
     return list;
-  }, [tree, expanded, activeRoot]);
+  }, [tree, expanded, activeRoot, filter]);
 
   useEffect(() => {
     setFocusIndex((index) => Math.min(index, Math.max(rows.length - 1, 0)));
@@ -156,12 +182,38 @@ export function EditorSidebar(props: EditorSidebarProps) {
         <button type="button" className="rounded p-1 text-fg-muted hover:bg-hover" title="快速打开文件（⌘P）" onClick={onQuickOpen}>
           <Search size={13} />
         </button>
+        {onToggleHidden && (
+          <button
+            type="button"
+            className={`rounded p-1 hover:bg-hover ${showHidden ? "bg-active text-fg" : "text-fg-muted"}`}
+            title={showHidden ? "隐藏点开头的文件" : "显示隐藏文件"}
+            onClick={onToggleHidden}
+          >
+            {showHidden ? <Eye size={13} /> : <EyeOff size={13} />}
+          </button>
+        )}
         <button type="button" className="rounded p-1 text-fg-muted hover:bg-hover" title="刷新当前目录" onClick={onRefresh} disabled={!activeRoot}>
           <RefreshCw size={13} />
         </button>
         <button type="button" className="rounded p-1 text-fg-muted hover:bg-hover" title="收起文件树（⌘B）" onClick={onCollapse}>
           <PanelLeftClose size={13} />
         </button>
+      </div>
+
+      <div className="relative mx-2 mb-2 flex h-7 shrink-0 items-center gap-1 rounded-md border border-line bg-surface px-2">
+        <Search size={12} className="shrink-0 text-fg-faint" />
+        <input
+          className="min-w-0 flex-1 bg-transparent text-xs text-fg outline-none placeholder:text-fg-faint"
+          value={filter}
+          onChange={(e) => setFilter(e.target.value)}
+          placeholder="筛选文件"
+          aria-label="筛选当前文件树"
+        />
+        {filter && (
+          <button type="button" className="text-fg-faint hover:text-fg" title="清除筛选" onClick={() => setFilter("")}>
+            <X size={11} />
+          </button>
+        )}
       </div>
 
       <div className="flex shrink-0 items-center gap-1 px-2 pb-2">
@@ -251,13 +303,18 @@ export function EditorSidebar(props: EditorSidebarProps) {
             const isOpen = entry.isDir && expanded.has(entry.path);
             const active = !entry.isDir && activePath === entry.path;
             const focused = index === focusIndex;
+            const gitStatus = gitStatusFor?.(entry.path, entry.isDir);
+            const gitToneName = gitStatus ? gitTone(gitStatus) : null;
+            const gitLabel = gitStatus ? gitStatusLabel(gitStatus) : null;
+            // 有筛选词时命中的祖先目录可能处于折叠态，但仍要展示其后代命中
+            const showAsOpen = isOpen || Boolean(filter.trim() && tree[entry.path]);
             return (
               <button
                 key={entry.path}
                 type="button"
                 role="treeitem"
                 aria-selected={active}
-                aria-expanded={entry.isDir ? isOpen : undefined}
+                aria-expanded={entry.isDir ? showAsOpen : undefined}
                 className={`group flex h-7 w-full items-center gap-1 pr-2 text-left text-xs outline-none ${
                   active ? "bg-active text-fg" : focused ? "bg-hover text-fg" : "text-fg-muted hover:bg-hover"
                 }`}
@@ -267,7 +324,7 @@ export function EditorSidebar(props: EditorSidebarProps) {
                 title={entry.path}
               >
                 {entry.isDir ? (
-                  isOpen ? (
+                  showAsOpen ? (
                     <ChevronDown size={12} className="shrink-0 text-fg-faint" />
                   ) : (
                     <ChevronRight size={12} className="shrink-0 text-fg-faint" />
@@ -275,15 +332,16 @@ export function EditorSidebar(props: EditorSidebarProps) {
                 ) : (
                   <span className="w-3 shrink-0" />
                 )}
-                {entry.isDir ? (
-                  <Folder size={13} className="shrink-0 text-fg-faint" />
-                ) : (
-                  <FileText size={13} className="shrink-0 text-fg-faint" />
-                )}
-                <span className="min-w-0 flex-1 truncate">{entry.name}</span>
+                <FileTypeIcon name={entry.name} isDir={entry.isDir} open={showAsOpen} />
+                <span className={`min-w-0 flex-1 truncate ${gitToneName ? GIT_TEXT_CLASS[gitToneName] : ""}`}>{entry.name}</span>
                 {dirtyPaths.has(entry.path) && <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber" title="未保存" />}
+                {gitLabel && !dirtyPaths.has(entry.path) && (
+                  <span className={`w-3 shrink-0 text-center font-code text-[10px] ${gitToneName ? GIT_TEXT_CLASS[gitToneName] : ""}`} title={`Git 状态：${gitStatus}`}>
+                    {gitLabel}
+                  </span>
+                )}
                 {loadingDir === entry.path && <Loader2 size={11} className="shrink-0 animate-spin" />}
-                {!entry.isDir && !openPaths.has(entry.path) && (
+                {!entry.isDir && !openPaths.has(entry.path) && !gitLabel && (
                   <span className="shrink-0 text-[10px] text-fg-faint opacity-0 group-hover:opacity-100">{formatSize(entry.size)}</span>
                 )}
               </button>

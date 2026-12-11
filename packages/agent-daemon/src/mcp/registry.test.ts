@@ -1,0 +1,169 @@
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { McpManager } from "./registry.js";
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const serverPath = path.join(here, "fixtures/server.mjs");
+const managers: McpManager[] = [];
+
+afterEach(async () => {
+  await Promise.all(managers.splice(0).map((manager) => manager.shutdown()));
+});
+
+describe("MCP stdio 工具闭环", () => {
+  it("发现工具、调用只读/写入工具并执行审批，停用后清空", async () => {
+    const approve = vi.fn(async ({ toolName }: { toolName: string }) => toolName !== "write_marker");
+    const manager = new McpManager(approve);
+    managers.push(manager);
+    const tools = await manager.startServer({
+      pluginId: "plugin-a",
+      name: "fixture",
+      command: process.execPath,
+      args: [serverPath]
+    });
+    expect(tools.map((tool) => tool.name)).toEqual(["echo", "write_marker"]);
+    expect(tools[0].qualifiedId).toMatch(/^mcp:[a-f0-9]{12}:echo$/);
+
+    const result = await manager.callTool(tools[0].qualifiedId, { text: "hello" });
+    expect(result.content[0].text).toBe("hello");
+    await expect(manager.callTool(tools[1].qualifiedId, { text: "no" })).rejects.toThrow(/拒绝/);
+    expect(approve).toHaveBeenCalledTimes(2);
+
+    manager.stopServer("plugin-a");
+    expect(manager.listTools()).toHaveLength(0);
+    expect(manager.status("plugin-a")?.status).toBe("stopped");
+  }, 30_000);
+
+  it("未提供审批器时写入工具默认拒绝，只读仍可调用", async () => {
+    const manager = new McpManager();
+    managers.push(manager);
+    const tools = await manager.startServer({
+      pluginId: "plugin-b",
+      name: "fixture",
+      command: process.execPath,
+      args: [serverPath]
+    });
+    await expect(manager.callTool(tools[1].qualifiedId, {})).rejects.toThrow(/默认拒绝/);
+    expect((await manager.callTool(tools[0].qualifiedId, { text: "ok" })).content[0].text).toBe("ok");
+  }, 30_000);
+
+  it("子进程只获得显式 env，不继承云会话或其他厂商 Key", async () => {
+    process.env.CLOUD_REFRESH_TOKEN = "must-not-pass";
+    process.env.MYAGENT_CLOUD_GATEWAY_KEY = "must-not-pass";
+    process.env.OPENAI_API_KEY = "must-not-pass";
+    const manager = new McpManager(async () => true);
+    managers.push(manager);
+    const tools = await manager.startServer({
+      pluginId: "plugin-env",
+      name: "fixture",
+      command: process.execPath,
+      args: [serverPath, "--env-probe"],
+      env: { FIXTURE_ALLOWED: "visible" }
+    });
+    const probe = tools.find((tool) => tool.name === "env_probe")!;
+    const result = await manager.callTool(probe.qualifiedId, {});
+    const env = JSON.parse(result.content[0].text ?? "{}") as Record<string, string | null>;
+    expect(env.FIXTURE_ALLOWED).toBe("visible");
+    expect(env.CLOUD_REFRESH_TOKEN).toBeNull();
+    expect(env.MYAGENT_CLOUD_GATEWAY_KEY).toBeNull();
+    expect(env.OPENAI_API_KEY).toBeNull();
+    delete process.env.CLOUD_REFRESH_TOKEN;
+    delete process.env.MYAGENT_CLOUD_GATEWAY_KEY;
+    delete process.env.OPENAI_API_KEY;
+  }, 30_000);
+
+  it("调用超时与崩溃产生结构化错误；崩溃回调立即移除工具", async () => {
+    const crashed: string[] = [];
+    const manager = new McpManager(async () => true, undefined, (id) => crashed.push(id));
+    managers.push(manager);
+    const hanging = await manager.startServer({
+      pluginId: "plugin-hang",
+      name: "fixture",
+      command: process.execPath,
+      args: [serverPath, "--hang"]
+    });
+    await expect(manager.callTool(hanging[0].qualifiedId, {}, { timeoutMs: 150 })).rejects.toThrow(/超时/);
+
+    const crashing = await manager.startServer({
+      pluginId: "plugin-crash",
+      name: "fixture",
+      command: process.execPath,
+      args: [serverPath, "--crash"]
+    });
+    await manager.callTool(crashing[0].qualifiedId, {});
+    await vi.waitFor(() => expect(manager.status("plugin-crash")?.status).toBe("error"));
+    expect(manager.listTools("plugin-crash")).toHaveLength(0);
+    expect(crashed).toContain("plugin-crash");
+    expect(manager.status("plugin-crash")?.lastError).toContain("退出");
+  }, 30_000);
+
+  it("审批 scope：once 每次询问，session 绑定任务与参数，plugin-version 随版本失效", async () => {
+    const approve = vi.fn(async (): Promise<{ approved: boolean; scope?: "once" | "session" | "plugin-version" }> => ({
+      approved: true,
+      scope: "session"
+    }));
+    const manager = new McpManager(approve);
+    managers.push(manager);
+    const tools = await manager.startServer({
+      pluginId: "plugin-scope",
+      name: "fixture",
+      command: process.execPath,
+      args: [serverPath],
+      pluginVersion: "fp-1"
+    });
+    const echo = tools[0].qualifiedId;
+    await manager.callTool(echo, { text: "same" }, { taskId: "task-a" });
+    await manager.callTool(echo, { text: "same" }, { taskId: "task-a" });
+    expect(approve).toHaveBeenCalledTimes(1);
+
+    await manager.callTool(echo, { text: "same" }, { taskId: "task-b" });
+    expect(approve).toHaveBeenCalledTimes(2);
+    await manager.callTool(echo, { text: "different" }, { taskId: "task-a" });
+    expect(approve).toHaveBeenCalledTimes(3);
+
+    approve.mockImplementation(async () => ({ approved: true, scope: "plugin-version" as const }));
+    await manager.callTool(echo, { text: "versioned" }, { taskId: "task-a" });
+    await manager.callTool(echo, { text: "versioned" }, { taskId: "task-b" });
+    expect(approve).toHaveBeenCalledTimes(4);
+
+    await manager.startServer({
+      pluginId: "plugin-scope",
+      name: "fixture",
+      command: process.execPath,
+      args: [serverPath],
+      pluginVersion: "fp-2"
+    });
+    await manager.callTool(echo, { text: "versioned" }, { taskId: "task-b" });
+    expect(approve).toHaveBeenCalledTimes(5);
+  }, 30_000);
+
+  it("重复工具名和非法响应只让该 Server 进入 error，其他 Server 不受影响", async () => {
+    const manager = new McpManager(async () => true);
+    managers.push(manager);
+    await expect(manager.startServer({
+      pluginId: "plugin-dup",
+      name: "fixture",
+      command: process.execPath,
+      args: [serverPath, "--duplicate"]
+    })).rejects.toThrow(/冲突/);
+    expect(manager.status("plugin-dup")?.status).toBe("error");
+
+    await expect(manager.startServer({
+      pluginId: "plugin-bad-json",
+      name: "fixture",
+      command: process.execPath,
+      args: [serverPath, "--malformed"]
+    })).rejects.toThrow(/协议错误/);
+    expect(manager.status("plugin-bad-json")?.status).toBe("error");
+
+    const healthy = await manager.startServer({
+      pluginId: "plugin-healthy",
+      name: "fixture",
+      command: process.execPath,
+      args: [serverPath]
+    });
+    expect(healthy).toHaveLength(2);
+    expect(manager.status("plugin-healthy")?.status).toBe("running");
+  }, 30_000);
+});

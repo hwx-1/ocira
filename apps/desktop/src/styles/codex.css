@@ -2021,7 +2021,8 @@ button {
   min-width: 0;
 }
 .code-editor-host {
-  flex: 1;
+  position: absolute;
+  inset: 0;
   min-height: 0;
   min-width: 0;
 }
@@ -2170,6 +2171,7 @@ button {
 /* 内联审阅（Proposed changes） */
 .review-pane {
   flex: 1;
+  height: 100%;
   display: flex;
   flex-direction: column;
   min-height: 0;
@@ -2239,6 +2241,34 @@ button {
   margin-right: auto;
   font-size: 11.5px;
   color: var(--text-tertiary);
+}
+
+/* 右侧 Dock 窄栏：标题、统计和操作不互相挤压；Diff 默认行内显示 */
+.review-pane-compact .review-head {
+  flex-wrap: wrap;
+  gap: 5px 7px;
+  padding: 7px 9px;
+}
+.review-pane-compact .review-title {
+  flex: 1 1 150px;
+}
+.review-pane-compact .review-sub {
+  display: none;
+}
+.review-pane-compact .review-stat {
+  margin-left: 0;
+}
+.review-pane-compact .review-head .icon-btn {
+  width: 24px;
+  height: 24px;
+}
+.review-pane-compact .review-actions {
+  justify-content: flex-end;
+  padding: 7px 9px;
+}
+.review-pane-compact .review-actions .btn {
+  white-space: nowrap;
+  padding: 5px 10px;
 }
 .kbd {
   margin-left: 6px;
@@ -2469,4 +2499,24 @@ button {
 .diff-annotator-foot .review-hint-inline {
   flex: 1;
   min-width: 0;
+}
+
+/* IDE 式代码变更：Monaco 行批注标记（颜色跟随明暗主题变量） */
+.change-review-line {
+  background: color-mix(in srgb, var(--amber) 13%, transparent) !important;
+}
+.change-review-glyph {
+  margin-left: 3px;
+  border-left: 3px solid var(--amber);
+  background: color-mix(in srgb, var(--amber) 22%, transparent);
+  cursor: pointer;
+}
+.change-file-row:hover .change-file-actions {
+  opacity: 1;
+}
+.change-file-actions {
+  opacity: 0;
+}
+@media (max-width: 1100px) {
+  .change-file-actions { opacity: 1; }
 }

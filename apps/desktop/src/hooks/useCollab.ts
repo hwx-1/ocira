@@ -2,6 +2,11 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { daemonRpc } from "../lib/daemon-rpc";
 import type {
   BotInfo,
+  BotAutomation,
+  BotRun,
+  BotFileView,
+  BotWebhookSecret,
+  BotWebhookStatus,
   GroupInfo,
   GroupMemberStatus,
   GroupMessageView,
@@ -35,6 +40,9 @@ export interface WorkerDetail {
  */
 export function useCollab(enabled: boolean) {
   const [bots, setBots] = useState<BotInfo[]>([]);
+  const [automations, setAutomations] = useState<BotAutomation[]>([]);
+  const [botRuns, setBotRuns] = useState<BotRun[]>([]);
+  const [webhookStatus, setWebhookStatus] = useState<BotWebhookStatus | null>(null);
   const [groups, setGroups] = useState<GroupInfo[]>([]);
   const [messages, setMessages] = useState<Record<string, GroupMessageView[]>>({});
   const [statuses, setStatuses] = useState<Record<string, GroupMemberStatus[]>>({});
@@ -54,6 +62,35 @@ export function useCollab(enabled: boolean) {
 
   const refreshBots = useCallback(async () => {
     setBots(await daemonRpc.request<BotInfo[]>("bot.list"));
+  }, []);
+
+  const refreshAutomations = useCallback(async (botId?: string) => {
+    const result = await daemonRpc.request<{ automations: BotAutomation[]; webhook: BotWebhookStatus }>(
+      "bot.automation.list", botId ? { botId } : {}
+    );
+    setAutomations((prev) => {
+      if (!botId) return result.automations;
+      const ids = new Set(result.automations.map((a) => a.id));
+      return [...prev.filter((a) => a.botId !== botId || !ids.has(a.id)), ...result.automations];
+    });
+    setWebhookStatus(result.webhook);
+    return result.automations;
+  }, []);
+
+  const refreshBotRuns = useCallback(async (botId?: string, automationId?: string) => {
+    const result = await daemonRpc.request<{ runs: BotRun[]; total: number }>("bot.run.list", {
+      botId, automationId, limit: 100
+    });
+    setBotRuns((prev) => {
+      if (automationId) {
+        const ids = new Set(result.runs.map((r) => r.id));
+        return [...prev.filter((r) => r.automationId !== automationId || !ids.has(r.id)), ...result.runs]
+          .sort((a, b) => b.createdAt - a.createdAt);
+      }
+      if (botId) return [...prev.filter((r) => r.botId !== botId), ...result.runs].sort((a, b) => b.createdAt - a.createdAt);
+      return result.runs;
+    });
+    return result.runs;
   }, []);
 
   const refreshGroups = useCallback(async () => {
@@ -263,6 +300,8 @@ export function useCollab(enabled: boolean) {
     const unsubState = daemonRpc.onState((state) => {
       if (state === "open") {
         void refreshBots().catch(() => undefined);
+        void refreshAutomations().catch(() => undefined);
+        void refreshBotRuns().catch(() => undefined);
         void refreshGroups().catch(() => undefined);
         void refreshWorkers().catch(() => undefined);
         for (const id of [...loadedRef.current]) void openGroup(id).catch(() => undefined);
@@ -272,6 +311,21 @@ export function useCollab(enabled: boolean) {
       const type = String(ev.type ?? "");
       if (type === "bot.updated") {
         void refreshBots().catch(() => undefined);
+        return;
+      }
+      if (type === "bot.automation.updated") {
+        void refreshAutomations().catch(() => undefined);
+        void refreshBotRuns(String(ev.botId ?? "")).catch(() => undefined);
+        return;
+      }
+      if (type === "bot.run.updated" || type === "bot.run.finished") {
+        const runId = String(ev.runId ?? "");
+        setBotRuns((prev) => prev.map((r) => r.id === runId ? {
+          ...r,
+          status: ev.status as BotRun["status"],
+          taskId: typeof ev.taskId === "string" ? ev.taskId : r.taskId
+        } : r));
+        void refreshBotRuns(String(ev.botId ?? "")).catch(() => undefined);
         return;
       }
       if (type === "group.updated") {
@@ -344,6 +398,8 @@ export function useCollab(enabled: boolean) {
     });
     if (daemonRpc.getState() === "open") {
       void refreshBots().catch(() => undefined);
+      void refreshAutomations().catch(() => undefined);
+      void refreshBotRuns().catch(() => undefined);
       void refreshGroups().catch(() => undefined);
       void refreshWorkers().catch(() => undefined);
       void refreshRuns().catch(() => undefined);
@@ -352,17 +408,23 @@ export function useCollab(enabled: boolean) {
       unsubState();
       unsubEvent();
     };
-  }, [enabled, refreshBots, refreshGroups, refreshWorkers, refreshRuns, openGroup, refreshStatuses, refreshWorkerDetail, openRun]);
+  }, [enabled, refreshBots, refreshAutomations, refreshBotRuns, refreshGroups, refreshWorkers, refreshRuns, openGroup, refreshStatuses, refreshWorkerDetail, openRun]);
 
   // ---------- 机器人 ----------
 
-  const createBot = useCallback(async (params: { name: string; avatar?: string; expertId: string; persona?: string; preferredModelId?: string }) => {
+  const createBot = useCallback(async (params: {
+    name: string; avatar?: string; expertId: string; persona?: string; preferredModelId?: string;
+    projectPath?: string | null; enabled?: boolean; approvalMode?: "manual" | "policy";
+  }) => {
     const bot = await daemonRpc.request<BotInfo>("bot.create", params);
     setBots((prev) => [...prev.filter((b) => b.id !== bot.id), bot]);
     return bot;
   }, []);
 
-  const updateBot = useCallback(async (botId: string, patch: Partial<{ name: string; avatar: string; expertId: string; persona: string; preferredModelId: string | null }>) => {
+  const updateBot = useCallback(async (botId: string, patch: Partial<{
+    name: string; avatar: string; expertId: string; persona: string; preferredModelId: string | null;
+    projectPath: string | null; enabled: boolean; approvalMode: "manual" | "policy";
+  }>) => {
     const bot = await daemonRpc.request<BotInfo>("bot.update", { botId, ...patch });
     setBots((prev) => prev.map((b) => (b.id === botId ? bot : b)));
     return bot;
@@ -373,6 +435,66 @@ export function useCollab(enabled: boolean) {
     setBots((prev) => prev.filter((b) => b.id !== botId));
     void refreshGroups().catch(() => undefined);
   }, [refreshGroups]);
+
+  const getBotFile = useCallback(async (botId: string, file: "SOUL.md" | "MEMORY.md") => {
+    return daemonRpc.request<BotFileView>("bot.files.get", { botId, file });
+  }, []);
+
+  const saveBotFile = useCallback(async (botId: string, file: "SOUL.md" | "MEMORY.md", content: string) => {
+    return daemonRpc.request<BotFileView>("bot.files.save", { botId, file, content });
+  }, []);
+
+  const createAutomation = useCallback(async (params: {
+    botId: string; name: string; prompt: string; triggerType: BotAutomation["triggerType"];
+    enabled?: boolean; projectPath?: string | null; isolation?: "worktree" | "local";
+    schedule?: string | null; timezone?: string; webhookFilter?: BotAutomation["webhookFilter"];
+    requireSignature?: boolean;
+  }) => {
+    const secret = await daemonRpc.request<BotWebhookSecret>("bot.automation.create", params);
+    await refreshAutomations();
+    return secret;
+  }, [refreshAutomations]);
+
+  const updateAutomation = useCallback(async (automationId: string, patch: Partial<{
+    name: string; prompt: string; enabled: boolean; projectPath: string | null;
+    isolation: "worktree" | "local"; schedule: string | null; timezone: string;
+    webhookFilter: BotAutomation["webhookFilter"]; requireSignature: boolean;
+  }>) => {
+    const automation = await daemonRpc.request<BotAutomation>("bot.automation.update", { automationId, ...patch });
+    setAutomations((prev) => prev.map((a) => a.id === automationId ? automation : a));
+    return automation;
+  }, []);
+
+  const deleteAutomation = useCallback(async (automationId: string) => {
+    await daemonRpc.request("bot.automation.delete", { automationId });
+    setAutomations((prev) => prev.filter((a) => a.id !== automationId));
+  }, []);
+
+  const runAutomation = useCallback(async (automationId: string, prompt?: string) => {
+    const result = await daemonRpc.request<{ run: BotRun; duplicated: boolean }>("bot.automation.runNow", { automationId, prompt });
+    await refreshBotRuns();
+    return result;
+  }, [refreshBotRuns]);
+
+  const rotateWebhook = useCallback(async (automationId: string) => {
+    return daemonRpc.request<BotWebhookSecret>("bot.webhook.rotate", { automationId });
+  }, []);
+
+  const getWebhookSecret = useCallback(async (automationId: string) => {
+    return daemonRpc.request<BotWebhookSecret>("bot.webhook.secret", { automationId });
+  }, []);
+
+  const cancelBotRun = useCallback(async (runId: string) => {
+    const run = await daemonRpc.request<BotRun>("bot.run.cancel", { runId });
+    setBotRuns((prev) => prev.map((r) => r.id === runId ? run : r));
+    return run;
+  }, []);
+
+  const retryBotRun = useCallback(async (runId: string) => {
+    const run = await daemonRpc.request<BotRun>("bot.run.retry", { runId });
+    await refreshBotRuns();
+    return run;
+  }, [refreshBotRuns]);
 
   // ---------- 群聊 ----------
 
@@ -426,6 +548,21 @@ export function useCollab(enabled: boolean) {
 
   return {
     bots,
+    automations,
+    botRuns,
+    webhookStatus,
+    refreshAutomations,
+    refreshBotRuns,
+    getBotFile,
+    saveBotFile,
+    createAutomation,
+    updateAutomation,
+    deleteAutomation,
+    runAutomation,
+    rotateWebhook,
+    getWebhookSecret,
+    cancelBotRun,
+    retryBotRun,
     groups,
     messages,
     statuses,

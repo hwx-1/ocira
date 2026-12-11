@@ -45,6 +45,12 @@
       ],
       "expo-web-browser",
       [
+        "expo-image-picker",
+        {
+          "photosPermission": "选择图片作为桌面 Agent 的任务附件"
+        }
+      ],
+      [
         "expo-notifications",
         {
           "enableRemoteNotifications": false

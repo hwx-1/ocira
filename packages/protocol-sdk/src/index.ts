@@ -10,3 +10,5 @@ export * from "./remote-e2ee.js";
 export * from "./remote-sync.js";
 export * from "./git.js";
 export * from "./settings.js";
+export * from "./bots.js";
+export * from "./plugin-kernel.js";

@@ -1,0 +1,102 @@
+import fs from "node:fs";
+import path from "node:path";
+import { createRequire } from "node:module";
+
+const nodeRequire = createRequire(import.meta.url);
+
+export interface PluginMigrationBackup {
+  directory: string;
+  databasePath: string;
+  settingsPath?: string;
+  manifestPath: string;
+}
+
+function escapeSqlString(value: string): string {
+  return value.replaceAll("'", "''");
+}
+
+function secureCopy(source: string, destination: string): void {
+  fs.copyFileSync(source, destination);
+  fs.chmodSync(destination, 0o600);
+}
+
+/**
+ * 在新插件表首次创建前调用。VACUUM INTO 生成事务一致的 SQLite 快照，
+ * 比直接复制 -wal 更可靠；调用方负责保证这是迁移前的旧 schema。
+ */
+export function createPluginMigrationBackup(options: {
+  dbPath: string;
+  homeDir: string;
+  now?: () => number;
+}): PluginMigrationBackup | undefined {
+  if (options.dbPath === ":memory:" || options.dbPath.startsWith("file:")) return undefined;
+  if (!fs.existsSync(options.dbPath)) return undefined;
+  const stamp = new Date(options.now?.() ?? Date.now()).toISOString().replace(/[:.]/g, "-");
+  const directory = path.join(options.homeDir, "backups", `plugin-kernel-${stamp}`);
+  fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+  try {
+    fs.chmodSync(directory, 0o700);
+    const databasePath = path.join(directory, "agent-daemon.db");
+    const BetterSqlite3 = nodeRequire("better-sqlite3");
+    const db = new BetterSqlite3(options.dbPath, { readonly: false });
+    try {
+      db.exec(`VACUUM INTO '${escapeSqlString(databasePath)}'`);
+    } finally {
+      db.close();
+    }
+    fs.chmodSync(databasePath, 0o600);
+
+    const settingsSource = path.join(options.homeDir, "settings.json");
+    let settingsPath: string | undefined;
+    if (fs.existsSync(settingsSource)) {
+      settingsPath = path.join(directory, "settings.json");
+      // 备份不会改变设置内容；同时收紧原文件，避免历史宽松权限继续暴露配置。
+      fs.chmodSync(settingsSource, 0o600);
+      secureCopy(settingsSource, settingsPath);
+    }
+    const manifestPath = path.join(directory, "backup.json");
+    fs.writeFileSync(manifestPath, JSON.stringify({
+      schemaVersion: 1,
+      createdAt: Date.now(),
+      kind: "pre-plugin-kernel-migration",
+      database: path.basename(databasePath),
+      settings: settingsPath ? path.basename(settingsPath) : undefined
+    }, null, 2), { mode: 0o600 });
+    return { directory, databasePath, settingsPath, manifestPath };
+  } catch (error) {
+    // 备份失败时清理半成品，调用方应中止迁移；不删除原数据库。
+    fs.rmSync(directory, { recursive: true, force: true });
+    throw new Error(`插件迁移前备份失败，已中止: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
+/**
+ * 离线回滚：必须先停止 Daemon。恢复后删除旧 WAL/SHM，防止旧日志回放覆盖备份。
+ * 不自动删除备份本身。
+ */
+export function restorePluginMigrationBackup(options: {
+  backupDatabasePath: string;
+  dbPath: string;
+  settingsBackupPath?: string;
+  homeDir: string;
+  daemonRunning?: boolean;
+}): { restored: true } {
+  if (options.daemonRunning !== false) {
+    throw new Error("恢复备份前必须停止 Daemon，并显式确认 daemonRunning=false");
+  }
+  const backup = path.resolve(options.backupDatabasePath);
+  const backupRoot = path.resolve(options.homeDir, "backups");
+  if (!backup.startsWith(`${backupRoot}${path.sep}`)) throw new Error("只允许从 ~/.myagent/backups 恢复");
+  if (!fs.existsSync(backup)) throw new Error(`备份数据库不存在: ${backup}`);
+  const target = path.resolve(options.dbPath);
+  fs.mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 });
+  if (fs.existsSync(target)) secureCopy(target, `${target}.before-rollback-${Date.now()}`);
+  secureCopy(backup, target);
+  for (const suffix of ["-wal", "-shm"]) fs.rmSync(`${target}${suffix}`, { force: true });
+  if (options.settingsBackupPath) {
+    const settings = path.resolve(options.settingsBackupPath);
+    if (!settings.startsWith(`${backupRoot}${path.sep}`) || !fs.existsSync(settings)) throw new Error("设置备份路径非法或不存在");
+    secureCopy(settings, path.join(options.homeDir, "settings.json"));
+  }
+  return { restored: true };
+}

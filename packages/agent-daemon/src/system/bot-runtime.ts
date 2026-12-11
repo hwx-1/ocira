@@ -1,0 +1,430 @@
+import { randomUUID } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import type {
+  BotAutomation,
+  BotRun,
+  BotRunStatus,
+  BotTriggerType,
+  BotWebhookFilter,
+  BotWebhookStatus
+} from "@myagent/protocol-sdk";
+import { daemonDb, type BotAutomationRow, type BotRow, type BotRunRow, type TaskRow } from "../db/sqlite.js";
+import { buildMemoryContext } from "./memory-context.js";
+import { buildDirectives } from "./directives.js";
+import { composeBotPrompt, readBotFile } from "./bot-store.js";
+import { nextRunAt, parseSchedule, scheduleKey } from "./bot-schedule.js";
+
+export interface BotDispatchRequest {
+  runId: string;
+  bot: BotRow;
+  automation: BotAutomationRow;
+  projectPath: string;
+  prompt: string;
+  effectivePrompt: string;
+  requireApproval: boolean;
+  hasUntrustedEvent?: boolean;
+}
+
+export interface BotDispatchResult {
+  workerId: string | null;
+  taskId: string;
+  status: string;
+}
+
+export interface BotRuntimeHooks {
+  dispatch: (request: BotDispatchRequest) => BotDispatchResult;
+  cancelTask: (taskId: string) => void;
+  emit: (event: Record<string, unknown>) => void;
+  webhookStatus?: () => BotWebhookStatus;
+}
+
+export interface TriggerBotRunInput {
+  automationId: string;
+  source: BotTriggerType;
+  prompt?: string;
+  externalEvent?: string | null;
+  scheduledAt?: number;
+  deliveryId?: string | null;
+  eventName?: string | null;
+  requestHash?: string | null;
+  /** false 时只创建 skipped 记录（如重叠执行），不调用派发器 */
+  allowOverlap?: boolean;
+}
+
+const TERMINAL = new Set<BotRunStatus>(["completed", "failed", "cancelled", "interrupted", "skipped"]);
+const RESULT_MAX = 16 * 1024;
+
+function parseFilter(raw: string): BotWebhookFilter {
+  try {
+    const parsed = JSON.parse(raw || "{}") as BotWebhookFilter;
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+export function automationView(row: BotAutomationRow): BotAutomation {
+  return {
+    id: row.id,
+    botId: row.bot_id,
+    name: row.name,
+    prompt: row.prompt,
+    enabled: row.enabled !== 0,
+    triggerType: row.trigger_type,
+    projectPath: row.project_path,
+    isolation: row.isolation,
+    schedule: row.schedule,
+    timezone: row.timezone,
+    nextRunAt: row.next_run_at,
+    lastRunAt: row.last_run_at,
+    lastRunStatus: row.last_run_status,
+    webhookToken: row.webhook_token,
+    webhookFilter: parseFilter(row.webhook_filter),
+    requireSignature: row.require_signature !== 0,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at
+  };
+}
+
+/** 子任务派生时完整继承父任务的 Bot 安全上下文，防止 task.spawn 绕过审批或记忆隔离。 */
+export function inheritedTaskSecurity(parent: Pick<TaskRow, "botId" | "requirePlanApproval" | "untrustedEvent"> | undefined) {
+  return {
+    botId: parent?.botId ?? undefined,
+    requirePlanApproval: parent?.requirePlanApproval === 1,
+    untrustedEvent: parent?.untrustedEvent === 1
+  };
+}
+
+/** 只有显式要求人工审批的 Bot 任务覆盖全局策略；approvalMode=policy 时沿用全局。 */
+export function botRequiresManualApproval(task: Pick<TaskRow, "botId" | "requirePlanApproval"> | undefined): boolean {
+  return Boolean(task?.botId) && task?.requirePlanApproval === 1;
+}
+
+export function runView(row: BotRunRow): BotRun {
+  return {
+    id: row.id,
+    automationId: row.automation_id,
+    botId: row.bot_id,
+    triggerType: row.trigger_type,
+    status: row.status,
+    scheduledKey: row.scheduled_key,
+    deliveryId: row.delivery_id,
+    eventName: row.event_name,
+    taskId: row.task_id,
+    workerId: row.worker_id,
+    projectPath: row.project_path,
+    prompt: row.prompt,
+    result: row.result,
+    error: row.error,
+    createdAt: row.created_at,
+    startedAt: row.started_at,
+    finishedAt: row.finished_at,
+    updatedAt: row.updated_at
+  };
+}
+
+function clipResult(value: string | null): string | null {
+  if (!value) return null;
+  const text = value.trim();
+  return text.length > RESULT_MAX ? `${text.slice(-RESULT_MAX)}\n…（结果已截断）` : text;
+}
+
+/** 通用事件过滤：只支持声明式字段比较，不执行外部表达式。 */
+export function webhookMatches(filter: BotWebhookFilter, payload: unknown, eventName?: string | null): boolean {
+  if (filter.events?.length && (!eventName || !filter.events.includes(eventName))) return false;
+  const record = payload && typeof payload === "object" && !Array.isArray(payload) ? payload as Record<string, unknown> : {};
+  const type = filter.type;
+  if (type) {
+    const actual = typeof record.type === "string" ? record.type : typeof record.event === "string" ? record.event : "";
+    if (actual !== type) return false;
+  }
+  const readPath = (source: unknown, dotPath: string): unknown => {
+    let current = source;
+    for (const key of dotPath.split(".").filter(Boolean)) {
+      if (!current || typeof current !== "object" || Array.isArray(current)) return undefined;
+      current = (current as Record<string, unknown>)[key];
+    }
+    return current;
+  };
+  for (const rule of filter.rules ?? []) {
+    if (!rule || typeof rule.path !== "string" || !rule.path.trim()) return false;
+    const actual = readPath(payload, rule.path.trim());
+    const expected = rule.value;
+    if (rule.op === "equals") {
+      if (Array.isArray(expected) ? !expected.some((v) => String(v) === String(actual)) : String(actual) !== String(expected)) return false;
+    } else if (rule.op === "contains") {
+      if (actual === undefined || actual === null || !String(actual).includes(String(expected))) return false;
+    } else if (rule.op === "in") {
+      const list = Array.isArray(expected) ? expected : String(expected).split(",");
+      if (!list.some((v) => String(v) === String(actual))) return false;
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+export class BotRuntime {
+  private timer: NodeJS.Timeout | null = null;
+  private ticking = false;
+  private started = false;
+
+  public constructor(private readonly hooks: BotRuntimeHooks) {}
+
+  public start() {
+    if (this.started) return;
+    this.started = true;
+    const interrupted = daemonDb.interruptOrphanedBotRuns();
+    if (interrupted > 0) console.log(`[Bots] ${interrupted} 个重启前未结束的运行已标记 interrupted`);
+    // 启动时把缺失/过期的 nextRunAt 推到未来；过期周期不补跑。
+    const now = Date.now();
+    for (const automation of daemonDb.listBotAutomations()) {
+      if (automation.enabled && automation.trigger_type === "schedule" && automation.schedule) {
+        if (!automation.next_run_at || automation.next_run_at <= now) {
+          try {
+            if (automation.next_run_at && automation.next_run_at < now - 60_000) {
+              // 只记录最近一个过期点，避免把停机期间的所有历史周期刷成运行记录；唯一键保证重启不重复记录。
+              const missed = daemonDb.createBotRun({
+                id: `run_missed_${randomUUID().slice(0, 10)}`,
+                automationId: automation.id,
+                botId: automation.bot_id,
+                triggerType: "schedule",
+                scheduledKey: scheduleKey(automation.next_run_at),
+                projectPath: automation.project_path,
+                prompt: automation.prompt
+              });
+              if (!missed.duplicated) {
+                daemonDb.updateBotRun(missed.run.id, { status: "skipped", error: "停机期间错过该调度周期，未补跑。" });
+              }
+            }
+            const next = nextRunAt(automation.schedule, automation.timezone, now);
+            daemonDb.updateBotAutomation(automation.id, { nextRunAt: next });
+          } catch (err) {
+            console.error(`[Bots] 自动化 ${automation.id} 的调度无效: ${String(err)}`);
+          }
+        }
+      }
+    }
+    this.timer = setInterval(() => void this.tick(), 15_000);
+    this.timer.unref?.();
+    void this.tick();
+  }
+
+  public stop() {
+    if (this.timer) clearInterval(this.timer);
+    this.timer = null;
+    this.started = false;
+  }
+
+  public async tick(now = Date.now()) {
+    if (this.ticking) return;
+    this.ticking = true;
+    try {
+      for (const automation of daemonDb.listDueBotAutomations(now)) {
+        const due = automation.next_run_at ?? now;
+        // 先推进 nextRunAt，再创建运行：即使进程在派发中崩溃，也不会在下一 tick 重放旧周期。
+        try {
+          // 总是从当前时间计算下一次：停机或长时间阻塞错过的多个周期不集中补跑。
+          const next = nextRunAt(automation.schedule!, automation.timezone, now);
+          daemonDb.updateBotAutomation(automation.id, { nextRunAt: next });
+        } catch (err) {
+          daemonDb.updateBotAutomation(automation.id, { enabled: false, nextRunAt: null });
+          console.error(`[Bots] 停用无效调度 ${automation.id}: ${String(err)}`);
+          continue;
+        }
+        try {
+          this.trigger({
+            automationId: automation.id,
+            source: "schedule",
+            scheduledAt: due,
+            deliveryId: null
+          });
+        } catch (err) {
+          console.error(`[Bots] 调度触发失败 ${automation.id}: ${String(err)}`);
+        }
+      }
+    } finally {
+      this.ticking = false;
+    }
+  }
+
+  public validateSchedule(expression: string | null | undefined, timezone: string, enabled: boolean, trigger: BotTriggerType) {
+    if (trigger !== "schedule") return { nextRunAt: null };
+    if (!expression?.trim()) throw new Error("定时自动化必须填写 cron 或预设");
+    const descriptor = parseSchedule(expression, timezone);
+    // 即使停用也验证表达式，保证启用时可计算；nextRunAt 仅在启用时保存。
+    const next = nextRunAt(descriptor.expression, descriptor.timezone, Date.now());
+    return { nextRunAt: enabled ? next : null };
+  }
+
+  public resolveProject(bot: BotRow, automation: BotAutomationRow): string {
+    const candidate = automation.project_path || bot.project_path || daemonDb.listProjects()[0]?.path;
+    if (!candidate) throw new Error("请为 Bot 或自动化选择项目");
+    const resolved = path.resolve(candidate);
+    if (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) throw new Error(`项目目录不存在: ${resolved}`);
+    return resolved;
+  }
+
+  public trigger(input: TriggerBotRunInput): { run: BotRun; duplicated?: boolean; skipped?: boolean } {
+    const automation = daemonDb.getBotAutomation(input.automationId);
+    if (!automation) throw new Error("自动化不存在");
+    if (!automation.enabled) throw new Error("自动化已停用");
+    const bot = daemonDb.getBot(automation.bot_id);
+    if (!bot) throw new Error("Bot 已删除");
+    if (!bot.enabled) throw new Error("Bot 已停用");
+
+    const scheduledKey = input.source === "schedule" ? scheduleKey(input.scheduledAt ?? Date.now()) : null;
+    const deliveryId = input.deliveryId ? input.deliveryId.slice(0, 160) : null;
+    const created = daemonDb.createBotRun({
+      id: `run_${randomUUID().slice(0, 10)}`,
+      automationId: automation.id,
+      botId: bot.id,
+      triggerType: input.source,
+      status: "queued",
+      scheduledKey,
+      deliveryId,
+      eventName: input.eventName ?? null,
+      projectPath: automation.project_path || bot.project_path,
+      prompt: input.prompt || automation.prompt
+    });
+    if (created.duplicated) {
+      return { run: runView(created.run), duplicated: true };
+    }
+    const run = created.run;
+    const emitUpdate = () => {
+      const current = daemonDb.getBotRun(run.id);
+      if (current) this.hooks.emit({ type: "bot.run.updated", botId: bot.id, runId: run.id, status: current.status, taskId: current.task_id });
+    };
+
+    if (input.allowOverlap !== true && daemonDb.hasActiveBotRun(automation.id, run.id)) {
+      const error = "上一次运行尚未结束，本次触发已跳过";
+      daemonDb.updateBotRun(run.id, { status: "skipped", error });
+      this.finishAutomation(run, "skipped", { error });
+      emitUpdate();
+      return { run: runView(daemonDb.getBotRun(run.id)!), skipped: true };
+    }
+
+    try {
+      const projectPath = this.resolveProject(bot, automation);
+      const soul = readBotFile(bot, "SOUL.md").content;
+      const memory = readBotFile(bot, "MEMORY.md").content;
+      const memoryContext = buildMemoryContext(projectPath, bot.id);
+      const effectivePrompt = `${composeBotPrompt({
+        bot, soul, memory, memoryContext,
+        instruction: input.prompt || automation.prompt,
+        externalEvent: input.externalEvent ?? null
+      })}${buildDirectives() ? `\n\n${buildDirectives()}` : ""}`;
+      const dispatched = this.hooks.dispatch({
+        runId: run.id,
+        bot,
+        automation,
+        projectPath,
+        prompt: input.prompt || automation.prompt,
+        effectivePrompt,
+        requireApproval: bot.approval_mode === "manual",
+        hasUntrustedEvent: Boolean(input.externalEvent)
+      });
+      const queued = dispatched.status === "queued";
+      daemonDb.updateBotRun(run.id, {
+        status: queued ? "queued" : "running",
+        taskId: dispatched.taskId,
+        workerId: dispatched.workerId,
+        projectPath,
+        startedAt: queued ? null : Date.now()
+      });
+      daemonDb.updateBotAutomation(automation.id, { lastRunAt: Date.now(), lastRunStatus: queued ? "queued" : "running" });
+      emitUpdate();
+      daemonDb.pruneBotRuns(automation.id, 200);
+      return { run: runView(daemonDb.getBotRun(run.id)!) };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      daemonDb.updateBotRun(run.id, { status: "failed", error: message });
+      this.finishAutomation(run, "failed", { error: message });
+      emitUpdate();
+      return { run: runView(daemonDb.getBotRun(run.id)!) };
+    }
+  }
+
+  public onTaskEvent(taskId: string, eventType: string, payload?: { status?: string; approvalId?: string; approved?: boolean }) {
+    const runRow = daemonDb.getBotRunByTask(taskId);
+    if (!runRow || TERMINAL.has(runRow.status)) return;
+    if (eventType === "task.started" && runRow.status === "queued") {
+      daemonDb.updateBotRun(runRow.id, { status: "running", startedAt: Date.now() });
+      this.emitRun(runRow.id, runRow.bot_id);
+      return;
+    }
+    if (eventType === "approval.required") {
+      daemonDb.updateBotRun(runRow.id, { status: "waiting_approval" });
+      this.emitRun(runRow.id, runRow.bot_id);
+      return;
+    }
+    if (eventType === "approval.resolved" && runRow.status === "waiting_approval") {
+      const stillWaiting = daemonDb.listPendingApprovals().some((a) => a.taskId === taskId);
+      daemonDb.updateBotRun(runRow.id, { status: stillWaiting ? "waiting_approval" : "running" });
+      this.emitRun(runRow.id, runRow.bot_id);
+      return;
+    }
+    if (eventType !== "task.finished") return;
+    const status = payload?.status;
+    const next: BotRunStatus = status === "completed" ? "completed" : status === "cancelled" ? "cancelled" : "failed";
+    const result = next === "completed" ? clipResult(daemonDb.getLatestTaskOutput(taskId)) : null;
+    const error = next === "failed" ? "任务执行失败，请打开任务查看节点错误。" : next === "cancelled" ? "运行已取消" : null;
+    daemonDb.updateBotRun(runRow.id, { status: next, result, error });
+    this.finishAutomation(runRow, next, { result, error });
+    this.emitRun(runRow.id, runRow.bot_id);
+  }
+
+  private finishAutomation(run: BotRunRow, status: BotRunStatus, extra: { result?: string | null; error?: string | null }) {
+    daemonDb.updateBotAutomation(run.automation_id, { lastRunAt: run.created_at, lastRunStatus: status });
+    this.hooks.emit({
+      type: "bot.automation.updated",
+      botId: run.bot_id,
+      automationId: run.automation_id
+    });
+    if (status === "completed" || status === "failed" || status === "cancelled") {
+      const current = daemonDb.getBotRun(run.id);
+      this.hooks.emit({
+        type: "bot.run.finished",
+        botId: run.bot_id,
+        runId: run.id,
+        status,
+        taskId: current?.task_id ?? null,
+        error: extra.error ?? null
+      });
+    }
+  }
+
+  private emitRun(runId: string, botId: string) {
+    const row = daemonDb.getBotRun(runId);
+    if (!row) return;
+    this.hooks.emit({ type: "bot.run.updated", botId, runId, status: row.status, taskId: row.task_id });
+  }
+
+  public cancel(runId: string): BotRun {
+    const run = daemonDb.getBotRun(runId);
+    if (!run) throw new Error("运行不存在");
+    if (TERMINAL.has(run.status)) return runView(run);
+    if (run.task_id) this.hooks.cancelTask(run.task_id);
+    // 对尚未创建任务的 queued/启动失败路径也立即终结；已有任务由 task.finished 幂等收尾。
+    if (!run.task_id) {
+      daemonDb.updateBotRun(runId, { status: "cancelled", error: "运行已取消" });
+      this.finishAutomation(run, "cancelled", { error: "运行已取消" });
+      this.emitRun(runId, run.bot_id);
+    }
+    return runView(daemonDb.getBotRun(runId)!);
+  }
+
+  public retry(runId: string): BotRun {
+    const old = daemonDb.getBotRun(runId);
+    if (!old) throw new Error("运行不存在");
+    if (!TERMINAL.has(old.status)) throw new Error("运行尚未结束，不能重试");
+    // 只复用运行记录中的所有者指令；externalEvent 不持久化到 prompt，因此不会重放旧事件正文。
+    const result = this.trigger({ automationId: old.automation_id, source: "manual", prompt: old.prompt });
+    return result.run;
+  }
+
+  public webhookStatus(): BotWebhookStatus | null {
+    return this.hooks.webhookStatus?.() ?? null;
+  }
+}

@@ -75,8 +75,8 @@ function CodeBlock({
         >
           {copied ? (
             <>
-              <Check className="h-3 w-3 text-emerald-600" />
-              <span className="text-emerald-700">已复制</span>
+              <Check className="h-3 w-3 text-[color:var(--success-fg)]" />
+              <span className="text-[color:var(--success-fg)]">已复制</span>
             </>
           ) : (
             <>

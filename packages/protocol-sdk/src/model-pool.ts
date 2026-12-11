@@ -193,6 +193,8 @@ export interface TaskModelOption {
   actualModelName: string;
   /** 所属逻辑模型 id（待激活条目也带上，便于界面判断激活状态） */
   logicalModelId?: string;
+  /** 第三方进程 Provider 的来源限定插件 ID；官方/普通 BYOK 通道无此字段。 */
+  providerId?: string;
   /** 完整上游型号。官方通道的 actualModelName 是云网关请求所用的目录 ID。 */
   upstreamModelIds?: string[];
   capabilities: ModelCapability[];

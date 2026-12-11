@@ -6,6 +6,8 @@
  */
 export interface ApprovalDecision {
   approved: boolean;
+  /** 插件工具授权范围；普通内置工具不使用。缺省按 once 处理。 */
+  scope?: "once" | "session" | "plugin-version";
   /** 用户编辑后的最终文件内容；缺省表示按提案原样执行 */
   content?: string;
   /** 拒绝时附带的审阅意见（行级批注汇总）：原样回灌给模型，让它据此重做而不是只收到一句「已拒绝」 */

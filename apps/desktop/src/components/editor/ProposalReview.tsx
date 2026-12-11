@@ -10,6 +10,10 @@ import { DiffView } from "../DiffView";
 interface ProposalReviewProps {
   proposal: FileProposal;
   theme: EditorTheme;
+  /** 右侧窄 Dock：默认行内 Diff，隐藏长说明与次要文字 */
+  compact?: boolean;
+  /** 位于右侧 Dock 后台标签时为 false：保留审阅状态，但不劫持全局按键 */
+  active?: boolean;
   disabled?: boolean;
   /** 正在提交审批决定（approve / reject） */
   busy?: "approve" | "reject";
@@ -29,11 +33,11 @@ interface LoadedState {
  * 左原文、右结果；可**逐块**勾选要接受的 hunk，右栏实时反映合并结果。
  * 接受时把合并后的完整内容一并回传，由引擎在丢失更新校验后落盘。
  */
-export function ProposalReview({ proposal, theme, disabled, busy, onResolve, onClose }: ProposalReviewProps) {
+export function ProposalReview({ proposal, theme, compact = false, active = true, disabled, busy, onResolve, onClose }: ProposalReviewProps) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const diffRef = useRef<monaco.editor.IStandaloneDiffEditor | null>(null);
   const [state, setState] = useState<LoadedState>({ loading: true, error: null, original: "" });
-  const [sideBySide, setSideBySide] = useState(true);
+  const [sideBySide, setSideBySide] = useState(!compact);
   const [annotate, setAnnotate] = useState(false);
   const [accepted, setAccepted] = useState<boolean[]>([]);
   const disabledRef = useRef(disabled);
@@ -110,8 +114,11 @@ export function ProposalReview({ proposal, theme, disabled, busy, onResolve, onC
     const suffix = `${encodeURIComponent(proposal.filePath)}/${Date.now()}`;
     const originalModel = monaco.editor.createModel(state.original, language, monaco.Uri.parse(`inmemory://proposal/${suffix}/base`));
     const modifiedModel = monaco.editor.createModel(proposed, language, monaco.Uri.parse(`inmemory://proposal/${suffix}/next`));
-    diff.setModel({ original: originalModel, modified: modifiedModel });
+    const model = { original: originalModel, modified: modifiedModel };
+    diff.setModel(model);
     return () => {
+      // 先解除引用再 dispose，避免 Monaco 的异步语言服务仍按 URI 查找已销毁模型
+      if (diff.getModel() === model) diff.setModel(null);
       originalModel.dispose();
       modifiedModel.dispose();
     };
@@ -124,6 +131,7 @@ export function ProposalReview({ proposal, theme, disabled, busy, onResolve, onC
   // 审阅期间 ⌘⏎ 通过、Esc 关闭；批注输入框内与批注模式下不抢按键
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (!active) return;
       const target = e.target as HTMLElement | null;
       if (target?.tagName === "INPUT" || target?.tagName === "TEXTAREA") return;
       if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
@@ -135,7 +143,7 @@ export function ProposalReview({ proposal, theme, disabled, busy, onResolve, onC
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [onResolve, onClose, proposed, annotate]);
+  }, [onResolve, onClose, proposed, annotate, active]);
 
   const canDiff = !state.loading && !state.error && proposed !== null;
   const partial = hunks.length > 1 && acceptedCount !== hunks.length;
@@ -145,7 +153,7 @@ export function ProposalReview({ proposal, theme, disabled, busy, onResolve, onC
   };
 
   return (
-    <div className="review-pane">
+    <div className={`review-pane${compact ? " review-pane-compact" : ""}`}>
       <div className="review-head">
         <ShieldAlert size={15} color="var(--amber)" />
         <div className="review-title">
@@ -246,9 +254,9 @@ export function ProposalReview({ proposal, theme, disabled, busy, onResolve, onC
 
       <div className="review-actions">
         <span className="review-hint-inline">
-          {partial
+          {!compact && (partial
             ? `只写入选中的 ${acceptedCount}/${hunks.length} 块，未选中的保持磁盘原样。`
-            : "接受后立即写盘；拒绝则回传给专家重新规划。"}
+            : "接受后立即写盘；拒绝则回传给专家重新规划。")}
         </span>
         <button type="button" className="btn" onClick={() => onResolve(false)} disabled={disabled || Boolean(busy)}>
           {busy === "reject" ? <Loader2 size={13} className="spin" /> : <X size={13} />}

@@ -1,12 +1,13 @@
-import type {
-  BillingLedgerRow,
-  BillingOrder,
-  BillingOverview,
-  BillingPlan,
-  BillingRedeemResult,
-  BillingUsageRow,
-  CloudSession,
-  CloudUserProfile
+import {
+  CLOUD_ERRORS,
+  type BillingLedgerRow,
+  type BillingOrder,
+  type BillingOverview,
+  type BillingPlan,
+  type BillingRedeemResult,
+  type BillingUsageRow,
+  type CloudSession,
+  type CloudUserProfile
 } from "@myagent/protocol-sdk";
 import { webConfig } from "./app-config";
 import { clearCloudSession, loadCloudSession, notifyCloudSessionChanged, saveCloudSession } from "./cloud-session";
@@ -71,19 +72,32 @@ export const cloudApi = {
   billingOrders: (token: string) => request<{ orders: BillingOrder[] }>("/v1/billing/orders", { token })
 };
 
-/** 取有效 accessToken：临期（<60s）自动用 refreshToken 静默续期 */
+let refreshInFlight: { refreshToken: string; promise: Promise<string> } | null = null;
+
+/** 取有效 accessToken：临期（<60s）自动用 refreshToken 静默续期；并发调用共享一次旋转。 */
 export async function ensureAccessToken(): Promise<string> {
   const session = loadCloudSession();
   if (!session) throw new CloudApiError(-33006, "尚未登录云端账号");
   if (session.accessExpiresAt - 60_000 > Date.now()) return session.accessToken;
-  try {
-    const next = await cloudApi.refresh(session.refreshToken);
+  if (refreshInFlight?.refreshToken === session.refreshToken) return refreshInFlight.promise;
+
+  const promise = cloudApi.refresh(session.refreshToken).then((next) => {
     saveCloudSession(next);
     return next.accessToken;
+  });
+  refreshInFlight = { refreshToken: session.refreshToken, promise };
+
+  try {
+    return await promise;
   } catch (err) {
-    clearCloudSession();
-    notifyCloudSessionChanged(); // 会话彻底失效：工作台回到访客态并提示重新登录
+    // 网络错误、限流或服务端故障不代表凭证失效；只有明确的 refresh token 错误才清除会话。
+    if (err instanceof CloudApiError && err.code === CLOUD_ERRORS.INVALID_REFRESH_TOKEN) {
+      clearCloudSession();
+      notifyCloudSessionChanged(); // 会话彻底失效：工作台回到访客态并提示重新登录
+    }
     throw err;
+  } finally {
+    if (refreshInFlight?.promise === promise) refreshInFlight = null;
   }
 }
 

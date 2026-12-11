@@ -13,9 +13,19 @@ export function SectionHeader({ title, desc }: { title: string; desc?: string })
   );
 }
 
-export function Card({ title, right, children }: { title?: string; right?: React.ReactNode; children: React.ReactNode }) {
+export function Card({
+  title,
+  right,
+  children,
+  className = ""
+}: {
+  title?: string;
+  right?: React.ReactNode;
+  children: React.ReactNode;
+  className?: string;
+}) {
   return (
-    <section className="mb-4 rounded-xl border border-line bg-subtle p-4.5">
+    <section className={`mb-4 rounded-xl border border-line bg-subtle p-4.5 ${className}`}>
       {(title || right) && (
         <div className="mb-3 flex items-center justify-between gap-2">
           {title && <h3 className="m-0 text-sm font-semibold text-fg">{title}</h3>}
@@ -40,12 +50,20 @@ export function Row({
   stacked?: boolean;
 }) {
   return (
-    <div className={`gap-3 border-t border-line py-2.5 first:border-t-0 ${stacked ? "flex flex-col items-stretch" : "flex items-center"}`}>
-      <div className={stacked ? "" : "min-w-0 flex-1"}>
+    <div
+      className={`gap-x-3 gap-y-2 border-t border-line py-2.5 first:border-t-0 ${
+        stacked ? "flex flex-col items-stretch" : "flex flex-wrap items-center justify-between"
+      }`}
+    >
+      <div className={stacked ? "min-w-0" : "min-w-0 flex-1 basis-40"}>
         <div className="text-[12.5px] text-fg">{label}</div>
         {desc && <div className="mt-0.5 text-[11.5px] leading-[1.5] text-fg-faint">{desc}</div>}
       </div>
-      {children && <div className={stacked ? "" : "flex shrink-0 items-center gap-2"}>{children}</div>}
+      {children && (
+        <div className={stacked ? "" : "flex max-w-full shrink-0 flex-wrap items-center justify-end gap-2"}>
+          {children}
+        </div>
+      )}
     </div>
   );
 }
@@ -88,7 +106,7 @@ export function Segmented<T extends string>({
   disabled?: boolean;
 }) {
   return (
-    <div className="inline-flex overflow-hidden rounded-lg border border-line-strong">
+    <div className="inline-flex max-w-full flex-wrap overflow-hidden rounded-lg border border-line-strong">
       {options.map(([id, label], index) => (
         <button
           type="button"
@@ -152,7 +170,8 @@ export function Button({
   variant = "outline",
   disabled,
   busy,
-  type = "button"
+  type = "button",
+  title
 }: {
   children: React.ReactNode;
   onClick?: () => void;
@@ -160,6 +179,7 @@ export function Button({
   disabled?: boolean;
   busy?: boolean;
   type?: "button" | "submit";
+  title?: string;
 }) {
   const tone =
     variant === "primary"
@@ -170,6 +190,7 @@ export function Button({
   return (
     <button
       type={type}
+      title={title}
       onClick={onClick}
       disabled={disabled || busy}
       className={`flex shrink-0 items-center justify-center gap-1.5 rounded-full px-3 py-1.5 text-[12.5px] font-medium disabled:opacity-50 ${tone}`}

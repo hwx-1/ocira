@@ -5,10 +5,14 @@
   "type": "module",
   "main": "./dist/index.js",
   "scripts": {
+    "experts:catalog": "node scripts/generate-expert-catalog.mjs",
+    "predev": "node scripts/generate-expert-catalog.mjs",
+    "prebuild": "node scripts/generate-expert-catalog.mjs",
+    "pretypecheck": "node scripts/generate-expert-catalog.mjs",
     "dev": "tsx watch src/index.ts",
     "build": "tsc",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run",
+    "test": "vitest run --dir src",
     "service": "node scripts/service.mjs",
     "service:win": "node scripts/service-win.mjs"
   },

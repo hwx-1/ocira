@@ -18,6 +18,8 @@ export function useChat(enabled: boolean) {
   const activeIdRef = useRef(activeId);
   activeIdRef.current = activeId;
   const chatIdRef = useRef<string | null>(null);
+  /** 请求已发出、但 chatId 尚未回到前端：这期间到达的 chat.* 事件也必须接收 */
+  const sendingRef = useRef(false);
   const streamingRef = useRef(streaming);
   streamingRef.current = streaming;
 
@@ -62,7 +64,16 @@ export function useChat(enabled: boolean) {
     const unsub = daemonRpc.onEvent((ev) => {
       const type = String(ev.type ?? "");
       if (!type.startsWith("chat.")) return;
-      if (String(ev.chatId ?? "") !== chatIdRef.current) return;
+      // 引擎会在同一批 stdout 里连续写出 chat.send 响应与首批 delta/done，
+      // 事件可能先于 invoke 响应到达；此时 chatId 还没回到前端，不能丢弃。
+      const eventChatId = typeof ev.chatId === "string" ? ev.chatId : "";
+      if (chatIdRef.current) {
+        if (eventChatId && eventChatId !== chatIdRef.current) return;
+      } else {
+        if (!sendingRef.current) return;
+        // 先到的事件直接认领本轮 chatId，后续响应/取消都以它为准
+        if (eventChatId) chatIdRef.current = eventChatId;
+      }
       const sessionId = typeof ev.sessionId === "string" ? ev.sessionId : activeIdRef.current;
 
       if (type === "chat.delta") {
@@ -80,6 +91,7 @@ export function useChat(enabled: boolean) {
       }
       if (type === "chat.done") {
         setStreaming(false);
+        sendingRef.current = false;
         chatIdRef.current = null;
         if (sessionId) {
           setActiveId(sessionId);
@@ -89,6 +101,7 @@ export function useChat(enabled: boolean) {
       }
       if (type === "chat.error") {
         setStreaming(false);
+        sendingRef.current = false;
         chatIdRef.current = null;
         setError(String(ev.message ?? "对话失败"));
         setMessages((prev) => (prev[prev.length - 1]?.id === -1 ? prev.slice(0, -1) : prev));
@@ -106,6 +119,9 @@ export function useChat(enabled: boolean) {
       if (!trimmed && images.length === 0) return;
       setError(null);
       setStreaming(true);
+      // 新一轮对话：chatId 由响应或首批事件回填，事件先到也能被认领
+      chatIdRef.current = null;
+      sendingRef.current = true;
 
       const content =
         images.length > 0
@@ -134,10 +150,13 @@ export function useChat(enabled: boolean) {
           sessionId: activeIdRef.current ?? undefined,
           preferredModelId: preferredModelId || undefined
         });
-        chatIdRef.current = res.chatId;
+        // 极快的整段回复可能在响应前就推完 delta/done，此时不再回填已结束的 chatId
+        if (sendingRef.current) chatIdRef.current = res.chatId;
         setActiveId(res.sessionId);
       } catch (err) {
         setStreaming(false);
+        sendingRef.current = false;
+        chatIdRef.current = null;
         setError(err instanceof Error ? err.message : String(err));
         setMessages((prev) => (prev[prev.length - 1]?.id === -2 ? prev.slice(0, -1) : prev));
       }

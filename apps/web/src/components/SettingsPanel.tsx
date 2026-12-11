@@ -1,76 +1,348 @@
 "use client";
 
-import { useEffect, useState } from "react";
-import { Monitor } from "lucide-react";
-import type { FontSizePref, WebPrefs } from "@/lib/prefs";
+import { useEffect, useRef, useState } from "react";
+import {
+  ArrowLeft,
+  Check,
+  Keyboard,
+  Monitor,
+  Moon,
+  Palette,
+  Sun,
+  UserRound,
+  type LucideIcon
+} from "lucide-react";
+import { loadCloudSession } from "@/lib/cloud-session";
+import type { FontSizePref, SendShortcutPref, ThemePref, WebPrefs } from "@/lib/prefs";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 
 interface SettingsPanelProps {
   prefs: WebPrefs;
+  signedIn: boolean;
   onSavePrefs: (prefs: WebPrefs) => void;
+  onLogin: () => void;
+  onGoAccount: () => void;
 }
 
-const FONT_SIZES: { value: FontSizePref; label: string }[] = [
-  { value: "s", label: "紧凑" },
-  { value: "m", label: "标准" },
-  { value: "l", label: "宽松" }
+const FONT_SIZES: { value: FontSizePref; label: string; className: string }[] = [
+  { value: "s", label: "紧凑", className: "text-xs" },
+  { value: "m", label: "标准", className: "text-sm" },
+  { value: "l", label: "宽松", className: "text-base" }
 ];
 
-/** 个人设置：昵称 + 界面字号 */
-export function SettingsPanel({ prefs, onSavePrefs }: SettingsPanelProps) {
+const THEMES: { value: ThemePref; label: string; icon: LucideIcon }[] = [
+  { value: "system", label: "系统", icon: Monitor },
+  { value: "light", label: "浅色", icon: Sun },
+  { value: "dark", label: "深色", icon: Moon }
+];
+
+const SEND_SHORTCUTS: {
+  value: SendShortcutPref;
+  title: string;
+  description: string;
+  keys: string;
+}[] = [
+  {
+    value: "enter",
+    title: "Enter 发送",
+    description: "Shift + Enter 换行",
+    keys: "Enter"
+  },
+  {
+    value: "modEnter",
+    title: "⌘ / Ctrl + Enter 发送",
+    description: "Enter 直接换行，适合输入较长内容",
+    keys: "⌘ / Ctrl ↵"
+  }
+];
+
+const SECTIONS: { id: "profile" | "appearance" | "conversation"; label: string; icon: LucideIcon }[] = [
+  { id: "profile", label: "个人资料", icon: UserRound },
+  { id: "appearance", label: "外观", icon: Palette },
+  { id: "conversation", label: "对话", icon: Keyboard }
+];
+
+function SettingsSection({
+  id,
+  title,
+  description,
+  children
+}: {
+  id: string;
+  title: string;
+  description: string;
+  children: React.ReactNode;
+}) {
+  return (
+    <section id={`settings-${id}`} aria-labelledby={`settings-${id}-title`} className="scroll-mt-4">
+      <Card>
+        <CardHeader className="space-y-1 p-4 pb-3 sm:p-5 sm:pb-3">
+          <CardTitle id={`settings-${id}-title`} className="text-sm font-semibold">
+            {title}
+          </CardTitle>
+          <CardDescription className="text-caption leading-5">{description}</CardDescription>
+        </CardHeader>
+        <CardContent className="p-4 pt-0 sm:p-5 sm:pt-0">{children}</CardContent>
+      </Card>
+    </section>
+  );
+}
+
+/** 个人设置：云端只读资料 + 本机昵称、外观与真实生效的对话偏好。 */
+export function SettingsPanel({ prefs, signedIn, onSavePrefs, onLogin, onGoAccount }: SettingsPanelProps) {
   const [nickname, setNickname] = useState(prefs.nickname);
+  const [nicknameSaved, setNicknameSaved] = useState(false);
+  const [activeSection, setActiveSection] = useState<(typeof SECTIONS)[number]["id"]>("profile");
+  const saveTimer = useRef<number | null>(null);
+  const sessionUser = signedIn ? loadCloudSession()?.user : null;
+  const nicknameDirty = nickname.trim() !== prefs.nickname;
 
   useEffect(() => {
     setNickname(prefs.nickname);
   }, [prefs.nickname]);
 
-  return (
-    <div className="mx-auto max-w-3xl space-y-4 px-4 py-6">
-      <Card>
-        <CardHeader className="pb-2">
-          <CardTitle className="flex items-center gap-2 text-sm">
-            <Monitor className="h-4 w-4" />
-            个人偏好
-          </CardTitle>
-        </CardHeader>
-        <CardContent className="space-y-4">
-          <div className="space-y-1.5">
-            <label htmlFor="pref-nickname" className="text-caption font-medium">
-              昵称
-            </label>
-            <div className="flex gap-2">
-              <Input
-                id="pref-nickname"
-                value={nickname}
-                onChange={(e) => setNickname(e.target.value)}
-                placeholder="用于工作台显示，可留空"
-                className="max-w-xs"
-              />
-              <Button size="sm" variant="secondary" onClick={() => onSavePrefs({ ...prefs, nickname: nickname.trim() })}>
-                保存
-              </Button>
-            </div>
-          </div>
+  useEffect(() => {
+    if (!nicknameSaved) return;
+    saveTimer.current = window.setTimeout(() => setNicknameSaved(false), 2200);
+    return () => {
+      if (saveTimer.current !== null) window.clearTimeout(saveTimer.current);
+    };
+  }, [nicknameSaved]);
 
-          <div className="space-y-1.5">
-            <span className="block text-caption font-medium">界面字号</span>
-            <div className="flex gap-2">
-              {FONT_SIZES.map((s) => (
-                <Button
-                  key={s.value}
-                  size="sm"
-                  variant={prefs.fontSize === s.value ? "default" : "secondary"}
-                  onClick={() => onSavePrefs({ ...prefs, fontSize: s.value })}
-                >
-                  {s.label}
+  const scrollToSection = (id: (typeof SECTIONS)[number]["id"]) => {
+    setActiveSection(id);
+    document.getElementById(`settings-${id}`)?.scrollIntoView({
+      behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth",
+      block: "start"
+    });
+  };
+
+  const saveNickname = () => {
+    if (!nicknameDirty) return;
+    onSavePrefs({ ...prefs, nickname: nickname.trim() });
+    setNicknameSaved(true);
+  };
+
+  return (
+    <div className="mx-auto w-full max-w-4xl px-4 py-6 sm:px-6 sm:py-8">
+      <header className="mb-5 flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h1 className="text-xl font-semibold tracking-tight">个人设置</h1>
+          <p className="mt-1 text-caption text-muted-foreground">只调整当前浏览器中的显示与输入方式</p>
+        </div>
+        <Button variant="outline" size="sm" onClick={onGoAccount} className="gap-1.5">
+          <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
+          打开个人主页
+        </Button>
+      </header>
+
+      <div className="grid min-w-0 gap-4 md:grid-cols-[152px_minmax(0,1fr)] md:gap-6">
+        <nav
+          aria-label="设置分组"
+          className="flex gap-1 overflow-x-auto rounded-xl border border-border bg-card p-1 md:sticky md:top-6 md:self-start md:flex-col md:overflow-visible"
+        >
+          {SECTIONS.map(({ id, label, icon: Icon }) => (
+            <button
+              key={id}
+              type="button"
+              aria-current={activeSection === id ? "location" : undefined}
+              onClick={() => scrollToSection(id)}
+              className={`flex shrink-0 items-center gap-2 rounded-lg px-3 py-2 text-left text-caption font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring md:w-full ${
+                activeSection === id
+                  ? "bg-secondary text-foreground"
+                  : "text-muted-foreground hover:bg-surface hover:text-foreground"
+              }`}
+            >
+              <Icon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              {label}
+            </button>
+          ))}
+        </nav>
+
+        <div className="min-w-0 space-y-4">
+          <SettingsSection
+            id="profile"
+            title="个人资料"
+            description="云端账号信息由登录账号决定，网页端不提供公开社交资料。"
+          >
+            {signedIn ? (
+              <dl className="space-y-2.5 rounded-lg border border-border bg-surface/50 p-3 text-caption">
+                <div className="flex flex-col gap-0.5 sm:flex-row sm:items-center sm:gap-4">
+                  <dt className="w-20 shrink-0 text-muted-foreground">云端名称</dt>
+                  <dd className="min-w-0 break-words font-medium text-foreground">{sessionUser?.displayName || "云端用户"}</dd>
+                </div>
+                <div className="flex flex-col gap-0.5 sm:flex-row sm:items-center sm:gap-4">
+                  <dt className="w-20 shrink-0 text-muted-foreground">邮箱</dt>
+                  <dd className="min-w-0 break-all text-foreground-secondary">{sessionUser?.email || "—"}</dd>
+                </div>
+                <div className="flex flex-col gap-0.5 sm:flex-row sm:items-center sm:gap-4">
+                  <dt className="w-20 shrink-0 text-muted-foreground">验证状态</dt>
+                  <dd>
+                    {sessionUser?.emailVerified ? (
+                      <Badge variant="success">邮箱已验证</Badge>
+                    ) : (
+                      <Badge variant="warning">邮箱未验证</Badge>
+                    )}
+                  </dd>
+                </div>
+              </dl>
+            ) : (
+              <div className="flex flex-col items-start gap-3 rounded-lg border border-border bg-surface/50 p-3 sm:flex-row sm:items-center sm:justify-between">
+                <p className="text-caption text-muted-foreground">登录后可查看云端名称、邮箱与验证状态。</p>
+                <Button size="sm" variant="outline" onClick={onLogin} className="shrink-0">
+                  登录 / 注册
                 </Button>
-              ))}
-            </div>
-          </div>
-        </CardContent>
-      </Card>
+              </div>
+            )}
+
+            <form
+              className="mt-4 border-t border-border pt-4"
+              onSubmit={(event) => {
+                event.preventDefault();
+                saveNickname();
+              }}
+            >
+              <label htmlFor="pref-nickname" className="text-caption font-medium text-foreground">
+                本地昵称
+              </label>
+              <p className="mt-1 text-caption leading-5 text-muted-foreground">
+                用于当前浏览器的个人主页头像展示，不会修改云端 displayName，也不会同步到其他设备。
+              </p>
+              <div className="mt-2.5 flex flex-col gap-2 sm:flex-row">
+                <Input
+                  id="pref-nickname"
+                  value={nickname}
+                  onChange={(event) => {
+                    setNickname(event.target.value);
+                    setNicknameSaved(false);
+                  }}
+                  placeholder="留空则使用云端名称或邮箱首字母"
+                  maxLength={32}
+                  autoComplete="off"
+                  className="h-9 max-w-sm"
+                />
+                <Button type="submit" size="sm" disabled={!nicknameDirty} className="h-9 shrink-0">
+                  保存昵称
+                </Button>
+              </div>
+              <div className="mt-2 min-h-[18px]" aria-live="polite">
+                {nicknameSaved && !nicknameDirty && (
+                  <span className="inline-flex items-center gap-1 text-caption text-[color:var(--success-fg)]">
+                    <Check className="h-3 w-3" aria-hidden="true" />
+                    已保存，主页头像立即更新
+                  </span>
+                )}
+              </div>
+            </form>
+          </SettingsSection>
+
+          <SettingsSection id="appearance" title="外观" description="主题与字号立即生效；字号仅缩放当前工作台。">
+            <fieldset>
+              <legend className="mb-2 text-caption font-medium text-foreground">主题</legend>
+              <div className="grid grid-cols-3 gap-2">
+                {THEMES.map(({ value, label, icon: Icon }) => {
+                  const selected = prefs.theme === value;
+                  return (
+                    <button
+                      key={value}
+                      type="button"
+                      aria-pressed={selected}
+                      onClick={() => onSavePrefs({ ...prefs, theme: value })}
+                      className={`flex h-9 items-center justify-center gap-1.5 rounded-lg border px-2 text-caption font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background ${
+                        selected
+                          ? "border-foreground/30 bg-secondary text-foreground"
+                          : "border-border bg-background text-muted-foreground hover:bg-surface hover:text-foreground"
+                      }`}
+                    >
+                      <Icon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                      <span className="truncate">{label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+              <p className="mt-1.5 text-caption text-muted-foreground">
+                {prefs.theme === "system" ? "跟随操作系统的浅色或深色外观。" : `当前固定使用${prefs.theme === "dark" ? "深色" : "浅色"}外观。`}
+              </p>
+            </fieldset>
+
+            <fieldset className="mt-5 border-t border-border pt-4">
+              <legend className="mb-2 text-caption font-medium text-foreground">界面字号</legend>
+              <div className="grid grid-cols-3 gap-2">
+                {FONT_SIZES.map(({ value, label, className }) => {
+                  const selected = prefs.fontSize === value;
+                  return (
+                    <button
+                      key={value}
+                      type="button"
+                      aria-pressed={selected}
+                      onClick={() => onSavePrefs({ ...prefs, fontSize: value })}
+                      className={`flex h-12 items-center justify-center gap-2 rounded-lg border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background ${
+                        selected
+                          ? "border-foreground/30 bg-secondary text-foreground"
+                          : "border-border bg-background text-muted-foreground hover:bg-surface hover:text-foreground"
+                      }`}
+                    >
+                      <span className={`${className} font-semibold`} aria-hidden="true">
+                        A
+                      </span>
+                      <span className="text-caption font-medium">{label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </fieldset>
+          </SettingsSection>
+
+          <SettingsSection
+            id="conversation"
+            title="对话"
+            description="选择输入框的发送方式；中文输入法组词期间的 Enter 不会发送消息。"
+          >
+            <fieldset>
+              <legend className="mb-2 text-caption font-medium text-foreground">发送方式</legend>
+              <div className="space-y-2">
+                {SEND_SHORTCUTS.map((option) => {
+                  const selected = prefs.sendShortcut === option.value;
+                  return (
+                    <button
+                      key={option.value}
+                      type="button"
+                      aria-pressed={selected}
+                      onClick={() => onSavePrefs({ ...prefs, sendShortcut: option.value })}
+                      className={`flex w-full items-center gap-3 rounded-lg border p-3 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background ${
+                        selected ? "border-foreground/30 bg-secondary/60" : "border-border bg-background hover:bg-surface"
+                      }`}
+                    >
+                      <span
+                        className={`grid h-4 w-4 shrink-0 place-items-center rounded-full border ${
+                          selected ? "border-foreground" : "border-border-strong"
+                        }`}
+                        aria-hidden="true"
+                      >
+                        {selected && <span className="h-2 w-2 rounded-full bg-foreground" />}
+                      </span>
+                      <span className="min-w-0 flex-1">
+                        <span className="block text-body font-medium text-foreground">{option.title}</span>
+                        <span className="mt-0.5 block text-caption text-muted-foreground">{option.description}</span>
+                      </span>
+                      <kbd className="hidden shrink-0 rounded-md border border-border bg-surface px-2 py-1 font-sans text-[11px] text-muted-foreground sm:block">
+                        {option.keys}
+                      </kbd>
+                    </button>
+                  );
+                })}
+              </div>
+            </fieldset>
+          </SettingsSection>
+
+          <p className="px-1 pb-2 text-caption leading-5 text-muted-foreground">
+            以上偏好保存在当前浏览器的 localStorage 中；清除网站数据后会恢复默认设置。
+          </p>
+        </div>
+      </div>
     </div>
   );
 }

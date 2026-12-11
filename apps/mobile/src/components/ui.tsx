@@ -383,7 +383,8 @@ export function Button({
   disabled,
   loading,
   icon: Icon,
-  style
+  style,
+  accessibilityLabel
 }: {
   label: string;
   onPress: () => void;
@@ -393,6 +394,7 @@ export function Button({
   loading?: boolean;
   icon?: IconComponent;
   style?: StyleProp<ViewStyle>;
+  accessibilityLabel?: string;
 }) {
   const { theme } = useTheme();
 
@@ -417,7 +419,7 @@ export function Button({
 
   return (
     <PressableScale
-      accessibilityLabel={label}
+      accessibilityLabel={accessibilityLabel ?? label}
       disabled={inactive}
       onPress={onPress}
       containerStyle={style}
@@ -711,6 +713,7 @@ export function Segmented<T extends string>({
           <Pressable
             key={option.value}
             accessibilityRole="tab"
+            accessibilityLabel={option.label}
             accessibilityState={{ selected: active }}
             onPress={() => {
               void Haptics.selectionAsync();

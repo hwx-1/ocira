@@ -1,8 +1,11 @@
 import type Database from "better-sqlite3";
 import { createRequire } from "node:module";
-import type { TaskModelChoice } from "@myagent/protocol-sdk";
+import path from "node:path";
+import type { BotApprovalMode, BotRunStatus, BotTriggerType, BotWebhookFilter, TaskModelChoice } from "@myagent/protocol-sdk";
 import { daemonConfig } from "../config.js";
 import type { TaskModelSelection } from "../orchestrator/dag-engine.js";
+import { PluginRegistryStore } from "../plugin-registry/store.js";
+import { createPluginMigrationBackup } from "../plugin-registry/backup.js";
 
 const nodeRequire = createRequire(import.meta.url);
 
@@ -118,10 +121,21 @@ class DaemonDatabase {
   constructor(dbPath: string) {
     this.db = openDatabase(dbPath);
     this.db.pragma("journal_mode = WAL");
+    const pluginTable = this.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='plugin_v2_records'").get();
+    if (!pluginTable) {
+      const backup = createPluginMigrationBackup({ dbPath, homeDir: daemonConfig.homeDir });
+      if (backup) console.log(`[Plugins] 首次迁移前已备份数据库: ${backup.directory}`);
+    }
     this.initSchema();
   }
 
   private initSchema() {
+    // 所有 CREATE/ALTER/回填与 plugin_v2 建表在同一事务内：任一步失败都回到旧 schema。
+    // 注意：VACUUM、PRAGMA journal_mode 等事务外操作不得放入 initSchemaInTransaction。
+    this.db.transaction(() => this.initSchemaInTransaction())();
+  }
+
+  private initSchemaInTransaction() {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS sessions (
         id TEXT PRIMARY KEY,
@@ -342,6 +356,7 @@ class DaemonDatabase {
         expert_id TEXT,
         attachment_ids TEXT NOT NULL DEFAULT '[]',
         model_choice TEXT,
+        sort_order INTEGER,
         created_at INTEGER NOT NULL
       );
 
@@ -459,6 +474,69 @@ class DaemonDatabase {
 
       CREATE INDEX IF NOT EXISTS idx_run_tasks_run ON run_tasks(run_id, created_at);
       CREATE INDEX IF NOT EXISTS idx_run_tasks_retry ON run_tasks(retry_of);
+
+      CREATE TABLE IF NOT EXISTS bot_automations (
+        id TEXT PRIMARY KEY,
+        bot_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        prompt TEXT NOT NULL,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        trigger_type TEXT NOT NULL,
+        project_path TEXT,
+        isolation TEXT NOT NULL DEFAULT 'worktree',
+        schedule TEXT,
+        timezone TEXT NOT NULL DEFAULT 'Asia/Shanghai',
+        next_run_at INTEGER,
+        last_run_at INTEGER,
+        last_run_status TEXT,
+        webhook_token TEXT UNIQUE,
+        webhook_signing_key TEXT,
+        webhook_filter TEXT NOT NULL DEFAULT '{}',
+        require_signature INTEGER NOT NULL DEFAULT 1,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_bot_automations_bot ON bot_automations(bot_id, created_at);
+      CREATE INDEX IF NOT EXISTS idx_bot_automations_due ON bot_automations(enabled, trigger_type, next_run_at);
+
+      CREATE TABLE IF NOT EXISTS bot_runs (
+        id TEXT PRIMARY KEY,
+        automation_id TEXT NOT NULL,
+        bot_id TEXT NOT NULL,
+        trigger_type TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'queued',
+        scheduled_key TEXT,
+        delivery_id TEXT,
+        event_name TEXT,
+        task_id TEXT,
+        worker_id TEXT,
+        project_path TEXT,
+        prompt TEXT NOT NULL,
+        result TEXT,
+        error TEXT,
+        created_at INTEGER NOT NULL,
+        started_at INTEGER,
+        finished_at INTEGER,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_bot_runs_bot ON bot_runs(bot_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_bot_runs_automation ON bot_runs(automation_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_bot_runs_task ON bot_runs(task_id);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_bot_runs_schedule
+        ON bot_runs(automation_id, scheduled_key) WHERE scheduled_key IS NOT NULL;
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_bot_runs_delivery
+        ON bot_runs(automation_id, delivery_id) WHERE delivery_id IS NOT NULL;
+
+      CREATE TABLE IF NOT EXISTS bot_webhook_deliveries (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        automation_id TEXT NOT NULL,
+        delivery_id TEXT NOT NULL,
+        request_hash TEXT,
+        run_id TEXT,
+        status TEXT NOT NULL,
+        received_at INTEGER NOT NULL,
+        UNIQUE(automation_id, delivery_id)
+      );
     `);
 
     // 迁移：老库的 model_endpoints 补充 extra_config 列（Azure/Bedrock 附加凭据 JSON）
@@ -509,10 +587,30 @@ class DaemonDatabase {
     if (!memCols.some((c) => c.name === "bot_id")) {
       this.db.exec("ALTER TABLE memories ADD COLUMN bot_id TEXT");
     }
-    // 迁移：usage_logs 补充来源列（用量分析按入口拆分；老数据按 trace_id 前缀回填）
-    const usageCols = this.db.prepare("PRAGMA table_info(usage_logs)").all() as { name: string }[];
-    if (!usageCols.some((c) => c.name === "source")) {
-      this.db.exec("ALTER TABLE usage_logs ADD COLUMN source TEXT");
+    // 极旧/受损副本可能只有 id/trace_id；逐列补齐，避免 models.snapshot 的用量查询令 Daemon 启动崩溃。
+    // 旧行没有的计量字段使用 0/unknown，不虚构 token 或费用。
+    const usageCols = new Set(
+      (this.db.prepare("PRAGMA table_info(usage_logs)").all() as { name: string }[]).map((column) => column.name)
+    );
+    const usageMigrations: Array<[string, string]> = [
+      ["expert_id", "TEXT NOT NULL DEFAULT 'legacy'"],
+      ["logical_model_id", "TEXT NOT NULL DEFAULT 'unknown'"],
+      ["endpoint_id", "TEXT NOT NULL DEFAULT 'legacy'"],
+      ["input_tokens", "INTEGER NOT NULL DEFAULT 0"],
+      ["cached_input_tokens", "INTEGER NOT NULL DEFAULT 0"],
+      ["output_tokens", "INTEGER NOT NULL DEFAULT 0"],
+      ["latency_ms", "INTEGER NOT NULL DEFAULT 0"],
+      ["is_success", "INTEGER NOT NULL DEFAULT 1"],
+      ["created_at", "INTEGER NOT NULL DEFAULT 0"],
+      ["source", "TEXT"]
+    ];
+    const sourceWasMissing = !usageCols.has("source");
+    for (const [name, declaration] of usageMigrations) {
+      if (usageCols.has(name)) continue;
+      this.db.exec(`ALTER TABLE usage_logs ADD COLUMN ${name} ${declaration}`);
+      usageCols.add(name);
+    }
+    if (sourceWasMissing) {
       const rows = this.db.prepare("SELECT id, trace_id FROM usage_logs WHERE source IS NULL").all() as { id: number; trace_id: string }[];
       const update = this.db.prepare("UPDATE usage_logs SET source = ? WHERE id = ?");
       for (const row of rows) update.run(usageSourceOf(row.trace_id), row.id);
@@ -530,6 +628,13 @@ class DaemonDatabase {
     if (!pluginCols.some((c) => c.name === "enabled")) {
       this.db.exec("ALTER TABLE plugins ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1");
     }
+    // 迁移：追问队列支持移动端置顶（独立排序键，旧记录回落到自增 id）
+    const followUpCols = this.db.prepare("PRAGMA table_info(task_followups)").all() as { name: string }[];
+    if (followUpCols.length > 0 && !followUpCols.some((c) => c.name === "sort_order")) {
+      this.db.exec("ALTER TABLE task_followups ADD COLUMN sort_order INTEGER");
+      this.db.exec("UPDATE task_followups SET sort_order = id WHERE sort_order IS NULL");
+    }
+
     // 迁移：多根工作区（附加根 JSON 数组，NULL = 单根）
     if (!taskCols.some((c) => c.name === "extra_roots")) {
       this.db.exec("ALTER TABLE tasks ADD COLUMN extra_roots TEXT");
@@ -537,6 +642,16 @@ class DaemonDatabase {
     // 迁移：任务归属 worker（worker 为一等实体，task 退化为执行记录 / 轮次载体）
     if (!taskCols.some((c) => c.name === "worker_id")) {
       this.db.exec("ALTER TABLE tasks ADD COLUMN worker_id TEXT");
+    }
+    // 迁移：移动端展示标题与执行前计划批准开关（原始 prompt 永不被标题覆盖）
+    if (!taskCols.some((c) => c.name === "title")) {
+      this.db.exec("ALTER TABLE tasks ADD COLUMN title TEXT");
+    }
+    if (!taskCols.some((c) => c.name === "require_plan_approval")) {
+      this.db.exec("ALTER TABLE tasks ADD COLUMN require_plan_approval INTEGER NOT NULL DEFAULT 0");
+    }
+    if (!taskCols.some((c) => c.name === "untrusted_event")) {
+      this.db.exec("ALTER TABLE tasks ADD COLUMN untrusted_event INTEGER NOT NULL DEFAULT 0");
     }
     // 迁移：老库补齐 worker 队列暂停标记（interrupt 之后保留排队指令）
     const workerCols = this.db.prepare("PRAGMA table_info(workers)").all() as { name: string }[];
@@ -565,12 +680,42 @@ class DaemonDatabase {
     if (runTaskCols.length > 0 && !runTaskCols.some((c) => c.name === "preferred_model_id")) {
       this.db.exec("ALTER TABLE run_tasks ADD COLUMN preferred_model_id TEXT");
     }
+    // 迁移：Orca 式 Bot 档案扩展（目录 / 默认项目 / 开关 / 自动任务审批模式）
+    const botCols = this.db.prepare("PRAGMA table_info(bots)").all() as { name: string }[];
+    const botAdditions: Array<[string, string]> = [
+      ["directory", "TEXT"],
+      ["project_path", "TEXT"],
+      ["enabled", "INTEGER NOT NULL DEFAULT 1"],
+      ["approval_mode", "TEXT NOT NULL DEFAULT 'manual'"],
+      ["created_by", "TEXT NOT NULL DEFAULT 'owner'"]
+    ];
+    for (const [name, decl] of botAdditions) {
+      if (!botCols.some((c) => c.name === name)) this.db.exec(`ALTER TABLE bots ADD COLUMN ${name} ${decl}`);
+    }
+    // Webhook 请求指纹是 R1 后加列：已建表的旧库必须 ALTER，不能只依赖 CREATE TABLE IF NOT EXISTS。
+    const deliveryCols = this.db.prepare("PRAGMA table_info(bot_webhook_deliveries)").all() as { name: string }[];
+    if (deliveryCols.length > 0 && !deliveryCols.some((c) => c.name === "request_hash")) {
+      this.db.exec("ALTER TABLE bot_webhook_deliveries ADD COLUMN request_hash TEXT");
+    }
+    this.db.exec("CREATE INDEX IF NOT EXISTS idx_bot_webhook_request ON bot_webhook_deliveries(automation_id, request_hash)");
+    // 旧 Bot 没有目录：使用稳定 id 生成路径，读取档案时再惰性创建 SOUL/MEMORY。
+    const botsWithoutDir = this.db.prepare("SELECT id, name FROM bots WHERE directory IS NULL OR directory = ''").all() as { id: string; name: string }[];
+    const updateBotDir = this.db.prepare("UPDATE bots SET directory = ? WHERE id = ?");
+    for (const bot of botsWithoutDir) {
+      const slug = String(bot.name).toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 32) || "bot";
+      updateBotDir.run(path.join(daemonConfig.homeDir, "bots", `${slug}-${bot.id.replace(/^bot_/, "").slice(0, 12)}`), bot.id);
+    }
+
     // 迁移：邮箱幂等键从全局 request_id 改为「收件地址 + request_id」（群组地址一次投递多个收件人）
     this.db.exec("DROP INDEX IF EXISTS idx_mailbox_request");
     this.db.exec(
       "CREATE UNIQUE INDEX IF NOT EXISTS idx_mailbox_request ON mailbox_messages(to_addr, request_id) WHERE request_id IS NOT NULL"
     );
+    // 插件内核 2.0：只新增独立表，不修改旧 plugins 表，旧版本仍可读取自己的数据。
+    this.pluginRegistry = new PluginRegistryStore(this.db);
   }
+
+  public pluginRegistry!: PluginRegistryStore;
 
   public listLogicalModels(): PersistedLogicalModelRow[] {
     return this.db.prepare("SELECT * FROM logical_models ORDER BY created_at ASC").all() as PersistedLogicalModelRow[];
@@ -693,6 +838,14 @@ class DaemonDatabase {
     );
   }
 
+  /** 自动运行结果：优先取最后完成节点的输出，避免 planner 的长计划淹没最终交付。 */
+  public getLatestTaskOutput(taskId: string): string | null {
+    const row = this.db.prepare(`SELECT output_payload as output FROM dag_nodes
+      WHERE task_id = ? AND output_payload IS NOT NULL AND output_payload <> ''
+      ORDER BY updated_at DESC LIMIT 1`).get(taskId) as { output: string } | undefined;
+    return row?.output ?? null;
+  }
+
   public recordUsage(log: UsageLogInput) {
     const stmt = this.db.prepare(`
       INSERT INTO usage_logs (
@@ -757,6 +910,9 @@ class DaemonDatabase {
     claimMode?: "auto" | "manual";
     expertId?: string;
     attachmentIds?: string[];
+    title?: string | null;
+    requirePlanApproval?: boolean;
+    untrustedEvent?: boolean;
     groupId?: string;
     botId?: string;
     /** 归属 worker（worker 为一等实体；缺省 = 普通任务，不受 worker 指令队列驱动） */
@@ -767,8 +923,8 @@ class DaemonDatabase {
       const now = Date.now();
       this.db
         .prepare(
-          `INSERT INTO tasks (id, prompt, workspace_path, status, isolation, worktree_path, branch_name, base_ref, worktree_state, priority, claimed_by, parent_task_id, claim_mode, expert_id, attachment_ids, group_id, bot_id, worker_id, extra_roots, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          `INSERT INTO tasks (id, prompt, workspace_path, status, isolation, worktree_path, branch_name, base_ref, worktree_state, priority, claimed_by, parent_task_id, claim_mode, expert_id, attachment_ids, group_id, bot_id, worker_id, extra_roots, title, require_plan_approval, untrusted_event, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .run(
           record.id,
@@ -790,6 +946,9 @@ class DaemonDatabase {
           record.botId ?? null,
           record.workerId ?? null,
           record.extraRoots && record.extraRoots.length > 0 ? JSON.stringify(record.extraRoots) : null,
+          record.title ?? null,
+          record.requirePlanApproval ? 1 : 0,
+          record.untrustedEvent ? 1 : 0,
           now,
           now
         );
@@ -803,6 +962,23 @@ class DaemonDatabase {
 
   public setTaskWorktreeState(id: string, state: "active" | "applied" | "discarded") {
     this.db.prepare("UPDATE tasks SET worktree_state = ?, updated_at = ? WHERE id = ?").run(state, Date.now(), id);
+  }
+
+  /** 延迟到计划批准后创建的工作树：补齐任务执行位置与分支信息 */
+  public attachTaskWorktree(id: string, info: { worktreePath: string; branch: string; baseRef: string }) {
+    this.db
+      .prepare("UPDATE tasks SET worktree_path = ?, branch_name = ?, base_ref = ?, worktree_state = 'active', updated_at = ? WHERE id = ?")
+      .run(info.worktreePath, info.branch, info.baseRef, Date.now(), id);
+  }
+
+  public renameTask(id: string, title: string | null): boolean {
+    return this.db.prepare("UPDATE tasks SET title = ?, updated_at = ? WHERE id = ?").run(title, Date.now(), id).changes > 0;
+  }
+
+  public setTaskPlanApproval(id: string, required: boolean): boolean {
+    return this.db
+      .prepare("UPDATE tasks SET require_plan_approval = ?, updated_at = ? WHERE id = ?")
+      .run(required ? 1 : 0, Date.now(), id).changes > 0;
   }
 
   private saveTaskRound(id: string, round: number, execution: TaskRoundExecution) {
@@ -846,9 +1022,9 @@ class DaemonDatabase {
     };
   }
 
-  /** 入队一条追问，返回当前排队条数 */
-  public enqueueFollowUp(taskId: string, input: { prompt: string; expertId?: string; attachmentIds: string[]; modelChoice?: TaskModelChoice }): number {
-    this.db.prepare(
+  /** 入队一条追问，返回队列记录（id 供移动端编辑 / 删除 / 置顶） */
+  public enqueueFollowUp(taskId: string, input: { prompt: string; expertId?: string; attachmentIds: string[]; modelChoice?: TaskModelChoice }): QueuedFollowUp {
+    const result = this.db.prepare(
       "INSERT INTO task_followups (task_id, prompt, expert_id, attachment_ids, model_choice, created_at) VALUES (?, ?, ?, ?, ?, ?)"
     ).run(
       taskId,
@@ -858,7 +1034,7 @@ class DaemonDatabase {
       input.modelChoice ? JSON.stringify(input.modelChoice) : null,
       Date.now()
     );
-    return this.countQueuedFollowUps(taskId);
+    return this.getQueuedFollowUp(taskId, Number(result.lastInsertRowid))!;
   }
 
   public countQueuedFollowUps(taskId: string): number {
@@ -869,7 +1045,7 @@ class DaemonDatabase {
   /** 取出并删除最早的一条排队追问 */
   public shiftQueuedFollowUp(taskId: string): QueuedFollowUp | undefined {
     const row = this.db.prepare(
-      "SELECT id, task_id, prompt, expert_id, attachment_ids, model_choice, created_at FROM task_followups WHERE task_id = ? ORDER BY id LIMIT 1"
+      "SELECT id, task_id, prompt, expert_id, attachment_ids, model_choice, created_at FROM task_followups WHERE task_id = ? ORDER BY COALESCE(sort_order, id) ASC, id ASC LIMIT 1"
     ).get(taskId) as FollowUpRow | undefined;
     if (!row) return undefined;
     this.db.prepare("DELETE FROM task_followups WHERE id = ?").run(row.id);
@@ -878,6 +1054,44 @@ class DaemonDatabase {
 
   public clearQueuedFollowUps(taskId: string) {
     this.db.prepare("DELETE FROM task_followups WHERE task_id = ?").run(taskId);
+  }
+
+  public listQueuedFollowUps(taskId: string): QueuedFollowUp[] {
+    const rows = this.db
+      .prepare("SELECT id, task_id, prompt, expert_id, attachment_ids, model_choice, created_at FROM task_followups WHERE task_id = ? ORDER BY COALESCE(sort_order, id) ASC, id ASC")
+      .all(taskId) as FollowUpRow[];
+    return rows.map((row) => this.followUpRow(row));
+  }
+
+  public getQueuedFollowUp(taskId: string, id: number): QueuedFollowUp | undefined {
+    const row = this.db
+      .prepare("SELECT id, task_id, prompt, expert_id, attachment_ids, model_choice, created_at FROM task_followups WHERE task_id = ? AND id = ?")
+      .get(taskId, id) as FollowUpRow | undefined;
+    return row ? this.followUpRow(row) : undefined;
+  }
+
+  public updateQueuedFollowUp(taskId: string, id: number, prompt: string): boolean {
+    return this.db
+      .prepare("UPDATE task_followups SET prompt = ? WHERE task_id = ? AND id = ?")
+      .run(prompt, taskId, id).changes > 0;
+  }
+
+  public deleteQueuedFollowUp(taskId: string, id: number): boolean {
+    return this.db.prepare("DELETE FROM task_followups WHERE task_id = ? AND id = ?").run(taskId, id).changes > 0;
+  }
+
+  /** 移到队首：重排独立 sort_order，不改自增 id、不影响已取出的历史记录 */
+  public prioritizeQueuedFollowUp(taskId: string, id: number): boolean {
+    return this.db.transaction(() => {
+      const items = this.listQueuedFollowUps(taskId);
+      const index = items.findIndex((item) => item.id === id);
+      if (index < 0) return false;
+      if (index === 0) return true;
+      const reordered = [items[index], ...items.slice(0, index), ...items.slice(index + 1)];
+      const update = this.db.prepare("UPDATE task_followups SET sort_order = ? WHERE task_id = ? AND id = ?");
+      reordered.forEach((item, position) => update.run(position + 1, taskId, item.id));
+      return true;
+    })();
   }
 
   public listTasks(limit = 50) {
@@ -906,6 +1120,10 @@ class DaemonDatabase {
    * - queued 且已被认领 → 释放认领、保留 queued（回到共享队列等待重新派发）
    * - queued 未认领 → 原样保留（持久化积压任务跨重启存活，由派发泵恢复消化）
    */
+  public listRunningTaskIds(): string[] {
+    return (this.db.prepare("SELECT id FROM tasks WHERE status = 'running'").all() as Array<{ id: string }>).map((row) => row.id);
+  }
+
   public markRunningTasksInterrupted(): number {
     this.db.prepare("UPDATE tasks SET claimed_by = NULL, updated_at = ? WHERE status = 'queued' AND claimed_by IS NOT NULL").run(Date.now());
     return this.db.prepare("UPDATE tasks SET status = 'interrupted', updated_at = ? WHERE status = 'running'").run(Date.now()).changes;
@@ -974,6 +1192,32 @@ class DaemonDatabase {
     return Number(res.lastInsertRowid);
   }
 
+  /** 最近事件 / 向更早翻页：内部倒序取 limit+1，返回仍按 seq 升序，避免客户端再猜测顺序 */
+  public getTaskEventPage(params: { taskId: string; beforeSeq?: number; limit?: number }) {
+    const limit = Math.max(1, Math.min(params.limit ?? 200, 500));
+    const beforeSeq = params.beforeSeq && params.beforeSeq > 0 ? params.beforeSeq : Number.MAX_SAFE_INTEGER;
+    const rows = this.db
+      .prepare(
+        "SELECT seq, task_id, event_json, created_at FROM task_events WHERE task_id = ? AND seq < ? ORDER BY seq DESC LIMIT ?"
+      )
+      .all(params.taskId, beforeSeq, limit + 1) as { seq: number; task_id: string; event_json: string; created_at: number }[];
+    const hasMore = rows.length > limit;
+    const page = rows.slice(0, limit).reverse();
+    const events = page.map((r) => ({
+      seq: r.seq,
+      taskId: r.task_id,
+      event: JSON.parse(r.event_json) as Record<string, unknown>,
+      createdAt: r.created_at
+    }));
+    return {
+      events,
+      hasMore,
+      nextBeforeSeq: hasMore && events.length > 0 ? events[0].seq : null,
+      firstSeq: events[0]?.seq ?? null,
+      lastSeq: events[events.length - 1]?.seq ?? null
+    };
+  }
+
   public getTaskEvents(params: { taskId?: string; sinceSeq?: number; limit?: number }) {
     const sinceSeq = params.sinceSeq ?? 0;
     const limit = Math.min(params.limit ?? 500, 2000);
@@ -1005,6 +1249,13 @@ class DaemonDatabase {
     return row?.seq === null || row?.seq === undefined ? 0 : Number(row.seq);
   }
 
+  public getApproval(approvalId: string): { taskId: string; actionType: string; status: string } | undefined {
+    const row = this.db
+      .prepare("SELECT task_id as taskId, action_type as actionType, status FROM approvals WHERE id = ?")
+      .get(approvalId) as { taskId: string; actionType: string; status: string } | undefined;
+    return row;
+  }
+
   public listPendingApprovals() {
     const rows = this.db
       .prepare("SELECT id, task_id, action_type, summary, payload, created_at FROM approvals WHERE status = 'pending' ORDER BY created_at ASC")
@@ -1019,11 +1270,23 @@ class DaemonDatabase {
     }));
   }
 
-  /** 进程重启后，过期上一进程遗留的挂起审批（内存 Promise 已丢失，无法再被唤醒），返回处理条数 */
-  public expireStaleApprovals(): number {
-    return this.db
+  /** 进程重启后，过期上一进程遗留的挂起审批（内存 Promise 已丢失，无法再被唤醒），返回被过期的审批。 */
+  public expireStaleApprovalRecords(): Array<{ approvalId: string; taskId: string; actionType: string; payload: Record<string, unknown> }> {
+    const pending = this.listPendingApprovals();
+    const result = this.db
       .prepare("UPDATE approvals SET status = 'expired', resolved_by = 'daemon-restart', resolved_at = ? WHERE status = 'pending'")
-      .run(Date.now()).changes;
+      .run(Date.now());
+    if (result.changes === 0) return [];
+    return pending.map((approval) => ({
+      approvalId: approval.approvalId,
+      taskId: approval.taskId,
+      actionType: approval.actionType,
+      payload: approval.payload
+    }));
+  }
+
+  public expireStaleApprovals(): number {
+    return this.expireStaleApprovalRecords().length;
   }
 
   // ---------- 访问鉴权（本机密码 + 会话 Token） ----------
@@ -1271,11 +1534,29 @@ class DaemonDatabase {
 
   // ---------- 自定义机器人（持久身份） ----------
 
-  public createBot(row: { id: string; name: string; avatar: string; expertId: string; persona: string; preferredModelId: string | null }) {
+  public createBot(row: {
+    id: string;
+    name: string;
+    avatar: string;
+    expertId: string;
+    persona: string;
+    preferredModelId: string | null;
+    directory: string;
+    projectPath?: string | null;
+    enabled?: boolean;
+    approvalMode?: BotApprovalMode;
+    createdBy?: string;
+  }) {
     const now = Date.now();
     this.db
-      .prepare("INSERT INTO bots (id, name, avatar, expert_id, persona, preferred_model_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
-      .run(row.id, row.name, row.avatar, row.expertId, row.persona, row.preferredModelId, now, now);
+      .prepare(`INSERT INTO bots
+        (id, name, avatar, expert_id, persona, preferred_model_id, directory, project_path, enabled, approval_mode, created_by, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(
+        row.id, row.name, row.avatar, row.expertId, row.persona, row.preferredModelId,
+        row.directory, row.projectPath ?? null, row.enabled === false ? 0 : 1,
+        row.approvalMode ?? "manual", row.createdBy ?? "owner", now, now
+      );
   }
 
   public getBot(id: string): BotRow | undefined {
@@ -1286,17 +1567,30 @@ class DaemonDatabase {
     return this.db.prepare("SELECT * FROM bots ORDER BY created_at ASC").all() as BotRow[];
   }
 
-  public updateBot(id: string, patch: { name?: string; avatar?: string; expertId?: string; persona?: string; preferredModelId?: string | null }): boolean {
+  public updateBot(id: string, patch: {
+    name?: string;
+    avatar?: string;
+    expertId?: string;
+    persona?: string;
+    preferredModelId?: string | null;
+    projectPath?: string | null;
+    enabled?: boolean;
+    approvalMode?: BotApprovalMode;
+  }): boolean {
     const cur = this.getBot(id);
     if (!cur) return false;
     this.db
-      .prepare("UPDATE bots SET name = ?, avatar = ?, expert_id = ?, persona = ?, preferred_model_id = ?, updated_at = ? WHERE id = ?")
+      .prepare(`UPDATE bots SET name = ?, avatar = ?, expert_id = ?, persona = ?, preferred_model_id = ?,
+        project_path = ?, enabled = ?, approval_mode = ?, updated_at = ? WHERE id = ?`)
       .run(
         patch.name ?? cur.name,
         patch.avatar ?? cur.avatar,
         patch.expertId ?? cur.expert_id,
         patch.persona ?? cur.persona,
         patch.preferredModelId === undefined ? cur.preferred_model_id : patch.preferredModelId,
+        patch.projectPath === undefined ? cur.project_path : patch.projectPath,
+        patch.enabled === undefined ? cur.enabled : patch.enabled ? 1 : 0,
+        patch.approvalMode ?? cur.approval_mode,
         Date.now(),
         id
       );
@@ -1305,8 +1599,263 @@ class DaemonDatabase {
 
   public deleteBot(id: string): boolean {
     this.db.prepare("DELETE FROM group_members WHERE bot_id = ?").run(id);
+    this.db.prepare("DELETE FROM bot_automations WHERE bot_id = ?").run(id);
     this.deleteMemoriesByBot(id);
+    // bot_runs 是审计记录：不随 Bot 删除，task_id / prompt / result 仍可追溯。
     return this.db.prepare("DELETE FROM bots WHERE id = ?").run(id).changes > 0;
+  }
+
+  // ---------- Bot 自动化与运行 ----------
+
+  public createBotAutomation(row: {
+    id: string;
+    botId: string;
+    name: string;
+    prompt: string;
+    enabled: boolean;
+    triggerType: BotTriggerType;
+    projectPath: string | null;
+    isolation: "worktree" | "local";
+    schedule: string | null;
+    timezone: string;
+    nextRunAt: number | null;
+    webhookToken: string | null;
+    webhookSigningKey: string | null;
+    webhookFilter: BotWebhookFilter;
+    requireSignature: boolean;
+  }): BotAutomationRow {
+    const now = Date.now();
+    this.db.prepare(`INSERT INTO bot_automations
+      (id, bot_id, name, prompt, enabled, trigger_type, project_path, isolation, schedule, timezone,
+       next_run_at, webhook_token, webhook_signing_key, webhook_filter, require_signature, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(
+        row.id, row.botId, row.name, row.prompt, row.enabled ? 1 : 0, row.triggerType,
+        row.projectPath, row.isolation, row.schedule, row.timezone, row.nextRunAt,
+        row.webhookToken, row.webhookSigningKey, JSON.stringify(row.webhookFilter),
+        row.requireSignature ? 1 : 0, now, now
+      );
+    return this.getBotAutomation(row.id)!;
+  }
+
+  public getBotAutomation(id: string): BotAutomationRow | undefined {
+    return this.db.prepare("SELECT * FROM bot_automations WHERE id = ?").get(id) as BotAutomationRow | undefined;
+  }
+
+  public getBotAutomationByToken(token: string): BotAutomationRow | undefined {
+    return this.db.prepare("SELECT * FROM bot_automations WHERE webhook_token = ?").get(token) as BotAutomationRow | undefined;
+  }
+
+  public listBotAutomations(botId?: string): BotAutomationRow[] {
+    return (botId
+      ? this.db.prepare("SELECT * FROM bot_automations WHERE bot_id = ? ORDER BY created_at ASC").all(botId)
+      : this.db.prepare("SELECT * FROM bot_automations ORDER BY created_at ASC").all()) as BotAutomationRow[];
+  }
+
+  public listDueBotAutomations(now: number): BotAutomationRow[] {
+    return this.db.prepare(`SELECT * FROM bot_automations
+      WHERE enabled = 1 AND trigger_type = 'schedule' AND next_run_at IS NOT NULL AND next_run_at <= ?
+      ORDER BY next_run_at ASC LIMIT 50`).all(now) as BotAutomationRow[];
+  }
+
+  public updateBotAutomation(id: string, patch: {
+    name?: string;
+    prompt?: string;
+    enabled?: boolean;
+    projectPath?: string | null;
+    isolation?: "worktree" | "local";
+    schedule?: string | null;
+    timezone?: string;
+    nextRunAt?: number | null;
+    webhookToken?: string | null;
+    webhookSigningKey?: string | null;
+    webhookFilter?: BotWebhookFilter;
+    requireSignature?: boolean;
+    lastRunAt?: number | null;
+    lastRunStatus?: BotRunStatus | null;
+  }): boolean {
+    const cur = this.getBotAutomation(id);
+    if (!cur) return false;
+    this.db.prepare(`UPDATE bot_automations SET
+      name = ?, prompt = ?, enabled = ?, project_path = ?, isolation = ?, schedule = ?, timezone = ?,
+      next_run_at = ?, webhook_token = ?, webhook_signing_key = ?, webhook_filter = ?, require_signature = ?,
+      last_run_at = ?, last_run_status = ?, updated_at = ? WHERE id = ?`)
+      .run(
+        patch.name ?? cur.name,
+        patch.prompt ?? cur.prompt,
+        patch.enabled === undefined ? cur.enabled : patch.enabled ? 1 : 0,
+        patch.projectPath === undefined ? cur.project_path : patch.projectPath,
+        patch.isolation ?? cur.isolation,
+        patch.schedule === undefined ? cur.schedule : patch.schedule,
+        patch.timezone ?? cur.timezone,
+        patch.nextRunAt === undefined ? cur.next_run_at : patch.nextRunAt,
+        patch.webhookToken === undefined ? cur.webhook_token : patch.webhookToken,
+        patch.webhookSigningKey === undefined ? cur.webhook_signing_key : patch.webhookSigningKey,
+        patch.webhookFilter === undefined ? cur.webhook_filter : JSON.stringify(patch.webhookFilter),
+        patch.requireSignature === undefined ? cur.require_signature : patch.requireSignature ? 1 : 0,
+        patch.lastRunAt === undefined ? cur.last_run_at : patch.lastRunAt,
+        patch.lastRunStatus === undefined ? cur.last_run_status : patch.lastRunStatus,
+        Date.now(), id
+      );
+    return true;
+  }
+
+  public deleteBotAutomation(id: string): boolean {
+    return this.db.prepare("DELETE FROM bot_automations WHERE id = ?").run(id).changes > 0;
+  }
+
+  /** 原子创建运行；scheduledKey/deliveryId 唯一冲突时返回已有运行（duplicated=true） */
+  public createBotRun(row: {
+    id: string;
+    automationId: string;
+    botId: string;
+    triggerType: BotTriggerType;
+    status?: BotRunStatus;
+    scheduledKey?: string | null;
+    deliveryId?: string | null;
+    eventName?: string | null;
+    projectPath: string | null;
+    prompt: string;
+  }): { run: BotRunRow; duplicated: boolean } {
+    const now = Date.now();
+    try {
+      this.db.prepare(`INSERT INTO bot_runs
+        (id, automation_id, bot_id, trigger_type, status, scheduled_key, delivery_id, event_name,
+         project_path, prompt, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        .run(
+          row.id, row.automationId, row.botId, row.triggerType, row.status ?? "queued",
+          row.scheduledKey ?? null, row.deliveryId ?? null, row.eventName ?? null,
+          row.projectPath, row.prompt, now, now
+        );
+      return { run: this.getBotRun(row.id)!, duplicated: false };
+    } catch (err) {
+      const code = (err as { code?: string }).code;
+      if (code !== "SQLITE_CONSTRAINT_UNIQUE" && code !== "SQLITE_CONSTRAINT") throw err;
+      const existing = row.scheduledKey
+        ? this.db.prepare("SELECT * FROM bot_runs WHERE automation_id = ? AND scheduled_key = ?").get(row.automationId, row.scheduledKey) as BotRunRow | undefined
+        : row.deliveryId
+          ? this.db.prepare("SELECT * FROM bot_runs WHERE automation_id = ? AND delivery_id = ?").get(row.automationId, row.deliveryId) as BotRunRow | undefined
+          : undefined;
+      if (!existing) throw err;
+      return { run: existing, duplicated: true };
+    }
+  }
+
+  public getBotRun(id: string): BotRunRow | undefined {
+    return this.db.prepare("SELECT * FROM bot_runs WHERE id = ?").get(id) as BotRunRow | undefined;
+  }
+
+  public getBotRunByTask(taskId: string): BotRunRow | undefined {
+    return this.db.prepare("SELECT * FROM bot_runs WHERE task_id = ? ORDER BY created_at DESC LIMIT 1").get(taskId) as BotRunRow | undefined;
+  }
+
+  public getBotRunByDelivery(automationId: string, deliveryId: string): BotRunRow | undefined {
+    return this.db.prepare("SELECT * FROM bot_runs WHERE automation_id = ? AND delivery_id = ?").get(automationId, deliveryId) as BotRunRow | undefined;
+  }
+
+  public listBotRuns(params: { botId?: string; automationId?: string; limit?: number; offset?: number } = {}): { runs: BotRunRow[]; total: number } {
+    const where: string[] = [];
+    const args: unknown[] = [];
+    if (params.botId) { where.push("bot_id = ?"); args.push(params.botId); }
+    if (params.automationId) { where.push("automation_id = ?"); args.push(params.automationId); }
+    const clause = where.length ? `WHERE ${where.join(" AND ")}` : "";
+    const limit = Math.min(200, Math.max(1, params.limit ?? 50));
+    const offset = Math.max(0, params.offset ?? 0);
+    const total = (this.db.prepare(`SELECT COUNT(*) as n FROM bot_runs ${clause}`).get(...args) as { n: number }).n;
+    const runs = this.db.prepare(`SELECT * FROM bot_runs ${clause} ORDER BY created_at DESC LIMIT ? OFFSET ?`).all(...args, limit, offset) as BotRunRow[];
+    return { runs, total };
+  }
+
+  /** 条件状态更新：终态不可被旧事件覆盖；返回是否实际推进 */
+  public updateBotRun(id: string, patch: {
+    status?: BotRunStatus;
+    taskId?: string | null;
+    workerId?: string | null;
+    result?: string | null;
+    error?: string | null;
+    projectPath?: string | null;
+    startedAt?: number | null;
+    finishedAt?: number | null;
+  }): boolean {
+    const cur = this.getBotRun(id);
+    if (!cur) return false;
+    const terminal = new Set<BotRunStatus>(["completed", "failed", "cancelled", "interrupted", "skipped"]);
+    if (terminal.has(cur.status) && patch.status !== undefined && patch.status !== cur.status) return false;
+    const nextStatus = patch.status ?? cur.status;
+    const now = Date.now();
+    const startedAt = patch.startedAt === undefined ? cur.started_at : patch.startedAt;
+    const finishedAt = patch.finishedAt === undefined
+      ? (terminal.has(nextStatus) && !terminal.has(cur.status) ? now : cur.finished_at)
+      : patch.finishedAt;
+    return this.db.prepare(`UPDATE bot_runs SET status = ?, task_id = ?, worker_id = ?, result = ?, error = ?, project_path = ?,
+      started_at = ?, finished_at = ?, updated_at = ? WHERE id = ?`)
+      .run(
+        nextStatus,
+        patch.taskId === undefined ? cur.task_id : patch.taskId,
+        patch.workerId === undefined ? cur.worker_id : patch.workerId,
+        patch.result === undefined ? cur.result : patch.result,
+        patch.error === undefined ? cur.error : patch.error,
+        patch.projectPath === undefined ? cur.project_path : patch.projectPath,
+        startedAt, finishedAt, now, id
+      ).changes > 0;
+  }
+
+  public hasActiveBotRun(automationId: string, exceptRunId?: string): boolean {
+    const excluded = new Set<BotRunStatus>(["completed", "failed", "cancelled", "interrupted", "skipped"]);
+    const placeholders = [...excluded].map(() => "?").join(",");
+    const args: unknown[] = [automationId, ...excluded];
+    let sql = `SELECT COUNT(*) as n FROM bot_runs WHERE automation_id = ? AND status NOT IN (${placeholders})`;
+    if (exceptRunId) { sql += " AND id <> ?"; args.push(exceptRunId); }
+    return (this.db.prepare(sql).get(...args) as { n: number }).n > 0;
+  }
+
+  public interruptOrphanedBotRuns(): number {
+    const now = Date.now();
+    return this.db.transaction(() => {
+      // 先终结关联任务，尤其是 queued：否则启动后的 pumpQueue 会把已显示 interrupted 的运行重新跑起来。
+      this.db.prepare(`WITH RECURSIVE affected(id) AS (
+          SELECT task_id FROM bot_runs
+          WHERE status IN ('queued', 'running', 'waiting_approval', 'interrupted') AND task_id IS NOT NULL
+          UNION
+          SELECT child.id FROM tasks child JOIN affected parent ON child.parent_task_id = parent.id
+        )
+        UPDATE tasks SET status = 'interrupted', claimed_by = NULL, updated_at = ?
+        WHERE status IN ('queued', 'running') AND id IN (SELECT id FROM affected)`).run(now);
+      return this.db.prepare(`UPDATE bot_runs SET status = 'interrupted', error = ?, finished_at = ?, updated_at = ?
+        WHERE status IN ('queued', 'running', 'waiting_approval')`)
+        .run("Daemon 重启，无法恢复的自动运行已中断；请检查关联任务后手动重试。", now, now).changes;
+    })();
+  }
+
+  /** Webhook 签名原文幂等：即使调用方更换 delivery ID，同一请求在时间窗内也只能派发一次。 */
+  public findBotWebhookRequest(automationId: string, requestHash: string): { run_id: string | null; status: string } | undefined {
+    return this.db.prepare(`SELECT run_id, status FROM bot_webhook_deliveries
+      WHERE automation_id = ? AND request_hash = ? ORDER BY id DESC LIMIT 1`).get(automationId, requestHash) as { run_id: string | null; status: string } | undefined;
+  }
+
+  public updateBotWebhookDeliveryRun(automationId: string, requestHash: string, runId: string): void {
+    this.db.prepare(`UPDATE bot_webhook_deliveries SET run_id = ?
+      WHERE automation_id = ? AND request_hash = ?`).run(runId, automationId, requestHash);
+  }
+
+  public pruneBotRuns(automationId: string, keep = 200) {
+    this.db.prepare(`DELETE FROM bot_runs WHERE automation_id = ? AND id IN (
+      SELECT id FROM bot_runs WHERE automation_id = ? ORDER BY created_at DESC LIMIT -1 OFFSET ?
+    )`).run(automationId, automationId, keep);
+  }
+
+  public recordBotWebhookDelivery(row: { automationId: string; deliveryId: string; requestHash?: string | null; runId?: string | null; status: string }): boolean {
+    try {
+      this.db.prepare(`INSERT INTO bot_webhook_deliveries
+        (automation_id, delivery_id, request_hash, run_id, status, received_at) VALUES (?, ?, ?, ?, ?, ?)`)
+        .run(row.automationId, row.deliveryId, row.requestHash ?? null, row.runId ?? null, row.status, Date.now());
+      return true;
+    } catch (err) {
+      const code = (err as { code?: string }).code;
+      if (code === "SQLITE_CONSTRAINT_UNIQUE" || code === "SQLITE_CONSTRAINT") return false;
+      throw err;
+    }
   }
 
   // ---------- 群聊房间 ----------
@@ -1455,6 +2004,12 @@ class DaemonDatabase {
 
   public setWorkerTask(id: string, taskId: string) {
     this.db.prepare("UPDATE workers SET task_id = ?, updated_at = ? WHERE id = ?").run(taskId, Date.now(), id);
+  }
+
+  public attachWorkerWorktree(id: string, info: { worktreePath: string; branch: string; baseRef: string }) {
+    this.db
+      .prepare("UPDATE workers SET worktree_path = ?, branch_name = ?, base_ref = ?, updated_at = ? WHERE id = ?")
+      .run(info.worktreePath, info.branch, info.baseRef, Date.now(), id);
   }
 
   public setWorkerFlags(id: string, patch: { keepOpen?: boolean; paused?: boolean }) {
@@ -1881,11 +2436,14 @@ class DaemonDatabase {
 }
 
 const TASK_SELECT =
-  "SELECT id, prompt, workspace_path as workspacePath, status, isolation, worktree_path as worktreePath, branch_name as branchName, base_ref as baseRef, worktree_state as worktreeState, round, priority, claimed_by as claimedBy, parent_task_id as parentTaskId, claim_mode as claimMode, expert_id as expertId, attachment_ids as attachmentIdsJson, group_id as groupId, bot_id as botId, worker_id as workerId, extra_roots as extraRootsJson, archived_at as archivedAt, created_at as createdAt, updated_at as updatedAt FROM tasks";
+  "SELECT id, prompt, title, require_plan_approval as requirePlanApproval, untrusted_event as untrustedEvent, workspace_path as workspacePath, status, isolation, worktree_path as worktreePath, branch_name as branchName, base_ref as baseRef, worktree_state as worktreeState, round, priority, claimed_by as claimedBy, parent_task_id as parentTaskId, claim_mode as claimMode, expert_id as expertId, attachment_ids as attachmentIdsJson, group_id as groupId, bot_id as botId, worker_id as workerId, extra_roots as extraRootsJson, archived_at as archivedAt, created_at as createdAt, updated_at as updatedAt FROM tasks";
 
 export interface TaskRow {
   id: string;
   prompt: string;
+  title: string | null;
+  requirePlanApproval: number;
+  untrustedEvent: number;
   workspacePath: string;
   status: "queued" | "running" | "completed" | "failed" | "cancelled" | "interrupted";
   isolation: "local" | "worktree";
@@ -1944,7 +2502,55 @@ export interface BotRow {
   expert_id: string;
   persona: string;
   preferred_model_id: string | null;
+  directory: string;
+  project_path: string | null;
+  enabled: number;
+  approval_mode: BotApprovalMode;
+  created_by: string;
   created_at: number;
+  updated_at: number;
+}
+
+export interface BotAutomationRow {
+  id: string;
+  bot_id: string;
+  name: string;
+  prompt: string;
+  enabled: number;
+  trigger_type: BotTriggerType;
+  project_path: string | null;
+  isolation: "worktree" | "local";
+  schedule: string | null;
+  timezone: string;
+  next_run_at: number | null;
+  last_run_at: number | null;
+  last_run_status: BotRunStatus | null;
+  webhook_token: string | null;
+  webhook_signing_key: string | null;
+  webhook_filter: string;
+  require_signature: number;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface BotRunRow {
+  id: string;
+  automation_id: string;
+  bot_id: string;
+  trigger_type: BotTriggerType;
+  status: BotRunStatus;
+  scheduled_key: string | null;
+  delivery_id: string | null;
+  event_name: string | null;
+  task_id: string | null;
+  worker_id: string | null;
+  project_path: string | null;
+  prompt: string;
+  result: string | null;
+  error: string | null;
+  created_at: number;
+  started_at: number | null;
+  finished_at: number | null;
   updated_at: number;
 }
 

@@ -5,6 +5,7 @@ import { daemonRpc } from "../../../lib/daemon-rpc";
 import { t, useI18n } from "../../../lib/i18n";
 import { useSettings } from "../context";
 import { Button, Card, Note, Row, SectionHeader, Switch } from "../primitives";
+import { PluginCenter } from "./PluginCenter";
 
 /** 插件：全局许可 + 单个插件启用开关（安装 / 卸载仍在「插件」面板） */
 export function PluginsSection() {
@@ -42,6 +43,8 @@ export function PluginsSection() {
   return (
     <div>
       <SectionHeader title={t("plugins.title")} desc={t("plugins.desc")} />
+
+      <PluginCenter />
 
       <Card title={t("plugins.global")}>
         <Row label={t("plugins.allowAll")} desc={t("plugins.allowAllDesc")}>

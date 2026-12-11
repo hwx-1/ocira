@@ -2,10 +2,12 @@ import "./stdio-log.js";
 import fs from "node:fs";
 import path from "node:path";
 import { daemonConfig } from "./config.js";
-import { daemonDb } from "./db/sqlite.js";
+import { recoverInterruptedTaskEvents } from "./system/startup-recovery.js";
 import { modelPool } from "./model-pool/gateway.js";
 import { DaemonControlHub } from "./transport/ws-server.js";
 import { remoteManager } from "./system/remote.js";
+import { pluginRuntime } from "./plugin-runtime/manager.js";
+import { providerRegistry } from "./model-provider-runtime/global.js";
 
 const pidFile = path.join(daemonConfig.homeDir, "daemon.pid");
 const lockFile = path.join(daemonConfig.homeDir, "engine.lock");
@@ -87,10 +89,9 @@ async function bootstrap() {
 
   // 上次进程非正常退出时遗留的挂起审批 / 运行中任务已无对应执行体，统一标记失效，
   // 避免客户端重连后看到永远无法被处理的“僵尸审批”。
-  const expired = daemonDb.expireStaleApprovals();
-  const interrupted = daemonDb.markRunningTasksInterrupted();
-  if (expired > 0 || interrupted > 0) {
-    console.log(`[Daemon] 启动清理: ${expired} 条遗留审批已过期, ${interrupted} 个遗留任务标记为中断`);
+  const recovered = recoverInterruptedTaskEvents();
+  if (recovered.expiredApprovals > 0 || recovered.interruptedTasks > 0) {
+    console.log(`[Daemon] 启动清理: ${recovered.expiredApprovals} 条遗留审批已过期, ${recovered.interruptedTasks} 个遗留任务标记为中断`);
   }
 
   const hub = new DaemonControlHub(transport);
@@ -116,11 +117,20 @@ async function bootstrap() {
     cleanupPidFile();
     releaseEngineLock();
   });
+  let shuttingDown = false;
   for (const sig of ["SIGINT", "SIGTERM"] as const) {
     process.on(sig, () => {
+      if (shuttingDown) return;
+      shuttingDown = true;
       cleanupPidFile();
       releaseEngineLock();
-      process.exit(0);
+      // 先终止 MCP/Provider 子进程，再退出；设置硬上限避免清理异常拖住 Daemon。
+      const forceExit = setTimeout(() => process.exit(0), 2500);
+      forceExit.unref();
+      void Promise.allSettled([pluginRuntime.shutdown(), providerRegistry.shutdown()]).then(() => {
+        clearTimeout(forceExit);
+        process.exit(0);
+      });
     });
   }
 }

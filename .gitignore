@@ -27,3 +27,11 @@ release/
 
 # TS incremental build cache
 *.tsbuildinfo
+
+# 本地设计稿与预览图（体积大，不入库）
+design/
+
+# Trae 会话产物（规格、计划文档、分享包）
+.trae-html-share-packages/
+.trae/specs/
+.trae/documents/*.md

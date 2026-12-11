@@ -3,7 +3,7 @@ import { fetch as streamingFetch } from "expo/fetch";
 import { createUtf8StreamDecoder } from "./bytes";
 import { createSseParser } from "./sse";
 import { prefs, secure } from "./storage";
-import { CLOUD_ERRORS, type ChatWireMessage, type CloudModel, type CloudSession, type CloudUser } from "./types";
+import { CLOUD_ERRORS, type ChatBillingOverview, type ChatConversationSummary, type ChatHistoryMessage, type ChatMemoryItem, type CloudModel, type CloudSession, type CloudUser } from "./types";
 
 /**
  * 云网关客户端：账号 REST（/v1/auth/*）+ OpenAI 兼容云网关（/v1/ai/*）。
@@ -203,15 +203,28 @@ export class CloudApi {
 
   /**
    * 流式对话：POST /v1/ai/chat/completions（SSE 透传，data 行内含 delta.content）。
-   * signal 触发后立即放弃当前流。
+   * 落库模式：只发本轮用户消息，历史、记忆注入与消息落库都由网关负责。
+   * 返回本次使用的会话 id（新建会话时由响应头带回）。
    */
   public async streamChat(params: {
     model: string;
-    messages: ChatWireMessage[];
+    conversationId?: string | null;
+    message: string;
+    images?: Array<{ mimeType: string; data: string }>;
     signal?: AbortSignal;
     onDelta: (text: string) => void;
-  }): Promise<void> {
+  }): Promise<{ conversationId: string | null }> {
     const token = await this.validAccessToken();
+    const content =
+      params.images && params.images.length > 0
+        ? [
+            ...(params.message.trim() ? [{ type: "text", text: params.message }] : []),
+            ...params.images.map((img) => ({
+              type: "image_url",
+              image_url: { url: `data:${img.mimeType};base64,${img.data}` }
+            }))
+          ]
+        : params.message;
     let response: Response;
     try {
       response = await streamingFetch(`${this.baseUrl}/v1/ai/chat/completions`, {
@@ -221,7 +234,13 @@ export class CloudApi {
           Accept: "text/event-stream",
           Authorization: `Bearer ${token}`
         },
-        body: JSON.stringify({ model: params.model, messages: params.messages, stream: true }),
+        body: JSON.stringify({
+          model: params.model,
+          messages: [{ role: "user", content }],
+          stream: true,
+          persist: true,
+          ...(params.conversationId ? { conversationId: params.conversationId } : {})
+        }),
         signal: params.signal
       });
     } catch (err) {
@@ -233,6 +252,7 @@ export class CloudApi {
       const text = await response.text().catch(() => "");
       throw errorFrom(response.status, safeJson(text));
     }
+    const conversationId = response.headers.get("x-conversation-id");
     const body = response.body;
     if (!body) throw new RpcError(-32603, "响应没有事件流");
 
@@ -268,6 +288,73 @@ export class CloudApi {
       }
     }
     if (failure) throw failure;
+    return { conversationId };
+  }
+
+  // ---------- 云端对话与记忆 ----------
+
+  public async fetchConversations(): Promise<ChatConversationSummary[]> {
+    const json = await this.authedRequest<{ conversations?: ChatConversationSummary[] }>(
+      "GET",
+      "/v1/chat/conversations?limit=50"
+    );
+    return json.conversations ?? [];
+  }
+
+  public async fetchConversationMessages(conversationId: string): Promise<ChatHistoryMessage[]> {
+    const json = await this.authedRequest<{ messages?: ChatHistoryMessage[] }>(
+      "GET",
+      `/v1/chat/conversations/${encodeURIComponent(conversationId)}`
+    );
+    return json.messages ?? [];
+  }
+
+  public async deleteConversation(conversationId: string): Promise<void> {
+    await this.authedRequest("DELETE", `/v1/chat/conversations/${encodeURIComponent(conversationId)}`);
+  }
+
+  public async fetchMemories(): Promise<{ memories: ChatMemoryItem[]; memoryEnabled: boolean }> {
+    const json = await this.authedRequest<{ memories?: ChatMemoryItem[]; memoryEnabled?: boolean }>(
+      "GET",
+      "/v1/chat/memories"
+    );
+    return { memories: json.memories ?? [], memoryEnabled: json.memoryEnabled !== false };
+  }
+
+  public async deleteMemory(memoryId: string): Promise<void> {
+    await this.authedRequest("DELETE", `/v1/chat/memories/${encodeURIComponent(memoryId)}`);
+  }
+
+  /** 清空全部记忆条目（保留对话历史） */
+  public async clearMemories(): Promise<void> {
+    await this.authedRequest("DELETE", "/v1/chat/memories");
+  }
+
+  public async setMemoryEnabled(enabled: boolean): Promise<boolean> {
+    const json = await this.authedRequest<{ memoryEnabled?: boolean }>("PUT", "/v1/chat/prefs", {
+      body: { memoryEnabled: enabled }
+    });
+    return json.memoryEnabled !== false;
+  }
+
+  /** 清空该账号在云端的全部会话与记忆 */
+  public async clearChatData(): Promise<void> {
+    await this.authedRequest("DELETE", "/v1/chat/data");
+  }
+
+  public async fetchBillingOverview(): Promise<ChatBillingOverview> {
+    return await this.authedRequest<ChatBillingOverview>("GET", "/v1/billing/overview");
+  }
+
+  /** 云端语音转文字：POST /v1/ai/audio/transcriptions */
+  public async transcribeAudio(params: {
+    audioBase64: string;
+    mimeType?: string;
+    language?: string;
+  }): Promise<{ text: string; via: string }> {
+    return await this.authedRequest<{ text: string; via: string }>("POST", "/v1/ai/audio/transcriptions", {
+      body: params
+    });
   }
 
   // ---------- Token 管理 ----------

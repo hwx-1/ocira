@@ -9,6 +9,11 @@
     ".": {
       "types": "./src/index.ts",
       "default": "./dist/index.js"
+    },
+    "./plugin-kernel": {
+      "types": "./src/plugin-kernel.ts",
+      "development": "./src/plugin-kernel.ts",
+      "default": "./dist/plugin-kernel.js"
     }
   },
   "scripts": {

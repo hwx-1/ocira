@@ -2,7 +2,7 @@ import { Tabs } from "expo-router/js-tabs";
 import { useEffect, useRef } from "react";
 import { Animated, StyleSheet, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
-import { ListChecks, MessageSquare, Settings, Terminal } from "lucide-react-native";
+import { Home, ListChecks, Terminal, UserRound } from "lucide-react-native";
 import { useRemote } from "@/state/remote";
 import { useTheme } from "@/theme/ThemeProvider";
 import { radius, spacing } from "@/theme/tokens";
@@ -57,24 +57,24 @@ export default function TabsLayout() {
         headerShown: false,
         tabBarActiveTintColor: theme.text,
         tabBarInactiveTintColor: theme.textTertiary,
+        tabBarShowLabel: false,
         tabBarStyle: {
           backgroundColor: theme.bg,
           borderTopColor: theme.border,
           borderTopWidth: StyleSheet.hairlineWidth,
-          height: 62 + insets.bottom,
+          height: 54 + insets.bottom,
           paddingTop: 6,
           paddingBottom: insets.bottom
         },
         tabBarItemStyle: { paddingVertical: 2 },
-        tabBarLabelStyle: { fontSize: 11, fontWeight: "600", marginTop: 2 },
         tabBarBadgeStyle: {
-          backgroundColor: theme.red,
-          color: "#ffffff",
+          backgroundColor: theme.accent,
+          color: theme.accentContrast,
           fontSize: 10,
           fontWeight: "700",
-          minWidth: 17,
-          height: 17,
-          lineHeight: 14
+          minWidth: 18,
+          height: 18,
+          lineHeight: 15
         },
         sceneStyle: { backgroundColor: theme.bg }
       }}
@@ -82,8 +82,8 @@ export default function TabsLayout() {
       <Tabs.Screen
         name="index"
         options={{
-          title: "对话",
-          tabBarIcon: ({ focused }) => <TabIcon icon={MessageSquare} focused={focused} />
+          title: "首页",
+          tabBarIcon: ({ focused }) => <TabIcon icon={Home} focused={focused} />
         }}
       />
       <Tabs.Screen
@@ -104,8 +104,8 @@ export default function TabsLayout() {
       <Tabs.Screen
         name="settings"
         options={{
-          title: "设置",
-          tabBarIcon: ({ focused }) => <TabIcon icon={Settings} focused={focused} />
+          title: "主页",
+          tabBarIcon: ({ focused }) => <TabIcon icon={UserRound} focused={focused} />
         }}
       />
     </Tabs>

@@ -3,7 +3,8 @@ import { useCallback, useEffect, useRef, useState, type ElementRef } from "react
 import { KeyboardAvoidingView, Platform, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 import * as Haptics from "expo-haptics";
 import { RefreshCw, Send } from "lucide-react-native";
-import { Banner, Button, Header, IconButton, Pill, PressableScale, Screen, StatusDot } from "@/components/ui";
+import { CircleButton, TopBar } from "@/components/ChatChrome";
+import { Banner, Button, Pill, PressableScale, Screen, StatusDot } from "@/components/ui";
 import { basename, stripAnsi } from "@/lib/format";
 import type { TerminalAttachResult, TerminalInputLease } from "@/lib/types";
 import { useRemote } from "@/state/remote";
@@ -108,12 +109,11 @@ export default function TerminalMirrorScreen() {
 
   return (
     <Screen>
-      <Header
+      <TopBar
         title={info ? basename(info.cwd) : "终端镜像"}
-        subtitle={info ? `${info.shell} · ${info.cols}×${info.rows} · pid ${info.pid}` : terminalId}
         onBack={() => router.back()}
         right={
-          <IconButton icon={RefreshCw} label="重新挂载" onPress={() => void attach()} disabled={busy || !peerOnline} variant="soft" />
+          <CircleButton icon={RefreshCw} label="重新挂载" onPress={() => void attach()} disabled={busy || !peerOnline} />
         }
       />
 
@@ -147,19 +147,19 @@ export default function TerminalMirrorScreen() {
           )}
         </View>
 
-        <View style={[styles.terminal, { backgroundColor: theme.bgSidebar, borderColor: theme.border }]}>
-          <View style={[styles.terminalBar, { borderBottomColor: theme.border }]}>
-            <View style={[styles.windowDot, { backgroundColor: theme.red }]} />
-            <View style={[styles.windowDot, { backgroundColor: theme.amber }]} />
-            <View style={[styles.windowDot, { backgroundColor: theme.green }]} />
+        <View style={[styles.terminal, { backgroundColor: theme.terminal }]}>
+          <View style={styles.terminalBar}>
+            <View style={[styles.windowDot, { backgroundColor: "#f0756b" }]} />
+            <View style={[styles.windowDot, { backgroundColor: "#e0a84a" }]} />
+            <View style={[styles.windowDot, { backgroundColor: "#34d399" }]} />
             <View style={styles.flex} />
-            <Text style={[styles.terminalBarText, { color: theme.textTertiary }]} numberOfLines={1}>
-              {info ? basename(info.cwd) : terminalId}
+            <Text style={styles.terminalBarText} numberOfLines={1}>
+              {info ? `${basename(info.cwd)} · ${info.shell}` : terminalId}
             </Text>
           </View>
           <ScrollView ref={scrollRef} contentContainerStyle={styles.outputContent}>
             <ScrollView horizontal showsHorizontalScrollIndicator={false}>
-              <Text style={[styles.output, { color: theme.text }]}>{output || "（暂无输出）"}</Text>
+              <Text style={[styles.output, { color: theme.terminalText }]}>{output || "（暂无输出）"}</Text>
             </ScrollView>
           </ScrollView>
         </View>
@@ -247,7 +247,6 @@ const styles = StyleSheet.create({
   terminal: {
     flex: 1,
     borderRadius: radius.l,
-    borderWidth: StyleSheet.hairlineWidth,
     overflow: "hidden"
   },
   terminalBar: {
@@ -256,10 +255,11 @@ const styles = StyleSheet.create({
     gap: 6,
     paddingHorizontal: spacing.m,
     paddingVertical: spacing.s,
-    borderBottomWidth: StyleSheet.hairlineWidth
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: "#2a2a2a"
   },
   windowDot: { width: 10, height: 10, borderRadius: radius.pill },
-  terminalBarText: { ...typeScale.caption, fontWeight: "400" },
+  terminalBarText: { ...typeScale.caption, fontWeight: "400", color: "#8e8e8e" },
   outputContent: { padding: spacing.m },
   output: { fontFamily: monoFont, fontSize: 12, lineHeight: 17 },
   quickRow: { flexDirection: "row", gap: spacing.s },

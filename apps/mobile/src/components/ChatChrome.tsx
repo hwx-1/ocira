@@ -1,0 +1,549 @@
+import * as Haptics from "expo-haptics";
+import { useState, type ReactNode } from "react";
+import { StyleSheet, Text, TextInput, View, type StyleProp, type ViewStyle } from "react-native";
+import { ArrowUp, AudioLines, ChevronLeft, ChevronRight, Mic, Plus, X } from "lucide-react-native";
+import { useTheme } from "../theme/ThemeProvider";
+import { pressScale, radius, shadow, spacing, typeScale } from "../theme/tokens";
+import { PressableScale, StatusDot, type IconComponent } from "./ui";
+
+/** ChatGPT iOS 风格悬浮圆形图标按钮 */
+export function CircleButton({
+  icon: Icon,
+  label,
+  onPress,
+  disabled,
+  flat = false
+}: {
+  icon: IconComponent;
+  label: string;
+  onPress?: () => void;
+  disabled?: boolean;
+  /** 放入 PillGroup 内部时去掉自身外框与阴影 */
+  flat?: boolean;
+}) {
+  const { theme } = useTheme();
+  return (
+    <PressableScale
+      accessibilityLabel={label}
+      disabled={disabled}
+      onPress={onPress}
+      scaleTo={pressScale.strong}
+      haptic={Haptics.ImpactFeedbackStyle.Light}
+      style={(pressed) => [
+        flat ? styles.pillInnerBtn : styles.circleBtn,
+        !flat && shadow("card", theme),
+        !flat && {
+          backgroundColor: pressed ? theme.bgSubtle : theme.bgElevated,
+          borderColor: theme.border
+        },
+        flat && pressed ? { backgroundColor: theme.bgSubtle } : null,
+        disabled ? styles.disabled : null
+      ]}
+    >
+      <Icon size={19} color={theme.text} strokeWidth={1.9} />
+    </PressableScale>
+  );
+}
+
+/** 右上角胶囊组合按钮（例如「新建 | 更多」） */
+export function PillGroup({ children }: { children: ReactNode[] }) {
+  const { theme } = useTheme();
+  return (
+    <View
+      style={[
+        styles.pillGroup,
+        shadow("card", theme),
+        { backgroundColor: theme.bgElevated, borderColor: theme.border }
+      ]}
+    >
+      {children.map((child, index) => (
+        <View key={index} style={styles.pillGroupItem}>
+          {index > 0 ? <View style={[styles.pillDivider, { backgroundColor: theme.border }]} /> : null}
+          {child}
+        </View>
+      ))}
+    </View>
+  );
+}
+
+/** 极简顶部导航栏：左侧圆形按钮 + 可选居中标题 + 右侧胶囊/圆形按钮 */
+export function TopBar({
+  left,
+  title,
+  right,
+  onBack
+}: {
+  left?: ReactNode;
+  title?: string;
+  right?: ReactNode;
+  onBack?: () => void;
+}) {
+  const { theme } = useTheme();
+  return (
+    <View style={styles.topBar}>
+      <View style={styles.topSideLeft}>
+        {onBack ? <CircleButton icon={ChevronLeft} label="返回" onPress={onBack} /> : left}
+      </View>
+      {title ? (
+        <Text style={[styles.topTitle, { color: theme.text }]} numberOfLines={1}>
+          {title}
+        </Text>
+      ) : (
+        <View style={styles.flex} />
+      )}
+      <View style={styles.topSideRight}>{right}</View>
+    </View>
+  );
+}
+
+/** 极简无边框列表行：对齐设计稿细分割线行结构 */
+export function ListRow({
+  icon: Icon,
+  iconColor,
+  dotColor,
+  dotPulse = false,
+  title,
+  subtitle,
+  time,
+  chevron = false,
+  right,
+  onPress,
+  destructive = false,
+  hideBorder = false,
+  accessibilityLabel,
+  children
+}: {
+  icon?: IconComponent;
+  iconColor?: string;
+  dotColor?: string;
+  dotPulse?: boolean;
+  title: string;
+  subtitle?: string;
+  time?: string;
+  chevron?: boolean;
+  right?: ReactNode;
+  onPress?: () => void;
+  destructive?: boolean;
+  hideBorder?: boolean;
+  accessibilityLabel?: string;
+  children?: ReactNode;
+}) {
+  const { theme } = useTheme();
+  const inner = (pressed: boolean) => (
+    <View
+      style={[
+        styles.listRow,
+        !hideBorder && { borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.border },
+        pressed ? { backgroundColor: theme.bgSubtle } : null
+      ]}
+    >
+      {Icon ? (
+        <View style={styles.rowLead}>
+          <Icon size={20} color={destructive ? theme.red : iconColor ?? theme.textSecondary} strokeWidth={1.8} />
+        </View>
+      ) : dotColor ? (
+        <View style={styles.rowDotWrap}>
+          <StatusDot color={dotColor} pulse={dotPulse} size={8} />
+        </View>
+      ) : null}
+      <View style={styles.rowMain}>
+        <Text
+          style={[styles.rowTitle, { color: destructive ? theme.red : theme.text }]}
+          numberOfLines={1}
+        >
+          {title}
+        </Text>
+        {subtitle ? (
+          <Text style={[styles.rowSub, { color: theme.textTertiary }]} numberOfLines={2}>
+            {subtitle}
+          </Text>
+        ) : null}
+        {children}
+      </View>
+      {time ? (
+        <Text style={[styles.rowTime, { color: theme.textTertiary }]} numberOfLines={1}>
+          {time}
+        </Text>
+      ) : null}
+      {right}
+      {chevron ? <ChevronRight size={17} color={theme.textTertiary} strokeWidth={1.9} /> : null}
+    </View>
+  );
+
+  if (!onPress) return inner(false);
+
+  return (
+    <PressableScale
+      accessibilityLabel={accessibilityLabel ?? title}
+      onPress={onPress}
+      scaleTo={pressScale.subtle}
+    >
+      {inner}
+    </PressableScale>
+  );
+}
+
+/** 区块小标题 + 可选右侧文字操作 */
+export function SectionLabel({
+  children,
+  actionLabel,
+  onAction,
+  style
+}: {
+  children: string;
+  actionLabel?: string;
+  onAction?: () => void;
+  style?: StyleProp<ViewStyle>;
+}) {
+  const { theme } = useTheme();
+  return (
+    <View style={[styles.sectionRow, style]}>
+      <Text style={[styles.sectionText, { color: theme.textSecondary }]}>{children}</Text>
+      {actionLabel && onAction ? (
+        <PressableScale onPress={onAction} scaleTo={pressScale.subtle}>
+          <Text style={[styles.sectionAction, { color: theme.blue }]}>{actionLabel}</Text>
+        </PressableScale>
+      ) : null}
+    </View>
+  );
+}
+
+/** 胶囊筛选标签组（全部 / 进行中 / 已结束 / 外观等） */
+export function FilterChips<T extends string>({
+  options,
+  value,
+  onChange
+}: {
+  options: Array<{ value: T; label: string }>;
+  value: T;
+  onChange: (next: T) => void;
+}) {
+  const { theme } = useTheme();
+  return (
+    <View style={styles.chips}>
+      {options.map((option) => {
+        const active = option.value === value;
+        return (
+          <PressableScale
+            key={option.value}
+            accessibilityLabel={option.label}
+            accessibilityState={{ selected: active }}
+            onPress={() => {
+              void Haptics.selectionAsync();
+              onChange(option.value);
+            }}
+            scaleTo={pressScale.subtle}
+            style={[
+              styles.chip,
+              {
+                backgroundColor: active ? theme.accent : theme.bg,
+                borderColor: active ? theme.accent : theme.borderStrong
+              }
+            ]}
+          >
+            <Text style={[styles.chipText, { color: active ? theme.accentContrast : theme.text }]}>
+              {option.label}
+            </Text>
+          </PressableScale>
+        );
+      })}
+    </View>
+  );
+}
+
+/** ChatGPT 风格底部悬浮胶囊输入器（+ 工具按钮、输入框、麦克风、发送/语音/停止） */
+export function PillComposer({
+  value,
+  onChangeText,
+  placeholder = "问点什么",
+  streaming = false,
+  disabled = false,
+  canSend,
+  onSend,
+  onStop,
+  onPressPlus,
+  onPressVoice,
+  footnote,
+  topSlot
+}: {
+  value: string;
+  onChangeText: (text: string) => void;
+  placeholder?: string;
+  streaming?: boolean;
+  disabled?: boolean;
+  canSend?: boolean;
+  onSend: () => void;
+  onStop?: () => void;
+  onPressPlus?: () => void;
+  onPressVoice?: () => void;
+  footnote?: string;
+  topSlot?: ReactNode;
+}) {
+  const { theme } = useTheme();
+  const [focused, setFocused] = useState(false);
+  const hasDraft = Boolean(value.trim());
+  const allowSend = canSend ?? (hasDraft && !disabled);
+
+  return (
+    <View style={[styles.composerWrap, { backgroundColor: theme.bg }]}>
+      {topSlot}
+      <View style={styles.composerRow}>
+        <View
+          style={[
+            styles.composerPill,
+            {
+              backgroundColor: theme.bgSubtle,
+              borderColor: focused ? theme.borderStrong : "transparent"
+            }
+          ]}
+        >
+          {onPressPlus ? (
+            <PressableScale
+              accessibilityLabel="添加内容或选择工具"
+              onPress={onPressPlus}
+              scaleTo={pressScale.strong}
+              style={styles.composerIconBtn}
+            >
+              <Plus size={20} color={theme.text} strokeWidth={2} />
+            </PressableScale>
+          ) : null}
+
+          <TextInput
+            value={value}
+            onChangeText={onChangeText}
+            placeholder={placeholder}
+            placeholderTextColor={theme.textTertiary}
+            multiline
+            maxLength={4000}
+            editable={!disabled}
+            onFocus={() => setFocused(true)}
+            onBlur={() => setFocused(false)}
+            style={[styles.composerInput, { color: theme.text }]}
+          />
+
+          {onPressVoice ? (
+            <PressableScale
+              accessibilityLabel="语音输入"
+              onPress={onPressVoice}
+              scaleTo={pressScale.strong}
+              style={styles.composerIconBtn}
+            >
+              <Mic size={19} color={theme.textSecondary} strokeWidth={1.9} />
+            </PressableScale>
+          ) : null}
+        </View>
+
+        {streaming ? (
+          <PressableScale
+            accessibilityLabel="停止生成"
+            onPress={onStop}
+            scaleTo={pressScale.strong}
+            style={[styles.composerAction, { backgroundColor: theme.accent }]}
+          >
+            <X size={18} color={theme.accentContrast} strokeWidth={2.4} />
+          </PressableScale>
+        ) : hasDraft || allowSend || !onPressVoice ? (
+          <PressableScale
+            accessibilityLabel="发送"
+            disabled={!allowSend}
+            onPress={onSend}
+            scaleTo={pressScale.strong}
+            haptic={Haptics.ImpactFeedbackStyle.Light}
+            style={[
+              styles.composerAction,
+              { backgroundColor: theme.accent, opacity: allowSend ? 1 : 0.28 }
+            ]}
+          >
+            <ArrowUp size={19} color={theme.accentContrast} strokeWidth={2.4} />
+          </PressableScale>
+        ) : (
+          <PressableScale
+            accessibilityLabel="语音对话"
+            onPress={onPressVoice}
+            scaleTo={pressScale.strong}
+            haptic={Haptics.ImpactFeedbackStyle.Light}
+            style={[styles.composerAction, { backgroundColor: "#0a84ff" }]}
+          >
+            <AudioLines size={19} color="#ffffff" strokeWidth={2.2} />
+          </PressableScale>
+        )}
+      </View>
+      {footnote ? (
+        <Text style={[styles.composerFootnote, { color: theme.textTertiary }]}>{footnote}</Text>
+      ) : null}
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  flex: { flex: 1 },
+  disabled: { opacity: 0.4 },
+  topBar: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    paddingHorizontal: spacing.l,
+    paddingTop: spacing.s,
+    paddingBottom: spacing.s,
+    minHeight: 54,
+    gap: spacing.s
+  },
+  topSideLeft: { minWidth: 42, flexDirection: "row", alignItems: "center" },
+  topSideRight: { minWidth: 42, flexDirection: "row", alignItems: "center", justifyContent: "flex-end" },
+  topTitle: {
+    flex: 1,
+    textAlign: "center",
+    ...typeScale.headline,
+    fontWeight: "600"
+  },
+  circleBtn: {
+    width: 40,
+    height: 40,
+    borderRadius: radius.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+    alignItems: "center",
+    justifyContent: "center"
+  },
+  pillGroup: {
+    flexDirection: "row",
+    alignItems: "center",
+    height: 40,
+    borderRadius: radius.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+    paddingHorizontal: 2,
+    overflow: "hidden"
+  },
+  pillGroupItem: {
+    flexDirection: "row",
+    alignItems: "center"
+  },
+  pillInnerBtn: {
+    width: 40,
+    height: 36,
+    borderRadius: radius.pill,
+    alignItems: "center",
+    justifyContent: "center"
+  },
+  pillDivider: {
+    width: StyleSheet.hairlineWidth,
+    height: 18
+  },
+  listRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: spacing.m,
+    paddingVertical: 14,
+    paddingHorizontal: 2
+  },
+  rowLead: {
+    width: 24,
+    alignItems: "center",
+    justifyContent: "center"
+  },
+  rowDotWrap: {
+    width: 14,
+    alignItems: "center",
+    justifyContent: "center",
+    paddingTop: 2
+  },
+  rowMain: {
+    flex: 1,
+    minWidth: 0,
+    gap: 3
+  },
+  rowTitle: {
+    ...typeScale.body,
+    fontWeight: "500"
+  },
+  rowSub: {
+    ...typeScale.footnote,
+    lineHeight: 18
+  },
+  rowTime: {
+    ...typeScale.caption,
+    fontWeight: "400"
+  },
+  sectionRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    marginTop: spacing.l,
+    marginBottom: spacing.xs
+  },
+  sectionText: {
+    ...typeScale.footnote,
+    fontWeight: "500"
+  },
+  sectionAction: {
+    ...typeScale.footnote,
+    fontWeight: "600"
+  },
+  chips: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: spacing.s,
+    marginVertical: spacing.xs
+  },
+  chip: {
+    height: 36,
+    borderRadius: radius.pill,
+    borderWidth: StyleSheet.hairlineWidth,
+    paddingHorizontal: spacing.m + 4,
+    alignItems: "center",
+    justifyContent: "center"
+  },
+  chipText: {
+    ...typeScale.callout,
+    fontWeight: "500"
+  },
+  composerWrap: {
+    paddingHorizontal: spacing.l,
+    paddingTop: spacing.s,
+    paddingBottom: spacing.s,
+    gap: spacing.xs
+  },
+  composerRow: {
+    flexDirection: "row",
+    alignItems: "flex-end",
+    gap: spacing.s
+  },
+  composerPill: {
+    flex: 1,
+    flexDirection: "row",
+    alignItems: "flex-end",
+    borderRadius: 24,
+    borderWidth: 1,
+    paddingHorizontal: 6,
+    paddingVertical: 4,
+    minHeight: 46
+  },
+  composerIconBtn: {
+    width: 36,
+    height: 36,
+    borderRadius: radius.pill,
+    alignItems: "center",
+    justifyContent: "center"
+  },
+  composerInput: {
+    flex: 1,
+    maxHeight: 120,
+    minHeight: 36,
+    fontSize: 15,
+    lineHeight: 20,
+    paddingVertical: 8,
+    paddingHorizontal: 6
+  },
+  composerAction: {
+    width: 44,
+    height: 44,
+    borderRadius: radius.pill,
+    alignItems: "center",
+    justifyContent: "center"
+  },
+  composerFootnote: {
+    ...typeScale.caption,
+    fontWeight: "400",
+    textAlign: "center",
+    paddingTop: 2
+  }
+});

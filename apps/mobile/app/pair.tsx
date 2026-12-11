@@ -5,7 +5,8 @@ import { useRouter } from "expo-router";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Animated, Easing, ScrollView, StyleSheet, Text, View } from "react-native";
 import { Camera, ClipboardPaste, Link, Lock, QrCode } from "lucide-react-native";
-import { Appear, Banner, Button, Card, Field, Header, IconTile, Screen, SectionTitle } from "@/components/ui";
+import { TopBar } from "@/components/ChatChrome";
+import { Appear, Banner, Button, Card, Field, IconTile, Screen, SectionTitle } from "@/components/ui";
 import { claimPairing, parsePairingLink } from "@/lib/remote-client";
 import { useRemote } from "@/state/remote";
 import { useSession } from "@/state/session";
@@ -136,7 +137,7 @@ export default function PairScreen() {
 
   return (
     <Screen>
-      <Header title="配对桌面端" subtitle="端到端加密" onBack={() => router.back()} />
+      <TopBar title="配对桌面端" onBack={() => router.back()} />
 
       <ScrollView contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
         {error ? <Banner text={error} tone="red" onDismiss={() => setError(null)} /> : null}

@@ -8,7 +8,7 @@ import { Button } from "@/components/ui/button";
 export const TAB_LABELS: Record<WorkspaceTab, string> = {
   chat: "对话",
   billing: "账单与订阅",
-  account: "账号",
+  account: "个人主页",
   settings: "个人设置"
 };
 
@@ -18,7 +18,7 @@ const NAV_GROUPS: { title: string; items: { tab: WorkspaceTab; icon: typeof Mess
     items: [{ tab: "chat", icon: MessageSquare }]
   },
   {
-    title: "账号",
+    title: "个人",
     items: [
       { tab: "billing", icon: Wallet },
       { tab: "account", icon: UserRound },

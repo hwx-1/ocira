@@ -11,11 +11,13 @@ import { Button, IconTile, Pill } from "./ui";
 export function ApprovalCard({
   approval,
   busy,
-  onResolve
+  onResolve,
+  resolved
 }: {
   approval: PendingApproval;
   busy?: boolean;
-  onResolve: (approved: boolean) => void;
+  onResolve: (approved: boolean, feedback?: string) => void;
+  resolved?: { approved: boolean; feedback?: string; auto?: boolean; expired?: boolean } | null;
 }) {
   const { theme } = useTheme();
   return (
@@ -30,7 +32,11 @@ export function ApprovalCard({
             {formatRelativeTime(approval.createdAt) || "刚刚"}
           </Text>
         </View>
-        <Pill label="待审批" tone="amber" dot />
+        <Pill
+          label={resolved ? (resolved.expired ? "已失效" : resolved.approved ? "已允许" : "已拒绝") : "待审批"}
+          tone={resolved ? (resolved.approved ? "green" : "neutral") : "amber"}
+          dot={!resolved}
+        />
       </View>
 
       <Text style={[styles.summary, { color: theme.text }]}>{approval.summary}</Text>
@@ -55,10 +61,18 @@ export function ApprovalCard({
 
       {approval.payload?.unifiedDiff ? <DiffView diff={approval.payload.unifiedDiff} /> : null}
 
-      <View style={styles.actions}>
-        <Button label="允许" variant="success" size="md" onPress={() => onResolve(true)} disabled={busy} style={styles.actionButton} />
-        <Button label="拒绝" variant="secondary" size="md" onPress={() => onResolve(false)} disabled={busy} style={styles.actionButton} />
-      </View>
+      {resolved?.feedback ? (
+        <Text style={[styles.feedback, { color: theme.textSecondary, backgroundColor: theme.bgSubtle }]}>
+          审阅意见：{resolved.feedback}
+        </Text>
+      ) : null}
+
+      {!resolved ? (
+        <View style={styles.actions}>
+          <Button label="允许" variant="success" size="md" onPress={() => onResolve(true)} disabled={busy} style={styles.actionButton} />
+          <Button label="拒绝" variant="secondary" size="md" onPress={() => onResolve(false)} disabled={busy} style={styles.actionButton} />
+        </View>
+      ) : null}
     </View>
   );
 }
@@ -88,5 +102,6 @@ const styles = StyleSheet.create({
   fileRow: { flexDirection: "row", alignItems: "center", gap: 6 },
   filePath: { flex: 1, fontSize: 12 },
   actions: { flexDirection: "row", gap: spacing.s, marginTop: spacing.xs },
-  actionButton: { flex: 1 }
+  actionButton: { flex: 1 },
+  feedback: { ...typeScale.footnote, lineHeight: 18, borderRadius: radius.s, padding: spacing.s }
 });

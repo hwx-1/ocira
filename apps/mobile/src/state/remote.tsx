@@ -1,6 +1,7 @@
 import Constants from "expo-constants";
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { AppState, Platform } from "react-native";
+import { drainEventGap, EVENT_PAGE_SIZE } from "../lib/event-backfill";
 import { describeEvent, eventTone, type Tone } from "../lib/format";
 import { loadPairings, removePairing, savePairing } from "../lib/pairings";
 import {
@@ -20,7 +21,10 @@ import type {
   RemoteSubscribeResult,
   TaskEventsResult,
   TaskListSyncResult,
-  TaskSummary
+  TaskModelOption,
+  TaskSummary,
+  AttachmentInfo,
+  QueuedFollowUp
 } from "../lib/types";
 import { useSession } from "./session";
 
@@ -54,18 +58,40 @@ interface RemoteContextValue {
   archivedTasks: TaskSummary[];
   approvals: PendingApproval[];
   projects: ProjectInfo[];
+  /** 桌面端当前可派发的任务模型（models.snapshot.taskModels） */
+  taskModels: TaskModelOption[];
   logs: RemoteLogLine[];
   request: <T>(method: string, params?: Record<string, unknown>) => Promise<T>;
-  subscribeEvents: (listener: (event: DaemonEvent) => void) => () => void;
+  subscribeEvents: (listener: (event: DaemonEvent, opts?: { replay?: boolean }) => void) => () => void;
   connect: (pairing: RemotePairingRecord) => void;
   disconnect: () => void;
   addPairing: (record: RemotePairingRecord) => Promise<void>;
   forget: (pairingId: string) => Promise<void>;
   refresh: () => Promise<void>;
-  startTask: (params: { prompt: string; workspace: string; isolation: "local" | "worktree" }) => Promise<void>;
-  followUp: (taskId: string, prompt: string) => Promise<void>;
+  startTask: (params: {
+    prompt: string;
+    workspace: string;
+    isolation: "local" | "worktree";
+    modelChoice?: { mode: "auto" } | { mode: "manual"; modelId: string };
+    attachmentIds?: string[];
+    requirePlanApproval?: boolean;
+  }) => Promise<{ taskId: string }>;
+  followUp: (
+    taskId: string,
+    prompt: string,
+    modelChoice?: { mode: "auto" } | { mode: "manual"; modelId: string },
+    attachmentIds?: string[]
+  ) => Promise<{ queued?: boolean; round?: number }>;
   cancelTask: (taskId: string) => Promise<void>;
   resolveApproval: (approvalId: string, approved: boolean, feedback?: string) => Promise<void>;
+  uploadAttachment: (image: { name: string; mimeType: string; data: string }) => Promise<AttachmentInfo>;
+  listFollowUps: (taskId: string) => Promise<QueuedFollowUp[]>;
+  updateFollowUp: (taskId: string, followUpId: number, prompt: string) => Promise<QueuedFollowUp[]>;
+  deleteFollowUp: (taskId: string, followUpId: number) => Promise<QueuedFollowUp[]>;
+  prioritizeFollowUp: (taskId: string, followUpId: number) => Promise<QueuedFollowUp[]>;
+  renameTask: (taskId: string, title: string | null) => Promise<void>;
+  setPlanApproval: (taskId: string, required: boolean) => Promise<void>;
+  archiveTask: (taskId: string, archived: boolean) => Promise<void>;
   clearError: () => void;
 }
 
@@ -96,13 +122,14 @@ export function RemoteProvider({ children }: { children: ReactNode }) {
   const [archivedTasks, setArchivedTasks] = useState<TaskSummary[]>([]);
   const [approvals, setApprovals] = useState<PendingApproval[]>([]);
   const [projects, setProjects] = useState<ProjectInfo[]>([]);
+  const [taskModels, setTaskModels] = useState<TaskModelOption[]>([]);
   const [logs, setLogs] = useState<RemoteLogLine[]>([]);
 
   const clientRef = useRef<RemoteEngineClient | null>(null);
   const seqRef = useRef(0);
   const logSeqRef = useRef(0);
   const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const extraListenersRef = useRef(new Set<(event: DaemonEvent) => void>());
+  const extraListenersRef = useRef(new Set<(event: DaemonEvent, opts?: { replay?: boolean }) => void>());
   const accountRef = useRef<string | null>(null);
   /** 行数据与快照 id（增量合并的事实来源，state 只是投影） */
   const rowsRef = useRef<Record<SyncScope, TaskSummary[]>>({ active: [], archived: [] });
@@ -112,13 +139,14 @@ export function RemoteProvider({ children }: { children: ReactNode }) {
     lastSeq: 0,
     unacked: 0
   });
-  const handleEventRef = useRef<(event: DaemonEvent) => void>(() => {});
+  const handleEventRef = useRef<(event: DaemonEvent, opts?: { replay?: boolean }) => void>(() => {});
 
   const clearData = useCallback(() => {
     setTasks([]);
     setArchivedTasks([]);
     setApprovals([]);
     setProjects([]);
+    setTaskModels([]);
     setLogs([]);
     seqRef.current = 0;
     rowsRef.current = { active: [], archived: [] };
@@ -169,16 +197,18 @@ export function RemoteProvider({ children }: { children: ReactNode }) {
     const client = clientRef.current;
     if (!client || !client.connected) return;
     try {
-      const [activeRows, archivedRows, approvalList, projectList] = await Promise.all([
+      const [activeRows, archivedRows, approvalList, projectList, modelSnapshot] = await Promise.all([
         syncScope(client, "active", 50),
         syncScope(client, "archived", 30),
         client.request<PendingApproval[]>("approval.list", {}),
-        client.request<ProjectInfo[]>("project.list", {})
+        client.request<ProjectInfo[]>("project.list", {}),
+        client.request<{ taskModels?: TaskModelOption[] }>("models.snapshot", {})
       ]);
       setTasks(activeRows);
       setArchivedTasks(archivedRows);
       setApprovals(approvalList ?? []);
       setProjects(projectList ?? []);
+      setTaskModels(modelSnapshot?.taskModels ?? []);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
@@ -192,11 +222,11 @@ export function RemoteProvider({ children }: { children: ReactNode }) {
     }, REFRESH_DEBOUNCE_MS);
   }, [refresh]);
 
-  const flushAck = useCallback(async () => {
+  const flushAck = useCallback(async (force = false) => {
     const client = clientRef.current;
     const stream = streamRef.current;
     if (!stream.token || !client?.connected) return;
-    if (stream.unacked === 0) return;
+    if (stream.unacked === 0 && !force) return;
     stream.unacked = 0;
     try {
       await client.request("remote.ack", { streamToken: stream.token, seq: stream.lastSeq });
@@ -222,19 +252,35 @@ export function RemoteProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
-  const backfill = useCallback(async (fromSeq: number) => {
+  const backfillRunningRef = useRef(false);
+  const backfill = useCallback(async (fromSeq: number, targetSeq?: number) => {
     const client = clientRef.current;
-    if (!client || !client.connected) return;
+    if (!client || !client.connected || backfillRunningRef.current) return;
+    backfillRunningRef.current = true;
     try {
-      const result = await client.request<TaskEventsResult>("task.events", {
-        sinceSeq: Math.max(0, fromSeq - 1),
-        limit: 500
+      // 大缺口必须循环补完：宿主在收到 gapTo 的 ack 前会保持 paused，单次 500 条会永久卡住。
+      await drainEventGap({
+        fromSeq,
+        toSeq: targetSeq,
+        pageSize: EVENT_PAGE_SIZE,
+        shouldContinue: () => client.connected,
+        fetchPage: (cursor, limit) =>
+          client.request<TaskEventsResult>("task.events", { sinceSeq: cursor, limit }),
+        onRecord: (record) => {
+          handleEventRef.current({ ...record.event, seq: record.seq }, { replay: true });
+        },
+        onAck: (cursor) => {
+          // 即使记录已在实时流中见过，也要推进到实际返回位置，才能解除宿主 paused。
+          streamRef.current.lastSeq = Math.max(streamRef.current.lastSeq, cursor);
+          return flushAck(true);
+        }
       });
-      for (const record of result.events ?? []) handleEventRef.current({ ...record.event, seq: record.seq });
     } catch {
-      // 补拉失败靠下一次 gap 或兜底轮询
+      // 保留当前 lastSeq；下一次 gap / 重连 / 手动刷新会继续，不推进未收到的事件。
+    } finally {
+      backfillRunningRef.current = false;
     }
-  }, []);
+  }, [flushAck]);
 
   /** 应用推送状态：拿到 token 且宿主支持时把凭证注册到宿主（失败不影响在线通知） */
   const applyPushState = useCallback(async (next: PushState) => {
@@ -260,16 +306,25 @@ export function RemoteProvider({ children }: { children: ReactNode }) {
   }, [applyPushState]);
 
   const handleEvent = useCallback(
-    (event: DaemonEvent) => {
-      for (const listener of extraListenersRef.current) listener(event);
+    (event: DaemonEvent, opts: { replay?: boolean } = {}) => {
+      const replay = opts.replay === true;
       const seq = typeof event.seq === "number" ? event.seq : 0;
+      // replay 可能包含高水位以下、此前真正漏掉的 seq；交给订阅方按具体 seq 去重。
+      const duplicate = !replay && seq > 0 && seq <= seqRef.current;
       if (seq > 0) {
-        if (seq <= seqRef.current) return; // 补拉与实时流重叠的事件只处理一次
-        seqRef.current = seq;
+        if (seq > seqRef.current) seqRef.current = seq;
         const stream = streamRef.current;
         stream.lastSeq = Math.max(stream.lastSeq, seq);
         stream.unacked += 1;
-        if (stream.unacked >= ACK_BATCH) void flushAck();
+        if (!replay && stream.unacked >= ACK_BATCH) void flushAck();
+      }
+      if (duplicate) return;
+      // 新补拉事件仍交给任务详情归并；replay 标记用于抑制命令列表等附加请求。
+      for (const listener of extraListenersRef.current) listener(event, { replay });
+      if (replay) return; // 补拉不弹通知、不写全局日志、不触发全量列表刷新
+      if (event.type === "computer.frame" || event.type === "computer.stream_error" || event.type === "chat.delta") {
+        // 高频实时画面帧与桌面对话流式分片不写全局日志、不触发全量刷新
+        return;
       }
       const text = describeEvent(event);
       if (text) {
@@ -285,25 +340,33 @@ export function RemoteProvider({ children }: { children: ReactNode }) {
       }
       const type = event.type;
       // 手机在线但 app 在后台：宿主不会推（避免重复），这里自己弹本地通知
-      if ((type === "approval.required" || type === "task.finished") && AppState.currentState !== "active") {
+      if (!replay && (type === "approval.required" || type === "plan.review_required" || type === "task.finished") && AppState.currentState !== "active") {
+        const needsDecision = type !== "task.finished";
         void notifyLocal(
-          type === "approval.required" ? "需要审批" : "任务已结束",
-          type === "approval.required"
-            ? String(event.summary ?? "桌面端等待你的确认")
+          type === "plan.review_required" ? "等待批准执行计划" : needsDecision ? "需要审批" : "任务已结束",
+          needsDecision
+            ? String(event.summary ?? (type === "plan.review_required" ? "请查看计划并决定是否执行" : "桌面端等待你的确认"))
             : `状态：${String(event.status ?? "")}`,
-          { type, taskId: String(event.taskId ?? "") }
+          { type, taskId: String(event.taskId ?? ""), approvalId: String(event.approvalId ?? "") }
         );
       }
       if (type === "remote.stream_gap") {
-        void backfill(Number(event.fromSeq ?? 0));
+        void backfill(Number(event.fromSeq ?? 0), Number(event.toSeq ?? event.gapTo ?? event.headSeq ?? 0));
         return;
       }
+      const highFrequencyOutput =
+        type === "dag.node_update" || type === "pty.stdout" || type === "worker.output" || type === "terminal.output";
+      // task.follow_ups_changed 由任务详情订阅并局部刷新，避免全量列表请求。
       if (
-        type.startsWith("task.") ||
-        type.startsWith("approval.") ||
-        type.startsWith("worktree.") ||
-        type.startsWith("job.") ||
-        type === "remote.rows_changed"
+        !highFrequencyOutput &&
+        (type === "plan.review_required" ||
+          type === "plan.review_resolved" ||
+          type.startsWith("task.") ||
+          type.startsWith("approval.") ||
+          type.startsWith("worktree.") ||
+          type.startsWith("job.") ||
+          type.startsWith("plan.review_") ||
+          type === "remote.rows_changed")
       ) {
         scheduleRefresh();
       }
@@ -432,7 +495,7 @@ export function RemoteProvider({ children }: { children: ReactNode }) {
     return client.request<T>(method, params);
   }, []);
 
-  const subscribeEvents = useCallback((listener: (event: DaemonEvent) => void) => {
+  const subscribeEvents = useCallback((listener: (event: DaemonEvent, opts?: { replay?: boolean }) => void) => {
     extraListenersRef.current.add(listener);
     return () => {
       extraListenersRef.current.delete(listener);
@@ -471,21 +534,43 @@ export function RemoteProvider({ children }: { children: ReactNode }) {
   );
 
   const startTask = useCallback(
-    async (params: { prompt: string; workspace: string; isolation: "local" | "worktree" }) => {
-      await request("task.start", {
+    async (params: {
+      prompt: string;
+      workspace: string;
+      isolation: "local" | "worktree";
+      modelChoice?: { mode: "auto" } | { mode: "manual"; modelId: string };
+      attachmentIds?: string[];
+      requirePlanApproval?: boolean;
+    }) => {
+      const result = await request<{ taskId: string }>("task.start", {
         prompt: params.prompt.trim(),
         workspace: params.workspace,
-        isolation: params.isolation
+        isolation: params.isolation,
+        ...(params.modelChoice ? { modelChoice: params.modelChoice } : {}),
+        ...(params.attachmentIds?.length ? { attachmentIds: params.attachmentIds } : {}),
+        ...(params.requirePlanApproval ? { requirePlanApproval: true } : {})
       });
       await refresh();
+      return result;
     },
     [request, refresh]
   );
 
   const followUp = useCallback(
-    async (taskId: string, prompt: string) => {
-      await request("task.followUp", { taskId, prompt: prompt.trim() });
+    async (
+      taskId: string,
+      prompt: string,
+      modelChoice?: { mode: "auto" } | { mode: "manual"; modelId: string },
+      attachmentIds?: string[]
+    ) => {
+      const result = await request<{ queued?: boolean; round?: number }>("task.followUp", {
+        taskId,
+        prompt: prompt.trim(),
+        ...(modelChoice ? { modelChoice } : {}),
+        ...(attachmentIds?.length ? { attachmentIds } : {})
+      });
       await refresh();
+      return result;
     },
     [request, refresh]
   );
@@ -510,6 +595,67 @@ export function RemoteProvider({ children }: { children: ReactNode }) {
     [request, refresh]
   );
 
+  const uploadAttachment = useCallback(
+    async (image: { name: string; mimeType: string; data: string }) => {
+      const result = await request<AttachmentInfo>("attachment.upload", image);
+      return result;
+    },
+    [request]
+  );
+
+  const listFollowUps = useCallback(
+    async (taskId: string) => {
+      const result = await request<{ items: QueuedFollowUp[] }>("task.followUp.list", { taskId });
+      return result.items ?? [];
+    },
+    [request]
+  );
+
+  const mutateFollowUp = useCallback(
+    async (method: string, taskId: string, followUpId: number, prompt?: string) => {
+      const result = await request<{ items: QueuedFollowUp[] }>(method, { taskId, followUpId, prompt });
+      return result.items ?? [];
+    },
+    [request]
+  );
+
+  const updateFollowUp = useCallback(
+    (taskId: string, id: number, prompt: string) => mutateFollowUp("task.followUp.update", taskId, id, prompt),
+    [mutateFollowUp]
+  );
+  const deleteFollowUp = useCallback(
+    (taskId: string, id: number) => mutateFollowUp("task.followUp.delete", taskId, id),
+    [mutateFollowUp]
+  );
+  const prioritizeFollowUp = useCallback(
+    (taskId: string, id: number) => mutateFollowUp("task.followUp.prioritize", taskId, id),
+    [mutateFollowUp]
+  );
+
+  const renameTask = useCallback(
+    async (taskId: string, title: string | null) => {
+      await request("task.rename", { taskId, title });
+      await refresh();
+    },
+    [request, refresh]
+  );
+
+  const setPlanApproval = useCallback(
+    async (taskId: string, required: boolean) => {
+      await request("task.setPlanApproval", { taskId, required });
+      await refresh();
+    },
+    [request, refresh]
+  );
+
+  const archiveTask = useCallback(
+    async (taskId: string, archived: boolean) => {
+      await request(archived ? "task.archive" : "task.unarchive", { taskId });
+      await refresh();
+    },
+    [request, refresh]
+  );
+
   const clearError = useCallback(() => setError(null), []);
 
   const value = useMemo<RemoteContextValue>(
@@ -528,6 +674,7 @@ export function RemoteProvider({ children }: { children: ReactNode }) {
       archivedTasks,
       approvals,
       projects,
+      taskModels,
       logs,
       request,
       subscribeEvents,
@@ -540,6 +687,14 @@ export function RemoteProvider({ children }: { children: ReactNode }) {
       followUp,
       cancelTask,
       resolveApproval,
+      uploadAttachment,
+      listFollowUps,
+      updateFollowUp,
+      deleteFollowUp,
+      prioritizeFollowUp,
+      renameTask,
+      setPlanApproval,
+      archiveTask,
       clearError
     }),
     [
@@ -557,6 +712,7 @@ export function RemoteProvider({ children }: { children: ReactNode }) {
       archivedTasks,
       approvals,
       projects,
+      taskModels,
       logs,
       request,
       subscribeEvents,
@@ -569,6 +725,14 @@ export function RemoteProvider({ children }: { children: ReactNode }) {
       followUp,
       cancelTask,
       resolveApproval,
+      uploadAttachment,
+      listFollowUps,
+      updateFollowUp,
+      deleteFollowUp,
+      prioritizeFollowUp,
+      renameTask,
+      setPlanApproval,
+      archiveTask,
       clearError
     ]
   );

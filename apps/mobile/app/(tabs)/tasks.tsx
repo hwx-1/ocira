@@ -3,41 +3,34 @@ import { useEffect, useMemo, useState } from "react";
 import { RefreshControl, ScrollView, StyleSheet, Text, View } from "react-native";
 import {
   Check,
-  ChevronDown,
   Folder,
   Laptop,
   ListChecks,
-  Lock,
+  Menu,
+  MoreHorizontal,
   PlugZap,
+  Plus,
   QrCode,
   RefreshCw,
-  Send,
   ShieldCheck
 } from "lucide-react-native";
-import { ApprovalCard } from "@/components/ApprovalCard";
-import { TaskRow } from "@/components/TaskRow";
+import { ApprovalSheet } from "@/components/ApprovalSheet";
 import {
-  Appear,
-  Banner,
-  Button,
-  Card,
-  EmptyState,
-  Field,
-  Header,
-  IconButton,
-  IconTile,
-  Pill,
-  PressableScale,
-  Screen,
-  SectionTitle,
-  Segmented,
-  Sheet,
-  StatusDot
-} from "@/components/ui";
-import { basename, isTaskActive } from "@/lib/format";
+  CircleButton,
+  FilterChips,
+  ListRow,
+  PillGroup,
+  SectionLabel,
+  TopBar
+} from "@/components/ChatChrome";
+import { NewTaskSheet } from "@/components/NewTaskSheet";
+import { TaskRow } from "@/components/TaskRow";
+import { Appear, Banner, Button, EmptyState, Pill, Screen, Sheet } from "@/components/ui";
+import { isTaskActive } from "@/lib/format";
+import { useDrawer } from "@/state/drawer";
 import { useRemote } from "@/state/remote";
 import { useTheme } from "@/theme/ThemeProvider";
-import { pressScale, radius, spacing, typeScale } from "@/theme/tokens";
+import { spacing, typeScale } from "@/theme/tokens";
 
 type TaskFilter = "all" | "running" | "done" | "archived";
 
@@ -51,6 +44,7 @@ const FILTER_OPTIONS: Array<{ value: TaskFilter; label: string }> = [
 export default function TasksScreen() {
   const router = useRouter();
   const { theme } = useTheme();
+  const { openDrawer } = useDrawer();
   const {
     pairings,
     active,
@@ -66,20 +60,17 @@ export default function TasksScreen() {
     connect,
     disconnect,
     refresh,
-    startTask,
-    resolveApproval,
     clearError
   } = useRemote();
 
   const [filter, setFilter] = useState<TaskFilter>("all");
-  const [prompt, setPrompt] = useState("");
-  const [workspace, setWorkspace] = useState("");
-  const [isolation, setIsolation] = useState<"local" | "worktree">("local");
-  const [projectPickerOpen, setProjectPickerOpen] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [localError, setLocalError] = useState<string | null>(null);
+  const [selectedProject, setSelectedProject] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [resyncHint, setResyncHint] = useState(false);
+
+  const [newTaskOpen, setNewTaskOpen] = useState(false);
+  const [approvalSheetOpen, setApprovalSheetOpen] = useState(false);
+  const [deviceSheetOpen, setDeviceSheetOpen] = useState(false);
 
   useEffect(() => {
     if (!resyncedAt) return;
@@ -88,7 +79,6 @@ export default function TasksScreen() {
     return () => clearTimeout(timer);
   }, [resyncedAt]);
 
-  /** 握手被拒 / 版本不兼容：给出明确的处置建议而不是只抛原始错误 */
   const incompatibleHint = (() => {
     if (state !== "failed" || !error) return null;
     if (error.includes("client-too-old")) return "桌面端要求更高的协议版本，请升级移动端后重新配对";
@@ -98,52 +88,23 @@ export default function TasksScreen() {
     return null;
   })();
 
-  useEffect(() => {
-    if (!workspace && projects.length > 0) setWorkspace(projects[0].path);
-  }, [projects, workspace]);
-
-  const visibleTasks = useMemo(() => {
-    if (filter === "archived") return archivedTasks;
-    if (filter === "running") return tasks.filter((task) => isTaskActive(task.status));
-    if (filter === "done") return tasks.filter((task) => !isTaskActive(task.status));
-    return tasks;
-  }, [archivedTasks, filter, tasks]);
-
-  const otherPairings = useMemo(
-    () => pairings.filter((pairing) => pairing.pairingId !== active?.pairingId),
-    [active, pairings]
+  const selectedProjectObj = useMemo(
+    () => projects.find((p) => p.path === selectedProject) ?? null,
+    [projects, selectedProject]
   );
 
-  const handleDispatch = async () => {
-    const text = prompt.trim();
-    if (!text) return;
-    if (!workspace) {
-      setLocalError("请先选择工作区");
-      return;
-    }
-    setBusy(true);
-    setLocalError(null);
-    try {
-      await startTask({ prompt: text, workspace, isolation });
-      setPrompt("");
-    } catch (err) {
-      setLocalError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleResolve = async (approvalId: string, approved: boolean) => {
-    setBusy(true);
-    setLocalError(null);
-    try {
-      await resolveApproval(approvalId, approved);
-    } catch (err) {
-      setLocalError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
-    }
-  };
+  const visibleTasks = useMemo(() => {
+    const base =
+      filter === "archived"
+        ? archivedTasks
+        : filter === "running"
+          ? tasks.filter((task) => isTaskActive(task.status))
+          : filter === "done"
+            ? tasks.filter((task) => !isTaskActive(task.status))
+            : tasks;
+    if (!selectedProject) return base;
+    return base.filter((task) => task.workspacePath === selectedProject);
+  }, [archivedTasks, filter, selectedProject, tasks]);
 
   const handleRefresh = async () => {
     setRefreshing(true);
@@ -159,319 +120,265 @@ export default function TasksScreen() {
         : state === "reconnecting"
           ? "重连中"
           : peerOnline
-            ? "在线"
-            : "桌面端离线";
-
-  const connectionTone = peerOnline ? "green" : state === "connecting" || state === "handshaking" || state === "reconnecting" ? "amber" : "neutral";
-  const statusColor = peerOnline ? theme.green : connectionTone === "amber" ? theme.amber : theme.textTertiary;
+            ? `在线 · 端到端加密 v${protocol}`
+            : "桌面端离线 · 显示上次同步内容";
 
   return (
     <Screen>
-      <Header
+      <TopBar
+        left={<CircleButton icon={Menu} label="打开历史与菜单" onPress={openDrawer} />}
         title="任务"
-        subtitle={active ? `${active.hostName} · ${connectionLabel}` : "远程操作桌面端"}
         right={
-          active ? (
-            <IconButton icon={RefreshCw} label="刷新" onPress={() => void handleRefresh()} disabled={refreshing} variant="soft" />
-          ) : null
+          <PillGroup>
+            {[
+              <CircleButton
+                key="new"
+                icon={Plus}
+                label="发起新任务"
+                onPress={() => setNewTaskOpen(true)}
+                flat
+              />,
+              <CircleButton
+                key="more"
+                icon={MoreHorizontal}
+                label="设备与刷新"
+                onPress={() => setDeviceSheetOpen(true)}
+                flat
+              />
+            ]}
+          </PillGroup>
         }
       />
 
       <ScrollView
         contentContainerStyle={styles.content}
         keyboardShouldPersistTaps="handled"
+        showsVerticalScrollIndicator={false}
         refreshControl={
-          <RefreshControl refreshing={refreshing} onRefresh={() => void handleRefresh()} tintColor={theme.textTertiary} />
+          <RefreshControl
+            refreshing={refreshing}
+            onRefresh={() => void handleRefresh()}
+            tintColor={theme.textTertiary}
+          />
         }
       >
         {error ? <Banner text={error} tone="red" onDismiss={clearError} /> : null}
         {incompatibleHint ? <Banner text={incompatibleHint} tone="amber" /> : null}
-        {localError ? <Banner text={localError} tone="red" onDismiss={() => setLocalError(null)} /> : null}
 
         {!active ? (
-          <>
-            <Appear>
-              <Card variant="plain" style={styles.heroCard}>
-                <IconTile icon={Laptop} tone="blue" size={44} />
-                <View style={styles.heroText}>
-                  <Text style={[styles.heroTitle, { color: theme.text }]}>连接桌面端</Text>
-                  <Text style={[styles.hint, { color: theme.textSecondary }]}>
-                    在桌面端「设置 → 连接 → 远程操作」生成配对码，用手机相机扫二维码，或把配对链接粘贴进来。配对需要与桌面端相同的云账号。
-                  </Text>
-                </View>
-                <Button label="扫码或粘贴配对链接" size="lg" icon={QrCode} onPress={() => router.push("/pair")} />
-              </Card>
-            </Appear>
+          <Appear style={styles.unpaired}>
+            <EmptyState
+              icon={PlugZap}
+              title="连接桌面端"
+              subtitle="在桌面端「设置 → 连接 → 远程操作」生成配对码，扫码或粘贴链接即可远程操控。"
+              actionLabel="扫码或粘贴配对链接"
+              onAction={() => router.push("/pair")}
+            />
 
             {pairings.length > 0 ? (
-              <Appear delay={80}>
-                <Card padded={false}>
-                  <View style={styles.cardHeaderPad}>
-                    <SectionTitle>已配对设备</SectionTitle>
-                  </View>
-                  {pairings.map((pairing, index) => (
-                    <View
-                      key={pairing.pairingId}
-                      style={[
-                        styles.pairingRow,
-                        { borderTopColor: theme.border, borderTopWidth: index === 0 ? 0 : StyleSheet.hairlineWidth }
-                      ]}
-                    >
-                      <IconTile icon={Laptop} size={36} />
-                      <View style={styles.flex}>
-                        <Text style={[styles.pairingName, { color: theme.text }]} numberOfLines={1}>
-                          {pairing.hostName}
-                        </Text>
-                        <Text style={[styles.pairingMeta, { color: theme.textTertiary }]} numberOfLines={1}>
-                          {pairing.platform}
-                        </Text>
-                      </View>
-                      {pairing.v === 2 && pairing.hostPublicKeyB64 ? null : <Pill label="旧版配对" tone="amber" />}
+              <>
+                <SectionLabel>已配对设备</SectionLabel>
+                {pairings.map((pairing, idx) => (
+                  <ListRow
+                    key={pairing.pairingId}
+                    icon={Laptop}
+                    title={pairing.hostName}
+                    subtitle={pairing.platform}
+                    hideBorder={idx === pairings.length - 1}
+                    right={
                       <Button label="连接" size="sm" variant="secondary" onPress={() => connect(pairing)} />
-                    </View>
-                  ))}
-                </Card>
-              </Appear>
-            ) : (
-              <EmptyState
-                icon={PlugZap}
-                title="还没有配对设备"
-                subtitle="配对后即可在手机上发起任务、查看进度、处理审批与追加指令。"
-              />
-            )}
-          </>
+                    }
+                  />
+                ))}
+              </>
+            ) : null}
+          </Appear>
         ) : (
-          <>
-            <Appear>
-              <Card variant="plain">
-                <View style={styles.hostRow}>
-                  <IconTile icon={Laptop} tone={peerOnline ? "green" : "neutral"} size={40} />
-                  <View style={styles.flex}>
-                    <Text style={[styles.pairingName, { color: theme.text }]} numberOfLines={1}>
-                      {active.hostName}
-                    </Text>
-                    <View style={styles.hostMeta}>
-                      <StatusDot color={statusColor} pulse={peerOnline} size={6} />
-                      <Text style={[styles.pairingMeta, { color: theme.textTertiary }]} numberOfLines={1}>
-                        {active.platform} · {connectionLabel}
-                      </Text>
-                    </View>
-                  </View>
-                  <Button label="断开" size="sm" variant="ghost" onPress={disconnect} />
-                </View>
-
-                <View style={styles.securityRow}>
-                  <Lock size={13} color={theme.textTertiary} strokeWidth={2} />
-                  <Pill label={protocol === 2 ? "端到端加密 v2" : "端到端加密 v1"} tone={protocol === 2 ? "green" : "amber"} />
-                  {protocol === 1 ? (
-                    <Text style={[styles.pairingMeta, { color: theme.textTertiary }]}>
-                      旧版静态密钥配对，重新配对即可升级
-                    </Text>
-                  ) : null}
-                </View>
-
-                {otherPairings.length > 0 ? (
-                  <View style={styles.switchRow}>
-                    {otherPairings.map((pairing) => (
-                      <Button
-                        key={pairing.pairingId}
-                        label={`切换到 ${pairing.hostName}`}
-                        size="sm"
-                        variant="secondary"
-                        onPress={() => connect(pairing)}
-                      />
-                    ))}
-                  </View>
-                ) : null}
-              </Card>
-            </Appear>
-
-            {peerOnline ? (
-              <Appear delay={60}>
-                <Card>
-                  <SectionTitle icon={Send}>发起任务</SectionTitle>
-                  <PressableScale
-                    accessibilityLabel="选择工作区"
-                    onPress={() => setProjectPickerOpen(true)}
-                    style={(pressed) => [
-                      styles.workspaceButton,
-                      { backgroundColor: pressed ? theme.bgHover : theme.bg, borderColor: theme.borderStrong }
-                    ]}
-                  >
-                    <Folder size={16} color={theme.textSecondary} strokeWidth={2} />
-                    <Text
-                      style={[styles.workspaceText, { color: workspace ? theme.text : theme.textTertiary }]}
-                      numberOfLines={1}
-                    >
-                      {workspace ? basename(workspace) : "选择工作区"}
-                    </Text>
-                    <ChevronDown size={16} color={theme.textSecondary} strokeWidth={2} />
-                  </PressableScale>
-                  <Segmented
-                    options={[
-                      { value: "local", label: "项目目录执行" },
-                      { value: "worktree", label: "工作树隔离" }
-                    ]}
-                    value={isolation}
-                    onChange={setIsolation}
-                  />
-                  <Field
-                    value={prompt}
-                    onChangeText={setPrompt}
-                    placeholder="给桌面端下发一条指令"
-                    multiline
-                    maxLength={4000}
-                  />
-                  <Button
-                    label="派发"
-                    size="lg"
-                    icon={Send}
-                    onPress={() => void handleDispatch()}
-                    loading={busy}
-                    disabled={!prompt.trim()}
-                  />
-                </Card>
-              </Appear>
-            ) : (
-              <Banner text="桌面端当前离线，任务列表保留上次同步的内容。" tone="amber" />
-            )}
+          <Appear>
+            <ListRow
+              icon={Laptop}
+              iconColor={peerOnline ? theme.text : theme.textTertiary}
+              title={active.hostName}
+              subtitle={connectionLabel}
+              chevron
+              onPress={() => setDeviceSheetOpen(true)}
+            />
 
             {approvals.length > 0 ? (
-              <Appear delay={120}>
-                <Card style={[styles.approvalCard, { borderColor: theme.amberBorder, backgroundColor: theme.amberBg }]}>
-                  <View style={styles.sectionTitleInline}>
-                    <ShieldCheck size={15} color={theme.amber} strokeWidth={2} />
-                    <Text style={[styles.sectionTitleText, { color: theme.amber }]}>待审批</Text>
-                    <View style={styles.flex} />
-                    <Pill label={`${approvals.length} 项待处理`} tone="amber" dot />
-                  </View>
-                  {approvals.map((approval) => (
-                    <ApprovalCard
-                      key={approval.approvalId}
-                      approval={approval}
-                      busy={busy}
-                      onResolve={(approved) => void handleResolve(approval.approvalId, approved)}
-                    />
-                  ))}
-                </Card>
-              </Appear>
+              <ListRow
+                icon={ShieldCheck}
+                iconColor={theme.amber}
+                title={`${approvals.length} 项操作等待审批`}
+                subtitle={`${approvals[0].summary} · 需要你确认`}
+                chevron
+                onPress={() => setApprovalSheetOpen(true)}
+              />
             ) : null}
 
-            <View style={styles.listHeader}>
-              <Segmented options={FILTER_OPTIONS} value={filter} onChange={setFilter} />
-              {resyncHint ? <Pill label="列表已重新同步" tone="blue" /> : null}
+            {projects.length > 0 ? (
+              <>
+                <SectionLabel>电脑项目</SectionLabel>
+                {projects.map((project, idx) => {
+                  const count = tasks.filter((t) => t.workspacePath === project.path).length;
+                  const selected = selectedProject === project.path;
+                  return (
+                    <ListRow
+                      key={project.path}
+                      icon={Folder}
+                      iconColor={selected ? theme.text : theme.textSecondary}
+                      title={project.name}
+                      subtitle={`${project.path} · ${count} 个会话`}
+                      hideBorder={idx === projects.length - 1}
+                      chevron={!selected}
+                      right={selected ? <Check size={17} color={theme.text} strokeWidth={2.3} /> : undefined}
+                      onPress={() => setSelectedProject((curr) => (curr === project.path ? null : project.path))}
+                    />
+                  );
+                })}
+              </>
+            ) : null}
+
+            <SectionLabel
+              actionLabel={selectedProjectObj ? "显示全部项目" : undefined}
+              onAction={selectedProjectObj ? () => setSelectedProject(null) : undefined}
+            >
+              {selectedProjectObj ? `会话 · ${selectedProjectObj.name}` : "会话"}
+            </SectionLabel>
+
+            <View style={styles.filterRow}>
+              <FilterChips options={FILTER_OPTIONS} value={filter} onChange={setFilter} />
+              {resyncHint ? <Pill label="已重同步" tone="blue" /> : null}
             </View>
 
             {visibleTasks.length === 0 ? (
               <EmptyState
                 icon={ListChecks}
-                title={filter === "archived" ? "没有归档任务" : "还没有任务"}
-                subtitle={peerOnline ? "在上方输入指令即可让桌面端开始工作。" : "桌面端上线后会自动同步任务。"}
+                title={filter === "archived" ? "没有归档会话" : "还没有会话"}
+                subtitle={
+                  peerOnline
+                    ? "点击右上角 + 发起一条新任务，给电脑下发指令。"
+                    : "桌面端上线后会自动同步会话列表。"
+                }
+                actionLabel={peerOnline ? "发起新任务" : undefined}
+                onAction={peerOnline ? () => setNewTaskOpen(true) : undefined}
               />
             ) : (
-              <View style={styles.taskList}>
-                {visibleTasks.map((task) => (
-                  <TaskRow
-                    key={task.id}
-                    task={task}
-                    onPress={() => router.push({ pathname: "/task/[id]", params: { id: task.id } })}
-                  />
-                ))}
-              </View>
+              visibleTasks.map((task, idx) => (
+                <TaskRow
+                  key={task.id}
+                  task={task}
+                  approvals={approvals}
+                  hideBorder={idx === visibleTasks.length - 1}
+                  onPress={() => router.push({ pathname: "/task/[id]", params: { id: task.id } })}
+                />
+              ))
             )}
-          </>
+          </Appear>
         )}
       </ScrollView>
 
-      <Sheet visible={projectPickerOpen} onClose={() => setProjectPickerOpen(false)} title="选择工作区">
-        <ScrollView contentContainerStyle={styles.modalList}>
-          {projects.map((project) => {
-            const selected = project.path === workspace;
-            return (
-              <PressableScale
-                key={project.path}
-                accessibilityLabel={project.name}
-                onPress={() => {
-                  setWorkspace(project.path);
-                  setProjectPickerOpen(false);
-                }}
-                scaleTo={pressScale.subtle}
-                style={(pressed) => [
-                  styles.projectRow,
-                  {
-                    backgroundColor: selected ? theme.accentSoft : pressed ? theme.bgHover : "transparent",
-                    borderColor: selected ? theme.borderStrong : theme.border
-                  }
-                ]}
-              >
-                <IconTile icon={Folder} tone={selected ? "blue" : "neutral"} size={34} />
-                <View style={styles.flex}>
-                  <Text style={[styles.projectName, { color: theme.text }]} numberOfLines={1}>
-                    {project.name}
-                  </Text>
-                  <Text style={[styles.projectPath, { color: theme.textTertiary }]} numberOfLines={1}>
-                    {project.path}
-                  </Text>
-                </View>
-                {selected ? <Check size={18} color={theme.text} strokeWidth={2.4} /> : null}
-              </PressableScale>
-            );
-          })}
-          {projects.length === 0 ? (
-            <Text style={[styles.modalEmpty, { color: theme.textTertiary }]}>桌面端还没有登记项目目录</Text>
+      {/* 设备切换与刷新抽屉 */}
+      <Sheet visible={deviceSheetOpen} onClose={() => setDeviceSheetOpen(false)} title="桌面设备">
+        <ScrollView contentContainerStyle={styles.sheetBody}>
+          {active ? (
+            <ListRow
+              icon={RefreshCw}
+              title="刷新任务与项目列表"
+              subtitle="从桌面端重新同步最新状态"
+              onPress={() => {
+                setDeviceSheetOpen(false);
+                void handleRefresh();
+              }}
+            />
           ) : null}
+
+          <ListRow
+            icon={QrCode}
+            title="配对新的桌面端"
+            subtitle="扫码或粘贴配对链接"
+            chevron
+            onPress={() => {
+              setDeviceSheetOpen(false);
+              router.push("/pair");
+            }}
+          />
+
+          {pairings.length > 0 ? (
+            <>
+              <SectionLabel>已配对设备</SectionLabel>
+              {pairings.map((pairing, idx) => {
+                const isCurrent = pairing.pairingId === active?.pairingId;
+                return (
+                  <ListRow
+                    key={pairing.pairingId}
+                    icon={Laptop}
+                    title={pairing.hostName}
+                    subtitle={pairing.platform}
+                    hideBorder={idx === pairings.length - 1}
+                    right={
+                      isCurrent ? (
+                        <Button
+                          label="断开"
+                          size="sm"
+                          variant="ghost"
+                          onPress={() => {
+                            disconnect();
+                            setDeviceSheetOpen(false);
+                          }}
+                        />
+                      ) : (
+                        <Button
+                          label="切换"
+                          size="sm"
+                          variant="secondary"
+                          onPress={() => {
+                            connect(pairing);
+                            setDeviceSheetOpen(false);
+                          }}
+                        />
+                      )
+                    }
+                  />
+                );
+              })}
+            </>
+          ) : (
+            <Text style={[styles.hint, { color: theme.textTertiary }]}>还没有已配对的桌面端</Text>
+          )}
         </ScrollView>
       </Sheet>
+
+      <ApprovalSheet visible={approvalSheetOpen} onClose={() => setApprovalSheetOpen(false)} />
+      <NewTaskSheet
+        visible={newTaskOpen}
+        onClose={() => setNewTaskOpen(false)}
+        initialWorkspace={selectedProject ?? undefined}
+      />
     </Screen>
   );
 }
 
 const styles = StyleSheet.create({
-  flex: { flex: 1 },
-  content: { paddingHorizontal: spacing.l, paddingBottom: spacing.xxl, gap: spacing.m },
-  hint: { ...typeScale.footnote, lineHeight: 20 },
-  heroCard: { gap: spacing.m },
-  heroText: { gap: spacing.xs },
-  heroTitle: { ...typeScale.title },
-  cardHeaderPad: { paddingHorizontal: spacing.l, paddingTop: spacing.l, paddingBottom: spacing.xs },
-  pairingRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: spacing.m,
+  content: {
     paddingHorizontal: spacing.l,
-    paddingVertical: spacing.m
+    paddingBottom: spacing.xxl
   },
-  pairingName: { ...typeScale.body, fontWeight: "600" },
-  pairingMeta: { ...typeScale.caption, fontWeight: "400" },
-  hostRow: { flexDirection: "row", alignItems: "center", gap: spacing.m },
-  hostMeta: { flexDirection: "row", alignItems: "center", gap: 6, marginTop: 3 },
-  securityRow: { flexDirection: "row", alignItems: "center", gap: spacing.s, flexWrap: "wrap" },
-  switchRow: { flexDirection: "row", flexWrap: "wrap", gap: spacing.s },
-  workspaceButton: {
+  unpaired: {
+    paddingTop: spacing.m
+  },
+  filterRow: {
     flexDirection: "row",
     alignItems: "center",
-    gap: spacing.s,
-    height: 46,
-    borderRadius: radius.m,
-    borderWidth: StyleSheet.hairlineWidth,
-    paddingHorizontal: spacing.m
+    justifyContent: "space-between",
+    gap: spacing.s
   },
-  workspaceText: { flex: 1, fontSize: 15 },
-  approvalCard: { gap: spacing.m },
-  sectionTitleInline: { flexDirection: "row", alignItems: "center", gap: spacing.xs },
-  sectionTitleText: { ...typeScale.footnote, fontWeight: "700" },
-  listHeader: { marginTop: spacing.xs, gap: spacing.s },
-  taskList: { gap: spacing.s },
-  modalList: { paddingHorizontal: spacing.l, paddingVertical: spacing.s, gap: spacing.s },
-  projectRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: spacing.m,
-    borderRadius: radius.m,
-    borderWidth: StyleSheet.hairlineWidth,
-    padding: spacing.m
+  sheetBody: {
+    paddingHorizontal: spacing.l,
+    paddingBottom: spacing.xl
   },
-  projectName: { ...typeScale.body, fontWeight: "600" },
-  projectPath: { ...typeScale.caption, fontWeight: "400", marginTop: 2 },
-  modalEmpty: { ...typeScale.footnote, textAlign: "center", paddingVertical: spacing.xl }
+  hint: {
+    ...typeScale.footnote,
+    textAlign: "center",
+    paddingVertical: spacing.l
+  }
 });

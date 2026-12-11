@@ -31,12 +31,16 @@ const BUN_TARGETS = {
 
 // 强制要求 Bun：回退生成的启动脚本会引用本机绝对路径，装到其他电脑必然失效，
 // 因此发行构建必须使用 Bun 编译纯单文件二进制，缺失时直接报错。
+let bunVersion = "";
 try {
-  execSync("bun --version", { stdio: "pipe" });
+  bunVersion = execSync("bun --version", { encoding: "utf8" }).trim();
 } catch {
-  throw new Error(
-    "未检测到 Bun，无法编译可分发的单文件 Sidecar。请安装 Bun（https://bun.sh，CI 使用 oven-sh/setup-bun）后重试。"
-  );
+  throw new Error("未检测到 Bun，无法编译可分发的单文件 Sidecar。请安装 Bun（https://bun.sh，CI 使用 oven-sh/setup-bun）后重试。");
+}
+const [major = 0, minor = 0, patch = 0] = bunVersion.split(".").map((part) => Number.parseInt(part, 10) || 0);
+// 内置 PTY：macOS / Linux 自 1.3.5，Windows ConPTY 自 1.3.14。
+if (major < 1 || (major === 1 && (minor < 3 || (minor === 3 && patch < 14)))) {
+  throw new Error(`Bun ${bunVersion} 过低：编译可分发 Sidecar 需要 Bun >= 1.3.14（内置跨平台 PTY），请执行 bun upgrade。`);
 }
 
 const binDir = path.resolve("src-tauri/binaries");

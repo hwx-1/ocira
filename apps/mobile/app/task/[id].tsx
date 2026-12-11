@@ -1,62 +1,79 @@
 import { useLocalSearchParams, useRouter } from "expo-router";
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { ScrollView, StyleSheet, Text, View } from "react-native";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  ChevronRight,
-  FileDiff,
-  GitBranch,
+  Alert,
+  KeyboardAvoidingView,
+  Platform,
+  ScrollView,
+  StyleSheet,
+  Switch,
+  Text,
+  View
+} from "react-native";
+import {
+  Archive,
+  ArchiveRestore,
   ListChecks,
+  Monitor,
+  MoreHorizontal,
+  Pencil,
   RefreshCw,
-  Send,
   Square,
-  Terminal
+  Terminal,
+  Trash2
 } from "lucide-react-native";
-import { ApprovalCard } from "@/components/ApprovalCard";
+import { AttachmentPicker } from "@/components/AttachmentPicker";
+import { CircleButton, PillComposer, SectionLabel, TopBar } from "@/components/ChatChrome";
 import { DiffView } from "@/components/DiffView";
+import { FollowUpQueue } from "@/components/FollowUpQueue";
+import { PlanReviewCard } from "@/components/PlanReviewCard";
+import { TaskConversation } from "@/components/TaskConversation";
+import { TaskModelPicker } from "@/components/TaskModelPicker";
 import {
-  Appear,
   Banner,
   Button,
   Card,
   EmptyState,
   Field,
-  Header,
-  IconButton,
-  IconTile,
-  KeyValue,
   Pill,
   PressableScale,
   Screen,
-  SectionTitle,
+  Sheet,
+  StatusDot,
   toneColors
 } from "@/components/ui";
+import { ensureUploadedImages, type PickedImage } from "@/lib/attachments";
 import {
   basename,
-  describeEvent,
-  eventTone,
   formatRelativeTime,
   isTaskActive,
   jobStatusLabel,
+  taskAttentionLabel,
   taskStatusLabel,
   taskStatusTone
 } from "@/lib/format";
+import {
+  applyTaskEvents,
+  createEmptyTimeline,
+  type TaskTimelineState
+} from "@/lib/task-timeline";
+import { prefs } from "@/lib/storage";
 import type {
   BackgroundJobInfo,
   DaemonEvent,
   GitStatusResult,
   JobOutputResult,
+  PendingApproval,
+  QueuedFollowUp,
+  TaskEventRecord,
   TaskEventsResult,
   WorktreeDiffResult
 } from "@/lib/types";
 import { useRemote } from "@/state/remote";
 import { useTheme } from "@/theme/ThemeProvider";
-import { monoFont, pressScale, radius, spacing, typeScale } from "@/theme/tokens";
+import { radius, spacing, typeScale } from "@/theme/tokens";
 
-interface TimelineItem {
-  seq: number;
-  event: DaemonEvent;
-}
-
+const PAGE_SIZE = 160;
 const MAX_JOB_OUTPUT_BYTES = 8000;
 
 export default function TaskDetailScreen() {
@@ -70,12 +87,21 @@ export default function TaskDetailScreen() {
     archivedTasks,
     approvals,
     peerOnline,
-    active,
+    taskModels,
+    capabilities,
     request,
     subscribeEvents,
     followUp,
     cancelTask,
-    resolveApproval
+    resolveApproval,
+    uploadAttachment,
+    listFollowUps,
+    updateFollowUp,
+    deleteFollowUp,
+    prioritizeFollowUp,
+    renameTask,
+    setPlanApproval,
+    archiveTask
   } = useRemote();
 
   const task = useMemo(
@@ -83,8 +109,22 @@ export default function TaskDetailScreen() {
     [archivedTasks, taskId, tasks]
   );
   const taskApprovals = useMemo(() => approvals.filter((item) => item.taskId === taskId), [approvals, taskId]);
+  const attention = task ? taskAttentionLabel(task, taskApprovals) : null;
 
-  const [timeline, setTimeline] = useState<TimelineItem[]>([]);
+  const [timeline, setTimeline] = useState<TaskTimelineState>(() => createEmptyTimeline());
+  const eventRecordsRef = useRef<Map<number, DaemonEvent>>(new Map());
+  const [hasMore, setHasMore] = useState(false);
+  const [nextBeforeSeq, setNextBeforeSeq] = useState<number | null>(null);
+  const [loadingHistory, setLoadingHistory] = useState(false);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  /** 任务切换 / 新一轮首屏的代次；旧请求即使晚返回也不能写入当前任务。 */
+  const historyGenerationRef = useRef(0);
+  const historyTaskRef = useRef("");
+  const viewingTaskIdRef = useRef(taskId);
+  viewingTaskIdRef.current = taskId;
+  const replayRebuildTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const [queue, setQueue] = useState<QueuedFollowUp[]>([]);
   const [jobs, setJobs] = useState<BackgroundJobInfo[]>([]);
   const [jobOutputs, setJobOutputs] = useState<Record<string, string>>({});
   const [worktreeDiff, setWorktreeDiff] = useState<WorktreeDiffResult | null>(null);
@@ -92,95 +132,241 @@ export default function TaskDetailScreen() {
   const [gitDiff, setGitDiff] = useState("");
   const [changesLoaded, setChangesLoaded] = useState(false);
   const [loadingChanges, setLoadingChanges] = useState(false);
+
   const [prompt, setPrompt] = useState("");
+  const [images, setImages] = useState<PickedImage[]>([]);
+  const [followModelId, setFollowModelId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [manageOpen, setManageOpen] = useState(false);
+  const [attachOpen, setAttachOpen] = useState(false);
+  const [renaming, setRenaming] = useState(false);
+  const [titleDraft, setTitleDraft] = useState("");
+  const [rejectingApproval, setRejectingApproval] = useState<string | null>(null);
+  const [rejectFeedback, setRejectFeedback] = useState("");
 
-  const loadTimeline = useCallback(async () => {
-    if (!peerOnline || !taskId) return;
+  const taskControl = capabilities.includes("remote.task-control.v1");
+  const canUseComputer = capabilities.includes("remote.computer.v1");
+  const activeTask = task ? isTaskActive(task.status) : false;
+
+  useEffect(() => {
+    void prefs.get<string>("last-task-model-id", "").then((saved) => {
+      if (saved) setFollowModelId(saved);
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!followModelId || taskModels.length === 0) return;
+    const current = taskModels.find((model) => model.id === followModelId);
+    if (!current?.available) setFollowModelId(null);
+  }, [followModelId, taskModels]);
+
+  const chooseFollowModel = useCallback((modelId: string | null) => {
+    setFollowModelId(modelId);
+    void prefs.set("last-task-model-id", modelId ?? "");
+  }, []);
+
+  const rebuildFromRecords = useCallback(() => {
+    const events = [...eventRecordsRef.current.entries()]
+      .sort((a, b) => a[0] - b[0])
+      .map(([, event]) => event);
+    setTimeline(applyTaskEvents(createEmptyTimeline(true), events));
+  }, []);
+
+  const scheduleReplayRebuild = useCallback((forTaskId: string) => {
+    if (replayRebuildTimerRef.current) return;
+    replayRebuildTimerRef.current = setTimeout(() => {
+      replayRebuildTimerRef.current = null;
+      // 补拉可能晚于实时高水位到达；必须按 seq 排序整体重建，不能让 reducer 丢弃“较旧但缺失”的事件。
+      if (historyTaskRef.current === forTaskId) rebuildFromRecords();
+    }, 16);
+  }, [rebuildFromRecords]);
+
+  const isCurrentRequest = useCallback((requestedTaskId: string, generation: number) =>
+    viewingTaskIdRef.current === requestedTaskId && historyGenerationRef.current === generation, []);
+
+  const loadQueue = useCallback(async () => {
+    if (!peerOnline || !taskId || !taskControl) return;
+    const generation = historyGenerationRef.current;
     try {
-      const result = await request<TaskEventsResult>("task.events", { taskId, limit: 300 });
-      setTimeline((result.events ?? []).map((record) => ({ seq: record.seq, event: record.event })));
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      const items = await listFollowUps(taskId);
+      if (isCurrentRequest(taskId, generation)) setQueue(items);
+    } catch {
+      // 旧宿主或瞬时错误不阻断会话主流程。
     }
-  }, [peerOnline, request, taskId]);
+  }, [isCurrentRequest, listFollowUps, peerOnline, taskControl, taskId]);
 
   const loadJobs = useCallback(async () => {
     if (!peerOnline || !taskId) return;
+    const generation = historyGenerationRef.current;
     try {
-      const list = await request<BackgroundJobInfo[]>("job.list", { taskId, limit: 20 });
-      setJobs(list ?? []);
+      const items = await request<BackgroundJobInfo[]>("job.list", { taskId, limit: 20 });
+      if (isCurrentRequest(taskId, generation)) setJobs(items ?? []);
     } catch {
-      // 后台命令列表失败不影响主流程
+      // 后台命令列表失败不影响主流程。
     }
-  }, [peerOnline, request, taskId]);
+  }, [isCurrentRequest, peerOnline, request, taskId]);
+
+  const loadRecent = useCallback(async () => {
+    if (!peerOnline || !taskId) return;
+    const generation = historyTaskRef.current === taskId ? historyGenerationRef.current : historyGenerationRef.current + 1;
+    historyTaskRef.current = taskId;
+    historyGenerationRef.current = generation;
+    setLoadingHistory(true);
+    try {
+      const result = await request<TaskEventsResult>("task.events", { taskId, tail: true, limit: PAGE_SIZE });
+      if (viewingTaskIdRef.current !== taskId || historyGenerationRef.current !== generation || historyTaskRef.current !== taskId) return;
+      // 首屏只重建本任务记录；请求期间收到的实时事件已在 map 中，不能被响应覆盖。
+      for (const record of result.events ?? []) {
+        const event = { ...record.event, seq: record.seq };
+        if (!eventRecordsRef.current.has(record.seq)) eventRecordsRef.current.set(record.seq, event);
+      }
+      rebuildFromRecords();
+      setHasMore(Boolean(result.hasMore));
+      setNextBeforeSeq(result.nextBeforeSeq ?? null);
+      setError(null);
+    } catch (err) {
+      if (viewingTaskIdRef.current !== taskId || historyGenerationRef.current !== generation || historyTaskRef.current !== taskId) return;
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (historyGenerationRef.current === generation && historyTaskRef.current === taskId) setLoadingHistory(false);
+    }
+  }, [peerOnline, rebuildFromRecords, request, taskId]);
+
+  const loadOlder = useCallback(async () => {
+    if (!peerOnline || !taskId || !nextBeforeSeq || loadingOlder) return;
+    const generation = historyGenerationRef.current;
+    const requestedTaskId = taskId;
+    setLoadingOlder(true);
+    try {
+      const result = await request<TaskEventsResult>("task.events", {
+        taskId,
+        beforeSeq: nextBeforeSeq,
+        limit: PAGE_SIZE
+      });
+      if (viewingTaskIdRef.current !== requestedTaskId || historyGenerationRef.current !== generation || historyTaskRef.current !== requestedTaskId) return;
+      for (const record of result.events ?? []) {
+        eventRecordsRef.current.set(record.seq, { ...record.event, seq: record.seq });
+      }
+      rebuildFromRecords();
+      setHasMore(Boolean(result.hasMore));
+      setNextBeforeSeq(result.nextBeforeSeq ?? null);
+    } catch (err) {
+      if (viewingTaskIdRef.current !== requestedTaskId || historyGenerationRef.current !== generation || historyTaskRef.current !== requestedTaskId) return;
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (historyGenerationRef.current === generation && historyTaskRef.current === requestedTaskId) setLoadingOlder(false);
+    }
+  }, [loadingOlder, nextBeforeSeq, peerOnline, rebuildFromRecords, request, taskId]);
 
   useEffect(() => {
-    void loadTimeline();
+    historyTaskRef.current = taskId;
+    historyGenerationRef.current += 1;
+    if (replayRebuildTimerRef.current) {
+      clearTimeout(replayRebuildTimerRef.current);
+      replayRebuildTimerRef.current = null;
+    }
+    eventRecordsRef.current.clear();
+    setTimeline(createEmptyTimeline());
+    setHasMore(false);
+    setNextBeforeSeq(null);
+    setLoadingHistory(false);
+    setLoadingOlder(false);
+    setChangesLoaded(false);
+    setWorktreeDiff(null);
+    setGitDiff("");
+    setQueue([]);
+    setJobs([]);
+    setJobOutputs({});
+    void loadRecent();
     void loadJobs();
-  }, [loadJobs, loadTimeline]);
+    void loadQueue();
+  }, [loadJobs, loadQueue, loadRecent]);
 
   useEffect(
     () =>
-      subscribeEvents((event) => {
+      subscribeEvents((event, opts) => {
         if (event.taskId !== taskId) return;
-        const seq = typeof event.seq === "number" ? event.seq : Date.now();
-        setTimeline((prev) => {
-          if (prev.some((item) => item.seq === seq)) return prev;
-          return [...prev, { seq, event }].sort((a, b) => a.seq - b.seq);
-        });
-        if (event.type.startsWith("job.")) void loadJobs();
+        const seq = typeof event.seq === "number" ? event.seq : null;
+        const duplicate = seq !== null && eventRecordsRef.current.has(seq);
+        if (duplicate) return;
+        if (seq !== null) eventRecordsRef.current.set(seq, event);
+        if (opts?.replay) {
+          scheduleReplayRebuild(taskId);
+        } else {
+          setTimeline((previous) => applyTaskEvents(previous, [event]));
+          if (event.type === "job.started" || event.type === "job.finished") void loadJobs();
+          if (event.type === "task.follow_ups_changed") void loadQueue();
+        }
       }),
-    [loadJobs, subscribeEvents, taskId]
+    [loadJobs, loadQueue, scheduleReplayRebuild, subscribeEvents, taskId]
   );
+
+  useEffect(() => () => {
+    if (replayRebuildTimerRef.current) clearTimeout(replayRebuildTimerRef.current);
+  }, []);
 
   const loadChanges = useCallback(async () => {
     if (!task || !peerOnline) return;
+    const generation = historyGenerationRef.current;
+    const requestedTaskId = task.id;
     setLoadingChanges(true);
     setError(null);
     try {
+      let nextWorktreeDiff: WorktreeDiffResult | null = null;
+      let nextGitStatus: GitStatusResult | null = null;
+      let nextGitDiff = "";
       if (task.isolation === "worktree") {
-        const result = await request<WorktreeDiffResult>("worktree.diff", { taskId: task.id });
-        setWorktreeDiff(result);
+        nextWorktreeDiff = await request<WorktreeDiffResult>("worktree.diff", { taskId: requestedTaskId });
       } else {
         const [status, diff] = await Promise.all([
           request<GitStatusResult>("git.status", { cwd: task.workspacePath }),
           request<{ diff: string }>("git.diff", { cwd: task.workspacePath })
         ]);
-        setGitStatus(status);
-        setGitDiff(diff.diff ?? "");
+        nextGitStatus = status;
+        nextGitDiff = diff.diff ?? "";
       }
+      if (!isCurrentRequest(requestedTaskId, generation)) return;
+      setWorktreeDiff(nextWorktreeDiff);
+      setGitStatus(nextGitStatus);
+      setGitDiff(nextGitDiff);
       setChangesLoaded(true);
     } catch (err) {
+      if (!isCurrentRequest(requestedTaskId, generation)) return;
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setLoadingChanges(false);
+      if (isCurrentRequest(requestedTaskId, generation)) setLoadingChanges(false);
     }
-  }, [peerOnline, request, task]);
+  }, [isCurrentRequest, peerOnline, request, task]);
 
   const loadJobOutput = async (jobId: string) => {
+    const generation = historyGenerationRef.current;
+    const requestedTaskId = taskId;
     try {
-      const result = await request<JobOutputResult>("job.output", {
-        jobId,
-        offset: 0,
-        maxBytes: MAX_JOB_OUTPUT_BYTES
-      });
-      setJobOutputs((prev) => ({ ...prev, [jobId]: result.content ?? "" }));
+      const result = await request<JobOutputResult>("job.output", { jobId, offset: 0, maxBytes: MAX_JOB_OUTPUT_BYTES });
+      if (!isCurrentRequest(requestedTaskId, generation)) return;
+      setJobOutputs((previous) => ({ ...previous, [jobId]: result.content ?? "" }));
     } catch (err) {
+      if (!isCurrentRequest(requestedTaskId, generation)) return;
       setError(err instanceof Error ? err.message : String(err));
     }
   };
 
   const handleFollowUp = async () => {
     const text = prompt.trim();
-    if (!task || !text) return;
+    if (!task || !text || busy) return;
     setBusy(true);
     setError(null);
     try {
-      await followUp(task.id, text);
+      const attachmentIds = await ensureUploadedImages(images, uploadAttachment, (localId, attachment) => {
+        setImages((current) => current.map((image) => image.localId === localId
+          ? { ...image, uploadState: "uploaded", attachment, error: undefined }
+          : image));
+      });
+      await followUp(task.id, text, followModelId ? { mode: "manual", modelId: followModelId } : undefined, attachmentIds);
       setPrompt("");
-      await loadTimeline();
+      setImages([]);
+      await loadQueue();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -188,47 +374,86 @@ export default function TaskDetailScreen() {
     }
   };
 
-  const handleCancel = async () => {
+  const handleResolve = async (approvalId: string, approved: boolean, feedback?: string) => {
+    const isPlan = taskApprovals.some((approval) => approval.approvalId === approvalId && approval.actionType === "plan.review");
+    if (!approved && isPlan && !feedback?.trim()) {
+      setRejectingApproval(approvalId);
+      setRejectFeedback("");
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      await resolveApproval(approvalId, approved, feedback);
+      setRejectingApproval(null);
+      setRejectFeedback("");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const confirmCancel = () => {
     if (!task) return;
-    setBusy(true);
-    setError(null);
-    try {
-      await cancelTask(task.id);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
-    }
+    Alert.alert("停止任务", "确定停止当前任务吗？正在执行的步骤会被中断，排队中的普通追问会清空。", [
+      { text: "继续运行", style: "cancel" },
+      {
+        text: "停止任务",
+        style: "destructive",
+        onPress: async () => {
+          setBusy(true);
+          try {
+            await cancelTask(task.id);
+          } catch (err) {
+            setError(err instanceof Error ? err.message : String(err));
+          } finally {
+            setBusy(false);
+          }
+        }
+      }
+    ]);
   };
 
-  const handleResolve = async (approvalId: string, approved: boolean) => {
-    setBusy(true);
-    setError(null);
-    try {
-      await resolveApproval(approvalId, approved);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
-    }
+  const confirmWorktree = (action: "apply" | "discard") => {
+    if (!task) return;
+    Alert.alert(
+      action === "apply" ? "应用工作树变更" : "丢弃工作树",
+      action === "apply" ? "把任务分支的变更应用到主工作区？" : "确定丢弃该工作树？此操作不可撤销，建议先查看 Diff。",
+      [
+        { text: "取消", style: "cancel" },
+        {
+          text: action === "apply" ? "应用" : "丢弃",
+          style: action === "discard" ? "destructive" : "default",
+          onPress: async () => {
+            setBusy(true);
+            try {
+              await request(action === "apply" ? "worktree.apply" : "worktree.discard", { taskId: task.id });
+              await loadChanges();
+            } catch (err) {
+              setError(err instanceof Error ? err.message : String(err));
+            } finally {
+              setBusy(false);
+            }
+          }
+        }
+      ]
+    );
   };
 
-  const timelineRows = useMemo(
-    () =>
-      timeline
-        .map((item) => ({ seq: item.seq, text: describeEvent(item.event), event: item.event }))
-        .filter((row): row is { seq: number; text: string; event: DaemonEvent } => row.text !== null),
-    [timeline]
-  );
+  const openRename = () => {
+    setTitleDraft(task?.title ?? "");
+    setRenaming(true);
+  };
 
   if (!task) {
     return (
       <Screen>
-        <Header title="任务详情" onBack={() => router.back()} />
+        <TopBar title="任务详情" onBack={() => router.back()} />
         <EmptyState
           icon={ListChecks}
-          title="任务不存在"
-          subtitle="它可能已被归档清理，或当前配对的桌面端与列表不是同一台。"
+          title="任务不存在或尚未同步"
+          subtitle="如果刚派发任务，请等待列表刷新；也可能它已被清理或属于另一台桌面设备。"
           actionLabel="返回任务列表"
           onAction={() => router.back()}
         />
@@ -236,265 +461,355 @@ export default function TaskDetailScreen() {
     );
   }
 
-  const activeTask = isTaskActive(task.status);
+  const displayedTitle = task.title?.trim() || task.prompt;
+  const metaTone = attention ? "amber" : taskStatusTone(task.status);
+  const metaDotColor = metaTone === "neutral" ? theme.textTertiary : toneColors(theme, metaTone).fg;
 
   return (
     <Screen>
-      <Header
-        title="任务详情"
-        subtitle={basename(task.workspacePath)}
+      <TopBar
+        title={displayedTitle}
         onBack={() => router.back()}
         right={
-          <IconButton
-            icon={RefreshCw}
-            label="刷新"
-            variant="soft"
-            onPress={() => {
-              void loadTimeline();
-              void loadJobs();
-              if (changesLoaded) void loadChanges();
-            }}
-            disabled={!peerOnline}
-          />
+          <CircleButton icon={MoreHorizontal} label="更多操作" onPress={() => setManageOpen(true)} />
         }
       />
 
-      <ScrollView contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
-        {!active ? <Banner text="桌面端当前离线，显示的是上次同步的内容。" tone="amber" /> : null}
-        {error ? <Banner text={error} tone="red" onDismiss={() => setError(null)} /> : null}
+      <KeyboardAvoidingView style={styles.flex} behavior={Platform.OS === "ios" ? "padding" : undefined} keyboardVerticalOffset={84}>
+        <ScrollView contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled" showsVerticalScrollIndicator={false}>
+          {!peerOnline ? <Banner text="桌面端当前离线，显示已同步内容；上线后会自动刷新。" tone="amber" /> : null}
+          {error ? <Banner text={error} tone="red" onDismiss={() => setError(null)} /> : null}
 
-        <Appear>
-          <Card variant="plain">
-            <View style={styles.metaRow}>
-              <Pill label={taskStatusLabel(task.status)} tone={taskStatusTone(task.status)} dot />
-              {task.modelName ? <Pill label={task.modelName} tone="neutral" /> : null}
-              {task.isolation === "worktree" ? <Pill label="工作树隔离" tone="blue" /> : null}
+          <View style={styles.metaBar}>
+            <StatusDot color={metaDotColor} pulse={activeTask} size={8} />
+            <Text style={[styles.metaLine, { color: theme.textSecondary }]} numberOfLines={1}>
+              {[attention ?? taskStatusLabel(task.status), basename(task.workspacePath), task.branchName]
+                .filter(Boolean)
+                .join(" · ")}
+            </Text>
+          </View>
+
+          <View style={styles.toolsRow}>
+            <View style={styles.flex}>
+              <TaskModelPicker models={taskModels} value={followModelId} onChange={chooseFollowModel} title="本轮模型" />
             </View>
-            <Text style={[styles.prompt, { color: theme.text }]}>{task.prompt}</Text>
-            <View style={styles.infoGrid}>
-              <KeyValue label="工作区" value={task.workspacePath} />
-              {task.branchName ? <KeyValue label="分支" value={`${task.branchName}（基线 ${task.baseRef ?? "HEAD"}）`} /> : null}
-              <KeyValue label="轮次 / 更新" value={`第 ${task.round} 轮 · ${formatRelativeTime(task.updatedAt)}`} />
+            <Text style={[styles.roundMeta, { color: theme.textTertiary }]}>
+              第 {task.round} 轮 · {formatRelativeTime(task.updatedAt)}
+            </Text>
+          </View>
+
+          {activeTask ? (
+            <View style={[styles.progressTrack, { backgroundColor: theme.bgSubtle }]}>
+              <View style={[styles.progressFill, { backgroundColor: theme.accent }]} />
             </View>
-            {activeTask ? (
-              <Button label="停止任务" variant="danger" size="lg" icon={Square} onPress={() => void handleCancel()} loading={busy} />
-            ) : null}
-          </Card>
-        </Appear>
+          ) : null}
 
-        {taskApprovals.length > 0 ? (
-          <Appear delay={60}>
-            <Card style={{ borderColor: theme.amberBorder, backgroundColor: theme.amberBg }}>
-              <SectionTitle icon={ListChecks}>待审批</SectionTitle>
-              {taskApprovals.map((approval) => (
-                <ApprovalCard
-                  key={approval.approvalId}
-                  approval={approval}
-                  busy={busy}
-                  onResolve={(approved) => void handleResolve(approval.approvalId, approved)}
-                />
-              ))}
-            </Card>
-          </Appear>
-        ) : null}
+          <SectionLabel style={styles.firstSection}>执行进展</SectionLabel>
 
-        <Appear delay={120}>
-          <Card>
-            <SectionTitle icon={Send}>追加指令</SectionTitle>
-            <Field
-              value={prompt}
-              onChangeText={setPrompt}
-              placeholder={activeTask ? "执行中追加：本轮结束后自动续跑" : "继续让桌面端在这个任务上工作"}
-              multiline
-              maxLength={4000}
-            />
+          {hasMore ? (
             <Button
-              label="追加"
-              icon={Send}
-              onPress={() => void handleFollowUp()}
-              loading={busy}
-              disabled={!peerOnline || !prompt.trim()}
+              label={loadingOlder ? "正在加载更早记录…" : "加载更早记录"}
+              variant="ghost"
+              size="sm"
+              disabled={loadingOlder}
+              onPress={() => void loadOlder()}
             />
-          </Card>
-        </Appear>
+          ) : null}
+          {loadingHistory && timeline.items.length === 0 ? (
+            <Text style={[styles.centerHint, { color: theme.textTertiary }]}>正在回放最近事件…</Text>
+          ) : null}
 
-        <Appear delay={180}>
-          <Card>
-            <SectionTitle
-              icon={FileDiff}
-              right={
-                <IconButton
-                  icon={FileDiff}
-                  label="加载变更"
-                  onPress={() => void loadChanges()}
-                  disabled={!peerOnline || loadingChanges}
-                  variant="soft"
-                  size={16}
-                />
-              }
-            >
-              变更
-            </SectionTitle>
-            {!changesLoaded ? (
-              <Button
-                label={loadingChanges ? "正在读取…" : "查看变更"}
-                variant="secondary"
-                onPress={() => void loadChanges()}
-                disabled={!peerOnline || loadingChanges}
+          {taskApprovals.filter((approval) => approval.actionType === "plan.review" && !timeline.items.some((item) => item.kind === "plan" && item.approvalId === approval.approvalId)).map((approval) => (
+            <PlanReviewCard
+              key={approval.approvalId}
+              plan={approval.payload.plan!}
+              round={approval.payload.round}
+              status={activeTask ? "pending" : "expired"}
+              busy={busy}
+              onResolve={(approved, feedback) => void handleResolve(approval.approvalId, approved, feedback)}
+            />
+          ))}
+
+          <TaskConversation
+            timeline={timeline}
+            approvals={taskApprovals}
+            busy={busy}
+            taskTerminal={!activeTask}
+            onResolveApproval={(id, approved, feedback) => void handleResolve(id, approved, feedback)}
+            onResolvePlan={(id, approved, feedback) => void handleResolve(id, approved, feedback)}
+          />
+
+          {queue.length > 0 ? (
+            <>
+              <SectionLabel>{`待执行追问（${queue.length}）`}</SectionLabel>
+              <FollowUpQueue
+                items={queue}
+                busy={busy}
+                onUpdate={async (id, value) => {
+                  try {
+                    setQueue(await updateFollowUp(task.id, id, value));
+                  } catch (err) {
+                    setError(err instanceof Error ? err.message : String(err));
+                  }
+                }}
+                onDelete={async (id) => {
+                  try {
+                    setQueue(await deleteFollowUp(task.id, id));
+                  } catch (err) {
+                    setError(err instanceof Error ? err.message : String(err));
+                  }
+                }}
+                onPrioritize={async (id) => {
+                  try {
+                    setQueue(await prioritizeFollowUp(task.id, id));
+                  } catch (err) {
+                    setError(err instanceof Error ? err.message : String(err));
+                  }
+                }}
               />
-            ) : task.isolation === "worktree" ? (
-              worktreeDiff ? (
-                <>
-                  <View style={styles.metaRow}>
-                    <GitBranch size={14} color={theme.textSecondary} strokeWidth={2} />
-                    <Text style={[styles.metaText, { color: theme.textSecondary }]} numberOfLines={1}>
-                      {worktreeDiff.branch} · {worktreeDiff.changedFiles} 个文件
-                    </Text>
-                  </View>
-                  {worktreeDiff.diffStat ? (
-                    <Text style={[styles.diffStat, { color: theme.textTertiary }]}>{worktreeDiff.diffStat}</Text>
-                  ) : null}
-                  <DiffView diff={worktreeDiff.diff} />
-                </>
-              ) : (
-                <Text style={[styles.metaText, { color: theme.textTertiary }]}>没有可展示的工作树变更</Text>
-              )
-            ) : (
-              <>
-                <Text style={[styles.metaText, { color: theme.textSecondary }]}>
-                  {gitStatus?.branch ? `分支 ${gitStatus.branch}` : "工作区"}
-                  {gitStatus?.files ? ` · ${gitStatus.files.length} 个文件有改动` : ""}
-                </Text>
-                <DiffView diff={gitDiff} />
-              </>
-            )}
-          </Card>
-        </Appear>
+            </>
+          ) : null}
 
-        {jobs.length > 0 ? (
-          <Appear delay={240}>
-            <Card>
-              <SectionTitle icon={Terminal}>后台命令</SectionTitle>
+          <SectionLabel
+            actionLabel={changesLoaded ? "刷新" : "加载变更"}
+            onAction={() => void loadChanges()}
+          >
+            文件变更
+          </SectionLabel>
+
+          {!changesLoaded ? (
+            <Button
+              label={loadingChanges ? "正在读取…" : "查看文件变更"}
+              variant="secondary"
+              onPress={() => void loadChanges()}
+              disabled={!peerOnline || loadingChanges}
+            />
+          ) : task.isolation === "worktree" ? (
+            <View style={styles.changesBlock}>
+              <Text style={[styles.metaText, { color: theme.textSecondary }]}>
+                {worktreeDiff ? `${worktreeDiff.branch} · ${worktreeDiff.changedFiles} 个文件` : "没有可展示的工作树变更"}
+              </Text>
+              {worktreeDiff?.diffStat ? <Text style={[styles.diffStat, { color: theme.textTertiary }]}>{worktreeDiff.diffStat}</Text> : null}
+              {worktreeDiff ? <DiffView diff={worktreeDiff.diff} /> : null}
+              {task.worktreeState === "active" && !activeTask ? (
+                <View style={styles.metaRow}>
+                  <Button label="应用到工作区" size="sm" variant="success" disabled={busy} onPress={() => confirmWorktree("apply")} />
+                  <Button label="丢弃" size="sm" variant="danger" icon={Trash2} disabled={busy} onPress={() => confirmWorktree("discard")} />
+                </View>
+              ) : null}
+            </View>
+          ) : (
+            <View style={styles.changesBlock}>
+              <Text style={[styles.metaText, { color: theme.textSecondary }]}>
+                {gitStatus?.branch ? `分支 ${gitStatus.branch}` : "工作区"}
+                {gitStatus?.files ? ` · ${gitStatus.files.length} 个文件有改动` : ""}
+              </Text>
+              <DiffView diff={gitDiff} />
+            </View>
+          )}
+
+          {jobs.length > 0 ? (
+            <>
+              <SectionLabel>后台命令</SectionLabel>
               {jobs.map((job) => (
                 <View key={job.id} style={[styles.jobRow, { borderColor: theme.border }]}>
+                  <Text style={[styles.jobCommand, { color: theme.text }]} numberOfLines={3}>{job.command}</Text>
                   <View style={styles.metaRow}>
-                    <IconTile icon={Terminal} size={28} />
-                    <Text style={[styles.jobCommand, { color: theme.text }]} numberOfLines={2}>
-                      {job.command}
-                    </Text>
-                  </View>
-                  <View style={styles.metaRow}>
-                    <Pill
-                      label={jobStatusLabel(job.status)}
-                      tone={
-                        job.status === "completed"
-                          ? "green"
-                          : job.status === "running"
-                            ? "blue"
-                            : job.status === "failed"
-                              ? "red"
-                              : "neutral"
-                      }
-                    />
-                    {job.exitCode !== null ? (
-                      <Text style={[styles.metaText, { color: theme.textTertiary }]}>退出码 {job.exitCode}</Text>
-                    ) : null}
-                    <View style={styles.flex} />
-                    <PressableScale
-                      accessibilityLabel="查看输出"
+                    <Pill label={jobStatusLabel(job.status)} tone={job.status === "completed" ? "green" : job.status === "failed" ? "red" : "neutral"} />
+                    <Button
+                      label={jobOutputs[job.id] === undefined ? "查看输出" : "重新读取"}
+                      size="sm"
+                      variant="ghost"
                       onPress={() => void loadJobOutput(job.id)}
-                      scaleTo={pressScale.strong}
-                      hitSlop={8}
-                      style={styles.linkRow}
-                    >
-                      <Text style={[styles.link, { color: theme.blue }]}>
-                        {jobOutputs[job.id] === undefined ? "查看输出" : "重新读取"}
-                      </Text>
-                      <ChevronRight size={13} color={theme.blue} strokeWidth={2.2} />
-                    </PressableScale>
+                    />
                   </View>
                   {jobOutputs[job.id] !== undefined ? (
-                    <ScrollView
-                      horizontal
-                      showsHorizontalScrollIndicator={false}
-                      style={[styles.output, { backgroundColor: theme.bg, borderColor: theme.border }]}
-                    >
-                      <Text style={[styles.outputText, { color: theme.textSecondary }]}>
-                        {jobOutputs[job.id] || "（暂无输出）"}
-                      </Text>
+                    <ScrollView horizontal style={[styles.output, { backgroundColor: theme.terminal }]}>
+                      <Text style={[styles.outputText, { color: theme.terminalText }]}>{jobOutputs[job.id] || "（暂无输出）"}</Text>
                     </ScrollView>
                   ) : null}
                 </View>
               ))}
-            </Card>
-          </Appear>
-        ) : null}
+            </>
+          ) : null}
 
-        <Appear delay={300}>
-          <Card>
-            <SectionTitle>执行时间线</SectionTitle>
-            {timelineRows.length === 0 ? (
-              <Text style={[styles.metaText, { color: theme.textTertiary }]}>
-                {peerOnline ? "暂时没有事件" : "桌面端上线后自动同步事件"}
-              </Text>
+          {activeTask ? (
+            <PressableScale onPress={confirmCancel} disabled={busy} style={styles.stopLink}>
+              <Square size={15} color={theme.red} strokeWidth={2.2} />
+              <Text style={[styles.stopLinkText, { color: theme.red }]}>停止任务</Text>
+            </PressableScale>
+          ) : null}
+        </ScrollView>
+
+        <PillComposer
+          value={prompt}
+          onChangeText={setPrompt}
+          placeholder={activeTask ? "执行中追加：本轮结束后排队续跑" : "给电脑发指令…"}
+          disabled={!peerOnline || busy}
+          canSend={peerOnline && Boolean(prompt.trim()) && !busy}
+          onSend={() => void handleFollowUp()}
+          onPressPlus={() => setAttachOpen(true)}
+          topSlot={
+            images.length > 0 ? (
+              <AttachmentPicker images={images} onChange={setImages} disabled={busy} onError={setError} />
+            ) : undefined
+          }
+        />
+      </KeyboardAvoidingView>
+
+      <Sheet visible={attachOpen} onClose={() => setAttachOpen(false)} title="添加附件与选项">
+        <View style={styles.sheetContent}>
+          <AttachmentPicker images={images} onChange={setImages} disabled={busy} onError={setError} />
+          <TaskModelPicker models={taskModels} value={followModelId} onChange={chooseFollowModel} title="本轮模型" />
+        </View>
+      </Sheet>
+
+      <Sheet visible={manageOpen} onClose={() => setManageOpen(false)} title="任务管理">
+        <ScrollView contentContainerStyle={styles.sheetContent}>
+          <Button
+            label="刷新执行记录"
+            icon={RefreshCw}
+            variant="secondary"
+            disabled={!peerOnline || loadingHistory}
+            onPress={() => {
+              setManageOpen(false);
+              void loadRecent().then(loadJobs);
+            }}
+          />
+          {taskControl ? (
+            renaming ? (
+              <Card>
+                <Field value={titleDraft} onChangeText={setTitleDraft} label="任务标题" maxLength={80} autoFocus />
+                <View style={styles.metaRow}>
+                  <Button label="取消" variant="ghost" onPress={() => setRenaming(false)} />
+                  <Button
+                    label="保存标题"
+                    disabled={busy}
+                    onPress={async () => {
+                      setBusy(true);
+                      try {
+                        await renameTask(task.id, titleDraft.trim() || null);
+                        setRenaming(false);
+                      } catch (err) {
+                        setError(err instanceof Error ? err.message : String(err));
+                      } finally {
+                        setBusy(false);
+                      }
+                    }}
+                  />
+                </View>
+              </Card>
             ) : (
-              <View style={styles.timeline}>
-                {timelineRows.map((row, index) => {
-                  const color = toneColors(theme, eventTone(row.event)).fg;
-                  const last = index === timelineRows.length - 1;
-                  return (
-                    <View key={row.seq} style={styles.timelineRow}>
-                      <View style={styles.timelineRail}>
-                        <View style={[styles.dot, { backgroundColor: color }]} />
-                        {!last ? <View style={[styles.rail, { backgroundColor: theme.border }]} /> : null}
-                      </View>
-                      <Text style={[styles.timelineText, { color: theme.text }]}>{row.text}</Text>
-                    </View>
-                  );
-                })}
-              </View>
-            )}
-          </Card>
-        </Appear>
+              <Button label="重命名任务" icon={Pencil} variant="secondary" onPress={openRename} />
+            )
+          ) : null}
 
-        <Text style={[styles.footer, { color: theme.textTertiary }]}>
-          {basename(task.workspacePath)} · {task.id}
-        </Text>
-      </ScrollView>
+          {taskControl ? (
+            <View style={styles.settingRow}>
+              <View style={styles.flex}>
+                <Text style={[styles.settingTitle, { color: theme.text }]}>后续轮次先批准计划</Text>
+                <Text style={[styles.settingHint, { color: theme.textTertiary }]}>对下一轮生效；当前正在执行的轮次不会被暂停。</Text>
+              </View>
+              <Switch
+                value={Boolean(task.requirePlanApproval)}
+                disabled={busy || activeTask}
+                onValueChange={(required) => {
+                  void (async () => {
+                    setBusy(true);
+                    try {
+                      await setPlanApproval(task.id, required);
+                    } catch (err) {
+                      setError(err instanceof Error ? err.message : String(err));
+                    } finally {
+                      setBusy(false);
+                    }
+                  })();
+                }}
+              />
+            </View>
+          ) : null}
+
+          {canUseComputer ? (
+            <Button label="打开电脑屏幕" icon={Monitor} variant="secondary" onPress={() => { setManageOpen(false); router.push("/computer"); }} />
+          ) : null}
+          <Button label="终端镜像" icon={Terminal} variant="secondary" onPress={() => { setManageOpen(false); router.push("/terminals"); }} />
+
+          {!activeTask ? (
+            <Button
+              label={task.archivedAt ? "恢复任务" : "归档任务"}
+              icon={task.archivedAt ? ArchiveRestore : Archive}
+              variant="secondary"
+              onPress={async () => {
+                setBusy(true);
+                try {
+                  await archiveTask(task.id, !task.archivedAt);
+                  setManageOpen(false);
+                  if (!task.archivedAt) router.back();
+                } catch (err) {
+                  setError(err instanceof Error ? err.message : String(err));
+                } finally {
+                  setBusy(false);
+                }
+              }}
+            />
+          ) : (
+            <Text style={[styles.settingHint, { color: theme.textTertiary }]}>任务结束后才能归档；运行中可先停止任务。</Text>
+          )}
+        </ScrollView>
+      </Sheet>
+
+      <Sheet visible={Boolean(rejectingApproval)} onClose={() => setRejectingApproval(null)} title="拒绝并反馈">
+        <View style={styles.sheetContent}>
+          <Text style={styles.settingHint}>意见会随审批结果写入任务，并在下次续跑时交给模型。</Text>
+          <Field
+            value={rejectFeedback}
+            onChangeText={setRejectFeedback}
+            placeholder="说明拒绝原因和希望如何调整（必填）"
+            multiline
+            maxLength={2000}
+            autoFocus
+          />
+          <Button
+            label="确认拒绝"
+            variant="danger"
+            disabled={!rejectFeedback.trim() || busy}
+            onPress={() => rejectingApproval && void handleResolve(rejectingApproval, false, rejectFeedback)}
+          />
+        </View>
+      </Sheet>
     </Screen>
   );
 }
 
 const styles = StyleSheet.create({
   flex: { flex: 1 },
-  content: { paddingHorizontal: spacing.l, paddingTop: spacing.m, paddingBottom: spacing.xxl, gap: spacing.m },
-  prompt: { ...typeScale.title, fontSize: 19, lineHeight: 26 },
+  content: { paddingHorizontal: spacing.l, paddingTop: spacing.xs, paddingBottom: spacing.xl, gap: spacing.m },
+  metaBar: { flexDirection: "row", alignItems: "center", gap: spacing.s },
+  metaLine: { ...typeScale.footnote, flex: 1 },
+  toolsRow: { flexDirection: "row", alignItems: "center", gap: spacing.s },
+  roundMeta: { ...typeScale.caption, fontWeight: "400" },
+  progressTrack: { height: 3, borderRadius: radius.pill, overflow: "hidden" },
+  progressFill: { width: "68%", height: "100%", borderRadius: radius.pill },
+  firstSection: { marginTop: spacing.xs },
+  centerHint: { ...typeScale.footnote, textAlign: "center", paddingVertical: spacing.l },
+  changesBlock: { gap: spacing.s },
   metaRow: { flexDirection: "row", alignItems: "center", gap: spacing.s, flexWrap: "wrap" },
   metaText: { ...typeScale.caption, fontWeight: "400" },
-  infoGrid: { gap: spacing.m },
-  diffStat: { fontFamily: monoFont, fontSize: 11 },
-  jobRow: {
-    borderRadius: radius.m,
-    borderWidth: StyleSheet.hairlineWidth,
-    padding: spacing.m,
-    gap: spacing.s
+  diffStat: { fontFamily: "Menlo", fontSize: 11 },
+  jobRow: { borderRadius: radius.m, borderWidth: StyleSheet.hairlineWidth, padding: spacing.m, gap: spacing.s },
+  jobCommand: { fontFamily: "Menlo", fontSize: 12, lineHeight: 17 },
+  output: { borderRadius: radius.m, paddingHorizontal: spacing.m, paddingVertical: spacing.s, maxHeight: 200 },
+  outputText: { fontFamily: "Menlo", fontSize: 11.5, lineHeight: 17 },
+  stopLink: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: spacing.s,
+    paddingVertical: spacing.m
   },
-  jobCommand: { flex: 1, fontFamily: monoFont, fontSize: 12, lineHeight: 17 },
-  linkRow: { flexDirection: "row", alignItems: "center", gap: 2 },
-  link: { ...typeScale.caption, fontWeight: "600" },
-  output: {
-    borderRadius: radius.s,
-    borderWidth: StyleSheet.hairlineWidth,
-    paddingHorizontal: spacing.s,
-    paddingVertical: 8,
-    maxHeight: 200
-  },
-  outputText: { fontFamily: monoFont, fontSize: 11.5, lineHeight: 17 },
-  timeline: { gap: 0 },
-  timelineRow: { flexDirection: "row", alignItems: "flex-start", gap: spacing.m },
-  timelineRail: { width: 9, alignItems: "center", alignSelf: "stretch" },
-  dot: { width: 9, height: 9, borderRadius: radius.pill, marginTop: 5 },
-  rail: { width: StyleSheet.hairlineWidth, flex: 1, marginVertical: 3 },
-  timelineText: { flex: 1, ...typeScale.footnote, lineHeight: 19, paddingBottom: spacing.m },
-  footer: { ...typeScale.caption, fontWeight: "400", textAlign: "center", paddingTop: spacing.s }
+  stopLinkText: { ...typeScale.callout, fontWeight: "600" },
+  sheetContent: { paddingHorizontal: spacing.l, gap: spacing.m, paddingBottom: spacing.l },
+  settingRow: { flexDirection: "row", alignItems: "center", gap: spacing.m, paddingVertical: spacing.s },
+  settingTitle: { ...typeScale.footnote, fontWeight: "600" },
+  settingHint: { ...typeScale.caption, fontWeight: "400", lineHeight: 18, marginTop: 3 }
 });
