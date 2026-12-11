@@ -494,12 +494,10 @@ export class ExpertRegistry {
           const base = `${originalId}-imported`;
           id = base;
           while (this.experts.has(id)) id = `${base}-${suffix++}`;
-          data.id = id;
         }
         if (this.seedFor(id) || this.pluginStatus?.(id)) {
           if (!options.rename) throw new Error(`专家 ID 被内置或插件占用: ${id}`);
           id = `${id}-imported`;
-          data.id = id;
         }
         const saved = this.saveExpert({
           id,

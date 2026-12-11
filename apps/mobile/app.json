@@ -55,6 +55,13 @@
         {
           "enableRemoteNotifications": false
         }
+      ],
+      [
+        "expo-speech-recognition",
+        {
+          "microphonePermission": "使用麦克风进行语音转文字输入",
+          "speechRecognitionPermission": "使用语音识别将你的语音实时转为文字"
+        }
       ]
     ],
     "extra": {

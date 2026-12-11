@@ -21,6 +21,7 @@ import type {
   WorkerState,
   WorkerTranscriptItem
 } from "../lib/workspace-types";
+import type { CreateBotAutomationInput, UpdateBotAutomationInput } from "@myagent/protocol-sdk";
 
 /** 单个 worker 的抽屉详情（转录按游标增量累积） */
 export interface WorkerDetail {
@@ -70,8 +71,7 @@ export function useCollab(enabled: boolean) {
     );
     setAutomations((prev) => {
       if (!botId) return result.automations;
-      const ids = new Set(result.automations.map((a) => a.id));
-      return [...prev.filter((a) => a.botId !== botId || !ids.has(a.id)), ...result.automations];
+      return [...prev.filter((a) => a.botId !== botId), ...result.automations];
     });
     setWebhookStatus(result.webhook);
     return result.automations;
@@ -83,8 +83,7 @@ export function useCollab(enabled: boolean) {
     });
     setBotRuns((prev) => {
       if (automationId) {
-        const ids = new Set(result.runs.map((r) => r.id));
-        return [...prev.filter((r) => r.automationId !== automationId || !ids.has(r.id)), ...result.runs]
+        return [...prev.filter((r) => r.automationId !== automationId), ...result.runs]
           .sort((a, b) => b.createdAt - a.createdAt);
       }
       if (botId) return [...prev.filter((r) => r.botId !== botId), ...result.runs].sort((a, b) => b.createdAt - a.createdAt);
@@ -444,22 +443,13 @@ export function useCollab(enabled: boolean) {
     return daemonRpc.request<BotFileView>("bot.files.save", { botId, file, content });
   }, []);
 
-  const createAutomation = useCallback(async (params: {
-    botId: string; name: string; prompt: string; triggerType: BotAutomation["triggerType"];
-    enabled?: boolean; projectPath?: string | null; isolation?: "worktree" | "local";
-    schedule?: string | null; timezone?: string; webhookFilter?: BotAutomation["webhookFilter"];
-    requireSignature?: boolean;
-  }) => {
+  const createAutomation = useCallback(async (params: CreateBotAutomationInput) => {
     const secret = await daemonRpc.request<BotWebhookSecret>("bot.automation.create", params);
     await refreshAutomations();
     return secret;
   }, [refreshAutomations]);
 
-  const updateAutomation = useCallback(async (automationId: string, patch: Partial<{
-    name: string; prompt: string; enabled: boolean; projectPath: string | null;
-    isolation: "worktree" | "local"; schedule: string | null; timezone: string;
-    webhookFilter: BotAutomation["webhookFilter"]; requireSignature: boolean;
-  }>) => {
+  const updateAutomation = useCallback(async (automationId: string, patch: Omit<UpdateBotAutomationInput, "automationId">) => {
     const automation = await daemonRpc.request<BotAutomation>("bot.automation.update", { automationId, ...patch });
     setAutomations((prev) => prev.map((a) => a.id === automationId ? automation : a));
     return automation;

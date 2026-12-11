@@ -1,221 +1,249 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import type { BotTaskCreatedResult } from "@myagent/protocol-sdk";
 import { daemonRpc } from "../lib/daemon-rpc";
 import type { ChatMessageView, ChatSessionInfo } from "../lib/workspace-types";
 
-/**
- * 多轮对话管理：会话列表 / 历史回放 / 流式续聊 / 图片识图。
- * 事实来源为 daemon 持久化会话（chat.sessions / chat.history），
- * 流式增量仅做展示态拼接，done 后以 DB 历史为准。
- */
-export function useChat(enabled: boolean) {
+interface ChatTurn {
+  kind: "chat";
+  requestId: string;
+  chatId?: string;
+  cancelRequested?: boolean;
+}
+
+type PendingTurn = ChatTurn | { kind: "task"; taskStateChanged: boolean };
+
+const TASK_STATE_EVENTS = new Set(["task.queued", "task.started", "task.finished", "approval.required", "approval.resolved"]);
+
+export function useChat(enabled: boolean, botId?: string) {
   const [sessions, setSessions] = useState<ChatSessionInfo[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
   const [messages, setMessages] = useState<ChatMessageView[]>([]);
-  const [streaming, setStreaming] = useState(false);
+  const [sending, setSending] = useState<"chat" | "task" | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loadingHistory, setLoadingHistory] = useState(false);
 
-  const activeIdRef = useRef(activeId);
-  activeIdRef.current = activeId;
-  const chatIdRef = useRef<string | null>(null);
-  /** 请求已发出、但 chatId 尚未回到前端：这期间到达的 chat.* 事件也必须接收 */
-  const sendingRef = useRef(false);
-  const streamingRef = useRef(streaming);
-  streamingRef.current = streaming;
+  const activeIdRef = useRef<string | null>(null);
+  const pending = useRef<PendingTurn | null>(null);
+  const historyVersion = useRef(0);
+  const messagesRef = useRef(messages);
+  messagesRef.current = messages;
 
-  const refreshSessions = useCallback(async () => {
-    const list = await daemonRpc.request<ChatSessionInfo[]>("chat.sessions", { limit: 100 });
-    setSessions(list);
+  const setSession = useCallback((sessionId: string | null) => {
+    activeIdRef.current = sessionId;
+    setActiveId(sessionId);
   }, []);
 
-  const loadHistory = useCallback(async (sessionId: string) => {
-    setLoadingHistory(true);
+  const refreshSessions = useCallback(async () => {
+    const list = await daemonRpc.request<ChatSessionInfo[]>("chat.sessions", { botId, limit: 100 });
+    setSessions(list);
+  }, [botId]);
+
+  const loadHistory = useCallback(async (sessionId: string, quiet = false) => {
+    const version = ++historyVersion.current;
+    if (!quiet) setLoadingHistory(true);
     try {
       const res = await daemonRpc.request<{ messages: ChatMessageView[] }>("chat.history", { sessionId, limit: 200 });
-      setMessages(res.messages);
+      if (version === historyVersion.current && sessionId === activeIdRef.current) setMessages(res.messages);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      if (version === historyVersion.current && sessionId === activeIdRef.current) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
-      setLoadingHistory(false);
+      if (version === historyVersion.current) setLoadingHistory(false);
     }
   }, []);
 
-  const selectSession = useCallback(
-    (sessionId: string) => {
-      if (streamingRef.current) return;
-      setActiveId(sessionId);
-      setError(null);
-      void loadHistory(sessionId);
-    },
-    [loadHistory]
-  );
-
-  const newSession = useCallback(() => {
-    if (streamingRef.current) return;
-    setActiveId(null);
+  const selectSession = useCallback((sessionId: string) => {
+    if (pending.current) return;
+    setSession(sessionId);
     setMessages([]);
     setError(null);
-  }, []);
+    void loadHistory(sessionId);
+  }, [loadHistory, setSession]);
+
+  const newSession = useCallback(() => {
+    if (pending.current) return;
+    historyVersion.current += 1;
+    setSession(null);
+    setMessages([]);
+    setError(null);
+    setLoadingHistory(false);
+  }, [setSession]);
 
   useEffect(() => {
-    if (!enabled) return;
-    void refreshSessions().catch(() => undefined);
-
-    const unsub = daemonRpc.onEvent((ev) => {
-      const type = String(ev.type ?? "");
-      if (!type.startsWith("chat.")) return;
-      // 引擎会在同一批 stdout 里连续写出 chat.send 响应与首批 delta/done，
-      // 事件可能先于 invoke 响应到达；此时 chatId 还没回到前端，不能丢弃。
-      const eventChatId = typeof ev.chatId === "string" ? ev.chatId : "";
-      if (chatIdRef.current) {
-        if (eventChatId && eventChatId !== chatIdRef.current) return;
-      } else {
-        if (!sendingRef.current) return;
-        // 先到的事件直接认领本轮 chatId，后续响应/取消都以它为准
-        if (eventChatId) chatIdRef.current = eventChatId;
+    if (!enabled) {
+      if (pending.current) {
+        pending.current = null;
+        setSending(null);
+        setMessages((prev) => prev.filter((message) => message.id >= 0));
+        setError("连接已断开");
       }
-      const sessionId = typeof ev.sessionId === "string" ? ev.sessionId : activeIdRef.current;
+      return;
+    }
+    void refreshSessions().catch(() => undefined);
+    if (activeIdRef.current) void loadHistory(activeIdRef.current);
+
+    const unsubscribe = daemonRpc.onEvent((event) => {
+      const type = String(event.type ?? "");
+      if (type === "chat.session.updated" && botId && event.botId === botId) {
+        void refreshSessions().catch(() => undefined);
+        const current = activeIdRef.current;
+        if (current && current === event.sessionId && !pending.current) void loadHistory(current, true);
+        return;
+      }
+      if (botId && TASK_STATE_EVENTS.has(type)) {
+        if (pending.current?.kind === "task") pending.current.taskStateChanged = true;
+        const current = activeIdRef.current;
+        if (current && !pending.current && messagesRef.current.some((message) => message.task?.id === event.taskId)) {
+          void loadHistory(current, true);
+        }
+        return;
+      }
+      if (type !== "chat.delta" && type !== "chat.done" && type !== "chat.error") return;
+      const turn = pending.current;
+      if (turn?.kind !== "chat") return;
+      const eventChatId = typeof event.chatId === "string" ? event.chatId : undefined;
+      if (typeof event.requestId === "string") {
+        if (event.requestId !== turn.requestId) return;
+      } else if (botId || (turn.chatId && turn.chatId !== eventChatId)) {
+        return;
+      }
+      turn.chatId = eventChatId ?? turn.chatId;
+      const sessionId = typeof event.sessionId === "string" ? event.sessionId : activeIdRef.current;
+      if (sessionId) setSession(sessionId);
 
       if (type === "chat.delta") {
-        const delta = String(ev.delta ?? "");
+        const delta = String(event.delta ?? "");
         setMessages((prev) => {
-          const last = prev[prev.length - 1];
-          if (last && last.role === "assistant" && last.id === -1) {
-            return [...prev.slice(0, -1), { ...last, content: last.content + delta }];
-          }
-          return [
-            ...prev,
-            { id: -1, sessionId: sessionId ?? "", role: "assistant", content: delta, createdAt: Date.now() }
-          ];
+          const last = prev.at(-1);
+          return last?.id === -1
+            ? [...prev.slice(0, -1), { ...last, content: last.content + delta }]
+            : [...prev, { id: -1, sessionId: sessionId ?? "", role: "assistant", content: delta, createdAt: Date.now() }];
         });
+        return;
       }
-      if (type === "chat.done") {
-        setStreaming(false);
-        sendingRef.current = false;
-        chatIdRef.current = null;
-        if (sessionId) {
-          setActiveId(sessionId);
-          void loadHistory(sessionId).catch(() => undefined);
-        }
-        void refreshSessions().catch(() => undefined);
-      }
+
+      pending.current = null;
+      setSending(null);
       if (type === "chat.error") {
-        setStreaming(false);
-        sendingRef.current = false;
-        chatIdRef.current = null;
-        setError(String(ev.message ?? "对话失败"));
-        setMessages((prev) => (prev[prev.length - 1]?.id === -1 ? prev.slice(0, -1) : prev));
-        void refreshSessions().catch(() => undefined);
+        setError(String(event.message ?? "对话失败"));
+        setMessages((prev) => prev.filter((message) => message.id !== -1));
       }
+      if (sessionId) void loadHistory(sessionId, true);
+      void refreshSessions().catch(() => undefined);
     });
-    return unsub;
-  }, [enabled, refreshSessions, loadHistory]);
+    return unsubscribe;
+  }, [enabled, botId, refreshSessions, loadHistory, setSession]);
 
-  /** 发送本轮消息（可携带图片 dataURL）；sessionId 缺省时 daemon 新建会话 */
-  const send = useCallback(
-    async (text: string, images: string[], preferredModelId?: string) => {
-      if (streamingRef.current) return;
-      const trimmed = text.trim();
-      if (!trimmed && images.length === 0) return;
-      setError(null);
-      setStreaming(true);
-      // 新一轮对话：chatId 由响应或首批事件回填，事件先到也能被认领
-      chatIdRef.current = null;
-      sendingRef.current = true;
+  const send = useCallback(async (text: string, images: string[], preferredModelId?: string) => {
+    const trimmed = text.trim();
+    if (pending.current || (!trimmed && !images.length)) return false;
+    const turn: ChatTurn = { kind: "chat", requestId: globalThis.crypto?.randomUUID?.() ?? Math.random().toString(36).slice(2) };
+    pending.current = turn;
+    historyVersion.current += 1;
+    setError(null);
+    setSending("chat");
+    const content = images.length
+      ? [
+          ...(trimmed ? [{ type: "text" as const, text: trimmed }] : []),
+          ...images.map((image) => ({ type: "image" as const, image }))
+        ]
+      : trimmed;
+    setMessages((prev) => [...prev, {
+      id: -2, sessionId: activeIdRef.current ?? "", role: "user", content: trimmed,
+      images: images.length ? images : undefined, createdAt: Date.now()
+    }]);
 
-      const content =
-        images.length > 0
-          ? [
-              ...(trimmed ? [{ type: "text" as const, text: trimmed }] : []),
-              ...images.map((image) => ({ type: "image" as const, image }))
-            ]
-          : trimmed;
-
-      // 乐观展示用户消息
-      setMessages((prev) => [
-        ...prev,
-        {
-          id: -2,
-          sessionId: activeIdRef.current ?? "",
-          role: "user",
-          content: trimmed,
-          images: images.length > 0 ? images : undefined,
-          createdAt: Date.now()
-        }
-      ]);
-
-      try {
-        const res = await daemonRpc.request<{ chatId: string; sessionId: string }>("chat.send", {
-          messages: [{ role: "user", content }],
-          sessionId: activeIdRef.current ?? undefined,
-          preferredModelId: preferredModelId || undefined
-        });
-        // 极快的整段回复可能在响应前就推完 delta/done，此时不再回填已结束的 chatId
-        if (sendingRef.current) chatIdRef.current = res.chatId;
-        setActiveId(res.sessionId);
-      } catch (err) {
-        setStreaming(false);
-        sendingRef.current = false;
-        chatIdRef.current = null;
-        setError(err instanceof Error ? err.message : String(err));
-        setMessages((prev) => (prev[prev.length - 1]?.id === -2 ? prev.slice(0, -1) : prev));
+    try {
+      const res = await daemonRpc.request<{ chatId: string; sessionId: string }>("chat.send", {
+        messages: [{ role: "user", content }],
+        sessionId: activeIdRef.current ?? undefined,
+        preferredModelId: preferredModelId || undefined,
+        botId,
+        requestId: turn.requestId
+      });
+      if (pending.current === turn) {
+        turn.chatId = res.chatId;
+        setSession(res.sessionId);
+        if (turn.cancelRequested) void daemonRpc.request("chat.cancel", { chatId: res.chatId }).catch(() => undefined);
       }
-    },
-    []
-  );
+      return true;
+    } catch (err) {
+      if (pending.current === turn) {
+        pending.current = null;
+        setSending(null);
+        setError(err instanceof Error ? err.message : String(err));
+        setMessages((prev) => prev.filter((message) => message.id !== -2));
+      }
+      return false;
+    }
+  }, [botId, setSession]);
+
+  const dispatch = useCallback(async (prompt: string, projectPath: string) => {
+    if (!botId || pending.current) return false;
+    const turn: PendingTurn = { kind: "task", taskStateChanged: false };
+    pending.current = turn;
+    historyVersion.current += 1;
+    setSending("task");
+    setError(null);
+    try {
+      const res = await daemonRpc.request<BotTaskCreatedResult>("bot.task.create", {
+        botId, prompt, projectPath, sessionId: activeIdRef.current ?? undefined
+      });
+      if (pending.current === turn) {
+        setSession(res.sessionId);
+        await loadHistory(res.sessionId);
+        if (turn.taskStateChanged && pending.current === turn) void loadHistory(res.sessionId, true);
+      }
+      void refreshSessions().catch(() => undefined);
+      return true;
+    } catch (err) {
+      if (pending.current === turn) setError(err instanceof Error ? err.message : String(err));
+      return false;
+    } finally {
+      if (pending.current === turn) {
+        pending.current = null;
+        setSending(null);
+      }
+    }
+  }, [botId, loadHistory, refreshSessions, setSession]);
 
   const cancel = useCallback(async () => {
-    if (!chatIdRef.current) return;
-    await daemonRpc.request("chat.cancel", { chatId: chatIdRef.current }).catch(() => undefined);
+    const turn = pending.current;
+    if (turn?.kind !== "chat") return;
+    turn.cancelRequested = true;
+    if (turn.chatId) await daemonRpc.request("chat.cancel", { chatId: turn.chatId }).catch(() => undefined);
   }, []);
 
-  const renameSession = useCallback(
-    async (sessionId: string, title: string) => {
-      await daemonRpc.request("chat.renameSession", { sessionId, title });
+  const changeSession = useCallback(async (method: string, sessionId: string, title?: string) => {
+    if (pending.current) return;
+    setError(null);
+    try {
+      await daemonRpc.request(method, { sessionId, title });
+      if (method !== "chat.renameSession" && activeIdRef.current === sessionId) newSession();
       void refreshSessions().catch(() => undefined);
-    },
-    [refreshSessions]
-  );
-
-  const deleteSession = useCallback(
-    async (sessionId: string) => {
-      await daemonRpc.request("chat.deleteSession", { sessionId });
-      if (activeIdRef.current === sessionId) {
-        setActiveId(null);
-        setMessages([]);
-      }
-      void refreshSessions().catch(() => undefined);
-    },
-    [refreshSessions]
-  );
-
-  const archiveSession = useCallback(
-    async (sessionId: string) => {
-      await daemonRpc.request("chat.archiveSession", { sessionId });
-      if (activeIdRef.current === sessionId) {
-        setActiveId(null);
-        setMessages([]);
-      }
-      void refreshSessions().catch(() => undefined);
-      window.dispatchEvent(new CustomEvent("myagent:archived-changed"));
-    },
-    [refreshSessions]
-  );
+      if (method === "chat.archiveSession") window.dispatchEvent(new CustomEvent("myagent:archived-changed"));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  }, [newSession, refreshSessions]);
 
   return {
     sessions,
     activeId,
     messages,
-    streaming,
+    streaming: sending === "chat",
+    dispatching: sending === "task",
     error,
     loadingHistory,
     send,
+    dispatch,
     cancel,
     selectSession,
     newSession,
-    renameSession,
-    deleteSession,
-    archiveSession,
+    renameSession: (sessionId: string, title: string) => changeSession("chat.renameSession", sessionId, title),
+    deleteSession: (sessionId: string) => changeSession("chat.deleteSession", sessionId),
+    archiveSession: (sessionId: string) => changeSession("chat.archiveSession", sessionId),
     refreshSessions
   };
 }

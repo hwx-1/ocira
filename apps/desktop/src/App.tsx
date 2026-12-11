@@ -18,7 +18,15 @@ export function App() {
 
   let screen: React.ReactNode;
   if (auth.phase === "connecting" || auth.phase === "offline") {
-    screen = <ConnectingScreen offline={auth.phase === "offline"} onRetry={auth.retryConnect} />;
+    screen = (
+      <ConnectingScreen
+        offline={auth.phase === "offline"}
+        detail={auth.connDetail}
+        onRetry={auth.retryConnect}
+        onCleanup={auth.cleanupAndRetry}
+        onLoadLogs={auth.loadEngineLogs}
+      />
+    );
   } else if (auth.phase === "unlock") {
     screen = <LocalUnlockPage busy={auth.busy} error={auth.error} onSubmit={(password) => void auth.unlock(password)} />;
   } else if (auth.phase === "login") {

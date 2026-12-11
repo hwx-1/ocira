@@ -3,6 +3,7 @@
  * worker-loopback.mjs — worker 体系（一期）端到端联调。
  *
  * 自起隔离的 agent-daemon + 进程内 OpenAI-compatible mock 模型，验证：
+ * Bot 单聊、独立任务审批与自动化向单聊或群聊交付；
  * 群聊派发 → 每 bot 一个 worker（强制独立 worktree）→ 指令队列（追加 / requestId 幂等）
  * → 覆盖改写（作废排队与执行中指令、审计留痕、自动接上新回合）→ 游标读取 → wait
  * → 最小邮箱（worker_done / question / reply / requestShow）→ 打断与恢复 → 生命周期
@@ -43,6 +44,7 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 // ---------------------------------------------------------------- mock 模型（OpenAI-compatible）
 
 let mockDelayMs = 0;
+let lastStreamingMessages = [];
 const mockServer = http.createServer((req, res) => {
   if (req.url?.startsWith("/__control")) {
     let body = "";
@@ -67,6 +69,7 @@ const mockServer = http.createServer((req, res) => {
     } catch {
       /* ignore */
     }
+    if (body.stream && Array.isArray(body.messages)) lastStreamingMessages = body.messages;
     console.log(`[mock] ${req.method} ${req.url} stream=${Boolean(body.stream)} tools=${(body.tools ?? []).length} delay=${mockDelayMs}`);
     // 联调用：指令里带 FORCE_FAIL 时直接回 500，让节点失败以验证重试链与熔断
     if (raw.includes("FORCE_FAIL")) {
@@ -141,6 +144,7 @@ function startDaemon() {
       EXPERTS_DIR,
       DAEMON_HOST: "127.0.0.1",
       DAEMON_PORT: String(DAEMON_PORT),
+      BOT_WEBHOOK_ENABLED: "0",
       APPROVAL_TIMEOUT_MS: "5000",
       // 联调：关掉节点级自愈重试，让「Run 级重试链 + 3 次熔断」在可控时间内跑完
       DAG_MAX_FIX_RETRIES: "0"
@@ -312,6 +316,86 @@ try {
     memberIds: [bot.id]
   });
   check("机器人与群创建成功", Boolean(bot.id && group.id), `bot=${bot.id} group=${group.id}`);
+
+  // ---------------------------------------------------------------- Bot 单聊、任务与自动化交付
+  await client.request("bot.files.save", { botId: bot.id, file: "MEMORY.md", content: "BOT_LOOPBACK_MEMORY" });
+  const chat = await client.request("chat.send", {
+    botId: bot.id, requestId: "bot-chat-1", messages: [{ role: "user", content: "讨论键盘导航" }]
+  });
+  const chatReply = await poll(() => client.events.find((e) => e.type === "chat.done" && e.chatId === chat.chatId), 10_000);
+  const chatSystem = lastStreamingMessages.find((m) => m.role === "system")?.content;
+  check("Bot 单聊使用 SOUL 和 MEMORY，并关联流请求", chatReply?.requestId === "bot-chat-1" &&
+    chatSystem?.includes("联调用机器人") && chatSystem?.includes("BOT_LOOPBACK_MEMORY"));
+  const normalChats = await client.request("chat.sessions");
+  const botChats = await client.request("chat.sessions", { botId: bot.id });
+  check("普通对话与 Bot 会话列表隔离", !normalChats.some((s) => s.id === chat.sessionId) && botChats.some((s) => s.id === chat.sessionId));
+  try {
+    await client.request("chat.send", { sessionId: chat.sessionId, messages: [{ role: "user", content: "普通对话越过 Bot 范围" }] });
+    check("Bot 会话只能以其身份继续", false);
+  } catch (err) {
+    check("Bot 会话只能以其身份继续", err.message.includes("其他对话"));
+  }
+  const reconnected = daemonClient();
+  try {
+    await reconnected.ready;
+    const resumed = await reconnected.request("chat.send", {
+      botId: bot.id, sessionId: chat.sessionId, messages: [{ role: "user", content: "继续讨论焦点顺序" }]
+    });
+    const resumedReply = await poll(() => reconnected.events.find((e) => e.type === "chat.done" && e.chatId === resumed.chatId), 10_000);
+    check("重新连接后可按原 Bot 会话续聊", Boolean(resumedReply) && resumed.sessionId === chat.sessionId &&
+      lastStreamingMessages.some((message) => message.content === "讨论键盘导航"));
+  } finally {
+    reconnected.ws.close();
+  }
+
+  const directTask = await client.request("bot.task.create", {
+    botId: bot.id, sessionId: chat.sessionId, projectPath: PROJECT, prompt: "检查键盘导航回归"
+  });
+  const pendingPlan = await poll(async () => (await client.request("approval.list"))
+    .find((approval) => approval.taskId === directTask.taskId && approval.actionType === "plan.review"), 10_000);
+  const approvalChat = await client.request("chat.history", { sessionId: chat.sessionId });
+  const pendingWorker = (await client.request("worker.show", { workerId: directTask.workerId })).worker;
+  check("Bot 无须创建自动化即可派发，审批前不建工作树",
+    Boolean(pendingPlan) && !pendingWorker.worktreePath &&
+    approvalChat.messages.some((m) => m.task?.id === directTask.taskId && m.task.status === "waiting_approval"));
+  if (pendingPlan) await client.request("approval.resolve", { approvalId: pendingPlan.approvalId, approved: true });
+  const resultChat = await poll(async () => {
+    const { messages } = await client.request("chat.history", { sessionId: chat.sessionId });
+    return messages.find((m) => m.task?.id === directTask.taskId && m.task.status === "completed");
+  }, 10_000);
+  check("Bot 同一会话中显示执行结果", resultChat?.task.result?.includes("mock done"));
+
+  const personalAuto = (await client.request("bot.automation.create", {
+    botId: bot.id, name: "对话巡检", prompt: "生成检查结果", triggerType: "manual", projectPath: PROJECT
+  })).automation;
+  const personalRun = (await client.request("bot.automation.runNow", { automationId: personalAuto.id })).run;
+  const runChat = (await client.request("chat.sessions", { botId: bot.id })).find((s) => s.title === personalAuto.name);
+  const runHistory = runChat && await client.request("chat.history", { sessionId: runChat.id });
+  check("单聊自动化建立关联任务的会话", runHistory?.messages.some((m) => m.task?.id === personalRun.taskId));
+  await client.request("bot.run.cancel", { runId: personalRun.id });
+
+  const groupAuto = (await client.request("bot.automation.create", {
+    botId: bot.id, name: "群内巡检", prompt: "检查项目", triggerType: "manual", groupId: group.id
+  })).automation;
+  const groupRun = (await client.request("bot.automation.runNow", { automationId: groupAuto.id })).run;
+  const { messages: roomHistory } = await client.request("group.messages", { groupId: group.id });
+  check("群聊自动化使用群项目并写入群消息", groupAuto.groupId === group.id && groupRun.projectPath === group.projectPath &&
+    roomHistory.some((m) => m.taskId === groupRun.taskId && m.meta?.runId === groupRun.id));
+  const groupPlan = await poll(async () => (await client.request("approval.list"))
+    .find((approval) => approval.taskId === groupRun.taskId && approval.actionType === "plan.review"), 10_000);
+  if (groupPlan) await client.request("approval.resolve", { approvalId: groupPlan.approvalId, approved: true });
+  const groupResult = await poll(async () => (await client.request("group.messages", { groupId: group.id })).messages
+    .find((message) => message.kind === "result" && message.taskId === groupRun.taskId), 10_000);
+  check("群聊自动化交付任务结果", groupResult?.meta?.result?.includes("mock done"));
+  const groupRoom = await client.request("group.create", { name: "路由检验", projectPath: PROJECT, memberIds: [bot.id] });
+  const pausedBot = await client.request("bot.create", { name: "LoopBot QA", expertId, enabled: false });
+  await client.request("group.addMember", { groupId: groupRoom.id, botId: pausedBot.id });
+  try {
+    await client.request("group.send", { groupId: groupRoom.id, content: "@LoopBot QA 请检查" });
+    check("群聊 @ 暂停的 Bot 不会误派发给同名前缀 Bot", false);
+  } catch (err) {
+    check("群聊 @ 暂停的 Bot 不会误派发给同名前缀 Bot", err.message.includes("已暂停"));
+  }
 
   // ---------------------------------------------------------------- 派发：每 bot 一个 worker + 独立 worktree
   await fetch(`http://127.0.0.1:${MOCK_PORT}/__control`, {
@@ -530,6 +614,10 @@ try {
 
   const runs = await client.request("run.list", {});
   check("run.list 返回全部 Run", Array.isArray(runs) && runs.length >= 2, `count=${runs?.length}`);
+
+  // 上一段故意熔断了模拟模型，显式探活后再验证需要存活 worker 的邮箱流程。
+  const reprobed = await client.request("models.probeEndpoint", { endpointId: "ep-mock-model" });
+  check("失败链验证后恢复模拟通道", reprobed.ok, reprobed.message);
 
   // ---------------------------------------------------------------- 完整邮箱（二期阶段 2）：唤醒语义 / 群组地址 / 投递边界
   const sentA = await client.request("group.send", { groupId: group.id, content: "邮箱联调 A" });

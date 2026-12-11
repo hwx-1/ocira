@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { AUTH_RPC_ERRORS, type AuthSession, type AuthStatusResult, type AuthVerifyResult, type CloudSession } from "@myagent/protocol-sdk";
-import { daemonRpc, RpcError, type ConnectionState } from "../lib/daemon-rpc";
+import { daemonRpc, RpcError, type ConnectionDetail, type ConnectionState } from "../lib/daemon-rpc";
 import { clearSession, DEVICE_NAME, loadSession, saveSession } from "../lib/auth-storage";
 import {
   cancelDesktopOAuth,
@@ -24,7 +24,9 @@ import { loadPrefs } from "../lib/prefs";
  */
 export type AuthPhase = "connecting" | "offline" | "unlock" | "login" | "authenticated";
 
-const OFFLINE_AFTER_MS = 10_000;
+/** 仅浏览器预览模式（非 Tauri）兜底超时；Tauri 模式由宿主真实握手与熔断事件驱动 */
+const BROWSER_FALLBACK_OFFLINE_MS = 30_000;
+const isTauriEnv = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
 function friendlyAuthError(err: unknown): string {
   if (err instanceof RpcError) {
@@ -47,6 +49,7 @@ function friendlyAuthError(err: unknown): string {
 export function useDesktopAuth() {
   const [phase, setPhase] = useState<AuthPhase>("connecting");
   const [connState, setConnState] = useState<ConnectionState>(daemonRpc.getState());
+  const [connDetail, setConnDetail] = useState<ConnectionDetail>(daemonRpc.getDetail());
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [session, setSession] = useState<CloudSession | null>(loadCloudSession());
@@ -92,51 +95,80 @@ export function useDesktopAuth() {
 
   const bootstrap = useCallback(async () => {
     const seq = ++bootSeq.current;
-    try {
-      const status = await daemonRpc.request<AuthStatusResult>("auth.status");
-      if (seq !== bootSeq.current) return;
-      if (status.initialized && !status.authenticated) {
-        const saved = loadSession();
-        if (!saved) {
-          setPhase("unlock");
-          return;
-        }
-        const verified = await daemonRpc.request<AuthVerifyResult>("auth.verify", { token: saved.token });
-        if (seq !== bootSeq.current) return;
-        if (!verified.valid) {
-          clearSession();
-          setPhase("unlock");
-          return;
-        }
+    const retryDelays = [0, 400, 1000];
+    let lastErr: unknown = null;
+
+    for (let attempt = 0; attempt < retryDelays.length; attempt++) {
+      if (retryDelays[attempt] > 0) {
+        await new Promise((r) => setTimeout(r, retryDelays[attempt]));
       }
-      await syncCloud(seq);
-    } catch (err) {
       if (seq !== bootSeq.current) return;
-      // 引擎刚就绪时偶发请求失败：回到连接态等待下一轮重连
-      setError(friendlyAuthError(err));
-      setPhase("connecting");
+      try {
+        const status = await daemonRpc.request<AuthStatusResult>("auth.status");
+        if (seq !== bootSeq.current) return;
+        if (status.initialized && !status.authenticated) {
+          const saved = loadSession();
+          if (!saved) {
+            setPhase("unlock");
+            return;
+          }
+          const verified = await daemonRpc.request<AuthVerifyResult>("auth.verify", { token: saved.token });
+          if (seq !== bootSeq.current) return;
+          if (!verified.valid) {
+            clearSession();
+            setPhase("unlock");
+            return;
+          }
+        }
+        await syncCloud(seq);
+        return;
+      } catch (err) {
+        if (seq !== bootSeq.current) return;
+        lastErr = err;
+        // 如果引擎已经断开，直接交由 onDetail 状态机处理，不再本地空重试
+        if (daemonRpc.getState() !== "open") return;
+      }
     }
+
+    if (seq !== bootSeq.current) return;
+    const msg = friendlyAuthError(lastErr);
+    setError(msg);
+    setConnDetail((prev) => ({ ...prev, state: "failed", reason: msg }));
+    setPhase("offline");
   }, [syncCloud]);
 
   useEffect(() => {
     daemonRpc.start();
-    const unsubscribe = daemonRpc.onState((state) => {
-      setConnState(state);
-      if (state === "open") {
-        if (offlineTimer.current) {
-          clearTimeout(offlineTimer.current);
-          offlineTimer.current = null;
-        }
+    const clearOfflineTimer = () => {
+      if (offlineTimer.current) {
+        clearTimeout(offlineTimer.current);
+        offlineTimer.current = null;
+      }
+    };
+    const unsubscribe = daemonRpc.onDetail((detail) => {
+      setConnDetail(detail);
+      setConnState(detail.state);
+      if (detail.state === "open") {
+        clearOfflineTimer();
         setError(null);
         void bootstrap();
-      } else if (state === "closed") {
+      } else if (detail.state === "failed") {
+        clearOfflineTimer();
+        bootSeq.current++;
+        setPhase("offline");
+      } else if (detail.state === "connecting" || detail.state === "restarting") {
+        clearOfflineTimer();
         bootSeq.current++;
         setPhase("connecting");
-        if (!offlineTimer.current) {
+      } else if (detail.state === "closed") {
+        bootSeq.current++;
+        setPhase("connecting");
+        // 浏览器预览模式没有宿主熔断事件，保留兜底超时
+        if (!isTauriEnv && !offlineTimer.current) {
           offlineTimer.current = setTimeout(() => {
             offlineTimer.current = null;
             if (daemonRpc.getState() !== "open") setPhase("offline");
-          }, OFFLINE_AFTER_MS);
+          }, BROWSER_FALLBACK_OFFLINE_MS);
         }
       }
     });
@@ -153,15 +185,16 @@ export function useDesktopAuth() {
     };
     window.addEventListener("myagent:cloud-changed", onCloudChanged);
 
-    // 订阅前可能已经连上（StrictMode 二次挂载 / 热更新），补一次引导
-    if (daemonRpc.getState() === "open") void bootstrap();
+    // 订阅前可能已经连上或已失败（StrictMode 二次挂载 / 热更新）
+    const current = daemonRpc.getDetail();
+    setConnDetail(current);
+    if (current.state === "open") void bootstrap();
+    else if (current.state === "failed") setPhase("offline");
+
     return () => {
       unsubscribe();
       window.removeEventListener("myagent:cloud-changed", onCloudChanged);
-      if (offlineTimer.current) {
-        clearTimeout(offlineTimer.current);
-        offlineTimer.current = null;
-      }
+      clearOfflineTimer();
     };
   }, [bootstrap, syncCloud, pushCloud]);
 
@@ -202,6 +235,13 @@ export function useDesktopAuth() {
     setPhase("connecting");
     daemonRpc.retryNow();
   }, []);
+
+  const cleanupAndRetry = useCallback(() => {
+    setPhase("connecting");
+    void daemonRpc.cleanupAndRestart();
+  }, []);
+
+  const loadEngineLogs = useCallback(() => daemonRpc.getLogs(), []);
 
   /** Codex 式：唤起系统浏览器授权 → relay 暂存会话 → 桌面轮询一次性取走解锁 */
   const browserFlowRef = useRef<string | null>(null);
@@ -250,12 +290,15 @@ export function useDesktopAuth() {
   return {
     phase,
     connState,
+    connDetail,
     busy,
     error,
     session,
     unlock,
     logout,
     retryConnect,
+    cleanupAndRetry,
+    loadEngineLogs,
     browserWaiting,
     browserError,
     startBrowserLogin,

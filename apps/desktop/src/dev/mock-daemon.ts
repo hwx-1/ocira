@@ -4,7 +4,7 @@
  * 其余 WebSocket（如 Vite HMR）原样放行。不参与生产构建入口。
  */
 
-import type { ExpertConfig, TaskModelChoice, TaskModelOption } from "@myagent/protocol-sdk";
+import type { ChatMessageView, ExpertConfig, TaskModelChoice, TaskModelOption } from "@myagent/protocol-sdk";
 import {
   DEFAULT_ENGINE_SETTINGS,
   deepMerge,
@@ -237,6 +237,19 @@ function broadcast(event: Record<string, unknown>) {
   }
   const payload = eventEnvelope(withSeq);
   for (const s of sockets) s.onmessage?.({ data: payload });
+  if (taskId) {
+    const run = botRuns.find((entry) => entry.taskId === taskId);
+    if (run && (run.status === "running" || run.status === "waiting_approval")) {
+      if (event.type === "approval.required") run.status = "waiting_approval";
+      else if (event.type === "approval.resolved") run.status = "running";
+      else if (event.type === "task.finished") {
+        run.status = event.status === "completed" ? "completed" : event.status === "cancelled" ? "cancelled" : "failed";
+        run.finishedAt = Date.now();
+      } else return;
+      run.updatedAt = Date.now();
+      broadcast({ type: "bot.run.updated", botId: run.botId, runId: run.id, status: run.status });
+    }
+  }
 }
 
 // ---------- 群聊（Bot Group）mock 状态 ----------
@@ -249,6 +262,7 @@ interface MockBot {
 interface MockAutomation {
   id: string; botId: string; name: string; prompt: string; enabled: boolean; triggerType: "manual" | "schedule" | "webhook";
   projectPath: string | null; isolation: "worktree" | "local"; schedule: string | null; timezone: string;
+  groupId?: string | null;
   nextRunAt: number | null; lastRunAt: number | null; lastRunStatus: string | null; webhookToken: string | null;
   webhookFilter: Record<string, unknown>; requireSignature: boolean; createdAt: number; updatedAt: number;
 }
@@ -363,16 +377,47 @@ const memories: { id: string; scope: "global" | "project" | "bot"; projectPath: 
   { id: "mem_demo01", scope: "global", projectPath: null, botId: null, content: "回复与提交信息统一使用中文", createdAt: now - 3_600_000, updatedAt: now - 3_600_000 }
 ];
 
-interface MockChatSession { id: string; title: string; createdAt: number; updatedAt: number; archivedAt?: number | null }
-interface MockChatMessage { id: number; sessionId: string; role: "user" | "assistant"; content: string; images?: string[]; createdAt: number }
+interface MockChatSession { id: string; title: string; createdAt: number; updatedAt: number; archivedAt?: number | null; botId?: string }
 const chatSessions: MockChatSession[] = [
   { id: "cs_demo01", title: "如何给 Vite 项目加 PWA", createdAt: now - 7_200_000, updatedAt: now - 7_000_000 }
 ];
 let chatMsgSeq = 0;
-const chatMessages: MockChatMessage[] = [
+const chatMessages: (Omit<ChatMessageView, "task"> & { taskId?: string })[] = [
   { id: ++chatMsgSeq, sessionId: "cs_demo01", role: "user", content: "如何给 Vite 项目加 PWA？", createdAt: now - 7_200_000 },
   { id: ++chatMsgSeq, sessionId: "cs_demo01", role: "assistant", content: "可以用 vite-plugin-pwa：安装后在 vite.config.ts 注册插件，配置 manifest 与 workbox 缓存策略即可。需要我派发一个工程任务帮你接入吗？", createdAt: now - 7_000_000 }
 ];
+const chatStops = new Map<string, () => void>();
+
+function getMockChatSession(sessionId: string, botId?: string) {
+  const session = chatSessions.find((entry) => entry.id === sessionId);
+  if (session && session.botId !== botId) throw new Error("该会话属于其他对话");
+  if (botId && sessionId && !session) throw new Error("Bot 会话不存在");
+  return session;
+}
+
+function createMockChatSession(title: string, botId?: string) {
+  const session = { id: `cs_${Math.random().toString(36).slice(2, 8)}`, title, botId, createdAt: Date.now(), updatedAt: Date.now() };
+  chatSessions.push(session);
+  return session;
+}
+
+function deleteMockChatSession(id: string) {
+  const idx = chatSessions.findIndex((entry) => entry.id === id);
+  if (idx >= 0) chatSessions.splice(idx, 1);
+  for (let i = chatMessages.length - 1; i >= 0; i--) {
+    if (chatMessages[i].sessionId === id) chatMessages.splice(i, 1);
+  }
+  return idx >= 0;
+}
+
+function recordMockBotTaskChat(botId: string, prompt: string, taskId: string, session: MockChatSession) {
+  session.updatedAt = Date.now();
+  chatMessages.push(
+    { id: ++chatMsgSeq, sessionId: session.id, role: "user", content: prompt, createdAt: session.updatedAt },
+    { id: ++chatMsgSeq, sessionId: session.id, role: "assistant", content: "", taskId, createdAt: session.updatedAt }
+  );
+  broadcast({ type: "chat.session.updated", botId, sessionId: session.id });
+}
 
 function pendingApprovals() {
   const items: Record<string, unknown>[] = [];
@@ -1168,6 +1213,7 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
     case "chat.sessions":
       return chatSessions
         .filter((s) => (params.archived ? Boolean(s.archivedAt) : !s.archivedAt))
+        .filter((s) => params.archived && !params.botId || s.botId === params.botId)
         .map((s) => ({ ...s, messageCount: chatMessages.filter((m) => m.sessionId === s.id).length }))
         .sort((a, b) => b.updatedAt - a.updatedAt);
     case "chat.archiveSession":
@@ -1180,7 +1226,15 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
     case "chat.history": {
       const sessionId = String(params.sessionId ?? "");
       if (!chatSessions.some((s) => s.id === sessionId)) throw new Error(`会话不存在: ${sessionId}`);
-      return { sessionId, messages: chatMessages.filter((m) => m.sessionId === sessionId) };
+      const waiting = new Set(pendingApprovals().map((approval) => approval.taskId));
+      const messages = chatMessages.filter((message) => message.sessionId === sessionId).map(({ taskId, ...message }) => {
+        if (!taskId) return message;
+        const task = tasks.find((entry) => entry.id === taskId);
+        const status = waiting.has(taskId) ? "waiting_approval" : task?.status ?? "unknown";
+        const result = status === "completed" ? "演示任务已完成。可打开任务查看变更与执行记录。" : undefined;
+        return { ...message, task: { id: taskId, status, result } };
+      });
+      return { sessionId, messages };
     }
     case "chat.renameSession": {
       const s = chatSessions.find((x) => x.id === String(params.sessionId ?? ""));
@@ -1190,46 +1244,47 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
       return { renamed: true };
     }
     case "chat.deleteSession": {
-      const id = String(params.sessionId ?? "");
-      const idx = chatSessions.findIndex((x) => x.id === id);
-      if (idx >= 0) chatSessions.splice(idx, 1);
-      for (let i = chatMessages.length - 1; i >= 0; i--) {
-        if (chatMessages[i].sessionId === id) chatMessages.splice(i, 1);
-      }
-      return { deleted: idx >= 0 };
+      return { deleted: deleteMockChatSession(String(params.sessionId ?? "")) };
     }
     case "chat.send": {
       const chatId = `chat_mock${Math.random().toString(36).slice(2, 8)}`;
+      const botId = typeof params.botId === "string" ? params.botId : undefined;
+      const bot = bots.find((entry) => entry.id === botId);
+      if (botId && !bot?.enabled) throw new Error("Bot 不存在或已暂停");
       const msgs = (params.messages ?? []) as { role: string; content: unknown }[];
       const last = msgs[msgs.length - 1];
       const textOf = (c: unknown) => typeof c === "string" ? c : Array.isArray(c) ? c.filter((p: any) => p?.type === "text").map((p: any) => p.text).join("\n") : "";
       const imagesOf = (c: unknown): string[] => Array.isArray(c) ? c.filter((p: any) => p?.type === "image").map((p: any) => p.image) : [];
       const text = textOf(last?.content);
       const images = imagesOf(last?.content);
-      let sessionId = String(params.sessionId ?? "");
-      if (!chatSessions.some((s) => s.id === sessionId)) {
-        sessionId = `cs_${Math.random().toString(36).slice(2, 8)}`;
-        chatSessions.push({ id: sessionId, title: text.trim().slice(0, 40) || "新对话", createdAt: Date.now(), updatedAt: Date.now() });
-      }
+      const session = getMockChatSession(String(params.sessionId ?? ""), botId)
+        ?? createMockChatSession(text.trim().slice(0, 40) || "新对话", botId);
+      const sessionId = session.id;
       chatMessages.push({ id: ++chatMsgSeq, sessionId, role: "user", content: text, images: images.length ? images : undefined, createdAt: Date.now() });
       const reply = images.length > 0
         ? `我看到了 ${images.length} 张图片。这是一张界面截图：顶部为导航栏，中部是卡片列表，底部有主操作按钮。建议按以下顺序处理：1) 提取配色与间距规格；2) 对照现有组件库实现；3) 补充响应式断点。需要派发工程任务的话，把图片作为附件提交即可。`
-        : `收到（${text.slice(0, 30)}${text.length > 30 ? "…" : ""}）。这是 mock 引擎的演示回复：真实环境下这里会由模型池路由到所选逻辑模型流式生成，并自动携带本会话的历史上下文与全局记忆。`;
-      setTimeout(() => {
-        let i = 0;
-        const timer = setInterval(() => {
-          i += 6;
-          sendTo(socket, { type: "chat.delta", chatId, sessionId, delta: reply.slice(i - 6, i) });
-          if (i >= reply.length) {
-            clearInterval(timer);
-            chatMessages.push({ id: ++chatMsgSeq, sessionId, role: "assistant", content: reply, createdAt: Date.now() });
-            const s = chatSessions.find((x) => x.id === sessionId);
-            if (s) s.updatedAt = Date.now();
-            sendTo(socket, { type: "chat.done", chatId, sessionId, logicalModelId: "claude-sonnet", endpointId: "mock", fellBack: false });
-          }
-        }, 60);
-      }, 300);
+        : `${bot ? `我是${bot.name}。` : ""}收到（${text.slice(0, 30)}${text.length > 30 ? "…" : ""}）。这是本机引擎的演示回复。`;
+      const ids = { chatId, sessionId, requestId: params.requestId };
+      let offset = 0;
+      const finish = () => {
+        clearInterval(timer);
+        chatStops.delete(chatId);
+        if (offset) chatMessages.push({ id: ++chatMsgSeq, sessionId, role: "assistant", content: reply.slice(0, offset), createdAt: Date.now() });
+        session.updatedAt = Date.now();
+        sendTo(socket, { type: "chat.done", ...ids, logicalModelId: "claude-sonnet", endpointId: "mock", fellBack: false });
+      };
+      const timer = setInterval(() => {
+        sendTo(socket, { type: "chat.delta", ...ids, delta: reply.slice(offset, offset + 6) });
+        offset += 6;
+        if (offset >= reply.length) finish();
+      }, 65);
+      chatStops.set(chatId, finish);
       return { chatId, sessionId, status: "accepted" };
+    }
+    case "chat.cancel": {
+      const stop = chatStops.get(String(params.chatId ?? ""));
+      stop?.();
+      return { cancelled: Boolean(stop) };
     }
     case "bot.list":
       return bots;
@@ -1254,6 +1309,7 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
         updatedAt: Date.now()
       };
       bots.push(bot);
+      botFiles.set(bot.id, { "SOUL.md": `# SOUL — ${bot.name}\n\n${bot.persona}\n`, "MEMORY.md": "# MEMORY\n" });
       broadcast({ type: "bot.updated", botId: bot.id });
       return bot;
     }
@@ -1276,6 +1332,7 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
       const id = String(params.botId ?? "");
       const idx = bots.findIndex((b) => b.id === id);
       if (idx >= 0) bots.splice(idx, 1);
+      for (const session of chatSessions.filter((entry) => entry.botId === id)) deleteMockChatSession(session.id);
       for (const g of groups) g.memberIds = g.memberIds.filter((m) => m !== id);
       broadcast({ type: "bot.updated", botId: id });
       return { deleted: idx >= 0 };
@@ -1296,6 +1353,19 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
       broadcast({ type: "bot.updated", botId });
       return { botId, file, path: `~/.myagent/bots/${botId}/${file}`, content: String(params.content ?? ""), updatedAt: Date.now() };
     }
+    case "bot.task.create": {
+      const bot = bots.find((entry) => entry.id === params.botId);
+      if (!bot?.enabled) throw new Error("Bot 不存在或已暂停");
+      const prompt = String(params.prompt ?? "").trim();
+      if (!prompt) throw new Error("请输入任务");
+      const workspace = String(params.projectPath || bot.projectPath || "");
+      if (!workspace) throw new Error("请选择要执行任务的项目");
+      const existing = getMockChatSession(String(params.sessionId ?? ""), bot.id);
+      const { taskId } = handleRpc("task.start", { workspace, prompt, isolation: "worktree" }, socket) as { taskId: string };
+      const session = existing ?? createMockChatSession(prompt.slice(0, 40), bot.id);
+      recordMockBotTaskChat(bot.id, prompt, taskId, session);
+      return { taskId, workerId: `worker_${taskId}`, sessionId: session.id };
+    }
     case "bot.automation.list": {
       const botId = params.botId ? String(params.botId) : null;
       return {
@@ -1312,6 +1382,7 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
       const automation: MockAutomation = {
         id, botId, name: String(params.name ?? "新自动化"), prompt: String(params.prompt ?? ""), enabled: params.enabled !== false,
         triggerType, projectPath: params.projectPath ? String(params.projectPath) : null,
+        groupId: params.groupId ? String(params.groupId) : null,
         isolation: params.isolation === "local" ? "local" : "worktree", schedule: params.schedule ? String(params.schedule) : null,
         timezone: String(params.timezone ?? "Asia/Shanghai"), nextRunAt: triggerType === "schedule" ? Date.now() + 3_600_000 : null,
         lastRunAt: null, lastRunStatus: null, webhookToken: token, webhookFilter: (params.webhookFilter as Record<string, unknown>) ?? {},
@@ -1327,6 +1398,7 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
       for (const key of ["name", "prompt", "schedule", "timezone"] as const) if (params[key] !== undefined) (automation as any)[key] = String(params[key]);
       if (params.enabled !== undefined) automation.enabled = params.enabled !== false;
       if (params.projectPath !== undefined) automation.projectPath = params.projectPath ? String(params.projectPath) : null;
+      if (params.groupId !== undefined) automation.groupId = params.groupId ? String(params.groupId) : null;
       if (params.isolation !== undefined) automation.isolation = params.isolation === "local" ? "local" : "worktree";
       if (params.webhookFilter !== undefined) automation.webhookFilter = params.webhookFilter as Record<string, unknown>;
       if (params.requireSignature !== undefined) automation.requireSignature = params.requireSignature !== false;
@@ -1343,19 +1415,31 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
     case "bot.automation.runNow": {
       const automation = automations.find((a) => a.id === String(params.automationId ?? ""));
       if (!automation) throw new Error("自动化不存在");
+      if (!automation.enabled) throw new Error("自动化已停用");
+      const bot = bots.find((entry) => entry.id === automation.botId);
+      if (!bot?.enabled) throw new Error("Bot 不存在或已暂停");
+      const group = groups.find((entry) => entry.id === automation.groupId);
+      if (automation.groupId && !group?.memberIds.includes(bot.id)) throw new Error("Bot 已不在目标群聊中");
+      const workspace = group?.projectPath || automation.projectPath || bot.projectPath || projects[0]?.path;
+      if (!workspace) throw new Error("请选择要执行任务的项目");
+      const prompt = String(params.prompt ?? automation.prompt);
+      const { taskId } = handleRpc("task.start", {
+        workspace, prompt, isolation: group ? "worktree" : automation.isolation
+      }, socket) as { taskId: string };
       const run: MockRun = {
         id: `run_mock_${Date.now()}`, automationId: automation.id, botId: automation.botId, triggerType: "manual",
-        status: "running", scheduledKey: null, deliveryId: null, eventName: null, taskId: null, workerId: null,
-        projectPath: automation.projectPath, prompt: String(params.prompt ?? automation.prompt), result: null, error: null,
+        status: "running", scheduledKey: null, deliveryId: null, eventName: null, taskId, workerId: `worker_${taskId}`,
+        projectPath: workspace, prompt, result: null, error: null,
         createdAt: Date.now(), startedAt: Date.now(), finishedAt: null, updatedAt: Date.now()
       };
       botRuns.unshift(run);
       broadcast({ type: "bot.run.updated", botId: run.botId, runId: run.id, status: run.status });
-      setTimeout(() => {
-        run.status = "waiting_approval";
-        run.taskId = "task_demo_approval";
-        broadcast({ type: "bot.run.updated", botId: run.botId, runId: run.id, status: run.status, taskId: run.taskId });
-      }, 900);
+      if (group) {
+        groupTaskMap.set(taskId, { groupId: group.id, botId: bot.id });
+        postGroupMessage(group.id, "bot", bot.id, "progress", `自动化：${automation.name}`, taskId, { runId: run.id });
+      } else {
+        recordMockBotTaskChat(bot.id, prompt, taskId, createMockChatSession(automation.name, bot.id));
+      }
       return { run, duplicated: false };
     }
     case "bot.webhook.rotate":
@@ -1376,6 +1460,7 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
     case "bot.run.cancel": {
       const run = botRuns.find((r) => r.id === String(params.runId ?? ""));
       if (!run) throw new Error("运行不存在");
+      if (run.taskId) handleRpc("task.cancel", { taskId: run.taskId }, socket);
       run.status = "cancelled";
       run.finishedAt = Date.now();
       broadcast({ type: "bot.run.updated", botId: run.botId, runId: run.id, status: run.status });
@@ -1443,6 +1528,9 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
       if (!groups.some((g) => g.id === groupId)) throw new Error("群聊不存在");
       return { groupId, messages: groupMessages.filter((m) => m.groupId === groupId) };
     }
+    case "worker.list":
+    case "run.list":
+      return [];
     case "group.members":
       return mockMemberStatuses(String(params.groupId ?? ""));
     case "group.send": {
@@ -1454,7 +1542,8 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
       const members = g.memberIds.map((id) => bots.find((b) => b.id === id)).filter((b): b is MockBot => Boolean(b));
       if (members.length === 0) throw new Error("群内还没有机器人，请先添加成员");
       const mentioned = members.filter((b) => content.includes(`@${b.name}`));
-      const targets = mentioned.length > 0 ? mentioned : members;
+      const targets = (mentioned.length > 0 ? mentioned : members).filter((bot) => bot.enabled);
+      if (!targets.length) throw new Error("这条消息的 Bot 已暂停，请先启用");
       const userMsg = postGroupMessage(groupId, "user", null, "text", content, null);
       const dispatches: { botId: string; botName: string; taskId: string; status: string }[] = [];
       targets.forEach((bot, i) => {

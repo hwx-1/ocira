@@ -240,7 +240,11 @@ export const ChatSendInputSchema = z.object({
   preferredModelId: z.string().optional(),
   strict: z.boolean().default(false),
   /** 续接已有会话；缺省时 daemon 新建会话并在结果中返回 sessionId */
-  sessionId: z.string().optional()
+  sessionId: z.string().optional(),
+  /** Bot 对话拥有独立会话；普通对话省略。 */
+  botId: z.string().min(1).optional(),
+  /** 客户端用来识别早于 RPC 响应到达的流事件。 */
+  requestId: z.string().min(1).max(128).optional()
 });
 
 export type ChatSendInput = z.input<typeof ChatSendInputSchema>;

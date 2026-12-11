@@ -178,21 +178,25 @@ export function GroupChatView({ collab, projects, approvals, approvalBusy, onRes
     }
     if (m.kind === "result") {
       const status = (m.meta?.status as GroupMemberState) ?? "completed";
+      const result = typeof m.meta?.result === "string" ? m.meta.result : undefined;
       return (
-        <div className="my-1.5 flex items-center gap-1.5 rounded-[10px] border border-line bg-surface px-2.5 py-2 text-[12.5px]" key={m.id}>
-          <span className={AVATAR} title={bot?.name}>{bot?.avatar ?? "🤖"}</span>
-          <span className="flex-none font-semibold text-fg">{bot?.name ?? "机器人"}</span>
-          <span className={`${CHIP} ${STATE_CHIP[status] ?? STATE_CHIP.completed}`}>{STATE_LABEL[status] ?? status}</span>
-          <span className="min-w-0 flex-1 truncate text-fg-muted">{m.content}</span>
-          {m.taskId && (
-            <button
-              type="button"
-              className="ml-auto flex shrink-0 items-center gap-1 rounded-full border border-line px-2.5 py-1 text-xs text-fg-muted hover:bg-hover"
-              onClick={() => onOpenTask(m.taskId!)}
-            >
-              查看任务
-            </button>
-          )}
+        <div className="my-1.5 rounded-[10px] border border-line bg-surface px-2.5 py-2 text-[12.5px]" key={m.id}>
+          <div className="flex items-center gap-1.5">
+            <span className={AVATAR} title={bot?.name}>{bot?.avatar ?? "🤖"}</span>
+            <span className="flex-none font-semibold text-fg">{bot?.name ?? "机器人"}</span>
+            <span className={`${CHIP} ${STATE_CHIP[status] ?? STATE_CHIP.completed}`}>{STATE_LABEL[status] ?? status}</span>
+            {!result && <span className="min-w-0 flex-1 truncate text-fg-muted">{m.content}</span>}
+            {m.taskId && (
+              <button
+                type="button"
+                className="ml-auto flex shrink-0 items-center gap-1 rounded-full border border-line px-2.5 py-1 text-xs text-fg-muted hover:bg-hover"
+                onClick={() => onOpenTask(m.taskId!)}
+              >
+                查看任务
+              </button>
+            )}
+          </div>
+          {result && <p className="mt-2 max-h-52 overflow-y-auto leading-6 break-words whitespace-pre-wrap text-fg">{result}</p>}
         </div>
       );
     }

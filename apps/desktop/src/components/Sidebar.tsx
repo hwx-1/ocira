@@ -22,6 +22,7 @@ import {
   Users,
   X
 } from "lucide-react";
+import type { BotInfo } from "@myagent/protocol-sdk";
 import type { ConnectionState } from "../lib/daemon-rpc";
 import { t, useI18n } from "../lib/i18n";
 import { baseName, relativeTime, type ApprovalItem, type ProjectInfo, type TaskSummary } from "../lib/workspace-types";
@@ -42,6 +43,9 @@ interface SidebarProps {
   onOpenChat: () => void;
   onOpenGroups: () => void;
   onOpenBots: () => void;
+  bots: BotInfo[];
+  activeBotId: string | null;
+  onOpenBot: (botId: string) => void;
   onOpenPlugins: () => void;
   onOpenMemory: () => void;
   onOpenSettings: (section?: SectionId) => void;
@@ -78,12 +82,13 @@ function NavButton({
     <button
       type="button"
       title={title}
+      aria-current={active ? "page" : undefined}
       onClick={onClick}
       className={`flex h-8 w-full items-center gap-2 rounded-lg px-2 text-left text-[13px] ${
         active ? "bg-active font-semibold text-fg" : "text-fg hover:bg-hover"
       }`}
     >
-      <span className="shrink-0 text-fg-muted">{icon}</span>
+      <span className="shrink-0 text-fg-muted" aria-hidden="true">{icon}</span>
       <span className="min-w-0 flex-1 truncate">{label}</span>
       {badge ? (
         <span className="shrink-0 rounded-full bg-amber-bg px-1.5 text-[11px] font-medium text-amber" title={`${badge} 处 Agent 改动待审阅`}>
@@ -98,7 +103,8 @@ function NavButton({
 export function Sidebar(props: SidebarProps) {
   const {
     tasks, approvals, projects, selectedId, onSelect, onArchiveTask, onNewThread, onOpenExperts, onOpenModels,
-    onOpenChat, onOpenGroups, onOpenBots, onOpenPlugins, onOpenMemory, onOpenSettings, onAddProject, onRemoveProject, chatActive, groupsActive, settingsActive,
+    onOpenChat, onOpenGroups, onOpenBots, bots, activeBotId, onOpenBot, onOpenPlugins, onOpenMemory,
+    onOpenSettings, onAddProject, onRemoveProject, chatActive, groupsActive, settingsActive,
     connState, accountName, nickname, accountChip, busy, onLogout
   } = props;
   // 订阅语言切换（导航文案走 i18n）
@@ -195,6 +201,21 @@ export function Sidebar(props: SidebarProps) {
         <NavButton icon={<Cpu size={15} />} label={t("nav.models")} onClick={onOpenModels} />
         <NavButton icon={<Package size={15} />} label={t("nav.plugins")} onClick={onOpenPlugins} />
         <NavButton icon={<Bot size={15} />} label={t("nav.bots")} onClick={onOpenBots} />
+        {bots.length > 0 && (
+          <ul className="ml-4 max-h-36 overflow-y-auto border-l border-line pl-1.5">
+            {bots.map((bot) => (
+              <li key={bot.id}>
+                <NavButton
+                  icon={<span className="text-xs">{bot.avatar}</span>}
+                  label={bot.name}
+                  active={bot.id === activeBotId}
+                  title={bot.enabled ? bot.name : `${bot.name} (${t("botChat.paused")})`}
+                  onClick={() => onOpenBot(bot.id)}
+                />
+              </li>
+            ))}
+          </ul>
+        )}
         <NavButton icon={<Brain size={15} />} label={t("nav.memory")} onClick={onOpenMemory} />
       </nav>
 

@@ -118,20 +118,26 @@ async function bootstrap() {
     releaseEngineLock();
   });
   let shuttingDown = false;
-  for (const sig of ["SIGINT", "SIGTERM"] as const) {
-    process.on(sig, () => {
-      if (shuttingDown) return;
-      shuttingDown = true;
-      cleanupPidFile();
-      releaseEngineLock();
-      // 先终止 MCP/Provider 子进程，再退出；设置硬上限避免清理异常拖住 Daemon。
-      const forceExit = setTimeout(() => process.exit(0), 2500);
-      forceExit.unref();
-      void Promise.allSettled([pluginRuntime.shutdown(), providerRegistry.shutdown()]).then(() => {
-        clearTimeout(forceExit);
-        process.exit(0);
-      });
+  const gracefulShutdown = () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    cleanupPidFile();
+    releaseEngineLock();
+    // 先终止 MCP/Provider 子进程，再退出；设置硬上限避免清理异常拖住 Daemon。
+    const forceExit = setTimeout(() => process.exit(0), 2500);
+    forceExit.unref();
+    void Promise.allSettled([pluginRuntime.shutdown(), providerRegistry.shutdown()]).then(() => {
+      clearTimeout(forceExit);
+      process.exit(0);
     });
+  };
+  for (const sig of ["SIGINT", "SIGTERM"] as const) {
+    process.on(sig, gracefulShutdown);
+  }
+  if (transport === "stdio") {
+    // 宿主崩溃或被强杀时 stdin 会立刻 EOF：子进程自动退出并释放 engine.lock，避免残留僵尸进程
+    process.stdin.on("end", gracefulShutdown);
+    process.stdin.on("close", gracefulShutdown);
   }
 }
 

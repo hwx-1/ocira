@@ -23,6 +23,22 @@ legacy.exec(`CREATE TABLE bots (
 )`);
 legacy.prepare("INSERT INTO bots (id, name, expert_id, persona, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)")
   .run("bot_legacy", "Legacy", "fullstack-coder", "keep me", 1, 1);
+legacy.exec(`CREATE TABLE chat_sessions (
+  id TEXT PRIMARY KEY,
+  title TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE TABLE chat_messages (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  session_id TEXT NOT NULL,
+  role TEXT NOT NULL,
+  content TEXT NOT NULL,
+  images TEXT,
+  created_at INTEGER NOT NULL
+);
+INSERT INTO chat_sessions VALUES ('cs_legacy', '旧对话', 1, 1);
+INSERT INTO chat_messages (session_id, role, content, created_at) VALUES ('cs_legacy', 'user', '保留旧历史', 1);`);
 legacy.exec(`CREATE TABLE bot_webhook_deliveries (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   automation_id TEXT NOT NULL,
@@ -46,6 +62,28 @@ afterAll(() => {
 });
 
 describe("Bot 数据库迁移与运行幂等", () => {
+  it("保留普通对话并隔离 Bot 会话，包括删除和归档", () => {
+    db.createBot({
+      id: "bot_chat", name: "Chat", avatar: "🤖", expertId: "fullstack-coder", persona: "",
+      preferredModelId: null, directory: path.join(tempRoot, "bots", "bot_chat")
+    });
+    db.appendChatTurn({
+      sessionId: "cs_bot", botId: "bot_chat", newTitle: "Bot 对话",
+      messages: [{ role: "user", content: "开始执行" }, { role: "assistant", content: "", taskId: "task_chat" }]
+    });
+    expect(db.listChatSessions().map((session) => session.id)).toEqual(["cs_legacy"]);
+    expect(db.getChatMessages("cs_legacy")[0]).toMatchObject({ content: "保留旧历史", taskId: null });
+    expect(db.listChatSessions(100, "bot_chat")[0]).toMatchObject({ id: "cs_bot", messageCount: 2 });
+    expect(db.getChatMessages("cs_bot")[1].taskId).toBe("task_chat");
+    db.setChatSessionArchived("cs_bot", true);
+    expect(db.listChatSessions(100, "bot_chat")).toEqual([]);
+    expect(db.listArchivedChatSessions()[0]).toMatchObject({ id: "cs_bot", botId: "bot_chat" });
+    db.deleteBot("bot_chat");
+    expect(db.getChatSession("cs_bot")).toBeUndefined();
+    expect(db.getChatMessages("cs_bot")).toEqual([]);
+    expect(db.getChatMessages("cs_legacy")).toHaveLength(1);
+  });
+
   it("回填旧 Bot 档案且保留 persona", () => {
     const bot = db.getBot("bot_legacy");
     expect(bot?.persona).toBe("keep me");

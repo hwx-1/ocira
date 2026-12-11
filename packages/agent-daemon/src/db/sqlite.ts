@@ -1,7 +1,7 @@
 import type Database from "better-sqlite3";
 import { createRequire } from "node:module";
 import path from "node:path";
-import type { BotApprovalMode, BotRunStatus, BotTriggerType, BotWebhookFilter, TaskModelChoice } from "@myagent/protocol-sdk";
+import type { BotApprovalMode, BotRunStatus, BotTriggerType, BotWebhookFilter, ChatSessionInfo, TaskModelChoice } from "@myagent/protocol-sdk";
 import { daemonConfig } from "../config.js";
 import type { TaskModelSelection } from "../orchestrator/dag-engine.js";
 import { PluginRegistryStore } from "../plugin-registry/store.js";
@@ -53,6 +53,26 @@ export interface UsageLogInput {
   latencyMs: number;
   isSuccess: boolean;
 }
+
+interface NewChatMessage {
+  role: "user" | "assistant";
+  content: string;
+  images?: string[];
+  taskId?: string;
+}
+
+type ChatSessionRow = Omit<ChatSessionInfo, "messageCount" | "botId"> & {
+  botId: string | null;
+  archivedAt: number | null;
+};
+
+type ChatMessageRow = Omit<NewChatMessage, "images" | "taskId"> & {
+  id: number;
+  sessionId: string;
+  images: string | null;
+  taskId: string | null;
+  createdAt: number;
+};
 
 /** 用量来源（用量分析「按入口」）：由 traceId 前缀推断，避免在每个调用点手写 */
 export function usageSourceOf(traceId: string): "task" | "chat" | "git" | "vision" | "memory" | "other" {
@@ -483,6 +503,7 @@ class DaemonDatabase {
         enabled INTEGER NOT NULL DEFAULT 1,
         trigger_type TEXT NOT NULL,
         project_path TEXT,
+        group_id TEXT,
         isolation TEXT NOT NULL DEFAULT 'worktree',
         schedule TEXT,
         timezone TEXT NOT NULL DEFAULT 'Asia/Shanghai',
@@ -623,6 +644,14 @@ class DaemonDatabase {
     if (!chatCols.some((c) => c.name === "archived_at")) {
       this.db.exec("ALTER TABLE chat_sessions ADD COLUMN archived_at INTEGER");
     }
+    if (!chatCols.some((c) => c.name === "bot_id")) {
+      this.db.exec("ALTER TABLE chat_sessions ADD COLUMN bot_id TEXT");
+    }
+    const chatMessageCols = this.db.prepare("PRAGMA table_info(chat_messages)").all() as { name: string }[];
+    if (!chatMessageCols.some((c) => c.name === "task_id")) {
+      this.db.exec("ALTER TABLE chat_messages ADD COLUMN task_id TEXT");
+    }
+    this.db.exec("CREATE INDEX IF NOT EXISTS idx_chat_sessions_bot ON chat_sessions(bot_id, archived_at, updated_at)");
     // 迁移：插件启用开关
     const pluginCols = this.db.prepare("PRAGMA table_info(plugins)").all() as { name: string }[];
     if (!pluginCols.some((c) => c.name === "enabled")) {
@@ -691,6 +720,10 @@ class DaemonDatabase {
     ];
     for (const [name, decl] of botAdditions) {
       if (!botCols.some((c) => c.name === name)) this.db.exec(`ALTER TABLE bots ADD COLUMN ${name} ${decl}`);
+    }
+    const automationCols = this.db.prepare("PRAGMA table_info(bot_automations)").all() as { name: string }[];
+    if (!automationCols.some((c) => c.name === "group_id")) {
+      this.db.exec("ALTER TABLE bot_automations ADD COLUMN group_id TEXT");
     }
     // Webhook 请求指纹是 R1 后加列：已建表的旧库必须 ALTER，不能只依赖 CREATE TABLE IF NOT EXISTS。
     const deliveryCols = this.db.prepare("PRAGMA table_info(bot_webhook_deliveries)").all() as { name: string }[];
@@ -1433,19 +1466,28 @@ class DaemonDatabase {
 
   // ---------- 多轮对话会话 ----------
 
-  public createChatSession(id: string, title: string) {
+  public createChatSession(id: string, title: string, botId: string | null = null) {
     const now = Date.now();
-    this.db.prepare("INSERT INTO chat_sessions (id, title, created_at, updated_at) VALUES (?, ?, ?, ?)").run(id, title, now, now);
+    this.db.prepare("INSERT INTO chat_sessions (id, title, bot_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?)")
+      .run(id, title, botId, now, now);
   }
 
-  public getChatSession(id: string): { id: string; title: string; createdAt: number; updatedAt: number } | undefined {
+  public getChatSession(id: string): ChatSessionRow | undefined {
     return this.db
-      .prepare("SELECT id, title, created_at as createdAt, updated_at as updatedAt FROM chat_sessions WHERE id = ?")
-      .get(id) as { id: string; title: string; createdAt: number; updatedAt: number } | undefined;
+      .prepare("SELECT id, title, bot_id as botId, archived_at as archivedAt, created_at as createdAt, updated_at as updatedAt FROM chat_sessions WHERE id = ?")
+      .get(id) as ChatSessionRow | undefined;
   }
 
-  public touchChatSession(id: string) {
-    this.db.prepare("UPDATE chat_sessions SET updated_at = ? WHERE id = ?").run(Date.now(), id);
+  public appendChatTurn(input: {
+    sessionId: string;
+    botId?: string;
+    newTitle?: string;
+    messages: NewChatMessage[];
+  }) {
+    this.db.transaction(() => {
+      if (input.newTitle !== undefined) this.createChatSession(input.sessionId, input.newTitle, input.botId);
+      for (const message of input.messages) this.appendChatMessage({ sessionId: input.sessionId, ...message });
+    })();
   }
 
   public renameChatSession(id: string, title: string): boolean {
@@ -1453,29 +1495,32 @@ class DaemonDatabase {
   }
 
   public deleteChatSession(id: string): boolean {
-    this.db.prepare("DELETE FROM chat_messages WHERE session_id = ?").run(id);
-    return this.db.prepare("DELETE FROM chat_sessions WHERE id = ?").run(id).changes > 0;
+    return this.db.transaction(() => {
+      this.db.prepare("DELETE FROM chat_messages WHERE session_id = ?").run(id);
+      return this.db.prepare("DELETE FROM chat_sessions WHERE id = ?").run(id).changes > 0;
+    })();
   }
 
-  public listChatSessions(limit = 100): { id: string; title: string; createdAt: number; updatedAt: number; messageCount: number }[] {
+  public listChatSessions(limit = 100, botId: string | null = null): ChatSessionInfo[] {
     return this.db
       .prepare(
-        `SELECT s.id, s.title, s.created_at as createdAt, s.updated_at as updatedAt,
+        `SELECT s.id, s.title, s.bot_id as botId, s.created_at as createdAt, s.updated_at as updatedAt,
                 (SELECT COUNT(*) FROM chat_messages m WHERE m.session_id = s.id) as messageCount
-         FROM chat_sessions s WHERE s.archived_at IS NULL ORDER BY s.updated_at DESC LIMIT ?`
+         FROM chat_sessions s WHERE s.archived_at IS NULL AND s.bot_id IS ? ORDER BY s.updated_at DESC, s.rowid DESC LIMIT ?`
       )
-      .all(limit) as { id: string; title: string; createdAt: number; updatedAt: number; messageCount: number }[];
+      .all(botId, limit) as ChatSessionInfo[];
   }
 
   /** 已归档会话（设置页「已归档会话」）；按归档时间倒序 */
-  public listArchivedChatSessions(limit = 100): { id: string; title: string; createdAt: number; updatedAt: number; messageCount: number }[] {
+  public listArchivedChatSessions(limit = 100, botId: string | null = null): ChatSessionInfo[] {
     return this.db
       .prepare(
-        `SELECT s.id, s.title, s.created_at as createdAt, s.updated_at as updatedAt,
+        `SELECT s.id, s.title, s.bot_id as botId, s.created_at as createdAt, s.updated_at as updatedAt,
                 (SELECT COUNT(*) FROM chat_messages m WHERE m.session_id = s.id) as messageCount
-         FROM chat_sessions s WHERE s.archived_at IS NOT NULL ORDER BY s.archived_at DESC LIMIT ?`
+         FROM chat_sessions s WHERE s.archived_at IS NOT NULL AND (? IS NULL OR s.bot_id = ?)
+         ORDER BY s.archived_at DESC LIMIT ?`
       )
-      .all(limit) as { id: string; title: string; createdAt: number; updatedAt: number; messageCount: number }[];
+      .all(botId, botId, limit) as ChatSessionInfo[];
   }
 
   public setChatSessionArchived(id: string, archived: boolean): boolean {
@@ -1486,17 +1531,18 @@ class DaemonDatabase {
     );
   }
 
-  public appendChatMessage(row: { sessionId: string; role: "user" | "assistant"; content: string; images?: string[] }) {
+  public appendChatMessage(row: NewChatMessage & { sessionId: string }) {
+    const now = Date.now();
     this.db
-      .prepare("INSERT INTO chat_messages (session_id, role, content, images, created_at) VALUES (?, ?, ?, ?, ?)")
-      .run(row.sessionId, row.role, row.content, row.images && row.images.length > 0 ? JSON.stringify(row.images) : null, Date.now());
-    this.touchChatSession(row.sessionId);
+      .prepare("INSERT INTO chat_messages (session_id, role, content, images, task_id, created_at) VALUES (?, ?, ?, ?, ?, ?)")
+      .run(row.sessionId, row.role, row.content, row.images?.length ? JSON.stringify(row.images) : null, row.taskId ?? null, now);
+    this.db.prepare("UPDATE chat_sessions SET updated_at = ? WHERE id = ?").run(now, row.sessionId);
   }
 
-  public getChatMessages(sessionId: string, limit = 200): { id: number; sessionId: string; role: "user" | "assistant"; content: string; images: string[] | null; createdAt: number }[] {
+  public getChatMessages(sessionId: string, limit = 200) {
     const rows = this.db
-      .prepare("SELECT id, session_id as sessionId, role, content, images, created_at as createdAt FROM chat_messages WHERE session_id = ? ORDER BY id DESC LIMIT ?")
-      .all(sessionId, limit) as { id: number; sessionId: string; role: "user" | "assistant"; content: string; images: string | null; createdAt: number }[];
+      .prepare("SELECT id, session_id as sessionId, role, content, images, task_id as taskId, created_at as createdAt FROM chat_messages WHERE session_id = ? ORDER BY id DESC LIMIT ?")
+      .all(sessionId, limit) as ChatMessageRow[];
     return rows.reverse().map((r) => ({ ...r, images: r.images ? (JSON.parse(r.images) as string[]) : null }));
   }
 
@@ -1598,11 +1644,15 @@ class DaemonDatabase {
   }
 
   public deleteBot(id: string): boolean {
-    this.db.prepare("DELETE FROM group_members WHERE bot_id = ?").run(id);
-    this.db.prepare("DELETE FROM bot_automations WHERE bot_id = ?").run(id);
-    this.deleteMemoriesByBot(id);
-    // bot_runs 是审计记录：不随 Bot 删除，task_id / prompt / result 仍可追溯。
-    return this.db.prepare("DELETE FROM bots WHERE id = ?").run(id).changes > 0;
+    return this.db.transaction(() => {
+      this.db.prepare("DELETE FROM group_members WHERE bot_id = ?").run(id);
+      this.db.prepare("DELETE FROM bot_automations WHERE bot_id = ?").run(id);
+      this.db.prepare("DELETE FROM chat_messages WHERE session_id IN (SELECT id FROM chat_sessions WHERE bot_id = ?)").run(id);
+      this.db.prepare("DELETE FROM chat_sessions WHERE bot_id = ?").run(id);
+      this.deleteMemoriesByBot(id);
+      // bot_runs 是审计记录：删除 Bot 后仍可追溯。
+      return this.db.prepare("DELETE FROM bots WHERE id = ?").run(id).changes > 0;
+    })();
   }
 
   // ---------- Bot 自动化与运行 ----------
@@ -1615,6 +1665,7 @@ class DaemonDatabase {
     enabled: boolean;
     triggerType: BotTriggerType;
     projectPath: string | null;
+    groupId?: string | null;
     isolation: "worktree" | "local";
     schedule: string | null;
     timezone: string;
@@ -1626,12 +1677,12 @@ class DaemonDatabase {
   }): BotAutomationRow {
     const now = Date.now();
     this.db.prepare(`INSERT INTO bot_automations
-      (id, bot_id, name, prompt, enabled, trigger_type, project_path, isolation, schedule, timezone,
+      (id, bot_id, name, prompt, enabled, trigger_type, project_path, group_id, isolation, schedule, timezone,
        next_run_at, webhook_token, webhook_signing_key, webhook_filter, require_signature, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
       .run(
         row.id, row.botId, row.name, row.prompt, row.enabled ? 1 : 0, row.triggerType,
-        row.projectPath, row.isolation, row.schedule, row.timezone, row.nextRunAt,
+        row.projectPath, row.groupId ?? null, row.isolation, row.schedule, row.timezone, row.nextRunAt,
         row.webhookToken, row.webhookSigningKey, JSON.stringify(row.webhookFilter),
         row.requireSignature ? 1 : 0, now, now
       );
@@ -1663,6 +1714,7 @@ class DaemonDatabase {
     prompt?: string;
     enabled?: boolean;
     projectPath?: string | null;
+    groupId?: string | null;
     isolation?: "worktree" | "local";
     schedule?: string | null;
     timezone?: string;
@@ -1677,7 +1729,7 @@ class DaemonDatabase {
     const cur = this.getBotAutomation(id);
     if (!cur) return false;
     this.db.prepare(`UPDATE bot_automations SET
-      name = ?, prompt = ?, enabled = ?, project_path = ?, isolation = ?, schedule = ?, timezone = ?,
+      name = ?, prompt = ?, enabled = ?, project_path = ?, group_id = ?, isolation = ?, schedule = ?, timezone = ?,
       next_run_at = ?, webhook_token = ?, webhook_signing_key = ?, webhook_filter = ?, require_signature = ?,
       last_run_at = ?, last_run_status = ?, updated_at = ? WHERE id = ?`)
       .run(
@@ -1685,6 +1737,7 @@ class DaemonDatabase {
         patch.prompt ?? cur.prompt,
         patch.enabled === undefined ? cur.enabled : patch.enabled ? 1 : 0,
         patch.projectPath === undefined ? cur.project_path : patch.projectPath,
+        patch.groupId === undefined ? cur.group_id : patch.groupId,
         patch.isolation ?? cur.isolation,
         patch.schedule === undefined ? cur.schedule : patch.schedule,
         patch.timezone ?? cur.timezone,
@@ -2519,6 +2572,7 @@ export interface BotAutomationRow {
   enabled: number;
   trigger_type: BotTriggerType;
   project_path: string | null;
+  group_id: string | null;
   isolation: "worktree" | "local";
   schedule: string | null;
   timezone: string;

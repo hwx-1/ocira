@@ -10,9 +10,8 @@ import type {
   BotWebhookStatus
 } from "@myagent/protocol-sdk";
 import { daemonDb, type BotAutomationRow, type BotRow, type BotRunRow, type TaskRow } from "../db/sqlite.js";
-import { buildMemoryContext } from "./memory-context.js";
 import { buildDirectives } from "./directives.js";
-import { composeBotPrompt, readBotFile } from "./bot-store.js";
+import { buildBotGroupContext, loadBotPrompt } from "./bot-store.js";
 import { nextRunAt, parseSchedule, scheduleKey } from "./bot-schedule.js";
 
 export interface BotDispatchRequest {
@@ -73,6 +72,7 @@ export function automationView(row: BotAutomationRow): BotAutomation {
     enabled: row.enabled !== 0,
     triggerType: row.trigger_type,
     projectPath: row.project_path,
+    groupId: row.group_id,
     isolation: row.isolation,
     schedule: row.schedule,
     timezone: row.timezone,
@@ -99,6 +99,13 @@ export function inheritedTaskSecurity(parent: Pick<TaskRow, "botId" | "requirePl
 /** 只有显式要求人工审批的 Bot 任务覆盖全局策略；approvalMode=policy 时沿用全局。 */
 export function botRequiresManualApproval(task: Pick<TaskRow, "botId" | "requirePlanApproval"> | undefined): boolean {
   return Boolean(task?.botId) && task?.requirePlanApproval === 1;
+}
+
+export function requireBotAutomationGroup(groupId: string, botId: string) {
+  const group = daemonDb.getGroup(groupId);
+  if (!group) throw new Error("自动化的目标群聊已删除，请更新运行位置");
+  if (!daemonDb.listGroupMembers(groupId).includes(botId)) throw new Error("Bot 已不在目标群聊中");
+  return group;
 }
 
 export function runView(row: BotRunRow): BotRun {
@@ -259,7 +266,8 @@ export class BotRuntime {
   }
 
   public resolveProject(bot: BotRow, automation: BotAutomationRow): string {
-    const candidate = automation.project_path || bot.project_path || daemonDb.listProjects()[0]?.path;
+    const group = automation.group_id ? requireBotAutomationGroup(automation.group_id, bot.id) : undefined;
+    const candidate = group?.project_path || automation.project_path || bot.project_path || daemonDb.listProjects()[0]?.path;
     if (!candidate) throw new Error("请为 Bot 或自动化选择项目");
     const resolved = path.resolve(candidate);
     if (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) throw new Error(`项目目录不存在: ${resolved}`);
@@ -307,14 +315,11 @@ export class BotRuntime {
 
     try {
       const projectPath = this.resolveProject(bot, automation);
-      const soul = readBotFile(bot, "SOUL.md").content;
-      const memory = readBotFile(bot, "MEMORY.md").content;
-      const memoryContext = buildMemoryContext(projectPath, bot.id);
-      const effectivePrompt = `${composeBotPrompt({
-        bot, soul, memory, memoryContext,
-        instruction: input.prompt || automation.prompt,
-        externalEvent: input.externalEvent ?? null
-      })}${buildDirectives() ? `\n\n${buildDirectives()}` : ""}`;
+      const groupContext = automation.group_id ? buildBotGroupContext(automation.group_id) : undefined;
+      const effectivePrompt = [
+        loadBotPrompt(bot, { projectPath, groupContext, instruction: input.prompt || automation.prompt, externalEvent: input.externalEvent }),
+        buildDirectives()
+      ].filter(Boolean).join("\n\n");
       const dispatched = this.hooks.dispatch({
         runId: run.id,
         bot,

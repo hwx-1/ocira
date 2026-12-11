@@ -9,7 +9,7 @@ import { RightDock } from "./RightDock";
 import { RightRail } from "./RightRail";
 import { TaskThread } from "./TaskThread";
 import { NewThread } from "./NewThread";
-import { ChatView } from "./ChatView";
+import { BotChatView, ChatView } from "./ChatView";
 import { GroupChatView } from "./GroupChatView";
 // 编辑器（Monaco ~3MB）按需加载：只有第一次进「编辑器」才拉产物，不拖慢启动
 const FilesView = lazy(() => import("./FilesView").then((m) => ({ default: m.FilesView })));
@@ -85,7 +85,9 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [panel, setPanel] = useState<"experts" | "models" | "plugins" | "memory" | "bots" | null>(null);
-  const [view, setView] = useState<"tasks" | "chat" | "groups" | "workspace" | "worktrees" | "git" | "changes" | "settings">("tasks");
+  const [view, setView] = useState<"tasks" | "chat" | "bot" | "groups" | "workspace" | "worktrees" | "git" | "changes" | "settings">("tasks");
+  const [botChatId, setBotChatId] = useState<string | null>(null);
+  const [manageBotId, setManageBotId] = useState<string | undefined>(undefined);
   const dockOpen = useShell((state) => state.dockOpen);
   const dockTab = useShell((state) => state.dockTab);
   const dockMaximized = useShell((state) => state.dockMaximized);
@@ -106,6 +108,8 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
   const [attaching, setAttaching] = useState(false);
   const chat = useChat(ws.connState === "open");
   const collab = useCollab(ws.connState === "open");
+  const chatBot = collab.bots.find((bot) => bot.id === botChatId);
+  const botChatVisible = view === "bot" && Boolean(chatBot);
   // 语音输入热键（全局）：识别结果通过事件注入当前输入框
   useVoiceInput(true);
   const [voiceError, setVoiceError] = useState<string | null>(null);
@@ -254,6 +258,24 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
     setPrompt("");
     const task = ws.tasks.find((t) => t.id === taskId);
     if (task) setWorkspace(task.workspacePath);
+  };
+
+  const openBotChat = (botId: string) => {
+    setPanel(null);
+    setBotChatId(botId);
+    setView("bot");
+    if (useShell.getState().dockMaximized) setDockMaximized(false);
+  };
+
+  const openBotSettings = (botId?: string) => {
+    setManageBotId(botId);
+    setPanel("bots");
+  };
+
+  const openBotTask = (taskId: string) => {
+    setPanel(null);
+    handleSelect(taskId);
+    void ws.refreshTasks().catch(() => undefined);
   };
 
   /** 新建任务：回到空状态并清空草稿（侧栏入口与 ⌘N 共用） */
@@ -600,7 +622,10 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
         onOpenModels={() => setPanel("models")}
         onOpenChat={() => setView("chat")}
         onOpenGroups={() => setView("groups")}
-        onOpenBots={() => setPanel("bots")}
+        onOpenBots={() => openBotSettings()}
+        bots={collab.bots}
+        activeBotId={botChatVisible ? botChatId : null}
+        onOpenBot={openBotChat}
         onOpenPlugins={() => setPanel("plugins")}
         onOpenMemory={() => setPanel("memory")}
         onOpenSettings={showSettings}
@@ -618,8 +643,8 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
       />
 
       <div
-        className={`${primaryHidden ? "hidden" : "flex"} min-h-0 min-w-0 flex-1 flex-col`}
-        aria-hidden={primaryHidden ? true : undefined}
+        className={`${primaryHidden || botChatVisible ? "hidden" : "flex"} min-h-0 min-w-0 flex-1 flex-col`}
+        aria-hidden={primaryHidden || botChatVisible ? true : undefined}
       >
       {view === "settings" ? (
         <SettingsShell
@@ -676,6 +701,21 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
         <NewThread composer={composerBlock} onSuggestion={setPrompt} />
       )}
       </div>
+
+      {chatBot && (
+        <div className={botChatVisible && !primaryHidden ? "flex min-h-0 min-w-0 flex-1" : "hidden"}>
+          <BotChatView
+            key={chatBot.id}
+            bot={chatBot}
+            visible={botChatVisible && !primaryHidden && !panel}
+            projects={ws.projects}
+            models={ws.models}
+            disabled={ws.connState !== "open"}
+            onManage={() => openBotSettings(chatBot.id)}
+            onOpenTask={openBotTask}
+          />
+        </div>
+      )}
 
       {/* 工作区常驻挂载：切走再切回不重启 PTY 会话 */}
       {shellMounted && (
@@ -798,17 +838,13 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
           experts={ws.experts.filter((expert) => expert.enabled)}
           models={ws.models}
           collab={collab}
+          initialBotId={manageBotId}
           onClose={() => setPanel(null)}
           onRefresh={async () => {
             await Promise.all([collab.refreshBots(), collab.refreshAutomations(), collab.refreshBotRuns()]);
           }}
-          onOpenTask={(taskId) => {
-            setPanel(null);
-            setView("tasks");
-            handleSelect(taskId);
-            // 运行事件可能先于任务列表增量到达：主动刷新，确保能打开历史/刚创建的任务。
-            void ws.refreshTasks().catch(() => undefined);
-          }}
+          onOpenChat={openBotChat}
+          onOpenTask={openBotTask}
         />
       )}
 

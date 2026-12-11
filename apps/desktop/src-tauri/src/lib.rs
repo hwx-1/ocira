@@ -1,5 +1,5 @@
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -16,6 +16,11 @@ use tauri_plugin_shell::{
 };
 use tokio::sync::oneshot;
 
+const MAX_AUTO_RESTARTS: u32 = 5;
+const MAX_LOG_LINES: usize = 120;
+const READY_PROBE_TIMEOUT_SECS: u64 = 25;
+const HEALTHY_RESET_SECS: u64 = 15;
+
 /// 本机引擎（Agent Daemon）状态。
 /// 引擎由桌面端自己拉起，走 stdio 传输：请求写 stdin、响应与事件读 stdout，
 /// 全程不监听端口，也不需要单实例端口守卫（引擎侧用 engine.lock 兜底）。
@@ -24,6 +29,18 @@ struct EngineState {
     pending: Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>,
     next_id: AtomicU64,
     alive: Mutex<bool>,
+    /// 引擎生命周期代次：每次拉起或停止递增，防止旧子进程的 Terminated 误伤新实例
+    generation: AtomicU64,
+    /// 应用退出中：置 true 后不再自动重启
+    shutting_down: AtomicBool,
+    /// 连续异常退出次数（达到 MAX_AUTO_RESTARTS 触发熔断，进入 failed）
+    restart_attempts: AtomicU32,
+    /// 当前阶段：starting | restarting | open | failed | closed
+    phase: Mutex<String>,
+    /// 最近一次错误（spawn 失败或退出前最后一条 stderr）
+    last_error: Mutex<Option<String>>,
+    /// 引擎 stderr 与宿主生命周期日志环形缓冲（供离线页「查看引擎日志」展示）
+    logs: Mutex<VecDeque<String>>,
 }
 
 impl Default for EngineState {
@@ -33,8 +50,52 @@ impl Default for EngineState {
             pending: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(0),
             alive: Mutex::new(false),
+            generation: AtomicU64::new(0),
+            shutting_down: AtomicBool::new(false),
+            restart_attempts: AtomicU32::new(0),
+            phase: Mutex::new("starting".to_string()),
+            last_error: Mutex::new(None),
+            logs: Mutex::new(VecDeque::with_capacity(MAX_LOG_LINES)),
         }
     }
+}
+
+fn push_engine_log(app: &AppHandle, line: impl Into<String>) {
+    let text = line.into();
+    let trimmed = text.trim_end();
+    if trimmed.is_empty() {
+        return;
+    }
+    let state = app.state::<EngineState>();
+    let mut logs = state.logs.lock().unwrap();
+    if logs.len() >= MAX_LOG_LINES {
+        logs.pop_front();
+    }
+    logs.push_back(trimmed.to_string());
+}
+
+fn set_engine_phase(
+    app: &AppHandle,
+    phase: &str,
+    reason: Option<String>,
+    attempt: Option<u32>,
+    code: Option<i32>,
+) {
+    let state = app.state::<EngineState>();
+    *state.phase.lock().unwrap() = phase.to_string();
+    if let Some(ref msg) = reason {
+        *state.last_error.lock().unwrap() = Some(msg.clone());
+    } else if phase == "open" {
+        *state.last_error.lock().unwrap() = None;
+    }
+    let payload = json!({
+        "state": phase,
+        "attempt": attempt.unwrap_or_else(|| state.restart_attempts.load(Ordering::SeqCst)),
+        "maxAttempts": MAX_AUTO_RESTARTS,
+        "code": code,
+        "reason": state.last_error.lock().unwrap().clone(),
+    });
+    let _ = app.emit("daemon-state", payload);
 }
 
 fn set_alive(app: &AppHandle, alive: bool) {
@@ -48,6 +109,92 @@ fn reject_all_pending(app: &AppHandle, reason: &str) {
     for (_, sender) in pending.drain() {
         let _ = sender.send(Err(reason.to_string()));
     }
+}
+
+/// 内部 JSON-RPC 调用（供宿主就绪探测使用）
+async fn call_engine_rpc(
+    app: &AppHandle,
+    method: &str,
+    params: Value,
+    timeout: Duration,
+) -> Result<Value, String> {
+    let state = app.state::<EngineState>();
+    let id = state.next_id.fetch_add(1, Ordering::SeqCst) + 1;
+    let payload = json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": method,
+        "params": params
+    });
+
+    let (tx, rx) = oneshot::channel();
+    state.pending.lock().unwrap().insert(id, tx);
+    {
+        let mut guard = state.child.lock().unwrap();
+        let Some(child) = guard.as_mut() else {
+            state.pending.lock().unwrap().remove(&id);
+            return Err("本机引擎未运行".to_string());
+        };
+        if let Err(e) = child.write(format!("{payload}\n").as_bytes()) {
+            state.pending.lock().unwrap().remove(&id);
+            return Err(format!("写入引擎失败: {e}"));
+        }
+    }
+
+    match tokio::time::timeout(timeout, rx).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(_)) => Err("本机引擎连接已断开".to_string()),
+        Err(_) => {
+            state.pending.lock().unwrap().remove(&id);
+            Err("引擎响应超时".to_string())
+        }
+    }
+}
+
+/// 启动后做一次 system.ping 握手作为真实就绪信号，替代前端盲等定时器。
+fn spawn_ready_probe(app: AppHandle, gen: u64) {
+    tauri::async_runtime::spawn(async move {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(READY_PROBE_TIMEOUT_SECS);
+        while tokio::time::Instant::now() < deadline {
+            let state = app.state::<EngineState>();
+            if state.generation.load(Ordering::SeqCst) != gen
+                || state.shutting_down.load(Ordering::SeqCst)
+            {
+                return;
+            }
+            match call_engine_rpc(&app, "system.ping", json!({}), Duration::from_secs(2)).await {
+                Ok(_) => {
+                    if state.generation.load(Ordering::SeqCst) != gen {
+                        return;
+                    }
+                    set_alive(&app, true);
+                    push_engine_log(&app, "[host] 引擎就绪握手通过 (system.ping)");
+                    set_engine_phase(&app, "open", None, None, None);
+
+                    // 稳定运行 15 秒后重置连续重启计数，避免数小时后偶发崩溃直接熔断
+                    let stable_app = app.clone();
+                    tauri::async_runtime::spawn(async move {
+                        tokio::time::sleep(Duration::from_secs(HEALTHY_RESET_SECS)).await;
+                        let s = stable_app.state::<EngineState>();
+                        if s.generation.load(Ordering::SeqCst) == gen && *s.alive.lock().unwrap() {
+                            s.restart_attempts.store(0, Ordering::SeqCst);
+                        }
+                    });
+                    return;
+                }
+                Err(_) => {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+            }
+        }
+
+        let state = app.state::<EngineState>();
+        if state.generation.load(Ordering::SeqCst) == gen && !*state.alive.lock().unwrap() {
+            let msg = "引擎启动超过 25 秒仍未响应就绪握手".to_string();
+            push_engine_log(&app, format!("[host] {msg}"));
+            set_engine_phase(&app, "failed", Some(msg), None, None);
+        }
+    });
 }
 
 /// 处理引擎 stdout 的一行：JSON-RPC 响应按 id 回填，daemon.event 转发给前端。
@@ -90,56 +237,152 @@ fn handle_engine_line(app: &AppHandle, line: &str) {
     }
 }
 
-/// 拉起引擎子进程（stdio 传输），并把 stdout 流接到事件循环。
+/// 拉起引擎子进程（stdio 传输），接通事件循环、就绪握手与崩溃自动重启。
 fn spawn_engine(app: &AppHandle) -> Result<(), String> {
+    let gen = {
+        let state = app.state::<EngineState>();
+        state.generation.fetch_add(1, Ordering::SeqCst) + 1
+    };
+    let attempt = app.state::<EngineState>().restart_attempts.load(Ordering::SeqCst);
+    let starting_phase = if attempt > 0 { "restarting" } else { "starting" };
+    set_alive(app, false);
+    set_engine_phase(app, starting_phase, None, Some(attempt), None);
+
     let app_version = app.package_info().version.to_string();
-    let command = app
-        .shell()
-        .sidecar("agent-daemon")
-        .map_err(|e| format!("未找到内置引擎: {e}"))?;
+    let command = match app.shell().sidecar("agent-daemon") {
+        Ok(cmd) => cmd,
+        Err(e) => {
+            let msg = format!("未找到内置引擎: {e}");
+            push_engine_log(app, format!("[host] {msg}"));
+            set_engine_phase(app, "failed", Some(msg.clone()), Some(attempt), None);
+            return Err(msg);
+        }
+    };
     let command = command
         .env("MYAGENT_TRANSPORT", "stdio")
         .env("MYAGENT_APP_VERSION", app_version);
 
-    let (mut rx, child) = command.spawn().map_err(|e| format!("引擎拉起失败: {e}"))?;
+    let (mut rx, child) = match command.spawn() {
+        Ok(pair) => pair,
+        Err(e) => {
+            let msg = format!("引擎拉起失败: {e}");
+            push_engine_log(app, format!("[host] {msg}"));
+            set_engine_phase(app, "failed", Some(msg.clone()), Some(attempt), None);
+            return Err(msg);
+        }
+    };
+
+    push_engine_log(app, format!("[host] 已拉起引擎子进程 (gen={gen}, attempt={attempt})"));
     {
         let state = app.state::<EngineState>();
         *state.child.lock().unwrap() = Some(child);
-        *state.alive.lock().unwrap() = true;
     }
 
     let handle = app.clone();
     tauri::async_runtime::spawn(async move {
+        let mut last_stderr: Option<String> = None;
         while let Some(event) = rx.recv().await {
             match event {
                 CommandEvent::Stdout(bytes) => {
                     handle_engine_line(&handle, &String::from_utf8_lossy(&bytes));
                 }
                 CommandEvent::Stderr(bytes) => {
-                    eprintln!("[engine] {}", String::from_utf8_lossy(&bytes).trim_end());
+                    let line = String::from_utf8_lossy(&bytes).trim_end().to_string();
+                    if !line.is_empty() {
+                        eprintln!("[engine] {line}");
+                        push_engine_log(&handle, format!("[stderr] {line}"));
+                        last_stderr = Some(line);
+                    }
                 }
                 CommandEvent::Error(err) => {
-                    eprintln!("[engine] 进程错误: {err}");
+                    let msg = format!("进程错误: {err}");
+                    eprintln!("[engine] {msg}");
+                    push_engine_log(&handle, format!("[host] {msg}"));
+                    last_stderr = Some(msg);
                 }
                 CommandEvent::Terminated(payload) => {
+                    let state = handle.state::<EngineState>();
+                    // 旧实例退出不再干扰已经重新拉起的新实例
+                    if state.generation.load(Ordering::SeqCst) != gen {
+                        return;
+                    }
                     set_alive(&handle, false);
+                    *state.child.lock().unwrap() = None;
                     reject_all_pending(&handle, "本机引擎已退出");
-                    let _ = handle.emit(
-                        "daemon-state",
-                        json!({ "state": "closed", "code": payload.code }),
-                    );
+                    let exit_msg = last_stderr.clone().unwrap_or_else(|| {
+                        format!("引擎进程意外退出（exit code={:?}）", payload.code)
+                    });
+                    push_engine_log(&handle, format!("[host] 进程退出: code={:?}", payload.code));
                     eprintln!("[engine] 进程退出: code={:?}", payload.code);
+
+                    if state.shutting_down.load(Ordering::SeqCst) {
+                        set_engine_phase(&handle, "closed", None, None, payload.code);
+                        return;
+                    }
+
+                    let next_attempt = state.restart_attempts.fetch_add(1, Ordering::SeqCst) + 1;
+                    if next_attempt <= MAX_AUTO_RESTARTS {
+                        let backoff_ms = (500u64.saturating_mul(1u64 << (next_attempt - 1))).min(8_000);
+                        push_engine_log(
+                            &handle,
+                            format!(
+                                "[host] 将在 {backoff_ms}ms 后自动重启引擎（第 {next_attempt}/{MAX_AUTO_RESTARTS} 次）"
+                            ),
+                        );
+                        let locked = exit_msg.contains("ENGINE_LOCKED");
+                        set_engine_phase(
+                            &handle,
+                            "restarting",
+                            Some(exit_msg),
+                            Some(next_attempt),
+                            payload.code,
+                        );
+                        let retry_handle = handle.clone();
+                        tauri::async_runtime::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                            let s = retry_handle.state::<EngineState>();
+                            if s.generation.load(Ordering::SeqCst) != gen
+                                || s.shutting_down.load(Ordering::SeqCst)
+                            {
+                                return;
+                            }
+                            if locked {
+                                reclaim_stale_engine_lock(&retry_handle);
+                            }
+                            if let Err(err) = spawn_engine(&retry_handle) {
+                                eprintln!("[engine] 自动重启失败: {err}");
+                            }
+                        });
+                    } else {
+                        push_engine_log(
+                            &handle,
+                            format!("[host] 连续失败超过 {MAX_AUTO_RESTARTS} 次，已停止自动重启"),
+                        );
+                        set_engine_phase(
+                            &handle,
+                            "failed",
+                            Some(exit_msg),
+                            Some(next_attempt),
+                            payload.code,
+                        );
+                    }
+                    return;
                 }
                 _ => {}
             }
         }
     });
 
+    spawn_ready_probe(app.clone(), gen);
     Ok(())
 }
 
-fn stop_engine(app: &AppHandle) {
+fn stop_engine(app: &AppHandle, shutting_down: bool) {
     let state = app.state::<EngineState>();
+    if shutting_down {
+        state.shutting_down.store(true, Ordering::SeqCst);
+    }
+    state.generation.fetch_add(1, Ordering::SeqCst);
     if let Some(child) = state.child.lock().unwrap().take() {
         let _ = child.kill();
     }
@@ -187,7 +430,7 @@ async fn daemon_rpc(
     }
 }
 
-/// 引擎是否在运行（前端建立连接态时查询）
+/// 引擎是否在运行（保留向后兼容）
 #[tauri::command]
 fn daemon_state(state: tauri::State<'_, EngineState>) -> String {
     let alive = *state.alive.lock().unwrap();
@@ -197,14 +440,88 @@ fn daemon_state(state: tauri::State<'_, EngineState>) -> String {
     if alive {
         "open".to_string()
     } else {
-        "closed".to_string()
+        state.phase.lock().unwrap().clone()
     }
 }
 
-/// 前端「重试连接」：重启引擎子进程
+/// 引擎详细状态（阶段、自动重启次数、最近一次错误原因）
+#[tauri::command]
+fn daemon_status(state: tauri::State<'_, EngineState>) -> Value {
+    json!({
+        "state": state.phase.lock().unwrap().clone(),
+        "alive": *state.alive.lock().unwrap(),
+        "attempt": state.restart_attempts.load(Ordering::SeqCst),
+        "maxAttempts": MAX_AUTO_RESTARTS,
+        "reason": state.last_error.lock().unwrap().clone(),
+    })
+}
+
+/// 返回最近采集的引擎 stderr 与宿主生命周期日志
+#[tauri::command]
+fn daemon_logs(state: tauri::State<'_, EngineState>) -> Vec<String> {
+    state.logs.lock().unwrap().iter().cloned().collect()
+}
+
+/// 前端「重试连接」：重置熔断计数并重启引擎子进程
 #[tauri::command]
 fn daemon_restart(app: AppHandle) -> Result<(), String> {
-    stop_engine(&app);
+    let state = app.state::<EngineState>();
+    state.shutting_down.store(false, Ordering::SeqCst);
+    state.restart_attempts.store(0, Ordering::SeqCst);
+    stop_engine(&app, false);
+    spawn_engine(&app)
+}
+
+/// 清理残留的 engine.lock 与孤儿引擎进程（兼容纯 PID 文本与 JSON 格式）
+fn reclaim_stale_engine_lock(app: &AppHandle) {
+    let Some(home) = dirs::home_dir() else {
+        return;
+    };
+    let lock_file = home.join(".myagent").join("engine.lock");
+    if !lock_file.exists() {
+        return;
+    }
+    if let Ok(raw) = std::fs::read_to_string(&lock_file) {
+        let trimmed = raw.trim();
+        let pid = trimmed
+            .parse::<u64>()
+            .ok()
+            .or_else(|| {
+                serde_json::from_str::<Value>(trimmed)
+                    .ok()
+                    .and_then(|v| v.get("pid").and_then(Value::as_u64))
+            });
+        if let Some(pid) = pid {
+            if pid > 0 && pid != u64::from(std::process::id()) {
+                #[cfg(unix)]
+                {
+                    let _ = std::process::Command::new("kill")
+                        .args(["-TERM", &pid.to_string()])
+                        .status();
+                }
+                #[cfg(windows)]
+                {
+                    let _ = std::process::Command::new("taskkill")
+                        .args(["/PID", &pid.to_string(), "/F"])
+                        .status();
+                }
+                push_engine_log(app, format!("[host] 已清理残留引擎进程 pid={pid}"));
+                std::thread::sleep(Duration::from_millis(120));
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&lock_file);
+    push_engine_log(app, "[host] 已清理残留 engine.lock");
+}
+
+/// 清理残留 lock 文件与旧进程后重新拉起引擎
+#[tauri::command]
+fn daemon_cleanup(app: AppHandle) -> Result<(), String> {
+    let state = app.state::<EngineState>();
+    state.shutting_down.store(false, Ordering::SeqCst);
+    state.restart_attempts.store(0, Ordering::SeqCst);
+    stop_engine(&app, false);
+    reclaim_stale_engine_lock(&app);
     spawn_engine(&app)
 }
 
@@ -515,7 +832,10 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             daemon_rpc,
             daemon_state,
+            daemon_status,
+            daemon_logs,
             daemon_restart,
+            daemon_cleanup,
             daemon_log,
             browser_open,
             browser_set_bounds,
@@ -527,8 +847,10 @@ pub fn run() {
             browser_close
         ])
         .setup(|app| {
-            // 1. 拉起本机引擎（stdio，零端口）；失败不阻塞界面，前端会显示离线态并可重试
-            if let Err(err) = spawn_engine(&app.handle().clone()) {
+            // 1. 启动前自动接管/清理上次异常退出遗留的 engine.lock，再拉起本机引擎（stdio，零端口）
+            let app_handle = app.handle().clone();
+            reclaim_stale_engine_lock(&app_handle);
+            if let Err(err) = spawn_engine(&app_handle) {
                 println!("[Tauri] {err}");
             }
 
@@ -550,7 +872,7 @@ pub fn run() {
                     }
                     "quit" => {
                         // 彻底退出前优雅清理引擎子进程
-                        stop_engine(app);
+                        stop_engine(app, true);
                         app.exit(0);
                     }
                     _ => {}
@@ -583,10 +905,21 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building tauri application");
 
-    // 4. 应用真正退出时回收引擎，避免残留子进程
-    app.run(|app_handle, event| {
-        if let RunEvent::Exit = event {
-            stop_engine(app_handle);
+    // 4. 应用真正退出时回收引擎；macOS 点击 Dock 图标时立刻唤起主窗口
+    app.run(|app_handle, event| match event {
+        RunEvent::Exit => {
+            stop_engine(app_handle, true);
         }
+        #[cfg(target_os = "macos")]
+        RunEvent::Reopen {
+            has_visible_windows: false,
+            ..
+        } => {
+            if let Some(window) = app_handle.get_webview_window("main") {
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+        }
+        _ => {}
     });
 }

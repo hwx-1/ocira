@@ -4,7 +4,6 @@ import { useRouter } from "expo-router";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
-  Alert,
   FlatList,
   Image,
   KeyboardAvoidingView,
@@ -57,6 +56,7 @@ import { ensureUploadedImages, type PickedImage } from "@/lib/attachments";
 import { basename, formatRelativeTime, isTaskActive } from "@/lib/format";
 import { prefs } from "@/lib/storage";
 import type { ChatHistoryMessage } from "@/lib/types";
+import { useVoiceInput } from "@/lib/use-voice-input";
 import { captureImageFromCamera, pickImagesFromLibrary } from "@/lib/voice";
 import { useChat } from "@/state/chat";
 import { useDrawer } from "@/state/drawer";
@@ -481,15 +481,11 @@ export default function HomeChatScreen() {
     }
   };
 
-  const handleVoiceHint = () => {
-    const channelHint = peerOnline
-      ? "当前已连上桌面端，转写将优先走桌面离线 Whisper（回落云端 /v1/ai/audio/transcriptions）。"
-      : "当前将走云端转写接口（/v1/ai/audio/transcriptions）。";
-    Alert.alert(
-      "语音转文字",
-      `${channelHint}\n\n云端与桌面转写通道已就绪；如需应用内一键录音，请先在 apps/mobile 执行 npx expo install expo-audio 并重新构建，现在也可直接使用 iOS 键盘听写。`
-    );
-  };
+  const voice = useVoiceInput({
+    value: input,
+    onChangeText: setInput,
+    onError: setError
+  });
 
   const inConversation = messages.length > 0;
   const recentChats = useMemo(() => conversations.slice(0, 3), [conversations]);
@@ -786,7 +782,7 @@ export default function HomeChatScreen() {
           onChangeText={setInput}
           placeholder={
             target === "cloud"
-              ? "问点什么"
+              ? "给 ocira 发送消息"
               : !active
                 ? "请先配对桌面端"
                 : desktopMode === "task"
@@ -797,12 +793,21 @@ export default function HomeChatScreen() {
           canSend={
             (Boolean(input.trim()) || chatImages.length > 0) &&
             !streaming &&
+            !voice.listening &&
             (target === "cloud" ? Boolean(modelId) : Boolean(active && peerOnline))
           }
-          onSend={() => void sendText(input)}
+          onSend={() => {
+            if (voice.listening) voice.stop();
+            void sendText(input);
+          }}
           onStop={stop}
           onPressPlus={() => setToolsOpen(true)}
-          onPressVoice={handleVoiceHint}
+          onPressVoice={voice.toggle}
+          voiceListening={voice.listening}
+          voiceElapsedSec={voice.elapsedSec}
+          voiceLevel={voice.level}
+          onStopVoice={voice.stop}
+          onCancelVoice={voice.cancel}
           footnote={
             !inConversation
               ? target === "cloud"
@@ -815,25 +820,26 @@ export default function HomeChatScreen() {
               : undefined
           }
           topSlot={
-            <View style={styles.composerTopStack}>
-              {chatImages.length > 0 ? (
-                <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.thumbStrip}>
-                  {chatImages.map((img) => (
-                    <View key={img.localId} style={[styles.thumbWrap, { borderColor: theme.border }]}>
-                      <Image source={{ uri: img.uri }} style={styles.thumbImg} />
-                      <PressableScale
-                        accessibilityLabel="移除图片"
-                        onPress={() => setChatImages((prev) => prev.filter((item) => item.localId !== img.localId))}
-                        style={styles.thumbRemove}
-                      >
-                        <X size={11} color="#ffffff" strokeWidth={2.5} />
-                      </PressableScale>
-                    </View>
-                  ))}
-                </ScrollView>
-              ) : null}
-              <View style={styles.targetBar}>
-              <View style={[styles.targetSegment, { backgroundColor: theme.bgSubtle, borderColor: theme.border }]}>
+            chatImages.length > 0 ? (
+              <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.thumbStrip}>
+                {chatImages.map((img) => (
+                  <View key={img.localId} style={[styles.thumbWrap, { borderColor: theme.border }]}>
+                    <Image source={{ uri: img.uri }} style={styles.thumbImg} />
+                    <PressableScale
+                      accessibilityLabel="移除图片"
+                      onPress={() => setChatImages((prev) => prev.filter((item) => item.localId !== img.localId))}
+                      style={styles.thumbRemove}
+                    >
+                      <X size={11} color="#ffffff" strokeWidth={2.5} />
+                    </PressableScale>
+                  </View>
+                ))}
+              </ScrollView>
+            ) : undefined
+          }
+          leftSlot={
+            <>
+              <View style={[styles.targetSegment, { backgroundColor: theme.mode === "dark" ? theme.bgHover : theme.bgSubtle, borderColor: theme.border }]}>
                 <PressableScale
                   accessibilityLabel="切换到云端对话"
                   onPress={() => {
@@ -885,7 +891,7 @@ export default function HomeChatScreen() {
                     ]}
                     numberOfLines={1}
                   >
-                    {active ? "我的电脑" : "连接电脑"}
+                    {active ? "电脑" : "配对"}
                   </Text>
                   {active ? (
                     <StatusDot color={peerOnline ? theme.green : theme.textTertiary} size={6} />
@@ -893,21 +899,19 @@ export default function HomeChatScreen() {
                 </PressableScale>
               </View>
 
-              <View style={styles.flex} />
-
               {target === "cloud" ? null : active ? (
                 <PressableScale
                   accessibilityLabel="配置电脑执行模式与工作区"
                   onPress={() => setDesktopPickerOpen(true)}
                   scaleTo={pressScale.subtle}
-                  style={[styles.contextChip, { backgroundColor: theme.bgSubtle, borderColor: theme.border }]}
+                  style={[styles.contextChip, { backgroundColor: theme.mode === "dark" ? theme.bgHover : theme.bgSubtle, borderColor: theme.border }]}
                 >
                   <Text style={[styles.contextChipText, { color: theme.textSecondary }]} numberOfLines={1}>
                     {desktopMode === "task"
-                      ? `任务 · ${basename(desktopWorkspace || projects[0]?.path || "选择项目")}`
-                      : "桌面对话"}
+                      ? basename(desktopWorkspace || projects[0]?.path || "选择项目")
+                      : "对话"}
                   </Text>
-                  <ChevronDown size={13} color={theme.textTertiary} />
+                  <ChevronDown size={12} color={theme.textTertiary} />
                 </PressableScale>
               ) : (
                 <PressableScale
@@ -916,11 +920,10 @@ export default function HomeChatScreen() {
                   scaleTo={pressScale.subtle}
                   style={[styles.contextChip, { backgroundColor: theme.blueBg, borderColor: theme.blueBg }]}
                 >
-                  <Text style={[styles.contextChipText, { color: theme.blue }]}>扫码配对</Text>
+                  <Text style={[styles.contextChipText, { color: theme.blue }]}>扫码</Text>
                 </PressableScale>
               )}
-              </View>
-            </View>
+            </>
           }
         />
       </KeyboardAvoidingView>
@@ -948,7 +951,7 @@ export default function HomeChatScreen() {
                 label: "语音输入",
                 onPress: () => {
                   setToolsOpen(false);
-                  handleVoiceHint();
+                  void voice.start();
                 }
               },
               {
@@ -1197,16 +1200,10 @@ const styles = StyleSheet.create({
     ...typeScale.caption,
     fontWeight: "500"
   },
-  targetBar: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: spacing.s,
-    marginBottom: 2
-  },
   targetSegment: {
     flexDirection: "row",
     alignItems: "center",
-    padding: 3,
+    padding: 2,
     borderRadius: radius.pill,
     borderWidth: StyleSheet.hairlineWidth,
     gap: 2
@@ -1214,8 +1211,8 @@ const styles = StyleSheet.create({
   targetBtn: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 5,
-    paddingHorizontal: 10,
+    gap: 4,
+    paddingHorizontal: 9,
     height: 28,
     borderRadius: radius.pill
   },
@@ -1226,10 +1223,11 @@ const styles = StyleSheet.create({
   contextChip: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 4,
-    height: 30,
-    maxWidth: "46%",
-    paddingHorizontal: 10,
+    gap: 3,
+    height: 32,
+    flexShrink: 1,
+    minWidth: 0,
+    paddingHorizontal: 9,
     borderRadius: radius.pill,
     borderWidth: StyleSheet.hairlineWidth
   },
@@ -1237,9 +1235,6 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontWeight: "500",
     flexShrink: 1
-  },
-  composerTopStack: {
-    gap: spacing.xs
   },
   thumbStrip: {
     flexDirection: "row",

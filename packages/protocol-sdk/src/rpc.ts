@@ -126,6 +126,7 @@ export const RpcRequestSchema = z.object({
     "bot.get",
     "bot.files.get",
     "bot.files.save",
+    "bot.task.create",
     "bot.automation.list",
     "bot.automation.create",
     "bot.automation.update",
@@ -454,12 +455,14 @@ export type DaemonEvent = (
       type: "chat.delta";
       chatId: string;
       sessionId?: string;
+      requestId?: string;
       delta: string;
     }
   | {
       type: "chat.done";
       chatId: string;
       sessionId?: string;
+      requestId?: string;
       logicalModelId: string;
       endpointId: string;
       /** 实际使用的模型与用户所选不一致时，说明发生了自动降级 */
@@ -470,7 +473,13 @@ export type DaemonEvent = (
       type: "chat.error";
       chatId: string;
       sessionId?: string;
+      requestId?: string;
       message: string;
+    }
+  | {
+      type: "chat.session.updated";
+      botId: string;
+      sessionId: string;
     }
   | {
       type: "models.updated";
@@ -814,6 +823,7 @@ export interface PluginInfo {
 /** 持久化对话会话（chat.sessions） */
 export interface ChatSessionInfo {
   id: string;
+  botId?: string | null;
   title: string;
   createdAt: number;
   updatedAt: number;
@@ -827,6 +837,11 @@ export interface ChatMessageView {
   role: "user" | "assistant";
   content: string;
   images?: string[];
+  task?: {
+    id: string;
+    status: TaskSummary["status"] | "waiting_approval" | "unknown";
+    result?: string;
+  };
   createdAt: number;
 }
 
@@ -874,6 +889,8 @@ export interface GroupMemberStatus {
 /** 群消息附加信息（进度 / 结果 / 审批卡片渲染用） */
 export interface GroupMessageMeta {
   status?: string;
+  result?: string;
+  runId?: string;
   nodeTitle?: string;
   approvalId?: string;
   riskLevel?: "medium" | "high";

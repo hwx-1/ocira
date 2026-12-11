@@ -1,7 +1,7 @@
 import * as Haptics from "expo-haptics";
 import { useState, type ReactNode } from "react";
 import { StyleSheet, Text, TextInput, View, type StyleProp, type ViewStyle } from "react-native";
-import { ArrowUp, AudioLines, ChevronLeft, ChevronRight, Mic, Plus, X } from "lucide-react-native";
+import { ArrowUp, Check, ChevronLeft, ChevronRight, Mic, Plus, Square, X } from "lucide-react-native";
 import { useTheme } from "../theme/ThemeProvider";
 import { pressScale, radius, shadow, spacing, typeScale } from "../theme/tokens";
 import { PressableScale, StatusDot, type IconComponent } from "./ui";
@@ -251,7 +251,14 @@ export function FilterChips<T extends string>({
   );
 }
 
-/** ChatGPT 风格底部悬浮胶囊输入器（+ 工具按钮、输入框、麦克风、发送/语音/停止） */
+function formatVoiceDuration(sec: number): string {
+  const safe = Math.max(0, Math.floor(sec));
+  const mins = Math.floor(safe / 60);
+  const rem = safe % 60;
+  return `${mins}:${rem < 10 ? "0" : ""}${rem}`;
+}
+
+/** DeepSeek 风格底部一体化输入卡片（上方全宽输入框 + 底部左侧模式胶囊 + 底部右侧 + 与单一语音/发送/停止按钮） */
 export function PillComposer({
   value,
   onChangeText,
@@ -263,8 +270,14 @@ export function PillComposer({
   onStop,
   onPressPlus,
   onPressVoice,
+  voiceListening = false,
+  voiceElapsedSec = 0,
+  voiceLevel = 0,
+  onStopVoice,
+  onCancelVoice,
   footnote,
-  topSlot
+  topSlot,
+  leftSlot
 }: {
   value: string;
   onChangeText: (text: string) => void;
@@ -276,96 +289,162 @@ export function PillComposer({
   onStop?: () => void;
   onPressPlus?: () => void;
   onPressVoice?: () => void;
+  voiceListening?: boolean;
+  voiceElapsedSec?: number;
+  voiceLevel?: number;
+  onStopVoice?: () => void;
+  onCancelVoice?: () => void;
   footnote?: string;
   topSlot?: ReactNode;
+  leftSlot?: ReactNode;
 }) {
   const { theme } = useTheme();
   const [focused, setFocused] = useState(false);
   const hasDraft = Boolean(value.trim());
   const allowSend = canSend ?? (hasDraft && !disabled);
 
+  const barMultipliers = [0.45, 0.85, 1, 0.72, 0.5];
+
   return (
     <View style={[styles.composerWrap, { backgroundColor: theme.bg }]}>
-      {topSlot}
-      <View style={styles.composerRow}>
-        <View
-          style={[
-            styles.composerPill,
-            {
-              backgroundColor: theme.bgSubtle,
-              borderColor: focused ? theme.borderStrong : "transparent"
-            }
-          ]}
-        >
-          {onPressPlus ? (
-            <PressableScale
-              accessibilityLabel="添加内容或选择工具"
-              onPress={onPressPlus}
-              scaleTo={pressScale.strong}
-              style={styles.composerIconBtn}
-            >
-              <Plus size={20} color={theme.text} strokeWidth={2} />
-            </PressableScale>
-          ) : null}
+      <View
+        style={[
+          styles.composerCard,
+          shadow("card", theme),
+          {
+            backgroundColor: theme.mode === "dark" ? theme.bgSubtle : theme.bgElevated,
+            borderColor: voiceListening
+              ? theme.red
+              : focused
+                ? theme.borderStrong
+                : theme.border
+          }
+        ]}
+      >
+        {topSlot ? <View style={styles.composerTopSlot}>{topSlot}</View> : null}
 
-          <TextInput
-            value={value}
-            onChangeText={onChangeText}
-            placeholder={placeholder}
-            placeholderTextColor={theme.textTertiary}
-            multiline
-            maxLength={4000}
-            editable={!disabled}
-            onFocus={() => setFocused(true)}
-            onBlur={() => setFocused(false)}
-            style={[styles.composerInput, { color: theme.text }]}
-          />
+        <TextInput
+          value={value}
+          onChangeText={onChangeText}
+          placeholder={voiceListening ? "正在聆听，请说话…" : placeholder}
+          placeholderTextColor={voiceListening ? theme.textSecondary : theme.textTertiary}
+          multiline
+          maxLength={4000}
+          editable={!disabled && !voiceListening}
+          onFocus={() => setFocused(true)}
+          onBlur={() => setFocused(false)}
+          style={[styles.composerInput, { color: theme.text }]}
+        />
 
-          {onPressVoice ? (
-            <PressableScale
-              accessibilityLabel="语音输入"
-              onPress={onPressVoice}
-              scaleTo={pressScale.strong}
-              style={styles.composerIconBtn}
-            >
-              <Mic size={19} color={theme.textSecondary} strokeWidth={1.9} />
-            </PressableScale>
-          ) : null}
-        </View>
+        {voiceListening ? (
+          <View style={styles.composerToolbar}>
+            <View style={styles.voiceStatus}>
+              <StatusDot color={theme.red} pulse size={8} />
+              <View style={styles.voiceWave}>
+                {barMultipliers.map((mult, idx) => {
+                  const h = Math.round(5 + Math.max(0.12, voiceLevel) * 13 * mult);
+                  return (
+                    <View
+                      key={idx}
+                      style={[
+                        styles.voiceBar,
+                        { height: h, backgroundColor: theme.red }
+                      ]}
+                    />
+                  );
+                })}
+              </View>
+              <Text style={[styles.voiceTimer, { color: theme.textSecondary }]}>
+                {formatVoiceDuration(voiceElapsedSec)}
+              </Text>
+              <Text style={[styles.voiceHint, { color: theme.textTertiary }]} numberOfLines={1}>
+                正在转文字
+              </Text>
+            </View>
 
-        {streaming ? (
-          <PressableScale
-            accessibilityLabel="停止生成"
-            onPress={onStop}
-            scaleTo={pressScale.strong}
-            style={[styles.composerAction, { backgroundColor: theme.accent }]}
-          >
-            <X size={18} color={theme.accentContrast} strokeWidth={2.4} />
-          </PressableScale>
-        ) : hasDraft || allowSend || !onPressVoice ? (
-          <PressableScale
-            accessibilityLabel="发送"
-            disabled={!allowSend}
-            onPress={onSend}
-            scaleTo={pressScale.strong}
-            haptic={Haptics.ImpactFeedbackStyle.Light}
-            style={[
-              styles.composerAction,
-              { backgroundColor: theme.accent, opacity: allowSend ? 1 : 0.28 }
-            ]}
-          >
-            <ArrowUp size={19} color={theme.accentContrast} strokeWidth={2.4} />
-          </PressableScale>
+            <View style={styles.composerRightActions}>
+              {onCancelVoice ? (
+                <PressableScale
+                  accessibilityLabel="取消语音输入"
+                  onPress={onCancelVoice}
+                  scaleTo={pressScale.strong}
+                  style={[
+                    styles.composerSecondaryBtn,
+                    { backgroundColor: theme.bgHover }
+                  ]}
+                >
+                  <X size={17} color={theme.textSecondary} strokeWidth={2.1} />
+                </PressableScale>
+              ) : null}
+              <PressableScale
+                accessibilityLabel="完成语音输入"
+                onPress={onStopVoice ?? onPressVoice}
+                scaleTo={pressScale.strong}
+                haptic={Haptics.ImpactFeedbackStyle.Light}
+                style={[styles.composerPrimaryBtn, { backgroundColor: theme.red }]}
+              >
+                <Check size={17} color="#ffffff" strokeWidth={2.5} />
+              </PressableScale>
+            </View>
+          </View>
         ) : (
-          <PressableScale
-            accessibilityLabel="语音对话"
-            onPress={onPressVoice}
-            scaleTo={pressScale.strong}
-            haptic={Haptics.ImpactFeedbackStyle.Light}
-            style={[styles.composerAction, { backgroundColor: "#0a84ff" }]}
-          >
-            <AudioLines size={19} color="#ffffff" strokeWidth={2.2} />
-          </PressableScale>
+          <View style={styles.composerToolbar}>
+            <View style={styles.composerLeftSlot}>{leftSlot}</View>
+
+            <View style={styles.composerRightActions}>
+              {onPressPlus ? (
+                <PressableScale
+                  accessibilityLabel="添加内容或选择工具"
+                  onPress={onPressPlus}
+                  scaleTo={pressScale.strong}
+                  style={[
+                    styles.composerSecondaryBtn,
+                    { backgroundColor: theme.mode === "dark" ? theme.bgHover : theme.bgSubtle }
+                  ]}
+                >
+                  <Plus size={19} color={theme.text} strokeWidth={2} />
+                </PressableScale>
+              ) : null}
+
+              {streaming ? (
+                <PressableScale
+                  accessibilityLabel="停止生成"
+                  onPress={onStop}
+                  scaleTo={pressScale.strong}
+                  style={[styles.composerPrimaryBtn, { backgroundColor: theme.accent }]}
+                >
+                  <Square size={12} color={theme.accentContrast} fill={theme.accentContrast} strokeWidth={2} />
+                </PressableScale>
+              ) : hasDraft || allowSend || !onPressVoice ? (
+                <PressableScale
+                  accessibilityLabel="发送"
+                  disabled={!allowSend}
+                  onPress={onSend}
+                  scaleTo={pressScale.strong}
+                  haptic={Haptics.ImpactFeedbackStyle.Light}
+                  style={[
+                    styles.composerPrimaryBtn,
+                    { backgroundColor: theme.accent, opacity: allowSend ? 1 : 0.28 }
+                  ]}
+                >
+                  <ArrowUp size={18} color={theme.accentContrast} strokeWidth={2.4} />
+                </PressableScale>
+              ) : (
+                <PressableScale
+                  accessibilityLabel="语音转文字"
+                  onPress={onPressVoice}
+                  scaleTo={pressScale.strong}
+                  haptic={Haptics.ImpactFeedbackStyle.Light}
+                  style={[
+                    styles.composerPrimaryBtn,
+                    { backgroundColor: theme.accent }
+                  ]}
+                >
+                  <Mic size={17} color={theme.accentContrast} strokeWidth={2.1} />
+                </PressableScale>
+              )}
+            </View>
+          </View>
         )}
       </View>
       {footnote ? (
@@ -498,47 +577,89 @@ const styles = StyleSheet.create({
   },
   composerWrap: {
     paddingHorizontal: spacing.l,
-    paddingTop: spacing.s,
+    paddingTop: spacing.xs,
     paddingBottom: spacing.s,
     gap: spacing.xs
   },
-  composerRow: {
-    flexDirection: "row",
-    alignItems: "flex-end",
+  composerCard: {
+    borderRadius: 22,
+    borderWidth: 1,
+    paddingHorizontal: spacing.m,
+    paddingTop: spacing.s + 2,
+    paddingBottom: spacing.s,
     gap: spacing.s
   },
-  composerPill: {
-    flex: 1,
-    flexDirection: "row",
-    alignItems: "flex-end",
-    borderRadius: 24,
-    borderWidth: 1,
-    paddingHorizontal: 6,
-    paddingVertical: 4,
-    minHeight: 46
-  },
-  composerIconBtn: {
-    width: 36,
-    height: 36,
-    borderRadius: radius.pill,
-    alignItems: "center",
-    justifyContent: "center"
+  composerTopSlot: {
+    paddingBottom: 2
   },
   composerInput: {
-    flex: 1,
-    maxHeight: 120,
-    minHeight: 36,
+    maxHeight: 132,
+    minHeight: 38,
     fontSize: 15,
-    lineHeight: 20,
-    paddingVertical: 8,
-    paddingHorizontal: 6
+    lineHeight: 22,
+    paddingTop: 2,
+    paddingBottom: 2,
+    paddingHorizontal: 2,
+    textAlignVertical: "top"
   },
-  composerAction: {
-    width: 44,
-    height: 44,
+  composerToolbar: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: spacing.s,
+    minHeight: 34
+  },
+  composerLeftSlot: {
+    flex: 1,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    minWidth: 0
+  },
+  composerRightActions: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: spacing.s
+  },
+  composerSecondaryBtn: {
+    width: 34,
+    height: 34,
     borderRadius: radius.pill,
     alignItems: "center",
     justifyContent: "center"
+  },
+  composerPrimaryBtn: {
+    width: 34,
+    height: 34,
+    borderRadius: radius.pill,
+    alignItems: "center",
+    justifyContent: "center"
+  },
+  voiceStatus: {
+    flex: 1,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    minWidth: 0
+  },
+  voiceWave: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 3,
+    height: 20
+  },
+  voiceBar: {
+    width: 3,
+    borderRadius: 2
+  },
+  voiceTimer: {
+    fontSize: 13,
+    fontWeight: "600",
+    fontVariant: ["tabular-nums"]
+  },
+  voiceHint: {
+    ...typeScale.footnote,
+    flexShrink: 1
   },
   composerFootnote: {
     ...typeScale.caption,

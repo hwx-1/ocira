@@ -1,9 +1,10 @@
 import React, { useEffect, useRef, useState } from "react";
-import { Archive, ArrowUp, ImagePlus, Loader2, MessageSquare, Pencil, Plus, Sparkles, Square, Trash2, X } from "lucide-react";
-import type { LogicalModel, TaskModelOption } from "@myagent/protocol-sdk";
-import type { useChat } from "../hooks/useChat";
-import { relativeTime, type ChatMessageView } from "../lib/workspace-types";
+import { Archive, ArrowUp, GitBranch, ImagePlus, Loader2, MessageSquare, Pencil, Plus, Settings2, Sparkles, Square, Trash2, X } from "lucide-react";
+import type { BotInfo, LogicalModel, TaskModelOption } from "@myagent/protocol-sdk";
+import { useChat } from "../hooks/useChat";
+import { relativeTime, type ChatMessageView, type ProjectInfo } from "../lib/workspace-types";
 import { usePrefs } from "../hooks/usePrefs";
+import { useI18n } from "../lib/i18n";
 import { MenuItem, Picker } from "./Picker";
 
 interface ChatViewProps {
@@ -12,6 +13,19 @@ interface ChatViewProps {
   /** 任务模型池：用来判断哪些逻辑模型还没配通道（待激活） */
   taskModels?: TaskModelOption[] | null;
   disabled: boolean;
+}
+
+interface BotChatProps extends Omit<ChatViewProps, "chat"> {
+  bot: BotInfo;
+  projects: ProjectInfo[];
+  visible: boolean;
+  onManage: () => void;
+  onOpenTask: (taskId: string) => void;
+}
+
+export function BotChatView(props: BotChatProps) {
+  const chat = useChat(!props.disabled, props.bot.id);
+  return <ChatView chat={chat} models={props.models} taskModels={props.taskModels} disabled={props.disabled} botChat={props} />;
 }
 
 const ICON_BTN =
@@ -102,19 +116,53 @@ function ChatMessageItem({ message, streaming }: { message: ChatMessageView; str
   );
 }
 
+function ChatTaskCard({ task, onOpen }: {
+  task: NonNullable<ChatMessageView["task"]>;
+  onOpen?: (taskId: string) => void;
+}) {
+  const { t } = useI18n();
+  const active = task.status === "queued" || task.status === "running";
+  return (
+    <div className="mx-auto w-full max-w-[760px] rounded-xl border border-line bg-surface-soft px-3.5 py-3">
+      <div className="flex flex-wrap items-center gap-2 text-xs">
+        <GitBranch size={14} className="shrink-0 text-fg-muted" />
+        <span className="font-medium text-fg">{t("botChat.workerTask")}</span>
+        {active && <Loader2 size={12} className="animate-spin text-fg-muted" />}
+        <span className={task.status === "waiting_approval" ? "text-amber" : "text-fg-muted"} aria-live="polite">
+          {t(`botChat.status.${task.status}`)}
+        </span>
+        {onOpen && task.status !== "unknown" && (
+          <button type="button" className="ml-auto rounded-md px-2 py-1 text-fg hover:bg-hover" onClick={() => onOpen(task.id)}>
+            {t(task.status === "waiting_approval" ? "botChat.reviewTask" : "botChat.openTask")}
+          </button>
+        )}
+      </div>
+      {task.result && <p className="mt-2 max-h-52 overflow-y-auto text-[13px] leading-6 break-words whitespace-pre-wrap text-fg">{task.result}</p>}
+    </div>
+  );
+}
+
 /** 多轮对话视图：会话管理（新建 / 切换 / 重命名 / 删除）+ 流式消息 + 图片识图 */
-export function ChatView({ chat, models, taskModels, disabled }: ChatViewProps) {
+export function ChatView({ chat, models, taskModels, disabled, botChat }: ChatViewProps & { botChat?: BotChatProps }) {
   const [draft, setDraft] = useState("");
   const [images, setImages] = useState<{ name: string; dataURL: string }[]>([]);
   const [modelId, setModelId] = useState("");
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editDraft, setEditDraft] = useState("");
   const [dragOver, setDragOver] = useState(false);
+  const [taskMode, setTaskMode] = useState(false);
+  const [selectedProject, setSelectedProject] = useState<string | null>(null);
+  const { t } = useI18n();
   const { prefs } = usePrefs();
   const sendShortcut = prefs.sendShortcut;
   const fileInputRef = useRef<HTMLInputElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const bot = botChat?.bot;
+  const visible = botChat?.visible ?? true;
+  const projectPath = selectedProject ?? bot?.projectPath ?? "";
+  const working = chat.streaming || chat.dispatching;
+  const composerDisabled = disabled || working || chat.loadingHistory || bot?.enabled === false;
 
   /** 已配通道的逻辑模型 id；引擎没给任务模型池时不做判断（老引擎） */
   const activated = React.useMemo(() => {
@@ -153,6 +201,7 @@ export function ChatView({ chat, models, taskModels, disabled }: ChatViewProps) 
 
   // 语音输入：热键识别结果注入当前输入框（别的输入框有焦点时不抢）
   useEffect(() => {
+    if (!visible) return;
     const onVoice = (event: Event) => {
       const text = (event as CustomEvent<{ text?: string }>).detail?.text;
       if (!text) return;
@@ -165,9 +214,10 @@ export function ChatView({ chat, models, taskModels, disabled }: ChatViewProps) 
     };
     window.addEventListener("myagent:voice-text", onVoice);
     return () => window.removeEventListener("myagent:voice-text", onVoice);
-  }, []);
+  }, [visible]);
 
   const attachFiles = async (files: File[]) => {
+    if (taskMode || composerDisabled) return;
     const picked = files.filter((f) => f.type.startsWith("image/")).slice(0, 4 - images.length);
     for (const f of picked) {
       const dataURL = await readAsDataURL(f);
@@ -175,40 +225,44 @@ export function ChatView({ chat, models, taskModels, disabled }: ChatViewProps) 
     }
   };
 
-  const canSend = !disabled && !chat.streaming && (draft.trim().length > 0 || images.length > 0);
+  const canSend = !composerDisabled && (taskMode
+    ? Boolean(draft.trim() && projectPath)
+    : draft.trim().length > 0 || images.length > 0);
 
   const submit = async () => {
     if (!canSend) return;
-    const text = draft;
-    const imgs = images.map((i) => i.dataURL);
-    setDraft("");
-    setImages([]);
-    await chat.send(text, imgs, modelId);
+    const accepted = taskMode
+      ? await chat.dispatch(draft, projectPath)
+      : await chat.send(draft, images.map((image) => image.dataURL), modelId);
+    if (accepted) {
+      setDraft((current) => current === draft ? "" : current);
+      setImages((current) => current === images ? [] : current);
+    }
   };
 
-  const modelLabel = modelId ? models.find((m) => m.id === modelId)?.displayName ?? modelId : "自动路由";
+  const chosenModel = bot ? bot.preferredModelId : modelId;
+  const modelLabel = chosenModel ? models.find((m) => m.id === chosenModel)?.displayName ?? chosenModel : t("botChat.autoModel");
 
   return (
     <div className="flex min-w-0 flex-1 bg-surface">
-      <div className="flex w-[230px] shrink-0 flex-col border-r border-line bg-sidebar max-[900px]:w-[180px]">
+      <div className={`flex shrink-0 flex-col border-r border-line bg-sidebar ${bot ? "w-[210px] max-[900px]:w-[155px]" : "w-[230px] max-[900px]:w-[180px]"}`}>
         <button
           type="button"
           className="mx-2.5 mt-2.5 flex items-center justify-center gap-1.5 rounded-full bg-accent px-3 py-1.5 text-[12.5px] font-medium text-accent-contrast hover:opacity-90 disabled:opacity-50"
           onClick={chat.newSession}
-          disabled={chat.streaming}
+          disabled={working}
         >
           <Plus size={13} />
-          新对话
+          {t("botChat.newChat")}
         </button>
         <div className="min-h-0 flex-1 overflow-y-auto px-2 pt-2 pb-2.5">
-          {chat.sessions.length === 0 && <div className="px-2 py-1.5 text-xs leading-[1.7] text-fg-faint">还没有对话记录</div>}
+          {chat.sessions.length === 0 && <div className="px-2 py-1.5 text-xs leading-[1.7] text-fg-faint">{t("botChat.noChats")}</div>}
           {chat.sessions.map((s) => (
             <div
               key={s.id}
               className={`group flex cursor-pointer items-center gap-1.5 rounded-lg px-2 py-1.5 text-[12.5px] ${
                 s.id === chat.activeId ? "bg-hover font-semibold text-fg" : "text-fg hover:bg-hover"
               }`}
-              onClick={() => chat.selectSession(s.id)}
             >
               {editingId === s.id ? (
                 <input
@@ -227,14 +281,23 @@ export function ChatView({ chat, models, taskModels, disabled }: ChatViewProps) 
                 />
               ) : (
                 <>
-                  <MessageSquare size={12} className="shrink-0 text-fg-faint" />
-                  <span className="min-w-0 flex-1 truncate" title={s.title}>{s.title}</span>
-                  <span className="shrink-0 text-[11px] font-normal text-fg-faint group-hover:hidden">{relativeTime(s.updatedAt)}</span>
-                  <span className="hidden shrink-0 gap-0.5 group-hover:flex" onClick={(e) => e.stopPropagation()}>
+                  <button
+                    type="button"
+                    className="flex min-w-0 flex-1 items-center gap-1.5 rounded text-left"
+                    aria-current={chat.activeId === s.id ? "true" : undefined}
+                    disabled={working}
+                    onClick={() => chat.selectSession(s.id)}
+                  >
+                    <MessageSquare size={12} className="shrink-0 text-fg-faint" />
+                    <span className="min-w-0 flex-1 truncate" title={s.title}>{s.title}</span>
+                    <span className="shrink-0 text-[11px] font-normal text-fg-faint group-focus-within:hidden group-hover:hidden">{relativeTime(s.updatedAt)}</span>
+                  </button>
+                  <span className="hidden shrink-0 gap-0.5 group-focus-within:flex group-hover:flex">
                     <button
                       type="button"
                       className={ICON_BTN}
                       title="重命名"
+                      disabled={working}
                       onClick={() => {
                         setEditingId(s.id);
                         setEditDraft(s.title);
@@ -246,11 +309,12 @@ export function ChatView({ chat, models, taskModels, disabled }: ChatViewProps) 
                       type="button"
                       className={ICON_BTN}
                       title="归档会话"
+                      disabled={working}
                       onClick={() => void chat.archiveSession(s.id)}
                     >
                       <Archive size={11} />
                     </button>
-                    <button type="button" className={ICON_BTN} title="删除会话" onClick={() => void chat.deleteSession(s.id)}>
+                    <button type="button" className={ICON_BTN} title="删除会话" disabled={working} onClick={() => void chat.deleteSession(s.id)}>
                       <Trash2 size={11} />
                     </button>
                   </span>
@@ -262,12 +326,27 @@ export function ChatView({ chat, models, taskModels, disabled }: ChatViewProps) 
       </div>
 
       <div className="flex min-w-0 flex-1 flex-col">
+        {botChat && bot && (
+          <header className="flex h-[57px] shrink-0 items-center gap-2.5 border-b border-line px-4">
+            <span className="grid h-8 w-8 shrink-0 place-items-center rounded-lg bg-active text-base">{bot.avatar}</span>
+            <div className="min-w-0 flex-1">
+              <h1 className="truncate text-[13px] font-semibold text-fg">{bot.name}</h1>
+              {bot.persona && <p className="truncate text-[11px] text-fg-muted" title={bot.persona}>{bot.persona}</p>}
+            </div>
+            {!bot.enabled && <span className="shrink-0 text-xs text-amber">{t("botChat.paused")}</span>}
+            <button type="button" className="flex shrink-0 items-center gap-1.5 rounded-md px-2 py-1.5 text-xs text-fg-muted hover:bg-hover hover:text-fg" onClick={botChat.onManage}>
+              <Settings2 size={13} /> {t("botChat.settings")}
+            </button>
+          </header>
+        )}
         <div className="flex min-h-0 flex-1 flex-col gap-3.5 overflow-y-auto px-5 pt-6 pb-3" ref={scrollRef}>
           {chat.messages.length === 0 && !chat.loadingHistory && (
             <div className="m-auto flex flex-col items-center gap-2 text-center text-fg-faint">
-              <MessageSquare size={26} />
-              <h2 className="m-0 text-[19px] font-semibold text-fg">开始对话</h2>
-              <p className="m-0 max-w-[380px] text-[12.5px] leading-[1.7]">多轮上下文由本机引擎持久化，可随时续聊；粘贴截图即可识图问答。</p>
+              {bot ? <span className="text-3xl">{bot.avatar}</span> : <MessageSquare size={26} />}
+              <h2 className="m-0 text-[19px] font-semibold text-fg">{bot ? t("botChat.start", { name: bot.name }) : "开始对话"}</h2>
+              <p className="m-0 max-w-[380px] text-[12.5px] leading-[1.7]">
+                {bot ? t("botChat.intro") : "多轮上下文由本机引擎持久化，可随时续聊；粘贴截图即可识图问答。"}
+              </p>
             </div>
           )}
           {chat.loadingHistory && (
@@ -275,11 +354,11 @@ export function ChatView({ chat, models, taskModels, disabled }: ChatViewProps) 
               <Loader2 size={20} className="animate-spin" />
             </div>
           )}
-          {chat.messages.map((m, i) => (
-            <ChatMessageItem key={`${m.id}_${i}`} message={m} streaming={chat.streaming} />
-          ))}
+          {chat.messages.map((message, index) => message.task ? (
+            <ChatTaskCard key={message.id} task={message.task} onOpen={botChat?.onOpenTask} />
+          ) : <ChatMessageItem key={`${message.id}_${index}`} message={message} streaming={chat.streaming} />)}
           {chat.error && (
-            <div className="mx-auto w-full max-w-[760px] rounded-[10px] border border-red/30 bg-red-bg px-3 py-2 text-[12.5px] text-red">
+            <div role="alert" className="mx-auto w-full max-w-[760px] rounded-[10px] border border-red/30 bg-red-bg px-3 py-2 text-[12.5px] text-red">
               {chat.error}
             </div>
           )}
@@ -290,7 +369,7 @@ export function ChatView({ chat, models, taskModels, disabled }: ChatViewProps) 
             dragOver ? "border-accent shadow-[0_0_0_3px_rgba(0,0,0,0.06)]" : "border-line-strong shadow-[0_2px_10px_rgba(0,0,0,0.04)]"
           }`}
           onDragOver={(e) => {
-            if (e.dataTransfer.types.includes("Files")) {
+            if (!taskMode && !composerDisabled && e.dataTransfer.types.includes("Files")) {
               e.preventDefault();
               setDragOver(true);
             }
@@ -327,8 +406,9 @@ export function ChatView({ chat, models, taskModels, disabled }: ChatViewProps) 
             rows={1}
             className="max-h-[160px] w-full resize-none border-0 bg-transparent px-1 py-0.5 text-[13px] leading-[1.6] text-fg outline-none placeholder:text-fg-faint disabled:opacity-50"
             value={draft}
-            placeholder={chat.streaming ? "回复生成中…" : "继续对话（Enter 发送，可粘贴截图）…"}
-            disabled={disabled || chat.streaming}
+            aria-label={t(taskMode ? "botChat.taskPlaceholder" : "botChat.messagePlaceholder")}
+            placeholder={chat.streaming ? t("botChat.replying") : t(taskMode ? "botChat.taskPlaceholder" : "botChat.messagePlaceholder")}
+            disabled={composerDisabled}
             onChange={(e) => setDraft(e.target.value)}
             onKeyDown={(e) => {
               if (e.key !== "Enter" || e.nativeEvent.isComposing) return;
@@ -340,7 +420,7 @@ export function ChatView({ chat, models, taskModels, disabled }: ChatViewProps) 
             }}
             onPaste={(e) => {
               const files = Array.from(e.clipboardData?.files ?? []);
-              if (files.some((f) => f.type.startsWith("image/"))) {
+              if (!taskMode && files.some((f) => f.type.startsWith("image/"))) {
                 e.preventDefault();
                 void attachFiles(files);
               }
@@ -358,17 +438,50 @@ export function ChatView({ chat, models, taskModels, disabled }: ChatViewProps) 
             }}
           />
           <div className="mt-1.5 flex flex-wrap items-center gap-1">
-            <button
+            {!taskMode && <button
               type="button"
               className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-fg-muted hover:bg-hover disabled:opacity-50"
-              title="添加图片"
-              disabled={disabled || chat.streaming}
+              title={t("botChat.attachImage")}
+              aria-label={t("botChat.attachImage")}
+              disabled={composerDisabled}
               onClick={() => fileInputRef.current?.click()}
             >
               <ImagePlus size={13} />
-            </button>
+            </button>}
+            {bot && (
+              <div className="flex items-center gap-0.5 rounded-lg bg-active p-0.5">
+                {([false, true] as const).map((mode) => (
+                  <button
+                    key={String(mode)}
+                    type="button"
+                    className={`rounded-md px-2 py-1 text-[11px] disabled:opacity-50 ${taskMode === mode ? "bg-surface font-medium text-fg shadow-sm" : "text-fg-muted hover:text-fg"}`}
+                    aria-pressed={taskMode === mode}
+                    disabled={working || (mode && images.length > 0)}
+                    onClick={() => setTaskMode(mode)}
+                  >
+                    {t(mode ? "botChat.execute" : "botChat.chat")}
+                  </button>
+                ))}
+              </div>
+            )}
             <div className="flex-1" />
-            <Picker icon={<Sparkles size={13} />} label={modelLabel} alignRight title="选择逻辑模型">
+            {botChat && bot && taskMode && (
+              <select
+                aria-label={t("botChat.selectProject")}
+                className="min-w-0 max-w-[160px] rounded-md bg-surface px-1 py-1 text-xs text-fg-muted disabled:opacity-50"
+                value={projectPath}
+                disabled={composerDisabled}
+                onChange={(event) => setSelectedProject(event.target.value)}
+              >
+                <option value="">{t("botChat.selectProject")}</option>
+                {bot.projectPath && !botChat.projects.some((project) => project.path === bot.projectPath) && (
+                  <option value={bot.projectPath}>{bot.projectPath}</option>
+                )}
+                {botChat.projects.map((project) => <option key={project.path} value={project.path}>{project.name}</option>)}
+              </select>
+            )}
+            {bot && !taskMode && <span className="max-w-[160px] truncate px-1 text-[11px] text-fg-muted" title={modelLabel}>{modelLabel}</span>}
+            {!bot && <Picker icon={<Sparkles size={13} />} label={modelLabel} alignRight title="选择逻辑模型">
               {(close) => (
                 <>
                   <MenuItem primary="自动路由" sub="识图自动走视觉通道" selected={!modelId} onClick={() => { setModelId(""); close(); }} />
@@ -387,12 +500,13 @@ export function ChatView({ chat, models, taskModels, disabled }: ChatViewProps) 
                   })}
                 </>
               )}
-            </Picker>
+            </Picker>}
             {chat.streaming ? (
               <button
                 type="button"
                 className="flex h-[30px] w-[30px] shrink-0 items-center justify-center rounded-full bg-accent text-accent-contrast hover:opacity-90"
-                title="停止生成"
+                title={t("botChat.stop")}
+                aria-label={t("botChat.stop")}
                 onClick={() => void chat.cancel()}
               >
                 <Square size={12} fill="currentColor" />
@@ -402,10 +516,11 @@ export function ChatView({ chat, models, taskModels, disabled }: ChatViewProps) 
                 type="button"
                 className="flex h-[30px] w-[30px] shrink-0 items-center justify-center rounded-full bg-accent text-accent-contrast hover:opacity-90 disabled:bg-active disabled:text-fg-faint"
                 disabled={!canSend}
-                title="发送（Enter）"
+                title={t(taskMode ? "botChat.dispatch" : "botChat.send")}
+                aria-label={t(taskMode ? "botChat.dispatch" : "botChat.send")}
                 onClick={() => void submit()}
               >
-                <ArrowUp size={16} />
+                {chat.dispatching ? <Loader2 size={14} className="animate-spin" /> : <ArrowUp size={16} />}
               </button>
             )}
           </div>

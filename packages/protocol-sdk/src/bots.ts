@@ -68,6 +68,8 @@ export interface BotAutomation {
   enabled: boolean;
   triggerType: BotTriggerType;
   projectPath: string | null;
+  /** 群聊 ID；缺省或 null 时每次运行写入 Bot 的独立会话。 */
+  groupId?: string | null;
   isolation: "worktree" | "local";
   /** 5 段 cron，或 hourly/daily/weekdays/weekly 预设 */
   schedule: string | null;
@@ -157,6 +159,19 @@ export interface SaveBotFileInput {
   content: string;
 }
 
+export interface CreateBotTaskInput {
+  botId: string;
+  sessionId?: string;
+  projectPath?: string;
+  prompt: string;
+}
+
+export interface BotTaskCreatedResult {
+  sessionId: string;
+  taskId: string;
+  workerId: string;
+}
+
 export interface CreateBotAutomationInput {
   botId: string;
   name: string;
@@ -164,6 +179,7 @@ export interface CreateBotAutomationInput {
   triggerType: BotTriggerType;
   enabled?: boolean;
   projectPath?: string | null;
+  groupId?: string | null;
   isolation?: "worktree" | "local";
   schedule?: string | null;
   timezone?: string;

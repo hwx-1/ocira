@@ -58,6 +58,7 @@ import {
   type TaskTimelineState
 } from "@/lib/task-timeline";
 import { prefs } from "@/lib/storage";
+import { useVoiceInput } from "@/lib/use-voice-input";
 import type {
   BackgroundJobInfo,
   DaemonEvent,
@@ -144,6 +145,12 @@ export default function TaskDetailScreen() {
   const [titleDraft, setTitleDraft] = useState("");
   const [rejectingApproval, setRejectingApproval] = useState<string | null>(null);
   const [rejectFeedback, setRejectFeedback] = useState("");
+
+  const voice = useVoiceInput({
+    value: prompt,
+    onChangeText: setPrompt,
+    onError: setError
+  });
 
   const taskControl = capabilities.includes("remote.task-control.v1");
   const canUseComputer = capabilities.includes("remote.computer.v1");
@@ -646,9 +653,18 @@ export default function TaskDetailScreen() {
           onChangeText={setPrompt}
           placeholder={activeTask ? "执行中追加：本轮结束后排队续跑" : "给电脑发指令…"}
           disabled={!peerOnline || busy}
-          canSend={peerOnline && Boolean(prompt.trim()) && !busy}
-          onSend={() => void handleFollowUp()}
+          canSend={peerOnline && Boolean(prompt.trim()) && !busy && !voice.listening}
+          onSend={() => {
+            if (voice.listening) voice.stop();
+            void handleFollowUp();
+          }}
           onPressPlus={() => setAttachOpen(true)}
+          onPressVoice={peerOnline && !busy ? voice.toggle : undefined}
+          voiceListening={voice.listening}
+          voiceElapsedSec={voice.elapsedSec}
+          voiceLevel={voice.level}
+          onStopVoice={voice.stop}
+          onCancelVoice={voice.cancel}
           topSlot={
             images.length > 0 ? (
               <AttachmentPicker images={images} onChange={setImages} disabled={busy} onError={setError} />

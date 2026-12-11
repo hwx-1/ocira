@@ -12,7 +12,29 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
-export type ConnectionState = "connecting" | "open" | "closed";
+export type ConnectionState = "connecting" | "restarting" | "open" | "failed" | "closed";
+
+export interface ConnectionDetail {
+  state: ConnectionState;
+  attempt?: number;
+  maxAttempts?: number;
+  reason?: string | null;
+}
+
+function normalizeNativeState(raw?: string): ConnectionState {
+  switch (raw) {
+    case "open":
+      return "open";
+    case "restarting":
+      return "restarting";
+    case "failed":
+      return "failed";
+    case "closed":
+      return "closed";
+    default:
+      return "connecting";
+  }
+}
 
 export class RpcError extends Error {
   constructor(public code: number, message: string) {
@@ -44,7 +66,9 @@ class DaemonRpcClient {
   private nextId = 1;
   private pending = new Map<number, PendingRequest>();
   private state: ConnectionState = "closed";
+  private detail: ConnectionDetail = { state: "closed" };
   private stateListeners = new Set<(state: ConnectionState) => void>();
+  private detailListeners = new Set<(detail: ConnectionDetail) => void>();
   private eventListeners = new Set<(event: Record<string, unknown>) => void>();
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectDelay = RECONNECT_INTERVAL_MS;
@@ -65,9 +89,40 @@ class DaemonRpcClient {
     return this.state;
   }
 
+  public getDetail(): ConnectionDetail {
+    return this.detail;
+  }
+
   public onState(listener: (state: ConnectionState) => void): () => void {
     this.stateListeners.add(listener);
     return () => this.stateListeners.delete(listener);
+  }
+
+  public onDetail(listener: (detail: ConnectionDetail) => void): () => void {
+    this.detailListeners.add(listener);
+    return () => this.detailListeners.delete(listener);
+  }
+
+  public async getLogs(): Promise<string[]> {
+    if (!isTauri) return [];
+    try {
+      return await invoke<string[]>("daemon_logs");
+    } catch {
+      return [];
+    }
+  }
+
+  public async cleanupAndRestart(): Promise<void> {
+    if (!isTauri) {
+      this.retryNow();
+      return;
+    }
+    this.setDetail({ state: "connecting", reason: null });
+    try {
+      await invoke("daemon_cleanup");
+    } catch (err) {
+      this.setDetail({ state: "failed", reason: typeof err === "string" ? err : String(err) });
+    }
   }
 
   public onEvent(listener: (event: Record<string, unknown>) => void): () => void {
@@ -79,13 +134,10 @@ class DaemonRpcClient {
   public retryNow() {
     if (this.state === "open") return;
     if (isTauri) {
-      this.setState("connecting");
-      void invoke("daemon_restart")
-        .then(() => invoke<string>("daemon_state"))
-        .then(
-          (state) => this.setState(state === "open" ? "open" : "closed"),
-          () => this.setState("closed")
-        );
+      this.setDetail({ state: "connecting", reason: null });
+      void invoke("daemon_restart").catch((err) => {
+        this.setDetail({ state: "failed", reason: typeof err === "string" ? err : String(err) });
+      });
       return;
     }
     if (this.reconnectTimer) {
@@ -95,7 +147,7 @@ class DaemonRpcClient {
     this.connect();
   }
 
-  public request<T>(method: string, params?: Record<string, unknown>): Promise<T> {
+  public request<T>(method: string, params?: object): Promise<T> {
     if (isTauri) {
       return invoke<unknown>("daemon_rpc", { method, params: params ?? {} }).then(
         (result) => result as T,
@@ -139,29 +191,64 @@ class DaemonRpcClient {
     });
   }
 
-  /** Tauri 壳内：同步初始连接态，并订阅引擎事件 */
+  /** Tauri 壳内：先订阅引擎状态事件，再同步初始状态（避免错过首帧 open / failed） */
   private async startNative() {
-    this.setState("connecting");
-    const state = await invoke<string>("daemon_state").catch(() => "closed");
-    this.setState(state === "open" ? "open" : "closed");
+    this.setDetail({ state: "connecting" });
 
-    // 事件订阅失败不应让连接态卡在 connecting：记录原因后继续，后续可按需重试
     try {
       const offEvent = await listen<Record<string, unknown>>("daemon-event", (ev) => {
         for (const listener of this.eventListeners) listener(ev.payload);
       });
-      const offState = await listen<{ state?: string }>("daemon-state", (ev) => {
-        if (ev.payload?.state === "closed") this.setState("closed");
+      const offState = await listen<{
+        state?: string;
+        attempt?: number;
+        maxAttempts?: number;
+        reason?: string | null;
+      }>("daemon-state", (ev) => {
+        const p = ev.payload;
+        if (!p?.state || p.state === "timeout") return;
+        this.setDetail({
+          state: normalizeNativeState(p.state),
+          attempt: p.attempt,
+          maxAttempts: p.maxAttempts,
+          reason: p.reason ?? null
+        });
       });
       this.unlisteners.push(offEvent, offState);
     } catch (err) {
       void invoke("daemon_log", { message: `引擎事件订阅失败: ${String(err)}` }).catch(() => undefined);
     }
+
+    try {
+      const status = await invoke<{
+        state?: string;
+        alive?: boolean;
+        attempt?: number;
+        maxAttempts?: number;
+        reason?: string | null;
+      }>("daemon_status");
+      const mapped = status.alive ? "open" : normalizeNativeState(status.state);
+      this.setDetail({
+        state: mapped,
+        attempt: status.attempt,
+        maxAttempts: status.maxAttempts,
+        reason: status.reason ?? null
+      });
+    } catch {
+      const state = await invoke<string>("daemon_state").catch(() => "failed");
+      this.setDetail({ state: normalizeNativeState(state) });
+    }
+  }
+
+  private setDetail(detail: ConnectionDetail) {
+    this.detail = detail;
+    this.state = detail.state;
+    for (const listener of this.stateListeners) listener(detail.state);
+    for (const listener of this.detailListeners) listener(detail);
   }
 
   private setState(state: ConnectionState) {
-    this.state = state;
-    for (const listener of this.stateListeners) listener(state);
+    this.setDetail({ ...this.detail, state });
   }
 
   private connect() {
