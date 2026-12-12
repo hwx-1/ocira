@@ -26,7 +26,7 @@ export const ProviderTypeSchema = z.enum([
 export type ProviderType = z.infer<typeof ProviderTypeSchema>;
 
 /** 支持 headless 调用（可接入模型池执行）的本机 CLI 种类 */
-export const LocalCliKindSchema = z.enum(["claude-code", "codex", "gemini-cli", "openclaw", "opencode", "kimi-cli"]);
+export const LocalCliKindSchema = z.enum(["claude-code", "codex", "gemini-cli", "openclaw", "opencode", "kimi-cli", "antigravity"]);
 
 export type LocalCliKind = z.infer<typeof LocalCliKindSchema>;
 

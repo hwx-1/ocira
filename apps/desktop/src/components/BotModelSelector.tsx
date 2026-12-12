@@ -125,13 +125,76 @@ export function ProviderBrandIcon({ id, size = 16 }: { id: string; size?: number
       </svg>
     );
   }
-  if (id === "ollama" || id === "lm-studio") {
+  if (id === "ollama") {
+    return (
+      <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true" className="text-fg">
+        <path d="M7.5 8.5V4.8c0-.8 1-.9 1.5-.3l2 2.3h2l2-2.3c.5-.6 1.5-.5 1.5.3v3.7a6 6 0 0 1 1.5 4c0 3.6-2.7 6.5-6 6.5s-6-2.9-6-6.5a6 6 0 0 1 1.5-4Z" stroke="currentColor" strokeWidth="1.75" strokeLinejoin="round" />
+        <circle cx="9.8" cy="12.2" r="1" fill="currentColor" />
+        <circle cx="14.2" cy="12.2" r="1" fill="currentColor" />
+      </svg>
+    );
+  }
+  if (id === "lm-studio") {
     return <Cpu size={size} strokeWidth={1.8} className="text-fg" />;
   }
-  if (id === "antigravity" || id === "cursor" || id === "trae" || id === "doubao") {
-    return <Sparkles size={size - 1} strokeWidth={1.8} className="text-fg" />;
+  if (id === "antigravity") {
+    return (
+      <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <defs>
+          <linearGradient id="agy-grad" x1="4" y1="20" x2="20" y2="4" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stopColor="#4285F4" />
+            <stop offset="55%" stopColor="#3B82F6" />
+            <stop offset="100%" stopColor="#34A853" />
+          </linearGradient>
+        </defs>
+        <path
+          d="M12 3L4.2 20.2h3.15l1.75-4h5.8l1.75 4h3.15L12 3Zm-1.65 10.4L12 9.2l1.65 4.2h-3.3Z"
+          fill="url(#agy-grad)"
+        />
+      </svg>
+    );
   }
-  if (id === "openclaw" || id === "opencode" || id === "kimi-cli") {
+  if (id === "cursor") {
+    return (
+      <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true" className="text-fg">
+        <path d="M12 2.5L20.5 7.25v9.5L12 21.5 3.5 16.75v-9.5L12 2.5Z" stroke="currentColor" strokeWidth="1.7" strokeLinejoin="round" />
+        <path d="M12 2.5v9.5m0 0l8.5-4.75M12 12L3.5 7.25m8.5 4.75v9.5" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round" />
+        <path d="M12 7.2l4.5 2.55-4.5 6.85-4.5-6.85L12 7.2Z" fill="currentColor" opacity="0.85" />
+      </svg>
+    );
+  }
+  if (id === "trae") {
+    return (
+      <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true" className="text-[#10B981]">
+        <rect x="3.5" y="4" width="17" height="16" rx="4" stroke="currentColor" strokeWidth="1.8" />
+        <path d="M7.5 8.8h9M12 8.8v7.2" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" />
+      </svg>
+    );
+  }
+  if (id === "doubao") {
+    return (
+      <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true" className="text-[#2563EB]">
+        <path
+          d="M12 3.2c4.8 0 8.5 3.5 8.5 8.1 0 4.5-3.4 8-8.1 8.4-.9.1-1.9.9-2.8 1.5-.3.2-.7 0-.6-.4l.3-1.4C5.8 18.4 3.5 15.2 3.5 11.3 3.5 6.7 7.2 3.2 12 3.2Z"
+          stroke="currentColor"
+          strokeWidth="1.8"
+          fill="currentColor"
+          fillOpacity="0.12"
+        />
+        <circle cx="9.2" cy="11" r="1.2" fill="currentColor" />
+        <circle cx="14.8" cy="11" r="1.2" fill="currentColor" />
+      </svg>
+    );
+  }
+  if (id === "kimi-cli") {
+    return (
+      <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true" className="text-fg">
+        <circle cx="12" cy="12" r="9" stroke="currentColor" strokeWidth="1.75" />
+        <path d="M9 7.5v9M15.5 7.5L10 12l5.5 4.5" stroke="currentColor" strokeWidth="1.85" strokeLinecap="round" strokeLinejoin="round" />
+      </svg>
+    );
+  }
+  if (id === "openclaw" || id === "opencode") {
     return <Terminal size={size} strokeWidth={1.8} className="text-fg" />;
   }
   if (id === "byok") {
@@ -362,8 +425,8 @@ export function BotModelSelector({
           key: `cloud:${m.id}`,
           logicalModelId: m.id,
           label: m.displayName,
-          sub: m.priceTier === "premium" ? (isEn ? "Premium cloud credits" : "旗舰 · 消耗云端算力点") : (isEn ? "Cloud credits" : "官方云 · 消耗算力点"),
-          tag: m.priceTier === "free" ? (isEn ? "Free" : "免费") : (isEn ? "Cloud" : "云算力"),
+          sub: m.priceTier === "premium" ? (isEn ? "Premium cloud model" : "旗舰 · 官方云通道") : (isEn ? "Official cloud model" : "官方云通道"),
+          tag: m.priceTier === "free" ? (isEn ? "Free" : "免费") : (isEn ? "Cloud" : "云端"),
           tagTone: m.priceTier === "free" ? "green" : "amber",
           disabled: !hasRealEndpoint
         });
@@ -403,8 +466,8 @@ export function BotModelSelector({
         id: "cloud",
         label: "云端官方",
         labelEn: "Official Cloud",
-        badge: isEn ? "Credits" : "算力点计费",
-        badgeTone: "amber",
+        badge: isEn ? "Unlimited" : "无限使用",
+        badgeTone: "green",
         kind: "cloud",
         items: cloudItems
       });
@@ -713,6 +776,14 @@ export function BotModelSelector({
                     </span>
                   )}
                 </div>
+
+                {activeGroup.agent && !activeGroup.agent.importable && (
+                  <div className="mb-2 rounded-lg border border-line bg-subtle/55 px-2.5 py-1.5 text-[10.5px] leading-relaxed text-fg-muted">
+                    {activeGroup.agent.importHint || (isEn
+                      ? "Detected on this Mac, but this app has no headless CLI. Use Claude Code, Codex, or API Key models."
+                      : "已检测到本机安装，但该桌面端暂不支持无头 CLI；请改用 Claude Code、Codex 或在模型池配 Key。")}
+                  </div>
+                )}
 
                 {(() => {
                   const isExpanded = expandedGroups.has(activeGroup.id);

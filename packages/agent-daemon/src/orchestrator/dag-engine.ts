@@ -42,6 +42,8 @@ export interface PlanReviewDecision {
 export interface DagEngineHooks {
   broadcast: (event: Record<string, unknown>) => void;
   getAllSystemTools: (roots: TaskRoots, taskId: string, abortSignal?: AbortSignal) => Record<SystemToolName, any>;
+  /** 可选：与专家能力包无关的任务级附加工具（如群任务板的认领 / 汇报），所有节点都会拿到 */
+  getExtraTools?: (taskId: string) => Record<string, any>;
   /** 可选：计划人工审批；未提供时保持旧的自动执行行为 */
   reviewPlan?: (params: {
     taskId: string;
@@ -625,8 +627,12 @@ ${expertsCatalogText}
     const swarmTools = normalizeModelNames
       ? Object.fromEntries(Object.entries(rawSwarmTools).map(([name, entry]) => [name.replaceAll(".", "_"), entry]))
       : rawSwarmTools;
-    const tools = { ...resolvedTools.tools, ...swarmTools };
-    const toolNames = [...resolvedTools.toolNames, ...Object.keys(rawSwarmTools)];
+    const rawExtraTools = this.hooks.getExtraTools?.(taskId) ?? {};
+    const extraTools = normalizeModelNames
+      ? Object.fromEntries(Object.entries(rawExtraTools).map(([name, entry]) => [name.replaceAll(".", "_"), entry]))
+      : rawExtraTools;
+    const tools = { ...resolvedTools.tools, ...swarmTools, ...extraTools };
+    const toolNames = [...resolvedTools.toolNames, ...Object.keys(rawSwarmTools), ...Object.keys(rawExtraTools)];
 
     const promptWithContext = [
       contextPrefix,

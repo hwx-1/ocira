@@ -12,6 +12,7 @@ import { CloudApiError } from "../auth/service.js";
 import { randomId, randomToken, sha256 } from "../auth/tokens.js";
 import type { RelayDb } from "../db/index.js";
 import { BILLING_PLANS, getPlan } from "./plans.js";
+import { relayConfig } from "../config.js";
 
 const DAY_MS = 24 * 3600_000;
 
@@ -192,8 +193,9 @@ export class BillingService {
 
   // ---------- 云网关计量钩子 ----------
 
-  /** 请求前预检：免费模型放行；付费模型要求余额为正 */
+  /** 请求前预检：未开启算力点限制时全部放行；开启时免费模型放行、付费模型要求余额为正 */
   public async assertCanUse(userId: string, modelFree: boolean): Promise<void> {
+    if (!relayConfig.enforceCredits) return;
     const row = await this.rollover(userId, await this.ensureAccount(userId));
     if (!modelFree && num(row.balance) <= 0) {
       throw new CloudApiError(BILLING_ERRORS.INSUFFICIENT_BALANCE, 402, "算力点余额不足，请兑换充值或升级套餐");
@@ -212,6 +214,7 @@ export class BillingService {
     latencyMs: number;
     status: "ok" | "upstream_error" | "aborted";
   }): Promise<void> {
+    const debitCredits = relayConfig.enforceCredits ? row.credits : 0;
     await this.db.query(
       `WITH usage AS (
          INSERT INTO ai_usage_logs (id, user_id, model_id, upstream_model, input_tokens, output_tokens, credits, latency_ms, status, created_at)
@@ -224,7 +227,7 @@ export class BillingService {
        )
        INSERT INTO billing_ledger (id, user_id, kind, amount, balance_after, ref_id, note, created_at)
        SELECT $11, user_id, 'usage', -credits, balance, id, $12, created_at FROM debit`,
-      [row.id, row.userId, row.modelId, row.upstreamModel, row.inputTokens, row.outputTokens, row.credits,
+      [row.id, row.userId, row.modelId, row.upstreamModel, row.inputTokens, row.outputTokens, debitCredits,
         row.latencyMs, row.status, Date.now(), randomId("led"), `${row.modelId} 用量扣减`]
     );
   }

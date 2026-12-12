@@ -160,6 +160,10 @@ export const RpcRequestSchema = z.object({
     "group.send",
     "group.messages",
     "group.members",
+    "group.board.list",
+    "group.board.create",
+    "group.board.cancel",
+    "group.board.delete",
     "worker.list",
     "worker.show",
     "worker.read",
@@ -659,6 +663,12 @@ export type DaemonEvent = (
       status: GroupMemberState;
     }
   | {
+      /** 群任务板条目变化（发布 / 认领 / 阶段性汇报 / 结算），已持久化 */
+      type: "group.board.updated";
+      groupId: string;
+      task: GroupBoardTaskView;
+    }
+  | {
       /** 新 worker 建立（群聊派发 / worker.start） */
       type: "worker.created";
       worker: WorkerInfo;
@@ -1045,7 +1055,38 @@ export interface GroupMemberStatus {
   updatedAt: number;
 }
 
-/** 群消息附加信息（进度 / 结果 / 审批卡片渲染用） */
+/** 群任务板条目状态：open 待认领 → claimed 已认领 → completed / failed / cancelled */
+export type GroupBoardTaskStatus = "open" | "claimed" | "completed" | "failed" | "cancelled";
+
+/** 任务板条目的阶段性汇报 */
+export interface GroupBoardTaskProgress {
+  phase: string;
+  summary: string;
+  percent?: number;
+  timestamp: number;
+}
+
+/** 群任务板条目（group.board.list / group.board.updated） */
+export interface GroupBoardTaskView {
+  id: string;
+  groupId: string;
+  title: string;
+  instruction: string;
+  /** 发布者：user 或 Bot ID */
+  publisher: string;
+  status: GroupBoardTaskStatus;
+  claimedByBotId: string | null;
+  /** 认领后绑定的执行任务 ID */
+  taskId: string | null;
+  progress: GroupBoardTaskProgress[];
+  output: string | null;
+  error: string | null;
+  createdAt: number;
+  updatedAt: number;
+  completedAt: number | null;
+}
+
+/** 群消息附加信息（进度 / 结果 / 审批 / 任务板卡片渲染用） */
 export interface GroupMessageMeta {
   status?: string;
   result?: string;
@@ -1059,7 +1100,7 @@ export interface GroupMessageMeta {
   changedFiles?: number;
   branch?: string;
   error?: string;
-  mode?: "chat" | "task";
+  mode?: "chat" | "task" | "board";
   modelId?: string;
   replyToId?: number;
   replyTo?: {
@@ -1067,6 +1108,12 @@ export interface GroupMessageMeta {
     author?: string | null;
     snippet: string;
   };
+  /** 任务板卡片：关联条目、动作类型与本条汇报的阶段信息 */
+  boardTaskId?: string;
+  boardAction?: "published" | "claimed" | "progress" | "completed" | "failed" | "cancelled";
+  boardTitle?: string;
+  phase?: string;
+  percent?: number;
 }
 
 /** 群内单条消息（group.messages / group.message） */
@@ -1075,7 +1122,7 @@ export interface GroupMessageView {
   groupId: string;
   sender: "user" | "bot" | "system";
   botId: string | null;
-  kind: "text" | "progress" | "result" | "approval";
+  kind: "text" | "progress" | "result" | "approval" | "board";
   content: string;
   taskId: string | null;
   meta: GroupMessageMeta | null;

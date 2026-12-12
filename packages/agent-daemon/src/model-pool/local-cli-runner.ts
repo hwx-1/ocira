@@ -1,5 +1,7 @@
 import { spawn } from "node:child_process";
+import fs from "node:fs";
 import os from "node:os";
+import path from "node:path";
 import type { LocalCliKind } from "@myagent/protocol-sdk";
 
 /**
@@ -61,7 +63,7 @@ function buildPrompt(params: LocalCliRunParams): { prompt: string; systemText: s
   return { prompt, systemText: systemParts.join("\n\n") };
 }
 
-type CliOutputMode = "claude-json" | "codex-json" | "gemini-json" | "opencode-json" | "kimi-json" | "raw";
+type CliOutputMode = "claude-json" | "codex-json" | "gemini-json" | "opencode-json" | "kimi-json" | "antigravity-agentapi" | "raw";
 
 export function buildLocalCliCommand(params: LocalCliRunParams): { args: string[]; mode: CliOutputMode; stdin?: string } {
   const { prompt, systemText } = buildPrompt(params);
@@ -123,6 +125,13 @@ export function buildLocalCliCommand(params: LocalCliRunParams): { args: string[
     if (useModel) args.push("-m", model);
     return { args, mode: "raw" };
   }
+  if (params.cliKind === "antigravity") {
+    const fullPrompt = systemText ? `${systemText}\n\n${prompt}` : prompt;
+    const args = ["new-conversation"];
+    if (useModel) args.push(`--model=${model}`);
+    args.push(fullPrompt);
+    return { args, mode: "antigravity-agentapi" };
+  }
   // gemini-cli：用户对话走 stream-json 以记录并续接 session_id；内部探测保持纯文本
   const fullPrompt = !resumeId && systemText ? `${systemText}\n\n${prompt}` : prompt;
   if (!params.ephemeral) {
@@ -138,6 +147,9 @@ export function buildLocalCliCommand(params: LocalCliRunParams): { args: string[
 
 export function runLocalCliStream(params: LocalCliRunParams): LocalCliStreamResult {
   const { args, mode, stdin } = buildLocalCliCommand(params);
+  if (mode === "antigravity-agentapi") {
+    return runAntigravityAgentApi(params, args);
+  }
   if (!params.ephemeral && params.cliKind === "openclaw") {
     const targetSessionId = params.cliSessionId?.trim() || params.ociraSessionId?.trim();
     if (targetSessionId) params.onSessionId?.(targetSessionId);
@@ -356,4 +368,97 @@ export async function collectLocalCliText(params: LocalCliRunParams): Promise<{
   for await (const chunk of result.textStream) text += chunk;
   const usage = await result.usage;
   return { text: text.trim(), usage };
+}
+
+function runAntigravityAgentApi(params: LocalCliRunParams, args: string[]): LocalCliStreamResult {
+  let resolveUsage!: (u: { promptTokens: number; completionTokens: number }) => void;
+  let rejectUsage!: (err: unknown) => void;
+  const usage = new Promise<{ promptTokens: number; completionTokens: number }>((resolve, reject) => {
+    resolveUsage = resolve;
+    rejectUsage = reject;
+  });
+  usage.catch(() => undefined);
+
+  async function* iterate(): AsyncIterable<string> {
+    let finalUsage = { promptTokens: 0, completionTokens: 0 };
+    try {
+      const stdout = await new Promise<string>((resolve, reject) => {
+        const child = spawn(params.cliPath, args, {
+          cwd: params.cwd || os.homedir(),
+          env: process.env,
+          stdio: ["ignore", "pipe", "pipe"],
+          windowsHide: true
+        });
+        let out = "";
+        let errOut = "";
+        child.stdout.setEncoding("utf8");
+        child.stderr.setEncoding("utf8");
+        child.stdout.on("data", (c: string) => { out += c; });
+        child.stderr.on("data", (c: string) => { errOut = (errOut + c).slice(-1200); });
+        child.once("error", reject);
+        child.once("close", (code) => {
+          if (code !== 0) reject(new Error(`[LocalCLI:antigravity] 退出码 ${code}：${errOut || out}`));
+          else resolve(out);
+        });
+      });
+
+      const parsed = JSON.parse(stdout) as {
+        error?: string;
+        response?: { newConversation?: { conversationId?: string } };
+      };
+      if (parsed.error) throw new Error(`[LocalCLI:antigravity] ${parsed.error}`);
+      const conversationId = parsed.response?.newConversation?.conversationId;
+      if (!conversationId) {
+        throw new Error("[LocalCLI:antigravity] 未返回 conversationId");
+      }
+      if (!params.ephemeral) params.onSessionId?.(conversationId);
+
+      const transcriptPath = path.join(
+        os.homedir(), ".gemini", "antigravity", "brain", conversationId, ".system_generated", "logs", "transcript.jsonl"
+      );
+      const deadline = Date.now() + 120_000;
+      let replyText = "";
+      while (Date.now() < deadline) {
+        if (params.abortSignal?.aborted) break;
+        if (fs.existsSync(transcriptPath)) {
+          const lines = fs.readFileSync(transcriptPath, "utf8").split(/\r?\n/).filter(Boolean);
+          for (let i = lines.length - 1; i >= 0; i--) {
+            try {
+              const evt = JSON.parse(lines[i]) as {
+                type?: string;
+                status?: string;
+                content?: string;
+                tool_calls?: unknown[];
+                input_tokens?: number;
+                cache_read_tokens?: number;
+                output_tokens?: number;
+              };
+              if (evt.type === "PLANNER_RESPONSE" && evt.status === "DONE" && !evt.tool_calls?.length && typeof evt.content === "string" && evt.content.trim()) {
+                replyText = evt.content;
+                finalUsage = {
+                  promptTokens: (evt.input_tokens ?? 0) + (evt.cache_read_tokens ?? 0),
+                  completionTokens: evt.output_tokens ?? 0
+                };
+                break;
+              }
+            } catch {
+              /* 忽略未写完的最后一行 */
+            }
+          }
+          if (replyText) break;
+        }
+        await new Promise((r) => setTimeout(r, 250));
+      }
+      if (!params.abortSignal?.aborted && !replyText.trim()) {
+        throw new Error("[LocalCLI:antigravity] 等待 Antigravity 回复超时，请确认 Antigravity 桌面端已登录并运行");
+      }
+      if (replyText) yield replyText;
+      resolveUsage(finalUsage);
+    } catch (err) {
+      rejectUsage(err);
+      throw err;
+    }
+  }
+
+  return { textStream: iterate(), usage };
 }

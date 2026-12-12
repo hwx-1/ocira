@@ -206,23 +206,22 @@ const AGENT_SPECS: AgentSpec[] = [
     category: "editor",
     binName: "agy",
     probeBinVersion: false,
-    importMode: "detect-only",
-    importHint: "已识别 Antigravity 环境与模型；如需无头调用 Google 模型可安装并导入 Gemini CLI",
+    importMode: "local-cli",
+    importHint: "复用本机 Antigravity（agentapi）登录态与额度，直接支持对话",
     extraLocations: [
       path.join(HOME, ".gemini", "antigravity", "bin", "agy"),
-      path.join(HOME, ".gemini", "antigravity", "bin", "agentapi"),
-      "/Applications/Antigravity.app/Contents/Resources/app/bin/antigravity",
-      "/Applications/Antigravity.app/Contents/MacOS/Antigravity"
+      path.join(HOME, ".gemini", "antigravity", "bin", "agentapi")
     ],
     appLocations: [
       ...macAppPaths("Antigravity.app"),
       ...winLocalAppPaths("Programs\\Antigravity\\Antigravity.exe")
     ],
     catalogModels: [
+      { id: "pro", label: "Antigravity Pro" },
+      { id: "flash", label: "Antigravity Flash" },
+      { id: "flash_lite", label: "Antigravity Flash Lite" },
       { id: "gemini-2.5-pro", label: "Gemini 2.5 Pro" },
-      { id: "gemini-2.5-flash", label: "Gemini 2.5 Flash" },
-      { id: "claude-sonnet-4-6", label: "Claude Sonnet 4.6" },
-      { id: "claude-opus-4-6", label: "Claude Opus 4.6" }
+      { id: "claude-sonnet-4-6", label: "Claude Sonnet 4.6" }
     ]
   },
   {

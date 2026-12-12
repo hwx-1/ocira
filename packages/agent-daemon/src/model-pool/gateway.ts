@@ -820,6 +820,7 @@ export class ModelPoolGateway {
       openclaw: { label: "OpenClaw", contextWindow: 200_000 },
       opencode: { label: "OpenCode", contextWindow: 200_000 },
       "kimi-cli": { label: "Kimi CLI", contextWindow: 128_000 },
+      antigravity: { label: "Antigravity", contextWindow: 1_000_000 },
       ollama: { label: "Ollama", contextWindow: 128_000 },
       "lm-studio": { label: "LM Studio", contextWindow: 128_000 }
     };

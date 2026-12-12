@@ -369,6 +369,25 @@ class DaemonDatabase {
 
       CREATE INDEX IF NOT EXISTS idx_group_messages_group ON group_messages(group_id, id);
 
+      CREATE TABLE IF NOT EXISTS group_board_tasks (
+        id TEXT PRIMARY KEY,
+        group_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        instruction TEXT NOT NULL,
+        publisher TEXT NOT NULL DEFAULT 'user',
+        status TEXT NOT NULL DEFAULT 'open',
+        claimed_by_bot_id TEXT,
+        task_id TEXT,
+        progress TEXT NOT NULL DEFAULT '[]',
+        output TEXT,
+        error TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        completed_at INTEGER
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_group_board_tasks_group ON group_board_tasks(group_id, created_at);
+
       CREATE TABLE IF NOT EXISTS task_followups (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         task_id TEXT NOT NULL,
@@ -1995,6 +2014,7 @@ class DaemonDatabase {
   public deleteGroup(id: string): boolean {
     this.db.prepare("DELETE FROM group_messages WHERE group_id = ?").run(id);
     this.db.prepare("DELETE FROM group_members WHERE group_id = ?").run(id);
+    this.db.prepare("DELETE FROM group_board_tasks WHERE group_id = ?").run(id);
     return this.db.prepare("DELETE FROM groups WHERE id = ?").run(id).changes > 0;
   }
 
@@ -2020,7 +2040,7 @@ class DaemonDatabase {
     groupId: string;
     sender: "user" | "bot" | "system";
     botId: string | null;
-    kind: "text" | "progress" | "result" | "approval";
+    kind: "text" | "progress" | "result" | "approval" | "board";
     content: string;
     taskId: string | null;
     meta?: Record<string, unknown> | null;
@@ -2055,6 +2075,95 @@ class DaemonDatabase {
     return this.db
       .prepare(`${TASK_SELECT} WHERE group_id = ? AND bot_id = ? ORDER BY created_at DESC LIMIT 1`)
       .get(groupId, botId) as TaskRow | undefined;
+  }
+
+  // ---------- 群任务板：发布 / 原子认领 / 阶段性汇报 / 结算 ----------
+
+  public createGroupBoardTask(row: { id: string; groupId: string; title: string; instruction: string; publisher?: string }): GroupBoardTaskRow {
+    const now = Date.now();
+    this.db
+      .prepare(
+        `INSERT INTO group_board_tasks
+          (id, group_id, title, instruction, publisher, status, claimed_by_bot_id, task_id, progress, output, error, created_at, updated_at, completed_at)
+         VALUES (?, ?, ?, ?, ?, 'open', NULL, NULL, '[]', NULL, NULL, ?, ?, NULL)`
+      )
+      .run(row.id, row.groupId, row.title, row.instruction, row.publisher ?? "user", now, now);
+    return this.getGroupBoardTask(row.id)!;
+  }
+
+  public getGroupBoardTask(id: string): GroupBoardTaskRow | undefined {
+    const row = this.db.prepare(`${GROUP_BOARD_TASK_SELECT} WHERE id = ?`).get(id) as GroupBoardTaskRaw | undefined;
+    return row ? parseGroupBoardTask(row) : undefined;
+  }
+
+  public listGroupBoardTasks(groupId: string): GroupBoardTaskRow[] {
+    const rows = this.db
+      .prepare(`${GROUP_BOARD_TASK_SELECT} WHERE group_id = ? ORDER BY created_at ASC`)
+      .all(groupId) as GroupBoardTaskRaw[];
+    return rows.map(parseGroupBoardTask);
+  }
+
+  /** 执行任务（worker task）反查其认领的任务板条目：任务终态时回写任务板状态 */
+  public findGroupBoardTaskByTaskId(taskId: string): GroupBoardTaskRow | undefined {
+    const row = this.db
+      .prepare(`${GROUP_BOARD_TASK_SELECT} WHERE task_id = ? ORDER BY created_at DESC LIMIT 1`)
+      .get(taskId) as GroupBoardTaskRaw | undefined;
+    return row ? parseGroupBoardTask(row) : undefined;
+  }
+
+  /** 定向认领：条件 UPDATE 即互斥锁，同一条任务只会被一个 Bot 认领成功 */
+  public claimGroupBoardTask(id: string, botId: string, taskId?: string | null): boolean {
+    return (
+      this.db
+        .prepare(
+          `UPDATE group_board_tasks SET status = 'claimed', claimed_by_bot_id = ?, task_id = ?, updated_at = ?
+           WHERE id = ? AND status = 'open' AND claimed_by_bot_id IS NULL`
+        )
+        .run(botId, taskId ?? null, Date.now(), id).changes === 1
+    );
+  }
+
+  /** 自动认领群内最早一条未认领任务（先到先得） */
+  public claimNextGroupBoardTask(groupId: string, botId: string, taskId?: string | null): GroupBoardTaskRow | undefined {
+    const tx = this.db.transaction((): GroupBoardTaskRow | undefined => {
+      const next = this.db
+        .prepare(
+          "SELECT id FROM group_board_tasks WHERE group_id = ? AND status = 'open' AND claimed_by_bot_id IS NULL ORDER BY created_at ASC LIMIT 1"
+        )
+        .get(groupId) as { id: string } | undefined;
+      if (!next) return undefined;
+      return this.claimGroupBoardTask(next.id, botId, taskId) ? this.getGroupBoardTask(next.id) : undefined;
+    });
+    return tx();
+  }
+
+  public appendGroupBoardTaskProgress(id: string, entry: GroupBoardTaskProgress): GroupBoardTaskRow | undefined {
+    const row = this.getGroupBoardTask(id);
+    if (!row) return undefined;
+    const progress = [...row.progress, entry];
+    this.db.prepare("UPDATE group_board_tasks SET progress = ?, updated_at = ? WHERE id = ?").run(JSON.stringify(progress), Date.now(), id);
+    return this.getGroupBoardTask(id);
+  }
+
+  /** 结算任务板条目；仅未终态（open / claimed）可写，避免重复结算覆盖真实结果 */
+  public finishGroupBoardTask(
+    id: string,
+    status: "completed" | "failed" | "cancelled",
+    output?: string | null,
+    error?: string | null
+  ): GroupBoardTaskRow | undefined {
+    const now = Date.now();
+    const changed = this.db
+      .prepare(
+        `UPDATE group_board_tasks SET status = ?, output = ?, error = ?, updated_at = ?, completed_at = ?
+         WHERE id = ? AND status IN ('open', 'claimed')`
+      )
+      .run(status, output ?? null, error ?? null, now, now, id).changes;
+    return changed === 1 ? this.getGroupBoardTask(id) : undefined;
+  }
+
+  public deleteGroupBoardTask(id: string): boolean {
+    return this.db.prepare("DELETE FROM group_board_tasks WHERE id = ?").run(id).changes > 0;
   }
 
   // ---------- Worker：身份 / 指令队列（可覆盖） / 邮箱（只追加） / 审计 ----------
@@ -2550,6 +2659,51 @@ class DaemonDatabase {
 const TASK_SELECT =
   "SELECT id, prompt, title, require_plan_approval as requirePlanApproval, untrusted_event as untrustedEvent, workspace_path as workspacePath, status, isolation, worktree_path as worktreePath, branch_name as branchName, base_ref as baseRef, worktree_state as worktreeState, round, priority, claimed_by as claimedBy, parent_task_id as parentTaskId, claim_mode as claimMode, expert_id as expertId, attachment_ids as attachmentIdsJson, group_id as groupId, bot_id as botId, worker_id as workerId, extra_roots as extraRootsJson, archived_at as archivedAt, created_at as createdAt, updated_at as updatedAt FROM tasks";
 
+const GROUP_BOARD_TASK_SELECT =
+  "SELECT id, group_id as groupId, title, instruction, publisher, status, claimed_by_bot_id as claimedByBotId, task_id as taskId, progress, output, error, created_at as createdAt, updated_at as updatedAt, completed_at as completedAt FROM group_board_tasks";
+
+/** 任务板条目的阶段性汇报（群消息与任务详情共用） */
+export interface GroupBoardTaskProgress {
+  phase: string;
+  summary: string;
+  percent?: number;
+  timestamp: number;
+}
+
+export type GroupBoardTaskStatus = "open" | "claimed" | "completed" | "failed" | "cancelled";
+
+export interface GroupBoardTaskRow {
+  id: string;
+  groupId: string;
+  title: string;
+  instruction: string;
+  /** 发布者：user 或 Bot ID */
+  publisher: string;
+  status: GroupBoardTaskStatus;
+  claimedByBotId: string | null;
+  /** 认领后绑定的执行任务（worker task） */
+  taskId: string | null;
+  progress: GroupBoardTaskProgress[];
+  output: string | null;
+  error: string | null;
+  createdAt: number;
+  updatedAt: number;
+  completedAt: number | null;
+}
+
+type GroupBoardTaskRaw = Omit<GroupBoardTaskRow, "progress"> & { progress: string };
+
+function parseGroupBoardTask(row: GroupBoardTaskRaw): GroupBoardTaskRow {
+  let progress: GroupBoardTaskProgress[] = [];
+  try {
+    const parsed = JSON.parse(row.progress) as unknown;
+    if (Array.isArray(parsed)) progress = parsed as GroupBoardTaskProgress[];
+  } catch {
+    progress = [];
+  }
+  return { ...row, progress };
+}
+
 export interface TaskRow {
   id: string;
   prompt: string;
@@ -2681,7 +2835,7 @@ export interface GroupMessageRow {
   groupId: string;
   sender: "user" | "bot" | "system";
   botId: string | null;
-  kind: "text" | "progress" | "result" | "approval";
+  kind: "text" | "progress" | "result" | "approval" | "board";
   content: string;
   taskId: string | null;
   meta: Record<string, unknown> | null;

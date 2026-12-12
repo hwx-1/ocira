@@ -89,6 +89,14 @@ describe("local-cli-runner 会话持久化与续聊参数", () => {
       args: ["-p", "第二轮", "--output-format", "stream-json", "--session", "kimi_1"],
       mode: "kimi-json"
     });
+
+    // 7. Antigravity (agentapi)
+    expect(buildLocalCliCommand({
+      cliKind: "antigravity", cliPath: "agentapi", model: "flash", messages, ephemeral: false
+    })).toEqual({
+      args: ["new-conversation", "--model=flash", expect.stringContaining("第二轮")],
+      mode: "antigravity-agentapi"
+    });
   });
 
   it("ephemeral 探测模式不写入客户端会话列表", () => {

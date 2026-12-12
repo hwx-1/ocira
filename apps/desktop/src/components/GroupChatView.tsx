@@ -7,6 +7,7 @@ import {
   EyeOff,
   GitBranch,
   LayoutGrid,
+  ListChecks,
   Loader2,
   MessageSquare,
   Pencil,
@@ -25,6 +26,7 @@ import { shouldSendPrompt } from "../lib/shortcuts";
 import { WorkerDrawer } from "./WorkerDrawer";
 import { RunsPanel } from "./RunsPanel";
 import { GroupVisualBoard } from "./visual/GroupVisualBoard";
+import { GroupBoardPanel } from "./GroupBoardPanel";
 import { GroupCreateDialog, GroupMembersDialog } from "./GroupDialogs";
 import { BotAvatar } from "./BotAvatar";
 import {
@@ -142,8 +144,8 @@ export function GroupChatView({ collab, projects, approvals, approvalBusy, onRes
   const { prefs } = usePrefs();
   const [activeId, setActiveId] = useState<string | null>(null);
   const [mode, setMode] = useState<"chat" | "runs">("chat");
-  const [groupView, setGroupView] = useState<"messages" | "visual">("messages");
-  const [sendMode, setSendMode] = useState<"chat" | "task">("chat");
+  const [groupView, setGroupView] = useState<"messages" | "visual" | "board">("messages");
+  const [sendMode, setSendMode] = useState<"chat" | "task" | "board">("chat");
   const [showProgress, setShowProgress] = useState(true);
   const [creating, setCreating] = useState(false);
   const [membersOpen, setMembersOpen] = useState(false);
@@ -163,6 +165,7 @@ export function GroupChatView({ collab, projects, approvals, approvalBusy, onRes
   const active = collab.groups.find((g) => g.id === activeId) ?? null;
   const messages = activeId ? collab.messages[activeId] ?? [] : [];
   const statuses = activeId ? collab.statuses[activeId] ?? [] : [];
+  const boardTasks = activeId ? collab.boardTasks[activeId] ?? [] : [];
   const groupWorkers = useMemo(
     () => (activeId ? collab.workers.filter((w) => w.groupId === activeId) : []),
     [collab.workers, activeId]
@@ -276,7 +279,7 @@ export function GroupChatView({ collab, projects, approvals, approvalBusy, onRes
       });
       setText("");
       setReplyTo(null);
-      if (sendMode === "task") void collab.refreshWorkers().catch(() => undefined);
+      if (sendMode !== "chat") void collab.refreshWorkers().catch(() => undefined);
     } catch (err) {
       setSendError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -295,7 +298,7 @@ export function GroupChatView({ collab, projects, approvals, approvalBusy, onRes
     const metaReply = m.meta?.replyTo as { id?: number; author?: string; snippet?: string } | undefined;
 
     if (m.kind === "text" && m.sender === "user") {
-      const msgMode = m.meta?.mode === "chat" ? "chat" : m.meta?.mode === "task" ? "task" : null;
+      const msgMode = m.meta?.mode === "chat" ? "chat" : m.meta?.mode === "task" ? "task" : m.meta?.mode === "board" ? "board" : null;
       return (
         <div className="group mx-auto flex w-full max-w-[780px] flex-col items-end gap-1" key={m.id}>
           {metaReply?.snippet && (
@@ -320,7 +323,7 @@ export function GroupChatView({ collab, projects, approvals, approvalBusy, onRes
           <div className="flex items-center gap-1.5 pr-1 text-[10.5px] text-fg-faint">
             {msgMode && (
               <span className="rounded-full bg-subtle px-1.5 py-px text-[10px]">
-                {msgMode === "chat" ? "讨论" : "派活"}
+                {msgMode === "chat" ? "讨论" : msgMode === "board" ? "认领" : "派活"}
               </span>
             )}
             <span>{relativeTime(m.createdAt)}</span>
@@ -385,6 +388,33 @@ export function GroupChatView({ collab, projects, approvals, approvalBusy, onRes
           <span className="flex-none font-semibold text-fg">{bot?.name ?? "机器人"}</span>
           <span className="min-w-0 flex-1 truncate">{m.content}</span>
           <span className="shrink-0 text-[11px] text-fg-faint">{relativeTime(m.createdAt)}</span>
+        </div>
+      );
+    }
+
+    if (m.kind === "board") {
+      const action = m.meta?.boardAction;
+      const boardTitle = typeof m.meta?.boardTitle === "string" ? m.meta.boardTitle : "";
+      const percent = typeof m.meta?.percent === "number" ? `${m.meta.percent}%` : "";
+      const output = typeof m.meta?.result === "string" ? m.meta.result : "";
+      const tone = action === "failed" || action === "cancelled" ? "text-red" : action === "completed" ? "text-green" : "text-fg-muted";
+      return (
+        <div className="mx-auto my-0.5 flex w-full max-w-[780px] items-start gap-1.5 rounded-lg border border-line bg-subtle/60 px-2.5 py-1.5 text-xs" key={m.id}>
+          <BotAvatar avatar={bot?.avatar} size="sm" title={bot?.name} />
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-1.5">
+              <span className="flex-none font-semibold text-fg">
+                {m.sender === "system" ? "任务板" : bot?.name ?? "机器人"}
+              </span>
+              {boardTitle && <span className={`min-w-0 truncate ${tone}`}>{boardTitle}</span>}
+              {percent && <span className="shrink-0 text-[10.5px] text-fg-faint">{percent}</span>}
+              <span className="ml-auto shrink-0 text-[10.5px] text-fg-faint">{relativeTime(m.createdAt)}</span>
+            </div>
+            <div className="mt-0.5 whitespace-pre-wrap break-words text-fg-muted">{m.content}</div>
+            {output && (
+              <p className="mt-1 max-h-40 overflow-y-auto leading-6 whitespace-pre-wrap break-words text-fg">{output}</p>
+            )}
+          </div>
         </div>
       );
     }
@@ -604,6 +634,21 @@ export function GroupChatView({ collab, projects, approvals, approvalBusy, onRes
                     <LayoutGrid size={11} />
                     <span>协作视图</span>
                   </button>
+                  <button
+                    type="button"
+                    className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 transition-colors ${
+                      groupView === "board" ? "bg-surface font-medium text-fg" : "text-fg-muted hover:text-fg"
+                    }`}
+                    onClick={() => setGroupView("board")}
+                  >
+                    <ListChecks size={11} />
+                    <span>任务板</span>
+                    {boardTasks.some((t) => t.status === "open") && (
+                      <span className="rounded-full bg-accent/15 px-1 text-[10px] text-accent">
+                        {boardTasks.filter((t) => t.status === "open").length}
+                      </span>
+                    )}
+                  </button>
                 </div>
                 <button
                   type="button"
@@ -697,7 +742,7 @@ export function GroupChatView({ collab, projects, approvals, approvalBusy, onRes
                 </div>
               )}
 
-              {/* 消息流或协作可视化视图 */}
+              {/* 消息流 / 协作可视化视图 / 任务板 */}
               {groupView === "visual" ? (
                 <GroupVisualBoard
                   group={active}
@@ -707,6 +752,28 @@ export function GroupChatView({ collab, projects, approvals, approvalBusy, onRes
                   messages={messages}
                   openWorkerId={collab.openWorkerId}
                   onOpenWorker={(workerId) => void collab.openWorker(workerId)}
+                  onOpenTask={onOpenTask}
+                />
+              ) : groupView === "board" ? (
+                <GroupBoardPanel
+                  tasks={boardTasks}
+                  bots={collab.bots}
+                  disabled={disabled}
+                  onCreate={async (tasks) => {
+                    await collab.createBoardTasks(active.id, tasks);
+                  }}
+                  onCancel={async (boardTaskId) => {
+                    await collab.cancelBoardTask(active.id, boardTaskId);
+                  }}
+                  onDelete={async (boardTaskId) => {
+                    await collab.deleteBoardTask(active.id, boardTaskId);
+                  }}
+                  onDispatch={async () => {
+                    await collab.sendGroupMessage(active.id, "请从群任务板认领一条与你职责最匹配的任务，执行并在群里汇报进展。", {
+                      mode: "board"
+                    });
+                    void collab.refreshWorkers().catch(() => undefined);
+                  }}
                   onOpenTask={onOpenTask}
                 />
               ) : (
@@ -797,7 +864,9 @@ export function GroupChatView({ collab, projects, approvals, approvalBusy, onRes
                     placeholder={
                       sendMode === "chat"
                         ? "在群里发起讨论，输入 @ 指定成员（如 @all 或某个 Bot）…"
-                        : "向群里派发代码/命令任务（每个 Bot 自动在独立 worktree 中并行开工）…"
+                        : sendMode === "board"
+                          ? "让群内 Bot 各自从任务板认领一条任务并执行（先在「任务板」发布任务）…"
+                          : "向群里派发代码/命令任务（每个 Bot 自动在独立 worktree 中并行开工）…"
                     }
                     value={text}
                     disabled={disabled}
@@ -866,6 +935,19 @@ export function GroupChatView({ collab, projects, approvals, approvalBusy, onRes
                         <Zap size={11} />
                         <span>并行派活</span>
                       </button>
+                      <button
+                        type="button"
+                        className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 font-medium transition-colors ${
+                          sendMode === "board"
+                            ? "bg-surface text-fg shadow-2xs"
+                            : "text-fg-muted hover:text-fg"
+                        }`}
+                        title="任务板认领：每个目标 Bot 先从任务板认领一条任务（先到先得），再在独立 worktree 执行并向群里汇报"
+                        onClick={() => setSendMode("board")}
+                      >
+                        <ListChecks size={11} />
+                        <span>任务板认领</span>
+                      </button>
                     </div>
 
                     {/* 快捷 @ 按钮 */}
@@ -888,7 +970,9 @@ export function GroupChatView({ collab, projects, approvals, approvalBusy, onRes
                       type="button"
                       className="flex h-[30px] w-[30px] shrink-0 items-center justify-center rounded-full bg-accent text-accent-contrast hover:opacity-90 disabled:bg-active disabled:text-fg-faint"
                       disabled={!text.trim() || sending || disabled}
-                      title={sendMode === "chat" ? "发送群聊讨论" : "派发并行任务"}
+                      title={
+                        sendMode === "chat" ? "发送群聊讨论" : sendMode === "board" ? "让 Bot 认领任务板任务" : "派发并行任务"
+                      }
                       onClick={() => void submit()}
                     >
                       {sending ? <Loader2 size={14} className="animate-spin" /> : <Send size={14} />}

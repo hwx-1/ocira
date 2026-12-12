@@ -22,6 +22,7 @@ import {
   type ChatMessageView,
   type ChatSendInput,
   type GroupInfo,
+  type GroupBoardTaskView,
   type GroupMemberState,
   type MailboxMessage,
   type RunDetail,
@@ -42,6 +43,7 @@ import { daemonConfig } from "../config.js";
 import {
   daemonDb,
   type BotRow,
+  type GroupBoardTaskRow,
   type GroupRow,
   type MailboxMessageRow,
   type RunRow,
@@ -137,6 +139,7 @@ import {
   saveBotSkill
 } from "../system/bot-store.js";
 import { BOT_TEMPLATES, buildBotFirstRunRules, buildStructuredSoul, findBotTemplate } from "../system/bot-templates.js";
+import { GROUP_BOARD_PROMPT_MARK, buildGroupBoardPrompt, createGroupBoardTools } from "../system/group-board.js";
 import { buildDirectives } from "../system/directives.js";
 import { createEntry, deleteEntry, listDir, openExternal, readFile, renameEntry, writeFile } from "../system/fs-ops.js";
 import { buildAccountOverview } from "../system/account.js";
@@ -536,7 +539,12 @@ export class DaemonControlHub {
       broadcast: (event) => this.broadcast(event),
       prepareExecution: async ({ taskId }) => {
         const task = daemonDb.getTask(taskId);
-        if (!task || task.isolation !== "worktree" || task.worktreePath) return;
+        if (!task) return;
+        // 任务板模式：把最新任务板快照与认领规则注入每个执行节点，避免主控拆解时丢掉「先认领再执行」
+        const boardPrefix = task.groupId && this.isGroupBoardTask(taskId) ? buildGroupBoardPrompt(task.groupId) : "";
+        if (task.isolation !== "worktree" || task.worktreePath) {
+          return boardPrefix ? { promptPrefix: boardPrefix } : undefined;
+        }
         const worktree = createWorktree(task.workspacePath, task.workerId ?? taskId);
         daemonDb.attachTaskWorktree(taskId, worktree);
         if (task.workerId) daemonDb.attachWorkerWorktree(task.workerId, worktree);
@@ -548,7 +556,7 @@ export class DaemonControlHub {
           branch: worktree.branch,
           baseRef: worktree.baseRef
         });
-        return { workspaceRoot: worktree.worktreePath };
+        return { workspaceRoot: worktree.worktreePath, promptPrefix: boardPrefix || undefined };
       },
       reviewPlan: async ({ taskId, round, plan, abortSignal }) => {
         const task = daemonDb.getTask(taskId);
@@ -687,6 +695,23 @@ export class DaemonControlHub {
         return Object.fromEntries(
           Object.entries(tools).map(([name, entry]) => [name, countToolCalls(entry, taskId, name, primary)])
         ) as Record<SystemToolName, any>;
+      },
+      // 群任务板工具与专家能力包无关：仅任务板模式派发的任务开放认领 / 汇报，避免「并行派活」被任务板带偏
+      getExtraTools: (taskId) => {
+        const task = daemonDb.getTask(taskId);
+        if (!task?.groupId || !task.botId) return {};
+        const bot = daemonDb.getBot(task.botId);
+        if (!bot) return {};
+        if (!this.isGroupBoardTask(taskId)) return {};
+        const groupId = task.groupId;
+        return createGroupBoardTools({
+          taskId,
+          groupId,
+          botId: bot.id,
+          botName: bot.name,
+          appendMessage: (row) => this.appendGroupBoardMessage({ groupId, ...row }),
+          boardUpdated: (boardTask) => this.emitBoardUpdated(boardTask)
+        });
       }
     });
     // DeepSeek Harness「万物皆可插件」：12 类内置核心能力作为独立插件挂载到同一 Harness；
@@ -1108,7 +1133,78 @@ export class DaemonControlHub {
       const label = status === "completed" ? "任务完成" : status === "cancelled" ? "任务已取消" : "任务失败";
       const result = status === "completed" ? daemonDb.getLatestTaskOutput(taskId)?.trim().slice(-6_000) : undefined;
       post("result", label, { status, result });
+      // Bot 未显式结算任务板条目时，按任务终态兜底回写，保证「认领 → 汇报 → 结算」闭环不悬挂
+      const boardTask = daemonDb.findGroupBoardTaskByTaskId(taskId);
+      if (boardTask && boardTask.status === "claimed") {
+        const settled = daemonDb.finishGroupBoardTask(
+          boardTask.id,
+          status === "completed" ? "completed" : "failed",
+          result ?? null,
+          status === "completed" ? null : label
+        );
+        if (settled) this.emitBoardUpdated(settled);
+      }
+    } else if (type === "ephemeral.agent_created") {
+      post("progress", `临时子 Agent 已创建：${String(event.name ?? "子 Agent")}（${String(event.role ?? "worker")}）`, { status: "running" });
+    } else if (type === "ephemeral.task_published") {
+      post("progress", `子任务已发布到任务板：${String(event.title ?? "")}`, { status: "running" });
+    } else if (type === "ephemeral.task_claimed") {
+      post("progress", `${String(event.agentName ?? "子 Agent")} 认领了子任务 ${String(event.boardTaskId ?? "")}`, { status: "running" });
+    } else if (type === "ephemeral.progress") {
+      const percent = typeof event.percent === "number" ? `（${event.percent}%）` : "";
+      post("progress", `${String(event.agentName ?? "子 Agent")} 汇报【${String(event.phase ?? "进展")}】${percent}：${String(event.summary ?? "")}`, {
+        status: "running"
+      });
+    } else if (type === "ephemeral.task_finished") {
+      const status = String(event.status ?? "failed");
+      const summary = typeof event.outputSummary === "string" ? event.outputSummary : String(event.error ?? "");
+      post("progress", `${String(event.agentName ?? "子 Agent")} 的子任务${status === "completed" ? "完成" : "未完成"}：${summary}`.trim(), {
+        status: status === "completed" ? "completed" : "failed"
+      });
+    } else if (type === "ephemeral.swarm_destroyed") {
+      post("progress", `临时 Agent 池已清理（${Number(event.destroyedCount ?? 0)} 个）：${String(event.reason ?? "")}`, { status: "running" });
     }
+  }
+
+  /** 任务是否以「任务板模式」派发：首轮执行提示词带任务板标记 */
+  private isGroupBoardTask(taskId: string): boolean {
+    return Boolean(daemonDb.getTaskRound(taskId, 1)?.prompt.includes(GROUP_BOARD_PROMPT_MARK));
+  }
+
+  /** 任务板卡片落群（持久化 + 广播），Bot 认领 / 汇报工具与任务板 RPC 共用 */
+  private appendGroupBoardMessage(row: {
+    groupId: string;
+    sender: "bot" | "system";
+    botId: string | null;
+    content: string;
+    taskId: string | null;
+    meta: Record<string, unknown>;
+  }) {
+    const message = daemonDb.appendGroupMessage({ ...row, kind: "board" });
+    this.emit({ type: "group.message", groupId: row.groupId, message });
+  }
+
+  private boardTaskView(row: GroupBoardTaskRow): GroupBoardTaskView {
+    return {
+      id: row.id,
+      groupId: row.groupId,
+      title: row.title,
+      instruction: row.instruction,
+      publisher: row.publisher,
+      status: row.status,
+      claimedByBotId: row.claimedByBotId,
+      taskId: row.taskId,
+      progress: row.progress,
+      output: row.output,
+      error: row.error,
+      createdAt: row.createdAt,
+      updatedAt: row.updatedAt,
+      completedAt: row.completedAt
+    };
+  }
+
+  private emitBoardUpdated(task: GroupBoardTaskRow) {
+    this.emit({ type: "group.board.updated", groupId: task.groupId, task: this.boardTaskView(task) });
   }
 
   /** 成员状态事实来源：最近一次群派发任务的状态 + 挂起审批 */
@@ -2765,13 +2861,74 @@ export class DaemonControlHub {
               return { botId, taskId: task?.id ?? null, status: this.groupMemberStateOf(task), updatedAt: task?.updatedAt ?? 0 };
             });
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: members }));
+          } else if (method === "group.board.list") {
+            const groupId = String(params.groupId || "");
+            if (!daemonDb.getGroup(groupId)) throw new Error("群聊不存在");
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: daemonDb.listGroupBoardTasks(groupId).map((task) => this.boardTaskView(task)) }));
+          } else if (method === "group.board.create") {
+            const groupId = String(params.groupId || "");
+            if (!daemonDb.getGroup(groupId)) throw new Error("群聊不存在");
+            const items = Array.isArray(params.tasks) ? params.tasks : [params];
+            const created: GroupBoardTaskView[] = [];
+            for (const item of items) {
+              const record = (item ?? {}) as Record<string, unknown>;
+              const title = String(record.title ?? "").trim();
+              const instruction = String(record.instruction ?? "").trim();
+              if (!title || !instruction) throw new Error("任务标题与指令不能为空");
+              const task = daemonDb.createGroupBoardTask({
+                id: `bt_${randomUUID().slice(0, 8)}`,
+                groupId,
+                title: title.slice(0, 120),
+                instruction: instruction.slice(0, 8000),
+                publisher: "user"
+              });
+              this.appendGroupBoardMessage({
+                groupId,
+                sender: "system",
+                botId: null,
+                content: `发布了任务：${task.title}`,
+                taskId: null,
+                meta: { boardTaskId: task.id, boardAction: "published", boardTitle: task.title }
+              });
+              this.emitBoardUpdated(task);
+              created.push(this.boardTaskView(task));
+            }
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { tasks: created } }));
+          } else if (method === "group.board.cancel") {
+            const boardTaskId = String(params.boardTaskId || "");
+            const existing = daemonDb.getGroupBoardTask(boardTaskId);
+            if (!existing) throw new Error("任务不存在");
+            const cancelled = daemonDb.finishGroupBoardTask(boardTaskId, "cancelled", null, "用户取消");
+            if (cancelled) {
+              this.appendGroupBoardMessage({
+                groupId: cancelled.groupId,
+                sender: "system",
+                botId: null,
+                content: `任务已取消：${cancelled.title}`,
+                taskId: null,
+                meta: { boardTaskId: cancelled.id, boardAction: "cancelled", boardTitle: cancelled.title }
+              });
+              this.emitBoardUpdated(cancelled);
+            }
+            ws.send(
+              JSON.stringify({ jsonrpc: "2.0", id, result: { cancelled: Boolean(cancelled), task: cancelled ? this.boardTaskView(cancelled) : null } })
+            );
+          } else if (method === "group.board.delete") {
+            const boardTaskId = String(params.boardTaskId || "");
+            const existing = daemonDb.getGroupBoardTask(boardTaskId);
+            if (!existing) throw new Error("任务不存在");
+            const deleted = daemonDb.deleteGroupBoardTask(boardTaskId);
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { deleted, groupId: existing.groupId, boardTaskId } }));
           } else if (method === "group.send") {
             const groupId = String(params.groupId || "");
             const group = daemonDb.getGroup(groupId);
             if (!group) throw new Error("群聊不存在");
             const content = String(params.content || "").trim();
             if (!content) throw new Error("消息内容不能为空");
-            const mode: "chat" | "task" = params.mode === "chat" ? "chat" : "task";
+            const mode: "chat" | "task" | "board" = params.mode === "chat" ? "chat" : params.mode === "board" ? "board" : "task";
+            if (mode === "board" && daemonDb.listGroupBoardTasks(groupId).length === 0) {
+              throw new Error("任务板还没有任务，请先在任务板发布任务");
+            }
             const replyToId = typeof params.replyToId === "number" && Number.isFinite(params.replyToId)
               ? params.replyToId
               : null;
@@ -2837,12 +2994,15 @@ export class DaemonControlHub {
             } else {
               const groupCtx = buildBotGroupContext(groupId);
               const quoteBlock = replyTarget && replySnippet ? `【用户引用了 ${replyAuthor} 的消息】\n${replySnippet}` : "";
+              // 任务板模式：每个 Bot 各自从任务板认领一条任务执行，避免全员重复做同一件事
+              const boardBlock = mode === "board" ? buildGroupBoardPrompt(groupId) : "";
               const dispatches: { botId: string; botName: string; workerId: string; taskId: string; status: string }[] = [];
               for (const bot of targets) {
                 try {
                   const effectivePrompt = [
                     loadBotPrompt(bot, { projectPath: group.project_path, groupContext: groupCtx, instruction: content }),
                     quoteBlock,
+                    boardBlock,
                     buildDirectives()
                   ].filter(Boolean).join("\n\n");
                   // 每个 bot 一个 worker：强制独立 worktree（不共享、不落主工作区），首条指令即第 1 轮
@@ -2871,7 +3031,7 @@ export class DaemonControlHub {
                   dispatches.push({ botId: bot.id, botName: bot.name, workerId: "", taskId: "", status: "failed" });
                 }
               }
-              ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { groupId, messageId: userMsg.id, mode: "task", dispatches } }));
+              ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { groupId, messageId: userMsg.id, mode, dispatches } }));
             }
           } else if (method === "worker.list") {
             const workers = daemonDb

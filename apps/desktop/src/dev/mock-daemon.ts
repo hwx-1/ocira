@@ -296,7 +296,14 @@ interface MockRun {
   createdAt: number; startedAt: number | null; finishedAt: number | null; updatedAt: number;
 }
 interface MockGroup { id: string; name: string; projectPath: string; isolation: "local" | "worktree"; memberIds: string[]; createdAt: number; updatedAt: number }
-interface MockGroupMessage { id: number; groupId: string; sender: "user" | "bot" | "system"; botId: string | null; kind: "text" | "progress" | "result" | "approval"; content: string; taskId: string | null; meta: Record<string, unknown> | null; createdAt: number }
+interface MockGroupMessage { id: number; groupId: string; sender: "user" | "bot" | "system"; botId: string | null; kind: "text" | "progress" | "result" | "approval" | "board"; content: string; taskId: string | null; meta: Record<string, unknown> | null; createdAt: number }
+interface MockBoardTask {
+  id: string; groupId: string; title: string; instruction: string; publisher: string;
+  status: "open" | "claimed" | "completed" | "failed" | "cancelled";
+  claimedByBotId: string | null; taskId: string | null;
+  progress: { phase: string; summary: string; percent?: number; timestamp: number }[];
+  output: string | null; error: string | null; createdAt: number; updatedAt: number; completedAt: number | null;
+}
 
 const bots: MockBot[] = [
   { id: "bot_demo01", name: "前端审查官", avatar: "\u{1F3A8}", expertId: "backend-expert", persona: "只负责界面实现与样式规格落地，输出结构化变更清单。", preferredModelId: null, directory: "~/.myagent/bots/demo01", projectPath: "/Users/dev/projects/fitness-tracker", enabled: true, approvalMode: "manual", createdBy: "owner", createdAt: now - 3_600_000, updatedAt: now - 3_600_000 },
@@ -320,6 +327,12 @@ const groups: MockGroup[] = [
 let groupMsgSeq = 0;
 const groupMessages: MockGroupMessage[] = [];
 const groupTaskMap = new Map<string, { groupId: string; botId: string }>();
+const boardTasks: MockBoardTask[] = [];
+
+function emitBoard(task: MockBoardTask) {
+  const payload = eventEnvelope({ type: "group.board.updated", groupId: task.groupId, task });
+  for (const s of sockets) s.onmessage?.({ data: payload });
+}
 
 function postGroupMessage(groupId: string, sender: "user" | "bot" | "system", botId: string | null, kind: MockGroupMessage["kind"], content: string, taskId: string | null, meta: Record<string, unknown> | null = null) {
   const message: MockGroupMessage = { id: ++groupMsgSeq, groupId, sender, botId, kind, content, taskId, meta, createdAt: Date.now() };
@@ -1816,6 +1829,64 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
       return [];
     case "group.members":
       return mockMemberStatuses(String(params.groupId ?? ""));
+    case "group.board.list":
+      return boardTasks.filter((t) => t.groupId === String(params.groupId ?? ""));
+    case "group.board.create": {
+      const groupId = String(params.groupId ?? "");
+      if (!groups.some((g) => g.id === groupId)) throw new Error("群聊不存在");
+      const items = (Array.isArray(params.tasks) ? params.tasks : [params]) as Record<string, unknown>[];
+      const created = items.map((item) => {
+        const task: MockBoardTask = {
+          id: `bt_mock${Math.random().toString(36).slice(2, 8)}`,
+          groupId,
+          title: String(item.title ?? "").trim(),
+          instruction: String(item.instruction ?? "").trim(),
+          publisher: "user",
+          status: "open",
+          claimedByBotId: null,
+          taskId: null,
+          progress: [],
+          output: null,
+          error: null,
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+          completedAt: null
+        };
+        if (!task.title || !task.instruction) throw new Error("任务标题与指令不能为空");
+        boardTasks.push(task);
+        postGroupMessage(groupId, "system", null, "board", `发布了任务：${task.title}`, null, {
+          boardTaskId: task.id,
+          boardAction: "published",
+          boardTitle: task.title
+        });
+        emitBoard(task);
+        return task;
+      });
+      return { tasks: created };
+    }
+    case "group.board.cancel": {
+      const task = boardTasks.find((t) => t.id === String(params.boardTaskId ?? ""));
+      if (!task) throw new Error("任务不存在");
+      if (task.status === "open" || task.status === "claimed") {
+        task.status = "cancelled";
+        task.error = "用户取消";
+        task.completedAt = Date.now();
+        task.updatedAt = Date.now();
+        postGroupMessage(task.groupId, "system", null, "board", `任务已取消：${task.title}`, null, {
+          boardTaskId: task.id,
+          boardAction: "cancelled",
+          boardTitle: task.title
+        });
+        emitBoard(task);
+      }
+      return { cancelled: true, task };
+    }
+    case "group.board.delete": {
+      const index = boardTasks.findIndex((t) => t.id === String(params.boardTaskId ?? ""));
+      if (index < 0) throw new Error("任务不存在");
+      const [removed] = boardTasks.splice(index, 1);
+      return { deleted: true, groupId: removed.groupId, boardTaskId: removed.id };
+    }
     case "group.send": {
       const groupId = String(params.groupId ?? "");
       const g = groups.find((x) => x.id === groupId);
@@ -1829,6 +1900,54 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
       if (!targets.length) throw new Error("这条消息的 Bot 已暂停，请先启用");
       const userMsg = postGroupMessage(groupId, "user", null, "text", content, null);
       const dispatches: { botId: string; botName: string; taskId: string; status: string }[] = [];
+      if (params.mode === "board") {
+        // 任务板模式：每个目标 Bot 各自认领一条任务，并在群里汇报进展与产出
+        const open = boardTasks.filter((t) => t.groupId === groupId && t.status === "open");
+        if (open.length === 0) throw new Error("任务板还没有任务，请先在任务板发布任务");
+        targets.forEach((bot, i) => {
+          const boardTask = open.shift();
+          if (!boardTask) return;
+          const taskId = `task_mock${Math.random().toString(36).slice(2, 8)}`;
+          boardTask.status = "claimed";
+          boardTask.claimedByBotId = bot.id;
+          boardTask.taskId = taskId;
+          boardTask.updatedAt = Date.now();
+          postGroupMessage(groupId, "bot", bot.id, "board", `${bot.name} 认领了任务：${boardTask.title}`, taskId, {
+            boardTaskId: boardTask.id,
+            boardAction: "claimed",
+            boardTitle: boardTask.title
+          });
+          emitBoard(boardTask);
+          dispatches.push({ botId: bot.id, botName: bot.name, taskId, status: "accepted" });
+          setTimeout(() => {
+            const entry = { phase: "核心实现", summary: `已完成「${boardTask.title}」的主要改动`, percent: 60, timestamp: Date.now() };
+            boardTask.progress = [...boardTask.progress, entry];
+            boardTask.updatedAt = Date.now();
+            postGroupMessage(groupId, "bot", bot.id, "board", `【${entry.phase}】${entry.summary}`, taskId, {
+              boardTaskId: boardTask.id,
+              boardAction: "progress",
+              boardTitle: boardTask.title,
+              phase: entry.phase,
+              percent: entry.percent
+            });
+            emitBoard(boardTask);
+          }, 900 + i * 300);
+          setTimeout(() => {
+            boardTask.status = "completed";
+            boardTask.output = `已完成「${boardTask.title}」，自测通过。`;
+            boardTask.completedAt = Date.now();
+            boardTask.updatedAt = Date.now();
+            postGroupMessage(groupId, "bot", bot.id, "board", `完成任务：${boardTask.title}`, taskId, {
+              boardTaskId: boardTask.id,
+              boardAction: "completed",
+              boardTitle: boardTask.title,
+              result: boardTask.output
+            });
+            emitBoard(boardTask);
+          }, 2200 + i * 300);
+        });
+        return { groupId, messageId: userMsg.id, mode: "board", dispatches };
+      }
       targets.forEach((bot, i) => {
         const taskId = `task_mock${Math.random().toString(36).slice(2, 8)}`;
         const task: MockTask = {

@@ -60,12 +60,11 @@ function loadExtraRoots(): string[] {
   }
 }
 
-/** 左下角账户芯片：显示云账户算力点余额 */
+/** 左下角账户芯片：显示云账户状态 */
 function computeChip(): string {
   const session = loadCloudSession();
   if (!session) return "云账户";
-  const cache = loadOverviewCache();
-  return cache ? `${formatCount(cache.balance)} 点` : "云账户";
+  return "无限使用";
 }
 
 interface WorkspaceProps {

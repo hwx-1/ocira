@@ -8,6 +8,7 @@ import type {
   BotWebhookSecret,
   BotWebhookStatus,
   GroupInfo,
+  GroupBoardTaskView,
   GroupMemberStatus,
   GroupMessageView,
   MailboxMessage,
@@ -48,6 +49,7 @@ export function useCollab(enabled: boolean) {
   const [groups, setGroups] = useState<GroupInfo[]>([]);
   const [messages, setMessages] = useState<Record<string, GroupMessageView[]>>({});
   const [statuses, setStatuses] = useState<Record<string, GroupMemberStatus[]>>({});
+  const [boardTasks, setBoardTasks] = useState<Record<string, GroupBoardTaskView[]>>({});
   const [workers, setWorkers] = useState<WorkerInfo[]>([]);
   const [openWorkerId, setOpenWorkerId] = useState<string | null>(null);
   const [workerDetail, setWorkerDetail] = useState<WorkerDetail | null>(null);
@@ -145,6 +147,11 @@ export function useCollab(enabled: boolean) {
           delete next[id];
           return next;
         });
+        setBoardTasks((prev) => {
+          const next = { ...prev };
+          delete next[id];
+          return next;
+        });
       }
     }
   }, []);
@@ -157,20 +164,28 @@ export function useCollab(enabled: boolean) {
     setWorkers(list);
   }, []);
 
-  /** 打开群：拉历史消息 + 成员状态（此后实时事件增量维护） */
+  /** 打开群：拉历史消息 + 成员状态 + 任务板（此后实时事件增量维护） */
   const openGroup = useCallback(async (groupId: string) => {
-    const [msgRes, members] = await Promise.all([
+    const [msgRes, members, board] = await Promise.all([
       daemonRpc.request<{ groupId: string; messages: GroupMessageView[] }>("group.messages", { groupId, limit: 300 }),
-      daemonRpc.request<GroupMemberStatus[]>("group.members", { groupId })
+      daemonRpc.request<GroupMemberStatus[]>("group.members", { groupId }),
+      daemonRpc.request<GroupBoardTaskView[]>("group.board.list", { groupId })
     ]);
     loadedRef.current.add(groupId);
     setMessages((prev) => ({ ...prev, [groupId]: msgRes.messages }));
     setStatuses((prev) => ({ ...prev, [groupId]: members }));
+    setBoardTasks((prev) => ({ ...prev, [groupId]: board }));
   }, []);
 
   const refreshStatuses = useCallback(async (groupId: string) => {
     const members = await daemonRpc.request<GroupMemberStatus[]>("group.members", { groupId });
     setStatuses((prev) => ({ ...prev, [groupId]: members }));
+  }, []);
+
+  const refreshBoard = useCallback(async (groupId: string) => {
+    const board = await daemonRpc.request<GroupBoardTaskView[]>("group.board.list", { groupId });
+    setBoardTasks((prev) => ({ ...prev, [groupId]: board }));
+    return board;
   }, []);
 
   // ---------- Worker：详情 / 转录 / 指令 / 生命周期 ----------
@@ -394,6 +409,19 @@ export function useCollab(enabled: boolean) {
         });
         return;
       }
+      if (type === "group.board.updated") {
+        const groupId = String(ev.groupId ?? "");
+        const task = ev.task as GroupBoardTaskView;
+        setBoardTasks((prev) => {
+          const list = prev[groupId];
+          if (!list) return prev;
+          const next = list.some((t) => t.id === task.id)
+            ? list.map((t) => (t.id === task.id ? task : t))
+            : [...list, task].sort((a, b) => a.createdAt - b.createdAt);
+          return { ...prev, [groupId]: next };
+        });
+        return;
+      }
       if (type === "worker.created" || type === "worker.released") {
         void refreshWorkers().catch(() => undefined);
         const workerId = String(ev.workerId ?? "");
@@ -573,17 +601,17 @@ export function useCollab(enabled: boolean) {
     if (loadedRef.current.has(groupId)) await refreshStatuses(groupId);
   }, [refreshGroups, refreshStatuses]);
 
-  /** 群内发言：支持轻量讨论（mode="chat"）与并行派活（mode="task"）及引用回复（replyToId） */
+  /** 群内发言：支持轻量讨论（mode="chat"）、并行派活（mode="task"）、任务板认领（mode="board"）及引用回复 */
   const sendGroupMessage = useCallback(
     async (
       groupId: string,
       content: string,
-      options?: { mode?: "chat" | "task"; replyToId?: number }
+      options?: { mode?: "chat" | "task" | "board"; replyToId?: number }
     ) => {
       return daemonRpc.request<{
         groupId: string;
         messageId: number;
-        mode?: "chat" | "task";
+        mode?: "chat" | "task" | "board";
         dispatches: { botId: string; botName: string; workerId: string; taskId: string; status: string }[];
       }>("group.send", {
         groupId,
@@ -593,6 +621,34 @@ export function useCollab(enabled: boolean) {
       });
     },
     []
+  );
+
+  /** 任务板：发布（可一次多条）/ 取消 / 删除；Bot 侧认领与汇报由 daemon 工具写入 */
+  const createBoardTasks = useCallback(
+    async (groupId: string, tasks: { title: string; instruction: string }[]) => {
+      const result = await daemonRpc.request<{ tasks: GroupBoardTaskView[] }>("group.board.create", { groupId, tasks });
+      await refreshBoard(groupId);
+      return result.tasks;
+    },
+    [refreshBoard]
+  );
+
+  const cancelBoardTask = useCallback(
+    async (groupId: string, boardTaskId: string) => {
+      const result = await daemonRpc.request<{ cancelled: boolean; task: GroupBoardTaskView | null }>("group.board.cancel", { boardTaskId });
+      await refreshBoard(groupId);
+      return result.cancelled;
+    },
+    [refreshBoard]
+  );
+
+  const deleteBoardTask = useCallback(
+    async (groupId: string, boardTaskId: string) => {
+      const result = await daemonRpc.request<{ deleted: boolean }>("group.board.delete", { boardTaskId });
+      await refreshBoard(groupId);
+      return result.deleted;
+    },
+    [refreshBoard]
   );
 
   return {
@@ -626,6 +682,7 @@ export function useCollab(enabled: boolean) {
     groups,
     messages,
     statuses,
+    boardTasks,
     workers,
     openWorkerId,
     workerDetail,
@@ -634,6 +691,7 @@ export function useCollab(enabled: boolean) {
     refreshWorkers,
     openGroup,
     refreshStatuses,
+    refreshBoard,
     openWorker,
     closeWorker,
     refreshWorkerDetail,
@@ -661,7 +719,10 @@ export function useCollab(enabled: boolean) {
     deleteGroup,
     addMember,
     removeMember,
-    sendGroupMessage
+    sendGroupMessage,
+    createBoardTasks,
+    cancelBoardTask,
+    deleteBoardTask
   };
 }
 
