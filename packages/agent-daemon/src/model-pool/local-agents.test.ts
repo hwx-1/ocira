@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { buildLocalModelIds } from "@myagent/protocol-sdk";
 import {
   mergeDiscoveredModels,
+  parseAntigravityTranscriptModels,
   parseClaudeSettingsModels,
   parseCodexConfigModels,
   parseOpenClawConfig,
@@ -108,6 +109,21 @@ model = "gpt-5.3-codex"
     expect(merged.map((m) => m.id)).toEqual(["gpt-5.4", "o3", "o4-mini"]);
     expect(merged[0]).toMatchObject({ id: "gpt-5.4", label: "GPT-5.4", origin: "config", isDefault: true });
     expect(merged[2]).toMatchObject({ id: "o4-mini", label: "o4-mini", origin: "catalog", isDefault: false });
+  });
+
+  it("parses Antigravity transcript events into real model IDs", () => {
+    const transcript = [
+      JSON.stringify({ type: "USER_INPUT", content: "你好" }),
+      JSON.stringify({ type: "PLANNER_RESPONSE", status: "DONE", model: "gemini-3.5-flash-lite", content: "hi" }),
+      "{ 写了一半的行",
+      JSON.stringify({ type: "PLANNER_RESPONSE", status: "DONE", model: "gemini-3.5-flash-lite", content: "again" }),
+      JSON.stringify({ type: "PLANNER_RESPONSE", status: "DONE", model: "gemini-3.8-flash-high", content: "done" })
+    ].join("\n");
+    expect(parseAntigravityTranscriptModels(transcript)).toEqual({
+      models: ["gemini-3.5-flash-lite", "gemini-3.8-flash-high"],
+      latest: "gemini-3.8-flash-high"
+    });
+    expect(parseAntigravityTranscriptModels("")).toEqual({ models: [] });
   });
 
   it("scans and includes Codex, Claude, Trae, Doubao, Antigravity, OpenClaw, and local services", async () => {

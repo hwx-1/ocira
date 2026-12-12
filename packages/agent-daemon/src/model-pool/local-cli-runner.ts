@@ -127,9 +127,13 @@ export function buildLocalCliCommand(params: LocalCliRunParams): { args: string[
   }
   if (params.cliKind === "antigravity") {
     const fullPrompt = systemText ? `${systemText}\n\n${prompt}` : prompt;
-    const args = ["new-conversation"];
+    // agentapi 是 language server 的子命令：只有 agentapi 入口（PATH shim / 用户 wrapper）不需要补子命令，
+    // 直接指向 language_server / agy 时必须显式带上 agentapi，否则 new-conversation 会被当成未知命令。
+    const entry = path.basename(params.cliPath).replace(/\.(exe|cmd|bat|ps1)$/i, "");
+    const args = entry === "agentapi" ? ["new-conversation"] : ["agentapi", "new-conversation"];
     if (useModel) args.push(`--model=${model}`);
-    args.push(fullPrompt);
+    // 提示词放在 `--` 之后，避免以 - 开头的指令被解析成参数
+    args.push("--", fullPrompt);
     return { args, mode: "antigravity-agentapi" };
   }
   // gemini-cli：用户对话走 stream-json 以记录并续接 session_id；内部探测保持纯文本
@@ -370,6 +374,46 @@ export async function collectLocalCliText(params: LocalCliRunParams): Promise<{
   return { text: text.trim(), usage };
 }
 
+/**
+ * agentapi 必须连到正在运行的 Antigravity language server：地址与 CSRF token 由 hub 写在
+ * 本机发现文件 ~/.gemini/antigravity/daemon/hub_<pid>.json 里，缺任一项都会直接报
+ * "ANTIGRAVITY_LS_ADDRESS is not set" / "missing CSRF token"。已显式配置的环境变量优先，不覆盖。
+ */
+function resolveAntigravityLanguageServerEnv(): Record<string, string> {
+  const env: Record<string, string> = {};
+  if (process.env.ANTIGRAVITY_LS_ADDRESS && process.env.ANTIGRAVITY_CSRF_TOKEN) return env;
+  const dir = path.join(os.homedir(), ".gemini", "antigravity", "daemon");
+  let files: string[];
+  try {
+    files = fs.readdirSync(dir).filter((name) => /^hub_\d+\.json$/.test(name));
+  } catch {
+    return env;
+  }
+  // 可能残留已退出的 hub：只认进程仍存活的发现文件
+  const hubs = files
+    .map((name) => {
+      try {
+        const hub = JSON.parse(fs.readFileSync(path.join(dir, name), "utf8")) as {
+          pid?: number;
+          httpPort?: number;
+          httpsPort?: number;
+          csrfToken?: string;
+        };
+        if (typeof hub.pid === "number") process.kill(hub.pid, 0);
+        return hub;
+      } catch {
+        return null;
+      }
+    })
+    .filter((hub): hub is NonNullable<typeof hub> => hub !== null);
+  const hub = hubs[0];
+  if (!hub) return env;
+  const port = hub.httpPort ?? hub.httpsPort;
+  if (!process.env.ANTIGRAVITY_LS_ADDRESS && port) env.ANTIGRAVITY_LS_ADDRESS = `http://127.0.0.1:${port}`;
+  if (!process.env.ANTIGRAVITY_CSRF_TOKEN && hub.csrfToken) env.ANTIGRAVITY_CSRF_TOKEN = hub.csrfToken;
+  return env;
+}
+
 function runAntigravityAgentApi(params: LocalCliRunParams, args: string[]): LocalCliStreamResult {
   let resolveUsage!: (u: { promptTokens: number; completionTokens: number }) => void;
   let rejectUsage!: (err: unknown) => void;
@@ -385,7 +429,7 @@ function runAntigravityAgentApi(params: LocalCliRunParams, args: string[]): Loca
       const stdout = await new Promise<string>((resolve, reject) => {
         const child = spawn(params.cliPath, args, {
           cwd: params.cwd || os.homedir(),
-          env: process.env,
+          env: { ...process.env, ...resolveAntigravityLanguageServerEnv() },
           stdio: ["ignore", "pipe", "pipe"],
           windowsHide: true
         });
@@ -397,8 +441,12 @@ function runAntigravityAgentApi(params: LocalCliRunParams, args: string[]): Loca
         child.stderr.on("data", (c: string) => { errOut = (errOut + c).slice(-1200); });
         child.once("error", reject);
         child.once("close", (code) => {
-          if (code !== 0) reject(new Error(`[LocalCLI:antigravity] 退出码 ${code}：${errOut || out}`));
-          else resolve(out);
+          if (code !== 0) {
+            const detail = errOut || out;
+            // 桌面端没起来时 agentapi 只会报缺环境变量，这里补一句可操作的提示
+            const hint = detail.includes("ANTIGRAVITY_LS_ADDRESS") ? "（请先启动并登录 Antigravity 桌面端）" : "";
+            reject(new Error(`[LocalCLI:antigravity] 退出码 ${code}：${detail}${hint}`));
+          } else resolve(out);
         });
       });
 

@@ -90,13 +90,24 @@ describe("local-cli-runner 会话持久化与续聊参数", () => {
       mode: "kimi-json"
     });
 
-    // 7. Antigravity (agentapi)
+    // 7. Antigravity (agentapi)：agentapi 入口不带子命令，提示词走 `--` 之后
     expect(buildLocalCliCommand({
       cliKind: "antigravity", cliPath: "agentapi", model: "flash", messages, ephemeral: false
     })).toEqual({
-      args: ["new-conversation", "--model=flash", expect.stringContaining("第二轮")],
+      args: ["new-conversation", "--model=flash", "--", expect.stringContaining("第二轮")],
       mode: "antigravity-agentapi"
     });
+    // 直接指向 language_server / agy 时必须补 agentapi 子命令
+    expect(buildLocalCliCommand({
+      cliKind: "antigravity",
+      cliPath: "/Applications/Antigravity.app/Contents/Resources/bin/language_server",
+      model: "pro",
+      messages,
+      ephemeral: false
+    }).args).toEqual(["agentapi", "new-conversation", "--model=pro", "--", expect.stringContaining("第二轮")]);
+    expect(buildLocalCliCommand({
+      cliKind: "antigravity", cliPath: "/Users/dev/.local/bin/agy", messages, ephemeral: false
+    }).args).toEqual(["agentapi", "new-conversation", "--", expect.stringContaining("第二轮")]);
   });
 
   it("ephemeral 探测模式不写入客户端会话列表", () => {

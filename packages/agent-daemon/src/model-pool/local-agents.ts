@@ -204,24 +204,28 @@ const AGENT_SPECS: AgentSpec[] = [
     kind: "antigravity",
     label: "Antigravity（Google AI 编辑器）",
     category: "editor",
-    binName: "agy",
+    // agentapi 是 language server 的子命令：优先用 agentapi 入口（PATH shim / 用户 wrapper），
+    // 其次是应用内置 language_server（执行器会自动补 agentapi 子命令），agy 仅作最后兜底。
+    binName: "agentapi",
     probeBinVersion: false,
     importMode: "local-cli",
-    importHint: "复用本机 Antigravity（agentapi）登录态与额度，直接支持对话",
+    importHint: "复用本机 Antigravity 登录态与额度（agentapi 通道），直接支持对话",
     extraLocations: [
+      path.join(HOME, ".gemini", "antigravity", "bin", "agentapi"),
+      path.join(HOME, ".gemini", "bin", "agentapi"),
+      ...macAppPaths("Antigravity.app").map((app) => path.join(app, "Contents", "Resources", "bin", "language_server")),
       path.join(HOME, ".gemini", "antigravity", "bin", "agy"),
-      path.join(HOME, ".gemini", "antigravity", "bin", "agentapi")
+      path.join(HOME, ".local", "bin", "agy")
     ],
     appLocations: [
       ...macAppPaths("Antigravity.app"),
       ...winLocalAppPaths("Programs\\Antigravity\\Antigravity.exe")
     ],
+    // agentapi --model 只接受三档别名或具体 model_id；具体型号由 transcript 真实发现
     catalogModels: [
       { id: "pro", label: "Antigravity Pro" },
       { id: "flash", label: "Antigravity Flash" },
-      { id: "flash_lite", label: "Antigravity Flash Lite" },
-      { id: "gemini-2.5-pro", label: "Gemini 2.5 Pro" },
-      { id: "claude-sonnet-4-6", label: "Claude Sonnet 4.6" }
+      { id: "flash_lite", label: "Antigravity Flash Lite" }
     ]
   },
   {
@@ -552,6 +556,50 @@ function readTextSafe(filePath: string): string | undefined {
   } catch {
     return undefined;
   }
+}
+
+/** transcript 体积上限：只解析会话日志里的模型字段，超大文件直接跳过 */
+const ANTIGRAVITY_TRANSCRIPT_MAX_BYTES = 8 * 1024 * 1024;
+
+/** 纯函数：从 Antigravity transcript.jsonl 文本中提取真实使用过的模型 ID（latest = 最后一条事件的模型） */
+export function parseAntigravityTranscriptModels(text: string): { models: string[]; latest?: string } {
+  const seen = new Set<string>();
+  const models: string[] = [];
+  let latest: string | undefined;
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line || !line.includes('"model"')) continue;
+    try {
+      const evt = JSON.parse(line) as { model?: unknown };
+      const id = typeof evt.model === "string" ? evt.model.trim() : "";
+      if (!id) continue;
+      latest = id;
+      if (seen.has(id)) continue;
+      seen.add(id);
+      models.push(id);
+    } catch {
+      /* 忽略未写完的最后一行 */
+    }
+  }
+  return { models, latest };
+}
+
+/** 最近的会话 transcript（按会话目录修改时间降序，最多 limit 个） */
+function recentAntigravityTranscripts(brainDir: string, limit: number): string[] {
+  const dirs = safeReaddir(brainDir)
+    .map((name) => path.join(brainDir, name))
+    .map((dir) => {
+      try {
+        const stat = fs.statSync(dir);
+        return stat.isDirectory() ? { dir, mtime: stat.mtimeMs } : null;
+      } catch {
+        return null;
+      }
+    })
+    .filter((item): item is { dir: string; mtime: number } => item !== null)
+    .sort((a, b) => b.mtime - a.mtime)
+    .slice(0, limit);
+  return dirs.map(({ dir }) => path.join(dir, ".system_generated", "logs", "transcript.jsonl")).filter(pathExists);
 }
 
 /** 纯函数：解析 Codex config.toml 中的模型配置（默认模型 + profiles） */
@@ -1068,12 +1116,39 @@ function probeAntigravity(): ProbeResult {
   const configPaths: string[] = [];
   const discoveredModels: LocalDiscoveredModel[] = [];
   let hasState = false;
+  let defaultModel: string | undefined;
 
   const agyDir = path.join(HOME, ".gemini", "antigravity");
   if (pathExists(agyDir)) {
     configPaths.push(agyDir);
     hasState = true;
   }
+
+  // 真实模型发现：Antigravity 把每次会话实际使用的 model_id 写在 transcript 事件里，
+  // 这是本机唯一能拿到「当前版本到底能用哪些模型」的来源（agentapi 没有 models 接口）。
+  const brainDir = path.join(agyDir, "brain");
+  if (pathExists(brainDir)) {
+    configPaths.push(brainDir);
+    const seen = new Set<string>();
+    for (const transcript of recentAntigravityTranscripts(brainDir, 20)) {
+      try {
+        if (fs.statSync(transcript).size > ANTIGRAVITY_TRANSCRIPT_MAX_BYTES) continue;
+      } catch {
+        continue;
+      }
+      const text = readTextSafe(transcript);
+      if (!text) continue;
+      const { models, latest } = parseAntigravityTranscriptModels(text);
+      // 最新会话里最后一条事件的模型即当前实际在用的模型
+      if (latest && !defaultModel) defaultModel = latest;
+      for (const id of models) {
+        if (seen.has(id)) continue;
+        seen.add(id);
+        discoveredModels.push({ id, origin: "config", isDefault: id === defaultModel });
+      }
+    }
+  }
+
   const userSettingsPath = path.join(appSupport("Antigravity"), "User", "settings.json");
   const userSettings = readJsonSafe(userSettingsPath);
   if (userSettings) {
@@ -1092,7 +1167,7 @@ function probeAntigravity(): ProbeResult {
   return {
     authStatus: hasState ? "logged_in" : "unknown",
     authHint: hasState ? "检测到 Antigravity 本机配置与登录环境" : undefined,
-    defaultModel: discoveredModels[0]?.id,
+    defaultModel: defaultModel ?? discoveredModels[0]?.id,
     configPaths,
     discoveredModels
   };
