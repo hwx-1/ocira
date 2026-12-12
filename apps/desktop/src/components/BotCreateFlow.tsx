@@ -1,21 +1,22 @@
-import React from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   ArrowLeft,
   BookOpen,
   Check,
   ChevronDown,
-  ChevronRight,
   Clock3,
-  Cpu,
+  Folder,
+  Laptop,
   Loader2,
   MessageSquare,
-  RefreshCw,
+  Pencil,
+  Plus,
   Search,
   ShieldCheck,
   Sparkles,
   Upload,
   Webhook,
-  Wrench,
+  X,
   Zap
 } from "lucide-react";
 import type {
@@ -25,23 +26,25 @@ import type {
   CreateBotInput,
   ExpertConfig,
   ImportBotBundleInput,
-  LocalAgentInfo,
-  LocalDiscoveredModel,
-  LocalScanResult,
-  LogicalModel
+  LogicalModel,
+  TaskModelOption
 } from "@myagent/protocol-sdk";
 import type { ProjectInfo } from "../lib/workspace-types";
-import { daemonRpc } from "../lib/daemon-rpc";
 import { useI18n } from "../lib/i18n";
-import { BotAvatar, BotAvatarPicker, normalizeBotAvatarId } from "./BotAvatar";
+import { BotAvatar, BotAvatarPicker, MASCOT_AVATAR_IDS, normalizeBotAvatarId } from "./BotAvatar";
+import {
+  BotModelSelector,
+  importPendingLocalSelection,
+  type PendingLocalSelection,
+  type ReasoningEffort
+} from "./BotModelSelector";
 
-const INPUT =
-  "w-full rounded-lg border border-line-strong bg-surface px-2.5 py-1.5 text-xs text-fg outline-none focus:border-amber-border disabled:opacity-50";
 const BTN =
-  "inline-flex shrink-0 items-center justify-center gap-1.5 rounded-full border border-line px-3 py-1.5 text-[12px] font-medium text-fg-muted hover:bg-hover hover:text-fg disabled:opacity-50";
+  "inline-flex shrink-0 items-center justify-center gap-1.5 rounded-full border border-line bg-surface px-3 py-1.5 text-[12px] font-medium text-fg-muted transition-colors hover:bg-hover hover:text-fg disabled:opacity-50";
 const PRIMARY =
-  "inline-flex shrink-0 items-center justify-center gap-1.5 rounded-full bg-accent px-3.5 py-1.5 text-[12px] font-medium text-accent-contrast hover:opacity-90 disabled:opacity-50";
-const LABEL = "mb-1 block text-[11px] font-medium text-fg-muted";
+  "inline-flex shrink-0 items-center justify-center gap-1.5 rounded-full bg-accent px-4 py-1.5 text-[12.5px] font-medium text-accent-contrast transition-opacity hover:opacity-90 disabled:opacity-40";
+const INPUT =
+  "w-full rounded-xl border border-line-strong/80 bg-surface px-3 py-2 text-[12.5px] text-fg outline-none transition-colors focus:border-line-strong disabled:opacity-50";
 
 const ACCENT_COLORS = [
   "#3b82f6",
@@ -70,7 +73,10 @@ export interface BotCreateFlowProps {
   initialMode?: "templates" | "blank" | "import";
   experts: ExpertConfig[];
   models: LogicalModel[];
+  taskModels?: TaskModelOption[] | null;
   projects: ProjectInfo[];
+  /** 用于给新空白 Bot 自动轮换不重复的温暖角色头像 */
+  existingBotCount?: number;
   busy: boolean;
   onCancel: () => void;
   onSubmit: (input: CreateBotInput, options: { startFirstRun: boolean }) => Promise<void> | void;
@@ -80,10 +86,12 @@ export interface BotCreateFlowProps {
 export function BotCreateFlow({
   templates,
   loadingTemplates,
-  initialMode = "templates",
+  initialMode = "blank",
   experts,
   models,
+  taskModels,
   projects,
+  existingBotCount = 0,
   busy,
   onCancel,
   onSubmit,
@@ -91,11 +99,11 @@ export function BotCreateFlow({
 }: BotCreateFlowProps) {
   const { lang } = useI18n();
   const isEn = lang === "en";
-  const [step, setStep] = React.useState<"templates" | "customize" | "import">(
+  const [step, setStep] = useState<"templates" | "customize" | "import">(
     initialMode === "blank" ? "customize" : initialMode === "import" ? "import" : "templates"
   );
-  const [selectedTemplate, setSelectedTemplate] = React.useState<BotTemplate | null>(null);
-  const [seedName, setSeedName] = React.useState("");
+  const [selectedTemplate, setSelectedTemplate] = useState<BotTemplate | null>(null);
+  const [seedName, setSeedName] = useState("");
 
   if (step === "templates") {
     return (
@@ -138,13 +146,38 @@ export function BotCreateFlow({
       seedName={seedName}
       experts={experts}
       models={models}
+      taskModels={taskModels}
       projects={projects}
+      existingBotCount={existingBotCount}
       busy={busy}
       isEn={isEn}
-      onBackToTemplates={() => setStep("templates")}
+      onOpenTemplates={() => setStep("templates")}
+      onOpenImport={() => setStep("import")}
       onCancel={onCancel}
       onSubmit={onSubmit}
     />
+  );
+}
+
+/** 独立居中弹窗（对齐 Orca 点击侧栏 + → 从空白开始弹出的紧凑「新建 bot」卡片） */
+export function BotQuickCreateModal(props: BotCreateFlowProps & { open: boolean }) {
+  if (!props.open) return null;
+  const { open: _open, ...flowProps } = props;
+  const isWide = flowProps.initialMode === "templates";
+  return (
+    <div
+      className="fixed inset-0 z-[130] flex items-center justify-center bg-black/25 p-4 backdrop-blur-[2px]"
+      onClick={flowProps.onCancel}
+    >
+      <div
+        className={`max-h-[calc(100vh-48px)] w-full overflow-y-auto ${
+          isWide ? "max-w-[920px] rounded-2xl border border-line bg-surface p-5 shadow-[0_24px_80px_rgba(0,0,0,0.2)]" : "max-w-[500px]"
+        }`}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <BotCreateFlow {...flowProps} />
+      </div>
+    </div>
   );
 }
 
@@ -165,9 +198,9 @@ function BotTemplatesBrowser({
   onBlank: (seedName?: string) => void;
   onUseTemplate: (template: BotTemplate) => void;
 }) {
-  const [query, setQuery] = React.useState("");
-  const [category, setCategory] = React.useState<"all" | BotTemplateCategory>("all");
-  const [previewId, setPreviewId] = React.useState<string | null>(null);
+  const [query, setQuery] = useState("");
+  const [category, setCategory] = useState<"all" | BotTemplateCategory>("all");
+  const [previewId, setPreviewId] = useState<string | null>(null);
 
   const filtered = React.useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -194,37 +227,41 @@ function BotTemplatesBrowser({
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
-          <h3 className="text-sm font-semibold text-fg">
-            {isEn ? "Choose a Bot template" : "从场景模板创建 Bot"}
+          <h3 className="text-[15px] font-semibold text-fg">
+            {isEn ? "Browse Bot templates" : "浏览场景模板"}
           </h3>
-          <p className="mt-0.5 text-[11.5px] text-fg-muted">
+          <p className="mt-0.5 text-[12px] text-fg-muted">
             {isEn
-              ? "Each template bundles skills, structured SOUL, and paused automation drafts. You confirm the scope in its first chat."
-              : "每个模板自带专属技能、结构化 SOUL 与默认暂停的自动化草稿；创建后直接进入对话确认范围。"}
+              ? "Pre-configured with skills, SOUL, and paused schedules. Customize in one step."
+              : "自带专属技能与结构化职责画像，选用后可随时调整模型与工作范围。"}
           </p>
         </div>
         <div className="flex items-center gap-2">
           <button type="button" className={BTN} onClick={onImportMode}>
             <Upload size={13} />
-            {isEn ? "Import bundle" : "导入配置包"}
+            {isEn ? "Import" : "导入配置包"}
           </button>
-          <button type="button" className={BTN} onClick={() => onBlank()}>
-            <Sparkles size={13} />
-            {isEn ? "Blank Bot" : "从空白开始"}
+          <button type="button" className={PRIMARY} onClick={() => onBlank()}>
+            <Plus size={13} />
+            {isEn ? "Start blank" : "从空白开始"}
           </button>
-          <button type="button" className={BTN} onClick={onCancel}>
-            {isEn ? "Cancel" : "取消"}
+          <button
+            type="button"
+            onClick={onCancel}
+            aria-label={isEn ? "Close" : "关闭"}
+            className="flex h-7 w-7 items-center justify-center rounded-lg text-fg-muted hover:bg-hover hover:text-fg"
+          >
+            <X size={15} />
           </button>
         </div>
       </div>
 
-      {/* 搜索与分类 */}
       <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center">
         <div className="relative flex-1">
-          <Search size={13} className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-fg-faint" />
+          <Search size={13} className="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-fg-faint" />
           <input
             className={`${INPUT} pl-8`}
-            placeholder={isEn ? "Search templates (e.g. PR, CI, security, docs)…" : "搜索模板（如 PR、CI、安全、文档、简报）…"}
+            placeholder={isEn ? "Search templates (PR, CI, security, docs)…" : "搜索模板（如 PR、CI、安全、文档、简报）…"}
             value={query}
             onChange={(e) => setQuery(e.target.value)}
           />
@@ -235,10 +272,10 @@ function BotTemplatesBrowser({
               key={cat.id}
               type="button"
               onClick={() => setCategory(cat.id)}
-              className={`rounded-full px-2.5 py-1 text-[11px] font-medium transition-colors ${
+              className={`rounded-full px-2.5 py-1 text-[11.5px] font-medium transition-colors ${
                 category === cat.id
                   ? "bg-accent text-accent-contrast"
-                  : "border border-line bg-surface text-fg-muted hover:bg-hover hover:text-fg"
+                  : "bg-subtle text-fg-muted hover:bg-hover hover:text-fg"
               }`}
             >
               {isEn ? cat.en : cat.zh}
@@ -248,40 +285,27 @@ function BotTemplatesBrowser({
       </div>
 
       {loading && templates.length === 0 ? (
-        <div className="rounded-xl border border-line bg-surface py-12 text-center text-xs text-fg-muted">
+        <div className="rounded-2xl border border-line bg-surface py-12 text-center text-xs text-fg-muted">
           {isEn ? "Loading templates…" : "正在加载模板库…"}
         </div>
       ) : filtered.length === 0 ? (
-        <div className="rounded-xl border border-line bg-surface px-6 py-10 text-center">
+        <div className="rounded-2xl border border-line bg-surface px-6 py-10 text-center">
           <p className="text-xs font-medium text-fg">
             {isEn ? `No templates match “${query}”` : `没有匹配「${query}」的模板`}
           </p>
-          <p className="mt-1 text-[11.5px] text-fg-muted">
-            {isEn
-              ? "Start a blank Bot and tell it what it is for in its first chat."
-              : "可以直接创建一个空白 Bot，并在首次对话里告诉它要做什么。"}
-          </p>
           <div className="mt-3 flex justify-center gap-2">
             <button type="button" className={PRIMARY} onClick={() => onBlank(query.trim())}>
-              <Sparkles size={13} />
-              {isEn ? `Blank Bot for “${query.trim()}”` : `为「${query.trim()}」创建空白 Bot`}
+              <Plus size={13} />
+              {isEn ? `Create “${query.trim()}”` : `为「${query.trim()}」创建空白 Bot`}
             </button>
-            <button
-              type="button"
-              className={BTN}
-              onClick={() => {
-                setQuery("");
-                setCategory("all");
-              }}
-            >
-              {isEn ? "Clear search" : "清空筛选"}
+            <button type="button" className={BTN} onClick={() => { setQuery(""); setCategory("all"); }}>
+              {isEn ? "Clear" : "清空筛选"}
             </button>
           </div>
         </div>
       ) : (
-        <div className="grid grid-cols-1 gap-3.5 lg:grid-cols-[minmax(0,1fr)_340px]">
-          {/* 左侧模板卡片网格 */}
-          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 content-start">
+        <div className="grid grid-cols-1 gap-3.5 lg:grid-cols-[minmax(0,1fr)_330px]">
+          <div className="grid content-start grid-cols-1 gap-2.5 sm:grid-cols-2">
             {filtered.map((tpl) => {
               const selected = active?.id === tpl.id;
               return (
@@ -290,18 +314,13 @@ function BotTemplatesBrowser({
                   type="button"
                   onClick={() => setPreviewId(tpl.id)}
                   onDoubleClick={() => onUseTemplate(tpl)}
-                  className={`group relative flex flex-col overflow-hidden rounded-xl border p-3 text-left transition-all ${
+                  className={`group flex flex-col rounded-2xl border p-3.5 text-left transition-all ${
                     selected
-                      ? "border-accent bg-surface ring-1 ring-accent/30"
-                      : "border-line bg-surface hover:border-line-strong hover:bg-hover/40"
+                      ? "border-line-strong bg-subtle/60 ring-1 ring-fg/10"
+                      : "border-line bg-surface hover:border-line-strong hover:bg-subtle/30"
                   }`}
                 >
-                  <div
-                    aria-hidden
-                    className="pointer-events-none absolute inset-x-0 top-0 h-1 opacity-75"
-                    style={{ background: tpl.accentColor }}
-                  />
-                  <div className="flex items-start gap-2.5 pt-0.5">
+                  <div className="flex items-start gap-2.5">
                     <BotAvatar avatar={tpl.avatar} accentColor={tpl.accentColor} size="lg" />
                     <div className="min-w-0 flex-1">
                       <div className="truncate text-[13px] font-semibold text-fg">{tpl.name}</div>
@@ -332,120 +351,58 @@ function BotTemplatesBrowser({
             })}
           </div>
 
-          {/* 右侧详情预览（仿 Orca 模板详情页：Watches/Does/Reports + First chat + Example + Comes with） */}
           {active && (
-            <div className="relative flex flex-col overflow-hidden rounded-xl border border-line bg-surface">
+            <div className="relative flex flex-col overflow-hidden rounded-2xl border border-line bg-surface">
               <div
                 aria-hidden
                 className="pointer-events-none absolute inset-x-0 top-0 h-20"
-                style={{
-                  background: `linear-gradient(180deg, ${active.accentColor}24, transparent)`
-                }}
+                style={{ background: `linear-gradient(180deg, ${active.accentColor}1c, transparent)` }}
               />
               <div className="relative flex flex-1 flex-col gap-3.5 p-4">
                 <div className="flex items-center gap-3">
                   <BotAvatar avatar={active.avatar} accentColor={active.accentColor} size="xl" />
                   <div className="min-w-0">
                     <h4 className="truncate text-sm font-semibold text-fg">{active.name}</h4>
-                    <p className="text-[11px] text-fg-muted">
-                      {isEn ? "Official template" : "官方场景模板"}
-                    </p>
+                    <p className="text-[11px] text-fg-muted">{isEn ? "Official template" : "官方场景模板"}</p>
                   </div>
                 </div>
 
-                {/* Watches / Does / Reports */}
-                <dl className="space-y-1.5 rounded-lg border border-line bg-subtle/40 p-2.5 text-[11.5px]">
+                <dl className="space-y-1.5 rounded-xl bg-subtle/50 p-3 text-[11.5px]">
                   <div className="flex gap-2">
-                    <dt className="w-12 shrink-0 font-medium text-fg-faint">{isEn ? "Watches" : "关注"}</dt>
+                    <dt className="w-11 shrink-0 font-medium text-fg-faint">{isEn ? "Watches" : "关注"}</dt>
                     <dd className="text-fg">{active.watches}</dd>
                   </div>
                   <div className="flex gap-2">
-                    <dt className="w-12 shrink-0 font-medium text-fg-faint">{isEn ? "Does" : "执行"}</dt>
+                    <dt className="w-11 shrink-0 font-medium text-fg-faint">{isEn ? "Does" : "执行"}</dt>
                     <dd className="text-fg">{active.does}</dd>
                   </div>
                   <div className="flex gap-2">
-                    <dt className="w-12 shrink-0 font-medium text-fg-faint">{isEn ? "Reports" : "汇报"}</dt>
+                    <dt className="w-11 shrink-0 font-medium text-fg-faint">{isEn ? "Reports" : "汇报"}</dt>
                     <dd className="text-fg">{active.reports}</dd>
                   </div>
                 </dl>
 
-                {/* 首次对话做什么 */}
                 <div>
                   <div className="mb-1 flex items-center gap-1.5 text-[11px] font-medium text-fg-muted">
                     <MessageSquare size={12} />
-                    {isEn ? "What it does first" : "首次对话会做什么"}
+                    {isEn ? "First chat" : "首次对话"}
                   </div>
                   <p className="text-[11.5px] leading-relaxed text-fg-muted">{active.firstChat}</p>
                 </div>
 
-                {/* 真实输出示例 */}
                 {active.example.length > 0 && (
-                  <div>
-                    <div className="mb-1.5 text-[11px] font-medium text-fg-muted">
-                      {isEn ? "Example output" : "真实输出示例"}
-                    </div>
-                    <div className="space-y-1.5 rounded-lg border border-line bg-subtle/60 p-2.5 text-[11.5px] leading-relaxed text-fg">
-                      {active.example.map((line, idx) => (
-                        <div key={idx} className="flex items-start gap-1.5">
-                          <span className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full" style={{ background: active.accentColor }} />
-                          <span>{line}</span>
-                        </div>
-                      ))}
-                    </div>
+                  <div className="space-y-1.5 rounded-xl bg-subtle/60 p-3 text-[11.5px] leading-relaxed text-fg">
+                    {active.example.map((line, idx) => (
+                      <div key={idx} className="flex items-start gap-1.5">
+                        <span className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full" style={{ background: active.accentColor }} />
+                        <span>{line}</span>
+                      </div>
+                    ))}
                   </div>
                 )}
 
-                {/* 随模板附带 */}
-                <div>
-                  <div className="mb-1.5 text-[11px] font-medium text-fg-muted">
-                    {isEn ? "Comes with" : "随模板附带"}
-                  </div>
-                  <div className="space-y-1 text-[11px]">
-                    {active.skills.map((skill) => (
-                      <div key={skill.id} className="flex items-center justify-between gap-2 rounded-md bg-subtle/50 px-2 py-1">
-                        <span className="flex items-center gap-1.5 truncate text-fg">
-                          <BookOpen size={11} className="shrink-0 text-fg-faint" />
-                          <span className="truncate">{skill.name}</span>
-                        </span>
-                        <span className="shrink-0 text-[10px] text-fg-faint">SKILL.md</span>
-                      </div>
-                    ))}
-                    {active.schedules.map((sched) => (
-                      <div key={sched.id} className="flex items-center justify-between gap-2 rounded-md bg-subtle/50 px-2 py-1">
-                        <span className="flex items-center gap-1.5 truncate text-fg">
-                          <Clock3 size={11} className="shrink-0 text-fg-faint" />
-                          <span className="truncate">{sched.name} · {sched.when}</span>
-                        </span>
-                        <span className="shrink-0 rounded-full bg-active px-1.5 py-0.5 text-[10px] text-fg-muted">
-                          {isEn ? "Paused" : "默认暂停"}
-                        </span>
-                      </div>
-                    ))}
-                    {active.events.map((ev) => (
-                      <div key={ev.id} className="flex items-center justify-between gap-2 rounded-md bg-subtle/50 px-2 py-1">
-                        <span className="flex items-center gap-1.5 truncate text-fg">
-                          <Zap size={11} className="shrink-0 text-fg-faint" />
-                          <span className="truncate">{ev.name}</span>
-                        </span>
-                        <span className="shrink-0 rounded-full bg-active px-1.5 py-0.5 text-[10px] text-fg-muted">
-                          {isEn ? "First chat" : "可选草稿"}
-                        </span>
-                      </div>
-                    ))}
-                  </div>
-                  <p className="mt-1.5 text-[10.5px] text-fg-faint">
-                    {isEn
-                      ? "Schedules start paused so nothing runs before you pick a project."
-                      : "定时与事件草稿默认暂停，不会在确认范围前擅自执行。"}
-                  </p>
-                </div>
-
                 <div className="mt-auto pt-1">
-                  <button
-                    type="button"
-                    className={`${PRIMARY} w-full`}
-                    onClick={() => onUseTemplate(active)}
-                  >
+                  <button type="button" className={`${PRIMARY} w-full py-2`} onClick={() => onUseTemplate(active)}>
                     {isEn ? `Use ${active.name}` : `使用「${active.name}」`}
                   </button>
                 </div>
@@ -458,15 +415,26 @@ function BotTemplatesBrowser({
   );
 }
 
+/**
+ * Orca 风格紧凑「新建 bot」卡片：
+ * - 柔和浅蓝/主题色顶部微光
+ * - 可点击头像（带右下角编辑小图标，弹出浮层选头像与色带）+ 无边框大号名称输入
+ * - 单一清爽的职责描述文本框
+ * - 并排双列选择器：「电脑（运行环境/专家基座）」|「智能体（Orca 三栏模型/引擎选择器）」
+ * - 轻量级「+ 关联项目」胶囊选择器（零原生 <select>）
+ */
 function BotCreateStudio({
   template,
   seedName,
   experts,
   models,
+  taskModels,
   projects,
+  existingBotCount,
   busy,
   isEn,
-  onBackToTemplates,
+  onOpenTemplates,
+  onOpenImport,
   onCancel,
   onSubmit
 }: {
@@ -474,10 +442,13 @@ function BotCreateStudio({
   seedName: string;
   experts: ExpertConfig[];
   models: LogicalModel[];
+  taskModels?: TaskModelOption[] | null;
   projects: ProjectInfo[];
+  existingBotCount: number;
   busy: boolean;
   isEn: boolean;
-  onBackToTemplates: () => void;
+  onOpenTemplates: () => void;
+  onOpenImport: () => void;
   onCancel: () => void;
   onSubmit: (input: CreateBotInput, options: { startFirstRun: boolean }) => Promise<void> | void;
 }) {
@@ -485,87 +456,61 @@ function BotCreateStudio({
     (template && experts.some((e) => e.id === template.expertId) ? template.expertId : null) ??
     experts[0]?.id ??
     "expert-general-assistant";
+  const defaultAvatar = template?.avatar
+    ? normalizeBotAvatarId(template.avatar)
+    : MASCOT_AVATAR_IDS[existingBotCount % MASCOT_AVATAR_IDS.length];
 
-  const [name, setName] = React.useState(template?.name ?? seedName);
-  const [avatar, setAvatar] = React.useState(normalizeBotAvatarId(template?.avatar));
-  const [accentColor, setAccentColor] = React.useState(template?.accentColor ?? ACCENT_COLORS[0]);
-  const [persona, setPersona] = React.useState(template?.line ?? "");
-  const [watches, setWatches] = React.useState(template?.watches ?? "");
-  const [does, setDoes] = React.useState(template?.does ?? "");
-  const [reports, setReports] = React.useState(template?.reports ?? "");
-  const [keptSkills, setKeptSkills] = React.useState<Set<string>>(
+  const [name, setName] = useState(template?.name ?? seedName);
+  const [avatar, setAvatar] = useState(defaultAvatar);
+  const [accentColor, setAccentColor] = useState(template?.accentColor ?? ACCENT_COLORS[0]);
+  const [persona, setPersona] = useState(
+    template ? [template.line, template.does].filter(Boolean).join("\n") : ""
+  );
+  const [keptSkills, setKeptSkills] = useState<Set<string>>(
     () => new Set(template?.skills.map((s) => s.id) ?? [])
   );
-  const [createSchedules, setCreateSchedules] = React.useState(Boolean(template?.schedules.length));
-  const [createEvents, setCreateEvents] = React.useState(false);
+  const [createSchedules, setCreateSchedules] = useState(Boolean(template?.schedules.length));
+  const [createEvents, setCreateEvents] = useState(false);
 
-  const [showAdvanced, setShowAdvanced] = React.useState(false);
-  const [expertId, setExpertId] = React.useState(defaultExpertId);
-  const [preferredModelId, setPreferredModelId] = React.useState("");
-  const [projectPath, setProjectPath] = React.useState("");
-  const [approvalMode, setApprovalMode] = React.useState<"manual" | "policy">("manual");
-  const [startFirstRun, setStartFirstRun] = React.useState(true);
+  const [expertId, setExpertId] = useState(defaultExpertId);
+  const [preferredModelId, setPreferredModelId] = useState("");
+  const [pendingLocal, setPendingLocal] = useState<PendingLocalSelection | null>(null);
+  const [reasoningEffort, setReasoningEffort] = useState<ReasoningEffort>("default");
+  const [projectPath, setProjectPath] = useState("");
+  const [approvalMode, setApprovalMode] = useState<"manual" | "policy">("manual");
+  const [startFirstRun, setStartFirstRun] = useState(true);
 
-  // 本机 AI 编辑器 / CLI 与可用模型探测（复用 local.scanAgents）
-  const [localScan, setLocalScan] = React.useState<LocalScanResult | null>(null);
-  const [scanningLocal, setScanningLocal] = React.useState(false);
-  const [selectedLocalKind, setSelectedLocalKind] = React.useState<string | null>(null);
-  const [pendingLocalImport, setPendingLocalImport] = React.useState<{
-    agent: LocalAgentInfo;
-    model?: LocalDiscoveredModel;
-    logicalModelId: string;
-    displayName: string;
-    imported: boolean;
-  } | null>(null);
-  const [localImportError, setLocalImportError] = React.useState<string | null>(null);
-  const [importingLocal, setImportingLocal] = React.useState(false);
+  const [avatarMenuOpen, setAvatarMenuOpen] = useState(false);
+  const [envMenuOpen, setEnvMenuOpen] = useState(false);
+  const [projectMenuOpen, setProjectMenuOpen] = useState(false);
+  const [localImportError, setLocalImportError] = useState<string | null>(null);
+  const [importingLocal, setImportingLocal] = useState(false);
 
-  const scanLocal = React.useCallback(async () => {
-    setScanningLocal(true);
-    try {
-      const res = await daemonRpc.request<LocalScanResult>("local.scanAgents", {});
-      setLocalScan(res);
-      setSelectedLocalKind((prev) => {
-        if (prev && res.agents.some((a) => a.kind === prev && a.installed)) return prev;
-        const firstImportable = res.agents.find((a) => a.installed && a.importMode !== "detect-only");
-        return firstImportable?.kind ?? res.agents.find((a) => a.installed)?.kind ?? null;
-      });
-    } catch {
-      // 扫描失败不阻断正常创建
-    } finally {
-      setScanningLocal(false);
-    }
+  const avatarWrapRef = useRef<HTMLDivElement>(null);
+  const envWrapRef = useRef<HTMLDivElement>(null);
+  const projectWrapRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const onDown = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (avatarWrapRef.current && !avatarWrapRef.current.contains(target)) setAvatarMenuOpen(false);
+      if (envWrapRef.current && !envWrapRef.current.contains(target)) setEnvMenuOpen(false);
+      if (projectWrapRef.current && !projectWrapRef.current.contains(target)) setProjectMenuOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setAvatarMenuOpen(false);
+        setEnvMenuOpen(false);
+        setProjectMenuOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("keydown", onKey);
+    };
   }, []);
-
-  React.useEffect(() => {
-    void scanLocal();
-  }, [scanLocal]);
-
-  const installedLocalAgents = React.useMemo(
-    () => (localScan?.agents ?? []).filter((a) => a.installed),
-    [localScan]
-  );
-  const activeLocalAgent = React.useMemo(
-    () => installedLocalAgents.find((a) => a.kind === selectedLocalKind) ?? null,
-    [installedLocalAgents, selectedLocalKind]
-  );
-
-  const pickLocalModel = (agent: LocalAgentInfo, model?: LocalDiscoveredModel) => {
-    if (agent.importMode === "detect-only" && !model?.baseUrl) return;
-    const shortApp = agent.label.split("（")[0].trim();
-    const modelId = model?.id ?? agent.defaultModel ?? "default";
-    const logicalModelId = model?.logicalModelId ?? agent.logicalModelId ?? `local-${agent.kind}`;
-    const displayName =
-      model?.label && model.label !== model.id
-        ? `${shortApp} · ${model.label}`
-        : modelId === "default"
-          ? `${shortApp}（本机默认）`
-          : `${shortApp} · ${modelId}`;
-    const imported = Boolean(model ? model.imported : (agent.importedEndpointIds?.length ?? 0) > 0);
-    setLocalImportError(null);
-    setPendingLocalImport({ agent, model, logicalModelId, displayName, imported });
-    setPreferredModelId(logicalModelId);
-  };
 
   const toggleSkill = (id: string) => {
     setKeptSkills((prev) => {
@@ -576,25 +521,18 @@ function BotCreateStudio({
     });
   };
 
+  const selectedExpert = experts.find((e) => e.id === expertId);
+  const selectedProject = projects.find((p) => p.path === projectPath);
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!name.trim() || !expertId || busy || importingLocal) return;
     setLocalImportError(null);
     let finalModelId = preferredModelId || undefined;
-    if (pendingLocalImport && !pendingLocalImport.imported) {
+    if (pendingLocal && !pendingLocal.imported) {
       setImportingLocal(true);
       try {
-        const { agent, model, displayName, logicalModelId } = pendingLocalImport;
-        const mode = model?.baseUrl || agent.importMode === "openai-local" ? "openai-local" : "local-cli";
-        await daemonRpc.request("local.importAgent", {
-          kind: agent.kind,
-          importMode: mode,
-          binPath: agent.binPath,
-          baseUrl: model?.baseUrl || agent.baseUrl,
-          model: model?.id ?? agent.defaultModel ?? "default",
-          displayName
-        });
-        finalModelId = logicalModelId;
+        finalModelId = await importPendingLocalSelection(pendingLocal);
       } catch (err) {
         setLocalImportError(err instanceof Error ? err.message : String(err));
         setImportingLocal(false);
@@ -614,9 +552,9 @@ function BotCreateStudio({
         projectPath: projectPath || null,
         approvalMode,
         templateId: template?.id ?? null,
-        watches: watches.trim() || undefined,
-        does: does.trim() || undefined,
-        reports: reports.trim() || undefined,
+        watches: template?.watches,
+        does: template?.does,
+        reports: template?.reports,
         keepSkills: template ? [...keptSkills] : undefined,
         createSchedules: template ? createSchedules : undefined,
         createEvents: template ? createEvents : undefined
@@ -628,428 +566,355 @@ function BotCreateStudio({
   return (
     <form
       onSubmit={handleSubmit}
-      className="relative overflow-hidden rounded-xl border border-line bg-surface"
+      className="relative mx-auto w-full max-w-[496px] overflow-visible rounded-2xl border border-line bg-surface shadow-[0_20px_64px_rgba(0,0,0,0.14)]"
     >
-      {/* Orca 风格顶部柔光主题色带 */}
+      {/* Orca 风格柔和浅蓝顶部微光 */}
       <div
         aria-hidden
-        className="pointer-events-none absolute inset-x-0 top-0 h-20"
+        className="pointer-events-none absolute inset-x-0 top-0 h-24 rounded-t-2xl"
         style={{
-          background: `linear-gradient(180deg, ${accentColor}26, transparent)`
+          background: `linear-gradient(180deg, ${accentColor}1c 0%, transparent 100%)`
         }}
       />
 
-      <div className="relative space-y-4 p-5">
+      <div className="relative space-y-5 p-6">
+        {/* 顶栏 */}
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2">
-            <button type="button" className={BTN} onClick={onBackToTemplates} disabled={busy}>
-              <ArrowLeft size={13} />
-              {isEn ? "Templates" : "返回模板库"}
-            </button>
-            <h3 className="text-sm font-semibold text-fg">
+            {template && (
+              <button
+                type="button"
+                onClick={onOpenTemplates}
+                disabled={busy}
+                className="flex h-6 w-6 items-center justify-center rounded-md text-fg-muted hover:bg-hover hover:text-fg"
+                title={isEn ? "Back to templates" : "返回模板库"}
+              >
+                <ArrowLeft size={14} />
+              </button>
+            )}
+            <h3 className="text-[14px] font-semibold text-fg">
               {template
-                ? isEn
-                  ? `New Bot · ${template.name}`
-                  : `新建 Bot · ${template.name}`
-                : isEn
-                  ? "New blank Bot"
-                  : "新建空白 Bot"}
+                ? isEn ? `New bot · ${template.name}` : `新建 bot · ${template.name}`
+                : isEn ? "New bot" : "新建 bot"}
             </h3>
           </div>
-          <button type="button" className={BTN} onClick={onCancel} disabled={busy}>
-            {isEn ? "Cancel" : "取消"}
+          <button
+            type="button"
+            onClick={onCancel}
+            disabled={busy}
+            aria-label={isEn ? "Close" : "关闭"}
+            className="flex h-7 w-7 items-center justify-center rounded-lg text-fg-muted transition-colors hover:bg-hover hover:text-fg"
+          >
+            <X size={15} />
           </button>
         </div>
 
-        {/* 头像、色带与名称 */}
-        <div className="flex flex-col gap-3 sm:flex-row sm:items-start">
-          <BotAvatar avatar={avatar} accentColor={accentColor} size="xl" className="shadow-xs" />
-          <div className="min-w-0 flex-1 space-y-2.5">
-            <div>
-              <label className={LABEL}>{isEn ? "Name" : "名称"}</label>
-              <input
-                className={INPUT}
-                autoFocus
-                required
-                maxLength={40}
-                placeholder={isEn ? "e.g. PR Reviewer, CI Triage" : "如：代码审查员、CI 失败调查员"}
-                value={name}
-                onChange={(e) => setName(e.target.value)}
-              />
-            </div>
-            <div className="flex flex-wrap items-center gap-2">
-              <BotAvatarPicker value={avatar} onChange={setAvatar} accentColor={accentColor} />
-              <span className="h-4 w-px bg-line" />
-              <div className="flex flex-wrap items-center gap-1.5">
-                {ACCENT_COLORS.map((color) => (
-                  <button
-                    key={color}
-                    type="button"
-                    aria-label={color}
-                    onClick={() => setAccentColor(color)}
-                    className={`flex h-5 w-5 items-center justify-center rounded-full border transition-transform ${
-                      accentColor === color ? "scale-110 border-fg" : "border-transparent opacity-75 hover:opacity-100"
-                    }`}
-                    style={{ background: color }}
-                  >
-                    {accentColor === color && <Check size={10} className="text-white" />}
-                  </button>
-                ))}
+        {/* 头像（可点击弹出编辑）+ 无边框大号名称输入 */}
+        <div className="flex items-center gap-3.5">
+          <div className="relative" ref={avatarWrapRef}>
+            <button
+              type="button"
+              onClick={() => setAvatarMenuOpen((v) => !v)}
+              title={isEn ? "Change avatar & theme color" : "更换头像与主题色"}
+              className="group relative block rounded-2xl transition-transform hover:scale-[1.03]"
+            >
+              <BotAvatar avatar={avatar} accentColor={accentColor} size="xl" />
+              <span className="absolute -right-1 -bottom-1 flex h-5 w-5 items-center justify-center rounded-full border border-line-strong bg-surface text-fg-muted shadow-xs transition-colors group-hover:text-fg">
+                <Pencil size={10} />
+              </span>
+            </button>
+
+            {avatarMenuOpen && (
+              <div className="absolute top-[calc(100%+8px)] left-0 z-[200] w-[264px] rounded-2xl border border-line-strong bg-surface p-3 shadow-[0_16px_44px_rgba(0,0,0,0.16)]">
+                <div className="mb-2 text-[11px] font-medium text-fg-faint">
+                  {isEn ? "Avatar" : "选择头像"}
+                </div>
+                <BotAvatarPicker
+                  value={avatar}
+                  onChange={(next) => {
+                    setAvatar(next);
+                  }}
+                  accentColor={accentColor}
+                />
+                <div className="mt-3 border-t border-line pt-2.5">
+                  <div className="mb-2 text-[11px] font-medium text-fg-faint">
+                    {isEn ? "Accent wash" : "主题微光色"}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {ACCENT_COLORS.map((color) => (
+                      <button
+                        key={color}
+                        type="button"
+                        aria-label={color}
+                        onClick={() => setAccentColor(color)}
+                        className={`flex h-5 w-5 items-center justify-center rounded-full transition-transform ${
+                          accentColor === color ? "scale-110 ring-2 ring-fg/30 ring-offset-1 ring-offset-surface" : "opacity-80 hover:opacity-100"
+                        }`}
+                        style={{ background: color }}
+                      >
+                        {accentColor === color && <Check size={10} className="text-white" />}
+                      </button>
+                    ))}
+                  </div>
+                </div>
               </div>
-            </div>
+            )}
           </div>
+
+          <input
+            autoFocus
+            required
+            maxLength={40}
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            placeholder={isEn ? "Name" : "名称"}
+            className="min-w-0 flex-1 bg-transparent text-[19px] font-semibold tracking-tight text-fg outline-none placeholder:font-medium placeholder:text-fg-faint"
+          />
         </div>
 
-        {/* 身份说明 / 模板三段职责 */}
-        {template ? (
-          <div className="space-y-2.5 rounded-xl border border-line bg-subtle/40 p-3.5">
-            <div className="text-[11px] font-semibold text-fg-muted">
-              {isEn ? "Identity (written to SOUL.md)" : "职责画像（将写入初始 SOUL.md，后续可随时在对话中调整）"}
-            </div>
-            <div className="grid grid-cols-1 gap-2.5">
-              <div>
-                <label className={LABEL}>{isEn ? "Watches" : "关注范围 (Watches)"}</label>
-                <input className={INPUT} value={watches} onChange={(e) => setWatches(e.target.value)} />
-              </div>
-              <div>
-                <label className={LABEL}>{isEn ? "Does" : "核心职责 (Does)"}</label>
-                <input className={INPUT} value={does} onChange={(e) => setDoes(e.target.value)} />
-              </div>
-              <div>
-                <label className={LABEL}>{isEn ? "Reports" : "汇报方式 (Reports)"}</label>
-                <input className={INPUT} value={reports} onChange={(e) => setReports(e.target.value)} />
-              </div>
-            </div>
-          </div>
-        ) : (
-          <div>
-            <label className={LABEL}>
-              {isEn ? "Identity — who it is and what it does" : "一句话说明它是谁、负责做什么（写入初始 SOUL.md）"}
-            </label>
-            <textarea
-              className={INPUT}
-              rows={3}
-              maxLength={2000}
-              placeholder={
-                isEn
-                  ? "e.g. Investigate CI failures, report root cause and reproduction commands first; wait for approval before editing code."
-                  : "例如：只负责调查 CI 失败原因，先给结论和复现命令；修改代码前必须等待人工审批。"
-              }
-              value={persona}
-              onChange={(e) => setPersona(e.target.value)}
-            />
-          </div>
-        )}
+        {/* 职责描述框（写入初始 SOUL.md） */}
+        <textarea
+          rows={4}
+          maxLength={2000}
+          value={persona}
+          onChange={(e) => setPersona(e.target.value)}
+          placeholder={
+            isEn
+              ? "Who it is and what it does"
+              : "它是谁，负责做什么"
+          }
+          className="min-h-[112px] w-full resize-none rounded-xl border border-line-strong/75 bg-surface px-3.5 py-3 text-[13px] leading-relaxed text-fg outline-none transition-colors placeholder:text-fg-faint focus:border-line-strong"
+        />
 
-        {/* 模板随附资产胶囊（可勾选保留） */}
+        {/* 模板附带能力精简胶囊（仅从模板进入时显示） */}
         {template && (template.skills.length > 0 || template.schedules.length > 0 || template.events.length > 0) && (
-          <div className="space-y-2 rounded-xl border border-line bg-subtle/30 p-3.5">
-            <div className="text-[11px] font-semibold text-fg-muted">
-              {isEn ? "Included with template" : "随模板装配的能力"}
-            </div>
-            <div className="flex flex-wrap gap-2">
-              {template.skills.map((skill) => {
-                const checked = keptSkills.has(skill.id);
-                return (
-                  <button
-                    key={skill.id}
-                    type="button"
-                    onClick={() => toggleSkill(skill.id)}
-                    className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11.5px] transition-colors ${
-                      checked
-                        ? "border-accent/50 bg-accent/10 text-fg"
-                        : "border-line bg-surface text-fg-faint line-through"
-                    }`}
-                    title={skill.line}
-                  >
-                    <BookOpen size={12} />
-                    <span>{skill.name}</span>
-                    {checked && <Check size={11} />}
-                  </button>
-                );
-              })}
-
-              {template.schedules.length > 0 && (
+          <div className="flex flex-wrap gap-1.5">
+            {template.skills.map((skill) => {
+              const checked = keptSkills.has(skill.id);
+              return (
                 <button
+                  key={skill.id}
                   type="button"
-                  onClick={() => setCreateSchedules((v) => !v)}
-                  className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11.5px] transition-colors ${
-                    createSchedules
-                      ? "border-accent/50 bg-accent/10 text-fg"
-                      : "border-line bg-surface text-fg-faint"
+                  onClick={() => toggleSkill(skill.id)}
+                  className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] transition-colors ${
+                    checked
+                      ? "border-line-strong bg-subtle text-fg"
+                      : "border-line bg-surface text-fg-faint line-through"
                   }`}
                 >
-                  <Clock3 size={12} />
-                  <span>
-                    {isEn
-                      ? `${template.schedules.length} schedule draft (paused)`
-                      : `预置 ${template.schedules.length} 个定时任务（默认暂停）`}
-                  </span>
-                  {createSchedules && <Check size={11} />}
+                  <BookOpen size={11} />
+                  <span>{skill.name}</span>
+                  {checked && <Check size={10} />}
                 </button>
-              )}
-
-              {template.events.length > 0 && (
-                <button
-                  type="button"
-                  onClick={() => setCreateEvents((v) => !v)}
-                  className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11.5px] transition-colors ${
-                    createEvents
-                      ? "border-accent/50 bg-accent/10 text-fg"
-                      : "border-line bg-surface text-fg-faint"
-                  }`}
-                >
-                  <Webhook size={12} />
-                  <span>
-                    {isEn
-                      ? `${template.events.length} webhook draft (paused)`
-                      : `预置 ${template.events.length} 个 Webhook 草稿（默认暂停）`}
-                  </span>
-                  {createEvents && <Check size={11} />}
-                </button>
-              )}
-            </div>
+              );
+            })}
+            {template.schedules.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setCreateSchedules((v) => !v)}
+                className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] transition-colors ${
+                  createSchedules ? "border-line-strong bg-subtle text-fg" : "border-line bg-surface text-fg-faint"
+                }`}
+              >
+                <Clock3 size={11} />
+                <span>{isEn ? `${template.schedules.length} schedule` : `${template.schedules.length} 个定时草稿`}</span>
+                {createSchedules && <Check size={10} />}
+              </button>
+            )}
+            {template.events.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setCreateEvents((v) => !v)}
+                className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] transition-colors ${
+                  createEvents ? "border-line-strong bg-subtle text-fg" : "border-line bg-surface text-fg-faint"
+                }`}
+              >
+                <Zap size={11} />
+                <span>{isEn ? `${template.events.length} webhook` : `${template.events.length} 个事件草稿`}</span>
+                {createEvents && <Check size={10} />}
+              </button>
+            )}
           </div>
         )}
 
-        {/* 本机 AI 编辑器 / CLI 与可用模型直选（Orca 式自动探测） */}
-        <div className="space-y-2.5 rounded-xl border border-line bg-subtle/30 p-3.5">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-1.5 text-[11px] font-semibold text-fg-muted">
-              <Cpu size={12} />
-              <span>{isEn ? "AI engine & model" : "驱动引擎与模型（自动探测本机 AI 软件）"}</span>
-              {installedLocalAgents.length > 0 && (
-                <span className="rounded-full bg-active px-1.5 py-0.5 text-[10px] font-normal text-fg-muted">
-                  {isEn
-                    ? `${installedLocalAgents.length} detected`
-                    : `已识别 ${installedLocalAgents.length} 个本机工具`}
-                </span>
-              )}
+        {/* 并排双列选择器：电脑（运行环境 + 专家能力）| 智能体（Orca 多栏选择器） */}
+        <div className="grid grid-cols-2 gap-3">
+          <div className="relative" ref={envWrapRef}>
+            <div className="mb-1.5 text-[11.5px] font-medium text-fg-muted">
+              {isEn ? "Computer" : "电脑"}
             </div>
             <button
               type="button"
-              className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10.5px] text-fg-faint hover:bg-hover hover:text-fg"
-              onClick={() => void scanLocal()}
-              disabled={scanningLocal}
+              onClick={() => setEnvMenuOpen((v) => !v)}
+              className={`flex h-9 w-full items-center justify-between gap-2 rounded-xl border bg-surface px-3 text-[12.5px] text-fg transition-colors ${
+                envMenuOpen ? "border-line-strong ring-2 ring-fg/5" : "border-line-strong/80 hover:border-line-strong"
+              }`}
             >
-              <RefreshCw size={11} className={scanningLocal ? "animate-spin" : ""} />
-              <span>{scanningLocal ? (isEn ? "Scanning…" : "扫描中…") : isEn ? "Rescan" : "重新探测"}</span>
+              <span className="flex min-w-0 items-center gap-2">
+                <Laptop size={14} className="shrink-0 text-fg-muted" />
+                <span className="truncate">{isEn ? "Local Mac" : "本地 Mac"}</span>
+              </span>
+              <ChevronDown size={13} className={`shrink-0 text-fg-faint transition-transform ${envMenuOpen ? "rotate-180" : ""}`} />
             </button>
-          </div>
-
-          {installedLocalAgents.length > 0 && (
-            <div className="space-y-2">
-              <div className="flex flex-wrap gap-1.5">
-                {installedLocalAgents.map((agent) => {
-                  const shortName = agent.label.split("（")[0].trim();
-                  const isSelected = activeLocalAgent?.kind === agent.kind;
-                  const authed = agent.authStatus === "logged_in" || agent.authStatus === "api_key";
-                  return (
-                    <button
-                      key={agent.kind}
-                      type="button"
-                      onClick={() => setSelectedLocalKind(agent.kind)}
-                      className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] transition-colors ${
-                        isSelected
-                          ? "border-accent bg-accent/10 text-fg font-medium"
-                          : "border-line bg-surface text-fg-muted hover:bg-hover hover:text-fg"
-                      }`}
-                      title={agent.binPath || agent.appPath || agent.label}
-                    >
-                      <span
-                        className={`h-1.5 w-1.5 rounded-full ${
-                          authed ? "bg-green" : agent.importMode === "detect-only" ? "bg-fg-faint/60" : "bg-amber"
-                        }`}
-                      />
-                      <span>{shortName}</span>
-                      {agent.version && <span className="text-[10px] text-fg-faint">v{agent.version.replace(/^v/i, "")}</span>}
-                    </button>
-                  );
-                })}
-              </div>
-
-              {activeLocalAgent && (
-                <div className="rounded-lg border border-line bg-surface/80 p-2.5">
-                  {activeLocalAgent.importMode === "detect-only" ? (
-                    <p className="text-[11px] leading-5 text-fg-muted">
-                      {activeLocalAgent.importHint ||
-                        (isEn
-                          ? "Detected desktop editor. Select a CLI engine (e.g. Claude Code / Codex / Ollama) or a configured model below."
-                          : "已检测到该桌面编辑器。如需直接驱动 Bot 执行，请选择本机 CLI 引擎（如 Claude Code / Codex / Ollama）或下方模型池通道。")}
-                    </p>
-                  ) : (
-                    <div className="space-y-1.5">
-                      <div className="flex items-center justify-between text-[10.5px] text-fg-faint">
-                        <span>
-                          {activeLocalAgent.importHint ||
-                            (isEn ? "Pick a model to bind directly (auto-imports if needed)" : "点选即可绑定给此 Bot（未导入的模型会在创建时自动接入）")}
-                        </span>
-                        {(activeLocalAgent.authStatus === "logged_in" || activeLocalAgent.authStatus === "api_key") && (
-                          <span className="text-green">
-                            {activeLocalAgent.authStatus === "logged_in"
-                              ? isEn
-                                ? "Signed in"
-                                : "已登录"
-                              : "API Key"}
-                          </span>
-                        )}
-                      </div>
-                      <div className="flex flex-wrap gap-1.5">
-                        {activeLocalAgent.models && activeLocalAgent.models.length > 0 ? (
-                          activeLocalAgent.models.slice(0, 10).map((m) => {
-                            const active = preferredModelId === m.logicalModelId;
-                            return (
-                              <button
-                                key={`${activeLocalAgent.kind}-${m.id}`}
-                                type="button"
-                                onClick={() => pickLocalModel(activeLocalAgent, m)}
-                                className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] transition-colors ${
-                                  active
-                                    ? "border-accent bg-accent text-accent-contrast font-medium"
-                                    : "border-line bg-subtle/50 text-fg-muted hover:border-line-strong hover:text-fg"
-                                }`}
-                              >
-                                <span>{m.label || m.id}</span>
-                                {m.imported && !active && (
-                                  <span className="text-[9.5px] text-green">✓</span>
-                                )}
-                              </button>
-                            );
-                          })
-                        ) : (
-                          <button
-                            type="button"
-                            onClick={() => pickLocalModel(activeLocalAgent)}
-                            className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] transition-colors ${
-                              preferredModelId === (activeLocalAgent.logicalModelId ?? `local-${activeLocalAgent.kind}`)
-                                ? "border-accent bg-accent text-accent-contrast font-medium"
-                                : "border-line bg-subtle/50 text-fg-muted hover:border-line-strong hover:text-fg"
-                            }`}
-                          >
-                            <span>{isEn ? "Use local default" : "使用本机默认模型"}</span>
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  )}
+            {envMenuOpen && (
+              <div className="absolute top-[calc(100%+6px)] left-0 z-[200] w-[260px] rounded-xl border border-line-strong bg-surface p-1.5 shadow-[0_14px_40px_rgba(0,0,0,0.14)]">
+                <div className="px-2 py-1 text-[10.5px] font-medium text-fg-faint">
+                  {isEn ? "Local runtime · Expert base" : "本机运行 · 专家能力基座"}
                 </div>
-              )}
-            </div>
-          )}
-
-          {/* 模型池下拉选择（兼容云端/官方/已导入模型与自动路由） */}
-          <div className="flex flex-col gap-1.5 sm:flex-row sm:items-center">
-            <select
-              className={`${INPUT} flex-1`}
-              value={pendingLocalImport && !pendingLocalImport.imported ? "__pending_local__" : preferredModelId}
-              onChange={(e) => {
-                setPendingLocalImport(null);
-                setPreferredModelId(e.target.value);
-              }}
-            >
-              {pendingLocalImport && !pendingLocalImport.imported && (
-                <option value="__pending_local__">
-                  {pendingLocalImport.displayName}（{isEn ? "auto-import on create" : "创建时自动接入"}）
-                </option>
-              )}
-              <option value="">{isEn ? "Auto routing (model pool default)" : "自动路由（沿用模型池默认）"}</option>
-              {models.map((m) => (
-                <option key={m.id} value={m.id}>
-                  {m.displayName}
-                </option>
-              ))}
-            </select>
+                <div className="max-h-[210px] space-y-0.5 overflow-y-auto">
+                  {experts.map((ex) => (
+                    <button
+                      key={ex.id}
+                      type="button"
+                      onClick={() => {
+                        setExpertId(ex.id);
+                        setEnvMenuOpen(false);
+                      }}
+                      className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] transition-colors ${
+                        ex.id === expertId ? "bg-active font-medium text-fg" : "text-fg-muted hover:bg-hover hover:text-fg"
+                      }`}
+                    >
+                      <span className="truncate">{ex.name}</span>
+                      {ex.id === expertId && <Check size={12} className="shrink-0 text-fg" />}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
-          {localImportError && <p className="text-[11px] text-red">{localImportError}</p>}
+
+          <div>
+            <div className="mb-1.5 text-[11.5px] font-medium text-fg-muted">
+              {isEn ? "Agent" : "智能体"}
+            </div>
+            <BotModelSelector
+              value={preferredModelId}
+              pendingLocal={pendingLocal}
+              models={models}
+              taskModels={taskModels}
+              onChange={(nextId, nextPending) => {
+                setLocalImportError(null);
+                setPreferredModelId(nextId);
+                setPendingLocal(nextPending);
+              }}
+              reasoningEffort={reasoningEffort}
+              onReasoningEffortChange={setReasoningEffort}
+              approvalMode={approvalMode}
+              onApprovalModeChange={setApprovalMode}
+              variant="field"
+              align="right"
+            />
+          </div>
         </div>
 
-        {/* 默认项目快捷选择 + 可折叠高级设置 */}
-        <div className="space-y-2.5">
-          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-            <div>
-              <label className={LABEL}>{isEn ? "Default project (optional)" : "默认代码项目（可选）"}</label>
-              <select
-                className={INPUT}
-                value={projectPath}
-                onChange={(e) => setProjectPath(e.target.value)}
-              >
-                <option value="">{isEn ? "Decide in first chat" : "稍后在首次对话中指定"}</option>
-                {projects.map((p) => (
-                  <option key={p.path} value={p.path}>
-                    {p.name}
-                  </option>
-                ))}
-              </select>
-            </div>
-            <div className="flex items-end">
+        {localImportError && (
+          <div className="rounded-xl border border-red/25 bg-red-bg px-3 py-2 text-[11.5px] text-red">
+            {localImportError}
+          </div>
+        )}
+
+        {/* 轻量级「+ 关联项目」胶囊（对齐 Orca + Link to a project） */}
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="relative" ref={projectWrapRef}>
+            {selectedProject ? (
+              <span className="inline-flex h-7 items-center gap-1.5 rounded-full border border-line-strong bg-subtle/70 pr-1.5 pl-2.5 text-[12px] text-fg">
+                <Folder size={12} className="text-fg-muted" />
+                <span className="max-w-[180px] truncate">{selectedProject.name}</span>
+                <button
+                  type="button"
+                  onClick={() => setProjectPath("")}
+                  className="flex h-4 w-4 items-center justify-center rounded-full text-fg-faint hover:bg-hover hover:text-fg"
+                  title={isEn ? "Unlink project" : "取消关联"}
+                >
+                  <X size={10} />
+                </button>
+              </span>
+            ) : (
               <button
                 type="button"
-                className="inline-flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-[11.5px] font-medium text-fg-muted hover:bg-hover hover:text-fg"
-                onClick={() => setShowAdvanced((v) => !v)}
+                onClick={() => setProjectMenuOpen((v) => !v)}
+                className="inline-flex h-7 items-center gap-1.5 rounded-full border border-line bg-surface px-2.5 text-[12px] text-fg-muted transition-colors hover:border-line-strong hover:bg-hover/60 hover:text-fg"
               >
-                <Wrench size={12} />
-                <span>{isEn ? "Advanced (expert, approval)" : "高级选项（专家基座、审批）"}</span>
-                {showAdvanced ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                <Plus size={12} />
+                <span>{isEn ? "Link to a project" : "关联代码项目"}</span>
               </button>
-            </div>
+            )}
+
+            {projectMenuOpen && (
+              <div className="absolute top-[calc(100%+6px)] left-0 z-[200] w-[248px] rounded-xl border border-line-strong bg-surface p-1.5 shadow-[0_14px_40px_rgba(0,0,0,0.14)]">
+                {projects.length === 0 ? (
+                  <div className="px-2.5 py-3 text-center text-[11.5px] text-fg-faint">
+                    {isEn ? "No projects yet — you can link one later" : "还没有登记项目，可在首次对话中指定"}
+                  </div>
+                ) : (
+                  <div className="max-h-[200px] space-y-0.5 overflow-y-auto">
+                    {projects.map((p) => (
+                      <button
+                        key={p.path}
+                        type="button"
+                        onClick={() => {
+                          setProjectPath(p.path);
+                          setProjectMenuOpen(false);
+                        }}
+                        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] text-fg hover:bg-hover"
+                      >
+                        <Folder size={12} className="shrink-0 text-fg-muted" />
+                        <span className="min-w-0 flex-1 truncate">{p.name}</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
 
-          {showAdvanced && (
-            <div className="grid grid-cols-1 gap-2.5 rounded-xl border border-line bg-subtle/30 p-3 sm:grid-cols-2">
-              <div>
-                <label className={LABEL}>{isEn ? "Expert base" : "专家基座"}</label>
-                <select className={INPUT} value={expertId} onChange={(e) => setExpertId(e.target.value)}>
-                  {experts.map((expert) => (
-                    <option key={expert.id} value={expert.id}>
-                      {expert.name}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div>
-                <label className={LABEL}>{isEn ? "Approval mode" : "任务审批策略"}</label>
-                <select
-                  className={INPUT}
-                  value={approvalMode}
-                  onChange={(e) => setApprovalMode(e.target.value === "policy" ? "policy" : "manual")}
-                >
-                  <option value="manual">{isEn ? "Always manual (recommended)" : "始终人工审批（推荐）"}</option>
-                  <option value="policy">{isEn ? "Follow global policy" : "沿用全局审批策略"}</option>
-                </select>
-              </div>
-            </div>
+          {selectedExpert && selectedExpert.id !== "expert-general-assistant" && (
+            <span className="inline-flex h-7 items-center rounded-full bg-subtle px-2.5 text-[11px] text-fg-muted">
+              {selectedExpert.name}
+            </span>
           )}
         </div>
 
-        {/* 底部操作栏 */}
-        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line pt-3">
-          <label className="flex cursor-pointer items-center gap-2 text-[11.5px] text-fg-muted">
-            <input
-              type="checkbox"
-              checked={startFirstRun}
-              onChange={(e) => setStartFirstRun(e.target.checked)}
-            />
-            <span>
-              {isEn
-                ? "Open chat immediately and start first-run setup"
-                : "创建后立即进入对话，由 Bot 引导完成初始化"}
-            </span>
-          </label>
-          <div className="flex items-center gap-2">
-            <button type="button" className={BTN} onClick={onCancel} disabled={busy}>
-              {isEn ? "Cancel" : "取消"}
+        {/* 底栏 */}
+        <div className="flex items-center justify-between gap-2 border-t border-line pt-4">
+          <div className="flex items-center gap-3 text-[11.5px] text-fg-faint">
+            <button
+              type="button"
+              onClick={onOpenTemplates}
+              className="hover:text-fg transition-colors"
+            >
+              {isEn ? "Templates" : "浏览模板"}
             </button>
-            <button type="submit" className={PRIMARY} disabled={busy || importingLocal || !name.trim()}>
-              {importingLocal ? <Loader2 size={13} className="animate-spin" /> : <Sparkles size={13} />}
-              {importingLocal
-                ? isEn
-                  ? "Connecting local model…"
-                  : "正在接入本机模型…"
-                : isEn
-                  ? "Create Bot"
-                  : "创建 Bot"}
+            <button
+              type="button"
+              onClick={onOpenImport}
+              className="hover:text-fg transition-colors"
+            >
+              {isEn ? "Import" : "导入配置包"}
             </button>
+            <label className="hidden cursor-pointer items-center gap-1.5 sm:inline-flex">
+              <input
+                type="checkbox"
+                checked={startFirstRun}
+                onChange={(e) => setStartFirstRun(e.target.checked)}
+                className="accent-accent"
+              />
+              <span>{isEn ? "Open chat" : "创建后立即对话"}</span>
+            </label>
           </div>
+
+          <button
+            type="submit"
+            disabled={busy || importingLocal || !name.trim()}
+            className={PRIMARY}
+          >
+            {importingLocal || busy ? <Loader2 size={13} className="animate-spin" /> : <Sparkles size={13} />}
+            <span>
+              {importingLocal
+                ? isEn ? "Connecting…" : "接入引擎中…"
+                : isEn ? "Create bot" : "创建 Bot"}
+            </span>
+          </button>
         </div>
       </div>
     </form>
@@ -1071,13 +936,13 @@ function BotImportStudio({
   onCancel: () => void;
   onImport: (input: ImportBotBundleInput, options: { startFirstRun: boolean }) => Promise<void> | void;
 }) {
-  const [rawText, setRawText] = React.useState("");
-  const [bundle, setBundle] = React.useState<BotPackageBundle | null>(null);
-  const [parseError, setParseError] = React.useState<string | null>(null);
-  const [name, setName] = React.useState("");
-  const [projectPath, setProjectPath] = React.useState("");
-  const [startFirstRun, setStartFirstRun] = React.useState(true);
-  const fileInputRef = React.useRef<HTMLInputElement | null>(null);
+  const [rawText, setRawText] = useState("");
+  const [bundle, setBundle] = useState<BotPackageBundle | null>(null);
+  const [parseError, setParseError] = useState<string | null>(null);
+  const [name, setName] = useState("");
+  const [projectPath, setProjectPath] = useState("");
+  const [startFirstRun, setStartFirstRun] = useState(true);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const tryParse = (text: string) => {
     setRawText(text);
@@ -1125,72 +990,76 @@ function BotImportStudio({
   const accent = bundle?.accentColor || "#3b82f6";
 
   return (
-    <div className="relative overflow-hidden rounded-xl border border-line bg-surface">
+    <div className="relative mx-auto w-full max-w-[540px] overflow-hidden rounded-2xl border border-line bg-surface shadow-[0_20px_64px_rgba(0,0,0,0.14)]">
       <div
         aria-hidden
         className="pointer-events-none absolute inset-x-0 top-0 h-20"
-        style={{ background: `linear-gradient(180deg, ${accent}22, transparent)` }}
+        style={{ background: `linear-gradient(180deg, ${accent}1a, transparent)` }}
       />
-      <div className="relative space-y-4 p-5">
+      <div className="relative space-y-4 p-6">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2">
-            <button type="button" className={BTN} onClick={onBackToTemplates} disabled={busy}>
-              <ArrowLeft size={13} />
-              {isEn ? "Templates" : "返回模板库"}
+            <button
+              type="button"
+              onClick={onBackToTemplates}
+              disabled={busy}
+              className="flex h-6 w-6 items-center justify-center rounded-md text-fg-muted hover:bg-hover hover:text-fg"
+            >
+              <ArrowLeft size={14} />
             </button>
-            <h3 className="text-sm font-semibold text-fg">
+            <h3 className="text-[14px] font-semibold text-fg">
               {isEn ? "Import Bot bundle" : "导入 Bot 配置包"}
             </h3>
           </div>
-          <button type="button" className={BTN} onClick={onCancel} disabled={busy}>
-            {isEn ? "Cancel" : "取消"}
+          <button
+            type="button"
+            onClick={onCancel}
+            disabled={busy}
+            className="flex h-7 w-7 items-center justify-center rounded-lg text-fg-muted hover:bg-hover hover:text-fg"
+          >
+            <X size={15} />
           </button>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <input
-            ref={fileInputRef}
-            type="file"
-            accept=".json,application/json"
-            className="hidden"
-            onChange={handleFile}
-          />
+          <input ref={fileInputRef} type="file" accept=".json,application/json" className="hidden" onChange={handleFile} />
           <button type="button" className={BTN} onClick={() => fileInputRef.current?.click()}>
             <Upload size={13} />
-            {isEn ? "Choose .myagent-bot.json file" : "选择 .myagent-bot.json 文件"}
+            {isEn ? "Choose .myagent-bot.json" : "选择 .myagent-bot.json 文件"}
           </button>
-          <span className="text-[11px] text-fg-faint">
-            {isEn ? "or paste bundle JSON below" : "或直接粘贴配置包 JSON 内容"}
+          <span className="text-[11.5px] text-fg-faint">
+            {isEn ? "or paste JSON below" : "或直接粘贴配置包 JSON"}
           </span>
         </div>
 
         <textarea
-          className={`${INPUT} min-h-[120px] resize-y font-code text-[11px] leading-relaxed`}
-          placeholder={isEn ? 'Paste exported {"version": 1, "name": ...} JSON here' : '在此粘贴导出的 {"version": 1, "name": ...} JSON 内容'}
+          className={`${INPUT} min-h-[120px] resize-y font-code text-[11.5px] leading-relaxed`}
+          placeholder={isEn ? 'Paste exported {"version": 1, "name": ...} JSON here' : '在此粘贴导出的 {"version": 1, "name": ...} JSON'}
           value={rawText}
           onChange={(e) => tryParse(e.target.value)}
           spellCheck={false}
         />
 
         {parseError && (
-          <div className="rounded-lg border border-red/25 bg-red-bg px-3 py-2 text-xs text-red">
+          <div className="rounded-xl border border-red/25 bg-red-bg px-3 py-2 text-xs text-red">
             {parseError}
           </div>
         )}
 
         {bundle && (
-          <div className="space-y-3 rounded-xl border border-line bg-subtle/40 p-3.5">
+          <div className="space-y-3 rounded-xl bg-subtle/50 p-3.5">
             <div className="flex items-center gap-3">
               <BotAvatar avatar={bundle.avatar} accentColor={accent} size="lg" />
-              <div className="min-w-0 flex-1 grid grid-cols-1 gap-2 sm:grid-cols-2">
-                <div>
-                  <label className={LABEL}>{isEn ? "Bot name" : "导入后的名称"}</label>
-                  <input className={INPUT} value={name} onChange={(e) => setName(e.target.value)} />
-                </div>
-                <div>
-                  <label className={LABEL}>{isEn ? "Default project (optional)" : "默认代码项目（可选）"}</label>
-                  <select className={INPUT} value={projectPath} onChange={(e) => setProjectPath(e.target.value)}>
-                    <option value="">{isEn ? "Choose later" : "稍后选择"}</option>
+              <div className="grid min-w-0 flex-1 grid-cols-1 gap-2 sm:grid-cols-2">
+                <input className={INPUT} value={name} onChange={(e) => setName(e.target.value)} placeholder={isEn ? "Name" : "名称"} />
+                <div className="flex items-center gap-1.5 rounded-xl border border-line-strong/80 bg-surface px-2.5 text-xs">
+                  <Folder size={12} className="shrink-0 text-fg-faint" />
+                  <select
+                    className="h-8 min-w-0 flex-1 bg-transparent text-xs text-fg outline-none"
+                    value={projectPath}
+                    onChange={(e) => setProjectPath(e.target.value)}
+                  >
+                    <option value="">{isEn ? "Link project later" : "稍后关联项目"}</option>
                     {projects.map((p) => (
                       <option key={p.path} value={p.path}>{p.name}</option>
                     ))}
@@ -1199,64 +1068,34 @@ function BotImportStudio({
               </div>
             </div>
 
-            <div className="flex flex-wrap gap-2 text-[11px] text-fg-muted">
-              <span className="inline-flex items-center gap-1 rounded-full border border-line bg-surface px-2.5 py-0.5">
-                <BookOpen size={11} /> {bundle.skills.length} {isEn ? "skills" : "项专属技能"}
-              </span>
-              <span className="inline-flex items-center gap-1 rounded-full border border-line bg-surface px-2.5 py-0.5">
-                <Clock3 size={11} /> {bundle.automations.length} {isEn ? "automations (paused)" : "个自动化（默认暂停）"}
-              </span>
-            </div>
-
-            {bundle.soul && (
-              <div>
-                <div className={LABEL}>{isEn ? "SOUL.md preview" : "SOUL.md 预览"}</div>
-                <pre className="max-h-36 overflow-auto rounded-lg border border-line bg-surface p-2.5 font-code text-[11px] leading-relaxed whitespace-pre-wrap text-fg-muted">
-                  {bundle.soul}
-                </pre>
-              </div>
-            )}
-
-            <div className="flex items-start gap-2 rounded-lg border border-amber-border/50 bg-amber-bg/40 px-3 py-2 text-[11px] leading-5 text-fg-muted">
+            <div className="flex items-start gap-2 rounded-lg bg-amber-bg/50 px-3 py-2 text-[11px] leading-5 text-fg-muted">
               <ShieldCheck size={14} className="mt-0.5 shrink-0 text-amber" />
               <span>
                 {isEn
-                  ? "Safety review: imported automations start paused, manual approval is enforced by default, and no private MEMORY or webhook secrets are included."
-                  : "安全审查：所有导入的自动化默认暂停，且默认开启人工审批；配置包不包含原主人的私人记忆与 Webhook 密钥。"}
+                  ? "Imported automations start paused and manual approval is enforced by default."
+                  : "安全保护：导入的自动化默认暂停，默认人工审批，不含私人记忆与密钥。"}
               </span>
             </div>
           </div>
         )}
 
-        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line pt-3">
-          <label className="flex cursor-pointer items-center gap-2 text-[11.5px] text-fg-muted">
-            <input
-              type="checkbox"
-              checked={startFirstRun}
-              onChange={(e) => setStartFirstRun(e.target.checked)}
-            />
-            <span>{isEn ? "Open chat immediately after import" : "导入后立即进入对话"}</span>
+        <div className="flex items-center justify-between gap-3 border-t border-line pt-4">
+          <label className="flex cursor-pointer items-center gap-1.5 text-[11.5px] text-fg-muted">
+            <input type="checkbox" checked={startFirstRun} onChange={(e) => setStartFirstRun(e.target.checked)} className="accent-accent" />
+            <span>{isEn ? "Open chat after import" : "导入后立即对话"}</span>
           </label>
-          <div className="flex items-center gap-2">
-            <button type="button" className={BTN} onClick={onCancel} disabled={busy}>
-              {isEn ? "Cancel" : "取消"}
-            </button>
-            <button
-              type="button"
-              className={PRIMARY}
-              disabled={busy || !bundle || !name.trim()}
-              onClick={() => {
-                if (!bundle || !name.trim()) return;
-                void onImport(
-                  { bundle, name: name.trim(), projectPath: projectPath || null },
-                  { startFirstRun }
-                );
-              }}
-            >
-              <Upload size={13} />
-              {isEn ? "Import Bot" : "确认导入 Bot"}
-            </button>
-          </div>
+          <button
+            type="button"
+            className={PRIMARY}
+            disabled={busy || !bundle || !name.trim()}
+            onClick={() => {
+              if (!bundle || !name.trim()) return;
+              void onImport({ bundle, name: name.trim(), projectPath: projectPath || null }, { startFirstRun });
+            }}
+          >
+            <Upload size={13} />
+            {isEn ? "Import Bot" : "确认导入"}
+          </button>
         </div>
       </div>
     </div>

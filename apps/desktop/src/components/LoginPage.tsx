@@ -37,13 +37,13 @@ export function LoginPage({ busy, error, browserWaiting, browserError, onBrowser
 
   return (
     <div className="flex h-full flex-col items-center justify-center bg-surface px-4 py-6 text-center">
-      <div className="flex w-[380px] max-w-[calc(100vw-48px)] flex-col items-center gap-2 rounded-[20px] border border-line bg-surface px-8 pt-9 pb-6.5 shadow-[0_12px_40px_rgba(0,0,0,0.08)]">
+      <div className="flex w-[360px] max-w-[calc(100vw-48px)] flex-col items-center gap-2 px-4 py-6">
         <img src="/icon.png" alt="Ocira" width={56} height={56} className="rounded-[14px]" />
         <h1 className="m-0 mt-2.5 text-[20px] font-semibold text-fg">登录 Ocira</h1>
         <p className="m-0 mb-3.5 text-center text-xs text-fg-faint">一个账号通 Web · 桌面端 · 手机端</p>
 
         {browserWaiting ? (
-          <div className="flex w-full items-center gap-2.5 rounded-xl border border-line bg-subtle px-3.5 py-3 text-left text-fg-muted">
+          <div className="flex w-full items-center gap-2.5 rounded-xl bg-subtle px-3.5 py-3 text-left text-fg-muted">
             <Loader2 size={18} className="shrink-0 animate-spin" />
             <div className="flex min-w-0 flex-1 flex-col gap-0.5">
               <strong className="text-[12.5px] text-fg">等待浏览器授权…</strong>
@@ -82,7 +82,7 @@ export function LoginPage({ busy, error, browserWaiting, browserError, onBrowser
         )}
 
         {displayError && (
-          <div className="w-full rounded-lg border border-red/30 bg-red-bg px-2.5 py-2 text-left text-xs leading-[1.5] text-red">
+          <div className="w-full rounded-lg bg-red-bg px-3 py-2 text-left text-xs leading-[1.5] text-red">
             {displayError}
           </div>
         )}

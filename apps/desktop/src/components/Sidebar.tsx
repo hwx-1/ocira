@@ -13,14 +13,17 @@ import {
   Folder,
   FolderPlus,
   GitBranch,
+  LayoutGrid,
   Loader2,
   LogOut,
   MessageSquare,
   Package,
+  Plus,
   RefreshCw,
   Settings,
   Shapes,
   SquarePen,
+  Upload,
   Users,
   X
 } from "lucide-react";
@@ -45,6 +48,7 @@ interface SidebarProps {
   onOpenChat: () => void;
   onOpenGroups: () => void;
   onOpenBots: () => void;
+  onQuickCreateBot?: (mode: "blank" | "templates" | "import") => void;
   bots: BotInfo[];
   activeBotId: string | null;
   onOpenBot: (botId: string) => void;
@@ -105,25 +109,33 @@ function NavButton({
 export function Sidebar(props: SidebarProps) {
   const {
     tasks, approvals, projects, selectedId, onSelect, onArchiveTask, onNewThread, onOpenExperts, onOpenModels,
-    onOpenChat, onOpenGroups, onOpenBots, bots, activeBotId, onOpenBot, onOpenPlugins, onOpenMemory,
+    onOpenChat, onOpenGroups, onOpenBots, onQuickCreateBot, bots, activeBotId, onOpenBot, onOpenPlugins, onOpenMemory,
     onOpenSettings, onAddProject, onRemoveProject, chatActive, groupsActive, settingsActive,
     connState, accountName, nickname, accountChip, busy, onLogout
   } = props;
   // 订阅语言切换（导航文案走 i18n）
-  useI18n();
+  const { lang } = useI18n();
+  const isEn = lang === "en";
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
   const [projectDialogOpen, setProjectDialogOpen] = useState(false);
   const [projectSaving, setProjectSaving] = useState(false);
   const [accountMenuOpen, setAccountMenuOpen] = useState(false);
+  const [botMenuOpen, setBotMenuOpen] = useState(false);
+  const [botSubmenuOpen, setBotSubmenuOpen] = useState(true);
   const accountWrapRef = useRef<HTMLDivElement | null>(null);
+  const botMenuRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    if (!accountMenuOpen) return;
+    if (!accountMenuOpen && !botMenuOpen) return;
     const onDown = (e: MouseEvent) => {
       if (accountWrapRef.current && !accountWrapRef.current.contains(e.target as Node)) setAccountMenuOpen(false);
+      if (botMenuRef.current && !botMenuRef.current.contains(e.target as Node)) setBotMenuOpen(false);
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setAccountMenuOpen(false);
+      if (e.key === "Escape") {
+        setAccountMenuOpen(false);
+        setBotMenuOpen(false);
+      }
     };
     document.addEventListener("mousedown", onDown);
     document.addEventListener("keydown", onKey);
@@ -131,7 +143,7 @@ export function Sidebar(props: SidebarProps) {
       document.removeEventListener("mousedown", onDown);
       document.removeEventListener("keydown", onKey);
     };
-  }, [accountMenuOpen]);
+  }, [accountMenuOpen, botMenuOpen]);
 
   const groups = useMemo(() => {
     const map = new Map<string, TaskSummary[]>();
@@ -194,32 +206,154 @@ export function Sidebar(props: SidebarProps) {
   };
 
   return (
-    <aside className={`${settingsActive ? "hidden" : "flex"} h-full w-[264px] shrink-0 flex-col border-r border-line bg-sidebar px-2.5 pt-2.5 pb-2 select-none max-[980px]:w-[216px]`}>
-      <nav className="mb-3.5 flex flex-col gap-px">
+    <aside className="flex h-full w-[264px] shrink-0 flex-col bg-sidebar px-2.5 pt-2.5 pb-2 select-none max-[980px]:w-[216px]">
+      <nav className="mb-2.5 flex flex-col gap-px">
         <NavButton icon={<SquarePen size={15} />} label={t("nav.newTask")} onClick={() => onNewThread()} />
         <NavButton icon={<MessageSquare size={15} />} label={t("nav.chat")} active={chatActive} onClick={onOpenChat} />
         <NavButton icon={<Users size={15} />} label={t("nav.groups")} active={groupsActive} onClick={onOpenGroups} />
         <NavButton icon={<Shapes size={15} />} label={t("nav.experts")} onClick={onOpenExperts} />
         <NavButton icon={<Cpu size={15} />} label={t("nav.models")} onClick={onOpenModels} />
         <NavButton icon={<Package size={15} />} label={t("nav.plugins")} onClick={onOpenPlugins} />
-        <NavButton icon={<Bot size={15} />} label={t("nav.bots")} onClick={onOpenBots} />
-        {bots.length > 0 && (
-          <ul className="ml-4 max-h-36 overflow-y-auto border-l border-line pl-1.5">
-            {bots.map((bot) => (
-              <li key={bot.id}>
-                <NavButton
-                  icon={<BotAvatar avatar={bot.avatar} size="xs" />}
-                  label={bot.name}
-                  active={bot.id === activeBotId}
-                  title={bot.enabled ? bot.name : `${bot.name} (${t("botChat.paused")})`}
-                  onClick={() => onOpenBot(bot.id)}
-                />
-              </li>
-            ))}
-          </ul>
-        )}
         <NavButton icon={<Brain size={15} />} label={t("nav.memory")} onClick={onOpenMemory} />
       </nav>
+
+      {/* Orca 风格 Bots 分组 + 右侧「+」快捷创建菜单 */}
+      <div className="mb-2.5">
+        <div className="relative mb-1 flex items-center justify-between px-2 text-xs text-fg-faint" ref={botMenuRef}>
+          <button
+            type="button"
+            onClick={onOpenBots}
+            className="hover:text-fg transition-colors"
+            title={isEn ? "Manage Bots" : "管理全部 Bots"}
+          >
+            Bots
+          </button>
+          <button
+            type="button"
+            className="flex h-[24px] w-[24px] items-center justify-center rounded-md text-fg-muted hover:bg-hover hover:text-fg"
+            title={isEn ? "New Bot" : "新建 Bot"}
+            aria-label={isEn ? "New Bot" : "新建 Bot"}
+            onClick={() => {
+              setBotMenuOpen((v) => !v);
+              setBotSubmenuOpen(true);
+            }}
+          >
+            <Plus size={14} />
+          </button>
+
+          {botMenuOpen && (
+            <div className="absolute top-[calc(100%+4px)] left-2 z-[90] flex items-start gap-1">
+              <div className="w-[152px] rounded-xl border border-line-strong bg-surface p-1 text-fg shadow-[0_12px_36px_rgba(0,0,0,0.14)]">
+                <button
+                  type="button"
+                  onMouseEnter={() => setBotSubmenuOpen(true)}
+                  onClick={() => setBotSubmenuOpen(true)}
+                  className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12.5px] ${
+                    botSubmenuOpen ? "bg-hover font-medium text-fg" : "text-fg hover:bg-hover"
+                  }`}
+                >
+                  <span className="flex items-center gap-2">
+                    <Bot size={13} className="text-fg-muted" />
+                    <span>{isEn ? "New bot" : "新建 bot"}</span>
+                  </span>
+                  <ChevronRight size={12} className="text-fg-faint" />
+                </button>
+                <button
+                  type="button"
+                  onMouseEnter={() => setBotSubmenuOpen(false)}
+                  onClick={() => {
+                    setBotMenuOpen(false);
+                    onOpenGroups();
+                  }}
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] text-fg hover:bg-hover"
+                >
+                  <Users size={13} className="text-fg-muted" />
+                  <span>{isEn ? "New group" : "新建群组"}</span>
+                </button>
+              </div>
+
+              {botSubmenuOpen && (
+                <div className="w-[164px] rounded-xl border border-line-strong bg-surface p-1 text-fg shadow-[0_12px_36px_rgba(0,0,0,0.14)]">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setBotMenuOpen(false);
+                      if (onQuickCreateBot) onQuickCreateBot("blank");
+                      else onOpenBots();
+                    }}
+                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] text-fg hover:bg-hover"
+                  >
+                    <Plus size={13} className="text-fg-muted" />
+                    <span>{isEn ? "Start from scratch" : "从空白开始"}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setBotMenuOpen(false);
+                      if (onQuickCreateBot) onQuickCreateBot("templates");
+                      else onOpenBots();
+                    }}
+                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] text-fg hover:bg-hover"
+                  >
+                    <LayoutGrid size={13} className="text-fg-muted" />
+                    <span>{isEn ? "Browse templates" : "浏览模板"}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setBotMenuOpen(false);
+                      if (onQuickCreateBot) onQuickCreateBot("import");
+                      else onOpenBots();
+                    }}
+                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] text-fg hover:bg-hover"
+                  >
+                    <Upload size={13} className="text-fg-muted" />
+                    <span>{isEn ? "Import bundle…" : "导入配置包…"}</span>
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
+        {bots.length > 0 ? (
+          <div className="max-h-48 space-y-0.5 overflow-y-auto">
+            {bots.map((bot) => {
+              const active = bot.id === activeBotId;
+              return (
+                <button
+                  key={bot.id}
+                  type="button"
+                  onClick={() => onOpenBot(bot.id)}
+                  title={bot.enabled ? bot.name : `${bot.name} (${t("botChat.paused")})`}
+                  className={`flex w-full items-center gap-2.5 rounded-xl px-2 py-1.5 text-left transition-colors ${
+                    active ? "bg-active text-fg" : "text-fg hover:bg-hover"
+                  }`}
+                >
+                  <BotAvatar avatar={bot.avatar} size="md" />
+                  <span className="min-w-0 flex-1">
+                    <span className={`block truncate text-[12.5px] leading-tight ${active ? "font-semibold" : "font-medium"}`}>
+                      {bot.name}
+                    </span>
+                    <span className="mt-0.5 block truncate text-[10.5px] text-fg-faint">
+                      {bot.enabled ? (isEn ? "Ready" : "已启用") : t("botChat.paused")}
+                    </span>
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        ) : (
+          <button
+            type="button"
+            onClick={() => (onQuickCreateBot ? onQuickCreateBot("blank") : onOpenBots())}
+            className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[12px] text-fg-faint hover:bg-hover hover:text-fg"
+          >
+            <Plus size={13} />
+            <span>{isEn ? "Create your first bot" : "创建你的第一个 Bot"}</span>
+          </button>
+        )}
+      </div>
 
       <div className="mt-1 mb-1.5 flex items-center justify-between px-2 text-xs text-fg-faint">
         <span>{t("nav.projects")}</span>
@@ -338,7 +472,7 @@ export function Sidebar(props: SidebarProps) {
         })}
       </div>
 
-      <div className="mt-1.5 shrink-0 border-t border-line pt-2">
+      <div className="mt-2 shrink-0 pt-2">
         <div className="flex items-center gap-1.5 px-2 py-1 text-xs text-fg-muted">
           <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${connState === "open" ? "bg-green" : "bg-red"}`} />
           <span className="min-w-0 truncate">{connState === "open" ? t("nav.engineOnline") : t("nav.engineOffline")}</span>

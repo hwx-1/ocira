@@ -14,8 +14,8 @@ interface PanelProps {
 }
 
 const INPUT =
-  "w-full rounded-lg border border-line-strong bg-surface px-2.5 py-1.5 text-xs text-fg outline-none focus:border-amber-border disabled:opacity-50";
-const LIST_CARD = "mb-2 rounded-xl border border-line p-3";
+  "w-full rounded-lg border border-transparent bg-subtle px-2.5 py-1.5 text-xs text-fg outline-none focus:border-line-strong focus:bg-surface disabled:opacity-50";
+const LIST_CARD = "border-b border-line py-3 last:border-b-0";
 const LC_TITLE = "flex items-center gap-2 text-[13px] font-semibold text-fg";
 const LC_SUB = "mt-1 text-xs leading-[1.6] text-fg-muted";
 const LC_META = "mt-1 font-code text-[11px] text-fg-faint";
@@ -26,7 +26,7 @@ const CHIP_AMBER = `${CHIP} bg-amber-bg text-amber`;
 const ICON_BTN =
   "flex h-[26px] w-[26px] shrink-0 items-center justify-center rounded-md text-fg-muted hover:bg-hover hover:text-fg disabled:opacity-40";
 const BTN =
-  "flex shrink-0 items-center justify-center gap-1.5 rounded-full border border-line px-3 py-1.5 text-[12.5px] font-medium text-fg-muted hover:bg-hover disabled:opacity-50";
+  "flex shrink-0 items-center justify-center gap-1.5 rounded-full bg-subtle px-3 py-1.5 text-[12.5px] font-medium text-fg hover:bg-hover disabled:opacity-50";
 const PRIMARY_BTN =
   "flex shrink-0 items-center justify-center gap-1.5 rounded-full bg-accent px-3.5 py-1.5 text-[12.5px] font-medium text-accent-contrast hover:opacity-90 disabled:opacity-50";
 const HINT = "m-0 mb-2 text-[12.5px] text-fg-muted";
@@ -46,7 +46,7 @@ function ModalShell({
         className="flex max-h-[min(640px,calc(100vh-80px))] w-[560px] max-w-[calc(100vw-48px)] flex-col overflow-hidden rounded-2xl bg-surface shadow-[0_20px_60px_rgba(0,0,0,0.2)]"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-center gap-2 border-b border-line px-4.5 py-3.5 text-sm font-semibold text-fg">
+        <div className="flex items-center gap-2 px-5 pt-4 pb-3 text-sm font-semibold text-fg">
           <span className="shrink-0 text-fg-muted">{icon}</span>
           <span className="min-w-0 truncate">{title}</span>
           <div className="flex-1" />

@@ -668,8 +668,22 @@ export function applyTaskEvent(detail: TaskDetail, ev: Record<string, unknown>):
     }
     case "task.finished": {
       const status = ev.status === "completed" ? "completed" : ev.status === "cancelled" ? "cancelled" : "failed";
+      const ts = typeof ev.timestamp === "number" ? ev.timestamp : Date.now();
       next.finished = status;
       next.items.push({ kind: "finished", status });
+      // 任务进入终态时，收敛所有尚未落盘终态的运行中节点，避免右侧编程视图永久停留在「执行中」
+      const settledStatus: DagNodeStatus = status === "completed" ? "completed" : "failed";
+      for (const [id, node] of Object.entries(next.nodes)) {
+        if (node.status === "running" || node.status === "waiting_approval") {
+          next.nodes[id] = {
+            ...node,
+            status: settledStatus,
+            completedAt: node.completedAt ?? ts,
+            updatedAt: ts,
+            steps: closeOpenSteps(node.steps ?? [], ts, settledStatus !== "completed")
+          };
+        }
+      }
       break;
     }
     default:

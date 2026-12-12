@@ -21,7 +21,7 @@ export function PlanChecklist({
 }) {
   const done = nodes.filter((n) => n.status === "completed").length;
   return (
-    <div className="thread-enter rounded-xl border border-line bg-subtle/40 px-3 py-2.5">
+    <div className="thread-enter rounded-xl bg-subtle/60 px-3.5 py-2.5">
       <div className="mb-1.5 flex items-center gap-2 text-[11.5px] text-fg-faint">
         <span className="font-medium text-fg-muted">计划</span>
         <span className="tabular-nums">

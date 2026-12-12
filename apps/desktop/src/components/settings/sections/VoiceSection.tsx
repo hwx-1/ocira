@@ -187,7 +187,7 @@ export function VoiceSection() {
           <div className="flex flex-col gap-1.5">
             {prefs.voiceDictionary.length === 0 && <div className="text-xs text-fg-faint">{t("voice.dictionaryEmpty")}</div>}
             {prefs.voiceDictionary.map((entry) => (
-              <div key={entry} className="flex items-center gap-2 rounded-lg border border-line bg-surface px-2.5 py-1.5 text-xs">
+              <div key={entry} className="flex items-center gap-2 border-b border-line py-1.5 text-xs last:border-b-0">
                 <span className="min-w-0 flex-1 truncate font-code text-[11.5px] text-fg">{entry}</span>
                 <button
                   type="button"

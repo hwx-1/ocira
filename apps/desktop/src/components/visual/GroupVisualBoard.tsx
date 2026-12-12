@@ -91,7 +91,7 @@ export function GroupVisualBoard({
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-surface">
       {/* 顶部概览条 */}
-      <div className="flex flex-wrap items-center gap-2 border-b border-line bg-subtle/40 px-4 py-2 text-[11.5px] text-fg-muted">
+      <div className="flex flex-wrap items-center gap-2 px-4 py-2 text-[11.5px] text-fg-muted">
         <span className="font-medium text-fg">{cards.length} 个协作机器人</span>
         {runningCount > 0 && (
           <span className="inline-flex items-center gap-1 rounded-full bg-blue/10 px-2 py-0.5 text-blue">
@@ -123,18 +123,18 @@ export function GroupVisualBoard({
             return (
               <div
                 key={card.botId}
-                className={`flex flex-col overflow-hidden rounded-xl border bg-surface transition-colors ${
+                className={`flex flex-col overflow-hidden rounded-xl transition-colors ${
                   isSelected
-                    ? "border-accent ring-1 ring-accent/20"
+                    ? "bg-active"
                     : card.status === "awaiting_approval"
-                      ? "border-amber-border"
+                      ? "bg-amber-bg/60"
                       : isRunning
-                        ? "border-blue/40"
-                        : "border-line"
+                        ? "bg-blue/5"
+                        : "bg-subtle/70"
                 }`}
               >
                 {/* 头部：机器人身份 + 实时状态 */}
-                <div className="flex items-center gap-2 border-b border-line/80 bg-subtle/50 px-3.5 py-2.5">
+                <div className="flex items-center gap-2 px-3.5 pt-3 pb-1">
                   <BotAvatar avatar={card.avatar} size="md" />
                   <div className="min-w-0 flex-1">
                     <div className="truncate text-[13px] font-semibold text-fg" title={card.name}>

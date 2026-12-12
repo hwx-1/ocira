@@ -463,10 +463,15 @@ export class ModelPoolGateway {
     // 用户自定义逻辑模型（持久化），可覆盖内置同名之外的任意 ID
     for (const row of daemonDb.listLogicalModels()) {
       try {
+        const capabilities = JSON.parse(row.capabilities) as ModelCapability[];
+        // 历史导入的本机 CLI / 本地服务模型可能缺少 "fast" 能力标签，导致 Bot 对话自动路由无法命中
+        if (row.id.startsWith("local-") && row.id !== "local-ollama" && !capabilities.includes("fast")) {
+          capabilities.push("fast");
+        }
         this.registerLogicalModel({
           id: row.id,
           displayName: row.display_name,
-          capabilities: JSON.parse(row.capabilities),
+          capabilities,
           contextWindow: row.context_window,
           fallbackIds: JSON.parse(row.fallback_ids),
           builtIn: false
@@ -531,7 +536,8 @@ export class ModelPoolGateway {
       actualModelName: process.env.OLLAMA_MODEL || "qwen2.5-coder:7b",
       apiKey: "ollama",
       weight: 5,
-      enabled: true,
+      // 未显式配置 OLLAMA_BASE_URL 时默认禁用，避免向未启动的 127.0.0.1:11434 发请求触发 ECONNREFUSED
+      enabled: Boolean(process.env.OLLAMA_BASE_URL),
       circuitOpenUntil: 0,
       consecutiveFailures: 0,
       official: true
@@ -797,7 +803,7 @@ export class ModelPoolGateway {
       this.createLogicalModel({
         id: logicalModelId,
         displayName: displayName.slice(0, 128),
-        capabilities: ["reasoning", "coding", "tool_use"],
+        capabilities: ["reasoning", "coding", "fast", "tool_use"],
         contextWindow: meta.contextWindow,
         fallbackIds: []
       });
@@ -1085,20 +1091,60 @@ export class ModelPoolGateway {
     strict?: boolean;
   }, now: number): ProviderEndpoint[] {
     const candidateLogicalIds: string[] = [];
+    const pushUnique = (id: string) => {
+      if (!candidateLogicalIds.includes(id)) candidateLogicalIds.push(id);
+    };
 
     if (options.strict && options.preferredModelId) {
-      candidateLogicalIds.push(options.preferredModelId);
+      pushUnique(options.preferredModelId);
     } else {
       if (options.preferredModelId && this.logicalModels.has(options.preferredModelId)) {
-        candidateLogicalIds.push(options.preferredModelId);
+        pushUnique(options.preferredModelId);
       }
 
+      const isHealthyUserSupplied = (id: string) =>
+        this.endpoints.some(
+          (e) =>
+            e.enabled &&
+            e.logicalModelId === id &&
+            e.circuitOpenUntil <= now &&
+            (!e.official || e.providerType === "local-cli" || Boolean(e.extraConfig?.localAppKind))
+        );
+
+      const nonCloudModels = Array.from(this.logicalModels.values())
+        .filter((m) => !this.cloudModels.has(m.id))
+        .sort((a, b) => Number(isHealthyUserSupplied(b.id)) - Number(isHealthyUserSupplied(a.id)));
+
       if (options.tier) {
-        for (const m of this.logicalModels.values()) {
-          if (!this.cloudModels.has(m.id) && m.capabilities.includes(options.tier) && !candidateLogicalIds.includes(m.id)) {
-            candidateLogicalIds.push(m.id);
-          }
+        for (const m of nonCloudModels) {
+          if (m.capabilities.includes(options.tier)) pushUnique(m.id);
         }
+      }
+      // 非视觉场景下，优先让用户自行接入的本机 CLI / BYOK 模型兜底，避免无故命中未配置模型或云端余额不足
+      if (options.tier !== "vision") {
+        for (const m of nonCloudModels) {
+          if (isHealthyUserSupplied(m.id)) pushUnique(m.id);
+        }
+      }
+
+      // 其次纳入健康官方云模型（按非高价档与低成本优先），确保仅登录云账号的用户也能自动路由
+      const cloudEntries = Array.from(this.cloudModels.entries())
+        .filter(([id]) => options.tier !== "vision" || Boolean(this.logicalModels.get(id)?.capabilities.includes("vision")))
+        .sort(([, a], [, b]) => {
+          const rankA = a.price_tier === "premium" ? 1 : 0;
+          const rankB = b.price_tier === "premium" ? 1 : 0;
+          if (rankA !== rankB) return rankA - rankB;
+          const costA = (a.pricing?.input_per_1k ?? 0) + (a.pricing?.output_per_1k ?? 0);
+          const costB = (b.pricing?.input_per_1k ?? 0) + (b.pricing?.output_per_1k ?? 0);
+          return costA - costB;
+        });
+      for (const [id] of cloudEntries) {
+        if (!options.tier || this.logicalModels.get(id)?.capabilities.includes(options.tier)) {
+          pushUnique(id);
+        }
+      }
+      if (options.tier !== "vision") {
+        for (const [id] of cloudEntries) pushUnique(id);
       }
     }
 
@@ -1519,7 +1565,7 @@ export class ModelPoolGateway {
 
   public streamWithFallback(params: StreamWithFallbackParams) {
     const hasTools = Boolean(params.tools && Object.keys(params.tools).length > 0);
-    const candidates = this.resolveCandidateEndpoints({
+    const rawCandidates = this.resolveCandidateEndpoints({
       endpointId: params.endpointId,
       actualModelName: params.actualModelName,
       source: params.source,
@@ -1527,18 +1573,20 @@ export class ModelPoolGateway {
       preferredModelId: params.preferredModelId,
       logicalModelId: params.logicalModelId,
       strict: params.strict,
-      requiredCapability: hasTools ? "tool_use" : params.tier
-    }).filter((ep) => !hasTools || isProviderRoute(ep) || ep.providerType !== "local-cli");
+      requiredCapability: hasTools ? "tool_use" : params.tier === "vision" ? "vision" : undefined
+    });
+    const candidates = rawCandidates.filter((ep) => !hasTools || isProviderRoute(ep) || ep.providerType !== "local-cli");
 
     if (candidates.length === 0) {
+      const onlyLocalCli = hasTools && rawCandidates.some((ep) => !isProviderRoute(ep) && ep.providerType === "local-cli");
       throw new Error(
         params.endpointId
           ? "本轮选定的模型不可用，请检查模型列表"
-          : hasTools && params.strict && params.preferredModelId?.startsWith("local-")
-          ? `[ModelPool] 本机 CLI 通道 "${params.preferredModelId}" 不支持平台工具调用（沙箱执行），请选择平台模型池模型执行该任务`
-          : params.strict && params.preferredModelId
-            ? `[ModelPool] 已锁定模型 "${params.preferredModelId}"，但其无可用健康通道（未配置 Key / 已禁用 / 熔断中）`
-            : "[ModelPool] 无可用健康模型通道，请在模型池面板配置 API Key"
+          : onlyLocalCli
+            ? "[ModelPool] 本机 CLI 通道暂不支持平台沙箱工具调用（适合 Bot 对话与规划），请为代码执行任务配置 API Key 模型或充值云端算力点"
+            : params.strict && params.preferredModelId
+              ? `[ModelPool] 已锁定模型 "${params.preferredModelId}"，但其无可用健康通道（未配置 Key / 已禁用 / 熔断中）`
+              : "[ModelPool] 无可用健康模型通道，请在模型池配置 API Key，或在 Bot 设置中选择本机已安装的 Codex / Claude Code 等引擎"
       );
     }
 
@@ -1607,6 +1655,7 @@ export class ModelPoolGateway {
               onCandidateCommit: () => { candidateCommitted = true; }
             });
             for await (const part of remaining.fullStream) {
+              if (part.type === "error") throw part.error instanceof Error ? part.error : new Error(String(part.error));
               const finishUsage = streamFinishUsage(part as ModelStreamPart);
               if (finishUsage) resolveUsage(finishUsage);
               if (part.type === "text-delta" || (part.type === "tool-call" && "toolName" in part)) {
@@ -1624,7 +1673,7 @@ export class ModelPoolGateway {
           }
         }
         rejectUsage(failedBeforeCommit);
-        throw failedBeforeCommit;
+        yield { type: "error", error: failedBeforeCommit };
       }
       async function* textStream(): AsyncIterable<string> {
         for await (const part of fullStream()) {

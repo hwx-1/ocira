@@ -180,7 +180,7 @@ export function WorktreesView({
       </div>
 
       <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-auto p-3">
-        <section className="rounded border border-line p-3">
+        <section className="py-1">
           <div className="mb-2 flex items-center gap-2">
             <button
               type="button"
@@ -276,7 +276,7 @@ export function WorktreesView({
 
         <section className="flex flex-col gap-2">
           {visible.length === 0 ? (
-            <div className="rounded border border-line p-6 text-center text-xs text-fg-muted">
+            <div className="py-8 text-center text-xs text-fg-muted">
               还没有隔离工作树。上面填指令后点「并行派发」，每个任务都会拿到独立分支。
             </div>
           ) : (
@@ -286,7 +286,7 @@ export function WorktreesView({
               const active = task.status === "running" || task.status === "queued";
               const state = task.worktreeState ?? worktree?.state ?? "active";
               return (
-                <div key={task.id} className="rounded border border-line p-3">
+                <div key={task.id} className="border-b border-line py-3 last:border-b-0">
                   <div className="flex items-center gap-2">
                     <span className="font-code text-xs text-fg">{task.branchName ?? worktree?.branch ?? "（无分支）"}</span>
                     <span className={`rounded px-1.5 py-0.5 text-[11px] ${STATUS_CLASS[task.status]}`}>

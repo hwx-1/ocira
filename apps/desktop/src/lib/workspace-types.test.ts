@@ -81,4 +81,34 @@ describe("workspace-types task timeline reducer", () => {
     expect(isSystemNodeId("step_1")).toBe(false);
     expect(isSystemNodeId("r2_step_1")).toBe(false);
   });
+
+  it("settles lingering running nodes when task.finished arrives", () => {
+    let detail = emptyDetail(true);
+    detail = applyTaskEvent(detail, {
+      seq: 1,
+      type: "dag.plan_created",
+      plan: {
+        goalSummary: "调研差异",
+        nodes: [{ id: "step_1", title: "调研", expertId: "general-assistant", instruction: "调研", dependsOn: [] }]
+      }
+    });
+    detail = applyTaskEvent(detail, {
+      seq: 2,
+      type: "dag.node_update",
+      nodeId: "step_1",
+      expertId: "general-assistant",
+      status: "running",
+      phase: "执行命令",
+      timestamp: 1000
+    });
+    detail = applyTaskEvent(detail, {
+      seq: 3,
+      type: "task.finished",
+      status: "completed",
+      timestamp: 2000
+    });
+    expect(detail.nodes.step_1.status).toBe("completed");
+    expect(detail.nodes.step_1.completedAt).toBe(2000);
+    expect(detail.nodes.step_1.steps?.[0]?.endedAt).toBe(2000);
+  });
 });

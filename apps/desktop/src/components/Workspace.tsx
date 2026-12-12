@@ -32,7 +32,9 @@ import { FullAccessConfirmDialog } from "./FullAccessConfirmDialog";
 import { MIGRATION_PROMPTED_KEY, MigrationModal, countUnimported } from "./MigrationWizard";
 import { ExpertsPanel, MemoryPanel, ModelsPanel, PluginsPanel } from "./LibraryPanels";
 import { BotsPanel } from "./BotsPanel";
+import { BotQuickCreateModal } from "./BotCreateFlow";
 import { loadCloudSession, loadOverviewCache } from "../lib/cloud-client";
+import { BROWSER_ANNOTATE_EVENT, type BrowserAnnotationPayload } from "../lib/browser";
 import { loadPrefs, notifyPrefsChanged, savePrefs } from "../lib/prefs";
 import { resolveInlineExpertSummon } from "../lib/expert-invocation";
 import { formatCount, isAbsolutePath, isSystemNodeId, joinPath, type AccountOverview, type FileProposal } from "../lib/workspace-types";
@@ -95,11 +97,13 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [panel, setPanel] = useState<"experts" | "models" | "plugins" | "memory" | "bots" | null>(null);
-  const [view, setView] = useState<"tasks" | "chat" | "bot" | "groups" | "workspace" | "worktrees" | "git" | "changes" | "settings">("tasks");
-  const settingsBackView = useRef<typeof view>("tasks");
+  const [view, setView] = useState<"tasks" | "chat" | "bot" | "groups" | "workspace" | "worktrees" | "git" | "changes">("tasks");
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const [botChatId, setBotChatId] = useState<string | null>(null);
   const [kickoffBotId, setKickoffBotId] = useState<string | null>(null);
   const [manageBotId, setManageBotId] = useState<string | undefined>(undefined);
+  const [quickCreateBotMode, setQuickCreateBotMode] = useState<"blank" | "templates" | "import" | null>(null);
+  const [quickCreateBusy, setQuickCreateBusy] = useState(false);
   const dockOpen = useShell((state) => state.dockOpen);
   const dockTab = useShell((state) => state.dockTab);
   const dockMaximized = useShell((state) => state.dockMaximized);
@@ -370,12 +374,11 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
     setPrompt("");
   }, []);
 
-  /** 打开设置；section 指定从个人主页 / 侧栏直接落到某个分区 */
+  /** 打开设置弹窗；section 指定从个人主页 / 侧栏直接落到某个分区 */
   const showSettings = useCallback((section: SectionId = "account") => {
-    if (view !== "settings") settingsBackView.current = view;
     setSettingsRoute((prev) => ({ section, nonce: prev.nonce + 1 }));
-    setView("settings");
-  }, [view]);
+    setSettingsOpen(true);
+  }, []);
 
   // 其他组件可通过事件打开指定设置分区（例如模型池里的「管理模型」）
   useEffect(() => {
@@ -387,10 +390,10 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
     return () => window.removeEventListener(OPEN_SETTINGS_EVENT, onOpen);
   }, [showSettings]);
 
-  // 设置页「打开内置浏览器」或 Agent browser.open 事件：切回工作区并打开右侧内置浏览器面板
+  // 设置页「打开内置浏览器」或 Agent browser.open 事件：关闭设置弹窗并打开右侧内置浏览器面板
   useEffect(() => {
     const openBrowser = (url?: string) => {
-      setView((prev) => (prev === "settings" ? "tasks" : prev));
+      setSettingsOpen(false);
       useShell.getState().openDockTab("browser");
       if (url) {
         setTimeout(() => {
@@ -412,6 +415,33 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
       unsub();
     };
   }, []);
+
+  // 内置浏览器「批注」发送到任务输入框：写入批注文案，如携带截图则自动登记为图片附件
+  useEffect(() => {
+    const onAnnotate = (event: Event) => {
+      const payload = (event as CustomEvent<BrowserAnnotationPayload>).detail;
+      if (!payload?.note) return;
+      const snippet = `[浏览器批注] ${payload.url}\n${payload.note}`;
+      setView("tasks");
+      setPrompt((prev) => (prev.trim() ? `${prev.trim()}\n\n${snippet}` : snippet));
+      if (payload.screenshotDataUrl && ws.connState === "open") {
+        setAttaching(true);
+        void ws
+          .uploadAttachment({
+            name: `browser-annotation-${Date.now()}.png`,
+            mimeType: "image/png",
+            data: payload.screenshotDataUrl
+          })
+          .then((info) => {
+            setAttachments((prev) => [...prev, { id: info.id, name: info.name, dataURL: payload.screenshotDataUrl! }]);
+          })
+          .catch(() => undefined)
+          .finally(() => setAttaching(false));
+      }
+    };
+    window.addEventListener(BROWSER_ANNOTATE_EVENT, onAnnotate);
+    return () => window.removeEventListener(BROWSER_ANNOTATE_EVENT, onAnnotate);
+  }, [ws]);
 
   // 全局快捷键（可在设置页重绑定）：⌘, 打开设置；⌘N 新建任务；⌘⇧P 显示 / 隐藏宠物
   useShortcuts({
@@ -707,7 +737,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
   );
 
   const errorBanner = (submitError || ws.error) && (
-    <div className="mx-auto mb-2 max-w-[760px] rounded-[10px] border border-red/30 bg-red-bg px-3 py-2 text-xs text-red">
+    <div className="mx-auto mb-2 max-w-[760px] rounded-[10px] bg-red-bg px-3.5 py-2 text-xs text-red">
       {submitError ?? ws.error}
     </div>
   );
@@ -716,7 +746,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
     <>
       {errorBanner}
       {queueNotice && (
-        <div className="mx-auto mb-2 max-w-[760px] rounded-[10px] border border-line bg-subtle px-3 py-2 text-xs text-fg-muted">
+        <div className="mx-auto mb-2 max-w-[760px] rounded-[10px] bg-subtle px-3.5 py-2 text-xs text-fg-muted">
           {queueNotice}
         </div>
       )}
@@ -724,8 +754,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
     </>
   );
 
-  const settingsVisible = view === "settings";
-  const dockVisible = dockOpen && !settingsVisible;
+  const dockVisible = dockOpen;
   const primaryHidden = (dockVisible && dockMaximized) || view === "workspace";
 
   return (
@@ -752,6 +781,10 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
         onOpenChat={() => setView("chat")}
         onOpenGroups={() => setView("groups")}
         onOpenBots={() => openBotSettings()}
+        onQuickCreateBot={(mode) => {
+          setQuickCreateBotMode(mode);
+          void collab.refreshBotTemplates().catch(() => undefined);
+        }}
         bots={collab.bots}
         activeBotId={botChatVisible ? botChatId : null}
         onOpenBot={openBotChat}
@@ -762,7 +795,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
         onRemoveProject={(p) => ws.removeProject(p)}
         chatActive={view === "chat"}
         groupsActive={view === "groups"}
-        settingsActive={view === "settings"}
+        settingsActive={settingsOpen}
         connState={ws.connState}
         accountName={session?.user.displayName || session?.user.email || "云端账户"}
         nickname={nickname}
@@ -772,13 +805,13 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
       />
 
       <div
-        className={`${primaryHidden || botChatVisible ? "hidden" : "flex"} ${settingsVisible ? "min-w-0" : "min-w-[360px]"} relative min-h-0 flex-1 flex-col`}
+        className={`${primaryHidden || botChatVisible ? "hidden" : "flex"} relative min-h-0 min-w-[360px] flex-1 flex-col`}
         aria-hidden={primaryHidden || botChatVisible ? true : undefined}
       >
-      {!settingsVisible && !dockOpen && !(view === "tasks" && selectedTask) && (
+      {!dockOpen && !(view === "tasks" && selectedTask) && (
         <button
           type="button"
-          className="absolute top-2.5 right-3 z-20 flex h-7 items-center gap-1.5 rounded-md border border-line bg-surface px-2 text-xs text-fg-muted shadow-xs hover:bg-hover hover:text-fg"
+          className="absolute top-2.5 right-3 z-20 flex h-7 items-center gap-1.5 rounded-lg bg-subtle px-2.5 text-xs text-fg-muted hover:bg-hover hover:text-fg"
           onClick={() => setDockOpen(true)}
           title="打开右侧工作面板"
         >
@@ -786,22 +819,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
           <span>工具面板</span>
         </button>
       )}
-      {view === "settings" ? (
-        <SettingsShell
-          connected={ws.connState === "open"}
-          daemon={daemonSettings}
-          overview={account}
-          session={session}
-          initialSection={settingsRoute.section}
-          routeNonce={settingsRoute.nonce}
-          onSectionChange={(section) => setSettingsRoute((prev) => ({ ...prev, section }))}
-          onBack={() => setView(settingsBackView.current)}
-          onRefreshLocal={refreshAccount}
-          onManageModels={() => setPanel("models")}
-          onLogout={onLogout}
-          onOpenWeb={() => window.open(WEB_WORKBENCH_URL, "_blank", "noreferrer")}
-        />
-      ) : view === "groups" ? (
+      {view === "groups" ? (
         <GroupChatView
           collab={collab}
           projects={ws.projects}
@@ -842,14 +860,24 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
           <BotChatView
             key={chatBot.id}
             bot={chatBot}
-            visible={botChatVisible && !primaryHidden && !panel}
+            visible={botChatVisible && !primaryHidden && !panel && !quickCreateBotMode}
             autoKickoff={kickoffBotId === chatBot.id}
             onKickoffConsumed={() => setKickoffBotId((cur) => (cur === chatBot.id ? null : cur))}
             projects={ws.projects}
             models={ws.models}
+            taskModels={ws.taskModels}
+            automations={collab.automations.filter((a) => a.botId === chatBot.id)}
+            botRuns={collab.botRuns.filter((r) => r.botId === chatBot.id)}
             disabled={ws.connState !== "open"}
             onManage={() => openBotSettings(chatBot.id)}
             onOpenTask={openBotTask}
+            onUpdateBotModel={async (botId, preferredModelId) => {
+              await collab.updateBot(botId, { preferredModelId });
+              await ws.refreshModels();
+            }}
+            onRunAutomation={async (automationId) => {
+              await collab.runAutomation(automationId);
+            }}
           />
         </div>
       )}
@@ -913,21 +941,65 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
           projects={ws.projects}
           experts={ws.experts.filter((expert) => expert.enabled)}
           models={ws.models}
+          taskModels={ws.taskModels}
           collab={collab}
           initialBotId={manageBotId}
           onClose={() => setPanel(null)}
           onRefresh={async () => {
-            await Promise.all([collab.refreshBots(), collab.refreshAutomations(), collab.refreshBotRuns()]);
+            await Promise.all([collab.refreshBots(), collab.refreshAutomations(), collab.refreshBotRuns(), ws.refreshModels()]);
           }}
           onOpenChat={openBotChat}
           onOpenTask={openBotTask}
         />
       )}
 
+      {quickCreateBotMode && (
+        <BotQuickCreateModal
+          open
+          templates={collab.botTemplates}
+          loadingTemplates={false}
+          initialMode={quickCreateBotMode}
+          experts={ws.experts.filter((expert) => expert.enabled)}
+          models={ws.models}
+          taskModels={ws.taskModels}
+          projects={ws.projects}
+          existingBotCount={collab.bots.length}
+          busy={quickCreateBusy}
+          onCancel={() => setQuickCreateBotMode(null)}
+          onSubmit={async (input, options) => {
+            setQuickCreateBusy(true);
+            try {
+              const bot = await collab.createBot(input);
+              await ws.refreshModels();
+              setQuickCreateBotMode(null);
+              if (options.startFirstRun) openBotChat(bot.id, { kickoff: true });
+              else openBotChat(bot.id);
+            } catch (err) {
+              setSubmitError(err instanceof Error ? err.message : String(err));
+            } finally {
+              setQuickCreateBusy(false);
+            }
+          }}
+          onImport={async (input, options) => {
+            setQuickCreateBusy(true);
+            try {
+              const bot = await collab.importBotBundle(input);
+              setQuickCreateBotMode(null);
+              if (options.startFirstRun) openBotChat(bot.id, { kickoff: true });
+              else openBotChat(bot.id);
+            } catch (err) {
+              setSubmitError(err instanceof Error ? err.message : String(err));
+            } finally {
+              setQuickCreateBusy(false);
+            }
+          }}
+        />
+      )}
+
       <RightDock
-        suppressed={settingsVisible}
+        suppressed={false}
         visualBadge={
-          detail
+          detail && (selectedTask?.status === "running" || selectedTask?.status === "queued")
             ? Object.values(detail.nodes).filter(
                 (n) => !isSystemNodeId(n.nodeId) && (n.status === "running" || n.status === "waiting_approval")
               ).length
@@ -1042,7 +1114,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
           )
         }
         terminalPane={<DockTerminalPane cwd={effectiveWorkspace} connected={ws.connState === "open"} />}
-        browserPane={<DockBrowserPane overlayOpen={dockMenuOpen || Boolean(panel) || view === "settings" || migrationOpen} />}
+        browserPane={<DockBrowserPane overlayOpen={dockMenuOpen || Boolean(panel) || Boolean(quickCreateBotMode) || settingsOpen || migrationOpen} />}
         gitPane={
           <GitPanel
             connected={ws.connState === "open"}
@@ -1083,6 +1155,29 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
           />
         }
       />
+
+      {settingsOpen && (
+        <SettingsShell
+          connected={ws.connState === "open"}
+          daemon={daemonSettings}
+          overview={account}
+          session={session}
+          initialSection={settingsRoute.section}
+          routeNonce={settingsRoute.nonce}
+          onSectionChange={(section) => setSettingsRoute((prev) => ({ ...prev, section }))}
+          onBack={() => setSettingsOpen(false)}
+          onRefreshLocal={refreshAccount}
+          onManageModels={() => {
+            setSettingsOpen(false);
+            setPanel("models");
+          }}
+          onLogout={() => {
+            setSettingsOpen(false);
+            onLogout();
+          }}
+          onOpenWeb={() => window.open(WEB_WORKBENCH_URL, "_blank", "noreferrer")}
+        />
+      )}
 
       <PetOverlay tasks={ws.tasks} />
 

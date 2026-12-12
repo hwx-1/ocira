@@ -238,7 +238,7 @@ export function RightDock(props: RightDockProps) {
         aria-label="右侧工作面板"
       >
         {/* 顶部标签栏：已开标签 + 加号添加按钮 + 最大化 / 收起 */}
-        <div className="flex h-[46px] shrink-0 items-center gap-1 border-b border-line px-2">
+        <div className="flex h-[46px] shrink-0 items-center gap-1 px-2">
           <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto no-scrollbar">
             {dockTabs.map((tabId) => {
               const meta = FEATURE_BY_ID[tabId];
@@ -257,10 +257,10 @@ export function RightDock(props: RightDockProps) {
                       openDockTab(tabId);
                     }
                   }}
-                  className={`group flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-md border px-2 text-xs whitespace-nowrap transition-colors ${
+                  className={`group flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-md px-2 text-xs whitespace-nowrap transition-colors ${
                     isActive
-                      ? "border-line-strong bg-active font-medium text-fg"
-                      : "border-transparent text-fg-muted hover:bg-hover hover:text-fg"
+                      ? "bg-active font-medium text-fg"
+                      : "text-fg-muted hover:bg-hover hover:text-fg"
                   }`}
                 >
                   <span className="shrink-0 text-fg-muted">{meta.icon}</span>

@@ -353,8 +353,8 @@ export function Composer(props: ComposerProps) {
 
   return (
     <div
-      className={`relative mx-auto w-full max-w-[760px] rounded-[22px] border bg-surface px-3.5 pt-3 pb-2.5 focus-within:border-fg-faint ${
-        dragOver ? "border-accent shadow-[0_0_0_3px_rgba(0,0,0,0.06)]" : "border-line-strong shadow-[0_2px_10px_rgba(0,0,0,0.04)]"
+      className={`relative mx-auto w-full max-w-[760px] rounded-[20px] border px-3.5 pt-3 pb-2.5 transition-colors focus-within:border-line-strong focus-within:bg-surface ${
+        dragOver ? "border-accent bg-surface" : "border-line bg-subtle/75"
       }`}
       onDragOver={(e) => {
         if (e.dataTransfer.types.includes("Files")) {
@@ -421,7 +421,7 @@ export function Composer(props: ComposerProps) {
       <div className="mb-1.5 flex flex-wrap items-center gap-1.5">
         {mode === "followUp" ? (
           <span
-            className="flex h-7 min-w-0 max-w-[220px] items-center gap-1.5 rounded-full border border-line bg-subtle px-2.5 text-[12px] text-fg-muted"
+            className="flex h-7 min-w-0 max-w-[220px] items-center gap-1.5 rounded-full bg-hover/70 px-2.5 text-[12px] text-fg-muted"
             title={workspace}
           >
             <Folder size={13} className="shrink-0" />
@@ -517,7 +517,7 @@ export function Composer(props: ComposerProps) {
         {mode === "new" && extraRoots.map((p) => (
           <span
             key={p}
-            className="flex h-7 min-w-0 max-w-[180px] items-center gap-1 rounded-full border border-line bg-subtle px-2.5 text-[12px] text-fg-muted"
+            className="flex h-7 min-w-0 max-w-[180px] items-center gap-1 rounded-full bg-hover/70 px-2.5 text-[12px] text-fg-muted"
             title={p}
           >
             <Folder size={13} className="shrink-0" />

@@ -148,9 +148,9 @@ export function WorktreesSection() {
         {items.length === 0 ? (
           <div className="mt-2 text-xs text-fg-faint">{t("worktrees.empty")}</div>
         ) : (
-          <div className="mt-2 flex flex-col gap-1.5">
+          <div className="mt-2 flex flex-col">
             {items.map((item) => (
-              <div key={item.worktreePath} className="flex items-center gap-2 rounded-lg border border-line bg-surface px-2.5 py-2 text-xs">
+              <div key={item.worktreePath} className="flex items-center gap-2 border-b border-line py-2 text-xs last:border-b-0">
                 <span className="min-w-0 flex-1 truncate font-code text-[11.5px] text-fg" title={item.worktreePath}>
                   {item.branch ?? item.worktreePath}
                 </span>

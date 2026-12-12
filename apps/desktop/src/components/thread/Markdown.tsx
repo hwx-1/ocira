@@ -1,6 +1,6 @@
 import React, { useMemo, useState } from "react";
 import { Check, Copy } from "lucide-react";
-import { openExternal } from "../../lib/cloud-client";
+import { openSmartUrl } from "../../lib/browser";
 
 /**
  * 轻量 Markdown 渲染（零依赖，流式安全）：
@@ -228,7 +228,7 @@ function MdLink({ href, children }: { href: string; children: React.ReactNode })
       className="text-blue underline decoration-blue/30 underline-offset-2 hover:decoration-blue"
       onClick={(e) => {
         e.preventDefault();
-        if (/^https?:\/\//.test(href)) void openExternal(href).catch(() => window.open(href, "_blank"));
+        if (/^https?:\/\//.test(href)) void openSmartUrl(href).catch(() => window.open(href, "_blank"));
       }}
     >
       {children}
@@ -263,12 +263,12 @@ export function CopyButton({ text, className = "", label }: { text: string; clas
 
 function CodeBlock({ lang, content, open }: { lang: string; content: string; open: boolean }) {
   return (
-    <div className="group/code overflow-hidden rounded-[10px] border border-line bg-subtle">
-      <div className="flex h-7 items-center justify-between border-b border-line/70 pr-1 pl-3 font-code text-[11px] text-fg-faint">
+    <div className="group/code overflow-hidden rounded-[10px] bg-subtle">
+      <div className="flex h-7 items-center justify-between pr-1 pl-3 font-code text-[11px] text-fg-faint">
         <span>{lang || "text"}</span>
         {!open && <CopyButton text={content} className="h-6 px-1.5 opacity-0 group-hover/code:opacity-100 focus:opacity-100" label="复制" />}
       </div>
-      <pre className="m-0 overflow-x-auto p-3 font-code text-[12px] leading-[1.6] text-fg">
+      <pre className="m-0 overflow-x-auto px-3 pt-1 pb-3 font-code text-[12px] leading-[1.6] text-fg">
         <code>{content}</code>
       </pre>
     </div>
@@ -302,9 +302,9 @@ function renderBlocks(blocks: Block[], keyBase: string): React.ReactNode[] {
         );
       case "table":
         return (
-          <div key={key} className="overflow-x-auto rounded-[10px] border border-line">
+          <div key={key} className="overflow-x-auto">
             <table className="w-full border-collapse text-[12.5px]">
-              <thead className="bg-subtle">
+              <thead>
                 <tr>
                   {block.header.map((h, j) => (
                     <th key={j} className="border-b border-line px-3 py-1.5 font-semibold text-fg" style={{ textAlign: block.align[j] ?? "left" }}>

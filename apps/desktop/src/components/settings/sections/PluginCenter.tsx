@@ -308,7 +308,7 @@ export function PluginCenter() {
 
       <PluginConflictNote conflicts={data.conflicts} />
 
-      <details className="mb-3 rounded-lg border border-line p-2.5 text-xs">
+      <details className="mb-4 rounded-lg bg-subtle/60 p-3 text-xs">
         <summary className="cursor-pointer font-medium text-fg">{t("plugins.install.title")}</summary>
         <div className="mt-2 grid gap-2">
           <div className="flex flex-wrap gap-2">
@@ -331,15 +331,15 @@ export function PluginCenter() {
         </div>
       </details>
 
-      <div className="grid gap-3 lg:grid-cols-[minmax(260px,1fr)_minmax(280px,1.15fr)]">
-        <div className="max-h-[430px] overflow-auto rounded-lg border border-line">
-          {visible.length === 0 && <div className="p-4 text-xs text-fg-faint">{t("plugins.center.empty")}</div>}
+      <div className="grid gap-5 lg:grid-cols-[minmax(240px,1fr)_minmax(260px,1.15fr)]">
+        <div className="max-h-[430px] overflow-auto">
+          {visible.length === 0 && <div className="py-4 text-xs text-fg-faint">{t("plugins.center.empty")}</div>}
           {visible.map((plugin) => (
             <button
               type="button"
               key={plugin.id}
               onClick={() => setSelectedId(plugin.id)}
-              className={`flex w-full items-start gap-2 border-b border-line px-3 py-2.5 text-left last:border-b-0 hover:bg-hover ${selectedId === plugin.id ? "bg-hover" : ""}`}
+              className={`flex w-full items-start gap-2 rounded-lg px-2.5 py-2.5 text-left hover:bg-hover ${selectedId === plugin.id ? "bg-active" : ""}`}
             >
               <Puzzle size={15} className="mt-0.5 shrink-0 text-fg-muted" />
               <span className="min-w-0 flex-1">
@@ -365,7 +365,7 @@ export function PluginCenter() {
           ))}
         </div>
 
-        <div className="rounded-lg border border-line p-3">
+        <div className="py-1">
           {!selected ? <div className="text-xs text-fg-faint">{t("plugins.selectHint")}</div> : (
             <>
               <div className="mb-2 flex items-start justify-between gap-2">

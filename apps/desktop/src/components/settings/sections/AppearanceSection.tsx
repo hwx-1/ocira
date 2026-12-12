@@ -233,7 +233,7 @@ export function AppearanceSection() {
       </Card>
 
       <Card title={t("appearance.preview")}>
-        <div className="flex flex-wrap items-center gap-4 rounded-lg border border-line px-3 py-2.5" style={{
+        <div className="mt-3 flex flex-wrap items-center gap-4 rounded-lg px-3.5 py-3" style={{
           background: palette.sidebarBackground || (dark ? "#181818" : "#f9f9f9"),
           color: palette.foreground || (dark ? "#ededed" : "#0d0d0d"),
           fontFamily: palette.uiFontFamily || undefined

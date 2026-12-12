@@ -136,7 +136,7 @@ export function AgentVisualBoard({
   if (!task) {
     return (
       <div className="flex h-full min-h-0 flex-1 flex-col items-center justify-center gap-2.5 bg-surface px-6 text-center">
-        <div className="flex h-11 w-11 items-center justify-center rounded-2xl border border-line bg-subtle text-fg-faint">
+        <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-subtle text-fg-faint">
           <Network size={20} />
         </div>
         <div className="text-[14px] font-semibold text-fg">多 Agent 编程视图</div>
@@ -152,14 +152,14 @@ export function AgentVisualBoard({
       {/* 左侧主画布区 */}
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
         {/* 顶部总览进度与视图切换栏 */}
-        <div className="shrink-0 border-b border-line bg-surface px-4 py-2.5">
+        <div className="shrink-0 bg-surface px-4 py-2.5">
           <div className="flex flex-wrap items-center gap-2">
             {/* 视图切换：协作流程图 / Agent 认领 */}
-            <div className="inline-flex rounded-lg border border-line bg-subtle p-0.5 text-[11.5px]">
+            <div className="inline-flex gap-0.5 rounded-lg bg-subtle p-0.5 text-[11.5px]">
               <button
                 type="button"
                 className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 transition-colors ${
-                  viewMode === "graph" ? "bg-surface font-medium text-fg shadow-xs" : "text-fg-muted hover:text-fg"
+                  viewMode === "graph" ? "bg-surface font-medium text-fg" : "text-fg-muted hover:text-fg"
                 }`}
                 onClick={() => setViewMode("graph")}
               >
@@ -169,7 +169,7 @@ export function AgentVisualBoard({
               <button
                 type="button"
                 className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 transition-colors ${
-                  viewMode === "agents" ? "bg-surface font-medium text-fg shadow-xs" : "text-fg-muted hover:text-fg"
+                  viewMode === "agents" ? "bg-surface font-medium text-fg" : "text-fg-muted hover:text-fg"
                 }`}
                 onClick={() => setViewMode("agents")}
               >
@@ -181,11 +181,11 @@ export function AgentVisualBoard({
             {/* 关键计数指标 */}
             {overview.totalTasks > 0 && (
               <div className="flex flex-wrap items-center gap-1.5 text-[11.5px] text-fg-muted">
-                <span className="inline-flex items-center gap-1 rounded-full bg-subtle px-2 py-0.5 border border-line/80">
+                <span className="inline-flex items-center gap-1 rounded-full bg-subtle px-2 py-0.5">
                   <Users size={11} className="text-fg-faint" />
                   <span>{overview.agents.length} 个 Agent</span>
                 </span>
-                <span className="inline-flex items-center gap-1 rounded-full bg-subtle px-2 py-0.5 border border-line/80 tabular-nums">
+                <span className="inline-flex items-center gap-1 rounded-full bg-subtle px-2 py-0.5 tabular-nums">
                   <span>
                     {overview.completedTasks}/{overview.totalTasks} 任务完成
                   </span>
@@ -220,7 +220,7 @@ export function AgentVisualBoard({
                 <button
                   type="button"
                   onClick={onOpenComputerWindow}
-                  className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-blue/30 bg-blue/10 px-2.5 py-0.5 text-[11px] font-medium text-blue hover:bg-blue/15"
+                  className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-blue/10 px-2.5 py-0.5 text-[11px] font-medium text-blue hover:bg-blue/15"
                   title="打开电脑操控实时小窗"
                 >
                   <Monitor size={11} />
@@ -285,7 +285,7 @@ export function AgentVisualBoard({
         <div className="min-h-0 flex-1 overflow-auto">
           {overview.isPlanning ? (
             <div className="flex h-full flex-col items-center justify-center gap-3 px-6 text-center">
-              <div className="flex h-11 w-11 items-center justify-center rounded-2xl border border-line bg-subtle text-blue">
+              <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-subtle text-blue">
                 <Loader2 size={20} className="animate-spin" />
               </div>
               <div className="text-[13.5px] font-semibold text-fg">正在拆解任务并分配给各 Agent…</div>
@@ -295,7 +295,7 @@ export function AgentVisualBoard({
             </div>
           ) : overview.totalTasks === 0 ? (
             <div className="flex h-full flex-col items-center justify-center gap-2.5 px-6 text-center">
-              <div className="flex h-10 w-10 items-center justify-center rounded-2xl border border-line bg-subtle text-fg-faint">
+              <div className="flex h-10 w-10 items-center justify-center rounded-2xl bg-subtle text-fg-faint">
                 <Sparkles size={18} />
               </div>
               <div className="text-[13.5px] font-medium text-fg">当前对话暂无多步骤编排节点</div>
@@ -420,10 +420,6 @@ function DagGraphCanvas({
     <div
       className="relative min-h-full min-w-max p-5"
       ref={canvasRef}
-      style={{
-        backgroundImage: "radial-gradient(var(--border) 1px, transparent 1px)",
-        backgroundSize: "18px 18px"
-      }}
     >
       {/* 动态依赖连线层 */}
       {measuredEdges.length > 0 && (
@@ -510,14 +506,14 @@ function TaskNodeCard({
       ref={buttonRef}
       type="button"
       onClick={onSelect}
-      className={`group flex w-full flex-col rounded-xl border bg-surface p-3 text-left transition-colors ${
+      className={`group flex w-full flex-col rounded-xl p-3.5 text-left transition-colors ${
         selected
-          ? "border-accent ring-1 ring-accent/20"
+          ? "bg-active"
           : isWaiting
-            ? "border-amber-border hover:bg-subtle/60"
+            ? "bg-amber-bg/70 hover:bg-amber-bg"
             : isRunning
-              ? "border-blue/40 hover:bg-subtle/60"
-              : "border-line hover:border-line-strong hover:bg-subtle/60"
+              ? "bg-blue/5 hover:bg-blue/10"
+              : "bg-subtle/75 hover:bg-hover/80"
       }`}
     >
       {/* 顶部：认领 Agent 徽章 + 状态标签 */}
@@ -625,10 +621,10 @@ function AgentLanesBoard({
       {agents.map((agent) => (
         <section
           key={agent.expertId}
-          className="flex flex-col overflow-hidden rounded-xl border border-line bg-surface"
+          className="flex flex-col"
         >
           {/* Agent 头部 */}
-          <div className="border-b border-line bg-subtle/50 px-3.5 py-3">
+          <div className="border-b border-line px-1 pb-3">
             <div className="flex items-center gap-2">
               <span
                 className={`h-2.5 w-2.5 shrink-0 rounded-full ${agent.accent.dotClass} ${
@@ -670,7 +666,7 @@ function AgentLanesBoard({
           </div>
 
           {/* 该 Agent 认领的任务列表 */}
-          <div className="flex flex-col divide-y divide-line/70">
+          <div className="mt-1 flex flex-col gap-0.5">
             {agent.tasks.map((item) => {
               const isSelected = selectedNodeId === item.nodeId;
               return (
@@ -678,8 +674,8 @@ function AgentLanesBoard({
                   key={item.nodeId}
                   type="button"
                   onClick={() => onSelectNode(item.nodeId)}
-                  className={`group flex w-full items-start gap-2.5 px-3.5 py-2.5 text-left transition-colors ${
-                    isSelected ? "bg-active/70" : "hover:bg-subtle/80"
+                  className={`group flex w-full items-start gap-2.5 rounded-lg px-2 py-2.5 text-left transition-colors ${
+                    isSelected ? "bg-active" : "hover:bg-hover/70"
                   }`}
                 >
                   <span className="mt-0.5 shrink-0">

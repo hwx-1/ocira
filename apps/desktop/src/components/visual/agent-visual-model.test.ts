@@ -136,6 +136,14 @@ describe("agent-visual-model", () => {
     expect(overview.pendingTasks).toBe(1);
     expect(overview.overallProgressPct).toBeGreaterThan(30);
     expect(overview.overallProgressPct).toBeLessThan(80);
+
+    // 任务进入终态时，不再把残留 running 节点显示为「执行中」
+    const completedView = buildTaskVisualOverview(detail, EXPERTS, "completed");
+    expect(completedView.runningTasks).toBe(0);
+    expect(completedView.nodeMap.step_2.status).toBe("completed");
+    const failedView = buildTaskVisualOverview(detail, EXPERTS, "interrupted");
+    expect(failedView.runningTasks).toBe(0);
+    expect(failedView.nodeMap.step_2.status).toBe("failed");
   });
 
   it("filters out system orchestration nodes and flags planning state before plan arrives", () => {

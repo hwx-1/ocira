@@ -264,11 +264,11 @@ export function ComputerUseSection() {
           />
         </div>
         {filteredApps.length > 0 ? (
-          <div className="mb-3 max-h-[260px] overflow-y-auto rounded-lg border border-line bg-surface divide-y divide-line">
+          <div className="mb-3 max-h-[260px] overflow-y-auto divide-y divide-line">
             {filteredApps.map((app) => {
               const allowed = computerUse.allowedApps.includes(app.bundleId);
               return (
-                <div key={app.bundleId} className="flex items-center gap-2.5 px-3 py-2 text-xs">
+                <div key={app.bundleId} className="flex items-center gap-2.5 py-2 text-xs">
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-1.5">
                       <span className="truncate font-medium text-fg">{app.name}</span>
@@ -348,7 +348,7 @@ export function ComputerUseSection() {
           </>
         )}
         {shot && (
-          <div className="mt-3 overflow-hidden rounded-lg border border-line bg-surface p-2.5">
+          <div className="mt-3 overflow-hidden rounded-lg bg-subtle p-2.5">
             <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-[11px] text-fg-faint">
               <span>
                 {shot.logicalWidth} × {shot.logicalHeight}
@@ -361,7 +361,7 @@ export function ComputerUseSection() {
             <img
               src={shot.dataUrl}
               alt="Screen capture preview"
-              className="max-h-[260px] w-full rounded border border-line object-contain bg-black/5"
+              className="max-h-[260px] w-full rounded object-contain bg-black/5"
             />
           </div>
         )}

@@ -10,7 +10,7 @@ export function EphemeralSwarmCard({ swarm }: { swarm: EphemeralSwarmView }) {
   const completedTasks = swarm.tasks.filter((t) => t.status === "completed").length;
 
   return (
-    <div className="overflow-hidden rounded-xl border border-line bg-subtle/50">
+    <div className="overflow-hidden rounded-xl bg-subtle/60">
       <button
         type="button"
         className="flex w-full items-center gap-2 px-3.5 py-2.5 text-left text-xs hover:bg-hover/60"
@@ -45,7 +45,7 @@ export function EphemeralSwarmCard({ swarm }: { swarm: EphemeralSwarmView }) {
       </button>
 
       {open && (
-        <div className="space-y-3 border-t border-line px-3.5 py-3">
+        <div className="space-y-3 px-3.5 pt-1 pb-3">
           {swarm.agents.length > 0 && (
             <div>
               <div className="mb-1.5 text-[11px] font-medium text-fg-faint">临时 Agent 拓扑</div>
@@ -53,12 +53,12 @@ export function EphemeralSwarmCard({ swarm }: { swarm: EphemeralSwarmView }) {
                 {swarm.agents.map((agent) => (
                   <span
                     key={agent.id}
-                    className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11.5px] ${
+                    className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11.5px] ${
                       agent.status === "busy"
-                        ? "border-amber-border bg-amber-bg text-amber"
+                        ? "bg-amber-bg text-amber"
                         : agent.status === "destroyed"
-                          ? "border-line bg-surface/60 text-fg-faint line-through"
-                          : "border-line bg-surface text-fg-muted"
+                          ? "bg-surface/60 text-fg-faint line-through"
+                          : "bg-surface text-fg-muted"
                     }`}
                     style={{ marginLeft: agent.depth > 1 ? 8 : 0 }}
                   >
@@ -83,7 +83,7 @@ export function EphemeralSwarmCard({ swarm }: { swarm: EphemeralSwarmView }) {
                 {swarm.tasks.map((task) => {
                   const latest = task.progress.at(-1);
                   return (
-                    <div key={task.id} className="rounded-lg border border-line bg-surface px-3 py-2 text-xs">
+                    <div key={task.id} className="rounded-lg bg-surface/80 px-3 py-2 text-xs">
                       <div className="flex flex-wrap items-center gap-2">
                         {task.status === "completed" ? (
                           <CheckCircle2 size={13} className="shrink-0 text-green" />

@@ -27,7 +27,7 @@ export function LocalUnlockPage({ busy, error, onSubmit }: LocalUnlockPageProps)
 
   return (
     <div className="flex h-full flex-col items-center justify-center bg-surface px-4 py-6 text-center">
-      <div className="w-[348px] max-w-full rounded-2xl border border-line bg-surface p-5.5 text-left shadow-[0_4px_24px_rgba(0,0,0,0.05)]">
+      <div className="w-[348px] max-w-full p-2 text-left">
         <div className="mb-1.5 flex items-center gap-2">
           <Lock size={16} className="shrink-0 text-fg-muted" />
           <span className="text-sm font-semibold text-fg">解锁本机引擎</span>
@@ -69,7 +69,7 @@ export function LocalUnlockPage({ busy, error, onSubmit }: LocalUnlockPageProps)
           </div>
 
           {displayError && (
-            <div className="mb-3 rounded-lg border border-red/30 bg-red-bg px-2.5 py-2 text-xs leading-[1.5] text-red">
+            <div className="mb-3 rounded-lg bg-red-bg px-3 py-2 text-xs leading-[1.5] text-red">
               {displayError}
             </div>
           )}

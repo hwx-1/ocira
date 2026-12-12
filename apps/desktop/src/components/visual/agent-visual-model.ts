@@ -234,25 +234,37 @@ export function buildTaskVisualOverview(
   const nodeMap: Record<string, VisualNodeItem> = {};
   const visualNodes: VisualNodeItem[] = [];
 
+  const isTerminalTask =
+    taskStatus === "completed" ||
+    taskStatus === "failed" ||
+    taskStatus === "cancelled" ||
+    taskStatus === "interrupted";
+
   for (let s = 0; s <= maxStage; s++) {
     const bucket = stageBuckets.get(s) ?? [];
     const stageItems: VisualNodeItem[] = bucket.map((n, rowIdx) => {
       const exp = expertMap.get(n.expertId);
       const agentName = exp?.name ?? (n.expertId || "主控 Agent");
+      // 任务本身已处于终态（如已完成/中断/取消或历史事件被裁剪）时，不允许子节点继续显示「执行中」
+      const effectiveStatus: DagNodeStatus =
+        isTerminalTask && (n.status === "running" || n.status === "waiting_approval")
+          ? (taskStatus === "completed" ? "completed" : "failed")
+          : n.status;
+      const effectiveNode: NodeState = effectiveStatus === n.status ? n : { ...n, status: effectiveStatus };
       const item: VisualNodeItem = {
-        node: n,
+        node: effectiveNode,
         nodeId: n.nodeId,
         title: n.title,
         expertId: n.expertId || "default-agent",
         agentName,
         agentAccent: getAgentAccent(n.expertId || "default-agent"),
-        status: n.status,
+        status: effectiveStatus,
         stage: s,
         row: rowIdx,
         dependsOn: rawDeps.get(n.nodeId) ?? [],
         dependents: dependentsMap.get(n.nodeId) ?? [],
         isVerificationStep: Boolean(n.isVerificationStep),
-        progressPct: estimateNodeProgress(n),
+        progressPct: estimateNodeProgress(effectiveNode),
         latestPhase: n.phases[n.phases.length - 1] ?? "",
         phaseCount: n.phases.length,
         hasOutput: Boolean(n.output.trim()),

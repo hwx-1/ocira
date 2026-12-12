@@ -7,9 +7,9 @@ import { eventToKeys } from "../../lib/shortcuts";
 
 export function SectionHeader({ title, desc }: { title: string; desc?: string }) {
   return (
-    <header className="mb-5">
-      <h2 className="m-0 text-[19px] font-semibold text-fg">{title}</h2>
-      {desc && <p className="m-0 mt-1 text-[12.5px] leading-[1.6] text-fg-muted">{desc}</p>}
+    <header className="mb-7">
+      <h2 className="m-0 text-[22px] font-semibold tracking-[-0.02em] text-fg">{title}</h2>
+      {desc && <p className="m-0 mt-1.5 text-[13px] leading-[1.6] text-fg-muted">{desc}</p>}
     </header>
   );
 }
@@ -26,10 +26,10 @@ export function Card({
   className?: string;
 }) {
   return (
-    <section className={`mb-4 rounded-xl border border-line bg-subtle p-4.5 ${className}`}>
+    <section className={`mb-8 ${className}`}>
       {(title || right) && (
-        <div className="mb-3 flex items-center justify-between gap-2">
-          {title && <h3 className="m-0 text-sm font-semibold text-fg">{title}</h3>}
+        <div className="mb-1 flex items-center justify-between gap-2 border-b border-line pb-2.5">
+          {title && <h3 className="m-0 text-[13px] font-semibold text-fg">{title}</h3>}
           {right}
         </div>
       )}
@@ -52,13 +52,13 @@ export function Row({
 }) {
   return (
     <div
-      className={`gap-x-3 gap-y-2 border-t border-line py-2.5 first:border-t-0 ${
+      className={`gap-x-4 gap-y-2 border-b border-line py-3.5 last:border-b-0 ${
         stacked ? "flex flex-col items-stretch" : "flex flex-wrap items-center justify-between"
       }`}
     >
       <div className={stacked ? "min-w-0" : "min-w-0 flex-1 basis-40"}>
-        <div className="text-[12.5px] text-fg">{label}</div>
-        {desc && <div className="mt-0.5 text-[11.5px] leading-[1.5] text-fg-faint">{desc}</div>}
+        <div className="text-[13px] font-medium text-fg">{label}</div>
+        {desc && <div className="mt-0.5 text-[12px] leading-[1.55] text-fg-faint">{desc}</div>}
       </div>
       {children && (
         <div className={stacked ? "" : "flex max-w-full shrink-0 flex-wrap items-center justify-end gap-2"}>
@@ -107,15 +107,17 @@ export function Segmented<T extends string>({
   disabled?: boolean;
 }) {
   return (
-    <div className="inline-flex max-w-full flex-wrap overflow-hidden rounded-lg border border-line-strong">
-      {options.map(([id, label], index) => (
+    <div className="inline-flex max-w-full flex-wrap gap-0.5 rounded-lg bg-subtle p-0.5">
+      {options.map(([id, label]) => (
         <button
           type="button"
           key={id}
           disabled={disabled}
           aria-pressed={value === id}
-          className={`px-3 py-1.5 text-xs disabled:opacity-50 ${index > 0 ? "border-l border-line" : ""} ${
-            value === id ? "bg-accent text-accent-contrast" : "bg-surface text-fg-muted hover:bg-hover"
+          className={`rounded-md px-3 py-1 text-xs transition-colors disabled:opacity-50 ${
+            value === id
+              ? "bg-surface font-medium text-fg shadow-[0_1px_2px_rgba(0,0,0,0.06)]"
+              : "text-fg-muted hover:text-fg"
           }`}
           onClick={() => onChange(id)}
         >
@@ -144,7 +146,7 @@ export function Select({
   return (
     <select
       aria-label={label}
-      className={`rounded-lg border border-line-strong bg-surface px-2 py-1.5 text-xs text-fg outline-none focus:border-amber-border disabled:opacity-50 ${className}`}
+      className={`rounded-lg border border-transparent bg-subtle px-2.5 py-1.5 text-xs text-fg outline-none hover:bg-hover focus:border-line-strong focus:bg-surface disabled:opacity-50 ${className}`}
       value={value}
       disabled={disabled}
       onChange={(e) => onChange(e.target.value)}
@@ -159,7 +161,7 @@ export function Select({
 }
 
 export const INPUT_CLASS =
-  "w-full rounded-lg border border-line-strong bg-surface px-2.5 py-1.5 text-xs text-fg outline-none focus:border-amber-border disabled:opacity-50";
+  "w-full rounded-lg border border-transparent bg-subtle px-2.5 py-1.5 text-xs text-fg outline-none focus:border-line-strong focus:bg-surface disabled:opacity-50";
 
 export function TextInput(props: React.InputHTMLAttributes<HTMLInputElement>) {
   return <input {...props} className={`${INPUT_CLASS} ${props.className ?? ""}`} />;
@@ -190,15 +192,15 @@ export function Button({
     variant === "primary"
       ? "bg-accent text-accent-contrast hover:opacity-90"
       : variant === "danger"
-        ? "border border-line-strong bg-surface text-red hover:bg-red-bg"
-        : "border border-line-strong bg-surface text-fg hover:bg-hover";
+        ? "bg-red-bg text-red hover:opacity-85"
+        : "bg-subtle text-fg hover:bg-hover";
   return (
     <button
       type={type}
       title={title}
       onClick={onClick}
       disabled={disabled || busy}
-      className={`flex shrink-0 items-center justify-center gap-1.5 rounded-full px-3 py-1.5 text-[12.5px] font-medium disabled:opacity-50 ${tone}`}
+      className={`flex shrink-0 items-center justify-center gap-1.5 rounded-full px-3.5 py-1.5 text-[12.5px] font-medium transition-colors disabled:opacity-50 ${tone}`}
     >
       {busy && <Loader2 size={13} className="animate-spin" />}
       {children}
@@ -290,7 +292,7 @@ export function KeyRecorder({ onCapture, onCancel, label = t("shortcuts.record")
 /** 尚未接入的分区：明确说明而不是放假开关 */
 export function Placeholder({ title }: { title: string }) {
   return (
-    <div className="rounded-xl border border-line bg-subtle p-6 text-center text-xs text-fg-faint">{t("common.comingSoon")}</div>
+    <div className="py-8 text-center text-xs text-fg-faint">{t("common.comingSoon")}</div>
   );
 }
 

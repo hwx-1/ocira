@@ -20,7 +20,7 @@ interface PickerProps {
 export function Picker({ icon, label, alignRight, menuClassName, variant, disabled, warning, children, title }: PickerProps) {
   const [open, setOpen] = useState(false);
   const trigger = variant === "chip"
-    ? `border px-2.5 text-[12px] ${open ? "border-line-strong bg-hover text-fg" : "border-line bg-subtle text-fg-muted hover:bg-hover"}`
+    ? `px-2.5 text-[12px] ${open ? "bg-active text-fg" : "bg-hover/70 text-fg-muted hover:bg-hover hover:text-fg"}`
     : warning
       ? "text-amber hover:bg-amber-bg"
       : open ? "bg-hover text-fg" : "text-fg-muted hover:bg-hover";

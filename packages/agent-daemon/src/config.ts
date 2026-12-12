@@ -40,7 +40,7 @@ export const daemonConfig = {
   approvalTimeoutMs: Number(process.env.APPROVAL_TIMEOUT_MS ?? 30 * 60_000),
 
   /** task_events 回放缓冲保留的最大事件条数（超出后从最旧开始裁剪） */
-  taskEventBufferSize: Number(process.env.TASK_EVENT_BUFFER_SIZE || 20_000),
+  taskEventBufferSize: Number(process.env.TASK_EVENT_BUFFER_SIZE || 100_000),
 
   /** 全局同时执行的任务数上限；超出的任务进入 queued 排队，槽位空出后按序启动 */
   maxConcurrentTasks: Number(process.env.MAX_CONCURRENT_TASKS || 3),

@@ -163,9 +163,12 @@ export function TaskThread(props: TaskThreadProps) {
   const activeWorkStats = useMemo(() => {
     const workNodes = Object.values(detail?.nodes ?? {}).filter((n) => !isSystemNodeId(n.nodeId));
     const agents = new Set(workNodes.map((n) => n.expertId || "default-agent"));
-    const running = workNodes.filter((n) => n.status === "running" || n.status === "waiting_approval").length;
+    const isTaskActive = task.status === "running" || task.status === "queued";
+    const running = isTaskActive
+      ? workNodes.filter((n) => n.status === "running" || n.status === "waiting_approval").length
+      : 0;
     return { nodeCount: workNodes.length, agentCount: agents.size, running };
-  }, [detail?.nodes]);
+  }, [detail?.nodes, task.status]);
 
   const openVisualForNode = (nodeId?: string) => {
     setThreadMode("visual");
@@ -176,7 +179,7 @@ export function TaskThread(props: TaskThreadProps) {
 
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-surface">
-      <header className="flex h-[46px] shrink-0 items-center gap-2 border-b border-line px-3.5">
+      <header className="flex h-[46px] shrink-0 items-center gap-2 px-3.5">
         <span className="min-w-0 truncate text-[13px] font-semibold text-fg" title={task.prompt}>
           {task.prompt}
         </span>
@@ -210,11 +213,11 @@ export function TaskThread(props: TaskThreadProps) {
         {task.status === "queued" && <span className={CHIP_GRAY}>排队中</span>}
         <div className="flex-1" />
         {/* 对话流 / 编程视图 切换 */}
-        <div className="inline-flex shrink-0 items-center rounded-lg border border-line bg-subtle p-0.5 text-[11.5px]">
+        <div className="inline-flex shrink-0 items-center gap-0.5 rounded-lg bg-subtle p-0.5 text-[11.5px]">
           <button
             type="button"
             className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 transition-colors ${
-              threadMode === "chat" ? "bg-surface font-medium text-fg shadow-xs" : "text-fg-muted hover:text-fg"
+              threadMode === "chat" ? "bg-surface font-medium text-fg" : "text-fg-muted hover:text-fg"
             }`}
             onClick={() => setThreadMode("chat")}
             title="对话流视图"
@@ -225,7 +228,7 @@ export function TaskThread(props: TaskThreadProps) {
           <button
             type="button"
             className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 transition-colors ${
-              threadMode === "visual" ? "bg-surface font-medium text-fg shadow-xs" : "text-fg-muted hover:text-fg"
+              threadMode === "visual" ? "bg-surface font-medium text-fg" : "text-fg-muted hover:text-fg"
             }`}
             onClick={() => setThreadMode("visual")}
             title="多 Agent 编程视图：查看任务认领、实时进度与详情"
@@ -781,7 +784,7 @@ function WorktreeRow({
       return item.hasChanges ? (
         <button
           type="button"
-          className="flex w-full items-center gap-2 rounded-xl border border-line bg-surface px-3 py-2 text-left text-[12.5px] text-fg hover:bg-subtle"
+          className="flex w-full items-center gap-2 rounded-lg bg-subtle px-3 py-2 text-left text-[12.5px] text-fg hover:bg-hover"
           onClick={onOpenChanges}
         >
           <GitBranch size={14} className="shrink-0 text-fg-muted" />
@@ -839,7 +842,7 @@ function TerminalBlock({ text, defaultOpen = true }: { text: string; defaultOpen
   }, [text, open]);
   const lineCount = text.split("\n").filter((l) => l.trim()).length;
   return (
-    <div className="overflow-hidden rounded-[10px] border border-line bg-subtle">
+    <div className="overflow-hidden rounded-lg bg-subtle">
       <button
         type="button"
         className="flex w-full items-center gap-1.5 px-3 py-1.5 text-left text-[11.5px] text-fg-muted hover:text-fg"
@@ -854,7 +857,7 @@ function TerminalBlock({ text, defaultOpen = true }: { text: string; defaultOpen
       </button>
       {open && (
         <pre
-          className="m-0 max-h-[220px] overflow-y-auto border-t border-line/70 p-3 font-code text-[11.5px] leading-[1.6] break-words whitespace-pre-wrap text-fg-muted"
+          className="m-0 max-h-[220px] overflow-y-auto px-3 pt-1 pb-3 font-code text-[11.5px] leading-[1.6] break-words whitespace-pre-wrap text-fg-muted"
           ref={ref}
           onScroll={() => {
             const el = ref.current;
@@ -893,7 +896,7 @@ export function ApprovalCard({
           : "执行命令";
 
   return (
-    <div className={`rounded-xl border p-3 ${isResolved ? "border-line bg-subtle" : "border-amber-border bg-amber-bg"}`}>
+    <div className={`rounded-xl p-3.5 ${isResolved ? "bg-subtle" : "bg-amber-bg"}`}>
       <div className={`mb-1.5 flex items-center gap-2 text-[13px] font-semibold ${isResolved ? "text-fg-muted" : "text-amber"}`}>
         {isResolved ? <ShieldCheck size={15} /> : <ShieldAlert size={15} />}
         <span>
@@ -905,7 +908,7 @@ export function ApprovalCard({
       </div>
       <div className="mb-2 text-[12.5px] leading-[1.6] break-words text-fg-muted">{approval.summary}</div>
       {approval.payload.plan ? (
-        <div className="mb-2 rounded-lg border border-line bg-surface p-2.5">
+        <div className="mb-2 rounded-lg bg-surface/80 p-2.5">
           <div className="mb-2 text-[12px] leading-[1.6] text-fg">{approval.payload.plan.goalSummary}</div>
           <ol className="m-0 flex list-none flex-col gap-1.5 p-0">
             {approval.payload.plan.nodes.map((node, index) => (
@@ -923,7 +926,7 @@ export function ApprovalCard({
         </div>
       ) : null}
       {approval.actionType.startsWith("computer.") && (
-        <div className="mb-2 rounded-lg border border-line bg-surface px-2.5 py-2 text-[11.5px] leading-[1.6] text-fg-muted">
+        <div className="mb-2 rounded-lg bg-surface/80 px-2.5 py-2 text-[11.5px] leading-[1.6] text-fg-muted">
           <div>目标应用：{approval.payload.frontApp ?? "未知"}</div>
           {approval.payload.x !== undefined && <div>坐标：({approval.payload.x}, {approval.payload.y})</div>}
           {approval.payload.text && <div className="break-all">文本：{approval.payload.text}</div>}
@@ -933,7 +936,7 @@ export function ApprovalCard({
         </div>
       )}
       {approval.payload.command && (
-        <pre className="m-0 rounded-lg border border-line bg-surface px-2.5 py-2 font-code text-[11.5px] break-all whitespace-pre-wrap text-fg">
+        <pre className="m-0 rounded-lg bg-surface/80 px-2.5 py-2 font-code text-[11.5px] break-all whitespace-pre-wrap text-fg">
           $ {approval.payload.command}
         </pre>
       )}
@@ -953,7 +956,7 @@ export function ApprovalCard({
           </button>
           <button
             type="button"
-            className="flex items-center gap-1.5 rounded-full border border-line-strong bg-surface px-3.5 py-1.5 text-[12.5px] font-medium text-red hover:bg-red-bg disabled:opacity-50"
+            className="flex items-center gap-1.5 rounded-full bg-red-bg px-3.5 py-1.5 text-[12.5px] font-medium text-red hover:opacity-85 disabled:opacity-50"
             disabled={Boolean(busy)}
             onClick={() => {
               if (approval.actionType === "plan.review") {

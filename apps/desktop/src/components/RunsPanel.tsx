@@ -182,7 +182,7 @@ export function RunsPanel({ collab, projects }: RunsPanelProps) {
               {tasks.length === 0 && <div className="py-6 text-center text-xs text-fg-faint">这个 Run 还没有任务</div>}
               <div className="flex flex-col gap-2">
                 {tasks.map((t) => (
-                  <div key={t.id} className="rounded-[10px] border border-line bg-surface px-3 py-2">
+                  <div key={t.id} className="border-b border-line py-2.5 last:border-b-0">
                     <div className="flex items-center gap-1.5 text-[11px] text-fg-faint">
                       <span>{t.id}</span>
                       <span className={`${CHIP} ${STATUS_CHIP[t.status]}`}>{STATUS_LABEL[t.status]}</span>

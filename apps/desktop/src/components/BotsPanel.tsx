@@ -4,18 +4,19 @@ import {
   Loader2, MailWarning, Play, Plus, RefreshCw, RotateCcw, Save, ShieldCheck, Sparkles, Square,
   Trash2, Upload, Webhook, X
 } from "lucide-react";
-import type { BotMemoryTopicView, BotSkillView, CreateBotAutomationInput, ExpertConfig, GroupInfo, LogicalModel } from "@myagent/protocol-sdk";
+import type { BotMemoryTopicView, BotSkillView, CreateBotAutomationInput, ExpertConfig, GroupInfo, LogicalModel, TaskModelOption } from "@myagent/protocol-sdk";
 import type { BotInfo, BotAutomation, BotRun, ProjectInfo } from "../lib/workspace-types";
 import type { CollabApi } from "../hooks/useCollab";
 import { useI18n, type Language } from "../lib/i18n";
 import { BotCreateFlow } from "./BotCreateFlow";
 import { BotAvatar, BotAvatarPicker, normalizeBotAvatarId } from "./BotAvatar";
+import { BotModelSelector, importPendingLocalSelection, type PendingLocalSelection } from "./BotModelSelector";
 
-const INPUT = "w-full rounded-lg border border-line-strong bg-surface px-2.5 py-1.5 text-xs text-fg outline-none focus:border-amber-border disabled:opacity-50";
-const BTN = "inline-flex shrink-0 items-center justify-center gap-1.5 rounded-full border border-line px-3 py-1.5 text-[12px] font-medium text-fg-muted hover:bg-hover disabled:opacity-50";
+const INPUT = "w-full rounded-lg border border-transparent bg-subtle px-2.5 py-1.5 text-xs text-fg outline-none focus:border-line-strong focus:bg-surface disabled:opacity-50";
+const BTN = "inline-flex shrink-0 items-center justify-center gap-1.5 rounded-full bg-subtle px-3 py-1.5 text-[12px] font-medium text-fg hover:bg-hover disabled:opacity-50";
 const PRIMARY = "inline-flex shrink-0 items-center justify-center gap-1.5 rounded-full bg-accent px-3.5 py-1.5 text-[12px] font-medium text-accent-contrast hover:opacity-90 disabled:opacity-50";
 const ICON = "inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-fg-muted hover:bg-hover hover:text-fg disabled:opacity-40";
-const CARD = "rounded-xl border border-line bg-surface p-3.5";
+const CARD = "border-b border-line py-4 last:border-b-0";
 const LABEL = "mb-1 block text-[11px] font-medium text-fg-muted";
 const ACTIVE = new Set(["queued", "running", "waiting_approval"]);
 const TERMINAL = new Set(["completed", "failed", "cancelled", "interrupted", "skipped"]);
@@ -247,7 +248,7 @@ async function copyText(text: string, onDone: () => void) {
 }
 
 export function BotsPanel({
-  bots, automations, botRuns: runs, projects, experts, models, collab, initialBotId, onClose, onOpenChat, onOpenTask, onRefresh
+  bots, automations, botRuns: runs, projects, experts, models, taskModels, collab, initialBotId, initialCreateMode, onClose, onOpenChat, onOpenTask, onRefresh
 }: {
   bots: BotInfo[];
   automations: BotAutomation[];
@@ -255,17 +256,19 @@ export function BotsPanel({
   projects: ProjectInfo[];
   experts: ExpertConfig[];
   models: LogicalModel[];
+  taskModels?: TaskModelOption[] | null;
   collab: BotCollab;
   initialBotId?: string;
+  initialCreateMode?: "templates" | "blank" | "import" | null;
   onClose: () => void;
   onOpenChat: (botId: string, options?: { kickoff?: boolean }) => void;
   onOpenTask: (taskId: string) => void;
   onRefresh: () => Promise<void> | void;
 }) {
   const { t, lang } = useBotText();
-  const [selectedId, setSelectedId] = React.useState<string | null>(initialBotId ?? bots[0]?.id ?? null);
+  const [selectedId, setSelectedId] = React.useState<string | null>(initialCreateMode ? null : (initialBotId ?? bots[0]?.id ?? null));
   const [tab, setTab] = React.useState<Tab>("home");
-  const [creating, setCreating] = React.useState<"templates" | "blank" | "import" | null>(null);
+  const [creating, setCreating] = React.useState<"templates" | "blank" | "import" | null>(initialCreateMode ?? null);
   const [loadingTemplates, setLoadingTemplates] = React.useState(false);
   const [editingAutomation, setEditingAutomation] = React.useState<BotAutomation | "new" | null>(null);
   const [busy, setBusy] = React.useState(false);
@@ -314,7 +317,7 @@ export function BotsPanel({
   return (
     <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/30" onClick={onClose}>
       <div
-        className="flex h-[min(760px,calc(100vh-64px))] w-[min(1040px,calc(100vw-48px))] flex-col overflow-hidden rounded-2xl border border-line bg-surface shadow-[0_24px_80px_rgba(0,0,0,0.28)]"
+        className="flex h-[min(760px,calc(100vh-64px))] w-[min(1040px,calc(100vw-48px))] flex-col overflow-hidden rounded-2xl bg-surface shadow-[0_24px_80px_rgba(0,0,0,0.2)]"
         onClick={(e) => e.stopPropagation()}
       >
         <header className="flex h-14 shrink-0 items-center gap-2 border-b border-line px-4">
@@ -331,7 +334,7 @@ export function BotsPanel({
         <div className="flex min-h-0 flex-1">
           <aside className="flex w-[220px] shrink-0 flex-col border-r border-line bg-surface-soft/40">
             <div className="p-2.5">
-              <button className={`${PRIMARY} w-full`} onClick={() => { setCreating("templates"); setSelectedId(null); }}>
+              <button className={`${PRIMARY} w-full`} onClick={() => { setCreating("blank"); setSelectedId(null); }}>
                 <Plus size={13} /> {t("newBot")}
               </button>
             </div>
@@ -376,7 +379,9 @@ export function BotsPanel({
                   initialMode={creating}
                   experts={experts}
                   models={models}
+                  taskModels={taskModels}
                   projects={projects}
+                  existingBotCount={bots.length}
                   busy={busy}
                   onCancel={() => { setCreating(null); setSelectedId(bots[0]?.id ?? null); }}
                   onSubmit={async (input, options) => {
@@ -482,7 +487,7 @@ export function BotsPanel({
                   {tab === "home" && (
                     <BotHome
                       key={selected.id}
-                      bot={selected} experts={experts} models={models} projects={projects} collab={collab}
+                      bot={selected} experts={experts} models={models} taskModels={taskModels} projects={projects} collab={collab}
                       onError={setError} onNotice={setNotice}
                       onOpenRuns={() => setTab("runs")}
                     />
@@ -640,8 +645,8 @@ function EmptyBots({ onBrowseTemplates, onCreateBlank, onImport }: { onBrowseTem
   );
 }
 
-function BotHome({ bot, experts, models, projects, collab, onError, onNotice, onOpenRuns }: {
-  bot: BotInfo; experts: ExpertConfig[]; models: LogicalModel[]; projects: ProjectInfo[]; collab: BotCollab;
+function BotHome({ bot, experts, models, taskModels, projects, collab, onError, onNotice, onOpenRuns }: {
+  bot: BotInfo; experts: ExpertConfig[]; models: LogicalModel[]; taskModels?: TaskModelOption[] | null; projects: ProjectInfo[]; collab: BotCollab;
   onError: (message: string) => void; onNotice: (message: string) => void; onOpenRuns: () => void;
 }) {
   const { t, lang } = useBotText();
@@ -650,6 +655,8 @@ function BotHome({ bot, experts, models, projects, collab, onError, onNotice, on
     name: bot.name, avatar: normalizeBotAvatarId(bot.avatar), persona: bot.persona, expertId: bot.expertId, preferredModelId: bot.preferredModelId ?? "",
     projectPath: bot.projectPath ?? "", approvalMode: bot.approvalMode
   });
+  const [pendingLocal, setPendingLocal] = React.useState<PendingLocalSelection | null>(null);
+  const [savingSettings, setSavingSettings] = React.useState(false);
   const [file, setFile] = React.useState<"SOUL.md" | "MEMORY.md" | "topics">("SOUL.md");
   const [content, setContent] = React.useState("");
   const [loadedFile, setLoadedFile] = React.useState<string | null>(null);
@@ -982,18 +989,39 @@ function BotHome({ bot, experts, models, projects, collab, onError, onNotice, on
           </div>
           <label className="mb-2.5 block"><span className={LABEL}>{t("defaultProject")}</span><select className={INPUT} value={draft.projectPath} onChange={(e) => setDraft({ ...draft, projectPath: e.target.value })}><option value="">{t("selectLater")}</option>{projects.map((p) => <option key={p.path} value={p.path}>{p.name}</option>)}</select></label>
           <label className="mb-2.5 block"><span className={LABEL}>{t("expertTools")}</span><select className={INPUT} value={draft.expertId} onChange={(e) => setDraft({ ...draft, expertId: e.target.value })}>{experts.map((e) => <option key={e.id} value={e.id}>{e.name}</option>)}</select></label>
-          <label className="mb-2.5 block"><span className={LABEL}>{t("model")}</span><select className={INPUT} value={draft.preferredModelId} onChange={(e) => setDraft({ ...draft, preferredModelId: e.target.value })}><option value="">{t("automaticRouting")}</option>{models.map((m) => <option key={m.id} value={m.id}>{m.displayName}</option>)}</select></label>
-          <label className="block"><span className={LABEL}>{t("automationApproval")}</span><select className={INPUT} value={draft.approvalMode} onChange={(e) => setDraft({ ...draft, approvalMode: e.target.value as "manual" | "policy" })}><option value="manual">{t("approvalManual")}</option><option value="policy">{t("approvalPolicy")}</option></select></label>
-          <button className={`${PRIMARY} mt-3 w-full`} onClick={async () => {
+          <div className="mb-2.5">
+            <span className={LABEL}>{t("model")}</span>
+            <BotModelSelector
+              value={draft.preferredModelId}
+              pendingLocal={pendingLocal}
+              models={models}
+              taskModels={taskModels}
+              onChange={(nextId, nextPending) => {
+                setDraft((prev) => ({ ...prev, preferredModelId: nextId }));
+                setPendingLocal(nextPending);
+              }}
+              approvalMode={draft.approvalMode}
+              onApprovalModeChange={(mode) => setDraft((prev) => ({ ...prev, approvalMode: mode }))}
+              variant="field"
+              align="right"
+            />
+          </div>
+          <button className={`${PRIMARY} mt-3 w-full`} disabled={savingSettings} onClick={async () => {
+            setSavingSettings(true);
             try {
+              let finalModelId: string | null = draft.preferredModelId || null;
+              if (pendingLocal && !pendingLocal.imported) {
+                finalModelId = await importPendingLocalSelection(pendingLocal);
+                setPendingLocal(null);
+              }
               await collab.updateBot(bot.id, {
                 name: draft.name.trim() || bot.name, avatar: draft.avatar, expertId: draft.expertId,
-                preferredModelId: draft.preferredModelId || null,
+                preferredModelId: finalModelId,
                 projectPath: draft.projectPath || null, approvalMode: draft.approvalMode
               });
               onNotice(t("settingsSaved"));
-            } catch (err) { onError(messageOf(err)); }
-          }}><Check size={12} /> {t("saveSettings")}</button>
+            } catch (err) { onError(messageOf(err)); } finally { setSavingSettings(false); }
+          }}>{savingSettings ? <Loader2 size={12} className="animate-spin" /> : <Check size={12} />} {t("saveSettings")}</button>
         </div>
         <button className={`${CARD} w-full text-left transition-colors hover:border-amber-border`} onClick={onOpenRuns}>
           <div className="flex items-center gap-2 text-xs font-semibold text-fg"><ShieldCheck size={14} className="text-amber" /> {t("needsYou")}</div>

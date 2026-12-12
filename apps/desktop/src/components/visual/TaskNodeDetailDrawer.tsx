@@ -111,7 +111,7 @@ export function TaskNodeDetailDrawer({
       aria-label={`任务详情：${item.title}`}
     >
       {/* 顶栏 */}
-      <div className="flex items-start gap-2 border-b border-line px-3.5 py-3">
+      <div className="flex items-start gap-2 px-4 pt-3.5 pb-2">
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-1.5">
             <span className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium ${statusMeta.chipClass}`}>
@@ -148,15 +148,15 @@ export function TaskNodeDetailDrawer({
         </button>
       </div>
 
-      {/* 详情内容区 */}
-      <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-3.5 py-3.5">
-        {/* 认领 Agent 信息卡 */}
-        <section className="rounded-xl border border-line bg-subtle/60 p-3">
+      {/* 详情内容区：去卡片化平铺 */}
+      <div className="min-h-0 flex-1 space-y-5 overflow-y-auto px-4 py-3">
+        {/* 认领 Agent 信息 */}
+        <section className="pb-1">
           <div className="flex items-center gap-2">
             <span className={`h-2.5 w-2.5 shrink-0 rounded-full ${item.agentAccent.dotClass}`} />
             <span className="text-[12.5px] font-semibold text-fg">{item.agentName}</span>
             {expert?.domain && (
-              <span className="rounded-full bg-surface px-2 py-0.5 text-[10.5px] text-fg-faint border border-line">
+              <span className="rounded-full bg-subtle px-2 py-0.5 text-[10.5px] text-fg-faint">
                 {expert.domain}
               </span>
             )}
@@ -182,7 +182,7 @@ export function TaskNodeDetailDrawer({
           {expert && expert.skills.length > 0 && (
             <div className="mt-2 flex flex-wrap gap-1">
               {expert.skills.slice(0, 6).map((skill) => (
-                <span key={skill} className="rounded-md bg-surface px-1.5 py-0.5 text-[10.5px] text-fg-muted border border-line/80">
+                <span key={skill} className="rounded-md bg-subtle px-1.5 py-0.5 text-[10.5px] text-fg-muted">
                   {skill}
                 </span>
               ))}
@@ -192,9 +192,9 @@ export function TaskNodeDetailDrawer({
 
         {/* 认领任务指令与验收标准 */}
         {node.instruction && (
-          <section>
-            <div className="mb-1.5 text-[11.5px] font-medium text-fg-muted">认领任务说明</div>
-            <div className="rounded-xl border border-line bg-subtle/40 px-3 py-2.5 text-[12px] leading-[1.65] break-words whitespace-pre-wrap text-fg">
+          <section className="border-t border-line pt-4">
+            <div className="mb-1.5 text-[11.5px] font-medium text-fg-faint">认领任务说明</div>
+            <div className="text-[12.5px] leading-[1.65] break-words whitespace-pre-wrap text-fg">
               {node.instruction}
             </div>
           </section>
@@ -202,10 +202,10 @@ export function TaskNodeDetailDrawer({
 
         {/* 上下游依赖链 */}
         {(item.dependsOn.length > 0 || item.dependents.length > 0) && (
-          <section className="space-y-2">
+          <section className="space-y-3 border-t border-line pt-4">
             {item.dependsOn.length > 0 && (
               <div>
-                <div className="mb-1 flex items-center gap-1 text-[11.5px] font-medium text-fg-muted">
+                <div className="mb-1.5 flex items-center gap-1 text-[11.5px] font-medium text-fg-faint">
                   <ArrowLeft size={11} />
                   <span>前置依赖（{item.dependsOn.length}）</span>
                 </div>
@@ -216,7 +216,7 @@ export function TaskNodeDetailDrawer({
                       <button
                         key={depId}
                         type="button"
-                        className="inline-flex max-w-full items-center gap-1.5 rounded-lg border border-line bg-subtle px-2 py-1 text-[11.5px] text-fg hover:bg-hover"
+                        className="inline-flex max-w-full items-center gap-1.5 rounded-lg bg-subtle px-2.5 py-1 text-[11.5px] text-fg hover:bg-hover"
                         onClick={() => onSelectNode(depId)}
                       >
                         <span
@@ -240,7 +240,7 @@ export function TaskNodeDetailDrawer({
 
             {item.dependents.length > 0 && (
               <div>
-                <div className="mb-1 flex items-center gap-1 text-[11.5px] font-medium text-fg-muted">
+                <div className="mb-1.5 flex items-center gap-1 text-[11.5px] font-medium text-fg-faint">
                   <ArrowRight size={11} />
                   <span>下游触发（{item.dependents.length}）</span>
                 </div>
@@ -251,7 +251,7 @@ export function TaskNodeDetailDrawer({
                       <button
                         key={nextId}
                         type="button"
-                        className="inline-flex max-w-full items-center gap-1.5 rounded-lg border border-line bg-subtle px-2 py-1 text-[11.5px] text-fg hover:bg-hover"
+                        className="inline-flex max-w-full items-center gap-1.5 rounded-lg bg-subtle px-2.5 py-1 text-[11.5px] text-fg hover:bg-hover"
                         onClick={() => onSelectNode(nextId)}
                       >
                         <span
@@ -277,7 +277,7 @@ export function TaskNodeDetailDrawer({
 
         {/* 待审批提示（当节点处于等待审批且存在待处理审批项时展示） */}
         {item.status === "waiting_approval" && pendingApprovals.length > 0 && onResolve && (
-          <section className="rounded-xl border border-amber-border bg-amber-bg p-3">
+          <section className="rounded-xl bg-amber-bg p-3">
             <div className="mb-1.5 flex items-center gap-1.5 text-[12px] font-semibold text-amber">
               <ShieldAlert size={13} />
               <span>等待人工审批（{pendingApprovals.length}）</span>
@@ -286,7 +286,7 @@ export function TaskNodeDetailDrawer({
               {pendingApprovals.map((app) => {
                 const busy = approvalBusy?.[app.approvalId];
                 return (
-                  <div key={app.approvalId} className="rounded-lg border border-line bg-surface p-2.5">
+                  <div key={app.approvalId} className="rounded-lg bg-surface/80 p-2.5">
                     <div className="text-[12px] leading-[1.5] text-fg">{app.summary}</div>
                     {app.payload.command && (
                       <code className="mt-1 block rounded bg-subtle px-2 py-1 font-code text-[11px] text-fg-muted">
@@ -306,7 +306,7 @@ export function TaskNodeDetailDrawer({
                       <button
                         type="button"
                         disabled={Boolean(busy)}
-                        className="inline-flex items-center gap-1 rounded-full border border-line-strong bg-surface px-3 py-1 text-[11.5px] font-medium text-red hover:bg-red-bg disabled:opacity-50"
+                        className="inline-flex items-center gap-1 rounded-full bg-red-bg px-3 py-1 text-[11.5px] font-medium text-red hover:opacity-85 disabled:opacity-50"
                         onClick={() => onResolve(app.approvalId, false)}
                       >
                         {busy === "reject" ? <Loader2 size={11} className="animate-spin" /> : <X size={11} />}
@@ -321,9 +321,9 @@ export function TaskNodeDetailDrawer({
         )}
 
         {/* 实时执行进度轨迹 */}
-        <section>
-          <div className="mb-1.5 flex items-center justify-between">
-            <span className="flex items-center gap-1 text-[11.5px] font-medium text-fg-muted">
+        <section className="border-t border-line pt-4">
+          <div className="mb-2 flex items-center justify-between">
+            <span className="flex items-center gap-1 text-[11.5px] font-medium text-fg-faint">
               <Sparkles size={11} />
               <span>实时执行步骤</span>
             </span>
@@ -332,7 +332,7 @@ export function TaskNodeDetailDrawer({
             )}
           </div>
           {node.phases.length === 0 ? (
-            <div className="rounded-xl border border-dashed border-line px-3 py-2.5 text-[11.5px] text-fg-faint">
+            <div className="py-1 text-[11.5px] text-fg-faint">
               {item.status === "pending"
                 ? "等待前置依赖完成后开始执行"
                 : item.status === "running"
@@ -340,7 +340,7 @@ export function TaskNodeDetailDrawer({
                   : "暂无分步操作记录"}
             </div>
           ) : (
-            <div className="space-y-1.5 rounded-xl border border-line bg-subtle/40 p-2.5">
+            <div className="space-y-1.5">
               {node.phases.map((phase, idx) => {
                 const isLatestRunning = item.status === "running" && idx === node.phases.length - 1;
                 return (
@@ -364,26 +364,26 @@ export function TaskNodeDetailDrawer({
 
         {/* 思考过程 */}
         {node.thinking.trim() && (
-          <section>
-            <div className="mb-1.5 flex items-center gap-1 text-[11.5px] font-medium text-fg-muted">
+          <section className="border-t border-line pt-4">
+            <div className="mb-1.5 flex items-center gap-1 text-[11.5px] font-medium text-fg-faint">
               <Brain size={11} />
               <span>思考过程</span>
             </div>
-            <pre className="m-0 max-h-[160px] overflow-y-auto rounded-xl border border-line bg-subtle/50 p-3 font-sans text-[11.5px] leading-[1.6] break-words whitespace-pre-wrap text-fg-muted">
+            <pre className="m-0 max-h-[160px] overflow-y-auto rounded-lg bg-subtle/60 p-3 font-sans text-[11.5px] leading-[1.6] break-words whitespace-pre-wrap text-fg-muted">
               {node.thinking}
             </pre>
           </section>
         )}
 
         {/* 执行输出 */}
-        <section>
+        <section className="border-t border-line pt-4">
           <div className="mb-1.5 flex items-center gap-1.5">
-            <span className="flex items-center gap-1 text-[11.5px] font-medium text-fg-muted">
+            <span className="flex items-center gap-1 text-[11.5px] font-medium text-fg-faint">
               <Terminal size={11} />
               <span>执行输出</span>
             </span>
             {cleanResult && node.output && cleanResult !== node.output.trim() && (
-              <div className="ml-1 flex rounded-md border border-line bg-subtle p-0.5 text-[10.5px]">
+              <div className="ml-1 flex rounded-md bg-subtle p-0.5 text-[10.5px]">
                 <button
                   type="button"
                   className={`rounded px-1.5 py-0.5 ${outputTab === "raw" ? "bg-surface font-medium text-fg" : "text-fg-faint hover:text-fg"}`}
@@ -415,12 +415,12 @@ export function TaskNodeDetailDrawer({
           {displayOutput ? (
             <pre
               ref={outRef}
-              className="m-0 max-h-[300px] overflow-y-auto rounded-xl border border-line bg-subtle/70 p-3 font-code text-[11.5px] leading-[1.6] break-words whitespace-pre-wrap text-fg"
+              className="m-0 max-h-[300px] overflow-y-auto rounded-lg bg-subtle/70 p-3 font-code text-[11.5px] leading-[1.6] break-words whitespace-pre-wrap text-fg"
             >
               {displayOutput}
             </pre>
           ) : (
-            <div className="rounded-xl border border-dashed border-line px-3 py-4 text-center text-[11.5px] text-fg-faint">
+            <div className="py-3 text-[11.5px] text-fg-faint">
               暂无输出内容
             </div>
           )}
@@ -429,10 +429,10 @@ export function TaskNodeDetailDrawer({
 
       {/* 底部快捷动作 */}
       {onOpenChanges && (
-        <div className="flex items-center justify-end gap-2 border-t border-line px-3.5 py-2.5">
+        <div className="flex items-center justify-end gap-2 px-4 py-3">
           <button
             type="button"
-            className="inline-flex items-center gap-1.5 rounded-full border border-line bg-surface px-3 py-1 text-[12px] font-medium text-fg-muted hover:bg-hover hover:text-fg"
+            className="inline-flex items-center gap-1.5 rounded-full bg-subtle px-3.5 py-1.5 text-[12px] font-medium text-fg-muted hover:bg-hover hover:text-fg"
             onClick={onOpenChanges}
           >
             <GitBranch size={12} />

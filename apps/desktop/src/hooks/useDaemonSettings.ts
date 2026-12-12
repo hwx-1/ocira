@@ -6,6 +6,7 @@ import {
   type EngineSettingsOverrides
 } from "@myagent/protocol-sdk";
 import { daemonRpc } from "../lib/daemon-rpc";
+import { syncBrowserSettingsSnapshot } from "../lib/browser";
 
 export interface DaemonSettingsState {
   settings: EngineSettings;
@@ -49,8 +50,10 @@ export function useDaemonSettings(connected: boolean): DaemonSettingsState {
     setState((prev) => ({ ...prev, loading: true }));
     try {
       const res = await daemonRpc.request<SettingsGetResult>("settings.get", {});
+      const settings = resolveEngineSettings(res.settings);
+      syncBrowserSettingsSnapshot(settings.browser);
       setState({
-        settings: resolveEngineSettings(res.settings),
+        settings,
         overrides: res.overrides,
         defaults: resolveEngineSettings(res.defaults),
         path: res.path,
@@ -75,6 +78,7 @@ export function useDaemonSettings(connected: boolean): DaemonSettingsState {
           { patch }
         );
         const settings = resolveEngineSettings(res.settings);
+        syncBrowserSettingsSnapshot(settings.browser);
         setState((prev) => ({ ...prev, settings, overrides: res.overrides, error: null }));
         window.dispatchEvent(new CustomEvent("myagent:settings-changed", { detail: settings }));
       } catch (err) {
@@ -91,6 +95,7 @@ export function useDaemonSettings(connected: boolean): DaemonSettingsState {
       scope ? { scope } : {}
     );
     const settings = resolveEngineSettings(res.settings);
+    syncBrowserSettingsSnapshot(settings.browser);
     setState((prev) => ({ ...prev, settings, overrides: res.overrides, error: null }));
     window.dispatchEvent(new CustomEvent("myagent:settings-changed", { detail: settings }));
   }, []);

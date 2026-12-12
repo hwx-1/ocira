@@ -14,6 +14,8 @@ export const SpeedSchema = z.enum(["slow", "standard", "fast"]);
 export const OutputVerbositySchema = z.enum(["concise", "default", "detailed"]);
 export const PersonalityToneSchema = z.enum(["pragmatic", "friendly", "concise"]);
 export const BrowserSearchEngineSchema = z.enum(["bing", "google", "duckduckgo", "baidu"]);
+export const BrowserLinkTargetSchema = z.enum(["external", "in-app"]);
+export const BrowserAnnotationScreenshotSchema = z.enum(["always", "ask", "never"]);
 export const MergeStrategySchema = z.enum(["squash", "merge", "rebase"]);
 export const HookEventSchema = z.enum(["pre-task", "post-task", "pre-tool", "post-tool"]);
 
@@ -139,6 +141,14 @@ export const EngineSettingsSchema = z.object({
 
   browser: z.object({
     enabled: z.boolean().default(true),
+    /** 普通网页 URL 和链接默认打开位置：external = 系统默认浏览器，in-app = 应用内置浏览器 */
+    webLinkTarget: BrowserLinkTargetSchema.default("external"),
+    /** 本地开发 URL（localhost / 127.0.0.1 / *.local）默认打开位置 */
+    localLinkTarget: BrowserLinkTargetSchema.default("in-app"),
+    /** 地址栏是否始终显示完整 URL（路径、查询参数和片段） */
+    showFullUrl: z.boolean().default(false),
+    /** 浏览器批注发给 Agent 时是否附带截图 */
+    annotationScreenshot: BrowserAnnotationScreenshotSchema.default("always"),
     homepage: z.string().default("https://www.bing.com"),
     searchEngine: BrowserSearchEngineSchema.default("bing"),
     /** 下载目录（留空 = ~/Downloads/Ocira） */
@@ -182,6 +192,8 @@ export type ApprovalPolicy = z.infer<typeof ApprovalPolicySchema>;
 export type Speed = z.infer<typeof SpeedSchema>;
 export type PersonalityTone = z.infer<typeof PersonalityToneSchema>;
 export type BrowserSearchEngine = z.infer<typeof BrowserSearchEngineSchema>;
+export type BrowserLinkTarget = z.infer<typeof BrowserLinkTargetSchema>;
+export type BrowserAnnotationScreenshot = z.infer<typeof BrowserAnnotationScreenshotSchema>;
 export type MergeStrategy = z.infer<typeof MergeStrategySchema>;
 export type HookRule = z.infer<typeof HookRuleSchema>;
 export type HookEvent = z.infer<typeof HookEventSchema>;

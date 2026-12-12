@@ -1,9 +1,24 @@
-import React, { useEffect, useState } from "react";
-import { ExternalLink, FolderOpen, Globe, Trash2 } from "lucide-react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { ArrowUpRight, ExternalLink, FolderOpen, Globe, Search, Trash2, Upload, X } from "lucide-react";
 import { invoke, isTauri as detectTauri } from "@tauri-apps/api/core";
-import type { BrowserSearchEngine } from "@myagent/protocol-sdk";
+import type {
+  BrowserAnnotationScreenshot,
+  BrowserLinkTarget,
+  BrowserSearchEngine
+} from "@myagent/protocol-sdk";
+import {
+  clearBrowserDownloads,
+  clearBrowserHistory,
+  importBrowserBookmarks,
+  loadBrowserHistory,
+  parseBookmarksFile,
+  removeBrowserHistoryEntry,
+  subscribeBrowserHistory,
+  type BrowserHistoryEntry
+} from "../../../lib/browser";
 import { daemonRpc } from "../../../lib/daemon-rpc";
 import { t, useI18n } from "../../../lib/i18n";
+import { relativeTime } from "../../../lib/workspace-types";
 import { useSettings } from "../context";
 import { StringList } from "../StringList";
 import { Button, Card, Note, Row, SectionHeader, Select, Switch, TextInput } from "../primitives";
@@ -12,23 +27,53 @@ const isTauri =
   typeof window !== "undefined" &&
   (detectTauri() || "__TAURI_INTERNALS__" in window);
 
-/** 浏览器：内置浏览器总开关、导航/搜索、下载目录、浏览数据清理、安全策略与域名黑白名单 */
+/** Codex 风格内置浏览器标志（带指针的浏览器窗口） */
+function BrowserControlIcon() {
+  return (
+    <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" className="shrink-0 text-fg">
+      <path d="M12 19H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v4" />
+      <path d="M7 9h.01" />
+      <path d="M10 9h.01" />
+      <path d="m14.5 13.5 6 2.2-2.6 1.2-1.2 2.6-2.2-6Z" />
+    </svg>
+  );
+}
+
+/** 浏览器设置（对齐 Codex Browser Use 设置结构与极简平铺排版） */
 export function BrowserSection() {
   useI18n();
   const { daemon, connected } = useSettings();
   const browser = daemon.settings.browser;
   const [homepage, setHomepage] = useState(browser.homepage);
   const [downloadDir, setDownloadDir] = useState(browser.downloadDir);
-  const [busy, setBusy] = useState<"clear" | "downloads" | null>(null);
+  const [busy, setBusy] = useState<"clear" | "downloads" | "import" | null>(null);
   const [notice, setNotice] = useState<{ tone: "ok" | "err"; text: string } | null>(null);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [historyQuery, setHistoryQuery] = useState("");
+  const [historyItems, setHistoryItems] = useState<BrowserHistoryEntry[]>(() => loadBrowserHistory());
+  const importInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => setHomepage(browser.homepage), [browser.homepage]);
   useEffect(() => setDownloadDir(browser.downloadDir), [browser.downloadDir]);
 
-  const openBuiltInBrowser = () => {
+  useEffect(() => {
+    const sync = () => setHistoryItems(loadBrowserHistory());
+    sync();
+    return subscribeBrowserHistory(sync);
+  }, []);
+
+  const filteredHistory = useMemo(() => {
+    const kw = historyQuery.trim().toLowerCase();
+    if (!kw) return historyItems;
+    return historyItems.filter(
+      (item) => item.title.toLowerCase().includes(kw) || item.url.toLowerCase().includes(kw)
+    );
+  }, [historyItems, historyQuery]);
+
+  const openBuiltInBrowser = (targetUrl?: string) => {
     window.dispatchEvent(
       new CustomEvent("myagent:open-browser", {
-        detail: { url: browser.homepage || "https://www.bing.com" }
+        detail: { url: targetUrl || browser.homepage || "https://www.bing.com" }
       })
     );
   };
@@ -40,7 +85,31 @@ export function BrowserSection() {
       if (isTauri) {
         await invoke<number>("browser_clear_data");
       }
+      clearBrowserHistory();
+      clearBrowserDownloads();
       setNotice({ tone: "ok", text: t("browser.clearDataDone") });
+    } catch (err) {
+      setNotice({ tone: "err", text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleImportFile = async (file: File) => {
+    setBusy("import");
+    setNotice(null);
+    try {
+      const text = await file.text();
+      const parsed = parseBookmarksFile(text);
+      if (parsed.length === 0) {
+        setNotice({ tone: "err", text: t("browser.importEmpty") });
+        return;
+      }
+      const res = importBrowserBookmarks(parsed);
+      setNotice({
+        tone: "ok",
+        text: t("browser.importDone", { imported: res.imported, skipped: res.skipped })
+      });
     } catch (err) {
       setNotice({ tone: "err", text: err instanceof Error ? err.message : String(err) });
     } finally {
@@ -74,33 +143,195 @@ export function BrowserSection() {
     <div>
       <SectionHeader title={t("browser.title")} desc={t("browser.desc")} />
 
-      <Card title={t("browser.general")}>
-        <Row label={t("browser.enable")} desc={t("browser.enableDesc")}>
-          <Switch
-            checked={browser.enabled}
+      {/* 顶部总开关（对齐 Codex 样式：图标 + 名称说明 + 开关） */}
+      <div className="mb-8 flex items-center justify-between gap-4 py-2">
+        <div className="flex min-w-0 items-center gap-3.5">
+          <BrowserControlIcon />
+          <div className="min-w-0">
+            <div className="text-[13.5px] font-semibold text-fg">{t("browser.enable")}</div>
+            <div className="mt-0.5 text-[12px] text-fg-faint">{t("browser.enableDesc")}</div>
+          </div>
+        </div>
+        <Switch
+          label={t("browser.enable")}
+          checked={browser.enabled}
+          disabled={!connected}
+          onChange={(enabled) => void daemon.update({ browser: { enabled } })}
+        />
+      </div>
+
+      {/* 常规：完全对齐 Codex 浏览器设置行 */}
+      <Card
+        title={t("browser.general")}
+        right={
+          <>
+            <Button onClick={() => importInputRef.current?.click()} busy={busy === "import"}>
+              <Upload size={12} />
+              {t("browser.import")}
+            </Button>
+            <input
+              ref={importInputRef}
+              type="file"
+              accept=".html,.htm,.json,.txt"
+              hidden
+              onChange={(event) => {
+                const file = event.currentTarget.files?.[0];
+                if (file) void handleImportFile(file);
+                event.currentTarget.value = "";
+              }}
+            />
+          </>
+        }
+      >
+        <Row label={t("browser.webLinkTarget")} desc={t("browser.webLinkTargetDesc")}>
+          <Select
+            label={t("browser.webLinkTarget")}
+            value={browser.webLinkTarget}
             disabled={!connected}
-            onChange={(enabled) => void daemon.update({ browser: { enabled } })}
+            options={[
+              ["external", t("browser.target.external")],
+              ["in-app", t("browser.target.inApp")]
+            ]}
+            onChange={(webLinkTarget) =>
+              void daemon.update({ browser: { webLinkTarget: webLinkTarget as BrowserLinkTarget } })
+            }
           />
         </Row>
+
+        <Row label={t("browser.localLinkTarget")} desc={t("browser.localLinkTargetDesc")}>
+          <Select
+            label={t("browser.localLinkTarget")}
+            value={browser.localLinkTarget}
+            disabled={!connected}
+            options={[
+              ["in-app", t("browser.target.inApp")],
+              ["external", t("browser.target.external")]
+            ]}
+            onChange={(localLinkTarget) =>
+              void daemon.update({ browser: { localLinkTarget: localLinkTarget as BrowserLinkTarget } })
+            }
+          />
+        </Row>
+
+        <Row label={t("browser.showFullUrl")} desc={t("browser.showFullUrlDesc")}>
+          <Switch
+            label={t("browser.showFullUrl")}
+            checked={browser.showFullUrl}
+            disabled={!connected || !browser.enabled}
+            onChange={(showFullUrl) => void daemon.update({ browser: { showFullUrl } })}
+          />
+        </Row>
+
+        <Row label={t("browser.clearData")} desc={t("browser.clearDataDesc")}>
+          <Button onClick={() => void clearBrowsingData()} busy={busy === "clear"}>
+            {t("browser.clearDataAction")}
+          </Button>
+        </Row>
+
+        <Row label={t("browser.history")} desc={t("browser.historyDesc")}>
+          <Button onClick={() => setHistoryOpen((v) => !v)}>
+            {historyOpen ? t("browser.historyClose") : t("browser.historyManage")}
+            {historyItems.length > 0 && !historyOpen && (
+              <span className="text-[11px] text-fg-faint tabular-nums">({historyItems.length})</span>
+            )}
+          </Button>
+        </Row>
+
+        {historyOpen && (
+          <div className="border-b border-line py-3">
+            <div className="mb-2.5 flex items-center gap-2">
+              <div className="relative flex-1">
+                <Search size={12} className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-fg-faint" />
+                <TextInput
+                  className="pl-7"
+                  value={historyQuery}
+                  placeholder={t("browser.historySearch")}
+                  onChange={(e) => setHistoryQuery(e.target.value)}
+                />
+              </div>
+              {historyItems.length > 0 && (
+                <Button variant="danger" onClick={() => clearBrowserHistory()}>
+                  <Trash2 size={12} />
+                  {t("browser.historyClearAll")}
+                </Button>
+              )}
+            </div>
+            {filteredHistory.length === 0 ? (
+              <div className="py-4 text-center text-xs text-fg-faint">{t("browser.historyEmpty")}</div>
+            ) : (
+              <div className="max-h-[260px] overflow-y-auto">
+                {filteredHistory.map((item) => (
+                  <div
+                    key={item.id}
+                    className="group flex items-center gap-2 rounded-lg px-2 py-2 text-xs hover:bg-hover"
+                  >
+                    <button
+                      type="button"
+                      className="min-w-0 flex-1 text-left"
+                      onClick={() => openBuiltInBrowser(item.url)}
+                      title={item.url}
+                    >
+                      <div className="truncate font-medium text-fg">{item.title}</div>
+                      <div className="truncate text-[11px] text-fg-faint">{item.url}</div>
+                    </button>
+                    <span className="shrink-0 text-[11px] text-fg-faint tabular-nums">
+                      {relativeTime(item.visitedAt)}
+                    </span>
+                    <button
+                      type="button"
+                      className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-fg-faint opacity-0 hover:bg-active hover:text-fg group-hover:opacity-100"
+                      onClick={() => openBuiltInBrowser(item.url)}
+                      title={t("browser.launchAction")}
+                    >
+                      <ArrowUpRight size={12} />
+                    </button>
+                    <button
+                      type="button"
+                      className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-fg-faint opacity-0 hover:bg-red-bg hover:text-red group-hover:opacity-100"
+                      onClick={() => removeBrowserHistoryEntry(item.id)}
+                      title={t("common.delete")}
+                    >
+                      <X size={12} />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
+        <Row label={t("browser.annotationScreenshot")} desc={t("browser.annotationScreenshotDesc")}>
+          <Select
+            label={t("browser.annotationScreenshot")}
+            value={browser.annotationScreenshot}
+            disabled={!connected || !browser.enabled}
+            options={[
+              ["always", t("browser.annotation.always")],
+              ["ask", t("browser.annotation.ask")],
+              ["never", t("browser.annotation.never")]
+            ]}
+            onChange={(annotationScreenshot) =>
+              void daemon.update({
+                browser: { annotationScreenshot: annotationScreenshot as BrowserAnnotationScreenshot }
+              })
+            }
+          />
+        </Row>
+
+        {notice && <Note tone={notice.tone}>{notice.text}</Note>}
+      </Card>
+
+      {/* 导航与下载 */}
+      <Card title={t("browser.navigation")}>
         <Row label={t("browser.launch")} desc={t("browser.launchDesc")}>
-          <Button variant="primary" disabled={!browser.enabled} onClick={openBuiltInBrowser}>
+          <Button variant="primary" disabled={!browser.enabled} onClick={() => openBuiltInBrowser()}>
             <Globe size={13} />
             {t("browser.launchAction")}
           </Button>
         </Row>
-        <Row label={t("browser.clearData")} desc={t("browser.clearDataDesc")}>
-          <Button onClick={() => void clearBrowsingData()} busy={busy === "clear"}>
-            <Trash2 size={13} />
-            {t("browser.clearDataAction")}
-          </Button>
-        </Row>
-        {notice && <Note tone={notice.tone}>{notice.text}</Note>}
-      </Card>
-
-      <Card title={t("browser.navigation")}>
         <Row label={t("browser.homepage")} desc={t("browser.homepageDesc")}>
           <TextInput
-            className="w-[280px] max-w-full"
+            className="w-[260px] max-w-full"
             value={homepage}
             disabled={!connected || !browser.enabled}
             placeholder="https://www.bing.com"
@@ -117,7 +348,7 @@ export function BrowserSection() {
         </Row>
         <Row label={t("browser.searchEngine")} desc={t("browser.searchEngineDesc")}>
           <Select
-            className="w-[180px]"
+            className="w-[160px]"
             value={browser.searchEngine}
             disabled={!connected || !browser.enabled}
             options={[
@@ -134,7 +365,7 @@ export function BrowserSection() {
         <Row label={t("browser.downloadDir")} desc={t("browser.downloadDirDesc")}>
           <div className="flex flex-wrap items-center gap-2">
             <TextInput
-              className="w-[240px] max-w-full"
+              className="w-[220px] max-w-full"
               value={downloadDir}
               disabled={!connected || !browser.enabled}
               placeholder="~/Downloads/Ocira"
@@ -155,6 +386,7 @@ export function BrowserSection() {
         </Row>
       </Card>
 
+      {/* 安全 */}
       <Card title={t("browser.security")}>
         <Row label={t("browser.js")} desc={t("browser.jsDesc")}>
           <Switch
@@ -179,6 +411,7 @@ export function BrowserSection() {
         </Row>
       </Card>
 
+      {/* 域名访问控制 */}
       <Card title={t("browser.domains")}>
         <Row label={t("browser.blockedDomains")} desc={t("browser.blockedDomainsDesc")} stacked>
           <StringList

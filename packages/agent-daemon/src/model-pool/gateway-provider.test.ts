@@ -263,4 +263,72 @@ describe("模型池：第三方 Provider 路由", () => {
     });
     expect(result).toEqual({ object: { ok: true }, usedEndpoint: providerId });
   });
+
+  it("未配置 OLLAMA_BASE_URL 时默认 ep-local-ollama 不启用，避免触发幽灵 ECONNREFUSED", () => {
+    const prev = process.env.OLLAMA_BASE_URL;
+    delete process.env.OLLAMA_BASE_URL;
+    try {
+      const gateway = new ModelPoolGateway();
+      const ollamaEp = gateway.getSnapshot().endpoints.find((e) => e.endpointId === "ep-local-ollama");
+      expect(ollamaEp?.enabled).toBe(false);
+    } finally {
+      if (prev !== undefined) process.env.OLLAMA_BASE_URL = prev;
+    }
+  });
+
+  it("非锁定流式请求在候选 0 与候选 1 均产出 error part 时继续降级到候选 2", async () => {
+    state.generate.mockImplementation(async (_id, _params, onEvent) => {
+      onEvent?.({ type: "text-delta", text: "third-candidate-ok" });
+      return { providerId: "plugin-provider" };
+    });
+    const gateway = new ModelPoolGateway();
+    gateway.registerLogicalModel({
+      id: "primary-fail",
+      displayName: "Primary Fail",
+      capabilities: ["fast", "coding"],
+      contextWindow: 128_000,
+      fallbackIds: ["secondary-fail"]
+    });
+    gateway.registerLogicalModel({
+      id: "secondary-fail",
+      displayName: "Secondary Fail",
+      capabilities: ["fast", "coding"],
+      contextWindow: 128_000,
+      fallbackIds: []
+    });
+    gateway.registerEndpoint({
+      endpointId: "ep-primary-fail",
+      logicalModelId: "primary-fail",
+      providerType: "openai-compatible",
+      actualModelName: "m1",
+      apiKey: "k1",
+      weight: 10,
+      enabled: true,
+      circuitOpenUntil: 0,
+      consecutiveFailures: 0
+    });
+    gateway.registerEndpoint({
+      endpointId: "ep-secondary-fail",
+      logicalModelId: "secondary-fail",
+      providerType: "openai-compatible",
+      actualModelName: "m2",
+      apiKey: "k2",
+      weight: 10,
+      enabled: true,
+      circuitOpenUntil: 0,
+      consecutiveFailures: 0
+    });
+    const stream = gateway.streamWithFallback({
+      traceId: "trace-3hop",
+      expertId: "bot-chat",
+      tier: "fast",
+      preferredModelId: "primary-fail",
+      strict: false,
+      system: "system",
+      prompt: "hi"
+    });
+    const result = await collect(stream);
+    expect(result.error).toBeUndefined();
+    expect(result.text).toBe("third-candidate-ok");
+  });
 });

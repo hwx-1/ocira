@@ -167,18 +167,18 @@ export function TaskSummaryPane({
           <div className="mt-2">
             {nodes.length === 0 ? (
               <div className="flex flex-col items-center justify-center gap-2 py-12 text-center">
-                <div className="flex h-9 w-9 items-center justify-center rounded-xl border border-line bg-subtle text-fg-faint">
+                <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-subtle text-fg-faint">
                   <ListTodo size={16} />
                 </div>
                 <div className="text-[13px] font-medium text-fg">暂无待办</div>
                 <p className="text-[11px] text-fg-faint">复杂任务的进展会显示在这里</p>
               </div>
             ) : (
-              <div className="flex flex-col gap-1.5 pb-4">
+              <div className="flex flex-col gap-0.5 pb-4">
                 {nodes.map((node) => (
                   <div
                     key={node.id}
-                    className="flex items-start gap-2 rounded-lg border border-line bg-subtle/50 px-2.5 py-2"
+                    className="flex items-start gap-2 rounded-lg px-2 py-2 hover:bg-subtle/70"
                   >
                     <span className="mt-0.5 shrink-0">
                       {node.status === "completed" ? (
@@ -278,11 +278,11 @@ export function TaskSummaryPane({
                   ))}
                 </div>
               ) : (
-                <div className="flex flex-col items-start gap-2 rounded-lg border border-dashed border-line px-3 py-4 text-[11px] text-fg-faint">
+                <div className="flex flex-col items-start gap-2 px-1 py-3 text-[11px] text-fg-faint">
                   <span>当前任务暂无关联文件记录。</span>
                   <button
                     type="button"
-                    className="inline-flex items-center gap-1.5 rounded-md border border-line bg-surface px-2.5 py-1 text-fg hover:bg-hover"
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-subtle px-2.5 py-1 text-fg hover:bg-hover"
                     onClick={onOpenFilesTab}
                   >
                     <FolderOpen size={12} />
@@ -291,7 +291,7 @@ export function TaskSummaryPane({
                 </div>
               )
             ) : (
-              <div className="flex flex-col gap-2 rounded-lg border border-line bg-subtle/40 p-3 text-[11px]">
+              <div className="flex flex-col gap-2 px-1 py-1 text-[11px]">
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-fg-faint">工作目录</span>
                   <span className="truncate font-medium text-fg" title={task?.workspacePath || workspacePath}>

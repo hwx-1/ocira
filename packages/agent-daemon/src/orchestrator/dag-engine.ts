@@ -681,67 +681,33 @@ ${expertsCatalogText}
       });
 
       let fullOutput = "";
-      // fullStream 显式处理 error / reasoning / tool-call / text-delta：
-      // 避免长工具调用链路期间前端一片空白，并区分思考过程与最终文本产出。
-      for await (const part of stream.fullStream) {
-        if (part.type === "error") {
-          throw part.error instanceof Error ? part.error : new Error(String(part.error));
+      let pendingThinking = "";
+      let pendingText = "";
+      let flushTimer: NodeJS.Timeout | null = null;
+      const clearFlushTimer = () => {
+        if (flushTimer) {
+          clearTimeout(flushTimer);
+          flushTimer = null;
         }
-        if (part.type === "reasoning" && "textDelta" in part && typeof part.textDelta === "string" && part.textDelta) {
-          this.hooks.broadcast({
-            type: "dag.node_update",
-            taskId,
-            nodeId: node.id,
-            expertId: expert.id,
-            title: node.title,
-            status: "running",
-            thinkingChunk: part.textDelta
-          });
-          continue;
-        }
-        if (part.type === "tool-call" && "toolName" in part && typeof part.toolName === "string") {
-          const toolArgs = "args" in part ? part.args : undefined;
-          const toolCallId = "toolCallId" in part && typeof part.toolCallId === "string" ? part.toolCallId : undefined;
-          this.hooks.broadcast({
-            type: "dag.node_update",
-            taskId,
-            nodeId: node.id,
-            expertId: expert.id,
-            title: node.title,
-            status: "running",
-            phase: describeToolCall(part.toolName, toolArgs),
-            ...(toolCallId ? { toolCallId } : {}),
-            timestamp: Date.now()
-          });
-          continue;
-        }
-        // 工具返回：前端据此把对应步骤从「进行中」切到「完成 / 失败」，并计算单步耗时
-        if ((part as { type: string }).type === "tool-result") {
-          const resultPart = part as unknown as { toolCallId?: unknown; result?: unknown };
-          const toolCallId = typeof resultPart.toolCallId === "string" ? resultPart.toolCallId : "";
-          if (toolCallId) {
-            const result = resultPart.result;
-            const failed = Boolean(
-              result && typeof result === "object" &&
-              ((result as Record<string, unknown>).isError === true || typeof (result as Record<string, unknown>).error === "string")
-            );
-            this.hooks.broadcast({
-              type: "dag.node_update",
-              taskId,
-              nodeId: node.id,
-              expertId: expert.id,
-              title: node.title,
-              status: "running",
-              toolCallId,
-              toolStatus: failed ? "failed" : "completed",
-              timestamp: Date.now()
-            });
-          }
-          continue;
-        }
-        if (part.type !== "text-delta") continue;
-        const delta = part.textDelta;
-        fullOutput += delta;
+      };
+      const flushThinking = () => {
+        if (!pendingThinking) return;
+        const chunk = pendingThinking;
+        pendingThinking = "";
+        this.hooks.broadcast({
+          type: "dag.node_update",
+          taskId,
+          nodeId: node.id,
+          expertId: expert.id,
+          title: node.title,
+          status: "running",
+          thinkingChunk: chunk
+        });
+      };
+      const flushText = () => {
+        if (!pendingText) return;
+        const chunk = pendingText;
+        pendingText = "";
         this.hooks.broadcast({
           type: "dag.node_update",
           taskId,
@@ -750,8 +716,98 @@ ${expertsCatalogText}
           title: node.title,
           status: "running",
           chunkKind: "text",
-          outputChunk: delta
+          outputChunk: chunk
         });
+      };
+      const flushBuffers = () => {
+        clearFlushTimer();
+        flushThinking();
+        flushText();
+      };
+      const scheduleFlush = () => {
+        if (flushTimer) return;
+        flushTimer = setTimeout(() => {
+          flushTimer = null;
+          flushThinking();
+          flushText();
+        }, 50);
+      };
+
+      // fullStream 显式处理 error / reasoning / tool-call / text-delta：
+      // 50ms 微批合流避免每个 token 单独落库把 task_events 撑爆，同时保持流畅实时输出。
+      try {
+        for await (const part of stream.fullStream) {
+          if (part.type === "error") {
+            flushBuffers();
+            throw part.error instanceof Error ? part.error : new Error(String(part.error));
+          }
+          if (part.type === "reasoning" && "textDelta" in part && typeof part.textDelta === "string" && part.textDelta) {
+            flushText();
+            pendingThinking += part.textDelta;
+            if (pendingThinking.length >= 256) {
+              clearFlushTimer();
+              flushThinking();
+            } else {
+              scheduleFlush();
+            }
+            continue;
+          }
+          if (part.type === "tool-call" && "toolName" in part && typeof part.toolName === "string") {
+            flushBuffers();
+            const toolArgs = "args" in part ? part.args : undefined;
+            const toolCallId = "toolCallId" in part && typeof part.toolCallId === "string" ? part.toolCallId : undefined;
+            this.hooks.broadcast({
+              type: "dag.node_update",
+              taskId,
+              nodeId: node.id,
+              expertId: expert.id,
+              title: node.title,
+              status: "running",
+              phase: describeToolCall(part.toolName, toolArgs),
+              ...(toolCallId ? { toolCallId } : {}),
+              timestamp: Date.now()
+            });
+            continue;
+          }
+          // 工具返回：前端据此把对应步骤从「进行中」切到「完成 / 失败」，并计算单步耗时
+          if ((part as { type: string }).type === "tool-result") {
+            flushBuffers();
+            const resultPart = part as unknown as { toolCallId?: unknown; result?: unknown };
+            const toolCallId = typeof resultPart.toolCallId === "string" ? resultPart.toolCallId : "";
+            if (toolCallId) {
+              const result = resultPart.result;
+              const failed = Boolean(
+                result && typeof result === "object" &&
+                ((result as Record<string, unknown>).isError === true || typeof (result as Record<string, unknown>).error === "string")
+              );
+              this.hooks.broadcast({
+                type: "dag.node_update",
+                taskId,
+                nodeId: node.id,
+                expertId: expert.id,
+                title: node.title,
+                status: "running",
+                toolCallId,
+                toolStatus: failed ? "failed" : "completed",
+                timestamp: Date.now()
+              });
+            }
+            continue;
+          }
+          if (part.type !== "text-delta") continue;
+          const delta = part.textDelta;
+          fullOutput += delta;
+          flushThinking();
+          pendingText += delta;
+          if (pendingText.length >= 256) {
+            clearFlushTimer();
+            flushText();
+          } else {
+            scheduleFlush();
+          }
+        }
+      } finally {
+        flushBuffers();
       }
 
       const verifyFailed = node.isVerificationStep && fullOutput.includes("[VERIFY_FAILED]");

@@ -3,15 +3,15 @@
   --sidebar-base: #f9f9f9;
   --bg-sidebar: var(--sidebar-base);
   --bg-main: #ffffff;
-  --bg-hover: #ececec;
-  --bg-active: #e8e8e8;
+  --bg-hover: #efefef;
+  --bg-active: #eaeaea;
   --bg-bubble: #f4f4f4;
-  --bg-subtle: #f7f7f8;
+  --bg-subtle: #f6f6f7;
   --text-primary: #0d0d0d;
   --text-secondary: #5d5d5d;
   --text-tertiary: #8f8f8f;
-  --border: #e3e3e3;
-  --border-strong: #d9d9d9;
+  --border: rgba(0, 0, 0, 0.065);
+  --border-strong: rgba(0, 0, 0, 0.12);
   --accent: #0d0d0d;
   --accent-contrast: #ffffff;
   --green: #1a7f37;
@@ -131,7 +131,6 @@ button {
   width: 264px;
   min-width: 264px;
   background: var(--bg-sidebar);
-  border-right: 1px solid var(--border);
   display: flex;
   flex-direction: column;
   padding: 10px 10px 8px;
@@ -266,7 +265,6 @@ button {
 }
 
 .sidebar-footer {
-  border-top: 1px solid var(--border);
   margin-top: 6px;
   padding-top: 8px;
 }
@@ -351,7 +349,6 @@ button {
   align-items: center;
   gap: 8px;
   padding: 0 14px;
-  border-bottom: 1px solid var(--border);
   flex-shrink: 0;
 }
 .thread-header .header-title {
@@ -418,10 +415,9 @@ button {
   color: var(--text-tertiary);
 }
 
-/* 节点卡片 */
+/* 节点块（去卡片边框） */
 .node-card {
-  border: 1px solid var(--border);
-  border-radius: var(--radius-m);
+  border-radius: var(--radius-s);
   overflow: hidden;
   animation: fadeIn 0.2s ease;
 }
@@ -470,8 +466,8 @@ button {
 
 /* 终端块 */
 .terminal-block {
-  border: 1px solid var(--border);
-  border-radius: var(--radius-m);
+  border-radius: var(--radius-s);
+  background: var(--bg-subtle);
   overflow: hidden;
   animation: fadeIn 0.2s ease;
 }
@@ -482,8 +478,7 @@ button {
   padding: 7px 12px;
   font-size: 12px;
   color: var(--text-secondary);
-  border-bottom: 1px solid var(--border);
-  background: var(--bg-subtle);
+  background: transparent;
 }
 .terminal-output {
   margin: 0;
@@ -499,16 +494,14 @@ button {
   overflow-y: auto;
 }
 
-/* 审批卡片 */
+/* 审批块 */
 .approval-card {
-  border: 1px solid var(--amber-border);
   background: var(--amber-bg);
   border-radius: var(--radius-m);
   padding: 12px 14px;
   animation: fadeIn 0.2s ease;
 }
 .approval-card.resolved {
-  border-color: var(--border);
   background: var(--bg-subtle);
 }
 .approval-title {
@@ -539,8 +532,7 @@ button {
 .cmd-pre {
   margin: 0;
   padding: 8px 10px;
-  background: #f0f0f0;
-  border: 1px solid var(--border);
+  background: var(--bg-subtle);
   border-radius: var(--radius-s);
   font-family: var(--font-mono);
   font-size: 11.5px;
@@ -551,8 +543,8 @@ button {
 
 /* Diff */
 .diff-block {
-  border: 1px solid var(--border);
   border-radius: var(--radius-s);
+  background: var(--bg-subtle);
   overflow: hidden;
   font-family: var(--font-mono);
   font-size: 11.5px;
@@ -560,7 +552,7 @@ button {
 }
 .diff-file {
   padding: 6px 10px;
-  background: var(--bg-subtle);
+  background: transparent;
   border-bottom: 1px solid var(--border);
   font-weight: 600;
   color: var(--text-secondary);
@@ -677,9 +669,9 @@ button {
   align-items: center;
   gap: 8px;
   padding: 8px 12px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-m);
-  background: none;
+  border: none;
+  border-radius: var(--radius-s);
+  background: var(--bg-subtle);
   font-size: 12.5px;
   color: var(--text-primary);
   cursor: pointer;
@@ -687,7 +679,7 @@ button {
   animation: fadeIn 0.2s ease;
 }
 .worktree-changes-btn:hover {
-  background: var(--bg-subtle);
+  background: var(--bg-hover);
 }
 .worktree-changes-btn span {
   flex: 1;
@@ -699,8 +691,8 @@ button {
   gap: 8px;
   font-size: 12.5px;
   color: var(--text-secondary);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-m);
+  border-radius: var(--radius-s);
+  background: var(--bg-subtle);
   padding: 8px 12px;
 }
 .job-row .job-cmd {
@@ -720,15 +712,14 @@ button {
 .composer {
   max-width: 760px;
   margin: 0 auto;
-  border: 1px solid var(--border-strong);
+  border: 1px solid var(--border);
   border-radius: var(--radius-l);
-  background: #fff;
-  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.04);
+  background: var(--bg-subtle);
   padding: 10px 12px 8px;
 }
 .composer:focus-within {
-  border-color: #c2c2c2;
-  box-shadow: 0 2px 14px rgba(0, 0, 0, 0.07);
+  border-color: var(--border-strong);
+  background: var(--bg-main);
 }
 .composer textarea {
   width: 100%;
@@ -1011,10 +1002,11 @@ button {
   padding: 12px 18px 18px;
 }
 .list-card {
-  border: 1px solid var(--border);
-  border-radius: var(--radius-m);
-  padding: 10px 14px;
-  margin-bottom: 8px;
+  border-bottom: 1px solid var(--border);
+  padding: 11px 2px;
+}
+.list-card:last-child {
+  border-bottom: none;
 }
 .list-card .lc-title {
   font-size: 13px;
@@ -1068,11 +1060,8 @@ button {
 .auth-card {
   width: 348px;
   max-width: 100%;
-  background: #fff;
-  border: 1px solid var(--border);
-  border-radius: 16px;
-  padding: 22px;
-  box-shadow: 0 4px 24px rgba(0, 0, 0, 0.05);
+  background: transparent;
+  padding: 8px 0;
   text-align: left;
 }
 .auth-input {
@@ -1211,7 +1200,6 @@ button {
 .chat-sessions {
   width: 230px;
   flex-shrink: 0;
-  border-right: 1px solid var(--border);
   display: flex;
   flex-direction: column;
   background: var(--bg-sidebar);
@@ -1311,12 +1299,11 @@ button {
   word-break: break-word;
 }
 .chat-msg.user .chat-bubble {
-  background: var(--bg-hover);
-  border: 1px solid var(--border);
+  background: var(--bg-bubble);
 }
 .chat-msg.assistant .chat-bubble {
-  background: #fff;
-  border: 1px solid var(--border);
+  background: transparent;
+  padding: 4px 0;
 }
 .chat-msg-images {
   display: flex;
@@ -1377,7 +1364,6 @@ button {
   align-items: center;
   gap: 8px;
   padding: 10px 16px;
-  border-bottom: 1px solid var(--border);
 }
 .group-title {
   font-size: 13.5px;
@@ -1387,18 +1373,16 @@ button {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
-  padding: 8px 16px;
-  border-bottom: 1px solid var(--border);
-  background: #fafafa;
+  padding: 6px 16px 10px;
+  background: transparent;
 }
 .group-member-pill {
   display: inline-flex;
   align-items: center;
   gap: 5px;
   padding: 3px 8px;
-  border: 1px solid var(--border);
   border-radius: 999px;
-  background: #fff;
+  background: var(--bg-subtle);
   font-size: 12px;
   color: #3d3d3d;
 }
@@ -1444,17 +1428,15 @@ button {
   gap: 7px;
   margin: 6px 0;
   padding: 8px 10px;
-  border: 1px solid var(--border);
   border-radius: 10px;
-  background: #fff;
+  background: var(--bg-subtle);
   font-size: 12.5px;
 }
 .group-approval {
   margin: 6px 0;
   padding: 10px 12px;
-  border: 1px solid #f0d9a8;
   border-radius: 10px;
-  background: #fdf6e3;
+  background: var(--amber-bg);
 }
 .group-approval-head {
   display: flex;
@@ -1667,8 +1649,8 @@ button {
   --text-primary: #ececec;
   --text-secondary: #b4b4b4;
   --text-tertiary: #8f8f8f;
-  --border: #3a3a3a;
-  --border-strong: #4a4a4a;
+  --border: rgba(255, 255, 255, 0.08);
+  --border-strong: rgba(255, 255, 255, 0.14);
   --accent: #ececec;
   --accent-contrast: #0d0d0d;
   --green: #3fb950;
@@ -1759,11 +1741,8 @@ button {
 .settings-head h2 { margin: 0 0 6px; font-size: 21px; }
 .settings-head p { margin: 0 0 22px; color: var(--text-secondary); font-size: 12.5px; }
 .settings-card {
-  border: 1px solid var(--border);
-  border-radius: var(--radius-m);
-  background: var(--bg-subtle);
-  padding: 18px 20px;
-  margin-bottom: 16px;
+  padding: 0;
+  margin-bottom: 28px;
 }
 .settings-card h3 { margin: 0 0 14px; font-size: 14px; }
 .settings-card-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 14px; }
@@ -1792,10 +1771,7 @@ button {
 .quota-bar span { display: block; height: 100%; background: var(--accent); border-radius: 999px; }
 .quota-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; }
 .quota-stat {
-  border: 1px solid var(--border);
-  border-radius: var(--radius-s);
-  background: var(--bg-main);
-  padding: 10px 12px;
+  padding: 8px 0;
   display: flex;
   flex-direction: column;
   gap: 3px;
@@ -1804,7 +1780,7 @@ button {
 .quota-stat span { font-size: 11px; color: var(--text-tertiary); }
 .quota-redeem, .quota-login { display: flex; gap: 8px; align-items: center; }
 .quota-redeem .dropdown-input, .quota-login .dropdown-input { flex: 1; }
-.quota-models { border: 1px solid var(--border); border-radius: var(--radius-s); overflow: hidden; }
+.quota-models { overflow: hidden; }
 .quota-model-row {
   display: flex;
   gap: 12px;
@@ -1871,11 +1847,8 @@ button {
   flex-direction: column;
   align-items: center;
   gap: 8px;
-  background: var(--bg-main);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-l);
-  padding: 36px 32px 26px;
-  box-shadow: 0 12px 40px rgb(0 0 0 / 0.08);
+  background: transparent;
+  padding: 20px 12px;
 }
 .login-title { margin: 10px 0 0; font-size: 20px; font-weight: 650; }
 .login-sub { margin: 0 0 14px; font-size: 12px; color: var(--text-tertiary); text-align: center; }
@@ -1948,7 +1921,7 @@ button {
 .model-settings-row { border-top: 1px solid var(--border); padding: 9px 0; }
 .model-settings-row > div { min-width: 0; overflow-wrap: anywhere; }
 .model-settings-row button { flex-shrink: 0; }
-.personal-model-form { margin: 6px 0 12px; padding: 12px; border: 1px solid var(--border); border-radius: var(--radius-s); }
+.personal-model-form { margin: 8px 0 14px; padding: 12px 0; border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); }
 .personal-model-form fieldset {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));

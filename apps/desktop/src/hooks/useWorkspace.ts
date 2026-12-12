@@ -164,19 +164,29 @@ export function useWorkspace(enabled: boolean) {
     setLoading(false);
   }, [refreshTasks, refreshExperts, refreshModels, refreshApprovals, refreshProjects, refreshPlugins, refreshMemories]);
 
-  /** 拉取任务历史事件并重建时间线（force=true 时强制重建，供重连 / 手动刷新） */
+  /** 拉取任务全部历史事件并重建时间线（按 seq 分页拉满，避免超过单页 2000 条被截断；force=true 时强制重建） */
   const ensureDetail = useCallback(async (taskId: string, force = false) => {
     const existing = detailsRef.current[taskId];
     if ((!force && existing?.loaded) || loadingTasksRef.current.has(taskId)) return;
     loadingTasksRef.current.add(taskId);
     try {
-      const res = await daemonRpc.request<TaskEventsResult>("task.events", { taskId, sinceSeq: 0, limit: 2000 });
+      const PAGE_LIMIT = 2000;
+      const MAX_PAGES = 50;
+      let sinceSeq = 0;
       let detail = emptyDetail(true);
-      for (const row of res.events) {
-        // 回放时用落库时间补齐事件时间戳，保证步骤耗时（「已处理 2m 13s」）可还原
-        const evTs = (row.event as Record<string, unknown>).timestamp;
-        const timestamp = typeof evTs === "number" ? evTs : row.createdAt;
-        detail = applyTaskEvent(detail, { ...row.event, seq: row.seq, timestamp });
+      for (let page = 0; page < MAX_PAGES; page++) {
+        const res = await daemonRpc.request<TaskEventsResult>("task.events", { taskId, sinceSeq, limit: PAGE_LIMIT });
+        const rows = res.events ?? [];
+        for (const row of rows) {
+          // 回放时用落库时间补齐事件时间戳，保证步骤耗时（「已处理 2m 13s」）可还原
+          const evTs = (row.event as Record<string, unknown>).timestamp;
+          const timestamp = typeof evTs === "number" ? evTs : row.createdAt;
+          detail = applyTaskEvent(detail, { ...row.event, seq: row.seq, timestamp });
+        }
+        if (rows.length < PAGE_LIMIT) break;
+        const nextSeq = rows[rows.length - 1]?.seq ?? sinceSeq;
+        if (nextSeq <= sinceSeq) break;
+        sinceSeq = nextSeq;
       }
       for (const ev of liveBufferRef.current[taskId] ?? []) {
         detail = applyTaskEvent(detail, ev);

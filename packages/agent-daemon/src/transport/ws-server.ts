@@ -1208,7 +1208,7 @@ export class DaemonControlHub {
       expertId: selectedExpert?.id,
       temperature: selectedExpert?.modelPreference.temperature,
       requestId: input.requestId,
-      preferredModelId: bot?.preferred_model_id ?? input.preferredModelId ?? selectedExpert?.modelPreference.preferredModelId,
+      preferredModelId: input.preferredModelId ?? bot?.preferred_model_id ?? selectedExpert?.modelPreference.preferredModelId,
       strict: input.strict,
       system: instructions
     });
@@ -1261,7 +1261,7 @@ export class DaemonControlHub {
       const result = modelPool.streamWithFallback({
         traceId: chatId,
         expertId: options.bot?.expert_id ?? options.expertId ?? "user-chat",
-        tier: options.preferredModelId ? undefined : hasImages ? "vision" : "fast",
+        tier: options.strict && options.preferredModelId ? undefined : hasImages ? "vision" : "fast",
         preferredModelId: options.preferredModelId,
         strict: options.strict,
         temperature: options.temperature,
@@ -1368,7 +1368,7 @@ export class DaemonControlHub {
           const result = modelPool.streamWithFallback({
             traceId: `grpchat_${randomUUID().slice(0, 8)}`,
             expertId: freshBot.expert_id,
-            tier: freshBot.preferred_model_id ? undefined : "fast",
+            tier: "fast",
             preferredModelId: freshBot.preferred_model_id ?? undefined,
             system,
             messages: [{ role: "user", content: userPrompt }],

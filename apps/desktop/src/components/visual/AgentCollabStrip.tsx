@@ -45,9 +45,9 @@ export function AgentCollabStrip({ workNodes, experts, onOpenVisual }: AgentColl
   if (workNodes.length === 0) return null;
 
   return (
-    <div className="overflow-hidden rounded-xl border border-line bg-surface">
+    <div className="overflow-hidden rounded-xl bg-subtle/55">
       {/* 顶栏 */}
-      <div className="flex items-center gap-2 border-b border-line/80 bg-subtle/50 px-3 py-2">
+      <div className="flex items-center gap-2 px-3 pt-2.5 pb-1.5">
         <Network size={13} className="shrink-0 text-fg-muted" />
         <span className="text-[12px] font-semibold text-fg">
           Agent 协作分工
@@ -70,7 +70,7 @@ export function AgentCollabStrip({ workNodes, experts, onOpenVisual }: AgentColl
         <div className="flex-1" />
         <button
           type="button"
-          className="inline-flex items-center gap-1 rounded-full border border-line bg-surface px-2.5 py-0.5 text-[11px] font-medium text-fg hover:bg-hover"
+          className="inline-flex items-center gap-1 rounded-full bg-surface px-2.5 py-0.5 text-[11px] font-medium text-fg hover:bg-hover"
           onClick={() => onOpenVisual()}
         >
           <span>编程视图</span>
@@ -93,7 +93,7 @@ export function AgentCollabStrip({ workNodes, experts, onOpenVisual }: AgentColl
               key={node.nodeId}
               type="button"
               onClick={() => onOpenVisual(node.nodeId)}
-              className="group flex flex-col gap-1.5 rounded-lg border border-line bg-subtle/40 px-2.5 py-2 text-left transition-colors hover:border-line-strong hover:bg-hover/60"
+              className="group flex flex-col gap-1.5 rounded-lg bg-surface/80 px-2.5 py-2 text-left transition-colors hover:bg-hover/70"
             >
               <div className="flex items-center gap-1.5">
                 <span className={`inline-flex max-w-[65%] items-center gap-1 truncate rounded-full px-1.5 py-0.5 text-[10px] font-medium ${accent.badgeClass}`}>

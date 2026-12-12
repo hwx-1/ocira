@@ -127,7 +127,7 @@ function SingleBotActionCard({ botId, proposal }: { botId: string; proposal: Bot
   };
 
   return (
-    <div className="overflow-hidden rounded-xl border border-line bg-surface shadow-2xs">
+    <div className="overflow-hidden rounded-xl bg-subtle/70">
       <div className="flex items-center gap-2.5 px-3 py-2.5">
         <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-subtle">
           {meta.icon}
@@ -162,12 +162,12 @@ function SingleBotActionCard({ botId, proposal }: { botId: string; proposal: Bot
         </button>
       </div>
       {expanded && meta.preview && (
-        <pre className="max-h-48 overflow-auto border-t border-line bg-subtle/50 px-3 py-2 font-code text-[11px] leading-relaxed whitespace-pre-wrap text-fg-muted">
+        <pre className="max-h-48 overflow-auto px-3 pt-1 pb-2.5 font-code text-[11px] leading-relaxed whitespace-pre-wrap text-fg-muted">
           {meta.preview}
         </pre>
       )}
       {error && (
-        <div className="border-t border-red/20 bg-red-bg px-3 py-1.5 text-[11px] text-red">
+        <div className="bg-red-bg px-3 py-1.5 text-[11px] text-red">
           {error}
         </div>
       )}

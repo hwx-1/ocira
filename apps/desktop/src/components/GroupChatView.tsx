@@ -313,7 +313,7 @@ export function GroupChatView({ collab, projects, approvals, approvalBusy, onRes
             >
               <Reply size={12} />
             </button>
-            <div className="rounded-[14px] border border-line bg-hover px-3.5 py-2.5 text-[13.5px] leading-[1.7] break-words whitespace-pre-wrap">
+            <div className="rounded-[18px] bg-bubble px-4 py-2.5 text-[13.5px] leading-[1.7] break-words whitespace-pre-wrap">
               {renderMentionText(m.content)}
             </div>
           </div>
@@ -362,7 +362,7 @@ export function GroupChatView({ collab, projects, approvals, approvalBusy, onRes
                 )}
               </div>
             </div>
-            <div className="rounded-[14px] border border-line bg-surface px-3.5 py-2.5 text-[13.5px] leading-[1.7] break-words whitespace-pre-wrap text-fg">
+            <div className="text-[13.5px] leading-[1.7] break-words whitespace-pre-wrap text-fg">
               {renderMentionText(m.content)}
             </div>
           </div>
@@ -393,7 +393,7 @@ export function GroupChatView({ collab, projects, approvals, approvalBusy, onRes
       const status = (m.meta?.status as GroupMemberState) ?? "completed";
       const result = typeof m.meta?.result === "string" ? m.meta.result : undefined;
       return (
-        <div className="group mx-auto my-1.5 w-full max-w-[780px] rounded-xl border border-line bg-surface px-3 py-2.5 text-[12.5px]" key={m.id}>
+        <div className="group mx-auto my-1.5 w-full max-w-[780px] rounded-xl bg-subtle/70 px-3.5 py-2.5 text-[12.5px]" key={m.id}>
           <div className="flex items-center gap-1.5">
             <BotAvatar avatar={bot?.avatar} size="sm" title={bot?.name} />
             <span className="flex-none font-semibold text-fg">{bot?.name ?? "机器人"}</span>
@@ -402,7 +402,7 @@ export function GroupChatView({ collab, projects, approvals, approvalBusy, onRes
             <div className="ml-auto flex items-center gap-1.5">
               <button
                 type="button"
-                className="inline-flex items-center gap-0.5 rounded-full border border-line px-2 py-0.5 text-[11px] text-fg-muted opacity-0 transition-opacity group-hover:opacity-100 hover:bg-hover"
+                className="inline-flex items-center gap-0.5 rounded-full bg-surface px-2 py-0.5 text-[11px] text-fg-muted opacity-0 transition-opacity group-hover:opacity-100 hover:bg-hover"
                 onClick={() =>
                   setReplyTo({
                     id: m.id,
@@ -416,7 +416,7 @@ export function GroupChatView({ collab, projects, approvals, approvalBusy, onRes
               {m.taskId && (
                 <button
                   type="button"
-                  className="flex shrink-0 items-center gap-1 rounded-full border border-line px-2.5 py-0.5 text-xs text-fg-muted hover:bg-hover"
+                  className="flex shrink-0 items-center gap-1 rounded-full bg-surface px-2.5 py-0.5 text-xs text-fg-muted hover:bg-hover"
                   onClick={() => onOpenTask(m.taskId!)}
                 >
                   查看任务
@@ -429,12 +429,12 @@ export function GroupChatView({ collab, projects, approvals, approvalBusy, onRes
       );
     }
 
-    // approval 卡片
+    // approval 块
     const approvalId = String(m.meta?.approvalId ?? "");
     const pending = pendingApprovalIds.has(approvalId);
     const busy = approvalBusy[approvalId];
     return (
-      <div className="mx-auto my-1.5 w-full max-w-[780px] rounded-xl border border-amber-border bg-amber-bg p-3" key={m.id}>
+      <div className="mx-auto my-1.5 w-full max-w-[780px] rounded-xl bg-amber-bg p-3.5" key={m.id}>
         <div className="mb-1.5 flex items-center gap-1.5">
           <BotAvatar avatar={bot?.avatar} size="sm" />
           <span className="flex-none font-semibold text-fg">{bot?.name ?? "机器人"}</span>
@@ -443,7 +443,7 @@ export function GroupChatView({ collab, projects, approvals, approvalBusy, onRes
           <span className="shrink-0 text-[11px] text-fg-faint">{relativeTime(m.createdAt)}</span>
         </div>
         <div className="text-xs leading-[1.6] whitespace-pre-wrap text-fg-muted">{m.content}</div>
-        {m.meta?.command && <code className="mt-1.5 block rounded-md border border-line bg-surface px-2 py-1 font-code text-[11.5px] text-fg-muted">$ {m.meta.command}</code>}
+        {m.meta?.command && <code className="mt-1.5 block rounded-md bg-surface/80 px-2 py-1 font-code text-[11.5px] text-fg-muted">$ {m.meta.command}</code>}
         {pending ? (
           <div className="mt-2 flex gap-1.5">
             <button type="button" className={PRIMARY_BTN} disabled={Boolean(busy)} onClick={() => onResolve(approvalId, true)}>
@@ -576,18 +576,18 @@ export function GroupChatView({ collab, projects, approvals, approvalBusy, onRes
                 <div className="flex-1" />
                 <button
                   type="button"
-                  className="inline-flex h-7 items-center gap-1 rounded-lg border border-line px-2 text-[11px] text-fg-muted hover:bg-hover hover:text-fg"
+                  className="inline-flex h-7 items-center gap-1 rounded-lg bg-subtle px-2 text-[11px] text-fg-muted hover:bg-hover hover:text-fg"
                   title={showProgress ? "隐藏任务中间进度条" : "显示任务中间进度条"}
                   onClick={() => setShowProgress((v) => !v)}
                 >
                   {showProgress ? <Eye size={12} /> : <EyeOff size={12} />}
                   <span className="hidden md:inline">{showProgress ? "进度" : "已隐藏进度"}</span>
                 </button>
-                <div className="inline-flex shrink-0 items-center rounded-lg border border-line bg-subtle p-0.5 text-[11.5px]">
+                <div className="inline-flex shrink-0 items-center gap-0.5 rounded-lg bg-subtle p-0.5 text-[11.5px]">
                   <button
                     type="button"
                     className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 transition-colors ${
-                      groupView === "messages" ? "bg-surface font-medium text-fg shadow-xs" : "text-fg-muted hover:text-fg"
+                      groupView === "messages" ? "bg-surface font-medium text-fg" : "text-fg-muted hover:text-fg"
                     }`}
                     onClick={() => setGroupView("messages")}
                   >
@@ -597,7 +597,7 @@ export function GroupChatView({ collab, projects, approvals, approvalBusy, onRes
                   <button
                     type="button"
                     className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 transition-colors ${
-                      groupView === "visual" ? "bg-surface font-medium text-fg shadow-xs" : "text-fg-muted hover:text-fg"
+                      groupView === "visual" ? "bg-surface font-medium text-fg" : "text-fg-muted hover:text-fg"
                     }`}
                     onClick={() => setGroupView("visual")}
                   >
@@ -607,7 +607,7 @@ export function GroupChatView({ collab, projects, approvals, approvalBusy, onRes
                 </div>
                 <button
                   type="button"
-                  className="inline-flex h-7 items-center gap-1 rounded-full border border-line px-2.5 text-[11.5px] font-medium text-fg-muted hover:bg-hover hover:text-fg"
+                  className="inline-flex h-7 items-center gap-1 rounded-full bg-subtle px-2.5 text-[11.5px] font-medium text-fg-muted hover:bg-hover hover:text-fg"
                   onClick={() => setMembersOpen(true)}
                 >
                   <UserPlus size={12} />
@@ -628,7 +628,7 @@ export function GroupChatView({ collab, projects, approvals, approvalBusy, onRes
               </div>
 
               {/* 成员实时状态栏（点击可快速 @TA） */}
-              <div className="flex flex-wrap items-center gap-1.5 border-b border-line bg-subtle/50 px-4 py-1.5">
+              <div className="flex flex-wrap items-center gap-1.5 px-4 py-1.5">
                 {active.memberIds.length === 0 && (
                   <button
                     type="button"
@@ -644,7 +644,7 @@ export function GroupChatView({ collab, projects, approvals, approvalBusy, onRes
                   const state = st?.status ?? "idle";
                   return (
                     <span
-                      className="inline-flex items-center gap-1.5 rounded-full border border-line bg-surface px-2 py-0.5 text-xs text-fg-muted"
+                      className="inline-flex items-center gap-1.5 rounded-full bg-subtle px-2.5 py-0.5 text-xs text-fg-muted"
                       key={id}
                       title={bot?.persona || bot?.name}
                     >
@@ -778,7 +778,7 @@ export function GroupChatView({ collab, projects, approvals, approvalBusy, onRes
                   </div>
                 )}
 
-                <div className="rounded-[20px] border border-line-strong bg-surface px-3 pt-2.5 pb-2 shadow-[0_2px_10px_rgba(0,0,0,0.04)] focus-within:border-fg-faint">
+                <div className="rounded-[20px] border border-line bg-subtle/75 px-3 pt-2.5 pb-2 transition-colors focus-within:border-line-strong focus-within:bg-surface">
                   {replyTo && (
                     <div className="mb-2 flex items-center gap-2 rounded-lg border-l-2 border-accent bg-subtle/70 px-2.5 py-1.5 text-[11.5px] text-fg-muted">
                       <Reply size={12} className="shrink-0 text-accent" />
@@ -839,7 +839,7 @@ export function GroupChatView({ collab, projects, approvals, approvalBusy, onRes
 
                   <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
                     {/* 双模式切换胶囊 */}
-                    <div className="inline-flex items-center rounded-full border border-line bg-subtle p-0.5 text-[11px]">
+                    <div className="inline-flex items-center rounded-full bg-hover/70 p-0.5 text-[11px]">
                       <button
                         type="button"
                         className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 font-medium transition-colors ${

@@ -232,17 +232,17 @@ export function WorkerDrawer({ collab, workerId, onClose, onOpenTask }: WorkerDr
               )}
             </div>
             {source === "screen" ? (
-              <div className="mb-3 rounded-[10px] border border-line bg-surface p-2">
+              <div className="mb-4 rounded-lg bg-subtle/70 p-2.5">
                 {screenError && <div className="mb-1 text-[11px] text-red">{screenError}</div>}
                 <pre className="max-h-[260px] overflow-auto font-code text-[11.5px] leading-[1.5] whitespace-pre-wrap text-fg-muted">
                   {screen || "（屏幕为空）"}
                 </pre>
               </div>
             ) : (
-              <div className="mb-3 flex flex-col gap-1 rounded-[10px] border border-line bg-surface p-2">
+              <div className="mb-4 flex flex-col gap-1 py-1">
                 {transcript.length === 0 && <div className="py-2 text-center text-xs text-fg-faint">暂无转录</div>}
                 {transcript.map((item) => (
-                  <div key={item.cursor} className="border-b border-line/60 pb-1 last:border-b-0 last:pb-0">
+                  <div key={item.cursor} className="border-b border-line/60 py-1.5 last:border-b-0">
                     <div className="flex items-center gap-1 text-[10.5px] text-fg-faint">
                       <span>#{item.cursor}</span>
                       <span>{item.type}</span>
@@ -255,10 +255,10 @@ export function WorkerDrawer({ collab, workerId, onClose, onOpenTask }: WorkerDr
             )}
 
             <div className="mb-1.5 text-[11.5px] font-semibold text-fg-muted">指令队列（可覆盖）</div>
-            <div className="mb-3 flex flex-col gap-1">
+            <div className="mb-4 flex flex-col">
               {detail.instructions.length === 0 && <div className="py-1 text-xs text-fg-faint">暂无指令</div>}
               {detail.instructions.map((ins) => (
-                <div key={ins.id} className="rounded-[10px] border border-line bg-surface px-2 py-1.5">
+                <div key={ins.id} className="border-b border-line py-2 last:border-b-0">
                   <div className="flex items-center gap-1.5 text-[11px] text-fg-faint">
                     <span>#{ins.id}</span>
                     <span className={CHIP + " bg-active"}>{INSTRUCTION_LABEL[ins.state]}</span>
@@ -276,7 +276,7 @@ export function WorkerDrawer({ collab, workerId, onClose, onOpenTask }: WorkerDr
                 {busy === "diff" ? <Loader2 size={11} className="animate-spin" /> : <RefreshCw size={11} />} 查看
               </button>
             </div>
-            <div className="mb-3 rounded-[10px] border border-line bg-surface p-2">
+            <div className="mb-4 rounded-lg bg-subtle/60 p-2.5">
               {!diff && <div className="py-1 text-xs text-fg-faint">点「查看」读取工作树 diff</div>}
               {diff && (
                 <>
@@ -292,10 +292,10 @@ export function WorkerDrawer({ collab, workerId, onClose, onOpenTask }: WorkerDr
             </div>
 
             <div className="mb-1.5 text-[11.5px] font-semibold text-fg-muted">邮箱（worker → 协调者）</div>
-            <div className="mb-3 flex flex-col gap-1.5">
+            <div className="mb-4 flex flex-col">
               {detail.mailbox.length === 0 && <div className="py-1 text-xs text-fg-faint">暂无消息</div>}
               {detail.mailbox.map((m) => (
-                <div key={m.id} className="rounded-[10px] border border-line bg-surface px-2 py-1.5">
+                <div key={m.id} className="border-b border-line py-2 last:border-b-0">
                   <div className="flex items-center gap-1.5 text-[11px] text-fg-faint">
                     <span>#{m.id}</span>
                     <span className={CHIP + " bg-active"}>{m.type}</span>
@@ -332,10 +332,10 @@ export function WorkerDrawer({ collab, workerId, onClose, onOpenTask }: WorkerDr
             </div>
 
             <div className="mb-1.5 text-[11.5px] font-semibold text-fg-muted">审计（覆盖 / 生命周期留痕）</div>
-            <div className="flex flex-col gap-1">
+            <div className="flex flex-col">
               {detail.audit.length === 0 && <div className="py-1 text-xs text-fg-faint">暂无审计</div>}
               {detail.audit.map((a) => (
-                <div key={a.id} className="rounded-[10px] border border-line bg-surface px-2 py-1.5 text-[11.5px] text-fg-muted">
+                <div key={a.id} className="border-b border-line py-2 text-[11.5px] text-fg-muted last:border-b-0">
                   <div className="flex items-center gap-1.5 text-[11px] text-fg-faint">
                     <span>{a.action}</span>
                     <span>{a.actor}</span>
@@ -353,7 +353,7 @@ export function WorkerDrawer({ collab, workerId, onClose, onOpenTask }: WorkerDr
 
       <div className="border-t border-line px-3 py-2.5">
         {released && (
-          <div className="mb-1.5 rounded-lg border border-line bg-subtle px-2 py-1.5 text-[11px] leading-[1.6] text-fg-faint">
+          <div className="mb-1.5 rounded-lg bg-subtle px-2.5 py-1.5 text-[11px] leading-[1.6] text-fg-faint">
             worker 已释放（队列清空后默认自动释放）。如需继续追加指令，请在群里重新派发，或在释放前先开启 keepOpen。
           </div>
         )}

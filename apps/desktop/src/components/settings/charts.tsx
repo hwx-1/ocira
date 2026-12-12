@@ -5,9 +5,9 @@ import type { UsageStatsDaily, UsageStatsSlice } from "@myagent/protocol-sdk";
 
 export function StatTile({ value, label }: { value: string; label: string }) {
   return (
-    <div className="flex flex-col gap-0.5 rounded-lg border border-line bg-surface px-3 py-2.5">
-      <strong className="text-base font-semibold text-fg">{value}</strong>
-      <span className="text-[11px] text-fg-faint">{label}</span>
+    <div className="flex flex-col gap-0.5 py-2">
+      <strong className="text-[18px] font-semibold tracking-[-0.02em] text-fg tabular-nums">{value}</strong>
+      <span className="text-[11.5px] text-fg-faint">{label}</span>
     </div>
   );
 }

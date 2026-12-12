@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { ArrowLeft, Search, SearchX, X } from "lucide-react";
+import { ArrowLeft, ArrowUpRight, Search, SearchX, X } from "lucide-react";
 import type { CloudSession } from "@myagent/protocol-sdk";
 import type { DaemonSettingsState } from "../../hooks/useDaemonSettings";
 import { usePrefs } from "../../hooks/usePrefs";
@@ -37,7 +37,7 @@ interface SettingsShellProps {
   onOpenWeb: () => void;
 }
 
-/** Codex 式设置页外壳：个人主页置顶 + 分组导航 + 搜索，右侧渲染当前分区 */
+/** 弹窗式设置外壳（对齐图三极简去卡片布局）：左侧极简导航栏 + 右侧纯白居中内容区 */
 export function SettingsShell(props: SettingsShellProps) {
   const { lang } = useI18n();
   const daemon = props.daemon;
@@ -80,13 +80,23 @@ export function SettingsShell(props: SettingsShellProps) {
     return () => window.removeEventListener(OPEN_SETTINGS_EVENT, onOpen);
   }, [select]);
 
+  // Escape：优先收起窄屏抽屉；如果不在快捷键录入或危险确认中，关闭整个设置弹窗
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setNavOpen(false);
+      if (event.key !== "Escape") return;
+      if (event.defaultPrevented) return;
+      const target = event.target as HTMLElement | null;
+      if (target?.closest("[data-shortcut-recorder]")) return;
+      if (target === searchRef.current && query) return;
+      if (navOpen) {
+        setNavOpen(false);
+        return;
+      }
+      props.onBack?.();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, []);
+  }, [navOpen, props.onBack, query]);
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -137,145 +147,213 @@ export function SettingsShell(props: SettingsShellProps) {
     if (contentRef.current) contentRef.current.scrollTop = 0;
   }, [current.id]);
 
+  const displayName =
+    prefs.nickname.trim() ||
+    props.session?.user.displayName ||
+    props.session?.user.email ||
+    props.overview?.device.name ||
+    "Ocira";
+  const avatarText = displayName.slice(0, 1).toUpperCase();
+
   return (
     <SettingsProvider value={value}>
-      <div data-settings-shell className="@container relative flex min-h-0 min-w-0 flex-1 overflow-hidden bg-surface">
-        {/* 窄屏导航抽屉的遮罩 */}
-        {navOpen && (
-          <div
-            className="absolute inset-0 z-20 bg-black/25 @min-[720px]:hidden"
-            onClick={() => setNavOpen(false)}
-            aria-hidden="true"
-          />
-        )}
-        <aside
-          className={`absolute inset-y-0 left-0 z-30 flex w-[252px] max-w-full shrink-0 flex-col border-r border-line bg-sidebar px-2.5 py-3 transition-transform @min-[720px]:visible @min-[720px]:static @min-[720px]:z-auto @min-[720px]:translate-x-0 ${
-            navOpen ? "translate-x-0" : "invisible -translate-x-full"
-          }`}
+      <div
+        className="fixed inset-0 z-[90] flex items-center justify-center bg-black/25 p-3 backdrop-blur-[2px] sm:p-5"
+        role="dialog"
+        aria-modal="true"
+        aria-label={t("settings.title")}
+        onClick={() => props.onBack?.()}
+      >
+        <div
+          data-settings-shell
+          className="@container relative flex h-[min(780px,calc(100vh-24px))] w-[min(1080px,calc(100vw-24px))] overflow-hidden rounded-2xl bg-surface shadow-[0_24px_80px_rgba(0,0,0,0.18)]"
+          onClick={(e) => e.stopPropagation()}
         >
-          <div className="mb-2 flex items-center gap-1 px-1">
-            {props.onBack && (
-              <button
-                type="button"
-                onClick={props.onBack}
-                className="flex h-7 w-7 items-center justify-center rounded-lg text-fg-muted hover:bg-hover hover:text-fg"
-                title={t("settings.back")}
-                aria-label={t("settings.back")}
-              >
-                <ArrowLeft size={15} />
-              </button>
-            )}
-            <div className="flex-1 px-1 text-sm font-semibold text-fg">{t("settings.title")}</div>
-            <button
-              type="button"
-              className="flex h-7 w-7 items-center justify-center rounded-lg text-fg-muted hover:bg-hover @min-[720px]:hidden"
+          {/* 窄屏导航抽屉的遮罩 */}
+          {navOpen && (
+            <div
+              className="absolute inset-0 z-20 bg-black/20 @min-[720px]:hidden"
               onClick={() => setNavOpen(false)}
-              aria-label={t("common.close")}
-            >
-              <X size={15} />
-            </button>
-          </div>
-          <div className="relative mb-3 px-1">
-            <Search size={13} className="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-fg-faint" />
-            <input
-              ref={searchRef}
-              className="w-full rounded-lg border border-line bg-surface py-1.5 pr-7 pl-7 text-xs text-fg outline-none placeholder:text-fg-faint focus:border-amber-border"
-              value={query}
-              placeholder={t("settings.search")}
-              onChange={(e) => setQuery(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Escape") {
-                  setQuery("");
-                  e.currentTarget.blur();
-                } else if (e.key === "Enter" && visible[0]) {
-                  select(visible[0].id);
-                }
-              }}
+              aria-hidden="true"
             />
-            {query && (
+          )}
+
+          {/* 左侧极简导航栏：依靠浅灰与纯白对比自然分区，去掉多余分割线 */}
+          <aside
+            className={`absolute inset-y-0 left-0 z-30 flex w-[236px] max-w-full shrink-0 flex-col bg-sidebar px-3 pt-4 pb-3 transition-transform @min-[720px]:visible @min-[720px]:static @min-[720px]:z-auto @min-[720px]:translate-x-0 ${
+              navOpen ? "translate-x-0" : "invisible -translate-x-full"
+            }`}
+          >
+            {/* 顶部返回应用按钮（对齐图三） */}
+            <div className="mb-3 flex items-center justify-between gap-1">
+              {props.onBack ? (
+                <button
+                  type="button"
+                  onClick={props.onBack}
+                  className="flex items-center gap-2 rounded-lg px-2 py-1.5 text-[13px] font-medium text-fg hover:bg-hover"
+                  title={t("settings.back")}
+                >
+                  <ArrowLeft size={15} className="shrink-0 text-fg-muted" />
+                  <span>{t("settings.back")}</span>
+                </button>
+              ) : (
+                <div className="px-2 text-[13px] font-semibold text-fg">{t("settings.title")}</div>
+              )}
               <button
                 type="button"
-                className="absolute top-1/2 right-2 flex h-5 w-5 -translate-y-1/2 items-center justify-center rounded text-fg-faint hover:text-fg"
-                onClick={() => setQuery("")}
+                className="flex h-7 w-7 items-center justify-center rounded-lg text-fg-muted hover:bg-hover @min-[720px]:hidden"
+                onClick={() => setNavOpen(false)}
                 aria-label={t("common.close")}
               >
-                <X size={12} />
+                <X size={15} />
               </button>
-            )}
-          </div>
-          <nav className="min-h-0 flex-1 overflow-y-auto pb-3" aria-label={t("settings.title")}>
-            {GROUPS.map((group) => {
-              const items = visible.filter((section) => section.group === group.id);
-              if (items.length === 0) return null;
-              return (
-                <div key={group.id} className="mb-3">
-                  <div className="mb-1 px-2 text-[10.5px] font-medium text-fg-faint">{t(group.labelKey)}</div>
-                  {items.map((section) => {
-                    const Icon = section.icon;
-                    const selected = section.id === current.id;
-                    return (
-                      <button
-                        key={section.id}
-                        type="button"
-                        aria-current={selected ? "page" : undefined}
-                        className={`mb-px flex h-8 w-full items-center gap-2 rounded-lg px-2 text-left text-[12.5px] transition-colors ${
-                          selected ? "bg-active font-semibold text-fg" : "text-fg-muted hover:bg-hover hover:text-fg"
-                        }`}
-                        onClick={() => select(section.id)}
-                      >
-                        <Icon size={14.5} className={`shrink-0 ${selected ? "text-fg" : "text-fg-faint"}`} />
-                        <span className="min-w-0 flex-1 truncate">{t(`settings.section.${section.id}`)}</span>
-                        {section.id === "account" && (
-                          <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-green" title={t("settings.profileHint")} />
-                        )}
-                      </button>
-                    );
-                  })}
-                </div>
-              );
-            })}
-            {visible.length === 0 && (
-              <div className="flex flex-col items-center gap-2 px-3 py-8 text-center">
-                <SearchX size={18} className="text-fg-faint" />
-                <div className="text-xs leading-5 text-fg-faint">{t("settings.noResults", { query })}</div>
-                <button type="button" className="text-[11.5px] text-fg-muted underline-offset-2 hover:underline" onClick={() => setQuery("")}>
-                  {t("settings.clearSearch")}
+            </div>
+
+            {/* 胶囊搜索框 */}
+            <div className="relative mb-4">
+              <Search size={13} className="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-fg-faint" />
+              <input
+                ref={searchRef}
+                className="w-full rounded-full border border-line bg-surface py-1.5 pr-7 pl-8 text-xs text-fg outline-none placeholder:text-fg-faint focus:border-line-strong"
+                value={query}
+                placeholder={t("settings.search")}
+                onChange={(e) => setQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Escape") {
+                    if (query) {
+                      e.stopPropagation();
+                      setQuery("");
+                    } else {
+                      e.currentTarget.blur();
+                    }
+                  } else if (e.key === "Enter" && visible[0]) {
+                    select(visible[0].id);
+                  }
+                }}
+              />
+              {query && (
+                <button
+                  type="button"
+                  className="absolute top-1/2 right-2 flex h-5 w-5 -translate-y-1/2 items-center justify-center rounded-full text-fg-faint hover:text-fg"
+                  onClick={() => setQuery("")}
+                  aria-label={t("common.close")}
+                >
+                  <X size={12} />
+                </button>
+              )}
+            </div>
+
+            {/* 顶部个人资料快捷入口（对齐图三） */}
+            {!keyword && (
+              <div className="mb-4">
+                <div className="mb-1 px-2 text-[11px] font-medium text-fg-faint">{t("settings.profileGroup")}</div>
+                <button
+                  type="button"
+                  onClick={() => select("account")}
+                  className={`flex h-9 w-full items-center gap-2.5 rounded-lg px-2 text-left text-[13px] transition-colors ${
+                    current.id === "account" ? "bg-active font-medium text-fg" : "text-fg hover:bg-hover"
+                  }`}
+                >
+                  <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-accent text-[11px] font-semibold text-accent-contrast">
+                    {avatarText}
+                  </span>
+                  <span className="min-w-0 flex-1 truncate">{displayName}</span>
+                  <ArrowUpRight size={13} className="shrink-0 text-fg-faint" />
                 </button>
               </div>
             )}
-          </nav>
-          {props.overview?.device.version && (
-            <div className="border-t border-line px-2 pt-2 text-[10.5px] leading-4 text-fg-faint">
-              v{props.overview.device.version}
-            </div>
-          )}
-        </aside>
 
-        <div ref={contentRef} className="min-h-0 min-w-0 flex-1 overflow-y-auto">
-          {/* 窄屏：当前分区标题 + 打开导航 */}
-          <div className="sticky top-0 z-10 flex h-11 items-center gap-2 border-b border-line bg-surface/95 px-4 backdrop-blur @min-[720px]:hidden">
-            {props.onBack && !navOpen && (
-              <button type="button" onClick={props.onBack} aria-label={t("settings.back")}
-                className="flex size-7 shrink-0 items-center justify-center rounded-lg text-fg-muted hover:bg-hover hover:text-fg">
-                <ArrowLeft size={15} />
-              </button>
+            <nav className="min-h-0 flex-1 overflow-y-auto pb-2" aria-label={t("settings.title")}>
+              {GROUPS.map((group) => {
+                const items = visible.filter((section) => section.group === group.id);
+                if (items.length === 0) return null;
+                return (
+                  <div key={group.id} className="mb-4">
+                    <div className="mb-1 px-2 text-[11px] font-medium text-fg-faint">{t(group.labelKey)}</div>
+                    {items.map((section) => {
+                      const Icon = section.icon;
+                      const selected = section.id === current.id;
+                      return (
+                        <button
+                          key={section.id}
+                          type="button"
+                          aria-current={selected ? "page" : undefined}
+                          className={`mb-0.5 flex h-8 w-full items-center gap-2.5 rounded-lg px-2 text-left text-[13px] transition-colors ${
+                            selected ? "bg-active font-medium text-fg" : "text-fg-muted hover:bg-hover hover:text-fg"
+                          }`}
+                          onClick={() => select(section.id)}
+                        >
+                          <Icon size={15} className={`shrink-0 ${selected ? "text-fg" : "text-fg-faint"}`} />
+                          <span className="min-w-0 flex-1 truncate">{t(`settings.section.${section.id}`)}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                );
+              })}
+              {visible.length === 0 && (
+                <div className="flex flex-col items-center gap-2 px-3 py-8 text-center">
+                  <SearchX size={18} className="text-fg-faint" />
+                  <div className="text-xs leading-5 text-fg-faint">{t("settings.noResults", { query })}</div>
+                  <button type="button" className="text-[11.5px] text-fg-muted underline-offset-2 hover:underline" onClick={() => setQuery("")}>
+                    {t("settings.clearSearch")}
+                  </button>
+                </div>
+              )}
+            </nav>
+
+            {props.overview?.device.version && (
+              <div className="px-2 pt-2 text-[11px] leading-4 text-fg-faint">
+                v{props.overview.device.version}
+              </div>
             )}
+          </aside>
+
+          {/* 右侧纯白内容区 */}
+          <div ref={contentRef} className="relative min-h-0 min-w-0 flex-1 overflow-y-auto bg-surface">
+            {/* 窄屏：当前分区标题 + 打开导航 */}
+            <div className="sticky top-0 z-10 flex h-11 items-center gap-2 bg-surface/95 px-4 backdrop-blur @min-[720px]:hidden">
+              {props.onBack && !navOpen && (
+                <button
+                  type="button"
+                  onClick={props.onBack}
+                  aria-label={t("settings.back")}
+                  className="flex size-7 shrink-0 items-center justify-center rounded-lg text-fg-muted hover:bg-hover hover:text-fg"
+                >
+                  <ArrowLeft size={15} />
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setNavOpen(true)}
+                aria-expanded={navOpen}
+                className="rounded-md px-2 py-1 text-xs text-fg-muted hover:bg-hover"
+              >
+                {t("settings.title")}
+              </button>
+              <span className="min-w-0 truncate text-xs font-medium text-fg">
+                / {t(`settings.section.${current.id}`)}
+              </span>
+            </div>
+
+            <div className="mx-auto w-full max-w-[660px] px-6 py-7 @min-[720px]:px-10 @min-[720px]:py-10">
+              {daemon.error && <Note tone="err">{daemon.error}</Note>}
+              <current.Component />
+            </div>
+          </div>
+
+          {/* 桌面端右上角固定关闭键（不随右侧内容滚动） */}
+          {props.onBack && (
             <button
               type="button"
-              onClick={() => setNavOpen(true)}
-              aria-expanded={navOpen}
-              className="rounded-md px-2 py-1 text-xs text-fg-muted hover:bg-hover"
+              onClick={props.onBack}
+              aria-label={t("common.close")}
+              title={t("common.close")}
+              className="hidden @min-[720px]:flex absolute top-4 right-4 z-20 h-8 w-8 items-center justify-center rounded-full text-fg-faint transition-colors hover:bg-hover hover:text-fg"
             >
-              {t("settings.title")}
+              <X size={16} />
             </button>
-            <span className="min-w-0 truncate text-xs font-medium text-fg">
-              / {t(`settings.section.${current.id}`)}
-            </span>
-          </div>
-          <div className="mx-auto w-full max-w-[860px] px-4 py-5 @min-[720px]:px-8 @min-[720px]:py-7">
-            {daemon.error && <Note tone="err">{daemon.error}</Note>}
-            <current.Component />
-          </div>
+          )}
         </div>
       </div>
     </SettingsProvider>

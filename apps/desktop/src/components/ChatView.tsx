@@ -1,8 +1,17 @@
 import React, { useEffect, useRef, useState } from "react";
-import { Archive, ArrowUp, Bot, GitBranch, ImagePlus, Loader2, MessageSquare, Pencil, Plus, Settings2, Sparkles, Square, Trash2, X } from "lucide-react";
-import { BOT_CREATED_KICKOFF, extractBotActionProposals, isBotCreatedKickoff, type BotInfo, type ExpertConfig, type LogicalModel, type TaskModelOption } from "@myagent/protocol-sdk";
+import {
+  AlertCircle, Archive, ArrowUp, Bot, CheckCircle2, ChevronDown, Circle, GitBranch,
+  ImagePlus, Loader2, MessageSquare, PanelRight, Pencil, Plus, RotateCcw,
+  Settings2, Sparkles, Square, Trash2, X
+} from "lucide-react";
+import {
+  BOT_CREATED_KICKOFF, extractBotActionProposals, isBotCreatedKickoff,
+  type BotAutomation, type BotInfo, type BotRun, type ExpertConfig, type LogicalModel, type TaskModelOption
+} from "@myagent/protocol-sdk";
 import { BotActionCards } from "./BotActionCards";
 import { BotAvatar } from "./BotAvatar";
+import { BotInspector } from "./BotInspector";
+import { BotModelSelector, type ReasoningEffort } from "./BotModelSelector";
 import { useChat } from "../hooks/useChat";
 import { relativeTime, type ChatMessageView, type ProjectInfo } from "../lib/workspace-types";
 import { usePrefs } from "../hooks/usePrefs";
@@ -28,11 +37,15 @@ interface ChatViewProps {
 interface BotChatProps extends Omit<ChatViewProps, "chat"> {
   bot: BotInfo;
   projects: ProjectInfo[];
+  automations?: BotAutomation[];
+  botRuns?: BotRun[];
   visible: boolean;
   autoKickoff?: boolean;
   onKickoffConsumed?: () => void;
   onManage: () => void;
   onOpenTask: (taskId: string) => void;
+  onUpdateBotModel?: (botId: string, preferredModelId: string | null) => Promise<void> | void;
+  onRunAutomation?: (automationId: string) => Promise<void> | void;
 }
 
 export function BotChatView(props: BotChatProps) {
@@ -153,7 +166,7 @@ function ChatMessageItem({ message, streaming, botId }: { message: ChatMessageVi
   if (message.role === "user" && isBotCreatedKickoff(message.content)) {
     return (
       <div className="mx-auto flex w-full max-w-[760px] items-center justify-center py-1">
-        <span className="inline-flex items-center gap-1.5 rounded-full border border-line bg-subtle/60 px-3 py-1 text-[11px] text-fg-muted">
+        <span className="inline-flex items-center gap-1.5 rounded-full bg-subtle px-3 py-1 text-[11px] text-fg-muted">
           <Sparkles size={11} className="text-fg-faint" />
           <span>{lang === "en" ? "Bot created · Starting first-run setup" : "Bot 已创建 · 正在启动首次对话引导"}</span>
         </span>
@@ -220,7 +233,7 @@ function ChatTaskCard({ task, onOpen }: {
   const { t } = useI18n();
   const active = task.status === "queued" || task.status === "running";
   return (
-    <div className="mx-auto w-full max-w-[760px] rounded-xl border border-line bg-subtle/40 px-3.5 py-3">
+    <div className="mx-auto w-full max-w-[760px] rounded-xl bg-subtle/70 px-3.5 py-3">
       <div className="flex flex-wrap items-center gap-2 text-xs">
         <GitBranch size={14} className="shrink-0 text-fg-muted" />
         <span className="font-medium text-fg">{t("botChat.workerTask")}</span>
@@ -258,7 +271,11 @@ export function ChatView({ chat, models, taskModels, experts = [], disabled, bot
   const [dragOver, setDragOver] = useState(false);
   const [taskMode, setTaskMode] = useState(false);
   const [selectedProject, setSelectedProject] = useState<string | null>(null);
-  const { t } = useI18n();
+  const [inspectorOpen, setInspectorOpen] = useState(true);
+  const [sessionsOpen, setSessionsOpen] = useState(false);
+  const [reasoningEffort, setReasoningEffort] = useState<ReasoningEffort>("default");
+  const { t, lang } = useI18n();
+  const isEn = lang === "en";
   const { prefs } = usePrefs();
   const sendShortcut = prefs.sendShortcut;
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -385,12 +402,37 @@ export function ChatView({ chat, models, taskModels, experts = [], disabled, bot
     }
   };
 
-  const chosenModel = bot ? bot.preferredModelId : modelId;
-  const modelLabel = chosenModel ? models.find((m) => m.id === chosenModel)?.displayName ?? chosenModel : t("botChat.autoModel");
+  const chosenModel = bot ? (bot.preferredModelId ?? "") : modelId;
+  const modelLabel = chosenModel
+    ? (models.find((m) => m.id === chosenModel)?.displayName.replace(/\s*[（(][^）)]*[）)]\s*$/, "") ?? chosenModel)
+    : (bot ? (isEn ? "Chat default" : "聊天默认") : t("botChat.autoModel"));
+
+  const handleBotModelChange = async (nextId: string) => {
+    if (!bot) return;
+    setModelId(nextId);
+    if (botChat?.onUpdateBotModel) {
+      await botChat.onUpdateBotModel(bot.id, nextId || null);
+    }
+  };
+
+  const retryLastUserMessage = () => {
+    const lastUser = [...chat.messages].reverse().find((m) => m.role === "user");
+    if (!lastUser) return;
+    void chat.send(lastUser.content, lastUser.images ?? [], chosenModel || undefined);
+  };
+
+  const activeSessionTitle = chat.sessions.find((s) => s.id === chat.activeId)?.title || (isEn ? "Main chat" : "主聊天");
+  const isOnlyKickoffFailed =
+    Boolean(bot) &&
+    chat.messages.length === 1 &&
+    chat.messages[0].role === "user" &&
+    isBotCreatedKickoff(chat.messages[0].content) &&
+    Boolean(chat.error);
 
   return (
     <div className="flex min-h-0 min-w-0 flex-1 bg-surface">
-      <div className={`flex shrink-0 flex-col border-r border-line bg-sidebar ${bot ? "w-[210px] max-[900px]:w-[155px]" : "w-[230px] max-[900px]:w-[180px]"}`}>
+      {!bot && (
+      <div className="flex w-[230px] shrink-0 flex-col bg-sidebar max-[900px]:w-[180px]">
         <button
           type="button"
           className="mx-2.5 mt-2.5 flex items-center justify-center gap-1.5 rounded-full bg-accent px-3 py-1.5 text-[12.5px] font-medium text-accent-contrast hover:opacity-90 disabled:opacity-50"
@@ -474,29 +516,192 @@ export function ChatView({ chat, models, taskModels, experts = [], disabled, bot
           ))}
         </div>
       </div>
+      )}
 
       <div className="flex min-w-0 flex-1 flex-col">
         {botChat && bot && (
-          <header className="flex h-[57px] shrink-0 items-center gap-2.5 border-b border-line px-4">
-            <BotAvatar avatar={bot.avatar} size="md" />
-            <div className="min-w-0 flex-1">
-              <h1 className="truncate text-[13px] font-semibold text-fg">{bot.name}</h1>
-              {bot.persona && <p className="truncate text-[11px] text-fg-muted" title={bot.persona}>{bot.persona}</p>}
+          <header className="flex h-[48px] shrink-0 items-center gap-2 border-b border-line px-3.5">
+            {/* Orca 风格会话胶囊 + 历史会话切换 + 新建聊天 */}
+            <div className="relative flex items-center gap-1">
+              <button
+                type="button"
+                onClick={() => setSessionsOpen((v) => !v)}
+                className="inline-flex h-7 max-w-[200px] items-center gap-1.5 rounded-lg bg-subtle px-2.5 text-[12px] font-medium text-fg transition-colors hover:bg-hover"
+              >
+                <BotAvatar avatar={bot.avatar} size="xs" />
+                <span className="truncate">{activeSessionTitle}</span>
+                {chat.sessions.length > 0 && <ChevronDown size={12} className="shrink-0 text-fg-faint" />}
+              </button>
+              <button
+                type="button"
+                disabled={working}
+                onClick={() => {
+                  chat.newSession();
+                  setSessionsOpen(false);
+                }}
+                title={t("botChat.newChat")}
+                className="flex h-7 w-7 items-center justify-center rounded-lg text-fg-muted hover:bg-hover hover:text-fg disabled:opacity-40"
+              >
+                <Plus size={14} />
+              </button>
+
+              {sessionsOpen && (
+                <>
+                  <div className="fixed inset-0 z-40" onClick={() => setSessionsOpen(false)} />
+                  <div className="absolute top-[calc(100%+6px)] left-0 z-50 w-[256px] rounded-xl border border-line-strong bg-surface p-1.5 shadow-[0_14px_40px_rgba(0,0,0,0.14)]">
+                    <div className="mb-1 flex items-center justify-between px-2 py-1 text-[11px] font-medium text-fg-faint">
+                      <span>{isEn ? "Conversations" : "历史对话"}</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          chat.newSession();
+                          setSessionsOpen(false);
+                        }}
+                        className="text-fg-muted hover:text-fg"
+                      >
+                        + {isEn ? "New" : "新建"}
+                      </button>
+                    </div>
+                    <div className="max-h-[260px] space-y-0.5 overflow-y-auto">
+                      {chat.sessions.length === 0 ? (
+                        <div className="px-2 py-4 text-center text-[11.5px] text-fg-faint">{t("botChat.noChats")}</div>
+                      ) : (
+                        chat.sessions.map((s) => (
+                          <div
+                            key={s.id}
+                            className={`group flex items-center gap-1 rounded-lg px-2 py-1.5 text-[12px] ${
+                              s.id === chat.activeId ? "bg-active font-medium text-fg" : "text-fg-muted hover:bg-hover hover:text-fg"
+                            }`}
+                          >
+                            <button
+                              type="button"
+                              disabled={working}
+                              onClick={() => {
+                                chat.selectSession(s.id);
+                                setSessionsOpen(false);
+                              }}
+                              className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+                            >
+                              <MessageSquare size={11} className="shrink-0 opacity-60" />
+                              <span className="truncate">{s.title}</span>
+                            </button>
+                            <button
+                              type="button"
+                              title="删除会话"
+                              disabled={working}
+                              onClick={() => void chat.deleteSession(s.id)}
+                              className="hidden h-5 w-5 shrink-0 items-center justify-center rounded text-fg-faint hover:bg-hover hover:text-red group-hover:flex"
+                            >
+                              <Trash2 size={11} />
+                            </button>
+                          </div>
+                        ))
+                      )}
+                    </div>
+                  </div>
+                </>
+              )}
             </div>
-            {!bot.enabled && <span className="shrink-0 text-xs text-amber">{t("botChat.paused")}</span>}
-            <button type="button" className="flex shrink-0 items-center gap-1.5 rounded-md px-2 py-1.5 text-xs text-fg-muted hover:bg-hover hover:text-fg" onClick={botChat.onManage}>
-              <Settings2 size={13} /> {t("botChat.settings")}
+
+            <div className="flex-1" />
+            {!bot.enabled && <span className="shrink-0 rounded-full bg-amber-bg px-2 py-0.5 text-[11px] text-amber">{t("botChat.paused")}</span>}
+            <button
+              type="button"
+              className="flex h-7 shrink-0 items-center gap-1.5 rounded-lg px-2 text-[12px] text-fg-muted hover:bg-hover hover:text-fg"
+              onClick={botChat.onManage}
+              title={t("botChat.settings")}
+            >
+              <Settings2 size={13} />
+              <span className="hidden sm:inline">{t("botChat.settings")}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setInspectorOpen((v) => !v)}
+              title={isEn ? "Toggle Bot inspector" : "展开/收起右侧 Bot 主页"}
+              className={`hidden h-7 w-7 items-center justify-center rounded-lg transition-colors xl:flex ${
+                inspectorOpen ? "bg-active text-fg" : "text-fg-muted hover:bg-hover hover:text-fg"
+              }`}
+            >
+              <PanelRight size={14} />
             </button>
           </header>
         )}
         <div className="flex min-h-0 flex-1 flex-col gap-3.5 overflow-y-auto px-5 pt-6 pb-3" ref={scrollRef}>
-          {chat.messages.length === 0 && !chat.loadingHistory && (
-            <div className="m-auto flex flex-col items-center gap-2 text-center text-fg-faint">
-              {bot ? <BotAvatar avatar={bot.avatar} size="xl" /> : <MessageSquare size={26} />}
-              <h2 className="m-0 text-[19px] font-semibold text-fg">{bot ? t("botChat.start", { name: bot.name }) : "开始对话"}</h2>
-              <p className="m-0 max-w-[380px] text-[12.5px] leading-[1.7]">
-                {bot ? t("botChat.intro") : "多轮上下文由本机引擎持久化，可随时续聊；粘贴截图即可识图问答。"}
-              </p>
+          {(chat.messages.length === 0 || isOnlyKickoffFailed) && !chat.loadingHistory && (
+            <div className="m-auto flex w-full max-w-[440px] flex-col items-center gap-3 py-6 text-center">
+              {bot ? <BotAvatar avatar={bot.avatar} size="2xl" /> : <MessageSquare size={26} className="text-fg-faint" />}
+              <div>
+                <h2 className="m-0 text-[21px] font-semibold tracking-tight text-fg">
+                  {bot ? bot.name : "开始对话"}
+                </h2>
+                <p className="mt-1 text-[12.5px] leading-relaxed text-fg-muted">
+                  {bot
+                    ? (isEn ? `Your bot · powered by ${modelLabel}` : `你的专属 bot · 由 ${modelLabel} 驱动`)
+                    : "多轮上下文由本机引擎持久化，可随时续聊；粘贴截图即可识图问答。"}
+                </p>
+              </div>
+
+              {/* Orca 风格居中状态 / 引导卡 */}
+              {bot && (
+                <div className="mt-2 w-full rounded-2xl border border-line bg-surface p-4 text-left shadow-[0_4px_20px_rgba(0,0,0,0.03)]">
+                  <div className="space-y-2.5 text-[12.5px]">
+                    <div className="flex items-center gap-2.5 text-fg-muted">
+                      <CheckCircle2 size={15} className="shrink-0 text-fg-faint" />
+                      <span>{isEn ? "Bot created" : "创建 bot"}</span>
+                    </div>
+                    <div className="flex items-start gap-2.5">
+                      {chat.error ? (
+                        <AlertCircle size={15} className="mt-0.5 shrink-0 text-red" />
+                      ) : (
+                        <CheckCircle2 size={15} className="mt-0.5 shrink-0 text-green" />
+                      )}
+                      <div className="min-w-0 flex-1">
+                        <div className={chat.error ? "font-medium text-red" : "text-fg"}>
+                          {chat.error
+                            ? (isEn ? `Engine error (${modelLabel})` : `启动 ${modelLabel} 失败`)
+                            : (isEn ? `Engine ready · ${modelLabel}` : `驱动引擎就绪 · ${modelLabel}`)}
+                        </div>
+                        {chat.error ? (
+                          <p className="mt-1 text-[11.5px] leading-5 break-words text-fg-muted">
+                            {chat.error}
+                          </p>
+                        ) : bot.persona ? (
+                          <p className="mt-0.5 line-clamp-2 text-[11.5px] leading-5 text-fg-faint">
+                            {bot.persona}
+                          </p>
+                        ) : null}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2.5 text-fg-faint">
+                      <Circle size={15} className="shrink-0 opacity-50" />
+                      <span>{isEn ? "First message" : "首条消息"}</span>
+                    </div>
+                  </div>
+
+                  {chat.error && (
+                    <div className="mt-3.5 flex flex-wrap items-center justify-between gap-2 border-t border-line pt-3">
+                      <BotModelSelector
+                        value={chosenModel}
+                        models={models}
+                        taskModels={taskModels}
+                        autoImportOnSelect
+                        onChange={(nextId) => void handleBotModelChange(nextId)}
+                        variant="compact"
+                        className="border border-line bg-subtle/60"
+                      />
+                      <button
+                        type="button"
+                        onClick={retryLastUserMessage}
+                        disabled={working}
+                        className="inline-flex h-7 items-center gap-1.5 rounded-full border border-line-strong bg-surface px-3 text-[12px] font-medium text-fg transition-colors hover:bg-hover disabled:opacity-50"
+                      >
+                        <RotateCcw size={12} />
+                        <span>{isEn ? "Retry" : "重试"}</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           )}
           {chat.loadingHistory && (
@@ -504,7 +709,7 @@ export function ChatView({ chat, models, taskModels, experts = [], disabled, bot
               <Loader2 size={20} className="animate-spin" />
             </div>
           )}
-          {chat.messages.map((message, index) => {
+          {!isOnlyKickoffFailed && chat.messages.map((message, index) => {
             const isLatestAssistant =
               index === chat.messages.length - 1 && message.role === "assistant";
             return message.task ? (
@@ -533,16 +738,39 @@ export function ChatView({ chat, models, taskModels, experts = [], disabled, bot
               thinkingDurationMs={chat.thinkingDurationMs}
             />
           )}
-          {chat.error && (
-            <div role="alert" className="mx-auto w-full max-w-[760px] rounded-[10px] border border-red/30 bg-red-bg px-3 py-2 text-[12.5px] text-red">
-              {chat.error}
+          {chat.error && !isOnlyKickoffFailed && (
+            <div role="alert" className="mx-auto flex w-full max-w-[760px] flex-wrap items-center justify-between gap-2 rounded-xl border border-red/20 bg-red-bg px-3.5 py-2.5 text-[12.5px] text-red">
+              <span className="min-w-0 flex-1 break-words">{chat.error}</span>
+              {bot && (
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <BotModelSelector
+                    value={chosenModel}
+                    models={models}
+                    taskModels={taskModels}
+                    autoImportOnSelect
+                    onChange={(nextId) => void handleBotModelChange(nextId)}
+                    variant="compact"
+                    align="right"
+                    className="border border-line bg-surface text-fg"
+                  />
+                  <button
+                    type="button"
+                    onClick={retryLastUserMessage}
+                    disabled={working}
+                    className="inline-flex h-7 items-center gap-1 rounded-full border border-line-strong bg-surface px-2.5 text-[11.5px] font-medium text-fg hover:bg-hover"
+                  >
+                    <RotateCcw size={11} />
+                    <span>{isEn ? "Retry" : "重试"}</span>
+                  </button>
+                </div>
+              )}
             </div>
           )}
         </div>
 
         <div
-          className={`relative mx-auto mt-2 mb-4 w-[calc(100%-44px)] max-w-[760px] rounded-[20px] border bg-surface px-3 pt-2.5 pb-2 focus-within:border-fg-faint ${
-            dragOver ? "border-accent shadow-[0_0_0_3px_rgba(0,0,0,0.06)]" : "border-line-strong shadow-[0_2px_10px_rgba(0,0,0,0.04)]"
+          className={`relative mx-auto mt-2 mb-4 w-[calc(100%-44px)] max-w-[760px] rounded-[20px] border px-3 pt-2.5 pb-2 transition-colors focus-within:border-line-strong focus-within:bg-surface ${
+            dragOver ? "border-accent bg-surface" : "border-line bg-subtle/75"
           }`}
           onDragOver={(e) => {
             if (!taskMode && !composerDisabled && e.dataTransfer.types.includes("Files")) {
@@ -772,7 +1000,20 @@ export function ChatView({ chat, models, taskModels, experts = [], disabled, bot
                 {botChat.projects.map((project) => <option key={project.path} value={project.path}>{project.name}</option>)}
               </select>
             )}
-            {bot && !taskMode && <span className="max-w-[160px] truncate px-1 text-[11px] text-fg-muted" title={modelLabel}>{modelLabel}</span>}
+            {bot && !taskMode && (
+              <BotModelSelector
+                value={chosenModel}
+                models={models}
+                taskModels={taskModels}
+                autoImportOnSelect
+                onChange={(nextId) => void handleBotModelChange(nextId)}
+                reasoningEffort={reasoningEffort}
+                onReasoningEffortChange={setReasoningEffort}
+                variant="compact"
+                align="right"
+                disabled={working}
+              />
+            )}
             {!bot && <Picker icon={<Sparkles size={13} />} label={modelLabel} alignRight title="选择逻辑模型">
               {(close) => (
                 <>
@@ -818,6 +1059,21 @@ export function ChatView({ chat, models, taskModels, experts = [], disabled, bot
           </div>
         </div>
       </div>
+
+      {botChat && bot && inspectorOpen && (
+        <BotInspector
+          bot={bot}
+          automations={botChat.automations ?? []}
+          runs={botChat.botRuns ?? []}
+          onManage={botChat.onManage}
+          onRunAutomation={botChat.onRunAutomation}
+          onOpenTask={botChat.onOpenTask}
+          onUseSuggestion={(text) => {
+            setDraft(text);
+            textareaRef.current?.focus();
+          }}
+        />
+      )}
     </div>
   );
 }
