@@ -2,11 +2,10 @@ import { describe, expect, it } from "vitest";
 import { buildLocalModelIds } from "@myagent/protocol-sdk";
 import {
   mergeDiscoveredModels,
-  parseAntigravityTranscriptModels,
+  parseAntigravityModels,
   parseClaudeSettingsModels,
   parseCodexConfigModels,
-  parseOpenClawConfig,
-  scanLocalAgents
+  parseOpenClawConfig
 } from "./local-agents.js";
 
 describe("local-agents parsers & discovery helpers", () => {
@@ -94,56 +93,34 @@ model = "gpt-5.3-codex"
     expect(JSON.stringify(parsed)).not.toContain("sk-secret-key");
   });
 
-  it("merges discovered and catalog models with default and origin precedence", () => {
-    const merged = mergeDiscoveredModels(
-      [
-        { id: "gpt-5.4", origin: "config", isDefault: true },
-        { id: "o3", origin: "service" }
-      ],
-      [
-        { id: "gpt-5.4", label: "GPT-5.4" },
-        { id: "o4-mini", label: "o4-mini" }
-      ],
-      "gpt-5.4"
-    );
-    expect(merged.map((m) => m.id)).toEqual(["gpt-5.4", "o3", "o4-mini"]);
-    expect(merged[0]).toMatchObject({ id: "gpt-5.4", label: "GPT-5.4", origin: "config", isDefault: true });
-    expect(merged[2]).toMatchObject({ id: "o4-mini", label: "o4-mini", origin: "catalog", isDefault: false });
+  it("只合并实际发现的模型，相同 ID 优先用服务信息并保留配置的默认值", () => {
+    const merged = mergeDiscoveredModels([
+      { id: "model-a", origin: "config", label: "old" },
+      { id: "model-a", origin: "service", label: "current", baseUrl: "http://localhost:1234/v1" },
+      { id: "model-b", origin: "config" },
+      { id: "suggestion", origin: "catalog" }
+    ], "model-a");
+    expect(merged.map((m) => m.id)).toEqual(["model-a", "model-b"]);
+    expect(merged[0]).toMatchObject({ label: "current", origin: "service", isDefault: true, baseUrl: "http://localhost:1234/v1" });
   });
 
-  it("parses Antigravity transcript events into real model IDs", () => {
-    const transcript = [
-      JSON.stringify({ type: "USER_INPUT", content: "你好" }),
-      JSON.stringify({ type: "PLANNER_RESPONSE", status: "DONE", model: "gemini-3.5-flash-lite", content: "hi" }),
-      "{ 写了一半的行",
-      JSON.stringify({ type: "PLANNER_RESPONSE", status: "DONE", model: "gemini-3.5-flash-lite", content: "again" }),
-      JSON.stringify({ type: "PLANNER_RESPONSE", status: "DONE", model: "gemini-3.8-flash-high", content: "done" })
-    ].join("\n");
-    expect(parseAntigravityTranscriptModels(transcript)).toEqual({
-      models: ["gemini-3.5-flash-lite", "gemini-3.8-flash-high"],
-      latest: "gemini-3.8-flash-high"
-    });
-    expect(parseAntigravityTranscriptModels("")).toEqual({ models: [] });
-  });
-
-  it("scans and includes Codex, Claude, Trae, Doubao, Antigravity, OpenClaw, and local services", async () => {
-    const result = await scanLocalAgents();
-    const kinds = new Set(result.agents.map((a) => a.kind));
-    for (const expected of [
-      "claude-code",
-      "codex",
-      "trae",
-      "doubao",
-      "antigravity",
-      "openclaw",
-      "cursor",
-      "windsurf",
-      "gemini-cli",
-      "opencode",
-      "ollama",
-      "lm-studio"
-    ]) {
-      expect(kinds.has(expected)).toBe(true);
-    }
+  it("保留 agy models 返回的完整型号和档位，忽略日志、别名提示、重复行及内部占位符", () => {
+    const output = [
+      "Fetching available models...",
+      "ID\tName",
+      "gemini-4-neon-high\tGemini 4 Neon (High)",
+      "gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)",
+      "gemini-4-neon-high\tDuplicate",
+      "MODEL_PLACEHOLDER_M526\tInternal",
+      "pro | flash | flash_lite",
+      "invalid entry\tBogus",
+      "claude-opus-5-5-medium\tClaude Opus 5.5 (Medium)"
+    ].join("\r\n");
+    expect(parseAntigravityModels(output)).toEqual([
+      { id: "gemini-4-neon-high", label: "Gemini 4 Neon (High)", origin: "cli" },
+      { id: "gemini-4-neon-xhigh", label: "Gemini 4 Neon (XHigh)", origin: "cli" },
+      { id: "claude-opus-5-5-medium", label: "Claude Opus 5.5 (Medium)", origin: "cli" }
+    ]);
+    expect(parseAntigravityModels("Login required")).toEqual([]);
   });
 });

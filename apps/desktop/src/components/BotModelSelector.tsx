@@ -23,7 +23,7 @@ import type {
   TaskModelOption
 } from "@myagent/protocol-sdk";
 import { daemonRpc } from "../lib/daemon-rpc";
-import { buildPendingLocal, type PendingLocalSelection } from "../lib/local-model-selection";
+import { buildPendingLocal, localModelChoices, poolChoicesForBot, type PendingLocalSelection } from "../lib/local-model-selection";
 import { useI18n } from "../lib/i18n";
 
 export type ReasoningEffort = "default" | "minimal" | "low" | "medium" | "high";
@@ -273,8 +273,9 @@ export function BotModelSelector({
       cachedLocalScan = { data: res, at: Date.now() };
       setInternalScan(res);
       onLocalScanChange?.(res);
-    } catch {
-      // 探测失败不阻断模型池已有通道选择
+      setImportError(null);
+    } catch (err) {
+      setImportError(err instanceof Error ? err.message : String(err));
     } finally {
       setScanning(false);
     }
@@ -291,17 +292,7 @@ export function BotModelSelector({
     }
   }, [open, externalScan, refreshScan]);
 
-  // 根据 taskModels 判断每个逻辑模型是否真正可用（未配置 API Key 的内置模型标记为待激活）
-  const taskModelByLogical = useMemo(() => {
-    const map = new Map<string, TaskModelOption[]>();
-    for (const tm of taskModels ?? []) {
-      const lid = tm.logicalModelId || tm.id.replace(/^pending:/, "");
-      const list = map.get(lid) ?? [];
-      list.push(tm);
-      map.set(lid, list);
-    }
-    return map;
-  }, [taskModels]);
+  const taskModelByLogical = useMemo(() => poolChoicesForBot(taskModels), [taskModels]);
 
   // 组装 Orca 式左侧 Provider 分组：可运行的本机 CLI / 本地服务 → 自带 Key (BYOK) → 云端官方
   const groups = useMemo<ProviderGroup[]>(() => {
@@ -317,8 +308,8 @@ export function BotModelSelector({
       const authed = agent.authStatus === "logged_in" || agent.authStatus === "api_key";
       const items: ModelEntry[] = [];
 
+      const discovered = localModelChoices(agent);
       if (!agent.importable) {
-        const discovered = agent.models ?? [];
         for (const m of discovered) {
           items.push({
             key: `${agent.kind}:${m.id}`,
@@ -350,7 +341,6 @@ export function BotModelSelector({
       const defaultPending = buildPendingLocal(agent, undefined, taskModels);
       const { logicalModelId: defaultLogicalId, imported: defaultImported, disabled: defaultDisabled } = defaultPending;
 
-      const discovered = agent.models ?? [];
       if (discovered.length > 0) {
         for (const m of discovered) {
           const pending = buildPendingLocal(agent, m, taskModels);
@@ -369,6 +359,7 @@ export function BotModelSelector({
             tagTone: pending.disabled ? "amber" : pending.imported ? "green" : "muted",
             localAgent: agent,
             localModel: m,
+            disabled: pending.disabled,
             imported: pending.imported
           });
         }
@@ -388,6 +379,7 @@ export function BotModelSelector({
               : (isEn ? "Auto-connect" : "免 Key"),
           tagTone: defaultDisabled ? "amber" : defaultImported ? "green" : "muted",
           localAgent: agent,
+          disabled: defaultDisabled,
           imported: defaultImported
         });
       }
@@ -412,13 +404,10 @@ export function BotModelSelector({
     for (const m of models) {
       if (coveredLogicalIds.has(m.id)) continue;
       const options = taskModelByLogical.get(m.id);
-      const isCloud = m.id.startsWith("cloud-") || options?.some((o) => o.source === "official" && !o.id.startsWith("pending:"));
-      const isPending = options
-        ? options.every((o) => o.id.startsWith("pending:") || !o.available)
-        : false;
-      const hasRealEndpoint = options
-        ? options.some((o) => !o.id.startsWith("pending:") && o.available)
-        : true;
+      if (taskModels && !options) continue;
+      if (!taskModels && m.id.startsWith("local-")) continue;
+      const isCloud = m.id.startsWith("cloud-") || options?.some((o) => o.source === "official");
+      const available = options ? options.some((o) => o.enabled && o.available) : true;
 
       if (isCloud) {
         cloudItems.push({
@@ -428,24 +417,22 @@ export function BotModelSelector({
           sub: m.priceTier === "premium" ? (isEn ? "Premium cloud model" : "旗舰 · 官方云通道") : (isEn ? "Official cloud model" : "官方云通道"),
           tag: m.priceTier === "free" ? (isEn ? "Free" : "免费") : (isEn ? "Cloud" : "云端"),
           tagTone: m.priceTier === "free" ? "green" : "amber",
-          disabled: !hasRealEndpoint
+          disabled: !available
         });
       } else {
         byokItems.push({
           key: `byok:${m.id}`,
           logicalModelId: m.id,
           label: m.displayName.replace(/\s*[（(][^）)]*[）)]\s*$/, ""),
-          sub: isPending
-            ? (isEn ? "Configure API Key in Model Pool" : "待激活：需在模型池配置 API Key")
-            : m.description || m.id,
-          tag: isPending ? (isEn ? "Need Key" : "待配 Key") : (isEn ? "Ready" : "可用"),
-          tagTone: isPending ? "muted" : "green",
-          disabled: isPending
+          sub: available ? m.description || m.id : options?.[0]?.unavailableReason,
+          tag: available ? (isEn ? "Ready" : "可用") : (isEn ? "Unavailable" : "不可用"),
+          tagTone: available ? "green" : "muted",
+          disabled: !available
         });
       }
     }
 
-    // 把已激活的 BYOK 模型排前面，待配 Key 的排后面
+    // 可用通道排在前面
     byokItems.sort((a, b) => Number(Boolean(a.disabled)) - Number(Boolean(b.disabled)));
 
     if (byokItems.length > 0) {
@@ -549,7 +536,7 @@ export function BotModelSelector({
     for (const group of groups) {
       for (const item of group.items) {
         const hay = `${group.label} ${group.labelEn} ${item.label} ${item.logicalModelId} ${item.sub ?? ""}`.toLowerCase();
-        if (hay.includes(q)) list.push({ group, item });
+        if (q.split(/\s+/).every((part) => hay.includes(part) || hay.replace(/\s/g, "").includes(part))) list.push({ group, item });
       }
     }
     return list;
@@ -582,12 +569,20 @@ export function BotModelSelector({
       }
     }
     const model = models.find((m) => m.id === value);
+    if (value.startsWith("local-antigravity-")) {
+      const label = model?.displayName ?? value;
+      return {
+        providerId: "antigravity",
+        label: localScan ? label + (isEn ? " · Not listed" : " · 当前未列出") : label,
+        isDefault: false
+      };
+    }
     return {
       providerId: value.startsWith("cloud-") ? "cloud" : "byok",
       label: model ? model.displayName.replace(/\s*[（(][^）)]*[）)]\s*$/, "") : value,
       isDefault: false
     };
-  }, [pendingLocal, value, groups, models, isEn]);
+  }, [pendingLocal, value, groups, models, localScan, isEn]);
 
   const handleSelectItem = async (item: ModelEntry) => {
     if (item.disabled || importingKey) return;
@@ -616,7 +611,7 @@ export function BotModelSelector({
     setOpen(false);
   };
 
-  const effortSuffix = reasoningEffort !== "default" ? ` · ${EFFORT_OPTIONS.find((e) => e.id === reasoningEffort)?.en ?? reasoningEffort}` : "";
+  const effortSuffix = selectedDisplay.providerId !== "antigravity" && reasoningEffort !== "default" ? ` · ${EFFORT_OPTIONS.find((e) => e.id === reasoningEffort)?.en ?? reasoningEffort}` : "";
 
   const popoverNode = open && pos.ready ? createPortal(
     <div
@@ -663,6 +658,7 @@ export function BotModelSelector({
             type="button"
             title={isEn ? "Rescan local AI tools" : "重新扫描本机 AI 工具"}
             onClick={() => void refreshScan(true)}
+            disabled={scanning}
             className="flex h-5 w-5 shrink-0 items-center justify-center rounded text-fg-faint hover:bg-hover hover:text-fg"
           >
             <RefreshCw size={11} className={scanning ? "animate-spin" : ""} />
@@ -785,8 +781,14 @@ export function BotModelSelector({
                   </div>
                 )}
 
+                {activeGroup.id === "antigravity" && activeGroup.agent?.importable && (
+                  <div className="mb-1 px-2 text-[11px] text-fg-faint">
+                    {activeGroup.agent.importHint}
+                  </div>
+                )}
+
                 {(() => {
-                  const isExpanded = expandedGroups.has(activeGroup.id);
+                  const isExpanded = activeGroup.id === "antigravity" || expandedGroups.has(activeGroup.id);
                   const visibleItems = isExpanded ? activeGroup.items : activeGroup.items.slice(0, 5);
                   const hiddenCount = activeGroup.items.length - visibleItems.length;
                   return (
@@ -858,30 +860,32 @@ export function BotModelSelector({
             )}
           </div>
 
-          {/* 右侧：推理强度栏（对齐 Orca） */}
-          <div className="flex w-[124px] shrink-0 flex-col border-l border-line px-1.5 py-2">
-            <div className="px-2 pb-1.5 text-[11px] font-medium text-fg-faint">
-              {isEn ? "Reasoning" : "推理强度"}
+          {/* Antigravity 的推理档位已经是型号的一部分。 */}
+          {activeGroup?.id !== "antigravity" && onReasoningEffortChange && (
+            <div className="flex w-[124px] shrink-0 flex-col border-l border-line px-1.5 py-2">
+              <div className="px-2 pb-1.5 text-[11px] font-medium text-fg-faint">
+                {isEn ? "Reasoning" : "推理强度"}
+              </div>
+              <div className="space-y-0.5">
+                {EFFORT_OPTIONS.map((opt) => {
+                  const selected = reasoningEffort === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => onReasoningEffortChange?.(opt.id)}
+                      className={`flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-left text-[12px] transition-colors ${
+                        selected ? "bg-active font-medium text-fg" : "text-fg-muted hover:bg-hover/70 hover:text-fg"
+                      }`}
+                    >
+                      <span>{isEn ? opt.en : opt.zh}</span>
+                      {selected && <Check size={12} className="shrink-0 text-fg" />}
+                    </button>
+                  );
+                })}
+              </div>
             </div>
-            <div className="space-y-0.5">
-              {EFFORT_OPTIONS.map((opt) => {
-                const selected = reasoningEffort === opt.id;
-                return (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    onClick={() => onReasoningEffortChange?.(opt.id)}
-                    className={`flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-left text-[12px] transition-colors ${
-                      selected ? "bg-active font-medium text-fg" : "text-fg-muted hover:bg-hover/70 hover:text-fg"
-                    }`}
-                  >
-                    <span>{isEn ? opt.en : opt.zh}</span>
-                    {selected && <Check size={12} className="shrink-0 text-fg" />}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
+          )}
         </div>
       )}
 

@@ -37,18 +37,24 @@ const GROUP_PRESETS = [
 
 export function GroupCreateDialog({
   bots,
+  initialBotId,
   projects,
   onClose,
   onCreate
 }: {
   bots: BotInfo[];
+  initialBotId?: string;
   projects: ProjectInfo[];
   onClose: () => void;
   onCreate: (input: { name: string; projectPath: string; memberIds: string[] }) => Promise<void>;
 }) {
   const [name, setName] = useState("");
   const [projectPath, setProjectPath] = useState(projects[0]?.path ?? "");
-  const [memberIds, setMemberIds] = useState<string[]>(() => bots.filter((b) => b.enabled).slice(0, 3).map((b) => b.id));
+  const [memberIds, setMemberIds] = useState<string[]>(() => {
+    const enabled = bots.filter((b) => b.enabled);
+    if (initialBotId) enabled.sort((a, b) => Number(b.id === initialBotId) - Number(a.id === initialBotId));
+    return enabled.slice(0, 3).map((b) => b.id);
+  });
   const [query, setQuery] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -187,6 +193,7 @@ export function GroupCreateDialog({
                   <button
                     key={bot.id}
                     type="button"
+                    aria-pressed={checked}
                     onClick={() => toggleMember(bot.id)}
                     className={`flex items-start gap-2 rounded-xl border p-2.5 text-left transition-colors ${
                       checked

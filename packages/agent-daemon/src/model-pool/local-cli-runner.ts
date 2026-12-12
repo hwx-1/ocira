@@ -63,7 +63,11 @@ function buildPrompt(params: LocalCliRunParams): { prompt: string; systemText: s
   return { prompt, systemText: systemParts.join("\n\n") };
 }
 
-type CliOutputMode = "claude-json" | "codex-json" | "gemini-json" | "opencode-json" | "kimi-json" | "antigravity-agentapi" | "raw";
+type CliOutputMode = "claude-json" | "codex-json" | "gemini-json" | "opencode-json" | "kimi-json" | "agy-json" | "antigravity-agentapi" | "raw";
+
+export function isAntigravityCli(cliPath: string): boolean {
+  return /^agy(?:\.(?:exe|cmd|bat|ps1))?$/i.test(path.basename(cliPath));
+}
 
 export function buildLocalCliCommand(params: LocalCliRunParams): { args: string[]; mode: CliOutputMode; stdin?: string } {
   const { prompt, systemText } = buildPrompt(params);
@@ -126,9 +130,16 @@ export function buildLocalCliCommand(params: LocalCliRunParams): { args: string[
     return { args, mode: "raw" };
   }
   if (params.cliKind === "antigravity") {
-    const fullPrompt = systemText ? `${systemText}\n\n${prompt}` : prompt;
-    // agentapi 是 language server 的子命令：只有 agentapi 入口（PATH shim / 用户 wrapper）不需要补子命令，
-    // 直接指向 language_server / agy 时必须显式带上 agentapi，否则 new-conversation 会被当成未知命令。
+    if (isAntigravityCli(params.cliPath)) {
+      // agy 从管道读取纯文本时自动进入 print 模式，不把 Bot 提示词和历史放进进程参数。
+      const args = ["--output-format", "stream-json", "--sandbox", "--disable-slash-commands", "--print-timeout", "120s"];
+      if (useModel) args.push("--model", model);
+      if (resumeId) args.push("--conversation", resumeId);
+      return { args, mode: "agy-json", stdin: !resumeId && systemText ? `${systemText}\n\n${prompt}` : prompt };
+    }
+    // 兼容桌面端 agentapi。new-conversation 不续接旧会话，须带上完整上下文。
+    const history = resumeId ? buildPrompt({ ...params, cliSessionId: undefined }).prompt : prompt;
+    const fullPrompt = systemText ? `${systemText}\n\n${history}` : history;
     const entry = path.basename(params.cliPath).replace(/\.(exe|cmd|bat|ps1)$/i, "");
     const args = entry === "agentapi" ? ["new-conversation"] : ["agentapi", "new-conversation"];
     if (useModel) args.push(`--model=${model}`);
@@ -216,6 +227,27 @@ export function runLocalCliStream(params: LocalCliRunParams): LocalCliStreamResu
         evt = JSON.parse(trimmed);
       } catch {
         return mode === "kimi-json" ? line + "\n" : null; // 非 JSON 日志行忽略（kimi 兼容文本降级）
+      }
+      if (mode === "agy-json") {
+        if (evt?.event === "init" && evt.init?.model && params.model && !["auto", "default"].includes(params.model)
+          && evt.init.model !== params.model) {
+          throw new Error(`[LocalCLI:antigravity] 实际启动的模型与所选型号 ${params.model} 不一致，请重新扫描`);
+        }
+        // 中间步骤包含工具事件和思考内容，仅返回终态的最终回复。
+        if (evt?.event !== "result" || !evt.result) return null;
+        const result = evt.result;
+        if (result.status !== "SUCCESS" || result.error) {
+          runError = result.error || result.finished_reason || "Antigravity 未完成回复";
+          return null;
+        }
+        if (!params.ephemeral && typeof result.conversation_id === "string" && result.conversation_id.trim()) {
+          params.onSessionId?.(result.conversation_id.trim());
+        }
+        finalUsage = {
+          promptTokens: (result.usage?.input_tokens ?? 0) + (result.usage?.cache_read_tokens ?? 0),
+          completionTokens: result.usage?.output_tokens ?? 0
+        };
+        return typeof result.response === "string" ? result.response : null;
       }
       if (mode === "claude-json" || mode === "kimi-json") {
         if (typeof evt.session_id === "string" && evt.session_id.trim()) {

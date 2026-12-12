@@ -97,7 +97,7 @@ describe("local-cli-runner 会话持久化与续聊参数", () => {
       args: ["new-conversation", "--model=flash", "--", expect.stringContaining("第二轮")],
       mode: "antigravity-agentapi"
     });
-    // 直接指向 language_server / agy 时必须补 agentapi 子命令
+    // 直接指向桌面 language_server 时必须补 agentapi 子命令
     expect(buildLocalCliCommand({
       cliKind: "antigravity",
       cliPath: "/Applications/Antigravity.app/Contents/Resources/bin/language_server",
@@ -106,8 +106,29 @@ describe("local-cli-runner 会话持久化与续聊参数", () => {
       ephemeral: false
     }).args).toEqual(["agentapi", "new-conversation", "--model=pro", "--", expect.stringContaining("第二轮")]);
     expect(buildLocalCliCommand({
-      cliKind: "antigravity", cliPath: "/Users/dev/.local/bin/agy", messages, ephemeral: false
-    }).args).toEqual(["agentapi", "new-conversation", "--", expect.stringContaining("第二轮")]);
+      cliKind: "antigravity", cliPath: "agentapi", messages, cliSessionId: "old-agentapi"
+    }).args.at(-1)).toContain("第一轮");
+  });
+
+  it("agy 使用原始模型 ID 和标准输入，续聊只传新消息，默认模型不传 --model", () => {
+    const params = {
+      cliKind: "antigravity" as const, cliPath: "/Users/dev/.local/bin/agy",
+      model: "claude-opus-5-5-high", system: "system text", messages
+    };
+    const first = buildLocalCliCommand(params);
+    expect(first.mode).toBe("agy-json");
+    expect(first.args.slice(-2)).toEqual(["--model", "claude-opus-5-5-high"]);
+    expect(first.args).not.toContain("agentapi");
+    expect(first.args.join(" ")).not.toContain("system text");
+    expect(first.stdin).toContain("system text");
+    expect(first.stdin).toContain("第一轮");
+    const next = buildLocalCliCommand({ ...params, cliSessionId: "test-session" });
+    expect(next.args.slice(-2)).toEqual(["--conversation", "test-session"]);
+    expect(next.stdin).toBe("第二轮");
+    const fresh = buildLocalCliCommand({ ...params, model: "default", ephemeral: true, cliSessionId: "old" });
+    expect(fresh.args).not.toContain("--model");
+    expect(fresh.args).not.toContain("--conversation");
+    expect(fresh.stdin).toContain("第一轮");
   });
 
   it("ephemeral 探测模式不写入客户端会话列表", () => {

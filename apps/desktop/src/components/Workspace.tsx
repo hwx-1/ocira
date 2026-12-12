@@ -102,6 +102,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
   const [kickoffBotId, setKickoffBotId] = useState<string | null>(null);
   const [manageBotId, setManageBotId] = useState<string | undefined>(undefined);
   const [quickCreateBotMode, setQuickCreateBotMode] = useState<"blank" | "templates" | "import" | null>(null);
+  const [groupCreation, setGroupCreation] = useState<{ botId?: string } | null>(null);
   const [quickCreateBusy, setQuickCreateBusy] = useState(false);
   const dockOpen = useShell((state) => state.dockOpen);
   const dockTab = useShell((state) => state.dockTab);
@@ -779,6 +780,10 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
         onOpenModels={() => setPanel("models")}
         onOpenChat={() => setView("chat")}
         onOpenGroups={() => setView("groups")}
+        onNewGroup={() => {
+          setGroupCreation({ botId: botChatVisible && botChatId ? botChatId : undefined });
+          setView("groups");
+        }}
         onOpenBots={() => openBotSettings()}
         onQuickCreateBot={(mode) => {
           setQuickCreateBotMode(mode);
@@ -821,6 +826,8 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
       {view === "groups" ? (
         <GroupChatView
           collab={collab}
+          creation={groupCreation}
+          setCreation={setGroupCreation}
           projects={ws.projects}
           approvals={ws.approvals}
           approvalBusy={approvalBusy}
@@ -1112,7 +1119,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
           )
         }
         terminalPane={<DockTerminalPane cwd={effectiveWorkspace} connected={ws.connState === "open"} />}
-        browserPane={<DockBrowserPane overlayOpen={dockMenuOpen || Boolean(panel) || Boolean(quickCreateBotMode) || settingsOpen || migrationOpen} />}
+        browserPane={<DockBrowserPane overlayOpen={dockMenuOpen || Boolean(panel) || Boolean(quickCreateBotMode) || Boolean(groupCreation) || settingsOpen || migrationOpen} />}
         gitPane={
           <GitPanel
             connected={ws.connState === "open"}

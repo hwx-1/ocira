@@ -264,13 +264,15 @@ describe("模型池：第三方 Provider 路由", () => {
     expect(result).toEqual({ object: { ok: true }, usedEndpoint: providerId });
   });
 
-  it("未配置 OLLAMA_BASE_URL 时默认 ep-local-ollama 不启用，避免触发幽灵 ECONNREFUSED", () => {
+  it("未配置 OLLAMA_BASE_URL 时不注册 ep-local-ollama，避免触发幽灵 ECONNREFUSED 且不在选择器中显示", () => {
     const prev = process.env.OLLAMA_BASE_URL;
     delete process.env.OLLAMA_BASE_URL;
     try {
       const gateway = new ModelPoolGateway();
-      const ollamaEp = gateway.getSnapshot().endpoints.find((e) => e.endpointId === "ep-local-ollama");
-      expect(ollamaEp?.enabled).toBe(false);
+      const snapshot = gateway.getSnapshot();
+      const ollamaEp = snapshot.endpoints.find((e) => e.endpointId === "ep-local-ollama");
+      expect(ollamaEp).toBeUndefined();
+      expect((snapshot.taskModels ?? []).some((m) => m.id.startsWith("pending:"))).toBe(false);
     } finally {
       if (prev !== undefined) process.env.OLLAMA_BASE_URL = prev;
     }

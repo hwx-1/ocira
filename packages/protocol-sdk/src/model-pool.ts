@@ -425,8 +425,8 @@ export interface LocalDiscoveredModel {
   id: string;
   /** 友好展示名（缺省用 id） */
   label?: string;
-  /** 发现来源：config（本机配置读取）/ service（本地 HTTP 服务探测）/ catalog（应用常见内置模型） */
-  origin: "config" | "service" | "catalog";
+  /** cli 为当前账号的 CLI 清单，service 为本地服务，config 为本机配置。catalog 仅兼容旧引擎。 */
+  origin: "config" | "service" | "cli" | "catalog";
   /** 是否为该应用当前的默认模型 */
   isDefault?: boolean;
   /** 是否已导入到平台模型池 */

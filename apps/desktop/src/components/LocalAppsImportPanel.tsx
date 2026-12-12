@@ -20,7 +20,7 @@ import type {
   LocalDiscoveredModel,
   LocalScanResult
 } from "@myagent/protocol-sdk";
-import { buildPendingLocal } from "../lib/local-model-selection";
+import { buildPendingLocal, localModelChoices } from "../lib/local-model-selection";
 import { daemonRpc } from "../lib/daemon-rpc";
 
 export interface LocalAppsImportPanelProps {
@@ -41,6 +41,7 @@ const CATEGORY_LABEL: Record<LocalAppCategory, string> = {
 };
 
 const ORIGIN_LABEL: Record<LocalDiscoveredModel["origin"], string> = {
+  cli: "账号清单",
   service: "本地服务",
   config: "本机配置",
   catalog: "应用内置"
@@ -134,10 +135,9 @@ export function LocalAppsImportPanel({
     for (const a of agents) {
       if (!a.installed) continue;
       installedCount += 1;
-      const models = a.models ?? [];
+      const models = localModelChoices(a);
       modelCount += models.length;
-      const importedInModels = models.filter((m) => m.imported).length;
-      importedCount += importedInModels > 0 ? importedInModels : a.importedEndpointIds?.length ?? 0;
+      importedCount += models.filter((m) => m.imported).length + Number(a.logicalModelId === `local-${a.kind}`);
     }
     return { installedCount, modelCount, importedCount };
   }, [agents]);
@@ -256,11 +256,10 @@ export function LocalAppsImportPanel({
         {installedAgents.map((agent) => {
           const isOpen = Boolean(expanded[agent.kind]);
           const badge = authBadge(agent.authStatus, agent.category);
-          const models = agent.models ?? [];
-          const importedInApp =
-            models.filter((m) => m.imported).length || (agent.importedEndpointIds?.length ?? 0);
+          const models = localModelChoices(agent);
           const defaultKey = `${agent.kind}:default`;
           const hasDefaultImported = Boolean(agent.logicalModelId && agent.logicalModelId === `local-${agent.kind}`);
+          const importedInApp = models.filter((m) => m.imported).length + Number(hasDefaultImported);
 
           return (
             <div key={agent.kind} className="overflow-hidden rounded-lg border border-line bg-bg">

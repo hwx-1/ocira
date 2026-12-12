@@ -47,6 +47,7 @@ interface SidebarProps {
   onOpenModels: () => void;
   onOpenChat: () => void;
   onOpenGroups: () => void;
+  onNewGroup: () => void;
   onOpenBots: () => void;
   onQuickCreateBot?: (mode: "blank" | "templates" | "import") => void;
   bots: BotInfo[];
@@ -109,7 +110,7 @@ function NavButton({
 export function Sidebar(props: SidebarProps) {
   const {
     tasks, approvals, projects, selectedId, onSelect, onArchiveTask, onNewThread, onOpenExperts, onOpenModels,
-    onOpenChat, onOpenGroups, onOpenBots, onQuickCreateBot, bots, activeBotId, onOpenBot, onOpenPlugins, onOpenMemory,
+    onOpenChat, onOpenGroups, onNewGroup, onOpenBots, onQuickCreateBot, bots, activeBotId, onOpenBot, onOpenPlugins, onOpenMemory,
     onOpenSettings, onAddProject, onRemoveProject, chatActive, groupsActive, settingsActive,
     connState, accountName, nickname, accountChip, busy, onLogout
   } = props;
@@ -263,7 +264,7 @@ export function Sidebar(props: SidebarProps) {
                   onMouseEnter={() => setBotSubmenuOpen(false)}
                   onClick={() => {
                     setBotMenuOpen(false);
-                    onOpenGroups();
+                    onNewGroup();
                   }}
                   className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] text-fg hover:bg-hover"
                 >

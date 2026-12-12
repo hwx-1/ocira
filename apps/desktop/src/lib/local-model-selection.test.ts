@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { LocalAgentInfo, TaskModelOption } from "@myagent/protocol-sdk";
-import { buildPendingLocal } from "./local-model-selection";
+import { buildPendingLocal, localModelChoices, poolChoicesForBot } from "./local-model-selection";
 
 const codex: LocalAgentInfo = {
   kind: "codex", label: "Codex（OpenAI）", installed: true, importable: true,
@@ -10,6 +10,39 @@ const codex: LocalAgentInfo = {
 };
 
 describe("Bot 本机模型选择与导入", () => {
+  it("只列出 Antigravity 当前清单中的型号，展示名和传给 CLI 的 ID 分开", () => {
+    const agent: LocalAgentInfo = {
+      ...codex, kind: "antigravity", label: "Antigravity（Google AI 编辑器）", binPath: "/opt/bin/agy",
+      models: [
+        { id: "pro", origin: "catalog" },
+        { id: "gemini-3.5-flash-lite", origin: "config" },
+        { id: "claude-opus-5-5-low", label: "Claude Opus 5.5 (Low)", origin: "cli" }
+      ]
+    };
+    const choices = localModelChoices(agent);
+    expect(choices.map((m) => m.id)).toEqual(["claude-opus-5-5-low"]);
+    expect(buildPendingLocal(agent, choices[0])).toMatchObject({
+      displayName: "Antigravity · Claude Opus 5.5 (Low)",
+      logicalModelId: "local-antigravity-claude-opus-5-5-low",
+      input: { kind: "antigravity", model: "claude-opus-5-5-low", binPath: "/opt/bin/agy" }
+    });
+    expect(localModelChoices({ ...codex, models: [{ id: "o3", origin: "catalog" }] })).toEqual([]);
+  });
+
+  it("历史本机通道和待激活条目不混入 API Key 或官方分组", () => {
+    const old: TaskModelOption = {
+      id: "ep-local-antigravity-pro", logicalModelId: "local-antigravity-pro", displayName: "Pro",
+      source: "local", actualModelName: "pro", capabilities: ["fast"], enabled: true, available: true
+    };
+    const pool = poolChoicesForBot([
+      old,
+      { ...old, id: "pending:unused", logicalModelId: "unused", source: "byok" },
+      { ...old, id: "ep-personal", logicalModelId: "personal", source: "byok" },
+      { ...old, id: "ep-official", logicalModelId: "official", source: "official" }
+    ]);
+    expect([...pool.keys()]).toEqual(["personal", "official"]);
+  });
+
   it("已接入一个型号时，另一个型号不能沿用它的 ID", () => {
     const selected = buildPendingLocal(codex, { id: "gpt-6.2-sol", origin: "config" });
     expect(selected).toMatchObject({

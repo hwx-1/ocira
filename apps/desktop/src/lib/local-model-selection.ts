@@ -5,6 +5,26 @@ import {
   type TaskModelOption
 } from "@myagent/protocol-sdk";
 
+/** 旧引擎还会返回预置目录、Antigravity 旧会话中的型号，两处入口都只展示有来源的候选。 */
+export function localModelChoices(agent: LocalAgentInfo): LocalDiscoveredModel[] {
+  return (agent.models ?? []).filter((model) =>
+    model.origin !== "catalog" && (agent.kind !== "antigravity" || model.origin === "cli")
+  );
+}
+
+/** 本机型号仅通过扫描结果选择，避免旧通道在 API Key 分组再次出现。 */
+export function poolChoicesForBot(taskModels?: TaskModelOption[] | null): Map<string, TaskModelOption[]> {
+  const result = new Map<string, TaskModelOption[]>();
+  for (const model of taskModels ?? []) {
+    if (model.source === "local" || model.id.startsWith("pending:")) continue;
+    const id = model.logicalModelId ?? model.id;
+    const choices = result.get(id) ?? [];
+    choices.push(model);
+    result.set(id, choices);
+  }
+  return result;
+}
+
 /** CLI 默认项跟随本机配置，具体型号则始终使用该型号的通道，不能借用同应用的另一个 ID。 */
 export function buildPendingLocal(
   agent: LocalAgentInfo,

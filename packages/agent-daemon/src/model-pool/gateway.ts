@@ -45,8 +45,8 @@ import { runProviderTask } from "../model-provider-runtime/task-runner.js";
 import { daemonConfig } from "../config.js";
 import { cloudSession } from "../system/cloud-session.js";
 import { engineSettings } from "../system/settings.js";
-import { resolveImportedCodexPath, type ImportedEndpointRef } from "./local-agents.js";
-import { collectLocalCliText, runLocalCliStream, type LocalCliMessage } from "./local-cli-runner.js";
+import { resolveImportedCodexPath, validateAntigravityModel, type ImportedEndpointRef } from "./local-agents.js";
+import { collectLocalCliText, isAntigravityCli, runLocalCliStream, type LocalCliMessage } from "./local-cli-runner.js";
 import { createOfficialModelFetch } from "./official-fetch.js";
 
 export interface ProviderEndpoint {
@@ -124,8 +124,8 @@ interface StreamWithFallbackParams {
   /** 本机 CLI 会话持久化控制（默认 true 保持无痕，仅用户对话设为 false 同步到客户端） */
   ephemeral?: boolean;
   ociraSessionId?: string;
-  getCliSessionId?: (cliKind: LocalCliKind) => string | undefined;
-  onCliSessionId?: (cliKind: LocalCliKind, sessionId: string) => void;
+  getCliSessionId?: (sessionKey: string) => string | undefined;
+  onCliSessionId?: (sessionKey: string, sessionId: string) => void;
 }
 
 function isProviderRoute(ep: CandidateEndpoint): ep is ProviderRouteEndpoint {
@@ -404,91 +404,6 @@ export class ModelPoolGateway {
   }
 
   private bootstrapDefaultPool() {
-    // ---------- 出厂官方模型目录（展示层）：无 Key 时展示为「待激活」，而非消失 ----------
-    this.registerLogicalModel({
-      id: "claude-sonnet",
-      displayName: "Claude Sonnet (强推理与架构拆解)",
-      capabilities: ["reasoning", "coding", "tool_use"],
-      contextWindow: 200000,
-      fallbackIds: ["deepseek-coder", "gpt-4o", "local-ollama"],
-      builtIn: true,
-      official: true,
-      priceTier: "premium",
-      description: "Anthropic 旗舰推理，复杂架构拆解与重构首选"
-    });
-
-    this.registerLogicalModel({
-      id: "deepseek-coder",
-      displayName: "DeepSeek V3/Coder (主力全栈编码)",
-      capabilities: ["coding", "reasoning", "fast", "tool_use"],
-      contextWindow: 128000,
-      fallbackIds: ["claude-sonnet", "gpt-4o", "local-ollama"],
-      builtIn: true,
-      official: true,
-      priceTier: "low",
-      description: "性价比主力编码模型，日常工程任务首选"
-    });
-
-    this.registerLogicalModel({
-      id: "gpt-4o",
-      displayName: "OpenAI GPT-4o / o3 (通用多模态)",
-      capabilities: ["reasoning", "coding", "vision", "tool_use"],
-      contextWindow: 128000,
-      fallbackIds: ["claude-sonnet", "deepseek-coder"],
-      builtIn: true,
-      official: true,
-      priceTier: "standard",
-      description: "OpenAI 通用多模态，支持图像理解"
-    });
-
-    this.registerLogicalModel({
-      id: "local-ollama",
-      displayName: "本地 Ollama 离线免费模型",
-      capabilities: ["fast", "coding", "reasoning"],
-      contextWindow: 32000,
-      fallbackIds: [],
-      builtIn: true,
-      official: true,
-      priceTier: "free",
-      description: "本地离线推理，零成本、数据不出机，需安装 Ollama"
-    });
-
-    this.registerLogicalModel({
-      id: "glm-flash",
-      displayName: "智谱 GLM-4-Flash (免费档)",
-      capabilities: ["fast", "coding", "tool_use"],
-      contextWindow: 128000,
-      fallbackIds: ["local-ollama"],
-      builtIn: true,
-      official: true,
-      priceTier: "free",
-      description: "智谱免费模型，填 Key 即零成本使用，适合日常对话与轻量任务"
-    });
-
-    this.registerLogicalModel({
-      id: "kimi-k2",
-      displayName: "Moonshot Kimi K2 (长上下文编码)",
-      capabilities: ["coding", "reasoning", "fast", "tool_use"],
-      contextWindow: 256000,
-      fallbackIds: ["deepseek-coder", "local-ollama"],
-      builtIn: true,
-      official: true,
-      priceTier: "low",
-      description: "月之暗面 K2，超长上下文与 Agent 编码能力强"
-    });
-
-    this.registerLogicalModel({
-      id: "qwen-coder",
-      displayName: "通义千问 Coder (阿里云百炼)",
-      capabilities: ["coding", "fast", "tool_use"],
-      contextWindow: 256000,
-      fallbackIds: ["deepseek-coder", "local-ollama"],
-      builtIn: true,
-      official: true,
-      priceTier: "low",
-      description: "通义 Qwen3-Coder，国内访问稳定，编码性价比高"
-    });
-
     // 用户自定义逻辑模型（持久化），可覆盖内置同名之外的任意 ID
     for (const row of daemonDb.listLogicalModels()) {
       try {
@@ -511,6 +426,16 @@ export class ModelPoolGateway {
     }
 
     if (process.env.ANTHROPIC_API_KEY) {
+      this.registerLogicalModel({
+        id: "claude-sonnet",
+        displayName: "Claude Sonnet",
+        capabilities: ["reasoning", "coding", "tool_use"],
+        contextWindow: 200000,
+        fallbackIds: [],
+        builtIn: true,
+        official: true,
+        priceTier: "premium"
+      });
       this.registerEndpoint({
         endpointId: "ep-env-anthropic",
         logicalModelId: "claude-sonnet",
@@ -526,6 +451,16 @@ export class ModelPoolGateway {
     }
 
     if (process.env.DEEPSEEK_API_KEY) {
+      this.registerLogicalModel({
+        id: "deepseek-coder",
+        displayName: "DeepSeek V3/Coder",
+        capabilities: ["coding", "reasoning", "fast", "tool_use"],
+        contextWindow: 128000,
+        fallbackIds: [],
+        builtIn: true,
+        official: true,
+        priceTier: "low"
+      });
       this.registerEndpoint({
         endpointId: "ep-env-deepseek",
         logicalModelId: "deepseek-coder",
@@ -542,6 +477,16 @@ export class ModelPoolGateway {
     }
 
     if (process.env.OPENAI_API_KEY) {
+      this.registerLogicalModel({
+        id: "gpt-4o",
+        displayName: "OpenAI GPT-4o",
+        capabilities: ["reasoning", "coding", "vision", "tool_use"],
+        contextWindow: 128000,
+        fallbackIds: [],
+        builtIn: true,
+        official: true,
+        priceTier: "standard"
+      });
       this.registerEndpoint({
         endpointId: "ep-env-openai",
         logicalModelId: "gpt-4o",
@@ -557,20 +502,31 @@ export class ModelPoolGateway {
       });
     }
 
-    this.registerEndpoint({
-      endpointId: "ep-local-ollama",
-      logicalModelId: "local-ollama",
-      providerType: "openai-compatible",
-      baseUrl: process.env.OLLAMA_BASE_URL || "http://127.0.0.1:11434/v1",
-      actualModelName: process.env.OLLAMA_MODEL || "qwen2.5-coder:7b",
-      apiKey: "ollama",
-      weight: 5,
-      // 未显式配置 OLLAMA_BASE_URL 时默认禁用，避免向未启动的 127.0.0.1:11434 发请求触发 ECONNREFUSED
-      enabled: Boolean(process.env.OLLAMA_BASE_URL),
-      circuitOpenUntil: 0,
-      consecutiveFailures: 0,
-      official: true
-    });
+    if (process.env.OLLAMA_BASE_URL) {
+      this.registerLogicalModel({
+        id: "local-ollama",
+        displayName: "本地 Ollama",
+        capabilities: ["fast", "coding", "reasoning"],
+        contextWindow: 32000,
+        fallbackIds: [],
+        builtIn: true,
+        official: true,
+        priceTier: "free"
+      });
+      this.registerEndpoint({
+        endpointId: "ep-local-ollama",
+        logicalModelId: "local-ollama",
+        providerType: "openai-compatible",
+        baseUrl: process.env.OLLAMA_BASE_URL,
+        actualModelName: process.env.OLLAMA_MODEL || "qwen2.5-coder:7b",
+        apiKey: "ollama",
+        weight: 5,
+        enabled: true,
+        circuitOpenUntil: 0,
+        consecutiveFailures: 0,
+        official: true
+      });
+    }
 
     const persisted = daemonDb.listPersistedEndpoints();
     for (const row of persisted) {
@@ -810,7 +766,7 @@ export class ModelPoolGateway {
   }
 
   /** Orca 式一键接入：把本机已安装的 AI CLI 或本地模型服务（Ollama / LM Studio / OpenClaw 等）注册为逻辑模型 + 通道 */
-  public importLocalAgent(rawInput: unknown): ModelPoolSnapshot {
+  public async importLocalAgent(rawInput: unknown): Promise<ModelPoolSnapshot> {
     const parsed = ImportLocalAgentInputSchema.parse(rawInput);
     const mode = parsed.importMode ?? (parsed.baseUrl?.trim() ? "openai-local" : "local-cli");
     const appMeta: Record<string, { label: string; contextWindow: number }> = {
@@ -826,6 +782,14 @@ export class ModelPoolGateway {
     };
     const meta = appMeta[parsed.kind] ?? { label: parsed.kind, contextWindow: 128_000 };
     const { logicalModelId, endpointId, actualModelName } = buildLocalModelIds(parsed.kind, parsed.model);
+    if (mode === "local-cli" && parsed.kind === "antigravity" && actualModelName !== "default") {
+      await validateAntigravityModel(parsed.binPath!.trim(), actualModelName);
+    }
+    // 长 ID 截断或不同分隔符可能产生相同的逻辑 ID，不能覆盖其他 Bot 绑定的型号。
+    const existing = this.endpoints.find((ep) => ep.endpointId === endpointId);
+    if (existing && existing.actualModelName !== actualModelName) {
+      throw new Error("本机模型 ID 与已导入的其他型号冲突，请检查模型池");
+    }
     const displayName =
       parsed.displayName?.trim() ||
       (actualModelName === "default" ? `${meta.label}（本机默认）` : `${meta.label} · ${actualModelName}`);
@@ -1279,8 +1243,8 @@ export class ModelPoolGateway {
       abortSignal?: AbortSignal;
       ephemeral?: boolean;
       ociraSessionId?: string;
-      getCliSessionId?: (cliKind: LocalCliKind) => string | undefined;
-      onCliSessionId?: (cliKind: LocalCliKind, sessionId: string) => void;
+      getCliSessionId?: (sessionKey: string) => string | undefined;
+      onCliSessionId?: (sessionKey: string, sessionId: string) => void;
     }
   ) {
     if (!ep.extraConfig?.cliKind || !ep.extraConfig?.cliPath) {
@@ -1288,6 +1252,9 @@ export class ModelPoolGateway {
     }
     const cliKind = ep.extraConfig.cliKind;
     const ephemeral = params.ephemeral ?? true;
+    // agy 和桌面 agentapi 的会话互不相通，切换具体型号也不能沿用另一型号的会话。
+    const sessionKey = cliKind === "antigravity" && isAntigravityCli(ep.extraConfig.cliPath)
+      ? `agy:${ep.endpointId}` : cliKind;
     return {
       cliKind,
       cliPath: cliKind === "codex" && ep.extraConfig.localAppKind === "codex"
@@ -1299,8 +1266,8 @@ export class ModelPoolGateway {
       abortSignal: params.abortSignal,
       ephemeral,
       ociraSessionId: ephemeral ? undefined : params.ociraSessionId,
-      cliSessionId: ephemeral ? undefined : params.getCliSessionId?.(cliKind),
-      onSessionId: ephemeral ? undefined : (sid: string) => params.onCliSessionId?.(cliKind, sid)
+      cliSessionId: ephemeral ? undefined : params.getCliSessionId?.(sessionKey),
+      onSessionId: ephemeral ? undefined : (sid: string) => params.onCliSessionId?.(sessionKey, sid)
     };
   }
 

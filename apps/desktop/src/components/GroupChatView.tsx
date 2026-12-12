@@ -90,6 +90,8 @@ const SECONDARY_BTN =
 
 interface GroupChatViewProps {
   collab: CollabApi;
+  creation: { botId?: string } | null;
+  setCreation: (options: { botId?: string } | null) => void;
   projects: ProjectInfo[];
   approvals: ApprovalItem[];
   approvalBusy: Record<string, "approve" | "reject">;
@@ -140,14 +142,13 @@ interface MentionOption {
 }
 
 /** Orca Bot Group 式群聊：支持「轻量多 Bot 讨论」与「独立 worktree 并行派活」双模式 */
-export function GroupChatView({ collab, projects, approvals, approvalBusy, onResolve, onOpenTask, disabled }: GroupChatViewProps) {
+export function GroupChatView({ collab, creation, setCreation, projects, approvals, approvalBusy, onResolve, onOpenTask, disabled }: GroupChatViewProps) {
   const { prefs } = usePrefs();
   const [activeId, setActiveId] = useState<string | null>(null);
   const [mode, setMode] = useState<"chat" | "runs">("chat");
   const [groupView, setGroupView] = useState<"messages" | "visual" | "board">("messages");
   const [sendMode, setSendMode] = useState<"chat" | "task" | "board">("chat");
   const [showProgress, setShowProgress] = useState(true);
-  const [creating, setCreating] = useState(false);
   const [membersOpen, setMembersOpen] = useState(false);
   const [renaming, setRenaming] = useState(false);
   const [renameDraft, setRenameDraft] = useState("");
@@ -520,7 +521,7 @@ export function GroupChatView({ collab, projects, approvals, approvalBusy, onRes
           </button>
         </div>
         {mode === "chat" && (
-          <button type="button" className={`${PRIMARY_BTN} mx-2.5 mt-2.5`} onClick={() => setCreating(true)}>
+          <button type="button" className={`${PRIMARY_BTN} mx-2.5 mt-2.5`} onClick={() => setCreation({})}>
             <Plus size={14} />
             新建群聊
           </button>
@@ -990,7 +991,7 @@ export function GroupChatView({ collab, projects, approvals, approvalBusy, onRes
               <p className="m-0 max-w-[400px] text-xs leading-[1.7]">
                 先创建不同角色的 Bot，再把它们拉进同一个群聊：既可以随时轻量讨论方案，也能一键派发独立 worktree 并行开工。
               </p>
-              <button type="button" className={`${PRIMARY_BTN} mt-2`} onClick={() => setCreating(true)}>
+              <button type="button" className={`${PRIMARY_BTN} mt-2`} onClick={() => setCreation({})}>
                 <Plus size={14} /> 新建群聊
               </button>
             </div>
@@ -998,14 +999,18 @@ export function GroupChatView({ collab, projects, approvals, approvalBusy, onRes
         </div>
       )}
 
-      {creating && (
+      {creation && (
         <GroupCreateDialog
           bots={collab.bots}
+          initialBotId={creation.botId}
           projects={projects}
-          onClose={() => setCreating(false)}
+          onClose={() => setCreation(null)}
           onCreate={async ({ name, projectPath, memberIds }) => {
             const g = await collab.createGroup({ name, projectPath, isolation: "worktree", memberIds });
-            setCreating(false);
+            setCreation(null);
+            setMode("chat");
+            setGroupView("messages");
+            setSendMode("chat");
             setActiveId(g.id);
           }}
         />

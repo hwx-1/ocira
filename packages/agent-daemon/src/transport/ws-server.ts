@@ -2075,7 +2075,7 @@ export class DaemonControlHub {
             const res = await scanLocalAgents(modelPool.getImportedLocalEndpoints());
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: res }));
           } else if (method === "local.importAgent") {
-            const snap = modelPool.importLocalAgent(params);
+            const snap = await modelPool.importLocalAgent(params);
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: snap }));
             this.broadcast({ type: "models.updated" });
           } else if (method === "local.unimportAgent") {

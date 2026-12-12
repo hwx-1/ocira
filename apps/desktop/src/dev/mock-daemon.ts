@@ -229,12 +229,7 @@ const taskModels: TaskModelOption[] = [
     logicalModelId: "deepseek-v3",
     upstreamModelIds: ["deepseek-v4.1-flash"],
     capabilities: ["vision", "tool_use", "structured_output"], priceTier: "standard", enabled: true, available: true,
-    pricing: { input_per_1k: 2, output_per_1k: 8 } },
-  // 目录层「待激活」：内置模型还没配通道时的展示（禁选 + 引导去模型池配 Key）
-  { id: "pending:glm-flash", displayName: "GLM-4 Flash", source: "official", actualModelName: "glm-flash",
-    logicalModelId: "glm-flash",
-    capabilities: ["fast"], priceTier: "free", enabled: false, available: false,
-    unavailableReason: "待激活：去模型池配 Key" }
+    pricing: { input_per_1k: 2, output_per_1k: 8 } }
 ];
 
 const snapshot = {
@@ -1043,7 +1038,7 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
     case "local.scanAgents": {
       const isImported = (kind: string, modelId: string) => {
         const { endpointId: epId } = buildLocalModelIds(kind, modelId);
-        const hit = taskModels.find((m) => m.id === epId || (m.source === "local" && m.actualModelName === modelId));
+        const hit = taskModels.find((m) => m.source === "local" && m.id === epId && m.actualModelName === modelId);
         return hit ? { imported: true, endpointId: hit.id, logicalModelId: hit.logicalModelId ?? hit.id } : {};
       };
       return {
@@ -1067,8 +1062,7 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
             importMode: "local-cli",
             importHint: "复用本机 Claude Code 订阅登录，无需填写 API Key",
             models: [
-              { id: "claude-sonnet-4-6", label: "Claude Sonnet 4.6", origin: "config", isDefault: true, ...isImported("claude-code", "claude-sonnet-4-6") },
-              { id: "claude-opus-4-6", label: "Claude Opus 4.6", origin: "catalog", ...isImported("claude-code", "claude-opus-4-6") }
+              { id: "claude-sonnet-4-6", label: "Claude Sonnet 4.6", origin: "config", isDefault: true, ...isImported("claude-code", "claude-sonnet-4-6") }
             ]
           },
           {
@@ -1086,8 +1080,7 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
             importMode: "local-cli",
             importHint: "复用本机 Codex CLI / ChatGPT 订阅登录，无需填写 API Key",
             models: [
-              { id: "gpt-5.4", label: "GPT-5.4", origin: "config", isDefault: true, ...isImported("codex", "gpt-5.4") },
-              { id: "gpt-5.3-codex", label: "GPT-5.3 Codex", origin: "catalog", ...isImported("codex", "gpt-5.3-codex") }
+              { id: "gpt-5.4", label: "GPT-5.4", origin: "config", isDefault: true, ...isImported("codex", "gpt-5.4") }
             ]
           },
           {
@@ -1121,10 +1114,7 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
             importable: false,
             importMode: "detect-only",
             importHint: "Trae 桌面端内置云模型不提供无头 CLI 通道；可查看其模型并按需通过 API Key 接入",
-            models: [
-              { id: "claude-3-7-sonnet", label: "Claude 3.7 Sonnet", origin: "catalog" },
-              { id: "deepseek-r1", label: "DeepSeek-R1", origin: "catalog" }
-            ]
+            models: []
           },
           {
             kind: "doubao",
@@ -1139,10 +1129,7 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
             importable: false,
             importMode: "detect-only",
             importHint: "豆包桌面端不提供无头 CLI 通道；如需在平台内调用豆包模型，可使用火山方舟 API Key 接入",
-            models: [
-              { id: "doubao-1-5-pro-32k", label: "Doubao 1.5 Pro", origin: "catalog" },
-              { id: "doubao-1-5-thinking-pro", label: "Doubao 1.5 Thinking Pro", origin: "catalog" }
-            ]
+            models: []
           },
           {
             kind: "antigravity",
@@ -1152,14 +1139,15 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
             appPath: "/Applications/Antigravity.app",
             version: "2.0.0",
             authStatus: "logged_in",
-            authHint: "检测到 Antigravity 本机配置与登录环境",
-            configPaths: ["~/.gemini/antigravity"],
-            importable: false,
-            importMode: "detect-only",
-            importHint: "已识别 Antigravity 环境与模型；如需无头调用 Google 模型可安装并导入 Gemini CLI",
+            authHint: "已通过 agy models 读取账号模型",
+            binPath: "/Users/demo/.local/bin/agy",
+            configPaths: [],
+            importable: true,
+            importMode: "local-cli",
+            importHint: "通过 Antigravity CLI 读取当前账号模型，实际调用受账号额度限制",
             models: [
-              { id: "gemini-2.5-pro", label: "Gemini 2.5 Pro", origin: "catalog" },
-              { id: "gemini-2.5-flash", label: "Gemini 2.5 Flash", origin: "catalog" }
+              { id: "gemini-4-neon-low", label: "Gemini 4 Neon (Low)", origin: "cli", ...isImported("antigravity", "gemini-4-neon-low") },
+              { id: "claude-opus-5-5-medium", label: "Claude Opus 5.5 (Medium)", origin: "cli", ...isImported("antigravity", "claude-opus-5-5-medium") }
             ]
           }
         ]

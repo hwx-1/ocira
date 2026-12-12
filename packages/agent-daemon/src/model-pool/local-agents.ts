@@ -34,11 +34,6 @@ export interface ImportedEndpointRef {
   localAppKind?: string;
 }
 
-interface CatalogModel {
-  id: string;
-  label?: string;
-}
-
 interface AgentSpec {
   kind: string;
   label: string;
@@ -53,8 +48,6 @@ interface AgentSpec {
   extraLocations: string[];
   /** 桌面端应用安装路径（macOS .app / Windows .exe / Linux 可执行路径） */
   appLocations?: string[];
-  /** 应用常见内置模型目录（当已安装但配置文件未显式列出全部模型时补充） */
-  catalogModels?: CatalogModel[];
 }
 
 const HOME = os.homedir();
@@ -125,11 +118,6 @@ const AGENT_SPECS: AgentSpec[] = [
     appLocations: [
       ...macAppPaths("Claude.app"),
       ...winLocalAppPaths("AnthropicClaude\\Claude.exe")
-    ],
-    catalogModels: [
-      { id: "claude-opus-4-6", label: "Claude Opus 4.6" },
-      { id: "claude-sonnet-4-6", label: "Claude Sonnet 4.6" },
-      { id: "claude-haiku-4-5", label: "Claude Haiku 4.5" }
     ]
   },
   {
@@ -150,12 +138,6 @@ const AGENT_SPECS: AgentSpec[] = [
     appLocations: [
       ...macAppPaths("ChatGPT.app", "Codex.app"),
       ...winLocalAppPaths("Programs\\Codex\\Codex.exe")
-    ],
-    catalogModels: [
-      { id: "gpt-5.4", label: "GPT-5.4" },
-      { id: "gpt-5.3-codex", label: "GPT-5.3 Codex" },
-      { id: "o3", label: "o3" },
-      { id: "o4-mini", label: "o4-mini" }
     ]
   },
   {
@@ -175,12 +157,6 @@ const AGENT_SPECS: AgentSpec[] = [
     appLocations: [
       ...macAppPaths("Trae.app", "Trae CN.app"),
       ...winLocalAppPaths("Programs\\Trae\\Trae.exe", "Programs\\Trae CN\\Trae CN.exe")
-    ],
-    catalogModels: [
-      { id: "claude-3-7-sonnet", label: "Claude 3.7 Sonnet" },
-      { id: "gpt-4o", label: "GPT-4o" },
-      { id: "deepseek-r1", label: "DeepSeek-R1" },
-      { id: "gemini-2.5-pro", label: "Gemini 2.5 Pro" }
     ]
   },
   {
@@ -193,39 +169,25 @@ const AGENT_SPECS: AgentSpec[] = [
     appLocations: [
       ...macAppPaths("Doubao.app", "豆包.app"),
       ...winLocalAppPaths("Doubao\\Doubao.exe", "Programs\\Doubao\\Doubao.exe")
-    ],
-    catalogModels: [
-      { id: "doubao-1-5-pro-32k", label: "Doubao 1.5 Pro" },
-      { id: "doubao-1-5-thinking-pro", label: "Doubao 1.5 Thinking Pro" },
-      { id: "deepseek-r1", label: "DeepSeek-R1（豆包内置）" }
     ]
   },
   {
     kind: "antigravity",
     label: "Antigravity（Google AI 编辑器）",
     category: "editor",
-    // agentapi 是 language server 的子命令：优先用 agentapi 入口（PATH shim / 用户 wrapper），
-    // 其次是应用内置 language_server（执行器会自动补 agentapi 子命令），agy 仅作最后兜底。
-    binName: "agentapi",
+    // agy models 与实际对话共用同一个 CLI 和登录态。只装了桌面端时可沿用 agentapi 默认模型。
+    binName: "agy",
     probeBinVersion: false,
     importMode: "local-cli",
-    importHint: "复用本机 Antigravity 登录态与额度（agentapi 通道），直接支持对话",
+    importHint: "通过 Antigravity CLI 读取当前账号模型，实际调用受账号额度限制",
     extraLocations: [
-      path.join(HOME, ".gemini", "antigravity", "bin", "agentapi"),
-      path.join(HOME, ".gemini", "bin", "agentapi"),
-      ...macAppPaths("Antigravity.app").map((app) => path.join(app, "Contents", "Resources", "bin", "language_server")),
       path.join(HOME, ".gemini", "antigravity", "bin", "agy"),
-      path.join(HOME, ".local", "bin", "agy")
+      path.join(HOME, ".gemini", "bin", "agy"),
+      ...macAppPaths("Antigravity.app").map((app) => path.join(app, "Contents", "Resources", "bin", "agy"))
     ],
     appLocations: [
       ...macAppPaths("Antigravity.app"),
       ...winLocalAppPaths("Programs\\Antigravity\\Antigravity.exe")
-    ],
-    // agentapi --model 只接受三档别名或具体 model_id；具体型号由 transcript 真实发现
-    catalogModels: [
-      { id: "pro", label: "Antigravity Pro" },
-      { id: "flash", label: "Antigravity Flash" },
-      { id: "flash_lite", label: "Antigravity Flash Lite" }
     ]
   },
   {
@@ -261,12 +223,6 @@ const AGENT_SPECS: AgentSpec[] = [
     appLocations: [
       ...macAppPaths("Cursor.app"),
       ...winLocalAppPaths("Programs\\cursor\\Cursor.exe")
-    ],
-    catalogModels: [
-      { id: "claude-sonnet-4-6", label: "Claude Sonnet 4.6" },
-      { id: "gpt-4o", label: "GPT-4o" },
-      { id: "o3-mini", label: "o3-mini" },
-      { id: "cursor-small", label: "Cursor Small" }
     ]
   },
   {
@@ -283,12 +239,6 @@ const AGENT_SPECS: AgentSpec[] = [
     appLocations: [
       ...macAppPaths("Windsurf.app"),
       ...winLocalAppPaths("Programs\\Windsurf\\Windsurf.exe")
-    ],
-    catalogModels: [
-      { id: "swe-1", label: "SWE-1" },
-      { id: "claude-sonnet-4-6", label: "Claude Sonnet 4.6" },
-      { id: "gpt-4o", label: "GPT-4o" },
-      { id: "gemini-2.5-pro", label: "Gemini 2.5 Pro" }
     ]
   },
   {
@@ -299,11 +249,7 @@ const AGENT_SPECS: AgentSpec[] = [
     probeBinVersion: true,
     importMode: "local-cli",
     importHint: "复用本机 Gemini CLI 的 Google 登录态，无需填写 API Key",
-    extraLocations: [path.join(HOME, ".gemini", "bin", "gemini")],
-    catalogModels: [
-      { id: "gemini-2.5-pro", label: "Gemini 2.5 Pro" },
-      { id: "gemini-2.5-flash", label: "Gemini 2.5 Flash" }
-    ]
+    extraLocations: [path.join(HOME, ".gemini", "bin", "gemini")]
   },
   {
     kind: "opencode",
@@ -329,9 +275,6 @@ const AGENT_SPECS: AgentSpec[] = [
       path.join(HOME, ".kimi", "bin", "kimi"),
       path.join(HOME, ".local", "bin", "kimi"),
       path.join(appSupport("orca", "agent-runtimes"), "kimi", "*", "kimi")
-    ],
-    catalogModels: [
-      { id: "kimi-k2-0905-preview", label: "Kimi K2" }
     ]
   },
   {
@@ -342,10 +285,7 @@ const AGENT_SPECS: AgentSpec[] = [
     probeBinVersion: true,
     importMode: "detect-only",
     importHint: "已检测到 Qwen Code；如需在平台内调用可使用通义千问 API Key 接入",
-    extraLocations: [],
-    catalogModels: [
-      { id: "qwen3-coder-plus", label: "Qwen3 Coder Plus" }
-    ]
+    extraLocations: []
   },
   {
     kind: "aider",
@@ -467,7 +407,7 @@ function escapeRegExp(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-function findBinary(spec: AgentSpec): string | undefined {
+function findBinary(spec: Pick<AgentSpec, "binName" | "extraLocations">): string | undefined {
   if (!spec.binName) return undefined;
   const exeSuffixes = IS_WIN ? [".exe", ".cmd", ".bat", ""] : [""];
   // 1) PATH 优先（用户当前 shell 的默认选择）
@@ -556,50 +496,6 @@ function readTextSafe(filePath: string): string | undefined {
   } catch {
     return undefined;
   }
-}
-
-/** transcript 体积上限：只解析会话日志里的模型字段，超大文件直接跳过 */
-const ANTIGRAVITY_TRANSCRIPT_MAX_BYTES = 8 * 1024 * 1024;
-
-/** 纯函数：从 Antigravity transcript.jsonl 文本中提取真实使用过的模型 ID（latest = 最后一条事件的模型） */
-export function parseAntigravityTranscriptModels(text: string): { models: string[]; latest?: string } {
-  const seen = new Set<string>();
-  const models: string[] = [];
-  let latest: string | undefined;
-  for (const raw of text.split(/\r?\n/)) {
-    const line = raw.trim();
-    if (!line || !line.includes('"model"')) continue;
-    try {
-      const evt = JSON.parse(line) as { model?: unknown };
-      const id = typeof evt.model === "string" ? evt.model.trim() : "";
-      if (!id) continue;
-      latest = id;
-      if (seen.has(id)) continue;
-      seen.add(id);
-      models.push(id);
-    } catch {
-      /* 忽略未写完的最后一行 */
-    }
-  }
-  return { models, latest };
-}
-
-/** 最近的会话 transcript（按会话目录修改时间降序，最多 limit 个） */
-function recentAntigravityTranscripts(brainDir: string, limit: number): string[] {
-  const dirs = safeReaddir(brainDir)
-    .map((name) => path.join(brainDir, name))
-    .map((dir) => {
-      try {
-        const stat = fs.statSync(dir);
-        return stat.isDirectory() ? { dir, mtime: stat.mtimeMs } : null;
-      } catch {
-        return null;
-      }
-    })
-    .filter((item): item is { dir: string; mtime: number } => item !== null)
-    .sort((a, b) => b.mtime - a.mtime)
-    .slice(0, limit);
-  return dirs.map(({ dir }) => path.join(dir, ".system_generated", "logs", "transcript.jsonl")).filter(pathExists);
 }
 
 /** 纯函数：解析 Codex config.toml 中的模型配置（默认模型 + profiles） */
@@ -730,45 +626,32 @@ export function parseOpenClawConfig(config: Record<string, any>): {
   return { defaultModel, models, gatewayPort, hasProviderAuth };
 }
 
-/** 合并配置/服务/内置目录模型，去重并保留最高优先级来源 */
+/** 仅合并本机实际返回的型号。CLI / 服务的结果优先于配置文件。 */
 export function mergeDiscoveredModels(
   discovered: LocalDiscoveredModel[],
-  catalog: CatalogModel[] | undefined,
   defaultModel?: string
 ): LocalDiscoveredModel[] {
+  const rank = { service: 0, cli: 0, config: 1, catalog: 2 };
   const byId = new Map<string, LocalDiscoveredModel>();
   for (const item of discovered) {
     const id = item.id.trim();
-    if (!id) continue;
+    if (!id || item.origin === "catalog") continue;
     const prev = byId.get(id);
     if (!prev) {
       byId.set(id, { ...item, id, isDefault: item.isDefault || id === defaultModel });
     } else {
+      const [first, second] = rank[item.origin] < rank[prev.origin] ? [item, prev] : [prev, item];
       byId.set(id, {
-        ...prev,
-        label: prev.label || item.label,
+        ...first, id,
+        label: first.label || second.label,
         isDefault: Boolean(prev.isDefault || item.isDefault || id === defaultModel),
-        baseUrl: prev.baseUrl || item.baseUrl,
-        providerType: prev.providerType || item.providerType
+        baseUrl: first.baseUrl || second.baseUrl,
+        providerType: first.providerType || second.providerType
       });
-    }
-  }
-  for (const c of catalog || []) {
-    if (!byId.has(c.id)) {
-      byId.set(c.id, {
-        id: c.id,
-        label: c.label,
-        origin: "catalog",
-        isDefault: c.id === defaultModel
-      });
-    } else {
-      const existing = byId.get(c.id)!;
-      if (!existing.label && c.label) existing.label = c.label;
     }
   }
   return Array.from(byId.values()).sort((a, b) => {
     if (a.isDefault !== b.isDefault) return a.isDefault ? -1 : 1;
-    const rank = { service: 0, config: 1, catalog: 2 };
     return rank[a.origin] - rank[b.origin];
   });
 }
@@ -782,7 +665,6 @@ interface ProbeResult {
   baseUrl?: string;
   overrideImportMode?: LocalAppImportMode;
   overrideImportHint?: string;
-  overrideCatalog?: CatalogModel[];
 }
 
 async function probeClaudeAuth(): Promise<ProbeResult> {
@@ -1074,13 +956,6 @@ function probeTrae(appPath?: string): ProbeResult {
     }
   }
 
-  const cnCatalog: CatalogModel[] = [
-    { id: "doubao-1-5-pro-32k", label: "Doubao 1.5 Pro" },
-    { id: "deepseek-r1", label: "DeepSeek-R1" },
-    { id: "deepseek-v3", label: "DeepSeek-V3" },
-    { id: "qwen-2.5-max", label: "Qwen 2.5 Max" }
-  ];
-
   return {
     authStatus: hasStorage ? "logged_in" : "unknown",
     authHint: hasStorage
@@ -1090,8 +965,7 @@ function probeTrae(appPath?: string): ProbeResult {
       : undefined,
     defaultModel: discoveredModels[0]?.id,
     configPaths,
-    discoveredModels,
-    overrideCatalog: isCn ? cnCatalog : undefined
+    discoveredModels
   };
 }
 
@@ -1112,63 +986,65 @@ function probeDoubao(): ProbeResult {
   };
 }
 
-function probeAntigravity(): ProbeResult {
-  const configPaths: string[] = [];
-  const discoveredModels: LocalDiscoveredModel[] = [];
-  let hasState = false;
-  let defaultModel: string | undefined;
+function findAntigravityAgentApi(): string | undefined {
+  return findBinary({
+    binName: "agentapi",
+    extraLocations: [
+      path.join(HOME, ".gemini", "antigravity", "bin", "agentapi"),
+      path.join(HOME, ".gemini", "bin", "agentapi"),
+      ...macAppPaths("Antigravity.app").map((app) => path.join(app, "Contents", "Resources", "bin", "language_server"))
+    ]
+  });
+}
 
-  const agyDir = path.join(HOME, ".gemini", "antigravity");
-  if (pathExists(agyDir)) {
-    configPaths.push(agyDir);
-    hasState = true;
+/** agy models 每行返回 ID 和展示名。只解析表格行，保留型号中的推理档位。 */
+export function parseAntigravityModels(stdout: string): LocalDiscoveredModel[] {
+  const models: LocalDiscoveredModel[] = [];
+  const seen = new Set<string>();
+  for (const line of stdout.split(/\r?\n/)) {
+    const fields = line.split("\t");
+    if (fields.length !== 2) continue;
+    const [id, label] = fields.map((s) => s.trim());
+    if (!/^[a-zA-Z0-9][a-zA-Z0-9._/-]*$/.test(id) || !label || seen.has(id)) continue;
+    if (/^(id|model|auto|default|MODEL_PLACEHOLDER_.*)$/i.test(id)) continue;
+    seen.add(id);
+    models.push({ id, label, origin: "cli" });
   }
+  return models;
+}
 
-  // 真实模型发现：Antigravity 把每次会话实际使用的 model_id 写在 transcript 事件里，
-  // 这是本机唯一能拿到「当前版本到底能用哪些模型」的来源（agentapi 没有 models 接口）。
-  const brainDir = path.join(agyDir, "brain");
-  if (pathExists(brainDir)) {
-    configPaths.push(brainDir);
-    const seen = new Set<string>();
-    for (const transcript of recentAntigravityTranscripts(brainDir, 20)) {
-      try {
-        if (fs.statSync(transcript).size > ANTIGRAVITY_TRANSCRIPT_MAX_BYTES) continue;
-      } catch {
-        continue;
-      }
-      const text = readTextSafe(transcript);
-      if (!text) continue;
-      const { models, latest } = parseAntigravityTranscriptModels(text);
-      // 最新会话里最后一条事件的模型即当前实际在用的模型
-      if (latest && !defaultModel) defaultModel = latest;
-      for (const id of models) {
-        if (seen.has(id)) continue;
-        seen.add(id);
-        discoveredModels.push({ id, origin: "config", isDefault: id === defaultModel });
-      }
-    }
-  }
+// 同时打开多个选择器只启动一次查询。刷新、导入时重新核对账号，不读取过去的会话。
+const pendingAgyLists = new Map<string, Promise<LocalDiscoveredModel[]>>();
+function listAntigravityModels(cli: string): Promise<LocalDiscoveredModel[]> {
+  const pending = pendingAgyLists.get(cli);
+  if (pending) return pending;
+  const query = execCapture(cli, ["models"], 8_000)
+    .then(({ ok, stdout }) => ok ? parseAntigravityModels(stdout) : [])
+    .finally(() => pendingAgyLists.delete(cli));
+  pendingAgyLists.set(cli, query);
+  return query;
+}
 
-  const userSettingsPath = path.join(appSupport("Antigravity"), "User", "settings.json");
-  const userSettings = readJsonSafe(userSettingsPath);
-  if (userSettings) {
-    configPaths.push(userSettingsPath);
-    hasState = true;
-    for (const id of extractEditorSettingsModels(userSettings)) {
-      discoveredModels.push({ id, origin: "config" });
-    }
+export async function validateAntigravityModel(binPath: string, model: string): Promise<void> {
+  const cli = findBinary(AGENT_SPECS.find((spec) => spec.kind === "antigravity")!);
+  if (!cli || cli !== binPath) throw new Error("Antigravity CLI 路径已变更，请重新扫描本机应用");
+  const models = await listAntigravityModels(cli);
+  if (!models.length) throw new Error("无法获取 Antigravity 账号模型，请检查 agy 登录状态和网络后重新扫描");
+  if (!models.some((m) => m.id === model)) {
+    throw new Error("当前 Antigravity 账号未列出该模型，请重新扫描并选择其他型号");
   }
-  const geminiOauth = path.join(HOME, ".gemini", "oauth_creds.json");
-  if (pathExists(geminiOauth)) {
-    configPaths.push(geminiOauth);
-    hasState = true;
-  }
+}
 
+async function probeAntigravity(cli?: string, binPath?: string): Promise<ProbeResult> {
+  const discoveredModels = cli ? await listAntigravityModels(cli) : [];
+  const hint = !cli
+    ? binPath ? "仅支持桌面端默认模型。安装并登录 agy 后可选择具体型号" : "请安装并登录 Antigravity CLI（agy）后重新扫描"
+    : "无法获取账号模型，请检查 agy 登录状态和网络后重新扫描";
   return {
-    authStatus: hasState ? "logged_in" : "unknown",
-    authHint: hasState ? "检测到 Antigravity 本机配置与登录环境" : undefined,
-    defaultModel: defaultModel ?? discoveredModels[0]?.id,
-    configPaths,
+    authStatus: discoveredModels.length ? "logged_in" : "unknown",
+    authHint: discoveredModels.length ? "已通过 agy models 读取账号模型" : hint,
+    overrideImportHint: discoveredModels.length ? undefined : hint,
+    configPaths: [],
     discoveredModels
   };
 }
@@ -1484,13 +1360,7 @@ function matchImportedEndpoints(
   const logicalModelId = appEndpoints.find((ep) => ep.logicalModelId === defaultLogicalId)?.logicalModelId;
 
   for (const model of models) {
-    const expected = buildLocalModelIds(spec.kind, model.id);
-    const matched = appEndpoints.find(
-      (ep) =>
-        ep.logicalModelId === expected.logicalModelId ||
-        ep.endpointId === expected.endpointId ||
-        ep.actualModelName === model.id
-    );
+    const matched = appEndpoints.find((ep) => ep.actualModelName === model.id);
     if (matched) {
       model.imported = true;
       model.logicalModelId = matched.logicalModelId;
@@ -1505,7 +1375,8 @@ async function detectAgent(
   spec: AgentSpec,
   importedEndpoints: ImportedEndpointRef[]
 ): Promise<LocalAgentInfo> {
-  const binPath = findBinary(spec);
+  const cli = findBinary(spec);
+  const binPath = cli ?? (spec.kind === "antigravity" ? findAntigravityAgentApi() : undefined);
   const appPath = findAppBundle(spec);
 
   const probePromise: Promise<ProbeResult> =
@@ -1520,7 +1391,7 @@ async function detectAgent(
             : spec.kind === "doubao"
               ? Promise.resolve(probeDoubao())
               : spec.kind === "antigravity"
-                ? Promise.resolve(probeAntigravity())
+                ? probeAntigravity(cli, binPath)
                 : spec.kind === "openclaw"
                   ? probeOpenClaw()
                   : spec.kind === "cursor"
@@ -1572,8 +1443,7 @@ async function detectAgent(
     authHint = "已安装但本地服务未开启（请在 LM Studio 开启 Local Server）";
   }
 
-  const catalog = installed ? probe.overrideCatalog ?? spec.catalogModels : undefined;
-  const models = installed ? mergeDiscoveredModels(probe.discoveredModels, catalog, probe.defaultModel) : [];
+  const models = installed ? mergeDiscoveredModels(probe.discoveredModels, probe.defaultModel) : [];
 
   const { logicalModelId, importedEndpointIds } = matchImportedEndpoints(spec, models, importedEndpoints);
 
@@ -1587,7 +1457,7 @@ async function detectAgent(
     version: binVersion || appVersion,
     authStatus: probe.authStatus,
     authHint,
-    defaultModel: probe.defaultModel || models.find((m) => m.isDefault)?.id || models[0]?.id,
+    defaultModel: models.find((m) => m.isDefault)?.id,
     configPaths: probe.configPaths,
     importable,
     importMode,

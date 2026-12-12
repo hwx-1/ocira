@@ -445,8 +445,9 @@ export function ChatView({ chat, models, taskModels, experts = [], disabled, bot
     }
   };
 
+  const localChoice = taskModels?.find((m) => m.source === "local" && m.logicalModelId === chosenModel);
   const modelLabel = chosenModel
-    ? (models.find((m) => m.id === chosenModel)?.displayName.replace(/\s*[（(][^）)]*[）)]\s*$/, "") ?? chosenModel)
+    ? (localChoice?.displayName ?? models.find((m) => m.id === chosenModel)?.displayName ?? chosenModel)
     : (bot ? (isEn ? "Chat default" : "聊天默认") : t("botChat.autoModel"));
 
   const handleBotModelChange = async (nextId: string) => {
