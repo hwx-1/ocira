@@ -79,7 +79,18 @@ export const relayConfig = {
 
   /** 远程操作：一次性配对码有效期（默认 5 分钟）与单个配对码的试错上限 */
   remotePairingTtlMs: Number(process.env.REMOTE_PAIRING_TTL_MS || 5 * 60_000),
-  remotePairingMaxAttempts: Number(process.env.REMOTE_PAIRING_MAX_ATTEMPTS || 5)
+  remotePairingMaxAttempts: Number(process.env.REMOTE_PAIRING_MAX_ATTEMPTS || 5),
+
+  /** 附件对象存储：默认本地私有目录；生产用 OSS 私有 Bucket（OSS_* 环境变量） */
+  objectStore: {
+    driver: (process.env.OSS_DRIVER || "local") as "local" | "oss",
+    localDir: process.env.OSS_LOCAL_DIR || path.join(homeDir, "objects"),
+    region: process.env.OSS_REGION || "",
+    endpoint: process.env.OSS_ENDPOINT || "",
+    bucket: process.env.OSS_BUCKET || "",
+    accessKeyId: process.env.OSS_ACCESS_KEY_ID || "",
+    accessKeySecret: process.env.OSS_ACCESS_KEY_SECRET || ""
+  }
 };
 
 export type RelayConfig = typeof relayConfig;

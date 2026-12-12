@@ -37,6 +37,9 @@ if (!prompt || fs.existsSync("fail")) {
       res.end(JSON.stringify({ data: [{
         id: "test", display_name: "Cloud", capabilities: ["fast"], pricing: { input_per_1k: 1, output_per_1k: 1 }
       }] }));
+    } else if (req.url?.startsWith("/v1/history/") || req.url?.startsWith("/v1/attachments/")) {
+      // 云端历史同步与附件上传不属于“模型推理回落”；这里只统计推理请求。
+      res.writeHead(200).end(JSON.stringify({ accepted: true }));
     } else {
       cloudCalls++;
       res.writeHead(402).end(JSON.stringify({ error: { message: "算力点余额不足", type: "insufficient_balance" } }));

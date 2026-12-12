@@ -1,7 +1,21 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { isBotCreatedKickoff, type BotTaskCreatedResult } from "@myagent/protocol-sdk";
+import { isBotCreatedKickoff, type BotTaskCreatedResult, type CloudSyncStatus } from "@myagent/protocol-sdk";
 import { daemonRpc } from "../lib/daemon-rpc";
 import type { ChatMessageView, ChatSessionInfo } from "../lib/workspace-types";
+import { CLOUD_HISTORY_REFRESH_EVENT } from "../lib/cloud-history-client";
+
+export type CloudSyncPhase = "local" | "synced" | "syncing" | "pending" | "failed";
+
+export interface ChatCloudSync {
+  supported: boolean | null;
+  status: CloudSyncStatus | null;
+  phase: CloudSyncPhase;
+  error: string | null;
+  accountId: string | null;
+  localDeviceId: string | null;
+  syncNow: () => Promise<void>;
+  refresh: () => Promise<void>;
+}
 
 interface ChatTurn {
   kind: "chat";
@@ -30,6 +44,12 @@ export function useChat(enabled: boolean, botId?: string) {
   const [thinkingDurationMs, setThinkingDurationMs] = useState<number | undefined>(undefined);
   const [error, setError] = useState<string | null>(null);
   const [loadingHistory, setLoadingHistory] = useState(false);
+  const [cloudStatus, setCloudStatus] = useState<CloudSyncStatus | null>(null);
+  const [cloudUserId, setCloudUserId] = useState<string | null>(null);
+  const [syncSupported, setSyncSupported] = useState<boolean | null>(null);
+
+  const syncRequestRef = useRef(0);
+  const syncTimersRef = useRef<number[]>([]);
 
   const activeIdRef = useRef<string | null>(null);
   const pending = useRef<PendingTurn | null>(null);
@@ -47,6 +67,97 @@ export function useChat(enabled: boolean, botId?: string) {
     const list = await daemonRpc.request<ChatSessionInfo[]>("chat.sessions", { botId, limit: 100 });
     setSessions(list);
   }, [botId]);
+
+  const refreshSyncStatus = useCallback(async () => {
+    const requestId = ++syncRequestRef.current;
+    try {
+      const [status, cloud] = await Promise.all([
+        daemonRpc.request<CloudSyncStatus>("history.syncStatus"),
+        daemonRpc.request<{ linked: boolean; userId?: string }>("cloud.status").catch(() => null)
+      ]);
+      if (requestId !== syncRequestRef.current) return;
+      // 旧 Daemon 可能对未知方法返回空对象：没有 installationId 即视为未实现。
+      if (!status || typeof status.installationId !== "string") {
+        setSyncSupported(false);
+        setCloudStatus(null);
+        setCloudUserId(null);
+        return;
+      }
+      setCloudStatus(status);
+      setCloudUserId(cloud?.linked ? cloud.userId ?? null : null);
+      setSyncSupported(true);
+    } catch {
+      if (requestId !== syncRequestRef.current) return;
+      // 旧 Daemon / mock 没有该 RPC：安静降级为本地模式，不影响本地聊天。
+      setSyncSupported(false);
+      setCloudStatus(null);
+      setCloudUserId(null);
+    }
+  }, []);
+
+  const syncNow = useCallback(async () => {
+    if (syncSupported === false) return;
+    try {
+      const result = await daemonRpc.request<{ accepted?: boolean; status?: CloudSyncStatus }>("history.syncNow");
+      if (result?.status) {
+        setCloudStatus(result.status);
+        setSyncSupported(true);
+      } else {
+        await refreshSyncStatus();
+      }
+      // syncNow 只调度后台上行，稍后补读最终状态。
+      for (const delay of [1_500, 5_000]) {
+        const timer = window.setTimeout(() => {
+          void refreshSyncStatus();
+          if (delay === 5_000) window.dispatchEvent(new CustomEvent(CLOUD_HISTORY_REFRESH_EVENT));
+        }, delay);
+        syncTimersRef.current.push(timer);
+      }
+    } catch {
+      // 手动同步失败也不阻塞聊天；下一轮状态查询会给出简短原因。
+      await refreshSyncStatus();
+    }
+  }, [refreshSyncStatus, syncSupported]);
+
+  useEffect(() => {
+    if (!enabled) return;
+    void refreshSyncStatus();
+    const timer = window.setInterval(() => {
+      if (document.visibilityState !== "hidden") void refreshSyncStatus();
+    }, 15_000);
+    const onFocus = () => void refreshSyncStatus();
+    const onCloudChanged = () => {
+      // 先撤下旧账号 ID 与缓存视图，再向引擎确认新会话，避免退出/换号后的短暂串号。
+      setCloudStatus(null);
+      setCloudUserId(null);
+      void refreshSyncStatus();
+    };
+    window.addEventListener("focus", onFocus);
+    window.addEventListener("myagent:cloud-changed", onCloudChanged);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("focus", onFocus);
+      window.removeEventListener("myagent:cloud-changed", onCloudChanged);
+      syncRequestRef.current++;
+      for (const pendingTimer of syncTimersRef.current.splice(0)) window.clearTimeout(pendingTimer);
+    };
+  }, [enabled, refreshSyncStatus]);
+
+  const pendingSyncCount = cloudStatus
+    ? cloudStatus.pendingConversations + cloudStatus.pendingTasks + cloudStatus.pendingEvents
+    : 0;
+  const syncPhase: CloudSyncPhase = !cloudStatus?.linked
+    ? "local"
+    : cloudStatus.lastError
+      ? "failed"
+      : cloudStatus.syncing
+        ? "syncing"
+        : pendingSyncCount > 0
+          ? "pending"
+          : "synced";
+  const syncError = cloudStatus?.lastError
+    ? cloudStatus.lastError.replace(/^(Error:\s*)+/i, "").slice(0, 120)
+    : null;
 
   const loadHistory = useCallback(async (sessionId: string, quiet = false) => {
     const version = ++historyVersion.current;
@@ -278,10 +389,26 @@ export function useChat(enabled: boolean, botId?: string) {
       if (method !== "chat.renameSession" && activeIdRef.current === sessionId) newSession();
       void refreshSessions().catch(() => undefined);
       if (method === "chat.archiveSession") window.dispatchEvent(new CustomEvent("myagent:archived-changed"));
+      // 本地会话变更后云端可能需要上行：通知云端历史刷新，并稍后补读同步状态。
+      if (method !== "chat.sessions") {
+        window.dispatchEvent(new CustomEvent(CLOUD_HISTORY_REFRESH_EVENT));
+        window.setTimeout(() => void refreshSyncStatus(), 1_000);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
-  }, [newSession, refreshSessions]);
+  }, [newSession, refreshSessions, refreshSyncStatus]);
+
+  const cloudSync: ChatCloudSync = {
+    supported: syncSupported,
+    status: cloudStatus,
+    phase: syncPhase,
+    error: syncError,
+    accountId: cloudStatus?.linked ? cloudUserId : null,
+    localDeviceId: cloudStatus?.installationId ?? null,
+    syncNow,
+    refresh: refreshSyncStatus
+  };
 
   return {
     sessions,
@@ -302,6 +429,7 @@ export function useChat(enabled: boolean, botId?: string) {
     renameSession: (sessionId: string, title: string) => changeSession("chat.renameSession", sessionId, title),
     deleteSession: (sessionId: string) => changeSession("chat.deleteSession", sessionId),
     archiveSession: (sessionId: string) => changeSession("chat.archiveSession", sessionId),
-    refreshSessions
+    refreshSessions,
+    cloudSync
   };
 }

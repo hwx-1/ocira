@@ -53,12 +53,13 @@ import {
 import { Markdown } from "@/components/Markdown";
 import { NewTaskSheet } from "@/components/NewTaskSheet";
 import { ThinkingBlock, TypewriterCursor } from "@/components/ThinkingBlock";
+import { HistoryImage } from "@/components/HistoryImage";
 import { Appear, Banner, Button, PressableScale, Screen, Sheet, StatusDot } from "@/components/ui";
 import { ensureUploadedImages, type PickedImage } from "@/lib/attachments";
 import { basename, formatRelativeTime, isTaskActive } from "@/lib/format";
 import { prefs } from "@/lib/storage";
 import { splitThinkContent, takeTypewriterStep } from "@/lib/stream-text";
-import type { ChatHistoryMessage } from "@/lib/types";
+import type { ChatHistoryMessage, CloudAttachmentView } from "@/lib/types";
 import { useVoiceInput } from "@/lib/use-voice-input";
 import { composeMessageWithFiles, formatFileSize } from "@/lib/voice-text";
 import {
@@ -84,6 +85,20 @@ interface ChatMessage {
   images?: string[];
   files?: Array<{ name: string; size: number }>;
   modelId?: string;
+  createdAt?: number;
+  /** 云端历史消息的图片/文件附件（短时签名 URL，只读展示） */
+  attachments?: CloudAttachmentView[];
+}
+
+/** 加载更早消息时按 id 去重，避免游标重叠造成重复气泡。 */
+function mergeMessagePages(older: ChatMessage[], current: ChatMessage[]): ChatMessage[] {
+  const seen = new Set(current.map((message) => message.id));
+  const prefix = older.filter((message) => {
+    if (seen.has(message.id)) return false;
+    seen.add(message.id);
+    return true;
+  });
+  return [...prefix, ...current];
 }
 
 const DEFAULT_MODEL_ID = "deepseek-v4.1-flash";
@@ -102,14 +117,18 @@ function toChatMessage(message: ChatHistoryMessage): ChatMessage | null {
       role: message.role,
       content: parsed.content,
       thinking: parsed.thinking || undefined,
-      modelId: message.modelId ?? undefined
+      modelId: message.modelId ?? undefined,
+      createdAt: message.createdAt,
+      attachments: message.attachments
     };
   }
   return {
     id: message.id,
     role: message.role,
     content: message.content,
-    modelId: message.modelId ?? undefined
+    modelId: message.modelId ?? undefined,
+    createdAt: message.createdAt,
+    attachments: message.attachments
   };
 }
 
@@ -138,6 +157,9 @@ export default function HomeChatScreen() {
   const [error, setError] = useState<string | null>(null);
   const [modelId, setModelId] = useState("");
   const [loadingHistory, setLoadingHistory] = useState(false);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const [hasOlderMessages, setHasOlderMessages] = useState(false);
+  const [olderCursor, setOlderCursor] = useState<string | null>(null);
 
   const [target, setTarget] = useState<"cloud" | "desktop">("cloud");
   const [desktopMode, setDesktopMode] = useState<"task" | "chat">("task");
@@ -421,6 +443,9 @@ export default function HomeChatScreen() {
     }
     setStreaming(false);
     setError(null);
+    setHasOlderMessages(false);
+    setOlderCursor(null);
+    setLoadingOlder(false);
 
     const targetId = activeIdRef.current;
     if (!targetId) {
@@ -440,10 +465,12 @@ export default function HomeChatScreen() {
 
     let cancelled = false;
     void api
-      .fetchConversationMessages(targetId)
-      .then((history) => {
+      .fetchMessagePage(targetId, { limit: 100 })
+      .then((page) => {
         if (cancelled) return;
-        const remote = history.map(toChatMessage).filter((item): item is ChatMessage => item !== null);
+        const remote = page.messages.map(toChatMessage).filter((item): item is ChatMessage => item !== null);
+        setHasOlderMessages(page.hasMore);
+        setOlderCursor(page.nextCursor);
         if (remote.length > 0) {
           let next = remote;
           if (cached && cached.length > 0) {
@@ -470,6 +497,30 @@ export default function HomeChatScreen() {
     };
   }, [openSeq, api, request, resetTypewriter]);
 
+  /** 加载更早消息：按 before 游标向前翻页并去重；切换会话后丢弃旧响应。 */
+  const loadOlderMessages = useCallback(async () => {
+    const requestedId = activeIdRef.current;
+    if (!requestedId || !olderCursor || loadingOlder) return;
+    const requestSeq = requestSeqRef.current;
+    setLoadingOlder(true);
+    try {
+      const page = await api.fetchMessagePage(requestedId, { limit: 100, before: olderCursor });
+      if (activeIdRef.current !== requestedId || requestSeqRef.current !== requestSeq) return;
+      const older = page.messages.map(toChatMessage).filter((item): item is ChatMessage => item !== null);
+      setMessages((current) => {
+        const next = mergeMessagePages(older, current);
+        conversationCacheRef.current.set(requestedId, next);
+        return next;
+      });
+      setHasOlderMessages(page.hasMore);
+      setOlderCursor(page.nextCursor);
+    } catch (err) {
+      if (activeIdRef.current === requestedId) setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLoadingOlder(false);
+    }
+  }, [api, loadingOlder, olderCursor]);
+
   useEffect(() => {
     const showEvent = Platform.OS === "ios" ? "keyboardWillShow" : "keyboardDidShow";
     const hideEvent = Platform.OS === "ios" ? "keyboardWillHide" : "keyboardDidHide";
@@ -488,10 +539,11 @@ export default function HomeChatScreen() {
   }, []);
 
   useEffect(() => {
-    if (messages.length === 0) return;
+    // 加载更早消息（向前插入）时不强制滚到底部，避免打断阅读位置。
+    if (messages.length === 0 || loadingOlder) return;
     const timer = setTimeout(() => listRef.current?.scrollToEnd({ animated: true }), 60);
     return () => clearTimeout(timer);
-  }, [messages]);
+  }, [messages, loadingOlder]);
 
   const stop = useCallback(() => {
     abortRef.current?.abort();
@@ -683,6 +735,8 @@ export default function HomeChatScreen() {
           conversationId: activeIdRef.current,
           message: promptWithFiles,
           images: attached.map((img) => ({ mimeType: img.mimeType, data: img.base64 })),
+          // 本地 user 消息 id 作为幂等键：重试不会在云端重复落库。
+          clientMessageId: userMessage.id,
           signal: controller.signal,
           onConversationId: (cid) => {
             if (requestSeqRef.current !== requestId) return;
@@ -829,6 +883,24 @@ export default function HomeChatScreen() {
     [active]
   );
 
+  const renderAttachments = (item: ChatMessage) => {
+    const attachments = item.attachments ?? [];
+    if (attachments.length === 0) return null;
+    return (
+      <View style={styles.attachmentList}>
+        {attachments.map((attachment) =>
+          attachment.mimeType.startsWith("image/") || /\.(?:png|jpe?g|gif|webp|heic|heif)$/i.test(attachment.name) ? (
+            <HistoryImage key={attachment.id} attachment={attachment} />
+          ) : (
+            <Text key={attachment.id} style={[styles.fileAttachment, { color: theme.textSecondary }]} numberOfLines={1}>
+              {attachment.name || "附件"}
+            </Text>
+          )
+        )}
+      </View>
+    );
+  };
+
   const renderMessage = ({ item, index }: { item: ChatMessage; index: number }) => {
     if (item.role === "user") {
       return (
@@ -858,6 +930,7 @@ export default function HomeChatScreen() {
                 {item.content}
               </Text>
             ) : null}
+            {renderAttachments(item)}
           </View>
         </Appear>
       );
@@ -888,6 +961,7 @@ export default function HomeChatScreen() {
             {isGenerating && !isThinkingNow ? <TypewriterCursor /> : null}
           </View>
         ) : null}
+        {renderAttachments(item)}
         {item.error ? (
           <View style={[styles.errorCard, { backgroundColor: theme.redBg, borderColor: theme.red }]}>
             <View style={styles.errorCardBody}>
@@ -1146,6 +1220,19 @@ export default function HomeChatScreen() {
             contentContainerStyle={styles.chatContent}
             keyboardShouldPersistTaps="handled"
             showsVerticalScrollIndicator={false}
+            ListHeaderComponent={
+              hasOlderMessages ? (
+                <Button
+                  label={loadingOlder ? "正在加载更早消息…" : "加载更早消息"}
+                  variant="ghost"
+                  size="sm"
+                  loading={loadingOlder}
+                  disabled={loadingOlder}
+                  onPress={() => void loadOlderMessages()}
+                  style={styles.loadOlder}
+                />
+              ) : undefined
+            }
           />
         )}
 
@@ -1515,6 +1602,18 @@ const styles = StyleSheet.create({
     paddingTop: spacing.s,
     paddingBottom: spacing.xl,
     gap: spacing.l
+  },
+  attachmentList: {
+    gap: spacing.xs,
+    marginTop: spacing.xs
+  },
+  fileAttachment: {
+    ...typeScale.caption,
+    textDecorationLine: "underline"
+  },
+  loadOlder: {
+    alignSelf: "center",
+    marginBottom: spacing.s
   },
   userRow: {
     alignItems: "flex-end"

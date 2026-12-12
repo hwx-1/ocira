@@ -1,6 +1,6 @@
 import { StyleSheet, Text, View } from "react-native";
 import { basename, formatRelativeTime, taskAttentionLabel, taskStatusLabel, taskStatusTone } from "../lib/format";
-import type { PendingApproval, TaskSummary } from "../lib/types";
+import type { CloudTaskSummary, PendingApproval, TaskStatus, TaskSummary } from "../lib/types";
 import { useTheme } from "../theme/ThemeProvider";
 import { pressScale, radius, spacing, typeScale } from "../theme/tokens";
 import { PressableScale, StatusDot, toneColors } from "./ui";
@@ -10,21 +10,32 @@ export function TaskRow({
   task,
   approvals = [],
   onPress,
-  hideBorder = false
+  hideBorder = false,
+  showDevice = false,
+  readOnly = false
 }: {
-  task: TaskSummary;
+  task: TaskSummary | CloudTaskSummary;
   approvals?: PendingApproval[];
   onPress: () => void;
   hideBorder?: boolean;
+  /** 云端记录可显示来源设备，避免与当前在线设备混淆。 */
+  showDevice?: boolean;
+  /** 只读历史不显示实时脉冲与进行中进度动画。 */
+  readOnly?: boolean;
 }) {
   const { theme } = useTheme();
-  const active = task.status === "running" || task.status === "queued";
-  const attention = taskAttentionLabel(task, approvals);
-  const tone = attention ? "amber" : taskStatusTone(task.status);
+  // 云端任务只保存字符串状态，取值与本地一致，按同一套文案/色调映射。
+  const status = task.status as TaskStatus;
+  const active = status === "running" || status === "queued";
+  const attention = taskAttentionLabel(task as TaskSummary, approvals);
+  const tone = attention ? "amber" : taskStatusTone(status);
   const dotColor = tone === "neutral" ? theme.textTertiary : toneColors(theme, tone).fg;
+  const deviceName = "deviceName" in task ? task.deviceName : undefined;
 
   const metaParts = [
-    attention ?? taskStatusLabel(task.status),
+    attention ?? taskStatusLabel(status),
+    showDevice ? deviceName ?? "云端" : null,
+    readOnly ? "云端只读" : null,
     basename(task.workspacePath),
     task.branchName
   ].filter(Boolean);
@@ -41,7 +52,7 @@ export function TaskRow({
       ]}
     >
       <View style={styles.dotWrap}>
-        <StatusDot color={dotColor} pulse={active} size={8} />
+        <StatusDot color={dotColor} pulse={active && !readOnly} size={8} />
       </View>
       <View style={styles.main}>
         <Text style={[styles.title, { color: theme.text }]} numberOfLines={1}>
@@ -50,7 +61,7 @@ export function TaskRow({
         <Text style={[styles.sub, { color: theme.textTertiary }]} numberOfLines={1}>
           {metaParts.join(" · ")}
         </Text>
-        {active ? (
+        {active && !readOnly ? (
           <View style={[styles.progressTrack, { backgroundColor: theme.bgSubtle }]}>
             <View style={[styles.progressFill, { backgroundColor: theme.accent }]} />
           </View>

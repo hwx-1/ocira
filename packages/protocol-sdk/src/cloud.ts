@@ -23,7 +23,10 @@ export const CloudUserProfileSchema = z.object({
   email: CloudEmailSchema,
   emailVerified: z.boolean(),
   displayName: z.string(),
-  createdAt: z.number()
+  createdAt: z.number(),
+  avatarKey: z.string().nullable().optional(),
+  avatarUrl: z.string().nullable().optional(),
+  profileUpdatedAt: z.number().optional()
 });
 export type CloudUserProfile = z.infer<typeof CloudUserProfileSchema>;
 

@@ -9,6 +9,7 @@ import {
   LogIn,
   LogOut,
   Menu,
+  Pencil,
   QrCode,
   RefreshCw,
   Trash2
@@ -20,7 +21,7 @@ import {
   SectionLabel,
   TopBar
 } from "@/components/ChatChrome";
-import { Appear, Button, Field, Pill, PressableScale, Screen, Sheet } from "@/components/ui";
+import { Appear, Banner, Button, Field, Pill, PressableScale, Screen, Sheet } from "@/components/ui";
 import { formatRelativeTime } from "@/lib/format";
 import type { ChatBillingOverview } from "@/lib/types";
 import { useDrawer } from "@/state/drawer";
@@ -78,6 +79,10 @@ export default function ProfileScreen() {
   const [savingGateway, setSavingGateway] = useState(false);
   const [overview, setOverview] = useState<ChatBillingOverview | null>(null);
   const [devicesOpen, setDevicesOpen] = useState(false);
+  const [profileOpen, setProfileOpen] = useState(false);
+  const [displayNameDraft, setDisplayNameDraft] = useState("");
+  const [savingProfile, setSavingProfile] = useState(false);
+  const [profileError, setProfileError] = useState<string | null>(null);
   const overviewRequestRef = useRef(0);
 
   const version = Constants.expoConfig?.version ?? "0.1.0";
@@ -106,6 +111,35 @@ export default function ProfileScreen() {
       overviewRequestRef.current += 1;
     };
   }, [loadOverview]);
+
+  const openProfileEditor = () => {
+    setDisplayNameDraft(user?.displayName ?? "");
+    setProfileError(null);
+    setProfileOpen(true);
+  };
+
+  const handleSaveDisplayName = async () => {
+    const nextName = displayNameDraft.trim();
+    if (!nextName) {
+      setProfileError("昵称不能为空");
+      return;
+    }
+    if (Array.from(nextName).length > 64) {
+      setProfileError("昵称不能超过 64 个字符");
+      return;
+    }
+    setSavingProfile(true);
+    setProfileError(null);
+    try {
+      await api.updateDisplayName(nextName);
+      setProfileOpen(false);
+    } catch (err) {
+      // 保留输入与抽屉，便于直接修改后重试。
+      setProfileError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSavingProfile(false);
+    }
+  };
 
   const handleClearChatData = () => {
     Alert.alert("清空云端对话数据？", "将永久删除全部会话、消息与记忆，此操作无法撤销。", [
@@ -217,6 +251,15 @@ export default function ProfileScreen() {
             </View>
           ) : null}
 
+          <SectionLabel>账号资料</SectionLabel>
+          <ListRow
+            icon={Pencil}
+            title="修改昵称"
+            subtitle={user?.displayName || "设置在云端账号中显示的名称"}
+            chevron
+            onPress={user ? openProfileEditor : undefined}
+          />
+
           <SectionLabel>对话与设备</SectionLabel>
           <ListRow
             icon={Brain}
@@ -280,6 +323,29 @@ export default function ProfileScreen() {
           </PressableScale>
         </Appear>
       </ScrollView>
+
+      {/* 昵称编辑 */}
+      <Sheet visible={profileOpen} onClose={() => setProfileOpen(false)} title="修改昵称">
+        <View style={styles.sheetBody}>
+          {profileError ? <Banner text={profileError} tone="red" /> : null}
+          <Field
+            label="显示名称"
+            value={displayNameDraft}
+            onChangeText={setDisplayNameDraft}
+            placeholder="输入 1–64 个字符"
+            maxLength={64}
+            autoFocus
+            autoCapitalize="words"
+            onSubmitEditing={() => void handleSaveDisplayName()}
+          />
+          <Button
+            label="保存昵称"
+            loading={savingProfile}
+            disabled={!displayNameDraft.trim() || savingProfile}
+            onPress={() => void handleSaveDisplayName()}
+          />
+        </View>
+      </Sheet>
 
       {/* 已配对设备抽屉 */}
       <Sheet visible={devicesOpen} onClose={() => setDevicesOpen(false)} title="已配对设备">

@@ -1,5 +1,5 @@
 import { useRouter } from "expo-router";
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { RefreshControl, ScrollView, StyleSheet, Text, View } from "react-native";
 import {
   Check,
@@ -27,8 +27,10 @@ import { NewTaskSheet } from "@/components/NewTaskSheet";
 import { TaskRow } from "@/components/TaskRow";
 import { Appear, Banner, Button, EmptyState, Pill, Screen, Sheet } from "@/components/ui";
 import { isTaskActive } from "@/lib/format";
+import type { CloudTaskSummary } from "@/lib/types";
 import { useDrawer } from "@/state/drawer";
 import { useRemote } from "@/state/remote";
+import { useSession } from "@/state/session";
 import { useTheme } from "@/theme/ThemeProvider";
 import { spacing, typeScale } from "@/theme/tokens";
 
@@ -45,6 +47,7 @@ export default function TasksScreen() {
   const router = useRouter();
   const { theme } = useTheme();
   const { openDrawer } = useDrawer();
+  const { api } = useSession();
   const {
     pairings,
     active,
@@ -67,6 +70,70 @@ export default function TasksScreen() {
   const [selectedProject, setSelectedProject] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [resyncHint, setResyncHint] = useState(false);
+
+  const [cloudTasks, setCloudTasks] = useState<CloudTaskSummary[]>([]);
+  const [cloudHasMore, setCloudHasMore] = useState(false);
+  const [cloudCursor, setCloudCursor] = useState<string | null>(null);
+  const [cloudLoading, setCloudLoading] = useState(false);
+  const [cloudLoadingMore, setCloudLoadingMore] = useState(false);
+  const [cloudError, setCloudError] = useState<string | null>(null);
+  const cloudRequestRef = useRef(0);
+  const cloudLoadingMoreRef = useRef(false);
+
+  const loadCloudTasks = useCallback(
+    async (reset = true) => {
+      if (reset) {
+        const requestId = ++cloudRequestRef.current;
+        setCloudLoading(true);
+        setCloudError(null);
+        try {
+          const page = await api.fetchCloudTasks({ limit: 50 });
+          if (cloudRequestRef.current !== requestId) return;
+          setCloudTasks(page.tasks);
+          setCloudHasMore(page.hasMore);
+          setCloudCursor(page.nextCursor);
+        } catch (err) {
+          if (cloudRequestRef.current === requestId) {
+            setCloudError(err instanceof Error ? err.message : String(err));
+          }
+        } finally {
+          if (cloudRequestRef.current === requestId) setCloudLoading(false);
+        }
+        return;
+      }
+      if (!cloudHasMore || !cloudCursor || cloudLoadingMoreRef.current) return;
+      cloudLoadingMoreRef.current = true;
+      setCloudLoadingMore(true);
+      try {
+        const page = await api.fetchCloudTasks({ limit: 50, cursor: cloudCursor });
+        setCloudTasks((current) => {
+          const seen = new Set(current.map((task) => `${task.deviceId}:${task.id}`));
+          return [...current, ...page.tasks.filter((task) => !seen.has(`${task.deviceId}:${task.id}`))];
+        });
+        setCloudHasMore(page.hasMore);
+        setCloudCursor(page.nextCursor);
+      } catch (err) {
+        setCloudError(err instanceof Error ? err.message : String(err));
+      } finally {
+        cloudLoadingMoreRef.current = false;
+        setCloudLoadingMore(false);
+      }
+    },
+    [api, cloudCursor, cloudHasMore]
+  );
+
+  useEffect(() => {
+    void loadCloudTasks(true);
+    // 仅页面挂载时取首屏；翻页与下拉刷新由显式操作触发。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [api]);
+
+  const openCloudTask = (task: CloudTaskSummary) => {
+    router.push({
+      pathname: "/cloud-task/[deviceId]/[taskId]",
+      params: { deviceId: task.deviceId, taskId: task.id }
+    });
+  };
 
   const [newTaskOpen, setNewTaskOpen] = useState(false);
   const [approvalSheetOpen, setApprovalSheetOpen] = useState(false);
@@ -108,7 +175,7 @@ export default function TasksScreen() {
 
   const handleRefresh = async () => {
     setRefreshing(true);
-    await refresh();
+    await Promise.all([refresh(), loadCloudTasks(true)]);
     setRefreshing(false);
   };
 
@@ -134,8 +201,9 @@ export default function TasksScreen() {
               <CircleButton
                 key="new"
                 icon={Plus}
-                label="发起新任务"
+                label={peerOnline ? "发起新任务" : "桌面离线，无法发起新任务"}
                 onPress={() => setNewTaskOpen(true)}
+                disabled={!peerOnline}
                 flat
               />,
               <CircleButton
@@ -203,6 +271,12 @@ export default function TasksScreen() {
               chevron
               onPress={() => setDeviceSheetOpen(true)}
             />
+            {!peerOnline ? (
+              <Banner
+                text="桌面端未连接：实时追问、审批、停止和文件控制已禁用。下方云端历史仍可只读浏览。"
+                tone="amber"
+              />
+            ) : null}
 
             {approvals.length > 0 ? (
               <ListRow
@@ -275,6 +349,53 @@ export default function TasksScreen() {
             )}
           </Appear>
         )}
+
+        <View style={styles.cloudSection}>
+          <SectionLabel
+            actionLabel={cloudLoading ? "读取中…" : "刷新"}
+            onAction={() => void loadCloudTasks(true)}
+          >
+            云端任务历史（只读）
+          </SectionLabel>
+          <Text style={[styles.cloudHint, { color: theme.textTertiary }]}>
+            {peerOnline && active
+              ? "独立于当前实时列表，汇总账号下各设备已同步的任务；不会冒充在线控制状态。"
+              : "当前未连接桌面端，仅可查看已同步的云端任务与事件；追问、审批和停止等实时操作不可用。"}
+          </Text>
+          {cloudError ? (
+            <Banner text={cloudError} tone="red" onDismiss={() => setCloudError(null)} />
+          ) : null}
+          {cloudTasks.length === 0 ? (
+            cloudLoading ? (
+              <Text style={[styles.cloudEmpty, { color: theme.textTertiary }]}>正在读取云端任务…</Text>
+            ) : (
+              <Text style={[styles.cloudEmpty, { color: theme.textTertiary }]}>
+                暂无已同步的云端任务。桌面端开启历史同步后，长任务与事件会显示在这里。
+              </Text>
+            )
+          ) : (
+            cloudTasks.map((task, idx) => (
+              <TaskRow
+                key={`${task.deviceId}:${task.id}`}
+                task={task}
+                showDevice
+                readOnly
+                hideBorder={idx === cloudTasks.length - 1 && !cloudHasMore}
+                onPress={() => openCloudTask(task)}
+              />
+            ))
+          )}
+          {cloudHasMore ? (
+            <Button
+              label={cloudLoadingMore ? "正在加载…" : "加载更早云端任务"}
+              variant="ghost"
+              size="sm"
+              loading={cloudLoadingMore}
+              disabled={cloudLoadingMore}
+              onPress={() => void loadCloudTasks(false)}
+            />
+          ) : null}
+        </View>
       </ScrollView>
 
       {/* 设备切换与刷新抽屉 */}
@@ -375,6 +496,19 @@ const styles = StyleSheet.create({
   sheetBody: {
     paddingHorizontal: spacing.l,
     paddingBottom: spacing.xl
+  },
+  cloudSection: {
+    marginTop: spacing.xl,
+    paddingTop: spacing.m,
+    gap: spacing.s
+  },
+  cloudHint: {
+    ...typeScale.footnote,
+    lineHeight: 19
+  },
+  cloudEmpty: {
+    ...typeScale.footnote,
+    paddingVertical: spacing.m
   },
   hint: {
     ...typeScale.footnote,

@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
-  AlertCircle, Archive, ArrowUp, Bot, CheckCircle2, ChevronDown, Circle, GitBranch,
-  ImagePlus, Loader2, MessageSquare, PanelRight, Pencil, Plus, RotateCcw,
+  AlertCircle, Archive, ArrowUp, Bot, CheckCircle2, ChevronDown, ChevronRight, Circle, Cloud, GitBranch,
+  ImagePlus, Loader2, MessageSquare, PanelRight, Pencil, Plus, RefreshCw, RotateCcw,
   Settings2, Sparkles, Square, Trash2, X
 } from "lucide-react";
 import {
@@ -13,6 +13,7 @@ import { BotAvatar } from "./BotAvatar";
 import { BotInspector } from "./BotInspector";
 import { BotModelSelector, type ReasoningEffort } from "./BotModelSelector";
 import { useChat } from "../hooks/useChat";
+import { useCloudHistory } from "../hooks/useCloudHistory";
 import { relativeTime, type ChatMessageView, type ProjectInfo } from "../lib/workspace-types";
 import { usePrefs } from "../hooks/usePrefs";
 import { useI18n } from "../lib/i18n";
@@ -276,6 +277,7 @@ export function ChatView({ chat, models, taskModels, experts = [], disabled, bot
   const [inspectorOpen, setInspectorOpen] = useState(true);
   const [sessionsOpen, setSessionsOpen] = useState(false);
   const [reasoningEffort, setReasoningEffort] = useState<ReasoningEffort>("default");
+  const [cloudExpanded, setCloudExpanded] = useState(true);
   const { t, lang } = useI18n();
   const isEn = lang === "en";
   const { prefs } = usePrefs();
@@ -288,6 +290,24 @@ export function ChatView({ chat, models, taskModels, experts = [], disabled, bot
   const projectPath = selectedProject ?? bot?.projectPath ?? "";
   const working = chat.streaming || chat.dispatching;
   const composerDisabled = disabled || working || switchingModel || chat.loadingHistory || bot?.enabled === false;
+
+  // 云端其他设备会话（只读）：Bot 对话不展示，避免与 Bot 会话列表混淆。
+  const cloudLinked = !bot && chat.cloudSync.status?.linked === true;
+  const cloud = useCloudHistory(
+    !disabled && cloudLinked && chat.cloudSync.supported !== false,
+    chat.cloudSync.accountId ?? null,
+    chat.cloudSync.localDeviceId
+  );
+  const viewingCloudId = cloud.selectedId;
+  const viewingCloud = viewingCloudId ? cloud.allItems.find((item) => item.id === viewingCloudId) : null;
+  const showingCloud = Boolean(viewingCloudId);
+  const cloudMessages: ChatMessageView[] = cloud.messages.map((message) => ({
+    id: message.createdAt,
+    sessionId: viewingCloudId ?? "",
+    role: message.role === "user" ? "user" : "assistant",
+    content: message.content,
+    createdAt: message.createdAt
+  }));
 
   /** 已配通道的逻辑模型 id；引擎没给任务模型池时不做判断（老引擎） */
   const activated = React.useMemo(() => {
@@ -303,6 +323,20 @@ export function ChatView({ chat, models, taskModels, experts = [], disabled, bot
     const el = scrollRef.current;
     if (el) el.scrollTop = el.scrollHeight;
   }, [chat.messages, chat.streaming]);
+
+  // 云端只读会话首次打开时跟随到底部；加载更早消息（向前插入）不强制滚动到底部。
+  const cloudScrolledIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!viewingCloudId) {
+      cloudScrolledIdRef.current = null;
+      return;
+    }
+    if (!cloud.messagesLoading && cloud.messages.length > 0 && cloudScrolledIdRef.current !== viewingCloudId) {
+      const el = scrollRef.current;
+      if (el) el.scrollTop = el.scrollHeight;
+      cloudScrolledIdRef.current = viewingCloudId;
+    }
+  }, [cloud.messages.length, cloud.messagesLoading, viewingCloudId]);
 
   // 打字机逐字铺开时消息高度持续增长：仅在用户停留在底部附近时跟随滚动
   useEffect(() => {
@@ -459,6 +493,7 @@ export function ChatView({ chat, models, taskModels, experts = [], disabled, bot
           type="button"
           className="mx-2.5 mt-2.5 flex items-center justify-center gap-1.5 rounded-full bg-accent px-3 py-1.5 text-[12.5px] font-medium text-accent-contrast hover:opacity-90 disabled:opacity-50"
           onClick={() => {
+            cloud.closeConversation();
             chat.newSession();
             setBoundExpertId("");
             setTurnExpertId("");
@@ -475,7 +510,7 @@ export function ChatView({ chat, models, taskModels, experts = [], disabled, bot
             <div
               key={s.id}
               className={`group flex cursor-pointer items-center gap-1.5 rounded-lg px-2 py-1.5 text-[12.5px] ${
-                s.id === chat.activeId ? "bg-hover font-semibold text-fg" : "text-fg hover:bg-hover"
+                !showingCloud && s.id === chat.activeId ? "bg-hover font-semibold text-fg" : "text-fg hover:bg-hover"
               }`}
             >
               {editingId === s.id ? (
@@ -500,7 +535,10 @@ export function ChatView({ chat, models, taskModels, experts = [], disabled, bot
                     className="flex min-w-0 flex-1 items-center gap-1.5 rounded text-left"
                     aria-current={chat.activeId === s.id ? "true" : undefined}
                     disabled={working}
-                    onClick={() => chat.selectSession(s.id)}
+                    onClick={() => {
+                      cloud.closeConversation();
+                      chat.selectSession(s.id);
+                    }}
                   >
                     <MessageSquare size={12} className="shrink-0 text-fg-faint" />
                     <span className="min-w-0 flex-1 truncate" title={s.title}>{s.title}</span>
@@ -536,7 +574,119 @@ export function ChatView({ chat, models, taskModels, experts = [], disabled, bot
               )}
             </div>
           ))}
+
+          {cloudLinked && chat.cloudSync.supported !== false && cloud.available !== false && (
+            <div className="mt-3 border-t border-line pt-2">
+              <div className="flex items-center gap-1 px-1">
+                <button
+                  type="button"
+                  className="flex min-w-0 flex-1 items-center gap-1 rounded px-1 py-1 text-[11px] font-medium text-fg-faint hover:text-fg"
+                  onClick={() => setCloudExpanded((value) => !value)}
+                  title={t("chat.cloudOtherHint")}
+                >
+                  {cloudExpanded ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
+                  <Cloud size={11} />
+                  <span className="truncate">{t("chat.cloudOtherDevices")}</span>
+                </button>
+                <button
+                  type="button"
+                  className={ICON_BTN}
+                  title={t("common.refresh")}
+                  onClick={() => void cloud.refresh()}
+                  disabled={cloud.loading}
+                >
+                  <RefreshCw size={11} className={cloud.loading ? "animate-spin" : ""} />
+                </button>
+              </div>
+
+              {cloudExpanded && (
+                <div className="mt-0.5">
+                  {cloud.loading && cloud.items.length === 0 && (
+                    <div className="flex items-center gap-1.5 px-2 py-1.5 text-[11px] text-fg-faint">
+                      <Loader2 size={11} className="animate-spin" />
+                      {t("common.loading")}
+                    </div>
+                  )}
+                  {!cloud.loading && cloud.items.length === 0 && !cloud.error && (
+                    <div className="px-2 py-1.5 text-[11px] leading-[1.6] text-fg-faint">{t("chat.cloudEmpty")}</div>
+                  )}
+                  {cloud.items.map((conversation) => (
+                    <button
+                      key={conversation.id}
+                      type="button"
+                      className={`flex w-full items-center gap-1.5 rounded-lg px-2 py-1.5 text-left text-[12px] ${
+                        conversation.id === viewingCloudId
+                          ? "bg-hover font-semibold text-fg"
+                          : "text-fg-muted hover:bg-hover hover:text-fg"
+                      }`}
+                      onClick={() => void cloud.openConversation(conversation.id)}
+                      title={`${conversation.deviceName || t("chat.cloudOtherDevice")} · ${t("chat.cloudReadOnly")}`}
+                    >
+                      <Cloud size={11} className="shrink-0 text-fg-faint" />
+                      <span className="min-w-0 flex-1 truncate">{conversation.title || t("chat.untitled")}</span>
+                      <span className="shrink-0 text-[10px] font-normal text-fg-faint">
+                        {conversation.deviceName || relativeTime(conversation.updatedAt)}
+                      </span>
+                    </button>
+                  ))}
+                  {cloud.error && (
+                    <div className="px-2 py-1 text-[10.5px] leading-[1.5] text-red" title={cloud.error}>
+                      {cloud.error}
+                    </div>
+                  )}
+                  {cloud.hasMore && (
+                    <button
+                      type="button"
+                      className="w-full rounded px-2 py-1 text-[11px] text-fg-faint hover:bg-hover hover:text-fg disabled:opacity-50"
+                      disabled={cloud.loadingMore}
+                      onClick={() => void cloud.loadMore()}
+                    >
+                      {cloud.loadingMore ? t("common.loading") : t("chat.cloudLoadMore")}
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
         </div>
+
+        {chat.cloudSync.supported !== null && (
+          <div
+            className="flex shrink-0 items-center gap-1.5 border-t border-line px-3 py-1.5 text-[10.5px] text-fg-faint"
+            title={chat.cloudSync.error
+              ? `${t(`chat.sync.${chat.cloudSync.phase}`)} · ${chat.cloudSync.error}`
+              : chat.cloudSync.status?.lastSuccessAt
+                ? t(`chat.sync.${chat.cloudSync.phase}`)
+                : undefined}
+          >
+            <span
+              className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                chat.cloudSync.phase === "failed"
+                  ? "bg-red"
+                  : chat.cloudSync.phase === "synced"
+                    ? "bg-green"
+                    : chat.cloudSync.phase === "syncing"
+                      ? "animate-pulse bg-accent"
+                      : "bg-fg-faint"
+              }`}
+            />
+            <span className="shrink-0">{t(`chat.sync.${chat.cloudSync.phase}`)}</span>
+            {chat.cloudSync.phase === "failed" && chat.cloudSync.error && (
+              <span className="min-w-0 flex-1 truncate text-red/80">{chat.cloudSync.error}</span>
+            )}
+            <span className="flex-1" />
+            {chat.cloudSync.phase !== "local" && (
+              <button
+                type="button"
+                className="shrink-0 rounded px-1 hover:bg-hover hover:text-fg disabled:opacity-40"
+                onClick={() => void chat.cloudSync.syncNow()}
+                disabled={chat.cloudSync.phase === "syncing"}
+              >
+                {t("chat.syncNow")}
+              </button>
+            )}
+          </div>
+        )}
       </div>
       )}
 
@@ -649,7 +799,55 @@ export function ChatView({ chat, models, taskModels, experts = [], disabled, bot
           </header>
         )}
         <div className="flex min-h-0 flex-1 flex-col gap-3.5 overflow-y-auto px-5 pt-6 pb-3" ref={scrollRef}>
-          {(chat.messages.length === 0 || isOnlyKickoffFailed) && !chat.loadingHistory && (
+          {showingCloud && (
+            <div className="mx-auto flex w-full max-w-[760px] shrink-0 flex-wrap items-center gap-2 rounded-[10px] border border-line bg-subtle px-3 py-2 text-[11.5px] text-fg-muted">
+              <Cloud size={13} className="shrink-0 text-fg-faint" />
+              <span className="font-medium text-fg">{viewingCloud?.title || t("chat.cloudHistory")}</span>
+              <span className="text-fg-faint">
+                {viewingCloud?.deviceName || t("chat.cloudOtherDevice")} · {t("chat.cloudReadOnly")}
+              </span>
+              <span className="flex-1" />
+              <button
+                type="button"
+                className="rounded px-1.5 py-0.5 hover:bg-hover hover:text-fg"
+                onClick={cloud.closeConversation}
+              >
+                {t("chat.backToLocal")}
+              </button>
+            </div>
+          )}
+          {showingCloud && cloud.hasMoreMessages && (
+            <div className="mx-auto w-full max-w-[760px] text-center">
+              <button
+                type="button"
+                className="rounded-full border border-line px-3 py-1 text-[11.5px] text-fg-muted hover:bg-hover disabled:opacity-50"
+                disabled={cloud.olderLoading}
+                onClick={() => void cloud.loadOlderMessages()}
+              >
+                {cloud.olderLoading ? t("common.loading") : t("chat.cloudLoadEarlier")}
+              </button>
+            </div>
+          )}
+          {showingCloud && cloud.messagesLoading && (
+            <div className="m-auto flex flex-col items-center gap-2 text-center text-fg-faint">
+              <Loader2 size={20} className="animate-spin" />
+            </div>
+          )}
+          {showingCloud && !cloud.messagesLoading && cloudMessages.length === 0 && !cloud.messagesError && (
+            <div className="m-auto flex flex-col items-center gap-2 text-center text-fg-faint">
+              <Cloud size={26} />
+              <h2 className="m-0 text-[19px] font-semibold text-fg">{t("chat.cloudNoMessages")}</h2>
+            </div>
+          )}
+          {showingCloud && cloudMessages.map((message, index) => (
+            <ChatMessageItem key={`cloud_${message.id}_${index}`} message={message} streaming={false} />
+          ))}
+          {showingCloud && cloud.messagesError && (
+            <div className="mx-auto w-full max-w-[760px] rounded-[10px] border border-red/30 bg-red-bg px-3 py-2 text-[12.5px] text-red">
+              {cloud.messagesError}
+            </div>
+          )}
+          {!showingCloud && (chat.messages.length === 0 || isOnlyKickoffFailed) && !chat.loadingHistory && (
             <div className="m-auto flex w-full max-w-[440px] flex-col items-center gap-3 py-6 text-center">
               {bot ? <BotAvatar avatar={bot.avatar} size="2xl" /> : <MessageSquare size={26} className="text-fg-faint" />}
               <div>
@@ -727,12 +925,12 @@ export function ChatView({ chat, models, taskModels, experts = [], disabled, bot
               )}
             </div>
           )}
-          {chat.loadingHistory && (
+          {!showingCloud && chat.loadingHistory && (
             <div className="m-auto flex flex-col items-center gap-2 text-center text-fg-faint">
               <Loader2 size={20} className="animate-spin" />
             </div>
           )}
-          {!isOnlyKickoffFailed && chat.messages.map((message, index) => {
+          {!showingCloud && !isOnlyKickoffFailed && chat.messages.map((message, index) => {
             const isLatestAssistant =
               index === chat.messages.length - 1 && message.role === "assistant";
             return message.task ? (
@@ -752,7 +950,7 @@ export function ChatView({ chat, models, taskModels, experts = [], disabled, bot
               </React.Fragment>
             );
           })}
-          {chat.streaming && chat.messages.at(-1)?.role !== "assistant" && (
+          {!showingCloud && chat.streaming && chat.messages.at(-1)?.role !== "assistant" && (
             <ChatThinkingBlock
               thinking={chat.thinking}
               streaming={chat.streaming}
@@ -761,7 +959,7 @@ export function ChatView({ chat, models, taskModels, experts = [], disabled, bot
               thinkingDurationMs={chat.thinkingDurationMs}
             />
           )}
-          {chat.error && !isOnlyKickoffFailed && (
+          {!showingCloud && chat.error && !isOnlyKickoffFailed && (
             <div role="alert" className="mx-auto flex w-full max-w-[760px] flex-wrap items-center justify-between gap-2 rounded-xl border border-red/20 bg-red-bg px-3.5 py-2.5 text-[12.5px] text-red">
               <span className="min-w-0 flex-1 break-words">{chat.error}</span>
               {bot && (
@@ -802,6 +1000,12 @@ export function ChatView({ chat, models, taskModels, experts = [], disabled, bot
             <button type="button" aria-label={isEn ? "Dismiss" : "关闭"} onClick={() => setModelChangeError(null)}><X size={14} /></button>
           </div>
         )}
+        {showingCloud ? (
+          <div className="mx-auto mt-2 mb-4 flex w-[calc(100%-44px)] max-w-[760px] items-center justify-center gap-2 rounded-[16px] border border-line bg-subtle px-4 py-3 text-center text-[12px] text-fg-faint">
+            <Cloud size={14} className="shrink-0" />
+            {t("chat.cloudComposerHint")}
+          </div>
+        ) : (
         <div
           className={`relative mx-auto mt-2 mb-4 w-[calc(100%-44px)] max-w-[760px] rounded-[20px] border px-3 pt-2.5 pb-2 transition-colors focus-within:border-line-strong focus-within:bg-surface ${
             dragOver ? "border-accent bg-surface" : "border-line bg-subtle/75"
@@ -1092,6 +1296,7 @@ export function ChatView({ chat, models, taskModels, experts = [], disabled, bot
             )}
           </div>
         </div>
+        )}
       </div>
 
       {botChat && bot && inspectorOpen && (

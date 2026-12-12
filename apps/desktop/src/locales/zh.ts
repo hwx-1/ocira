@@ -18,6 +18,7 @@ export const zh: Record<string, string> = {
   "common.loading": "加载中…",
   "common.empty": "暂无数据",
   "common.unbound": "未绑定",
+  "common.status": "状态",
   "common.comingSoon": "该分区将在后续阶段接入",
 
   // 侧边导航（主框架）
@@ -806,5 +807,35 @@ export const zh: Record<string, string> = {
   "composer.permission.fullAccessDialogRisk1": "关闭系统级沙箱保护，放开本地文件读写与网络访问限制，数据丢失或泄露风险显著上升。",
   "composer.permission.fullAccessDialogRisk2": "默认审批策略下，终端命令与文件修改将自动执行，不再逐条弹出人工确认。",
   "composer.permission.fullAccessDialogRisk3": "电脑操控与计划审查仍需人工审批；如需逐条确认所有操作，可在「设置 → 构成」中设为「全部询问」。",
-  "composer.permission.fullAccessDialogConfirm": "我已知晓风险，开启完全访问"
+  "composer.permission.fullAccessDialogConfirm": "我已知晓风险，开启完全访问",
+
+  // 对话 · 云历史与上行同步状态
+  "chat.untitled": "未命名会话",
+  "chat.sync.local": "本地模式",
+  "chat.sync.synced": "已同步",
+  "chat.sync.syncing": "同步中",
+  "chat.sync.pending": "待同步",
+  "chat.sync.failed": "同步失败",
+  "chat.syncNow": "立即同步",
+  "chat.cloudOtherDevices": "云端其他设备",
+  "chat.cloudOtherDevice": "云端历史",
+  "chat.cloudOtherHint": "只读查看已上传的其他设备会话，不会当作本地会话续聊",
+  "chat.cloudEmpty": "暂无其他设备的云端会话",
+  "chat.cloudLoadMore": "加载更多云端会话",
+  "chat.cloudHistory": "云端会话历史",
+  "chat.cloudReadOnly": "其他设备 / 云端只读",
+  "chat.backToLocal": "返回本地对话",
+  "chat.cloudLoadEarlier": "加载更早消息",
+  "chat.cloudNoMessages": "云端暂无可展示的消息",
+  "chat.cloudComposerHint": "这是只读云端历史；如需继续，请在原设备打开该会话。",
+  "task.cloudHistory": "云端历史",
+  "task.cloudHistoryTitle": "当前任务的云端同步",
+  "task.cloudUnavailable": "暂无云端事件，可能尚未上行完成",
+  "task.cloudEventPage": "最近一页事件",
+  "task.cloudLastSeq": "云端最大 seq",
+  "task.cloudLocalSeq": "本地最后 seq",
+  "task.cloudPending": "账号待同步：任务 {tasks}，事件 {events}",
+  "task.cloudLastSuccess": "最近成功：{time}",
+  "task.cloudOpen": "查看云端历史",
+  "task.cloudClose": "关闭"
 };

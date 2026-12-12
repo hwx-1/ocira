@@ -58,6 +58,7 @@ const READ_ONLY_METHODS = new Set([
   "models.snapshot",
   "chat.sessions",
   "chat.history",
+  "history.syncStatus",
   "usage.stats",
   "account.overview",
   "worktree.diff",

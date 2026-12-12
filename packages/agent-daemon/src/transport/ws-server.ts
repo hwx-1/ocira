@@ -161,6 +161,7 @@ import {
 import { createBrowserTools } from "../sandbox/browser.js";
 import { RemoteScreenSessionManager } from "../sandbox/remote-screen-session.js";
 import { cloudSession } from "../system/cloud-session.js";
+import { historySync } from "../system/history-sync.js";
 import { engineSettings } from "../system/settings.js";
 import { remoteManager } from "../system/remote.js";
 import { remoteStream } from "../system/remote-stream.js";
@@ -964,6 +965,7 @@ export class DaemonControlHub {
           this.eventCountSincePrune = 0;
           daemonDb.pruneTaskEvents(daemonConfig.taskEventBufferSize);
         }
+        historySync.poke();
       } catch (err) {
         console.error(`[Daemon] 事件持久化失败（不影响广播）: ${String(err)}`);
       }
@@ -1208,6 +1210,7 @@ export class DaemonControlHub {
     if ((existing?.title === "新对话" || existing?.title === "初始化向导") && lastText && !isFirstRunKickoff) {
       daemonDb.renameChatSession(sessionId, lastText.slice(0, 40));
     }
+    historySync.poke();
     const chatId = `chat_${randomUUID()}`;
     ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { chatId, sessionId, status: "accepted" } }));
     void this.runChatStream(ws, chatId, sessionId, {
@@ -1333,6 +1336,8 @@ export class DaemonControlHub {
         this.sendTo(ws, { type: "chat.error", ...ids, message: err instanceof Error ? err.message : String(err) });
       }
     } finally {
+      // 成功、停止后部分消息落库均已发生；错误无新消息时只是一次轻量扫描提示。
+      historySync.poke();
       this.activeChats.delete(chatId);
       this.keepAwake.release();
       if (options.bot) this.emit({ type: "chat.session.updated", botId: options.bot.id, sessionId });
@@ -2005,6 +2010,7 @@ export class DaemonControlHub {
             this.assertChatIdle(sessionId);
             const archived = method === "chat.archiveSession";
             const ok = daemonDb.setChatSessionArchived(sessionId, archived);
+            if (ok) historySync.poke();
             if (chatSession.botId) this.emit({ type: "chat.session.updated", botId: chatSession.botId, sessionId });
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { sessionId, archived, updated: ok } }));
           } else if (method === "chat.history") {
@@ -2023,11 +2029,14 @@ export class DaemonControlHub {
             if (!title) throw new Error("会话标题不能为空");
             const ok = daemonDb.renameChatSession(String(params.sessionId || ""), title.slice(0, 60));
             if (!ok) throw new Error("会话不存在");
+            historySync.poke();
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { renamed: true } }));
           } else if (method === "chat.deleteSession") {
             const sessionId = String(params.sessionId || "");
             this.assertChatIdle(sessionId);
-            const botId = daemonDb.getChatSession(sessionId)?.botId;
+            const existing = daemonDb.getChatSession(sessionId);
+            if (existing) historySync.recordConversationDelete(sessionId, existing.createdAt);
+            const botId = existing?.botId;
             const ok = daemonDb.deleteChatSession(sessionId);
             if (ok && botId) this.emit({ type: "chat.session.updated", botId, sessionId });
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { deleted: ok } }));
@@ -3215,7 +3224,9 @@ export class DaemonControlHub {
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: cloudSession.status() }));
           } else if (method === "cloud.session") {
             // 桌面端登录云账号后把会话交给本机引擎：云网关官方模型随之可用（无需设备接入凭证）
+            historySync.beforeCloudSessionChange();
             cloudSession.set(String(params.cloudUrl ?? ""), params.session ?? null);
+            historySync.onCloudSessionChanged();
             await modelPool.syncCloudModels();
             // 账号变化会影响远程操作：换号后旧配对作废并按新账号重连
             await remoteManager.handleCloudSessionChanged();
@@ -3237,8 +3248,13 @@ export class DaemonControlHub {
           } else if (method === "history.import") {
             const tool = String(params.tool || "") as ExternalTool;
             const result = importExternalSession(tool, String(params.id || ""));
+            historySync.poke();
             this.broadcast({ type: "chat.imported", sessionId: result.sessionId });
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result }));
+          } else if (method === "history.syncStatus") {
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: historySync.getStatus() }));
+          } else if (method === "history.syncNow") {
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: historySync.syncNow() }));
           } else if (method === "migration.scan") {
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: scanExternalApps() }));
           } else if (method === "migration.import") {
@@ -3351,6 +3367,7 @@ export class DaemonControlHub {
               typeof params.content === "string" ? params.content : undefined,
               typeof params.feedback === "string" ? params.feedback : undefined
             );
+            if (ok) historySync.poke();
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { resolved: ok } }));
           } else if (method === "approval.list") {
             // 重连补拉：当前仍在等待人工决策的审批（含其他客户端触发的）
@@ -3403,6 +3420,7 @@ export class DaemonControlHub {
               }
             }
             const ok = daemonDb.setTaskArchived(taskId, archiving);
+            if (ok) historySync.poke();
             this.scheduleRowsChanged(taskId, archiving);
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { taskId, archived: archiving, updated: ok } }));
           } else if (method === "task.rename") {
@@ -3413,6 +3431,7 @@ export class DaemonControlHub {
             if (rawTitle.length > 80) throw new Error("任务标题最多 80 个字符");
             const title = rawTitle || null;
             daemonDb.renameTask(taskId, title);
+            historySync.poke();
             this.broadcast({ type: "task.renamed", taskId, title });
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { taskId, title } }));
           } else if (method === "task.setPlanApproval") {

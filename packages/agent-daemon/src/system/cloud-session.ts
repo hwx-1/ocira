@@ -21,6 +21,7 @@ interface StoredSession {
 export interface CloudSessionStatus {
   linked: boolean;
   cloudUrl: string;
+  userId?: string;
   email?: string;
   displayName?: string;
   accessExpiresAt?: number;
@@ -76,6 +77,7 @@ class CloudSessionStore {
     return {
       linked: true,
       cloudUrl,
+      userId: session.user.id,
       email: session.user.email,
       displayName: session.user.displayName,
       accessExpiresAt: session.accessExpiresAt

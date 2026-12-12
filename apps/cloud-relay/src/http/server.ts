@@ -11,6 +11,9 @@ import { relayConfig } from "../config.js";
 import { RemoteHub } from "../remote/hub.js";
 import { RemoteService } from "../remote/service.js";
 import { applyCors } from "./cors.js";
+import { HistoryService } from "../history/service.js";
+import { AttachmentService } from "../attachments/service.js";
+import { ProfileService, ProfileValidationError } from "../auth/profile-service.js";
 
 /**
  * 账号 REST 层（node:http 轻量路由，零 Web 框架依赖）。
@@ -28,6 +31,8 @@ interface RequestContext {
 }
 
 const MAX_BODY_BYTES = 64 * 1024;
+const MAX_HISTORY_BODY_BYTES = 16 * 1024 * 1024;
+const MAX_IMAGE_BODY_BYTES = 12 * 1024 * 1024;
 
 function sendJson(res: ServerResponse, status: number, data: unknown) {
   const payload = JSON.stringify(data);
@@ -39,13 +44,13 @@ function sendError(res: ServerResponse, status: number, code: number, message: s
   sendJson(res, status, { error: { code, message } });
 }
 
-async function readBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+async function readBody(req: IncomingMessage, maxBytes = MAX_BODY_BYTES): Promise<Record<string, unknown>> {
   if (req.method === "GET" || req.method === "DELETE" || req.method === "OPTIONS") return {};
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const chunk of req) {
     size += (chunk as Buffer).length;
-    if (size > MAX_BODY_BYTES) throw new CloudApiError(-32600, 413, "请求体过大");
+    if (size > maxBytes) throw new CloudApiError(-32600, 413, "请求体过大");
     chunks.push(chunk as Buffer);
   }
   if (chunks.length === 0) return {};
@@ -87,9 +92,10 @@ interface Route {
   handler: Handler;
   /** true = 跳过统一 JSON body 解析（流式网关自行读原始 body，上限更大） */
   rawBody?: boolean;
+  bodyLimit?: number;
 }
 
-function route(method: string, path: string, handler: Handler, opts?: { rawBody?: boolean }): Route {
+function route(method: string, path: string, handler: Handler, opts?: { rawBody?: boolean; bodyLimit?: number }): Route {
   const keys: string[] = [];
   const pattern = new RegExp(
     "^" +
@@ -99,7 +105,7 @@ function route(method: string, path: string, handler: Handler, opts?: { rawBody?
       }) +
       "$"
   );
-  return { method, pattern, keys, handler, rawBody: opts?.rawBody };
+  return { method, pattern, keys, handler, rawBody: opts?.rawBody, bodyLimit: opts?.bodyLimit };
 }
 
 function queryLimit(req: IncomingMessage, fallback: number): number {
@@ -127,7 +133,10 @@ export function createHttpServer(
   billing: BillingService,
   gateway: AiGateway,
   remote: RemoteService,
-  chat: ChatService
+  chat: ChatService,
+  history: HistoryService,
+  attachments: AttachmentService,
+  profiles: ProfileService
 ): { server: Server; remoteHub: RemoteHub } {
   const routes: Route[] = [
     route("GET", "/healthz", async (ctx) => sendJson(ctx.res, 200, { status: "alive", ts: Date.now() })),
@@ -177,7 +186,33 @@ export function createHttpServer(
     }),
     route("GET", "/v1/auth/me", async (ctx) => {
       const userId = await requireUser(ctx);
-      sendJson(ctx.res, 200, await accounts.me(userId));
+      const profile = await profiles.getProfile(userId).catch((err) => {
+        if (err instanceof ProfileValidationError) return accounts.me(userId);
+        throw err;
+      });
+      const avatarUrl = await attachments.signedUrlByObjectKey(userId, profile.avatarKey);
+      sendJson(ctx.res, 200, { ...profile, avatarUrl: avatarUrl ?? null });
+    }),
+    route("PATCH", "/v1/auth/me", async (ctx) => {
+      const userId = await requireUser(ctx);
+      try {
+        const profile =
+          ctx.body.displayName !== undefined
+            ? await profiles.updateDisplayName(userId, ctx.body.displayName)
+            : ctx.body.avatarAttachmentId !== undefined
+              ? await profiles.updateAvatar(
+                  userId,
+                  ctx.body.avatarAttachmentId === null ? null : String(ctx.body.avatarAttachmentId)
+                )
+              : await profiles.getProfile(userId);
+        const avatarUrl = await attachments.signedUrlByObjectKey(userId, profile.avatarKey);
+        sendJson(ctx.res, 200, { ...profile, avatarUrl: avatarUrl ?? null });
+      } catch (err) {
+        if (err instanceof ProfileValidationError) {
+          throw new CloudApiError(-32602, err.httpStatus, err.message);
+        }
+        throw err;
+      }
     }),
 
     // ---------- OAuth ----------
@@ -361,6 +396,117 @@ export function createHttpServer(
       sendJson(ctx.res, 200, { cleared: true });
     }),
 
+    // ---------- 三端云端历史与私有附件 ----------
+    route("POST", "/v1/history/sync", async (ctx) => {
+      const userId = await requireUser(ctx);
+      sendJson(ctx.res, 200, await history.syncBatch(userId, ctx.body as never));
+    }, { bodyLimit: MAX_HISTORY_BODY_BYTES }),
+    route("GET", "/v1/history/conversations", async (ctx) => {
+      const userId = await requireUser(ctx);
+      const url = new URL(ctx.req.url ?? "/", "http://localhost");
+      sendJson(ctx.res, 200, await history.listConversations(userId, {
+        limit: queryLimit(ctx.req, 50),
+        archived: url.searchParams.get("archived") === "true" || url.searchParams.get("archived") === "1",
+        cursor: url.searchParams.get("cursor")
+      }));
+    }),
+    route("GET", "/v1/history/conversations/:id/messages", async (ctx) => {
+      const userId = await requireUser(ctx);
+      if (!(await chat.ownsConversation(userId, ctx.params.id))) {
+        throw new CloudApiError(-32602, 404, "会话不存在或已删除");
+      }
+      const url = new URL(ctx.req.url ?? "/", "http://localhost");
+      const result = await history.listMessagePage(userId, ctx.params.id, {
+        limit: queryLimit(ctx.req, 100),
+        before: url.searchParams.get("before")
+      });
+      const ids = result.messages.flatMap((m) => (m.attachments ?? []).map((a) => a.id));
+      const views = await attachments.listForUser(userId, ids);
+      const byId = new Map(views.map((a) => [a.id, a]));
+      result.messages = result.messages.map((m) => ({
+        ...m,
+        attachments: (m.attachments ?? []).map((a) => byId.get(a.id)).filter((a): a is NonNullable<typeof a> => Boolean(a))
+      }));
+      sendJson(ctx.res, 200, result);
+    }),
+    route("PATCH", "/v1/history/conversations/:id", async (ctx) => {
+      const userId = await requireUser(ctx);
+      await history.updateConversation(userId, ctx.params.id, {
+        title: ctx.body.title,
+        archived: ctx.body.archived
+      });
+      sendJson(ctx.res, 200, { updated: true });
+    }),
+    route("DELETE", "/v1/history/conversations/:id", async (ctx) => {
+      const userId = await requireUser(ctx);
+      sendJson(ctx.res, 200, await history.deleteConversation(userId, ctx.params.id));
+    }),
+    route("GET", "/v1/history/tasks", async (ctx) => {
+      const userId = await requireUser(ctx);
+      const url = new URL(ctx.req.url ?? "/", "http://localhost");
+      sendJson(ctx.res, 200, await history.listTasks(userId, {
+        limit: queryLimit(ctx.req, 50),
+        archived: url.searchParams.get("archived") === "true",
+        deviceId: url.searchParams.get("deviceId") ?? undefined,
+        cursor: url.searchParams.get("cursor")
+      }));
+    }),
+    route("GET", "/v1/history/tasks/:deviceId/:taskId", async (ctx) => {
+      const userId = await requireUser(ctx);
+      sendJson(ctx.res, 200, await history.getTask(userId, ctx.params.deviceId, ctx.params.taskId));
+    }),
+    route("GET", "/v1/history/tasks/:deviceId/:taskId/events", async (ctx) => {
+      const userId = await requireUser(ctx);
+      const url = new URL(ctx.req.url ?? "/", "http://localhost");
+      sendJson(ctx.res, 200, await history.getTaskEvents(userId, ctx.params.deviceId, ctx.params.taskId, {
+        limit: queryLimit(ctx.req, 200),
+        beforeSeq: Number(url.searchParams.get("beforeSeq") ?? 0),
+        sinceSeq: Number(url.searchParams.get("sinceSeq") ?? 0)
+      }));
+    }),
+    route("POST", "/v1/attachments/upload", async (ctx) => {
+      const userId = await requireUser(ctx);
+      const view = await attachments.uploadImage(userId, {
+        deviceId: ctx.body.deviceId === undefined ? "" : String(ctx.body.deviceId),
+        localId: ctx.body.localId === undefined ? undefined : String(ctx.body.localId),
+        kind: ctx.body.kind === "avatar" || ctx.body.kind === "task" ? ctx.body.kind : "chat",
+        name: ctx.body.name === undefined ? undefined : String(ctx.body.name),
+        mimeType: ctx.body.mimeType === undefined ? undefined : String(ctx.body.mimeType),
+        data: ctx.body.data === undefined ? undefined : String(ctx.body.data),
+        conversationId: ctx.body.conversationId === undefined ? undefined : String(ctx.body.conversationId),
+        taskId: ctx.body.taskId === undefined ? undefined : String(ctx.body.taskId)
+      });
+      // 客户端永远不需要知道 objectKey，签名 URL 才是唯一访问路径。
+      const { objectKey: _objectKey, ...safe } = view;
+      sendJson(ctx.res, 200, safe);
+    }, { bodyLimit: MAX_IMAGE_BODY_BYTES }),
+    route("GET", "/v1/attachments/:id/url", async (ctx) => {
+      const userId = await requireUser(ctx);
+      const row = await attachments.getOwned(userId, ctx.params.id);
+      sendJson(ctx.res, 200, { url: await attachments.signedUrl(row), expiresIn: 300 });
+    }),
+    route("DELETE", "/v1/attachments/:id", async (ctx) => {
+      const userId = await requireUser(ctx);
+      sendJson(ctx.res, 200, await attachments.remove(userId, ctx.params.id));
+    }),
+    // 本地对象驱动的签名内容路由：签名绑定附件 id 与过期时间，不依赖 Bucket 公共读。
+    route("GET", "/v1/attachments/:id/content", async (ctx) => {
+      const url = new URL(ctx.req.url ?? "/", "http://localhost");
+      attachments.assertLocalSignature(
+        ctx.params.id,
+        url.searchParams.get("expires"),
+        url.searchParams.get("signature")
+      );
+      const image = await attachments.openBySignedId(ctx.params.id);
+      ctx.res.writeHead(200, {
+        "Content-Type": image.mimeType,
+        "Content-Length": image.body.length,
+        "Cache-Control": "private, max-age=60",
+        "X-Content-Type-Options": "nosniff"
+      });
+      ctx.res.end(image.body);
+    }),
+
     // ---------- 远程操作（设备中继） ----------
     route("POST", "/v1/remote/hosts", async (ctx) => {
       const userId = await requireUser(ctx);
@@ -450,7 +596,7 @@ export function createHttpServer(
         if (!match) continue;
         const params: Record<string, string> = {};
         r.keys.forEach((key, i) => (params[key] = decodeURIComponent(match[i + 1])));
-        const body = r.rawBody ? {} : await readBody(req);
+        const body = r.rawBody ? {} : await readBody(req, r.bodyLimit);
         await r.handler({ req, res, params, body });
         return;
       }

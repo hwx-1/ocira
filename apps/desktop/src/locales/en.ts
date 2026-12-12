@@ -18,6 +18,7 @@ export const en: Record<string, string> = {
   "common.loading": "Loading…",
   "common.empty": "No data",
   "common.unbound": "Unbound",
+  "common.status": "Status",
   "common.comingSoon": "This section lands in a later phase",
 
   // Sidebar navigation (main framework)
@@ -806,5 +807,35 @@ export const en: Record<string, string> = {
   "composer.permission.fullAccessDialogRisk1": "OS sandboxing is disabled and file/network restrictions are lifted, significantly increasing the risk of data loss or leakage.",
   "composer.permission.fullAccessDialogRisk2": "Under the default approval policy, shell commands and file writes run automatically without per-step confirmation.",
   "composer.permission.fullAccessDialogRisk3": "Computer-use actions and plan reviews still require manual approval; to confirm every action, set Approval Policy to \"Always ask\" in Settings -> Configuration.",
-  "composer.permission.fullAccessDialogConfirm": "I understand, enable Full access"
+  "composer.permission.fullAccessDialogConfirm": "I understand, enable Full access",
+
+  // Chat · cloud history and upload sync status
+  "chat.untitled": "Untitled conversation",
+  "chat.sync.local": "Local only",
+  "chat.sync.synced": "Synced",
+  "chat.sync.syncing": "Syncing",
+  "chat.sync.pending": "Pending",
+  "chat.sync.failed": "Sync failed",
+  "chat.syncNow": "Sync now",
+  "chat.cloudOtherDevices": "Other devices in cloud",
+  "chat.cloudOtherDevice": "Cloud history",
+  "chat.cloudOtherHint": "Read-only view of conversations uploaded from other devices; they cannot be continued here",
+  "chat.cloudEmpty": "No cloud conversations from other devices yet",
+  "chat.cloudLoadMore": "Load more cloud conversations",
+  "chat.cloudHistory": "Cloud conversation history",
+  "chat.cloudReadOnly": "Other device / cloud read-only",
+  "chat.backToLocal": "Back to local chat",
+  "chat.cloudLoadEarlier": "Load earlier messages",
+  "chat.cloudNoMessages": "No cloud messages to show",
+  "chat.cloudComposerHint": "This is read-only cloud history. To continue, open this conversation on the original device.",
+  "task.cloudHistory": "Cloud history",
+  "task.cloudHistoryTitle": "Cloud sync for this task",
+  "task.cloudUnavailable": "No cloud events yet; upload may still be in progress",
+  "task.cloudEventPage": "Latest page events",
+  "task.cloudLastSeq": "Cloud max seq",
+  "task.cloudLocalSeq": "Local last seq",
+  "task.cloudPending": "Pending upload: tasks {tasks}, events {events}",
+  "task.cloudLastSuccess": "Last success: {time}",
+  "task.cloudOpen": "View cloud history",
+  "task.cloudClose": "Close"
 };

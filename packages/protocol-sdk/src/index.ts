@@ -12,3 +12,4 @@ export * from "./git.js";
 export * from "./settings.js";
 export * from "./bots.js";
 export * from "./plugin-kernel.js";
+export * from "./cloud-history.js";

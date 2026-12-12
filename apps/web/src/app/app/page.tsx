@@ -22,6 +22,7 @@ import { AppSidebar, TAB_LABELS } from "@/components/AppSidebar";
 import { Button } from "@/components/ui/button";
 import { BillingPanel } from "@/components/BillingPanel";
 import { ChatWorkspace } from "@/components/ChatWorkspace";
+import { CloudTaskHistoryPanel } from "@/components/CloudTaskHistoryPanel";
 import { SettingsPanel } from "@/components/SettingsPanel";
 
 /**
@@ -42,7 +43,7 @@ export default function WorkspacePage() {
   const [prefs, setPrefs] = useState<WebPrefs>(DEFAULT_PREFS);
 
   // 对话统一走云网关；挂在页面级，切换标签页记录不丢失
-  const chat = useCloudChat(selectedModel);
+  const chat = useCloudChat(selectedModel, signedIn);
 
   // ---------- 登录门禁 + OAuth 回跳 otc 兑换 ----------
   // 未登录不跳转：工作台以访客身份可浏览，只有真正开始对话时才弹登录
@@ -170,6 +171,7 @@ export default function WorkspacePage() {
         onSelect={switchTab}
         signedIn={signedIn}
         onLogin={() => setAuthDialogOpen(true)}
+        chat={chat}
         mobileOpen={mobileNavOpen}
         onCloseMobile={() => setMobileNavOpen(false)}
         collapsed={sidebarCollapsed}
@@ -227,6 +229,10 @@ export default function WorkspacePage() {
                 onRequireAuth={() => setAuthDialogOpen(true)}
                 sendShortcut={prefs.sendShortcut}
               />
+            )}
+
+            {activeTab === "tasks" && (
+              <CloudTaskHistoryPanel signedIn={signedIn} onRequireAuth={() => setAuthDialogOpen(true)} />
             )}
 
             {activeTab === "billing" && <BillingPanel onGoAccount={() => switchTab("account")} />}

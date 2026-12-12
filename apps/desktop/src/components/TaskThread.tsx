@@ -38,6 +38,7 @@ import {
   type TimelineItem
 } from "../lib/workspace-types";
 import { DiffView } from "./DiffView";
+import { TaskCloudHistory } from "./TaskCloudHistory";
 import { AgentVisualBoard } from "./visual/AgentVisualBoard";
 import { EphemeralSwarmCard } from "./EphemeralSwarmCard";
 import { ActivityLog } from "./thread/ActivityLog";
@@ -216,6 +217,7 @@ export function TaskThread(props: TaskThreadProps) {
           </span>
         )}
         {task.status === "queued" && <span className={CHIP_GRAY}>排队中</span>}
+        <TaskCloudHistory taskId={task.id} localLastSeq={detail?.lastSeq ?? 0} />
         <div className="flex-1" />
         {/* 对话流 / 编程视图 切换 */}
         <div className="inline-flex shrink-0 items-center gap-0.5 rounded-lg bg-subtle p-0.5 text-[11.5px]">

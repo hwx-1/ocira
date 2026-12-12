@@ -51,25 +51,135 @@ export interface ChatWireMessage {
   content: string;
 }
 
-// ---------- 手机端云端对话（/v1/chat/*） ----------
+// ---------- 云端历史（/v1/history/*，与 protocol-sdk/cloud-history 对齐） ----------
 
-/** 会话列表项：标题取首条用户消息前 20 字，preview 为末条消息摘要 */
-export interface ChatConversationSummary {
+export type CloudConversationSource = "cloud" | "desktop" | string;
+
+/** 会话列表项：preview 为末条消息摘要；桌面上行会话携带来源设备。 */
+export interface CloudConversationSummary {
   id: string;
   title: string;
   preview: string;
   messageCount: number;
   createdAt: number;
   updatedAt: number;
+  archivedAt?: number | null;
+  deviceId?: string;
+  deviceName?: string;
+  source?: CloudConversationSource;
+  hasMore?: boolean;
+  nextCursor?: string | null;
 }
 
-/** 云端历史消息：modelId 仅用于展示「由 xx 生成」 */
-export interface ChatHistoryMessage {
+export interface CloudConversationPage {
+  conversations: CloudConversationSummary[];
+  hasMore: boolean;
+  nextCursor: string | null;
+}
+
+export interface CloudAttachmentView {
+  id: string;
+  name: string;
+  mimeType: string;
+  size: number;
+  createdAt: number;
+  /** 详情接口返回的短期签名地址；可能是相对 /v1/attachments/... 路径。 */
+  url?: string;
+}
+
+/** 云端历史消息：modelId 仅用于展示「由 xx 生成」。 */
+export interface CloudHistoryMessage {
   id: string;
   role: "user" | "assistant" | "system";
   content: string;
   modelId: string | null;
   createdAt: number;
+  messageKey?: string | null;
+  attachments?: CloudAttachmentView[];
+}
+
+export interface CloudMessagePage {
+  conversationId?: string;
+  messages: CloudHistoryMessage[];
+  hasMore: boolean;
+  nextCursor: string | null;
+}
+
+/** 兼容移动端既有命名；列表与详情已切换到 /v1/history。 */
+export type ChatConversationSummary = CloudConversationSummary;
+export type ChatHistoryMessage = CloudHistoryMessage;
+
+export interface CloudTaskSummary {
+  id: string;
+  deviceId: string;
+  deviceName?: string;
+  prompt: string;
+  title?: string | null;
+  workspacePath: string;
+  workspaceName?: string;
+  status: string;
+  isolation?: string;
+  branchName?: string | null;
+  round?: number;
+  priority?: number;
+  expertId?: string | null;
+  archivedAt?: number | null;
+  createdAt: number;
+  updatedAt: number;
+  syncedAt?: number;
+}
+
+export interface CloudTaskPage {
+  tasks: CloudTaskSummary[];
+  hasMore: boolean;
+  nextCursor: string | null;
+}
+
+export interface CloudTaskEventView {
+  seq: number;
+  taskId: string;
+  event: Record<string, unknown>;
+  createdAt: number;
+}
+
+export interface CloudTaskRoundView {
+  round: number;
+  execution: Record<string, unknown>;
+  createdAt: number;
+}
+
+export interface CloudTaskFollowUpView {
+  id: string;
+  prompt: string;
+  expertId?: string | null;
+  attachmentIds: string[];
+  modelChoice?: unknown;
+  createdAt: number;
+}
+
+export interface CloudTaskApprovalView {
+  id: string;
+  actionType: string;
+  summary: string;
+  payload: Record<string, unknown>;
+  status: string;
+  resolvedBy?: string | null;
+  createdAt: number;
+  resolvedAt?: number | null;
+}
+
+export interface CloudTaskDetail {
+  task: CloudTaskSummary;
+  rounds: CloudTaskRoundView[];
+  followUps: CloudTaskFollowUpView[];
+  approvals: CloudTaskApprovalView[];
+}
+
+export interface CloudTaskEventPage {
+  events: CloudTaskEventView[];
+  hasMore: boolean;
+  nextBeforeSeq: number | null;
+  lastSeq: number | null;
 }
 
 export interface ChatMemoryItem {

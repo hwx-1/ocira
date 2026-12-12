@@ -212,6 +212,8 @@ export const RpcRequestSchema = z.object({
     "system.selfcheck",
     "history.scan",
     "history.import",
+    "history.syncStatus",
+    "history.syncNow",
     "migration.scan",
     "migration.import",
     "remote.status",

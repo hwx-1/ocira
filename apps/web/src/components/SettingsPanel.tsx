@@ -5,6 +5,7 @@ import {
   ArrowLeft,
   Check,
   Keyboard,
+  Loader2,
   Monitor,
   Moon,
   Palette,
@@ -12,7 +13,8 @@ import {
   UserRound,
   type LucideIcon
 } from "lucide-react";
-import { loadCloudSession } from "@/lib/cloud-session";
+import { cloudApi } from "@/lib/cloud-api";
+import { CLOUD_SESSION_EVENT, loadCloudSession, saveCloudSession } from "@/lib/cloud-session";
 import type { FontSizePref, SendShortcutPref, ThemePref, WebPrefs } from "@/lib/prefs";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -91,18 +93,34 @@ function SettingsSection({
   );
 }
 
-/** 个人设置：云端只读资料 + 本机昵称、外观与真实生效的对话偏好。 */
+/** 个人设置：云端资料、昵称，以及外观与真实生效的对话偏好。 */
 export function SettingsPanel({ prefs, signedIn, onSavePrefs, onLogin, onGoAccount }: SettingsPanelProps) {
   const [nickname, setNickname] = useState(prefs.nickname);
   const [nicknameSaved, setNicknameSaved] = useState(false);
+  const [nicknameSaving, setNicknameSaving] = useState(false);
+  const [nicknameError, setNicknameError] = useState<string | null>(null);
+  const [sessionUser, setSessionUser] = useState(() => (signedIn ? loadCloudSession()?.user ?? null : null));
+  const [avatarSaving, setAvatarSaving] = useState(false);
+  const [avatarError, setAvatarError] = useState<string | null>(null);
+  const [avatarPreview, setAvatarPreview] = useState<string | null>(null);
+  const avatarInputRef = useRef<HTMLInputElement>(null);
   const [activeSection, setActiveSection] = useState<(typeof SECTIONS)[number]["id"]>("profile");
   const saveTimer = useRef<number | null>(null);
-  const sessionUser = signedIn ? loadCloudSession()?.user : null;
-  const nicknameDirty = nickname.trim() !== prefs.nickname;
+  const currentNickname = signedIn ? sessionUser?.displayName || "" : prefs.nickname;
+  const nicknameDirty = nickname.trim() !== currentNickname;
 
   useEffect(() => {
-    setNickname(prefs.nickname);
-  }, [prefs.nickname]);
+    const syncSession = () => setSessionUser(signedIn ? loadCloudSession()?.user ?? null : null);
+    syncSession();
+    window.addEventListener(CLOUD_SESSION_EVENT, syncSession);
+    return () => window.removeEventListener(CLOUD_SESSION_EVENT, syncSession);
+  }, [signedIn]);
+
+  useEffect(() => {
+    setNickname(currentNickname);
+    // 仅在云端资料或登录态变化时重置草稿；其他偏好更新不覆盖正在输入的昵称。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [signedIn, sessionUser?.displayName]);
 
   useEffect(() => {
     if (!nicknameSaved) return;
@@ -120,10 +138,80 @@ export function SettingsPanel({ prefs, signedIn, onSavePrefs, onLogin, onGoAccou
     });
   };
 
-  const saveNickname = () => {
-    if (!nicknameDirty) return;
-    onSavePrefs({ ...prefs, nickname: nickname.trim() });
-    setNicknameSaved(true);
+  const saveAvatar = async (file: File) => {
+    if (avatarSaving) return;
+    setAvatarSaving(true);
+    setAvatarError(null);
+    try {
+      if (!/^image\/(png|jpeg|webp|gif)$/.test(file.type)) {
+        throw new Error("仅支持 PNG / JPEG / WebP / GIF 图片");
+      }
+      if (file.size > 8 * 1024 * 1024) {
+        throw new Error("头像不能超过 8MB");
+      }
+      const data = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result ?? ""));
+        reader.onerror = () => reject(new Error("读取图片失败"));
+        reader.readAsDataURL(file);
+      });
+      const uploaded = await cloudApi.uploadAvatar({ name: file.name, mimeType: file.type, data });
+      const profile = await cloudApi.updateMyProfile({ avatarAttachmentId: uploaded.id });
+      const session = loadCloudSession();
+      if (session) saveCloudSession({ ...session, user: profile });
+      setSessionUser(profile);
+      setAvatarPreview(data);
+    } catch (err) {
+      setAvatarError(err instanceof Error ? err.message : "头像保存失败，请稍后重试。");
+    } finally {
+      setAvatarSaving(false);
+    }
+  };
+
+  const clearAvatar = async () => {
+    if (avatarSaving) return;
+    setAvatarSaving(true);
+    setAvatarError(null);
+    try {
+      const profile = await cloudApi.updateMyProfile({ avatarAttachmentId: null });
+      const session = loadCloudSession();
+      if (session) saveCloudSession({ ...session, user: profile });
+      setSessionUser(profile);
+      setAvatarPreview(null);
+    } catch (err) {
+      setAvatarError(err instanceof Error ? err.message : "清除头像失败，请稍后重试。");
+    } finally {
+      setAvatarSaving(false);
+    }
+  };
+
+  const saveNickname = async () => {
+    if (!nicknameDirty || nicknameSaving) return;
+    const next = nickname.trim();
+    if (signedIn && !next) {
+      setNicknameError("云端昵称不能为空，请输入 1–64 个字符。");
+      return;
+    }
+
+    setNicknameSaving(true);
+    setNicknameError(null);
+    setNicknameSaved(false);
+    try {
+      let displayName = next;
+      if (signedIn) {
+        const profile = await cloudApi.updateMyProfile({ displayName: next });
+        displayName = profile.displayName;
+        const session = loadCloudSession();
+        if (session) saveCloudSession({ ...session, user: profile });
+      }
+      onSavePrefs({ ...prefs, nickname: displayName });
+      setNickname(displayName);
+      setNicknameSaved(true);
+    } catch (err) {
+      setNicknameError(err instanceof Error ? err.message : "昵称保存失败，请稍后重试。");
+    } finally {
+      setNicknameSaving(false);
+    }
   };
 
   return (
@@ -169,26 +257,89 @@ export function SettingsPanel({ prefs, signedIn, onSavePrefs, onLogin, onGoAccou
             description="云端账号信息由登录账号决定，网页端不提供公开社交资料。"
           >
             {signedIn ? (
-              <dl className="space-y-2.5 rounded-lg border border-border bg-surface/50 p-3 text-caption">
-                <div className="flex flex-col gap-0.5 sm:flex-row sm:items-center sm:gap-4">
-                  <dt className="w-20 shrink-0 text-muted-foreground">云端名称</dt>
-                  <dd className="min-w-0 break-words font-medium text-foreground">{sessionUser?.displayName || "云端用户"}</dd>
-                </div>
-                <div className="flex flex-col gap-0.5 sm:flex-row sm:items-center sm:gap-4">
-                  <dt className="w-20 shrink-0 text-muted-foreground">邮箱</dt>
-                  <dd className="min-w-0 break-all text-foreground-secondary">{sessionUser?.email || "—"}</dd>
-                </div>
-                <div className="flex flex-col gap-0.5 sm:flex-row sm:items-center sm:gap-4">
-                  <dt className="w-20 shrink-0 text-muted-foreground">验证状态</dt>
-                  <dd>
-                    {sessionUser?.emailVerified ? (
-                      <Badge variant="success">邮箱已验证</Badge>
+              <div className="space-y-3">
+                <div className="flex items-center gap-3 rounded-lg border border-border bg-surface/50 p-3">
+                  <span className="flex h-12 w-12 shrink-0 items-center justify-center overflow-hidden rounded-full bg-secondary text-body font-medium text-foreground">
+                    {avatarPreview || sessionUser?.avatarUrl ? (
+                      // eslint-disable-next-line @next/next/no-img-element
+                      <img
+                        src={avatarPreview ?? sessionUser?.avatarUrl ?? ""}
+                        alt="头像预览"
+                        className="h-full w-full object-cover"
+                      />
                     ) : (
-                      <Badge variant="warning">邮箱未验证</Badge>
+                      (sessionUser?.displayName || "云").slice(0, 1).toUpperCase()
                     )}
-                  </dd>
+                  </span>
+                  <div className="min-w-0 flex-1">
+                    <p className="text-caption font-medium text-foreground">云端头像</p>
+                    <p className="mt-0.5 text-caption text-muted-foreground">
+                      PNG / JPEG / WebP / GIF，最大 8MB，保存后同步到其他设备。
+                    </p>
+                    <div className="mt-2 flex flex-wrap gap-2">
+                      <input
+                        ref={avatarInputRef}
+                        type="file"
+                        accept="image/png,image/jpeg,image/webp,image/gif"
+                        className="sr-only"
+                        onChange={(event) => {
+                          const file = event.target.files?.[0];
+                          event.target.value = "";
+                          if (file) void saveAvatar(file);
+                        }}
+                      />
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        disabled={avatarSaving}
+                        onClick={() => avatarInputRef.current?.click()}
+                        className="h-8 gap-1.5"
+                      >
+                        {avatarSaving && <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />}
+                        {avatarSaving ? "上传中…" : "上传头像"}
+                      </Button>
+                      {(avatarPreview || sessionUser?.avatarUrl) && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="ghost"
+                          disabled={avatarSaving}
+                          onClick={() => void clearAvatar()}
+                          className="h-8"
+                        >
+                          移除
+                        </Button>
+                      )}
+                    </div>
+                    {avatarError && (
+                      <p className="mt-1.5 text-caption text-[color:var(--danger-fg)]" role="alert">
+                        {avatarError}
+                      </p>
+                    )}
+                  </div>
                 </div>
-              </dl>
+                <dl className="space-y-2.5 rounded-lg border border-border bg-surface/50 p-3 text-caption">
+                  <div className="flex flex-col gap-0.5 sm:flex-row sm:items-center sm:gap-4">
+                    <dt className="w-20 shrink-0 text-muted-foreground">云端名称</dt>
+                    <dd className="min-w-0 break-words font-medium text-foreground">{sessionUser?.displayName || "云端用户"}</dd>
+                  </div>
+                  <div className="flex flex-col gap-0.5 sm:flex-row sm:items-center sm:gap-4">
+                    <dt className="w-20 shrink-0 text-muted-foreground">邮箱</dt>
+                    <dd className="min-w-0 break-all text-foreground-secondary">{sessionUser?.email || "—"}</dd>
+                  </div>
+                  <div className="flex flex-col gap-0.5 sm:flex-row sm:items-center sm:gap-4">
+                    <dt className="w-20 shrink-0 text-muted-foreground">验证状态</dt>
+                    <dd>
+                      {sessionUser?.emailVerified ? (
+                        <Badge variant="success">邮箱已验证</Badge>
+                      ) : (
+                        <Badge variant="warning">邮箱未验证</Badge>
+                      )}
+                    </dd>
+                  </div>
+                </dl>
+              </div>
             ) : (
               <div className="flex flex-col items-start gap-3 rounded-lg border border-border bg-surface/50 p-3 sm:flex-row sm:items-center sm:justify-between">
                 <p className="text-caption text-muted-foreground">登录后可查看云端名称、邮箱与验证状态。</p>
@@ -202,14 +353,16 @@ export function SettingsPanel({ prefs, signedIn, onSavePrefs, onLogin, onGoAccou
               className="mt-4 border-t border-border pt-4"
               onSubmit={(event) => {
                 event.preventDefault();
-                saveNickname();
+                void saveNickname();
               }}
             >
               <label htmlFor="pref-nickname" className="text-caption font-medium text-foreground">
-                本地昵称
+                {signedIn ? "云端昵称" : "本机昵称"}
               </label>
               <p className="mt-1 text-caption leading-5 text-muted-foreground">
-                用于当前浏览器的个人主页头像展示，不会修改云端 displayName，也不会同步到其他设备。
+                {signedIn
+                  ? "用于云端账号与个人主页头像，保存后同步到其他设备。"
+                  : "仅用于当前浏览器的个人主页头像展示；登录后可设置云端昵称。"}
               </p>
               <div className="mt-2.5 flex flex-col gap-2 sm:flex-row">
                 <Input
@@ -218,21 +371,30 @@ export function SettingsPanel({ prefs, signedIn, onSavePrefs, onLogin, onGoAccou
                   onChange={(event) => {
                     setNickname(event.target.value);
                     setNicknameSaved(false);
+                    setNicknameError(null);
                   }}
-                  placeholder="留空则使用云端名称或邮箱首字母"
-                  maxLength={32}
-                  autoComplete="off"
+                  placeholder={signedIn ? "输入云端昵称（1–64 个字符）" : "留空则使用邮箱首字母"}
+                  maxLength={64}
+                  autoComplete="nickname"
+                  disabled={nicknameSaving}
+                  aria-invalid={Boolean(nicknameError)}
                   className="h-9 max-w-sm"
                 />
-                <Button type="submit" size="sm" disabled={!nicknameDirty} className="h-9 shrink-0">
-                  保存昵称
+                <Button type="submit" size="sm" disabled={!nicknameDirty || nicknameSaving} className="h-9 shrink-0 gap-1.5">
+                  {nicknameSaving && <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />}
+                  {nicknameSaving ? "保存中…" : "保存昵称"}
                 </Button>
               </div>
               <div className="mt-2 min-h-[18px]" aria-live="polite">
                 {nicknameSaved && !nicknameDirty && (
                   <span className="inline-flex items-center gap-1 text-caption text-[color:var(--success-fg)]">
                     <Check className="h-3 w-3" aria-hidden="true" />
-                    已保存，主页头像立即更新
+                    已保存，个人主页立即更新
+                  </span>
+                )}
+                {nicknameError && (
+                  <span role="alert" className="text-caption text-[color:var(--danger-fg)]">
+                    {nicknameError}
                   </span>
                 )}
               </div>

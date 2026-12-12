@@ -306,7 +306,16 @@ export class AiGateway {
       } else {
         conversationId = await this.chat.createConversation(identity.userId, deriveTitle(incoming.persistedText));
       }
-      await this.chat.appendMessage(identity.userId, conversationId, { role: "user", content: incoming.persistedText });
+      // 客户端稳定消息 ID：网络重试时同一条提问不会重复落库。
+      const clientMessageId =
+        typeof body.clientMessageId === "string" && body.clientMessageId.trim()
+          ? body.clientMessageId.trim().slice(0, 128)
+          : null;
+      await this.chat.appendMessage(identity.userId, conversationId, {
+        role: "user",
+        content: incoming.persistedText,
+        clientMessageId
+      });
       const history = await this.chat.listMessages(identity.userId, conversationId);
       const memories = (await this.chat.isMemoryEnabled(identity.userId))
         ? await this.chat.recentMemories(identity.userId)

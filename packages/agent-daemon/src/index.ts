@@ -6,6 +6,7 @@ import { recoverInterruptedTaskEvents } from "./system/startup-recovery.js";
 import { modelPool } from "./model-pool/gateway.js";
 import { DaemonControlHub } from "./transport/ws-server.js";
 import { remoteManager } from "./system/remote.js";
+import { historySync } from "./system/history-sync.js";
 import { pluginRuntime } from "./plugin-runtime/manager.js";
 import { providerRegistry } from "./model-provider-runtime/global.js";
 
@@ -112,6 +113,8 @@ async function bootstrap() {
 
   // 云账号已登录时，把云网关官方模型目录同步进模型池（平台 Key 不落本地）
   void modelPool.syncCloudModels();
+  // 历史上行仅在 Daemon 主进程显式启动；登录态由 cloudSession 提供，未登录时零网络请求。
+  historySync.start();
 
   process.on("exit", () => {
     cleanupPidFile();

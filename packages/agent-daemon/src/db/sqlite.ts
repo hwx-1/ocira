@@ -1025,6 +1025,13 @@ class DaemonDatabase {
     return row ? JSON.parse(row.execution) as TaskRoundExecution : undefined;
   }
 
+  /** 云端历史同步：读取任务全部轮次；execution 由同步层做字段白名单与脱敏。 */
+  public listTaskRoundsForSync(taskId: string): Array<{ round: number; execution: string }> {
+    return this.db
+      .prepare("SELECT round, execution FROM task_rounds WHERE task_id = ? ORDER BY round ASC")
+      .all(taskId) as Array<{ round: number; execution: string }>;
+  }
+
   public queueTaskFollowUp(id: string, previousRound: number, execution: TaskRoundExecution): number {
     return this.db.transaction(() => {
       const changed = this.db.prepare(

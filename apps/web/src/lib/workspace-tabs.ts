@@ -1,7 +1,8 @@
-export type WorkspaceTab = "chat" | "billing" | "account" | "settings";
+export type WorkspaceTab = "chat" | "tasks" | "billing" | "account" | "settings";
 
 export const TAB_HASH: Record<WorkspaceTab, string> = {
   chat: "#chat",
+  tasks: "#tasks",
   billing: "#billing",
   account: "#account",
   settings: "#settings"
@@ -9,6 +10,8 @@ export const TAB_HASH: Record<WorkspaceTab, string> = {
 
 export function tabFromHash(hash: string): WorkspaceTab {
   switch (hash) {
+    case "#tasks":
+      return "tasks";
     case "#billing":
       return "billing";
     case "#account":

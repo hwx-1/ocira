@@ -2,13 +2,44 @@
 
 import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
-import { ArrowDown, Cpu, Play, RefreshCw, Square } from "lucide-react";
+import { ArrowDown, Cloud, Cpu, Loader2, Play, RefreshCw, Square } from "lucide-react";
+import type { CloudAttachmentView } from "@myagent/protocol-sdk";
 import type { CloudModel } from "@/lib/cloud-ai";
 import type { SendShortcutPref } from "@/lib/prefs";
 import type { useCloudChat } from "@/lib/use-cloud-chat";
 import { MarkdownMessage } from "@/components/MarkdownMessage";
 import { ModelPicker } from "@/components/ModelPicker";
 import { Button } from "@/components/ui/button";
+
+function ImageAttachments({ attachments }: { attachments?: CloudAttachmentView[] }) {
+  const images = (attachments ?? []).filter(
+    (attachment) => attachment.mimeType?.startsWith("image/") && Boolean(attachment.url)
+  );
+  if (images.length === 0) return null;
+  return (
+    <div className={`mt-2 flex flex-wrap gap-2 ${images.length > 1 ? "" : "max-w-sm"}`}>
+      {images.map((attachment) => (
+        <a
+          key={attachment.id}
+          href={attachment.url}
+          target="_blank"
+          rel="noreferrer"
+          title={`查看原图：${attachment.name || "图片附件"}`}
+          className="block overflow-hidden rounded-xl border border-border bg-surface"
+        >
+          {/* 历史附件是短时签名 URL，不能由 Next/Image 重新优化或缓存。 */}
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img
+            src={attachment.url}
+            alt={attachment.name || "对话图片附件"}
+            loading="lazy"
+            className="max-h-72 max-w-full object-contain"
+          />
+        </a>
+      ))}
+    </div>
+  );
+}
 
 interface ChatWorkspaceProps {
   chat: ReturnType<typeof useCloudChat>;
@@ -32,11 +63,30 @@ export function ChatWorkspace({
   onRequireAuth,
   sendShortcut
 }: ChatWorkspaceProps) {
-  const { messages, input, handleInputChange, handleSubmit, isLoading, stop, error, reload } = chat;
+  const {
+    messages,
+    input,
+    handleInputChange,
+    handleSubmit,
+    isLoading,
+    stop,
+    error,
+    reload,
+    activeConversation,
+    activeConversationId,
+    loadingHistory,
+    loadingOlder,
+    hasMoreHistory,
+    historyError,
+    loadOlder,
+    selectConversation
+  } = chat;
 
   // 自动吸底：用户上翻阅读时不打断
   const scrollRef = useRef<HTMLDivElement>(null);
   const pinnedRef = useRef(true);
+  const previousConversationRef = useRef<string | null>(null);
+  const preserveScrollRef = useRef<{ height: number; top: number } | null>(null);
   const [jumpVisible, setJumpVisible] = useState(false);
 
   const handleScroll = () => {
@@ -49,10 +99,30 @@ export function ChatWorkspace({
 
   useEffect(() => {
     const el = scrollRef.current;
-    if (el && pinnedRef.current) {
-      el.scrollTop = el.scrollHeight;
+    if (!el) return;
+    const conversationChanged = previousConversationRef.current !== activeConversationId;
+    if (conversationChanged) {
+      previousConversationRef.current = activeConversationId;
+      pinnedRef.current = true;
+      el.scrollTop = 0;
+      setJumpVisible(false);
+      return;
     }
-  }, [messages]);
+    if (historyError?.scope === "older") preserveScrollRef.current = null;
+    if (preserveScrollRef.current) {
+      const previous = preserveScrollRef.current;
+      preserveScrollRef.current = null;
+      el.scrollTop = previous.top + (el.scrollHeight - previous.height);
+      return;
+    }
+    if (pinnedRef.current) el.scrollTop = el.scrollHeight;
+  }, [messages, activeConversationId, historyError]);
+
+  const loadEarlier = () => {
+    const el = scrollRef.current;
+    if (el) preserveScrollRef.current = { height: el.scrollHeight, top: el.scrollTop };
+    void loadOlder();
+  };
 
   const jumpToBottom = () => {
     const el = scrollRef.current;
@@ -74,9 +144,22 @@ export function ChatWorkspace({
 
   const noModel = !requireAuth && !modelsLoading && models.length === 0;
 
+  const sourceName = activeConversation?.deviceName || (activeConversationId ? "云端" : null);
+
   return (
-    <div className="flex h-full flex-col">
-      {(error || noModel) && (
+    <div className="flex h-full min-h-0 flex-col">
+      {sourceName && (
+        <div className="mx-auto flex w-full max-w-3xl shrink-0 items-center gap-1.5 px-4 pt-3 text-[11px] text-muted-foreground">
+          {activeConversation?.source === "desktop" ? <Cpu className="h-3 w-3" /> : <Cloud className="h-3 w-3" />}
+          <span className="truncate" title={`消息来源：${sourceName}`}>
+            {sourceName}
+          </span>
+          <span aria-hidden="true">·</span>
+          <span>云端同步</span>
+        </div>
+      )}
+
+      {(error || noModel || historyError) && (
         <div className="mx-auto w-full max-w-3xl space-y-2 px-4 pt-4">
           {noModel && (
             <div className="rounded-lg border border-[color:var(--warning-border)] bg-[color:var(--warning-bg)] px-3 py-2 text-caption text-[color:var(--warning-fg)]">
@@ -93,6 +176,27 @@ export function ChatWorkspace({
               </Button>
             </div>
           )}
+
+          {historyError && (
+            <div
+              role="alert"
+              className="flex items-center justify-between gap-3 rounded-lg border border-[color:var(--danger-border)] bg-[color:var(--danger-bg)] px-3 py-2 text-caption text-[color:var(--danger-fg)]"
+            >
+              <span>{historyError.message}</span>
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => {
+                  if (historyError.scope === "older") loadEarlier();
+                  else if (activeConversationId) void selectConversation(activeConversationId);
+                }}
+                className="h-7 gap-1 shrink-0"
+              >
+                <RefreshCw className="h-3 w-3" />
+                重试
+              </Button>
+            </div>
+          )}
         </div>
       )}
 
@@ -100,7 +204,35 @@ export function ChatWorkspace({
       <div className="relative min-h-0 flex-1">
         <div ref={scrollRef} onScroll={handleScroll} className="h-full overflow-y-auto">
           <div className="mx-auto w-full max-w-3xl space-y-6 px-4 py-6">
-            {messages.length === 0 ? (
+            {activeConversationId && !loadingHistory && messages.length > 0 && (
+              <div className="flex justify-center">
+                {hasMoreHistory ? (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    onClick={loadEarlier}
+                    disabled={loadingOlder || isLoading}
+                    className="h-7 gap-1.5 text-caption text-muted-foreground"
+                  >
+                    {loadingOlder && <Loader2 className="h-3 w-3 animate-spin" />}
+                    {loadingOlder ? "正在加载更早消息…" : "加载更早消息"}
+                  </Button>
+                ) : (
+                  <span className="text-[11px] text-muted-foreground">已到会话开头</span>
+                )}
+              </div>
+            )}
+
+            {loadingHistory && messages.length === 0 ? (
+              <div
+                className="flex min-h-[50vh] flex-col items-center justify-center gap-3 text-body text-muted-foreground"
+                role="status"
+              >
+                <Loader2 className="h-6 w-6 animate-spin" aria-hidden="true" />
+                <span className="text-caption">正在恢复云端对话…</span>
+              </div>
+            ) : messages.length === 0 ? (
               <div className="flex min-h-[50vh] flex-col items-center justify-center gap-2 text-center text-body text-muted-foreground">
                 <Cpu className="h-8 w-8 text-[var(--gray-7)]" />
                 <p className="max-w-md">
@@ -114,27 +246,39 @@ export function ChatWorkspace({
                 </Link>
               </div>
             ) : (
-              messages.map((m) =>
-                m.role === "user" ? (
-                  <div key={m.id} className="flex justify-end">
-                    <p className="max-w-[85%] whitespace-pre-wrap break-words rounded-2xl bg-surface px-4 py-2.5 text-sm leading-7 text-foreground">
-                      {m.content}
-                    </p>
+              messages.map((m) => {
+                if (m.role === "system") return null;
+                return m.role === "user" ? (
+                  <div key={m.id} className="flex flex-col items-end">
+                    <ImageAttachments attachments={m.attachments} />
+                    {m.content && (
+                      <p className="max-w-[85%] whitespace-pre-wrap break-words rounded-2xl bg-surface px-4 py-2.5 text-sm leading-7 text-foreground">
+                        {m.content}
+                      </p>
+                    )}
                   </div>
                 ) : (
                   <div key={m.id} className="space-y-1.5">
                     <div className="flex items-center gap-2 text-caption text-muted-foreground">
                       <span className="font-medium">AI</span>
                       {m.modelId && (
-                        <span className="rounded-full border border-border bg-surface px-2 py-0.5 text-[10px] font-mono text-foreground-secondary">
+                        <span className="max-w-[70%] truncate rounded-full border border-border bg-surface px-2 py-0.5 text-[10px] font-mono text-foreground-secondary">
                           {m.modelId}
                         </span>
                       )}
                     </div>
-                    <MarkdownMessage content={m.content} />
+                    <ImageAttachments attachments={m.attachments} />
+                    {m.content ? (
+                      <MarkdownMessage content={m.content} />
+                    ) : (
+                      <span
+                        className="inline-block h-4 w-2 animate-pulse rounded-sm bg-muted-foreground/50"
+                        aria-label="正在生成回答"
+                      />
+                    )}
                   </div>
-                )
-              )
+                );
+              })
             )}
           </div>
         </div>

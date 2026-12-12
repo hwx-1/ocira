@@ -4,7 +4,7 @@
  * 其余 WebSocket（如 Vite HMR）原样放行。不参与生产构建入口。
  */
 
-import type { ChatMessageView, ExpertConfig, TaskModelChoice, TaskModelOption } from "@myagent/protocol-sdk";
+import type { ChatMessageView, CloudSyncStatus, ExpertConfig, TaskModelChoice, TaskModelOption } from "@myagent/protocol-sdk";
 import {
   buildLocalModelIds,
   DEFAULT_ENGINE_SETTINGS,
@@ -903,6 +903,22 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
       return { token: "mock-local-token", expiresAt: Date.now() + 30 * 86_400_000, deviceName: "Ocira 桌面端" };
     case "cloud.status":
       return mockCloudStatus();
+    case "cloud.token":
+      return { accessToken: mockCloud.linked ? "mock-access-token" : null, status: mockCloudStatus() };
+    case "history.syncStatus": {
+      const status: CloudSyncStatus = {
+        installationId: "mock-installation",
+        linked: mockCloud.linked,
+        pendingConversations: 0,
+        pendingTasks: 0,
+        pendingEvents: 0,
+        failed: 0,
+        lastSuccessAt: mockCloud.linked ? Date.now() : null,
+        lastError: null,
+        syncing: false
+      };
+      return status;
+    }
     case "cloud.session": {
       const session = params.session as { user?: { email?: string; displayName?: string }; accessExpiresAt?: number } | null | undefined;
       mockCloud = session

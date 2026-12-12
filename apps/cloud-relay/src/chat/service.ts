@@ -7,7 +7,7 @@ import type { RelayDb } from "../db/index.js";
  * - memories 为全局共享池，注入与提炼都受 chat_prefs.memory_enabled 控制。
  */
 
-/** 单会话保留的消息条数（超出淘汰最旧） */
+/** 旧客户端首屏默认读取条数；仅限制返回数量，不再自动淘汰历史消息。 */
 export const MESSAGE_RETENTION = 200;
 /** 记忆池上限（超出淘汰最旧） */
 export const MEMORY_LIMIT = 100;
@@ -172,10 +172,44 @@ export class ChatService {
   public async appendMessage(
     userId: string,
     conversationId: string,
-    message: { role: ChatStoredMessage["role"]; content: string; modelId?: string | null }
+    message: {
+      role: ChatStoredMessage["role"];
+      content: string;
+      modelId?: string | null;
+      /** 客户端稳定消息 ID：同一会话内重试不会重复落库 */
+      clientMessageId?: string | null;
+    }
   ): Promise<ChatStoredMessage> {
     const id = randomId("msg");
     const now = Date.now();
+    const clientMessageId = message.clientMessageId?.trim().slice(0, 128) || null;
+
+    if (clientMessageId) {
+      // 幂等：命中已有消息直接返回，不重复写入（依赖 client_message_id 的部分唯一索引）。
+      const rows = await this.db.query<MessageRow>(
+        "SELECT id, role, content, model_id, created_at FROM chat_messages WHERE conversation_id = $1 AND client_message_id = $2 AND user_id = $3",
+        [conversationId, clientMessageId, userId]
+      );
+      if (rows[0]) return this.toStoredMessage(rows[0]);
+      await this.db.query(
+        `INSERT INTO chat_messages (id, conversation_id, user_id, role, content, model_id, created_at, client_message_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+         ON CONFLICT (conversation_id, client_message_id) WHERE client_message_id IS NOT NULL DO NOTHING`,
+        [id, conversationId, userId, message.role, message.content, message.modelId ?? null, now, clientMessageId]
+      );
+      const saved = await this.db.query<MessageRow>(
+        "SELECT id, role, content, model_id, created_at FROM chat_messages WHERE conversation_id = $1 AND client_message_id = $2 AND user_id = $3",
+        [conversationId, clientMessageId, userId]
+      );
+      await this.db.query(
+        "UPDATE chat_conversations SET updated_at = $2 WHERE id = $1 AND user_id = $3",
+        [conversationId, now, userId]
+      );
+      return saved[0]
+        ? this.toStoredMessage(saved[0])
+        : { id, role: message.role, content: message.content, modelId: message.modelId ?? null, createdAt: now };
+    }
+
     await this.db.query(
       "INSERT INTO chat_messages (id, conversation_id, user_id, role, content, model_id, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7)",
       [id, conversationId, userId, message.role, message.content, message.modelId ?? null, now]
@@ -184,17 +218,17 @@ export class ChatService {
       "UPDATE chat_conversations SET updated_at = $2 WHERE id = $1 AND user_id = $3",
       [conversationId, now, userId]
     );
-    await this.pruneMessages(conversationId);
     return { id, role: message.role, content: message.content, modelId: message.modelId ?? null, createdAt: now };
   }
 
-  private async pruneMessages(conversationId: string): Promise<void> {
-    await this.db.query(
-      `DELETE FROM chat_messages WHERE conversation_id = $1 AND id NOT IN (
-         SELECT id FROM chat_messages WHERE conversation_id = $1 ORDER BY created_at DESC, id DESC LIMIT $2
-       )`,
-      [conversationId, MESSAGE_RETENTION]
-    );
+  private toStoredMessage(row: MessageRow): ChatStoredMessage {
+    return {
+      id: row.id,
+      role: asRole(row.role),
+      content: row.content,
+      modelId: row.model_id,
+      createdAt: num(row.created_at)
+    };
   }
 
   public async countAssistantMessages(conversationId: string): Promise<number> {
