@@ -52,6 +52,112 @@ export type ActivityEntry =
   | { kind: "explore"; key: string; tools: ToolStep[] }
   | { kind: "tool"; key: string; step: ToolStep; info: ToolInfo };
 
+export type CodexActivityEntry =
+  | { kind: "thinking"; key: string; step: Extract<NodeStep, { kind: "thinking" }> }
+  | { kind: "text"; key: string; step: Extract<NodeStep, { kind: "text" }> }
+  | { kind: "action-group"; key: string; tools: ToolStep[]; primaryCategory: ToolCategory; summary: string };
+
+/** Codex 风格合并动作标签：「编辑了文件、运行了命令」「已读取文件、运行了命令」「运行了命令」 */
+export function describeActionGroup(tools: ToolStep[]): { primaryCategory: ToolCategory; summary: string } {
+  const seenCats = new Set<ToolCategory>();
+  const order: ToolCategory[] = [];
+  for (const tool of tools) {
+    const { category } = classifyToolLabel(tool.label);
+    const normalized: ToolCategory = category === "list" || category === "search" ? "read" : category === "git" ? "command" : category;
+    if (!seenCats.has(normalized)) {
+      seenCats.add(normalized);
+      order.push(normalized);
+    }
+  }
+  const hasRunning = tools.some((t) => t.status === "running");
+  const primaryCategory: ToolCategory = seenCats.has("edit")
+    ? "edit"
+    : seenCats.has("read")
+      ? "read"
+      : seenCats.has("command")
+        ? "command"
+        : order[0] ?? "other";
+
+  const labelFor = (cat: ToolCategory, idx: number): string => {
+    if (cat === "edit") return hasRunning && idx === order.length - 1 ? "正在编辑文件" : "编辑了文件";
+    if (cat === "read") return hasRunning && idx === order.length - 1 ? "正在读取文件" : idx === 0 ? "已读取文件" : "读取文件";
+    if (cat === "command") return hasRunning && idx === order.length - 1 ? "正在运行命令" : "运行了命令";
+    if (cat === "skill") return "加载了技能";
+    return "调用了工具";
+  };
+
+  if (order.length === 1 && tools.length === 1) {
+    const info = classifyToolLabel(tools[0].label);
+    if (info.category === "command" || info.category === "git") {
+      return { primaryCategory: "command", summary: hasRunning ? "正在运行命令" : "运行了命令" };
+    }
+    if (info.category === "edit") {
+      return { primaryCategory: "edit", summary: hasRunning ? "正在编辑文件" : "编辑了文件" };
+    }
+  }
+
+  return {
+    primaryCategory,
+    summary: order.map((cat, idx) => labelFor(cat, idx)).join("")
+  };
+}
+
+/** Codex 风格过程流：相邻所有工具调用折叠为一条清爽动作行，与阶段性文字说明自然交错 */
+export function buildCodexEntries(steps: NodeStep[], keyPrefix = "c"): CodexActivityEntry[] {
+  const entries: CodexActivityEntry[] = [];
+  let pendingTools: ToolStep[] = [];
+  let pendingKey = "";
+
+  const flushTools = () => {
+    if (pendingTools.length === 0) return;
+    const { primaryCategory, summary } = describeActionGroup(pendingTools);
+    entries.push({
+      kind: "action-group",
+      key: pendingKey,
+      tools: pendingTools,
+      primaryCategory,
+      summary
+    });
+    pendingTools = [];
+    pendingKey = "";
+  };
+
+  steps.forEach((step, idx) => {
+    const key = `${keyPrefix}_${idx}`;
+    if (step.kind === "tool") {
+      if (pendingTools.length === 0) pendingKey = key;
+      pendingTools.push(step);
+      return;
+    }
+    flushTools();
+    if (step.kind === "thinking") {
+      if (step.text.trim()) entries.push({ kind: "thinking", key, step });
+      return;
+    }
+    if (step.kind === "text") {
+      if (step.text.trim()) entries.push({ kind: "text", key, step });
+    }
+  });
+  flushTools();
+  return entries;
+}
+
+/** 从思考正文提取 Codex 风格精简标题（如 "Reviewing bot SVG requirements"） */
+export function extractThinkingHeadline(text: string, max = 52): string {
+  const lines = text
+    .split(/\r?\n/)
+    .map((l) => l.replace(/^[#>*\-•\s`*_]+/, "").replace(/[*`_]+$/g, "").trim())
+    .filter((l) => l.length >= 2);
+  if (lines.length === 0) return "";
+  // 优先找最后一个像小标题的短行（思考过程里最新在思考的主题）
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i];
+    if (line.length <= max && !/[。！？.!?]$/.test(line)) return line;
+  }
+  const first = lines[0].split(/[。！？.!?\n]/)[0].trim();
+  return first.length > max ? `${first.slice(0, max - 1)}…` : first;
+}
+
 /** 步骤 → 展示条目：合并连续探索类工具调用，过滤空白思考 / 正文 */
 export function buildActivityEntries(steps: NodeStep[], keyPrefix = "s"): ActivityEntry[] {
   const entries: ActivityEntry[] = [];

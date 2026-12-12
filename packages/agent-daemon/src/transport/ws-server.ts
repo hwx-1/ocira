@@ -791,9 +791,7 @@ export class DaemonControlHub {
   /** 自动运行唯一派发入口：复用 worker/worktree/DAG，并按 Bot 设置强制计划与执行审批。 */
   private dispatchBotRun(request: BotDispatchRequest) {
     const groupId = request.automation.group_id;
-    const modelSelection = request.bot.preferred_model_id
-      ? { preferredModelId: request.bot.preferred_model_id, strict: false }
-      : undefined;
+    const modelSelection = modelPool.selectBotModel(request.bot.preferred_model_id);
     const dispatched = this.createWorkerAndLaunch({
       botId: request.bot.id,
       groupId,
@@ -870,7 +868,7 @@ export class DaemonControlHub {
       prompt: input.prompt,
       effectivePrompt,
       expertId: bot.expert_id,
-      modelSelection: bot.preferred_model_id ? { preferredModelId: bot.preferred_model_id, strict: false } : undefined,
+      modelSelection: modelPool.selectBotModel(bot.preferred_model_id),
       requirePlanApproval: bot.approval_mode === "manual",
       hasUntrustedEvent
     });
@@ -1157,9 +1155,18 @@ export class DaemonControlHub {
     }
     const sessionId = existing?.id ?? `cs_${randomUUID()}`;
     const lastText = chatTextOf(last?.content).trim();
+    const lastImages = chatImagesOf(last?.content);
     const firstUser = input.messages.find((message) => message.role === "user");
-    const incoming = existing || bot ? (last?.role === "user" ? [last] : []) : input.messages;
     const isFirstRunKickoff = Boolean(bot && isBotCreatedKickoff(lastText));
+    // 重试未收到回复的首聊引导或失败消息时复用已落库的最后一条用户消息，避免每次重试都追加同一条消息。
+    const previous = existing && last?.role === "user" && (isFirstRunKickoff || input.retry)
+      ? daemonDb.getChatMessages(sessionId, 1)[0]
+      : undefined;
+    const sameImages =
+      (previous?.images?.length ?? 0) === lastImages.length &&
+      lastImages.every((img, idx) => previous?.images?.[idx] === img);
+    const reusePreviousUser = previous?.role === "user" && previous.content === lastText && sameImages;
+    const incoming = existing || bot ? (last?.role === "user" && !reusePreviousUser ? [last] : []) : input.messages;
     const botAutomations = bot ? daemonDb.listBotAutomations(bot.id) : [];
     const botAutomationsSummary = bot && botAutomations.length > 0
       ? `【当前 Bot 的自动化任务清单（供提案引用）】\n${botAutomations.map((a) => `- id=${a.id} | 名称=${a.name} | 类型=${a.trigger_type}${a.schedule ? ` (${a.schedule})` : ""} | 状态=${a.enabled ? "已启用" : "已暂停"}`).join("\n")}`
@@ -1208,8 +1215,9 @@ export class DaemonControlHub {
       expertId: selectedExpert?.id,
       temperature: selectedExpert?.modelPreference.temperature,
       requestId: input.requestId,
-      preferredModelId: input.preferredModelId ?? bot?.preferred_model_id ?? selectedExpert?.modelPreference.preferredModelId,
-      strict: input.strict,
+      modelSelection: bot
+        ? modelPool.selectBotModel(input.preferredModelId?.trim() || bot.preferred_model_id)
+        : { preferredModelId: input.preferredModelId ?? selectedExpert?.modelPreference.preferredModelId, strict: input.strict },
       system: instructions
     });
   }
@@ -1228,7 +1236,7 @@ export class DaemonControlHub {
     ws: WebSocket,
     chatId: string,
     sessionId: string,
-    options: { bot?: BotRow; expertId?: string; temperature?: number; requestId?: string; preferredModelId?: string; strict?: boolean; system: string }
+    options: { bot?: BotRow; expertId?: string; temperature?: number; requestId?: string; modelSelection?: TaskModelSelection; system: string }
   ) {
     const controller = new AbortController();
     this.activeChats.set(chatId, { controller, owner: ws, sessionId, botId: options.bot?.id });
@@ -1261,9 +1269,8 @@ export class DaemonControlHub {
       const result = modelPool.streamWithFallback({
         traceId: chatId,
         expertId: options.bot?.expert_id ?? options.expertId ?? "user-chat",
-        tier: options.strict && options.preferredModelId ? undefined : hasImages ? "vision" : "fast",
-        preferredModelId: options.preferredModelId,
-        strict: options.strict,
+        tier: options.modelSelection?.strict && options.modelSelection.preferredModelId ? undefined : hasImages ? "vision" : "fast",
+        ...options.modelSelection,
         temperature: options.temperature,
         system: options.system,
         messages,
@@ -1289,6 +1296,9 @@ export class DaemonControlHub {
         }
       }
 
+      if (options.bot && !controller.signal.aborted && !assistantText.trim()) {
+        throw new Error("模型没有返回回复内容，请重试或切换模型。");
+      }
       if (assistantText.trim()) {
         daemonDb.appendChatMessage({ sessionId, role: "assistant", content: assistantText });
       }
@@ -1299,7 +1309,7 @@ export class DaemonControlHub {
         cancelled: controller.signal.aborted,
         logicalModelId: hit?.logicalModelId ?? "",
         endpointId: hit?.endpointId ?? "",
-        fellBack: Boolean(options.preferredModelId && hit && hit.logicalModelId !== options.preferredModelId),
+        fellBack: Boolean(options.modelSelection?.preferredModelId && hit && hit.logicalModelId !== options.modelSelection.preferredModelId),
         usage: usageInfo
           ? { inputTokens: usageInfo.promptTokens ?? 0, outputTokens: usageInfo.completionTokens ?? 0 }
           : undefined
@@ -1369,7 +1379,7 @@ export class DaemonControlHub {
             traceId: `grpchat_${randomUUID().slice(0, 8)}`,
             expertId: freshBot.expert_id,
             tier: "fast",
-            preferredModelId: freshBot.preferred_model_id ?? undefined,
+            ...modelPool.selectBotModel(freshBot.preferred_model_id),
             system,
             messages: [{ role: "user", content: userPrompt }],
             onRoute: (info) => {
@@ -1384,22 +1394,21 @@ export class DaemonControlHub {
             }
           }
           const finalText = replyText.trim();
-          if (finalText) {
-            const msg = daemonDb.appendGroupMessage({
-              groupId: options.groupId,
-              sender: "bot",
-              botId: freshBot.id,
-              kind: "text",
-              content: finalText,
-              taskId: null,
-              meta: {
-                mode: "chat",
-                modelId: routedModelId || undefined,
-                replyToId: options.replyToId
-              }
-            });
-            this.emit({ type: "group.message", groupId: options.groupId, message: msg });
-          }
+          if (!finalText) throw new Error("模型没有返回回复内容，请重试或切换模型。");
+          const msg = daemonDb.appendGroupMessage({
+            groupId: options.groupId,
+            sender: "bot",
+            botId: freshBot.id,
+            kind: "text",
+            content: finalText,
+            taskId: null,
+            meta: {
+              mode: "chat",
+              modelId: routedModelId || undefined,
+              replyToId: options.replyToId
+            }
+          });
+          this.emit({ type: "group.message", groupId: options.groupId, message: msg });
           this.emit({ type: "group.member_status", groupId: options.groupId, botId: freshBot.id, taskId: null, status: "completed" });
         } catch (err) {
           const errMsg = err instanceof Error ? err.message : String(err);
@@ -1958,9 +1967,7 @@ export class DaemonControlHub {
             const res = await modelPool.fetchRemoteModels(params as any);
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: res }));
           } else if (method === "local.scanAgents") {
-            const knownIds = modelPool.getSnapshot().logicalModels.map((m) => m.id);
-            const importedEndpoints = modelPool.getImportedLocalEndpoints();
-            const res = await scanLocalAgents(knownIds, importedEndpoints);
+            const res = await scanLocalAgents(modelPool.getImportedLocalEndpoints());
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: res }));
           } else if (method === "local.importAgent") {
             const snap = modelPool.importLocalAgent(params);
@@ -2833,7 +2840,7 @@ export class DaemonControlHub {
                     prompt: content,
                     effectivePrompt,
                     expertId: bot.expert_id,
-                    modelSelection: bot.preferred_model_id ? { preferredModelId: bot.preferred_model_id, strict: false } : undefined
+                    modelSelection: modelPool.selectBotModel(bot.preferred_model_id)
                   });
                   dispatches.push({ botId: bot.id, botName: bot.name, workerId: dispatched.workerId, taskId: dispatched.taskId, status: dispatched.status });
                 } catch (err) {
@@ -4078,7 +4085,7 @@ export class DaemonControlHub {
     const task = daemonDb.getTask(targetTaskId);
     if (!task) return { error: `任务不存在: ${targetTaskId}` };
     // 已完成节点的产出节选（每节点末 600 字符，总量 4000 封顶）
-    const rows = daemonDb.getTaskEvents({ taskId: targetTaskId, limit: 2000 });
+    const rows = daemonDb.getAllTaskEvents(targetTaskId);
     const outputs = new Map<string, { title: string; text: string }>();
     for (const row of rows) {
       const e = row.event;
@@ -4410,7 +4417,7 @@ export class DaemonControlHub {
 
   /** 续跑上下文：聚合历史轮次的需求、追加指令与各节点产出节选，拼入新一轮主控提示词 */
   private buildFollowUpContext(task: TaskRow, newPrompt: string, round: number): string {
-    const rows = daemonDb.getTaskEvents({ taskId: task.id, limit: 2000 });
+    const rows = daemonDb.getAllTaskEvents(task.id);
     const nodes = new Map<string, { title: string; status: string; output: string }>();
     const followUps: string[] = [];
     const reviewFeedback: string[] = [];

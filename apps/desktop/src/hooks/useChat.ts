@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { BotTaskCreatedResult } from "@myagent/protocol-sdk";
+import { isBotCreatedKickoff, type BotTaskCreatedResult } from "@myagent/protocol-sdk";
 import { daemonRpc } from "../lib/daemon-rpc";
 import type { ChatMessageView, ChatSessionInfo } from "../lib/workspace-types";
 
@@ -13,6 +13,12 @@ interface ChatTurn {
 type PendingTurn = ChatTurn | { kind: "task"; taskStateChanged: boolean };
 
 const TASK_STATE_EVENTS = new Set(["task.queued", "task.started", "task.finished", "approval.required", "approval.resolved"]);
+
+function sameImages(a?: string[], b?: string[]) {
+  const left = a ?? [];
+  const right = b ?? [];
+  return left.length === right.length && left.every((img, idx) => img === right[idx]);
+}
 
 export function useChat(enabled: boolean, botId?: string) {
   const [sessions, setSessions] = useState<ChatSessionInfo[]>([]);
@@ -164,7 +170,13 @@ export function useChat(enabled: boolean, botId?: string) {
     return unsubscribe;
   }, [enabled, botId, refreshSessions, loadHistory, setSession]);
 
-  const send = useCallback(async (text: string, images: string[], preferredModelId?: string, expertId?: string) => {
+  const send = useCallback(async (
+    text: string,
+    images: string[],
+    preferredModelId?: string,
+    expertId?: string,
+    options?: { retry?: boolean }
+  ) => {
     const trimmed = text.trim();
     if (pending.current || (!trimmed && !images.length)) return false;
     const turn: ChatTurn = { kind: "chat", requestId: globalThis.crypto?.randomUUID?.() ?? Math.random().toString(36).slice(2) };
@@ -182,19 +194,27 @@ export function useChat(enabled: boolean, botId?: string) {
           ...images.map((image) => ({ type: "image" as const, image }))
         ]
       : trimmed;
-    setMessages((prev) => [...prev, {
-      id: -2, sessionId: activeIdRef.current ?? "", role: "user", content: trimmed,
-      images: images.length ? images : undefined, createdAt: Date.now()
-    }]);
+    const kickoff = botId && isBotCreatedKickoff(trimmed);
+    const reuseLastUser = Boolean(kickoff || options?.retry);
+    setMessages((prev) => {
+      const last = prev.at(-1);
+      if (reuseLastUser && last?.role === "user" && last.content === trimmed && sameImages(last.images, images)) return prev;
+      return [...prev, {
+        id: -2, sessionId: activeIdRef.current ?? "", role: "user", content: trimmed,
+        images: images.length ? images : undefined, createdAt: Date.now()
+      }];
+    });
 
     try {
       const res = await daemonRpc.request<{ chatId: string; sessionId: string }>("chat.send", {
         messages: [{ role: "user", content }],
         sessionId: activeIdRef.current ?? undefined,
         preferredModelId: preferredModelId || undefined,
+        strict: botId && preferredModelId ? true : undefined,
         expertId: !botId && expertId ? expertId : undefined,
         botId,
-        requestId: turn.requestId
+        requestId: turn.requestId,
+        retry: options?.retry ? true : undefined
       });
       if (pending.current === turn) {
         turn.chatId = res.chatId;
@@ -207,7 +227,8 @@ export function useChat(enabled: boolean, botId?: string) {
         pending.current = null;
         setSending(null);
         setError(err instanceof Error ? err.message : String(err));
-        setMessages((prev) => prev.filter((message) => message.id !== -2));
+        // 引导消息没有输入框草稿，RPC 未受理时也保留它供用户重试。
+        if (!kickoff) setMessages((prev) => prev.filter((message) => message.id !== -2));
       }
       return false;
     }

@@ -168,7 +168,7 @@ function ChatMessageItem({ message, streaming, botId }: { message: ChatMessageVi
       <div className="mx-auto flex w-full max-w-[760px] items-center justify-center py-1">
         <span className="inline-flex items-center gap-1.5 rounded-full bg-subtle px-3 py-1 text-[11px] text-fg-muted">
           <Sparkles size={11} className="text-fg-faint" />
-          <span>{lang === "en" ? "Bot created · Starting first-run setup" : "Bot 已创建 · 正在启动首次对话引导"}</span>
+          <span>{lang === "en" ? "Bot created · First conversation" : "Bot 已创建 · 首次对话"}</span>
         </span>
       </div>
     );
@@ -261,6 +261,8 @@ export function ChatView({ chat, models, taskModels, experts = [], disabled, bot
   const [draft, setDraft] = useState("");
   const [images, setImages] = useState<{ name: string; dataURL: string }[]>([]);
   const [modelId, setModelId] = useState("");
+  const [switchingModel, setSwitchingModel] = useState(false);
+  const [modelChangeError, setModelChangeError] = useState<string | null>(null);
   const [boundExpertId, setBoundExpertId] = useState("");
   const [turnExpertId, setTurnExpertId] = useState("");
   const [expertQuery, setExpertQuery] = useState("");
@@ -285,7 +287,7 @@ export function ChatView({ chat, models, taskModels, experts = [], disabled, bot
   const visible = botChat?.visible ?? true;
   const projectPath = selectedProject ?? bot?.projectPath ?? "";
   const working = chat.streaming || chat.dispatching;
-  const composerDisabled = disabled || working || chat.loadingHistory || bot?.enabled === false;
+  const composerDisabled = disabled || working || switchingModel || chat.loadingHistory || bot?.enabled === false;
 
   /** 已配通道的逻辑模型 id；引擎没给任务模型池时不做判断（老引擎） */
   const activated = React.useMemo(() => {
@@ -384,8 +386,15 @@ export function ChatView({ chat, models, taskModels, experts = [], disabled, bot
     ? Boolean(draft.trim() && projectPath)
     : draft.trim().length > 0 || images.length > 0);
 
+  const chosenModel = bot ? (bot.preferredModelId ?? "") : modelId;
+
+  useEffect(() => {
+    setModelChangeError(null);
+  }, [chat.activeId]);
+
   const submit = async () => {
     if (!canSend) return;
+    setModelChangeError(null);
     const inline = !bot && !taskMode && !turnExpertId
       ? resolveInlineExpertSummon(draft, experts)
       : { cleanedText: draft };
@@ -393,7 +402,7 @@ export function ChatView({ chat, models, taskModels, experts = [], disabled, bot
     const textToSend = inline.expert ? inline.cleanedText : draft;
     const accepted = taskMode
       ? await chat.dispatch(draft, projectPath)
-      : await chat.send(textToSend, images.map((image) => image.dataURL), modelId, effectiveExpertId);
+      : await chat.send(textToSend, images.map((image) => image.dataURL), chosenModel, effectiveExpertId);
     if (accepted) {
       setDraft((current) => current === draft ? "" : current);
       setImages((current) => current === images ? [] : current);
@@ -402,32 +411,45 @@ export function ChatView({ chat, models, taskModels, experts = [], disabled, bot
     }
   };
 
-  const chosenModel = bot ? (bot.preferredModelId ?? "") : modelId;
   const modelLabel = chosenModel
     ? (models.find((m) => m.id === chosenModel)?.displayName.replace(/\s*[（(][^）)]*[）)]\s*$/, "") ?? chosenModel)
     : (bot ? (isEn ? "Chat default" : "聊天默认") : t("botChat.autoModel"));
 
   const handleBotModelChange = async (nextId: string) => {
-    if (!bot) return;
-    setModelId(nextId);
-    if (botChat?.onUpdateBotModel) {
+    if (!bot || !botChat?.onUpdateBotModel || switchingModel) return;
+    setModelChangeError(null);
+    if ((nextId || "") === chosenModel) return;
+    setSwitchingModel(true);
+    try {
       await botChat.onUpdateBotModel(bot.id, nextId || null);
+    } catch (err) {
+      setModelChangeError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSwitchingModel(false);
     }
   };
 
+  const lastMessage = chat.messages.at(-1);
+  const retryableUserMessage = lastMessage?.role === "user" ? lastMessage : null;
+
   const retryLastUserMessage = () => {
-    const lastUser = [...chat.messages].reverse().find((m) => m.role === "user");
-    if (!lastUser) return;
-    void chat.send(lastUser.content, lastUser.images ?? [], chosenModel || undefined);
+    if (!retryableUserMessage || composerDisabled) return;
+    setModelChangeError(null);
+    void chat.send(
+      retryableUserMessage.content,
+      retryableUserMessage.images ?? [],
+      chosenModel || undefined,
+      undefined,
+      { retry: true }
+    );
   };
 
   const activeSessionTitle = chat.sessions.find((s) => s.id === chat.activeId)?.title || (isEn ? "Main chat" : "主聊天");
-  const isOnlyKickoffFailed =
-    Boolean(bot) &&
-    chat.messages.length === 1 &&
-    chat.messages[0].role === "user" &&
-    isBotCreatedKickoff(chat.messages[0].content) &&
-    Boolean(chat.error);
+  const isOnlyKickoffFailed = Boolean(bot) && !working && chat.messages.length > 0 &&
+    chat.messages.every((m) => m.role === "user" && isBotCreatedKickoff(m.content));
+  const kickoffError = isOnlyKickoffFailed
+    ? chat.error || (isEn ? "No reply yet. Retry the first message." : "首次对话尚未收到回复，可以重试。")
+    : null;
 
   return (
     <div className="flex min-h-0 min-w-0 flex-1 bg-surface">
@@ -650,20 +672,20 @@ export function ChatView({ chat, models, taskModels, experts = [], disabled, bot
                       <span>{isEn ? "Bot created" : "创建 bot"}</span>
                     </div>
                     <div className="flex items-start gap-2.5">
-                      {chat.error ? (
+                      {kickoffError ? (
                         <AlertCircle size={15} className="mt-0.5 shrink-0 text-red" />
                       ) : (
                         <CheckCircle2 size={15} className="mt-0.5 shrink-0 text-green" />
                       )}
                       <div className="min-w-0 flex-1">
-                        <div className={chat.error ? "font-medium text-red" : "text-fg"}>
-                          {chat.error
-                            ? (isEn ? `Engine error (${modelLabel})` : `启动 ${modelLabel} 失败`)
-                            : (isEn ? `Engine ready · ${modelLabel}` : `驱动引擎就绪 · ${modelLabel}`)}
+                        <div className={kickoffError ? "font-medium text-red" : "text-fg"}>
+                          {kickoffError
+                            ? (isEn ? "First conversation incomplete" : "首次对话未完成")
+                            : (isEn ? `Model · ${modelLabel}` : `当前模型 · ${modelLabel}`)}
                         </div>
-                        {chat.error ? (
+                        {kickoffError ? (
                           <p className="mt-1 text-[11.5px] leading-5 break-words text-fg-muted">
-                            {chat.error}
+                            {kickoffError}
                           </p>
                         ) : bot.persona ? (
                           <p className="mt-0.5 line-clamp-2 text-[11.5px] leading-5 text-fg-faint">
@@ -678,13 +700,14 @@ export function ChatView({ chat, models, taskModels, experts = [], disabled, bot
                     </div>
                   </div>
 
-                  {chat.error && (
+                  {kickoffError && (
                     <div className="mt-3.5 flex flex-wrap items-center justify-between gap-2 border-t border-line pt-3">
                       <BotModelSelector
                         value={chosenModel}
                         models={models}
                         taskModels={taskModels}
                         autoImportOnSelect
+                        disabled={composerDisabled}
                         onChange={(nextId) => void handleBotModelChange(nextId)}
                         variant="compact"
                         className="border border-line bg-subtle/60"
@@ -692,7 +715,7 @@ export function ChatView({ chat, models, taskModels, experts = [], disabled, bot
                       <button
                         type="button"
                         onClick={retryLastUserMessage}
-                        disabled={working}
+                        disabled={composerDisabled}
                         className="inline-flex h-7 items-center gap-1.5 rounded-full border border-line-strong bg-surface px-3 text-[12px] font-medium text-fg transition-colors hover:bg-hover disabled:opacity-50"
                       >
                         <RotateCcw size={12} />
@@ -748,26 +771,37 @@ export function ChatView({ chat, models, taskModels, experts = [], disabled, bot
                     models={models}
                     taskModels={taskModels}
                     autoImportOnSelect
+                    disabled={composerDisabled}
                     onChange={(nextId) => void handleBotModelChange(nextId)}
                     variant="compact"
                     align="right"
                     className="border border-line bg-surface text-fg"
                   />
-                  <button
-                    type="button"
-                    onClick={retryLastUserMessage}
-                    disabled={working}
-                    className="inline-flex h-7 items-center gap-1 rounded-full border border-line-strong bg-surface px-2.5 text-[11.5px] font-medium text-fg hover:bg-hover"
-                  >
-                    <RotateCcw size={11} />
-                    <span>{isEn ? "Retry" : "重试"}</span>
-                  </button>
+                  {retryableUserMessage && (
+                    <button
+                      type="button"
+                      onClick={retryLastUserMessage}
+                      disabled={composerDisabled}
+                      className="inline-flex h-7 items-center gap-1 rounded-full border border-line-strong bg-surface px-2.5 text-[11.5px] font-medium text-fg hover:bg-hover disabled:opacity-50"
+                    >
+                      <RotateCcw size={11} />
+                      <span>{isEn ? "Retry" : "重试"}</span>
+                    </button>
+                  )}
                 </div>
               )}
             </div>
           )}
         </div>
 
+        {modelChangeError && (
+          <div role="alert" className="mx-auto flex w-[calc(100%-44px)] max-w-[760px] items-center gap-2 text-xs text-red">
+            <span className="min-w-0 flex-1 break-words">
+              {isEn ? `Could not switch models. Still using ${modelLabel}. ` : `切换失败，仍使用 ${modelLabel}。`}{modelChangeError}
+            </span>
+            <button type="button" aria-label={isEn ? "Dismiss" : "关闭"} onClick={() => setModelChangeError(null)}><X size={14} /></button>
+          </div>
+        )}
         <div
           className={`relative mx-auto mt-2 mb-4 w-[calc(100%-44px)] max-w-[760px] rounded-[20px] border px-3 pt-2.5 pb-2 transition-colors focus-within:border-line-strong focus-within:bg-surface ${
             dragOver ? "border-accent bg-surface" : "border-line bg-subtle/75"
@@ -1011,7 +1045,7 @@ export function ChatView({ chat, models, taskModels, experts = [], disabled, bot
                 onReasoningEffortChange={setReasoningEffort}
                 variant="compact"
                 align="right"
-                disabled={working}
+                disabled={composerDisabled}
               />
             )}
             {!bot && <Picker icon={<Sparkles size={13} />} label={modelLabel} alignRight title="选择逻辑模型">

@@ -111,8 +111,9 @@ const upstream = createServer(async (req, res) => {
     const result = (parts) => ({ candidates: [{ content: { parts }, finishReason: "STOP" }], usageMetadata });
     if (!stream) return json(result([{ text: image ? "测试图片" : JSON.stringify(plan) }]));
     res.writeHead(200, { "Content-Type": "text/event-stream" });
-    const parts = toolResult
-      ? [{ text: "测试任务完成" }]
+    // 流式读图没有声明工具，只有随后的 Agent 执行阶段才会提供 fs_readFile。
+    const parts = image || toolResult
+      ? [{ text: image ? "测试图片" : "测试任务完成" }]
       : [{ functionCall: { id: "gemini_function_id", name: "fs_readFile", args: fixtureArguments }, thoughtSignature: "gemini_signature" }];
     writeEvent(result(parts));
     return res.end();
@@ -328,6 +329,7 @@ try {
     assert.equal(finished.modelSource, "official");
     assert.deepEqual(finished.modelChoice, selection);
     assert.ok(taskCalls.every((call) => call.protocol === protocol && call.model === model));
+    if (protocol === "gemini") assert.ok(taskCalls.some((call) => call.stream && call.image));
     assert.ok(taskCalls.some((call) => !call.stream));
     assert.ok(taskCalls.some((call) => call.stream && call.toolResult && call.replayed));
     if (protocol === "gemini") assert.ok(taskCalls.some((call) => call.image));

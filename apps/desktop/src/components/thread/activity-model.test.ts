@@ -2,9 +2,12 @@ import { describe, expect, it } from "vitest";
 import { appendNodeSteps, type NodeStep } from "../../lib/workspace-types";
 import {
   buildActivityEntries,
+  buildCodexEntries,
   classifyToolLabel,
+  describeActionGroup,
   describeCurrentActivity,
   describeExplore,
+  extractThinkingHeadline,
   formatDuration,
   shortenTarget,
   splitFinalAnswer,
@@ -123,5 +126,32 @@ describe("thread activity model", () => {
     const code = blocks[4];
     expect(code.kind === "code" && code.open).toBe(true);
     expect(code.kind === "code" && code.lang).toBe("ts");
+  });
+
+  it("groups consecutive tools into Codex-style compact action rows interleaved with narration", () => {
+    const steps: NodeStep[] = [
+      { kind: "tool", label: "修改文件 src/a.ts", status: "completed", startedAt: 1000, endedAt: 1200 },
+      { kind: "tool", label: "执行命令 pnpm test", status: "completed", startedAt: 1200, endedAt: 1500 },
+      { kind: "text", text: "已经修复并验证通过。", startedAt: 1500, endedAt: 1700 },
+      { kind: "tool", label: "读取文件 src/b.ts", status: "completed", startedAt: 1700, endedAt: 1800 },
+      { kind: "tool", label: "执行命令 pnpm build", status: "completed", startedAt: 1800, endedAt: 2100 },
+      { kind: "thinking", text: "**Reviewing bot SVG requirements**\nChecking sizes and colors.", startedAt: 2100 }
+    ];
+    const entries = buildCodexEntries(steps);
+    expect(entries.map((e) => e.kind)).toEqual(["action-group", "text", "action-group", "thinking"]);
+    if (entries[0].kind === "action-group") {
+      expect(entries[0].primaryCategory).toBe("edit");
+      expect(entries[0].summary).toBe("编辑了文件运行了命令");
+    }
+    if (entries[2].kind === "action-group") {
+      expect(entries[2].primaryCategory).toBe("read");
+      expect(entries[2].summary).toBe("已读取文件运行了命令");
+    }
+    expect(
+      describeActionGroup([{ kind: "tool", label: "执行命令 pnpm test", status: "completed", startedAt: 1, endedAt: 2 }]).summary
+    ).toBe("运行了命令");
+    expect(extractThinkingHeadline("**Reviewing bot SVG requirements**\nChecking sizes and colors.")).toBe(
+      "Reviewing bot SVG requirements"
+    );
   });
 });

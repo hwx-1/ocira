@@ -1,0 +1,201 @@
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import fs from "node:fs";
+import { createServer } from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { createInterface } from "node:readline";
+import { fileURLToPath } from "node:url";
+import Database from "better-sqlite3";
+import { BOT_CREATED_KICKOFF } from "@myagent/protocol-sdk";
+import { expect, test } from "vitest";
+
+// 与桌面端一样走 stdio。使用临时 CLI 和拒绝所有推理请求的本地云网关，不读取真实凭证。
+test.skipIf(process.platform === "win32")("Bot 首聊、重试、续聊与群聊只走绑定的本机通道", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ocira-bot-chat-"));
+  const db = path.join(home, "test.db");
+  const binPath = path.join(home, "codex");
+  const failure = path.join(home, "fail");
+  fs.writeFileSync(binPath, `#!/usr/bin/env node
+const fs = require("node:fs");
+const prompt = fs.readFileSync(0, "utf8");
+const emit = data => console.log(JSON.stringify(data));
+if (!prompt || fs.existsSync("fail")) {
+  emit({ type: "turn.failed", error: { message: "Local model unavailable" } });
+  process.exitCode = 1;
+} else {
+  const model = process.argv.includes("-m") ? process.argv[process.argv.indexOf("-m") + 1] : "default";
+  emit({ type: "item.completed", item: { type: "agent_message", text: "收到 " + model } });
+  emit({ type: "turn.completed", usage: { input_tokens: 11, output_tokens: 3 } });
+}
+`, { mode: 0o700 });
+
+  let cloudCalls = 0;
+  const relay = createServer((req, res) => {
+    res.setHeader("Content-Type", "application/json");
+    if (req.url?.startsWith("/v1/ai/models")) {
+      res.end(JSON.stringify({ data: [{
+        id: "test", display_name: "Cloud", capabilities: ["fast"], pricing: { input_per_1k: 1, output_per_1k: 1 }
+      }] }));
+    } else {
+      cloudCalls++;
+      res.writeHead(402).end(JSON.stringify({ error: { message: "算力点余额不足", type: "insufficient_balance" } }));
+    }
+  });
+  relay.listen(0, "127.0.0.1");
+  await once(relay, "listening");
+  const address = relay.address();
+  if (!address || typeof address === "string") throw new Error("test relay unavailable");
+
+  const engine = spawn(process.execPath, ["--import", "tsx", "src/index.ts"], {
+    cwd: fileURLToPath(new URL("../../", import.meta.url)),
+    env: {
+      PATH: [path.dirname(process.execPath), process.env.PATH].join(path.delimiter),
+      HOME: home, MYAGENT_HOME: home, DAEMON_DB_PATH: db, MYAGENT_TRANSPORT: "stdio",
+      EXPERTS_DIR: path.join(home, "experts"), TASK_QUEUE_AUTO: "0", BOT_WEBHOOK_ENABLED: "0"
+    },
+    stdio: ["pipe", "pipe", "pipe"]
+  });
+  let log = "";
+  engine.stderr.on("data", chunk => { log = (log + chunk).slice(-2000); });
+  const lines = createInterface({ input: engine.stdout })[Symbol.asyncIterator]();
+  async function read() {
+    const line = await lines.next();
+    if (line.done) throw new Error(log);
+    return JSON.parse(line.value);
+  }
+  let id = 0;
+  async function rpc(method: string, params: object = {}) {
+    engine.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: ++id, method, params }) + "\n");
+    while (true) {
+      const msg = await read();
+      if (msg.id !== id) continue;
+      if (msg.error) throw new Error(msg.error.message);
+      return msg.result;
+    }
+  }
+  async function chat(
+    botId: string,
+    content: string,
+    sessionId?: string,
+    options?: { preferredModelId?: string; retry?: boolean }
+  ) {
+    const { chatId } = await rpc("chat.send", {
+      botId,
+      sessionId,
+      preferredModelId: options?.preferredModelId,
+      retry: options?.retry,
+      messages: [{ role: "user", content }]
+    });
+    let answer = "";
+    while (true) {
+      const event = (await read()).params;
+      if (event?.chatId !== chatId) continue;
+      if (event.type === "chat.delta") answer += event.delta;
+      if (event.type === "chat.done" || event.type === "chat.error") return { ...event, answer };
+    }
+  }
+  try {
+    const now = Date.now();
+    await rpc("cloud.session", {
+      cloudUrl: "http://127.0.0.1:" + address.port,
+      session: {
+        accessToken: "test", refreshToken: "test", accessExpiresAt: now + 600_000, refreshExpiresAt: now + 900_000,
+        user: { id: "test", email: "bot@example.test", emailVerified: true, displayName: "Test", createdAt: now }
+      }
+    });
+    const expertId = (await rpc("experts.list"))[0].id;
+    const create = (name: string, preferredModelId?: string) => rpc("bot.create", { name, expertId, preferredModelId });
+    const model = "gpt-6.3-astra";
+    const logicalModelId = "local-codex-" + model;
+    await rpc("local.importAgent", { kind: "codex", binPath, model });
+    const bot = await create("Named", logicalModelId);
+    fs.writeFileSync(failure, "");
+    const failed = await chat(bot.id, BOT_CREATED_KICKOFF);
+    expect(failed).toMatchObject({ type: "chat.error", message: expect.stringContaining("Local model unavailable") });
+    expect(cloudCalls).toBe(0);
+    fs.unlinkSync(failure);
+    const retry = await chat(bot.id, BOT_CREATED_KICKOFF, failed.sessionId);
+    expect(retry).toMatchObject({ type: "chat.done", answer: "收到 " + model + "\n", logicalModelId, fellBack: false });
+    const history = await rpc("chat.history", { sessionId: failed.sessionId });
+    expect(history.messages.map((m: { content: string }) => m.content)).toEqual([BOT_CREATED_KICKOFF, retry.answer]);
+    expect(await chat(bot.id, "续聊", failed.sessionId)).toMatchObject({ type: "chat.done", logicalModelId });
+
+    const legacy = await create("Legacy", "local-codex");
+    const auto = await create("Auto");
+    const missing = await create("Offline", "local-claude-code");
+    const group = await rpc("group.create", {
+      name: "Group", projectPath: home, memberIds: [missing.id, bot.id, legacy.id, auto.id]
+    });
+    const send = async (content: string) => {
+      const { dispatches, messageId } = await rpc("group.send", { content, groupId: group.id, mode: "chat" });
+      const pending = new Set(dispatches.map((d: { botId: string }) => d.botId));
+      while (pending.size) {
+        const e = (await read()).params;
+        if (e?.type === "group.member_status" && ["failed", "completed"].includes(e.status)) pending.delete(e.botId);
+      }
+      const { messages } = await rpc("group.messages", { groupId: group.id });
+      return messages.filter((m: { id: number }) => m.id > messageId);
+    };
+    const replies = await send("@all 收到请回答");
+    expect(replies).toHaveLength(4);
+    expect(replies).toContainEqual(expect.objectContaining({ sender: "system", botId: missing.id }));
+    for (const botId of [bot.id, legacy.id, auto.id]) {
+      expect(replies).toContainEqual(expect.objectContaining({
+        sender: "bot", botId, content: "收到 " + model, meta: expect.objectContaining({ modelId: logicalModelId })
+      }));
+    }
+    fs.writeFileSync(failure, "");
+    expect(await send("@Auto 收到请回答")).toMatchObject([{ sender: "system", botId: auto.id, content: expect.stringContaining("Local model unavailable") }]);
+    expect(cloudCalls).toBe(0);
+    const logs = new Database(db, { readonly: true });
+    try {
+      expect(logs.prepare("SELECT is_success FROM usage_logs ORDER BY id").pluck().all()).toEqual([0, 1, 1, 1, 1, 1, 0]);
+    } finally {
+      logs.close();
+    }
+    fs.unlinkSync(failure);
+    await rpc("local.importAgent", { kind: "codex", binPath, model: "default" });
+    expect(await chat(legacy.id, "沿用 CLI 默认")).toMatchObject({
+      type: "chat.done", logicalModelId: "local-codex", answer: "收到 default\n"
+    });
+    await rpc("models.toggleEndpoint", { endpointId: "ep-" + logicalModelId, enabled: false });
+    const disabledTurn = await chat(bot.id, "已禁用");
+    expect(disabledTurn).toMatchObject({ type: "chat.error", message: expect.stringContaining("本机模型") });
+    // 重新导入（重新启用）后直接重试同一条普通消息，不重复落库。
+    await rpc("local.importAgent", { kind: "codex", binPath, model });
+    const reenabledRetry = await chat(bot.id, "已禁用", disabledTurn.sessionId, { retry: true });
+    expect(reenabledRetry).toMatchObject({ type: "chat.done", logicalModelId, answer: "收到 " + model + "\n" });
+    const disabledHistory = await rpc("chat.history", { sessionId: disabledTurn.sessionId });
+    expect(disabledHistory.messages.map((m: { content: string }) => m.content)).toEqual(["已禁用", reenabledRetry.answer]);
+
+    // 对照组：用户明确选中云模型时正常报错；随后切换到本机模型或聊天默认并重试，直接生效且不重复落库。
+    const official = await create("Official", "cloud-test");
+    const cloudFail = await chat(official.id, "hi");
+    expect(cloudFail).toMatchObject({ type: "chat.error", message: expect.stringContaining("算力点余额不足") });
+    expect(cloudCalls).toBe(1);
+    await rpc("bot.update", { botId: official.id, preferredModelId: "local-codex" });
+    const switchedRetry = await chat(official.id, "hi", cloudFail.sessionId, { preferredModelId: "local-codex", retry: true });
+    expect(switchedRetry).toMatchObject({ type: "chat.done", logicalModelId: "local-codex", answer: "收到 default\n" });
+    const switchedHistory = await rpc("chat.history", { sessionId: cloudFail.sessionId });
+    expect(switchedHistory.messages.map((m: { content: string }) => m.content)).toEqual(["hi", switchedRetry.answer]);
+    await rpc("bot.update", { botId: official.id, preferredModelId: null });
+    expect(await chat(official.id, "切回聊天默认", cloudFail.sessionId)).toMatchObject({
+      type: "chat.done", logicalModelId, answer: "收到 " + model + "\n"
+    });
+    expect(cloudCalls).toBe(1);
+
+    fs.unlinkSync(binPath);
+    expect(await chat(legacy.id, "程序路径已失效")).toMatchObject({ type: "chat.error", message: expect.stringContaining("ENOENT") });
+    expect(cloudCalls).toBe(1);
+  } finally {
+    if (engine.exitCode === null && engine.signalCode === null) {
+      const exit = once(engine, "exit");
+      engine.stdin.end();
+      await exit;
+    }
+    relay.closeAllConnections();
+    relay.close();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+}, 20_000);

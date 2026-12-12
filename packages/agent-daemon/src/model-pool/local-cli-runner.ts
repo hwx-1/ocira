@@ -49,7 +49,7 @@ function buildPrompt(params: LocalCliRunParams): { prompt: string; systemText: s
   return { prompt, systemText: systemParts.join("\n\n") };
 }
 
-function buildCommand(params: LocalCliRunParams): { args: string[]; mode: "claude-json" | "codex-json" | "raw" } {
+function buildCommand(params: LocalCliRunParams): { args: string[]; mode: "claude-json" | "codex-json" | "raw"; stdin?: string } {
   const { prompt, systemText } = buildPrompt(params);
   const model = params.model?.trim();
   const useModel = model && model !== "default" && model !== "auto";
@@ -62,10 +62,11 @@ function buildCommand(params: LocalCliRunParams): { args: string[]; mode: "claud
   }
   if (params.cliKind === "codex") {
     const fullPrompt = systemText ? `${systemText}\n\n${prompt}` : prompt;
-    const args = ["exec", "--json", "--skip-git-repo-check"];
+    const args = ["exec", "--json", "--skip-git-repo-check", "--ephemeral", "--sandbox", "read-only"];
     if (useModel) args.push("-m", model);
-    args.push(fullPrompt);
-    return { args, mode: "codex-json" };
+    // Bot 历史和系统提示可能很长，也不应出现在进程参数里。
+    args.push("-");
+    return { args, mode: "codex-json", stdin: fullPrompt };
   }
   if (params.cliKind === "openclaw") {
     const fullPrompt = systemText ? `${systemText}\n\n${prompt}` : prompt;
@@ -87,18 +88,30 @@ function buildCommand(params: LocalCliRunParams): { args: string[]; mode: "claud
 }
 
 export function runLocalCliStream(params: LocalCliRunParams): LocalCliStreamResult {
-  const { args, mode } = buildCommand(params);
+  const { args, mode, stdin } = buildCommand(params);
   const child = spawn(params.cliPath, args, {
     cwd: params.cwd || os.homedir(),
     env: process.env,
-    stdio: ["ignore", "pipe", "pipe"],
+    stdio: ["pipe", "pipe", "pipe"],
     windowsHide: true
   });
 
-  let resolveUsage!: (u: { promptTokens: number; completionTokens: number }) => void;
-  const usage = new Promise<{ promptTokens: number; completionTokens: number }>((resolve) => {
-    resolveUsage = resolve;
+  // 启动后立刻监听。路径失效会触发 error，进程也可能在 stdout 消费完之前就关闭。
+  const exit = new Promise<number | null>((resolve, reject) => {
+    child.once("error", reject);
+    child.once("close", resolve);
   });
+  exit.catch(() => undefined);
+  child.stdin.on("error", () => { /* CLI 提前退出，保留它返回的具体错误 */ });
+  child.stdin.end(stdin);
+
+  let resolveUsage!: (u: { promptTokens: number; completionTokens: number }) => void;
+  let rejectUsage!: (err: unknown) => void;
+  const usage = new Promise<{ promptTokens: number; completionTokens: number }>((resolve, reject) => {
+    resolveUsage = resolve;
+    rejectUsage = reject;
+  });
+  usage.catch(() => undefined);
 
   const onAbort = () => {
     try {
@@ -160,6 +173,7 @@ export function runLocalCliStream(params: LocalCliRunParams): LocalCliStreamResu
         return evt.item.text + "\n";
       }
       if (evt.type === "turn.completed") {
+        runError = ""; // 重连成功后忽略中途的临时 error 事件
         finalUsage = {
           promptTokens: evt.usage?.input_tokens ?? 0,
           completionTokens: evt.usage?.output_tokens ?? 0
@@ -175,7 +189,7 @@ export function runLocalCliStream(params: LocalCliRunParams): LocalCliStreamResu
       child.stdout.setEncoding("utf8");
       for await (const chunk of child.stdout) {
         if (mode === "raw") {
-          emittedAny = true;
+          if (String(chunk).trim()) emittedAny = true;
           yield String(chunk);
           continue;
         }
@@ -185,7 +199,7 @@ export function runLocalCliStream(params: LocalCliRunParams): LocalCliStreamResu
           const line = buffer.slice(0, nl);
           buffer = buffer.slice(nl + 1);
           const out = handleLine(line);
-          if (out) {
+          if (out?.trim()) {
             emittedAny = true;
             yield out;
           }
@@ -193,19 +207,16 @@ export function runLocalCliStream(params: LocalCliRunParams): LocalCliStreamResu
       }
       if (buffer.trim()) {
         const out = handleLine(buffer);
-        if (out) {
+        if (out?.trim()) {
           emittedAny = true;
           yield out;
         }
       }
 
-      const exitCode = await new Promise<number | null>((resolve) => {
-        if (child.exitCode !== null) resolve(child.exitCode);
-        else child.once("close", (code) => resolve(code));
-      });
+      const exitCode = await exit;
 
       // claude 只发 result 不发 assistant 消息时兜底输出 result 文本
-      if (!emittedAny && mode === "claude-json" && claudeResultText && !runError) {
+      if (!emittedAny && mode === "claude-json" && claudeResultText.trim() && !runError) {
         emittedAny = true;
         yield claudeResultText;
       }
@@ -214,14 +225,14 @@ export function runLocalCliStream(params: LocalCliRunParams): LocalCliStreamResu
         // 用户主动取消：正常收尾
       } else if (runError) {
         throw new Error(`[LocalCLI:${params.cliKind}] ${runError}`);
-      } else if (!emittedAny) {
+      } else if (!emittedAny || exitCode !== 0) {
         throw new Error(
-          `[LocalCLI:${params.cliKind}] 退出码 ${exitCode}，无输出。${stderrTail ? `stderr: ${stderrTail.slice(-600)}` : "请检查该 CLI 是否已登录（如 claude / codex login）"}`
+          `[LocalCLI:${params.cliKind}] 退出码 ${exitCode}${emittedAny ? "" : "，无输出"}。${stderrTail ? `stderr: ${stderrTail.slice(-600)}` : "请检查该 CLI 是否已登录（如 claude / codex login）"}`
         );
       }
       resolveUsage(finalUsage);
     } catch (err) {
-      resolveUsage(finalUsage);
+      rejectUsage(err);
       onAbort();
       throw err;
     } finally {

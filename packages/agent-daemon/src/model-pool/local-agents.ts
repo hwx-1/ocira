@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { buildLocalModelIds } from "@myagent/protocol-sdk";
 import type {
   LocalAgentAuthStatus,
   LocalAgentInfo,
@@ -10,6 +11,8 @@ import type {
   LocalDiscoveredModel,
   LocalScanResult
 } from "@myagent/protocol-sdk";
+
+export { buildLocalModelIds };
 
 /**
  * Orca 式本机 AI 编辑器 / 桌面应用 / CLI 检测：
@@ -86,33 +89,19 @@ function winLocalAppPaths(...relPaths: string[]): string[] {
   return res;
 }
 
-/** 根据应用标识与模型名生成稳定的逻辑模型 ID 与通道 ID（供扫描与导入两端共用） */
-export function buildLocalModelIds(kind: string, model?: string): {
-  logicalModelId: string;
-  endpointId: string;
-  actualModelName: string;
-} {
-  const cleanKind = kind.trim().toLowerCase().replace(/[^a-z0-9._-]+/g, "-");
-  const trimmedModel = model?.trim();
-  const isDefault = !trimmedModel || trimmedModel === "default" || trimmedModel === "auto";
-  if (isDefault) {
-    return {
-      logicalModelId: `local-${cleanKind}`,
-      endpointId: `ep-local-${cleanKind}`,
-      actualModelName: "default"
-    };
-  }
-  const slug = trimmedModel
-    .toLowerCase()
-    .replace(/[^a-z0-9._-]+/g, "-")
-    .replace(/^-+|-+$/g, "")
-    .slice(0, 36);
-  const logicalModelId = `local-${cleanKind}-${slug || "model"}`.slice(0, 64);
-  return {
-    logicalModelId,
-    endpointId: `ep-${logicalModelId}`,
-    actualModelName: trimmedModel
-  };
+// 桌面应用和第三方托管的 Codex 可能共用 ~/.codex，但账号可用的模型列表不同。
+const desktopCodexPaths = [
+  ...macAppPaths("ChatGPT.app").map((app) =>
+    path.join(app, "Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex")),
+  ...macAppPaths("Codex.app").map((app) => path.join(app, "Contents/Resources/codex"))
+];
+const orcaCodexRoot = appSupport("orca", "agent-runtimes", "codex");
+
+/** 兼容旧扫描器自动导入的 Orca 运行时。用户手动配置的其它路径保持不变。 */
+export function resolveImportedCodexPath(saved: string): string {
+  const relative = path.relative(orcaCodexRoot, saved);
+  if (!/^\d[^/\\]*[/\\]bin[/\\]codex$/.test(relative)) return saved;
+  return desktopCodexPaths.find(isExecutableFile) ?? saved;
 }
 
 const AGENT_SPECS: AgentSpec[] = [
@@ -152,15 +141,14 @@ const AGENT_SPECS: AgentSpec[] = [
     importMode: "local-cli",
     importHint: "复用本机 Codex CLI / ChatGPT 订阅登录，无需填写 API Key",
     extraLocations: [
-      path.join(appSupport("orca", "agent-runtimes"), "codex", "*", "bin", "codex"),
+      ...desktopCodexPaths,
+      path.join(orcaCodexRoot, "*", "bin", "codex"),
       // VS Code ChatGPT / Codex 扩展内置二进制
       path.join(HOME, ".vscode", "extensions", "openai.chatgpt-*", "bin", "*", "codex"),
-      path.join(HOME, ".vscode-insiders", "extensions", "openai.chatgpt-*", "bin", "*", "codex"),
-      // Codex 桌面端内置 CLI
-      "/Applications/Codex.app/Contents/Resources/codex"
+      path.join(HOME, ".vscode-insiders", "extensions", "openai.chatgpt-*", "bin", "*", "codex")
     ],
     appLocations: [
-      ...macAppPaths("Codex.app"),
+      ...macAppPaths("ChatGPT.app", "Codex.app"),
       ...winLocalAppPaths("Programs\\Codex\\Codex.exe")
     ],
     catalogModels: [
@@ -846,6 +834,7 @@ function probeCodexAuth(): ProbeResult {
   if (cache && Array.isArray(cache.models)) {
     configPaths.push(modelsCachePath);
     for (const m of cache.models) {
+      if (m?.visibility === "hide") continue;
       const id = typeof m === "string" ? m : m?.slug || m?.id;
       if (typeof id === "string" && id.trim()) {
         discoveredModels.push({
@@ -1365,7 +1354,6 @@ async function probeLmStudio(): Promise<ProbeResult> {
 function matchImportedEndpoints(
   spec: AgentSpec,
   models: LocalDiscoveredModel[],
-  knownIds: Set<string>,
   importedEndpoints: ImportedEndpointRef[]
 ): { logicalModelId?: string; importedEndpointIds: string[] } {
   const appEndpoints = importedEndpoints.filter(
@@ -1377,10 +1365,8 @@ function matchImportedEndpoints(
   );
   const importedEndpointIds = appEndpoints.map((ep) => ep.endpointId);
   const defaultLogicalId = `local-${spec.kind}`;
-  const logicalModelId =
-    knownIds.has(defaultLogicalId) || appEndpoints.some((ep) => ep.logicalModelId === defaultLogicalId)
-      ? defaultLogicalId
-      : appEndpoints[0]?.logicalModelId;
+  // 默认通道和具体型号分别导入。只有逻辑模型、没有通道时仍需重新接入。
+  const logicalModelId = appEndpoints.find((ep) => ep.logicalModelId === defaultLogicalId)?.logicalModelId;
 
   for (const model of models) {
     const expected = buildLocalModelIds(spec.kind, model.id);
@@ -1394,10 +1380,6 @@ function matchImportedEndpoints(
       model.imported = true;
       model.logicalModelId = matched.logicalModelId;
       model.endpointId = matched.endpointId;
-    } else if (knownIds.has(expected.logicalModelId)) {
-      model.imported = true;
-      model.logicalModelId = expected.logicalModelId;
-      model.endpointId = expected.endpointId;
     }
   }
 
@@ -1406,7 +1388,6 @@ function matchImportedEndpoints(
 
 async function detectAgent(
   spec: AgentSpec,
-  knownIds: Set<string>,
   importedEndpoints: ImportedEndpointRef[]
 ): Promise<LocalAgentInfo> {
   const binPath = findBinary(spec);
@@ -1479,7 +1460,7 @@ async function detectAgent(
   const catalog = installed ? probe.overrideCatalog ?? spec.catalogModels : undefined;
   const models = installed ? mergeDiscoveredModels(probe.discoveredModels, catalog, probe.defaultModel) : [];
 
-  const { logicalModelId, importedEndpointIds } = matchImportedEndpoints(spec, models, knownIds, importedEndpoints);
+  const { logicalModelId, importedEndpointIds } = matchImportedEndpoints(spec, models, importedEndpoints);
 
   const info: LocalAgentInfo = {
     kind: spec.kind,
@@ -1507,11 +1488,9 @@ async function detectAgent(
 
 /** 全量扫描本机 AI 编辑器 / 桌面应用 / CLI / 本地模型服务 */
 export async function scanLocalAgents(
-  knownLogicalIds: Iterable<string> = [],
   importedEndpoints: ImportedEndpointRef[] = []
 ): Promise<LocalScanResult> {
-  const known = new Set(knownLogicalIds);
-  const agents = await Promise.all(AGENT_SPECS.map((spec) => detectAgent(spec, known, importedEndpoints)));
+  const agents = await Promise.all(AGENT_SPECS.map((spec) => detectAgent(spec, importedEndpoints)));
   // 已安装且可导入优先排序，方便用户第一时间看到可导入应用
   agents.sort((a, b) => {
     if (a.installed !== b.installed) return a.installed ? -1 : 1;

@@ -93,8 +93,9 @@ export function createOfficialModelFetch(protocol: OfficialModelProtocol, modelI
     if (typeof init?.body !== "string") return fetch(input, request);
 
     if (protocol === "gemini") {
-      const body = JSON.parse(init.body) as { contents?: GeminiContent[]; tools?: unknown[] };
-      if (!body.tools?.length || !body.contents) return fetch(input, request);
+      const body = JSON.parse(init.body) as { contents?: GeminiContent[]; tools?: unknown[] | { functionDeclarations?: unknown[] } };
+      const tools = Array.isArray(body.tools) ? body.tools : body.tools?.functionDeclarations;
+      if (!tools?.length || !body.contents) return fetch(input, request);
       const index = body.contents.length;
       for (const [position, parts] of geminiTurns) restoreGeminiTurn(body.contents, position, parts);
       const response = await fetch(input, { ...request, body: JSON.stringify(body) });

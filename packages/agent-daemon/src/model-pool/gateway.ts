@@ -17,6 +17,7 @@ import {
 import { z } from "zod";
 import {
   AddPersonalModelInputSchema,
+  buildLocalModelIds,
   CreateEndpointInputSchema,
   CreateLogicalModelInputSchema,
   EndpointExtraConfigSchema,
@@ -44,7 +45,7 @@ import { runProviderTask } from "../model-provider-runtime/task-runner.js";
 import { daemonConfig } from "../config.js";
 import { cloudSession } from "../system/cloud-session.js";
 import { engineSettings } from "../system/settings.js";
-import { buildLocalModelIds, type ImportedEndpointRef } from "./local-agents.js";
+import { resolveImportedCodexPath, type ImportedEndpointRef } from "./local-agents.js";
 import { collectLocalCliText, runLocalCliStream, type LocalCliMessage } from "./local-cli-runner.js";
 import { createOfficialModelFetch } from "./official-fetch.js";
 
@@ -269,6 +270,29 @@ export class ModelPoolGateway {
       });
     }
     return result;
+  }
+
+  /** 单聊和群聊共用 Bot 的选择。已接入本机应用时，默认对话也不能在故障时转到计费云。 */
+  public selectBotModel(preferredModelId?: string | null) {
+    const id = preferredModelId?.trim();
+    const local = this.endpoints.filter((ep) => this.taskModelSource(ep) === "local");
+    let matches = id ? local.filter((ep) => ep.logicalModelId === id) : local;
+    if (id && !matches.length && !this.logicalModels.has(id)) {
+      // 旧版选「本机默认」时保存 local-<kind>，却把 CLI 配置里的具体型号导入为另一 ID。
+      // 仅有一个同应用通道时可以还原，多个型号时不能猜测，更不能改用云模型。
+      const legacy = local.filter((ep) => ep.extraConfig?.cliKind && id === `local-${ep.extraConfig.cliKind}`);
+      if (legacy.length === 1) matches = legacy;
+    }
+    const now = Date.now();
+    const selected = matches.find((ep) => ep.enabled && ep.circuitOpenUntil <= now) ?? matches[0];
+    if (!selected) return id ? { preferredModelId: id, strict: true } : undefined;
+    return {
+      preferredModelId: selected.logicalModelId,
+      endpointId: selected.endpointId,
+      actualModelName: selected.actualModelName,
+      source: "local" as const,
+      strict: true
+    };
   }
 
   public async selectTaskModel(choice: TaskModelChoice, hasImages: boolean) {
@@ -894,12 +918,7 @@ export class ModelPoolGateway {
     const start = Date.now();
     try {
       if (ep.providerType === "local-cli") {
-        await collectLocalCliText({
-          cliKind: ep.extraConfig!.cliKind!,
-          cliPath: ep.extraConfig!.cliPath!,
-          model: ep.actualModelName,
-          messages: [{ role: "user", content: "Reply with OK" }]
-        });
+        await collectLocalCliText(this.localCliParams(ep, { system: "", prompt: "Reply with OK" }));
       } else {
         const model = this.createLanguageModel(ep);
         await generateText({
@@ -1249,7 +1268,9 @@ export class ModelPoolGateway {
     }
     return {
       cliKind: ep.extraConfig.cliKind,
-      cliPath: ep.extraConfig.cliPath,
+      cliPath: ep.extraConfig.cliKind === "codex" && ep.extraConfig.localAppKind === "codex"
+        ? resolveImportedCodexPath(ep.extraConfig.cliPath)
+        : ep.extraConfig.cliPath,
       model: ep.actualModelName,
       system: params.system,
       messages: this.toLocalCliMessages(params.prompt, params.messages),
@@ -1579,14 +1600,18 @@ export class ModelPoolGateway {
 
     if (candidates.length === 0) {
       const onlyLocalCli = hasTools && rawCandidates.some((ep) => !isProviderRoute(ep) && ep.providerType === "local-cli");
+      if (onlyLocalCli) {
+        throw new Error("本机 CLI 可用于对话和规划。执行任务需要调用平台工具，请在 Bot 设置中选择支持工具调用的模型。");
+      }
+      if (params.source === "local") {
+        throw new Error("所选本机模型通道已停用或暂时不可用，请检查本机应用登录状态和模型池设置。");
+      }
       throw new Error(
         params.endpointId
           ? "本轮选定的模型不可用，请检查模型列表"
-          : onlyLocalCli
-            ? "[ModelPool] 本机 CLI 通道暂不支持平台沙箱工具调用（适合 Bot 对话与规划），请为代码执行任务配置 API Key 模型或充值云端算力点"
-            : params.strict && params.preferredModelId
-              ? `[ModelPool] 已锁定模型 "${params.preferredModelId}"，但其无可用健康通道（未配置 Key / 已禁用 / 熔断中）`
-              : "[ModelPool] 无可用健康模型通道，请在模型池配置 API Key，或在 Bot 设置中选择本机已安装的 Codex / Claude Code 等引擎"
+          : params.strict && params.preferredModelId
+            ? `[ModelPool] 已锁定模型 "${params.preferredModelId}"，但其无可用健康通道（未配置 Key / 已禁用 / 熔断中）`
+            : "[ModelPool] 无可用健康模型通道，请在模型池配置 API Key，或在 Bot 设置中选择本机已安装的 Codex / Claude Code 等引擎"
       );
     }
 
@@ -1755,29 +1780,27 @@ export class ModelPoolGateway {
 
     if (ep.providerType === "local-cli") {
       const local = runLocalCliStream(this.localCliParams(ep, params));
-      const markFailure = this.markFailure.bind(this);
-      async function* wrapped(): AsyncIterable<string> {
-        try {
-          for await (const chunk of local.textStream) yield chunk;
-        } catch (err) {
-          markFailure(ep);
-          throw err;
-        }
-      }
-      const usage = local.usage.then((u) => {
-        this.markSuccess(ep);
-        daemonDb.recordUsage({
+      const record = (success: boolean, inputTokens = 0, outputTokens = 0) => {
+        if (params.abortSignal?.aborted) return;
+        if (success) this.markSuccess(ep);
+        else this.markFailure(ep);
+        this.recordUsage(ep, {
           traceId: params.traceId,
           expertId: params.expertId,
-          logicalModelId: ep.logicalModelId,
-          endpointId: ep.endpointId,
-          inputTokens: u.promptTokens,
-          outputTokens: u.completionTokens,
+          inputTokens,
+          outputTokens,
           latencyMs: Date.now() - startTime,
-          isSuccess: true
+          success
         });
-        return { promptTokens: u.promptTokens, completionTokens: u.completionTokens, totalTokens: u.promptTokens + u.completionTokens };
+      };
+      const usage = local.usage.then((u) => {
+        record(true, u.promptTokens, u.completionTokens);
+        return { ...u, totalTokens: u.promptTokens + u.completionTokens };
+      }, (err) => {
+        record(false);
+        throw err;
       });
+      usage.catch(() => undefined);
       // 与 ai SDK fullStream 对齐的最小子集：text-delta / error / finish（ws-server 消费）
       async function* fullStream(): AsyncIterable<
         | { type: "text-delta"; textDelta: string }
@@ -1790,11 +1813,10 @@ export class ModelPoolGateway {
           }
           yield { type: "finish", usage: await usage };
         } catch (err) {
-          markFailure(ep);
           yield { type: "error", error: err };
         }
       }
-      return { textStream: wrapped(), fullStream: fullStream(), usage };
+      return { textStream: local.textStream, fullStream: fullStream(), usage };
     }
 
     const model = this.createLanguageModel(ep);

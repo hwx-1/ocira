@@ -873,7 +873,6 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
             onOpenTask={openBotTask}
             onUpdateBotModel={async (botId, preferredModelId) => {
               await collab.updateBot(botId, { preferredModelId });
-              await ws.refreshModels();
             }}
             onRunAutomation={async (automationId) => {
               await collab.runAutomation(automationId);
@@ -970,7 +969,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
             setQuickCreateBusy(true);
             try {
               const bot = await collab.createBot(input);
-              await ws.refreshModels();
+              // 本机导入已触发 models.updated，首次对话无需等待云端目录刷新。
               setQuickCreateBotMode(null);
               if (options.startFirstRun) openBotChat(bot.id, { kickoff: true });
               else openBotChat(bot.id);

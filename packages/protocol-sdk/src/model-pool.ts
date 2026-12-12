@@ -248,7 +248,9 @@ export const ChatSendInputSchema = z.object({
   /** Bot 对话拥有独立会话；普通对话省略。 */
   botId: z.string().min(1).optional(),
   /** 客户端用来识别早于 RPC 响应到达的流事件。 */
-  requestId: z.string().min(1).max(128).optional()
+  requestId: z.string().min(1).max(128).optional(),
+  /** 显式重试上一条未收到回复的用户消息，复用已落库的该条消息而不重复写入。 */
+  retry: z.boolean().optional()
 });
 
 export type ChatSendInput = z.input<typeof ChatSendInputSchema>;
@@ -387,6 +389,35 @@ export type LocalAppCategory = "editor" | "cli" | "desktop-app" | "local-service
 
 /** 本机 AI 应用导入方式 */
 export type LocalAppImportMode = "local-cli" | "openai-local" | "detect-only";
+
+/** 根据应用标识与模型名生成稳定的逻辑模型 ID 与通道 ID（供扫描与导入两端共用） */
+export function buildLocalModelIds(kind: string, model?: string): {
+  logicalModelId: string;
+  endpointId: string;
+  actualModelName: string;
+} {
+  const cleanKind = kind.trim().toLowerCase().replace(/[^a-z0-9._-]+/g, "-");
+  const trimmedModel = model?.trim();
+  const isDefault = !trimmedModel || trimmedModel === "default" || trimmedModel === "auto";
+  if (isDefault) {
+    return {
+      logicalModelId: `local-${cleanKind}`,
+      endpointId: `ep-local-${cleanKind}`,
+      actualModelName: "default"
+    };
+  }
+  const slug = trimmedModel
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 36);
+  const logicalModelId = `local-${cleanKind}-${slug || "model"}`.slice(0, 64);
+  return {
+    logicalModelId,
+    endpointId: `ep-${logicalModelId}`,
+    actualModelName: trimmedModel
+  };
+}
 
 /** 在本机 AI 编辑器 / 应用中发现的单个模型 */
 export interface LocalDiscoveredModel {

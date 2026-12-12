@@ -20,6 +20,7 @@ import type {
   LocalDiscoveredModel,
   LocalScanResult
 } from "@myagent/protocol-sdk";
+import { buildPendingLocal } from "../lib/local-model-selection";
 import { daemonRpc } from "../lib/daemon-rpc";
 
 export interface LocalAppsImportPanelProps {
@@ -148,25 +149,8 @@ export function LocalAppsImportPanel({
     setError(null);
     setNotice(null);
     try {
-      const mode =
-        model?.baseUrl || agent.importMode === "openai-local" ? "openai-local" : "local-cli";
-      const modelId = model?.id ?? agent.defaultModel ?? "default";
-      const shortApp = agent.label.split("（")[0].trim();
-      const displayName =
-        model?.label && model.label !== model.id
-          ? `${shortApp} · ${model.label}`
-          : modelId === "default"
-            ? `${shortApp}（本机默认）`
-            : `${shortApp} · ${modelId}`;
-
-      await daemonRpc.request("local.importAgent", {
-        kind: agent.kind,
-        importMode: mode,
-        binPath: agent.binPath,
-        baseUrl: model?.baseUrl || agent.baseUrl,
-        model: modelId,
-        displayName
-      });
+      const { input, displayName } = buildPendingLocal(agent, model);
+      await daemonRpc.request("local.importAgent", input);
       setNotice(`已导入 ${displayName}，现在可以在任务与对话模型选择器中直接使用。`);
       await runScan();
       await onChanged?.();

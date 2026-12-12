@@ -6,6 +6,7 @@
 
 import type { ChatMessageView, ExpertConfig, TaskModelChoice, TaskModelOption } from "@myagent/protocol-sdk";
 import {
+  buildLocalModelIds,
   DEFAULT_ENGINE_SETTINGS,
   deepMerge,
   resolveEngineSettings,
@@ -1012,7 +1013,7 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
     }
     case "local.scanAgents": {
       const isImported = (kind: string, modelId: string) => {
-        const epId = `ep-local-${kind}-${modelId.toLowerCase().replace(/[^a-z0-9._-]+/g, "-")}`;
+        const { endpointId: epId } = buildLocalModelIds(kind, modelId);
         const hit = taskModels.find((m) => m.id === epId || (m.source === "local" && m.actualModelName === modelId));
         return hit ? { imported: true, endpointId: hit.id, logicalModelId: hit.logicalModelId ?? hit.id } : {};
       };
@@ -1138,7 +1139,7 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
     case "local.importAgent": {
       const kind = String(params.kind ?? "local");
       const modelId = String(params.model ?? "default");
-      const epId = `ep-local-${kind}-${modelId.toLowerCase().replace(/[^a-z0-9._-]+/g, "-")}`;
+      const { endpointId: epId } = buildLocalModelIds(kind, modelId);
       if (!taskModels.some((m) => m.id === epId)) {
         taskModels.push({
           id: epId,

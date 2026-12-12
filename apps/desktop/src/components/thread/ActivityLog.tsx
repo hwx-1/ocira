@@ -16,11 +16,13 @@ import {
 import type { NodeStep } from "../../lib/workspace-types";
 import {
   buildActivityEntries,
+  buildCodexEntries,
   classifyToolLabel,
   describeExplore,
   formatDuration,
   shortenTarget,
   type ActivityEntry,
+  type CodexActivityEntry,
   type ToolCategory,
   type ToolStep
 } from "./activity-model";
@@ -134,27 +136,112 @@ function EntryView({ entry, live, isLast, textVariant }: { entry: ActivityEntry;
   }
 }
 
+/** Codex 风格紧凑动作摘要行：「✎ 编辑了文件运行了命令」「🔍 已读取文件运行了命令」「>_ 运行了命令」 */
+function ActionGroupRow({ entry, live }: { entry: Extract<CodexActivityEntry, { kind: "action-group" }>; live: boolean }) {
+  const running = entry.tools.some((t) => t.status === "running");
+  const failed = entry.tools.filter((t) => t.status === "failed").length;
+  const [manual, setManual] = useState<boolean | null>(null);
+  const open = manual ?? false;
+  const Icon =
+    entry.primaryCategory === "edit"
+      ? FilePen
+      : entry.primaryCategory === "read"
+        ? Search
+        : entry.primaryCategory === "command"
+          ? Terminal
+          : CATEGORY_ICON[entry.primaryCategory];
+
+  return (
+    <div className="thread-enter flex min-w-0 flex-col">
+      <button
+        type="button"
+        className="group inline-flex w-fit max-w-full min-w-0 items-center gap-1.5 py-[3px] text-left text-[12.5px] text-fg-faint transition-colors hover:text-fg-muted"
+        onClick={() => setManual(!open)}
+        aria-expanded={open}
+      >
+        {live && running ? (
+          <Loader2 size={12} className="shrink-0 animate-spin text-fg-faint" />
+        ) : (
+          <Icon size={13} className="shrink-0 text-fg-faint" />
+        )}
+        <span className={`truncate ${live && running ? "thread-shimmer font-medium" : ""}`}>{entry.summary}</span>
+        {failed > 0 && <span className="shrink-0 text-[11px] text-red">· {failed} 失败</span>}
+        {open && <ChevronDown size={12} className="shrink-0 text-fg-faint" />}
+      </button>
+      {open && (
+        <div className="mt-0.5 ml-[6px] flex flex-col border-l border-line pl-3 pb-1">
+          {entry.tools.map((tool, idx) => (
+            <ToolRow key={`${tool.callId ?? tool.label}_${idx}`} step={tool} />
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 /**
- * 时间顺序过程流：思考 / 工具 / 正文交错平铺，不再拆成「思考过程」「阶段进展」「输出日志」三块盒子。
- * textVariant=answer 时正文按正式回答排版（运行中实时流式），narration 时作为过程中的说明弱化显示。
+ * 时间顺序过程流：思考 / 工具 / 正文交错平铺。
+ * mode="codex" 时对齐 Codex 风格：工具组收敛为「编辑了文件运行了命令」极简摘要行，阶段性说明以正常正文清晰穿插。
  */
 export function ActivityLog({
   steps,
   live,
   textVariant = "narration",
+  mode = "default",
   keyPrefix = "a"
 }: {
   steps: NodeStep[];
   live: boolean;
   textVariant?: "answer" | "narration";
+  mode?: "default" | "codex";
   keyPrefix?: string;
 }) {
-  const entries = useMemo(() => buildActivityEntries(steps, keyPrefix), [steps, keyPrefix]);
-  if (entries.length === 0) return null;
+  const defaultEntries = useMemo(
+    () => (mode === "default" ? buildActivityEntries(steps, keyPrefix) : []),
+    [mode, steps, keyPrefix]
+  );
+  const codexEntries = useMemo(
+    () => (mode === "codex" ? buildCodexEntries(steps, keyPrefix) : []),
+    [mode, steps, keyPrefix]
+  );
+
+  if (mode === "codex") {
+    if (codexEntries.length === 0) return null;
+    return (
+      <div className="flex min-w-0 flex-col gap-2.5">
+        {codexEntries.map((entry, idx) => {
+          const isLast = idx === codexEntries.length - 1;
+          if (entry.kind === "action-group") {
+            return <ActionGroupRow key={entry.key} entry={entry} live={live && isLast} />;
+          }
+          if (entry.kind === "thinking") {
+            const stepLive = live && entry.step.endedAt === undefined;
+            const duration = entry.step.endedAt !== undefined ? entry.step.endedAt - entry.step.startedAt : undefined;
+            return (
+              <ThinkingRow
+                key={entry.key}
+                text={entry.step.text}
+                live={stepLive}
+                durationMs={duration}
+                defaultOpen={false}
+              />
+            );
+          }
+          return (
+            <div key={entry.key} className="thread-enter text-[13.5px] leading-[1.72] text-fg">
+              <Markdown text={entry.step.text} />
+            </div>
+          );
+        })}
+      </div>
+    );
+  }
+
+  if (defaultEntries.length === 0) return null;
   return (
     <div className="flex min-w-0 flex-col gap-1">
-      {entries.map((entry, idx) => (
-        <EntryView key={entry.key} entry={entry} live={live} isLast={idx === entries.length - 1} textVariant={textVariant} />
+      {defaultEntries.map((entry, idx) => (
+        <EntryView key={entry.key} entry={entry} live={live} isLast={idx === defaultEntries.length - 1} textVariant={textVariant} />
       ))}
     </div>
   );

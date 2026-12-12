@@ -19,20 +19,16 @@ import type {
   LocalDiscoveredModel,
   LocalScanResult,
   LogicalModel,
+  ModelPoolSnapshot,
   TaskModelOption
 } from "@myagent/protocol-sdk";
 import { daemonRpc } from "../lib/daemon-rpc";
+import { buildPendingLocal, type PendingLocalSelection } from "../lib/local-model-selection";
 import { useI18n } from "../lib/i18n";
 
 export type ReasoningEffort = "default" | "minimal" | "low" | "medium" | "high";
 
-export interface PendingLocalSelection {
-  agent: LocalAgentInfo;
-  model?: LocalDiscoveredModel;
-  logicalModelId: string;
-  displayName: string;
-  imported: boolean;
-}
+export { buildPendingLocal, type PendingLocalSelection } from "../lib/local-model-selection";
 
 export interface BotModelSelectorProps {
   /** 当前选中的逻辑模型 ID；空字符串表示「聊天默认（自动路由）」 */
@@ -148,45 +144,17 @@ export function ProviderBrandIcon({ id, size = 16 }: { id: string; size?: number
 let cachedLocalScan: { data: LocalScanResult; at: number } | null = null;
 const SCAN_TTL_MS = 30_000;
 
-export function buildPendingLocal(agent: LocalAgentInfo, model?: LocalDiscoveredModel): PendingLocalSelection {
-  const shortApp = agent.label.split("（")[0].trim();
-  const modelId = model?.id ?? agent.defaultModel ?? "default";
-  const logicalModelId = model?.logicalModelId ?? agent.logicalModelId ?? buildLocalLogicalId(agent.kind, modelId);
-  const displayName =
-    model?.label && model.label !== model.id
-      ? `${shortApp} · ${model.label}`
-      : modelId === "default"
-        ? `${shortApp}（本机默认）`
-        : `${shortApp} · ${modelId}`;
-  const imported = Boolean(model ? model.imported : (agent.importedEndpointIds?.length ?? 0) > 0);
-  return { agent, model, logicalModelId, displayName, imported };
-}
-
-function buildLocalLogicalId(kind: string, model?: string): string {
-  const cleanKind = kind.trim().toLowerCase().replace(/[^a-z0-9._-]+/g, "-");
-  const trimmed = model?.trim();
-  if (!trimmed || trimmed === "default" || trimmed === "auto") return `local-${cleanKind}`;
-  const slug = trimmed
-    .toLowerCase()
-    .replace(/[^a-z0-9._-]+/g, "-")
-    .replace(/^-+|-+$/g, "")
-    .slice(0, 36);
-  return `local-${cleanKind}-${slug || "model"}`.slice(0, 64);
-}
-
 export async function importPendingLocalSelection(pending: PendingLocalSelection): Promise<string> {
   if (pending.imported) return pending.logicalModelId;
-  const { agent, model, displayName, logicalModelId } = pending;
-  const mode = model?.baseUrl || agent.importMode === "openai-local" ? "openai-local" : "local-cli";
-  await daemonRpc.request("local.importAgent", {
-    kind: agent.kind,
-    importMode: mode,
-    binPath: agent.binPath,
-    baseUrl: model?.baseUrl || agent.baseUrl,
-    model: model?.id ?? agent.defaultModel ?? "default",
-    displayName
-  });
+  const snapshot = await daemonRpc.request<ModelPoolSnapshot>("local.importAgent", pending.input);
   cachedLocalScan = null;
+  const { logicalModelId, input } = pending;
+  const endpoint = snapshot.endpoints.find((ep) =>
+    ep.logicalModelId === logicalModelId && ep.actualModelName === input.model && ep.enabled);
+  if (!endpoint && !snapshot.taskModels?.some((m) =>
+    m.source === "local" && m.logicalModelId === logicalModelId && m.actualModelName === input.model && m.enabled)) {
+    throw new Error(`未找到刚接入的本机通道 ${pending.displayName}，请重新扫描后再试。`);
+  }
   return logicalModelId;
 }
 
@@ -250,6 +218,13 @@ export function BotModelSelector({
     if (!localScan) void refreshScan(false);
   }, [localScan, refreshScan]);
 
+  useEffect(() => {
+    if (!open || externalScan) return;
+    if (!cachedLocalScan || Date.now() - cachedLocalScan.at >= SCAN_TTL_MS) {
+      void refreshScan(false);
+    }
+  }, [open, externalScan, refreshScan]);
+
   // 根据 taskModels 判断每个逻辑模型是否真正可用（未配置 API Key 的内置模型标记为待激活）
   const taskModelByLogical = useMemo(() => {
     const map = new Map<string, TaskModelOption[]>();
@@ -268,7 +243,7 @@ export function BotModelSelector({
     const coveredLogicalIds = new Set<string>();
 
     const runnableLocalAgents = (localScan?.agents ?? []).filter(
-      (a) => a.installed && (a.importable || a.importMode !== "detect-only")
+      (a) => a.installed && a.importable
     );
 
     for (const agent of runnableLocalAgents) {
@@ -277,39 +252,51 @@ export function BotModelSelector({
       const items: ModelEntry[] = [];
 
       // 默认模型入口（沿用 CLI 自身当前配置，零参数冲突）
-      const defaultLogicalId = agent.logicalModelId ?? buildLocalLogicalId(agent.kind, "default");
-      const defaultImported = Boolean(agent.importedEndpointIds?.includes(`ep-local-${agent.kind}`));
-      coveredLogicalIds.add(defaultLogicalId);
+      const defaultPending = buildPendingLocal(agent, undefined, taskModels);
+      const { logicalModelId: defaultLogicalId, imported: defaultImported, disabled: defaultDisabled } = defaultPending;
 
       const discovered = agent.models ?? [];
       if (discovered.length > 0) {
         for (const m of discovered) {
-          const lid = m.logicalModelId ?? buildLocalLogicalId(agent.kind, m.id);
+          const pending = buildPendingLocal(agent, m, taskModels);
+          const lid = pending.logicalModelId;
           coveredLogicalIds.add(lid);
           items.push({
             key: `${agent.kind}:${m.id}`,
             logicalModelId: lid,
             label: m.label || m.id,
             sub: m.isDefault ? (isEn ? "Default in CLI" : "本机默认") : undefined,
-            tag: m.imported ? (isEn ? "Connected" : "已接入") : (isEn ? "Local" : "本机"),
-            tagTone: m.imported ? "green" : "muted",
+            tag: pending.disabled
+              ? (isEn ? "Disabled" : "已停用")
+              : pending.imported
+                ? (isEn ? "Connected" : "已接入")
+                : (isEn ? "Local" : "本机"),
+            tagTone: pending.disabled ? "amber" : pending.imported ? "green" : "muted",
             localAgent: agent,
             localModel: m,
-            imported: m.imported
+            imported: pending.imported
           });
         }
       }
-      // 始终提供一个「沿用 CLI 默认」兜底项（当用户没在 CLI 指定特定模型名时最稳定）
-      items.push({
-        key: `${agent.kind}:__default__`,
-        logicalModelId: defaultLogicalId,
-        label: isEn ? `${shortName} Default` : `${shortName} 本机默认`,
-        sub: isEn ? "Uses CLI's active model" : "沿用该 CLI 当前登录与默认模型",
-        tag: defaultImported ? (isEn ? "Connected" : "已接入") : (isEn ? "Auto-connect" : "免 Key"),
-        tagTone: defaultImported ? "green" : "muted",
-        localAgent: agent,
-        imported: defaultImported
-      });
+      // 本地 HTTP 服务必须指定实际模型，只有 CLI 才能不传型号。
+      if (agent.importMode === "local-cli") {
+        coveredLogicalIds.add(defaultLogicalId);
+        items.push({
+          key: `${agent.kind}:__default__`,
+          logicalModelId: defaultLogicalId,
+          label: isEn ? `${shortName} Default` : `${shortName} 本机默认`,
+          sub: isEn ? "Uses CLI's active model" : "沿用该 CLI 当前登录与默认模型",
+          tag: defaultDisabled
+            ? (isEn ? "Disabled" : "已停用")
+            : defaultImported
+              ? (isEn ? "Connected" : "已接入")
+              : (isEn ? "Auto-connect" : "免 Key"),
+          tagTone: defaultDisabled ? "amber" : defaultImported ? "green" : "muted",
+          localAgent: agent,
+          imported: defaultImported
+        });
+      }
+      if (!items.length) continue;
 
       result.push({
         id: agent.kind,
@@ -392,7 +379,7 @@ export function BotModelSelector({
     }
 
     return result;
-  }, [localScan, models, taskModelByLogical, isEn]);
+  }, [localScan, models, taskModels, taskModelByLogical, isEn]);
 
   // 默认激活包含当前选中模型的 Provider，否则优先已登录的本机 CLI
   useEffect(() => {
@@ -442,12 +429,13 @@ export function BotModelSelector({
   useEffect(() => {
     if (!open) return;
     const onDown = (e: MouseEvent) => {
+      if (importingKey) return;
       const target = e.target as Node;
       if (triggerRef.current?.contains(target) || popoverRef.current?.contains(target)) return;
       setOpen(false);
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setOpen(false);
+      if (e.key === "Escape" && !importingKey) setOpen(false);
     };
     document.addEventListener("mousedown", onDown);
     document.addEventListener("keydown", onKey);
@@ -455,7 +443,7 @@ export function BotModelSelector({
       document.removeEventListener("mousedown", onDown);
       document.removeEventListener("keydown", onKey);
     };
-  }, [open]);
+  }, [open, importingKey]);
 
   const activeGroup = groups.find((g) => g.id === activeGroupId) ?? groups[0] ?? null;
 
@@ -510,11 +498,12 @@ export function BotModelSelector({
     if (item.disabled || importingKey) return;
     setImportError(null);
     if (item.localAgent) {
-      const pending = buildPendingLocal(item.localAgent, item.localModel);
+      const pending = buildPendingLocal(item.localAgent, item.localModel, taskModels);
       if (autoImportOnSelect && !pending.imported) {
         setImportingKey(item.key);
         try {
           const importedId = await importPendingLocalSelection(pending);
+          void refreshScan(true);
           onChange(importedId, null);
           setOpen(false);
         } catch (err) {
@@ -543,12 +532,14 @@ export function BotModelSelector({
       {/* 顶部「聊天默认」快捷项 */}
       <button
         type="button"
+        disabled={Boolean(importingKey)}
         onClick={() => {
+          if (importingKey) return;
           setImportError(null);
           onChange("", null);
           setOpen(false);
         }}
-        className={`flex w-full items-center justify-between gap-2 border-b border-line px-3.5 py-2.5 text-left text-[12.5px] transition-colors ${
+        className={`flex w-full items-center justify-between gap-2 border-b border-line px-3.5 py-2.5 text-left text-[12.5px] transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
           !value && !pendingLocal ? "bg-subtle/70 font-medium text-fg" : "text-fg hover:bg-hover/60"
         }`}
       >

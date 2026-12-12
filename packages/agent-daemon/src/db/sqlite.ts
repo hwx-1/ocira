@@ -1269,6 +1269,22 @@ class DaemonDatabase {
     }));
   }
 
+  /** 分页读取单个任务的全部事件（供续跑上下文与子任务结果汇总，避免超过 2000 条被截断） */
+  public getAllTaskEvents(taskId: string, maxRows = 50_000) {
+    const all: Array<{ seq: number; taskId: string; event: Record<string, unknown>; createdAt: number }> = [];
+    let sinceSeq = 0;
+    while (all.length < maxRows) {
+      const batch = this.getTaskEvents({ taskId, sinceSeq, limit: Math.min(2000, maxRows - all.length) });
+      if (batch.length === 0) break;
+      all.push(...batch);
+      if (batch.length < 2000) break;
+      const nextSeq = batch[batch.length - 1].seq;
+      if (nextSeq <= sinceSeq) break;
+      sinceSeq = nextSeq;
+    }
+    return all;
+  }
+
   /** 裁剪回放缓冲：只保留最近 maxRows 条，防止长期运行后无限膨胀 */
   public pruneTaskEvents(maxRows: number) {
     this.db

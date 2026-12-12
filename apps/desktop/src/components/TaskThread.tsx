@@ -8,9 +8,11 @@ import {
   CircleSlash,
   CircleX,
   ExternalLink,
+  FileText,
   GitBranch,
   GitMerge,
   Image as ImageIcon,
+  Link2,
   ListChecks,
   Loader2,
   MessageSquare,
@@ -39,12 +41,15 @@ import { DiffView } from "./DiffView";
 import { AgentVisualBoard } from "./visual/AgentVisualBoard";
 import { EphemeralSwarmCard } from "./EphemeralSwarmCard";
 import { ActivityLog } from "./thread/ActivityLog";
+import { LiveActivityDock } from "./thread/LiveActivityDock";
 import { CopyButton, Markdown } from "./thread/Markdown";
 import { PlanChecklist } from "./thread/PlanChecklist";
 import { ProcessSummaryBar, WorkingIndicator } from "./thread/ThreadPrimitives";
 import {
+  classifyToolLabel,
   describeCurrentActivity,
   formatDuration,
+  shortenTarget,
   splitFinalAnswer,
   summarizeSteps
 } from "./thread/activity-model";
@@ -277,32 +282,52 @@ export function TaskThread(props: TaskThreadProps) {
           />
         </div>
       ) : (
-        <div className="min-h-0 flex-1 overflow-y-auto" ref={scrollRef} onScroll={handleScroll}>
-          <div className="mx-auto flex w-full max-w-[760px] flex-col gap-6 px-6 pt-6 pb-4 max-[980px]:px-3.5">
-            {turns.map((turn, idx) => (
-              <TurnSection
-                key={`${task.id}_${turn.key}`}
-                turn={turn}
-                isFirstTurn={idx === 0}
-                isLastTurn={idx === turns.length - 1}
-                task={task}
-                detail={detail}
-                expertName={expertName}
-                pendingIds={pendingIds}
-                approvalBusy={approvalBusy}
-                onResolve={onResolve}
-                onOpenChanges={onOpenChanges}
-                onOpenVisual={openVisualForNode}
-              />
-            ))}
-            {detail?.swarm && (detail.swarm.agents.length > 0 || detail.swarm.tasks.length > 0) && (
-              <EphemeralSwarmCard swarm={detail.swarm} />
-            )}
+        <div className="relative flex min-h-0 flex-1 overflow-hidden">
+          <div className="min-h-0 flex-1 overflow-y-auto" ref={scrollRef} onScroll={handleScroll}>
+            <div className="mx-auto flex w-full max-w-[760px] flex-col gap-6 px-6 pt-6 pb-8 max-[980px]:px-3.5">
+              {turns.map((turn, idx) => (
+                <TurnSection
+                  key={`${task.id}_${turn.key}`}
+                  turn={turn}
+                  isFirstTurn={idx === 0}
+                  isLastTurn={idx === turns.length - 1}
+                  task={task}
+                  detail={detail}
+                  expertName={expertName}
+                  pendingIds={pendingIds}
+                  approvalBusy={approvalBusy}
+                  onResolve={onResolve}
+                  onOpenChanges={onOpenChanges}
+                  onOpenVisual={openVisualForNode}
+                />
+              ))}
+              {detail?.swarm && (detail.swarm.agents.length > 0 || detail.swarm.tasks.length > 0) && (
+                <EphemeralSwarmCard swarm={detail.swarm} />
+              )}
+            </div>
           </div>
+
+          {/* Codex 风格右上角浮动上下文卡片（右侧工作面板收起且宽屏时展示「更改 / 来源」） */}
+          {!changesOpen && (
+            <CodexContextCard
+              task={task}
+              detail={detail}
+              onOpenChanges={onOpenChanges}
+              onOpenVisual={() => openVisualForNode()}
+            />
+          )}
         </div>
       )}
 
-      <div className="shrink-0 px-6 pt-1.5 pb-4 max-[980px]:px-3.5">{composer}</div>
+      <div className="shrink-0 px-6 pt-2 pb-4 max-[980px]:px-3.5">
+        <LiveActivityDock
+          task={task}
+          detail={detail}
+          onOpenChanges={onOpenChanges}
+          onOpenVisual={openVisualForNode}
+        />
+        <div className="relative z-10">{composer}</div>
+      </div>
     </div>
   );
 }
@@ -450,7 +475,16 @@ function TurnSection({
     return false;
   }, [multiStep, processItems, detail, nodeSplits]);
 
-  const processOpen = manualProcessOpen ?? !isFinished;
+  const hasInterleavedNarration = useMemo(
+    () =>
+      !multiStep &&
+      workNodes.some((n) =>
+        (nodeSplits.get(n.nodeId)?.processSteps ?? []).some((s) => s.kind === "text" && s.text.trim().length > 0)
+      ),
+    [multiStep, workNodes, nodeSplits]
+  );
+
+  const processOpen = manualProcessOpen ?? (!isFinished || hasInterleavedNarration);
 
   const liveLabel = useMemo(() => {
     if (!detail?.loaded && isLastTurn) return "正在同步任务进展";
@@ -513,16 +547,18 @@ function TurnSection({
       {/* 运行中：过程实时平铺 */}
       {!isFinished && flow}
 
-      {/* 完成后：过程收起为一行摘要，可展开回看 */}
+      {/* 完成后：有阶段性叙事时按 Codex 样式直接平铺交错流；纯工具过程收起为一行摘要 */}
       {isFinished && hasVisibleProcess && (
-        <div className="flex min-w-0 flex-col gap-1.5">
-          <ProcessSummaryBar
-            title={summaryTitle}
-            meta={summaryMeta}
-            open={processOpen}
-            onToggle={() => setManualProcessOpen(!processOpen)}
-            tone={turnStatus === "failed" ? "danger" : turnStatus === "cancelled" ? "muted" : "default"}
-          />
+        <div className="flex min-w-0 flex-col gap-2">
+          {!hasInterleavedNarration && (
+            <ProcessSummaryBar
+              title={summaryTitle}
+              meta={summaryMeta}
+              open={processOpen}
+              onToggle={() => setManualProcessOpen(!processOpen)}
+              tone={turnStatus === "failed" ? "danger" : turnStatus === "cancelled" ? "muted" : "default"}
+            />
+          )}
           {processOpen && <div className="thread-enter pb-1">{flow}</div>}
         </div>
       )}
@@ -723,6 +759,7 @@ function NodeActivity({
     <ActivityLog
       steps={steps}
       live={live}
+      mode="codex"
       textVariant={!turnFinished && !multiStep ? "answer" : "narration"}
       keyPrefix={node.nodeId}
     />
@@ -999,5 +1036,100 @@ export function ApprovalCard({
         </div>
       ) : null}
     </div>
+  );
+}
+
+/** Codex 风格右上角浮动上下文卡片：展示当前分支「更改」与「来源」文件摘要 */
+function CodexContextCard({
+  task,
+  detail,
+  onOpenChanges,
+  onOpenVisual
+}: {
+  task: TaskSummary;
+  detail: TaskDetail | undefined;
+  onOpenChanges: () => void;
+  onOpenVisual: () => void;
+}) {
+  const { editedFiles, touchedFiles } = useMemo(() => {
+    const edited = new Set<string>();
+    const touched = new Set<string>();
+    for (const node of Object.values(detail?.nodes ?? {})) {
+      if (isSystemNodeId(node.nodeId)) continue;
+      for (const step of node.steps ?? []) {
+        if (step.kind !== "tool") continue;
+        const info = classifyToolLabel(step.label);
+        if (!info.target) continue;
+        if (info.category === "edit") {
+          edited.add(info.target);
+          touched.add(info.target);
+        } else if (info.category === "read") {
+          touched.add(info.target);
+        }
+      }
+    }
+    return { editedFiles: [...edited], touchedFiles: [...touched] };
+  }, [detail?.nodes]);
+
+  const changedCount = detail?.worktree?.changedFiles ?? editedFiles.length;
+  const branchLabel = detail?.worktree?.branch ?? task.branchName ?? "main";
+  const repoName = baseName(task.workspacePath);
+  const sources = (editedFiles.length > 0 ? editedFiles : touchedFiles).slice(0, 3);
+
+  if (!repoName && sources.length === 0 && changedCount === 0) return null;
+
+  return (
+    <aside className="pointer-events-none absolute top-4 right-5 z-10 hidden w-[236px] min-[1220px]:block">
+      <div className="pointer-events-auto rounded-2xl border border-line bg-surface/95 p-3.5 shadow-[0_6px_24px_rgba(0,0,0,0.06)] backdrop-blur-xs">
+        {/* 更改 */}
+        <div className="text-[11px] font-medium text-fg-faint">更改</div>
+        <button
+          type="button"
+          onClick={onOpenChanges}
+          className="mt-1.5 flex w-full items-center gap-1.5 rounded-lg px-1.5 py-1 -mx-1.5 text-left text-[12px] text-fg transition-colors hover:bg-hover"
+        >
+          <GitBranch size={12.5} className="shrink-0 text-fg-muted" />
+          <span className="min-w-0 flex-1 truncate font-medium">
+            {repoName}
+            {branchLabel ? <span className="font-normal text-fg-muted"> · {branchLabel}</span> : null}
+          </span>
+          {changedCount > 0 && (
+            <span className="shrink-0 text-[11px] font-medium tabular-nums text-green">
+              +{changedCount}
+            </span>
+          )}
+        </button>
+
+        {/* 来源 */}
+        {sources.length > 0 && (
+          <div className="mt-3 border-t border-line pt-2.5">
+            <div className="mb-1.5 flex items-center justify-between text-[11px] font-medium text-fg-faint">
+              <span>来源</span>
+              <span className="tabular-nums">{touchedFiles.length}</span>
+            </div>
+            <div className="space-y-1">
+              {sources.map((filePath) => (
+                <div
+                  key={filePath}
+                  title={filePath}
+                  className="flex items-center gap-1.5 truncate text-[11.5px] text-fg-muted"
+                >
+                  <FileText size={11.5} className="shrink-0 text-fg-faint" />
+                  <span className="truncate font-code text-[11px]">{shortenTarget(filePath, 26)}</span>
+                </div>
+              ))}
+            </div>
+            <button
+              type="button"
+              onClick={changedCount > 0 ? onOpenChanges : onOpenVisual}
+              className="mt-2 inline-flex items-center gap-1.5 text-[11.5px] text-fg-faint transition-colors hover:text-fg"
+            >
+              <Link2 size={11.5} />
+              <span>查看全部</span>
+            </button>
+          </div>
+        )}
+      </div>
+    </aside>
   );
 }

@@ -353,8 +353,8 @@ export function Composer(props: ComposerProps) {
 
   return (
     <div
-      className={`relative mx-auto w-full max-w-[760px] rounded-[20px] border px-3.5 pt-3 pb-2.5 transition-colors focus-within:border-line-strong focus-within:bg-surface ${
-        dragOver ? "border-accent bg-surface" : "border-line bg-subtle/75"
+      className={`relative mx-auto w-full max-w-[760px] rounded-[20px] border bg-surface px-3.5 pt-3 pb-2.5 shadow-[0_2px_14px_rgba(0,0,0,0.04)] transition-colors focus-within:border-line-strong ${
+        dragOver ? "border-accent" : "border-line"
       }`}
       onDragOver={(e) => {
         if (e.dataTransfer.types.includes("Files")) {

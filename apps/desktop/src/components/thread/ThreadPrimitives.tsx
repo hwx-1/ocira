@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { ChevronDown, ChevronRight } from "lucide-react";
-import { formatDuration } from "./activity-model";
+import { extractThinkingHeadline, formatDuration } from "./activity-model";
 
 /** 每秒刷新的当前时间（仅在 active 时计时，避免空转渲染） */
 export function useNow(active: boolean, intervalMs = 1000): number {
@@ -84,18 +84,25 @@ export function ThinkingRow({
     if (el && live) el.scrollTop = el.scrollHeight;
   }, [text, live]);
 
-  const label = live ? "思考中" : durationMs !== undefined && durationMs >= 1000 ? `已思考 ${formatDuration(durationMs)}` : "已思考";
+  const headline = extractThinkingHeadline(text);
+  const label = headline
+    ? headline
+    : live
+      ? "思考中"
+      : durationMs !== undefined && durationMs >= 1000
+        ? `已思考 ${formatDuration(durationMs)}`
+        : "已思考";
 
   return (
     <div className="flex min-w-0 flex-col">
       <button
         type="button"
-        className="group inline-flex w-fit max-w-full items-center gap-1.5 rounded-md py-0.5 text-left text-[12.5px] text-fg-muted hover:text-fg"
+        className="group inline-flex w-fit max-w-full items-center gap-1.5 rounded-md py-0.5 text-left text-[12.5px] text-fg-faint hover:text-fg-muted"
         onClick={() => setManual(!open)}
         aria-expanded={open}
       >
-        <span className={live ? "thread-shimmer font-medium" : "font-medium"}>{label}</span>
-        {text.trim() && (open ? <ChevronDown size={13} className="text-fg-faint" /> : <ChevronRight size={13} className="text-fg-faint" />)}
+        <span className={live ? "thread-shimmer truncate font-medium" : "truncate font-normal"}>{label}</span>
+        {text.trim() && (open ? <ChevronDown size={13} className="shrink-0 text-fg-faint" /> : <ChevronRight size={13} className="shrink-0 text-fg-faint" />)}
       </button>
       {open && text.trim() && (
         <div
