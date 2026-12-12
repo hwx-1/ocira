@@ -51,6 +51,150 @@ export interface ChatWireMessage {
   content: string;
 }
 
+// ---------- 云端历史（/v1/history/*，与 protocol-sdk/cloud-history 对齐） ----------
+
+export type CloudConversationSource = "cloud" | "desktop" | string;
+
+/** 会话列表项：preview 为末条消息摘要；桌面上行会话携带来源设备。 */
+export interface CloudConversationSummary {
+  id: string;
+  title: string;
+  preview: string;
+  messageCount: number;
+  createdAt: number;
+  updatedAt: number;
+  archivedAt?: number | null;
+  deviceId?: string;
+  deviceName?: string;
+  source?: CloudConversationSource;
+  hasMore?: boolean;
+  nextCursor?: string | null;
+}
+
+export interface CloudConversationPage {
+  conversations: CloudConversationSummary[];
+  hasMore: boolean;
+  nextCursor: string | null;
+}
+
+export interface CloudAttachmentView {
+  id: string;
+  name: string;
+  mimeType: string;
+  size: number;
+  createdAt: number;
+  /** 详情接口返回的短期签名地址；可能是相对 /v1/attachments/... 路径。 */
+  url?: string;
+}
+
+/** 云端历史消息：modelId 仅用于展示「由 xx 生成」。 */
+export interface CloudHistoryMessage {
+  id: string;
+  role: "user" | "assistant" | "system";
+  content: string;
+  modelId: string | null;
+  createdAt: number;
+  messageKey?: string | null;
+  attachments?: CloudAttachmentView[];
+}
+
+export interface CloudMessagePage {
+  conversationId?: string;
+  messages: CloudHistoryMessage[];
+  hasMore: boolean;
+  nextCursor: string | null;
+}
+
+/** 兼容移动端既有命名；列表与详情已切换到 /v1/history。 */
+export type ChatConversationSummary = CloudConversationSummary;
+export type ChatHistoryMessage = CloudHistoryMessage;
+
+export interface CloudTaskSummary {
+  id: string;
+  deviceId: string;
+  deviceName?: string;
+  prompt: string;
+  title?: string | null;
+  workspacePath: string;
+  workspaceName?: string;
+  status: string;
+  isolation?: string;
+  branchName?: string | null;
+  round?: number;
+  priority?: number;
+  expertId?: string | null;
+  archivedAt?: number | null;
+  createdAt: number;
+  updatedAt: number;
+  syncedAt?: number;
+}
+
+export interface CloudTaskPage {
+  tasks: CloudTaskSummary[];
+  hasMore: boolean;
+  nextCursor: string | null;
+}
+
+export interface CloudTaskEventView {
+  seq: number;
+  taskId: string;
+  event: Record<string, unknown>;
+  createdAt: number;
+}
+
+export interface CloudTaskRoundView {
+  round: number;
+  execution: Record<string, unknown>;
+  createdAt: number;
+}
+
+export interface CloudTaskFollowUpView {
+  id: string;
+  prompt: string;
+  expertId?: string | null;
+  attachmentIds: string[];
+  modelChoice?: unknown;
+  createdAt: number;
+}
+
+export interface CloudTaskApprovalView {
+  id: string;
+  actionType: string;
+  summary: string;
+  payload: Record<string, unknown>;
+  status: string;
+  resolvedBy?: string | null;
+  createdAt: number;
+  resolvedAt?: number | null;
+}
+
+export interface CloudTaskDetail {
+  task: CloudTaskSummary;
+  rounds: CloudTaskRoundView[];
+  followUps: CloudTaskFollowUpView[];
+  approvals: CloudTaskApprovalView[];
+}
+
+export interface CloudTaskEventPage {
+  events: CloudTaskEventView[];
+  hasMore: boolean;
+  nextBeforeSeq: number | null;
+  lastSeq: number | null;
+}
+
+export interface ChatMemoryItem {
+  id: string;
+  content: string;
+  createdAt: number;
+}
+
+export interface ChatBillingOverview {
+  plan: { id: string; name: string };
+  balance: number;
+  planExpiresAt: number | null;
+  usage30d: { requests: number; credits: number };
+}
+
 // ---------- 远程操作（remote.ts） ----------
 
 export interface RemotePairingRecord {
@@ -92,6 +236,8 @@ export type TaskStatus = "queued" | "running" | "completed" | "failed" | "cancel
 export interface TaskSummary {
   id: string;
   prompt: string;
+  title?: string | null;
+  requirePlanApproval?: boolean;
   workspacePath: string;
   /** 附加根：各自独立 Git 仓库，直接访问原目录、无工作树隔离；缺省 = 单根 */
   extraRoots?: string[];
@@ -113,12 +259,44 @@ export interface TaskSummary {
   updatedAt: number;
 }
 
+export interface DagPlanNode {
+  id: string;
+  title: string;
+  expertId: string;
+  instruction: string;
+  dependsOn: string[];
+  isVerificationStep: boolean;
+}
+
+export interface DagPlan {
+  goalSummary: string;
+  nodes: DagPlanNode[];
+}
+
 export interface PendingApproval {
   approvalId: string;
   taskId: string;
   actionType: string;
   summary: string;
-  payload: { command?: string; filePath?: string; unifiedDiff?: string; rootPath?: string; rootName?: string };
+  payload: {
+    command?: string;
+    filePath?: string;
+    unifiedDiff?: string;
+    rootPath?: string;
+    rootName?: string;
+    plan?: DagPlan;
+    round?: number;
+    frontApp?: string;
+    x?: number;
+    y?: number;
+    text?: string;
+    keys?: string;
+    direction?: "up" | "down";
+    amount?: number;
+    reason?: string;
+    source?: "agent" | "remote";
+  };
+  status?: "pending" | "approved" | "rejected" | "expired";
   createdAt: number;
 }
 
@@ -191,6 +369,51 @@ export interface TaskEventRecord {
 
 export interface TaskEventsResult {
   events: TaskEventRecord[];
+  hasMore?: boolean;
+  nextBeforeSeq?: number | null;
+  firstSeq?: number | null;
+  lastSeq?: number | null;
+}
+
+export interface QueuedFollowUp {
+  id: number;
+  taskId: string;
+  prompt: string;
+  expertId?: string;
+  attachmentIds: string[];
+  modelChoice?: TaskModelChoice;
+  createdAt: number;
+}
+
+export interface RemoteScreenshotResult {
+  dataUrl: string;
+  width: number;
+  height: number;
+  logicalWidth: number;
+  logicalHeight: number;
+  frontApp: string;
+  capturedAt: number;
+}
+
+export type RemoteComputerSessionMode = "view" | "control";
+
+export interface RemoteComputerSessionInfo {
+  active: boolean;
+  sessionId?: string;
+  mode?: RemoteComputerSessionMode;
+  createdAt?: number;
+  expiresAt?: number;
+  streaming?: boolean;
+  fps?: number;
+  frontApp?: string;
+}
+
+export interface AttachmentInfo {
+  id: string;
+  name: string;
+  mimeType: string;
+  size: number;
+  createdAt: number;
 }
 
 /** task.list 的「快照 + 行增量」同步结果（仅在带 acceptRowDelta 时返回） */
@@ -233,4 +456,25 @@ export interface TerminalInputLease {
   granted: boolean;
   holder: string | null;
   expiresAt: number | null;
+}
+
+/** 桌面端任务可选模型（models.snapshot.taskModels）：id = 通道/待激活条目 id，直接作为 modelChoice.modelId */
+export interface TaskModelOption {
+  id: string;
+  displayName: string;
+  source: "official" | "byok";
+  actualModelName: string;
+  logicalModelId?: string;
+  /** 第三方进程 Provider 的来源限定插件 ID；旧 Daemon 不返回此字段。 */
+  providerId?: string;
+  capabilities: string[];
+  pricing?: { inputPer1k: number; outputPer1k: number };
+  enabled: boolean;
+  available: boolean;
+  unavailableReason?: string;
+}
+
+export interface TaskModelChoice {
+  mode: "auto" | "manual";
+  modelId?: string;
 }

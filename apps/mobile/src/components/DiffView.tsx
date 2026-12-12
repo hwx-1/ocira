@@ -15,7 +15,7 @@ function classify(line: string): LineKind {
   return "plain";
 }
 
-/** 统一 diff 渲染：新增 / 删除 / hunk 头分别着色，带变更统计，超长 diff 截断并提示 */
+/** 统一 diff 渲染（对齐设计稿深色代码块风格 #0d0d0d） */
 export function DiffView({ diff }: { diff: string }) {
   const { theme } = useTheme();
   const { lines, truncated, added, removed } = useMemo(() => {
@@ -34,53 +34,38 @@ export function DiffView({ diff }: { diff: string }) {
   }
 
   return (
-    <View style={[styles.container, { borderColor: theme.border, backgroundColor: theme.bg }]}>
-      <View style={[styles.header, { borderBottomColor: theme.border, backgroundColor: theme.bgSubtle }]}>
-        <Text style={[styles.stat, { color: theme.green }]}>+{added}</Text>
-        <Text style={[styles.stat, { color: theme.red }]}>-{removed}</Text>
+    <View style={[styles.container, { backgroundColor: theme.terminal }]}>
+      <View style={styles.header}>
+        <Text style={[styles.stat, { color: "#34d399" }]}>+{added}</Text>
+        <Text style={[styles.stat, { color: "#f0756b" }]}>-{removed}</Text>
         <View style={styles.flex} />
-        <Text style={[styles.statMeta, { color: theme.textTertiary }]}>{lines.length} 行</Text>
+        <Text style={styles.statMeta}>{lines.length} 行</Text>
       </View>
       <ScrollView style={styles.scroll} nestedScrollEnabled>
         <ScrollView horizontal showsHorizontalScrollIndicator>
-          <View>
+          <View style={styles.codeBody}>
             {lines.map((line, index) => {
               const kind = classify(line);
-              const background =
-                kind === "add"
-                  ? theme.greenBg
-                  : kind === "del"
-                    ? theme.redBg
-                    : kind === "hunk"
-                      ? theme.bgActive
-                      : "transparent";
               const color =
                 kind === "add"
-                  ? theme.green
+                  ? "#34d399"
                   : kind === "del"
-                    ? theme.red
+                    ? "#f0756b"
                     : kind === "hunk"
-                      ? theme.blue
+                      ? "#7ab0f5"
                       : kind === "meta"
-                        ? theme.textTertiary
-                        : theme.textSecondary;
-              const stripe =
-                kind === "add" ? theme.green : kind === "del" ? theme.red : "transparent";
+                        ? "#8e8e8e"
+                        : theme.terminalText;
               return (
-                <View
-                  key={index}
-                  style={[styles.row, { backgroundColor: background, borderLeftColor: stripe }]}
-                >
-                  <Text style={[styles.line, { color }]}>{line || " "}</Text>
-                </View>
+                <Text key={index} style={[styles.line, { color }]}>
+                  {line || " "}
+                </Text>
               );
             })}
           </View>
         </ScrollView>
       </ScrollView>
-      {truncated ? (
-        <Text style={[styles.truncated, { color: theme.textTertiary }]}>仅显示前 {MAX_LINES} 行</Text>
-      ) : null}
+      {truncated ? <Text style={styles.truncated}>仅显示前 {MAX_LINES} 行</Text> : null}
     </View>
   );
 }
@@ -88,8 +73,7 @@ export function DiffView({ diff }: { diff: string }) {
 const styles = StyleSheet.create({
   flex: { flex: 1 },
   container: {
-    borderRadius: radius.m,
-    borderWidth: StyleSheet.hairlineWidth,
+    borderRadius: radius.l,
     overflow: "hidden"
   },
   header: {
@@ -97,24 +81,18 @@ const styles = StyleSheet.create({
     alignItems: "center",
     gap: spacing.s,
     paddingHorizontal: spacing.m,
-    paddingVertical: 6,
-    borderBottomWidth: StyleSheet.hairlineWidth
+    paddingTop: spacing.s + 2,
+    paddingBottom: spacing.xs
   },
   stat: { fontFamily: monoFont, fontSize: 11.5, fontWeight: "600" },
-  statMeta: { fontSize: 11 },
-  scroll: { maxHeight: 380 },
-  row: {
-    flexDirection: "row",
-    alignItems: "flex-start",
-    borderLeftWidth: 2,
-    paddingLeft: spacing.s
-  },
+  statMeta: { fontSize: 11, color: "#8e8e8e" },
+  scroll: { maxHeight: 360 },
+  codeBody: { paddingHorizontal: spacing.m, paddingBottom: spacing.m },
   line: {
     fontFamily: monoFont,
-    fontSize: 11.5,
-    lineHeight: 18,
-    paddingRight: spacing.m
+    fontSize: 12,
+    lineHeight: 19
   },
-  empty: { fontSize: 12 },
-  truncated: { fontSize: 11, paddingHorizontal: spacing.m, paddingVertical: 6 }
+  empty: { fontSize: 13 },
+  truncated: { fontSize: 11, color: "#8e8e8e", paddingHorizontal: spacing.m, paddingBottom: spacing.s }
 });

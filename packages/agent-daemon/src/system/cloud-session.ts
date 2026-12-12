@@ -21,6 +21,8 @@ interface StoredSession {
 export interface CloudSessionStatus {
   linked: boolean;
   cloudUrl: string;
+  /** 云端稳定用户 ID；历史同步以此隔离各账号的游标和 tombstone。 */
+  userId?: string;
   email?: string;
   displayName?: string;
   accessExpiresAt?: number;
@@ -76,6 +78,7 @@ class CloudSessionStore {
     return {
       linked: true,
       cloudUrl,
+      userId: session.user.id,
       email: session.user.email,
       displayName: session.user.displayName,
       accessExpiresAt: session.accessExpiresAt

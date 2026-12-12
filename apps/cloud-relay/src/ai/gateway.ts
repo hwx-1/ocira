@@ -4,13 +4,32 @@ import { BILLING_ERRORS, CLOUD_ERRORS, type BillingModelPrice, type OfficialMode
 import { CloudApiError } from "../auth/service.js";
 import { verifyAccessToken } from "../auth/tokens.js";
 import type { BillingService } from "../billing/service.js";
+import { deriveTitle, type ChatService, type ChatStoredMessage } from "../chat/service.js";
 import { forwardModelStream, readModelReply, type ModelUsage } from "./model-stream.js";
-import { availableChannels, channelIsReady, loadUpstreams, type UpstreamChannel } from "./upstreams.js";
+import {
+  availableChannels,
+  channelIsReady,
+  loadUpstreams,
+  type UpstreamChannel,
+  type UpstreamModel
+} from "./upstreams.js";
 
 const MAX_INFERENCE_BODY_BYTES = 4 * 1024 * 1024;
 const FIRST_RESPONSE_TIMEOUT_MS = 30_000;
 const STREAM_TIMEOUT_MS = 10 * 60_000;
 const REQUEST_TIMEOUT_MS = 3 * 60_000;
+/** 记忆提炼节奏：会话内每累计 N 条助手消息提炼一次 */
+const MEMORY_EXTRACT_EVERY = 6;
+/** 提炼时回看的消息条数与转录字符上限（控制成本） */
+const EXTRACT_LOOKBACK = 24;
+const EXTRACT_TRANSCRIPT_CHARS = 6000;
+const EXTRACT_TIMEOUT_MS = 20_000;
+const EXTRACT_PROMPT = [
+  "从下面这段对话中提炼用户稳定、可复用的偏好或事实（例如技术栈、语言习惯、长期项目约定）。",
+  "不要记录一次性任务细节、临时路径或本次对话的具体内容。",
+  "最多 5 条，每条一句话、不超过 40 字，使用用户的语言。",
+  "只输出 JSON 字符串数组，例如 [\"偏好 TypeScript\", \"项目使用 pnpm\"]，不要任何解释。"
+].join("\n");
 
 interface GatewayIdentity {
   userId: string;
@@ -35,6 +54,49 @@ async function readInferenceBody(req: IncomingMessage): Promise<Record<string, u
     return body as Record<string, unknown>;
   } catch {
     throw new CloudApiError(-32600, 400, "请求体必须是 JSON 对象");
+  }
+}
+
+/** 取本轮用户输入（落库模式下客户端只发最新一条） */
+function lastUserText(messages: unknown): string {
+  if (!Array.isArray(messages)) return "";
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const item = messages[i] as { role?: unknown; content?: unknown } | null;
+    if (item?.role === "user" && typeof item.content === "string") return item.content;
+  }
+  return "";
+}
+
+/** 落库模式的上游消息：记忆作为固定 system 前缀 + 云端历史 */
+function persistedMessages(history: ChatStoredMessage[], memories: string[]): Array<{ role: string; content: string }> {
+  const out: Array<{ role: string; content: string }> = [];
+  if (memories.length > 0) {
+    out.push({
+      role: "system",
+      content: `以下是用户在过往对话中沉淀的长期记忆（按时间倒序）。仅在相关时参考，不要逐条复述：\n${memories
+        .map((item, index) => `${index + 1}. ${item}`)
+        .join("\n")}`
+    });
+  }
+  for (const message of history) out.push({ role: message.role, content: message.content });
+  return out;
+}
+
+/** 从模型输出里抠出 JSON 字符串数组；格式不符直接放弃，不影响主流程 */
+function parseMemoryItems(text: string): string[] {
+  const start = text.indexOf("[");
+  const end = text.lastIndexOf("]");
+  if (start < 0 || end <= start) return [];
+  try {
+    const parsed: unknown = JSON.parse(text.slice(start, end + 1));
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((item): item is string => typeof item === "string")
+      .map((item) => item.trim())
+      .filter((item) => item.length > 0)
+      .slice(0, 5);
+  } catch {
+    return [];
   }
 }
 
@@ -101,7 +163,10 @@ async function upstreamFailure(response: Response, channel: UpstreamChannel): Pr
 export class AiGateway {
   private readonly models = loadUpstreams();
 
-  constructor(private billing: BillingService) {}
+  constructor(
+    private billing: BillingService,
+    private chat: ChatService
+  ) {}
 
   public getPricing(): BillingModelPrice[] {
     return this.models.filter((m) => m.enabled).map((m) => ({
@@ -166,6 +231,39 @@ export class AiGateway {
     const candidates = availableChannels(model);
     if (candidates.length === 0) throw new CloudApiError(-32603, 503, "该模型的官方通道目前不可用或已满载");
 
+    // 手机端落库模式：服务端保存用户消息、注入记忆，并以云端历史作为上游上下文
+    const persist = body.persist === true;
+    let conversationId: string | null = null;
+    let requestBody = body;
+    if (persist) {
+      const incoming = lastUserText(body.messages);
+      if (!incoming.trim()) throw new CloudApiError(-32602, 400, "消息内容不能为空");
+      const requestedId = typeof body.conversationId === "string" ? body.conversationId.trim() : "";
+      if (requestedId) {
+        if (!(await this.chat.ownsConversation(identity.userId, requestedId))) {
+          throw new CloudApiError(-32602, 404, "会话不存在或已删除");
+        }
+        conversationId = requestedId;
+      } else {
+        conversationId = await this.chat.createConversation(identity.userId, deriveTitle(incoming));
+      }
+      const clientMessageId =
+        typeof body.clientMessageId === "string" && body.clientMessageId.trim()
+          ? body.clientMessageId.trim().slice(0, 128)
+          : null;
+      await this.chat.appendMessage(identity.userId, conversationId, {
+        role: "user",
+        content: incoming,
+        clientMessageId
+      });
+      const history = await this.chat.listMessages(identity.userId, conversationId);
+      const memories = (await this.chat.isMemoryEnabled(identity.userId))
+        ? await this.chat.recentMemories(identity.userId)
+        : [];
+      requestBody = { ...body, messages: persistedMessages(history, memories) };
+      res.setHeader("X-Conversation-Id", conversationId);
+    }
+
     const requestId = randomUUID();
     const startedAt = Date.now();
     const controller = new AbortController();
@@ -195,7 +293,7 @@ export class AiGateway {
           : undefined;
         const signal = AbortSignal.any([controller.signal, firstResponse.signal]);
         try {
-          const upstream = await sendUpstream(channel, protocol, body, stream, signal);
+          const upstream = await sendUpstream(channel, protocol, requestBody, stream, signal);
           if (!upstream.ok) {
             const err = await upstreamFailure(upstream, channel);
             await upstream.body?.cancel().catch(() => undefined);
@@ -253,6 +351,22 @@ export class AiGateway {
       res.off("close", onClose);
     }
 
+    // 落库模式下保存助手回答（流结束后异步写入，不拖慢客户端收尾）
+    const replyText = usage.text ?? "";
+    if (persist && conversationId && status === "ok" && replyText.trim()) {
+      const targetConversation = conversationId;
+      void this.chat
+        .appendMessage(identity.userId, targetConversation, {
+          role: "assistant",
+          content: replyText,
+          modelId: model.id
+        })
+        .then(() => this.maybeExtractMemories(identity.userId, targetConversation))
+        .catch((err: unknown) => {
+          console.warn("[CloudRelay] 对话落库失败:", err instanceof Error ? err.message : err);
+        });
+    }
+
     if (res.destroyed) return;
     if (status === "ok") {
       if (stream) res.end();
@@ -269,5 +383,63 @@ export class AiGateway {
       ? { type: "error", message: failure.message, code: "myagent_gateway_error", sequence_number: 0 }
       : { error: { message: failure.message, type: "myagent_gateway_error", code: failure.code } };
     res.end(`data: ${JSON.stringify(streamError)}\n\n`);
+  }
+
+  /**
+   * 记忆提炼：会话内每累计 MEMORY_EXTRACT_EVERY 条助手消息触发一次。
+   * 使用最便宜的 chat-completions 通道，不写用量、不扣用户额度；失败静默返回。
+   */
+  private async maybeExtractMemories(userId: string, conversationId: string): Promise<void> {
+    try {
+      if (!(await this.chat.isMemoryEnabled(userId))) return;
+      const count = await this.chat.countAssistantMessages(conversationId);
+      if (count === 0 || count % MEMORY_EXTRACT_EVERY !== 0) return;
+      const picked = this.pickExtractionModel();
+      if (!picked) return;
+      const history = await this.chat.listMessages(userId, conversationId, EXTRACT_LOOKBACK);
+      const transcript = history
+        .map((message) => `${message.role === "user" ? "用户" : "助手"}：${message.content}`)
+        .join("\n")
+        .slice(-EXTRACT_TRANSCRIPT_CHARS);
+      const upstream = await sendUpstream(
+        picked.channel,
+        "chat-completions",
+        {
+          model: picked.model.id,
+          messages: [
+            { role: "system", content: EXTRACT_PROMPT },
+            { role: "user", content: transcript }
+          ],
+          stream: false,
+          temperature: 0.2,
+          max_tokens: 300
+        },
+        false,
+        AbortSignal.timeout(EXTRACT_TIMEOUT_MS)
+      );
+      if (!upstream.ok) {
+        await upstream.body?.cancel().catch(() => undefined);
+        return;
+      }
+      const reply = (await upstream.json()) as { choices?: Array<{ message?: { content?: unknown } }> };
+      const content = reply.choices?.[0]?.message?.content;
+      if (typeof content !== "string") return;
+      await this.chat.addMemories(userId, conversationId, parseMemoryItems(content));
+    } catch (err) {
+      console.warn("[CloudRelay] 记忆提炼失败:", err instanceof Error ? err.message : err);
+    }
+  }
+
+  /** 提炼模型：可用的 chat-completions 模型中按输入+输出费率取最低 */
+  private pickExtractionModel(): { model: UpstreamModel; channel: UpstreamChannel } | null {
+    const now = Date.now();
+    const best = this.models
+      .filter((model) => model.enabled && model.protocol === "chat-completions")
+      .map((model) => ({ model, channels: availableChannels(model, now) }))
+      .filter((item) => item.channels.length > 0)
+      .sort(
+        (a, b) => a.model.inputPer1k + a.model.outputPer1k - (b.model.inputPer1k + b.model.outputPer1k)
+      )[0];
+    return best ? { model: best.model, channel: best.channels[0] } : null;
   }
 }

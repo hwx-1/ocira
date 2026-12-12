@@ -18,7 +18,8 @@ interface PairingLink {
 const WS_PATH = "/v1/remote/ws";
 
 export class RemoteHub {
-  private wss = new WebSocketServer({ noServer: true, maxPayload: 8 * 1024 * 1024 });
+  // 8 MiB 图片附件经 base64、JSON-RPC 与 E2EE 帧封装后约 11 MiB；限制为 16 MiB。
+  private wss = new WebSocketServer({ noServer: true, maxPayload: 16 * 1024 * 1024 });
   private links = new Map<string, PairingLink>();
 
   constructor(private remote: RemoteService) {}

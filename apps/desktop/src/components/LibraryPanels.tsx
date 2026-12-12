@@ -1,9 +1,10 @@
 import React from "react";
-import { Bot, Brain, Check, Cpu, Loader2, Package, Pencil, Plus, RefreshCw, Shapes, Trash2, X } from "lucide-react";
-import type { AddPersonalModelInput, ExpertConfig, LogicalModel, TaskModelOption } from "@myagent/protocol-sdk";
+import { Brain, Check, Cpu, Download, Loader2, Package, Pencil, Plus, RefreshCw, Search, Shapes, Trash2, Upload, X, Copy, RotateCcw, Power, ChevronDown, ChevronRight } from "lucide-react";
+import { EXPERT_CAPABILITIES, EXPERT_CAPABILITY_META, EXPERT_DOMAINS, EXPERT_DOMAIN_META, type AddPersonalModelInput, type ExpertCapability, type ExpertConfig, type ExpertDomain, type LogicalModel, type TaskModelOption } from "@myagent/protocol-sdk";
 import type { BotInfo, MemoryEntry, PluginInfo, ProjectInfo } from "../lib/workspace-types";
 import { baseName } from "../lib/workspace-types";
 import { MODEL_GROUPS, PRICE_TIER_LABEL, isPendingModel, taskModelName, taskModelSummary } from "../lib/task-models";
+import { expertCapabilityLabel, filterExperts, groupExpertsByDomain } from "../lib/expert-groups";
 
 interface PanelProps {
   onClose: () => void;
@@ -73,24 +74,351 @@ function ModalShell({
   );
 }
 
-export function ExpertsPanel({ experts, onClose, onRefresh }: PanelProps & { experts: ExpertConfig[] }) {
-  return (
-    <ModalShell title={`专家库（${experts.length}）`} icon={<Shapes size={16} />} onClose={onClose} onRefresh={onRefresh}>
-      {experts.length === 0 && <p className={HINT}>Daemon 尚未加载任何 experts/*.md 专家配置。</p>}
-      {experts.map((ex) => (
-        <div className={LIST_CARD} key={ex.id}>
-          <div className={LC_TITLE}>
-            {ex.name}
-            <span className={CHIP_GRAY}>{ex.modelPreference?.tier ?? "coding"}</span>
+type ExpertEditorDraft = {
+  id: string;
+  name: string;
+  description: string;
+  domain: ExpertDomain;
+  skillsText: string;
+  capabilities: ExpertCapability[];
+  verificationText: string;
+  systemPrompt: string;
+  tier: "fast" | "coding" | "reasoning" | "vision" | "tool_use" | "structured_output";
+  temperature: number;
+  preferredModelId: string;
+};
+
+function expertDraft(expert?: ExpertConfig): ExpertEditorDraft {
+  return {
+    id: expert?.id ?? "",
+    name: expert?.name ?? "",
+    description: expert?.description ?? "",
+    domain: expert?.domain ?? "engineering",
+    skillsText: expert?.skills.join(", ") ?? "",
+    capabilities: expert?.capabilities?.length ? expert.capabilities : ["read"],
+    verificationText: expert?.verification.join("\n") ?? "",
+    systemPrompt: expert?.systemPrompt ?? "",
+    tier: expert?.modelPreference?.tier ?? "coding",
+    temperature: expert?.modelPreference?.temperature ?? 0.2,
+    preferredModelId: expert?.modelPreference?.preferredModelId ?? ""
+  };
+}
+
+function splitLines(value: string): string[] {
+  return value.split(/[\n,，]/).map((item) => item.trim()).filter(Boolean);
+}
+
+function downloadText(fileName: string, content: string, type = "text/markdown") {
+  const blob = new Blob([content], { type });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = fileName;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 0);
+}
+
+export function ExpertsPanel({
+  experts,
+  onClose,
+  onRefresh,
+  onSave,
+  onDelete,
+  onSetEnabled,
+  onDuplicate,
+  onResetBuiltin,
+  onExport,
+  onImport
+}: PanelProps & {
+  experts: ExpertConfig[];
+  onSave: (input: unknown) => Promise<ExpertConfig>;
+  onDelete: (id: string) => Promise<void>;
+  onSetEnabled: (id: string, enabled: boolean) => Promise<void>;
+  onDuplicate: (id: string) => Promise<ExpertConfig>;
+  onResetBuiltin: (id: string) => Promise<ExpertConfig>;
+  onExport: (ids?: string[]) => Promise<{ files: Array<{ fileName: string; content: string }> }>;
+  onImport: (files: Array<{ fileName: string; content: string }>) => Promise<{ imported: string[]; skipped: Array<{ fileName: string; reason: string }> }>;
+}) {
+  const [query, setQuery] = React.useState("");
+  const [domain, setDomain] = React.useState<ExpertDomain | "all">("all");
+  const [editing, setEditing] = React.useState<{ original?: ExpertConfig; draft: ExpertEditorDraft; isNew: boolean } | null>(null);
+  const [busyId, setBusyId] = React.useState<string | null>(null);
+  const [error, setError] = React.useState<string | null>(null);
+  const [notice, setNotice] = React.useState<string | null>(null);
+  const [showAdvanced, setShowAdvanced] = React.useState(false);
+  const fileRef = React.useRef<HTMLInputElement>(null);
+
+  const visible = filterExperts(experts, query).filter((expert) => domain === "all" || expert.domain === domain);
+  const groups = groupExpertsByDomain(visible);
+  const enabledCount = experts.filter((expert) => expert.enabled).length;
+
+  const run = async (id: string, action: () => Promise<unknown>, success?: string) => {
+    setBusyId(id);
+    setError(null);
+    try {
+      await action();
+      if (success) setNotice(success);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const openEditor = (expert?: ExpertConfig, duplicate = false) => {
+    setError(null);
+    setNotice(null);
+    setEditing({
+      original: expert,
+      draft: expertDraft(expert ? (duplicate ? { ...expert, id: `${expert.id}-copy`, name: `${expert.name} 副本` } : expert) : undefined),
+      isNew: !expert || duplicate
+    });
+  };
+
+  const save = async () => {
+    if (!editing) return;
+    const draft = editing.draft;
+    if (!draft.name.trim() || !draft.id.trim() || !draft.systemPrompt.trim()) {
+      setError("请填写专家 ID、名称和系统提示词");
+      return;
+    }
+    await run("editor", async () => {
+      const saved = await onSave({
+        id: draft.id.trim(),
+        name: draft.name.trim(),
+        description: draft.description.trim(),
+        domain: draft.domain,
+        skills: splitLines(draft.skillsText),
+        capabilities: draft.capabilities,
+        verification: draft.verificationText.split("\n").map((item) => item.trim()).filter(Boolean),
+        systemPrompt: draft.systemPrompt,
+        modelPreference: {
+          tier: draft.tier,
+          temperature: Number(draft.temperature),
+          preferredModelId: draft.preferredModelId.trim() || undefined
+        }
+      });
+      setEditing(null);
+      setNotice(`已保存「${saved.name}」`);
+    });
+  };
+
+  const exportAll = async () => {
+    await run("export", async () => {
+      const { files } = await onExport();
+      if (files.length === 0) throw new Error("没有可导出的专家");
+      if (files.length === 1) downloadText(files[0].fileName, files[0].content);
+      else {
+        const manifest = { format: "myagent-experts", version: 1, files };
+        downloadText(`myagent-experts-${new Date().toISOString().slice(0, 10)}.json`, JSON.stringify(manifest, null, 2), "application/json");
+      }
+      setNotice(`已导出 ${files.length} 个专家`);
+    });
+  };
+
+  const handleImportFiles = async (fileList: FileList | null) => {
+    if (!fileList || fileList.length === 0) return;
+    await run("import", async () => {
+      const files: Array<{ fileName: string; content: string }> = [];
+      for (const file of Array.from(fileList)) {
+        const text = await file.text();
+        if (file.name.endsWith(".json")) {
+          const parsed = JSON.parse(text) as { files?: Array<{ fileName: string; content: string }> };
+          if (!Array.isArray(parsed.files)) throw new Error("JSON 导入包缺少 files 数组");
+          files.push(...parsed.files);
+        } else files.push({ fileName: file.name, content: text });
+      }
+      const result = await onImport(files);
+      setNotice(`已导入 ${result.imported.length} 个专家${result.skipped.length ? `，跳过 ${result.skipped.length} 个` : ""}`);
+      if (result.skipped.length > 0) setError(result.skipped.map((item) => `${item.fileName}: ${item.reason}`).join("\n"));
+    });
+    if (fileRef.current) fileRef.current.value = "";
+  };
+
+  if (editing) {
+    const draft = editing.draft;
+    const update = <K extends keyof ExpertEditorDraft>(key: K, value: ExpertEditorDraft[K]) =>
+      setEditing((current) => current ? { ...current, draft: { ...current.draft, [key]: value } } : current);
+    return (
+      <ModalShell
+        title={editing.isNew ? (editing.original ? `复制专家 · ${editing.original.name}` : "新建专家") : `编辑 · ${editing.original?.name ?? draft.name}`}
+        icon={<Pencil size={16} />}
+        onClose={onClose}
+        onRefresh={onRefresh}
+      >
+        <div className="space-y-3">
+          <div className="grid grid-cols-2 gap-3">
+            <label className="text-[11.5px] text-fg-muted">
+              名称
+              <input className={`${INPUT} mt-1`} value={draft.name} maxLength={80} onChange={(e) => update("name", e.target.value)} placeholder="例如：前端体验专家" />
+            </label>
+            <label className="text-[11.5px] text-fg-muted">
+              专家 ID（创建后不可变）
+              <input className={`${INPUT} mt-1 font-code`} value={draft.id} disabled={!editing.isNew} onChange={(e) => update("id", e.target.value)} placeholder="expert-my-specialist" />
+            </label>
           </div>
-          <div className={LC_SUB}>{ex.description}</div>
-          <div className={LC_META}>
-            {ex.id} · 工具白名单: {ex.allowedTools.length > 0 ? ex.allowedTools.join(", ") : "无"}
+          <label className="block text-[11.5px] text-fg-muted">
+            一句话职责
+            <input className={`${INPUT} mt-1`} value={draft.description} maxLength={1000} onChange={(e) => update("description", e.target.value)} placeholder="负责什么、适合什么任务" />
+          </label>
+          <div className="grid grid-cols-2 gap-3">
+            <label className="text-[11.5px] text-fg-muted">
+              领域
+              <select className={`${INPUT} mt-1`} value={draft.domain} onChange={(e) => update("domain", e.target.value as ExpertDomain)}>
+                {EXPERT_DOMAINS.map((value) => <option key={value} value={value}>{EXPERT_DOMAIN_META[value].label}</option>)}
+              </select>
+            </label>
+            <label className="text-[11.5px] text-fg-muted">
+              擅长关键词（逗号分隔，用于自动路由）
+              <input className={`${INPUT} mt-1`} value={draft.skillsText} onChange={(e) => update("skillsText", e.target.value)} placeholder="React, 性能, 无障碍" />
+            </label>
+          </div>
+          <div>
+            <div className="mb-1.5 text-[11.5px] text-fg-muted">能力包（替代逐项勾选底层工具）</div>
+            <div className="flex flex-wrap gap-1.5">
+              {EXPERT_CAPABILITIES.map((capability) => {
+                const selected = draft.capabilities.includes(capability);
+                return (
+                  <button
+                    key={capability}
+                    type="button"
+                    title={EXPERT_CAPABILITY_META[capability].description}
+                    className={`rounded-full border px-2.5 py-1 text-[11.5px] ${selected ? "border-amber-border bg-amber-bg text-amber" : "border-line text-fg-muted hover:bg-hover"}`}
+                    onClick={() => {
+                      const next = selected ? draft.capabilities.filter((item) => item !== capability) : [...draft.capabilities, capability];
+                      update("capabilities", next);
+                    }}
+                  >
+                    {EXPERT_CAPABILITY_META[capability].label}
+                  </button>
+                );
+              })}
+            </div>
+            <p className={HINT_SMALL}>写入、终端和电脑操控仍受工作区、审批及系统权限约束；“全部工具”仅建议用于可信专家。</p>
+          </div>
+          <label className="block text-[11.5px] text-fg-muted">
+            交付验收清单（每行一条，执行时自动注入）
+            <textarea className={`${INPUT} mt-1 min-h-[66px] resize-y leading-relaxed`} value={draft.verificationText} onChange={(e) => update("verificationText", e.target.value)} placeholder={"改动前阅读相关代码\n运行类型检查\n总结验证结果与风险"} />
+          </label>
+          <label className="block text-[11.5px] text-fg-muted">
+            系统提示词 / 工作准则
+            <textarea className={`${INPUT} mt-1 min-h-[190px] resize-y font-code text-[11.5px] leading-[1.7]`} value={draft.systemPrompt} onChange={(e) => update("systemPrompt", e.target.value)} placeholder="描述角色、工作流程、边界和输出格式" />
+          </label>
+          <button type="button" className="flex items-center gap-1 text-[11.5px] text-fg-faint hover:text-fg" onClick={() => setShowAdvanced((value) => !value)}>
+            {showAdvanced ? <ChevronDown size={12} /> : <ChevronRight size={12} />} 高级模型偏好（通常保持默认即可）
+          </button>
+          {showAdvanced && (
+            <div className="grid grid-cols-3 gap-3 rounded-xl border border-line bg-subtle p-3">
+              <label className="text-[11px] text-fg-muted">
+                能力档位
+                <select className={`${INPUT} mt-1`} value={draft.tier} onChange={(e) => update("tier", e.target.value as ExpertEditorDraft["tier"])}>
+                  <option value="fast">快速</option>
+                  <option value="coding">编码</option>
+                  <option value="reasoning">推理</option>
+                  <option value="vision">视觉</option>
+                </select>
+              </label>
+              <label className="text-[11px] text-fg-muted">
+                Temperature
+                <input className={`${INPUT} mt-1`} type="number" min={0} max={2} step={0.1} value={draft.temperature} onChange={(e) => update("temperature", Number(e.target.value))} />
+              </label>
+              <label className="text-[11px] text-fg-muted">
+                指定模型 ID（可选）
+                <input className={`${INPUT} mt-1 font-code`} value={draft.preferredModelId} onChange={(e) => update("preferredModelId", e.target.value)} placeholder="留空自动选择" />
+              </label>
+            </div>
+          )}
+          {error && <pre className="whitespace-pre-wrap rounded-lg bg-red-bg p-2 text-[11.5px] text-red">{error}</pre>}
+          <div className="sticky bottom-0 flex items-center gap-2 border-t border-line bg-surface pt-3">
+            <button type="button" className={BTN} onClick={() => setEditing(null)}>取消</button>
+            <div className="flex-1" />
+            <button type="button" className={PRIMARY_BTN} disabled={busyId === "editor"} onClick={() => void save()}>
+              {busyId === "editor" ? <Loader2 size={13} className="animate-spin" /> : <Check size={13} />} 保存专家
+            </button>
           </div>
         </div>
+      </ModalShell>
+    );
+  }
+
+  return (
+    <ModalShell title={`专家库 · ${enabledCount}/${experts.length} 启用`} icon={<Shapes size={16} />} onClose={onClose} onRefresh={onRefresh}>
+      <div className="mb-3 flex flex-wrap items-center gap-2">
+        <label className="flex h-8 min-w-[190px] flex-1 items-center gap-2 rounded-full border border-line bg-subtle px-3">
+          <Search size={13} className="text-fg-faint" />
+          <input className="w-full border-0 bg-transparent text-xs text-fg outline-none placeholder:text-fg-faint" value={query} onChange={(e) => setQuery(e.target.value)} placeholder="搜索名称、职责或技能" />
+        </label>
+        <select className="h-8 rounded-full border border-line bg-surface px-2.5 text-xs text-fg-muted outline-none" value={domain} onChange={(e) => setDomain(e.target.value as ExpertDomain | "all")}>
+          <option value="all">全部领域</option>
+          {EXPERT_DOMAINS.map((value) => <option key={value} value={value}>{EXPERT_DOMAIN_META[value].label}</option>)}
+        </select>
+        <button type="button" className={ICON_BTN} title="导入 Markdown / JSON 专家包" onClick={() => fileRef.current?.click()}><Upload size={14} /></button>
+        <input ref={fileRef} type="file" accept=".md,.json,text/markdown,application/json" multiple className="hidden" onChange={(e) => void handleImportFiles(e.target.files)} />
+        <button type="button" className={ICON_BTN} title="导出全部专家" onClick={() => void exportAll()}><Download size={14} /></button>
+        <button type="button" className={PRIMARY_BTN} onClick={() => openEditor()}><Plus size={13} /> 新建</button>
+      </div>
+      {notice && <div className="mb-2 rounded-lg bg-green-bg px-3 py-2 text-[11.5px] text-green">{notice}</div>}
+      {error && <pre className="mb-2 whitespace-pre-wrap rounded-lg bg-red-bg p-2 text-[11.5px] text-red">{error}</pre>}
+      {visible.length === 0 && <p className={HINT}>没有匹配的专家。可清空搜索，或新建一个专属专家。</p>}
+      {groups.map((group) => (
+        <section key={group.domain} className="mb-4">
+          <div className="mb-2 flex items-baseline gap-2 px-1">
+            <h3 className="m-0 text-[11.5px] font-semibold tracking-wide text-fg-muted">{group.label}</h3>
+            <span className="text-[10.5px] text-fg-faint">{group.experts.length}</span>
+            <span className="ml-auto hidden truncate text-[10.5px] text-fg-faint sm:block">{EXPERT_DOMAIN_META[group.domain].description}</span>
+          </div>
+          {group.experts.map((ex) => {
+            const pluginLocked = ex.source === "plugin";
+            const canDelete = ex.source === "custom";
+            return (
+              <article key={ex.id} className={`${LIST_CARD} ${ex.enabled ? "" : "opacity-60"}`}>
+                <div className="flex items-start gap-2">
+                  <div className="min-w-0 flex-1">
+                    <div className={LC_TITLE}>
+                      <span className="truncate">{ex.name}</span>
+                      {!ex.enabled && <span className={CHIP_GRAY}>{ex.disabledBy.includes("plugin") ? "插件停用" : "已停用"}</span>}
+                      {ex.modified && <span className={CHIP_AMBER}>已修改</span>}
+                      {pluginLocked && <span className={CHIP_GRAY}>插件</span>}
+                      {ex.source === "builtin" && <span className={CHIP_GRAY}>内置</span>}
+                    </div>
+                    <div className={LC_SUB}>{ex.description || "暂无职责说明"}</div>
+                    <div className="mt-1.5 flex flex-wrap gap-1">
+                      {ex.skills.slice(0, 6).map((skill) => <span key={skill} className={CHIP_GRAY}>{skill}</span>)}
+                      {ex.skills.length === 0 && <span className={LC_META}>{expertCapabilityLabel(ex) || "无系统工具"}</span>}
+                    </div>
+                    <div className={LC_META}>{ex.id} · {expertCapabilityLabel(ex) || "无系统工具"} · 验收 {ex.verification.length} 项</div>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-0.5">
+                    <button type="button" className={ICON_BTN} title={ex.enabled ? "停用（不删除文件）" : "启用"} disabled={busyId === ex.id} onClick={() => void run(ex.id, () => onSetEnabled(ex.id, !ex.enabled))}>
+                      {busyId === ex.id ? <Loader2 size={13} className="animate-spin" /> : <Power size={13} />}
+                    </button>
+                    <button type="button" className={ICON_BTN} title={pluginLocked ? "插件专家只读，可复制后修改" : "编辑"} onClick={() => pluginLocked ? openEditor(ex, true) : openEditor(ex)}>
+                      <Pencil size={13} />
+                    </button>
+                    <button type="button" className={ICON_BTN} title="复制为自定义专家" onClick={() => void run(ex.id, () => onDuplicate(ex.id), "已创建可编辑副本")}><Copy size={13} /></button>
+                    {ex.source === "builtin" && (
+                      <button type="button" className={ICON_BTN} title="恢复内置版本" onClick={() => {
+                        if (window.confirm(`恢复「${ex.name}」的内置版本？当前文件修改会被覆盖。`)) {
+                          void run(ex.id, () => onResetBuiltin(ex.id), "已恢复内置版本");
+                        }
+                      }}><RotateCcw size={13} /></button>
+                    )}
+                    {canDelete && (
+                      <button type="button" className={ICON_BTN} title="删除自定义专家" onClick={() => {
+                        if (window.confirm(`删除「${ex.name}」？已有任务记录不受影响，但机器人需要重新选择专家。`)) {
+                          void run(ex.id, () => onDelete(ex.id), "已删除专家");
+                        }
+                      }}><Trash2 size={13} /></button>
+                    )}
+                  </div>
+                </div>
+              </article>
+            );
+          })}
+        </section>
       ))}
       <p className={HINT_SMALL}>
-        专家配置以 experts/*.md 落盘热加载，可在 Web 工作台在线新建；桌面端派发任务时可指定专家或交由主控自动路由。
+        配置以 experts/*.md 热加载；停用只影响后续路由与新任务，不删除文件。复制内置或插件专家后可自由修改，导入重复 ID 会自动添加 -imported 后缀。
       </p>
     </ModalShell>
   );
@@ -556,138 +884,4 @@ export function MemoryPanel({
   );
 }
 
-const BOT_AVATARS = ["\u{1F916}", "\u{1F6E0}\u{FE0F}", "\u{1F9EA}", "\u{1F3A8}", "\u{1F6E1}\u{FE0F}", "\u{1F4DA}", "\u{1F427}", "\u{1F989}"];
 
-/** 机器人面板：自定义持久身份（头像 + Soul 补充设定 + 专家基座 + 模型偏好），可拉入群聊并行工作 */
-export function BotsPanel({
-  bots,
-  experts,
-  models,
-  onClose,
-  onRefresh,
-  onCreate,
-  onUpdate,
-  onDelete
-}: PanelProps & {
-  bots: BotInfo[];
-  experts: ExpertConfig[];
-  models: LogicalModel[];
-  onCreate: (params: { name: string; avatar?: string; expertId: string; persona?: string; preferredModelId?: string }) => Promise<unknown>;
-  onUpdate: (botId: string, patch: Partial<{ name: string; avatar: string; expertId: string; persona: string; preferredModelId: string | null }>) => Promise<unknown>;
-  onDelete: (botId: string) => Promise<unknown>;
-}) {
-  const [name, setName] = React.useState("");
-  const [avatar, setAvatar] = React.useState(BOT_AVATARS[0]);
-  const [expertId, setExpertId] = React.useState(experts[0]?.id ?? "");
-  const [persona, setPersona] = React.useState("");
-  const [modelId, setModelId] = React.useState("");
-  const [editingId, setEditingId] = React.useState<string | null>(null);
-  const [busy, setBusy] = React.useState(false);
-  const [error, setError] = React.useState<string | null>(null);
-
-  const reset = () => {
-    setName("");
-    setAvatar(BOT_AVATARS[0]);
-    setExpertId(experts[0]?.id ?? "");
-    setPersona("");
-    setModelId("");
-    setEditingId(null);
-  };
-
-  const save = async () => {
-    if (!name.trim() || !expertId || busy) return;
-    setBusy(true);
-    setError(null);
-    try {
-      if (editingId) {
-        await onUpdate(editingId, { name: name.trim(), avatar, expertId, persona, preferredModelId: modelId || null });
-      } else {
-        await onCreate({ name: name.trim(), avatar, expertId, persona, preferredModelId: modelId || undefined });
-      }
-      reset();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  return (
-    <ModalShell title={`机器人（${bots.length}）`} icon={<Bot size={16} />} onClose={onClose} onRefresh={onRefresh}>
-      <div className="mb-2.5 flex flex-col gap-1.5">
-        <div className="flex gap-1.5">
-          <select className={`${INPUT} max-w-[76px]`} value={avatar} onChange={(e) => setAvatar(e.target.value)} title="吉祥物头像">
-            {BOT_AVATARS.map((a) => (
-              <option key={a} value={a}>{a}</option>
-            ))}
-          </select>
-          <input className={INPUT} placeholder="机器人名称，如：前端审查官" value={name} onChange={(e) => setName(e.target.value)} />
-        </div>
-        <div className="flex gap-1.5">
-          <select className={INPUT} value={expertId} onChange={(e) => setExpertId(e.target.value)} title="专家基座（Soul / 工具权限）">
-            {experts.length === 0 && <option value="">先创建专家</option>}
-            {experts.map((e) => (
-              <option key={e.id} value={e.id}>{e.name}</option>
-            ))}
-          </select>
-          <select className={INPUT} value={modelId} onChange={(e) => setModelId(e.target.value)} title="模型偏好（留空自动路由）">
-            <option value="">自动路由</option>
-            {models.map((m) => (
-              <option key={m.id} value={m.id}>{m.displayName}</option>
-            ))}
-          </select>
-        </div>
-        <textarea
-          className={`${INPUT} resize-y`}
-          rows={2}
-          placeholder="岗位设定（Soul 补充）：职责边界、交接格式、禁区…例如：只负责代码审查，输出结构化评分，不改代码"
-          value={persona}
-          onChange={(e) => setPersona(e.target.value)}
-        />
-        {error && <div className="text-xs text-red">{error}</div>}
-        <div className="flex gap-1.5">
-          <button type="button" className={PRIMARY_BTN} disabled={!name.trim() || !expertId || busy} onClick={() => void save()}>
-            {busy ? <Loader2 size={13} className="animate-spin" /> : editingId ? <Check size={13} /> : <Plus size={13} />}
-            {editingId ? "保存修改" : "创建机器人"}
-          </button>
-          {editingId && (
-            <button type="button" className={BTN} onClick={reset}>取消编辑</button>
-          )}
-        </div>
-      </div>
-      {bots.length === 0 && (
-        <p className={HINT}>还没有机器人。创建后拉入群聊，即可多机器人同群并行工作。</p>
-      )}
-      {bots.map((b) => (
-        <div className={LIST_CARD} key={b.id}>
-          <div className={LC_TITLE}>
-            <span className="inline-flex h-5 w-5 flex-none items-center justify-center rounded-md bg-active text-base">{b.avatar}</span>
-            <span className="min-w-0 truncate">{b.name}</span>
-            <span className={CHIP_GRAY}>{experts.find((e) => e.id === b.expertId)?.name ?? b.expertId}</span>
-            {b.preferredModelId && <span className={CHIP_GRAY}>{models.find((m) => m.id === b.preferredModelId)?.displayName ?? b.preferredModelId}</span>}
-            <div className="flex-1" />
-            <button
-              type="button"
-              className={ICON_BTN}
-              title="编辑"
-              onClick={() => {
-                setEditingId(b.id);
-                setName(b.name);
-                setAvatar(b.avatar);
-                setExpertId(b.expertId);
-                setPersona(b.persona);
-                setModelId(b.preferredModelId ?? "");
-              }}
-            >
-              <Pencil size={12} />
-            </button>
-            <button type="button" className={ICON_BTN} title="删除机器人（同时移出所有群聊）" onClick={() => void onDelete(b.id)}>
-              <Trash2 size={12} />
-            </button>
-          </div>
-          {b.persona && <div className={`${LC_SUB} whitespace-pre-wrap`}>{b.persona}</div>}
-        </div>
-      ))}
-    </ModalShell>
-  );
-}

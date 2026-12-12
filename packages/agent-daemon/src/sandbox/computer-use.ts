@@ -1,7 +1,10 @@
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
 import { tool } from "ai";
 import { z } from "zod";
 import { analyzeImages } from "../model-pool/vision.js";
@@ -144,6 +147,245 @@ function downscaleForModel(src: string, maxEdge = 1280): string {
     throw new Error(`截图缩放失败: ${String(err).slice(0, 200)}`);
   }
   return out;
+}
+
+export interface RemoteScreenSnapshot {
+  dataUrl: string;
+  width: number;
+  height: number;
+  logicalWidth: number;
+  logicalHeight: number;
+  frontApp: string;
+  capturedAt: number;
+}
+
+export interface RemoteComputerRequest {
+  reason?: string;
+  x?: number;
+  y?: number;
+  button?: "left" | "right";
+  clicks?: 1 | 2;
+  text?: string;
+  keys?: string;
+  direction?: "up" | "down";
+  amount?: number;
+}
+
+/** 桌面主显示器的逻辑坐标尺寸（与 Retina 像素尺寸分离） */
+export function mainDisplayLogicalSize(): { width: number; height: number } {
+  try {
+    const output = execFileSync(
+      "osascript",
+      [
+        "-l",
+        "JavaScript",
+        "-e",
+        'ObjC.import("AppKit"); const f = $.NSScreen.mainScreen.frame; JSON.stringify({width:f.size.width,height:f.size.height});'
+      ],
+      { encoding: "utf8", timeout: 10_000 }
+    );
+    const parsed = JSON.parse(output.trim()) as { width?: number; height?: number };
+    const width = Math.round(Number(parsed.width));
+    const height = Math.round(Number(parsed.height));
+    if (width > 0 && height > 0) return { width, height };
+  } catch {
+    // 退化到 Finder 的桌面 bounds；仍失败则明确报错，不猜测 Retina 缩放比。
+  }
+  const bounds = osascript('tell application "Finder" to get bounds of window of desktop', 10_000);
+  const parts = bounds.split(",").map((value) => Number(value.trim()));
+  if (parts.length === 4 && parts.every(Number.isFinite)) {
+    const width = Math.round(parts[2] - parts[0]);
+    const height = Math.round(parts[3] - parts[1]);
+    if (width > 0 && height > 0) return { width, height };
+  }
+  throw new Error("无法读取桌面逻辑尺寸（可能缺少辅助功能权限），已阻止坐标点击");
+}
+
+function imagePixelSize(file: string): { width: number; height: number } {
+  const output = execFileSync("sips", ["-g", "pixelWidth", "-g", "pixelHeight", file], {
+    encoding: "utf8",
+    timeout: 10_000
+  });
+  const width = Number(/pixelWidth:\s*(\d+)/.exec(output)?.[1] ?? 0);
+  const height = Number(/pixelHeight:\s*(\d+)/.exec(output)?.[1] ?? 0);
+  if (!width || !height) throw new Error("无法读取截图尺寸");
+  return { width, height };
+}
+
+/** 异步截屏帧（用于实时桌面流，不阻塞事件循环）；仍强制校验电脑操控开关与前台应用白名单 */
+let cachedLogicalSize: { width: number; height: number; at: number } | null = null;
+const LOGICAL_SIZE_TTL_MS = 10_000;
+
+function getLogicalSizeCached(): { width: number; height: number } {
+  const now = Date.now();
+  if (cachedLogicalSize && now - cachedLogicalSize.at < LOGICAL_SIZE_TTL_MS) {
+    return { width: cachedLogicalSize.width, height: cachedLogicalSize.height };
+  }
+  const size = mainDisplayLogicalSize();
+  cachedLogicalSize = { ...size, at: now };
+  return size;
+}
+
+export async function captureRemoteScreenFrameAsync(opts: {
+  maxEdge?: number;
+  quality?: number;
+} = {}): Promise<RemoteScreenSnapshot> {
+  assertSupported();
+  const frontApp = assertFrontAppAllowed();
+  const maxEdge = Math.max(640, Math.min(1600, Math.round(opts.maxEdge ?? 1024)));
+  const quality = Math.max(35, Math.min(80, Math.round(opts.quality ?? 55)));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "myagent-live-screen-"));
+  const raw = path.join(dir, "raw.jpg");
+  const scaled = path.join(dir, "frame.jpg");
+  try {
+    await execFileAsync("screencapture", ["-x", "-t", "jpg", raw], { timeout: 12_000 });
+    await execFileAsync(
+      "sips",
+      ["-Z", String(maxEdge), "-s", "format", "jpeg", "-s", "formatOptions", String(quality), raw, "--out", scaled],
+      { timeout: 12_000 }
+    );
+    const buffer = await fs.promises.readFile(scaled);
+    if (buffer.length === 0 || buffer.length > 4 * 1024 * 1024) {
+      throw new Error("实时帧尺寸异常");
+    }
+    const { stdout } = await execFileAsync("sips", ["-g", "pixelWidth", "-g", "pixelHeight", scaled], {
+      encoding: "utf8",
+      timeout: 6_000
+    });
+    const width = Number(/pixelWidth:\s*(\d+)/.exec(stdout)?.[1] ?? 0);
+    const height = Number(/pixelHeight:\s*(\d+)/.exec(stdout)?.[1] ?? 0);
+    if (!width || !height) throw new Error("无法读取实时帧尺寸");
+    const logical = getLogicalSizeCached();
+    return {
+      dataUrl: `data:image/jpeg;base64,${buffer.toString("base64")}`,
+      width,
+      height,
+      logicalWidth: logical.width,
+      logicalHeight: logical.height,
+      frontApp,
+      capturedAt: Date.now()
+    };
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+function performMouseClick(x: number, y: number, button: "left" | "right", clicks: 1 | 2): void {
+  if (button === "left" && clicks === 1) {
+    osascript(`tell application "System Events" to click at {${x}, ${y}}`);
+    return;
+  }
+  const downType = button === "right" ? "$.kCGEventRightMouseDown" : "$.kCGEventLeftMouseDown";
+  const upType = button === "right" ? "$.kCGEventRightMouseUp" : "$.kCGEventLeftMouseUp";
+  const btn = button === "right" ? "$.kCGMouseButtonRight" : "$.kCGMouseButtonLeft";
+  const jxa = [
+    'ObjC.import("CoreGraphics");',
+    `const pt = $.CGPointMake(${x}, ${y});`,
+    `for (let c = 1; c <= ${clicks}; c++) {`,
+    `  const d = $.CGEventCreateMouseEvent(null, ${downType}, pt, ${btn});`,
+    `  const u = $.CGEventCreateMouseEvent(null, ${upType}, pt, ${btn});`,
+    "  $.CGEventSetIntegerValueField(d, $.kCGMouseEventClickState, c);",
+    "  $.CGEventSetIntegerValueField(u, $.kCGMouseEventClickState, c);",
+    "  $.CGEventPost($.kCGHIDEventTap, d);",
+    "  $.CGEventPost($.kCGHIDEventTap, u);",
+    "}"
+  ].join(" ");
+  execFileSync("osascript", ["-l", "JavaScript", "-e", jxa], { encoding: "utf8", timeout: 10_000 });
+}
+
+/**
+ * 手机远程操控执行：
+ * - 单步审批模式：传入 expectedFrontApp，执行前核对前台应用未切换；
+ * - 会话级授权模式：expectedFrontApp 为 undefined，仍强制检查开关与前台应用白名单。
+ */
+export function executeRemoteComputerAction(
+  action: ComputerActionType,
+  request: RemoteComputerRequest,
+  expectedFrontApp?: string
+): RemoteScreenSnapshot | { executed: true; frontApp: string; [key: string]: unknown } {
+  assertSupported();
+  const frontApp = assertFrontAppAllowed();
+  if (expectedFrontApp && frontApp !== expectedFrontApp) {
+    throw new Error(`审批后前台应用已切换为 ${frontApp}，本次动作未执行，请重新发起并确认`);
+  }
+  const reason = String(request.reason ?? "手机远程操作").slice(0, 300);
+
+  if (action === "computer.screenshot") {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "myagent-remote-screen-"));
+    const raw = path.join(dir, "screen.png");
+    const preview = path.join(dir, "screen.jpg");
+    try {
+      captureScreen(raw);
+      execFileSync(
+        "sips",
+        ["-Z", "1600", "-s", "format", "jpeg", "-s", "formatOptions", "65", raw, "--out", preview],
+        { timeout: 20_000 }
+      );
+      const buffer = fs.readFileSync(preview);
+      if (buffer.length > 6 * 1024 * 1024) throw new Error("截图过大，请重试或降低屏幕分辨率");
+      const { width, height } = imagePixelSize(preview);
+      const logical = mainDisplayLogicalSize();
+      return {
+        dataUrl: `data:image/jpeg;base64,${buffer.toString("base64")}`,
+        width,
+        height,
+        logicalWidth: logical.width,
+        logicalHeight: logical.height,
+        frontApp,
+        capturedAt: Date.now()
+      };
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  if (action === "computer.click") {
+    const x = Math.round(Number(request.x));
+    const y = Math.round(Number(request.y));
+    const button = request.button === "right" ? "right" : "left";
+    const clicks = request.clicks === 2 ? 2 : 1;
+    const logical = getLogicalSizeCached();
+    if (!Number.isFinite(x) || !Number.isFinite(y) || x < 0 || y < 0 || x >= logical.width || y >= logical.height) {
+      throw new Error(`点击坐标超出主显示器范围（0..${logical.width - 1}, 0..${logical.height - 1}）`);
+    }
+    performMouseClick(x, y, button, clicks);
+    return { executed: true, frontApp, x, y, button, clicks, reason };
+  }
+
+  if (action === "computer.type") {
+    const text = String(request.text ?? "");
+    if (!text || text.length > 2000) throw new Error("输入文本长度必须为 1..2000 个字符");
+    osascript(`tell application "System Events" to keystroke "${escapeAppleScript(text)}"`);
+    return { executed: true, frontApp, typed: text.length, reason };
+  }
+
+  if (action === "computer.keys") {
+    const keys = String(request.keys ?? "").trim().toLowerCase();
+    if (!keys || keys.length > 80) throw new Error("按键组合不能为空且不能超过 80 个字符");
+    const script = keysScript(keys);
+    osascript(`tell application "System Events" to ${script}`);
+    return { executed: true, frontApp, keys, reason };
+  }
+
+  if (action === "computer.scroll") {
+    const direction = request.direction === "up" ? "up" : request.direction === "down" ? "down" : null;
+    const amount = Math.round(Number(request.amount ?? 5));
+    if (!direction || !Number.isInteger(amount) || amount < 1 || amount > 50) {
+      throw new Error("滚动方向或步数非法（1..50）");
+    }
+    const code = direction === "up" ? KEY_CODES.up : KEY_CODES.down;
+    const script = `tell application "System Events" to repeat ${amount} times\nkey code ${code}\nend repeat`;
+    osascript(script);
+    return { executed: true, frontApp, direction, amount, reason };
+  }
+
+  throw new Error(`不支持的远程电脑动作: ${action}`);
+}
+
+/** 发起审批前的只读检查：返回当前授权前台应用，不截图、不执行动作 */
+export function prepareRemoteComputerAction(): { frontApp: string } {
+  assertSupported();
+  return { frontApp: assertFrontAppAllowed() };
 }
 
 export interface ComputerPermissions {

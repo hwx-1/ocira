@@ -1,5 +1,5 @@
 import React from "react";
-import { Columns2, ExternalLink, Loader2, Pencil, RefreshCw, Save, ShieldAlert, Sparkles, Trash2 } from "lucide-react";
+import { Columns2, ExternalLink, FolderTree, Loader2, Maximize2, Pencil, RefreshCw, Save, ShieldAlert, Sparkles, Trash2 } from "lucide-react";
 
 interface EditorToolbarProps {
   /** 当前文件（审阅中为 null） */
@@ -11,6 +11,11 @@ interface EditorToolbarProps {
   truncated: boolean;
   sizeLabel: string;
   reviewing: boolean;
+  /** 右侧 Dock：隐藏低频文字按钮，保留保存 / AI 改写与展开 */
+  compact?: boolean;
+  treeOpen?: boolean;
+  onShowTree?: () => void;
+  onExpand?: () => void;
   renaming: boolean;
   renameName: string;
   deleteArmed: boolean;
@@ -44,6 +49,10 @@ export function EditorToolbar(props: EditorToolbarProps) {
     truncated,
     sizeLabel,
     reviewing,
+    compact = false,
+    treeOpen = true,
+    onShowTree,
+    onExpand,
     renaming,
     renameName,
     deleteArmed,
@@ -84,14 +93,25 @@ export function EditorToolbar(props: EditorToolbarProps) {
 
   return (
     <div className="flex h-9 shrink-0 items-center gap-2 border-b border-line px-3 text-xs">
-      <span className="min-w-0 truncate font-code text-fg-muted" title={filePath}>
+      <span className="min-w-0 max-w-[42%] truncate font-code text-fg-muted" title={filePath}>
         {displayPath}
       </span>
       {dirty && <span className="shrink-0 rounded bg-amber-bg px-1.5 py-0.5 text-[11px] text-amber">未保存</span>}
       {stale && <span className="shrink-0 rounded bg-amber-bg px-1.5 py-0.5 text-[11px] text-amber">磁盘已变更</span>}
       {truncated && <span className="shrink-0 rounded bg-amber-bg px-1.5 py-0.5 text-[11px] text-amber">超限已截断</span>}
-      <span className="shrink-0 text-[11px] text-fg-faint">{sizeLabel}</span>
+      {!compact && <span className="shrink-0 text-[11px] text-fg-faint">{sizeLabel}</span>}
       <div className="flex-1" />
+
+      {compact && !treeOpen && onShowTree && (
+        <button type="button" className="rounded p-1 text-fg-muted hover:bg-hover" title="显示文件树（⌘B）" onClick={onShowTree}>
+          <FolderTree size={13} />
+        </button>
+      )}
+      {compact && onExpand && (
+        <button type="button" className="rounded p-1 text-fg-muted hover:bg-hover" title="展开为完整工作区" onClick={onExpand}>
+          <Maximize2 size={13} />
+        </button>
+      )}
 
       {renaming ? (
         <>
@@ -134,7 +154,7 @@ export function EditorToolbar(props: EditorToolbarProps) {
               <Trash2 size={13} />
             </button>
           )}
-          {canOpenInSplit && (
+          {!compact && canOpenInSplit && (
             <button
               type="button"
               className="flex items-center gap-1 rounded border border-line px-2 py-1 text-fg-muted hover:bg-hover disabled:opacity-50"
@@ -146,7 +166,7 @@ export function EditorToolbar(props: EditorToolbarProps) {
               在分屏中打开
             </button>
           )}
-          <button
+          {!compact && <button
             type="button"
             className="flex items-center gap-1 rounded border border-line px-2 py-1 text-fg-muted hover:bg-hover disabled:opacity-50"
             onClick={onOpenExternal}
@@ -155,7 +175,7 @@ export function EditorToolbar(props: EditorToolbarProps) {
           >
             <ExternalLink size={12} />
             外部打开
-          </button>
+          </button>}
           <button
             type="button"
             className="flex items-center gap-1 rounded border border-line px-2 py-1 text-fg hover:bg-hover disabled:opacity-50"
@@ -164,7 +184,7 @@ export function EditorToolbar(props: EditorToolbarProps) {
             title={`用模型池里的模型改写当前文件（${aiShortcut}）；派发给 Agent，改动以审批 diff 呈现`}
           >
             <Sparkles size={12} />
-            AI 改写
+            {!compact && "AI 改写"}
           </button>
           <button
             type="button"

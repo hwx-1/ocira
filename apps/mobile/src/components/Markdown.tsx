@@ -1,14 +1,15 @@
 import * as Clipboard from "expo-clipboard";
 import { useMemo, useState } from "react";
-import { ScrollView, StyleSheet, Text, View } from "react-native";
+import { Linking, ScrollView, StyleSheet, Text, View } from "react-native";
 import { Check, Copy } from "lucide-react-native";
 import { useTheme } from "../theme/ThemeProvider";
 import { monoFont, pressScale, radius, spacing, typeScale } from "../theme/tokens";
 import { PressableScale } from "./ui";
 
 /**
- * 轻量 Markdown 渲染：标题、段落、无序 / 有序列表、引用、围栏代码块，
- * 行内支持 `code`、**粗体**、*斜体* 与 [文本](链接)（链接只渲染文本，不跳转）。
+ * 轻量 Markdown 渲染（对齐 ChatGPT iOS 阅读排版）：
+ * 标题、段落、无序 / 有序列表、引用、表格、深色围栏代码块，
+ * 行内支持 `code`、**粗体**、*斜体* 与可点击 [文本](链接)。
  */
 
 type Block =
@@ -17,7 +18,21 @@ type Block =
   | { type: "bullet"; items: string[] }
   | { type: "ordered"; items: string[] }
   | { type: "quote"; text: string }
+  | { type: "table"; headers: string[]; rows: string[][] }
   | { type: "code"; lang: string; text: string };
+
+function parseTableRow(line: string): string[] {
+  return line
+    .trim()
+    .replace(/^\|/, "")
+    .replace(/\|$/, "")
+    .split("|")
+    .map((cell) => cell.trim());
+}
+
+function isTableSeparator(line: string): boolean {
+  return /^\s*\|?(\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$/.test(line);
+}
 
 function parseBlocks(content: string): Block[] {
   const lines = content.replace(/\r\n/g, "\n").split("\n");
@@ -71,6 +86,20 @@ function parseBlocks(content: string): Block[] {
       continue;
     }
 
+    if (line.includes("|") && i + 1 < lines.length && isTableSeparator(lines[i + 1])) {
+      flushAll();
+      const headers = parseTableRow(line);
+      const rows: string[][] = [];
+      i += 2;
+      while (i < lines.length && lines[i].trim() && lines[i].includes("|")) {
+        rows.push(parseTableRow(lines[i]));
+        i += 1;
+      }
+      i -= 1;
+      blocks.push({ type: "table", headers, rows });
+      continue;
+    }
+
     const heading = /^(#{1,6})\s+(.*)$/.exec(line);
     if (heading) {
       flushAll();
@@ -114,7 +143,7 @@ interface InlineToken {
   code?: boolean;
   bold?: boolean;
   italic?: boolean;
-  link?: boolean;
+  link?: string;
 }
 
 const INLINE_PATTERN = /(`[^`]+`)|(\*\*[^*]+\*\*)|(\*[^*\n]+\*)|(\[[^\]]+\]\([^)\s]+\))/g;
@@ -130,7 +159,10 @@ function parseInline(text: string): InlineToken[] {
     if (raw.startsWith("`")) tokens.push({ text: raw.slice(1, -1), code: true });
     else if (raw.startsWith("**")) tokens.push({ text: raw.slice(2, -2), bold: true });
     else if (raw.startsWith("*")) tokens.push({ text: raw.slice(1, -1), italic: true });
-    else tokens.push({ text: /\[([^\]]+)\]/.exec(raw)?.[1] ?? raw, link: true });
+    else {
+      const linkMatch = /^\[([^\]]+)\]\(([^)\s]+)\)$/.exec(raw);
+      tokens.push({ text: linkMatch?.[1] ?? raw, link: linkMatch?.[2] });
+    }
     last = match.index + raw.length;
     match = INLINE_PATTERN.exec(text);
   }
@@ -149,19 +181,21 @@ function CodeBlock({ lang, text }: { lang: string; text: string }) {
   };
 
   return (
-    <View style={[styles.codeBlock, { backgroundColor: theme.bg, borderColor: theme.border }]}>
+    <View style={[styles.codeBlock, { backgroundColor: theme.terminal }]}>
       <View style={styles.codeHeader}>
-        <Text style={[styles.codeLang, { color: theme.textTertiary }]}>{lang || "code"}</Text>
+        <Text style={styles.codeLang}>{lang || "code"}</Text>
         <PressableScale accessibilityLabel="复制代码" onPress={() => void copy()} hitSlop={8} scaleTo={pressScale.strong}>
           {copied ? (
-            <Check size={14} color={theme.green} strokeWidth={2.4} />
+            <Check size={14} color="#34d399" strokeWidth={2.4} />
           ) : (
-            <Copy size={14} color={theme.textTertiary} strokeWidth={2} />
+            <Copy size={14} color="#8e8e8e" strokeWidth={2} />
           )}
         </PressableScale>
       </View>
       <ScrollView horizontal showsHorizontalScrollIndicator={false}>
-        <Text style={[styles.codeText, { color: theme.text }]}>{text}</Text>
+        <Text style={[styles.codeText, { color: theme.terminalText }]} selectable>
+          {text}
+        </Text>
       </ScrollView>
     </View>
   );
@@ -171,15 +205,21 @@ export function Markdown({ content }: { content: string }) {
   const { theme } = useTheme();
   const blocks = useMemo(() => parseBlocks(content), [content]);
 
+  const openLink = (url?: string) => {
+    if (!url || !/^https?:\/\//i.test(url)) return;
+    void Linking.openURL(url).catch(() => undefined);
+  };
+
   const renderInline = (text: string) =>
     parseInline(text).map((token, index) => (
       <Text
         key={index}
+        onPress={token.link ? () => openLink(token.link) : undefined}
         style={[
-          token.code ? { fontFamily: monoFont, color: theme.text, backgroundColor: theme.bgActive } : null,
+          token.code ? { fontFamily: monoFont, fontSize: 13.5, color: theme.text, backgroundColor: theme.bgSubtle } : null,
           token.bold ? styles.bold : null,
           token.italic ? styles.italic : null,
-          token.link ? { color: theme.blue } : null
+          token.link ? { color: theme.blue, textDecorationLine: "underline" } : null
         ]}
       >
         {token.text}
@@ -193,13 +233,42 @@ export function Markdown({ content }: { content: string }) {
           case "heading": {
             const size = block.level <= 1 ? 20 : block.level === 2 ? 18 : 16;
             return (
-              <Text key={index} style={[styles.heading, { color: theme.text, fontSize: size }]}>
+              <Text key={index} style={[styles.heading, { color: theme.text, fontSize: size }]} selectable>
                 {renderInline(block.text)}
               </Text>
             );
           }
           case "code":
             return <CodeBlock key={index} lang={block.lang} text={block.text} />;
+          case "table":
+            return (
+              <ScrollView key={index} horizontal showsHorizontalScrollIndicator={false}>
+                <View style={[styles.table, { borderColor: theme.border }]}>
+                  <View style={[styles.tableRow, { backgroundColor: theme.bgSubtle, borderBottomColor: theme.border }]}>
+                    {block.headers.map((header, cellIndex) => (
+                      <Text key={cellIndex} style={[styles.tableCell, styles.tableHeader, { color: theme.text }]}>
+                        {renderInline(header)}
+                      </Text>
+                    ))}
+                  </View>
+                  {block.rows.map((row, rowIndex) => (
+                    <View
+                      key={rowIndex}
+                      style={[
+                        styles.tableRow,
+                        rowIndex < block.rows.length - 1 ? { borderBottomColor: theme.border } : styles.tableRowLast
+                      ]}
+                    >
+                      {block.headers.map((_, cellIndex) => (
+                        <Text key={cellIndex} style={[styles.tableCell, { color: theme.textSecondary }]}>
+                          {renderInline(row[cellIndex] ?? "")}
+                        </Text>
+                      ))}
+                    </View>
+                  ))}
+                </View>
+              </ScrollView>
+            );
           case "bullet":
           case "ordered":
             return (
@@ -239,14 +308,35 @@ const styles = StyleSheet.create({
   italic: { fontStyle: "italic" },
   heading: { fontWeight: "700", marginTop: spacing.xs },
   codeBlock: {
-    borderRadius: radius.m,
-    borderWidth: StyleSheet.hairlineWidth,
-    padding: spacing.m,
+    borderRadius: radius.l,
+    padding: spacing.m + 2,
     gap: spacing.s
   },
   codeHeader: { flexDirection: "row", alignItems: "center", justifyContent: "space-between" },
-  codeLang: { fontSize: 11, fontWeight: "600", textTransform: "lowercase" },
+  codeLang: { fontSize: 11, fontWeight: "600", textTransform: "lowercase", color: "#8e8e8e" },
   codeText: { fontFamily: monoFont, fontSize: 12.5, lineHeight: 19 },
+  table: {
+    borderWidth: StyleSheet.hairlineWidth,
+    borderRadius: radius.m,
+    overflow: "hidden"
+  },
+  tableRow: {
+    flexDirection: "row",
+    borderBottomWidth: StyleSheet.hairlineWidth
+  },
+  tableRowLast: {
+    borderBottomWidth: 0
+  },
+  tableCell: {
+    ...typeScale.footnote,
+    minWidth: 96,
+    maxWidth: 200,
+    paddingHorizontal: spacing.m,
+    paddingVertical: spacing.s
+  },
+  tableHeader: {
+    fontWeight: "600"
+  },
   list: { gap: spacing.xs },
   listItem: { flexDirection: "row", gap: spacing.s },
   listMarker: { ...typeScale.body, minWidth: 18 },

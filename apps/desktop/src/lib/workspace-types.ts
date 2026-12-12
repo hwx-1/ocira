@@ -31,7 +31,24 @@ export interface ApprovalItem {
   riskLevel?: "medium" | "high";
   actionType: string;
   summary: string;
-  payload: { command?: string; filePath?: string; unifiedDiff?: string; rootPath?: string; rootName?: string };
+  payload: {
+    command?: string;
+    filePath?: string;
+    unifiedDiff?: string;
+    rootPath?: string;
+    rootName?: string;
+    plan?: DagExecutionPlan;
+    round?: number;
+    frontApp?: string;
+    x?: number;
+    y?: number;
+    text?: string;
+    keys?: string;
+    direction?: "up" | "down";
+    amount?: number;
+    reason?: string;
+    source?: "agent" | "remote";
+  };
   createdAt?: number;
 }
 
@@ -47,7 +64,7 @@ export type TimelineItem =
   | { kind: "plan"; plan: DagExecutionPlan }
   | { kind: "node"; nodeId: string }
   | { kind: "terminal"; id: string; text: string }
-  | { kind: "approval"; approval: ApprovalItem; resolved?: boolean; approved?: boolean }
+  | { kind: "approval"; approval: ApprovalItem; resolved?: boolean; approved?: boolean; feedback?: string }
   | { kind: "job"; jobId: string; command: string; status: string; exitCode: number | null }
   | { kind: "follow_up"; prompt: string; round: number }
   | { kind: "vision"; summary: string; attachmentIds: string[] }
@@ -152,7 +169,12 @@ export function applyTaskEvent(detail: TaskDetail, ev: Record<string, unknown>):
       );
       if (idx >= 0) {
         const item = next.items[idx] as Extract<TimelineItem, { kind: "approval" }>;
-        next.items[idx] = { ...item, resolved: true, approved: Boolean(ev.approved) };
+        next.items[idx] = {
+          ...item,
+          resolved: true,
+          approved: Boolean(ev.approved),
+          ...(typeof ev.feedback === "string" ? { feedback: ev.feedback } : {})
+        };
       }
       break;
     }
@@ -306,6 +328,12 @@ export type {
   ChatMessageView,
   MemoryEntry,
   BotInfo,
+  BotAutomation,
+  BotRun,
+  BotFileView,
+  BotWebhookStatus,
+  BotWebhookSecret,
+  BotEventFilterRule,
   GroupInfo,
   GroupMessageView,
   GroupMemberStatus,

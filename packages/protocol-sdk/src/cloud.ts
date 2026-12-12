@@ -23,7 +23,11 @@ export const CloudUserProfileSchema = z.object({
   email: CloudEmailSchema,
   emailVerified: z.boolean(),
   displayName: z.string(),
-  createdAt: z.number()
+  createdAt: z.number(),
+  avatarKey: z.string().nullable().optional(),
+  /** 头像短时访问地址（由服务端按需签名返回，非长期凭证）。 */
+  avatarUrl: z.string().nullable().optional(),
+  profileUpdatedAt: z.number().optional()
 });
 export type CloudUserProfile = z.infer<typeof CloudUserProfileSchema>;
 

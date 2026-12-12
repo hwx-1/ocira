@@ -16,6 +16,12 @@ export interface Theme {
   bgActive: string;
   /** 浮层底色：底部抽屉、悬浮条 */
   bgElevated: string;
+  /** 终端与代码块深色表面 */
+  terminal: string;
+  terminalText: string;
+  /** 用户消息浅蓝气泡 */
+  userBubble: string;
+  userBubbleText: string;
   /** 主色的弱化底色：选中态、图标容器 */
   accentSoft: string;
   /** 模态遮罩 */
@@ -41,59 +47,67 @@ export interface Theme {
 export const lightTheme: Theme = {
   mode: "light",
   bg: "#ffffff",
-  bgSidebar: "#f9f9f9",
-  bgSubtle: "#f7f7f8",
+  bgSidebar: "#ffffff",
+  bgSubtle: "#f4f4f4",
   bgBubble: "#f4f4f4",
   bgHover: "#ececec",
   bgActive: "#e8e8e8",
   bgElevated: "#ffffff",
-  accentSoft: "#f0f0f0",
-  overlay: "rgba(13,13,13,0.42)",
+  terminal: "#0d0d0d",
+  terminalText: "#ececec",
+  userBubble: "#e9f3fd",
+  userBubbleText: "#1f5bb8",
+  accentSoft: "#f4f4f4",
+  overlay: "rgba(13,13,13,0.36)",
   text: "#0d0d0d",
   textSecondary: "#5d5d5d",
-  textTertiary: "#8f8f8f",
-  border: "#e3e3e3",
-  borderStrong: "#d9d9d9",
+  textTertiary: "#8e8e8e",
+  border: "#e5e5e5",
+  borderStrong: "#d4d4d4",
   accent: "#0d0d0d",
   accentContrast: "#ffffff",
-  green: "#1a7f37",
-  greenBg: "#e6ffec",
-  red: "#cf222e",
-  redBg: "#ffebe9",
-  amber: "#9a6700",
-  amberBg: "#fff8e6",
-  amberBorder: "#eed8a0",
-  blue: "#0969da",
-  blueBg: "#ddf4ff"
+  green: "#10a37f",
+  greenBg: "#e7f6f0",
+  red: "#d92d20",
+  redBg: "#fdecea",
+  amber: "#b45309",
+  amberBg: "#fef3e2",
+  amberBorder: "#f2d5a7",
+  blue: "#2f6fd0",
+  blueBg: "#e9f3fd"
 };
 
 export const darkTheme: Theme = {
   mode: "dark",
   bg: "#212121",
-  bgSidebar: "#181818",
-  bgSubtle: "#262626",
-  bgBubble: "#2a2a2a",
-  bgHover: "#2a2a2a",
-  bgActive: "#333333",
-  bgElevated: "#2b2b2b",
-  accentSoft: "#333333",
-  overlay: "rgba(0,0,0,0.62)",
+  bgSidebar: "#171717",
+  bgSubtle: "#2a2a2a",
+  bgBubble: "#2f2f2f",
+  bgHover: "#2f2f2f",
+  bgActive: "#363636",
+  bgElevated: "#2f2f2f",
+  terminal: "#0d0d0d",
+  terminalText: "#ececec",
+  userBubble: "#2a3a4e",
+  userBubbleText: "#dceaff",
+  accentSoft: "#2f2f2f",
+  overlay: "rgba(0,0,0,0.58)",
   text: "#ececec",
   textSecondary: "#b4b4b4",
-  textTertiary: "#8f8f8f",
+  textTertiary: "#8e8e8e",
   border: "#3a3a3a",
   borderStrong: "#4a4a4a",
   accent: "#ececec",
   accentContrast: "#0d0d0d",
-  green: "#3fb950",
-  greenBg: "#12261e",
-  red: "#f85149",
-  redBg: "#2d1517",
-  amber: "#d29922",
-  amberBg: "#2b2110",
-  amberBorder: "#57431a",
-  blue: "#4493f8",
-  blueBg: "#121d2f"
+  green: "#34d399",
+  greenBg: "#1e3a31",
+  red: "#f0756b",
+  redBg: "#3a2422",
+  amber: "#e0a84a",
+  amberBg: "#3a2f1a",
+  amberBorder: "#5c461f",
+  blue: "#7ab0f5",
+  blueBg: "#2a3a4e"
 };
 
 export const radius = {

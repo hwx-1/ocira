@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from "react";
 import { ArchiveRestore, RefreshCw, Trash2 } from "lucide-react";
 import type { ChatSessionInfo, TaskSummary } from "@myagent/protocol-sdk";
 import { daemonRpc } from "../../../lib/daemon-rpc";
+import { CLOUD_HISTORY_REFRESH_EVENT } from "../../../lib/cloud-history-client";
 import { t, useI18n } from "../../../lib/i18n";
 import { useSettings } from "../context";
 import { Button, Card, Note, Row, SectionHeader } from "../primitives";
@@ -56,6 +57,7 @@ export function ArchivedSection() {
       await fn();
       await load();
       window.dispatchEvent(new CustomEvent("myagent:archived-changed"));
+      window.dispatchEvent(new CustomEvent(CLOUD_HISTORY_REFRESH_EVENT));
     } catch (err) {
       setMessage(err instanceof Error ? err.message : String(err));
     }

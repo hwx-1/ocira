@@ -51,9 +51,47 @@ export function useWorkspace(enabled: boolean) {
   }, []);
 
   const refreshExperts = useCallback(async () => {
-    const list = await daemonRpc.request<ExpertConfig[]>("experts.list");
+    const list = await daemonRpc.request<ExpertConfig[]>("experts.list", { includeDisabled: true });
     setExperts(list);
   }, []);
+
+  const saveExpert = useCallback(async (input: unknown) => {
+    const saved = await daemonRpc.request<ExpertConfig>("experts.save", { expert: input });
+    setExperts((prev) => [...prev.filter((expert) => expert.id !== saved.id), saved]);
+    return saved;
+  }, []);
+
+  const deleteExpert = useCallback(async (id: string) => {
+    await daemonRpc.request("experts.delete", { id });
+    setExperts((prev) => prev.filter((expert) => expert.id !== id));
+  }, []);
+
+  const setExpertEnabled = useCallback(async (id: string, enabled: boolean) => {
+    const saved = await daemonRpc.request<ExpertConfig>("experts.setEnabled", { id, enabled });
+    setExperts((prev) => prev.map((expert) => expert.id === id ? saved : expert));
+  }, []);
+
+  const duplicateExpert = useCallback(async (id: string) => {
+    const saved = await daemonRpc.request<ExpertConfig>("experts.duplicate", { id });
+    setExperts((prev) => [...prev.filter((expert) => expert.id !== saved.id), saved]);
+    return saved;
+  }, []);
+
+  const resetBuiltinExpert = useCallback(async (id: string) => {
+    const saved = await daemonRpc.request<ExpertConfig>("experts.resetBuiltin", { id });
+    setExperts((prev) => prev.map((expert) => expert.id === id ? saved : expert));
+    return saved;
+  }, []);
+
+  const exportExperts = useCallback(async (ids?: string[]) => {
+    return daemonRpc.request<{ files: Array<{ fileName: string; content: string }> }>("experts.export", { ids });
+  }, []);
+
+  const importExperts = useCallback(async (files: Array<{ fileName: string; content: string }>) => {
+    const result = await daemonRpc.request<{ imported: string[]; skipped: Array<{ fileName: string; reason: string }> }>("experts.import", { files });
+    await refreshExperts();
+    return result;
+  }, [refreshExperts]);
 
   const applyModelSnapshot = useCallback((snap: ModelPoolSnapshot) => {
     setModels(snap.logicalModels);
@@ -157,6 +195,10 @@ export function useWorkspace(enabled: boolean) {
       const type = String(ev.type ?? "");
       if (type === "models.updated") {
         void refreshModels().catch(() => undefined);
+        return;
+      }
+      if (type === "experts.updated") {
+        void refreshExperts().catch(() => undefined);
         return;
       }
       if (type === "project.added" || type === "project.removed") {
@@ -442,6 +484,13 @@ export function useWorkspace(enabled: boolean) {
     tasks,
     details,
     experts,
+    saveExpert,
+    deleteExpert,
+    setExpertEnabled,
+    duplicateExpert,
+    resetBuiltinExpert,
+    exportExperts,
+    importExperts,
     models,
     taskModels,
     addPersonalModel,

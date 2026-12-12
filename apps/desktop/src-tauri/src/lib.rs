@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    webview::NewWindowResponse,
+    webview::{DownloadEvent, NewWindowResponse, PageLoadEvent},
     AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, RunEvent, WebviewBuilder, WebviewUrl, WindowEvent,
 };
 use tauri_plugin_shell::{
@@ -257,11 +257,57 @@ fn navigation_allowed(url: &tauri::Url, options: &BrowserOptions) -> bool {
 }
 
 fn parse_url(raw: &str, options: &BrowserOptions) -> Result<tauri::Url, String> {
-    let url: tauri::Url = raw.parse().map_err(|e| format!("非法地址: {e}"))?;
+    let trimmed = raw.trim();
+    let normalized = if trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        format!("https://{trimmed}")
+    };
+    let url: tauri::Url = normalized
+        .parse()
+        .map_err(|e| format!("非法地址: {e}"))?;
     if !navigation_allowed(&url, options) {
         return Err(format!("地址被浏览器安全策略拦截: {url}"));
     }
     Ok(url)
+}
+
+fn emit_browser_event(app: &AppHandle, label: &str, payload: Value) {
+    let _ = app.emit(
+        "browser-event",
+        json!({ "label": label, "event": payload }),
+    );
+}
+
+/// 允许下载时给一个确定的文件名，避免 WebView 默认落到不可写目录；
+/// 真实保存对话框 / 下载管理可在后续扩展，当前统一放 ~/Downloads/Ocira。
+fn browser_download_destination(url: &tauri::Url) -> std::path::PathBuf {
+    let dir = dirs::download_dir()
+        .unwrap_or_else(|| std::env::temp_dir())
+        .join("Ocira");
+    let _ = std::fs::create_dir_all(&dir);
+    let raw_name = url
+        .path_segments()
+        .and_then(|mut segments| segments.next_back())
+        .map(|name| {
+            name.split('?')
+                .next()
+                .unwrap_or(name)
+                .chars()
+                // Windows 文件名保留字符与控制字符统一替换掉。
+                .filter(|c| !matches!(c, '/' | '\\' | '\0' | '<' | '>' | ':' | '"' | '|' | '?' | '*') && !c.is_control())
+                .collect::<String>()
+                .trim()
+                .trim_matches('.')
+                .to_string()
+        })
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "download".to_string());
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    dir.join(format!("{stamp}-{raw_name}"))
 }
 
 /// 在主窗口里开一个子 webview（内置浏览器 pane）
@@ -285,9 +331,86 @@ fn browser_open(
     let nav_options = options.clone();
     let download_options = options.clone();
     let popup_options = options.clone();
+    let page_app = app.clone();
+    let page_label = label.clone();
+    let download_app = app.clone();
+    let download_label = label.clone();
     let mut builder = WebviewBuilder::new(&label, WebviewUrl::External(target))
-        .on_navigation(move |next| navigation_allowed(next, &nav_options))
-        .on_download(move |_webview, _event| download_options.allow_downloads)
+        .on_navigation(move |next| {
+            let allowed = navigation_allowed(next, &nav_options);
+            if !allowed {
+                emit_browser_event(
+                    &app,
+                    &label,
+                    json!({ "type": "blocked", "url": next.to_string() }),
+                );
+            }
+            allowed
+        })
+        .on_page_load(move |_webview, payload| {
+            let url = payload.url().to_string();
+            match payload.event() {
+                PageLoadEvent::Started => emit_browser_event(
+                    &page_app,
+                    &page_label,
+                    json!({ "type": "loadStarted", "url": url }),
+                ),
+                PageLoadEvent::Finished => emit_browser_event(
+                    &page_app,
+                    &page_label,
+                    json!({ "type": "loadFinished", "url": url }),
+                ),
+            }
+        })
+        .on_download(move |webview, event| match event {
+            DownloadEvent::Requested { url, destination } => {
+                if !download_options.allow_downloads {
+                    emit_browser_event(
+                        &download_app,
+                        &download_label,
+                        json!({ "type": "downloadBlocked", "url": url.to_string() }),
+                    );
+                    return false;
+                }
+                // Blob 下载没有普通主机名：只允许由当前页面同源创建的 blob URL。
+                let permitted = if url.scheme() == "blob" {
+                    let blob_origin = url
+                        .as_str()
+                        .strip_prefix("blob:")
+                        .and_then(|raw| raw.parse::<tauri::Url>().ok());
+                    match (webview.url(), blob_origin) {
+                        (Ok(current), Some(blob_url)) => current.origin() == blob_url.origin(),
+                        _ => false,
+                    }
+                } else {
+                    navigation_allowed(&url, &download_options)
+                };
+                if !permitted {
+                    emit_browser_event(
+                        &download_app,
+                        &download_label,
+                        json!({ "type": "downloadBlocked", "url": url.to_string() }),
+                    );
+                    return false;
+                }
+                *destination = browser_download_destination(&url);
+                true
+            }
+            DownloadEvent::Finished { url, path, success } => {
+                emit_browser_event(
+                    &download_app,
+                    &download_label,
+                    json!({
+                        "type": "downloadFinished",
+                        "url": url.to_string(),
+                        "path": path.map(|p| p.to_string_lossy().to_string()),
+                        "success": success
+                    }),
+                );
+                true
+            }
+            _ => true,
+        })
         .on_new_window(move |next, _features| {
             if popup_options.allow_popups && navigation_allowed(&next, &popup_options) {
                 NewWindowResponse::Allow
@@ -300,8 +423,13 @@ fn browser_open(
     }
 
     window
-        .add_child(builder, LogicalPosition::new(x, y), LogicalSize::new(width, height))
+        .add_child(
+            builder,
+            LogicalPosition::new(x, y),
+            LogicalSize::new(width.max(1.0), height.max(1.0)),
+        )
         .map_err(|e| format!("创建浏览器面板失败: {e}"))?;
+    // 新建的子 webview 默认可能夺走主窗口焦点；位置同步后由前端决定是否聚焦。
     Ok(())
 }
 
@@ -343,6 +471,30 @@ fn browser_navigate(app: AppHandle, label: String, url: String, options: Browser
 }
 
 #[tauri::command]
+fn browser_reload(app: AppHandle, label: String) -> Result<(), String> {
+    let webview = app.get_webview(&label).ok_or_else(|| format!("浏览器面板不存在: {label}"))?;
+    webview.reload().map_err(|e| format!("刷新失败: {e}"))
+}
+
+#[tauri::command]
+fn browser_history(app: AppHandle, label: String, direction: String) -> Result<(), String> {
+    let webview = app.get_webview(&label).ok_or_else(|| format!("浏览器面板不存在: {label}"))?;
+    let script = match direction.as_str() {
+        "back" => "window.history.back()",
+        "forward" => "window.history.forward()",
+        "stop" => "window.stop()",
+        _ => return Err(format!("未知历史操作: {direction}")),
+    };
+    webview.eval(script).map_err(|e| format!("操作失败: {e}"))
+}
+
+#[tauri::command]
+fn browser_focus(app: AppHandle, label: String) -> Result<(), String> {
+    let webview = app.get_webview(&label).ok_or_else(|| format!("浏览器面板不存在: {label}"))?;
+    webview.set_focus().map_err(|e| format!("聚焦失败: {e}"))
+}
+
+#[tauri::command]
 fn browser_close(app: AppHandle, label: String) -> Result<(), String> {
     if let Some(webview) = app.get_webview(&label) {
         webview.close().map_err(|e| format!("关闭浏览器面板失败: {e}"))?;
@@ -369,6 +521,9 @@ pub fn run() {
             browser_set_bounds,
             browser_set_visible,
             browser_navigate,
+            browser_reload,
+            browser_history,
+            browser_focus,
             browser_close
         ])
         .setup(|app| {

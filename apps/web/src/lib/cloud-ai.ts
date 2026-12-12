@@ -73,19 +73,37 @@ export interface StreamCloudChatOptions {
   model: string;
   messages: CloudChatMessage[];
   signal?: AbortSignal;
+  /** 落库模式由服务端保存本轮用户消息与完整回答，并以云端历史作为上下文。 */
+  persist?: boolean;
+  conversationId?: string | null;
+  /** 客户端稳定消息 ID：同一文本重试时复用，服务端据此避免重复落库。 */
+  clientMessageId?: string | null;
+  /** 响应头到达即绑定，避免流中断后丢失首个新会话 id。 */
+  onConversationId?: (conversationId: string) => void;
   onDelta: (delta: string) => void;
 }
 
-/** POST /v1/ai/chat/completions（SSE）— 逐块回传增量文本 */
-export async function streamCloudChat(options: StreamCloudChatOptions): Promise<void> {
+/** POST /v1/ai/chat/completions（SSE）— 逐块回传增量文本，并返回云端会话 id。 */
+export async function streamCloudChat(
+  options: StreamCloudChatOptions
+): Promise<{ conversationId: string | null }> {
   const token = await ensureAccessToken();
   const res = await fetch(`${webConfig.cloudApiUrl}/v1/ai/chat/completions`, {
     method: "POST",
     headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-    body: JSON.stringify({ model: options.model, messages: options.messages, stream: true }),
+    body: JSON.stringify({
+      model: options.model,
+      messages: options.messages,
+      stream: true,
+      ...(options.persist ? { persist: true } : {}),
+      ...(options.conversationId ? { conversationId: options.conversationId } : {}),
+      ...(options.clientMessageId ? { clientMessageId: options.clientMessageId } : {})
+    }),
     signal: options.signal
   });
   if (!res.ok) await gatewayError(res, "对话请求失败");
+  const conversationId = res.headers.get("X-Conversation-Id");
+  if (conversationId) options.onConversationId?.(conversationId);
   if (!res.body) throw new Error("对话响应不支持流式输出");
 
   const reader = res.body.getReader();
@@ -113,4 +131,5 @@ export async function streamCloudChat(options: StreamCloudChatOptions): Promise<
       if (typeof delta === "string" && delta) options.onDelta(delta);
     }
   }
+  return { conversationId };
 }

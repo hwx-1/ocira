@@ -228,29 +228,23 @@ Web 浏览器 ──HTTPS Bearer accessToken──▶ ┌───────�
                     [动态插入修复节点] ──> [动态插入复测节点]（最多 2 次）
 ```
 
-专家就是一个 Markdown 文件——frontmatter 声明身份、模型偏好、工具白名单与路由触发词，正文是系统提示词：
+专家就是一个 Markdown 文件——frontmatter 只需声明领域、擅长关键词、能力包与验收清单，正文是系统提示词：
 
 ```markdown
 ---
-id: expert-fullstack-coder
-name: 全栈主力编程专家
-description: 负责阅读项目结构、编写或重构业务代码、修复编译与逻辑 Bug
-modelPreference:
-  tier: coding
-  temperature: 0.2
-allowedTools:
-  - fs.readFile
-  - fs.writeFile
-  - fs.searchCode
-  - git.status
-  - git.diff
-  - task.spawn
-  - task.query
-routingTriggers: [编写代码, 重构, 修复, 实现功能]
+id: expert-frontend-engineer
+name: 前端体验专家
+description: 负责 React、TypeScript、交互与页面性能
+domain: engineering
+skills: [React, TypeScript, CSS, 前端性能, 无障碍]
+capabilities: [code, terminal, git]
+verification: [类型检查通过, 关键交互已验证, 无控制台错误]
 ---
-你是一位精通 TypeScript、React、Node.js 与系统架构的全栈开发专家。
+你是一位注重体验与工程质量的前端工程师。
 ……
 ```
+
+能力包包括 `read`（读取搜索）、`code`（读写）、`terminal`（命令与后台任务）、`git`（差异）、`delegate`（子任务协作）、`computer`（电脑操控）和 `all`（全部工具）；旧版 `allowedTools`、`routingTriggers` 与 `modelPreference` 仍兼容。内置专家覆盖研发、AI 数据、产品设计、经营通用四大领域，支持语义候选排序、桌面端新建/编辑/复制/启停/恢复、Markdown 或 JSON 导入导出。
 
 改文件即热加载（chokidar 监听 `experts/`），也支持在线新建落盘与**技能包插件**安装（文件夹或 zip，含 `plugin.json` 清单，卸载按登记清单清理）。
 

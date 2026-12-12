@@ -112,10 +112,10 @@ export async function claimPairing(params: {
 interface PendingRequest {
   resolve: (value: unknown) => void;
   reject: (error: Error) => void;
-  timer: ReturnType<typeof setTimeout>;
+  timer: ReturnType<typeof setTimeout> | null;
 }
 
-const REQUEST_TIMEOUT_MS = 60_000;
+const REQUEST_TIMEOUT_MS = 120_000;
 const RECONNECT_BASE_MS = 1_000;
 const RECONNECT_MAX_MS = 30_000;
 
@@ -230,10 +230,15 @@ export class RemoteEngineClient {
     const id = newRequestId();
     const plaintext = JSON.stringify({ jsonrpc: "2.0", id, method, params });
     return new Promise<T>((resolve, reject) => {
-      const timer = setTimeout(() => {
+      // 人工审批可能需要用户看屏幕、切到桌面确认；电脑动作与计划审批不套用普通 RPC 超时。
+      const timeout =
+        method.startsWith("computer.remote") || method === "computer.sessionStart" || method === "approval.resolve"
+          ? 0
+          : REQUEST_TIMEOUT_MS;
+      const timer = timeout > 0 ? setTimeout(() => {
         this.pending.delete(id);
         reject(new Error(`${method} 超时`));
-      }, REQUEST_TIMEOUT_MS);
+      }, timeout) : null;
       this.pending.set(id, { resolve: resolve as (value: unknown) => void, reject, timer });
       try {
         this.sendPlaintext(plaintext);

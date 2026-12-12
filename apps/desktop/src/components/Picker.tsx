@@ -9,16 +9,21 @@ interface PickerProps {
   menuClassName?: string;
   /** chip = 带边框的上下文胶囊（输入框上方的上下文行）；缺省为工具条里的无边框胶囊 */
   variant?: "chip";
+  disabled?: boolean;
+  /** 警示态：如「完全访问」使用琥珀色，提示权限已放开 */
+  warning?: boolean;
   children: (close: () => void) => React.ReactNode;
   title?: string;
 }
 
 /** Composer 底部的胶囊选择器 + 上弹菜单（对齐 Codex 输入框工具条交互） */
-export function Picker({ icon, label, alignRight, menuClassName, variant, children, title }: PickerProps) {
+export function Picker({ icon, label, alignRight, menuClassName, variant, disabled, warning, children, title }: PickerProps) {
   const [open, setOpen] = useState(false);
   const trigger = variant === "chip"
     ? `border px-2.5 text-[12px] ${open ? "border-line-strong bg-hover text-fg" : "border-line bg-subtle text-fg-muted hover:bg-hover"}`
-    : open ? "bg-hover text-fg" : "text-fg-muted hover:bg-hover";
+    : warning
+      ? "text-amber hover:bg-amber-bg"
+      : open ? "bg-hover text-fg" : "text-fg-muted hover:bg-hover";
   return (
     <div className="relative" onKeyDown={(event) => {
       if (event.key === "Escape" && open) {
@@ -30,8 +35,9 @@ export function Picker({ icon, label, alignRight, menuClassName, variant, childr
         type="button"
         title={title}
         aria-expanded={open}
+        disabled={disabled}
         onClick={() => setOpen((v) => !v)}
-        className={`flex h-7 min-w-0 max-w-[220px] items-center gap-1.5 rounded-full px-2 text-xs ${trigger}`}
+        className={`flex h-7 min-w-0 max-w-[220px] items-center gap-1.5 rounded-full px-2 text-xs disabled:cursor-default disabled:opacity-50 ${trigger}`}
       >
         {icon}
         <span className="truncate" title={label}>{label}</span>

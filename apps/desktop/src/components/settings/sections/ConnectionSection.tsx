@@ -213,6 +213,13 @@ export function ConnectionSection() {
               onChange={(allowApprovals) => void daemon.update({ remote: { allowApprovals } })}
             />
           </Row>
+          <Row label={t("connection.remoteAllowTerminal")} desc={t("connection.remoteAllowTerminalDesc")}>
+            <Switch
+              checked={remote.allowTerminal}
+              disabled={!connected}
+              onChange={(allowTerminal) => void daemon.update({ remote: { allowTerminal } })}
+            />
+          </Row>
           <Row label={t("connection.remoteAllowedProjects")} desc={t("connection.remoteAllowedProjectsDesc")} stacked>
             <StringList
               items={remote.allowedProjects}

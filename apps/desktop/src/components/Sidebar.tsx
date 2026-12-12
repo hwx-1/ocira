@@ -7,6 +7,7 @@ import {
   ChevronRight,
   ChevronUp,
   Cpu,
+  CircleUserRound,
   Folder,
   FolderPlus,
   GitBranch,
@@ -22,9 +23,10 @@ import {
   X
 } from "lucide-react";
 import type { ConnectionState } from "../lib/daemon-rpc";
-import { canPickFolder, pickFolders } from "../lib/folder-picker";
 import { t, useI18n } from "../lib/i18n";
 import { baseName, relativeTime, type ApprovalItem, type ProjectInfo, type TaskSummary } from "../lib/workspace-types";
+import { ProjectPickerDialog } from "./ProjectPickerDialog";
+import type { SectionId } from "./settings/registry";
 
 interface SidebarProps {
   tasks: TaskSummary[];
@@ -42,8 +44,8 @@ interface SidebarProps {
   onOpenBots: () => void;
   onOpenPlugins: () => void;
   onOpenMemory: () => void;
-  onOpenSettings: () => void;
-  onAddProject: (path: string) => Promise<unknown>;
+  onOpenSettings: (section?: SectionId) => void;
+  onAddProject: (path: string, name?: string) => Promise<unknown>;
   onRemoveProject: (path: string) => Promise<unknown>;
   chatActive: boolean;
   groupsActive: boolean;
@@ -102,9 +104,8 @@ export function Sidebar(props: SidebarProps) {
   // 订阅语言切换（导航文案走 i18n）
   useI18n();
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
-  const [addingProject, setAddingProject] = useState(false);
-  const [projectDraft, setProjectDraft] = useState("");
-  const [projectError, setProjectError] = useState<string | null>(null);
+  const [projectDialogOpen, setProjectDialogOpen] = useState(false);
+  const [projectSaving, setProjectSaving] = useState(false);
   const [accountMenuOpen, setAccountMenuOpen] = useState(false);
   const accountWrapRef = useRef<HTMLDivElement | null>(null);
 
@@ -137,6 +138,8 @@ export function Sidebar(props: SidebarProps) {
   }, [tasks, projects]);
 
   const registeredPaths = useMemo(() => new Set(projects.map((p) => p.path)), [projects]);
+  /** 项目展示名可在添加弹窗里自定义；未登记路径（仅有任务）回落到目录名 */
+  const projectNames = useMemo(() => new Map(projects.map((p) => [p.path, p.name])), [projects]);
 
   const approvalTaskIds = useMemo(() => new Set(approvals.map((a) => a.taskId)), [approvals]);
 
@@ -149,16 +152,18 @@ export function Sidebar(props: SidebarProps) {
     });
   };
 
-  /** 原生文件管理器选择（可多选）：逐个注册为项目 */
-  const addProjectsByPicker = async () => {
-    setProjectError(null);
-    const picked = await pickFolders("添加项目文件夹（可多选）");
-    if (!picked || picked.length === 0) return;
+  const openProjectDialog = () => {
+    setProjectDialogOpen(true);
+  };
+
+  /** 弹窗确认后注册已有文件夹；名称只用于侧栏展示，不改动磁盘目录名。失败由弹窗内展示。 */
+  const confirmProject = async ({ path, name }: { path: string; name: string }) => {
+    setProjectSaving(true);
     try {
-      for (const p of picked) await onAddProject(p);
-      setAddingProject(false);
-    } catch (err) {
-      setProjectError(err instanceof Error ? err.message : String(err));
+      await onAddProject(path, name);
+      setProjectDialogOpen(false);
+    } finally {
+      setProjectSaving(false);
     }
   };
 
@@ -198,45 +203,13 @@ export function Sidebar(props: SidebarProps) {
         <button
           type="button"
           className="flex h-[26px] w-[26px] items-center justify-center rounded-md text-fg-muted hover:bg-hover hover:text-fg"
-          title={canPickFolder ? "添加项目文件夹（可多选）" : "添加项目文件夹"}
-          onClick={() => {
-            if (canPickFolder) {
-              void addProjectsByPicker();
-              return;
-            }
-            setAddingProject((v) => !v);
-            setProjectError(null);
-          }}
+          title={t("projectDialog.addTitle")}
+          aria-label={t("projectDialog.addTitle")}
+          onClick={openProjectDialog}
         >
           <FolderPlus size={13} />
         </button>
       </div>
-
-      {addingProject && !canPickFolder && (
-        <div className="px-2 pb-1.5">
-          <input
-            className="w-full rounded-lg border border-line-strong bg-surface px-2 py-1.5 text-xs text-fg outline-none focus:border-amber-border"
-            autoFocus
-            placeholder="/path/to/project（绝对路径）"
-            value={projectDraft}
-            onChange={(e) => setProjectDraft(e.target.value)}
-            onKeyDown={async (e) => {
-              if (e.key === "Enter" && projectDraft.trim()) {
-                setProjectError(null);
-                try {
-                  await onAddProject(projectDraft.trim());
-                  setProjectDraft("");
-                  setAddingProject(false);
-                } catch (err) {
-                  setProjectError(err instanceof Error ? err.message : String(err));
-                }
-              }
-              if (e.key === "Escape") setAddingProject(false);
-            }}
-          />
-          {projectError && <div className="mt-1 text-[11px] text-red">{projectError}</div>}
-        </div>
-      )}
 
       <div className="min-h-0 flex-1 overflow-y-auto">
         {groups.length === 0 && (
@@ -259,7 +232,7 @@ export function Sidebar(props: SidebarProps) {
                 >
                   {isCollapsed ? <ChevronRight size={13} className="shrink-0" /> : <ChevronDown size={13} className="shrink-0" />}
                   <Folder size={14} className="shrink-0" />
-                  <span className="min-w-0 truncate">{baseName(path)}</span>
+                  <span className="min-w-0 truncate">{projectNames.get(path) || baseName(path)}</span>
                   {extraCount > 0 && (
                     <span
                       className="shrink-0 rounded-full bg-hover px-1 text-[10.5px] text-fg-faint"
@@ -338,12 +311,24 @@ export function Sidebar(props: SidebarProps) {
               <button
                 type="button"
                 role="menuitem"
+                className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[12.5px] text-fg hover:bg-hover"
+                onClick={() => {
+                  setAccountMenuOpen(false);
+                  onOpenSettings("account");
+                }}
+              >
+                <CircleUserRound size={14} className="shrink-0 text-fg-muted" />
+                <span>{t("nav.profile")}</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
                 className={`flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[12.5px] ${
                   settingsActive ? "bg-active text-fg" : "text-fg hover:bg-hover"
                 }`}
                 onClick={() => {
                   setAccountMenuOpen(false);
-                  onOpenSettings();
+                  onOpenSettings("general");
                 }}
               >
                 <Settings size={14} className="shrink-0 text-fg-muted" />
@@ -380,7 +365,8 @@ export function Sidebar(props: SidebarProps) {
           <button
             type="button"
             className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-fg hover:bg-hover"
-            title="账户与个人设置"
+            title="个人主页与设置"
+            onDoubleClick={() => onOpenSettings("account")}
             onClick={() => setAccountMenuOpen((v) => !v)}
           >
             <span className="flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-full bg-active text-[11px] font-semibold text-fg-muted">
@@ -394,6 +380,16 @@ export function Sidebar(props: SidebarProps) {
           </button>
         </div>
       </div>
+
+      <ProjectPickerDialog
+        open={projectDialogOpen}
+        mode="register"
+        busy={projectSaving}
+        onClose={() => {
+          if (!projectSaving) setProjectDialogOpen(false);
+        }}
+        onConfirm={confirmProject}
+      />
     </aside>
   );
 }

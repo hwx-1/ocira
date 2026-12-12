@@ -60,7 +60,7 @@ export function UsageSection() {
         </Row>
         {stats ? (
           <>
-            <div className="mt-3 grid grid-cols-4 gap-2.5">
+            <div className="mt-3 grid grid-cols-2 gap-2.5 lg:grid-cols-4">
               <StatTile value={String(totals!.requests)} label={t("billing.requests")} />
               <StatTile value={totals!.inputTokens.toLocaleString()} label={t("billing.inputTokens")} />
               <StatTile value={totals!.outputTokens.toLocaleString()} label={t("billing.outputTokens")} />

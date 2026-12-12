@@ -138,22 +138,34 @@ export default function LoginScreen() {
     <Screen>
       <KeyboardAvoidingView style={styles.flex} behavior={Platform.OS === "ios" ? "padding" : undefined}>
         <ScrollView contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
-          <Appear style={styles.hero}>
-            <AppMark size={60} />
-            <Text style={[styles.title, { color: theme.text }]}>登录 ocira</Text>
-            <Text style={[styles.subtitle, { color: theme.textSecondary }]}>一个账号通 Web、桌面端与手机端</Text>
-          </Appear>
+          <Appear style={styles.cardWrap}>
+            <View
+              style={[
+                styles.glassCard,
+                {
+                  backgroundColor: theme.bgElevated,
+                  borderColor: theme.border
+                }
+              ]}
+            >
+              <View style={styles.hero}>
+                <AppMark size={56} />
+                <Text style={[styles.title, { color: theme.text }]}>
+                  {step === "code" ? "输入验证码" : "登录 ocira"}
+                </Text>
+                <Text style={[styles.subtitle, { color: theme.textSecondary }]}>
+                  {step === "code" ? `验证码已发送至 ${email.trim()}` : "一个账号通 Web、桌面端与手机端"}
+                </Text>
+              </View>
 
-          {error ? <Banner text={error} tone="red" onDismiss={() => setError(null)} /> : null}
+              {error ? <Banner text={error} tone="red" onDismiss={() => setError(null)} /> : null}
 
-          <Appear delay={80}>
-            <Card variant="plain" style={styles.card}>
               <StepBar step={step} />
 
               {step === "email" ? (
                 <>
                   <Field
-                    label="邮箱"
+                    label="邮箱地址"
                     icon={Mail}
                     value={email}
                     onChangeText={setEmail}
@@ -166,7 +178,7 @@ export default function LoginScreen() {
                     onSubmitEditing={() => void handleSendCode()}
                   />
                   <Button
-                    label="获取验证码"
+                    label="继续"
                     size="lg"
                     onPress={() => void handleSendCode()}
                     loading={busy}
@@ -175,9 +187,6 @@ export default function LoginScreen() {
                 </>
               ) : (
                 <>
-                  <Text style={[styles.hint, { color: theme.textSecondary }]}>
-                    验证码已发送到 {email.trim()}，未注册邮箱验证通过后自动建号。
-                  </Text>
                   <Field
                     label="验证码"
                     icon={KeyRound}
@@ -223,34 +232,40 @@ export default function LoginScreen() {
                   </View>
                 </>
               )}
-            </Card>
-          </Appear>
 
-          {providers.length > 0 && step === "email" ? (
-            <Appear delay={100}>
-              <Card variant="plain" style={styles.oauthCard}>
-                <Text style={[styles.oauthHint, { color: theme.textTertiary }]}>或使用第三方账号</Text>
-                {providers.includes("github") ? (
-                  <Button
-                    label="使用 GitHub 账号继续"
-                    variant="secondary"
-                    icon={GitBranch}
-                    onPress={() => void handleProvider("github")}
-                    disabled={busy}
-                  />
-                ) : null}
-                {providers.includes("google") ? (
-                  <Button
-                    label="使用 Google 账号继续"
-                    variant="secondary"
-                    icon={Globe}
-                    onPress={() => void handleProvider("google")}
-                    disabled={busy}
-                  />
-                ) : null}
-              </Card>
-            </Appear>
-          ) : null}
+              {providers.length > 0 && step === "email" ? (
+                <View style={styles.oauthBlock}>
+                  <View style={styles.dividerRow}>
+                    <View style={[styles.dividerLine, { backgroundColor: theme.border }]} />
+                    <Text style={[styles.oauthHint, { color: theme.textTertiary }]}>或</Text>
+                    <View style={[styles.dividerLine, { backgroundColor: theme.border }]} />
+                  </View>
+                  {providers.includes("google") ? (
+                    <Button
+                      label="使用 Google 账户继续"
+                      variant="secondary"
+                      icon={Globe}
+                      onPress={() => void handleProvider("google")}
+                      disabled={busy}
+                    />
+                  ) : null}
+                  {providers.includes("github") ? (
+                    <Button
+                      label="使用 GitHub 账户继续"
+                      variant="secondary"
+                      icon={GitBranch}
+                      onPress={() => void handleProvider("github")}
+                      disabled={busy}
+                    />
+                  ) : null}
+                </View>
+              ) : null}
+
+              <Text style={[styles.legalFoot, { color: theme.textTertiary }]}>
+                继续即表示同意《服务条款》与《隐私政策》
+              </Text>
+            </View>
+          </Appear>
 
           {__DEV__ ? (
             <Appear delay={140}>
@@ -300,14 +315,23 @@ export default function LoginScreen() {
 
 const styles = StyleSheet.create({
   flex: { flex: 1 },
-  content: { padding: spacing.l, gap: spacing.l, paddingBottom: spacing.xxl },
-  hero: { alignItems: "center", gap: spacing.s, paddingTop: spacing.xxl, paddingBottom: spacing.s },
-  title: { ...typeScale.largeTitle, marginTop: spacing.m },
-  subtitle: { ...typeScale.callout },
-  card: { gap: spacing.m },
+  content: { padding: spacing.l, gap: spacing.l, paddingTop: spacing.xl, paddingBottom: spacing.xxl, flexGrow: 1, justifyContent: "center" },
+  cardWrap: { width: "100%" },
+  glassCard: {
+    borderRadius: 24,
+    borderWidth: StyleSheet.hairlineWidth,
+    padding: spacing.xl,
+    gap: spacing.m
+  },
+  hero: { alignItems: "center", gap: spacing.s, paddingBottom: spacing.xs },
+  title: { fontSize: 26, lineHeight: 32, fontWeight: "700", marginTop: spacing.xs },
+  subtitle: { ...typeScale.footnote, textAlign: "center" },
   hint: { ...typeScale.footnote, lineHeight: 19 },
-  oauthCard: { gap: spacing.s },
+  oauthBlock: { gap: spacing.s, marginTop: spacing.xs },
+  dividerRow: { flexDirection: "row", alignItems: "center", gap: spacing.m, marginVertical: spacing.xs },
+  dividerLine: { flex: 1, height: StyleSheet.hairlineWidth },
   oauthHint: { ...typeScale.caption, textAlign: "center" },
+  legalFoot: { ...typeScale.caption, fontWeight: "400", textAlign: "center", marginTop: spacing.xs },
   serverCard: { gap: spacing.s, paddingVertical: spacing.m },
   serverRow: { flexDirection: "row", alignItems: "center", gap: spacing.s },
   serverText: { ...typeScale.footnote, flex: 1 },

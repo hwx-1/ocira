@@ -1,0 +1,139 @@
+import type { CoreTool } from "ai";
+import { zodToJsonSchema } from "zod-to-json-schema";
+import { daemonDb } from "../db/sqlite.js";
+import { providerRegistry } from "./global.js";
+import type { ProviderMessage, ProviderStreamEvent, ProviderTool } from "./protocol.js";
+
+export interface ProviderTaskRunnerParams {
+  logicalModelId: string;
+  system: string;
+  prompt: string;
+  tools: Record<string, CoreTool>;
+  temperature?: number;
+  taskId: string;
+  abortSignal?: AbortSignal;
+  onText: (delta: string) => void;
+  /** 模型已发出工具调用、宿主尚未执行时触发；此后不能透明切换模型重试。 */
+  onToolCall?: () => void;
+  maxSteps?: number;
+  /** 模型池统一计费时关闭内部记录，避免同一请求写两条 usage。 */
+  recordUsage?: boolean;
+  onUsage?: (usage: NonNullable<Awaited<ReturnType<typeof providerRegistry.generate>>["usage"]>) => void;
+  /** 聊天等已有消息历史的入口可直接传入；缺省使用 prompt 构造单条用户消息。 */
+  messages?: ProviderMessage[];
+}
+
+/**
+ * 第三方 Provider 的最小 Agent 循环：文本增量实时输出，tool-call 完整 JSON 后执行，
+ * 再把 tool 结果作为下一轮消息回传。工具权限仍由各 CoreTool 内部审批/沙箱负责。
+ */
+export async function runProviderTask(params: ProviderTaskRunnerParams): Promise<string> {
+  const messages: ProviderMessage[] = params.messages
+    ? [...params.messages]
+    : [{ role: "user", content: params.prompt }];
+  let fullOutput = "";
+  const maxSteps = params.maxSteps ?? 10;
+  const tools = Object.entries(params.tools).flatMap(([name, tool]): ProviderTool[] => {
+    try {
+      const parameters = tool.parameters
+        ? zodToJsonSchema(tool.parameters as never, { target: "openAi" }) as Record<string, unknown>
+        : { type: "object", properties: {} };
+      return [{ name, description: tool.description, parameters }];
+    } catch {
+      // 不可序列化的工具不能假装可用；其余工具继续，模型收到明确缺失而不是崩溃。
+      return [];
+    }
+  });
+
+  for (let step = 0; step < maxSteps; step++) {
+    if (params.abortSignal?.aborted) throw new Error("任务已取消");
+    const toolCalls: Array<{ id: string; name: string; arguments: string }> = [];
+    let assistantText = "";
+    const onEvent = (event: ProviderStreamEvent) => {
+      if (event.type === "text-delta") {
+        assistantText += event.text;
+        fullOutput += event.text;
+        params.onText(event.text);
+      } else if (event.type === "tool-call") {
+        toolCalls.push({ id: event.id, name: event.name, arguments: event.arguments });
+        params.onToolCall?.();
+      }
+    };
+    const startedAt = Date.now();
+    try {
+      const result = await providerRegistry.generate(params.logicalModelId, {
+        system: params.system,
+        messages,
+        temperature: params.temperature,
+        requestId: `${params.taskId}-step-${step}-${Date.now()}`,
+        tools,
+        signal: params.abortSignal
+      }, onEvent);
+      if (result.usage) {
+        params.onUsage?.(result.usage);
+        if (params.recordUsage !== false) {
+          daemonDb.recordUsage({
+            traceId: params.taskId,
+            expertId: "provider-task",
+            logicalModelId: result.providerId,
+            endpointId: `provider:${result.providerId}`,
+            inputTokens: result.usage.inputTokens,
+            cachedInputTokens: result.usage.cachedInputTokens,
+            outputTokens: result.usage.outputTokens,
+            latencyMs: Date.now() - startedAt,
+            isSuccess: true
+          });
+        }
+      }
+    } catch (error) {
+      if (params.recordUsage !== false) {
+        daemonDb.recordUsage({
+          traceId: params.taskId,
+          expertId: "provider-task",
+          logicalModelId: "provider",
+          endpointId: "provider:unknown",
+          inputTokens: 0,
+          outputTokens: 0,
+          latencyMs: Date.now() - startedAt,
+          isSuccess: false
+        });
+      }
+      throw error;
+    }
+
+    if (toolCalls.length === 0) return fullOutput || assistantText;
+    messages.push({
+      role: "assistant",
+      content: assistantText,
+      toolCalls: toolCalls.map((call) => ({ id: call.id, name: call.name, arguments: call.arguments }))
+    });
+    for (const call of toolCalls) {
+      const tool = params.tools[call.name] ?? params.tools[call.name.replaceAll("_", ".")];
+      if (!tool?.execute) {
+        messages.push({ role: "tool", toolCallId: call.id, content: JSON.stringify({ error: `未知工具 ${call.name}` }) });
+        continue;
+      }
+      let args: unknown;
+      try { args = JSON.parse(call.arguments || "{}"); } catch {
+        messages.push({ role: "tool", toolCallId: call.id, content: JSON.stringify({ error: "工具参数不是合法 JSON" }) });
+        continue;
+      }
+      try {
+        const schema = tool.parameters as { safeParse?: (value: unknown) => { success: boolean; error?: { message: string }; data?: unknown } } | undefined;
+        if (schema?.safeParse) {
+          const parsed = schema.safeParse(args);
+          if (!parsed.success) {
+            messages.push({ role: "tool", toolCallId: call.id, content: JSON.stringify({ error: `工具参数校验失败: ${parsed.error?.message ?? "invalid arguments"}` }) });
+            continue;
+          }
+          args = parsed.data;
+        }
+        const result = await tool.execute(args, { toolCallId: call.id, messages: [], abortSignal: params.abortSignal } as never);
+        messages.push({ role: "tool", toolCallId: call.id, content: typeof result === "string" ? result : JSON.stringify(result).slice(0, 60_000) });
+      } catch (error) {
+        messages.push({ role: "tool", toolCallId: call.id, content: JSON.stringify({ error: error instanceof Error ? error.message : String(error) }) });
+      }
+    }
+  }
+  throw new Error(`Provider 工具调用超过最大步数 ${maxSteps}`);
+}

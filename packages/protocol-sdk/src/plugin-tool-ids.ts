@@ -1,0 +1,41 @@
+import { z } from "zod";
+
+export const BUILTIN_SYSTEM_TOOL_NAMES = [
+  "fs.readFile",
+  "fs.writeFile",
+  "fs.searchCode",
+  "fs.listRoots",
+  "git.diff",
+  "git.status",
+  "pty.execCommand",
+  "job.status",
+  "job.output",
+  "job.kill",
+  "task.spawn",
+  "task.query",
+  "worker.ask",
+  "worker.message",
+  "worker.inbox",
+  "worker.wait",
+  "computer.screenshot",
+  "computer.click",
+  "computer.type",
+  "computer.keys",
+  "computer.scroll"
+] as const;
+
+export const BuiltinSystemToolNameSchema = z.enum(BUILTIN_SYSTEM_TOOL_NAMES);
+export type BuiltinSystemToolName = z.infer<typeof BuiltinSystemToolNameSchema>;
+
+/**
+ * 动态工具使用 类型:来源ID:工具名，例如 mcp:abc123:read_file。
+ * 来源 ID 由 Daemon 对插件记录做稳定哈希，避免直接暴露路径或冒号歧义。
+ */
+export const DynamicToolIdSchema = z.string().regex(
+  /^(mcp|plugin|skill|provider):[a-zA-Z0-9._@/-]{1,100}:[a-zA-Z0-9._/-]{1,160}$/,
+  "动态工具 ID 必须使用 类型:来源ID:工具名 格式"
+);
+export type DynamicToolId = z.infer<typeof DynamicToolIdSchema>;
+
+export const SystemToolNameSchema = z.union([BuiltinSystemToolNameSchema, DynamicToolIdSchema]);
+export type SystemToolName = z.infer<typeof SystemToolNameSchema>;

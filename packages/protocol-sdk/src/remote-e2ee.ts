@@ -24,7 +24,11 @@ export const REMOTE_CAPABILITIES = [
   "remote.events.ack.v1",
   "remote.stream.resume.v1",
   "terminal.mirror.v1",
-  "notifications.remote-push.v1"
+  "notifications.remote-push.v1",
+  "remote.task-control.v1",
+  "remote.computer.v1",
+  "remote.computer.live.v1",
+  "remote.attachments.v1"
 ] as const;
 export type RemoteCapability = (typeof REMOTE_CAPABILITIES)[number];
 

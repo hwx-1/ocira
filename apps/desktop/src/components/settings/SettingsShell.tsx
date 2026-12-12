@@ -1,7 +1,7 @@
-import React, { useMemo, useState } from "react";
-import { Search } from "lucide-react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ArrowLeft, Search, SearchX, X } from "lucide-react";
 import type { CloudSession } from "@myagent/protocol-sdk";
-import { useDaemonSettings } from "../../hooks/useDaemonSettings";
+import type { DaemonSettingsState } from "../../hooks/useDaemonSettings";
 import { usePrefs } from "../../hooks/usePrefs";
 import { t, useI18n } from "../../lib/i18n";
 import type { AccountOverview } from "../../lib/workspace-types";
@@ -9,23 +9,104 @@ import { SettingsProvider } from "./context";
 import { Note } from "./primitives";
 import { GROUPS, SECTIONS, type SectionId } from "./registry";
 
+export const OPEN_SETTINGS_EVENT = "myagent:open-settings";
+
+export interface OpenSettingsDetail {
+  section?: SectionId;
+}
+
+/** 从侧栏账户、个人主页快捷入口或 ⌘, 直接定位到某个设置分区 */
+export function openSettings(section?: SectionId) {
+  window.dispatchEvent(new CustomEvent<OpenSettingsDetail>(OPEN_SETTINGS_EVENT, { detail: { section } }));
+}
+
 interface SettingsShellProps {
   connected: boolean;
+  /** 与 Composer 共用的引擎设置，避免重复请求和状态不同步 */
+  daemon: DaemonSettingsState;
   overview: AccountOverview | null;
   session: CloudSession | null;
+  initialSection?: SectionId;
+  /** 外部打开请求序号：相同分区重复打开时也会响应 */
+  routeNonce?: number;
+  onSectionChange?: (section: SectionId) => void;
+  onBack?: () => void;
   onRefreshLocal: () => void;
   onManageModels: () => void;
   onLogout: () => void;
   onOpenWeb: () => void;
 }
 
-/** Codex 式设置页外壳：左侧 4 组 21 个分区 + 搜索，右侧渲染当前分区 */
+/** Codex 式设置页外壳：个人主页置顶 + 分组导航 + 搜索，右侧渲染当前分区 */
 export function SettingsShell(props: SettingsShellProps) {
-  useI18n();
-  const daemon = useDaemonSettings(props.connected);
+  const { lang } = useI18n();
+  const daemon = props.daemon;
   const { prefs, update } = usePrefs();
-  const [active, setActive] = useState<SectionId>("general");
+  const [active, setActive] = useState<SectionId>(props.initialSection ?? "account");
+  const lastNonce = useRef(props.routeNonce ?? 0);
   const [query, setQuery] = useState("");
+  const [navOpen, setNavOpen] = useState(() => typeof window === "undefined" || window.innerWidth >= 1024);
+  const searchRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    const nonce = props.routeNonce ?? 0;
+    if (nonce === lastNonce.current) return;
+    lastNonce.current = nonce;
+    if (props.initialSection && SECTIONS.some((item) => item.id === props.initialSection)) {
+      setActive(props.initialSection);
+      setQuery("");
+      setNavOpen(false);
+    }
+  }, [props.initialSection, props.routeNonce]);
+
+  const select = useCallback(
+    (section: SectionId) => {
+      if (!SECTIONS.some((item) => item.id === section)) return;
+      setActive(section);
+      setQuery("");
+      setNavOpen(typeof window !== "undefined" && window.innerWidth >= 1024);
+      props.onSectionChange?.(section);
+    },
+    [props.onSectionChange]
+  );
+
+  useEffect(() => {
+    const onOpen = (event: Event) => {
+      const section = (event as CustomEvent<OpenSettingsDetail>).detail?.section;
+      if (section && SECTIONS.some((item) => item.id === section)) select(section);
+    };
+    window.addEventListener(OPEN_SETTINGS_EVENT, onOpen);
+    return () => window.removeEventListener(OPEN_SETTINGS_EVENT, onOpen);
+  }, [select]);
+
+  // 跨越桌面 / 窄屏断点时同步抽屉状态；Esc 可收起窄屏导航
+  useEffect(() => {
+    const media = window.matchMedia("(min-width: 1024px)");
+    const onMedia = (event: MediaQueryListEvent) => setNavOpen(event.matches);
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && navOpen && !media.matches) setNavOpen(false);
+    };
+    media.addEventListener("change", onMedia);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      media.removeEventListener("change", onMedia);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [navOpen]);
+
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "f") {
+        const target = event.target as HTMLElement | null;
+        if (target?.closest("[data-settings-shell]")) {
+          event.preventDefault();
+          searchRef.current?.focus();
+        }
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
 
   const value = useMemo(
     () => ({
@@ -38,9 +119,10 @@ export function SettingsShell(props: SettingsShellProps) {
       onRefreshLocal: props.onRefreshLocal,
       onManageModels: props.onManageModels,
       onLogout: props.onLogout,
-      onOpenWeb: props.onOpenWeb
+      onOpenWeb: props.onOpenWeb,
+      onNavigate: (section: string) => select(section as SectionId)
     }),
-    [daemon, prefs, update, props.connected, props.overview, props.session, props.onRefreshLocal, props.onManageModels, props.onLogout, props.onOpenWeb]
+    [daemon, prefs, update, props.connected, props.overview, props.session, props.onRefreshLocal, props.onManageModels, props.onLogout, props.onOpenWeb, select]
   );
 
   const keyword = query.trim().toLowerCase();
@@ -49,33 +131,87 @@ export function SettingsShell(props: SettingsShellProps) {
       SECTIONS.filter((section) => {
         if (!keyword) return true;
         const label = t(`settings.section.${section.id}`).toLowerCase();
-        return label.includes(keyword) || section.id.toLowerCase().includes(keyword);
+        const keywords = t(`settings.search.${section.id}`).toLowerCase();
+        return label.includes(keyword) || section.id.toLowerCase().includes(keyword) || keywords.includes(keyword);
       }),
-    [keyword]
+    [keyword, lang]
   );
-  const current = visible.find((section) => section.id === active) ?? visible[0] ?? SECTIONS[0];
+  // 搜索时仍渲染当前分区，避免输入关键词导致右侧表单突然跳到第一个结果
+  const current = SECTIONS.find((section) => section.id === active) ?? SECTIONS[0];
 
   return (
     <SettingsProvider value={value}>
-      <div className="flex min-h-0 min-w-0 flex-1 bg-surface">
-        <aside className="flex w-[248px] shrink-0 flex-col border-r border-line bg-sidebar px-2.5 py-3">
-          <div className="mb-2 px-2 text-sm font-semibold text-fg">{t("settings.title")}</div>
+      <div data-settings-shell className="relative flex min-h-0 min-w-0 flex-1 bg-surface">
+        {/* 窄屏导航抽屉的遮罩 */}
+        {navOpen && (
+          <div
+            className="absolute inset-0 z-20 bg-black/25 lg:hidden"
+            onClick={() => setNavOpen(false)}
+            aria-hidden="true"
+          />
+        )}
+        <aside
+          className={`absolute inset-y-0 left-0 z-30 flex w-[252px] shrink-0 flex-col border-r border-line bg-sidebar px-2.5 py-3 transition-transform lg:static lg:z-auto lg:translate-x-0 ${
+            navOpen ? "translate-x-0" : "-translate-x-full"
+          }`}
+        >
+          <div className="mb-2 flex items-center gap-1 px-1">
+            {props.onBack && (
+              <button
+                type="button"
+                onClick={props.onBack}
+                className="flex h-7 w-7 items-center justify-center rounded-lg text-fg-muted hover:bg-hover hover:text-fg"
+                title={t("settings.back")}
+                aria-label={t("settings.back")}
+              >
+                <ArrowLeft size={15} />
+              </button>
+            )}
+            <div className="flex-1 px-1 text-sm font-semibold text-fg">{t("settings.title")}</div>
+            <button
+              type="button"
+              className="flex h-7 w-7 items-center justify-center rounded-lg text-fg-muted hover:bg-hover lg:hidden"
+              onClick={() => setNavOpen(false)}
+              aria-label={t("common.close")}
+            >
+              <X size={15} />
+            </button>
+          </div>
           <div className="relative mb-3 px-1">
             <Search size={13} className="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-fg-faint" />
             <input
-              className="w-full rounded-lg border border-line bg-surface py-1.5 pr-2 pl-7 text-xs text-fg outline-none focus:border-amber-border"
+              ref={searchRef}
+              className="w-full rounded-lg border border-line bg-surface py-1.5 pr-7 pl-7 text-xs text-fg outline-none placeholder:text-fg-faint focus:border-amber-border"
               value={query}
               placeholder={t("settings.search")}
               onChange={(e) => setQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Escape") {
+                  setQuery("");
+                  e.currentTarget.blur();
+                } else if (e.key === "Enter" && visible[0]) {
+                  select(visible[0].id);
+                }
+              }}
             />
+            {query && (
+              <button
+                type="button"
+                className="absolute top-1/2 right-2 flex h-5 w-5 -translate-y-1/2 items-center justify-center rounded text-fg-faint hover:text-fg"
+                onClick={() => setQuery("")}
+                aria-label={t("common.close")}
+              >
+                <X size={12} />
+              </button>
+            )}
           </div>
-          <nav className="min-h-0 flex-1 overflow-y-auto">
+          <nav className="min-h-0 flex-1 overflow-y-auto pb-3" aria-label={t("settings.title")}>
             {GROUPS.map((group) => {
               const items = visible.filter((section) => section.group === group.id);
               if (items.length === 0) return null;
               return (
                 <div key={group.id} className="mb-3">
-                  <div className="mb-1 px-2 text-[11px] text-fg-faint">{t(group.labelKey)}</div>
+                  <div className="mb-1 px-2 text-[10.5px] font-medium text-fg-faint">{t(group.labelKey)}</div>
                   {items.map((section) => {
                     const Icon = section.icon;
                     const selected = section.id === current.id;
@@ -83,25 +219,53 @@ export function SettingsShell(props: SettingsShellProps) {
                       <button
                         key={section.id}
                         type="button"
-                        className={`flex h-8 w-full items-center gap-2 rounded-lg px-2 text-left text-[13px] ${
-                          selected ? "bg-active font-semibold text-fg" : "text-fg hover:bg-hover"
+                        aria-current={selected ? "page" : undefined}
+                        className={`mb-px flex h-8 w-full items-center gap-2 rounded-lg px-2 text-left text-[12.5px] transition-colors ${
+                          selected ? "bg-active font-semibold text-fg" : "text-fg-muted hover:bg-hover hover:text-fg"
                         }`}
-                        onClick={() => setActive(section.id)}
+                        onClick={() => select(section.id)}
                       >
-                        <Icon size={15} className="shrink-0 text-fg-muted" />
+                        <Icon size={14.5} className={`shrink-0 ${selected ? "text-fg" : "text-fg-faint"}`} />
                         <span className="min-w-0 flex-1 truncate">{t(`settings.section.${section.id}`)}</span>
+                        {section.id === "account" && (
+                          <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-green" title={t("settings.profileHint")} />
+                        )}
                       </button>
                     );
                   })}
                 </div>
               );
             })}
-            {visible.length === 0 && <div className="px-2 py-2 text-xs text-fg-faint">{t("common.empty")}</div>}
+            {visible.length === 0 && (
+              <div className="flex flex-col items-center gap-2 px-3 py-8 text-center">
+                <SearchX size={18} className="text-fg-faint" />
+                <div className="text-xs leading-5 text-fg-faint">{t("settings.noResults", { query })}</div>
+                <button type="button" className="text-[11.5px] text-fg-muted underline-offset-2 hover:underline" onClick={() => setQuery("")}>
+                  {t("settings.clearSearch")}
+                </button>
+              </div>
+            )}
           </nav>
+          <div className="border-t border-line px-2 pt-2 text-[10.5px] leading-4 text-fg-faint">
+            {props.overview ? `v${props.overview.device.version}` : t("settings.localOnly")}
+          </div>
         </aside>
 
         <div className="min-h-0 min-w-0 flex-1 overflow-y-auto">
-          <div className="mx-auto max-w-[760px] px-7 py-7">
+          {/* 窄屏：当前分区标题 + 打开导航 */}
+          <div className="sticky top-0 z-10 flex h-11 items-center gap-2 border-b border-line bg-surface/95 px-4 backdrop-blur lg:hidden">
+            <button
+              type="button"
+              onClick={() => setNavOpen(true)}
+              className="rounded-md px-2 py-1 text-xs text-fg-muted hover:bg-hover"
+            >
+              {t("settings.title")}
+            </button>
+            <span className="min-w-0 truncate text-xs font-medium text-fg">
+              / {t(`settings.section.${current.id}`)}
+            </span>
+          </div>
+          <div className="mx-auto w-full max-w-[860px] px-5 py-7 max-sm:px-4 max-sm:py-5 lg:px-8">
             {daemon.error && <Note tone="err">{daemon.error}</Note>}
             <current.Component />
           </div>

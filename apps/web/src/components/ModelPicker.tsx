@@ -166,13 +166,13 @@ export function ModelPicker({ models, selectedModel, onSelect }: ModelPickerProp
                         )}
                         <span
                           className={`block truncate text-[10px] ${
-                            m.free ? "text-emerald-600" : "text-muted-foreground"
+                            m.free ? "text-[color:var(--success-fg)]" : "text-muted-foreground"
                           }`}
                         >
                           {costText(m)}
                         </span>
                       </span>
-                      {m.id === selectedModel && <Check className="h-4 w-4 shrink-0 text-emerald-600" />}
+                      {m.id === selectedModel && <Check className="h-4 w-4 shrink-0 text-[color:var(--success-fg)]" />}
                     </button>
                   ))}
                 </div>

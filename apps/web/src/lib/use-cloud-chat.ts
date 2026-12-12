@@ -1,64 +1,476 @@
 "use client";
 
-import { useCallback, useRef, useState, type ChangeEvent, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type ChangeEvent, type FormEvent } from "react";
+import type { CloudAttachmentView, CloudConversationSummary, CloudHistoryMessage } from "@myagent/protocol-sdk";
+import { cloudApi } from "./cloud-api";
 import { streamCloudChat } from "./cloud-ai";
 
 export interface CloudChatMessage {
   id: string;
-  role: "user" | "assistant";
+  role: "user" | "assistant" | "system";
   content: string;
   /** 实际应答的模型 id（来自云网关目录） */
-  modelId?: string;
+  modelId?: string | null;
+  createdAt?: number;
+  attachments?: CloudAttachmentView[];
+  /** 本地乐观消息；服务端历史回来后会被稳定 id 替换。 */
+  pending?: boolean;
 }
 
 let seq = 0;
-const nextId = () => `m${Date.now().toString(36)}${(seq++).toString(36)}`;
+const nextId = () => `local-${Date.now().toString(36)}-${(seq++).toString(36)}`;
 
-/** 网页端对话状态：只走云网关，不接触任何本机引擎 / 设备 */
-export function useCloudChat(modelId: string) {
+function toChatMessage(message: CloudHistoryMessage): CloudChatMessage {
+  return {
+    id: message.id,
+    role: message.role,
+    content: message.content,
+    modelId: message.modelId,
+    createdAt: message.createdAt,
+    attachments: message.attachments,
+    pending: false
+  };
+}
+
+function errorMessage(err: unknown, fallback: string): string {
+  return err instanceof Error && err.message ? err.message : fallback;
+}
+
+function isAbortError(err: unknown): boolean {
+  return err instanceof DOMException ? err.name === "AbortError" : err instanceof Error && err.name === "AbortError";
+}
+
+function abortableDelay(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(new DOMException("已取消", "AbortError"));
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      window.clearTimeout(timer);
+      signal.removeEventListener("abort", onAbort);
+      reject(new DOMException("已取消", "AbortError"));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+/** 合并最新一页云端历史，同时保留已经向前加载的旧消息和尚未落库的流式回答。 */
+function mergeLatestPage(
+  current: CloudChatMessage[],
+  incoming: CloudChatMessage[],
+  optimisticUserId: string,
+  assistantId: string,
+  answerPersisted: boolean,
+  knownServerIds: Set<string>
+): CloudChatMessage[] {
+  const incomingIds = new Set(incoming.map((message) => message.id));
+  const older = current.filter(
+    (message) => message.id !== optimisticUserId && !message.pending && !incomingIds.has(message.id)
+  );
+  const merged = [...older, ...incoming];
+
+  const optimisticUser = current.find((message) => message.id === optimisticUserId && message.pending);
+  const optimisticSaved = Boolean(
+    optimisticUser &&
+      incoming.some(
+        (message) =>
+          message.role === "user" &&
+          message.content === optimisticUser.content &&
+          !knownServerIds.has(message.id)
+      )
+  );
+  if (optimisticUser && !optimisticSaved) {
+    merged.push(optimisticUser);
+  }
+  if (!answerPersisted) {
+    const assistant = current.find((message) => message.id === assistantId);
+    if (assistant && !merged.some((message) => message.id === assistant.id)) merged.push(assistant);
+  }
+
+  const seen = new Set<string>();
+  return merged.filter((message) => {
+    if (seen.has(message.id)) return false;
+    seen.add(message.id);
+    return true;
+  });
+}
+
+/** 网页端对话状态：云端会话列表、历史分页、续聊与流式生成。 */
+export function useCloudChat(modelId: string, signedIn = false) {
   const [messages, setMessages] = useState<CloudChatMessage[]>([]);
   const [input, setInput] = useState("");
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<Error | null>(null);
 
-  const abortRef = useRef<AbortController | null>(null);
+  const [conversations, setConversations] = useState<CloudConversationSummary[]>([]);
+  const [archivedConversations, setArchivedConversations] = useState<CloudConversationSummary[]>([]);
+  const [activeConversationId, setActiveConversationId] = useState<string | null>(null);
+  const [loadingConversations, setLoadingConversations] = useState(false);
+  const [loadingMoreConversations, setLoadingMoreConversations] = useState(false);
+  const [hasMoreConversations, setHasMoreConversations] = useState(false);
+  const [loadingArchived, setLoadingArchived] = useState(false);
+  const [loadingHistory, setLoadingHistory] = useState(false);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const [hasMoreHistory, setHasMoreHistory] = useState(false);
+  const [historyError, setHistoryError] = useState<{ message: string; scope: "initial" | "older" } | null>(null);
+  const [conversationsError, setConversationsError] = useState<string | null>(null);
+
+  const mountedRef = useRef(true);
+  const authRef = useRef(signedIn);
+  authRef.current = signedIn;
+
   const messagesRef = useRef<CloudChatMessage[]>(messages);
   messagesRef.current = messages;
   const modelRef = useRef(modelId);
   modelRef.current = modelId;
 
-  const run = useCallback(async (history: CloudChatMessage[]) => {
-    const model = modelRef.current;
-    if (!model) {
-      setError(new Error("请先选择一个模型"));
-      return;
-    }
-    const assistantId = nextId();
-    setMessages([...history, { id: assistantId, role: "assistant", content: "", modelId: model }]);
-    setIsLoading(true);
-    setError(null);
+  const activeIdRef = useRef<string | null>(null);
+  const epochRef = useRef(0);
+  const runIdRef = useRef(0);
+  const runRef = useRef<{ id: number; epoch: number; controller: AbortController } | null>(null);
+  const loadingRunRef = useRef(false);
 
-    const controller = new AbortController();
-    abortRef.current = controller;
+  const historyAbortRef = useRef<AbortController | null>(null);
+  const loadingHistoryRef = useRef(false);
+  const loadingOlderRef = useRef(false);
+  const nextHistoryCursorRef = useRef<string | null>(null);
+
+  const listSeqRef = useRef(0);
+  const listCursorRef = useRef<string | null>(null);
+  const archivedSeqRef = useRef(0);
+
+  const refreshConversations = useCallback(async (options: { silent?: boolean } = {}) => {
+    if (!authRef.current) return;
+    const seq = ++listSeqRef.current;
+    if (!options.silent) setLoadingConversations(true);
+    setConversationsError(null);
     try {
-      await streamCloudChat({
-        model,
-        messages: history.map(({ role, content }) => ({ role, content })),
-        signal: controller.signal,
-        onDelta: (delta) =>
-          setMessages((prev) => prev.map((m) => (m.id === assistantId ? { ...m, content: m.content + delta } : m)))
-      });
+      const page = await cloudApi.historyConversations({ limit: 50 });
+      if (!mountedRef.current || seq !== listSeqRef.current || !authRef.current) return;
+      setConversations(page.conversations);
+      setHasMoreConversations(page.hasMore);
+      listCursorRef.current = page.nextCursor;
     } catch (err) {
-      if (!controller.signal.aborted) {
-        setError(err instanceof Error ? err : new Error(String(err)));
-        // 半句话都没生成时不要留下空气泡
-        setMessages((prev) => prev.filter((m) => m.id !== assistantId || m.content.length > 0));
-      }
+      if (!mountedRef.current || seq !== listSeqRef.current || !authRef.current) return;
+      setConversationsError(errorMessage(err, "云端会话列表加载失败"));
     } finally {
-      setIsLoading(false);
-      abortRef.current = null;
+      if (mountedRef.current && seq === listSeqRef.current) {
+        setLoadingConversations(false);
+        setLoadingMoreConversations(false);
+      }
     }
   }, []);
+
+  const loadMoreConversations = useCallback(async () => {
+    const cursor = listCursorRef.current;
+    if (!authRef.current || !cursor || loadingMoreConversations || loadingConversations) return;
+    const seq = listSeqRef.current;
+    setLoadingMoreConversations(true);
+    try {
+      const page = await cloudApi.historyConversations({ limit: 50, cursor });
+      if (!mountedRef.current || seq !== listSeqRef.current || !authRef.current) return;
+      setConversations((prev) => {
+        const known = new Set(prev.map((item) => item.id));
+        return [...prev, ...page.conversations.filter((item) => !known.has(item.id))];
+      });
+      setHasMoreConversations(page.hasMore);
+      listCursorRef.current = page.nextCursor;
+    } catch (err) {
+      if (mountedRef.current && seq === listSeqRef.current) {
+        setConversationsError(errorMessage(err, "更早会话加载失败"));
+      }
+    } finally {
+      if (mountedRef.current && seq === listSeqRef.current) setLoadingMoreConversations(false);
+    }
+  }, [loadingConversations, loadingMoreConversations]);
+
+  const refreshArchivedConversations = useCallback(async () => {
+    if (!authRef.current) return;
+    const seq = ++archivedSeqRef.current;
+    setLoadingArchived(true);
+    try {
+      const page = await cloudApi.historyConversations({ limit: 50, archived: true });
+      if (!mountedRef.current || seq !== archivedSeqRef.current || !authRef.current) return;
+      setArchivedConversations(page.conversations);
+    } catch (err) {
+      if (mountedRef.current && seq === archivedSeqRef.current && authRef.current) {
+        setConversationsError(errorMessage(err, "归档会话加载失败"));
+      }
+    } finally {
+      if (mountedRef.current && seq === archivedSeqRef.current) setLoadingArchived(false);
+    }
+  }, []);
+
+  const resetChat = useCallback(() => {
+    epochRef.current += 1;
+    runIdRef.current += 1;
+    runRef.current?.controller.abort();
+    runRef.current = null;
+    historyAbortRef.current?.abort();
+    historyAbortRef.current = null;
+
+    activeIdRef.current = null;
+    loadingRunRef.current = false;
+    loadingHistoryRef.current = false;
+    loadingOlderRef.current = false;
+    nextHistoryCursorRef.current = null;
+
+    setActiveConversationId(null);
+    setMessages([]);
+    setInput("");
+    setError(null);
+    setIsLoading(false);
+    setLoadingHistory(false);
+    setLoadingOlder(false);
+    setHasMoreHistory(false);
+    setHistoryError(null);
+  }, []);
+
+  const selectConversation = useCallback(async (conversationId: string) => {
+    if (!authRef.current || !conversationId) return;
+
+    const epoch = ++epochRef.current;
+    runIdRef.current += 1;
+    runRef.current?.controller.abort();
+    runRef.current = null;
+    historyAbortRef.current?.abort();
+
+    activeIdRef.current = conversationId;
+    nextHistoryCursorRef.current = null;
+    loadingRunRef.current = false;
+    loadingHistoryRef.current = true;
+    loadingOlderRef.current = false;
+
+    setActiveConversationId(conversationId);
+    setMessages([]);
+    setInput("");
+    setError(null);
+    setIsLoading(false);
+    setLoadingHistory(true);
+    setLoadingOlder(false);
+    setHasMoreHistory(false);
+    setHistoryError(null);
+
+    const controller = new AbortController();
+    historyAbortRef.current = controller;
+    try {
+      const page = await cloudApi.historyMessages(conversationId, { limit: 100, signal: controller.signal });
+      if (!mountedRef.current || epoch !== epochRef.current || activeIdRef.current !== conversationId) return;
+      setMessages(page.messages.map(toChatMessage));
+      setHasMoreHistory(page.hasMore);
+      nextHistoryCursorRef.current = page.nextCursor;
+    } catch (err) {
+      if (!mountedRef.current || epoch !== epochRef.current || isAbortError(err)) return;
+      if (activeIdRef.current === conversationId) {
+        setHistoryError({ message: errorMessage(err, "云端历史加载失败"), scope: "initial" });
+      }
+    } finally {
+      if (mountedRef.current && epoch === epochRef.current) {
+        loadingHistoryRef.current = false;
+        setLoadingHistory(false);
+        if (historyAbortRef.current === controller) historyAbortRef.current = null;
+      }
+    }
+  }, []);
+
+  const loadOlder = useCallback(async () => {
+    const conversationId = activeIdRef.current;
+    const cursor = nextHistoryCursorRef.current;
+    if (
+      !conversationId ||
+      !cursor ||
+      loadingOlderRef.current ||
+      loadingHistoryRef.current ||
+      loadingRunRef.current
+    ) {
+      return;
+    }
+    const epoch = epochRef.current;
+    loadingOlderRef.current = true;
+    setLoadingOlder(true);
+    try {
+      const page = await cloudApi.historyMessages(conversationId, { limit: 100, before: cursor });
+      if (
+        !mountedRef.current ||
+        epoch !== epochRef.current ||
+        activeIdRef.current !== conversationId
+      ) {
+        return;
+      }
+      setHistoryError(null);
+      const older = page.messages.map(toChatMessage);
+      setMessages((prev) => {
+        const known = new Set(prev.map((message) => message.id));
+        return [...older.filter((message) => !known.has(message.id)), ...prev];
+      });
+      setHasMoreHistory(page.hasMore);
+      nextHistoryCursorRef.current = page.nextCursor;
+    } catch (err) {
+      if (mountedRef.current && epoch === epochRef.current && activeIdRef.current === conversationId) {
+        setHistoryError({ message: errorMessage(err, "更早消息加载失败"), scope: "older" });
+      }
+    } finally {
+      if (mountedRef.current && epoch === epochRef.current) {
+        loadingOlderRef.current = false;
+        setLoadingOlder(false);
+      }
+    }
+  }, []);
+
+  const renameConversation = useCallback(async (conversationId: string, title: string) => {
+    const normalized = title.trim();
+    if (!normalized) throw new Error("会话标题不能为空");
+    await cloudApi.renameConversation(conversationId, normalized);
+    const update = (item: CloudConversationSummary) => (item.id === conversationId ? { ...item, title: normalized } : item);
+    setConversations((prev) => prev.map(update));
+    setArchivedConversations((prev) => prev.map(update));
+  }, []);
+
+  const archiveConversation = useCallback(
+    async (conversationId: string, archived = true) => {
+      await cloudApi.archiveConversation(conversationId, archived);
+      if (archived && activeIdRef.current === conversationId) resetChat();
+      setConversations((prev) => prev.filter((item) => item.id !== conversationId));
+      setArchivedConversations((prev) => prev.filter((item) => item.id !== conversationId));
+      void refreshConversations({ silent: true });
+      void refreshArchivedConversations();
+    },
+    [refreshArchivedConversations, refreshConversations, resetChat]
+  );
+
+  const deleteConversation = useCallback(
+    async (conversationId: string) => {
+      await cloudApi.deleteConversation(conversationId);
+      if (activeIdRef.current === conversationId) resetChat();
+      setConversations((prev) => prev.filter((item) => item.id !== conversationId));
+      setArchivedConversations((prev) => prev.filter((item) => item.id !== conversationId));
+      void refreshConversations({ silent: true });
+      void refreshArchivedConversations();
+    },
+    [refreshArchivedConversations, refreshConversations, resetChat]
+  );
+
+  const startRun = useCallback(
+    async (text: string, optimisticUserId: string) => {
+      const model = modelRef.current;
+      if (!model) {
+        setError(new Error("请先选择一个模型"));
+        return;
+      }
+      if (loadingRunRef.current || loadingHistoryRef.current || !authRef.current) return;
+
+      const epoch = epochRef.current;
+      const targetConversationId = activeIdRef.current;
+      const knownServerIds = new Set(
+        messagesRef.current.filter((message) => !message.pending).map((message) => message.id)
+      );
+      const assistantId = nextId();
+      const controller = new AbortController();
+      const runId = ++runIdRef.current;
+      runRef.current = { id: runId, epoch, controller };
+      loadingRunRef.current = true;
+      setIsLoading(true);
+      setError(null);
+      setHistoryError(null);
+      setMessages((prev) => [...prev, { id: assistantId, role: "assistant", content: "", modelId: model, pending: true }]);
+
+      const bindConversation = (conversationId: string | null) => {
+        if (!conversationId || epoch !== epochRef.current || !mountedRef.current) return;
+        if (!activeIdRef.current) {
+          activeIdRef.current = conversationId;
+          setActiveConversationId(conversationId);
+        }
+        void refreshConversations({ silent: true });
+      };
+
+      try {
+        const result = await streamCloudChat({
+          model,
+          // persist 模式只取最后一条 user；完整上下文由服务端从云端历史读取。
+          messages: [{ role: "user", content: text }],
+          persist: true,
+          conversationId: targetConversationId,
+          // 乐观用户消息 id 在重试时复用，作为服务端幂等键，避免网络重试产生重复用户消息。
+          clientMessageId: optimisticUserId,
+          signal: controller.signal,
+          onConversationId: bindConversation,
+          onDelta: (delta) => {
+            if (runRef.current?.id !== runId || epoch !== epochRef.current) return;
+            setMessages((prev) => prev.map((message) => (message.id === assistantId ? { ...message, content: message.content + delta } : message)));
+          }
+        });
+        bindConversation(result.conversationId);
+        const serverConversationId = result.conversationId || activeIdRef.current;
+
+        // 助手消息在服务端流结束后异步落库；短暂轮询，成功后用稳定历史 id 替换乐观消息。
+        if (serverConversationId && !controller.signal.aborted && epoch === epochRef.current) {
+          const delays = [350, 500, 800];
+          for (let attempt = 0; attempt < delays.length; attempt += 1) {
+            await abortableDelay(delays[attempt], controller.signal);
+            if (epoch !== epochRef.current) return;
+            let page: CloudHistoryMessage[];
+            try {
+              const historyPage = await cloudApi.historyMessages(serverConversationId, {
+                limit: 100,
+                signal: controller.signal
+              });
+              page = historyPage.messages;
+            } catch (err) {
+              if (isAbortError(err)) throw err;
+              break; // 历史补拉失败不影响已生成的回答，保留下方流式内容。
+            }
+            if (epoch !== epochRef.current) return;
+
+            let savedUserIndex = -1;
+            for (let index = page.length - 1; index >= 0; index -= 1) {
+              const message = page[index];
+              if (message.role === "user" && message.content === text && !knownServerIds.has(message.id)) {
+                savedUserIndex = index;
+                break;
+              }
+            }
+            const answerPersisted =
+              savedUserIndex >= 0 &&
+              page
+                .slice(savedUserIndex + 1)
+                .some((message) => message.role === "assistant" && Boolean(message.content.trim()));
+            const incoming = page.map(toChatMessage);
+            setMessages((current) =>
+              mergeLatestPage(current, incoming, optimisticUserId, assistantId, answerPersisted, knownServerIds)
+            );
+            if (answerPersisted) break;
+            if (attempt === delays.length - 1) {
+              // 异步落库仍未可见：保留流式回答，下次打开会话会重新读取云端权威历史。
+              break;
+            }
+          }
+        }
+        void refreshConversations({ silent: true });
+      } catch (err) {
+        if (runRef.current?.id !== runId || epoch !== epochRef.current) return;
+        if (!controller.signal.aborted) {
+          setError(new Error(errorMessage(err, "模型服务暂时不可用")));
+        }
+        // 不自动重试，也不额外调用接口保存用户消息：服务端已在请求开始时落库。
+        setMessages((prev) =>
+          prev.filter((message) => message.id !== assistantId || message.content.length > 0)
+        );
+        void refreshConversations({ silent: true });
+      } finally {
+        if (mountedRef.current && runRef.current?.id === runId) {
+          runRef.current = null;
+          loadingRunRef.current = false;
+          setIsLoading(false);
+        }
+      }
+    },
+    [refreshConversations]
+  );
 
   const handleInputChange = useCallback((e: ChangeEvent<HTMLTextAreaElement>) => {
     setInput(e.target.value);
@@ -68,33 +480,115 @@ export function useCloudChat(modelId: string) {
     async (e?: FormEvent) => {
       e?.preventDefault();
       const text = input.trim();
-      if (!text || isLoading) return;
+      if (!text || loadingRunRef.current || loadingHistoryRef.current || !authRef.current) return;
+      if (!modelRef.current) {
+        setError(new Error("请先选择一个模型"));
+        return;
+      }
       setInput("");
-      const history: CloudChatMessage[] = [...messagesRef.current, { id: nextId(), role: "user", content: text }];
-      setMessages(history);
-      await run(history);
+      const optimisticUser: CloudChatMessage = {
+        id: nextId(),
+        role: "user",
+        content: text,
+        createdAt: Date.now(),
+        pending: true
+      };
+      setMessages((prev) => [...prev, optimisticUser]);
+      await startRun(text, optimisticUser.id);
     },
-    [input, isLoading, run]
+    [input, startRun]
   );
 
   const reload = useCallback(() => {
+    if (loadingRunRef.current || loadingHistoryRef.current) return;
     const current = messagesRef.current;
-    const lastUserIndex = current.map((m) => m.role).lastIndexOf("user");
-    if (lastUserIndex < 0 || isLoading) return;
+    const lastUserIndex = current.map((message) => message.role).lastIndexOf("user");
+    if (lastUserIndex < 0) {
+      // 没有可重发的消息时，重试按钮用于重新加载失败的历史页。
+      if (activeIdRef.current) void selectConversation(activeIdRef.current);
+      return;
+    }
     const history = current.slice(0, lastUserIndex + 1);
+    const lastUser = history[lastUserIndex];
     setMessages(history);
-    void run(history);
-  }, [isLoading, run]);
+    setError(null);
+    void startRun(lastUser.content, lastUser.id);
+  }, [selectConversation, startRun]);
 
   const stop = useCallback(() => {
-    abortRef.current?.abort();
+    runRef.current?.controller.abort();
   }, []);
 
-  const clear = useCallback(() => {
-    abortRef.current?.abort();
-    setMessages([]);
-    setError(null);
+  const newConversation = useCallback(() => {
+    resetChat();
+  }, [resetChat]);
+
+  // 登录后拉取首屏；退出或凭证失效时使所有在途请求失效并清空网页内云端数据。
+  useEffect(() => {
+    authRef.current = signedIn;
+    if (!signedIn) {
+      listSeqRef.current += 1;
+      archivedSeqRef.current += 1;
+      setConversations([]);
+      setArchivedConversations([]);
+      setConversationsError(null);
+      setHasMoreConversations(false);
+      setLoadingConversations(false);
+      setLoadingMoreConversations(false);
+      setLoadingArchived(false);
+      listCursorRef.current = null;
+      resetChat();
+      return;
+    }
+    void refreshConversations();
+  }, [signedIn, refreshConversations, resetChat]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      epochRef.current += 1;
+      runRef.current?.controller.abort();
+      historyAbortRef.current?.abort();
+    };
   }, []);
 
-  return { messages, input, handleInputChange, handleSubmit, isLoading, stop, error, reload, clear };
+  const activeConversation =
+    conversations.find((item) => item.id === activeConversationId) ??
+    archivedConversations.find((item) => item.id === activeConversationId) ??
+    null;
+
+  return {
+    messages,
+    input,
+    handleInputChange,
+    handleSubmit,
+    isLoading,
+    stop,
+    error,
+    reload,
+    clear: newConversation,
+    conversations,
+    archivedConversations,
+    activeConversation,
+    activeConversationId,
+    loadingConversations,
+    loadingMoreConversations,
+    hasMoreConversations,
+    loadingArchived,
+    conversationsError,
+    loadingHistory,
+    loadingOlder,
+    hasMoreHistory,
+    historyError,
+    loadOlder,
+    loadMoreConversations,
+    refreshConversations,
+    refreshArchivedConversations,
+    selectConversation,
+    newConversation,
+    renameConversation,
+    archiveConversation,
+    deleteConversation
+  };
 }

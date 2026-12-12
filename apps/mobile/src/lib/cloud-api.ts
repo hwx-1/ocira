@@ -3,7 +3,20 @@ import { fetch as streamingFetch } from "expo/fetch";
 import { createUtf8StreamDecoder } from "./bytes";
 import { createSseParser } from "./sse";
 import { prefs, secure } from "./storage";
-import { CLOUD_ERRORS, type ChatWireMessage, type CloudModel, type CloudSession, type CloudUser } from "./types";
+import {
+  CLOUD_ERRORS,
+  type ChatBillingOverview,
+  type ChatMemoryItem,
+  type CloudConversationPage,
+  type CloudConversationSummary,
+  type CloudMessagePage,
+  type CloudModel,
+  type CloudSession,
+  type CloudTaskDetail,
+  type CloudTaskEventPage,
+  type CloudTaskPage,
+  type CloudUser
+} from "./types";
 
 /**
  * 云网关客户端：账号 REST（/v1/auth/*）+ OpenAI 兼容云网关（/v1/ai/*）。
@@ -56,6 +69,15 @@ function safeJson(text: string): Record<string, unknown> | null {
   } catch {
     return null;
   }
+}
+
+function historyQuery(params: Record<string, string | number | boolean | null | undefined>): string {
+  const search = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== undefined && value !== null && value !== "") search.set(key, String(value));
+  }
+  const text = search.toString();
+  return text ? `?${text}` : "";
 }
 
 function errorFrom(status: number, json: Record<string, unknown> | null): RpcError {
@@ -127,6 +149,15 @@ export class CloudApi {
 
   public async me(): Promise<CloudUser> {
     return await this.authedRequest<CloudUser>("GET", "/v1/auth/me");
+  }
+
+  /** 更新昵称并同步内存/安全存储中的 session，所有页面立即生效。 */
+  public async updateDisplayName(displayName: string): Promise<CloudUser> {
+    const user = await this.authedRequest<CloudUser>("PATCH", "/v1/auth/me", {
+      body: { displayName }
+    });
+    if (this.session) await this.persist({ ...this.session, user });
+    return user;
   }
 
   public async logout(): Promise<void> {
@@ -203,14 +234,18 @@ export class CloudApi {
 
   /**
    * 流式对话：POST /v1/ai/chat/completions（SSE 透传，data 行内含 delta.content）。
-   * signal 触发后立即放弃当前流。
+   * 落库模式：只发本轮用户消息，历史、记忆注入与消息落库都由网关负责。
+   * 返回本次使用的会话 id（新建会话时由响应头带回）。
    */
   public async streamChat(params: {
     model: string;
-    messages: ChatWireMessage[];
+    conversationId?: string | null;
+    message: string;
+    /** 本地稳定消息 id：重试复用，服务端据此避免重复落库。 */
+    clientMessageId?: string | null;
     signal?: AbortSignal;
     onDelta: (text: string) => void;
-  }): Promise<void> {
+  }): Promise<{ conversationId: string | null }> {
     const token = await this.validAccessToken();
     let response: Response;
     try {
@@ -221,7 +256,14 @@ export class CloudApi {
           Accept: "text/event-stream",
           Authorization: `Bearer ${token}`
         },
-        body: JSON.stringify({ model: params.model, messages: params.messages, stream: true }),
+        body: JSON.stringify({
+          model: params.model,
+          messages: [{ role: "user", content: params.message }],
+          stream: true,
+          persist: true,
+          ...(params.conversationId ? { conversationId: params.conversationId } : {}),
+          ...(params.clientMessageId ? { clientMessageId: params.clientMessageId } : {})
+        }),
         signal: params.signal
       });
     } catch (err) {
@@ -233,6 +275,7 @@ export class CloudApi {
       const text = await response.text().catch(() => "");
       throw errorFrom(response.status, safeJson(text));
     }
+    const conversationId = response.headers.get("x-conversation-id");
     const body = response.body;
     if (!body) throw new RpcError(-32603, "响应没有事件流");
 
@@ -268,6 +311,170 @@ export class CloudApi {
       }
     }
     if (failure) throw failure;
+    return { conversationId };
+  }
+
+  // ---------- 云端会话历史（桌面上行 + 云端对话） ----------
+
+  public async fetchConversationPage(options: {
+    limit?: number;
+    archived?: boolean;
+    cursor?: string | null;
+  } = {}): Promise<CloudConversationPage> {
+    const result = await this.authedRequest<Partial<CloudConversationPage>>(
+      "GET",
+      `/v1/history/conversations${historyQuery({
+        limit: options.limit ?? 50,
+        archived: options.archived === true,
+        cursor: options.cursor
+      })}`
+    );
+    return {
+      conversations: result.conversations ?? [],
+      hasMore: result.hasMore === true,
+      nextCursor: result.nextCursor ?? null
+    };
+  }
+
+  /** @deprecated 兼容旧调用；新代码请使用 fetchConversationPage 以支持归档与翻页。 */
+  public async fetchConversations(): Promise<CloudConversationSummary[]> {
+    return (await this.fetchConversationPage()).conversations;
+  }
+
+  public async fetchMessagePage(
+    conversationId: string,
+    options: { limit?: number; before?: string | null } = {}
+  ): Promise<CloudMessagePage> {
+    const result = await this.authedRequest<Partial<CloudMessagePage>>(
+      "GET",
+      `/v1/history/conversations/${encodeURIComponent(conversationId)}/messages${historyQuery({
+        limit: options.limit ?? 100,
+        before: options.before
+      })}`
+    );
+    return {
+      conversationId: result.conversationId,
+      messages: result.messages ?? [],
+      hasMore: result.hasMore === true,
+      nextCursor: result.nextCursor ?? null
+    };
+  }
+
+  /** @deprecated 仅返回最近一页；长会话请使用 fetchMessagePage 的 before 游标。 */
+  public async fetchConversationMessages(conversationId: string) {
+    return (await this.fetchMessagePage(conversationId)).messages;
+  }
+
+  public async updateConversation(
+    conversationId: string,
+    patch: { title?: string; archived?: boolean }
+  ): Promise<void> {
+    await this.authedRequest("PATCH", `/v1/history/conversations/${encodeURIComponent(conversationId)}`, {
+      body: patch
+    });
+  }
+
+  public async renameConversation(conversationId: string, title: string): Promise<void> {
+    await this.updateConversation(conversationId, { title });
+  }
+
+  public async setConversationArchived(conversationId: string, archived: boolean): Promise<void> {
+    await this.updateConversation(conversationId, { archived });
+  }
+
+  public async deleteConversation(conversationId: string): Promise<void> {
+    await this.authedRequest("DELETE", `/v1/history/conversations/${encodeURIComponent(conversationId)}`);
+  }
+
+  // ---------- 云端任务历史（只读；实时控制仍走 RemoteEngineClient） ----------
+
+  public async fetchCloudTasks(options: {
+    limit?: number;
+    deviceId?: string;
+    archived?: boolean;
+    cursor?: string | null;
+  } = {}): Promise<CloudTaskPage> {
+    const result = await this.authedRequest<Partial<CloudTaskPage>>(
+      "GET",
+      `/v1/history/tasks${historyQuery({
+        limit: options.limit ?? 50,
+        deviceId: options.deviceId,
+        archived: options.archived === true,
+        cursor: options.cursor
+      })}`
+    );
+    return {
+      tasks: result.tasks ?? [],
+      hasMore: result.hasMore === true,
+      nextCursor: result.nextCursor ?? null
+    };
+  }
+
+  public async fetchCloudTask(deviceId: string, taskId: string): Promise<CloudTaskDetail> {
+    return await this.authedRequest<CloudTaskDetail>(
+      "GET",
+      `/v1/history/tasks/${encodeURIComponent(deviceId)}/${encodeURIComponent(taskId)}`
+    );
+  }
+
+  public async fetchCloudTaskEvents(
+    deviceId: string,
+    taskId: string,
+    options: { limit?: number; beforeSeq?: number | null } = {}
+  ): Promise<CloudTaskEventPage> {
+    const result = await this.authedRequest<Partial<CloudTaskEventPage>>(
+      "GET",
+      `/v1/history/tasks/${encodeURIComponent(deviceId)}/${encodeURIComponent(taskId)}/events${historyQuery({
+        limit: options.limit ?? 200,
+        beforeSeq: options.beforeSeq
+      })}`
+    );
+    return {
+      events: result.events ?? [],
+      hasMore: result.hasMore === true,
+      nextBeforeSeq: result.nextBeforeSeq ?? null,
+      lastSeq: result.lastSeq ?? null
+    };
+  }
+
+  /** 附件相对路径补全当前云网关；OSS/CDN 绝对签名 URL 原样返回。 */
+  public resolveHistoryAssetUrl(url: string): string {
+    if (/^https?:\/\//i.test(url)) return url;
+    if (url.startsWith("//")) return `https:${url}`;
+    return `${this.baseUrl}${url.startsWith("/") ? "" : "/"}${url}`;
+  }
+
+  public async fetchMemories(): Promise<{ memories: ChatMemoryItem[]; memoryEnabled: boolean }> {
+    const json = await this.authedRequest<{ memories?: ChatMemoryItem[]; memoryEnabled?: boolean }>(
+      "GET",
+      "/v1/chat/memories"
+    );
+    return { memories: json.memories ?? [], memoryEnabled: json.memoryEnabled !== false };
+  }
+
+  public async deleteMemory(memoryId: string): Promise<void> {
+    await this.authedRequest("DELETE", `/v1/chat/memories/${encodeURIComponent(memoryId)}`);
+  }
+
+  /** 清空全部记忆条目（保留对话历史） */
+  public async clearMemories(): Promise<void> {
+    await this.authedRequest("DELETE", "/v1/chat/memories");
+  }
+
+  public async setMemoryEnabled(enabled: boolean): Promise<boolean> {
+    const json = await this.authedRequest<{ memoryEnabled?: boolean }>("PUT", "/v1/chat/prefs", {
+      body: { memoryEnabled: enabled }
+    });
+    return json.memoryEnabled !== false;
+  }
+
+  /** 清空该账号在云端的全部会话与记忆 */
+  public async clearChatData(): Promise<void> {
+    await this.authedRequest("DELETE", "/v1/chat/data");
+  }
+
+  public async fetchBillingOverview(): Promise<ChatBillingOverview> {
+    return await this.authedRequest<ChatBillingOverview>("GET", "/v1/billing/overview");
   }
 
   // ---------- Token 管理 ----------

@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Settings2, ShieldAlert, Sparkles } from "lucide-react";
-import type { LogicalModel, TaskModelOption } from "@myagent/protocol-sdk";
+import type { GitStatusResult, LogicalModel, TaskModelOption } from "@myagent/protocol-sdk";
 import { daemonRpc } from "../lib/daemon-rpc";
 import { currentTheme, languageLabel, languageOf, moveModel, releaseModel, type EditorTheme } from "../lib/monaco-setup";
 import { MODEL_GROUPS, modelUnavailableReason, taskModelName, taskModelSummary } from "../lib/task-models";
@@ -33,8 +33,16 @@ const SIDEBAR_WIDTH_KEY = "myagent.editor.sidebarWidth";
 interface FilesViewProps {
   projects: ProjectInfo[];
   disabled: boolean;
-  /** 切到别的视图时隐藏但不卸载：保住标签页与未保存草稿 */
+  /** 兼容旧调用：由外部控制 display:none；RightDock 内通常使用 visible */
   hidden?: boolean;
+  /** 当前是否为右侧 Dock 的活动标签：隐藏时暂停快捷键，恢复时重排 Monaco */
+  visible?: boolean;
+  /** 窄右栏模式：精简工具条、默认收窄文件树 */
+  docked?: boolean;
+  /** Git / 完整审阅页请求打开的文件（nonce 用于重复打开同一路径） */
+  openRequest?: { path: string; nonce: number } | null;
+  /** 右栏最大化 / 恢复由外壳提供 */
+  onExpand?: () => void;
   /** 引擎提议的文件改动（fs.writeFile 审批） */
   proposals?: FileProposal[];
   resolving?: Record<string, "approve" | "reject">;
@@ -99,6 +107,10 @@ export function FilesView({
   projects,
   disabled,
   hidden,
+  visible = true,
+  docked = false,
+  openRequest,
+  onExpand,
   proposals,
   resolving,
   onResolveProposal,
@@ -119,12 +131,15 @@ export function FilesView({
       return 264;
     }
   });
+  // 默认保留文件树（与竞品右栏一致），用户可随时收起给 Monaco 留空间
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const dragRef = useRef<{ startX: number; startWidth: number } | null>(null);
   const [activeRoot, setActiveRoot] = useState<string>(projects[0]?.path ?? defaultRoot ?? "");
   const [tree, setTree] = useState<Record<string, FsEntry[]>>({});
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [loadingDir, setLoadingDir] = useState<string | null>(null);
+  const [showHidden, setShowHidden] = useState(false);
+  const [gitStatus, setGitStatus] = useState<GitStatusResult | null>(null);
 
   const [tabs, setTabs] = useState<OpenFile[]>([]);
   const [activePath, setActivePath] = useState<string | null>(null);
@@ -230,20 +245,27 @@ export function FilesView({
     return list;
   }, [projects, extraRoots, defaultRoot]);
 
-  // 任务切换 / 首次连上引擎后补默认根
+  // 当前任务切换工作区时跟随到新 root；用户手动引入的附加根仍保留在下拉列表里
+  const previousDefaultRoot = useRef(defaultRoot);
   useEffect(() => {
+    if (defaultRoot && defaultRoot !== previousDefaultRoot.current && roots.includes(defaultRoot)) {
+      setActiveRoot(defaultRoot);
+    }
+    previousDefaultRoot.current = defaultRoot;
     if (!activeRoot) setActiveRoot(roots[0] ?? "");
-  }, [roots, activeRoot]);
+  }, [roots, activeRoot, defaultRoot]);
 
   const flash = (msg: string) => {
     setNotice(msg);
     window.setTimeout(() => setNotice(null), 2400);
   };
 
-  const loadDir = useCallback(async (dir: string) => {
+  const showHiddenRef = useRef(showHidden);
+  showHiddenRef.current = showHidden;
+  const loadDir = useCallback(async (dir: string, hidden = showHiddenRef.current) => {
     setLoadingDir(dir);
     try {
-      const entries = await daemonRpc.request<FsEntry[]>("fs.list", { path: dir });
+      const entries = await daemonRpc.request<FsEntry[]>("fs.list", { path: dir, showHidden: hidden });
       setTree((prev) => ({ ...prev, [dir]: entries }));
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -252,11 +274,75 @@ export function FilesView({
     }
   }, []);
 
+  /** 隐藏文件开关：重载根目录和所有已展开目录，保留展开状态 */
+  const toggleHiddenFiles = () => {
+    const next = !showHidden;
+    setShowHidden(next);
+    if (activeRoot) void loadDir(activeRoot, next);
+    for (const dir of expanded) if (dir !== activeRoot) void loadDir(dir, next);
+  };
+
+  const refreshGitStatus = useCallback(async () => {
+    if (!activeRoot || disabled) {
+      setGitStatus(null);
+      return;
+    }
+    try {
+      const next = await daemonRpc.request<GitStatusResult>("git.status", { cwd: activeRoot });
+      // 多根工作区可能选中的是子目录：优先使用引擎返回的真实 repoRoot 拼接路径
+      setGitStatus({ ...next, repoRoot: next.repoRoot || activeRoot });
+    } catch {
+      // 普通目录 / 无 Git 仓库：文件树仍正常使用，不显示错误条
+      setGitStatus(null);
+    }
+  }, [activeRoot, disabled]);
+
+  const gitByPath = useMemo(() => {
+    const map = new Map<string, string>();
+    if (!gitStatus) return map;
+    for (const file of gitStatus.files) {
+      map.set(joinPath(gitStatus.repoRoot, file.path), file.status);
+      // 当前树可能是仓库子目录：仅当变更位于该子目录时，去掉子目录前缀再映射一次
+      if (activeRoot && activeRoot !== gitStatus.repoRoot) {
+        const rootRel = relToRoot(activeRoot, gitStatus.repoRoot).replace(/\\/g, "/");
+        const filePath = file.path.replace(/\\/g, "/");
+        const prefix = `${rootRel.replace(/\/$/, "")}/`;
+        if (rootRel !== activeRoot && filePath.startsWith(prefix)) {
+          map.set(joinPath(activeRoot, filePath.slice(prefix.length)), file.status);
+        }
+      }
+    }
+    return map;
+  }, [gitStatus, activeRoot]);
+
+  const gitStatusFor = useCallback((entryPath: string, isDir: boolean): string | undefined => {
+    const direct = gitByPath.get(entryPath);
+    if (direct || !isDir) return direct;
+    // 引擎只返回变更文件：目录状态取其任一后代，便于折叠目录时仍能看到改动
+    const prefix = entryPath.replace(/[/\\]+$/, "") + (entryPath.includes("\\") ? "\\" : "/");
+    for (const [path, status] of gitByPath) if (path.startsWith(prefix)) return status;
+    return undefined;
+  }, [gitByPath]);
+
   // 引擎连上（或换了根目录）后加载目录：首次挂载时引擎可能还没连上，
   // 之前只按 tree 是否已有缓存判断，连上后不会补拉，文件树会一直空着
   useEffect(() => {
     if (!disabled && activeRoot) void loadDir(activeRoot);
   }, [disabled, activeRoot, loadDir]);
+
+  useEffect(() => {
+    void refreshGitStatus();
+  }, [refreshGitStatus]);
+
+  // Agent 落盘 / 提交后同步文件树的 Git 装饰；其他窗口的 git.changed 也走同一入口
+  useEffect(() => {
+    const off = daemonRpc.onEvent((ev) => {
+      if (ev.type === "git.changed" || ev.type === "task.finished" || ev.type === "worktree.changed") {
+        void refreshGitStatus();
+      }
+    });
+    return off;
+  }, [refreshGitStatus]);
 
   // 主题跟随外壳（设置页切换 / 系统深浅色）
   useEffect(() => {
@@ -294,6 +380,7 @@ export function FilesView({
       if (String(ev.type ?? "") !== "fs.changed") return;
       const changed = String(ev.path ?? "");
       if (!changed) return;
+      void refreshGitStatus();
       setTree((prev) => {
         for (const dir of Object.keys(prev)) if (isInside(changed, dir)) void loadDir(dir);
         return prev;
@@ -303,7 +390,7 @@ export function FilesView({
       if (changed === activePathRef.current && !tab.dirty) void reloadPath(changed, false);
       else setTabs((prev) => prev.map((t) => (t.path === changed ? { ...t, stale: true } : t)));
     });
-  }, [loadDir, reloadPath]);
+  }, [loadDir, reloadPath, refreshGitStatus]);
 
   /** 新提议自动打开审阅（每个 approvalId 只强开一次）；提议消失后退出审阅 */
   useEffect(() => {
@@ -386,6 +473,41 @@ export function FilesView({
     setActivePath(path);
     if (tab?.stale) void reloadPath(path, false);
   };
+
+  // Git / 变更审阅页请求「在编辑器打开」：常驻挂载时组件不会重新执行 props 初始化，
+  // 因此通过窗口事件把绝对路径送进来；openFile 自身会复用已打开标签。
+  const openFileRef = useRef<(path: string) => void>(() => {});
+  useEffect(() => {
+    openFileRef.current = (filePath: string) => {
+      if (!filePath) return;
+      const root = activeRoot || defaultRoot;
+      if (root && !filePath.startsWith(root)) {
+        setExtraRoots((prev) => (prev.includes(root) ? prev : [...prev, root]));
+        setActiveRoot(root);
+      }
+      void openFile(filePath);
+    };
+  }, [activeRoot, defaultRoot, openFile]);
+  useEffect(() => {
+    const onOpen = (event: Event) => {
+      const detail = (event as CustomEvent<{ path?: string }>).detail;
+      if (detail?.path) openFileRef.current(detail.path);
+    };
+    window.addEventListener("myagent:open-file", onOpen);
+    return () => window.removeEventListener("myagent:open-file", onOpen);
+  }, []);
+
+  // 新的 Git / 审阅页打开请求：即使 FilesView 一直挂载也能收到
+  useEffect(() => {
+    if (openRequest?.path) openFileRef.current(openRequest.path);
+  }, [openRequest]);
+
+  // 从其它 Dock 标签切回：容器从 display:none 恢复，Monaco 需要重新测量尺寸
+  useEffect(() => {
+    if (!visible) return;
+    const frame = requestAnimationFrame(() => editorRef.current?.layout());
+    return () => cancelAnimationFrame(frame);
+  }, [visible, docked, sidebarOpen, activePath]);
 
   const closeTab = (path: string) => {
     const tab = tabsRef.current.find((t) => t.path === path);
@@ -515,7 +637,7 @@ export function FilesView({
         return true;
       }
     },
-    !hidden
+    !hidden && visible
   );
 
   const dirtyPaths = useMemo(() => new Set(tabs.filter((t) => t.dirty).map((t) => t.path)), [tabs]);
@@ -616,11 +738,11 @@ export function FilesView({
   );
 
   return (
-    <div className="flex h-full min-h-0 flex-1" style={hidden ? { display: "none" } : undefined}>
+    <div className="flex h-full min-h-0 min-w-0 flex-1" style={hidden ? { display: "none" } : undefined}>
       {sidebarOpen && (
         <>
           <EditorSidebar
-            width={sidebarWidth}
+            width={docked ? Math.min(sidebarWidth, 240) : sidebarWidth}
             roots={roots}
             activeRoot={activeRoot}
             onSelectRoot={setActiveRoot}
@@ -630,6 +752,9 @@ export function FilesView({
             activePath={reviewProposal ? null : activePath}
             dirtyPaths={dirtyPaths}
             openPaths={openPaths}
+            gitStatusFor={gitStatusFor}
+            showHidden={showHidden}
+            onToggleHidden={toggleHiddenFiles}
             disabled={disabled}
             creating={creating}
             createName={createName}
@@ -677,7 +802,7 @@ export function FilesView({
           </button>
         )}
 
-        <EditorToolbar
+        {(!reviewProposal || !docked) && <EditorToolbar
           filePath={activeTab && !reviewProposal ? activeTab.path : null}
           displayPath={activeTab ? relToRoot(activeTab.path, activeRoot || parentDir(activeTab.path)) : ""}
           dirty={dirty}
@@ -685,6 +810,10 @@ export function FilesView({
           truncated={Boolean(activeTab?.truncated)}
           sizeLabel={activeTab ? `${activeTab.size}b · ${relativeTime(activeTab.mtime)}` : ""}
           reviewing={Boolean(reviewProposal)}
+          compact={docked}
+          onExpand={onExpand}
+          onShowTree={() => setSidebarOpen(true)}
+          treeOpen={sidebarOpen}
           renaming={renaming}
           renameName={renameName}
           deleteArmed={deleteArmed}
@@ -709,12 +838,14 @@ export function FilesView({
           onOpenExternal={() => void doOpenExternal()}
           onOpenAi={openAi}
           onSave={() => void saveValue(editorRef.current?.getValue() ?? activeTab?.content ?? "")}
-        />
+        />}
 
         <div className="relative min-h-0 flex-1">
           {reviewProposal ? (
             <ProposalReview
               proposal={reviewProposal}
+              compact={docked}
+              active={visible}
               theme={theme}
               disabled={disabled}
               busy={resolving?.[reviewProposal.approvalId]}
@@ -748,6 +879,8 @@ export function FilesView({
               aiShortcut={AI_SHORTCUT_LABEL}
               onPickFolder={() => void pickFolder()}
               onQuickOpen={() => setQuickOpen(true)}
+              onShowTree={() => setSidebarOpen(true)}
+              treeOpen={sidebarOpen}
             />
           )}
 

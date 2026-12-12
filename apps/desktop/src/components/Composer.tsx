@@ -1,13 +1,14 @@
 import React, { useEffect, useRef, useState } from "react";
-import { ArrowUp, Bot, Folder, FolderPlus, GitBranch, Loader2, Mic, Monitor, Settings2, Sparkles, Square, X } from "lucide-react";
-import type { ExpertConfig, LogicalModel, TaskModelOption, UsageStats } from "@myagent/protocol-sdk";
+import { ArrowUp, Bot, Folder, FolderPlus, GitBranch, Loader2, Mic, Monitor, Settings2, ShieldAlert, ShieldCheck, Sparkles, Square, X } from "lucide-react";
+import type { ExpertConfig, LogicalModel, SandboxMode, TaskModelOption, UsageStats } from "@myagent/protocol-sdk";
 import { MODEL_GROUPS, modelUnavailableReason, taskModelName, taskModelSummary } from "../lib/task-models";
 import { usePrefs } from "../hooks/usePrefs";
 import { daemonRpc } from "../lib/daemon-rpc";
-import { canPickFolder, pickFolders } from "../lib/folder-picker";
 import { t } from "../lib/i18n";
 import { getVoiceState, startRecording, stopRecording, subscribeVoice, type VoiceState } from "../lib/voice";
 import { baseName } from "../lib/workspace-types";
+import { filterExperts, groupExpertsByDomain } from "../lib/expert-groups";
+import { ProjectPickerDialog } from "./ProjectPickerDialog";
 import { MenuItem, Picker } from "./Picker";
 
 export interface PendingAttachment {
@@ -25,8 +26,8 @@ export interface ComposerProps {
   placeholder: string;
   workspace: string;
   onWorkspaceChange: (v: string) => void;
-  /** 未选项目目录时的兜底目录（设置页「项目外任务目录」），仅用于提示文案 */
-  fallbackWorkspace?: string;
+  /** 将选中的文件夹注册到侧栏项目列表（名称可自定义，不改动磁盘目录名） */
+  onRegisterProject?: (path: string, name?: string) => Promise<unknown>;
   /** 附加根：与主目录共同访问的其它本机文件夹（各自独立 Git 仓库，直接访问原目录） */
   extraRoots?: string[];
   onExtraRootsChange?: (roots: string[]) => void;
@@ -46,6 +47,9 @@ export interface ComposerProps {
   taskId?: string | null;
   isolation: "local" | "worktree";
   onIsolationChange: (v: "local" | "worktree") => void;
+  /** 当前沙箱权限档位（引擎全局设置，对后续任务与命令立即生效） */
+  sandboxMode: SandboxMode;
+  onSandboxModeChange: (mode: SandboxMode) => void;
   branchName?: string | null;
   /** followUp 模式下任务是否执行中：执行中显示停止键 */
   running?: boolean;
@@ -70,7 +74,7 @@ export function Composer(props: ComposerProps) {
     placeholder,
     workspace,
     onWorkspaceChange,
-    fallbackWorkspace,
+    onRegisterProject,
     extraRoots = [],
     onExtraRootsChange,
     recentWorkspaces,
@@ -87,6 +91,8 @@ export function Composer(props: ComposerProps) {
     taskId,
     isolation,
     onIsolationChange,
+    sandboxMode,
+    onSandboxModeChange,
     branchName,
     running,
     onStop,
@@ -100,13 +106,15 @@ export function Composer(props: ComposerProps) {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const { prefs } = usePrefs();
   const sendShortcut = prefs.sendShortcut;
-  const [pathDraft, setPathDraft] = useState(workspace);
   const [dragOver, setDragOver] = useState(false);
   const [contextTokens, setContextTokens] = useState<number | null>(null);
   const [voiceState, setVoiceState] = useState<VoiceState>(getVoiceState());
   const [voiceError, setVoiceError] = useState<string | null>(null);
   /** 点击缩略图预览大图时的附件 id（Esc / 点击遮罩关闭） */
   const [previewId, setPreviewId] = useState<string | null>(null);
+  /** 「选择项目目录」弹窗；确认期间禁用关闭，避免重复注册 */
+  const [projectDialogOpen, setProjectDialogOpen] = useState(false);
+  const [projectSaving, setProjectSaving] = useState(false);
 
   // 语音输入：订阅录音状态；热键识别结果通过事件注入（别的输入框有焦点时不抢）
   const latest = useRef({ value, onChange });
@@ -165,10 +173,6 @@ export function Composer(props: ComposerProps) {
   }, [prefs.showContextUsage, taskId, disabled, running]);
 
   useEffect(() => {
-    setPathDraft(workspace);
-  }, [workspace]);
-
-  useEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
     const resize = () => {
@@ -208,21 +212,21 @@ export function Composer(props: ComposerProps) {
     (!running || (mode === "followUp" && Boolean(queueWhileRunning))) &&
     (value.trim().length > 0 || attachments.length > 0);
 
-  /** 原生多选：未选主目录时第一个作为主目录，其余作为附加根；已选主目录则全部作为附加根 */
-  const browseFolders = async () => {
-    const picked = await pickFolders();
-    if (!picked || picked.length === 0) return;
-    const unique = [...new Set(picked.map((p) => p.trim()).filter(Boolean))];
-    if (!workspace.trim()) {
-      onWorkspaceChange(unique[0]);
-      onExtraRootsChange?.(unique.slice(1));
-      return;
+  /** 弹窗确认：未选主目录时作为主目录，否则加入附加根；同时注册到侧栏项目 */
+  const confirmProjectFolder = async ({ path, name }: { path: string; name: string }) => {
+    setProjectSaving(true);
+    try {
+      await onRegisterProject?.(path, name);
+      const primary = workspace.trim();
+      if (!primary) {
+        onWorkspaceChange(path);
+      } else if (primary !== path && !extraRoots.includes(path)) {
+        onExtraRootsChange?.([...extraRoots, path]);
+      }
+      setProjectDialogOpen(false);
+    } finally {
+      setProjectSaving(false);
     }
-    const next = [...extraRoots];
-    for (const p of unique) {
-      if (p !== workspace.trim() && !next.includes(p)) next.push(p);
-    }
-    onExtraRootsChange?.(next);
   };
 
   /** 移除根目录：移除主目录时由剩余第一个附加根顶替 */
@@ -244,13 +248,6 @@ export function Composer(props: ComposerProps) {
     onExtraRootsChange?.(primary ? [primary, ...rest] : rest);
   };
 
-  const workspaceHint = mode !== "new"
-    ? null
-    : workspace.trim()
-      ? t("composer.workspaceHint.run", { name: baseName(workspace) })
-      : fallbackWorkspace?.trim()
-        ? t("composer.workspaceHint.fallback", { name: baseName(fallbackWorkspace) })
-        : t("composer.workspaceHint.home");
   const showExtraRootRisk = mode === "new" && isolation === "worktree" && extraRoots.length > 0;
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
@@ -276,10 +273,30 @@ export function Composer(props: ComposerProps) {
     }
   };
 
-  const expertLabel = expertId ? experts.find((x) => x.id === expertId)?.name ?? expertId : "自动匹配专家";
+  const expertLabel = expertId ? experts.find((x) => x.id === expertId)?.name ?? expertId : "智能路由";
+  const [expertQuery, setExpertQuery] = useState("");
+  const expertGroups = groupExpertsByDomain(filterExperts(experts, expertQuery));
+  const routeCandidate = !expertId && value.trim().length >= 4
+    ? (() => {
+        const needle = value.toLowerCase();
+        return experts
+          .map((expert) => ({
+            expert,
+            hits: expert.skills.filter((skill) => skill.length >= 2 && needle.includes(skill.toLowerCase())).length
+          }))
+          .filter((item) => item.hits > 0)
+          .sort((a, b) => b.hits - a.hits)[0]?.expert;
+      })()
+    : undefined;
   const modelLabel = modelId
     ? (selectedModel ? taskModelName(selectedModel) : models.find((m) => m.id === modelId)?.displayName ?? modelName ?? "已选模型")
     : "Auto";
+  const permissionOptions: Array<{ value: SandboxMode; label: string; desc: string }> = [
+    { value: "read-only", label: t("general.permission.readOnly"), desc: t("composer.permission.readOnlyDesc") },
+    { value: "workspace-write", label: t("general.permission.workspaceWrite"), desc: t("composer.permission.workspaceWriteDesc") },
+    { value: "full-access", label: t("general.permission.fullAccess"), desc: t("composer.permission.fullAccessDesc") }
+  ];
+  const permissionLabel = permissionOptions.find((option) => option.value === sandboxMode)?.label ?? t("general.permission.workspaceWrite");
 
   return (
     <div
@@ -369,19 +386,20 @@ export function Composer(props: ComposerProps) {
             {(close) => (
               <div className="p-1">
                 <div className="px-2 pt-1 pb-1.5 text-[11px] text-fg-faint">{t("composer.workspaceRoots")}</div>
-                {canPickFolder && (
-                  <button
-                    type="button"
-                    className="mb-1 flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[12.5px] text-fg hover:bg-hover"
-                    onClick={() => void browseFolders()}
-                  >
-                    <FolderPlus size={13} className="shrink-0 text-fg-faint" />
-                    <span className="min-w-0 flex-1">
-                      <span className="block truncate">{t("composer.pickFolder")}</span>
-                      <span className="block truncate text-[11px] text-fg-faint">{t("composer.pickFolderHint")}</span>
-                    </span>
-                  </button>
-                )}
+                <button
+                  type="button"
+                  className="mb-1 flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[12.5px] text-fg hover:bg-hover"
+                  onClick={() => {
+                    close();
+                    setProjectDialogOpen(true);
+                  }}
+                >
+                  <FolderPlus size={13} className="shrink-0 text-fg-faint" />
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate">{t("composer.pickFolder")}</span>
+                    <span className="block truncate text-[11px] text-fg-faint">{t("composer.pickFolderHint")}</span>
+                  </span>
+                </button>
                 {workspace.trim() && (
                   <div className="flex items-center gap-1 rounded-lg bg-active px-2 py-1.5 text-[12.5px] text-fg">
                     <Folder size={13} className="shrink-0 text-fg-faint" />
@@ -425,21 +443,6 @@ export function Composer(props: ComposerProps) {
                     </button>
                   </div>
                 ))}
-                {!canPickFolder && (
-                  <input
-                    className="mt-1 mb-1 w-full rounded-lg border border-line-strong bg-surface px-2 py-1.5 text-xs text-fg outline-none focus:border-amber-border"
-                    value={pathDraft}
-                    autoFocus
-                    placeholder="/path/to/project"
-                    onChange={(e) => setPathDraft(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" && pathDraft.trim()) {
-                        onWorkspaceChange(pathDraft.trim());
-                        close();
-                      }
-                    }}
-                  />
-                )}
                 {recentWorkspaces.length > 0 && <div className="px-2 pt-1.5 pb-1 text-[11px] text-fg-faint">{t("composer.recentProjects")}</div>}
                 {recentWorkspaces.map((p) => (
                   <MenuItem
@@ -450,7 +453,6 @@ export function Composer(props: ComposerProps) {
                     selected={p === workspace}
                     onClick={() => {
                       onWorkspaceChange(p);
-                      setPathDraft(p);
                       close();
                     }}
                   />
@@ -477,30 +479,48 @@ export function Composer(props: ComposerProps) {
             </button>
           </span>
         ))}
-        <Picker variant="chip" icon={<Bot size={13} />} label={expertLabel} title="选择执行专家">
+        <Picker variant="chip" icon={<Bot size={13} />} label={expertLabel} title="选择执行专家" menuClassName="w-[360px] max-w-[calc(100vw-32px)]">
           {(close) => (
             <>
+              <div className="sticky top-0 z-10 bg-surface px-1 pb-1.5">
+                <input
+                  autoFocus
+                  value={expertQuery}
+                  onChange={(e) => setExpertQuery(e.target.value)}
+                  placeholder="搜索专家、领域或技能"
+                  className="h-8 w-full rounded-lg border border-line bg-subtle px-2.5 text-xs text-fg outline-none focus:border-amber-border"
+                />
+              </div>
               <MenuItem
-                primary="自动匹配专家"
-                sub="由主控按任务语义路由"
+                primary="智能路由"
+                sub={routeCandidate ? `本地候选：${routeCandidate.name}，最终由主控规划` : "由主控结合任务语义和专家特长选择"}
                 selected={!expertId}
+                icon={<Sparkles size={13} className="text-amber" />}
                 onClick={() => {
                   onExpertChange("");
+                  setExpertQuery("");
                   close();
                 }}
               />
-              {experts.map((ex) => (
-                <MenuItem
-                  key={ex.id}
-                  primary={ex.name}
-                  sub={ex.description}
-                  selected={ex.id === expertId}
-                  onClick={() => {
-                    onExpertChange(ex.id);
-                    close();
-                  }}
-                />
+              {expertGroups.map((group) => (
+                <div key={group.domain}>
+                  <div className="px-2 pb-0.5 pt-2 text-[10.5px] font-semibold tracking-wide text-fg-faint">{group.label}</div>
+                  {group.experts.map((ex) => (
+                    <MenuItem
+                      key={ex.id}
+                      primary={ex.name}
+                      sub={ex.skills.slice(0, 3).join(" · ") || ex.description}
+                      selected={ex.id === expertId}
+                      onClick={() => {
+                        onExpertChange(ex.id);
+                        setExpertQuery("");
+                        close();
+                      }}
+                    />
+                  ))}
+                </div>
               ))}
+              {expertGroups.length === 0 && <div className="px-2 py-4 text-center text-[11.5px] text-fg-faint">没有匹配的专家</div>}
             </>
           )}
         </Picker>
@@ -517,6 +537,36 @@ export function Composer(props: ComposerProps) {
         onPaste={handlePaste}
       />
       <div className="mt-2 flex items-center gap-1">
+        <Picker
+          icon={sandboxMode === "full-access" ? <ShieldAlert size={13} /> : <ShieldCheck size={13} />}
+          label={permissionLabel}
+          title={t("composer.permissionTitle")}
+          disabled={disabled}
+          warning={sandboxMode === "full-access"}
+          menuClassName="min-w-[280px]"
+        >
+          {(close) => (
+            <>
+              <div className="px-2 pt-1 pb-1.5 text-[11px] text-fg-faint">{t("composer.permissionHint")}</div>
+              {permissionOptions.map((option) => (
+                <MenuItem
+                  key={option.value}
+                  icon={option.value === "full-access"
+                    ? <ShieldAlert size={13} className="shrink-0 text-amber" />
+                    : <ShieldCheck size={13} className="shrink-0 text-fg-faint" />}
+                  primary={option.label}
+                  sub={option.desc}
+                  selected={option.value === sandboxMode}
+                  onClick={() => {
+                    onSandboxModeChange(option.value);
+                    close();
+                  }}
+                />
+              ))}
+            </>
+          )}
+        </Picker>
+
         {mode === "new" && (
           <Picker
             icon={<GitBranch size={13} />}
@@ -662,10 +712,18 @@ export function Composer(props: ComposerProps) {
           </button>
         )}
       </div>
-      {workspaceHint && !disabled && <p className="mt-1 px-1 text-[11.5px] text-fg-faint" role="status">{workspaceHint}</p>}
       {showExtraRootRisk && !disabled && <p className="mt-1 px-1 text-[11.5px] text-amber" role="status">{t("composer.extraRootRisk")}</p>}
       {modelIssue && !disabled && !running && <p className="mt-1 px-1 text-[11.5px] text-fg-muted" role="status">{modelIssue}</p>}
       {voiceError && <p className="mt-1 px-1 text-[11.5px] text-red" role="status">{voiceError}</p>}
+      <ProjectPickerDialog
+        open={projectDialogOpen}
+        mode="select"
+        busy={projectSaving}
+        onClose={() => {
+          if (!projectSaving) setProjectDialogOpen(false);
+        }}
+        onConfirm={confirmProjectFolder}
+      />
     </div>
   );
 }

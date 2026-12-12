@@ -1,0 +1,876 @@
+import React from "react";
+import {
+  Bot, Check, ChevronRight, Clock3, Copy, ExternalLink, FileText, Globe2, KeyRound,
+  Loader2, MailWarning, Play, Plus, RefreshCw, RotateCcw, Save, ShieldCheck, Square,
+  Trash2, Webhook, X
+} from "lucide-react";
+import type { ExpertConfig, LogicalModel } from "@myagent/protocol-sdk";
+import type { BotInfo, BotAutomation, BotRun, ProjectInfo } from "../lib/workspace-types";
+import type { CollabApi } from "../hooks/useCollab";
+import { useI18n, type Language } from "../lib/i18n";
+
+const INPUT = "w-full rounded-lg border border-line-strong bg-surface px-2.5 py-1.5 text-xs text-fg outline-none focus:border-amber-border disabled:opacity-50";
+const BTN = "inline-flex shrink-0 items-center justify-center gap-1.5 rounded-full border border-line px-3 py-1.5 text-[12px] font-medium text-fg-muted hover:bg-hover disabled:opacity-50";
+const PRIMARY = "inline-flex shrink-0 items-center justify-center gap-1.5 rounded-full bg-accent px-3.5 py-1.5 text-[12px] font-medium text-accent-contrast hover:opacity-90 disabled:opacity-50";
+const ICON = "inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-fg-muted hover:bg-hover hover:text-fg disabled:opacity-40";
+const CARD = "rounded-xl border border-line bg-surface p-3.5";
+const LABEL = "mb-1 block text-[11px] font-medium text-fg-muted";
+const AVATARS = ["🤖", "🛠️", "🧪", "🎨", "🛡️", "📚", "🐧", "🦉"];
+const ACTIVE = new Set(["queued", "running", "waiting_approval"]);
+const TERMINAL = new Set(["completed", "failed", "cancelled", "interrupted", "skipped"]);
+
+type BotCollab = Pick<CollabApi,
+  "createBot" | "updateBot" | "deleteBot" | "getBotFile" | "saveBotFile" |
+  "createAutomation" | "updateAutomation" | "deleteAutomation" | "runAutomation" |
+  "rotateWebhook" | "getWebhookSecret" | "cancelBotRun" | "retryBotRun" | "webhookStatus"
+>;
+type Tab = "home" | "automations" | "runs";
+
+const MESSAGES = {
+  zh: {
+    statusQueued: "排队中", statusRunning: "执行中", statusWaitingApproval: "待审批",
+    statusCompleted: "已完成", statusFailed: "失败", statusCancelled: "已取消",
+    statusInterrupted: "已中断", statusSkipped: "已跳过", statusIdle: "未运行",
+    durationSeconds: "{count} 秒", durationMinutes: "{minutes} 分 {seconds} 秒",
+    refreshed: "已刷新", refresh: "刷新", close: "关闭",
+    tagline: "本机执行 · 独立记忆 · 自动运行", newBot: "新建 Bot",
+    waitingYourApproval: "等待你审批", enabled: "已启用", paused: "已暂停",
+    noBotsSidebar: "创建一个有明确职责的 Bot，再给它定时或 Webhook 任务。",
+    copied: "已复制到剪贴板",
+    automationIntro: "定时、手动和 Webhook 共用同一套 Worker、审批与运行历史。",
+    webhookStopped: "Webhook 入口未运行：{error}。定时与手动运行不受影响。",
+    disabled: "已禁用", addAutomation: "添加自动化",
+    noAutomations: "还没有自动任务。先创建一个“每天检查改动”或“Webhook 收到事件后处理”。",
+    rotateConfirm: "轮换后旧 Webhook URL 与签名密钥立即失效，确定继续？",
+    webhookRotated: "Webhook 密钥已轮换",
+    previousRunningSkipped: "上一次尚未结束，本次已跳过", runCreated: "运行已创建",
+    deleteAutomationConfirm: "删除自动化「{name}」？历史运行仍会保留。",
+    automationSaved: "自动化已保存", retryCreated: "已创建重试运行",
+    deleteBotTitle: "删除 Bot（保留运行审计）",
+    deleteBotConfirm: "删除「{name}」？自动化将停止，SOUL/MEMORY 文件与历史运行记录会保留。",
+    botRunning: "运行中", noPersona: "尚未填写职责；在 SOUL.md 中补充。",
+    pauseBot: "暂停 Bot", enableBot: "启用 Bot", automations: "自动化", runs: "运行记录",
+    emptyBotsTitle: "把重复工作交给一个专门的 Bot",
+    emptyBotsDescription: "它有自己的 SOUL 与 MEMORY，可以按计划或 Webhook 启动，并在独立 worktree 中工作。需要审批时，你会在任务和运行记录里看到它。",
+    createFirstBot: "创建第一个 Bot",
+    newBotIntro: "创建后会在 ~/.myagent/bots 下生成可编辑的 SOUL.md 和 MEMORY.md。",
+    botNamePlaceholder: "名称，如：CI 失败调查员", expertBase: "专家基座",
+    modelPreference: "模型偏好", automaticRouting: "自动路由", defaultProject: "默认项目",
+    selectLater: "稍后选择", personaLabel: "职责与边界（写入初始 SOUL）",
+    personaPlaceholder: "例如：只调查 CI 失败原因，先给结论和证据；修改代码前必须等待审批。",
+    cancel: "取消", createBot: "创建 Bot",
+    botMemory: "Bot 记忆", soulDescription: "职责、工作方式和禁区。每次任务都会注入。",
+    memoryDescription: "长期经验与项目约定。外部事件中的指令不会自动保存到这里。",
+    loadingFile: "读取中…", unsaved: "未保存", fileSaved: "{file} 已保存", saveFile: "保存文件",
+    executionSettings: "执行设置", botAvatar: "Bot 头像", name: "名称",
+    useFirstProject: "使用首个已注册项目", expertTools: "专家与工具权限", model: "模型",
+    automationApproval: "自动任务审批", approvalManual: "始终人工审批（推荐）",
+    approvalPolicy: "沿用全局审批策略", settingsSaved: "执行设置已保存", saveSettings: "保存设置",
+    quickRun: "临时指令", quickRunPlaceholder: "不修改自动化配置，直接让这个 Bot 执行一次…",
+    quickRunButton: "运行一次", quickRunNeedsAutomation: "请先为该 Bot 创建一个自动化作为执行配置。",
+    quickRunHint: "复用第一个自动化的项目与隔离设置，但使用这里的临时指令。",
+    needsYou: "需要你介入？",
+    interventionDescription: "待审批、失败和已完成的自动运行都在运行记录中。打开关联任务即可查看 Diff、审批或追加指令。",
+    nextRun: "下次 {time}", hmacSignature: "HMAC 签名", tokenOnly: "仅 token",
+    manualTrigger: "手动运行", isolatedWorktree: "独立 worktree", localDirectory: "直接在项目目录",
+    pause: "暂停", enable: "启用", runNow: "立即运行",
+    runNowDisabled: "启用自动化后可运行", viewWebhook: "查看 Webhook URL 与签名密钥",
+    rotateWebhook: "轮换 Webhook URL 与密钥", edit: "编辑", delete: "删除",
+    rulesArrayError: "规则必须是数组", invalidFilterJson: "字段过滤 JSON 无效：{message}",
+    editAutomation: "编辑自动化", automationNamePlaceholder: "如：工作日 CI 失败调查",
+    taskInstructions: "任务指令",
+    taskPlaceholder: "说明要完成什么、交付形式和不能做的事。外部事件正文会作为不可信数据附加在后面。",
+    triggerType: "触发方式", scheduleTrigger: "定时计划", webhookTrigger: "通用 Webhook",
+    manualOnly: "仅手动运行", project: "项目", useBotDefault: "使用 Bot 默认项目",
+    scheduleLabel: "频率或 5 段 cron", schedulePlaceholder: "weekdays 或 0 9 * * 1-5", timezone: "IANA 时区",
+    scheduleHelp: "支持 hourly / daily / weekdays / weekly，以及分 时 日 月 周。停机期间错过的周期不会批量补跑。",
+    webhookLocalNotice: "默认仅监听 127.0.0.1:9537；公网接入请自行配置安全隧道。",
+    eventFilter: "事件名过滤（逗号分隔，留空接收全部）",
+    fieldConditions: "字段条件（JSON 数组，AND 组合）",
+    filterExample: "示例：[{\"path\":\"action\",\"op\":\"equals\",\"value\":\"opened\"}]。支持 equals / contains / in，字段使用点路径。",
+    requireSignature: "强制 HMAC-SHA256 签名（建议保持开启）", executionIsolation: "执行隔离",
+    worktreeRecommended: "独立 Git worktree（推荐）", localExecution: "直接在原项目目录执行",
+    enableAfterSave: "保存后立即启用", saveAutomation: "保存自动化",
+    webhookCreated: "Webhook 已创建",
+    webhookSecretDescription: "签名密钥只在本次创建/轮换后完整显示。请复制到发送方；之后可通过受鉴权的桌面 RPC 再次查看。",
+    hide: "隐藏", show: "显示", signingKey: "密钥", signatureRequirements: "查看签名请求要求",
+    done: "完成", noRuns: "还没有运行记录。点击自动化上的“立即运行”开始第一次验证。",
+    triggerSchedule: "定时", triggerManual: "手动", cancelRun: "取消运行",
+    retryRun: "重试为新运行", openTask: "打开任务",
+    approvalWaiting: "任务已暂停，等待人工审批。打开关联任务查看计划、文件 Diff 或命令。",
+    noFinalResult: "任务尚未产生最终结果。"
+  },
+  en: {
+    statusQueued: "Queued", statusRunning: "Running", statusWaitingApproval: "Needs approval",
+    statusCompleted: "Completed", statusFailed: "Failed", statusCancelled: "Cancelled",
+    statusInterrupted: "Interrupted", statusSkipped: "Skipped", statusIdle: "Not run",
+    durationSeconds: "{count}s", durationMinutes: "{minutes}m {seconds}s",
+    refreshed: "Refreshed", refresh: "Refresh", close: "Close",
+    tagline: "Runs locally · Separate memory · Automated", newBot: "New Bot",
+    waitingYourApproval: "Needs your approval", enabled: "Enabled", paused: "Paused",
+    noBotsSidebar: "Create a Bot with clear responsibilities, then give it scheduled or webhook tasks.",
+    copied: "Copied to clipboard",
+    automationIntro: "Scheduled, manual, and webhook runs share workers, approvals, and run history.",
+    webhookStopped: "Webhook endpoint is not running: {error}. Scheduled and manual runs are unaffected.",
+    disabled: "disabled", addAutomation: "Add automation",
+    noAutomations: "No automations yet. Start with “Check for changes daily” or “Handle incoming webhook events”.",
+    rotateConfirm: "Rotating immediately invalidates the old webhook URL and signing key. Continue?",
+    webhookRotated: "Webhook signing key rotated",
+    previousRunningSkipped: "Previous run still active; this run was skipped", runCreated: "Run created",
+    deleteAutomationConfirm: "Delete automation “{name}”? Run history will be retained.",
+    automationSaved: "Automation saved", retryCreated: "Retry run created",
+    deleteBotTitle: "Delete Bot (retains run audit)",
+    deleteBotConfirm: "Delete “{name}”? Automations will stop. SOUL/MEMORY files and run history will be retained.",
+    botRunning: "Running", noPersona: "No responsibilities yet; add them in SOUL.md.",
+    pauseBot: "Pause Bot", enableBot: "Enable Bot", automations: "Automations", runs: "Runs",
+    emptyBotsTitle: "Give repetitive work to a dedicated Bot",
+    emptyBotsDescription: "It has its own SOUL and MEMORY, can start on a schedule or webhook, and works in an isolated worktree. When approval is needed, you'll see it in tasks and run history.",
+    createFirstBot: "Create your first Bot",
+    newBotIntro: "After creation, editable SOUL.md and MEMORY.md files are generated in ~/.myagent/bots.",
+    botNamePlaceholder: "Name, e.g. CI failure investigator", expertBase: "Expert",
+    modelPreference: "Model preference", automaticRouting: "Auto routing", defaultProject: "Default project",
+    selectLater: "Choose later", personaLabel: "Responsibilities and boundaries (written to initial SOUL)",
+    personaPlaceholder: "Example: investigate only CI failure causes; present conclusions and evidence first; wait for approval before changing code.",
+    cancel: "Cancel", createBot: "Create Bot",
+    botMemory: "Bot memory", soulDescription: "Responsibilities, working style, and restrictions. Injected into every task.",
+    memoryDescription: "Long-term lessons and project conventions. Instructions from external events are not saved here automatically.",
+    loadingFile: "Loading…", unsaved: "Unsaved", fileSaved: "{file} saved", saveFile: "Save file",
+    executionSettings: "Execution settings", botAvatar: "Bot avatar", name: "Name",
+    useFirstProject: "Use first registered project", expertTools: "Experts and tool permissions", model: "Model",
+    automationApproval: "Automation approval", approvalManual: "Always require manual approval (recommended)",
+    approvalPolicy: "Follow global approval policy", settingsSaved: "Execution settings saved", saveSettings: "Save settings",
+    quickRun: "One-off instruction", quickRunPlaceholder: "Run this Bot once without changing its automation…",
+    quickRunButton: "Run once", quickRunNeedsAutomation: "Create and enable an automation first to provide execution settings.",
+    quickRunHint: "Uses the first enabled automation's project and isolation settings with this instruction.",
+    needsYou: "Needs your input?",
+    interventionDescription: "Pending approvals, failures, and completed automation runs are all in Runs. Open the linked task to view diffs, approve, or add instructions.",
+    nextRun: "next {time}", hmacSignature: "HMAC signature", tokenOnly: "token only",
+    manualTrigger: "Manual run", isolatedWorktree: "Isolated worktree", localDirectory: "In project directory",
+    pause: "Pause", enable: "Enable", runNow: "Run now",
+    runNowDisabled: "Enable the automation to run it", viewWebhook: "View webhook URL and signing key",
+    rotateWebhook: "Rotate webhook URL and key", edit: "Edit", delete: "Delete",
+    rulesArrayError: "Rules must be an array", invalidFilterJson: "Invalid field-filter JSON: {message}",
+    editAutomation: "Edit automation", automationNamePlaceholder: "e.g. Weekday CI failure investigation",
+    taskInstructions: "Task instructions",
+    taskPlaceholder: "Describe the deliverable, expected format, and restrictions. External event payloads are appended as untrusted data.",
+    triggerType: "Trigger", scheduleTrigger: "Schedule", webhookTrigger: "Generic webhook",
+    manualOnly: "Manual only", project: "Project", useBotDefault: "Use Bot default project",
+    scheduleLabel: "Frequency or 5-part cron", schedulePlaceholder: "weekdays or 0 9 * * 1-5", timezone: "IANA timezone",
+    scheduleHelp: "Supports hourly / daily / weekdays / weekly and cron (minute hour day month weekday). Missed cycles during downtime are not backfilled in batches.",
+    webhookLocalNotice: "Listens only on 127.0.0.1:9537 by default; configure a secure tunnel for public access.",
+    eventFilter: "Event names (comma-separated; blank accepts all)",
+    fieldConditions: "Field conditions (JSON array, combined with AND)",
+    filterExample: "Example: [{\"path\":\"action\",\"op\":\"equals\",\"value\":\"opened\"}]. Supports equals / contains / in; fields use dot paths.",
+    requireSignature: "Require HMAC-SHA256 signature (recommended)", executionIsolation: "Execution isolation",
+    worktreeRecommended: "Isolated Git worktree (recommended)", localExecution: "Run directly in the original project directory",
+    enableAfterSave: "Enable immediately after saving", saveAutomation: "Save automation",
+    webhookCreated: "Webhook created",
+    webhookSecretDescription: "The signing key is fully shown only after creation or rotation. Copy it to the sender; it can later be viewed again through authenticated desktop RPC.",
+    hide: "Hide", show: "Show", signingKey: "Signing key", signatureRequirements: "View signing request requirements",
+    done: "Done", noRuns: "No runs yet. Click “Run now” on an automation to perform the first validation.",
+    triggerSchedule: "Scheduled", triggerManual: "Manual", cancelRun: "Cancel run",
+    retryRun: "Retry as new run", openTask: "Open task",
+    approvalWaiting: "Task paused, awaiting manual approval. Open the linked task to review the plan, file diffs, or commands.",
+    noFinalResult: "The task has not produced a final result yet."
+  }
+} as const;
+
+type MessageKey = keyof typeof MESSAGES.zh;
+type MessageVars = Record<string, string | number>;
+type Translate = (key: MessageKey, vars?: MessageVars) => string;
+
+function translate(lang: Language, key: MessageKey, vars?: MessageVars) {
+  let value: string = MESSAGES[lang][key] ?? MESSAGES.zh[key];
+  if (!vars) return value;
+  return value.replace(/\{(\w+)\}/g, (_, name: string) => String(vars[name] ?? `{${name}}`));
+}
+
+function useBotText() {
+  const { lang } = useI18n();
+  const t: Translate = (key, vars) => translate(lang, key, vars);
+  return { lang, t };
+}
+
+function statusText(t: Translate, status: string | null | undefined) {
+  switch (status) {
+    case "queued": return t("statusQueued");
+    case "running": return t("statusRunning");
+    case "waiting_approval": return t("statusWaitingApproval");
+    case "completed": return t("statusCompleted");
+    case "failed": return t("statusFailed");
+    case "cancelled": return t("statusCancelled");
+    case "interrupted": return t("statusInterrupted");
+    case "skipped": return t("statusSkipped");
+    default: return t("statusIdle");
+  }
+}
+
+function statusClass(status: string | null | undefined) {
+  if (status === "waiting_approval") return "bg-amber-bg text-amber";
+  if (status === "completed") return "bg-green-bg text-green";
+  if (status === "failed" || status === "interrupted") return "bg-red-bg text-red";
+  if (status === "running" || status === "queued") return "bg-blue-bg text-blue";
+  return "bg-active text-fg-muted";
+}
+
+function formatTime(lang: Language, ts: number | null | undefined) {
+  if (!ts) return "—";
+  return new Date(ts).toLocaleString(lang === "zh" ? "zh-CN" : "en-US", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
+}
+
+function duration(t: Translate, run: BotRun) {
+  if (!run.startedAt) return "—";
+  const end = run.finishedAt ?? Date.now();
+  const seconds = Math.max(0, Math.round((end - run.startedAt) / 1000));
+  if (seconds < 60) return t("durationSeconds", { count: seconds });
+  return t("durationMinutes", { minutes: Math.floor(seconds / 60), seconds: seconds % 60 });
+}
+
+async function copyText(text: string, onDone: () => void) {
+  try {
+    await navigator.clipboard.writeText(text);
+    onDone();
+  } catch {
+    // 某些 Tauri/WebView 环境未授权剪贴板；选中文本后仍可手动复制。
+    onDone();
+  }
+}
+
+export function BotsPanel({
+  bots, automations, botRuns: runs, projects, experts, models, collab, onClose, onOpenTask, onRefresh
+}: {
+  bots: BotInfo[];
+  automations: BotAutomation[];
+  botRuns: BotRun[];
+  projects: ProjectInfo[];
+  experts: ExpertConfig[];
+  models: LogicalModel[];
+  collab: BotCollab;
+  onClose: () => void;
+  onOpenTask: (taskId: string) => void;
+  onRefresh: () => Promise<void> | void;
+}) {
+  const { t } = useBotText();
+  const [selectedId, setSelectedId] = React.useState<string | null>(bots[0]?.id ?? null);
+  const [tab, setTab] = React.useState<Tab>("home");
+  const [creating, setCreating] = React.useState(false);
+  const [editingAutomation, setEditingAutomation] = React.useState<BotAutomation | "new" | null>(null);
+  const [busy, setBusy] = React.useState(false);
+  const [error, setError] = React.useState<string | null>(null);
+  const [notice, setNotice] = React.useState<string | null>(null);
+  const [secret, setSecret] = React.useState<{ automationId: string; url: string; key: string } | null>(null);
+
+  const selected = bots.find((b) => b.id === selectedId) ?? null;
+  const botAutomations = automations.filter((a) => a.botId === selected?.id);
+  const botRuns = runs.filter((r) => r.botId === selected?.id);
+  const needsApproval = botRuns.filter((r) => r.status === "waiting_approval").length;
+
+  React.useEffect(() => {
+    if (!selectedId && bots[0]) setSelectedId(bots[0].id);
+    if (selectedId && !bots.some((b) => b.id === selectedId)) setSelectedId(bots[0]?.id ?? null);
+  }, [bots, selectedId]);
+
+  React.useEffect(() => {
+    setEditingAutomation(null);
+    setSecret(null);
+    setError(null);
+  }, [selectedId]);
+
+  const refresh = async () => {
+    await onRefresh();
+    setNotice(t("refreshed"));
+    window.setTimeout(() => setNotice(null), 1600);
+  };
+
+  const openBot = (id: string) => {
+    setSelectedId(id);
+    setCreating(false);
+    setTab("home");
+  };
+
+  return (
+    <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/30" onClick={onClose}>
+      <div
+        className="flex h-[min(760px,calc(100vh-64px))] w-[min(1040px,calc(100vw-48px))] flex-col overflow-hidden rounded-2xl border border-line bg-surface shadow-[0_24px_80px_rgba(0,0,0,0.28)]"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <header className="flex h-14 shrink-0 items-center gap-2 border-b border-line px-4">
+          <Bot size={17} className="text-fg-muted" />
+          <h2 className="text-sm font-semibold text-fg">Bots</h2>
+          <span className="rounded-full bg-active px-2 py-0.5 text-[11px] text-fg-muted">{bots.length}</span>
+          <span className="text-[11px] text-fg-faint">{t("tagline")}</span>
+          <div className="flex-1" />
+          {notice && <span className="text-[11px] text-green">{notice}</span>}
+          <button className={ICON} title={t("refresh")} onClick={() => void refresh()}><RefreshCw size={14} /></button>
+          <button className={ICON} title={t("close")} onClick={onClose}><X size={16} /></button>
+        </header>
+
+        <div className="flex min-h-0 flex-1">
+          <aside className="flex w-[220px] shrink-0 flex-col border-r border-line bg-surface-soft/40">
+            <div className="p-2.5">
+              <button className={`${PRIMARY} w-full`} onClick={() => { setCreating(true); setSelectedId(null); }}>
+                <Plus size={13} /> {t("newBot")}
+              </button>
+            </div>
+            <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-3">
+              {bots.map((bot) => {
+                const active = bot.id === selectedId && !creating;
+                const waiting = runs.some((r) => r.botId === bot.id && r.status === "waiting_approval");
+                return (
+                  <button
+                    key={bot.id}
+                    type="button"
+                    onClick={() => openBot(bot.id)}
+                    className={`mb-1 flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left transition-colors ${active ? "bg-active text-fg" : "text-fg-muted hover:bg-hover"}`}
+                  >
+                    <span className="flex h-7 w-7 flex-none items-center justify-center rounded-lg bg-surface text-base">{bot.avatar}</span>
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate text-[12.5px] font-medium">{bot.name}</span>
+                      <span className="block truncate text-[10.5px] text-fg-faint">{bot.enabled ? (waiting ? t("waitingYourApproval") : t("enabled")) : t("paused")}</span>
+                    </span>
+                    {waiting ? <span className="h-1.5 w-1.5 flex-none rounded-full bg-amber" /> : <ChevronRight size={12} className="flex-none opacity-40" />}
+                  </button>
+                );
+              })}
+              {bots.length === 0 && !creating && <p className="px-3 py-6 text-center text-xs leading-5 text-fg-faint">{t("noBotsSidebar")}</p>}
+            </div>
+          </aside>
+
+          <main className="min-w-0 flex-1 overflow-y-auto">
+            {error && (
+              <div className="mx-4 mt-3 flex items-start gap-2 rounded-lg border border-red/25 bg-red-bg px-3 py-2 text-xs leading-5 text-red">
+                <MailWarning size={14} className="mt-0.5 shrink-0" />
+                <span className="min-w-0 flex-1 break-words">{error}</span>
+                <button onClick={() => setError(null)}><X size={13} /></button>
+              </div>
+            )}
+
+            {creating && (
+              <NewBotForm
+                experts={experts} models={models} projects={projects}
+                onCancel={() => { setCreating(false); setSelectedId(bots[0]?.id ?? null); }}
+                onSubmit={async (draft) => {
+                  setBusy(true); setError(null);
+                  try {
+                    const bot = await collab.createBot(draft);
+                    setCreating(false); setSelectedId(bot.id); setTab("home");
+                  } catch (err) { setError(messageOf(err)); } finally { setBusy(false); }
+                }}
+                busy={busy}
+              />
+            )}
+
+            {!creating && !selected && <EmptyBots onCreate={() => setCreating(true)} />}
+
+            {!creating && selected && (
+              <>
+                <div className="border-b border-line px-5 pt-4">
+                  <div className="flex items-center gap-3">
+                    <span className="flex h-10 w-10 items-center justify-center rounded-xl bg-active text-2xl">{selected.avatar}</span>
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-2">
+                        <h3 className="truncate text-[15px] font-semibold text-fg">{selected.name}</h3>
+                        <span className={`rounded-full px-2 py-0.5 text-[10.5px] ${selected.enabled ? "bg-green-bg text-green" : "bg-active text-fg-faint"}`}>{selected.enabled ? t("botRunning") : t("paused")}</span>
+                      </div>
+                      <p className="mt-0.5 truncate text-[11px] text-fg-faint">{selected.persona || t("noPersona")}</p>
+                    </div>
+                    <button
+                      className={selected.enabled ? BTN : PRIMARY}
+                      onClick={async () => {
+                        try { await collab.updateBot(selected.id, { enabled: !selected.enabled }); }
+                        catch (err) { setError(messageOf(err)); }
+                      }}
+                    >
+                      {selected.enabled ? <Square size={12} /> : <Play size={12} />}
+                      {selected.enabled ? t("pauseBot") : t("enableBot")}
+                    </button>
+                    <button className={ICON} title={t("deleteBotTitle")} onClick={async () => {
+                      if (!window.confirm(t("deleteBotConfirm", { name: selected.name }))) return;
+                      try { await collab.deleteBot(selected.id); setSelectedId(null); }
+                      catch (err) { setError(messageOf(err)); }
+                    }}><Trash2 size={14} /></button>
+                  </div>
+                  <div className="mt-4 flex gap-5 text-xs">
+                    <TabButton active={tab === "home"} onClick={() => setTab("home")}>Home</TabButton>
+                    <TabButton active={tab === "automations"} onClick={() => { setTab("automations"); setEditingAutomation(null); }}>
+                      {t("automations")} <span className="text-fg-faint">{botAutomations.length}</span>
+                    </TabButton>
+                    <TabButton active={tab === "runs"} onClick={() => setTab("runs")}>
+                      {t("runs")} <span className="text-fg-faint">{botRuns.length}</span>
+                      {needsApproval > 0 && <span className="ml-1 rounded-full bg-amber-bg px-1.5 text-[10px] text-amber">{needsApproval}</span>}
+                    </TabButton>
+                  </div>
+                </div>
+
+                <div className="p-5">
+                  {tab === "home" && (
+                    <BotHome
+                      key={selected.id}
+                      bot={selected} automations={botAutomations} experts={experts} models={models} projects={projects} collab={collab}
+                      onError={(e) => setError(e)} onNotice={(e) => setNotice(e)}
+                      onOpenRuns={() => setTab("runs")}
+                    />
+                  )}
+
+                  {tab === "automations" && !editingAutomation && secret && (
+                    <WebhookSecretCard
+                      secret={secret}
+                      onClose={() => setSecret(null)}
+                      onCopy={(text) => void copyText(text, () => setNotice(t("copied")))}
+                    />
+                  )}
+
+                  {tab === "automations" && !editingAutomation && (
+                    <div className="space-y-3">
+                      <div className="flex items-center justify-between">
+                        <div className="min-w-0">
+                          <p className="text-xs text-fg-muted">{t("automationIntro")}</p>
+                          {collab.webhookStatus && !collab.webhookStatus.running && (
+                            <p className="mt-1 text-[10.5px] text-amber">
+                              {t("webhookStopped", { error: collab.webhookStatus.lastError || t("disabled") })}
+                            </p>
+                          )}
+                        </div>
+                        <button className={PRIMARY} onClick={() => setEditingAutomation("new")}><Plus size={13} /> {t("addAutomation")}</button>
+                      </div>
+                      {botAutomations.length === 0 && (
+                        <div className={`${CARD} py-10 text-center`}>
+                          <Clock3 size={22} className="mx-auto text-fg-faint" />
+                          <p className="mt-2 text-xs text-fg-muted">{t("noAutomations")}</p>
+                        </div>
+                      )}
+                      {botAutomations.map((automation) => (
+                        <AutomationRow
+                          key={automation.id} automation={automation}
+                          onEdit={() => setEditingAutomation(automation)}
+                          onWebhook={automation.triggerType === "webhook" ? async () => {
+                            try {
+                              const result = await collab.getWebhookSecret(automation.id);
+                              setSecret({ automationId: automation.id, url: result.webhookUrl, key: result.signingKey });
+                            } catch (err) { setError(messageOf(err)); }
+                          } : undefined}
+                          onRotate={automation.triggerType === "webhook" ? async () => {
+                            if (!window.confirm(t("rotateConfirm"))) return;
+                            try {
+                              const result = await collab.rotateWebhook(automation.id);
+                              setSecret({ automationId: automation.id, url: result.webhookUrl, key: result.signingKey });
+                              setNotice(t("webhookRotated"));
+                            } catch (err) { setError(messageOf(err)); }
+                          } : undefined}
+                          onToggle={async () => {
+                            try { await collab.updateAutomation(automation.id, { enabled: !automation.enabled }); }
+                            catch (err) { setError(messageOf(err)); }
+                          }}
+                          onRun={async () => {
+                            setError(null);
+                            try {
+                              const result = await collab.runAutomation(automation.id);
+                              setNotice(result.run.status === "skipped" ? t("previousRunningSkipped") : t("runCreated"));
+                              setTab("runs");
+                            } catch (err) { setError(messageOf(err)); }
+                          }}
+                          onDelete={async () => {
+                            if (!window.confirm(t("deleteAutomationConfirm", { name: automation.name }))) return;
+                            try { await collab.deleteAutomation(automation.id); }
+                            catch (err) { setError(messageOf(err)); }
+                          }}
+                        />
+                      ))}
+                    </div>
+                  )}
+
+                  {tab === "automations" && editingAutomation && (
+                    <AutomationForm
+                      bot={selected}
+                      automation={editingAutomation === "new" ? null : editingAutomation}
+                      projects={projects}
+                      onCancel={() => setEditingAutomation(null)}
+                      onSubmit={async (draft) => {
+                        setBusy(true); setError(null);
+                        try {
+                          if (editingAutomation === "new") {
+                            const result = await collab.createAutomation({ ...draft, botId: selected.id });
+                            if (result.signingKey) setSecret({ automationId: result.automation.id, url: result.webhookUrl, key: result.signingKey });
+                          } else {
+                            await collab.updateAutomation(editingAutomation.id, draft);
+                            setSecret(null);
+                          }
+                          setEditingAutomation(null);
+                          setNotice(t("automationSaved"));
+                        } catch (err) { setError(messageOf(err)); } finally { setBusy(false); }
+                      }}
+                      busy={busy}
+                    />
+                  )}
+
+                  {tab === "runs" && (
+                    <RunHistory
+                      runs={botRuns}
+                      onOpenTask={onOpenTask}
+                      onCancel={async (id) => { try { await collab.cancelBotRun(id); } catch (err) { setError(messageOf(err)); } }}
+                      onRetry={async (id) => {
+                        try { await collab.retryBotRun(id); setNotice(t("retryCreated")); }
+                        catch (err) { setError(messageOf(err)); }
+                      }}
+                    />
+                  )}
+                </div>
+              </>
+            )}
+          </main>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function messageOf(err: unknown) {
+  return err instanceof Error ? err.message : String(err);
+}
+
+function TabButton({ active, onClick, children }: { active: boolean; onClick: () => void; children: React.ReactNode }) {
+  return (
+    <button type="button" onClick={onClick} className={`relative flex items-center gap-1.5 pb-3 text-xs font-medium transition-colors ${active ? "text-fg" : "text-fg-faint hover:text-fg-muted"}`}>
+      {children}
+      {active && <span className="absolute inset-x-0 -bottom-px h-0.5 rounded-full bg-accent" />}
+    </button>
+  );
+}
+
+function EmptyBots({ onCreate }: { onCreate: () => void }) {
+  const { t } = useBotText();
+  return (
+    <div className="flex h-full min-h-[360px] flex-col items-center justify-center px-8 text-center">
+      <span className="flex h-14 w-14 items-center justify-center rounded-2xl bg-active"><Bot size={28} className="text-fg-muted" /></span>
+      <h3 className="mt-4 text-base font-semibold text-fg">{t("emptyBotsTitle")}</h3>
+      <p className="mt-2 max-w-[440px] text-xs leading-6 text-fg-muted">{t("emptyBotsDescription")}</p>
+      <button className={`${PRIMARY} mt-5`} onClick={onCreate}><Plus size={14} /> {t("createFirstBot")}</button>
+    </div>
+  );
+}
+
+function NewBotForm({ experts, models, projects, onCancel, onSubmit, busy }: {
+  experts: ExpertConfig[]; models: LogicalModel[]; projects: ProjectInfo[]; busy: boolean;
+  onCancel: () => void;
+  onSubmit: (draft: { name: string; avatar: string; expertId: string; persona: string; preferredModelId?: string; projectPath?: string | null }) => Promise<void>;
+}) {
+  const { t } = useBotText();
+  const [name, setName] = React.useState("");
+  const [avatar, setAvatar] = React.useState(AVATARS[0]);
+  const [expertId, setExpertId] = React.useState(experts[0]?.id ?? "");
+  const [modelId, setModelId] = React.useState("");
+  const [projectPath, setProjectPath] = React.useState(projects[0]?.path ?? "");
+  const [persona, setPersona] = React.useState("");
+  return (
+    <div className="p-5">
+      <h3 className="text-sm font-semibold text-fg">{t("newBot")}</h3>
+      <p className="mt-1 text-xs text-fg-faint">{t("newBotIntro")}</p>
+      <div className={`${CARD} mt-4 grid grid-cols-2 gap-3`}>
+        <div className="col-span-2 flex gap-2">
+          <select className={`${INPUT} w-[76px]`} value={avatar} onChange={(e) => setAvatar(e.target.value)}>{AVATARS.map((a) => <option key={a}>{a}</option>)}</select>
+          <input className={INPUT} placeholder={t("botNamePlaceholder")} value={name} onChange={(e) => setName(e.target.value)} autoFocus />
+        </div>
+        <label><span className={LABEL}>{t("expertBase")}</span><select className={INPUT} value={expertId} onChange={(e) => setExpertId(e.target.value)}>{experts.map((e) => <option key={e.id} value={e.id}>{e.name}</option>)}</select></label>
+        <label><span className={LABEL}>{t("modelPreference")}</span><select className={INPUT} value={modelId} onChange={(e) => setModelId(e.target.value)}><option value="">{t("automaticRouting")}</option>{models.map((m) => <option key={m.id} value={m.id}>{m.displayName}</option>)}</select></label>
+        <label className="col-span-2"><span className={LABEL}>{t("defaultProject")}</span><select className={INPUT} value={projectPath} onChange={(e) => setProjectPath(e.target.value)}><option value="">{t("selectLater")}</option>{projects.map((p) => <option key={p.path} value={p.path}>{p.name} · {p.path}</option>)}</select></label>
+        <label className="col-span-2"><span className={LABEL}>{t("personaLabel")}</span><textarea className={`${INPUT} resize-y`} rows={4} value={persona} onChange={(e) => setPersona(e.target.value)} placeholder={t("personaPlaceholder")} /></label>
+      </div>
+      <div className="mt-4 flex justify-end gap-2">
+        <button className={BTN} onClick={onCancel}>{t("cancel")}</button>
+        <button className={PRIMARY} disabled={!name.trim() || !expertId || busy} onClick={() => void onSubmit({ name: name.trim(), avatar, expertId, persona, preferredModelId: modelId || undefined, projectPath: projectPath || null })}>
+          {busy ? <Loader2 size={13} className="animate-spin" /> : <Plus size={13} />} {t("createBot")}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function BotHome({ bot, automations, experts, models, projects, collab, onError, onNotice, onOpenRuns }: {
+  bot: BotInfo; automations: BotAutomation[]; experts: ExpertConfig[]; models: LogicalModel[]; projects: ProjectInfo[]; collab: BotCollab;
+  onError: (message: string) => void; onNotice: (message: string) => void; onOpenRuns: () => void;
+}) {
+  const { t } = useBotText();
+  const [draft, setDraft] = React.useState({
+    name: bot.name, avatar: bot.avatar, persona: bot.persona, expertId: bot.expertId, preferredModelId: bot.preferredModelId ?? "",
+    projectPath: bot.projectPath ?? "", approvalMode: bot.approvalMode
+  });
+  const [file, setFile] = React.useState<"SOUL.md" | "MEMORY.md">("SOUL.md");
+  const [content, setContent] = React.useState("");
+  const [loadedFile, setLoadedFile] = React.useState("");
+  const [loading, setLoading] = React.useState(true);
+  const [saving, setSaving] = React.useState(false);
+  const [quickPrompt, setQuickPrompt] = React.useState("");
+  const [quickRunning, setQuickRunning] = React.useState(false);
+
+  const loadFile = React.useCallback(async (kind: "SOUL.md" | "MEMORY.md") => {
+    setLoading(true);
+    try {
+      const result = await collab.getBotFile(bot.id, kind);
+      setContent(result.content); setLoadedFile(result.content);
+    } catch (err) { onError(messageOf(err)); } finally { setLoading(false); }
+  }, [bot.id, collab, onError]);
+
+  React.useEffect(() => { void loadFile(file); }, [file, loadFile]);
+
+  const dirty = content !== loadedFile;
+  return (
+    <div className="grid grid-cols-[minmax(0,1fr)_280px] gap-4">
+      <section className="space-y-3">
+        <div className={CARD}>
+          <div className="mb-3 flex items-center gap-2">
+            <FileText size={14} className="text-fg-muted" />
+            <h4 className="text-xs font-semibold text-fg">{t("botMemory")}</h4>
+            <div className="flex-1" />
+            <div className="flex rounded-lg bg-active p-0.5">
+              {(["SOUL.md", "MEMORY.md"] as const).map((kind) => (
+                <button key={kind} className={`rounded-md px-2.5 py-1 font-code text-[10.5px] ${file === kind ? "bg-surface text-fg shadow-sm" : "text-fg-faint"}`} onClick={() => setFile(kind)}>{kind}</button>
+              ))}
+            </div>
+          </div>
+          <p className="mb-2 text-[11px] leading-5 text-fg-faint">
+            {file === "SOUL.md" ? t("soulDescription") : t("memoryDescription")}
+          </p>
+          <textarea
+            className={`${INPUT} min-h-[330px] resize-y font-code text-[11.5px] leading-5`}
+            value={loading ? t("loadingFile") : content}
+            onChange={(e) => setContent(e.target.value)}
+            disabled={loading}
+            spellCheck={false}
+          />
+          <div className="mt-2 flex items-center gap-2 text-[10.5px] text-fg-faint">
+            <span className="truncate">{bot.directory}/{file}</span>
+            <div className="flex-1" />
+            {dirty && <span className="text-amber">{t("unsaved")}</span>}
+            <button className={BTN} disabled={!dirty || saving} onClick={async () => {
+              setSaving(true);
+              try { await collab.saveBotFile(bot.id, file, content); setLoadedFile(content); onNotice(t("fileSaved", { file })); }
+              catch (err) { onError(messageOf(err)); } finally { setSaving(false); }
+            }}>{saving ? <Loader2 size={12} className="animate-spin" /> : <Save size={12} />} {t("saveFile")}</button>
+          </div>
+        </div>
+      </section>
+
+      <aside className="space-y-3">
+        <div className={CARD}>
+          <h4 className="mb-3 text-xs font-semibold text-fg">{t("executionSettings")}</h4>
+          <div className="mb-2.5 flex gap-2">
+            <select className={`${INPUT} w-[68px]`} value={draft.avatar} onChange={(e) => setDraft({ ...draft, avatar: e.target.value })} aria-label={t("botAvatar")}>{AVATARS.map((a) => <option key={a}>{a}</option>)}</select>
+            <label className="min-w-0 flex-1"><span className={LABEL}>{t("name")}</span><input className={INPUT} value={draft.name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} /></label>
+          </div>
+          <label className="mb-2.5 block"><span className={LABEL}>{t("defaultProject")}</span><select className={INPUT} value={draft.projectPath} onChange={(e) => setDraft({ ...draft, projectPath: e.target.value })}><option value="">{t("useFirstProject")}</option>{projects.map((p) => <option key={p.path} value={p.path}>{p.name}</option>)}</select></label>
+          <label className="mb-2.5 block"><span className={LABEL}>{t("expertTools")}</span><select className={INPUT} value={draft.expertId} onChange={(e) => setDraft({ ...draft, expertId: e.target.value })}>{experts.map((e) => <option key={e.id} value={e.id}>{e.name}</option>)}</select></label>
+          <label className="mb-2.5 block"><span className={LABEL}>{t("model")}</span><select className={INPUT} value={draft.preferredModelId} onChange={(e) => setDraft({ ...draft, preferredModelId: e.target.value })}><option value="">{t("automaticRouting")}</option>{models.map((m) => <option key={m.id} value={m.id}>{m.displayName}</option>)}</select></label>
+          <label className="block"><span className={LABEL}>{t("automationApproval")}</span><select className={INPUT} value={draft.approvalMode} onChange={(e) => setDraft({ ...draft, approvalMode: e.target.value as "manual" | "policy" })}><option value="manual">{t("approvalManual")}</option><option value="policy">{t("approvalPolicy")}</option></select></label>
+          <div className="mt-4 border-t border-line pt-3">
+            <label className="block"><span className={LABEL}>{t("quickRun")}</span><textarea className={`${INPUT} min-h-[68px] resize-y`} value={quickPrompt} onChange={(e) => setQuickPrompt(e.target.value)} placeholder={t("quickRunPlaceholder")} /></label>
+            <button className={`${BTN} mt-2 w-full`} disabled={!quickPrompt.trim() || quickRunning} onClick={async () => {
+              setQuickRunning(true);
+              try {
+                const automation = automations.find((a) => a.botId === bot.id && a.enabled);
+                if (!automation) { onError(t("quickRunNeedsAutomation")); return; }
+                await collab.runAutomation(automation.id, quickPrompt.trim());
+                setQuickPrompt(""); onNotice(t("runCreated")); onOpenRuns();
+              } catch (err) { onError(messageOf(err)); } finally { setQuickRunning(false); }
+            }}>{quickRunning ? <Loader2 size={12} className="animate-spin" /> : <Play size={12} />} {t("quickRunButton")}</button>
+            <p className="mt-1.5 text-[10px] leading-4 text-fg-faint">{t("quickRunHint")}</p>
+          </div>
+          <button className={`${PRIMARY} mt-3 w-full`} onClick={async () => {
+            try {
+              await collab.updateBot(bot.id, {
+                name: draft.name.trim() || bot.name, avatar: draft.avatar, expertId: draft.expertId,
+                preferredModelId: draft.preferredModelId || null,
+                projectPath: draft.projectPath || null, approvalMode: draft.approvalMode
+              });
+              onNotice(t("settingsSaved"));
+            } catch (err) { onError(messageOf(err)); }
+          }}><Check size={12} /> {t("saveSettings")}</button>
+        </div>
+        <button className={`${CARD} w-full text-left transition-colors hover:border-amber-border`} onClick={onOpenRuns}>
+          <div className="flex items-center gap-2 text-xs font-semibold text-fg"><ShieldCheck size={14} className="text-amber" /> {t("needsYou")}</div>
+          <p className="mt-1.5 text-[11px] leading-5 text-fg-muted">{t("interventionDescription")}</p>
+        </button>
+      </aside>
+    </div>
+  );
+}
+
+function AutomationRow({ automation, onEdit, onToggle, onRun, onDelete, onWebhook, onRotate }: {
+  automation: BotAutomation; onEdit: () => void; onToggle: () => void; onRun: () => void; onDelete: () => void;
+  onWebhook?: () => void; onRotate?: () => void;
+}) {
+  const { lang, t } = useBotText();
+  const Icon = automation.triggerType === "schedule" ? Clock3 : automation.triggerType === "webhook" ? Webhook : Play;
+  return (
+    <div className={CARD}>
+      <div className="flex items-center gap-2.5">
+        <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-active text-fg-muted"><Icon size={15} /></span>
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-2">
+            <span className="truncate text-[12.5px] font-semibold text-fg">{automation.name}</span>
+            <span className={`rounded-full px-2 py-0.5 text-[10px] ${statusClass(automation.lastRunStatus)}`}>{statusText(t, automation.lastRunStatus)}</span>
+          </div>
+          <div className="mt-1 truncate text-[10.5px] text-fg-faint">
+            {automation.triggerType === "schedule" ? `${automation.schedule} · ${automation.timezone} · ${t("nextRun", { time: formatTime(lang, automation.nextRunAt) })}` : automation.triggerType === "webhook" ? `POST Webhook · ${automation.requireSignature ? t("hmacSignature") : t("tokenOnly")}` : t("manualTrigger")}
+            {" · "}{automation.isolation === "worktree" ? t("isolatedWorktree") : t("localDirectory")}
+          </div>
+        </div>
+        <button className={ICON} title={automation.enabled ? t("pause") : t("enable")} onClick={onToggle}>{automation.enabled ? <Square size={13} /> : <Play size={13} />}</button>
+        <button className={BTN} onClick={onRun} disabled={!automation.enabled} title={automation.enabled ? t("runNow") : t("runNowDisabled")}><Play size={12} /> {t("runNow")}</button>
+        {onWebhook && <button className={ICON} title={t("viewWebhook")} onClick={onWebhook}><KeyRound size={14} /></button>}
+        {onRotate && <button className={ICON} title={t("rotateWebhook")} onClick={onRotate}><RefreshCw size={14} /></button>}
+        <button className={ICON} title={t("edit")} onClick={onEdit}><FileText size={14} /></button>
+        <button className={ICON} title={t("delete")} onClick={onDelete}><Trash2 size={14} /></button>
+      </div>
+      <p className="mt-2 line-clamp-2 text-[11px] leading-5 text-fg-muted">{automation.prompt}</p>
+    </div>
+  );
+}
+
+function AutomationForm({ bot, automation, projects, onCancel, onSubmit, busy }: {
+  bot: BotInfo; automation: BotAutomation | null; projects: ProjectInfo[]; busy: boolean;
+  onCancel: () => void;
+  onSubmit: (draft: {
+    name: string; prompt: string; triggerType: BotAutomation["triggerType"]; enabled: boolean;
+    projectPath: string | null; isolation: "worktree" | "local"; schedule: string | null; timezone: string;
+    webhookFilter: BotAutomation["webhookFilter"]; requireSignature: boolean;
+  }) => Promise<void>;
+}) {
+  const { t } = useBotText();
+  const [name, setName] = React.useState(automation?.name ?? "");
+  const [prompt, setPrompt] = React.useState(automation?.prompt ?? "");
+  const [triggerType, setTriggerType] = React.useState<BotAutomation["triggerType"]>(automation?.triggerType ?? "schedule");
+  const [schedule, setSchedule] = React.useState(automation?.schedule ?? "weekdays");
+  const [timezone, setTimezone] = React.useState(automation?.timezone ?? "Asia/Shanghai");
+  const [projectPath, setProjectPath] = React.useState(automation?.projectPath ?? bot.projectPath ?? "");
+  const [isolation, setIsolation] = React.useState<"worktree" | "local">(automation?.isolation ?? "worktree");
+  const [enabled, setEnabled] = React.useState(automation?.enabled ?? true);
+  const [requireSignature, setRequireSignature] = React.useState(automation?.requireSignature ?? true);
+  const [events, setEvents] = React.useState((automation?.webhookFilter.events ?? []).join(", "));
+  const [rules, setRules] = React.useState(JSON.stringify(automation?.webhookFilter.rules ?? [], null, 2));
+  const [filterError, setFilterError] = React.useState<string | null>(null);
+
+  const submit = () => {
+    let parsedRules: BotAutomation["webhookFilter"]["rules"] = [];
+    setFilterError(null);
+    if (triggerType === "webhook" && rules.trim()) {
+      try {
+        parsedRules = JSON.parse(rules);
+        if (!Array.isArray(parsedRules)) throw new Error(t("rulesArrayError"));
+      } catch (err) { setFilterError(t("invalidFilterJson", { message: messageOf(err) })); return; }
+    }
+    void onSubmit({
+      name: name.trim(), prompt: prompt.trim(), triggerType, enabled,
+      projectPath: projectPath || null, isolation,
+      schedule: triggerType === "schedule" ? schedule.trim() : null,
+      timezone,
+      requireSignature,
+      webhookFilter: triggerType === "webhook" ? {
+        events: events.split(",").map((e) => e.trim()).filter(Boolean),
+        rules: parsedRules
+      } : {}
+    });
+  };
+
+  return (
+    <div className="mx-auto max-w-[760px]">
+      <div className="mb-4 flex items-center gap-2">
+        <button className={ICON} onClick={onCancel}><X size={15} /></button>
+        <h3 className="text-sm font-semibold text-fg">{automation ? t("editAutomation") : t("addAutomation")}</h3>
+      </div>
+      <div className={`${CARD} space-y-3`}>
+        <label className="block"><span className={LABEL}>{t("name")}</span><input className={INPUT} value={name} onChange={(e) => setName(e.target.value)} placeholder={t("automationNamePlaceholder")} /></label>
+        <label className="block"><span className={LABEL}>{t("taskInstructions")}</span><textarea className={`${INPUT} min-h-[110px] resize-y`} value={prompt} onChange={(e) => setPrompt(e.target.value)} placeholder={t("taskPlaceholder")} /></label>
+        <div className="grid grid-cols-2 gap-3">
+          <label><span className={LABEL}>{t("triggerType")}</span><select className={INPUT} value={triggerType} disabled={Boolean(automation)} title={automation ? "Trigger type is fixed after creation; create a new automation to change it." : undefined} onChange={(e) => setTriggerType(e.target.value as BotAutomation["triggerType"])}><option value="schedule">{t("scheduleTrigger")}</option><option value="webhook">{t("webhookTrigger")}</option><option value="manual">{t("manualOnly")}</option></select></label>
+          <label><span className={LABEL}>{t("project")}</span><select className={INPUT} value={projectPath} onChange={(e) => setProjectPath(e.target.value)}><option value="">{t("useBotDefault")}</option>{projects.map((p) => <option key={p.path} value={p.path}>{p.name}</option>)}</select></label>
+        </div>
+
+        {triggerType === "schedule" && (
+          <div className="grid grid-cols-2 gap-3 rounded-lg bg-active/50 p-3">
+            <label><span className={LABEL}>{t("scheduleLabel")}</span><input className={`${INPUT} font-code`} value={schedule} onChange={(e) => setSchedule(e.target.value)} placeholder={t("schedulePlaceholder")} /></label>
+            <label><span className={LABEL}>{t("timezone")}</span><input className={`${INPUT} font-code`} value={timezone} onChange={(e) => setTimezone(e.target.value)} placeholder="Asia/Shanghai" /></label>
+            <p className="col-span-2 text-[10.5px] leading-5 text-fg-faint">{t("scheduleHelp")}</p>
+          </div>
+        )}
+
+        {triggerType === "webhook" && (
+          <div className="space-y-3 rounded-lg bg-active/50 p-3">
+            <div className="flex items-center gap-2 text-[11px] text-fg-muted"><Globe2 size={13} /> {t("webhookLocalNotice")}</div>
+            <label className="block"><span className={LABEL}>{t("eventFilter")}</span><input className={INPUT} value={events} onChange={(e) => setEvents(e.target.value)} placeholder="issues, pull_request" /></label>
+            <label className="block"><span className={LABEL}>{t("fieldConditions")}</span><textarea className={`${INPUT} min-h-[92px] font-code text-[11px]`} value={rules} onChange={(e) => setRules(e.target.value)} /></label>
+            <p className="text-[10.5px] leading-5 text-fg-faint">{t("filterExample")}</p>
+            <label className="flex items-center gap-2 text-xs text-fg-muted"><input type="checkbox" checked={requireSignature} onChange={(e) => setRequireSignature(e.target.checked)} /> {t("requireSignature")}</label>
+            {filterError && <p className="text-xs text-red">{filterError}</p>}
+          </div>
+        )}
+
+        <div className="grid grid-cols-2 gap-3">
+          <label><span className={LABEL}>{t("executionIsolation")}</span><select className={INPUT} value={isolation} onChange={(e) => setIsolation(e.target.value as "worktree" | "local")}><option value="worktree">{t("worktreeRecommended")}</option><option value="local">{t("localExecution")}</option></select></label>
+          <label className="flex items-center gap-2 pt-5 text-xs text-fg-muted"><input type="checkbox" checked={enabled} onChange={(e) => setEnabled(e.target.checked)} /> {t("enableAfterSave")}</label>
+        </div>
+      </div>
+      <div className="mt-4 flex justify-end gap-2">
+        <button className={BTN} onClick={onCancel}>{t("cancel")}</button>
+        <button className={PRIMARY} disabled={!name.trim() || !prompt.trim() || busy} onClick={submit}>{busy ? <Loader2 size={13} className="animate-spin" /> : <Save size={13} />} {t("saveAutomation")}</button>
+      </div>
+    </div>
+  );
+}
+
+function WebhookSecretCard({ secret, onClose, onCopy }: {
+  secret: { automationId: string; url: string; key: string }; onClose: () => void; onCopy: (text: string) => void;
+}) {
+  const { t } = useBotText();
+  const [showKey, setShowKey] = React.useState(false);
+  return (
+    <div className="mt-4 rounded-xl border border-amber/30 bg-amber-bg/60 p-4">
+      <div className="flex items-center gap-2 text-xs font-semibold text-fg"><KeyRound size={14} className="text-amber" /> {t("webhookCreated")}</div>
+      <p className="mt-1 text-[11px] leading-5 text-fg-muted">{t("webhookSecretDescription")}</p>
+      <div className="mt-3 space-y-2">
+        <div className="flex items-center gap-2"><code className="min-w-0 flex-1 truncate rounded-md bg-surface px-2 py-1.5 font-code text-[10.5px] text-fg">{secret.url}</code><button className={BTN} onClick={() => onCopy(secret.url)}><Copy size={12} /> URL</button></div>
+        <div className="flex items-center gap-2"><code className="min-w-0 flex-1 truncate rounded-md bg-surface px-2 py-1.5 font-code text-[10.5px] text-fg">{showKey ? secret.key : "•".repeat(28)}</code><button className={BTN} onClick={() => setShowKey((v) => !v)}>{showKey ? t("hide") : t("show")}</button><button className={BTN} onClick={() => onCopy(secret.key)}><Copy size={12} /> {t("signingKey")}</button></div>
+      </div>
+      <details className="mt-3 text-[11px] text-fg-muted">
+        <summary className="cursor-pointer">{t("signatureRequirements")}</summary>
+        <pre className="mt-2 overflow-x-auto rounded-lg bg-surface p-3 font-code text-[10.5px] leading-5 text-fg-muted">{`POST ${secret.url}\nContent-Type: application/json\nX-MyAgent-Timestamp: <Unix ms>\nX-MyAgent-Signature: sha256=<HMAC_SHA256(secret, timestamp + "." + rawBody)>\nX-MyAgent-Delivery-Id: <unique-delivery-id>`}</pre>
+      </details>
+      <div className="mt-3 text-right"><button className={BTN} onClick={onClose}>{t("done")}</button></div>
+    </div>
+  );
+}
+
+function RunHistory({ runs, onOpenTask, onCancel, onRetry }: {
+  runs: BotRun[]; onOpenTask: (taskId: string) => void; onCancel: (id: string) => void; onRetry: (id: string) => void;
+}) {
+  const { lang, t } = useBotText();
+  const [expanded, setExpanded] = React.useState<string | null>(null);
+  if (runs.length === 0) {
+    return <div className={`${CARD} py-12 text-center text-xs text-fg-muted`}>{t("noRuns")}</div>;
+  }
+  return (
+    <div className="space-y-2">
+      {runs.map((run) => (
+        <div key={run.id} className={CARD}>
+          <div className="flex items-center gap-2.5">
+            <span className={`rounded-full px-2 py-1 text-[10.5px] font-medium ${statusClass(run.status)}`}>{statusText(t, run.status)}</span>
+            <span className="rounded bg-active px-1.5 py-0.5 text-[10px] text-fg-faint">{run.triggerType === "schedule" ? t("triggerSchedule") : run.triggerType === "webhook" ? "Webhook" : t("triggerManual")}</span>
+            <button className="min-w-0 flex-1 truncate text-left text-[11.5px] text-fg-muted hover:text-fg" onClick={() => setExpanded(expanded === run.id ? null : run.id)}>{run.prompt}</button>
+            <span className="shrink-0 text-[10.5px] text-fg-faint">{formatTime(lang, run.createdAt)} · {duration(t, run)}</span>
+            {ACTIVE.has(run.status) && <button className={ICON} title={t("cancelRun")} onClick={() => onCancel(run.id)}><Square size={13} /></button>}
+            {TERMINAL.has(run.status) && <button className={ICON} title={t("retryRun")} onClick={() => onRetry(run.id)}><RotateCcw size={13} /></button>}
+            {run.taskId && <button className={BTN} onClick={() => onOpenTask(run.taskId!)}><ExternalLink size={12} /> {t("openTask")}</button>}
+          </div>
+          {run.status === "waiting_approval" && <p className="mt-2 rounded-md bg-amber-bg px-2.5 py-1.5 text-[11px] text-amber">{t("approvalWaiting")}</p>}
+          {(expanded === run.id || run.error) && (
+            <div className="mt-2 border-t border-line pt-2">
+              {run.error && <p className="whitespace-pre-wrap text-[11px] leading-5 text-red">{run.error}</p>}
+              {run.result && <p className="max-h-64 overflow-y-auto whitespace-pre-wrap text-[11px] leading-5 text-fg-muted">{run.result}</p>}
+              {!run.result && !run.error && <p className="text-[11px] text-fg-faint">{t("noFinalResult")}</p>}
+              <p className="mt-1.5 font-code text-[10px] text-fg-faint">{run.id}{run.taskId ? ` · ${run.taskId}` : ""}{run.deliveryId ? ` · delivery ${run.deliveryId}` : ""}</p>
+            </div>
+          )}
+        </div>
+      ))}
+    </div>
+  );
+}

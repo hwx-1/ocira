@@ -45,10 +45,69 @@
     --ring: var(--gray-12);
     --radius: 12px;
 
+    /* 语义状态：Badge、提示条与收支数字共用 */
+    --success-fg: #047857;
+    --success-bg: #ecfdf5;
+    --success-border: #a7f3d0;
+    --warning-fg: #b45309;
+    --warning-bg: #fffbeb;
+    --warning-border: #fde68a;
+    --danger-fg: #b91c1c;
+    --danger-bg: #fef2f2;
+    --danger-border: #fecaca;
+
     --font-sans-stack: "Noto Sans Variable", "Noto Sans SC", ui-sans-serif, system-ui,
       -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial,
       "PingFang SC", "Microsoft YaHei", sans-serif;
   }
+}
+
+/* 工作台深色：仅由 prefs 写入 data-theme；未设置时 :root 保持浅色，不影响官网。 */
+[data-theme="dark"] {
+  --gray-1: #1b1b1b;
+  --gray-2: #1f1f1f;
+  --gray-3: #262626;
+  --gray-4: #2e2e2e;
+  --gray-5: #383838;
+  --gray-6: #454545;
+  --gray-7: #5c5c5c;
+  --gray-8: #787878;
+  --gray-9: #929292;
+  --gray-10: #a3a3a3;
+  --gray-11: #bdbdbd;
+  --gray-12: #ececec;
+
+  --background: #171717;
+  --surface: #1f1f1f;
+  --foreground: #ececec;
+  --foreground-secondary: #bdbdbd;
+  --card: #1b1b1b;
+  --card-foreground: #ececec;
+  --primary: #ececec;
+  --primary-foreground: #1b1b1b;
+  --primary-hover: #d8d8d8;
+  --secondary: #2a2a2a;
+  --secondary-foreground: #ececec;
+  --muted: #262626;
+  --muted-foreground: #a3a3a3;
+  --accent: #2e2e2e;
+  --accent-foreground: #ececec;
+  --destructive: #f87171;
+  --destructive-foreground: #1b1b1b;
+  --border: rgba(255, 255, 255, 0.09);
+  --border-strong: rgba(255, 255, 255, 0.16);
+  --input: rgba(255, 255, 255, 0.16);
+  --ring: #d4d4d4;
+
+  --success-fg: #6ee7b7;
+  --success-bg: rgba(16, 185, 129, 0.1);
+  --success-border: rgba(52, 211, 153, 0.22);
+  --warning-fg: #fcd34d;
+  --warning-bg: rgba(245, 158, 11, 0.1);
+  --warning-border: rgba(251, 191, 36, 0.22);
+  --danger-fg: #fca5a5;
+  --danger-bg: rgba(239, 68, 68, 0.1);
+  --danger-border: rgba(248, 113, 113, 0.22);
 }
 
 @layer base {
@@ -86,6 +145,16 @@
 }
 ::-webkit-scrollbar-thumb:hover {
   background: rgba(0, 0, 0, 0.26);
+}
+
+[data-theme="dark"] * {
+  scrollbar-color: rgba(255, 255, 255, 0.2) transparent;
+}
+[data-theme="dark"] ::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.16);
+}
+[data-theme="dark"] ::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.28);
 }
 
 /* 尊重系统减弱动效设置 */
@@ -136,4 +205,44 @@
 .hljs-attribute,
 .hljs-property {
   color: #116329;
+}
+
+/* 代码高亮仅在工作台深色主题下切换；官网仍使用上方浅色配色。 */
+[data-theme="dark"] .hljs {
+  color: #c9d1d9;
+}
+[data-theme="dark"] .hljs-comment,
+[data-theme="dark"] .hljs-quote {
+  color: #8b949e;
+}
+[data-theme="dark"] .hljs-keyword,
+[data-theme="dark"] .hljs-selector-tag,
+[data-theme="dark"] .hljs-subst {
+  color: #ff7b72;
+}
+[data-theme="dark"] .hljs-string,
+[data-theme="dark"] .hljs-doctag,
+[data-theme="dark"] .hljs-regexp {
+  color: #a5d6ff;
+}
+[data-theme="dark"] .hljs-title,
+[data-theme="dark"] .hljs-section,
+[data-theme="dark"] .hljs-selector-id,
+[data-theme="dark"] .hljs-function .hljs-title {
+  color: #d2a8ff;
+}
+[data-theme="dark"] .hljs-number,
+[data-theme="dark"] .hljs-literal,
+[data-theme="dark"] .hljs-variable,
+[data-theme="dark"] .hljs-template-variable {
+  color: #79c0ff;
+}
+[data-theme="dark"] .hljs-type,
+[data-theme="dark"] .hljs-built_in {
+  color: #ffa657;
+}
+[data-theme="dark"] .hljs-attr,
+[data-theme="dark"] .hljs-attribute,
+[data-theme="dark"] .hljs-property {
+  color: #7ee787;
 }

@@ -32,6 +32,17 @@ export const relayConfig = {
   databaseUrl: process.env.DATABASE_URL || "",
   pgliteDir: path.join(homeDir, "pgdata"),
 
+  /** 私有附件：生产使用 OSS；未配置 OSS_DRIVER=oss 时落本机私有目录（仅适合开发/单机） */
+  objectStore: {
+    driver: process.env.OSS_DRIVER === "oss" ? ("oss" as const) : ("local" as const),
+    localDir: process.env.OSS_LOCAL_DIR || path.join(homeDir, "objects"),
+    region: process.env.OSS_REGION || "",
+    endpoint: process.env.OSS_ENDPOINT || "",
+    bucket: process.env.OSS_BUCKET || "",
+    accessKeyId: process.env.OSS_ACCESS_KEY_ID || "",
+    accessKeySecret: process.env.OSS_ACCESS_KEY_SECRET || ""
+  },
+
   /** Web 工作台地址：OAuth 回跳与 CORS 白名单基准 */
   webAppUrl: (process.env.WEB_APP_URL || "http://localhost:3000").replace(/\/$/, ""),
 

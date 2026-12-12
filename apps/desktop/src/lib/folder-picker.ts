@@ -23,5 +23,17 @@ export async function pickFolders(title = "选择要引入的文件夹（可多�
   return Array.isArray(picked) ? picked.filter((p): p is string => typeof p === "string") : null;
 }
 
+/** 选择本地 .zip 插件包；浏览器预览返回 null，由调用方提供路径输入。 */
+export async function pickPluginZip(title = "选择插件 zip 包"): Promise<string | null> {
+  if (!isTauri) return null;
+  const picked = await open({
+    directory: false,
+    multiple: false,
+    title,
+    filters: [{ name: "Plugin archive", extensions: ["zip"] }]
+  });
+  return typeof picked === "string" ? picked : null;
+}
+
 /** 是否可用原生选择器（用于决定 UI 文案与是否显示路径输入框） */
 export const canPickFolder = isTauri;

@@ -29,6 +29,7 @@ import {
   type TimelineItem
 } from "../lib/workspace-types";
 import { DiffView } from "./DiffView";
+import { TaskCloudHistory } from "./TaskCloudHistory";
 
 interface TaskThreadProps {
   task: TaskSummary;
@@ -36,13 +37,14 @@ interface TaskThreadProps {
   experts: ExpertConfig[];
   pendingApprovals: ApprovalItem[];
   approvalBusy: Record<string, "approve" | "reject">;
-  onResolve: (approvalId: string, approved: boolean) => void;
+  onResolve: (approvalId: string, approved: boolean, feedback?: string) => void;
   onRefresh: () => void;
   onOpenWeb: () => void;
   changesOpen: boolean;
   onToggleChanges: () => void;
   onOpenChanges: () => void;
   composer: React.ReactNode;
+  cloudAccountId?: string | null;
 }
 
 const ICON_BTN =
@@ -55,7 +57,7 @@ const META_ROW = "flex items-center gap-1.5 py-0.5 text-xs text-fg-faint";
 
 /** Codex 式任务线程：顶部标题栏 + 对话时间线 + 底部输入框 */
 export function TaskThread(props: TaskThreadProps) {
-  const { task, detail, experts, pendingApprovals, approvalBusy, onResolve, onRefresh, onOpenWeb, changesOpen, onToggleChanges, onOpenChanges, composer } = props;
+  const { task, detail, experts, pendingApprovals, approvalBusy, onResolve, onRefresh, onOpenWeb, changesOpen, onToggleChanges, onOpenChanges, composer, cloudAccountId } = props;
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const pinnedRef = useRef(true);
@@ -109,6 +111,11 @@ export function TaskThread(props: TaskThreadProps) {
         )}
         {task.status === "queued" && <span className={CHIP_GRAY}>排队中</span>}
         <div className="flex-1" />
+        <TaskCloudHistory
+          taskId={task.id}
+          localLastSeq={detail?.lastSeq ?? 0}
+          accountId={cloudAccountId}
+        />
         <button type="button" className={ICON_BTN} onClick={onRefresh} title="刷新任务事件">
           <RotateCw size={14} />
         </button>
@@ -181,7 +188,7 @@ function TimelineRow({
   expertName: (id: string) => string;
   pendingIds: Set<string>;
   approvalBusy: Record<string, "approve" | "reject">;
-  onResolve: (approvalId: string, approved: boolean) => void;
+  onResolve: (approvalId: string, approved: boolean, feedback?: string) => void;
   onOpenChanges: () => void;
 }) {
   switch (item.kind) {
@@ -402,16 +409,20 @@ export function ApprovalCard({
   item: Extract<TimelineItem, { kind: "approval" }>;
   pending: boolean;
   busy?: "approve" | "reject";
-  onResolve: (approvalId: string, approved: boolean) => void;
+  onResolve: (approvalId: string, approved: boolean, feedback?: string) => void;
 }) {
   const { approval, resolved, approved } = item;
+  const [rejectingPlan, setRejectingPlan] = React.useState(false);
+  const [planFeedback, setPlanFeedback] = React.useState("");
   const isResolved = resolved || !pending;
   const actionLabel =
     approval.actionType === "fs.writeFile"
       ? "写入文件"
       : approval.actionType.startsWith("computer.")
-        ? "电脑操控"
-        : "执行命令";
+        ? "手机远程电脑操控"
+        : approval.actionType === "plan.review"
+          ? "执行前计划审查"
+          : "执行命令";
 
   return (
     <div className={`rounded-xl border p-3 ${isResolved ? "border-line bg-subtle" : "border-amber-border bg-amber-bg"}`}>
@@ -425,6 +436,34 @@ export function ApprovalCard({
         )}
       </div>
       <div className="mb-2 text-[12.5px] leading-[1.6] break-words text-fg-muted">{approval.summary}</div>
+      {approval.payload.plan ? (
+        <div className="mb-2 rounded-lg border border-line bg-surface p-2.5">
+          <div className="mb-2 text-[12px] leading-[1.6] text-fg">{approval.payload.plan.goalSummary}</div>
+          <ol className="m-0 flex list-none flex-col gap-1.5 p-0">
+            {approval.payload.plan.nodes.map((node, index) => (
+              <li key={node.id} className="flex items-start gap-2 text-[11.5px] leading-[1.55] text-fg-muted">
+                <span className="mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-active text-[10px] text-fg">{index + 1}</span>
+                <span className="min-w-0 flex-1">
+                  <span className="text-fg">{node.title}</span>
+                  <span className="mt-0.5 block text-fg-faint">
+                    {node.expertId}{node.dependsOn.length > 0 ? ` · 依赖 ${node.dependsOn.join(", ")}` : ""}{node.isVerificationStep ? " · 验证步骤" : ""}
+                  </span>
+                </span>
+              </li>
+            ))}
+          </ol>
+        </div>
+      ) : null}
+      {approval.actionType.startsWith("computer.") && (
+        <div className="mb-2 rounded-lg border border-line bg-surface px-2.5 py-2 text-[11.5px] leading-[1.6] text-fg-muted">
+          <div>目标应用：{approval.payload.frontApp ?? "未知"}</div>
+          {approval.payload.x !== undefined && <div>坐标：({approval.payload.x}, {approval.payload.y})</div>}
+          {approval.payload.text && <div className="break-all">文本：{approval.payload.text}</div>}
+          {approval.payload.keys && <div>按键：{approval.payload.keys}</div>}
+          {approval.payload.direction && <div>滚动：{approval.payload.direction} × {approval.payload.amount ?? 5}</div>}
+          <div className="text-amber">此请求来自手机远程操控；允许后只执行这一次动作。</div>
+        </div>
+      )}
       {approval.payload.command && (
         <pre className="m-0 rounded-lg border border-line bg-surface px-2.5 py-2 font-code text-[11.5px] break-all whitespace-pre-wrap text-fg">
           $ {approval.payload.command}
@@ -448,13 +487,46 @@ export function ApprovalCard({
             type="button"
             className="flex items-center gap-1.5 rounded-full border border-line-strong bg-surface px-3.5 py-1.5 text-[12.5px] font-medium text-red hover:bg-red-bg disabled:opacity-50"
             disabled={Boolean(busy)}
-            onClick={() => onResolve(approval.approvalId, false)}
+            onClick={() => {
+              if (approval.actionType === "plan.review") {
+                setRejectingPlan(true);
+                return;
+              }
+              onResolve(approval.approvalId, false);
+            }}
           >
             {busy === "reject" ? <Loader2 size={13} className="animate-spin" /> : <X size={13} />}
             拒绝
           </button>
         </div>
       )}
+      {!isResolved && rejectingPlan ? (
+        <div className="mt-2 flex flex-col gap-2">
+          <textarea
+            className="min-h-[64px] w-full resize-y rounded-lg border border-line-strong bg-surface px-2.5 py-2 text-[12px] text-fg outline-none focus:border-accent"
+            value={planFeedback}
+            onChange={(event) => setPlanFeedback(event.target.value)}
+            placeholder="说明计划需要如何调整（必填）"
+            autoFocus
+          />
+          <div className="flex gap-2">
+            <button type="button" className="btn" onClick={() => setRejectingPlan(false)}>返回</button>
+            <button
+              type="button"
+              className="rounded-full bg-red px-3.5 py-1.5 text-[12.5px] font-medium text-white disabled:opacity-40"
+              disabled={!planFeedback.trim() || Boolean(busy)}
+              onClick={() => onResolve(approval.approvalId, false, planFeedback.trim())}
+            >
+              确认驳回计划
+            </button>
+          </div>
+        </div>
+      ) : null}
+      {isResolved && item.feedback ? (
+        <div className="mt-2 rounded-lg bg-surface px-2.5 py-2 text-[11.5px] leading-[1.6] text-fg-muted">
+          审阅意见：{item.feedback}
+        </div>
+      ) : null}
     </div>
   );
 }

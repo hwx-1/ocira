@@ -1,5 +1,6 @@
 import React from "react";
 import {
+  Activity,
   Archive,
   BarChart3,
   CircleUser,
@@ -88,11 +89,12 @@ export const GROUPS: Array<{ id: GroupId; labelKey: string }> = [
 const pending = (): React.ComponentType => () => <Placeholder title="" />;
 
 export const SECTIONS: SectionDef[] = [
-  // 个人设置
+  // 个人设置：个人主页固定在第一位，其余按使用频率排序
+  { id: "account", group: "personal", icon: CircleUser, Component: AccountSection },
   { id: "general", group: "personal", icon: Settings2, Component: GeneralSection },
-  { id: "import", group: "personal", icon: Download, Component: ImportSection },
-  { id: "profile", group: "personal", icon: CircleUser, Component: ProfileSection },
   { id: "appearance", group: "personal", icon: Palette, Component: AppearanceSection },
+  { id: "profile", group: "personal", icon: Activity, Component: ProfileSection },
+  { id: "import", group: "personal", icon: Download, Component: ImportSection },
   { id: "voice", group: "personal", icon: Mic, Component: VoiceSection },
   { id: "configuration", group: "personal", icon: Sliders, Component: ConfigurationSection },
   { id: "personalization", group: "personal", icon: Sparkles, Component: PersonalizationSection },
@@ -100,7 +102,6 @@ export const SECTIONS: SectionDef[] = [
   { id: "shortcuts", group: "personal", icon: Keyboard, Component: ShortcutsSection },
   { id: "billing", group: "personal", icon: CreditCard, Component: BillingSection },
   { id: "usage", group: "personal", icon: BarChart3, Component: UsageSection },
-  { id: "account", group: "personal", icon: CircleUser, Component: AccountSection },
   // 集成
   { id: "computerUse", group: "integrations", icon: Monitor, Component: ComputerUseSection },
   { id: "plugins", group: "integrations", icon: Package, Component: PluginsSection },

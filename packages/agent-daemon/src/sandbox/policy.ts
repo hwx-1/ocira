@@ -53,7 +53,7 @@ export interface ApprovalOutcome {
 }
 
 export function decideApproval(params: {
-  actionType: "pty.execCommand" | "fs.writeFile" | "terminal.input";
+  actionType: "pty.execCommand" | "fs.writeFile" | "terminal.input" | "mcp.tool";
   riskLevel: "medium" | "high";
   command?: string;
   filePath?: string;
@@ -65,6 +65,12 @@ export function decideApproval(params: {
   // 向 worker 的 PTY 注入按键 / 指令：没有只读白名单可用，by-risk 下一律询问
   if (params.actionType === "terminal.input") {
     return { decision: "ask", reason: "向 worker 终端注入指令" };
+  }
+
+  if (params.actionType === "mcp.tool") {
+    return params.riskLevel === "medium"
+      ? { decision: "allow", reason: "MCP 只读工具（由 Server annotations 声明）" }
+      : { decision: "ask", reason: "MCP/插件工具可能产生外部副作用" };
   }
 
   if (params.actionType === "pty.execCommand") {

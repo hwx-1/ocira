@@ -115,17 +115,21 @@ export function BillingSection() {
               {t("billing.period")} {formatCount(cloud.usage30d.credits)} / {formatCount(cloud.plan.periodCredits)}（{periodPct}%） ·{" "}
               {t("billing.nextGrant")} {new Date(nextGrantAt).toLocaleDateString()}
             </div>
-            <div className="mt-3 grid grid-cols-4 gap-2.5">
+            <div className="mt-3 grid grid-cols-2 gap-2.5 lg:grid-cols-4">
               <Stat value={formatCount(cloud.usage30d.requests)} label={t("billing.requests")} />
               <Stat value={formatCount(cloud.usage30d.inputTokens)} label={t("billing.inputTokens")} />
               <Stat value={formatCount(cloud.usage30d.outputTokens)} label={t("billing.outputTokens")} />
               <Stat value={formatCount(cloud.usage30d.credits)} label={t("billing.credits")} />
             </div>
-            <div className="mt-3 flex items-center gap-2">
+            <div className="mt-3 flex flex-wrap items-center gap-2">
               <TextInput
+                className="min-w-0 flex-1 basis-52"
                 value={redeemCode}
                 placeholder={t("billing.redeemPlaceholder")}
                 onChange={(e) => setRedeemCode(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !redeemBusy && redeemCode.trim().length >= 6) void redeem();
+                }}
               />
               <Button variant="primary" disabled={redeemBusy || redeemCode.trim().length < 6} busy={redeemBusy} onClick={() => void redeem()}>
                 {t("billing.redeemAction")}

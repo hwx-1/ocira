@@ -1,5 +1,5 @@
 import React from "react";
-import { FileText, FolderOpen, Search, Sparkles } from "lucide-react";
+import { FileText, FolderOpen, FolderTree, Search, Sparkles } from "lucide-react";
 
 interface EditorEmptyStateProps {
   hasRoot: boolean;
@@ -7,6 +7,8 @@ interface EditorEmptyStateProps {
   aiShortcut: string;
   onPickFolder: () => void;
   onQuickOpen: () => void;
+  onShowTree?: () => void;
+  treeOpen?: boolean;
 }
 
 const Hint = ({ keys, label, icon }: { keys: string; label: string; icon: React.ReactNode }) => (
@@ -18,7 +20,7 @@ const Hint = ({ keys, label, icon }: { keys: string; label: string; icon: React.
 );
 
 /** 未打开文件时的引导页（Codex 风格：居中图标 + 主操作 + 快捷键提示） */
-export function EditorEmptyState({ hasRoot, disabled, aiShortcut, onPickFolder, onQuickOpen }: EditorEmptyStateProps) {
+export function EditorEmptyState({ hasRoot, disabled, aiShortcut, onPickFolder, onQuickOpen, onShowTree, treeOpen = true }: EditorEmptyStateProps) {
   return (
     <div className="flex h-full flex-col items-center justify-center gap-3 px-6 text-center">
       {hasRoot ? <FileText size={26} className="text-fg-faint" /> : <FolderOpen size={26} className="text-fg-faint" />}
@@ -37,6 +39,16 @@ export function EditorEmptyState({ hasRoot, disabled, aiShortcut, onPickFolder, 
             disabled={disabled}
           >
             引入文件夹
+          </button>
+        )}
+        {!treeOpen && onShowTree && (
+          <button
+            type="button"
+            className="flex items-center gap-1.5 rounded-full border border-line px-4 py-1.5 text-xs text-fg hover:bg-hover"
+            onClick={onShowTree}
+          >
+            <FolderTree size={13} />
+            显示文件树
           </button>
         )}
         <button

@@ -11,6 +11,9 @@
       "supportsTablet": true,
       "bundleIdentifier": "com.ocira.ios",
       "appleTeamId": "Z23KA69CD6",
+      "entitlements": {
+        "aps-environment": "development"
+      },
       "infoPlist": {
         "NSAppTransportSecurity": {
           "NSAllowsLocalNetworking": true
@@ -44,6 +47,12 @@
         }
       ],
       "expo-web-browser",
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "选择图片作为桌面 Agent 的任务附件"
+        }
+      ],
       [
         "expo-notifications",
         {

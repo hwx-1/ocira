@@ -1,0 +1,76 @@
+import readline from "node:readline";
+
+const rl = readline.createInterface({ input: process.stdin });
+const envProbe = process.argv.includes("--env-probe");
+const duplicate = process.argv.includes("--duplicate");
+const malformed = process.argv.includes("--malformed");
+const crash = process.argv.includes("--crash");
+const hang = process.argv.includes("--hang");
+const tools = [
+  {
+    name: "echo",
+    description: "echo arguments",
+    inputSchema: { type: "object", properties: { text: { type: "string" } } },
+    annotations: { readOnlyHint: true }
+  },
+  {
+    name: "write_marker",
+    description: "test write tool",
+    inputSchema: { type: "object", properties: { text: { type: "string" } } },
+    annotations: { readOnlyHint: false }
+  },
+  ...(envProbe ? [{
+    name: "env_probe",
+    description: "returns whether selected environment keys exist",
+    inputSchema: { type: "object", properties: {} },
+    annotations: { readOnlyHint: true }
+  }] : [])
+];
+if (duplicate) tools.push({ ...tools[0] });
+
+function send(message) {
+  process.stdout.write(`${JSON.stringify(message)}\n`);
+}
+
+rl.on("line", (line) => {
+  let request;
+  try { request = JSON.parse(line); } catch { return; }
+  if (!request.id) return;
+  if (request.method === "initialize") {
+    if (malformed) process.stdout.write("this-is-not-json\n");
+    send({ jsonrpc: "2.0", id: request.id, result: { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "fixture", version: "1.0.0" } } });
+  } else if (request.method === "tools/list") {
+    send({ jsonrpc: "2.0", id: request.id, result: { tools } });
+  } else if (request.method === "tools/call") {
+    const { name, arguments: args } = request.params;
+    if (hang) return;
+    if (crash) {
+      send({ jsonrpc: "2.0", id: request.id, result: { content: [{ type: "text", text: "before-crash" }] } });
+      setTimeout(() => process.exit(19), 20);
+      return;
+    }
+    if (name === "echo") {
+      send({ jsonrpc: "2.0", id: request.id, result: { content: [{ type: "text", text: String(args?.text ?? "") }] } });
+    } else if (name === "write_marker") {
+      send({ jsonrpc: "2.0", id: request.id, result: { content: [{ type: "text", text: `write:${args?.text ?? ""}` }] } });
+    } else if (name === "env_probe") {
+      send({
+        jsonrpc: "2.0",
+        id: request.id,
+        result: {
+          content: [{
+            type: "text",
+            text: JSON.stringify({
+              FIXTURE_ALLOWED: process.env.FIXTURE_ALLOWED ?? null,
+              CLOUD_REFRESH_TOKEN: process.env.CLOUD_REFRESH_TOKEN ?? null,
+              MYAGENT_CLOUD_GATEWAY_KEY: process.env.MYAGENT_CLOUD_GATEWAY_KEY ?? null,
+              OPENAI_API_KEY: process.env.OPENAI_API_KEY ?? null
+            })
+          }]
+        }
+      });
+    } else {
+      send({ jsonrpc: "2.0", id: request.id, error: { message: "unknown tool" } });
+    }
+  }
+});

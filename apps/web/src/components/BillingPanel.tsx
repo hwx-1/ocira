@@ -194,7 +194,7 @@ export function BillingPanel({ onGoAccount }: BillingPanelProps) {
       </div>
 
       {error && (
-        <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-caption text-red-700 flex items-center justify-between">
+        <div className="rounded-lg border border-[color:var(--danger-border)] bg-[color:var(--danger-bg)] px-3 py-2 text-caption text-[color:var(--danger-fg)] flex items-center justify-between">
           <span>{error}</span>
           <Button size="sm" variant="ghost" onClick={() => void refresh()} className="h-7 gap-1 text-caption">
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
@@ -233,10 +233,10 @@ export function BillingPanel({ onGoAccount }: BillingPanelProps) {
             </Button>
           </div>
           {redeemNotice && (
-            <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-caption text-emerald-700">{redeemNotice}</div>
+            <div className="rounded-lg border border-[color:var(--success-border)] bg-[color:var(--success-bg)] px-3 py-2 text-caption text-[color:var(--success-fg)]">{redeemNotice}</div>
           )}
           {redeemError && (
-            <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-caption text-red-700">{redeemError}</div>
+            <div className="rounded-lg border border-[color:var(--danger-border)] bg-[color:var(--danger-bg)] px-3 py-2 text-caption text-[color:var(--danger-fg)]">{redeemError}</div>
           )}
           <p className="text-caption text-muted-foreground">
             兑换码可开通订阅套餐或直接充值算力点；在线支付渠道即将上线。BYOK（模型池自带 Key）不走云端计量，永久免费。
@@ -394,7 +394,7 @@ export function BillingPanel({ onGoAccount }: BillingPanelProps) {
                     <tr key={l.id} className="border-b border-border/60 last:border-0">
                       <td className="py-2 pr-4 whitespace-nowrap">{fmtTime(l.createdAt)}</td>
                       <td className="py-2 pr-4">{LEDGER_KIND_LABEL[l.kind] ?? l.kind}</td>
-                      <td className={`py-2 pr-4 tabular-nums font-medium ${l.amount >= 0 ? "text-emerald-600" : "text-red-600"}`}>
+                      <td className={`py-2 pr-4 tabular-nums font-medium ${l.amount >= 0 ? "text-[color:var(--success-fg)]" : "text-[color:var(--danger-fg)]"}`}>
                         {l.amount >= 0 ? "+" : ""}{fmt(l.amount)}
                       </td>
                       <td className="py-2 pr-4 tabular-nums">{fmt(l.balanceAfter)}</td>

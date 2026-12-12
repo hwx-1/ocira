@@ -1,0 +1,297 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import {
+  MAX_NODE_OUTPUT_CHARS,
+  applyTaskEvent,
+  applyTaskEvents,
+  createEmptyTimeline,
+  type TimelineItem,
+  type TaskTimelineEvent,
+  type TaskTimelineState
+} from "../task-timeline";
+
+function event(
+  seq: number,
+  type: string,
+  fields: Record<string, unknown> = {}
+): TaskTimelineEvent {
+  return { type, seq, ...fields };
+}
+
+function itemsOf<K extends TimelineItem["kind"]>(
+  state: TaskTimelineState,
+  kind: K
+): Array<Extract<TimelineItem, { kind: K }>> {
+  return state.items.filter((item): item is Extract<TimelineItem, { kind: K }> => item.kind === kind);
+}
+
+function plan(goalSummary = "完成任务") {
+  return {
+    goalSummary,
+    nodes: [
+      { id: "step_1", title: "实现", expertId: "coder", dependsOn: [] },
+      { id: "step_2", title: "验证", expertId: "tester", dependsOn: ["step_1"] }
+    ]
+  };
+}
+
+test("全局 seq 去重并忽略迟到事件；无 seq 实时事件不推进高水位", () => {
+  let state = createEmptyTimeline(true);
+  state = applyTaskEvents(state, [
+    event(2, "dag.node_update", { nodeId: "n1", status: "running", outputChunk: "a" }),
+    event(3, "dag.node_update", { nodeId: "n1", status: "running", outputChunk: "b" }),
+    event(2, "dag.node_update", { nodeId: "n1", outputChunk: "duplicate" }),
+    event(1, "dag.node_update", { nodeId: "n1", outputChunk: "late" })
+  ]);
+
+  assert.equal(state.loaded, true);
+  assert.equal(state.lastSeq, 3);
+  assert.equal(state.nodes["1:n1"].output, "ab");
+  assert.equal(itemsOf(state, "node").length, 1);
+
+  state = applyTaskEvent(
+    state,
+    event(0, "dag.node_update", { nodeId: "n1", outputChunk: "live" })
+  );
+  // 测试 helper 的 0 是合法数字 seq，会被高水位忽略；无 seq 事件应直接构造。
+  assert.equal(state.nodes["1:n1"].output, "ab");
+
+  state = applyTaskEvent(state, {
+    type: "dag.node_update",
+    nodeId: "n1",
+    outputChunk: "-realtime"
+  });
+  assert.equal(state.lastSeq, 3);
+  assert.equal(state.nodes["1:n1"].output, "ab-realtime");
+
+  state = applyTaskEvents(state, [
+    event(10, "task.model_selected", { modelName: "m1" }),
+    event(9, "dag.node_update", { nodeId: "n1", outputChunk: "stale" }),
+    event(11, "dag.node_update", { nodeId: "n1", outputChunk: "c" })
+  ]);
+  assert.equal(state.lastSeq, 11);
+  assert.equal(state.nodes["1:n1"].output, "ab-realtimec");
+});
+
+test("连续 chunk 只保留一个节点 item；跨轮及 rN_ 前缀不合并节点", () => {
+  let state = createEmptyTimeline();
+  state = applyTaskEvents(state, [
+    event(1, "dag.node_update", {
+      nodeId: "step_1",
+      title: "第一轮",
+      expertId: "coder",
+      status: "running",
+      outputChunk: "hello "
+    }),
+    event(2, "dag.node_update", {
+      nodeId: "step_1",
+      status: "completed",
+      outputChunk: "world"
+    }),
+    event(3, "dag.node_update", {
+      nodeId: "step_1",
+      round: 2,
+      title: "第二轮",
+      expertId: "coder-2",
+      status: "running",
+      outputChunk: "again"
+    }),
+    event(4, "dag.node_update", {
+      nodeId: "r3_step_1",
+      title: "第三轮",
+      status: "running",
+      outputChunk: "round-three"
+    })
+  ]);
+
+  assert.deepEqual(Object.keys(state.nodes).sort(), ["1:step_1", "2:step_1", "3:r3_step_1"]);
+  assert.equal(state.nodes["1:step_1"].output, "hello world");
+  assert.equal(state.nodes["1:step_1"].status, "completed");
+  assert.equal(state.nodes["1:step_1"].title, "第一轮");
+  assert.equal(state.nodes["2:step_1"].output, "again");
+  assert.equal(state.nodes["2:step_1"].round, 2);
+  assert.equal(state.nodes["3:r3_step_1"].round, 3);
+  assert.equal(itemsOf(state, "node").length, 3);
+
+  state = applyTaskEvent(state, event(5, "dag.node_update", { nodeId: "step_1", round: 1, outputChunk: "!" }));
+  assert.equal(state.nodes["1:step_1"].output, "hello world!");
+  assert.equal(itemsOf(state, "node").length, 3);
+});
+
+test("计划重复回放不新增计划/节点；review 关联最近同 round 计划并保留拒绝反馈", () => {
+  let state = createEmptyTimeline();
+  state = applyTaskEvents(state, [
+    event(1, "dag.plan_created", { round: 1, plan: plan() }),
+    event(2, "plan.review_required", { approvalId: "plan-approval-1", round: 1, plan: plan() }),
+    event(3, "approval.required", {
+      approvalId: "plan-approval-1",
+      actionType: "plan.review",
+      summary: "确认执行计划",
+      payload: { goal: "完成任务" }
+    }),
+    event(4, "dag.plan_created", { round: 1, plan: plan("更新后的目标") }),
+    event(5, "plan.review_resolved", {
+      approvalId: "plan-approval-1",
+      approved: false,
+      feedback: "请补充回滚步骤",
+      round: 1
+    })
+  ]);
+
+  const plans = itemsOf(state, "plan");
+  assert.equal(plans.length, 1);
+  assert.equal(plans[0].approvalId, "plan-approval-1");
+  assert.equal(plans[0].reviewStatus, "rejected");
+  assert.equal(plans[0].feedback, "请补充回滚步骤");
+  assert.equal(plans[0].plan.goalSummary, "更新后的目标");
+  assert.equal(itemsOf(state, "node").length, 2);
+  assert.equal(state.planPending, false);
+  assert.deepEqual(state.approvalIds, ["plan-approval-1"]);
+
+  const approval = itemsOf(state, "approval");
+  assert.equal(approval.length, 1);
+  assert.equal(approval[0].status, "rejected");
+  assert.equal(approval[0].feedback, "请补充回滚步骤");
+
+  state = applyTaskEvent(state, event(6, "plan.review_required", { approvalId: "plan-approval-2", round: 1 }));
+  assert.equal(itemsOf(state, "plan")[0].reviewStatus, "pending");
+  assert.equal(itemsOf(state, "plan")[0].approvalId, "plan-approval-2");
+  assert.equal(state.planPending, true);
+  assert.deepEqual(state.approvalIds, ["plan-approval-1", "plan-approval-2"]);
+});
+
+test("普通审批按 approvalId 解决；缺失 required 的 resolved 也生成最小卡片", () => {
+  let state = createEmptyTimeline();
+  state = applyTaskEvents(state, [
+    event(1, "approval.required", {
+      approvalId: "a1",
+      actionType: "pty.execCommand",
+      summary: "运行测试",
+      payload: { command: "npm test" }
+    }),
+    event(2, "approval.resolved", {
+      approvalId: "a1",
+      approved: true,
+      auto: true,
+      reason: "policy:allow"
+    }),
+    event(3, "approval.resolved", {
+      approvalId: "a2",
+      approved: false,
+      reason: "denied"
+    })
+  ]);
+
+  const approvals = itemsOf(state, "approval");
+  assert.equal(approvals.length, 2);
+  assert.equal(approvals[0].status, "approved");
+  assert.equal(approvals[0].auto, true);
+  assert.equal(approvals[0].reason, "policy:allow");
+  assert.deepEqual(approvals[0].payload, { command: "npm test" });
+  assert.equal(approvals[1].status, "rejected");
+  assert.equal(approvals[1].actionType, "");
+  assert.deepEqual(approvals[1].payload, {});
+  assert.deepEqual(state.approvalIds, ["a1", "a2"]);
+});
+
+test("job 按 jobId 原位更新；worktree、队列与视觉事件可归并", () => {
+  let state = createEmptyTimeline();
+  state = applyTaskEvents(state, [
+    event(1, "job.started", { jobId: "j1", command: "pnpm test" }),
+    event(2, "job.finished", { jobId: "j1", status: "failed", exitCode: 2 }),
+    event(3, "worktree.committed", { branch: "feat/timeline", changedFiles: 3, diffStat: "+20 -4" }),
+    event(4, "task.follow_up_queued", { prompt: "补测试", position: 1 }),
+    event(5, "task.vision_analyzed", { summary: "一张截图", attachmentIds: ["img1", "img2"] })
+  ]);
+
+  const jobs = itemsOf(state, "job");
+  assert.equal(jobs.length, 1);
+  assert.equal(jobs[0].jobId, "j1");
+  assert.equal(jobs[0].command, "pnpm test");
+  assert.equal(jobs[0].status, "failed");
+  assert.equal(jobs[0].exitCode, 2);
+  assert.equal(jobs[0].seq, 2);
+
+  const worktrees = itemsOf(state, "worktree");
+  assert.equal(worktrees.length, 1);
+  assert.equal(worktrees[0].action, "committed");
+  assert.equal(worktrees[0].branch, "feat/timeline");
+  assert.equal(worktrees[0].changedFiles, 3);
+  assert.equal(worktrees[0].diffStat, "+20 -4");
+  assert.equal(itemsOf(state, "queued")[0].prompt, "补测试");
+  assert.deepEqual(itemsOf(state, "vision")[0].attachmentIds, ["img1", "img2"]);
+
+  const unchanged = applyTaskEvent(state, event(6, "task.follow_ups_changed", { reason: "deleted" }));
+  assert.deepEqual(unchanged.items, state.items);
+  assert.equal(unchanged.lastSeq, 6);
+  state = unchanged;
+});
+
+test("task.finished 保留结束项；新一轮 follow_up 清除 finished", () => {
+  let state = createEmptyTimeline();
+  state = applyTaskEvent(state, event(1, "task.finished", { status: "completed" }));
+  assert.equal(state.finished, "completed");
+  assert.equal(itemsOf(state, "finished").length, 1);
+
+  state = applyTaskEvent(state, event(2, "task.follow_up", { prompt: "继续修复", round: 2 }));
+  assert.equal(state.finished, undefined);
+  assert.equal(itemsOf(state, "follow_up")[0].round, 2);
+  assert.equal(itemsOf(state, "finished").length, 1);
+
+  state = applyTaskEvent(state, event(3, "task.finished", { status: "failed" }));
+  assert.equal(state.finished, "failed");
+  state = applyTaskEvent(state, { type: "task.follow_up", prompt: "无 seq 追问", round: 3 });
+  assert.equal(state.finished, undefined);
+  assert.equal(state.lastSeq, 3);
+});
+
+test("重启/终局将遗留计划与普通审批降级为 expired，不覆盖已决策状态", () => {
+  let state = createEmptyTimeline();
+  state = applyTaskEvents(state, [
+    event(1, "plan.review_required", { approvalId: "plan_pending", round: 1, plan: plan() }),
+    event(2, "approval.required", { approvalId: "cmd_pending", actionType: "pty.execCommand", summary: "run", payload: {} }),
+    event(3, "plan.review_required", { approvalId: "plan_decided", round: 2, plan: plan() }),
+    event(4, "plan.review_resolved", { approvalId: "plan_decided", round: 2, approved: true }),
+    event(5, "plan.review_expired", { approvalId: "plan_pending", round: 1, reason: "daemon-restart" }),
+    event(6, "approval.expired", { approvalId: "cmd_pending", actionType: "pty.execCommand", reason: "daemon-restart" })
+  ]);
+
+  const plans = itemsOf(state, "plan");
+  assert.equal(plans.find((item) => item.approvalId === "plan_pending")?.reviewStatus, "expired");
+  assert.equal(plans.find((item) => item.approvalId === "plan_decided")?.reviewStatus, "approved");
+  assert.equal(itemsOf(state, "approval")[0].status, "expired");
+  assert.equal(state.planPending, false);
+
+  state = applyTaskEvent(state, event(7, "plan.review_required", { approvalId: "plan_new", round: 3, plan: plan() }));
+  assert.equal(state.planPending, true);
+  state = applyTaskEvent(state, event(8, "task.finished", { status: "interrupted", reason: "daemon-restart" }));
+  assert.equal(itemsOf(state, "plan").find((item) => item.approvalId === "plan_new")?.reviewStatus, "expired");
+  assert.equal(state.planPending, false);
+});
+
+test("节点输出仅保留最后 64000 字符并持续标记 truncated", () => {
+  let state = createEmptyTimeline();
+  const a = "a".repeat(30_000);
+  const b = "b".repeat(30_000);
+  const c = "c".repeat(30_000);
+
+  state = applyTaskEvents(state, [
+    event(1, "dag.node_update", { nodeId: "n1", status: "running", outputChunk: a }),
+    event(2, "dag.node_update", { nodeId: "n1", status: "running", outputChunk: b }),
+    event(3, "dag.node_update", { nodeId: "n1", status: "running", outputChunk: c })
+  ]);
+
+  let node = state.nodes["1:n1"];
+  assert.equal(node.output.length, MAX_NODE_OUTPUT_CHARS);
+  assert.equal(node.truncated, true);
+  assert.equal(node.output.slice(0, 4_000), "a".repeat(4_000));
+  assert.equal(node.output[4_000], "b");
+  assert.ok(node.output.endsWith("c".repeat(30_000)));
+
+  state = applyTaskEvent(state, event(4, "dag.node_update", { nodeId: "n1", outputChunk: "d".repeat(1_000) }));
+  node = state.nodes["1:n1"];
+  assert.equal(node.output.length, MAX_NODE_OUTPUT_CHARS);
+  assert.equal(node.truncated, true);
+  assert.equal(node.output[3_000], "b");
+  assert.ok(node.output.endsWith("d".repeat(1_000)));
+});

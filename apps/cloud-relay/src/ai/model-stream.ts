@@ -6,19 +6,31 @@ export interface ModelUsage {
   inputTokens?: number;
   outputTokens?: number;
   outputChars: number;
+  /** 拼接后的正文（对话落库用；通道重试时会重置） */
+  text?: string;
 }
 
 interface ModelReply {
   error?: unknown;
   status?: string;
-  choices?: { delta?: Record<string, unknown>; finish_reason?: string | null }[];
+  choices?: {
+    delta?: Record<string, unknown>;
+    message?: { content?: unknown };
+    finish_reason?: string | null;
+  }[];
   output?: unknown[];
+  output_text?: unknown;
   candidates?: {
     content?: { parts?: { text?: string; functionCall?: unknown }[] };
     finishReason?: string;
   }[];
   usage?: { prompt_tokens?: number; completion_tokens?: number; input_tokens?: number; output_tokens?: number };
   usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number; thoughtsTokenCount?: number };
+}
+
+function appendText(usage: ModelUsage, text: string) {
+  if (!text) return;
+  usage.text = (usage.text ?? "") + text;
 }
 
 function tokenCount(value: number | undefined): value is number {
@@ -48,6 +60,19 @@ export function readModelReply(value: unknown, usage: ModelUsage, protocol: Offi
   updateUsage(usage, reply, protocol);
   const output = protocol === "responses" ? reply.output : protocol === "gemini" ? reply.candidates : reply.choices;
   if (reply.error || reply.status === "failed" || !Array.isArray(output)) throw new Error("上游返回的推理结果不完整");
+  if (protocol === "chat-completions") {
+    for (const choice of reply.choices ?? []) {
+      if (typeof choice.message?.content === "string") appendText(usage, choice.message.content);
+    }
+  } else if (protocol === "responses") {
+    if (typeof reply.output_text === "string") appendText(usage, reply.output_text);
+  } else {
+    for (const candidate of reply.candidates ?? []) {
+      for (const part of candidate.content?.parts ?? []) {
+        if (typeof part.text === "string") appendText(usage, part.text);
+      }
+    }
+  }
 }
 
 function readFrame(frame: string, usage: ModelUsage, protocol: OfficialModelProtocol) {
@@ -68,7 +93,10 @@ function readFrame(frame: string, usage: ModelUsage, protocol: OfficialModelProt
   if (protocol === "responses") {
     if (chunk.response) updateUsage(usage, chunk.response, protocol);
     if (chunk.type === "error" || chunk.type === "response.failed") throw new Error("上游返回流式错误");
-    if (typeof chunk.delta === "string") usage.outputChars += chunk.delta.length;
+    if (typeof chunk.delta === "string") {
+      usage.outputChars += chunk.delta.length;
+      appendText(usage, chunk.delta);
+    }
     const output = Boolean(chunk.delta) || chunk.item?.type === "function_call";
     const finished = chunk.type === "response.completed" || chunk.type === "response.incomplete";
     return { output, finished, done: finished };
@@ -80,7 +108,10 @@ function readFrame(frame: string, usage: ModelUsage, protocol: OfficialModelProt
     for (const candidate of chunk.candidates ?? []) {
       finished ||= Boolean(candidate.finishReason);
       for (const part of candidate.content?.parts ?? []) {
-        if (typeof part.text === "string") usage.outputChars += part.text.length;
+        if (typeof part.text === "string") {
+          usage.outputChars += part.text.length;
+          appendText(usage, part.text);
+        }
         if (part.functionCall) usage.outputChars += JSON.stringify(part.functionCall).length;
         output ||= Boolean(part.text || part.functionCall);
       }
@@ -89,7 +120,10 @@ function readFrame(frame: string, usage: ModelUsage, protocol: OfficialModelProt
   }
   for (const choice of chunk.choices ?? []) {
     const delta = choice.delta ?? {};
-    if (typeof delta.content === "string") usage.outputChars += delta.content.length;
+    if (typeof delta.content === "string") {
+      usage.outputChars += delta.content.length;
+      appendText(usage, delta.content);
+    }
     if (delta.tool_calls) usage.outputChars += JSON.stringify(delta.tool_calls).length;
     finished ||= Boolean(choice.finish_reason);
     output ||= Boolean(delta.content || delta.tool_calls || delta.function_call || delta.reasoning_content || delta.refusal);

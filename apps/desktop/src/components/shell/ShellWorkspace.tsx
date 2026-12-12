@@ -1,4 +1,4 @@
-import React, { useEffect } from "react";
+import React, { useEffect, useRef } from "react";
 import { Globe, Plus, Terminal as TerminalIcon, X } from "lucide-react";
 import { useShell } from "../../store/shell";
 import { useShortcuts } from "../../lib/shortcuts";
@@ -20,11 +20,14 @@ export function ShellWorkspace({ defaultCwd, connected, tasks, visible = true }:
   const openTab = useShell((state) => state.openTab);
   const closeTab = useShell((state) => state.closeTab);
   const setActiveTab = useShell((state) => state.setActiveTab);
+  const autoOpenedRef = useRef(false);
 
-  // 首次进入且引擎在线：自动开一个终端
+  // 首次进入且引擎在线：自动开一个终端。用户主动关完最后一个标签后保持空状态。
   useEffect(() => {
-    if (connected && tabs.length === 0) openTab({ kind: "terminal", cwd: defaultCwd });
-  }, [connected, tabs.length, openTab, defaultCwd]);
+    if (!connected || autoOpenedRef.current) return;
+    autoOpenedRef.current = true;
+    if (useShell.getState().tabs.length === 0) openTab({ kind: "terminal", cwd: defaultCwd });
+  }, [connected, openTab, defaultCwd]);
 
   // ⌘T 新建终端标签（可在设置页重绑定）
   useShortcuts(
@@ -49,7 +52,7 @@ export function ShellWorkspace({ defaultCwd, connected, tasks, visible = true }:
               tab.id === activeTabId ? "bg-active text-fg" : "text-fg-muted hover:bg-hover"
             }`}
           >
-            <TerminalIcon size={12} />
+            {tab.title === "浏览器" ? <Globe size={12} /> : <TerminalIcon size={12} />}
             <span className="max-w-[160px] truncate">{tab.title}</span>
             <button
               type="button"
@@ -94,7 +97,7 @@ export function ShellWorkspace({ defaultCwd, connected, tasks, visible = true }:
         ) : (
           tabs.map((tab) => (
             <div key={tab.id} className={tab.id === activeTabId ? "h-full w-full" : "hidden"}>
-              <PaneTree tabId={tab.id} node={tab.root} visible={tab.id === activeTabId} tasks={tasks} />
+              <PaneTree tabId={tab.id} node={tab.root} visible={visible && tab.id === activeTabId} tasks={tasks} />
             </div>
           ))
         )}
