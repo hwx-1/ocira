@@ -168,7 +168,9 @@ const AGENT_SPECS: AgentSpec[] = [
     importHint: "Trae 桌面端内置云模型不提供无头 CLI 通道；可查看其模型并按需通过 API Key 接入",
     extraLocations: [
       "/Applications/Trae.app/Contents/Resources/app/bin/trae",
-      "/Applications/Trae CN.app/Contents/Resources/app/bin/trae"
+      "/Applications/Trae CN.app/Contents/Resources/app/bin/trae",
+      "/Applications/Trae CN.app/Contents/Resources/app/bin/trae-cn",
+      "/Applications/Trae CN.app/Contents/Resources/app/bin/marscode"
     ],
     appLocations: [
       ...macAppPaths("Trae.app", "Trae CN.app"),
@@ -203,12 +205,14 @@ const AGENT_SPECS: AgentSpec[] = [
     label: "Antigravity（Google AI 编辑器）",
     category: "editor",
     binName: "agy",
-    probeBinVersion: true,
+    probeBinVersion: false,
     importMode: "detect-only",
     importHint: "已识别 Antigravity 环境与模型；如需无头调用 Google 模型可安装并导入 Gemini CLI",
     extraLocations: [
       path.join(HOME, ".gemini", "antigravity", "bin", "agy"),
-      "/Applications/Antigravity.app/Contents/Resources/app/bin/antigravity"
+      path.join(HOME, ".gemini", "antigravity", "bin", "agentapi"),
+      "/Applications/Antigravity.app/Contents/Resources/app/bin/antigravity",
+      "/Applications/Antigravity.app/Contents/MacOS/Antigravity"
     ],
     appLocations: [
       ...macAppPaths("Antigravity.app"),
@@ -247,6 +251,8 @@ const AGENT_SPECS: AgentSpec[] = [
     importMode: "detect-only",
     importHint: "Cursor 编辑器内置模型不提供无头 CLI 通道；可在设置 → 导入中导入历史会话",
     extraLocations: [
+      path.join(HOME, ".local", "bin", "cursor-agent"),
+      path.join(HOME, ".cursor", "bin", "agent"),
       "/Applications/Cursor.app/Contents/Resources/app/bin/cursor"
     ],
     appLocations: [
@@ -314,9 +320,13 @@ const AGENT_SPECS: AgentSpec[] = [
     category: "cli",
     binName: "kimi",
     probeBinVersion: true,
-    importMode: "detect-only",
-    importHint: "已检测到 Kimi CLI；如需在平台内调用可使用 Moonshot API Key 接入",
-    extraLocations: [path.join(appSupport("orca", "agent-runtimes"), "kimi", "*", "kimi")],
+    importMode: "local-cli",
+    importHint: "复用本机 Kimi CLI 凭据与配置，无需填写 API Key",
+    extraLocations: [
+      path.join(HOME, ".kimi", "bin", "kimi"),
+      path.join(HOME, ".local", "bin", "kimi"),
+      path.join(appSupport("orca", "agent-runtimes"), "kimi", "*", "kimi")
+    ],
     catalogModels: [
       { id: "kimi-k2-0905-preview", label: "Kimi K2" }
     ]
@@ -751,10 +761,23 @@ async function probeClaudeAuth(): Promise<ProbeResult> {
   const desktopCfgPath = path.join(appSupport("Claude"), "config.json");
   if (pathExists(desktopCfgPath)) configPaths.push(desktopCfgPath);
 
-  if (process.env.ANTHROPIC_API_KEY) {
+  if (process.env.ANTHROPIC_API_KEY || process.env.ANTHROPIC_AUTH_TOKEN) {
     return {
       authStatus: "api_key",
-      authHint: "环境变量 ANTHROPIC_API_KEY",
+      authHint: process.env.ANTHROPIC_API_KEY ? "环境变量 ANTHROPIC_API_KEY" : "环境变量 ANTHROPIC_AUTH_TOKEN",
+      defaultModel,
+      configPaths,
+      discoveredModels
+    };
+  }
+  const settingsEnv = settings?.env && typeof settings.env === "object" ? (settings.env as Record<string, unknown>) : undefined;
+  if (
+    (typeof settingsEnv?.ANTHROPIC_AUTH_TOKEN === "string" && settingsEnv.ANTHROPIC_AUTH_TOKEN.trim()) ||
+    (typeof settingsEnv?.ANTHROPIC_API_KEY === "string" && settingsEnv.API_KEY !== "" && String(settingsEnv.ANTHROPIC_API_KEY).trim())
+  ) {
+    return {
+      authStatus: "api_key",
+      authHint: "~/.claude/settings.json env 凭据配置",
       defaultModel,
       configPaths,
       discoveredModels
@@ -1262,7 +1285,12 @@ function probeGenericAuth(spec: AgentSpec): ProbeResult {
   let defaultModel: string | undefined;
 
   const candidates: Record<string, string[]> = {
-    "kimi-cli": [path.join(HOME, ".kimi", "config.json"), path.join(HOME, ".kimi", "settings.json")],
+    "kimi-cli": [
+      path.join(HOME, ".kimi", "config.json"),
+      path.join(HOME, ".kimi", "settings.json"),
+      path.join(HOME, ".kimi", "config.toml"),
+      path.join(HOME, ".kimi", "credentials.json")
+    ],
     "qwen-code": [path.join(HOME, ".qwen", "settings.json"), path.join(HOME, ".qwen", "oauth_creds.json")],
     aider: [path.join(HOME, ".aider.conf.yml")]
   };
@@ -1275,6 +1303,13 @@ function probeGenericAuth(spec: AgentSpec): ProbeResult {
         defaultModel = data.model.trim();
         discoveredModels.push({ id: defaultModel, origin: "config", isDefault: true });
       }
+    } else if (p.endsWith(".toml")) {
+      const text = readTextSafe(p);
+      const m = text?.match(/^\s*default_model\s*=\s*["']([^"']+)["']/m);
+      if (m?.[1]) {
+        defaultModel = m[1].trim();
+        discoveredModels.push({ id: defaultModel, origin: "config", isDefault: true });
+      }
     } else if (p.endsWith(".yml")) {
       const text = readTextSafe(p);
       const m = text?.match(/^\s*model:\s*([^\s#]+)/m);
@@ -1283,6 +1318,12 @@ function probeGenericAuth(spec: AgentSpec): ProbeResult {
         discoveredModels.push({ id: defaultModel, origin: "config", isDefault: true });
       }
     }
+  }
+  if (spec.kind === "kimi-cli" && pathExists(path.join(HOME, ".kimi", "credentials.json"))) {
+    return { authStatus: "logged_in", authHint: "Kimi CLI 登录凭据", defaultModel, configPaths, discoveredModels };
+  }
+  if (spec.kind === "kimi-cli" && (process.env.MOONSHOT_API_KEY || process.env.KIMI_API_KEY)) {
+    return { authStatus: "api_key", authHint: "环境变量 MOONSHOT_API_KEY / KIMI_API_KEY", defaultModel, configPaths, discoveredModels };
   }
   if (spec.kind === "qwen-code" && pathExists(path.join(HOME, ".qwen", "oauth_creds.json"))) {
     return { authStatus: "logged_in", authHint: "Qwen 账号 OAuth 登录", defaultModel, configPaths, discoveredModels };

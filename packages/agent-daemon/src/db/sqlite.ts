@@ -647,6 +647,9 @@ class DaemonDatabase {
     if (!chatCols.some((c) => c.name === "bot_id")) {
       this.db.exec("ALTER TABLE chat_sessions ADD COLUMN bot_id TEXT");
     }
+    if (!chatCols.some((c) => c.name === "cli_sessions")) {
+      this.db.exec("ALTER TABLE chat_sessions ADD COLUMN cli_sessions TEXT");
+    }
     const chatMessageCols = this.db.prepare("PRAGMA table_info(chat_messages)").all() as { name: string }[];
     if (!chatMessageCols.some((c) => c.name === "task_id")) {
       this.db.exec("ALTER TABLE chat_messages ADD COLUMN task_id TEXT");
@@ -1499,6 +1502,35 @@ class DaemonDatabase {
     return this.db
       .prepare("SELECT id, title, bot_id as botId, archived_at as archivedAt, created_at as createdAt, updated_at as updatedAt FROM chat_sessions WHERE id = ?")
       .get(id) as ChatSessionRow | undefined;
+  }
+
+  public getChatCliSession(sessionId: string, cliKind: string): string | undefined {
+    const row = this.db.prepare("SELECT cli_sessions FROM chat_sessions WHERE id = ?").get(sessionId) as { cli_sessions?: string | null } | undefined;
+    if (!row?.cli_sessions) return undefined;
+    try {
+      const map = JSON.parse(row.cli_sessions) as Record<string, unknown>;
+      return typeof map[cliKind] === "string" && map[cliKind] ? map[cliKind] : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  public setChatCliSession(sessionId: string, cliKind: string, cliSessionId: string): void {
+    const clean = cliSessionId.trim();
+    if (!clean) return;
+    const row = this.db.prepare("SELECT cli_sessions FROM chat_sessions WHERE id = ?").get(sessionId) as { cli_sessions?: string | null } | undefined;
+    if (!row) return;
+    let map: Record<string, string> = {};
+    if (row.cli_sessions) {
+      try {
+        map = JSON.parse(row.cli_sessions) as Record<string, string>;
+      } catch {
+        map = {};
+      }
+    }
+    if (map[cliKind] === clean) return;
+    map[cliKind] = clean;
+    this.db.prepare("UPDATE chat_sessions SET cli_sessions = ? WHERE id = ?").run(JSON.stringify(map), sessionId);
   }
 
   public appendChatTurn(input: {

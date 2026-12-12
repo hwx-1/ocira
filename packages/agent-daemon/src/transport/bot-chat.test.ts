@@ -24,8 +24,14 @@ if (!prompt || fs.existsSync("fail")) {
   emit({ type: "turn.failed", error: { message: "Local model unavailable" } });
   process.exitCode = 1;
 } else {
-  const model = process.argv.includes("-m") ? process.argv[process.argv.indexOf("-m") + 1] : "default";
-  emit({ type: "item.completed", item: { type: "agent_message", text: "收到 " + model } });
+  const args = process.argv.slice(2);
+  const model = args.includes("-m") ? args[args.indexOf("-m") + 1] : "default";
+  const resumeIdx = args.indexOf("resume");
+  const resumedId = resumeIdx >= 0 ? args[args.length - 2] : null;
+  if (!args.includes("--ephemeral")) {
+    emit({ type: "thread.started", thread_id: resumedId || "codex_thread_" + model });
+  }
+  emit({ type: "item.completed", item: { type: "agent_message", text: (resumedId ? "续接 " + resumedId + " " : "收到 ") + model } });
   emit({ type: "turn.completed", usage: { input_tokens: 11, output_tokens: 3 } });
 }
 `, { mode: 0o700 });
@@ -122,7 +128,9 @@ if (!prompt || fs.existsSync("fail")) {
     expect(retry).toMatchObject({ type: "chat.done", answer: "收到 " + model + "\n", logicalModelId, fellBack: false });
     const history = await rpc("chat.history", { sessionId: failed.sessionId });
     expect(history.messages.map((m: { content: string }) => m.content)).toEqual([BOT_CREATED_KICKOFF, retry.answer]);
-    expect(await chat(bot.id, "续聊", failed.sessionId)).toMatchObject({ type: "chat.done", logicalModelId });
+    expect(await chat(bot.id, "续聊", failed.sessionId)).toMatchObject({
+      type: "chat.done", logicalModelId, answer: `续接 codex_thread_${model} ${model}\n`
+    });
 
     const legacy = await create("Legacy", "local-codex");
     const auto = await create("Auto");
@@ -184,7 +192,7 @@ if (!prompt || fs.existsSync("fail")) {
     expect(switchedHistory.messages.map((m: { content: string }) => m.content)).toEqual(["hi", switchedRetry.answer]);
     await rpc("bot.update", { botId: official.id, preferredModelId: null });
     expect(await chat(official.id, "切回聊天默认", cloudFail.sessionId)).toMatchObject({
-      type: "chat.done", logicalModelId, answer: "收到 " + model + "\n"
+      type: "chat.done", logicalModelId, answer: `续接 codex_thread_default ${model}\n`
     });
     expect(cloudCalls).toBe(1);
 

@@ -128,7 +128,10 @@ export function ProviderBrandIcon({ id, size = 16 }: { id: string; size?: number
   if (id === "ollama" || id === "lm-studio") {
     return <Cpu size={size} strokeWidth={1.8} className="text-fg" />;
   }
-  if (id === "openclaw" || id === "opencode") {
+  if (id === "antigravity" || id === "cursor" || id === "trae" || id === "doubao") {
+    return <Sparkles size={size - 1} strokeWidth={1.8} className="text-fg" />;
+  }
+  if (id === "openclaw" || id === "opencode" || id === "kimi-cli") {
     return <Terminal size={size} strokeWidth={1.8} className="text-fg" />;
   }
   if (id === "byok") {
@@ -242,14 +245,43 @@ export function BotModelSelector({
     const result: ProviderGroup[] = [];
     const coveredLogicalIds = new Set<string>();
 
-    const runnableLocalAgents = (localScan?.agents ?? []).filter(
-      (a) => a.installed && a.importable
-    );
+    const installedLocalAgents = (localScan?.agents ?? [])
+      .filter((a) => a.installed)
+      .sort((a, b) => Number(b.importable) - Number(a.importable));
 
-    for (const agent of runnableLocalAgents) {
+    for (const agent of installedLocalAgents) {
       const shortName = agent.label.split("（")[0].trim();
       const authed = agent.authStatus === "logged_in" || agent.authStatus === "api_key";
       const items: ModelEntry[] = [];
+
+      if (!agent.importable) {
+        const discovered = agent.models ?? [];
+        for (const m of discovered) {
+          items.push({
+            key: `${agent.kind}:${m.id}`,
+            logicalModelId: `detected:${agent.kind}:${m.id}`,
+            label: m.label || m.id,
+            sub: isEn
+              ? "Detected app · configure API Key in Model Pool to run"
+              : "已识别本机应用 · 暂不支持无头 CLI，请在模型池配 Key",
+            tag: isEn ? "Detected" : "仅识别",
+            tagTone: "muted",
+            disabled: true
+          });
+        }
+        if (!items.length) continue;
+        result.push({
+          id: agent.kind,
+          label: shortName,
+          labelEn: shortName,
+          badge: isEn ? "Detected" : "仅识别",
+          badgeTone: "muted",
+          kind: "local",
+          agent,
+          items
+        });
+        continue;
+      }
 
       // 默认模型入口（沿用 CLI 自身当前配置，零参数冲突）
       const defaultPending = buildPendingLocal(agent, undefined, taskModels);

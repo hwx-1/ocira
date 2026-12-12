@@ -24,6 +24,14 @@ export interface LocalCliRunParams {
   messages: LocalCliMessage[];
   abortSignal?: AbortSignal;
   cwd?: string;
+  /** 内部探测或结构化规划时为 true，避免写入用户客户端会话列表 */
+  ephemeral?: boolean;
+  /** Ocira 侧会话 ID，供支持外部指定 session-id 的客户端复用 */
+  ociraSessionId?: string;
+  /** 续聊时传入本机 CLI 自己的会话/线程 ID（如 Codex thread_id / Claude session_id） */
+  cliSessionId?: string;
+  /** CLI 返回或新建会话 ID 时回调，便于持久化到对应对话 */
+  onSessionId?: (sessionId: string) => void;
 }
 
 export interface LocalCliStreamResult {
@@ -39,7 +47,11 @@ function buildPrompt(params: LocalCliRunParams): { prompt: string; systemText: s
   ].filter(Boolean);
 
   let prompt: string;
-  if (nonSystem.length === 1 && nonSystem[0].role === "user") {
+  const lastUser = [...nonSystem].reverse().find((m) => m.role === "user");
+  if (!params.ephemeral && params.cliSessionId && lastUser) {
+    // 续聊已知的客户端会话时只传最新一条用户消息，由客户端自身携带历史上下文
+    prompt = lastUser.content;
+  } else if (nonSystem.length === 1 && nonSystem[0].role === "user") {
     prompt = nonSystem[0].content;
   } else {
     prompt =
@@ -49,46 +61,87 @@ function buildPrompt(params: LocalCliRunParams): { prompt: string; systemText: s
   return { prompt, systemText: systemParts.join("\n\n") };
 }
 
-function buildCommand(params: LocalCliRunParams): { args: string[]; mode: "claude-json" | "codex-json" | "raw"; stdin?: string } {
+type CliOutputMode = "claude-json" | "codex-json" | "gemini-json" | "opencode-json" | "kimi-json" | "raw";
+
+export function buildLocalCliCommand(params: LocalCliRunParams): { args: string[]; mode: CliOutputMode; stdin?: string } {
   const { prompt, systemText } = buildPrompt(params);
   const model = params.model?.trim();
   const useModel = model && model !== "default" && model !== "auto";
+  const resumeId = !params.ephemeral ? params.cliSessionId?.trim() : undefined;
 
   if (params.cliKind === "claude-code") {
     const args = ["-p", prompt, "--output-format", "stream-json", "--verbose"];
+    if (params.ephemeral) args.push("--no-session-persistence");
+    else if (resumeId) args.push("--resume", resumeId);
     if (systemText) args.push("--append-system-prompt", systemText);
     if (useModel) args.push("--model", model);
     return { args, mode: "claude-json" };
   }
   if (params.cliKind === "codex") {
-    const fullPrompt = systemText ? `${systemText}\n\n${prompt}` : prompt;
-    const args = ["exec", "--json", "--skip-git-repo-check", "--ephemeral", "--sandbox", "read-only"];
+    const fullPrompt = !resumeId && systemText ? `${systemText}\n\n${prompt}` : prompt;
+    const args = resumeId
+      ? ["exec", "resume", "--json", "--skip-git-repo-check"]
+      : ["exec", "--json", "--skip-git-repo-check"];
+    if (params.ephemeral) args.push("--ephemeral");
+    if (!resumeId) args.push("--sandbox", "read-only");
     if (useModel) args.push("-m", model);
+    if (resumeId) args.push(resumeId);
     // Bot 历史和系统提示可能很长，也不应出现在进程参数里。
     args.push("-");
     return { args, mode: "codex-json", stdin: fullPrompt };
   }
   if (params.cliKind === "openclaw") {
-    const fullPrompt = systemText ? `${systemText}\n\n${prompt}` : prompt;
+    const targetSessionId = !params.ephemeral ? (resumeId || params.ociraSessionId?.trim()) : undefined;
+    const fullPrompt = !resumeId && systemText ? `${systemText}\n\n${prompt}` : prompt;
     const args = ["agent", "--message", fullPrompt];
+    if (targetSessionId) args.push("--session-id", targetSessionId);
     if (useModel) args.push("--model", model);
     return { args, mode: "raw" };
   }
   if (params.cliKind === "opencode") {
-    const fullPrompt = systemText ? `${systemText}\n\n${prompt}` : prompt;
+    const fullPrompt = !resumeId && systemText ? `${systemText}\n\n${prompt}` : prompt;
+    if (!params.ephemeral) {
+      const args = ["run", "--format", "json"];
+      if (resumeId) args.push("--session", resumeId);
+      if (useModel) args.push("-m", model);
+      args.push(fullPrompt);
+      return { args, mode: "opencode-json" };
+    }
     const args = ["run", fullPrompt];
     if (useModel) args.push("-m", model);
     return { args, mode: "raw" };
   }
-  // gemini-cli：-p 非交互模式，stdout 即回复文本
-  const fullPrompt = systemText ? `${systemText}\n\n${prompt}` : prompt;
+  if (params.cliKind === "kimi-cli") {
+    const fullPrompt = !resumeId && systemText ? `${systemText}\n\n${prompt}` : prompt;
+    if (!params.ephemeral) {
+      const args = ["-p", fullPrompt, "--output-format", "stream-json"];
+      if (resumeId) args.push("--session", resumeId);
+      if (useModel) args.push("-m", model);
+      return { args, mode: "kimi-json" };
+    }
+    const args = ["-p", fullPrompt, "--output-format", "text"];
+    if (useModel) args.push("-m", model);
+    return { args, mode: "raw" };
+  }
+  // gemini-cli：用户对话走 stream-json 以记录并续接 session_id；内部探测保持纯文本
+  const fullPrompt = !resumeId && systemText ? `${systemText}\n\n${prompt}` : prompt;
+  if (!params.ephemeral) {
+    const args = ["-p", fullPrompt, "--output-format", "stream-json"];
+    if (resumeId) args.push("--resume", resumeId);
+    if (useModel) args.push("-m", model);
+    return { args, mode: "gemini-json" };
+  }
   const args = ["-p", fullPrompt];
   if (useModel) args.push("-m", model);
   return { args, mode: "raw" };
 }
 
 export function runLocalCliStream(params: LocalCliRunParams): LocalCliStreamResult {
-  const { args, mode, stdin } = buildCommand(params);
+  const { args, mode, stdin } = buildLocalCliCommand(params);
+  if (!params.ephemeral && params.cliKind === "openclaw") {
+    const targetSessionId = params.cliSessionId?.trim() || params.ociraSessionId?.trim();
+    if (targetSessionId) params.onSessionId?.(targetSessionId);
+  }
   const child = spawn(params.cliPath, args, {
     cwd: params.cwd || os.homedir(),
     env: process.env,
@@ -146,14 +199,23 @@ export function runLocalCliStream(params: LocalCliRunParams): LocalCliStreamResu
       try {
         evt = JSON.parse(trimmed);
       } catch {
-        return null; // 非 JSON 日志行忽略
+        return mode === "kimi-json" ? line + "\n" : null; // 非 JSON 日志行忽略（kimi 兼容文本降级）
       }
-      if (mode === "claude-json") {
+      if (mode === "claude-json" || mode === "kimi-json") {
+        if (typeof evt.session_id === "string" && evt.session_id.trim()) {
+          params.onSessionId?.(evt.session_id.trim());
+        }
         if (evt.type === "assistant" && Array.isArray(evt.message?.content)) {
           const texts = evt.message.content
             .filter((c: any) => c?.type === "text" && typeof c.text === "string")
             .map((c: any) => c.text);
           return texts.length > 0 ? texts.join("") + "\n" : null;
+        }
+        if (mode === "kimi-json" && typeof evt.content === "string" && evt.role === "assistant") {
+          return evt.content + "\n";
+        }
+        if (mode === "kimi-json" && typeof evt.text === "string" && !evt.is_error) {
+          return evt.text + "\n";
         }
         if (evt.type === "result") {
           finalUsage = {
@@ -164,11 +226,52 @@ export function runLocalCliStream(params: LocalCliRunParams): LocalCliStreamResu
             completionTokens: evt.usage?.output_tokens ?? 0
           };
           if (typeof evt.result === "string") claudeResultText = evt.result;
-          if (evt.is_error) runError = evt.result || "Claude Code 返回错误";
+          if (evt.is_error) runError = evt.result || `${params.cliKind} 返回错误`;
+        }
+        return null;
+      }
+      if (mode === "gemini-json") {
+        if (typeof evt.session_id === "string" && evt.session_id.trim()) {
+          params.onSessionId?.(evt.session_id.trim());
+        }
+        if (evt.type === "message" && evt.role === "assistant" && typeof evt.content === "string") {
+          return evt.content;
+        }
+        if (evt.type === "result") {
+          finalUsage = {
+            promptTokens: evt.stats?.input_tokens ?? evt.usage?.input_tokens ?? 0,
+            completionTokens: evt.stats?.output_tokens ?? evt.usage?.output_tokens ?? 0
+          };
+          if (evt.status === "error" || evt.is_error) {
+            runError = evt.error?.message || evt.message || "Gemini CLI 返回错误";
+          }
+        }
+        return null;
+      }
+      if (mode === "opencode-json") {
+        const sid = evt.sessionID || evt.session_id;
+        if (typeof sid === "string" && sid.trim()) {
+          params.onSessionId?.(sid.trim());
+        }
+        if (evt.type === "text" && evt.part?.type === "text" && typeof evt.part.text === "string") {
+          return evt.part.text;
+        }
+        if (evt.type === "step_finish" && evt.part?.tokens) {
+          finalUsage = {
+            promptTokens: (evt.part.tokens.input ?? 0) + (evt.part.tokens.cache?.read ?? 0),
+            completionTokens: evt.part.tokens.output ?? 0
+          };
+        }
+        if (evt.type === "error") {
+          runError = evt.error?.message || evt.message || "OpenCode 返回错误";
         }
         return null;
       }
       // codex-json
+      if (evt.type === "thread.started" && typeof evt.thread_id === "string" && evt.thread_id.trim()) {
+        params.onSessionId?.(evt.thread_id.trim());
+        return null;
+      }
       if (evt.type === "item.completed" && evt.item?.type === "agent_message" && typeof evt.item.text === "string") {
         return evt.item.text + "\n";
       }
@@ -215,8 +318,8 @@ export function runLocalCliStream(params: LocalCliRunParams): LocalCliStreamResu
 
       const exitCode = await exit;
 
-      // claude 只发 result 不发 assistant 消息时兜底输出 result 文本
-      if (!emittedAny && mode === "claude-json" && claudeResultText.trim() && !runError) {
+      // claude / kimi 只发 result 不发 assistant 消息时兜底输出 result 文本
+      if (!emittedAny && (mode === "claude-json" || mode === "kimi-json") && claudeResultText.trim() && !runError) {
         emittedAny = true;
         yield claudeResultText;
       }

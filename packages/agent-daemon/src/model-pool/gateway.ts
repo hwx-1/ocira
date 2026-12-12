@@ -121,6 +121,11 @@ interface StreamWithFallbackParams {
   onRoute?: (info: { endpointId: string; logicalModelId: string }) => void;
   /** 内部：Provider 已产生文本或工具调用，禁止透明重试。 */
   onCandidateCommit?: () => void;
+  /** 本机 CLI 会话持久化控制（默认 true 保持无痕，仅用户对话设为 false 同步到客户端） */
+  ephemeral?: boolean;
+  ociraSessionId?: string;
+  getCliSessionId?: (cliKind: LocalCliKind) => string | undefined;
+  onCliSessionId?: (cliKind: LocalCliKind, sessionId: string) => void;
 }
 
 function isProviderRoute(ep: CandidateEndpoint): ep is ProviderRouteEndpoint {
@@ -814,6 +819,7 @@ export class ModelPoolGateway {
       "gemini-cli": { label: "Gemini CLI", contextWindow: 1_000_000 },
       openclaw: { label: "OpenClaw", contextWindow: 200_000 },
       opencode: { label: "OpenCode", contextWindow: 200_000 },
+      "kimi-cli": { label: "Kimi CLI", contextWindow: 128_000 },
       ollama: { label: "Ollama", contextWindow: 128_000 },
       "lm-studio": { label: "LM Studio", contextWindow: 128_000 }
     };
@@ -918,7 +924,7 @@ export class ModelPoolGateway {
     const start = Date.now();
     try {
       if (ep.providerType === "local-cli") {
-        await collectLocalCliText(this.localCliParams(ep, { system: "", prompt: "Reply with OK" }));
+        await collectLocalCliText(this.localCliParams(ep, { system: "", prompt: "Reply with OK", ephemeral: true }));
       } else {
         const model = this.createLanguageModel(ep);
         await generateText({
@@ -1056,7 +1062,8 @@ export class ModelPoolGateway {
       .filter((ep) => this.providerMatchesTier(ep.providerModel, options.requiredCapability));
     const explicitLogicalId = options.preferredModelId ?? options.logicalModelId;
     if (options.endpointId) {
-      const builtIn = this.endpoints.filter((ep) => ep.endpointId === options.endpointId && ep.enabled && ep.circuitOpenUntil <= now
+      const builtIn = this.endpoints.filter((ep) => ep.endpointId === options.endpointId && ep.enabled
+        && (ep.circuitOpenUntil <= now || (options.strict && ep.providerType === "local-cli"))
         && (!options.actualModelName || ep.actualModelName === options.actualModelName)
         && (!options.source || this.taskModelSource(ep) === options.source));
       const provider = providerRoutes.filter((ep) => ep.endpointId === options.endpointId
@@ -1262,19 +1269,37 @@ export class ModelPoolGateway {
     return [{ role: "user", content: prompt ?? "" }];
   }
 
-  private localCliParams(ep: ProviderEndpoint, params: { system: string; prompt?: string; messages?: CoreMessage[]; abortSignal?: AbortSignal }) {
+  private localCliParams(
+    ep: ProviderEndpoint,
+    params: {
+      system: string;
+      prompt?: string;
+      messages?: CoreMessage[];
+      abortSignal?: AbortSignal;
+      ephemeral?: boolean;
+      ociraSessionId?: string;
+      getCliSessionId?: (cliKind: LocalCliKind) => string | undefined;
+      onCliSessionId?: (cliKind: LocalCliKind, sessionId: string) => void;
+    }
+  ) {
     if (!ep.extraConfig?.cliKind || !ep.extraConfig?.cliPath) {
       throw new Error(`[LocalCLI] 通道 ${ep.endpointId} 缺少 cliKind / cliPath 配置，请重新扫描接入`);
     }
+    const cliKind = ep.extraConfig.cliKind;
+    const ephemeral = params.ephemeral ?? true;
     return {
-      cliKind: ep.extraConfig.cliKind,
-      cliPath: ep.extraConfig.cliKind === "codex" && ep.extraConfig.localAppKind === "codex"
+      cliKind,
+      cliPath: cliKind === "codex" && ep.extraConfig.localAppKind === "codex"
         ? resolveImportedCodexPath(ep.extraConfig.cliPath)
         : ep.extraConfig.cliPath,
       model: ep.actualModelName,
       system: params.system,
       messages: this.toLocalCliMessages(params.prompt, params.messages),
-      abortSignal: params.abortSignal
+      abortSignal: params.abortSignal,
+      ephemeral,
+      ociraSessionId: ephemeral ? undefined : params.ociraSessionId,
+      cliSessionId: ephemeral ? undefined : params.getCliSessionId?.(cliKind),
+      onSessionId: ephemeral ? undefined : (sid: string) => params.onCliSessionId?.(cliKind, sid)
     };
   }
 
@@ -1443,7 +1468,8 @@ export class ModelPoolGateway {
             this.localCliParams(ep, {
               system: params.system,
               prompt: `${params.prompt}\n\n请只输出一个符合以下 JSON Schema 的 JSON 对象，不要输出解释、Markdown 代码块或任何其他文本：\n${schemaText}`,
-              abortSignal: params.abortSignal
+              abortSignal: params.abortSignal,
+              ephemeral: true
             })
           );
           const object = params.schema.parse(extractJsonFromText(res.text));
@@ -1540,7 +1566,7 @@ export class ModelPoolGateway {
           return { text: providerResult.text, steps: [], usedEndpoint: ep.endpointId };
         }
         if (ep.providerType === "local-cli") {
-          const res = await collectLocalCliText(this.localCliParams(ep, { system: params.system, prompt: params.prompt }));
+          const res = await collectLocalCliText(this.localCliParams(ep, { system: params.system, prompt: params.prompt, ephemeral: true }));
           this.markSuccess(ep);
           daemonDb.recordUsage({
             traceId: params.traceId,

@@ -1278,6 +1278,10 @@ export class DaemonControlHub {
         system: options.system,
         messages,
         abortSignal: controller.signal,
+        ephemeral: false,
+        ociraSessionId: sessionId,
+        getCliSessionId: (cliKind) => daemonDb.getChatCliSession(sessionId, cliKind),
+        onCliSessionId: (cliKind, cliSessionId) => daemonDb.setChatCliSession(sessionId, cliKind, cliSessionId),
         onRoute: (info) => {
           routed = info;
         }
