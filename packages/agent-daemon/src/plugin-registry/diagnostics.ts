@@ -34,6 +34,14 @@ export interface PluginDiagnosticsExport {
     /** 经内核 dag 扩展实际分派的任务数；legacy 模式应保持为 0。 */
     dispatchedTasks: number;
     error?: string;
+    /** DeepSeek Harness「万物皆可插件」运行时拓扑摘要。 */
+    harness?: {
+      activePlugins: number;
+      pendingPlugins: number;
+      errorPlugins: number;
+      services: string[];
+      plugins: Array<{ name: string; status: string; provides: string[]; inject: string[] }>;
+    };
   };
   plugins: unknown[];
   failures: PluginFailureSummary[];

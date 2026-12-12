@@ -1,0 +1,825 @@
+import React from "react";
+import {
+  AlertTriangle,
+  Bot,
+  Box,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Cpu,
+  Database,
+  FolderOpen,
+  GitBranch,
+  Globe,
+  Layers,
+  LayoutGrid,
+  Loader2,
+  MessageSquare,
+  Package,
+  Plus,
+  RefreshCw,
+  Shield,
+  ShieldCheck,
+  Sparkles,
+  Terminal,
+  Trash2,
+  Workflow,
+  X
+} from "lucide-react";
+import type { PluginRecordView } from "@myagent/protocol-sdk/plugin-kernel";
+import { daemonRpc } from "../lib/daemon-rpc";
+import type { PluginInfo } from "../lib/workspace-types";
+
+export interface PluginInstallCandidate {
+  id: string;
+  name: string;
+  version: string;
+  description: string;
+  sourceType: "npm" | "github" | "folder" | "zip" | "legacy-expert";
+  sourceLabel: string;
+  exactMatch?: boolean;
+  publisher?: string;
+  repositoryUrl?: string;
+  npmUrl?: string;
+  date?: string;
+  packageName?: string;
+  registry?: string;
+  integrity?: string;
+  github?: {
+    owner: string;
+    repo: string;
+    ref?: string;
+    subpath?: string;
+  };
+  sourcePath?: string;
+}
+
+interface ResolveResult {
+  input: string;
+  detectedKind: "empty" | "local" | "github" | "npm" | "search";
+  registry: string;
+  candidates: PluginInstallCandidate[];
+  hint?: string;
+}
+
+interface HarnessPluginStatus {
+  name: string;
+  status: string;
+  provides: string[];
+  inject: string[];
+}
+
+interface DiagnosticsKernelSummary {
+  kernel?: {
+    taskExecution?: string;
+    effective?: string;
+    harness?: {
+      activePlugins: number;
+      pendingPlugins: number;
+      errorPlugins: number;
+      services: string[];
+      plugins: HarnessPluginStatus[];
+    };
+  };
+}
+
+const REGISTRY_OPTIONS = [
+  { label: "中国大陆镜像源", value: "https://registry.npmmirror.com" },
+  { label: "npm 官方源", value: "https://registry.npmjs.org" }
+] as const;
+
+const INSTALL_EXAMPLES = [
+  { label: "DSH 插件包名", value: "dsh-plugin-" },
+  { label: "MCP 工具包", value: "@modelcontextprotocol/server-filesystem" },
+  { label: "GitHub 仓库", value: "https://github.com/modelcontextprotocol/servers" },
+  { label: "本地目录 / zip", value: "~/plugins/" }
+] as const;
+
+const BUILTIN_META: Record<string, { title: string; desc: string; icon: React.ReactNode }> = {
+  "builtin:agent-loop": {
+    title: "Agent 循环",
+    desc: "控制 Agent 派发工具调用与多轮推理循环。",
+    icon: <Sparkles size={15} className="text-sky-400" />
+  },
+  "builtin:tools": {
+    title: "工具与终端",
+    desc: "文件系统、Git、终端与动态插件工具注册表。",
+    icon: <Terminal size={15} className="text-emerald-400" />
+  },
+  "builtin:dag": {
+    title: "子智能体与 DAG",
+    desc: "多专家任务编排、依赖图与并行工作树调度。",
+    icon: <Bot size={15} className="text-violet-400" />
+  },
+  "builtin:models": {
+    title: "模型池网关",
+    desc: "多通道模型路由、自动降级与第三方 Provider 接入。",
+    icon: <Cpu size={15} className="text-amber-400" />
+  },
+  "builtin:skills": {
+    title: "技能索引",
+    desc: "按需加载 SKILL.md 与固定上下文预算控制。",
+    icon: <Layers size={15} className="text-cyan-400" />
+  },
+  "builtin:sandbox": {
+    title: "沙箱策略",
+    desc: "工作区路径边界校验与子进程权限隔离。",
+    icon: <Shield size={15} className="text-orange-400" />
+  },
+  "builtin:approvals": {
+    title: "审批守卫",
+    desc: "高风险操作人工审批与电脑操控红线保护。",
+    icon: <ShieldCheck size={15} className="text-rose-400" />
+  },
+  "builtin:storage": {
+    title: "存储引擎",
+    desc: "SQLite 会话、任务、记忆与插件登记持久化。",
+    icon: <Database size={15} className="text-blue-400" />
+  },
+  "builtin:sessions": {
+    title: "会话管理",
+    desc: "多轮对话历史与上下文恢复。",
+    icon: <MessageSquare size={15} className="text-indigo-400" />
+  },
+  "builtin:scheduler": {
+    title: "队列调度",
+    desc: "并发任务槽位管理与自动排队推进。",
+    icon: <Workflow size={15} className="text-teal-400" />
+  },
+  "builtin:transport": {
+    title: "传输与远控",
+    desc: "本地 WebSocket 与远控 E2EE 事件广播。",
+    icon: <Globe size={15} className="text-pink-400" />
+  },
+  "builtin:ui": {
+    title: "插件面板桥接",
+    desc: "桌面插件中心与沙箱 iframe 面板通信。",
+    icon: <LayoutGrid size={15} className="text-lime-400" />
+  }
+};
+
+function candidateIcon(sourceType: PluginInstallCandidate["sourceType"]) {
+  if (sourceType === "github") return <GitBranch size={14} className="text-violet-400" />;
+  if (sourceType === "folder" || sourceType === "zip" || sourceType === "legacy-expert") {
+    return <FolderOpen size={14} className="text-amber-400" />;
+  }
+  return <Box size={14} className="text-sky-400" />;
+}
+
+export interface PluginsHarnessModalProps {
+  plugins: PluginInfo[];
+  onClose: () => void;
+  onRefresh: () => Promise<void> | void;
+  onInstallLegacy: (source: string) => Promise<unknown>;
+  onUninstallLegacy: (pluginId: string) => Promise<unknown>;
+}
+
+export function PluginsHarnessModal({
+  plugins,
+  onClose,
+  onRefresh,
+  onInstallLegacy,
+  onUninstallLegacy
+}: PluginsHarnessModalProps) {
+  const [v2Plugins, setV2Plugins] = React.useState<PluginRecordView[]>([]);
+  const [builtinPlugins, setBuiltinPlugins] = React.useState<HarnessPluginStatus[]>([]);
+  const [loading, setLoading] = React.useState(false);
+  const [busyId, setBusyId] = React.useState<string | null>(null);
+  const [notice, setNotice] = React.useState<string | null>(null);
+  const [error, setError] = React.useState<string | null>(null);
+  const [showAddDialog, setShowAddDialog] = React.useState(false);
+  const [showAllBuiltins, setShowAllBuiltins] = React.useState(false);
+
+  const loadAll = React.useCallback(async () => {
+    setLoading(true);
+    try {
+      const [listRes, diagRes] = await Promise.all([
+        daemonRpc.request<{ plugins: PluginRecordView[] }>("pluginV2.list", {}).catch(() => ({ plugins: [] })),
+        daemonRpc.request<DiagnosticsKernelSummary>("pluginV2.diagnostics.export", { auditLimit: 1 }).catch(
+          (): DiagnosticsKernelSummary => ({})
+        )
+      ]);
+      setV2Plugins(listRes.plugins ?? []);
+      setBuiltinPlugins(diagRes.kernel?.harness?.plugins ?? []);
+      await onRefresh();
+    } finally {
+      setLoading(false);
+    }
+  }, [onRefresh]);
+
+  React.useEffect(() => {
+    void loadAll();
+  }, [loadAll]);
+
+  const toggleV2Plugin = async (record: PluginRecordView) => {
+    setBusyId(record.id);
+    setError(null);
+    setNotice(null);
+    try {
+      await daemonRpc.request("pluginV2.setEnabled", {
+        pluginId: record.id,
+        enabled: !record.enabled
+      });
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const uninstallV2Plugin = async (record: PluginRecordView) => {
+    setBusyId(record.id);
+    setError(null);
+    setNotice(null);
+    try {
+      await daemonRpc.request("pluginV2.uninstall", { pluginId: record.id });
+      setNotice(`已卸载插件 ${record.name}`);
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const visibleBuiltins = showAllBuiltins ? builtinPlugins : builtinPlugins.slice(0, 4);
+  const totalExternalCount = v2Plugins.length + plugins.length;
+
+  return (
+    <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/40" onClick={onClose}>
+      <div
+        className="relative flex max-h-[min(700px,calc(100vh-72px))] w-[660px] max-w-[calc(100vw-48px)] flex-col overflow-hidden rounded-2xl border border-line bg-surface shadow-[0_24px_70px_rgba(0,0,0,0.35)]"
+        onClick={(e) => e.stopPropagation()}
+      >
+        {/* 顶部标题栏（对齐 DeepSeek Harness 插件页） */}
+        <div className="flex items-center gap-3 border-b border-line px-5 py-4">
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-2 text-[15px] font-semibold text-fg">
+              <Package size={16} className="text-fg-muted" />
+              <span>插件</span>
+              <span className="rounded-full bg-active px-2 py-0.5 text-[11px] font-medium text-fg-muted">
+                {totalExternalCount} 已安装 · {builtinPlugins.length || 12} 内置
+              </span>
+            </div>
+            <p className="mt-0.5 text-xs text-fg-muted">安装、启用和配置插件（支持包名、GitHub 仓库链接或本地路径）</p>
+          </div>
+          <button
+            type="button"
+            className="flex h-8 w-8 items-center justify-center rounded-lg text-fg-muted hover:bg-hover hover:text-fg disabled:opacity-40"
+            disabled={loading}
+            title="刷新插件列表"
+            onClick={() => void loadAll()}
+          >
+            {loading ? <Loader2 size={14} className="animate-spin" /> : <RefreshCw size={14} />}
+          </button>
+          <button
+            type="button"
+            className="flex items-center gap-1.5 rounded-lg bg-accent px-3 py-1.5 text-xs font-medium text-accent-contrast hover:opacity-90"
+            onClick={() => {
+              setError(null);
+              setNotice(null);
+              setShowAddDialog(true);
+            }}
+          >
+            <Plus size={14} />
+            添加插件
+          </button>
+          <button
+            type="button"
+            className="flex h-8 w-8 items-center justify-center rounded-lg text-fg-muted hover:bg-hover hover:text-fg"
+            title="关闭"
+            onClick={onClose}
+          >
+            <X size={15} />
+          </button>
+        </div>
+
+        {/* 主内容区 */}
+        <div className="min-h-0 flex-1 space-y-5 overflow-y-auto px-5 py-4">
+          {notice && (
+            <div className="flex items-center gap-2 rounded-xl border border-green/30 bg-green-bg px-3 py-2 text-xs text-green">
+              <Check size={14} className="shrink-0" />
+              <span className="flex-1">{notice}</span>
+              <button type="button" onClick={() => setNotice(null)} className="opacity-70 hover:opacity-100">
+                <X size={12} />
+              </button>
+            </div>
+          )}
+          {error && (
+            <div className="flex items-center gap-2 rounded-xl border border-red/30 bg-red/10 px-3 py-2 text-xs text-red">
+              <AlertTriangle size={14} className="shrink-0" />
+              <span className="flex-1">{error}</span>
+              <button type="button" onClick={() => setError(null)} className="opacity-70 hover:opacity-100">
+                <X size={12} />
+              </button>
+            </div>
+          )}
+
+          {/* 内置插件配置（DeepSeek Harness 万物皆可插件） */}
+          <section>
+            <div className="mb-2 flex items-center justify-between">
+              <h3 className="text-xs font-medium text-fg-muted">内置插件配置</h3>
+              {builtinPlugins.length > 4 && (
+                <button
+                  type="button"
+                  className="text-[11px] text-fg-muted hover:text-fg"
+                  onClick={() => setShowAllBuiltins((prev) => !prev)}
+                >
+                  {showAllBuiltins ? "收起" : `展开全部 (${builtinPlugins.length})`}
+                </button>
+              )}
+            </div>
+            <div className="space-y-1">
+              {visibleBuiltins.map((item) => {
+                const meta = BUILTIN_META[item.name] ?? {
+                  title: item.name,
+                  desc: `提供服务：${item.provides.join(", ") || "core"}`,
+                  icon: <Package size={15} className="text-fg-muted" />
+                };
+                return (
+                  <div
+                    key={item.name}
+                    className="flex items-center gap-3 rounded-xl px-3 py-2.5 transition-colors hover:bg-hover"
+                  >
+                    <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-active">
+                      {meta.icon}
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-2">
+                        <span className="text-[13px] font-medium text-fg">{meta.title}</span>
+                        <span className="font-code text-[10px] text-fg-faint">{item.name}</span>
+                      </div>
+                      <p className="truncate text-xs text-fg-muted">{meta.desc}</p>
+                    </div>
+                    <span
+                      className={`shrink-0 rounded-full px-2 py-0.5 text-[10.5px] font-medium ${
+                        item.status === "active"
+                          ? "bg-green-bg text-green"
+                          : "bg-amber-bg text-amber"
+                      }`}
+                    >
+                      {item.status === "active" ? "运行中" : item.status}
+                    </span>
+                  </div>
+                );
+              })}
+              {builtinPlugins.length === 0 && (
+                <p className="px-3 py-2 text-xs text-fg-faint">正在读取 Harness 内置插件拓扑…</p>
+              )}
+            </div>
+          </section>
+
+          {/* 已安装外部插件（Plugin v2 + 旧版专家技能包） */}
+          <section>
+            <div className="mb-2 flex items-center justify-between">
+              <h3 className="text-xs font-medium text-fg-muted">已安装与发现的插件</h3>
+              <span className="text-[11px] text-fg-faint">{totalExternalCount} 项</span>
+            </div>
+
+            {totalExternalCount === 0 ? (
+              <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-line px-4 py-7 text-center">
+                <Package size={22} className="mb-2 text-fg-faint" />
+                <p className="text-xs font-medium text-fg">还没有安装外部插件</p>
+                <p className="mt-1 text-[11.5px] text-fg-muted">
+                  点击右上角「添加插件」，直接输入插件名、npm 包名、GitHub 链接或本地目录即可识别安装。
+                </p>
+                <button
+                  type="button"
+                  className="mt-3 flex items-center gap-1.5 rounded-lg border border-line bg-active px-3 py-1.5 text-xs font-medium text-fg hover:bg-hover"
+                  onClick={() => setShowAddDialog(true)}
+                >
+                  <Plus size={13} />
+                  立即添加插件
+                </button>
+              </div>
+            ) : (
+              <div className="space-y-1.5">
+                {v2Plugins.map((record) => {
+                  const isBusy = busyId === record.id;
+                  return (
+                    <div
+                      key={record.id}
+                      className="flex items-center gap-3 rounded-xl border border-line px-3 py-2.5 hover:bg-hover/50"
+                    >
+                      <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-active text-fg-muted">
+                        <Box size={15} />
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5">
+                          <span className="truncate text-[13px] font-medium text-fg">{record.name}</span>
+                          <span className="rounded-full bg-active px-1.5 py-0.5 text-[10px] text-fg-muted">
+                            v{record.version}
+                          </span>
+                          {record.kinds.slice(0, 2).map((kind) => (
+                            <span key={kind} className="rounded-full bg-active px-1.5 py-0.5 text-[10px] text-fg-faint">
+                              {kind}
+                            </span>
+                          ))}
+                        </div>
+                        <p className="truncate text-xs text-fg-muted">
+                          {record.manifest.description || record.source.packageName || record.source.root || record.id}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={record.enabled}
+                        disabled={isBusy}
+                        title={record.enabled ? "停用插件" : "启用插件"}
+                        onClick={() => void toggleV2Plugin(record)}
+                        className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full transition-colors disabled:opacity-40 ${
+                          record.enabled ? "bg-accent" : "bg-active border border-line-strong"
+                        }`}
+                      >
+                        <span
+                          className={`inline-block h-3.5 w-3.5 rounded-full bg-white shadow transition-transform ${
+                            record.enabled ? "translate-x-[18px]" : "translate-x-[3px]"
+                          }`}
+                        />
+                      </button>
+                      <button
+                        type="button"
+                        className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-fg-muted hover:bg-hover hover:text-red disabled:opacity-40"
+                        disabled={isBusy}
+                        title="卸载插件"
+                        onClick={() => void uninstallV2Plugin(record)}
+                      >
+                        {isBusy ? <Loader2 size={13} className="animate-spin" /> : <Trash2 size={13} />}
+                      </button>
+                    </div>
+                  );
+                })}
+
+                {plugins.map((p) => (
+                  <div
+                    key={`legacy:${p.id}`}
+                    className="flex items-center gap-3 rounded-xl border border-line px-3 py-2.5 hover:bg-hover/50"
+                  >
+                    <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-active text-amber-400">
+                      <Package size={15} />
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5">
+                        <span className="truncate text-[13px] font-medium text-fg">{p.name}</span>
+                        <span className="rounded-full bg-active px-1.5 py-0.5 text-[10px] text-fg-muted">
+                          v{p.version}
+                        </span>
+                        <span className="rounded-full bg-active px-1.5 py-0.5 text-[10px] text-fg-faint">
+                          专家包
+                        </span>
+                      </div>
+                      <p className="truncate text-xs text-fg-muted">
+                        {p.description || `专家：${p.expertIds.join(", ") || "无"}`}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-fg-muted hover:bg-hover hover:text-red disabled:opacity-40"
+                      disabled={busyId === p.id}
+                      title="卸载插件"
+                      onClick={async () => {
+                        setBusyId(p.id);
+                        setError(null);
+                        try {
+                          await onUninstallLegacy(p.id);
+                          setNotice(`已卸载专家包 ${p.name}`);
+                        } catch (err) {
+                          setError(err instanceof Error ? err.message : String(err));
+                        } finally {
+                          setBusyId(null);
+                        }
+                      }}
+                    >
+                      {busyId === p.id ? <Loader2 size={13} className="animate-spin" /> : <Trash2 size={13} />}
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+        </div>
+
+        {/* 二级弹窗：「添加插件」（复刻 DeepSeek Harness 图二 + 自动识别候选列表点击安装） */}
+        {showAddDialog && (
+          <AddPluginDialog
+            onClose={() => setShowAddDialog(false)}
+            onInstallLegacy={onInstallLegacy}
+            onInstalled={async (installedLabel) => {
+              setShowAddDialog(false);
+              setNotice(`已安装「${installedLabel}」，可在下方列表中启用或管理`);
+              await loadAll();
+            }}
+          />
+        )}
+      </div>
+    </div>
+  );
+}
+
+function AddPluginDialog({
+  onClose,
+  onInstallLegacy,
+  onInstalled
+}: {
+  onClose: () => void;
+  onInstallLegacy: (source: string) => Promise<unknown>;
+  onInstalled: (label: string) => Promise<void>;
+}) {
+  const [input, setInput] = React.useState("");
+  const [registry, setRegistry] = React.useState<string>(REGISTRY_OPTIONS[0].value);
+  const [showExamples, setShowExamples] = React.useState(false);
+  const [resolving, setResolving] = React.useState(false);
+  const [candidates, setCandidates] = React.useState<PluginInstallCandidate[]>([]);
+  const [selectedId, setSelectedId] = React.useState<string | null>(null);
+  const [hint, setHint] = React.useState<string | null>(null);
+  const [installingId, setInstallingId] = React.useState<string | null>(null);
+  const [error, setError] = React.useState<string | null>(null);
+
+  const runResolve = React.useCallback(async (query: string, reg: string) => {
+    const trimmed = query.trim();
+    if (!trimmed) {
+      setCandidates([]);
+      setSelectedId(null);
+      setHint(null);
+      setError(null);
+      return;
+    }
+    setResolving(true);
+    setError(null);
+    try {
+      const res = await daemonRpc.request<ResolveResult>("pluginV2.resolve", {
+        input: trimmed,
+        registry: reg,
+        limit: 8
+      });
+      setCandidates(res.candidates ?? []);
+      setSelectedId(res.candidates?.[0]?.id ?? null);
+      setHint(res.hint ?? (res.candidates?.length === 0 ? "未找到匹配的插件，请尝试输入完整包名、GitHub URL 或本地路径。" : null));
+    } catch (err) {
+      setCandidates([]);
+      setSelectedId(null);
+      setHint(null);
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setResolving(false);
+    }
+  }, []);
+
+  // 输入防抖自动识别
+  React.useEffect(() => {
+    const trimmed = input.trim();
+    if (!trimmed) {
+      setCandidates([]);
+      setSelectedId(null);
+      setHint(null);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      void runResolve(trimmed, registry);
+    }, 320);
+    return () => window.clearTimeout(timer);
+  }, [input, registry, runResolve]);
+
+  const installCandidate = async (candidate: PluginInstallCandidate) => {
+    if (installingId) return;
+    setInstallingId(candidate.id);
+    setError(null);
+    try {
+      if (candidate.sourceType === "legacy-expert" && candidate.sourcePath) {
+        await onInstallLegacy(candidate.sourcePath);
+      } else if (candidate.sourceType === "npm") {
+        await daemonRpc.request("pluginV2.install", {
+          sourceType: "npm",
+          packageName: candidate.packageName ?? candidate.name,
+          version: candidate.version,
+          registry: candidate.registry ?? registry,
+          ...(candidate.integrity ? { expectedIntegrity: candidate.integrity } : {}),
+          confirmSource: true,
+          confirmPermissions: true
+        });
+      } else if (candidate.sourceType === "github" && candidate.github) {
+        await daemonRpc.request("pluginV2.install", {
+          sourceType: "github",
+          owner: candidate.github.owner,
+          repo: candidate.github.repo,
+          ...(candidate.github.ref ? { ref: candidate.github.ref } : {}),
+          ...(candidate.github.subpath ? { subpath: candidate.github.subpath } : {}),
+          confirmSource: true,
+          confirmPermissions: true
+        });
+      } else if ((candidate.sourceType === "folder" || candidate.sourceType === "zip") && candidate.sourcePath) {
+        await daemonRpc.request("pluginV2.install", {
+          sourceType: candidate.sourceType,
+          sourcePath: candidate.sourcePath,
+          confirmSource: true,
+          confirmPermissions: true
+        });
+      } else {
+        throw new Error("不支持的安装候选类型");
+      }
+      await onInstalled(`${candidate.name}@${candidate.version}`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setInstallingId(null);
+    }
+  };
+
+  const selectedCandidate = candidates.find((c) => c.id === selectedId) ?? candidates[0] ?? null;
+
+  return (
+    <div
+      className="fixed inset-0 z-[110] flex items-center justify-center bg-black/50"
+      onClick={onClose}
+    >
+      <div
+        className="flex max-h-[min(620px,calc(100vh-80px))] w-[500px] max-w-[calc(100vw-48px)] flex-col overflow-hidden rounded-2xl border border-line-strong bg-surface p-5 shadow-[0_24px_70px_rgba(0,0,0,0.45)]"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-center justify-between">
+          <h2 className="text-[15px] font-semibold text-fg">添加插件</h2>
+          <button
+            type="button"
+            className="flex h-7 w-7 items-center justify-center rounded-lg text-fg-muted hover:bg-hover hover:text-fg"
+            onClick={onClose}
+            title="关闭"
+          >
+            <X size={15} />
+          </button>
+        </div>
+
+        <p className="mt-1.5 text-xs text-fg-muted">
+          输入插件的包名、GitHub 仓库地址或本地目录路径，系统将自动识别并列出可安装选项。
+        </p>
+
+        {/* 智能识别输入框 */}
+        <div className="relative mt-3">
+          <input
+            autoFocus
+            className="w-full rounded-xl border border-line-strong bg-active/60 px-3.5 py-2.5 pr-9 text-[13px] text-fg outline-none transition-colors focus:border-accent"
+            placeholder="例如 dsh-plugin-whale-pet 或 https://github.com/owner/repo"
+            value={input}
+            onChange={(e) => setInput(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                if (selectedCandidate && !resolving) {
+                  void installCandidate(selectedCandidate);
+                } else {
+                  void runResolve(input, registry);
+                }
+              }
+            }}
+          />
+          {resolving && (
+            <Loader2 size={14} className="absolute top-1/2 right-3 -translate-y-1/2 animate-spin text-fg-muted" />
+          )}
+        </div>
+
+        {/* 引导示例 + 安装源选择（对齐图二） */}
+        <div className="mt-2.5 flex items-center justify-between gap-2">
+          <button
+            type="button"
+            className="flex items-center gap-1 text-xs text-fg-muted hover:text-fg"
+            onClick={() => setShowExamples((prev) => !prev)}
+          >
+            {showExamples ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+            插件安装引导和示例
+          </button>
+          <label className="flex items-center gap-1.5 text-xs text-fg-muted">
+            <span>安装源</span>
+            <select
+              className="rounded-lg border border-line-strong bg-active px-2 py-1 text-xs text-fg outline-none focus:border-accent"
+              value={registry}
+              onChange={(e) => setRegistry(e.target.value)}
+            >
+              {REGISTRY_OPTIONS.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+          </label>
+        </div>
+
+        {showExamples && (
+          <div className="mt-2 flex flex-wrap gap-1.5 rounded-xl border border-line bg-active/40 p-2.5">
+            {INSTALL_EXAMPLES.map((ex) => (
+              <button
+                key={ex.label}
+                type="button"
+                className="rounded-lg border border-line bg-surface px-2 py-1 text-[11px] text-fg-muted hover:border-accent hover:text-fg"
+                onClick={() => setInput(ex.value)}
+              >
+                <span className="font-medium text-fg">{ex.label}：</span>
+                <span className="font-code">{ex.value}</span>
+              </button>
+            ))}
+          </div>
+        )}
+
+        {/* 自动识别出的可点击安装选项列表 */}
+        {(candidates.length > 0 || hint) && (
+          <div className="mt-3 min-h-0 flex-1 overflow-y-auto">
+            {candidates.length > 0 && (
+              <div className="space-y-1.5">
+                {candidates.map((candidate) => {
+                  const isSelected = selectedCandidate?.id === candidate.id;
+                  const isInstalling = installingId === candidate.id;
+                  return (
+                    <div
+                      key={candidate.id}
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => setSelectedId(candidate.id)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") setSelectedId(candidate.id);
+                      }}
+                      className={`flex cursor-pointer items-center gap-2.5 rounded-xl border px-3 py-2.5 transition-colors ${
+                        isSelected
+                          ? "border-accent bg-accent/10"
+                          : "border-line bg-active/30 hover:border-line-strong hover:bg-hover"
+                      }`}
+                    >
+                      <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-active">
+                        {candidateIcon(candidate.sourceType)}
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5">
+                          <span className="truncate text-xs font-semibold text-fg">{candidate.name}</span>
+                          <span className="shrink-0 rounded-full bg-active px-1.5 py-0.5 font-code text-[10px] text-fg-muted">
+                            {candidate.version}
+                          </span>
+                          <span
+                            className={`shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-medium ${
+                              candidate.exactMatch ? "bg-green-bg text-green" : "bg-active text-fg-faint"
+                            }`}
+                          >
+                            {candidate.sourceLabel}
+                          </span>
+                        </div>
+                        <p className="mt-0.5 truncate text-[11px] text-fg-muted">{candidate.description}</p>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={Boolean(installingId)}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void installCandidate(candidate);
+                        }}
+                        className="shrink-0 rounded-lg bg-accent px-2.5 py-1 text-[11.5px] font-medium text-accent-contrast hover:opacity-90 disabled:opacity-40"
+                      >
+                        {isInstalling ? <Loader2 size={12} className="animate-spin" /> : "安装"}
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+            {hint && candidates.length === 0 && (
+              <p className="rounded-xl border border-line bg-active/40 px-3 py-2.5 text-xs text-fg-muted">{hint}</p>
+            )}
+          </div>
+        )}
+
+        {error && (
+          <div className="mt-2.5 rounded-xl border border-red/30 bg-red/10 px-3 py-2 text-xs text-red">{error}</div>
+        )}
+
+        {/* 安全提示框（对齐图二） */}
+        <div className="mt-3 rounded-xl border border-amber-border bg-amber-bg px-3 py-2.5 text-[11.5px] leading-relaxed text-amber">
+          <div className="flex items-start gap-2">
+            <AlertTriangle size={14} className="mt-0.5 shrink-0" />
+            <div>
+              <p className="m-0 font-medium">
+                请确认插件来源可信。插件在本机以你的权限运行，来源不明的插件可能损坏应用，或读取和泄露你的数据。
+              </p>
+              <p className="m-0 mt-1 opacity-85">
+                安装过程默认不执行 postinstall 脚本；安装后可在插件列表中随时启用、停用或卸载。
+              </p>
+            </div>
+          </div>
+        </div>
+
+        {/* 底部主按钮（对齐图二全宽「安装」按钮） */}
+        <button
+          type="button"
+          disabled={!selectedCandidate || Boolean(installingId) || resolving}
+          onClick={() => selectedCandidate && void installCandidate(selectedCandidate)}
+          className="mt-3.5 flex w-full items-center justify-center gap-2 rounded-xl bg-accent py-2.5 text-[13px] font-medium text-accent-contrast transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
+        >
+          {installingId ? (
+            <>
+              <Loader2 size={14} className="animate-spin" />
+              正在安装…
+            </>
+          ) : selectedCandidate ? (
+            `安装 ${selectedCandidate.name}`
+          ) : (
+            "安装"
+          )}
+        </button>
+      </div>
+    </div>
+  );
+}

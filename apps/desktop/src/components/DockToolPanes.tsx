@@ -27,7 +27,7 @@ export function DockTerminalPane({ cwd, connected }: { cwd?: string; connected: 
   return <TerminalPane paneId="right-dock-terminal" cwd={initialCwd} visible={visible} />;
 }
 
-export function DockBrowserPane() {
-  const visible = useShell((state) => state.dockOpen && state.dockTab === "browser");
+export function DockBrowserPane({ overlayOpen = false }: { overlayOpen?: boolean }) {
+  const visible = useShell((state) => state.dockOpen && state.dockTab === "browser") && !overlayOpen;
   return <BrowserPane paneId="right-dock-browser" url="https://www.bing.com" visible={visible} />;
 }

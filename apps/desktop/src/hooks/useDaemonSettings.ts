@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import {
   DEFAULT_ENGINE_SETTINGS,
+  resolveEngineSettings,
   type EngineSettings,
   type EngineSettingsOverrides
 } from "@myagent/protocol-sdk";
@@ -49,9 +50,9 @@ export function useDaemonSettings(connected: boolean): DaemonSettingsState {
     try {
       const res = await daemonRpc.request<SettingsGetResult>("settings.get", {});
       setState({
-        settings: res.settings,
+        settings: resolveEngineSettings(res.settings),
         overrides: res.overrides,
-        defaults: res.defaults,
+        defaults: resolveEngineSettings(res.defaults),
         path: res.path,
         loading: false,
         error: res.error,
@@ -68,12 +69,18 @@ export function useDaemonSettings(connected: boolean): DaemonSettingsState {
 
   const update = useCallback(
     async (patch: unknown) => {
-      const res = await daemonRpc.request<{ settings: EngineSettings; overrides: EngineSettingsOverrides }>(
-        "settings.update",
-        { patch }
-      );
-      setState((prev) => ({ ...prev, settings: res.settings, overrides: res.overrides, error: null }));
-      window.dispatchEvent(new CustomEvent("myagent:settings-changed", { detail: res.settings }));
+      try {
+        const res = await daemonRpc.request<{ settings: EngineSettings; overrides: EngineSettingsOverrides }>(
+          "settings.update",
+          { patch }
+        );
+        const settings = resolveEngineSettings(res.settings);
+        setState((prev) => ({ ...prev, settings, overrides: res.overrides, error: null }));
+        window.dispatchEvent(new CustomEvent("myagent:settings-changed", { detail: settings }));
+      } catch (err) {
+        setState((prev) => ({ ...prev, error: err instanceof Error ? err.message : String(err) }));
+        throw err;
+      }
     },
     []
   );
@@ -83,8 +90,9 @@ export function useDaemonSettings(connected: boolean): DaemonSettingsState {
       "settings.reset",
       scope ? { scope } : {}
     );
-    setState((prev) => ({ ...prev, settings: res.settings, overrides: res.overrides, error: null }));
-    window.dispatchEvent(new CustomEvent("myagent:settings-changed", { detail: res.settings }));
+    const settings = resolveEngineSettings(res.settings);
+    setState((prev) => ({ ...prev, settings, overrides: res.overrides, error: null }));
+    window.dispatchEvent(new CustomEvent("myagent:settings-changed", { detail: settings }));
   }, []);
 
   return { ...state, update, reset, refresh };

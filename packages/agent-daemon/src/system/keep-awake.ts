@@ -4,14 +4,13 @@ import os from "node:os";
 /**
  * 防止系统空闲休眠：
  * - 任务 / 后台 job 运行期间按引用计数持有（acquire / release）；
- * - 设置页「连接 → 始终阻止休眠」打开时常驻持有（setAlways）。
- * macOS：持有 `caffeinate -i` 子进程；不再需要时立刻杀掉，不长期占用。
- * 其他平台：暂为空实现（Windows SetThreadExecutionState 需原生调用，后续规划）。
+ * macOS 使用 caffeinate，Linux 使用 systemd-inhibit。会话结束或设置关闭时释放。
  */
 export class KeepAwake {
   private refCount = 0;
   private always = false;
-  private caffeinate: ChildProcess | null = null;
+  private whileRunning = true;
+  private inhibitor: ChildProcess | null = null;
 
   public acquire() {
     this.refCount++;
@@ -23,36 +22,42 @@ export class KeepAwake {
     this.sync();
   }
 
-  /** 常驻模式开关（设置页实时生效） */
-  public setAlways(on: boolean) {
-    if (on === this.always) return;
-    this.always = on;
+  public configure(connection: { keepAwakeAlways: boolean; keepAwakeWhileRunning: boolean }) {
+    this.always = connection.keepAwakeAlways;
+    this.whileRunning = connection.keepAwakeWhileRunning;
     this.sync();
   }
 
   private sync() {
-    const shouldHold = this.always || this.refCount > 0;
+    const shouldHold = this.always || (this.whileRunning && this.refCount > 0);
     if (shouldHold) this.ensureHolding();
     else this.drop();
   }
 
   private ensureHolding() {
-    if (os.platform() !== "darwin" || this.caffeinate) return;
+    const platform = os.platform();
+    if (this.inhibitor || (platform !== "darwin" && platform !== "linux")) return;
     try {
-      const child = spawn("caffeinate", ["-i"], { stdio: "ignore", detached: false });
-      child.on("error", () => { this.caffeinate = null; });
-      child.on("exit", () => { this.caffeinate = null; });
+      const child = platform === "darwin"
+        ? spawn("caffeinate", ["-i", "-w", String(process.pid)], { stdio: "ignore" })
+        : spawn("systemd-inhibit", ["--what=idle", "--who=Ocira", "--why=Agent is running", "--mode=block", "cat"], {
+            stdio: ["pipe", "ignore", "ignore"]
+          });
+      const clear = () => { if (this.inhibitor === child) this.inhibitor = null; };
+      child.on("error", clear);
+      child.on("exit", clear);
       child.unref();
-      this.caffeinate = child;
+      this.inhibitor = child;
     } catch {
-      // caffeinate 不可用时静默降级
+      // 系统未提供休眠抑制时，任务仍可运行。
     }
   }
 
   private drop() {
-    if (this.caffeinate) {
-      try { this.caffeinate.kill("SIGTERM"); } catch { /* ignore */ }
-      this.caffeinate = null;
+    if (this.inhibitor) {
+      if (this.inhibitor.stdin) this.inhibitor.stdin.end();
+      else this.inhibitor.kill("SIGTERM");
+      this.inhibitor = null;
     }
   }
 }

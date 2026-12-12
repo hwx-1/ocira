@@ -1,10 +1,12 @@
 import React from "react";
 import { Brain, Check, Cpu, Download, Loader2, Package, Pencil, Plus, RefreshCw, Search, Shapes, Trash2, Upload, X, Copy, RotateCcw, Power, ChevronDown, ChevronRight } from "lucide-react";
-import { EXPERT_CAPABILITIES, EXPERT_CAPABILITY_META, EXPERT_DOMAINS, EXPERT_DOMAIN_META, type AddPersonalModelInput, type ExpertCapability, type ExpertConfig, type ExpertDomain, type LogicalModel, type TaskModelOption } from "@myagent/protocol-sdk";
+import { EXPERT_CAPABILITIES, EXPERT_CAPABILITY_META, EXPERT_DOMAINS, EXPERT_DOMAIN_META, type AddPersonalModelInput, type ExpertCapability, type ExpertConfig, type ExpertDomain, type ExpertInvocationMode, type LogicalModel, type TaskModelOption } from "@myagent/protocol-sdk";
 import type { BotInfo, MemoryEntry, PluginInfo, ProjectInfo } from "../lib/workspace-types";
 import { baseName } from "../lib/workspace-types";
 import { MODEL_GROUPS, PRICE_TIER_LABEL, isPendingModel, taskModelName, taskModelSummary } from "../lib/task-models";
 import { expertCapabilityLabel, filterExperts, groupExpertsByDomain } from "../lib/expert-groups";
+import { PluginsHarnessModal } from "./PluginsHarnessModal";
+import { LocalAppsImportPanel } from "./LocalAppsImportPanel";
 
 interface PanelProps {
   onClose: () => void;
@@ -82,6 +84,7 @@ type ExpertEditorDraft = {
   skillsText: string;
   capabilities: ExpertCapability[];
   verificationText: string;
+  invocationMode: ExpertInvocationMode;
   systemPrompt: string;
   tier: "fast" | "coding" | "reasoning" | "vision" | "tool_use" | "structured_output";
   temperature: number;
@@ -97,6 +100,7 @@ function expertDraft(expert?: ExpertConfig): ExpertEditorDraft {
     skillsText: expert?.skills.join(", ") ?? "",
     capabilities: expert?.capabilities?.length ? expert.capabilities : ["read"],
     verificationText: expert?.verification.join("\n") ?? "",
+    invocationMode: expert?.invocationMode ?? "manual",
     systemPrompt: expert?.systemPrompt ?? "",
     tier: expert?.modelPreference?.tier ?? "coding",
     temperature: expert?.modelPreference?.temperature ?? 0.2,
@@ -191,6 +195,7 @@ export function ExpertsPanel({
         skills: splitLines(draft.skillsText),
         capabilities: draft.capabilities,
         verification: draft.verificationText.split("\n").map((item) => item.trim()).filter(Boolean),
+        invocationMode: draft.invocationMode,
         systemPrompt: draft.systemPrompt,
         modelPreference: {
           tier: draft.tier,
@@ -269,9 +274,33 @@ export function ExpertsPanel({
               </select>
             </label>
             <label className="text-[11.5px] text-fg-muted">
-              擅长关键词（逗号分隔，用于自动路由）
+              擅长关键词（逗号分隔，用于搜索与匹配）
               <input className={`${INPUT} mt-1`} value={draft.skillsText} onChange={(e) => update("skillsText", e.target.value)} placeholder="React, 性能, 无障碍" />
             </label>
+          </div>
+          <div>
+            <div className="mb-1.5 text-[11.5px] text-fg-muted">调用方式</div>
+            <div className="grid grid-cols-2 gap-2">
+              {([
+                { value: "manual", title: "仅手动调用（默认）", desc: "只有选中或 @ / 召唤时生效，平时不干扰普通对话与任务" },
+                { value: "auto", title: "允许自动路由", desc: "未指定专家时，允许主控按任务语义自动调度此专家" }
+              ] as const).map((option) => {
+                const selected = draft.invocationMode === option.value;
+                return (
+                  <button
+                    key={option.value}
+                    type="button"
+                    className={`rounded-xl border px-3 py-2 text-left transition-colors ${
+                      selected ? "border-amber-border bg-amber-bg text-fg" : "border-line bg-surface text-fg-muted hover:bg-hover"
+                    }`}
+                    onClick={() => update("invocationMode", option.value)}
+                  >
+                    <div className={`text-[12px] font-medium ${selected ? "text-amber" : "text-fg"}`}>{option.title}</div>
+                    <div className="mt-0.5 text-[11px] leading-[1.45] text-fg-muted">{option.desc}</div>
+                  </button>
+                );
+              })}
+            </div>
           </div>
           <div>
             <div className="mb-1.5 text-[11.5px] text-fg-muted">能力包（替代逐项勾选底层工具）</div>
@@ -377,6 +406,7 @@ export function ExpertsPanel({
                     <div className={LC_TITLE}>
                       <span className="truncate">{ex.name}</span>
                       {!ex.enabled && <span className={CHIP_GRAY}>{ex.disabledBy.includes("plugin") ? "插件停用" : "已停用"}</span>}
+                      {ex.invocationMode === "auto" && <span className={CHIP_GREEN}>自动路由</span>}
                       {ex.modified && <span className={CHIP_AMBER}>已修改</span>}
                       {pluginLocked && <span className={CHIP_GRAY}>插件</span>}
                       {ex.source === "builtin" && <span className={CHIP_GRAY}>内置</span>}
@@ -439,6 +469,7 @@ export function ModelsPanel({ models, taskModels, onAddPersonal, onLoadRemoteMod
   onToggle: (id: string, enabled: boolean) => Promise<void>;
 }) {
   const [adding, setAdding] = React.useState(false);
+  const [showLocalScanner, setShowLocalScanner] = React.useState(true);
   const [draft, setDraft] = React.useState<AddPersonalModelInput>({
     providerType: "openai-compatible", baseUrl: PERSONAL_PROVIDERS["openai-compatible"].url,
     displayName: "", actualModelName: "", apiKey: "", vision: false
@@ -501,6 +532,26 @@ export function ModelsPanel({ models, taskModels, onAddPersonal, onLoadRemoteMod
       <ModalShell title="模型" icon={<Cpu size={16} />} onClose={onClose} onRefresh={onRefresh}>
         {error && <p className="m-0 mb-2 text-xs text-red" role="alert">{error}</p>}
         {success && <p className="m-0 mb-2 text-xs text-green" role="status">{success}</p>}
+        <section className="mb-4 rounded-xl border border-line bg-surface/30 p-3">
+          <div className="mb-2 flex items-center justify-between gap-2">
+            <h3 className="m-0 text-[13px] font-semibold text-fg">本机 AI 编辑器与模型识别</h3>
+            <button type="button" className={BTN} onClick={() => setShowLocalScanner((v) => !v)}>
+              {showLocalScanner ? "收起" : "展开扫描"}
+            </button>
+          </div>
+          {showLocalScanner && (
+            <LocalAppsImportPanel
+              compact
+              onChanged={onRefresh}
+              onConfigureByok={({ modelId, displayName }) => {
+                setAdding(true);
+                setDraft((prev) => ({ ...prev, actualModelName: modelId, displayName }));
+                setError(null);
+                setSuccess(null);
+              }}
+            />
+          )}
+        </section>
         {MODEL_GROUPS.map(({ source, label }, groupIndex) => (
           <section className={groupIndex > 0 ? "mt-4" : undefined} key={source}>
             <div className="mb-2 flex items-center justify-between gap-2">
@@ -600,9 +651,13 @@ export function ModelsPanel({ models, taskModels, onAddPersonal, onLoadRemoteMod
                 )}
               </div>
             ))}
-            {!taskModels.some((model) => model.source === source) && (source === "official" || !adding) && (
+            {!taskModels.some((model) => model.source === source) && (source !== "byok" || !adding) && (
               <p className="m-0 mt-2 text-xs text-fg-muted">
-                {source === "official" ? "当前引擎没有内置官方模型目录。" : "添加自己的 API Key 即可在任务中选择。"}
+                {source === "official"
+                  ? "当前引擎没有内置官方模型目录。"
+                  : source === "local"
+                    ? "尚未从本机 AI 编辑器或本地服务导入模型，可在上方扫描结果中一键导入。"
+                    : "添加自己的 API Key 即可在任务中选择。"}
               </p>
             )}
           </section>
@@ -649,7 +704,7 @@ export function ModelsPanel({ models, taskModels, onAddPersonal, onLoadRemoteMod
   );
 }
 
-/** 插件面板：从引擎侧文件夹 / zip 安装专家技能包，支持覆盖安装与卸载 */
+/** 插件面板：DeepSeek Harness 风格插件中心（内置插件拓扑 + 智能识别包名/GitHub URL/本地路径一键安装） */
 export function PluginsPanel({
   plugins,
   onClose,
@@ -661,80 +716,14 @@ export function PluginsPanel({
   onInstall: (source: string) => Promise<unknown>;
   onUninstall: (pluginId: string) => Promise<unknown>;
 }) {
-  const [source, setSource] = React.useState("");
-  const [busy, setBusy] = React.useState<"install" | string | null>(null);
-  const [error, setError] = React.useState<string | null>(null);
-
-  const install = async () => {
-    if (!source.trim() || busy) return;
-    setBusy("install");
-    setError(null);
-    try {
-      await onInstall(source.trim());
-      setSource("");
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(null);
-    }
-  };
-
   return (
-    <ModalShell title={`插件（${plugins.length}）`} icon={<Package size={16} />} onClose={onClose} onRefresh={onRefresh}>
-      <div className="mb-2.5 flex gap-1.5">
-        <input
-          className={INPUT}
-          placeholder="技能包路径：引擎侧文件夹或 .zip（内含专家 *.md，可选 plugin.json）"
-          value={source}
-          onChange={(e) => setSource(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === "Enter") void install();
-          }}
-        />
-        <button type="button" className={PRIMARY_BTN} disabled={!source.trim() || busy === "install"} onClick={() => void install()}>
-          {busy === "install" ? <Loader2 size={13} className="animate-spin" /> : <Plus size={13} />}
-          安装
-        </button>
-      </div>
-      {error && <div className="mb-2 text-xs text-red">{error}</div>}
-      {plugins.length === 0 && (
-        <p className={HINT}>
-          还没有安装插件。技能包内的专家配置会热加载进专家库，派发任务时即可选用。
-        </p>
-      )}
-      {plugins.map((p) => (
-        <div className={LIST_CARD} key={p.id}>
-          <div className={LC_TITLE}>
-            {p.name}
-            <span className={CHIP_GRAY}>v{p.version}</span>
-            <div className="flex-1" />
-            <button
-              type="button"
-              className={ICON_BTN}
-              title="卸载插件（移除其专家配置）"
-              disabled={busy === p.id}
-              onClick={async () => {
-                setBusy(p.id);
-                setError(null);
-                try {
-                  await onUninstall(p.id);
-                } catch (err) {
-                  setError(err instanceof Error ? err.message : String(err));
-                } finally {
-                  setBusy(null);
-                }
-              }}
-            >
-              {busy === p.id ? <Loader2 size={13} className="animate-spin" /> : <Trash2 size={13} />}
-            </button>
-          </div>
-          <div className={LC_SUB}>{p.description}</div>
-          <div className={LC_META}>
-            {p.id} · 专家: {p.expertIds.join(", ") || "无"} · 来源: {p.source}
-          </div>
-        </div>
-      ))}
-    </ModalShell>
+    <PluginsHarnessModal
+      plugins={plugins}
+      onClose={onClose}
+      onRefresh={onRefresh}
+      onInstallLegacy={onInstall}
+      onUninstallLegacy={onUninstall}
+    />
   );
 }
 

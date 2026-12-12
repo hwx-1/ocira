@@ -7,6 +7,7 @@ import { promisify } from "node:util";
 const execFileAsync = promisify(execFile);
 import { tool } from "ai";
 import { z } from "zod";
+import type { InstalledAppInfo } from "@myagent/protocol-sdk";
 import { analyzeImages } from "../model-pool/vision.js";
 import { engineSettings } from "../system/settings.js";
 import type { ApprovalDecision } from "./approvals.js";
@@ -29,12 +30,46 @@ export type ComputerActionType =
   | "computer.keys"
   | "computer.scroll";
 
+export interface ComputerActivityEvent {
+  type: "computer.action";
+  taskId: string;
+  actionId: string;
+  actionType: ComputerActionType;
+  status: "awaiting_approval" | "running" | "completed" | "failed";
+  frontApp: string;
+  summary: string;
+  reason?: string;
+  x?: number;
+  y?: number;
+  text?: string;
+  keys?: string;
+  direction?: "up" | "down";
+  amount?: number;
+  logicalWidth?: number;
+  logicalHeight?: number;
+  screenshotDataUrl?: string;
+  description?: string;
+  error?: string;
+  timestamp: number;
+}
+
 type ApprovalRequester = (params: {
   taskId: string;
   riskLevel: "medium" | "high";
   actionType: ComputerActionType;
   summary: string;
-  payload: { command?: string };
+  payload: {
+    command?: string;
+    frontApp?: string;
+    x?: number;
+    y?: number;
+    text?: string;
+    keys?: string;
+    direction?: "up" | "down";
+    amount?: number;
+    reason?: string;
+    source?: "agent" | "remote";
+  };
 }) => Promise<ApprovalDecision>;
 
 /** macOS 虚拟键码（System Events key code） */
@@ -96,12 +131,12 @@ export function frontAppBundleId(): string {
   return bundleId;
 }
 
-/** 当前前台应用 bundle id；未在白名单里直接拒绝 */
+/** 当前前台应用 bundle id；未开启任意应用且未在白名单里时直接拒绝 */
 function assertFrontAppAllowed(): string {
   const { computerUse } = engineSettings.get();
   const bundleId = frontAppBundleId();
-  if (!computerUse.allowedApps.includes(bundleId)) {
-    throw new Error(`当前前台应用未授权: ${bundleId}（在设置页「电脑操控」的白名单里加入）`);
+  if (!computerUse.allowAnyApp && !computerUse.allowedApps.includes(bundleId)) {
+    throw new Error(`当前前台应用未授权: ${bundleId}（在设置页「电脑操控」的白名单里加入，或开启允许任意应用）`);
   }
   return bundleId;
 }
@@ -397,8 +432,121 @@ export interface ComputerPermissions {
   frontApp?: string;
 }
 
-/**
- * 权限自检（设置页「电脑操控 → 一键测试」）：
+/** 列出当前运行中的桌面应用与已安装应用（macOS） */
+export function listInstalledApps(): InstalledAppInfo[] {
+  if (os.platform() !== "darwin") return [];
+  const byBundleId = new Map<string, InstalledAppInfo>();
+
+  // 1. 运行中的常规 GUI 应用（activationPolicy === 0）
+  try {
+    const jxa = [
+      'ObjC.import("AppKit");',
+      "const apps = $.NSWorkspace.sharedWorkspace.runningApplications;",
+      "const out = [];",
+      "for (let i = 0; i < apps.count; i++) {",
+      "  const a = apps.objectAtIndex(i);",
+      "  if (a.activationPolicy !== 0) continue;",
+      "  const bid = a.bundleIdentifier ? a.bundleIdentifier.js : '';",
+      "  const name = a.localizedName ? a.localizedName.js : bid;",
+      "  const p = a.bundleURL ? a.bundleURL.path.js : '';",
+      "  if (bid) out.push({ name, bundleId: bid, running: true, path: p || undefined });",
+      "}",
+      "JSON.stringify(out);"
+    ].join(" ");
+    const raw = execFileSync("osascript", ["-l", "JavaScript", "-e", jxa], { encoding: "utf8", timeout: 10_000 }).trim();
+    const running = JSON.parse(raw) as InstalledAppInfo[];
+    for (const app of running) {
+      if (app.bundleId) byBundleId.set(app.bundleId, app);
+    }
+  } catch {
+    // 忽略运行列表失败，继续扫描磁盘应用
+  }
+
+  // 2. 常见应用目录扫描（一层深度，避免全盘递归卡顿）
+  const dirs = ["/Applications", "/System/Applications", path.join(os.homedir(), "Applications")];
+  for (const dir of dirs) {
+    let entries: fs.Dirent[] = [];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (!entry.name.endsWith(".app")) continue;
+      const appPath = path.join(dir, entry.name);
+      const plistPath = path.join(appPath, "Contents", "Info.plist");
+      if (!fs.existsSync(plistPath)) continue;
+      try {
+        const jsonStr = execFileSync("plutil", ["-convert", "json", "-o", "-", plistPath], {
+          encoding: "utf8",
+          timeout: 3_000
+        });
+        const plist = JSON.parse(jsonStr) as {
+          CFBundleIdentifier?: string;
+          CFBundleDisplayName?: string;
+          CFBundleName?: string;
+        };
+        const bundleId = plist.CFBundleIdentifier?.trim();
+        if (!bundleId) continue;
+        const name = (plist.CFBundleDisplayName || plist.CFBundleName || entry.name.replace(/\.app$/, "")).trim();
+        const existing = byBundleId.get(bundleId);
+        if (existing) {
+          if (!existing.path) existing.path = appPath;
+        } else {
+          byBundleId.set(bundleId, { name, bundleId, running: false, path: appPath });
+        }
+      } catch {
+        // 跳过无法解析的 plist
+      }
+    }
+  }
+
+  return [...byBundleId.values()].sort((a, b) => {
+    if (a.running !== b.running) return a.running ? -1 : 1;
+    return a.name.localeCompare(b.name);
+  });
+}
+
+/** 设置页「测试截屏」：直接截取一张缩略预览图用于验证屏幕录制权限与清晰度 */
+export function testComputerScreenshot(): RemoteScreenSnapshot {
+  if (os.platform() !== "darwin") throw new Error("电脑操控目前只支持 macOS");
+  let frontApp = "";
+  try {
+    frontApp = frontAppBundleId();
+  } catch {
+    frontApp = "";
+  }
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "myagent-test-shot-"));
+  const raw = path.join(dir, "screen.png");
+  const preview = path.join(dir, "preview.jpg");
+  try {
+    captureScreen(raw);
+    execFileSync("sips", ["-Z", "960", "-s", "format", "jpeg", "-s", "formatOptions", "65", raw, "--out", preview], {
+      timeout: 20_000
+    });
+    const buffer = fs.readFileSync(preview);
+    const { width, height } = imagePixelSize(preview);
+    let logical = { width, height };
+    try {
+      logical = mainDisplayLogicalSize();
+    } catch {
+      // 无辅助功能权限时仍可展示截屏结果
+    }
+    return {
+      dataUrl: `data:image/jpeg;base64,${buffer.toString("base64")}`,
+      width,
+      height,
+      logicalWidth: logical.width,
+      logicalHeight: logical.height,
+      frontApp,
+      capturedAt: Date.now()
+    };
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+/** 权限自检（设置页「电脑操控 → 一键测试」）：
  * 直接跑一遍真实探针（读前台应用 + 截一张图），把失败原因原样回传，
  * 而不是让用户等到模型真的调用工具时才发现没授权。
  */
@@ -438,24 +586,77 @@ export function createComputerUseTools(
   taskId: string,
   requestApproval: ApprovalRequester,
   abortSignal?: AbortSignal,
-  workspaceRoot?: string
+  workspaceRoot?: string,
+  onActivity?: (event: ComputerActivityEvent) => void
 ) {
+  let actionSeq = 0;
+  const nextActionId = () => `ca_${Date.now().toString(36)}_${++actionSeq}`;
+  const getLogicalSize = () => {
+    try {
+      return mainDisplayLogicalSize();
+    } catch {
+      return { width: 1440, height: 900 };
+    }
+  };
+  const tryCapturePreviewDataUrl = (): string | undefined => {
+    try {
+      const snap = testComputerScreenshot();
+      return snap.dataUrl;
+    } catch {
+      return undefined;
+    }
+  };
+  const emit = (ev: Omit<ComputerActivityEvent, "type" | "taskId" | "timestamp">) => {
+    onActivity?.({ type: "computer.action", taskId, timestamp: Date.now(), ...ev });
+  };
   const guard = () => {
     if (abortSignal?.aborted) throw new Error("任务已取消");
     assertSupported();
   };
   /** 强制审批：不经人工确认不执行任何动作 */
-  const approve = async (actionType: ComputerActionType, summary: string, command: string) => {
+  const approve = async (
+    actionId: string,
+    actionType: ComputerActionType,
+    summary: string,
+    command: string,
+    meta: {
+      frontApp: string;
+      reason?: string;
+      x?: number;
+      y?: number;
+      text?: string;
+      keys?: string;
+      direction?: "up" | "down";
+      amount?: number;
+      logicalWidth?: number;
+      logicalHeight?: number;
+    }
+  ) => {
+    emit({ actionId, actionType, status: "awaiting_approval", summary, ...meta });
     const decision = await requestApproval({
       taskId,
       riskLevel: "high",
       actionType,
       summary,
-      payload: { command }
+      payload: {
+        command,
+        frontApp: meta.frontApp,
+        x: meta.x,
+        y: meta.y,
+        text: meta.text,
+        keys: meta.keys,
+        direction: meta.direction,
+        amount: meta.amount,
+        reason: meta.reason,
+        source: "agent"
+      }
     });
     if (!decision.approved) {
-      throw new Error(decision.feedback ? `用户拒绝该动作，并给出意见：${decision.feedback}` : "用户拒绝了该电脑操控动作");
+      const msg = decision.feedback ? `用户拒绝该动作，并给出意见：${decision.feedback}` : "用户拒绝了该电脑操控动作";
+      emit({ actionId, actionType, status: "failed", summary, error: msg, ...meta });
+      throw new Error(msg);
     }
+    emit({ actionId, actionType, status: "running", summary, ...meta });
   };
 
   return {
@@ -467,12 +668,34 @@ export function createComputerUseTools(
       execute: async ({ reason }) => {
         guard();
         const frontApp = assertFrontAppAllowed();
-        await approve("computer.screenshot", `截屏（${frontApp}）: ${reason}`, "screencapture -x");
+        const actionId = nextActionId();
+        const logical = getLogicalSize();
+        const summary = `截屏（${frontApp}）: ${reason}`;
+        await approve(actionId, "computer.screenshot", summary, "screencapture -x", {
+          frontApp,
+          reason,
+          logicalWidth: logical.width,
+          logicalHeight: logical.height
+        });
         const dir = workspaceRoot ? path.join(workspaceRoot, ".myagent-computer") : path.join(os.tmpdir(), "myagent-computer");
         fs.mkdirSync(dir, { recursive: true });
         const file = path.join(dir, `shot-${Date.now()}.png`);
         captureScreen(file);
-        const preview = downscaleForModel(file);
+        const preview = downscaleForModel(file, engineSettings.get().computerUse.screenshotMaxEdge);
+        const screenshotDataUrl = `data:image/jpeg;base64,${fs.readFileSync(preview).toString("base64")}`;
+
+        // 截屏完成后立刻推送预览帧到小窗，不必等视觉模型分析结束
+        emit({
+          actionId,
+          actionType: "computer.screenshot",
+          status: "running",
+          frontApp,
+          summary,
+          reason,
+          logicalWidth: logical.width,
+          logicalHeight: logical.height,
+          screenshotDataUrl
+        });
 
         // 画面描述：OpenAI 兼容通道会把工具结果当纯 JSON 传回模型（丢掉图片），
         // 这段文字是所有通道都看得到的画面信息；失败时明确说明原因而不是静默返回空画面。
@@ -487,6 +710,18 @@ export function createComputerUseTools(
         } catch (err) {
           visionError = `视觉通道不可用，模型看不到画面: ${(err instanceof Error ? err.message : String(err)).slice(0, 200)}`;
         }
+        emit({
+          actionId,
+          actionType: "computer.screenshot",
+          status: "completed",
+          frontApp,
+          summary,
+          reason,
+          logicalWidth: logical.width,
+          logicalHeight: logical.height,
+          screenshotDataUrl,
+          description
+        });
         return { filePath: file, previewPath: preview, bytes: fs.statSync(file).size, frontApp, description, visionError };
       },
       // 支持「工具结果带图」的模型（Anthropic 等）直接拿到截图；其余通道靠上面的 description
@@ -509,8 +744,20 @@ export function createComputerUseTools(
       execute: async ({ x, y, reason }) => {
         guard();
         const frontApp = assertFrontAppAllowed();
-        await approve("computer.click", `点击 (${x}, ${y})（${frontApp}）: ${reason}`, `click at {${Math.round(x)}, ${Math.round(y)}}`);
+        const actionId = nextActionId();
+        const logical = getLogicalSize();
+        const summary = `点击 (${Math.round(x)}, ${Math.round(y)})（${frontApp}）: ${reason}`;
+        const meta = { frontApp, reason, x, y, logicalWidth: logical.width, logicalHeight: logical.height };
+        await approve(actionId, "computer.click", summary, `click at {${Math.round(x)}, ${Math.round(y)}}`, meta);
         osascript(`tell application "System Events" to click at {${Math.round(x)}, ${Math.round(y)}}`);
+        emit({
+          actionId,
+          actionType: "computer.click",
+          status: "completed",
+          summary,
+          ...meta,
+          screenshotDataUrl: tryCapturePreviewDataUrl()
+        });
         return { clicked: { x, y }, frontApp };
       }
     }),
@@ -524,8 +771,20 @@ export function createComputerUseTools(
       execute: async ({ text, reason }) => {
         guard();
         const frontApp = assertFrontAppAllowed();
-        await approve("computer.type", `输入文本（${frontApp}）: ${reason}`, `keystroke "${text.slice(0, 60)}"`);
+        const actionId = nextActionId();
+        const logical = getLogicalSize();
+        const summary = `输入文本（${frontApp}）: ${reason}`;
+        const meta = { frontApp, reason, text, logicalWidth: logical.width, logicalHeight: logical.height };
+        await approve(actionId, "computer.type", summary, `keystroke "${text.slice(0, 60)}"`, meta);
         osascript(`tell application "System Events" to keystroke "${escapeAppleScript(text)}"`);
+        emit({
+          actionId,
+          actionType: "computer.type",
+          status: "completed",
+          summary,
+          ...meta,
+          screenshotDataUrl: tryCapturePreviewDataUrl()
+        });
         return { typed: text.length, frontApp };
       }
     }),
@@ -540,9 +799,21 @@ export function createComputerUseTools(
       execute: async ({ keys, reason }) => {
         guard();
         const frontApp = assertFrontAppAllowed();
+        const actionId = nextActionId();
+        const logical = getLogicalSize();
         const script = keysScript(keys);
-        await approve("computer.keys", `按键 ${keys}（${frontApp}）: ${reason}`, script);
+        const summary = `按键 ${keys}（${frontApp}）: ${reason}`;
+        const meta = { frontApp, reason, keys, logicalWidth: logical.width, logicalHeight: logical.height };
+        await approve(actionId, "computer.keys", summary, script, meta);
         osascript(`tell application "System Events" to ${script}`);
+        emit({
+          actionId,
+          actionType: "computer.keys",
+          status: "completed",
+          summary,
+          ...meta,
+          screenshotDataUrl: tryCapturePreviewDataUrl()
+        });
         return { keys, frontApp };
       }
     }),
@@ -557,14 +828,22 @@ export function createComputerUseTools(
       execute: async ({ direction, amount, reason }) => {
         guard();
         const frontApp = assertFrontAppAllowed();
+        const actionId = nextActionId();
+        const logical = getLogicalSize();
         const code = direction === "up" ? KEY_CODES.up : KEY_CODES.down;
-        await approve(
-          "computer.scroll",
-          `向${direction === "up" ? "上" : "下"}滚动 ${amount} 步（${frontApp}）: ${reason}`,
-          `key code ${code} × ${amount}`
-        );
+        const summary = `向${direction === "up" ? "上" : "下"}滚动 ${amount} 步（${frontApp}）: ${reason}`;
+        const meta = { frontApp, reason, direction, amount, logicalWidth: logical.width, logicalHeight: logical.height };
+        await approve(actionId, "computer.scroll", summary, `key code ${code} × ${amount}`, meta);
         const script = `tell application "System Events" to repeat ${amount} times\nkey code ${code}\nend repeat`;
         osascript(script);
+        emit({
+          actionId,
+          actionType: "computer.scroll",
+          status: "completed",
+          summary,
+          ...meta,
+          screenshotDataUrl: tryCapturePreviewDataUrl()
+        });
         return { direction, amount, frontApp };
       }
     })

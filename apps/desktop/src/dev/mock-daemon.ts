@@ -68,11 +68,32 @@ function ev(taskId: string, event: Record<string, unknown>) {
 }
 
 const plan = {
-  goalSummary: "将需求拆解为「补充错误处理 → 编写单元测试 → 运行验证」三个步骤，前两步可并行，验证步骤依赖全部前置节点。",
+  goalSummary: "将需求拆解为「补充错误处理 → 编写单元测试 → 运行验证」三个步骤，前两步由不同 Agent 并行认领，验证步骤依赖全部前置节点。",
   nodes: [
-    { id: "step_1", title: "为 fetchUser 补充 HTTP 错误处理", expertId: "backend-expert", instruction: "", dependsOn: [], isVerificationStep: false },
-    { id: "step_2", title: "编写 api.ts 单元测试", expertId: "test-expert", instruction: "", dependsOn: [], isVerificationStep: false },
-    { id: "step_3", title: "运行测试与类型检查", expertId: "test-expert", instruction: "", dependsOn: ["step_1", "step_2"], isVerificationStep: true }
+    {
+      id: "step_1",
+      title: "为 fetchUser 补充 HTTP 错误处理",
+      expertId: "expert-fullstack-coder",
+      instruction: "检查 src/lib/api.ts 中 fetchUser 的响应状态码，对 4xx/5xx 抛出带状态码和错误信息的语义化异常，并保留网络重试兼容。",
+      dependsOn: [],
+      isVerificationStep: false
+    },
+    {
+      id: "step_2",
+      title: "编写 api.ts 单元测试",
+      expertId: "expert-test-verifier",
+      instruction: "在 src/lib/api.test.ts 中补充 2xx 正常返回、4xx 客户端错误与 5xx 服务端异常三类用例，确保断言覆盖异常消息。",
+      dependsOn: [],
+      isVerificationStep: false
+    },
+    {
+      id: "step_3",
+      title: "运行测试与类型检查",
+      expertId: "expert-test-verifier",
+      instruction: "待前两步完成后，运行 pnpm test 与 pnpm typecheck，确认所有测试通过且 CI 类型报错归零。",
+      dependsOn: ["step_1", "step_2"],
+      isVerificationStep: true
+    }
   ]
 };
 
@@ -148,8 +169,8 @@ const live = tasks[0];
 live.events.push(
   ev(live.id, { type: "worktree.created", worktreePath: live.worktreePath, branch: live.branchName, baseRef: live.baseRef }),
   ev(live.id, { type: "dag.plan_created", plan }),
-  ev(live.id, { type: "dag.node_update", nodeId: "step_1", expertId: "backend-expert", status: "running" }),
-  ev(live.id, { type: "dag.node_update", nodeId: "step_1", expertId: "backend-expert", status: "running", outputChunk: "读取 src/lib/api.ts ...\n分析现有错误处理路径：fetch 未检查 res.ok，网络错误会静默返回 undefined。\n" }),
+  ev(live.id, { type: "dag.node_update", nodeId: "step_1", expertId: "expert-fullstack-coder", status: "running", phase: "读取 src/lib/api.ts" }),
+  ev(live.id, { type: "dag.node_update", nodeId: "step_1", expertId: "expert-fullstack-coder", status: "running", phase: "分析现有 fetch 错误处理路径", thinkingChunk: "检查 fetchUser 实现，发现未校验 res.ok，且 JSON 解析异常没有包装。\n", outputChunk: "读取 src/lib/api.ts ...\n分析现有错误处理路径：fetch 未检查 res.ok，网络错误会静默返回 undefined。\n" }),
   ev(live.id, {
     type: "approval.required",
     approvalId: "app_mock001",
@@ -158,9 +179,9 @@ live.events.push(
     summary: "写入 src/lib/api.test.ts：补真实断言与 5xx 用例",
     payload: { filePath: "src/lib/api.test.ts", unifiedDiff: DIFF_SAMPLE }
   }),
-  ev(live.id, { type: "dag.node_update", nodeId: "step_1", expertId: "backend-expert", status: "waiting_approval" }),
-  ev(live.id, { type: "dag.node_update", nodeId: "step_2", expertId: "test-expert", status: "running" }),
-  ev(live.id, { type: "dag.node_update", nodeId: "step_2", expertId: "test-expert", status: "running", outputChunk: "创建 src/lib/api.test.ts，覆盖 2xx / 4xx / 5xx 三类响应...\n" })
+  ev(live.id, { type: "dag.node_update", nodeId: "step_1", expertId: "expert-fullstack-coder", status: "waiting_approval", phase: "等待确认写入 src/lib/api.ts" }),
+  ev(live.id, { type: "dag.node_update", nodeId: "step_2", expertId: "expert-test-verifier", status: "running", phase: "扫描现有测试套件结构" }),
+  ev(live.id, { type: "dag.node_update", nodeId: "step_2", expertId: "expert-test-verifier", status: "running", phase: "编写 2xx / 4xx / 5xx 测试用例", outputChunk: "创建 src/lib/api.test.ts，覆盖 2xx / 4xx / 5xx 三类响应...\n" })
 );
 
 // 已完成任务
@@ -189,7 +210,7 @@ failed.events.push(
   ev(failed.id, { type: "task.finished", status: "failed" })
 );
 
-const expertMeta = { version: 1, filePath: "", pluginId: undefined, updatedAt: undefined };
+const expertMeta = { version: 1, filePath: "", pluginId: undefined, updatedAt: undefined, invocationMode: "manual" as const };
 const experts: ExpertConfig[] = [
   { ...expertMeta, id: "expert-fullstack-coder", name: "全栈主力编程专家", description: "端到端功能开发、业务逻辑与前后端联调", domain: "engineering", skills: ["TypeScript", "React", "Node.js", "修复 Bug"], routingTriggers: [], capabilities: ["code", "terminal", "git"], allowedTools: [], verification: ["相关类型检查通过"], modelPreference: { tier: "coding", temperature: 0.2 }, systemPrompt: "...", source: "builtin", builtIn: true, enabled: true, disabledBy: [], readOnly: false, modified: false },
   { ...expertMeta, id: "expert-test-verifier", name: "构建与测试验证专家", description: "单元测试 / 编译 / CI 验证", domain: "engineering", skills: ["测试", "类型检查", "构建"], routingTriggers: [], capabilities: ["read", "terminal"], allowedTools: [], verification: ["实际运行相关检查"], modelPreference: { tier: "fast", temperature: 0.1 }, systemPrompt: "...", source: "builtin", builtIn: true, enabled: true, disabledBy: [], readOnly: false, modified: false },
@@ -570,6 +591,21 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
       return { text: "这是语音输入的预览文本", via: "endpoint", endpointId: "ep-demo-official" };
     case "computer.frontApp":
       return { bundleId: "com.google.Chrome" };
+    case "computer.listApps":
+      return {
+        apps: [
+          { name: "Google Chrome", bundleId: "com.google.Chrome", running: true, path: "/Applications/Google Chrome.app" },
+          { name: "Visual Studio Code", bundleId: "com.microsoft.VSCode", running: true, path: "/Applications/Visual Studio Code.app" },
+          { name: "Safari", bundleId: "com.apple.Safari", running: false, path: "/Applications/Safari.app" },
+          { name: "Terminal", bundleId: "com.apple.Terminal", running: false, path: "/System/Applications/Utilities/Terminal.app" }
+        ]
+      };
+    case "computer.testScreenshot":
+      throw new Error("预览模式下无法执行真实截屏");
+    case "computer.sessionStatus":
+      return { active: false };
+    case "computer.sessionStop":
+      return { active: false };
     case "computer.permissions":
       // 预览环境没有真实系统权限：给出明确原因而不是假装通过
       return {
@@ -628,6 +664,77 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
       };
     case "history.import":
       return { sessionId: "cs_ext_demo", imported: true, messageCount: 12, title: "Claude Code · 演示会话" };
+    case "migration.scan":
+      return {
+        scannedAt: Date.now(),
+        apps: [
+          {
+            app: "codex",
+            name: "Codex",
+            detected: true,
+            detail: "2 Skills · 2 会话 · 1 项目",
+            skills: [
+              { id: "frontend-design", app: "codex", name: "frontend-design", description: "UI 与视觉设计指南", sourcePath: "~/.codex/skills/frontend-design", imported: false },
+              { id: "apple-design", app: "codex", name: "apple-design", description: "Apple HIG 设计规范", sourcePath: "~/.codex/skills/apple-design", imported: false }
+            ],
+            sessions: [
+              { tool: "codex", id: "codex-1", title: "重构桌面端设置页与浏览器面板", projectPath: "/Users/demo/my-agent-platform", messageCount: 18, updatedAt: Date.now() - 1800_000, imported: false },
+              { tool: "codex", id: "codex-2", title: "排查 WebSocket 断线重连问题", projectPath: "/Users/demo/my-agent-platform", messageCount: 9, updatedAt: Date.now() - 7200_000, imported: false }
+            ],
+            projects: [
+              { path: "/Users/demo/my-agent-platform", name: "my-agent-platform", imported: false }
+            ]
+          },
+          {
+            app: "claude-code",
+            name: "Claude Code",
+            detected: true,
+            detail: "1 Skills · 1 会话 · 1 项目",
+            skills: [
+              { id: "reverse-engineer-anything", app: "claude-code", name: "reverse-engineer-anything", description: "逆向分析工具集", sourcePath: "~/.claude/skills/reverse-engineer-anything", imported: false }
+            ],
+            sessions: [
+              { tool: "claude-code", id: "claude-1", title: "编写单元测试与性能分析", projectPath: "/Users/demo/web-app", messageCount: 14, updatedAt: Date.now() - 3600_000, imported: false }
+            ],
+            projects: [
+              { path: "/Users/demo/web-app", name: "web-app", imported: false }
+            ]
+          },
+          {
+            app: "trae",
+            name: "Trae",
+            detected: true,
+            detail: "1 Skills · 1 项目",
+            skills: [
+              { id: "ui-shadcn-studio", app: "trae", name: "ui-shadcn-studio", description: "shadcn/studio 组件库", sourcePath: "~/.trae-cn/skills/ui-shadcn-studio", imported: false }
+            ],
+            sessions: [],
+            projects: [
+              { path: "/Users/demo/trae-project", name: "trae-project", imported: false }
+            ]
+          },
+          {
+            app: "cursor",
+            name: "Cursor",
+            detected: false,
+            detail: "未检测到",
+            skills: [],
+            sessions: [],
+            projects: []
+          },
+          {
+            app: "agents",
+            name: "Agent Skills",
+            detected: false,
+            detail: "未检测到",
+            skills: [],
+            sessions: [],
+            projects: []
+          }
+        ]
+      };
+    case "migration.import":
+      return { importedSkills: 2, importedSessions: 2, importedProjects: 1, skipped: 0, errors: [] };
     case "worktree.list":
       return {
         repoRoot: String(params.cwd ?? ""),
@@ -901,6 +1008,157 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
         model.available = model.enabled;
         model.unavailableReason = model.enabled ? undefined : "通道暂不可用";
       }
+      return snapshot;
+    }
+    case "local.scanAgents": {
+      const isImported = (kind: string, modelId: string) => {
+        const epId = `ep-local-${kind}-${modelId.toLowerCase().replace(/[^a-z0-9._-]+/g, "-")}`;
+        const hit = taskModels.find((m) => m.id === epId || (m.source === "local" && m.actualModelName === modelId));
+        return hit ? { imported: true, endpointId: hit.id, logicalModelId: hit.logicalModelId ?? hit.id } : {};
+      };
+      return {
+        platform: "darwin",
+        homeDir: "/Users/demo",
+        scannedAt: Date.now(),
+        agents: [
+          {
+            kind: "claude-code",
+            label: "Claude / Claude Code（Anthropic）",
+            category: "cli",
+            installed: true,
+            binPath: "/opt/homebrew/bin/claude",
+            appPath: "/Applications/Claude.app",
+            version: "2.1.0",
+            authStatus: "logged_in",
+            authHint: "Claude 订阅登录（max）",
+            defaultModel: "claude-sonnet-4-6",
+            configPaths: ["~/.claude/settings.json"],
+            importable: true,
+            importMode: "local-cli",
+            importHint: "复用本机 Claude Code 订阅登录，无需填写 API Key",
+            models: [
+              { id: "claude-sonnet-4-6", label: "Claude Sonnet 4.6", origin: "config", isDefault: true, ...isImported("claude-code", "claude-sonnet-4-6") },
+              { id: "claude-opus-4-6", label: "Claude Opus 4.6", origin: "catalog", ...isImported("claude-code", "claude-opus-4-6") }
+            ]
+          },
+          {
+            kind: "codex",
+            label: "Codex（OpenAI）",
+            category: "cli",
+            installed: true,
+            binPath: "/opt/homebrew/bin/codex",
+            version: "0.42.0",
+            authStatus: "logged_in",
+            authHint: "ChatGPT 订阅登录（~/.codex/auth.json）",
+            defaultModel: "gpt-5.4",
+            configPaths: ["~/.codex/config.toml"],
+            importable: true,
+            importMode: "local-cli",
+            importHint: "复用本机 Codex CLI / ChatGPT 订阅登录，无需填写 API Key",
+            models: [
+              { id: "gpt-5.4", label: "GPT-5.4", origin: "config", isDefault: true, ...isImported("codex", "gpt-5.4") },
+              { id: "gpt-5.3-codex", label: "GPT-5.3 Codex", origin: "catalog", ...isImported("codex", "gpt-5.3-codex") }
+            ]
+          },
+          {
+            kind: "openclaw",
+            label: "OpenClaw",
+            category: "cli",
+            installed: true,
+            binPath: "/usr/local/bin/openclaw",
+            version: "1.3.0",
+            authStatus: "logged_in",
+            authHint: "OpenClaw 已配置模型服务商（~/.openclaw/openclaw.json）",
+            defaultModel: "anthropic/claude-sonnet-4-6",
+            configPaths: ["~/.openclaw/openclaw.json"],
+            importable: true,
+            importMode: "local-cli",
+            importHint: "复用本机 OpenClaw CLI 或本地 Gateway，直接导入已配置模型",
+            models: [
+              { id: "anthropic/claude-sonnet-4-6", label: "Claude Sonnet 4.6", origin: "config", isDefault: true, ...isImported("openclaw", "anthropic/claude-sonnet-4-6") }
+            ]
+          },
+          {
+            kind: "trae",
+            label: "Trae（字节跳动 AI 编辑器）",
+            category: "editor",
+            installed: true,
+            appPath: "/Applications/Trae.app",
+            version: "1.4.2",
+            authStatus: "logged_in",
+            authHint: "检测到 Trae 国际版用户配置",
+            configPaths: ["~/Library/Application Support/Trae/User/settings.json"],
+            importable: false,
+            importMode: "detect-only",
+            importHint: "Trae 桌面端内置云模型不提供无头 CLI 通道；可查看其模型并按需通过 API Key 接入",
+            models: [
+              { id: "claude-3-7-sonnet", label: "Claude 3.7 Sonnet", origin: "catalog" },
+              { id: "deepseek-r1", label: "DeepSeek-R1", origin: "catalog" }
+            ]
+          },
+          {
+            kind: "doubao",
+            label: "豆包（Doubao 桌面端）",
+            category: "desktop-app",
+            installed: true,
+            appPath: "/Applications/Doubao.app",
+            version: "1.18.0",
+            authStatus: "logged_in",
+            authHint: "检测到豆包本地应用数据",
+            configPaths: ["~/Library/Application Support/Doubao"],
+            importable: false,
+            importMode: "detect-only",
+            importHint: "豆包桌面端不提供无头 CLI 通道；如需在平台内调用豆包模型，可使用火山方舟 API Key 接入",
+            models: [
+              { id: "doubao-1-5-pro-32k", label: "Doubao 1.5 Pro", origin: "catalog" },
+              { id: "doubao-1-5-thinking-pro", label: "Doubao 1.5 Thinking Pro", origin: "catalog" }
+            ]
+          },
+          {
+            kind: "antigravity",
+            label: "Antigravity（Google AI 编辑器）",
+            category: "editor",
+            installed: true,
+            appPath: "/Applications/Antigravity.app",
+            version: "2.0.0",
+            authStatus: "logged_in",
+            authHint: "检测到 Antigravity 本机配置与登录环境",
+            configPaths: ["~/.gemini/antigravity"],
+            importable: false,
+            importMode: "detect-only",
+            importHint: "已识别 Antigravity 环境与模型；如需无头调用 Google 模型可安装并导入 Gemini CLI",
+            models: [
+              { id: "gemini-2.5-pro", label: "Gemini 2.5 Pro", origin: "catalog" },
+              { id: "gemini-2.5-flash", label: "Gemini 2.5 Flash", origin: "catalog" }
+            ]
+          }
+        ]
+      };
+    }
+    case "local.importAgent": {
+      const kind = String(params.kind ?? "local");
+      const modelId = String(params.model ?? "default");
+      const epId = `ep-local-${kind}-${modelId.toLowerCase().replace(/[^a-z0-9._-]+/g, "-")}`;
+      if (!taskModels.some((m) => m.id === epId)) {
+        taskModels.push({
+          id: epId,
+          logicalModelId: epId.replace(/^ep-/, ""),
+          source: "local",
+          displayName: String(params.displayName ?? `${kind} · ${modelId}`),
+          actualModelName: modelId,
+          capabilities: ["reasoning", "coding", "tool_use"],
+          enabled: true,
+          available: true
+        });
+      }
+      broadcast({ type: "models.updated" });
+      return snapshot;
+    }
+    case "local.unimportAgent": {
+      const targetId = String(params.endpointId ?? params.logicalModelId ?? "");
+      const idx = taskModels.findIndex((m) => m.id === targetId || m.logicalModelId === targetId);
+      if (idx >= 0) taskModels.splice(idx, 1);
+      broadcast({ type: "models.updated" });
       return snapshot;
     }
     case "approval.list":
@@ -1288,6 +1546,14 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
     }
     case "bot.list":
       return bots;
+    case "bot.templates":
+      return [];
+    case "bot.skills.list":
+    case "bot.memory.topics":
+      return [];
+    case "bot.skills.delete":
+    case "bot.memory.topic.delete":
+      return { deleted: true };
     case "bot.create": {
       const name = String(params.name ?? "").trim();
       if (!name) throw new Error("机器人名称不能为空");

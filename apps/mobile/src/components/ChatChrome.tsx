@@ -1,7 +1,7 @@
 import * as Haptics from "expo-haptics";
 import { useState, type ReactNode } from "react";
 import { StyleSheet, Text, TextInput, View, type StyleProp, type ViewStyle } from "react-native";
-import { ArrowUp, AudioLines, Check, ChevronLeft, ChevronRight, Plus, Square, X } from "lucide-react-native";
+import { ArrowUp, AudioLines, Camera, Check, ChevronLeft, ChevronRight, Image as ImageIcon, Paperclip, Plus, Square, X } from "lucide-react-native";
 import { useTheme } from "../theme/ThemeProvider";
 import { pressScale, radius, shadow, spacing, typeScale } from "../theme/tokens";
 import { PressableScale, StatusDot, type IconComponent } from "./ui";
@@ -269,6 +269,8 @@ export function PillComposer({
   onSend,
   onStop,
   onPressPlus,
+  plusActive = false,
+  onFocusInput,
   onPressVoice,
   voiceListening = false,
   voiceElapsedSec = 0,
@@ -277,7 +279,8 @@ export function PillComposer({
   onCancelVoice,
   footnote,
   topSlot,
-  leftSlot
+  leftSlot,
+  bottomSlot
 }: {
   value: string;
   onChangeText: (text: string) => void;
@@ -288,6 +291,8 @@ export function PillComposer({
   onSend: () => void;
   onStop?: () => void;
   onPressPlus?: () => void;
+  plusActive?: boolean;
+  onFocusInput?: () => void;
   onPressVoice?: () => void;
   voiceListening?: boolean;
   voiceElapsedSec?: number;
@@ -297,6 +302,7 @@ export function PillComposer({
   footnote?: string;
   topSlot?: ReactNode;
   leftSlot?: ReactNode;
+  bottomSlot?: ReactNode;
 }) {
   const { theme } = useTheme();
   const [focused, setFocused] = useState(false);
@@ -331,7 +337,10 @@ export function PillComposer({
           multiline
           maxLength={4000}
           editable={!disabled && !voiceListening}
-          onFocus={() => setFocused(true)}
+          onFocus={() => {
+            setFocused(true);
+            onFocusInput?.();
+          }}
           onBlur={() => setFocused(false)}
           style={[styles.composerInput, { color: theme.text }]}
         />
@@ -394,15 +403,28 @@ export function PillComposer({
             <View style={styles.composerRightActions}>
               {onPressPlus ? (
                 <PressableScale
-                  accessibilityLabel="添加内容或选择工具"
+                  accessibilityLabel={plusActive ? "收起附件面板" : "添加拍照、相册或文件"}
                   onPress={onPressPlus}
                   scaleTo={pressScale.strong}
+                  haptic={Haptics.ImpactFeedbackStyle.Light}
                   style={[
                     styles.composerSecondaryBtn,
-                    { backgroundColor: theme.mode === "dark" ? theme.bgHover : theme.bgSubtle }
+                    plusActive
+                      ? {
+                          backgroundColor: "transparent",
+                          borderWidth: 1.5,
+                          borderColor: theme.text
+                        }
+                      : {
+                          backgroundColor: theme.mode === "dark" ? theme.bgHover : theme.bgSubtle
+                        }
                   ]}
                 >
-                  <Plus size={19} color={theme.text} strokeWidth={2} />
+                  {plusActive ? (
+                    <X size={16} color={theme.text} strokeWidth={2.2} />
+                  ) : (
+                    <Plus size={19} color={theme.text} strokeWidth={2} />
+                  )}
                 </PressableScale>
               ) : null}
 
@@ -447,9 +469,54 @@ export function PillComposer({
           </View>
         )}
       </View>
-      {footnote ? (
+      {bottomSlot}
+      {footnote && !bottomSlot ? (
         <Text style={[styles.composerFootnote, { color: theme.textTertiary }]}>{footnote}</Text>
       ) : null}
+    </View>
+  );
+}
+
+/** DeepSeek 风格点击 + 号后在输入框下方展开的三卡片附件面板（仅拍照、相册、文件） */
+export function ComposerAttachTray({
+  onCamera,
+  onLibrary,
+  onFile
+}: {
+  onCamera: () => void;
+  onLibrary: () => void;
+  onFile: () => void;
+}) {
+  const { theme } = useTheme();
+  const items = [
+    { key: "camera", label: "拍照", icon: Camera, onPress: onCamera },
+    { key: "library", label: "相册", icon: ImageIcon, onPress: onLibrary },
+    { key: "file", label: "文件", icon: Paperclip, onPress: onFile }
+  ] as const;
+
+  return (
+    <View style={styles.attachTray}>
+      {items.map((item) => {
+        const Icon = item.icon;
+        return (
+          <PressableScale
+            key={item.key}
+            accessibilityLabel={item.label}
+            onPress={item.onPress}
+            scaleTo={pressScale.strong}
+            haptic={Haptics.ImpactFeedbackStyle.Light}
+            style={[
+              styles.attachTile,
+              {
+                backgroundColor: theme.bgSubtle
+              }
+            ]}
+          >
+            <Icon size={24} color={theme.text} strokeWidth={1.75} />
+            <Text style={[styles.attachTileLabel, { color: theme.text }]}>{item.label}</Text>
+          </PressableScale>
+        );
+      })}
     </View>
   );
 }
@@ -666,5 +733,24 @@ const styles = StyleSheet.create({
     fontWeight: "400",
     textAlign: "center",
     paddingTop: 2
+  },
+  attachTray: {
+    flexDirection: "row",
+    gap: spacing.m,
+    paddingTop: spacing.m,
+    paddingBottom: spacing.xs
+  },
+  attachTile: {
+    flex: 1,
+    height: 92,
+    borderRadius: 18,
+    alignItems: "center",
+    justifyContent: "center",
+    gap: spacing.s
+  },
+  attachTileLabel: {
+    fontSize: 13,
+    lineHeight: 18,
+    fontWeight: "500"
   }
 });

@@ -11,10 +11,11 @@ interface GitPanelProps {
   /** 把 PR 的失败检查与评审意见，或行级批注回灌给某个任务（同任务续跑） */
   onFollowUp: (taskId: string, prompt: string) => Promise<void>;
   onOpenFile?: (absolutePath: string) => void;
+  compact?: boolean;
 }
 
 /** Git 集成：仓库选择 + IDE 式变更审阅 + 提交 / 推送 / AI 草稿 / PR。 */
-export function GitPanel({ connected, projects, tasks, selectedTaskId, onFollowUp, onOpenFile }: GitPanelProps) {
+export function GitPanel({ connected, projects, tasks, selectedTaskId, onFollowUp, onOpenFile, compact }: GitPanelProps) {
   const options = useMemo(() => {
     const list: Array<{ path: string; label: string; worktreeTaskId?: string; branch?: string; baseRef?: string }> = projects.map((project) => ({
       path: project.path,
@@ -69,6 +70,7 @@ export function GitPanel({ connected, projects, tasks, selectedTaskId, onFollowU
       reviewTaskId={option?.worktreeTaskId ?? selectedTaskId}
       onFollowUp={onFollowUp}
       onOpenFile={onOpenFile}
+      compact={compact}
       defaultShowWorkflow
       worktree={option?.worktreeTaskId ? {
         branch: option.branch,

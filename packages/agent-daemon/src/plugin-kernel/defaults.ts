@@ -6,6 +6,8 @@ import { resolveTaskTools } from "../plugin-runtime/task-tools.js";
 import { isPathInsideAllowedRoots } from "./path-policy.js";
 import { PluginKernel } from "./kernel.js";
 import { registerCoreExtensions, type CoreExtensionDeps } from "./extensions.js";
+import { bootCoreHarness } from "./builtin-plugins.js";
+import type { Harness, HarnessOptions } from "./harness.js";
 
 /**
  * 现有生产实现的引用适配。这里不复制业务逻辑，也不在模块加载时启动任务；
@@ -102,4 +104,22 @@ export async function createShadowCoreKernel(overrides: Partial<CoreExtensionDep
   });
   await kernel.start("core-extensions");
   return { kernel, deps, stop: () => kernel.shutdown() };
+}
+
+/**
+ * DeepSeek Harness「万物皆可插件」核心容器工厂：
+ * 将 12 类内置能力拆分为独立插件挂载到同一 Harness 上下文树，支持响应式 inject、
+ * 管道钩子（waterfall / bail / parallel）与运行时热替换（harness.replace）。
+ */
+export async function createCoreHarness(
+  overrides: Partial<CoreExtensionDeps> = {},
+  options: HarnessOptions = {}
+): Promise<{
+  harness: Harness;
+  deps: CoreExtensionDeps;
+  stop: () => Promise<void>;
+}> {
+  const deps = createCoreExtensionDeps(overrides);
+  const harness = await bootCoreHarness(deps, options);
+  return { harness, deps, stop: () => harness.shutdown() };
 }

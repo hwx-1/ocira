@@ -6,6 +6,7 @@ import {
   ChevronDown,
   ChevronRight,
   ChevronUp,
+  CirclePlus,
   Cpu,
   CircleUserRound,
   Folder,
@@ -37,7 +38,7 @@ interface SidebarProps {
   onSelect: (taskId: string) => void;
   /** 归档任务（设置页「已归档会话」可恢复） */
   onArchiveTask?: (taskId: string) => void;
-  onNewThread: () => void;
+  onNewThread: (workspacePath?: string) => void;
   onOpenExperts: () => void;
   onOpenModels: () => void;
   onOpenChat: () => void;
@@ -194,7 +195,7 @@ export function Sidebar(props: SidebarProps) {
   return (
     <aside className="flex h-full w-[264px] shrink-0 flex-col border-r border-line bg-sidebar px-2.5 pt-2.5 pb-2 select-none max-[980px]:w-[216px]">
       <nav className="mb-3.5 flex flex-col gap-px">
-        <NavButton icon={<SquarePen size={15} />} label={t("nav.newTask")} onClick={onNewThread} />
+        <NavButton icon={<SquarePen size={15} />} label={t("nav.newTask")} onClick={() => onNewThread()} />
         <NavButton icon={<MessageSquare size={15} />} label={t("nav.chat")} active={chatActive} onClick={onOpenChat} />
         <NavButton icon={<Users size={15} />} label={t("nav.groups")} active={groupsActive} onClick={onOpenGroups} />
         <NavButton icon={<Shapes size={15} />} label={t("nav.experts")} onClick={onOpenExperts} />
@@ -263,10 +264,28 @@ export function Sidebar(props: SidebarProps) {
                     </span>
                   )}
                 </button>
+                <button
+                  type="button"
+                  className="flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded text-fg-faint opacity-0 hover:bg-hover hover:text-fg focus-visible:opacity-100 group-hover:opacity-100"
+                  title={t("nav.newTask")}
+                  aria-label={`${t("nav.newTask")} (${projectNames.get(path) || baseName(path)})`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setCollapsed((prev) => {
+                      if (!prev.has(path)) return prev;
+                      const next = new Set(prev);
+                      next.delete(path);
+                      return next;
+                    });
+                    onNewThread(path);
+                  }}
+                >
+                  <CirclePlus size={13} />
+                </button>
                 {registeredPaths.has(path) && (
                   <button
                     type="button"
-                    className="mr-1 flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded text-fg-faint opacity-0 hover:bg-hover hover:text-fg group-hover:opacity-100"
+                    className="mr-1 flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded text-fg-faint opacity-0 hover:bg-hover hover:text-fg focus-visible:opacity-100 group-hover:opacity-100"
                     title="移除项目注册（不删除文件与任务）"
                     onClick={() => void onRemoveProject(path)}
                   >

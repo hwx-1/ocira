@@ -168,6 +168,8 @@ describe("三来源插件 smoke（Skill + MCP + Provider）", () => {
           description: "triad smoke expert",
           systemPrompt: "你是三来源 smoke 专家。",
           allowedTools: [mcpQualifiedId(mcp!.id)],
+          // 新路由策略下，手动专家只能被显式选中；这里要验证主控自动派发，故设为 auto。
+          invocationMode: "auto",
           verification: []
         }
       });

@@ -15,11 +15,22 @@ const SAFE_READONLY_PREFIXES = [
   "node -v", "pnpm -v", "npm -v", "tsc --noEmit"
 ];
 
-/** 只读命令白名单：含管道 / 重定向 / 命令替换的一律不算只读 */
+/** 单条只读命令检查：含管道 / 重定向 / 命令替换 / 换行的一律不算只读 */
+function isSingleSafeReadOnlyCommand(segment: string): boolean {
+  const trimmed = segment.trim();
+  if (!trimmed || /[;&|><`$\n\r]/.test(trimmed)) return false;
+  return SAFE_READONLY_PREFIXES.some((prefix) => {
+    const p = prefix.trim();
+    return trimmed === p || trimmed.startsWith(`${p} `);
+  });
+}
+
+/** 只读命令白名单：允许纯只读命令通过 && 串联，其余管道 / 重定向 / 命令替换一律不算只读 */
 export function isSafeReadOnlyCommand(cmd: string): boolean {
   const trimmed = cmd.trim();
-  if (/[;&|><`$]/.test(trimmed)) return false;
-  return SAFE_READONLY_PREFIXES.some((prefix) => trimmed === prefix.trim() || trimmed.startsWith(prefix));
+  if (!trimmed) return false;
+  const segments = trimmed.split("&&");
+  return segments.every((segment) => isSingleSafeReadOnlyCommand(segment));
 }
 
 function matchesCommandPrefix(command: string, prefixes: string[]): boolean {
@@ -63,9 +74,10 @@ export function decideApproval(params: {
   command?: string;
   filePath?: string;
 }): ApprovalOutcome {
-  const { approval } = engineSettings.get();
+  const { approval, sandbox } = engineSettings.get();
   if (approval.policy === "always") return { decision: "ask", reason: "审批策略：全部询问" };
   if (approval.policy === "never") return { decision: "allow", reason: "审批策略：从不询问" };
+  if (sandbox.mode === "full-access") return { decision: "allow", reason: "权限档位：完全访问" };
 
   // 向 worker 的 PTY 注入按键 / 指令：没有只读白名单可用，by-risk 下一律询问
   if (params.actionType === "terminal.input") {

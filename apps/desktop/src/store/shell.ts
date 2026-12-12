@@ -6,7 +6,12 @@ import { create } from "zustand";
  */
 
 export type PaneKind = "terminal" | "editor" | "diff" | "browser";
-export type DockTab = "files" | "changes" | "terminal" | "browser";
+export type DockTab = "summary" | "visual" | "files" | "browser" | "changes" | "terminal" | "git" | "worktrees";
+
+const VALID_DOCK_TABS = new Set<DockTab>(["summary", "visual", "files", "browser", "changes", "terminal", "git", "worktrees"]);
+function isDockTab(value: unknown): value is DockTab {
+  return typeof value === "string" && VALID_DOCK_TABS.has(value as DockTab);
+}
 
 export interface PaneInit {
   kind?: PaneKind;
@@ -41,25 +46,37 @@ const DOCK_PREFS_KEY = "myagent.desktop.rightDock";
 
 interface DockPrefs {
   open: boolean;
-  tab: DockTab;
+  tabs: DockTab[];
+  tab: DockTab | null;
   width: number;
   maximized: boolean;
 }
 
+function clampDockWidth(width: number): number {
+  const maxByViewport = typeof window === "undefined" ? 860 : Math.max(420, window.innerWidth - 580);
+  return Math.min(Math.max(Math.round(width), 320), maxByViewport);
+}
+
 function loadDockPrefs(): DockPrefs {
-  const fallback: DockPrefs = { open: false, tab: "files", width: 620, maximized: false };
+  const fallback: DockPrefs = { open: true, tabs: [], tab: null, width: 540, maximized: false };
   try {
     const raw = localStorage.getItem(DOCK_PREFS_KEY);
     if (!raw) return fallback;
     const parsed = JSON.parse(raw) as Partial<DockPrefs>;
-    const tab = ["files", "changes", "terminal", "browser"].includes(String(parsed.tab))
-      ? (parsed.tab as DockTab)
-      : fallback.tab;
+    const tabs: DockTab[] = Array.isArray(parsed.tabs)
+      ? Array.from(new Set(parsed.tabs.filter(isDockTab)))
+      : isDockTab(parsed.tab)
+        ? [parsed.tab]
+        : [];
+    const tab = isDockTab(parsed.tab) && tabs.includes(parsed.tab)
+      ? parsed.tab
+      : (tabs[0] ?? null);
     const width = Number(parsed.width);
     return {
       open: typeof parsed.open === "boolean" ? parsed.open : fallback.open,
+      tabs,
       tab,
-      width: Number.isFinite(width) ? Math.min(Math.max(width, 320), 960) : fallback.width,
+      width: Number.isFinite(width) ? clampDockWidth(width) : fallback.width,
       maximized: Boolean(parsed.maximized)
     };
   } catch {
@@ -67,11 +84,17 @@ function loadDockPrefs(): DockPrefs {
   }
 }
 
-function persistDockPrefs(state: Pick<ShellState, "dockOpen" | "dockTab" | "dockWidth" | "dockMaximized">) {
+function persistDockPrefs(state: Pick<ShellState, "dockOpen" | "dockTabs" | "dockTab" | "dockWidth" | "dockMaximized">) {
   try {
     localStorage.setItem(
       DOCK_PREFS_KEY,
-      JSON.stringify({ open: state.dockOpen, tab: state.dockTab, width: state.dockWidth, maximized: state.dockMaximized })
+      JSON.stringify({
+        open: state.dockOpen,
+        tabs: state.dockTabs,
+        tab: state.dockTab,
+        width: state.dockWidth,
+        maximized: state.dockMaximized
+      })
     );
   } catch {
     /* 隐私模式下偏好无法持久化：仅影响下次启动的布局 */
@@ -84,12 +107,15 @@ interface ShellState {
   panes: Record<string, Pane>;
   /** 当前聚焦的 pane：分屏与「在分屏中打开」以它为基准 */
   focusedPaneId: string | null;
-  /** 右侧工作面板：与中央对话并排，不在对话 / 编辑器页面之间来回替换 */
+  /** 右侧工作面板：与中央对话并排，所有功能标签在右侧多开与切换，不覆盖对话区 */
   dockOpen: boolean;
-  dockTab: DockTab;
+  dockTabs: DockTab[];
+  dockTab: DockTab | null;
   dockWidth: number;
   dockMaximized: boolean;
   setDockOpen: (open: boolean) => void;
+  openDockTab: (tab: DockTab) => void;
+  closeDockTab: (tab: DockTab) => void;
   setDockTab: (tab: DockTab) => void;
   toggleDock: (tab?: DockTab) => void;
   setDockWidth: (width: number, persist?: boolean) => void;
@@ -196,36 +222,62 @@ export const useShell = create<ShellState>((set, get) => ({
   panes: {},
   focusedPaneId: null,
   dockOpen: initialDockPrefs.open,
+  dockTabs: initialDockPrefs.tabs,
   dockTab: initialDockPrefs.tab,
   dockWidth: initialDockPrefs.width,
   dockMaximized: initialDockPrefs.maximized,
 
   setDockOpen(open) {
-    // 关闭最大化面板时同时还原布局，避免下次从 Rail 打开仍然只剩右侧工作区
+    // 关闭最大化面板时同时还原布局，避免下次打开仍然只剩右侧工作区
     set(open ? { dockOpen: true } : { dockOpen: false, dockMaximized: false });
     persistDockPrefs(get());
   },
 
-  setDockTab(tab) {
-    set({ dockTab: tab, dockOpen: true });
+  openDockTab(tab) {
+    set((state) => ({
+      dockOpen: true,
+      dockTabs: state.dockTabs.includes(tab) ? state.dockTabs : [...state.dockTabs, tab],
+      dockTab: tab
+    }));
     persistDockPrefs(get());
   },
 
-  toggleDock(tab) {
-    const state = get();
-    // 点击当前标签：开 / 关；点击其它标签：直接切换并展开
-    const nextOpen = tab ? !(state.dockOpen && state.dockTab === tab) : !state.dockOpen;
-    set({
-      dockOpen: nextOpen,
-      dockTab: tab ?? state.dockTab,
-      // 再次点击当前图标关闭时退出最大化，下次打开回到对话 + Dock
-      dockMaximized: nextOpen ? state.dockMaximized : false
+  closeDockTab(tab) {
+    set((state) => {
+      const index = state.dockTabs.indexOf(tab);
+      if (index === -1) return state;
+      const nextTabs = state.dockTabs.filter((item) => item !== tab);
+      const nextTab =
+        state.dockTab === tab
+          ? (nextTabs[Math.min(index, nextTabs.length - 1)] ?? null)
+          : state.dockTab;
+      return { dockTabs: nextTabs, dockTab: nextTab };
     });
     persistDockPrefs(get());
   },
 
+  setDockTab(tab) {
+    get().openDockTab(tab);
+  },
+
+  toggleDock(tab) {
+    const state = get();
+    if (!tab) {
+      const nextOpen = !state.dockOpen;
+      set({ dockOpen: nextOpen, dockMaximized: nextOpen ? state.dockMaximized : false });
+      persistDockPrefs(get());
+      return;
+    }
+    if (state.dockOpen && state.dockTab === tab) {
+      set({ dockOpen: false, dockMaximized: false });
+      persistDockPrefs(get());
+      return;
+    }
+    get().openDockTab(tab);
+  },
+
   setDockWidth(width, persist = false) {
-    const next = Math.min(Math.max(Math.round(width), 320), Math.max(480, window.innerWidth - 360));
+    const next = clampDockWidth(width);
     set({ dockWidth: next });
     if (persist) persistDockPrefs(get());
   },
@@ -249,8 +301,7 @@ export const useShell = create<ShellState>((set, get) => ({
     } else {
       get().openTab(init);
     }
-    set({ dockTab: kind, dockOpen: true });
-    persistDockPrefs(get());
+    get().openDockTab(kind);
   },
 
   openTab(init) {

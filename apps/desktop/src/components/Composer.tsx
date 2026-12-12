@@ -8,8 +8,10 @@ import { t } from "../lib/i18n";
 import { getVoiceState, startRecording, stopRecording, subscribeVoice, type VoiceState } from "../lib/voice";
 import { baseName } from "../lib/workspace-types";
 import { filterExperts, groupExpertsByDomain } from "../lib/expert-groups";
+import { detectExpertTrigger, rankSummonExperts, stripExpertTrigger, type ExpertTriggerMatch } from "../lib/expert-invocation";
 import { shouldSendPrompt } from "../lib/shortcuts";
 import { ProjectPickerDialog } from "./ProjectPickerDialog";
+import { ExpertSummonMenu, TurnExpertBadge } from "./ExpertSummonMenu";
 import { MenuItem, Picker } from "./Picker";
 
 export interface PendingAttachment {
@@ -36,6 +38,9 @@ export interface ComposerProps {
   experts: ExpertConfig[];
   expertId: string;
   onExpertChange: (v: string) => void;
+  /** 通过 @ / 召唤的单轮专家（仅本次发送生效，发送后自动清空） */
+  turnExpertId?: string;
+  onTurnExpertChange?: (v: string) => void;
   models: LogicalModel[];
   taskModels: TaskModelOption[] | null;
   modelId: string;
@@ -82,6 +87,8 @@ export function Composer(props: ComposerProps) {
     experts,
     expertId,
     onExpertChange,
+    turnExpertId = "",
+    onTurnExpertChange,
     models,
     taskModels,
     modelId,
@@ -116,6 +123,8 @@ export function Composer(props: ComposerProps) {
   /** 「选择项目目录」弹窗；确认期间禁用关闭，避免重复注册 */
   const [projectDialogOpen, setProjectDialogOpen] = useState(false);
   const [projectSaving, setProjectSaving] = useState(false);
+  const [summonTrigger, setSummonTrigger] = useState<ExpertTriggerMatch | null>(null);
+  const [summonIndex, setSummonIndex] = useState(0);
 
   // 语音输入：订阅录音状态；热键识别结果通过事件注入（别的输入框有焦点时不抢）
   const latest = useRef({ value, onChange });
@@ -251,7 +260,63 @@ export function Composer(props: ComposerProps) {
 
   const showExtraRootRisk = mode === "new" && isolation === "worktree" && extraRoots.length > 0;
 
+  const summonCandidates = summonTrigger ? rankSummonExperts(experts, summonTrigger.query) : [];
+
+  useEffect(() => {
+    setSummonIndex(0);
+  }, [summonTrigger?.trigger, summonTrigger?.query]);
+
+  const syncSummonTrigger = (nextText: string, caret: number | null | undefined) => {
+    if (!onTurnExpertChange || experts.length === 0 || caret == null) {
+      setSummonTrigger(null);
+      return;
+    }
+    setSummonTrigger(detectExpertTrigger(nextText, caret));
+  };
+
+  const applySummonExpert = (expert: ExpertConfig) => {
+    if (!summonTrigger) return;
+    const stripped = stripExpertTrigger(value, summonTrigger);
+    onChange(stripped.text);
+    onTurnExpertChange?.(expert.id);
+    setSummonTrigger(null);
+    requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(stripped.caret, stripped.caret);
+      }
+    });
+  };
+
   const handleKeyDown = (e: React.KeyboardEvent) => {
+    if (summonTrigger && summonCandidates.length > 0) {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        setSummonIndex((idx) => (idx + 1) % summonCandidates.length);
+        return;
+      }
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        setSummonIndex((idx) => (idx - 1 + summonCandidates.length) % summonCandidates.length);
+        return;
+      }
+      if (e.key === "Enter" || e.key === "Tab") {
+        e.preventDefault();
+        const picked = summonCandidates[summonIndex] ?? summonCandidates[0];
+        if (picked) applySummonExpert(picked);
+        return;
+      }
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setSummonTrigger(null);
+        return;
+      }
+    } else if (summonTrigger && e.key === "Escape") {
+      e.preventDefault();
+      setSummonTrigger(null);
+      return;
+    }
     if (!shouldSendPrompt(e.nativeEvent, sendShortcut, value)) return;
     e.preventDefault();
     if (canSend) onSubmit();
@@ -270,21 +335,11 @@ export function Composer(props: ComposerProps) {
     }
   };
 
-  const expertLabel = expertId ? experts.find((x) => x.id === expertId)?.name ?? expertId : "智能路由";
+  const boundExpert = expertId ? experts.find((x) => x.id === expertId) : undefined;
+  const turnExpert = turnExpertId ? experts.find((x) => x.id === turnExpertId) : undefined;
+  const expertLabel = boundExpert?.name ?? (expertId || "默认助手");
   const [expertQuery, setExpertQuery] = useState("");
   const expertGroups = groupExpertsByDomain(filterExperts(experts, expertQuery));
-  const routeCandidate = !expertId && value.trim().length >= 4
-    ? (() => {
-        const needle = value.toLowerCase();
-        return experts
-          .map((expert) => ({
-            expert,
-            hits: expert.skills.filter((skill) => skill.length >= 2 && needle.includes(skill.toLowerCase())).length
-          }))
-          .filter((item) => item.hits > 0)
-          .sort((a, b) => b.hits - a.hits)[0]?.expert;
-      })()
-    : undefined;
   const modelLabel = modelId
     ? (selectedModel ? taskModelName(selectedModel) : models.find((m) => m.id === modelId)?.displayName ?? modelName ?? "已选模型")
     : "Auto";
@@ -297,7 +352,7 @@ export function Composer(props: ComposerProps) {
 
   return (
     <div
-      className={`mx-auto w-full max-w-[760px] rounded-[22px] border bg-surface px-3.5 pt-3 pb-2.5 focus-within:border-fg-faint ${
+      className={`relative mx-auto w-full max-w-[760px] rounded-[22px] border bg-surface px-3.5 pt-3 pb-2.5 focus-within:border-fg-faint ${
         dragOver ? "border-accent shadow-[0_0_0_3px_rgba(0,0,0,0.06)]" : "border-line-strong shadow-[0_2px_10px_rgba(0,0,0,0.04)]"
       }`}
       onDragOver={(e) => {
@@ -476,52 +531,85 @@ export function Composer(props: ComposerProps) {
             </button>
           </span>
         ))}
-        <Picker variant="chip" icon={<Bot size={13} />} label={expertLabel} title="选择执行专家" menuClassName="w-[360px] max-w-[calc(100vw-32px)]">
-          {(close) => (
-            <>
-              <div className="sticky top-0 z-10 bg-surface px-1 pb-1.5">
-                <input
-                  autoFocus
-                  value={expertQuery}
-                  onChange={(e) => setExpertQuery(e.target.value)}
-                  placeholder="搜索专家、领域或技能"
-                  className="h-8 w-full rounded-lg border border-line bg-subtle px-2.5 text-xs text-fg outline-none focus:border-amber-border"
-                />
-              </div>
-              <MenuItem
-                primary="智能路由"
-                sub={routeCandidate ? `本地候选：${routeCandidate.name}，最终由主控规划` : "由主控结合任务语义和专家特长选择"}
-                selected={!expertId}
-                icon={<Sparkles size={13} className="text-amber" />}
-                onClick={() => {
-                  onExpertChange("");
-                  setExpertQuery("");
-                  close();
-                }}
-              />
-              {expertGroups.map((group) => (
-                <div key={group.domain}>
-                  <div className="px-2 pb-0.5 pt-2 text-[10.5px] font-semibold tracking-wide text-fg-faint">{group.label}</div>
-                  {group.experts.map((ex) => (
-                    <MenuItem
-                      key={ex.id}
-                      primary={ex.name}
-                      sub={ex.skills.slice(0, 3).join(" · ") || ex.description}
-                      selected={ex.id === expertId}
-                      onClick={() => {
-                        onExpertChange(ex.id);
-                        setExpertQuery("");
-                        close();
-                      }}
-                    />
-                  ))}
+        <div className="inline-flex items-center gap-0.5">
+          <Picker
+            variant="chip"
+            icon={<Bot size={13} className={expertId ? "text-amber" : undefined} />}
+            label={expertLabel}
+            title={expertId ? `已绑定专家：${expertLabel}（点击切换）` : "默认通用助手（点击绑定专家，或输入 @ / 单轮召唤）"}
+            menuClassName="w-[360px] max-w-[calc(100vw-32px)]"
+          >
+            {(close) => (
+              <>
+                <div className="sticky top-0 z-10 bg-surface px-1 pb-1.5">
+                  <input
+                    autoFocus
+                    value={expertQuery}
+                    onChange={(e) => setExpertQuery(e.target.value)}
+                    placeholder="搜索专家、领域或技能"
+                    className="h-8 w-full rounded-lg border border-line bg-subtle px-2.5 text-xs text-fg outline-none focus:border-amber-border"
+                  />
                 </div>
-              ))}
-              {expertGroups.length === 0 && <div className="px-2 py-4 text-center text-[11.5px] text-fg-faint">没有匹配的专家</div>}
-            </>
+                <MenuItem
+                  primary="默认助手（不调用专家）"
+                  sub="标准通用模式，不注入专家库；需要时可随时选择或输入 @ / 召唤"
+                  selected={!expertId}
+                  icon={<Sparkles size={13} className="text-fg-muted" />}
+                  onClick={() => {
+                    onExpertChange("");
+                    setExpertQuery("");
+                    close();
+                  }}
+                />
+                {expertGroups.map((group) => (
+                  <div key={group.domain}>
+                    <div className="px-2 pb-0.5 pt-2 text-[10.5px] font-semibold tracking-wide text-fg-faint">{group.label}</div>
+                    {group.experts.map((ex) => (
+                      <MenuItem
+                        key={ex.id}
+                        primary={ex.name}
+                        sub={ex.skills.slice(0, 3).join(" · ") || ex.description}
+                        selected={ex.id === expertId}
+                        onClick={() => {
+                          onExpertChange(ex.id);
+                          setExpertQuery("");
+                          close();
+                        }}
+                      />
+                    ))}
+                  </div>
+                ))}
+                {expertGroups.length === 0 && <div className="px-2 py-4 text-center text-[11.5px] text-fg-faint">没有匹配的专家</div>}
+              </>
+            )}
+          </Picker>
+          {expertId && (
+            <button
+              type="button"
+              className="flex h-6 w-6 items-center justify-center rounded-full text-fg-faint hover:bg-hover hover:text-fg"
+              title="退出专家模式，恢复默认助手"
+              aria-label="退出专家模式"
+              onClick={() => onExpertChange("")}
+            >
+              <X size={12} />
+            </button>
           )}
-        </Picker>
+        </div>
+        {turnExpert && (
+          <TurnExpertBadge expert={turnExpert} onClear={() => onTurnExpertChange?.("")} />
+        )}
       </div>
+      {summonTrigger && (
+        <ExpertSummonMenu
+          trigger={summonTrigger.trigger}
+          query={summonTrigger.query}
+          experts={summonCandidates}
+          activeIndex={summonIndex}
+          onActiveIndexChange={setSummonIndex}
+          onSelect={applySummonExpert}
+          onClose={() => setSummonTrigger(null)}
+        />
+      )}
       <textarea
         ref={textareaRef}
         rows={1}
@@ -529,7 +617,16 @@ export function Composer(props: ComposerProps) {
         value={value}
         placeholder={placeholder}
         disabled={disabled}
-        onChange={(e) => onChange(e.target.value)}
+        onChange={(e) => {
+          onChange(e.target.value);
+          syncSummonTrigger(e.target.value, e.target.selectionStart);
+        }}
+        onClick={(e) => syncSummonTrigger(e.currentTarget.value, e.currentTarget.selectionStart)}
+        onKeyUp={(e) => {
+          if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+            syncSummonTrigger(e.currentTarget.value, e.currentTarget.selectionStart);
+          }
+        }}
         onKeyDown={handleKeyDown}
         onPaste={handlePaste}
       />
@@ -700,9 +797,9 @@ export function Composer(props: ComposerProps) {
             title={
               mode === "followUp"
                 ? running
-                  ? "排队追加：本轮结束后自动续跑（Enter）"
-                  : "续跑任务（Enter）"
-                : "派发任务（Enter）"
+                  ? t("general.followUp.send")
+                  : "续跑任务"
+                : "派发任务"
             }
           >
             {submitting ? <Loader2 size={15} className="animate-spin" /> : <ArrowUp size={16} />}

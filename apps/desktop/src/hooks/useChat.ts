@@ -19,6 +19,7 @@ export function useChat(enabled: boolean, botId?: string) {
   const [activeId, setActiveId] = useState<string | null>(null);
   const [messages, setMessages] = useState<ChatMessageView[]>([]);
   const [sending, setSending] = useState<"chat" | "task" | null>(null);
+  const [thinking, setThinking] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [loadingHistory, setLoadingHistory] = useState(false);
 
@@ -57,6 +58,7 @@ export function useChat(enabled: boolean, botId?: string) {
     if (pending.current) return;
     setSession(sessionId);
     setMessages([]);
+    setThinking("");
     setError(null);
     void loadHistory(sessionId);
   }, [loadHistory, setSession]);
@@ -66,6 +68,7 @@ export function useChat(enabled: boolean, botId?: string) {
     historyVersion.current += 1;
     setSession(null);
     setMessages([]);
+    setThinking("");
     setError(null);
     setLoadingHistory(false);
   }, [setSession]);
@@ -99,7 +102,7 @@ export function useChat(enabled: boolean, botId?: string) {
         }
         return;
       }
-      if (type !== "chat.delta" && type !== "chat.done" && type !== "chat.error") return;
+      if (type !== "chat.delta" && type !== "chat.thinking" && type !== "chat.done" && type !== "chat.error") return;
       const turn = pending.current;
       if (turn?.kind !== "chat") return;
       const eventChatId = typeof event.chatId === "string" ? event.chatId : undefined;
@@ -111,6 +114,12 @@ export function useChat(enabled: boolean, botId?: string) {
       turn.chatId = eventChatId ?? turn.chatId;
       const sessionId = typeof event.sessionId === "string" ? event.sessionId : activeIdRef.current;
       if (sessionId) setSession(sessionId);
+
+      if (type === "chat.thinking") {
+        const delta = String(event.delta ?? "");
+        if (delta) setThinking((prev) => prev + delta);
+        return;
+      }
 
       if (type === "chat.delta") {
         const delta = String(event.delta ?? "");
@@ -135,13 +144,14 @@ export function useChat(enabled: boolean, botId?: string) {
     return unsubscribe;
   }, [enabled, botId, refreshSessions, loadHistory, setSession]);
 
-  const send = useCallback(async (text: string, images: string[], preferredModelId?: string) => {
+  const send = useCallback(async (text: string, images: string[], preferredModelId?: string, expertId?: string) => {
     const trimmed = text.trim();
     if (pending.current || (!trimmed && !images.length)) return false;
     const turn: ChatTurn = { kind: "chat", requestId: globalThis.crypto?.randomUUID?.() ?? Math.random().toString(36).slice(2) };
     pending.current = turn;
     historyVersion.current += 1;
     setError(null);
+    setThinking("");
     setSending("chat");
     const content = images.length
       ? [
@@ -159,6 +169,7 @@ export function useChat(enabled: boolean, botId?: string) {
         messages: [{ role: "user", content }],
         sessionId: activeIdRef.current ?? undefined,
         preferredModelId: preferredModelId || undefined,
+        expertId: !botId && expertId ? expertId : undefined,
         botId,
         requestId: turn.requestId
       });
@@ -232,6 +243,7 @@ export function useChat(enabled: boolean, botId?: string) {
     sessions,
     activeId,
     messages,
+    thinking,
     streaming: sending === "chat",
     dispatching: sending === "task",
     error,

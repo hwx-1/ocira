@@ -3,6 +3,7 @@ import {
   Activity,
   Archive,
   BarChart3,
+  Bell,
   CircleUser,
   CreditCard,
   Download,
@@ -23,7 +24,6 @@ import {
   Webhook,
   type LucideIcon
 } from "lucide-react";
-import { Placeholder } from "./primitives";
 import { AccountSection } from "./sections/AccountSection";
 import { AppearanceSection } from "./sections/AppearanceSection";
 import { ArchivedSection } from "./sections/ArchivedSection";
@@ -37,6 +37,7 @@ import { GeneralSection } from "./sections/GeneralSection";
 import { GitSection } from "./sections/GitSection";
 import { HooksSection } from "./sections/HooksSection";
 import { ImportSection } from "./sections/ImportSection";
+import { NotificationsSection } from "./sections/NotificationsSection";
 import { PersonalizationSection } from "./sections/PersonalizationSection";
 import { PetsSection } from "./sections/PetsSection";
 import { PluginsSection } from "./sections/PluginsSection";
@@ -58,6 +59,7 @@ export type SectionId =
   | "personalization"
   | "pets"
   | "shortcuts"
+  | "notifications"
   | "billing"
   | "usage"
   | "account"
@@ -85,9 +87,6 @@ export const GROUPS: Array<{ id: GroupId; labelKey: string }> = [
   { id: "archived", labelKey: "settings.group.archived" }
 ];
 
-/** 尚未落地的分区先挂占位（后续阶段逐个替换为真实实现） */
-const pending = (): React.ComponentType => () => <Placeholder title="" />;
-
 export const SECTIONS: SectionDef[] = [
   // 个人设置：个人主页固定在第一位，其余按使用频率排序
   { id: "account", group: "personal", icon: CircleUser, Component: AccountSection },
@@ -100,6 +99,7 @@ export const SECTIONS: SectionDef[] = [
   { id: "personalization", group: "personal", icon: Sparkles, Component: PersonalizationSection },
   { id: "pets", group: "personal", icon: Smile, Component: PetsSection },
   { id: "shortcuts", group: "personal", icon: Keyboard, Component: ShortcutsSection },
+  { id: "notifications", group: "personal", icon: Bell, Component: NotificationsSection },
   { id: "billing", group: "personal", icon: CreditCard, Component: BillingSection },
   { id: "usage", group: "personal", icon: BarChart3, Component: UsageSection },
   // 集成

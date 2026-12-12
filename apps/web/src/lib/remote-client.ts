@@ -31,15 +31,25 @@ export interface PendingApproval {
   taskId: string;
   actionType: string;
   summary: string;
-  payload: { command?: string; filePath?: string };
+  payload: {
+    command?: string;
+    filePath?: string;
+    unifiedDiff?: string;
+    plan?: { goalSummary?: string; nodes?: Array<{ id: string; title?: string; expertId?: string }> };
+    round?: number;
+  };
   createdAt: number;
 }
 
 export interface RemoteTask {
   id: string;
+  title?: string | null;
   prompt: string;
   workspacePath: string;
   status: string;
+  round?: number;
+  isolation?: "local" | "worktree";
+  branchName?: string | null;
   createdAt: number;
   updatedAt: number;
 }

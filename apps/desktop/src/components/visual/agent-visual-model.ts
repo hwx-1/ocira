@@ -1,0 +1,504 @@
+import type { DagNodeStatus, ExpertConfig } from "@myagent/protocol-sdk";
+import {
+  isSystemNodeId,
+  type BotInfo,
+  type GroupInfo,
+  type GroupMemberState,
+  type GroupMemberStatus,
+  type GroupMessageView,
+  type NodeState,
+  type TaskDetail,
+  type TaskSummary,
+  type WorkerInfo
+} from "../../lib/workspace-types";
+
+export interface AgentAccent {
+  id: string;
+  /** Tailwind 背景与文字组合（徽章 / 头像） */
+  badgeClass: string;
+  /** 左侧或顶部标识条颜色 */
+  dotClass: string;
+  /** 选中或高亮时的柔和描边 */
+  ringClass: string;
+}
+
+const AGENT_ACCENTS: AgentAccent[] = [
+  {
+    id: "indigo",
+    badgeClass: "bg-blue/10 text-blue border border-blue/20",
+    dotClass: "bg-blue",
+    ringClass: "border-blue/40"
+  },
+  {
+    id: "emerald",
+    badgeClass: "bg-green-bg text-green border border-green/20",
+    dotClass: "bg-green",
+    ringClass: "border-green/40"
+  },
+  {
+    id: "amber",
+    badgeClass: "bg-amber-bg text-amber border border-amber-border",
+    dotClass: "bg-amber",
+    ringClass: "border-amber-border"
+  },
+  {
+    id: "rose",
+    badgeClass: "bg-red-bg text-red border border-red/20",
+    dotClass: "bg-red",
+    ringClass: "border-red/35"
+  },
+  {
+    id: "slate",
+    badgeClass: "bg-active text-fg border border-line-strong",
+    dotClass: "bg-fg-muted",
+    ringClass: "border-fg-faint"
+  }
+];
+
+/** 根据 agent / expert ID 稳定分配视觉区分色，避免同屏多个 Agent 混为一团 */
+export function getAgentAccent(agentId: string): AgentAccent {
+  if (!agentId) return AGENT_ACCENTS[AGENT_ACCENTS.length - 1];
+  let hash = 0;
+  for (let i = 0; i < agentId.length; i++) {
+    hash = (hash * 31 + agentId.charCodeAt(i)) >>> 0;
+  }
+  return AGENT_ACCENTS[hash % AGENT_ACCENTS.length];
+}
+
+export interface VisualNodeItem {
+  node: NodeState;
+  nodeId: string;
+  title: string;
+  expertId: string;
+  agentName: string;
+  agentAccent: AgentAccent;
+  status: DagNodeStatus;
+  stage: number;
+  row: number;
+  dependsOn: string[];
+  dependents: string[];
+  isVerificationStep: boolean;
+  progressPct: number;
+  latestPhase: string;
+  phaseCount: number;
+  hasOutput: boolean;
+  hasThinking: boolean;
+}
+
+export interface VisualEdge {
+  id: string;
+  from: string;
+  to: string;
+  fromStage: number;
+  fromRow: number;
+  toStage: number;
+  toRow: number;
+  state: "completed" | "active" | "failed" | "pending";
+}
+
+export interface AgentLane {
+  expertId: string;
+  name: string;
+  description: string;
+  domain: string;
+  skills: string[];
+  accent: AgentAccent;
+  status: DagNodeStatus;
+  tasks: VisualNodeItem[];
+  completedCount: number;
+  runningCount: number;
+  waitingApprovalCount: number;
+  failedCount: number;
+  totalCount: number;
+  progressPct: number;
+  activeTask: VisualNodeItem | null;
+  latestActivity: string;
+}
+
+export interface VisualOverview {
+  goalSummary: string;
+  stages: VisualNodeItem[][];
+  nodes: VisualNodeItem[];
+  nodeMap: Record<string, VisualNodeItem>;
+  edges: VisualEdge[];
+  agents: AgentLane[];
+  totalTasks: number;
+  completedTasks: number;
+  runningTasks: number;
+  waitingApprovalTasks: number;
+  failedTasks: number;
+  pendingTasks: number;
+  overallProgressPct: number;
+  isPlanning: boolean;
+}
+
+/** 估算单个节点的实时进度百分比，让执行中状态具有连续视觉反馈 */
+export function estimateNodeProgress(node: NodeState): number {
+  switch (node.status) {
+    case "completed":
+      return 100;
+    case "failed":
+      return 100;
+    case "waiting_approval":
+      return Math.min(85, Math.max(45, 35 + node.phases.length * 12));
+    case "running": {
+      const phaseScore = Math.min(55, node.phases.length * 14);
+      const outputScore = node.output.length > 0 ? Math.min(25, Math.floor(node.output.length / 80) * 5 + 8) : 0;
+      const thinkingScore = node.thinking.length > 0 ? 8 : 0;
+      return Math.min(92, Math.max(15, 15 + phaseScore + outputScore + thinkingScore));
+    }
+    case "pending":
+    default:
+      return 0;
+  }
+}
+
+/** 汇总一个 Agent 名下所有认领任务的优先级状态 */
+function aggregateAgentStatus(tasks: VisualNodeItem[]): DagNodeStatus {
+  if (tasks.some((t) => t.status === "waiting_approval")) return "waiting_approval";
+  if (tasks.some((t) => t.status === "running")) return "running";
+  if (tasks.some((t) => t.status === "failed")) return "failed";
+  if (tasks.length > 0 && tasks.every((t) => t.status === "completed")) return "completed";
+  return "pending";
+}
+
+/** 从 TaskDetail 与专家列表构建可视化编排图与 Agent 认领看板模型 */
+export function buildTaskVisualOverview(
+  detail: TaskDetail | undefined,
+  experts: ExpertConfig[],
+  taskStatus?: TaskSummary["status"]
+): VisualOverview {
+  const expertMap = new Map(experts.map((e) => [e.id, e]));
+  const plans = (detail?.items ?? []).filter((it) => it.kind === "plan").map((it) => it.plan);
+  const latestPlan = plans[plans.length - 1];
+  const goalSummary = latestPlan?.goalSummary ?? "";
+
+  // 按时间线出现顺序收集非系统业务节点，再补齐仅存在于 detail.nodes 的节点
+  const orderedNodes: NodeState[] = [];
+  const seen = new Set<string>();
+  if (detail) {
+    for (const item of detail.items) {
+      if (item.kind !== "node" || seen.has(item.nodeId)) continue;
+      const node = detail.nodes[item.nodeId];
+      if (!node || isSystemNodeId(node.nodeId)) continue;
+      seen.add(item.nodeId);
+      orderedNodes.push(node);
+    }
+    for (const node of Object.values(detail.nodes)) {
+      if (seen.has(node.nodeId) || isSystemNodeId(node.nodeId)) continue;
+      seen.add(node.nodeId);
+      orderedNodes.push(node);
+    }
+  }
+
+  const validIds = new Set(orderedNodes.map((n) => n.nodeId));
+  const rawDeps = new Map<string, string[]>();
+  const dependentsMap = new Map<string, string[]>();
+
+  for (const n of orderedNodes) {
+    const deps = (n.dependsOn ?? []).filter((d) => validIds.has(d) && d !== n.nodeId);
+    rawDeps.set(n.nodeId, deps);
+    dependentsMap.set(n.nodeId, []);
+  }
+  for (const [id, deps] of rawDeps) {
+    for (const dep of deps) {
+      dependentsMap.get(dep)?.push(id);
+    }
+  }
+
+  // 拓扑分层（防环保护）
+  const stageCache = new Map<string, number>();
+  const visiting = new Set<string>();
+  const computeStage = (id: string): number => {
+    const cached = stageCache.get(id);
+    if (cached !== undefined) return cached;
+    if (visiting.has(id)) return 0;
+    visiting.add(id);
+    const deps = rawDeps.get(id) ?? [];
+    const stage = deps.length === 0 ? 0 : Math.max(...deps.map((d) => computeStage(d))) + 1;
+    visiting.delete(id);
+    stageCache.set(id, stage);
+    return stage;
+  };
+
+  const stageBuckets = new Map<number, NodeState[]>();
+  for (const n of orderedNodes) {
+    const st = computeStage(n.nodeId);
+    const bucket = stageBuckets.get(st) ?? [];
+    bucket.push(n);
+    stageBuckets.set(st, bucket);
+  }
+
+  const maxStage = stageBuckets.size > 0 ? Math.max(...stageBuckets.keys()) : -1;
+  const stages: VisualNodeItem[][] = [];
+  const nodeMap: Record<string, VisualNodeItem> = {};
+  const visualNodes: VisualNodeItem[] = [];
+
+  for (let s = 0; s <= maxStage; s++) {
+    const bucket = stageBuckets.get(s) ?? [];
+    const stageItems: VisualNodeItem[] = bucket.map((n, rowIdx) => {
+      const exp = expertMap.get(n.expertId);
+      const agentName = exp?.name ?? (n.expertId || "主控 Agent");
+      const item: VisualNodeItem = {
+        node: n,
+        nodeId: n.nodeId,
+        title: n.title,
+        expertId: n.expertId || "default-agent",
+        agentName,
+        agentAccent: getAgentAccent(n.expertId || "default-agent"),
+        status: n.status,
+        stage: s,
+        row: rowIdx,
+        dependsOn: rawDeps.get(n.nodeId) ?? [],
+        dependents: dependentsMap.get(n.nodeId) ?? [],
+        isVerificationStep: Boolean(n.isVerificationStep),
+        progressPct: estimateNodeProgress(n),
+        latestPhase: n.phases[n.phases.length - 1] ?? "",
+        phaseCount: n.phases.length,
+        hasOutput: Boolean(n.output.trim()),
+        hasThinking: Boolean(n.thinking.trim())
+      };
+      nodeMap[item.nodeId] = item;
+      visualNodes.push(item);
+      return item;
+    });
+    if (stageItems.length > 0) stages.push(stageItems);
+  }
+
+  // 构建依赖连线
+  const edges: VisualEdge[] = [];
+  for (const target of visualNodes) {
+    for (const fromId of target.dependsOn) {
+      const source = nodeMap[fromId];
+      if (!source) continue;
+      const edgeState: VisualEdge["state"] =
+        source.status === "failed"
+          ? "failed"
+          : source.status === "completed" && (target.status === "completed" || target.status === "running" || target.status === "waiting_approval")
+            ? "completed"
+            : source.status === "running" || source.status === "waiting_approval"
+              ? "active"
+              : "pending";
+      edges.push({
+        id: `${fromId}->${target.nodeId}`,
+        from: fromId,
+        to: target.nodeId,
+        fromStage: source.stage,
+        fromRow: source.row,
+        toStage: target.stage,
+        toRow: target.row,
+        state: edgeState
+      });
+    }
+  }
+
+  // 按 Agent 聚合认领任务
+  const agentOrder: string[] = [];
+  const agentTasks = new Map<string, VisualNodeItem[]>();
+  for (const item of visualNodes) {
+    if (!agentTasks.has(item.expertId)) {
+      agentOrder.push(item.expertId);
+      agentTasks.set(item.expertId, []);
+    }
+    agentTasks.get(item.expertId)!.push(item);
+  }
+
+  const agents: AgentLane[] = agentOrder.map((expertId) => {
+    const tasks = agentTasks.get(expertId) ?? [];
+    const exp = expertMap.get(expertId);
+    const completedCount = tasks.filter((t) => t.status === "completed").length;
+    const runningCount = tasks.filter((t) => t.status === "running").length;
+    const waitingApprovalCount = tasks.filter((t) => t.status === "waiting_approval").length;
+    const failedCount = tasks.filter((t) => t.status === "failed").length;
+    const progressPct =
+      tasks.length === 0
+        ? 0
+        : Math.round(tasks.reduce((sum, t) => sum + t.progressPct, 0) / tasks.length);
+    const activeTask =
+      tasks.find((t) => t.status === "waiting_approval") ??
+      tasks.find((t) => t.status === "running") ??
+      tasks.find((t) => t.status === "failed") ??
+      tasks[tasks.length - 1] ??
+      null;
+    const latestActivity =
+      activeTask?.latestPhase ||
+      (activeTask?.status === "waiting_approval"
+        ? "等待人工审批确认"
+        : activeTask?.status === "running"
+          ? `正在执行「${activeTask.title}」`
+          : activeTask?.status === "completed"
+            ? `已完成 ${completedCount}/${tasks.length} 项任务`
+            : activeTask?.status === "failed"
+              ? `执行失败：${activeTask.title}`
+              : "等待前置依赖完成");
+
+    return {
+      expertId,
+      name: exp?.name ?? expertId,
+      description: exp?.description ?? "",
+      domain: exp?.domain ?? "",
+      skills: exp?.skills ?? [],
+      accent: getAgentAccent(expertId),
+      status: aggregateAgentStatus(tasks),
+      tasks,
+      completedCount,
+      runningCount,
+      waitingApprovalCount,
+      failedCount,
+      totalCount: tasks.length,
+      progressPct,
+      activeTask,
+      latestActivity
+    };
+  });
+
+  const totalTasks = visualNodes.length;
+  const completedTasks = visualNodes.filter((n) => n.status === "completed").length;
+  const runningTasks = visualNodes.filter((n) => n.status === "running").length;
+  const waitingApprovalTasks = visualNodes.filter((n) => n.status === "waiting_approval").length;
+  const failedTasks = visualNodes.filter((n) => n.status === "failed").length;
+  const pendingTasks = visualNodes.filter((n) => n.status === "pending").length;
+
+  const overallProgressPct =
+    totalTasks > 0
+      ? Math.round(visualNodes.reduce((sum, n) => sum + n.progressPct, 0) / totalTasks)
+      : taskStatus === "completed"
+        ? 100
+        : taskStatus === "running"
+          ? 15
+          : 0;
+
+  const isPlanning = totalTasks === 0 && (taskStatus === "running" || taskStatus === "queued");
+
+  return {
+    goalSummary,
+    stages,
+    nodes: visualNodes,
+    nodeMap,
+    edges,
+    agents,
+    totalTasks,
+    completedTasks,
+    runningTasks,
+    waitingApprovalTasks,
+    failedTasks,
+    pendingTasks,
+    overallProgressPct,
+    isPlanning
+  };
+}
+
+export interface GroupAgentCard {
+  botId: string;
+  name: string;
+  avatar: string;
+  persona: string;
+  status: GroupMemberState;
+  claimedTaskPrompt: string;
+  latestProgress: string;
+  progressFeed: Array<{ id: number; content: string; createdAt: number }>;
+  resultPreview: string;
+  taskId: string | null;
+  workerId: string | null;
+  branchName: string | null;
+  round: number;
+  queuedInstructions: number;
+  accent: AgentAccent;
+  progressPct: number;
+}
+
+/** 为群聊多机器人协作构建可视化的 Agent 认领与实时进度卡片 */
+export function buildGroupVisualAgents(
+  group: GroupInfo,
+  bots: BotInfo[],
+  statuses: GroupMemberStatus[],
+  workers: WorkerInfo[],
+  messages: GroupMessageView[]
+): GroupAgentCard[] {
+  const botMap = new Map(bots.map((b) => [b.id, b]));
+  const statusMap = new Map(statuses.map((s) => [s.botId, s]));
+  const workerByBot = new Map<string, WorkerInfo>();
+  for (const w of workers) {
+    if (w.groupId === group.id && w.botId) {
+      workerByBot.set(w.botId, w);
+    }
+  }
+
+  // 找到最近一条未定向 @ 特定机器人的全员派发消息作为默认任务说明
+  const memberNames = group.memberIds.map((id) => botMap.get(id)?.name).filter((n): n is string => Boolean(n));
+  const userMessages = messages.filter((m) => m.sender === "user" && m.kind === "text");
+  const lastBroadcastPrompt =
+    [...userMessages]
+      .reverse()
+      .find((m) => !memberNames.some((name) => m.content.includes(`@${name}`)))?.content ??
+    userMessages[userMessages.length - 1]?.content ??
+    "";
+
+  return group.memberIds.map((botId) => {
+    const bot = botMap.get(botId);
+    const st = statusMap.get(botId);
+    const worker = workerByBot.get(botId);
+    const botName = bot?.name ?? botId;
+
+    // 优先匹配最近一条 @ 了该机器人的用户指令，否则回退到最近一条全员指令
+    const directedPrompt = [...userMessages]
+      .reverse()
+      .find((m) => m.content.includes(`@${botName}`))?.content;
+    const claimedTaskPrompt = directedPrompt ?? lastBroadcastPrompt;
+
+    const botMessages = messages.filter((m) => m.botId === botId);
+    const progressMsgs = botMessages
+      .filter((m) => m.kind === "progress" || m.kind === "approval")
+      .slice(-4)
+      .map((m) => ({ id: m.id, content: m.content, createdAt: m.createdAt }));
+    const lastResultMsg = [...botMessages].reverse().find((m) => m.kind === "result");
+    const resultPreview =
+      typeof lastResultMsg?.meta?.result === "string"
+        ? lastResultMsg.meta.result
+        : lastResultMsg?.content ?? "";
+
+    const status: GroupMemberState = st?.status ?? (worker && worker.state !== "released" ? worker.state : "idle");
+    const progressPct =
+      status === "completed"
+        ? 100
+        : status === "failed" || status === "cancelled" || status === "interrupted"
+          ? 100
+          : status === "awaiting_approval"
+            ? 70
+            : status === "running"
+              ? Math.min(90, 25 + progressMsgs.length * 15)
+              : status === "queued"
+                ? 10
+                : 0;
+
+    return {
+      botId,
+      name: botName,
+      avatar: bot?.avatar ?? "🤖",
+      persona: bot?.persona ?? "",
+      status,
+      claimedTaskPrompt,
+      latestProgress: progressMsgs[progressMsgs.length - 1]?.content ?? (status === "idle" ? "待命中，发送消息即可认领任务" : ""),
+      progressFeed: progressMsgs,
+      resultPreview,
+      taskId: st?.taskId ?? worker?.taskId ?? lastResultMsg?.taskId ?? null,
+      workerId: worker?.id ?? null,
+      branchName: worker?.branchName ?? null,
+      round: worker?.round ?? 0,
+      queuedInstructions: worker?.queuedInstructions ?? 0,
+      accent: getAgentAccent(botId),
+      progressPct
+    };
+  });
+}
+
+/** 格式化节点运行时长 */
+export function formatNodeDuration(startedAt?: number, completedAt?: number, now = Date.now()): string {
+  if (!startedAt) return "";
+  const end = completedAt ?? now;
+  const diffSec = Math.max(0, Math.floor((end - startedAt) / 1000));
+  if (diffSec < 60) return `${diffSec}s`;
+  const min = Math.floor(diffSec / 60);
+  const sec = diffSec % 60;
+  return `${min}m ${sec}s`;
+}

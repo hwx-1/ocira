@@ -21,6 +21,7 @@ import { FileTypeIcon, GIT_TEXT_CLASS, gitStatusLabel, gitTone } from "../../lib
 
 interface EditorSidebarProps {
   width: number;
+  side?: "left" | "right";
   roots: string[];
   activeRoot: string;
   onSelectRoot: (path: string) => void;
@@ -62,6 +63,7 @@ const formatSize = (size: number) => (size > 1024 ? `${(size / 1024).toFixed(1)}
 export function EditorSidebar(props: EditorSidebarProps) {
   const {
     width,
+    side = "left",
     roots,
     activeRoot,
     onSelectRoot,
@@ -162,7 +164,10 @@ export function EditorSidebar(props: EditorSidebarProps) {
   };
 
   return (
-    <aside className="flex h-full shrink-0 flex-col border-r border-line bg-sidebar" style={{ width }}>
+    <aside
+      className={`flex h-full shrink-0 flex-col bg-sidebar ${side === "right" ? "border-l border-line" : "border-r border-line"}`}
+      style={{ width }}
+    >
       <div className="flex h-9 shrink-0 items-center gap-1 px-2">
         <FolderOpen size={14} className="shrink-0 text-fg-muted" />
         <select

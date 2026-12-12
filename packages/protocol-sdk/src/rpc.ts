@@ -77,6 +77,7 @@ export const RpcRequestSchema = z.object({
     "models.fetchRemoteModels",
     "local.scanAgents",
     "local.importAgent",
+    "local.unimportAgent",
     "chat.send",
     "chat.cancel",
     "chat.sessions",
@@ -110,6 +111,7 @@ export const RpcRequestSchema = z.object({
     "pluginV2.diagnostics.export",
     "pluginV2.audit.list",
     "pluginV2.registry.search",
+    "pluginV2.resolve",
     "pluginV2.panel.open",
     "pluginV2.panel.message",
     "pluginV2.panel.close",
@@ -124,6 +126,17 @@ export const RpcRequestSchema = z.object({
     "bot.delete",
     "bot.list",
     "bot.get",
+    "bot.templates",
+    "bot.export",
+    "bot.import",
+    "bot.skills.list",
+    "bot.skills.save",
+    "bot.skills.delete",
+    "bot.memory.topics",
+    "bot.memory.topic.get",
+    "bot.memory.topic.save",
+    "bot.memory.topic.delete",
+    "bot.memory.append",
     "bot.files.get",
     "bot.files.save",
     "bot.task.create",
@@ -183,6 +196,8 @@ export const RpcRequestSchema = z.object({
     "system.diagnostics",
     "voice.transcribe",
     "computer.frontApp",
+    "computer.listApps",
+    "computer.testScreenshot",
     "computer.permissions",
     "computer.remoteScreenshot",
     "computer.remoteClick",
@@ -197,6 +212,8 @@ export const RpcRequestSchema = z.object({
     "system.selfcheck",
     "history.scan",
     "history.import",
+    "migration.scan",
+    "migration.import",
     "remote.status",
     "remote.pair",
     "remote.revoke",
@@ -280,6 +297,72 @@ export type DaemonEvent = (
       title?: string;
       status: DagNodeStatus;
       outputChunk?: string;
+    }
+  | {
+      /** 临时多 Agent 协同：动态创建个性化子 Agent（一主多子 / 多主多子） */
+      type: "ephemeral.agent_created";
+      taskId: string;
+      agentId: string;
+      name: string;
+      role: "lead" | "worker";
+      parentAgentId: string;
+      capabilities: string[];
+      depth: number;
+    }
+  | {
+      /** 临时多 Agent 协同：向任务板发布子任务 */
+      type: "ephemeral.task_published";
+      taskId: string;
+      boardTaskId: string;
+      title: string;
+      publisherAgentId: string;
+      assigneeAgentId?: string;
+      dependsOn: string[];
+    }
+  | {
+      /** 临时多 Agent 协同：空闲子 Agent 认领任务 */
+      type: "ephemeral.task_claimed";
+      taskId: string;
+      boardTaskId: string;
+      agentId: string;
+      agentName: string;
+    }
+  | {
+      /** 临时多 Agent 协同：子 Agent 阶段性汇报工作进度 */
+      type: "ephemeral.progress";
+      taskId: string;
+      boardTaskId: string;
+      agentId: string;
+      agentName: string;
+      phase: string;
+      summary: string;
+      percent?: number;
+    }
+  | {
+      /** 临时多 Agent 协同：子任务完成或失败 */
+      type: "ephemeral.task_finished";
+      taskId: string;
+      boardTaskId: string;
+      agentId: string;
+      agentName: string;
+      status: "completed" | "failed" | "cancelled";
+      outputSummary?: string;
+      error?: string;
+    }
+  | {
+      /** 临时多 Agent 协同：销毁单个临时 Agent */
+      type: "ephemeral.agent_destroyed";
+      taskId: string;
+      agentId: string;
+      name: string;
+      reason: string;
+    }
+  | {
+      /** 临时多 Agent 协同：对话/任务结束后自动批量销毁全部临时 Agent */
+      type: "ephemeral.swarm_destroyed";
+      taskId: string;
+      destroyedCount: number;
+      reason: string;
     }
   | {
       /** 插件/MCP 动态工具的受控调用轨迹；参数与结果已脱敏、截断并进入任务回放。 */
@@ -463,6 +546,7 @@ export type DaemonEvent = (
       chatId: string;
       sessionId?: string;
       requestId?: string;
+      cancelled?: boolean;
       logicalModelId: string;
       endpointId: string;
       /** 实际使用的模型与用户所选不一致时，说明发生了自动降级 */
@@ -496,6 +580,11 @@ export type DaemonEvent = (
   | {
       type: "project.removed";
       path: string;
+    }
+  | {
+      type: "browser.open_url";
+      url: string;
+      taskId?: string;
     }
   | {
       type: "plugin.installed";
@@ -731,6 +820,71 @@ export interface QueuedFollowUp {
 
 export interface QueuedFollowUpListResult {
   items: QueuedFollowUp[];
+}
+
+export type ExternalAppId = "codex" | "claude-code" | "cursor" | "trae" | "agents";
+
+export interface ExternalSkillItem {
+  id: string;
+  app: ExternalAppId;
+  name: string;
+  description: string;
+  sourcePath: string;
+  imported: boolean;
+}
+
+export interface ExternalSessionItem {
+  tool: ExternalAppId;
+  id: string;
+  title: string;
+  projectPath: string | null;
+  messageCount: number;
+  updatedAt: number;
+  imported: boolean;
+}
+
+export interface ExternalProjectItem {
+  path: string;
+  name: string;
+  imported: boolean;
+}
+
+export interface ExternalAppScan {
+  app: ExternalAppId;
+  name: string;
+  detected: boolean;
+  detail: string;
+  skills: ExternalSkillItem[];
+  sessions: ExternalSessionItem[];
+  projects: ExternalProjectItem[];
+}
+
+export interface MigrationScanResult {
+  apps: ExternalAppScan[];
+  scannedAt: number;
+}
+
+export interface MigrationImportItem {
+  app: ExternalAppId;
+  skillIds?: string[];
+  sessionIds?: string[];
+  projectPaths?: string[];
+  importAll?: boolean;
+}
+
+export interface MigrationImportResult {
+  importedSkills: number;
+  importedSessions: number;
+  importedProjects: number;
+  skipped: number;
+  errors: string[];
+}
+
+export interface InstalledAppInfo {
+  name: string;
+  bundleId: string;
+  running: boolean;
+  path?: string;
 }
 
 /** 手机请求一张当前屏幕快照；必须先通过 computer.screenshot 人工审批 */

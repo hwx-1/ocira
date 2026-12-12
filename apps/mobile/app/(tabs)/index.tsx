@@ -6,6 +6,7 @@ import {
   ActivityIndicator,
   FlatList,
   Image,
+  Keyboard,
   KeyboardAvoidingView,
   Platform,
   ScrollView,
@@ -16,18 +17,17 @@ import {
 } from "react-native";
 import {
   Brain,
-  Camera,
   Check,
   ChevronDown,
+  CircleAlert,
   Copy,
   FileEdit,
+  FileText,
   Folder,
-  Image as ImageIcon,
   Laptop,
   ListChecks,
   Menu,
   MessageSquare,
-  Mic,
   Monitor,
   MoreHorizontal,
   RefreshCw,
@@ -42,6 +42,7 @@ import {
 import { ApprovalSheet } from "@/components/ApprovalSheet";
 import {
   CircleButton,
+  ComposerAttachTray,
   FilterChips,
   ListRow,
   PillComposer,
@@ -51,13 +52,21 @@ import {
 } from "@/components/ChatChrome";
 import { Markdown } from "@/components/Markdown";
 import { NewTaskSheet } from "@/components/NewTaskSheet";
-import { Appear, Banner, Button, PressableScale, Screen, Sheet, StatusDot, TypingDots } from "@/components/ui";
+import { ThinkingBlock, TypewriterCursor } from "@/components/ThinkingBlock";
+import { Appear, Banner, Button, PressableScale, Screen, Sheet, StatusDot } from "@/components/ui";
 import { ensureUploadedImages, type PickedImage } from "@/lib/attachments";
 import { basename, formatRelativeTime, isTaskActive } from "@/lib/format";
 import { prefs } from "@/lib/storage";
+import { splitThinkContent, takeTypewriterStep } from "@/lib/stream-text";
 import type { ChatHistoryMessage } from "@/lib/types";
 import { useVoiceInput } from "@/lib/use-voice-input";
-import { captureImageFromCamera, pickImagesFromLibrary } from "@/lib/voice";
+import { composeMessageWithFiles, formatFileSize } from "@/lib/voice-text";
+import {
+  captureImageFromCamera,
+  pickFilesFromDevice,
+  pickImagesFromLibrary,
+  type PickedFile
+} from "@/lib/voice";
 import { useChat } from "@/state/chat";
 import { useDrawer } from "@/state/drawer";
 import { useRemote } from "@/state/remote";
@@ -69,7 +78,11 @@ interface ChatMessage {
   id: string;
   role: "user" | "assistant";
   content: string;
+  thinking?: string;
+  thinkingDurationMs?: number;
+  error?: string;
   images?: string[];
+  files?: Array<{ name: string; size: number }>;
   modelId?: string;
 }
 
@@ -82,6 +95,16 @@ function isAbortError(err: unknown): boolean {
 
 function toChatMessage(message: ChatHistoryMessage): ChatMessage | null {
   if (message.role === "system") return null;
+  if (message.role === "assistant") {
+    const parsed = splitThinkContent(message.content);
+    return {
+      id: message.id,
+      role: message.role,
+      content: parsed.content,
+      thinking: parsed.thinking || undefined,
+      modelId: message.modelId ?? undefined
+    };
+  }
   return {
     id: message.id,
     role: message.role,
@@ -110,6 +133,7 @@ export default function HomeChatScreen() {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState("");
   const [chatImages, setChatImages] = useState<PickedImage[]>([]);
+  const [chatFiles, setChatFiles] = useState<PickedFile[]>([]);
   const [streaming, setStreaming] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [modelId, setModelId] = useState("");
@@ -123,6 +147,7 @@ export default function HomeChatScreen() {
 
   const [deviceExpanded, setDeviceExpanded] = useState(false);
   const [toolsOpen, setToolsOpen] = useState(false);
+  const [keyboardOpen, setKeyboardOpen] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
   const [approvalSheetOpen, setApprovalSheetOpen] = useState(false);
   const [newTaskOpen, setNewTaskOpen] = useState(false);
@@ -134,8 +159,146 @@ export default function HomeChatScreen() {
   const abortRef = useRef<AbortController | null>(null);
   const desktopChatIdRef = useRef<string | null>(null);
   const desktopAssistantIdRef = useRef<string | null>(null);
+  const pendingDesktopSendRef = useRef(false);
+  const earlyDesktopEventsRef = useRef<Array<Record<string, unknown>>>([]);
+  const activeIdRef = useRef<string | null>(activeId);
+  activeIdRef.current = activeId;
+  const lastHandledOpenSeqRef = useRef(0);
+  const conversationCacheRef = useRef<Map<string, ChatMessage[]>>(new Map());
   const requestSeqRef = useRef(0);
   const messageSeqRef = useRef(0);
+  const typewriterRef = useRef<{
+    messageId: string | null;
+    thinkingQueue: string;
+    contentQueue: string;
+    streamFinished: boolean;
+    thinkingStartedAt: number | null;
+    thinkingFinished: boolean;
+    timer: ReturnType<typeof setInterval> | null;
+    onDrained: (() => void) | null;
+  }>({
+    messageId: null,
+    thinkingQueue: "",
+    contentQueue: "",
+    streamFinished: false,
+    thinkingStartedAt: null,
+    thinkingFinished: false,
+    timer: null,
+    onDrained: null
+  });
+
+  const resetTypewriter = useCallback(() => {
+    const tw = typewriterRef.current;
+    if (tw.timer) {
+      clearInterval(tw.timer);
+      tw.timer = null;
+    }
+    tw.messageId = null;
+    tw.thinkingQueue = "";
+    tw.contentQueue = "";
+    tw.streamFinished = false;
+    tw.thinkingStartedAt = null;
+    tw.thinkingFinished = false;
+    tw.onDrained = null;
+  }, []);
+
+  const beginTypewriter = useCallback(
+    (messageId: string) => {
+      resetTypewriter();
+      const tw = typewriterRef.current;
+      tw.messageId = messageId;
+      tw.thinkingStartedAt = Date.now();
+      tw.timer = setInterval(() => {
+        if (tw.messageId !== messageId) return;
+
+        if (tw.thinkingQueue.length > 0) {
+          const { chunk, rest } = takeTypewriterStep(tw.thinkingQueue);
+          tw.thinkingQueue = rest;
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === messageId ? { ...m, thinking: (m.thinking ?? "") + chunk } : m
+            )
+          );
+          return;
+        }
+
+        if (tw.contentQueue.length > 0) {
+          let durationMs: number | undefined;
+          if (!tw.thinkingFinished && tw.thinkingStartedAt) {
+            tw.thinkingFinished = true;
+            durationMs = Math.max(1000, Date.now() - tw.thinkingStartedAt);
+          }
+          const { chunk, rest } = takeTypewriterStep(tw.contentQueue);
+          tw.contentQueue = rest;
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === messageId
+                ? {
+                    ...m,
+                    content: m.content + chunk,
+                    ...(durationMs !== undefined && !m.thinkingDurationMs
+                      ? { thinkingDurationMs: durationMs }
+                      : {})
+                  }
+                : m
+            )
+          );
+          return;
+        }
+
+        if (tw.streamFinished) {
+          const doneCb = tw.onDrained;
+          resetTypewriter();
+          doneCb?.();
+        }
+      }, 24);
+    },
+    [resetTypewriter]
+  );
+
+  const enqueueThinking = useCallback((messageId: string, delta: string) => {
+    const tw = typewriterRef.current;
+    if (tw.messageId === messageId && delta) {
+      tw.thinkingQueue += delta;
+    }
+  }, []);
+
+  const enqueueContent = useCallback((messageId: string, delta: string) => {
+    const tw = typewriterRef.current;
+    if (tw.messageId === messageId && delta) {
+      tw.contentQueue += delta;
+    }
+  }, []);
+
+  const finishTypewriter = useCallback(
+    (messageId: string, onDrained: () => void) => {
+      const tw = typewriterRef.current;
+      if (tw.messageId !== messageId) {
+        onDrained();
+        return;
+      }
+      tw.streamFinished = true;
+      tw.onDrained = onDrained;
+      if (tw.thinkingQueue.length === 0 && tw.contentQueue.length === 0) {
+        resetTypewriter();
+        onDrained();
+      }
+    },
+    [resetTypewriter]
+  );
+
+  useEffect(() => resetTypewriter, [resetTypewriter]);
+
+  const attachAssistantError = useCallback((assistantId: string, message: string) => {
+    setMessages((prev) => prev.map((m) => (m.id === assistantId ? { ...m, error: message } : m)));
+  }, []);
+
+  // 将已绑定会话的消息同步到本地缓存，切换会话再切回时立刻可见
+  useEffect(() => {
+    if (activeId && !loadingHistory && messages.length > 0) {
+      conversationCacheRef.current.set(activeId, messages);
+    }
+  }, [activeId, loadingHistory, messages]);
 
   const displayName = session?.user.displayName || session?.user.email.split("@")[0] || "";
   const runningTasks = useMemo(() => tasks.filter((t) => isTaskActive(t.status)), [tasks]);
@@ -170,52 +333,131 @@ export default function HomeChatScreen() {
     }
   }, [desktopWorkspace, projects]);
 
-  // 订阅桌面端本机对话流（chat.delta / chat.done / chat.error）
+  const applyDesktopChatEvent = useCallback(
+    (event: Record<string, unknown>) => {
+      const assistantId = desktopAssistantIdRef.current;
+      if (event.type === "chat.thinking" && assistantId) {
+        const thinking = String(event.delta ?? event.thinking ?? "");
+        if (thinking) enqueueThinking(assistantId, thinking);
+      } else if (event.type === "chat.delta" && assistantId) {
+        const reasoning = String(event.reasoningDelta ?? event.reasoning ?? event.thinking ?? "");
+        if (reasoning) enqueueThinking(assistantId, reasoning);
+        const delta = String(event.delta ?? "");
+        if (delta) enqueueContent(assistantId, delta);
+      } else if (event.type === "chat.done") {
+        desktopChatIdRef.current = null;
+        desktopAssistantIdRef.current = null;
+        if (assistantId) {
+          finishTypewriter(assistantId, () => setStreaming(false));
+        } else {
+          setStreaming(false);
+        }
+      } else if (event.type === "chat.error") {
+        desktopChatIdRef.current = null;
+        desktopAssistantIdRef.current = null;
+        resetTypewriter();
+        setStreaming(false);
+        const msg = String(event.message ?? "桌面对话失败");
+        if (assistantId) attachAssistantError(assistantId, msg);
+        setError(msg);
+      }
+    },
+    [attachAssistantError, enqueueContent, enqueueThinking, finishTypewriter, resetTypewriter]
+  );
+
+  // 订阅桌面端本机对话流（chat.thinking / chat.delta / chat.done / chat.error）
   useEffect(
     () =>
       subscribeEvents((event) => {
+        const type = String(event.type ?? "");
+        if (type !== "chat.thinking" && type !== "chat.delta" && type !== "chat.done" && type !== "chat.error") return;
         const activeChatId = desktopChatIdRef.current;
-        if (!activeChatId || String(event.chatId ?? "") !== activeChatId) return;
-        const assistantId = desktopAssistantIdRef.current;
-        if (event.type === "chat.delta" && assistantId) {
-          const delta = String(event.delta ?? "");
-          if (!delta) return;
-          setMessages((prev) =>
-            prev.map((m) => (m.id === assistantId ? { ...m, content: m.content + delta } : m))
-          );
-        } else if (event.type === "chat.done") {
-          desktopChatIdRef.current = null;
-          desktopAssistantIdRef.current = null;
-          setStreaming(false);
-        } else if (event.type === "chat.error") {
-          desktopChatIdRef.current = null;
-          desktopAssistantIdRef.current = null;
-          setStreaming(false);
-          setError(String(event.message ?? "桌面对话失败"));
+        if (!activeChatId) {
+          if (pendingDesktopSendRef.current) {
+            earlyDesktopEventsRef.current.push(event);
+          }
+          return;
         }
+        if (String(event.chatId ?? "") !== activeChatId) return;
+        applyDesktopChatEvent(event);
       }),
-    [subscribeEvents]
+    [applyDesktopChatEvent, subscribeEvents]
   );
 
+  // 桌面端在流式对话途中离线：立即结束思考态并提示错误，避免一直卡在「正在深度思考」
   useEffect(() => {
+    if (peerOnline) return;
+    const assistantId = desktopAssistantIdRef.current;
+    if (!assistantId) return;
+    pendingDesktopSendRef.current = false;
+    earlyDesktopEventsRef.current = [];
+    desktopChatIdRef.current = null;
+    desktopAssistantIdRef.current = null;
+    resetTypewriter();
+    setStreaming(false);
+    const msg = "桌面端已断开连接，对话已中断";
+    attachAssistantError(assistantId, msg);
+    setError(msg);
+  }, [attachAssistantError, peerOnline, resetTypewriter]);
+
+  // 仅在 openSeq 变化（显式切换或新建会话）时重载历史；bind() 回填 conversationId 不触发重置
+  useEffect(() => {
+    if (openSeq === lastHandledOpenSeqRef.current) return;
+    lastHandledOpenSeqRef.current = openSeq;
+
     requestSeqRef.current += 1;
     abortRef.current?.abort();
     abortRef.current = null;
+    resetTypewriter();
+    pendingDesktopSendRef.current = false;
+    earlyDesktopEventsRef.current = [];
+    if (desktopChatIdRef.current) {
+      const chatId = desktopChatIdRef.current;
+      desktopChatIdRef.current = null;
+      desktopAssistantIdRef.current = null;
+      void request("chat.cancel", { chatId }).catch(() => undefined);
+    } else {
+      desktopAssistantIdRef.current = null;
+    }
     setStreaming(false);
     setError(null);
 
-    if (openSeq === 0) return;
-    if (!activeId) {
+    const targetId = activeIdRef.current;
+    if (!targetId) {
+      setLoadingHistory(false);
       setMessages([]);
       return;
     }
+
+    const cached = conversationCacheRef.current.get(targetId);
+    if (cached && cached.length > 0) {
+      setMessages(cached);
+      setLoadingHistory(false);
+    } else {
+      setMessages([]);
+      setLoadingHistory(true);
+    }
+
     let cancelled = false;
-    setLoadingHistory(true);
     void api
-      .fetchConversationMessages(activeId)
+      .fetchConversationMessages(targetId)
       .then((history) => {
         if (cancelled) return;
-        setMessages(history.map(toChatMessage).filter((item): item is ChatMessage => item !== null));
+        const remote = history.map(toChatMessage).filter((item): item is ChatMessage => item !== null);
+        if (remote.length > 0) {
+          let next = remote;
+          if (cached && cached.length > 0) {
+            const lastCached = cached[cached.length - 1];
+            const lastRemote = remote[remote.length - 1];
+            if (lastCached?.role === "assistant" && lastCached.error && lastRemote?.role === "user") {
+              next = [...remote, lastCached];
+            }
+          }
+          conversationCacheRef.current.set(targetId, next);
+          setMessages(next);
+        } else if (!cached || cached.length === 0) {
+          setMessages([]);
+        }
       })
       .catch((err: unknown) => {
         if (!cancelled) setError(err instanceof Error ? err.message : String(err));
@@ -226,7 +468,24 @@ export default function HomeChatScreen() {
     return () => {
       cancelled = true;
     };
-  }, [activeId, openSeq, api]);
+  }, [openSeq, api, request, resetTypewriter]);
+
+  useEffect(() => {
+    const showEvent = Platform.OS === "ios" ? "keyboardWillShow" : "keyboardDidShow";
+    const hideEvent = Platform.OS === "ios" ? "keyboardWillHide" : "keyboardDidHide";
+    const onShow = Keyboard.addListener(showEvent, () => {
+      setKeyboardOpen(true);
+      setToolsOpen(false);
+      setTimeout(() => listRef.current?.scrollToEnd({ animated: true }), 80);
+    });
+    const onHide = Keyboard.addListener(hideEvent, () => {
+      setKeyboardOpen(false);
+    });
+    return () => {
+      onShow.remove();
+      onHide.remove();
+    };
+  }, []);
 
   useEffect(() => {
     if (messages.length === 0) return;
@@ -236,38 +495,54 @@ export default function HomeChatScreen() {
 
   const stop = useCallback(() => {
     abortRef.current?.abort();
+    resetTypewriter();
+    pendingDesktopSendRef.current = false;
+    earlyDesktopEventsRef.current = [];
     if (desktopChatIdRef.current) {
       const chatId = desktopChatIdRef.current;
       desktopChatIdRef.current = null;
       desktopAssistantIdRef.current = null;
-      setStreaming(false);
       void request("chat.cancel", { chatId }).catch(() => undefined);
+    } else {
+      desktopAssistantIdRef.current = null;
     }
-  }, [request]);
+    setStreaming(false);
+  }, [request, resetTypewriter]);
 
   const startNew = useCallback(() => {
     requestSeqRef.current += 1;
     abortRef.current?.abort();
     abortRef.current = null;
+    resetTypewriter();
+    pendingDesktopSendRef.current = false;
+    earlyDesktopEventsRef.current = [];
     if (desktopChatIdRef.current) {
       const chatId = desktopChatIdRef.current;
       desktopChatIdRef.current = null;
       desktopAssistantIdRef.current = null;
       void request("chat.cancel", { chatId }).catch(() => undefined);
+    } else {
+      desktopAssistantIdRef.current = null;
     }
     setDesktopSessionId(null);
+    setLoadingHistory(false);
     setStreaming(false);
     setMessages([]);
     setInput("");
+    setChatImages([]);
+    setChatFiles([]);
+    setToolsOpen(false);
     setError(null);
     open(null);
-  }, [open, request]);
+  }, [open, request, resetTypewriter]);
 
   const sendText = useCallback(
     async (rawText: string, forceCloud = false) => {
       const text = rawText.trim();
       const attached = forceCloud ? [] : chatImages;
-      if ((!text && attached.length === 0) || streaming) return;
+      const attachedFiles = forceCloud ? [] : chatFiles;
+      if ((!text && attached.length === 0 && attachedFiles.length === 0) || streaming) return;
+      const promptWithFiles = composeMessageWithFiles(text, attachedFiles);
 
       const useDesktop = !forceCloud && target === "desktop";
       if (useDesktop) {
@@ -300,13 +575,14 @@ export default function HomeChatScreen() {
                   })
                 : [];
             const result = await startTask({
-              prompt: text || "请查看附带的图片",
+              prompt: promptWithFiles || "请查看附带的图片",
               workspace,
               isolation: "local",
               attachmentIds
             });
             setInput("");
             setChatImages([]);
+            setChatFiles([]);
             router.push({ pathname: "/task/[id]", params: { id: result.taskId } });
           } catch (err) {
             setError(err instanceof Error ? err.message : String(err));
@@ -322,7 +598,8 @@ export default function HomeChatScreen() {
           id: `desk-u-${messageSeqRef.current}`,
           role: "user",
           content: text,
-          images: attached.map((img) => img.uri)
+          images: attached.map((img) => img.uri),
+          files: attachedFiles.map((f) => ({ name: f.name, size: f.size }))
         };
         messageSeqRef.current += 1;
         const assistantId = `desk-a-${messageSeqRef.current}`;
@@ -333,28 +610,42 @@ export default function HomeChatScreen() {
         ]);
         setInput("");
         setChatImages([]);
+        setChatFiles([]);
         setError(null);
         setStreaming(true);
         desktopAssistantIdRef.current = assistantId;
+        pendingDesktopSendRef.current = true;
+        earlyDesktopEventsRef.current = [];
+        beginTypewriter(assistantId);
         try {
           const res = await request<{ chatId: string; sessionId: string }>("chat.send", {
-            messages: [{ role: "user", content: text || "请查看图片" }],
+            messages: [{ role: "user", content: promptWithFiles || "请查看图片" }],
             ...(desktopSessionId ? { sessionId: desktopSessionId } : {})
           });
+          pendingDesktopSendRef.current = false;
           desktopChatIdRef.current = res.chatId;
           if (res.sessionId) setDesktopSessionId(res.sessionId);
+          const buffered = earlyDesktopEventsRef.current;
+          earlyDesktopEventsRef.current = [];
+          for (const evt of buffered) {
+            if (String(evt.chatId ?? "") === res.chatId) applyDesktopChatEvent(evt);
+          }
         } catch (err) {
+          pendingDesktopSendRef.current = false;
+          earlyDesktopEventsRef.current = [];
           desktopChatIdRef.current = null;
           desktopAssistantIdRef.current = null;
+          resetTypewriter();
           setStreaming(false);
-          setMessages((prev) => prev.filter((m) => !(m.id === assistantId && !m.content)));
-          setError(err instanceof Error ? err.message : String(err));
+          const errMsg = err instanceof Error ? err.message : String(err);
+          attachAssistantError(assistantId, errMsg);
+          setError(errMsg);
         }
         return;
       }
 
       if (!modelId) {
-        setError("云端暂无可用模型，请稍后再试");
+        setError("暂无可用模型，请稍后再试");
         return;
       }
 
@@ -363,7 +654,8 @@ export default function HomeChatScreen() {
         id: `local-u-${messageSeqRef.current}`,
         role: "user",
         content: text,
-        images: attached.map((img) => img.uri)
+        images: attached.map((img) => img.uri),
+        files: attachedFiles.map((f) => ({ name: f.name, size: f.size }))
       };
       messageSeqRef.current += 1;
       const assistantId = `local-a-${messageSeqRef.current}`;
@@ -375,6 +667,7 @@ export default function HomeChatScreen() {
       ]);
       setInput("");
       setChatImages([]);
+      setChatFiles([]);
       setError(null);
 
       const controller = new AbortController();
@@ -382,52 +675,71 @@ export default function HomeChatScreen() {
       requestSeqRef.current += 1;
       const requestId = requestSeqRef.current;
       setStreaming(true);
+      beginTypewriter(assistantId);
 
       try {
         const result = await api.streamChat({
           model: modelId,
-          conversationId: activeId,
-          message: text,
+          conversationId: activeIdRef.current,
+          message: promptWithFiles,
           images: attached.map((img) => ({ mimeType: img.mimeType, data: img.base64 })),
           signal: controller.signal,
+          onConversationId: (cid) => {
+            if (requestSeqRef.current !== requestId) return;
+            if (cid && cid !== activeIdRef.current) bind(cid);
+          },
+          onReasoningDelta: (delta) => {
+            if (requestSeqRef.current !== requestId) return;
+            enqueueThinking(assistantId, delta);
+          },
           onDelta: (delta) => {
             if (requestSeqRef.current !== requestId) return;
-            setMessages((prev) =>
-              prev.map((m) => (m.id === assistantId ? { ...m, content: m.content + delta } : m))
-            );
+            enqueueContent(assistantId, delta);
           }
         });
         if (requestSeqRef.current !== requestId) return;
-        if (result.conversationId && result.conversationId !== activeId) bind(result.conversationId);
+        if (result.conversationId && result.conversationId !== activeIdRef.current) bind(result.conversationId);
         void refreshConversations();
+        abortRef.current = null;
+        finishTypewriter(assistantId, () => {
+          if (requestSeqRef.current === requestId) setStreaming(false);
+        });
       } catch (err) {
         if (requestSeqRef.current !== requestId) return;
+        resetTypewriter();
+        abortRef.current = null;
+        setStreaming(false);
         if (isAbortError(err)) {
-          setMessages((prev) => prev.filter((m) => !(m.id === assistantId && !m.content)));
+          setMessages((prev) => prev.filter((m) => !(m.id === assistantId && !m.content && !m.thinking)));
         } else {
-          setError(err instanceof Error ? err.message : String(err));
-        }
-      } finally {
-        if (requestSeqRef.current === requestId) {
-          setStreaming(false);
-          abortRef.current = null;
+          const errMsg = err instanceof Error ? err.message : String(err);
+          attachAssistantError(assistantId, errMsg);
+          setError(errMsg);
+          void refreshConversations();
         }
       }
     },
     [
       active,
-      activeId,
       api,
+      applyDesktopChatEvent,
+      attachAssistantError,
+      beginTypewriter,
       bind,
+      chatFiles,
       chatImages,
       desktopMode,
       desktopSessionId,
       desktopWorkspace,
+      enqueueContent,
+      enqueueThinking,
+      finishTypewriter,
       modelId,
       peerOnline,
       projects,
       refreshConversations,
       request,
+      resetTypewriter,
       router,
       startTask,
       streaming,
@@ -436,37 +748,35 @@ export default function HomeChatScreen() {
     ]
   );
 
-  /** 等底部抽屉 Modal 退出动画结束后再弹出原生选择器或下一个 Modal，避免 iOS 冲突导致无响应 */
-  const runAfterToolsClose = useCallback((action: () => void) => {
+  const handlePickLibrary = useCallback(async () => {
     setToolsOpen(false);
-    setTimeout(action, 260);
-  }, []);
+    try {
+      const picked = await pickImagesFromLibrary(chatImages.length);
+      if (picked.length > 0) setChatImages((prev) => [...prev, ...picked]);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  }, [chatImages.length]);
 
-  const handlePickLibrary = useCallback(() => {
-    runAfterToolsClose(() => {
-      void (async () => {
-        try {
-          const picked = await pickImagesFromLibrary(chatImages.length);
-          if (picked.length > 0) setChatImages((prev) => [...prev, ...picked]);
-        } catch (err) {
-          setError(err instanceof Error ? err.message : String(err));
-        }
-      })();
-    });
-  }, [chatImages.length, runAfterToolsClose]);
+  const handlePickCamera = useCallback(async () => {
+    setToolsOpen(false);
+    try {
+      const photo = await captureImageFromCamera(chatImages.length);
+      if (photo) setChatImages((prev) => [...prev, photo]);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  }, [chatImages.length]);
 
-  const handlePickCamera = useCallback(() => {
-    runAfterToolsClose(() => {
-      void (async () => {
-        try {
-          const photo = await captureImageFromCamera(chatImages.length);
-          if (photo) setChatImages((prev) => [...prev, photo]);
-        } catch (err) {
-          setError(err instanceof Error ? err.message : String(err));
-        }
-      })();
-    });
-  }, [chatImages.length, runAfterToolsClose]);
+  const handlePickFiles = useCallback(async () => {
+    setToolsOpen(false);
+    try {
+      const picked = await pickFilesFromDevice(chatFiles.length);
+      if (picked.length > 0) setChatFiles((prev) => [...prev, ...picked]);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  }, [chatFiles.length]);
 
   const handleCopy = async (id: string, content: string) => {
     await Clipboard.setStringAsync(content);
@@ -485,9 +795,14 @@ export default function HomeChatScreen() {
 
   const handleRegenerate = (assistantIndex: number) => {
     if (streaming) return;
+    const failed = messages[assistantIndex];
     for (let i = assistantIndex - 1; i >= 0; i--) {
       if (messages[i]?.role === "user") {
-        void sendText(messages[i].content);
+        const userText = messages[i].content;
+        if (failed?.role === "assistant" && failed.error && !failed.content) {
+          setMessages((prev) => prev.filter((m) => m.id !== failed.id));
+        }
+        void sendText(userText);
         return;
       }
     }
@@ -526,6 +841,18 @@ export default function HomeChatScreen() {
                 ))}
               </View>
             ) : null}
+            {item.files && item.files.length > 0 ? (
+              <View style={styles.bubbleFiles}>
+                {item.files.map((file, i) => (
+                  <View key={`${file.name}-${i}`} style={[styles.bubbleFileChip, { borderColor: theme.border }]}>
+                    <FileText size={13} color={theme.userBubbleText} strokeWidth={2} />
+                    <Text style={[styles.bubbleFileName, { color: theme.userBubbleText }]} numberOfLines={1}>
+                      {file.name}
+                    </Text>
+                  </View>
+                ))}
+              </View>
+            ) : null}
             {item.content ? (
               <Text style={[styles.userText, { color: theme.userBubbleText }]} selectable>
                 {item.content}
@@ -539,21 +866,54 @@ export default function HomeChatScreen() {
     const isLast = index === messages.length - 1;
     const isGenerating = streaming && isLast;
     const feedback = feedbackMap[item.id];
+    const parsed = splitThinkContent(item.content);
+    const combinedThinking = [item.thinking?.trim(), parsed.thinking].filter(Boolean).join("\n\n");
+    const answerContent = parsed.content;
+    const isThinkingNow =
+      isGenerating && (parsed.inThinkTag || !answerContent);
+    const showThinkingBlock = Boolean(combinedThinking) || isThinkingNow;
 
     return (
       <Appear offset={6} style={styles.assistantBlock}>
-        {item.content ? (
-          <Markdown content={item.content} />
-        ) : (
-          <View style={styles.typingWrap}>
-            <TypingDots color={theme.textTertiary} />
+        {showThinkingBlock ? (
+          <ThinkingBlock
+            content={combinedThinking}
+            active={isThinkingNow}
+            durationMs={item.thinkingDurationMs}
+          />
+        ) : null}
+        {answerContent ? (
+          <View style={styles.answerWrap}>
+            <Markdown content={answerContent} />
+            {isGenerating && !isThinkingNow ? <TypewriterCursor /> : null}
           </View>
-        )}
-        {!isGenerating && item.content ? (
+        ) : null}
+        {item.error ? (
+          <View style={[styles.errorCard, { backgroundColor: theme.redBg, borderColor: theme.red }]}>
+            <View style={styles.errorCardBody}>
+              <CircleAlert size={16} color={theme.red} strokeWidth={2} style={styles.errorCardIcon} />
+              <Text style={[styles.errorCardText, { color: theme.red }]} selectable>
+                {item.error}
+              </Text>
+            </View>
+            {!streaming ? (
+              <PressableScale
+                accessibilityLabel="重试"
+                onPress={() => handleRegenerate(index)}
+                scaleTo={pressScale.subtle}
+                style={[styles.errorRetryBtn, { borderColor: theme.red }]}
+              >
+                <RefreshCw size={12} color={theme.red} strokeWidth={2.2} />
+                <Text style={[styles.errorRetryText, { color: theme.red }]}>重试</Text>
+              </PressableScale>
+            ) : null}
+          </View>
+        ) : null}
+        {!isGenerating && answerContent ? (
           <View style={styles.msgActions}>
             <PressableScale
               accessibilityLabel="复制回答"
-              onPress={() => void handleCopy(item.id, item.content)}
+              onPress={() => void handleCopy(item.id, answerContent)}
               scaleTo={pressScale.strong}
               style={styles.msgActionBtn}
             >
@@ -601,7 +961,7 @@ export default function HomeChatScreen() {
             </PressableScale>
             <PressableScale
               accessibilityLabel="分享回答"
-              onPress={() => void handleShare(item.content)}
+              onPress={() => void handleShare(answerContent)}
               scaleTo={pressScale.strong}
               style={styles.msgActionBtn}
             >
@@ -641,8 +1001,8 @@ export default function HomeChatScreen() {
 
       <KeyboardAvoidingView
         style={styles.flex}
-        behavior={Platform.OS === "ios" ? "padding" : undefined}
-        keyboardVerticalOffset={84}
+        behavior={Platform.OS === "ios" ? "padding" : "height"}
+        keyboardVerticalOffset={0}
       >
         {loadingHistory ? (
           <View style={styles.center}>
@@ -803,25 +1163,34 @@ export default function HomeChatScreen() {
           }
           streaming={streaming}
           canSend={
-            (Boolean(input.trim()) || chatImages.length > 0) &&
+            (Boolean(input.trim()) || chatImages.length > 0 || chatFiles.length > 0) &&
             !streaming &&
             !voice.listening &&
             (target === "cloud" ? Boolean(modelId) : Boolean(active && peerOnline))
           }
           onSend={() => {
             if (voice.listening) voice.stop();
+            setToolsOpen(false);
             void sendText(input);
           }}
           onStop={stop}
-          onPressPlus={() => setToolsOpen(true)}
-          onPressVoice={voice.toggle}
+          onPressPlus={() => {
+            Keyboard.dismiss();
+            setToolsOpen((open) => !open);
+          }}
+          plusActive={toolsOpen}
+          onFocusInput={() => setToolsOpen(false)}
+          onPressVoice={() => {
+            setToolsOpen(false);
+            voice.toggle();
+          }}
           voiceListening={voice.listening}
           voiceElapsedSec={voice.elapsedSec}
           voiceLevel={voice.level}
           onStopVoice={voice.stop}
           onCancelVoice={voice.cancel}
           footnote={
-            !inConversation
+            !inConversation && !keyboardOpen
               ? target === "cloud"
                 ? "ocira 可能会出错，重要操作请先确认。"
                 : active && peerOnline
@@ -832,7 +1201,7 @@ export default function HomeChatScreen() {
               : undefined
           }
           topSlot={
-            chatImages.length > 0 ? (
+            chatImages.length > 0 || chatFiles.length > 0 ? (
               <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.thumbStrip}>
                 {chatImages.map((img) => (
                   <View key={img.localId} style={[styles.thumbWrap, { borderColor: theme.border }]}>
@@ -846,7 +1215,45 @@ export default function HomeChatScreen() {
                     </PressableScale>
                   </View>
                 ))}
+                {chatFiles.map((file) => (
+                  <View
+                    key={file.localId}
+                    style={[
+                      styles.fileChip,
+                      {
+                        backgroundColor: theme.mode === "dark" ? theme.bgHover : theme.bgSubtle,
+                        borderColor: theme.border
+                      }
+                    ]}
+                  >
+                    <FileText size={16} color={theme.textSecondary} strokeWidth={1.9} />
+                    <View style={styles.fileChipMeta}>
+                      <Text style={[styles.fileChipName, { color: theme.text }]} numberOfLines={1}>
+                        {file.name}
+                      </Text>
+                      <Text style={[styles.fileChipSize, { color: theme.textTertiary }]} numberOfLines={1}>
+                        {formatFileSize(file.size)}
+                      </Text>
+                    </View>
+                    <PressableScale
+                      accessibilityLabel={`移除文件 ${file.name}`}
+                      onPress={() => setChatFiles((prev) => prev.filter((item) => item.localId !== file.localId))}
+                      style={[styles.fileChipRemove, { backgroundColor: theme.border }]}
+                    >
+                      <X size={11} color={theme.text} strokeWidth={2.5} />
+                    </PressableScale>
+                  </View>
+                ))}
               </ScrollView>
+            ) : undefined
+          }
+          bottomSlot={
+            toolsOpen ? (
+              <ComposerAttachTray
+                onCamera={() => void handlePickCamera()}
+                onLibrary={() => void handlePickLibrary()}
+                onFile={() => void handlePickFiles()}
+              />
             ) : undefined
           }
           leftSlot={
@@ -943,57 +1350,6 @@ export default function HomeChatScreen() {
           }
         />
       </KeyboardAvoidingView>
-
-      {/* + 添加内容与工具抽屉 */}
-      <Sheet visible={toolsOpen} onClose={() => setToolsOpen(false)} title="添加内容">
-        <View style={styles.sheetBody}>
-          <Text style={[styles.sheetSub, { color: theme.textTertiary }]}>
-            本机对话与电脑远程任务使用不同的执行环境
-          </Text>
-          <View style={styles.toolsGrid}>
-            {[
-              {
-                icon: Camera,
-                label: "拍照",
-                onPress: handlePickCamera
-              },
-              {
-                icon: ImageIcon,
-                label: "相册图片",
-                onPress: handlePickLibrary
-              },
-              {
-                icon: Mic,
-                label: "语音输入",
-                onPress: () => runAfterToolsClose(() => void voice.start())
-              },
-              {
-                icon: ListChecks,
-                label: "远程任务",
-                onPress: () =>
-                  runAfterToolsClose(() => {
-                    if (!active) router.push("/pair");
-                    else setNewTaskOpen(true);
-                  })
-              }
-            ].map((tool) => {
-              const Icon = tool.icon;
-              return (
-                <PressableScale
-                  key={tool.label}
-                  accessibilityLabel={tool.label}
-                  onPress={tool.onPress}
-                  scaleTo={pressScale.strong}
-                  style={[styles.toolTile, { backgroundColor: theme.bgSubtle }]}
-                >
-                  <Icon size={22} color={theme.text} strokeWidth={1.8} />
-                  <Text style={[styles.toolLabel, { color: theme.text }]}>{tool.label}</Text>
-                </PressableScale>
-              );
-            })}
-          </View>
-        </View>
-      </Sheet>
 
       {/* 右上角更多菜单 */}
       <Sheet visible={moreOpen} onClose={() => setMoreOpen(false)} title="更多">
@@ -1176,8 +1532,42 @@ const styles = StyleSheet.create({
   assistantBlock: {
     gap: spacing.s
   },
-  typingWrap: {
-    paddingVertical: spacing.s
+  answerWrap: {
+    gap: 2
+  },
+  errorCard: {
+    borderRadius: radius.m,
+    borderWidth: StyleSheet.hairlineWidth,
+    paddingHorizontal: spacing.m,
+    paddingVertical: spacing.s + 2,
+    gap: spacing.s
+  },
+  errorCardBody: {
+    flexDirection: "row",
+    alignItems: "flex-start",
+    gap: spacing.s
+  },
+  errorCardIcon: {
+    marginTop: 2
+  },
+  errorCardText: {
+    ...typeScale.footnote,
+    flex: 1,
+    lineHeight: 19
+  },
+  errorRetryBtn: {
+    alignSelf: "flex-start",
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: radius.pill,
+    borderWidth: StyleSheet.hairlineWidth
+  },
+  errorRetryText: {
+    fontSize: 12,
+    fontWeight: "600"
   },
   msgActions: {
     flexDirection: "row",
@@ -1200,22 +1590,6 @@ const styles = StyleSheet.create({
   sheetSub: {
     ...typeScale.footnote,
     marginTop: -spacing.xs
-  },
-  toolsGrid: {
-    flexDirection: "row",
-    gap: spacing.s
-  },
-  toolTile: {
-    flex: 1,
-    aspectRatio: 1,
-    borderRadius: radius.l,
-    alignItems: "center",
-    justifyContent: "center",
-    gap: spacing.s
-  },
-  toolLabel: {
-    ...typeScale.caption,
-    fontWeight: "500"
   },
   targetSegment: {
     flexDirection: "row",
@@ -1290,5 +1664,55 @@ const styles = StyleSheet.create({
     width: 96,
     height: 96,
     borderRadius: radius.m
+  },
+  fileChip: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    height: 58,
+    maxWidth: 196,
+    paddingHorizontal: 10,
+    borderRadius: radius.m,
+    borderWidth: StyleSheet.hairlineWidth
+  },
+  fileChipMeta: {
+    flex: 1,
+    minWidth: 0,
+    gap: 2
+  },
+  fileChipName: {
+    fontSize: 12,
+    fontWeight: "600"
+  },
+  fileChipSize: {
+    fontSize: 11
+  },
+  fileChipRemove: {
+    width: 18,
+    height: 18,
+    borderRadius: radius.pill,
+    alignItems: "center",
+    justifyContent: "center"
+  },
+  bubbleFiles: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 6,
+    marginBottom: 6
+  },
+  bubbleFileChip: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    maxWidth: 200,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: radius.s,
+    borderWidth: StyleSheet.hairlineWidth
+  },
+  bubbleFileName: {
+    fontSize: 12,
+    fontWeight: "500",
+    flexShrink: 1
   }
 });

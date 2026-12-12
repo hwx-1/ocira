@@ -5,6 +5,9 @@ import {
   applyTaskEvent,
   applyTaskEvents,
   createEmptyTimeline,
+  extractTurnResult,
+  groupTimelineTurns,
+  isSystemNodeId,
   type TimelineItem,
   type TaskTimelineEvent,
   type TaskTimelineState
@@ -294,4 +297,63 @@ test("节点输出仅保留最后 64000 字符并持续标记 truncated", () => 
   assert.equal(node.truncated, true);
   assert.equal(node.output[3_000], "b");
   assert.ok(node.output.endsWith("d".repeat(1_000)));
+});
+
+test("归并 thinkingChunk、phase、resultText 并按轮次切分与提取最终结果", () => {
+  let state = createEmptyTimeline(true);
+  state = applyTaskEvents(state, [
+    event(1, "dag.node_update", {
+      nodeId: "planner",
+      title: "规划",
+      status: "completed",
+      outputChunk: "🧠 [主控强模型] 拆解计划"
+    }),
+    event(2, "dag.node_update", {
+      nodeId: "step_1",
+      title: "修改代码",
+      expertId: "coder",
+      status: "running",
+      thinkingChunk: "先检查文件结构，",
+      phase: "读取文件 src/app.ts"
+    }),
+    event(3, "dag.node_update", {
+      nodeId: "step_1",
+      status: "running",
+      thinkingChunk: "再定位 bug。",
+      phase: "读取文件 src/app.ts"
+    }),
+    event(4, "dag.node_update", {
+      nodeId: "step_1",
+      status: "completed",
+      phase: "执行单测",
+      chunkKind: "text",
+      outputChunk: "已修复问题并通过测试。"
+    }),
+    event(5, "task.finished", { status: "completed", round: 1 }),
+    event(6, "task.follow_up", { prompt: "再补充一个边界用例", round: 2 }),
+    event(7, "dag.node_update", {
+      nodeId: "r2_step_1",
+      round: 2,
+      title: "补充测试",
+      expertId: "tester",
+      status: "completed",
+      chunkKind: "text",
+      outputChunk: "已补充边界测试。"
+    })
+  ]);
+
+  const step1 = state.nodes["1:step_1"];
+  assert.equal(step1.thinking, "先检查文件结构，再定位 bug。");
+  assert.deepEqual(step1.phases, ["读取文件 src/app.ts", "执行单测"]);
+  assert.equal(step1.resultText, "已修复问题并通过测试。");
+  assert.equal(isSystemNodeId("planner"), true);
+  assert.equal(isSystemNodeId("step_1"), false);
+
+  const turns = groupTimelineTurns("帮我修复登录问题", state.items);
+  assert.equal(turns.length, 2);
+  assert.equal(turns[0].prompt, "帮我修复登录问题");
+  assert.equal(turns[1].prompt, "再补充一个边界用例");
+
+  const round1Result = extractTurnResult([step1]);
+  assert.equal(round1Result.plain, "已修复问题并通过测试。");
 });

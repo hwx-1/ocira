@@ -1,10 +1,12 @@
 import { daemonDb } from "../db/sqlite.js";
+import { engineSettings } from "./settings.js";
 
 /**
  * 记忆注入：把全局用户记忆、当前项目记忆与机器人自身经验拼成上下文块，
  * 供任务主控提示词与对话 system prompt 使用。总量封顶，避免挤占任务上下文。
  */
 export function buildMemoryContext(projectPath?: string, botId?: string): string {
+  if (!engineSettings.get().personalization.memoryEnabled) return "";
   const rows = daemonDb.listMemories(projectPath, botId);
   if (rows.length === 0) return "";
   const global = rows.filter((r) => r.scope === "global");

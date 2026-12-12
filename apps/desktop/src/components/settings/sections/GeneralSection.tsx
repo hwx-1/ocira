@@ -1,9 +1,10 @@
 import React, { useEffect, useState } from "react";
 import { ShieldAlert } from "lucide-react";
-import { SPEED_PRESETS, type Speed } from "@myagent/protocol-sdk";
+import { SPEED_PRESETS, type SandboxMode, type Speed } from "@myagent/protocol-sdk";
 import { t, useI18n } from "../../../lib/i18n";
+import { formatKeys } from "../../../lib/shortcuts";
 import { useSettings } from "../context";
-import { Card, Note, Row, SectionHeader, Segmented, Select, Switch, TextInput } from "../primitives";
+import { Button, Card, Note, Row, SectionHeader, Segmented, Select, Switch, TextInput } from "../primitives";
 
 /** 失焦或回车才提交：避免每敲一个字符就写一次设置 */
 function CommitInput({
@@ -36,15 +37,27 @@ function CommitInput({
   );
 }
 
-/** 一般：权限档位 / 速度 / 语言 / 默认隔离 / 自动更新 / 发送快捷键 / 终端与文件 */
+/** 一般：权限、执行节奏、输入行为和文件与终端默认值。 */
 export function GeneralSection() {
   useI18n();
   const { daemon, prefs, updatePrefs, connected } = useSettings();
   const sandbox = daemon.settings.sandbox;
   const execution = daemon.settings.execution;
+  const wakeSupported = /Macintosh|Linux/.test(navigator.userAgent);
+  const modifier = formatKeys("Mod");
+  const [armedFullAccess, setArmedFullAccess] = useState(false);
 
   const setSpeed = (speed: Speed) => {
     void daemon.update({ execution: { speed, ...SPEED_PRESETS[speed] } });
+  };
+
+  const setSandboxMode = (mode: SandboxMode) => {
+    if (mode === "full-access" && sandbox.mode !== "full-access") {
+      setArmedFullAccess(true);
+      return;
+    }
+    setArmedFullAccess(false);
+    void daemon.update({ sandbox: { mode } });
   };
 
   return (
@@ -52,6 +65,32 @@ export function GeneralSection() {
       <SectionHeader title={t("general.title")} desc={t("general.desc")} />
 
       <Card title={t("general.permission")}>
+        <Row label={t("general.mode")} desc={t("general.modeDesc")}>
+          <Segmented
+            value={sandbox.mode}
+            disabled={!connected}
+            options={[
+              ["read-only", t("general.permission.readOnly")],
+              ["workspace-write", t("general.permission.workspaceWrite")],
+              ["full-access", t("general.permission.fullAccess")]
+            ]}
+            onChange={setSandboxMode}
+          />
+        </Row>
+        {armedFullAccess && (
+          <Row label={t("general.permission.fullAccessWarn")}>
+            <Button
+              variant="danger"
+              onClick={() => {
+                setArmedFullAccess(false);
+                void daemon.update({ sandbox: { mode: "full-access" } });
+              }}
+            >
+              {t("general.permission.fullAccessConfirm")}
+            </Button>
+            <Button onClick={() => setArmedFullAccess(false)}>{t("common.cancel")}</Button>
+          </Row>
+        )}
         <Row label={t("general.allowNetwork")} desc={t("general.allowNetworkDesc")}>
           <Switch
             checked={sandbox.allowNetwork}
@@ -118,7 +157,8 @@ export function GeneralSection() {
             value={prefs.sendShortcut}
             options={[
               ["enter", t("general.sendShortcut.enter")],
-              ["modEnter", t("general.sendShortcut.modEnter")]
+              ["modEnterMultiline", t("general.sendShortcut.multiline", { modifier })],
+              ["modEnter", t("general.sendShortcut.modEnter", { modifier })]
             ]}
             onChange={(sendShortcut) => updatePrefs({ sendShortcut: sendShortcut as typeof prefs.sendShortcut })}
           />
@@ -129,9 +169,19 @@ export function GeneralSection() {
             disabled={!connected}
             options={[
               ["queue", t("general.followUp.queue")],
+              ["steer", t("general.followUp.steer")],
               ["interrupt", t("general.followUp.interrupt")]
             ]}
             onChange={(mode) => void daemon.update({ followUp: { mode } })}
+          />
+        </Row>
+        <Row label={t("general.keepAwakeWhileRunning")} desc={t(wakeSupported
+          ? "general.keepAwakeWhileRunningDesc"
+          : "general.keepAwakeUnsupported")}>
+          <Switch
+            checked={daemon.settings.connection.keepAwakeWhileRunning}
+            disabled={!connected || !wakeSupported || daemon.settings.connection.keepAwakeAlways}
+            onChange={(keepAwakeWhileRunning) => void daemon.update({ connection: { keepAwakeWhileRunning } }).catch(() => undefined)}
           />
         </Row>
         <Row label={t("general.showContextUsage")} desc={t("general.showContextUsageDesc")}>

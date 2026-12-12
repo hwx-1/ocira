@@ -12,6 +12,8 @@ export const ApprovalPolicySchema = z.enum(["always", "by-risk", "never"]);
 /** 执行节奏预设：只决定并发与节点上限，与模型选择/推理强度无关 */
 export const SpeedSchema = z.enum(["slow", "standard", "fast"]);
 export const OutputVerbositySchema = z.enum(["concise", "default", "detailed"]);
+export const PersonalityToneSchema = z.enum(["pragmatic", "friendly", "concise"]);
+export const BrowserSearchEngineSchema = z.enum(["bing", "google", "duckduckgo", "baidu"]);
 export const MergeStrategySchema = z.enum(["squash", "merge", "rebase"]);
 export const HookEventSchema = z.enum(["pre-task", "post-task", "pre-tool", "post-tool"]);
 
@@ -52,15 +54,25 @@ export const EngineSettingsSchema = z.object({
   }).default({}),
 
   followUp: z.object({
-    /** queue = 执行中追问排队，本轮结束后自动续跑；interrupt = 执行中禁止追加 */
-    mode: z.enum(["queue", "interrupt"]).default("queue")
+    /** steer 会优先执行本次追问。interrupt 保留旧版的仅空闲发送设置。 */
+    mode: z.enum(["queue", "steer", "interrupt"]).default("queue")
   }).default({}),
 
   personalization: z.object({
+    /** 沟通风格：pragmatic = 务实直接；friendly = 友好细致；concise = 极简精炼 */
+    tone: PersonalityToneSchema.default("pragmatic"),
     customInstructions: z.string().default(""),
     outputVerbosity: OutputVerbositySchema.default("default"),
+    memoryEnabled: z.boolean().default(true),
     /** 任务结束后后台从对话中提炼记忆（消耗模型额度） */
     memoryAutoGenerate: z.boolean().default(false)
+  }).default({}),
+
+  notifications: z.object({
+    onTaskComplete: z.boolean().default(true),
+    onApprovalNeeded: z.boolean().default(true),
+    onlyWhenUnfocused: z.boolean().default(true),
+    promptForPermission: z.boolean().default(false)
   }).default({}),
 
   terminal: z.object({
@@ -117,11 +129,20 @@ export const EngineSettingsSchema = z.object({
 
   computerUse: z.object({
     enabled: z.boolean().default(false),
+    /** 允许操作任意前台应用（仍强制人工审批）；关闭时仅允许 allowedApps 白名单 */
+    allowAnyApp: z.boolean().default(false),
     /** 允许被操控的应用 bundle id 白名单（如 com.google.Chrome） */
-    allowedApps: z.array(z.string()).default([])
+    allowedApps: z.array(z.string()).default([]),
+    /** 传给模型的截图长边分辨率 */
+    screenshotMaxEdge: z.number().int().min(640).max(2560).default(1280)
   }).default({}),
 
   browser: z.object({
+    enabled: z.boolean().default(true),
+    homepage: z.string().default("https://www.bing.com"),
+    searchEngine: BrowserSearchEngineSchema.default("bing"),
+    /** 下载目录（留空 = ~/Downloads/Ocira） */
+    downloadDir: z.string().default(""),
     allowDownloads: z.boolean().default(false),
     allowPopups: z.boolean().default(false),
     enableJavaScript: z.boolean().default(true),
@@ -131,6 +152,7 @@ export const EngineSettingsSchema = z.object({
   }).default({}),
 
   connection: z.object({
+    keepAwakeWhileRunning: z.boolean().default(true),
     /** 始终阻止系统空闲休眠（否则仅任务/后台 job 运行期间阻止） */
     keepAwakeAlways: z.boolean().default(false)
   }).default({}),
@@ -158,6 +180,8 @@ export type EngineSettings = z.infer<typeof EngineSettingsSchema>;
 export type SandboxMode = z.infer<typeof SandboxModeSchema>;
 export type ApprovalPolicy = z.infer<typeof ApprovalPolicySchema>;
 export type Speed = z.infer<typeof SpeedSchema>;
+export type PersonalityTone = z.infer<typeof PersonalityToneSchema>;
+export type BrowserSearchEngine = z.infer<typeof BrowserSearchEngineSchema>;
 export type MergeStrategy = z.infer<typeof MergeStrategySchema>;
 export type HookRule = z.infer<typeof HookRuleSchema>;
 export type HookEvent = z.infer<typeof HookEventSchema>;

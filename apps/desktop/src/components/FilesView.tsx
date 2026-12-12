@@ -41,6 +41,8 @@ interface FilesViewProps {
   docked?: boolean;
   /** Git / 完整审阅页请求打开的文件（nonce 用于重复打开同一路径） */
   openRequest?: { path: string; nonce: number } | null;
+  /** 外部触发快速打开文件名弹窗（例如右侧面板 `+` 菜单里的「搜索文件名」） */
+  quickOpenNonce?: number;
   /** 右栏最大化 / 恢复由外壳提供 */
   onExpand?: () => void;
   /** 引擎提议的文件改动（fs.writeFile 审批） */
@@ -110,6 +112,7 @@ export function FilesView({
   visible = true,
   docked = false,
   openRequest,
+  quickOpenNonce,
   onExpand,
   proposals,
   resolving,
@@ -237,6 +240,11 @@ export function FilesView({
   useEffect(() => {
     setAiOpen(false);
   }, [activePath]);
+
+  // 外部触发快速打开（如右侧 `+` 菜单的「搜索文件名」）
+  useEffect(() => {
+    if (quickOpenNonce && quickOpenNonce > 0) setQuickOpen(true);
+  }, [quickOpenNonce]);
 
   const roots = useMemo(() => {
     const list = projects.map((p) => p.path);
@@ -651,7 +659,8 @@ export function FilesView({
   const onDividerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     const drag = dragRef.current;
     if (!drag) return;
-    setSidebarWidth(Math.min(Math.max(drag.startWidth + (e.clientX - drag.startX), 180), 480));
+    const delta = docked ? drag.startX - e.clientX : e.clientX - drag.startX;
+    setSidebarWidth(Math.min(Math.max(drag.startWidth + delta, 180), 480));
   };
   const onDividerUp = (e: React.PointerEvent<HTMLDivElement>) => {
     dragRef.current = null;
@@ -737,51 +746,65 @@ export function FilesView({
     </Picker>
   );
 
+  const sidebarNode = sidebarOpen ? (
+    <>
+      {docked && (
+        <div
+          className="h-full w-1 shrink-0 cursor-col-resize bg-transparent hover:bg-amber-border"
+          onPointerDown={onDividerDown}
+          onPointerMove={onDividerMove}
+          onPointerUp={onDividerUp}
+          title="拖拽调整文件树宽度"
+        />
+      )}
+      <EditorSidebar
+        width={docked ? Math.min(sidebarWidth, 240) : sidebarWidth}
+        side={docked ? "right" : "left"}
+        roots={roots}
+        activeRoot={activeRoot}
+        onSelectRoot={setActiveRoot}
+        tree={tree}
+        expanded={expanded}
+        loadingDir={loadingDir}
+        activePath={reviewProposal ? null : activePath}
+        dirtyPaths={dirtyPaths}
+        openPaths={openPaths}
+        gitStatusFor={gitStatusFor}
+        showHidden={showHidden}
+        onToggleHidden={toggleHiddenFiles}
+        disabled={disabled}
+        creating={creating}
+        createName={createName}
+        onCreateNameChange={setCreateName}
+        onStartCreate={(kind) => {
+          setCreating(kind);
+          setCreateName("");
+        }}
+        onCancelCreate={() => setCreating(null)}
+        onSubmitCreate={() => void createEntry()}
+        onToggleDir={toggleDir}
+        onOpenFile={(path) => void openFile(path)}
+        onRefresh={() => activeRoot && void loadDir(activeRoot)}
+        onQuickOpen={() => setQuickOpen(true)}
+        onAddRoot={addRootPath}
+        onPickFolder={pickFolder}
+        onCollapse={() => setSidebarOpen(false)}
+      />
+      {!docked && (
+        <div
+          className="h-full w-1 shrink-0 cursor-col-resize bg-transparent hover:bg-amber-border"
+          onPointerDown={onDividerDown}
+          onPointerMove={onDividerMove}
+          onPointerUp={onDividerUp}
+          title="拖拽调整文件树宽度"
+        />
+      )}
+    </>
+  ) : null;
+
   return (
     <div className="flex h-full min-h-0 min-w-0 flex-1" style={hidden ? { display: "none" } : undefined}>
-      {sidebarOpen && (
-        <>
-          <EditorSidebar
-            width={docked ? Math.min(sidebarWidth, 240) : sidebarWidth}
-            roots={roots}
-            activeRoot={activeRoot}
-            onSelectRoot={setActiveRoot}
-            tree={tree}
-            expanded={expanded}
-            loadingDir={loadingDir}
-            activePath={reviewProposal ? null : activePath}
-            dirtyPaths={dirtyPaths}
-            openPaths={openPaths}
-            gitStatusFor={gitStatusFor}
-            showHidden={showHidden}
-            onToggleHidden={toggleHiddenFiles}
-            disabled={disabled}
-            creating={creating}
-            createName={createName}
-            onCreateNameChange={setCreateName}
-            onStartCreate={(kind) => {
-              setCreating(kind);
-              setCreateName("");
-            }}
-            onCancelCreate={() => setCreating(null)}
-            onSubmitCreate={() => void createEntry()}
-            onToggleDir={toggleDir}
-            onOpenFile={(path) => void openFile(path)}
-            onRefresh={() => activeRoot && void loadDir(activeRoot)}
-            onQuickOpen={() => setQuickOpen(true)}
-            onAddRoot={addRootPath}
-            onPickFolder={pickFolder}
-            onCollapse={() => setSidebarOpen(false)}
-          />
-          <div
-            className="h-full w-1 shrink-0 cursor-col-resize bg-transparent hover:bg-amber-border"
-            onPointerDown={onDividerDown}
-            onPointerMove={onDividerMove}
-            onPointerUp={onDividerUp}
-            title="拖拽调整文件树宽度"
-          />
-        </>
-      )}
+      {!docked && sidebarNode}
 
       <div className="relative flex min-h-0 min-w-0 flex-1 flex-col bg-surface">
         <EditorTabBar
@@ -921,6 +944,8 @@ export function FilesView({
           onManageModels={onManageModels}
         />
       </div>
+
+      {docked && sidebarNode}
 
       {quickOpen && (
         <QuickOpen

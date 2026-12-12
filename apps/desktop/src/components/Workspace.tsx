@@ -1,12 +1,17 @@
-import React, { Suspense, lazy, useCallback, useEffect, useMemo, useState } from "react";
-import type { CloudSession, SandboxMode, TaskModelChoice } from "@myagent/protocol-sdk";
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { PanelRightOpen } from "lucide-react";
+import type { CloudSession, MigrationScanResult, SandboxMode, TaskModelChoice } from "@myagent/protocol-sdk";
 import { useWorkspace } from "../hooks/useWorkspace";
 import { useChat } from "../hooks/useChat";
 import { useCollab } from "../hooks/useCollab";
 import { useDaemonSettings } from "../hooks/useDaemonSettings";
+import { useDesktopNotifications } from "../hooks/useDesktopNotifications";
+import { t } from "../lib/i18n";
 import { Sidebar } from "./Sidebar";
 import { RightDock } from "./RightDock";
-import { RightRail } from "./RightRail";
+import { TaskSummaryPane } from "./TaskSummaryPane";
+import { AgentVisualBoard } from "./visual/AgentVisualBoard";
+import { ComputerUseMiniWindow } from "./visual/ComputerUseMiniWindow";
 import { TaskThread } from "./TaskThread";
 import { NewThread } from "./NewThread";
 import { BotChatView, ChatView } from "./ChatView";
@@ -23,11 +28,14 @@ import { GitPanel } from "./git/GitPanel";
 import { TaskChangesView } from "./changes/TaskChangesView";
 import { useShell, type PaneInit } from "../store/shell";
 import { Composer, type PendingAttachment } from "./Composer";
+import { FullAccessConfirmDialog } from "./FullAccessConfirmDialog";
+import { MIGRATION_PROMPTED_KEY, MigrationModal, countUnimported } from "./MigrationWizard";
 import { ExpertsPanel, MemoryPanel, ModelsPanel, PluginsPanel } from "./LibraryPanels";
 import { BotsPanel } from "./BotsPanel";
 import { loadCloudSession, loadOverviewCache } from "../lib/cloud-client";
 import { loadPrefs, notifyPrefsChanged, savePrefs } from "../lib/prefs";
-import { formatCount, isAbsolutePath, joinPath, type AccountOverview, type FileProposal } from "../lib/workspace-types";
+import { resolveInlineExpertSummon } from "../lib/expert-invocation";
+import { formatCount, isAbsolutePath, isSystemNodeId, joinPath, type AccountOverview, type FileProposal } from "../lib/workspace-types";
 import { daemonRpc } from "../lib/daemon-rpc";
 import { useShortcuts } from "../lib/shortcuts";
 import { useVoiceInput } from "../hooks/useVoiceInput";
@@ -69,6 +77,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
   const ws = useWorkspace(true);
   // 权限档位同时显示在 Composer；设置页复用同一份状态，避免两处各读一份
   const daemonSettings = useDaemonSettings(ws.connState === "open");
+  useDesktopNotifications(daemonSettings.connected && ws.connState === "open", daemonSettings.settings.notifications);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [prompt, setPrompt] = useState("");
   const [workspace, setWorkspace] = useState(() => localStorage.getItem(WORKSPACE_STORAGE_KEY) ?? "");
@@ -81,12 +90,14 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
     () => (localStorage.getItem(ISOLATION_STORAGE_KEY) === "local" ? "local" : "worktree")
   );
   const [expertId, setExpertId] = useState("");
+  const [turnExpertId, setTurnExpertId] = useState("");
   const [modelDraft, setModelDraft] = useState<{ taskId: string | null; modelId: string } | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [panel, setPanel] = useState<"experts" | "models" | "plugins" | "memory" | "bots" | null>(null);
   const [view, setView] = useState<"tasks" | "chat" | "bot" | "groups" | "workspace" | "worktrees" | "git" | "changes" | "settings">("tasks");
   const [botChatId, setBotChatId] = useState<string | null>(null);
+  const [kickoffBotId, setKickoffBotId] = useState<string | null>(null);
   const [manageBotId, setManageBotId] = useState<string | undefined>(undefined);
   const dockOpen = useShell((state) => state.dockOpen);
   const dockTab = useShell((state) => state.dockTab);
@@ -97,6 +108,52 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
   const changesOpen = dockOpen && dockTab === "changes";
   /** Git / 完整审阅页请求打开的文件；nonce 保证同一路径再次点击也能触发 */
   const [fileOpenRequest, setFileOpenRequest] = useState<{ path: string; nonce: number } | null>(null);
+  const [quickOpenNonce, setQuickOpenNonce] = useState(0);
+  const [dockMenuOpen, setDockMenuOpen] = useState(false);
+  const [fullAccessConfirmOpen, setFullAccessConfirmOpen] = useState(false);
+  const [migrationScan, setMigrationScan] = useState<MigrationScanResult | null>(null);
+  const [migrationOpen, setMigrationOpen] = useState(false);
+  const migrationCheckedRef = useRef(false);
+
+  // 登录后自动扫描一次已安装的外部 AI 工具（Codex / Claude Code / Trae / Cursor / Skills）
+  useEffect(() => {
+    if (ws.connState !== "open" || migrationCheckedRef.current) return;
+    migrationCheckedRef.current = true;
+    try {
+      if (localStorage.getItem(MIGRATION_PROMPTED_KEY)) return;
+    } catch {
+      /* noop */
+    }
+    let cancelled = false;
+    void daemonRpc
+      .request<MigrationScanResult>("migration.scan", {})
+      .then((res) => {
+        if (cancelled) return;
+        if (countUnimported(res) > 0) {
+          setMigrationScan(res);
+          setMigrationOpen(true);
+        } else {
+          try {
+            localStorage.setItem(MIGRATION_PROMPTED_KEY, "1");
+          } catch {
+            /* noop */
+          }
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [ws.connState]);
+
+  const closeMigrationModal = useCallback(() => {
+    setMigrationOpen(false);
+    try {
+      localStorage.setItem(MIGRATION_PROMPTED_KEY, "1");
+    } catch {
+      /* noop */
+    }
+  }, []);
   /** 每次从外部打开设置都带递增序号，确保已在设置页时也能跳到目标分区 */
   const [settingsRoute, setSettingsRoute] = useState<{ section: SectionId; nonce: number }>({ section: "account", nonce: 0 });
   /** 首次进入分屏工作区后常驻挂载：切走再切回不重启 PTY 会话 */
@@ -123,6 +180,8 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
   const [worktreeMessage, setWorktreeMessage] = useState<string | null>(null);
   /** 执行中追问排队后的提示（下一轮自动续跑） */
   const [queueNotice, setQueueNotice] = useState<string | null>(null);
+  /** 手动唤起电脑操控可视化小窗的递增序号 */
+  const [computerWindowNonce, setComputerWindowNonce] = useState(0);
 
   const selectedTask = ws.tasks.find((t) => t.id === selectedId) ?? null;
   const savedModel = selectedTask?.modelChoice;
@@ -131,6 +190,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
     : savedModel?.mode === "manual" ? savedModel.modelId : "";
   const detail = selectedId ? ws.details[selectedId] : undefined;
   const taskRunning = selectedTask?.status === "running" || selectedTask?.status === "queued";
+  const followUpMode = daemonSettings.settings.followUp.mode;
 
   /** 待审阅的引擎文件改动：fs.writeFile 审批 → 编辑器内联 diff（绝对路径按任务工作区还原） */
   const fileProposals = useMemo<FileProposal[]>(() => {
@@ -167,10 +227,14 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
 
   /** Git / 完整审阅页：回到任务上下文，并在右侧文件面板打开目标文件 */
   const openFileInDock = useCallback((filePath: string) => {
-    setView("tasks");
     setDockMaximized(false);
     setDockTab("files");
     setFileOpenRequest({ path: filePath, nonce: Date.now() });
+  }, [setDockMaximized, setDockTab]);
+
+  const handleQuickOpenFile = useCallback(() => {
+    setDockTab("files");
+    setQuickOpenNonce((n) => n + 1);
   }, [setDockTab]);
 
   useEffect(() => {
@@ -260,9 +324,10 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
     if (task) setWorkspace(task.workspacePath);
   };
 
-  const openBotChat = (botId: string) => {
+  const openBotChat = (botId: string, options?: { kickoff?: boolean }) => {
     setPanel(null);
     setBotChatId(botId);
+    if (options?.kickoff) setKickoffBotId(botId);
     setView("bot");
     if (useShell.getState().dockMaximized) setDockMaximized(false);
   };
@@ -278,8 +343,20 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
     void ws.refreshTasks().catch(() => undefined);
   };
 
-  /** 新建任务：回到空状态并清空草稿（侧栏入口与 ⌘N 共用） */
-  const startNewThread = useCallback(() => {
+  /** 新建任务：回到空状态并清空草稿（侧栏入口、项目行 + 与 ⌘N 共用） */
+  const startNewThread = useCallback((workspacePath?: string) => {
+    if (typeof workspacePath === "string" && workspacePath.trim()) {
+      const target = workspacePath.trim();
+      setWorkspace(target);
+      localStorage.setItem(WORKSPACE_STORAGE_KEY, target);
+      setExtraRoots((prev) => {
+        const next = prev.filter((p) => p.trim() && p !== target);
+        if (next.length !== prev.length) {
+          localStorage.setItem(EXTRA_ROOTS_STORAGE_KEY, JSON.stringify(next));
+        }
+        return next;
+      });
+    }
     setView("tasks");
     setSelectedId(null);
     if (useShell.getState().dockMaximized) setDockMaximized(false);
@@ -304,6 +381,32 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
     window.addEventListener(OPEN_SETTINGS_EVENT, onOpen);
     return () => window.removeEventListener(OPEN_SETTINGS_EVENT, onOpen);
   }, [showSettings]);
+
+  // 设置页「打开内置浏览器」或 Agent browser.open 事件：切回工作区并打开右侧内置浏览器面板
+  useEffect(() => {
+    const openBrowser = (url?: string) => {
+      setView((prev) => (prev === "settings" ? "tasks" : prev));
+      useShell.getState().openDockTab("browser");
+      if (url) {
+        setTimeout(() => {
+          window.dispatchEvent(new CustomEvent("myagent:browser-open-url", { detail: { url } }));
+        }, 60);
+      }
+    };
+    const onOpenBrowser = (event: Event) => {
+      openBrowser((event as CustomEvent<{ url?: string }>).detail?.url);
+    };
+    window.addEventListener("myagent:open-browser", onOpenBrowser);
+    const unsub = daemonRpc.onEvent((ev) => {
+      if (ev.type === "browser.open_url" && typeof ev.url === "string" && ev.url) {
+        openBrowser(ev.url);
+      }
+    });
+    return () => {
+      window.removeEventListener("myagent:open-browser", onOpenBrowser);
+      unsub();
+    };
+  }, []);
 
   // 全局快捷键（可在设置页重绑定）：⌘, 打开设置；⌘N 新建任务；⌘⇧P 显示 / 隐藏宠物
   useShortcuts({
@@ -364,7 +467,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
     localStorage.setItem(ISOLATION_STORAGE_KEY, v);
   };
 
-  const handleSandboxModeChange = useCallback(
+  const applySandboxMode = useCallback(
     (mode: SandboxMode) => {
       void daemonSettings
         .update({ sandbox: { mode } })
@@ -373,9 +476,25 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
     [daemonSettings.update]
   );
 
+  const handleSandboxModeChange = useCallback(
+    (mode: SandboxMode) => {
+      if (mode === "full-access" && daemonSettings.settings.sandbox.mode !== "full-access") {
+        setFullAccessConfirmOpen(true);
+        return;
+      }
+      applySandboxMode(mode);
+    },
+    [applySandboxMode, daemonSettings.settings.sandbox.mode]
+  );
+
+  const enabledExperts = useMemo(() => ws.experts.filter((expert) => expert.enabled), [ws.experts]);
+
   const handleSubmit = useCallback(async () => {
-    const text = prompt.trim() || (attachments.length > 0 ? "请分析附件图片，理解需求后完成相应处理" : "");
-    if (!text || submitting) return;
+    const rawText = prompt.trim() || (attachments.length > 0 ? "请分析附件图片，理解需求后完成相应处理" : "");
+    if (!rawText || submitting) return;
+    const inline = !turnExpertId ? resolveInlineExpertSummon(rawText, enabledExperts) : { cleanedText: rawText };
+    const effectiveExpertId = turnExpertId || inline.expert?.id || expertId || "";
+    const text = inline.expert ? inline.cleanedText : rawText;
     setSubmitting(true);
     setSubmitError(null);
     setQueueNotice(null);
@@ -383,12 +502,13 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
     const modelChoice: TaskModelChoice | undefined = ws.taskModels === null
       ? undefined
       : modelId ? { mode: "manual", modelId } : { mode: "auto" };
-    const selection = { expertId, modelChoice, preferredModelId: modelChoice ? undefined : modelId, attachmentIds };
+    const selection = { expertId: effectiveExpertId, modelChoice, preferredModelId: modelChoice ? undefined : modelId, attachmentIds };
     try {
       if (selectedTask) {
         // 同任务续跑：携带历史上下文在原工作目录 / 工作树上继续；执行中则进入排队（本轮结束后自动续跑）
         const result = await ws.followUp(selectedTask.id, text, selection);
-        if (result.queued) setQueueNotice(`已排队（第 ${result.position ?? 1} 条），本轮结束后自动续跑`);
+        if (result.steered) setQueueNotice(t("general.followUp.steering"));
+        else if (result.queued) setQueueNotice(`已排队（第 ${result.position ?? 1} 条），本轮结束后自动续跑`);
       } else {
         // 未选项目目录也允许派发：任务落到「项目外任务目录」（留空由引擎兜底到主目录）
         if (effectiveWorkspace) localStorage.setItem(WORKSPACE_STORAGE_KEY, effectiveWorkspace);
@@ -403,6 +523,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
         setSelectedId(taskId);
       }
       setPrompt("");
+      setTurnExpertId("");
       setAttachments([]);
       setModelDraft(null);
     } catch (err) {
@@ -410,7 +531,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
     } finally {
       setSubmitting(false);
     }
-  }, [prompt, attachments, submitting, selectedTask, effectiveWorkspace, extraRoots, expertId, modelId, isolation, ws]);
+  }, [prompt, attachments, submitting, selectedTask, effectiveWorkspace, extraRoots, expertId, turnExpertId, enabledExperts, modelId, isolation, ws]);
 
   /** 编辑器「AI 改写」：把选中代码 + 指令派发成任务，模型走任务输入框同一份模型池 */
   const handleEditorEdit = useCallback(
@@ -542,7 +663,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
       placeholder={
         selectedTask
           ? taskRunning
-            ? "排队发送…"
+            ? t(`general.followUp.placeholder.${followUpMode}`)
             : "继续任务…"
           : "描述任务…"
       }
@@ -552,9 +673,11 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
       extraRoots={extraRoots}
       onExtraRootsChange={handleExtraRootsChange}
       recentWorkspaces={recentWorkspaces}
-      experts={ws.experts.filter((expert) => expert.enabled)}
+      experts={enabledExperts}
       expertId={expertId}
       onExpertChange={setExpertId}
+      turnExpertId={turnExpertId}
+      onTurnExpertChange={setTurnExpertId}
       models={ws.models}
       taskModels={ws.taskModels}
       modelId={modelId}
@@ -570,7 +693,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
       branchName={selectedTask?.branchName}
       running={Boolean(taskRunning)}
       onStop={() => void handleStop()}
-      queueWhileRunning
+      queueWhileRunning={followUpMode !== "interrupt"}
       attachments={attachments}
       attaching={attaching}
       onAttach={(files) => void handleAttach(files)}
@@ -596,8 +719,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
     </>
   );
 
-  const primaryHidden =
-    (dockOpen && dockMaximized) || view === "workspace" || view === "worktrees" || view === "git" || view === "changes";
+  const primaryHidden = (dockOpen && dockMaximized) || view === "workspace";
 
   return (
     <div className="flex h-full min-h-0 overflow-hidden">
@@ -643,9 +765,20 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
       />
 
       <div
-        className={`${primaryHidden || botChatVisible ? "hidden" : "flex"} min-h-0 min-w-0 flex-1 flex-col`}
+        className={`${primaryHidden || botChatVisible ? "hidden" : "flex"} relative min-h-0 min-w-[360px] flex-1 flex-col`}
         aria-hidden={primaryHidden || botChatVisible ? true : undefined}
       >
+      {!dockOpen && !(view === "tasks" && selectedTask) && (
+        <button
+          type="button"
+          className="absolute top-2.5 right-3 z-20 flex h-7 items-center gap-1.5 rounded-md border border-line bg-surface px-2 text-xs text-fg-muted shadow-xs hover:bg-hover hover:text-fg"
+          onClick={() => setDockOpen(true)}
+          title="打开右侧工作面板"
+        >
+          <PanelRightOpen size={14} />
+          <span>工具面板</span>
+        </button>
+      )}
       {view === "settings" ? (
         <SettingsShell
           connected={ws.connState === "open"}
@@ -672,7 +805,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
           disabled={ws.connState !== "open"}
         />
       ) : view === "chat" ? (
-        <ChatView chat={chat} models={ws.models} taskModels={ws.taskModels} disabled={ws.connState !== "open"} />
+        <ChatView chat={chat} models={ws.models} taskModels={ws.taskModels} experts={enabledExperts} disabled={ws.connState !== "open"} />
       ) : selectedTask ? (
         <TaskThread
           task={selectedTask}
@@ -683,18 +816,13 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
           onResolve={(id, approved) => void handleResolve(id, approved)}
           onRefresh={handleRefresh}
           onOpenWeb={() => window.open(WEB_WORKBENCH_URL, "_blank", "noreferrer")}
-          changesOpen={changesOpen}
-          onToggleChanges={() => {
-            if (changesOpen) setDockOpen(false);
-            else {
-              setDockTab("changes");
-              setDockOpen(true);
-            }
-          }}
+          changesOpen={dockOpen}
+          onToggleChanges={() => setDockOpen(!dockOpen)}
           onOpenChanges={() => {
             setDockTab("changes");
             setDockOpen(true);
           }}
+          onOpenComputerWindow={() => setComputerWindowNonce((n) => n + 1)}
           composer={composerBlock}
         />
       ) : (
@@ -708,6 +836,8 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
             key={chatBot.id}
             bot={chatBot}
             visible={botChatVisible && !primaryHidden && !panel}
+            autoKickoff={kickoffBotId === chatBot.id}
+            onKickoffConsumed={() => setKickoffBotId((cur) => (cur === chatBot.id ? null : cur))}
             projects={ws.projects}
             models={ws.models}
             disabled={ws.connState !== "open"}
@@ -721,67 +851,6 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
       {shellMounted && (
         <div className={view === "workspace" ? "min-h-0 min-w-0 flex-1" : "hidden"}>
           <ShellWorkspace defaultCwd={effectiveWorkspace} connected={ws.connState === "open"} tasks={ws.tasks} visible={view === "workspace"} />
-        </div>
-      )}
-
-      {view === "git" && (
-        <div className="min-h-0 min-w-0 flex-1">
-          <GitPanel
-            connected={ws.connState === "open"}
-            projects={ws.projects}
-            tasks={ws.tasks}
-            selectedTaskId={selectedId}
-            onFollowUp={async (taskId, prompt) => {
-              await ws.followUp(taskId, prompt, { attachmentIds: [] });
-            }}
-            onOpenFile={openFileInDock}
-          />
-        </div>
-      )}
-
-      {view === "changes" && selectedTask && (
-        <div className="min-h-0 min-w-0 flex-1">
-          <TaskChangesView
-            task={selectedTask}
-            onFollowUp={async (taskId, prompt) => {
-              await ws.followUp(taskId, prompt, { attachmentIds: [] });
-            }}
-            onOpenFile={openFileInDock}
-            onClose={() => setView("tasks")}
-            onApply={handleApplyWorktree}
-            onDiscard={handleDiscardWorktree}
-            worktreeBusy={worktreeBusy}
-            worktreeMessage={worktreeMessage}
-          />
-        </div>
-      )}
-
-      {view === "worktrees" && (
-        <div className="min-h-0 min-w-0 flex-1">
-          <WorktreesView
-            tasks={ws.tasks}
-            details={ws.details}
-            projects={ws.projects}
-            taskModels={ws.taskModels}
-            experts={ws.experts}
-            connected={ws.connState === "open"}
-            onDispatch={handleDispatchWorktrees}
-            onOpenTask={(taskId, openChanges) => {
-              setView("tasks");
-              setSelectedId(taskId);
-              if (openChanges) setDockTab("changes");
-            }}
-            onApply={async (taskId) => {
-              await ws.applyWorktree(taskId);
-            }}
-            onDiscard={async (taskId) => {
-              await ws.discardWorktree(taskId);
-            }}
-            onCancel={async (taskId) => {
-              await ws.cancelTask(taskId);
-            }}
-            onEnsureDetail={(taskId) => void ws.ensureDetail(taskId)}
-          />
         </div>
       )}
 
@@ -849,8 +918,45 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
       )}
 
       <RightDock
+        visualBadge={
+          detail
+            ? Object.values(detail.nodes).filter(
+                (n) => !isSystemNodeId(n.nodeId) && (n.status === "running" || n.status === "waiting_approval")
+              ).length
+            : 0
+        }
         filesBadge={fileProposals.length}
         changesBadge={ws.approvals.filter((a) => !selectedId || a.taskId === selectedId).length}
+        onQuickOpenFile={handleQuickOpenFile}
+        onMenuOpenChange={setDockMenuOpen}
+        summaryPane={
+          <TaskSummaryPane
+            task={selectedTask}
+            detail={detail}
+            experts={ws.experts}
+            fileProposals={fileProposals}
+            worktreeDiff={worktreeDiff}
+            workspacePath={effectiveWorkspace}
+            onOpenFile={openFileInDock}
+            onOpenFilesTab={() => setDockTab("files")}
+          />
+        }
+        visualPane={
+          <AgentVisualBoard
+            compact={!dockMaximized}
+            task={selectedTask}
+            detail={detail}
+            experts={ws.experts}
+            pendingApprovals={selectedTask ? ws.approvals.filter((a) => a.taskId === selectedTask.id) : []}
+            approvalBusy={approvalBusy}
+            onResolve={(id, approved, feedback) => void handleResolve(id, approved, undefined, feedback)}
+            onOpenChanges={() => {
+              setDockTab("changes");
+              setDockOpen(true);
+            }}
+            onOpenComputerWindow={() => setComputerWindowNonce((n) => n + 1)}
+          />
+        }
         filesPane={
           <Suspense fallback={<div className="flex h-full items-center justify-center text-xs text-fg-muted">正在加载编辑器…</div>}>
             <FilesView
@@ -858,6 +964,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
               docked={!dockMaximized}
               visible={dockOpen && dockTab === "files"}
               openRequest={fileOpenRequest}
+              quickOpenNonce={quickOpenNonce}
               projects={ws.projects}
               disabled={ws.connState !== "open"}
               proposals={fileProposals}
@@ -884,10 +991,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
                 <TaskChangesView
                   task={selectedTask}
                   compact
-                  onExpand={() => {
-                    setView("changes");
-                    setDockOpen(false);
-                  }}
+                  onExpand={() => setDockMaximized(true)}
                   onFollowUp={async (taskId, prompt) => {
                     await ws.followUp(taskId, prompt, { attachmentIds: [] });
                   }}
@@ -930,19 +1034,76 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
           )
         }
         terminalPane={<DockTerminalPane cwd={effectiveWorkspace} connected={ws.connState === "open"} />}
-        browserPane={<DockBrowserPane />}
-      />
-
-      <RightRail
-        worktreesActive={view === "worktrees"}
-        gitActive={view === "git"}
-        filesBadge={fileProposals.length}
-        changesBadge={ws.approvals.filter((a) => !selectedId || a.taskId === selectedId).length}
-        onOpenWorktrees={() => setView("worktrees")}
-        onOpenGit={() => setView("git")}
+        browserPane={<DockBrowserPane overlayOpen={dockMenuOpen || Boolean(panel) || view === "settings" || migrationOpen} />}
+        gitPane={
+          <GitPanel
+            connected={ws.connState === "open"}
+            projects={ws.projects}
+            tasks={ws.tasks}
+            selectedTaskId={selectedId}
+            compact={!dockMaximized}
+            onFollowUp={async (taskId, prompt) => {
+              await ws.followUp(taskId, prompt, { attachmentIds: [] });
+            }}
+            onOpenFile={openFileInDock}
+          />
+        }
+        worktreesPane={
+          <WorktreesView
+            tasks={ws.tasks}
+            details={ws.details}
+            projects={ws.projects}
+            taskModels={ws.taskModels}
+            experts={ws.experts}
+            connected={ws.connState === "open"}
+            onDispatch={handleDispatchWorktrees}
+            onOpenTask={(taskId, openChanges) => {
+              setView("tasks");
+              setSelectedId(taskId);
+              if (openChanges) setDockTab("changes");
+            }}
+            onApply={async (taskId) => {
+              await ws.applyWorktree(taskId);
+            }}
+            onDiscard={async (taskId) => {
+              await ws.discardWorktree(taskId);
+            }}
+            onCancel={async (taskId) => {
+              await ws.cancelTask(taskId);
+            }}
+            onEnsureDetail={(taskId) => void ws.ensureDetail(taskId)}
+          />
+        }
       />
 
       <PetOverlay tasks={ws.tasks} />
+
+      <ComputerUseMiniWindow
+        actions={ws.computerActions}
+        latestFrame={ws.latestComputerFrame}
+        pendingApprovals={ws.approvals}
+        approvalBusy={approvalBusy}
+        onResolve={(id, approved, feedback) => void handleResolve(id, approved, undefined, feedback)}
+        onRefreshFrame={ws.refreshComputerFrame}
+        onOpenTask={handleSelect}
+        openNonce={computerWindowNonce}
+      />
+
+      <MigrationModal
+        open={migrationOpen}
+        connected={ws.connState === "open"}
+        initialScan={migrationScan}
+        onClose={closeMigrationModal}
+      />
+
+      <FullAccessConfirmDialog
+        open={fullAccessConfirmOpen}
+        onCancel={() => setFullAccessConfirmOpen(false)}
+        onConfirm={() => {
+          setFullAccessConfirmOpen(false);
+          applySandboxMode("full-access");
+        }}
+      />
 
       {voiceError && (
         <div

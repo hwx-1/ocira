@@ -21,6 +21,7 @@ import {
   CreateLogicalModelInputSchema,
   EndpointExtraConfigSchema,
   ImportLocalAgentInputSchema,
+  UnimportLocalAgentInputSchema,
   OfficialModelDirectorySchema,
   OfficialModelProtocolSchema,
   OfficialModelsConfigSchema,
@@ -43,6 +44,7 @@ import { runProviderTask } from "../model-provider-runtime/task-runner.js";
 import { daemonConfig } from "../config.js";
 import { cloudSession } from "../system/cloud-session.js";
 import { engineSettings } from "../system/settings.js";
+import { buildLocalModelIds, type ImportedEndpointRef } from "./local-agents.js";
 import { collectLocalCliText, runLocalCliStream, type LocalCliMessage } from "./local-cli-runner.js";
 import { createOfficialModelFetch } from "./official-fetch.js";
 
@@ -174,7 +176,7 @@ export class ModelPoolGateway {
 
   private taskModelSource(ep: CandidateEndpoint): TaskModelOption["source"] | undefined {
     if (isProviderRoute(ep)) return "byok";
-    if (ep.providerType === "local-cli") return undefined;
+    if (ep.providerType === "local-cli" || ep.extraConfig?.localAppKind) return "local";
     return ep.providerType === "official-cloud" ? "official" : "byok";
   }
 
@@ -207,7 +209,7 @@ export class ModelPoolGateway {
       if (ep.endpointId === "ep-local-ollama" && !process.env.OLLAMA_BASE_URL) continue;
       listed.add(model.id);
       const supportsAgent = model.capabilities.includes("tool_use")
-        && (source === "byok" || model.capabilities.includes("structured_output"));
+        && (source !== "official" || model.capabilities.includes("structured_output"));
       const unavailableReason = !ep.enabled ? "通道暂不可用"
         : ep.circuitOpenUntil > Date.now() ? "通道故障恢复中"
         : !supportsAgent ? "需要工具调用和结构化规划能力" : undefined;
@@ -757,33 +759,102 @@ export class ModelPoolGateway {
     return this.getSnapshot();
   }
 
-  /** Orca 式一键接入：把本机已安装的 Agent CLI 注册为逻辑模型 + local-cli 通道（复用其登录态，无需 API Key） */
+  /** 返回所有由本机 AI 应用/编辑器导入的通道引用，供 local.scanAgents 标记已导入状态 */
+  public getImportedLocalEndpoints(): ImportedEndpointRef[] {
+    return this.endpoints
+      .filter((ep) => ep.providerType === "local-cli" || Boolean(ep.extraConfig?.localAppKind) || ep.logicalModelId.startsWith("local-"))
+      .map((ep) => ({
+        endpointId: ep.endpointId,
+        logicalModelId: ep.logicalModelId,
+        providerType: ep.providerType,
+        actualModelName: ep.actualModelName,
+        baseUrl: ep.baseUrl,
+        cliKind: ep.extraConfig?.cliKind,
+        localAppKind: ep.extraConfig?.localAppKind
+      }));
+  }
+
+  /** Orca 式一键接入：把本机已安装的 AI CLI 或本地模型服务（Ollama / LM Studio / OpenClaw 等）注册为逻辑模型 + 通道 */
   public importLocalAgent(rawInput: unknown): ModelPoolSnapshot {
     const parsed = ImportLocalAgentInputSchema.parse(rawInput);
-    const meta: Record<LocalCliKind, { displayName: string; contextWindow: number }> = {
-      "claude-code": { displayName: "本机 Claude Code（复用订阅登录）", contextWindow: 200_000 },
-      codex: { displayName: "本机 Codex CLI（复用 ChatGPT 订阅）", contextWindow: 200_000 },
-      "gemini-cli": { displayName: "本机 Gemini CLI（复用 Google 登录）", contextWindow: 1_000_000 }
+    const mode = parsed.importMode ?? (parsed.baseUrl?.trim() ? "openai-local" : "local-cli");
+    const appMeta: Record<string, { label: string; contextWindow: number }> = {
+      "claude-code": { label: "Claude Code", contextWindow: 200_000 },
+      codex: { label: "Codex", contextWindow: 200_000 },
+      "gemini-cli": { label: "Gemini CLI", contextWindow: 1_000_000 },
+      openclaw: { label: "OpenClaw", contextWindow: 200_000 },
+      opencode: { label: "OpenCode", contextWindow: 200_000 },
+      ollama: { label: "Ollama", contextWindow: 128_000 },
+      "lm-studio": { label: "LM Studio", contextWindow: 128_000 }
     };
-    const logicalModelId = `local-${parsed.kind}`;
+    const meta = appMeta[parsed.kind] ?? { label: parsed.kind, contextWindow: 128_000 };
+    const { logicalModelId, endpointId, actualModelName } = buildLocalModelIds(parsed.kind, parsed.model);
+    const displayName =
+      parsed.displayName?.trim() ||
+      (actualModelName === "default" ? `${meta.label}（本机默认）` : `${meta.label} · ${actualModelName}`);
+
     if (!this.logicalModels.has(logicalModelId)) {
       this.createLogicalModel({
         id: logicalModelId,
-        displayName: meta[parsed.kind].displayName,
+        displayName: displayName.slice(0, 128),
         capabilities: ["reasoning", "coding", "tool_use"],
-        contextWindow: meta[parsed.kind].contextWindow,
+        contextWindow: meta.contextWindow,
         fallbackIds: []
       });
     }
+
+    if (mode === "openai-local") {
+      return this.addAndPersistEndpoint({
+        endpointId,
+        logicalModelId,
+        providerType: "openai-compatible",
+        baseUrl: parsed.baseUrl!.trim(),
+        actualModelName,
+        apiKey: parsed.apiKey?.trim() || "local",
+        weight: 10,
+        extraConfig: { localAppKind: parsed.kind }
+      });
+    }
+
     return this.addAndPersistEndpoint({
-      endpointId: `ep-local-${parsed.kind}`,
+      endpointId,
       logicalModelId,
       providerType: "local-cli",
-      actualModelName: parsed.model?.trim() || "default",
+      actualModelName,
       apiKey: "",
       weight: 10,
-      extraConfig: { cliKind: parsed.kind, cliPath: parsed.binPath }
+      extraConfig: {
+        cliKind: parsed.kind as LocalCliKind,
+        cliPath: parsed.binPath!.trim(),
+        localAppKind: parsed.kind
+      }
     });
+  }
+
+  /** Orca 式取消导入：移除本机 AI 应用导入的通道与对应本地逻辑模型 */
+  public unimportLocalAgent(rawInput: unknown): ModelPoolSnapshot {
+    const parsed = UnimportLocalAgentInputSchema.parse(rawInput);
+    const targets = this.endpoints.filter(
+      (ep) =>
+        (parsed.endpointId && ep.endpointId === parsed.endpointId) ||
+        (parsed.logicalModelId && ep.logicalModelId === parsed.logicalModelId)
+    );
+    const affectedLogicalIds = new Set<string>();
+    if (parsed.logicalModelId) affectedLogicalIds.add(parsed.logicalModelId);
+    for (const ep of targets) {
+      affectedLogicalIds.add(ep.logicalModelId);
+      this.endpoints = this.endpoints.filter((e) => e.endpointId !== ep.endpointId);
+      daemonDb.deleteEndpoint(ep.endpointId);
+    }
+    for (const lid of affectedLogicalIds) {
+      const model = this.logicalModels.get(lid);
+      const hasRemaining = this.endpoints.some((e) => e.logicalModelId === lid);
+      if (model && !model.builtIn && !model.official && !hasRemaining && lid.startsWith("local-")) {
+        this.logicalModels.delete(lid);
+        daemonDb.deleteLogicalModel(lid);
+      }
+    }
+    return this.getSnapshot();
   }
 
   public toggleEndpoint(endpointId: string, enabled: boolean) {

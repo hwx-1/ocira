@@ -1,9 +1,12 @@
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import {
+  DEFAULT_GENERAL_EXPERT_ID,
   DagExecutionPlanSchema,
+  expandExpertCapabilities,
   type DagExecutionPlan,
   type DagNodeStatus,
+  type ExpertConfig,
   type PlannedDagNode,
   type SystemToolName
 } from "@myagent/protocol-sdk";
@@ -16,6 +19,7 @@ import { engineSettings } from "../system/settings.js";
 import { buildDirectives } from "../system/directives.js";
 import { pluginRuntime } from "../plugin-runtime/manager.js";
 import { resolveTaskTools } from "../plugin-runtime/task-tools.js";
+import { EphemeralAgentSwarm } from "./ephemeral-swarm.js";
 
 export interface RuntimeDagNode extends PlannedDagNode {
   status: DagNodeStatus;
@@ -73,8 +77,67 @@ export interface TaskModelSelection {
   logicalModelId?: string;
   actualModelName?: string;
   displayName?: string;
-  source?: "official" | "byok";
+  source?: "official" | "byok" | "local";
 }
+
+/** 把工具调用转换成可读的阶段性进展文案，供桌面端实时汇报 */
+function describeToolCall(toolName: string, args: unknown): string {
+  const normalized = toolName.replace(/_/g, ".");
+  const record = args && typeof args === "object" ? (args as Record<string, unknown>) : {};
+  const str = (key: string) => (typeof record[key] === "string" ? record[key].trim() : "");
+  const target = str("filePath") || str("path") || str("dirPath") || str("command") || str("query") || str("pattern") || str("url");
+  const shortTarget = target.length > 72 ? `${target.slice(0, 69)}...` : target;
+
+  if (normalized.includes("readFile") || normalized.includes("read.file")) {
+    return shortTarget ? `读取文件 ${shortTarget}` : "读取文件";
+  }
+  if (normalized.includes("writeFile") || normalized.includes("write.file") || normalized.includes("editFile")) {
+    return shortTarget ? `修改文件 ${shortTarget}` : "修改文件";
+  }
+  if (normalized.includes("listDir") || normalized.includes("list.dir")) {
+    return shortTarget ? `浏览目录 ${shortTarget}` : "浏览目录";
+  }
+  if (normalized.includes("search") || normalized.includes("grep") || normalized.includes("find")) {
+    return shortTarget ? `检索内容 ${shortTarget}` : "检索代码与文件";
+  }
+  if (normalized.includes("exec") || normalized.includes("shell") || normalized.includes("terminal") || normalized.includes("pty")) {
+    return shortTarget ? `执行命令 ${shortTarget}` : "执行终端命令";
+  }
+  if (normalized.includes("git")) {
+    return shortTarget ? `检查 Git 状态 (${shortTarget})` : `执行 Git 操作 (${toolName})`;
+  }
+  if (normalized.includes("skill")) {
+    return shortTarget ? `加载技能 ${shortTarget}` : "加载技能说明";
+  }
+  return shortTarget ? `调用工具 ${toolName}（${shortTarget}）` : `调用工具 ${toolName}`;
+}
+
+/** 未选择任何专家时的默认通用执行身份：不注入专家库提示词，按常规通用助手模式执行。 */
+const GENERAL_ASSISTANT_EXPERT: ExpertConfig = {
+  id: DEFAULT_GENERAL_EXPERT_ID,
+  name: "通用助手",
+  description: "默认通用执行助手，直接围绕用户目标阅读代码、修改文件并执行验证。",
+  domain: "general",
+  skills: [],
+  routingTriggers: [],
+  capabilities: ["read", "code", "terminal", "git", "browser", "delegate"],
+  allowedTools: expandExpertCapabilities(["read", "code", "terminal", "git", "browser", "delegate"]),
+  verification: [],
+  modelPreference: { tier: "coding", temperature: 0.2 },
+  invocationMode: "auto",
+  systemPrompt:
+    "你是一个专业、务实的通用 AI 工程助手。请直接围绕用户目标分析问题、查阅代码、修改文件或运行必要命令，给出清晰准确的结果。不要主动套用特定领域专家人设，也不要声称调用过不可用的工具。",
+  builtIn: true,
+  source: "builtin",
+  enabled: true,
+  disabledBy: [],
+  readOnly: true,
+  modified: false,
+  version: undefined,
+  filePath: undefined,
+  pluginId: undefined,
+  updatedAt: undefined
+};
 
 export class MultiExpertDagOrchestrator {
   private maxFixRetries = Number(process.env.DAG_MAX_FIX_RETRIES ?? 2);
@@ -95,21 +158,17 @@ export class MultiExpertDagOrchestrator {
     abortSignal?: AbortSignal,
     extraRoots: string[] = []
   ) {
-    const experts = expertRegistry.listExperts();
-    if (experts.length === 0) {
-      throw new Error("未检测到任何可用的自定义专家配置，请检查 experts/ 目录");
-    }
-
     if (forcedExpertId) {
-      if (!expertRegistry.getExpert(forcedExpertId)) {
+      const forcedExpert = expertRegistry.getExpert(forcedExpertId);
+      if (!forcedExpert) {
         throw new Error(`指定的专家不存在或已停用: ${forcedExpertId}`);
       }
       return {
-        goalSummary: `指定专家直通执行: ${forcedExpertId}`,
+        goalSummary: `指定专家执行: ${forcedExpert.name}`,
         nodes: [
           {
             id: "step_1",
-            title: "执行指定专家任务",
+            title: `${forcedExpert.name}执行任务`,
             expertId: forcedExpertId,
             instruction: userPrompt,
             dependsOn: [],
@@ -119,47 +178,63 @@ export class MultiExpertDagOrchestrator {
       };
     }
 
-    const rankedExperts = rankExperts(experts, userPrompt, Math.max(8, experts.length));
-    const candidates = rankedExperts.slice(0, 8).map((match) => match.expert);
-    // 混合任务（例如“做产品调研并实现落地页”）不能被单一领域占满候选目录。
-    for (const domain of Array.from(new Set(experts.map((expert) => expert.domain)))) {
-      if (candidates.some((expert) => expert.domain === domain)) continue;
-      const representative = rankedExperts.find((match) => match.expert.domain === domain)?.expert;
-      if (representative && candidates.length < 12) candidates.push(representative);
-    }
-    const catalogExperts = candidates.length > 0 ? candidates : experts.slice(0, 8);
-    const expertsCatalogText = catalogExperts
-      .map(
-        (e) =>
-          `- ID: "${e.id}" | 名称: ${e.name} | 领域: ${e.domain} | 职责: ${e.description}`
-          + ` | 擅长: [${e.skills.slice(0, 10).join(", ")}] | 能力: [${e.capabilities.join(", ")}]`
-      )
-      .join("\n");
-    const domainSummary = Array.from(new Set(experts.map((e) => e.domain))).join(", ");
-    const routeHints = rankedExperts
-      .slice(0, 3)
-      .map((match) => `${match.expert.name}（${match.reasons.join("；")}）`)
-      .join("、");
+    const autoExperts = typeof expertRegistry.listAutoRoutableExperts === "function"
+      ? expertRegistry.listAutoRoutableExperts()
+      : expertRegistry.listExperts().filter((expert) => expert.invocationMode === "auto");
 
     const plannerDirectives = buildDirectives();
-    const plannerSystem = `你是一个高级任务主控调度器（Orchestrator）。
-你的职责是将用户需求拆解为一张有向无环图（DAG），按子任务性质分派给最合适的专家协同完成。
-你不仅能调度研发专家，也能调度 AI 数据、产品设计、经营通用类专家；不要给非研发任务强行安排代码修改或终端命令。
+    let plannerSystem: string;
 
-【当前任务的推荐候选（本地语义预排序，最终仍由你判断）】
-${routeHints || "无明显关键词命中，请根据职责选择"}
+    if (autoExperts.length === 0) {
+      // 默认零侵入：用户未选择专家且没有开启自动路由专家时，不注入专家库，按标准通用模式拆解执行。
+      plannerSystem = `你是一个高级任务规划器（Planner）。
+你的职责是将用户需求拆解为清晰、精简的执行步骤图（DAG），由默认通用助手（expertId 固定填 "${DEFAULT_GENERAL_EXPERT_ID}"）完成。
 
-【可用专家目录】
+【拆解规则】
+1. 所有节点的 expertId 必须严格填 "${DEFAULT_GENERAL_EXPERT_ID}"。
+2. 相互独立的子任务可设置相同的 dependsOn 以并发执行；简单或单步任务只需 1 个节点，不要过度拆解。
+3. 涉及代码修改时，可追加一个依赖实现节点的验证节点（设 isVerificationStep: true）；纯问答、文档或分析任务不要强行追加验证节点。
+4. 节点 instruction 必须自包含，写清交付物、范围与验收标准。
+5. 子任务数量通常为 1-5 个节点。${plannerDirectives ? `\n\n${plannerDirectives}` : ""}`;
+    } else {
+      const rankedExperts = rankExperts(autoExperts, userPrompt, Math.max(8, autoExperts.length));
+      const candidates = rankedExperts.slice(0, 8).map((match) => match.expert);
+      for (const domain of Array.from(new Set(autoExperts.map((expert) => expert.domain)))) {
+        if (candidates.some((expert) => expert.domain === domain)) continue;
+        const representative = rankedExperts.find((match) => match.expert.domain === domain)?.expert;
+        if (representative && candidates.length < 12) candidates.push(representative);
+      }
+      const catalogExperts = [GENERAL_ASSISTANT_EXPERT, ...(candidates.length > 0 ? candidates : autoExperts.slice(0, 8))];
+      const expertsCatalogText = catalogExperts
+        .map(
+          (e) =>
+            `- ID: "${e.id}" | 名称: ${e.name} | 领域: ${e.domain} | 职责: ${e.description}`
+            + ` | 擅长: [${e.skills.slice(0, 10).join(", ")}] | 能力: [${e.capabilities.join(", ")}]`
+        )
+        .join("\n");
+      const domainSummary = Array.from(new Set(catalogExperts.map((e) => e.domain))).join(", ");
+      const routeHints = rankedExperts
+        .slice(0, 3)
+        .map((match) => `${match.expert.name}（${match.reasons.join("；")}）`)
+        .join("、");
+
+      plannerSystem = `你是一个高级任务主控调度器（Orchestrator）。
+你的职责是将用户需求拆解为一张有向无环图（DAG），优先使用通用助手 "${DEFAULT_GENERAL_EXPERT_ID}"，仅在需求明确匹配已启用自动路由的专家时才分派对应专家。
+
+【当前任务的推荐候选（仅包含允许自动路由的专家）】
+${routeHints || "无明显关键词命中，优先使用通用助手"}
+
+【可用执行角色目录】
 ${expertsCatalogText}
-${experts.length > catalogExperts.length ? `\n另有 ${experts.length - catalogExperts.length} 个专家未列入本次候选；如确有需要可使用已知 ID，但优先从上述目录选择。` : ""}
 覆盖领域: ${domainSummary}。
 
 【拆解规则】
-1. 相互独立的子任务（如同时修改不同模块、或同时做资料研究与数据分析）必须设置相同的 dependsOn，以便调度器并发执行。
-2. 涉及代码修改后，若存在验证/测试/安全审计专家，应追加一个依赖编码节点的验证节点（设 isVerificationStep: true）。纯文档、分析或调研任务不要强行追加测试节点。
-3. expertId 必须严格匹配上述可用专家列表中的 ID；节点 instruction 必须自包含，写清交付物、范围与验收标准。
-4. 需要读写代码的节点优先选择具备 code 能力的专家；需要运行命令的节点必须具备 terminal 能力。只读研究、评审和合规审阅不要授予写入职责。
-5. 子任务数量保持必要且精简，通常 1-5 个节点；无需协作时直接使用一个最匹配的专家。${plannerDirectives ? `\n\n${plannerDirectives}` : ""}`;
+1. 相互独立的子任务必须设置相同的 dependsOn，以便调度器并发执行。
+2. 涉及代码修改后，可追加一个依赖编码节点的验证节点（设 isVerificationStep: true）。纯文档、分析或调研任务不要强行追加测试节点。
+3. expertId 必须严格匹配上述目录中的 ID；节点 instruction 必须自包含，写清交付物、范围与验收标准。
+4. 需要读写代码的节点必须选择具备 code 能力的角色；需要运行命令的节点必须具备 terminal 能力。
+5. 子任务数量保持必要且精简，通常 1-5 个节点；无需专家特化时直接使用 "${DEFAULT_GENERAL_EXPERT_ID}"。${plannerDirectives ? `\n\n${plannerDirectives}` : ""}`;
+    }
 
     const { object: plan } = await modelPool.generateStructuredWithFallback({
       traceId: taskId,
@@ -194,6 +269,7 @@ ${experts.length > catalogExperts.length ? `\n另有 ${experts.length - catalogE
     beforeTools?: (workspaceRoot: string) => void | { promptPrefix?: string } | Promise<void | { promptPrefix?: string }>
   ) {
     const nid = (id: string) => (round > 1 ? `r${round}_${id}` : id);
+    let swarm: EphemeralAgentSwarm | undefined;
     try {
       this.throwIfAborted(abortSignal);
       this.hooks.broadcast({
@@ -208,7 +284,7 @@ ${experts.length > catalogExperts.length ? `\n另有 ${experts.length - catalogE
 
       const rawPlan = await this.planDag(taskId, userPrompt, workspaceRoot, forcedExpertId, modelSelection, abortSignal, extraRoots);
       const normalizedPlan = DagExecutionPlanSchema.parse(rawPlan);
-      const routeNotes = this.normalizePlanRoutes(normalizedPlan, userPrompt);
+      const routeNotes = this.normalizePlanRoutes(normalizedPlan, userPrompt, forcedExpertId);
       const plan: DagExecutionPlan =
         round > 1
           ? {
@@ -290,6 +366,75 @@ ${experts.length > catalogExperts.length ? `\n另有 ${experts.length - catalogE
       }
       this.throwIfAborted(abortSignal);
       const allSystemTools = this.hooks.getAllSystemTools({ primary: workspaceRoot, extra: extraRoots }, taskId, abortSignal);
+      const normalizeToolNames = Boolean(modelSelection?.endpointId);
+      const maxConcurrent = Math.max(4, engineSettings.get().execution.maxNodesPerTask * 2);
+      swarm = new EphemeralAgentSwarm({
+        taskId,
+        broadcast: this.hooks.broadcast,
+        parentAbortSignal: abortSignal,
+        maxConcurrentPerDepth: maxConcurrent,
+        resolveScopedTools: (agent) => EphemeralAgentSwarm.filterSystemTools(agent.capabilities, allSystemTools),
+        runSubagent: async ({ agent, boardTask, upstreamContext, tools: rawTools, abortSignal: subSignal }) => {
+          const tools = normalizeToolNames
+            ? Object.fromEntries(Object.entries(rawTools).map(([name, entry]) => [name.replaceAll(".", "_"), entry]))
+            : rawTools;
+          const toolNames = Object.keys(rawTools);
+          const roleHint = agent.role === "lead"
+            ? "你是本次协同的子主控（lead）：如需并发拆解，可用 agent.create(role='worker') 创建下级个性化执行者，用 agent.publishTask 发布任务，用 agent.waitTasks 等待汇报并汇总结果。"
+            : "你是本次协同的临时执行者（worker）：请专注完成认领的子任务。";
+          const subSystem = [
+            agent.systemPrompt,
+            roleHint,
+            "执行过程中请在关键里程碑主动调用 agent.reportProgress 向主控和用户汇报阶段性进展（如调研完成、核心改动完成、验证结果）。",
+            describeRoots(workspaceRoot, extraRoots),
+            normalizeToolNames ? "调用工具时，工具名称中的点对应下划线；mcp:source:tool 对应 mcp_source_tool。" : "",
+            buildDirectives()
+          ]
+            .filter(Boolean)
+            .join("\n\n");
+          const subPrompt = [
+            executionContextPrefix,
+            `【认领任务】${boardTask.title}`,
+            `【执行指令】${boardTask.instruction}`,
+            `【可用工具】${toolNames.join(", ") || "无系统工具"}`,
+            upstreamContext ? `【前置任务产出】\n${upstreamContext}` : "",
+            "【交付要求】完成后输出简洁清晰的结果摘要、修改/检查的文件与剩余风险。"
+          ]
+            .filter(Boolean)
+            .join("\n\n");
+
+          const stream = modelPool.streamWithFallback({
+            traceId: taskId,
+            expertId: agent.id,
+            tier: "coding",
+            preferredModelId: modelSelection?.preferredModelId,
+            logicalModelId: modelSelection?.logicalModelId ?? (modelSelection?.endpointId?.startsWith("provider:")
+              ? modelSelection.endpointId
+              : undefined),
+            strict: modelSelection?.strict,
+            endpointId: modelSelection?.strict === false ? undefined : modelSelection?.endpointId,
+            actualModelName: modelSelection?.strict === false ? undefined : modelSelection?.actualModelName,
+            source: modelSelection?.source,
+            temperature: 0.2,
+            system: subSystem,
+            prompt: subPrompt,
+            tools,
+            maxSteps: 10,
+            abortSignal: subSignal
+          });
+
+          let fullOutput = "";
+          for await (const part of stream.fullStream) {
+            if (part.type === "error") {
+              throw part.error instanceof Error ? part.error : new Error(String(part.error));
+            }
+            if (part.type === "text-delta") {
+              fullOutput += part.textDelta;
+            }
+          }
+          return fullOutput;
+        }
+      });
       // 节点级并发上限：依赖就绪的节点超过上限时排队获取许可
       const nodeSemaphore = new Semaphore(engineSettings.get().execution.maxNodesPerTask);
 
@@ -320,7 +465,7 @@ ${experts.length > catalogExperts.length ? `\n另有 ${experts.length - catalogE
                 this.emitNodeStatus(taskId, node, "⏹ 任务已取消，节点未执行\n");
                 return;
               }
-              await this.runSingleExpertNode(taskId, node, nodeMap, workspaceRoot, allSystemTools, modelSelection, abortSignal, extraRoots, executionContextPrefix);
+              await this.runSingleExpertNode(taskId, node, nodeMap, workspaceRoot, allSystemTools, modelSelection, abortSignal, extraRoots, executionContextPrefix, swarm);
             } finally {
               nodeSemaphore.release();
             }
@@ -379,6 +524,10 @@ ${experts.length > catalogExperts.length ? `\n另有 ${experts.length - catalogE
       }
       // 上抛给调用方（ws-server），确保任务终态被正确标记（cancelled / failed）而非 completed
       throw err;
+    } finally {
+      if (swarm && swarm.createdCount > 0) {
+        swarm.destroyAll(abortSignal?.aborted ? "任务已取消，自动销毁临时 Agent" : "任务结束，自动销毁临时 Agent");
+      }
     }
   }
 
@@ -388,9 +537,11 @@ ${experts.length > catalogExperts.length ? `\n另有 ${experts.length - catalogE
     }
   }
 
-  /** 计划落库前纠正未知 ID 和明显的能力错配，避免执行中静默使用第一个专家。 */
-  private normalizePlanRoutes(plan: DagExecutionPlan, userPrompt: string): string[] {
-    const experts = expertRegistry.listExperts();
+  /** 计划落库前纠正未知 ID 和明显的能力错配，避免执行中静默使用未授权的专家。 */
+  private normalizePlanRoutes(plan: DagExecutionPlan, userPrompt: string, forcedExpertId?: string): string[] {
+    const autoExperts = typeof expertRegistry.listAutoRoutableExperts === "function"
+      ? expertRegistry.listAutoRoutableExperts()
+      : expertRegistry.listExperts().filter((expert) => expert.invocationMode === "auto");
     const notes: string[] = [];
     const writeIntent = /(修改|修复|实现|编写|重构|新增|写入|落地|生成.{0,8}(?:文件|代码|文档)|fix|implement|refactor|write|create|patch)/i;
     const commandIntent = /(运行|执行|测试|构建|类型检查|安装依赖|跑一下|run\s|test\s|build\s|typecheck|pnpm|npm|cargo)/i;
@@ -398,30 +549,33 @@ ${experts.length > catalogExperts.length ? `\n另有 ${experts.length - catalogE
 
     for (const node of plan.nodes) {
       const requested = node.expertId;
+      if (requested === DEFAULT_GENERAL_EXPERT_ID) continue;
+      // 用户显式指定的专家直通放行，不强行替换。
+      if (forcedExpertId && requested === forcedExpertId && expertRegistry.getExpert(forcedExpertId)) continue;
+
       const nodeInstruction = `${node.title}\n${node.instruction}`;
       const instruction = `${nodeInstruction}\n${userPrompt}`;
-      const requestedExpert = requested ? experts.find((expert) => expert.id === requested) : undefined;
-      let expert = requestedExpert ?? resolveExpertCandidate(experts, requested, instruction);
-      if (!requestedExpert) {
+      const requestedAuto = requested ? autoExperts.find((expert) => expert.id === requested) : undefined;
+      let expert = requestedAuto
+        ?? (autoExperts.length > 0 ? resolveExpertCandidate(autoExperts, requested, instruction, GENERAL_ASSISTANT_EXPERT) : GENERAL_ASSISTANT_EXPERT);
+      if (!requestedAuto) {
         notes.push(`${node.title}: ${requested || "未指定"} → ${expert.name}`);
       }
 
       const needsWrite = writeIntent.test(nodeInstruction) && !readOnlyIntent.test(nodeInstruction);
       const needsTerminal = commandIntent.test(nodeInstruction) && !readOnlyIntent.test(nodeInstruction);
       if ((needsWrite && !hasCapability(expert, "code")) || (needsTerminal && !hasCapability(expert, "terminal"))) {
-        const capable = experts.filter((candidate) =>
+        const capable = autoExperts.filter((candidate) =>
           (!needsWrite || hasCapability(candidate, "code")) &&
           (!needsTerminal || hasCapability(candidate, "terminal"))
         );
         const replacement = rankExperts(capable, instruction, 1)[0]?.expert
-          ?? capable.find((candidate) => candidate.id === "expert-fullstack-coder")
-          ?? capable[0];
-        if (replacement && replacement.id !== expert.id) {
+          ?? capable[0]
+          ?? GENERAL_ASSISTANT_EXPERT;
+        if (replacement.id !== expert.id) {
           const missing = [needsWrite ? "写入" : "", needsTerminal ? "终端" : ""].filter(Boolean).join(" / ");
           notes.push(`${node.title}: ${expert.name} 缺少${missing}能力 → ${replacement.name}`);
           expert = replacement;
-        } else if (!replacement) {
-          throw new Error(`节点「${node.title}」需要${needsWrite ? "代码写入" : ""}${needsWrite && needsTerminal ? "与" : ""}${needsTerminal ? "终端执行" : ""}能力，但当前没有启用的匹配专家`);
         }
       }
       node.expertId = expert.id;
@@ -438,14 +592,15 @@ ${experts.length > catalogExperts.length ? `\n另有 ${experts.length - catalogE
     modelSelection?: TaskModelSelection,
     abortSignal?: AbortSignal,
     extraRoots: string[] = [],
-    contextPrefix = ""
+    contextPrefix = "",
+    swarm?: EphemeralAgentSwarm
   ) {
-    const registered = expertRegistry.getExpert(node.expertId);
-    const expert = registered ?? resolveExpertCandidate(expertRegistry.listExperts(), undefined, `${node.title}\n${node.instruction}`);
-    if (!expert) throw new Error("没有可用的专家，无法执行任务");
+    const expert = node.expertId === DEFAULT_GENERAL_EXPERT_ID
+      ? GENERAL_ASSISTANT_EXPERT
+      : (expertRegistry.getExpert(node.expertId) ?? GENERAL_ASSISTANT_EXPERT);
     node.expertId = expert.id;
     node.status = "running";
-    this.emitNodeStatus(taskId, node, `\n▶ [启动节点 ${node.id}: ${node.title}] 分配专家: ${expert.name}\n`);
+    this.emitNodeStatus(taskId, node, `\n▶ [启动节点 ${node.id}: ${node.title}] 执行角色: ${expert.name}\n`);
 
     const upstreamContext = node.dependsOn
       .map((depId) => {
@@ -456,13 +611,22 @@ ${experts.length > catalogExperts.length ? `\n另有 ${experts.length - catalogE
       .join("\n\n");
 
     // Skill 读取是所有节点的基础能力；MCP/插件工具仍必须出现在专家 allowedTools 中。
+    const normalizeModelNames = Boolean(modelSelection?.endpointId);
     const resolvedTools = resolveTaskTools({
       taskId,
       expert,
       allSystemTools,
-      normalizeModelNames: Boolean(modelSelection?.endpointId)
+      normalizeModelNames
     });
-    const { tools, toolNames } = resolvedTools;
+    const canSwarmDelegate = Boolean(swarm && (expert.capabilities?.includes("delegate") || expert.capabilities?.includes("all")));
+    const rawSwarmTools = canSwarmDelegate && swarm
+      ? swarm.createToolsForAgent({ agentId: node.id, depth: 0, canDelegate: true })
+      : {};
+    const swarmTools = normalizeModelNames
+      ? Object.fromEntries(Object.entries(rawSwarmTools).map(([name, entry]) => [name.replaceAll(".", "_"), entry]))
+      : rawSwarmTools;
+    const tools = { ...resolvedTools.tools, ...swarmTools };
+    const toolNames = [...resolvedTools.toolNames, ...Object.keys(rawSwarmTools)];
 
     const promptWithContext = [
       contextPrefix,
@@ -480,7 +644,10 @@ ${experts.length > catalogExperts.length ? `\n另有 ${experts.length - catalogE
       .filter(Boolean)
       .join("\n\n");
 
-    const systemPrompt = `${expert.systemPrompt}\n\n${describeRoots(workspaceRoot, extraRoots)}`
+    const swarmGuide = canSwarmDelegate
+      ? "\n\n【多 Agent 并发协同指引】简单任务请直接完成；当需求包含多个可并行的独立子模块或需要多角色分工时，可用 agent.create 创建个性化临时子 Agent（一主多子用 role='worker'，多主多子用 role='lead' 让子组长再带下级执行者），用 agent.publishTask 发布任务让子 Agent 并发认领并阶段性汇报进度，最后用 agent.waitTasks 收集汇总结果。任务完成后系统会自动销毁全部临时 Agent。"
+      : "";
+    const systemPrompt = `${expert.systemPrompt}${swarmGuide}\n\n${describeRoots(workspaceRoot, extraRoots)}`
       + (() => {
           const skillContext = pluginRuntime.skillPrompt();
           return skillContext ? `\n\n${skillContext}` : "";
@@ -514,10 +681,36 @@ ${experts.length > catalogExperts.length ? `\n另有 ${experts.length - catalogE
       });
 
       let fullOutput = "";
-      // fullStream 显式处理 error part：textStream 会吞错，导致模型故障被误判为节点完成
+      // fullStream 显式处理 error / reasoning / tool-call / text-delta：
+      // 避免长工具调用链路期间前端一片空白，并区分思考过程与最终文本产出。
       for await (const part of stream.fullStream) {
         if (part.type === "error") {
           throw part.error instanceof Error ? part.error : new Error(String(part.error));
+        }
+        if (part.type === "reasoning" && "textDelta" in part && typeof part.textDelta === "string" && part.textDelta) {
+          this.hooks.broadcast({
+            type: "dag.node_update",
+            taskId,
+            nodeId: node.id,
+            expertId: expert.id,
+            title: node.title,
+            status: "running",
+            thinkingChunk: part.textDelta
+          });
+          continue;
+        }
+        if (part.type === "tool-call" && "toolName" in part && typeof part.toolName === "string") {
+          const toolArgs = "args" in part ? part.args : undefined;
+          this.hooks.broadcast({
+            type: "dag.node_update",
+            taskId,
+            nodeId: node.id,
+            expertId: expert.id,
+            title: node.title,
+            status: "running",
+            phase: describeToolCall(part.toolName, toolArgs)
+          });
+          continue;
         }
         if (part.type !== "text-delta") continue;
         const delta = part.textDelta;
@@ -529,6 +722,7 @@ ${experts.length > catalogExperts.length ? `\n另有 ${experts.length - catalogE
           expertId: expert.id,
           title: node.title,
           status: "running",
+          chunkKind: "text",
           outputChunk: delta
         });
       }
@@ -576,25 +770,18 @@ ${experts.length > catalogExperts.length ? `\n另有 ${experts.length - catalogE
       return;
     }
 
-    const experts = expertRegistry.listExperts();
-    const originalExpert = experts.find((expert) => expert.id === failedNode.expertId);
-    const fixCandidates = experts.filter((expert) => hasCapability(expert, "code"));
+    const originalExpert = failedNode.expertId === DEFAULT_GENERAL_EXPERT_ID
+      ? GENERAL_ASSISTANT_EXPERT
+      : expertRegistry.getExpert(failedNode.expertId);
+    const autoExperts = typeof expertRegistry.listAutoRoutableExperts === "function"
+      ? expertRegistry.listAutoRoutableExperts()
+      : expertRegistry.listExperts().filter((expert) => expert.invocationMode === "auto");
+    const fixCandidates = autoExperts.filter((expert) => hasCapability(expert, "code"));
     const fixerExpert =
       (originalExpert && hasCapability(originalExpert, "code") ? originalExpert : undefined)
       ?? rankExperts(fixCandidates, `修复 ${failedNode.title} ${errorDetail.slice(-1000)}`, 1)[0]?.expert
       ?? fixCandidates[0]
-      ?? experts[0];
-    if (!fixerExpert) {
-      this.hooks.broadcast({
-        type: "dag.node_update",
-        taskId,
-        nodeId: failedNode.id,
-        expertId: failedNode.expertId,
-        status: "failed",
-        outputChunk: "\n🛑 [无法自动修复] 没有启用且具备代码写入能力的专家，请人工介入。\n"
-      });
-      return;
-    }
+      ?? GENERAL_ASSISTANT_EXPERT;
 
     const fixNodeId = `fix_${failedNode.id}${randomUUID().slice(0, 4)}`;
     const reverifyNodeId = `reverify${failedNode.id}_${randomUUID().slice(0, 4)}`;
@@ -650,6 +837,7 @@ ${experts.length > catalogExperts.length ? `\n另有 ${experts.length - catalogE
       expertId: node.expertId,
       title: node.title,
       status: node.status,
+      chunkKind: "status",
       outputChunk: chunk
     });
   }

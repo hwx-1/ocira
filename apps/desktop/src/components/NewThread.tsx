@@ -1,5 +1,6 @@
 import React from "react";
 import { FolderSearch, ShieldCheck, TestTubeDiagonal } from "lucide-react";
+import { usePrefs } from "../hooks/usePrefs";
 
 interface NewThreadProps {
   composer: React.ReactNode;
@@ -26,8 +27,9 @@ const SUGGESTIONS = [
 
 /** Codex 式新建任务空状态：居中品牌标识 + 输入框 + 建议任务 */
 export function NewThread({ composer, onSuggestion }: NewThreadProps) {
+  const { prefs } = usePrefs();
   return (
-    <div className="flex min-w-0 flex-1 flex-col bg-surface">
+    <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-surface">
       <div className="flex flex-1 flex-col items-center justify-center gap-3.5 p-6">
         <svg className="text-fg" width="38" height="38" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round">
           <path d="M12 3v18" />
@@ -38,7 +40,7 @@ export function NewThread({ composer, onSuggestion }: NewThreadProps) {
           今天想做什么？
         </h1>
         <div className="w-full">{composer}</div>
-        <div className="mt-2.5 flex w-full max-w-[760px] flex-col gap-0.5">
+        {prefs.showSuggestedPrompts && <div className="mt-2.5 flex w-full max-w-[760px] flex-col gap-0.5">
           {SUGGESTIONS.map((s) => (
             <button
               type="button"
@@ -51,7 +53,7 @@ export function NewThread({ composer, onSuggestion }: NewThreadProps) {
               <span>{s.label}</span>
             </button>
           ))}
-        </div>
+        </div>}
       </div>
     </div>
   );

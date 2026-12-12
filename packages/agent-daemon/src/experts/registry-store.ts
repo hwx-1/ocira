@@ -260,6 +260,11 @@ export class ExpertRegistry {
     return this.listAllExperts().filter((expert) => expert.enabled);
   }
 
+  /** 仅返回显式允许自动路由的启用专家；默认 manual 专家不会进入未选专家时的自动调度。 */
+  public listAutoRoutableExperts(): ExpertConfig[] {
+    return this.listExperts().filter((expert) => expert.invocationMode === "auto");
+  }
+
   public getExpert(id: string): ExpertConfig | undefined {
     const expert = this.getAnyExpert(id);
     return expert?.enabled ? expert : undefined;
@@ -348,6 +353,7 @@ export class ExpertRegistry {
       verification: input.verification
     };
     if (useLegacyTools) frontmatter.allowedTools = legacyTools;
+    if (input.invocationMode === "auto") frontmatter.invocationMode = "auto";
     if (modelPreference.preferredModelId || modelPreference.tier !== "coding" || modelPreference.temperature !== 0.2) {
       frontmatter.modelPreference = modelPreference;
     }

@@ -1,0 +1,728 @@
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  CheckCircle2,
+  ChevronRight,
+  Circle,
+  CircleX,
+  LayoutGrid,
+  Loader2,
+  Monitor,
+  Network,
+  ShieldAlert,
+  ShieldCheck,
+  Sparkles,
+  Users
+} from "lucide-react";
+import type { DagNodeStatus, ExpertConfig } from "@myagent/protocol-sdk";
+import type { ApprovalItem, TaskDetail, TaskSummary } from "../../lib/workspace-types";
+import {
+  buildTaskVisualOverview,
+  type AgentLane,
+  type VisualEdge,
+  type VisualNodeItem
+} from "./agent-visual-model";
+import { TaskNodeDetailDrawer } from "./TaskNodeDetailDrawer";
+
+type BoardViewMode = "graph" | "agents";
+type StatusFilter = "all" | "active" | "completed" | "failed";
+
+const STATUS_LABEL: Record<DagNodeStatus, string> = {
+  pending: "等待前置",
+  running: "执行中",
+  waiting_approval: "待审批",
+  completed: "已完成",
+  failed: "失败"
+};
+
+const STATUS_CHIP: Record<DagNodeStatus, string> = {
+  pending: "bg-active text-fg-muted",
+  running: "bg-blue/10 text-blue",
+  waiting_approval: "bg-amber-bg text-amber",
+  completed: "bg-green-bg text-green",
+  failed: "bg-red-bg text-red"
+};
+
+interface MeasuredEdge {
+  edge: VisualEdge;
+  d: string;
+  endX: number;
+  endY: number;
+}
+
+export interface AgentVisualBoardProps {
+  task: TaskSummary | null;
+  detail: TaskDetail | undefined;
+  experts: ExpertConfig[];
+  pendingApprovals: ApprovalItem[];
+  approvalBusy?: Record<string, "approve" | "reject">;
+  onResolve?: (approvalId: string, approved: boolean, feedback?: string) => void;
+  onOpenChanges?: () => void;
+  onOpenComputerWindow?: () => void;
+  /** 从对话流点击某节点跳转过来时，自动选中并展开该任务详情 */
+  focusNodeRequest?: { nodeId: string; nonce: number } | null;
+  /** 在右侧窄 Dock 面板中展示时开启紧凑布局 */
+  compact?: boolean;
+}
+
+/** 多 Agent 编程可视化视图：支持「协作流程图（DAG）」与「Agent 认领看板」双视图，点击任意任务查看实时详情 */
+export function AgentVisualBoard({
+  task,
+  detail,
+  experts,
+  pendingApprovals,
+  approvalBusy,
+  onResolve,
+  onOpenChanges,
+  onOpenComputerWindow,
+  focusNodeRequest,
+  compact = false
+}: AgentVisualBoardProps) {
+  const [viewMode, setViewMode] = useState<BoardViewMode>(compact ? "agents" : "graph");
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
+  const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
+
+  const overview = useMemo(
+    () => buildTaskVisualOverview(detail, experts, task?.status),
+    [detail, experts, task?.status]
+  );
+
+  // 切换任务时重置选中的节点
+  useEffect(() => {
+    setSelectedNodeId(null);
+  }, [task?.id]);
+
+  // 外部请求聚焦到指定任务节点
+  useEffect(() => {
+    if (focusNodeRequest?.nodeId && overview.nodeMap[focusNodeRequest.nodeId]) {
+      setSelectedNodeId(focusNodeRequest.nodeId);
+    }
+  }, [focusNodeRequest, overview.nodeMap]);
+
+  const selectedItem = selectedNodeId ? overview.nodeMap[selectedNodeId] ?? null : null;
+  const selectedExpert = useMemo(
+    () => (selectedItem ? experts.find((e) => e.id === selectedItem.expertId) : undefined),
+    [experts, selectedItem]
+  );
+
+  const matchesFilter = useCallback(
+    (status: DagNodeStatus) => {
+      if (statusFilter === "all") return true;
+      if (statusFilter === "active") return status === "running" || status === "waiting_approval" || status === "pending";
+      if (statusFilter === "completed") return status === "completed";
+      return status === "failed";
+    },
+    [statusFilter]
+  );
+
+  const filteredStages = useMemo(
+    () =>
+      overview.stages
+        .map((stage) => stage.filter((n) => matchesFilter(n.status)))
+        .filter((stage) => stage.length > 0),
+    [overview.stages, matchesFilter]
+  );
+
+  const filteredAgents = useMemo(
+    () =>
+      overview.agents
+        .map((agent) => ({
+          ...agent,
+          tasks: agent.tasks.filter((t) => matchesFilter(t.status))
+        }))
+        .filter((agent) => agent.tasks.length > 0),
+    [overview.agents, matchesFilter]
+  );
+
+  if (!task) {
+    return (
+      <div className="flex h-full min-h-0 flex-1 flex-col items-center justify-center gap-2.5 bg-surface px-6 text-center">
+        <div className="flex h-11 w-11 items-center justify-center rounded-2xl border border-line bg-subtle text-fg-faint">
+          <Network size={20} />
+        </div>
+        <div className="text-[14px] font-semibold text-fg">多 Agent 编程视图</div>
+        <p className="m-0 max-w-[320px] text-[12px] leading-[1.65] text-fg-faint">
+          选择一个任务对话后，可在此实时查看每个 Agent 认领了哪些子任务、上下游协作进度与任务执行详情。
+        </p>
+      </div>
+    );
+  }
+
+  return (
+    <div className="relative flex h-full min-h-0 min-w-0 flex-1 overflow-hidden bg-surface">
+      {/* 左侧主画布区 */}
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+        {/* 顶部总览进度与视图切换栏 */}
+        <div className="shrink-0 border-b border-line bg-surface px-4 py-2.5">
+          <div className="flex flex-wrap items-center gap-2">
+            {/* 视图切换：协作流程图 / Agent 认领 */}
+            <div className="inline-flex rounded-lg border border-line bg-subtle p-0.5 text-[11.5px]">
+              <button
+                type="button"
+                className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 transition-colors ${
+                  viewMode === "graph" ? "bg-surface font-medium text-fg shadow-xs" : "text-fg-muted hover:text-fg"
+                }`}
+                onClick={() => setViewMode("graph")}
+              >
+                <Network size={12} />
+                <span>协作流程图</span>
+              </button>
+              <button
+                type="button"
+                className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 transition-colors ${
+                  viewMode === "agents" ? "bg-surface font-medium text-fg shadow-xs" : "text-fg-muted hover:text-fg"
+                }`}
+                onClick={() => setViewMode("agents")}
+              >
+                <LayoutGrid size={12} />
+                <span>Agent 认领</span>
+              </button>
+            </div>
+
+            {/* 关键计数指标 */}
+            {overview.totalTasks > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5 text-[11.5px] text-fg-muted">
+                <span className="inline-flex items-center gap-1 rounded-full bg-subtle px-2 py-0.5 border border-line/80">
+                  <Users size={11} className="text-fg-faint" />
+                  <span>{overview.agents.length} 个 Agent</span>
+                </span>
+                <span className="inline-flex items-center gap-1 rounded-full bg-subtle px-2 py-0.5 border border-line/80 tabular-nums">
+                  <span>
+                    {overview.completedTasks}/{overview.totalTasks} 任务完成
+                  </span>
+                </span>
+                {overview.runningTasks > 0 && (
+                  <span className="inline-flex items-center gap-1 rounded-full bg-blue/10 px-2 py-0.5 text-blue">
+                    <Loader2 size={10} className="animate-spin" />
+                    <span>{overview.runningTasks} 执行中</span>
+                  </span>
+                )}
+                {overview.waitingApprovalTasks > 0 && (
+                  <span className="inline-flex items-center gap-1 rounded-full bg-amber-bg px-2 py-0.5 text-amber">
+                    <ShieldAlert size={10} />
+                    <span>{overview.waitingApprovalTasks} 待审批</span>
+                  </span>
+                )}
+                {overview.failedTasks > 0 && (
+                  <span className="inline-flex items-center gap-1 rounded-full bg-red-bg px-2 py-0.5 text-red">
+                    <CircleX size={10} />
+                    <span>{overview.failedTasks} 失败</span>
+                  </span>
+                )}
+              </div>
+            )}
+
+            <div className="flex-1" />
+
+            {/* 当前任务存在电脑操控记录或待审批时，提供一键唤起实时小窗入口 */}
+            {onOpenComputerWindow &&
+              ((detail?.computerActions?.length ?? 0) > 0 ||
+                pendingApprovals.some((a) => a.actionType.startsWith("computer."))) && (
+                <button
+                  type="button"
+                  onClick={onOpenComputerWindow}
+                  className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-blue/30 bg-blue/10 px-2.5 py-0.5 text-[11px] font-medium text-blue hover:bg-blue/15"
+                  title="打开电脑操控实时小窗"
+                >
+                  <Monitor size={11} />
+                  <span>操控小窗</span>
+                </button>
+              )}
+
+            {/* 状态过滤（节点较多时便于快速聚焦） */}
+            {overview.totalTasks > 1 && !compact && (
+              <div className="inline-flex items-center gap-1 text-[11px]">
+                {(
+                  [
+                    { id: "all", label: "全部" },
+                    { id: "active", label: "进行中" },
+                    { id: "completed", label: "已完成" },
+                    { id: "failed", label: "失败" }
+                  ] as const
+                ).map((f) => (
+                  <button
+                    key={f.id}
+                    type="button"
+                    className={`rounded-full px-2 py-0.5 transition-colors ${
+                      statusFilter === f.id
+                        ? "bg-active font-medium text-fg"
+                        : "text-fg-faint hover:bg-hover hover:text-fg"
+                    }`}
+                    onClick={() => setStatusFilter(f.id)}
+                  >
+                    {f.label}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* 总体进度条与目标摘要 */}
+          <div className="mt-2 flex items-center gap-3">
+            <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-active">
+              <div
+                className={`h-full rounded-full transition-[width] duration-300 ${
+                  overview.failedTasks > 0
+                    ? "bg-red"
+                    : overview.completedTasks === overview.totalTasks && overview.totalTasks > 0
+                      ? "bg-green"
+                      : "bg-blue"
+                }`}
+                style={{ width: `${Math.max(overview.overallProgressPct, overview.isPlanning ? 12 : 0)}%` }}
+              />
+            </div>
+            <span className="shrink-0 text-[11px] font-medium tabular-nums text-fg-muted">
+              {overview.overallProgressPct}%
+            </span>
+          </div>
+          {overview.goalSummary && (
+            <p className="m-0 mt-1.5 line-clamp-2 text-[11.5px] leading-[1.55] text-fg-muted" title={overview.goalSummary}>
+              {overview.goalSummary}
+            </p>
+          )}
+        </div>
+
+        {/* 主画布内容 */}
+        <div className="min-h-0 flex-1 overflow-auto">
+          {overview.isPlanning ? (
+            <div className="flex h-full flex-col items-center justify-center gap-3 px-6 text-center">
+              <div className="flex h-11 w-11 items-center justify-center rounded-2xl border border-line bg-subtle text-blue">
+                <Loader2 size={20} className="animate-spin" />
+              </div>
+              <div className="text-[13.5px] font-semibold text-fg">正在拆解任务并分配给各 Agent…</div>
+              <p className="m-0 max-w-[340px] text-[12px] leading-[1.65] text-fg-faint">
+                主控模型正在生成 DAG 协作计划，计划就绪后这里会实时展示每个 Agent 认领的任务与依赖关系。
+              </p>
+            </div>
+          ) : overview.totalTasks === 0 ? (
+            <div className="flex h-full flex-col items-center justify-center gap-2.5 px-6 text-center">
+              <div className="flex h-10 w-10 items-center justify-center rounded-2xl border border-line bg-subtle text-fg-faint">
+                <Sparkles size={18} />
+              </div>
+              <div className="text-[13.5px] font-medium text-fg">当前对话暂无多步骤编排节点</div>
+              <p className="m-0 max-w-[320px] text-[12px] leading-[1.65] text-fg-faint">
+                当任务拆解为多个子步骤或由多个专家 Agent 协同执行时，认领关系与实时进度会自动呈现在这里。
+              </p>
+            </div>
+          ) : viewMode === "graph" ? (
+            <DagGraphCanvas
+              stages={filteredStages}
+              edges={overview.edges}
+              selectedNodeId={selectedNodeId}
+              onSelectNode={(id) => setSelectedNodeId(id)}
+              compact={compact}
+            />
+          ) : (
+            <AgentLanesBoard
+              agents={filteredAgents}
+              selectedNodeId={selectedNodeId}
+              onSelectNode={(id) => setSelectedNodeId(id)}
+              compact={compact}
+            />
+          )}
+        </div>
+      </div>
+
+      {/* 点击任务节点后打开的详情抽屉 */}
+      {selectedItem && (
+        <TaskNodeDetailDrawer
+          item={selectedItem}
+          nodeMap={overview.nodeMap}
+          expert={selectedExpert}
+          pendingApprovals={pendingApprovals}
+          approvalBusy={approvalBusy}
+          onResolve={onResolve}
+          onSelectNode={(id) => setSelectedNodeId(id)}
+          onOpenChanges={onOpenChanges}
+          onClose={() => setSelectedNodeId(null)}
+          compact={compact}
+        />
+      )}
+    </div>
+  );
+}
+
+/** 协作流程图画布：按拓扑阶段排布节点，用动态测量的 SVG 贝塞尔曲线连接依赖关系 */
+function DagGraphCanvas({
+  stages,
+  edges,
+  selectedNodeId,
+  onSelectNode,
+  compact
+}: {
+  stages: VisualNodeItem[][];
+  edges: VisualEdge[];
+  selectedNodeId: string | null;
+  onSelectNode: (nodeId: string) => void;
+  compact: boolean;
+}) {
+  const canvasRef = useRef<HTMLDivElement>(null);
+  const nodeRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+  const [measuredEdges, setMeasuredEdges] = useState<MeasuredEdge[]>([]);
+  const [svgSize, setSvgSize] = useState({ width: 0, height: 0 });
+
+  const visibleIds = useMemo(() => {
+    const set = new Set<string>();
+    for (const st of stages) {
+      for (const item of st) set.add(item.nodeId);
+    }
+    return set;
+  }, [stages]);
+
+  const activeEdges = useMemo(
+    () => edges.filter((e) => visibleIds.has(e.from) && visibleIds.has(e.to)),
+    [edges, visibleIds]
+  );
+
+  const measure = useCallback(() => {
+    const container = canvasRef.current;
+    if (!container) return;
+    const baseRect = container.getBoundingClientRect();
+    const nextEdges: MeasuredEdge[] = [];
+
+    for (const edge of activeEdges) {
+      const fromEl = nodeRefs.current[edge.from];
+      const toEl = nodeRefs.current[edge.to];
+      if (!fromEl || !toEl) continue;
+
+      const fr = fromEl.getBoundingClientRect();
+      const tr = toEl.getBoundingClientRect();
+      const x1 = fr.right - baseRect.left;
+      const y1 = fr.top + fr.height / 2 - baseRect.top;
+      const x2 = tr.left - baseRect.left;
+      const y2 = tr.top + tr.height / 2 - baseRect.top;
+      const dx = Math.max(28, Math.abs(x2 - x1) * 0.45);
+      const d = `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`;
+      nextEdges.push({ edge, d, endX: x2, endY: y2 });
+    }
+
+    setSvgSize({ width: container.scrollWidth, height: container.scrollHeight });
+    setMeasuredEdges(nextEdges);
+  }, [activeEdges]);
+
+  useLayoutEffect(() => {
+    measure();
+    const container = canvasRef.current;
+    if (!container || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => measure());
+    ro.observe(container);
+    return () => ro.disconnect();
+  }, [measure, stages]);
+
+  if (stages.length === 0) {
+    return (
+      <div className="flex h-full items-center justify-center p-6 text-xs text-fg-faint">
+        当前筛选条件下暂无匹配任务
+      </div>
+    );
+  }
+
+  return (
+    <div
+      className="relative min-h-full min-w-max p-5"
+      ref={canvasRef}
+      style={{
+        backgroundImage: "radial-gradient(var(--border) 1px, transparent 1px)",
+        backgroundSize: "18px 18px"
+      }}
+    >
+      {/* 动态依赖连线层 */}
+      {measuredEdges.length > 0 && (
+        <svg
+          className="pointer-events-none absolute top-0 left-0 z-0 overflow-visible"
+          width={svgSize.width}
+          height={svgSize.height}
+          aria-hidden="true"
+        >
+          {measuredEdges.map(({ edge, d, endX, endY }) => {
+            const stroke =
+              edge.state === "completed"
+                ? "var(--green)"
+                : edge.state === "active"
+                  ? "var(--blue)"
+                  : edge.state === "failed"
+                    ? "var(--red)"
+                    : "var(--border-strong)";
+            return (
+              <g key={edge.id}>
+                <path
+                  d={d}
+                  fill="none"
+                  stroke={stroke}
+                  strokeWidth={edge.state === "active" || edge.state === "completed" ? 2 : 1.5}
+                  strokeDasharray={edge.state === "active" ? "5 4" : undefined}
+                  opacity={edge.state === "pending" ? 0.8 : 0.92}
+                />
+                <circle cx={endX} cy={endY} r={3} fill={stroke} />
+              </g>
+            );
+          })}
+        </svg>
+      )}
+
+      {/* 阶段列 */}
+      <div className={`relative z-10 flex items-start ${compact ? "gap-8" : "gap-12"}`}>
+        {stages.map((stageNodes, stageIdx) => (
+          <div key={stageIdx} className={`flex shrink-0 flex-col gap-3 ${compact ? "w-[236px]" : "w-[272px]"}`}>
+            <div className="flex items-center justify-between px-1">
+              <span className="text-[11px] font-medium text-fg-faint">
+                阶段 {stageIdx + 1}
+                {stageNodes.length > 1 ? ` · ${stageNodes.length} 并行` : ""}
+              </span>
+            </div>
+
+            <div className="flex flex-col gap-3">
+              {stageNodes.map((item) => (
+                <TaskNodeCard
+                  key={item.nodeId}
+                  item={item}
+                  selected={selectedNodeId === item.nodeId}
+                  onSelect={() => onSelectNode(item.nodeId)}
+                  buttonRef={(el) => {
+                    nodeRefs.current[item.nodeId] = el;
+                  }}
+                />
+              ))}
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+/** 单个可点击任务节点卡片：展示认领 Agent、任务标题、实时进度条与当前阶段活动 */
+function TaskNodeCard({
+  item,
+  selected,
+  onSelect,
+  buttonRef
+}: {
+  item: VisualNodeItem;
+  selected: boolean;
+  onSelect: () => void;
+  buttonRef?: (el: HTMLButtonElement | null) => void;
+}) {
+  const isRunning = item.status === "running";
+  const isWaiting = item.status === "waiting_approval";
+
+  return (
+    <button
+      ref={buttonRef}
+      type="button"
+      onClick={onSelect}
+      className={`group flex w-full flex-col rounded-xl border bg-surface p-3 text-left transition-colors ${
+        selected
+          ? "border-accent ring-1 ring-accent/20"
+          : isWaiting
+            ? "border-amber-border hover:bg-subtle/60"
+            : isRunning
+              ? "border-blue/40 hover:bg-subtle/60"
+              : "border-line hover:border-line-strong hover:bg-subtle/60"
+      }`}
+    >
+      {/* 顶部：认领 Agent 徽章 + 状态标签 */}
+      <div className="flex items-center gap-1.5">
+        <span
+          className={`inline-flex max-w-[65%] items-center gap-1.5 truncate rounded-full px-2 py-0.5 text-[10.5px] font-medium ${item.agentAccent.badgeClass}`}
+          title={item.agentName}
+        >
+          <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${item.agentAccent.dotClass} ${isRunning ? "animate-pulse" : ""}`} />
+          <span className="truncate">{item.agentName}</span>
+        </span>
+        <span className={`ml-auto inline-flex shrink-0 items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] font-medium ${STATUS_CHIP[item.status]}`}>
+          {isRunning && <Loader2 size={9} className="animate-spin" />}
+          {item.status === "completed" && <CheckCircle2 size={9} />}
+          {item.status === "failed" && <CircleX size={9} />}
+          {isWaiting && <ShieldAlert size={9} />}
+          {item.status === "pending" && <Circle size={9} />}
+          <span>{STATUS_LABEL[item.status]}</span>
+        </span>
+      </div>
+
+      {/* 任务标题 */}
+      <div className="mt-2 flex items-start gap-1.5">
+        <span className="min-w-0 flex-1 text-[12.5px] leading-[1.45] font-semibold text-fg line-clamp-2">
+          {item.title}
+        </span>
+        {item.isVerificationStep && (
+          <span className="mt-0.5 shrink-0 text-fg-faint" title="验证步骤">
+            <ShieldCheck size={13} />
+          </span>
+        )}
+      </div>
+
+      {/* 实时阶段活动 / 认领说明预览 */}
+      <div className="mt-1.5 min-h-[18px] truncate text-[11px] text-fg-muted">
+        {item.latestPhase
+          ? item.latestPhase
+          : item.node.instruction
+            ? item.node.instruction
+            : item.status === "pending"
+              ? "等待前置任务完成"
+              : item.status === "completed"
+                ? "已完成交付，点击查看详情"
+                : "正在执行…"}
+      </div>
+
+      {/* 进度条 + 元数据 */}
+      <div className="mt-2.5 flex items-center gap-2">
+        <div className="h-1 flex-1 overflow-hidden rounded-full bg-active">
+          <div
+            className={`h-full rounded-full transition-[width] duration-300 ${
+              item.status === "failed"
+                ? "bg-red"
+                : item.status === "completed"
+                  ? "bg-green"
+                  : isWaiting
+                    ? "bg-amber"
+                    : "bg-blue"
+            }`}
+            style={{ width: `${item.progressPct}%` }}
+          />
+        </div>
+        <span className="shrink-0 text-[10px] tabular-nums text-fg-faint">{item.progressPct}%</span>
+      </div>
+
+      <div className="mt-2 flex items-center justify-between text-[10.5px] text-fg-faint">
+        <span>{item.phaseCount > 0 ? `${item.phaseCount} 步操作` : item.nodeId}</span>
+        <span className="inline-flex items-center gap-0.5 text-fg-muted opacity-70 transition-opacity group-hover:opacity-100">
+          <span>详情</span>
+          <ChevronRight size={11} />
+        </span>
+      </div>
+    </button>
+  );
+}
+
+/** 按 Agent 分组的认领看板视图：清晰呈现每个 Agent 认领了哪些任务以及实时工作进度 */
+function AgentLanesBoard({
+  agents,
+  selectedNodeId,
+  onSelectNode,
+  compact
+}: {
+  agents: AgentLane[];
+  selectedNodeId: string | null;
+  onSelectNode: (nodeId: string) => void;
+  compact: boolean;
+}) {
+  if (agents.length === 0) {
+    return (
+      <div className="flex h-full items-center justify-center p-6 text-xs text-fg-faint">
+        当前筛选条件下暂无匹配的 Agent 任务
+      </div>
+    );
+  }
+
+  return (
+    <div
+      className={
+        compact
+          ? "flex flex-col gap-3 p-3.5"
+          : "grid grid-cols-1 gap-4 p-5 md:grid-cols-2 xl:grid-cols-3"
+      }
+    >
+      {agents.map((agent) => (
+        <section
+          key={agent.expertId}
+          className="flex flex-col overflow-hidden rounded-xl border border-line bg-surface"
+        >
+          {/* Agent 头部 */}
+          <div className="border-b border-line bg-subtle/50 px-3.5 py-3">
+            <div className="flex items-center gap-2">
+              <span
+                className={`h-2.5 w-2.5 shrink-0 rounded-full ${agent.accent.dotClass} ${
+                  agent.status === "running" ? "animate-pulse" : ""
+                }`}
+              />
+              <span className="min-w-0 flex-1 truncate text-[13px] font-semibold text-fg" title={agent.name}>
+                {agent.name}
+              </span>
+              <span className={`inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium ${STATUS_CHIP[agent.status]}`}>
+                {agent.status === "running" && <Loader2 size={10} className="animate-spin" />}
+                <span>{STATUS_LABEL[agent.status]}</span>
+              </span>
+            </div>
+
+            {/* 实时活动 + 进度 */}
+            <div className="mt-1.5 truncate text-[11.5px] text-fg-muted" title={agent.latestActivity}>
+              {agent.latestActivity}
+            </div>
+            <div className="mt-2 flex items-center gap-2">
+              <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-active">
+                <div
+                  className={`h-full rounded-full transition-[width] duration-300 ${
+                    agent.status === "failed"
+                      ? "bg-red"
+                      : agent.status === "completed"
+                        ? "bg-green"
+                        : agent.status === "waiting_approval"
+                          ? "bg-amber"
+                          : "bg-blue"
+                  }`}
+                  style={{ width: `${agent.progressPct}%` }}
+                />
+              </div>
+              <span className="shrink-0 text-[10.5px] tabular-nums text-fg-faint">
+                {agent.completedCount}/{agent.totalCount} · {agent.progressPct}%
+              </span>
+            </div>
+          </div>
+
+          {/* 该 Agent 认领的任务列表 */}
+          <div className="flex flex-col divide-y divide-line/70">
+            {agent.tasks.map((item) => {
+              const isSelected = selectedNodeId === item.nodeId;
+              return (
+                <button
+                  key={item.nodeId}
+                  type="button"
+                  onClick={() => onSelectNode(item.nodeId)}
+                  className={`group flex w-full items-start gap-2.5 px-3.5 py-2.5 text-left transition-colors ${
+                    isSelected ? "bg-active/70" : "hover:bg-subtle/80"
+                  }`}
+                >
+                  <span className="mt-0.5 shrink-0">
+                    {item.status === "running" ? (
+                      <Loader2 size={13} className="animate-spin text-blue" />
+                    ) : item.status === "completed" ? (
+                      <CheckCircle2 size={13} className="text-green" />
+                    ) : item.status === "failed" ? (
+                      <CircleX size={13} className="text-red" />
+                    ) : item.status === "waiting_approval" ? (
+                      <ShieldAlert size={13} className="text-amber" />
+                    ) : (
+                      <Circle size={13} className="text-fg-faint" />
+                    )}
+                  </span>
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-1.5">
+                      <span className="min-w-0 flex-1 truncate text-[12.5px] font-medium text-fg">
+                        {item.title}
+                      </span>
+                      {item.isVerificationStep && (
+                        <ShieldCheck size={12} className="shrink-0 text-fg-faint" />
+                      )}
+                    </div>
+                    <div className="mt-0.5 truncate text-[11px] text-fg-faint">
+                      {item.latestPhase ||
+                        (item.dependsOn.length > 0
+                          ? `依赖 ${item.dependsOn.length} 个前置任务`
+                          : item.status === "completed"
+                            ? "已完成 · 点击查看详情"
+                            : "点击查看任务详情")}
+                    </div>
+                  </div>
+                  <ChevronRight
+                    size={13}
+                    className="mt-0.5 shrink-0 text-fg-faint opacity-50 transition-opacity group-hover:opacity-100"
+                  />
+                </button>
+              );
+            })}
+          </div>
+        </section>
+      ))}
+    </div>
+  );
+}

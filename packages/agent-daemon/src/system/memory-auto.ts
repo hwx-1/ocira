@@ -46,7 +46,8 @@ function parseFacts(text: string): string[] {
 
 /** 返回新增记忆条数（0 = 未开启 / 无产出 / 提炼失败） */
 export async function maybeGenerateMemories(taskId: string): Promise<number> {
-  if (!engineSettings.get().personalization.memoryAutoGenerate) return 0;
+  const { memoryEnabled, memoryAutoGenerate } = engineSettings.get().personalization;
+  if (!memoryEnabled || !memoryAutoGenerate) return 0;
   const task = daemonDb.getTask(taskId);
   if (!task) return 0;
   const transcript = transcriptOf(taskId);
@@ -77,6 +78,8 @@ export async function maybeGenerateMemories(taskId: string): Promise<number> {
 
     const facts = parseFacts(res.text);
     if (facts.length === 0) return 0;
+    const settings = engineSettings.get().personalization;
+    if (!settings.memoryEnabled || !settings.memoryAutoGenerate) return 0;
 
     const existing = new Set(
       daemonDb.listMemories(isProject ? projectPath : undefined).map((m) => m.content.trim())

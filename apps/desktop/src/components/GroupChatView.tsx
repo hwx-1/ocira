@@ -1,8 +1,11 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { AtSign, Bot, Check, GitBranch, Loader2, Plus, Send, Trash2, Users, X } from "lucide-react";
+import { AtSign, Bot, Check, GitBranch, LayoutGrid, Loader2, MessageSquare, Plus, Send, Trash2, Users, X } from "lucide-react";
 import type { CollabApi } from "../hooks/useCollab";
+import { usePrefs } from "../hooks/usePrefs";
+import { shouldSendPrompt } from "../lib/shortcuts";
 import { WorkerDrawer } from "./WorkerDrawer";
 import { RunsPanel } from "./RunsPanel";
+import { GroupVisualBoard } from "./visual/GroupVisualBoard";
 import {
   baseName,
   relativeTime,
@@ -73,8 +76,10 @@ interface GroupChatViewProps {
 
 /** Orca Bot Group 式群聊：多机器人同群并行开工，进度/结果/审批自动同步进群消息流 */
 export function GroupChatView({ collab, projects, approvals, approvalBusy, onResolve, onOpenTask, disabled }: GroupChatViewProps) {
+  const { prefs } = usePrefs();
   const [activeId, setActiveId] = useState<string | null>(null);
   const [mode, setMode] = useState<"chat" | "runs">("chat");
+  const [groupView, setGroupView] = useState<"messages" | "visual">("messages");
   const [creating, setCreating] = useState(false);
   const [draftName, setDraftName] = useState("");
   const [draftProject, setDraftProject] = useState(projects[0]?.path ?? "");
@@ -234,7 +239,7 @@ export function GroupChatView({ collab, projects, approvals, approvalBusy, onRes
   };
 
   return (
-    <div className="flex min-w-0 flex-1 bg-surface">
+    <div className="flex min-h-0 min-w-0 flex-1 bg-surface">
       <div className="flex w-[230px] shrink-0 flex-col border-r border-line bg-sidebar max-[900px]:w-[180px]">
         <div className="mt-2.5 flex gap-1 px-2.5">
           <button
@@ -346,6 +351,28 @@ export function GroupChatView({ collab, projects, approvals, approvalBusy, onRes
                 </span>
               )}
               <div className="flex-1" />
+              <div className="inline-flex shrink-0 items-center rounded-lg border border-line bg-subtle p-0.5 text-[11.5px]">
+                <button
+                  type="button"
+                  className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 transition-colors ${
+                    groupView === "messages" ? "bg-surface font-medium text-fg shadow-xs" : "text-fg-muted hover:text-fg"
+                  }`}
+                  onClick={() => setGroupView("messages")}
+                >
+                  <MessageSquare size={11} />
+                  <span>消息</span>
+                </button>
+                <button
+                  type="button"
+                  className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 transition-colors ${
+                    groupView === "visual" ? "bg-surface font-medium text-fg shadow-xs" : "text-fg-muted hover:text-fg"
+                  }`}
+                  onClick={() => setGroupView("visual")}
+                >
+                  <LayoutGrid size={11} />
+                  <span>协作视图</span>
+                </button>
+              </div>
               <select
                 className={`${INPUT} max-w-[150px]`}
                 value={addingMember}
@@ -422,6 +449,18 @@ export function GroupChatView({ collab, projects, approvals, approvalBusy, onRes
                 })}
               </div>
             )}
+            {groupView === "visual" ? (
+              <GroupVisualBoard
+                group={active}
+                bots={collab.bots}
+                statuses={statuses}
+                workers={collab.workers}
+                messages={messages}
+                openWorkerId={collab.openWorkerId}
+                onOpenWorker={(workerId) => void collab.openWorker(workerId)}
+                onOpenTask={onOpenTask}
+              />
+            ) : (
             <div className="flex min-h-0 flex-1 flex-col gap-3.5 overflow-y-auto px-5 pt-6 pb-3" ref={scrollRef}>
               {messages.length === 0 && (
                 <div className="m-auto flex flex-col items-center gap-2 text-center text-fg-faint">
@@ -432,6 +471,7 @@ export function GroupChatView({ collab, projects, approvals, approvalBusy, onRes
               )}
               {messages.map(renderMessage)}
             </div>
+            )}
             {sendError && (
               <div className="mx-auto w-full max-w-[760px] rounded-[10px] border border-red/30 bg-red-bg px-3 py-2 text-[12.5px] text-red">
                 {sendError}
@@ -441,12 +481,12 @@ export function GroupChatView({ collab, projects, approvals, approvalBusy, onRes
               <textarea
                 rows={2}
                 className="max-h-[200px] w-full resize-none border-0 bg-transparent px-1 py-0.5 text-[13px] leading-[1.6] text-fg outline-none placeholder:text-fg-faint disabled:opacity-50"
-                placeholder="向群里派活（Enter 发送）；@机器人名称 定向接力，不 @ 则全员并行…"
+                placeholder="向群里派活，或用 @ 指定机器人…"
                 value={text}
                 disabled={disabled}
                 onChange={(e) => setText(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                  if (shouldSendPrompt(e.nativeEvent, prefs.sendShortcut, text)) {
                     e.preventDefault();
                     void submit();
                   }

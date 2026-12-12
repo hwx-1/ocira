@@ -1,5 +1,5 @@
 import { useLocalSearchParams, useRouter } from "expo-router";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ComponentRef } from "react";
 import {
   Alert,
   KeyboardAvoidingView,
@@ -145,6 +145,8 @@ export default function TaskDetailScreen() {
   const [titleDraft, setTitleDraft] = useState("");
   const [rejectingApproval, setRejectingApproval] = useState<string | null>(null);
   const [rejectFeedback, setRejectFeedback] = useState("");
+  const scrollRef = useRef<ComponentRef<typeof ScrollView>>(null);
+  const pinnedRef = useRef(true);
 
   const voice = useVoiceInput({
     value: prompt,
@@ -482,8 +484,23 @@ export default function TaskDetailScreen() {
         }
       />
 
-      <KeyboardAvoidingView style={styles.flex} behavior={Platform.OS === "ios" ? "padding" : undefined} keyboardVerticalOffset={84}>
-        <ScrollView contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled" showsVerticalScrollIndicator={false}>
+      <KeyboardAvoidingView style={styles.flex} behavior={Platform.OS === "ios" ? "padding" : "height"} keyboardVerticalOffset={0}>
+        <ScrollView
+          ref={scrollRef}
+          contentContainerStyle={styles.content}
+          keyboardShouldPersistTaps="handled"
+          showsVerticalScrollIndicator={false}
+          scrollEventThrottle={64}
+          onScroll={(e) => {
+            const { contentOffset, contentSize, layoutMeasurement } = e.nativeEvent;
+            pinnedRef.current = contentSize.height - contentOffset.y - layoutMeasurement.height < 100;
+          }}
+          onContentSizeChange={() => {
+            if (pinnedRef.current && activeTask) {
+              scrollRef.current?.scrollToEnd({ animated: false });
+            }
+          }}
+        >
           {!peerOnline ? <Banner text="桌面端当前离线，显示已同步内容；上线后会自动刷新。" tone="amber" /> : null}
           {error ? <Banner text={error} tone="red" onDismiss={() => setError(null)} /> : null}
 
@@ -538,6 +555,8 @@ export default function TaskDetailScreen() {
           ))}
 
           <TaskConversation
+            initialPrompt={task.prompt}
+            taskStatus={task.status}
             timeline={timeline}
             approvals={taskApprovals}
             busy={busy}

@@ -4,6 +4,7 @@ import {
   ChevronDown,
   ChevronRight,
   ChevronsDownUp,
+  Columns2,
   Folder,
   FolderOpen,
   GitBranch,
@@ -13,8 +14,10 @@ import {
   Loader2,
   MessageSquarePlus,
   RefreshCw,
+  Rows2,
   Search,
   Send,
+  SlidersHorizontal,
   Trash2,
   X
 } from "lucide-react";
@@ -102,16 +105,76 @@ function ConfirmDiscard({ count, untracked, onCancel, onConfirm, busy }: { count
   );
 }
 
+const DIFF_PREFS_KEY = "myagent.desktop.diffViewPrefs";
+
+interface DiffViewPrefs {
+  sideBySide: boolean;
+  ignoreWhitespace: boolean;
+  wordWrap: boolean;
+}
+
+function loadDiffViewPrefs(defaultSideBySide: boolean): DiffViewPrefs {
+  const fallback: DiffViewPrefs = { sideBySide: defaultSideBySide, ignoreWhitespace: false, wordWrap: false };
+  try {
+    const raw = localStorage.getItem(DIFF_PREFS_KEY);
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw) as Partial<DiffViewPrefs>;
+    return {
+      sideBySide: typeof parsed.sideBySide === "boolean" ? parsed.sideBySide : fallback.sideBySide,
+      ignoreWhitespace: Boolean(parsed.ignoreWhitespace),
+      wordWrap: Boolean(parsed.wordWrap)
+    };
+  } catch {
+    return fallback;
+  }
+}
+
+function saveDiffViewPrefs(prefs: DiffViewPrefs) {
+  try {
+    localStorage.setItem(DIFF_PREFS_KEY, JSON.stringify(prefs));
+  } catch {
+    /* 隐私模式下忽略偏好持久化失败 */
+  }
+}
+
 /** 共享的 IDE 式变更工作区：文件树 + Monaco Diff + 批注 + Git/Worktree 操作。 */
 export function ChangesWorkspace(props: ChangesWorkspaceProps) {
   const { controller: c, source, connected, onFollowUp } = props;
   const files = useMemo(() => c.changes?.files ?? [], [c.changes?.files]);
   const [query, setQuery] = useState("");
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
-  const [treeWidth, setTreeWidth] = useState(250);
+  const [treeWidth, setTreeWidth] = useState(props.compact ? 220 : 250);
   const [treeVisible, setTreeVisible] = useState(true);
-  const [sideBySide, setSideBySide] = useState(true);
+  const [diffPrefs, setDiffPrefs] = useState<DiffViewPrefs>(() => loadDiffViewPrefs(!props.compact));
+  const [diffSettingsOpen, setDiffSettingsOpen] = useState(false);
+  const diffSettingsRef = useRef<HTMLDivElement>(null);
   const [theme, setTheme] = useState<EditorTheme>(() => currentTheme());
+
+  const updateDiffPrefs = useCallback((patch: Partial<DiffViewPrefs>) => {
+    setDiffPrefs((prev) => {
+      const next = { ...prev, ...patch };
+      saveDiffViewPrefs(next);
+      return next;
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!diffSettingsOpen) return;
+    const onDown = (event: MouseEvent) => {
+      if (diffSettingsRef.current && !diffSettingsRef.current.contains(event.target as Node)) {
+        setDiffSettingsOpen(false);
+      }
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setDiffSettingsOpen(false);
+    };
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [diffSettingsOpen]);
   const [viewed, setViewed] = useState<Set<string>>(new Set());
   const [notes, setNotes] = useState<ReviewNote[]>([]);
   const [reviewBusy, setReviewBusy] = useState(false);
@@ -249,8 +312,13 @@ export function ChangesWorkspace(props: ChangesWorkspaceProps) {
     }
   };
 
+  const treeOnRight = Boolean(props.compact);
+
   const treePane = treeVisible && (
-    <div className="relative flex h-full shrink-0 flex-col border-r border-line bg-sidebar/40" style={{ width: treeWidth }}>
+    <div
+      className={`relative flex h-full shrink-0 flex-col bg-sidebar/40 ${treeOnRight ? "border-l border-line" : "border-r border-line"}`}
+      style={{ width: treeWidth }}
+    >
       <div className="flex h-10 shrink-0 items-center gap-1.5 border-b border-line px-2.5">
         <Search size={13} className="shrink-0 text-fg-faint" />
         <input
@@ -367,14 +435,15 @@ export function ChangesWorkspace(props: ChangesWorkspaceProps) {
         )}
       </div>
       <div
-        className="absolute top-0 right-0 h-full w-1 cursor-col-resize hover:bg-amber-border"
+        className={`absolute top-0 ${treeOnRight ? "left-0" : "right-0"} h-full w-1 cursor-col-resize hover:bg-amber-border`}
         onPointerDown={(event) => {
           dragRef.current = { x: event.clientX, width: treeWidth };
           event.currentTarget.setPointerCapture(event.pointerId);
         }}
         onPointerMove={(event) => {
           if (!dragRef.current) return;
-          setTreeWidth(Math.min(420, Math.max(180, dragRef.current.width + event.clientX - dragRef.current.x)));
+          const delta = treeOnRight ? dragRef.current.x - event.clientX : event.clientX - dragRef.current.x;
+          setTreeWidth(Math.min(420, Math.max(180, dragRef.current.width + delta)));
         }}
         onPointerUp={() => { dragRef.current = null; }}
       />
@@ -441,6 +510,103 @@ export function ChangesWorkspace(props: ChangesWorkspaceProps) {
             )}
           </div>
         )}
+        {/* 差异视图设置：双栏 / 单栏 / 忽略空白字符 / 自动换行 */}
+        <div ref={diffSettingsRef} className="relative shrink-0">
+          <button
+            type="button"
+            className={`icon-btn ${diffSettingsOpen ? "bg-active text-fg" : ""}`}
+            title="差异视图设置"
+            aria-label="差异视图设置"
+            aria-expanded={diffSettingsOpen}
+            onClick={() => setDiffSettingsOpen((v) => !v)}
+          >
+            <SlidersHorizontal size={14} />
+          </button>
+
+          {diffSettingsOpen && (
+            <div
+              role="menu"
+              className="fixed z-50 w-52 rounded-xl border border-line-strong bg-surface p-1.5 shadow-lg"
+              style={{
+                top: diffSettingsRef.current ? diffSettingsRef.current.getBoundingClientRect().bottom + 6 : 92,
+                left: diffSettingsRef.current
+                  ? Math.max(12, Math.min(diffSettingsRef.current.getBoundingClientRect().right - 208, window.innerWidth - 220))
+                  : undefined
+              }}
+            >
+              <button
+                type="button"
+                role="menuitemradio"
+                aria-checked={diffPrefs.sideBySide}
+                className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs transition-colors ${
+                  diffPrefs.sideBySide ? "bg-active font-medium text-fg" : "text-fg hover:bg-hover"
+                }`}
+                onClick={() => updateDiffPrefs({ sideBySide: true })}
+              >
+                <Columns2 size={14} className="shrink-0 text-fg-muted" />
+                <span className="flex-1">双栏</span>
+                {diffPrefs.sideBySide && <Check size={13} className="shrink-0 text-fg" />}
+              </button>
+              <button
+                type="button"
+                role="menuitemradio"
+                aria-checked={!diffPrefs.sideBySide}
+                className={`mt-0.5 flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs transition-colors ${
+                  !diffPrefs.sideBySide ? "bg-active font-medium text-fg" : "text-fg hover:bg-hover"
+                }`}
+                onClick={() => updateDiffPrefs({ sideBySide: false })}
+              >
+                <Rows2 size={14} className="shrink-0 text-fg-muted" />
+                <span className="flex-1">单栏</span>
+                {!diffPrefs.sideBySide && <Check size={13} className="shrink-0 text-fg" />}
+              </button>
+
+              <div className="my-1.5 h-px bg-line" />
+
+              <button
+                type="button"
+                role="menuitemcheckbox"
+                aria-checked={diffPrefs.ignoreWhitespace}
+                className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-fg hover:bg-hover"
+                onClick={() => updateDiffPrefs({ ignoreWhitespace: !diffPrefs.ignoreWhitespace })}
+              >
+                <span>忽略空白字符</span>
+                <span
+                  className={`relative inline-flex h-4 w-7 shrink-0 items-center rounded-full transition-colors ${
+                    diffPrefs.ignoreWhitespace ? "bg-accent" : "bg-active"
+                  }`}
+                >
+                  <span
+                    className={`inline-block h-3 w-3 rounded-full bg-surface shadow-xs transition-transform ${
+                      diffPrefs.ignoreWhitespace ? "translate-x-3.5" : "translate-x-0.5"
+                    }`}
+                  />
+                </span>
+              </button>
+
+              <button
+                type="button"
+                role="menuitemcheckbox"
+                aria-checked={diffPrefs.wordWrap}
+                className="mt-0.5 flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-fg hover:bg-hover"
+                onClick={() => updateDiffPrefs({ wordWrap: !diffPrefs.wordWrap })}
+              >
+                <span>自动换行</span>
+                <span
+                  className={`relative inline-flex h-4 w-7 shrink-0 items-center rounded-full transition-colors ${
+                    diffPrefs.wordWrap ? "bg-accent" : "bg-active"
+                  }`}
+                >
+                  <span
+                    className={`inline-block h-3 w-3 rounded-full bg-surface shadow-xs transition-transform ${
+                      diffPrefs.wordWrap ? "translate-x-3.5" : "translate-x-0.5"
+                    }`}
+                  />
+                </span>
+              </button>
+            </div>
+          )}
+        </div>
         <button type="button" className="icon-btn" title={treeVisible ? "隐藏文件树" : "显示文件树"} onClick={() => setTreeVisible((v) => !v)}>
           <FolderOpen size={14} />
         </button>
@@ -465,14 +631,16 @@ export function ChangesWorkspace(props: ChangesWorkspaceProps) {
       )}
 
       <div className="flex min-h-0 flex-1">
-        {treePane}
+        {!treeOnRight && treePane}
         <FileDiffViewer
           data={c.data}
           loading={c.loading || c.fileLoading}
           error={c.fileError}
           theme={theme}
-          sideBySide={sideBySide}
-          onToggleLayout={() => setSideBySide((v) => !v)}
+          sideBySide={diffPrefs.sideBySide}
+          ignoreWhitespace={diffPrefs.ignoreWhitespace}
+          wordWrap={diffPrefs.wordWrap}
+          onToggleLayout={() => updateDiffPrefs({ sideBySide: !diffPrefs.sideBySide })}
           notes={notes}
           onAddNote={(note) => setNotes((prev) => [...prev.filter((item) => item.key !== note.key), note])}
           onRemoveNote={(key) => setNotes((prev) => prev.filter((note) => note.key !== key))}
@@ -484,6 +652,7 @@ export function ChangesWorkspace(props: ChangesWorkspaceProps) {
           hasNext={selectedIndex >= 0 && selectedIndex < visiblePaths.length - 1}
           disabled={running || discarded}
         />
+        {treeOnRight && treePane}
       </div>
 
       {noteCount > 0 && (

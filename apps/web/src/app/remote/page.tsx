@@ -1,8 +1,9 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
-import { Loader2, PlugZap, Send, ShieldCheck, Square } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ChevronRight, Loader2, MessageSquareText, PlugZap, Send, ShieldCheck, Square } from "lucide-react";
 import { AuthDialog } from "@/components/AuthDialog";
+import { RemoteTaskThread } from "@/components/RemoteTaskThread";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -24,6 +25,12 @@ import {
   type RemoteTask,
   type TaskListSyncResult
 } from "@/lib/remote-client";
+import {
+  applyTaskEvents,
+  createEmptyTimeline,
+  type RemoteDaemonEvent,
+  type TaskTimelineState
+} from "@/lib/remote-task-timeline";
 
 /**
  * 远控页：手机 / 另一台电脑扫码或粘贴配对链接后，操作已配对的桌面端引擎。
@@ -75,11 +82,101 @@ export default function RemotePage() {
   const [logs, setLogs] = useState<LogLine[]>([]);
   const [protocol, setProtocol] = useState<1 | 2>(1);
   const [connState, setConnState] = useState<RemoteConnectionState>("idle");
+  const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
+  const [timeline, setTimeline] = useState<TaskTimelineState>(() => createEmptyTimeline());
+  const [loadingHistory, setLoadingHistory] = useState(false);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const [hasMore, setHasMore] = useState(false);
+  const [nextBeforeSeq, setNextBeforeSeq] = useState<number | null>(null);
 
   const clientRef = useRef<RemoteEngineClient | null>(null);
   const snapshotIdRef = useRef<string | undefined>(undefined);
   const rowsRef = useRef<RemoteTask[]>([]);
   const streamRef = useRef<{ token?: string; lastSeq: number; unacked: number }>({ lastSeq: 0, unacked: 0 });
+  const selectedTaskIdRef = useRef<string | null>(null);
+  selectedTaskIdRef.current = selectedTaskId;
+  const eventRecordsRef = useRef<Map<number, RemoteDaemonEvent>>(new Map());
+  const historyGenRef = useRef(0);
+
+  const rebuildTimelineFromRecords = useCallback(() => {
+    const events = [...eventRecordsRef.current.entries()]
+      .sort((a, b) => a[0] - b[0])
+      .map(([, ev]) => ev);
+    setTimeline(applyTaskEvents(createEmptyTimeline(true), events));
+  }, []);
+
+  const loadTaskHistory = useCallback(
+    async (taskId: string) => {
+      const client = clientRef.current;
+      if (!client || !client.connected) return;
+      const gen = ++historyGenRef.current;
+      setLoadingHistory(true);
+      try {
+        const result = await client.request<{
+          events?: Array<{ seq: number; event: RemoteDaemonEvent }>;
+          hasMore?: boolean;
+          nextBeforeSeq?: number | null;
+        }>("task.events", { taskId, tail: true, limit: 160 });
+        if (selectedTaskIdRef.current !== taskId || historyGenRef.current !== gen) return;
+        for (const record of result.events ?? []) {
+          if (!eventRecordsRef.current.has(record.seq)) {
+            eventRecordsRef.current.set(record.seq, { ...record.event, seq: record.seq });
+          }
+        }
+        rebuildTimelineFromRecords();
+        setHasMore(Boolean(result.hasMore));
+        setNextBeforeSeq(result.nextBeforeSeq ?? null);
+      } catch (err) {
+        if (selectedTaskIdRef.current === taskId && historyGenRef.current === gen) {
+          setError(err instanceof Error ? err.message : String(err));
+        }
+      } finally {
+        if (selectedTaskIdRef.current === taskId && historyGenRef.current === gen) {
+          setLoadingHistory(false);
+        }
+      }
+    },
+    [rebuildTimelineFromRecords]
+  );
+
+  const loadOlderHistory = useCallback(async () => {
+    const client = clientRef.current;
+    const taskId = selectedTaskIdRef.current;
+    if (!client || !client.connected || !taskId || !nextBeforeSeq || loadingOlder) return;
+    const gen = historyGenRef.current;
+    setLoadingOlder(true);
+    try {
+      const result = await client.request<{
+        events?: Array<{ seq: number; event: RemoteDaemonEvent }>;
+        hasMore?: boolean;
+        nextBeforeSeq?: number | null;
+      }>("task.events", { taskId, beforeSeq: nextBeforeSeq, limit: 160 });
+      if (selectedTaskIdRef.current !== taskId || historyGenRef.current !== gen) return;
+      for (const record of result.events ?? []) {
+        eventRecordsRef.current.set(record.seq, { ...record.event, seq: record.seq });
+      }
+      rebuildTimelineFromRecords();
+      setHasMore(Boolean(result.hasMore));
+      setNextBeforeSeq(result.nextBeforeSeq ?? null);
+    } catch (err) {
+      if (selectedTaskIdRef.current === taskId && historyGenRef.current === gen) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      if (selectedTaskIdRef.current === taskId && historyGenRef.current === gen) {
+        setLoadingOlder(false);
+      }
+    }
+  }, [loadingOlder, nextBeforeSeq, rebuildTimelineFromRecords]);
+
+  useEffect(() => {
+    eventRecordsRef.current.clear();
+    setTimeline(createEmptyTimeline());
+    setHasMore(false);
+    setNextBeforeSeq(null);
+    if (!selectedTaskId) return;
+    if (peerOnline) void loadTaskHistory(selectedTaskId);
+  }, [selectedTaskId, peerOnline, loadTaskHistory]);
 
   const flushAck = useCallback(async () => {
     const client = clientRef.current;
@@ -217,6 +314,16 @@ export default function RemotePage() {
       if (text) setLogs((prev) => [{ id: crypto.randomUUID(), text }, ...prev].slice(0, 40));
       const type = String(event.type ?? "");
       const seq = typeof event.seq === "number" ? event.seq : 0;
+      if (selectedTaskIdRef.current && String(event.taskId ?? "") === selectedTaskIdRef.current) {
+        if (seq > 0) {
+          if (!eventRecordsRef.current.has(seq)) {
+            eventRecordsRef.current.set(seq, event);
+            setTimeline((prev) => applyTaskEvents(prev, [event]));
+          }
+        } else {
+          setTimeline((prev) => applyTaskEvents(prev, [event]));
+        }
+      }
       if (seq > 0) {
         const stream = streamRef.current;
         stream.lastSeq = Math.max(stream.lastSeq, seq);
@@ -230,10 +337,16 @@ export default function RemotePage() {
             limit: 500
           })
           .then((result) => {
+            let touchedSelected = false;
             for (const record of result.events ?? []) {
               const line = describeEvent(record.event);
               if (line) setLogs((prev) => [{ id: crypto.randomUUID(), text: line }, ...prev].slice(0, 40));
+              if (selectedTaskIdRef.current && String(record.event.taskId ?? "") === selectedTaskIdRef.current) {
+                eventRecordsRef.current.set(record.seq, { ...record.event, seq: record.seq });
+                touchedSelected = true;
+              }
             }
+            if (touchedSelected) rebuildTimelineFromRecords();
           })
           .catch(() => undefined);
         return;
@@ -253,30 +366,51 @@ export default function RemotePage() {
       setPeerOnline(false);
       setConnState("idle");
     };
-  }, [active, ensureSubscription, flushAck, refresh]);
+  }, [active, ensureSubscription, flushAck, rebuildTimelineFromRecords, refresh]);
 
   const dispatchTask = async () => {
     const client = clientRef.current;
     if (!client || !prompt.trim()) return;
     setError(null);
     try {
-      await client.request("task.start", { prompt: prompt.trim(), workspace });
+      const res = await client.request<{ taskId?: string }>("task.start", { prompt: prompt.trim(), workspace });
       setPrompt("");
       await refresh();
+      if (res?.taskId) setSelectedTaskId(res.taskId);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
   };
 
-  const resolveApproval = async (approvalId: string, approved: boolean) => {
+  const followUpTask = async (taskId: string, text: string) => {
     const client = clientRef.current;
-    if (!client) return;
+    if (!client || !text.trim()) return;
     setError(null);
     try {
-      await client.request("approval.resolve", { approvalId, approved });
+      await client.request("task.followUp", { taskId, prompt: text.trim() });
       await refresh();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
+      throw err;
+    }
+  };
+
+  const resolveApproval = async (approvalId: string, approved: boolean, feedback?: string) => {
+    const client = clientRef.current;
+    if (!client) return;
+    setError(null);
+    setBusy(true);
+    try {
+      await client.request("approval.resolve", {
+        approvalId,
+        approved,
+        ...(feedback?.trim() ? { feedback: feedback.trim() } : {})
+      });
+      await refresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -294,8 +428,43 @@ export default function RemotePage() {
   const forget = (pairingId: string) => {
     removePairing(pairingId);
     setPairings(loadPairings());
-    if (active?.pairingId === pairingId) setActive(null);
+    if (active?.pairingId === pairingId) {
+      setSelectedTaskId(null);
+      setActive(null);
+    }
   };
+
+  const selectedTask = useMemo(
+    () => (selectedTaskId ? tasks.find((t) => t.id === selectedTaskId) ?? null : null),
+    [selectedTaskId, tasks]
+  );
+
+  if (active && selectedTask) {
+    return (
+      <>
+        <RemoteTaskThread
+          task={selectedTask}
+          timeline={timeline}
+          approvals={approvals}
+          peerOnline={peerOnline}
+          loadingHistory={loadingHistory}
+          loadingOlder={loadingOlder}
+          hasMore={hasMore}
+          busy={busy}
+          onBack={() => setSelectedTaskId(null)}
+          onRefresh={() => {
+            void refresh();
+            void loadTaskHistory(selectedTask.id);
+          }}
+          onLoadOlder={() => void loadOlderHistory()}
+          onFollowUp={(text) => followUpTask(selectedTask.id, text)}
+          onCancel={() => cancelTask(selectedTask.id)}
+          onResolveApproval={resolveApproval}
+        />
+        <AuthDialog open={authOpen} onClose={() => setAuthOpen(false)} />
+      </>
+    );
+  }
 
   return (
     <main className="mx-auto flex min-h-dvh w-full max-w-2xl flex-col gap-4 px-4 py-6">
@@ -460,21 +629,45 @@ export default function RemotePage() {
 
           <Card>
             <CardHeader>
-              <CardTitle className="text-sm">任务</CardTitle>
+              <CardTitle className="flex items-center justify-between text-sm">
+                <span>任务与对话</span>
+                <span className="text-[11px] font-normal text-muted-foreground">点击查看完整思考与对话过程</span>
+              </CardTitle>
             </CardHeader>
             <CardContent className="flex flex-col gap-2">
               {tasks.length === 0 && <p className="text-xs text-muted-foreground">还没有任务</p>}
-              {tasks.map((task) => (
-                <div key={task.id} className="flex items-center gap-2 rounded-lg border border-border px-3 py-2 text-xs">
-                  <span className="min-w-0 flex-1 truncate">{task.prompt}</span>
-                  <span className="shrink-0 text-muted-foreground">{task.status}</span>
-                  {(task.status === "running" || task.status === "queued") && (
-                    <Button size="sm" variant="ghost" onClick={() => void cancelTask(task.id)} aria-label="取消任务">
-                      <Square className="h-3.5 w-3.5" />
-                    </Button>
-                  )}
-                </div>
-              ))}
+              {tasks.map((task) => {
+                const pendingCount = approvals.filter((a) => a.taskId === task.id).length;
+                return (
+                  <div
+                    key={task.id}
+                    className="flex items-center gap-2 rounded-lg border border-border px-3 py-2 text-xs transition-colors hover:bg-surface"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => setSelectedTaskId(task.id)}
+                      className="flex min-w-0 flex-1 items-center gap-2 text-left"
+                    >
+                      <MessageSquareText className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                      <span className="min-w-0 flex-1 truncate font-medium text-foreground">
+                        {task.title?.trim() || task.prompt}
+                      </span>
+                      {pendingCount > 0 && (
+                        <span className="shrink-0 rounded-full bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-600">
+                          {pendingCount} 待审
+                        </span>
+                      )}
+                      <span className="shrink-0 text-muted-foreground">{task.status}</span>
+                      <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                    </button>
+                    {(task.status === "running" || task.status === "queued") && (
+                      <Button size="sm" variant="ghost" onClick={() => void cancelTask(task.id)} aria-label="取消任务">
+                        <Square className="h-3.5 w-3.5" />
+                      </Button>
+                    )}
+                  </div>
+                );
+              })}
             </CardContent>
           </Card>
 

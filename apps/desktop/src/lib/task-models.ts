@@ -2,6 +2,7 @@ import type { ModelPriceTier, TaskModelOption } from "@myagent/protocol-sdk";
 
 export const MODEL_GROUPS = [
   { source: "official", label: "官方模型" },
+  { source: "local", label: "本机导入" },
   { source: "byok", label: "我的模型" }
 ] as const;
 

@@ -246,9 +246,11 @@ export function SettingsShell(props: SettingsShellProps) {
               </div>
             )}
           </nav>
-          <div className="border-t border-line px-2 pt-2 text-[10.5px] leading-4 text-fg-faint">
-            {props.overview ? `v${props.overview.device.version}` : t("settings.localOnly")}
-          </div>
+          {props.overview?.device.version && (
+            <div className="border-t border-line px-2 pt-2 text-[10.5px] leading-4 text-fg-faint">
+              v{props.overview.device.version}
+            </div>
+          )}
         </aside>
 
         <div className="min-h-0 min-w-0 flex-1 overflow-y-auto">

@@ -16,7 +16,14 @@ export const EXPERT_DOMAINS = ["engineering", "ai-data", "product-design", "busi
 export const ExpertDomainSchema = z.enum(EXPERT_DOMAINS);
 export type ExpertDomain = z.infer<typeof ExpertDomainSchema>;
 
-export const EXPERT_CAPABILITIES = ["read", "code", "terminal", "git", "delegate", "computer", "all"] as const;
+export const EXPERT_INVOCATION_MODES = ["manual", "auto"] as const;
+export const ExpertInvocationModeSchema = z.enum(EXPERT_INVOCATION_MODES);
+export type ExpertInvocationMode = z.infer<typeof ExpertInvocationModeSchema>;
+
+/** 未选择专家时的默认通用执行身份，不注入任何专家库提示词。 */
+export const DEFAULT_GENERAL_EXPERT_ID = "general-assistant";
+
+export const EXPERT_CAPABILITIES = ["read", "code", "terminal", "git", "delegate", "computer", "browser", "all"] as const;
 export const ExpertCapabilitySchema = z.enum(EXPERT_CAPABILITIES);
 export type ExpertCapability = z.infer<typeof ExpertCapabilitySchema>;
 
@@ -35,6 +42,7 @@ export const EXPERT_CAPABILITY_META: Record<ExpertCapability, { label: string; d
   git: { label: "Git 差异", description: "查看状态与代码差异，不执行提交或推送" },
   delegate: { label: "协作派发", description: "派发子任务、查询进度、使用 worker 邮箱" },
   computer: { label: "电脑操控", description: "截屏与键鼠操作；仍须遵守原有审批和权限限制" },
+  browser: { label: "浏览器", description: "在内置浏览器打开网页或抓取网页正文；遵守浏览器域名策略" },
   all: { label: "全部工具", description: "放行全部系统工具，仅建议用于可信的自定义专家" }
 };
 
@@ -42,8 +50,22 @@ const READ_TOOLS: BuiltinSystemToolName[] = ["fs.readFile", "fs.searchCode", "fs
 const CODE_TOOLS: BuiltinSystemToolName[] = [...READ_TOOLS, "fs.writeFile"];
 const TERMINAL_TOOLS: BuiltinSystemToolName[] = ["pty.execCommand", "job.status", "job.output", "job.kill"];
 const GIT_TOOLS: BuiltinSystemToolName[] = ["git.diff", "git.status"];
-const DELEGATE_TOOLS: BuiltinSystemToolName[] = ["task.spawn", "task.query", "worker.ask", "worker.message", "worker.inbox", "worker.wait"];
+const DELEGATE_TOOLS: BuiltinSystemToolName[] = [
+  "task.spawn",
+  "task.query",
+  "worker.ask",
+  "worker.message",
+  "worker.inbox",
+  "worker.wait",
+  "agent.create",
+  "agent.publishTask",
+  "agent.reportProgress",
+  "agent.boardStatus",
+  "agent.waitTasks",
+  "agent.destroy"
+];
 const COMPUTER_TOOLS: BuiltinSystemToolName[] = ["computer.screenshot", "computer.click", "computer.type", "computer.keys", "computer.scroll"];
+const BROWSER_TOOLS: BuiltinSystemToolName[] = ["browser.open", "browser.fetch"];
 
 export const EXPERT_CAPABILITY_TOOLS: Record<ExpertCapability, BuiltinSystemToolName[]> = {
   read: READ_TOOLS,
@@ -52,6 +74,7 @@ export const EXPERT_CAPABILITY_TOOLS: Record<ExpertCapability, BuiltinSystemTool
   git: GIT_TOOLS,
   delegate: DELEGATE_TOOLS,
   computer: COMPUTER_TOOLS,
+  browser: BROWSER_TOOLS,
   all: [...BUILTIN_SYSTEM_TOOL_NAMES]
 };
 
@@ -77,6 +100,7 @@ export function inferExpertCapabilities(allowedTools: SystemToolName[]): ExpertC
   if (GIT_TOOLS.some((tool) => tools.has(tool))) capabilities.add("git");
   if (DELEGATE_TOOLS.some((tool) => tools.has(tool))) capabilities.add("delegate");
   if (COMPUTER_TOOLS.some((tool) => tools.has(tool))) capabilities.add("computer");
+  if (BROWSER_TOOLS.some((tool) => tools.has(tool))) capabilities.add("browser");
   return EXPERT_CAPABILITIES.filter((capability) => capabilities.has(capability));
 }
 
@@ -105,6 +129,8 @@ export const ExpertDefinitionSchema = z
     allowedTools: z.array(SystemToolNameSchema).optional(),
     verification: z.array(z.string()).optional(),
     modelPreference: ExpertModelPreferenceSchema.optional(),
+    /** 调用策略：manual = 仅用户显式选择或 @ / 召唤时生效（默认）；auto = 允许主控在未选专家时自动路由 */
+    invocationMode: ExpertInvocationModeSchema.optional(),
     systemPrompt: z.string().min(1),
     version: z.number().int().positive().optional(),
     builtIn: z.boolean().optional(),
@@ -140,6 +166,7 @@ export const ExpertConfigSchema = ExpertDefinitionSchema.transform((raw) => {
     allowedTools,
     verification: (raw.verification ?? []).map((item) => item.trim()).filter(Boolean),
     modelPreference: ExpertModelPreferenceSchema.parse(raw.modelPreference ?? {}),
+    invocationMode: raw.invocationMode ?? "manual",
     systemPrompt: raw.systemPrompt,
     version: raw.version,
     builtIn: raw.builtIn ?? source === "builtin",
@@ -164,6 +191,7 @@ export const ExpertSaveParamsSchema = z.object({
   capabilities: z.array(ExpertCapabilitySchema).max(10).optional(),
   verification: z.array(z.string().max(300)).max(30).default([]),
   systemPrompt: z.string().min(1).max(50_000),
+  invocationMode: ExpertInvocationModeSchema.default("manual"),
   modelPreference: ExpertModelPreferenceSchema.optional(),
   /** 旧客户端字段：仅当未传 capabilities 时用于兼容 */
   allowedTools: z.array(SystemToolNameSchema).optional(),

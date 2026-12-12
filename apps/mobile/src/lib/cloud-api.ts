@@ -1,7 +1,7 @@
 import Constants from "expo-constants";
 import { fetch as streamingFetch } from "expo/fetch";
 import { createUtf8StreamDecoder } from "./bytes";
-import { createSseParser } from "./sse";
+import { createSseParser, parseChatStreamPayload } from "./sse";
 import { prefs, secure } from "./storage";
 import { CLOUD_ERRORS, type ChatBillingOverview, type ChatConversationSummary, type ChatHistoryMessage, type ChatMemoryItem, type CloudModel, type CloudSession, type CloudUser } from "./types";
 
@@ -58,10 +58,21 @@ function safeJson(text: string): Record<string, unknown> | null {
   }
 }
 
-function errorFrom(status: number, json: Record<string, unknown> | null): RpcError {
-  const error = json?.error as { code?: unknown; message?: unknown } | undefined;
+function errorFrom(status: number, json: Record<string, unknown> | null, rawText?: string): RpcError {
+  const rawError = json?.error;
+  if (typeof rawError === "string" && rawError.trim()) {
+    return new RpcError(-32603, rawError.trim());
+  }
+  const error = rawError && typeof rawError === "object" ? (rawError as { code?: unknown; message?: unknown }) : undefined;
   const code = typeof error?.code === "number" ? error.code : -32603;
-  const message = typeof error?.message === "string" ? error.message : `请求失败（HTTP ${status}）`;
+  const message =
+    typeof error?.message === "string" && error.message.trim()
+      ? error.message.trim()
+      : typeof json?.message === "string" && json.message.trim()
+        ? json.message.trim()
+        : rawText && rawText.trim() && !rawText.trim().startsWith("<")
+          ? rawText.trim().slice(0, 160)
+          : `请求失败（HTTP ${status}）`;
   return new RpcError(code, message);
 }
 
@@ -212,9 +223,10 @@ export class CloudApi {
     message: string;
     images?: Array<{ mimeType: string; data: string }>;
     signal?: AbortSignal;
+    onConversationId?: (conversationId: string) => void;
     onDelta: (text: string) => void;
+    onReasoningDelta?: (text: string) => void;
   }): Promise<{ conversationId: string | null }> {
-    const token = await this.validAccessToken();
     const content =
       params.images && params.images.length > 0
         ? [
@@ -225,70 +237,171 @@ export class CloudApi {
             }))
           ]
         : params.message;
-    let response: Response;
-    try {
-      response = await streamingFetch(`${this.baseUrl}/v1/ai/chat/completions`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Accept: "text/event-stream",
-          Authorization: `Bearer ${token}`
-        },
-        body: JSON.stringify({
-          model: params.model,
-          messages: [{ role: "user", content }],
-          stream: true,
-          persist: true,
-          ...(params.conversationId ? { conversationId: params.conversationId } : {})
-        }),
-        signal: params.signal
-      });
-    } catch (err) {
-      if (params.signal?.aborted) throw err;
-      throw unreachableError(this.baseUrl);
-    }
 
-    if (!response.ok) {
-      const text = await response.text().catch(() => "");
-      throw errorFrom(response.status, safeJson(text));
-    }
-    const conversationId = response.headers.get("x-conversation-id");
-    const body = response.body;
-    if (!body) throw new RpcError(-32603, "响应没有事件流");
-
-    const reader = body.getReader();
-    const decode = createUtf8StreamDecoder();
-    let failure: RpcError | null = null;
-    const parser = createSseParser((payload) => {
-      const json = safeJson(payload);
-      if (!json) return;
-      const error = json.error as { code?: unknown; message?: unknown } | undefined;
-      if (typeof error?.message === "string") {
-        failure = new RpcError(typeof error.code === "number" ? error.code : -32603, error.message);
-        return;
-      }
-      const choices = json.choices as Array<{ delta?: { content?: unknown } }> | undefined;
-      const content = choices?.[0]?.delta?.content;
-      if (typeof content === "string" && content.length > 0) params.onDelta(content);
+    const payloadBody = JSON.stringify({
+      model: params.model,
+      messages: [{ role: "user", content }],
+      stream: true,
+      persist: true,
+      ...(params.conversationId ? { conversationId: params.conversationId } : {})
     });
 
-    try {
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (value) parser.feed(decode(value));
-        if (failure) break;
+    const FIRST_BYTE_TIMEOUT_MS = 60_000;
+    const IDLE_CHUNK_TIMEOUT_MS = 90_000;
+    const streamController = new AbortController();
+    let timedOut = false;
+    let idleTimer: ReturnType<typeof setTimeout> | null = null;
+    const armTimer = (ms: number) => {
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        timedOut = true;
+        streamController.abort();
+      }, ms);
+    };
+    const clearTimer = () => {
+      if (idleTimer) {
+        clearTimeout(idleTimer);
+        idleTimer = null;
       }
-      parser.flush();
-    } finally {
-      try {
-        await reader.cancel();
-      } catch {
-        // 流已结束或已中断时忽略
-      }
+    };
+    const onExternalAbort = () => streamController.abort();
+    if (params.signal?.aborted) {
+      streamController.abort();
+    } else {
+      params.signal?.addEventListener("abort", onExternalAbort, { once: true });
     }
-    if (failure) throw failure;
-    return { conversationId };
+
+    const openStream = async (token: string): Promise<Response> => {
+      try {
+        return await streamingFetch(`${this.baseUrl}/v1/ai/chat/completions`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Accept: "text/event-stream",
+            Authorization: `Bearer ${token}`
+          },
+          body: payloadBody,
+          signal: streamController.signal
+        });
+      } catch (err) {
+        if (timedOut) throw new RpcError(-32603, "模型响应超时，请稍后重试");
+        if (params.signal?.aborted) throw err;
+        throw unreachableError(this.baseUrl);
+      }
+    };
+
+    try {
+      armTimer(FIRST_BYTE_TIMEOUT_MS);
+      const token = await this.validAccessToken();
+      let response = await openStream(token);
+
+      if (!response.ok) {
+        const text = await response.text().catch(() => "");
+        const err = errorFrom(response.status, safeJson(text), text);
+        if (response.status === 401 || err.code === CLOUD_ERRORS.UNAUTHORIZED) {
+          const fresh = await this.refresh(true);
+          armTimer(FIRST_BYTE_TIMEOUT_MS);
+          response = await openStream(fresh.accessToken);
+          if (!response.ok) {
+            const retryText = await response.text().catch(() => "");
+            throw errorFrom(response.status, safeJson(retryText), retryText);
+          }
+        } else {
+          throw err;
+        }
+      }
+
+      const conversationId = response.headers.get("x-conversation-id");
+      if (conversationId) params.onConversationId?.(conversationId);
+
+      // 兼容网关或代理返回非 SSE 的 JSON 响应（含 200 错误体或非流式补全）
+      const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
+      if (contentType.includes("application/json")) {
+        const text = await response.text().catch(() => "");
+        const json = safeJson(text);
+        if (!json) throw new RpcError(-32603, "模型返回了无法解析的响应");
+        const parsed = parseChatStreamPayload(json);
+        if (parsed.error) throw new RpcError(parsed.error.code, parsed.error.message);
+        if (parsed.reasoning) params.onReasoningDelta?.(parsed.reasoning);
+        if (parsed.content) params.onDelta(parsed.content);
+        if (!parsed.reasoning && !parsed.content) {
+          throw new RpcError(-32603, "模型未返回有效回复，请重试");
+        }
+        return { conversationId };
+      }
+
+      const body = response.body;
+      if (!body) throw new RpcError(-32603, "响应没有事件流");
+
+      const reader = body.getReader();
+      const decode = createUtf8StreamDecoder();
+      let failure: RpcError | null = null;
+      let receivedOutput = false;
+      let rawBuffer = "";
+
+      const parser = createSseParser((payload) => {
+        const json = safeJson(payload);
+        if (!json) return;
+        const parsed = parseChatStreamPayload(json);
+        if (parsed.error) {
+          failure = new RpcError(parsed.error.code, parsed.error.message);
+          return;
+        }
+        if (parsed.reasoning.length > 0) {
+          receivedOutput = true;
+          params.onReasoningDelta?.(parsed.reasoning);
+        }
+        if (parsed.content.length > 0) {
+          receivedOutput = true;
+          params.onDelta(parsed.content);
+        }
+      });
+
+      try {
+        for (;;) {
+          armTimer(receivedOutput ? IDLE_CHUNK_TIMEOUT_MS : FIRST_BYTE_TIMEOUT_MS);
+          let chunk: ReadableStreamReadResult<Uint8Array>;
+          try {
+            chunk = await reader.read();
+          } catch (err) {
+            if (timedOut) throw new RpcError(-32603, "模型响应超时，请稍后重试");
+            throw err;
+          }
+          if (chunk.done) break;
+          if (chunk.value) {
+            const decoded = decode(chunk.value);
+            if (!receivedOutput && rawBuffer.length < 4096) rawBuffer += decoded;
+            parser.feed(decoded);
+          }
+          if (failure) break;
+        }
+        parser.flush();
+      } finally {
+        try {
+          await reader.cancel();
+        } catch {
+          // 流已结束或已中断时忽略
+        }
+      }
+
+      if (failure) throw failure;
+      if (!receivedOutput) {
+        // 若代理未设 content-type 却直接返回了 JSON 错误体，提取出来呈现给用户
+        const fallbackJson = safeJson(rawBuffer.trim());
+        if (fallbackJson) {
+          const parsed = parseChatStreamPayload(fallbackJson);
+          if (parsed.error) throw new RpcError(parsed.error.code, parsed.error.message);
+          if (parsed.reasoning) params.onReasoningDelta?.(parsed.reasoning);
+          if (parsed.content) params.onDelta(parsed.content);
+          if (parsed.reasoning || parsed.content) return { conversationId };
+        }
+        throw new RpcError(-32603, "模型未返回有效回复，请重试");
+      }
+      return { conversationId };
+    } finally {
+      clearTimer();
+      params.signal?.removeEventListener("abort", onExternalAbort);
+    }
   }
 
   // ---------- 云端对话与记忆 ----------
@@ -423,7 +536,7 @@ export class CloudApi {
     }
     const text = await response.text();
     const json = text ? safeJson(text) : null;
-    if (!response.ok) throw errorFrom(response.status, json);
+    if (!response.ok) throw errorFrom(response.status, json, text);
     return (json ?? {}) as T;
   }
 

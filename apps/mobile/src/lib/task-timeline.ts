@@ -25,9 +25,105 @@ export interface TimelineNode {
   expertId: string;
   status: string;
   output: string;
+  /** 模型正式输出正文（不含系统状态横幅；用于任务完成后的最终结果展示） */
+  resultText: string;
+  /** 模型思考过程（reasoning 流） */
+  thinking: string;
+  /** 阶段性进展记录（工具调用等实时汇报） */
+  phases: string[];
   lastSeq: number;
   round: number;
   truncated: boolean;
+}
+
+export interface TimelineTurnGroup {
+  key: string;
+  round: number;
+  prompt: string;
+  items: TimelineItem[];
+}
+
+const SYSTEM_NODE_RE = /^(?:r\d+_)?(?:planner|summary|orchestrator(?:-.*)?)$/;
+const STATUS_BANNER_LINE_RE =
+  /^\s*(?:🧠\s*\[主控强模型\]|📋\s*\[计划生成完毕\]|🧭\s*\[路由纠正\]|▶\s*\[启动节点\s|✅\s*\[节点完成\s|🏁\s*\[DAG 编排流水线|⚠️\s*(?:\[验证未通过\]|前置依赖节点执行失败)|⏹\s*(?:\[节点已取消\s|\[任务已取消\]|任务已取消)|❌\s*(?:\[节点执行异常\s|\[编排器异常\]|\[本轮全部节点失败\])|🔄\s*\[触发自动修复闭环\]|🛑\s*(?:\[自愈终止\]|\[无法自动修复\])|⏸\s*\[计划已驳回).*$/;
+
+/** 判断是否为系统编排控制节点（规划 / 汇总 / 异常），而非业务专家产出节点 */
+export function isSystemNodeId(nodeId: string): boolean {
+  return SYSTEM_NODE_RE.test(nodeId);
+}
+
+/** 清理历史任务 output 中混入的系统状态横幅，还原纯净正文 */
+export function stripStatusBanners(raw: string): string {
+  return raw
+    .split("\n")
+    .filter((line) => !STATUS_BANNER_LINE_RE.test(line))
+    .join("\n")
+    .trim();
+}
+
+/** 获取节点的纯净正文输出（优先新字段 resultText，兼容历史任务回放） */
+export function getNodeResultText(node: TimelineNode): string {
+  const direct = node.resultText.trim();
+  if (direct) return direct;
+  return stripStatusBanners(node.output);
+}
+
+/** 按首轮 + 每次 follow_up 将时间线切分为多轮对话回合 */
+export function groupTimelineTurns(initialPrompt: string, items: TimelineItem[]): TimelineTurnGroup[] {
+  const turns: TimelineTurnGroup[] = [{ key: "round_1", round: 1, prompt: initialPrompt, items: [] }];
+  let current = turns[0];
+  let roundIdx = 1;
+  for (const item of items) {
+    if (item.kind === "follow_up") {
+      roundIdx += 1;
+      const round = item.round || roundIdx;
+      current = {
+        key: `round_${round}_${turns.length}`,
+        round,
+        prompt: item.prompt,
+        items: []
+      };
+      turns.push(current);
+    } else {
+      current.items.push(item);
+    }
+  }
+  return turns;
+}
+
+/** 提取本轮最终交付结果文本（过滤系统调度横幅，保留业务专家干净产出） */
+export function extractTurnResult(workNodes: TimelineNode[]): {
+  sections: Array<{ title: string; content: string }>;
+  plain: string;
+} {
+  const sections: Array<{ title: string; content: string }> = [];
+  for (const node of workNodes) {
+    const clean = getNodeResultText(node).replace(/\[VERIFY_(?:PASSED|FAILED)\]/g, "").trim();
+    if (!clean) continue;
+    sections.push({ title: node.title, content: clean });
+  }
+  if (sections.length === 0) return { sections: [], plain: "" };
+  if (sections.length === 1) return { sections, plain: sections[0].content };
+  return {
+    sections,
+    plain: sections.map((s) => `### ${s.title}\n\n${s.content}`).join("\n\n")
+  };
+}
+
+/** 提取失败节点中的错误摘要，避免失败原因被折叠隐藏 */
+export function extractTurnError(allNodes: TimelineNode[]): string {
+  const failedNodes = allNodes.filter((n) => n.status === "failed");
+  for (let i = failedNodes.length - 1; i >= 0; i -= 1) {
+    const text = failedNodes[i].output.trim();
+    if (!text) continue;
+    const lines = text
+      .split("\n")
+      .map((l) => l.trim())
+      .filter(Boolean);
+    const errLine = lines.find((l) => /异常|失败|驳回|error/i.test(l)) ?? lines[lines.length - 1];
+    if (errLine) return errLine.replace(/^[❌⚠️🛑⏸]\s*/, "");
+  }
+  return "";
 }
 
 export type TimelineItem =
@@ -115,6 +211,12 @@ interface OutputAccumulator {
   truncated: boolean;
 }
 
+interface NodeStreamAccumulators {
+  output: Map<string, OutputAccumulator>;
+  resultText: Map<string, OutputAccumulator>;
+  thinking: Map<string, OutputAccumulator>;
+}
+
 const HANDLED_TYPES = new Set([
   "dag.plan_created",
   "dag.node_update",
@@ -156,7 +258,11 @@ export function applyTaskEvents(
 ): TaskTimelineState {
   let draft: MutableTimelineState | null = null;
   let lastSeq = state.lastSeq;
-  const outputs = new Map<string, OutputAccumulator>();
+  const accumulators: NodeStreamAccumulators = {
+    output: new Map(),
+    resultText: new Map(),
+    thinking: new Map()
+  };
 
   const ensureDraft = (): MutableTimelineState => {
     if (!draft) {
@@ -189,18 +295,32 @@ export function applyTaskEvents(
     }
 
     const localSeq = eventSeq ?? nextLocalSeq(current.items);
-    applyEvent(current, event, localSeq, hasSeq, outputs);
+    applyEvent(current, event, localSeq, hasSeq, accumulators);
   }
 
   if (draft === null) return state;
   const result: MutableTimelineState = draft;
 
-  for (const [nodeKey, accumulator] of outputs) {
+  for (const [nodeKey, accumulator] of accumulators.output) {
     const node = result.nodes[nodeKey];
     if (!node) continue;
     const merged = mergeOutput(accumulator.base, accumulator.chunks, accumulator.truncated);
     node.output = merged.output;
     node.truncated = merged.truncated;
+  }
+
+  for (const [nodeKey, accumulator] of accumulators.resultText) {
+    const node = result.nodes[nodeKey];
+    if (!node) continue;
+    const merged = mergeOutput(accumulator.base, accumulator.chunks, accumulator.truncated);
+    node.resultText = merged.output;
+  }
+
+  for (const [nodeKey, accumulator] of accumulators.thinking) {
+    const node = result.nodes[nodeKey];
+    if (!node) continue;
+    const merged = mergeOutput(accumulator.base, accumulator.chunks, accumulator.truncated);
+    node.thinking = merged.output;
   }
 
   return result;
@@ -222,7 +342,7 @@ function applyEvent(
   event: TaskTimelineEvent,
   seq: number,
   hasSeq: boolean,
-  outputs: Map<string, OutputAccumulator>
+  accumulators: NodeStreamAccumulators
 ): void {
   const type = event.type;
 
@@ -234,7 +354,7 @@ function applyEvent(
   }
 
   if (type === "dag.node_update") {
-    applyNodeUpdate(state, event, seq, hasSeq, outputs);
+    applyNodeUpdate(state, event, seq, hasSeq, accumulators);
     return;
   }
 
@@ -394,6 +514,9 @@ function upsertPlan(
         expertId,
         status: readOptionalString(rawNode.status) ?? "pending",
         output: "",
+        resultText: "",
+        thinking: "",
+        phases: [],
         lastSeq: seq,
         round,
         truncated: false
@@ -417,7 +540,7 @@ function applyNodeUpdate(
   event: TaskTimelineEvent,
   seq: number,
   hasSeq: boolean,
-  outputs: Map<string, OutputAccumulator>
+  accumulators: NodeStreamAccumulators
 ): void {
   const nodeId = readString(event.nodeId);
   if (!nodeId) return;
@@ -426,6 +549,11 @@ function applyNodeUpdate(
   const storageKey = nodeStorageKey(round, nodeId);
   const previous = state.nodes[storageKey];
   const chunk = typeof event.outputChunk === "string" ? event.outputChunk : "";
+  const chunkKind = typeof event.chunkKind === "string" ? event.chunkKind : undefined;
+  const thinkingChunk = typeof event.thinkingChunk === "string" ? event.thinkingChunk : "";
+  const phase = typeof event.phase === "string" ? event.phase.trim() : "";
+  const prevPhases = previous?.phases ?? [];
+  const phases = phase && prevPhases[prevPhases.length - 1] !== phase ? [...prevPhases, phase] : prevPhases;
 
   let node: TimelineNode;
   if (previous) {
@@ -434,6 +562,7 @@ function applyNodeUpdate(
       title: readOptionalNonEmptyString(event.title) ?? previous.title,
       expertId: readOptionalNonEmptyString(event.expertId) ?? previous.expertId,
       status: readOptionalNonEmptyString(event.status) ?? previous.status,
+      phases,
       lastSeq: nextItemSeq(previous.lastSeq, seq, hasSeq)
     };
   } else {
@@ -443,6 +572,9 @@ function applyNodeUpdate(
       expertId: readString(event.expertId),
       status: readOptionalNonEmptyString(event.status) ?? "pending",
       output: "",
+      resultText: "",
+      thinking: "",
+      phases,
       lastSeq: seq,
       round,
       truncated: false
@@ -458,12 +590,32 @@ function applyNodeUpdate(
   }
 
   if (chunk.length > 0) {
-    let accumulator = outputs.get(storageKey);
-    if (!accumulator) {
-      accumulator = { base: node.output, chunks: [], truncated: node.truncated };
-      outputs.set(storageKey, accumulator);
+    let outputAcc = accumulators.output.get(storageKey);
+    if (!outputAcc) {
+      outputAcc = { base: node.output, chunks: [], truncated: node.truncated };
+      accumulators.output.set(storageKey, outputAcc);
     }
-    accumulator.chunks.push(chunk);
+    outputAcc.chunks.push(chunk);
+
+    const appendToResult =
+      chunkKind === "text" || (chunkKind === undefined && !STATUS_BANNER_LINE_RE.test(chunk.trim()));
+    if (appendToResult) {
+      let resultAcc = accumulators.resultText.get(storageKey);
+      if (!resultAcc) {
+        resultAcc = { base: node.resultText, chunks: [], truncated: false };
+        accumulators.resultText.set(storageKey, resultAcc);
+      }
+      resultAcc.chunks.push(chunk);
+    }
+  }
+
+  if (thinkingChunk.length > 0) {
+    let thinkingAcc = accumulators.thinking.get(storageKey);
+    if (!thinkingAcc) {
+      thinkingAcc = { base: node.thinking, chunks: [], truncated: false };
+      accumulators.thinking.set(storageKey, thinkingAcc);
+    }
+    thinkingAcc.chunks.push(thinkingChunk);
   }
 }
 

@@ -23,7 +23,9 @@ interface FileDiffViewerProps {
   error: string | null;
   theme: EditorTheme;
   sideBySide: boolean;
-  onToggleLayout: () => void;
+  ignoreWhitespace?: boolean;
+  wordWrap?: boolean;
+  onToggleLayout?: () => void;
   notes: ReviewNote[];
   onAddNote: (note: ReviewNote) => void;
   onRemoveNote: (key: string) => void;
@@ -64,7 +66,19 @@ function lineAt(data: GitFileDiffResult, side: "old" | "new", line: number): str
 
 /** Monaco 左右/行内 Diff + 行号/选区批注；同一文件只创建一次编辑器实例。 */
 export function FileDiffViewer(props: FileDiffViewerProps) {
-  const { data, loading, error, theme, sideBySide, onToggleLayout, notes, onAddNote, onRemoveNote } = props;
+  const {
+    data,
+    loading,
+    error,
+    theme,
+    sideBySide,
+    ignoreWhitespace = false,
+    wordWrap = false,
+    onToggleLayout,
+    notes,
+    onAddNote,
+    onRemoveNote
+  } = props;
   const hostRef = useRef<HTMLDivElement | null>(null);
   const editorRef = useRef<monaco.editor.IStandaloneDiffEditor | null>(null);
   const originalSelection = useRef<{ startLine: number; endLine: number } | null>(null);
@@ -98,8 +112,8 @@ export function FileDiffViewer(props: FileDiffViewerProps) {
       fontFamily: 'ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace',
       renderOverviewRuler: true,
       scrollBeyondLastLine: false,
-      diffWordWrap: "on",
-      ignoreTrimWhitespace: false,
+      diffWordWrap: wordWrap ? "on" : "off",
+      ignoreTrimWhitespace: ignoreWhitespace,
       renderLineHighlight: "all",
       glyphMargin: true,
       lineNumbersMinChars: 4,
@@ -144,8 +158,12 @@ export function FileDiffViewer(props: FileDiffViewerProps) {
   }, []);
 
   useEffect(() => {
-    editorRef.current?.updateOptions({ renderSideBySide: sideBySide });
-  }, [sideBySide]);
+    editorRef.current?.updateOptions({
+      renderSideBySide: sideBySide,
+      ignoreTrimWhitespace: ignoreWhitespace,
+      diffWordWrap: wordWrap ? "on" : "off"
+    });
+  }, [sideBySide, ignoreWhitespace, wordWrap]);
 
   useEffect(() => {
     monaco.editor.setTheme(theme);
@@ -308,9 +326,11 @@ export function FileDiffViewer(props: FileDiffViewerProps) {
             </button>
           </>
         )}
-        <button type="button" className="icon-btn" title={sideBySide ? "切换为行内视图" : "切换为左右对比"} onClick={onToggleLayout}>
-          {sideBySide ? <Rows2 size={14} /> : <Columns2 size={14} />}
-        </button>
+        {onToggleLayout && (
+          <button type="button" className="icon-btn" title={sideBySide ? "切换为单栏视图" : "切换为双栏对比"} onClick={onToggleLayout}>
+            {sideBySide ? <Rows2 size={14} /> : <Columns2 size={14} />}
+          </button>
+        )}
       </div>
 
       {fileNotes.length > 0 && (
@@ -340,7 +360,7 @@ export function FileDiffViewer(props: FileDiffViewerProps) {
         {!data && !loading && !error && (
           <div className="flex h-full flex-col items-center justify-center gap-2 px-6 text-center text-xs text-fg-faint">
             <FileWarning size={28} strokeWidth={1.4} />
-            从左侧选择一个变更文件查看 Diff
+            从文件树中选择一个变更文件查看 Diff
           </div>
         )}
         {error && (

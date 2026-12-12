@@ -89,7 +89,16 @@ function readFrame(frame: string, usage: ModelUsage, protocol: OfficialModelProt
     response?: ModelReply;
     item?: { type?: string };
   };
-  if (chunk.error) throw new Error("上游返回流式错误");
+  if (chunk.error) {
+    const errObj = typeof chunk.error === "object" && chunk.error !== null ? (chunk.error as { message?: unknown }) : null;
+    const msg =
+      typeof chunk.error === "string" && chunk.error.trim()
+        ? chunk.error.trim()
+        : typeof errObj?.message === "string" && errObj.message.trim()
+          ? errObj.message.trim()
+          : "上游返回流式错误";
+    throw new Error(msg);
+  }
   if (protocol === "responses") {
     if (chunk.response) updateUsage(usage, chunk.response, protocol);
     if (chunk.type === "error" || chunk.type === "response.failed") throw new Error("上游返回流式错误");
@@ -126,7 +135,16 @@ function readFrame(frame: string, usage: ModelUsage, protocol: OfficialModelProt
     }
     if (delta.tool_calls) usage.outputChars += JSON.stringify(delta.tool_calls).length;
     finished ||= Boolean(choice.finish_reason);
-    output ||= Boolean(delta.content || delta.tool_calls || delta.function_call || delta.reasoning_content || delta.refusal);
+    output ||= Boolean(
+      delta.content ||
+        delta.tool_calls ||
+        delta.function_call ||
+        delta.reasoning_content ||
+        delta.reasoning ||
+        delta.thinking ||
+        delta.reasoning_details ||
+        delta.refusal
+    );
   }
   return { output, finished, done: false };
 }

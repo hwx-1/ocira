@@ -67,6 +67,18 @@ function buildCommand(params: LocalCliRunParams): { args: string[]; mode: "claud
     args.push(fullPrompt);
     return { args, mode: "codex-json" };
   }
+  if (params.cliKind === "openclaw") {
+    const fullPrompt = systemText ? `${systemText}\n\n${prompt}` : prompt;
+    const args = ["agent", "--message", fullPrompt];
+    if (useModel) args.push("--model", model);
+    return { args, mode: "raw" };
+  }
+  if (params.cliKind === "opencode") {
+    const fullPrompt = systemText ? `${systemText}\n\n${prompt}` : prompt;
+    const args = ["run", fullPrompt];
+    if (useModel) args.push("-m", model);
+    return { args, mode: "raw" };
+  }
   // gemini-cli：-p 非交互模式，stdout 即回复文本
   const fullPrompt = systemText ? `${systemText}\n\n${prompt}` : prompt;
   const args = ["-p", fullPrompt];

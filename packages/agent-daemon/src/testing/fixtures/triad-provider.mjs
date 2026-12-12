@@ -42,8 +42,9 @@ rl.on("line", (line) => {
     const messages = params.messages ?? [];
     const tools = params.tools ?? [];
     const event = (payload) => send({ id: request.id, event: payload });
-    if (String(params.system ?? "").includes("Orchestrator")) {
+    if (String(params.system ?? "").includes("Orchestrator") || String(params.system ?? "").includes("Planner")) {
       // 主控规划调用（无工具）：只输出一张单节点计划，节点交给 triad-expert。
+      // 规划提示词可能按有无自动路由专家切换 Orchestrator / Planner 两种人格。
       const plan = {
         goalSummary: "triad smoke",
         nodes: [{

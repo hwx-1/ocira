@@ -4,29 +4,38 @@ import {
   ArrowRight,
   ArrowUpRight,
   Globe,
+  Home,
   RefreshCw,
+  Settings2,
   ShieldAlert,
   Square
 } from "lucide-react";
-import { invoke } from "@tauri-apps/api/core";
+import { invoke, isTauri as detectTauri } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import type { EngineSettings } from "@myagent/protocol-sdk";
+import type { BrowserSearchEngine, EngineSettings } from "@myagent/protocol-sdk";
 import { daemonRpc } from "../../lib/daemon-rpc";
 import { openExternal } from "../../lib/cloud-client";
 import { t } from "../../lib/i18n";
+import { openSettings } from "../settings/SettingsShell";
 
 /**
  * 内置浏览器 pane：
- * - Tauri 壳内：在主窗口里开一个子 webview，位置尺寸跟随布局，标签/页面隐藏时挪出可视区；
+ * - Tauri 壳内：在主窗口里开一个子 webview，位置尺寸跟随布局，标签/页面隐藏或浮层打开时自动隐藏；
  *   域名黑白名单 / JS / 下载 / 弹窗开关由 Rust 侧按设置页「浏览器」强制执行。
  * - 浏览器预览：退化为 iframe（很多站点用 X-Frame-Options 禁止嵌入，会显示空白）。
  */
 
-const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+const isTauri =
+  typeof window !== "undefined" &&
+  (detectTauri() || "__TAURI_INTERNALS__" in window);
 
 type BrowserOptions = EngineSettings["browser"];
 
 const DEFAULT_OPTIONS: BrowserOptions = {
+  enabled: true,
+  homepage: "https://www.bing.com",
+  searchEngine: "bing",
+  downloadDir: "",
   allowDownloads: false,
   allowPopups: false,
   enableJavaScript: true,
@@ -36,16 +45,34 @@ const DEFAULT_OPTIONS: BrowserOptions = {
 
 const DEFAULT_URL = "https://www.bing.com";
 
-function normalizeUrl(raw: string): string {
+const SEARCH_URLS: Record<BrowserSearchEngine, (q: string) => string> = {
+  bing: (q) => `https://www.bing.com/search?q=${encodeURIComponent(q)}`,
+  google: (q) => `https://www.google.com/search?q=${encodeURIComponent(q)}`,
+  duckduckgo: (q) => `https://duckduckgo.com/?q=${encodeURIComponent(q)}`,
+  baidu: (q) => `https://www.baidu.com/s?wd=${encodeURIComponent(q)}`
+};
+
+const QUICK_LINKS = [
+  { label: "localhost:3000", url: "http://localhost:3000" },
+  { label: "localhost:5173", url: "http://localhost:5173" },
+  { label: "localhost:1420", url: "http://localhost:1420" },
+  { label: "Bing", url: "https://www.bing.com" }
+];
+
+function normalizeUrl(raw: string, searchEngine: BrowserSearchEngine = "bing"): string {
   const value = raw.trim();
   if (!value) return "";
   if (/^[a-z][a-z0-9+.-]*:\/\//i.test(value)) return value;
-  const looksLikeHost =
+  const isLocal =
     /^localhost(?::\d+)?(?:[/?#]|$)/i.test(value) ||
+    /^(?:127\.0\.0\.1|0\.0\.0\.0|\[::1\])(?::\d+)?(?:[/?#]|$)/.test(value) ||
+    /^[\w-]+\.local(?::\d+)?(?:[/?#]|$)/i.test(value);
+  if (isLocal) return `http://${value}`;
+  const looksLikeHost =
     /^(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?(?:[/?#]|$)/.test(value) ||
     /^[\w-]+(?:\.[\w-]+)+(?::\d+)?(?:[/?#]|$)/i.test(value);
   if (looksLikeHost) return `https://${value}`;
-  return `https://www.bing.com/search?q=${encodeURIComponent(value)}`;
+  return (SEARCH_URLS[searchEngine] ?? SEARCH_URLS.bing)(value);
 }
 
 interface BrowserEventPayload {
@@ -78,7 +105,7 @@ export function BrowserPane({ paneId, url, visible }: BrowserPaneProps) {
   const currentRef = useRef(normalizeUrl(url ?? DEFAULT_URL) || DEFAULT_URL);
   const [address, setAddress] = useState(currentRef.current);
   const [current, setCurrent] = useState(currentRef.current);
-  const [options, setOptions] = useState<BrowserOptions | null>(null);
+  const [options, setOptions] = useState<BrowserOptions>(DEFAULT_OPTIONS);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -89,17 +116,26 @@ export function BrowserPane({ paneId, url, visible }: BrowserPaneProps) {
   // 同一标签的分屏会同时可见；focused 只决定键盘归属，不能隐藏另一个分屏的网页。
   visibleRef.current = visible;
 
-  // 读取引擎里的浏览器安全设置（单一事实来源在 settings.json）
+  // 读取引擎里的浏览器安全设置（默认策略立即可用，不阻塞内置浏览器启动）
   useEffect(() => {
     let cancelled = false;
     void daemonRpc
-      .request<{ settings: EngineSettings }>("settings.get", {})
+      .request<{ settings?: EngineSettings }>("settings.get", {})
       .then((res) => {
-        if (!cancelled) setOptions(res.settings.browser);
+        if (!cancelled && res?.settings?.browser) {
+          const next = res.settings.browser;
+          setOptions(next);
+          if (!url && next.homepage && currentRef.current === DEFAULT_URL && next.homepage !== DEFAULT_URL) {
+            const home = normalizeUrl(next.homepage, next.searchEngine);
+            if (home) {
+              currentRef.current = home;
+              setCurrent(home);
+              setAddress(home);
+            }
+          }
+        }
       })
-      .catch(() => {
-        if (!cancelled) setOptions(DEFAULT_OPTIONS);
-      });
+      .catch(() => undefined);
     const onSettingsChanged = (event: Event) => {
       const settings = (event as CustomEvent<EngineSettings>).detail;
       if (settings?.browser) setOptions(settings.browser);
@@ -109,7 +145,7 @@ export function BrowserPane({ paneId, url, visible }: BrowserPaneProps) {
       cancelled = true;
       window.removeEventListener("myagent:settings-changed", onSettingsChanged);
     };
-  }, []);
+  }, [url]);
 
   const syncBounds = useCallback(() => {
     if (!isTauri || !openedRef.current) return;
@@ -183,9 +219,29 @@ export function BrowserPane({ paneId, url, visible }: BrowserPaneProps) {
   }, [label]);
 
   // 打开 / 安全策略变化时重建子 webview。current 不进依赖：地址变化走 navigate，避免丢页面状态。
-  const optionsKey = options ? JSON.stringify(options) : "";
+  const browserEnabled = options.enabled !== false;
+  const optionsKey = JSON.stringify({
+    enabled: browserEnabled,
+    allowDownloads: options.allowDownloads,
+    allowPopups: options.allowPopups,
+    enableJavaScript: options.enableJavaScript,
+    allowedDomains: options.allowedDomains,
+    blockedDomains: options.blockedDomains,
+    downloadDir: options.downloadDir
+  });
   useEffect(() => {
-    if (!isTauri || !options) return;
+    if (!isTauri) return;
+    if (!browserEnabled) {
+      openedRef.current = false;
+      setNativeReady(false);
+      setLoading(false);
+      lifecycleRef.current = lifecycleRef.current
+        .catch(() => undefined)
+        .then(async () => {
+          await invoke("browser_close", { label }).catch(() => undefined);
+        });
+      return;
+    }
     const el = hostRef.current;
     if (!el) return;
     let cancelled = false;
@@ -275,13 +331,14 @@ export function BrowserPane({ paneId, url, visible }: BrowserPaneProps) {
 
   const navigate = useCallback(
     (raw: string) => {
-      const next = normalizeUrl(raw);
+      const next = normalizeUrl(raw, options.searchEngine);
       if (!next) return;
       setError(null);
       setNotice(null);
       currentRef.current = next;
       setCurrent(next);
       setAddress(next);
+      if (!browserEnabled) return;
       if (!isTauri) {
         setReloadKey((key) => key + 1);
         return;
@@ -296,8 +353,18 @@ export function BrowserPane({ paneId, url, visible }: BrowserPaneProps) {
         setError(err instanceof Error ? err.message : String(err));
       });
     },
-    [label, options]
+    [browserEnabled, label, options]
   );
+
+  // 响应设置页「打开内置浏览器」或 Agent browser.open 事件
+  useEffect(() => {
+    const onOpenUrl = (event: Event) => {
+      const targetUrl = (event as CustomEvent<{ url?: string }>).detail?.url;
+      if (targetUrl) navigate(targetUrl);
+    };
+    window.addEventListener("myagent:browser-open-url", onOpenUrl);
+    return () => window.removeEventListener("myagent:browser-open-url", onOpenUrl);
+  }, [navigate]);
 
   const reload = useCallback(() => {
     setError(null);
@@ -362,6 +429,14 @@ export function BrowserPane({ paneId, url, visible }: BrowserPaneProps) {
         >
           {loading ? <Square size={11} /> : <RefreshCw size={13} className={loading ? "animate-spin" : ""} />}
         </button>
+        <button
+          type="button"
+          className="rounded p-1 text-fg-muted hover:bg-hover"
+          title={t("browser.homepage")}
+          onClick={() => navigate(options.homepage || DEFAULT_URL)}
+        >
+          <Home size={13} />
+        </button>
         <form
           className="flex min-w-0 flex-1 items-center gap-1.5 rounded-md border border-line bg-surface px-2 py-1 focus-within:border-amber-border"
           onSubmit={(event) => {
@@ -404,6 +479,23 @@ export function BrowserPane({ paneId, url, visible }: BrowserPaneProps) {
         </button>
       </div>
 
+      <div className="flex h-7 shrink-0 items-center gap-1 overflow-x-auto border-b border-line bg-subtle/50 px-2 no-scrollbar">
+        {QUICK_LINKS.map((item) => (
+          <button
+            key={item.url}
+            type="button"
+            className={`shrink-0 rounded px-1.5 py-0.5 text-[11px] transition-colors ${
+              current.startsWith(item.url)
+                ? "bg-active font-medium text-fg"
+                : "text-fg-muted hover:bg-hover hover:text-fg"
+            }`}
+            onClick={() => navigate(item.url)}
+          >
+            {item.label}
+          </button>
+        ))}
+      </div>
+
       {error && (
         <div className="flex shrink-0 items-start gap-2 border-b border-red/25 bg-red-bg px-3 py-1.5 text-[11px] leading-4 text-red">
           <span className="min-w-0 flex-1 break-words">{error}</span>
@@ -417,7 +509,22 @@ export function BrowserPane({ paneId, url, visible }: BrowserPaneProps) {
       <div className="relative min-h-0 flex-1">
         {/* 子 webview 覆盖在这个区域上（壳内）；预览模式用 iframe */}
         <div ref={hostRef} className="h-full w-full" />
-        {!isTauri && (
+        {!browserEnabled && (
+          <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-surface px-6 text-center">
+            <Globe size={28} className="text-fg-faint" />
+            <div className="text-sm font-medium text-fg">{t("browser.disabledTitle")}</div>
+            <div className="max-w-xs text-xs text-fg-muted">{t("browser.disabledDesc")}</div>
+            <button
+              type="button"
+              onClick={() => openSettings("browser")}
+              className="inline-flex items-center gap-1.5 rounded-full border border-line-strong bg-surface px-3.5 py-1.5 text-xs font-medium text-fg hover:bg-hover"
+            >
+              <Settings2 size={13} />
+              {t("browser.openSettings")}
+            </button>
+          </div>
+        )}
+        {browserEnabled && !isTauri && (
           <iframe
             key={`${current}-${reloadKey}`}
             className="absolute inset-0 h-full w-full border-0 bg-white"
@@ -431,7 +538,7 @@ export function BrowserPane({ paneId, url, visible }: BrowserPaneProps) {
             }}
           />
         )}
-        {isTauri && !nativeReady && !error && (
+        {browserEnabled && isTauri && !nativeReady && !error && (
           <div className="pointer-events-none absolute inset-0 flex items-center justify-center text-xs text-fg-muted">
             正在启动内置浏览器…
           </div>

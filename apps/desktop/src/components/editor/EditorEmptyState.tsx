@@ -24,10 +24,10 @@ export function EditorEmptyState({ hasRoot, disabled, aiShortcut, onPickFolder, 
   return (
     <div className="flex h-full flex-col items-center justify-center gap-3 px-6 text-center">
       {hasRoot ? <FileText size={26} className="text-fg-faint" /> : <FolderOpen size={26} className="text-fg-faint" />}
-      <div className="text-sm font-medium text-fg">{hasRoot ? "选择文件开始编辑" : "引入一个文件夹开始"}</div>
+      <div className="text-sm font-medium text-fg">{hasRoot ? "文件" : "引入一个文件夹开始"}</div>
       <p className="max-w-md text-xs text-fg-muted">
         {hasRoot
-          ? "从左侧文件树选文件，或用快速打开定位。Agent 提议的文件改动会在这里以左右对比出现，接受即写盘。"
+          ? "从文件树中选择文件即可在此处预览"
           : "引入本机文件夹后即可浏览、编辑文件，并让 Agent 在其中改写代码。"}
       </p>
       <div className="flex items-center gap-2">

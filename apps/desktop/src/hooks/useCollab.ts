@@ -21,7 +21,7 @@ import type {
   WorkerState,
   WorkerTranscriptItem
 } from "../lib/workspace-types";
-import type { CreateBotAutomationInput, UpdateBotAutomationInput } from "@myagent/protocol-sdk";
+import type { BotMemoryTopicView, BotPackageBundle, BotSkillView, BotTemplate, CreateBotAutomationInput, CreateBotInput, ImportBotBundleInput, UpdateBotAutomationInput } from "@myagent/protocol-sdk";
 
 /** 单个 worker 的抽屉详情（转录按游标增量累积） */
 export interface WorkerDetail {
@@ -41,6 +41,7 @@ export interface WorkerDetail {
  */
 export function useCollab(enabled: boolean) {
   const [bots, setBots] = useState<BotInfo[]>([]);
+  const [botTemplates, setBotTemplates] = useState<BotTemplate[]>([]);
   const [automations, setAutomations] = useState<BotAutomation[]>([]);
   const [botRuns, setBotRuns] = useState<BotRun[]>([]);
   const [webhookStatus, setWebhookStatus] = useState<BotWebhookStatus | null>(null);
@@ -63,6 +64,40 @@ export function useCollab(enabled: boolean) {
 
   const refreshBots = useCallback(async () => {
     setBots(await daemonRpc.request<BotInfo[]>("bot.list"));
+  }, []);
+
+  const refreshBotTemplates = useCallback(async () => {
+    const list = await daemonRpc.request<BotTemplate[]>("bot.templates");
+    setBotTemplates(list);
+    return list;
+  }, []);
+
+  const listBotSkills = useCallback(async (botId: string) => {
+    return daemonRpc.request<BotSkillView[]>("bot.skills.list", { botId });
+  }, []);
+
+  const saveBotSkill = useCallback(async (botId: string, skillId: string, content: string) => {
+    return daemonRpc.request<BotSkillView>("bot.skills.save", { botId, skillId, content });
+  }, []);
+
+  const deleteBotSkill = useCallback(async (botId: string, skillId: string) => {
+    return daemonRpc.request<{ deleted: boolean }>("bot.skills.delete", { botId, skillId });
+  }, []);
+
+  const listBotMemoryTopics = useCallback(async (botId: string) => {
+    return daemonRpc.request<BotMemoryTopicView[]>("bot.memory.topics", { botId });
+  }, []);
+
+  const saveBotMemoryTopic = useCallback(async (botId: string, topic: string, content: string) => {
+    return daemonRpc.request<BotMemoryTopicView>("bot.memory.topic.save", { botId, topic, content });
+  }, []);
+
+  const deleteBotMemoryTopic = useCallback(async (botId: string, topic: string) => {
+    return daemonRpc.request<{ deleted: boolean }>("bot.memory.topic.delete", { botId, topic });
+  }, []);
+
+  const appendBotMemory = useCallback(async (botId: string, entry: string) => {
+    return daemonRpc.request<BotFileView>("bot.memory.append", { botId, entry });
   }, []);
 
   const refreshAutomations = useCallback(async (botId?: string) => {
@@ -411,14 +446,25 @@ export function useCollab(enabled: boolean) {
 
   // ---------- 机器人 ----------
 
-  const createBot = useCallback(async (params: {
-    name: string; avatar?: string; expertId: string; persona?: string; preferredModelId?: string;
-    projectPath?: string | null; enabled?: boolean; approvalMode?: "manual" | "policy";
-  }) => {
+  const createBot = useCallback(async (params: CreateBotInput) => {
     const bot = await daemonRpc.request<BotInfo>("bot.create", params);
     setBots((prev) => [...prev.filter((b) => b.id !== bot.id), bot]);
+    if (params.templateId) {
+      void refreshAutomations(bot.id).catch(() => undefined);
+    }
     return bot;
+  }, [refreshAutomations]);
+
+  const exportBotBundle = useCallback(async (botId: string) => {
+    return daemonRpc.request<BotPackageBundle>("bot.export", { botId });
   }, []);
+
+  const importBotBundle = useCallback(async (input: ImportBotBundleInput) => {
+    const bot = await daemonRpc.request<BotInfo>("bot.import", input);
+    setBots((prev) => [...prev.filter((b) => b.id !== bot.id), bot]);
+    void refreshAutomations(bot.id).catch(() => undefined);
+    return bot;
+  }, [refreshAutomations]);
 
   const updateBot = useCallback(async (botId: string, patch: Partial<{
     name: string; avatar: string; expertId: string; persona: string; preferredModelId: string | null;
@@ -538,6 +584,17 @@ export function useCollab(enabled: boolean) {
 
   return {
     bots,
+    botTemplates,
+    refreshBotTemplates,
+    listBotSkills,
+    saveBotSkill,
+    deleteBotSkill,
+    listBotMemoryTopics,
+    saveBotMemoryTopic,
+    deleteBotMemoryTopic,
+    appendBotMemory,
+    exportBotBundle,
+    importBotBundle,
     automations,
     botRuns,
     webhookStatus,

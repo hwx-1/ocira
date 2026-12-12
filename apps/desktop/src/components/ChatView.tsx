@@ -1,11 +1,15 @@
 import React, { useEffect, useRef, useState } from "react";
-import { Archive, ArrowUp, GitBranch, ImagePlus, Loader2, MessageSquare, Pencil, Plus, Settings2, Sparkles, Square, Trash2, X } from "lucide-react";
-import type { BotInfo, LogicalModel, TaskModelOption } from "@myagent/protocol-sdk";
+import { Archive, ArrowUp, Bot, Brain, ChevronDown, ChevronRight, GitBranch, ImagePlus, Loader2, MessageSquare, Pencil, Plus, Settings2, Sparkles, Square, Trash2, X } from "lucide-react";
+import { BOT_CREATED_KICKOFF, extractBotActionProposals, isBotCreatedKickoff, type BotInfo, type ExpertConfig, type LogicalModel, type TaskModelOption } from "@myagent/protocol-sdk";
+import { BotActionCards } from "./BotActionCards";
 import { useChat } from "../hooks/useChat";
 import { relativeTime, type ChatMessageView, type ProjectInfo } from "../lib/workspace-types";
 import { usePrefs } from "../hooks/usePrefs";
 import { useI18n } from "../lib/i18n";
+import { filterExperts, groupExpertsByDomain } from "../lib/expert-groups";
+import { detectExpertTrigger, rankSummonExperts, resolveInlineExpertSummon, stripExpertTrigger, type ExpertTriggerMatch } from "../lib/expert-invocation";
 import { shouldSendPrompt } from "../lib/shortcuts";
+import { ExpertSummonMenu, TurnExpertBadge } from "./ExpertSummonMenu";
 import { MenuItem, Picker } from "./Picker";
 
 interface ChatViewProps {
@@ -13,6 +17,8 @@ interface ChatViewProps {
   models: LogicalModel[];
   /** 任务模型池：用来判断哪些逻辑模型还没配通道（待激活） */
   taskModels?: TaskModelOption[] | null;
+  /** 已启用的专家列表（仅普通对话可用，按需显式选择或 @ / 召唤） */
+  experts?: ExpertConfig[];
   disabled: boolean;
 }
 
@@ -20,12 +26,24 @@ interface BotChatProps extends Omit<ChatViewProps, "chat"> {
   bot: BotInfo;
   projects: ProjectInfo[];
   visible: boolean;
+  autoKickoff?: boolean;
+  onKickoffConsumed?: () => void;
   onManage: () => void;
   onOpenTask: (taskId: string) => void;
 }
 
 export function BotChatView(props: BotChatProps) {
   const chat = useChat(!props.disabled, props.bot.id);
+  const kickedRef = useRef(false);
+
+  useEffect(() => {
+    if (!props.autoKickoff || props.disabled || !props.visible || kickedRef.current) return;
+    kickedRef.current = true;
+    props.onKickoffConsumed?.();
+    chat.newSession();
+    void chat.send(BOT_CREATED_KICKOFF, [], props.bot.preferredModelId ?? undefined);
+  }, [props.autoKickoff, props.disabled, props.visible, props.bot.preferredModelId, props.onKickoffConsumed, chat]);
+
   return <ChatView chat={chat} models={props.models} taskModels={props.taskModels} disabled={props.disabled} botChat={props} />;
 }
 
@@ -83,10 +101,71 @@ function useTypewriter(text: string, animate: boolean) {
   return animate ? shown : text;
 }
 
+function ChatThinkingBlock({ thinking, streaming, hasReply }: { thinking: string; streaming: boolean; hasReply: boolean }) {
+  const [manualOpen, setManualOpen] = useState<boolean | null>(null);
+  const autoOpen = streaming && !hasReply;
+  const open = manualOpen ?? autoOpen;
+
+  if (!streaming && !thinking) return null;
+
+  return (
+    <div className="mx-auto w-full max-w-[760px]">
+      <div className={open ? "overflow-hidden rounded-xl border border-line bg-subtle/50" : "flex flex-col"}>
+        <button
+          type="button"
+          className={
+            open
+              ? "flex w-full items-center gap-2 border-b border-line/70 px-3 py-2 text-left text-xs text-fg-muted hover:bg-hover/60"
+              : "group inline-flex w-fit items-center gap-1.5 rounded-lg px-2 py-1 text-left text-xs text-fg-muted hover:bg-hover hover:text-fg"
+          }
+          onClick={() => setManualOpen(!open)}
+          aria-expanded={open}
+        >
+          {streaming && !hasReply ? (
+            <Loader2 size={13} className="shrink-0 animate-spin text-fg-muted" />
+          ) : (
+            <Brain size={13} className="shrink-0 text-fg-faint group-hover:text-fg-muted" />
+          )}
+          <span className="font-medium text-fg/85">
+            {streaming && !hasReply ? "正在思考…" : "已完成思考"}
+          </span>
+          {thinking && (
+            <span className="ml-auto flex items-center gap-1 text-[11px] text-fg-faint">
+              <span>{open ? "收起过程" : "查看过程"}</span>
+              {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+            </span>
+          )}
+        </button>
+        {open && thinking && (
+          <div className="max-h-[180px] overflow-y-auto px-3 py-2 text-[12px] leading-[1.6] break-words whitespace-pre-wrap text-fg-muted">
+            {thinking}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
 /** 单条消息：助手流式消息按打字机节奏展示，其余消息直接渲染 */
-function ChatMessageItem({ message, streaming }: { message: ChatMessageView; streaming: boolean }) {
+function ChatMessageItem({ message, streaming, botId }: { message: ChatMessageView; streaming: boolean; botId?: string }) {
+  const { lang } = useI18n();
   const typing = message.role === "assistant" && message.id === -1 && streaming;
-  const shown = useTypewriter(message.content, typing);
+  const parsed = React.useMemo(
+    () => (botId && message.role === "assistant" && !typing ? extractBotActionProposals(message.content) : null),
+    [botId, message.role, message.content, typing]
+  );
+  const shown = useTypewriter(parsed ? parsed.cleanText : message.content, typing);
+
+  if (message.role === "user" && isBotCreatedKickoff(message.content)) {
+    return (
+      <div className="mx-auto flex w-full max-w-[760px] items-center justify-center py-1">
+        <span className="inline-flex items-center gap-1.5 rounded-full border border-line bg-subtle/60 px-3 py-1 text-[11px] text-fg-muted">
+          <Sparkles size={11} className="text-fg-faint" />
+          <span>{lang === "en" ? "Bot created · Starting first-run setup" : "Bot 已创建 · 正在启动首次对话引导"}</span>
+        </span>
+      </div>
+    );
+  }
 
   return (
     <div
@@ -112,6 +191,9 @@ function ChatMessageItem({ message, streaming }: { message: ChatMessageView; str
             <span className="ml-0.5 inline-block h-[13px] w-[2px] translate-y-[2px] animate-pulse rounded-full bg-fg-muted align-baseline" />
           )}
         </div>
+      )}
+      {botId && parsed && parsed.proposals.length > 0 && (
+        <BotActionCards botId={botId} proposals={parsed.proposals} />
       )}
     </div>
   );
@@ -144,10 +226,15 @@ function ChatTaskCard({ task, onOpen }: {
 }
 
 /** 多轮对话视图：会话管理（新建 / 切换 / 重命名 / 删除）+ 流式消息 + 图片识图 */
-export function ChatView({ chat, models, taskModels, disabled, botChat }: ChatViewProps & { botChat?: BotChatProps }) {
+export function ChatView({ chat, models, taskModels, experts = [], disabled, botChat }: ChatViewProps & { botChat?: BotChatProps }) {
   const [draft, setDraft] = useState("");
   const [images, setImages] = useState<{ name: string; dataURL: string }[]>([]);
   const [modelId, setModelId] = useState("");
+  const [boundExpertId, setBoundExpertId] = useState("");
+  const [turnExpertId, setTurnExpertId] = useState("");
+  const [expertQuery, setExpertQuery] = useState("");
+  const [summonTrigger, setSummonTrigger] = useState<ExpertTriggerMatch | null>(null);
+  const [summonIndex, setSummonIndex] = useState(0);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editDraft, setEditDraft] = useState("");
   const [dragOver, setDragOver] = useState(false);
@@ -226,18 +313,57 @@ export function ChatView({ chat, models, taskModels, disabled, botChat }: ChatVi
     }
   };
 
+  const summonCandidates = !bot && summonTrigger ? rankSummonExperts(experts, summonTrigger.query) : [];
+  const boundExpert = !bot && boundExpertId ? experts.find((x) => x.id === boundExpertId) : undefined;
+  const turnExpert = !bot && turnExpertId ? experts.find((x) => x.id === turnExpertId) : undefined;
+  const expertGroups = groupExpertsByDomain(filterExperts(experts, expertQuery));
+
+  useEffect(() => {
+    setSummonIndex(0);
+  }, [summonTrigger?.trigger, summonTrigger?.query]);
+
+  const syncSummonTrigger = (nextText: string, caret: number | null | undefined) => {
+    if (bot || experts.length === 0 || caret == null) {
+      setSummonTrigger(null);
+      return;
+    }
+    setSummonTrigger(detectExpertTrigger(nextText, caret));
+  };
+
+  const applySummonExpert = (expert: ExpertConfig) => {
+    if (!summonTrigger) return;
+    const stripped = stripExpertTrigger(draft, summonTrigger);
+    setDraft(stripped.text);
+    setTurnExpertId(expert.id);
+    setSummonTrigger(null);
+    requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(stripped.caret, stripped.caret);
+      }
+    });
+  };
+
   const canSend = !composerDisabled && (taskMode
     ? Boolean(draft.trim() && projectPath)
     : draft.trim().length > 0 || images.length > 0);
 
   const submit = async () => {
     if (!canSend) return;
+    const inline = !bot && !taskMode && !turnExpertId
+      ? resolveInlineExpertSummon(draft, experts)
+      : { cleanedText: draft };
+    const effectiveExpertId = !bot ? (turnExpertId || inline.expert?.id || boundExpertId || undefined) : undefined;
+    const textToSend = inline.expert ? inline.cleanedText : draft;
     const accepted = taskMode
       ? await chat.dispatch(draft, projectPath)
-      : await chat.send(draft, images.map((image) => image.dataURL), modelId);
+      : await chat.send(textToSend, images.map((image) => image.dataURL), modelId, effectiveExpertId);
     if (accepted) {
       setDraft((current) => current === draft ? "" : current);
       setImages((current) => current === images ? [] : current);
+      setTurnExpertId("");
+      setSummonTrigger(null);
     }
   };
 
@@ -245,12 +371,17 @@ export function ChatView({ chat, models, taskModels, disabled, botChat }: ChatVi
   const modelLabel = chosenModel ? models.find((m) => m.id === chosenModel)?.displayName ?? chosenModel : t("botChat.autoModel");
 
   return (
-    <div className="flex min-w-0 flex-1 bg-surface">
+    <div className="flex min-h-0 min-w-0 flex-1 bg-surface">
       <div className={`flex shrink-0 flex-col border-r border-line bg-sidebar ${bot ? "w-[210px] max-[900px]:w-[155px]" : "w-[230px] max-[900px]:w-[180px]"}`}>
         <button
           type="button"
           className="mx-2.5 mt-2.5 flex items-center justify-center gap-1.5 rounded-full bg-accent px-3 py-1.5 text-[12.5px] font-medium text-accent-contrast hover:opacity-90 disabled:opacity-50"
-          onClick={chat.newSession}
+          onClick={() => {
+            chat.newSession();
+            setBoundExpertId("");
+            setTurnExpertId("");
+            setSummonTrigger(null);
+          }}
           disabled={working}
         >
           <Plus size={13} />
@@ -355,9 +486,23 @@ export function ChatView({ chat, models, taskModels, disabled, botChat }: ChatVi
               <Loader2 size={20} className="animate-spin" />
             </div>
           )}
-          {chat.messages.map((message, index) => message.task ? (
-            <ChatTaskCard key={message.id} task={message.task} onOpen={botChat?.onOpenTask} />
-          ) : <ChatMessageItem key={`${message.id}_${index}`} message={message} streaming={chat.streaming} />)}
+          {chat.messages.map((message, index) => {
+            const isLatestAssistant =
+              index === chat.messages.length - 1 && message.role === "assistant";
+            return message.task ? (
+              <ChatTaskCard key={message.id} task={message.task} onOpen={botChat?.onOpenTask} />
+            ) : (
+              <React.Fragment key={`${message.id}_${index}`}>
+                {isLatestAssistant && (chat.thinking || (chat.streaming && !message.content)) && (
+                  <ChatThinkingBlock thinking={chat.thinking} streaming={chat.streaming} hasReply={Boolean(message.content)} />
+                )}
+                <ChatMessageItem message={message} streaming={chat.streaming} botId={botChat?.bot.id} />
+              </React.Fragment>
+            );
+          })}
+          {chat.streaming && chat.messages.at(-1)?.role !== "assistant" && (
+            <ChatThinkingBlock thinking={chat.thinking} streaming={chat.streaming} hasReply={false} />
+          )}
           {chat.error && (
             <div role="alert" className="mx-auto w-full max-w-[760px] rounded-[10px] border border-red/30 bg-red-bg px-3 py-2 text-[12.5px] text-red">
               {chat.error}
@@ -366,7 +511,7 @@ export function ChatView({ chat, models, taskModels, disabled, botChat }: ChatVi
         </div>
 
         <div
-          className={`mx-auto mt-2 mb-4 w-[calc(100%-44px)] max-w-[760px] rounded-[20px] border bg-surface px-3 pt-2.5 pb-2 focus-within:border-fg-faint ${
+          className={`relative mx-auto mt-2 mb-4 w-[calc(100%-44px)] max-w-[760px] rounded-[20px] border bg-surface px-3 pt-2.5 pb-2 focus-within:border-fg-faint ${
             dragOver ? "border-accent shadow-[0_0_0_3px_rgba(0,0,0,0.06)]" : "border-line-strong shadow-[0_2px_10px_rgba(0,0,0,0.04)]"
           }`}
           onDragOver={(e) => {
@@ -402,6 +547,88 @@ export function ChatView({ chat, models, taskModels, disabled, botChat }: ChatVi
               ))}
             </div>
           )}
+          {!bot && experts.length > 0 && (
+            <div className="mb-1.5 flex flex-wrap items-center gap-1.5">
+              <div className="inline-flex items-center gap-0.5">
+                <Picker
+                  variant="chip"
+                  icon={<Bot size={13} className={boundExpertId ? "text-amber" : undefined} />}
+                  label={boundExpert?.name ?? (boundExpertId || "默认助手")}
+                  title={boundExpertId ? `会话已绑定专家：${boundExpert?.name ?? boundExpertId}` : "默认对话模式（点击绑定专家，或输入 @ / 单轮召唤）"}
+                  menuClassName="w-[340px] max-w-[calc(100vw-32px)]"
+                >
+                  {(close) => (
+                    <>
+                      <div className="sticky top-0 z-10 bg-surface px-1 pb-1.5">
+                        <input
+                          autoFocus
+                          value={expertQuery}
+                          onChange={(e) => setExpertQuery(e.target.value)}
+                          placeholder="搜索专家、领域或技能"
+                          className="h-8 w-full rounded-lg border border-line bg-subtle px-2.5 text-xs text-fg outline-none focus:border-amber-border"
+                        />
+                      </div>
+                      <MenuItem
+                        primary="默认助手（不调用专家）"
+                        sub="普通对话模式，不注入任何专家提示词"
+                        selected={!boundExpertId}
+                        icon={<Sparkles size={13} className="text-fg-muted" />}
+                        onClick={() => {
+                          setBoundExpertId("");
+                          setExpertQuery("");
+                          close();
+                        }}
+                      />
+                      {expertGroups.map((group) => (
+                        <div key={group.domain}>
+                          <div className="px-2 pb-0.5 pt-2 text-[10.5px] font-semibold tracking-wide text-fg-faint">{group.label}</div>
+                          {group.experts.map((ex) => (
+                            <MenuItem
+                              key={ex.id}
+                              primary={ex.name}
+                              sub={ex.skills.slice(0, 3).join(" · ") || ex.description}
+                              selected={ex.id === boundExpertId}
+                              onClick={() => {
+                                setBoundExpertId(ex.id);
+                                setExpertQuery("");
+                                close();
+                              }}
+                            />
+                          ))}
+                        </div>
+                      ))}
+                      {expertGroups.length === 0 && <div className="px-2 py-4 text-center text-[11.5px] text-fg-faint">没有匹配的专家</div>}
+                    </>
+                  )}
+                </Picker>
+                {boundExpertId && (
+                  <button
+                    type="button"
+                    className="flex h-6 w-6 items-center justify-center rounded-full text-fg-faint hover:bg-hover hover:text-fg"
+                    title="退出专家模式，恢复默认助手"
+                    aria-label="退出专家模式"
+                    onClick={() => setBoundExpertId("")}
+                  >
+                    <X size={12} />
+                  </button>
+                )}
+              </div>
+              {turnExpert && (
+                <TurnExpertBadge expert={turnExpert} onClear={() => setTurnExpertId("")} />
+              )}
+            </div>
+          )}
+          {!bot && summonTrigger && (
+            <ExpertSummonMenu
+              trigger={summonTrigger.trigger}
+              query={summonTrigger.query}
+              experts={summonCandidates}
+              activeIndex={summonIndex}
+              onActiveIndexChange={setSummonIndex}
+              onSelect={applySummonExpert}
+              onClose={() => setSummonTrigger(null)}
+            />
+          )}
           <textarea
             ref={textareaRef}
             rows={1}
@@ -410,8 +637,44 @@ export function ChatView({ chat, models, taskModels, disabled, botChat }: ChatVi
             aria-label={t(taskMode ? "botChat.taskPlaceholder" : "botChat.messagePlaceholder")}
             placeholder={chat.streaming ? t("botChat.replying") : t(taskMode ? "botChat.taskPlaceholder" : "botChat.messagePlaceholder")}
             disabled={composerDisabled}
-            onChange={(e) => setDraft(e.target.value)}
+            onChange={(e) => {
+              setDraft(e.target.value);
+              syncSummonTrigger(e.target.value, e.target.selectionStart);
+            }}
+            onClick={(e) => syncSummonTrigger(e.currentTarget.value, e.currentTarget.selectionStart)}
+            onKeyUp={(e) => {
+              if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+                syncSummonTrigger(e.currentTarget.value, e.currentTarget.selectionStart);
+              }
+            }}
             onKeyDown={(e) => {
+              if (!bot && summonTrigger && summonCandidates.length > 0) {
+                if (e.key === "ArrowDown") {
+                  e.preventDefault();
+                  setSummonIndex((idx) => (idx + 1) % summonCandidates.length);
+                  return;
+                }
+                if (e.key === "ArrowUp") {
+                  e.preventDefault();
+                  setSummonIndex((idx) => (idx - 1 + summonCandidates.length) % summonCandidates.length);
+                  return;
+                }
+                if (e.key === "Enter" || e.key === "Tab") {
+                  e.preventDefault();
+                  const picked = summonCandidates[summonIndex] ?? summonCandidates[0];
+                  if (picked) applySummonExpert(picked);
+                  return;
+                }
+                if (e.key === "Escape") {
+                  e.preventDefault();
+                  setSummonTrigger(null);
+                  return;
+                }
+              } else if (!bot && summonTrigger && e.key === "Escape") {
+                e.preventDefault();
+                setSummonTrigger(null);
+                return;
+              }
               if (!shouldSendPrompt(e.nativeEvent, sendShortcut, draft)) return;
               e.preventDefault();
               void submit();

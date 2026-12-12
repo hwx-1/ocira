@@ -26,7 +26,7 @@ export const ProviderTypeSchema = z.enum([
 export type ProviderType = z.infer<typeof ProviderTypeSchema>;
 
 /** 支持 headless 调用（可接入模型池执行）的本机 CLI 种类 */
-export const LocalCliKindSchema = z.enum(["claude-code", "codex", "gemini-cli"]);
+export const LocalCliKindSchema = z.enum(["claude-code", "codex", "gemini-cli", "openclaw", "opencode"]);
 
 export type LocalCliKind = z.infer<typeof LocalCliKindSchema>;
 
@@ -70,7 +70,9 @@ export const EndpointExtraConfigSchema = z.object({
   bedrockSessionToken: z.string().optional(),
   /** local-cli 通道：CLI 种类与本机可执行文件绝对路径 */
   cliKind: LocalCliKindSchema.optional(),
-  cliPath: z.string().optional()
+  cliPath: z.string().optional(),
+  /** 本机 AI 应用/编辑器来源标识（如 ollama / lm-studio / openclaw / claude-code） */
+  localAppKind: z.string().optional()
 });
 
 export type EndpointExtraConfig = z.infer<typeof EndpointExtraConfigSchema>;
@@ -189,7 +191,7 @@ export type OfficialModelEntry = z.infer<typeof OfficialModelDirectorySchema>["d
 export interface TaskModelOption {
   id: string;
   displayName: string;
-  source: "official" | "byok";
+  source: "official" | "byok" | "local";
   actualModelName: string;
   /** 所属逻辑模型 id（待激活条目也带上，便于界面判断激活状态） */
   logicalModelId?: string;
@@ -241,6 +243,8 @@ export const ChatSendInputSchema = z.object({
   strict: z.boolean().default(false),
   /** 续接已有会话；缺省时 daemon 新建会话并在结果中返回 sessionId */
   sessionId: z.string().optional(),
+  /** 用户显式选择或 @ / 召唤的专家 ID；缺省时走默认普通对话，不注入任何专家提示词 */
+  expertId: z.string().min(1).optional(),
   /** Bot 对话拥有独立会话；普通对话省略。 */
   botId: z.string().min(1).optional(),
   /** 客户端用来识别早于 RPC 响应到达的流事件。 */
@@ -378,13 +382,45 @@ export const PROVIDER_PRESETS: ProviderPreset[] = [
 /** 本机 Agent CLI 登录/凭据状态（只回传状态与来源提示，绝不回传密钥本身） */
 export type LocalAgentAuthStatus = "logged_in" | "api_key" | "not_logged_in" | "unknown";
 
-/** 扫描到的单个本机 Agent CLI（Orca 式本地接入：复用用户电脑上的安装与配置） */
+/** 本机 AI 应用/编辑器分类 */
+export type LocalAppCategory = "editor" | "cli" | "desktop-app" | "local-service";
+
+/** 本机 AI 应用导入方式 */
+export type LocalAppImportMode = "local-cli" | "openai-local" | "detect-only";
+
+/** 在本机 AI 编辑器 / 应用中发现的单个模型 */
+export interface LocalDiscoveredModel {
+  /** 模型 ID，如 claude-sonnet-4-6 / gpt-5.4 / qwen2.5-coder:7b */
+  id: string;
+  /** 友好展示名（缺省用 id） */
+  label?: string;
+  /** 发现来源：config（本机配置读取）/ service（本地 HTTP 服务探测）/ catalog（应用常见内置模型） */
+  origin: "config" | "service" | "catalog";
+  /** 是否为该应用当前的默认模型 */
+  isDefault?: boolean;
+  /** 是否已导入到平台模型池 */
+  imported?: boolean;
+  /** 已导入时对应的逻辑模型 ID */
+  logicalModelId?: string;
+  /** 已导入时对应的物理通道 ID */
+  endpointId?: string;
+  /** 若走本地 OpenAI 兼容服务（如 Ollama / LM Studio / OpenClaw 网关），附带 baseUrl */
+  baseUrl?: string;
+  /** 本地服务对应的协议类型 */
+  providerType?: ProviderType;
+}
+
+/** 扫描到的单个本机 AI 编辑器 / 桌面应用 / CLI（Orca 式本地接入：复用用户电脑上的安装与配置） */
 export interface LocalAgentInfo {
-  /** 稳定标识：claude-code / codex / gemini-cli / qwen-code / aider / opencode / ollama */
+  /** 稳定标识：claude-code / codex / trae / doubao / antigravity / openclaw / cursor / windsurf / gemini-cli / opencode / ollama / lm-studio 等 */
   kind: string;
   label: string;
+  /** 应用分类：AI 编辑器 / CLI / 桌面应用 / 本地服务 */
+  category?: LocalAppCategory;
   installed: boolean;
   binPath?: string;
+  /** 桌面端 .app 或可执行安装路径 */
+  appPath?: string;
   version?: string;
   authStatus: LocalAgentAuthStatus;
   /** 凭据来源提示，如 "ChatGPT 订阅登录（~/.codex/auth.json）" */
@@ -393,10 +429,20 @@ export interface LocalAgentInfo {
   defaultModel?: string;
   /** 命中的配置文件路径（仅展示，不含内容） */
   configPaths: string[];
-  /** 是否支持 headless 接入模型池执行（false 的仅展示检测结果） */
+  /** 是否支持直接导入到模型池执行（false 的仅展示检测结果与模型列表） */
   importable: boolean;
-  /** 已接入模型池时对应的逻辑模型 ID */
+  /** 导入方式：local-cli（无头 CLI）/ openai-local（本地 OpenAI 兼容服务）/ detect-only（仅识别） */
+  importMode?: LocalAppImportMode;
+  /** 导入方式说明或引导提示 */
+  importHint?: string;
+  /** 本地 HTTP 服务地址（Ollama / LM Studio / OpenClaw Gateway 等） */
+  baseUrl?: string;
+  /** 该应用识别到的所有可用模型列表 */
+  models?: LocalDiscoveredModel[];
+  /** 已接入模型池时对应的默认逻辑模型 ID */
   logicalModelId?: string;
+  /** 该应用已导入的通道 ID 列表 */
+  importedEndpointIds?: string[];
 }
 
 export interface LocalScanResult {
@@ -406,12 +452,63 @@ export interface LocalScanResult {
   agents: LocalAgentInfo[];
 }
 
-/** 一键接入：把扫描到的本机 CLI 注册为逻辑模型 + local-cli 通道 */
-export const ImportLocalAgentInputSchema = z.object({
-  kind: LocalCliKindSchema,
-  binPath: z.string().min(1),
-  /** 实际模型名；缺省或 "default" 表示沿用该 CLI 自身配置的默认模型 */
-  model: z.string().optional()
-});
+/** 一键接入：把扫描到的本机 CLI 或本地模型服务（Ollama / LM Studio / OpenClaw 等）注册为逻辑模型 + 通道 */
+export const ImportLocalAgentInputSchema = z
+  .object({
+    /** 应用标识，如 claude-code / codex / gemini-cli / openclaw / opencode / ollama / lm-studio */
+    kind: z.string().min(1).max(64),
+    /** 导入模式（缺省自动根据 binPath / baseUrl 推断） */
+    importMode: z.enum(["local-cli", "openai-local"]).optional(),
+    /** local-cli 模式下的本机可执行文件路径 */
+    binPath: z.string().optional(),
+    /** openai-local 模式下的本地服务地址（如 http://127.0.0.1:11434/v1） */
+    baseUrl: z.string().optional(),
+    /** openai-local 可选 API Key（默认 "local"） */
+    apiKey: z.string().optional(),
+    /** 实际模型名；缺省或 "default" 表示沿用该 CLI 自身配置的默认模型 */
+    model: z.string().optional(),
+    /** 展示名（选填，缺省自动拼接应用名 + 模型名） */
+    displayName: z.string().max(128).optional()
+  })
+  .superRefine((val, ctx) => {
+    const mode = val.importMode ?? (val.baseUrl?.trim() ? "openai-local" : "local-cli");
+    if (mode === "local-cli") {
+      if (!LocalCliKindSchema.safeParse(val.kind).success) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `暂不支持以 local-cli 模式导入: ${val.kind}`
+        });
+      }
+      if (!val.binPath?.trim()) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: "local-cli 模式必须提供 binPath（本机 CLI 可执行文件路径）"
+        });
+      }
+    } else {
+      if (!val.baseUrl?.trim()) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: "openai-local 模式必须提供 baseUrl（本地服务地址）"
+        });
+      }
+      if (!val.model?.trim()) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: "openai-local 模式必须提供 model（模型 ID）"
+        });
+      }
+    }
+  });
 
 export type ImportLocalAgentInput = z.input<typeof ImportLocalAgentInputSchema>;
+
+/** 取消导入：从模型池移除已导入的本机应用模型 */
+export const UnimportLocalAgentInputSchema = z.object({
+  endpointId: z.string().min(1).optional(),
+  logicalModelId: z.string().min(1).optional()
+}).refine((v) => Boolean(v.endpointId || v.logicalModelId), {
+  message: "必须提供 endpointId 或 logicalModelId"
+});
+
+export type UnimportLocalAgentInput = z.input<typeof UnimportLocalAgentInputSchema>;

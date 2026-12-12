@@ -17,11 +17,19 @@ export const BUILTIN_SYSTEM_TOOL_NAMES = [
   "worker.message",
   "worker.inbox",
   "worker.wait",
+  "agent.create",
+  "agent.publishTask",
+  "agent.reportProgress",
+  "agent.boardStatus",
+  "agent.waitTasks",
+  "agent.destroy",
   "computer.screenshot",
   "computer.click",
   "computer.type",
   "computer.keys",
-  "computer.scroll"
+  "computer.scroll",
+  "browser.open",
+  "browser.fetch"
 ] as const;
 
 export const BuiltinSystemToolNameSchema = z.enum(BUILTIN_SYSTEM_TOOL_NAMES);

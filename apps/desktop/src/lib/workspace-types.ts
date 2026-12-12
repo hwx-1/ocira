@@ -58,6 +58,49 @@ export interface NodeState {
   expertId: string;
   status: DagNodeStatus;
   output: string;
+  /** 模型正式输出正文（不含系统状态横幅；用于任务完成后的最终结果展示） */
+  resultText: string;
+  /** 模型思考过程（reasoning 流） */
+  thinking: string;
+  /** 阶段性进展记录（工具调用等实时汇报） */
+  phases: string[];
+  /** 认领该任务时的具体执行指令与验收标准 */
+  instruction?: string;
+  /** 前置依赖的节点 ID 列表 */
+  dependsOn?: string[];
+  /** 是否为验证步骤（测试 / 编译 / 审计） */
+  isVerificationStep?: boolean;
+  /** 节点首次进入 running 时的时间戳 */
+  startedAt?: number;
+  /** 节点完成或失败时的时间戳 */
+  completedAt?: number;
+  /** 最近一次事件更新时间戳 */
+  updatedAt?: number;
+}
+
+const SYSTEM_NODE_RE = /^(?:r\d+_)?(?:planner|summary|orchestrator(?:-.*)?)$/;
+const STATUS_BANNER_LINE_RE =
+  /^\s*(?:🧠\s*\[主控强模型\]|📋\s*\[计划生成完毕\]|🧭\s*\[路由纠正\]|▶\s*\[启动节点\s|✅\s*\[节点完成\s|🏁\s*\[DAG 编排流水线|⚠️\s*(?:\[验证未通过\]|前置依赖节点执行失败)|⏹\s*(?:\[节点已取消\s|\[任务已取消\]|任务已取消)|❌\s*(?:\[节点执行异常\s|\[编排器异常\]|\[本轮全部节点失败\])|🔄\s*\[触发自动修复闭环\]|🛑\s*(?:\[自愈终止\]|\[无法自动修复\])|⏸\s*\[计划已驳回).*$/;
+
+/** 判断是否为系统编排控制节点（规划 / 汇总 / 异常），而非业务专家产出节点 */
+export function isSystemNodeId(nodeId: string): boolean {
+  return SYSTEM_NODE_RE.test(nodeId);
+}
+
+/** 清理历史任务 output 中混入的系统状态横幅，还原纯净正文 */
+export function stripStatusBanners(raw: string): string {
+  return raw
+    .split("\n")
+    .filter((line) => !STATUS_BANNER_LINE_RE.test(line))
+    .join("\n")
+    .trim();
+}
+
+/** 获取节点的纯净正文输出（优先新字段 resultText，兼容历史任务回放） */
+export function getNodeResultText(node: NodeState): string {
+  const direct = node.resultText.trim();
+  if (direct) return direct;
+  return stripStatusBanners(node.output);
 }
 
 export type TimelineItem =
@@ -88,6 +131,74 @@ export interface WorktreeView {
   hasChanges?: boolean;
 }
 
+export interface EphemeralAgentView {
+  id: string;
+  name: string;
+  role: "lead" | "worker";
+  parentAgentId: string;
+  depth: number;
+  capabilities: string[];
+  status: "idle" | "busy" | "destroyed";
+}
+
+export interface EphemeralProgressView {
+  phase: string;
+  summary: string;
+  percent?: number;
+}
+
+export interface EphemeralBoardTaskView {
+  id: string;
+  title: string;
+  publisherAgentId: string;
+  assigneeAgentId?: string;
+  dependsOn: string[];
+  status: "open" | "claimed" | "running" | "completed" | "failed" | "cancelled";
+  claimedByAgentId?: string;
+  claimedByName?: string;
+  progress: EphemeralProgressView[];
+  outputSummary?: string;
+  error?: string;
+}
+
+export interface EphemeralSwarmView {
+  agents: EphemeralAgentView[];
+  tasks: EphemeralBoardTaskView[];
+  destroyed: boolean;
+  destroyedCount: number;
+  destroyReason?: string;
+}
+
+export interface ComputerActionEntry {
+  actionId: string;
+  taskId: string;
+  actionType: string;
+  status: "awaiting_approval" | "running" | "completed" | "failed";
+  frontApp: string;
+  summary: string;
+  reason?: string;
+  x?: number;
+  y?: number;
+  text?: string;
+  keys?: string;
+  direction?: "up" | "down";
+  amount?: number;
+  logicalWidth?: number;
+  logicalHeight?: number;
+  screenshotDataUrl?: string;
+  description?: string;
+  error?: string;
+  timestamp: number;
+}
+
+export interface ComputerFrameSnapshot {
+  dataUrl: string;
+  logicalWidth: number;
+  logicalHeight: number;
+  frontApp: string;
+  capturedAt: number;
+}
+
 export interface TaskDetail {
   items: TimelineItem[];
   nodes: Record<string, NodeState>;
@@ -95,6 +206,8 @@ export interface TaskDetail {
   loaded: boolean;
   finished?: "completed" | "failed" | "cancelled";
   worktree?: WorktreeView;
+  swarm?: EphemeralSwarmView;
+  computerActions?: ComputerActionEntry[];
 }
 
 export function emptyDetail(loaded = false): TaskDetail {
@@ -120,7 +233,19 @@ export function applyTaskEvent(detail: TaskDetail, ev: Record<string, unknown>):
       const plan = ev.plan as DagExecutionPlan;
       next.items.push({ kind: "plan", plan });
       for (const n of plan.nodes) {
-        next.nodes[n.id] = { nodeId: n.id, title: n.title, expertId: n.expertId, status: "pending", output: "" };
+        next.nodes[n.id] = {
+          nodeId: n.id,
+          title: n.title,
+          expertId: n.expertId,
+          status: "pending",
+          output: "",
+          resultText: "",
+          thinking: "",
+          phases: [],
+          instruction: n.instruction || "",
+          dependsOn: Array.isArray(n.dependsOn) ? [...n.dependsOn] : [],
+          isVerificationStep: Boolean(n.isVerificationStep)
+        };
         next.items.push({ kind: "node", nodeId: n.id });
       }
       break;
@@ -128,15 +253,165 @@ export function applyTaskEvent(detail: TaskDetail, ev: Record<string, unknown>):
     case "dag.node_update": {
       const nodeId = String(ev.nodeId);
       const prev = next.nodes[nodeId];
+      const outputChunk = typeof ev.outputChunk === "string" ? ev.outputChunk : "";
+      const chunkKind = typeof ev.chunkKind === "string" ? ev.chunkKind : undefined;
+      const thinkingChunk = typeof ev.thinkingChunk === "string" ? ev.thinkingChunk : "";
+      const phase = typeof ev.phase === "string" ? ev.phase.trim() : "";
+      const prevPhases = prev?.phases ?? [];
+      const phases = phase && prevPhases[prevPhases.length - 1] !== phase
+        ? [...prevPhases, phase]
+        : prevPhases;
+      const appendToResult =
+        chunkKind === "text" ||
+        (chunkKind === undefined && outputChunk.length > 0 && !STATUS_BANNER_LINE_RE.test(outputChunk.trim()));
+      const nextStatus = ev.status as DagNodeStatus;
+      const ts = typeof ev.timestamp === "number" ? ev.timestamp : Date.now();
+      const startedAt = prev?.startedAt ?? (nextStatus === "running" ? ts : undefined);
+      const completedAt =
+        nextStatus === "completed" || nextStatus === "failed"
+          ? (prev?.completedAt ?? ts)
+          : prev?.completedAt;
       const node: NodeState = {
         nodeId,
         title: typeof ev.title === "string" && ev.title ? ev.title : prev?.title ?? nodeId,
         expertId: String(ev.expertId ?? prev?.expertId ?? ""),
-        status: ev.status as DagNodeStatus,
-        output: (prev?.output ?? "") + (typeof ev.outputChunk === "string" ? ev.outputChunk : "")
+        status: nextStatus,
+        output: (prev?.output ?? "") + outputChunk,
+        resultText: (prev?.resultText ?? "") + (appendToResult ? outputChunk : ""),
+        thinking: (prev?.thinking ?? "") + thinkingChunk,
+        phases,
+        instruction: prev?.instruction,
+        dependsOn: prev?.dependsOn,
+        isVerificationStep: prev?.isVerificationStep,
+        startedAt,
+        completedAt,
+        updatedAt: ts
       };
       next.nodes[nodeId] = node;
       if (!prev) next.items.push({ kind: "node", nodeId });
+      break;
+    }
+    case "ephemeral.agent_created": {
+      const cur = next.swarm ?? { agents: [], tasks: [], destroyed: false, destroyedCount: 0 };
+      const agentId = String(ev.agentId ?? "");
+      if (agentId && !cur.agents.some((a) => a.id === agentId)) {
+        next.swarm = {
+          ...cur,
+          agents: [
+            ...cur.agents,
+            {
+              id: agentId,
+              name: String(ev.name ?? agentId),
+              role: ev.role === "lead" ? "lead" : "worker",
+              parentAgentId: String(ev.parentAgentId ?? ""),
+              depth: Number(ev.depth ?? 1),
+              capabilities: Array.isArray(ev.capabilities) ? ev.capabilities.map(String) : [],
+              status: "idle"
+            }
+          ]
+        };
+      }
+      break;
+    }
+    case "ephemeral.task_published": {
+      const cur = next.swarm ?? { agents: [], tasks: [], destroyed: false, destroyedCount: 0 };
+      const boardTaskId = String(ev.boardTaskId ?? "");
+      if (boardTaskId && !cur.tasks.some((t) => t.id === boardTaskId)) {
+        next.swarm = {
+          ...cur,
+          tasks: [
+            ...cur.tasks,
+            {
+              id: boardTaskId,
+              title: String(ev.title ?? boardTaskId),
+              publisherAgentId: String(ev.publisherAgentId ?? ""),
+              assigneeAgentId: typeof ev.assigneeAgentId === "string" ? ev.assigneeAgentId : undefined,
+              dependsOn: Array.isArray(ev.dependsOn) ? ev.dependsOn.map(String) : [],
+              status: "open",
+              progress: []
+            }
+          ]
+        };
+      }
+      break;
+    }
+    case "ephemeral.task_claimed": {
+      const cur = next.swarm;
+      if (!cur) break;
+      const boardTaskId = String(ev.boardTaskId ?? "");
+      const agentId = String(ev.agentId ?? "");
+      const agentName = String(ev.agentName ?? agentId);
+      next.swarm = {
+        ...cur,
+        agents: cur.agents.map((a) => (a.id === agentId ? { ...a, status: "busy" } : a)),
+        tasks: cur.tasks.map((t) =>
+          t.id === boardTaskId
+            ? { ...t, status: "running", claimedByAgentId: agentId, claimedByName: agentName }
+            : t
+        )
+      };
+      break;
+    }
+    case "ephemeral.progress": {
+      const cur = next.swarm;
+      if (!cur) break;
+      const boardTaskId = String(ev.boardTaskId ?? "");
+      const entry: EphemeralProgressView = {
+        phase: String(ev.phase ?? "进展"),
+        summary: String(ev.summary ?? ""),
+        percent: typeof ev.percent === "number" ? ev.percent : undefined
+      };
+      next.swarm = {
+        ...cur,
+        tasks: cur.tasks.map((t) =>
+          t.id === boardTaskId ? { ...t, progress: [...t.progress, entry] } : t
+        )
+      };
+      break;
+    }
+    case "ephemeral.task_finished": {
+      const cur = next.swarm;
+      if (!cur) break;
+      const boardTaskId = String(ev.boardTaskId ?? "");
+      const agentId = String(ev.agentId ?? "");
+      const status = (ev.status === "completed" || ev.status === "failed" || ev.status === "cancelled")
+        ? ev.status
+        : "completed";
+      next.swarm = {
+        ...cur,
+        agents: cur.agents.map((a) => (a.id === agentId && a.status !== "destroyed" ? { ...a, status: "idle" } : a)),
+        tasks: cur.tasks.map((t) =>
+          t.id === boardTaskId
+            ? {
+                ...t,
+                status,
+                outputSummary: typeof ev.outputSummary === "string" ? ev.outputSummary : t.outputSummary,
+                error: typeof ev.error === "string" ? ev.error : t.error
+              }
+            : t
+        )
+      };
+      break;
+    }
+    case "ephemeral.agent_destroyed": {
+      const cur = next.swarm;
+      if (!cur) break;
+      const agentId = String(ev.agentId ?? "");
+      next.swarm = {
+        ...cur,
+        agents: cur.agents.map((a) => (a.id === agentId ? { ...a, status: "destroyed" } : a))
+      };
+      break;
+    }
+    case "ephemeral.swarm_destroyed": {
+      const cur = next.swarm ?? { agents: [], tasks: [], destroyed: false, destroyedCount: 0 };
+      next.swarm = {
+        ...cur,
+        agents: cur.agents.map((a) => ({ ...a, status: "destroyed" })),
+        destroyed: true,
+        destroyedCount: Number(ev.destroyedCount ?? cur.agents.length),
+        destroyReason: typeof ev.reason === "string" ? ev.reason : undefined
+      };
       break;
     }
     case "pty.stdout": {
@@ -255,6 +530,38 @@ export function applyTaskEvent(detail: TaskDetail, ev: Record<string, unknown>):
     case "worktree.discarded": {
       if (next.worktree) next.worktree = { ...next.worktree, state: "discarded" };
       next.items.push({ kind: "worktree", action: "discarded", branch: String(ev.branch ?? "") });
+      break;
+    }
+    case "computer.action": {
+      const actionId = String(ev.actionId ?? `ca_${Date.now()}`);
+      const prevList = next.computerActions ?? [];
+      const prevIdx = prevList.findIndex((a) => a.actionId === actionId);
+      const prev = prevIdx >= 0 ? prevList[prevIdx] : undefined;
+      const entry: ComputerActionEntry = {
+        actionId,
+        taskId: String(ev.taskId ?? prev?.taskId ?? ""),
+        actionType: String(ev.actionType ?? prev?.actionType ?? "computer.action"),
+        status: (ev.status as ComputerActionEntry["status"]) ?? prev?.status ?? "running",
+        frontApp: String(ev.frontApp ?? prev?.frontApp ?? ""),
+        summary: String(ev.summary ?? prev?.summary ?? ""),
+        reason: typeof ev.reason === "string" ? ev.reason : prev?.reason,
+        x: typeof ev.x === "number" ? ev.x : prev?.x,
+        y: typeof ev.y === "number" ? ev.y : prev?.y,
+        text: typeof ev.text === "string" ? ev.text : prev?.text,
+        keys: typeof ev.keys === "string" ? ev.keys : prev?.keys,
+        direction: ev.direction === "up" || ev.direction === "down" ? ev.direction : prev?.direction,
+        amount: typeof ev.amount === "number" ? ev.amount : prev?.amount,
+        logicalWidth: typeof ev.logicalWidth === "number" ? ev.logicalWidth : prev?.logicalWidth,
+        logicalHeight: typeof ev.logicalHeight === "number" ? ev.logicalHeight : prev?.logicalHeight,
+        screenshotDataUrl: typeof ev.screenshotDataUrl === "string" ? ev.screenshotDataUrl : prev?.screenshotDataUrl,
+        description: typeof ev.description === "string" ? ev.description : prev?.description,
+        error: typeof ev.error === "string" ? ev.error : prev?.error,
+        timestamp: typeof ev.timestamp === "number" ? ev.timestamp : Date.now()
+      };
+      const updated = prevIdx >= 0
+        ? prevList.map((a, i) => (i === prevIdx ? entry : a))
+        : [...prevList.slice(-39), entry];
+      next.computerActions = updated;
       break;
     }
     case "task.finished": {

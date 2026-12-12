@@ -6,6 +6,239 @@
 export type BotApprovalMode = "manual" | "policy";
 export type BotFileKind = "SOUL.md" | "MEMORY.md";
 export type BotTriggerType = "manual" | "schedule" | "webhook";
+export type BotTemplateCategory = "coding" | "releases" | "support" | "planning" | "ops" | "personal";
+
+/** 新建 Bot 首次对话的系统启动消息前缀；UI 会将其渲染为友好的初始化提示条。 */
+export const BOT_CREATED_KICKOFF = "MyAgent: you were just created. Start your first-run setup.";
+
+export function isBotCreatedKickoff(text: string): boolean {
+  return text.trim().startsWith(BOT_CREATED_KICKOFF);
+}
+
+export interface BotTemplateSkill {
+  id: string;
+  name: string;
+  line: string;
+  content: string;
+}
+
+export interface BotTemplateScheduleDraft {
+  id: string;
+  name: string;
+  when: string;
+  what: string;
+  /** 5 段 cron 或 hourly/daily/weekdays/weekly 预设 */
+  schedule: string;
+  prompt: string;
+  isolation?: "worktree" | "local";
+}
+
+export interface BotTemplateEventDraft {
+  id: string;
+  name: string;
+  source: string;
+  event: string;
+  prompt: string;
+  webhookFilter?: BotWebhookFilter;
+}
+
+export interface BotTemplate {
+  id: string;
+  category: BotTemplateCategory;
+  name: string;
+  line: string;
+  firstChat: string;
+  avatar: string;
+  accentColor: string;
+  expertId: string;
+  watches: string;
+  does: string;
+  reports: string;
+  connectors: string[];
+  skills: BotTemplateSkill[];
+  schedules: BotTemplateScheduleDraft[];
+  events: BotTemplateEventDraft[];
+  example: string[];
+}
+
+export interface BotSkillView {
+  id: string;
+  name: string;
+  path: string;
+  content: string;
+  updatedAt: number;
+}
+
+export interface BotMemoryTopicView {
+  topic: string;
+  title: string;
+  path: string;
+  content: string;
+  summary: string;
+  updatedAt: number;
+}
+
+/**
+ * 可安全分享/迁移的 Bot 配置包。
+ * 绝不包含私人 MEMORY.md、memory/*、Webhook Token/签名密钥或本机绝对路径。
+ */
+export interface BotPackageBundle {
+  version: 1;
+  exportedAt: number;
+  name: string;
+  avatar: string;
+  accentColor?: string | null;
+  expertId: string;
+  persona: string;
+  approvalMode: BotApprovalMode;
+  soul: string;
+  skills: Array<{
+    id: string;
+    content: string;
+  }>;
+  automations: Array<{
+    name: string;
+    prompt: string;
+    triggerType: BotTriggerType;
+    isolation: "worktree" | "local";
+    schedule: string | null;
+    timezone: string;
+    webhookFilter: BotWebhookFilter;
+    requireSignature: boolean;
+  }>;
+}
+
+export interface ImportBotBundleInput {
+  bundle: BotPackageBundle;
+  name?: string;
+  projectPath?: string | null;
+}
+
+export type BotChatActionProposal =
+  | {
+      type: "update_soul";
+      title?: string;
+      summary?: string;
+      content: string;
+    }
+  | {
+      type: "append_memory";
+      title?: string;
+      summary?: string;
+      entry: string;
+    }
+  | {
+      type: "save_topic_memory";
+      title?: string;
+      summary?: string;
+      topic: string;
+      content: string;
+    }
+  | {
+      type: "enable_automation";
+      title?: string;
+      summary?: string;
+      automationId: string;
+      enabled?: boolean;
+    }
+  | {
+      type: "create_automation";
+      title?: string;
+      summary?: string;
+      name: string;
+      prompt: string;
+      triggerType: BotTriggerType;
+      schedule?: string | null;
+      isolation?: "worktree" | "local";
+      enabled?: boolean;
+    };
+
+const BOT_ACTION_FENCE_RE = /```myagent-bot-action\s*\n([\s\S]*?)```/g;
+
+function normalizeProposal(raw: unknown): BotChatActionProposal | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const type = typeof obj.type === "string" ? obj.type.trim() : "";
+  const title = typeof obj.title === "string" ? obj.title.trim() : undefined;
+  const summary = typeof obj.summary === "string" ? obj.summary.trim() : undefined;
+
+  if (type === "update_soul" && typeof obj.content === "string" && obj.content.trim()) {
+    return { type, title, summary, content: obj.content.trim() };
+  }
+  if (type === "append_memory" && typeof obj.entry === "string" && obj.entry.trim()) {
+    return { type, title, summary, entry: obj.entry.trim() };
+  }
+  if (
+    type === "save_topic_memory" &&
+    typeof obj.topic === "string" &&
+    obj.topic.trim() &&
+    typeof obj.content === "string" &&
+    obj.content.trim()
+  ) {
+    return { type, title, summary, topic: obj.topic.trim(), content: obj.content.trim() };
+  }
+  if (type === "enable_automation" && typeof obj.automationId === "string" && obj.automationId.trim()) {
+    return {
+      type,
+      title,
+      summary,
+      automationId: obj.automationId.trim(),
+      enabled: obj.enabled !== false
+    };
+  }
+  if (
+    type === "create_automation" &&
+    typeof obj.name === "string" &&
+    obj.name.trim() &&
+    typeof obj.prompt === "string" &&
+    obj.prompt.trim()
+  ) {
+    const triggerType: BotTriggerType =
+      obj.triggerType === "schedule" || obj.triggerType === "webhook" ? obj.triggerType : "manual";
+    return {
+      type,
+      title,
+      summary,
+      name: obj.name.trim(),
+      prompt: obj.prompt.trim(),
+      triggerType,
+      schedule: typeof obj.schedule === "string" ? obj.schedule.trim() : null,
+      isolation: obj.isolation === "local" ? "local" : "worktree",
+      enabled: obj.enabled !== false
+    };
+  }
+  return null;
+}
+
+/** 从 Bot 回复文本中提取结构化操作提案，并剥离原始 JSON 代码块以便展示为交互卡片。 */
+export function extractBotActionProposals(text: string): {
+  cleanText: string;
+  proposals: BotChatActionProposal[];
+} {
+  if (!text.includes("```myagent-bot-action")) return { cleanText: text, proposals: [] };
+  const proposals: BotChatActionProposal[] = [];
+  const cleanText = text
+    .replace(BOT_ACTION_FENCE_RE, (full, body: string) => {
+      try {
+        const parsed = JSON.parse(body.trim()) as unknown;
+        const list = Array.isArray(parsed) ? parsed : [parsed];
+        let matched = 0;
+        for (const item of list) {
+          const proposal = normalizeProposal(item);
+          if (proposal) {
+            proposals.push(proposal);
+            matched += 1;
+          }
+        }
+        return matched > 0 ? "" : full;
+      } catch {
+        return full;
+      }
+    })
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+  return { cleanText, proposals };
+}
 export type BotRunStatus =
   | "queued"
   | "running"
@@ -139,6 +372,20 @@ export interface CreateBotInput {
   projectPath?: string | null;
   enabled?: boolean;
   approvalMode?: BotApprovalMode;
+  /** 可选：基于内置模板创建时传入模板 ID */
+  templateId?: string | null;
+  /** 结构化职责摘要（写入初始 SOUL.md） */
+  watches?: string;
+  does?: string;
+  reports?: string;
+  /** 从模板保留的技能 ID 列表；省略表示全部保留 */
+  keepSkills?: string[];
+  /** 是否自动创建模板附带的定时自动化（默认关闭状态，安全可控） */
+  createSchedules?: boolean;
+  /** 是否自动创建模板附带的 Webhook/事件自动化（默认关闭状态） */
+  createEvents?: boolean;
+  /** Bot 视觉主题色带（写入 bot.json） */
+  accentColor?: string;
 }
 
 export interface UpdateBotInput {

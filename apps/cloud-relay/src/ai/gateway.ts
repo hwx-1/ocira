@@ -405,20 +405,20 @@ export class AiGateway {
       res.off("close", onClose);
     }
 
-    // 落库模式下保存助手回答（流结束后异步写入，不拖慢客户端收尾）
+    // 落库模式下先落库助手回答再结束响应，避免客户端紧接着切换会话拉历史时竞态漏消息；记忆提炼保持异步
     const replyText = usage.text ?? "";
     if (persist && conversationId && status === "ok" && replyText.trim()) {
       const targetConversation = conversationId;
-      void this.chat
-        .appendMessage(identity.userId, targetConversation, {
+      try {
+        await this.chat.appendMessage(identity.userId, targetConversation, {
           role: "assistant",
           content: replyText,
           modelId: model.id
-        })
-        .then(() => this.maybeExtractMemories(identity.userId, targetConversation))
-        .catch((err: unknown) => {
-          console.warn("[CloudRelay] 对话落库失败:", err instanceof Error ? err.message : err);
         });
+        void this.maybeExtractMemories(identity.userId, targetConversation);
+      } catch (err) {
+        console.warn("[CloudRelay] 对话落库失败:", err instanceof Error ? err.message : err);
+      }
     }
 
     if (res.destroyed) return;

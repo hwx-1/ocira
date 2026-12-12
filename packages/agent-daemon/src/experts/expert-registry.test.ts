@@ -158,6 +158,28 @@ routingTriggers: [历史触发词]
     })).toThrow(/只能包含/);
     expect(() => ExpertConfigSchema.parse({ id: "x", name: "x", systemPrompt: "" })).toThrow();
   });
+
+  it("专家默认仅手动调用，只有显式设为 auto 时才进入自动路由列表", () => {
+    expect(registry.listExperts().every((expert) => expert.invocationMode === "manual")).toBe(true);
+    expect(registry.listAutoRoutableExperts()).toEqual([]);
+
+    const saved = registry.saveExpert({
+      id: "expert-auto-optin",
+      name: "自动路由测试专家",
+      description: "显式允许自动路由",
+      domain: "engineering",
+      skills: ["性能优化"],
+      capabilities: ["read", "code"],
+      verification: [],
+      invocationMode: "auto",
+      systemPrompt: "你是性能优化专家。"
+    });
+    expect(saved.invocationMode).toBe("auto");
+    expect(registry.listAutoRoutableExperts().map((e) => e.id)).toEqual(["expert-auto-optin"]);
+
+    registry.reload();
+    expect(registry.getExpert("expert-auto-optin")?.invocationMode).toBe("auto");
+  });
 });
 
 describe("expert routing", () => {

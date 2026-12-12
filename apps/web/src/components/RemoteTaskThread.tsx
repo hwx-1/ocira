@@ -1,0 +1,852 @@
+"use client";
+
+import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  ArrowDown,
+  ArrowLeft,
+  Brain,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  CircleAlert,
+  CircleCheck,
+  CircleSlash,
+  FileImage,
+  GitBranch,
+  Loader2,
+  RotateCw,
+  Send,
+  ShieldAlert,
+  Sparkles,
+  Square,
+  Terminal
+} from "lucide-react";
+import { MarkdownMessage } from "@/components/MarkdownMessage";
+import { Button } from "@/components/ui/button";
+import type { PendingApproval, RemoteTask } from "@/lib/remote-client";
+import {
+  extractTurnError,
+  extractTurnResult,
+  groupTimelineTurns,
+  isSystemNodeId,
+  type TaskTimelineState,
+  type TimelineItem,
+  type TimelineNode,
+  type TimelineTurnGroup
+} from "@/lib/remote-task-timeline";
+
+interface RemoteTaskThreadProps {
+  task: RemoteTask;
+  timeline: TaskTimelineState;
+  approvals: PendingApproval[];
+  peerOnline: boolean;
+  loadingHistory: boolean;
+  loadingOlder: boolean;
+  hasMore: boolean;
+  busy: boolean;
+  onBack: () => void;
+  onRefresh: () => void;
+  onLoadOlder: () => void;
+  onFollowUp: (prompt: string) => Promise<void>;
+  onCancel: () => Promise<void>;
+  onResolveApproval: (approvalId: string, approved: boolean, feedback?: string) => Promise<void>;
+}
+
+function baseName(filePath: string): string {
+  const parts = filePath.replace(/\/+$/, "").split("/");
+  return parts[parts.length - 1] || filePath;
+}
+
+function statusLabel(status: string): string {
+  switch (status) {
+    case "running":
+      return "执行中";
+    case "queued":
+      return "排队中";
+    case "completed":
+      return "已完成";
+    case "failed":
+      return "失败";
+    case "cancelled":
+      return "已取消";
+    case "interrupted":
+      return "已中断";
+    default:
+      return status;
+  }
+}
+
+function resolveNode(timeline: TaskTimelineState, round: number, nodeId: string): TimelineNode | undefined {
+  return (
+    timeline.nodes[`${round}:${nodeId}`] ??
+    Object.values(timeline.nodes).find((entry) => entry.id === nodeId && entry.round === round)
+  );
+}
+
+/**
+ * Qoder / Codex 风格远程任务对话视图（适配手机浏览器与桌面浏览器）：
+ * - 完整展示多轮对话、可折叠思考与执行过程（实时思考流、阶段进展、节点输出）、待审批卡片与 Markdown 最终回答；
+ * - 底部支持随时追问续聊（task.followUp）。
+ */
+export function RemoteTaskThread({
+  task,
+  timeline,
+  approvals,
+  peerOnline,
+  loadingHistory,
+  loadingOlder,
+  hasMore,
+  busy,
+  onBack,
+  onRefresh,
+  onLoadOlder,
+  onFollowUp,
+  onCancel,
+  onResolveApproval
+}: RemoteTaskThreadProps) {
+  const [prompt, setPrompt] = useState("");
+  const [sending, setSending] = useState(false);
+  const [jumpVisible, setJumpVisible] = useState(false);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const pinnedRef = useRef(true);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+
+  const isActive = task.status === "running" || task.status === "queued";
+  const taskApprovals = useMemo(
+    () => approvals.filter((a) => a.taskId === task.id),
+    [approvals, task.id]
+  );
+  const pendingById = useMemo(
+    () => new Map(taskApprovals.map((a) => [a.approvalId, a])),
+    [taskApprovals]
+  );
+  const turns = useMemo(
+    () => groupTimelineTurns(task.prompt, timeline.items),
+    [task.prompt, timeline.items]
+  );
+
+  const handleScroll = () => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const pinned = el.scrollHeight - el.scrollTop - el.clientHeight < 96;
+    pinnedRef.current = pinned;
+    setJumpVisible(!pinned);
+  };
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (el && pinnedRef.current) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [timeline]);
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+    pinnedRef.current = true;
+    setJumpVisible(false);
+  }, [task.id]);
+
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(el.scrollHeight, 140)}px`;
+  }, [prompt]);
+
+  const jumpToBottom = () => {
+    const el = scrollRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+    pinnedRef.current = true;
+    setJumpVisible(false);
+  };
+
+  const handleSubmit = async () => {
+    const text = prompt.trim();
+    if (!text || sending || !peerOnline) return;
+    setSending(true);
+    try {
+      await onFollowUp(text);
+      setPrompt("");
+      pinnedRef.current = true;
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const displayedTitle = task.title?.trim() || task.prompt;
+
+  return (
+    <div className="flex h-dvh flex-col bg-background text-foreground">
+      {/* 顶部栏 */}
+      <header className="flex shrink-0 items-center gap-2 border-b border-border bg-background/95 px-3 py-2.5 backdrop-blur">
+        <Button size="sm" variant="ghost" onClick={onBack} aria-label="返回任务列表" className="h-8 w-8 shrink-0 p-0">
+          <ArrowLeft className="h-4 w-4" />
+        </Button>
+        <div className="min-w-0 flex-1">
+          <div className="truncate text-sm font-semibold">{displayedTitle}</div>
+          <div className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
+            <span
+              className={`inline-block h-1.5 w-1.5 rounded-full ${
+                isActive ? "animate-pulse bg-emerald-500" : task.status === "failed" ? "bg-destructive" : "bg-muted-foreground/60"
+              }`}
+            />
+            <span>{statusLabel(task.status)}</span>
+            {task.workspacePath && (
+              <>
+                <span>·</span>
+                <span className="truncate">{baseName(task.workspacePath)}</span>
+              </>
+            )}
+            {task.branchName && (
+              <>
+                <span>·</span>
+                <span className="truncate font-mono">{task.branchName}</span>
+              </>
+            )}
+          </div>
+        </div>
+        <Button
+          size="sm"
+          variant="ghost"
+          onClick={onRefresh}
+          disabled={!peerOnline || loadingHistory}
+          aria-label="刷新任务事件"
+          className="h-8 w-8 shrink-0 p-0"
+        >
+          <RotateCw className={`h-4 w-4 ${loadingHistory ? "animate-spin" : ""}`} />
+        </Button>
+        {isActive && (
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={() => void onCancel()}
+            disabled={!peerOnline || busy}
+            aria-label="停止任务"
+            className="h-8 shrink-0 gap-1 px-2 text-xs text-destructive hover:text-destructive"
+          >
+            <Square className="h-3.5 w-3.5" />
+            停止
+          </Button>
+        )}
+      </header>
+
+      {/* 对话与思考过程主滚动区 */}
+      <div className="relative min-h-0 flex-1">
+        <div ref={scrollRef} onScroll={handleScroll} className="h-full overflow-y-auto">
+          <div className="mx-auto flex w-full max-w-2xl flex-col gap-5 px-3.5 py-4 sm:px-5">
+            {!peerOnline && (
+              <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300">
+                桌面端当前离线，显示已同步内容；上线后会自动恢复实时同步。
+              </div>
+            )}
+
+            {hasMore && (
+              <div className="flex justify-center">
+                <Button size="sm" variant="ghost" onClick={onLoadOlder} disabled={loadingOlder || !peerOnline}>
+                  {loadingOlder ? "正在加载更早记录…" : "加载更早记录"}
+                </Button>
+              </div>
+            )}
+
+            {loadingHistory && timeline.items.length === 0 && (
+              <div className="flex items-center justify-center gap-2 py-8 text-xs text-muted-foreground">
+                <Loader2 className="h-4 w-4 animate-spin" />
+                <span>正在同步完整对话与思考过程…</span>
+              </div>
+            )}
+
+            {/* 孤立的待审计划卡片兜底 */}
+            {taskApprovals
+              .filter(
+                (a) =>
+                  a.actionType === "plan.review" &&
+                  !timeline.items.some((it) => it.kind === "plan" && it.approvalId === a.approvalId)
+              )
+              .map((approval) => (
+                <InlineApprovalCard
+                  key={approval.approvalId}
+                  approval={approval}
+                  busy={busy}
+                  onResolve={onResolveApproval}
+                />
+              ))}
+
+            {turns.map((turn, idx) => (
+              <TurnSection
+                key={turn.key}
+                turn={turn}
+                isLastTurn={idx === turns.length - 1}
+                taskStatus={task.status}
+                timeline={timeline}
+                pendingById={pendingById}
+                busy={busy}
+                taskTerminal={!isActive}
+                onResolveApproval={onResolveApproval}
+              />
+            ))}
+          </div>
+        </div>
+
+        {jumpVisible && (
+          <button
+            type="button"
+            onClick={jumpToBottom}
+            className="absolute bottom-3 left-1/2 flex -translate-x-1/2 items-center gap-1 rounded-full border border-border bg-background px-3 py-1.5 text-xs text-muted-foreground shadow-md hover:text-foreground"
+          >
+            <ArrowDown className="h-3 w-3" />
+            回到底部
+          </button>
+        )}
+      </div>
+
+      {/* 底部追问输入框 */}
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          void handleSubmit();
+        }}
+        className="shrink-0 border-t border-border bg-background px-3 py-2.5 sm:px-4"
+      >
+        <div className="mx-auto flex w-full max-w-2xl items-end gap-2 rounded-2xl border border-input bg-surface px-3 py-2 focus-within:ring-2 focus-within:ring-ring">
+          <textarea
+            ref={textareaRef}
+            value={prompt}
+            onChange={(e) => setPrompt(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                e.preventDefault();
+                void handleSubmit();
+              }
+            }}
+            rows={1}
+            disabled={!peerOnline || sending}
+            placeholder={isActive ? "执行中追加：本轮结束后排队续跑…" : "继续对话或给电脑下发新指令…"}
+            className="max-h-36 min-h-[24px] flex-1 resize-none bg-transparent text-sm leading-6 text-foreground placeholder:text-muted-foreground focus:outline-none"
+          />
+          <Button
+            type="submit"
+            size="sm"
+            disabled={!peerOnline || sending || !prompt.trim()}
+            className="h-8 shrink-0 gap-1 rounded-xl px-3"
+          >
+            {sending ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
+            发送
+          </Button>
+        </div>
+      </form>
+    </div>
+  );
+}
+
+function TurnSection({
+  turn,
+  isLastTurn,
+  taskStatus,
+  timeline,
+  pendingById,
+  busy,
+  taskTerminal,
+  onResolveApproval
+}: {
+  turn: TimelineTurnGroup;
+  isLastTurn: boolean;
+  taskStatus: string;
+  timeline: TaskTimelineState;
+  pendingById: Map<string, PendingApproval>;
+  busy: boolean;
+  taskTerminal: boolean;
+  onResolveApproval: (approvalId: string, approved: boolean, feedback?: string) => Promise<void>;
+}) {
+  const [manualOpen, setManualOpen] = useState<boolean | null>(null);
+
+  const finishItem = useMemo(
+    () =>
+      [...turn.items]
+        .reverse()
+        .find((it): it is Extract<TimelineItem, { kind: "finished" }> => it.kind === "finished"),
+    [turn.items]
+  );
+
+  const isRunning =
+    isLastTurn && !finishItem && !taskTerminal && (taskStatus === "running" || taskStatus === "queued");
+  const turnStatus = finishItem ? finishItem.status : isLastTurn ? taskStatus : "completed";
+  const isFinished =
+    turnStatus === "completed" || turnStatus === "failed" || turnStatus === "cancelled" || (!isLastTurn && !isRunning);
+
+  const allNodes = useMemo(() => {
+    const seen = new Set<string>();
+    const list: TimelineNode[] = [];
+    for (const item of turn.items) {
+      if (item.kind !== "node") continue;
+      const key = `${item.round}:${item.nodeId}`;
+      if (seen.has(key)) continue;
+      const node = resolveNode(timeline, item.round, item.nodeId);
+      if (node) {
+        seen.add(key);
+        list.push(node);
+      }
+    }
+    return list;
+  }, [timeline, turn.items]);
+
+  const workNodes = useMemo(() => allNodes.filter((n) => !isSystemNodeId(n.id)), [allNodes]);
+  const { plain: finalResult } = useMemo(() => extractTurnResult(workNodes), [workNodes]);
+  const errorSummary = useMemo(
+    () => (turnStatus === "failed" ? extractTurnError(allNodes) : ""),
+    [allNodes, turnStatus]
+  );
+
+  const runningNode = useMemo(
+    () =>
+      workNodes.find((n) => n.status === "running" || n.status === "waiting_approval") ??
+      allNodes.find((n) => n.status === "running" || n.status === "waiting_approval"),
+    [allNodes, workNodes]
+  );
+
+  const allPhases = useMemo(() => {
+    const list: Array<{ phase: string; active: boolean }> = [];
+    for (const node of workNodes) {
+      node.phases.forEach((phase, idx) => {
+        list.push({
+          phase,
+          active: node.status === "running" && idx === node.phases.length - 1
+        });
+      });
+    }
+    return list;
+  }, [workNodes]);
+
+  const activeThinking = useMemo(() => {
+    if (runningNode?.thinking.trim()) return runningNode.thinking.trim();
+    for (let i = allNodes.length - 1; i >= 0; i -= 1) {
+      const text = allNodes[i].thinking.trim();
+      if (text) return text;
+    }
+    return "";
+  }, [allNodes, runningNode]);
+
+  const latestPhase = allPhases[allPhases.length - 1]?.phase ?? "";
+  const completedWorkCount = workNodes.filter((n) => n.status === "completed").length;
+
+  const isPendingItem = (item: TimelineItem): boolean => {
+    if (taskTerminal || timeline.finished !== undefined) return false;
+    if (item.kind === "approval" && item.actionType !== "plan.review") {
+      return item.status === "pending" && pendingById.has(item.approvalId);
+    }
+    if (item.kind === "plan") {
+      return Boolean(item.approvalId && pendingById.has(item.approvalId));
+    }
+    return false;
+  };
+
+  const pendingItems = turn.items.filter(isPendingItem);
+  const queuedItems = turn.items.filter(
+    (it): it is Extract<TimelineItem, { kind: "queued" }> => it.kind === "queued"
+  );
+  const processItems = turn.items.filter(
+    (it) => it.kind !== "finished" && it.kind !== "queued" && !isPendingItem(it)
+  );
+
+  const processOpen = manualOpen ?? !isFinished;
+
+  const liveStatusLabel = useMemo(() => {
+    if (!timeline.loaded && isLastTurn) return "正在同步任务进展…";
+    if (turnStatus === "queued") return "任务排队中，等待执行槽位…";
+    if (latestPhase && runningNode) return `${runningNode.title} · ${latestPhase}`;
+    if (activeThinking && runningNode) return `正在思考 · ${runningNode.title}`;
+    if (runningNode) {
+      return isSystemNodeId(runningNode.id) ? "正在思考并拆解执行计划…" : `正在执行 · ${runningNode.title}`;
+    }
+    return "正在思考并拆解任务…";
+  }, [activeThinking, isLastTurn, latestPhase, runningNode, timeline.loaded, turnStatus]);
+
+  const collapsedSummary = useMemo(() => {
+    const parts: string[] = [];
+    if (workNodes.length > 0) parts.push(`已完成 ${completedWorkCount}/${workNodes.length} 个步骤`);
+    else if (allNodes.length > 0) parts.push(`已执行 ${allNodes.length} 个阶段`);
+    if (allPhases.length > 0) parts.push(`${allPhases.length} 项过程操作`);
+    if (parts.length === 0) {
+      return turnStatus === "completed" ? "思考与执行已完成" : turnStatus === "cancelled" ? "执行已取消" : "执行已中止";
+    }
+    return parts.join(" · ");
+  }, [allNodes.length, allPhases.length, completedWorkCount, turnStatus, workNodes.length]);
+
+  const showProcess = isRunning || processItems.length > 0 || (!timeline.loaded && isLastTurn);
+
+  return (
+    <section className="flex flex-col gap-3">
+      {/* 用户消息气泡 */}
+      {turn.prompt.trim() && (
+        <div className="flex flex-col items-end gap-1">
+          {turn.round > 1 && <span className="text-[11px] text-muted-foreground">第 {turn.round} 轮追问</span>}
+          <div className="max-w-[86%] whitespace-pre-wrap break-words rounded-2xl rounded-br-sm bg-surface px-4 py-2.5 text-sm leading-6 text-foreground">
+            {turn.prompt}
+          </div>
+        </div>
+      )}
+
+      {/* 可折叠思考与执行过程 */}
+      {showProcess && (
+        <div className={processOpen ? "overflow-hidden rounded-xl border border-border bg-surface/60" : "flex flex-col"}>
+          <button
+            type="button"
+            onClick={() => setManualOpen(!processOpen)}
+            aria-expanded={processOpen}
+            className={
+              processOpen
+                ? "flex w-full items-center gap-2 border-b border-border/70 px-3 py-2 text-left text-xs text-muted-foreground hover:bg-surface"
+                : "inline-flex w-fit max-w-full items-center gap-1.5 rounded-lg border border-border bg-surface/70 px-2.5 py-1.5 text-left text-xs text-muted-foreground hover:text-foreground"
+            }
+          >
+            {isRunning ? (
+              <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+            ) : (
+              <Brain className="h-3.5 w-3.5 shrink-0" />
+            )}
+            <span className="min-w-0 truncate font-medium text-foreground/85">
+              {isRunning ? liveStatusLabel : collapsedSummary}
+            </span>
+            {workNodes.length > 0 && isRunning && (
+              <span className="shrink-0 rounded-full bg-background px-1.5 py-0.5 text-[10px] tabular-nums">
+                {completedWorkCount}/{workNodes.length}
+              </span>
+            )}
+            <span className="ml-auto flex shrink-0 items-center gap-0.5 text-[11px] text-muted-foreground">
+              <span>{processOpen ? "收起" : "查看过程"}</span>
+              {processOpen ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+            </span>
+          </button>
+
+          {processOpen && (
+            <div className="flex flex-col gap-2.5 p-3">
+              {/* 实时思考流 */}
+              {isRunning && activeThinking && (
+                <div className="rounded-lg border border-border/70 bg-background px-3 py-2">
+                  <div className="mb-1 flex items-center gap-1.5 text-[11px] font-medium text-muted-foreground">
+                    <Sparkles className="h-3 w-3" />
+                    <span>思考过程</span>
+                  </div>
+                  <div className="max-h-36 overflow-y-auto whitespace-pre-wrap break-words text-xs leading-relaxed text-muted-foreground">
+                    {activeThinking}
+                  </div>
+                </div>
+              )}
+
+              {/* 实时阶段进展 */}
+              {isRunning && allPhases.length > 0 && (
+                <div className="flex flex-col gap-1 rounded-lg border border-border/70 bg-background px-3 py-2">
+                  <div className="text-[11px] font-medium text-muted-foreground">阶段进展</div>
+                  {allPhases.slice(-6).map((entry, idx) => (
+                    <div key={`${entry.phase}_${idx}`} className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                      {entry.active ? (
+                        <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
+                      ) : (
+                        <Check className="h-3 w-3 shrink-0 text-emerald-600" />
+                      )}
+                      <span className="min-w-0 truncate">{entry.phase}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {processItems.length === 0 && (
+                <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                  <span>{turnStatus === "queued" ? "排队等待执行槽位…" : "主控专家正在理解需求并规划执行步骤…"}</span>
+                </div>
+              )}
+
+              {processItems.map((item) => (
+                <ProcessRow
+                  key={item.key}
+                  item={item}
+                  timeline={timeline}
+                  pendingById={pendingById}
+                  busy={busy}
+                  onResolveApproval={onResolveApproval}
+                />
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* 待审批卡片始终可见 */}
+      {pendingItems.map((item) => (
+        <ProcessRow
+          key={item.key}
+          item={item}
+          timeline={timeline}
+          pendingById={pendingById}
+          busy={busy}
+          onResolveApproval={onResolveApproval}
+        />
+      ))}
+
+      {/* 最终回复 Markdown */}
+      {isFinished && finalResult && (
+        <div className="text-sm leading-7 text-foreground">
+          <MarkdownMessage content={finalResult} />
+        </div>
+      )}
+
+      {/* 失败摘要 */}
+      {isFinished && turnStatus === "failed" && errorSummary && (
+        <div className="flex items-start gap-2 rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+          <CircleAlert className="mt-0.5 h-4 w-4 shrink-0" />
+          <span className="min-w-0 flex-1 break-words">{errorSummary}</span>
+        </div>
+      )}
+
+      {finishItem && (!finalResult || finishItem.status !== "completed") && (
+        <div className="flex items-center justify-center gap-1.5 text-xs text-muted-foreground">
+          {finishItem.status === "completed" ? (
+            <CircleCheck className="h-3.5 w-3.5 text-emerald-600" />
+          ) : finishItem.status === "cancelled" ? (
+            <CircleSlash className="h-3.5 w-3.5" />
+          ) : (
+            <CircleAlert className="h-3.5 w-3.5 text-destructive" />
+          )}
+          <span>
+            {finishItem.status === "completed"
+              ? "本轮任务已完成"
+              : finishItem.status === "cancelled"
+                ? "任务已取消"
+                : "任务执行失败，请展开过程查看详情"}
+          </span>
+        </div>
+      )}
+
+      {/* 排队中的追问 */}
+      {queuedItems.map((item) => (
+        <div key={item.key} className="self-end max-w-[86%] rounded-xl border border-border bg-surface/60 px-3 py-2 text-xs">
+          <div className="font-medium text-muted-foreground">已排队 · 本轮结束后执行</div>
+          <div className="mt-0.5 whitespace-pre-wrap break-words text-foreground">{item.prompt}</div>
+        </div>
+      ))}
+    </section>
+  );
+}
+
+function ProcessRow({
+  item,
+  timeline,
+  pendingById,
+  busy,
+  onResolveApproval
+}: {
+  item: TimelineItem;
+  timeline: TaskTimelineState;
+  pendingById: Map<string, PendingApproval>;
+  busy: boolean;
+  onResolveApproval: (approvalId: string, approved: boolean, feedback?: string) => Promise<void>;
+}) {
+  switch (item.kind) {
+    case "plan": {
+      const pending = item.approvalId ? pendingById.get(item.approvalId) : undefined;
+      const nodes = Array.isArray(item.plan.nodes) ? item.plan.nodes : [];
+      return (
+        <div className="rounded-lg border border-border bg-background p-3 text-xs">
+          <div className="flex items-center justify-between gap-2 font-medium text-foreground">
+            <span>执行计划（第 {item.round} 轮）</span>
+            {item.reviewStatus && (
+              <span className="rounded-full bg-surface px-2 py-0.5 text-[10px] text-muted-foreground">
+                {item.reviewStatus === "pending"
+                  ? "待确认"
+                  : item.reviewStatus === "approved"
+                    ? "已批准"
+                    : item.reviewStatus === "rejected"
+                      ? "已驳回"
+                      : "已过期"}
+              </span>
+            )}
+          </div>
+          {item.plan.goalSummary && <p className="mt-1 text-muted-foreground">{item.plan.goalSummary}</p>}
+          {nodes.length > 0 && (
+            <ol className="mt-2 list-inside list-decimal space-y-1 text-muted-foreground">
+              {nodes.map((n) => (
+                <li key={n.id}>{n.title || n.id}</li>
+              ))}
+            </ol>
+          )}
+          {pending && (
+            <div className="mt-2.5 flex gap-2">
+              <Button
+                size="sm"
+                variant="success"
+                disabled={busy}
+                onClick={() => void onResolveApproval(pending.approvalId, true)}
+              >
+                批准计划
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={busy}
+                onClick={() => void onResolveApproval(pending.approvalId, false, "需要调整执行计划")}
+              >
+                驳回
+              </Button>
+            </div>
+          )}
+        </div>
+      );
+    }
+    case "node": {
+      const node = resolveNode(timeline, item.round, item.nodeId);
+      return node ? <WebNodeCard node={node} /> : null;
+    }
+    case "approval": {
+      if (item.actionType === "plan.review") return null;
+      const live = pendingById.get(item.approvalId);
+      if (live) {
+        return <InlineApprovalCard approval={live} busy={busy} onResolve={onResolveApproval} />;
+      }
+      return (
+        <div className="flex items-center gap-2 rounded-lg border border-border bg-background px-3 py-2 text-xs text-muted-foreground">
+          <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
+          <span className="min-w-0 flex-1 truncate">{item.summary || item.actionType}</span>
+          <span className="shrink-0">
+            {item.status === "approved" ? "已允许" : item.status === "rejected" ? "已拒绝" : "已过期"}
+          </span>
+        </div>
+      );
+    }
+    case "job":
+      return (
+        <div className="flex items-center gap-2 rounded-lg border border-border bg-background px-3 py-2 text-xs">
+          <Terminal className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+          <code className="min-w-0 flex-1 truncate font-mono text-[11px] text-muted-foreground">{item.command}</code>
+          <span className="shrink-0 rounded-full bg-surface px-2 py-0.5 text-[10px] text-muted-foreground">
+            {item.status}
+          </span>
+        </div>
+      );
+    case "worktree":
+      return (
+        <div className="flex items-center justify-center gap-1.5 text-[11px] text-muted-foreground">
+          <GitBranch className="h-3 w-3" />
+          <span>
+            工作树 {item.action}
+            {item.changedFiles !== undefined ? ` · ${item.changedFiles} 个文件` : ""}
+          </span>
+        </div>
+      );
+    case "vision":
+      return (
+        <div className="flex items-center gap-2 rounded-lg border border-border bg-background px-3 py-2 text-xs text-muted-foreground">
+          <FileImage className="h-3.5 w-3.5 shrink-0" />
+          <span>
+            已分析 {item.attachmentIds.length} 张图片：{item.summary}
+          </span>
+        </div>
+      );
+    default:
+      return null;
+  }
+}
+
+function InlineApprovalCard({
+  approval,
+  busy,
+  onResolve
+}: {
+  approval: PendingApproval;
+  busy: boolean;
+  onResolve: (approvalId: string, approved: boolean, feedback?: string) => Promise<void>;
+}) {
+  return (
+    <div className="rounded-xl border border-amber-500/40 bg-amber-500/5 p-3 text-xs">
+      <div className="flex items-center gap-1.5 font-medium text-foreground">
+        <ShieldAlert className="h-4 w-4 shrink-0 text-amber-600" />
+        <span>{approval.summary}</span>
+      </div>
+      {approval.payload?.command && (
+        <pre className="mt-2 overflow-x-auto rounded-md bg-muted px-2.5 py-1.5 font-mono text-[11px]">
+          {approval.payload.command}
+        </pre>
+      )}
+      {approval.payload?.filePath && (
+        <div className="mt-1 font-mono text-[11px] text-muted-foreground">{approval.payload.filePath}</div>
+      )}
+      <div className="mt-2.5 flex gap-2">
+        <Button size="sm" variant="success" disabled={busy} onClick={() => void onResolve(approval.approvalId, true)}>
+          允许
+        </Button>
+        <Button size="sm" variant="outline" disabled={busy} onClick={() => void onResolve(approval.approvalId, false)}>
+          拒绝
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+function WebNodeCard({ node }: { node: TimelineNode }) {
+  const running = node.status === "running" || node.status === "waiting_approval";
+  const failed = node.status === "failed";
+  const completed = node.status === "completed";
+  const [manual, setManual] = useState<boolean | null>(null);
+  const open = manual ?? (running || failed);
+  const hasDetail = Boolean(node.output || node.thinking || node.phases.length > 0);
+
+  return (
+    <div className="overflow-hidden rounded-lg border border-border bg-background">
+      <button
+        type="button"
+        disabled={!hasDetail}
+        onClick={() => setManual(!open)}
+        className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs hover:bg-surface/60 disabled:cursor-default"
+      >
+        {hasDetail && (open ? <ChevronDown className="h-3.5 w-3.5 shrink-0 text-muted-foreground" /> : <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />)}
+        {running ? (
+          <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-muted-foreground" />
+        ) : failed ? (
+          <CircleAlert className="h-3.5 w-3.5 shrink-0 text-destructive" />
+        ) : completed ? (
+          <CircleCheck className="h-3.5 w-3.5 shrink-0 text-emerald-600" />
+        ) : (
+          <CircleSlash className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+        )}
+        <span className="min-w-0 flex-1 truncate font-medium text-foreground">{node.title}</span>
+        {node.phases.length > 0 && (
+          <span className="shrink-0 rounded-full bg-surface px-1.5 py-0.5 text-[10px] text-muted-foreground">
+            {node.phases.length} 步
+          </span>
+        )}
+        {node.expertId && <span className="shrink-0 text-[11px] text-muted-foreground">{node.expertId}</span>}
+      </button>
+
+      {open && hasDetail && (
+        <div className="flex flex-col gap-2 border-t border-border/70 bg-surface/40 p-2.5 text-xs">
+          {node.phases.length > 0 && (
+            <div className="flex flex-col gap-1">
+              {node.phases.map((phase, idx) => (
+                <div key={`${phase}_${idx}`} className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
+                  <Check className="h-3 w-3 shrink-0" />
+                  <span className="min-w-0 truncate">{phase}</span>
+                </div>
+              ))}
+            </div>
+          )}
+          {node.thinking.trim() && (
+            <div className="rounded-md border border-border/60 bg-background px-2.5 py-2">
+              <div className="mb-1 flex items-center gap-1 text-[10.5px] font-medium text-muted-foreground">
+                <Sparkles className="h-3 w-3" />
+                <span>思考记录</span>
+              </div>
+              <pre className="m-0 max-h-36 overflow-y-auto whitespace-pre-wrap break-words font-sans text-[11.5px] leading-relaxed text-muted-foreground">
+                {node.thinking}
+              </pre>
+            </div>
+          )}
+          {node.output && (
+            <pre className="m-0 max-h-56 overflow-y-auto whitespace-pre-wrap break-words rounded-md bg-background p-2.5 font-mono text-[11px] leading-relaxed text-muted-foreground">
+              {node.output}
+            </pre>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}

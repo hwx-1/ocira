@@ -106,7 +106,6 @@ export function VoiceSection() {
             {engineCheck ? (engineCheck.voice.ok ? "OK" : "✕") : "…"}
           </span>
         </Row>
-        <Note>{t("voice.selfcheckDesc")}</Note>
       </Card>
 
       <Card title={t("voice.hotkey")}>

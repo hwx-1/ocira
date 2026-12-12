@@ -543,6 +543,8 @@ struct BrowserOptions {
     enable_javascript: bool,
     allow_downloads: bool,
     allow_popups: bool,
+    #[serde(default)]
+    download_dir: Option<String>,
 }
 
 fn host_of(url: &tauri::Url) -> String {
@@ -557,9 +559,12 @@ fn domain_matches(host: &str, pattern: &str) -> bool {
     host == p || host.ends_with(&format!(".{p}"))
 }
 
-/// 导航放行判定：黑名单优先；白名单非空时必须命中
+/// 导航放行判定：允许内部空白页 about:blank；黑名单优先；白名单非空时必须命中
 fn navigation_allowed(url: &tauri::Url, options: &BrowserOptions) -> bool {
     let scheme = url.scheme();
+    if scheme == "about" && matches!(url.path(), "blank" | "srcdoc") {
+        return true;
+    }
     if scheme != "http" && scheme != "https" {
         return false;
     }
@@ -573,10 +578,20 @@ fn navigation_allowed(url: &tauri::Url, options: &BrowserOptions) -> bool {
     options.allowed_domains.iter().any(|d| domain_matches(&host, d))
 }
 
+fn is_local_host_input(trimmed: &str) -> bool {
+    let lower = trimmed.to_lowercase();
+    lower.starts_with("localhost")
+        || lower.starts_with("127.0.0.1")
+        || lower.starts_with("0.0.0.0")
+        || lower.starts_with("[::1]")
+}
+
 fn parse_url(raw: &str, options: &BrowserOptions) -> Result<tauri::Url, String> {
     let trimmed = raw.trim();
     let normalized = if trimmed.contains("://") {
         trimmed.to_string()
+    } else if is_local_host_input(trimmed) {
+        format!("http://{trimmed}")
     } else {
         format!("https://{trimmed}")
     };
@@ -596,12 +611,25 @@ fn emit_browser_event(app: &AppHandle, label: &str, payload: Value) {
     );
 }
 
-/// 允许下载时给一个确定的文件名，避免 WebView 默认落到不可写目录；
-/// 真实保存对话框 / 下载管理可在后续扩展，当前统一放 ~/Downloads/Ocira。
-fn browser_download_destination(url: &tauri::Url) -> std::path::PathBuf {
-    let dir = dirs::download_dir()
+fn resolve_browser_download_dir(custom: Option<&str>) -> std::path::PathBuf {
+    let trimmed = custom.unwrap_or("").trim();
+    if !trimmed.is_empty() {
+        if let Some(rest) = trimmed.strip_prefix("~/") {
+            if let Some(home) = dirs::home_dir() {
+                return home.join(rest);
+            }
+        }
+        return std::path::PathBuf::from(trimmed);
+    }
+    dirs::download_dir()
         .unwrap_or_else(|| std::env::temp_dir())
-        .join("Ocira");
+        .join("Ocira")
+}
+
+/// 允许下载时给一个确定的文件名，避免 WebView 默认落到不可写目录；
+/// 默认落到 ~/Downloads/Ocira，支持在设置页「浏览器」自定义下载目录。
+fn browser_download_destination(url: &tauri::Url, custom_dir: Option<&str>) -> std::path::PathBuf {
+    let dir = resolve_browser_download_dir(custom_dir);
     let _ = std::fs::create_dir_all(&dir);
     let raw_name = url
         .path_segments()
@@ -639,8 +667,8 @@ fn browser_open(
     height: f64,
     options: BrowserOptions,
 ) -> Result<(), String> {
-    if app.get_webview(&label).is_some() {
-        return Err(format!("浏览器面板已存在: {label}"));
+    if let Some(existing) = app.get_webview(&label) {
+        let _ = existing.close();
     }
     let window = app.get_window("main").ok_or("主窗口不存在")?;
     let target = parse_url(&url, &options)?;
@@ -710,7 +738,7 @@ fn browser_open(
                     );
                     return false;
                 }
-                *destination = browser_download_destination(&url);
+                *destination = browser_download_destination(&url, download_options.download_dir.as_deref());
                 true
             }
             DownloadEvent::Finished { url, path, success } => {
@@ -739,13 +767,16 @@ fn browser_open(
         builder = builder.disable_javascript();
     }
 
-    window
+    let webview = window
         .add_child(
             builder,
             LogicalPosition::new(x, y),
             LogicalSize::new(width.max(1.0), height.max(1.0)),
         )
         .map_err(|e| format!("创建浏览器面板失败: {e}"))?;
+    if width < 2.0 || height < 2.0 || x <= -5_000.0 {
+        let _ = webview.hide();
+    }
     // 新建的子 webview 默认可能夺走主窗口焦点；位置同步后由前端决定是否聚焦。
     Ok(())
 }
@@ -760,17 +791,19 @@ fn browser_set_bounds(app: AppHandle, label: String, x: f64, y: f64, width: f64,
     webview
         .set_size(LogicalSize::new(width.max(1.0), height.max(1.0)))
         .map_err(|e| format!("设置尺寸失败: {e}"))?;
+    let _ = webview.show();
     Ok(())
 }
 
-/// 标签切走 / 弹窗遮挡时把子 webview 挪出可视区（Webview 没有 set_visible，用位置 + 尺寸模拟隐藏）
+/// 标签切走 / 弹窗遮挡时隐藏子 webview（先原生 hide，再挪出可视区双保险）
 #[tauri::command]
 fn browser_set_visible(app: AppHandle, label: String, visible: bool) -> Result<(), String> {
+    let webview = app.get_webview(&label).ok_or_else(|| format!("浏览器面板不存在: {label}"))?;
     if visible {
-        // 恢复可见由前端紧接着调用 browser_set_bounds 传回真实矩形
+        let _ = webview.show();
         return Ok(());
     }
-    let webview = app.get_webview(&label).ok_or_else(|| format!("浏览器面板不存在: {label}"))?;
+    let _ = webview.hide();
     webview
         .set_position(LogicalPosition::new(-10_000.0, -10_000.0))
         .map_err(|e| format!("隐藏失败: {e}"))?;
@@ -819,6 +852,27 @@ fn browser_close(app: AppHandle, label: String) -> Result<(), String> {
     Ok(())
 }
 
+#[tauri::command]
+fn browser_clear_data(app: AppHandle) -> Result<usize, String> {
+    let mut cleared = 0usize;
+    for (label, webview) in app.webviews() {
+        if label.starts_with("browser-") {
+            webview
+                .clear_all_browsing_data()
+                .map_err(|e| format!("清除浏览数据失败: {e}"))?;
+            cleared += 1;
+        }
+    }
+    Ok(cleared)
+}
+
+#[tauri::command]
+fn browser_get_download_dir(custom: Option<String>) -> Result<String, String> {
+    let dir = resolve_browser_download_dir(custom.as_deref());
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建下载目录失败: {e}"))?;
+    Ok(dir.to_string_lossy().to_string())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
@@ -827,6 +881,7 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_http::init())
+        .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_dialog::init())
         .manage(EngineState::default())
         .invoke_handler(tauri::generate_handler![
@@ -844,7 +899,9 @@ pub fn run() {
             browser_reload,
             browser_history,
             browser_focus,
-            browser_close
+            browser_close,
+            browser_clear_data,
+            browser_get_download_dir
         ])
         .setup(|app| {
             // 1. 启动前自动接管/清理上次异常退出遗留的 engine.lock，再拉起本机引擎（stdio，零端口）

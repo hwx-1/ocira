@@ -144,10 +144,6 @@ export function BillingSection() {
         )}
         {error && <Note tone="err">{error}</Note>}
       </Card>
-
-      <Card title={t("billing.modelLimits")}>
-        <Row label={t("billing.modelLimits")} desc={t("billing.modelLimitsDesc")} />
-      </Card>
     </div>
   );
 }

@@ -192,7 +192,6 @@ export function AccountSection() {
                   </Button>
                 )}
               </div>
-              <p className="m-0 mt-1.5 text-[11px] text-fg-faint">{t("account.nicknameDesc")}</p>
             </div>
             <Button
               onClick={() => {

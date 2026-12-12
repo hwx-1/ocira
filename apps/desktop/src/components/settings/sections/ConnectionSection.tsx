@@ -101,7 +101,6 @@ export function ConnectionSection() {
             onChange={(keepAwakeAlways) => void daemon.update({ connection: { keepAwakeAlways } })}
           />
         </Row>
-        <Note>{t("connection.platformNote")}</Note>
       </Card>
 
       <Card

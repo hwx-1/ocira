@@ -18,7 +18,7 @@ import { daemonDb } from "../db/sqlite.js";
 
 const nodeRequire = createRequire(import.meta.url);
 
-export type ExternalTool = "claude-code" | "cursor";
+export type ExternalTool = "codex" | "claude-code" | "cursor";
 
 export interface ExternalSession {
   tool: ExternalTool;
@@ -57,6 +57,7 @@ const MAX_MESSAGE_CHARS = 20_000;
 const MAX_FILE_BYTES = 16 * 1024 * 1024;
 
 const TOOL_LABEL: Record<ExternalTool, string> = {
+  codex: "Codex",
   "claude-code": "Claude Code",
   cursor: "Cursor"
 };
@@ -68,6 +69,164 @@ function externalSessionId(tool: ExternalTool, id: string): string {
 function clamp(text: string): string {
   const trimmed = text.trim();
   return trimmed.length > MAX_MESSAGE_CHARS ? `${trimmed.slice(0, MAX_MESSAGE_CHARS)}\n…(已截断)` : trimmed;
+}
+
+// ---------- Codex ----------
+
+const CODEX_SESSIONS_DIR = path.join(os.homedir(), ".codex", "sessions");
+const CODEX_ARCHIVED_DIR = path.join(os.homedir(), ".codex", "archived_sessions");
+
+function collectJsonlRecursive(dir: string, out: { file: string; mtimeMs: number; size: number }[], depth = 0) {
+  if (depth > 4 || !fs.existsSync(dir)) return;
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      collectJsonlRecursive(full, out, depth + 1);
+    } else if (entry.isFile() && entry.name.endsWith(".jsonl")) {
+      try {
+        const stat = fs.statSync(full);
+        out.push({ file: full, mtimeMs: stat.mtimeMs, size: stat.size });
+      } catch {
+        /* 跳过不可读文件 */
+      }
+    }
+  }
+}
+
+function codexFiles(): { file: string; mtimeMs: number; size: number }[] {
+  const out: { file: string; mtimeMs: number; size: number }[] = [];
+  collectJsonlRecursive(CODEX_SESSIONS_DIR, out);
+  collectJsonlRecursive(CODEX_ARCHIVED_DIR, out);
+  return out.sort((a, b) => b.mtimeMs - a.mtimeMs);
+}
+
+function codexContentText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .filter(
+      (part): part is { type?: string; text?: string } =>
+        Boolean(part) &&
+        typeof part === "object" &&
+        typeof (part as { text?: unknown }).text === "string" &&
+        (!("type" in part) ||
+          part.type === "input_text" ||
+          part.type === "output_text" ||
+          part.type === "text")
+    )
+    .map((part) => part.text ?? "")
+    .join("\n");
+}
+
+function isCodexSystemWrapper(text: string): boolean {
+  const t = text.trim();
+  return (
+    t.startsWith("<environment_context>") ||
+    t.startsWith("<permissions instructions>") ||
+    t.startsWith("<collaboration_mode>") ||
+    t.startsWith("# AGENTS.md") ||
+    t.startsWith("<INSTRUCTIONS>")
+  );
+}
+
+function parseCodexSession(file: string, fallbackUpdatedAt: number): ParsedSession & { id: string } {
+  const messages: ParsedMessage[] = [];
+  let sessionId = path.basename(file, ".jsonl");
+  let projectPath: string | null = null;
+  let updatedAt = fallbackUpdatedAt;
+
+  const lines = fs.readFileSync(file, "utf8").split("\n");
+  for (const line of lines) {
+    if (!line.trim()) continue;
+    let row: Record<string, any>;
+    try {
+      row = JSON.parse(line) as Record<string, any>;
+    } catch {
+      continue;
+    }
+    if (typeof row.timestamp === "string") {
+      const ts = Date.parse(row.timestamp);
+      if (Number.isFinite(ts) && ts > updatedAt) updatedAt = ts;
+    }
+    if (row.type === "session_meta" && row.payload) {
+      const metaId = row.payload.session_id ?? row.payload.id;
+      if (typeof metaId === "string" && metaId.trim()) sessionId = metaId.trim();
+      if (!projectPath && typeof row.payload.cwd === "string" && row.payload.cwd.trim()) {
+        projectPath = row.payload.cwd.trim();
+      }
+      continue;
+    }
+    if (
+      row.type === "response_item" &&
+      row.payload?.type === "message" &&
+      (row.payload.role === "user" || row.payload.role === "assistant")
+    ) {
+      const raw = codexContentText(row.payload.content);
+      if (!raw || (row.payload.role === "user" && isCodexSystemWrapper(raw))) continue;
+      const text = clamp(raw);
+      if (!text) continue;
+      messages.push({ role: row.payload.role, text });
+      if (messages.length >= MAX_IMPORT_MESSAGES) break;
+      continue;
+    }
+    if (row.type === "event_msg" && row.payload) {
+      if (row.payload.type === "user_message" && typeof row.payload.message === "string") {
+        const text = clamp(row.payload.message);
+        if (text && !isCodexSystemWrapper(text)) messages.push({ role: "user", text });
+      } else if (row.payload.type === "agent_message" && typeof row.payload.message === "string") {
+        const text = clamp(row.payload.message);
+        if (text) messages.push({ role: "assistant", text });
+      }
+      if (messages.length >= MAX_IMPORT_MESSAGES) break;
+    }
+  }
+
+  const firstUser = messages.find((m) => m.role === "user");
+  const title = firstUser
+    ? firstUser.text.replace(/\s+/g, " ").trim().slice(0, 48)
+    : "Codex 会话";
+  return { id: sessionId, title, projectPath, updatedAt, messages };
+}
+
+export function scanCodexSessions(): ExternalToolScan {
+  const hasDir = fs.existsSync(CODEX_SESSIONS_DIR) || fs.existsSync(CODEX_ARCHIVED_DIR);
+  if (!hasDir) {
+    return { tool: "codex", available: false, detail: `未找到 Codex 会话目录: ${CODEX_SESSIONS_DIR}`, sessions: [] };
+  }
+  const files = codexFiles().slice(0, MAX_SCAN_SESSIONS);
+  const seenIds = new Set<string>();
+  const sessions: ExternalSession[] = [];
+  for (const item of files) {
+    if (item.size > MAX_FILE_BYTES) continue;
+    try {
+      const parsed = parseCodexSession(item.file, item.mtimeMs);
+      if (parsed.messages.length === 0 || seenIds.has(parsed.id)) continue;
+      seenIds.add(parsed.id);
+      sessions.push({
+        tool: "codex",
+        id: parsed.id,
+        title: parsed.title,
+        projectPath: parsed.projectPath,
+        messageCount: parsed.messages.length,
+        updatedAt: parsed.updatedAt,
+        imported: Boolean(daemonDb.getChatSession(externalSessionId("codex", parsed.id)))
+      });
+    } catch {
+      /* 单个文件解析失败不影响其余会话 */
+    }
+  }
+  return {
+    tool: "codex",
+    available: true,
+    detail: CODEX_SESSIONS_DIR,
+    sessions
+  };
 }
 
 // ---------- Claude Code ----------
@@ -318,7 +477,7 @@ function scanCursor(): ExternalToolScan {
 // ---------- 对外 API ----------
 
 export function scanExternalSessions(): { tools: ExternalToolScan[] } {
-  return { tools: [scanClaudeCode(), scanCursor()] };
+  return { tools: [scanCodexSessions(), scanClaudeCode(), scanCursor()] };
 }
 
 export function importExternalSession(tool: ExternalTool, id: string): {
@@ -332,7 +491,33 @@ export function importExternalSession(tool: ExternalTool, id: string): {
   const existing = daemonDb.getChatSession(sessionId);
 
   let parsed: ParsedSession | null = null;
-  if (tool === "claude-code") {
+  if (tool === "codex") {
+    for (const item of codexFiles()) {
+      if (item.size > MAX_FILE_BYTES) continue;
+      if (item.file.includes(id)) {
+        const candidate = parseCodexSession(item.file, item.mtimeMs);
+        if (candidate.id === id) {
+          parsed = candidate;
+          break;
+        }
+      }
+    }
+    if (!parsed) {
+      for (const item of codexFiles().slice(0, MAX_SCAN_SESSIONS * 2)) {
+        if (item.size > MAX_FILE_BYTES) continue;
+        try {
+          const candidate = parseCodexSession(item.file, item.mtimeMs);
+          if (candidate.id === id) {
+            parsed = candidate;
+            break;
+          }
+        } catch {
+          /* noop */
+        }
+      }
+    }
+    if (!parsed) throw new Error(`Codex 会话不存在: ${id}`);
+  } else if (tool === "claude-code") {
     const file = claudeFiles().find((item) => path.basename(item.file, ".jsonl") === id)?.file;
     if (!file) throw new Error(`Claude Code 会话不存在: ${id}`);
     parsed = parseClaudeSession(file, Date.now());

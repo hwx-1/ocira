@@ -11,6 +11,11 @@ export function buildDirectives(): string {
   const parts: string[] = [];
   const custom = personalization.customInstructions.trim();
   if (custom) parts.push(`【用户全局指令】\n${custom}`);
+  if (personalization.tone === "friendly") {
+    parts.push("【沟通风格】保持友好、协作与清晰的语气，适度说明思路与背景。");
+  } else if (personalization.tone === "concise") {
+    parts.push("【沟通风格】保持极简直接的工程风格，减少客套与铺垫，直奔结论与代码。");
+  }
   if (personalization.outputVerbosity === "concise") {
     parts.push("【输出详细度】回答尽量精简：先给结论，只保留必要步骤与关键信息。");
   } else if (personalization.outputVerbosity === "detailed") {

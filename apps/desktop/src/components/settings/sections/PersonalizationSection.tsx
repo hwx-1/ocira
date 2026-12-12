@@ -9,7 +9,7 @@ import { Button, Card, DangerConfirm, Note, Row, SectionHeader, Segmented, Switc
 /** 个性化：全局指令 / 输出详细度 / 记忆自动生成 + 本机记忆管理（删除） */
 export function PersonalizationSection() {
   useI18n();
-  const { daemon, connected } = useSettings();
+  const { daemon, connected, prefs, updatePrefs } = useSettings();
   const personalization = daemon.settings.personalization;
   const [draft, setDraft] = useState(personalization.customInstructions);
   const [memories, setMemories] = useState<MemoryEntry[]>([]);
@@ -61,6 +61,18 @@ export function PersonalizationSection() {
       <SectionHeader title={t("personalization.title")} desc={t("personalization.desc")} />
 
       <Card>
+        <Row label={t("personalization.tone")} desc={t("personalization.toneDesc")}>
+          <Segmented
+            value={personalization.tone}
+            disabled={!connected}
+            options={[
+              ["pragmatic", t("personalization.tone.pragmatic")],
+              ["friendly", t("personalization.tone.friendly")],
+              ["concise", t("personalization.tone.concise")]
+            ]}
+            onChange={(tone) => void daemon.update({ personalization: { tone } })}
+          />
+        </Row>
         <Row label={t("personalization.instructions")} desc={t("personalization.instructionsDesc")} stacked>
           <TextArea
             rows={5}
@@ -94,10 +106,17 @@ export function PersonalizationSection() {
       </Card>
 
       <Card title={t("personalization.memories")}>
+        <Row label={t("personalization.memoryEnabled")} desc={t("personalization.memoryEnabledDesc")}>
+          <Switch
+            checked={personalization.memoryEnabled}
+            disabled={!connected}
+            onChange={(memoryEnabled) => void daemon.update({ personalization: { memoryEnabled } }).catch(() => undefined)}
+          />
+        </Row>
         <Row label={t("personalization.memoryAuto")} desc={t("personalization.memoryAutoDesc")}>
           <Switch
             checked={personalization.memoryAutoGenerate}
-            disabled={!connected}
+            disabled={!connected || !personalization.memoryEnabled}
             onChange={(memoryAutoGenerate) => void daemon.update({ personalization: { memoryAutoGenerate } })}
           />
         </Row>
@@ -144,6 +163,14 @@ export function PersonalizationSection() {
           </div>
         </Row>
         {error && <Note tone="err">{error}</Note>}
+      </Card>
+      <Card>
+        <Row label={t("personalization.suggestedPrompts")} desc={t("personalization.suggestedPromptsDesc")}>
+          <Switch
+            checked={prefs.showSuggestedPrompts}
+            onChange={(showSuggestedPrompts) => updatePrefs({ showSuggestedPrompts })}
+          />
+        </Row>
       </Card>
     </div>
   );
