@@ -14,6 +14,8 @@ import { daemonConfig } from "../config.js";
 import { daemonDb } from "../db/sqlite.js";
 import { expertRegistry, rankExperts, resolveExpertCandidate, hasCapability } from "../experts/loader.js";
 import { modelPool } from "../model-pool/gateway.js";
+import { ThinkStreamSplitter } from "../model-pool/think-stream.js";
+import { loadBotPrompt } from "../system/bot-store.js";
 import { Semaphore } from "../system/semaphore.js";
 import { engineSettings } from "../system/settings.js";
 import { buildDirectives } from "../system/directives.js";
@@ -165,12 +167,15 @@ export class MultiExpertDagOrchestrator {
       if (!forcedExpert) {
         throw new Error(`指定的专家不存在或已停用: ${forcedExpertId}`);
       }
+      const task = daemonDb.getTask(taskId);
+      const bot = task?.botId ? daemonDb.getBot(task.botId) : undefined;
+      const executorLabel = bot ? bot.name : forcedExpert.name;
       return {
-        goalSummary: `指定专家执行: ${forcedExpert.name}`,
+        goalSummary: bot ? `${bot.name} 执行任务` : `指定专家执行: ${forcedExpert.name}`,
         nodes: [
           {
             id: "step_1",
-            title: `${forcedExpert.name}执行任务`,
+            title: bot ? `${executorLabel}：执行任务` : `${forcedExpert.name}执行任务`,
             expertId: forcedExpertId,
             instruction: userPrompt,
             dependsOn: [],
@@ -602,7 +607,10 @@ ${expertsCatalogText}
       : (expertRegistry.getExpert(node.expertId) ?? GENERAL_ASSISTANT_EXPERT);
     node.expertId = expert.id;
     node.status = "running";
-    this.emitNodeStatus(taskId, node, `\n▶ [启动节点 ${node.id}: ${node.title}] 执行角色: ${expert.name}\n`);
+    const taskRecord = daemonDb.getTask(taskId);
+    const bot = taskRecord?.botId ? daemonDb.getBot(taskRecord.botId) : undefined;
+    const executorLabel = bot ? `${bot.name} (${expert.name})` : expert.name;
+    this.emitNodeStatus(taskId, node, `\n▶ [启动节点 ${node.id}: ${node.title}] 执行角色: ${executorLabel}\n`);
 
     const upstreamContext = node.dependsOn
       .map((depId) => {
@@ -653,7 +661,11 @@ ${expertsCatalogText}
     const swarmGuide = canSwarmDelegate
       ? "\n\n【多 Agent 并发协同指引】简单任务请直接完成；当需求包含多个可并行的独立子模块或需要多角色分工时，可用 agent.create 创建个性化临时子 Agent（一主多子用 role='worker'，多主多子用 role='lead' 让子组长再带下级执行者），用 agent.publishTask 发布任务让子 Agent 并发认领并阶段性汇报进度，最后用 agent.waitTasks 收集汇总结果。任务完成后系统会自动销毁全部临时 Agent。"
       : "";
-    const systemPrompt = `${expert.systemPrompt}${swarmGuide}\n\n${describeRoots(workspaceRoot, extraRoots)}`
+    const botPersonaPrompt = bot ? loadBotPrompt(bot, { projectPath: workspaceRoot }) : "";
+    const systemPrompt = (botPersonaPrompt
+      ? `${botPersonaPrompt}\n\n【底层能力角色参考（仅工具权限与交付风格参考，优先遵循上述 Bot 身份与职责）】\n${expert.systemPrompt}`
+      : expert.systemPrompt)
+      + `${swarmGuide}\n\n${describeRoots(workspaceRoot, extraRoots)}`
       + (() => {
           const skillContext = pluginRuntime.skillPrompt();
           return skillContext ? `\n\n${skillContext}` : "";
@@ -690,6 +702,7 @@ ${expertsCatalogText}
       let pendingThinking = "";
       let pendingText = "";
       let flushTimer: NodeJS.Timeout | null = null;
+      const thinkSplitter = new ThinkStreamSplitter();
       const clearFlushTimer = () => {
         if (flushTimer) {
           clearTimeout(flushTimer);
@@ -801,16 +814,34 @@ ${expertsCatalogText}
             continue;
           }
           if (part.type !== "text-delta") continue;
-          const delta = part.textDelta;
-          fullOutput += delta;
-          flushThinking();
-          pendingText += delta;
-          if (pendingText.length >= 256) {
-            clearFlushTimer();
+          const split = thinkSplitter.push(part.textDelta);
+          if (split.thinking) {
             flushText();
-          } else {
-            scheduleFlush();
+            pendingThinking += split.thinking;
+            if (pendingThinking.length >= 256) {
+              clearFlushTimer();
+              flushThinking();
+            } else {
+              scheduleFlush();
+            }
           }
+          if (split.text) {
+            fullOutput += split.text;
+            flushThinking();
+            pendingText += split.text;
+            if (pendingText.length >= 256) {
+              clearFlushTimer();
+              flushText();
+            } else {
+              scheduleFlush();
+            }
+          }
+        }
+        const tail = thinkSplitter.flush();
+        if (tail.thinking) pendingThinking += tail.thinking;
+        if (tail.text) {
+          fullOutput += tail.text;
+          pendingText += tail.text;
         }
       } finally {
         flushBuffers();
@@ -847,6 +878,14 @@ ${expertsCatalogText}
     errorDetail: string,
     nodeMap: Map<string, RuntimeDagNode>
   ) {
+    // 禁止对修复节点/复测节点本身再次套娃触发自动修复
+    if (failedNode.id.startsWith("fix_") || failedNode.id.startsWith("reverify")) {
+      return;
+    }
+    // 模型调用 / 鉴权 / 网络 / 配额异常不是代码缺陷，不应派发代码修复节点
+    if (!failedNode.isVerificationStep && /(API|401|403|404|429|500|502|503|timeout|ETIMEDOUT|ECONNREFUSED|ENOTFOUND|rate.?limit|quota|unauthorized|model.*not|没有可用模型|未配置模型)/i.test(errorDetail)) {
+      return;
+    }
     if (failedNode.retryCount >= this.maxFixRetries) {
       this.hooks.broadcast({
         type: "dag.node_update",

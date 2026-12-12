@@ -1114,6 +1114,19 @@ export interface GroupMessageMeta {
   boardTitle?: string;
   phase?: string;
   percent?: number;
+  /** 群聊 AI 思考过程 */
+  thinking?: string;
+  thinkingDurationMs?: number;
+  /** 群聊并发派活任务会话框批次 */
+  taskSessionBatch?: boolean;
+  prompt?: string;
+  dispatches?: Array<{
+    botId: string;
+    botName: string;
+    workerId: string;
+    taskId: string;
+    status: string;
+  }>;
 }
 
 /** 群内单条消息（group.messages / group.message） */

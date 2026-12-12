@@ -51,7 +51,7 @@ export function useWorkspace(enabled: boolean) {
 
   const refreshTasks = useCallback(async () => {
     const list = await daemonRpc.request<TaskSummary[]>("task.list", { limit: 100 });
-    setTasks(list);
+    setTasks(list.filter((t) => !(t as { groupId?: string | null }).groupId));
   }, []);
 
   const refreshExperts = useCallback(async () => {

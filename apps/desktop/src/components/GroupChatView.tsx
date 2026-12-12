@@ -20,9 +20,10 @@ import {
   X,
   Zap
 } from "lucide-react";
-import type { CollabApi } from "../hooks/useCollab";
+import type { CollabApi, GroupChatStreamItem, GroupTaskStreamItem } from "../hooks/useCollab";
 import { usePrefs } from "../hooks/usePrefs";
 import { shouldSendPrompt } from "../lib/shortcuts";
+import { ThinkingRow, WorkingIndicator } from "./thread/ThreadPrimitives";
 import { WorkerDrawer } from "./WorkerDrawer";
 import { RunsPanel } from "./RunsPanel";
 import { GroupVisualBoard } from "./visual/GroupVisualBoard";
@@ -141,7 +142,202 @@ interface MentionOption {
   desc: string;
 }
 
-/** Orca Bot Group 式群聊：支持「轻量多 Bot 讨论」与「独立 worktree 并行派活」双模式 */
+/** 流式输出平滑打字机揭示 */
+function useTypewriter(text: string, animate: boolean) {
+  const [shown, setShown] = useState(() => (animate ? "" : text));
+  const textRef = useRef(text);
+  const shownRef = useRef(shown);
+  textRef.current = text;
+  shownRef.current = shown;
+
+  useEffect(() => {
+    if (!animate) {
+      setShown(text);
+      return;
+    }
+    let frame = 0;
+    const step = () => {
+      const target = textRef.current;
+      const cur = shownRef.current;
+      if (cur.length < target.length) {
+        const lag = target.length - cur.length;
+        const nextLen = Math.min(target.length, cur.length + Math.max(1, Math.ceil(lag / 4)));
+        const next = target.slice(0, nextLen);
+        shownRef.current = next;
+        setShown(next);
+      } else if (cur !== target) {
+        shownRef.current = target;
+        setShown(target);
+      }
+      frame = requestAnimationFrame(step);
+    };
+    frame = requestAnimationFrame(step);
+    return () => cancelAnimationFrame(frame);
+  }, [animate]);
+
+  return animate ? shown : text;
+}
+
+function GroupStreamingMessageCard({
+  item,
+  bot
+}: {
+  item: GroupChatStreamItem;
+  bot?: BotInfo;
+}) {
+  const shown = useTypewriter(item.content, true);
+  const waiting = !item.content;
+  return (
+    <div className="group mx-auto flex w-full max-w-[780px] items-start gap-2.5">
+      <BotAvatar avatar={bot?.avatar} size="md" className="mt-0.5" />
+      <div className="min-w-0 flex-1">
+        <div className="mb-1 flex items-center gap-2">
+          <span className="text-xs font-semibold text-fg">{bot?.name ?? "机器人"}</span>
+          {item.modelId && (
+            <span className="rounded-full bg-subtle px-1.5 py-px font-code text-[10px] text-fg-faint">
+              {item.modelId}
+            </span>
+          )}
+          <span className="inline-flex items-center gap-1 rounded-full bg-green-bg px-1.5 py-px text-[10px] font-medium text-green">
+            <Loader2 size={10} className="animate-spin" />
+            {item.thinking && waiting ? "思考中" : "回复中"}
+          </span>
+        </div>
+        {item.thinking && (
+          <div className="mb-1.5">
+            <ThinkingRow text={item.thinking} live={waiting} durationMs={waiting ? undefined : item.thinkingDurationMs} />
+          </div>
+        )}
+        {waiting && (
+          <WorkingIndicator label={item.thinking ? "正在思考" : "正在生成回复"} startedAt={item.startedAt} />
+        )}
+        {shown && (
+          <div className="text-[13.5px] leading-[1.7] break-words whitespace-pre-wrap text-fg">
+            {shown}
+            <span className="ml-0.5 inline-block h-[14px] w-[2px] animate-pulse bg-fg/70 align-middle" />
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function GroupTaskSessionCard({
+  dispatch,
+  bot,
+  stream,
+  taskMessages,
+  onOpenTask,
+  onReply
+}: {
+  dispatch: { botId: string; botName: string; workerId: string; taskId: string; status: string };
+  bot?: BotInfo;
+  stream?: GroupTaskStreamItem;
+  taskMessages: GroupMessageView[];
+  onOpenTask: (taskId: string) => void;
+  onReply: (author: string, snippet: string, messageId: number) => void;
+}) {
+  const resultMsg = [...taskMessages].reverse().find((m) => m.kind === "result");
+  const progressMsgs = taskMessages.filter((m) => m.kind === "progress");
+  const latestProgress = progressMsgs.at(-1);
+  const status: GroupMemberState = resultMsg
+    ? ((resultMsg.meta?.status as GroupMemberState) ?? "completed")
+    : stream?.status ?? (dispatch.status === "failed" ? "failed" : "running");
+  const isRunning = status === "running" || status === "queued";
+  const finalResult = typeof resultMsg?.meta?.result === "string" ? resultMsg.meta.result : undefined;
+  const displayOutput = finalResult ?? stream?.output ?? "";
+  const shownOutput = useTypewriter(displayOutput, isRunning && Boolean(stream?.output));
+  const branch = stream?.branch ?? (progressMsgs.find((m) => typeof m.meta?.branch === "string")?.meta?.branch as string | undefined);
+  const name = bot?.name ?? dispatch.botName;
+
+  return (
+    <div className="rounded-xl border border-line/70 bg-surface/90 p-3">
+      <div className="flex flex-wrap items-center gap-2">
+        <BotAvatar avatar={bot?.avatar} size="sm" title={name} />
+        <span className="text-xs font-semibold text-fg">{name}</span>
+        <span className={`${CHIP} ${STATE_CHIP[status] ?? STATE_CHIP.running}`}>
+          {isRunning && <Loader2 size={10} className="mr-1 inline animate-spin" />}
+          {STATE_LABEL[status] ?? status}
+        </span>
+        {branch && (
+          <span className="inline-flex items-center gap-1 rounded-full bg-subtle px-2 py-0.5 font-code text-[10px] text-fg-faint">
+            <GitBranch size={10} />
+            {branch}
+          </span>
+        )}
+        <span className="rounded-full bg-subtle px-1.5 py-px font-code text-[10px] text-fg-faint">{dispatch.taskId}</span>
+        <div className="ml-auto flex items-center gap-1.5">
+          {resultMsg && (
+            <button
+              type="button"
+              className="inline-flex items-center gap-0.5 rounded-full bg-subtle px-2 py-0.5 text-[11px] text-fg-muted hover:bg-hover hover:text-fg"
+              onClick={() => onReply(name, (finalResult || resultMsg.content).slice(0, 120), resultMsg.id)}
+            >
+              <Reply size={11} /> 引用接力
+            </button>
+          )}
+          <button
+            type="button"
+            className="inline-flex items-center gap-1 rounded-full bg-subtle px-2.5 py-0.5 text-[11px] text-fg-muted hover:bg-hover hover:text-fg"
+            onClick={() => onOpenTask(dispatch.taskId)}
+          >
+            查看详情
+          </button>
+        </div>
+      </div>
+
+      {stream?.phase && isRunning && (
+        <div className="mt-1.5 text-[11.5px] text-fg-muted">
+          {stream.nodeTitle ? `${stream.nodeTitle} · ` : ""}{stream.phase}
+        </div>
+      )}
+
+      {stream?.thinking && (
+        <div className="mt-2">
+          <ThinkingRow
+            text={stream.thinking}
+            live={isRunning && !displayOutput}
+            durationMs={isRunning && !displayOutput ? undefined : stream.thinkingDurationMs}
+          />
+        </div>
+      )}
+
+      {!stream?.thinking && isRunning && !displayOutput && (
+        <div className="mt-2">
+          <WorkingIndicator
+            label={latestProgress?.content || "正在独立 worktree 中执行任务"}
+            startedAt={stream?.thinkingStartedAt ?? undefined}
+          />
+        </div>
+      )}
+
+      {progressMsgs.length > 0 && (
+        <div className="mt-2 flex flex-col gap-1 border-l-2 border-line pl-2.5 text-[11px] text-fg-muted">
+          {progressMsgs.slice(-4).map((pm) => (
+            <div key={pm.id} className="truncate">
+              {pm.content}
+            </div>
+          ))}
+        </div>
+      )}
+
+      {shownOutput && (
+        <div className="mt-2 max-h-60 overflow-y-auto rounded-lg bg-subtle/60 px-3 py-2 text-[12.5px] leading-6 break-words whitespace-pre-wrap text-fg">
+          {shownOutput}
+          {isRunning && <span className="ml-0.5 inline-block h-[13px] w-[2px] animate-pulse bg-fg/70 align-middle" />}
+        </div>
+      )}
+
+      {!shownOutput && resultMsg && status === "failed" && (
+        <div className="mt-2 rounded-lg bg-red-bg/60 px-2.5 py-1.5 text-[11.5px] text-red">
+          {resultMsg.content}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** Orca Bot Group 式群聊：支持「轻量多 Bot 并发讨论」与「独立 worktree 并行派活」双模式 */
 export function GroupChatView({ collab, creation, setCreation, projects, approvals, approvalBusy, onResolve, onOpenTask, disabled }: GroupChatViewProps) {
   const { prefs } = usePrefs();
   const [activeId, setActiveId] = useState<string | null>(null);
@@ -165,6 +361,7 @@ export function GroupChatView({ collab, creation, setCreation, projects, approva
 
   const active = collab.groups.find((g) => g.id === activeId) ?? null;
   const messages = activeId ? collab.messages[activeId] ?? [] : [];
+  const streamingList = activeId ? collab.streamingMessages[activeId] ?? [] : [];
   const statuses = activeId ? collab.statuses[activeId] ?? [] : [];
   const boardTasks = activeId ? collab.boardTasks[activeId] ?? [] : [];
   const groupWorkers = useMemo(
@@ -235,7 +432,7 @@ export function GroupChatView({ collab, creation, setCreation, projects, approva
   useEffect(() => {
     const el = scrollRef.current;
     if (el) el.scrollTop = el.scrollHeight;
-  }, [messages.length, activeId, runningBots.length]);
+  }, [messages.length, streamingList.length, activeId, runningBots.length]);
 
   const applyMention = (opt: MentionOption) => {
     if (!mentionQuery) return;
@@ -288,9 +485,34 @@ export function GroupChatView({ collab, creation, setCreation, projects, approva
     }
   };
 
+  const { batchedTaskIds, taskMessagesMap } = useMemo(() => {
+    const taskIds = new Set<string>();
+    const map = new Map<string, GroupMessageView[]>();
+    for (const m of messages) {
+      if (m.meta?.taskSessionBatch === true && Array.isArray(m.meta.dispatches)) {
+        for (const d of m.meta.dispatches as Array<{ taskId?: string }>) {
+          if (d?.taskId) taskIds.add(d.taskId);
+        }
+      }
+      if (m.taskId && (m.kind === "progress" || m.kind === "result")) {
+        const list = map.get(m.taskId) ?? [];
+        list.push(m);
+        map.set(m.taskId, list);
+      }
+    }
+    return { batchedTaskIds: taskIds, taskMessagesMap: map };
+  }, [messages]);
+
   const visibleMessages = useMemo(
-    () => (showProgress ? messages : messages.filter((m) => m.kind !== "progress")),
-    [messages, showProgress]
+    () =>
+      messages.filter((m) => {
+        if (m.taskId && batchedTaskIds.has(m.taskId) && (m.kind === "progress" || m.kind === "result")) {
+          return false;
+        }
+        if (!showProgress && m.kind === "progress") return false;
+        return true;
+      }),
+    [messages, showProgress, batchedTaskIds]
   );
 
   const renderMessage = (m: GroupMessageView) => {
@@ -335,6 +557,8 @@ export function GroupChatView({ collab, creation, setCreation, projects, approva
 
     if (m.kind === "text" && m.sender === "bot") {
       const modelId = typeof m.meta?.modelId === "string" ? m.meta.modelId : "";
+      const thinkingText = typeof m.meta?.thinking === "string" ? m.meta.thinking : "";
+      const thinkingDurationMs = typeof m.meta?.thinkingDurationMs === "number" ? m.meta.thinkingDurationMs : undefined;
       return (
         <div className="group mx-auto flex w-full max-w-[780px] items-start gap-2.5" key={m.id}>
           <BotAvatar avatar={bot?.avatar} size="md" className="mt-0.5" />
@@ -366,9 +590,49 @@ export function GroupChatView({ collab, creation, setCreation, projects, approva
                 )}
               </div>
             </div>
+            {thinkingText && (
+              <div className="mb-1.5">
+                <ThinkingRow text={thinkingText} live={false} durationMs={thinkingDurationMs} />
+              </div>
+            )}
             <div className="text-[13.5px] leading-[1.7] break-words whitespace-pre-wrap text-fg">
               {renderMentionText(m.content)}
             </div>
+          </div>
+        </div>
+      );
+    }
+
+    if (m.kind === "text" && m.sender === "system" && m.meta?.taskSessionBatch === true && Array.isArray(m.meta.dispatches)) {
+      const dispatches = m.meta.dispatches as Array<{ botId: string; botName: string; workerId: string; taskId: string; status: string }>;
+      const batchPrompt = typeof m.meta.prompt === "string" ? m.meta.prompt : "";
+      return (
+        <div className="mx-auto my-2 w-full max-w-[780px] rounded-2xl border border-line bg-subtle/45 p-3.5" key={m.id}>
+          <div className="mb-2.5 flex items-center gap-2">
+            <span className="inline-flex items-center gap-1 rounded-full bg-surface px-2.5 py-0.5 text-[11px] font-semibold text-fg">
+              <Zap size={12} className="text-amber" />
+              群聊并发任务会话框
+            </span>
+            <span className="text-[11px] text-fg-muted">{dispatches.length} 位成员独立 worktree 并发执行</span>
+            <span className="ml-auto text-[10.5px] text-fg-faint">{relativeTime(m.createdAt)}</span>
+          </div>
+          {batchPrompt && (
+            <div className="mb-2.5 truncate rounded-lg bg-surface/70 px-2.5 py-1.5 text-[11.5px] text-fg-muted">
+              任务目标：{batchPrompt}
+            </div>
+          )}
+          <div className="flex flex-col gap-2">
+            {dispatches.map((d) => (
+              <GroupTaskSessionCard
+                key={d.taskId}
+                dispatch={d}
+                bot={botOf.get(d.botId)}
+                stream={collab.groupTaskStreams[d.taskId]}
+                taskMessages={taskMessagesMap.get(d.taskId) ?? []}
+                onOpenTask={onOpenTask}
+                onReply={(author, snippet, messageId) => setReplyTo({ id: messageId, author, snippet })}
+              />
+            ))}
           </div>
         </div>
       );
@@ -786,12 +1050,15 @@ export function GroupChatView({ collab, creation, setCreation, projects, approva
                       </span>
                       <h3 className="m-0 text-base font-semibold text-fg">群聊已就绪</h3>
                       <p className="m-0 max-w-[420px] text-[12px] leading-[1.7]">
-                        切换下方「群聊讨论」让多位 Bot 顺序交流观点，或切到「并行派活」在独立 worktree 中并行写代码；输入 <code className="rounded bg-active px-1">@</code> 可随时自动补全定向接力。
+                        切换下方「群聊讨论」让多位 Bot 并发交流观点，或切到「并行派活」在独立 worktree 中并发写代码；输入 <code className="rounded bg-active px-1">@</code> 可随时自动补全定向接力。
                       </p>
                     </div>
                   )}
                   {visibleMessages.map(renderMessage)}
-                  {runningBots.length > 0 && (
+                  {streamingList.map((item) => (
+                    <GroupStreamingMessageCard key={item.streamId} item={item} bot={botOf.get(item.botId)} />
+                  ))}
+                  {runningBots.length > 0 && streamingList.length === 0 && (
                     <div className="mx-auto flex w-full max-w-[780px] flex-wrap items-center gap-1.5 px-1 py-1 text-xs text-fg-muted">
                       <Loader2 size={13} className="shrink-0 animate-spin text-green" />
                       {runningBots.map((b) => (

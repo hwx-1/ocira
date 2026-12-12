@@ -141,6 +141,7 @@ import {
 import { BOT_TEMPLATES, buildBotFirstRunRules, buildStructuredSoul, findBotTemplate } from "../system/bot-templates.js";
 import { GROUP_BOARD_PROMPT_MARK, buildGroupBoardPrompt, createGroupBoardTools } from "../system/group-board.js";
 import { buildDirectives } from "../system/directives.js";
+import { ThinkStreamSplitter } from "../model-pool/think-stream.js";
 import { createEntry, deleteEntry, listDir, openExternal, readFile, renameEntry, writeFile } from "../system/fs-ops.js";
 import { buildAccountOverview } from "../system/account.js";
 import { buildUsageStats } from "../system/usage.js";
@@ -1386,10 +1387,17 @@ export class DaemonControlHub {
       // 消费 fullStream 而非 textStream：ai v4 的 textStream 会吞掉错误导致请求永不收敛，
       // fullStream 的 error part 可显式抛出，finish part 携带真实 usage
       let usageInfo: { promptTokens?: number; completionTokens?: number } | undefined;
+      const thinkSplitter = new ThinkStreamSplitter();
       for await (const part of result.fullStream) {
         if (part.type === "text-delta") {
-          assistantText += part.textDelta;
-          this.sendTo(ws, { type: "chat.delta", ...ids, delta: part.textDelta });
+          const split = thinkSplitter.push(part.textDelta);
+          if (split.thinking) {
+            this.sendTo(ws, { type: "chat.thinking", ...ids, delta: split.thinking });
+          }
+          if (split.text) {
+            assistantText += split.text;
+            this.sendTo(ws, { type: "chat.delta", ...ids, delta: split.text });
+          }
         } else if (part.type === "reasoning" && "textDelta" in part && typeof part.textDelta === "string" && part.textDelta) {
           this.sendTo(ws, { type: "chat.thinking", ...ids, delta: part.textDelta });
         } else if (part.type === "error") {
@@ -1397,6 +1405,14 @@ export class DaemonControlHub {
         } else if (part.type === "finish") {
           usageInfo = part.usage;
         }
+      }
+      const tail = thinkSplitter.flush();
+      if (tail.thinking) {
+        this.sendTo(ws, { type: "chat.thinking", ...ids, delta: tail.thinking });
+      }
+      if (tail.text) {
+        assistantText += tail.text;
+        this.sendTo(ws, { type: "chat.delta", ...ids, delta: tail.text });
       }
 
       if (options.bot && !controller.signal.aborted && !assistantText.trim()) {
@@ -1458,78 +1474,164 @@ export class DaemonControlHub {
   }) {
     this.keepAwake.acquire();
     try {
-      for (const bot of options.targets) {
-        // 如果中途群聊被删除或 Bot 被移出/暂停，立即跳过
-        if (!daemonDb.getGroup(options.groupId)) break;
-        const freshBot = daemonDb.getBot(bot.id);
-        if (!freshBot || !freshBot.enabled) continue;
+      const groupCtx = buildBotGroupContext(options.groupId);
+      const userPrompt = [options.replyQuote, options.userContent].filter(Boolean).join("\n\n");
+      // 并发唤醒所有目标 Bot，实时流式推送思考过程与正文，避免排队阻塞
+      await Promise.all(
+        options.targets.map(async (bot) => {
+          if (!daemonDb.getGroup(options.groupId)) return;
+          const freshBot = daemonDb.getBot(bot.id);
+          if (!freshBot || !freshBot.enabled) return;
 
-        this.emit({ type: "group.member_status", groupId: options.groupId, botId: freshBot.id, taskId: null, status: "running" });
-        let replyText = "";
-        let routedModelId = "";
-        try {
-          const groupCtx = buildBotGroupContext(options.groupId);
-          const system = [
-            loadBotPrompt(freshBot, {
-              projectPath: options.projectPath,
-              groupContext: groupCtx
-            }),
-            GROUP_CHAT_SYSTEM_PROMPT,
-            buildDirectives()
-          ]
-            .filter(Boolean)
-            .join("\n\n");
-          const userPrompt = [options.replyQuote, options.userContent].filter(Boolean).join("\n\n");
-          const result = modelPool.streamWithFallback({
-            traceId: `grpchat_${randomUUID().slice(0, 8)}`,
-            expertId: freshBot.expert_id,
-            tier: "fast",
-            ...modelPool.selectBotModel(freshBot.preferred_model_id),
-            system,
-            messages: [{ role: "user", content: userPrompt }],
-            onRoute: (info) => {
-              routedModelId = info.logicalModelId;
-            }
-          });
-          for await (const part of result.fullStream) {
-            if (part.type === "text-delta") {
-              replyText += part.textDelta;
-            } else if (part.type === "error") {
-              throw part.error instanceof Error ? part.error : new Error(String(part.error));
-            }
-          }
-          const finalText = replyText.trim();
-          if (!finalText) throw new Error("模型没有返回回复内容，请重试或切换模型。");
-          const msg = daemonDb.appendGroupMessage({
+          const streamId = `grpstream_${randomUUID().slice(0, 8)}`;
+          const startedAt = Date.now();
+          let thinkingStartedAt: number | null = null;
+          let thinkingDurationMs: number | undefined;
+
+          this.emit({ type: "group.member_status", groupId: options.groupId, botId: freshBot.id, taskId: null, status: "running" });
+          this.emit({
+            type: "group.chat_stream",
             groupId: options.groupId,
-            sender: "bot",
             botId: freshBot.id,
-            kind: "text",
-            content: finalText,
-            taskId: null,
-            meta: {
-              mode: "chat",
+            streamId,
+            replyToId: options.replyToId,
+            phase: "start"
+          });
+
+          let replyText = "";
+          let thinkingText = "";
+          let routedModelId = "";
+          const thinkSplitter = new ThinkStreamSplitter();
+          try {
+            const roleDirective = `【并发群聊分工提醒】你是群内成员「${freshBot.name}」。请严格基于你的身份与职责视角并发作答，聚焦你最擅长的部分，不要机械复读其他成员的视角。`;
+            const system = [
+              loadBotPrompt(freshBot, {
+                projectPath: options.projectPath,
+                groupContext: groupCtx
+              }),
+              roleDirective,
+              GROUP_CHAT_SYSTEM_PROMPT,
+              buildDirectives()
+            ]
+              .filter(Boolean)
+              .join("\n\n");
+
+            const result = modelPool.streamWithFallback({
+              traceId: `grpchat_${randomUUID().slice(0, 8)}`,
+              expertId: freshBot.expert_id,
+              tier: "fast",
+              ...modelPool.selectBotModel(freshBot.preferred_model_id),
+              system,
+              messages: [{ role: "user", content: userPrompt }],
+              onRoute: (info) => {
+                routedModelId = info.logicalModelId;
+              }
+            });
+
+            const emitThinking = (delta: string) => {
+              if (!delta) return;
+              if (thinkingStartedAt === null) thinkingStartedAt = Date.now();
+              thinkingText += delta;
+              this.emit({
+                type: "group.chat_stream",
+                groupId: options.groupId,
+                botId: freshBot.id,
+                streamId,
+                replyToId: options.replyToId,
+                phase: "thinking",
+                delta,
+                modelId: routedModelId || undefined
+              });
+            };
+            const emitText = (delta: string) => {
+              if (!delta) return;
+              if (thinkingStartedAt !== null && thinkingDurationMs === undefined) {
+                thinkingDurationMs = Date.now() - thinkingStartedAt;
+              }
+              replyText += delta;
+              this.emit({
+                type: "group.chat_stream",
+                groupId: options.groupId,
+                botId: freshBot.id,
+                streamId,
+                replyToId: options.replyToId,
+                phase: "delta",
+                delta,
+                modelId: routedModelId || undefined
+              });
+            };
+
+            for await (const part of result.fullStream) {
+              if (part.type === "text-delta") {
+                const split = thinkSplitter.push(part.textDelta);
+                emitThinking(split.thinking);
+                emitText(split.text);
+              } else if (part.type === "reasoning" && "textDelta" in part && typeof part.textDelta === "string" && part.textDelta) {
+                emitThinking(part.textDelta);
+              } else if (part.type === "error") {
+                throw part.error instanceof Error ? part.error : new Error(String(part.error));
+              }
+            }
+            const tail = thinkSplitter.flush();
+            emitThinking(tail.thinking);
+            emitText(tail.text);
+
+            if (thinkingStartedAt !== null && thinkingDurationMs === undefined) {
+              thinkingDurationMs = Date.now() - thinkingStartedAt;
+            }
+            const finalText = replyText.trim();
+            if (!finalText) throw new Error("模型没有返回回复内容，请重试或切换模型。");
+            const msg = daemonDb.appendGroupMessage({
+              groupId: options.groupId,
+              sender: "bot",
+              botId: freshBot.id,
+              kind: "text",
+              content: finalText,
+              taskId: null,
+              meta: {
+                mode: "chat",
+                modelId: routedModelId || undefined,
+                replyToId: options.replyToId,
+                ...(thinkingText.trim() ? { thinking: thinkingText.trim(), thinkingDurationMs: thinkingDurationMs ?? (Date.now() - startedAt) } : {})
+              }
+            });
+            this.emit({
+              type: "group.chat_stream",
+              groupId: options.groupId,
+              botId: freshBot.id,
+              streamId,
+              replyToId: options.replyToId,
+              phase: "done",
               modelId: routedModelId || undefined,
-              replyToId: options.replyToId
-            }
-          });
-          this.emit({ type: "group.message", groupId: options.groupId, message: msg });
-          this.emit({ type: "group.member_status", groupId: options.groupId, botId: freshBot.id, taskId: null, status: "completed" });
-        } catch (err) {
-          const errMsg = err instanceof Error ? err.message : String(err);
-          const sysMsg = daemonDb.appendGroupMessage({
-            groupId: options.groupId,
-            sender: "system",
-            botId: freshBot.id,
-            kind: "text",
-            content: `${freshBot.name} 回复失败：${errMsg}`,
-            taskId: null,
-            meta: { error: errMsg }
-          });
-          this.emit({ type: "group.message", groupId: options.groupId, message: sysMsg });
-          this.emit({ type: "group.member_status", groupId: options.groupId, botId: freshBot.id, taskId: null, status: "failed" });
-        }
-      }
+              message: msg
+            });
+            this.emit({ type: "group.message", groupId: options.groupId, message: msg });
+            this.emit({ type: "group.member_status", groupId: options.groupId, botId: freshBot.id, taskId: null, status: "completed" });
+          } catch (err) {
+            const errMsg = err instanceof Error ? err.message : String(err);
+            this.emit({
+              type: "group.chat_stream",
+              groupId: options.groupId,
+              botId: freshBot.id,
+              streamId,
+              replyToId: options.replyToId,
+              phase: "error",
+              error: errMsg
+            });
+            const sysMsg = daemonDb.appendGroupMessage({
+              groupId: options.groupId,
+              sender: "system",
+              botId: freshBot.id,
+              kind: "text",
+              content: `${freshBot.name} 回复失败：${errMsg}`,
+              taskId: null,
+              meta: { error: errMsg }
+            });
+            this.emit({ type: "group.message", groupId: options.groupId, message: sysMsg });
+            this.emit({ type: "group.member_status", groupId: options.groupId, botId: freshBot.id, taskId: null, status: "failed" });
+          }
+        })
+      );
     } finally {
       this.keepAwake.release();
     }
@@ -2996,11 +3098,21 @@ export class DaemonControlHub {
               const quoteBlock = replyTarget && replySnippet ? `【用户引用了 ${replyAuthor} 的消息】\n${replySnippet}` : "";
               // 任务板模式：每个 Bot 各自从任务板认领一条任务执行，避免全员重复做同一件事
               const boardBlock = mode === "board" ? buildGroupBoardPrompt(groupId) : "";
+              const peerNames = bots.map((b) => `${b.name}${b.persona ? `（${b.persona.split("\n")[0].slice(0, 40)}）` : ""}`).join("、");
               const dispatches: { botId: string; botName: string; workerId: string; taskId: string; status: string }[] = [];
               for (const bot of targets) {
                 try {
+                  const roleIsolationDirective = [
+                    `【群聊协作分工指令 — 你的专属身份：${bot.name}】`,
+                    `群内成员共有：${peerNames}。`,
+                    `本次是并发派活，每位成员都在独立 worktree 中各自执行属于自己的部分。`,
+                    `1. 你只能以「${bot.name}」的身份和职责范围来执行任务，严禁越俎代庖去重复其他成员的工作。`,
+                    `2. 如果用户消息中给不同角色分配了不同阶段的任务（例如先产品/架构拆解，再由前后端实现），请只完成属于「${bot.name}」的产出或前置准备工作，并在结论中清晰列出与其他角色的衔接接口与依赖。`,
+                    `3. 每个角色产出的结果、方案或代码变更必须体现「${bot.name}」的专业视角，不得与其他角色输出雷同内容。`
+                  ].join("\n");
                   const effectivePrompt = [
                     loadBotPrompt(bot, { projectPath: group.project_path, groupContext: groupCtx, instruction: content }),
+                    roleIsolationDirective,
                     quoteBlock,
                     boardBlock,
                     buildDirectives()
@@ -3010,7 +3122,7 @@ export class DaemonControlHub {
                     groupId,
                     botId: bot.id,
                     projectPath: group.project_path,
-                    prompt: content,
+                    prompt: `[${bot.name}] ${content}`,
                     effectivePrompt,
                     expertId: bot.expert_id,
                     modelSelection: modelPool.selectBotModel(bot.preferred_model_id)
@@ -3030,6 +3142,25 @@ export class DaemonControlHub {
                   this.emit({ type: "group.message", groupId, message });
                   dispatches.push({ botId: bot.id, botName: bot.name, workerId: "", taskId: "", status: "failed" });
                 }
+              }
+              const activeDispatches = dispatches.filter((d) => Boolean(d.taskId));
+              if (activeDispatches.length > 0) {
+                const batchMsg = daemonDb.appendGroupMessage({
+                  groupId,
+                  sender: "system",
+                  botId: null,
+                  kind: "text",
+                  content: `已创建 ${activeDispatches.length} 个群聊并发任务会话`,
+                  taskId: null,
+                  meta: {
+                    taskSessionBatch: true,
+                    mode,
+                    prompt: content,
+                    replyToId: userMsg.id,
+                    dispatches: activeDispatches
+                  }
+                });
+                this.emit({ type: "group.message", groupId, message: batchMsg });
               }
               ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { groupId, messageId: userMsg.id, mode, dispatches } }));
             }
@@ -3538,9 +3669,12 @@ export class DaemonControlHub {
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: daemonDb.listPendingApprovals() }));
           } else if (method === "task.list") {
             const limit = Number(params.limit || 50);
-            const rows = (params.archived ? daemonDb.listArchivedTasks(limit) : daemonDb.listTasks(limit)) as (TaskRow & {
+            const includeGroupTasks = params.includeGroupTasks === true;
+            const rawRows = (params.archived ? daemonDb.listArchivedTasks(limit) : daemonDb.listTasks(limit)) as (TaskRow & {
               attachmentIdsJson?: string | null;
             })[];
+            // 群聊派活任务归属群聊内「任务会话框」展示，默认不混入项目主会话列表
+            const rows = includeGroupTasks ? rawRows : rawRows.filter((r) => !r.groupId);
             const tasks = rows.map((r) => {
               const execution = daemonDb.getTaskRound(r.id, r.round);
               const { attachmentIdsJson, extraRootsJson, ...rest } = r;
@@ -4335,11 +4469,13 @@ export class DaemonControlHub {
     modelSelection?: TaskModelSelection,
     round = 1,
     attachmentIds: string[] = [],
-    extraRoots: string[] = []
+    extraRoots: string[] = [],
+    options?: { bypassQueue?: boolean }
   ): "queued" | "accepted" {
     const controller = new AbortController();
     this.activeTasks.set(taskId, { controller, started: false });
-    const willQueue = this.taskSemaphore.available <= 0;
+    const bypassQueue = options?.bypassQueue === true;
+    const willQueue = !bypassQueue && this.taskSemaphore.available <= 0;
     daemonDb.updateTaskStatus(taskId, willQueue ? "queued" : "running");
     if (willQueue) {
       this.broadcast({ type: "task.queued", taskId, position: this.taskSemaphore.queueLength + 1 });
@@ -4347,13 +4483,16 @@ export class DaemonControlHub {
 
     // 排队/运行期间都防止系统空闲休眠；finishTask 统一释放
     this.keepAwake.acquire();
+    const acquireSlot = bypassQueue ? Promise.resolve() : this.taskSemaphore.acquire();
     // 任务执行与 WS 连接完全脱钩：客户端断开不影响 DAG 推进
-    void this.taskSemaphore.acquire().then(async () => {
+    void acquireSlot.then(async () => {
       const entry = this.activeTasks.get(taskId);
       if (entry?.controller !== controller) {
         // 排队期间已被取消/释放并移出任务表：归还槽位并继续派发积压
-        this.taskSemaphore.release();
-        this.pumpQueue();
+        if (!bypassQueue) {
+          this.taskSemaphore.release();
+          this.pumpQueue();
+        }
         return;
       }
       entry.started = true;
@@ -4431,9 +4570,11 @@ export class DaemonControlHub {
         })
         .finally(() => {
           this.activeTasks.delete(taskId);
-          this.taskSemaphore.release();
-          // 槽位空出后立即尝试派发共享队列中的积压任务
-          this.pumpQueue();
+          if (!bypassQueue) {
+            this.taskSemaphore.release();
+            // 槽位空出后立即尝试派发共享队列中的积压任务
+            this.pumpQueue();
+          }
           // 排队中的追问：清场之后起下一轮（必须在 activeTasks 清理之后，否则新轮次会被旧 finally 误删）
           // worker 任务改由 worker 指令队列续跑（指令可被覆盖，普通追问队列不可）
           const settled = daemonDb.getTask(taskId);
@@ -5014,7 +5155,9 @@ export class DaemonControlHub {
     }
     this.emit({ type: "worker.created", worker: this.workerView(daemonDb.getWorker(workerId)!) });
     this.emit({ type: "worker.instruction_started", workerId, instructionId: instruction.id, taskId, round: 1 });
-    const status = this.launchTask(taskId, params.effectivePrompt, worktree.worktreePath ?? params.projectPath, params.expertId, params.modelSelection, 1, [], []);
+    const status = this.launchTask(taskId, params.effectivePrompt, worktree.worktreePath ?? params.projectPath, params.expertId, params.modelSelection, 1, [], [], {
+      bypassQueue: Boolean(params.groupId)
+    });
     this.emitWorkerStatus(workerId);
     return { workerId, taskId, status };
   }

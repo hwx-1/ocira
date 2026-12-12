@@ -454,6 +454,7 @@ function BotCreateStudio({
 }) {
   const defaultExpertId =
     (template && experts.some((e) => e.id === template.expertId) ? template.expertId : null) ??
+    experts.find((e) => e.id === "expert-general-assistant")?.id ??
     experts[0]?.id ??
     "expert-general-assistant";
   const defaultAvatar = template?.avatar

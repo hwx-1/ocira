@@ -25,6 +25,9 @@ vi.mock("../db/sqlite.js", () => ({
     },
     recordUsage: state.usage,
     recordToolCall: vi.fn(),
+    // 节点执行会读取任务与 Bot 用于展示执行角色；本测试不涉及 Bot，返回空即可。
+    getTask: () => undefined,
+    getBot: () => undefined,
     upsertDagNode: state.upsertDagNode
   }
 }));

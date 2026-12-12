@@ -35,6 +35,30 @@ export interface WorkerDetail {
   loaded: boolean;
 }
 
+export interface GroupChatStreamItem {
+  streamId: string;
+  botId: string;
+  replyToId?: number;
+  thinking: string;
+  thinkingDurationMs?: number;
+  thinkingStartedAt: number | null;
+  content: string;
+  modelId?: string;
+  startedAt: number;
+}
+
+export interface GroupTaskStreamItem {
+  taskId: string;
+  status: "running" | "completed" | "failed" | "cancelled";
+  thinking: string;
+  thinkingDurationMs?: number;
+  thinkingStartedAt: number | null;
+  output: string;
+  phase?: string;
+  nodeTitle?: string;
+  branch?: string;
+}
+
 /**
  * 群聊协作数据源：自定义机器人 + 群聊房间 + 群消息流 + 成员实时状态 + worker（并行执行体）。
  * 群消息由 daemon 持久化并经 group.message 事件推送；成员状态 pill 走 group.member_status；
@@ -48,6 +72,8 @@ export function useCollab(enabled: boolean) {
   const [webhookStatus, setWebhookStatus] = useState<BotWebhookStatus | null>(null);
   const [groups, setGroups] = useState<GroupInfo[]>([]);
   const [messages, setMessages] = useState<Record<string, GroupMessageView[]>>({});
+  const [streamingMessages, setStreamingMessages] = useState<Record<string, GroupChatStreamItem[]>>({});
+  const [groupTaskStreams, setGroupTaskStreams] = useState<Record<string, GroupTaskStreamItem>>({});
   const [statuses, setStatuses] = useState<Record<string, GroupMemberStatus[]>>({});
   const [boardTasks, setBoardTasks] = useState<Record<string, GroupBoardTaskView[]>>({});
   const [workers, setWorkers] = useState<WorkerInfo[]>([]);
@@ -383,6 +409,154 @@ export function useCollab(enabled: boolean) {
         if (loadedRef.current.has(groupId)) void refreshStatuses(groupId).catch(() => undefined);
         return;
       }
+      if (type === "group.chat_stream") {
+        const groupId = String(ev.groupId ?? "");
+        const botId = String(ev.botId ?? "");
+        const streamId = String(ev.streamId ?? "");
+        const phase = String(ev.phase ?? "");
+        const modelId = typeof ev.modelId === "string" && ev.modelId ? ev.modelId : undefined;
+        const replyToId = typeof ev.replyToId === "number" ? ev.replyToId : undefined;
+        if (!groupId || !streamId) return;
+        if (phase === "done" || phase === "error") {
+          setStreamingMessages((prev) => {
+            const list = prev[groupId];
+            if (!list) return prev;
+            const next = list.filter((item) => item.streamId !== streamId);
+            return next.length === list.length ? prev : { ...prev, [groupId]: next };
+          });
+          return;
+        }
+        setStreamingMessages((prev) => {
+          const list = prev[groupId] ?? [];
+          const existing = list.find((item) => item.streamId === streamId);
+          const now = Date.now();
+          if (phase === "start" && !existing) {
+            return {
+              ...prev,
+              [groupId]: [
+                ...list,
+                {
+                  streamId,
+                  botId,
+                  replyToId,
+                  thinking: "",
+                  thinkingStartedAt: null,
+                  content: "",
+                  modelId,
+                  startedAt: now
+                }
+              ]
+            };
+          }
+          const delta = typeof ev.delta === "string" ? ev.delta : "";
+          const base: GroupChatStreamItem = existing ?? {
+            streamId,
+            botId,
+            replyToId,
+            thinking: "",
+            thinkingStartedAt: null,
+            content: "",
+            modelId,
+            startedAt: now
+          };
+          let updated: GroupChatStreamItem = { ...base, ...(modelId ? { modelId } : {}) };
+          if (phase === "thinking" && delta) {
+            updated = {
+              ...updated,
+              thinking: updated.thinking + delta,
+              thinkingStartedAt: updated.thinkingStartedAt ?? now
+            };
+          } else if (phase === "delta" && delta) {
+            updated = {
+              ...updated,
+              content: updated.content + delta,
+              thinkingDurationMs:
+                updated.thinkingDurationMs ??
+                (updated.thinkingStartedAt !== null ? now - updated.thinkingStartedAt : undefined)
+            };
+          }
+          return {
+            ...prev,
+            [groupId]: existing ? list.map((item) => (item.streamId === streamId ? updated : item)) : [...list, updated]
+          };
+        });
+        return;
+      }
+      if (type === "dag.node_update") {
+        const taskId = String(ev.taskId ?? "");
+        if (!taskId) return;
+        const thinkingChunk = typeof ev.thinkingChunk === "string" ? ev.thinkingChunk : "";
+        const outputChunk = typeof ev.outputChunk === "string" ? ev.outputChunk : "";
+        const chunkKind = typeof ev.chunkKind === "string" ? ev.chunkKind : "";
+        const phase = typeof ev.phase === "string" ? ev.phase : undefined;
+        const nodeTitle = typeof ev.title === "string" ? ev.title : undefined;
+        if (!thinkingChunk && !outputChunk && !phase && !nodeTitle) return;
+        setGroupTaskStreams((prev) => {
+          const cur: GroupTaskStreamItem = prev[taskId] ?? {
+            taskId,
+            status: "running",
+            thinking: "",
+            thinkingStartedAt: null,
+            output: ""
+          };
+          const now = Date.now();
+          let next: GroupTaskStreamItem = {
+            ...cur,
+            ...(phase ? { phase } : {}),
+            ...(nodeTitle ? { nodeTitle } : {})
+          };
+          if (thinkingChunk) {
+            next = {
+              ...next,
+              thinking: next.thinking + thinkingChunk,
+              thinkingStartedAt: next.thinkingStartedAt ?? now
+            };
+          }
+          if (outputChunk && chunkKind === "text") {
+            next = {
+              ...next,
+              output: next.output + outputChunk,
+              thinkingDurationMs:
+                next.thinkingDurationMs ??
+                (next.thinkingStartedAt !== null ? now - next.thinkingStartedAt : undefined)
+            };
+          }
+          return { ...prev, [taskId]: next };
+        });
+        return;
+      }
+      if (type === "worktree.committed") {
+        const taskId = String(ev.taskId ?? "");
+        const branch = typeof ev.branch === "string" ? ev.branch : "";
+        if (!taskId || !branch) return;
+        setGroupTaskStreams((prev) => {
+          const cur = prev[taskId];
+          if (!cur) return prev;
+          return { ...prev, [taskId]: { ...cur, branch } };
+        });
+        return;
+      }
+      if (type === "task.finished") {
+        const taskId = String(ev.taskId ?? "");
+        if (!taskId) return;
+        const status = (ev.status as GroupTaskStreamItem["status"]) || "completed";
+        setGroupTaskStreams((prev) => {
+          const cur = prev[taskId];
+          if (!cur) return prev;
+          const now = Date.now();
+          return {
+            ...prev,
+            [taskId]: {
+              ...cur,
+              status,
+              thinkingDurationMs:
+                cur.thinkingDurationMs ??
+                (cur.thinkingStartedAt !== null ? now - cur.thinkingStartedAt : undefined)
+            }
+          };
+        });
+        return;
+      }
       if (type === "group.message") {
         const groupId = String(ev.groupId ?? "");
         const message = ev.message as GroupMessageView;
@@ -681,6 +855,8 @@ export function useCollab(enabled: boolean) {
     retryBotRun,
     groups,
     messages,
+    streamingMessages,
+    groupTaskStreams,
     statuses,
     boardTasks,
     workers,
