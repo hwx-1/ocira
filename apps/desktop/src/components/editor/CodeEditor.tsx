@@ -2,6 +2,8 @@ import React, { forwardRef, useEffect, useImperativeHandle, useRef } from "react
 import type * as MonacoTypes from "monaco-editor";
 import { acquireModel, languageOf, monaco, stashViewState, takeViewState, type EditorTheme } from "../../lib/monaco-setup";
 import type { EditorSelection } from "../../lib/editor-ai";
+import { usePrefs } from "../../hooks/usePrefs";
+import { codeTypography } from "../../lib/prefs";
 
 export interface CodeEditorHandle {
   /** 外部重载：全量替换但保留撤销栈 */
@@ -27,9 +29,6 @@ interface CodeEditorProps {
 
 const BASE_OPTIONS: MonacoTypes.editor.IStandaloneEditorConstructionOptions = {
   automaticLayout: true,
-  fontFamily: 'ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace',
-  fontSize: 13,
-  lineHeight: 21,
   minimap: { enabled: true, renderCharacters: false, maxColumn: 90, showSlider: "mouseover" },
   scrollBeyondLastLine: false,
   smoothScrolling: true,
@@ -54,6 +53,8 @@ const BASE_OPTIONS: MonacoTypes.editor.IStandaloneEditorConstructionOptions = {
 /** Monaco 编辑器壳：一个实例 + 每文件一个 model（切换标签保住撤销栈与光标位置） */
 export const CodeEditor = forwardRef<CodeEditorHandle, CodeEditorProps>(function CodeEditor(props, ref) {
   const { path, content, readOnly = false, theme, onChange, onSave, onCursor } = props;
+  const { prefs } = usePrefs();
+  const { fontFamily, fontSize } = codeTypography(prefs);
   const hostRef = useRef<HTMLDivElement | null>(null);
   const editorRef = useRef<MonacoTypes.editor.IStandaloneCodeEditor | null>(null);
   const activePathRef = useRef<string | null>(null);
@@ -135,6 +136,10 @@ export const CodeEditor = forwardRef<CodeEditorHandle, CodeEditorProps>(function
   useEffect(() => {
     editorRef.current?.updateOptions({ readOnly });
   }, [readOnly]);
+
+  useEffect(() => {
+    editorRef.current?.updateOptions({ fontFamily, fontSize, lineHeight: Math.round(fontSize * 1.6) });
+  }, [fontFamily, fontSize]);
 
   useEffect(() => {
     monaco.editor.setTheme(theme);

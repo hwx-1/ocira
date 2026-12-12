@@ -4,6 +4,8 @@ import { daemonRpc } from "../../lib/daemon-rpc";
 import { languageOf, monaco, type EditorTheme } from "../../lib/monaco-setup";
 import { applyUnifiedDiff, diffStat, listHunks } from "../../lib/unified-diff";
 import type { FileProposal, FsReadResult } from "../../lib/workspace-types";
+import { usePrefs } from "../../hooks/usePrefs";
+import { codeTypography } from "../../lib/prefs";
 import { DiffAnnotator } from "../DiffAnnotator";
 import { DiffView } from "../DiffView";
 
@@ -34,6 +36,8 @@ interface LoadedState {
  * 接受时把合并后的完整内容一并回传，由引擎在丢失更新校验后落盘。
  */
 export function ProposalReview({ proposal, theme, compact = false, active = true, disabled, busy, onResolve, onClose }: ProposalReviewProps) {
+  const { prefs } = usePrefs();
+  const { fontFamily, fontSize } = codeTypography(prefs, 12.5);
   const hostRef = useRef<HTMLDivElement | null>(null);
   const diffRef = useRef<monaco.editor.IStandaloneDiffEditor | null>(null);
   const [state, setState] = useState<LoadedState>({ loading: true, error: null, original: "" });
@@ -90,9 +94,6 @@ export function ProposalReview({ proposal, theme, compact = false, active = true
       renderSideBySide: sideBySide,
       useInlineViewWhenSpaceIsLimited: false,
       originalEditable: false,
-      fontSize: 12.5,
-      lineHeight: 20,
-      fontFamily: 'ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace',
       renderOverviewRuler: false,
       scrollBeyondLastLine: false,
       // 审阅场景优先"看得全"：长行折行，不让横向滚动条藏住改动
@@ -106,6 +107,10 @@ export function ProposalReview({ proposal, theme, compact = false, active = true
       diffRef.current = null;
     };
   }, [state.loading, state.error, sideBySide, annotate]);
+
+  useEffect(() => {
+    diffRef.current?.updateOptions({ fontFamily, fontSize, lineHeight: Math.round(fontSize * 1.6) });
+  }, [fontFamily, fontSize, state.loading, state.error, sideBySide, annotate]);
 
   // 勾选变化 → 只换 model，不重建编辑器（避免每次切换都闪一下）
   useEffect(() => {

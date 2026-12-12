@@ -474,7 +474,7 @@ export function buildGroupVisualAgents(
     return {
       botId,
       name: botName,
-      avatar: bot?.avatar ?? "🤖",
+      avatar: bot?.avatar ?? "bot",
       persona: bot?.persona ?? "",
       status,
       claimedTaskPrompt,

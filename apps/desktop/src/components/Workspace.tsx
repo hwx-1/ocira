@@ -96,6 +96,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [panel, setPanel] = useState<"experts" | "models" | "plugins" | "memory" | "bots" | null>(null);
   const [view, setView] = useState<"tasks" | "chat" | "bot" | "groups" | "workspace" | "worktrees" | "git" | "changes" | "settings">("tasks");
+  const settingsBackView = useRef<typeof view>("tasks");
   const [botChatId, setBotChatId] = useState<string | null>(null);
   const [kickoffBotId, setKickoffBotId] = useState<string | null>(null);
   const [manageBotId, setManageBotId] = useState<string | undefined>(undefined);
@@ -184,13 +185,16 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
   const [computerWindowNonce, setComputerWindowNonce] = useState(0);
 
   const selectedTask = ws.tasks.find((t) => t.id === selectedId) ?? null;
+  const recentUnfinishedTask = ws.tasks.find((task) => task.workspacePath === effectiveWorkspace
+    && !task.workerId && task.worktreeState !== "discarded" && (task.status === "interrupted" || task.status === "failed"));
   const savedModel = selectedTask?.modelChoice;
   const modelId = modelDraft && modelDraft.taskId === selectedId
     ? modelDraft.modelId
     : savedModel?.mode === "manual" ? savedModel.modelId : "";
   const detail = selectedId ? ws.details[selectedId] : undefined;
   const taskRunning = selectedTask?.status === "running" || selectedTask?.status === "queued";
-  const followUpMode = daemonSettings.settings.followUp.mode;
+  const configuredFollowUp = daemonSettings.settings.followUp.mode;
+  const followUpMode = selectedTask?.workerId && configuredFollowUp === "steer" ? "queue" : configuredFollowUp;
 
   /** 待审阅的引擎文件改动：fs.writeFile 审批 → 编辑器内联 diff（绝对路径按任务工作区还原） */
   const fileProposals = useMemo<FileProposal[]>(() => {
@@ -368,9 +372,10 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
 
   /** 打开设置；section 指定从个人主页 / 侧栏直接落到某个分区 */
   const showSettings = useCallback((section: SectionId = "account") => {
+    if (view !== "settings") settingsBackView.current = view;
     setSettingsRoute((prev) => ({ section, nonce: prev.nonce + 1 }));
     setView("settings");
-  }, []);
+  }, [view]);
 
   // 其他组件可通过事件打开指定设置分区（例如模型池里的「管理模型」）
   useEffect(() => {
@@ -505,10 +510,10 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
     const selection = { expertId: effectiveExpertId, modelChoice, preferredModelId: modelChoice ? undefined : modelId, attachmentIds };
     try {
       if (selectedTask) {
-        // 同任务续跑：携带历史上下文在原工作目录 / 工作树上继续；执行中则进入排队（本轮结束后自动续跑）
+        // 同任务追问保留历史上下文与原工作目录，执行时机由引擎按当前设置选择。
         const result = await ws.followUp(selectedTask.id, text, selection);
         if (result.steered) setQueueNotice(t("general.followUp.steering"));
-        else if (result.queued) setQueueNotice(`已排队（第 ${result.position ?? 1} 条），本轮结束后自动续跑`);
+        else if (result.queued) setQueueNotice(t("general.followUp.queued", { position: result.position ?? 1 }));
       } else {
         // 未选项目目录也允许派发：任务落到「项目外任务目录」（留空由引擎兜底到主目录）
         if (effectiveWorkspace) localStorage.setItem(WORKSPACE_STORAGE_KEY, effectiveWorkspace);
@@ -719,7 +724,9 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
     </>
   );
 
-  const primaryHidden = (dockOpen && dockMaximized) || view === "workspace";
+  const settingsVisible = view === "settings";
+  const dockVisible = dockOpen && !settingsVisible;
+  const primaryHidden = (dockVisible && dockMaximized) || view === "workspace";
 
   return (
     <div className="flex h-full min-h-0 overflow-hidden">
@@ -765,10 +772,10 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
       />
 
       <div
-        className={`${primaryHidden || botChatVisible ? "hidden" : "flex"} relative min-h-0 min-w-[360px] flex-1 flex-col`}
+        className={`${primaryHidden || botChatVisible ? "hidden" : "flex"} ${settingsVisible ? "min-w-0" : "min-w-[360px]"} relative min-h-0 flex-1 flex-col`}
         aria-hidden={primaryHidden || botChatVisible ? true : undefined}
       >
-      {!dockOpen && !(view === "tasks" && selectedTask) && (
+      {!settingsVisible && !dockOpen && !(view === "tasks" && selectedTask) && (
         <button
           type="button"
           className="absolute top-2.5 right-3 z-20 flex h-7 items-center gap-1.5 rounded-md border border-line bg-surface px-2 text-xs text-fg-muted shadow-xs hover:bg-hover hover:text-fg"
@@ -788,7 +795,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
           initialSection={settingsRoute.section}
           routeNonce={settingsRoute.nonce}
           onSectionChange={(section) => setSettingsRoute((prev) => ({ ...prev, section }))}
-          onBack={startNewThread}
+          onBack={() => setView(settingsBackView.current)}
           onRefreshLocal={refreshAccount}
           onManageModels={() => setPanel("models")}
           onLogout={onLogout}
@@ -826,7 +833,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
           composer={composerBlock}
         />
       ) : (
-        <NewThread composer={composerBlock} onSuggestion={setPrompt} />
+        <NewThread composer={composerBlock} onSuggestion={setPrompt} recentTask={recentUnfinishedTask} onResume={handleSelect} />
       )}
       </div>
 
@@ -918,6 +925,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
       )}
 
       <RightDock
+        suppressed={settingsVisible}
         visualBadge={
           detail
             ? Object.values(detail.nodes).filter(
@@ -962,7 +970,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
             <FilesView
               hidden={false}
               docked={!dockMaximized}
-              visible={dockOpen && dockTab === "files"}
+              visible={dockVisible && dockTab === "files"}
               openRequest={fileOpenRequest}
               quickOpenNonce={quickOpenNonce}
               projects={ws.projects}

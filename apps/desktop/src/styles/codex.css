@@ -1,6 +1,7 @@
 /* Codex 风格浅色主题（对齐 OpenAI Codex 桌面 App 视觉基准） */
 :root {
-  --bg-sidebar: #f9f9f9;
+  --sidebar-base: #f9f9f9;
+  --bg-sidebar: var(--sidebar-base);
   --bg-main: #ffffff;
   --bg-hover: #ececec;
   --bg-active: #e8e8e8;
@@ -41,7 +42,8 @@ body {
   margin: 0;
   background: var(--bg-main);
   color: var(--text-primary);
-  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, "PingFang SC", "Segoe UI", sans-serif;
+  font-family: var(--font-ui, -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, "PingFang SC", "Segoe UI", sans-serif);
+  zoom: var(--ui-zoom, 1);
   font-size: 13px;
   -webkit-font-smoothing: antialiased;
 }
@@ -80,6 +82,41 @@ button {
 @keyframes fadeIn {
   from { opacity: 0; transform: translateY(4px); }
   to { opacity: 1; transform: translateY(0); }
+}
+
+/* ---------- 对话过程流（Claude / Codex 式进度展示） ---------- */
+/* 进行中文案的流光效果：文字本身作为遮罩，一道高光从左向右扫过 */
+@keyframes thread-shimmer {
+  from { background-position: 100% 0; }
+  to { background-position: -100% 0; }
+}
+.thread-shimmer {
+  background-image: linear-gradient(
+    90deg,
+    var(--text-secondary) 0%,
+    var(--text-secondary) 40%,
+    var(--text-primary) 50%,
+    var(--text-secondary) 60%,
+    var(--text-secondary) 100%
+  );
+  background-size: 200% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: thread-shimmer 2.2s linear infinite;
+}
+.thread-enter {
+  animation: fadeIn 0.18s ease-out both;
+}
+@media (prefers-reduced-motion: reduce) {
+  .thread-shimmer {
+    animation: none;
+    color: var(--text-secondary);
+    background: none;
+  }
+  .thread-enter {
+    animation: none;
+  }
 }
 
 /* ---------- 应用骨架 ---------- */
@@ -1621,7 +1658,7 @@ button {
 }
 /* ---------- 个性化：深色主题 / 强调色 / 字号 ---------- */
 :root[data-theme="dark"] {
-  --bg-sidebar: #181818;
+  --sidebar-base: #181818;
   --bg-main: #212121;
   --bg-hover: #2a2a2a;
   --bg-active: #333333;
@@ -1647,8 +1684,21 @@ button {
 :root[data-accent="green"] { --accent: #1a7f37; --accent-contrast: #fff; }
 :root[data-accent="purple"] { --accent: #8250df; --accent-contrast: #fff; }
 :root[data-theme="dark"][data-accent="ink"] { --accent: #ececec; --accent-contrast: #0d0d0d; }
-:root[data-fontsize="s"] body { zoom: 0.92; }
-:root[data-fontsize="l"] body { zoom: 1.1; }
+:root[data-translucent-sidebar="true"] {
+  --bg-sidebar: color-mix(in srgb, var(--sidebar-base) 70%, transparent);
+}
+
+:root[data-pointer-cursors="true"] :is(button:not(:disabled), a[href], [role="button"]:not([aria-disabled="true"])) {
+  cursor: pointer;
+}
+
+:root[data-pointer-cursors="false"] :is(button, a[href], [role="button"], .cursor-pointer) {
+  cursor: default !important;
+}
+
+:root[data-custom-code-size="true"] :is(pre, code, .diff-lines, .diff-line, [data-code-text]) {
+  font-size: var(--code-font-size);
+}
 :root[data-theme="dark"] ::-webkit-scrollbar-thumb { background: #4a4a4a; background-clip: content-box; }
 
 /* ---------- 左下角账户菜单（Codex 式） ---------- */

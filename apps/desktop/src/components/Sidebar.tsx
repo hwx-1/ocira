@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
+import { BotAvatar } from "./BotAvatar";
 import {
   Archive,
   Bot,
@@ -193,7 +194,7 @@ export function Sidebar(props: SidebarProps) {
   };
 
   return (
-    <aside className="flex h-full w-[264px] shrink-0 flex-col border-r border-line bg-sidebar px-2.5 pt-2.5 pb-2 select-none max-[980px]:w-[216px]">
+    <aside className={`${settingsActive ? "hidden" : "flex"} h-full w-[264px] shrink-0 flex-col border-r border-line bg-sidebar px-2.5 pt-2.5 pb-2 select-none max-[980px]:w-[216px]`}>
       <nav className="mb-3.5 flex flex-col gap-px">
         <NavButton icon={<SquarePen size={15} />} label={t("nav.newTask")} onClick={() => onNewThread()} />
         <NavButton icon={<MessageSquare size={15} />} label={t("nav.chat")} active={chatActive} onClick={onOpenChat} />
@@ -207,7 +208,7 @@ export function Sidebar(props: SidebarProps) {
             {bots.map((bot) => (
               <li key={bot.id}>
                 <NavButton
-                  icon={<span className="text-xs">{bot.avatar}</span>}
+                  icon={<BotAvatar avatar={bot.avatar} size="xs" />}
                   label={bot.name}
                   active={bot.id === activeBotId}
                   title={bot.enabled ? bot.name : `${bot.name} (${t("botChat.paused")})`}

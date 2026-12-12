@@ -807,7 +807,7 @@ export function MemoryPanel({
               {bots.length === 0 && <option value="">先创建机器人</option>}
               {bots.map((b) => (
                 <option key={b.id} value={b.id}>
-                  {b.avatar} {b.name}
+                  {b.name}
                 </option>
               ))}
             </select>
@@ -826,7 +826,7 @@ export function MemoryPanel({
         <div className={LIST_CARD} key={m.id}>
           <div className={LC_TITLE}>
             <span className={m.scope === "global" ? CHIP_GREEN : CHIP_GRAY}>
-              {m.scope === "global" ? "全局" : m.scope === "bot" ? `${bots.find((b) => b.id === m.botId)?.avatar ?? "🤖"} ${bots.find((b) => b.id === m.botId)?.name ?? "机器人"}` : baseName(m.projectPath ?? "")}
+              {m.scope === "global" ? "全局" : m.scope === "bot" ? (bots.find((b) => b.id === m.botId)?.name ?? "机器人") : baseName(m.projectPath ?? "")}
             </span>
             <div className="flex-1" />
             {editingId === m.id ? (

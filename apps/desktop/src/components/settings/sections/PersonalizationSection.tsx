@@ -108,6 +108,7 @@ export function PersonalizationSection() {
       <Card title={t("personalization.memories")}>
         <Row label={t("personalization.memoryEnabled")} desc={t("personalization.memoryEnabledDesc")}>
           <Switch
+            label={t("personalization.memoryEnabled")}
             checked={personalization.memoryEnabled}
             disabled={!connected}
             onChange={(memoryEnabled) => void daemon.update({ personalization: { memoryEnabled } }).catch(() => undefined)}
@@ -115,6 +116,7 @@ export function PersonalizationSection() {
         </Row>
         <Row label={t("personalization.memoryAuto")} desc={t("personalization.memoryAutoDesc")}>
           <Switch
+            label={t("personalization.memoryAuto")}
             checked={personalization.memoryAutoGenerate}
             disabled={!connected || !personalization.memoryEnabled}
             onChange={(memoryAutoGenerate) => void daemon.update({ personalization: { memoryAutoGenerate } })}
@@ -167,6 +169,7 @@ export function PersonalizationSection() {
       <Card>
         <Row label={t("personalization.suggestedPrompts")} desc={t("personalization.suggestedPromptsDesc")}>
           <Switch
+            label={t("personalization.suggestedPrompts")}
             checked={prefs.showSuggestedPrompts}
             onChange={(showSuggestedPrompts) => updatePrefs({ showSuggestedPrompts })}
           />

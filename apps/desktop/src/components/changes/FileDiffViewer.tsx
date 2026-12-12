@@ -16,6 +16,8 @@ import {
 import type { GitFileDiffResult } from "@myagent/protocol-sdk";
 import { languageOf, monaco, type EditorTheme } from "../../lib/monaco-setup";
 import type { ReviewNote } from "../../lib/unified-diff";
+import { usePrefs } from "../../hooks/usePrefs";
+import { codeTypography } from "../../lib/prefs";
 
 interface FileDiffViewerProps {
   data: GitFileDiffResult | null;
@@ -66,6 +68,8 @@ function lineAt(data: GitFileDiffResult, side: "old" | "new", line: number): str
 
 /** Monaco 左右/行内 Diff + 行号/选区批注；同一文件只创建一次编辑器实例。 */
 export function FileDiffViewer(props: FileDiffViewerProps) {
+  const { prefs } = usePrefs();
+  const { fontFamily, fontSize } = codeTypography(prefs, 12.5);
   const {
     data,
     loading,
@@ -107,9 +111,6 @@ export function FileDiffViewer(props: FileDiffViewerProps) {
       renderSideBySide: sideBySide,
       useInlineViewWhenSpaceIsLimited: false,
       originalEditable: false,
-      fontSize: 12.5,
-      lineHeight: 20,
-      fontFamily: 'ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace',
       renderOverviewRuler: true,
       scrollBeyondLastLine: false,
       diffWordWrap: wordWrap ? "on" : "off",
@@ -156,6 +157,10 @@ export function FileDiffViewer(props: FileDiffViewerProps) {
     // 实例只建一次；data 通过 model effect 更新。
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  useEffect(() => {
+    editorRef.current?.updateOptions({ fontFamily, fontSize, lineHeight: Math.round(fontSize * 1.6) });
+  }, [fontFamily, fontSize]);
 
   useEffect(() => {
     editorRef.current?.updateOptions({

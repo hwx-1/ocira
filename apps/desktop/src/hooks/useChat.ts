@@ -20,11 +20,14 @@ export function useChat(enabled: boolean, botId?: string) {
   const [messages, setMessages] = useState<ChatMessageView[]>([]);
   const [sending, setSending] = useState<"chat" | "task" | null>(null);
   const [thinking, setThinking] = useState("");
+  const [turnStartedAt, setTurnStartedAt] = useState<number | null>(null);
+  const [thinkingDurationMs, setThinkingDurationMs] = useState<number | undefined>(undefined);
   const [error, setError] = useState<string | null>(null);
   const [loadingHistory, setLoadingHistory] = useState(false);
 
   const activeIdRef = useRef<string | null>(null);
   const pending = useRef<PendingTurn | null>(null);
+  const thinkingStartRef = useRef<number | null>(null);
   const historyVersion = useRef(0);
   const messagesRef = useRef(messages);
   messagesRef.current = messages;
@@ -59,6 +62,9 @@ export function useChat(enabled: boolean, botId?: string) {
     setSession(sessionId);
     setMessages([]);
     setThinking("");
+    thinkingStartRef.current = null;
+    setTurnStartedAt(null);
+    setThinkingDurationMs(undefined);
     setError(null);
     void loadHistory(sessionId);
   }, [loadHistory, setSession]);
@@ -69,6 +75,9 @@ export function useChat(enabled: boolean, botId?: string) {
     setSession(null);
     setMessages([]);
     setThinking("");
+    thinkingStartRef.current = null;
+    setTurnStartedAt(null);
+    setThinkingDurationMs(undefined);
     setError(null);
     setLoadingHistory(false);
   }, [setSession]);
@@ -117,12 +126,19 @@ export function useChat(enabled: boolean, botId?: string) {
 
       if (type === "chat.thinking") {
         const delta = String(event.delta ?? "");
-        if (delta) setThinking((prev) => prev + delta);
+        if (delta) {
+          if (thinkingStartRef.current === null) thinkingStartRef.current = Date.now();
+          setThinking((prev) => prev + delta);
+        }
         return;
       }
 
       if (type === "chat.delta") {
         const delta = String(event.delta ?? "");
+        if (thinkingStartRef.current !== null) {
+          setThinkingDurationMs(Date.now() - thinkingStartRef.current);
+          thinkingStartRef.current = null;
+        }
         setMessages((prev) => {
           const last = prev.at(-1);
           return last?.id === -1
@@ -132,6 +148,10 @@ export function useChat(enabled: boolean, botId?: string) {
         return;
       }
 
+      if (thinkingStartRef.current !== null) {
+        setThinkingDurationMs(Date.now() - thinkingStartRef.current);
+        thinkingStartRef.current = null;
+      }
       pending.current = null;
       setSending(null);
       if (type === "chat.error") {
@@ -152,6 +172,9 @@ export function useChat(enabled: boolean, botId?: string) {
     historyVersion.current += 1;
     setError(null);
     setThinking("");
+    thinkingStartRef.current = null;
+    setTurnStartedAt(Date.now());
+    setThinkingDurationMs(undefined);
     setSending("chat");
     const content = images.length
       ? [
@@ -244,6 +267,8 @@ export function useChat(enabled: boolean, botId?: string) {
     activeId,
     messages,
     thinking,
+    turnStartedAt,
+    thinkingDurationMs,
     streaming: sending === "chat",
     dispatching: sending === "task",
     error,

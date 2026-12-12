@@ -290,6 +290,7 @@ export function Composer(props: ComposerProps) {
   };
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
+    if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
     if (summonTrigger && summonCandidates.length > 0) {
       if (e.key === "ArrowDown") {
         e.preventDefault();

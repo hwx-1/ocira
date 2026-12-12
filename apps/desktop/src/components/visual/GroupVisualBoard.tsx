@@ -1,4 +1,5 @@
 import React, { useMemo } from "react";
+import { BotAvatar } from "../BotAvatar";
 import {
   CheckCircle2,
   ChevronRight,
@@ -134,9 +135,7 @@ export function GroupVisualBoard({
               >
                 {/* 头部：机器人身份 + 实时状态 */}
                 <div className="flex items-center gap-2 border-b border-line/80 bg-subtle/50 px-3.5 py-2.5">
-                  <span className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-active text-sm">
-                    {card.avatar}
-                  </span>
+                  <BotAvatar avatar={card.avatar} size="md" />
                   <div className="min-w-0 flex-1">
                     <div className="truncate text-[13px] font-semibold text-fg" title={card.name}>
                       {card.name}

@@ -39,7 +39,7 @@ export function ShortcutsSection() {
     setRecording(null);
     const clashes = findConflicts(id, keys);
     if (clashes.length > 0) {
-      setConflict({ id, keys });
+      setConflict({ id: clashes[0].id, keys });
       return;
     }
     setConflict(null);
@@ -119,7 +119,7 @@ export function ShortcutsSection() {
                           <Button onClick={() => setRecording(cmd.id)}>{t("common.edit")}</Button>
                           <Button disabled={sameShortcut(keys, cmd.defaultKeys)} onClick={() => {
                             const clashes = findConflicts(cmd.id, cmd.defaultKeys);
-                            if (clashes.length) setConflict({ id: cmd.id, keys: cmd.defaultKeys });
+                            if (clashes.length) setConflict({ id: clashes[0].id, keys: cmd.defaultKeys });
                             else { setConflict(null); setBinding(cmd.id, null); }
                           }}>{t("common.reset")}</Button>
                           <Button disabled={!keys} onClick={() => {

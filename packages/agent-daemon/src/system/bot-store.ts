@@ -487,14 +487,21 @@ export function loadBotPrompt(bot: BotRow, options: {
 }
 
 export function buildBotGroupContext(groupId: string): string {
-  const recent = daemonDb.getGroupMessages(groupId, 60).filter((message) => message.kind === "text").slice(-12);
+  const recent = daemonDb
+    .getGroupMessages(groupId, 80)
+    .filter((message) => message.kind === "text" || message.kind === "result")
+    .slice(-16);
   if (!recent.length) return "";
   const names = new Map(daemonDb.listBots().map((bot) => [bot.id, bot.name]));
   const lines = recent.map((message) => {
     const author = message.sender === "user" ? "用户" : names.get(message.botId ?? "") ?? "系统";
-    return `- ${author}：${message.content.slice(0, 200)}`;
+    if (message.kind === "result") {
+      const resultText = typeof message.meta?.result === "string" ? message.meta.result : message.content;
+      return `- ${author}（任务结果）：${resultText.slice(0, 320)}`;
+    }
+    return `- ${author}：${message.content.slice(0, 260)}`;
   });
-  return `【群聊上下文（最近发言）】\n${clip(lines.join("\n"), 2500)}`;
+  return `【群聊上下文（最近发言与任务结果）】\n${clip(lines.join("\n"), 4200)}`;
 }
 
 export function buildExternalEventBlock(event: {
@@ -609,7 +616,7 @@ export function parseBotPackageBundle(raw: unknown): BotPackageBundle {
     version: 1,
     exportedAt: typeof obj.exportedAt === "number" ? obj.exportedAt : Date.now(),
     name: name.slice(0, 40),
-    avatar: typeof obj.avatar === "string" && obj.avatar.trim() ? obj.avatar.trim().slice(0, 8) : "🤖",
+    avatar: typeof obj.avatar === "string" && obj.avatar.trim() ? obj.avatar.trim().slice(0, 24) : "bot",
     accentColor: typeof obj.accentColor === "string" ? obj.accentColor.slice(0, 24) : null,
     expertId: typeof obj.expertId === "string" ? obj.expertId.trim() : "",
     persona: typeof obj.persona === "string" ? obj.persona.slice(0, 2000) : "",

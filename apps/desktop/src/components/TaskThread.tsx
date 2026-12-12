@@ -1,6 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
-  Brain,
   Check,
   ChevronDown,
   ChevronRight,
@@ -11,6 +10,8 @@ import {
   ExternalLink,
   GitBranch,
   GitMerge,
+  Image as ImageIcon,
+  ListChecks,
   Loader2,
   MessageSquare,
   Network,
@@ -18,7 +19,6 @@ import {
   RotateCw,
   ShieldAlert,
   ShieldCheck,
-  Sparkles,
   Terminal,
   Trash2,
   X
@@ -30,6 +30,7 @@ import {
   isSystemNodeId,
   type ApprovalItem,
   type NodeState,
+  type NodeStep,
   type TaskDetail,
   type TaskSummary,
   type TimelineItem
@@ -37,7 +38,16 @@ import {
 import { DiffView } from "./DiffView";
 import { AgentVisualBoard } from "./visual/AgentVisualBoard";
 import { EphemeralSwarmCard } from "./EphemeralSwarmCard";
-import { AgentCollabStrip } from "./visual/AgentCollabStrip";
+import { ActivityLog } from "./thread/ActivityLog";
+import { CopyButton, Markdown } from "./thread/Markdown";
+import { PlanChecklist } from "./thread/PlanChecklist";
+import { ProcessSummaryBar, WorkingIndicator } from "./thread/ThreadPrimitives";
+import {
+  describeCurrentActivity,
+  formatDuration,
+  splitFinalAnswer,
+  summarizeSteps
+} from "./thread/activity-model";
 
 interface TaskThreadProps {
   task: TaskSummary;
@@ -102,22 +112,6 @@ function collectTurnNodes(items: TimelineItem[], detail: TaskDetail | undefined)
   return result;
 }
 
-/** 提取本轮最终交付结果文本（过滤系统调度横幅，保留业务专家干净产出） */
-function extractTurnResult(workNodes: NodeState[]): { sections: Array<{ title: string; content: string }>; plain: string } {
-  const sections: Array<{ title: string; content: string }> = [];
-  for (const node of workNodes) {
-    const clean = getNodeResultText(node).replace(/\[VERIFY_(?:PASSED|FAILED)\]/g, "").trim();
-    if (!clean) continue;
-    sections.push({ title: node.title, content: clean });
-  }
-  if (sections.length === 0) return { sections: [], plain: "" };
-  if (sections.length === 1) return { sections, plain: sections[0].content };
-  return {
-    sections,
-    plain: sections.map((s) => `### ${s.title}\n\n${s.content}`).join("\n\n")
-  };
-}
-
 /** 提取失败节点中的错误摘要，避免失败原因被折叠隐藏 */
 function extractTurnError(allNodes: NodeState[]): string {
   const failedNodes = allNodes.filter((n) => n.status === "failed");
@@ -134,7 +128,7 @@ function extractTurnError(allNodes: NodeState[]): string {
   return "";
 }
 
-/** Codex 式任务线程：顶部标题栏 + 思考过程/最终结果分层对话流 + 底部输入框 */
+/** Codex / Claude 式任务线程：顶部标题栏 + 时间序过程流与 Markdown 答案 + 底部输入框 */
 export function TaskThread(props: TaskThreadProps) {
   const { task, detail, experts, pendingApprovals, approvalBusy, onResolve, onRefresh, onOpenWeb, changesOpen, onToggleChanges, onOpenChanges, onOpenComputerWindow, composer } = props;
 
@@ -281,15 +275,15 @@ export function TaskThread(props: TaskThreadProps) {
         </div>
       ) : (
         <div className="min-h-0 flex-1 overflow-y-auto" ref={scrollRef} onScroll={handleScroll}>
-          <div className="mx-auto flex w-full max-w-[760px] flex-col gap-5 px-6 pt-6 pb-4 max-[980px]:px-3.5">
+          <div className="mx-auto flex w-full max-w-[760px] flex-col gap-6 px-6 pt-6 pb-4 max-[980px]:px-3.5">
             {turns.map((turn, idx) => (
               <TurnSection
                 key={`${task.id}_${turn.key}`}
                 turn={turn}
+                isFirstTurn={idx === 0}
                 isLastTurn={idx === turns.length - 1}
                 task={task}
                 detail={detail}
-                experts={experts}
                 expertName={expertName}
                 pendingIds={pendingIds}
                 approvalBusy={approvalBusy}
@@ -311,17 +305,18 @@ export function TaskThread(props: TaskThreadProps) {
 }
 
 /**
- * 单轮对话视图（对齐 Codex 桌面端体验）：
- * - 未出最终结果前：实时展开思考过程与阶段性汇报（规划、工具调用、思考流、执行步骤）；
- * - 产生最终结果后：过程自动折叠为一行可点击的摘要条，由最终结果直接覆盖主展示区；
- * - 任何待人工审批卡片始终置顶可见，不被折叠隐藏。
+ * 单轮对话视图（对齐 Claude Code / Codex 的进度呈现）：
+ * - 运行中：按时间顺序平铺「思考 → 工具调用 → 正文」，多步骤任务顶部有实时打勾的计划清单，
+ *   底部固定一行「✻ 正在读取 …/App.tsx… 12s」告诉用户 AI 此刻在做什么、做了多久；
+ * - 完成后：过程收起为「已处理 2m 13s · 读取 5 个文件 · 运行 2 条命令 ›」，最终回答以 Markdown 直接呈现；
+ * - 待人工审批卡片始终暴露在主对话流中，不被折叠。
  */
 function TurnSection({
   turn,
+  isFirstTurn,
   isLastTurn,
   task,
   detail,
-  experts,
   expertName,
   pendingIds,
   approvalBusy,
@@ -330,10 +325,10 @@ function TurnSection({
   onOpenVisual
 }: {
   turn: TurnGroup;
+  isFirstTurn: boolean;
   isLastTurn: boolean;
   task: TaskSummary;
   detail: TaskDetail | undefined;
-  experts: ExpertConfig[];
   expertName: (id: string) => string;
   pendingIds: Set<string>;
   approvalBusy: Record<string, "approve" | "reject">;
@@ -362,38 +357,57 @@ function TurnSection({
               ? "cancelled"
               : "failed"
       : "completed";
-
   const isFinished = turnStatus === "completed" || turnStatus === "failed" || turnStatus === "cancelled";
 
   const allNodes = useMemo(() => collectTurnNodes(turn.items, detail), [turn.items, detail]);
   const workNodes = useMemo(() => allNodes.filter((n) => !isSystemNodeId(n.nodeId)), [allNodes]);
-  const { plain: finalResult } = useMemo(() => extractTurnResult(workNodes), [workNodes]);
+  const multiStep = workNodes.length > 1;
   const errorSummary = useMemo(() => (turnStatus === "failed" ? extractTurnError(allNodes) : ""), [turnStatus, allNodes]);
 
-  // 收集正在运行中的阶段性进展与思考文本
+  // 每个业务节点拆出「过程步骤」与「最终回答」：最后一次工具调用之后的正文即回答
+  const nodeSplits = useMemo(() => {
+    const map = new Map<string, { processSteps: NodeStep[]; finalText: string }>();
+    for (const node of workNodes) {
+      const steps = node.steps ?? [];
+      const split = splitFinalAnswer(steps);
+      const fallback = getNodeResultText(node);
+      map.set(node.nodeId, split.finalText ? split : { processSteps: steps, finalText: fallback });
+    }
+    return map;
+  }, [workNodes]);
+
+  const finalResult = useMemo(() => {
+    const sections = workNodes
+      .map((node) => ({
+        title: node.title,
+        content: (nodeSplits.get(node.nodeId)?.finalText ?? "").replace(/\[VERIFY_(?:PASSED|FAILED)\]/g, "").trim()
+      }))
+      .filter((s) => s.content);
+    if (sections.length <= 1) return sections[0]?.content ?? "";
+    return sections.map((s) => `### ${s.title}\n\n${s.content}`).join("\n\n");
+  }, [workNodes, nodeSplits]);
+
   const runningNode = useMemo(
     () => workNodes.find((n) => n.status === "running") ?? allNodes.find((n) => n.status === "running"),
     [workNodes, allNodes]
   );
-  const allPhases = useMemo(() => {
-    const list: Array<{ nodeTitle: string; phase: string; active: boolean }> = [];
-    for (const node of workNodes) {
-      node.phases.forEach((phase, idx) => {
-        list.push({
-          nodeTitle: node.title,
-          phase,
-          active: node.status === "running" && idx === node.phases.length - 1
-        });
-      });
+  const allSteps = useMemo(() => workNodes.flatMap((n) => n.steps ?? []), [workNodes]);
+
+  // 本轮耗时：节点最早开始 → 最晚结束（首轮在尚无节点时回退 task.createdAt，让计时器立刻生效）
+  const timing = useMemo(() => {
+    let start: number | undefined;
+    let end: number | undefined;
+    for (const node of allNodes) {
+      const s = node.startedAt ?? node.steps?.[0]?.startedAt;
+      if (s !== undefined && (start === undefined || s < start)) start = s;
+      const e = node.completedAt ?? node.updatedAt;
+      if (e !== undefined && (end === undefined || e > end)) end = e;
     }
-    return list;
-  }, [workNodes]);
+    if (start === undefined && isFirstTurn && task.createdAt) start = task.createdAt;
+    if (end === undefined && isFinished && isLastTurn && task.updatedAt) end = task.updatedAt;
+    return { start, end };
+  }, [allNodes, isFirstTurn, isFinished, isLastTurn, task.createdAt, task.updatedAt]);
 
-  const activeThinking = runningNode?.thinking.trim() ?? "";
-  const latestPhase = allPhases[allPhases.length - 1]?.phase ?? "";
-  const completedWorkCount = workNodes.filter((n) => n.status === "completed").length;
-
-  // 待审批项（始终显示，不折叠）与提交后的工作树卡片（结果下方展示）
   const pendingApprovalItems = turn.items.filter(
     (it): it is Extract<TimelineItem, { kind: "approval" }> =>
       it.kind === "approval" && !it.resolved && pendingIds.has(it.approval.approvalId)
@@ -403,157 +417,114 @@ function TurnSection({
     .find((it): it is Extract<TimelineItem, { kind: "worktree" }> => it.kind === "worktree" && it.action === "committed");
 
   const processItems = turn.items.filter((it) => {
-    if (it.kind === "finished") return false;
+    if (it.kind === "finished" || it.kind === "follow_up") return false;
     if (it.kind === "approval" && !it.resolved && pendingIds.has(it.approval.approvalId)) return false;
+    if (isFinished && it === committedWorktreeItem && it.hasChanges) return false;
     return true;
   });
+  const planItem = processItems.find((it): it is Extract<TimelineItem, { kind: "plan" }> => it.kind === "plan");
 
-  // 默认行为：未出结果（运行中）自动展开过程；出结果后自动折叠，由最终结果覆盖展示，点击可随时展开过程
-  const autoOpenProcess = !isFinished;
-  const processOpen = manualProcessOpen ?? autoOpenProcess;
+  // 仅当过程里确实有可展开的内容时才展示折叠条，避免纯文本直出回合出现空折叠区
+  const hasVisibleProcess = useMemo(() => {
+    if (multiStep) return true;
+    for (const item of processItems) {
+      if (item.kind === "terminal" || item.kind === "approval" || item.kind === "job" || item.kind === "vision" || item.kind === "worktree") {
+        return true;
+      }
+      if (item.kind === "plan" && item.plan.goalSummary.trim()) return true;
+      if (item.kind === "node" && detail) {
+        const node = detail.nodes[item.nodeId];
+        if (!node) continue;
+        if (isSystemNodeId(node.nodeId)) {
+          if ((node.steps ?? []).some((s) => s.kind === "thinking" && s.text.trim())) return true;
+          continue;
+        }
+        const procSteps = nodeSplits.get(node.nodeId)?.processSteps ?? node.steps ?? [];
+        if (procSteps.length > 0 || node.phases.length > 0) return true;
+        if (node.status === "failed" && node.output.trim()) return true;
+      }
+    }
+    return false;
+  }, [multiStep, processItems, detail, nodeSplits]);
 
-  // 运行中顶部实时状态文案
-  const liveStatusLabel = useMemo(() => {
-    if (!detail?.loaded && isLastTurn) return "正在同步任务进展…";
-    if (turnStatus === "queued") return "任务排队中，等待执行槽位…";
-    if (latestPhase && runningNode) return `${runningNode.title} · ${latestPhase}`;
-    if (activeThinking && runningNode) return `正在思考 · ${runningNode.title}`;
+  const processOpen = manualProcessOpen ?? !isFinished;
+
+  const liveLabel = useMemo(() => {
+    if (!detail?.loaded && isLastTurn) return "正在同步任务进展";
+    if (turnStatus === "queued") return "排队中，等待执行槽位";
+    if (pendingApprovalItems.length > 0) return "等待你的审批";
     if (runningNode) {
-      if (isSystemNodeId(runningNode.nodeId)) return "正在思考并拆解执行计划…";
-      return `正在执行 · ${runningNode.title}`;
+      if (isSystemNodeId(runningNode.nodeId)) return /summary/.test(runningNode.nodeId) ? "正在汇总结果" : "正在理解需求并规划步骤";
+      const activity = describeCurrentActivity(runningNode.steps);
+      return multiStep ? `${runningNode.title} · ${activity}` : activity;
     }
-    return "正在思考并拆解任务…";
-  }, [detail?.loaded, isLastTurn, turnStatus, latestPhase, activeThinking, runningNode]);
+    return workNodes.length > 0 ? "正在推进下一步" : "正在思考";
+  }, [detail?.loaded, isLastTurn, turnStatus, pendingApprovalItems.length, runningNode, multiStep, workNodes.length]);
 
-  // 完成后折叠条摘要文案
-  const collapsedSummaryLabel = useMemo(() => {
+  const summaryTitle = useMemo(() => {
+    const span = timing.start !== undefined && timing.end !== undefined ? timing.end - timing.start : undefined;
+    const d = span !== undefined && span >= 1000 ? ` ${formatDuration(span)}` : "";
+    if (turnStatus === "failed") return `执行失败${d ? ` ·${d}` : ""}`;
+    if (turnStatus === "cancelled") return `已取消${d ? ` ·${d}` : ""}`;
+    return `已处理${d}`;
+  }, [timing, turnStatus]);
+
+  const summaryMeta = useMemo(() => {
     const parts: string[] = [];
-    if (workNodes.length > 0) {
-      parts.push(`已完成 ${completedWorkCount}/${workNodes.length} 个步骤`);
-    } else if (allNodes.length > 0) {
-      parts.push(`已执行 ${allNodes.length} 个阶段`);
-    }
-    if (allPhases.length > 0) {
-      parts.push(`${allPhases.length} 项过程操作`);
-    }
-    if (parts.length === 0) {
-      return turnStatus === "completed" ? "思考与执行已完成" : turnStatus === "cancelled" ? "执行已取消" : "执行已中止";
-    }
+    if (multiStep) parts.push(`${workNodes.filter((n) => n.status === "completed").length}/${workNodes.length} 个步骤`);
+    const work = summarizeSteps(allSteps);
+    if (work) parts.push(work);
     return parts.join(" · ");
-  }, [workNodes.length, completedWorkCount, allNodes.length, allPhases.length, turnStatus]);
+  }, [multiStep, workNodes, allSteps]);
+
+  const flow = detail ? (
+    <div className="flex min-w-0 flex-col gap-1.5">
+      {multiStep && (
+        <PlanChecklist nodes={workNodes} expertName={expertName} onOpenNode={(id) => onOpenVisual(id)} goal={planItem?.plan.goalSummary} />
+      )}
+      {processItems.map((item, i) => (
+        <ProcessItemView
+          key={i}
+          item={item}
+          detail={detail}
+          multiStep={multiStep}
+          turnFinished={isFinished}
+          nodeSplits={nodeSplits}
+          expertName={expertName}
+          onOpenChanges={onOpenChanges}
+          onOpenVisual={onOpenVisual}
+        />
+      ))}
+    </div>
+  ) : null;
 
   return (
     <div className="flex flex-col gap-3">
       {/* 用户消息气泡 */}
       <div className="flex justify-end">
-        <div className="max-w-[85%] rounded-[18px] bg-bubble px-4 py-2.5 text-[13px] leading-[1.65] break-words whitespace-pre-wrap text-fg">
+        <div className="max-w-[85%] rounded-[18px] bg-bubble px-4 py-2.5 text-[13.5px] leading-[1.65] break-words whitespace-pre-wrap text-fg">
           {turn.prompt}
         </div>
       </div>
 
-      {/* 多 Agent 认领与实时进度概览条（本轮出现业务节点时展示，点击可打开编程视图与任务详情） */}
-      {workNodes.length > 0 && (
-        <AgentCollabStrip workNodes={workNodes} experts={experts} onOpenVisual={onOpenVisual} />
-      )}
+      {/* 运行中：过程实时平铺 */}
+      {!isFinished && flow}
 
-      {/* 思考与执行过程区块：未出结果时展开展示思考与阶段汇报；出结果后自动折叠为一行可点击查看过程 */}
-      {(isRunning || processItems.length > 0 || (!detail?.loaded && isLastTurn)) && (
-        <div
-          className={
-            processOpen
-              ? "overflow-hidden rounded-xl border border-line bg-subtle/50"
-              : "flex flex-col"
-          }
-        >
-          <button
-            type="button"
-            className={
-              processOpen
-                ? "flex w-full items-center gap-2 border-b border-line/70 px-3 py-2 text-left text-xs text-fg-muted hover:bg-hover/60"
-                : "group inline-flex w-fit max-w-full items-center gap-1.5 rounded-lg px-2 py-1 text-left text-xs text-fg-muted transition-colors hover:bg-hover hover:text-fg"
-            }
-            onClick={() => setManualProcessOpen(!processOpen)}
-            aria-expanded={processOpen}
-          >
-            {isRunning ? (
-              <Loader2 size={13} className="shrink-0 animate-spin text-fg-muted" />
-            ) : (
-              <Brain size={13} className="shrink-0 text-fg-faint group-hover:text-fg-muted" />
-            )}
-            <span className="min-w-0 truncate font-medium text-fg/85">
-              {isRunning ? liveStatusLabel : collapsedSummaryLabel}
-            </span>
-            {workNodes.length > 0 && isRunning && (
-              <span className="shrink-0 rounded-full bg-active px-1.5 py-0.5 text-[10px] tabular-nums text-fg-muted">
-                {completedWorkCount}/{workNodes.length}
-              </span>
-            )}
-            <span className="ml-auto flex shrink-0 items-center gap-1 text-[11px] text-fg-faint">
-              <span>{processOpen ? "收起过程" : "查看过程"}</span>
-              {processOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-            </span>
-          </button>
-
-          {processOpen && (
-            <div className="flex flex-col gap-2.5 p-3">
-              {/* 实时思考流预览（模型输出 reasoning 时展示） */}
-              {isRunning && activeThinking && (
-                <div className="rounded-lg border border-line/70 bg-surface/80 px-3 py-2">
-                  <div className="mb-1 flex items-center gap-1.5 text-[11px] font-medium text-fg-faint">
-                    <Sparkles size={11} />
-                    <span>思考过程</span>
-                  </div>
-                  <div className="max-h-[140px] overflow-y-auto text-[12px] leading-[1.6] break-words whitespace-pre-wrap text-fg-muted">
-                    {activeThinking}
-                  </div>
-                </div>
-              )}
-
-              {/* 实时阶段性回报（工具调用链） */}
-              {isRunning && allPhases.length > 0 && (
-                <div className="flex flex-col gap-1 rounded-lg border border-line/70 bg-surface/80 px-3 py-2">
-                  <div className="mb-0.5 text-[11px] font-medium text-fg-faint">阶段进展</div>
-                  {allPhases.slice(-6).map((entry, idx) => (
-                    <div key={`${entry.phase}_${idx}`} className="flex items-center gap-1.5 text-[12px] text-fg-muted">
-                      {entry.active ? (
-                        <Loader2 size={11} className="shrink-0 animate-spin text-fg-muted" />
-                      ) : (
-                        <Check size={11} className="shrink-0 text-green" />
-                      )}
-                      <span className="min-w-0 truncate">{entry.phase}</span>
-                    </div>
-                  ))}
-                </div>
-              )}
-
-              {/* 还没有任何事件时的明确等待提示 */}
-              {processItems.length === 0 && (
-                <div className={META_ROW}>
-                  <Loader2 size={12} className="animate-spin" />
-                  <span>{turnStatus === "queued" ? "排队等待执行槽位…" : "主控专家正在理解需求并规划执行步骤…"}</span>
-                </div>
-              )}
-
-              {/* 完整过程时间线项 */}
-              {detail &&
-                processItems.map((item, i) => (
-                  <TimelineRow
-                    key={i}
-                    item={item}
-                    detail={detail}
-                    expertName={expertName}
-                    pendingIds={pendingIds}
-                    approvalBusy={approvalBusy}
-                    onResolve={onResolve}
-                    onOpenChanges={onOpenChanges}
-                  />
-                ))}
-            </div>
-          )}
+      {/* 完成后：过程收起为一行摘要，可展开回看 */}
+      {isFinished && hasVisibleProcess && (
+        <div className="flex min-w-0 flex-col gap-1.5">
+          <ProcessSummaryBar
+            title={summaryTitle}
+            meta={summaryMeta}
+            open={processOpen}
+            onToggle={() => setManualProcessOpen(!processOpen)}
+            tone={turnStatus === "failed" ? "danger" : turnStatus === "cancelled" ? "muted" : "default"}
+          />
+          {processOpen && <div className="thread-enter pb-1">{flow}</div>}
         </div>
       )}
 
-      {/* 待人工审批卡片：始终暴露在主对话流中，不受过程折叠影响 */}
+      {/* 待人工审批卡片：始终暴露在主对话流中 */}
       {pendingApprovalItems.map((item) => (
         <ApprovalCard
           key={item.approval.approvalId}
@@ -564,27 +535,33 @@ function TurnSection({
         />
       ))}
 
-      {/* 最终结果覆盖区：任务完成后直接呈现干净结果，无需点开折叠节点 */}
+      {/* 底部实时状态行 */}
+      {isRunning && <WorkingIndicator label={liveLabel} startedAt={timing.start} />}
+
+      {/* 最终回答 */}
       {isFinished && finalResult && (
-        <div className="text-[13.5px] leading-[1.7] text-fg">
-          <FormattedResult text={finalResult} />
+        <div className="group/answer flex flex-col gap-1.5">
+          <div className="text-[13.5px] leading-[1.75] text-fg">
+            <Markdown text={finalResult} />
+          </div>
+          <div className="flex items-center gap-1 opacity-0 transition-opacity group-hover/answer:opacity-100 focus-within:opacity-100">
+            <CopyButton text={finalResult} className="h-6 px-1.5" />
+          </div>
         </div>
       )}
 
-      {/* 已完成但未输出正文（例如纯工具/工作树变更任务） */}
       {turnStatus === "completed" && !finalResult && (
         <div className={META_ROW}>
           <CircleCheck size={14} className="text-green" />
-          <span>任务已完成，可点击上方「查看过程」浏览执行详情</span>
+          <span>任务已完成{hasVisibleProcess ? "，展开上方过程可查看执行详情" : ""}</span>
         </div>
       )}
 
-      {/* 工作树变更快捷入口：放在最终结果下方，便于直接审阅代码变更 */}
+      {/* 代码变更入口：紧跟最终回答 */}
       {isFinished && committedWorktreeItem?.hasChanges && (
         <WorktreeRow item={committedWorktreeItem} onOpenChanges={onOpenChanges} />
       )}
 
-      {/* 失败或取消状态反馈 */}
       {turnStatus === "failed" && (
         <div className="rounded-xl border border-red/30 bg-red-bg px-3.5 py-2.5 text-[12.5px] leading-[1.6] text-red">
           <div className="flex items-center gap-1.5 font-medium">
@@ -605,228 +582,182 @@ function TurnSection({
   );
 }
 
-/** 轻量级结果排版：支持围栏代码块、标题、列表与行内代码，零额外依赖 */
-function FormattedResult({ text }: { text: string }) {
-  const blocks = useMemo(() => {
-    const result: Array<{ kind: "code"; lang: string; content: string } | { kind: "text"; content: string }> = [];
-    const fenceRe = /```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g;
-    let lastIdx = 0;
-    let match: RegExpExecArray | null;
-    while ((match = fenceRe.exec(text)) !== null) {
-      if (match.index > lastIdx) {
-        result.push({ kind: "text", content: text.slice(lastIdx, match.index) });
-      }
-      result.push({ kind: "code", lang: match[1] || "", content: match[2].replace(/\n$/, "") });
-      lastIdx = fenceRe.lastIndex;
-    }
-    if (lastIdx < text.length) {
-      result.push({ kind: "text", content: text.slice(lastIdx) });
-    }
-    return result;
-  }, [text]);
-
-  return (
-    <div className="flex flex-col gap-2.5 break-words">
-      {blocks.map((block, idx) =>
-        block.kind === "code" ? (
-          <div key={idx} className="overflow-hidden rounded-xl border border-line bg-subtle">
-            {block.lang && (
-              <div className="border-b border-line px-3 py-1 font-code text-[11px] text-fg-faint">{block.lang}</div>
-            )}
-            <pre className="m-0 overflow-x-auto p-3 font-code text-[12px] leading-[1.6] text-fg">
-              <code>{block.content}</code>
-            </pre>
-          </div>
-        ) : (
-          <TextBlock key={idx} content={block.content} />
-        )
-      )}
-    </div>
-  );
-}
-
-function renderInline(line: string): React.ReactNode {
-  const parts = line.split(/(`[^`]+`|\*\*[^*]+\*\*)/g);
-  return parts.map((part, idx) => {
-    if (part.startsWith("`") && part.endsWith("`") && part.length >= 2) {
-      return (
-        <code key={idx} className="rounded bg-active px-1 py-0.5 font-code text-[12px] text-fg">
-          {part.slice(1, -1)}
-        </code>
-      );
-    }
-    if (part.startsWith("**") && part.endsWith("**") && part.length >= 4) {
-      return (
-        <strong key={idx} className="font-semibold text-fg">
-          {part.slice(2, -2)}
-        </strong>
-      );
-    }
-    return <React.Fragment key={idx}>{part}</React.Fragment>;
-  });
-}
-
-function TextBlock({ content }: { content: string }) {
-  const lines = content.split("\n");
-  const elements: React.ReactNode[] = [];
-  let i = 0;
-  while (i < lines.length) {
-    const line = lines[i];
-    if (!line.trim()) {
-      i++;
-      continue;
-    }
-    const headingMatch = line.match(/^(#{1,3})\s+(.+)$/);
-    if (headingMatch) {
-      const level = headingMatch[1].length;
-      const cls =
-        level === 1
-          ? "mt-1 text-[16px] font-semibold text-fg"
-          : level === 2
-            ? "mt-1 text-[14.5px] font-semibold text-fg"
-            : "mt-0.5 text-[13.5px] font-semibold text-fg";
-      elements.push(
-        <div key={i} className={cls}>
-          {renderInline(headingMatch[2])}
-        </div>
-      );
-      i++;
-      continue;
-    }
-    if (/^\s*[-*]\s+/.test(line)) {
-      const items: string[] = [];
-      const start = i;
-      while (i < lines.length && /^\s*[-*]\s+/.test(lines[i])) {
-        items.push(lines[i].replace(/^\s*[-*]\s+/, ""));
-        i++;
-      }
-      elements.push(
-        <ul key={start} className="my-0.5 flex list-disc flex-col gap-1 pl-5">
-          {items.map((item, j) => (
-            <li key={j}>{renderInline(item)}</li>
-          ))}
-        </ul>
-      );
-      continue;
-    }
-    if (/^\s*\d+\.\s+/.test(line)) {
-      const items: string[] = [];
-      const start = i;
-      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
-        items.push(lines[i].replace(/^\s*\d+\.\s+/, ""));
-        i++;
-      }
-      elements.push(
-        <ol key={start} className="my-0.5 flex list-decimal flex-col gap-1 pl-5">
-          {items.map((item, j) => (
-            <li key={j}>{renderInline(item)}</li>
-          ))}
-        </ol>
-      );
-      continue;
-    }
-    const paraLines: string[] = [];
-    const start = i;
-    while (
-      i < lines.length &&
-      lines[i].trim() &&
-      !/^(#{1,3})\s+/.test(lines[i]) &&
-      !/^\s*[-*]\s+/.test(lines[i]) &&
-      !/^\s*\d+\.\s+/.test(lines[i])
-    ) {
-      paraLines.push(lines[i]);
-      i++;
-    }
-    elements.push(
-      <p key={start} className="m-0 whitespace-pre-wrap">
-        {paraLines.map((pl, j) => (
-          <React.Fragment key={j}>
-            {j > 0 && "\n"}
-            {renderInline(pl)}
-          </React.Fragment>
-        ))}
-      </p>
-    );
-  }
-  return <>{elements}</>;
-}
-
-function TimelineRow({
+/** 过程流中的单个时间线项 */
+function ProcessItemView({
   item,
   detail,
+  multiStep,
+  turnFinished,
+  nodeSplits,
   expertName,
-  pendingIds,
-  approvalBusy,
-  onResolve,
-  onOpenChanges
+  onOpenChanges,
+  onOpenVisual
 }: {
   item: TimelineItem;
   detail: TaskDetail;
+  multiStep: boolean;
+  turnFinished: boolean;
+  nodeSplits: Map<string, { processSteps: NodeStep[]; finalText: string }>;
   expertName: (id: string) => string;
-  pendingIds: Set<string>;
-  approvalBusy: Record<string, "approve" | "reject">;
-  onResolve: (approvalId: string, approved: boolean, feedback?: string) => void;
   onOpenChanges: () => void;
+  onOpenVisual: (nodeId?: string) => void;
 }) {
   switch (item.kind) {
-    case "follow_up":
-      return null;
-    case "worktree":
-      return <WorktreeRow item={item} onOpenChanges={onOpenChanges} />;
-    case "vision":
-      return (
-        <div>
-          <p className="m-0 mb-1 text-[12.5px] leading-[1.65] whitespace-pre-wrap text-fg-muted">
-            🖼 已分析 {item.attachmentIds.length} 张图片附件：{item.summary}
-          </p>
-          <span className="text-xs text-fg-faint">视觉模型产出已并入任务上下文</span>
-        </div>
-      );
     case "plan":
+      // 多步骤计划由顶部计划清单承载；单步骤计划只留一行说明
+      if (multiStep || !item.plan.goalSummary.trim()) return null;
       return (
-        <div className="rounded-lg border border-line/70 bg-surface px-3 py-2">
-          <p className="m-0 mb-0.5 text-[12.5px] leading-[1.6] whitespace-pre-wrap text-fg">{item.plan.goalSummary}</p>
-          <span className="text-[11px] text-fg-faint">已拆解 {item.plan.nodes.length} 个执行步骤</span>
+        <div className="flex min-w-0 items-center gap-2 py-[3px] text-[12.5px] text-fg-muted">
+          <ListChecks size={13} className="shrink-0 text-fg-faint" />
+          <span className="shrink-0">已制定计划</span>
+          <span className="min-w-0 truncate text-fg-faint" title={item.plan.goalSummary}>{item.plan.goalSummary}</span>
         </div>
       );
     case "node": {
       const node = detail.nodes[item.nodeId];
       if (!node) return null;
-      return <NodeCard node={node} expertName={expertName} />;
+      if (isSystemNodeId(node.nodeId)) {
+        // 规划 / 汇总节点只展示其思考，不展示内部 JSON 等中间产物
+        const thinking = (node.steps ?? []).filter((s) => s.kind === "thinking");
+        return thinking.length > 0 ? <ActivityLog steps={thinking} live={node.status === "running"} keyPrefix={node.nodeId} /> : null;
+      }
+      return (
+        <NodeActivity
+          node={node}
+          split={nodeSplits.get(node.nodeId)}
+          multiStep={multiStep}
+          turnFinished={turnFinished}
+          expertName={expertName}
+          onOpenVisual={onOpenVisual}
+        />
+      );
     }
     case "terminal":
-      return <TerminalBlock text={item.text} />;
+      return <TerminalBlock text={item.text} defaultOpen={!turnFinished} />;
     case "approval":
       return (
-        <ApprovalCard
-          item={item}
-          pending={pendingIds.has(item.approval.approvalId)}
-          busy={approvalBusy[item.approval.approvalId]}
-          onResolve={onResolve}
-        />
+        <div className="flex min-w-0 items-center gap-2 py-[3px] text-[12.5px] text-fg-muted" title={item.approval.summary}>
+          {item.approved ? <ShieldCheck size={13} className="shrink-0 text-green" /> : <ShieldAlert size={13} className="shrink-0 text-red" />}
+          <span className="shrink-0">{item.resolved ? (item.approved ? "已允许" : "已拒绝") : "审批已失效"}</span>
+          <span className="min-w-0 truncate text-fg-faint">{item.approval.summary}</span>
+          {item.feedback && <span className="min-w-0 truncate text-fg-faint">· {item.feedback}</span>}
+        </div>
       );
     case "job":
       return (
-        <div className="flex items-center gap-2 rounded-xl border border-line bg-surface px-3 py-2 text-[12.5px] text-fg-muted">
+        <div className="flex min-w-0 items-center gap-2 py-[3px] text-[12.5px] text-fg-muted">
           <Terminal size={13} className="shrink-0 text-fg-faint" />
-          <span className="min-w-0 flex-1 truncate font-code text-[11.5px]" title={item.command}>
-            {item.command}
+          <span className={`shrink-0 ${item.status === "running" ? "thread-shimmer font-medium" : ""}`}>
+            {item.status === "running" ? "后台运行" : "后台任务"}
           </span>
+          <code className="min-w-0 truncate rounded-[5px] bg-active px-1.5 py-[1px] font-code text-[11.5px] text-fg" title={item.command}>
+            {item.command}
+          </code>
           {item.status === "running" ? (
-            <span className={CHIP_GRAY}>
-              <Loader2 size={10} className="animate-spin" />
-              后台运行
-            </span>
+            <Loader2 size={12} className="shrink-0 animate-spin text-fg-faint" />
           ) : item.status === "completed" ? (
-            <span className={CHIP_GREEN}>已完成</span>
+            <Check size={12} className="shrink-0 text-green" />
           ) : (
-            <span className={CHIP_RED}>{item.status}</span>
+            <span className="shrink-0 text-[11px] text-red">{item.status}{item.exitCode !== null ? ` (${item.exitCode})` : ""}</span>
           )}
         </div>
       );
-    case "finished":
+    case "vision":
+      return (
+        <div className="flex min-w-0 items-start gap-2 py-[3px] text-[12.5px] text-fg-muted">
+          <ImageIcon size={13} className="mt-[3px] shrink-0 text-fg-faint" />
+          <span className="min-w-0">
+            已分析 {item.attachmentIds.length} 张图片
+            {item.summary && <span className="text-fg-faint"> · {item.summary}</span>}
+          </span>
+        </div>
+      );
+    case "worktree":
+      return <WorktreeRow item={item} onOpenChanges={onOpenChanges} />;
+    default:
       return null;
   }
+}
+
+/** 业务节点的过程：单步骤任务直接平铺；多步骤任务每个节点一个可折叠分组 */
+function NodeActivity({
+  node,
+  split,
+  multiStep,
+  turnFinished,
+  expertName,
+  onOpenVisual
+}: {
+  node: NodeState;
+  split?: { processSteps: NodeStep[]; finalText: string };
+  multiStep: boolean;
+  turnFinished: boolean;
+  expertName: (id: string) => string;
+  onOpenVisual: (nodeId?: string) => void;
+}) {
+  const live = node.status === "running" || node.status === "waiting_approval";
+  const [manual, setManual] = useState<boolean | null>(null);
+  const open = manual ?? (live || node.status === "failed");
+  // 完成后最终回答在下方单独展示，这里只保留过程；运行中正文实时流式展示
+  const steps = turnFinished ? (split?.processSteps ?? node.steps ?? []) : (node.steps ?? []);
+  const legacy = steps.length === 0 && node.phases.length > 0;
+  const failedFallback = steps.length === 0 && !legacy && node.status === "failed" && node.output.trim();
+
+  const body = legacy ? (
+    <div className="flex flex-col">
+      {node.phases.map((phase, idx) => (
+        <div key={`${phase}_${idx}`} className="flex min-w-0 items-center gap-2 py-[3px] text-[12.5px] text-fg-muted">
+          <Check size={12} className="shrink-0 text-fg-faint" />
+          <span className="min-w-0 truncate">{phase}</span>
+        </div>
+      ))}
+    </div>
+  ) : failedFallback ? (
+    <pre className="m-0 max-h-[180px] overflow-y-auto rounded-lg bg-subtle p-2.5 font-code text-[11.5px] leading-[1.6] break-words whitespace-pre-wrap text-red">
+      {node.output.trim()}
+    </pre>
+  ) : (
+    <ActivityLog
+      steps={steps}
+      live={live}
+      textVariant={!turnFinished && !multiStep ? "answer" : "narration"}
+      keyPrefix={node.nodeId}
+    />
+  );
+
+  if (!multiStep) return body;
+
+  const duration =
+    node.startedAt && node.completedAt && node.completedAt - node.startedAt >= 1000 ? formatDuration(node.completedAt - node.startedAt) : "";
+  const hasBody = steps.length > 0 || legacy || Boolean(failedFallback);
+  return (
+    <div className="flex min-w-0 flex-col">
+      <div className="group flex min-w-0 items-center gap-2 py-[3px] text-[12.5px]">
+        <button
+          type="button"
+          className="flex min-w-0 flex-1 items-center gap-2 text-left disabled:cursor-default"
+          onClick={() => setManual(!open)}
+          disabled={!hasBody}
+          aria-expanded={open}
+        >
+          <NodeStatusIcon status={node.status} />
+          <span className={`min-w-0 truncate font-medium ${live ? "text-fg" : "text-fg-muted"}`}>{node.title}</span>
+          <span className="shrink-0 text-[11px] text-fg-faint">{expertName(node.expertId)}</span>
+          {duration && <span className="shrink-0 text-[11px] tabular-nums text-fg-faint">{duration}</span>}
+          {hasBody && (open ? <ChevronDown size={12} className="shrink-0 text-fg-faint" /> : <ChevronRight size={12} className="shrink-0 text-fg-faint" />)}
+        </button>
+        <button
+          type="button"
+          className="shrink-0 rounded px-1 text-[11px] text-fg-faint opacity-0 hover:text-fg group-hover:opacity-100"
+          onClick={() => onOpenVisual(node.nodeId)}
+          title="在编程视图中查看该步骤详情"
+        >
+          详情
+        </button>
+      </div>
+      {open && hasBody && <div className="mt-0.5 ml-[6px] border-l border-line pl-3.5">{body}</div>}
+    </div>
+  );
 }
 
 function WorktreeRow({
@@ -840,10 +771,9 @@ function WorktreeRow({
     case "created":
       return (
         <div className={META_ROW} title={item.worktreePath}>
-          <GitBranch size={14} className="shrink-0 text-fg-muted" />
+          <GitBranch size={13} className="shrink-0 text-fg-faint" />
           <span>
-            已创建隔离工作树 <code className="font-code text-[11.5px]">{item.branch}</code>
-            ，变更不会影响主工作区
+            已创建隔离工作树 <code className="font-code text-[11.5px]">{item.branch}</code>，变更不会影响主工作区
           </span>
         </div>
       );
@@ -856,27 +786,28 @@ function WorktreeRow({
         >
           <GitBranch size={14} className="shrink-0 text-fg-muted" />
           <span className="flex-1">
-            变更了 {item.changedFiles} 个文件（已提交到 {item.branch}）
+            变更了 {item.changedFiles} 个文件（已提交到 <code className="font-code text-[11.5px]">{item.branch}</code>）
           </span>
+          <span className="shrink-0 text-[11.5px] text-fg-faint">查看变更</span>
           <ChevronRight size={13} className="shrink-0 text-fg-faint" />
         </button>
       ) : (
         <div className={META_ROW}>
-          <GitBranch size={14} className="shrink-0 text-fg-faint" />
+          <GitBranch size={13} className="shrink-0 text-fg-faint" />
           <span>本轮未产生代码变更</span>
         </div>
       );
     case "applied":
       return (
         <div className={META_ROW}>
-          <GitMerge size={14} className="shrink-0 text-green" />
+          <GitMerge size={13} className="shrink-0 text-green" />
           <span>已把 {item.changedFiles} 个文件的变更应用到主工作区（暂存未提交）</span>
         </div>
       );
     case "discarded":
       return (
         <div className={META_ROW}>
-          <Trash2 size={14} className="shrink-0 text-fg-faint" />
+          <Trash2 size={13} className="shrink-0 text-fg-faint" />
           <span>已丢弃隔离工作树与分支 {item.branch}</span>
         </div>
       );
@@ -886,105 +817,53 @@ function WorktreeRow({
 function NodeStatusIcon({ status }: { status: NodeState["status"] }) {
   switch (status) {
     case "running":
-      return <Loader2 size={14} className="animate-spin text-fg-muted" />;
+      return <Loader2 size={13} className="shrink-0 animate-spin text-fg-muted" />;
     case "waiting_approval":
-      return <ShieldAlert size={14} className="text-amber" />;
+      return <ShieldAlert size={13} className="shrink-0 text-amber" />;
     case "completed":
-      return <CircleCheck size={14} className="text-green" />;
+      return <CircleCheck size={13} className="shrink-0 text-green" />;
     case "failed":
-      return <CircleX size={14} className="text-red" />;
+      return <CircleX size={13} className="shrink-0 text-red" />;
     default:
-      return <Circle size={14} className="text-fg-faint" />;
+      return <Circle size={13} className="shrink-0 text-fg-faint" />;
   }
 }
 
-function NodeCard({ node, expertName }: { node: NodeState; expertName: (id: string) => string }) {
-  const [manual, setManual] = useState<boolean | null>(null);
-  const autoOpen = node.status === "running" || node.status === "waiting_approval" || node.status === "failed";
-  const open = manual ?? autoOpen;
-
-  const outRef = useRef<HTMLPreElement>(null);
-  useEffect(() => {
-    const el = outRef.current;
-    if (el && open) el.scrollTop = el.scrollHeight;
-  }, [node.output, open]);
-
-  const hasDetail = Boolean(node.output || node.thinking || node.phases.length > 0);
-
-  return (
-    <div className="overflow-hidden rounded-xl border border-line bg-surface">
-      <button
-        type="button"
-        className="flex w-full items-center gap-2 px-3 py-2 text-left text-[12.5px] text-fg hover:bg-subtle"
-        onClick={() => setManual(!open)}
-      >
-        {open ? <ChevronDown size={13} className="shrink-0 text-fg-faint" /> : <ChevronRight size={13} className="shrink-0 text-fg-faint" />}
-        <NodeStatusIcon status={node.status} />
-        <span className="min-w-0 flex-1 truncate font-medium">{node.title}</span>
-        {node.phases.length > 0 && (
-          <span className="shrink-0 rounded-full bg-active px-1.5 py-0.5 text-[10px] text-fg-faint">
-            {node.phases.length} 步操作
-          </span>
-        )}
-        <span className="shrink-0 text-[11px] text-fg-faint">{expertName(node.expertId)}</span>
-      </button>
-      {open && hasDetail && (
-        <div className="border-t border-line bg-subtle/60">
-          {node.phases.length > 0 && (
-            <div className="flex flex-col gap-1 border-b border-line/70 px-3 py-2">
-              {node.phases.map((phase, idx) => (
-                <div key={`${phase}_${idx}`} className="flex items-center gap-1.5 text-[11.5px] text-fg-muted">
-                  <Check size={11} className="shrink-0 text-fg-faint" />
-                  <span className="min-w-0 truncate">{phase}</span>
-                </div>
-              ))}
-            </div>
-          )}
-          {node.thinking && (
-            <div className="border-b border-line/70 px-3 py-2">
-              <div className="mb-1 text-[10.5px] font-medium text-fg-faint">思考记录</div>
-              <pre className="m-0 max-h-[140px] overflow-y-auto font-sans text-[11.5px] leading-[1.55] break-words whitespace-pre-wrap text-fg-muted">
-                {node.thinking}
-              </pre>
-            </div>
-          )}
-          {node.output && (
-            <pre
-              className="m-0 max-h-[260px] overflow-y-auto p-3 font-code text-[11.5px] leading-[1.6] break-words whitespace-pre-wrap text-fg-muted"
-              ref={outRef}
-            >
-              {node.output}
-            </pre>
-          )}
-        </div>
-      )}
-    </div>
-  );
-}
-
-function TerminalBlock({ text }: { text: string }) {
+function TerminalBlock({ text, defaultOpen = true }: { text: string; defaultOpen?: boolean }) {
   const ref = useRef<HTMLPreElement>(null);
   const pinnedRef = useRef(true);
+  const [open, setOpen] = useState(defaultOpen);
   useEffect(() => {
     const el = ref.current;
     if (el && pinnedRef.current) el.scrollTop = el.scrollHeight;
-  }, [text]);
+  }, [text, open]);
+  const lineCount = text.split("\n").filter((l) => l.trim()).length;
   return (
-    <div className="overflow-hidden rounded-xl border border-line bg-surface">
-      <div className="flex items-center gap-1.5 border-b border-line bg-subtle px-3 py-1.5 text-xs text-fg-muted">
-        <Terminal size={12} />
-        <span>终端输出</span>
-      </div>
-      <pre
-        className="m-0 max-h-[240px] overflow-y-auto bg-subtle p-3 font-code text-[11.5px] leading-[1.6] break-words whitespace-pre-wrap text-fg-muted"
-        ref={ref}
-        onScroll={() => {
-          const el = ref.current;
-          if (el) pinnedRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
-        }}
+    <div className="overflow-hidden rounded-[10px] border border-line bg-subtle">
+      <button
+        type="button"
+        className="flex w-full items-center gap-1.5 px-3 py-1.5 text-left text-[11.5px] text-fg-muted hover:text-fg"
+        onClick={() => setOpen(!open)}
+        aria-expanded={open}
       >
-        {text}
-      </pre>
+        <Terminal size={12} className="text-fg-faint" />
+        <span>终端输出</span>
+        <span className="text-fg-faint">{lineCount} 行</span>
+        <span className="flex-1" />
+        {open ? <ChevronDown size={12} className="text-fg-faint" /> : <ChevronRight size={12} className="text-fg-faint" />}
+      </button>
+      {open && (
+        <pre
+          className="m-0 max-h-[220px] overflow-y-auto border-t border-line/70 p-3 font-code text-[11.5px] leading-[1.6] break-words whitespace-pre-wrap text-fg-muted"
+          ref={ref}
+          onScroll={() => {
+            const el = ref.current;
+            if (el) pinnedRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
+          }}
+        >
+          {text}
+        </pre>
+      )}
     </div>
   );
 }

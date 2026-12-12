@@ -6,7 +6,10 @@ import {
   ChevronDown,
   ChevronRight,
   Clock3,
+  Cpu,
+  Loader2,
   MessageSquare,
+  RefreshCw,
   Search,
   ShieldCheck,
   Sparkles,
@@ -22,10 +25,15 @@ import type {
   CreateBotInput,
   ExpertConfig,
   ImportBotBundleInput,
+  LocalAgentInfo,
+  LocalDiscoveredModel,
+  LocalScanResult,
   LogicalModel
 } from "@myagent/protocol-sdk";
 import type { ProjectInfo } from "../lib/workspace-types";
+import { daemonRpc } from "../lib/daemon-rpc";
 import { useI18n } from "../lib/i18n";
+import { BotAvatar, BotAvatarPicker, normalizeBotAvatarId } from "./BotAvatar";
 
 const INPUT =
   "w-full rounded-lg border border-line-strong bg-surface px-2.5 py-1.5 text-xs text-fg outline-none focus:border-amber-border disabled:opacity-50";
@@ -35,7 +43,6 @@ const PRIMARY =
   "inline-flex shrink-0 items-center justify-center gap-1.5 rounded-full bg-accent px-3.5 py-1.5 text-[12px] font-medium text-accent-contrast hover:opacity-90 disabled:opacity-50";
 const LABEL = "mb-1 block text-[11px] font-medium text-fg-muted";
 
-const AVATARS = ["🤖", "🛡️", "🔍", "🧪", "🚀", "📦", "📚", "🎯", "☀️", "🔒", "🛠️", "🦉"];
 const ACCENT_COLORS = [
   "#3b82f6",
   "#8b5cf6",
@@ -295,12 +302,7 @@ function BotTemplatesBrowser({
                     style={{ background: tpl.accentColor }}
                   />
                   <div className="flex items-start gap-2.5 pt-0.5">
-                    <span
-                      className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl text-lg"
-                      style={{ background: `${tpl.accentColor}1a` }}
-                    >
-                      {tpl.avatar}
-                    </span>
+                    <BotAvatar avatar={tpl.avatar} accentColor={tpl.accentColor} size="lg" />
                     <div className="min-w-0 flex-1">
                       <div className="truncate text-[13px] font-semibold text-fg">{tpl.name}</div>
                       <p className="mt-0.5 line-clamp-2 text-[11.5px] leading-relaxed text-fg-muted">
@@ -342,12 +344,7 @@ function BotTemplatesBrowser({
               />
               <div className="relative flex flex-1 flex-col gap-3.5 p-4">
                 <div className="flex items-center gap-3">
-                  <span
-                    className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl text-2xl shadow-xs"
-                    style={{ background: `${active.accentColor}22` }}
-                  >
-                    {active.avatar}
-                  </span>
+                  <BotAvatar avatar={active.avatar} accentColor={active.accentColor} size="xl" />
                   <div className="min-w-0">
                     <h4 className="truncate text-sm font-semibold text-fg">{active.name}</h4>
                     <p className="text-[11px] text-fg-muted">
@@ -490,7 +487,7 @@ function BotCreateStudio({
     "expert-general-assistant";
 
   const [name, setName] = React.useState(template?.name ?? seedName);
-  const [avatar, setAvatar] = React.useState(template?.avatar ?? "🤖");
+  const [avatar, setAvatar] = React.useState(normalizeBotAvatarId(template?.avatar));
   const [accentColor, setAccentColor] = React.useState(template?.accentColor ?? ACCENT_COLORS[0]);
   const [persona, setPersona] = React.useState(template?.line ?? "");
   const [watches, setWatches] = React.useState(template?.watches ?? "");
@@ -509,6 +506,67 @@ function BotCreateStudio({
   const [approvalMode, setApprovalMode] = React.useState<"manual" | "policy">("manual");
   const [startFirstRun, setStartFirstRun] = React.useState(true);
 
+  // 本机 AI 编辑器 / CLI 与可用模型探测（复用 local.scanAgents）
+  const [localScan, setLocalScan] = React.useState<LocalScanResult | null>(null);
+  const [scanningLocal, setScanningLocal] = React.useState(false);
+  const [selectedLocalKind, setSelectedLocalKind] = React.useState<string | null>(null);
+  const [pendingLocalImport, setPendingLocalImport] = React.useState<{
+    agent: LocalAgentInfo;
+    model?: LocalDiscoveredModel;
+    logicalModelId: string;
+    displayName: string;
+    imported: boolean;
+  } | null>(null);
+  const [localImportError, setLocalImportError] = React.useState<string | null>(null);
+  const [importingLocal, setImportingLocal] = React.useState(false);
+
+  const scanLocal = React.useCallback(async () => {
+    setScanningLocal(true);
+    try {
+      const res = await daemonRpc.request<LocalScanResult>("local.scanAgents", {});
+      setLocalScan(res);
+      setSelectedLocalKind((prev) => {
+        if (prev && res.agents.some((a) => a.kind === prev && a.installed)) return prev;
+        const firstImportable = res.agents.find((a) => a.installed && a.importMode !== "detect-only");
+        return firstImportable?.kind ?? res.agents.find((a) => a.installed)?.kind ?? null;
+      });
+    } catch {
+      // 扫描失败不阻断正常创建
+    } finally {
+      setScanningLocal(false);
+    }
+  }, []);
+
+  React.useEffect(() => {
+    void scanLocal();
+  }, [scanLocal]);
+
+  const installedLocalAgents = React.useMemo(
+    () => (localScan?.agents ?? []).filter((a) => a.installed),
+    [localScan]
+  );
+  const activeLocalAgent = React.useMemo(
+    () => installedLocalAgents.find((a) => a.kind === selectedLocalKind) ?? null,
+    [installedLocalAgents, selectedLocalKind]
+  );
+
+  const pickLocalModel = (agent: LocalAgentInfo, model?: LocalDiscoveredModel) => {
+    if (agent.importMode === "detect-only" && !model?.baseUrl) return;
+    const shortApp = agent.label.split("（")[0].trim();
+    const modelId = model?.id ?? agent.defaultModel ?? "default";
+    const logicalModelId = model?.logicalModelId ?? agent.logicalModelId ?? `local-${agent.kind}`;
+    const displayName =
+      model?.label && model.label !== model.id
+        ? `${shortApp} · ${model.label}`
+        : modelId === "default"
+          ? `${shortApp}（本机默认）`
+          : `${shortApp} · ${modelId}`;
+    const imported = Boolean(model ? model.imported : (agent.importedEndpointIds?.length ?? 0) > 0);
+    setLocalImportError(null);
+    setPendingLocalImport({ agent, model, logicalModelId, displayName, imported });
+    setPreferredModelId(logicalModelId);
+  };
+
   const toggleSkill = (id: string) => {
     setKeptSkills((prev) => {
       const next = new Set(prev);
@@ -518,17 +576,41 @@ function BotCreateStudio({
     });
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!name.trim() || !expertId) return;
-    void onSubmit(
+    if (!name.trim() || !expertId || busy || importingLocal) return;
+    setLocalImportError(null);
+    let finalModelId = preferredModelId || undefined;
+    if (pendingLocalImport && !pendingLocalImport.imported) {
+      setImportingLocal(true);
+      try {
+        const { agent, model, displayName, logicalModelId } = pendingLocalImport;
+        const mode = model?.baseUrl || agent.importMode === "openai-local" ? "openai-local" : "local-cli";
+        await daemonRpc.request("local.importAgent", {
+          kind: agent.kind,
+          importMode: mode,
+          binPath: agent.binPath,
+          baseUrl: model?.baseUrl || agent.baseUrl,
+          model: model?.id ?? agent.defaultModel ?? "default",
+          displayName
+        });
+        finalModelId = logicalModelId;
+      } catch (err) {
+        setLocalImportError(err instanceof Error ? err.message : String(err));
+        setImportingLocal(false);
+        return;
+      } finally {
+        setImportingLocal(false);
+      }
+    }
+    await onSubmit(
       {
         name: name.trim(),
         avatar,
         accentColor,
         expertId,
         persona: persona.trim(),
-        preferredModelId: preferredModelId || undefined,
+        preferredModelId: finalModelId,
         projectPath: projectPath || null,
         approvalMode,
         templateId: template?.id ?? null,
@@ -581,12 +663,7 @@ function BotCreateStudio({
 
         {/* 头像、色带与名称 */}
         <div className="flex flex-col gap-3 sm:flex-row sm:items-start">
-          <div
-            className="flex h-14 w-14 shrink-0 items-center justify-center rounded-2xl text-3xl shadow-xs"
-            style={{ background: `${accentColor}24` }}
-          >
-            {avatar}
-          </div>
+          <BotAvatar avatar={avatar} accentColor={accentColor} size="xl" className="shadow-xs" />
           <div className="min-w-0 flex-1 space-y-2.5">
             <div>
               <label className={LABEL}>{isEn ? "Name" : "名称"}</label>
@@ -600,34 +677,25 @@ function BotCreateStudio({
                 onChange={(e) => setName(e.target.value)}
               />
             </div>
-            <div className="flex flex-wrap items-center gap-1.5">
-              {AVATARS.map((item) => (
-                <button
-                  key={item}
-                  type="button"
-                  onClick={() => setAvatar(item)}
-                  className={`flex h-7 w-7 items-center justify-center rounded-lg border text-sm transition-colors ${
-                    avatar === item ? "border-accent bg-hover" : "border-line hover:bg-hover/60"
-                  }`}
-                >
-                  {item}
-                </button>
-              ))}
-              <span className="mx-1 h-4 w-px bg-line" />
-              {ACCENT_COLORS.map((color) => (
-                <button
-                  key={color}
-                  type="button"
-                  aria-label={color}
-                  onClick={() => setAccentColor(color)}
-                  className={`flex h-5 w-5 items-center justify-center rounded-full border transition-transform ${
-                    accentColor === color ? "scale-110 border-fg" : "border-transparent opacity-75 hover:opacity-100"
-                  }`}
-                  style={{ background: color }}
-                >
-                  {accentColor === color && <Check size={10} className="text-white" />}
-                </button>
-              ))}
+            <div className="flex flex-wrap items-center gap-2">
+              <BotAvatarPicker value={avatar} onChange={setAvatar} accentColor={accentColor} />
+              <span className="h-4 w-px bg-line" />
+              <div className="flex flex-wrap items-center gap-1.5">
+                {ACCENT_COLORS.map((color) => (
+                  <button
+                    key={color}
+                    type="button"
+                    aria-label={color}
+                    onClick={() => setAccentColor(color)}
+                    className={`flex h-5 w-5 items-center justify-center rounded-full border transition-transform ${
+                      accentColor === color ? "scale-110 border-fg" : "border-transparent opacity-75 hover:opacity-100"
+                    }`}
+                    style={{ background: color }}
+                  >
+                    {accentColor === color && <Check size={10} className="text-white" />}
+                  </button>
+                ))}
+              </div>
             </div>
           </div>
         </div>
@@ -744,6 +812,157 @@ function BotCreateStudio({
           </div>
         )}
 
+        {/* 本机 AI 编辑器 / CLI 与可用模型直选（Orca 式自动探测） */}
+        <div className="space-y-2.5 rounded-xl border border-line bg-subtle/30 p-3.5">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 text-[11px] font-semibold text-fg-muted">
+              <Cpu size={12} />
+              <span>{isEn ? "AI engine & model" : "驱动引擎与模型（自动探测本机 AI 软件）"}</span>
+              {installedLocalAgents.length > 0 && (
+                <span className="rounded-full bg-active px-1.5 py-0.5 text-[10px] font-normal text-fg-muted">
+                  {isEn
+                    ? `${installedLocalAgents.length} detected`
+                    : `已识别 ${installedLocalAgents.length} 个本机工具`}
+                </span>
+              )}
+            </div>
+            <button
+              type="button"
+              className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10.5px] text-fg-faint hover:bg-hover hover:text-fg"
+              onClick={() => void scanLocal()}
+              disabled={scanningLocal}
+            >
+              <RefreshCw size={11} className={scanningLocal ? "animate-spin" : ""} />
+              <span>{scanningLocal ? (isEn ? "Scanning…" : "扫描中…") : isEn ? "Rescan" : "重新探测"}</span>
+            </button>
+          </div>
+
+          {installedLocalAgents.length > 0 && (
+            <div className="space-y-2">
+              <div className="flex flex-wrap gap-1.5">
+                {installedLocalAgents.map((agent) => {
+                  const shortName = agent.label.split("（")[0].trim();
+                  const isSelected = activeLocalAgent?.kind === agent.kind;
+                  const authed = agent.authStatus === "logged_in" || agent.authStatus === "api_key";
+                  return (
+                    <button
+                      key={agent.kind}
+                      type="button"
+                      onClick={() => setSelectedLocalKind(agent.kind)}
+                      className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] transition-colors ${
+                        isSelected
+                          ? "border-accent bg-accent/10 text-fg font-medium"
+                          : "border-line bg-surface text-fg-muted hover:bg-hover hover:text-fg"
+                      }`}
+                      title={agent.binPath || agent.appPath || agent.label}
+                    >
+                      <span
+                        className={`h-1.5 w-1.5 rounded-full ${
+                          authed ? "bg-green" : agent.importMode === "detect-only" ? "bg-fg-faint/60" : "bg-amber"
+                        }`}
+                      />
+                      <span>{shortName}</span>
+                      {agent.version && <span className="text-[10px] text-fg-faint">v{agent.version.replace(/^v/i, "")}</span>}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {activeLocalAgent && (
+                <div className="rounded-lg border border-line bg-surface/80 p-2.5">
+                  {activeLocalAgent.importMode === "detect-only" ? (
+                    <p className="text-[11px] leading-5 text-fg-muted">
+                      {activeLocalAgent.importHint ||
+                        (isEn
+                          ? "Detected desktop editor. Select a CLI engine (e.g. Claude Code / Codex / Ollama) or a configured model below."
+                          : "已检测到该桌面编辑器。如需直接驱动 Bot 执行，请选择本机 CLI 引擎（如 Claude Code / Codex / Ollama）或下方模型池通道。")}
+                    </p>
+                  ) : (
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between text-[10.5px] text-fg-faint">
+                        <span>
+                          {activeLocalAgent.importHint ||
+                            (isEn ? "Pick a model to bind directly (auto-imports if needed)" : "点选即可绑定给此 Bot（未导入的模型会在创建时自动接入）")}
+                        </span>
+                        {(activeLocalAgent.authStatus === "logged_in" || activeLocalAgent.authStatus === "api_key") && (
+                          <span className="text-green">
+                            {activeLocalAgent.authStatus === "logged_in"
+                              ? isEn
+                                ? "Signed in"
+                                : "已登录"
+                              : "API Key"}
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {activeLocalAgent.models && activeLocalAgent.models.length > 0 ? (
+                          activeLocalAgent.models.slice(0, 10).map((m) => {
+                            const active = preferredModelId === m.logicalModelId;
+                            return (
+                              <button
+                                key={`${activeLocalAgent.kind}-${m.id}`}
+                                type="button"
+                                onClick={() => pickLocalModel(activeLocalAgent, m)}
+                                className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] transition-colors ${
+                                  active
+                                    ? "border-accent bg-accent text-accent-contrast font-medium"
+                                    : "border-line bg-subtle/50 text-fg-muted hover:border-line-strong hover:text-fg"
+                                }`}
+                              >
+                                <span>{m.label || m.id}</span>
+                                {m.imported && !active && (
+                                  <span className="text-[9.5px] text-green">✓</span>
+                                )}
+                              </button>
+                            );
+                          })
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => pickLocalModel(activeLocalAgent)}
+                            className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] transition-colors ${
+                              preferredModelId === (activeLocalAgent.logicalModelId ?? `local-${activeLocalAgent.kind}`)
+                                ? "border-accent bg-accent text-accent-contrast font-medium"
+                                : "border-line bg-subtle/50 text-fg-muted hover:border-line-strong hover:text-fg"
+                            }`}
+                          >
+                            <span>{isEn ? "Use local default" : "使用本机默认模型"}</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* 模型池下拉选择（兼容云端/官方/已导入模型与自动路由） */}
+          <div className="flex flex-col gap-1.5 sm:flex-row sm:items-center">
+            <select
+              className={`${INPUT} flex-1`}
+              value={pendingLocalImport && !pendingLocalImport.imported ? "__pending_local__" : preferredModelId}
+              onChange={(e) => {
+                setPendingLocalImport(null);
+                setPreferredModelId(e.target.value);
+              }}
+            >
+              {pendingLocalImport && !pendingLocalImport.imported && (
+                <option value="__pending_local__">
+                  {pendingLocalImport.displayName}（{isEn ? "auto-import on create" : "创建时自动接入"}）
+                </option>
+              )}
+              <option value="">{isEn ? "Auto routing (model pool default)" : "自动路由（沿用模型池默认）"}</option>
+              {models.map((m) => (
+                <option key={m.id} value={m.id}>
+                  {m.displayName}
+                </option>
+              ))}
+            </select>
+          </div>
+          {localImportError && <p className="text-[11px] text-red">{localImportError}</p>}
+        </div>
+
         {/* 默认项目快捷选择 + 可折叠高级设置 */}
         <div className="space-y-2.5">
           <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
@@ -769,35 +988,20 @@ function BotCreateStudio({
                 onClick={() => setShowAdvanced((v) => !v)}
               >
                 <Wrench size={12} />
-                <span>{isEn ? "Advanced (expert, model, approval)" : "高级选项（专家基座、模型、审批）"}</span>
+                <span>{isEn ? "Advanced (expert, approval)" : "高级选项（专家基座、审批）"}</span>
                 {showAdvanced ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
               </button>
             </div>
           </div>
 
           {showAdvanced && (
-            <div className="grid grid-cols-1 gap-2.5 rounded-xl border border-line bg-subtle/30 p-3 sm:grid-cols-3">
+            <div className="grid grid-cols-1 gap-2.5 rounded-xl border border-line bg-subtle/30 p-3 sm:grid-cols-2">
               <div>
                 <label className={LABEL}>{isEn ? "Expert base" : "专家基座"}</label>
                 <select className={INPUT} value={expertId} onChange={(e) => setExpertId(e.target.value)}>
                   {experts.map((expert) => (
                     <option key={expert.id} value={expert.id}>
                       {expert.name}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div>
-                <label className={LABEL}>{isEn ? "Model preference" : "模型偏好"}</label>
-                <select
-                  className={INPUT}
-                  value={preferredModelId}
-                  onChange={(e) => setPreferredModelId(e.target.value)}
-                >
-                  <option value="">{isEn ? "Auto routing" : "自动路由"}</option>
-                  {models.map((m) => (
-                    <option key={m.id} value={m.id}>
-                      {m.displayName}
                     </option>
                   ))}
                 </select>
@@ -835,9 +1039,15 @@ function BotCreateStudio({
             <button type="button" className={BTN} onClick={onCancel} disabled={busy}>
               {isEn ? "Cancel" : "取消"}
             </button>
-            <button type="submit" className={PRIMARY} disabled={busy || !name.trim()}>
-              <Sparkles size={13} />
-              {isEn ? "Create Bot" : "创建 Bot"}
+            <button type="submit" className={PRIMARY} disabled={busy || importingLocal || !name.trim()}>
+              {importingLocal ? <Loader2 size={13} className="animate-spin" /> : <Sparkles size={13} />}
+              {importingLocal
+                ? isEn
+                  ? "Connecting local model…"
+                  : "正在接入本机模型…"
+                : isEn
+                  ? "Create Bot"
+                  : "创建 Bot"}
             </button>
           </div>
         </div>
@@ -885,7 +1095,7 @@ function BotImportStudio({
         version: 1,
         exportedAt: typeof parsed.exportedAt === "number" ? parsed.exportedAt : Date.now(),
         name: parsed.name.trim(),
-        avatar: parsed.avatar || "🤖",
+        avatar: normalizeBotAvatarId(parsed.avatar),
         accentColor: parsed.accentColor ?? "#3b82f6",
         expertId: parsed.expertId || "",
         persona: parsed.persona || "",
@@ -971,12 +1181,7 @@ function BotImportStudio({
         {bundle && (
           <div className="space-y-3 rounded-xl border border-line bg-subtle/40 p-3.5">
             <div className="flex items-center gap-3">
-              <span
-                className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl text-2xl"
-                style={{ background: `${accent}22` }}
-              >
-                {bundle.avatar}
-              </span>
+              <BotAvatar avatar={bundle.avatar} accentColor={accent} size="lg" />
               <div className="min-w-0 flex-1 grid grid-cols-1 gap-2 sm:grid-cols-2">
                 <div>
                   <label className={LABEL}>{isEn ? "Bot name" : "导入后的名称"}</label>

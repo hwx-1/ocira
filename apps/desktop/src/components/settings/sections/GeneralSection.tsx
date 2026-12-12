@@ -43,7 +43,7 @@ export function GeneralSection() {
   const { daemon, prefs, updatePrefs, connected } = useSettings();
   const sandbox = daemon.settings.sandbox;
   const execution = daemon.settings.execution;
-  const wakeSupported = /Macintosh|Linux/.test(navigator.userAgent);
+  const wakeSupported = typeof navigator !== "undefined" && /Macintosh|Linux/.test(navigator.userAgent);
   const modifier = formatKeys("Mod");
   const [armedFullAccess, setArmedFullAccess] = useState(false);
 
@@ -154,6 +154,7 @@ export function GeneralSection() {
         </Row>
         <Row label={t("general.sendShortcut")}>
           <Select
+            label={t("general.sendShortcut")}
             value={prefs.sendShortcut}
             options={[
               ["enter", t("general.sendShortcut.enter")],
@@ -172,13 +173,14 @@ export function GeneralSection() {
               ["steer", t("general.followUp.steer")],
               ["interrupt", t("general.followUp.interrupt")]
             ]}
-            onChange={(mode) => void daemon.update({ followUp: { mode } })}
+            onChange={(mode) => void daemon.update({ followUp: { mode } }).catch(() => undefined)}
           />
         </Row>
         <Row label={t("general.keepAwakeWhileRunning")} desc={t(wakeSupported
           ? "general.keepAwakeWhileRunningDesc"
           : "general.keepAwakeUnsupported")}>
           <Switch
+            label={t("general.keepAwakeWhileRunning")}
             checked={daemon.settings.connection.keepAwakeWhileRunning}
             disabled={!connected || !wakeSupported || daemon.settings.connection.keepAwakeAlways}
             onChange={(keepAwakeWhileRunning) => void daemon.update({ connection: { keepAwakeWhileRunning } }).catch(() => undefined)}

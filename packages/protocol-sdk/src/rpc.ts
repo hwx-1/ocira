@@ -978,9 +978,12 @@ export interface PluginInfo {
 export interface ChatSessionInfo {
   id: string;
   botId?: string | null;
+  botName?: string | null;
+  projectPath?: string | null;
   title: string;
   createdAt: number;
   updatedAt: number;
+  archivedAt?: number | null;
   messageCount: number;
 }
 
@@ -1054,6 +1057,14 @@ export interface GroupMessageMeta {
   changedFiles?: number;
   branch?: string;
   error?: string;
+  mode?: "chat" | "task";
+  modelId?: string;
+  replyToId?: number;
+  replyTo?: {
+    id: number;
+    author?: string | null;
+    snippet: string;
+  };
 }
 
 /** 群内单条消息（group.messages / group.message） */

@@ -1,15 +1,37 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { AtSign, Bot, Check, GitBranch, LayoutGrid, Loader2, MessageSquare, Plus, Send, Trash2, Users, X } from "lucide-react";
+import {
+  AtSign,
+  Bot,
+  Check,
+  Eye,
+  EyeOff,
+  GitBranch,
+  LayoutGrid,
+  Loader2,
+  MessageSquare,
+  Pencil,
+  Plus,
+  Reply,
+  Send,
+  Trash2,
+  UserPlus,
+  Users,
+  X,
+  Zap
+} from "lucide-react";
 import type { CollabApi } from "../hooks/useCollab";
 import { usePrefs } from "../hooks/usePrefs";
 import { shouldSendPrompt } from "../lib/shortcuts";
 import { WorkerDrawer } from "./WorkerDrawer";
 import { RunsPanel } from "./RunsPanel";
 import { GroupVisualBoard } from "./visual/GroupVisualBoard";
+import { GroupCreateDialog, GroupMembersDialog } from "./GroupDialogs";
+import { BotAvatar } from "./BotAvatar";
 import {
   baseName,
   relativeTime,
   type ApprovalItem,
+  type BotInfo,
   type GroupMemberState,
   type GroupMessageView,
   type ProjectInfo,
@@ -74,22 +96,69 @@ interface GroupChatViewProps {
   disabled: boolean;
 }
 
-/** Orca Bot Group 式群聊：多机器人同群并行开工，进度/结果/审批自动同步进群消息流 */
+/** 叠放群成员头像组（仿 Orca BotGroupFaces） */
+function GroupFaces({ memberIds, botOf }: { memberIds: string[]; botOf: Map<string, BotInfo> }) {
+  const faces = memberIds.slice(0, 3).map((id) => botOf.get(id)?.avatar ?? "bot");
+  if (faces.length === 0) {
+    return (
+      <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-active text-fg-faint">
+        <Users size={13} />
+      </span>
+    );
+  }
+  return (
+    <span className="flex shrink-0 -space-x-1.5">
+      {faces.map((avatar, idx) => (
+        <BotAvatar key={idx} avatar={avatar} size="sm" className="rounded-full ring-1 ring-surface" />
+      ))}
+    </span>
+  );
+}
+
+/** 高亮正文中的 @BotName / @all */
+function renderMentionText(text: string): React.ReactNode {
+  const parts = text.split(/(@(?:all|全体成员|全体|[^\s@，。！？,.:;!?]+))/gu);
+  return parts.map((part, idx) =>
+    part.startsWith("@") && part.length > 1 ? (
+      <span key={idx} className="rounded bg-accent/12 px-1 py-px font-medium text-accent">
+        {part}
+      </span>
+    ) : (
+      <React.Fragment key={idx}>{part}</React.Fragment>
+    )
+  );
+}
+
+interface MentionOption {
+  id: string;
+  label: string;
+  insert: string;
+  avatar: string;
+  desc: string;
+}
+
+/** Orca Bot Group 式群聊：支持「轻量多 Bot 讨论」与「独立 worktree 并行派活」双模式 */
 export function GroupChatView({ collab, projects, approvals, approvalBusy, onResolve, onOpenTask, disabled }: GroupChatViewProps) {
   const { prefs } = usePrefs();
   const [activeId, setActiveId] = useState<string | null>(null);
   const [mode, setMode] = useState<"chat" | "runs">("chat");
   const [groupView, setGroupView] = useState<"messages" | "visual">("messages");
+  const [sendMode, setSendMode] = useState<"chat" | "task">("chat");
+  const [showProgress, setShowProgress] = useState(true);
   const [creating, setCreating] = useState(false);
-  const [draftName, setDraftName] = useState("");
-  const [draftProject, setDraftProject] = useState(projects[0]?.path ?? "");
-  const [draftMembers, setDraftMembers] = useState<string[]>([]);
-  const [createError, setCreateError] = useState<string | null>(null);
+  const [membersOpen, setMembersOpen] = useState(false);
+  const [renaming, setRenaming] = useState(false);
+  const [renameDraft, setRenameDraft] = useState("");
+  const [replyTo, setReplyTo] = useState<{ id: number; author: string; snippet: string } | null>(null);
+
   const [text, setText] = useState("");
+  const [cursorPos, setCursorPos] = useState(0);
+  const [mentionIdx, setMentionIdx] = useState(0);
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
-  const [addingMember, setAddingMember] = useState("");
+
   const scrollRef = useRef<HTMLDivElement>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
 
   const active = collab.groups.find((g) => g.id === activeId) ?? null;
   const messages = activeId ? collab.messages[activeId] ?? [] : [];
@@ -101,11 +170,57 @@ export function GroupChatView({ collab, projects, approvals, approvalBusy, onRes
   const botOf = useMemo(() => new Map(collab.bots.map((b) => [b.id, b])), [collab.bots]);
   const pendingApprovalIds = useMemo(() => new Set(approvals.map((a) => a.approvalId)), [approvals]);
 
+  const activeBots = useMemo(
+    () => (active ? active.memberIds.map((id) => botOf.get(id)).filter((b): b is BotInfo => Boolean(b)) : []),
+    [active, botOf]
+  );
+
+  const runningBots = useMemo(
+    () =>
+      statuses
+        .filter((s) => s.status === "running" || s.status === "queued")
+        .map((s) => botOf.get(s.botId))
+        .filter((b): b is BotInfo => Boolean(b)),
+    [statuses, botOf]
+  );
+
+  // 解析光标前的 @xxx 触发自动补全
+  const mentionQuery = useMemo(() => {
+    const before = text.slice(0, cursorPos);
+    const m = before.match(/(?:^|\s)@([^\s@]*)$/);
+    if (!m) return null;
+    return { query: m[1], start: before.length - m[1].length - 1, end: cursorPos };
+  }, [text, cursorPos]);
+
+  const mentionOptions = useMemo<MentionOption[]>(() => {
+    if (!mentionQuery || !active) return [];
+    const q = mentionQuery.query.trim().toLowerCase();
+    const all: MentionOption[] = [
+      { id: "__all__", label: "all（全体成员）", insert: "all", avatar: "__all__", desc: "唤醒群内所有已启用的 Bot" },
+      ...activeBots.map((b) => ({
+        id: b.id,
+        label: b.name,
+        insert: b.name,
+        avatar: b.avatar,
+        desc: b.persona || "在 SOUL.md 中定义职责"
+      }))
+    ];
+    if (!q) return all;
+    return all.filter((opt) => `${opt.label} ${opt.insert} ${opt.desc}`.toLowerCase().includes(q));
+  }, [mentionQuery, active, activeBots]);
+
+  useEffect(() => {
+    setMentionIdx(0);
+  }, [mentionQuery?.query]);
+
   useEffect(() => {
     if (!activeId && collab.groups.length > 0) setActiveId(collab.groups[0].id);
   }, [collab.groups, activeId]);
 
   useEffect(() => {
+    setReplyTo(null);
+    setRenaming(false);
+    setSendError(null);
     if (activeId) {
       void collab.openGroup(activeId).catch(() => undefined);
       void collab.refreshWorkers().catch(() => undefined);
@@ -116,25 +231,37 @@ export function GroupChatView({ collab, projects, approvals, approvalBusy, onRes
   useEffect(() => {
     const el = scrollRef.current;
     if (el) el.scrollTop = el.scrollHeight;
-  }, [messages.length, activeId]);
+  }, [messages.length, activeId, runningBots.length]);
 
-  const createGroup = async () => {
-    if (!draftName.trim() || !draftProject) return;
-    setCreateError(null);
+  const applyMention = (opt: MentionOption) => {
+    if (!mentionQuery) return;
+    const next = `${text.slice(0, mentionQuery.start)}@${opt.insert} ${text.slice(mentionQuery.end)}`;
+    const nextPos = mentionQuery.start + opt.insert.length + 2;
+    setText(next);
+    setCursorPos(nextPos);
+    requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(nextPos, nextPos);
+      }
+    });
+  };
+
+  const appendMention = (botName: string) => {
+    setText((v) => `${v}${v && !v.endsWith(" ") ? " " : ""}@${botName} `);
+    requestAnimationFrame(() => textareaRef.current?.focus());
+  };
+
+  const commitRename = async () => {
+    if (!active) return;
+    const next = renameDraft.trim();
+    setRenaming(false);
+    if (!next || next === active.name) return;
     try {
-      // worker 一律独立 worktree：群派发不再提供 local 隔离选项
-      const g = await collab.createGroup({
-        name: draftName.trim(),
-        projectPath: draftProject,
-        isolation: "worktree",
-        memberIds: draftMembers
-      });
-      setCreating(false);
-      setDraftName("");
-      setDraftMembers([]);
-      setActiveId(g.id);
+      await collab.renameGroup(active.id, next);
     } catch (err) {
-      setCreateError(err instanceof Error ? err.message : String(err));
+      setSendError(err instanceof Error ? err.message : String(err));
     }
   };
 
@@ -143,9 +270,13 @@ export function GroupChatView({ collab, projects, approvals, approvalBusy, onRes
     setSending(true);
     setSendError(null);
     try {
-      await collab.sendGroupMessage(activeId, text.trim());
+      await collab.sendGroupMessage(activeId, text.trim(), {
+        mode: sendMode,
+        replyToId: replyTo?.id
+      });
       setText("");
-      void collab.refreshWorkers().catch(() => undefined);
+      setReplyTo(null);
+      if (sendMode === "task") void collab.refreshWorkers().catch(() => undefined);
     } catch (err) {
       setSendError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -153,66 +284,159 @@ export function GroupChatView({ collab, projects, approvals, approvalBusy, onRes
     }
   };
 
+  const visibleMessages = useMemo(
+    () => (showProgress ? messages : messages.filter((m) => m.kind !== "progress")),
+    [messages, showProgress]
+  );
+
   const renderMessage = (m: GroupMessageView) => {
     const bot = m.botId ? botOf.get(m.botId) : undefined;
+    const authorName = m.sender === "user" ? "我" : bot?.name ?? "系统";
+    const metaReply = m.meta?.replyTo as { id?: number; author?: string; snippet?: string } | undefined;
+
     if (m.kind === "text" && m.sender === "user") {
+      const msgMode = m.meta?.mode === "chat" ? "chat" : m.meta?.mode === "task" ? "task" : null;
       return (
-        <div className="mx-auto flex w-full max-w-[760px] flex-col items-end gap-1.5" key={m.id}>
-          <div className="rounded-[14px] border border-line bg-hover px-3.5 py-2.5 text-[13.5px] leading-[1.7] break-words whitespace-pre-wrap">
-            {m.content}
+        <div className="group mx-auto flex w-full max-w-[780px] flex-col items-end gap-1" key={m.id}>
+          {metaReply?.snippet && (
+            <div className="max-w-[80%] rounded-lg border-l-2 border-accent/60 bg-subtle/70 px-2.5 py-1 text-[11px] text-fg-muted">
+              <span className="font-medium text-fg">{metaReply.author ?? "引用"}：</span>
+              <span className="line-clamp-1">{metaReply.snippet}</span>
+            </div>
+          )}
+          <div className="flex items-end gap-1.5">
+            <button
+              type="button"
+              className="mb-1 opacity-0 transition-opacity group-hover:opacity-100 rounded p-1 text-fg-faint hover:bg-hover hover:text-fg"
+              title="引用回复"
+              onClick={() => setReplyTo({ id: m.id, author: authorName, snippet: m.content.slice(0, 120) })}
+            >
+              <Reply size={12} />
+            </button>
+            <div className="rounded-[14px] border border-line bg-hover px-3.5 py-2.5 text-[13.5px] leading-[1.7] break-words whitespace-pre-wrap">
+              {renderMentionText(m.content)}
+            </div>
+          </div>
+          <div className="flex items-center gap-1.5 pr-1 text-[10.5px] text-fg-faint">
+            {msgMode && (
+              <span className="rounded-full bg-subtle px-1.5 py-px text-[10px]">
+                {msgMode === "chat" ? "讨论" : "派活"}
+              </span>
+            )}
+            <span>{relativeTime(m.createdAt)}</span>
           </div>
         </div>
       );
     }
+
+    if (m.kind === "text" && m.sender === "bot") {
+      const modelId = typeof m.meta?.modelId === "string" ? m.meta.modelId : "";
+      return (
+        <div className="group mx-auto flex w-full max-w-[780px] items-start gap-2.5" key={m.id}>
+          <BotAvatar avatar={bot?.avatar} size="md" className="mt-0.5" />
+          <div className="min-w-0 flex-1">
+            <div className="mb-1 flex items-center gap-2">
+              <span className="text-xs font-semibold text-fg">{bot?.name ?? "机器人"}</span>
+              {modelId && (
+                <span className="rounded-full bg-subtle px-1.5 py-px font-code text-[10px] text-fg-faint">
+                  {modelId}
+                </span>
+              )}
+              <span className="text-[10.5px] text-fg-faint">{relativeTime(m.createdAt)}</span>
+              <div className="ml-auto flex items-center gap-1 opacity-0 transition-opacity group-hover:opacity-100">
+                <button
+                  type="button"
+                  className="inline-flex items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[10.5px] text-fg-faint hover:bg-hover hover:text-fg"
+                  onClick={() => setReplyTo({ id: m.id, author: bot?.name ?? "机器人", snippet: m.content.slice(0, 120) })}
+                >
+                  <Reply size={11} /> 回复
+                </button>
+                {bot && (
+                  <button
+                    type="button"
+                    className="inline-flex items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[10.5px] text-fg-faint hover:bg-hover hover:text-fg"
+                    onClick={() => appendMention(bot.name)}
+                  >
+                    <AtSign size={11} /> 追问
+                  </button>
+                )}
+              </div>
+            </div>
+            <div className="rounded-[14px] border border-line bg-surface px-3.5 py-2.5 text-[13.5px] leading-[1.7] break-words whitespace-pre-wrap text-fg">
+              {renderMentionText(m.content)}
+            </div>
+          </div>
+        </div>
+      );
+    }
+
     if (m.kind === "text" && m.sender === "system") {
       return (
-        <div className="mx-auto my-1.5 max-w-[80%] rounded-full bg-active px-3 py-1 text-center text-[11.5px] text-fg-faint" key={m.id}>
+        <div className="mx-auto my-1 max-w-[80%] rounded-full bg-active px-3 py-1 text-center text-[11.5px] text-fg-faint" key={m.id}>
           {m.content}
         </div>
       );
     }
+
     if (m.kind === "progress") {
       return (
-        <div className="my-0.5 flex items-center gap-1.5 rounded-lg bg-subtle px-2.5 py-1 text-xs text-fg-muted" key={m.id}>
-          <span className={AVATAR} title={bot?.name}>{bot?.avatar ?? "🤖"}</span>
+        <div className="mx-auto my-0.5 flex w-full max-w-[780px] items-center gap-1.5 rounded-lg bg-subtle/70 px-2.5 py-1 text-xs text-fg-muted" key={m.id}>
+          <BotAvatar avatar={bot?.avatar} size="sm" title={bot?.name} />
           <span className="flex-none font-semibold text-fg">{bot?.name ?? "机器人"}</span>
           <span className="min-w-0 flex-1 truncate">{m.content}</span>
           <span className="shrink-0 text-[11px] text-fg-faint">{relativeTime(m.createdAt)}</span>
         </div>
       );
     }
+
     if (m.kind === "result") {
       const status = (m.meta?.status as GroupMemberState) ?? "completed";
       const result = typeof m.meta?.result === "string" ? m.meta.result : undefined;
       return (
-        <div className="my-1.5 rounded-[10px] border border-line bg-surface px-2.5 py-2 text-[12.5px]" key={m.id}>
+        <div className="group mx-auto my-1.5 w-full max-w-[780px] rounded-xl border border-line bg-surface px-3 py-2.5 text-[12.5px]" key={m.id}>
           <div className="flex items-center gap-1.5">
-            <span className={AVATAR} title={bot?.name}>{bot?.avatar ?? "🤖"}</span>
+            <BotAvatar avatar={bot?.avatar} size="sm" title={bot?.name} />
             <span className="flex-none font-semibold text-fg">{bot?.name ?? "机器人"}</span>
             <span className={`${CHIP} ${STATE_CHIP[status] ?? STATE_CHIP.completed}`}>{STATE_LABEL[status] ?? status}</span>
             {!result && <span className="min-w-0 flex-1 truncate text-fg-muted">{m.content}</span>}
-            {m.taskId && (
+            <div className="ml-auto flex items-center gap-1.5">
               <button
                 type="button"
-                className="ml-auto flex shrink-0 items-center gap-1 rounded-full border border-line px-2.5 py-1 text-xs text-fg-muted hover:bg-hover"
-                onClick={() => onOpenTask(m.taskId!)}
+                className="inline-flex items-center gap-0.5 rounded-full border border-line px-2 py-0.5 text-[11px] text-fg-muted opacity-0 transition-opacity group-hover:opacity-100 hover:bg-hover"
+                onClick={() =>
+                  setReplyTo({
+                    id: m.id,
+                    author: bot?.name ?? "机器人",
+                    snippet: (result || m.content).slice(0, 120)
+                  })
+                }
               >
-                查看任务
+                <Reply size={11} /> 引用接力
               </button>
-            )}
+              {m.taskId && (
+                <button
+                  type="button"
+                  className="flex shrink-0 items-center gap-1 rounded-full border border-line px-2.5 py-0.5 text-xs text-fg-muted hover:bg-hover"
+                  onClick={() => onOpenTask(m.taskId!)}
+                >
+                  查看任务
+                </button>
+              )}
+            </div>
           </div>
-          {result && <p className="mt-2 max-h-52 overflow-y-auto leading-6 break-words whitespace-pre-wrap text-fg">{result}</p>}
+          {result && <p className="mt-2 max-h-60 overflow-y-auto leading-6 break-words whitespace-pre-wrap text-fg">{result}</p>}
         </div>
       );
     }
+
     // approval 卡片
     const approvalId = String(m.meta?.approvalId ?? "");
     const pending = pendingApprovalIds.has(approvalId);
     const busy = approvalBusy[approvalId];
     return (
-      <div className="my-1.5 rounded-[10px] border border-amber-border bg-amber-bg p-3" key={m.id}>
+      <div className="mx-auto my-1.5 w-full max-w-[780px] rounded-xl border border-amber-border bg-amber-bg p-3" key={m.id}>
         <div className="mb-1.5 flex items-center gap-1.5">
-          <span className={AVATAR}>{bot?.avatar ?? "🤖"}</span>
+          <BotAvatar avatar={bot?.avatar} size="sm" />
           <span className="flex-none font-semibold text-fg">{bot?.name ?? "机器人"}</span>
           <span className={`${CHIP} bg-surface text-amber`}>等待人工审批</span>
           <div className="flex-1" />
@@ -240,7 +464,8 @@ export function GroupChatView({ collab, projects, approvals, approvalBusy, onRes
 
   return (
     <div className="flex min-h-0 min-w-0 flex-1 bg-surface">
-      <div className="flex w-[230px] shrink-0 flex-col border-r border-line bg-sidebar max-[900px]:w-[180px]">
+      {/* 左侧群聊列表 */}
+      <div className="flex w-[240px] shrink-0 flex-col border-r border-line bg-sidebar max-[900px]:w-[190px]">
         <div className="mt-2.5 flex gap-1 px-2.5">
           <button
             type="button"
@@ -265,48 +490,16 @@ export function GroupChatView({ collab, projects, approvals, approvalBusy, onRes
           </button>
         </div>
         {mode === "chat" && (
-        <button type="button" className={`${PRIMARY_BTN} mx-2.5 mt-2.5`} onClick={() => setCreating((v) => !v)}>
-          <Plus size={14} />
-          新建群聊
-        </button>
-        )}
-        {creating && (
-          <div className="flex flex-col gap-1.5 px-2.5 pt-2 pb-2.5">
-            <input className={INPUT} placeholder="群聊名称，如：登录页攻坚群" value={draftName} onChange={(e) => setDraftName(e.target.value)} />
-            <select className={INPUT} value={draftProject} onChange={(e) => setDraftProject(e.target.value)}>
-              {projects.length === 0 && <option value="">先添加项目</option>}
-              {projects.map((p) => (
-                <option key={p.path} value={p.path}>{baseName(p.path)}</option>
-              ))}
-            </select>
-            <div className="rounded-lg border border-line bg-subtle px-2 py-1.5 text-[11px] leading-[1.6] text-fg-faint">
-              每个机器人一个 worker，独立工作树并行开工（不共享、不落主工作区）
-            </div>
-            <div className="flex max-h-[132px] flex-col gap-1 overflow-y-auto">
-              {collab.bots.length === 0 && <span className="text-xs text-fg-faint">还没有机器人，先到「机器人」面板创建</span>}
-              {collab.bots.map((b) => (
-                <label key={b.id} className="flex items-center gap-1.5 text-[12.5px] text-fg-muted">
-                  <input
-                    type="checkbox"
-                    checked={draftMembers.includes(b.id)}
-                    onChange={(e) =>
-                      setDraftMembers((prev) => (e.target.checked ? [...prev, b.id] : prev.filter((id) => id !== b.id)))
-                    }
-                  />
-                  <span>{b.avatar}</span>
-                  <span className="min-w-0 truncate">{b.name}</span>
-                </label>
-              ))}
-            </div>
-            {createError && <div className="text-[11px] text-red">{createError}</div>}
-            <button type="button" className={PRIMARY_BTN} disabled={!draftName.trim() || !draftProject} onClick={() => void createGroup()}>
-              创建
-            </button>
-          </div>
+          <button type="button" className={`${PRIMARY_BTN} mx-2.5 mt-2.5`} onClick={() => setCreating(true)}>
+            <Plus size={14} />
+            新建群聊
+          </button>
         )}
         <div className="min-h-0 flex-1 overflow-y-auto px-2 pt-2 pb-2.5">
-          {collab.groups.length === 0 && !creating && (
-            <div className="px-2 py-1.5 text-xs leading-[1.7] text-fg-faint">还没有群聊。创建群并拉入机器人，一条消息全员并行开工。</div>
+          {collab.groups.length === 0 && (
+            <div className="px-2 py-3 text-xs leading-[1.7] text-fg-faint">
+              还没有群聊。点击「新建群聊」拉入多位 Bot，支持轻量讨论或独立工作树并行开工。
+            </div>
           )}
           {collab.groups.map((g) => {
             const gs = collab.statuses[g.id] ?? [];
@@ -316,19 +509,23 @@ export function GroupChatView({ collab, projects, approvals, approvalBusy, onRes
               <button
                 type="button"
                 key={g.id}
-                className={`flex w-full items-center gap-1.5 rounded-lg px-2 py-1.5 text-left text-[12.5px] ${
-                  g.id === activeId ? "bg-hover font-semibold text-fg" : "text-fg hover:bg-hover"
+                className={`mb-1 flex w-full items-center gap-2 rounded-xl px-2.5 py-2 text-left text-[12.5px] transition-colors ${
+                  g.id === activeId ? "bg-active font-semibold text-fg" : "text-fg hover:bg-hover"
                 }`}
                 onClick={() => setActiveId(g.id)}
               >
-                <Users size={14} className="shrink-0 text-fg-faint" />
-                <span className="min-w-0 flex-1 truncate" title={g.name}>{g.name}</span>
+                <GroupFaces memberIds={g.memberIds} botOf={botOf} />
+                <div className="min-w-0 flex-1">
+                  <div className="truncate" title={g.name}>{g.name}</div>
+                  <div className="truncate text-[10.5px] font-normal text-fg-faint">
+                    {baseName(g.projectPath)} · {g.memberIds.length} 位 Bot
+                  </div>
+                </div>
                 {waiting ? (
-                  <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber" title="有待审批" />
+                  <span className="h-2 w-2 shrink-0 rounded-full bg-amber" title="有待审批" />
                 ) : working ? (
-                  <Loader2 size={12} className="shrink-0 animate-spin text-fg-faint" />
+                  <Loader2 size={12} className="shrink-0 animate-spin text-green" />
                 ) : null}
-                <span className="shrink-0 text-[11px] font-normal text-fg-faint">{g.memberIds.length} bot</span>
               </button>
             );
           })}
@@ -338,200 +535,409 @@ export function GroupChatView({ collab, projects, approvals, approvalBusy, onRes
       {mode === "runs" ? (
         <RunsPanel collab={collab} projects={projects} />
       ) : (
-      <div className="flex min-w-0 flex-1 flex-col">
-        {active ? (
-          <>
-            <div className="flex items-center gap-2 border-b border-line px-4 py-2.5">
-              <Users size={15} className="shrink-0 text-fg-muted" />
-              <span className="min-w-0 truncate text-[13.5px] font-semibold text-fg">{active.name}</span>
-              <span className={`${CHIP} bg-active text-fg-muted`}>{baseName(active.projectPath)}</span>
-              {active.isolation === "worktree" && (
-                <span className={`${CHIP} bg-active text-fg-muted`}>
-                  <GitBranch size={11} /> 工作树隔离
-                </span>
-              )}
-              <div className="flex-1" />
-              <div className="inline-flex shrink-0 items-center rounded-lg border border-line bg-subtle p-0.5 text-[11.5px]">
-                <button
-                  type="button"
-                  className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 transition-colors ${
-                    groupView === "messages" ? "bg-surface font-medium text-fg shadow-xs" : "text-fg-muted hover:text-fg"
-                  }`}
-                  onClick={() => setGroupView("messages")}
-                >
-                  <MessageSquare size={11} />
-                  <span>消息</span>
-                </button>
-                <button
-                  type="button"
-                  className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 transition-colors ${
-                    groupView === "visual" ? "bg-surface font-medium text-fg shadow-xs" : "text-fg-muted hover:text-fg"
-                  }`}
-                  onClick={() => setGroupView("visual")}
-                >
-                  <LayoutGrid size={11} />
-                  <span>协作视图</span>
-                </button>
-              </div>
-              <select
-                className={`${INPUT} max-w-[150px]`}
-                value={addingMember}
-                onChange={(e) => {
-                  const botId = e.target.value;
-                  setAddingMember("");
-                  if (botId) void collab.addMember(active.id, botId).catch(() => undefined);
-                }}
-              >
-                <option value="">+ 拉机器人进群</option>
-                {collab.bots.filter((b) => !active.memberIds.includes(b.id)).map((b) => (
-                  <option key={b.id} value={b.id}>{b.avatar} {b.name}</option>
-                ))}
-              </select>
-              <button
-                type="button"
-                className="flex h-[26px] w-[26px] shrink-0 items-center justify-center rounded-md text-fg-muted hover:bg-hover hover:text-fg"
-                title="删除群聊（不删除机器人与任务）"
-                onClick={() => {
-                  void collab.deleteGroup(active.id);
-                  setActiveId(null);
-                }}
-              >
-                <Trash2 size={13} />
-              </button>
-            </div>
-            <div className="flex flex-wrap gap-1.5 border-b border-line bg-subtle px-4 py-2">
-              {active.memberIds.length === 0 && <span className="text-xs text-fg-faint">群内还没有机器人，用右上角「拉机器人进群」添加成员</span>}
-              {active.memberIds.map((id) => {
-                const bot = botOf.get(id);
-                const st = statuses.find((s) => s.botId === id);
-                const state = st?.status ?? "idle";
-                return (
-                  <span className="inline-flex items-center gap-1.5 rounded-full border border-line bg-surface px-2 py-1 text-xs text-fg-muted" key={id} title={bot?.persona || bot?.name}>
-                    <span className={AVATAR}>{bot?.avatar ?? "🤖"}</span>
-                    <span className="max-w-[140px] truncate">{bot?.name ?? id}</span>
-                    <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${STATE_DOT[state]}`} />
-                    <span className="text-[11px] text-fg-faint">{STATE_LABEL[state]}</span>
-                    {st?.taskId && (state === "running" || state === "awaiting_approval") && (
-                      <button type="button" className={ICON_BTN} title="打开该机器人当前任务" onClick={() => onOpenTask(st.taskId!)}>
-                        <Send size={10} />
-                      </button>
-                    )}
-                    <button type="button" className={ICON_BTN} title="移出群聊" onClick={() => void collab.removeMember(active.id, id)}>
-                      <X size={10} />
-                    </button>
+        <div className="flex min-w-0 flex-1 flex-col">
+          {active ? (
+            <>
+              {/* 顶部 Header */}
+              <div className="flex items-center gap-2 border-b border-line px-4 py-2.5">
+                <GroupFaces memberIds={active.memberIds} botOf={botOf} />
+                {renaming ? (
+                  <input
+                    className={`${INPUT} max-w-[200px]`}
+                    autoFocus
+                    value={renameDraft}
+                    onChange={(e) => setRenameDraft(e.target.value)}
+                    onBlur={() => void commitRename()}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") void commitRename();
+                      if (e.key === "Escape") setRenaming(false);
+                    }}
+                  />
+                ) : (
+                  <button
+                    type="button"
+                    className="group inline-flex min-w-0 items-center gap-1 rounded-md px-1 py-0.5 text-left hover:bg-hover"
+                    title="点击重命名群聊"
+                    onClick={() => {
+                      setRenameDraft(active.name);
+                      setRenaming(true);
+                    }}
+                  >
+                    <span className="truncate text-[13.5px] font-semibold text-fg">{active.name}</span>
+                    <Pencil size={11} className="shrink-0 text-fg-faint opacity-0 group-hover:opacity-100" />
+                  </button>
+                )}
+                <span className={`${CHIP} bg-active text-fg-muted`}>{baseName(active.projectPath)}</span>
+                {active.isolation === "worktree" && (
+                  <span className={`${CHIP} hidden bg-active text-fg-muted sm:inline-flex`}>
+                    <GitBranch size={11} /> worktree
                   </span>
-                );
-              })}
-            </div>
-            {groupWorkers.length > 0 && (
-              <div className="flex flex-wrap items-center gap-1.5 border-b border-line px-4 py-2">
-                <span className="text-[11px] text-fg-faint">worker（点击打开详情：读取 / 追加 / 覆盖）</span>
-                {groupWorkers.map((w) => {
-                  const bot = w.botId ? botOf.get(w.botId) : undefined;
-                  const selected = w.id === collab.openWorkerId;
-                  return (
-                    <button
-                      type="button"
-                      key={w.id}
-                      className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-1 text-xs ${
-                        selected ? "border-amber-border bg-amber-bg text-fg" : "border-line bg-surface text-fg-muted hover:bg-hover"
-                      }`}
-                      title={`${w.id} · 第 ${w.round} 轮 · 排队 ${w.queuedInstructions}${w.paused ? " · 队列已暂停" : ""}`}
-                      onClick={() => void collab.openWorker(w.id)}
-                    >
-                      <span className={AVATAR}>{bot?.avatar ?? "🤖"}</span>
-                      <span className="max-w-[120px] truncate">{bot?.name ?? w.id}</span>
-                      <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${WORKER_STATE_DOT[w.state]}`} />
-                      <span className="text-[11px] text-fg-faint">{WORKER_STATE_LABEL[w.state]}</span>
-                      {w.queuedInstructions > 0 && <span className="text-[11px] text-fg-faint">+{w.queuedInstructions}</span>}
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-            {groupView === "visual" ? (
-              <GroupVisualBoard
-                group={active}
-                bots={collab.bots}
-                statuses={statuses}
-                workers={collab.workers}
-                messages={messages}
-                openWorkerId={collab.openWorkerId}
-                onOpenWorker={(workerId) => void collab.openWorker(workerId)}
-                onOpenTask={onOpenTask}
-              />
-            ) : (
-            <div className="flex min-h-0 flex-1 flex-col gap-3.5 overflow-y-auto px-5 pt-6 pb-3" ref={scrollRef}>
-              {messages.length === 0 && (
-                <div className="m-auto flex flex-col items-center gap-2 text-center text-fg-faint">
-                  <Bot size={28} />
-                  <h3 className="m-0 text-[19px] font-semibold text-fg">群聊已就绪</h3>
-                  <p className="m-0 max-w-[380px] text-[12.5px] leading-[1.7]">发一条消息全员并行开工；用 @机器人名称 定向接力。每个机器人的进度、结果与审批会自动同步到群里。</p>
-                </div>
-              )}
-              {messages.map(renderMessage)}
-            </div>
-            )}
-            {sendError && (
-              <div className="mx-auto w-full max-w-[760px] rounded-[10px] border border-red/30 bg-red-bg px-3 py-2 text-[12.5px] text-red">
-                {sendError}
-              </div>
-            )}
-            <div className="mx-auto mt-2 mb-4 w-[calc(100%-44px)] max-w-[760px] rounded-[20px] border border-line-strong bg-surface px-3 pt-2.5 pb-2 shadow-[0_2px_10px_rgba(0,0,0,0.04)] focus-within:border-fg-faint">
-              <textarea
-                rows={2}
-                className="max-h-[200px] w-full resize-none border-0 bg-transparent px-1 py-0.5 text-[13px] leading-[1.6] text-fg outline-none placeholder:text-fg-faint disabled:opacity-50"
-                placeholder="向群里派活，或用 @ 指定机器人…"
-                value={text}
-                disabled={disabled}
-                onChange={(e) => setText(e.target.value)}
-                onKeyDown={(e) => {
-                  if (shouldSendPrompt(e.nativeEvent, prefs.sendShortcut, text)) {
-                    e.preventDefault();
-                    void submit();
-                  }
-                }}
-              />
-              <div className="mt-1.5 flex flex-wrap items-center gap-1">
-                {active.memberIds.map((id) => {
-                  const bot = botOf.get(id);
-                  if (!bot) return null;
-                  return (
-                    <button
-                      type="button"
-                      key={id}
-                      className="flex h-7 min-w-0 max-w-[220px] items-center gap-1.5 rounded-full px-2 text-xs text-fg-muted hover:bg-hover disabled:opacity-50"
-                      title={`定向派给 ${bot.name}`}
-                      disabled={disabled}
-                      onClick={() => setText((v) => `${v}${v && !v.endsWith(" ") ? " " : ""}@${bot.name} `)}
-                    >
-                      <AtSign size={12} />
-                      <span className="truncate">{bot.name}</span>
-                    </button>
-                  );
-                })}
+                )}
                 <div className="flex-1" />
                 <button
                   type="button"
-                  className="flex h-[30px] w-[30px] shrink-0 items-center justify-center rounded-full bg-accent text-accent-contrast hover:opacity-90 disabled:bg-active disabled:text-fg-faint"
-                  disabled={!text.trim() || sending || disabled}
-                  title="发送（Enter）"
-                  onClick={() => void submit()}
+                  className="inline-flex h-7 items-center gap-1 rounded-lg border border-line px-2 text-[11px] text-fg-muted hover:bg-hover hover:text-fg"
+                  title={showProgress ? "隐藏任务中间进度条" : "显示任务中间进度条"}
+                  onClick={() => setShowProgress((v) => !v)}
                 >
-                  {sending ? <Loader2 size={14} className="animate-spin" /> : <Send size={14} />}
+                  {showProgress ? <Eye size={12} /> : <EyeOff size={12} />}
+                  <span className="hidden md:inline">{showProgress ? "进度" : "已隐藏进度"}</span>
+                </button>
+                <div className="inline-flex shrink-0 items-center rounded-lg border border-line bg-subtle p-0.5 text-[11.5px]">
+                  <button
+                    type="button"
+                    className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 transition-colors ${
+                      groupView === "messages" ? "bg-surface font-medium text-fg shadow-xs" : "text-fg-muted hover:text-fg"
+                    }`}
+                    onClick={() => setGroupView("messages")}
+                  >
+                    <MessageSquare size={11} />
+                    <span>消息</span>
+                  </button>
+                  <button
+                    type="button"
+                    className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 transition-colors ${
+                      groupView === "visual" ? "bg-surface font-medium text-fg shadow-xs" : "text-fg-muted hover:text-fg"
+                    }`}
+                    onClick={() => setGroupView("visual")}
+                  >
+                    <LayoutGrid size={11} />
+                    <span>协作视图</span>
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  className="inline-flex h-7 items-center gap-1 rounded-full border border-line px-2.5 text-[11.5px] font-medium text-fg-muted hover:bg-hover hover:text-fg"
+                  onClick={() => setMembersOpen(true)}
+                >
+                  <UserPlus size={12} />
+                  <span>成员 ({active.memberIds.length})</span>
+                </button>
+                <button
+                  type="button"
+                  className="flex h-[26px] w-[26px] shrink-0 items-center justify-center rounded-md text-fg-muted hover:bg-hover hover:text-red"
+                  title="删除群聊（不删除机器人与任务）"
+                  onClick={() => {
+                    if (!window.confirm(`确定删除群聊「${active.name}」吗？（不会删除 Bot 和历史任务）`)) return;
+                    void collab.deleteGroup(active.id);
+                    setActiveId(null);
+                  }}
+                >
+                  <Trash2 size={13} />
                 </button>
               </div>
+
+              {/* 成员实时状态栏（点击可快速 @TA） */}
+              <div className="flex flex-wrap items-center gap-1.5 border-b border-line bg-subtle/50 px-4 py-1.5">
+                {active.memberIds.length === 0 && (
+                  <button
+                    type="button"
+                    className="inline-flex items-center gap-1 text-xs text-accent hover:underline"
+                    onClick={() => setMembersOpen(true)}
+                  >
+                    <Plus size={12} /> 群内还没有 Bot，点击添加成员
+                  </button>
+                )}
+                {active.memberIds.map((id) => {
+                  const bot = botOf.get(id);
+                  const st = statuses.find((s) => s.botId === id);
+                  const state = st?.status ?? "idle";
+                  return (
+                    <span
+                      className="inline-flex items-center gap-1.5 rounded-full border border-line bg-surface px-2 py-0.5 text-xs text-fg-muted"
+                      key={id}
+                      title={bot?.persona || bot?.name}
+                    >
+                      <button
+                        type="button"
+                        className="inline-flex items-center gap-1 hover:text-fg"
+                        title={`点击 @${bot?.name ?? id}`}
+                        onClick={() => bot && appendMention(bot.name)}
+                      >
+                        <BotAvatar avatar={bot?.avatar} size="sm" />
+                        <span className="max-w-[120px] truncate">{bot?.name ?? id}</span>
+                      </button>
+                      <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${STATE_DOT[state]}`} />
+                      <span className="text-[10.5px] text-fg-faint">{STATE_LABEL[state]}</span>
+                      {st?.taskId && (state === "running" || state === "awaiting_approval") && (
+                        <button type="button" className={ICON_BTN} title="打开当前任务" onClick={() => onOpenTask(st.taskId!)}>
+                          <Send size={10} />
+                        </button>
+                      )}
+                    </span>
+                  );
+                })}
+              </div>
+
+              {/* 活跃 Worker 条 */}
+              {groupWorkers.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5 border-b border-line px-4 py-1.5">
+                  <span className="text-[11px] text-fg-faint">Worker（点击打开详情）：</span>
+                  {groupWorkers.map((w) => {
+                    const bot = w.botId ? botOf.get(w.botId) : undefined;
+                    const selected = w.id === collab.openWorkerId;
+                    return (
+                      <button
+                        type="button"
+                        key={w.id}
+                        className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-xs ${
+                          selected ? "border-amber-border bg-amber-bg text-fg" : "border-line bg-surface text-fg-muted hover:bg-hover"
+                        }`}
+                        title={`${w.id} · 第 ${w.round} 轮 · 排队 ${w.queuedInstructions}${w.paused ? " · 队列已暂停" : ""}`}
+                        onClick={() => void collab.openWorker(w.id)}
+                      >
+                        <BotAvatar avatar={bot?.avatar} size="sm" />
+                        <span className="max-w-[120px] truncate">{bot?.name ?? w.id}</span>
+                        <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${WORKER_STATE_DOT[w.state]}`} />
+                        <span className="text-[10.5px] text-fg-faint">{WORKER_STATE_LABEL[w.state]}</span>
+                        {w.queuedInstructions > 0 && <span className="text-[10.5px] text-fg-faint">+{w.queuedInstructions}</span>}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
+              {/* 消息流或协作可视化视图 */}
+              {groupView === "visual" ? (
+                <GroupVisualBoard
+                  group={active}
+                  bots={collab.bots}
+                  statuses={statuses}
+                  workers={collab.workers}
+                  messages={messages}
+                  openWorkerId={collab.openWorkerId}
+                  onOpenWorker={(workerId) => void collab.openWorker(workerId)}
+                  onOpenTask={onOpenTask}
+                />
+              ) : (
+                <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-5 pt-5 pb-3" ref={scrollRef}>
+                  {visibleMessages.length === 0 && (
+                    <div className="m-auto flex flex-col items-center gap-2.5 text-center text-fg-faint">
+                      <span className="flex h-12 w-12 items-center justify-center rounded-2xl bg-active text-fg-muted">
+                        <Bot size={24} />
+                      </span>
+                      <h3 className="m-0 text-base font-semibold text-fg">群聊已就绪</h3>
+                      <p className="m-0 max-w-[420px] text-[12px] leading-[1.7]">
+                        切换下方「群聊讨论」让多位 Bot 顺序交流观点，或切到「并行派活」在独立 worktree 中并行写代码；输入 <code className="rounded bg-active px-1">@</code> 可随时自动补全定向接力。
+                      </p>
+                    </div>
+                  )}
+                  {visibleMessages.map(renderMessage)}
+                  {runningBots.length > 0 && (
+                    <div className="mx-auto flex w-full max-w-[780px] flex-wrap items-center gap-1.5 px-1 py-1 text-xs text-fg-muted">
+                      <Loader2 size={13} className="shrink-0 animate-spin text-green" />
+                      {runningBots.map((b) => (
+                        <span key={b.id} className="inline-flex items-center gap-1">
+                          <BotAvatar avatar={b.avatar} size="xs" />
+                          <span>{b.name}</span>
+                        </span>
+                      ))}
+                      <span>正在思考或工作中…</span>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {sendError && (
+                <div className="mx-auto mb-1 w-[calc(100%-44px)] max-w-[780px] rounded-[10px] border border-red/30 bg-red-bg px-3 py-2 text-[12px] text-red">
+                  {sendError}
+                </div>
+              )}
+
+              {/* 底部输入区：@ 自动补全浮层 + 引用回复条 + 双模式切换 */}
+              <div className="relative mx-auto mt-1 mb-4 w-[calc(100%-44px)] max-w-[780px]">
+                {/* @ 自动补全弹窗 */}
+                {mentionQuery && mentionOptions.length > 0 && (
+                  <div className="absolute right-0 bottom-full left-0 z-20 mb-1.5 max-h-[220px] overflow-y-auto rounded-xl border border-line bg-surface p-1 shadow-[0_12px_36px_rgba(0,0,0,0.18)]">
+                    <div className="px-2 py-1 text-[10.5px] font-medium text-fg-faint">
+                      选择要 @ 的成员（↑↓ 选择 · Enter/Tab 确认）
+                    </div>
+                    {mentionOptions.map((opt, idx) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onMouseDown={(e) => {
+                          e.preventDefault();
+                          applyMention(opt);
+                        }}
+                        className={`flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs transition-colors ${
+                          idx === mentionIdx ? "bg-active text-fg" : "text-fg-muted hover:bg-hover"
+                        }`}
+                      >
+                        {opt.avatar === "__all__" ? (
+                          <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-subtle text-fg-muted">
+                            <Users size={13} />
+                          </span>
+                        ) : (
+                          <BotAvatar avatar={opt.avatar} size="sm" />
+                        )}
+                        <span className="font-medium text-fg">{opt.label}</span>
+                        <span className="min-w-0 flex-1 truncate text-[11px] text-fg-faint">{opt.desc}</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                <div className="rounded-[20px] border border-line-strong bg-surface px-3 pt-2.5 pb-2 shadow-[0_2px_10px_rgba(0,0,0,0.04)] focus-within:border-fg-faint">
+                  {replyTo && (
+                    <div className="mb-2 flex items-center gap-2 rounded-lg border-l-2 border-accent bg-subtle/70 px-2.5 py-1.5 text-[11.5px] text-fg-muted">
+                      <Reply size={12} className="shrink-0 text-accent" />
+                      <span className="shrink-0 font-medium text-fg">回复 {replyTo.author}：</span>
+                      <span className="min-w-0 flex-1 truncate">{replyTo.snippet}</span>
+                      <button type="button" className={ICON_BTN} onClick={() => setReplyTo(null)}>
+                        <X size={12} />
+                      </button>
+                    </div>
+                  )}
+
+                  <textarea
+                    ref={textareaRef}
+                    rows={2}
+                    className="max-h-[200px] w-full resize-none border-0 bg-transparent px-1 py-0.5 text-[13px] leading-[1.6] text-fg outline-none placeholder:text-fg-faint disabled:opacity-50"
+                    placeholder={
+                      sendMode === "chat"
+                        ? "在群里发起讨论，输入 @ 指定成员（如 @all 或某个 Bot）…"
+                        : "向群里派发代码/命令任务（每个 Bot 自动在独立 worktree 中并行开工）…"
+                    }
+                    value={text}
+                    disabled={disabled}
+                    onChange={(e) => {
+                      setText(e.target.value);
+                      setCursorPos(e.target.selectionStart ?? e.target.value.length);
+                    }}
+                    onClick={(e) => setCursorPos(e.currentTarget.selectionStart ?? text.length)}
+                    onKeyUp={(e) => setCursorPos(e.currentTarget.selectionStart ?? text.length)}
+                    onKeyDown={(e) => {
+                      if (mentionQuery && mentionOptions.length > 0) {
+                        if (e.key === "ArrowDown") {
+                          e.preventDefault();
+                          setMentionIdx((i) => (i + 1) % mentionOptions.length);
+                          return;
+                        }
+                        if (e.key === "ArrowUp") {
+                          e.preventDefault();
+                          setMentionIdx((i) => (i - 1 + mentionOptions.length) % mentionOptions.length);
+                          return;
+                        }
+                        if (e.key === "Enter" || e.key === "Tab") {
+                          e.preventDefault();
+                          applyMention(mentionOptions[mentionIdx] ?? mentionOptions[0]);
+                          return;
+                        }
+                        if (e.key === "Escape") {
+                          e.preventDefault();
+                          setCursorPos(0);
+                          return;
+                        }
+                      }
+                      if (shouldSendPrompt(e.nativeEvent, prefs.sendShortcut, text)) {
+                        e.preventDefault();
+                        void submit();
+                      }
+                    }}
+                  />
+
+                  <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                    {/* 双模式切换胶囊 */}
+                    <div className="inline-flex items-center rounded-full border border-line bg-subtle p-0.5 text-[11px]">
+                      <button
+                        type="button"
+                        className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 font-medium transition-colors ${
+                          sendMode === "chat"
+                            ? "bg-surface text-fg shadow-2xs"
+                            : "text-fg-muted hover:text-fg"
+                        }`}
+                        title="轻量快速讨论：按顺序让群内 Bot 直接回复观点，不建 worktree"
+                        onClick={() => setSendMode("chat")}
+                      >
+                        <MessageSquare size={11} />
+                        <span>群聊讨论</span>
+                      </button>
+                      <button
+                        type="button"
+                        className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 font-medium transition-colors ${
+                          sendMode === "task"
+                            ? "bg-surface text-fg shadow-2xs"
+                            : "text-fg-muted hover:text-fg"
+                        }`}
+                        title="并行派活：每个目标 Bot 启动独立 Git worktree Worker 写代码/跑命令"
+                        onClick={() => setSendMode("task")}
+                      >
+                        <Zap size={11} />
+                        <span>并行派活</span>
+                      </button>
+                    </div>
+
+                    {/* 快捷 @ 按钮 */}
+                    {activeBots.slice(0, 5).map((bot) => (
+                      <button
+                        type="button"
+                        key={bot.id}
+                        className="flex h-6 min-w-0 max-w-[160px] items-center gap-1 rounded-full px-2 text-[11px] text-fg-muted hover:bg-hover disabled:opacity-50"
+                        title={`定向 @${bot.name}`}
+                        disabled={disabled}
+                        onClick={() => appendMention(bot.name)}
+                      >
+                        <AtSign size={11} />
+                        <span className="truncate">{bot.name}</span>
+                      </button>
+                    ))}
+
+                    <div className="flex-1" />
+                    <button
+                      type="button"
+                      className="flex h-[30px] w-[30px] shrink-0 items-center justify-center rounded-full bg-accent text-accent-contrast hover:opacity-90 disabled:bg-active disabled:text-fg-faint"
+                      disabled={!text.trim() || sending || disabled}
+                      title={sendMode === "chat" ? "发送群聊讨论" : "派发并行任务"}
+                      onClick={() => void submit()}
+                    >
+                      {sending ? <Loader2 size={14} className="animate-spin" /> : <Send size={14} />}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </>
+          ) : (
+            <div className="m-auto flex flex-col items-center gap-2.5 text-center text-fg-faint">
+              <span className="flex h-14 w-14 items-center justify-center rounded-2xl bg-active text-fg-muted">
+                <Users size={26} />
+              </span>
+              <h3 className="m-0 text-base font-semibold text-fg">组建你的多 Bot 协作小分队</h3>
+              <p className="m-0 max-w-[400px] text-xs leading-[1.7]">
+                先创建不同角色的 Bot，再把它们拉进同一个群聊：既可以随时轻量讨论方案，也能一键派发独立 worktree 并行开工。
+              </p>
+              <button type="button" className={`${PRIMARY_BTN} mt-2`} onClick={() => setCreating(true)}>
+                <Plus size={14} /> 新建群聊
+              </button>
             </div>
-          </>
-        ) : (
-          <div className="m-auto flex flex-col items-center gap-2 text-center text-fg-faint">
-            <Users size={28} />
-            <h3 className="m-0 text-[19px] font-semibold text-fg">组建你的机器人小分队</h3>
-            <p className="m-0 max-w-[380px] text-[12.5px] leading-[1.7]">先在「机器人」面板自定义角色，再创建群聊拉入成员；群内一条消息即可让所有机器人并行工作。</p>
-          </div>
-        )}
-      </div>
+          )}
+        </div>
       )}
+
+      {creating && (
+        <GroupCreateDialog
+          bots={collab.bots}
+          projects={projects}
+          onClose={() => setCreating(false)}
+          onCreate={async ({ name, projectPath, memberIds }) => {
+            const g = await collab.createGroup({ name, projectPath, isolation: "worktree", memberIds });
+            setCreating(false);
+            setActiveId(g.id);
+          }}
+        />
+      )}
+
+      {membersOpen && active && (
+        <GroupMembersDialog
+          group={active}
+          bots={collab.bots}
+          statuses={statuses}
+          onClose={() => setMembersOpen(false)}
+          onAddMember={(botId) => collab.addMember(active.id, botId)}
+          onRemoveMember={(botId) => collab.removeMember(active.id, botId)}
+        />
+      )}
+
       {collab.openWorkerId && (
         <WorkerDrawer
           collab={collab}

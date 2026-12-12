@@ -1,4 +1,5 @@
 import React from "react";
+import { t } from "./i18n";
 import type { SendShortcut } from "./prefs";
 
 /**
@@ -104,7 +105,7 @@ const MOD_LABEL = IS_MAC ? "⌘" : "Ctrl";
 
 /** 展示用文案：Mod+Shift+P → ⌘⇧P（macOS）/ Ctrl+Shift+P */
 export function formatKeys(keys: string): string {
-  if (!keys) return "未绑定";
+  if (!keys) return t("shortcuts.unbound");
   const parts = keys.split("+");
   const out = parts.map((part) => {
     if (part === "Mod") return MOD_LABEL;

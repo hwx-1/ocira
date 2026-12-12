@@ -46,6 +46,7 @@ export class KeepAwake {
       const clear = () => { if (this.inhibitor === child) this.inhibitor = null; };
       child.on("error", clear);
       child.on("exit", clear);
+      child.stdin?.on("error", clear);
       child.unref();
       this.inhibitor = child;
     } catch {

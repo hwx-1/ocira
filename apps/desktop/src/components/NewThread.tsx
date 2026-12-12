@@ -1,33 +1,39 @@
 import React from "react";
-import { FolderSearch, ShieldCheck, TestTubeDiagonal } from "lucide-react";
+import { FolderSearch, History, ShieldCheck, TestTubeDiagonal } from "lucide-react";
 import { usePrefs } from "../hooks/usePrefs";
+import { useI18n } from "../lib/i18n";
+import type { TaskSummary } from "../lib/workspace-types";
 
 interface NewThreadProps {
   composer: React.ReactNode;
   onSuggestion: (prompt: string) => void;
+  recentTask?: TaskSummary;
+  onResume: (taskId: string) => void;
 }
 
 const SUGGESTIONS = [
   {
     icon: <FolderSearch size={14} />,
-    label: "生成项目 README",
-    prompt: "梳理当前项目的目录结构与架构，生成一份 README"
+    label: "newThread.readme",
+    prompt: "newThread.readmePrompt"
   },
   {
     icon: <TestTubeDiagonal size={14} />,
-    label: "运行测试与检查",
-    prompt: "运行测试与类型检查，修复所有失败用例"
+    label: "newThread.tests",
+    prompt: "newThread.testsPrompt"
   },
   {
     icon: <ShieldCheck size={14} />,
-    label: "审查未提交改动",
-    prompt: "审查未提交代码的安全风险与潜在 Bug"
+    label: "newThread.review",
+    prompt: "newThread.reviewPrompt"
   }
 ];
 
 /** Codex 式新建任务空状态：居中品牌标识 + 输入框 + 建议任务 */
-export function NewThread({ composer, onSuggestion }: NewThreadProps) {
+export function NewThread({ composer, onSuggestion, recentTask, onResume }: NewThreadProps) {
   const { prefs } = usePrefs();
+  const { t } = useI18n();
+  const suggestionClass = "flex min-w-0 items-center gap-2 rounded-lg px-3 py-2 text-left text-[12.5px] text-fg-muted hover:bg-subtle hover:text-fg";
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-surface">
       <div className="flex flex-1 flex-col items-center justify-center gap-3.5 p-6">
@@ -37,20 +43,27 @@ export function NewThread({ composer, onSuggestion }: NewThreadProps) {
           <path d="M4.2 16.5l15.6-9" />
         </svg>
         <h1 className="m-0 mb-3 text-[22px] font-semibold tracking-[-0.01em] text-fg">
-          今天想做什么？
+          {t("newThread.heading")}
         </h1>
         <div className="w-full">{composer}</div>
         {prefs.showSuggestedPrompts && <div className="mt-2.5 flex w-full max-w-[760px] flex-col gap-0.5">
+          {recentTask && (
+            <button type="button" className={suggestionClass} title={recentTask.title || recentTask.prompt}
+              onClick={() => onResume(recentTask.id)}>
+              <History size={14} className="shrink-0 text-fg-faint" />
+              <span className="min-w-0 truncate">{t("newThread.resume", { task: recentTask.title || recentTask.prompt })}</span>
+            </button>
+          )}
           {SUGGESTIONS.map((s) => (
             <button
               type="button"
               key={s.label}
-              title={s.prompt}
-              className="flex items-center gap-2 rounded-lg px-3 py-2 text-left text-[12.5px] text-fg-muted hover:bg-subtle hover:text-fg"
-              onClick={() => onSuggestion(s.prompt)}
+              title={t(s.prompt)}
+              className={suggestionClass}
+              onClick={() => onSuggestion(t(s.prompt))}
             >
               <span className="shrink-0 text-fg-faint">{s.icon}</span>
-              <span>{s.label}</span>
+              <span>{t(s.label)}</span>
             </button>
           ))}
         </div>}

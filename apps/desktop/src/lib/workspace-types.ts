@@ -7,6 +7,8 @@ import type { DagExecutionPlan, DagNodeStatus, ExpertConfig, LogicalModel, TaskM
 export interface TaskSummary {
   id: string;
   prompt: string;
+  title?: string | null;
+  workerId?: string | null;
   workspacePath: string;
   /** 附加根：各自独立 Git 仓库，直接访问原目录、无工作树隔离；缺省 = 单根 */
   extraRoots?: string[];
@@ -76,6 +78,94 @@ export interface NodeState {
   completedAt?: number;
   /** 最近一次事件更新时间戳 */
   updatedAt?: number;
+  /** 按时间顺序记录的执行步骤（思考 / 工具调用 / 正文交错），用于 Claude / Codex 式过程流展示 */
+  steps?: NodeStep[];
+}
+
+/** 节点内的单个执行步骤：同一类型的连续增量会合并到同一步骤 */
+export type NodeStep =
+  | { kind: "thinking"; text: string; startedAt: number; endedAt?: number }
+  | {
+      kind: "tool";
+      /** 引擎下发的 toolCallId（老引擎没有该字段） */
+      callId?: string;
+      label: string;
+      status: "running" | "completed" | "failed";
+      startedAt: number;
+      endedAt?: number;
+    }
+  | { kind: "text"; text: string; startedAt: number; endedAt?: number };
+
+/** 关闭仍在进行中的步骤：新步骤开始或节点结束时调用（老引擎没有 tool-result 事件，以此推断工具已返回） */
+function closeOpenSteps(steps: NodeStep[], ts: number, failed = false): NodeStep[] {
+  let changed = false;
+  const next = steps.map((step, idx) => {
+    if (step.kind === "tool" && step.status === "running") {
+      changed = true;
+      const isLast = idx === steps.length - 1;
+      return { ...step, status: failed && isLast ? ("failed" as const) : ("completed" as const), endedAt: step.endedAt ?? ts };
+    }
+    if ((step.kind === "thinking" || step.kind === "text") && step.endedAt === undefined) {
+      changed = true;
+      return { ...step, endedAt: ts };
+    }
+    return step;
+  });
+  return changed ? next : steps;
+}
+
+/** 把一次 node_update 增量归并进步骤序列 */
+export function appendNodeSteps(
+  prev: NodeStep[],
+  input: {
+    ts: number;
+    thinkingChunk?: string;
+    phase?: string;
+    toolCallId?: string;
+    toolStatus?: "completed" | "failed";
+    textChunk?: string;
+    status?: DagNodeStatus;
+  }
+): NodeStep[] {
+  let steps = prev;
+  const { ts } = input;
+  const last = () => steps[steps.length - 1];
+
+  if (input.toolStatus && input.toolCallId) {
+    const idx = steps.findIndex((s) => s.kind === "tool" && s.callId === input.toolCallId);
+    if (idx >= 0) {
+      const step = steps[idx] as Extract<NodeStep, { kind: "tool" }>;
+      steps = steps.slice();
+      steps[idx] = { ...step, status: input.toolStatus, endedAt: ts };
+    }
+  }
+  if (input.thinkingChunk) {
+    const cur = last();
+    if (cur?.kind === "thinking" && cur.endedAt === undefined) {
+      steps = [...steps.slice(0, -1), { ...cur, text: cur.text + input.thinkingChunk }];
+    } else {
+      steps = [...closeOpenSteps(steps, ts), { kind: "thinking", text: input.thinkingChunk, startedAt: ts }];
+    }
+  }
+  if (input.phase) {
+    // 新工具调用开始：之前的思考 / 正文段落结束；并行工具调用（有 callId）不强制关闭彼此
+    const closed = input.toolCallId
+      ? steps.map((s) => ((s.kind === "thinking" || s.kind === "text") && s.endedAt === undefined ? { ...s, endedAt: ts } : s))
+      : closeOpenSteps(steps, ts);
+    steps = [...closed, { kind: "tool", callId: input.toolCallId, label: input.phase, status: "running", startedAt: ts }];
+  }
+  if (input.textChunk) {
+    const cur = last();
+    if (cur?.kind === "text" && cur.endedAt === undefined) {
+      steps = [...steps.slice(0, -1), { ...cur, text: cur.text + input.textChunk }];
+    } else {
+      steps = [...closeOpenSteps(steps, ts), { kind: "text", text: input.textChunk, startedAt: ts }];
+    }
+  }
+  if (input.status === "completed" || input.status === "failed") {
+    steps = closeOpenSteps(steps, ts, input.status !== "completed");
+  }
+  return steps;
 }
 
 const SYSTEM_NODE_RE = /^(?:r\d+_)?(?:planner|summary|orchestrator(?:-.*)?)$/;
@@ -266,6 +356,17 @@ export function applyTaskEvent(detail: TaskDetail, ev: Record<string, unknown>):
         (chunkKind === undefined && outputChunk.length > 0 && !STATUS_BANNER_LINE_RE.test(outputChunk.trim()));
       const nextStatus = ev.status as DagNodeStatus;
       const ts = typeof ev.timestamp === "number" ? ev.timestamp : Date.now();
+      const toolCallId = typeof ev.toolCallId === "string" && ev.toolCallId ? ev.toolCallId : undefined;
+      const toolStatus = ev.toolStatus === "completed" || ev.toolStatus === "failed" ? ev.toolStatus : undefined;
+      const steps = appendNodeSteps(prev?.steps ?? [], {
+        ts,
+        thinkingChunk,
+        phase,
+        toolCallId,
+        toolStatus,
+        textChunk: appendToResult ? outputChunk : "",
+        status: nextStatus
+      });
       const startedAt = prev?.startedAt ?? (nextStatus === "running" ? ts : undefined);
       const completedAt =
         nextStatus === "completed" || nextStatus === "failed"
@@ -285,7 +386,8 @@ export function applyTaskEvent(detail: TaskDetail, ev: Record<string, unknown>):
         isVerificationStep: prev?.isVerificationStep,
         startedAt,
         completedAt,
-        updatedAt: ts
+        updatedAt: ts,
+        steps
       };
       next.nodes[nodeId] = node;
       if (!prev) next.items.push({ kind: "node", nodeId });

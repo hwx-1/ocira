@@ -1,13 +1,13 @@
 /**
  * 桌面端个性化偏好：localStorage 持久化 + 立即生效。
- * 主题通过 <html data-theme> 切换 CSS 变量；强调色 data-accent；字号 data-fontsize（zoom 缩放）；
- * 语言走 lib/i18n；自定义背景色直接覆盖 --bg-main / --bg-sidebar。
+ * 主题与字体通过 <html> 上的 CSS 变量即时生效，语言走 lib/i18n。
  * 这里只放「本机设备级」偏好；影响引擎行为的项在引擎设置（settings.* RPC）里。
  */
 
 import { detectLanguage, setLanguage, type Language } from "./i18n";
 
 export type ThemePref = "system" | "light" | "dark";
+export type ThemeMode = Exclude<ThemePref, "system">;
 export type AccentPref = "ink" | "blue" | "green" | "purple";
 export type FontSizePref = "s" | "m" | "l";
 export type LanguagePref = "system" | "zh" | "en";
@@ -18,18 +18,25 @@ export interface VoiceRecording {
   at: number;
 }
 
-export interface DesktopPrefs {
-  theme: ThemePref;
+interface ThemePalette {
   accent: AccentPref;
-  fontSize: FontSizePref;
   accentColor: string;
+  background: string;
+  sidebarBackground: string;
   foreground: string;
   uiFontFamily: string;
   codeFontFamily: string;
-  uiFontSize: number | null;
-  codeFontSize: number | null;
   themeContrast: number | null;
   sidebarTranslucent: boolean;
+}
+
+export interface DesktopPrefs extends ThemePalette {
+  theme: ThemePref;
+  fontSize: FontSizePref;
+  lightPalette: Partial<ThemePalette>;
+  darkPalette: Partial<ThemePalette>;
+  uiFontSize: number | null;
+  codeFontSize: number | null;
   pointerCursors: boolean;
   nickname: string;
   defaultIsolation: "local" | "worktree";
@@ -37,10 +44,6 @@ export interface DesktopPrefs {
   cloudRelayUrl: string;
   /** 界面语言（只覆盖设置页与主框架） */
   language: LanguagePref;
-  /** 自定义主区域背景色（空 = 跟随主题） */
-  background: string;
-  /** 自定义侧栏背景色（空 = 跟随主题） */
-  sidebarBackground: string;
   /** 文件默认打开方式（外部应用名或路径，空 = 系统默认） */
   defaultFileOpener: string;
   /** 默认终端面板位置 */
@@ -68,6 +71,8 @@ export interface DesktopPrefs {
 
 export const DEFAULT_PREFS: DesktopPrefs = {
   theme: "system",
+  lightPalette: {},
+  darkPalette: {},
   accent: "ink",
   fontSize: "m",
   accentColor: "",
@@ -105,9 +110,12 @@ const KEY = "myagent.desktop.prefs";
 export const DEFAULT_CODE_FONT = 'ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace';
 export const DEFAULT_UI_FONT = '-apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, "PingFang SC", "Segoe UI", sans-serif';
 const LEGACY_ZOOM = { s: 0.92, m: 1, l: 1.1 };
+const PALETTE_KEYS = [
+  "accent", "background", "sidebarBackground", "foreground", "accentColor", "uiFontFamily",
+  "codeFontFamily", "themeContrast", "sidebarTranslucent"
+] as const;
 const THEME_KEYS = [
-  "theme", "accent", "fontSize", "background", "sidebarBackground", "foreground", "accentColor",
-  "uiFontFamily", "codeFontFamily", "uiFontSize", "codeFontSize", "themeContrast", "sidebarTranslucent", "pointerCursors"
+  ...PALETTE_KEYS, "theme", "fontSize", "lightPalette", "darkPalette", "uiFontSize", "codeFontSize", "pointerCursors"
 ] as const;
 type ThemePreferences = Pick<DesktopPrefs, (typeof THEME_KEYS)[number]>;
 
@@ -123,39 +131,93 @@ export function parseHexColor(value: unknown): string | undefined {
   return undefined;
 }
 
+export function parseBackgroundColor(value: unknown): string | undefined {
+  const hex = parseHexColor(value);
+  if (hex !== undefined) return hex;
+  if (typeof value !== "string") return undefined;
+  const color = value.trim();
+  // Existing themes may use named colours and CSS colour functions as backgrounds.
+  if (color.length <= 140 && !/\b(?:var|env|attr)\s*\(/i.test(color) && typeof CSS !== "undefined" && CSS.supports("color", color)) return color;
+  return undefined;
+}
+
 export function parseFontFamily(value: unknown): string | undefined {
   if (typeof value !== "string") return undefined;
   const fonts = value.trim();
-  return /^[\p{L}\p{N} .,_'"-]{0,140}$/u.test(fonts) ? fonts : undefined;
+  if (!fonts) return "";
+  const fontName = /^[\p{L}\p{N}_-][\p{L}\p{N} ._+-]*$/u;
+  const valid = fonts.length <= 240 && fonts.split(",").every((entry) => {
+    const name = entry.trim();
+    const quoted = (name.startsWith('"') && name.endsWith('"')) || (name.startsWith("'") && name.endsWith("'"));
+    return fontName.test(quoted ? name.slice(1, -1).trim() : name);
+  });
+  return valid ? fonts : undefined;
 }
 
-export function parseThemeFile(value: unknown): Partial<ThemePreferences> {
+function parseThemePalette(value: unknown): Partial<ThemePalette> {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return {};
   const input = value as Record<string, unknown>;
-  const patch: Partial<ThemePreferences> = {};
-  if (input.theme === "system" || input.theme === "light" || input.theme === "dark") patch.theme = input.theme;
+  const patch: Partial<ThemePalette> = {};
   if (input.accent === "ink" || input.accent === "blue" || input.accent === "green" || input.accent === "purple") patch.accent = input.accent;
-  if (input.fontSize === "s" || input.fontSize === "m" || input.fontSize === "l") patch.fontSize = input.fontSize;
   for (const key of ["accentColor", "background", "sidebarBackground", "foreground"] as const) {
-    const parsed = parseHexColor(input[key]);
+    const parser = key === "background" || key === "sidebarBackground" ? parseBackgroundColor : parseHexColor;
+    const parsed = parser(input[key]);
     if (parsed !== undefined) patch[key] = parsed;
   }
   for (const key of ["uiFontFamily", "codeFontFamily"] as const) {
     const parsed = parseFontFamily(input[key]);
     if (parsed !== undefined) patch[key] = parsed;
   }
-  for (const key of ["uiFontSize", "codeFontSize", "themeContrast"] as const) {
+  if (input.themeContrast === null || isNumberBetween(input.themeContrast, 0, 100)) patch.themeContrast = input.themeContrast;
+  if (typeof input.sidebarTranslucent === "boolean") patch.sidebarTranslucent = input.sidebarTranslucent;
+  return patch;
+}
+
+function isNumberBetween(value: unknown, min: number, max: number): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= min && value <= max;
+}
+
+export function parseThemeFile(value: unknown): Partial<ThemePreferences> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return {};
+  const input = value as Record<string, unknown>;
+  const patch: Partial<ThemePreferences> = parseThemePalette(input);
+  // Legacy files stored one palette. Those values become the fallback for both modes.
+  const hasLegacyPalette = PALETTE_KEYS.some((key) => key in patch);
+  for (const key of ["lightPalette", "darkPalette"] as const) {
+    const source = input[key];
+    if (source && typeof source === "object" && !Array.isArray(source)) {
+      const palette = parseThemePalette(source);
+      if (Object.keys(source).length === 0 || Object.keys(palette).length > 0) patch[key] = palette;
+    } else if (hasLegacyPalette) {
+      patch[key] = {};
+    }
+  }
+  if (input.theme === "system" || input.theme === "light" || input.theme === "dark") patch.theme = input.theme;
+  if (input.fontSize === "s" || input.fontSize === "m" || input.fontSize === "l") {
+    patch.fontSize = input.fontSize;
+    if (input.uiFontSize === undefined) patch.uiFontSize = null;
+  }
+  for (const key of ["uiFontSize", "codeFontSize"] as const) {
     const number = input[key];
-    const [min, max] = key === "themeContrast" ? [0, 100] : fontSizeRange;
-    if (number === null || (typeof number === "number" && Number.isInteger(number) && number >= min && number <= max)) patch[key] = number;
+    if (number === null || isNumberBetween(number, ...fontSizeRange)) patch[key] = number;
   }
-  for (const key of ["sidebarTranslucent", "pointerCursors"] as const) {
-    if (typeof input[key] === "boolean") patch[key] = input[key];
-  }
+  if (typeof input.pointerCursors === "boolean") patch.pointerCursors = input.pointerCursors;
   return patch;
 }
 
 export const fontSizeRange = [10, 26] as const;
+
+export function themePalette(prefs: DesktopPrefs, mode = resolveTheme(prefs.theme)): ThemePalette {
+  const override = mode === "light" ? prefs.lightPalette : prefs.darkPalette;
+  const {
+    accent, accentColor, background, sidebarBackground, foreground, uiFontFamily, codeFontFamily,
+    themeContrast, sidebarTranslucent
+  } = prefs;
+  return {
+    accent, accentColor, background, sidebarBackground, foreground, uiFontFamily, codeFontFamily,
+    themeContrast, sidebarTranslucent, ...override
+  };
+}
 
 function uiZoom(prefs: DesktopPrefs) {
   return prefs.uiFontSize ? prefs.uiFontSize / 13 : LEGACY_ZOOM[prefs.fontSize] ?? 1;
@@ -166,7 +228,7 @@ export function displayUiFontSize(prefs: DesktopPrefs): number {
 }
 
 export function codeTypography(prefs: DesktopPrefs, defaultSize = 13) {
-  const family = parseFontFamily(prefs.codeFontFamily);
+  const family = parseFontFamily(themePalette(prefs).codeFontFamily);
   return {
     fontFamily: family ? `${family}, ${DEFAULT_CODE_FONT}` : DEFAULT_CODE_FONT,
     fontSize: prefs.codeFontSize ? prefs.codeFontSize / uiZoom(prefs) : defaultSize
@@ -202,7 +264,7 @@ export function savePrefs(prefs: DesktopPrefs) {
   }
 }
 
-export function resolveTheme(theme: ThemePref): "light" | "dark" {
+export function resolveTheme(theme: ThemePref): ThemeMode {
   if (theme !== "system") return theme;
   return typeof window !== "undefined" && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
 }
@@ -213,34 +275,37 @@ export function resolveLanguage(pref: LanguagePref): Language {
 
 export function applyPrefs(prefs: DesktopPrefs) {
   const root = document.documentElement;
-  root.dataset.theme = resolveTheme(prefs.theme);
-  root.dataset.accent = prefs.accent;
+  const mode = resolveTheme(prefs.theme);
+  const palette = themePalette(prefs, mode);
+  root.dataset.theme = mode;
+  root.dataset.accent = palette.accent;
   root.dataset.pointerCursors = String(prefs.pointerCursors);
-  root.dataset.translucentSidebar = String(prefs.sidebarTranslucent);
+  root.dataset.translucentSidebar = String(palette.sidebarTranslucent);
+  root.dataset.customCodeSize = String(prefs.codeFontSize != null);
   setLanguage(resolveLanguage(prefs.language));
-  const accentColor = parseHexColor(prefs.accentColor);
-  const uiFont = parseFontFamily(prefs.uiFontFamily);
+  const accentColor = parseHexColor(palette.accentColor);
+  const uiFont = parseFontFamily(palette.uiFontFamily);
   const code = codeTypography(prefs);
-  const contrast = prefs.themeContrast ?? 50;
-  const foreground = parseHexColor(prefs.foreground);
+  const contrast = palette.themeContrast ?? 50;
+  const foreground = parseHexColor(palette.foreground);
   const style: Record<string, string | undefined> = {
     "--ui-zoom": String(uiZoom(prefs)),
     "--font-ui": uiFont ? `${uiFont}, ${DEFAULT_UI_FONT}` : undefined,
     "--font-mono": code.fontFamily,
     "--code-font-size": prefs.codeFontSize ? `${code.fontSize}px` : undefined,
-    "--bg-main": prefs.background,
-    "--sidebar-base": prefs.sidebarBackground,
+    "--bg-main": palette.background,
+    "--sidebar-base": palette.sidebarBackground,
     "--text-primary": foreground,
-    "--text-secondary": foreground || prefs.themeContrast != null
+    "--text-secondary": foreground || palette.themeContrast != null
       ? `color-mix(in srgb, var(--text-primary) ${60 + contrast * 0.26}%, var(--bg-main))`
       : undefined,
-    "--text-tertiary": foreground || prefs.themeContrast != null
+    "--text-tertiary": foreground || palette.themeContrast != null
       ? `color-mix(in srgb, var(--text-primary) ${42 + contrast * 0.30}%, var(--bg-main))`
       : undefined,
     "--accent": accentColor,
     "--accent-contrast": accentColor ? readableAccentText(accentColor) : undefined,
-    "--border": prefs.themeContrast != null ? `color-mix(in srgb, var(--text-primary) ${9 + contrast * 0.18}%, var(--bg-main))` : undefined,
-    "--border-strong": prefs.themeContrast != null ? `color-mix(in srgb, var(--text-primary) ${14 + contrast * 0.22}%, var(--bg-main))` : undefined
+    "--border": palette.themeContrast != null ? `color-mix(in srgb, var(--text-primary) ${9 + contrast * 0.18}%, var(--bg-main))` : undefined,
+    "--border-strong": palette.themeContrast != null ? `color-mix(in srgb, var(--text-primary) ${14 + contrast * 0.22}%, var(--bg-main))` : undefined
   };
   for (const [name, value] of Object.entries(style)) {
     if (value) root.style.setProperty(name, value);
@@ -253,7 +318,10 @@ export function watchSystemTheme(getPrefs: () => DesktopPrefs): () => void {
   const mq = window.matchMedia("(prefers-color-scheme: dark)");
   const onChange = () => {
     const prefs = getPrefs();
-    if (prefs.theme === "system") applyPrefs(prefs);
+    if (prefs.theme === "system") {
+      applyPrefs(prefs);
+      notifyPrefsChanged();
+    }
   };
   mq.addEventListener("change", onChange);
   return () => mq.removeEventListener("change", onChange);

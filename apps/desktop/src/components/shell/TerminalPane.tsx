@@ -4,6 +4,7 @@ import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 import { daemonRpc, type ConnectionState } from "../../lib/daemon-rpc";
+import { codeTypography, loadPrefs } from "../../lib/prefs";
 import { useShell } from "../../store/shell";
 
 /** 跟随明暗主题：xterm 主题取自现有 CSS 变量 */
@@ -79,9 +80,8 @@ export function TerminalPane({ paneId, cwd, visible }: TerminalPaneProps) {
 
     const term = new Terminal({
       cursorBlink: true,
-      fontSize: 12.5,
+      ...codeTypography(loadPrefs(), 12.5),
       lineHeight: 1.25,
-      fontFamily: 'ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace',
       theme: readTheme(),
       scrollback: 8000,
       allowProposedApi: true
@@ -292,6 +292,11 @@ export function TerminalPane({ paneId, cwd, visible }: TerminalPaneProps) {
     observer.observe(host);
     const themeObserver = new MutationObserver(() => {
       term.options.theme = readTheme();
+      const { fontFamily, fontSize } = codeTypography(loadPrefs(), 12.5);
+      if (term.options.fontFamily !== fontFamily || term.options.fontSize !== fontSize) {
+        term.options = { fontFamily, fontSize };
+        fitNow();
+      }
     });
     themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme", "style"] });
 

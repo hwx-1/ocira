@@ -50,15 +50,15 @@ export function NotificationsSection() {
       <SectionHeader title={t("settings.section.notifications")} desc={t("notifications.desc")} />
       <Card>
         <Row label={t("general.notifyTaskComplete")} desc={t("general.notifyTaskCompleteDesc")}>
-          <Switch checked={notifications.onTaskComplete} disabled={!connected}
+          <Switch label={t("general.notifyTaskComplete")} checked={notifications.onTaskComplete} disabled={!connected}
             onChange={(onTaskComplete) => save({ onTaskComplete })} />
         </Row>
         <Row label={t("general.notifyApproval")} desc={t("general.notifyApprovalDesc")}>
-          <Switch checked={notifications.onApprovalNeeded} disabled={!connected}
+          <Switch label={t("general.notifyApproval")} checked={notifications.onApprovalNeeded} disabled={!connected}
             onChange={(onApprovalNeeded) => save({ onApprovalNeeded })} />
         </Row>
         <Row label={t("general.notifyOnlyUnfocused")} desc={t("general.notifyOnlyUnfocusedDesc")}>
-          <Switch checked={notifications.onlyWhenUnfocused} disabled={!connected}
+          <Switch label={t("general.notifyOnlyUnfocused")} checked={notifications.onlyWhenUnfocused} disabled={!connected}
             onChange={(onlyWhenUnfocused) => save({ onlyWhenUnfocused })} />
         </Row>
       </Card>
@@ -75,7 +75,7 @@ export function NotificationsSection() {
           )}
         </Row>
         <Row label={t("notifications.promptForPermission")} desc={t("notifications.promptForPermissionDesc")}>
-          <Switch checked={notifications.promptForPermission} disabled={!connected || !supported}
+          <Switch label={t("notifications.promptForPermission")} checked={notifications.promptForPermission} disabled={!connected || !supported}
             onChange={(promptForPermission) => save({ promptForPermission })} />
         </Row>
       </Card>

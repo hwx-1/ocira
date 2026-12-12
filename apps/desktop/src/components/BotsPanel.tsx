@@ -9,6 +9,7 @@ import type { BotInfo, BotAutomation, BotRun, ProjectInfo } from "../lib/workspa
 import type { CollabApi } from "../hooks/useCollab";
 import { useI18n, type Language } from "../lib/i18n";
 import { BotCreateFlow } from "./BotCreateFlow";
+import { BotAvatar, BotAvatarPicker, normalizeBotAvatarId } from "./BotAvatar";
 
 const INPUT = "w-full rounded-lg border border-line-strong bg-surface px-2.5 py-1.5 text-xs text-fg outline-none focus:border-amber-border disabled:opacity-50";
 const BTN = "inline-flex shrink-0 items-center justify-center gap-1.5 rounded-full border border-line px-3 py-1.5 text-[12px] font-medium text-fg-muted hover:bg-hover disabled:opacity-50";
@@ -16,7 +17,6 @@ const PRIMARY = "inline-flex shrink-0 items-center justify-center gap-1.5 rounde
 const ICON = "inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-fg-muted hover:bg-hover hover:text-fg disabled:opacity-40";
 const CARD = "rounded-xl border border-line bg-surface p-3.5";
 const LABEL = "mb-1 block text-[11px] font-medium text-fg-muted";
-const AVATARS = ["🤖", "🛡️", "🔍", "🧪", "🚀", "📦", "📚", "🎯", "☀️", "🔒", "🛠️", "🦉"];
 const ACTIVE = new Set(["queued", "running", "waiting_approval"]);
 const TERMINAL = new Set(["completed", "failed", "cancelled", "interrupted", "skipped"]);
 
@@ -346,7 +346,7 @@ export function BotsPanel({
                     onClick={() => openBot(bot.id)}
                     className={`mb-1 flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left transition-colors ${active ? "bg-active text-fg" : "text-fg-muted hover:bg-hover"}`}
                   >
-                    <span className="flex h-7 w-7 flex-none items-center justify-center rounded-lg bg-surface text-base">{bot.avatar}</span>
+                    <BotAvatar avatar={bot.avatar} size="md" />
                     <span className="min-w-0 flex-1">
                       <span className="block truncate text-[12.5px] font-medium">{bot.name}</span>
                       <span className="block truncate text-[10.5px] text-fg-faint">{bot.enabled ? (waiting ? t("waitingYourApproval") : t("enabled")) : t("paused")}</span>
@@ -419,7 +419,7 @@ export function BotsPanel({
               <>
                 <div className="border-b border-line px-5 pt-4">
                   <div className="flex items-center gap-3">
-                    <span className="flex h-10 w-10 items-center justify-center rounded-xl bg-active text-2xl">{selected.avatar}</span>
+                    <BotAvatar avatar={selected.avatar} size="lg" />
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-2">
                         <h3 className="truncate text-[15px] font-semibold text-fg">{selected.name}</h3>
@@ -647,7 +647,7 @@ function BotHome({ bot, experts, models, projects, collab, onError, onNotice, on
   const { t, lang } = useBotText();
   const isEn = lang === "en";
   const [draft, setDraft] = React.useState({
-    name: bot.name, avatar: bot.avatar, persona: bot.persona, expertId: bot.expertId, preferredModelId: bot.preferredModelId ?? "",
+    name: bot.name, avatar: normalizeBotAvatarId(bot.avatar), persona: bot.persona, expertId: bot.expertId, preferredModelId: bot.preferredModelId ?? "",
     projectPath: bot.projectPath ?? "", approvalMode: bot.approvalMode
   });
   const [file, setFile] = React.useState<"SOUL.md" | "MEMORY.md" | "topics">("SOUL.md");
@@ -975,9 +975,10 @@ function BotHome({ bot, experts, models, projects, collab, onError, onNotice, on
       <aside className="space-y-3">
         <div className={CARD}>
           <h4 className="mb-3 text-xs font-semibold text-fg">{t("executionSettings")}</h4>
-          <div className="mb-2.5 flex gap-2">
-            <select className={`${INPUT} w-[68px]`} value={draft.avatar} onChange={(e) => setDraft({ ...draft, avatar: e.target.value })} aria-label={t("botAvatar")}>{AVATARS.map((a) => <option key={a}>{a}</option>)}</select>
-            <label className="min-w-0 flex-1"><span className={LABEL}>{t("name")}</span><input className={INPUT} value={draft.name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} /></label>
+          <label className="mb-2.5 block"><span className={LABEL}>{t("name")}</span><input className={INPUT} value={draft.name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} /></label>
+          <div className="mb-2.5">
+            <span className={LABEL}>{t("botAvatar")}</span>
+            <BotAvatarPicker value={draft.avatar} onChange={(avatar) => setDraft({ ...draft, avatar })} />
           </div>
           <label className="mb-2.5 block"><span className={LABEL}>{t("defaultProject")}</span><select className={INPUT} value={draft.projectPath} onChange={(e) => setDraft({ ...draft, projectPath: e.target.value })}><option value="">{t("selectLater")}</option>{projects.map((p) => <option key={p.path} value={p.path}>{p.name}</option>)}</select></label>
           <label className="mb-2.5 block"><span className={LABEL}>{t("expertTools")}</span><select className={INPUT} value={draft.expertId} onChange={(e) => setDraft({ ...draft, expertId: e.target.value })}>{experts.map((e) => <option key={e.id} value={e.id}>{e.name}</option>)}</select></label>

@@ -1,7 +1,8 @@
 import React, { useEffect, useRef, useState } from "react";
-import { Archive, ArrowUp, Bot, Brain, ChevronDown, ChevronRight, GitBranch, ImagePlus, Loader2, MessageSquare, Pencil, Plus, Settings2, Sparkles, Square, Trash2, X } from "lucide-react";
+import { Archive, ArrowUp, Bot, GitBranch, ImagePlus, Loader2, MessageSquare, Pencil, Plus, Settings2, Sparkles, Square, Trash2, X } from "lucide-react";
 import { BOT_CREATED_KICKOFF, extractBotActionProposals, isBotCreatedKickoff, type BotInfo, type ExpertConfig, type LogicalModel, type TaskModelOption } from "@myagent/protocol-sdk";
 import { BotActionCards } from "./BotActionCards";
+import { BotAvatar } from "./BotAvatar";
 import { useChat } from "../hooks/useChat";
 import { relativeTime, type ChatMessageView, type ProjectInfo } from "../lib/workspace-types";
 import { usePrefs } from "../hooks/usePrefs";
@@ -11,6 +12,8 @@ import { detectExpertTrigger, rankSummonExperts, resolveInlineExpertSummon, stri
 import { shouldSendPrompt } from "../lib/shortcuts";
 import { ExpertSummonMenu, TurnExpertBadge } from "./ExpertSummonMenu";
 import { MenuItem, Picker } from "./Picker";
+import { CopyButton, Markdown } from "./thread/Markdown";
+import { ThinkingRow, WorkingIndicator } from "./thread/ThreadPrimitives";
 
 interface ChatViewProps {
   chat: ReturnType<typeof useChat>;
@@ -101,52 +104,42 @@ function useTypewriter(text: string, animate: boolean) {
   return animate ? shown : text;
 }
 
-function ChatThinkingBlock({ thinking, streaming, hasReply }: { thinking: string; streaming: boolean; hasReply: boolean }) {
-  const [manualOpen, setManualOpen] = useState<boolean | null>(null);
-  const autoOpen = streaming && !hasReply;
-  const open = manualOpen ?? autoOpen;
-
-  if (!streaming && !thinking) return null;
+function ChatThinkingBlock({
+  thinking,
+  streaming,
+  hasReply,
+  turnStartedAt,
+  thinkingDurationMs
+}: {
+  thinking: string;
+  streaming: boolean;
+  hasReply: boolean;
+  turnStartedAt: number | null;
+  thinkingDurationMs?: number;
+}) {
+  const waiting = streaming && !hasReply;
+  if (!waiting && !thinking) return null;
 
   return (
-    <div className="mx-auto w-full max-w-[760px]">
-      <div className={open ? "overflow-hidden rounded-xl border border-line bg-subtle/50" : "flex flex-col"}>
-        <button
-          type="button"
-          className={
-            open
-              ? "flex w-full items-center gap-2 border-b border-line/70 px-3 py-2 text-left text-xs text-fg-muted hover:bg-hover/60"
-              : "group inline-flex w-fit items-center gap-1.5 rounded-lg px-2 py-1 text-left text-xs text-fg-muted hover:bg-hover hover:text-fg"
-          }
-          onClick={() => setManualOpen(!open)}
-          aria-expanded={open}
-        >
-          {streaming && !hasReply ? (
-            <Loader2 size={13} className="shrink-0 animate-spin text-fg-muted" />
-          ) : (
-            <Brain size={13} className="shrink-0 text-fg-faint group-hover:text-fg-muted" />
-          )}
-          <span className="font-medium text-fg/85">
-            {streaming && !hasReply ? "正在思考…" : "已完成思考"}
-          </span>
-          {thinking && (
-            <span className="ml-auto flex items-center gap-1 text-[11px] text-fg-faint">
-              <span>{open ? "收起过程" : "查看过程"}</span>
-              {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-            </span>
-          )}
-        </button>
-        {open && thinking && (
-          <div className="max-h-[180px] overflow-y-auto px-3 py-2 text-[12px] leading-[1.6] break-words whitespace-pre-wrap text-fg-muted">
-            {thinking}
-          </div>
-        )}
-      </div>
+    <div className="mx-auto flex w-full max-w-[760px] flex-col gap-1.5">
+      {thinking && (
+        <ThinkingRow
+          text={thinking}
+          live={waiting}
+          durationMs={waiting ? undefined : thinkingDurationMs}
+        />
+      )}
+      {waiting && (
+        <WorkingIndicator
+          label={thinking ? "正在思考" : "正在生成回复"}
+          startedAt={turnStartedAt ?? undefined}
+        />
+      )}
     </div>
   );
 }
 
-/** 单条消息：助手流式消息按打字机节奏展示，其余消息直接渲染 */
+/** 单条消息：用户侧柔和气泡，助手侧直接平铺 Markdown 排版与复制操作 */
 function ChatMessageItem({ message, streaming, botId }: { message: ChatMessageView; streaming: boolean; botId?: string }) {
   const { lang } = useI18n();
   const typing = message.role === "assistant" && message.id === -1 && streaming;
@@ -154,7 +147,8 @@ function ChatMessageItem({ message, streaming, botId }: { message: ChatMessageVi
     () => (botId && message.role === "assistant" && !typing ? extractBotActionProposals(message.content) : null),
     [botId, message.role, message.content, typing]
   );
-  const shown = useTypewriter(parsed ? parsed.cleanText : message.content, typing);
+  const finalText = parsed ? parsed.cleanText : message.content;
+  const shown = useTypewriter(finalText, typing);
 
   if (message.role === "user" && isBotCreatedKickoff(message.content)) {
     return (
@@ -167,12 +161,27 @@ function ChatMessageItem({ message, streaming, botId }: { message: ChatMessageVi
     );
   }
 
+  if (message.role === "user") {
+    return (
+      <div className="mx-auto flex w-full max-w-[760px] flex-col items-end gap-1.5">
+        {message.images && message.images.length > 0 && (
+          <div className="flex flex-wrap justify-end gap-1.5">
+            {message.images.map((img, j) => (
+              <img key={j} src={img} alt="附件图片" className="max-h-[140px] max-w-[180px] rounded-[10px] border border-line-strong object-cover" />
+            ))}
+          </div>
+        )}
+        {shown && (
+          <div className="max-w-[85%] rounded-[18px] bg-bubble px-4 py-2.5 text-[13.5px] leading-[1.65] break-words whitespace-pre-wrap text-fg">
+            {shown}
+          </div>
+        )}
+      </div>
+    );
+  }
+
   return (
-    <div
-      className={`mx-auto flex w-full max-w-[760px] flex-col gap-1.5 ${
-        message.role === "user" ? "items-end" : "items-start"
-      }`}
-    >
+    <div className="group/answer mx-auto flex w-full max-w-[760px] flex-col items-start gap-1.5">
       {message.images && message.images.length > 0 && (
         <div className="flex flex-wrap gap-1.5">
           {message.images.map((img, j) => (
@@ -181,15 +190,20 @@ function ChatMessageItem({ message, streaming, botId }: { message: ChatMessageVi
         </div>
       )}
       {(shown || typing) && (
-        <div
-          className={`rounded-[14px] border border-line px-3.5 py-2.5 text-[13.5px] leading-[1.7] break-words whitespace-pre-wrap ${
-            message.role === "user" ? "bg-hover" : "bg-surface"
-          }`}
-        >
-          {shown}
-          {typing && (
-            <span className="ml-0.5 inline-block h-[13px] w-[2px] translate-y-[2px] animate-pulse rounded-full bg-fg-muted align-baseline" />
-          )}
+        <div className="w-full text-[13.5px] leading-[1.75] text-fg">
+          <Markdown
+            text={shown}
+            trailing={
+              typing ? (
+                <span className="inline-block h-[13px] w-[2px] animate-pulse rounded-full bg-fg-muted" />
+              ) : undefined
+            }
+          />
+        </div>
+      )}
+      {!typing && finalText.trim() && (
+        <div className="flex items-center gap-1 opacity-0 transition-opacity group-hover/answer:opacity-100 focus-within:opacity-100">
+          <CopyButton text={finalText} className="h-6 px-1.5" />
         </div>
       )}
       {botId && parsed && parsed.proposals.length > 0 && (
@@ -206,7 +220,7 @@ function ChatTaskCard({ task, onOpen }: {
   const { t } = useI18n();
   const active = task.status === "queued" || task.status === "running";
   return (
-    <div className="mx-auto w-full max-w-[760px] rounded-xl border border-line bg-surface-soft px-3.5 py-3">
+    <div className="mx-auto w-full max-w-[760px] rounded-xl border border-line bg-subtle/40 px-3.5 py-3">
       <div className="flex flex-wrap items-center gap-2 text-xs">
         <GitBranch size={14} className="shrink-0 text-fg-muted" />
         <span className="font-medium text-fg">{t("botChat.workerTask")}</span>
@@ -220,7 +234,11 @@ function ChatTaskCard({ task, onOpen }: {
           </button>
         )}
       </div>
-      {task.result && <p className="mt-2 max-h-52 overflow-y-auto text-[13px] leading-6 break-words whitespace-pre-wrap text-fg">{task.result}</p>}
+      {task.result && (
+        <div className="mt-2 max-h-60 overflow-y-auto text-[13px] leading-[1.7] text-fg">
+          <Markdown text={task.result} />
+        </div>
+      )}
     </div>
   );
 }
@@ -460,7 +478,7 @@ export function ChatView({ chat, models, taskModels, experts = [], disabled, bot
       <div className="flex min-w-0 flex-1 flex-col">
         {botChat && bot && (
           <header className="flex h-[57px] shrink-0 items-center gap-2.5 border-b border-line px-4">
-            <span className="grid h-8 w-8 shrink-0 place-items-center rounded-lg bg-active text-base">{bot.avatar}</span>
+            <BotAvatar avatar={bot.avatar} size="md" />
             <div className="min-w-0 flex-1">
               <h1 className="truncate text-[13px] font-semibold text-fg">{bot.name}</h1>
               {bot.persona && <p className="truncate text-[11px] text-fg-muted" title={bot.persona}>{bot.persona}</p>}
@@ -474,7 +492,7 @@ export function ChatView({ chat, models, taskModels, experts = [], disabled, bot
         <div className="flex min-h-0 flex-1 flex-col gap-3.5 overflow-y-auto px-5 pt-6 pb-3" ref={scrollRef}>
           {chat.messages.length === 0 && !chat.loadingHistory && (
             <div className="m-auto flex flex-col items-center gap-2 text-center text-fg-faint">
-              {bot ? <span className="text-3xl">{bot.avatar}</span> : <MessageSquare size={26} />}
+              {bot ? <BotAvatar avatar={bot.avatar} size="xl" /> : <MessageSquare size={26} />}
               <h2 className="m-0 text-[19px] font-semibold text-fg">{bot ? t("botChat.start", { name: bot.name }) : "开始对话"}</h2>
               <p className="m-0 max-w-[380px] text-[12.5px] leading-[1.7]">
                 {bot ? t("botChat.intro") : "多轮上下文由本机引擎持久化，可随时续聊；粘贴截图即可识图问答。"}
@@ -494,14 +512,26 @@ export function ChatView({ chat, models, taskModels, experts = [], disabled, bot
             ) : (
               <React.Fragment key={`${message.id}_${index}`}>
                 {isLatestAssistant && (chat.thinking || (chat.streaming && !message.content)) && (
-                  <ChatThinkingBlock thinking={chat.thinking} streaming={chat.streaming} hasReply={Boolean(message.content)} />
+                  <ChatThinkingBlock
+                    thinking={chat.thinking}
+                    streaming={chat.streaming}
+                    hasReply={Boolean(message.content)}
+                    turnStartedAt={chat.turnStartedAt}
+                    thinkingDurationMs={chat.thinkingDurationMs}
+                  />
                 )}
                 <ChatMessageItem message={message} streaming={chat.streaming} botId={botChat?.bot.id} />
               </React.Fragment>
             );
           })}
           {chat.streaming && chat.messages.at(-1)?.role !== "assistant" && (
-            <ChatThinkingBlock thinking={chat.thinking} streaming={chat.streaming} hasReply={false} />
+            <ChatThinkingBlock
+              thinking={chat.thinking}
+              streaming={chat.streaming}
+              hasReply={false}
+              turnStartedAt={chat.turnStartedAt}
+              thinkingDurationMs={chat.thinkingDurationMs}
+            />
           )}
           {chat.error && (
             <div role="alert" className="mx-auto w-full max-w-[760px] rounded-[10px] border border-red/30 bg-red-bg px-3 py-2 text-[12.5px] text-red">
@@ -648,6 +678,7 @@ export function ChatView({ chat, models, taskModels, experts = [], disabled, bot
               }
             }}
             onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
               if (!bot && summonTrigger && summonCandidates.length > 0) {
                 if (e.key === "ArrowDown") {
                   e.preventDefault();

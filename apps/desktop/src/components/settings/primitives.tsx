@@ -113,6 +113,7 @@ export function Segmented<T extends string>({
           type="button"
           key={id}
           disabled={disabled}
+          aria-pressed={value === id}
           className={`px-3 py-1.5 text-xs disabled:opacity-50 ${index > 0 ? "border-l border-line" : ""} ${
             value === id ? "bg-accent text-accent-contrast" : "bg-surface text-fg-muted hover:bg-hover"
           }`}
@@ -130,16 +131,19 @@ export function Select({
   options,
   onChange,
   disabled,
+  label,
   className = ""
 }: {
   value: string;
   options: Array<[string, string]>;
   onChange: (value: string) => void;
   disabled?: boolean;
+  label?: string;
   className?: string;
 }) {
   return (
     <select
+      aria-label={label}
       className={`rounded-lg border border-line-strong bg-surface px-2 py-1.5 text-xs text-fg outline-none focus:border-amber-border disabled:opacity-50 ${className}`}
       value={value}
       disabled={disabled}

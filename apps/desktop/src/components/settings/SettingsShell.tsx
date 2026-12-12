@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ArrowLeft, Search, SearchX, X } from "lucide-react";
 import type { CloudSession } from "@myagent/protocol-sdk";
 import type { DaemonSettingsState } from "../../hooks/useDaemonSettings";
@@ -45,8 +45,9 @@ export function SettingsShell(props: SettingsShellProps) {
   const [active, setActive] = useState<SectionId>(props.initialSection ?? "account");
   const lastNonce = useRef(props.routeNonce ?? 0);
   const [query, setQuery] = useState("");
-  const [navOpen, setNavOpen] = useState(() => typeof window === "undefined" || window.innerWidth >= 1024);
+  const [navOpen, setNavOpen] = useState(false);
   const searchRef = useRef<HTMLInputElement | null>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     const nonce = props.routeNonce ?? 0;
@@ -64,7 +65,7 @@ export function SettingsShell(props: SettingsShellProps) {
       if (!SECTIONS.some((item) => item.id === section)) return;
       setActive(section);
       setQuery("");
-      setNavOpen(typeof window !== "undefined" && window.innerWidth >= 1024);
+      setNavOpen(false);
       props.onSectionChange?.(section);
     },
     [props.onSectionChange]
@@ -79,20 +80,13 @@ export function SettingsShell(props: SettingsShellProps) {
     return () => window.removeEventListener(OPEN_SETTINGS_EVENT, onOpen);
   }, [select]);
 
-  // 跨越桌面 / 窄屏断点时同步抽屉状态；Esc 可收起窄屏导航
   useEffect(() => {
-    const media = window.matchMedia("(min-width: 1024px)");
-    const onMedia = (event: MediaQueryListEvent) => setNavOpen(event.matches);
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && navOpen && !media.matches) setNavOpen(false);
+      if (event.key === "Escape") setNavOpen(false);
     };
-    media.addEventListener("change", onMedia);
     window.addEventListener("keydown", onKey);
-    return () => {
-      media.removeEventListener("change", onMedia);
-      window.removeEventListener("keydown", onKey);
-    };
-  }, [navOpen]);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -100,7 +94,8 @@ export function SettingsShell(props: SettingsShellProps) {
         const target = event.target as HTMLElement | null;
         if (target?.closest("[data-settings-shell]")) {
           event.preventDefault();
-          searchRef.current?.focus();
+          setNavOpen(true);
+          window.requestAnimationFrame(() => searchRef.current?.focus());
         }
       }
     };
@@ -138,21 +133,24 @@ export function SettingsShell(props: SettingsShellProps) {
   );
   // 搜索时仍渲染当前分区，避免输入关键词导致右侧表单突然跳到第一个结果
   const current = SECTIONS.find((section) => section.id === active) ?? SECTIONS[0];
+  useLayoutEffect(() => {
+    if (contentRef.current) contentRef.current.scrollTop = 0;
+  }, [current.id]);
 
   return (
     <SettingsProvider value={value}>
-      <div data-settings-shell className="relative flex min-h-0 min-w-0 flex-1 bg-surface">
+      <div data-settings-shell className="@container relative flex min-h-0 min-w-0 flex-1 overflow-hidden bg-surface">
         {/* 窄屏导航抽屉的遮罩 */}
         {navOpen && (
           <div
-            className="absolute inset-0 z-20 bg-black/25 lg:hidden"
+            className="absolute inset-0 z-20 bg-black/25 @min-[720px]:hidden"
             onClick={() => setNavOpen(false)}
             aria-hidden="true"
           />
         )}
         <aside
-          className={`absolute inset-y-0 left-0 z-30 flex w-[252px] shrink-0 flex-col border-r border-line bg-sidebar px-2.5 py-3 transition-transform lg:static lg:z-auto lg:translate-x-0 ${
-            navOpen ? "translate-x-0" : "-translate-x-full"
+          className={`absolute inset-y-0 left-0 z-30 flex w-[252px] max-w-full shrink-0 flex-col border-r border-line bg-sidebar px-2.5 py-3 transition-transform @min-[720px]:visible @min-[720px]:static @min-[720px]:z-auto @min-[720px]:translate-x-0 ${
+            navOpen ? "translate-x-0" : "invisible -translate-x-full"
           }`}
         >
           <div className="mb-2 flex items-center gap-1 px-1">
@@ -170,7 +168,7 @@ export function SettingsShell(props: SettingsShellProps) {
             <div className="flex-1 px-1 text-sm font-semibold text-fg">{t("settings.title")}</div>
             <button
               type="button"
-              className="flex h-7 w-7 items-center justify-center rounded-lg text-fg-muted hover:bg-hover lg:hidden"
+              className="flex h-7 w-7 items-center justify-center rounded-lg text-fg-muted hover:bg-hover @min-[720px]:hidden"
               onClick={() => setNavOpen(false)}
               aria-label={t("common.close")}
             >
@@ -253,12 +251,19 @@ export function SettingsShell(props: SettingsShellProps) {
           )}
         </aside>
 
-        <div className="min-h-0 min-w-0 flex-1 overflow-y-auto">
+        <div ref={contentRef} className="min-h-0 min-w-0 flex-1 overflow-y-auto">
           {/* 窄屏：当前分区标题 + 打开导航 */}
-          <div className="sticky top-0 z-10 flex h-11 items-center gap-2 border-b border-line bg-surface/95 px-4 backdrop-blur lg:hidden">
+          <div className="sticky top-0 z-10 flex h-11 items-center gap-2 border-b border-line bg-surface/95 px-4 backdrop-blur @min-[720px]:hidden">
+            {props.onBack && !navOpen && (
+              <button type="button" onClick={props.onBack} aria-label={t("settings.back")}
+                className="flex size-7 shrink-0 items-center justify-center rounded-lg text-fg-muted hover:bg-hover hover:text-fg">
+                <ArrowLeft size={15} />
+              </button>
+            )}
             <button
               type="button"
               onClick={() => setNavOpen(true)}
+              aria-expanded={navOpen}
               className="rounded-md px-2 py-1 text-xs text-fg-muted hover:bg-hover"
             >
               {t("settings.title")}
@@ -267,7 +272,7 @@ export function SettingsShell(props: SettingsShellProps) {
               / {t(`settings.section.${current.id}`)}
             </span>
           </div>
-          <div className="mx-auto w-full max-w-[860px] px-5 py-7 max-sm:px-4 max-sm:py-5 lg:px-8">
+          <div className="mx-auto w-full max-w-[860px] px-4 py-5 @min-[720px]:px-8 @min-[720px]:py-7">
             {daemon.error && <Note tone="err">{daemon.error}</Note>}
             <current.Component />
           </div>

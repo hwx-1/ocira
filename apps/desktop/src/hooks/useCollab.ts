@@ -573,14 +573,27 @@ export function useCollab(enabled: boolean) {
     if (loadedRef.current.has(groupId)) await refreshStatuses(groupId);
   }, [refreshGroups, refreshStatuses]);
 
-  /** 群内发言：无 @ = 全员并行开工（每个 bot 一个 worker）；@某机器人 = 定向接力 */
-  const sendGroupMessage = useCallback(async (groupId: string, content: string) => {
-    return daemonRpc.request<{
-      groupId: string;
-      messageId: number;
-      dispatches: { botId: string; botName: string; workerId: string; taskId: string; status: string }[];
-    }>("group.send", { groupId, content });
-  }, []);
+  /** 群内发言：支持轻量讨论（mode="chat"）与并行派活（mode="task"）及引用回复（replyToId） */
+  const sendGroupMessage = useCallback(
+    async (
+      groupId: string,
+      content: string,
+      options?: { mode?: "chat" | "task"; replyToId?: number }
+    ) => {
+      return daemonRpc.request<{
+        groupId: string;
+        messageId: number;
+        mode?: "chat" | "task";
+        dispatches: { botId: string; botName: string; workerId: string; taskId: string; status: string }[];
+      }>("group.send", {
+        groupId,
+        content,
+        mode: options?.mode ?? "task",
+        ...(options?.replyToId ? { replyToId: options.replyToId } : {})
+      });
+    },
+    []
+  );
 
   return {
     bots,

@@ -16,7 +16,7 @@ import {
 } from "../lib/workspace-types";
 
 interface TaskEventsResult {
-  events: { seq: number; taskId: string; event: Record<string, unknown> }[];
+  events: { seq: number; taskId: string; event: Record<string, unknown>; createdAt?: number }[];
 }
 
 /**
@@ -173,7 +173,10 @@ export function useWorkspace(enabled: boolean) {
       const res = await daemonRpc.request<TaskEventsResult>("task.events", { taskId, sinceSeq: 0, limit: 2000 });
       let detail = emptyDetail(true);
       for (const row of res.events) {
-        detail = applyTaskEvent(detail, { ...row.event, seq: row.seq });
+        // 回放时用落库时间补齐事件时间戳，保证步骤耗时（「已处理 2m 13s」）可还原
+        const evTs = (row.event as Record<string, unknown>).timestamp;
+        const timestamp = typeof evTs === "number" ? evTs : row.createdAt;
+        detail = applyTaskEvent(detail, { ...row.event, seq: row.seq, timestamp });
       }
       for (const ev of liveBufferRef.current[taskId] ?? []) {
         detail = applyTaskEvent(detail, ev);
@@ -448,6 +451,7 @@ export function useWorkspace(enabled: boolean) {
           round?: number;
           status?: string;
           queued?: boolean;
+          forwarded?: boolean;
           position?: number;
           steered?: boolean;
         }
@@ -459,7 +463,7 @@ export function useWorkspace(enabled: boolean) {
         modelChoice: options.modelChoice,
         attachmentIds: options.attachmentIds
       });
-      if (res.queued) return { queued: true, position: res.position ?? 1, steered: res.steered };
+      if (res.queued || res.forwarded) return { queued: true, position: res.position ?? 1, steered: res.steered };
       setTasks((prev) =>
         prev.map((t) =>
           t.id === taskId

@@ -19,6 +19,7 @@ import {
 import { useShell, type DockTab } from "../store/shell";
 
 interface RightDockProps {
+  suppressed?: boolean;
   summaryPane: React.ReactNode;
   visualPane: React.ReactNode;
   filesPane: React.ReactNode;
@@ -115,7 +116,7 @@ const IS_MAC = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(naviga
  * - 顶部右侧预留 `+` 按钮，随时添加/切换其他功能，所有功能统一在右侧展示
  */
 export function RightDock(props: RightDockProps) {
-  const open = useShell((state) => state.dockOpen);
+  const open = useShell((state) => state.dockOpen) && !props.suppressed;
   const dockTabs = useShell((state) => state.dockTabs);
   const activeTab = useShell((state) => state.dockTab);
   const width = useShell((state) => state.dockWidth);
@@ -134,6 +135,10 @@ export function RightDock(props: RightDockProps) {
   useEffect(() => {
     props.onMenuOpenChange?.(menuOpen);
   }, [menuOpen, props.onMenuOpenChange]);
+
+  useEffect(() => {
+    if (!open) setMenuOpen(false);
+  }, [open]);
 
   // 首次激活某标签后保持挂载，切走或关闭 Dock 不丢编辑器标签、草稿与 PTY 会话
   useEffect(() => {

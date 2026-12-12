@@ -701,6 +701,7 @@ ${expertsCatalogText}
         }
         if (part.type === "tool-call" && "toolName" in part && typeof part.toolName === "string") {
           const toolArgs = "args" in part ? part.args : undefined;
+          const toolCallId = "toolCallId" in part && typeof part.toolCallId === "string" ? part.toolCallId : undefined;
           this.hooks.broadcast({
             type: "dag.node_update",
             taskId,
@@ -708,8 +709,34 @@ ${expertsCatalogText}
             expertId: expert.id,
             title: node.title,
             status: "running",
-            phase: describeToolCall(part.toolName, toolArgs)
+            phase: describeToolCall(part.toolName, toolArgs),
+            ...(toolCallId ? { toolCallId } : {}),
+            timestamp: Date.now()
           });
+          continue;
+        }
+        // 工具返回：前端据此把对应步骤从「进行中」切到「完成 / 失败」，并计算单步耗时
+        if ((part as { type: string }).type === "tool-result") {
+          const resultPart = part as unknown as { toolCallId?: unknown; result?: unknown };
+          const toolCallId = typeof resultPart.toolCallId === "string" ? resultPart.toolCallId : "";
+          if (toolCallId) {
+            const result = resultPart.result;
+            const failed = Boolean(
+              result && typeof result === "object" &&
+              ((result as Record<string, unknown>).isError === true || typeof (result as Record<string, unknown>).error === "string")
+            );
+            this.hooks.broadcast({
+              type: "dag.node_update",
+              taskId,
+              nodeId: node.id,
+              expertId: expert.id,
+              title: node.title,
+              status: "running",
+              toolCallId,
+              toolStatus: failed ? "failed" : "completed",
+              timestamp: Date.now()
+            });
+          }
           continue;
         }
         if (part.type !== "text-delta") continue;

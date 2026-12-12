@@ -1516,8 +1516,12 @@ class DaemonDatabase {
     return this.db
       .prepare(
         `SELECT s.id, s.title, s.bot_id as botId, s.created_at as createdAt, s.updated_at as updatedAt,
+                s.archived_at as archivedAt, b.name as botName,
+                COALESCE((SELECT t.workspace_path FROM chat_messages m JOIN tasks t ON t.id = m.task_id
+                          WHERE m.session_id = s.id ORDER BY m.id DESC LIMIT 1), b.project_path) as projectPath,
                 (SELECT COUNT(*) FROM chat_messages m WHERE m.session_id = s.id) as messageCount
-         FROM chat_sessions s WHERE s.archived_at IS NOT NULL AND (? IS NULL OR s.bot_id = ?)
+         FROM chat_sessions s LEFT JOIN bots b ON b.id = s.bot_id
+         WHERE s.archived_at IS NOT NULL AND (? IS NULL OR s.bot_id = ?)
          ORDER BY s.archived_at DESC LIMIT ?`
       )
       .all(botId, botId, limit) as ChatSessionInfo[];
