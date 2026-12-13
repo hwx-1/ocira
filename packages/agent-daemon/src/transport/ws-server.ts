@@ -119,6 +119,7 @@ import { loadPanelHtml } from "../plugin-panels/load.js";
 import { PluginScanner } from "../plugin-scanner/scanner.js";
 import {
   buildSummonedSkillsPrompt,
+  extractSummonedSkillsPrompt,
   readLocalSkillByIdOrName,
   scanLocalSkills,
   type LocalSkillScanOptions
@@ -4997,8 +4998,13 @@ export class DaemonControlHub {
       .join("\n")
       .slice(-6000);
 
+    // 交互型 Skill（如 /grilling）首轮的规范块不会进 task.prompt，续跑时补回来，
+    // 否则「问一轮 → 等回答 → 再问下一轮」会在第二轮退化成普通实现任务。
+    const skillSpec = extractSummonedSkillsPrompt(daemonDb.getTaskRound(task.id, 1)?.prompt);
+
     return [
       `【初始需求】${task.prompt}`,
+      skillSpec ? `【本轮继续遵循的 Skill 规范】\n${skillSpec}` : "",
       followUps.length > 0 ? `【历史追加指令】\n${followUps.map((p, i) => `${i + 1}. ${p}`).join("\n")}` : "",
       reviewFeedback.length > 0 ? `【历史审阅意见】\n${reviewFeedback.slice(-12).join("\n")}` : "",
       goal ? `【上一轮拆解摘要】${goal}` : "",

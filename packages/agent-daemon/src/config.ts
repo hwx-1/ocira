@@ -47,6 +47,12 @@ export const daemonConfig = {
   /** 单个任务内同时执行的 DAG 专家节点数上限（保护模型池与本机资源） */
   maxNodesPerTask: Number(process.env.MAX_NODES_PER_TASK || 4),
 
+  /**
+   * 单个节点 / 子 Agent 的模型工具调用步数上限。
+   * 调研类节点常需要 15-20 步（搜索、读文档、抓网页），上限过低会在「调查完但没写结论」处被截断。
+   */
+  taskNodeMaxSteps: Math.max(4, Number(process.env.TASK_NODE_MAX_STEPS || 24)),
+
   /** 共享队列自动派发：空闲槽位自动认领 auto 模式积压任务；0 关闭（仅显式认领/派发） */
   queueAutoDispatch: process.env.TASK_QUEUE_AUTO !== "0",
 

@@ -410,6 +410,22 @@ export function readLocalSkillByIdOrName(
 }
 
 /**
+ * 从某一轮的注入 prompt 中摘出「显式召唤 Skill」规范块。
+ *
+ * 目的：续跑（follow-up）只带原始 task.prompt 时会丢掉 Skill 正文，像 /grilling 这类
+ * 「先问、等回答、再问下一轮」的交互型 Skill 在第二轮就退化成普通任务。这里把首轮的
+ * Skill 规范原样抽出来，续跑时继续注入。
+ */
+export function extractSummonedSkillsPrompt(roundPrompt: string | undefined): string {
+  if (!roundPrompt) return "";
+  const header = "【用户通过 / 显式召唤的 Skill";
+  const start = roundPrompt.indexOf(header);
+  if (start < 0) return "";
+  const end = roundPrompt.indexOf("【任务指令】", start);
+  return (end > start ? roundPrompt.slice(start, end) : roundPrompt.slice(start)).trim();
+}
+
+/**
  * 将用户通过 `/` 召唤的 Skill 列表解析为可直接注入系统/任务上下文的规范块。
  * 未找到或读取失败的条目不中断主流程，写入 missing 列表便于诊断。
  */

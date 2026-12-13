@@ -140,7 +140,9 @@ export function commitWorktreeChanges(info: WorktreeInfo, message: string): Work
   }
   const dirty = git(worktreePath, ["status", "--porcelain"]);
   if (dirty) {
-    git(worktreePath, ["add", "-A"]);
+    // linkIgnoredNodeModules 会为工作树建 node_modules 软链；.gitignore 的 `node_modules/`
+    // 只匹配目录、不匹配软链，直接 add -A 会把软链提交进任务分支。这里显式排除。
+    git(worktreePath, ["add", "-A", "--", ".", ":(exclude)node_modules", ":(exclude)**/node_modules"]);
     // 空变更保护：add 后可能没有实际可提交内容（如仅 ignore 文件）
     const staged = git(worktreePath, ["diff", "--cached", "--name-only"]);
     if (staged) {

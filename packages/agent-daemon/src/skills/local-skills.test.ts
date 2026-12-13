@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   buildSummonedSkillsPrompt,
+  extractSummonedSkillsPrompt,
   readLocalSkillByIdOrName,
   scanLocalSkills
 } from "./local-skills.js";
@@ -119,5 +120,27 @@ describe("scanLocalSkills 本机已安装 Skills 发现", () => {
     expect(skills[0].name).toBe("release-flow");
     expect(skills[0].scope).toBe("bot");
     expect(skills[0].sourceLabel).toBe("Bot · 发布助手");
+  });
+});
+
+describe("extractSummonedSkillsPrompt 续跑保留交互型 Skill 规范", () => {
+  it("从首轮 prompt 中摘出 Skill 块并丢弃当轮任务指令", () => {
+    const roundPrompt = [
+      "【用户通过 / 显式召唤的 Skill（共 1 项，请严格遵循以下技能规范执行；不要未经审批执行 Skill 中提到的外部脚本）】",
+      "### Skill: /grilling（来源：Codex · 目录：/tmp/grilling）",
+      "Interview the user relentlessly until you reach a shared understanding.",
+      "",
+      "【任务指令】你把记忆功能优化好"
+    ].join("\n");
+    const spec = extractSummonedSkillsPrompt(roundPrompt);
+    expect(spec).toContain("/grilling");
+    expect(spec).toContain("Interview the user relentlessly");
+    expect(spec).not.toContain("【任务指令】");
+    expect(spec).not.toContain("你把记忆功能优化好");
+  });
+
+  it("没有召唤 Skill 时返回空串", () => {
+    expect(extractSummonedSkillsPrompt("【任务指令】普通任务")).toBe("");
+    expect(extractSummonedSkillsPrompt(undefined)).toBe("");
   });
 });

@@ -23,6 +23,13 @@ import { buildDirectives } from "../system/directives.js";
 import { pluginRuntime } from "../plugin-runtime/manager.js";
 import { resolveTaskTools } from "../plugin-runtime/task-tools.js";
 import { EphemeralAgentSwarm } from "./ephemeral-swarm.js";
+import {
+  assessNodeOutput,
+  buildToolTranscript,
+  describeNodeOutputProblem,
+  isIntroOnlyOutput
+} from "./output-guards.js";
+import { INTERACTIVE_CLARIFICATION_CONSTRAINT, isInteractiveClarificationPrompt } from "./prompt-intent.js";
 
 export interface RuntimeDagNode extends PlannedDagNode {
   status: DagNodeStatus;
@@ -31,16 +38,17 @@ export interface RuntimeDagNode extends PlannedDagNode {
   retryCount: number;
 }
 
-/** 模型只回了一句「我准备开始…」式开场白就停止（未调用工具、无实际结论）的识别，避免把空转当完成 */
-export function isIntroOnlyOutput(text: string): boolean {
-  const t = text.trim();
-  if (!t || t.length > 200) return false;
-  return /^(I'll|I will|Let me|First,?|Now I|我先|我来|首先|我需要先|让我|接下来我|我先看|我先熟悉|我先查看|我先了解)/i.test(t);
-}
+// 兼容既有引用（测试与外部调用从 dag-engine 直接取这个纯函数）。
+export { isIntroOnlyOutput };
 
 const CONTINUATION_NUDGE =
   "你刚才只输出了开场白就停止了，没有调用任何工具，也没有给出实际结果。请立即使用可用工具实际执行本节点任务；" +
   "完成后给出完整结论（实际做了什么、验证了什么、还有哪些风险）。不要只回复打算做什么。";
+
+const FINALIZE_NUDGE =
+  "你刚才已经执行了上面的工具调用，但还没有产出本节点的最终交付物。请不要再调用任何工具，" +
+  "直接基于【工具调用记录】和已有上下文，写出满足【详细执行指令】交付要求的完整结论；" +
+  "记录里没有覆盖到的部分请明确标注「未验证」，不要编造。";
 
 /** 任务可访问的根目录：primary = 主目录（cwd / 工作树），extra = 附加根（各自独立 Git 仓库） */
 export interface TaskRoots {
@@ -197,6 +205,24 @@ export class MultiExpertDagOrchestrator {
       };
     }
 
+    // 访谈/盘问类 Skill（/grilling 等）必须单节点收口：多节点 DAG 的后续节点拿不到用户回答，
+    // 模型只能自问自答或跳过提问。这里不交给规划模型自由发挥。
+    if (isInteractiveClarificationPrompt(userPrompt)) {
+      return {
+        goalSummary: "交互澄清：先向用户提出本轮问题，等待回答后再继续",
+        nodes: [
+          {
+            id: "step_1",
+            title: "向用户提问（本轮问题清单）",
+            expertId: DEFAULT_GENERAL_EXPERT_ID,
+            instruction: `${userPrompt}\n\n${INTERACTIVE_CLARIFICATION_CONSTRAINT}`,
+            dependsOn: [],
+            isVerificationStep: false
+          }
+        ]
+      };
+    }
+
     const autoExperts = typeof expertRegistry.listAutoRoutableExperts === "function"
       ? expertRegistry.listAutoRoutableExperts()
       : expertRegistry.listExperts().filter((expert) => expert.invocationMode === "auto");
@@ -214,7 +240,8 @@ export class MultiExpertDagOrchestrator {
 2. 相互独立的子任务可设置相同的 dependsOn 以并发执行；简单或单步任务只需 1 个节点，不要过度拆解。
 3. 涉及代码修改时，可追加一个依赖实现节点的验证节点（设 isVerificationStep: true）；纯问答、文档或分析任务不要强行追加验证节点。
 4. 节点 instruction 必须自包含，写清交付物、范围与验收标准。
-5. 子任务数量通常为 1-5 个节点。${plannerDirectives ? `\n\n${plannerDirectives}` : ""}`;
+5. 子任务数量通常为 1-5 个节点。
+6. 【交互/澄清类需求必须单节点】当需求本质是向用户提问、访谈、盘问、澄清或等待用户确认（例如用户召唤了 /grilling、/grill-me 这类「先问、再等回答」的 Skill），只生成 1 个节点，并在 instruction 中明确「先输出完整问题清单与推荐答案，然后结束本轮等待用户回答；禁止自行假设用户答案、禁止直接开始实现」。绝不要把这类需要用户回答的问题拆成后续节点，因为后续节点拿不到用户答案。${plannerDirectives ? `\n\n${plannerDirectives}` : ""}`;
     } else {
       const rankedExperts = rankExperts(autoExperts, userPrompt, Math.max(8, autoExperts.length));
       const candidates = rankedExperts.slice(0, 8).map((match) => match.expert);
@@ -252,7 +279,8 @@ ${expertsCatalogText}
 2. 涉及代码修改后，可追加一个依赖编码节点的验证节点（设 isVerificationStep: true）。纯文档、分析或调研任务不要强行追加测试节点。
 3. expertId 必须严格匹配上述目录中的 ID；节点 instruction 必须自包含，写清交付物、范围与验收标准。
 4. 需要读写代码的节点必须选择具备 code 能力的角色；需要运行命令的节点必须具备 terminal 能力。
-5. 子任务数量保持必要且精简，通常 1-5 个节点；无需专家特化时直接使用 "${DEFAULT_GENERAL_EXPERT_ID}"。${plannerDirectives ? `\n\n${plannerDirectives}` : ""}`;
+5. 子任务数量保持必要且精简，通常 1-5 个节点；无需专家特化时直接使用 "${DEFAULT_GENERAL_EXPERT_ID}"。
+6. 【交互/澄清类需求必须单节点】当需求本质是向用户提问、访谈、盘问、澄清或等待用户确认（例如用户召唤了 /grilling、/grill-me 这类「先问、再等回答」的 Skill），只生成 1 个节点，并在 instruction 中明确「先输出完整问题清单与推荐答案，然后结束本轮等待用户回答；禁止自行假设用户答案、禁止直接开始实现」。绝不要把这类需要用户回答的问题拆成后续节点，因为后续节点拿不到用户答案。${plannerDirectives ? `\n\n${plannerDirectives}` : ""}`;
     }
 
     const { object: plan } = await modelPool.generateStructuredWithFallback({
@@ -440,18 +468,26 @@ ${expertsCatalogText}
             system: subSystem,
             prompt: subPrompt,
             tools,
-            maxSteps: 10,
+            maxSteps: daemonConfig.taskNodeMaxSteps,
             abortSignal: subSignal
           });
 
           let fullOutput = "";
+          let subFinishReason: string | undefined;
           for await (const part of stream.fullStream) {
             if (part.type === "error") {
               throw part.error instanceof Error ? part.error : new Error(String(part.error));
             }
+            if (part.type === "finish" && "finishReason" in part && typeof part.finishReason === "string") {
+              subFinishReason = part.finishReason;
+            }
             if (part.type === "text-delta") {
               fullOutput += part.textDelta;
             }
+          }
+          if (!assessNodeOutput(fullOutput, { finishReason: subFinishReason }).ok) {
+            // 子 Agent 空转不能当完成：明确失败，让主控看到并重派，而不是把空结果当成前置产出。
+            throw new Error(`子 Agent「${agent.name}」未产出有效结果（只有开场白、空内容或步数耗尽），请重试或拆小任务`);
           }
           return fullOutput;
         }
@@ -668,6 +704,8 @@ ${expertsCatalogText}
       node.isVerificationStep
         ? "【验证规范】如果运行测试、类型检查或代码审计发现任何严重错误，请在回复末尾明确输出标记 [VERIFY_FAILED] 并附上完整错误堆栈，否则输出 [VERIFY_PASSED]。未实际执行的检查不得声称通过。"
         : "【完成要求】完成后简要说明实际做了什么、验证了什么、还有哪些风险；不要声称调用过不可用的工具。"
+          + "如果本节点需要用户做决策或回答（访谈、盘问、澄清、方案确认），本轮只输出完整的问题/结论并结束等待用户回答，"
+          + "禁止自行假设用户答案继续执行；用户回答会作为下一轮指令再续跑。"
     ]
       .filter(Boolean)
       .join("\n\n");
@@ -693,8 +731,11 @@ ${expertsCatalogText}
     try {
       let fullOutput = "";
       let sawToolCall = false;
+      let finishReason: string | undefined;
+      const toolTranscript: Array<{ toolName: string; output: string }> = [];
       const messages: CoreMessage[] = [{ role: "user", content: promptWithContext }];
-      const maxContinuations = 2;
+      const maxContinuations = 1;
+      const maxSteps = daemonConfig.taskNodeMaxSteps;
 
       for (let attempt = 0; ; attempt++) {
       const stream = modelPool.streamWithFallback({
@@ -716,7 +757,7 @@ ${expertsCatalogText}
         system: systemPrompt,
         messages,
         tools,
-        maxSteps: 10,
+        maxSteps,
         abortSignal
       });
 
@@ -813,10 +854,19 @@ ${expertsCatalogText}
           // 工具返回：前端据此把对应步骤从「进行中」切到「完成 / 失败」，并计算单步耗时
           if ((part as { type: string }).type === "tool-result") {
             flushBuffers();
-            const resultPart = part as unknown as { toolCallId?: unknown; result?: unknown };
+            const resultPart = part as unknown as { toolCallId?: unknown; toolName?: unknown; result?: unknown };
             const toolCallId = typeof resultPart.toolCallId === "string" ? resultPart.toolCallId : "";
+            const result = resultPart.result;
+            if (typeof resultPart.toolName === "string" && result !== undefined) {
+              let rendered: string;
+              try {
+                rendered = typeof result === "string" ? result : JSON.stringify(result);
+              } catch {
+                rendered = String(result);
+              }
+              toolTranscript.push({ toolName: resultPart.toolName, output: rendered.slice(0, 8_000) });
+            }
             if (toolCallId) {
-              const result = resultPart.result;
               const failed = Boolean(
                 result && typeof result === "object" &&
                 ((result as Record<string, unknown>).isError === true || typeof (result as Record<string, unknown>).error === "string")
@@ -833,6 +883,10 @@ ${expertsCatalogText}
                 timestamp: Date.now()
               });
             }
+            continue;
+          }
+          if (part.type === "finish" && "finishReason" in part && typeof part.finishReason === "string") {
+            finishReason = part.finishReason;
             continue;
           }
           if (part.type !== "text-delta") continue;
@@ -884,6 +938,39 @@ ${expertsCatalogText}
         break;
       }
 
+      // 步数/长度耗尽或只有开场白：模型已经做完调查却没有落结论，先做一次「禁用工具的收尾」，
+      // 用已捕获的工具调用记录补出交付物；收尾后仍无内容则显式失败，绝不伪装成完成。
+      let assessment = assessNodeOutput(fullOutput, { finishReason });
+      if (!assessment.ok && !abortSignal?.aborted) {
+        const finalized = await this.finalizeNodeOutput({
+          taskId,
+          node,
+          expert,
+          systemPrompt,
+          promptWithContext,
+          partialOutput: fullOutput,
+          transcript: buildToolTranscript(toolTranscript),
+          modelSelection,
+          abortSignal
+        });
+        if (finalized.trim()) {
+          fullOutput = `${fullOutput.trim()}\n\n${finalized.trim()}`.trim();
+          // 以「收尾产出」单独判定：拼接后仍以上一句开场白开头，长度短时会被误判为空转。
+          assessment = assessNodeOutput(finalized);
+        }
+      }
+      if (!assessment.ok) {
+        node.status = "failed";
+        node.output = fullOutput;
+        node.error = describeNodeOutputProblem(assessment.problem ?? "empty");
+        this.emitNodeStatus(
+          taskId,
+          node,
+          `\n❌ [节点未完成 ${node.id}] ${describeNodeOutputProblem(assessment.problem ?? "empty")}；本轮不作成功处理。\n`
+        );
+        return;
+      }
+
       const verifyFailed = node.isVerificationStep && fullOutput.includes("[VERIFY_FAILED]");
       if (verifyFailed) {
         node.status = "failed";
@@ -909,6 +996,120 @@ ${expertsCatalogText}
     }
   }
 
+  /**
+   * 收尾补救：节点在工具步数上限内跑完调查、却没写结论时，用一次「禁用工具」的调用，
+   * 把已捕获的工具调用记录喂回模型，逼它产出交付物。失败不抛错，交给上层统一判空。
+   */
+  private async finalizeNodeOutput(params: {
+    taskId: string;
+    node: RuntimeDagNode;
+    expert: ExpertConfig;
+    systemPrompt: string;
+    promptWithContext: string;
+    partialOutput: string;
+    transcript: string;
+    modelSelection?: TaskModelSelection;
+    abortSignal?: AbortSignal;
+  }): Promise<string> {
+    const { taskId, node, expert, systemPrompt, promptWithContext, partialOutput, transcript, modelSelection, abortSignal } = params;
+    this.emitNodeStatus(taskId, node, `\n🩹 [节点收尾 ${node.id}] 已触达步数/长度上限，正在基于工具记录补写交付物…\n`);
+    let text = "";
+    try {
+      const stream = modelPool.streamWithFallback({
+        traceId: taskId,
+        expertId: expert.id,
+        tier: expert.modelPreference.tier,
+        preferredModelId: modelSelection?.preferredModelId ?? expert.modelPreference.preferredModelId,
+        logicalModelId: modelSelection?.logicalModelId ?? (modelSelection?.endpointId?.startsWith("provider:")
+          ? modelSelection.endpointId
+          : undefined),
+        strict: modelSelection?.strict,
+        endpointId: modelSelection?.strict === false ? undefined : modelSelection?.endpointId,
+        actualModelName: modelSelection?.strict === false ? undefined : modelSelection?.actualModelName,
+        source: modelSelection?.source,
+        temperature: expert.modelPreference.temperature,
+        system: `${systemPrompt}\n\n【收尾模式】本轮禁止调用任何工具，只输出最终交付物。`,
+        messages: [
+          { role: "user", content: promptWithContext },
+          { role: "assistant", content: partialOutput.trim() || "（已执行工具调用，但还没有输出结论）" },
+          {
+            role: "user",
+            content: `【已完成工具调用记录（自动摘录，按时间顺序，可能被截断）】\n${transcript || "(无工具调用记录)"}\n\n${FINALIZE_NUDGE}`
+          }
+        ],
+        maxSteps: 1,
+        abortSignal
+      });
+      let pendingText = "";
+      let pendingThinking = "";
+      let flushTimer: NodeJS.Timeout | null = null;
+      const splitter = new ThinkStreamSplitter();
+      const flush = () => {
+        if (flushTimer) {
+          clearTimeout(flushTimer);
+          flushTimer = null;
+        }
+        if (pendingThinking) {
+          this.hooks.broadcast({
+            type: "dag.node_update",
+            taskId,
+            nodeId: node.id,
+            expertId: expert.id,
+            title: node.title,
+            status: "running",
+            thinkingChunk: pendingThinking
+          });
+          pendingThinking = "";
+        }
+        if (pendingText) {
+          this.hooks.broadcast({
+            type: "dag.node_update",
+            taskId,
+            nodeId: node.id,
+            expertId: expert.id,
+            title: node.title,
+            status: "running",
+            chunkKind: "text",
+            outputChunk: pendingText
+          });
+          pendingText = "";
+        }
+      };
+      try {
+        for await (const part of stream.fullStream) {
+          if (part.type === "error") {
+            throw part.error instanceof Error ? part.error : new Error(String(part.error));
+          }
+          if (part.type === "reasoning" && "textDelta" in part && typeof part.textDelta === "string") {
+            pendingThinking += part.textDelta;
+          } else if (part.type === "text-delta") {
+            const split = splitter.push(part.textDelta);
+            if (split.thinking) pendingThinking += split.thinking;
+            if (split.text) {
+              text += split.text;
+              pendingText += split.text;
+            }
+          }
+          if (pendingThinking.length + pendingText.length >= 256 && !flushTimer) {
+            flushTimer = setTimeout(flush, 50);
+          }
+        }
+        const tail = splitter.flush();
+        if (tail.thinking) pendingThinking += tail.thinking;
+        if (tail.text) {
+          text += tail.text;
+          pendingText += tail.text;
+        }
+      } finally {
+        flush();
+      }
+    } catch (err) {
+      this.emitNodeStatus(taskId, node, `\n⚠️ [节点收尾失败 ${node.id}] ${String(err)}\n`);
+      return text;
+    }
+    return text;
+  }
+
   private spawnAutoFixLoop(
     taskId: string,
     failedNode: RuntimeDagNode,
@@ -921,6 +1122,11 @@ ${expertsCatalogText}
     }
     // 模型调用 / 鉴权 / 网络 / 配额异常不是代码缺陷，不应派发代码修复节点
     if (!failedNode.isVerificationStep && /(API|401|403|404|429|500|502|503|timeout|ETIMEDOUT|ECONNREFUSED|ENOTFOUND|rate.?limit|quota|unauthorized|model.*not|没有可用模型|未配置模型)/i.test(errorDetail)) {
+      return;
+    }
+    // 工具执行 / 越权 / 审批 / 沙箱拦截同样不是代码缺陷：派「修复节点」只会换个模型再撞一次墙，
+    // 还会把一次可解释的失败放大成多节点连环失败。直接保留失败原因给用户看。
+    if (!failedNode.isVerificationStep && /(AI_ToolExecutionError|Error executing tool|工具参数|未知的根目录|拒绝访问|越权|Security|sandbox|沙箱|审批|批准|approval|permission denied)/i.test(errorDetail)) {
       return;
     }
     if (failedNode.retryCount >= this.maxFixRetries) {
