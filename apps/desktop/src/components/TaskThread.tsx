@@ -30,6 +30,7 @@ import {
 import { DEFAULT_GENERAL_EXPERT_ID, type ExpertConfig } from "@myagent/protocol-sdk";
 import { useAttachmentPreviews, type AttachmentPreview } from "../lib/attachment-cache";
 import { daemonRpc } from "../lib/daemon-rpc";
+import { chatScrollColumn } from "../lib/layout-column";
 import { useRepoChanges, type ChangesSource } from "../lib/useRepoChanges";
 import {
   baseName,
@@ -443,9 +444,7 @@ export function TaskThread(props: TaskThreadProps) {
             onScroll={handleScroll}
           >
             <div
-              className={`mx-auto flex w-full ${
-                changesOpen ? "max-w-[700px]" : "max-w-[880px]"
-              } flex-col gap-6 px-6 pt-5 pb-10 transition-[max-width] duration-200 max-[980px]:px-3.5`}
+              className={`${chatScrollColumn(changesOpen)} flex flex-col gap-6 px-5 pt-5 pb-10 transition-[max-width] duration-200`}
             >
               {turns
                 .filter((turn) => !recalledKeys.has(turn.key))
@@ -491,7 +490,7 @@ export function TaskThread(props: TaskThreadProps) {
         </div>
       )}
 
-      <div className="shrink-0 px-6 pt-2 pb-4 max-[980px]:px-3.5">
+      <div className={`${chatScrollColumn(changesOpen)} shrink-0 px-5 pt-2 pb-4`}>
         {/* 等待处理消息栏：支持编辑排队消息、撤回、一键发送（停止当前未完成任务并立刻执行最新队列） */}
         {queuedFollowUps.length > 0 && (
           <WaitingQueueBar

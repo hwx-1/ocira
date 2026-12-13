@@ -16,6 +16,7 @@ import {
   type SummonTriggerMatch
 } from "../lib/summon-invocation";
 import { shouldSendPrompt } from "../lib/shortcuts";
+import { chatColumnMax } from "../lib/layout-column";
 import { ProjectPickerDialog } from "./ProjectPickerDialog";
 import { SummonMenu, TurnBotBadge, TurnSkillBadges } from "./SummonMenu";
 import { MenuItem, Picker } from "./Picker";
@@ -413,8 +414,8 @@ export function Composer(props: ComposerProps) {
   ];
   const permissionLabel = permissionOptions.find((option) => option.value === sandboxMode)?.label ?? t("general.permission.workspaceWrite");
 
-  // 与对话区保持一致的自适应宽度：右侧展开收窄、收起加宽；未传 dockOpen 的入口保持经典宽度
-  const widthClass = dockOpen === undefined ? "max-w-[760px]" : dockOpen ? "max-w-[700px]" : "max-w-[880px]";
+  // 与对话区共用同一栏宽：右侧面板展开收窄到 700，收起回到 880
+  const widthClass = chatColumnMax(Boolean(dockOpen));
 
   return (
     <div

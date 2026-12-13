@@ -69,7 +69,7 @@ export function WaitingQueueBar({
 
   return (
     <div
-      className={`mx-auto mb-2 w-full max-w-[760px] overflow-hidden rounded-2xl bg-amber-bg/55 ${className}`}
+      className={`mb-2 w-full overflow-hidden rounded-2xl bg-amber-bg/55 ${className}`}
     >
       {/* 头部：等待条数 + 一键发送最新队列 */}
       <div className="flex items-center gap-2 px-3.5 pt-2.5 pb-1.5">

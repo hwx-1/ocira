@@ -776,7 +776,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
   );
 
   const errorBanner = (submitError || ws.error) && (
-    <div className="mx-auto mb-2 max-w-[760px] rounded-[10px] bg-red-bg px-3.5 py-2 text-xs text-red">
+    <div className="mb-2 w-full rounded-[10px] bg-red-bg px-3.5 py-2 text-xs text-red">
       {submitError ?? ws.error}
     </div>
   );
@@ -785,7 +785,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
     <>
       {errorBanner}
       {queueNotice && (
-        <div className="mx-auto mb-2 max-w-[760px] rounded-[10px] bg-subtle px-3.5 py-2 text-xs text-fg-muted">
+        <div className="mb-2 w-full rounded-[10px] bg-subtle px-3.5 py-2 text-xs text-fg-muted">
           {queueNotice}
         </div>
       )}
@@ -875,6 +875,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
           onResolve={(id, approved) => void handleResolve(id, approved)}
           onOpenTask={handleSelect}
           disabled={ws.connState !== "open"}
+          dockOpen={dockOpen}
         />
       ) : view === "chat" ? (
         <ChatView
@@ -886,6 +887,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
           skills={ws.skills}
           onRefreshSkills={() => void ws.refreshSkills(effectiveWorkspace || undefined)}
           disabled={ws.connState !== "open"}
+          dockOpen={dockOpen}
         />
       ) : selectedTask ? (
         <TaskThread
@@ -921,7 +923,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
           composer={composerBlock}
         />
       ) : (
-        <NewThread composer={composerBlock} onSuggestion={setPrompt} recentTask={recentUnfinishedTask} onResume={handleSelect} />
+        <NewThread composer={composerBlock} onSuggestion={setPrompt} recentTask={recentUnfinishedTask} onResume={handleSelect} dockOpen={dockOpen} />
       )}
       </div>
 

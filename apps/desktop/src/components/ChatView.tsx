@@ -14,6 +14,7 @@ import { BotAvatar } from "./BotAvatar";
 import { BotInspector } from "./BotInspector";
 import { BotModelSelector, type ReasoningEffort } from "./BotModelSelector";
 import { useChat } from "../hooks/useChat";
+import { chatColumnMax, chatScrollColumn } from "../lib/layout-column";
 import { useCloudHistory } from "../hooks/useCloudHistory";
 import { relativeTime, type ChatMessageView, type ProjectInfo } from "../lib/workspace-types";
 import { usePrefs } from "../hooks/usePrefs";
@@ -48,6 +49,8 @@ interface ChatViewProps {
   skills?: LocalSkillView[];
   onRefreshSkills?: () => void;
   disabled: boolean;
+  /** 右侧工具/变更面板展开时对话栏收窄（与任务详情同一规则） */
+  dockOpen?: boolean;
 }
 
 interface BotChatProps extends Omit<ChatViewProps, "chat"> {
@@ -182,7 +185,7 @@ function ChatThinkingBlock({
   if (!waiting && !thinking) return null;
 
   return (
-    <div className="mx-auto flex w-full max-w-[760px] flex-col gap-1.5">
+    <div className="flex w-full flex-col gap-1.5">
       {thinking && (
         <ThinkingRow
           text={thinking}
@@ -228,7 +231,7 @@ function ChatMessageItem({
 
   if (message.role === "user" && isBotCreatedKickoff(message.content)) {
     return (
-      <div className="mx-auto flex w-full max-w-[760px] items-center justify-center py-1">
+      <div className="flex w-full items-center justify-center py-1">
         <span className="inline-flex items-center gap-1.5 rounded-full bg-subtle px-3 py-1 text-[11px] text-fg-muted">
           <Sparkles size={11} className="text-fg-faint" />
           <span>{lang === "en" ? "Bot created · First conversation" : "Bot 已创建 · 首次对话"}</span>
@@ -251,7 +254,7 @@ function ChatMessageItem({
     };
 
     return (
-      <div className="group/user mx-auto flex w-full max-w-[760px] flex-col items-end gap-1.5">
+      <div className="group/user flex w-full flex-col items-end gap-1.5">
         {message.images && message.images.length > 0 && (
           <div className="flex flex-wrap justify-end gap-1.5">
             {message.images.map((img, j) => (
@@ -340,7 +343,7 @@ function ChatMessageItem({
   }
 
   return (
-    <div className="group/answer mx-auto flex w-full max-w-[760px] flex-col items-start gap-1.5">
+    <div className="group/answer flex w-full flex-col items-start gap-1.5">
       {message.images && message.images.length > 0 && (
         <div className="flex flex-wrap gap-1.5">
           {message.images.map((img, j) => (
@@ -379,7 +382,7 @@ function ChatTaskCard({ task, onOpen }: {
   const { t } = useI18n();
   const active = task.status === "queued" || task.status === "running";
   return (
-    <div className="mx-auto w-full max-w-[760px] rounded-xl bg-subtle/70 px-3.5 py-3">
+    <div className="w-full rounded-xl bg-subtle/70 px-3.5 py-3">
       <div className="flex flex-wrap items-center gap-2 text-xs">
         <GitBranch size={14} className="shrink-0 text-fg-muted" />
         <span className="font-medium text-fg">{t("botChat.workerTask")}</span>
@@ -403,7 +406,7 @@ function ChatTaskCard({ task, onOpen }: {
 }
 
 /** 多轮对话视图：会话管理（新建 / 切换 / 重命名 / 删除）+ 流式消息 + 图片识图 */
-export function ChatView({ chat, models, taskModels, experts = [], bots = [], skills = [], onRefreshSkills, disabled, botChat }: ChatViewProps & { botChat?: BotChatProps }) {
+export function ChatView({ chat, models, taskModels, experts = [], bots = [], skills = [], onRefreshSkills, disabled, dockOpen, botChat }: ChatViewProps & { botChat?: BotChatProps }) {
   const draftKey = botChat?.bot.id
     ? `bot:${botChat.bot.id}:${chat.activeId ?? "new"}`
     : `chat:${chat.activeId ?? "new"}`;
@@ -991,9 +994,9 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
             </button>
           </header>
         )}
-        <div className="flex min-h-0 flex-1 flex-col gap-3.5 overflow-y-auto px-5 pt-6 pb-3" ref={scrollRef}>
+        <div className={`${chatScrollColumn(dockOpen)} flex min-h-0 flex-1 flex-col gap-3.5 overflow-y-auto px-5 pt-6 pb-3`} ref={scrollRef}>
           {showingCloud && (
-            <div className="mx-auto flex w-full max-w-[760px] shrink-0 flex-wrap items-center gap-2 rounded-xl bg-subtle px-3.5 py-2 text-[11.5px] text-fg-muted">
+            <div className="flex w-full shrink-0 flex-wrap items-center gap-2 rounded-xl bg-subtle px-3.5 py-2 text-[11.5px] text-fg-muted">
               <Cloud size={13} className="shrink-0 text-fg-faint" />
               <span className="font-medium text-fg">{viewingCloud?.title || t("chat.cloudHistory")}</span>
               <span className="text-fg-faint">
@@ -1010,7 +1013,7 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
             </div>
           )}
           {showingCloud && cloud.hasMoreMessages && (
-            <div className="mx-auto w-full max-w-[760px] text-center">
+            <div className="w-full text-center">
               <button
                 type="button"
                 className="rounded-full bg-subtle px-3 py-1 text-[11.5px] text-fg-muted hover:bg-hover disabled:opacity-50"
@@ -1036,7 +1039,7 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
             <ChatMessageItem key={`cloud_${message.id}_${index}`} message={message} streaming={false} />
           ))}
           {showingCloud && cloud.messagesError && (
-            <div className="mx-auto w-full max-w-[760px] rounded-xl bg-red-bg px-3.5 py-2 text-[12.5px] text-red">
+            <div className="w-full rounded-xl bg-red-bg px-3.5 py-2 text-[12.5px] text-red">
               {cloud.messagesError}
             </div>
           )}
@@ -1141,7 +1144,7 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
             />
           )}
           {!showingCloud && chat.error && !isOnlyKickoffFailed && (
-            <div role="alert" className="mx-auto flex w-full max-w-[760px] flex-wrap items-center justify-between gap-2 rounded-xl bg-red-bg px-3.5 py-2.5 text-[12.5px] text-red">
+            <div role="alert" className="flex w-full flex-wrap items-center justify-between gap-2 rounded-xl bg-red-bg px-3.5 py-2.5 text-[12.5px] text-red">
               <span className="min-w-0 flex-1 break-words">{chat.error}</span>
               {bot && (
                 <div className="flex shrink-0 items-center gap-1.5">
@@ -1174,7 +1177,7 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
         </div>
 
         {modelChangeError && (
-          <div role="alert" className="mx-auto flex w-[calc(100%-44px)] max-w-[760px] items-center gap-2 text-xs text-red">
+          <div role="alert" className={`mx-auto flex w-[calc(100%-40px)] items-center gap-2 text-xs text-red ${chatColumnMax(dockOpen)}`}>
             <span className="min-w-0 flex-1 break-words">
               {isEn ? `Could not switch models. Still using ${modelLabel}. ` : `切换失败，仍使用 ${modelLabel}。`}{modelChangeError}
             </span>
@@ -1182,7 +1185,7 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
           </div>
         )}
         {!showingCloud && chat.queuedMessages.length > 0 && (
-          <div className="mx-auto mt-1 w-[calc(100%-44px)] max-w-[760px]">
+          <div className={`mx-auto mt-1 w-[calc(100%-40px)] ${chatColumnMax(dockOpen)}`}>
             <WaitingQueueBar
               items={chat.queuedMessages.map((q) => ({ id: q.id, text: q.text, imageCount: q.images.length }))}
               onUpdate={(id, newText) => chat.updateQueuedMessage(id, newText)}
@@ -1193,13 +1196,13 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
           </div>
         )}
         {showingCloud ? (
-          <div className="mx-auto mt-2 mb-4 flex w-[calc(100%-44px)] max-w-[760px] items-center justify-center gap-2 rounded-[18px] bg-subtle px-4 py-3 text-center text-[12px] text-fg-faint">
+          <div className={`mx-auto mt-2 mb-4 flex w-[calc(100%-40px)] items-center justify-center gap-2 rounded-[18px] bg-subtle px-4 py-3 text-center text-[12px] text-fg-faint ${chatColumnMax(dockOpen)}`}>
             <Cloud size={14} className="shrink-0" />
             {t("chat.cloudComposerHint")}
           </div>
         ) : (
         <div
-          className={`relative mx-auto mt-2 mb-4 w-[calc(100%-44px)] max-w-[760px] rounded-[22px] px-3.5 pt-3 pb-2.5 transition-all focus-within:bg-surface focus-within:shadow-[0_6px_28px_rgba(15,23,42,0.08)] focus-within:ring-1 focus-within:ring-line-strong ${
+          className={`relative mx-auto mt-2 mb-4 w-[calc(100%-40px)] rounded-[22px] px-3.5 pt-3 pb-2.5 transition-all focus-within:bg-surface focus-within:shadow-[0_6px_28px_rgba(15,23,42,0.08)] focus-within:ring-1 focus-within:ring-line-strong ${chatColumnMax(dockOpen)} ${
             dragOver ? "bg-surface ring-1 ring-accent" : "bg-subtle"
           }`}
           onDragOver={(e) => {

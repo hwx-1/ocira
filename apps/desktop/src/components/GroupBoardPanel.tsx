@@ -2,6 +2,7 @@ import React, { useState } from "react";
 import { Ban, ListChecks, Play, Plus, Trash2 } from "lucide-react";
 import { relativeTime, type BotInfo, type GroupBoardTaskView } from "../lib/workspace-types";
 import { BotAvatar } from "./BotAvatar";
+import { chatScrollColumn } from "../lib/layout-column";
 
 const STATUS_LABEL: Record<GroupBoardTaskView["status"], string> = {
   open: "待认领",
@@ -38,10 +39,12 @@ interface GroupBoardPanelProps {
   /** 让群内 Bot 各自认领一条任务并开工（发送任务板模式消息） */
   onDispatch: () => Promise<void>;
   onOpenTask: (taskId: string) => void;
+  /** 与群聊消息共用同一栏宽 */
+  dockOpen?: boolean;
 }
 
 /** 群任务板：发布任务 → Bot 各自认领 → 阶段性汇报 → 结算，卡片墙形式呈现 */
-export function GroupBoardPanel({ tasks, bots, disabled, onCreate, onCancel, onDelete, onDispatch, onOpenTask }: GroupBoardPanelProps) {
+export function GroupBoardPanel({ tasks, bots, disabled, onCreate, onCancel, onDelete, onDispatch, onOpenTask, dockOpen }: GroupBoardPanelProps) {
   const [title, setTitle] = useState("");
   const [instruction, setInstruction] = useState("");
   const [busy, setBusy] = useState(false);
@@ -71,8 +74,8 @@ export function GroupBoardPanel({ tasks, bots, disabled, onCreate, onCancel, onD
     });
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-5 pt-4 pb-3">
-      <div className="mx-auto w-full max-w-[780px] rounded-2xl bg-subtle/75 p-3.5">
+    <div className={`${chatScrollColumn(dockOpen)} flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-5 pt-4 pb-3`}>
+      <div className="w-full rounded-2xl bg-subtle/75 p-3.5">
         <div className="mb-2 flex items-center gap-1.5 text-xs font-semibold text-fg">
           <ListChecks size={13} />
           发布任务到任务板
@@ -116,7 +119,7 @@ export function GroupBoardPanel({ tasks, bots, disabled, onCreate, onCancel, onD
           任务板还是空的。发布几条任务后，点「让 Bot 认领并开工」，群内 Bot 会各自认领一条并在群里汇报进展。
         </div>
       ) : (
-        <div className="mx-auto flex w-full max-w-[780px] flex-col gap-2">
+        <div className="flex w-full flex-col gap-2">
           {tasks.map((task) => {
             const claimer = task.claimedByBotId ? botOf.get(task.claimedByBotId) : undefined;
             const active = task.status === "open" || task.status === "claimed";

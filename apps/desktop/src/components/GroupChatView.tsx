@@ -30,6 +30,7 @@ import { shouldSendPrompt } from "../lib/shortcuts";
 import { detectSummonTrigger, rankSummonSkills, resolveInlineSummons, stripSummonTrigger } from "../lib/summon-invocation";
 import { cleanGroupSummary, deriveTaskSteps, type GroupBatchDispatch } from "../lib/group-batch";
 import { buildDiscussionGroups } from "../lib/group-discussion";
+import { chatColumnMax, chatScrollColumn } from "../lib/layout-column";
 import { SummonMenu, TurnSkillBadges } from "./SummonMenu";
 import { Markdown } from "./thread/Markdown";
 import { ThinkingRow, WorkingIndicator } from "./thread/ThreadPrimitives";
@@ -105,17 +106,10 @@ const SECONDARY_BTN =
 const GROUP_LIST_COLLAPSED_KEY = "myagent.desktop.groupListCollapsed";
 const GROUP_LIST_AUTO_COLLAPSE_PX = 1120;
 
-/**
- * 群聊内容栏宽：消息、系统卡片、并发讨论/并行协作分屏与输入框共用同一栏宽，
- * 左右边缘才能对齐。分屏要多栏展示所以整栏放宽到 1180，正文阅读宽度另行收窄。
- */
-const GROUP_COLUMN_MAX = "max-w-[1180px]";
-/** 滚动区额外留出左右 20px，内容盒宽度与输入框（1180）对齐 */
-const GROUP_SCROLL_COLUMN = "mx-auto w-full max-w-[1220px]";
-/** Bot 正文阅读宽度上限：栏宽放大后避免长段中文一行过长 */
-const GROUP_TEXT_MAX = "max-w-[860px]";
-/** 用户气泡最大宽度：超过后换行，不再撑满整栏 */
-const GROUP_USER_BUBBLE_MAX = "max-w-[700px]";
+/** 用户气泡最大宽度：与单聊一致，超过后换行，不再撑满整栏 */
+const GROUP_USER_BUBBLE_MAX = "max-w-[85%]";
+/** 气泡本体不设百分比宽度：百分比相对收窄后的外层才生效（见下方 wrapper） */
+const GROUP_USER_BUBBLE = "max-w-full";
 
 function loadGroupListCollapsed(): boolean | null {
   try {
@@ -146,6 +140,8 @@ interface GroupChatViewProps {
   onResolve: (approvalId: string, approved: boolean) => void;
   onOpenTask: (taskId: string) => void;
   disabled: boolean;
+  /** 右侧工具/变更面板展开时收窄，与对话、任务详情保持同一栏宽 */
+  dockOpen?: boolean;
 }
 
 /** 叠放群成员头像组（仿 Orca BotGroupFaces） */
@@ -254,7 +250,7 @@ function GroupStreamingMessageCard({
           <WorkingIndicator label={item.thinking ? "正在思考，点击上方标题可展开思考过程" : "正在整理总结回复"} startedAt={item.startedAt} />
         )}
         {shown && (
-          <div className={`pt-0.5 ${GROUP_TEXT_MAX}`}>
+          <div className="pt-0.5">
             <Markdown
               text={shown}
               className="text-[14px] leading-[1.78] text-fg"
@@ -268,7 +264,7 @@ function GroupStreamingMessageCard({
 }
 
 /** Orca Bot Group 式群聊：支持「轻量多 Bot 并发讨论」与「独立 worktree 并行派活」双模式 */
-export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, setCreation, projects, approvals, approvalBusy, onResolve, onOpenTask, disabled }: GroupChatViewProps) {
+export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, setCreation, projects, approvals, approvalBusy, onResolve, onOpenTask, disabled, dockOpen }: GroupChatViewProps) {
   const { prefs } = usePrefs();
   const [activeId, setActiveId] = useState<string | null>(null);
   const [mode, setMode] = useState<"chat" | "runs">("chat");
@@ -646,16 +642,17 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
                 <span className="line-clamp-1">{metaReply.snippet}</span>
               </div>
             )}
-            <div className="flex items-end gap-1.5">
+            {/* 回复按钮浮在气泡左侧：不占位，气泡右边缘才能与整栏对齐 */}
+            <div className={`relative flex items-end ${GROUP_USER_BUBBLE_MAX}`}>
               <button
                 type="button"
-                className="mb-1 opacity-0 transition-opacity group-hover:opacity-100 rounded p-1 text-fg-faint hover:bg-hover hover:text-fg"
+                className="absolute -left-7 bottom-1 rounded p-1 text-fg-faint opacity-0 transition-opacity group-hover:opacity-100 hover:bg-hover hover:text-fg"
                 title="引用回复"
                 onClick={() => setReplyTo({ id: m.id, author: authorName, snippet: m.content.slice(0, 120) })}
               >
                 <Reply size={12} />
               </button>
-              <div className={`rounded-[18px] bg-bubble px-4 py-2.5 text-[13.5px] leading-[1.7] break-words whitespace-pre-wrap ${GROUP_USER_BUBBLE_MAX}`}>
+              <div className={`rounded-[18px] bg-bubble px-4 py-2.5 text-[13.5px] leading-[1.7] break-words whitespace-pre-wrap ${GROUP_USER_BUBBLE}`}>
                 {renderMentionText(m.content)}
               </div>
             </div>
@@ -701,7 +698,7 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
             <BotAvatar avatar={bot?.avatar} size="md" />
           </button>
           <div className="min-w-0 flex-1">
-            <div className={`mb-1.5 flex flex-wrap items-center gap-2 ${GROUP_TEXT_MAX}`}>
+            <div className="mb-1.5 flex flex-wrap items-center gap-2">
               <button
                 type="button"
                 className="text-xs font-semibold text-fg hover:text-accent hover:underline"
@@ -749,7 +746,7 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
                 <ThinkingRow text={thinkingText} live={false} durationMs={thinkingDurationMs} defaultOpen={false} />
               </div>
             )}
-            <div className={`pt-0.5 ${GROUP_TEXT_MAX}`}>
+            <div className="pt-0.5">
               <Markdown text={cleanGroupSummary(m.content) || m.content} className="text-[14px] leading-[1.78] text-fg" />
             </div>
           </div>
@@ -1190,6 +1187,7 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
                   onDelete={async (boardTaskId) => {
                     await collab.deleteBoardTask(active.id, boardTaskId);
                   }}
+                  dockOpen={dockOpen}
                   onDispatch={async () => {
                     await collab.sendGroupMessage(active.id, "请从群任务板认领一条与你职责最匹配的任务，执行并在群里汇报进展。", {
                       mode: "board"
@@ -1199,7 +1197,7 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
                   onOpenTask={onOpenTask}
                 />
               ) : (
-                <div className={`${GROUP_SCROLL_COLUMN} flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-5 pt-5 pb-3`} ref={scrollRef}>
+                <div className={`${chatScrollColumn(dockOpen)} flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-5 pt-5 pb-3`} ref={scrollRef}>
                   {visibleMessages.length === 0 && (
                     <div className="m-auto flex flex-col items-center gap-2.5 text-center text-fg-faint">
                       <span className="flex h-12 w-12 items-center justify-center rounded-2xl bg-active text-fg-muted">
@@ -1238,13 +1236,13 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
               )}
 
               {sendError && (
-                <div className={`mx-auto mb-1 w-[calc(100%-40px)] rounded-xl bg-red-bg px-3.5 py-2 text-[12px] text-red ${GROUP_COLUMN_MAX}`}>
+                <div className={`mx-auto mb-1 w-[calc(100%-40px)] rounded-xl bg-red-bg px-3.5 py-2 text-[12px] text-red ${chatColumnMax(dockOpen)}`}>
                   {sendError}
                 </div>
               )}
 
               {/* 底部输入区：@ 自动补全浮层 + 引用回复条 + 双模式切换 */}
-              <div className={`relative mx-auto mt-1 mb-4 w-[calc(100%-40px)] ${GROUP_COLUMN_MAX}`}>
+              <div className={`relative mx-auto mt-1 mb-4 w-[calc(100%-40px)] ${chatColumnMax(dockOpen)}`}>
                 {/* @ 自动补全弹窗 */}
                 {mentionQuery && mentionOptions.length > 0 && (
                   <div className="absolute right-0 bottom-full left-0 z-20 mb-1.5 max-h-[220px] overflow-y-auto rounded-2xl bg-surface p-1.5 shadow-[0_12px_36px_rgba(15,23,42,0.16)] ring-1 ring-line">

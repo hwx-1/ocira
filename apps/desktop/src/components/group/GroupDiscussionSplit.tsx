@@ -69,7 +69,7 @@ export function GroupDiscussionSplit({ thread, bots, onReply, onAppendMention }:
 
   return (
     <section
-      className="mx-auto my-2 w-full max-w-[1180px] rounded-2xl bg-subtle/40 p-2.5 sm:p-3"
+      className="my-2 w-full rounded-2xl bg-subtle/40 p-2.5 sm:p-3"
       aria-label={`多 Bot 并发讨论：${thread.prompt}`}
     >
       <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 px-0.5">
