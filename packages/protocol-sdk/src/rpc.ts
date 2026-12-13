@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { DagExecutionPlan, DagNodeStatus } from "./dag.js";
+import type { DagFailure, DagExecutionPlan, DagNodeStatus } from "./dag.js";
 import { TaskModelChoiceSchema, type TaskModelChoice, type TaskModelOption } from "./model-pool.js";
 import type { RemoteRowsChangedEvent, RemoteStreamGapEvent } from "./remote-sync.js";
 
@@ -311,6 +311,8 @@ export type DaemonEvent = (
       expertId: string;
       title?: string;
       status: DagNodeStatus;
+      failure?: DagFailure;
+      skipped?: boolean;
       outputChunk?: string;
     }
   | {
@@ -433,6 +435,8 @@ export type DaemonEvent = (
   | {
       type: "task.finished";
       taskId: string;
+      failure?: DagFailure;
+      error?: string;
       status: "completed" | "failed" | "cancelled";
     }
   | {

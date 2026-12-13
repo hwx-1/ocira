@@ -5,6 +5,7 @@ import {
   DagExecutionPlanSchema,
   expandExpertCapabilities,
   type DagExecutionPlan,
+  type DagFailure,
   type DagNodeStatus,
   type ExpertConfig,
   type PlannedDagNode,
@@ -20,13 +21,16 @@ import { Semaphore } from "../system/semaphore.js";
 import { engineSettings } from "../system/settings.js";
 import { buildDirectives } from "../system/directives.js";
 import { pluginRuntime } from "../plugin-runtime/manager.js";
-import { resolveTaskTools } from "../plugin-runtime/task-tools.js";
+import { modelToolMap, resolveTaskTools } from "../plugin-runtime/task-tools.js";
+import { DagExecutionError, summarizeDagError } from "./dag-failure.js";
 import { EphemeralAgentSwarm } from "./ephemeral-swarm.js";
 
 export interface RuntimeDagNode extends PlannedDagNode {
   status: DagNodeStatus;
   output?: string;
-  error?: string;
+  failure?: DagFailure;
+  recoveryStage?: "repair" | "retest";
+  skipped?: boolean;
   retryCount: number;
 }
 
@@ -277,6 +281,9 @@ ${expertsCatalogText}
   ) {
     const nid = (id: string) => (round > 1 ? `r${round}_${id}` : id);
     let swarm: EphemeralAgentSwarm | undefined;
+    let firstFailure: DagFailure | undefined;
+    let stage: DagFailure["stage"] = "planning";
+    const remember = (failure: DagFailure) => { firstFailure ??= failure; };
     try {
       this.throwIfAborted(abortSignal);
       this.hooks.broadcast({
@@ -339,6 +346,7 @@ ${expertsCatalogText}
         }
       }
 
+      stage = "preparation";
       let executionContextPrefix = "";
       const nodeMap = new Map<string, RuntimeDagNode>();
       for (const n of plan.nodes) {
@@ -373,7 +381,6 @@ ${expertsCatalogText}
       }
       this.throwIfAborted(abortSignal);
       const allSystemTools = this.hooks.getAllSystemTools({ primary: workspaceRoot, extra: extraRoots }, taskId, abortSignal);
-      const normalizeToolNames = Boolean(modelSelection?.endpointId);
       const maxConcurrent = Math.max(4, engineSettings.get().execution.maxNodesPerTask * 2);
       swarm = new EphemeralAgentSwarm({
         taskId,
@@ -382,19 +389,17 @@ ${expertsCatalogText}
         maxConcurrentPerDepth: maxConcurrent,
         resolveScopedTools: (agent) => EphemeralAgentSwarm.filterSystemTools(agent.capabilities, allSystemTools),
         runSubagent: async ({ agent, boardTask, upstreamContext, tools: rawTools, abortSignal: subSignal }) => {
-          const tools = normalizeToolNames
-            ? Object.fromEntries(Object.entries(rawTools).map(([name, entry]) => [name.replaceAll(".", "_"), entry]))
-            : rawTools;
-          const toolNames = Object.keys(rawTools);
+          const tools = modelToolMap(rawTools);
+          const toolNames = Object.keys(tools);
           const roleHint = agent.role === "lead"
-            ? "你是本次协同的子主控（lead）：如需并发拆解，可用 agent.create(role='worker') 创建下级个性化执行者，用 agent.publishTask 发布任务，用 agent.waitTasks 等待汇报并汇总结果。"
+            ? "你是本次协同的子主控（lead）：如需并发拆解，可用 agent_create(role='worker') 创建下级个性化执行者，用 agent_publishTask 发布任务，用 agent_waitTasks 等待汇报并汇总结果。"
             : "你是本次协同的临时执行者（worker）：请专注完成认领的子任务。";
           const subSystem = [
             agent.systemPrompt,
             roleHint,
-            "执行过程中请在关键里程碑主动调用 agent.reportProgress 向主控和用户汇报阶段性进展（如调研完成、核心改动完成、验证结果）。",
+            "执行过程中请在关键里程碑主动调用 agent_reportProgress 向主控和用户汇报阶段性进展（如调研完成、核心改动完成、验证结果）。",
             describeRoots(workspaceRoot, extraRoots),
-            normalizeToolNames ? "调用工具时，工具名称中的点对应下划线；mcp:source:tool 对应 mcp_source_tool。" : "",
+            "调用工具时请使用可用工具列表中的函数名。",
             buildDirectives()
           ]
             .filter(Boolean)
@@ -445,6 +450,7 @@ ${expertsCatalogText}
       // 节点级并发上限：依赖就绪的节点超过上限时排队获取许可
       const nodeSemaphore = new Semaphore(engineSettings.get().execution.maxNodesPerTask);
 
+      stage = "orchestration";
       while (true) {
         this.throwIfAborted(abortSignal);
         const allNodes = Array.from(nodeMap.values());
@@ -458,6 +464,9 @@ ${expertsCatalogText}
         if (readyNodes.length === 0) {
           for (const blocked of pendingNodes) {
             blocked.status = "failed";
+            blocked.skipped = true;
+            blocked.failure = { nodeId: blocked.id, stage: blocked.recoveryStage ?? (blocked.isVerificationStep ? "verification" : "execution"), summary: "前置依赖未完成，此步骤未执行" };
+            remember(blocked.failure);
             this.emitNodeStatus(taskId, blocked, "⚠️ 前置依赖节点执行失败，当前节点已跳过\n");
           }
           break;
@@ -472,7 +481,7 @@ ${expertsCatalogText}
                 this.emitNodeStatus(taskId, node, "⏹ 任务已取消，节点未执行\n");
                 return;
               }
-              await this.runSingleExpertNode(taskId, node, nodeMap, workspaceRoot, allSystemTools, modelSelection, abortSignal, extraRoots, executionContextPrefix, swarm);
+              await this.runSingleExpertNode(taskId, node, nodeMap, workspaceRoot, allSystemTools, modelSelection, abortSignal, extraRoots, executionContextPrefix, swarm, remember);
             } finally {
               nodeSemaphore.release();
             }
@@ -483,7 +492,8 @@ ${expertsCatalogText}
       // 本轮结算语义（对齐 Orca：报告里有问题也算成功，但「什么都没跑成」必须算失败）：
       // 全部节点失败（含自愈终止）时抛错，让上层把本轮标记为 failed，而不是被汇总节点伪装成 completed。
       const workNodes = Array.from(nodeMap.values());
-      const succeeded = workNodes.filter((n) => n.status === "completed").length;
+      // A successful repair attempt alone is not a successful delivery: its retest must run and pass.
+      const succeeded = workNodes.filter((n) => n.status === "completed" && n.recoveryStage !== "repair").length;
       const failed = workNodes.filter((n) => n.status === "failed").length;
       if (workNodes.length > 0 && succeeded === 0 && failed > 0) {
         this.hooks.broadcast({
@@ -492,10 +502,11 @@ ${expertsCatalogText}
           nodeId: nid("orchestrator-failed"),
           expertId: "system-orchestrator",
           title: "本轮失败",
+          failure: firstFailure,
           status: "failed",
-          outputChunk: `\n❌ [本轮全部节点失败] ${failed} 个节点失败、0 个成功\n`
+          outputChunk: `\n❌ [本轮全部节点失败] ${firstFailure?.summary ?? "没有步骤成功完成"}\n`
         });
-        throw new Error(`本轮全部节点执行失败（${failed} 个失败，0 个成功）`);
+        throw new DagExecutionError(firstFailure ?? { nodeId: nid("orchestrator-failed"), stage, summary: "没有步骤成功完成" });
       }
 
       this.hooks.broadcast({
@@ -519,6 +530,7 @@ ${expertsCatalogText}
           outputChunk: "\n⏹ [任务已取消] 用户主动终止，未完成的节点已停止调度\n"
         });
       } else {
+        const failure = firstFailure ?? { nodeId: nid(stage === "planning" ? "planner" : "orchestrator-error"), stage, summary: summarizeDagError(err) };
         this.hooks.broadcast({
           type: "dag.node_update",
           taskId,
@@ -526,8 +538,10 @@ ${expertsCatalogText}
           expertId: "system-orchestrator",
           title: "编排器异常",
           status: "failed",
-          outputChunk: `\n❌ [编排器异常] ${String(err)}\n`
+          failure,
+          outputChunk: `\n❌ [编排器异常] ${failure.summary}\n`
         });
+        throw err instanceof DagExecutionError ? err : new DagExecutionError(failure, err);
       }
       // 上抛给调用方（ws-server），确保任务终态被正确标记（cancelled / failed）而非 completed
       throw err;
@@ -600,7 +614,8 @@ ${expertsCatalogText}
     abortSignal?: AbortSignal,
     extraRoots: string[] = [],
     contextPrefix = "",
-    swarm?: EphemeralAgentSwarm
+    swarm?: EphemeralAgentSwarm,
+    remember?: (failure: DagFailure) => void
   ) {
     const expert = node.expertId === DEFAULT_GENERAL_EXPERT_ID
       ? GENERAL_ASSISTANT_EXPERT
@@ -612,6 +627,11 @@ ${expertsCatalogText}
     const executorLabel = bot ? `${bot.name} (${expert.name})` : expert.name;
     this.emitNodeStatus(taskId, node, `\n▶ [启动节点 ${node.id}: ${node.title}] 执行角色: ${executorLabel}\n`);
 
+    const stage = node.recoveryStage ?? (node.isVerificationStep ? "verification" : "execution");
+    const recordFailure = (summary: string) => {
+      node.failure = { nodeId: node.id, stage, summary };
+      remember?.(node.failure);
+    };
     const upstreamContext = node.dependsOn
       .map((depId) => {
         const dep = nodeMap.get(depId);
@@ -621,26 +641,18 @@ ${expertsCatalogText}
       .join("\n\n");
 
     // Skill 读取是所有节点的基础能力；MCP/插件工具仍必须出现在专家 allowedTools 中。
-    const normalizeModelNames = Boolean(modelSelection?.endpointId);
     const resolvedTools = resolveTaskTools({
       taskId,
       expert,
-      allSystemTools,
-      normalizeModelNames
+      allSystemTools
     });
     const canSwarmDelegate = Boolean(swarm && (expert.capabilities?.includes("delegate") || expert.capabilities?.includes("all")));
     const rawSwarmTools = canSwarmDelegate && swarm
       ? swarm.createToolsForAgent({ agentId: node.id, depth: 0, canDelegate: true })
       : {};
-    const swarmTools = normalizeModelNames
-      ? Object.fromEntries(Object.entries(rawSwarmTools).map(([name, entry]) => [name.replaceAll(".", "_"), entry]))
-      : rawSwarmTools;
     const rawExtraTools = this.hooks.getExtraTools?.(taskId) ?? {};
-    const extraTools = normalizeModelNames
-      ? Object.fromEntries(Object.entries(rawExtraTools).map(([name, entry]) => [name.replaceAll(".", "_"), entry]))
-      : rawExtraTools;
-    const tools = { ...resolvedTools.tools, ...swarmTools, ...extraTools };
-    const toolNames = [...resolvedTools.toolNames, ...Object.keys(rawSwarmTools), ...Object.keys(rawExtraTools)];
+    const tools = modelToolMap({ ...resolvedTools.tools, ...rawSwarmTools, ...rawExtraTools });
+    const toolNames = Object.keys(tools);
 
     const promptWithContext = [
       contextPrefix,
@@ -652,14 +664,14 @@ ${expertsCatalogText}
         : "",
       upstreamContext ? `【上游协同节点上下文】\n${upstreamContext}` : "",
       node.isVerificationStep
-        ? "【验证规范】如果运行测试、类型检查或代码审计发现任何严重错误，请在回复末尾明确输出标记 [VERIFY_FAILED] 并附上完整错误堆栈，否则输出 [VERIFY_PASSED]。未实际执行的检查不得声称通过。"
+        ? "【验证规范】如果运行测试、类型检查或代码审计发现任何严重错误，请在回复末尾明确输出标记 [VERIFY_FAILED] 并附上不含凭据或堆栈的简短原因，否则输出 [VERIFY_PASSED]。未实际执行的检查不得声称通过。"
         : "【完成要求】完成后简要说明实际做了什么、验证了什么、还有哪些风险；不要声称调用过不可用的工具。"
     ]
       .filter(Boolean)
       .join("\n\n");
 
     const swarmGuide = canSwarmDelegate
-      ? "\n\n【多 Agent 并发协同指引】简单任务请直接完成；当需求包含多个可并行的独立子模块或需要多角色分工时，可用 agent.create 创建个性化临时子 Agent（一主多子用 role='worker'，多主多子用 role='lead' 让子组长再带下级执行者），用 agent.publishTask 发布任务让子 Agent 并发认领并阶段性汇报进度，最后用 agent.waitTasks 收集汇总结果。任务完成后系统会自动销毁全部临时 Agent。"
+      ? "\n\n【多 Agent 并发协同指引】简单任务请直接完成；当需求包含多个可并行的独立子模块或需要多角色分工时，可用 agent_create 创建个性化临时子 Agent（一主多子用 role='worker'，多主多子用 role='lead' 让子组长再带下级执行者），用 agent_publishTask 发布任务让子 Agent 并发认领并阶段性汇报进度，最后用 agent_waitTasks 收集汇总结果。任务完成后系统会自动销毁全部临时 Agent。"
       : "";
     const botPersonaPrompt = bot ? loadBotPrompt(bot, { projectPath: workspaceRoot }) : "";
     const systemPrompt = (botPersonaPrompt
@@ -670,7 +682,7 @@ ${expertsCatalogText}
           const skillContext = pluginRuntime.skillPrompt();
           return skillContext ? `\n\n${skillContext}` : "";
         })()
-      + (modelSelection?.endpointId ? "\n调用工具时，工具名称中的点对应下划线；mcp:source:tool 对应 mcp_source_tool。" : "")
+      + "\n调用工具时请使用本节点可用工具列表中的函数名。"
       + (() => {
           const directives = buildDirectives();
           return directives ? `\n\n${directives}` : "";
@@ -850,7 +862,7 @@ ${expertsCatalogText}
       const verifyFailed = node.isVerificationStep && fullOutput.includes("[VERIFY_FAILED]");
       if (verifyFailed) {
         node.status = "failed";
-        node.output = fullOutput;
+        recordFailure("验证检查未通过（VERIFY_FAILED）");
         this.emitNodeStatus(taskId, node, `\n⚠️ [验证未通过] 节点 ${node.id} 检测到错误，准备触发自动修复循环...\n`);
         this.spawnAutoFixLoop(taskId, node, fullOutput, nodeMap);
         return;
@@ -861,14 +873,15 @@ ${expertsCatalogText}
       this.emitNodeStatus(taskId, node, `\n✅ [节点完成 ${node.id}]\n`);
     } catch (err) {
       node.status = "failed";
-      node.error = String(err);
       if (abortSignal?.aborted) {
         // 用户取消：不触发自动修复闭环
         this.emitNodeStatus(taskId, node, `\n⏹ [节点已取消 ${node.id}] 任务被用户终止\n`);
         return;
       }
-      this.emitNodeStatus(taskId, node, `\n❌ [节点执行异常 ${node.id}] ${String(err)}\n`);
-      this.spawnAutoFixLoop(taskId, node, String(err), nodeMap);
+      const summary = summarizeDagError(err);
+      recordFailure(summary);
+      this.emitNodeStatus(taskId, node, `\n❌ [节点执行异常 ${node.id}] ${summary}\n`);
+      this.spawnAutoFixLoop(taskId, node, summary, nodeMap, String(err));
     }
   }
 
@@ -876,14 +889,15 @@ ${expertsCatalogText}
     taskId: string,
     failedNode: RuntimeDagNode,
     errorDetail: string,
-    nodeMap: Map<string, RuntimeDagNode>
+    nodeMap: Map<string, RuntimeDagNode>,
+    classificationText = errorDetail
   ) {
     // 禁止对修复节点/复测节点本身再次套娃触发自动修复
-    if (failedNode.id.startsWith("fix_") || failedNode.id.startsWith("reverify")) {
+    if (failedNode.recoveryStage) {
       return;
     }
     // 模型调用 / 鉴权 / 网络 / 配额异常不是代码缺陷，不应派发代码修复节点
-    if (!failedNode.isVerificationStep && /(API|401|403|404|429|500|502|503|timeout|ETIMEDOUT|ECONNREFUSED|ENOTFOUND|rate.?limit|quota|unauthorized|model.*not|没有可用模型|未配置模型)/i.test(errorDetail)) {
+    if (!failedNode.isVerificationStep && /(API|401|403|404|429|500|502|503|timeout|ETIMEDOUT|ECONNREFUSED|ENOTFOUND|rate.?limit|quota|unauthorized|model.*not|没有可用模型|未配置模型)/i.test(classificationText)) {
       return;
     }
     if (failedNode.retryCount >= this.maxFixRetries) {
@@ -893,6 +907,7 @@ ${expertsCatalogText}
         nodeId: failedNode.id,
         expertId: failedNode.expertId,
         status: "failed",
+        failure: failedNode.failure,
         outputChunk: `\n🛑 [自愈终止] 已达到最大自动修复次数 (${this.maxFixRetries} 次)，请人工介入检查。\n`
       });
       return;
@@ -916,6 +931,7 @@ ${expertsCatalogText}
 
     const fixNode: RuntimeDagNode = {
       id: fixNodeId,
+      recoveryStage: "repair",
       title: `自动修复: ${failedNode.title} 报错`,
       expertId: fixerExpert.id,
       instruction: `上游任务或验证步骤发生以下报错，请定位根因并修改代码修复问题：\n\n${errorDetail.slice(-4000)}`,
@@ -932,7 +948,8 @@ ${expertsCatalogText}
       dependsOn: [fixNodeId],
       status: "pending",
       output: undefined,
-      error: undefined,
+      failure: undefined,
+      recoveryStage: "retest",
       retryCount: failedNode.retryCount + 1
     };
 
@@ -955,7 +972,7 @@ ${expertsCatalogText}
       taskId,
       expertId: node.expertId,
       status: node.status,
-      outputPayload: node.output ?? node.error
+      outputPayload: node.failure?.summary ?? node.output
     });
 
     this.hooks.broadcast({
@@ -965,6 +982,8 @@ ${expertsCatalogText}
       expertId: node.expertId,
       title: node.title,
       status: node.status,
+      ...(node.failure ? { failure: node.failure } : {}),
+      ...(node.skipped ? { skipped: true } : {}),
       chunkKind: "status",
       outputChunk: chunk
     });
