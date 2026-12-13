@@ -76,7 +76,7 @@ function providerStream(params: {
   tools: Record<string, never>;
   abortSignal?: AbortSignal;
 }) {
-  const queue: Array<{ type: "text-delta"; textDelta: string } | { type: "error"; error: unknown }> = [];
+  const queue: Array<{ type: "text-delta"; textDelta: string } | { type: "error"; error: unknown } | { type: "finish" }> = [];
   let wake: (() => void) | undefined;
   let done = false;
   const notify = () => { const resolve = wake; wake = undefined; resolve?.(); };
@@ -88,7 +88,7 @@ function providerStream(params: {
     taskId: "dag-test",
     abortSignal: params.abortSignal,
     onText: (delta) => { queue.push({ type: "text-delta", textDelta: delta }); notify(); }
-  }).catch((error) => {
+  }).then(() => { queue.push({ type: "finish" }); }).catch((error) => {
     queue.push({ type: "error", error });
   }).finally(() => {
     done = true;
@@ -223,6 +223,7 @@ describe("DAG 中的 Skill 与动态工具", () => {
         const toolMessage = params.messages.find((message) => message.role === "tool");
         onEvent({ type: "text-delta", text: `finished:${toolMessage?.content.includes("UNIQUE_SKILL_INSTRUCTION_937")}` });
       }
+      onEvent({ type: "finish", finishReason: requests.length === 1 ? "tool-calls" : "stop" });
       return { providerId: "p1", usage: { inputTokens: 1, outputTokens: 1 } };
     });
 
@@ -295,6 +296,7 @@ describe("DAG 中的 Skill 与动态工具", () => {
       } else {
         onEvent({ type: "text-delta", text: "handled" });
       }
+      onEvent({ type: "finish", finishReason: requests.length === 1 ? "tool-calls" : "stop" });
       return { providerId: "p1" };
     });
     const orchestrator = new MultiExpertDagOrchestrator({ broadcast: vi.fn(), getAllSystemTools: () => ({}) as never });

@@ -11,10 +11,10 @@
 export function isIntroOnlyOutput(text: string): boolean {
   const t = text.trim();
   if (!t || t.length > 200) return false;
-  return /^(I'll|I will|Let me|First,?|Now I|我先|我来|首先|我需要先|让我|接下来我|我先看|我先熟悉|我先查看|我先了解)/i.test(t);
+  return /^(I'll|I will|Let me|First,?|Now I|我会先|我将先|我先|我来|首先|我需要先|让我|接下来我|我先看|我先熟悉|我先查看|我先了解)/i.test(t);
 }
 
-export type NodeOutputProblem = "empty" | "intro-only" | "step-limit" | "length";
+export type NodeOutputProblem = "empty" | "intro-only" | "step-limit" | "length" | "content-filter" | "interrupted";
 
 export interface NodeOutputAssessment {
   ok: boolean;
@@ -38,6 +38,8 @@ export function assessNodeOutput(
   }
   if (finishReason === "tool-calls") return { ok: false, problem: "step-limit" };
   if (finishReason === "length") return { ok: false, problem: "length" };
+  if (finishReason === "content-filter") return { ok: false, problem: "content-filter" };
+  if (finishReason === "interrupted" || finishReason === "unknown") return { ok: false, problem: "interrupted" };
   if (isIntroOnlyOutput(trimmed)) return { ok: false, problem: "intro-only" };
   return { ok: true };
 }
@@ -49,6 +51,10 @@ export function describeNodeOutputProblem(problem: NodeOutputProblem): string {
       return "模型在工具调用步数上限内没有产出最终结论（最后一步仍在调用工具）";
     case "length":
       return "模型输出被长度上限截断，没有产出最终结论";
+    case "interrupted":
+      return "模型流没有完成信号，任务可能中途断开";
+    case "content-filter":
+      return "模型输出被内容过滤中断，没有产出完整结论";
     case "intro-only":
       return "模型只输出了开场白就停止，没有产出实际内容";
     case "empty":

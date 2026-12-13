@@ -159,6 +159,7 @@ export class ProviderRegistry {
         toolCalls?: Array<{ id: string; name: string; arguments: string }>;
       }>;
       temperature?: number;
+      maxOutputTokens?: number;
       requestId?: string;
       signal?: AbortSignal;
       tools?: Array<{ name: string; description?: string; parameters: Record<string, unknown> }>;
@@ -175,6 +176,7 @@ export class ProviderRegistry {
         system: params.system,
         messages: params.messages,
         temperature: params.temperature,
+        maxOutputTokens: params.maxOutputTokens,
         requestId: params.requestId,
         tools: params.tools
       }, { onEvent, signal: params.signal });

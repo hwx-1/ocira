@@ -72,6 +72,17 @@ describe("buildDiscussionGroups", () => {
     expect([...groups.hiddenMessageIds].sort()).toEqual([2, 3]);
   });
 
+  it("部分回复中断时保留正文并显示失败", () => {
+    const partial = botMessage(2, "b1", "已生成的一部分");
+    partial.meta = { ...partial.meta, incomplete: true };
+    const errorMsg: GroupMessageView = { id: 9, groupId: "g1", sender: "system", botId: "b1", kind: "text", content: "回复失败", taskId: null, createdAt: 1000, meta: { mode: "chat", replyToId: 1, error: "连接中断" } };
+    const groups = buildDiscussionGroups({ messages: [userMessage(), partial, errorMsg, botMessage(3, "b2", "完成")], streams: [], bots, memberIds: ["b1", "b2"] });
+    const p = groups.threads.get(1)?.participants.find((item) => item.botId === "b1");
+    expect(p?.status).toBe("failed");
+    expect(p?.content).toContain("已生成的一部分");
+    expect(p?.error).toBe("连接中断");
+  });
+
   it("只有一位 Bot 回复时不分屏，消息保持在原消息流", () => {
     const groups = buildDiscussionGroups({
       messages: [userMessage(), botMessage(2, "b1", "单独回复")],

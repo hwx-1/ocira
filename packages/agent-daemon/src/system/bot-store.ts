@@ -535,7 +535,7 @@ function describeProjectWorkspace(projectPath?: string): string {
   }
 }
 
-export function buildBotGroupContext(groupId: string, projectPath?: string): string {
+export function buildBotGroupContext(groupId: string, projectPath?: string, includeDialogue = true): string {
   const allRecent = daemonDb.getGroupMessages(groupId, 100);
   const names = new Map(daemonDb.listBots().map((bot) => [bot.id, bot.name]));
 
@@ -560,7 +560,7 @@ export function buildBotGroupContext(groupId: string, projectPath?: string): str
   }
 
   // 过滤系统批次容器卡片，只保留真实对话与任务结论，最近 8 条高保真保留（不截断架构契约）
-  const dialogue = allRecent
+  const dialogue = !includeDialogue ? [] : allRecent
     .filter((message) => {
       if (message.kind === "result") return true;
       if (message.kind === "text") {

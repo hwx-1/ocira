@@ -38,6 +38,7 @@ describe("Provider 任务工具循环", () => {
       } else {
         onEvent({ type: "text-delta", text: "done" });
       }
+      onEvent({ type: "finish", finishReason: step === 0 ? "tool-calls" : "stop" });
       return {
         providerId: "p1",
         usage: { inputTokens: 7, outputTokens: 3 }
@@ -45,6 +46,7 @@ describe("Provider 任务工具循环", () => {
     });
     const execute = vi.fn(async (args: unknown) => ({ content: `skill:${(args as { name: string }).name}` }));
     const onText = vi.fn();
+    const events: string[] = [];
 
     const output = await runProviderTask({
       logicalModelId: "provider:cDE=.eA==",
@@ -52,6 +54,8 @@ describe("Provider 任务工具循环", () => {
       prompt: "read skill",
       taskId: "task-test",
       onText,
+      onToolEvent: (event) => events.push(`${event.type}:${event.toolCallId}`),
+      onStepFinish: () => events.push("step-finish"),
       tools: {
         skill_read: {
           description: "read a skill",
@@ -62,6 +66,7 @@ describe("Provider 任务工具循环", () => {
     });
 
     expect(output).toBe("done");
+    expect(events).toEqual(["tool-call:call-skill-1", "tool-result:call-skill-1", "step-finish", "step-finish"]);
     expect(execute).toHaveBeenCalledWith(
       { pluginId: "p1", name: "demo" },
       expect.objectContaining({ toolCallId: "call-skill-1" })
@@ -88,9 +93,12 @@ describe("Provider 任务工具循环", () => {
     generateMock.mockImplementation(async (_id: string, params: { messages: ProviderMessage[] }, onEvent: (event: unknown) => void) => {
       requests.push(params);
       onEvent({ type: "tool-call", id: `call-${requests.length}`, name: "bad_tool", arguments: "{}" });
+      onEvent({ type: "finish", finishReason: "tool-calls" });
       return { providerId: "p1" };
     });
+    const events: Array<{ type: string; result?: unknown }> = [];
     await expect(runProviderTask({
+      onToolEvent: (event) => events.push(event),
       logicalModelId: "provider:x",
       system: "",
       prompt: "loop",
@@ -105,7 +113,53 @@ describe("Provider 任务工具循环", () => {
         } as never
       }
     })).rejects.toThrow(/最大步数/);
+    expect(events.filter((event) => event.type === "tool-result")).toEqual([expect.objectContaining({ result: { error: "denied" } }), expect.objectContaining({ result: { error: "denied" } })]);
     expect(requests).toHaveLength(2);
     expect(requests[1].messages.some((m) => m.role === "tool" && m.content.includes("denied"))).toBe(true);
   });
+  it("Provider 输出达到长度限制时继续并保留已生成的内容", async () => {
+    const snapshots: ProviderMessage[][] = [];
+    generateMock.mockImplementation(async (_id: string, params: { messages: ProviderMessage[] }, onEvent: (event: unknown) => void) => {
+      snapshots.push(structuredClone(params.messages));
+      const first = snapshots.length === 1;
+      onEvent({ type: "text-delta", text: first ? "上半段" : "下半段" });
+      onEvent({ type: "finish", finishReason: first ? "length" : "stop" });
+      return { providerId: "p1" };
+    });
+    const output = await runProviderTask({ logicalModelId: "p", system: "", prompt: "问题", taskId: "t", onText: () => undefined, tools: {} });
+    expect(output).toBe("上半段下半段");
+    expect(snapshots[1]).toContainEqual({ role: "assistant", content: "上半段" });
+  });
+
+  it("Provider 达到阈值时摘要历史，工具只执行一次并继续", async () => {
+    let step = 0; let summaryCalls = 0;
+    const requests: ProviderMessage[][] = [];
+    generateMock.mockImplementation(async (_id: string, params: { requestId: string; messages: ProviderMessage[] }, onEvent: (event: unknown) => void) => {
+      if (params.requestId.includes("-compact-")) {
+        summaryCalls++; onEvent({ type: "text-delta", text: "已调用的工具结果及待办摘要" }); onEvent({ type: "finish", finishReason: "stop" });
+      } else {
+        requests.push(structuredClone(params.messages));
+        if (step < 5) onEvent({ type: "tool-call", id: `call-${step}`, name: "read", arguments: "{}" });
+        else onEvent({ type: "text-delta", text: "已完成" });
+        onEvent({ type: "finish", finishReason: step++ < 5 ? "tool-calls" : "stop" });
+      }
+      return { providerId: "p1" };
+    });
+    const execute = vi.fn(async () => ({ content: "x".repeat(3500) }));
+    const result = await runProviderTask({ logicalModelId: "p", system: "", prompt: "原始任务", taskId: "t", contextWindow: 5000,
+      onText: () => undefined, tools: { read: { parameters: z.object({}), execute } as never } });
+    expect(result).toBe("已完成"); expect(summaryCalls).toBeGreaterThan(0); expect(execute).toHaveBeenCalledTimes(5);
+    expect(requests.some((messages) => messages.some((m) => m.content.includes("[上下文压缩记录 v1]")))).toBe(true);
+    expect(requests.at(-1)?.[0].content).toBe("原始任务");
+  });
+
+  it("Provider 内容过滤不能算成功", async () => {
+    generateMock.mockImplementation(async (_id: string, _params: unknown, onEvent: (event: unknown) => void) => {
+      onEvent({ type: "text-delta", text: "部分" });
+      onEvent({ type: "finish", finishReason: "content-filter" });
+      return { providerId: "p1" };
+    });
+    await expect(runProviderTask({ logicalModelId: "p", system: "", prompt: "问题", taskId: "t", onText: () => undefined, tools: {} })).rejects.toThrow(/内容过滤/);
+  });
+
 });

@@ -29,17 +29,7 @@ const state = vi.hoisted(() => {
 vi.mock("ai", () => ({
   generateText: state.generateText,
   generateObject: vi.fn(),
-  streamText: vi.fn(() => {
-    const error = new Error("mock upstream unavailable");
-    return {
-      fullStream: (async function* () {
-        yield { type: "error", error };
-      })(),
-      textStream: (async function* () {
-        throw error;
-      })()
-    };
-  })
+  streamText: (...args: unknown[]) => state.streamText(...args)
 }));
 
 vi.mock("../db/sqlite.js", () => ({
@@ -119,6 +109,7 @@ describe("模型池：第三方 Provider 路由", () => {
   it("手动选择的 Provider 经统一 fullStream 输出，并以 provider 逻辑 ID 记录非云用量", async () => {
     state.generate.mockImplementation(async (_id, params, onEvent) => {
       onEvent?.({ type: "text-delta", text: "provider-ok" });
+      onEvent?.({ type: "finish", finishReason: "stop" });
       return { providerId: "plugin-provider", usage: { inputTokens: 4, outputTokens: 6 } };
     });
     const gateway = new ModelPoolGateway();
@@ -127,7 +118,7 @@ describe("模型池：第三方 Provider 路由", () => {
     const result = await collect(stream);
 
     expect(result).toMatchObject({ text: "provider-ok", error: undefined });
-    expect(onRoute).toHaveBeenCalledWith({ endpointId: providerId, logicalModelId: providerId });
+    expect(onRoute).toHaveBeenCalledWith({ endpointId: providerId, logicalModelId: providerId, toolEventsObservable: true });
     expect(state.generate).toHaveBeenCalledWith(providerId, expect.objectContaining({
       messages: [{ role: "user", content: "hello" }],
       signal: undefined
@@ -200,6 +191,7 @@ describe("模型池：第三方 Provider 路由", () => {
   it("Auto 首选内置通道失败后，未锁定流式任务可降级到健康 Provider", async () => {
     state.generate.mockImplementation(async (_id, _params, onEvent) => {
       onEvent?.({ type: "text-delta", text: "provider-after-fallback" });
+      onEvent?.({ type: "finish", finishReason: "stop" });
       return { providerId: "plugin-provider" };
     });
     const gateway = new ModelPoolGateway();
@@ -240,12 +232,54 @@ describe("模型池：第三方 Provider 路由", () => {
     const result = await collect(stream);
     expect(result.error).toBeUndefined();
     expect(result.text).toBe("provider-after-fallback");
-    expect(onRoute).toHaveBeenLastCalledWith({ endpointId: providerId, logicalModelId: providerId });
+    expect(onRoute).toHaveBeenLastCalledWith({ endpointId: providerId, logicalModelId: providerId, toolEventsObservable: true });
+  });
+
+  it("原生通道压缩已有历史并在任务模式逐工具步执行", async () => {
+    const gateway = new ModelPoolGateway();
+    gateway.registerLogicalModel({ id: "context-test", displayName: "Test", capabilities: ["coding", "tool_use"], contextWindow: 10000, fallbackIds: [] });
+    gateway.registerEndpoint({ endpointId: "context-ep", logicalModelId: "context-test", providerType: "openai-compatible", baseUrl: "https://example.invalid/v1", actualModelName: "test", apiKey: "test", weight: 1, enabled: true, circuitOpenUntil: 0, consecutiveFailures: 0 });
+    state.generateText.mockResolvedValue({ text: "已分析代码，下一步修改文件", finishReason: "stop", usage: { promptTokens: 20, completionTokens: 10 } });
+    state.streamText.mockImplementation((_options: unknown) => ({
+      fullStream: (async function* () { yield { type: "text-delta", textDelta: "结果" }; yield { type: "finish", finishReason: "stop", usage: { promptTokens: 100, completionTokens: 10 } }; })(),
+      usage: Promise.resolve({ promptTokens: 100, completionTokens: 10, totalTokens: 110 })
+    }));
+    const messages = [
+      { role: "user" as const, content: "原始任务" }, { role: "assistant" as const, content: "历史".repeat(2000) },
+      { role: "user" as const, content: "继续" }, { role: "assistant" as const, content: "步骤" },
+      { role: "user" as const, content: "继续" }, { role: "assistant" as const, content: "步骤二" }, { role: "user" as const, content: "收尾" }
+    ];
+    const onContextCompacted = vi.fn();
+    const result = await collect(gateway.streamWithFallback({ traceId: "t", expertId: "e", system: "sys", endpointId: "context-ep", logicalModelId: "context-test", preferredModelId: "context-test", strict: true, messages, contextManagedSteps: true, lastInputTokens: 8000, onContextCompacted }));
+    expect(result).toMatchObject({ text: "结果", error: undefined });
+    expect(state.generateText).toHaveBeenCalledTimes(1); expect(onContextCompacted).toHaveBeenCalledTimes(1);
+    expect(messages.some((message) => String(message.content).includes("[上下文压缩记录 v1]"))).toBe(true);
+    expect(state.streamText.mock.calls[0][0]).toMatchObject({ maxSteps: 1, messages });
+  });
+
+  it("Provider 工具调用及宿主结果按顺序进入统一事件流", async () => {
+    let step = 0;
+    state.generate.mockImplementation(async (_id, _params, onEvent) => {
+      if (step++ === 0) onEvent({ type: "tool-call", id: "x", name: "demo", arguments: "{}" });
+      else onEvent({ type: "text-delta", text: "完成" });
+      onEvent({ type: "finish", finishReason: step === 1 ? "tool-calls" : "stop" });
+      return { providerId: "plugin-provider" };
+    });
+    const gateway = new ModelPoolGateway();
+    const stream = textStream(gateway, { tools: { demo: { parameters: z.object({}), execute: async () => ({ exitCode: 1 }) } } });
+    const events = [];
+    for await (const event of stream.fullStream) events.push(event);
+    expect(events).toEqual(expect.arrayContaining([
+      expect.objectContaining({ type: "tool-call", toolCallId: "x", toolName: "demo" }),
+      expect.objectContaining({ type: "tool-result", toolCallId: "x", toolName: "demo", result: { exitCode: 1 } })
+    ]));
+    expect(events.findIndex((event) => event.type === "tool-result")).toBeLessThan(events.findIndex((event) => event.type === "step-finish"));
   });
 
   it("结构化规划可使用 Provider，并校验其 JSON 输出", async () => {
     state.generate.mockImplementation(async (_id, _params, onEvent) => {
       onEvent?.({ type: "text-delta", text: "{\"ok\":true}" });
+      onEvent?.({ type: "finish", finishReason: "stop" });
       return { providerId: "plugin-provider" };
     });
     const gateway = new ModelPoolGateway();
@@ -281,6 +315,7 @@ describe("模型池：第三方 Provider 路由", () => {
   it("非锁定流式请求在候选 0 与候选 1 均产出 error part 时继续降级到候选 2", async () => {
     state.generate.mockImplementation(async (_id, _params, onEvent) => {
       onEvent?.({ type: "text-delta", text: "third-candidate-ok" });
+      onEvent?.({ type: "finish", finishReason: "stop" });
       return { providerId: "plugin-provider" };
     });
     const gateway = new ModelPoolGateway();

@@ -1115,6 +1115,8 @@ export interface GroupMessageMeta {
   error?: string;
   mode?: "chat" | "task" | "board";
   modelId?: string;
+  /** 流中断时保留的部分回复，不代表任务完成。 */
+  incomplete?: boolean;
   replyToId?: number;
   replyTo?: {
     id: number;

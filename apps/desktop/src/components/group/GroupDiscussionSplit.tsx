@@ -267,10 +267,17 @@ function DiscussionPane({
 
       <div ref={bodyRef} className="min-h-[120px] max-h-[360px] flex-1 overflow-y-auto px-2.5 pb-2">
         {participant.status === "failed" ? (
-          <div className="flex items-start gap-1.5 rounded-lg bg-red-bg/60 px-2.5 py-2 text-[11.5px] leading-[1.6] text-red">
-            <CircleX size={13} className="mt-0.5 shrink-0" />
-            <span className="min-w-0 break-words">{participant.error || "回复失败"}</span>
-          </div>
+          <>
+            <div className="flex items-start gap-1.5 rounded-lg bg-red-bg/60 px-2.5 py-2 text-[11.5px] leading-[1.6] text-red">
+              <CircleX size={13} className="mt-0.5 shrink-0" />
+              <span className="min-w-0 break-words">{participant.error || "回复失败"}</span>
+            </div>
+            {shown && (
+              <div className="mt-1.5 rounded-lg bg-subtle/40 px-2.5 py-2">
+                <Markdown text={shown} className="text-[12.5px] leading-[1.7] text-fg" />
+              </div>
+            )}
+          </>
         ) : (
           <>
             {participant.thinking.trim() && (

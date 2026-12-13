@@ -128,7 +128,7 @@ export class OpenAICompatibleProvider {
     const decoder = new TextDecoder();
     let buffer = "";
     let usage: ProviderUsage | undefined;
-    let finishReason = "stop";
+    let finishReason: string | undefined;
     const toolCalls = new Map<number, { id: string; name: string; args: string }>();
 
     const consume = (line: string) => {
@@ -193,7 +193,9 @@ export class OpenAICompatibleProvider {
       // 保持参数字符串原样；宿主执行前必须 JSON.parse 并按工具 schema 校验。
       emit({ type: "tool-call", id: call.id, name: call.name, arguments: call.args || "{}" });
     }
-    const reason = FINISH_REASONS.has(finishReason) ? finishReason as "stop" | "length" | "tool-calls" | "content-filter" : "unknown";
+    if (!finishReason) throw Object.assign(new Error("上游连接结束但没有返回完成信号，回复未完成"), { code: "UPSTREAM_ERROR" });
+    const normalizedReason = finishReason === "tool_calls" ? "tool-calls" : finishReason === "content_filter" ? "content-filter" : finishReason;
+    const reason = FINISH_REASONS.has(normalizedReason) ? normalizedReason as "stop" | "length" | "tool-calls" | "content-filter" : "unknown";
     emit({ type: "finish", finishReason: reason, ...(usage ? { usage } : {}) });
     return { ...(usage ? { usage } : {}) };
   }

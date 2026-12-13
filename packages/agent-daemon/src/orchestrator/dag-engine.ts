@@ -25,10 +25,11 @@ import { resolveTaskTools } from "../plugin-runtime/task-tools.js";
 import { EphemeralAgentSwarm } from "./ephemeral-swarm.js";
 import {
   assessNodeOutput,
-  buildToolTranscript,
   describeNodeOutputProblem,
   isIntroOnlyOutput
 } from "./output-guards.js";
+import { StreamContinuationCapture } from "./stream-continuation.js";
+import { requiresWorkspaceChangeEvidence, snapshotWorkspace } from "./workspace-evidence.js";
 import { INTERACTIVE_CLARIFICATION_CONSTRAINT, isInteractiveClarificationPrompt } from "./prompt-intent.js";
 
 export interface RuntimeDagNode extends PlannedDagNode {
@@ -36,6 +37,9 @@ export interface RuntimeDagNode extends PlannedDagNode {
   output?: string;
   error?: string;
   retryCount: number;
+  recoveredBy?: string;
+  hadToolCall?: boolean;
+  toolEventsObservable?: boolean;
 }
 
 // 兼容既有引用（测试与外部调用从 dag-engine 直接取这个纯函数）。
@@ -44,11 +48,6 @@ export { isIntroOnlyOutput };
 const CONTINUATION_NUDGE =
   "你刚才只输出了开场白就停止了，没有调用任何工具，也没有给出实际结果。请立即使用可用工具实际执行本节点任务；" +
   "完成后给出完整结论（实际做了什么、验证了什么、还有哪些风险）。不要只回复打算做什么。";
-
-const FINALIZE_NUDGE =
-  "你刚才已经执行了上面的工具调用，但还没有产出本节点的最终交付物。请不要再调用任何工具，" +
-  "直接基于【工具调用记录】和已有上下文，写出满足【详细执行指令】交付要求的完整结论；" +
-  "记录里没有覆盖到的部分请明确标注「未验证」，不要编造。";
 
 /** 任务可访问的根目录：primary = 主目录（cwd / 工作树），extra = 附加根（各自独立 Git 仓库） */
 export interface TaskRoots {
@@ -182,6 +181,27 @@ export class MultiExpertDagOrchestrator {
     abortSignal?: AbortSignal,
     extraRoots: string[] = []
   ) {
+    // 访谈/盘问类 Skill（/grilling 等）必须单节点收口：多节点 DAG 的后续节点拿不到用户回答，
+    // 模型只能自问自答或跳过提问。这里不交给规划模型自由发挥。
+    if (isInteractiveClarificationPrompt(userPrompt)) {
+      if (forcedExpertId && !expertRegistry.getExpert(forcedExpertId)) {
+        throw new Error(`指定的专家不存在或已停用: ${forcedExpertId}`);
+      }
+      return {
+        goalSummary: "交互澄清：先向用户提出本轮问题，等待回答后再继续",
+        nodes: [
+          {
+            id: "step_1",
+            title: "向用户提问（本轮问题清单）",
+            expertId: forcedExpertId ?? DEFAULT_GENERAL_EXPERT_ID,
+            instruction: `${userPrompt}\n\n${INTERACTIVE_CLARIFICATION_CONSTRAINT}`,
+            dependsOn: [],
+            isVerificationStep: false
+          }
+        ]
+      };
+    }
+
     if (forcedExpertId) {
       const forcedExpert = expertRegistry.getExpert(forcedExpertId);
       if (!forcedExpert) {
@@ -198,24 +218,6 @@ export class MultiExpertDagOrchestrator {
             title: bot ? `${executorLabel}：执行任务` : `${forcedExpert.name}执行任务`,
             expertId: forcedExpertId,
             instruction: userPrompt,
-            dependsOn: [],
-            isVerificationStep: false
-          }
-        ]
-      };
-    }
-
-    // 访谈/盘问类 Skill（/grilling 等）必须单节点收口：多节点 DAG 的后续节点拿不到用户回答，
-    // 模型只能自问自答或跳过提问。这里不交给规划模型自由发挥。
-    if (isInteractiveClarificationPrompt(userPrompt)) {
-      return {
-        goalSummary: "交互澄清：先向用户提出本轮问题，等待回答后再继续",
-        nodes: [
-          {
-            id: "step_1",
-            title: "向用户提问（本轮问题清单）",
-            expertId: DEFAULT_GENERAL_EXPERT_ID,
-            instruction: `${userPrompt}\n\n${INTERACTIVE_CLARIFICATION_CONSTRAINT}`,
             dependsOn: [],
             isVerificationStep: false
           }
@@ -412,6 +414,9 @@ ${expertsCatalogText}
         executionContextPrefix = [executionContextPrefix, beforeToolsResult.promptPrefix].filter(Boolean).join("\n\n");
       }
       this.throwIfAborted(abortSignal);
+      const evidenceRoots = [workspaceRoot, ...extraRoots];
+      const evidenceBefore = requiresWorkspaceChangeEvidence(userPrompt)
+        ? await snapshotWorkspace(evidenceRoots, abortSignal) : undefined;
       const allSystemTools = this.hooks.getAllSystemTools({ primary: workspaceRoot, extra: extraRoots }, taskId, abortSignal);
       const normalizeToolNames = Boolean(modelSelection?.endpointId);
       const maxConcurrent = Math.max(4, engineSettings.get().execution.maxNodesPerTask * 2);
@@ -450,46 +455,53 @@ ${expertsCatalogText}
             .filter(Boolean)
             .join("\n\n");
 
-          const stream = modelPool.streamWithFallback({
-            traceId: taskId,
-            expertId: agent.id,
-            tier: "coding",
-            preferredModelId: modelSelection?.preferredModelId,
-            logicalModelId: modelSelection?.logicalModelId ?? (modelSelection?.endpointId?.startsWith("provider:")
-              ? modelSelection.endpointId
-              : undefined),
-            strict: modelSelection?.strict,
-            endpointId: modelSelection?.strict === false ? undefined : modelSelection?.endpointId,
-            actualModelName: modelSelection?.strict === false ? undefined : modelSelection?.actualModelName,
-            source: modelSelection?.source,
-            temperature: 0.2,
-            cwd: workspaceRoot,
-            allowWrite: true,
-            system: subSystem,
-            prompt: subPrompt,
-            tools,
-            maxSteps: daemonConfig.taskNodeMaxSteps,
-            abortSignal: subSignal
-          });
-
+          const messages: CoreMessage[] = [{ role: "user", content: subPrompt }];
           let fullOutput = "";
-          let subFinishReason: string | undefined;
-          for await (const part of stream.fullStream) {
-            if (part.type === "error") {
-              throw part.error instanceof Error ? part.error : new Error(String(part.error));
+          let lastInputTokens: number | undefined;
+          let route: { endpointId: string; logicalModelId: string } | undefined;
+          let ordinaryContinuations = 0;
+          const maxToolSegments = daemonConfig.taskNodeMaxSteps * 4;
+          for (let segment = 0; segment < maxToolSegments; segment++) {
+            const capture = new StreamContinuationCapture();
+            const stream = modelPool.streamWithFallback({
+              traceId: taskId, expertId: agent.id, tier: "coding",
+              preferredModelId: route?.logicalModelId ?? modelSelection?.preferredModelId,
+              logicalModelId: route?.logicalModelId ?? modelSelection?.logicalModelId ?? (modelSelection?.endpointId?.startsWith("provider:") ? modelSelection.endpointId : undefined),
+              strict: route ? true : modelSelection?.strict,
+              endpointId: route?.endpointId ?? (modelSelection?.strict === false ? undefined : modelSelection?.endpointId),
+              actualModelName: route || modelSelection?.strict === false ? undefined : modelSelection?.actualModelName,
+              source: route ? undefined : modelSelection?.source,
+              onRoute: (info) => { route = info; },
+              temperature: 0.2, cwd: workspaceRoot, allowWrite: true, system: subSystem, messages, tools,
+              maxSteps: daemonConfig.taskNodeMaxSteps, contextManagedSteps: true, lastInputTokens,
+              onContextCompacted: () => { lastInputTokens = undefined; }, abortSignal: subSignal
+            });
+            let finishReason: string | undefined;
+            let finished = false;
+            for await (const part of stream.fullStream) {
+              if (part.type === "error") throw part.error instanceof Error ? part.error : new Error(String(part.error));
+              if (part.type === "tool-call") capture.addCall(part.toolCallId, part.toolName, part.args);
+              if (part.type === "tool-result") capture.addResult(part.toolCallId, part.toolName, part.result);
+              if (part.type === "step-finish") capture.finishStep(true);
+              if (part.type === "finish") {
+                finished = true;
+                if ("finishReason" in part && typeof part.finishReason === "string") finishReason = part.finishReason;
+                if (part.usage && typeof part.usage === "object" && typeof part.usage.promptTokens === "number") lastInputTokens = part.usage.promptTokens;
+              }
+              if (part.type === "text-delta" && typeof part.textDelta === "string") { fullOutput += part.textDelta; capture.addText(part.textDelta); }
             }
-            if (part.type === "finish" && "finishReason" in part && typeof part.finishReason === "string") {
-              subFinishReason = part.finishReason;
+            capture.finishStep();
+            if (!finished) throw new Error(`子 Agent「${agent.name}」连接中断，无法确认完成`);
+            if ((finishReason === "tool-calls" || finishReason === "length") && segment + 1 < maxToolSegments) {
+              if (!capture.safe || (finishReason === "tool-calls" && !capture.lastStepHadTools)) throw new Error("子 Agent 工具结果不完整，禁止重放");
+              if (finishReason === "length" && ++ordinaryContinuations > 3) throw new Error("子 Agent 输出多次截断，未完成");
+              messages.push(...capture.messages, { role: "user", content: "请根据现有工具结果继续完成任务，不要重复执行已有或结果不明的操作。" });
+              continue;
             }
-            if (part.type === "text-delta") {
-              fullOutput += part.textDelta;
-            }
+            if (!assessNodeOutput(capture.lastText, { finishReason }).ok) throw new Error(`子 Agent「${agent.name}」未产出有效结果或已达到执行上限`);
+            return fullOutput;
           }
-          if (!assessNodeOutput(fullOutput, { finishReason: subFinishReason }).ok) {
-            // 子 Agent 空转不能当完成：明确失败，让主控看到并重派，而不是把空结果当成前置产出。
-            throw new Error(`子 Agent「${agent.name}」未产出有效结果（只有开场白、空内容或步数耗尽），请重试或拆小任务`);
-          }
-          return fullOutput;
+          throw new Error(`子 Agent「${agent.name}」达到执行上限，未完成`);
         }
       });
       // 节点级并发上限：依赖就绪的节点超过上限时排队获取许可
@@ -501,9 +513,11 @@ ${expertsCatalogText}
         const pendingNodes = allNodes.filter((n) => n.status === "pending");
         if (pendingNodes.length === 0) break;
 
-        const readyNodes = pendingNodes.filter((node) =>
-          node.dependsOn.every((depId) => nodeMap.get(depId)?.status === "completed")
-        );
+        const dependencySucceeded = (id: string): boolean => {
+          const dependency = nodeMap.get(id);
+          return dependency?.status === "completed" || Boolean(dependency?.recoveredBy && nodeMap.get(dependency.recoveredBy)?.status === "completed");
+        };
+        const readyNodes = pendingNodes.filter((node) => node.dependsOn.every(dependencySucceeded));
 
         if (readyNodes.length === 0) {
           for (const blocked of pendingNodes) {
@@ -530,24 +544,46 @@ ${expertsCatalogText}
         );
       }
 
-      // 本轮结算语义（对齐 Orca：报告里有问题也算成功，但「什么都没跑成」必须算失败）：
-      // 全部节点失败（含自愈终止）时抛错，让上层把本轮标记为 failed，而不是被汇总节点伪装成 completed。
+      // Any unrecovered failure means the requested workflow did not complete.
+      // A successful repair counts only when its explicit re-verification succeeded.
       const workNodes = Array.from(nodeMap.values());
-      const succeeded = workNodes.filter((n) => n.status === "completed").length;
-      const failed = workNodes.filter((n) => n.status === "failed").length;
-      if (workNodes.length > 0 && succeeded === 0 && failed > 0) {
+      const failed = workNodes.filter((node) => node.status === "failed" &&
+        !(node.recoveredBy && nodeMap.get(node.recoveredBy)?.status === "completed"));
+      if (failed.length > 0) {
         this.hooks.broadcast({
-          type: "dag.node_update",
-          taskId,
-          nodeId: nid("orchestrator-failed"),
-          expertId: "system-orchestrator",
-          title: "本轮失败",
-          status: "failed",
-          outputChunk: `\n❌ [本轮全部节点失败] ${failed} 个节点失败、0 个成功\n`
+          type: "dag.node_update", taskId, nodeId: nid("orchestrator-failed"),
+          expertId: "system-orchestrator", title: "本轮未完成", status: "failed",
+          outputChunk: `\n❌ [本轮未完成] ${failed.length} 个节点失败或被跳过：${failed.map((n) => n.title).join("、")}\n`
         });
-        throw new Error(`本轮全部节点执行失败（${failed} 个失败，0 个成功）`);
+        throw new Error(`本轮存在未完成节点（${failed.length} 个）：${failed.map((n) => n.title).join("、")}`);
       }
 
+      if (evidenceBefore) {
+        let evidenceAfter = await snapshotWorkspace(evidenceRoots, abortSignal);
+        if (!evidenceBefore.ok || !evidenceAfter.ok) {
+          throw new Error("无法核验本轮工作区的文件改动（目录不可读或超过核验上限），未将任务标记为完成；请检查工作区后重试");
+        }
+        if (evidenceBefore.digest === evidenceAfter.digest && workNodes.every((node) => node.toolEventsObservable === true && !node.hadToolCall)) {
+          // Only retry when no tool was called at all: never replay a potentially
+          // side-effecting call after an ambiguous outcome.
+          const priorOutput = workNodes.map((node) => `【${node.title}】${node.output ?? ""}`).join("\n").slice(-8000);
+          const retry: RuntimeDagNode = {
+            id: nid("delivery_retry"), title: "继续执行并交付实际修改", expertId: forcedExpertId ?? workNodes[0]?.expertId ?? DEFAULT_GENERAL_EXPERT_ID,
+            instruction: `原始任务：${userPrompt}\n\n此前的输出：${priorOutput}\n\n系统未观察到本轮文件改动且没有任何工具调用。请实际使用可用工具完成用户要求，不要只输出计划。如果需求已满足或缺少权限，请明确给出证据或需要用户确认的事项，不得虚报完成。`,
+            dependsOn: [], isVerificationStep: false, status: "pending", retryCount: 0
+          };
+          nodeMap.set(retry.id, retry);
+          this.emitNodeStatus(taskId, retry, "\n↪ [继续执行] 本轮没有工具调用或实际改动，将在原权限范围内再尝试一次。\n");
+          await this.runSingleExpertNode(taskId, retry, nodeMap, workspaceRoot, allSystemTools, modelSelection, abortSignal, extraRoots, executionContextPrefix, swarm);
+          this.throwIfAborted(abortSignal);
+          if (retry.status !== "completed") throw new Error("尝试继续执行后仍未完成，请检查节点错误和权限");
+          evidenceAfter = await snapshotWorkspace(evidenceRoots, abortSignal);
+          if (!evidenceAfter.ok) throw new Error("继续执行后无法核验工作区改动，未将任务标记为完成");
+        }
+        if (evidenceBefore.digest === evidenceAfter.digest) {
+          throw new Error("未检测到本轮工作区的文件改动，不能仅凭文字标记任务完成；若原代码已满足需求，请提供检查证据并与用户确认");
+        }
+      }
       this.hooks.broadcast({
         type: "dag.node_update",
         taskId,
@@ -664,7 +700,9 @@ ${expertsCatalogText}
 
     const upstreamContext = node.dependsOn
       .map((depId) => {
-        const dep = nodeMap.get(depId);
+        const original = nodeMap.get(depId);
+        const dep = original?.recoveredBy && nodeMap.get(original.recoveredBy)?.status === "completed"
+          ? nodeMap.get(original.recoveredBy) : original;
         return dep ? `### 前置节点 [${dep.id} - ${dep.title}] 产出结果:\n${dep.output || "(无输出)"}` : "";
       })
       .filter(Boolean)
@@ -730,14 +768,22 @@ ${expertsCatalogText}
 
     try {
       let fullOutput = "";
-      let sawToolCall = false;
       let finishReason: string | undefined;
-      const toolTranscript: Array<{ toolName: string; output: string }> = [];
+      let finalText = "";
       const messages: CoreMessage[] = [{ role: "user", content: promptWithContext }];
-      const maxContinuations = 1;
+      const route: { current?: { endpointId: string; logicalModelId: string } } = {};
+      // Bound runaway tasks while allowing 4 full tool-budget segments, preserving context.
+      const maxContinuations = 3;
       const maxSteps = daemonConfig.taskNodeMaxSteps;
+      let ordinaryContinuations = 0;
+      let toolContinuations = 0;
+      let lastInputTokens: number | undefined;
 
       for (let attempt = 0; ; attempt++) {
+      let sawToolCall = false;
+      let sawFinish = false;
+      finishReason = undefined;
+      const capture = new StreamContinuationCapture();
       const stream = modelPool.streamWithFallback({
         traceId: taskId,
         expertId: expert.id,
@@ -746,11 +792,13 @@ ${expertsCatalogText}
         logicalModelId: modelSelection?.logicalModelId ?? (modelSelection?.endpointId?.startsWith("provider:")
           ? modelSelection.endpointId
           : undefined),
-        strict: modelSelection?.strict,
+        strict: attempt > 0 && route.current ? true : modelSelection?.strict,
         // Auto 不锁定首选物理通道；手动选择仍由 endpointId 严格限定。
-        endpointId: modelSelection?.strict === false ? undefined : modelSelection?.endpointId,
+        endpointId: attempt > 0 && route.current ? route.current.endpointId : modelSelection?.strict === false ? undefined : modelSelection?.endpointId,
         actualModelName: modelSelection?.strict === false ? undefined : modelSelection?.actualModelName,
         source: modelSelection?.source,
+        ...(attempt > 0 && route.current ? { logicalModelId: route.current.logicalModelId, preferredModelId: route.current.logicalModelId, source: undefined, actualModelName: undefined } : {}),
+        onRoute: (info) => { route.current = info; node.toolEventsObservable = info.toolEventsObservable === true; },
         cwd: workspaceRoot,
         allowWrite: hasCapability(expert, "code") || hasCapability(expert, "terminal"),
         temperature: expert.modelPreference.temperature,
@@ -758,6 +806,12 @@ ${expertsCatalogText}
         messages,
         tools,
         maxSteps,
+        contextManagedSteps: true,
+        lastInputTokens,
+        onContextCompacted: () => {
+          lastInputTokens = undefined;
+          this.emitNodeStatus(taskId, node, "\n🗜️ [上下文已压缩] 保留任务目标、近期步骤及工具记录后继续执行。\n");
+        },
         abortSignal
       });
 
@@ -835,6 +889,8 @@ ${expertsCatalogText}
           }
           if (part.type === "tool-call" && "toolName" in part && typeof part.toolName === "string") {
             sawToolCall = true;
+            node.hadToolCall = true;
+            capture.addCall("toolCallId" in part ? part.toolCallId : undefined, part.toolName, "args" in part ? part.args : undefined);
             flushBuffers();
             const toolArgs = "args" in part ? part.args : undefined;
             const toolCallId = "toolCallId" in part && typeof part.toolCallId === "string" ? part.toolCallId : undefined;
@@ -857,19 +913,13 @@ ${expertsCatalogText}
             const resultPart = part as unknown as { toolCallId?: unknown; toolName?: unknown; result?: unknown };
             const toolCallId = typeof resultPart.toolCallId === "string" ? resultPart.toolCallId : "";
             const result = resultPart.result;
-            if (typeof resultPart.toolName === "string" && result !== undefined) {
-              let rendered: string;
-              try {
-                rendered = typeof result === "string" ? result : JSON.stringify(result);
-              } catch {
-                rendered = String(result);
-              }
-              toolTranscript.push({ toolName: resultPart.toolName, output: rendered.slice(0, 8_000) });
-            }
+            capture.addResult(resultPart.toolCallId, resultPart.toolName, result);
             if (toolCallId) {
               const failed = Boolean(
                 result && typeof result === "object" &&
-                ((result as Record<string, unknown>).isError === true || typeof (result as Record<string, unknown>).error === "string")
+                ((result as Record<string, unknown>).isError === true || typeof (result as Record<string, unknown>).error === "string" ||
+                  (typeof (result as Record<string, unknown>).exitCode === "number" && (result as Record<string, unknown>).exitCode !== 0) ||
+                  ["rejected", "conflict", "cancelled", "failed"].includes(String((result as Record<string, unknown>).status)))
               );
               this.hooks.broadcast({
                 type: "dag.node_update",
@@ -885,8 +935,14 @@ ${expertsCatalogText}
             }
             continue;
           }
-          if (part.type === "finish" && "finishReason" in part && typeof part.finishReason === "string") {
-            finishReason = part.finishReason;
+          if (part.type === "step-finish") {
+            capture.finishStep(true);
+            continue;
+          }
+          if (part.type === "finish") {
+            sawFinish = true;
+            if ("finishReason" in part && typeof part.finishReason === "string") finishReason = part.finishReason;
+            if (part.usage && typeof part.usage === "object" && typeof part.usage.promptTokens === "number") lastInputTokens = part.usage.promptTokens;
             continue;
           }
           if (part.type !== "text-delta") continue;
@@ -903,6 +959,7 @@ ${expertsCatalogText}
           }
           if (split.text) {
             fullOutput += split.text;
+            capture.addText(split.text);
             flushThinking();
             pendingText += split.text;
             if (pendingText.length >= 256) {
@@ -917,48 +974,36 @@ ${expertsCatalogText}
         if (tail.thinking) pendingThinking += tail.thinking;
         if (tail.text) {
           fullOutput += tail.text;
+          capture.addText(tail.text);
           pendingText += tail.text;
         }
       } finally {
         flushBuffers();
       }
 
-        // 只输出开场白就停止（未调用任何工具、无实际结论）时，追加引导让模型真正执行并给出完整结果，避免「假完成」
-        const introOnlyStop =
-          !sawToolCall &&
-          toolNames.length > 0 &&
-          attempt < maxContinuations &&
-          !abortSignal?.aborted &&
-          isIntroOnlyOutput(fullOutput);
-        if (introOnlyStop) {
-          messages.push({ role: "assistant", content: fullOutput });
-          messages.push({ role: "user", content: CONTINUATION_NUDGE });
+        capture.finishStep();
+        if (!sawFinish) finishReason = "interrupted";
+        finalText = capture.lastText;
+        const introOnlyStop = node.toolEventsObservable === true && !sawToolCall && toolNames.length > 0 && isIntroOnlyOutput(finalText);
+        const truncated = finishReason === "tool-calls" || finishReason === "length";
+        const canContinue = finishReason === "tool-calls"
+          ? toolContinuations < maxSteps * 4 - 1
+          : ordinaryContinuations < maxContinuations;
+        if ((truncated || introOnlyStop) && canContinue && !abortSignal?.aborted) {
+          if (finishReason === "tool-calls") toolContinuations++; else ordinaryContinuations++;
+          // Never reconstruct incomplete tool pairs: retrying them could repeat a side effect.
+          if (!capture.safe || (finishReason === "tool-calls" && !capture.lastStepHadTools)) break;
+          messages.push(...capture.messages);
+          messages.push({ role: "user", content: introOnlyStop ? CONTINUATION_NUDGE :
+            "上一次输出或工具步数达到本段上限。请根据已有工具结果从中断处继续完成原任务；不要重复已完成的有副作用操作。完成后报告真实结果与验证情况。" });
+          this.emitNodeStatus(taskId, node, `\n↪ [继续执行 ${node.id}] 本段达到模型限制，保留上下文继续执行（${finishReason === "tool-calls" ? toolContinuations : ordinaryContinuations}/${finishReason === "tool-calls" ? maxSteps * 4 - 1 : maxContinuations}）。\n`);
           continue;
         }
         break;
       }
 
-      // 步数/长度耗尽或只有开场白：模型已经做完调查却没有落结论，先做一次「禁用工具的收尾」，
-      // 用已捕获的工具调用记录补出交付物；收尾后仍无内容则显式失败，绝不伪装成完成。
-      let assessment = assessNodeOutput(fullOutput, { finishReason });
-      if (!assessment.ok && !abortSignal?.aborted) {
-        const finalized = await this.finalizeNodeOutput({
-          taskId,
-          node,
-          expert,
-          systemPrompt,
-          promptWithContext,
-          partialOutput: fullOutput,
-          transcript: buildToolTranscript(toolTranscript),
-          modelSelection,
-          abortSignal
-        });
-        if (finalized.trim()) {
-          fullOutput = `${fullOutput.trim()}\n\n${finalized.trim()}`.trim();
-          // 以「收尾产出」单独判定：拼接后仍以上一句开场白开头，长度短时会被误判为空转。
-          assessment = assessNodeOutput(finalized);
-        }
-      }
+      // A generated summary is not proof that an implementation or verification happened.
+      const assessment = assessNodeOutput(finalText, { finishReason });
       if (!assessment.ok) {
         node.status = "failed";
         node.output = fullOutput;
@@ -971,11 +1016,11 @@ ${expertsCatalogText}
         return;
       }
 
-      const verifyFailed = node.isVerificationStep && fullOutput.includes("[VERIFY_FAILED]");
+      const verifyFailed = node.isVerificationStep && (!finalText.includes("[VERIFY_PASSED]") || finalText.includes("[VERIFY_FAILED]"));
       if (verifyFailed) {
         node.status = "failed";
         node.output = fullOutput;
-        this.emitNodeStatus(taskId, node, `\n⚠️ [验证未通过] 节点 ${node.id} 检测到错误，准备触发自动修复循环...\n`);
+        this.emitNodeStatus(taskId, node, `\n⚠️ [验证未通过] 节点 ${node.id} 未明确通过验证，准备触发自动修复循环...\n`);
         this.spawnAutoFixLoop(taskId, node, fullOutput, nodeMap);
         return;
       }
@@ -994,120 +1039,6 @@ ${expertsCatalogText}
       this.emitNodeStatus(taskId, node, `\n❌ [节点执行异常 ${node.id}] ${String(err)}\n`);
       this.spawnAutoFixLoop(taskId, node, String(err), nodeMap);
     }
-  }
-
-  /**
-   * 收尾补救：节点在工具步数上限内跑完调查、却没写结论时，用一次「禁用工具」的调用，
-   * 把已捕获的工具调用记录喂回模型，逼它产出交付物。失败不抛错，交给上层统一判空。
-   */
-  private async finalizeNodeOutput(params: {
-    taskId: string;
-    node: RuntimeDagNode;
-    expert: ExpertConfig;
-    systemPrompt: string;
-    promptWithContext: string;
-    partialOutput: string;
-    transcript: string;
-    modelSelection?: TaskModelSelection;
-    abortSignal?: AbortSignal;
-  }): Promise<string> {
-    const { taskId, node, expert, systemPrompt, promptWithContext, partialOutput, transcript, modelSelection, abortSignal } = params;
-    this.emitNodeStatus(taskId, node, `\n🩹 [节点收尾 ${node.id}] 已触达步数/长度上限，正在基于工具记录补写交付物…\n`);
-    let text = "";
-    try {
-      const stream = modelPool.streamWithFallback({
-        traceId: taskId,
-        expertId: expert.id,
-        tier: expert.modelPreference.tier,
-        preferredModelId: modelSelection?.preferredModelId ?? expert.modelPreference.preferredModelId,
-        logicalModelId: modelSelection?.logicalModelId ?? (modelSelection?.endpointId?.startsWith("provider:")
-          ? modelSelection.endpointId
-          : undefined),
-        strict: modelSelection?.strict,
-        endpointId: modelSelection?.strict === false ? undefined : modelSelection?.endpointId,
-        actualModelName: modelSelection?.strict === false ? undefined : modelSelection?.actualModelName,
-        source: modelSelection?.source,
-        temperature: expert.modelPreference.temperature,
-        system: `${systemPrompt}\n\n【收尾模式】本轮禁止调用任何工具，只输出最终交付物。`,
-        messages: [
-          { role: "user", content: promptWithContext },
-          { role: "assistant", content: partialOutput.trim() || "（已执行工具调用，但还没有输出结论）" },
-          {
-            role: "user",
-            content: `【已完成工具调用记录（自动摘录，按时间顺序，可能被截断）】\n${transcript || "(无工具调用记录)"}\n\n${FINALIZE_NUDGE}`
-          }
-        ],
-        maxSteps: 1,
-        abortSignal
-      });
-      let pendingText = "";
-      let pendingThinking = "";
-      let flushTimer: NodeJS.Timeout | null = null;
-      const splitter = new ThinkStreamSplitter();
-      const flush = () => {
-        if (flushTimer) {
-          clearTimeout(flushTimer);
-          flushTimer = null;
-        }
-        if (pendingThinking) {
-          this.hooks.broadcast({
-            type: "dag.node_update",
-            taskId,
-            nodeId: node.id,
-            expertId: expert.id,
-            title: node.title,
-            status: "running",
-            thinkingChunk: pendingThinking
-          });
-          pendingThinking = "";
-        }
-        if (pendingText) {
-          this.hooks.broadcast({
-            type: "dag.node_update",
-            taskId,
-            nodeId: node.id,
-            expertId: expert.id,
-            title: node.title,
-            status: "running",
-            chunkKind: "text",
-            outputChunk: pendingText
-          });
-          pendingText = "";
-        }
-      };
-      try {
-        for await (const part of stream.fullStream) {
-          if (part.type === "error") {
-            throw part.error instanceof Error ? part.error : new Error(String(part.error));
-          }
-          if (part.type === "reasoning" && "textDelta" in part && typeof part.textDelta === "string") {
-            pendingThinking += part.textDelta;
-          } else if (part.type === "text-delta") {
-            const split = splitter.push(part.textDelta);
-            if (split.thinking) pendingThinking += split.thinking;
-            if (split.text) {
-              text += split.text;
-              pendingText += split.text;
-            }
-          }
-          if (pendingThinking.length + pendingText.length >= 256 && !flushTimer) {
-            flushTimer = setTimeout(flush, 50);
-          }
-        }
-        const tail = splitter.flush();
-        if (tail.thinking) pendingThinking += tail.thinking;
-        if (tail.text) {
-          text += tail.text;
-          pendingText += tail.text;
-        }
-      } finally {
-        flush();
-      }
-    } catch (err) {
-      this.emitNodeStatus(taskId, node, `\n⚠️ [节点收尾失败 ${node.id}] ${String(err)}\n`);
-      return text;
-    }
-    return text;
   }
 
   private spawnAutoFixLoop(
@@ -1179,6 +1110,7 @@ ${expertsCatalogText}
       retryCount: failedNode.retryCount + 1
     };
 
+    failedNode.recoveredBy = reverifyNodeId;
     nodeMap.set(fixNodeId, fixNode);
     nodeMap.set(reverifyNodeId, reverifyNode);
 

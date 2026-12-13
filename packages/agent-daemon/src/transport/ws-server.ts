@@ -149,6 +149,7 @@ import {
 import { BOT_TEMPLATES, buildBotFirstRunRules, buildStructuredSoul, findBotTemplate } from "../system/bot-templates.js";
 import { GROUP_BOARD_PROMPT_MARK, buildGroupBoardPrompt, createGroupBoardTools } from "../system/group-board.js";
 import { buildDirectives } from "../system/directives.js";
+import { continueTextStream } from "../model-pool/text-continuation.js";
 import { ThinkStreamSplitter } from "../model-pool/think-stream.js";
 import { createEntry, deleteEntry, listDir, openExternal, readFile, renameEntry, writeFile } from "../system/fs-ops.js";
 import { buildAccountOverview } from "../system/account.js";
@@ -271,7 +272,7 @@ const BOT_CHAT_SYSTEM_PROMPT = [
 
 const GROUP_CHAT_SYSTEM_PROMPT = [
   "你正在一个多 Bot 协作群聊中参与讨论。请严格立足你的角色（SOUL.md）发言：",
-  "- 先仔细阅读【当前项目工作区概览】与【群聊上下文】中其他成员的完整契约与观点，严格基于真实项目目录与技术栈作答，禁止编造不存在的接口或路径。",
+  "- 先仔细阅读【当前项目工作区概览】与群聊历史中其他成员的契约与观点，严格基于真实项目目录与技术栈作答，禁止编造不存在的接口或路径。",
   "- 回复采用清晰的 Markdown 排版（简短标题、要点列表、必要时表格），直接给出总结好的结论与建议，简洁精炼，不重复他人已说过的内容。",
   "- 需要真正修改代码或运行命令时，明确提示用户切换到「并行派活」模式或 @ 你派发任务。",
   "- 不要伪造其他成员的发言，只以你自己的身份回复。"
@@ -1451,8 +1452,8 @@ export class DaemonControlHub {
     let routed: { endpointId: string; logicalModelId: string } | null = null;
     let assistantText = "";
     try {
-      // 从 DB 重建上下文（最近 40 条），图片以多模态 parts 传给视觉通道。
-      const history = daemonDb.getChatMessages(sessionId, 40);
+      // 原始历史保留在 DB；模型窗口不足时由上下文管理器摘要，而不是静默丢弃 40 条以前的消息。
+      const history = daemonDb.getChatMessages(sessionId, -1);
       const messages: CoreMessage[] = history.map((m) => {
         if (m.role === "user" && m.images?.length) {
           return {
@@ -1471,14 +1472,15 @@ export class DaemonControlHub {
       });
       const hasImages = history.some((m) => m.images && m.images.length > 0);
 
-      const result = modelPool.streamWithFallback({
+      const startStream = (continuationMessages: CoreMessage[]) => modelPool.streamWithFallback({
         traceId: chatId,
         expertId: options.bot?.expert_id ?? options.expertId ?? "user-chat",
         tier: options.modelSelection?.strict && options.modelSelection.preferredModelId ? undefined : hasImages ? "vision" : "fast",
         ...options.modelSelection,
+        ...(routed ? { endpointId: routed.endpointId, logicalModelId: routed.logicalModelId, preferredModelId: routed.logicalModelId, source: undefined, actualModelName: undefined, strict: true } : {}),
         temperature: options.temperature,
         system: options.system,
-        messages,
+        messages: continuationMessages,
         abortSignal: controller.signal,
         ephemeral: false,
         ociraSessionId: sessionId,
@@ -1487,14 +1489,14 @@ export class DaemonControlHub {
         onRoute: (info) => {
           routed = info;
         }
-      });
+      }).fullStream;
 
       // 消费 fullStream 而非 textStream：ai v4 的 textStream 会吞掉错误导致请求永不收敛，
       // fullStream 的 error part 可显式抛出，finish part 携带真实 usage
       let usageInfo: { promptTokens?: number; completionTokens?: number } | undefined;
       const thinkSplitter = new ThinkStreamSplitter();
-      for await (const part of result.fullStream) {
-        if (part.type === "text-delta") {
+      for await (const part of continueTextStream(messages, startStream, controller.signal)) {
+        if (part.type === "text-delta" && typeof part.textDelta === "string") {
           const split = thinkSplitter.push(part.textDelta);
           if (split.thinking) {
             this.sendTo(ws, { type: "chat.thinking", ...ids, delta: split.thinking });
@@ -1554,6 +1556,8 @@ export class DaemonControlHub {
           fellBack: false
         });
       } else {
+        // Keep already generated content visible and recoverable on interruption.
+        if (assistantText.trim()) daemonDb.appendChatMessage({ sessionId, role: "assistant", content: `${assistantText.trim()}\n\n（回复中断，内容未完成）` });
         this.sendTo(ws, { type: "chat.error", ...ids, message: err instanceof Error ? err.message : String(err) });
       }
     } finally {
@@ -1580,8 +1584,17 @@ export class DaemonControlHub {
   }) {
     this.keepAwake.acquire();
     try {
-      const groupCtx = buildBotGroupContext(options.groupId, options.projectPath);
+      const groupCtx = buildBotGroupContext(options.groupId, options.projectPath, false);
       const userPrompt = [options.replyQuote, options.userContent].filter(Boolean).join("\n\n");
+      const groupNames = new Map(daemonDb.listBots().map((bot) => [bot.id, bot.name]));
+      const groupHistory: CoreMessage[] = daemonDb.getGroupMessages(options.groupId, -1)
+        .filter((message) => message.id < options.replyToId && (message.kind === "text" || message.kind === "result") && !(message.sender === "system" && message.meta?.taskSessionBatch === true))
+        .map((message): CoreMessage => {
+          const author = message.sender === "user" ? "用户" : groupNames.get(message.botId ?? "") ?? "系统";
+          const body = message.kind === "result" && typeof message.meta?.result === "string" ? message.meta.result
+            : message.kind === "result" && typeof message.meta?.error === "string" ? `执行失败：${message.meta.error}` : message.content;
+          return { role: message.sender === "user" ? "user" : "assistant", content: `【${author}】${body}` };
+        });
       // 并发唤醒所有目标 Bot，实时流式推送思考过程与正文，避免排队阻塞
       await Promise.all(
         options.targets.map(async (bot) => {
@@ -1607,6 +1620,7 @@ export class DaemonControlHub {
           let replyText = "";
           let thinkingText = "";
           let routedModelId = "";
+          let routedEndpointId = "";
           const thinkSplitter = new ThinkStreamSplitter();
           try {
             const roleDirective = `【并发群聊分工提醒】你是群内成员「${freshBot.name}」。请严格基于你的身份与职责视角并发作答，聚焦你最擅长的部分，不要机械复读其他成员的视角。`;
@@ -1623,17 +1637,20 @@ export class DaemonControlHub {
               .filter(Boolean)
               .join("\n\n");
 
-            const result = modelPool.streamWithFallback({
+            const messages: CoreMessage[] = [...groupHistory, { role: "user", content: userPrompt }];
+            const startStream = (continuationMessages: CoreMessage[]) => modelPool.streamWithFallback({
               traceId: `grpchat_${randomUUID().slice(0, 8)}`,
               expertId: freshBot.expert_id,
               tier: "fast",
               ...modelPool.selectBotModel(freshBot.preferred_model_id),
+              ...(routedEndpointId ? { endpointId: routedEndpointId, logicalModelId: routedModelId, preferredModelId: routedModelId, source: undefined, actualModelName: undefined, strict: true } : {}),
               system,
-              messages: [{ role: "user", content: userPrompt }],
+              messages: continuationMessages,
               onRoute: (info) => {
                 routedModelId = info.logicalModelId;
+                routedEndpointId = info.endpointId;
               }
-            });
+            }).fullStream;
 
             const emitThinking = (delta: string) => {
               if (!delta) return;
@@ -1668,8 +1685,8 @@ export class DaemonControlHub {
               });
             };
 
-            for await (const part of result.fullStream) {
-              if (part.type === "text-delta") {
+            for await (const part of continueTextStream(messages, startStream)) {
+              if (part.type === "text-delta" && typeof part.textDelta === "string") {
                 const split = thinkSplitter.push(part.textDelta);
                 emitThinking(split.thinking);
                 emitText(split.text);
@@ -1716,6 +1733,14 @@ export class DaemonControlHub {
             this.emit({ type: "group.member_status", groupId: options.groupId, botId: freshBot.id, taskId: null, status: "completed" });
           } catch (err) {
             const errMsg = err instanceof Error ? err.message : String(err);
+            if (replyText.trim()) {
+              const partial = daemonDb.appendGroupMessage({
+                groupId: options.groupId, sender: "bot", botId: freshBot.id, kind: "text",
+                content: `${replyText.trim()}\n\n（回复中断，内容未完成）`, taskId: null,
+                meta: { mode: "chat", modelId: routedModelId || undefined, replyToId: options.replyToId, incomplete: true }
+              });
+              this.emit({ type: "group.message", groupId: options.groupId, message: partial });
+            }
             this.emit({
               type: "group.chat_stream",
               groupId: options.groupId,

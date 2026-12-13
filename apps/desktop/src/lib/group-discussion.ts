@@ -104,7 +104,7 @@ export function buildDiscussionGroups({
     if (replyToId === undefined || !error || !userMessages.has(replyToId)) continue;
     const bucket = ensureBucket(replyToId);
     const current = bucket.get(m.botId);
-    if (!current?.message) {
+    if (!current?.message || current.message.meta?.incomplete === true) {
       bucket.set(m.botId, { ...current, error, errorMessage: m });
     }
   }
@@ -139,7 +139,7 @@ export function buildDiscussionGroups({
         return {
           botId,
           botName: bots.get(botId)?.name ?? "机器人",
-          status: message ? ("completed" as const) : entry.error ? ("failed" as const) : ("streaming" as const),
+          status: message?.meta?.incomplete === true || entry.error ? ("failed" as const) : message ? ("completed" as const) : ("streaming" as const),
           content: message?.content ?? stream?.content ?? "",
           thinking: metaString(message, "thinking") ?? stream?.thinking ?? "",
           thinkingDurationMs: metaNumber(message, "thinkingDurationMs") ?? stream?.thinkingDurationMs,
