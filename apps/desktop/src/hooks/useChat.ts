@@ -24,6 +24,16 @@ interface ChatTurn {
   cancelRequested?: boolean;
 }
 
+export interface QueuedChatMessage {
+  id: string;
+  text: string;
+  images: string[];
+  preferredModelId?: string;
+  expertId?: string;
+  options?: { retry?: boolean; summonedBotId?: string; skillIds?: string[] };
+  createdAt: number;
+}
+
 type PendingTurn = ChatTurn | { kind: "task"; taskStateChanged: boolean };
 
 const TASK_STATE_EVENTS = new Set(["task.queued", "task.started", "task.finished", "approval.required", "approval.resolved"]);
@@ -38,6 +48,7 @@ export function useChat(enabled: boolean, botId?: string) {
   const [sessions, setSessions] = useState<ChatSessionInfo[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
   const [messages, setMessages] = useState<ChatMessageView[]>([]);
+  const [queuedMessages, setQueuedMessages] = useState<QueuedChatMessage[]>([]);
   const [sending, setSending] = useState<"chat" | "task" | null>(null);
   const [thinking, setThinking] = useState("");
   const [turnStartedAt, setTurnStartedAt] = useState<number | null>(null);
@@ -57,6 +68,10 @@ export function useChat(enabled: boolean, botId?: string) {
   const historyVersion = useRef(0);
   const messagesRef = useRef(messages);
   messagesRef.current = messages;
+  const queuedRef = useRef(queuedMessages);
+  queuedRef.current = queuedMessages;
+  const immediateNextRef = useRef<QueuedChatMessage | null>(null);
+  const sendNowRef = useRef<((item: QueuedChatMessage) => Promise<boolean>) | null>(null);
 
   const setSession = useCallback((sessionId: string | null) => {
     activeIdRef.current = sessionId;
@@ -178,6 +193,8 @@ export function useChat(enabled: boolean, botId?: string) {
     if (pending.current) return;
     setSession(sessionId);
     setMessages([]);
+    setQueuedMessages([]);
+    immediateNextRef.current = null;
     setThinking("");
     thinkingStartRef.current = null;
     setTurnStartedAt(null);
@@ -191,6 +208,8 @@ export function useChat(enabled: boolean, botId?: string) {
     historyVersion.current += 1;
     setSession(null);
     setMessages([]);
+    setQueuedMessages([]);
+    immediateNextRef.current = null;
     setThinking("");
     thinkingStartRef.current = null;
     setTurnStartedAt(null);
@@ -272,11 +291,25 @@ export function useChat(enabled: boolean, botId?: string) {
       pending.current = null;
       setSending(null);
       if (type === "chat.error") {
-        setError(String(event.message ?? "对话失败"));
+        // 主动打断以立刻发送最新队列时，不展示打断错误提示
+        if (!immediateNextRef.current) {
+          setError(String(event.message ?? "对话失败"));
+        }
         setMessages((prev) => prev.filter((message) => message.id !== -1));
       }
       if (sessionId) void loadHistory(sessionId, true);
       void refreshSessions().catch(() => undefined);
+
+      // 若有「一键发送」待立刻执行的消息，优先执行；否则按 FIFO 自动消耗等待队列
+      const immediate = immediateNextRef.current;
+      if (immediate) {
+        immediateNextRef.current = null;
+        window.setTimeout(() => void sendNowRef.current?.(immediate), 40);
+      } else if (type === "chat.done" && queuedRef.current.length > 0) {
+        const [nextItem, ...rest] = queuedRef.current;
+        setQueuedMessages(rest);
+        window.setTimeout(() => void sendNowRef.current?.(nextItem), 40);
+      }
     });
     return unsubscribe;
   }, [enabled, botId, refreshSessions, loadHistory, setSession]);
@@ -289,7 +322,21 @@ export function useChat(enabled: boolean, botId?: string) {
     options?: { retry?: boolean; summonedBotId?: string; skillIds?: string[] }
   ) => {
     const trimmed = text.trim();
-    if (pending.current || (!trimmed && !images.length)) return false;
+    if (!trimmed && !images.length) return false;
+    // 上一条消息仍在处理中时，自动进入等待发送队列，支持用户编辑或一键打断并发送
+    if (pending.current) {
+      const queued: QueuedChatMessage = {
+        id: globalThis.crypto?.randomUUID?.() ?? `q_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        text: trimmed,
+        images: [...images],
+        preferredModelId,
+        expertId,
+        options,
+        createdAt: Date.now()
+      };
+      setQueuedMessages((prev) => [...prev, queued]);
+      return true;
+    }
     const turn: ChatTurn = { kind: "chat", requestId: globalThis.crypto?.randomUUID?.() ?? Math.random().toString(36).slice(2) };
     pending.current = turn;
     historyVersion.current += 1;
@@ -380,12 +427,111 @@ export function useChat(enabled: boolean, botId?: string) {
     }
   }, [botId, loadHistory, refreshSessions, setSession]);
 
+  sendNowRef.current = (item) => send(item.text, item.images, item.preferredModelId, item.expertId, item.options);
+
   const cancel = useCallback(async () => {
     const turn = pending.current;
     if (turn?.kind !== "chat") return;
     turn.cancelRequested = true;
     if (turn.chatId) await daemonRpc.request("chat.cancel", { chatId: turn.chatId }).catch(() => undefined);
   }, []);
+
+  const updateQueuedMessage = useCallback((id: string, text: string) => {
+    const trimmed = text.trim();
+    if (!trimmed) return;
+    setQueuedMessages((prev) => prev.map((item) => (item.id === id ? { ...item, text: trimmed } : item)));
+  }, []);
+
+  const removeQueuedMessage = useCallback((id: string) => {
+    setQueuedMessages((prev) => prev.filter((item) => item.id !== id));
+  }, []);
+
+  /** 一键发送等待队列中的消息：停止当前未完成的回复，立即请求 AI 处理最新消息 */
+  const sendQueuedNow = useCallback(async (id?: string) => {
+    const list = queuedRef.current;
+    if (list.length === 0) return;
+    let target: QueuedChatMessage;
+    let remaining: QueuedChatMessage[];
+    if (id) {
+      const found = list.find((item) => item.id === id);
+      if (!found) return;
+      target = found;
+      remaining = list.filter((item) => item.id !== id);
+    } else {
+      const latest = list[list.length - 1];
+      target =
+        list.length === 1
+          ? latest
+          : {
+              ...latest,
+              text: list.map((m) => m.text).filter(Boolean).join("\n\n"),
+              images: [...new Set(list.flatMap((m) => m.images))].slice(0, 4)
+            };
+      remaining = [];
+    }
+    setQueuedMessages(remaining);
+    if (pending.current?.kind === "chat") {
+      immediateNextRef.current = target;
+      await cancel();
+      // 兜底：若 1.2s 内流尚未结束，强制重置并直接发出最新队列消息
+      window.setTimeout(() => {
+        if (immediateNextRef.current === target) {
+          immediateNextRef.current = null;
+          pending.current = null;
+          setSending(null);
+          void send(target.text, target.images, target.preferredModelId, target.expertId, target.options);
+        }
+      }, 1200);
+    } else {
+      await send(target.text, target.images, target.preferredModelId, target.expertId, target.options);
+    }
+  }, [cancel, send]);
+
+  /** 撤回指定用户消息（含其后的助手回复）；若正在生成则同时停止生成 */
+  const recallMessage = useCallback(async (messageId: number) => {
+    const sessionId = activeIdRef.current;
+    if (pending.current?.kind === "chat") {
+      immediateNextRef.current = null;
+      await cancel();
+      pending.current = null;
+      setSending(null);
+    }
+    if (messageId < 0) {
+      setMessages((prev) => prev.filter((m) => m.id >= 0));
+      return;
+    }
+    setMessages((prev) => {
+      const idx = prev.findIndex((m) => m.id === messageId);
+      return idx >= 0 ? prev.slice(0, idx) : prev;
+    });
+    if (sessionId) {
+      try {
+        await daemonRpc.request("chat.recallMessage", { sessionId, messageId });
+        void refreshSessions().catch(() => undefined);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+        void loadHistory(sessionId, true);
+      }
+    }
+  }, [cancel, loadHistory, refreshSessions]);
+
+  /** 编辑指定用户消息并重新发送（撤回原消息及后续回复后立刻发送新内容） */
+  const editMessage = useCallback(
+    async (
+      messageId: number,
+      newText: string,
+      images: string[] = [],
+      preferredModelId?: string,
+      expertId?: string,
+      options?: { summonedBotId?: string; skillIds?: string[] }
+    ) => {
+      const trimmed = newText.trim();
+      if (!trimmed && images.length === 0) return false;
+      await recallMessage(messageId);
+      return send(trimmed, images, preferredModelId, expertId, options);
+    },
+    [recallMessage, send]
+  );
 
   const changeSession = useCallback(async (method: string, sessionId: string, title?: string) => {
     if (pending.current) return;
@@ -420,6 +566,7 @@ export function useChat(enabled: boolean, botId?: string) {
     sessions,
     activeId,
     messages,
+    queuedMessages,
     thinking,
     turnStartedAt,
     thinkingDurationMs,
@@ -430,6 +577,11 @@ export function useChat(enabled: boolean, botId?: string) {
     send,
     dispatch,
     cancel,
+    updateQueuedMessage,
+    removeQueuedMessage,
+    sendQueuedNow,
+    recallMessage,
+    editMessage,
     selectSession,
     newSession,
     renameSession: (sessionId: string, title: string) => changeSession("chat.renameSession", sessionId, title),

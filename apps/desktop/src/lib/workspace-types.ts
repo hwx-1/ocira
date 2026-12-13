@@ -199,7 +199,7 @@ export type TimelineItem =
   | { kind: "terminal"; id: string; text: string }
   | { kind: "approval"; approval: ApprovalItem; resolved?: boolean; approved?: boolean; feedback?: string }
   | { kind: "job"; jobId: string; command: string; status: string; exitCode: number | null }
-  | { kind: "follow_up"; prompt: string; round: number }
+  | { kind: "follow_up"; prompt: string; round: number; attachmentIds?: string[] }
   | { kind: "vision"; summary: string; attachmentIds: string[] }
   | {
       kind: "worktree";
@@ -574,7 +574,12 @@ export function applyTaskEvent(detail: TaskDetail, ev: Record<string, unknown>):
       break;
     }
     case "task.follow_up": {
-      next.items.push({ kind: "follow_up", prompt: String(ev.prompt ?? ""), round: Number(ev.round ?? 1) });
+      next.items.push({
+        kind: "follow_up",
+        prompt: String(ev.prompt ?? ""),
+        round: Number(ev.round ?? 1),
+        attachmentIds: Array.isArray(ev.attachmentIds) ? ev.attachmentIds.map(String) : undefined
+      });
       next.finished = undefined;
       break;
     }

@@ -37,6 +37,7 @@ import { loadCloudSession, loadOverviewCache } from "../lib/cloud-client";
 import { BROWSER_ANNOTATE_EVENT, type BrowserAnnotationPayload } from "../lib/browser";
 import { loadPrefs, notifyPrefsChanged, savePrefs } from "../lib/prefs";
 import { resolveInlineSummons } from "../lib/summon-invocation";
+import { seedAttachmentPreviews } from "../lib/attachment-cache";
 import { formatCount, isAbsolutePath, isSystemNodeId, joinPath, type AccountOverview, type FileProposal } from "../lib/workspace-types";
 import { daemonRpc } from "../lib/daemon-rpc";
 import { useShortcuts } from "../lib/shortcuts";
@@ -181,6 +182,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
     []
   );
   const [approvalBusy, setApprovalBusy] = useState<Record<string, "approve" | "reject">>({});
+  const [focusChangeFile, setFocusChangeFile] = useState<{ path: string; nonce: number } | null>(null);
   const [worktreeDiff, setWorktreeDiff] = useState<WorktreeDiffState>({ loading: false, data: null, error: null });
   const [worktreeBusy, setWorktreeBusy] = useState<"apply" | "discard" | null>(null);
   const [worktreeMessage, setWorktreeMessage] = useState<string | null>(null);
@@ -540,6 +542,9 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
     setSubmitError(null);
     setQueueNotice(null);
     const attachmentIds = attachments.map((a) => a.id);
+    if (attachments.length > 0) {
+      seedAttachmentPreviews(attachments);
+    }
     const modelChoice: TaskModelChoice | undefined = ws.taskModels === null
       ? undefined
       : modelId ? { mode: "manual", modelId } : { mode: "auto" };
@@ -879,10 +884,24 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
           onOpenWeb={() => window.open(WEB_WORKBENCH_URL, "_blank", "noreferrer")}
           changesOpen={dockOpen}
           onToggleChanges={() => setDockOpen(!dockOpen)}
-          onOpenChanges={() => {
+          onOpenChanges={(filePath?: string) => {
+            if (filePath) setFocusChangeFile({ path: filePath, nonce: Date.now() });
             setDockTab("changes");
             setDockOpen(true);
           }}
+          onOpenFiles={() => {
+            setDockTab("files");
+            setDockOpen(true);
+          }}
+          onDiscardWorktree={selectedTask.isolation === "worktree" ? () => void handleDiscardWorktree() : undefined}
+          onEditPrompt={async (newPrompt: string, attachmentIds: string[]) => {
+            const res = await ws.followUp(selectedTask.id, newPrompt, { attachmentIds });
+            if (res.queued && !res.steered) {
+              // 编辑重发时立即打断未完成轮次并执行最新内容
+              await daemonRpc.request("task.followUp.sendNow", { taskId: selectedTask.id });
+            }
+          }}
+          onCancelRunning={taskRunning ? () => void handleStop() : undefined}
           onOpenComputerWindow={() => setComputerWindowNonce((n) => n + 1)}
           composer={composerBlock}
         />
@@ -1109,6 +1128,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
                 <TaskChangesView
                   task={selectedTask}
                   compact
+                  focusFileRequest={focusChangeFile}
                   onExpand={() => setDockMaximized(true)}
                   onFollowUp={async (taskId, prompt) => {
                     await ws.followUp(taskId, prompt, { attachmentIds: [] });

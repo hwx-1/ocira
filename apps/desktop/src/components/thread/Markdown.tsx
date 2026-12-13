@@ -37,8 +37,61 @@ function splitRow(line: string): string[] {
   return s.split("|").map((c) => c.trim());
 }
 
+/** 检测「AI 纯输出代码但未包裹 ``` 围栏」的情况，自动包装为代码块以便高亮排版与一键复制 */
+function normalizeBareCodeBlock(src: string): string {
+  const trimmed = src.trim();
+  if (!trimmed || trimmed.includes("```") || trimmed.includes("~~~")) return src;
+  // 1. 合法 JSON 对象 / 数组
+  if ((trimmed.startsWith("{") && trimmed.endsWith("}")) || (trimmed.startsWith("[") && trimmed.endsWith("]"))) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed && typeof parsed === "object") {
+        return `\`\`\`json\n${trimmed}\n\`\`\``;
+      }
+    } catch {
+      // 不是合法 JSON，继续走通用判断
+    }
+  }
+  const lines = trimmed.replace(/\r\n?/g, "\n").split("\n");
+  if (lines.length < 2) return src;
+  const first = lines[0].trim();
+  // 2. Shebang 或完整 HTML/XML 文档
+  if (first.startsWith("#!/")) {
+    const lang = /python/i.test(first) ? "python" : /node|ts/i.test(first) ? "javascript" : "bash";
+    return `\`\`\`${lang}\n${trimmed}\n\`\`\``;
+  }
+  if (/^<!DOCTYPE\s+html|^<html[\s>]/i.test(first) && /<\/html>\s*$/i.test(trimmed)) {
+    return `\`\`\`html\n${trimmed}\n\`\`\``;
+  }
+  // 3. 多行纯代码（含明确代码声明/语法特征且非中文自然段落）
+  const codeStartRe =
+    /^(?:import\s+|export\s+|const\s+|let\s+|var\s+|function\s+|async\s+function\s+|class\s+|interface\s+|type\s+|def\s+|from\s+\S+\s+import\s+|package\s+|pub\s+fn\s+|fn\s+|func\s+|#include\s+|SELECT\s+|CREATE\s+TABLE\s+)/;
+  if (codeStartRe.test(first)) {
+    const nonEmpty = lines.filter((l) => l.trim().length > 0);
+    const codeLike = nonEmpty.filter((l) =>
+      /[{}();=><[\]:]|^\s*(?:\/\/|#|\/\*|\*|import|export|from|return|if|else|for|while|def|class|const|let|var|function|interface|type|public|private|async|await)/.test(
+        l
+      )
+    ).length;
+    if (nonEmpty.length >= 2 && codeLike / nonEmpty.length >= 0.65) {
+      const lang =
+        /^(?:def\s+|from\s+\S+\s+import\s+)/.test(first)
+          ? "python"
+          : /^(?:SELECT\s+|CREATE\s+TABLE\s+)/i.test(first)
+            ? "sql"
+            : /^(?:pub\s+fn\s+|fn\s+)/.test(first)
+              ? "rust"
+              : /^(?:func\s+|package\s+)/.test(first)
+                ? "go"
+                : "typescript";
+      return `\`\`\`${lang}\n${trimmed}\n\`\`\``;
+    }
+  }
+  return src;
+}
+
 function parseBlocks(src: string): Block[] {
-  const lines = src.replace(/\r\n?/g, "\n").split("\n");
+  const lines = normalizeBareCodeBlock(src).replace(/\r\n?/g, "\n").split("\n");
   const blocks: Block[] = [];
   let i = 0;
   while (i < lines.length) {
@@ -240,6 +293,31 @@ function withBreaks(text: string, keyBase: string): React.ReactNode[] {
   return text.split("\n").flatMap((line, j) => (j === 0 ? renderInline(line, `${keyBase}_${j}`) : [<br key={`${keyBase}_br${j}`} />, ...renderInline(line, `${keyBase}_${j}`)]));
 }
 
+async function writeClipboardText(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // 某些桌面 webview 场景下 clipboard API 受限，降级到 execCommand
+  }
+  try {
+    const el = document.createElement("textarea");
+    el.value = text;
+    el.style.position = "fixed";
+    el.style.opacity = "0";
+    document.body.appendChild(el);
+    el.focus();
+    el.select();
+    const ok = document.execCommand("copy");
+    document.body.removeChild(el);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
 export function CopyButton({ text, className = "", label }: { text: string; className?: string; label?: string }) {
   const [copied, setCopied] = useState(false);
   return (
@@ -248,8 +326,10 @@ export function CopyButton({ text, className = "", label }: { text: string; clas
       className={`inline-flex items-center gap-1 rounded-md text-fg-faint transition-colors hover:bg-hover hover:text-fg ${className}`}
       title={copied ? "已复制" : "复制"}
       aria-label="复制"
-      onClick={() => {
-        void navigator.clipboard.writeText(text).then(() => {
+      onClick={(e) => {
+        e.stopPropagation();
+        void writeClipboardText(text).then((ok) => {
+          if (!ok) return;
           setCopied(true);
           window.setTimeout(() => setCopied(false), 1400);
         });
@@ -263,12 +343,18 @@ export function CopyButton({ text, className = "", label }: { text: string; clas
 
 function CodeBlock({ lang, content, open }: { lang: string; content: string; open: boolean }) {
   return (
-    <div className="group/code overflow-hidden rounded-[10px] bg-subtle">
-      <div className="flex h-7 items-center justify-between pr-1 pl-3 font-code text-[11px] text-fg-faint">
-        <span>{lang || "text"}</span>
-        {!open && <CopyButton text={content} className="h-6 px-1.5 opacity-0 group-hover/code:opacity-100 focus:opacity-100" label="复制" />}
+    <div className="group/code overflow-hidden rounded-[10px] border border-line/70 bg-subtle">
+      <div className="flex h-8 items-center justify-between border-b border-line/50 bg-subtle/80 pr-1.5 pl-3 font-code text-[11px] text-fg-faint">
+        <span className="uppercase tracking-wide">{lang || "code"}</span>
+        {content.trim().length > 0 && (
+          <CopyButton
+            text={content}
+            className="h-6 px-2 text-fg-muted opacity-85 hover:opacity-100"
+            label={open ? "复制片段" : "复制代码"}
+          />
+        )}
       </div>
-      <pre className="m-0 overflow-x-auto px-3 pt-1 pb-3 font-code text-[12px] leading-[1.6] text-fg">
+      <pre className="m-0 overflow-x-auto px-3.5 py-2.5 font-code text-[12px] leading-[1.6] text-fg">
         <code>{content}</code>
       </pre>
     </div>

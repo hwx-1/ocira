@@ -14,6 +14,7 @@ interface TaskChangesViewProps {
   worktreeMessage?: string | null;
   compact?: boolean;
   onExpand?: () => void;
+  focusFileRequest?: { path: string; nonce: number } | null;
 }
 
 /** 任务代码变更的主区域宽屏模式：worktree 对比 baseRef；本地任务直接审阅工作区。 */
@@ -41,6 +42,7 @@ export function TaskChangesView(props: TaskChangesViewProps) {
       onClose={props.onClose}
       compact={props.compact}
       onExpand={props.onExpand}
+      focusFileRequest={props.focusFileRequest}
       worktree={isWorktree ? {
         running,
         state: task.worktreeState,

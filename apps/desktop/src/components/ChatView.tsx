@@ -1,8 +1,8 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
-  AlertCircle, Archive, ArrowUp, Bot, CheckCircle2, ChevronDown, ChevronRight, Circle, Cloud, GitBranch,
+  AlertCircle, Archive, ArrowUp, Bot, Check, CheckCircle2, ChevronDown, ChevronRight, Circle, Cloud, GitBranch,
   ImagePlus, Loader2, MessageSquare, PanelRight, Pencil, Plus, RefreshCw, RotateCcw,
-  Settings2, Sparkles, Square, Trash2, X
+  Settings2, Sparkles, Square, Trash2, Undo2, X
 } from "lucide-react";
 import {
   BOT_CREATED_KICKOFF, extractBotActionProposals, isBotCreatedKickoff,
@@ -32,6 +32,7 @@ import { SummonMenu, TurnBotBadge, TurnSkillBadges } from "./SummonMenu";
 import { MenuItem, Picker } from "./Picker";
 import { CopyButton, Markdown } from "./thread/Markdown";
 import { ThinkingRow, WorkingIndicator } from "./thread/ThreadPrimitives";
+import { WaitingQueueBar } from "./thread/WaitingQueueBar";
 
 interface ChatViewProps {
   chat: ReturnType<typeof useChat>;
@@ -198,9 +199,24 @@ function ChatThinkingBlock({
   );
 }
 
-/** 单条消息：用户侧柔和气泡，助手侧直接平铺 Markdown 排版与复制操作 */
-function ChatMessageItem({ message, streaming, botId }: { message: ChatMessageView; streaming: boolean; botId?: string }) {
+/** 单条消息：用户侧柔和气泡（支持复制、编辑、撤回），助手侧直接平铺 Markdown 排版与复制操作 */
+function ChatMessageItem({
+  message,
+  streaming,
+  botId,
+  onEdit,
+  onRecall
+}: {
+  message: ChatMessageView;
+  streaming: boolean;
+  botId?: string;
+  onEdit?: (messageId: number, newText: string, images: string[]) => Promise<void> | void;
+  onRecall?: (messageId: number) => Promise<void> | void;
+}) {
   const { lang } = useI18n();
+  const [editing, setEditing] = useState(false);
+  const [editDraft, setEditDraft] = useState(message.content);
+  const [busy, setBusy] = useState(false);
   const typing = message.role === "assistant" && message.id === -1 && streaming;
   const parsed = React.useMemo(
     () => (botId && message.role === "assistant" && !typing ? extractBotActionProposals(message.content) : null),
@@ -221,8 +237,20 @@ function ChatMessageItem({ message, streaming, botId }: { message: ChatMessageVi
   }
 
   if (message.role === "user") {
+    const commitEdit = async () => {
+      const next = editDraft.trim();
+      if (!next || !onEdit) return;
+      setBusy(true);
+      try {
+        await onEdit(message.id, next, message.images ?? []);
+        setEditing(false);
+      } finally {
+        setBusy(false);
+      }
+    };
+
     return (
-      <div className="mx-auto flex w-full max-w-[760px] flex-col items-end gap-1.5">
+      <div className="group/user mx-auto flex w-full max-w-[760px] flex-col items-end gap-1.5">
         {message.images && message.images.length > 0 && (
           <div className="flex flex-wrap justify-end gap-1.5">
             {message.images.map((img, j) => (
@@ -230,10 +258,81 @@ function ChatMessageItem({ message, streaming, botId }: { message: ChatMessageVi
             ))}
           </div>
         )}
-        {shown && (
-          <div className="max-w-[85%] rounded-[18px] bg-bubble px-4 py-2.5 text-[13.5px] leading-[1.65] break-words whitespace-pre-wrap text-fg">
-            {shown}
+        {editing ? (
+          <div className="w-full max-w-[85%] rounded-[18px] border border-accent/50 bg-surface p-3 shadow-xs">
+            <textarea
+              rows={3}
+              autoFocus
+              className="w-full resize-none bg-transparent text-[13.5px] leading-[1.65] text-fg outline-none"
+              value={editDraft}
+              disabled={busy}
+              onChange={(e) => setEditDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                  e.preventDefault();
+                  void commitEdit();
+                } else if (e.key === "Escape") {
+                  setEditing(false);
+                }
+              }}
+            />
+            <div className="mt-2 flex items-center justify-end gap-1.5">
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => setEditing(false)}
+                className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs text-fg-muted hover:bg-hover hover:text-fg"
+              >
+                <X size={12} /> 取消
+              </button>
+              <button
+                type="button"
+                disabled={busy || !editDraft.trim()}
+                onClick={() => void commitEdit()}
+                className="inline-flex items-center gap-1 rounded-full bg-accent px-3 py-1 text-xs font-medium text-accent-contrast hover:opacity-90 disabled:opacity-50"
+              >
+                <Check size={12} /> 保存并重发
+              </button>
+            </div>
           </div>
+        ) : (
+          <>
+            {shown && (
+              <div className="max-w-[85%] rounded-[18px] bg-bubble px-4 py-2.5 text-[13.5px] leading-[1.65] break-words whitespace-pre-wrap text-fg">
+                {shown}
+              </div>
+            )}
+            <div className="flex items-center gap-1 opacity-0 transition-opacity group-hover/user:opacity-100 focus-within:opacity-100">
+              {shown && <CopyButton text={shown} className="h-6 px-1.5" label="复制" />}
+              {onEdit && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => {
+                    setEditDraft(message.content);
+                    setEditing(true);
+                  }}
+                  className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[11.5px] text-fg-faint transition-colors hover:bg-hover hover:text-fg"
+                  title="编辑并重新发送"
+                >
+                  <Pencil size={12} />
+                  <span>编辑</span>
+                </button>
+              )}
+              {onRecall && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void onRecall(message.id)}
+                  className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[11.5px] text-fg-faint transition-colors hover:bg-hover hover:text-red"
+                  title="撤回此条消息及后续回复"
+                >
+                  <Undo2 size={12} />
+                  <span>撤回</span>
+                </button>
+              )}
+            </div>
+          </>
         )}
       </div>
     );
@@ -335,7 +434,8 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
   const visible = botChat?.visible ?? true;
   const projectPath = selectedProject ?? bot?.projectPath ?? "";
   const working = chat.streaming || chat.dispatching;
-  const composerDisabled = disabled || working || switchingModel || chat.loadingHistory || bot?.enabled === false;
+  // 流式回复期间仍允许普通对话输入并自动进入等待发送队列，不锁死输入框
+  const composerDisabled = disabled || chat.dispatching || (taskMode && chat.streaming) || switchingModel || chat.loadingHistory || bot?.enabled === false;
 
   // 云端其他设备会话（只读）：Bot 对话不展示，避免与 Bot 会话列表混淆。
   const cloudLinked = !bot && chat.cloudSync.status?.linked === true;
@@ -1021,7 +1121,20 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
                     thinkingDurationMs={chat.thinkingDurationMs}
                   />
                 )}
-                <ChatMessageItem message={message} streaming={chat.streaming} botId={botChat?.bot.id} />
+                <ChatMessageItem
+                  message={message}
+                  streaming={chat.streaming}
+                  botId={botChat?.bot.id}
+                  onEdit={
+                    !showingCloud
+                      ? async (messageId, newText, imgs) => {
+                          const effectiveExpertId = !bot ? (boundExpertId || undefined) : undefined;
+                          await chat.editMessage(messageId, newText, imgs, chosenModel, effectiveExpertId);
+                        }
+                      : undefined
+                  }
+                  onRecall={!showingCloud ? (messageId) => chat.recallMessage(messageId) : undefined}
+                />
               </React.Fragment>
             );
           })}
@@ -1073,6 +1186,17 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
               {isEn ? `Could not switch models. Still using ${modelLabel}. ` : `切换失败，仍使用 ${modelLabel}。`}{modelChangeError}
             </span>
             <button type="button" aria-label={isEn ? "Dismiss" : "关闭"} onClick={() => setModelChangeError(null)}><X size={14} /></button>
+          </div>
+        )}
+        {!showingCloud && chat.queuedMessages.length > 0 && (
+          <div className="mx-auto mt-1 w-[calc(100%-44px)] max-w-[760px]">
+            <WaitingQueueBar
+              items={chat.queuedMessages.map((q) => ({ id: q.id, text: q.text, imageCount: q.images.length }))}
+              onUpdate={(id, newText) => chat.updateQueuedMessage(id, newText)}
+              onDelete={(id) => chat.removeQueuedMessage(id)}
+              onSendNow={(id) => chat.sendQueuedNow(id)}
+              className="mb-0"
+            />
           </div>
         )}
         {showingCloud ? (
@@ -1361,23 +1485,24 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
                 </>
               )}
             </Picker>}
-            {chat.streaming ? (
+            {chat.streaming && (
               <button
                 type="button"
-                className="flex h-[30px] w-[30px] shrink-0 items-center justify-center rounded-full bg-accent text-accent-contrast hover:opacity-90"
+                className="flex h-[30px] w-[30px] shrink-0 items-center justify-center rounded-full border border-line-strong bg-surface text-fg hover:bg-hover"
                 title={t("botChat.stop")}
                 aria-label={t("botChat.stop")}
                 onClick={() => void chat.cancel()}
               >
-                <Square size={12} fill="currentColor" />
+                <Square size={11} fill="currentColor" />
               </button>
-            ) : (
+            )}
+            {(!chat.streaming || canSend) && (
               <button
                 type="button"
                 className="flex h-[30px] w-[30px] shrink-0 items-center justify-center rounded-full bg-accent text-accent-contrast hover:opacity-90 disabled:bg-active disabled:text-fg-faint"
                 disabled={!canSend}
-                title={t(taskMode ? "botChat.dispatch" : "botChat.send")}
-                aria-label={t(taskMode ? "botChat.dispatch" : "botChat.send")}
+                title={chat.streaming ? "加入等待发送队列" : t(taskMode ? "botChat.dispatch" : "botChat.send")}
+                aria-label={chat.streaming ? "加入等待发送队列" : t(taskMode ? "botChat.dispatch" : "botChat.send")}
                 onClick={() => void submit()}
               >
                 {chat.dispatching ? <Loader2 size={14} className="animate-spin" /> : <ArrowUp size={16} />}

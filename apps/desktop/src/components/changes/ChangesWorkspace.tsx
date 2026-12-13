@@ -67,6 +67,8 @@ interface ChangesWorkspaceProps {
   compact?: boolean;
   /** Dock 紧凑模式下展开到主区域 */
   onExpand?: () => void;
+  /** 从对话流点击具体修改文件时，自动选中并定位到该文件 Diff */
+  focusFileRequest?: { path: string; nonce: number } | null;
 }
 
 const TONE_CLASS: Record<string, string> = {
@@ -201,6 +203,20 @@ export function ChangesWorkspace(props: ChangesWorkspaceProps) {
     setReviewNotice(null);
     setActionError(null);
   }, [source?.kind, source?.cwd, source?.taskId, source?.baseRef]);
+
+  // 响应外部点击具体修改文件：精确匹配或后缀匹配后立即定位到对应文件 Diff
+  useEffect(() => {
+    const req = props.focusFileRequest;
+    if (!req?.path || files.length === 0) return;
+    const normalized = req.path.replace(/\\/g, "/").replace(/^\.\//, "");
+    const hit =
+      files.find((f) => f.path === normalized) ??
+      files.find((f) => normalized.endsWith(`/${f.path}`) || f.path.endsWith(`/${normalized}`) || f.path === normalized.split("/").pop());
+    if (hit) {
+      c.setSelectedPath(hit.path);
+      setViewed((prev) => new Set(prev).add(hit.path));
+    }
+  }, [props.focusFileRequest, files, c]);
 
   const tree = useMemo(() => buildChangeTree(files), [files]);
   const filtered = useMemo(() => filterChangeTree(tree, query), [tree, query]);

@@ -97,7 +97,7 @@ import { KeepAwake } from "../system/keep-awake.js";
 import { notifyDesktop } from "../system/notify.js";
 import { Semaphore } from "../system/semaphore.js";
 import { createQueueTools } from "../system/queue-tools.js";
-import { parseTaskAttachmentIds, requireAttachments, saveAttachment } from "../system/attachments.js";
+import { attachmentDataURL, parseTaskAttachmentIds, requireAttachments, saveAttachment } from "../system/attachments.js";
 import { prepareTaskExecution } from "../system/execution-preparation.js";
 import { installPlugin, listPlugins, setPluginEnabled, uninstallPlugin } from "../system/plugins.js";
 import { PluginCenterService } from "../plugin-registry/service.js";
@@ -2348,6 +2348,19 @@ export class DaemonControlHub {
             const ok = daemonDb.deleteChatSession(sessionId);
             if (ok && botId) this.emit({ type: "chat.session.updated", botId, sessionId });
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { deleted: ok } }));
+          } else if (method === "chat.recallMessage") {
+            const sessionId = String(params.sessionId || "");
+            const messageId = Number(params.messageId);
+            if (!sessionId || !Number.isInteger(messageId) || messageId <= 0) {
+              throw new Error("缺少合法的 sessionId 或 messageId");
+            }
+            const existing = daemonDb.getChatSession(sessionId);
+            const deleted = daemonDb.recallChatMessagesFrom(sessionId, messageId);
+            if (deleted > 0) {
+              historySync.poke();
+              if (existing?.botId) this.emit({ type: "chat.session.updated", botId: existing.botId, sessionId });
+            }
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { sessionId, messageId, deleted } }));
           } else if (method === "project.add") {
             const projectPath = path.resolve(String(params.path || "").trim());
             if (!projectPath || !fs.existsSync(projectPath) || !fs.statSync(projectPath).isDirectory()) {
@@ -2368,6 +2381,24 @@ export class DaemonControlHub {
           } else if (method === "attachment.upload") {
             const info = saveAttachment(params as { name?: string; mimeType?: string; data: string });
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: info }));
+          } else if (method === "attachment.get") {
+            const rawIds = Array.isArray(params.ids) ? params.ids.map(String).slice(0, 20) : [];
+            const items = rawIds.flatMap((attId) => {
+              const row = daemonDb.getAttachment(attId);
+              if (!row) return [];
+              try {
+                return [{
+                  id: row.id,
+                  name: row.name,
+                  mimeType: row.mimeType,
+                  size: row.size,
+                  dataUrl: attachmentDataURL(row)
+                }];
+              } catch {
+                return [];
+              }
+            });
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: items }));
           } else if (method === "plugin.list") {
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: listPlugins() }));
           } else if (method === "plugin.install") {
@@ -3912,6 +3943,31 @@ export class DaemonControlHub {
             const reason = method === "task.followUp.update" ? "updated" : method === "task.followUp.delete" ? "deleted" : "prioritized";
             this.broadcast({ type: "task.follow_ups_changed", taskId, reason, followUpId });
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { items: daemonDb.listQueuedFollowUps(taskId) } }));
+          } else if (method === "task.followUp.sendNow") {
+            const taskId = String(params.taskId || "");
+            if (!daemonDb.getTask(taskId)) throw new Error(`任务不存在: ${taskId}`);
+            const rawFollowUpId = params.followUpId !== undefined ? Number(params.followUpId) : undefined;
+            if (rawFollowUpId !== undefined) {
+              if (!Number.isInteger(rawFollowUpId) || rawFollowUpId <= 0) throw new Error("追问记录 id 非法");
+              const existing = daemonDb.getQueuedFollowUp(taskId, rawFollowUpId);
+              if (!existing) throw new Error("这条追问已执行或不存在，请刷新队列");
+              daemonDb.prioritizeQueuedFollowUp(taskId, rawFollowUpId);
+            } else {
+              const collapsed = daemonDb.collapseQueuedFollowUps(taskId);
+              if (!collapsed) throw new Error("当前没有等待发送的消息");
+            }
+            const taskEntry = this.activeTasks.get(taskId);
+            let stoppedCurrent = false;
+            if (taskEntry?.started) {
+              // 停止尚未完成的当前任务轮次，并立即切入执行最新队列消息
+              taskEntry.resumeAfterAbort = true;
+              this.abortTaskRound(taskId, "task-steered");
+              stoppedCurrent = true;
+            } else if (!taskEntry && !this.resumingFollowUps.has(taskId)) {
+              void this.continueQueuedFollowUp(taskId);
+            }
+            this.broadcast({ type: "task.follow_ups_changed", taskId, reason: "prioritized", followUpId: rawFollowUpId });
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { items: daemonDb.listQueuedFollowUps(taskId), stoppedCurrent } }));
           } else if (method === "job.list") {
             const jobs = daemonDb.listJobs(params.taskId ? String(params.taskId) : undefined, Number(params.limit || 50));
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: jobs }));
@@ -4267,7 +4323,7 @@ export class DaemonControlHub {
             const round = daemonDb.queueTaskFollowUp(taskId, task.round, {
               prompt: effectivePrompt, expertId, attachmentIds, modelChoice, modelSelection
             });
-            this.broadcast({ type: "task.follow_up", taskId, prompt, round });
+            this.broadcast({ type: "task.follow_up", taskId, prompt, round, attachmentIds });
             const status = this.launchTask(taskId, effectivePrompt, executionRoot, expertId, modelSelection, round, attachmentIds, task.extraRootsJson ? JSON.parse(task.extraRootsJson) as string[] : []);
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: {
               taskId, round, status, modelChoice, modelName: modelSelection?.displayName, modelSource: modelSelection?.source
@@ -5111,7 +5167,7 @@ export class DaemonControlHub {
         modelChoice,
         modelSelection
       });
-      this.broadcast({ type: "task.follow_up", taskId, prompt: next.prompt, round });
+      this.broadcast({ type: "task.follow_up", taskId, prompt: next.prompt, round, attachmentIds });
       this.launchTask(taskId, effectivePrompt, task.worktreePath ?? task.workspacePath, next.expertId, modelSelection, round, attachmentIds, task.extraRootsJson ? JSON.parse(task.extraRootsJson) as string[] : []);
     } catch (err) {
       if (resuming.cancelled) return;

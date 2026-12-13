@@ -8,6 +8,7 @@ import {
   CircleSlash,
   CircleX,
   ExternalLink,
+  FileDiff,
   FileText,
   GitBranch,
   GitMerge,
@@ -18,14 +19,21 @@ import {
   MessageSquare,
   Network,
   PanelRight,
+  Pencil,
+  Plus,
+  RotateCcw,
   RotateCw,
   ShieldAlert,
   ShieldCheck,
   Terminal,
   Trash2,
+  Undo2,
   X
 } from "lucide-react";
 import { DEFAULT_GENERAL_EXPERT_ID, type ExpertConfig } from "@myagent/protocol-sdk";
+import { useAttachmentPreviews, type AttachmentPreview } from "../lib/attachment-cache";
+import { daemonRpc } from "../lib/daemon-rpc";
+import { useRepoChanges, type ChangesSource } from "../lib/useRepoChanges";
 import {
   baseName,
   getNodeResultText,
@@ -41,11 +49,12 @@ import { DiffView } from "./DiffView";
 import { TaskCloudHistory } from "./TaskCloudHistory";
 import { AgentVisualBoard } from "./visual/AgentVisualBoard";
 import { EphemeralSwarmCard } from "./EphemeralSwarmCard";
-import { ActivityLog } from "./thread/ActivityLog";
+import { ActivityLog, type FileChangeStat } from "./thread/ActivityLog";
 import { LiveActivityDock } from "./thread/LiveActivityDock";
 import { CopyButton, Markdown } from "./thread/Markdown";
 import { PlanChecklist } from "./thread/PlanChecklist";
 import { ProcessSummaryBar, WorkingIndicator } from "./thread/ThreadPrimitives";
+import { WaitingQueueBar } from "./thread/WaitingQueueBar";
 import {
   classifyToolLabel,
   describeCurrentActivity,
@@ -66,7 +75,11 @@ interface TaskThreadProps {
   onOpenWeb: () => void;
   changesOpen: boolean;
   onToggleChanges: () => void;
-  onOpenChanges: () => void;
+  onOpenChanges: (filePath?: string) => void;
+  onOpenFiles?: () => void;
+  onDiscardWorktree?: () => void;
+  onEditPrompt?: (newPrompt: string, attachmentIds: string[]) => Promise<void> | void;
+  onCancelRunning?: () => void;
   onOpenComputerWindow?: () => void;
   composer: React.ReactNode;
 }
@@ -74,6 +87,7 @@ interface TaskThreadProps {
 interface TurnGroup {
   key: string;
   prompt: string;
+  attachmentIds: string[];
   items: TimelineItem[];
 }
 
@@ -85,17 +99,27 @@ const CHIP_GREEN = `${CHIP} bg-green-bg text-green`;
 const CHIP_RED = `${CHIP} bg-red-bg text-red`;
 const META_ROW = "flex items-center gap-1.5 py-0.5 text-xs text-fg-faint";
 
-/** 按首轮 + 每次 follow_up 将时间线切分为多轮对话回合 */
-function groupTimelineTurns(initialPrompt: string, items: TimelineItem[]): TurnGroup[] {
-  const turns: TurnGroup[] = [{ key: "round_1", prompt: initialPrompt, items: [] }];
+/** 按首轮 + 每次 follow_up 将时间线切分为多轮对话回合（并聚合每轮关联的图片附件 ID） */
+function groupTimelineTurns(initialPrompt: string, initialAttachmentIds: string[], items: TimelineItem[]): TurnGroup[] {
+  const turns: TurnGroup[] = [{ key: "round_1", prompt: initialPrompt, attachmentIds: [...initialAttachmentIds], items: [] }];
   let current = turns[0];
   let roundIdx = 1;
   for (const item of items) {
     if (item.kind === "follow_up") {
       roundIdx += 1;
-      current = { key: `round_${item.round || roundIdx}_${turns.length}`, prompt: item.prompt, items: [] };
+      current = {
+        key: `round_${item.round || roundIdx}_${turns.length}`,
+        prompt: item.prompt,
+        attachmentIds: [...(item.attachmentIds ?? [])],
+        items: []
+      };
       turns.push(current);
     } else {
+      if (item.kind === "vision" && item.attachmentIds.length > 0) {
+        for (const id of item.attachmentIds) {
+          if (!current.attachmentIds.includes(id)) current.attachmentIds.push(id);
+        }
+      }
       current.items.push(item);
     }
   }
@@ -136,12 +160,89 @@ function extractTurnError(allNodes: NodeState[]): string {
 
 /** Codex / Claude 式任务线程：顶部标题栏 + 时间序过程流与 Markdown 答案 + 底部输入框 */
 export function TaskThread(props: TaskThreadProps) {
-  const { task, detail, experts, pendingApprovals, approvalBusy, onResolve, onRefresh, onOpenWeb, changesOpen, onToggleChanges, onOpenChanges, onOpenComputerWindow, composer } = props;
+  const {
+    task,
+    detail,
+    experts,
+    pendingApprovals,
+    approvalBusy,
+    onResolve,
+    onRefresh,
+    onOpenWeb,
+    changesOpen,
+    onToggleChanges,
+    onOpenChanges,
+    onOpenFiles,
+    onDiscardWorktree,
+    onEditPrompt,
+    onCancelRunning,
+    onOpenComputerWindow,
+    composer
+  } = props;
 
   const [threadMode, setThreadMode] = useState<"chat" | "visual">("chat");
   const [focusNodeRequest, setFocusNodeRequest] = useState<{ nodeId: string; nonce: number } | null>(null);
+  const [lightboxImage, setLightboxImage] = useState<AttachmentPreview | null>(null);
+  const [queuedFollowUps, setQueuedFollowUps] = useState<Array<{ id: number; prompt: string; attachmentIds?: string[] }>>([]);
+  const [recalledKeys, setRecalledKeys] = useState<Set<string>>(() => new Set());
   const scrollRef = useRef<HTMLDivElement>(null);
   const pinnedRef = useRef(true);
+
+  // 实时同步当前任务的等待处理消息队列（支持编辑 / 删除 / 一键发送打断当前未完成任务）
+  useEffect(() => {
+    let cancelled = false;
+    const loadQueue = () => {
+      daemonRpc
+        .request<{ items: Array<{ id: number; prompt: string; attachmentIds?: string[] }> }>("task.followUp.list", {
+          taskId: task.id
+        })
+        .then((res) => {
+          if (!cancelled) setQueuedFollowUps(Array.isArray(res?.items) ? res.items : []);
+        })
+        .catch(() => undefined);
+    };
+    loadQueue();
+    const unsub = daemonRpc.onEvent((ev) => {
+      const type = String(ev.type ?? "");
+      if (
+        (type === "task.follow_ups_changed" || type === "task.follow_up_queued" || type === "task.follow_up") &&
+        ev.taskId === task.id
+      ) {
+        loadQueue();
+      }
+    });
+    return () => {
+      cancelled = true;
+      unsub();
+    };
+  }, [task.id]);
+
+  const changesSource = useMemo<ChangesSource | null>(() => {
+    if (task.isolation === "worktree" && task.worktreePath) {
+      return { kind: "worktree", cwd: task.worktreePath, taskId: task.id, baseRef: task.baseRef ?? undefined };
+    }
+    return task.workspacePath ? { kind: "local", cwd: task.workspacePath } : null;
+  }, [task.id, task.isolation, task.worktreePath, task.baseRef, task.workspacePath]);
+  const repoChanges = useRepoChanges(changesSource, true);
+
+  const fileStats = useMemo<FileChangeStat[]>(
+    () =>
+      (repoChanges.changes?.files ?? []).map((f) => ({
+        path: f.path,
+        additions: f.additions ?? 0,
+        deletions: f.deletions ?? 0
+      })),
+    [repoChanges.changes?.files]
+  );
+  const totalAdditions = useMemo(
+    () => repoChanges.changes?.totalAdditions ?? fileStats.reduce((s, f) => s + f.additions, 0),
+    [repoChanges.changes?.totalAdditions, fileStats]
+  );
+  const totalDeletions = useMemo(
+    () => repoChanges.changes?.totalDeletions ?? fileStats.reduce((s, f) => s + f.deletions, 0),
+    [repoChanges.changes?.totalDeletions, fileStats]
+  );
+  const liveBranch = repoChanges.changes?.branch || repoChanges.status?.branch || detail?.worktree?.branch || task.branchName || "main";
 
   const handleScroll = () => {
     const el = scrollRef.current;
@@ -159,12 +260,22 @@ export function TaskThread(props: TaskThreadProps) {
     if (el) el.scrollTop = el.scrollHeight;
     pinnedRef.current = true;
     setFocusNodeRequest(null);
+    setLightboxImage(null);
+    setRecalledKeys(new Set());
   }, [task.id]);
 
   const pendingIds = useMemo(() => new Set(pendingApprovals.map((a) => a.approvalId)), [pendingApprovals]);
   const expertName = (id: string) =>
     id === DEFAULT_GENERAL_EXPERT_ID ? "通用助手" : (experts.find((e) => e.id === id)?.name ?? id);
-  const turns = useMemo(() => groupTimelineTurns(task.prompt, detail?.items ?? []), [task.prompt, detail?.items]);
+  const turns = useMemo(
+    () => groupTimelineTurns(task.prompt, task.attachmentIds ?? [], detail?.items ?? []),
+    [task.prompt, task.attachmentIds, detail?.items]
+  );
+  const allAttachmentIds = useMemo(
+    () => [...new Set(turns.flatMap((t) => t.attachmentIds))],
+    [turns]
+  );
+  const attachmentPreviews = useAttachmentPreviews(allAttachmentIds);
 
   const activeWorkStats = useMemo(() => {
     const workNodes = Object.values(detail?.nodes ?? {}).filter((n) => !isSystemNodeId(n.nodeId));
@@ -278,7 +389,7 @@ export function TaskThread(props: TaskThreadProps) {
             pendingApprovals={pendingApprovals}
             approvalBusy={approvalBusy}
             onResolve={onResolve}
-            onOpenChanges={onOpenChanges}
+            onOpenChanges={() => onOpenChanges()}
             onOpenComputerWindow={onOpenComputerWindow}
             focusNodeRequest={focusNodeRequest}
           />
@@ -287,34 +398,52 @@ export function TaskThread(props: TaskThreadProps) {
         <div className="relative flex min-h-0 flex-1 overflow-hidden">
           <div className="min-h-0 flex-1 overflow-y-auto" ref={scrollRef} onScroll={handleScroll}>
             <div className="mx-auto flex w-full max-w-[760px] flex-col gap-6 px-6 pt-6 pb-8 max-[980px]:px-3.5">
-              {turns.map((turn, idx) => (
-                <TurnSection
-                  key={`${task.id}_${turn.key}`}
-                  turn={turn}
-                  isFirstTurn={idx === 0}
-                  isLastTurn={idx === turns.length - 1}
-                  task={task}
-                  detail={detail}
-                  expertName={expertName}
-                  pendingIds={pendingIds}
-                  approvalBusy={approvalBusy}
-                  onResolve={onResolve}
-                  onOpenChanges={onOpenChanges}
-                  onOpenVisual={openVisualForNode}
-                />
-              ))}
+              {turns
+                .filter((turn) => !recalledKeys.has(turn.key))
+                .map((turn, idx, visibleTurns) => (
+                  <TurnSection
+                    key={`${task.id}_${turn.key}`}
+                    turn={turn}
+                    isFirstTurn={idx === 0}
+                    isLastTurn={idx === visibleTurns.length - 1}
+                    task={task}
+                    detail={detail}
+                    expertName={expertName}
+                    pendingIds={pendingIds}
+                    approvalBusy={approvalBusy}
+                    fileStats={fileStats}
+                    attachmentPreviews={attachmentPreviews}
+                    onPreviewImage={setLightboxImage}
+                    onEditPrompt={onEditPrompt}
+                    onRecallTurn={(turnKey, wasRunning) => {
+                      if (wasRunning) onCancelRunning?.();
+                      setRecalledKeys((prev) => new Set(prev).add(turnKey));
+                    }}
+                    onResolve={onResolve}
+                    onOpenChanges={onOpenChanges}
+                    onOpenVisual={openVisualForNode}
+                  />
+                ))}
               {detail?.swarm && (detail.swarm.agents.length > 0 || detail.swarm.tasks.length > 0) && (
                 <EphemeralSwarmCard swarm={detail.swarm} />
               )}
             </div>
           </div>
 
-          {/* Codex 风格右上角浮动上下文卡片（右侧工作面板收起且宽屏时展示「更改 / 来源」） */}
+          {/* Codex 风格右上角浮动上下文卡片（展示「更改 +N -M」与「来源」文件/图片摘要） */}
           {!changesOpen && (
             <CodexContextCard
               task={task}
               detail={detail}
+              branch={liveBranch}
+              fileStats={fileStats}
+              totalAdditions={totalAdditions}
+              totalDeletions={totalDeletions}
+              attachmentIds={allAttachmentIds}
+              attachmentPreviews={attachmentPreviews}
+              onPreviewImage={setLightboxImage}
               onOpenChanges={onOpenChanges}
+              onOpenFiles={onOpenFiles}
               onOpenVisual={() => openVisualForNode()}
             />
           )}
@@ -322,14 +451,86 @@ export function TaskThread(props: TaskThreadProps) {
       )}
 
       <div className="shrink-0 px-6 pt-2 pb-4 max-[980px]:px-3.5">
+        {/* 等待处理消息栏：支持编辑排队消息、撤回、一键发送（停止当前未完成任务并立刻执行最新队列） */}
+        {queuedFollowUps.length > 0 && (
+          <WaitingQueueBar
+            items={queuedFollowUps.map((q) => ({
+              id: String(q.id),
+              text: q.prompt,
+              imageCount: q.attachmentIds?.length ?? 0
+            }))}
+            onUpdate={async (id, newText) => {
+              const res = await daemonRpc.request<{ items: Array<{ id: number; prompt: string; attachmentIds?: string[] }> }>(
+                "task.followUp.update",
+                { taskId: task.id, followUpId: Number(id), prompt: newText }
+              );
+              if (Array.isArray(res?.items)) setQueuedFollowUps(res.items);
+            }}
+            onDelete={async (id) => {
+              const res = await daemonRpc.request<{ items: Array<{ id: number; prompt: string; attachmentIds?: string[] }> }>(
+                "task.followUp.delete",
+                { taskId: task.id, followUpId: Number(id) }
+              );
+              if (Array.isArray(res?.items)) setQueuedFollowUps(res.items);
+            }}
+            onSendNow={async (id) => {
+              const res = await daemonRpc.request<{ items: Array<{ id: number; prompt: string; attachmentIds?: string[] }> }>(
+                "task.followUp.sendNow",
+                { taskId: task.id, ...(id ? { followUpId: Number(id) } : {}) }
+              );
+              if (Array.isArray(res?.items)) setQueuedFollowUps(res.items);
+            }}
+          />
+        )}
+        {/* Codex 风格底部已编辑文件汇总卡：展示修改文件数、总 +N -M、单文件点击直达右侧 Diff、点击卡片查看总变更 */}
+        {fileStats.length > 0 && (
+          <EditedFilesSummaryCard
+            files={fileStats}
+            totalAdditions={totalAdditions}
+            totalDeletions={totalDeletions}
+            onOpenChanges={onOpenChanges}
+            onDiscard={onDiscardWorktree}
+          />
+        )}
         <LiveActivityDock
           task={task}
           detail={detail}
-          onOpenChanges={onOpenChanges}
+          onOpenChanges={() => onOpenChanges()}
           onOpenVisual={openVisualForNode}
         />
         <div className="relative z-10">{composer}</div>
       </div>
+
+      {/* 图片大图预览弹层 */}
+      {lightboxImage && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-6 backdrop-blur-xs"
+          onClick={() => setLightboxImage(null)}
+        >
+          <div
+            className="relative flex max-h-[88vh] max-w-[88vw] flex-col overflow-hidden rounded-2xl border border-line bg-surface shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-3 border-b border-line px-4 py-2.5 text-xs text-fg">
+              <span className="truncate font-medium">{lightboxImage.name}</span>
+              <button
+                type="button"
+                className="flex h-6 w-6 items-center justify-center rounded-md text-fg-muted hover:bg-hover hover:text-fg"
+                onClick={() => setLightboxImage(null)}
+              >
+                <X size={14} />
+              </button>
+            </div>
+            <div className="flex min-h-0 flex-1 items-center justify-center overflow-auto bg-subtle/40 p-4">
+              <img
+                src={lightboxImage.dataUrl}
+                alt={lightboxImage.name}
+                className="max-h-[76vh] max-w-[82vw] rounded-lg object-contain"
+              />
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
@@ -350,6 +551,11 @@ function TurnSection({
   expertName,
   pendingIds,
   approvalBusy,
+  fileStats,
+  attachmentPreviews,
+  onPreviewImage,
+  onEditPrompt,
+  onRecallTurn,
   onResolve,
   onOpenChanges,
   onOpenVisual
@@ -362,11 +568,19 @@ function TurnSection({
   expertName: (id: string) => string;
   pendingIds: Set<string>;
   approvalBusy: Record<string, "approve" | "reject">;
+  fileStats: FileChangeStat[];
+  attachmentPreviews: Record<string, AttachmentPreview>;
+  onPreviewImage: (img: AttachmentPreview) => void;
+  onEditPrompt?: (newPrompt: string, attachmentIds: string[]) => Promise<void> | void;
+  onRecallTurn?: (turnKey: string, wasRunning: boolean) => void;
   onResolve: (approvalId: string, approved: boolean, feedback?: string) => void;
-  onOpenChanges: () => void;
+  onOpenChanges: (filePath?: string) => void;
   onOpenVisual: (nodeId?: string) => void;
 }) {
   const [manualProcessOpen, setManualProcessOpen] = useState<boolean | null>(null);
+  const [editingPrompt, setEditingPrompt] = useState(false);
+  const [promptDraft, setPromptDraft] = useState(turn.prompt);
+  const [editBusy, setEditBusy] = useState(false);
 
   const finishItem = useMemo(
     () => [...turn.items].reverse().find((it): it is Extract<TimelineItem, { kind: "finished" }> => it.kind === "finished"),
@@ -530,6 +744,7 @@ function TurnSection({
           turnFinished={isFinished}
           nodeSplits={nodeSplits}
           expertName={expertName}
+          fileStats={fileStats}
           onOpenChanges={onOpenChanges}
           onOpenVisual={onOpenVisual}
         />
@@ -537,13 +752,118 @@ function TurnSection({
     </div>
   ) : null;
 
+  const turnImages = useMemo(
+    () => turn.attachmentIds.map((id) => attachmentPreviews[id]).filter((x): x is AttachmentPreview => Boolean(x)),
+    [turn.attachmentIds, attachmentPreviews]
+  );
+
+  const commitEditPrompt = async () => {
+    const trimmed = promptDraft.trim();
+    if (!trimmed || !onEditPrompt) return;
+    setEditBusy(true);
+    try {
+      await onEditPrompt(trimmed, turn.attachmentIds);
+      setEditingPrompt(false);
+    } finally {
+      setEditBusy(false);
+    }
+  };
+
   return (
     <div className="flex flex-col gap-3">
-      {/* 用户消息气泡 */}
-      <div className="flex justify-end">
-        <div className="max-w-[85%] rounded-[18px] bg-bubble px-4 py-2.5 text-[13.5px] leading-[1.65] break-words whitespace-pre-wrap text-fg">
-          {turn.prompt}
-        </div>
+      {/* 用户消息（已上传图片缩略图 + 文本气泡，支持复制、编辑、撤回） */}
+      <div className="group/user flex flex-col items-end gap-1.5">
+        {turnImages.length > 0 && (
+          <div className="flex max-w-[85%] flex-wrap justify-end gap-2">
+            {turnImages.map((img) => (
+              <button
+                key={img.id}
+                type="button"
+                onClick={() => onPreviewImage(img)}
+                title={`点击查看大图：${img.name}`}
+                className="group/img relative overflow-hidden rounded-xl border border-line bg-surface shadow-[0_2px_10px_rgba(0,0,0,0.06)] transition-transform hover:scale-[1.02]"
+              >
+                <img
+                  src={img.dataUrl}
+                  alt={img.name}
+                  className="block h-[88px] max-w-[152px] object-cover"
+                />
+              </button>
+            ))}
+          </div>
+        )}
+        {editingPrompt ? (
+          <div className="w-full max-w-[85%] rounded-[18px] border border-accent/50 bg-surface p-3 shadow-xs">
+            <textarea
+              rows={3}
+              autoFocus
+              className="w-full resize-none bg-transparent text-[13.5px] leading-[1.65] text-fg outline-none"
+              value={promptDraft}
+              disabled={editBusy}
+              onChange={(e) => setPromptDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                  e.preventDefault();
+                  void commitEditPrompt();
+                } else if (e.key === "Escape") {
+                  setEditingPrompt(false);
+                }
+              }}
+            />
+            <div className="mt-2 flex items-center justify-end gap-1.5">
+              <button
+                type="button"
+                disabled={editBusy}
+                onClick={() => setEditingPrompt(false)}
+                className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs text-fg-muted hover:bg-hover hover:text-fg"
+              >
+                <X size={12} /> 取消
+              </button>
+              <button
+                type="button"
+                disabled={editBusy || !promptDraft.trim()}
+                onClick={() => void commitEditPrompt()}
+                className="inline-flex items-center gap-1 rounded-full bg-accent px-3 py-1 text-xs font-medium text-accent-contrast hover:opacity-90 disabled:opacity-50"
+              >
+                <Check size={12} /> 保存并重发
+              </button>
+            </div>
+          </div>
+        ) : (
+          <>
+            <div className="max-w-[85%] rounded-[18px] bg-bubble px-4 py-2.5 text-[13.5px] leading-[1.65] break-words whitespace-pre-wrap text-fg">
+              {turn.prompt}
+            </div>
+            <div className="flex items-center gap-1 opacity-0 transition-opacity group-hover/user:opacity-100 focus-within:opacity-100">
+              <CopyButton text={turn.prompt} className="h-6 px-1.5" label="复制" />
+              {onEditPrompt && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPromptDraft(turn.prompt);
+                    setEditingPrompt(true);
+                  }}
+                  className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[11.5px] text-fg-faint transition-colors hover:bg-hover hover:text-fg"
+                  title="编辑此消息并重新发送"
+                >
+                  <Pencil size={12} />
+                  <span>编辑</span>
+                </button>
+              )}
+              {onRecallTurn && (
+                <button
+                  type="button"
+                  onClick={() => onRecallTurn(turn.key, isRunning)}
+                  className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[11.5px] text-fg-faint transition-colors hover:bg-hover hover:text-red"
+                  title={isRunning ? "停止当前任务并撤回此消息" : "撤回此消息"}
+                >
+                  <Undo2 size={12} />
+                  <span>撤回</span>
+                </button>
+              )}
+            </div>
+          </>
+        )}
       </div>
 
       {/* 运行中：过程实时平铺 */}
@@ -631,6 +951,7 @@ function ProcessItemView({
   turnFinished,
   nodeSplits,
   expertName,
+  fileStats,
   onOpenChanges,
   onOpenVisual
 }: {
@@ -640,7 +961,8 @@ function ProcessItemView({
   turnFinished: boolean;
   nodeSplits: Map<string, { processSteps: NodeStep[]; finalText: string }>;
   expertName: (id: string) => string;
-  onOpenChanges: () => void;
+  fileStats: FileChangeStat[];
+  onOpenChanges: (filePath?: string) => void;
   onOpenVisual: (nodeId?: string) => void;
 }) {
   switch (item.kind) {
@@ -669,6 +991,8 @@ function ProcessItemView({
           multiStep={multiStep}
           turnFinished={turnFinished}
           expertName={expertName}
+          fileStats={fileStats}
+          onOpenChanges={onOpenChanges}
           onOpenVisual={onOpenVisual}
         />
       );
@@ -727,6 +1051,8 @@ function NodeActivity({
   multiStep,
   turnFinished,
   expertName,
+  fileStats,
+  onOpenChanges,
   onOpenVisual
 }: {
   node: NodeState;
@@ -734,6 +1060,8 @@ function NodeActivity({
   multiStep: boolean;
   turnFinished: boolean;
   expertName: (id: string) => string;
+  fileStats: FileChangeStat[];
+  onOpenChanges: (filePath?: string) => void;
   onOpenVisual: (nodeId?: string) => void;
 }) {
   const live = node.status === "running" || node.status === "waiting_approval";
@@ -764,6 +1092,8 @@ function NodeActivity({
       mode="codex"
       textVariant={!turnFinished && !multiStep ? "answer" : "narration"}
       keyPrefix={node.nodeId}
+      fileStats={fileStats}
+      onOpenChanges={onOpenChanges}
     />
   );
 
@@ -807,7 +1137,7 @@ function WorktreeRow({
   onOpenChanges
 }: {
   item: Extract<TimelineItem, { kind: "worktree" }>;
-  onOpenChanges: () => void;
+  onOpenChanges: (filePath?: string) => void;
 }) {
   switch (item.action) {
     case "created":
@@ -824,7 +1154,7 @@ function WorktreeRow({
         <button
           type="button"
           className="flex w-full items-center gap-2 rounded-lg bg-subtle px-3 py-2 text-left text-[12.5px] text-fg hover:bg-hover"
-          onClick={onOpenChanges}
+          onClick={() => onOpenChanges()}
         >
           <GitBranch size={14} className="shrink-0 text-fg-muted" />
           <span className="flex-1">
@@ -1041,21 +1371,146 @@ export function ApprovalCard({
   );
 }
 
-/** Codex 风格右上角浮动上下文卡片：展示当前分支「更改」与「来源」文件摘要 */
+/** 拆分文件路径为目录前缀与高亮文件名 */
+function splitDirAndFile(filePath: string): { dir: string; file: string } {
+  const norm = filePath.replace(/\\/g, "/");
+  const idx = norm.lastIndexOf("/");
+  if (idx < 0) return { dir: "", file: norm };
+  return { dir: norm.slice(0, idx + 1), file: norm.slice(idx + 1) };
+}
+
+/** Codex 风格底部「已编辑 N 个文件」汇总卡：点击头部或卡片查看总变更，点击任意文件直达右侧对应 Diff */
+function EditedFilesSummaryCard({
+  files,
+  totalAdditions,
+  totalDeletions,
+  onOpenChanges,
+  onDiscard
+}: {
+  files: FileChangeStat[];
+  totalAdditions: number;
+  totalDeletions: number;
+  onOpenChanges: (filePath?: string) => void;
+  onDiscard?: () => void;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const DEFAULT_VISIBLE = 3;
+  const visible = expanded ? files : files.slice(0, DEFAULT_VISIBLE);
+  const hiddenCount = Math.max(0, files.length - DEFAULT_VISIBLE);
+
+  return (
+    <div className="mx-auto mb-2.5 w-full max-w-[760px] overflow-hidden rounded-2xl border border-line bg-surface shadow-[0_2px_10px_rgba(0,0,0,0.04)]">
+      {/* 汇总头部：点击整行直接打开右侧总变更 */}
+      <div className="flex items-center gap-2.5 border-b border-line/70 px-3.5 py-2.5">
+        <button
+          type="button"
+          onClick={() => onOpenChanges()}
+          className="flex min-w-0 flex-1 items-center gap-2.5 text-left transition-opacity hover:opacity-85"
+          title="点击查看全部代码变更"
+        >
+          <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-line bg-subtle/70 text-fg-muted">
+            <FileDiff size={14} />
+          </span>
+          <div className="min-w-0">
+            <div className="text-[12.5px] font-semibold text-fg">已编辑 {files.length} 个文件</div>
+            <div className="flex items-center gap-1.5 font-code text-[11px] font-medium tabular-nums">
+              <span className="text-green">+{totalAdditions}</span>
+              <span className="text-red">-{totalDeletions}</span>
+            </div>
+          </div>
+        </button>
+        <div className="flex shrink-0 items-center gap-1.5">
+          {onDiscard && (
+            <button
+              type="button"
+              onClick={onDiscard}
+              className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11.5px] text-fg-muted transition-colors hover:bg-hover hover:text-fg"
+              title="撤销隔离分支变更"
+            >
+              <span>撤销</span>
+              <RotateCcw size={11.5} />
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => onOpenChanges()}
+            className="rounded-lg border border-line bg-surface px-2.5 py-1 text-[11.5px] font-medium text-fg transition-colors hover:bg-hover"
+          >
+            查看变更
+          </button>
+        </div>
+      </div>
+
+      {/* 修改文件明细行：文件名换色高亮 + 右侧 +N -M，点击直达该文件 Diff */}
+      <div className="flex flex-col divide-y divide-line/40">
+        {visible.map((f) => {
+          const { dir, file } = splitDirAndFile(f.path);
+          return (
+            <button
+              key={f.path}
+              type="button"
+              onClick={() => onOpenChanges(f.path)}
+              title={`点击查看 ${f.path} 的代码变更`}
+              className="group flex w-full items-center gap-3 px-4 py-2 text-left text-[12px] transition-colors hover:bg-hover/70"
+            >
+              <span className="min-w-0 flex-1 truncate font-code">
+                {dir && <span className="text-fg-faint">{dir}</span>}
+                <span className="font-semibold text-blue group-hover:underline">{file}</span>
+              </span>
+              <span className="inline-flex shrink-0 items-center gap-1.5 font-code text-[11.5px] font-medium tabular-nums">
+                <span className="text-green">+{f.additions}</span>
+                <span className="text-red">-{f.deletions}</span>
+              </span>
+            </button>
+          );
+        })}
+      </div>
+
+      {hiddenCount > 0 && (
+        <button
+          type="button"
+          onClick={() => setExpanded((v) => !v)}
+          className="flex w-full items-center gap-1 border-t border-line/60 px-4 py-2 text-[11.5px] font-medium text-fg-muted transition-colors hover:bg-hover/60 hover:text-fg"
+        >
+          <span>{expanded ? "收起文件列表" : `再显示 ${hiddenCount} 个文件`}</span>
+          <ChevronDown size={13} className={`transition-transform ${expanded ? "rotate-180" : ""}`} />
+        </button>
+      )}
+    </div>
+  );
+}
+
+/** Codex 风格右上角浮动上下文卡片：展示当前分支「更改 (+N -M)」与「来源」（上传图片 + 修改/关联文件） */
 function CodexContextCard({
   task,
   detail,
+  branch,
+  fileStats,
+  totalAdditions,
+  totalDeletions,
+  attachmentIds,
+  attachmentPreviews,
+  onPreviewImage,
   onOpenChanges,
+  onOpenFiles,
   onOpenVisual
 }: {
   task: TaskSummary;
   detail: TaskDetail | undefined;
-  onOpenChanges: () => void;
+  branch: string;
+  fileStats: FileChangeStat[];
+  totalAdditions: number;
+  totalDeletions: number;
+  attachmentIds: string[];
+  attachmentPreviews: Record<string, AttachmentPreview>;
+  onPreviewImage: (img: AttachmentPreview) => void;
+  onOpenChanges: (filePath?: string) => void;
+  onOpenFiles?: () => void;
   onOpenVisual: () => void;
 }) {
   const { editedFiles, touchedFiles } = useMemo(() => {
-    const edited = new Set<string>();
-    const touched = new Set<string>();
+    const edited = new Set<string>(fileStats.map((f) => f.path));
+    const touched = new Set<string>(fileStats.map((f) => f.path));
     for (const node of Object.values(detail?.nodes ?? {})) {
       if (isSystemNodeId(node.nodeId)) continue;
       for (const step of node.steps ?? []) {
@@ -1071,66 +1526,92 @@ function CodexContextCard({
       }
     }
     return { editedFiles: [...edited], touchedFiles: [...touched] };
-  }, [detail?.nodes]);
+  }, [detail?.nodes, fileStats]);
 
-  const changedCount = detail?.worktree?.changedFiles ?? editedFiles.length;
-  const branchLabel = detail?.worktree?.branch ?? task.branchName ?? "main";
-  const repoName = baseName(task.workspacePath);
-  const sources = (editedFiles.length > 0 ? editedFiles : touchedFiles).slice(0, 3);
-
-  if (!repoName && sources.length === 0 && changedCount === 0) return null;
+  const repoName = baseName(task.workspacePath) || "工作区";
+  const imageSources = attachmentIds
+    .map((id) => attachmentPreviews[id])
+    .filter((x): x is AttachmentPreview => Boolean(x));
+  const fileSources = (editedFiles.length > 0 ? editedFiles : touchedFiles).slice(0, Math.max(0, 4 - imageSources.length));
 
   return (
-    <aside className="pointer-events-none absolute top-4 right-5 z-10 hidden w-[236px] min-[1220px]:block">
+    <aside className="pointer-events-none absolute top-4 right-5 z-10 hidden w-[236px] min-[1024px]:block">
       <div className="pointer-events-auto rounded-2xl border border-line bg-surface/95 p-3.5 shadow-[0_6px_24px_rgba(0,0,0,0.06)] backdrop-blur-xs">
         {/* 更改 */}
         <div className="text-[11px] font-medium text-fg-faint">更改</div>
         <button
           type="button"
-          onClick={onOpenChanges}
+          onClick={() => onOpenChanges()}
           className="mt-1.5 flex w-full items-center gap-1.5 rounded-lg px-1.5 py-1 -mx-1.5 text-left text-[12px] text-fg transition-colors hover:bg-hover"
+          title="点击打开右侧代码变更面板"
         >
           <GitBranch size={12.5} className="shrink-0 text-fg-muted" />
           <span className="min-w-0 flex-1 truncate font-medium">
             {repoName}
-            {branchLabel ? <span className="font-normal text-fg-muted"> · {branchLabel}</span> : null}
+            {branch ? <span className="font-normal text-fg-muted"> · {branch}</span> : null}
           </span>
-          {changedCount > 0 && (
-            <span className="shrink-0 text-[11px] font-medium tabular-nums text-green">
-              +{changedCount}
-            </span>
-          )}
+          <span className="inline-flex shrink-0 items-center gap-1 font-code text-[11px] font-medium tabular-nums">
+            <span className="text-green">+{totalAdditions}</span>
+            <span className="text-red">-{totalDeletions}</span>
+          </span>
         </button>
 
         {/* 来源 */}
-        {sources.length > 0 && (
-          <div className="mt-3 border-t border-line pt-2.5">
-            <div className="mb-1.5 flex items-center justify-between text-[11px] font-medium text-fg-faint">
-              <span>来源</span>
-              <span className="tabular-nums">{touchedFiles.length}</span>
-            </div>
-            <div className="space-y-1">
-              {sources.map((filePath) => (
-                <div
-                  key={filePath}
-                  title={filePath}
-                  className="flex items-center gap-1.5 truncate text-[11.5px] text-fg-muted"
-                >
-                  <FileText size={11.5} className="shrink-0 text-fg-faint" />
-                  <span className="truncate font-code text-[11px]">{shortenTarget(filePath, 26)}</span>
-                </div>
-              ))}
-            </div>
+        <div className="mt-3 border-t border-line pt-2.5">
+          <div className="mb-1.5 flex items-center justify-between text-[11px] font-medium text-fg-faint">
+            <span>来源</span>
             <button
               type="button"
-              onClick={changedCount > 0 ? onOpenChanges : onOpenVisual}
-              className="mt-2 inline-flex items-center gap-1.5 text-[11.5px] text-fg-faint transition-colors hover:text-fg"
+              onClick={() => (onOpenFiles ? onOpenFiles() : onOpenChanges())}
+              className="flex h-4 w-4 items-center justify-center rounded text-fg-faint transition-colors hover:bg-hover hover:text-fg"
+              title="查看项目文件"
             >
-              <Link2 size={11.5} />
-              <span>查看全部</span>
+              <Plus size={12} />
             </button>
           </div>
-        )}
+          <div className="space-y-1">
+            {imageSources.slice(0, 3).map((img) => (
+              <button
+                key={img.id}
+                type="button"
+                onClick={() => onPreviewImage(img)}
+                title={`点击预览图片：${img.name}`}
+                className="flex w-full items-center gap-1.5 rounded-md px-1 py-0.5 -mx-1 text-left text-[11.5px] text-fg-muted transition-colors hover:bg-hover hover:text-fg"
+              >
+                <ImageIcon size={11.5} className="shrink-0 text-fg-faint" />
+                <span className="truncate font-code text-[11px]">{img.name}</span>
+              </button>
+            ))}
+            {fileSources.map((filePath) => {
+              const isEdited = editedFiles.includes(filePath);
+              return (
+                <button
+                  key={filePath}
+                  type="button"
+                  onClick={() => (isEdited ? onOpenChanges(filePath) : onOpenFiles ? onOpenFiles() : onOpenChanges(filePath))}
+                  title={filePath}
+                  className="flex w-full items-center gap-1.5 rounded-md px-1 py-0.5 -mx-1 text-left text-[11.5px] transition-colors hover:bg-hover"
+                >
+                  <FileText size={11.5} className={`shrink-0 ${isEdited ? "text-blue" : "text-fg-faint"}`} />
+                  <span className={`truncate font-code text-[11px] ${isEdited ? "font-medium text-blue" : "text-fg-muted"}`}>
+                    {shortenTarget(filePath, 26)}
+                  </span>
+                </button>
+              );
+            })}
+            {imageSources.length === 0 && fileSources.length === 0 && (
+              <div className="text-[11px] text-fg-faint">暂无关联文件或附件</div>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={() => (fileStats.length > 0 ? onOpenChanges() : onOpenFiles ? onOpenFiles() : onOpenVisual())}
+            className="mt-2 inline-flex items-center gap-1.5 text-[11.5px] text-fg-faint transition-colors hover:text-fg"
+          >
+            <Link2 size={11.5} />
+            <span>查看全部</span>
+          </button>
+        </div>
       </div>
     </aside>
   );

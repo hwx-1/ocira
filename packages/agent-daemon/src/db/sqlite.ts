@@ -1142,6 +1142,24 @@ class DaemonDatabase {
     return this.db.prepare("DELETE FROM task_followups WHERE task_id = ? AND id = ?").run(taskId, id).changes > 0;
   }
 
+  /** 将当前任务的所有排队追问合并为一条（保留最新元数据），便于「一键发送」时让 AI 一次性处理最新消息队列 */
+  public collapseQueuedFollowUps(taskId: string): QueuedFollowUp | undefined {
+    return this.db.transaction(() => {
+      const items = this.listQueuedFollowUps(taskId);
+      if (items.length <= 1) return items[0];
+      const latest = items[items.length - 1];
+      const mergedPrompt = items.map((item) => item.prompt.trim()).filter(Boolean).join("\n\n");
+      const mergedAttachments = [...new Set(items.flatMap((item) => item.attachmentIds ?? []))].slice(0, 4);
+      this.db.prepare("DELETE FROM task_followups WHERE task_id = ?").run(taskId);
+      return this.enqueueFollowUp(taskId, {
+        prompt: mergedPrompt,
+        expertId: latest.expertId,
+        attachmentIds: mergedAttachments,
+        modelChoice: latest.modelChoice
+      });
+    })();
+  }
+
   /** 移到队首：重排独立 sort_order，不改自增 id、不影响已取出的历史记录 */
   public prioritizeQueuedFollowUp(taskId: string, id: number): boolean {
     return this.db.transaction(() => {
@@ -1572,6 +1590,19 @@ class DaemonDatabase {
     return this.db.transaction(() => {
       this.db.prepare("DELETE FROM chat_messages WHERE session_id = ?").run(id);
       return this.db.prepare("DELETE FROM chat_sessions WHERE id = ?").run(id).changes > 0;
+    })();
+  }
+
+  /** 撤回会话中从指定消息 ID 起（含该条及之后的所有回复）的消息记录 */
+  public recallChatMessagesFrom(sessionId: string, messageId: number): number {
+    return this.db.transaction(() => {
+      const deleted = this.db
+        .prepare("DELETE FROM chat_messages WHERE session_id = ? AND id >= ?")
+        .run(sessionId, messageId).changes;
+      if (deleted > 0) {
+        this.db.prepare("UPDATE chat_sessions SET updated_at = ? WHERE id = ?").run(Date.now(), sessionId);
+      }
+      return deleted;
     })();
   }
 

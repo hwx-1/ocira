@@ -52,23 +52,94 @@ function stepDuration(step: ToolStep): string {
   return ms >= 1500 ? formatDuration(ms) : "";
 }
 
-/** 单个工具调用行：图标 + 动词 + 对象（命令用等宽代码片段） */
-function ToolRow({ step }: { step: ToolStep }) {
+export interface FileChangeStat {
+  path: string;
+  additions: number;
+  deletions: number;
+}
+
+function matchFileStat(target: string | undefined, stats?: FileChangeStat[]): FileChangeStat | undefined {
+  if (!target || !stats || stats.length === 0) return undefined;
+  const norm = target.replace(/\\/g, "/").replace(/^\.\//, "");
+  return (
+    stats.find((s) => s.path === norm) ??
+    stats.find((s) => norm.endsWith(`/${s.path}`) || s.path.endsWith(`/${norm}`) || s.path === norm.split("/").pop())
+  );
+}
+
+/** 单个工具调用行：图标 + 动词 + 对象（修改文件高亮并带 +N -M，点击直达右侧代码变更） */
+function ToolRow({
+  step,
+  fileStats,
+  onOpenChanges
+}: {
+  step: ToolStep;
+  fileStats?: FileChangeStat[];
+  onOpenChanges?: (filePath?: string) => void;
+}) {
   const info = classifyToolLabel(step.label);
   const Icon = CATEGORY_ICON[info.category];
   const running = step.status === "running";
-  const verb = running ? info.activeVerb : info.doneVerb;
+  const verb = running
+    ? info.activeVerb
+    : step.status === "failed" && info.category === "command"
+      ? "命令执行失败"
+      : info.category === "command"
+        ? "已运行"
+        : info.category === "read"
+          ? "已读取"
+          : info.category === "search"
+            ? "已搜索"
+            : info.category === "edit"
+              ? "已编辑"
+              : info.doneVerb;
   const duration = stepDuration(step);
+  const isEdit = info.category === "edit" && Boolean(info.target);
+  const stat = isEdit ? matchFileStat(info.target, fileStats) : undefined;
+
+  if (isEdit && onOpenChanges) {
+    return (
+      <button
+        type="button"
+        onClick={() => onOpenChanges(stat?.path ?? info.target)}
+        className="thread-enter group/edit flex w-fit max-w-full min-w-0 items-center gap-2 rounded-md px-1.5 py-[3px] -mx-1.5 text-left text-[12.5px] transition-colors hover:bg-blue/8"
+        title={`点击在右侧代码变更中查看 ${stat?.path ?? info.target}`}
+      >
+        <Icon size={13} className="shrink-0 text-blue" />
+        <span className={`shrink-0 text-blue/80 ${running ? "thread-shimmer font-medium" : ""}`}>{verb}</span>
+        <span className="min-w-0 truncate font-code text-[11.5px] font-medium text-blue group-hover/edit:underline">
+          {shortenTarget(info.target!, 72)}
+        </span>
+        {stat && (
+          <span className="inline-flex shrink-0 items-center gap-1 font-code text-[11px] font-medium tabular-nums">
+            <span className="text-green">+{stat.additions}</span>
+            <span className="text-red">-{stat.deletions}</span>
+          </span>
+        )}
+        <StatusMark status={step.status} />
+        {duration && <span className="shrink-0 text-[11px] tabular-nums text-fg-faint">{duration}</span>}
+      </button>
+    );
+  }
+
   return (
     <div className="thread-enter flex min-w-0 items-center gap-2 py-[3px] text-[12.5px] text-fg-muted" title={step.label}>
-      <Icon size={13} className="shrink-0 text-fg-faint" />
+      <Icon size={13} className={`shrink-0 ${isEdit ? "text-blue" : "text-fg-faint"}`} />
       <span className={`shrink-0 ${running ? "thread-shimmer font-medium" : ""}`}>{verb}</span>
       {info.target &&
         (info.category === "command" || info.category === "git" ? (
           <code className="min-w-0 truncate rounded-[5px] bg-active px-1.5 py-[1px] font-code text-[11.5px] text-fg">{info.target}</code>
         ) : (
-          <span className="min-w-0 truncate font-code text-[11.5px] text-fg">{shortenTarget(info.target, 72)}</span>
+          <span className={`min-w-0 truncate font-code text-[11.5px] ${isEdit ? "font-medium text-blue" : "text-fg"}`}>
+            {shortenTarget(info.target, 72)}
+          </span>
         ))}
+      {stat && (
+        <span className="inline-flex shrink-0 items-center gap-1 font-code text-[11px] font-medium tabular-nums">
+          <span className="text-green">+{stat.additions}</span>
+          <span className="text-red">-{stat.deletions}</span>
+        </span>
+      )}
       <StatusMark status={step.status} />
       {duration && <span className="shrink-0 text-[11px] tabular-nums text-fg-faint">{duration}</span>}
     </div>
@@ -112,7 +183,21 @@ function ExploreRow({ tools, live }: { tools: ToolStep[]; live: boolean }) {
   );
 }
 
-function EntryView({ entry, live, isLast, textVariant }: { entry: ActivityEntry; live: boolean; isLast: boolean; textVariant: "answer" | "narration" }) {
+function EntryView({
+  entry,
+  live,
+  isLast,
+  textVariant,
+  fileStats,
+  onOpenChanges
+}: {
+  entry: ActivityEntry;
+  live: boolean;
+  isLast: boolean;
+  textVariant: "answer" | "narration";
+  fileStats?: FileChangeStat[];
+  onOpenChanges?: (filePath?: string) => void;
+}) {
   switch (entry.kind) {
     case "thinking": {
       const stepLive = live && entry.step.endedAt === undefined;
@@ -132,12 +217,22 @@ function EntryView({ entry, live, isLast, textVariant }: { entry: ActivityEntry;
     case "explore":
       return <ExploreRow tools={entry.tools} live={live && isLast} />;
     case "tool":
-      return <ToolRow step={entry.step} />;
+      return <ToolRow step={entry.step} fileStats={fileStats} onOpenChanges={onOpenChanges} />;
   }
 }
 
 /** Codex 风格紧凑动作摘要行：「✎ 编辑了文件运行了命令」「🔍 已读取文件运行了命令」「>_ 运行了命令」 */
-function ActionGroupRow({ entry, live }: { entry: Extract<CodexActivityEntry, { kind: "action-group" }>; live: boolean }) {
+function ActionGroupRow({
+  entry,
+  live,
+  fileStats,
+  onOpenChanges
+}: {
+  entry: Extract<CodexActivityEntry, { kind: "action-group" }>;
+  live: boolean;
+  fileStats?: FileChangeStat[];
+  onOpenChanges?: (filePath?: string) => void;
+}) {
   const running = entry.tools.some((t) => t.status === "running");
   const failed = entry.tools.filter((t) => t.status === "failed").length;
   const [manual, setManual] = useState<boolean | null>(null);
@@ -151,8 +246,21 @@ function ActionGroupRow({ entry, live }: { entry: Extract<CodexActivityEntry, { 
           ? Terminal
           : CATEGORY_ICON[entry.primaryCategory];
 
+  // 提取本组内实际编辑的文件，方便单行直接展示彩色文件名 + +N -M 并一键跳转右侧代码变更
+  const editedTargets = useMemo(() => {
+    const seen = new Set<string>();
+    const list: Array<{ raw: string; stat?: FileChangeStat }> = [];
+    for (const tool of entry.tools) {
+      const info = classifyToolLabel(tool.label);
+      if (info.category !== "edit" || !info.target || seen.has(info.target)) continue;
+      seen.add(info.target);
+      list.push({ raw: info.target, stat: matchFileStat(info.target, fileStats) });
+    }
+    return list;
+  }, [entry.tools, fileStats]);
+
   return (
-    <div className="thread-enter flex min-w-0 flex-col">
+    <div className="thread-enter flex min-w-0 flex-col gap-1">
       <button
         type="button"
         className="group inline-flex w-fit max-w-full min-w-0 items-center gap-1.5 py-[3px] text-left text-[12.5px] text-fg-faint transition-colors hover:text-fg-muted"
@@ -162,16 +270,42 @@ function ActionGroupRow({ entry, live }: { entry: Extract<CodexActivityEntry, { 
         {live && running ? (
           <Loader2 size={12} className="shrink-0 animate-spin text-fg-faint" />
         ) : (
-          <Icon size={13} className="shrink-0 text-fg-faint" />
+          <Icon size={13} className={`shrink-0 ${editedTargets.length > 0 ? "text-blue" : "text-fg-faint"}`} />
         )}
         <span className={`truncate ${live && running ? "thread-shimmer font-medium" : ""}`}>{entry.summary}</span>
         {failed > 0 && <span className="shrink-0 text-[11px] text-red">· {failed} 失败</span>}
-        {open && <ChevronDown size={12} className="shrink-0 text-fg-faint" />}
+        {open ? (
+          <ChevronDown size={12} className="shrink-0 text-fg-faint" />
+        ) : (
+          <ChevronRight size={12} className="shrink-0 text-fg-faint/70 transition-opacity group-hover:text-fg-muted" />
+        )}
       </button>
+      {/* 被修改的文件：换色高亮 + 展示 +N -M，点击直达右侧代码变更 */}
+      {!open && editedTargets.length > 0 && (
+        <div className="flex flex-wrap items-center gap-1.5 pl-4">
+          {editedTargets.map(({ raw, stat }) => (
+            <button
+              key={raw}
+              type="button"
+              onClick={() => onOpenChanges?.(stat?.path ?? raw)}
+              className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-blue/25 bg-blue/8 px-2 py-0.5 text-[11.5px] transition-colors hover:border-blue/50 hover:bg-blue/14"
+              title={`点击在右侧代码变更中查看 ${stat?.path ?? raw}`}
+            >
+              <span className="truncate font-code font-medium text-blue">{shortenTarget(stat?.path ?? raw, 42)}</span>
+              {stat && (
+                <span className="inline-flex shrink-0 items-center gap-1 font-code text-[10.5px] font-medium tabular-nums">
+                  <span className="text-green">+{stat.additions}</span>
+                  <span className="text-red">-{stat.deletions}</span>
+                </span>
+              )}
+            </button>
+          ))}
+        </div>
+      )}
       {open && (
         <div className="mt-0.5 ml-[6px] flex flex-col border-l border-line pl-3 pb-1">
           {entry.tools.map((tool, idx) => (
-            <ToolRow key={`${tool.callId ?? tool.label}_${idx}`} step={tool} />
+            <ToolRow key={`${tool.callId ?? tool.label}_${idx}`} step={tool} fileStats={fileStats} onOpenChanges={onOpenChanges} />
           ))}
         </div>
       )}
@@ -188,13 +322,17 @@ export function ActivityLog({
   live,
   textVariant = "narration",
   mode = "default",
-  keyPrefix = "a"
+  keyPrefix = "a",
+  fileStats,
+  onOpenChanges
 }: {
   steps: NodeStep[];
   live: boolean;
   textVariant?: "answer" | "narration";
   mode?: "default" | "codex";
   keyPrefix?: string;
+  fileStats?: FileChangeStat[];
+  onOpenChanges?: (filePath?: string) => void;
 }) {
   const defaultEntries = useMemo(
     () => (mode === "default" ? buildActivityEntries(steps, keyPrefix) : []),
@@ -212,7 +350,15 @@ export function ActivityLog({
         {codexEntries.map((entry, idx) => {
           const isLast = idx === codexEntries.length - 1;
           if (entry.kind === "action-group") {
-            return <ActionGroupRow key={entry.key} entry={entry} live={live && isLast} />;
+            return (
+              <ActionGroupRow
+                key={entry.key}
+                entry={entry}
+                live={live && isLast}
+                fileStats={fileStats}
+                onOpenChanges={onOpenChanges}
+              />
+            );
           }
           if (entry.kind === "thinking") {
             const stepLive = live && entry.step.endedAt === undefined;
@@ -241,7 +387,15 @@ export function ActivityLog({
   return (
     <div className="flex min-w-0 flex-col gap-1">
       {defaultEntries.map((entry, idx) => (
-        <EntryView key={entry.key} entry={entry} live={live} isLast={idx === defaultEntries.length - 1} textVariant={textVariant} />
+        <EntryView
+          key={entry.key}
+          entry={entry}
+          live={live}
+          isLast={idx === defaultEntries.length - 1}
+          textVariant={textVariant}
+          fileStats={fileStats}
+          onOpenChanges={onOpenChanges}
+        />
       ))}
     </div>
   );

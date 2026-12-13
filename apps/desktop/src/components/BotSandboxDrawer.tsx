@@ -4,6 +4,8 @@ import {
   Brain,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Circle,
   CircleX,
   ExternalLink,
@@ -21,6 +23,7 @@ import {
   X
 } from "lucide-react";
 import type { CollabApi, GroupChatStreamItem, GroupTaskStepItem } from "../hooks/useCollab";
+import { extractStructuredSteps, useTaskDetailStream } from "../hooks/useTaskDetailStream";
 import { daemonRpc } from "../lib/daemon-rpc";
 import {
   relativeTime,
@@ -31,6 +34,8 @@ import {
   type WorkerState
 } from "../lib/workspace-types";
 import { BotAvatar } from "./BotAvatar";
+import { ActivityLog } from "./thread/ActivityLog";
+import { ThinkingRow } from "./thread/ThreadPrimitives";
 
 const STATE_LABEL: Record<WorkerState, string> = {
   idle: "空闲",
@@ -107,6 +112,7 @@ export function BotSandboxDrawer({
   const [error, setError] = useState<string | null>(null);
   const [prompt, setPrompt] = useState("");
   const [overrideMode, setOverrideMode] = useState(false);
+  const [rawLogsOpen, setRawLogsOpen] = useState(false);
 
   // 切换 Bot 或外部指定 worker 时同步选中
   useEffect(() => {
@@ -133,6 +139,8 @@ export function BotSandboxDrawer({
   const detail = worker && collab.workerDetail?.worker.id === worker.id ? collab.workerDetail : null;
   const taskId = worker?.taskId ?? null;
   const taskStream = taskId ? collab.groupTaskStreams[taskId] : undefined;
+  const taskDetail = useTaskDetailStream(taskId);
+  const structured = useMemo(() => extractStructuredSteps(taskDetail), [taskDetail]);
 
   // 提取该 Bot 的思考记录（优先流式思考 → 聚焦消息思考 → 最近带思考的消息）
   const thinkingBlocks = useMemo(() => {
@@ -345,50 +353,78 @@ export function BotSandboxDrawer({
       {/* 主体内容区 */}
       <div className="min-h-0 flex-1 overflow-y-auto px-3.5 py-3">
         {tab === "process" && (
-          <div className="flex flex-col gap-4">
-            {/* 1. 思考过程 */}
-            <section>
-              <div className="mb-1.5 flex items-center gap-1.5 text-[11.5px] font-semibold text-fg">
-                <Brain size={13} className="text-accent" />
-                <span>思考过程（Thinking）</span>
-              </div>
-              {thinkingBlocks.length === 0 ? (
-                <div className="rounded-xl border border-line/60 bg-surface/60 px-3 py-2.5 text-[11.5px] text-fg-faint">
-                  当前暂无可展示的思考链（部分模型不返回 reasoning 字段，或尚未开始新一轮思考）。
+          <div className="flex flex-col gap-3.5">
+            {/* 1. 讨论/历史思考过程（默认折叠，点击展开） */}
+            {thinkingBlocks.length > 0 && (
+              <section className="rounded-xl border border-line/70 bg-surface px-3 py-2.5">
+                <div className="mb-1.5 flex items-center gap-1.5 text-[11px] font-semibold text-fg-faint">
+                  <Brain size={12} className="text-accent" />
+                  <span>思考过程（点击展开）</span>
                 </div>
-              ) : (
-                <div className="flex flex-col gap-2">
+                <div className="flex flex-col gap-1.5">
                   {thinkingBlocks.map((tb) => (
-                    <div key={tb.id} className="rounded-xl border border-line/70 bg-surface p-2.5">
-                      <div className="mb-1 flex items-center gap-1.5 text-[10.5px] text-fg-faint">
-                        <span className="font-medium text-fg-muted">{tb.label}</span>
-                        {tb.live && (
-                          <span className="inline-flex items-center gap-1 text-green">
-                            <Loader2 size={10} className="animate-spin" /> 思考中
-                          </span>
-                        )}
-                        {typeof tb.durationMs === "number" && (
-                          <span>· {(tb.durationMs / 1000).toFixed(1)}s</span>
-                        )}
-                        {tb.createdAt && <span className="ml-auto">{relativeTime(tb.createdAt)}</span>}
-                      </div>
-                      <div className="max-h-[220px] overflow-y-auto text-[11.5px] leading-[1.65] whitespace-pre-wrap break-words text-fg-muted">
-                        {tb.text}
-                      </div>
+                    <ThinkingRow
+                      key={tb.id}
+                      text={tb.text}
+                      live={Boolean(tb.live)}
+                      durationMs={tb.durationMs}
+                      defaultOpen={false}
+                    />
+                  ))}
+                </div>
+              </section>
+            )}
+
+            {/* 2. Codex 风格独立沙箱运行过程：阶段说明 + 默认折叠的执行指令组（点击展开查看命令/读取/编辑明细） */}
+            <section>
+              <div className="mb-2 flex items-center gap-1.5 text-[11px] font-semibold text-fg-faint">
+                <Terminal size={12} />
+                <span>执行过程与指令（默认折叠，点击展开）</span>
+                {worker && (
+                  <button
+                    type="button"
+                    className="ml-auto inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10.5px] font-normal text-fg-faint hover:bg-hover hover:text-fg"
+                    onClick={() => void collab.refreshWorkerDetail(worker.id)}
+                  >
+                    <RefreshCw size={10} /> 刷新
+                  </button>
+                )}
+              </div>
+
+              {structured.steps.length > 0 ? (
+                <div className="rounded-xl border border-line/70 bg-surface px-3.5 py-3">
+                  <ActivityLog
+                    steps={structured.steps}
+                    live={structured.live}
+                    mode="codex"
+                    keyPrefix={taskId ?? bot.id}
+                    onOpenChanges={() => setTab("diff")}
+                  />
+                </div>
+              ) : botProgressMessages.length > 0 ? (
+                <div className="flex flex-col gap-1.5 rounded-xl border border-line/70 bg-surface p-3">
+                  {botProgressMessages.map((pm) => (
+                    <div key={pm.id} className="flex items-start gap-2 border-b border-line/50 pb-1.5 text-[11.5px] last:border-b-0 last:pb-0">
+                      <span className="min-w-0 flex-1 break-words text-fg-muted">{pm.content}</span>
+                      <span className="shrink-0 text-[10px] text-fg-faint">{relativeTime(pm.createdAt)}</span>
                     </div>
                   ))}
+                </div>
+              ) : (
+                <div className="rounded-xl border border-line/60 bg-surface/60 px-3 py-3 text-[11.5px] text-fg-faint">
+                  该 Bot 尚未启动独立沙箱任务（在「并行派活」或「任务板认领」模式下会自动为其创建隔离 Git worktree 沙箱）。
                 </div>
               )}
             </section>
 
-            {/* 2. 执行步骤流水线 */}
-            {steps.length > 0 && (
-              <section>
-                <div className="mb-1.5 flex items-center gap-1.5 text-[11.5px] font-semibold text-fg">
-                  <Activity size={13} className="text-green" />
-                  <span>沙箱执行步骤</span>
+            {/* 3. DAG 步骤概览（多步时展示） */}
+            {steps.length > 1 && (
+              <section className="rounded-xl border border-line/70 bg-surface px-3 py-2.5">
+                <div className="mb-1.5 flex items-center gap-1.5 text-[11px] font-semibold text-fg-faint">
+                  <Activity size={12} className="text-green" />
+                  <span>任务步骤 ({steps.filter((s) => s.status === "completed").length}/{steps.length})</span>
                 </div>
-                <div className="flex flex-col gap-1.5 rounded-xl border border-line/70 bg-surface p-2.5">
+                <div className="flex flex-col gap-1.5">
                   {steps.map((s, idx) => (
                     <div key={s.id || idx} className="flex items-center gap-2 text-[11.5px]">
                       {s.status === "completed" ? (
@@ -409,51 +445,34 @@ export function BotSandboxDrawer({
               </section>
             )}
 
-            {/* 3. 沙箱实时运行日志与转录 */}
-            <section>
-              <div className="mb-1.5 flex items-center gap-1.5 text-[11.5px] font-semibold text-fg">
-                <Terminal size={13} className="text-fg-muted" />
-                <span>独立沙箱运行过程</span>
-                {worker && (
-                  <button
-                    type="button"
-                    className="ml-auto inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10.5px] font-normal text-fg-faint hover:bg-hover hover:text-fg"
-                    onClick={() => void collab.refreshWorkerDetail(worker.id)}
-                  >
-                    <RefreshCw size={10} /> 刷新
-                  </button>
+            {/* 4. 底层原始事件日志（默认折叠，仅排障时按需展开） */}
+            {transcript.length > 0 && (
+              <section>
+                <button
+                  type="button"
+                  onClick={() => setRawLogsOpen((v) => !v)}
+                  className="inline-flex items-center gap-1 text-[11px] text-fg-faint hover:text-fg-muted"
+                >
+                  {rawLogsOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                  <span>底层原始事件日志 ({transcript.length} 条)</span>
+                </button>
+                {rawLogsOpen && (
+                  <div className="mt-1.5 flex max-h-[260px] flex-col gap-1 overflow-y-auto rounded-xl border border-line/70 bg-surface p-2.5">
+                    {transcript.map((item) => (
+                      <div key={item.cursor} className="border-b border-line/50 pb-1 last:border-b-0 last:pb-0">
+                        <div className="flex items-center gap-1.5 text-[10px] text-fg-faint">
+                          <span className="rounded bg-subtle px-1 py-px font-code">{item.type}</span>
+                          <span className="ml-auto">{relativeTime(item.createdAt)}</span>
+                        </div>
+                        <div className="mt-0.5 font-code text-[11px] leading-[1.5] break-words whitespace-pre-wrap text-fg-muted">
+                          {item.text}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
                 )}
-              </div>
-
-              {transcript.length > 0 ? (
-                <div className="flex flex-col gap-1.5 rounded-xl border border-line/70 bg-surface p-2.5">
-                  {transcript.map((item) => (
-                    <div key={item.cursor} className="border-b border-line/50 pb-1.5 last:border-b-0 last:pb-0">
-                      <div className="flex items-center gap-1.5 text-[10px] text-fg-faint">
-                        <span className="rounded bg-subtle px-1 py-px font-code">{item.type}</span>
-                        <span className="ml-auto">{relativeTime(item.createdAt)}</span>
-                      </div>
-                      <div className="mt-0.5 font-code text-[11px] leading-[1.55] break-words whitespace-pre-wrap text-fg-muted">
-                        {item.text}
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              ) : botProgressMessages.length > 0 ? (
-                <div className="flex flex-col gap-1.5 rounded-xl border border-line/70 bg-surface p-2.5">
-                  {botProgressMessages.map((pm) => (
-                    <div key={pm.id} className="flex items-start gap-2 border-b border-line/50 pb-1.5 text-[11.5px] last:border-b-0 last:pb-0">
-                      <span className="min-w-0 flex-1 break-words text-fg-muted">{pm.content}</span>
-                      <span className="shrink-0 text-[10px] text-fg-faint">{relativeTime(pm.createdAt)}</span>
-                    </div>
-                  ))}
-                </div>
-              ) : (
-                <div className="rounded-xl border border-line/60 bg-surface/60 px-3 py-2.5 text-[11.5px] text-fg-faint">
-                  该 Bot 尚未启动独立沙箱任务（在「并行派活」或「任务板认领」模式下会自动为其创建隔离 Git worktree 沙箱）。
-                </div>
-              )}
-            </section>
+              </section>
+            )}
           </div>
         )}
 

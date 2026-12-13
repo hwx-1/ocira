@@ -30,12 +30,15 @@ import {
 } from "lucide-react";
 import type { LocalSkillView } from "@myagent/protocol-sdk";
 import type { CollabApi, GroupChatStreamItem, GroupTaskStepItem, GroupTaskStreamItem } from "../hooks/useCollab";
+import { extractStructuredSteps, useTaskDetailStream } from "../hooks/useTaskDetailStream";
 import { usePrefs } from "../hooks/usePrefs";
 import { shouldSendPrompt } from "../lib/shortcuts";
 import { detectSummonTrigger, rankSummonSkills, resolveInlineSummons, stripSummonTrigger } from "../lib/summon-invocation";
 import { SummonMenu, TurnSkillBadges } from "./SummonMenu";
+import { ActivityLog } from "./thread/ActivityLog";
+import { splitFinalAnswer } from "./thread/activity-model";
 import { Markdown } from "./thread/Markdown";
-import { WorkingIndicator } from "./thread/ThreadPrimitives";
+import { ThinkingRow, WorkingIndicator } from "./thread/ThreadPrimitives";
 import { BotSandboxDrawer } from "./BotSandboxDrawer";
 import { WorkerDrawer } from "./WorkerDrawer";
 import { RunsPanel } from "./RunsPanel";
@@ -260,8 +263,18 @@ function GroupStreamingMessageCard({
             </button>
           )}
         </div>
+        {item.thinking && (
+          <div className="mb-1.5">
+            <ThinkingRow
+              text={item.thinking}
+              live={waiting}
+              durationMs={waiting ? undefined : item.thinkingDurationMs}
+              defaultOpen={false}
+            />
+          </div>
+        )}
         {waiting && (
-          <WorkingIndicator label={item.thinking ? "正在独立思考，点击头像可实时查看思考过程" : "正在整理总结回复"} startedAt={item.startedAt} />
+          <WorkingIndicator label={item.thinking ? "正在思考，点击上方标题可展开思考过程" : "正在整理总结回复"} startedAt={item.startedAt} />
         )}
         {shown && (
           <div className="rounded-2xl border border-line/60 bg-surface px-4 py-3 shadow-2xs">
@@ -336,6 +349,11 @@ function GroupTaskSessionCard({
   const steps = useMemo(() => deriveTaskSteps(stream, progressMsgs), [stream, progressMsgs]);
   const completedSteps = steps.filter((s) => s.status === "completed").length;
   const runningStep = steps.find((s) => s.status === "running");
+  const taskDetail = useTaskDetailStream(dispatch.taskId);
+  const structured = useMemo(() => extractStructuredSteps(taskDetail), [taskDetail]);
+  const splitSteps = useMemo(() => splitFinalAnswer(structured.steps), [structured.steps]);
+  const codexSteps = isRunning ? structured.steps : splitSteps.processSteps;
+  const effectiveSummary = shownOutput || cleanGroupSummary(splitSteps.finalText);
 
   return (
     <div className="rounded-xl border border-line/70 bg-surface p-3.5 shadow-2xs">
@@ -387,8 +405,21 @@ function GroupTaskSessionCard({
         </div>
       </div>
 
-      {/* 运行中：精简单行实时阶段提示，不把原始命令日志刷进群聊 */}
-      {isRunning && (
+      {/* Codex 风格过程流：阶段说明与默认折叠的执行指令组（点击展开查看命令/读取/编辑明细） */}
+      {codexSteps.length > 0 && (
+        <div className="mt-2.5 border-l-2 border-line/70 pl-3">
+          <ActivityLog
+            steps={codexSteps}
+            live={isRunning}
+            mode="codex"
+            keyPrefix={dispatch.taskId}
+            onOpenChanges={onInspectSandbox}
+          />
+        </div>
+      )}
+
+      {/* 运行中且尚未产生结构化步骤时：显示精简单行阶段提示 */}
+      {isRunning && codexSteps.length === 0 && (
         <div className="mt-2 flex items-center gap-2 rounded-lg bg-subtle/60 px-2.5 py-1.5 text-[11.5px] text-fg-muted">
           <Loader2 size={12} className="shrink-0 animate-spin text-green" />
           <span className="min-w-0 flex-1 truncate">
@@ -408,11 +439,11 @@ function GroupTaskSessionCard({
         </div>
       )}
 
-      {/* 群聊只展示干净排版后的总结答案（Markdown 渲染） */}
-      {shownOutput && (
+      {/* 群聊展示干净排版后的总结答案（Markdown 渲染） */}
+      {effectiveSummary && (
         <div className="mt-2.5 max-h-[360px] overflow-y-auto rounded-xl bg-subtle/40 px-3.5 py-2.5">
           <Markdown
-            text={shownOutput}
+            text={effectiveSummary}
             className="text-[13px] leading-[1.7] text-fg"
             trailing={isRunning ? <span className="inline-block h-[13px] w-[2px] animate-pulse bg-fg/70 align-middle" /> : undefined}
           />
@@ -420,7 +451,7 @@ function GroupTaskSessionCard({
       )}
 
       {/* 失败时只展示精简原因 + 引导点开沙箱排障 */}
-      {!shownOutput && resultMsg && status === "failed" && (
+      {!effectiveSummary && resultMsg && status === "failed" && (
         <div className="mt-2.5 flex items-center gap-2 rounded-lg bg-red-bg/60 px-3 py-2 text-[12px] text-red">
           <CircleX size={14} className="shrink-0" />
           <span className="min-w-0 flex-1 truncate">
@@ -867,6 +898,11 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
                 )}
               </div>
             </div>
+            {thinkingText && (
+              <div className="mb-1.5">
+                <ThinkingRow text={thinkingText} live={false} durationMs={thinkingDurationMs} defaultOpen={false} />
+              </div>
+            )}
             <div className="rounded-2xl border border-line/60 bg-surface px-4 py-3 shadow-2xs">
               <Markdown text={cleanGroupSummary(m.content) || m.content} className="text-[13.5px] leading-[1.7] text-fg" />
             </div>
