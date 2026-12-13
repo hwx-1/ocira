@@ -150,12 +150,21 @@ export function createWorkspaceTools(
       description: "在项目工作区内搜索关键词或函数定义",
       parameters: z.object({
         query: z.string().describe("要搜索的字符串或正则表达式"),
-        root: rootParam
+        root: z.string().optional().describe("搜索目录：工作区根名、相对主根的子目录或工作区内的绝对目录；缺省 = 主根")
       }),
       execute: async ({ query, root }) => {
-        const { root: entry } = resolveSafePathInRoots(roots, root, ".");
+        const scope = root?.trim() || ".";
+        // 根名优先；其他值按工作区路径解析，不依赖 daemon 进程的 cwd。
+        const named = listRoots(toRoots(roots)).find((entry) => entry.name === scope);
+        const { root: entry, fullPath } = resolveSafePathInRoots(roots, named?.path, named ? "." : scope);
+        if (!fs.statSync(fullPath, { throwIfNoEntry: false })?.isDirectory()) {
+          throw new Error(`搜索目录不存在或不是目录: ${scope}`);
+        }
+        const subdir = path.relative(entry.path, fullPath) || ".";
         try {
-          const out = execFileSync("git", ["grep", "-n", "-I", query], { cwd: entry.path, encoding: "utf8" });
+          const out = execFileSync("git", ["--literal-pathspecs", "grep", "-n", "-I", "-e", query, "--", subdir], {
+            cwd: entry.path, encoding: "utf8"
+          });
           return { root: entry.name, matches: out.split("\n").slice(0, 40).join("\n") || "未找到匹配项" };
         } catch {
           return { root: entry.name, matches: "未找到匹配项或当前目录非 Git 仓库" };

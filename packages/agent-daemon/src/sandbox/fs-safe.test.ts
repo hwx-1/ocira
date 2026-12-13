@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -67,6 +68,27 @@ describe("resolveSafePathInRoots", () => {
 });
 
 describe("createWorkspaceTools 多根", () => {
+  it("fs.searchCode 支持子目录范围，仍保留根选择和工作区边界", async () => {
+    const scope = "packages/agent-daemon/src/db";
+    fs.mkdirSync(path.join(primary, scope), { recursive: true });
+    fs.writeFileSync(path.join(primary, scope, "db.txt"), "primary-db");
+    for (const cwd of [primary, extra]) {
+      execFileSync("git", ["init", "-q"], { cwd });
+      execFileSync("git", ["add", "--", "."], { cwd });
+    }
+    const tools = createWorkspaceTools(roots(), "task_test", async () => ({ approved: true }));
+    const search = (query: string, root?: string) => tools["fs.searchCode"].execute!({ query, root }, {} as never);
+    expect(await search("primary", scope)).toMatchObject({ root: "primary", matches: `${scope}/db.txt:1:primary-db\n` });
+    expect(await search("primary")).toMatchObject({ matches: expect.stringContaining("a.txt:1:primary-a") });
+    for (const root of ["extra", extra]) {
+      expect(await search("extra", root)).toMatchObject({ root: "extra", matches: "b.txt:1:extra-b\n" });
+    }
+    await expect(search("primary", "missing")).rejects.toThrow(/搜索目录不存在/);
+    await expect(search("primary", "../outside")).rejects.toThrow(/拒绝访问工作区之外/);
+    fs.symlinkSync(outside, path.join(primary, "search-link"), "dir");
+    await expect(search("primary", "search-link")).rejects.toThrow(/拒绝访问工作区之外/);
+  });
+
   it("fs.readFile 可按 root 读取附加根文件", async () => {
     const tools = createWorkspaceTools(roots(), "task_test", async () => ({ approved: true }));
     const read = tools["fs.readFile"];
