@@ -31,6 +31,7 @@ import {
 import type { LocalSkillView } from "@myagent/protocol-sdk";
 import type { CollabApi, GroupChatStreamItem, GroupTaskStepItem, GroupTaskStreamItem } from "../hooks/useCollab";
 import { extractStructuredSteps, useTaskDetailStream } from "../hooks/useTaskDetailStream";
+import { clearDraft, loadDraft, saveDraft } from "../lib/draft-store";
 import { usePrefs } from "../hooks/usePrefs";
 import { shouldSendPrompt } from "../lib/shortcuts";
 import { detectSummonTrigger, rankSummonSkills, resolveInlineSummons, stripSummonTrigger } from "../lib/summon-invocation";
@@ -356,7 +357,7 @@ function GroupTaskSessionCard({
   const effectiveSummary = shownOutput || cleanGroupSummary(splitSteps.finalText);
 
   return (
-    <div className="rounded-xl border border-line/70 bg-surface p-3.5 shadow-2xs">
+    <div className="rounded-xl bg-surface p-3.5">
       {/* 卡片头部：点击 Bot 或右侧按钮查看该 Bot 独立沙箱的运行与思考过程 */}
       <div className="flex flex-wrap items-center gap-2">
         <button
@@ -486,7 +487,21 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
   const [renameDraft, setRenameDraft] = useState("");
   const [replyTo, setReplyTo] = useState<{ id: number; author: string; snippet: string } | null>(null);
 
-  const [text, setText] = useState("");
+  const groupDraftKey = activeId ? `group:${activeId}` : "group:none";
+  const [text, setTextState] = useState(() => loadDraft("group:none"));
+  const setText = React.useCallback(
+    (next: React.SetStateAction<string>) => {
+      setTextState((prev) => {
+        const value = typeof next === "function" ? next(prev) : next;
+        saveDraft(groupDraftKey, value);
+        return value;
+      });
+    },
+    [groupDraftKey]
+  );
+  useEffect(() => {
+    setTextState(loadDraft(groupDraftKey));
+  }, [groupDraftKey]);
   const [cursorPos, setCursorPos] = useState(0);
   const [mentionIdx, setMentionIdx] = useState(0);
   const [skillIdx, setSkillIdx] = useState(0);
@@ -675,7 +690,8 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
         replyToId: replyTo?.id,
         skillIds: effectiveSkillIds
       });
-      setText("");
+      clearDraft(groupDraftKey);
+      setTextState("");
       setTurnSkillIds([]);
       setReplyTo(null);
       if (sendMode !== "chat") void collab.refreshWorkers().catch(() => undefined);
@@ -903,7 +919,7 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
                 <ThinkingRow text={thinkingText} live={false} durationMs={thinkingDurationMs} defaultOpen={false} />
               </div>
             )}
-            <div className="rounded-2xl border border-line/60 bg-surface px-4 py-3 shadow-2xs">
+            <div className="rounded-2xl bg-subtle/45 px-4 py-3">
               <Markdown text={cleanGroupSummary(m.content) || m.content} className="text-[13.5px] leading-[1.7] text-fg" />
             </div>
           </div>
@@ -930,24 +946,22 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
       const total = dispatches.length || 1;
       const pct = Math.round(((doneCount + failCount) / total) * 100);
       return (
-        <div className="mx-auto my-2 w-full max-w-[780px] rounded-2xl border border-line bg-subtle/45 p-3.5" key={m.id}>
-          <div className="mb-2 flex flex-wrap items-center gap-2">
-            <span className="inline-flex items-center gap-1 rounded-full bg-surface px-2.5 py-0.5 text-[11px] font-semibold text-fg">
-              <Zap size={12} className="text-amber" />
-              并行任务编排
-            </span>
-            <span className="text-[11px] text-fg-muted">
+        <div className="mx-auto my-2 w-full max-w-[760px] rounded-2xl bg-subtle/40 p-3.5" key={m.id}>
+          <div className="mb-2 flex flex-wrap items-center gap-2 text-[11.5px]">
+            <Zap size={12} className="text-amber" />
+            <span className="font-semibold text-fg">并行协作</span>
+            <span className="text-fg-muted">
               {runCount > 0
                 ? `进行中 ${runCount} · 已完成 ${doneCount}/${total}`
                 : failCount > 0
-                  ? `已完成 ${doneCount}/${total} · 失败 ${failCount}`
+                  ? `完成 ${doneCount}/${total} · 失败 ${failCount}`
                   : `全部完成 ${doneCount}/${total}`}
             </span>
-            <span className="rounded-full bg-surface px-2 py-0.5 text-[10.5px] font-medium text-fg-muted">{pct}%</span>
+            <span className="tabular-nums text-fg-faint">{pct}%</span>
             <span className="ml-auto text-[10.5px] text-fg-faint">{relativeTime(m.createdAt)}</span>
           </div>
-          {/* 批次总进度条 */}
-          <div className="mb-2.5 h-1.5 w-full overflow-hidden rounded-full bg-active">
+          {/* 极简 1px 进度条 */}
+          <div className="mb-3 h-[3px] w-full overflow-hidden rounded-full bg-active">
             <div className="flex h-full w-full">
               {doneCount > 0 && (
                 <div
@@ -1221,18 +1235,13 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
                     <Pencil size={11} className="shrink-0 text-fg-faint opacity-0 group-hover:opacity-100" />
                   </button>
                 )}
-                <span className={`${CHIP} hidden bg-active text-fg-muted sm:inline-flex`}>{baseName(active.projectPath)}</span>
-                {active.isolation === "worktree" && (
-                  <span className={`${CHIP} hidden bg-active text-fg-muted lg:inline-flex`}>
-                    <GitBranch size={11} /> worktree
-                  </span>
-                )}
+                <span className="hidden truncate text-xs text-fg-faint sm:inline">{baseName(active.projectPath)}</span>
                 <div className="flex-1" />
                 <div className="inline-flex shrink-0 items-center gap-0.5 rounded-lg bg-subtle p-0.5 text-[11.5px] whitespace-nowrap">
                   <button
                     type="button"
                     className={`inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-0.5 whitespace-nowrap transition-colors ${
-                      groupView === "messages" ? "bg-surface font-medium text-fg" : "text-fg-muted hover:text-fg"
+                      groupView === "messages" ? "bg-surface font-medium text-fg shadow-2xs" : "text-fg-muted hover:text-fg"
                     }`}
                     onClick={() => setGroupView("messages")}
                   >
@@ -1242,17 +1251,17 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
                   <button
                     type="button"
                     className={`inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-0.5 whitespace-nowrap transition-colors ${
-                      groupView === "visual" ? "bg-surface font-medium text-fg" : "text-fg-muted hover:text-fg"
+                      groupView === "visual" ? "bg-surface font-medium text-fg shadow-2xs" : "text-fg-muted hover:text-fg"
                     }`}
                     onClick={() => setGroupView("visual")}
                   >
                     <LayoutGrid size={11} />
-                    <span>协作视图</span>
+                    <span>协作</span>
                   </button>
                   <button
                     type="button"
                     className={`inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-0.5 whitespace-nowrap transition-colors ${
-                      groupView === "board" ? "bg-surface font-medium text-fg" : "text-fg-muted hover:text-fg"
+                      groupView === "board" ? "bg-surface font-medium text-fg shadow-2xs" : "text-fg-muted hover:text-fg"
                     }`}
                     onClick={() => setGroupView("board")}
                   >
@@ -1265,13 +1274,78 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
                     )}
                   </button>
                 </div>
+
+                {groupWorkers.length > 0 && (
+                  <div className="relative shrink-0" ref={workersMenuRef}>
+                    <button
+                      type="button"
+                      className={`inline-flex h-7 items-center gap-1 rounded-lg px-2 text-[11.5px] whitespace-nowrap transition-colors ${
+                        activeWorkers.length > 0
+                          ? "bg-green-bg/70 text-green"
+                          : "bg-subtle text-fg-muted hover:bg-hover hover:text-fg"
+                      }`}
+                      onClick={() => setWorkersOpen((v) => !v)}
+                      title="查看各 Bot 的独立沙箱运行过程与代码变更"
+                    >
+                      <Cpu size={12} />
+                      <span>{activeWorkers.length > 0 ? `沙箱 ${activeWorkers.length}` : `沙箱 (${groupWorkers.length})`}</span>
+                      <ChevronDown size={11} />
+                    </button>
+                    {workersOpen && (
+                      <div className="absolute top-full right-0 z-30 mt-1.5 w-[280px] rounded-xl border border-line bg-surface p-1.5 shadow-[0_12px_36px_rgba(0,0,0,0.18)]">
+                        <div className="flex items-center justify-between px-2 py-1 text-[10.5px] font-medium text-fg-faint">
+                          <span>Bot 独立沙箱（点击查看过程与变更）</span>
+                          <span>{groupWorkers.length} 个</span>
+                        </div>
+                        <div className="max-h-[240px] overflow-y-auto">
+                          {groupWorkers.map((w) => {
+                            const bot = w.botId ? botOf.get(w.botId) : undefined;
+                            const selected =
+                              (inspectedBot?.workerId ? inspectedBot.workerId === w.id : false) ||
+                              w.id === collab.openWorkerId;
+                            return (
+                              <button
+                                type="button"
+                                key={w.id}
+                                className={`flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs transition-colors ${
+                                  selected ? "bg-amber-bg text-fg" : "text-fg-muted hover:bg-hover hover:text-fg"
+                                }`}
+                                onClick={() => {
+                                  setWorkersOpen(false);
+                                  if (w.botId && bot) {
+                                    inspectBot(w.botId, { workerId: w.id });
+                                  } else {
+                                    setInspectedBot(null);
+                                    void collab.openWorker(w.id);
+                                  }
+                                }}
+                              >
+                                <BotAvatar avatar={bot?.avatar} size="sm" />
+                                <div className="min-w-0 flex-1">
+                                  <div className="truncate font-medium text-fg">{bot?.name ?? w.id}</div>
+                                  <div className="truncate text-[10px] text-fg-faint">
+                                    第 {w.round} 轮 · {w.branchName || w.id}
+                                  </div>
+                                </div>
+                                <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${WORKER_STATE_DOT[w.state]}`} />
+                                <span className="shrink-0 text-[10.5px] text-fg-faint">{WORKER_STATE_LABEL[w.state]}</span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+
                 <button
                   type="button"
-                  className="inline-flex h-7 shrink-0 items-center gap-1 rounded-full bg-subtle px-2.5 text-[11.5px] font-medium whitespace-nowrap text-fg-muted hover:bg-hover hover:text-fg"
+                  className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg bg-subtle px-2 text-[11.5px] font-medium whitespace-nowrap text-fg-muted hover:bg-hover hover:text-fg"
                   onClick={() => setMembersOpen(true)}
+                  title="管理群成员"
                 >
                   <UserPlus size={12} />
-                  <span>成员 ({active.memberIds.length})</span>
+                  <span>{active.memberIds.length}</span>
                 </button>
                 <button
                   type="button"
@@ -1286,216 +1360,6 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
                   <Trash2 size={13} />
                 </button>
               </div>
-
-              {/* 紧凑单行状态栏（成员快速 @ + Worker 抽屉入口 + 进度开关） */}
-              <div className="flex items-center gap-2 border-b border-line px-4 py-1.5">
-                <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto">
-                  {active.memberIds.length === 0 && (
-                    <button
-                      type="button"
-                      className="inline-flex shrink-0 items-center gap-1 text-xs text-accent hover:underline"
-                      onClick={() => setMembersOpen(true)}
-                    >
-                      <Plus size={12} /> 群内还没有 Bot，点击添加成员
-                    </button>
-                  )}
-                  {active.memberIds.map((id) => {
-                    const bot = botOf.get(id);
-                    const st = statuses.find((s) => s.botId === id);
-                    const state = st?.status ?? "idle";
-                    return (
-                      <span
-                        className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-subtle px-2 py-0.5 text-[11.5px] whitespace-nowrap text-fg-muted"
-                        key={id}
-                        title={bot?.persona || bot?.name}
-                      >
-                        <button
-                          type="button"
-                          className="inline-flex items-center gap-1 hover:text-fg"
-                          title={`点击查看 ${bot?.name ?? id} 的独立沙箱与思考过程`}
-                          onClick={() => bot && inspectBot(bot.id)}
-                        >
-                          <BotAvatar avatar={bot?.avatar} size="sm" />
-                          <span className="max-w-[100px] truncate">{bot?.name ?? id}</span>
-                        </button>
-                        <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${STATE_DOT[state]}`} />
-                        <span className="text-[10.5px] text-fg-faint">{STATE_LABEL[state]}</span>
-                        {st?.taskId && (state === "running" || state === "awaiting_approval") && (
-                          <button type="button" className={ICON_BTN} title="打开当前任务" onClick={() => onOpenTask(st.taskId!)}>
-                            <Send size={10} />
-                          </button>
-                        )}
-                      </span>
-                    );
-                  })}
-                </div>
-
-                <div className="flex shrink-0 items-center gap-1.5">
-                  {groupWorkers.length > 0 && (
-                    <div className="relative" ref={workersMenuRef}>
-                      <button
-                        type="button"
-                        className={`inline-flex h-6 items-center gap-1.5 rounded-full border px-2 text-[11px] whitespace-nowrap transition-colors ${
-                          activeWorkers.length > 0
-                            ? "border-green/40 bg-green-bg/60 text-green"
-                            : "border-line bg-surface text-fg-muted hover:bg-hover hover:text-fg"
-                        }`}
-                        onClick={() => setWorkersOpen((v) => !v)}
-                        title="查看各 Bot 的独立沙箱执行体"
-                      >
-                        <Cpu size={11} />
-                        <span>
-                          {activeWorkers.length > 0
-                            ? `沙箱 · ${activeWorkers.length} 运行中`
-                            : `沙箱 (${groupWorkers.length})`}
-                        </span>
-                        <ChevronDown size={11} />
-                      </button>
-                      {workersOpen && (
-                        <div className="absolute top-full right-0 z-30 mt-1.5 w-[280px] rounded-xl border border-line bg-surface p-1.5 shadow-[0_12px_36px_rgba(0,0,0,0.18)]">
-                          <div className="flex items-center justify-between px-2 py-1 text-[10.5px] font-medium text-fg-faint">
-                            <span>Bot 独立沙箱（点击查看过程与变更）</span>
-                            <span>{groupWorkers.length} 个</span>
-                          </div>
-                          <div className="max-h-[240px] overflow-y-auto">
-                            {groupWorkers.map((w) => {
-                              const bot = w.botId ? botOf.get(w.botId) : undefined;
-                              const selected =
-                                (inspectedBot?.workerId ? inspectedBot.workerId === w.id : false) ||
-                                w.id === collab.openWorkerId;
-                              return (
-                                <button
-                                  type="button"
-                                  key={w.id}
-                                  className={`flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs transition-colors ${
-                                    selected ? "bg-amber-bg text-fg" : "text-fg-muted hover:bg-hover hover:text-fg"
-                                  }`}
-                                  onClick={() => {
-                                    setWorkersOpen(false);
-                                    if (w.botId && bot) {
-                                      inspectBot(w.botId, { workerId: w.id });
-                                    } else {
-                                      setInspectedBot(null);
-                                      void collab.openWorker(w.id);
-                                    }
-                                  }}
-                                >
-                                  <BotAvatar avatar={bot?.avatar} size="sm" />
-                                  <div className="min-w-0 flex-1">
-                                    <div className="truncate font-medium text-fg">{bot?.name ?? w.id}</div>
-                                    <div className="truncate text-[10px] text-fg-faint">
-                                      第 {w.round} 轮 · {w.id}
-                                    </div>
-                                  </div>
-                                  <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${WORKER_STATE_DOT[w.state]}`} />
-                                  <span className="shrink-0 text-[10.5px] text-fg-faint">{WORKER_STATE_LABEL[w.state]}</span>
-                                </button>
-                              );
-                            })}
-                          </div>
-                        </div>
-                      )}
-                    </div>
-                  )}
-
-                  <button
-                    type="button"
-                    className="inline-flex h-6 shrink-0 items-center gap-1 rounded-full bg-subtle px-2 text-[11px] whitespace-nowrap text-fg-muted hover:bg-hover hover:text-fg"
-                    title={showProgress ? "隐藏任务中间进度条" : "显示任务中间进度条"}
-                    onClick={() => setShowProgress((v) => !v)}
-                  >
-                    {showProgress ? <Eye size={11} /> : <EyeOff size={11} />}
-                    <span>{showProgress ? "进度" : "已隐藏"}</span>
-                  </button>
-                </div>
-              </div>
-
-              {/* 实时编排进度总览条（在消息视图中置顶展示当前进展与各成员步骤） */}
-              {groupView === "messages" && liveProgressSummary && liveProgressSummary.total > 0 && (
-                <div className="border-b border-line bg-subtle/40 px-4 py-2">
-                  <div className="mx-auto flex w-full max-w-[780px] flex-col gap-1.5">
-                    <div className="flex items-center gap-2 text-xs">
-                      {liveProgressSummary.running > 0 ? (
-                        <Loader2 size={13} className="shrink-0 animate-spin text-green" />
-                      ) : liveProgressSummary.failed > 0 ? (
-                        <CircleX size={13} className="shrink-0 text-red" />
-                      ) : (
-                        <CheckCircle2 size={13} className="shrink-0 text-green" />
-                      )}
-                      <span className="font-semibold text-fg">
-                        {liveProgressSummary.running > 0
-                          ? `正在编排执行（${liveProgressSummary.running} 进行中 · ${liveProgressSummary.completed}/${liveProgressSummary.total} 已完成）`
-                          : liveProgressSummary.failed > 0
-                            ? `执行结束（完成 ${liveProgressSummary.completed}/${liveProgressSummary.total} · 失败 ${liveProgressSummary.failed}）`
-                            : `全部执行完成（${liveProgressSummary.completed}/${liveProgressSummary.total}）`}
-                      </span>
-                      <span className="rounded-full bg-surface px-2 py-px text-[10.5px] font-medium text-fg-muted">
-                        {liveProgressSummary.percent}%
-                      </span>
-                      <button
-                        type="button"
-                        className="ml-auto inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[11px] text-fg-muted hover:bg-hover hover:text-fg"
-                        onClick={() => setProgressExpanded((v) => !v)}
-                      >
-                        {progressExpanded ? (
-                          <>
-                            <span>收起</span>
-                            <ChevronUp size={12} />
-                          </>
-                        ) : (
-                          <>
-                            <span>展开明细</span>
-                            <ChevronDown size={12} />
-                          </>
-                        )}
-                      </button>
-                    </div>
-                    <div className="h-1 w-full overflow-hidden rounded-full bg-active">
-                      <div className="flex h-full w-full">
-                        {liveProgressSummary.completed > 0 && (
-                          <div
-                            className="h-full bg-green transition-all duration-300"
-                            style={{ width: `${(liveProgressSummary.completed / liveProgressSummary.total) * 100}%` }}
-                          />
-                        )}
-                        {liveProgressSummary.failed > 0 && (
-                          <div
-                            className="h-full bg-red transition-all duration-300"
-                            style={{ width: `${(liveProgressSummary.failed / liveProgressSummary.total) * 100}%` }}
-                          />
-                        )}
-                        {liveProgressSummary.running > 0 && (
-                          <div
-                            className="h-full animate-pulse bg-accent/70 transition-all duration-300"
-                            style={{ width: `${(liveProgressSummary.running / liveProgressSummary.total) * 100}%` }}
-                          />
-                        )}
-                      </div>
-                    </div>
-                    {progressExpanded && (
-                      <div className="mt-0.5 grid grid-cols-1 gap-1.5 sm:grid-cols-2">
-                        {liveProgressSummary.items.map((item) => (
-                          <button
-                            key={item.taskId}
-                            type="button"
-                            className="flex items-center gap-2 rounded-lg bg-surface/80 px-2.5 py-1.5 text-left text-[11.5px] hover:bg-hover"
-                            onClick={() => inspectBot(item.botId)}
-                            title="点击查看该 Bot 独立沙箱的运行过程与思考过程"
-                          >
-                            <BotAvatar avatar={item.avatar} size="sm" />
-                            <span className="max-w-[110px] shrink-0 truncate font-medium text-fg">{item.name}</span>
-                            <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${STATE_DOT[item.status]}`} />
-                            <span className="min-w-0 flex-1 truncate text-fg-muted">
-                              {item.steps.length > 0 ? `[${item.completedSteps}/${item.steps.length}] ` : ""}
-                              {item.currentLabel}
-                            </span>
-                          </button>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                </div>
-              )}
 
               {/* 消息流 / 协作可视化视图 / 任务板 */}
               {groupView === "visual" ? (
@@ -1553,16 +1417,16 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
                       onInspectBot={() => inspectBot(item.botId)}
                     />
                   ))}
-                  {runningBots.length > 0 && streamingList.length === 0 && (
-                    <div className="mx-auto flex w-full max-w-[780px] flex-wrap items-center gap-1.5 px-1 py-1 text-xs text-fg-muted">
-                      <Loader2 size={13} className="shrink-0 animate-spin text-green" />
+                  {runningBots.length > 0 && streamingList.length === 0 && !liveProgressSummary?.running && (
+                    <div className="mx-auto flex w-full max-w-[760px] flex-wrap items-center gap-1.5 px-1 py-1 text-xs text-fg-faint">
+                      <Loader2 size={12} className="shrink-0 animate-spin text-green" />
                       {runningBots.map((b) => (
                         <span key={b.id} className="inline-flex items-center gap-1">
                           <BotAvatar avatar={b.avatar} size="xs" />
                           <span>{b.name}</span>
                         </span>
                       ))}
-                      <span>正在思考或工作中…</span>
+                      <span>正在思考…</span>
                     </div>
                   )}
                 </div>
@@ -1763,22 +1627,30 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
                       </button>
                     </div>
 
-                    {/* 快捷 @ 按钮（单行水平滚动，避免多行堆叠） */}
-                    <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
-                      {activeBots.slice(0, 5).map((bot) => (
-                        <button
-                          type="button"
-                          key={bot.id}
-                          className="flex h-6 shrink-0 max-w-[130px] items-center gap-1 rounded-full px-2 text-[11px] whitespace-nowrap text-fg-muted hover:bg-hover disabled:opacity-50"
-                          title={`定向 @${bot.name}`}
-                          disabled={disabled}
-                          onClick={() => appendMention(bot.name)}
-                        >
-                          <AtSign size={11} />
-                          <span className="truncate">{bot.name}</span>
-                        </button>
-                      ))}
-                    </div>
+                    <div className="flex-1" />
+
+                    {/* 极简 @ 召唤按钮（点击弹出成员选择，无横向滚动条） */}
+                    <button
+                      type="button"
+                      className="inline-flex h-7 shrink-0 items-center gap-1 rounded-full px-2 text-[11.5px] text-fg-muted hover:bg-hover hover:text-fg disabled:opacity-50"
+                      title="召唤指定 Bot（或直接输入 @）"
+                      disabled={disabled || activeBots.length === 0}
+                      onClick={() => {
+                        const prefix = text && !/\s$/.test(text) ? `${text} @` : `${text}@`;
+                        setText(prefix);
+                        setCursorPos(prefix.length);
+                        requestAnimationFrame(() => {
+                          const el = textareaRef.current;
+                          if (el) {
+                            el.focus();
+                            el.setSelectionRange(prefix.length, prefix.length);
+                          }
+                        });
+                      }}
+                    >
+                      <AtSign size={13} />
+                      <span className="hidden sm:inline">提及</span>
+                    </button>
 
                     <button
                       type="button"

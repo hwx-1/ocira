@@ -33,6 +33,7 @@ import { MenuItem, Picker } from "./Picker";
 import { CopyButton, Markdown } from "./thread/Markdown";
 import { ThinkingRow, WorkingIndicator } from "./thread/ThreadPrimitives";
 import { WaitingQueueBar } from "./thread/WaitingQueueBar";
+import { clearDraft, loadDraft, saveDraft } from "../lib/draft-store";
 
 interface ChatViewProps {
   chat: ReturnType<typeof useChat>;
@@ -403,7 +404,23 @@ function ChatTaskCard({ task, onOpen }: {
 
 /** 多轮对话视图：会话管理（新建 / 切换 / 重命名 / 删除）+ 流式消息 + 图片识图 */
 export function ChatView({ chat, models, taskModels, experts = [], bots = [], skills = [], onRefreshSkills, disabled, botChat }: ChatViewProps & { botChat?: BotChatProps }) {
-  const [draft, setDraft] = useState("");
+  const draftKey = botChat?.bot.id
+    ? `bot:${botChat.bot.id}:${chat.activeId ?? "new"}`
+    : `chat:${chat.activeId ?? "new"}`;
+  const [draft, setDraftState] = useState(() => loadDraft(draftKey));
+  const setDraft = React.useCallback(
+    (next: React.SetStateAction<string>) => {
+      setDraftState((prev) => {
+        const value = typeof next === "function" ? next(prev) : next;
+        saveDraft(draftKey, value);
+        return value;
+      });
+    },
+    [draftKey]
+  );
+  useEffect(() => {
+    setDraftState(loadDraft(draftKey));
+  }, [draftKey]);
   const [images, setImages] = useState<{ name: string; dataURL: string }[]>([]);
   const [modelId, setModelId] = useState("");
   const [switchingModel, setSwitchingModel] = useState(false);
@@ -610,7 +627,8 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
           { summonedBotId: effectiveBotId, skillIds: effectiveSkillIds }
         );
     if (accepted) {
-      setDraft((current) => current === draft ? "" : current);
+      clearDraft(draftKey);
+      setDraftState((current) => current === draft ? "" : current);
       setImages((current) => current === images ? [] : current);
       setTurnBotId("");
       setTurnSkillIds([]);

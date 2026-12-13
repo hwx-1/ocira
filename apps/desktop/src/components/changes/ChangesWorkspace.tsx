@@ -468,21 +468,23 @@ export function ChangesWorkspace(props: ChangesWorkspaceProps) {
 
   return (
     <div className={`relative flex h-full min-h-0 min-w-0 flex-col bg-surface ${props.compact ? "text-xs" : ""}`}>
-      <div className="flex h-11 shrink-0 items-center gap-2 border-b border-line px-3">
-        <GitCompareArrows size={15} className="shrink-0 text-fg-muted" />
-        {props.repositoryPicker}
-        <div className="flex min-w-0 items-center gap-2 text-[12px]">
+      <div className="flex min-h-[42px] shrink-0 flex-wrap items-center gap-x-2 gap-y-1.5 border-b border-line px-3 py-1.5">
+        <div className="flex min-w-0 flex-1 items-center gap-1.5 text-[12px]">
+          <GitCompareArrows size={14} className="shrink-0 text-fg-muted" />
+          {props.repositoryPicker}
           <span className="flex min-w-0 items-center gap-1 font-code text-fg">
             <GitBranch size={12} className="shrink-0 text-fg-muted" />
-            <span className="max-w-[180px] truncate">{props.worktree?.branch ?? branch ?? "读取中…"}</span>
+            <span className={`${props.compact ? "max-w-[96px]" : "max-w-[180px]"} truncate`}>
+              {props.worktree?.branch ?? branch ?? "读取中…"}
+            </span>
           </span>
           {c.isWorktree ? (
-            <span className="shrink-0 rounded-full bg-active px-2 py-0.5 text-[10.5px] text-fg-muted">
+            <span className="shrink-0 rounded-full bg-active px-2 py-0.5 text-[10.5px] whitespace-nowrap text-fg-muted">
               相对基线 {props.worktree?.baseRef ?? source?.baseRef ?? "HEAD"}
             </span>
           ) : (
             <select
-              className="max-w-[130px] rounded-md border border-line bg-surface px-1.5 py-0.5 text-[11px] text-fg-muted outline-none"
+              className="max-w-[110px] shrink-0 rounded-md border border-line bg-surface px-1.5 py-0.5 text-[11px] text-fg-muted outline-none"
               value={c.scope}
               onChange={(event) => c.setScope(event.target.value as "working" | "staged")}
               title="变更范围"
@@ -492,14 +494,13 @@ export function ChangesWorkspace(props: ChangesWorkspaceProps) {
             </select>
           )}
         </div>
-        <span className="shrink-0 text-[11.5px] text-fg-faint">
-          {files.length} 个文件
-          <span className="ml-1.5 text-green">+{totalAdditions}</span>
-          <span className="ml-1 text-red">−{totalDeletions}</span>
+        <span className="inline-flex shrink-0 items-center gap-1 text-[11.5px] whitespace-nowrap tabular-nums text-fg-faint">
+          <span>{files.length} 文件</span>
+          <span className="text-green">+{totalAdditions}</span>
+          <span className="text-red">−{totalDeletions}</span>
         </span>
-        <div className="min-w-0 flex-1" />
-        {viewedCount > 0 && (
-          <span className="hidden shrink-0 text-[10.5px] text-fg-faint md:inline">已看 {viewedCount}/{files.length}</span>
+        {viewedCount > 0 && !props.compact && (
+          <span className="hidden shrink-0 text-[10.5px] whitespace-nowrap text-fg-faint md:inline">已看 {viewedCount}/{files.length}</span>
         )}
         {props.worktree && (
           <div className="flex shrink-0 items-center gap-1.5">

@@ -118,6 +118,10 @@ interface StreamWithFallbackParams {
   tools?: Record<string, CoreTool>;
   maxSteps?: number;
   abortSignal?: AbortSignal;
+  /** 本机 CLI 执行工作目录（任务节点传入 workspaceRoot/worktreePath） */
+  cwd?: string;
+  /** 任务节点允许本机 CLI 写入代码 */
+  allowWrite?: boolean;
   onRoute?: (info: { endpointId: string; logicalModelId: string }) => void;
   /** 内部：Provider 已产生文本或工具调用，禁止透明重试。 */
   onCandidateCommit?: () => void;
@@ -1241,6 +1245,8 @@ export class ModelPoolGateway {
       prompt?: string;
       messages?: CoreMessage[];
       abortSignal?: AbortSignal;
+      cwd?: string;
+      allowWrite?: boolean;
       ephemeral?: boolean;
       ociraSessionId?: string;
       getCliSessionId?: (sessionKey: string) => string | undefined;
@@ -1264,6 +1270,8 @@ export class ModelPoolGateway {
       system: params.system,
       messages: this.toLocalCliMessages(params.prompt, params.messages),
       abortSignal: params.abortSignal,
+      cwd: params.cwd,
+      allowWrite: params.allowWrite,
       ephemeral,
       ociraSessionId: ephemeral ? undefined : params.ociraSessionId,
       cliSessionId: ephemeral ? undefined : params.getCliSessionId?.(sessionKey),
@@ -1590,7 +1598,10 @@ export class ModelPoolGateway {
       strict: params.strict,
       requiredCapability: hasTools ? "tool_use" : params.tier === "vision" ? "vision" : undefined
     });
-    const candidates = rawCandidates.filter((ep) => !hasTools || isProviderRoute(ep) || ep.providerType !== "local-cli");
+    const canLocalCliEdit = Boolean(params.cwd && params.allowWrite);
+    const candidates = rawCandidates.filter(
+      (ep) => !hasTools || isProviderRoute(ep) || ep.providerType !== "local-cli" || canLocalCliEdit
+    );
 
     if (candidates.length === 0) {
       const onlyLocalCli = hasTools && rawCandidates.some((ep) => !isProviderRoute(ep) && ep.providerType === "local-cli");
@@ -1814,6 +1825,13 @@ export class ModelPoolGateway {
     }
 
     const model = this.createLanguageModel(ep);
+    const toolEntries = params.tools ? Object.keys(params.tools) : [];
+    const normalizedToolLookup = new Map<string, string>();
+    for (const key of toolEntries) {
+      normalizedToolLookup.set(key.toLowerCase(), key);
+      normalizedToolLookup.set(key.replace(/[.:]/g, "_").toLowerCase(), key);
+      normalizedToolLookup.set(key.replace(/[_:]/g, ".").toLowerCase(), key);
+    }
 
     return streamText({
       model,
@@ -1823,6 +1841,16 @@ export class ModelPoolGateway {
       tools: params.tools,
       maxSteps: params.maxSteps ?? 10,
       abortSignal: params.abortSignal,
+      experimental_repairToolCall: async ({ toolCall }) => {
+        if (!params.tools || toolCall.toolName in params.tools) return null;
+        const raw = toolCall.toolName.trim();
+        const repaired =
+          normalizedToolLookup.get(raw.toLowerCase()) ??
+          normalizedToolLookup.get(raw.replace(/[.:]/g, "_").toLowerCase()) ??
+          normalizedToolLookup.get(raw.replace(/[_:]/g, ".").toLowerCase());
+        if (!repaired || !(repaired in params.tools)) return null;
+        return { ...toolCall, toolName: repaired };
+      },
       onFinish: ({ usage }) => {
         this.markSuccess(ep);
         daemonDb.recordUsage({

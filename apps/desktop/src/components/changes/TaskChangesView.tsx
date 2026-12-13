@@ -5,6 +5,9 @@ import { ChangesWorkspace } from "./ChangesWorkspace";
 
 interface TaskChangesViewProps {
   task: TaskSummary;
+  /** 可选：来自实时事件的工作树路径兜底，避免 worktree 任务刚创建时回落到主工作区 */
+  worktreePathOverride?: string | null;
+  baseRefOverride?: string | null;
   onFollowUp: (taskId: string, prompt: string) => Promise<void>;
   onOpenFile?: (absolutePath: string) => void;
   onClose?: () => void;
@@ -20,9 +23,11 @@ interface TaskChangesViewProps {
 /** 任务代码变更的主区域宽屏模式：worktree 对比 baseRef；本地任务直接审阅工作区。 */
 export function TaskChangesView(props: TaskChangesViewProps) {
   const { task } = props;
-  const isWorktree = task.isolation === "worktree" && Boolean(task.worktreePath);
+  const effectiveWorktreePath = props.worktreePathOverride || task.worktreePath;
+  const effectiveBaseRef = props.baseRefOverride || task.baseRef || undefined;
+  const isWorktree = task.isolation === "worktree" && Boolean(effectiveWorktreePath);
   const source: ChangesSource | null = isWorktree
-    ? { kind: "worktree", cwd: task.worktreePath!, taskId: task.id, baseRef: task.baseRef ?? undefined }
+    ? { kind: "worktree", cwd: effectiveWorktreePath!, taskId: task.id, baseRef: effectiveBaseRef }
     : task.workspacePath
       ? { kind: "local", cwd: task.workspacePath }
       : null;

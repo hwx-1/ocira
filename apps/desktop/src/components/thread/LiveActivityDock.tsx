@@ -200,25 +200,14 @@ export function LiveActivityDock({ task, detail, onOpenChanges, onOpenVisual }: 
   })();
 
   return (
-    <div className="relative mx-auto -mb-3 w-full max-w-[732px] px-1">
-      {/* 顶部居中浮动 `•••` 展开胶囊（对齐 Codex） */}
-      <button
-        type="button"
-        onClick={() => setExpanded((v) => !v)}
-        aria-expanded={expanded}
-        title={expanded ? "收起进行列表" : "展开进行列表"}
-        className="absolute -top-3 left-1/2 z-20 flex h-[22px] -translate-x-1/2 items-center justify-center rounded-full border border-line bg-surface px-2.5 text-fg-muted shadow-[0_2px_8px_rgba(0,0,0,0.06)] transition-colors hover:border-line-strong hover:bg-hover hover:text-fg"
-      >
-        <MoreHorizontal size={13} />
-      </button>
-
-      {/* 贴合输入框顶部的柔和浅灰抽屉 */}
-      <div className="overflow-hidden rounded-t-[18px] border border-b-0 border-line bg-subtle/85 pt-2.5 pb-4 backdrop-blur-[2px]">
-        {/* 头部单行摘要（点击亦可切换展开/收起） */}
-        <div className="flex min-w-0 items-center gap-2 px-3.5 py-0.5 text-[12px]">
+    <div className="mx-auto mb-2 w-full max-w-[760px]">
+      <div className="overflow-hidden rounded-xl border border-line/80 bg-subtle/75 py-1.5">
+        {/* 头部单行摘要（无负边距、无溢出胶囊，不与上方卡片或下方输入框重叠） */}
+        <div className="flex min-w-0 items-center gap-2 px-3 py-0.5 text-[12px]">
           <button
             type="button"
             onClick={() => setExpanded((v) => !v)}
+            aria-expanded={expanded}
             className="flex min-w-0 flex-1 items-center gap-2 text-left text-fg-muted hover:text-fg"
           >
             {headline.icon}
@@ -239,13 +228,22 @@ export function LiveActivityDock({ task, detail, onOpenChanges, onOpenVisual }: 
             <button
               type="button"
               onClick={onOpenChanges}
-              className="inline-flex shrink-0 items-center gap-1 rounded-full bg-surface/80 px-2 py-0.5 text-[11px] font-medium text-fg-muted transition-colors hover:bg-surface hover:text-fg"
+              className="inline-flex shrink-0 items-center gap-1 rounded-full bg-surface px-2 py-0.5 text-[11px] font-medium text-fg-muted transition-colors hover:bg-hover hover:text-fg"
               title="查看代码变更"
             >
               <GitBranch size={10.5} />
               <span>{changedFilesCount} 变更</span>
             </button>
           )}
+          <button
+            type="button"
+            onClick={() => setExpanded((v) => !v)}
+            aria-expanded={expanded}
+            title={expanded ? "收起进行列表" : "展开进行列表"}
+            className="flex h-5 w-5 shrink-0 items-center justify-center rounded text-fg-faint hover:bg-hover hover:text-fg"
+          >
+            <MoreHorizontal size={13} />
+          </button>
         </div>
 
         {/* 展开态：完整进行列表（多步骤任务清单 + 工具/文件编辑流） */}

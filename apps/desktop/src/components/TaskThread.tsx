@@ -217,32 +217,72 @@ export function TaskThread(props: TaskThreadProps) {
     };
   }, [task.id]);
 
+  const effectiveWorktreePath = detail?.worktree?.worktreePath ?? task.worktreePath;
+  const effectiveBaseRef = detail?.worktree?.baseRef ?? task.baseRef ?? undefined;
+  const isWorktreeTask = task.isolation === "worktree" && Boolean(effectiveWorktreePath);
   const changesSource = useMemo<ChangesSource | null>(() => {
-    if (task.isolation === "worktree" && task.worktreePath) {
-      return { kind: "worktree", cwd: task.worktreePath, taskId: task.id, baseRef: task.baseRef ?? undefined };
+    if (isWorktreeTask && effectiveWorktreePath) {
+      return { kind: "worktree", cwd: effectiveWorktreePath, taskId: task.id, baseRef: effectiveBaseRef };
     }
     return task.workspacePath ? { kind: "local", cwd: task.workspacePath } : null;
-  }, [task.id, task.isolation, task.worktreePath, task.baseRef, task.workspacePath]);
+  }, [task.id, isWorktreeTask, effectiveWorktreePath, effectiveBaseRef, task.workspacePath]);
   const repoChanges = useRepoChanges(changesSource, true);
 
-  const fileStats = useMemo<FileChangeStat[]>(
-    () =>
-      (repoChanges.changes?.files ?? []).map((f) => ({
-        path: f.path,
-        additions: f.additions ?? 0,
-        deletions: f.deletions ?? 0
-      })),
-    [repoChanges.changes?.files]
-  );
+  /** 提取当前对话实际编辑过的文件路径集合（用于本地目录模式下严格隔离其他对话的改动） */
+  const ownEditedTargets = useMemo(() => {
+    const targets: string[] = [];
+    const seen = new Set<string>();
+    const add = (raw?: string) => {
+      const norm = raw?.trim().replace(/\\/g, "/").replace(/^\.\//, "");
+      if (!norm || seen.has(norm)) return;
+      seen.add(norm);
+      targets.push(norm);
+    };
+    for (const node of Object.values(detail?.nodes ?? {})) {
+      if (isSystemNodeId(node.nodeId)) continue;
+      for (const step of node.steps ?? []) {
+        if (step.kind !== "tool") continue;
+        const info = classifyToolLabel(step.label);
+        if (info.category === "edit" && info.target) add(info.target);
+      }
+    }
+    for (const item of detail?.items ?? []) {
+      if (item.kind === "approval" && item.approval.actionType === "fs.writeFile" && item.approved !== false) {
+        add(item.approval.payload.filePath);
+      }
+    }
+    return targets;
+  }, [detail?.nodes, detail?.items]);
+
+  // worktree 模式天然隔离；本地目录模式严格只展示当前对话实际改过的文件，不混入其他对话改动
+  const fileStats = useMemo<FileChangeStat[]>(() => {
+    const rawFiles = (repoChanges.changes?.files ?? []).map((f) => ({
+      path: f.path,
+      additions: f.additions ?? 0,
+      deletions: f.deletions ?? 0
+    }));
+    if (isWorktreeTask) return rawFiles;
+    if (ownEditedTargets.length === 0) return [];
+    const wsNorm = (task.workspacePath || "").replace(/\\/g, "/").replace(/\/+$/, "");
+    return rawFiles.filter((f) => {
+      const rel = f.path.replace(/\\/g, "/").replace(/^\.\//, "");
+      return ownEditedTargets.some((t) => {
+        const cleanT = wsNorm && t.startsWith(`${wsNorm}/`) ? t.slice(wsNorm.length + 1) : t;
+        return rel === cleanT || rel.endsWith(`/${cleanT}`) || cleanT.endsWith(`/${rel}`);
+      });
+    });
+  }, [repoChanges.changes?.files, isWorktreeTask, ownEditedTargets, task.workspacePath]);
+
   const totalAdditions = useMemo(
-    () => repoChanges.changes?.totalAdditions ?? fileStats.reduce((s, f) => s + f.additions, 0),
-    [repoChanges.changes?.totalAdditions, fileStats]
+    () => fileStats.reduce((s, f) => s + f.additions, 0),
+    [fileStats]
   );
   const totalDeletions = useMemo(
-    () => repoChanges.changes?.totalDeletions ?? fileStats.reduce((s, f) => s + f.deletions, 0),
-    [repoChanges.changes?.totalDeletions, fileStats]
+    () => fileStats.reduce((s, f) => s + f.deletions, 0),
+    [fileStats]
   );
   const liveBranch = repoChanges.changes?.branch || repoChanges.status?.branch || detail?.worktree?.branch || task.branchName || "main";
+  const isTaskFinished = task.status === "completed" || task.status === "failed" || task.status === "cancelled";
 
   const handleScroll = () => {
     const el = scrollRef.current;
@@ -296,63 +336,46 @@ export function TaskThread(props: TaskThreadProps) {
 
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-surface">
-      <header className="flex h-[46px] shrink-0 items-center gap-2 px-3.5">
-        <span className="min-w-0 truncate text-[13px] font-semibold text-fg" title={task.prompt}>
+      <header className="flex h-[48px] shrink-0 items-center gap-2.5 border-b border-line/60 px-4">
+        <span className="min-w-0 truncate text-[13.5px] font-semibold text-fg" title={task.prompt}>
           {task.prompt}
         </span>
-        <span className="min-w-0 truncate text-xs text-fg-faint">{baseName(task.workspacePath)}</span>
-        {task.modelName && (
-          <span
-            className={`${CHIP_GRAY} max-w-[168px] overflow-hidden text-ellipsis`}
-            title={
-              task.modelSource === "official"
-                ? "本轮使用官方模型"
-                : task.modelSource === "local"
-                  ? "本轮使用本机导入模型"
-                  : "本轮使用自带 Key"
-            }
-          >
-            {task.modelName}
-          </span>
-        )}
-        {task.isolation === "worktree" && task.branchName && (
-          <span className={CHIP_GRAY} title={`隔离分支: ${task.branchName}`}>
-            <GitBranch size={10} />
-            {task.branchName}
+        {(baseName(task.workspacePath) || task.modelName) && (
+          <span className="hidden min-w-0 shrink truncate text-[11.5px] text-fg-faint md:inline">
+            {[baseName(task.workspacePath), task.modelName].filter(Boolean).join(" · ")}
           </span>
         )}
         {task.status === "running" && (
-          <span className={CHIP_GRAY}>
-            <Loader2 size={10} className="animate-spin" />
-            执行中
+          <span className="inline-flex shrink-0 items-center gap-1 text-[11.5px] text-blue">
+            <Loader2 size={11} className="animate-spin" />
+            <span className="hidden sm:inline">执行中</span>
           </span>
         )}
-        {task.status === "queued" && <span className={CHIP_GRAY}>排队中</span>}
-        <TaskCloudHistory taskId={task.id} localLastSeq={detail?.lastSeq ?? 0} />
+        {task.status === "queued" && <span className="shrink-0 text-[11.5px] text-fg-faint">排队中</span>}
         <div className="flex-1" />
-        {/* 对话流 / 编程视图 切换 */}
+        {/* 对话流 / 执行视图 切换 */}
         <div className="inline-flex shrink-0 items-center gap-0.5 rounded-lg bg-subtle p-0.5 text-[11.5px]">
           <button
             type="button"
-            className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 transition-colors ${
-              threadMode === "chat" ? "bg-surface font-medium text-fg" : "text-fg-muted hover:text-fg"
+            className={`inline-flex items-center gap-1 rounded-md px-2.5 py-0.5 transition-colors ${
+              threadMode === "chat" ? "bg-surface font-medium text-fg shadow-2xs" : "text-fg-muted hover:text-fg"
             }`}
             onClick={() => setThreadMode("chat")}
-            title="对话流视图"
+            title="回到对话流视图"
           >
             <MessageSquare size={11} />
             <span>对话</span>
           </button>
           <button
             type="button"
-            className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 transition-colors ${
-              threadMode === "visual" ? "bg-surface font-medium text-fg" : "text-fg-muted hover:text-fg"
+            className={`inline-flex items-center gap-1 rounded-md px-2.5 py-0.5 transition-colors ${
+              threadMode === "visual" ? "bg-surface font-medium text-fg shadow-2xs" : "text-fg-muted hover:text-fg"
             }`}
             onClick={() => setThreadMode("visual")}
-            title="多 Agent 编程视图：查看任务认领、实时进度与详情"
+            title="多 Agent 执行视图：查看阶段流程图与单步详情"
           >
             <Network size={11} />
-            <span>编程视图</span>
+            <span>执行视图</span>
             {activeWorkStats.nodeCount > 0 && (
               <span
                 className={`ml-0.5 rounded-full px-1.5 text-[10px] tabular-nums ${
@@ -364,6 +387,7 @@ export function TaskThread(props: TaskThreadProps) {
             )}
           </button>
         </div>
+        <TaskCloudHistory taskId={task.id} localLastSeq={detail?.lastSeq ?? 0} />
         <button type="button" className={ICON_BTN} onClick={onRefresh} title="刷新任务事件">
           <RotateCw size={14} />
         </button>
@@ -391,13 +415,18 @@ export function TaskThread(props: TaskThreadProps) {
             onResolve={onResolve}
             onOpenChanges={() => onOpenChanges()}
             onOpenComputerWindow={onOpenComputerWindow}
+            onBackToChat={() => setThreadMode("chat")}
             focusNodeRequest={focusNodeRequest}
           />
         </div>
       ) : (
         <div className="relative flex min-h-0 flex-1 overflow-hidden">
-          <div className="min-h-0 flex-1 overflow-y-auto" ref={scrollRef} onScroll={handleScroll}>
-            <div className="mx-auto flex w-full max-w-[760px] flex-col gap-6 px-6 pt-6 pb-8 max-[980px]:px-3.5">
+          <div
+            className={`min-h-0 flex-1 overflow-y-auto ${!changesOpen ? "min-[1180px]:pr-[252px]" : ""}`}
+            ref={scrollRef}
+            onScroll={handleScroll}
+          >
+            <div className="mx-auto flex w-full max-w-[740px] flex-col gap-6 px-6 pt-6 pb-10 max-[980px]:px-3.5">
               {turns
                 .filter((turn) => !recalledKeys.has(turn.key))
                 .map((turn, idx, visibleTurns) => (
@@ -426,6 +455,16 @@ export function TaskThread(props: TaskThreadProps) {
                 ))}
               {detail?.swarm && (detail.swarm.agents.length > 0 || detail.swarm.tasks.length > 0) && (
                 <EphemeralSwarmCard swarm={detail.swarm} />
+              )}
+              {/* 仅在对话完成后，在对话流末尾自然展示本次对话的修改文件汇总（不固定遮挡上方正文与输入框） */}
+              {isTaskFinished && fileStats.length > 0 && (
+                <EditedFilesSummaryCard
+                  files={fileStats}
+                  totalAdditions={totalAdditions}
+                  totalDeletions={totalDeletions}
+                  onOpenChanges={onOpenChanges}
+                  onDiscard={onDiscardWorktree}
+                />
               )}
             </div>
           </div>
@@ -482,22 +521,15 @@ export function TaskThread(props: TaskThreadProps) {
             }}
           />
         )}
-        {/* Codex 风格底部已编辑文件汇总卡：展示修改文件数、总 +N -M、单文件点击直达右侧 Diff、点击卡片查看总变更 */}
-        {fileStats.length > 0 && (
-          <EditedFilesSummaryCard
-            files={fileStats}
-            totalAdditions={totalAdditions}
-            totalDeletions={totalDeletions}
-            onOpenChanges={onOpenChanges}
-            onDiscard={onDiscardWorktree}
+        {/* 仅在对话视图且任务进行中时展示实时进度行，不与汇总卡或执行视图叠加 */}
+        {threadMode === "chat" && !isTaskFinished && (
+          <LiveActivityDock
+            task={task}
+            detail={detail}
+            onOpenChanges={() => onOpenChanges()}
+            onOpenVisual={openVisualForNode}
           />
         )}
-        <LiveActivityDock
-          task={task}
-          detail={detail}
-          onOpenChanges={() => onOpenChanges()}
-          onOpenVisual={openVisualForNode}
-        />
         <div className="relative z-10">{composer}</div>
       </div>
 
@@ -918,8 +950,8 @@ function TurnSection({
         </div>
       )}
 
-      {/* 代码变更入口：紧跟最终回答 */}
-      {isFinished && committedWorktreeItem?.hasChanges && (
+      {/* 代码变更入口：紧跟最终回答（当底部已有详细汇总卡时不重复显示 WorktreeRow） */}
+      {isFinished && committedWorktreeItem?.hasChanges && fileStats.length === 0 && (
         <WorktreeRow item={committedWorktreeItem} onOpenChanges={onOpenChanges} />
       )}
 
@@ -984,6 +1016,8 @@ function ProcessItemView({
         const thinking = (node.steps ?? []).filter((s) => s.kind === "thinking");
         return thinking.length > 0 ? <ActivityLog steps={thinking} live={node.status === "running"} keyPrefix={node.nodeId} /> : null;
       }
+      // 多步骤计划清单已列出全部待执行步骤，未开始的 pending 节点不重复渲染，避免同一批步骤上下重复两次
+      if (multiStep && node.status === "pending") return null;
       return (
         <NodeActivity
           node={node}

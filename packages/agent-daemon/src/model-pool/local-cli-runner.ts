@@ -26,6 +26,8 @@ export interface LocalCliRunParams {
   messages: LocalCliMessage[];
   abortSignal?: AbortSignal;
   cwd?: string;
+  /** 任务执行节点允许本机 CLI 在指定 cwd 内写入代码（普通纯对话保持只读） */
+  allowWrite?: boolean;
   /** 内部探测或结构化规划时为 true，避免写入用户客户端会话列表 */
   ephemeral?: boolean;
   /** Ocira 侧会话 ID，供支持外部指定 session-id 的客户端复用 */
@@ -79,6 +81,7 @@ export function buildLocalCliCommand(params: LocalCliRunParams): { args: string[
     const args = ["-p", prompt, "--output-format", "stream-json", "--verbose"];
     if (params.ephemeral) args.push("--no-session-persistence");
     else if (resumeId) args.push("--resume", resumeId);
+    if (params.allowWrite) args.push("--permission-mode", "acceptEdits");
     if (systemText) args.push("--append-system-prompt", systemText);
     if (useModel) args.push("--model", model);
     return { args, mode: "claude-json" };
@@ -89,7 +92,7 @@ export function buildLocalCliCommand(params: LocalCliRunParams): { args: string[
       ? ["exec", "resume", "--json", "--skip-git-repo-check"]
       : ["exec", "--json", "--skip-git-repo-check"];
     if (params.ephemeral) args.push("--ephemeral");
-    if (!resumeId) args.push("--sandbox", "read-only");
+    if (!resumeId) args.push("--sandbox", params.allowWrite ? "workspace-write" : "read-only");
     if (useModel) args.push("-m", model);
     if (resumeId) args.push(resumeId);
     // Bot 历史和系统提示可能很长，也不应出现在进程参数里。

@@ -38,6 +38,7 @@ import { BROWSER_ANNOTATE_EVENT, type BrowserAnnotationPayload } from "../lib/br
 import { loadPrefs, notifyPrefsChanged, savePrefs } from "../lib/prefs";
 import { resolveInlineSummons } from "../lib/summon-invocation";
 import { seedAttachmentPreviews } from "../lib/attachment-cache";
+import { clearDraft, loadDraft, saveDraft } from "../lib/draft-store";
 import { formatCount, isAbsolutePath, isSystemNodeId, joinPath, type AccountOverview, type FileProposal } from "../lib/workspace-types";
 import { daemonRpc } from "../lib/daemon-rpc";
 import { useShortcuts } from "../lib/shortcuts";
@@ -81,7 +82,21 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
   const daemonSettings = useDaemonSettings(ws.connState === "open");
   useDesktopNotifications(daemonSettings.connected && ws.connState === "open", daemonSettings.settings.notifications);
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [prompt, setPrompt] = useState("");
+  const promptDraftKey = selectedId ? `task:${selectedId}` : "task:new";
+  const [prompt, setPromptState] = useState(() => loadDraft("task:new"));
+  const setPrompt = useCallback(
+    (next: React.SetStateAction<string>) => {
+      setPromptState((prev) => {
+        const value = typeof next === "function" ? next(prev) : next;
+        saveDraft(promptDraftKey, value);
+        return value;
+      });
+    },
+    [promptDraftKey]
+  );
+  useEffect(() => {
+    setPromptState(loadDraft(promptDraftKey));
+  }, [promptDraftKey]);
   const [workspace, setWorkspace] = useState(() => localStorage.getItem(WORKSPACE_STORAGE_KEY) ?? "");
   /** 附加根（多根工作区）：与主目录共同访问的其它本机文件夹，各自独立 Git 仓库 */
   const [extraRoots, setExtraRoots] = useState<string[]>(loadExtraRoots);
@@ -333,7 +348,6 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
     setModelDraft(null);
     setSubmitError(null);
     setQueueNotice(null);
-    setPrompt("");
     const task = ws.tasks.find((t) => t.id === taskId);
     if (task) setWorkspace(task.workspacePath);
   };
@@ -377,7 +391,6 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
     setModelDraft(null);
     setSubmitError(null);
     setQueueNotice(null);
-    setPrompt("");
   }, []);
 
   /** 打开设置弹窗；section 指定从个人主页 / 侧栏直接落到某个分区 */
@@ -575,7 +588,8 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
         });
         setSelectedId(taskId);
       }
-      setPrompt("");
+      clearDraft(promptDraftKey);
+      setPromptState("");
       setTurnBotId("");
       setTurnSkillIds([]);
       setAttachments([]);
@@ -1127,6 +1141,8 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
               <div className="min-h-0 flex-1">
                 <TaskChangesView
                   task={selectedTask}
+                  worktreePathOverride={detail?.worktree?.worktreePath}
+                  baseRefOverride={detail?.worktree?.baseRef}
                   compact
                   focusFileRequest={focusChangeFile}
                   onExpand={() => setDockMaximized(true)}

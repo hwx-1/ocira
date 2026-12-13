@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
+  ArrowLeft,
   CheckCircle2,
   ChevronRight,
   Circle,
@@ -58,6 +59,8 @@ export interface AgentVisualBoardProps {
   onResolve?: (approvalId: string, approved: boolean, feedback?: string) => void;
   onOpenChanges?: () => void;
   onOpenComputerWindow?: () => void;
+  /** 返回主对话视图 */
+  onBackToChat?: () => void;
   /** 从对话流点击某节点跳转过来时，自动选中并展开该任务详情 */
   focusNodeRequest?: { nodeId: string; nonce: number } | null;
   /** 在右侧窄 Dock 面板中展示时开启紧凑布局 */
@@ -74,26 +77,32 @@ export function AgentVisualBoard({
   onResolve,
   onOpenChanges,
   onOpenComputerWindow,
+  onBackToChat,
   focusNodeRequest,
   compact = false
 }: AgentVisualBoardProps) {
   const [viewMode, setViewMode] = useState<BoardViewMode>(compact ? "agents" : "graph");
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
+  const appliedFocusNonceRef = useRef<number>(0);
 
   const overview = useMemo(
     () => buildTaskVisualOverview(detail, experts, task?.status),
     [detail, experts, task?.status]
   );
 
-  // 切换任务时重置选中的节点
+  // 切换任务时重置选中的节点与已消费的聚焦序号
   useEffect(() => {
     setSelectedNodeId(null);
+    appliedFocusNonceRef.current = 0;
   }, [task?.id]);
 
-  // 外部请求聚焦到指定任务节点
+  // 外部请求聚焦到指定任务节点：每个 nonce 仅消费一次，防止后续数据刷新覆盖用户手动点选的阶段（如点击阶段 2 弹回阶段 1）
   useEffect(() => {
-    if (focusNodeRequest?.nodeId && overview.nodeMap[focusNodeRequest.nodeId]) {
+    if (!focusNodeRequest?.nodeId) return;
+    if (appliedFocusNonceRef.current === focusNodeRequest.nonce) return;
+    if (overview.nodeMap[focusNodeRequest.nodeId]) {
+      appliedFocusNonceRef.current = focusNodeRequest.nonce;
       setSelectedNodeId(focusNodeRequest.nodeId);
     }
   }, [focusNodeRequest, overview.nodeMap]);
@@ -152,8 +161,18 @@ export function AgentVisualBoard({
       {/* 左侧主画布区 */}
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
         {/* 顶部总览进度与视图切换栏 */}
-        <div className="shrink-0 bg-surface px-4 py-2.5">
+        <div className="shrink-0 border-b border-line/60 bg-surface px-4 py-2.5">
           <div className="flex flex-wrap items-center gap-2">
+            {onBackToChat && (
+              <button
+                type="button"
+                onClick={onBackToChat}
+                className="inline-flex items-center gap-1 rounded-lg border border-line bg-surface px-2.5 py-1 text-[12px] font-medium text-fg shadow-2xs transition-colors hover:bg-hover"
+              >
+                <ArrowLeft size={13} />
+                <span>返回对话</span>
+              </button>
+            )}
             {/* 视图切换：协作流程图 / Agent 认领 */}
             <div className="inline-flex gap-0.5 rounded-lg bg-subtle p-0.5 text-[11.5px]">
               <button
