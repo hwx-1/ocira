@@ -36,6 +36,19 @@ export interface ResolvedPath {
   fullPath: string;
 }
 
+/** 命令（git / grep）实际生效的工作范围 */
+export interface RootScope {
+  rootName: string;
+  /** 根目录的 realpath 绝对路径 */
+  rootPath: string;
+  /** 相对根的子目录，"." = 根本身 */
+  subPath: string;
+  /** 命令实际工作目录（= rootPath 或 rootPath 内的子目录） */
+  cwd: string;
+}
+
+const OUTSIDE_WORKSPACE_MESSAGE = "拒绝访问工作区之外的路径";
+
 function toRoots(input: WorkspaceRoots | string): WorkspaceRoots {
   return typeof input === "string" ? { primary: input, extra: [] } : input;
 }
@@ -56,6 +69,19 @@ function listRoots(roots: WorkspaceRoots): RootEntry[] {
   for (const extra of roots.extra) push(extra, "extra");
   if (entries.length === 0) throw new Error("[Security] 工作区根目录为空");
   return entries;
+}
+
+/**
+ * 模型常把「主目录」写成点路径（"."、"./"、".\\"），统一视为缺省主根。
+ * 否则这类入参会因为「既不是根名也不是根绝对路径」被误判成未知根目录。
+ */
+function isPrimarySelector(selector: string): boolean {
+  const trimmed = selector.trim().replace(/[\\/]+$/, "");
+  return trimmed === "" || trimmed === ".";
+}
+
+function isOutsideWorkspaceError(err: unknown): boolean {
+  return err instanceof Error && err.message.includes(OUTSIDE_WORKSPACE_MESSAGE);
 }
 
 /**
@@ -82,6 +108,7 @@ function isInside(root: string, real: string): boolean {
 /**
  * 多根路径解析（逐根校验，不做「任一命中即放行」的宽松合并）：
  * - root 显式给出（根名或绝对路径）→ 只在该根内解析；
+ * - root 给出点路径（"." / "./"）→ 视同缺省，走主根；
  * - root 缺省且为绝对路径 → 取 realpath 前缀匹配最长的根；
  * - root 缺省且为相对路径 → 主目录。
  * 任一根之外的路径一律拒绝。
@@ -92,7 +119,8 @@ export function resolveSafePathInRoots(
   targetPath: string
 ): ResolvedPath {
   const entries = listRoots(toRoots(roots));
-  const selector = rootSelector?.trim();
+  const rawSelector = rootSelector?.trim();
+  const selector = rawSelector && !isPrimarySelector(rawSelector) ? rawSelector : undefined;
 
   if (selector) {
     const wanted = fs.existsSync(selector) ? fs.realpathSync(path.resolve(selector)) : path.resolve(selector);
@@ -100,7 +128,7 @@ export function resolveSafePathInRoots(
     if (!entry) throw new Error(`未知的根目录: ${selector}`);
     const fullPath = resolveRealPath(entry.path, targetPath);
     if (!isInside(entry.path, fullPath)) {
-      throw new Error(`[Security] 拒绝访问工作区之外的路径: ${targetPath}`);
+      throw new Error(`[Security] ${OUTSIDE_WORKSPACE_MESSAGE}: ${targetPath}`);
     }
     return { root: entry, fullPath };
   }
@@ -109,7 +137,7 @@ export function resolveSafePathInRoots(
     const real = resolveRealPath(entries[0].path, targetPath);
     const hits = entries.filter((e) => isInside(e.path, real)).sort((a, b) => b.path.length - a.path.length);
     if (hits.length === 0) {
-      throw new Error(`[Security] 拒绝访问工作区之外的路径: ${targetPath}`);
+      throw new Error(`[Security] ${OUTSIDE_WORKSPACE_MESSAGE}: ${targetPath}`);
     }
     return { root: hits[0], fullPath: real };
   }
@@ -117,10 +145,66 @@ export function resolveSafePathInRoots(
   const primary = entries[0];
   const fullPath = resolveRealPath(primary.path, targetPath);
   if (!isInside(primary.path, fullPath)) {
-    throw new Error(`[Security] 拒绝访问工作区之外的路径: ${targetPath}`);
+    throw new Error(`[Security] ${OUTSIDE_WORKSPACE_MESSAGE}: ${targetPath}`);
   }
   return { root: primary, fullPath };
 }
+
+/**
+ * 解析「根目录选择器」到命令工作目录（git / grep 用）：
+ * - 缺省 / "." / "./" → 主根；
+ * - 根名或根绝对路径 → 该根；
+ * - 相对或绝对子目录（模型常把它误填进 root 参数，如 "packages/agent-daemon/src/db"）→ 该子目录，
+ *   必须落在某个根内且是已存在目录；
+ * - 越界的子目录按安全拒绝处理，其余保留「未知的根目录」。
+ */
+export function resolveRootScope(roots: WorkspaceRoots | string, rootSelector?: string): RootScope {
+  const normalized = toRoots(roots);
+  const entries = listRoots(normalized);
+  const primary = entries[0];
+  const selector = rootSelector?.trim();
+  if (!selector || isPrimarySelector(selector)) {
+    return { rootName: primary.name, rootPath: primary.path, subPath: ".", cwd: primary.path };
+  }
+
+  try {
+    const { root } = resolveSafePathInRoots(normalized, selector, ".");
+    return { rootName: root.name, rootPath: root.path, subPath: ".", cwd: root.path };
+  } catch (err) {
+    let fallbackError: unknown;
+    try {
+      const sub = resolveSafePathInRoots(normalized, undefined, selector);
+      if (fs.existsSync(sub.fullPath) && fs.statSync(sub.fullPath).isDirectory()) {
+        return {
+          rootName: sub.root.name,
+          rootPath: sub.root.path,
+          subPath: path.relative(sub.root.path, sub.fullPath) || ".",
+          cwd: sub.fullPath
+        };
+      }
+    } catch (subErr) {
+      fallbackError = subErr;
+    }
+    // 越界（如 root: "../outside"）保留安全拒绝错误；其余保留「未知的根目录」
+    if (isOutsideWorkspaceError(fallbackError)) throw fallbackError;
+    throw err;
+  }
+}
+
+function describeError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err ?? "");
+  return raw.trim() || "命令执行失败";
+}
+
+function rootNamesHint(roots: WorkspaceRoots | string): string[] {
+  try {
+    return listRoots(toRoots(roots)).map((entry) => entry.name);
+  } catch {
+    return [];
+  }
+}
+
+const GIT_MAX_BUFFER = 10 * 1024 * 1024;
 
 export function createWorkspaceTools(
   roots: WorkspaceRoots | string,
@@ -129,7 +213,10 @@ export function createWorkspaceTools(
   abortSignal?: AbortSignal
 ) {
   const multiRoot = toRoots(roots).extra.length > 0;
-  const rootParam = z.string().optional().describe("根目录名或绝对路径；缺省 = 主目录");
+  const rootParam = z
+    .string()
+    .optional()
+    .describe("根目录名或绝对路径；缺省 = 主目录（也可传 \".\"，不要传进程 cwd 之外的猜测路径）");
 
   return {
     "fs.readFile": tool({
@@ -154,35 +241,29 @@ export function createWorkspaceTools(
         root: rootParam
       }),
       execute: async ({ query, dir, root }) => {
-        let entry: { name: string; path: string };
-        let searchRelDir = dir?.trim() || "";
-        try {
-          entry = resolveSafePathInRoots(roots, root, ".").root;
-        } catch (err) {
-          // 兼容模型把相对子目录误填进 root 参数（例如 root: "packages/agent-daemon/src/db"）
-          if (root?.trim() && !path.isAbsolute(root.trim())) {
-            const sub = resolveSafePathInRoots(roots, undefined, root.trim());
-            entry = sub.root;
-            searchRelDir = path.relative(entry.path, sub.fullPath) || ".";
-          } else {
-            throw err;
-          }
-        }
-        let targetRel = "";
-        if (searchRelDir && searchRelDir !== ".") {
-          const resolvedSub = resolveSafePathInRoots(roots, entry.name, searchRelDir);
+        // root 兼容：缺省 / "." / 根名 / 根绝对路径 / 被误填的子目录
+        const scope = resolveRootScope(roots, root);
+        let targetRel = scope.subPath;
+        const dirRel = dir?.trim();
+        if (dirRel && !isPrimarySelector(dirRel)) {
+          const joined = path.isAbsolute(dirRel) ? dirRel : path.join(scope.subPath, dirRel);
+          const resolvedSub = resolveSafePathInRoots(roots, scope.rootPath, joined);
           if (!fs.existsSync(resolvedSub.fullPath)) {
-            return { root: entry.name, matches: `目录不存在: ${searchRelDir}` };
+            return { root: scope.rootName, matches: `目录不存在: ${dirRel}` };
           }
-          targetRel = path.relative(entry.path, resolvedSub.fullPath);
+          targetRel = path.relative(scope.rootPath, resolvedSub.fullPath);
         }
         try {
           const args = ["grep", "-n", "-I", "--", query];
-          if (targetRel) args.push("--", targetRel);
-          const out = execFileSync("git", args, { cwd: entry.path, encoding: "utf8" });
-          return { root: entry.name, matches: out.split("\n").slice(0, 60).join("\n") || "未找到匹配项" };
+          if (targetRel && targetRel !== ".") args.push("--", targetRel);
+          const out = execFileSync("git", args, {
+            cwd: scope.rootPath,
+            encoding: "utf8",
+            maxBuffer: GIT_MAX_BUFFER
+          });
+          return { root: scope.rootName, matches: out.split("\n").slice(0, 60).join("\n") || "未找到匹配项" };
         } catch {
-          return { root: entry.name, matches: "未找到匹配项或当前目录非 Git 仓库" };
+          return { root: scope.rootName, matches: "未找到匹配项或当前目录非 Git 仓库" };
         }
       }
     }),
@@ -191,12 +272,17 @@ export function createWorkspaceTools(
       description: "查看当前工作区未提交的 Git Diff 代码变更",
       parameters: z.object({ root: rootParam }),
       execute: async ({ root }) => {
-        const { root: entry } = resolveSafePathInRoots(roots, root, ".");
         try {
-          const diff = execFileSync("git", ["diff"], { cwd: entry.path, encoding: "utf8" });
-          return { root: entry.name, diff: diff.slice(0, 30000) || "工作区干净，暂无未提交变更" };
+          const scope = resolveRootScope(roots, root);
+          const diff = execFileSync("git", ["diff"], {
+            cwd: scope.cwd,
+            encoding: "utf8",
+            maxBuffer: GIT_MAX_BUFFER
+          });
+          return { root: scope.rootName, diff: diff.slice(0, 30000) || "工作区干净，暂无未提交变更" };
         } catch (err) {
-          return { error: String(err) };
+          // 根选择器非法 / 非 Git 仓库：返回结构化错误，避免整轮工具调用直接失败
+          return { error: describeError(err), roots: rootNamesHint(roots) };
         }
       }
     }),
@@ -205,12 +291,16 @@ export function createWorkspaceTools(
       description: "查看当前项目 Git 状态",
       parameters: z.object({ root: rootParam }),
       execute: async ({ root }) => {
-        const { root: entry } = resolveSafePathInRoots(roots, root, ".");
         try {
-          const status = execFileSync("git", ["status", "--short"], { cwd: entry.path, encoding: "utf8" });
-          return { root: entry.name, status: status || "工作区干净" };
+          const scope = resolveRootScope(roots, root);
+          const status = execFileSync("git", ["status", "--short"], {
+            cwd: scope.cwd,
+            encoding: "utf8",
+            maxBuffer: GIT_MAX_BUFFER
+          });
+          return { root: scope.rootName, status: status || "工作区干净" };
         } catch (err) {
-          return { error: String(err) };
+          return { error: describeError(err), roots: rootNamesHint(roots) };
         }
       }
     }),
