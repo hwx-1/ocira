@@ -1,30 +1,35 @@
-/* Codex 风格浅色主题（对齐 OpenAI Codex 桌面 App 视觉基准） */
+/* 极简无边框浅色主题（留白与轻色阶分层，替代多余线条与卡片） */
 :root {
-  --sidebar-base: #f9f9f9;
+  --sidebar-base: #f7f7f8;
   --bg-sidebar: var(--sidebar-base);
   --bg-main: #ffffff;
-  --bg-hover: #efefef;
-  --bg-active: #eaeaea;
-  --bg-bubble: #f4f4f4;
-  --bg-subtle: #f6f6f7;
-  --text-primary: #0d0d0d;
-  --text-secondary: #5d5d5d;
-  --text-tertiary: #8f8f8f;
-  --border: rgba(0, 0, 0, 0.065);
-  --border-strong: rgba(0, 0, 0, 0.12);
-  --accent: #0d0d0d;
+  --bg-hover: #eeeff2;
+  --bg-active: #e8eaee;
+  --bg-bubble: #f1f2f5;
+  --bg-subtle: #f4f5f7;
+  --bg-thinking: #f5f6fa;
+  --bg-thinking-hover: #eceef6;
+  --text-primary: #111318;
+  --text-secondary: #555c68;
+  --text-tertiary: #8c93a0;
+  --text-thinking: #5c6578;
+  --text-thinking-head: #697386;
+  --thinking-accent: #6366f1;
+  --border: rgba(15, 23, 42, 0.055);
+  --border-strong: rgba(15, 23, 42, 0.1);
+  --accent: #111318;
   --accent-contrast: #ffffff;
-  --green: #1a7f37;
-  --green-bg: #e6ffec;
-  --red: #cf222e;
-  --red-bg: #ffebe9;
+  --green: #16794b;
+  --green-bg: #eaf7f0;
+  --red: #c92a2a;
+  --red-bg: #fdf0f0;
   --amber: #9a6700;
-  --amber-bg: #fff8e6;
-  --amber-border: #eed8a0;
-  --blue: #0969da;
+  --amber-bg: #fdf6e3;
+  --amber-border: #ead8a6;
+  --blue: #2563eb;
   --radius-s: 8px;
   --radius-m: 12px;
-  --radius-l: 20px;
+  --radius-l: 22px;
   --font-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
 }
 
@@ -94,10 +99,25 @@ button {
   background-image: linear-gradient(
     90deg,
     var(--text-secondary) 0%,
-    var(--text-secondary) 40%,
+    var(--text-secondary) 38%,
     var(--text-primary) 50%,
-    var(--text-secondary) 60%,
+    var(--text-secondary) 62%,
     var(--text-secondary) 100%
+  );
+  background-size: 200% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: thread-shimmer 2.2s linear infinite;
+}
+.thinking-shimmer {
+  background-image: linear-gradient(
+    90deg,
+    var(--text-thinking-head) 0%,
+    var(--text-thinking-head) 36%,
+    var(--thinking-accent) 50%,
+    var(--text-thinking-head) 64%,
+    var(--text-thinking-head) 100%
   );
   background-size: 200% 100%;
   -webkit-background-clip: text;
@@ -109,9 +129,10 @@ button {
   animation: fadeIn 0.18s ease-out both;
 }
 @media (prefers-reduced-motion: reduce) {
-  .thread-shimmer {
+  .thread-shimmer,
+  .thinking-shimmer {
     animation: none;
-    color: var(--text-secondary);
+    color: var(--text-thinking-head);
     background: none;
   }
   .thread-enter {
@@ -610,20 +631,20 @@ button {
   opacity: 0.88;
 }
 .btn-outline {
-  background: var(--bg-main);
-  border-color: var(--border-strong);
+  background: var(--bg-subtle);
+  border-color: transparent;
   color: var(--text-primary);
 }
 .btn-outline:hover:not(:disabled) {
-  background: var(--bg-subtle);
+  background: var(--bg-hover);
 }
 .btn-danger-outline {
-  background: #fff;
-  border-color: var(--border-strong);
+  background: var(--red-bg);
+  border-color: transparent;
   color: var(--red);
 }
 .btn-danger-outline:hover:not(:disabled) {
-  background: var(--red-bg);
+  opacity: 0.88;
 }
 
 /* 结果徽章 / 结束行 */
@@ -712,14 +733,15 @@ button {
 .composer {
   max-width: 760px;
   margin: 0 auto;
-  border: 1px solid var(--border);
+  border: none;
   border-radius: var(--radius-l);
   background: var(--bg-subtle);
-  padding: 10px 12px 8px;
+  padding: 10px 14px 9px;
+  transition: background 0.15s ease, box-shadow 0.15s ease;
 }
 .composer:focus-within {
-  border-color: var(--border-strong);
   background: var(--bg-main);
+  box-shadow: 0 4px 24px rgba(15, 23, 42, 0.08), 0 0 0 1px var(--border-strong);
 }
 .composer textarea {
   width: 100%;
@@ -805,10 +827,10 @@ button {
   max-width: 320px;
   max-height: 300px;
   overflow-y: auto;
-  background: #fff;
-  border: 1px solid var(--border);
+  background: var(--bg-main);
+  border: none;
   border-radius: var(--radius-m);
-  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.12);
+  box-shadow: 0 10px 34px rgba(15, 23, 42, 0.12), 0 0 0 1px var(--border);
   padding: 5px;
   z-index: 60;
   animation: fadeIn 0.12s ease;
@@ -848,16 +870,19 @@ button {
 }
 .dropdown-input {
   width: 100%;
-  border: 1px solid var(--border-strong);
+  border: none;
   border-radius: var(--radius-s);
-  padding: 7px 9px;
+  background: var(--bg-subtle);
+  color: var(--text-primary);
+  padding: 7px 10px;
   font-size: 12px;
   font-family: inherit;
   outline: none;
   margin-bottom: 4px;
 }
 .dropdown-input:focus {
-  border-color: #a8a8a8;
+  background: var(--bg-main);
+  box-shadow: 0 0 0 1.5px var(--border-strong);
 }
 .dropdown-label {
   font-size: 11px;
@@ -1640,19 +1665,24 @@ button {
 }
 /* ---------- 个性化：深色主题 / 强调色 / 字号 ---------- */
 :root[data-theme="dark"] {
-  --sidebar-base: #181818;
-  --bg-main: #212121;
-  --bg-hover: #2a2a2a;
-  --bg-active: #333333;
-  --bg-bubble: #2a2a2a;
-  --bg-subtle: #262626;
-  --text-primary: #ececec;
-  --text-secondary: #b4b4b4;
-  --text-tertiary: #8f8f8f;
-  --border: rgba(255, 255, 255, 0.08);
-  --border-strong: rgba(255, 255, 255, 0.14);
-  --accent: #ececec;
-  --accent-contrast: #0d0d0d;
+  --sidebar-base: #121316;
+  --bg-main: #18191c;
+  --bg-hover: #23252b;
+  --bg-active: #2b2e36;
+  --bg-bubble: #252830;
+  --bg-subtle: #202227;
+  --bg-thinking: #1e2029;
+  --bg-thinking-hover: #252836;
+  --text-primary: #f0f2f5;
+  --text-secondary: #9ca3af;
+  --text-tertiary: #6e7685;
+  --text-thinking: #98a2b8;
+  --text-thinking-head: #8a95ae;
+  --thinking-accent: #818cf8;
+  --border: rgba(255, 255, 255, 0.06);
+  --border-strong: rgba(255, 255, 255, 0.12);
+  --accent: #f0f2f5;
+  --accent-contrast: #111318;
   --green: #3fb950;
   --green-bg: #12261e;
   --red: #f85149;
@@ -1660,7 +1690,7 @@ button {
   --amber: #d29922;
   --amber-bg: #2b2110;
   --amber-border: #57431a;
-  --blue: #4493f8;
+  --blue: #60a5fa;
 }
 :root[data-accent="blue"] { --accent: #0969da; --accent-contrast: #fff; }
 :root[data-accent="green"] { --accent: #1a7f37; --accent-contrast: #fff; }
@@ -1793,19 +1823,18 @@ button {
 .quota-model-row + .quota-model-row { border-top: 1px solid var(--border); }
 .quota-model-name { flex: 1; color: var(--text-primary); font-family: var(--font-mono); font-size: 11.5px; }
 .settings-row { display: flex; align-items: center; gap: 12px; padding: 9px 0; }
-.settings-row + .settings-row { border-top: 1px solid var(--border); }
 .settings-label { width: 88px; flex-shrink: 0; font-size: 12.5px; color: var(--text-secondary); }
-.seg { display: inline-flex; border: 1px solid var(--border-strong); border-radius: var(--radius-s); overflow: hidden; }
+.seg { display: inline-flex; gap: 2px; padding: 2px; background: var(--bg-subtle); border-radius: var(--radius-s); }
 .seg-item {
   border: none;
-  background: var(--bg-main);
+  border-radius: 6px;
+  background: transparent;
   color: var(--text-secondary);
   font-size: 12px;
-  padding: 6px 13px;
+  padding: 5px 12px;
   cursor: pointer;
 }
-.seg-item + .seg-item { border-left: 1px solid var(--border); }
-.seg-item.active { background: var(--accent); color: var(--accent-contrast, #fff); }
+.seg-item.active { background: var(--bg-main); color: var(--text-primary); box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06); }
 .swatches { display: flex; gap: 9px; }
 .swatch {
   width: 22px;

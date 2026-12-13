@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
-  AlertCircle, Archive, ArrowUp, Bot, Check, CheckCircle2, ChevronDown, ChevronRight, Circle, Cloud, GitBranch,
+  AlertCircle, Archive, ArrowUp, Bot, Check, ChevronDown, ChevronRight, Cloud, GitBranch,
   ImagePlus, Loader2, MessageSquare, PanelRight, Pencil, Plus, RefreshCw, RotateCcw,
   Settings2, Sparkles, Square, Trash2, Undo2, X
 } from "lucide-react";
@@ -255,12 +255,12 @@ function ChatMessageItem({
         {message.images && message.images.length > 0 && (
           <div className="flex flex-wrap justify-end gap-1.5">
             {message.images.map((img, j) => (
-              <img key={j} src={img} alt="附件图片" className="max-h-[140px] max-w-[180px] rounded-[10px] border border-line-strong object-cover" />
+              <img key={j} src={img} alt="附件图片" className="max-h-[140px] max-w-[180px] rounded-[10px] object-cover" />
             ))}
           </div>
         )}
         {editing ? (
-          <div className="w-full max-w-[85%] rounded-[18px] border border-accent/50 bg-surface p-3 shadow-xs">
+          <div className="w-full max-w-[85%] rounded-[18px] bg-subtle p-3 ring-1 ring-line-strong">
             <textarea
               rows={3}
               autoFocus
@@ -344,12 +344,12 @@ function ChatMessageItem({
       {message.images && message.images.length > 0 && (
         <div className="flex flex-wrap gap-1.5">
           {message.images.map((img, j) => (
-            <img key={j} src={img} alt="附件图片" className="max-h-[140px] max-w-[180px] rounded-[10px] border border-line-strong object-cover" />
+            <img key={j} src={img} alt="附件图片" className="max-h-[140px] max-w-[180px] rounded-[10px] object-cover" />
           ))}
         </div>
       )}
       {(shown || typing) && (
-        <div className="w-full text-[13.5px] leading-[1.75] text-fg">
+        <div className="w-full text-[14px] leading-[1.78] text-fg">
           <Markdown
             text={shown}
             trailing={
@@ -708,7 +708,7 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
             >
               {editingId === s.id ? (
                 <input
-                  className="min-w-0 flex-1 rounded-lg border border-line-strong bg-surface px-2 py-1 text-xs font-normal text-fg outline-none focus:border-amber-border"
+                  className="min-w-0 flex-1 rounded-lg bg-surface px-2 py-1 text-xs font-normal text-fg outline-none ring-1 ring-line-strong"
                   autoFocus
                   value={editDraft}
                   onClick={(e) => e.stopPropagation()}
@@ -769,7 +769,7 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
           ))}
 
           {cloudLinked && chat.cloudSync.supported !== false && cloud.available !== false && (
-            <div className="mt-3 border-t border-line pt-2">
+            <div className="mt-4 pt-1">
               <div className="flex items-center gap-1 px-1">
                 <button
                   type="button"
@@ -845,7 +845,7 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
 
         {chat.cloudSync.supported !== null && (
           <div
-            className="flex shrink-0 items-center gap-1.5 border-t border-line px-3 py-1.5 text-[10.5px] text-fg-faint"
+            className="flex shrink-0 items-center gap-1.5 px-3 py-2 text-[10.5px] text-fg-faint"
             title={chat.cloudSync.error
               ? `${t(`chat.sync.${chat.cloudSync.phase}`)} · ${chat.cloudSync.error}`
               : chat.cloudSync.status?.lastSuccessAt
@@ -885,7 +885,7 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
 
       <div className="flex min-w-0 flex-1 flex-col">
         {botChat && bot && (
-          <header className="flex h-[48px] shrink-0 items-center gap-2 border-b border-line px-3.5">
+          <header className="flex h-[48px] shrink-0 items-center gap-2 px-3.5">
             {/* Orca 风格会话胶囊 + 历史会话切换 + 新建聊天 */}
             <div className="relative flex items-center gap-1">
               <button
@@ -913,7 +913,7 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
               {sessionsOpen && (
                 <>
                   <div className="fixed inset-0 z-40" onClick={() => setSessionsOpen(false)} />
-                  <div className="absolute top-[calc(100%+6px)] left-0 z-50 w-[256px] rounded-xl border border-line-strong bg-surface p-1.5 shadow-[0_14px_40px_rgba(0,0,0,0.14)]">
+                  <div className="absolute top-[calc(100%+6px)] left-0 z-50 w-[256px] rounded-2xl bg-surface p-1.5 shadow-[0_14px_40px_rgba(15,23,42,0.14)] ring-1 ring-line">
                     <div className="mb-1 flex items-center justify-between px-2 py-1 text-[11px] font-medium text-fg-faint">
                       <span>{isEn ? "Conversations" : "历史对话"}</span>
                       <button
@@ -993,7 +993,7 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
         )}
         <div className="flex min-h-0 flex-1 flex-col gap-3.5 overflow-y-auto px-5 pt-6 pb-3" ref={scrollRef}>
           {showingCloud && (
-            <div className="mx-auto flex w-full max-w-[760px] shrink-0 flex-wrap items-center gap-2 rounded-[10px] border border-line bg-subtle px-3 py-2 text-[11.5px] text-fg-muted">
+            <div className="mx-auto flex w-full max-w-[760px] shrink-0 flex-wrap items-center gap-2 rounded-xl bg-subtle px-3.5 py-2 text-[11.5px] text-fg-muted">
               <Cloud size={13} className="shrink-0 text-fg-faint" />
               <span className="font-medium text-fg">{viewingCloud?.title || t("chat.cloudHistory")}</span>
               <span className="text-fg-faint">
@@ -1013,7 +1013,7 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
             <div className="mx-auto w-full max-w-[760px] text-center">
               <button
                 type="button"
-                className="rounded-full border border-line px-3 py-1 text-[11.5px] text-fg-muted hover:bg-hover disabled:opacity-50"
+                className="rounded-full bg-subtle px-3 py-1 text-[11.5px] text-fg-muted hover:bg-hover disabled:opacity-50"
                 disabled={cloud.olderLoading}
                 onClick={() => void cloud.loadOlderMessages()}
               >
@@ -1036,7 +1036,7 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
             <ChatMessageItem key={`cloud_${message.id}_${index}`} message={message} streaming={false} />
           ))}
           {showingCloud && cloud.messagesError && (
-            <div className="mx-auto w-full max-w-[760px] rounded-[10px] border border-red/30 bg-red-bg px-3 py-2 text-[12.5px] text-red">
+            <div className="mx-auto w-full max-w-[760px] rounded-xl bg-red-bg px-3.5 py-2 text-[12.5px] text-red">
               {cloud.messagesError}
             </div>
           )}
@@ -1049,71 +1049,46 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
                 </h2>
                 <p className="mt-1 text-[12.5px] leading-relaxed text-fg-muted">
                   {bot
-                    ? (isEn ? `Your bot · powered by ${modelLabel}` : `你的专属 bot · 由 ${modelLabel} 驱动`)
+                    ? (bot.persona || (isEn ? `Powered by ${modelLabel}` : `由 ${modelLabel} 驱动`))
                     : "多轮上下文由本机引擎持久化，可随时续聊；粘贴截图即可识图问答。"}
                 </p>
               </div>
 
-              {/* Orca 风格居中状态 / 引导卡 */}
-              {bot && (
-                <div className="mt-2 w-full rounded-2xl border border-line bg-surface p-4 text-left shadow-[0_4px_20px_rgba(0,0,0,0.03)]">
-                  <div className="space-y-2.5 text-[12.5px]">
-                    <div className="flex items-center gap-2.5 text-fg-muted">
-                      <CheckCircle2 size={15} className="shrink-0 text-fg-faint" />
-                      <span>{isEn ? "Bot created" : "创建 bot"}</span>
-                    </div>
-                    <div className="flex items-start gap-2.5">
-                      {kickoffError ? (
-                        <AlertCircle size={15} className="mt-0.5 shrink-0 text-red" />
-                      ) : (
-                        <CheckCircle2 size={15} className="mt-0.5 shrink-0 text-green" />
-                      )}
-                      <div className="min-w-0 flex-1">
-                        <div className={kickoffError ? "font-medium text-red" : "text-fg"}>
-                          {kickoffError
-                            ? (isEn ? "First conversation incomplete" : "首次对话未完成")
-                            : (isEn ? `Model · ${modelLabel}` : `当前模型 · ${modelLabel}`)}
-                        </div>
-                        {kickoffError ? (
-                          <p className="mt-1 text-[11.5px] leading-5 break-words text-fg-muted">
-                            {kickoffError}
-                          </p>
-                        ) : bot.persona ? (
-                          <p className="mt-0.5 line-clamp-2 text-[11.5px] leading-5 text-fg-faint">
-                            {bot.persona}
-                          </p>
-                        ) : null}
+              {/* 仅首次对话异常时展示简洁重试条，常规空态不堆砌引导卡片 */}
+              {bot && kickoffError && (
+                <div className="mt-2 w-full rounded-2xl bg-subtle px-4 py-3.5 text-left">
+                  <div className="flex items-start gap-2.5 text-[12.5px]">
+                    <AlertCircle size={15} className="mt-0.5 shrink-0 text-red" />
+                    <div className="min-w-0 flex-1">
+                      <div className="font-medium text-red">
+                        {isEn ? "First conversation incomplete" : "首次对话未完成"}
                       </div>
-                    </div>
-                    <div className="flex items-center gap-2.5 text-fg-faint">
-                      <Circle size={15} className="shrink-0 opacity-50" />
-                      <span>{isEn ? "First message" : "首条消息"}</span>
+                      <p className="mt-1 text-[11.5px] leading-5 break-words text-fg-muted">
+                        {kickoffError}
+                      </p>
                     </div>
                   </div>
-
-                  {kickoffError && (
-                    <div className="mt-3.5 flex flex-wrap items-center justify-between gap-2 border-t border-line pt-3">
-                      <BotModelSelector
-                        value={chosenModel}
-                        models={models}
-                        taskModels={taskModels}
-                        autoImportOnSelect
-                        disabled={composerDisabled}
-                        onChange={(nextId) => void handleBotModelChange(nextId)}
-                        variant="compact"
-                        className="border border-line bg-subtle/60"
-                      />
-                      <button
-                        type="button"
-                        onClick={retryLastUserMessage}
-                        disabled={composerDisabled}
-                        className="inline-flex h-7 items-center gap-1.5 rounded-full border border-line-strong bg-surface px-3 text-[12px] font-medium text-fg transition-colors hover:bg-hover disabled:opacity-50"
-                      >
-                        <RotateCcw size={12} />
-                        <span>{isEn ? "Retry" : "重试"}</span>
-                      </button>
-                    </div>
-                  )}
+                  <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+                    <BotModelSelector
+                      value={chosenModel}
+                      models={models}
+                      taskModels={taskModels}
+                      autoImportOnSelect
+                      disabled={composerDisabled}
+                      onChange={(nextId) => void handleBotModelChange(nextId)}
+                      variant="compact"
+                      className="bg-surface"
+                    />
+                    <button
+                      type="button"
+                      onClick={retryLastUserMessage}
+                      disabled={composerDisabled}
+                      className="inline-flex h-7 items-center gap-1.5 rounded-full bg-accent px-3 text-[12px] font-medium text-accent-contrast transition-opacity hover:opacity-90 disabled:opacity-50"
+                    >
+                      <RotateCcw size={12} />
+                      <span>{isEn ? "Retry" : "重试"}</span>
+                    </button>
+                  </div>
                 </div>
               )}
             </div>
@@ -1166,7 +1141,7 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
             />
           )}
           {!showingCloud && chat.error && !isOnlyKickoffFailed && (
-            <div role="alert" className="mx-auto flex w-full max-w-[760px] flex-wrap items-center justify-between gap-2 rounded-xl border border-red/20 bg-red-bg px-3.5 py-2.5 text-[12.5px] text-red">
+            <div role="alert" className="mx-auto flex w-full max-w-[760px] flex-wrap items-center justify-between gap-2 rounded-xl bg-red-bg px-3.5 py-2.5 text-[12.5px] text-red">
               <span className="min-w-0 flex-1 break-words">{chat.error}</span>
               {bot && (
                 <div className="flex shrink-0 items-center gap-1.5">
@@ -1179,14 +1154,14 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
                     onChange={(nextId) => void handleBotModelChange(nextId)}
                     variant="compact"
                     align="right"
-                    className="border border-line bg-surface text-fg"
+                    className="bg-surface text-fg"
                   />
                   {retryableUserMessage && (
                     <button
                       type="button"
                       onClick={retryLastUserMessage}
                       disabled={composerDisabled}
-                      className="inline-flex h-7 items-center gap-1 rounded-full border border-line-strong bg-surface px-2.5 text-[11.5px] font-medium text-fg hover:bg-hover disabled:opacity-50"
+                      className="inline-flex h-7 items-center gap-1 rounded-full bg-surface px-2.5 text-[11.5px] font-medium text-fg hover:bg-hover disabled:opacity-50"
                     >
                       <RotateCcw size={11} />
                       <span>{isEn ? "Retry" : "重试"}</span>
@@ -1218,14 +1193,14 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
           </div>
         )}
         {showingCloud ? (
-          <div className="mx-auto mt-2 mb-4 flex w-[calc(100%-44px)] max-w-[760px] items-center justify-center gap-2 rounded-[16px] border border-line bg-subtle px-4 py-3 text-center text-[12px] text-fg-faint">
+          <div className="mx-auto mt-2 mb-4 flex w-[calc(100%-44px)] max-w-[760px] items-center justify-center gap-2 rounded-[18px] bg-subtle px-4 py-3 text-center text-[12px] text-fg-faint">
             <Cloud size={14} className="shrink-0" />
             {t("chat.cloudComposerHint")}
           </div>
         ) : (
         <div
-          className={`relative mx-auto mt-2 mb-4 w-[calc(100%-44px)] max-w-[760px] rounded-[20px] border px-3 pt-2.5 pb-2 transition-colors focus-within:border-line-strong focus-within:bg-surface ${
-            dragOver ? "border-accent bg-surface" : "border-line bg-subtle/75"
+          className={`relative mx-auto mt-2 mb-4 w-[calc(100%-44px)] max-w-[760px] rounded-[22px] px-3.5 pt-3 pb-2.5 transition-all focus-within:bg-surface focus-within:shadow-[0_6px_28px_rgba(15,23,42,0.08)] focus-within:ring-1 focus-within:ring-line-strong ${
+            dragOver ? "bg-surface ring-1 ring-accent" : "bg-subtle"
           }`}
           onDragOver={(e) => {
             if (!taskMode && !composerDisabled && e.dataTransfer.types.includes("Files")) {
@@ -1244,7 +1219,7 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
             <div className="flex flex-wrap gap-1.5 pb-2">
               {images.map((img, i) => (
                 <span
-                  className="relative inline-flex h-[52px] w-[52px] items-center justify-center overflow-hidden rounded-lg border border-line-strong bg-hover"
+                  className="relative inline-flex h-[52px] w-[52px] items-center justify-center overflow-hidden rounded-lg bg-hover"
                   key={i}
                   title={img.name}
                 >
@@ -1279,7 +1254,7 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
                           value={expertQuery}
                           onChange={(e) => setExpertQuery(e.target.value)}
                           placeholder="搜索专家、领域或技能"
-                          className="h-8 w-full rounded-lg border border-line bg-subtle px-2.5 text-xs text-fg outline-none focus:border-amber-border"
+                          className="h-8 w-full rounded-lg bg-subtle px-2.5 text-xs text-fg outline-none focus:bg-hover/60"
                         />
                       </div>
                       <MenuItem
@@ -1506,7 +1481,7 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
             {chat.streaming && (
               <button
                 type="button"
-                className="flex h-[30px] w-[30px] shrink-0 items-center justify-center rounded-full border border-line-strong bg-surface text-fg hover:bg-hover"
+                className="flex h-[30px] w-[30px] shrink-0 items-center justify-center rounded-full bg-active text-fg hover:bg-hover"
                 title={t("botChat.stop")}
                 aria-label={t("botChat.stop")}
                 onClick={() => void chat.cancel()}

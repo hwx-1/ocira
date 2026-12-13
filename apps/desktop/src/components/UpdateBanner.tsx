@@ -61,7 +61,11 @@ export function UpdateBanner() {
     setDismissed(false);
     try {
       if (isMockPreview) {
-        setCurrent("0.2.0");
+        if (!manual) {
+          setPhase("idle");
+          return;
+        }
+        setCurrent("0.2.30");
         setUpdate(mockUpdate);
         setPhase("available");
         return;
@@ -129,7 +133,7 @@ export function UpdateBanner() {
   return (
     <div
       role="status"
-      className="flex shrink-0 items-center justify-center gap-2 border-b border-line bg-subtle px-3 py-1.5 text-[12.5px]"
+      className="flex shrink-0 items-center justify-center gap-2 bg-subtle px-3 py-1.5 text-[12.5px]"
     >
       {phase === "available" && update && (
         <>
@@ -186,7 +190,7 @@ export function UpdateBanner() {
           <span className="min-w-0 truncate text-fg-muted">检查更新失败：{error}</span>
           <button
             type="button"
-            className="flex shrink-0 items-center gap-1 rounded-full border border-line px-3 py-1 text-xs text-fg-muted hover:bg-hover"
+            className="flex shrink-0 items-center gap-1 rounded-full bg-surface px-3 py-1 text-xs text-fg-muted hover:bg-hover"
             onClick={() => void doCheck(true)}
           >
             重试

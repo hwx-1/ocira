@@ -244,7 +244,7 @@ export function Sidebar(props: SidebarProps) {
 
           {botMenuOpen && (
             <div className="absolute top-[calc(100%+4px)] left-2 z-[90] flex items-start gap-1">
-              <div className="w-[152px] rounded-xl border border-line-strong bg-surface p-1 text-fg shadow-[0_12px_36px_rgba(0,0,0,0.14)]">
+              <div className="w-[152px] rounded-2xl bg-surface p-1.5 text-fg shadow-[0_12px_36px_rgba(15,23,42,0.14)] ring-1 ring-line">
                 <button
                   type="button"
                   onMouseEnter={() => setBotSubmenuOpen(true)}
@@ -274,7 +274,7 @@ export function Sidebar(props: SidebarProps) {
               </div>
 
               {botSubmenuOpen && (
-                <div className="w-[164px] rounded-xl border border-line-strong bg-surface p-1 text-fg shadow-[0_12px_36px_rgba(0,0,0,0.14)]">
+                <div className="w-[164px] rounded-2xl bg-surface p-1.5 text-fg shadow-[0_12px_36px_rgba(15,23,42,0.14)] ring-1 ring-line">
                   <button
                     type="button"
                     onClick={() => {
@@ -438,6 +438,8 @@ export function Sidebar(props: SidebarProps) {
                     <button
                       type="button"
                       className={`flex h-7 w-full items-center gap-1.5 rounded-md px-2 text-left text-xs ${
+                        onArchiveTask ? "group-hover:pr-7" : ""
+                      } ${
                         task.id === selectedId ? "bg-active text-fg" : "text-fg-muted hover:bg-hover"
                       }`}
                       onClick={() => onSelect(task.id)}
@@ -482,7 +484,7 @@ export function Sidebar(props: SidebarProps) {
           {accountMenuOpen && (
             <div
               role="menu"
-              className="absolute right-2 bottom-[calc(100%+6px)] left-2 z-[60] rounded-xl border border-line bg-surface p-1 shadow-[0_8px_28px_rgba(0,0,0,0.16)]"
+              className="absolute right-2 bottom-[calc(100%+6px)] left-2 z-[60] rounded-2xl bg-surface p-1.5 shadow-[0_12px_36px_rgba(15,23,42,0.14)] ring-1 ring-line"
             >
               <button
                 type="button"
@@ -522,7 +524,7 @@ export function Sidebar(props: SidebarProps) {
                 <RefreshCw size={14} className="shrink-0 text-fg-muted" />
                 <span>{t("nav.checkUpdate")}</span>
               </button>
-              <div className="mx-1.5 my-1 h-px bg-line" />
+              <div className="my-1" />
               <button
                 type="button"
                 role="menuitem"

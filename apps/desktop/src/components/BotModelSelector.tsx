@@ -617,7 +617,7 @@ export function BotModelSelector({
     <div
       ref={popoverRef}
       style={{ top: pos.top, left: pos.left, width: "min(468px, calc(100vw - 24px))" }}
-      className="fixed z-[260] overflow-hidden rounded-2xl border border-line-strong bg-surface text-fg shadow-[0_18px_52px_rgba(0,0,0,0.16)]"
+      className="fixed z-[260] overflow-hidden rounded-2xl bg-surface text-fg shadow-[0_18px_52px_rgba(15,23,42,0.16)] ring-1 ring-line"
     >
       {/* 顶部「聊天默认」快捷项 */}
       <button
@@ -629,8 +629,8 @@ export function BotModelSelector({
           onChange("", null);
           setOpen(false);
         }}
-        className={`flex w-full items-center justify-between gap-2 border-b border-line px-3.5 py-2.5 text-left text-[12.5px] transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
-          !value && !pendingLocal ? "bg-subtle/70 font-medium text-fg" : "text-fg hover:bg-hover/60"
+        className={`flex w-full items-center justify-between gap-2 px-3.5 py-2.5 text-left text-[12.5px] transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
+          !value && !pendingLocal ? "bg-subtle/80 font-medium text-fg" : "text-fg hover:bg-hover/60"
         }`}
       >
         <span className="flex items-center gap-2 min-w-0">
@@ -644,8 +644,8 @@ export function BotModelSelector({
       </button>
 
       {/* 搜索框 */}
-      <div className="border-b border-line px-3 py-2">
-        <div className="flex h-8 items-center gap-2 rounded-lg border border-line bg-subtle/60 px-2.5 focus-within:border-line-strong focus-within:bg-surface">
+      <div className="px-3 py-2">
+        <div className="flex h-8 items-center gap-2 rounded-lg bg-subtle px-2.5 focus-within:bg-hover/70">
           <Search size={13} className="shrink-0 text-fg-faint" />
           <input
             autoFocus
@@ -667,7 +667,7 @@ export function BotModelSelector({
       </div>
 
       {importError && (
-        <div className="border-b border-red/20 bg-red-bg px-3.5 py-1.5 text-[11px] text-red">
+        <div className="mx-3 mb-1 rounded-lg bg-red-bg px-3 py-1.5 text-[11px] text-red">
           {importError}
         </div>
       )}
@@ -724,7 +724,7 @@ export function BotModelSelector({
       ) : (
         <div className="flex h-[248px] min-h-0">
           {/* 左侧：Provider 图标栏 */}
-          <div className="flex w-12 shrink-0 flex-col items-center gap-1 overflow-y-auto border-r border-line bg-subtle/35 py-2">
+          <div className="flex w-12 shrink-0 flex-col items-center gap-1 overflow-y-auto bg-subtle/45 py-2">
             {groups.map((g) => {
               const active = activeGroup?.id === g.id;
               return (
@@ -735,7 +735,7 @@ export function BotModelSelector({
                   onClick={() => setActiveGroupId(g.id)}
                   className={`relative flex h-9 w-9 shrink-0 items-center justify-center rounded-xl transition-all ${
                     active
-                      ? "bg-surface text-fg shadow-[0_1px_3px_rgba(0,0,0,0.08)] ring-1 ring-line-strong"
+                      ? "bg-surface text-fg shadow-[0_1px_3px_rgba(0,0,0,0.08)]"
                       : "text-fg-muted hover:bg-hover/70 hover:text-fg"
                   }`}
                 >
@@ -774,7 +774,7 @@ export function BotModelSelector({
                 </div>
 
                 {activeGroup.agent && !activeGroup.agent.importable && (
-                  <div className="mb-2 rounded-lg border border-line bg-subtle/55 px-2.5 py-1.5 text-[10.5px] leading-relaxed text-fg-muted">
+                  <div className="mb-2 rounded-lg bg-subtle/60 px-2.5 py-1.5 text-[10.5px] leading-relaxed text-fg-muted">
                     {activeGroup.agent.importHint || (isEn
                       ? "Detected on this Mac, but this app has no headless CLI. Use Claude Code, Codex, or API Key models."
                       : "已检测到本机安装，但该桌面端暂不支持无头 CLI；请改用 Claude Code、Codex 或在模型池配 Key。")}
@@ -862,7 +862,7 @@ export function BotModelSelector({
 
           {/* Antigravity 的推理档位已经是型号的一部分。 */}
           {activeGroup?.id !== "antigravity" && onReasoningEffortChange && (
-            <div className="flex w-[124px] shrink-0 flex-col border-l border-line px-1.5 py-2">
+            <div className="flex w-[124px] shrink-0 flex-col bg-subtle/30 px-1.5 py-2">
               <div className="px-2 pb-1.5 text-[11px] font-medium text-fg-faint">
                 {isEn ? "Reasoning" : "推理强度"}
               </div>
@@ -889,14 +889,14 @@ export function BotModelSelector({
         </div>
       )}
 
-      {/* 底栏：权限策略（对齐 Orca 底栏权限切换） */}
+      {/* 底栏：权限策略 */}
       {approvalMode && onApprovalModeChange && (
-        <div className="flex items-center justify-between gap-2 border-t border-line bg-subtle/40 px-3.5 py-2 text-[11.5px]">
+        <div className="flex items-center justify-between gap-2 bg-subtle/55 px-3.5 py-2 text-[11.5px]">
           <span className="text-fg-faint">{isEn ? "Permissions" : "权限"}</span>
           <button
             type="button"
             onClick={() => onApprovalModeChange(approvalMode === "manual" ? "policy" : "manual")}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface px-2.5 py-1 text-[11.5px] font-medium text-fg transition-colors hover:border-line-strong hover:bg-hover/50"
+            className="inline-flex items-center gap-1.5 rounded-lg bg-surface px-2.5 py-1 text-[11.5px] font-medium text-fg transition-colors hover:bg-hover"
           >
             <ShieldCheck size={12} className={approvalMode === "manual" ? "text-green" : "text-amber"} />
             <span>
@@ -922,11 +922,11 @@ export function BotModelSelector({
         onClick={() => setOpen((v) => !v)}
         className={
           variant === "compact"
-            ? `inline-flex h-7 max-w-[200px] items-center gap-1.5 rounded-lg px-2 text-[12px] font-medium text-fg-muted transition-colors hover:bg-hover hover:text-fg disabled:opacity-50 ${
+            ? `inline-flex h-7 max-w-[200px] items-center gap-1.5 rounded-full px-2.5 text-[12px] font-medium text-fg-muted transition-colors hover:bg-hover hover:text-fg disabled:opacity-50 ${
                 open ? "bg-hover text-fg" : ""
               } ${className}`
-            : `flex h-9 w-full min-w-0 items-center justify-between gap-2 rounded-xl border bg-surface px-3 text-[12.5px] text-fg transition-colors disabled:opacity-50 ${
-                open ? "border-line-strong ring-2 ring-fg/5" : "border-line-strong/80 hover:border-line-strong"
+            : `flex h-9 w-full min-w-0 items-center justify-between gap-2 rounded-xl bg-subtle px-3 text-[12.5px] text-fg transition-colors hover:bg-hover disabled:opacity-50 ${
+                open ? "bg-hover" : ""
               } ${className}`
         }
       >

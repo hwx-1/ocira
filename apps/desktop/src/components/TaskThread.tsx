@@ -9,18 +9,15 @@ import {
   CircleX,
   ExternalLink,
   FileDiff,
-  FileText,
   GitBranch,
   GitMerge,
   Image as ImageIcon,
-  Link2,
   ListChecks,
   Loader2,
   MessageSquare,
   Network,
   PanelRight,
   Pencil,
-  Plus,
   RotateCcw,
   RotateCw,
   ShieldAlert,
@@ -59,7 +56,6 @@ import {
   classifyToolLabel,
   describeCurrentActivity,
   formatDuration,
-  shortenTarget,
   splitFinalAnswer,
   summarizeSteps
 } from "./thread/activity-model";
@@ -172,7 +168,6 @@ export function TaskThread(props: TaskThreadProps) {
     changesOpen,
     onToggleChanges,
     onOpenChanges,
-    onOpenFiles,
     onDiscardWorktree,
     onEditPrompt,
     onCancelRunning,
@@ -281,7 +276,6 @@ export function TaskThread(props: TaskThreadProps) {
     () => fileStats.reduce((s, f) => s + f.deletions, 0),
     [fileStats]
   );
-  const liveBranch = repoChanges.changes?.branch || repoChanges.status?.branch || detail?.worktree?.branch || task.branchName || "main";
   const isTaskFinished = task.status === "completed" || task.status === "failed" || task.status === "cancelled";
 
   const handleScroll = () => {
@@ -336,7 +330,7 @@ export function TaskThread(props: TaskThreadProps) {
 
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-surface">
-      <header className="flex h-[48px] shrink-0 items-center gap-2.5 border-b border-line/60 px-4">
+      <header className="flex h-[48px] shrink-0 items-center gap-2.5 px-4">
         <span className="min-w-0 truncate text-[13.5px] font-semibold text-fg" title={task.prompt}>
           {task.prompt}
         </span>
@@ -352,6 +346,18 @@ export function TaskThread(props: TaskThreadProps) {
           </span>
         )}
         {task.status === "queued" && <span className="shrink-0 text-[11.5px] text-fg-faint">排队中</span>}
+        {fileStats.length > 0 && (
+          <button
+            type="button"
+            onClick={() => onOpenChanges()}
+            className="hidden shrink-0 items-center gap-1.5 rounded-full bg-subtle px-2.5 py-0.5 font-code text-[11px] font-medium tabular-nums transition-colors hover:bg-hover lg:inline-flex"
+            title={`${fileStats.length} 个文件变更 · 点击打开右侧代码变更`}
+          >
+            <GitBranch size={11} className="text-fg-faint" />
+            <span className="text-green">+{totalAdditions}</span>
+            <span className="text-red">-{totalDeletions}</span>
+          </button>
+        )}
         <div className="flex-1" />
         {/* 对话流 / 执行视图 切换 */}
         <div className="inline-flex shrink-0 items-center gap-0.5 rounded-lg bg-subtle p-0.5 text-[11.5px]">
@@ -422,11 +428,11 @@ export function TaskThread(props: TaskThreadProps) {
       ) : (
         <div className="relative flex min-h-0 flex-1 overflow-hidden">
           <div
-            className={`min-h-0 flex-1 overflow-y-auto ${!changesOpen ? "min-[1180px]:pr-[252px]" : ""}`}
+            className="min-h-0 flex-1 overflow-y-auto"
             ref={scrollRef}
             onScroll={handleScroll}
           >
-            <div className="mx-auto flex w-full max-w-[740px] flex-col gap-6 px-6 pt-6 pb-10 max-[980px]:px-3.5">
+            <div className="mx-auto flex w-full max-w-[760px] flex-col gap-6 px-6 pt-5 pb-10 max-[980px]:px-3.5">
               {turns
                 .filter((turn) => !recalledKeys.has(turn.key))
                 .map((turn, idx, visibleTurns) => (
@@ -456,7 +462,7 @@ export function TaskThread(props: TaskThreadProps) {
               {detail?.swarm && (detail.swarm.agents.length > 0 || detail.swarm.tasks.length > 0) && (
                 <EphemeralSwarmCard swarm={detail.swarm} />
               )}
-              {/* 仅在对话完成后，在对话流末尾自然展示本次对话的修改文件汇总（不固定遮挡上方正文与输入框） */}
+              {/* 仅在对话完成后，在对话流末尾自然展示本次对话的修改文件汇总（去边框轻色块） */}
               {isTaskFinished && fileStats.length > 0 && (
                 <EditedFilesSummaryCard
                   files={fileStats}
@@ -468,24 +474,6 @@ export function TaskThread(props: TaskThreadProps) {
               )}
             </div>
           </div>
-
-          {/* Codex 风格右上角浮动上下文卡片（展示「更改 +N -M」与「来源」文件/图片摘要） */}
-          {!changesOpen && (
-            <CodexContextCard
-              task={task}
-              detail={detail}
-              branch={liveBranch}
-              fileStats={fileStats}
-              totalAdditions={totalAdditions}
-              totalDeletions={totalDeletions}
-              attachmentIds={allAttachmentIds}
-              attachmentPreviews={attachmentPreviews}
-              onPreviewImage={setLightboxImage}
-              onOpenChanges={onOpenChanges}
-              onOpenFiles={onOpenFiles}
-              onOpenVisual={() => openVisualForNode()}
-            />
-          )}
         </div>
       )}
 
@@ -540,10 +528,10 @@ export function TaskThread(props: TaskThreadProps) {
           onClick={() => setLightboxImage(null)}
         >
           <div
-            className="relative flex max-h-[88vh] max-w-[88vw] flex-col overflow-hidden rounded-2xl border border-line bg-surface shadow-2xl"
+            className="relative flex max-h-[88vh] max-w-[88vw] flex-col overflow-hidden rounded-2xl bg-surface shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex items-center justify-between gap-3 border-b border-line px-4 py-2.5 text-xs text-fg">
+            <div className="flex items-center justify-between gap-3 px-4 py-2.5 text-xs text-fg">
               <span className="truncate font-medium">{lightboxImage.name}</span>
               <button
                 type="button"
@@ -933,8 +921,8 @@ function TurnSection({
 
       {/* 最终回答 */}
       {isFinished && finalResult && (
-        <div className="group/answer flex flex-col gap-1.5">
-          <div className="text-[13.5px] leading-[1.75] text-fg">
+        <div className="group/answer flex flex-col gap-1.5 pt-1">
+          <div className="text-[14px] leading-[1.78] text-fg">
             <Markdown text={finalResult} />
           </div>
           <div className="flex items-center gap-1 opacity-0 transition-opacity group-hover/answer:opacity-100 focus-within:opacity-100">
@@ -956,7 +944,7 @@ function TurnSection({
       )}
 
       {turnStatus === "failed" && (
-        <div className="rounded-xl border border-red/30 bg-red-bg px-3.5 py-2.5 text-[12.5px] leading-[1.6] text-red">
+        <div className="rounded-xl bg-red-bg px-3.5 py-2.5 text-[12.5px] leading-[1.6] text-red">
           <div className="flex items-center gap-1.5 font-medium">
             <CircleX size={14} className="shrink-0" />
             <span>任务执行失败</span>
@@ -1161,7 +1149,7 @@ function NodeActivity({
           详情
         </button>
       </div>
-      {open && hasBody && <div className="mt-0.5 ml-[6px] border-l border-line pl-3.5">{body}</div>}
+      {open && hasBody && <div className="mt-1 pl-4">{body}</div>}
     </div>
   );
 }
@@ -1377,7 +1365,7 @@ export function ApprovalCard({
       {!isResolved && rejectingPlan ? (
         <div className="mt-2 flex flex-col gap-2">
           <textarea
-            className="min-h-[64px] w-full resize-y rounded-lg border border-line-strong bg-surface px-2.5 py-2 text-[12px] text-fg outline-none focus:border-accent"
+            className="min-h-[64px] w-full resize-y rounded-lg bg-surface px-2.5 py-2 text-[12px] text-fg outline-none focus:ring-1 focus:ring-line-strong"
             value={planFeedback}
             onChange={(event) => setPlanFeedback(event.target.value)}
             placeholder="说明计划需要如何调整（必填）"
@@ -1433,16 +1421,16 @@ function EditedFilesSummaryCard({
   const hiddenCount = Math.max(0, files.length - DEFAULT_VISIBLE);
 
   return (
-    <div className="mx-auto mb-2.5 w-full max-w-[760px] overflow-hidden rounded-2xl border border-line bg-surface shadow-[0_2px_10px_rgba(0,0,0,0.04)]">
+    <div className="mx-auto mb-2 w-full max-w-[760px] overflow-hidden rounded-2xl bg-subtle/75 p-2">
       {/* 汇总头部：点击整行直接打开右侧总变更 */}
-      <div className="flex items-center gap-2.5 border-b border-line/70 px-3.5 py-2.5">
+      <div className="flex items-center gap-2.5 px-2 py-1.5">
         <button
           type="button"
           onClick={() => onOpenChanges()}
           className="flex min-w-0 flex-1 items-center gap-2.5 text-left transition-opacity hover:opacity-85"
           title="点击查看全部代码变更"
         >
-          <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-line bg-subtle/70 text-fg-muted">
+          <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-surface text-fg-muted">
             <FileDiff size={14} />
           </span>
           <div className="min-w-0">
@@ -1458,7 +1446,7 @@ function EditedFilesSummaryCard({
             <button
               type="button"
               onClick={onDiscard}
-              className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11.5px] text-fg-muted transition-colors hover:bg-hover hover:text-fg"
+              className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11.5px] text-fg-muted transition-colors hover:bg-hover hover:text-fg"
               title="撤销隔离分支变更"
             >
               <span>撤销</span>
@@ -1468,15 +1456,15 @@ function EditedFilesSummaryCard({
           <button
             type="button"
             onClick={() => onOpenChanges()}
-            className="rounded-lg border border-line bg-surface px-2.5 py-1 text-[11.5px] font-medium text-fg transition-colors hover:bg-hover"
+            className="rounded-full bg-surface px-3 py-1 text-[11.5px] font-medium text-fg transition-colors hover:bg-hover"
           >
             查看变更
           </button>
         </div>
       </div>
 
-      {/* 修改文件明细行：文件名换色高亮 + 右侧 +N -M，点击直达该文件 Diff */}
-      <div className="flex flex-col divide-y divide-line/40">
+      {/* 修改文件明细行：去分割线，用行间距与 hover 色阶区分 */}
+      <div className="mt-1 flex flex-col gap-0.5">
         {visible.map((f) => {
           const { dir, file } = splitDirAndFile(f.path);
           return (
@@ -1485,11 +1473,11 @@ function EditedFilesSummaryCard({
               type="button"
               onClick={() => onOpenChanges(f.path)}
               title={`点击查看 ${f.path} 的代码变更`}
-              className="group flex w-full items-center gap-3 px-4 py-2 text-left text-[12px] transition-colors hover:bg-hover/70"
+              className="group flex w-full items-center gap-3 rounded-lg px-2.5 py-1.5 text-left text-[12px] transition-colors hover:bg-hover/70"
             >
               <span className="min-w-0 flex-1 truncate font-code">
                 {dir && <span className="text-fg-faint">{dir}</span>}
-                <span className="font-semibold text-blue group-hover:underline">{file}</span>
+                <span className="font-medium text-blue group-hover:underline">{file}</span>
               </span>
               <span className="inline-flex shrink-0 items-center gap-1.5 font-code text-[11.5px] font-medium tabular-nums">
                 <span className="text-green">+{f.additions}</span>
@@ -1504,149 +1492,12 @@ function EditedFilesSummaryCard({
         <button
           type="button"
           onClick={() => setExpanded((v) => !v)}
-          className="flex w-full items-center gap-1 border-t border-line/60 px-4 py-2 text-[11.5px] font-medium text-fg-muted transition-colors hover:bg-hover/60 hover:text-fg"
+          className="mt-1 flex w-full items-center gap-1 rounded-lg px-2.5 py-1.5 text-[11.5px] font-medium text-fg-muted transition-colors hover:bg-hover/60 hover:text-fg"
         >
           <span>{expanded ? "收起文件列表" : `再显示 ${hiddenCount} 个文件`}</span>
           <ChevronDown size={13} className={`transition-transform ${expanded ? "rotate-180" : ""}`} />
         </button>
       )}
     </div>
-  );
-}
-
-/** Codex 风格右上角浮动上下文卡片：展示当前分支「更改 (+N -M)」与「来源」（上传图片 + 修改/关联文件） */
-function CodexContextCard({
-  task,
-  detail,
-  branch,
-  fileStats,
-  totalAdditions,
-  totalDeletions,
-  attachmentIds,
-  attachmentPreviews,
-  onPreviewImage,
-  onOpenChanges,
-  onOpenFiles,
-  onOpenVisual
-}: {
-  task: TaskSummary;
-  detail: TaskDetail | undefined;
-  branch: string;
-  fileStats: FileChangeStat[];
-  totalAdditions: number;
-  totalDeletions: number;
-  attachmentIds: string[];
-  attachmentPreviews: Record<string, AttachmentPreview>;
-  onPreviewImage: (img: AttachmentPreview) => void;
-  onOpenChanges: (filePath?: string) => void;
-  onOpenFiles?: () => void;
-  onOpenVisual: () => void;
-}) {
-  const { editedFiles, touchedFiles } = useMemo(() => {
-    const edited = new Set<string>(fileStats.map((f) => f.path));
-    const touched = new Set<string>(fileStats.map((f) => f.path));
-    for (const node of Object.values(detail?.nodes ?? {})) {
-      if (isSystemNodeId(node.nodeId)) continue;
-      for (const step of node.steps ?? []) {
-        if (step.kind !== "tool") continue;
-        const info = classifyToolLabel(step.label);
-        if (!info.target) continue;
-        if (info.category === "edit") {
-          edited.add(info.target);
-          touched.add(info.target);
-        } else if (info.category === "read") {
-          touched.add(info.target);
-        }
-      }
-    }
-    return { editedFiles: [...edited], touchedFiles: [...touched] };
-  }, [detail?.nodes, fileStats]);
-
-  const repoName = baseName(task.workspacePath) || "工作区";
-  const imageSources = attachmentIds
-    .map((id) => attachmentPreviews[id])
-    .filter((x): x is AttachmentPreview => Boolean(x));
-  const fileSources = (editedFiles.length > 0 ? editedFiles : touchedFiles).slice(0, Math.max(0, 4 - imageSources.length));
-
-  return (
-    <aside className="pointer-events-none absolute top-4 right-5 z-10 hidden w-[236px] min-[1024px]:block">
-      <div className="pointer-events-auto rounded-2xl border border-line bg-surface/95 p-3.5 shadow-[0_6px_24px_rgba(0,0,0,0.06)] backdrop-blur-xs">
-        {/* 更改 */}
-        <div className="text-[11px] font-medium text-fg-faint">更改</div>
-        <button
-          type="button"
-          onClick={() => onOpenChanges()}
-          className="mt-1.5 flex w-full items-center gap-1.5 rounded-lg px-1.5 py-1 -mx-1.5 text-left text-[12px] text-fg transition-colors hover:bg-hover"
-          title="点击打开右侧代码变更面板"
-        >
-          <GitBranch size={12.5} className="shrink-0 text-fg-muted" />
-          <span className="min-w-0 flex-1 truncate font-medium">
-            {repoName}
-            {branch ? <span className="font-normal text-fg-muted"> · {branch}</span> : null}
-          </span>
-          <span className="inline-flex shrink-0 items-center gap-1 font-code text-[11px] font-medium tabular-nums">
-            <span className="text-green">+{totalAdditions}</span>
-            <span className="text-red">-{totalDeletions}</span>
-          </span>
-        </button>
-
-        {/* 来源 */}
-        <div className="mt-3 border-t border-line pt-2.5">
-          <div className="mb-1.5 flex items-center justify-between text-[11px] font-medium text-fg-faint">
-            <span>来源</span>
-            <button
-              type="button"
-              onClick={() => (onOpenFiles ? onOpenFiles() : onOpenChanges())}
-              className="flex h-4 w-4 items-center justify-center rounded text-fg-faint transition-colors hover:bg-hover hover:text-fg"
-              title="查看项目文件"
-            >
-              <Plus size={12} />
-            </button>
-          </div>
-          <div className="space-y-1">
-            {imageSources.slice(0, 3).map((img) => (
-              <button
-                key={img.id}
-                type="button"
-                onClick={() => onPreviewImage(img)}
-                title={`点击预览图片：${img.name}`}
-                className="flex w-full items-center gap-1.5 rounded-md px-1 py-0.5 -mx-1 text-left text-[11.5px] text-fg-muted transition-colors hover:bg-hover hover:text-fg"
-              >
-                <ImageIcon size={11.5} className="shrink-0 text-fg-faint" />
-                <span className="truncate font-code text-[11px]">{img.name}</span>
-              </button>
-            ))}
-            {fileSources.map((filePath) => {
-              const isEdited = editedFiles.includes(filePath);
-              return (
-                <button
-                  key={filePath}
-                  type="button"
-                  onClick={() => (isEdited ? onOpenChanges(filePath) : onOpenFiles ? onOpenFiles() : onOpenChanges(filePath))}
-                  title={filePath}
-                  className="flex w-full items-center gap-1.5 rounded-md px-1 py-0.5 -mx-1 text-left text-[11.5px] transition-colors hover:bg-hover"
-                >
-                  <FileText size={11.5} className={`shrink-0 ${isEdited ? "text-blue" : "text-fg-faint"}`} />
-                  <span className={`truncate font-code text-[11px] ${isEdited ? "font-medium text-blue" : "text-fg-muted"}`}>
-                    {shortenTarget(filePath, 26)}
-                  </span>
-                </button>
-              );
-            })}
-            {imageSources.length === 0 && fileSources.length === 0 && (
-              <div className="text-[11px] text-fg-faint">暂无关联文件或附件</div>
-            )}
-          </div>
-          <button
-            type="button"
-            onClick={() => (fileStats.length > 0 ? onOpenChanges() : onOpenFiles ? onOpenFiles() : onOpenVisual())}
-            className="mt-2 inline-flex items-center gap-1.5 text-[11.5px] text-fg-faint transition-colors hover:text-fg"
-          >
-            <Link2 size={11.5} />
-            <span>查看全部</span>
-          </button>
-        </div>
-      </div>
-    </aside>
   );
 }

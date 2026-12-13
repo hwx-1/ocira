@@ -250,9 +250,9 @@ export function BotSandboxDrawer({
   const isReleased = worker?.state === "released";
 
   return (
-    <div className="flex w-[440px] shrink-0 flex-col border-l border-line bg-sidebar max-[1100px]:w-[360px]">
+    <div className="flex w-[440px] shrink-0 flex-col bg-sidebar max-[1100px]:w-[360px]">
       {/* 头部：Bot 身份 + 独立沙箱标识 */}
-      <div className="flex items-center gap-2.5 border-b border-line px-3.5 py-2.5">
+      <div className="flex items-center gap-2.5 px-3.5 pt-3 pb-2">
         <BotAvatar avatar={bot.avatar} size="md" />
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-1.5">
@@ -278,10 +278,10 @@ export function BotSandboxDrawer({
 
       {/* 若该 Bot 有多轮 Worker，提供紧凑选择器 */}
       {botWorkers.length > 0 && (
-        <div className="flex items-center gap-1.5 border-b border-line px-3.5 py-1.5 text-[11px] text-fg-muted">
+        <div className="flex items-center gap-1.5 px-3.5 py-1.5 text-[11px] text-fg-muted">
           <GitBranch size={11} className="shrink-0 text-fg-faint" />
           <select
-            className="min-w-0 flex-1 rounded-md border border-line bg-surface px-1.5 py-0.5 text-[11px] text-fg outline-none"
+            className="min-w-0 flex-1 rounded-lg bg-surface px-2 py-1 text-[11px] text-fg outline-none"
             value={worker?.id ?? ""}
             onChange={(e) => {
               setSelectedWorkerId(e.target.value);
@@ -308,7 +308,7 @@ export function BotSandboxDrawer({
       )}
 
       {/* 三栏切换：思考与运行过程 / 沙箱代码变更 / 沙箱控制 */}
-      <div className="flex items-center gap-1 border-b border-line px-3 py-1.5 text-[11.5px]">
+      <div className="flex items-center gap-1 px-3 py-1.5 text-[11.5px]">
         <button
           type="button"
           className={`inline-flex flex-1 items-center justify-center gap-1 rounded-lg px-2 py-1 font-medium transition-colors ${
@@ -345,7 +345,7 @@ export function BotSandboxDrawer({
       </div>
 
       {error && (
-        <div className="mx-3 mt-2 rounded-lg border border-red/30 bg-red-bg px-2.5 py-1.5 text-[11.5px] text-red">
+        <div className="mx-3 mt-2 rounded-lg bg-red-bg px-2.5 py-1.5 text-[11.5px] text-red">
           {error}
         </div>
       )}
@@ -356,9 +356,9 @@ export function BotSandboxDrawer({
           <div className="flex flex-col gap-3.5">
             {/* 1. 讨论/历史思考过程（默认折叠，点击展开） */}
             {thinkingBlocks.length > 0 && (
-              <section className="rounded-xl border border-line/70 bg-surface px-3 py-2.5">
-                <div className="mb-1.5 flex items-center gap-1.5 text-[11px] font-semibold text-fg-faint">
-                  <Brain size={12} className="text-accent" />
+              <section className="rounded-xl bg-surface px-3 py-2.5">
+                <div className="mb-1.5 flex items-center gap-1.5 text-[11px] font-semibold text-fg-thinking-head">
+                  <Brain size={12} className="text-thinking-accent" />
                   <span>思考过程（点击展开）</span>
                 </div>
                 <div className="flex flex-col gap-1.5">
@@ -375,11 +375,11 @@ export function BotSandboxDrawer({
               </section>
             )}
 
-            {/* 2. Codex 风格独立沙箱运行过程：阶段说明 + 默认折叠的执行指令组（点击展开查看命令/读取/编辑明细） */}
+            {/* 2. 独立沙箱运行过程 */}
             <section>
               <div className="mb-2 flex items-center gap-1.5 text-[11px] font-semibold text-fg-faint">
                 <Terminal size={12} />
-                <span>执行过程与指令（默认折叠，点击展开）</span>
+                <span>执行过程与指令</span>
                 {worker && (
                   <button
                     type="button"
@@ -392,7 +392,7 @@ export function BotSandboxDrawer({
               </div>
 
               {structured.steps.length > 0 ? (
-                <div className="rounded-xl border border-line/70 bg-surface px-3.5 py-3">
+                <div className="rounded-xl bg-surface px-3.5 py-3">
                   <ActivityLog
                     steps={structured.steps}
                     live={structured.live}
@@ -402,16 +402,16 @@ export function BotSandboxDrawer({
                   />
                 </div>
               ) : botProgressMessages.length > 0 ? (
-                <div className="flex flex-col gap-1.5 rounded-xl border border-line/70 bg-surface p-3">
+                <div className="flex flex-col gap-2 rounded-xl bg-surface p-3">
                   {botProgressMessages.map((pm) => (
-                    <div key={pm.id} className="flex items-start gap-2 border-b border-line/50 pb-1.5 text-[11.5px] last:border-b-0 last:pb-0">
+                    <div key={pm.id} className="flex items-start gap-2 text-[11.5px]">
                       <span className="min-w-0 flex-1 break-words text-fg-muted">{pm.content}</span>
                       <span className="shrink-0 text-[10px] text-fg-faint">{relativeTime(pm.createdAt)}</span>
                     </div>
                   ))}
                 </div>
               ) : (
-                <div className="rounded-xl border border-line/60 bg-surface/60 px-3 py-3 text-[11.5px] text-fg-faint">
+                <div className="rounded-xl bg-surface/70 px-3 py-3 text-[11.5px] text-fg-faint">
                   该 Bot 尚未启动独立沙箱任务（在「并行派活」或「任务板认领」模式下会自动为其创建隔离 Git worktree 沙箱）。
                 </div>
               )}
@@ -419,7 +419,7 @@ export function BotSandboxDrawer({
 
             {/* 3. DAG 步骤概览（多步时展示） */}
             {steps.length > 1 && (
-              <section className="rounded-xl border border-line/70 bg-surface px-3 py-2.5">
+              <section className="rounded-xl bg-surface px-3 py-2.5">
                 <div className="mb-1.5 flex items-center gap-1.5 text-[11px] font-semibold text-fg-faint">
                   <Activity size={12} className="text-green" />
                   <span>任务步骤 ({steps.filter((s) => s.status === "completed").length}/{steps.length})</span>

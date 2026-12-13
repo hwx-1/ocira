@@ -233,7 +233,7 @@ export function RightDock(props: RightDockProps) {
       <aside
         className={`${
           open ? (maximized ? "flex min-w-0 flex-1" : "flex shrink-0") : "hidden"
-        } h-full min-h-0 flex-col border-l border-line bg-surface`}
+        } h-full min-h-0 flex-col bg-sidebar/45`}
         style={open && !maximized ? { width } : undefined}
         aria-label="右侧工作面板"
       >
@@ -305,7 +305,7 @@ export function RightDock(props: RightDockProps) {
               {menuOpen && (
                 <div
                   role="menu"
-                  className="fixed z-50 mt-1.5 w-52 rounded-xl border border-line-strong bg-surface p-1.5 shadow-lg"
+                  className="fixed z-50 mt-1.5 w-52 rounded-2xl bg-surface p-1.5 shadow-[0_12px_36px_rgba(15,23,42,0.14)] ring-1 ring-line"
                   style={{
                     top: menuRef.current ? menuRef.current.getBoundingClientRect().bottom + 4 : 50,
                     left: menuRef.current
@@ -314,7 +314,7 @@ export function RightDock(props: RightDockProps) {
                   }}
                 >
                   {props.onQuickOpenFile && (
-                    <>
+                    <div className="mb-1.5">
                       <button
                         type="button"
                         role="menuitem"
@@ -328,8 +328,7 @@ export function RightDock(props: RightDockProps) {
                         <span className="flex-1">搜索文件名</span>
                         <kbd className="text-[10px] text-fg-faint">{IS_MAC ? "⌘P" : "Ctrl+P"}</kbd>
                       </button>
-                      <div className="my-1 h-px bg-line" />
-                    </>
+                    </div>
                   )}
 
                   {FEATURES.filter((f) => f.group === "primary").map((item) => {
@@ -359,9 +358,8 @@ export function RightDock(props: RightDockProps) {
                     );
                   })}
 
-                  <div className="my-1 h-px bg-line" />
-
-                  {FEATURES.filter((f) => f.group === "dev").map((item) => {
+                  <div className="mt-1.5 pt-1">
+                    {FEATURES.filter((f) => f.group === "dev").map((item) => {
                     const opened = dockTabs.includes(item.id);
                     const badge = badgeOf(item.id);
                     return (
@@ -387,6 +385,7 @@ export function RightDock(props: RightDockProps) {
                       </button>
                     );
                   })}
+                  </div>
                 </div>
               )}
             </div>
@@ -432,8 +431,8 @@ export function RightDock(props: RightDockProps) {
                       </span>
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center gap-2">
-                          <span className="text-[13px] font-medium text-fg">{item.label}</span>
-                          <span className="truncate text-xs text-fg-faint">{item.desc}</span>
+                          <span className="shrink-0 whitespace-nowrap text-[13px] font-medium text-fg">{item.label}</span>
+                          <span className="min-w-0 truncate text-xs text-fg-faint">{item.desc}</span>
                         </div>
                       </div>
                       {badge ? (

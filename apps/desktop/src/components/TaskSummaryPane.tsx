@@ -207,7 +207,7 @@ export function TaskSummaryPane({
         )}
       </section>
 
-      <div className="my-3 h-px bg-line" />
+      <div className="mt-4" />
 
       {/* 上下文与关联文件 */}
       <section className="flex min-h-0 flex-1 flex-col">

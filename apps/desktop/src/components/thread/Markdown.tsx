@@ -343,18 +343,18 @@ export function CopyButton({ text, className = "", label }: { text: string; clas
 
 function CodeBlock({ lang, content, open }: { lang: string; content: string; open: boolean }) {
   return (
-    <div className="group/code overflow-hidden rounded-[10px] border border-line/70 bg-subtle">
-      <div className="flex h-8 items-center justify-between border-b border-line/50 bg-subtle/80 pr-1.5 pl-3 font-code text-[11px] text-fg-faint">
-        <span className="uppercase tracking-wide">{lang || "code"}</span>
+    <div className="group/code overflow-hidden rounded-xl bg-subtle">
+      <div className="flex h-8 items-center justify-between pr-2 pl-3.5 font-code text-[11px] text-fg-faint">
+        <span className="lowercase">{lang || "code"}</span>
         {content.trim().length > 0 && (
           <CopyButton
             text={content}
-            className="h-6 px-2 text-fg-muted opacity-85 hover:opacity-100"
+            className="h-6 px-2 text-fg-muted opacity-80 hover:opacity-100"
             label={open ? "复制片段" : "复制代码"}
           />
         )}
       </div>
-      <pre className="m-0 overflow-x-auto px-3.5 py-2.5 font-code text-[12px] leading-[1.6] text-fg">
+      <pre className="m-0 overflow-x-auto px-3.5 pt-0.5 pb-3 font-code text-[12px] leading-[1.65] text-fg">
         <code>{content}</code>
       </pre>
     </div>
@@ -382,7 +382,7 @@ function renderBlocks(blocks: Block[], keyBase: string): React.ReactNode[] {
         return <hr key={key} className="my-1 border-0 border-t border-line" />;
       case "quote":
         return (
-          <blockquote key={key} className="m-0 border-l-[3px] border-line-strong pl-3 text-fg-muted">
+          <blockquote key={key} className="m-0 rounded-lg bg-subtle/60 px-3.5 py-2 text-fg-muted">
             <div className="flex flex-col gap-2">{renderBlocks(parseBlocks(block.text), key)}</div>
           </blockquote>
         );

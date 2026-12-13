@@ -28,7 +28,7 @@ export function Card({
   return (
     <section className={`mb-8 ${className}`}>
       {(title || right) && (
-        <div className="mb-1 flex items-center justify-between gap-2 border-b border-line pb-2.5">
+        <div className="mb-2 flex items-center justify-between gap-2 pb-1">
           {title && <h3 className="m-0 text-[13px] font-semibold text-fg">{title}</h3>}
           {right}
         </div>
@@ -52,7 +52,7 @@ export function Row({
 }) {
   return (
     <div
-      className={`gap-x-4 gap-y-2 border-b border-line py-3.5 last:border-b-0 ${
+      className={`gap-x-4 gap-y-2 py-2.5 ${
         stacked ? "flex flex-col items-stretch" : "flex flex-wrap items-center justify-between"
       }`}
     >
@@ -146,7 +146,7 @@ export function Select({
   return (
     <select
       aria-label={label}
-      className={`rounded-lg border border-transparent bg-subtle px-2.5 py-1.5 text-xs text-fg outline-none hover:bg-hover focus:border-line-strong focus:bg-surface disabled:opacity-50 ${className}`}
+      className={`rounded-lg bg-subtle px-2.5 py-1.5 text-xs text-fg outline-none hover:bg-hover focus:bg-surface focus:ring-1 focus:ring-line-strong disabled:opacity-50 ${className}`}
       value={value}
       disabled={disabled}
       onChange={(e) => onChange(e.target.value)}
@@ -161,7 +161,7 @@ export function Select({
 }
 
 export const INPUT_CLASS =
-  "w-full rounded-lg border border-transparent bg-subtle px-2.5 py-1.5 text-xs text-fg outline-none focus:border-line-strong focus:bg-surface disabled:opacity-50";
+  "w-full rounded-lg bg-subtle px-2.5 py-1.5 text-xs text-fg outline-none focus:bg-surface focus:ring-1 focus:ring-line-strong disabled:opacity-50";
 
 export function TextInput(props: React.InputHTMLAttributes<HTMLInputElement>) {
   return <input {...props} className={`${INPUT_CLASS} ${props.className ?? ""}`} />;

@@ -69,10 +69,10 @@ export function WaitingQueueBar({
 
   return (
     <div
-      className={`mx-auto mb-2 w-full max-w-[760px] overflow-hidden rounded-2xl border border-amber-border/60 bg-surface shadow-[0_2px_10px_rgba(0,0,0,0.04)] ${className}`}
+      className={`mx-auto mb-2 w-full max-w-[760px] overflow-hidden rounded-2xl bg-amber-bg/55 ${className}`}
     >
       {/* 头部：等待条数 + 一键发送最新队列 */}
-      <div className="flex items-center gap-2 border-b border-line/60 bg-amber-bg/35 px-3.5 py-2">
+      <div className="flex items-center gap-2 px-3.5 pt-2.5 pb-1.5">
         <Clock size={13} className="shrink-0 text-amber" />
         <span className="text-[12px] font-semibold text-fg">等待处理的消息 ({items.length})</span>
         <span className="hidden text-[11px] text-fg-faint sm:inline">当前回复完成后将自动发送，也可随时编辑或一键抢发</span>
@@ -89,7 +89,7 @@ export function WaitingQueueBar({
       </div>
 
       {/* 排队消息列表 */}
-      <div className="divide-y divide-line/50">
+      <div className="flex flex-col gap-0.5 pb-1.5">
         {items.map((item, idx) => {
           const isEditing = editingId === item.id;
           return (
@@ -102,7 +102,7 @@ export function WaitingQueueBar({
                   <textarea
                     rows={2}
                     autoFocus
-                    className="w-full resize-none rounded-lg border border-line-strong bg-surface px-2.5 py-1.5 text-[12.5px] leading-[1.55] text-fg outline-none focus:border-accent"
+                    className="w-full resize-none rounded-lg bg-surface px-2.5 py-1.5 text-[12.5px] leading-[1.55] text-fg outline-none focus:ring-1 focus:ring-line-strong"
                     value={draft}
                     disabled={disabled}
                     onChange={(e) => setDraft(e.target.value)}

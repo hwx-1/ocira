@@ -24,7 +24,7 @@ export function SparkSpinner({ className = "" }: { className?: string }) {
     return () => window.clearInterval(id);
   }, []);
   return (
-    <span aria-hidden className={`inline-flex w-[14px] shrink-0 justify-center font-code text-[13px] leading-none text-amber ${className}`}>
+    <span aria-hidden className={`inline-flex w-[14px] shrink-0 justify-center font-code text-[13px] leading-none text-thinking-accent ${className}`}>
       {SPARK_FRAMES[frame]}
     </span>
   );
@@ -50,9 +50,9 @@ export function WorkingIndicator({
   return (
     <div className={`thread-enter flex min-w-0 items-center gap-2 py-0.5 text-[12.5px] ${className}`} role="status" aria-live="polite">
       <SparkSpinner />
-      <span className="thread-shimmer min-w-0 truncate font-medium">{label}…</span>
+      <span className="thinking-shimmer min-w-0 truncate font-medium">{label}…</span>
       {elapsed !== undefined && elapsed >= 1000 && (
-        <span className="shrink-0 text-[11.5px] tabular-nums text-fg-faint">{formatDuration(elapsed)}</span>
+        <span className="shrink-0 text-[11.5px] tabular-nums text-fg-thinking-head/75">{formatDuration(elapsed)}</span>
       )}
       {meta}
     </div>
@@ -60,9 +60,9 @@ export function WorkingIndicator({
 }
 
 /**
- * 思考块（对齐 Claude 的 Thinking）：
- * - 思考中：流光文案「思考中」+ 展开的思考预览（左侧细线，自动滚动到底部）；
- * - 思考结束：自动收起为「已思考 8s ›」，点击可再展开。
+ * 思考块（融合 Claude 极简无边框 + DeepSeek/Codex 独立色阶）：
+ * - 独立冷灰蓝思考色阶（fg-thinking / bg-thinking），与最终纯黑正文形成清晰阅读分层；
+ * - 去掉多余竖线与硬边框，仅以轻量色块与留白区分思考与答案。
  */
 export function ThinkingRow({
   text,
@@ -85,30 +85,42 @@ export function ThinkingRow({
   }, [text, live]);
 
   const headline = extractThinkingHeadline(text);
+  const durationLabel = durationMs !== undefined && durationMs >= 1000 ? formatDuration(durationMs) : "";
   const label = headline
     ? headline
     : live
       ? "思考中"
-      : durationMs !== undefined && durationMs >= 1000
-        ? `已思考 ${formatDuration(durationMs)}`
+      : durationLabel
+        ? `已思考 ${durationLabel}`
         : "已思考";
 
   return (
     <div className="flex min-w-0 flex-col">
       <button
         type="button"
-        className="group inline-flex w-fit max-w-full items-center gap-1.5 rounded-md py-0.5 text-left text-[12.5px] text-fg-faint hover:text-fg-muted"
+        className={`group -ml-2 inline-flex w-fit max-w-full items-center gap-1.5 rounded-full px-2 py-1 text-left text-[12.5px] transition-colors ${
+          open ? "bg-thinking text-fg-thinking-head" : "text-fg-thinking-head hover:bg-thinking-hover"
+        }`}
         onClick={() => setManual(!open)}
         aria-expanded={open}
       >
-        <span className={live ? "thread-shimmer truncate font-medium" : "truncate font-normal"}>{label}</span>
-        {text.trim() && (open ? <ChevronDown size={13} className="shrink-0 text-fg-faint" /> : <ChevronRight size={13} className="shrink-0 text-fg-faint" />)}
+        <span
+          aria-hidden="true"
+          className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+            live ? "animate-pulse bg-thinking-accent" : "bg-thinking-accent/45"
+          }`}
+        />
+        <span className={live ? "thinking-shimmer truncate font-medium" : "truncate font-medium"}>{label}</span>
+        {headline && !live && durationLabel && (
+          <span className="shrink-0 text-[11px] tabular-nums text-fg-thinking-head/70">{durationLabel}</span>
+        )}
+        {text.trim() && (open ? <ChevronDown size={13} className="shrink-0 opacity-70" /> : <ChevronRight size={13} className="shrink-0 opacity-70" />)}
       </button>
       {open && text.trim() && (
         <div
           ref={bodyRef}
-          className={`thread-enter mt-1 ml-[3px] overflow-y-auto border-l-2 border-line pl-3 text-[12.5px] leading-[1.65] break-words whitespace-pre-wrap text-fg-faint ${
-            live ? "max-h-[132px]" : "max-h-[320px]"
+          className={`thread-enter mt-1.5 overflow-y-auto rounded-xl bg-thinking px-3.5 py-2.5 text-[12.5px] leading-[1.68] break-words whitespace-pre-wrap text-fg-thinking ${
+            live ? "max-h-[148px]" : "max-h-[340px]"
           }`}
         >
           {text.trim()}
@@ -119,8 +131,7 @@ export function ThinkingRow({
 }
 
 /**
- * Codex 式过程折叠条：「已处理 2m 13s · 读取 5 个文件 · 运行 2 条命令 ›」+ 右侧延伸分隔线。
- * 完成后过程默认收起到这里，最终回答直接呈现在下方。
+ * 极简过程折叠行：「已处理 2m 13s · 读取 5 个文件 ›」（去掉贯穿横线，用留白自然过渡到最终回答）
  */
 export function ProcessSummaryBar({
   title,
@@ -138,13 +149,13 @@ export function ProcessSummaryBar({
   return (
     <button
       type="button"
-      className="group flex w-full min-w-0 items-center gap-2 py-1 text-left text-[12.5px]"
+      className="group -ml-2 inline-flex w-fit max-w-full min-w-0 items-center gap-1.5 rounded-full px-2 py-1 text-left text-[12.5px] transition-colors hover:bg-subtle"
       onClick={onToggle}
       aria-expanded={open}
     >
       <span
         className={`shrink-0 font-medium ${
-          tone === "danger" ? "text-red" : tone === "muted" ? "text-fg-faint" : "text-fg-muted"
+          tone === "danger" ? "text-red" : tone === "muted" ? "text-fg-faint" : "text-fg-thinking-head"
         } group-hover:text-fg`}
       >
         {title}
@@ -155,7 +166,6 @@ export function ProcessSummaryBar({
       ) : (
         <ChevronRight size={13} className="shrink-0 text-fg-faint group-hover:text-fg-muted" />
       )}
-      <span className="h-px min-w-6 flex-1 bg-line" />
     </button>
   );
 }

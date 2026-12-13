@@ -412,8 +412,8 @@ export function Composer(props: ComposerProps) {
 
   return (
     <div
-      className={`relative mx-auto w-full max-w-[760px] rounded-[20px] border bg-surface px-3.5 pt-3 pb-2.5 shadow-[0_2px_14px_rgba(0,0,0,0.04)] transition-colors focus-within:border-line-strong ${
-        dragOver ? "border-accent" : "border-line"
+      className={`relative mx-auto w-full max-w-[760px] rounded-[22px] px-3.5 pt-3 pb-2.5 transition-all focus-within:bg-surface focus-within:shadow-[0_6px_28px_rgba(15,23,42,0.08)] focus-within:ring-1 focus-within:ring-line-strong ${
+        dragOver ? "bg-surface ring-1 ring-accent" : "bg-subtle"
       }`}
       onDragOver={(e) => {
         if (e.dataTransfer.types.includes("Files")) {
@@ -432,7 +432,7 @@ export function Composer(props: ComposerProps) {
         <div className="flex flex-wrap gap-1.5 pb-2">
           {attachments.map((a) => (
             <span
-              className="relative inline-flex h-[52px] w-[52px] items-center justify-center overflow-hidden rounded-lg border border-line-strong bg-hover"
+              className="relative inline-flex h-[52px] w-[52px] items-center justify-center overflow-hidden rounded-lg bg-hover"
               key={a.id}
               title={`${a.name}（点击预览）`}
             >
@@ -455,7 +455,7 @@ export function Composer(props: ComposerProps) {
             </span>
           ))}
           {attaching && (
-            <span className="relative inline-flex h-[52px] w-[52px] items-center justify-center overflow-hidden rounded-lg border border-line-strong bg-hover text-fg-muted">
+            <span className="relative inline-flex h-[52px] w-[52px] items-center justify-center overflow-hidden rounded-lg bg-hover text-fg-muted">
               <Loader2 size={14} className="animate-spin" />
             </span>
           )}
@@ -607,7 +607,7 @@ export function Composer(props: ComposerProps) {
                     value={expertQuery}
                     onChange={(e) => setExpertQuery(e.target.value)}
                     placeholder="搜索专家、领域或技能"
-                    className="h-8 w-full rounded-lg border border-line bg-subtle px-2.5 text-xs text-fg outline-none focus:border-amber-border"
+                    className="h-8 w-full rounded-lg bg-subtle px-2.5 text-xs text-fg outline-none focus:bg-hover/60"
                   />
                 </div>
                 <MenuItem
@@ -788,7 +788,7 @@ export function Composer(props: ComposerProps) {
               />
               {taskModels !== null ? MODEL_GROUPS.map(({ source, label }) => (
                 <React.Fragment key={source}>
-                  <div className="mt-1 border-t border-line px-2 pt-2 pb-1 text-[11px] text-fg-muted">{label}</div>
+                  <div className="mt-1.5 px-2 pt-1.5 pb-1 text-[11px] text-fg-faint">{label}</div>
                   {taskModels.filter((model) => model.source === source).map((model) => {
                     const reason = modelUnavailableReason(model, hasImages);
                     return (

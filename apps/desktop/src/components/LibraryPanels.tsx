@@ -14,8 +14,8 @@ interface PanelProps {
 }
 
 const INPUT =
-  "w-full rounded-lg border border-transparent bg-subtle px-2.5 py-1.5 text-xs text-fg outline-none focus:border-line-strong focus:bg-surface disabled:opacity-50";
-const LIST_CARD = "border-b border-line py-3 last:border-b-0";
+  "w-full rounded-lg bg-subtle px-2.5 py-1.5 text-xs text-fg outline-none focus:bg-surface focus:ring-1 focus:ring-line-strong disabled:opacity-50";
+const LIST_CARD = "py-3";
 const LC_TITLE = "flex items-center gap-2 text-[13px] font-semibold text-fg";
 const LC_SUB = "mt-1 text-xs leading-[1.6] text-fg-muted";
 const LC_META = "mt-1 font-code text-[11px] text-fg-faint";

@@ -173,7 +173,7 @@ function ExploreRow({ tools, live }: { tools: ToolStep[]; live: boolean }) {
         {open ? <ChevronDown size={12} className="shrink-0 text-fg-faint" /> : <ChevronRight size={12} className="shrink-0 text-fg-faint" />}
       </button>
       {open && (
-        <div className="mt-0.5 ml-[6px] flex flex-col border-l border-line pl-3">
+        <div className="mt-1 flex flex-col pl-4">
           {tools.map((tool, idx) => (
             <ToolRow key={`${tool.callId ?? tool.label}_${idx}`} step={tool} />
           ))}
@@ -206,11 +206,11 @@ function EntryView({
     }
     case "text":
       return textVariant === "answer" ? (
-        <div className="thread-enter py-1 text-[13.5px] leading-[1.75] text-fg">
+        <div className="thread-enter py-1 text-[14px] leading-[1.78] text-fg">
           <Markdown text={entry.step.text} />
         </div>
       ) : (
-        <div className="thread-enter py-0.5 text-[12.5px] leading-[1.65] text-fg-muted">
+        <div className="thread-enter py-0.5 text-[12.5px] leading-[1.68] text-fg-muted">
           <Markdown text={entry.step.text} />
         </div>
       );
@@ -280,7 +280,7 @@ function ActionGroupRow({
           <ChevronRight size={12} className="shrink-0 text-fg-faint/70 transition-opacity group-hover:text-fg-muted" />
         )}
       </button>
-      {/* 被修改的文件：换色高亮 + 展示 +N -M，点击直达右侧代码变更 */}
+      {/* 被修改的文件：轻量淡蓝底色 + +N -M，无外框线 */}
       {!open && editedTargets.length > 0 && (
         <div className="flex flex-wrap items-center gap-1.5 pl-4">
           {editedTargets.map(({ raw, stat }) => (
@@ -288,7 +288,7 @@ function ActionGroupRow({
               key={raw}
               type="button"
               onClick={() => onOpenChanges?.(stat?.path ?? raw)}
-              className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-blue/25 bg-blue/8 px-2 py-0.5 text-[11.5px] transition-colors hover:border-blue/50 hover:bg-blue/14"
+              className="inline-flex max-w-full items-center gap-1.5 rounded-md bg-blue/8 px-2 py-0.5 text-[11.5px] transition-colors hover:bg-blue/14"
               title={`点击在右侧代码变更中查看 ${stat?.path ?? raw}`}
             >
               <span className="truncate font-code font-medium text-blue">{shortenTarget(stat?.path ?? raw, 42)}</span>
@@ -303,7 +303,7 @@ function ActionGroupRow({
         </div>
       )}
       {open && (
-        <div className="mt-0.5 ml-[6px] flex flex-col border-l border-line pl-3 pb-1">
+        <div className="mt-1 flex flex-col pl-4 pb-1">
           {entry.tools.map((tool, idx) => (
             <ToolRow key={`${tool.callId ?? tool.label}_${idx}`} step={tool} fileStats={fileStats} onOpenChanges={onOpenChanges} />
           ))}
@@ -374,7 +374,14 @@ export function ActivityLog({
             );
           }
           return (
-            <div key={entry.key} className="thread-enter text-[13.5px] leading-[1.72] text-fg">
+            <div
+              key={entry.key}
+              className={`thread-enter ${
+                textVariant === "answer"
+                  ? "text-[14px] leading-[1.78] text-fg"
+                  : "text-[13px] leading-[1.68] text-fg-muted"
+              }`}
+            >
               <Markdown text={entry.step.text} />
             </div>
           );

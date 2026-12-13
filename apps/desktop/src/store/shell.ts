@@ -58,7 +58,7 @@ function clampDockWidth(width: number): number {
 }
 
 function loadDockPrefs(): DockPrefs {
-  const fallback: DockPrefs = { open: true, tabs: [], tab: null, width: 540, maximized: false };
+  const fallback: DockPrefs = { open: false, tabs: [], tab: null, width: 440, maximized: false };
   try {
     const raw = localStorage.getItem(DOCK_PREFS_KEY);
     if (!raw) return fallback;

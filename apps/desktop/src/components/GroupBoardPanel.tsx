@@ -20,11 +20,11 @@ const STATUS_CHIP: Record<GroupBoardTaskView["status"], string> = {
 };
 
 const INPUT =
-  "w-full rounded-lg border border-line-strong bg-surface px-2 py-1.5 text-xs text-fg outline-none focus:border-amber-border";
+  "w-full rounded-lg bg-surface px-2.5 py-1.5 text-xs text-fg outline-none focus:ring-1 focus:ring-line-strong";
 const PRIMARY_BTN =
   "flex items-center justify-center gap-1.5 rounded-full bg-accent px-3 py-1.5 text-[12.5px] font-medium text-accent-contrast hover:opacity-90 disabled:opacity-50";
 const SECONDARY_BTN =
-  "flex items-center justify-center gap-1.5 rounded-full border border-line px-3 py-1.5 text-[12.5px] font-medium text-fg-muted hover:bg-hover disabled:opacity-50";
+  "flex items-center justify-center gap-1.5 rounded-full bg-subtle px-3 py-1.5 text-[12.5px] font-medium text-fg-muted hover:bg-hover hover:text-fg disabled:opacity-50";
 const ICON_BTN =
   "flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded text-fg-faint hover:bg-hover hover:text-fg";
 
@@ -72,7 +72,7 @@ export function GroupBoardPanel({ tasks, bots, disabled, onCreate, onCancel, onD
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-5 pt-4 pb-3">
-      <div className="mx-auto w-full max-w-[780px] rounded-xl border border-line bg-subtle/60 p-3">
+      <div className="mx-auto w-full max-w-[780px] rounded-2xl bg-subtle/75 p-3.5">
         <div className="mb-2 flex items-center gap-1.5 text-xs font-semibold text-fg">
           <ListChecks size={13} />
           发布任务到任务板
@@ -121,7 +121,7 @@ export function GroupBoardPanel({ tasks, bots, disabled, onCreate, onCancel, onD
             const claimer = task.claimedByBotId ? botOf.get(task.claimedByBotId) : undefined;
             const active = task.status === "open" || task.status === "claimed";
             return (
-              <div className="rounded-xl border border-line bg-surface px-3 py-2.5 text-[12.5px]" key={task.id}>
+              <div className="rounded-xl bg-subtle/50 px-3.5 py-3 text-[12.5px]" key={task.id}>
                 <div className="flex items-center gap-1.5">
                   <span className="min-w-0 flex-1 truncate font-semibold text-fg" title={task.title}>
                     {task.title}
@@ -170,7 +170,7 @@ export function GroupBoardPanel({ tasks, bots, disabled, onCreate, onCancel, onD
                   <span>· {relativeTime(task.updatedAt)}</span>
                 </div>
                 {task.progress.length > 0 && (
-                  <ul className="mt-1.5 flex flex-col gap-1 border-l-2 border-line pl-2">
+                  <ul className="mt-1.5 flex flex-col gap-1 pl-2.5">
                     {task.progress.slice(-5).map((entry, idx) => (
                       <li className="text-[11.5px] leading-[1.6] text-fg-muted" key={`${entry.timestamp}_${idx}`}>
                         <span className="font-medium text-fg">【{entry.phase}】</span>

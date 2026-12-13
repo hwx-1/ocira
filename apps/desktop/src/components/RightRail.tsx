@@ -72,7 +72,7 @@ export function RightRail(props: RightRailProps) {
   });
 
   return (
-    <aside className="flex h-full w-[52px] shrink-0 flex-col items-center gap-1 border-l border-line bg-sidebar px-1.5 py-2.5">
+    <aside className="flex h-full w-[52px] shrink-0 flex-col items-center gap-1 bg-sidebar px-1.5 py-2.5">
       <RailButton
         icon={<FolderOpen size={16} />}
         label="文件"
@@ -100,7 +100,7 @@ export function RightRail(props: RightRailProps) {
         onClick={legacy ? () => props.onOpenBrowser?.() : item("browser").onClick}
       />
 
-      <div className="my-1 h-px w-6 bg-line" />
+      <div className="my-1.5" />
 
       <RailButton
         icon={<FolderGit2 size={16} />}

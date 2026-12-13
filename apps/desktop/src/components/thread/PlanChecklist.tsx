@@ -87,11 +87,15 @@ function StepBox({ status }: { status: NodeState["status"] }) {
       return <ShieldAlert size={14} className="shrink-0 text-amber" />;
     case "running":
       return (
-        <span className="flex h-[14px] w-[14px] shrink-0 items-center justify-center rounded-[4px] border border-amber">
-          <span className="h-[6px] w-[6px] animate-pulse rounded-[2px] bg-amber" />
+        <span className="flex h-[14px] w-[14px] shrink-0 items-center justify-center rounded-full bg-thinking-accent/15">
+          <span className="h-[6px] w-[6px] animate-pulse rounded-full bg-thinking-accent" />
         </span>
       );
     default:
-      return <span className="h-[14px] w-[14px] shrink-0 rounded-[4px] border border-line-strong" />;
+      return (
+        <span className="flex h-[14px] w-[14px] shrink-0 items-center justify-center">
+          <span className="h-[6px] w-[6px] rounded-full bg-fg-faint/40" />
+        </span>
+      );
   }
 }

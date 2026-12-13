@@ -47,7 +47,7 @@ export function Picker({ icon, label, alignRight, menuClassName, variant, disabl
         <>
           <div className="fixed inset-0 z-50" onClick={() => setOpen(false)} />
           <div
-            className={`absolute bottom-[calc(100%+6px)] z-[60] max-h-[300px] w-max max-w-[320px] overflow-y-auto rounded-xl border border-line bg-surface p-1 shadow-[0_8px_28px_rgba(0,0,0,0.12)] ${
+            className={`absolute bottom-[calc(100%+6px)] z-[60] max-h-[300px] w-max max-w-[320px] overflow-y-auto rounded-2xl bg-surface p-1.5 shadow-[0_12px_36px_rgba(15,23,42,0.12)] ring-1 ring-line ${
               alignRight ? "right-0" : "left-0"
             } ${menuClassName ?? ""}`}
           >

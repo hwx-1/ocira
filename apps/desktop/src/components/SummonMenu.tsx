@@ -35,9 +35,9 @@ export function SummonMenu({
     <div
       role="listbox"
       aria-label={isSkill ? "召唤 Skill" : "召唤 Bot"}
-      className="absolute right-0 bottom-full left-0 z-30 mb-1.5 overflow-hidden rounded-xl border border-line-strong bg-surface shadow-[0_12px_32px_rgba(0,0,0,0.14)]"
+      className="absolute right-0 bottom-full left-0 z-30 mb-1.5 overflow-hidden rounded-2xl bg-surface shadow-[0_14px_40px_rgba(15,23,42,0.16)] ring-1 ring-line"
     >
-      <div className="flex items-center justify-between border-b border-line bg-subtle/70 px-3 py-1.5 text-[11px] text-fg-muted">
+      <div className="flex items-center justify-between bg-subtle/70 px-3 py-1.5 text-[11px] text-fg-muted">
         <span className="flex items-center gap-1.5 font-medium text-fg">
           {isSkill ? (
             <Slash size={12} className="text-accent" />
@@ -152,7 +152,7 @@ export function SummonMenu({
         )}
       </div>
 
-      <div className="flex items-center justify-end border-t border-line px-2.5 py-1 text-[10.5px] text-fg-faint">
+      <div className="flex items-center justify-end px-2.5 py-1.5 text-[10.5px] text-fg-faint">
         <button
           type="button"
           className="hover:text-fg"
@@ -178,7 +178,7 @@ export function TurnBotBadge({
 }) {
   return (
     <span
-      className="inline-flex h-7 max-w-[240px] items-center gap-1.5 rounded-full border border-amber-border bg-amber-bg px-2 text-[12px] font-medium text-amber"
+      className="inline-flex h-7 max-w-[240px] items-center gap-1.5 rounded-full bg-amber-bg px-2.5 text-[12px] font-medium text-amber"
       title={`本次消息将由 Bot「${bot.name}」执行，发送后自动清除`}
     >
       <BotAvatar avatar={bot.avatar} size="xs" />
@@ -210,7 +210,7 @@ export function TurnSkillBadges({
       {skills.map((skill) => (
         <span
           key={skill.id}
-          className="inline-flex h-7 max-w-[240px] items-center gap-1 rounded-full border border-line-strong bg-active px-2.5 text-[12px] font-medium text-fg"
+          className="inline-flex h-7 max-w-[240px] items-center gap-1 rounded-full bg-active px-2.5 text-[12px] font-medium text-fg"
           title={`本次消息将注入 Skill「/${skill.name}」（来源：${skill.sourceLabel}）`}
         >
           <Slash size={11} className="shrink-0 text-accent" />

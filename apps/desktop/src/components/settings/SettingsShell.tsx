@@ -214,7 +214,7 @@ export function SettingsShell(props: SettingsShellProps) {
               <Search size={13} className="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-fg-faint" />
               <input
                 ref={searchRef}
-                className="w-full rounded-full border border-line bg-surface py-1.5 pr-7 pl-8 text-xs text-fg outline-none placeholder:text-fg-faint focus:border-line-strong"
+                className="w-full rounded-full bg-surface py-1.5 pr-7 pl-8 text-xs text-fg outline-none placeholder:text-fg-faint focus:ring-1 focus:ring-line-strong"
                 value={query}
                 placeholder={t("settings.search")}
                 onChange={(e) => setQuery(e.target.value)}

@@ -201,7 +201,7 @@ export function LiveActivityDock({ task, detail, onOpenChanges, onOpenVisual }: 
 
   return (
     <div className="mx-auto mb-2 w-full max-w-[760px]">
-      <div className="overflow-hidden rounded-xl border border-line/80 bg-subtle/75 py-1.5">
+      <div className="overflow-hidden rounded-xl bg-subtle/80 py-1.5">
         {/* 头部单行摘要（无负边距、无溢出胶囊，不与上方卡片或下方输入框重叠） */}
         <div className="flex min-w-0 items-center gap-2 px-3 py-0.5 text-[12px]">
           <button
@@ -248,7 +248,7 @@ export function LiveActivityDock({ task, detail, onOpenChanges, onOpenVisual }: 
 
         {/* 展开态：完整进行列表（多步骤任务清单 + 工具/文件编辑流） */}
         {expanded && (
-          <div ref={listRef} className="thread-enter mt-2 max-h-[248px] space-y-3 overflow-y-auto border-t border-line px-3.5 pt-2.5 pb-1">
+          <div ref={listRef} className="thread-enter mt-1.5 max-h-[248px] space-y-3 overflow-y-auto px-3.5 pt-2 pb-1">
             {workNodes.length > 1 && (
               <div>
                 <div className="mb-1.5 flex items-center justify-between text-[11px] font-medium text-fg-faint">

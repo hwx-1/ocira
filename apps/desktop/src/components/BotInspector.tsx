@@ -81,9 +81,9 @@ export function BotInspector({
   }, [tab, activeFile, bot.id]);
 
   return (
-    <aside className="hidden w-[296px] shrink-0 flex-col border-l border-line bg-sidebar/55 xl:flex">
-      {/* 顶部导航标签（对齐 Orca 右栏 主页 / 自动化 / 文件） */}
-      <div className="flex h-[48px] shrink-0 items-center gap-1 border-b border-line px-2.5">
+    <aside className="hidden w-[296px] shrink-0 flex-col bg-sidebar xl:flex">
+      {/* 顶部导航标签 */}
+      <div className="flex h-[48px] shrink-0 items-center gap-1 px-2.5">
         {(
           [
             { id: "home" as const, icon: Home, label: isEn ? "Home" : "主页" },
@@ -156,7 +156,7 @@ export function BotInspector({
                     key={run.id}
                     type="button"
                     onClick={() => run.taskId && onOpenTask(run.taskId)}
-                    className="w-full rounded-xl border border-line bg-surface p-2.5 text-left transition-colors hover:border-line-strong"
+                    className="w-full rounded-xl bg-surface p-2.5 text-left transition-colors hover:bg-hover/60"
                   >
                     <div className="flex items-center justify-between gap-2 text-[11.5px] font-medium text-fg">
                       <span className="truncate">{run.prompt}</span>
@@ -245,14 +245,14 @@ export function BotInspector({
                 <button
                   type="button"
                   onClick={onManage}
-                  className="mt-3 rounded-full border border-line bg-surface px-3 py-1 text-[11.5px] text-fg hover:bg-hover"
+                  className="mt-3 rounded-full bg-surface px-3 py-1 text-[11.5px] text-fg hover:bg-hover"
                 >
                   {isEn ? "Configure automations" : "前往配置自动化"}
                 </button>
               </div>
             ) : (
               automations.map((auto) => (
-                <div key={auto.id} className="rounded-xl border border-line bg-surface p-3">
+                <div key={auto.id} className="rounded-xl bg-surface p-3">
                   <div className="flex items-center justify-between gap-2">
                     <span className="truncate text-[12.5px] font-medium text-fg">{auto.name}</span>
                     {onRunAutomation && auto.enabled && (
@@ -323,14 +323,14 @@ export function BotInspector({
                 <Loader2 size={16} className="animate-spin" />
               </div>
             ) : (
-              <pre className="max-h-[380px] overflow-auto whitespace-pre-wrap rounded-xl border border-line bg-surface p-3 font-code text-[11px] leading-5 text-fg-muted">
+              <pre className="max-h-[380px] overflow-auto whitespace-pre-wrap rounded-xl bg-surface p-3 font-code text-[11px] leading-5 text-fg-muted">
                 {fileContent || (isEn ? "(empty)" : "（暂无内容）")}
               </pre>
             )}
             <button
               type="button"
               onClick={onManage}
-              className="w-full rounded-xl border border-line bg-surface py-1.5 text-[11.5px] font-medium text-fg-muted hover:bg-hover hover:text-fg"
+              className="w-full rounded-xl bg-surface py-1.5 text-[11.5px] font-medium text-fg-muted hover:bg-hover hover:text-fg"
             >
               {isEn ? "Edit memory & skills" : "编辑完整记忆与技能"}
             </button>
