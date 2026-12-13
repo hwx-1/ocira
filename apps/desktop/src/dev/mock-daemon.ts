@@ -1923,8 +1923,59 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
       const mentioned = members.filter((b) => content.includes(`@${b.name}`));
       const targets = (mentioned.length > 0 ? mentioned : members).filter((bot) => bot.enabled);
       if (!targets.length) throw new Error("这条消息的 Bot 已暂停，请先启用");
-      const userMsg = postGroupMessage(groupId, "user", null, "text", content, null);
+      const userMsg = postGroupMessage(groupId, "user", null, "text", content, null, {
+        mode: params.mode ? String(params.mode) : "chat"
+      });
       const dispatches: { botId: string; botName: string; taskId: string; status: string }[] = [];
+      if ((params.mode ?? "chat") === "chat") {
+        // 并发讨论：每个目标 Bot 并发流式回复，最终消息用 replyToId 指回用户消息，供分屏归组
+        const angles = ["交互与可访问性", "视觉与设计变量", "接口与错误处理", "测试与边界用例"];
+        for (const bot of targets) emitMemberStatus(groupId, bot.id, null, "running");
+        targets.forEach((bot, i) => {
+          const streamId = `gstream_${Math.random().toString(36).slice(2, 8)}`;
+          const angle = angles[i % angles.length];
+          const thinking = `${bot.name}：先对齐群上下文，再从「${angle}」视角整理观点。`;
+          const reply = `**${bot.name} · ${angle}**\n\n- 登录页当前的输入校验只在提交时触发，建议前移到 blur。\n- 错误提示固定在字段下方，避免布局抖动。\n- 需要覆盖空密码、超长输入与接口 401 回跳。`;
+          setTimeout(() => broadcast({ type: "group.chat_stream", groupId, botId: bot.id, streamId, replyToId: userMsg.id, phase: "start" }), 120 + i * 100);
+          setTimeout(() => broadcast({ type: "group.chat_stream", groupId, botId: bot.id, streamId, replyToId: userMsg.id, phase: "thinking", delta: thinking, modelId: "glm-4-flash" }), 450 + i * 100);
+          // 输入含「模拟失败」时让第二位 Bot 失败，便于验证失败格子与自动收起
+          if (content.includes("模拟失败") && i === 1) {
+            setTimeout(() => {
+              const error = "模型通道临时不可用，请稍后重试";
+              broadcast({ type: "group.chat_stream", groupId, botId: bot.id, streamId, replyToId: userMsg.id, phase: "error", error });
+              postGroupMessage(groupId, "system", bot.id, "text", `${bot.name} 回复失败：${error}`, null, {
+                error,
+                mode: "chat",
+                replyToId: userMsg.id
+              });
+              emitMemberStatus(groupId, bot.id, null, "failed");
+            }, 1100 + i * 100);
+            return;
+          }
+          [0, 40, 90].map((from, ci) => {
+            const to = [40, 90, undefined][ci];
+            const chunk = reply.slice(from, to);
+            setTimeout(() => broadcast({ type: "group.chat_stream", groupId, botId: bot.id, streamId, replyToId: userMsg.id, phase: "delta", delta: chunk, modelId: "glm-4-flash" }), 800 + i * 100 + ci * 220);
+          });
+          setTimeout(() => {
+            const msg = postGroupMessage(groupId, "bot", bot.id, "text", reply, null, {
+              mode: "chat",
+              modelId: "glm-4-flash",
+              replyToId: userMsg.id,
+              thinking,
+              thinkingDurationMs: 900
+            });
+            broadcast({ type: "group.chat_stream", groupId, botId: bot.id, streamId, replyToId: userMsg.id, phase: "done", modelId: "glm-4-flash", message: msg });
+            emitMemberStatus(groupId, bot.id, null, "completed");
+          }, 1600 + i * 120);
+        });
+        return {
+          groupId,
+          messageId: userMsg.id,
+          mode: "chat",
+          dispatches: targets.map((bot) => ({ botId: bot.id, botName: bot.name, workerId: "", taskId: "", status: "running" }))
+        };
+      }
       if (params.mode === "board") {
         // 任务板模式：每个目标 Bot 各自认领一条任务，并在群里汇报进展与产出
         const open = boardTasks.filter((t) => t.groupId === groupId && t.status === "open");
@@ -2017,6 +2068,13 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
             task.status = "completed";
           }, 3200 + i * 250);
         }
+      });
+      postGroupMessage(groupId, "system", null, "text", `已创建 ${dispatches.length} 个群聊并发任务会话`, null, {
+        taskSessionBatch: true,
+        mode: params.mode ?? "task",
+        prompt: content,
+        replyToId: userMsg.id,
+        dispatches
       });
       return { groupId, messageId: userMsg.id, dispatches };
     }

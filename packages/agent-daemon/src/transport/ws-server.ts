@@ -1731,7 +1731,7 @@ export class DaemonControlHub {
               kind: "text",
               content: `${freshBot.name} 回复失败：${errMsg}`,
               taskId: null,
-              meta: { error: errMsg }
+              meta: { error: errMsg, mode: "chat", replyToId: options.replyToId }
             });
             this.emit({ type: "group.message", groupId: options.groupId, message: sysMsg });
             this.emit({ type: "group.member_status", groupId: options.groupId, botId: freshBot.id, taskId: null, status: "failed" });

@@ -35,3 +35,6 @@ design/
 .trae-html-share-packages/
 .trae/specs/
 .trae/documents/*.md
+
+# 本地验证截图（体积大，不入库）
+.screenshots/

@@ -59,7 +59,7 @@ export function RunsPanel({ collab, projects }: RunsPanelProps) {
   };
 
   return (
-    <div className="flex min-w-0 flex-1">
+    <div className="flex min-h-0 min-w-0 flex-1">
       <div className="flex w-[260px] shrink-0 flex-col border-r border-line bg-sidebar">
         <div className="flex flex-col gap-1.5 px-2.5 pt-2.5 pb-2">
           <input
