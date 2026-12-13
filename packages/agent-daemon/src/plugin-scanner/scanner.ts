@@ -281,6 +281,16 @@ export class PluginScanner {
     addDirectory("skills", path.join(home, ".agents", "skills"), "user-agents");
     addDirectory("skills", path.join(home, ".claude", "skills"), "user-claude");
     addDirectory("skills", path.join(home, ".codex", "skills"), "user-codex");
+    addDirectory("skills", path.join(home, ".cursor", "skills"), "other-agent", { agent: "cursor" });
+    addDirectory("skills", path.join(home, ".trae", "skills"), "other-agent", { agent: "trae" });
+    addDirectory("skills", path.join(home, ".trae-cn", "skills"), "other-agent", { agent: "trae-cn" });
+    addDirectory("skills", path.join(home, ".gemini", "antigravity", "skills"), "other-agent", { agent: "antigravity" });
+    addDirectory("skills", path.join(home, ".gemini", "antigravity", "global_skills"), "other-agent", { agent: "antigravity" });
+    addDirectory("skills", path.join(home, ".gemini", "skills"), "other-agent", { agent: "gemini" });
+    addDirectory("skills", path.join(home, ".windsurf", "skills"), "other-agent", { agent: "windsurf" });
+    addDirectory("skills", path.join(home, ".openclaw", "skills"), "other-agent", { agent: "openclaw" });
+    addDirectory("skills", path.join(home, ".opencode", "skills"), "other-agent", { agent: "opencode" });
+    addDirectory("skills", path.join(home, ".config", "opencode", "skills"), "other-agent", { agent: "opencode" });
     addDirectory("skills", path.join(myagentHome, "skills"), "user-myagent");
     addDirectory("experts", path.join(myagentHome, "experts"), "user-myagent");
     addFile(path.join(home, ".claude.json"), "user-claude");

@@ -47,6 +47,12 @@ export interface GroupChatStreamItem {
   startedAt: number;
 }
 
+export interface GroupTaskStepItem {
+  id: string;
+  title: string;
+  status: "pending" | "running" | "completed" | "failed";
+}
+
 export interface GroupTaskStreamItem {
   taskId: string;
   status: "running" | "completed" | "failed" | "cancelled";
@@ -57,6 +63,8 @@ export interface GroupTaskStreamItem {
   phase?: string;
   nodeTitle?: string;
   branch?: string;
+  goalSummary?: string;
+  steps?: GroupTaskStepItem[];
 }
 
 /**
@@ -482,15 +490,49 @@ export function useCollab(enabled: boolean) {
         });
         return;
       }
+      if (type === "dag.plan_created") {
+        const taskId = String(ev.taskId ?? "");
+        if (!taskId) return;
+        const plan = (ev.plan ?? {}) as {
+          goalSummary?: string;
+          nodes?: Array<{ id?: string; title?: string }>;
+        };
+        const nodes = Array.isArray(plan.nodes) ? plan.nodes : [];
+        const steps: GroupTaskStepItem[] = nodes.map((n) => ({
+          id: String(n.id ?? ""),
+          title: String(n.title ?? n.id ?? ""),
+          status: "pending"
+        }));
+        setGroupTaskStreams((prev) => {
+          const cur: GroupTaskStreamItem = prev[taskId] ?? {
+            taskId,
+            status: "running",
+            thinking: "",
+            thinkingStartedAt: null,
+            output: ""
+          };
+          return {
+            ...prev,
+            [taskId]: {
+              ...cur,
+              goalSummary: typeof plan.goalSummary === "string" ? plan.goalSummary : cur.goalSummary,
+              steps
+            }
+          };
+        });
+        return;
+      }
       if (type === "dag.node_update") {
         const taskId = String(ev.taskId ?? "");
         if (!taskId) return;
+        const nodeId = typeof ev.nodeId === "string" ? ev.nodeId : "";
+        const nodeStatus = typeof ev.status === "string" ? ev.status : "";
         const thinkingChunk = typeof ev.thinkingChunk === "string" ? ev.thinkingChunk : "";
         const outputChunk = typeof ev.outputChunk === "string" ? ev.outputChunk : "";
         const chunkKind = typeof ev.chunkKind === "string" ? ev.chunkKind : "";
         const phase = typeof ev.phase === "string" ? ev.phase : undefined;
         const nodeTitle = typeof ev.title === "string" ? ev.title : undefined;
-        if (!thinkingChunk && !outputChunk && !phase && !nodeTitle) return;
+        if (!thinkingChunk && !outputChunk && !phase && !nodeTitle && !nodeStatus) return;
         setGroupTaskStreams((prev) => {
           const cur: GroupTaskStreamItem = prev[taskId] ?? {
             taskId,
@@ -500,10 +542,21 @@ export function useCollab(enabled: boolean) {
             output: ""
           };
           const now = Date.now();
+          let nextSteps = cur.steps;
+          if (nodeId && (nodeStatus === "running" || nodeStatus === "completed" || nodeStatus === "failed")) {
+            const mappedStatus = nodeStatus as GroupTaskStepItem["status"];
+            if (nextSteps && nextSteps.some((s) => s.id === nodeId)) {
+              nextSteps = nextSteps.map((s) => (s.id === nodeId ? { ...s, status: mappedStatus, ...(nodeTitle ? { title: nodeTitle } : {}) } : s));
+            } else if (nodeTitle) {
+              const existing = nextSteps ?? [];
+              nextSteps = [...existing, { id: nodeId, title: nodeTitle, status: mappedStatus }];
+            }
+          }
           let next: GroupTaskStreamItem = {
             ...cur,
             ...(phase ? { phase } : {}),
-            ...(nodeTitle ? { nodeTitle } : {})
+            ...(nodeTitle ? { nodeTitle } : {}),
+            ...(nextSteps ? { steps: nextSteps } : {})
           };
           if (thinkingChunk) {
             next = {
@@ -775,12 +828,12 @@ export function useCollab(enabled: boolean) {
     if (loadedRef.current.has(groupId)) await refreshStatuses(groupId);
   }, [refreshGroups, refreshStatuses]);
 
-  /** 群内发言：支持轻量讨论（mode="chat"）、并行派活（mode="task"）、任务板认领（mode="board"）及引用回复 */
+  /** 群内发言：支持轻量讨论（mode="chat"）、并行派活（mode="task"）、任务板认领（mode="board"）、引用回复与 / Skill 召唤 */
   const sendGroupMessage = useCallback(
     async (
       groupId: string,
       content: string,
-      options?: { mode?: "chat" | "task" | "board"; replyToId?: number }
+      options?: { mode?: "chat" | "task" | "board"; replyToId?: number; skillIds?: string[] }
     ) => {
       return daemonRpc.request<{
         groupId: string;
@@ -791,7 +844,8 @@ export function useCollab(enabled: boolean) {
         groupId,
         content,
         mode: options?.mode ?? "task",
-        ...(options?.replyToId ? { replyToId: options.replyToId } : {})
+        ...(options?.replyToId ? { replyToId: options.replyToId } : {}),
+        ...(options?.skillIds && options.skillIds.length > 0 ? { skillIds: options.skillIds } : {})
       });
     },
     []

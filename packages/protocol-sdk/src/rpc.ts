@@ -117,6 +117,8 @@ export const RpcRequestSchema = z.object({
     "pluginV2.panel.close",
     "pluginV2.provider.register",
     "pluginV2.provider.setEnabled",
+    "skills.list",
+    "skills.read",
     "memory.list",
     "memory.add",
     "memory.update",
@@ -257,6 +259,10 @@ export const TaskStartParamsSchema = z
     workspace: z.string().optional(),
     extraRoots: z.array(z.string()).optional(),
     expertId: z.string().optional(),
+    /** 通过 @ 召唤的 Bot ID（可选，指定后按该 Bot 的人设/记忆/技能执行任务） */
+    botId: z.string().min(1).optional(),
+    /** 通过 / 召唤的本机 Skill ID 或名称列表（可选，按需注入对应 SKILL.md 规范） */
+    skillIds: z.array(z.string().min(1)).max(12).optional(),
     preferredModelId: z.string().optional(),
     strict: z.boolean().optional(),
     modelChoice: TaskModelChoiceSchema.optional(),
@@ -1091,7 +1097,11 @@ export interface GroupMessageMeta {
   status?: string;
   result?: string;
   runId?: string;
+  kind?: string;
+  nodeId?: string;
   nodeTitle?: string;
+  goalSummary?: string;
+  steps?: Array<{ id: string; title: string; expertId?: string }>;
   approvalId?: string;
   riskLevel?: "medium" | "high";
   actionType?: string;

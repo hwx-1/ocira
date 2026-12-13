@@ -36,7 +36,7 @@ import { BotQuickCreateModal } from "./BotCreateFlow";
 import { loadCloudSession, loadOverviewCache } from "../lib/cloud-client";
 import { BROWSER_ANNOTATE_EVENT, type BrowserAnnotationPayload } from "../lib/browser";
 import { loadPrefs, notifyPrefsChanged, savePrefs } from "../lib/prefs";
-import { resolveInlineExpertSummon } from "../lib/expert-invocation";
+import { resolveInlineSummons } from "../lib/summon-invocation";
 import { formatCount, isAbsolutePath, isSystemNodeId, joinPath, type AccountOverview, type FileProposal } from "../lib/workspace-types";
 import { daemonRpc } from "../lib/daemon-rpc";
 import { useShortcuts } from "../lib/shortcuts";
@@ -91,7 +91,8 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
     () => (localStorage.getItem(ISOLATION_STORAGE_KEY) === "local" ? "local" : "worktree")
   );
   const [expertId, setExpertId] = useState("");
-  const [turnExpertId, setTurnExpertId] = useState("");
+  const [turnBotId, setTurnBotId] = useState("");
+  const [turnSkillIds, setTurnSkillIds] = useState<string[]>([]);
   const [modelDraft, setModelDraft] = useState<{ taskId: string | null; modelId: string } | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
@@ -268,8 +269,11 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
   }, []);
 
   useEffect(() => {
-    if (ws.connState === "open") refreshAccount();
-  }, [ws.connState, refreshAccount]);
+    if (ws.connState === "open") {
+      refreshAccount();
+      void ws.refreshSkills(effectiveWorkspace || undefined);
+    }
+  }, [ws.connState, effectiveWorkspace, refreshAccount, ws.refreshSkills]);
 
   // 设置页 / 云账户变化：昵称、账户芯片、默认隔离即时同步
   useEffect(() => {
@@ -527,9 +531,11 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
   const handleSubmit = useCallback(async () => {
     const rawText = prompt.trim() || (attachments.length > 0 ? "请分析附件图片，理解需求后完成相应处理" : "");
     if (!rawText || submitting) return;
-    const inline = !turnExpertId ? resolveInlineExpertSummon(rawText, enabledExperts) : { cleanedText: rawText };
-    const effectiveExpertId = turnExpertId || inline.expert?.id || expertId || "";
-    const text = inline.expert ? inline.cleanedText : rawText;
+    const inline = resolveInlineSummons(rawText, { bots: collab.bots, skills: ws.skills });
+    const effectiveBotId = turnBotId || inline.bot?.id || undefined;
+    const effectiveSkillIds = [...new Set([...turnSkillIds, ...inline.skills.map((skill) => skill.id)])];
+    const effectiveExpertId = expertId || "";
+    const text = inline.bot || inline.skills.length > 0 ? inline.cleanedText : rawText;
     setSubmitting(true);
     setSubmitError(null);
     setQueueNotice(null);
@@ -537,7 +543,14 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
     const modelChoice: TaskModelChoice | undefined = ws.taskModels === null
       ? undefined
       : modelId ? { mode: "manual", modelId } : { mode: "auto" };
-    const selection = { expertId: effectiveExpertId, modelChoice, preferredModelId: modelChoice ? undefined : modelId, attachmentIds };
+    const selection = {
+      expertId: effectiveExpertId,
+      botId: effectiveBotId,
+      skillIds: effectiveSkillIds,
+      modelChoice,
+      preferredModelId: modelChoice ? undefined : modelId,
+      attachmentIds
+    };
     try {
       if (selectedTask) {
         // 同任务追问保留历史上下文与原工作目录，执行时机由引擎按当前设置选择。
@@ -558,7 +571,8 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
         setSelectedId(taskId);
       }
       setPrompt("");
-      setTurnExpertId("");
+      setTurnBotId("");
+      setTurnSkillIds([]);
       setAttachments([]);
       setModelDraft(null);
     } catch (err) {
@@ -566,7 +580,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
     } finally {
       setSubmitting(false);
     }
-  }, [prompt, attachments, submitting, selectedTask, effectiveWorkspace, extraRoots, expertId, turnExpertId, enabledExperts, modelId, isolation, ws]);
+  }, [prompt, attachments, submitting, selectedTask, effectiveWorkspace, extraRoots, expertId, turnBotId, turnSkillIds, collab.bots, ws, modelId, isolation]);
 
   /** 编辑器「AI 改写」：把选中代码 + 指令派发成任务，模型走任务输入框同一份模型池 */
   const handleEditorEdit = useCallback(
@@ -699,8 +713,8 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
         selectedTask
           ? taskRunning
             ? t(`general.followUp.placeholder.${followUpMode}`)
-            : "继续任务…"
-          : "描述任务…"
+            : "继续任务…（/ 召唤 Skill · @ 召唤 Bot）"
+          : "描述任务…（/ 召唤 Skill · @ 召唤 Bot）"
       }
       workspace={effectiveWorkspace}
       onWorkspaceChange={handleWorkspaceChange}
@@ -711,8 +725,13 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
       experts={enabledExperts}
       expertId={expertId}
       onExpertChange={setExpertId}
-      turnExpertId={turnExpertId}
-      onTurnExpertChange={setTurnExpertId}
+      bots={collab.bots}
+      turnBotId={turnBotId}
+      onTurnBotChange={setTurnBotId}
+      skills={ws.skills}
+      turnSkillIds={turnSkillIds}
+      onTurnSkillsChange={setTurnSkillIds}
+      onRefreshSkills={() => void ws.refreshSkills(effectiveWorkspace || undefined)}
       models={ws.models}
       taskModels={ws.taskModels}
       modelId={modelId}
@@ -812,7 +831,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
         className={`${primaryHidden || botChatVisible ? "hidden" : "flex"} relative min-h-0 min-w-[360px] flex-1 flex-col`}
         aria-hidden={primaryHidden || botChatVisible ? true : undefined}
       >
-      {!dockOpen && !(view === "tasks" && selectedTask) && (
+      {!dockOpen && view !== "groups" && !(view === "tasks" && selectedTask) && (
         <button
           type="button"
           className="absolute top-2.5 right-3 z-20 flex h-7 items-center gap-1.5 rounded-lg bg-subtle px-2.5 text-xs text-fg-muted hover:bg-hover hover:text-fg"
@@ -826,6 +845,8 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
       {view === "groups" ? (
         <GroupChatView
           collab={collab}
+          skills={ws.skills}
+          onRefreshSkills={() => void ws.refreshSkills(effectiveWorkspace || undefined)}
           creation={groupCreation}
           setCreation={setGroupCreation}
           projects={ws.projects}
@@ -836,7 +857,16 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
           disabled={ws.connState !== "open"}
         />
       ) : view === "chat" ? (
-        <ChatView chat={chat} models={ws.models} taskModels={ws.taskModels} experts={enabledExperts} disabled={ws.connState !== "open"} />
+        <ChatView
+          chat={chat}
+          models={ws.models}
+          taskModels={ws.taskModels}
+          experts={enabledExperts}
+          bots={collab.bots}
+          skills={ws.skills}
+          onRefreshSkills={() => void ws.refreshSkills(effectiveWorkspace || undefined)}
+          disabled={ws.connState !== "open"}
+        />
       ) : selectedTask ? (
         <TaskThread
           task={selectedTask}
@@ -872,6 +902,9 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
             projects={ws.projects}
             models={ws.models}
             taskModels={ws.taskModels}
+            bots={collab.bots}
+            skills={ws.skills}
+            onRefreshSkills={() => void ws.refreshSkills(chatBot.projectPath || effectiveWorkspace || undefined)}
             automations={collab.automations.filter((a) => a.botId === chatBot.id)}
             botRuns={collab.botRuns.filter((r) => r.botId === chatBot.id)}
             disabled={ws.connState !== "open"}
@@ -1002,7 +1035,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
       )}
 
       <RightDock
-        suppressed={false}
+        suppressed={view === "groups"}
         visualBadge={
           detail && (selectedTask?.status === "running" || selectedTask?.status === "queued")
             ? Object.values(detail.nodes).filter(

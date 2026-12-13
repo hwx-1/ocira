@@ -117,6 +117,12 @@ import { dshRuntime } from "../dsh/runtime.js";
 import { PluginPanelBridge } from "../plugin-panels/bridge.js";
 import { loadPanelHtml } from "../plugin-panels/load.js";
 import { PluginScanner } from "../plugin-scanner/scanner.js";
+import {
+  buildSummonedSkillsPrompt,
+  readLocalSkillByIdOrName,
+  scanLocalSkills,
+  type LocalSkillScanOptions
+} from "../skills/local-skills.js";
 import { buildMemoryContext } from "../system/memory-context.js";
 import { isBotCreatedKickoff } from "@myagent/protocol-sdk";
 import {
@@ -134,6 +140,7 @@ import {
   readBotFile,
   readBotMemoryTopic,
   readBotMetadata,
+  resolveBotDirectory,
   saveBotFile,
   saveBotMemoryTopic,
   saveBotSkill
@@ -263,8 +270,9 @@ const BOT_CHAT_SYSTEM_PROMPT = [
 
 const GROUP_CHAT_SYSTEM_PROMPT = [
   "你正在一个多 Bot 协作群聊中参与讨论。请严格立足你的角色（SOUL.md）发言：",
-  "- 先看清群聊上下文中其他成员已经提出的观点，直接补充、回应或指出遗漏，避免重复他人说过的话。",
-  "- 发言简洁、有观点、有依据；需要真正修改代码或运行命令时，明确提示用户切换到「并行派活」模式或 @ 你派发任务。",
+  "- 先仔细阅读【当前项目工作区概览】与【群聊上下文】中其他成员的完整契约与观点，严格基于真实项目目录与技术栈作答，禁止编造不存在的接口或路径。",
+  "- 回复采用清晰的 Markdown 排版（简短标题、要点列表、必要时表格），直接给出总结好的结论与建议，简洁精炼，不重复他人已说过的内容。",
+  "- 需要真正修改代码或运行命令时，明确提示用户切换到「并行派活」模式或 @ 你派发任务。",
   "- 不要伪造其他成员的发言，只以你自己的身份回复。"
 ].join("\n");
 
@@ -364,6 +372,7 @@ export class DaemonControlHub {
   private queueClaims = new Map<WebSocket, Set<string>>();
   /** 群聊派发的任务 -> 归属群与机器人（任务事件聚合进群消息流的事实来源） */
   private groupTasks = new Map<string, { groupId: string; botId: string }>();
+  private groupTaskStartedNodes = new Map<string, Set<string>>();
   /** worker 当前执行中的指令 id（回合结算时据此落指令状态并投递 worker_done） */
   private workerCurrentInstruction = new Map<string, number>();
   /** worker 起轮互斥标记：避免并发 instruct / continue 重复起轮 */
@@ -863,12 +872,30 @@ export class DaemonControlHub {
     return chatSessionId;
   }
 
+  private localSkillScanOptions(extra?: { workspacePath?: string; bot?: BotRow }): LocalSkillScanOptions {
+    const botSkillsDir = extra?.bot ? path.join(resolveBotDirectory(extra.bot), "skills") : undefined;
+    return {
+      home: os.homedir(),
+      myagentHome: daemonConfig.homeDir,
+      workspacePath: extra?.workspacePath,
+      projectPaths: daemonDb.listProjects().map((project) => project.path),
+      pluginRecords: daemonDb.pluginRegistry.list(),
+      ...(botSkillsDir ? { botSkillsDir, botName: extra?.bot?.name } : {})
+    };
+  }
+
+  private parseSkillIds(raw: unknown): string[] {
+    if (!Array.isArray(raw)) return [];
+    return [...new Set(raw.map((item) => String(item ?? "").trim()).filter(Boolean))].slice(0, 12);
+  }
+
   private createBotChatTask(params: Record<string, unknown>): BotTaskCreatedResult {
     const input = z.object({
       botId: z.string().min(1),
       sessionId: z.string().min(1).optional(),
       projectPath: z.string().trim().min(1).optional(),
-      prompt: z.string().trim().min(1).max(20_000)
+      prompt: z.string().trim().min(1).max(20_000),
+      skillIds: z.array(z.string().min(1)).max(12).optional()
     }).parse(params);
     const bot = this.requireBot(input.botId);
     if (!bot.enabled) throw new Error("Bot 已暂停，请先启用");
@@ -885,8 +912,13 @@ export class DaemonControlHub {
     const hasUntrustedEvent = history.some((message) =>
       message.taskId && daemonDb.getTask(message.taskId)?.untrustedEvent === 1
     );
+    const summonedSkills = buildSummonedSkillsPrompt(
+      input.skillIds,
+      this.localSkillScanOptions({ workspacePath: projectPath, bot })
+    );
     const effectivePrompt = [
       loadBotPrompt(bot, { projectPath, instruction: input.prompt, conversationContext }),
+      summonedSkills.prompt,
       buildDirectives()
     ].filter(Boolean).join("\n\n");
     const { taskId, workerId } = this.createWorkerAndLaunch({
@@ -1101,11 +1133,48 @@ export class DaemonControlHub {
     } else if (type === "task.started") {
       setStatus("running");
       post("progress", "开始执行任务", { status: "running" });
+    } else if (type === "dag.plan_created") {
+      const plan = (event.plan ?? {}) as {
+        goalSummary?: string;
+        nodes?: Array<{ id?: string; title?: string; expertId?: string; dependsOn?: string[] }>;
+      };
+      const nodes = Array.isArray(plan.nodes) ? plan.nodes : [];
+      const goalSummary = typeof plan.goalSummary === "string" ? plan.goalSummary : "";
+      post("progress", `已生成执行计划（${nodes.length} 步）${goalSummary ? `：${goalSummary}` : ""}`, {
+        status: "running",
+        kind: "plan",
+        goalSummary,
+        steps: nodes.map((n) => ({
+          id: String(n.id ?? ""),
+          title: String(n.title ?? n.id ?? ""),
+          expertId: typeof n.expertId === "string" ? n.expertId : undefined
+        }))
+      });
     } else if (type === "dag.node_update") {
+      const nodeId = String(event.nodeId ?? "");
       const status = String(event.status ?? "");
-      const title = typeof event.title === "string" && event.title ? event.title : String(event.nodeId ?? "");
-      if (status === "completed") post("progress", `步骤完成：${title}`, { status, nodeTitle: title });
-      else if (status === "failed") post("progress", `步骤失败：${title}`, { status, nodeTitle: title });
+      const title = typeof event.title === "string" && event.title ? event.title : nodeId;
+      if (status === "running" && nodeId) {
+        let started = this.groupTaskStartedNodes.get(taskId);
+        if (!started) {
+          started = new Set<string>();
+          this.groupTaskStartedNodes.set(taskId, started);
+        }
+        if (!started.has(nodeId)) {
+          started.add(nodeId);
+          post("progress", `正在执行：${title}`, { status: "running", nodeId, nodeTitle: title });
+        }
+      } else if (status === "completed") {
+        post("progress", `步骤完成：${title}`, { status, nodeId, nodeTitle: title });
+      } else if (status === "failed") {
+        const errChunk = typeof event.outputChunk === "string" ? event.outputChunk.trim().slice(0, 300) : "";
+        post("progress", errChunk ? `步骤失败：${title}（${errChunk}）` : `步骤失败：${title}`, {
+          status,
+          nodeId,
+          nodeTitle: title,
+          ...(errChunk ? { error: errChunk } : {})
+        });
+      }
     } else if (type === "task.vision_analyzed") {
       post("progress", `已分析 ${Array.isArray(event.attachmentIds) ? event.attachmentIds.length : 0} 张图片附件，视觉产出并入上下文`, {
         status: "running"
@@ -1121,7 +1190,9 @@ export class DaemonControlHub {
       });
     } else if (type === "approval.resolved") {
       const approved = Boolean(event.approved);
-      post("progress", approved ? "审批已允许，继续执行" : "审批已拒绝", { status: approved ? "running" : "failed" });
+      if (!approved) {
+        post("progress", "审批已拒绝", { status: "failed" });
+      }
       setStatus(this.groupMemberStateOf(daemonDb.getTask(taskId)));
     } else if (type === "worktree.committed") {
       post("progress", `工作树变更已提交到分支 ${String(event.branch ?? "")}（${Number(event.changedFiles ?? 0)} 个文件）`, {
@@ -1129,11 +1200,23 @@ export class DaemonControlHub {
         branch: String(event.branch ?? "")
       });
     } else if (type === "task.finished") {
+      this.groupTaskStartedNodes.delete(taskId);
       const status = String(event.status ?? "failed") as GroupMemberState;
       setStatus(status);
       const label = status === "completed" ? "任务完成" : status === "cancelled" ? "任务已取消" : "任务失败";
-      const result = status === "completed" ? daemonDb.getLatestTaskOutput(taskId)?.trim().slice(-6_000) : undefined;
-      post("result", label, { status, result });
+      const latestOutput = daemonDb.getLatestTaskOutput(taskId)?.trim();
+      const result = status === "completed" ? latestOutput?.slice(-6_000) : undefined;
+      const errText =
+        status !== "completed"
+          ? (typeof event.error === "string" && event.error.trim()
+              ? event.error.trim()
+              : latestOutput?.slice(-600))
+          : undefined;
+      post("result", errText && status === "failed" ? `${label}：${errText.split("\n")[0].slice(0, 160)}` : label, {
+        status,
+        result,
+        ...(errText ? { error: errText } : {})
+      });
       // Bot 未显式结算任务板条目时，按任务终态兜底回写，保证「认领 → 汇报 → 结算」闭环不悬挂
       const boardTask = daemonDb.findGroupBoardTaskByTaskId(taskId);
       if (boardTask && boardTask.status === "claimed") {
@@ -1278,19 +1361,38 @@ export class DaemonControlHub {
           hasPausedAutomations: botAutomations.some((item) => !item.enabled)
         })
       : "";
-    const selectedExpert = !bot && input.expertId ? expertRegistry.getExpert(input.expertId) : undefined;
-    if (!bot && input.expertId && !selectedExpert) {
+    const summonedBot = input.summonedBotId ? this.requireBot(input.summonedBotId) : undefined;
+    if (summonedBot && !summonedBot.enabled) throw new Error("Bot 已暂停，请先启用");
+    const activeBot = summonedBot ?? bot;
+    const selectedExpert = !activeBot && input.expertId ? expertRegistry.getExpert(input.expertId) : undefined;
+    if (!activeBot && input.expertId && !selectedExpert) {
       throw new Error(`指定的专家不存在或已停用: ${input.expertId}`);
     }
     const expertVerification = selectedExpert?.verification.length
       ? `【交付验收清单】\n${selectedExpert.verification.map((item, idx) => `${idx + 1}. ${item}`).join("\n")}`
       : "";
-    const system = bot
-      ? [loadBotPrompt(bot, { projectPath: bot.project_path }), botAutomationsSummary, BOT_CHAT_SYSTEM_PROMPT, botFirstRunSystem].filter(Boolean)
-      : selectedExpert
-        ? [selectedExpert.systemPrompt, expertVerification, buildMemoryContext()].filter(Boolean)
-        : [CHAT_SYSTEM_PROMPT, buildMemoryContext()];
-    const instructions = [...system, buildDirectives()].filter(Boolean).join("\n\n");
+    const summonedSkills = buildSummonedSkillsPrompt(
+      input.skillIds,
+      this.localSkillScanOptions({ workspacePath: activeBot?.project_path ?? undefined, bot: activeBot })
+    );
+    const system = bot && summonedBot && summonedBot.id !== bot.id
+      ? [
+          loadBotPrompt(summonedBot, { projectPath: summonedBot.project_path }),
+          `【本轮由用户通过 @ 召唤「${summonedBot.name}」协同作答】`,
+          BOT_CHAT_SYSTEM_PROMPT
+        ].filter(Boolean)
+      : bot
+        ? [loadBotPrompt(bot, { projectPath: bot.project_path }), botAutomationsSummary, BOT_CHAT_SYSTEM_PROMPT, botFirstRunSystem].filter(Boolean)
+        : summonedBot
+          ? [
+              loadBotPrompt(summonedBot, { projectPath: summonedBot.project_path }),
+              `【本轮由用户通过 @ 召唤「${summonedBot.name}」作答】`,
+              BOT_CHAT_SYSTEM_PROMPT
+            ].filter(Boolean)
+          : selectedExpert
+            ? [selectedExpert.systemPrompt, expertVerification, buildMemoryContext()].filter(Boolean)
+            : [CHAT_SYSTEM_PROMPT, buildMemoryContext()];
+    const instructions = [...system, summonedSkills.prompt, buildDirectives()].filter(Boolean).join("\n\n");
     const defaultTitle = isFirstRunKickoff
       ? "初始化向导"
       : chatTextOf(firstUser?.content).trim().slice(0, 40) || "新对话";
@@ -1312,12 +1414,14 @@ export class DaemonControlHub {
     ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { chatId, sessionId, status: "accepted" } }));
     void this.runChatStream(ws, chatId, sessionId, {
       bot,
-      expertId: selectedExpert?.id,
+      expertId: summonedBot?.expert_id ?? selectedExpert?.id,
       temperature: selectedExpert?.modelPreference.temperature,
       requestId: input.requestId,
       modelSelection: bot
         ? modelPool.selectBotModel(input.preferredModelId?.trim() || bot.preferred_model_id)
-        : { preferredModelId: input.preferredModelId ?? selectedExpert?.modelPreference.preferredModelId, strict: input.strict },
+        : summonedBot && !input.preferredModelId?.trim() && summonedBot.preferred_model_id
+          ? modelPool.selectBotModel(summonedBot.preferred_model_id)
+          : { preferredModelId: input.preferredModelId ?? selectedExpert?.modelPreference.preferredModelId, strict: input.strict },
       system: instructions
     });
   }
@@ -1471,10 +1575,11 @@ export class DaemonControlHub {
     userContent: string;
     replyQuote?: string;
     replyToId: number;
+    skillsPrompt?: string;
   }) {
     this.keepAwake.acquire();
     try {
-      const groupCtx = buildBotGroupContext(options.groupId);
+      const groupCtx = buildBotGroupContext(options.groupId, options.projectPath);
       const userPrompt = [options.replyQuote, options.userContent].filter(Boolean).join("\n\n");
       // 并发唤醒所有目标 Bot，实时流式推送思考过程与正文，避免排队阻塞
       await Promise.all(
@@ -1510,6 +1615,7 @@ export class DaemonControlHub {
                 groupContext: groupCtx
               }),
               roleDirective,
+              options.skillsPrompt,
               GROUP_CHAT_SYSTEM_PROMPT,
               buildDirectives()
             ]
@@ -2283,7 +2389,9 @@ export class DaemonControlHub {
             const controller = new AbortController();
             const scan = await this.pluginScanner.scan({
               signal: controller.signal,
-              projectPaths: Array.isArray(params.projectPaths) ? params.projectPaths.map(String) : undefined,
+              projectPaths: Array.isArray(params.projectPaths)
+                ? params.projectPaths.map(String)
+                : daemonDb.listProjects().map((project) => project.path),
               explicitPaths: Array.isArray(params.explicitPaths)
                 ? params.explicitPaths.map(String)
                 : Array.isArray(params.paths) ? params.paths.map(String) : undefined,
@@ -2498,6 +2606,30 @@ export class DaemonControlHub {
             daemonDb.pluginRegistry.setEnabled(pluginId, enabled);
             this.broadcast({ type: "models.updated" });
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { ok: true } }));
+          } else if (method === "skills.list") {
+            const workspacePath = typeof params.workspace === "string" && params.workspace.trim()
+              ? params.workspace.trim()
+              : undefined;
+            const bot = typeof params.botId === "string" && params.botId.trim()
+              ? daemonDb.getBot(params.botId.trim()) ?? undefined
+              : undefined;
+            const skills = scanLocalSkills(this.localSkillScanOptions({ workspacePath, bot }));
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: skills }));
+          } else if (method === "skills.read") {
+            const workspacePath = typeof params.workspace === "string" && params.workspace.trim()
+              ? params.workspace.trim()
+              : undefined;
+            const bot = typeof params.botId === "string" && params.botId.trim()
+              ? daemonDb.getBot(params.botId.trim()) ?? undefined
+              : undefined;
+            const result = readLocalSkillByIdOrName(
+              {
+                id: typeof params.id === "string" ? params.id : undefined,
+                name: typeof params.name === "string" ? params.name : undefined
+              },
+              this.localSkillScanOptions({ workspacePath, bot })
+            );
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result }));
           } else if (method === "pluginV2.audit.list") {
             ws.send(JSON.stringify({
               jsonrpc: "2.0",
@@ -3061,6 +3193,14 @@ export class DaemonControlHub {
               ? (typeof replyTarget.meta?.result === "string" ? replyTarget.meta.result : replyTarget.content).slice(0, 180)
               : null;
             const userMeta: Record<string, unknown> = { mode };
+            const skillIds = this.parseSkillIds(params.skillIds);
+            const summonedSkills = buildSummonedSkillsPrompt(
+              skillIds,
+              this.localSkillScanOptions({ workspacePath: group.project_path })
+            );
+            if (summonedSkills.resolved.length > 0) {
+              userMeta.skills = summonedSkills.resolved.map((skill) => ({ id: skill.id, name: skill.name }));
+            }
             if (replyTarget && replySnippet) {
               userMeta.replyTo = { id: replyTarget.id, author: replyAuthor, snippet: replySnippet };
             }
@@ -3091,10 +3231,11 @@ export class DaemonControlHub {
                 targets,
                 userContent: content,
                 replyQuote: replyTarget && replySnippet ? `【用户引用了 ${replyAuthor} 的消息】\n${replySnippet}` : undefined,
-                replyToId: userMsg.id
+                replyToId: userMsg.id,
+                skillsPrompt: summonedSkills.prompt || undefined
               });
             } else {
-              const groupCtx = buildBotGroupContext(groupId);
+              const groupCtx = buildBotGroupContext(groupId, group.project_path);
               const quoteBlock = replyTarget && replySnippet ? `【用户引用了 ${replyAuthor} 的消息】\n${replySnippet}` : "";
               // 任务板模式：每个 Bot 各自从任务板认领一条任务执行，避免全员重复做同一件事
               const boardBlock = mode === "board" ? buildGroupBoardPrompt(groupId) : "";
@@ -3103,16 +3244,17 @@ export class DaemonControlHub {
               for (const bot of targets) {
                 try {
                   const roleIsolationDirective = [
-                    `【群聊协作分工指令 — 你的专属身份：${bot.name}】`,
+                    `【群聊独立沙箱协作指令 — 你的专属身份：${bot.name}】`,
                     `群内成员共有：${peerNames}。`,
-                    `本次是并发派活，每位成员都在独立 worktree 中各自执行属于自己的部分。`,
-                    `1. 你只能以「${bot.name}」的身份和职责范围来执行任务，严禁越俎代庖去重复其他成员的工作。`,
-                    `2. 如果用户消息中给不同角色分配了不同阶段的任务（例如先产品/架构拆解，再由前后端实现），请只完成属于「${bot.name}」的产出或前置准备工作，并在结论中清晰列出与其他角色的衔接接口与依赖。`,
-                    `3. 每个角色产出的结果、方案或代码变更必须体现「${bot.name}」的专业视角，不得与其他角色输出雷同内容。`
+                    `你当前运行在专属的独立 Git worktree 沙箱中，可直接读写代码和运行校验命令。`,
+                    `1. 你只能以「${bot.name}」的身份和职责范围执行任务，严禁越俎代庖去重复其他成员的工作。`,
+                    `2. 严格依据【当前项目工作区概览】和【群聊上下文】中的真实目录、文件与接口契约直接修改代码并运行验证；调用 fs.searchCode 时请将子目录传给 dir 参数（不要把子目录传给 root）。`,
+                    `3. 最终回复将直接展示在群聊中作为「总结答案」，请用清晰的 Markdown 精简总结：① 完成的核心改动与结论；② 修改的文件路径列表；③ 测试/类型检查结果与衔接说明。不要把冗长终端日志粘贴在最终总结里。`
                   ].join("\n");
                   const effectivePrompt = [
                     loadBotPrompt(bot, { projectPath: group.project_path, groupContext: groupCtx, instruction: content }),
                     roleIsolationDirective,
+                    summonedSkills.prompt,
                     quoteBlock,
                     boardBlock,
                     buildDirectives()
@@ -3950,15 +4092,21 @@ export class DaemonControlHub {
             const prompt = String(params.prompt || "");
             // 项目外任务目录：桌面端未给目录时落到系统主目录（设置页「项目外任务目录」留空的兜底）
             const workspace = String(params.workspace || "").trim() || os.homedir();
-            const expertId = params.expertId ? String(params.expertId) : undefined;
+            const summonedBot = params.botId ? this.requireBot(String(params.botId)) : undefined;
+            if (summonedBot && !summonedBot.enabled) throw new Error("Bot 已暂停，请先启用");
+            const expertId = params.expertId ? String(params.expertId) : summonedBot?.expert_id;
+            const skillIds = this.parseSkillIds(params.skillIds);
             const isolation = params.isolation === "worktree" ? "worktree" : "local";
             const attachmentIds = parseTaskAttachmentIds(params.attachmentIds);
             const modelChoice = params.modelChoice === undefined ? undefined : TaskModelChoiceSchema.parse(params.modelChoice);
-            const modelSelection: TaskModelSelection | undefined = modelChoice
-              ? await modelPool.selectTaskModel(modelChoice, attachmentIds.length > 0)
-              : params.preferredModelId
-                ? { preferredModelId: String(params.preferredModelId), strict: Boolean(params.strict) }
-                : undefined;
+            const modelSelection: TaskModelSelection | undefined =
+              summonedBot && summonedBot.preferred_model_id && (!modelChoice || modelChoice.mode === "auto") && !params.preferredModelId
+                ? modelPool.selectBotModel(summonedBot.preferred_model_id)
+                : modelChoice
+                  ? await modelPool.selectTaskModel(modelChoice, attachmentIds.length > 0)
+                  : params.preferredModelId
+                    ? { preferredModelId: String(params.preferredModelId), strict: Boolean(params.strict) }
+                    : undefined;
 
             // 派发即注册项目：侧栏多项目列表与任务分组共用同一事实来源
             const projectPath = path.resolve(workspace);
@@ -3977,7 +4125,11 @@ export class DaemonControlHub {
             }
             const memory = buildMemoryContext(projectPath);
             const directives = buildDirectives();
-            const effectivePrompt = [memory, directives, `【任务指令】${prompt}`].filter(Boolean).join("\n\n");
+            const summonedSkills = buildSummonedSkillsPrompt(
+              skillIds,
+              this.localSkillScanOptions({ workspacePath: projectPath, bot: summonedBot })
+            );
+            const effectivePrompt = [memory, directives, summonedSkills.prompt, `【任务指令】${prompt}`].filter(Boolean).join("\n\n");
             for (const root of [projectPath, ...extraRoots]) {
               if (!daemonDb.listProjects().some((p) => p.path === root)) {
                 const name = path.basename(root);
@@ -4005,6 +4157,7 @@ export class DaemonControlHub {
               worktreeState: worktree ? "active" : undefined,
               attachmentIds,
               expertId,
+              botId: summonedBot?.id,
               requirePlanApproval: params.requirePlanApproval === true,
               execution: { prompt: effectivePrompt, expertId, attachmentIds, modelChoice, modelSelection }
             });
@@ -4056,15 +4209,26 @@ export class DaemonControlHub {
             }
             const taskEntry = this.activeTasks.get(taskId);
             const active = taskEntry || this.resumingFollowUps.has(taskId) || task.status === "running" || task.status === "queued";
+            const summonedBot = params.botId ? this.requireBot(String(params.botId)) : undefined;
+            if (summonedBot && !summonedBot.enabled) throw new Error("Bot 已暂停，请先启用");
+            const skillIds = this.parseSkillIds(params.skillIds);
+            const summonedSkills = buildSummonedSkillsPrompt(
+              skillIds,
+              this.localSkillScanOptions({ workspacePath: path.resolve(task.workspacePath), bot: summonedBot })
+            );
+            const summonedBotBlock = summonedBot && summonedBot.id !== task.botId
+              ? loadBotPrompt(summonedBot, { projectPath: path.resolve(task.workspacePath) })
+              : "";
             if (active) {
               const followUpMode = engineSettings.get().followUp.mode;
               if (followUpMode === "interrupt") {
                 throw new Error("请等待本轮完成，或在设置中更改执行中的追问行为");
               }
-              const expertId = params.expertId ? String(params.expertId) : undefined;
+              const expertId = params.expertId ? String(params.expertId) : summonedBot?.expert_id;
               const attachmentIds = parseTaskAttachmentIds(params.attachmentIds);
               const modelChoice = params.modelChoice !== undefined ? TaskModelChoiceSchema.parse(params.modelChoice) : undefined;
-              const queued = daemonDb.enqueueFollowUp(taskId, { prompt, expertId, attachmentIds, modelChoice });
+              const queuedPrompt = [summonedBotBlock, summonedSkills.prompt, prompt].filter(Boolean).join("\n\n");
+              const queued = daemonDb.enqueueFollowUp(taskId, { prompt: queuedPrompt, expertId, attachmentIds, modelChoice });
               const steered = followUpMode === "steer" && Boolean(taskEntry?.started);
               if (steered && taskEntry) {
                 daemonDb.prioritizeQueuedFollowUp(taskId, queued.id);
@@ -4084,19 +4248,22 @@ export class DaemonControlHub {
             if (task.isolation === "worktree" && (!task.worktreePath || !fs.existsSync(task.worktreePath))) {
               throw new Error("隔离工作树目录已不存在（可能被手动清理），请新建任务");
             }
-            const expertId = params.expertId ? String(params.expertId) : undefined;
+            const expertId = params.expertId ? String(params.expertId) : summonedBot?.expert_id;
             const attachmentIds = parseTaskAttachmentIds(params.attachmentIds);
             const modelChoice = params.modelChoice !== undefined
               ? TaskModelChoiceSchema.parse(params.modelChoice)
               : params.preferredModelId ? undefined : daemonDb.getTaskRound(taskId, task.round)?.modelChoice;
-            const modelSelection: TaskModelSelection | undefined = modelChoice
-              ? await modelPool.selectTaskModel(modelChoice, attachmentIds.length > 0)
-              : params.preferredModelId
-                ? { preferredModelId: String(params.preferredModelId), strict: Boolean(params.strict) }
-                : undefined;
+            const modelSelection: TaskModelSelection | undefined =
+              summonedBot && summonedBot.preferred_model_id && (!modelChoice || modelChoice.mode === "auto") && !params.preferredModelId
+                ? modelPool.selectBotModel(summonedBot.preferred_model_id)
+                : modelChoice
+                  ? await modelPool.selectTaskModel(modelChoice, attachmentIds.length > 0)
+                  : params.preferredModelId
+                    ? { preferredModelId: String(params.preferredModelId), strict: Boolean(params.strict) }
+                    : undefined;
             const memory = buildMemoryContext(path.resolve(task.workspacePath));
             const enrichedPrompt = this.buildFollowUpContext(task, prompt, task.round + 1);
-            const effectivePrompt = [memory, buildDirectives(), enrichedPrompt].filter(Boolean).join("\n\n");
+            const effectivePrompt = [memory, buildDirectives(), summonedBotBlock, summonedSkills.prompt, enrichedPrompt].filter(Boolean).join("\n\n");
             const round = daemonDb.queueTaskFollowUp(taskId, task.round, {
               prompt: effectivePrompt, expertId, attachmentIds, modelChoice, modelSelection
             });

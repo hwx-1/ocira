@@ -286,7 +286,7 @@ export function useChat(enabled: boolean, botId?: string) {
     images: string[],
     preferredModelId?: string,
     expertId?: string,
-    options?: { retry?: boolean }
+    options?: { retry?: boolean; summonedBotId?: string; skillIds?: string[] }
   ) => {
     const trimmed = text.trim();
     if (pending.current || (!trimmed && !images.length)) return false;
@@ -324,6 +324,8 @@ export function useChat(enabled: boolean, botId?: string) {
         strict: botId && preferredModelId ? true : undefined,
         expertId: !botId && expertId ? expertId : undefined,
         botId,
+        summonedBotId: options?.summonedBotId || undefined,
+        skillIds: options?.skillIds && options.skillIds.length > 0 ? options.skillIds : undefined,
         requestId: turn.requestId,
         retry: options?.retry ? true : undefined
       });
@@ -345,7 +347,7 @@ export function useChat(enabled: boolean, botId?: string) {
     }
   }, [botId, setSession]);
 
-  const dispatch = useCallback(async (prompt: string, projectPath: string) => {
+  const dispatch = useCallback(async (prompt: string, projectPath: string, skillIds?: string[]) => {
     if (!botId || pending.current) return false;
     const turn: PendingTurn = { kind: "task", taskStateChanged: false };
     pending.current = turn;
@@ -354,7 +356,11 @@ export function useChat(enabled: boolean, botId?: string) {
     setError(null);
     try {
       const res = await daemonRpc.request<BotTaskCreatedResult>("bot.task.create", {
-        botId, prompt, projectPath, sessionId: activeIdRef.current ?? undefined
+        botId,
+        prompt,
+        projectPath,
+        sessionId: activeIdRef.current ?? undefined,
+        skillIds: skillIds && skillIds.length > 0 ? skillIds : undefined
       });
       if (pending.current === turn) {
         setSession(res.sessionId);

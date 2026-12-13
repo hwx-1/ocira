@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { ArrowUp, Bot, Folder, FolderPlus, GitBranch, Loader2, Mic, Monitor, Settings2, ShieldAlert, ShieldCheck, Sparkles, Square, X } from "lucide-react";
-import type { ExpertConfig, LogicalModel, SandboxMode, TaskModelOption, UsageStats } from "@myagent/protocol-sdk";
+import type { BotInfo, ExpertConfig, LocalSkillView, LogicalModel, SandboxMode, TaskModelOption, UsageStats } from "@myagent/protocol-sdk";
 import { MODEL_GROUPS, modelUnavailableReason, taskModelName, taskModelSummary } from "../lib/task-models";
 import { usePrefs } from "../hooks/usePrefs";
 import { daemonRpc } from "../lib/daemon-rpc";
@@ -8,10 +8,16 @@ import { t } from "../lib/i18n";
 import { getVoiceState, startRecording, stopRecording, subscribeVoice, type VoiceState } from "../lib/voice";
 import { baseName } from "../lib/workspace-types";
 import { filterExperts, groupExpertsByDomain } from "../lib/expert-groups";
-import { detectExpertTrigger, rankSummonExperts, stripExpertTrigger, type ExpertTriggerMatch } from "../lib/expert-invocation";
+import {
+  detectSummonTrigger,
+  rankSummonBots,
+  rankSummonSkills,
+  stripSummonTrigger,
+  type SummonTriggerMatch
+} from "../lib/summon-invocation";
 import { shouldSendPrompt } from "../lib/shortcuts";
 import { ProjectPickerDialog } from "./ProjectPickerDialog";
-import { ExpertSummonMenu, TurnExpertBadge } from "./ExpertSummonMenu";
+import { SummonMenu, TurnBotBadge, TurnSkillBadges } from "./SummonMenu";
 import { MenuItem, Picker } from "./Picker";
 
 export interface PendingAttachment {
@@ -38,9 +44,17 @@ export interface ComposerProps {
   experts: ExpertConfig[];
   expertId: string;
   onExpertChange: (v: string) => void;
-  /** 通过 @ / 召唤的单轮专家（仅本次发送生效，发送后自动清空） */
-  turnExpertId?: string;
-  onTurnExpertChange?: (v: string) => void;
+  /** 可通过 @ 召唤的 Bot 列表 */
+  bots?: BotInfo[];
+  /** 通过 @ 单轮召唤的 Bot ID（仅本次发送生效，发送后自动清空） */
+  turnBotId?: string;
+  onTurnBotChange?: (v: string) => void;
+  /** 可通过 / 召唤的本机 Skills 列表 */
+  skills?: LocalSkillView[];
+  /** 通过 / 单轮召唤的 Skill ID 列表（仅本次发送生效，发送后自动清空） */
+  turnSkillIds?: string[];
+  onTurnSkillsChange?: (ids: string[]) => void;
+  onRefreshSkills?: () => void;
   models: LogicalModel[];
   taskModels: TaskModelOption[] | null;
   modelId: string;
@@ -87,8 +101,13 @@ export function Composer(props: ComposerProps) {
     experts,
     expertId,
     onExpertChange,
-    turnExpertId = "",
-    onTurnExpertChange,
+    bots = [],
+    turnBotId = "",
+    onTurnBotChange,
+    skills = [],
+    turnSkillIds = [],
+    onTurnSkillsChange,
+    onRefreshSkills,
     models,
     taskModels,
     modelId,
@@ -123,7 +142,7 @@ export function Composer(props: ComposerProps) {
   /** 「选择项目目录」弹窗；确认期间禁用关闭，避免重复注册 */
   const [projectDialogOpen, setProjectDialogOpen] = useState(false);
   const [projectSaving, setProjectSaving] = useState(false);
-  const [summonTrigger, setSummonTrigger] = useState<ExpertTriggerMatch | null>(null);
+  const [summonTrigger, setSummonTrigger] = useState<SummonTriggerMatch | null>(null);
   const [summonIndex, setSummonIndex] = useState(0);
 
   // 语音输入：订阅录音状态；热键识别结果通过事件注入（别的输入框有焦点时不抢）
@@ -260,25 +279,57 @@ export function Composer(props: ComposerProps) {
 
   const showExtraRootRisk = mode === "new" && isolation === "worktree" && extraRoots.length > 0;
 
-  const summonCandidates = summonTrigger ? rankSummonExperts(experts, summonTrigger.query) : [];
+  const summonSkills = summonTrigger?.trigger === "/" ? rankSummonSkills(skills, summonTrigger.query) : [];
+  const summonBots = summonTrigger?.trigger === "@" ? rankSummonBots(bots, summonTrigger.query) : [];
+  const summonCount = summonTrigger?.trigger === "/" ? summonSkills.length : summonBots.length;
 
   useEffect(() => {
     setSummonIndex(0);
   }, [summonTrigger?.trigger, summonTrigger?.query]);
 
   const syncSummonTrigger = (nextText: string, caret: number | null | undefined) => {
-    if (!onTurnExpertChange || experts.length === 0 || caret == null) {
+    if (caret == null) {
       setSummonTrigger(null);
       return;
     }
-    setSummonTrigger(detectExpertTrigger(nextText, caret));
+    const matched = detectSummonTrigger(nextText, caret);
+    if (!matched) {
+      setSummonTrigger(null);
+      return;
+    }
+    if (matched.trigger === "/" && !onTurnSkillsChange) {
+      setSummonTrigger(null);
+      return;
+    }
+    if (matched.trigger === "@" && !onTurnBotChange) {
+      setSummonTrigger(null);
+      return;
+    }
+    setSummonTrigger(matched);
   };
 
-  const applySummonExpert = (expert: ExpertConfig) => {
+  const applySummonSkill = (skill: LocalSkillView) => {
     if (!summonTrigger) return;
-    const stripped = stripExpertTrigger(value, summonTrigger);
+    const stripped = stripSummonTrigger(value, summonTrigger);
     onChange(stripped.text);
-    onTurnExpertChange?.(expert.id);
+    if (!turnSkillIds.includes(skill.id)) {
+      onTurnSkillsChange?.([...turnSkillIds, skill.id]);
+    }
+    setSummonTrigger(null);
+    requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(stripped.caret, stripped.caret);
+      }
+    });
+  };
+
+  const applySummonBot = (bot: BotInfo) => {
+    if (!summonTrigger) return;
+    const stripped = stripSummonTrigger(value, summonTrigger);
+    onChange(stripped.text);
+    onTurnBotChange?.(bot.id);
     setSummonTrigger(null);
     requestAnimationFrame(() => {
       const el = textareaRef.current;
@@ -291,21 +342,26 @@ export function Composer(props: ComposerProps) {
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
-    if (summonTrigger && summonCandidates.length > 0) {
+    if (summonTrigger && summonCount > 0) {
       if (e.key === "ArrowDown") {
         e.preventDefault();
-        setSummonIndex((idx) => (idx + 1) % summonCandidates.length);
+        setSummonIndex((idx) => (idx + 1) % summonCount);
         return;
       }
       if (e.key === "ArrowUp") {
         e.preventDefault();
-        setSummonIndex((idx) => (idx - 1 + summonCandidates.length) % summonCandidates.length);
+        setSummonIndex((idx) => (idx - 1 + summonCount) % summonCount);
         return;
       }
       if (e.key === "Enter" || e.key === "Tab") {
         e.preventDefault();
-        const picked = summonCandidates[summonIndex] ?? summonCandidates[0];
-        if (picked) applySummonExpert(picked);
+        if (summonTrigger.trigger === "/") {
+          const picked = summonSkills[summonIndex] ?? summonSkills[0];
+          if (picked) applySummonSkill(picked);
+        } else {
+          const picked = summonBots[summonIndex] ?? summonBots[0];
+          if (picked) applySummonBot(picked);
+        }
         return;
       }
       if (e.key === "Escape") {
@@ -337,7 +393,10 @@ export function Composer(props: ComposerProps) {
   };
 
   const boundExpert = expertId ? experts.find((x) => x.id === expertId) : undefined;
-  const turnExpert = turnExpertId ? experts.find((x) => x.id === turnExpertId) : undefined;
+  const turnBot = turnBotId ? bots.find((x) => x.id === turnBotId) : undefined;
+  const turnSkills = turnSkillIds
+    .map((id) => skills.find((s) => s.id === id))
+    .filter((s): s is LocalSkillView => Boolean(s));
   const expertLabel = boundExpert?.name ?? (expertId || "默认助手");
   const [expertQuery, setExpertQuery] = useState("");
   const expertGroups = groupExpertsByDomain(filterExperts(experts, expertQuery));
@@ -537,7 +596,7 @@ export function Composer(props: ComposerProps) {
             variant="chip"
             icon={<Bot size={13} className={expertId ? "text-amber" : undefined} />}
             label={expertLabel}
-            title={expertId ? `已绑定专家：${expertLabel}（点击切换）` : "默认通用助手（点击绑定专家，或输入 @ / 单轮召唤）"}
+            title={expertId ? `已绑定专家：${expertLabel}（点击切换）` : "默认通用助手（点击绑定专家；输入 @ 召唤 Bot，输入 / 召唤 Skill）"}
             menuClassName="w-[360px] max-w-[calc(100vw-32px)]"
           >
             {(close) => (
@@ -553,7 +612,7 @@ export function Composer(props: ComposerProps) {
                 </div>
                 <MenuItem
                   primary="默认助手（不调用专家）"
-                  sub="标准通用模式，不注入专家库；需要时可随时选择或输入 @ / 召唤"
+                  sub="标准通用模式，不注入专家库；输入 @ 可召唤 Bot，输入 / 可召唤本机 Skill"
                   selected={!expertId}
                   icon={<Sparkles size={13} className="text-fg-muted" />}
                   onClick={() => {
@@ -596,18 +655,25 @@ export function Composer(props: ComposerProps) {
             </button>
           )}
         </div>
-        {turnExpert && (
-          <TurnExpertBadge expert={turnExpert} onClear={() => onTurnExpertChange?.("")} />
+        {turnBot && (
+          <TurnBotBadge bot={turnBot} onClear={() => onTurnBotChange?.("")} />
         )}
+        <TurnSkillBadges
+          skills={turnSkills}
+          onRemove={(id) => onTurnSkillsChange?.(turnSkillIds.filter((item) => item !== id))}
+        />
       </div>
       {summonTrigger && (
-        <ExpertSummonMenu
+        <SummonMenu
           trigger={summonTrigger.trigger}
           query={summonTrigger.query}
-          experts={summonCandidates}
+          skills={summonSkills}
+          bots={summonBots}
           activeIndex={summonIndex}
           onActiveIndexChange={setSummonIndex}
-          onSelect={applySummonExpert}
+          onSelectSkill={applySummonSkill}
+          onSelectBot={applySummonBot}
+          onRefreshSkills={onRefreshSkills}
           onClose={() => setSummonTrigger(null)}
         />
       )}

@@ -2,7 +2,14 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   AtSign,
   Bot,
+  Brain,
   Check,
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Circle,
+  CircleX,
+  Cpu,
   Eye,
   EyeOff,
   GitBranch,
@@ -14,16 +21,19 @@ import {
   Plus,
   Reply,
   Send,
+  Terminal,
   Trash2,
   UserPlus,
   Users,
   X,
   Zap
 } from "lucide-react";
-import type { CollabApi, GroupChatStreamItem, GroupTaskStreamItem } from "../hooks/useCollab";
+import type { CollabApi, GroupChatStreamItem, GroupTaskStepItem, GroupTaskStreamItem } from "../hooks/useCollab";
 import { usePrefs } from "../hooks/usePrefs";
 import { shouldSendPrompt } from "../lib/shortcuts";
-import { ThinkingRow, WorkingIndicator } from "./thread/ThreadPrimitives";
+import { Markdown } from "./thread/Markdown";
+import { WorkingIndicator } from "./thread/ThreadPrimitives";
+import { BotSandboxDrawer } from "./BotSandboxDrawer";
 import { WorkerDrawer } from "./WorkerDrawer";
 import { RunsPanel } from "./RunsPanel";
 import { GroupVisualBoard } from "./visual/GroupVisualBoard";
@@ -178,21 +188,53 @@ function useTypewriter(text: string, animate: boolean) {
   return animate ? shown : text;
 }
 
+const ORCHESTRATOR_MARKER_RE =
+  /^\s*(?:🧠\s*\[主控强模型\]|📋\s*\[计划生成完毕\]|🧭\s*\[路由纠正\]|▶\s*\[启动节点\s|✅\s*\[节点完成\s|🏁\s*\[DAG 编排流水线|⚠️\s*(?:\[验证未通过\]|前置依赖节点执行失败)|⏹\s*(?:\[节点已取消\s|\[任务已取消\]|任务已取消)|❌\s*(?:\[节点执行异常\s|\[编排器异常\]|\[本轮全部节点失败\])|🔄\s*\[触发自动修复闭环\]|🛑\s*(?:\[自愈终止\]|\[无法自动修复\])|⏸\s*\[计划已驳回).*$/;
+
+/** 清洗群聊总结内容：剔除内部编排协议行与冗长工具异常前缀，保留干净可读的 Markdown 结论 */
+function cleanGroupSummary(raw: string): string {
+  if (!raw) return "";
+  const lines = raw
+    .replace(/\r\n?/g, "\n")
+    .split("\n")
+    .filter((line) => !ORCHESTRATOR_MARKER_RE.test(line))
+    .map((line) =>
+      line.replace(/^AI_ToolExecutionError:\s*Error executing tool\s+([\w.-]+):\s*/i, "工具 `$1` 执行异常：")
+    );
+  return lines.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+}
+
 function GroupStreamingMessageCard({
   item,
-  bot
+  bot,
+  onInspectBot
 }: {
   item: GroupChatStreamItem;
   bot?: BotInfo;
+  onInspectBot?: () => void;
 }) {
   const shown = useTypewriter(item.content, true);
   const waiting = !item.content;
   return (
     <div className="group mx-auto flex w-full max-w-[780px] items-start gap-2.5">
-      <BotAvatar avatar={bot?.avatar} size="md" className="mt-0.5" />
+      <button
+        type="button"
+        className="mt-0.5 shrink-0 rounded-lg transition-transform hover:scale-105"
+        title="点击查看该 Bot 的思考过程与独立沙箱"
+        onClick={onInspectBot}
+      >
+        <BotAvatar avatar={bot?.avatar} size="md" />
+      </button>
       <div className="min-w-0 flex-1">
-        <div className="mb-1 flex items-center gap-2">
-          <span className="text-xs font-semibold text-fg">{bot?.name ?? "机器人"}</span>
+        <div className="mb-1.5 flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            className="text-xs font-semibold text-fg hover:text-accent hover:underline"
+            title="点击查看该 Bot 的思考过程与独立沙箱"
+            onClick={onInspectBot}
+          >
+            {bot?.name ?? "机器人"}
+          </button>
           {item.modelId && (
             <span className="rounded-full bg-subtle px-1.5 py-px font-code text-[10px] text-fg-faint">
               {item.modelId}
@@ -200,21 +242,29 @@ function GroupStreamingMessageCard({
           )}
           <span className="inline-flex items-center gap-1 rounded-full bg-green-bg px-1.5 py-px text-[10px] font-medium text-green">
             <Loader2 size={10} className="animate-spin" />
-            {item.thinking && waiting ? "思考中" : "回复中"}
+            {item.thinking && waiting ? "思考中" : "生成结论中"}
           </span>
+          {item.thinking && onInspectBot && (
+            <button
+              type="button"
+              className="inline-flex items-center gap-1 rounded-full bg-subtle px-2 py-px text-[10.5px] text-fg-muted hover:bg-hover hover:text-fg"
+              onClick={onInspectBot}
+            >
+              <Brain size={10} />
+              <span>查看思考过程</span>
+            </button>
+          )}
         </div>
-        {item.thinking && (
-          <div className="mb-1.5">
-            <ThinkingRow text={item.thinking} live={waiting} durationMs={waiting ? undefined : item.thinkingDurationMs} />
-          </div>
-        )}
         {waiting && (
-          <WorkingIndicator label={item.thinking ? "正在思考" : "正在生成回复"} startedAt={item.startedAt} />
+          <WorkingIndicator label={item.thinking ? "正在独立思考，点击头像可实时查看思考过程" : "正在整理总结回复"} startedAt={item.startedAt} />
         )}
         {shown && (
-          <div className="text-[13.5px] leading-[1.7] break-words whitespace-pre-wrap text-fg">
-            {shown}
-            <span className="ml-0.5 inline-block h-[14px] w-[2px] animate-pulse bg-fg/70 align-middle" />
+          <div className="rounded-2xl border border-line/60 bg-surface px-4 py-3 shadow-2xs">
+            <Markdown
+              text={shown}
+              className="text-[13.5px] leading-[1.7] text-fg"
+              trailing={<span className="inline-block h-[14px] w-[2px] animate-pulse bg-fg/70 align-middle" />}
+            />
           </div>
         )}
       </div>
@@ -222,19 +272,45 @@ function GroupStreamingMessageCard({
   );
 }
 
+function deriveTaskSteps(
+  stream: GroupTaskStreamItem | undefined,
+  progressMsgs: GroupMessageView[]
+): GroupTaskStepItem[] {
+  if (stream?.steps && stream.steps.length > 0) return stream.steps;
+  const planMsg = [...progressMsgs].reverse().find((m) => m.meta?.kind === "plan" && Array.isArray(m.meta?.steps));
+  if (!planMsg) return [];
+  const rawSteps = planMsg.meta?.steps as Array<{ id?: string; title?: string }>;
+  const nodeStates = new Map<string, GroupTaskStepItem["status"]>();
+  for (const pm of progressMsgs) {
+    const nid = typeof pm.meta?.nodeId === "string" ? pm.meta.nodeId : "";
+    const st = typeof pm.meta?.status === "string" ? pm.meta.status : "";
+    if (nid && (st === "running" || st === "completed" || st === "failed")) {
+      nodeStates.set(nid, st);
+    }
+  }
+  return rawSteps.map((s) => {
+    const id = String(s.id ?? "");
+    return {
+      id,
+      title: String(s.title ?? id),
+      status: nodeStates.get(id) ?? "pending"
+    };
+  });
+}
+
 function GroupTaskSessionCard({
   dispatch,
   bot,
   stream,
   taskMessages,
-  onOpenTask,
+  onInspectSandbox,
   onReply
 }: {
   dispatch: { botId: string; botName: string; workerId: string; taskId: string; status: string };
   bot?: BotInfo;
   stream?: GroupTaskStreamItem;
   taskMessages: GroupMessageView[];
-  onOpenTask: (taskId: string) => void;
+  onInspectSandbox: () => void;
   onReply: (author: string, snippet: string, messageId: number) => void;
 }) {
   const resultMsg = [...taskMessages].reverse().find((m) => m.kind === "result");
@@ -245,92 +321,113 @@ function GroupTaskSessionCard({
     : stream?.status ?? (dispatch.status === "failed" ? "failed" : "running");
   const isRunning = status === "running" || status === "queued";
   const finalResult = typeof resultMsg?.meta?.result === "string" ? resultMsg.meta.result : undefined;
-  const displayOutput = finalResult ?? stream?.output ?? "";
+  const errorDetail = typeof resultMsg?.meta?.error === "string" ? resultMsg.meta.error : undefined;
+  const displayOutput = cleanGroupSummary(finalResult ?? stream?.output ?? "");
   const shownOutput = useTypewriter(displayOutput, isRunning && Boolean(stream?.output));
-  const branch = stream?.branch ?? (progressMsgs.find((m) => typeof m.meta?.branch === "string")?.meta?.branch as string | undefined);
+  const branchMsg = [...progressMsgs].reverse().find((m) => typeof m.meta?.branch === "string");
+  const branch = stream?.branch ?? (branchMsg?.meta?.branch as string | undefined);
+  const changedFiles = typeof branchMsg?.meta?.changedFiles === "number" ? branchMsg.meta.changedFiles : undefined;
   const name = bot?.name ?? dispatch.botName;
+  const steps = useMemo(() => deriveTaskSteps(stream, progressMsgs), [stream, progressMsgs]);
+  const completedSteps = steps.filter((s) => s.status === "completed").length;
+  const runningStep = steps.find((s) => s.status === "running");
 
   return (
-    <div className="rounded-xl border border-line/70 bg-surface/90 p-3">
+    <div className="rounded-xl border border-line/70 bg-surface p-3.5 shadow-2xs">
+      {/* 卡片头部：点击 Bot 或右侧按钮查看该 Bot 独立沙箱的运行与思考过程 */}
       <div className="flex flex-wrap items-center gap-2">
-        <BotAvatar avatar={bot?.avatar} size="sm" title={name} />
-        <span className="text-xs font-semibold text-fg">{name}</span>
+        <button
+          type="button"
+          className="inline-flex items-center gap-1.5 rounded-md text-left hover:text-accent"
+          title="点击查看该 Bot 独立沙箱的运行过程、思考过程与代码变更"
+          onClick={onInspectSandbox}
+        >
+          <BotAvatar avatar={bot?.avatar} size="sm" title={name} />
+          <span className="text-xs font-semibold text-fg hover:text-accent">{name}</span>
+        </button>
         <span className={`${CHIP} ${STATE_CHIP[status] ?? STATE_CHIP.running}`}>
           {isRunning && <Loader2 size={10} className="mr-1 inline animate-spin" />}
-          {STATE_LABEL[status] ?? status}
+          {status === "running" ? "沙箱执行中" : STATE_LABEL[status] ?? status}
         </span>
+        {steps.length > 0 && (
+          <span className="rounded-full bg-subtle px-2 py-0.5 text-[10.5px] font-medium text-fg-muted">
+            步骤 {completedSteps}/{steps.length}
+          </span>
+        )}
         {branch && (
           <span className="inline-flex items-center gap-1 rounded-full bg-subtle px-2 py-0.5 font-code text-[10px] text-fg-faint">
             <GitBranch size={10} />
             {branch}
+            {typeof changedFiles === "number" && changedFiles > 0 ? ` · ${changedFiles} 文件` : ""}
           </span>
         )}
-        <span className="rounded-full bg-subtle px-1.5 py-px font-code text-[10px] text-fg-faint">{dispatch.taskId}</span>
         <div className="ml-auto flex items-center gap-1.5">
           {resultMsg && (
             <button
               type="button"
               className="inline-flex items-center gap-0.5 rounded-full bg-subtle px-2 py-0.5 text-[11px] text-fg-muted hover:bg-hover hover:text-fg"
-              onClick={() => onReply(name, (finalResult || resultMsg.content).slice(0, 120), resultMsg.id)}
+              onClick={() => onReply(name, (displayOutput || errorDetail || resultMsg.content).slice(0, 120), resultMsg.id)}
             >
               <Reply size={11} /> 引用接力
             </button>
           )}
           <button
             type="button"
-            className="inline-flex items-center gap-1 rounded-full bg-subtle px-2.5 py-0.5 text-[11px] text-fg-muted hover:bg-hover hover:text-fg"
-            onClick={() => onOpenTask(dispatch.taskId)}
+            className="inline-flex items-center gap-1 rounded-full bg-subtle px-2.5 py-0.5 text-[11px] font-medium text-fg-muted hover:bg-hover hover:text-fg"
+            onClick={onInspectSandbox}
           >
-            查看详情
+            <Terminal size={11} />
+            <span>沙箱过程与思考</span>
           </button>
         </div>
       </div>
 
-      {stream?.phase && isRunning && (
-        <div className="mt-1.5 text-[11.5px] text-fg-muted">
-          {stream.nodeTitle ? `${stream.nodeTitle} · ` : ""}{stream.phase}
+      {/* 运行中：精简单行实时阶段提示，不把原始命令日志刷进群聊 */}
+      {isRunning && (
+        <div className="mt-2 flex items-center gap-2 rounded-lg bg-subtle/60 px-2.5 py-1.5 text-[11.5px] text-fg-muted">
+          <Loader2 size={12} className="shrink-0 animate-spin text-green" />
+          <span className="min-w-0 flex-1 truncate">
+            {runningStep?.title
+              ? `正在执行：${runningStep.title}`
+              : stream?.phase
+                ? `${stream.nodeTitle ? `${stream.nodeTitle} · ` : ""}${stream.phase}`
+                : latestProgress?.content || "正在独立沙箱中分析并执行任务…"}
+          </span>
+          <button
+            type="button"
+            className="shrink-0 text-[11px] text-accent hover:underline"
+            onClick={onInspectSandbox}
+          >
+            实时查看
+          </button>
         </div>
       )}
 
-      {stream?.thinking && (
-        <div className="mt-2">
-          <ThinkingRow
-            text={stream.thinking}
-            live={isRunning && !displayOutput}
-            durationMs={isRunning && !displayOutput ? undefined : stream.thinkingDurationMs}
-          />
-        </div>
-      )}
-
-      {!stream?.thinking && isRunning && !displayOutput && (
-        <div className="mt-2">
-          <WorkingIndicator
-            label={latestProgress?.content || "正在独立 worktree 中执行任务"}
-            startedAt={stream?.thinkingStartedAt ?? undefined}
-          />
-        </div>
-      )}
-
-      {progressMsgs.length > 0 && (
-        <div className="mt-2 flex flex-col gap-1 border-l-2 border-line pl-2.5 text-[11px] text-fg-muted">
-          {progressMsgs.slice(-4).map((pm) => (
-            <div key={pm.id} className="truncate">
-              {pm.content}
-            </div>
-          ))}
-        </div>
-      )}
-
+      {/* 群聊只展示干净排版后的总结答案（Markdown 渲染） */}
       {shownOutput && (
-        <div className="mt-2 max-h-60 overflow-y-auto rounded-lg bg-subtle/60 px-3 py-2 text-[12.5px] leading-6 break-words whitespace-pre-wrap text-fg">
-          {shownOutput}
-          {isRunning && <span className="ml-0.5 inline-block h-[13px] w-[2px] animate-pulse bg-fg/70 align-middle" />}
+        <div className="mt-2.5 max-h-[360px] overflow-y-auto rounded-xl bg-subtle/40 px-3.5 py-2.5">
+          <Markdown
+            text={shownOutput}
+            className="text-[13px] leading-[1.7] text-fg"
+            trailing={isRunning ? <span className="inline-block h-[13px] w-[2px] animate-pulse bg-fg/70 align-middle" /> : undefined}
+          />
         </div>
       )}
 
+      {/* 失败时只展示精简原因 + 引导点开沙箱排障 */}
       {!shownOutput && resultMsg && status === "failed" && (
-        <div className="mt-2 rounded-lg bg-red-bg/60 px-2.5 py-1.5 text-[11.5px] text-red">
-          {resultMsg.content}
+        <div className="mt-2.5 flex items-center gap-2 rounded-lg bg-red-bg/60 px-3 py-2 text-[12px] text-red">
+          <CircleX size={14} className="shrink-0" />
+          <span className="min-w-0 flex-1 truncate">
+            {cleanGroupSummary(errorDetail || resultMsg.content).split("\n")[0] || "沙箱任务执行失败"}
+          </span>
+          <button
+            type="button"
+            className="shrink-0 rounded-full bg-surface px-2 py-0.5 text-[11px] font-medium text-red hover:bg-hover"
+            onClick={onInspectSandbox}
+          >
+            查看沙箱日志
+          </button>
         </div>
       )}
     </div>
@@ -345,6 +442,9 @@ export function GroupChatView({ collab, creation, setCreation, projects, approva
   const [groupView, setGroupView] = useState<"messages" | "visual" | "board">("messages");
   const [sendMode, setSendMode] = useState<"chat" | "task" | "board">("chat");
   const [showProgress, setShowProgress] = useState(true);
+  const [progressExpanded, setProgressExpanded] = useState(true);
+  const [workersOpen, setWorkersOpen] = useState(false);
+  const [inspectedBot, setInspectedBot] = useState<{ botId: string; workerId?: string | null; messageId?: number | null } | null>(null);
   const [membersOpen, setMembersOpen] = useState(false);
   const [renaming, setRenaming] = useState(false);
   const [renameDraft, setRenameDraft] = useState("");
@@ -358,6 +458,7 @@ export function GroupChatView({ collab, creation, setCreation, projects, approva
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const workersMenuRef = useRef<HTMLDivElement>(null);
 
   const active = collab.groups.find((g) => g.id === activeId) ?? null;
   const messages = activeId ? collab.messages[activeId] ?? [] : [];
@@ -384,6 +485,22 @@ export function GroupChatView({ collab, creation, setCreation, projects, approva
         .filter((b): b is BotInfo => Boolean(b)),
     [statuses, botOf]
   );
+
+  const activeWorkers = useMemo(
+    () => groupWorkers.filter((w) => w.state === "running" || w.state === "queued" || w.state === "awaiting_approval"),
+    [groupWorkers]
+  );
+
+  useEffect(() => {
+    if (!workersOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (workersMenuRef.current && !workersMenuRef.current.contains(e.target as Node)) {
+        setWorkersOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onDown);
+    return () => document.removeEventListener("mousedown", onDown);
+  }, [workersOpen]);
 
   // 解析光标前的 @xxx 触发自动补全
   const mentionQuery = useMemo(() => {
@@ -422,12 +539,18 @@ export function GroupChatView({ collab, creation, setCreation, projects, approva
     setReplyTo(null);
     setRenaming(false);
     setSendError(null);
+    setInspectedBot(null);
     if (activeId) {
       void collab.openGroup(activeId).catch(() => undefined);
       void collab.refreshWorkers().catch(() => undefined);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeId]);
+
+  const inspectBot = (botId: string, opts?: { workerId?: string | null; messageId?: number | null }) => {
+    collab.closeWorker();
+    setInspectedBot({ botId, workerId: opts?.workerId ?? null, messageId: opts?.messageId ?? null });
+  };
 
   useEffect(() => {
     const el = scrollRef.current;
@@ -485,14 +608,27 @@ export function GroupChatView({ collab, creation, setCreation, projects, approva
     }
   };
 
-  const { batchedTaskIds, taskMessagesMap } = useMemo(() => {
+  const { batchedTaskIds, taskMessagesMap, latestBatch } = useMemo(() => {
     const taskIds = new Set<string>();
     const map = new Map<string, GroupMessageView[]>();
+    let latest: {
+      id: number;
+      prompt: string;
+      createdAt: number;
+      dispatches: Array<{ botId: string; botName: string; workerId: string; taskId: string; status: string }>;
+    } | null = null;
     for (const m of messages) {
       if (m.meta?.taskSessionBatch === true && Array.isArray(m.meta.dispatches)) {
-        for (const d of m.meta.dispatches as Array<{ taskId?: string }>) {
+        const dispatches = m.meta.dispatches as Array<{ botId: string; botName: string; workerId: string; taskId: string; status: string }>;
+        for (const d of dispatches) {
           if (d?.taskId) taskIds.add(d.taskId);
         }
+        latest = {
+          id: m.id,
+          prompt: typeof m.meta.prompt === "string" ? m.meta.prompt : "",
+          createdAt: m.createdAt,
+          dispatches
+        };
       }
       if (m.taskId && (m.kind === "progress" || m.kind === "result")) {
         const list = map.get(m.taskId) ?? [];
@@ -500,8 +636,57 @@ export function GroupChatView({ collab, creation, setCreation, projects, approva
         map.set(m.taskId, list);
       }
     }
-    return { batchedTaskIds: taskIds, taskMessagesMap: map };
+    return { batchedTaskIds: taskIds, taskMessagesMap: map, latestBatch: latest };
   }, [messages]);
+
+  /** 实时编排进度汇总（优先展示正在进行的批处理或运行中的成员） */
+  const liveProgressSummary = useMemo(() => {
+    if (!latestBatch && runningBots.length === 0) return null;
+    const items = (latestBatch?.dispatches ?? []).map((d) => {
+      const bot = botOf.get(d.botId);
+      const tMsgs = taskMessagesMap.get(d.taskId) ?? [];
+      const resultMsg = [...tMsgs].reverse().find((m) => m.kind === "result");
+      const progressMsgs = tMsgs.filter((m) => m.kind === "progress");
+      const stream = collab.groupTaskStreams[d.taskId];
+      const status: GroupMemberState = resultMsg
+        ? ((resultMsg.meta?.status as GroupMemberState) ?? "completed")
+        : stream?.status ?? (d.status === "failed" ? "failed" : "running");
+      const steps = deriveTaskSteps(stream, progressMsgs);
+      const completedSteps = steps.filter((s) => s.status === "completed").length;
+      const runningStep = steps.find((s) => s.status === "running");
+      const latestMsg = progressMsgs.at(-1)?.content;
+      const errorDetail = typeof resultMsg?.meta?.error === "string" ? resultMsg.meta.error : undefined;
+      return {
+        botId: d.botId,
+        name: bot?.name ?? d.botName,
+        avatar: bot?.avatar,
+        taskId: d.taskId,
+        status,
+        steps,
+        completedSteps,
+        currentLabel:
+          status === "completed"
+            ? "已完成"
+            : status === "failed"
+              ? errorDetail?.split("\n")[0] || resultMsg?.content || "执行失败"
+              : runningStep?.title || stream?.phase || stream?.nodeTitle || latestMsg || "正在执行…"
+      };
+    });
+    const total = items.length;
+    const completed = items.filter((i) => i.status === "completed").length;
+    const failed = items.filter((i) => i.status === "failed" || i.status === "cancelled").length;
+    const running = items.filter((i) => i.status === "running" || i.status === "queued" || i.status === "awaiting_approval").length;
+    const percent = total > 0 ? Math.round(((completed + failed) / total) * 100) : 0;
+    return {
+      prompt: latestBatch?.prompt ?? "",
+      items,
+      total,
+      completed,
+      failed,
+      running,
+      percent
+    };
+  }, [latestBatch, runningBots.length, botOf, taskMessagesMap, collab.groupTaskStreams]);
 
   const visibleMessages = useMemo(
     () =>
@@ -559,19 +744,56 @@ export function GroupChatView({ collab, creation, setCreation, projects, approva
       const modelId = typeof m.meta?.modelId === "string" ? m.meta.modelId : "";
       const thinkingText = typeof m.meta?.thinking === "string" ? m.meta.thinking : "";
       const thinkingDurationMs = typeof m.meta?.thinkingDurationMs === "number" ? m.meta.thinkingDurationMs : undefined;
+      const openThisBot = () => bot && inspectBot(bot.id, { messageId: m.id });
       return (
         <div className="group mx-auto flex w-full max-w-[780px] items-start gap-2.5" key={m.id}>
-          <BotAvatar avatar={bot?.avatar} size="md" className="mt-0.5" />
+          <button
+            type="button"
+            className="mt-0.5 shrink-0 rounded-lg transition-transform hover:scale-105"
+            title="点击查看该 Bot 的独立沙箱运行过程与思考过程"
+            onClick={openThisBot}
+          >
+            <BotAvatar avatar={bot?.avatar} size="md" />
+          </button>
           <div className="min-w-0 flex-1">
-            <div className="mb-1 flex items-center gap-2">
-              <span className="text-xs font-semibold text-fg">{bot?.name ?? "机器人"}</span>
+            <div className="mb-1.5 flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                className="text-xs font-semibold text-fg hover:text-accent hover:underline"
+                title="点击查看该 Bot 的独立沙箱与思考过程"
+                onClick={openThisBot}
+              >
+                {bot?.name ?? "机器人"}
+              </button>
               {modelId && (
                 <span className="rounded-full bg-subtle px-1.5 py-px font-code text-[10px] text-fg-faint">
                   {modelId}
                 </span>
               )}
+              {thinkingText && bot && (
+                <button
+                  type="button"
+                  className="inline-flex items-center gap-1 rounded-full bg-subtle px-2 py-px text-[10.5px] text-fg-muted hover:bg-hover hover:text-fg"
+                  title="点击在右侧沙箱面板中查看完整思考过程"
+                  onClick={openThisBot}
+                >
+                  <Brain size={10} className="text-accent" />
+                  <span>
+                    思考过程{typeof thinkingDurationMs === "number" ? ` (${(thinkingDurationMs / 1000).toFixed(1)}s)` : ""}
+                  </span>
+                </button>
+              )}
               <span className="text-[10.5px] text-fg-faint">{relativeTime(m.createdAt)}</span>
               <div className="ml-auto flex items-center gap-1 opacity-0 transition-opacity group-hover:opacity-100">
+                {bot && (
+                  <button
+                    type="button"
+                    className="inline-flex items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[10.5px] text-fg-faint hover:bg-hover hover:text-fg"
+                    onClick={openThisBot}
+                  >
+                    <Terminal size={11} /> 过程
+                  </button>
+                )}
                 <button
                   type="button"
                   className="inline-flex items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[10.5px] text-fg-faint hover:bg-hover hover:text-fg"
@@ -590,13 +812,8 @@ export function GroupChatView({ collab, creation, setCreation, projects, approva
                 )}
               </div>
             </div>
-            {thinkingText && (
-              <div className="mb-1.5">
-                <ThinkingRow text={thinkingText} live={false} durationMs={thinkingDurationMs} />
-              </div>
-            )}
-            <div className="text-[13.5px] leading-[1.7] break-words whitespace-pre-wrap text-fg">
-              {renderMentionText(m.content)}
+            <div className="rounded-2xl border border-line/60 bg-surface px-4 py-3 shadow-2xs">
+              <Markdown text={cleanGroupSummary(m.content) || m.content} className="text-[13.5px] leading-[1.7] text-fg" />
             </div>
           </div>
         </div>
@@ -606,15 +823,60 @@ export function GroupChatView({ collab, creation, setCreation, projects, approva
     if (m.kind === "text" && m.sender === "system" && m.meta?.taskSessionBatch === true && Array.isArray(m.meta.dispatches)) {
       const dispatches = m.meta.dispatches as Array<{ botId: string; botName: string; workerId: string; taskId: string; status: string }>;
       const batchPrompt = typeof m.meta.prompt === "string" ? m.meta.prompt : "";
+      let doneCount = 0;
+      let failCount = 0;
+      let runCount = 0;
+      for (const d of dispatches) {
+        const tMsgs = taskMessagesMap.get(d.taskId) ?? [];
+        const res = [...tMsgs].reverse().find((tm) => tm.kind === "result");
+        const st: GroupMemberState = res
+          ? ((res.meta?.status as GroupMemberState) ?? "completed")
+          : collab.groupTaskStreams[d.taskId]?.status ?? (d.status === "failed" ? "failed" : "running");
+        if (st === "completed") doneCount++;
+        else if (st === "failed" || st === "cancelled") failCount++;
+        else runCount++;
+      }
+      const total = dispatches.length || 1;
+      const pct = Math.round(((doneCount + failCount) / total) * 100);
       return (
         <div className="mx-auto my-2 w-full max-w-[780px] rounded-2xl border border-line bg-subtle/45 p-3.5" key={m.id}>
-          <div className="mb-2.5 flex items-center gap-2">
+          <div className="mb-2 flex flex-wrap items-center gap-2">
             <span className="inline-flex items-center gap-1 rounded-full bg-surface px-2.5 py-0.5 text-[11px] font-semibold text-fg">
               <Zap size={12} className="text-amber" />
-              群聊并发任务会话框
+              并行任务编排
             </span>
-            <span className="text-[11px] text-fg-muted">{dispatches.length} 位成员独立 worktree 并发执行</span>
+            <span className="text-[11px] text-fg-muted">
+              {runCount > 0
+                ? `进行中 ${runCount} · 已完成 ${doneCount}/${total}`
+                : failCount > 0
+                  ? `已完成 ${doneCount}/${total} · 失败 ${failCount}`
+                  : `全部完成 ${doneCount}/${total}`}
+            </span>
+            <span className="rounded-full bg-surface px-2 py-0.5 text-[10.5px] font-medium text-fg-muted">{pct}%</span>
             <span className="ml-auto text-[10.5px] text-fg-faint">{relativeTime(m.createdAt)}</span>
+          </div>
+          {/* 批次总进度条 */}
+          <div className="mb-2.5 h-1.5 w-full overflow-hidden rounded-full bg-active">
+            <div className="flex h-full w-full">
+              {doneCount > 0 && (
+                <div
+                  className="h-full bg-green transition-all duration-300"
+                  style={{ width: `${(doneCount / total) * 100}%` }}
+                />
+              )}
+              {failCount > 0 && (
+                <div
+                  className="h-full bg-red transition-all duration-300"
+                  style={{ width: `${(failCount / total) * 100}%` }}
+                />
+              )}
+              {runCount > 0 && (
+                <div
+                  className="h-full animate-pulse bg-accent/60 transition-all duration-300"
+                  style={{ width: `${(runCount / total) * 100}%` }}
+                />
+              )}
+            </div>
           </div>
           {batchPrompt && (
             <div className="mb-2.5 truncate rounded-lg bg-surface/70 px-2.5 py-1.5 text-[11.5px] text-fg-muted">
@@ -629,7 +891,7 @@ export function GroupChatView({ collab, creation, setCreation, projects, approva
                 bot={botOf.get(d.botId)}
                 stream={collab.groupTaskStreams[d.taskId]}
                 taskMessages={taskMessagesMap.get(d.taskId) ?? []}
-                onOpenTask={onOpenTask}
+                onInspectSandbox={() => inspectBot(d.botId, { workerId: d.workerId })}
                 onReply={(author, snippet, messageId) => setReplyTo({ id: messageId, author, snippet })}
               />
             ))}
@@ -677,7 +939,9 @@ export function GroupChatView({ collab, creation, setCreation, projects, approva
             </div>
             <div className="mt-0.5 whitespace-pre-wrap break-words text-fg-muted">{m.content}</div>
             {output && (
-              <p className="mt-1 max-h-40 overflow-y-auto leading-6 whitespace-pre-wrap break-words text-fg">{output}</p>
+              <div className="mt-1.5 max-h-48 overflow-y-auto rounded-lg bg-surface/80 px-2.5 py-1.5">
+                <Markdown text={cleanGroupSummary(output) || output} className="text-[12.5px] leading-6 text-fg" />
+              </div>
             )}
           </div>
         </div>
@@ -719,7 +983,11 @@ export function GroupChatView({ collab, creation, setCreation, projects, approva
               )}
             </div>
           </div>
-          {result && <p className="mt-2 max-h-60 overflow-y-auto leading-6 break-words whitespace-pre-wrap text-fg">{result}</p>}
+          {result && (
+            <div className="mt-2 max-h-72 overflow-y-auto rounded-lg bg-surface/80 px-3 py-2">
+              <Markdown text={cleanGroupSummary(result) || result} className="text-[13px] leading-6 text-fg" />
+            </div>
+          )}
         </div>
       );
     }
@@ -862,26 +1130,17 @@ export function GroupChatView({ collab, creation, setCreation, projects, approva
                     <Pencil size={11} className="shrink-0 text-fg-faint opacity-0 group-hover:opacity-100" />
                   </button>
                 )}
-                <span className={`${CHIP} bg-active text-fg-muted`}>{baseName(active.projectPath)}</span>
+                <span className={`${CHIP} hidden bg-active text-fg-muted sm:inline-flex`}>{baseName(active.projectPath)}</span>
                 {active.isolation === "worktree" && (
-                  <span className={`${CHIP} hidden bg-active text-fg-muted sm:inline-flex`}>
+                  <span className={`${CHIP} hidden bg-active text-fg-muted lg:inline-flex`}>
                     <GitBranch size={11} /> worktree
                   </span>
                 )}
                 <div className="flex-1" />
-                <button
-                  type="button"
-                  className="inline-flex h-7 items-center gap-1 rounded-lg bg-subtle px-2 text-[11px] text-fg-muted hover:bg-hover hover:text-fg"
-                  title={showProgress ? "隐藏任务中间进度条" : "显示任务中间进度条"}
-                  onClick={() => setShowProgress((v) => !v)}
-                >
-                  {showProgress ? <Eye size={12} /> : <EyeOff size={12} />}
-                  <span className="hidden md:inline">{showProgress ? "进度" : "已隐藏进度"}</span>
-                </button>
-                <div className="inline-flex shrink-0 items-center gap-0.5 rounded-lg bg-subtle p-0.5 text-[11.5px]">
+                <div className="inline-flex shrink-0 items-center gap-0.5 rounded-lg bg-subtle p-0.5 text-[11.5px] whitespace-nowrap">
                   <button
                     type="button"
-                    className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 transition-colors ${
+                    className={`inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-0.5 whitespace-nowrap transition-colors ${
                       groupView === "messages" ? "bg-surface font-medium text-fg" : "text-fg-muted hover:text-fg"
                     }`}
                     onClick={() => setGroupView("messages")}
@@ -891,7 +1150,7 @@ export function GroupChatView({ collab, creation, setCreation, projects, approva
                   </button>
                   <button
                     type="button"
-                    className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 transition-colors ${
+                    className={`inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-0.5 whitespace-nowrap transition-colors ${
                       groupView === "visual" ? "bg-surface font-medium text-fg" : "text-fg-muted hover:text-fg"
                     }`}
                     onClick={() => setGroupView("visual")}
@@ -901,7 +1160,7 @@ export function GroupChatView({ collab, creation, setCreation, projects, approva
                   </button>
                   <button
                     type="button"
-                    className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 transition-colors ${
+                    className={`inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-0.5 whitespace-nowrap transition-colors ${
                       groupView === "board" ? "bg-surface font-medium text-fg" : "text-fg-muted hover:text-fg"
                     }`}
                     onClick={() => setGroupView("board")}
@@ -917,7 +1176,7 @@ export function GroupChatView({ collab, creation, setCreation, projects, approva
                 </div>
                 <button
                   type="button"
-                  className="inline-flex h-7 items-center gap-1 rounded-full bg-subtle px-2.5 text-[11.5px] font-medium text-fg-muted hover:bg-hover hover:text-fg"
+                  className="inline-flex h-7 shrink-0 items-center gap-1 rounded-full bg-subtle px-2.5 text-[11.5px] font-medium whitespace-nowrap text-fg-muted hover:bg-hover hover:text-fg"
                   onClick={() => setMembersOpen(true)}
                 >
                   <UserPlus size={12} />
@@ -937,73 +1196,213 @@ export function GroupChatView({ collab, creation, setCreation, projects, approva
                 </button>
               </div>
 
-              {/* 成员实时状态栏（点击可快速 @TA） */}
-              <div className="flex flex-wrap items-center gap-1.5 px-4 py-1.5">
-                {active.memberIds.length === 0 && (
-                  <button
-                    type="button"
-                    className="inline-flex items-center gap-1 text-xs text-accent hover:underline"
-                    onClick={() => setMembersOpen(true)}
-                  >
-                    <Plus size={12} /> 群内还没有 Bot，点击添加成员
-                  </button>
-                )}
-                {active.memberIds.map((id) => {
-                  const bot = botOf.get(id);
-                  const st = statuses.find((s) => s.botId === id);
-                  const state = st?.status ?? "idle";
-                  return (
-                    <span
-                      className="inline-flex items-center gap-1.5 rounded-full bg-subtle px-2.5 py-0.5 text-xs text-fg-muted"
-                      key={id}
-                      title={bot?.persona || bot?.name}
+              {/* 紧凑单行状态栏（成员快速 @ + Worker 抽屉入口 + 进度开关） */}
+              <div className="flex items-center gap-2 border-b border-line px-4 py-1.5">
+                <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto">
+                  {active.memberIds.length === 0 && (
+                    <button
+                      type="button"
+                      className="inline-flex shrink-0 items-center gap-1 text-xs text-accent hover:underline"
+                      onClick={() => setMembersOpen(true)}
                     >
-                      <button
-                        type="button"
-                        className="inline-flex items-center gap-1 hover:text-fg"
-                        title={`点击 @${bot?.name ?? id}`}
-                        onClick={() => bot && appendMention(bot.name)}
-                      >
-                        <BotAvatar avatar={bot?.avatar} size="sm" />
-                        <span className="max-w-[120px] truncate">{bot?.name ?? id}</span>
-                      </button>
-                      <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${STATE_DOT[state]}`} />
-                      <span className="text-[10.5px] text-fg-faint">{STATE_LABEL[state]}</span>
-                      {st?.taskId && (state === "running" || state === "awaiting_approval") && (
-                        <button type="button" className={ICON_BTN} title="打开当前任务" onClick={() => onOpenTask(st.taskId!)}>
-                          <Send size={10} />
-                        </button>
-                      )}
-                    </span>
-                  );
-                })}
-              </div>
-
-              {/* 活跃 Worker 条 */}
-              {groupWorkers.length > 0 && (
-                <div className="flex flex-wrap items-center gap-1.5 border-b border-line px-4 py-1.5">
-                  <span className="text-[11px] text-fg-faint">Worker（点击打开详情）：</span>
-                  {groupWorkers.map((w) => {
-                    const bot = w.botId ? botOf.get(w.botId) : undefined;
-                    const selected = w.id === collab.openWorkerId;
+                      <Plus size={12} /> 群内还没有 Bot，点击添加成员
+                    </button>
+                  )}
+                  {active.memberIds.map((id) => {
+                    const bot = botOf.get(id);
+                    const st = statuses.find((s) => s.botId === id);
+                    const state = st?.status ?? "idle";
                     return (
-                      <button
-                        type="button"
-                        key={w.id}
-                        className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-xs ${
-                          selected ? "border-amber-border bg-amber-bg text-fg" : "border-line bg-surface text-fg-muted hover:bg-hover"
-                        }`}
-                        title={`${w.id} · 第 ${w.round} 轮 · 排队 ${w.queuedInstructions}${w.paused ? " · 队列已暂停" : ""}`}
-                        onClick={() => void collab.openWorker(w.id)}
+                      <span
+                        className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-subtle px-2 py-0.5 text-[11.5px] whitespace-nowrap text-fg-muted"
+                        key={id}
+                        title={bot?.persona || bot?.name}
                       >
-                        <BotAvatar avatar={bot?.avatar} size="sm" />
-                        <span className="max-w-[120px] truncate">{bot?.name ?? w.id}</span>
-                        <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${WORKER_STATE_DOT[w.state]}`} />
-                        <span className="text-[10.5px] text-fg-faint">{WORKER_STATE_LABEL[w.state]}</span>
-                        {w.queuedInstructions > 0 && <span className="text-[10.5px] text-fg-faint">+{w.queuedInstructions}</span>}
-                      </button>
+                        <button
+                          type="button"
+                          className="inline-flex items-center gap-1 hover:text-fg"
+                          title={`点击查看 ${bot?.name ?? id} 的独立沙箱与思考过程`}
+                          onClick={() => bot && inspectBot(bot.id)}
+                        >
+                          <BotAvatar avatar={bot?.avatar} size="sm" />
+                          <span className="max-w-[100px] truncate">{bot?.name ?? id}</span>
+                        </button>
+                        <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${STATE_DOT[state]}`} />
+                        <span className="text-[10.5px] text-fg-faint">{STATE_LABEL[state]}</span>
+                        {st?.taskId && (state === "running" || state === "awaiting_approval") && (
+                          <button type="button" className={ICON_BTN} title="打开当前任务" onClick={() => onOpenTask(st.taskId!)}>
+                            <Send size={10} />
+                          </button>
+                        )}
+                      </span>
                     );
                   })}
+                </div>
+
+                <div className="flex shrink-0 items-center gap-1.5">
+                  {groupWorkers.length > 0 && (
+                    <div className="relative" ref={workersMenuRef}>
+                      <button
+                        type="button"
+                        className={`inline-flex h-6 items-center gap-1.5 rounded-full border px-2 text-[11px] whitespace-nowrap transition-colors ${
+                          activeWorkers.length > 0
+                            ? "border-green/40 bg-green-bg/60 text-green"
+                            : "border-line bg-surface text-fg-muted hover:bg-hover hover:text-fg"
+                        }`}
+                        onClick={() => setWorkersOpen((v) => !v)}
+                        title="查看各 Bot 的独立沙箱执行体"
+                      >
+                        <Cpu size={11} />
+                        <span>
+                          {activeWorkers.length > 0
+                            ? `沙箱 · ${activeWorkers.length} 运行中`
+                            : `沙箱 (${groupWorkers.length})`}
+                        </span>
+                        <ChevronDown size={11} />
+                      </button>
+                      {workersOpen && (
+                        <div className="absolute top-full right-0 z-30 mt-1.5 w-[280px] rounded-xl border border-line bg-surface p-1.5 shadow-[0_12px_36px_rgba(0,0,0,0.18)]">
+                          <div className="flex items-center justify-between px-2 py-1 text-[10.5px] font-medium text-fg-faint">
+                            <span>Bot 独立沙箱（点击查看过程与变更）</span>
+                            <span>{groupWorkers.length} 个</span>
+                          </div>
+                          <div className="max-h-[240px] overflow-y-auto">
+                            {groupWorkers.map((w) => {
+                              const bot = w.botId ? botOf.get(w.botId) : undefined;
+                              const selected =
+                                (inspectedBot?.workerId ? inspectedBot.workerId === w.id : false) ||
+                                w.id === collab.openWorkerId;
+                              return (
+                                <button
+                                  type="button"
+                                  key={w.id}
+                                  className={`flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs transition-colors ${
+                                    selected ? "bg-amber-bg text-fg" : "text-fg-muted hover:bg-hover hover:text-fg"
+                                  }`}
+                                  onClick={() => {
+                                    setWorkersOpen(false);
+                                    if (w.botId && bot) {
+                                      inspectBot(w.botId, { workerId: w.id });
+                                    } else {
+                                      setInspectedBot(null);
+                                      void collab.openWorker(w.id);
+                                    }
+                                  }}
+                                >
+                                  <BotAvatar avatar={bot?.avatar} size="sm" />
+                                  <div className="min-w-0 flex-1">
+                                    <div className="truncate font-medium text-fg">{bot?.name ?? w.id}</div>
+                                    <div className="truncate text-[10px] text-fg-faint">
+                                      第 {w.round} 轮 · {w.id}
+                                    </div>
+                                  </div>
+                                  <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${WORKER_STATE_DOT[w.state]}`} />
+                                  <span className="shrink-0 text-[10.5px] text-fg-faint">{WORKER_STATE_LABEL[w.state]}</span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  <button
+                    type="button"
+                    className="inline-flex h-6 shrink-0 items-center gap-1 rounded-full bg-subtle px-2 text-[11px] whitespace-nowrap text-fg-muted hover:bg-hover hover:text-fg"
+                    title={showProgress ? "隐藏任务中间进度条" : "显示任务中间进度条"}
+                    onClick={() => setShowProgress((v) => !v)}
+                  >
+                    {showProgress ? <Eye size={11} /> : <EyeOff size={11} />}
+                    <span>{showProgress ? "进度" : "已隐藏"}</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* 实时编排进度总览条（在消息视图中置顶展示当前进展与各成员步骤） */}
+              {groupView === "messages" && liveProgressSummary && liveProgressSummary.total > 0 && (
+                <div className="border-b border-line bg-subtle/40 px-4 py-2">
+                  <div className="mx-auto flex w-full max-w-[780px] flex-col gap-1.5">
+                    <div className="flex items-center gap-2 text-xs">
+                      {liveProgressSummary.running > 0 ? (
+                        <Loader2 size={13} className="shrink-0 animate-spin text-green" />
+                      ) : liveProgressSummary.failed > 0 ? (
+                        <CircleX size={13} className="shrink-0 text-red" />
+                      ) : (
+                        <CheckCircle2 size={13} className="shrink-0 text-green" />
+                      )}
+                      <span className="font-semibold text-fg">
+                        {liveProgressSummary.running > 0
+                          ? `正在编排执行（${liveProgressSummary.running} 进行中 · ${liveProgressSummary.completed}/${liveProgressSummary.total} 已完成）`
+                          : liveProgressSummary.failed > 0
+                            ? `执行结束（完成 ${liveProgressSummary.completed}/${liveProgressSummary.total} · 失败 ${liveProgressSummary.failed}）`
+                            : `全部执行完成（${liveProgressSummary.completed}/${liveProgressSummary.total}）`}
+                      </span>
+                      <span className="rounded-full bg-surface px-2 py-px text-[10.5px] font-medium text-fg-muted">
+                        {liveProgressSummary.percent}%
+                      </span>
+                      <button
+                        type="button"
+                        className="ml-auto inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[11px] text-fg-muted hover:bg-hover hover:text-fg"
+                        onClick={() => setProgressExpanded((v) => !v)}
+                      >
+                        {progressExpanded ? (
+                          <>
+                            <span>收起</span>
+                            <ChevronUp size={12} />
+                          </>
+                        ) : (
+                          <>
+                            <span>展开明细</span>
+                            <ChevronDown size={12} />
+                          </>
+                        )}
+                      </button>
+                    </div>
+                    <div className="h-1 w-full overflow-hidden rounded-full bg-active">
+                      <div className="flex h-full w-full">
+                        {liveProgressSummary.completed > 0 && (
+                          <div
+                            className="h-full bg-green transition-all duration-300"
+                            style={{ width: `${(liveProgressSummary.completed / liveProgressSummary.total) * 100}%` }}
+                          />
+                        )}
+                        {liveProgressSummary.failed > 0 && (
+                          <div
+                            className="h-full bg-red transition-all duration-300"
+                            style={{ width: `${(liveProgressSummary.failed / liveProgressSummary.total) * 100}%` }}
+                          />
+                        )}
+                        {liveProgressSummary.running > 0 && (
+                          <div
+                            className="h-full animate-pulse bg-accent/70 transition-all duration-300"
+                            style={{ width: `${(liveProgressSummary.running / liveProgressSummary.total) * 100}%` }}
+                          />
+                        )}
+                      </div>
+                    </div>
+                    {progressExpanded && (
+                      <div className="mt-0.5 grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                        {liveProgressSummary.items.map((item) => (
+                          <button
+                            key={item.taskId}
+                            type="button"
+                            className="flex items-center gap-2 rounded-lg bg-surface/80 px-2.5 py-1.5 text-left text-[11.5px] hover:bg-hover"
+                            onClick={() => inspectBot(item.botId)}
+                            title="点击查看该 Bot 独立沙箱的运行过程与思考过程"
+                          >
+                            <BotAvatar avatar={item.avatar} size="sm" />
+                            <span className="max-w-[110px] shrink-0 truncate font-medium text-fg">{item.name}</span>
+                            <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${STATE_DOT[item.status]}`} />
+                            <span className="min-w-0 flex-1 truncate text-fg-muted">
+                              {item.steps.length > 0 ? `[${item.completedSteps}/${item.steps.length}] ` : ""}
+                              {item.currentLabel}
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
                 </div>
               )}
 
@@ -1056,7 +1455,12 @@ export function GroupChatView({ collab, creation, setCreation, projects, approva
                   )}
                   {visibleMessages.map(renderMessage)}
                   {streamingList.map((item) => (
-                    <GroupStreamingMessageCard key={item.streamId} item={item} bot={botOf.get(item.botId)} />
+                    <GroupStreamingMessageCard
+                      key={item.streamId}
+                      item={item}
+                      bot={botOf.get(item.botId)}
+                      onInspectBot={() => inspectBot(item.botId)}
+                    />
                   ))}
                   {runningBots.length > 0 && streamingList.length === 0 && (
                     <div className="mx-auto flex w-full max-w-[780px] flex-wrap items-center gap-1.5 px-1 py-1 text-xs text-fg-muted">
@@ -1174,9 +1578,9 @@ export function GroupChatView({ collab, creation, setCreation, projects, approva
                     }}
                   />
 
-                  <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                  <div className="mt-1.5 flex items-center gap-1.5">
                     {/* 双模式切换胶囊 */}
-                    <div className="inline-flex items-center rounded-full bg-hover/70 p-0.5 text-[11px]">
+                    <div className="inline-flex shrink-0 items-center rounded-full bg-hover/70 p-0.5 text-[11px] whitespace-nowrap">
                       <button
                         type="button"
                         className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 font-medium transition-colors ${
@@ -1218,22 +1622,23 @@ export function GroupChatView({ collab, creation, setCreation, projects, approva
                       </button>
                     </div>
 
-                    {/* 快捷 @ 按钮 */}
-                    {activeBots.slice(0, 5).map((bot) => (
-                      <button
-                        type="button"
-                        key={bot.id}
-                        className="flex h-6 min-w-0 max-w-[160px] items-center gap-1 rounded-full px-2 text-[11px] text-fg-muted hover:bg-hover disabled:opacity-50"
-                        title={`定向 @${bot.name}`}
-                        disabled={disabled}
-                        onClick={() => appendMention(bot.name)}
-                      >
-                        <AtSign size={11} />
-                        <span className="truncate">{bot.name}</span>
-                      </button>
-                    ))}
+                    {/* 快捷 @ 按钮（单行水平滚动，避免多行堆叠） */}
+                    <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
+                      {activeBots.slice(0, 5).map((bot) => (
+                        <button
+                          type="button"
+                          key={bot.id}
+                          className="flex h-6 shrink-0 max-w-[130px] items-center gap-1 rounded-full px-2 text-[11px] whitespace-nowrap text-fg-muted hover:bg-hover disabled:opacity-50"
+                          title={`定向 @${bot.name}`}
+                          disabled={disabled}
+                          onClick={() => appendMention(bot.name)}
+                        >
+                          <AtSign size={11} />
+                          <span className="truncate">{bot.name}</span>
+                        </button>
+                      ))}
+                    </div>
 
-                    <div className="flex-1" />
                     <button
                       type="button"
                       className="flex h-[30px] w-[30px] shrink-0 items-center justify-center rounded-full bg-accent text-accent-contrast hover:opacity-90 disabled:bg-active disabled:text-fg-faint"
@@ -1294,14 +1699,30 @@ export function GroupChatView({ collab, creation, setCreation, projects, approva
         />
       )}
 
-      {collab.openWorkerId && (
+      {inspectedBot && botOf.get(inspectedBot.botId) ? (
+        <BotSandboxDrawer
+          bot={botOf.get(inspectedBot.botId)!}
+          collab={collab}
+          messages={messages}
+          streamingItem={streamingList.find((s) => s.botId === inspectedBot.botId)}
+          botWorkers={groupWorkers.filter((w) => w.botId === inspectedBot.botId)}
+          initialWorkerId={inspectedBot.workerId}
+          focusedMessageId={inspectedBot.messageId}
+          memberStatus={statuses.find((s) => s.botId === inspectedBot.botId)?.status}
+          onClose={() => {
+            setInspectedBot(null);
+            collab.closeWorker();
+          }}
+          onOpenTask={onOpenTask}
+        />
+      ) : collab.openWorkerId ? (
         <WorkerDrawer
           collab={collab}
           workerId={collab.openWorkerId}
           onClose={collab.closeWorker}
           onOpenTask={onOpenTask}
         />
-      )}
+      ) : null}
     </div>
   );
 }

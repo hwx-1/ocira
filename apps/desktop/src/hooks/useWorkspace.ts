@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { AddPersonalModelInput, ExpertConfig, LogicalModel, ModelPoolSnapshot, TaskModelChoice, TaskModelOption, WorktreeDiffResult } from "@myagent/protocol-sdk";
+import type { AddPersonalModelInput, ExpertConfig, LocalSkillView, LogicalModel, ModelPoolSnapshot, TaskModelChoice, TaskModelOption, WorktreeDiffResult } from "@myagent/protocol-sdk";
 import { daemonRpc, type ConnectionState } from "../lib/daemon-rpc";
 import {
   applyTaskEvent,
@@ -33,6 +33,7 @@ export function useWorkspace(enabled: boolean) {
   const [approvals, setApprovals] = useState<ApprovalItem[]>([]);
   const [projects, setProjects] = useState<ProjectInfo[]>([]);
   const [plugins, setPlugins] = useState<PluginInfo[]>([]);
+  const [skills, setSkills] = useState<LocalSkillView[]>([]);
   const [memories, setMemories] = useState<MemoryEntry[]>([]);
   const [computerActions, setComputerActions] = useState<ComputerActionEntry[]>([]);
   const [latestComputerFrame, setLatestComputerFrame] = useState<ComputerFrameSnapshot | null>(null);
@@ -135,6 +136,15 @@ export function useWorkspace(enabled: boolean) {
     setPlugins(list);
   }, []);
 
+  const refreshSkills = useCallback(async (workspace?: string) => {
+    try {
+      const list = await daemonRpc.request<LocalSkillView[]>("skills.list", workspace ? { workspace } : {});
+      if (Array.isArray(list)) setSkills(list);
+    } catch {
+      // 旧版引擎未提供 skills.list 时安静降级，不阻塞工作台加载
+    }
+  }, []);
+
   const refreshMemories = useCallback(async () => {
     const list = await daemonRpc.request<MemoryEntry[]>("memory.list");
     setMemories(list);
@@ -157,12 +167,13 @@ export function useWorkspace(enabled: boolean) {
       refreshApprovals(),
       refreshProjects(),
       refreshPlugins(),
+      refreshSkills(),
       refreshMemories()
     ]);
     const failed = results.find((r) => r.status === "rejected") as PromiseRejectedResult | undefined;
     if (failed) setError(failed.reason instanceof Error ? failed.reason.message : String(failed.reason));
     setLoading(false);
-  }, [refreshTasks, refreshExperts, refreshModels, refreshApprovals, refreshProjects, refreshPlugins, refreshMemories]);
+  }, [refreshTasks, refreshExperts, refreshModels, refreshApprovals, refreshProjects, refreshPlugins, refreshSkills, refreshMemories]);
 
   /** 拉取任务全部历史事件并重建时间线（按 seq 分页拉满，避免超过单页 2000 条被截断；force=true 时强制重建） */
   const ensureDetail = useCallback(async (taskId: string, force = false) => {
@@ -221,11 +232,13 @@ export function useWorkspace(enabled: boolean) {
       }
       if (type === "project.added" || type === "project.removed") {
         void refreshProjects().catch(() => undefined);
+        void refreshSkills().catch(() => undefined);
         return;
       }
-      if (type === "plugin.installed" || type === "plugin.uninstalled") {
+      if (type === "plugin.installed" || type === "plugin.uninstalled" || type === "pluginV2.changed") {
         void refreshPlugins().catch(() => undefined);
         void refreshExperts().catch(() => undefined);
+        void refreshSkills().catch(() => undefined);
         return;
       }
       if (type === "memory.updated") {
@@ -394,7 +407,7 @@ export function useWorkspace(enabled: boolean) {
       unsubEvent();
       window.clearInterval(modelsTimer);
     };
-  }, [enabled, loadBasics, refreshTasks, refreshModels, refreshProjects, refreshPlugins, refreshExperts, refreshMemories]);
+  }, [enabled, loadBasics, refreshTasks, refreshModels, refreshProjects, refreshPlugins, refreshSkills, refreshExperts, refreshMemories]);
 
   const startTask = useCallback(
     async (params: {
@@ -403,6 +416,8 @@ export function useWorkspace(enabled: boolean) {
       /** 附加根：与主目录共同访问的其它本机文件夹（各自独立 Git 仓库，直接访问原目录） */
       extraRoots?: string[];
       expertId?: string;
+      botId?: string;
+      skillIds?: string[];
       preferredModelId?: string;
       modelChoice?: TaskModelChoice;
       isolation?: "local" | "worktree";
@@ -415,6 +430,8 @@ export function useWorkspace(enabled: boolean) {
           workspace: params.workspace,
           extraRoots: params.extraRoots && params.extraRoots.length > 0 ? params.extraRoots : undefined,
           expertId: params.expertId || undefined,
+          botId: params.botId || undefined,
+          skillIds: params.skillIds && params.skillIds.length > 0 ? params.skillIds : undefined,
           preferredModelId: params.preferredModelId || undefined,
           modelChoice: params.modelChoice,
           isolation: params.isolation ?? "local",
@@ -453,7 +470,7 @@ export function useWorkspace(enabled: boolean) {
     async (
       taskId: string,
       prompt: string,
-      options: { expertId?: string; preferredModelId?: string; modelChoice?: TaskModelChoice; attachmentIds: string[] }
+      options: { expertId?: string; botId?: string; skillIds?: string[]; preferredModelId?: string; modelChoice?: TaskModelChoice; attachmentIds: string[] }
     ): Promise<{ queued: boolean; round?: number; position?: number; steered?: boolean }> => {
       const res = await daemonRpc.request<
         Pick<TaskSummary, "modelChoice" | "modelName" | "modelSource"> & {
@@ -469,6 +486,8 @@ export function useWorkspace(enabled: boolean) {
         taskId,
         prompt,
         expertId: options.expertId || undefined,
+        botId: options.botId || undefined,
+        skillIds: options.skillIds && options.skillIds.length > 0 ? options.skillIds : undefined,
         preferredModelId: options.preferredModelId || undefined,
         modelChoice: options.modelChoice,
         attachmentIds: options.attachmentIds
@@ -618,6 +637,7 @@ export function useWorkspace(enabled: boolean) {
     approvals,
     projects,
     plugins,
+    skills,
     memories,
     computerActions,
     latestComputerFrame,
@@ -646,6 +666,7 @@ export function useWorkspace(enabled: boolean) {
     refreshModels,
     refreshProjects,
     refreshPlugins,
+    refreshSkills,
     refreshMemories,
     reload: loadBasics
   };

@@ -112,4 +112,18 @@ describe("createWorkspaceTools 多根", () => {
     expect(res).toMatchObject({ status: "rejected" });
     expect(fs.existsSync(path.join(primary, "rejected.txt"))).toBe(false);
   });
+
+  it("fs.searchCode 兼容相对子目录并拒绝越界路径", async () => {
+    const subDir = path.join(primary, "packages", "sub");
+    fs.mkdirSync(subDir, { recursive: true });
+    const tools = createWorkspaceTools(roots(), "task_test", async () => ({ approved: true }));
+    const res = await tools["fs.searchCode"].execute!(
+      { query: "primary-a", root: "packages/sub" } as never,
+      {} as never
+    );
+    expect(res).toMatchObject({ root: "primary" });
+    await expect(
+      tools["fs.searchCode"].execute!({ query: "secret", root: "../outside" } as never, {} as never)
+    ).rejects.toThrow(/拒绝访问工作区之外的路径/);
+  });
 });

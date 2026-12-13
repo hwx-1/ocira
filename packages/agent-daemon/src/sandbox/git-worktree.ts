@@ -67,6 +67,40 @@ export function worktreeRootOf(repoRoot: string): string {
  * - 分支名来自设置页「Git → 分支命名模板」（{taskId} 占位符），默认 myagent/<taskId>；
  * - worktree 落在设置页「Worktrees → 根目录」或 git 公共目录下的 myagent-worktrees/<taskId>。
  */
+/** 安全软链主仓库已忽略的 node_modules 到 worktree，避免隔离沙箱缺少依赖导致无法跑类型检查/单测 */
+function linkIgnoredNodeModules(repoRoot: string, worktreePath: string): void {
+  const candidates: string[] = ["node_modules"];
+  for (const container of ["apps", "packages"]) {
+    const dir = path.join(repoRoot, container);
+    if (!fs.existsSync(dir)) continue;
+    try {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        candidates.push(path.join(container, entry.name, "node_modules"));
+      }
+    } catch {
+      // 忽略不可读目录
+    }
+  }
+  for (const rel of candidates) {
+    const src = path.join(repoRoot, rel);
+    const dst = path.join(worktreePath, rel);
+    if (!fs.existsSync(src) || fs.existsSync(dst)) continue;
+    if (!fs.existsSync(path.dirname(dst))) continue;
+    try {
+      // 仅当 .gitignore 明确忽略该路径时才软链，防止被 git add -A 提交
+      execFileSync("git", ["check-ignore", "-q", rel], {
+        cwd: repoRoot,
+        stdio: ["ignore", "ignore", "ignore"],
+        timeout: 5_000
+      });
+      fs.symlinkSync(src, dst, "dir");
+    } catch {
+      // 非忽略目录或软链失败时静默跳过
+    }
+  }
+}
+
 export function createWorktree(workspacePath: string, taskId: string): WorktreeInfo {
   if (!fs.existsSync(workspacePath)) {
     throw new Error(`项目目录不存在: ${workspacePath}`);
@@ -88,6 +122,7 @@ export function createWorktree(workspacePath: string, taskId: string): WorktreeI
 
   fs.mkdirSync(path.dirname(worktreePath), { recursive: true });
   git(repoRoot, ["worktree", "add", "-b", branch, worktreePath, baseRef]);
+  linkIgnoredNodeModules(repoRoot, worktreePath);
   return { worktreePath, branch, baseRef, repoRoot };
 }
 

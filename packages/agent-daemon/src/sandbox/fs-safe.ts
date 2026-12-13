@@ -147,16 +147,40 @@ export function createWorkspaceTools(
     }),
 
     "fs.searchCode": tool({
-      description: "在项目工作区内搜索关键词或函数定义",
+      description: "在项目工作区内搜索关键词或函数定义（可选 dir 指定相对子目录）",
       parameters: z.object({
         query: z.string().describe("要搜索的字符串或正则表达式"),
+        dir: z.string().optional().describe("可选：相对于根目录的子目录路径，如 packages/agent-daemon/src"),
         root: rootParam
       }),
-      execute: async ({ query, root }) => {
-        const { root: entry } = resolveSafePathInRoots(roots, root, ".");
+      execute: async ({ query, dir, root }) => {
+        let entry: { name: string; path: string };
+        let searchRelDir = dir?.trim() || "";
         try {
-          const out = execFileSync("git", ["grep", "-n", "-I", query], { cwd: entry.path, encoding: "utf8" });
-          return { root: entry.name, matches: out.split("\n").slice(0, 40).join("\n") || "未找到匹配项" };
+          entry = resolveSafePathInRoots(roots, root, ".").root;
+        } catch (err) {
+          // 兼容模型把相对子目录误填进 root 参数（例如 root: "packages/agent-daemon/src/db"）
+          if (root?.trim() && !path.isAbsolute(root.trim())) {
+            const sub = resolveSafePathInRoots(roots, undefined, root.trim());
+            entry = sub.root;
+            searchRelDir = path.relative(entry.path, sub.fullPath) || ".";
+          } else {
+            throw err;
+          }
+        }
+        let targetRel = "";
+        if (searchRelDir && searchRelDir !== ".") {
+          const resolvedSub = resolveSafePathInRoots(roots, entry.name, searchRelDir);
+          if (!fs.existsSync(resolvedSub.fullPath)) {
+            return { root: entry.name, matches: `目录不存在: ${searchRelDir}` };
+          }
+          targetRel = path.relative(entry.path, resolvedSub.fullPath);
+        }
+        try {
+          const args = ["grep", "-n", "-I", "--", query];
+          if (targetRel) args.push("--", targetRel);
+          const out = execFileSync("git", args, { cwd: entry.path, encoding: "utf8" });
+          return { root: entry.name, matches: out.split("\n").slice(0, 60).join("\n") || "未找到匹配项" };
         } catch {
           return { root: entry.name, matches: "未找到匹配项或当前目录非 Git 仓库" };
         }

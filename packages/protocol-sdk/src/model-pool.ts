@@ -243,10 +243,14 @@ export const ChatSendInputSchema = z.object({
   strict: z.boolean().default(false),
   /** 续接已有会话；缺省时 daemon 新建会话并在结果中返回 sessionId */
   sessionId: z.string().optional(),
-  /** 用户显式选择或 @ / 召唤的专家 ID；缺省时走默认普通对话，不注入任何专家提示词 */
+  /** 用户显式选择绑定的专家 ID；缺省时走默认普通对话，不注入任何专家提示词 */
   expertId: z.string().min(1).optional(),
   /** Bot 对话拥有独立会话；普通对话省略。 */
   botId: z.string().min(1).optional(),
+  /** 通过 @ 单轮召唤的 Bot ID（不改变会话归属，仅本轮采用该 Bot 身份与记忆作答）。 */
+  summonedBotId: z.string().min(1).optional(),
+  /** 通过 / 单轮召唤的本机 Skill ID 或名称列表（本轮注入对应 SKILL.md 规范）。 */
+  skillIds: z.array(z.string().min(1)).max(12).optional(),
   /** 客户端用来识别早于 RPC 响应到达的流事件。 */
   requestId: z.string().min(1).max(128).optional(),
   /** 显式重试上一条未收到回复的用户消息，复用已落库的该条消息而不重复写入。 */

@@ -486,22 +486,111 @@ export function loadBotPrompt(bot: BotRow, options: {
   });
 }
 
-export function buildBotGroupContext(groupId: string): string {
-  const recent = daemonDb
-    .getGroupMessages(groupId, 80)
-    .filter((message) => message.kind === "text" || message.kind === "result")
-    .slice(-16);
-  if (!recent.length) return "";
-  const names = new Map(daemonDb.listBots().map((bot) => [bot.id, bot.name]));
-  const lines = recent.map((message) => {
-    const author = message.sender === "user" ? "用户" : names.get(message.botId ?? "") ?? "系统";
-    if (message.kind === "result") {
-      const resultText = typeof message.meta?.result === "string" ? message.meta.result : message.content;
-      return `- ${author}（任务结果）：${resultText.slice(0, 320)}`;
+function describeProjectWorkspace(projectPath?: string): string {
+  if (!projectPath || !fs.existsSync(projectPath)) return "";
+  try {
+    const topEntries = fs
+      .readdirSync(projectPath, { withFileTypes: true })
+      .filter((e) => !e.name.startsWith(".") && e.name !== "node_modules" && e.name !== "dist" && e.name !== "build")
+      .map((e) => (e.isDirectory() ? `${e.name}/` : e.name))
+      .slice(0, 24);
+    const subModules: string[] = [];
+    for (const dirName of ["apps", "packages"]) {
+      const full = path.join(projectPath, dirName);
+      if (!fs.existsSync(full)) continue;
+      try {
+        for (const sub of fs.readdirSync(full, { withFileTypes: true })) {
+          if (sub.isDirectory() && !sub.name.startsWith(".")) {
+            subModules.push(`${dirName}/${sub.name}`);
+          }
+        }
+      } catch {
+        // 忽略不可读子目录
+      }
     }
-    return `- ${author}：${message.content.slice(0, 260)}`;
-  });
-  return `【群聊上下文（最近发言与任务结果）】\n${clip(lines.join("\n"), 4200)}`;
+    const pkgPath = path.join(projectPath, "package.json");
+    let pkgHint = "";
+    if (fs.existsSync(pkgPath)) {
+      try {
+        const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8")) as { name?: string; packageManager?: string; scripts?: Record<string, string> };
+        const scriptNames = Object.keys(pkg.scripts ?? {}).slice(0, 8).join(", ");
+        pkgHint = [pkg.name ? `项目名：${pkg.name}` : "", pkg.packageManager ? `包管理：${pkg.packageManager}` : "", scriptNames ? `脚本：${scriptNames}` : ""]
+          .filter(Boolean)
+          .join(" · ");
+      } catch {
+        // 忽略解析异常
+      }
+    }
+    const lines = [
+      `【当前项目工作区概览】`,
+      `- 工作区路径：${projectPath}`,
+      pkgHint ? `- 项目信息：${pkgHint}` : "",
+      topEntries.length ? `- 顶层目录/文件：${topEntries.join(", ")}` : "",
+      subModules.length ? `- Monorepo 模块：${subModules.join(", ")}` : "",
+      `- 重要提醒：所有方案与代码改动必须严格基于上述真实项目结构，禁止编造不存在的目录、接口或技术栈。`
+    ].filter(Boolean);
+    return lines.join("\n");
+  } catch {
+    return "";
+  }
+}
+
+export function buildBotGroupContext(groupId: string, projectPath?: string): string {
+  const allRecent = daemonDb.getGroupMessages(groupId, 100);
+  const names = new Map(daemonDb.listBots().map((bot) => [bot.id, bot.name]));
+
+  const sections: string[] = [];
+  const wsSummary = describeProjectWorkspace(projectPath);
+  if (wsSummary) sections.push(wsSummary);
+
+  // 汇总最近沙箱工作树分支与变更文件，便于其他 Bot 衔接
+  const branchNotes: string[] = [];
+  const seenBranches = new Set<string>();
+  for (let i = allRecent.length - 1; i >= 0 && branchNotes.length < 6; i--) {
+    const m = allRecent[i];
+    const branch = typeof m.meta?.branch === "string" ? m.meta.branch : "";
+    if (!branch || seenBranches.has(branch)) continue;
+    seenBranches.add(branch);
+    const author = names.get(m.botId ?? "") ?? "Bot";
+    const changed = typeof m.meta?.changedFiles === "number" ? `（改动 ${m.meta.changedFiles} 个文件）` : "";
+    branchNotes.push(`- ${author} → 分支 \`${branch}\`${changed}`);
+  }
+  if (branchNotes.length > 0) {
+    sections.push(`【最近沙箱工作树产出】\n${branchNotes.reverse().join("\n")}`);
+  }
+
+  // 过滤系统批次容器卡片，只保留真实对话与任务结论，最近 8 条高保真保留（不截断架构契约）
+  const dialogue = allRecent
+    .filter((message) => {
+      if (message.kind === "result") return true;
+      if (message.kind === "text") {
+        if (message.sender === "system" && message.meta?.taskSessionBatch === true) return false;
+        return true;
+      }
+      return false;
+    })
+    .slice(-24);
+
+  if (dialogue.length > 0) {
+    const fullStart = Math.max(0, dialogue.length - 8);
+    const lines = dialogue.map((message, idx) => {
+      const limit = idx >= fullStart ? 2400 : 500;
+      const author = message.sender === "user" ? "用户" : names.get(message.botId ?? "") ?? "系统";
+      if (message.kind === "result") {
+        const resultText =
+          typeof message.meta?.result === "string" && message.meta.result.trim()
+            ? message.meta.result
+            : typeof message.meta?.error === "string" && message.meta.error.trim()
+              ? `执行失败：${message.meta.error}`
+              : message.content;
+        return `### ${author}（沙箱执行结论）\n${clip(resultText.trim(), limit)}`;
+      }
+      return `### ${author}\n${clip(message.content.trim(), limit)}`;
+    });
+    sections.push(`【群聊上下文（保留完整近期契约与结论）】\n${clip(lines.join("\n\n"), 18000)}`);
+  }
+
+  return sections.join("\n\n");
 }
 
 export function buildExternalEventBlock(event: {
