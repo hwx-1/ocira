@@ -8,6 +8,13 @@ export type BotFileKind = "SOUL.md" | "MEMORY.md";
 export type BotTriggerType = "manual" | "schedule" | "webhook";
 export type BotTemplateCategory = "coding" | "releases" | "support" | "planning" | "ops" | "personal";
 
+/** 只有手动选择的专家参与执行。旧版默认值只用于提示用户恢复，不参与路由。 */
+export interface BotExpertSelection {
+  expertId: string | null;
+  expertBinding?: "none" | "manual" | "legacy";
+  legacyExpertId?: string | null;
+}
+
 /** 新建 Bot 首次对话的系统启动消息前缀；UI 会将其渲染为友好的初始化提示条。 */
 export const BOT_CREATED_KICKOFF = "MyAgent: you were just created. Start your first-run setup.";
 
@@ -50,7 +57,6 @@ export interface BotTemplate {
   firstChat: string;
   avatar: string;
   accentColor: string;
-  expertId: string;
   watches: string;
   does: string;
   reports: string;
@@ -82,13 +88,12 @@ export interface BotMemoryTopicView {
  * 可安全分享/迁移的 Bot 配置包。
  * 绝不包含私人 MEMORY.md、memory/*、Webhook Token/签名密钥或本机绝对路径。
  */
-export interface BotPackageBundle {
+export interface BotPackageBundle extends BotExpertSelection {
   version: 1;
   exportedAt: number;
   name: string;
   avatar: string;
   accentColor?: string | null;
-  expertId: string;
   persona: string;
   approvalMode: BotApprovalMode;
   soul: string;
@@ -265,12 +270,11 @@ export interface BotWebhookFilter {
   rules?: BotEventFilterRule[];
 }
 
-export interface BotInfo {
+export interface BotInfo extends BotExpertSelection {
   id: string;
   name: string;
   avatar: string;
-  expertId: string;
-  /** 兼容旧版：同时作为 SOUL 的补充设定注入 */
+  /** 角色与职责摘要。SOUL.md 保存完整设定，描述本身不授权工具。 */
   persona: string;
   preferredModelId: string | null;
   /** Bot 文件目录（绝对路径） */
@@ -366,7 +370,8 @@ export interface BotWebhookResult {
 export interface CreateBotInput {
   name: string;
   avatar?: string;
-  expertId: string;
+  /** 省略或 null 时按 Bot 自己的职责执行，模板不绑定专家。 */
+  expertId?: string | null;
   persona?: string;
   preferredModelId?: string;
   projectPath?: string | null;
@@ -392,7 +397,8 @@ export interface UpdateBotInput {
   botId: string;
   name?: string;
   avatar?: string;
-  expertId?: string;
+  /** 省略保留原绑定，传 null 解除绑定。 */
+  expertId?: string | null;
   persona?: string;
   preferredModelId?: string | null;
   projectPath?: string | null;

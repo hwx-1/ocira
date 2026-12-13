@@ -65,7 +65,7 @@ export function BotInspector({
     let cancelled = false;
     setLoadingFile(true);
     void daemonRpc
-      .request<{ content: string }>("bot.getFile", { botId: bot.id, file: activeFile })
+      .request<{ content: string }>("bot.files.get", { botId: bot.id, file: activeFile })
       .then((res) => {
         if (!cancelled) setFileContent(res.content ?? "");
       })
@@ -78,7 +78,7 @@ export function BotInspector({
     return () => {
       cancelled = true;
     };
-  }, [tab, activeFile, bot.id]);
+  }, [tab, activeFile, bot.id, bot.updatedAt]);
 
   return (
     <aside className="hidden w-[296px] shrink-0 flex-col bg-sidebar xl:flex">
@@ -332,7 +332,7 @@ export function BotInspector({
               onClick={onManage}
               className="w-full rounded-xl bg-surface py-1.5 text-[11.5px] font-medium text-fg-muted hover:bg-hover hover:text-fg"
             >
-              {isEn ? "Edit memory & skills" : "编辑完整记忆与技能"}
+              {isEn ? "Edit role, memory and skills" : "编辑职责、记忆与技能"}
             </button>
           </div>
         )}

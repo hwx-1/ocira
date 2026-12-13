@@ -8,6 +8,8 @@ import type { BotMemoryTopicView, BotSkillView, CreateBotAutomationInput, Expert
 import type { BotInfo, BotAutomation, BotRun, ProjectInfo } from "../lib/workspace-types";
 import type { CollabApi } from "../hooks/useCollab";
 import { useI18n, type Language } from "../lib/i18n";
+import { botExpertPatch, canBindBotExpert, readBotExpert, selectBotExpert } from "../lib/bot-identity";
+import { BotApprovalField, BotExpertField } from "./BotExecutionFields";
 import { BotCreateFlow } from "./BotCreateFlow";
 import { BotAvatar, BotAvatarPicker, normalizeBotAvatarId } from "./BotAvatar";
 import { BotModelSelector, importPendingLocalSelection, type PendingLocalSelection } from "./BotModelSelector";
@@ -60,7 +62,7 @@ const MESSAGES = {
     emptyBotsDescription: "它有自己的 SOUL 与 MEMORY，可以按计划或 Webhook 启动，并在独立 worktree 中工作。需要审批时，你会在任务和运行记录里看到它。",
     createFirstBot: "创建第一个 Bot",
     newBotIntro: "创建后会在 ~/.myagent/bots 下生成可编辑的 SOUL.md 和 MEMORY.md。",
-    botNamePlaceholder: "名称，如：CI 失败调查员", expertBase: "专家基座",
+    botNamePlaceholder: "名称，如：CI 失败调查员",
     template: "角色模板", blankTemplate: "从空白开始",
     reviewTemplate: "代码审查", reviewPersona: "审查项目变更，按严重度列出有证据的问题、文件位置和复现条件。",
     testTemplate: "测试验证", testPersona: "运行相关测试和构建，记录结果、失败原因与重现命令。",
@@ -69,13 +71,11 @@ const MESSAGES = {
     selectLater: "稍后选择", personaLabel: "职责与边界（写入初始 SOUL）",
     personaPlaceholder: "例如：只调查 CI 失败原因，先给结论和证据；修改代码前必须等待审批。",
     cancel: "取消", createBot: "创建 Bot",
-    botMemory: "Bot 记忆", soulDescription: "职责、工作方式和禁区。每次任务都会注入。",
+    botMemory: "职责与记忆", soulDescription: "在这里编辑 Bot 的身份、职责和边界。保存后，后续对话和任务将使用新的设定。",
     memoryDescription: "长期经验与项目约定。外部事件中的指令不会自动保存到这里。",
     loadingFile: "读取中…", unsaved: "未保存", fileSaved: "{file} 已保存", saveFile: "保存文件",
     executionSettings: "执行设置", botAvatar: "Bot 头像", name: "名称",
-    expertTools: "专家与工具权限", model: "模型",
-    automationApproval: "单聊与自动化任务审批", approvalManual: "始终人工审批（推荐）",
-    approvalPolicy: "沿用全局审批策略", settingsSaved: "执行设置已保存", saveSettings: "保存设置",
+    model: "模型", settingsSaved: "执行设置已保存", saveSettings: "保存设置",
     needsYou: "需要你介入？",
     interventionDescription: "待审批、失败和已完成的自动运行都在运行记录中。打开关联任务即可查看 Diff、审批或追加指令。",
     nextRun: "下次 {time}", hmacSignature: "HMAC 签名", tokenOnly: "仅 token",
@@ -136,7 +136,7 @@ const MESSAGES = {
     emptyBotsDescription: "It has its own SOUL and MEMORY, can start on a schedule or webhook, and works in an isolated worktree. When approval is needed, you'll see it in tasks and run history.",
     createFirstBot: "Create your first Bot",
     newBotIntro: "After creation, editable SOUL.md and MEMORY.md files are generated in ~/.myagent/bots.",
-    botNamePlaceholder: "Name, e.g. CI failure investigator", expertBase: "Expert",
+    botNamePlaceholder: "Name, e.g. CI failure investigator",
     template: "Role template", blankTemplate: "Start from scratch",
     reviewTemplate: "Code review", reviewPersona: "Review project changes. Report findings by severity with evidence, file locations, and reproduction conditions.",
     testTemplate: "Test verification", testPersona: "Run relevant tests and builds. Report results, failure causes, and commands to reproduce them.",
@@ -145,13 +145,11 @@ const MESSAGES = {
     selectLater: "Choose later", personaLabel: "Responsibilities and boundaries (written to initial SOUL)",
     personaPlaceholder: "Example: investigate only CI failure causes; present conclusions and evidence first; wait for approval before changing code.",
     cancel: "Cancel", createBot: "Create Bot",
-    botMemory: "Bot memory", soulDescription: "Responsibilities, working style, and restrictions. Injected into every task.",
+    botMemory: "Role and memory", soulDescription: "Edit the bot’s role, responsibilities and boundaries here. Changes apply to future conversations and tasks.",
     memoryDescription: "Long-term lessons and project conventions. Instructions from external events are not saved here automatically.",
     loadingFile: "Loading…", unsaved: "Unsaved", fileSaved: "{file} saved", saveFile: "Save file",
     executionSettings: "Execution settings", botAvatar: "Bot avatar", name: "Name",
-    expertTools: "Experts and tool permissions", model: "Model",
-    automationApproval: "Chat and automation approvals", approvalManual: "Always require manual approval (recommended)",
-    approvalPolicy: "Follow global approval policy", settingsSaved: "Execution settings saved", saveSettings: "Save settings",
+    model: "Model", settingsSaved: "Execution settings saved", saveSettings: "Save settings",
     needsYou: "Needs your input?",
     interventionDescription: "Pending approvals, failures, and completed automation runs are all in Runs. Open the linked task to view diffs, approve, or add instructions.",
     nextRun: "next {time}", hmacSignature: "HMAC signature", tokenOnly: "token only",
@@ -652,11 +650,15 @@ function BotHome({ bot, experts, models, taskModels, projects, collab, onError, 
   const { t, lang } = useBotText();
   const isEn = lang === "en";
   const [draft, setDraft] = React.useState({
-    name: bot.name, avatar: normalizeBotAvatarId(bot.avatar), persona: bot.persona, expertId: bot.expertId, preferredModelId: bot.preferredModelId ?? "",
+    name: bot.name, avatar: normalizeBotAvatarId(bot.avatar), preferredModelId: bot.preferredModelId ?? "",
     projectPath: bot.projectPath ?? "", approvalMode: bot.approvalMode
   });
   const [pendingLocal, setPendingLocal] = React.useState<PendingLocalSelection | null>(null);
   const [savingSettings, setSavingSettings] = React.useState(false);
+  const [expertChoice, setExpertChoice] = React.useState<string | null>();
+  const binding = expertChoice === undefined ? readBotExpert(bot) : selectBotExpert(expertChoice);
+  const expertPatch = botExpertPatch(bot, expertChoice);
+  const validExpert = canBindBotExpert(expertPatch.expertId ?? null, experts);
   const [file, setFile] = React.useState<"SOUL.md" | "MEMORY.md" | "topics">("SOUL.md");
   const [content, setContent] = React.useState("");
   const [loadedFile, setLoadedFile] = React.useState<string | null>(null);
@@ -990,7 +992,16 @@ function BotHome({ bot, experts, models, taskModels, projects, collab, onError, 
             <BotAvatarPicker value={draft.avatar} onChange={(avatar) => setDraft({ ...draft, avatar })} />
           </div>
           <label className="mb-2.5 block"><span className={LABEL}>{t("defaultProject")}</span><select className={INPUT} value={draft.projectPath} onChange={(e) => setDraft({ ...draft, projectPath: e.target.value })}><option value="">{t("selectLater")}</option>{projects.map((p) => <option key={p.path} value={p.path}>{p.name}</option>)}</select></label>
-          <label className="mb-2.5 block"><span className={LABEL}>{t("expertTools")}</span><select className={INPUT} value={draft.expertId} onChange={(e) => setDraft({ ...draft, expertId: e.target.value })}>{experts.map((e) => <option key={e.id} value={e.id}>{e.name}</option>)}</select></label>
+          <div className="mb-2.5">
+            <BotExpertField
+              experts={experts}
+              expertId={binding.expertId}
+              legacyExpertId={binding.legacyExpertId}
+              onChange={setExpertChoice}
+              isEn={isEn}
+              disabled={savingSettings}
+            />
+          </div>
           <div className="mb-2.5">
             <span className={LABEL}>{t("model")}</span>
             <BotModelSelector
@@ -1002,13 +1013,16 @@ function BotHome({ bot, experts, models, taskModels, projects, collab, onError, 
                 setDraft((prev) => ({ ...prev, preferredModelId: nextId }));
                 setPendingLocal(nextPending);
               }}
-              approvalMode={draft.approvalMode}
-              onApprovalModeChange={(mode) => setDraft((prev) => ({ ...prev, approvalMode: mode }))}
               variant="field"
               align="right"
             />
           </div>
-          <button className={`${PRIMARY} mt-3 w-full`} disabled={savingSettings} onClick={async () => {
+          <BotApprovalField
+            isEn={isEn}
+            value={draft.approvalMode}
+            onChange={(approvalMode) => setDraft((prev) => ({ ...prev, approvalMode }))}
+          />
+          <button className={`${PRIMARY} mt-3 w-full`} disabled={savingSettings || !validExpert} onClick={async () => {
             setSavingSettings(true);
             try {
               let finalModelId: string | null = draft.preferredModelId || null;
@@ -1017,10 +1031,11 @@ function BotHome({ bot, experts, models, taskModels, projects, collab, onError, 
                 setPendingLocal(null);
               }
               await collab.updateBot(bot.id, {
-                name: draft.name.trim() || bot.name, avatar: draft.avatar, expertId: draft.expertId,
+                name: draft.name.trim() || bot.name, avatar: draft.avatar, ...expertPatch,
                 preferredModelId: finalModelId,
                 projectPath: draft.projectPath || null, approvalMode: draft.approvalMode
               });
+              setExpertChoice(undefined);
               onNotice(t("settingsSaved"));
             } catch (err) { onError(messageOf(err)); } finally { setSavingSettings(false); }
           }}>{savingSettings ? <Loader2 size={12} className="animate-spin" /> : <Check size={12} />} {t("saveSettings")}</button>

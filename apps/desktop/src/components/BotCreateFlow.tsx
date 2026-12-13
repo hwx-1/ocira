@@ -3,10 +3,8 @@ import {
   ArrowLeft,
   BookOpen,
   Check,
-  ChevronDown,
   Clock3,
   Folder,
-  Laptop,
   Loader2,
   MessageSquare,
   Pencil,
@@ -31,6 +29,8 @@ import type {
 } from "@myagent/protocol-sdk";
 import type { ProjectInfo } from "../lib/workspace-types";
 import { useI18n } from "../lib/i18n";
+import { botRoleInput, canBindBotExpert, initialBotRole, readBotExpert, selectBotExpert } from "../lib/bot-identity";
+import { BotApprovalField, BotExpertField } from "./BotExecutionFields";
 import { BotAvatar, BotAvatarPicker, MASCOT_AVATAR_IDS, normalizeBotAvatarId } from "./BotAvatar";
 import {
   BotModelSelector,
@@ -130,6 +130,7 @@ export function BotCreateFlow({
   if (step === "import") {
     return (
       <BotImportStudio
+        experts={experts}
         projects={projects}
         busy={busy}
         isEn={isEn}
@@ -415,14 +416,6 @@ function BotTemplatesBrowser({
   );
 }
 
-/**
- * Orca 风格紧凑「新建 bot」卡片：
- * - 柔和浅蓝/主题色顶部微光
- * - 可点击头像（带右下角编辑小图标，弹出浮层选头像与色带）+ 无边框大号名称输入
- * - 单一清爽的职责描述文本框
- * - 并排双列选择器：「电脑（运行环境/专家基座）」|「智能体（Orca 三栏模型/引擎选择器）」
- * - 轻量级「+ 关联项目」胶囊选择器（零原生 <select>）
- */
 function BotCreateStudio({
   template,
   seedName,
@@ -452,11 +445,6 @@ function BotCreateStudio({
   onCancel: () => void;
   onSubmit: (input: CreateBotInput, options: { startFirstRun: boolean }) => Promise<void> | void;
 }) {
-  const defaultExpertId =
-    (template && experts.some((e) => e.id === template.expertId) ? template.expertId : null) ??
-    experts.find((e) => e.id === "expert-general-assistant")?.id ??
-    experts[0]?.id ??
-    "expert-general-assistant";
   const defaultAvatar = template?.avatar
     ? normalizeBotAvatarId(template.avatar)
     : MASCOT_AVATAR_IDS[existingBotCount % MASCOT_AVATAR_IDS.length];
@@ -464,16 +452,14 @@ function BotCreateStudio({
   const [name, setName] = useState(template?.name ?? seedName);
   const [avatar, setAvatar] = useState(defaultAvatar);
   const [accentColor, setAccentColor] = useState(template?.accentColor ?? ACCENT_COLORS[0]);
-  const [persona, setPersona] = useState(
-    template ? [template.line, template.does].filter(Boolean).join("\n") : ""
-  );
+  const [persona, setPersona] = useState(() => initialBotRole(template));
   const [keptSkills, setKeptSkills] = useState<Set<string>>(
     () => new Set(template?.skills.map((s) => s.id) ?? [])
   );
   const [createSchedules, setCreateSchedules] = useState(Boolean(template?.schedules.length));
   const [createEvents, setCreateEvents] = useState(false);
 
-  const [expertId, setExpertId] = useState(defaultExpertId);
+  const [expertId, setExpertId] = useState<string | null>(null);
   const [preferredModelId, setPreferredModelId] = useState("");
   const [pendingLocal, setPendingLocal] = useState<PendingLocalSelection | null>(null);
   const [reasoningEffort, setReasoningEffort] = useState<ReasoningEffort>("default");
@@ -482,26 +468,22 @@ function BotCreateStudio({
   const [startFirstRun, setStartFirstRun] = useState(true);
 
   const [avatarMenuOpen, setAvatarMenuOpen] = useState(false);
-  const [envMenuOpen, setEnvMenuOpen] = useState(false);
   const [projectMenuOpen, setProjectMenuOpen] = useState(false);
   const [localImportError, setLocalImportError] = useState<string | null>(null);
   const [importingLocal, setImportingLocal] = useState(false);
 
   const avatarWrapRef = useRef<HTMLDivElement>(null);
-  const envWrapRef = useRef<HTMLDivElement>(null);
   const projectWrapRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     const onDown = (e: MouseEvent) => {
       const target = e.target as Node;
       if (avatarWrapRef.current && !avatarWrapRef.current.contains(target)) setAvatarMenuOpen(false);
-      if (envWrapRef.current && !envWrapRef.current.contains(target)) setEnvMenuOpen(false);
       if (projectWrapRef.current && !projectWrapRef.current.contains(target)) setProjectMenuOpen(false);
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         setAvatarMenuOpen(false);
-        setEnvMenuOpen(false);
         setProjectMenuOpen(false);
       }
     };
@@ -522,12 +504,12 @@ function BotCreateStudio({
     });
   };
 
-  const selectedExpert = experts.find((e) => e.id === expertId);
+  const validExpert = canBindBotExpert(expertId, experts);
   const selectedProject = projects.find((p) => p.path === projectPath);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!name.trim() || !expertId || busy || importingLocal) return;
+    if (!name.trim() || !validExpert || busy || importingLocal) return;
     setLocalImportError(null);
     let finalModelId = preferredModelId || undefined;
     if (pendingLocal && !pendingLocal.imported) {
@@ -548,14 +530,11 @@ function BotCreateStudio({
         avatar,
         accentColor,
         expertId,
-        persona: persona.trim(),
+        ...botRoleInput(template, persona),
         preferredModelId: finalModelId,
         projectPath: projectPath || null,
         approvalMode,
         templateId: template?.id ?? null,
-        watches: template?.watches,
-        does: template?.does,
-        reports: template?.reports,
         keepSkills: template ? [...keptSkills] : undefined,
         createSchedules: template ? createSchedules : undefined,
         createEvents: template ? createEvents : undefined
@@ -673,19 +652,19 @@ function BotCreateStudio({
           />
         </div>
 
-        {/* 职责描述框（写入初始 SOUL.md） */}
-        <textarea
-          rows={4}
-          maxLength={2000}
-          value={persona}
-          onChange={(e) => setPersona(e.target.value)}
-          placeholder={
-            isEn
-              ? "Who it is and what it does"
-              : "它是谁，负责做什么"
-          }
-          className="min-h-[112px] w-full resize-none rounded-xl border border-line-strong/75 bg-surface px-3.5 py-3 text-[13px] leading-relaxed text-fg outline-none transition-colors placeholder:text-fg-faint focus:border-line-strong"
-        />
+        <label className="block">
+          <span className="mb-1.5 block text-[11.5px] font-medium text-fg-muted">
+            {isEn ? "Role and boundaries · SOUL.md" : "职责与边界 · SOUL.md"}
+          </span>
+          <textarea
+            rows={4}
+            maxLength={2000}
+            value={persona}
+            onChange={(e) => setPersona(e.target.value)}
+            placeholder={isEn ? "What should this bot do, and where should it stop?" : "它负责什么、怎样交付、哪些事情需要先问你？"}
+            className="block min-h-[112px] w-full resize-y rounded-xl border border-line-strong/75 bg-surface px-3.5 py-3 text-[13px] leading-relaxed text-fg outline-none transition-colors placeholder:text-fg-faint focus:border-line-strong"
+          />
+        </label>
 
         {/* 模板附带能力精简胶囊（仅从模板进入时显示） */}
         {template && (template.skills.length > 0 || template.schedules.length > 0 || template.events.length > 0) && (
@@ -738,55 +717,18 @@ function BotCreateStudio({
           </div>
         )}
 
-        {/* 并排双列选择器：电脑（运行环境 + 专家能力）| 智能体（Orca 多栏选择器） */}
-        <div className="grid grid-cols-2 gap-3">
-          <div className="relative" ref={envWrapRef}>
-            <div className="mb-1.5 text-[11.5px] font-medium text-fg-muted">
-              {isEn ? "Computer" : "电脑"}
-            </div>
-            <button
-              type="button"
-              onClick={() => setEnvMenuOpen((v) => !v)}
-              className={`flex h-9 w-full items-center justify-between gap-2 rounded-xl border bg-surface px-3 text-[12.5px] text-fg transition-colors ${
-                envMenuOpen ? "border-line-strong ring-2 ring-fg/5" : "border-line-strong/80 hover:border-line-strong"
-              }`}
-            >
-              <span className="flex min-w-0 items-center gap-2">
-                <Laptop size={14} className="shrink-0 text-fg-muted" />
-                <span className="truncate">{isEn ? "Local Mac" : "本地 Mac"}</span>
-              </span>
-              <ChevronDown size={13} className={`shrink-0 text-fg-faint transition-transform ${envMenuOpen ? "rotate-180" : ""}`} />
-            </button>
-            {envMenuOpen && (
-              <div className="absolute top-[calc(100%+6px)] left-0 z-[200] w-[260px] rounded-xl border border-line-strong bg-surface p-1.5 shadow-[0_14px_40px_rgba(0,0,0,0.14)]">
-                <div className="px-2 py-1 text-[10.5px] font-medium text-fg-faint">
-                  {isEn ? "Local runtime · Expert base" : "本机运行 · 专家能力基座"}
-                </div>
-                <div className="max-h-[210px] space-y-0.5 overflow-y-auto">
-                  {experts.map((ex) => (
-                    <button
-                      key={ex.id}
-                      type="button"
-                      onClick={() => {
-                        setExpertId(ex.id);
-                        setEnvMenuOpen(false);
-                      }}
-                      className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] transition-colors ${
-                        ex.id === expertId ? "bg-active font-medium text-fg" : "text-fg-muted hover:bg-hover hover:text-fg"
-                      }`}
-                    >
-                      <span className="truncate">{ex.name}</span>
-                      {ex.id === expertId && <Check size={12} className="shrink-0 text-fg" />}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            )}
-          </div>
+        <BotExpertField
+          experts={experts}
+          expertId={expertId}
+          onChange={setExpertId}
+          isEn={isEn}
+          disabled={busy || importingLocal}
+        />
 
-          <div>
+        <div className="grid grid-cols-2 gap-3">
+          <div className="min-w-0">
             <div className="mb-1.5 text-[11.5px] font-medium text-fg-muted">
-              {isEn ? "Agent" : "智能体"}
+              {isEn ? "Model" : "模型"}
             </div>
             <BotModelSelector
               value={preferredModelId}
@@ -800,12 +742,11 @@ function BotCreateStudio({
               }}
               reasoningEffort={reasoningEffort}
               onReasoningEffortChange={setReasoningEffort}
-              approvalMode={approvalMode}
-              onApprovalModeChange={setApprovalMode}
               variant="field"
-              align="right"
+              align="left"
             />
           </div>
+          <BotApprovalField isEn={isEn} value={approvalMode} onChange={setApprovalMode} />
         </div>
 
         {localImportError && (
@@ -868,12 +809,6 @@ function BotCreateStudio({
               </div>
             )}
           </div>
-
-          {selectedExpert && selectedExpert.id !== "expert-general-assistant" && (
-            <span className="inline-flex h-7 items-center rounded-full bg-subtle px-2.5 text-[11px] text-fg-muted">
-              {selectedExpert.name}
-            </span>
-          )}
         </div>
 
         {/* 底栏 */}
@@ -906,7 +841,7 @@ function BotCreateStudio({
 
           <button
             type="submit"
-            disabled={busy || importingLocal || !name.trim()}
+            disabled={busy || importingLocal || !name.trim() || !validExpert}
             className={PRIMARY}
           >
             {importingLocal || busy ? <Loader2 size={13} className="animate-spin" /> : <Sparkles size={13} />}
@@ -923,6 +858,7 @@ function BotCreateStudio({
 }
 
 function BotImportStudio({
+  experts,
   projects,
   busy,
   isEn,
@@ -930,6 +866,7 @@ function BotImportStudio({
   onCancel,
   onImport
 }: {
+  experts: ExpertConfig[];
   projects: ProjectInfo[];
   busy: boolean;
   isEn: boolean;
@@ -963,7 +900,7 @@ function BotImportStudio({
         name: parsed.name.trim(),
         avatar: normalizeBotAvatarId(parsed.avatar),
         accentColor: parsed.accentColor ?? "#3b82f6",
-        expertId: parsed.expertId || "",
+        ...readBotExpert(parsed, experts),
         persona: parsed.persona || "",
         approvalMode: "manual",
         soul: parsed.soul || "",
@@ -1069,12 +1006,20 @@ function BotImportStudio({
               </div>
             </div>
 
+            <BotExpertField
+              experts={experts}
+              expertId={bundle.expertId}
+              legacyExpertId={bundle.legacyExpertId}
+              onChange={(id) => setBundle({ ...bundle, ...selectBotExpert(id) })}
+              isEn={isEn}
+              disabled={busy}
+            />
             <div className="flex items-start gap-2 rounded-lg bg-amber-bg/50 px-3 py-2 text-[11px] leading-5 text-fg-muted">
               <ShieldCheck size={14} className="mt-0.5 shrink-0 text-amber" />
               <span>
                 {isEn
                   ? "Imported automations start paused and manual approval is enforced by default."
-                  : "安全保护：导入的自动化默认暂停，默认人工审批，不含私人记忆与密钥。"}
+                  : "导入后自动化默认暂停，工具调用采用人工审批。配置包不含私人记忆和密钥。"}
               </span>
             </div>
           </div>
@@ -1088,7 +1033,7 @@ function BotImportStudio({
           <button
             type="button"
             className={PRIMARY}
-            disabled={busy || !bundle || !name.trim()}
+            disabled={busy || !bundle || !name.trim() || !canBindBotExpert(bundle.expertId, experts)}
             onClick={() => {
               if (!bundle || !name.trim()) return;
               void onImport({ bundle, name: name.trim(), projectPath: projectPath || null }, { startFirstRun });

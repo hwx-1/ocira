@@ -22,7 +22,7 @@ import type {
   WorkerState,
   WorkerTranscriptItem
 } from "../lib/workspace-types";
-import type { BotMemoryTopicView, BotPackageBundle, BotSkillView, BotTemplate, CreateBotAutomationInput, CreateBotInput, ImportBotBundleInput, UpdateBotAutomationInput } from "@myagent/protocol-sdk";
+import type { BotMemoryTopicView, BotPackageBundle, BotSkillView, BotTemplate, CreateBotAutomationInput, CreateBotInput, ImportBotBundleInput, UpdateBotAutomationInput, UpdateBotInput } from "@myagent/protocol-sdk";
 
 /** 单个 worker 的抽屉详情（转录按游标增量累积） */
 export interface WorkerDetail {
@@ -721,10 +721,7 @@ export function useCollab(enabled: boolean) {
     return bot;
   }, [refreshAutomations]);
 
-  const updateBot = useCallback(async (botId: string, patch: Partial<{
-    name: string; avatar: string; expertId: string; persona: string; preferredModelId: string | null;
-    projectPath: string | null; enabled: boolean; approvalMode: "manual" | "policy";
-  }>) => {
+  const updateBot = useCallback(async (botId: string, patch: Omit<UpdateBotInput, "botId">) => {
     const bot = await daemonRpc.request<BotInfo>("bot.update", { botId, ...patch });
     setBots((prev) => prev.map((b) => (b.id === botId ? bot : b)));
     return bot;

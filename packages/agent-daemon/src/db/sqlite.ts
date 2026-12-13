@@ -1,8 +1,11 @@
 import type Database from "better-sqlite3";
 import { createRequire } from "node:module";
 import path from "node:path";
+import type { GroupBoardProposal, GroupBoardTaskView, GroupBoardTaskProgress, GroupSendResult } from "@myagent/protocol-sdk";
+export type { GroupBoardTaskStatus, GroupBoardTaskProgress } from "@myagent/protocol-sdk";
 import type { BotApprovalMode, BotRunStatus, BotTriggerType, BotWebhookFilter, ChatSessionInfo, TaskModelChoice } from "@myagent/protocol-sdk";
 import { daemonConfig } from "../config.js";
+import { wasLegacyDefault } from "../system/bot-identity.js";
 import type { TaskModelSelection } from "../orchestrator/dag-engine.js";
 import { PluginRegistryStore } from "../plugin-registry/store.js";
 import { createPluginMigrationBackup } from "../plugin-registry/backup.js";
@@ -332,7 +335,8 @@ class DaemonDatabase {
         id TEXT PRIMARY KEY,
         name TEXT NOT NULL,
         avatar TEXT NOT NULL DEFAULT '🤖',
-        expert_id TEXT NOT NULL,
+        expert_id TEXT NOT NULL DEFAULT '',
+        legacy_expert_id TEXT,
         persona TEXT NOT NULL DEFAULT '',
         preferred_model_id TEXT,
         created_at INTEGER NOT NULL,
@@ -579,6 +583,25 @@ class DaemonDatabase {
       );
     `);
 
+    // 老任务保持 open / claimed 语义；不回扫历史聊天，也不把老任务自动转成待派发任务。
+    for (const [table, columns] of [
+      ["group_messages", ["request_id", "send_result"]],
+      ["group_board_tasks", ["proposal", "proposal_key"]]
+    ] as const) {
+      const existing = this.db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
+      for (const column of columns) {
+        if (!existing.some(c => c.name === column)) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} TEXT`);
+      }
+    }
+    this.db.exec(`
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_group_send_request ON group_messages(group_id, request_id) WHERE request_id IS NOT NULL;
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_group_proposal_source
+        ON group_board_tasks(group_id, json_extract(proposal, '$.sourceMessageId')) WHERE proposal IS NOT NULL;
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_group_proposal_key ON group_board_tasks(group_id, proposal_key)
+        WHERE proposal_key IS NOT NULL AND status NOT IN ('completed','failed','cancelled');
+      CREATE INDEX IF NOT EXISTS idx_group_board_worker ON group_board_tasks(task_id) WHERE task_id IS NOT NULL;
+    `);
+
     // 迁移：老库的 model_endpoints 补充 extra_config 列（Azure/Bedrock 附加凭据 JSON）
     const cols = this.db.prepare("PRAGMA table_info(model_endpoints)").all() as { name: string }[];
     if (!cols.some((c) => c.name === "extra_config")) {
@@ -759,6 +782,17 @@ class DaemonDatabase {
     for (const bot of botsWithoutDir) {
       const slug = String(bot.name).toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 32) || "bot";
       updateBotDir.run(path.join(daemonConfig.homeDir, "bots", `${slug}-${bot.id.replace(/^bot_/, "").slice(0, 12)}`), bot.id);
+    }
+    // 只在升级旧表时识别一次。保留旧 ID 供恢复，避免把用户再次手选的同一专家误判为默认值。
+    if (!botCols.some((c) => c.name === "legacy_expert_id")) {
+      this.db.exec("ALTER TABLE bots ADD COLUMN legacy_expert_id TEXT");
+      const retire = this.db.prepare("UPDATE bots SET legacy_expert_id = expert_id, expert_id = '' WHERE id = ?");
+      for (const bot of this.listBots()) {
+        if (wasLegacyDefault(bot)) {
+          retire.run(bot.id);
+          this.clearBotCliSessions(bot.id);
+        }
+      }
     }
 
     // 迁移：邮箱幂等键从全局 request_id 改为「收件地址 + request_id」（群组地址一次投递多个收件人）
@@ -1693,7 +1727,8 @@ class DaemonDatabase {
     id: string;
     name: string;
     avatar: string;
-    expertId: string;
+    expertId?: string | null;
+    legacyExpertId?: string | null;
     persona: string;
     preferredModelId: string | null;
     directory: string;
@@ -1705,27 +1740,33 @@ class DaemonDatabase {
     const now = Date.now();
     this.db
       .prepare(`INSERT INTO bots
-        (id, name, avatar, expert_id, persona, preferred_model_id, directory, project_path, enabled, approval_mode, created_by, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        (id, name, avatar, expert_id, legacy_expert_id, persona, preferred_model_id, directory, project_path, enabled, approval_mode, created_by, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
       .run(
-        row.id, row.name, row.avatar, row.expertId, row.persona, row.preferredModelId,
+        row.id, row.name, row.avatar, row.expertId?.trim() || "", row.expertId?.trim() ? null : row.legacyExpertId || null,
+        row.persona, row.preferredModelId,
         row.directory, row.projectPath ?? null, row.enabled === false ? 0 : 1,
         row.approvalMode ?? "manual", row.createdBy ?? "owner", now, now
       );
   }
 
   public getBot(id: string): BotRow | undefined {
-    return this.db.prepare("SELECT * FROM bots WHERE id = ?").get(id) as BotRow | undefined;
+    return this.db.prepare(`${BOT_SELECT} WHERE id = ?`).get(id) as BotRow | undefined;
   }
 
   public listBots(): BotRow[] {
-    return this.db.prepare("SELECT * FROM bots ORDER BY created_at ASC").all() as BotRow[];
+    return this.db.prepare(`${BOT_SELECT} ORDER BY created_at ASC`).all() as BotRow[];
+  }
+
+  /** 部分本机 CLI 续聊只接收新消息。身份变更后用本地聊天记录重新建立上下文。 */
+  private clearBotCliSessions(id: string) {
+    this.db.prepare("UPDATE chat_sessions SET cli_sessions = NULL WHERE bot_id = ?").run(id);
   }
 
   public updateBot(id: string, patch: {
     name?: string;
     avatar?: string;
-    expertId?: string;
+    expertId?: string | null;
     persona?: string;
     preferredModelId?: string | null;
     projectPath?: string | null;
@@ -1735,12 +1776,13 @@ class DaemonDatabase {
     const cur = this.getBot(id);
     if (!cur) return false;
     this.db
-      .prepare(`UPDATE bots SET name = ?, avatar = ?, expert_id = ?, persona = ?, preferred_model_id = ?,
+      .prepare(`UPDATE bots SET name = ?, avatar = ?, expert_id = ?, legacy_expert_id = ?, persona = ?, preferred_model_id = ?,
         project_path = ?, enabled = ?, approval_mode = ?, updated_at = ? WHERE id = ?`)
       .run(
         patch.name ?? cur.name,
         patch.avatar ?? cur.avatar,
-        patch.expertId ?? cur.expert_id,
+        (patch.expertId === undefined ? cur.expert_id : patch.expertId?.trim()) || "",
+        patch.expertId === undefined ? cur.legacy_expert_id : null,
         patch.persona ?? cur.persona,
         patch.preferredModelId === undefined ? cur.preferred_model_id : patch.preferredModelId,
         patch.projectPath === undefined ? cur.project_path : patch.projectPath,
@@ -1749,6 +1791,9 @@ class DaemonDatabase {
         Date.now(),
         id
       );
+    if (patch.expertId !== undefined || patch.persona !== undefined || (patch.name && patch.name !== cur.name)) {
+      this.clearBotCliSessions(id);
+    }
     return true;
   }
 
@@ -2069,6 +2114,7 @@ class DaemonDatabase {
 
   public appendGroupMessage(row: {
     groupId: string;
+    requestId?: string;
     sender: "user" | "bot" | "system";
     botId: string | null;
     kind: "text" | "progress" | "result" | "approval" | "board";
@@ -2078,8 +2124,8 @@ class DaemonDatabase {
   }): GroupMessageRow {
     const now = Date.now();
     const res = this.db
-      .prepare("INSERT INTO group_messages (group_id, sender, bot_id, kind, content, task_id, meta, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
-      .run(row.groupId, row.sender, row.botId, row.kind, row.content, row.taskId, row.meta ? JSON.stringify(row.meta) : null, now);
+      .prepare("INSERT INTO group_messages (group_id, sender, bot_id, kind, content, task_id, meta, created_at, request_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
+      .run(row.groupId, row.sender, row.botId, row.kind, row.content, row.taskId, row.meta ? JSON.stringify(row.meta) : null, now, row.requestId ?? null);
     this.db.prepare("UPDATE groups SET updated_at = ? WHERE id = ?").run(now, row.groupId);
     return {
       id: Number(res.lastInsertRowid),
@@ -2092,6 +2138,24 @@ class DaemonDatabase {
       meta: row.meta ?? null,
       createdAt: now
     };
+  }
+
+  /** 收到请求先写消息占位，派发结果随后补齐。崩溃窗口内的重放也绝不再次派发。 */
+  public replayGroupSend(groupId: string, requestId: string, hash: string): GroupSendResult | undefined {
+    const row = this.db.prepare("SELECT id, meta, send_result FROM group_messages WHERE group_id = ? AND request_id = ?")
+      .get(groupId, requestId) as { id: number; meta: string; send_result: string | null } | undefined;
+    if (!row) return undefined;
+    const meta = JSON.parse(row.meta);
+    if (meta.requestHash !== hash) throw new Error("同一 requestId 不能用于不同的群消息");
+    const result = row.send_result ? JSON.parse(row.send_result) : {
+      groupId, messageId: row.id, mode: meta.mode, intent: meta.intent, dispatches: []
+    };
+    return { ...result, duplicated: true };
+  }
+
+  public saveGroupSendResult(result: GroupSendResult) {
+    this.db.prepare("UPDATE group_messages SET send_result = ? WHERE id = ? AND group_id = ? AND send_result IS NULL")
+      .run(JSON.stringify(result), result.messageId, result.groupId);
   }
 
   public getGroupMessages(groupId: string, limit = 300): GroupMessageRow[] {
@@ -2120,6 +2184,58 @@ class DaemonDatabase {
       )
       .run(row.id, row.groupId, row.title, row.instruction, row.publisher ?? "user", now, now);
     return this.getGroupBoardTask(row.id)!;
+  }
+
+  public createGroupProposal(row: {
+    id: string; groupId: string; publisher: string; instruction: string; proposal: GroupBoardProposal; key: string;
+  }): { task: GroupBoardTaskRow; created: boolean } {
+    const now = Date.now();
+    const created = this.db.prepare(`INSERT INTO group_board_tasks
+      (id, group_id, title, instruction, publisher, status, proposal, proposal_key, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, 'pending_approval', ?, ?, ?, ?) ON CONFLICT DO NOTHING`)
+      .run(row.id, row.groupId, row.proposal.plan.goal.slice(0, 120), row.instruction, row.publisher,
+        JSON.stringify(row.proposal), row.key, now, now).changes === 1;
+    if (created) return { task: this.getGroupBoardTask(row.id)!, created };
+    const prior = this.db.prepare(`${GROUP_BOARD_TASK_SELECT} WHERE group_id = ? AND proposal IS NOT NULL
+      AND (json_extract(proposal, '$.sourceMessageId') = ? OR (proposal_key = ? AND status NOT IN ('completed','failed','cancelled')))
+      ORDER BY json_extract(proposal, '$.sourceMessageId') = ? DESC LIMIT 1`)
+      .get(row.groupId, row.proposal.sourceMessageId, row.key, row.proposal.sourceMessageId) as GroupBoardTaskRaw | undefined;
+    if (!prior) throw new Error("任务 ID 冲突");
+    return { task: parseGroupBoardTask(prior), created };
+  }
+
+  public updateGroupProposal(
+    id: string, revision: number, status: "revising" | "pending_approval" | "approved",
+    proposal: GroupBoardProposal, instruction: string
+  ): GroupBoardTaskRow {
+    const changed = this.db.prepare(`UPDATE group_board_tasks
+      SET title = ?, instruction = ?, proposal = ?, status = ?, updated_at = ?
+      WHERE id = ? AND status = ? AND task_id IS NULL AND json_extract(proposal, '$.revision') = ?`)
+      .run(proposal.plan.goal.slice(0, 120), instruction, JSON.stringify(proposal), status, Date.now(), id,
+        status === "pending_approval" ? "revising" : "pending_approval", revision).changes;
+    if (!changed) throw new Error("审批状态或方案版本已变化，请刷新任务板");
+    return this.getGroupBoardTask(id)!;
+  }
+
+  public queueGroupProposal(id: string) {
+    return this.db.prepare(`UPDATE group_board_tasks SET status = 'queued', updated_at = ?
+      WHERE id = ? AND status = 'approved' AND task_id IS NULL AND json_extract(proposal, '$.approvedAt') IS NOT NULL`)
+      .run(Date.now(), id).changes === 1;
+  }
+
+  /** 必须在写入 worker、task 和首条指令的同一事务中调用，提交后才允许启动执行。 */
+  public bindGroupProposal(id: string, groupId: string, botId: string, taskId: string) {
+    const bound = this.db.prepare(`UPDATE group_board_tasks SET claimed_by_bot_id = ?, task_id = ?, updated_at = ?
+      WHERE id = ? AND group_id = ? AND status = 'queued' AND task_id IS NULL
+        AND json_extract(proposal, '$.approvedAt') IS NOT NULL AND json_extract(proposal, '$.plan.suggestedBotId') = ?`)
+      .run(botId, taskId, Date.now(), id, groupId, botId).changes;
+    if (!bound) throw new Error("任务未经批准或已派发");
+  }
+
+  public startGroupProposal(taskId: string): GroupBoardTaskRow | undefined {
+    const changed = this.db.prepare(`UPDATE group_board_tasks SET status = 'running', updated_at = ?
+      WHERE task_id = ? AND status = 'queued' AND proposal IS NOT NULL`).run(Date.now(), taskId).changes;
+    return changed ? this.findGroupBoardTaskByTaskId(taskId) : undefined;
   }
 
   public getGroupBoardTask(id: string): GroupBoardTaskRow | undefined {
@@ -2170,13 +2286,13 @@ class DaemonDatabase {
 
   public appendGroupBoardTaskProgress(id: string, entry: GroupBoardTaskProgress): GroupBoardTaskRow | undefined {
     const row = this.getGroupBoardTask(id);
-    if (!row) return undefined;
+    if (!row || (row.status !== "claimed" && row.status !== "running")) return undefined;
     const progress = [...row.progress, entry];
-    this.db.prepare("UPDATE group_board_tasks SET progress = ?, updated_at = ? WHERE id = ?").run(JSON.stringify(progress), Date.now(), id);
+    this.db.prepare("UPDATE group_board_tasks SET progress = ?, updated_at = ? WHERE id = ? AND status IN ('claimed','running')").run(JSON.stringify(progress), Date.now(), id);
     return this.getGroupBoardTask(id);
   }
 
-  /** 结算任务板条目；仅未终态（open / claimed）可写，避免重复结算覆盖真实结果 */
+  /** 审批前只允许取消，运行结果仅能结算一次。 */
   public finishGroupBoardTask(
     id: string,
     status: "completed" | "failed" | "cancelled",
@@ -2187,14 +2303,17 @@ class DaemonDatabase {
     const changed = this.db
       .prepare(
         `UPDATE group_board_tasks SET status = ?, output = ?, error = ?, updated_at = ?, completed_at = ?
-         WHERE id = ? AND status IN ('open', 'claimed')`
+         WHERE id = ? AND (status IN ('claimed', 'running')
+           OR (status = 'queued' AND (? <> 'completed' OR task_id IS NOT NULL))
+           OR (status IN ('open','pending_approval','revising','approved') AND ? = 'cancelled'))`
       )
-      .run(status, output ?? null, error ?? null, now, now, id).changes;
+      .run(status, output ?? null, error ?? null, now, now, id, status, status).changes;
     return changed === 1 ? this.getGroupBoardTask(id) : undefined;
   }
 
   public deleteGroupBoardTask(id: string): boolean {
-    return this.db.prepare("DELETE FROM group_board_tasks WHERE id = ?").run(id).changes > 0;
+    return this.db.prepare(`DELETE FROM group_board_tasks WHERE id = ?
+      AND (proposal IS NULL OR status IN ('completed','failed','cancelled'))`).run(id).changes > 0;
   }
 
   // ---------- Worker：身份 / 指令队列（可覆盖） / 邮箱（只追加） / 审计 ----------
@@ -2792,11 +2911,16 @@ export interface MemoryRow {
   updatedAt: number;
 }
 
+// 旧表 expert_id 有 NOT NULL 约束。空串仅存在于 SQLite，业务层统一使用 null。
+const BOT_SELECT = `SELECT id, name, avatar, NULLIF(expert_id, '') AS expert_id, legacy_expert_id, persona,
+  preferred_model_id, directory, project_path, enabled, approval_mode, created_by, created_at, updated_at FROM bots`;
+
 export interface BotRow {
   id: string;
   name: string;
   avatar: string;
-  expert_id: string;
+  expert_id: string | null;
+  legacy_expert_id?: string | null;
   persona: string;
   preferred_model_id: string | null;
   directory: string;
