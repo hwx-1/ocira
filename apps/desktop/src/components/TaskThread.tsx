@@ -621,20 +621,10 @@ function TurnSection({
   );
 
   const isRunning = isLastTurn && !finishItem && (task.status === "running" || task.status === "queued");
-  const turnStatus: "running" | "queued" | "completed" | "failed" | "cancelled" = finishItem
-    ? finishItem.status
-    : isLastTurn
-      ? task.status === "queued"
-        ? "queued"
-        : task.status === "running"
-          ? "running"
-          : task.status === "completed"
-            ? "completed"
-            : task.status === "cancelled"
-              ? "cancelled"
-              : "failed"
-      : "completed";
-  const isFinished = turnStatus === "completed" || turnStatus === "failed" || turnStatus === "cancelled";
+  const turnStatus = finishItem?.status ?? (isLastTurn
+    ? task.status === "interrupted" ? "failed" : task.status
+    : "completed");
+  const isFinished = turnStatus !== "running" && turnStatus !== "queued";
 
   const allNodes = useMemo(() => collectTurnNodes(turn.items, detail), [turn.items, detail]);
   const workNodes = useMemo(() => allNodes.filter((n) => !isSystemNodeId(n.nodeId)), [allNodes]);
@@ -750,10 +740,11 @@ function TurnSection({
   const summaryTitle = useMemo(() => {
     const span = timing.start !== undefined && timing.end !== undefined ? timing.end - timing.start : undefined;
     const d = span !== undefined && span >= 1000 ? ` ${formatDuration(span)}` : "";
+    if (turnStatus === "waiting_input") return isLastTurn ? "等待你的回答" : "已提出问题";
     if (turnStatus === "failed") return `执行失败${d ? ` ·${d}` : ""}`;
     if (turnStatus === "cancelled") return `已取消${d ? ` ·${d}` : ""}`;
     return `已处理${d}`;
-  }, [timing, turnStatus]);
+  }, [timing, turnStatus, isLastTurn]);
 
   const summaryMeta = useMemo(() => {
     const parts: string[] = [];

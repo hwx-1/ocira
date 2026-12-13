@@ -904,8 +904,8 @@ class RemoteManager {
           }
         : type === "task.finished"
           ? {
-              title: "任务已结束",
-              body: `状态：${String(event.status ?? "")}`,
+              title: event.status === "waiting_input" ? "等待你的回答" : "任务已结束",
+              body: event.status === "waiting_input" ? "请查看问题并回复" : `状态：${String(event.status ?? "")}`,
               data: { type, taskId: String(event.taskId ?? "") }
             }
           : null;

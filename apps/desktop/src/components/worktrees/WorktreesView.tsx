@@ -32,6 +32,7 @@ const STATUS_LABEL: Record<TaskSummary["status"], string> = {
   completed: "已完成",
   failed: "失败",
   cancelled: "已取消",
+  waiting_input: "等待回答",
   interrupted: "已中断"
 };
 
@@ -41,6 +42,7 @@ const STATUS_CLASS: Record<TaskSummary["status"], string> = {
   completed: "bg-green-bg text-green",
   failed: "bg-red-bg text-red",
   cancelled: "bg-subtle text-fg-faint",
+  waiting_input: "bg-amber-bg text-amber",
   interrupted: "bg-subtle text-fg-faint"
 };
 

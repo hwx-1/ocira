@@ -231,7 +231,7 @@ export interface RemoteClaimResult {
 
 // ---------- 引擎 RPC 视图（rpc.ts） ----------
 
-export type TaskStatus = "queued" | "running" | "completed" | "failed" | "cancelled" | "interrupted";
+export type TaskStatus = "waiting_input" | "queued" | "running" | "completed" | "failed" | "cancelled" | "interrupted";
 
 export interface TaskSummary {
   id: string;

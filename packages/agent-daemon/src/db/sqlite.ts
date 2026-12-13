@@ -3,6 +3,7 @@ import { createRequire } from "node:module";
 import path from "node:path";
 import type { BotApprovalMode, BotRunStatus, BotTriggerType, BotWebhookFilter, ChatSessionInfo, TaskModelChoice } from "@myagent/protocol-sdk";
 import { daemonConfig } from "../config.js";
+import type { TaskTurnIntent } from "../orchestrator/prompt-intent.js";
 import type { TaskModelSelection } from "../orchestrator/dag-engine.js";
 import { PluginRegistryStore } from "../plugin-registry/store.js";
 import { createPluginMigrationBackup } from "../plugin-registry/backup.js";
@@ -108,14 +109,31 @@ export interface PersistedLogicalModelRow {
 
 export interface TaskRoundExecution {
   prompt: string;
+  /** Clean user input for this round (without injected memory/directives/history). */
+  rawPrompt?: string;
+  /** Persist the decision made before mixing in memory and history, including across queue recovery. */
+  turnIntent?: TaskTurnIntent;
   expertId?: string;
   attachmentIds: string[];
   modelChoice?: TaskModelChoice;
   modelSelection?: TaskModelSelection;
 }
 
+export interface TaskTranscriptEntry {
+  id: number;
+  taskId: string;
+  round: number;
+  role: "user" | "assistant";
+  content: string;
+  toolSummary?: string | null;
+  status?: string | null;
+  createdAt: number;
+}
+
 /** 执行中追问的排队记录（本轮结束后按入队顺序自动续跑） */
 export interface QueuedFollowUp {
+  /** Internal only. Do not expose expanded prompts in user messages or queue RPCs. */
+  context?: { botPrompt?: string; skillPrompt?: string };
   id: number;
   taskId: string;
   prompt: string;
@@ -126,6 +144,7 @@ export interface QueuedFollowUp {
 }
 
 interface FollowUpRow {
+  prompt_context: string | null;
   id: number;
   task_id: string;
   prompt: string;
@@ -243,6 +262,19 @@ class DaemonDatabase {
         execution TEXT NOT NULL,
         PRIMARY KEY (task_id, round)
       );
+
+      CREATE TABLE IF NOT EXISTS task_transcript (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+        round INTEGER NOT NULL,
+        role TEXT NOT NULL,
+        content TEXT NOT NULL,
+        tool_summary TEXT,
+        status TEXT,
+        created_at INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_task_transcript_task ON task_transcript(task_id, round, id);
 
       CREATE INDEX IF NOT EXISTS idx_task_events_task ON task_events(task_id, seq);
 
@@ -395,6 +427,7 @@ class DaemonDatabase {
         expert_id TEXT,
         attachment_ids TEXT NOT NULL DEFAULT '[]',
         model_choice TEXT,
+        prompt_context TEXT,
         sort_order INTEGER,
         created_at INTEGER NOT NULL
       );
@@ -681,6 +714,9 @@ class DaemonDatabase {
     }
     // 迁移：追问队列支持移动端置顶（独立排序键，旧记录回落到自增 id）
     const followUpCols = this.db.prepare("PRAGMA table_info(task_followups)").all() as { name: string }[];
+    if (followUpCols.length > 0 && !followUpCols.some((c) => c.name === "prompt_context")) {
+      this.db.exec("ALTER TABLE task_followups ADD COLUMN prompt_context TEXT");
+    }
     if (followUpCols.length > 0 && !followUpCols.some((c) => c.name === "sort_order")) {
       this.db.exec("ALTER TABLE task_followups ADD COLUMN sort_order INTEGER");
       this.db.exec("UPDATE task_followups SET sort_order = id WHERE sort_order IS NULL");
@@ -1047,6 +1083,57 @@ class DaemonDatabase {
     return row ? JSON.parse(row.execution) as TaskRoundExecution : undefined;
   }
 
+  /** 结构化多轮对话记录（对标 Codex 线程消息历史，供续跑构建真实 user/assistant 消息） */
+  public appendTaskTranscript(entry: {
+    taskId: string;
+    round: number;
+    role: "user" | "assistant";
+    content: string;
+    toolSummary?: string | null;
+    status?: string | null;
+  }) {
+    this.db
+      .prepare(
+        "INSERT INTO task_transcript (task_id, round, role, content, tool_summary, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)"
+      )
+      .run(
+        entry.taskId,
+        entry.round,
+        entry.role,
+        entry.content,
+        entry.toolSummary ?? null,
+        entry.status ?? null,
+        Date.now()
+      );
+  }
+
+  public listTaskTranscript(taskId: string): TaskTranscriptEntry[] {
+    const rows = this.db
+      .prepare(
+        "SELECT id, task_id, round, role, content, tool_summary, status, created_at FROM task_transcript WHERE task_id = ? ORDER BY round ASC, id ASC"
+      )
+      .all(taskId) as Array<{
+        id: number;
+        task_id: string;
+        round: number;
+        role: "user" | "assistant";
+        content: string;
+        tool_summary: string | null;
+        status: string | null;
+        created_at: number;
+      }>;
+    return rows.map((row) => ({
+      id: row.id,
+      taskId: row.task_id,
+      round: row.round,
+      role: row.role,
+      content: row.content,
+      toolSummary: row.tool_summary,
+      status: row.status,
+      createdAt: row.created_at
+    }));
+  }
+
   /** 云端历史同步：读取任务全部轮次；execution 由同步层做字段白名单与脱敏。 */
   public listTaskRoundsForSync(taskId: string): Array<{ round: number; execution: string }> {
     return this.db
@@ -1066,7 +1153,7 @@ class DaemonDatabase {
     })();
   }
 
-  public updateTaskStatus(id: string, status: "queued" | "running" | "completed" | "failed" | "cancelled" | "interrupted") {
+  public updateTaskStatus(id: string, status: TaskRow["status"]) {
     this.db.prepare("UPDATE tasks SET status = ?, updated_at = ? WHERE id = ?").run(status, Date.now(), id);
   }
 
@@ -1074,6 +1161,7 @@ class DaemonDatabase {
 
   private followUpRow(row: FollowUpRow): QueuedFollowUp {
     return {
+      context: row.prompt_context ? JSON.parse(row.prompt_context) : undefined,
       id: row.id,
       taskId: row.task_id,
       prompt: row.prompt,
@@ -1085,12 +1173,13 @@ class DaemonDatabase {
   }
 
   /** 入队一条追问，返回队列记录（id 供移动端编辑 / 删除 / 置顶） */
-  public enqueueFollowUp(taskId: string, input: { prompt: string; expertId?: string; attachmentIds: string[]; modelChoice?: TaskModelChoice }): QueuedFollowUp {
+  public enqueueFollowUp(taskId: string, input: Omit<QueuedFollowUp, "id" | "taskId" | "createdAt">): QueuedFollowUp {
     const result = this.db.prepare(
-      "INSERT INTO task_followups (task_id, prompt, expert_id, attachment_ids, model_choice, created_at) VALUES (?, ?, ?, ?, ?, ?)"
+      "INSERT INTO task_followups (task_id, prompt, prompt_context, expert_id, attachment_ids, model_choice, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)"
     ).run(
       taskId,
       input.prompt,
+      input.context ? JSON.stringify(input.context) : null,
       input.expertId ?? null,
       JSON.stringify(input.attachmentIds ?? []),
       input.modelChoice ? JSON.stringify(input.modelChoice) : null,
@@ -1107,7 +1196,7 @@ class DaemonDatabase {
   /** 取出并删除最早的一条排队追问 */
   public shiftQueuedFollowUp(taskId: string): QueuedFollowUp | undefined {
     const row = this.db.prepare(
-      "SELECT id, task_id, prompt, expert_id, attachment_ids, model_choice, created_at FROM task_followups WHERE task_id = ? ORDER BY COALESCE(sort_order, id) ASC, id ASC LIMIT 1"
+      "SELECT id, task_id, prompt, prompt_context, expert_id, attachment_ids, model_choice, created_at FROM task_followups WHERE task_id = ? ORDER BY COALESCE(sort_order, id) ASC, id ASC LIMIT 1"
     ).get(taskId) as FollowUpRow | undefined;
     if (!row) return undefined;
     this.db.prepare("DELETE FROM task_followups WHERE id = ?").run(row.id);
@@ -1120,14 +1209,14 @@ class DaemonDatabase {
 
   public listQueuedFollowUps(taskId: string): QueuedFollowUp[] {
     const rows = this.db
-      .prepare("SELECT id, task_id, prompt, expert_id, attachment_ids, model_choice, created_at FROM task_followups WHERE task_id = ? ORDER BY COALESCE(sort_order, id) ASC, id ASC")
+      .prepare("SELECT id, task_id, prompt, prompt_context, expert_id, attachment_ids, model_choice, created_at FROM task_followups WHERE task_id = ? ORDER BY COALESCE(sort_order, id) ASC, id ASC")
       .all(taskId) as FollowUpRow[];
     return rows.map((row) => this.followUpRow(row));
   }
 
   public getQueuedFollowUp(taskId: string, id: number): QueuedFollowUp | undefined {
     const row = this.db
-      .prepare("SELECT id, task_id, prompt, expert_id, attachment_ids, model_choice, created_at FROM task_followups WHERE task_id = ? AND id = ?")
+      .prepare("SELECT id, task_id, prompt, prompt_context, expert_id, attachment_ids, model_choice, created_at FROM task_followups WHERE task_id = ? AND id = ?")
       .get(taskId, id) as FollowUpRow | undefined;
     return row ? this.followUpRow(row) : undefined;
   }
@@ -1153,6 +1242,7 @@ class DaemonDatabase {
       this.db.prepare("DELETE FROM task_followups WHERE task_id = ?").run(taskId);
       return this.enqueueFollowUp(taskId, {
         prompt: mergedPrompt,
+        context: latest.context,
         expertId: latest.expertId,
         attachmentIds: mergedAttachments,
         modelChoice: latest.modelChoice
@@ -2742,7 +2832,7 @@ export interface TaskRow {
   requirePlanApproval: number;
   untrustedEvent: number;
   workspacePath: string;
-  status: "queued" | "running" | "completed" | "failed" | "cancelled" | "interrupted";
+  status: "queued" | "running" | "waiting_input" | "completed" | "failed" | "cancelled" | "interrupted";
   isolation: "local" | "worktree";
   worktreePath: string | null;
   branchName: string | null;

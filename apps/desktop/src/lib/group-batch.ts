@@ -191,6 +191,7 @@ export function batchItemSummary(item: GroupBatchItem): string {
   if (item.status === "completed") return cleanGroupSummary(item.result);
   if (item.status === "failed") return cleanGroupSummary(item.error ?? "").split("\n")[0] || item.currentLabel || "执行失败";
   if (item.status === "cancelled") return "已取消";
+  if (item.status === "waiting_input") return "等待你的回答";
   if (item.status === "interrupted") return cleanGroupSummary(item.result) || "已中断";
   return item.currentLabel || "正在执行…";
 }

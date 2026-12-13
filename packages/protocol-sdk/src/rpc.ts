@@ -433,7 +433,8 @@ export type DaemonEvent = (
   | {
       type: "task.finished";
       taskId: string;
-      status: "completed" | "failed" | "cancelled";
+      /** The turn has stopped. waiting_input accepts a reply via task.followUp. */
+      status: "completed" | "failed" | "cancelled" | "waiting_input";
     }
   | {
       type: "task.follow_up";
@@ -796,7 +797,7 @@ export interface TaskSummary {
   workspacePath: string;
   /** 附加根：各自独立 Git 仓库，直接访问原目录、无工作树隔离；缺省 = 单根 */
   extraRoots?: string[];
-  status: "queued" | "running" | "completed" | "failed" | "cancelled" | "interrupted";
+  status: "queued" | "running" | "completed" | "failed" | "cancelled" | "interrupted" | "waiting_input";
   priority: number;
   claimedBy: string | null;
   parentTaskId: string | null;
@@ -1052,6 +1053,7 @@ export type GroupMemberState =
   | "queued"
   | "running"
   | "awaiting_approval"
+  | "waiting_input"
   | "completed"
   | "failed"
   | "cancelled"

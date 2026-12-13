@@ -342,11 +342,12 @@ export function RemoteProvider({ children }: { children: ReactNode }) {
       // 手机在线但 app 在后台：宿主不会推（避免重复），这里自己弹本地通知
       if (!replay && (type === "approval.required" || type === "plan.review_required" || type === "task.finished") && AppState.currentState !== "active") {
         const needsDecision = type !== "task.finished";
+        const waitingInput = event.status === "waiting_input";
         void notifyLocal(
-          type === "plan.review_required" ? "等待批准执行计划" : needsDecision ? "需要审批" : "任务已结束",
+          type === "plan.review_required" ? "等待批准执行计划" : needsDecision ? "需要审批" : waitingInput ? "等待你的回答" : "任务已结束",
           needsDecision
             ? String(event.summary ?? (type === "plan.review_required" ? "请查看计划并决定是否执行" : "桌面端等待你的确认"))
-            : `状态：${String(event.status ?? "")}`,
+            : waitingInput ? "请查看问题并回复" : `状态：${String(event.status ?? "")}`,
           { type, taskId: String(event.taskId ?? ""), approvalId: String(event.approvalId ?? "") }
         );
       }

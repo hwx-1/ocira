@@ -53,9 +53,9 @@ test("approval resolves once and rejection feedback reaches next round context",
 
   daemonDb.appendTaskEvent(taskId, { type: "task.follow_up", prompt: "本轮新指令", round: 2 });
   const build = (DaemonControlHub.prototype as unknown as {
-    buildFollowUpContext: (this: unknown, task: unknown, prompt: string, round: number) => string;
+    buildFollowUpContext: (this: unknown, task: unknown, prompt: string, round: number) => { prompt: string };
   }).buildFollowUpContext;
-  const prompt = build.call({}, daemonDb.getTask(taskId), "本轮新指令", 2);
+  const { prompt } = build.call({}, daemonDb.getTask(taskId), "本轮新指令", 2);
   assert.match(prompt, /原始需求/);
   assert.match(prompt, /先补测试/);
   assert.match(prompt, /本轮新指令/);

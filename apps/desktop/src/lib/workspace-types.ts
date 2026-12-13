@@ -12,7 +12,7 @@ export interface TaskSummary {
   workspacePath: string;
   /** 附加根：各自独立 Git 仓库，直接访问原目录、无工作树隔离；缺省 = 单根 */
   extraRoots?: string[];
-  status: "queued" | "running" | "completed" | "failed" | "cancelled" | "interrupted";
+  status: "queued" | "running" | "completed" | "failed" | "cancelled" | "interrupted" | "waiting_input";
   createdAt: number;
   updatedAt: number;
   isolation?: "local" | "worktree";
@@ -193,6 +193,12 @@ export function getNodeResultText(node: NodeState): string {
   return stripStatusBanners(node.output);
 }
 
+export type TurnEndStatus = "completed" | "failed" | "cancelled" | "waiting_input";
+
+export function turnEndStatus(value: unknown): TurnEndStatus {
+  return value === "completed" || value === "cancelled" || value === "waiting_input" ? value : "failed";
+}
+
 export type TimelineItem =
   | { kind: "plan"; plan: DagExecutionPlan }
   | { kind: "node"; nodeId: string }
@@ -210,7 +216,7 @@ export type TimelineItem =
       changedFiles?: number;
       hasChanges?: boolean;
     }
-  | { kind: "finished"; status: "completed" | "failed" | "cancelled" };
+  | { kind: "finished"; status: TurnEndStatus };
 
 export interface WorktreeView {
   branch: string;
@@ -294,7 +300,7 @@ export interface TaskDetail {
   nodes: Record<string, NodeState>;
   lastSeq: number;
   loaded: boolean;
-  finished?: "completed" | "failed" | "cancelled";
+  finished?: TurnEndStatus;
   worktree?: WorktreeView;
   swarm?: EphemeralSwarmView;
   computerActions?: ComputerActionEntry[];
@@ -672,12 +678,12 @@ export function applyTaskEvent(detail: TaskDetail, ev: Record<string, unknown>):
       break;
     }
     case "task.finished": {
-      const status = ev.status === "completed" ? "completed" : ev.status === "cancelled" ? "cancelled" : "failed";
+      const status = turnEndStatus(ev.status);
       const ts = typeof ev.timestamp === "number" ? ev.timestamp : Date.now();
       next.finished = status;
       next.items.push({ kind: "finished", status });
       // 任务进入终态时，收敛所有尚未落盘终态的运行中节点，避免右侧编程视图永久停留在「执行中」
-      const settledStatus: DagNodeStatus = status === "completed" ? "completed" : "failed";
+      const settledStatus: DagNodeStatus = status === "completed" || status === "waiting_input" ? "completed" : "failed";
       for (const [id, node] of Object.entries(next.nodes)) {
         if (node.status === "running" || node.status === "waiting_approval") {
           next.nodes[id] = {

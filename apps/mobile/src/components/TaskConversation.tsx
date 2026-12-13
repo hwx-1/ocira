@@ -137,7 +137,7 @@ function TurnSection({
       ? taskStatus
       : "completed";
   const isFinished =
-    turnStatus === "completed" || turnStatus === "failed" || turnStatus === "cancelled" || (!isLastTurn && !isRunning);
+    turnStatus === "waiting_input" || turnStatus === "completed" || turnStatus === "failed" || turnStatus === "cancelled" || (!isLastTurn && !isRunning);
 
   const allNodes = useMemo(() => {
     const seen = new Set<string>();
@@ -407,7 +407,9 @@ function TurnSection({
       ) : null}
 
       {/* 本轮结束状态行 */}
-      {finishItem && (!finalResult || finishItem.status !== "completed") ? (
+      {turnStatus === "waiting_input" ? (
+        <Text style={[styles.finishedText, { color: theme.textTertiary }]}>{isLastTurn ? "等待你的回答" : "已提出问题"}</Text>
+      ) : finishItem && (!finalResult || finishItem.status !== "completed") ? (
         <FinishedRow status={finishItem.status} />
       ) : null}
 

@@ -31,6 +31,7 @@ const STATE_LABEL: Record<GroupMemberState, string> = {
   completed: "已完成",
   failed: "失败",
   cancelled: "已取消",
+  waiting_input: "等待回答",
   interrupted: "已中断"
 };
 
@@ -42,6 +43,7 @@ const STATE_CHIP: Record<GroupMemberState, string> = {
   completed: "bg-green-bg text-green",
   failed: "bg-red-bg text-red",
   cancelled: "bg-active text-fg-muted",
+  waiting_input: "bg-amber-bg text-amber",
   interrupted: "bg-active text-fg-muted"
 };
 

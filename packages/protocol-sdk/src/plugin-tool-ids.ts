@@ -2,7 +2,9 @@ import { z } from "zod";
 
 export const BUILTIN_SYSTEM_TOOL_NAMES = [
   "fs.readFile",
+  "fs.editFile",
   "fs.writeFile",
+  "fs.listDir",
   "fs.searchCode",
   "fs.listRoots",
   "git.diff",
@@ -11,6 +13,8 @@ export const BUILTIN_SYSTEM_TOOL_NAMES = [
   "job.status",
   "job.output",
   "job.kill",
+  "plan.update",
+  "user.ask",
   "task.spawn",
   "task.query",
   "worker.ask",

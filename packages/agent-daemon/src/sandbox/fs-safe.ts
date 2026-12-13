@@ -31,6 +31,8 @@ interface RootEntry {
   role: "primary" | "extra";
 }
 
+class UnknownRootError extends Error {}
+
 export interface ResolvedPath {
   root: RootEntry;
   fullPath: string;
@@ -97,7 +99,7 @@ export function resolveSafePathInRoots(
   if (selector) {
     const wanted = fs.existsSync(selector) ? fs.realpathSync(path.resolve(selector)) : path.resolve(selector);
     const entry = entries.find((e) => e.path === wanted || e.name === selector);
-    if (!entry) throw new Error(`未知的根目录: ${selector}`);
+    if (!entry) throw new UnknownRootError(`未知的根目录: ${selector}`);
     const fullPath = resolveRealPath(entry.path, targetPath);
     if (!isInside(entry.path, fullPath)) {
       throw new Error(`[Security] 拒绝访问工作区之外的路径: ${targetPath}`);
@@ -122,6 +124,121 @@ export function resolveSafePathInRoots(
   return { root: primary, fullPath };
 }
 
+const DEFAULT_IGNORED_DIRS = new Set([".git", "node_modules", ".pnpm-store", ".next", ".turbo", "dist", "build", "target", ".venv", "__pycache__"]);
+
+interface FileEditPatch {
+  oldText: string;
+  newText: string;
+  replaceAll?: boolean;
+}
+
+function applyFileEdits(
+  original: string,
+  edits: FileEditPatch[]
+): { ok: true; nextContent: string; replacements: number } | { ok: false; error: string } {
+  if (edits.length === 0) return { ok: false, error: "未提供任何编辑项（请传 oldText/newText 或 edits 数组）" };
+  let current = original;
+  let totalReplacements = 0;
+  for (let idx = 0; idx < edits.length; idx++) {
+    const edit = edits[idx];
+    if (!edit.oldText) {
+      return { ok: false, error: `第 ${idx + 1} 项编辑的 oldText 不能为空；若需新建或整文件覆盖请使用 fs.writeFile` };
+    }
+    if (edit.oldText === edit.newText) {
+      return { ok: false, error: `第 ${idx + 1} 项编辑的 oldText 与 newText 完全一致，无需修改` };
+    }
+    const firstIndex = current.indexOf(edit.oldText);
+    if (firstIndex < 0) {
+      // 尝试定位近似行号帮助模型快速自纠
+      const firstLine = edit.oldText.split(/\r?\n/).map((line) => line.trim()).find(Boolean);
+      let hint = "";
+      if (firstLine && firstLine.length >= 6) {
+        const lines = current.split(/\r?\n/);
+        const near = lines.findIndex((line) => line.includes(firstLine));
+        if (near >= 0) hint = `（首行相似内容出现在第 ${near + 1} 行附近，请先用 fs.readFile 读取精确上下文后重试）`;
+      }
+      return { ok: false, error: `第 ${idx + 1} 项编辑未找到匹配的 oldText${hint}` };
+    }
+    if (edit.replaceAll) {
+      const parts = current.split(edit.oldText);
+      totalReplacements += parts.length - 1;
+      current = parts.join(edit.newText);
+    } else {
+      const secondIndex = current.indexOf(edit.oldText, firstIndex + edit.oldText.length);
+      if (secondIndex >= 0) {
+        return {
+          ok: false,
+          error: `第 ${idx + 1} 项编辑的 oldText 在文件中匹配到多处；请补充更多上下文行使其唯一，或显式设置 replaceAll: true`
+        };
+      }
+      current = current.slice(0, firstIndex) + edit.newText + current.slice(firstIndex + edit.oldText.length);
+      totalReplacements += 1;
+    }
+  }
+  return { ok: true, nextContent: current, replacements: totalReplacements };
+}
+
+function searchNonGitDirectory(
+  baseRoot: string,
+  startDir: string,
+  query: string,
+  filePattern?: string,
+  maxMatches = 80
+): string[] {
+  let matcher: (line: string) => boolean;
+  try {
+    const regex = new RegExp(query);
+    matcher = (line) => regex.test(line);
+  } catch {
+    matcher = (line) => line.includes(query);
+  }
+  let pathMatcher: ((rel: string) => boolean) | undefined;
+  if (filePattern?.trim()) {
+    const escaped = filePattern.trim().replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".");
+    const rx = new RegExp(escaped, "i");
+    pathMatcher = (rel) => rx.test(rel);
+  }
+  const matches: string[] = [];
+  let visitedFiles = 0;
+  const maxFiles = 3000;
+  const walk = (dir: string) => {
+    if (matches.length >= maxMatches || visitedFiles >= maxFiles) return;
+    let entries: fs.Dirent[];
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      if (matches.length >= maxMatches || visitedFiles >= maxFiles) return;
+      const full = path.join(dir, entry.name);
+      if (entry.isSymbolicLink()) continue;
+      if (entry.isDirectory()) {
+        if (DEFAULT_IGNORED_DIRS.has(entry.name)) continue;
+        walk(full);
+        continue;
+      }
+      if (!entry.isFile()) continue;
+      visitedFiles++;
+      const rel = path.relative(baseRoot, full);
+      if (pathMatcher && !pathMatcher(rel)) continue;
+      let stat: fs.Stats;
+      try { stat = fs.statSync(full); } catch { continue; }
+      if (stat.size > 512 * 1024) continue;
+      let buf: Buffer;
+      try { buf = fs.readFileSync(full); } catch { continue; }
+      // 跳过含 NUL 字节的二进制文件
+      if (buf.subarray(0, 1024).includes(0)) continue;
+      const lines = buf.toString("utf8").split(/\r?\n/);
+      for (let i = 0; i < lines.length; i++) {
+        if (matcher(lines[i])) {
+          matches.push(`${rel}:${i + 1}:${lines[i].slice(0, 240)}`);
+          if (matches.length >= maxMatches) return;
+        }
+      }
+    }
+  };
+  walk(startDir);
+  return matches;
+}
+
 export function createWorkspaceTools(
   roots: WorkspaceRoots | string,
   taskId: string,
@@ -129,31 +246,131 @@ export function createWorkspaceTools(
   abortSignal?: AbortSignal
 ) {
   const multiRoot = toRoots(roots).extra.length > 0;
-  const rootParam = z.string().optional().describe("根目录名或绝对路径；缺省 = 主目录");
+  const rootParam = z.string().optional().describe("仅限 fs.listRoots 列出的根目录，主目录请省略。子目录写入 filePath 或 dir");
+  // A wrong selector is a correctable tool argument. Keep the original root checks
+  // and return the failed call to the model without guessing a substitute path.
+  const resolveFile = (root: string | undefined, filePath: string) => {
+    try {
+      return resolveSafePathInRoots(roots, root, filePath);
+    } catch (err) {
+      if (!(err instanceof UnknownRootError)) throw err;
+      return { error: `${err.message}。请用 fs.listRoots 确认项目根目录，子目录写入 filePath。` };
+    }
+  };
 
   return {
     "fs.readFile": tool({
-      description: "读取项目工作区内的指定文件内容",
+      description:
+        "读取项目工作区内的指定文件内容。大文件请使用 startLine / endLine 分段读取（1-based 闭区间），避免截断。",
       parameters: z.object({
         filePath: z.string().describe("相对于根目录的文件路径（也可用落在任一根内的绝对路径）"),
+        startLine: z.number().int().min(1).optional().describe("可选：起始行号（从 1 开始）"),
+        endLine: z.number().int().min(1).optional().describe("可选：结束行号（含该行）"),
+        withLineNumbers: z.boolean().optional().describe("可选：为 true 时每行前附带行号，便于定位编辑"),
         root: rootParam
       }),
-      execute: async ({ filePath, root }) => {
-        const { root: entry, fullPath } = resolveSafePathInRoots(roots, root, filePath);
+      execute: async ({ filePath, startLine, endLine, withLineNumbers, root }) => {
+        const resolved = resolveFile(root, filePath);
+        if ("error" in resolved) return resolved;
+        const { root: entry, fullPath } = resolved;
         if (!fs.existsSync(fullPath)) return { error: `文件不存在: ${filePath}` };
-        const content = fs.readFileSync(fullPath, "utf8");
-        return { filePath, root: entry.name, content: content.slice(0, 30000) };
+        const stat = fs.statSync(fullPath);
+        if (stat.isDirectory()) return { error: `${filePath} 是目录，请改用 fs.listDir 查看目录内容` };
+        const raw = fs.readFileSync(fullPath, "utf8");
+        const lines = raw.split(/\r?\n/);
+        const totalLines = lines.length;
+        const hasRange = startLine !== undefined || endLine !== undefined;
+        const maxChars = 30_000;
+
+        if (!hasRange && !withLineNumbers && raw.length <= maxChars) {
+          return { filePath, root: entry.name, totalLines, startLine: 1, endLine: totalLines, truncated: false, content: raw };
+        }
+
+        const from = Math.max(1, Math.min(startLine ?? 1, totalLines));
+        const requestedEnd = endLine !== undefined ? Math.max(from, Math.min(endLine, totalLines)) : totalLines;
+        const picked: string[] = [];
+        let chars = 0;
+        let actualEnd = from - 1;
+        let truncated = false;
+        for (let lineNo = from; lineNo <= requestedEnd; lineNo++) {
+          const line = withLineNumbers || hasRange ? `${lineNo}: ${lines[lineNo - 1]}` : lines[lineNo - 1];
+          if (picked.length > 0 && chars + line.length + 1 > maxChars) {
+            truncated = true;
+            break;
+          }
+          picked.push(line);
+          chars += line.length + 1;
+          actualEnd = lineNo;
+        }
+        if (actualEnd < totalLines && !hasRange) truncated = true;
+        return {
+          filePath,
+          root: entry.name,
+          totalLines,
+          startLine: from,
+          endLine: Math.max(from, actualEnd),
+          truncated,
+          ...(truncated && actualEnd < totalLines
+            ? { nextHint: `文件共 ${totalLines} 行，当前仅返回第 ${from}-${actualEnd} 行，请传 startLine: ${actualEnd + 1} 继续读取` }
+            : {}),
+          content: picked.join("\n")
+        };
+      }
+    }),
+
+    "fs.listDir": tool({
+      description: "列出工作区目录结构（自动跳过 .git / node_modules 等构建依赖目录），便于快速定位项目文件",
+      parameters: z.object({
+        dirPath: z.string().optional().describe("相对于根目录的子目录路径，默认 '.'"),
+        maxDepth: z.number().int().min(1).max(4).optional().describe("遍历深度，默认 2，最大 4"),
+        limit: z.number().int().min(1).max(500).optional().describe("最多返回条目数，默认 200"),
+        root: rootParam
+      }),
+      execute: async ({ dirPath, maxDepth, limit, root }) => {
+        const resolved = resolveFile(root, dirPath?.trim() || ".");
+        if ("error" in resolved) return resolved;
+        const { root: entry, fullPath } = resolved;
+        if (!fs.existsSync(fullPath)) return { error: `目录不存在: ${dirPath || "."}` };
+        if (!fs.statSync(fullPath).isDirectory()) return { error: `${dirPath || "."} 不是目录` };
+        const depthCap = Math.min(Math.max(maxDepth ?? 2, 1), 4);
+        const itemCap = Math.min(Math.max(limit ?? 200, 1), 500);
+        const items: Array<{ path: string; type: "file" | "dir" }> = [];
+        let truncated = false;
+        const walk = (dir: string, depth: number) => {
+          if (items.length >= itemCap) { truncated = true; return; }
+          let entries: fs.Dirent[];
+          try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+          entries.sort((a, b) => {
+            if (a.isDirectory() !== b.isDirectory()) return a.isDirectory() ? -1 : 1;
+            return a.name.localeCompare(b.name);
+          });
+          for (const dirent of entries) {
+            if (items.length >= itemCap) { truncated = true; return; }
+            if (dirent.isDirectory() && DEFAULT_IGNORED_DIRS.has(dirent.name)) continue;
+            const child = path.join(dir, dirent.name);
+            const rel = path.relative(entry.path, child) || dirent.name;
+            if (dirent.isDirectory()) {
+              items.push({ path: `${rel}/`, type: "dir" });
+              if (depth < depthCap) walk(child, depth + 1);
+            } else {
+              items.push({ path: rel, type: "file" });
+            }
+          }
+        };
+        walk(fullPath, 1);
+        return { root: entry.name, dirPath: dirPath?.trim() || ".", count: items.length, truncated, entries: items };
       }
     }),
 
     "fs.searchCode": tool({
-      description: "在项目工作区内搜索关键词或函数定义（可选 dir 指定相对子目录）",
+      description: "在项目工作区内搜索关键词或正则表达式（支持 Git 与非 Git 目录；可选 dir 指定子目录，filePattern 过滤文件名）",
       parameters: z.object({
         query: z.string().describe("要搜索的字符串或正则表达式"),
         dir: z.string().optional().describe("可选：相对于根目录的子目录路径，如 packages/agent-daemon/src"),
+        filePattern: z.string().optional().describe("可选：文件路径过滤通配符，如 *.ts"),
         root: rootParam
       }),
-      execute: async ({ query, dir, root }) => {
+      execute: async ({ query, dir, filePattern, root }) => {
         let entry: { name: string; path: string };
         let searchRelDir = dir?.trim() || "";
         try {
@@ -164,26 +381,56 @@ export function createWorkspaceTools(
             const sub = resolveSafePathInRoots(roots, undefined, root.trim());
             entry = sub.root;
             searchRelDir = path.relative(entry.path, sub.fullPath) || ".";
+          } else if (err instanceof UnknownRootError) {
+            return { error: `${err.message}。请用 fs.listRoots 确认项目根目录，子目录写入 dir。` };
           } else {
             throw err;
           }
         }
         let targetRel = "";
+        let targetFull = entry.path;
         if (searchRelDir && searchRelDir !== ".") {
           const resolvedSub = resolveSafePathInRoots(roots, entry.name, searchRelDir);
           if (!fs.existsSync(resolvedSub.fullPath)) {
             return { root: entry.name, matches: `目录不存在: ${searchRelDir}` };
           }
+          targetFull = resolvedSub.fullPath;
           targetRel = path.relative(entry.path, resolvedSub.fullPath);
         }
+        let inGitRepo = false;
         try {
-          const args = ["grep", "-n", "-I", "--", query];
-          if (targetRel) args.push("--", targetRel);
-          const out = execFileSync("git", args, { cwd: entry.path, encoding: "utf8" });
-          return { root: entry.name, matches: out.split("\n").slice(0, 60).join("\n") || "未找到匹配项" };
+          execFileSync("git", ["rev-parse", "--is-inside-work-tree"], { cwd: entry.path, stdio: "ignore" });
+          inGitRepo = true;
         } catch {
-          return { root: entry.name, matches: "未找到匹配项或当前目录非 Git 仓库" };
+          inGitRepo = false;
         }
+        if (inGitRepo) {
+          try {
+            const args = ["grep", "-n", "-I", "--", query];
+            const pathspecs: string[] = [];
+            if (targetRel && filePattern?.trim()) pathspecs.push(`${targetRel}/${filePattern.trim()}`);
+            else if (targetRel) pathspecs.push(targetRel);
+            else if (filePattern?.trim()) pathspecs.push(filePattern.trim());
+            if (pathspecs.length > 0) args.push("--", ...pathspecs);
+            const out = execFileSync("git", args, { cwd: entry.path, encoding: "utf8", maxBuffer: 4 * 1024 * 1024 });
+            const lines = out.split("\n").filter(Boolean);
+            return {
+              root: entry.name,
+              truncated: lines.length > 80,
+              matches: lines.slice(0, 80).join("\n") || "未找到匹配项"
+            };
+          } catch (err) {
+            // git grep exit status 1 = no matches; only fall back if git grep errored unexpectedly
+            const status = (err as { status?: number })?.status;
+            if (status === 1) return { root: entry.name, matches: "未找到匹配项" };
+          }
+        }
+        const fallbackMatches = searchNonGitDirectory(entry.path, targetFull, query, filePattern, 80);
+        return {
+          root: entry.name,
+          truncated: fallbackMatches.length >= 80,
+          matches: fallbackMatches.join("\n") || "未找到匹配项"
+        };
       }
     }),
 
@@ -191,7 +438,9 @@ export function createWorkspaceTools(
       description: "查看当前工作区未提交的 Git Diff 代码变更",
       parameters: z.object({ root: rootParam }),
       execute: async ({ root }) => {
-        const { root: entry } = resolveSafePathInRoots(roots, root, ".");
+        const resolved = resolveFile(root, ".");
+        if ("error" in resolved) return resolved;
+        const { root: entry } = resolved;
         try {
           const diff = execFileSync("git", ["diff"], { cwd: entry.path, encoding: "utf8" });
           return { root: entry.name, diff: diff.slice(0, 30000) || "工作区干净，暂无未提交变更" };
@@ -205,7 +454,9 @@ export function createWorkspaceTools(
       description: "查看当前项目 Git 状态",
       parameters: z.object({ root: rootParam }),
       execute: async ({ root }) => {
-        const { root: entry } = resolveSafePathInRoots(roots, root, ".");
+        const resolved = resolveFile(root, ".");
+        if ("error" in resolved) return resolved;
+        const { root: entry } = resolved;
         try {
           const status = execFileSync("git", ["status", "--short"], { cwd: entry.path, encoding: "utf8" });
           return { root: entry.name, status: status || "工作区干净" };
@@ -215,8 +466,80 @@ export function createWorkspaceTools(
       }
     }),
 
+    "fs.editFile": tool({
+      description:
+        "对已有项目文件进行精准局部修改（推荐优先于 fs.writeFile，避免重写大文件导致截断）。支持单处替换（oldText + newText）或同文件多处原子替换（edits 数组）。会生成 Diff 补丁并经过审批与并发锁校验。",
+      parameters: z.object({
+        filePath: z.string().describe("相对于根目录的目标文件路径"),
+        oldText: z.string().optional().describe("单处修改时：文件中需要被精确匹配的原始片段（含缩进与换行）"),
+        newText: z.string().optional().describe("单处修改时：替换后的新内容"),
+        replaceAll: z.boolean().optional().describe("单处修改时：是否替换所有匹配项（默认 false，要求唯一匹配）"),
+        edits: z
+          .array(
+            z.object({
+              oldText: z.string().describe("需要被精确匹配的原始片段"),
+              newText: z.string().describe("替换后的新内容"),
+              replaceAll: z.boolean().optional().describe("是否替换所有匹配项")
+            })
+          )
+          .optional()
+          .describe("同文件多处顺序替换列表（与 oldText/newText 二选一）"),
+        reason: z.string().describe("本次修改的简要说明"),
+        root: rootParam
+      }),
+      execute: async ({ filePath, oldText, newText, replaceAll, edits, reason, root }) => {
+        if (abortSignal?.aborted) return { status: "cancelled", message: "任务已取消，修改未执行" };
+        const resolved = resolveFile(root, filePath);
+        if ("error" in resolved) return resolved;
+        const { root: entry, fullPath } = resolved;
+        if (!fs.existsSync(fullPath)) {
+          return { error: `文件不存在: ${filePath}。若需创建新文件请改用 fs.writeFile` };
+        }
+        const patchList: FileEditPatch[] = edits && edits.length > 0
+          ? edits
+          : oldText !== undefined && newText !== undefined
+            ? [{ oldText, newText, replaceAll }]
+            : [];
+        const oldContent = fs.readFileSync(fullPath, "utf8");
+        const applied = applyFileEdits(oldContent, patchList);
+        if (!applied.ok) return { error: applied.error };
+
+        const unifiedDiff = createTwoFilesPatch(filePath, filePath, oldContent, applied.nextContent);
+        const decision = await requestApproval({
+          taskId,
+          riskLevel: "medium",
+          actionType: "fs.writeFile",
+          summary: multiRoot ? `[${entry.name}] 编辑文件 ${filePath}: ${reason}` : `编辑文件 ${filePath}: ${reason}`,
+          payload: { filePath, unifiedDiff, rootPath: entry.path, rootName: entry.name }
+        });
+        if (!decision.approved) {
+          return {
+            status: "rejected",
+            message: decision.feedback
+              ? `用户拒绝了此次文件修改，并给出以下审阅意见：\n${decision.feedback}\n请逐条处理后重新提交。`
+              : "用户拒绝了此次文件修改操作"
+          };
+        }
+        if (abortSignal?.aborted) return { status: "cancelled", message: "任务已取消，修改未执行" };
+
+        const finalContent = typeof decision.content === "string" ? decision.content : applied.nextContent;
+        return withFileLock(fullPath, () => {
+          const currentContent = fs.existsSync(fullPath) ? fs.readFileSync(fullPath, "utf8") : "";
+          if (currentContent !== oldContent) {
+            return {
+              status: "conflict",
+              filePath,
+              message: "文件在审批期间已被其他并发节点或任务修改，本次编辑已阻止。请重新 fs.readFile 获取最新内容后重试。"
+            };
+          }
+          fs.writeFileSync(fullPath, finalContent, "utf8");
+          return { status: "applied", filePath, root: entry.name, editsApplied: applied.replacements };
+        });
+      }
+    }),
+
     "fs.writeFile": tool({
-      description: "创建或覆盖修改项目文件（会先生成 Diff 补丁并请求用户审批；并发写入同一文件时自动串行化并检测冲突）",
+      description: "创建新文件或整文件覆盖修改项目文件（修改已有大文件时优先用 fs.editFile；会先生成 Diff 补丁并请求用户审批）",
       parameters: z.object({
         filePath: z.string().describe("相对于根目录的目标文件路径"),
         newContent: z.string().describe("完整的最新文件内容"),
@@ -225,7 +548,9 @@ export function createWorkspaceTools(
       }),
       execute: async ({ filePath, newContent, reason, root }) => {
         if (abortSignal?.aborted) return { status: "cancelled", message: "任务已取消，写入未执行" };
-        const { root: entry, fullPath } = resolveSafePathInRoots(roots, root, filePath);
+        const resolved = resolveFile(root, filePath);
+        if ("error" in resolved) return resolved;
+        const { root: entry, fullPath } = resolved;
         const oldContent = fs.existsSync(fullPath) ? fs.readFileSync(fullPath, "utf8") : "";
         const unifiedDiff = createTwoFilesPatch(filePath, filePath, oldContent, newContent);
         const decision = await requestApproval({

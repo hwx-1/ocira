@@ -14,6 +14,8 @@ export function taskStatusLabel(status: TaskStatus): string {
       return "失败";
     case "cancelled":
       return "已取消";
+    case "waiting_input":
+      return "等待回答";
     case "interrupted":
       return "已中断";
     default:
@@ -25,6 +27,7 @@ export function taskStatusTone(status: TaskStatus): Tone {
   switch (status) {
     case "running":
       return "blue";
+    case "waiting_input":
     case "queued":
       return "amber";
     case "completed":
@@ -133,6 +136,7 @@ export function describeEvent(event: DaemonEvent): string | null {
     case "task.model_selected":
       return `第 ${Number(event.round ?? 1)} 轮选用模型 ${String(event.modelName ?? "")}`;
     case "task.finished":
+      if (event.status === "waiting_input") return "等待你的回答";
       return `任务结束：${TASK_FINISHED_LABEL[String(event.status ?? "")] ?? String(event.status ?? "")}`;
     case "task.follow_up":
       return `追加指令（第 ${Number(event.round ?? 0)} 轮）`;

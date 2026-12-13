@@ -74,6 +74,18 @@ describe("createWorkspaceTools 多根", () => {
     expect(res).toMatchObject({ root: "extra", content: "extra-b" });
   });
 
+  it("未知 root 作为工具错误回传，不猜测目标目录，也不放宽越界限制", async () => {
+    const tools = createWorkspaceTools(roots(), "task_test", async () => { throw new Error("不应进入审批"); });
+    const read = tools["fs.readFile"];
+    const result = await read.execute!({ root: outside, filePath: "secret.txt" }, {} as never);
+    expect(result).toMatchObject({ error: expect.stringContaining("fs.listRoots") });
+    expect(result).not.toHaveProperty("content");
+    await expect(read.execute!({ filePath: "../outside/secret.txt" }, {} as never)).rejects.toThrow(/拒绝访问/);
+    const write = await tools["fs.writeFile"].execute!({ root: outside, filePath: "a.txt", newContent: "bad", reason: "test" }, {} as never);
+    expect(write).toMatchObject({ error: expect.stringContaining("未知的根目录") });
+    expect(fs.readFileSync(path.join(primary, "a.txt"), "utf8")).toBe("primary-a");
+  });
+
   it("fs.listRoots 返回主根与附加根", async () => {
     const tools = createWorkspaceTools(roots(), "task_test", async () => ({ approved: true }));
     const res = await tools["fs.listRoots"].execute!({} as never, {} as never);
@@ -125,5 +137,78 @@ describe("createWorkspaceTools 多根", () => {
     await expect(
       tools["fs.searchCode"].execute!({ query: "secret", root: "../outside" } as never, {} as never)
     ).rejects.toThrow(/拒绝访问工作区之外的路径/);
+  });
+
+  it("fs.readFile 支持行号分段读取大文件并提示下一页", async () => {
+    const bigLines = Array.from({ length: 120 }, (_, i) => `line-${i + 1}: ${"x".repeat(300)}`);
+    fs.writeFileSync(path.join(primary, "big.txt"), bigLines.join("\n"));
+    const tools = createWorkspaceTools(roots(), "task_test", async () => ({ approved: true }));
+    const first = await tools["fs.readFile"].execute!({ filePath: "big.txt" } as never, {} as never) as Record<string, unknown>;
+    expect(first.totalLines).toBe(120);
+    expect(first.truncated).toBe(true);
+    expect(String(first.nextHint)).toContain("startLine:");
+
+    const page = await tools["fs.readFile"].execute!(
+      { filePath: "big.txt", startLine: 105, endLine: 110 } as never,
+      {} as never
+    ) as Record<string, unknown>;
+    expect(page.startLine).toBe(105);
+    expect(page.endLine).toBe(110);
+    expect(String(page.content)).toContain("105: line-105:");
+    expect(String(page.content)).toContain("110: line-110:");
+    expect(String(page.content)).not.toContain("104: line-104:");
+  });
+
+  it("fs.editFile 支持精准单处与多处原子修改，并在匹配失败时返回可自纠错误", async () => {
+    const target = path.join(primary, "editable.ts");
+    fs.writeFileSync(target, "const a = 1;\nconst b = 2;\nconst c = 3;\n");
+    const approvals: Array<{ summary: string; payload: { unifiedDiff: string } }> = [];
+    const tools = createWorkspaceTools(roots(), "task_test", async (req) => {
+      approvals.push({ summary: req.summary, payload: { unifiedDiff: req.payload.unifiedDiff } });
+      return { approved: true };
+    });
+
+    const missing = await tools["fs.editFile"].execute!(
+      { filePath: "editable.ts", oldText: "const z = 9;", newText: "const z = 10;", reason: "miss" } as never,
+      {} as never
+    );
+    expect(missing).toMatchObject({ error: expect.stringContaining("未找到匹配") });
+    expect(approvals).toHaveLength(0);
+
+    const applied = await tools["fs.editFile"].execute!(
+      {
+        filePath: "editable.ts",
+        edits: [
+          { oldText: "const a = 1;", newText: "const a = 10;" },
+          { oldText: "const c = 3;", newText: "const c = 30;" }
+        ],
+        reason: "update constants"
+      } as never,
+      {} as never
+    );
+    expect(applied).toMatchObject({ status: "applied", editsApplied: 2 });
+    expect(approvals).toHaveLength(1);
+    expect(approvals[0].payload.unifiedDiff).toContain("-const a = 1;");
+    expect(approvals[0].payload.unifiedDiff).toContain("+const c = 30;");
+    expect(fs.readFileSync(target, "utf8")).toBe("const a = 10;\nconst b = 2;\nconst c = 30;\n");
+  });
+
+  it("fs.listDir 跳过 node_modules 并返回清晰目录树，fs.searchCode 在非 Git 目录可检索", async () => {
+    fs.mkdirSync(path.join(primary, "node_modules", "pkg"), { recursive: true });
+    fs.writeFileSync(path.join(primary, "node_modules", "pkg", "ignored.ts"), "SEARCH_TARGET_TOKEN");
+    fs.mkdirSync(path.join(primary, "src"), { recursive: true });
+    fs.writeFileSync(path.join(primary, "src", "feature.ts"), "export const flag = 'SEARCH_TARGET_TOKEN';\n");
+    const tools = createWorkspaceTools(roots(), "task_test", async () => ({ approved: true }));
+
+    const listed = await tools["fs.listDir"].execute!({ maxDepth: 2 } as never, {} as never) as { entries: Array<{ path: string }> };
+    expect(listed.entries.some((e) => e.path === "src/feature.ts")).toBe(true);
+    expect(listed.entries.some((e) => e.path.includes("node_modules"))).toBe(false);
+
+    const searched = await tools["fs.searchCode"].execute!(
+      { query: "SEARCH_TARGET_TOKEN", filePattern: "*.ts" } as never,
+      {} as never
+    ) as { matches: string };
+    expect(searched.matches).toContain("src/feature.ts:1:");
+    expect(searched.matches).not.toContain("node_modules");
   });
 });

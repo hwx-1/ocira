@@ -46,8 +46,8 @@ export const EXPERT_CAPABILITY_META: Record<ExpertCapability, { label: string; d
   all: { label: "全部工具", description: "放行全部系统工具，仅建议用于可信的自定义专家" }
 };
 
-const READ_TOOLS: BuiltinSystemToolName[] = ["fs.readFile", "fs.searchCode", "fs.listRoots"];
-const CODE_TOOLS: BuiltinSystemToolName[] = [...READ_TOOLS, "fs.writeFile"];
+const READ_TOOLS: BuiltinSystemToolName[] = ["fs.readFile", "fs.listDir", "fs.searchCode", "fs.listRoots"];
+const CODE_TOOLS: BuiltinSystemToolName[] = [...READ_TOOLS, "fs.editFile", "fs.writeFile"];
 const TERMINAL_TOOLS: BuiltinSystemToolName[] = ["pty.execCommand", "job.status", "job.output", "job.kill"];
 const GIT_TOOLS: BuiltinSystemToolName[] = ["git.diff", "git.status"];
 const DELEGATE_TOOLS: BuiltinSystemToolName[] = [
@@ -94,7 +94,7 @@ export function inferExpertCapabilities(allowedTools: SystemToolName[]): ExpertC
     return ["all"];
   }
   const capabilities = new Set<ExpertCapability>();
-  if (tools.has("fs.writeFile")) capabilities.add("code");
+  if (tools.has("fs.writeFile") || tools.has("fs.editFile")) capabilities.add("code");
   if (READ_TOOLS.some((tool) => tools.has(tool))) capabilities.add("read");
   if (TERMINAL_TOOLS.some((tool) => tools.has(tool))) capabilities.add("terminal");
   if (GIT_TOOLS.some((tool) => tools.has(tool))) capabilities.add("git");

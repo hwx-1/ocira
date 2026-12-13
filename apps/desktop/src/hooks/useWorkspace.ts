@@ -12,6 +12,7 @@ import {
   type PluginInfo,
   type ProjectInfo,
   type TaskDetail,
+  turnEndStatus,
   type TaskSummary
 } from "../lib/workspace-types";
 
@@ -366,7 +367,7 @@ export function useWorkspace(enabled: boolean) {
         );
       }
       if (type === "task.finished") {
-        const status = ev.status === "completed" ? "completed" : ev.status === "cancelled" ? "cancelled" : "failed";
+        const status = turnEndStatus(ev.status);
         setTasks((prev) =>
           prev.map((t) => (t.id === taskId ? { ...t, status, updatedAt: Date.now() } : t))
         );

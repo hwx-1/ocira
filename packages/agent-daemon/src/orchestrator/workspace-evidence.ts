@@ -3,23 +3,13 @@ import { execFile } from "node:child_process";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
-import { isInteractiveClarificationPrompt } from "./prompt-intent.js";
+export { requiresWorkspaceChangeEvidence } from "./prompt-intent.js";
 
 const exec = promisify(execFile);
 const MAX_FILES = 20_000;
 const MAX_BYTES = 256 * 1024 * 1024;
 const EXCLUDED = new Set([".git", "node_modules"]);
 const FALLBACK_EXCLUDED = new Set([...EXCLUDED, ".cache", ".next", ".venv", "venv", "__pycache__", "dist", "build", "target"]);
-
-/** Conservative heuristic, not a semantic verdict on the task's success. */
-export function requiresWorkspaceChangeEvidence(prompt: string): boolean {
-  if (isInteractiveClarificationPrompt(prompt)) return false;
-  if (/(不要|无需|不需要|禁止|不得|仅供|只需|只做|仅做).{0,12}(修改|改动|更改|写入|实现|代码)|(?:只|仅)(?:做|进行)?(?:分析|审查|评审|解释|讨论|建议)|\b(?:do not|don't|without)\s+(?:modify|edit|change|implement)\b|\b(?:review|explain|analy[sz]e)\s+only\b/i.test(prompt)) return false;
-  if (/^(?:(?:请问|如何|怎么|为什么|能否解释)|(?:what|how|why)\b)/i.test(prompt.trim())) return false;
-  const action = /(修改|修复|实现|重构|新增|编写|完善|改造|解决|优化|fix|implement|refactor|patch|modify|edit)/i;
-  const scope = /(代码|源码|程序|项目|工程|仓库|功能|组件|按钮|界面|页面|布局|接口|bug|code|software|project|repo|feature|component|app|application)/i;
-  return action.test(prompt) && scope.test(prompt);
-}
 
 type Snapshot = { ok: true; digest: string; fileCount: number } | { ok: false; reason: string };
 

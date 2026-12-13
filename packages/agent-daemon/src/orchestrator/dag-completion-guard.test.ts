@@ -46,6 +46,7 @@ describe("DAG 续跑与完成判定", () => {
     expect(state.stream).toHaveBeenCalledTimes(2);
     const next = state.stream.mock.calls[1][0];
     expect(next.tools).toBeDefined();
+    expect(next.messages.map((m: { role: string }) => m.role)).toEqual(["user", "assistant", "tool"]);
     expect(next.messages).toEqual(expect.arrayContaining([
       expect.objectContaining({ role: "assistant", content: expect.arrayContaining([expect.objectContaining({ type: "tool-call", toolCallId: "c1" })]) }),
       expect.objectContaining({ role: "tool", content: expect.arrayContaining([expect.objectContaining({ toolCallId: "c1", result: "file content" })]) })
@@ -75,6 +76,55 @@ describe("DAG 续跑与完成判定", () => {
     state.stream.mockImplementation(() => streamOf([{ type: "text-delta", textDelta: "已经完成了全部任务。" }]));
     const { orchestrator } = setup();
     await expect(orchestrator.executeTask("t", "需求", "/tmp", "coder", selected)).rejects.toThrow(/未完成节点/);
+  });
+
+  it("摘要或工具流异常保留具体原因，不给访谈或验证节点派写入型修复任务", async () => {
+    for (const isVerificationStep of [false, true]) {
+      state.stream.mockClear();
+      state.stream.mockImplementation(() => streamOf([{ type: "error", error: new Error("上下文摘要未正常完成") }]));
+      const { orchestrator, broadcast } = setup([{ ...node, isVerificationStep }]);
+      await expect(orchestrator.executeTask("t", "需求", "/tmp", "coder", selected)).rejects.toThrow("上下文摘要未正常完成");
+      expect(state.stream).toHaveBeenCalledTimes(1);
+      expect(JSON.stringify(broadcast.mock.calls)).not.toContain("自动修复");
+    }
+  });
+
+  it("工具返回后以 stop 结束的响应也需要把结果交给模型，不能把调用前的正文当成最终回答", async () => {
+    state.stream.mockImplementationOnce(() => streamOf([
+      { type: "text-delta", textDelta: "现在开始执行。" },
+      { type: "tool-call", toolCallId: "id", toolName: "fs_readFile", args: {} },
+      { type: "tool-result", toolCallId: "id", toolName: "fs_readFile", result: "result" },
+      { type: "step-finish" }, { type: "finish", finishReason: "stop" }
+    ])).mockImplementationOnce(() => streamOf([
+      { type: "text-delta", textDelta: "已读取并检查。" }, { type: "finish", finishReason: "stop" }
+    ]));
+    const { orchestrator, broadcast } = setup();
+    await orchestrator.executeTask("t", "需求", "/tmp", "coder", selected);
+    expect(state.stream).toHaveBeenCalledTimes(2);
+    expect(state.stream.mock.calls[1][0].messages.at(-1).role).toBe("tool");
+    expect(JSON.stringify(broadcast.mock.calls)).not.toContain("达到模型限制");
+  });
+
+  it("仅查阅本地文件又提出重复问题时，允许一次安全的实际交付尝试", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "delivery-read-")); tempDirs.push(dir);
+    state.stream.mockImplementationOnce((params) => {
+      params.onRoute({ endpointId: "p", logicalModelId: "p", toolEventsObservable: true });
+      return streamOf([
+        { type: "tool-call", toolCallId: "r", toolName: "fs_readFile", args: {} },
+        { type: "tool-result", toolCallId: "r", toolName: "fs_readFile", result: "already checked" },
+        { type: "step-finish" }, { type: "text-delta", textDelta: "是否按推荐进行修改？" },
+        { type: "finish", finishReason: "stop" }
+      ]);
+    });
+    state.stream.mockImplementationOnce(() => ({ fullStream: (async function* () {
+      await fs.writeFile(path.join(dir, "component.ts"), "changed");
+      yield { type: "text-delta", textDelta: "修改完成。" };
+      yield { type: "finish", finishReason: "stop" };
+    })() }));
+    const { orchestrator } = setup();
+    await orchestrator.executeTask("t", "优化项目页面", dir, "coder", selected);
+    expect(state.stream).toHaveBeenCalledTimes(2);
+    expect(await fs.readFile(path.join(dir, "component.ts"), "utf8")).toBe("changed");
   });
 
   it("修复并复测成功后，原有下游依赖可以继续执行", async () => {

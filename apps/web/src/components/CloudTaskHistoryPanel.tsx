@@ -47,6 +47,7 @@ const STATUS_LABELS: Record<string, string> = {
   failed: "失败",
   canceled: "已取消",
   cancelled: "已取消",
+  waiting_input: "等待回答",
   interrupted: "已中断"
 };
 

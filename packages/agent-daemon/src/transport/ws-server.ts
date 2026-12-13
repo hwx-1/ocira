@@ -58,6 +58,9 @@ import { modelPool } from "../model-pool/gateway.js";
 import { scanLocalAgents } from "../model-pool/local-agents.js";
 import { analyzeImages } from "../model-pool/vision.js";
 import { MultiExpertDagOrchestrator, type TaskModelSelection } from "../orchestrator/dag-engine.js";
+import { resolveTurnIntent } from "../orchestrator/prompt-intent.js";
+import { buildFollowUpTurn } from "../orchestrator/turn-context.js";
+import { buildTurnConversationMessages } from "../orchestrator/turn-history.js";
 import { createWorkspaceTools } from "../sandbox/fs-safe.js";
 import type { ApprovalDecision } from "../sandbox/approvals.js";
 import { APP_VERSION, DAEMON_VERSION } from "../version.js";
@@ -119,7 +122,6 @@ import { loadPanelHtml } from "../plugin-panels/load.js";
 import { PluginScanner } from "../plugin-scanner/scanner.js";
 import {
   buildSummonedSkillsPrompt,
-  extractSummonedSkillsPrompt,
   readLocalSkillByIdOrName,
   scanLocalSkills,
   type LocalSkillScanOptions
@@ -369,6 +371,8 @@ export class DaemonControlHub {
   private taskSemaphore = new Semaphore(engineSettings.get().execution.maxConcurrentTasks);
   /** 运行/排队中的任务 -> 取消控制器与启动状态 */
   private activeTasks = new Map<string, { controller: AbortController; started: boolean; resumeAfterAbort?: boolean }>();
+  /** Codex-style mid-turn steering buffer: consumed between tool steps without aborting in-flight work. */
+  private steeringQueues = new Map<string, Array<{ followUpId: number; prompt: string }>>();
   private resumingFollowUps = new Map<string, { cancelled: boolean }>();
   /** 认领客户端 -> 其认领且尚未开跑的任务；断线时释放回共享队列 */
   private queueClaims = new Map<WebSocket, Set<string>>();
@@ -549,6 +553,56 @@ export class DaemonControlHub {
     );
     this.orchestrator = new MultiExpertDagOrchestrator({
       broadcast: (event) => this.broadcast(event),
+      getTurnIntent: (taskId, round) => daemonDb.getTaskRound(taskId, round)?.turnIntent,
+      getConversationMessages: (taskId, round, currentTurnPrompt) => {
+        if (round <= 1) return undefined;
+        const task = daemonDb.getTask(taskId);
+        if (!task) return undefined;
+        // 去掉旧式单条拼接里的【对话历史】段，把历史交给真实 user/assistant 消息数组，保留本轮记忆、Skill、工具清单与验收要求。
+        const stripped = currentTurnPrompt.replace(
+          /【对话历史】[\s\S]*?【本轮新指令（第 \d+ 轮续跑）】/g,
+          `【本轮新指令（第 ${round} 轮）】`
+        );
+        return buildTurnConversationMessages({
+          originalPrompt: task.prompt,
+          transcript: daemonDb.listTaskTranscript(taskId),
+          events: daemonDb.getAllTaskEvents(taskId),
+          currentRound: round,
+          currentPrompt: stripped
+        });
+      },
+      onTurnCompleted: ({ taskId, round, status, assistantOutput, toolSummary }) => {
+        try {
+          if (!assistantOutput.trim() && !toolSummary?.trim()) return;
+          daemonDb.appendTaskTranscript({
+            taskId,
+            round,
+            role: "assistant",
+            content: assistantOutput.trim(),
+            toolSummary: toolSummary?.trim() || null,
+            status
+          });
+        } catch (err) {
+          console.warn(`[Daemon] 保存任务对话记录失败 (${taskId} r${round}): ${String(err)}`);
+        }
+      },
+      consumeSteeringMessages: (taskId) => {
+        const queued = this.steeringQueues.get(taskId);
+        if (!queued || queued.length === 0) return [];
+        const items = queued.splice(0, queued.length);
+        const task = daemonDb.getTask(taskId);
+        const round = task?.round ?? 1;
+        for (const item of items) {
+          daemonDb.deleteQueuedFollowUp(taskId, item.followUpId);
+          try {
+            daemonDb.appendTaskTranscript({ taskId, round, role: "user", content: item.prompt });
+          } catch {
+            /* ignore transcript write error */
+          }
+          this.broadcast({ type: "task.follow_ups_changed", taskId, reason: "shifted", followUpId: item.followUpId });
+        }
+        return items.map((item) => item.prompt);
+      },
       prepareExecution: async ({ taskId }) => {
         const task = daemonDb.getTask(taskId);
         if (!task) return;
@@ -928,6 +982,7 @@ export class DaemonControlHub {
       projectPath,
       prompt: input.prompt,
       effectivePrompt,
+      skillPrompt: summonedSkills.prompt,
       expertId: bot.expert_id,
       modelSelection: modelPool.selectBotModel(bot.preferred_model_id),
       requirePlanApproval: bot.approval_mode === "manual",
@@ -1205,6 +1260,10 @@ export class DaemonControlHub {
       this.groupTaskStartedNodes.delete(taskId);
       const status = String(event.status ?? "failed") as GroupMemberState;
       setStatus(status);
+      if (status === "waiting_input") {
+        post("progress", daemonDb.getLatestTaskOutput(taskId)?.trim() || "等待你的回答", { status });
+        return;
+      }
       const label = status === "completed" ? "任务完成" : status === "cancelled" ? "任务已取消" : "任务失败";
       const latestOutput = daemonDb.getLatestTaskOutput(taskId)?.trim();
       const result = status === "completed" ? latestOutput?.slice(-6_000) : undefined;
@@ -3323,6 +3382,7 @@ export class DaemonControlHub {
                     projectPath: group.project_path,
                     prompt: `[${bot.name}] ${content}`,
                     effectivePrompt,
+                    skillPrompt: summonedSkills.prompt,
                     expertId: bot.expert_id,
                     modelSelection: modelPool.selectBotModel(bot.preferred_model_id)
                   });
@@ -3945,7 +4005,7 @@ export class DaemonControlHub {
           } else if (method === "task.followUp.list") {
             const taskId = String(params.taskId || "");
             if (!daemonDb.getTask(taskId)) throw new Error(`任务不存在: ${taskId}`);
-            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { items: daemonDb.listQueuedFollowUps(taskId) } }));
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { items: this.queuedFollowUpViews(taskId) } }));
           } else if (
             method === "task.followUp.update" ||
             method === "task.followUp.delete" ||
@@ -3961,14 +4021,24 @@ export class DaemonControlHub {
               if (!prompt) throw new Error("追问内容不能为空");
               if (prompt.length > 4000) throw new Error("追问最多 4000 个字符");
               daemonDb.updateQueuedFollowUp(taskId, followUpId, prompt);
+              const steerList = this.steeringQueues.get(taskId);
+              if (steerList) {
+                for (const item of steerList) if (item.followUpId === followUpId) item.prompt = prompt;
+              }
             } else if (method === "task.followUp.delete") {
               daemonDb.deleteQueuedFollowUp(taskId, followUpId);
+              const steerList = this.steeringQueues.get(taskId);
+              if (steerList) {
+                const next = steerList.filter((item) => item.followUpId !== followUpId);
+                if (next.length > 0) this.steeringQueues.set(taskId, next);
+                else this.steeringQueues.delete(taskId);
+              }
             } else {
               daemonDb.prioritizeQueuedFollowUp(taskId, followUpId);
             }
             const reason = method === "task.followUp.update" ? "updated" : method === "task.followUp.delete" ? "deleted" : "prioritized";
             this.broadcast({ type: "task.follow_ups_changed", taskId, reason, followUpId });
-            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { items: daemonDb.listQueuedFollowUps(taskId) } }));
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { items: this.queuedFollowUpViews(taskId) } }));
           } else if (method === "task.followUp.sendNow") {
             const taskId = String(params.taskId || "");
             if (!daemonDb.getTask(taskId)) throw new Error(`任务不存在: ${taskId}`);
@@ -3993,7 +4063,7 @@ export class DaemonControlHub {
               void this.continueQueuedFollowUp(taskId);
             }
             this.broadcast({ type: "task.follow_ups_changed", taskId, reason: "prioritized", followUpId: rawFollowUpId });
-            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { items: daemonDb.listQueuedFollowUps(taskId), stoppedCurrent } }));
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { items: this.queuedFollowUpViews(taskId), stoppedCurrent } }));
           } else if (method === "job.list") {
             const jobs = daemonDb.listJobs(params.taskId ? String(params.taskId) : undefined, Number(params.limit || 50));
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: jobs }));
@@ -4241,8 +4311,9 @@ export class DaemonControlHub {
               expertId,
               botId: summonedBot?.id,
               requirePlanApproval: params.requirePlanApproval === true,
-              execution: { prompt: effectivePrompt, expertId, attachmentIds, modelChoice, modelSelection }
+              execution: { prompt: effectivePrompt, rawPrompt: prompt, turnIntent: resolveTurnIntent(prompt, summonedSkills.prompt), expertId, attachmentIds, modelChoice, modelSelection }
             });
+            daemonDb.appendTaskTranscript({ taskId, round: 1, role: "user", content: prompt });
             if (worktree) {
               this.broadcast({
                 type: "worktree.created",
@@ -4309,13 +4380,18 @@ export class DaemonControlHub {
               const expertId = params.expertId ? String(params.expertId) : summonedBot?.expert_id;
               const attachmentIds = parseTaskAttachmentIds(params.attachmentIds);
               const modelChoice = params.modelChoice !== undefined ? TaskModelChoiceSchema.parse(params.modelChoice) : undefined;
-              const queuedPrompt = [summonedBotBlock, summonedSkills.prompt, prompt].filter(Boolean).join("\n\n");
-              const queued = daemonDb.enqueueFollowUp(taskId, { prompt: queuedPrompt, expertId, attachmentIds, modelChoice });
+              const queued = daemonDb.enqueueFollowUp(taskId, {
+                prompt, expertId, attachmentIds, modelChoice,
+                context: summonedBotBlock || summonedSkills.prompt
+                  ? { botPrompt: summonedBotBlock, skillPrompt: summonedSkills.prompt } : undefined
+              });
               const steered = followUpMode === "steer" && Boolean(taskEntry?.started);
               if (steered && taskEntry) {
                 daemonDb.prioritizeQueuedFollowUp(taskId, queued.id);
-                taskEntry.resumeAfterAbort = true;
-                this.abortTaskRound(taskId, "task-steered");
+                // 对标 Codex 实时引导：优先在工具步之间无损注入当前推理上下文；若本轮无后续工具调用，结束时自动由 queued_followups 接力。
+                const list = this.steeringQueues.get(taskId) ?? [];
+                list.push({ followUpId: queued.id, prompt });
+                this.steeringQueues.set(taskId, list);
               }
               const position = steered ? 1 : daemonDb.countQueuedFollowUps(taskId);
               this.broadcast({ type: "task.follow_up_queued", taskId, prompt, position, followUpId: queued.id });
@@ -4343,12 +4419,13 @@ export class DaemonControlHub {
                   : params.preferredModelId
                     ? { preferredModelId: String(params.preferredModelId), strict: Boolean(params.strict) }
                     : undefined;
-            const memory = buildMemoryContext(path.resolve(task.workspacePath));
-            const enrichedPrompt = this.buildFollowUpContext(task, prompt, task.round + 1);
-            const effectivePrompt = [memory, buildDirectives(), summonedBotBlock, summonedSkills.prompt, enrichedPrompt].filter(Boolean).join("\n\n");
-            const round = daemonDb.queueTaskFollowUp(taskId, task.round, {
-              prompt: effectivePrompt, expertId, attachmentIds, modelChoice, modelSelection
+            const { prompt: effectivePrompt, turnIntent } = this.buildFollowUpContext(task, prompt, task.round + 1, {
+              botPrompt: summonedBotBlock, skillPrompt: summonedSkills.prompt
             });
+            const round = daemonDb.queueTaskFollowUp(taskId, task.round, {
+              prompt: effectivePrompt, rawPrompt: prompt, turnIntent, expertId, attachmentIds, modelChoice, modelSelection
+            });
+            daemonDb.appendTaskTranscript({ taskId, round, role: "user", content: prompt });
             this.broadcast({ type: "task.follow_up", taskId, prompt, round, attachmentIds });
             const status = this.launchTask(taskId, effectivePrompt, executionRoot, expertId, modelSelection, round, attachmentIds, task.extraRootsJson ? JSON.parse(task.extraRootsJson) as string[] : []);
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: {
@@ -4809,16 +4886,20 @@ export class DaemonControlHub {
       };
 
       return run()
-        .then(() => this.finishTask(taskId, controller.signal.aborted ? "cancelled" : "completed"))
+        .then((result) => this.finishTask(taskId,
+          controller.signal.aborted ? "cancelled" : result === "waiting_input" ? "waiting_input" : "completed"
+        ))
         .catch((err) => {
           if (controller.signal.aborted) {
             this.finishTask(taskId, "cancelled");
           } else {
             console.error(`[Daemon] 任务 ${taskId} 异常: ${String(err)}`);
-            this.finishTask(taskId, "failed");          }
+            this.finishTask(taskId, "failed");
+          }
         })
         .finally(() => {
           this.activeTasks.delete(taskId);
+          this.steeringQueues.delete(taskId);
           if (!bypassQueue) {
             this.taskSemaphore.release();
             // 槽位空出后立即尝试派发共享队列中的积压任务
@@ -4988,57 +5069,23 @@ export class DaemonControlHub {
     };
   }
 
-  /** 续跑上下文：聚合历史轮次的需求、追加指令与各节点产出节选，拼入新一轮主控提示词 */
-  private buildFollowUpContext(task: TaskRow, newPrompt: string, round: number): string {
-    const rows = daemonDb.getAllTaskEvents(task.id);
-    const nodes = new Map<string, { title: string; status: string; output: string }>();
-    const followUps: string[] = [];
-    const reviewFeedback: string[] = [];
-    let goal = "";
-    for (const row of rows) {
-      const e = row.event;
-      if (e.type === "dag.plan_created") {
-        goal = String((e.plan as { goalSummary?: string })?.goalSummary ?? goal);
-      } else if (e.type === "dag.node_update") {
-        const nodeId = String(e.nodeId ?? "");
-        if (/planner|summary|orchestrator/.test(nodeId)) continue;
-        const prev = nodes.get(nodeId) ?? { title: nodeId, status: "pending", output: "" };
-        nodes.set(nodeId, {
-          title: typeof e.title === "string" && e.title ? e.title : prev.title,
-          status: String(e.status ?? prev.status),
-          output: prev.output + (typeof e.outputChunk === "string" ? e.outputChunk : "")
-        });
-      } else if (e.type === "task.follow_up") {
-        followUps.push(String(e.prompt ?? ""));
-      } else if (e.type === "approval.resolved" && e.approved === false && typeof e.feedback === "string" && e.feedback.trim()) {
-        reviewFeedback.push(`[上次操作被拒绝的审阅意见] ${e.feedback.trim()}`);
-      } else if (e.type === "plan.review_resolved" && e.approved === false && typeof e.feedback === "string" && e.feedback.trim()) {
-        reviewFeedback.push(`[上次计划被驳回的意见] ${e.feedback.trim()}`);
-      }
-    }
-    // 本轮追问在构造上下文后才发事件，这里的追问均来自历史轮次。
-    const steps = [...nodes.values()]
-      .filter((n) => n.output.trim())
-      .map((n) => `- [${n.status}] ${n.title}: ${n.output.slice(-800)}`)
-      .join("\n")
-      .slice(-6000);
+  private queuedFollowUpViews(taskId: string) {
+    return daemonDb.listQueuedFollowUps(taskId).map(({ context: _privateContext, ...item }) => item);
+  }
 
-    // 交互型 Skill（如 /grilling）首轮的规范块不会进 task.prompt，续跑时补回来，
-    // 否则「问一轮 → 等回答 → 再问下一轮」会在第二轮退化成普通实现任务。
-    const skillSpec = extractSummonedSkillsPrompt(daemonDb.getTaskRound(task.id, 1)?.prompt);
-
-    return [
-      `【初始需求】${task.prompt}`,
-      skillSpec ? `【本轮继续遵循的 Skill 规范】\n${skillSpec}` : "",
-      followUps.length > 0 ? `【历史追加指令】\n${followUps.map((p, i) => `${i + 1}. ${p}`).join("\n")}` : "",
-      reviewFeedback.length > 0 ? `【历史审阅意见】\n${reviewFeedback.slice(-12).join("\n")}` : "",
-      goal ? `【上一轮拆解摘要】${goal}` : "",
-      steps ? `【已执行步骤与产出（节选）】\n${steps}` : "",
-      `【本轮新指令（第 ${round} 轮续跑）】${newPrompt}`,
-      "请在已有工作成果的基础上继续完成本轮新指令，不要重复已完成的步骤；工作目录中已包含此前轮次的全部代码变更。"
-    ]
-      .filter(Boolean)
-      .join("\n\n");
+  /** 普通、排队和 Worker 追问共用。Skill 只在本次显式选中时注入。 */
+  private buildFollowUpContext(
+    task: TaskRow, newPrompt: string, round: number,
+    current?: { botPrompt?: string; skillPrompt?: string }
+  ) {
+    const { context, intent } = buildFollowUpTurn(
+      task.prompt, daemonDb.getAllTaskEvents(task.id), newPrompt, round, current?.skillPrompt
+    );
+    const prompt = [
+      buildMemoryContext(path.resolve(task.workspacePath)), buildDirectives(),
+      current?.botPrompt, current?.skillPrompt, context
+    ].filter(Boolean).join("\n\n");
+    return { prompt, turnIntent: intent };
   }
 
   private requireWorktreeTask(taskId: string): TaskRow {
@@ -5111,7 +5158,7 @@ export class DaemonControlHub {
     return { removed, skipped };
   }
 
-  private finishTask(taskId: string, status: "completed" | "failed" | "cancelled") {
+  private finishTask(taskId: string, status: "completed" | "failed" | "cancelled" | "waiting_input") {
     // post-task 钩子（设置页「钩子」）：只记录结果，不改变任务终态
     const task = daemonDb.getTask(taskId);
     // worker 任务：先结算本轮指令（指令状态 / worker_done 邮箱 / wait 唤醒）
@@ -5126,7 +5173,7 @@ export class DaemonControlHub {
     const continueNext = !explicitlyCancelled && daemonDb.countQueuedFollowUps(taskId) > 0;
     // worktree 隔离任务：终态时把工作树变更自动提交到任务分支，供变更面板审查与应用
     try {
-      if (task?.isolation === "worktree" && task.worktreeState === "active" && task.worktreePath && fs.existsSync(task.worktreePath)) {
+      if (status !== "waiting_input" && task?.isolation === "worktree" && task.worktreeState === "active" && task.worktreePath && fs.existsSync(task.worktreePath)) {
         const info = this.worktreeInfoOf(task);
         const res = commitWorktreeChanges(info, `myagent(${taskId}): ${task.prompt.slice(0, 60)}`);
         this.broadcast({
@@ -5143,11 +5190,12 @@ export class DaemonControlHub {
     }
     daemonDb.updateTaskStatus(taskId, status);
     this.keepAwake.release();
-    if (continueNext) {
+    if (continueNext && status !== "waiting_input") {
       // 状态先落终态（queueTaskFollowUp 要求非 running/queued），后续轮次由 continueQueuedFollowUp 接手
       return;
     }
     this.broadcast({ type: "task.finished", taskId, status });
+    if (status === "waiting_input") return;
     // 记忆自动生成（设置页「个性化」）：含 Webhook 等不可信外部事件的任务禁止自动沉淀长期记忆。
     const hasUntrustedEvent = task?.untrustedEvent === 1;
     if (status === "completed" && !hasUntrustedEvent) {
@@ -5188,16 +5236,15 @@ export class DaemonControlHub {
         ? await modelPool.selectTaskModel(modelChoice, attachmentIds.length > 0)
         : undefined;
       if (resuming.cancelled) return;
-      const memory = buildMemoryContext(path.resolve(task.workspacePath));
-      const enrichedPrompt = this.buildFollowUpContext(task, next.prompt, task.round + 1);
-      const effectivePrompt = [memory, buildDirectives(), enrichedPrompt].filter(Boolean).join("\n\n");
+      const { prompt: effectivePrompt, turnIntent } = this.buildFollowUpContext(task, next.prompt, task.round + 1, next.context);
       const round = daemonDb.queueTaskFollowUp(taskId, task.round, {
-        prompt: effectivePrompt,
+        prompt: effectivePrompt, rawPrompt: next.prompt, turnIntent,
         expertId: next.expertId,
         attachmentIds,
         modelChoice,
         modelSelection
       });
+      daemonDb.appendTaskTranscript({ taskId, round, role: "user", content: next.prompt });
       this.broadcast({ type: "task.follow_up", taskId, prompt: next.prompt, round, attachmentIds });
       this.launchTask(taskId, effectivePrompt, task.worktreePath ?? task.workspacePath, next.expertId, modelSelection, round, attachmentIds, task.extraRootsJson ? JSON.parse(task.extraRootsJson) as string[] : []);
     } catch (err) {
@@ -5335,6 +5382,7 @@ export class DaemonControlHub {
     projectPath: string;
     prompt: string;
     effectivePrompt: string;
+    skillPrompt?: string;
     expertId?: string;
     modelSelection?: TaskModelSelection;
     runId?: string | null;
@@ -5384,11 +5432,14 @@ export class DaemonControlHub {
       untrustedEvent: params.hasUntrustedEvent === true,
       execution: {
         prompt: params.effectivePrompt,
+        rawPrompt: params.prompt,
+        turnIntent: resolveTurnIntent(params.prompt, params.skillPrompt),
         expertId: params.expertId,
         attachmentIds: [],
         modelSelection: params.modelSelection
       }
     });
+    daemonDb.appendTaskTranscript({ taskId, round: 1, role: "user", content: params.prompt });
     if (params.keepOpen) daemonDb.setWorkerFlags(workerId, { keepOpen: true });
     const { instruction } = daemonDb.enqueueWorkerInstruction(workerId, {
       prompt: params.prompt,
@@ -5627,16 +5678,15 @@ export class DaemonControlHub {
     const modelSelection: TaskModelSelection | undefined = modelChoice
       ? await modelPool.selectTaskModel(modelChoice, attachmentIds.length > 0)
       : previous?.modelSelection;
-    const memory = buildMemoryContext(path.resolve(task.workspacePath));
-    const enriched = this.buildFollowUpContext(task, instruction.prompt, task.round + 1);
-    const effectivePrompt = [memory, buildDirectives(), enriched].filter(Boolean).join("\n\n");
+    const { prompt: effectivePrompt, turnIntent } = this.buildFollowUpContext(task, instruction.prompt, task.round + 1);
     const round = daemonDb.queueTaskFollowUp(task.id, task.round, {
-      prompt: effectivePrompt,
+      prompt: effectivePrompt, rawPrompt: instruction.prompt, turnIntent,
       expertId: instruction.expert_id ?? undefined,
       attachmentIds,
       modelChoice,
       modelSelection
     });
+    daemonDb.appendTaskTranscript({ taskId: task.id, round, role: "user", content: instruction.prompt });
     daemonDb.markWorkerInstruction(instruction.id, { state: "running", round, startedAt: Date.now() });
     this.workerCurrentInstruction.set(worker.id, instruction.id);
     this.broadcast({ type: "task.follow_up", taskId: task.id, prompt: instruction.prompt, round });
@@ -5655,7 +5705,7 @@ export class DaemonControlHub {
   }
 
   /** 回合结算：落指令状态（已被覆盖的保持 overridden）、投递 worker_done、唤醒 wait */
-  private settleWorkerRound(taskId: string, status: "completed" | "failed" | "cancelled") {
+  private settleWorkerRound(taskId: string, status: "completed" | "failed" | "cancelled" | "waiting_input") {
     const task = daemonDb.getTask(taskId);
     if (!task?.workerId) return;
     const worker = daemonDb.getWorker(task.workerId);
@@ -5666,7 +5716,7 @@ export class DaemonControlHub {
       const instruction = daemonDb.getWorkerInstruction(instructionId);
       // 已被覆盖的指令不再改写状态，也不投递 worker_done
       if (instruction && instruction.state === "running") {
-        const nextState = status === "completed" ? "done" : status === "cancelled" ? "cancelled" : "failed";
+        const nextState = status === "completed" || status === "waiting_input" ? "done" : status === "cancelled" ? "cancelled" : "failed";
         daemonDb.markWorkerInstruction(instructionId, { state: nextState, finishedAt: Date.now() });
         this.emit({
           type: "worker.instruction_finished",
@@ -5675,11 +5725,11 @@ export class DaemonControlHub {
           status: nextState,
           round: task.round
         });
-        this.postWorkerDone(worker, instruction, status, task);
+        if (status !== "waiting_input") this.postWorkerDone(worker, instruction, status, task);
       }
     }
     // Run DAG 结算：被覆盖的回合不结算（新指令会重新起轮），其余按完成 / 失败 / 取消结算
-    if (worker.run_task_id) {
+    if (worker.run_task_id && status !== "waiting_input") {
       const current = instructionId !== undefined ? daemonDb.getWorkerInstruction(instructionId) : undefined;
       if (current?.state !== "overridden") this.settleRunTask(worker, status);
     }

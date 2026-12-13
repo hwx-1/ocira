@@ -1,41 +1,52 @@
-/**
- * 交互/澄清型需求识别。
- *
- * 有些 Skill 的产物不是代码，而是一轮「问题清单」：/grilling、/grill-me 这类访谈式 Skill
- * 明确要求「问一轮 → 等用户回答 → 再问下一轮」。任务执行链默认把需求拆成多节点 DAG 并
- * 一口气跑完，后续节点拿不到用户答案，模型只能自问自答或直接开工，交互就失效了。
- *
- * 这里用保守的文本特征（必须同时出现「召唤 Skill 头」和交互语义）把这类需求固定成单节点，
- * 让本轮在「输出问题、结束」处收口，用户回答后再走 follow-up 续跑。
- */
+/** 每轮只根据当前真实输入和本轮显式选中的 Skill 决定路由，历史消息只供参考。 */
+export type TaskTurnIntent = "default" | "clarify" | "edit" | "resume_edit";
 
 const SUMMONED_SKILL_HEADER = "【用户通过 / 显式召唤的 Skill";
 
-const INTERACTIVE_SKILL_RE = new RegExp(
-  [
-    "wait for the user",
-    "wait for the user's answers",
-    "interview the user",
-    "ask the user",
-    "relentlessly",
-    "\\bfrontier\\b",
-    "等待用户回答",
-    "等待用户",
-    "向用户提问",
-    "访谈",
-    "盘问",
-    "grilling",
-    "grill-me"
-  ].join("|"),
-  "i"
-);
+export function isInteractiveClarificationPrompt(skillBlock: string): boolean {
+  if (!skillBlock.trimStart().startsWith(SUMMONED_SKILL_HEADER)) return false;
+  const spec = skillBlock.split(/【(?:任务指令|初始需求|本轮新指令)/, 1)[0];
+  // 普通技能也可能提到 ask the user（例如遇到危险操作先确认），不能据此禁止整个任务执行。
+  return /^### Skill: \/(?:grill-me|grilling)(?:[（\s]|$)|\binterview the user\b|\bwait for the user['’]s answers?\b|等待用户回答|(?:访谈|盘问)用户/im.test(spec);
+}
 
-export function isInteractiveClarificationPrompt(prompt: string): boolean {
-  if (!prompt.includes(SUMMONED_SKILL_HEADER)) return false;
-  return INTERACTIVE_SKILL_RE.test(prompt);
+const READ_ONLY = /(?:不要|不许|不能|无需|不需要|禁止|不得|先不|暂不|不用|别|仅供|只需|只做|仅做).{0,12}(?:修改|改动|更改|写入|实现|代码|执行|动手|改|写)|(?:只|仅)(?:做|进行|给|输出)?(?:分析|审查|评审|解释|讨论|建议|方案|计划|看看|提问)|\b(?:do not|don't|without)\s+(?:modify|edit|change|implement|write)\b|\b(?:review|explain|analy[sz]e|plan|read)[ -]only\b/i;
+const QUESTION = /^(?:(?:请问|如何|怎么|为什么|能否解释)|(?:what|how|why)\b)/i;
+
+/** Conservative evidence requirement for the user request, never for injected history or model text. */
+export function requiresWorkspaceChangeEvidence(prompt: string): boolean {
+  if (isInteractiveClarificationPrompt(prompt) || READ_ONLY.test(prompt) || QUESTION.test(prompt.trim())) return false;
+  const action = /(修改|修复|实现|重构|新增|编写|完善|改造|解决|优化|改代码|写代码|改成|改为|打通|落地|fix|implement|refactor|patch|modify|edit|build|add)/i;
+  const scope = /(代码|源码|程序|项目|工程|仓库|功能|组件|按钮|界面|页面|布局|弹窗|接口|记忆|菜单|面板|列表|架构|逻辑|链路|工具|模型|配置|设置|bug|code|software|project|repo|feature|component|app|application|memory|tool|panel|modal)/i;
+  return action.test(prompt) && scope.test(prompt);
+}
+
+// Short replies may select an earlier proposal. Never infer permission from an assistant message.
+function isDecisionReply(input: string): boolean {
+  if (input.length > 160) return false;
+  const reply = input.trim().replace(/[，。！,.!、？?/\s]+/g, "");
+  return /^(?:好的?|行|可以|同意|确认|请|那就|嗯)?(?:全部|全都|都|就|直接)?(?:按照?|根据|采纳|用)(?:你的?|上述|上面|这个|这版)?(?:推荐|建议|方案|默认|说的)?(?:的?方案|选项|办)?(?:来|进行|去)?(?:开始|直接)?(?:动手)?(?:修改|执行|做|实施|实现|改代码|写代码|落地|推荐|吧)?$/.test(reply)
+    || /^(?:请|现在|可以|那就|好的?|行|同意)?(?:直接|继续|立即|马上|赶紧|快)?(?:开始)?(?:动手|干吧)?(?:修改|执行|实施|实现|改代码|写代码|落地|改吧|做吧|吧)?$/.test(reply) && reply.length >= 2 && /(?:动手|修改|执行|实施|实现|改代码|写代码|落地|改吧|做吧|干吧)/.test(reply)
+    || /^(?:开始动手|继续|继续做|继续执行|动手吧|goahead|proceed|implementit|doit|lgtm|soundsgood|yesproceed|use(?:all|your)?recommendations)$/i.test(reply)
+    || /^(?:Q\d+(?:[a-z0-9]+|同意|推荐|选[a-z0-9]+))+$/i.test(reply)
+    || /什么时候才?动手(?:改代码|实现|执行|修改)?/.test(reply);
+}
+
+export function resolveTurnIntent(prompt: string, skillBlock = "", previousInputs: string[] = []): TaskTurnIntent {
+  if (isInteractiveClarificationPrompt(skillBlock)) return "clarify";
+  const input = prompt.trim();
+  if (READ_ONLY.test(input) || QUESTION.test(input)) return "default";
+  if (previousInputs.length && isDecisionReply(input)) {
+    const goal = [...previousInputs].reverse().find((p) => !isDecisionReply(p));
+    if (requiresWorkspaceChangeEvidence(input) || (goal && requiresWorkspaceChangeEvidence(goal))) return "resume_edit";
+  }
+  return requiresWorkspaceChangeEvidence(input) ? "edit" : "default";
 }
 
 export const INTERACTIVE_CLARIFICATION_CONSTRAINT =
-  "【交互约束（覆盖上述技能的默认流程）】本轮只做两件事：1) 先用可用工具补齐提问所需的事实；" +
-  "2) 输出本轮完整的问题清单（每个问题编号、给选项与推荐答案），然后结束本轮并等待用户回答。" +
-  "禁止自行假设用户答案，禁止在本轮开始实现或修改代码；用户回答会作为下一轮指令续跑同一任务。";
+  "【本轮访谈】先用可用的只读工具查证事实，只问影响决策且无法自行核实的问题，给出推荐答案并等待用户回答。" +
+  "禁止自行假设用户答案，禁止在本轮开始实现或修改代码。已回答的问题不要重复。";
+
+export const EXECUTION_GUIDE =
+  "以本轮用户指令为准。沿用已确认的决定，不要重复征询同意。能从代码或工具查明的事实请自行核实。" +
+  "在授权范围内完成要求的工作和验证，只有缺少无法自行获得且阻碍继续执行的信息时才提问。尊重只读要求、审批和权限限制。";

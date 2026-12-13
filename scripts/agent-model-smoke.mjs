@@ -6,6 +6,7 @@ import fs from "node:fs";
 import { createServer } from "node:http";
 import { createRequire } from "node:module";
 import { createServer as createTcpServer } from "node:net";
+import { createInterface } from "node:readline";
 import os from "node:os";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -14,6 +15,8 @@ import { fileURLToPath } from "node:url";
 const daemonDir = fileURLToPath(new URL("../packages/agent-daemon/", import.meta.url));
 const require = createRequire(path.join(daemonDir, "package.json"));
 const WebSocket = require("ws");
+// Optional compiled engine, using the same stdio transport as the Tauri host.
+const sidecar = process.env.MYAGENT_SMOKE_SIDECAR ? path.resolve(process.env.MYAGENT_SMOKE_SIDECAR) : undefined;
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "myagent-task-model-"));
 const fixture = "iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAAAAACPAi4CAAAAKUlEQVR4nO3MQREAAAwCIPuX1hD77SAA6VEEAoFAIBAIBAKBQCAQfA8Gpwvw4pr3blgAAAAASUVORK5CYII=";
 const cloudAccessToken = "smoke-cloud-access-token";
@@ -28,6 +31,10 @@ const plan = {
 fs.writeFileSync(path.join(home, "fixture.txt"), "private smoke fixture");
 
 const calls = [];
+const turnRequests = [];
+const interviewGoal = "请优化项目的记忆功能，改为自动总结";
+const recommendation = "推荐方案 A 将 memory.ts 的 auto 设置为 true";
+const interviewAnswer = "Q1 " + recommendation + "。\n" + "核对设置与约束。".repeat(130) + "请确认。";
 const fixtureArguments = { filePath: "fixture.txt" };
 const reasoningItem = { type: "reasoning", id: "rs_mock", encrypted_content: "opaque-reasoning", summary: [] };
 
@@ -131,6 +138,33 @@ const upstream = createServer(async (req, res) => {
   }
 
   const usage = { prompt_tokens: 20, completion_tokens: 10, total_tokens: 30 };
+  if (raw.includes(interviewGoal)) {
+    // Reproduce the real project-task sequence through the daemon, its SQLite queue,
+    // the SDK and the real approval-gated filesystem tools. Only the model is mocked.
+    const question = raw.includes("SMOKE_INTERVIEW_RULE");
+    const results = body.messages.filter((m) => m.role === "tool");
+    turnRequests.push({ question, names, messages: body.messages, stream: body.stream });
+    if (!body.stream) return reject("访谈和确认后的执行不应重新规划问题清单");
+    res.writeHead(200, { "Content-Type": "text/event-stream" });
+    const reply = (delta, finish_reason) => writeEvent({
+      id: "turn", model: body.model, choices: [{ index: 0, delta, finish_reason }]
+    });
+    if (question) reply({ content: interviewAnswer }, "stop");
+    else if (results.length < 4) {
+      const write = results.length === 2;
+      const args = {
+        filePath: "memory.ts",
+        ...(results.length === 0 ? { root: "invalid-subdirectory" } : {}),
+        ...(write ? { newContent: "export const auto = true;", reason: recommendation } : {})
+      };
+      reply({ tool_calls: [{ index: 0, id: "turn_" + results.length, type: "function",
+        function: { name: write ? "fs_writeFile" : "fs_readFile", arguments: JSON.stringify(args) } }] }, null);
+      reply({}, "tool_calls");
+    } else {
+      reply({ content: "已修改并回读 memory.ts，确认自动总结开关为 true。" }, "stop");
+    }
+    return res.end("data: [DONE]\n\n");
+  }
   if (!body.stream) {
     res.writeHead(200, { "Content-Type": "application/json" });
     const content = raw.includes("ready set to true") ? JSON.stringify({ ready: true }) : JSON.stringify(plan);
@@ -189,17 +223,22 @@ async function until(fn, label, timeoutMs = 10_000) {
 }
 
 async function startDaemon() {
-  child = spawn(process.execPath, ["--import", "tsx", "src/index.ts"], {
+  child = spawn(sidecar ?? process.execPath, sidecar ? [] : ["--import", "tsx", "src/index.ts"], {
     cwd: daemonDir,
-    env: { ...process.env, MYAGENT_HOME: home, DAEMON_DB_PATH: path.join(home, "agent.db"),
+    env: { ...process.env, MYAGENT_TRANSPORT: sidecar ? "stdio" : "ws", MYAGENT_HOME: home, DAEMON_DB_PATH: path.join(home, "agent.db"),
       DAEMON_PORT: String(daemonPort), DAEMON_HOST: "127.0.0.1", EXPERTS_DIR: path.join(daemonDir, "experts"),
-      TASK_QUEUE_AUTO: "1", MAX_CONCURRENT_TASKS: "1",
+      TASK_QUEUE_AUTO: "1", MAX_CONCURRENT_TASKS: "1", BOT_WEBHOOK_PORT: "0",
       OFFICIAL_MODELS_CONFIG: path.join(home, "absent.json"),
       OPENAI_API_KEY: "", ANTHROPIC_API_KEY: "", DEEPSEEK_API_KEY: "", OLLAMA_BASE_URL: "" },
-    stdio: ["ignore", "pipe", "pipe"]
+    stdio: [sidecar ? "pipe" : "ignore", "pipe", "pipe"]
   });
-  child.stdout.on("data", (data) => { daemonLog += data; });
   child.stderr.on("data", (data) => { daemonLog += data; });
+  if (sidecar) {
+    createInterface({ input: child.stdout }).on("line", onMessage);
+    await rpc("task.list");
+    return;
+  }
+  child.stdout.on("data", (data) => { daemonLog += data; });
   await until(async () => {
     const ws = new WebSocket("ws://127.0.0.1:" + daemonPort);
     try {
@@ -211,15 +250,17 @@ async function startDaemon() {
       return false;
     }
   }, "Daemon 启动超时");
-  socket.on("message", (data) => {
-    const result = JSON.parse(data.toString());
-    const request = pending.get(result.id);
-    if (!request) return;
-    pending.delete(result.id);
-    clearTimeout(request.timer);
-    if (result.error) request.reject(new Error(result.error.message));
-    else request.resolve(result.result);
-  });
+  socket.on("message", onMessage);
+}
+
+function onMessage(data) {
+  const result = JSON.parse(data.toString());
+  const request = pending.get(result.id);
+  if (!request) return;
+  pending.delete(result.id);
+  clearTimeout(request.timer);
+  if (result.error) request.reject(new Error(result.error.message));
+  else request.resolve(result.result);
 }
 
 async function stopDaemon() {
@@ -235,10 +276,12 @@ function rpc(method, params = {}) {
     const requestId = ++id;
     const timer = setTimeout(() => {
       pending.delete(requestId);
-      reject(new Error(method + " 未响应"));
+      reject(new Error(method + " 未响应\n" + daemonLog));
     }, 10_000);
     pending.set(requestId, { resolve, reject, timer });
-    socket.send(JSON.stringify({ jsonrpc: "2.0", id: requestId, method, params }));
+    const frame = JSON.stringify({ jsonrpc: "2.0", id: requestId, method, params });
+    if (sidecar) child.stdin.write(frame + "\n");
+    else socket.send(frame);
   });
 }
 
@@ -253,6 +296,79 @@ const completed = (taskId) => until(async () => {
   }
   return task?.status === "completed" && task;
 }, "任务完成超时");
+
+async function exerciseInterview(modelId, queueAnswer) {
+  const workspace = path.join(home, queueAnswer ? "queued-project" : "project");
+  const file = path.join(workspace, "memory.ts");
+  const skillDir = path.join(workspace, ".agents", "skills", "smoke-interview");
+  fs.mkdirSync(skillDir, { recursive: true });
+  fs.writeFileSync(path.join(skillDir, "SKILL.md"),
+    "---\nname: smoke-interview\ndescription: Interview test\n---\nInterview the user. Wait for the user's answers. SMOKE_INTERVIEW_RULE");
+  const extraSkill = path.join(workspace, ".agents", "skills", "smoke-edit");
+  fs.mkdirSync(extraSkill, { recursive: true });
+  fs.writeFileSync(path.join(extraSkill, "SKILL.md"), "---\nname: smoke-edit\ndescription: Edit test\n---\nSMOKE_EDIT_RULE");
+  fs.writeFileSync(file, "export const auto = false;");
+  const startIndex = turnRequests.length;
+  const { taskId } = await rpc("task.start", {
+    prompt: interviewGoal, workspace, skillIds: ["smoke-interview"], modelChoice: modelChoice(modelId),
+    requirePlanApproval: queueAnswer
+  });
+  const approval = (type) => until(async () =>
+    (await rpc("approval.list")).find((item) => item.taskId === taskId && item.actionType === type),
+    "未收到审批：" + type);
+  const allow = async (item) => {
+    const { resolved } = await rpc("approval.resolve", { approvalId: item.approvalId, approved: true });
+    assert.equal(resolved, true);
+  };
+  const confirmation = queueAnswer ? "根据你的推荐来修改" : "全部按推荐";
+  if (queueAnswer) {
+    const initialReview = await approval("plan.review");
+    const queued = await rpc("task.followUp", { taskId, prompt: confirmation, skillIds: ["smoke-edit"] });
+    assert.equal(queued.queued, true);
+    const queue = await rpc("task.followUp.list", { taskId });
+    assert.equal(queue.items[0].prompt, confirmation);
+    assert.ok(!JSON.stringify(queue).includes("SMOKE_EDIT_RULE"));
+    await allow(initialReview);
+    const review = await approval("plan.review");
+    assert.match(review.payload.plan.nodes[0].title, /修改并验证/);
+    await allow(review);
+  } else {
+    await until(async () => (await rpc("task.list")).find((t) => t.id === taskId)?.status === "waiting_input", "访谈未等待回答");
+    await rpc("task.followUp", { taskId, prompt: confirmation });
+  }
+
+  const write = await approval("fs.writeFile");
+  assert.equal(write.payload.filePath, "memory.ts");
+  assert.equal(fs.readFileSync(file, "utf8"), "export const auto = false;");
+  await allow(write);
+  const finalTask = await completed(taskId);
+  assert.equal(finalTask.round, 2);
+  assert.equal(fs.readFileSync(file, "utf8"), "export const auto = true;");
+  const [interview, ...execution] = turnRequests.slice(startIndex);
+  assert.equal(interview.question, true);
+  assert.ok(!interview.names.includes("fs_writeFile") && !interview.names.includes("pty_execCommand"));
+  assert.equal(execution.length, 5);
+  for (const step of execution) {
+    assert.ok(!step.question && step.names.includes("fs_writeFile") && step.names.includes("fs_editFile"));
+    const users = step.messages.filter((m) => m.role === "user");
+    const assistants = step.messages.filter((m) => m.role === "assistant");
+    assert.equal(users.length, 2, "多轮对话应保持真实 user/assistant 角色分离，且每次工具返回后不能伪造用户消息");
+    assert.equal(JSON.stringify(users).includes("SMOKE_EDIT_RULE"), queueAnswer);
+    assert.ok(JSON.stringify(assistants).includes(recommendation), "上一轮助手的推荐内容应作为 assistant 角色保留");
+    assert.ok(JSON.stringify(users.at(-1)).includes(confirmation), "本轮用户确认指令应位于最新 user 消息");
+  }
+  const results = execution.at(-1).messages.filter((m) => m.role === "tool");
+  assert.deepEqual(results.map((m) => m.tool_call_id), ["turn_0", "turn_1", "turn_2", "turn_3"]);
+  assert.match(results[0].content, /未知的根目录/);
+  assert.match(results[1].content, /auto = false/);
+  assert.match(results[2].content, /applied/);
+  assert.match(results[3].content, /auto = true/);
+  const events = (await rpc("task.events", { taskId })).events.map((r) => r.event);
+  assert.deepEqual(events.filter((e) => e.type === "task.finished").map((e) => e.status), ["waiting_input", "completed"]);
+  assert.ok(!events.some((e) => e.outputChunk?.includes("本段达到模型限制")));
+  assert.deepEqual(events.filter((e) => e.type === "task.follow_up").map((e) => e.prompt), [confirmation]);
+  assert.equal(events.filter((e) => e.toolStatus === "failed").length, 1);
+}
 
 try {
   await startDaemon();
@@ -323,7 +439,18 @@ try {
   for (const [model, protocol] of [["gpt-6.2-sol", "responses"], ["gemini-4-argon", "gemini"], ["kimi-k3", "chat-completions"]]) {
     const before = calls.length;
     const selection = modelChoice(`ep-cloud-${model}`);
-    const task = await start(`验证 ${model} 的平台供给`, selection, protocol === "gemini" ? [attachment.id] : undefined);
+    const task = await rpc("task.start", {
+      prompt: `验证 ${model} 的平台供给`,
+      workspace: home,
+      modelChoice: selection,
+      attachmentIds: protocol === "gemini" ? [attachment.id] : undefined,
+      requirePlanApproval: true
+    });
+    const planApproval = await until(async () =>
+      (await rpc("approval.list")).find((item) => item.taskId === task.taskId && item.actionType === "plan.review"),
+      `未收到 ${model} 的计划审批`
+    );
+    await rpc("approval.resolve", { approvalId: planApproval.approvalId, approved: true });
     const finished = await completed(task.taskId);
     const taskCalls = calls.slice(before);
     assert.equal(finished.modelSource, "official");
@@ -335,6 +462,10 @@ try {
     if (protocol === "gemini") assert.ok(taskCalls.some((call) => call.image));
   }
 
+  await rpc("settings.update", { patch: { approval: { policy: "always" }, followUp: { mode: "queue" } } });
+  await exerciseInterview(own.id, false);
+  await exerciseInterview(own.id, true);
+  console.log("交互任务通过：直接与排队确认、审批、真实读写和回读验证");
   console.log("任务模型冒烟通过：14 款目录、三种协议的规划和工具回传、视觉校验、重启恢复、续跑继承与 Auto 路由");
 } finally {
   await stopDaemon();

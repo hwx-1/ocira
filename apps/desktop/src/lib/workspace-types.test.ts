@@ -82,6 +82,17 @@ describe("workspace-types task timeline reducer", () => {
     expect(isSystemNodeId("r2_step_1")).toBe(false);
   });
 
+  it("keeps an interview distinct from delivery until the next user turn", () => {
+    let detail = applyTaskEvent(emptyDetail(true), { type: "task.finished", status: "waiting_input" });
+    expect(detail.finished).toBe("waiting_input");
+    detail = applyTaskEvent(detail, { type: "task.follow_up", prompt: "全部按推荐", round: 2 });
+    expect(detail.finished).toBeUndefined();
+    detail = applyTaskEvent(detail, { type: "task.finished", status: "completed" });
+    expect(detail.items.filter((item) => item.kind === "finished")).toEqual([
+      { kind: "finished", status: "waiting_input" }, { kind: "finished", status: "completed" }
+    ]);
+  });
+
   it("settles lingering running nodes when task.finished arrives", () => {
     let detail = emptyDetail(true);
     detail = applyTaskEvent(detail, {

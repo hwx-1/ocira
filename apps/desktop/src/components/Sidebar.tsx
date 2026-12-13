@@ -195,6 +195,7 @@ export function Sidebar(props: SidebarProps) {
     if (t.status === "running" || t.status === "queued") return <Loader2 size={12} className="animate-spin text-fg-faint" />;
     if (t.status === "failed") return <span className="h-1.5 w-1.5 rounded-full bg-red" title="执行失败" />;
     if (t.status === "cancelled") return <span className="h-1.5 w-1.5 rounded-full bg-fg-faint" title="已取消" />;
+    if (t.status === "waiting_input") return <span className="h-1.5 w-1.5 rounded-full bg-amber" title="等待你的回答" />;
     if (t.status === "interrupted") return <span className="h-1.5 w-1.5 rounded-full bg-fg-faint" title="已中断" />;
     if (t.isolation === "worktree" && t.worktreeState === "active") {
       return (

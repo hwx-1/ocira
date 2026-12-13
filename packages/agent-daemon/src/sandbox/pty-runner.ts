@@ -164,7 +164,11 @@ export class PtySandboxRunner {
       });
 
       ptyProcess.onExit(({ exitCode }) => {
-        finish({ exitCode, output: output.slice(-20000) });
+        const limit = 24_000;
+        const trimmed = output.length <= limit
+          ? output
+          : `${output.slice(0, 8_000)}\n…[输出过长，已省略中间 ${output.length - limit} 字符]…\n${output.slice(-16_000)}`;
+        finish({ exitCode, output: trimmed });
       });
     });
   }

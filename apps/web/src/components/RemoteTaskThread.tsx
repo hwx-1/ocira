@@ -69,6 +69,8 @@ function statusLabel(status: string): string {
       return "失败";
     case "cancelled":
       return "已取消";
+    case "waiting_input":
+      return "等待回答";
     case "interrupted":
       return "已中断";
     default:
@@ -372,7 +374,7 @@ function TurnSection({
     isLastTurn && !finishItem && !taskTerminal && (taskStatus === "running" || taskStatus === "queued");
   const turnStatus = finishItem ? finishItem.status : isLastTurn ? taskStatus : "completed";
   const isFinished =
-    turnStatus === "completed" || turnStatus === "failed" || turnStatus === "cancelled" || (!isLastTurn && !isRunning);
+    turnStatus === "waiting_input" || turnStatus === "completed" || turnStatus === "failed" || turnStatus === "cancelled" || (!isLastTurn && !isRunning);
 
   const allNodes = useMemo(() => {
     const seen = new Set<string>();
@@ -599,7 +601,9 @@ function TurnSection({
         </div>
       )}
 
-      {finishItem && (!finalResult || finishItem.status !== "completed") && (
+      {turnStatus === "waiting_input" ? (
+        <div className="text-center text-xs text-muted-foreground">{isLastTurn ? "等待你的回答" : "已提出问题"}</div>
+      ) : finishItem && (!finalResult || finishItem.status !== "completed") && (
         <div className="flex items-center justify-center gap-1.5 text-xs text-muted-foreground">
           {finishItem.status === "completed" ? (
             <CircleCheck className="h-3.5 w-3.5 text-emerald-600" />
