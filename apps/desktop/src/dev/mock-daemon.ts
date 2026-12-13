@@ -1420,6 +1420,43 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
       attachments.set(id, info);
       return info;
     }
+    case "skills.list":
+      return [
+        {
+          id: "user-agents:frontend-design",
+          name: "frontend-design",
+          description: "Distinctive, production-grade frontend design guidance.",
+          source: "user-agents",
+          sourceLabel: "Agents",
+          scope: "user",
+          filePath: "~/.agents/skills/frontend-design/SKILL.md",
+          rootDir: "~/.agents/skills/frontend-design"
+        },
+        {
+          id: "user-claude:code-review",
+          name: "code-review",
+          description: "Structured code review checklist for correctness and security.",
+          source: "user-claude",
+          sourceLabel: "Claude",
+          scope: "user",
+          filePath: "~/.claude/skills/code-review/SKILL.md",
+          rootDir: "~/.claude/skills/code-review"
+        }
+      ];
+    case "skills.read":
+      return {
+        skill: {
+          id: String(params.id ?? "user-agents:frontend-design"),
+          name: String(params.name ?? "frontend-design"),
+          description: "Mock skill",
+          source: "user-agents",
+          sourceLabel: "Agents",
+          scope: "user",
+          filePath: "~/.agents/skills/frontend-design/SKILL.md",
+          rootDir: "~/.agents/skills/frontend-design"
+        },
+        content: "# Mock Skill\n\nFollow best practices."
+      };
     case "plugin.list":
       return plugins;
     case "plugin.toggle": {

@@ -1127,6 +1127,8 @@ export interface GroupMessageMeta {
   /** 群聊 AI 思考过程 */
   thinking?: string;
   thinkingDurationMs?: number;
+  /** 本条消息通过 / 召唤的本机 Skills */
+  skills?: Array<{ id?: string; name?: string }>;
   /** 群聊并发派活任务会话框批次 */
   taskSessionBatch?: boolean;
   prompt?: string;

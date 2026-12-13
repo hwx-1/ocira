@@ -28,9 +28,12 @@ import {
   X,
   Zap
 } from "lucide-react";
+import type { LocalSkillView } from "@myagent/protocol-sdk";
 import type { CollabApi, GroupChatStreamItem, GroupTaskStepItem, GroupTaskStreamItem } from "../hooks/useCollab";
 import { usePrefs } from "../hooks/usePrefs";
 import { shouldSendPrompt } from "../lib/shortcuts";
+import { detectSummonTrigger, rankSummonSkills, resolveInlineSummons, stripSummonTrigger } from "../lib/summon-invocation";
+import { SummonMenu, TurnSkillBadges } from "./SummonMenu";
 import { Markdown } from "./thread/Markdown";
 import { WorkingIndicator } from "./thread/ThreadPrimitives";
 import { BotSandboxDrawer } from "./BotSandboxDrawer";
@@ -101,6 +104,8 @@ const SECONDARY_BTN =
 
 interface GroupChatViewProps {
   collab: CollabApi;
+  skills?: LocalSkillView[];
+  onRefreshSkills?: () => void;
   creation: { botId?: string } | null;
   setCreation: (options: { botId?: string } | null) => void;
   projects: ProjectInfo[];
@@ -435,7 +440,7 @@ function GroupTaskSessionCard({
 }
 
 /** Orca Bot Group 式群聊：支持「轻量多 Bot 并发讨论」与「独立 worktree 并行派活」双模式 */
-export function GroupChatView({ collab, creation, setCreation, projects, approvals, approvalBusy, onResolve, onOpenTask, disabled }: GroupChatViewProps) {
+export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, setCreation, projects, approvals, approvalBusy, onResolve, onOpenTask, disabled }: GroupChatViewProps) {
   const { prefs } = usePrefs();
   const [activeId, setActiveId] = useState<string | null>(null);
   const [mode, setMode] = useState<"chat" | "runs">("chat");
@@ -453,6 +458,8 @@ export function GroupChatView({ collab, creation, setCreation, projects, approva
   const [text, setText] = useState("");
   const [cursorPos, setCursorPos] = useState(0);
   const [mentionIdx, setMentionIdx] = useState(0);
+  const [skillIdx, setSkillIdx] = useState(0);
+  const [turnSkillIds, setTurnSkillIds] = useState<string[]>([]);
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
 
@@ -502,13 +509,29 @@ export function GroupChatView({ collab, creation, setCreation, projects, approva
     return () => document.removeEventListener("mousedown", onDown);
   }, [workersOpen]);
 
-  // 解析光标前的 @xxx 触发自动补全
+  // 解析光标前的 @xxx 触发 Bot 自动补全，以及 /xxx 触发本机 Skill 召唤
   const mentionQuery = useMemo(() => {
     const before = text.slice(0, cursorPos);
     const m = before.match(/(?:^|\s)@([^\s@]*)$/);
     if (!m) return null;
     return { query: m[1], start: before.length - m[1].length - 1, end: cursorPos };
   }, [text, cursorPos]);
+
+  const skillTrigger = useMemo(() => {
+    if (mentionQuery) return null;
+    const match = detectSummonTrigger(text, cursorPos);
+    return match?.trigger === "/" ? match : null;
+  }, [text, cursorPos, mentionQuery]);
+
+  const skillCandidates = useMemo(
+    () => (skillTrigger ? rankSummonSkills(skills, skillTrigger.query) : []),
+    [skillTrigger, skills]
+  );
+
+  const turnSkills = useMemo(
+    () => turnSkillIds.map((id) => skills.find((s) => s.id === id)).filter((s): s is LocalSkillView => Boolean(s)),
+    [turnSkillIds, skills]
+  );
 
   const mentionOptions = useMemo<MentionOption[]>(() => {
     if (!mentionQuery || !active) return [];
@@ -530,6 +553,10 @@ export function GroupChatView({ collab, creation, setCreation, projects, approva
   useEffect(() => {
     setMentionIdx(0);
   }, [mentionQuery?.query]);
+
+  useEffect(() => {
+    setSkillIdx(0);
+  }, [skillTrigger?.query]);
 
   useEffect(() => {
     if (!activeId && collab.groups.length > 0) setActiveId(collab.groups[0].id);
@@ -556,6 +583,21 @@ export function GroupChatView({ collab, creation, setCreation, projects, approva
     const el = scrollRef.current;
     if (el) el.scrollTop = el.scrollHeight;
   }, [messages.length, streamingList.length, activeId, runningBots.length]);
+
+  const applySkill = (skill: LocalSkillView) => {
+    if (!skillTrigger) return;
+    const stripped = stripSummonTrigger(text, skillTrigger);
+    setText(stripped.text);
+    setCursorPos(stripped.caret);
+    setTurnSkillIds((prev) => (prev.includes(skill.id) ? prev : [...prev, skill.id]));
+    requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(stripped.caret, stripped.caret);
+      }
+    });
+  };
 
   const applyMention = (opt: MentionOption) => {
     if (!mentionQuery) return;
@@ -594,11 +636,16 @@ export function GroupChatView({ collab, creation, setCreation, projects, approva
     setSending(true);
     setSendError(null);
     try {
-      await collab.sendGroupMessage(activeId, text.trim(), {
+      const inline = resolveInlineSummons(text.trim(), { skills });
+      const effectiveSkillIds = [...new Set([...turnSkillIds, ...inline.skills.map((s) => s.id)])];
+      const contentToSend = inline.skills.length > 0 ? inline.cleanedText : text.trim();
+      await collab.sendGroupMessage(activeId, contentToSend, {
         mode: sendMode,
-        replyToId: replyTo?.id
+        replyToId: replyTo?.id,
+        skillIds: effectiveSkillIds
       });
       setText("");
+      setTurnSkillIds([]);
       setReplyTo(null);
       if (sendMode !== "chat") void collab.refreshWorkers().catch(() => undefined);
     } catch (err) {
@@ -707,6 +754,9 @@ export function GroupChatView({ collab, creation, setCreation, projects, approva
 
     if (m.kind === "text" && m.sender === "user") {
       const msgMode = m.meta?.mode === "chat" ? "chat" : m.meta?.mode === "task" ? "task" : m.meta?.mode === "board" ? "board" : null;
+      const msgSkills = Array.isArray(m.meta?.skills)
+        ? (m.meta.skills as Array<{ id?: string; name?: string }>).filter((s) => typeof s?.name === "string")
+        : [];
       return (
         <div className="group mx-auto flex w-full max-w-[780px] flex-col items-end gap-1" key={m.id}>
           {metaReply?.snippet && (
@@ -728,7 +778,12 @@ export function GroupChatView({ collab, creation, setCreation, projects, approva
               {renderMentionText(m.content)}
             </div>
           </div>
-          <div className="flex items-center gap-1.5 pr-1 text-[10.5px] text-fg-faint">
+          <div className="flex flex-wrap items-center justify-end gap-1.5 pr-1 text-[10.5px] text-fg-faint">
+            {msgSkills.map((skill, idx) => (
+              <span key={`${skill.id ?? skill.name}_${idx}`} className="rounded-full bg-active px-1.5 py-px font-code text-[10px] text-fg-muted">
+                /{skill.name}
+              </span>
+            ))}
             {msgMode && (
               <span className="rounded-full bg-subtle px-1.5 py-px text-[10px]">
                 {msgMode === "chat" ? "讨论" : msgMode === "board" ? "认领" : "派活"}
@@ -1517,7 +1572,29 @@ export function GroupChatView({ collab, creation, setCreation, projects, approva
                   </div>
                 )}
 
+                {/* / 召唤本机 Skill 浮层 */}
+                {skillTrigger && (
+                  <SummonMenu
+                    trigger="/"
+                    query={skillTrigger.query}
+                    skills={skillCandidates}
+                    activeIndex={skillIdx}
+                    onActiveIndexChange={setSkillIdx}
+                    onSelectSkill={applySkill}
+                    onRefreshSkills={onRefreshSkills}
+                    onClose={() => setCursorPos(0)}
+                  />
+                )}
+
                 <div className="rounded-[20px] border border-line bg-subtle/75 px-3 pt-2.5 pb-2 transition-colors focus-within:border-line-strong focus-within:bg-surface">
+                  {turnSkills.length > 0 && (
+                    <div className="mb-1.5 flex flex-wrap items-center gap-1.5">
+                      <TurnSkillBadges
+                        skills={turnSkills}
+                        onRemove={(id) => setTurnSkillIds((prev) => prev.filter((item) => item !== id))}
+                      />
+                    </div>
+                  )}
                   {replyTo && (
                     <div className="mb-2 flex items-center gap-2 rounded-lg border-l-2 border-accent bg-subtle/70 px-2.5 py-1.5 text-[11.5px] text-fg-muted">
                       <Reply size={12} className="shrink-0 text-accent" />
@@ -1535,10 +1612,10 @@ export function GroupChatView({ collab, creation, setCreation, projects, approva
                     className="max-h-[200px] w-full resize-none border-0 bg-transparent px-1 py-0.5 text-[13px] leading-[1.6] text-fg outline-none placeholder:text-fg-faint disabled:opacity-50"
                     placeholder={
                       sendMode === "chat"
-                        ? "在群里发起讨论，输入 @ 指定成员（如 @all 或某个 Bot）…"
+                        ? "在群里发起讨论，输入 @ 召唤 Bot（如 @all），输入 / 召唤本机 Skill…"
                         : sendMode === "board"
-                          ? "让群内 Bot 各自从任务板认领一条任务并执行（先在「任务板」发布任务）…"
-                          : "向群里派发代码/命令任务（每个 Bot 自动在独立 worktree 中并行开工）…"
+                          ? "让群内 Bot 各自从任务板认领一条任务并执行（输入 / 可召唤本机 Skill）…"
+                          : "向群里派发代码/命令任务（输入 @ 召唤 Bot，输入 / 召唤本机 Skill）…"
                     }
                     value={text}
                     disabled={disabled}
@@ -1549,6 +1626,7 @@ export function GroupChatView({ collab, creation, setCreation, projects, approva
                     onClick={(e) => setCursorPos(e.currentTarget.selectionStart ?? text.length)}
                     onKeyUp={(e) => setCursorPos(e.currentTarget.selectionStart ?? text.length)}
                     onKeyDown={(e) => {
+                      if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
                       if (mentionQuery && mentionOptions.length > 0) {
                         if (e.key === "ArrowDown") {
                           e.preventDefault();
@@ -1570,6 +1648,33 @@ export function GroupChatView({ collab, creation, setCreation, projects, approva
                           setCursorPos(0);
                           return;
                         }
+                      }
+                      if (skillTrigger && skillCandidates.length > 0) {
+                        if (e.key === "ArrowDown") {
+                          e.preventDefault();
+                          setSkillIdx((i) => (i + 1) % skillCandidates.length);
+                          return;
+                        }
+                        if (e.key === "ArrowUp") {
+                          e.preventDefault();
+                          setSkillIdx((i) => (i - 1 + skillCandidates.length) % skillCandidates.length);
+                          return;
+                        }
+                        if (e.key === "Enter" || e.key === "Tab") {
+                          e.preventDefault();
+                          const picked = skillCandidates[skillIdx] ?? skillCandidates[0];
+                          if (picked) applySkill(picked);
+                          return;
+                        }
+                        if (e.key === "Escape") {
+                          e.preventDefault();
+                          setCursorPos(0);
+                          return;
+                        }
+                      } else if (skillTrigger && e.key === "Escape") {
+                        e.preventDefault();
+                        setCursorPos(0);
+                        return;
                       }
                       if (shouldSendPrompt(e.nativeEvent, prefs.sendShortcut, text)) {
                         e.preventDefault();

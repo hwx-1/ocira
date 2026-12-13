@@ -6,8 +6,9 @@ import {
 } from "lucide-react";
 import {
   BOT_CREATED_KICKOFF, extractBotActionProposals, isBotCreatedKickoff,
-  type BotAutomation, type BotInfo, type BotRun, type ExpertConfig, type LogicalModel, type TaskModelOption
+  type BotAutomation, type BotInfo, type BotRun, type ExpertConfig, type LocalSkillView, type LogicalModel, type TaskModelOption
 } from "@myagent/protocol-sdk";
+import { daemonRpc } from "../lib/daemon-rpc";
 import { BotActionCards } from "./BotActionCards";
 import { BotAvatar } from "./BotAvatar";
 import { BotInspector } from "./BotInspector";
@@ -18,9 +19,16 @@ import { relativeTime, type ChatMessageView, type ProjectInfo } from "../lib/wor
 import { usePrefs } from "../hooks/usePrefs";
 import { useI18n } from "../lib/i18n";
 import { filterExperts, groupExpertsByDomain } from "../lib/expert-groups";
-import { detectExpertTrigger, rankSummonExperts, resolveInlineExpertSummon, stripExpertTrigger, type ExpertTriggerMatch } from "../lib/expert-invocation";
+import {
+  detectSummonTrigger,
+  rankSummonBots,
+  rankSummonSkills,
+  resolveInlineSummons,
+  stripSummonTrigger,
+  type SummonTriggerMatch
+} from "../lib/summon-invocation";
 import { shouldSendPrompt } from "../lib/shortcuts";
-import { ExpertSummonMenu, TurnExpertBadge } from "./ExpertSummonMenu";
+import { SummonMenu, TurnBotBadge, TurnSkillBadges } from "./SummonMenu";
 import { MenuItem, Picker } from "./Picker";
 import { CopyButton, Markdown } from "./thread/Markdown";
 import { ThinkingRow, WorkingIndicator } from "./thread/ThreadPrimitives";
@@ -30,8 +38,13 @@ interface ChatViewProps {
   models: LogicalModel[];
   /** 任务模型池：用来判断哪些逻辑模型还没配通道（待激活） */
   taskModels?: TaskModelOption[] | null;
-  /** 已启用的专家列表（仅普通对话可用，按需显式选择或 @ / 召唤） */
+  /** 已启用的专家列表（仅普通对话可用，按需显式选择绑定） */
   experts?: ExpertConfig[];
+  /** 可通过 @ 召唤的 Bot 列表 */
+  bots?: BotInfo[];
+  /** 可通过 / 召唤的本机 Skills 列表 */
+  skills?: LocalSkillView[];
+  onRefreshSkills?: () => void;
   disabled: boolean;
 }
 
@@ -52,6 +65,24 @@ interface BotChatProps extends Omit<ChatViewProps, "chat"> {
 export function BotChatView(props: BotChatProps) {
   const chat = useChat(!props.disabled, props.bot.id);
   const kickedRef = useRef(false);
+  const [botSkills, setBotSkills] = useState<LocalSkillView[] | null>(null);
+
+  const loadBotSkills = React.useCallback(async () => {
+    if (props.disabled) return;
+    try {
+      const list = await daemonRpc.request<LocalSkillView[]>("skills.list", {
+        botId: props.bot.id,
+        ...(props.bot.projectPath ? { workspace: props.bot.projectPath } : {})
+      });
+      if (Array.isArray(list)) setBotSkills(list);
+    } catch {
+      // 回落到工作台级本机 Skills 列表
+    }
+  }, [props.disabled, props.bot.id, props.bot.projectPath]);
+
+  useEffect(() => {
+    void loadBotSkills();
+  }, [loadBotSkills]);
 
   useEffect(() => {
     if (!props.autoKickoff || props.disabled || !props.visible || kickedRef.current) return;
@@ -61,7 +92,21 @@ export function BotChatView(props: BotChatProps) {
     void chat.send(BOT_CREATED_KICKOFF, [], props.bot.preferredModelId ?? undefined);
   }, [props.autoKickoff, props.disabled, props.visible, props.bot.preferredModelId, props.onKickoffConsumed, chat]);
 
-  return <ChatView chat={chat} models={props.models} taskModels={props.taskModels} disabled={props.disabled} botChat={props} />;
+  return (
+    <ChatView
+      chat={chat}
+      models={props.models}
+      taskModels={props.taskModels}
+      bots={props.bots}
+      skills={botSkills ?? props.skills}
+      onRefreshSkills={() => {
+        props.onRefreshSkills?.();
+        void loadBotSkills();
+      }}
+      disabled={props.disabled}
+      botChat={props}
+    />
+  );
 }
 
 const ICON_BTN =
@@ -258,16 +303,17 @@ function ChatTaskCard({ task, onOpen }: {
 }
 
 /** 多轮对话视图：会话管理（新建 / 切换 / 重命名 / 删除）+ 流式消息 + 图片识图 */
-export function ChatView({ chat, models, taskModels, experts = [], disabled, botChat }: ChatViewProps & { botChat?: BotChatProps }) {
+export function ChatView({ chat, models, taskModels, experts = [], bots = [], skills = [], onRefreshSkills, disabled, botChat }: ChatViewProps & { botChat?: BotChatProps }) {
   const [draft, setDraft] = useState("");
   const [images, setImages] = useState<{ name: string; dataURL: string }[]>([]);
   const [modelId, setModelId] = useState("");
   const [switchingModel, setSwitchingModel] = useState(false);
   const [modelChangeError, setModelChangeError] = useState<string | null>(null);
   const [boundExpertId, setBoundExpertId] = useState("");
-  const [turnExpertId, setTurnExpertId] = useState("");
+  const [turnBotId, setTurnBotId] = useState("");
+  const [turnSkillIds, setTurnSkillIds] = useState<string[]>([]);
   const [expertQuery, setExpertQuery] = useState("");
-  const [summonTrigger, setSummonTrigger] = useState<ExpertTriggerMatch | null>(null);
+  const [summonTrigger, setSummonTrigger] = useState<SummonTriggerMatch | null>(null);
   const [summonIndex, setSummonIndex] = useState(0);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editDraft, setEditDraft] = useState("");
@@ -384,9 +430,14 @@ export function ChatView({ chat, models, taskModels, experts = [], disabled, bot
     }
   };
 
-  const summonCandidates = !bot && summonTrigger ? rankSummonExperts(experts, summonTrigger.query) : [];
+  const summonSkills = summonTrigger?.trigger === "/" ? rankSummonSkills(skills, summonTrigger.query) : [];
+  const summonBots = summonTrigger?.trigger === "@" ? rankSummonBots(bots, summonTrigger.query) : [];
+  const summonCount = summonTrigger?.trigger === "/" ? summonSkills.length : summonBots.length;
   const boundExpert = !bot && boundExpertId ? experts.find((x) => x.id === boundExpertId) : undefined;
-  const turnExpert = !bot && turnExpertId ? experts.find((x) => x.id === turnExpertId) : undefined;
+  const turnBot = turnBotId ? bots.find((x) => x.id === turnBotId) : undefined;
+  const turnSkills = turnSkillIds
+    .map((id) => skills.find((s) => s.id === id))
+    .filter((s): s is LocalSkillView => Boolean(s));
   const expertGroups = groupExpertsByDomain(filterExperts(experts, expertQuery));
 
   useEffect(() => {
@@ -394,18 +445,33 @@ export function ChatView({ chat, models, taskModels, experts = [], disabled, bot
   }, [summonTrigger?.trigger, summonTrigger?.query]);
 
   const syncSummonTrigger = (nextText: string, caret: number | null | undefined) => {
-    if (bot || experts.length === 0 || caret == null) {
+    if (caret == null) {
       setSummonTrigger(null);
       return;
     }
-    setSummonTrigger(detectExpertTrigger(nextText, caret));
+    setSummonTrigger(detectSummonTrigger(nextText, caret));
   };
 
-  const applySummonExpert = (expert: ExpertConfig) => {
+  const applySummonSkill = (skill: LocalSkillView) => {
     if (!summonTrigger) return;
-    const stripped = stripExpertTrigger(draft, summonTrigger);
+    const stripped = stripSummonTrigger(draft, summonTrigger);
     setDraft(stripped.text);
-    setTurnExpertId(expert.id);
+    setTurnSkillIds((prev) => (prev.includes(skill.id) ? prev : [...prev, skill.id]));
+    setSummonTrigger(null);
+    requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(stripped.caret, stripped.caret);
+      }
+    });
+  };
+
+  const applySummonBot = (pickedBot: BotInfo) => {
+    if (!summonTrigger) return;
+    const stripped = stripSummonTrigger(draft, summonTrigger);
+    setDraft(stripped.text);
+    setTurnBotId(pickedBot.id);
     setSummonTrigger(null);
     requestAnimationFrame(() => {
       const el = textareaRef.current;
@@ -429,18 +495,25 @@ export function ChatView({ chat, models, taskModels, experts = [], disabled, bot
   const submit = async () => {
     if (!canSend) return;
     setModelChangeError(null);
-    const inline = !bot && !taskMode && !turnExpertId
-      ? resolveInlineExpertSummon(draft, experts)
-      : { cleanedText: draft };
-    const effectiveExpertId = !bot ? (turnExpertId || inline.expert?.id || boundExpertId || undefined) : undefined;
-    const textToSend = inline.expert ? inline.cleanedText : draft;
+    const inline = resolveInlineSummons(draft, { bots, skills });
+    const effectiveBotId = turnBotId || inline.bot?.id || undefined;
+    const effectiveSkillIds = [...new Set([...turnSkillIds, ...inline.skills.map((skill) => skill.id)])];
+    const effectiveExpertId = !bot ? (boundExpertId || undefined) : undefined;
+    const textToSend = inline.bot || inline.skills.length > 0 ? inline.cleanedText : draft;
     const accepted = taskMode
-      ? await chat.dispatch(draft, projectPath)
-      : await chat.send(textToSend, images.map((image) => image.dataURL), chosenModel, effectiveExpertId);
+      ? await chat.dispatch(textToSend, projectPath, effectiveSkillIds)
+      : await chat.send(
+          textToSend,
+          images.map((image) => image.dataURL),
+          chosenModel,
+          effectiveExpertId,
+          { summonedBotId: effectiveBotId, skillIds: effectiveSkillIds }
+        );
     if (accepted) {
       setDraft((current) => current === draft ? "" : current);
       setImages((current) => current === images ? [] : current);
-      setTurnExpertId("");
+      setTurnBotId("");
+      setTurnSkillIds([]);
       setSummonTrigger(null);
     }
   };
@@ -497,7 +570,8 @@ export function ChatView({ chat, models, taskModels, experts = [], disabled, bot
             cloud.closeConversation();
             chat.newSession();
             setBoundExpertId("");
-            setTurnExpertId("");
+            setTurnBotId("");
+            setTurnSkillIds([]);
             setSummonTrigger(null);
           }}
           disabled={working}
@@ -1044,14 +1118,15 @@ export function ChatView({ chat, models, taskModels, experts = [], disabled, bot
               ))}
             </div>
           )}
-          {!bot && experts.length > 0 && (
+          {((!bot && experts.length > 0) || Boolean(turnBot) || turnSkills.length > 0) && (
             <div className="mb-1.5 flex flex-wrap items-center gap-1.5">
+              {!bot && experts.length > 0 && (
               <div className="inline-flex items-center gap-0.5">
                 <Picker
                   variant="chip"
                   icon={<Bot size={13} className={boundExpertId ? "text-amber" : undefined} />}
                   label={boundExpert?.name ?? (boundExpertId || "默认助手")}
-                  title={boundExpertId ? `会话已绑定专家：${boundExpert?.name ?? boundExpertId}` : "默认对话模式（点击绑定专家，或输入 @ / 单轮召唤）"}
+                  title={boundExpertId ? `会话已绑定专家：${boundExpert?.name ?? boundExpertId}` : "默认对话模式（点击绑定专家；输入 @ 召唤 Bot，输入 / 召唤 Skill）"}
                   menuClassName="w-[340px] max-w-[calc(100vw-32px)]"
                 >
                   {(close) => (
@@ -1067,7 +1142,7 @@ export function ChatView({ chat, models, taskModels, experts = [], disabled, bot
                       </div>
                       <MenuItem
                         primary="默认助手（不调用专家）"
-                        sub="普通对话模式，不注入任何专家提示词"
+                        sub="普通对话模式，不注入任何专家提示词；输入 @ 召唤 Bot，/ 召唤 Skill"
                         selected={!boundExpertId}
                         icon={<Sparkles size={13} className="text-fg-muted" />}
                         onClick={() => {
@@ -1110,19 +1185,27 @@ export function ChatView({ chat, models, taskModels, experts = [], disabled, bot
                   </button>
                 )}
               </div>
-              {turnExpert && (
-                <TurnExpertBadge expert={turnExpert} onClear={() => setTurnExpertId("")} />
               )}
+              {turnBot && (
+                <TurnBotBadge bot={turnBot} onClear={() => setTurnBotId("")} />
+              )}
+              <TurnSkillBadges
+                skills={turnSkills}
+                onRemove={(id) => setTurnSkillIds((prev) => prev.filter((item) => item !== id))}
+              />
             </div>
           )}
-          {!bot && summonTrigger && (
-            <ExpertSummonMenu
+          {summonTrigger && (
+            <SummonMenu
               trigger={summonTrigger.trigger}
               query={summonTrigger.query}
-              experts={summonCandidates}
+              skills={summonSkills}
+              bots={summonBots}
               activeIndex={summonIndex}
               onActiveIndexChange={setSummonIndex}
-              onSelect={applySummonExpert}
+              onSelectSkill={applySummonSkill}
+              onSelectBot={applySummonBot}
+              onRefreshSkills={onRefreshSkills}
               onClose={() => setSummonTrigger(null)}
             />
           )}
@@ -1146,21 +1229,26 @@ export function ChatView({ chat, models, taskModels, experts = [], disabled, bot
             }}
             onKeyDown={(e) => {
               if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
-              if (!bot && summonTrigger && summonCandidates.length > 0) {
+              if (summonTrigger && summonCount > 0) {
                 if (e.key === "ArrowDown") {
                   e.preventDefault();
-                  setSummonIndex((idx) => (idx + 1) % summonCandidates.length);
+                  setSummonIndex((idx) => (idx + 1) % summonCount);
                   return;
                 }
                 if (e.key === "ArrowUp") {
                   e.preventDefault();
-                  setSummonIndex((idx) => (idx - 1 + summonCandidates.length) % summonCandidates.length);
+                  setSummonIndex((idx) => (idx - 1 + summonCount) % summonCount);
                   return;
                 }
                 if (e.key === "Enter" || e.key === "Tab") {
                   e.preventDefault();
-                  const picked = summonCandidates[summonIndex] ?? summonCandidates[0];
-                  if (picked) applySummonExpert(picked);
+                  if (summonTrigger.trigger === "/") {
+                    const picked = summonSkills[summonIndex] ?? summonSkills[0];
+                    if (picked) applySummonSkill(picked);
+                  } else {
+                    const picked = summonBots[summonIndex] ?? summonBots[0];
+                    if (picked) applySummonBot(picked);
+                  }
                   return;
                 }
                 if (e.key === "Escape") {
@@ -1168,7 +1256,7 @@ export function ChatView({ chat, models, taskModels, experts = [], disabled, bot
                   setSummonTrigger(null);
                   return;
                 }
-              } else if (!bot && summonTrigger && e.key === "Escape") {
+              } else if (summonTrigger && e.key === "Escape") {
                 e.preventDefault();
                 setSummonTrigger(null);
                 return;

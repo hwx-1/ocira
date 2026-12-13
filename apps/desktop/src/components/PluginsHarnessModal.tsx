@@ -26,6 +26,7 @@ import {
   Workflow,
   X
 } from "lucide-react";
+import type { LocalSkillView } from "@myagent/protocol-sdk";
 import type { PluginRecordView } from "@myagent/protocol-sdk/plugin-kernel";
 import { daemonRpc } from "../lib/daemon-rpc";
 import type { PluginInfo } from "../lib/workspace-types";
@@ -182,8 +183,10 @@ export function PluginsHarnessModal({
   onUninstallLegacy
 }: PluginsHarnessModalProps) {
   const [v2Plugins, setV2Plugins] = React.useState<PluginRecordView[]>([]);
+  const [localSkills, setLocalSkills] = React.useState<LocalSkillView[]>([]);
   const [builtinPlugins, setBuiltinPlugins] = React.useState<HarnessPluginStatus[]>([]);
   const [loading, setLoading] = React.useState(false);
+  const [scanning, setScanning] = React.useState(false);
   const [busyId, setBusyId] = React.useState<string | null>(null);
   const [notice, setNotice] = React.useState<string | null>(null);
   const [error, setError] = React.useState<string | null>(null);
@@ -193,19 +196,36 @@ export function PluginsHarnessModal({
   const loadAll = React.useCallback(async () => {
     setLoading(true);
     try {
-      const [listRes, diagRes] = await Promise.all([
+      const [listRes, skillsRes, diagRes] = await Promise.all([
         daemonRpc.request<{ plugins: PluginRecordView[] }>("pluginV2.list", {}).catch(() => ({ plugins: [] })),
+        daemonRpc.request<LocalSkillView[]>("skills.list", {}).catch(() => [] as LocalSkillView[]),
         daemonRpc.request<DiagnosticsKernelSummary>("pluginV2.diagnostics.export", { auditLimit: 1 }).catch(
           (): DiagnosticsKernelSummary => ({})
         )
       ]);
       setV2Plugins(listRes.plugins ?? []);
+      setLocalSkills(Array.isArray(skillsRes) ? skillsRes : []);
       setBuiltinPlugins(diagRes.kernel?.harness?.plugins ?? []);
       await onRefresh();
     } finally {
       setLoading(false);
     }
   }, [onRefresh]);
+
+  const scanLocalAll = async () => {
+    setScanning(true);
+    setError(null);
+    setNotice(null);
+    try {
+      await daemonRpc.request("pluginV2.scan", {}).catch(() => undefined);
+      await loadAll();
+      setNotice("已完成本机 Skills 与插件目录扫描");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setScanning(false);
+    }
+  };
 
   React.useEffect(() => {
     void loadAll();
@@ -259,19 +279,20 @@ export function PluginsHarnessModal({
               <Package size={16} className="text-fg-muted" />
               <span>插件</span>
               <span className="rounded-full bg-active px-2 py-0.5 text-[11px] font-medium text-fg-muted">
-                {totalExternalCount} 已安装 · {builtinPlugins.length || 12} 内置
+                {localSkills.length} Skills · {totalExternalCount} 插件 · {builtinPlugins.length || 12} 内置
               </span>
             </div>
             <p className="mt-0.5 text-xs text-fg-muted">安装、启用和配置插件（支持包名、GitHub 仓库链接或本地路径）</p>
           </div>
           <button
             type="button"
-            className="flex h-8 w-8 items-center justify-center rounded-lg text-fg-muted hover:bg-hover hover:text-fg disabled:opacity-40"
-            disabled={loading}
-            title="刷新插件列表"
-            onClick={() => void loadAll()}
+            className="flex h-8 items-center gap-1 rounded-lg border border-line px-2.5 text-xs text-fg-muted hover:bg-hover hover:text-fg disabled:opacity-40"
+            disabled={loading || scanning}
+            title="扫描本机已安装的 Skills 与插件目录"
+            onClick={() => void scanLocalAll()}
           >
-            {loading ? <Loader2 size={14} className="animate-spin" /> : <RefreshCw size={14} />}
+            {scanning ? <Loader2 size={13} className="animate-spin" /> : <RefreshCw size={13} />}
+            <span>扫描本机</span>
           </button>
           <button
             type="button"
@@ -368,6 +389,44 @@ export function PluginsHarnessModal({
                 <p className="px-3 py-2 text-xs text-fg-faint">正在读取 Harness 内置插件拓扑…</p>
               )}
             </div>
+          </section>
+
+          {/* 本机已安装 Skills（在输入框键入 / 即可随时召唤） */}
+          <section>
+            <div className="mb-2 flex items-center justify-between">
+              <h3 className="text-xs font-medium text-fg-muted">本机已安装 Skills（输入 / 召唤）</h3>
+              <span className="text-[11px] text-fg-faint">{localSkills.length} 项</span>
+            </div>
+            {localSkills.length === 0 ? (
+              <div className="rounded-xl border border-dashed border-line px-4 py-4 text-center text-xs text-fg-faint">
+                未在本机检测到已安装 Skill（自动扫描 ~/.agents/skills、~/.claude/skills、~/.codex/skills、~/.cursor/skills、~/.trae/skills、~/.gemini/antigravity/skills、~/.myagent/skills 等目录）
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                {localSkills.map((skill) => (
+                  <div
+                    key={skill.id}
+                    className="flex items-start gap-2.5 rounded-xl border border-line px-3 py-2 hover:bg-hover/40"
+                    title={skill.filePath}
+                  >
+                    <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-active text-accent">
+                      <Layers size={14} />
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5">
+                        <span className="truncate font-code text-[12px] font-medium text-fg">/{skill.name}</span>
+                        <span className="shrink-0 rounded-full bg-active px-1.5 py-0.5 text-[10px] text-fg-faint">
+                          {skill.sourceLabel}
+                        </span>
+                      </div>
+                      <p className="mt-0.5 line-clamp-2 text-[11px] text-fg-muted">
+                        {skill.description || skill.filePath}
+                      </p>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
           </section>
 
           {/* 已安装外部插件（Plugin v2 + 旧版专家技能包） */}
