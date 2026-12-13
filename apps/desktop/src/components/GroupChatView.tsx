@@ -105,6 +105,18 @@ const SECONDARY_BTN =
 const GROUP_LIST_COLLAPSED_KEY = "myagent.desktop.groupListCollapsed";
 const GROUP_LIST_AUTO_COLLAPSE_PX = 1120;
 
+/**
+ * 群聊内容栏宽：消息、系统卡片、并发讨论/并行协作分屏与输入框共用同一栏宽，
+ * 左右边缘才能对齐。分屏要多栏展示所以整栏放宽到 1180，正文阅读宽度另行收窄。
+ */
+const GROUP_COLUMN_MAX = "max-w-[1180px]";
+/** 滚动区额外留出左右 20px，内容盒宽度与输入框（1180）对齐 */
+const GROUP_SCROLL_COLUMN = "mx-auto w-full max-w-[1220px]";
+/** Bot 正文阅读宽度上限：栏宽放大后避免长段中文一行过长 */
+const GROUP_TEXT_MAX = "max-w-[860px]";
+/** 用户气泡最大宽度：超过后换行，不再撑满整栏 */
+const GROUP_USER_BUBBLE_MAX = "max-w-[700px]";
+
 function loadGroupListCollapsed(): boolean | null {
   try {
     const raw = localStorage.getItem(GROUP_LIST_COLLAPSED_KEY);
@@ -189,7 +201,7 @@ function GroupStreamingMessageCard({
   const shown = useTypewriter(item.content, true);
   const waiting = !item.content;
   return (
-    <div className="group mx-auto flex w-full max-w-[780px] items-start gap-2.5">
+    <div className="group flex w-full items-start gap-2.5">
       <button
         type="button"
         className="mt-0.5 shrink-0 rounded-lg transition-transform hover:scale-105"
@@ -242,7 +254,7 @@ function GroupStreamingMessageCard({
           <WorkingIndicator label={item.thinking ? "正在思考，点击上方标题可展开思考过程" : "正在整理总结回复"} startedAt={item.startedAt} />
         )}
         {shown && (
-          <div className="pt-0.5">
+          <div className={`pt-0.5 ${GROUP_TEXT_MAX}`}>
             <Markdown
               text={shown}
               className="text-[14px] leading-[1.78] text-fg"
@@ -627,7 +639,7 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
       const discussionThread = msgMode === "chat" ? discussion.threads.get(m.id) : undefined;
       return (
         <React.Fragment key={m.id}>
-          <div className="group mx-auto flex w-full max-w-[780px] flex-col items-end gap-1">
+          <div className="group flex w-full flex-col items-end gap-1">
             {metaReply?.snippet && (
               <div className="max-w-[80%] rounded-lg border-l-2 border-accent/60 bg-subtle/70 px-2.5 py-1 text-[11px] text-fg-muted">
                 <span className="font-medium text-fg">{metaReply.author ?? "引用"}：</span>
@@ -643,7 +655,7 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
               >
                 <Reply size={12} />
               </button>
-              <div className="rounded-[18px] bg-bubble px-4 py-2.5 text-[13.5px] leading-[1.7] break-words whitespace-pre-wrap">
+              <div className={`rounded-[18px] bg-bubble px-4 py-2.5 text-[13.5px] leading-[1.7] break-words whitespace-pre-wrap ${GROUP_USER_BUBBLE_MAX}`}>
                 {renderMentionText(m.content)}
               </div>
             </div>
@@ -679,7 +691,7 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
       const thinkingDurationMs = typeof m.meta?.thinkingDurationMs === "number" ? m.meta.thinkingDurationMs : undefined;
       const openThisBot = () => bot && inspectBot(bot.id, { messageId: m.id });
       return (
-        <div className="group mx-auto flex w-full max-w-[780px] items-start gap-2.5" key={m.id}>
+        <div className="group flex w-full items-start gap-2.5" key={m.id}>
           <button
             type="button"
             className="mt-0.5 shrink-0 rounded-lg transition-transform hover:scale-105"
@@ -689,7 +701,7 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
             <BotAvatar avatar={bot?.avatar} size="md" />
           </button>
           <div className="min-w-0 flex-1">
-            <div className="mb-1.5 flex flex-wrap items-center gap-2">
+            <div className={`mb-1.5 flex flex-wrap items-center gap-2 ${GROUP_TEXT_MAX}`}>
               <button
                 type="button"
                 className="text-xs font-semibold text-fg hover:text-accent hover:underline"
@@ -737,7 +749,7 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
                 <ThinkingRow text={thinkingText} live={false} durationMs={thinkingDurationMs} defaultOpen={false} />
               </div>
             )}
-            <div className="pt-0.5">
+            <div className={`pt-0.5 ${GROUP_TEXT_MAX}`}>
               <Markdown text={cleanGroupSummary(m.content) || m.content} className="text-[14px] leading-[1.78] text-fg" />
             </div>
           </div>
@@ -774,7 +786,7 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
 
     if (m.kind === "progress") {
       return (
-        <div className="mx-auto my-0.5 flex w-full max-w-[780px] items-center gap-1.5 rounded-lg bg-subtle/70 px-2.5 py-1 text-xs text-fg-muted" key={m.id}>
+        <div className="flex w-full items-center gap-1.5 rounded-lg bg-subtle/70 px-2.5 py-1 text-xs text-fg-muted" key={m.id}>
           <BotAvatar avatar={bot?.avatar} size="sm" title={bot?.name} />
           <span className="flex-none font-semibold text-fg">{bot?.name ?? "机器人"}</span>
           <span className="min-w-0 flex-1 truncate">{m.content}</span>
@@ -790,7 +802,7 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
       const output = typeof m.meta?.result === "string" ? m.meta.result : "";
       const tone = action === "failed" || action === "cancelled" ? "text-red" : action === "completed" ? "text-green" : "text-fg-muted";
       return (
-        <div className="mx-auto my-0.5 flex w-full max-w-[780px] items-start gap-1.5 rounded-xl bg-subtle/60 px-3 py-2 text-xs" key={m.id}>
+        <div className="flex w-full items-start gap-1.5 rounded-xl bg-subtle/60 px-3 py-2 text-xs" key={m.id}>
           <BotAvatar avatar={bot?.avatar} size="sm" title={bot?.name} />
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-1.5">
@@ -816,7 +828,7 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
       const status = (m.meta?.status as GroupMemberState) ?? "completed";
       const result = typeof m.meta?.result === "string" ? m.meta.result : undefined;
       return (
-        <div className="group mx-auto my-1.5 w-full max-w-[780px] rounded-xl bg-subtle/70 px-3.5 py-2.5 text-[12.5px]" key={m.id}>
+        <div className="group my-1.5 w-full rounded-xl bg-subtle/70 px-3.5 py-2.5 text-[12.5px]" key={m.id}>
           <div className="flex items-center gap-1.5">
             <BotAvatar avatar={bot?.avatar} size="sm" title={bot?.name} />
             <span className="flex-none font-semibold text-fg">{bot?.name ?? "机器人"}</span>
@@ -862,7 +874,7 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
     const busy = approvalBusy[approvalId];
     return (
       <div
-        className={`mx-auto my-1.5 w-full max-w-[780px] rounded-xl p-3.5 ${pending ? "bg-amber-bg" : "bg-subtle/50"}`}
+        className={`w-full my-1.5 rounded-xl p-3.5 ${pending ? "bg-amber-bg" : "bg-subtle/50"}`}
         key={m.id}
       >
         <div className="mb-1.5 flex items-center gap-1.5">
@@ -1187,7 +1199,7 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
                   onOpenTask={onOpenTask}
                 />
               ) : (
-                <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-5 pt-5 pb-3" ref={scrollRef}>
+                <div className={`${GROUP_SCROLL_COLUMN} flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-5 pt-5 pb-3`} ref={scrollRef}>
                   {visibleMessages.length === 0 && (
                     <div className="m-auto flex flex-col items-center gap-2.5 text-center text-fg-faint">
                       <span className="flex h-12 w-12 items-center justify-center rounded-2xl bg-active text-fg-muted">
@@ -1211,7 +1223,7 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
                       />
                     ))}
                   {runningBots.length > 0 && streamingList.length === 0 && !liveProgressSummary?.running && (
-                    <div className="mx-auto flex w-full max-w-[760px] flex-wrap items-center gap-1.5 px-1 py-1 text-xs text-fg-faint">
+                    <div className="flex w-full flex-wrap items-center gap-1.5 px-1 py-1 text-xs text-fg-faint">
                       <Loader2 size={12} className="shrink-0 animate-spin text-green" />
                       {runningBots.map((b) => (
                         <span key={b.id} className="inline-flex items-center gap-1">
@@ -1226,13 +1238,13 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
               )}
 
               {sendError && (
-                <div className="mx-auto mb-1 w-[calc(100%-44px)] max-w-[780px] rounded-xl bg-red-bg px-3.5 py-2 text-[12px] text-red">
+                <div className={`mx-auto mb-1 w-[calc(100%-40px)] rounded-xl bg-red-bg px-3.5 py-2 text-[12px] text-red ${GROUP_COLUMN_MAX}`}>
                   {sendError}
                 </div>
               )}
 
               {/* 底部输入区：@ 自动补全浮层 + 引用回复条 + 双模式切换 */}
-              <div className="relative mx-auto mt-1 mb-4 w-[calc(100%-44px)] max-w-[780px]">
+              <div className={`relative mx-auto mt-1 mb-4 w-[calc(100%-40px)] ${GROUP_COLUMN_MAX}`}>
                 {/* @ 自动补全弹窗 */}
                 {mentionQuery && mentionOptions.length > 0 && (
                   <div className="absolute right-0 bottom-full left-0 z-20 mb-1.5 max-h-[220px] overflow-y-auto rounded-2xl bg-surface p-1.5 shadow-[0_12px_36px_rgba(15,23,42,0.16)] ring-1 ring-line">
