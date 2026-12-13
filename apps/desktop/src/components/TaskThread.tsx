@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Check,
   ChevronDown,
@@ -182,6 +182,8 @@ export function TaskThread(props: TaskThreadProps) {
   const [recalledKeys, setRecalledKeys] = useState<Set<string>>(() => new Set());
   const scrollRef = useRef<HTMLDivElement>(null);
   const pinnedRef = useRef(true);
+  // 切换会话后详情异步加载：首次加载完成前强制贴底，避免停在顶部
+  const forceBottomRef = useRef(true);
 
   // 实时同步当前任务的等待处理消息队列（支持编辑 / 删除 / 一键发送打断当前未完成任务）
   useEffect(() => {
@@ -281,18 +283,26 @@ export function TaskThread(props: TaskThreadProps) {
   const handleScroll = () => {
     const el = scrollRef.current;
     if (!el) return;
+    // 切换会话后的首次加载期间强制贴底，忽略内容撑高触发的滚动事件，避免误判为「用户上滑」
+    if (forceBottomRef.current) return;
     pinnedRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
   };
 
-  useEffect(() => {
+  // 详情异步加载完成 / 实时增量时贴到最新消息；用 layout effect 在绘制前滚动，避免滚动锚定把视图留在顶部
+  useLayoutEffect(() => {
     const el = scrollRef.current;
-    if (el && pinnedRef.current) el.scrollTop = el.scrollHeight;
-  }, [detail]);
+    if (!el) return;
+    if (forceBottomRef.current || pinnedRef.current) {
+      el.scrollTop = el.scrollHeight;
+      if (detail?.loaded) forceBottomRef.current = false;
+    }
+  }, [detail, task.id]);
 
   useEffect(() => {
+    forceBottomRef.current = true;
+    pinnedRef.current = true;
     const el = scrollRef.current;
     if (el) el.scrollTop = el.scrollHeight;
-    pinnedRef.current = true;
     setFocusNodeRequest(null);
     setLightboxImage(null);
     setRecalledKeys(new Set());
@@ -432,7 +442,11 @@ export function TaskThread(props: TaskThreadProps) {
             ref={scrollRef}
             onScroll={handleScroll}
           >
-            <div className="mx-auto flex w-full max-w-[760px] flex-col gap-6 px-6 pt-5 pb-10 max-[980px]:px-3.5">
+            <div
+              className={`mx-auto flex w-full ${
+                changesOpen ? "max-w-[700px]" : "max-w-[880px]"
+              } flex-col gap-6 px-6 pt-5 pb-10 transition-[max-width] duration-200 max-[980px]:px-3.5`}
+            >
               {turns
                 .filter((turn) => !recalledKeys.has(turn.key))
                 .map((turn, idx, visibleTurns) => (
@@ -851,7 +865,7 @@ function TurnSection({
           </div>
         ) : (
           <>
-            <div className="max-w-[85%] rounded-[18px] bg-bubble px-4 py-2.5 text-[13.5px] leading-[1.65] break-words whitespace-pre-wrap text-fg">
+            <div className="max-w-[85%] rounded-[18px] bg-bubble px-4 py-2.5 text-[14px] leading-[1.65] break-words whitespace-pre-wrap text-fg">
               {turn.prompt}
             </div>
             <div className="flex items-center gap-1 opacity-0 transition-opacity group-hover/user:opacity-100 focus-within:opacity-100">
@@ -922,7 +936,7 @@ function TurnSection({
       {/* 最终回答 */}
       {isFinished && finalResult && (
         <div className="group/answer flex flex-col gap-1.5 pt-1">
-          <div className="text-[14px] leading-[1.78] text-fg">
+          <div className="text-[15px] leading-[1.78] text-fg">
             <Markdown text={finalResult} />
           </div>
           <div className="flex items-center gap-1 opacity-0 transition-opacity group-hover/answer:opacity-100 focus-within:opacity-100">
@@ -1020,7 +1034,7 @@ function ProcessItemView({
       );
     }
     case "terminal":
-      return <TerminalBlock text={item.text} defaultOpen={!turnFinished} />;
+      return <TerminalBlock text={item.text} defaultOpen={false} />;
     case "approval":
       return (
         <div className="flex min-w-0 items-center gap-2 py-[3px] text-[12.5px] text-fg-muted" title={item.approval.summary}>
@@ -1223,7 +1237,7 @@ function NodeStatusIcon({ status }: { status: NodeState["status"] }) {
   }
 }
 
-function TerminalBlock({ text, defaultOpen = true }: { text: string; defaultOpen?: boolean }) {
+function TerminalBlock({ text, defaultOpen = false }: { text: string; defaultOpen?: boolean }) {
   const ref = useRef<HTMLPreElement>(null);
   const pinnedRef = useRef(true);
   const [open, setOpen] = useState(defaultOpen);
@@ -1421,7 +1435,7 @@ function EditedFilesSummaryCard({
   const hiddenCount = Math.max(0, files.length - DEFAULT_VISIBLE);
 
   return (
-    <div className="mx-auto mb-2 w-full max-w-[760px] overflow-hidden rounded-2xl bg-subtle/75 p-2">
+    <div className="mx-auto mb-2 w-full overflow-hidden rounded-2xl bg-subtle/75 p-2">
       {/* 汇总头部：点击整行直接打开右侧总变更 */}
       <div className="flex items-center gap-2.5 px-2 py-1.5">
         <button

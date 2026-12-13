@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import path from "node:path";
+import type { CoreMessage } from "ai";
 import {
   DEFAULT_GENERAL_EXPERT_ID,
   DagExecutionPlanSchema,
@@ -29,6 +30,17 @@ export interface RuntimeDagNode extends PlannedDagNode {
   error?: string;
   retryCount: number;
 }
+
+/** 模型只回了一句「我准备开始…」式开场白就停止（未调用工具、无实际结论）的识别，避免把空转当完成 */
+export function isIntroOnlyOutput(text: string): boolean {
+  const t = text.trim();
+  if (!t || t.length > 200) return false;
+  return /^(I'll|I will|Let me|First,?|Now I|我先|我来|首先|我需要先|让我|接下来我|我先看|我先熟悉|我先查看|我先了解)/i.test(t);
+}
+
+const CONTINUATION_NUDGE =
+  "你刚才只输出了开场白就停止了，没有调用任何工具，也没有给出实际结果。请立即使用可用工具实际执行本节点任务；" +
+  "完成后给出完整结论（实际做了什么、验证了什么、还有哪些风险）。不要只回复打算做什么。";
 
 /** 任务可访问的根目录：primary = 主目录（cwd / 工作树），extra = 附加根（各自独立 Git 仓库） */
 export interface TaskRoots {
@@ -679,6 +691,12 @@ ${expertsCatalogText}
         })();
 
     try {
+      let fullOutput = "";
+      let sawToolCall = false;
+      const messages: CoreMessage[] = [{ role: "user", content: promptWithContext }];
+      const maxContinuations = 2;
+
+      for (let attempt = 0; ; attempt++) {
       const stream = modelPool.streamWithFallback({
         traceId: taskId,
         expertId: expert.id,
@@ -696,13 +714,12 @@ ${expertsCatalogText}
         allowWrite: hasCapability(expert, "code") || hasCapability(expert, "terminal"),
         temperature: expert.modelPreference.temperature,
         system: systemPrompt,
-        prompt: promptWithContext,
+        messages,
         tools,
         maxSteps: 10,
         abortSignal
       });
 
-      let fullOutput = "";
       let pendingThinking = "";
       let pendingText = "";
       let flushTimer: NodeJS.Timeout | null = null;
@@ -776,6 +793,7 @@ ${expertsCatalogText}
             continue;
           }
           if (part.type === "tool-call" && "toolName" in part && typeof part.toolName === "string") {
+            sawToolCall = true;
             flushBuffers();
             const toolArgs = "args" in part ? part.args : undefined;
             const toolCallId = "toolCallId" in part && typeof part.toolCallId === "string" ? part.toolCallId : undefined;
@@ -849,6 +867,21 @@ ${expertsCatalogText}
         }
       } finally {
         flushBuffers();
+      }
+
+        // 只输出开场白就停止（未调用任何工具、无实际结论）时，追加引导让模型真正执行并给出完整结果，避免「假完成」
+        const introOnlyStop =
+          !sawToolCall &&
+          toolNames.length > 0 &&
+          attempt < maxContinuations &&
+          !abortSignal?.aborted &&
+          isIntroOnlyOutput(fullOutput);
+        if (introOnlyStop) {
+          messages.push({ role: "assistant", content: fullOutput });
+          messages.push({ role: "user", content: CONTINUATION_NUDGE });
+          continue;
+        }
+        break;
       }
 
       const verifyFailed = node.isVerificationStep && fullOutput.includes("[VERIFY_FAILED]");

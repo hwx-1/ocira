@@ -81,6 +81,8 @@ export interface ComposerProps {
   attaching?: boolean;
   onAttach?: (files: File[]) => void;
   onRemoveAttachment?: (id: string) => void;
+  /** 右侧工作面板是否展开：输入框宽度随对话区自适应（缺省保持经典 760 宽） */
+  dockOpen?: boolean;
 }
 
 /** Codex 式底部输入框：圆角卡片 + 工具条（本地目录 / 专家 / 模型）+ 黑色圆形发送键 */
@@ -127,7 +129,8 @@ export function Composer(props: ComposerProps) {
     attachments = [],
     attaching,
     onAttach,
-    onRemoveAttachment
+    onRemoveAttachment,
+    dockOpen
   } = props;
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -410,9 +413,12 @@ export function Composer(props: ComposerProps) {
   ];
   const permissionLabel = permissionOptions.find((option) => option.value === sandboxMode)?.label ?? t("general.permission.workspaceWrite");
 
+  // 与对话区保持一致的自适应宽度：右侧展开收窄、收起加宽；未传 dockOpen 的入口保持经典宽度
+  const widthClass = dockOpen === undefined ? "max-w-[760px]" : dockOpen ? "max-w-[700px]" : "max-w-[880px]";
+
   return (
     <div
-      className={`relative mx-auto w-full max-w-[760px] rounded-[22px] px-3.5 pt-3 pb-2.5 transition-all focus-within:bg-surface focus-within:shadow-[0_6px_28px_rgba(15,23,42,0.08)] focus-within:ring-1 focus-within:ring-line-strong ${
+      className={`relative mx-auto w-full ${widthClass} rounded-[22px] px-3.5 pt-3 pb-2.5 transition-all focus-within:bg-surface focus-within:shadow-[0_6px_28px_rgba(15,23,42,0.08)] focus-within:ring-1 focus-within:ring-line-strong ${
         dragOver ? "bg-surface ring-1 ring-accent" : "bg-subtle"
       }`}
       onDragOver={(e) => {

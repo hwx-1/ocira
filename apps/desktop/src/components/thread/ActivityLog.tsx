@@ -206,7 +206,7 @@ function EntryView({
     }
     case "text":
       return textVariant === "answer" ? (
-        <div className="thread-enter py-1 text-[14px] leading-[1.78] text-fg">
+        <div className="thread-enter py-1 text-[15px] leading-[1.78] text-fg">
           <Markdown text={entry.step.text} />
         </div>
       ) : (
@@ -378,7 +378,7 @@ export function ActivityLog({
               key={entry.key}
               className={`thread-enter ${
                 textVariant === "answer"
-                  ? "text-[14px] leading-[1.78] text-fg"
+                  ? "text-[15px] leading-[1.78] text-fg"
                   : "text-[13px] leading-[1.68] text-fg-muted"
               }`}
             >

@@ -771,6 +771,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
       attaching={attaching}
       onAttach={(files) => void handleAttach(files)}
       onRemoveAttachment={(id) => setAttachments((prev) => prev.filter((a) => a.id !== id))}
+      dockOpen={dockOpen}
     />
   );
 
