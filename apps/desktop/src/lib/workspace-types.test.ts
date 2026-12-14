@@ -2,6 +2,58 @@ import { describe, expect, it } from "vitest";
 import { applyTaskEvent, emptyDetail, getNodeResultText, isSystemNodeId, stripStatusBanners } from "./workspace-types";
 
 describe("workspace-types task timeline reducer", () => {
+  it("keeps a single transient compaction state and clears it on resume or cancellation", () => {
+    const base = { type: "dag.node_update", nodeId: "step", status: "running", chunkKind: "status" };
+    const start = { ...base, contextCompacting: true };
+    let detail = applyTaskEvent(applyTaskEvent(emptyDetail(true), start), start);
+    expect(detail.items).toHaveLength(1);
+    expect(detail.nodes.step).toMatchObject({ contextCompacting: true, output: "", steps: [], resultText: "" });
+    const cancelled = applyTaskEvent(detail, { type: "task.finished", status: "cancelled" });
+    expect(cancelled.nodes.step.contextCompacting).toBe(false);
+    detail = applyTaskEvent(detail, { ...base, contextCompacting: false });
+    detail = applyTaskEvent(detail, { ...base, chunkKind: "text", outputChunk: "验证通过" });
+    expect(detail.nodes.step.contextCompacting).toBe(false);
+    expect(getNodeResultText(detail.nodes.step)).toBe("验证通过");
+    expect(detail.nodes.step.steps).toHaveLength(1);
+  });
+
+  it("hides legacy continuation counters and status-only output, preserving genuine model text", () => {
+    const node = { type: "dag.node_update", nodeId: "work", status: "running" };
+    let detail = emptyDetail(true);
+    for (let i = 1; i <= 95; i++) {
+      detail = applyTaskEvent(detail, { ...node, chunkKind: i % 2 ? "status" : undefined,
+        outputChunk: `\n↪ [继续执行 fix_r11_step_1cbd8] 本段达到模型限制，保留上下文继续执行（${i}/95）。\n` });
+    }
+    detail = applyTaskEvent(detail, { ...node, chunkKind: "status", outputChunk: "🗜️ [上下文已压缩] 继续执行。" });
+    detail = applyTaskEvent(detail, { ...node, status: "failed", chunkKind: "status", outputChunk: "真实错误" });
+    expect(detail.nodes.work.output).toBe("真实错误");
+    expect(getNodeResultText(detail.nodes.work)).toBe("");
+    expect(detail.nodes.work.steps).toEqual([]);
+    const text = "↪ [继续执行 x] 这是一条模型引用的例子（1/95）。";
+    detail = applyTaskEvent(detail, { ...node, chunkKind: "text", outputChunk: text });
+    expect(getNodeResultText(detail.nodes.work)).toBe(text);
+  });
+
+  it("shows reconnect progress without counting it as a tool or appending it to the final answer", () => {
+    const node = { type: "dag.node_update", nodeId: "work", status: "running" };
+    let detail = applyTaskEvent(emptyDetail(true), { ...node, chunkKind: "text", outputChunk: "已查看" });
+    detail = applyTaskEvent(detail, { ...node, phase: "写入文件", toolCallId: "write" });
+    detail = applyTaskEvent(detail, { ...node, toolStatus: "completed", toolCallId: "write" });
+    detail = applyTaskEvent(detail, { ...node, chunkKind: "text", outputChunk: "初步判断" });
+    const retry = { ...node, seq: 10, chunkKind: "status", outputChunk: "自动重试", timestamp: 1000,
+      modelRetry: { phase: "stream", reason: "ECONNRESET", attempt: 1, limit: 5, delayMs: 800 } };
+    detail = applyTaskEvent(applyTaskEvent(detail, retry), retry);
+    expect(detail.nodes.work).toMatchObject({ modelRetry: retry.modelRetry, retryCount: 1, updatedAt: 1000 });
+    expect(detail.nodes.work.phases).toEqual(["写入文件"]);
+    detail = applyTaskEvent(detail, { ...node, chunkKind: "text", outputChunk: "\n\n验证通过" });
+    expect(detail.nodes.work.modelRetry).toBeUndefined();
+    detail = applyTaskEvent(detail, { ...node, textCorrection: { removeChars: 10, text: "验证通过" } });
+    expect(getNodeResultText(detail.nodes.work)).toBe("已查看验证通过");
+    expect(detail.nodes.work.steps).toMatchObject([
+      { kind: "text", text: "已查看" }, { kind: "tool", callId: "write", status: "completed" }, { kind: "text", text: "验证通过" }
+    ]);
+  });
+
   it("tracks thinking, phased tool progress, and clean final result separately", () => {
     let detail = emptyDetail(true);
     detail = applyTaskEvent(detail, {

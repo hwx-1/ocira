@@ -146,9 +146,11 @@ describe("Provider 任务工具循环", () => {
       return { providerId: "p1" };
     });
     const execute = vi.fn(async () => ({ content: "x".repeat(3500) }));
-    const result = await runProviderTask({ logicalModelId: "p", system: "", prompt: "原始任务", taskId: "t", contextWindow: 5000,
+    const onCompactingChange = vi.fn();
+    const result = await runProviderTask({ logicalModelId: "p", system: "", prompt: "原始任务", taskId: "t", contextWindow: 5000, onCompactingChange,
       onText: () => undefined, tools: { read: { parameters: z.object({}), execute } as never } });
     expect(result).toBe("已完成"); expect(summaryCalls).toBeGreaterThan(0); expect(execute).toHaveBeenCalledTimes(5);
+    expect(onCompactingChange.mock.calls.flat().join(",")).toMatch(/^(true,false)(,true,false)*$/);
     expect(requests.some((messages) => messages.some((m) => m.content.includes("[上下文压缩记录 v1]")))).toBe(true);
     expect(requests.at(-1)?.[0].content).toBe("原始任务");
   });

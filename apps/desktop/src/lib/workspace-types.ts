@@ -2,7 +2,7 @@
  * 桌面端工作台视图模型：任务列表 / 任务时间线 / 审批。
  * 仅做展示态聚合，不含业务逻辑（核壳分离基线），全部事实来自 Daemon 事件。
  */
-import type { DagExecutionPlan, DagNodeStatus, ExpertConfig, LogicalModel, TaskModelChoice, TaskModelOption } from "@myagent/protocol-sdk";
+import type { DagExecutionPlan, DagNodeStatus, ExpertConfig, LogicalModel, ModelRetryEvent, TaskModelChoice, TaskModelOption } from "@myagent/protocol-sdk";
 
 export interface TaskSummary {
   id: string;
@@ -78,6 +78,9 @@ export interface NodeState {
   completedAt?: number;
   /** 最近一次事件更新时间戳 */
   updatedAt?: number;
+  modelRetry?: ModelRetryEvent;
+  contextCompacting?: boolean;
+  retryCount?: number;
   /** 按时间顺序记录的执行步骤（思考 / 工具调用 / 正文交错），用于 Claude / Codex 式过程流展示 */
   steps?: NodeStep[];
 }
@@ -169,6 +172,8 @@ export function appendNodeSteps(
 }
 
 const SYSTEM_NODE_RE = /^(?:r\d+_)?(?:planner|summary|orchestrator(?:-.*)?)$/;
+// Older daemons included one numbered continuation banner per tool step.
+const CONTEXT_BANNER_RE = /^\s*(?:↪\s*\[继续执行\s+[^\]\n]+\]|🗜️?\s*\[上下文已压缩\])[^\n]*\s*$/;
 const STATUS_BANNER_LINE_RE =
   /^\s*(?:🧠\s*\[主控强模型\]|📋\s*\[计划生成完毕\]|🧭\s*\[路由纠正\]|▶\s*\[启动节点\s|✅\s*\[节点完成\s|🏁\s*\[DAG 编排流水线|⚠️\s*(?:\[验证未通过\]|前置依赖节点执行失败)|⏹\s*(?:\[节点已取消\s|\[任务已取消\]|任务已取消)|❌\s*(?:\[节点执行异常\s|\[编排器异常\]|\[本轮全部节点失败\])|🔄\s*\[触发自动修复闭环\]|🛑\s*(?:\[自愈终止\]|\[无法自动修复\])|⏸\s*\[计划已驳回).*$/;
 
@@ -181,7 +186,7 @@ export function isSystemNodeId(nodeId: string): boolean {
 export function stripStatusBanners(raw: string): string {
   return raw
     .split("\n")
-    .filter((line) => !STATUS_BANNER_LINE_RE.test(line))
+    .filter((line) => !STATUS_BANNER_LINE_RE.test(line) && !CONTEXT_BANNER_RE.test(line))
     .join("\n")
     .trim();
 }
@@ -189,7 +194,8 @@ export function stripStatusBanners(raw: string): string {
 /** 获取节点的纯净正文输出（优先新字段 resultText，兼容历史任务回放） */
 export function getNodeResultText(node: NodeState): string {
   const direct = node.resultText.trim();
-  if (direct) return direct;
+  // An empty answer is valid for a status-only step. Only legacy snapshots lack a parsed timeline.
+  if (direct || node.steps !== undefined) return direct;
   return stripStatusBanners(node.output);
 }
 
@@ -312,6 +318,22 @@ export function emptyDetail(loaded = false): TaskDetail {
 
 let terminalSeq = 0;
 
+/** 只替换断流步骤的正文，保留先前的步骤、工具与时间戳。 */
+function correctStepText(steps: NodeStep[], removeChars: number, text: string): NodeStep[] {
+  const next = steps.slice();
+  for (let i = next.length - 1; i >= 0 && removeChars > 0; i--) {
+    const step = next[i];
+    if (step.kind !== "text") continue;
+    const keep = Math.max(0, step.text.length - removeChars);
+    removeChars -= step.text.length - keep;
+    const corrected = step.text.slice(0, keep) + text;
+    if (corrected) next[i] = { ...step, text: corrected };
+    else next.splice(i, 1);
+    text = "";
+  }
+  return next;
+}
+
 /** 将单条 Daemon 事件归并进任务详情（回放与实时共用同一 reducer，按 seq 去重） */
 export function applyTaskEvent(detail: TaskDetail, ev: Record<string, unknown>): TaskDetail {
   const seq = typeof ev.seq === "number" ? ev.seq : undefined;
@@ -349,8 +371,9 @@ export function applyTaskEvent(detail: TaskDetail, ev: Record<string, unknown>):
     case "dag.node_update": {
       const nodeId = String(ev.nodeId);
       const prev = next.nodes[nodeId];
-      const outputChunk = typeof ev.outputChunk === "string" ? ev.outputChunk : "";
       const chunkKind = typeof ev.chunkKind === "string" ? ev.chunkKind : undefined;
+      const rawChunk = typeof ev.outputChunk === "string" ? ev.outputChunk : "";
+      const outputChunk = chunkKind !== "text" && CONTEXT_BANNER_RE.test(rawChunk) ? "" : rawChunk;
       const thinkingChunk = typeof ev.thinkingChunk === "string" ? ev.thinkingChunk : "";
       const phase = typeof ev.phase === "string" ? ev.phase.trim() : "";
       const prevPhases = prev?.phases ?? [];
@@ -364,7 +387,7 @@ export function applyTaskEvent(detail: TaskDetail, ev: Record<string, unknown>):
       const ts = typeof ev.timestamp === "number" ? ev.timestamp : Date.now();
       const toolCallId = typeof ev.toolCallId === "string" && ev.toolCallId ? ev.toolCallId : undefined;
       const toolStatus = ev.toolStatus === "completed" || ev.toolStatus === "failed" ? ev.toolStatus : undefined;
-      const steps = appendNodeSteps(prev?.steps ?? [], {
+      let steps = appendNodeSteps(prev?.steps ?? [], {
         ts,
         thinkingChunk,
         phase,
@@ -373,6 +396,14 @@ export function applyTaskEvent(detail: TaskDetail, ev: Record<string, unknown>):
         textChunk: appendToResult ? outputChunk : "",
         status: nextStatus
       });
+      let resultText = (prev?.resultText ?? "") + (appendToResult ? outputChunk : "");
+      const correction = ev.textCorrection as { removeChars?: number; text?: string } | undefined;
+      if (correction && typeof correction.text === "string" && typeof correction.removeChars === "number" &&
+          correction.removeChars > 0 && correction.removeChars <= resultText.length) {
+        steps = correctStepText(steps, correction.removeChars, correction.text);
+        resultText = resultText.slice(0, -correction.removeChars) + correction.text;
+      }
+      const modelRetry = ev.modelRetry as ModelRetryEvent | undefined;
       const startedAt = prev?.startedAt ?? (nextStatus === "running" ? ts : undefined);
       const completedAt =
         nextStatus === "completed" || nextStatus === "failed"
@@ -384,7 +415,11 @@ export function applyTaskEvent(detail: TaskDetail, ev: Record<string, unknown>):
         expertId: String(ev.expertId ?? prev?.expertId ?? ""),
         status: nextStatus,
         output: (prev?.output ?? "") + outputChunk,
-        resultText: (prev?.resultText ?? "") + (appendToResult ? outputChunk : ""),
+        resultText,
+        modelRetry,
+        contextCompacting: nextStatus === "running" && (typeof ev.contextCompacting === "boolean"
+          ? ev.contextCompacting : Boolean(prev?.contextCompacting)),
+        retryCount: (prev?.retryCount ?? 0) + (modelRetry ? 1 : 0),
         thinking: (prev?.thinking ?? "") + thinkingChunk,
         phases,
         instruction: prev?.instruction,
@@ -689,6 +724,8 @@ export function applyTaskEvent(detail: TaskDetail, ev: Record<string, unknown>):
           next.nodes[id] = {
             ...node,
             status: settledStatus,
+            contextCompacting: false,
+            modelRetry: undefined,
             completedAt: node.completedAt ?? ts,
             updatedAt: ts,
             steps: closeOpenSteps(node.steps ?? [], ts, settledStatus !== "completed")

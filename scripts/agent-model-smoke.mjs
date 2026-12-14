@@ -32,6 +32,8 @@ fs.writeFileSync(path.join(home, "fixture.txt"), "private smoke fixture");
 
 const calls = [];
 const turnRequests = [];
+const interruptedSteps = new Set();
+const failureRequests = { cancel: 0, auth: 0, unavailable: 0 };
 const interviewGoal = "请优化项目的记忆功能，改为自动总结";
 const recommendation = "推荐方案 A 将 memory.ts 的 auto 设置为 true";
 const interviewAnswer = "Q1 " + recommendation + "。\n" + "核对设置与约束。".repeat(130) + "请确认。";
@@ -77,6 +79,14 @@ const upstream = createServer(async (req, res) => {
   const json = (value) => res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify(value));
   const writeEvent = (value) => res.write(`data: ${JSON.stringify(value)}\n\n`);
   const reject = (message) => res.writeHead(400, { "Content-Type": "application/json" }).end(JSON.stringify({ error: { message } }));
+  const fault = raw.match(/SMOKE_FAILURE_(cancel|auth|unavailable)/)?.[1];
+  if (fault && body.stream) {
+    failureRequests[fault]++;
+    if (fault === "unavailable") return res.destroy();
+    return res.writeHead(fault === "cancel" ? 429 : 401, {
+      "Content-Type": "application/json", "Retry-After": "30"
+    }).end(JSON.stringify({ error: { message: "test failure" } }));
+  }
   if (isResponses) {
     if (body.temperature !== undefined || body.store !== false || !body.include?.includes("reasoning.encrypted_content")) {
       return reject("GPT 6.2 请求参数不兼容");
@@ -138,13 +148,26 @@ const upstream = createServer(async (req, res) => {
   }
 
   const usage = { prompt_tokens: 20, completion_tokens: 10, total_tokens: 30 };
+  if (!body.stream && raw.includes("只读的上下文摘要器")) {
+    return json({ id: "summary", model: body.model, usage, choices: [{ index: 0, finish_reason: "stop",
+      message: { role: "assistant", content: "SMOKE_SUMMARY 已读取首个文件" } }] });
+  }
   if (raw.includes(interviewGoal)) {
     // Reproduce the real project-task sequence through the daemon, its SQLite queue,
     // the SDK and the real approval-gated filesystem tools. Only the model is mocked.
     const question = raw.includes("SMOKE_INTERVIEW_RULE");
     const results = body.messages.filter((m) => m.role === "tool");
-    turnRequests.push({ question, names, messages: body.messages, stream: body.stream });
+    const step = results.length;
+    const interrupt = raw.includes("SMOKE_EDIT_RULE") && step > 0 && !interruptedSteps.has(step);
+    if (interrupt) interruptedSteps.add(step);
+    turnRequests.push({ question, names, messages: body.messages, stream: body.stream, interrupt });
     if (!body.stream) return reject("访谈和确认后的执行不应重新规划问题清单");
+    if (interrupt && step === 1) {
+      return res.writeHead(503, { "Content-Type": "application/json", "Retry-After": "1" })
+        .end(JSON.stringify({ error: { message: "temporarily unavailable" } }));
+    }
+    // Reset the connection on the request carrying an already completed write.
+    if (interrupt && step === 3) return res.destroy();
     res.writeHead(200, { "Content-Type": "text/event-stream" });
     const reply = (delta, finish_reason) => writeEvent({
       id: "turn", model: body.model, choices: [{ index: 0, delta, finish_reason }]
@@ -157,10 +180,17 @@ const upstream = createServer(async (req, res) => {
         ...(results.length === 0 ? { root: "invalid-subdirectory" } : {}),
         ...(write ? { newContent: "export const auto = true;", reason: recommendation } : {})
       };
-      reply({ tool_calls: [{ index: 0, id: "turn_" + results.length, type: "function",
+      if (interrupt && write) reply({ content: "DISCARD_PARTIAL_RESPONSE" }, null);
+      reply({ tool_calls: [{ index: 0, id: interrupt ? "discarded_write" : "turn_" + results.length, type: "function",
         function: { name: write ? "fs_writeFile" : "fs_readFile", arguments: JSON.stringify(args) } }] }, null);
+      // JSON is valid, but there is no finish signal. No approval or write should happen yet.
+      if (interrupt && write) { await sleep(60); return res.destroy(); }
       reply({}, "tool_calls");
     } else {
+      if (interrupt) {
+        reply({ content: "已修改并回读" }, null);
+        return res.end(); // Clean EOF without a finish_reason.
+      }
       reply({ content: "已修改并回读 memory.ts，确认自动总结开关为 true。" }, "stop");
     }
     return res.end("data: [DONE]\n\n");
@@ -184,6 +214,21 @@ const upstream = createServer(async (req, res) => {
   if (raw.includes("等待槽位")) {
     chunk({ content: "保持运行" });
     return;
+  }
+  if (raw.includes("SMOKE_COMPACTION")) {
+    const read = body.messages.filter((m) => m.role === "tool").length;
+    if (raw.includes("SMOKE_SUMMARY")) {
+      chunk({ content: "三份文件均已核对。" }, "stop");
+    } else if (read < 3) {
+      chunk({ tool_calls: [{ index: 0, id: "compact_" + read, type: "function",
+        function: { name: "fs_readFile", arguments: JSON.stringify({ filePath: "sample-" + read + ".txt" }) } }] });
+      chunk({}, "tool_calls");
+      if (read === 2) usage.prompt_tokens = 104_000;
+    } else {
+      chunk({ content: "未收到摘要" }, "stop");
+    }
+    writeEvent({ id: "chunk", model: body.model, choices: [], usage });
+    return res.end("data: [DONE]\n\n");
   }
   const tool = names.includes("verify_connection") ? "verify_connection"
     : !toolResult && names.includes("fs_readFile") ? "fs_readFile" : null;
@@ -344,7 +389,11 @@ async function exerciseInterview(modelId, queueAnswer) {
   const finalTask = await completed(taskId);
   assert.equal(finalTask.round, 2);
   assert.equal(fs.readFileSync(file, "utf8"), "export const auto = true;");
-  const [interview, ...execution] = turnRequests.slice(startIndex);
+  const [interview, ...attempts] = turnRequests.slice(startIndex);
+  const execution = attempts.filter((step) => !step.interrupt);
+  for (const [index, step] of attempts.entries()) {
+    if (step.interrupt) assert.deepEqual(attempts[index + 1]?.messages, step.messages, "重连必须保留完整的工具回传和用户输入");
+  }
   assert.equal(interview.question, true);
   assert.ok(!interview.names.includes("fs_writeFile") && !interview.names.includes("pty_execCommand"));
   assert.equal(execution.length, 5);
@@ -352,6 +401,7 @@ async function exerciseInterview(modelId, queueAnswer) {
     assert.ok(!step.question && step.names.includes("fs_writeFile") && step.names.includes("fs_editFile"));
     const users = step.messages.filter((m) => m.role === "user");
     const assistants = step.messages.filter((m) => m.role === "assistant");
+    assert.ok(!JSON.stringify(assistants).includes("DISCARD_PARTIAL_RESPONSE"), "中断的答复不能进入工具回传");
     assert.equal(users.length, 2, "多轮对话应保持真实 user/assistant 角色分离，且每次工具返回后不能伪造用户消息");
     assert.equal(JSON.stringify(users).includes("SMOKE_EDIT_RULE"), queueAnswer);
     assert.ok(JSON.stringify(assistants).includes(recommendation), "上一轮助手的推荐内容应作为 assistant 角色保留");
@@ -364,10 +414,42 @@ async function exerciseInterview(modelId, queueAnswer) {
   assert.match(results[2].content, /applied/);
   assert.match(results[3].content, /auto = true/);
   const events = (await rpc("task.events", { taskId })).events.map((r) => r.event);
+  const retries = events.filter((e) => e.chunkKind === "status" && e.outputChunk?.includes("自动重试"));
+  assert.equal(retries.length, queueAnswer ? 4 : 0, JSON.stringify(retries));
+  if (queueAnswer) {
+    assert.ok(retries.every((e) => e.modelRetry?.attempt === 1 && e.modelRetry?.delayMs > 0));
+    assert.ok(events.some((e) => e.textCorrection?.text === "" && e.textCorrection?.removeChars > 0));
+    assert.match(retries[0].outputChunk, /HTTP 503.*1\.0 秒/);
+    assert.ok(retries.every((e) => e.status === "running" && !e.outputChunk.includes(ownKey)));
+    assert.equal(events.filter((e) => e.toolCallId === "turn_2" && e.toolStatus === "completed").length, 1);
+    assert.ok(!events.some((e) => e.toolCallId === "discarded_write"));
+    const text = events.filter((e) => e.chunkKind === "text").map((e) => e.outputChunk).join("");
+    assert.equal(text.split("已修改并回读").length, 2, "重连不能重复输出已显示的文字");
+  }
   assert.deepEqual(events.filter((e) => e.type === "task.finished").map((e) => e.status), ["waiting_input", "completed"]);
   assert.ok(!events.some((e) => e.outputChunk?.includes("本段达到模型限制")));
   assert.deepEqual(events.filter((e) => e.type === "task.follow_up").map((e) => e.prompt), [confirmation]);
   assert.equal(events.filter((e) => e.toolStatus === "failed").length, 1);
+}
+
+async function exerciseNetworkFailure(modelId, fault) {
+  const { taskId } = await start("说明测试结果 SMOKE_FAILURE_" + fault, modelChoice(modelId));
+  const events = async () => (await rpc("task.events", { taskId })).events.map((r) => r.event);
+  if (fault === "cancel") {
+    await until(async () => (await events()).some((e) => e.outputChunk?.includes("30.0 秒后重连")), "没有按上游限流时间等待");
+    await rpc("task.cancel", { taskId });
+  }
+  const final = await until(async () => (await events()).find((e) => e.type === "task.finished"),
+    "故障后任务未收敛", fault === "unavailable" ? 15_000 : 3_000);
+  assert.equal(final.status, fault === "cancel" ? "cancelled" : "failed");
+  const log = await events();
+  const expectedRetries = { cancel: 1, auth: 0, unavailable: 4 }[fault];
+  assert.equal(log.filter((e) => e.outputChunk?.includes("自动重试")).length, expectedRetries);
+  assert.equal(failureRequests[fault], fault === "unavailable" ? 5 : 1);
+  if (fault === "unavailable") {
+    assert.ok(log.some((e) => e.title === "模型连接失败" && e.outputChunk?.includes("已重试 4 次")));
+    assert.ok(!log.some((e) => e.title === "编排器异常"));
+  }
 }
 
 try {
@@ -462,9 +544,24 @@ try {
     if (protocol === "gemini") assert.ok(taskCalls.some((call) => call.image));
   }
 
+  for (let i = 0; i < 3; i++) fs.writeFileSync(path.join(home, "sample-" + i + ".txt"), "test-" + i);
+  const compactTask = await start("请核对三份文件 SMOKE_COMPACTION", modelChoice(own.id));
+  await completed(compactTask.taskId);
+  const compactLog = (await rpc("task.events", { taskId: compactTask.taskId })).events.map((item) => item.event);
+  const changes = compactLog.filter((event) => event.contextCompacting !== undefined);
+  assert.deepEqual(changes.map((event) => event.contextCompacting), [true, false]);
+  assert.ok(changes.every((event) => !event.outputChunk && !event.phase && event.status === "running"));
+  assert.equal(compactLog.filter((event) => event.toolStatus === "completed").length, 3);
+  assert.equal(compactLog.filter((event) => event.chunkKind === "text").map((event) => event.outputChunk).join(""), "三份文件均已核对。");
+  assert.ok(!compactLog.some((event) => /上下文已压缩|本段达到模型限制|正在压缩|SMOKE_SUMMARY/.test(event.outputChunk ?? "")));
+  console.log("压缩显示通过：一次开始和结束，三次工具调用，摘要与计数不进入回答");
+
   await rpc("settings.update", { patch: { approval: { policy: "always" }, followUp: { mode: "queue" } } });
   await exerciseInterview(own.id, false);
   await exerciseInterview(own.id, true);
+  console.log("网络恢复通过：503 退避、工具调用流中断、写入后断连、文本流提前结束，审批写入仅一次");
+  for (const fault of ["cancel", "auth", "unavailable"]) await exerciseNetworkFailure(own.id, fault);
+  console.log("故障收敛通过：429 等待时可取消，401 立即停止，持续断连重试 4 次后结束");
   console.log("交互任务通过：直接与排队确认、审批、真实读写和回读验证");
   console.log("任务模型冒烟通过：14 款目录、三种协议的规划和工具回传、视觉校验、重启恢复、续跑继承与 Auto 路由");
 } finally {

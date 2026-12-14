@@ -75,7 +75,7 @@ export class ProviderRuntimeError extends Error {
   public readonly providerId?: string;
   public readonly retryable: boolean;
 
-  constructor(code: ProviderErrorCode, message: string, providerId?: string, cause?: unknown) {
+  constructor(code: ProviderErrorCode, message: string, providerId?: string, cause?: unknown, readonly retryAfterMs?: number) {
     super(message, { cause });
     this.name = "ProviderRuntimeError";
     this.code = code;
@@ -397,7 +397,9 @@ export class ProviderChild {
           message.error.message ?? "Provider 调用失败",
           pending.secrets
         );
-        pending.reject(new ProviderRuntimeError(normalized.code, normalized.message, this.config.providerId));
+        const delay = (message.error.data as { retryAfterMs?: unknown } | undefined)?.retryAfterMs;
+        const retryAfterMs = typeof delay === "number" && Number.isFinite(delay) && delay >= 0 ? delay : undefined;
+        pending.reject(new ProviderRuntimeError(normalized.code, normalized.message, this.config.providerId, undefined, retryAfterMs));
       } else pending.resolve(message.result);
       return;
     }

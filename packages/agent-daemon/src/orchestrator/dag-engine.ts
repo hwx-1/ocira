@@ -9,6 +9,7 @@ import {
   type DagExecutionPlan,
   type DagNodeStatus,
   type ExpertConfig,
+  type ModelRetryEvent,
   type PlannedDagNode,
   type SystemToolName
 } from "@myagent/protocol-sdk";
@@ -16,6 +17,7 @@ import { daemonConfig } from "../config.js";
 import { daemonDb } from "../db/sqlite.js";
 import { expertRegistry, rankExperts, resolveExpertCandidate, hasCapability } from "../experts/loader.js";
 import { modelPool } from "../model-pool/gateway.js";
+import { ModelConnectionError, type RetryListener } from "../model-pool/model-retry.js";
 import { ThinkStreamSplitter } from "../model-pool/think-stream.js";
 import { loadBotPrompt } from "../system/bot-store.js";
 import { Semaphore } from "../system/semaphore.js";
@@ -32,6 +34,11 @@ import {
 import { StreamContinuationCapture } from "./stream-continuation.js";
 import { snapshotWorkspace } from "./workspace-evidence.js";
 import { EXECUTION_GUIDE, INTERACTIVE_CLARIFICATION_CONSTRAINT, resolveTurnIntent, type TaskTurnIntent } from "./prompt-intent.js";
+
+function retryStatus({ phase, reason, attempt, limit, delayMs }: ModelRetryEvent) {
+  const cause = phase === "stream" ? "模型响应中断" : "模型请求暂时失败";
+  return `\n↻ [自动重试 ${attempt}/${limit}] ${cause}（${reason}），${(delayMs / 1000).toFixed(1)} 秒后重连，保留已完成的步骤。\n`;
+}
 
 const READ_ONLY_TOOLS = new Set<string>([
   ...expandExpertCapabilities(["read", "git"]),
@@ -97,6 +104,7 @@ export interface RuntimeDagNode extends PlannedDagNode {
   status: DagNodeStatus;
   output?: string;
   error?: string;
+  connectionError?: ModelConnectionError;
   retryCount: number;
   recoveredBy?: string;
   clarification?: boolean;
@@ -273,7 +281,8 @@ export class MultiExpertDagOrchestrator {
     modelSelection?: TaskModelSelection,
     abortSignal?: AbortSignal,
     extraRoots: string[] = [],
-    intent: TaskTurnIntent = resolveTurnIntent(userPrompt, userPrompt)
+    intent: TaskTurnIntent = resolveTurnIntent(userPrompt, userPrompt),
+    onRetry?: RetryListener
   ) {
     // Explicit interviews and answers to a concrete implementation proposal each need one owner.
     // Re-planning the latter from historical questions can turn the answer back into a questionnaire.
@@ -425,6 +434,7 @@ ${expertsCatalogText}
       actualModelName: modelSelection?.strict === false ? undefined : modelSelection?.actualModelName,
       source: modelSelection?.source,
       abortSignal,
+      onRetry,
       schema: DagExecutionPlanSchema,
       system: plannerSystem,
       prompt: `${describeRoots(workspaceRoot, extraRoots)}\n用户需求: ${userPrompt}`
@@ -461,7 +471,12 @@ ${expertsCatalogText}
 
       const intent = this.hooks.getTurnIntent?.(taskId, round)
         ?? resolveTurnIntent(userPrompt, round === 1 ? userPrompt : "");
-      const rawPlan = await this.planDag(taskId, userPrompt, workspaceRoot, forcedExpertId, modelSelection, abortSignal, extraRoots, intent);
+      const rawPlan = await this.planDag(taskId, userPrompt, workspaceRoot, forcedExpertId, modelSelection, abortSignal, extraRoots, intent,
+        (event) => this.hooks.broadcast({
+          type: "dag.node_update", taskId, nodeId: nid("planner"), expertId: "system-orchestrator",
+          title: "主控调度器", status: "running", chunkKind: "status", outputChunk: retryStatus(event),
+          modelRetry: event, timestamp: Date.now()
+        }));
       const normalizedPlan = DagExecutionPlanSchema.parse(rawPlan);
       const routeNotes = this.normalizePlanRoutes(normalizedPlan, userPrompt, forcedExpertId);
       const plan: DagExecutionPlan =
@@ -593,6 +608,7 @@ ${expertsCatalogText}
           let ordinaryContinuations = 0;
           const maxToolSegments = daemonConfig.taskNodeMaxSteps * 4;
           for (let segment = 0; segment < maxToolSegments; segment++) {
+            let stepStart = fullOutput.length;
             const capture = new StreamContinuationCapture();
             const stream = modelPool.streamWithFallback({
               traceId: taskId, expertId: agent.id, tier: "coding",
@@ -603,6 +619,9 @@ ${expertsCatalogText}
               actualModelName: route || modelSelection?.strict === false ? undefined : modelSelection?.actualModelName,
               source: route ? undefined : modelSelection?.source,
               onRoute: (info) => { route = info; },
+              onRetry: (event) => swarm?.reportProgress({
+                boardTaskId: boardTask.id, agentId: agent.id, phase: "自动重试", summary: retryStatus(event)
+              }),
               temperature: 0.2, cwd: workspaceRoot, allowWrite: true, system: subSystem, messages, tools,
               maxSteps: daemonConfig.taskNodeMaxSteps, contextManagedSteps: true, lastInputTokens,
               onContextCompacted: () => { lastInputTokens = undefined; }, abortSignal: subSignal
@@ -613,7 +632,12 @@ ${expertsCatalogText}
               if (part.type === "error") throw part.error instanceof Error ? part.error : new Error(String(part.error));
               if (part.type === "tool-call") capture.addCall(part.toolCallId, part.toolName, part.args);
               if (part.type === "tool-result") capture.addResult(part.toolCallId, part.toolName, part.result);
-              if (part.type === "step-finish") capture.finishStep(true);
+              if (part.type === "step-finish") {
+                const replacement = typeof part.replacement === "string" ? part.replacement : undefined;
+                if (replacement !== undefined) fullOutput = fullOutput.slice(0, stepStart) + replacement;
+                capture.finishStep(true, replacement);
+                stepStart = fullOutput.length;
+              }
               if (part.type === "finish") {
                 finished = true;
                 if ("finishReason" in part && typeof part.finishReason === "string") finishReason = part.finishReason;
@@ -703,6 +727,7 @@ ${expertsCatalogText}
           assistantOutput: rec.assistantOutput || (cause ? `执行失败：${cause}` : "本轮执行未完成"),
           toolSummary: rec.toolSummary
         });
+        if (failed.length === 1 && failed[0].connectionError) throw failed[0].connectionError;
         this.hooks.broadcast({
           type: "dag.node_update", taskId, nodeId: nid("orchestrator-failed"),
           expertId: "system-orchestrator", title: "本轮未完成", status: "failed",
@@ -796,9 +821,11 @@ ${expertsCatalogText}
           taskId,
           nodeId: nid("orchestrator-error"),
           expertId: "system-orchestrator",
-          title: "编排器异常",
+          title: err instanceof ModelConnectionError ? "模型连接失败" : "编排器异常",
           status: "failed",
-          outputChunk: `\n❌ [编排器异常] ${String(err)}\n`
+          outputChunk: err instanceof ModelConnectionError
+            ? `\n❌ ${err.message}已保留本轮操作记录，可在连接恢复后继续。\n`
+            : `\n❌ [编排器异常] ${String(err)}\n`
         });
       }
       // 上抛给调用方（ws-server），确保任务终态被正确标记（cancelled / failed）而非 completed
@@ -1050,6 +1077,8 @@ ${expertsCatalogText}
       for (let attempt = 0; ; attempt++) {
       let sawToolCall = false;
       let sawFinish = false;
+      let compacting = false;
+      let stepStart = fullOutput.length;
       finishReason = undefined;
       const capture = new StreamContinuationCapture();
       const stream = modelPool.streamWithFallback({
@@ -1067,6 +1096,11 @@ ${expertsCatalogText}
         source: modelSelection?.source,
         ...(attempt > 0 && route.current ? { logicalModelId: route.current.logicalModelId, preferredModelId: route.current.logicalModelId, source: undefined, actualModelName: undefined } : {}),
         onRoute: (info) => { route.current = info; node.toolEventsObservable = info.toolEventsObservable === true; },
+        onRetry: (event) => {
+          if (compacting) return;
+          flushBuffers();
+          this.emitNodeStatus(taskId, node, retryStatus(event), event);
+        },
         cwd: workspaceRoot,
         allowWrite: !node.clarification && (hasCapability(expert, "code") || hasCapability(expert, "terminal")),
         temperature: expert.modelPreference.temperature,
@@ -1076,17 +1110,21 @@ ${expertsCatalogText}
         maxSteps,
         contextManagedSteps: true,
         lastInputTokens,
-        onContextCompacted: () => {
-          lastInputTokens = undefined;
-          this.emitNodeStatus(taskId, node, "\n🗜️ [上下文已压缩] 保留任务目标、近期步骤及工具记录后继续执行。\n");
+        onCompactingChange: (active) => {
+          compacting = active;
+          this.hooks.broadcast({
+            type: "dag.node_update", taskId, nodeId: node.id, expertId: expert.id,
+            status: "running", chunkKind: "status", contextCompacting: active, timestamp: Date.now()
+          });
         },
+        onContextCompacted: () => { lastInputTokens = undefined; },
         abortSignal
       });
 
       let pendingThinking = "";
       let pendingText = "";
       let flushTimer: NodeJS.Timeout | null = null;
-      const thinkSplitter = new ThinkStreamSplitter();
+      let thinkSplitter = new ThinkStreamSplitter();
       const clearFlushTimer = () => {
         if (flushTimer) {
           clearTimeout(flushTimer);
@@ -1215,7 +1253,21 @@ ${expertsCatalogText}
             continue;
           }
           if (part.type === "step-finish") {
-            capture.finishStep(true);
+            // Keep interrupted text in the live log only. A new answer may be shorter or change direction.
+            let replacement: string | undefined;
+            if (typeof part.replacement === "string") {
+              const clean = new ThinkStreamSplitter();
+              replacement = clean.push(part.replacement).text + clean.flush().text;
+              flushBuffers();
+              this.hooks.broadcast({
+                type: "dag.node_update", taskId, nodeId: node.id, expertId: expert.id, status: "running",
+                textCorrection: { removeChars: fullOutput.length - stepStart, text: replacement }
+              });
+              fullOutput = fullOutput.slice(0, stepStart) + replacement;
+              thinkSplitter = new ThinkStreamSplitter();
+            }
+            capture.finishStep(true, replacement);
+            stepStart = fullOutput.length;
             continue;
           }
           if (part.type === "finish") {
@@ -1299,8 +1351,6 @@ ${expertsCatalogText}
           messages.push(...capture.messages);
           messages.push({ role: "user", content: introOnlyStop ? CONTINUATION_NUDGE :
             "输出因长度限制中断。请从中断处继续完成原任务，不要重复已完成的操作。" });
-          const reason = introOnlyStop ? "仅收到开场白，继续执行" : "输出已截断，继续生成";
-          this.emitNodeStatus(taskId, node, `\n↪ [继续执行 ${node.id}] ${reason}（${ordinaryContinuations}/${maxContinuations}）。\n`);
           continue;
         }
         break;
@@ -1353,6 +1403,7 @@ ${expertsCatalogText}
     } catch (err) {
       node.status = "failed";
       node.error = String(err);
+      if (err instanceof ModelConnectionError) node.connectionError = err;
       if (abortSignal?.aborted) {
         // 用户取消：不触发自动修复闭环
         this.emitNodeStatus(taskId, node, `\n⏹ [节点已取消 ${node.id}] 任务被用户终止\n`);
@@ -1436,7 +1487,7 @@ ${expertsCatalogText}
     });
   }
 
-  private emitNodeStatus(taskId: string, node: RuntimeDagNode, chunk?: string) {
+  private emitNodeStatus(taskId: string, node: RuntimeDagNode, chunk?: string, modelRetry?: ModelRetryEvent) {
     daemonDb.upsertDagNode({
       id: `${taskId}:${node.id}`,
       taskId,
@@ -1453,7 +1504,8 @@ ${expertsCatalogText}
       title: node.title,
       status: node.status,
       chunkKind: "status",
-      outputChunk: chunk
+      outputChunk: chunk,
+      ...(modelRetry ? { modelRetry, timestamp: Date.now() } : {})
     });
   }
 }

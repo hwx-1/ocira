@@ -4,6 +4,7 @@ import type {
   ProviderStreamEvent,
   ProviderUsage
 } from "./protocol.js";
+import { retryableFailure } from "../model-pool/model-retry.js";
 
 interface OpenAIToolCallDelta {
   index?: number;
@@ -89,7 +90,7 @@ export class OpenAICompatibleProvider {
     temperature?: number;
     maxOutputTokens?: number;
   }, emit: (event: ProviderStreamEvent) => void, signal: AbortSignal): Promise<{ usage?: ProviderUsage }> {
-    if (!this.config.baseUrl) throw Object.assign(new Error("尚未配置 Provider baseUrl"), { code: "UNAVAILABLE" });
+    if (!this.config.baseUrl) throw Object.assign(new Error("尚未配置 Provider baseUrl"), { code: "INVALID_PARAMS" });
     const messages = [
       ...(params.system ? [{ role: "system", content: params.system }] : []),
       ...params.messages.map((message) => ({
@@ -123,7 +124,7 @@ export class OpenAICompatibleProvider {
       })
     }, signal);
     if (!response.ok) throw await this.upstreamError(response);
-    if (!response.body) throw Object.assign(new Error("上游未返回响应流"), { code: "UPSTREAM_ERROR" });
+    if (!response.body) throw Object.assign(new Error("上游未返回响应流"), { code: "UNAVAILABLE" });
 
     const decoder = new TextDecoder();
     let buffer = "";
@@ -193,7 +194,7 @@ export class OpenAICompatibleProvider {
       // 保持参数字符串原样；宿主执行前必须 JSON.parse 并按工具 schema 校验。
       emit({ type: "tool-call", id: call.id, name: call.name, arguments: call.args || "{}" });
     }
-    if (!finishReason) throw Object.assign(new Error("上游连接结束但没有返回完成信号，回复未完成"), { code: "UPSTREAM_ERROR" });
+    if (!finishReason) throw Object.assign(new Error("上游连接结束但没有返回完成信号，回复未完成"), { code: "UNAVAILABLE" });
     const normalizedReason = finishReason === "tool_calls" ? "tool-calls" : finishReason === "content_filter" ? "content-filter" : finishReason;
     const reason = FINISH_REASONS.has(normalizedReason) ? normalizedReason as "stop" | "length" | "tool-calls" | "content-filter" : "unknown";
     emit({ type: "finish", finishReason: reason, ...(usage ? { usage } : {}) });
@@ -220,11 +221,15 @@ export class OpenAICompatibleProvider {
 
   private async upstreamError(response: Response): Promise<Error & { code: string }> {
     let message = `上游 HTTP ${response.status}`;
-    let code = response.status === 429 ? "RATE_LIMITED" : response.status === 401 || response.status === 403 ? "UNAUTHORIZED" : "UPSTREAM_ERROR";
+    let upstreamCode: string | undefined;
     try {
       const body = await response.json() as { error?: { message?: string; code?: string } };
       if (body.error?.message) message = body.error.message;
+      upstreamCode = body.error?.code;
     } catch { /* 不读取或回显可能包含敏感信息的长响应体 */ }
-    return Object.assign(new Error(message.slice(0, 1000)), { code });
+    const transient = retryableFailure({ status: response.status, headers: response.headers, message, code: upstreamCode });
+    const code = transient ? (response.status === 429 ? "RATE_LIMITED" : "UNAVAILABLE")
+      : response.status === 401 || response.status === 403 ? "UNAUTHORIZED" : "UPSTREAM_ERROR";
+    return Object.assign(new Error(message.slice(0, 1000)), { code, retryAfterMs: transient?.retryAfterMs });
   }
 }

@@ -1,0 +1,119 @@
+import { setTimeout as sleep } from "node:timers/promises";
+import type { ModelRetryEvent } from "@myagent/protocol-sdk";
+
+export type RetryListener = (event: ModelRetryEvent) => void;
+export class ModelConnectionError extends Error {}
+
+const networkCode = /\b(ECONNRESET|ECONNREFUSED|ECONNABORTED|ETIMEDOUT|EPIPE|ENETUNREACH|EHOSTUNREACH|ENETDOWN|EAI_AGAIN|UND_ERR_(?:SOCKET|CONNECT_TIMEOUT|HEADERS_TIMEOUT|BODY_TIMEOUT)|ERR_STREAM_PREMATURE_CLOSE)\b/i;
+const transientCodes = new Set(["TIMEOUT", "UNAVAILABLE", "RATE_LIMITED", "RATE_LIMIT_EXCEEDED",
+  "SERVER_ERROR", "OVERLOADED_ERROR", "STREAM_INTERRUPTED"]);
+
+function retryAfter(headers: unknown): number | undefined {
+  if (!headers || typeof headers !== "object") return;
+  const raw = headers instanceof Headers ? headers.get("retry-after")
+    : Object.entries(headers).find(([name]) => name.toLowerCase() === "retry-after")?.[1];
+  if (raw == null) return;
+  const ms = /^\d+(?:\.\d+)?$/.test(String(raw).trim()) ? Number(raw) * 1000 : Date.parse(String(raw)) - Date.now();
+  return Number.isFinite(ms) ? Math.max(0, ms) : undefined;
+}
+
+/** Only classify model transport failures. Never use a provider's raw message in a progress event. */
+export function retryableFailure(error: unknown): { reason: string; retryAfterMs?: number } | undefined {
+  let current = error;
+  for (let depth = 0; current && depth < 6; depth++) {
+    const e = current as Record<string, unknown>;
+    const code = String(e.code ?? e.type ?? "").toUpperCase();
+    const message = String(e.message ?? current);
+    if (e.name === "AbortError" || code === "CANCELLED" || code === "ABORT_ERR" ||
+        e.name === "AI_ToolExecutionError" || e.name === "AI_InvalidToolArgumentsError") return;
+    if (/insufficient[_ ]quota|quota[_ ]exceeded|insufficient[_ ]balance|billing_hard_limit|余额不足|额度已用尽/i
+      .test([code, message, e.responseBody].join(" "))) return;
+    const status = Number(e.statusCode ?? e.status ?? e.httpStatus);
+    if (status >= 400) {
+      if (![408, 425, 429, 500, 502, 503, 504, 507, 508, 520, 521, 522, 523, 524, 529].includes(status)) return;
+      return { reason: `HTTP ${status}`, retryAfterMs: retryAfter(e.responseHeaders ?? e.headers) };
+    }
+    if (["UNAUTHORIZED", "INVALID_PARAMS", "PROTOCOL_MISMATCH", "INVALID_REQUEST_ERROR", "CONTEXT_LENGTH_EXCEEDED"].includes(code)) return;
+    const match = networkCode.exec(code) ?? networkCode.exec(message);
+    if (match) return { reason: match[1].toUpperCase() };
+    if (transientCodes.has(code)) {
+      const retryAfterMs = typeof e.retryAfterMs === "number" && Number.isFinite(e.retryAfterMs) ? e.retryAfterMs : undefined;
+      return { reason: code, retryAfterMs };
+    }
+    if (e.name === "TimeoutError") return { reason: "TIMEOUT" };
+    if (/socket (?:connection was closed unexpectedly|hang up)|other side closed|premature close|network connection lost/i.test(message))
+      return { reason: "连接中断" };
+    if (!e.cause && /^(?:fetch failed|failed to fetch|terminated|network request failed)$/i.test(message))
+      return { reason: "网络请求中断" };
+    current = e.cause;
+  }
+}
+
+/**
+ * One budget per model step, shared across reconnects and new HTTP handshakes.
+ * Never wrap a task, SDK tool loop, or writable CLI process in this retry scope.
+ */
+export class ModelRetryBudget {
+  private used = 0;
+  private limit = 4;
+  constructor(private readonly signal?: AbortSignal, private readonly onRetry?: RetryListener) {}
+
+  async wait(error: unknown, phase: ModelRetryEvent["phase"]): Promise<void> {
+    this.signal?.throwIfAborted();
+    const failure = retryableFailure(error);
+    if (!failure) throw error;
+    if (phase === "stream") this.limit = 5;
+    const after = failure.retryAfterMs ?? 0;
+    if (this.used >= this.limit || after > 60_000) {
+      const detail = after > 60_000 ? `服务端要求等待 ${Math.ceil(after / 1000)} 秒，超过自动等待上限`
+        : `已重试 ${this.used} 次，仍未恢复`;
+      throw new ModelConnectionError(`模型连接失败（${failure.reason}），${detail}。`, { cause: error });
+    }
+    const delayMs = Math.ceil(Math.max(after, 500 * 2 ** this.used * (0.8 + Math.random() * 0.4)));
+    this.used++;
+    this.onRetry?.({ phase, attempt: this.used, limit: this.limit, delayMs, reason: failure.reason });
+    await sleep(delayMs, undefined, { signal: this.signal });
+  }
+
+  async run<T>(request: () => PromiseLike<T>): Promise<T> {
+    for (;;) {
+      this.signal?.throwIfAborted();
+      try { return await request(); }
+      catch (error) { await this.wait(error, "request"); }
+    }
+  }
+}
+
+/** Leave live text streaming enabled. On reconnect, suppress a repeated prefix even if token boundaries change. */
+export class ReplayText {
+  private shown = "";
+  private matched = 0;
+  private diverged = false;
+
+  restart() { this.matched = 0; }
+
+  /** A partial answer can stay in the live event log, but must not enter the next model step. */
+  get replacement(): string | undefined {
+    return this.diverged || this.matched < this.shown.length ? this.shown.slice(0, this.matched) : undefined;
+  }
+
+  push(text: string) {
+    const remaining = this.shown.length - this.matched;
+    if (remaining > 0) {
+      const length = Math.min(text.length, remaining);
+      if (!this.shown.startsWith(text.slice(0, length), this.matched)) {
+        // The new completion diverged. Keep its answer intact instead of splicing sentences.
+        this.diverged = true;
+        this.shown = this.shown.slice(0, this.matched) + text;
+        this.matched = this.shown.length;
+        return "\n\n" + this.shown;
+      }
+      this.matched += length;
+      if (length === text.length) return "";
+      text = text.slice(length);
+    }
+    this.shown += text;
+    this.matched = this.shown.length;
+    return text;
+  }
+}

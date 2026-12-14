@@ -39,7 +39,8 @@ export class StreamContinuationCapture {
     if (typeof id !== "string" || typeof name !== "string") { this.safe = false; return; }
     this.results.push({ type: "tool-result", toolCallId: id, toolName: name, result: boundToolResult(result) });
   }
-  finishStep(force = false) {
+  finishStep(force = false, replacement?: string) {
+    if (replacement !== undefined) this.text = replacement;
     if (!this.text && !this.calls.length && !this.results.length) {
       if (force) { this.lastText = ""; this.lastStepHadTools = false; }
       return;

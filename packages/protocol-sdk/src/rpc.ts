@@ -298,6 +298,14 @@ export interface WorktreeDiffResult {
   totalDeletions?: number;
 }
 
+export interface ModelRetryEvent {
+  phase: "request" | "stream";
+  attempt: number;
+  limit: number;
+  delayMs: number;
+  reason: string;
+}
+
 export type DaemonEvent = (
   | {
       type: "dag.plan_created";
@@ -312,6 +320,12 @@ export type DaemonEvent = (
       title?: string;
       status: DagNodeStatus;
       outputChunk?: string;
+      chunkKind?: "text" | "status";
+      timestamp?: number;
+      modelRetry?: ModelRetryEvent;
+      contextCompacting?: boolean;
+      /** Replace text from an interrupted model step, preserving prior steps and tool activity. */
+      textCorrection?: { removeChars: number; text: string };
     }
   | {
       /** 临时多 Agent 协同：动态创建个性化子 Agent（一主多子 / 多主多子） */
@@ -549,6 +563,13 @@ export type DaemonEvent = (
       type: "pty.stdout";
       taskId: string;
       chunk: string;
+    }
+  | {
+      type: "chat.compaction";
+      chatId: string;
+      sessionId?: string;
+      requestId?: string;
+      active: boolean;
     }
   | {
       type: "chat.delta";

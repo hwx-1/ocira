@@ -32,7 +32,7 @@ import { shouldSendPrompt } from "../lib/shortcuts";
 import { SummonMenu, TurnBotBadge, TurnSkillBadges } from "./SummonMenu";
 import { MenuItem, Picker } from "./Picker";
 import { CopyButton, Markdown } from "./thread/Markdown";
-import { ThinkingRow, WorkingIndicator } from "./thread/ThreadPrimitives";
+import { COMPACTING_LABEL, ThinkingRow, WorkingIndicator } from "./thread/ThreadPrimitives";
 import { WaitingQueueBar } from "./thread/WaitingQueueBar";
 import { clearDraft, loadDraft, saveDraft } from "../lib/draft-store";
 
@@ -1108,7 +1108,7 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
               <ChatTaskCard key={message.id} task={message.task} onOpen={botChat?.onOpenTask} />
             ) : (
               <React.Fragment key={`${message.id}_${index}`}>
-                {isLatestAssistant && (chat.thinking || (chat.streaming && !message.content)) && (
+                {isLatestAssistant && !chat.compacting && (chat.thinking || (chat.streaming && !message.content)) && (
                   <ChatThinkingBlock
                     thinking={chat.thinking}
                     streaming={chat.streaming}
@@ -1134,7 +1134,8 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
               </React.Fragment>
             );
           })}
-          {!showingCloud && chat.streaming && chat.messages.at(-1)?.role !== "assistant" && (
+          {!showingCloud && chat.compacting && <WorkingIndicator label={COMPACTING_LABEL} />}
+          {!showingCloud && !chat.compacting && chat.streaming && chat.messages.at(-1)?.role !== "assistant" && (
             <ChatThinkingBlock
               thinking={chat.thinking}
               streaming={chat.streaming}

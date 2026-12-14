@@ -11,9 +11,30 @@ const original: ContextMessage[] = [
   { role: "user", content: "继续步骤 B" }
 ];
 describe("80% 上下文管理", () => {
+  it("摘要开始时只通知一次，失败、取消或自动回退都清除等待状态", async () => {
+    for (const mode of ["fail", "cancel", "fallback"]) {
+      const controller = new AbortController();
+      const events: boolean[] = [];
+      const promise = compactContext({
+        system: "", messages: original, contextWindow: 20000, lastInputTokens: 16000,
+        signal: controller.signal, fallbackOnSummaryError: mode !== "fail",
+        onCompactingChange: (active) => events.push(active),
+        summarize: async () => {
+          if (mode === "cancel") controller.abort();
+          throw new Error("摘要中断");
+        }
+      });
+      expect(events).toEqual([true]);
+      if (mode === "fallback") await expect(promise).resolves.toMatchObject({ compacted: true });
+      else await expect(promise).rejects.toThrow("摘要中断");
+      expect(events).toEqual([true, false]);
+    }
+  });
   it("未达 80% 不压缩；真实上次输入达到阈值时压缩", async () => {
     const summarize = vi.fn(async () => "完成 A，下一步 B，未经确认不要重复通知。");
-    const under = await compactContext({ system: "system", messages: original, contextWindow: 20_000, lastInputTokens: 15_999, summarize });
+    const onCompactingChange = vi.fn();
+    const under = await compactContext({ system: "system", messages: original, contextWindow: 20_000, lastInputTokens: 15_999, summarize, onCompactingChange });
+    expect(onCompactingChange).not.toHaveBeenCalled();
     expect(under.compacted).toBe(false); expect(summarize).not.toHaveBeenCalled();
     const over = await compactContext({ system: "system", messages: original, contextWindow: 20_000, lastInputTokens: 16_000, summarize });
     expect(over.compacted).toBe(true); expect(summarize).toHaveBeenCalled();
@@ -38,7 +59,9 @@ describe("80% 上下文管理", () => {
     const summarize = vi.fn(async (_input: string) => "完成的摘要")
       .mockRejectedValueOnce(new ContextSummaryError("length"))
       .mockResolvedValueOnce("前一半的摘要");
-    const result = await compactContext({ system: "", messages: original, contextWindow: 20000, lastInputTokens: 16000, summarize });
+    const onCompactingChange = vi.fn();
+    const result = await compactContext({ system: "", messages: original, contextWindow: 20000, lastInputTokens: 16000, summarize, onCompactingChange });
+    expect(onCompactingChange.mock.calls).toEqual([[true], [false]]);
     expect(summarize).toHaveBeenCalledTimes(3);
     expect(summarize.mock.calls[2][0]).toContain("前一半的摘要");
     const chunks = summarize.mock.calls.map(([text]) => text.split("历史片段：\n")[1]);

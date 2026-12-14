@@ -53,8 +53,9 @@ export function createProviderMain(handler: {
     });
   }
 
-  function fail(id: string | number, code: ProviderErrorCode, message: string): void {
-    respond(id, undefined, { code, message: message.slice(0, 2000) });
+  function fail(id: string | number, code: ProviderErrorCode, message: string, retryAfterMs?: number): void {
+    const data = Number.isFinite(retryAfterMs) ? { retryAfterMs } : undefined;
+    respond(id, undefined, { code, message: message.slice(0, 2000), data });
   }
 
   async function onRequest(frame: Frame): Promise<void> {
@@ -122,8 +123,8 @@ export function createProviderMain(handler: {
           } catch (error) {
             if (controller.signal.aborted) fail(id, "CANCELLED", "generation cancelled");
             else {
-              const candidate = error as { code?: ProviderErrorCode; message?: string };
-              fail(id, candidate?.code ?? "UPSTREAM_ERROR", candidate?.message ?? String(error));
+              const candidate = error as { code?: ProviderErrorCode; message?: string; retryAfterMs?: number };
+              fail(id, candidate?.code ?? "UPSTREAM_ERROR", candidate?.message ?? String(error), candidate?.retryAfterMs);
             }
           } finally {
             active.delete(requestId);

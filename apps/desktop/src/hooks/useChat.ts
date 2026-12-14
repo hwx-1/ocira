@@ -51,6 +51,7 @@ export function useChat(enabled: boolean, botId?: string) {
   const [queuedMessages, setQueuedMessages] = useState<QueuedChatMessage[]>([]);
   const [sending, setSending] = useState<"chat" | "task" | null>(null);
   const [thinking, setThinking] = useState("");
+  const [compacting, setCompacting] = useState(false);
   const [turnStartedAt, setTurnStartedAt] = useState<number | null>(null);
   const [thinkingDurationMs, setThinkingDurationMs] = useState<number | undefined>(undefined);
   const [error, setError] = useState<string | null>(null);
@@ -247,7 +248,7 @@ export function useChat(enabled: boolean, botId?: string) {
         }
         return;
       }
-      if (type !== "chat.delta" && type !== "chat.thinking" && type !== "chat.done" && type !== "chat.error") return;
+      if (type !== "chat.delta" && type !== "chat.thinking" && type !== "chat.done" && type !== "chat.error" && type !== "chat.compaction") return;
       const turn = pending.current;
       if (turn?.kind !== "chat") return;
       const eventChatId = typeof event.chatId === "string" ? event.chatId : undefined;
@@ -260,6 +261,10 @@ export function useChat(enabled: boolean, botId?: string) {
       const sessionId = typeof event.sessionId === "string" ? event.sessionId : activeIdRef.current;
       if (sessionId) setSession(sessionId);
 
+      if (type === "chat.compaction") {
+        setCompacting(event.active === true);
+        return;
+      }
       if (type === "chat.thinking") {
         const delta = String(event.delta ?? "");
         if (delta) {
@@ -341,6 +346,7 @@ export function useChat(enabled: boolean, botId?: string) {
     pending.current = turn;
     historyVersion.current += 1;
     setError(null);
+    setCompacting(false);
     setThinking("");
     thinkingStartRef.current = null;
     setTurnStartedAt(Date.now());
@@ -568,6 +574,7 @@ export function useChat(enabled: boolean, botId?: string) {
     messages,
     queuedMessages,
     thinking,
+    compacting: sending === "chat" && compacting,
     turnStartedAt,
     thinkingDurationMs,
     streaming: sending === "chat",

@@ -7,6 +7,7 @@ import {
   PROVIDER_MODEL_PREFIX
 } from "./protocol.js";
 import type { ProviderChild, ProviderChildConfig } from "./runtime.js";
+import { ModelRetryBudget, ReplayText, type RetryListener } from "../model-pool/model-retry.js";
 
 export interface RegisteredProvider {
   providerId: string;
@@ -162,26 +163,56 @@ export class ProviderRegistry {
       maxOutputTokens?: number;
       requestId?: string;
       signal?: AbortSignal;
+      onRetry?: RetryListener;
       tools?: Array<{ name: string; description?: string; parameters: Record<string, unknown> }>;
     },
     onEvent?: (event: ProviderStreamEvent) => void
-  ): Promise<{ events: ProviderStreamEvent[]; usage?: ProviderUsage; providerId: string; upstreamModelId: string }> {
+  ): Promise<{ events: ProviderStreamEvent[]; usage?: ProviderUsage; providerId: string; upstreamModelId: string; replacement?: string }> {
     const entry = this.getByLogicalModel(logicalModelId);
     if (!entry || entry.circuitOpenUntil > Date.now()) throw new Error("Provider 模型未启用、已停用或暂时熔断");
     const upstream = this.upstreamModelId(logicalModelId, entry.providerId);
     if (!upstream) throw new Error("Provider 模型目录已变化，请重新扫描");
     try {
-      const result = await entry.child.generate({
-        model: upstream,
-        system: params.system,
-        messages: params.messages,
-        temperature: params.temperature,
-        maxOutputTokens: params.maxOutputTokens,
-        requestId: params.requestId,
-        tools: params.tools
-      }, { onEvent, signal: params.signal });
-      this.recordSuccess(entry.providerId);
-      return { ...result, providerId: entry.providerId, upstreamModelId: upstream };
+      const budget = new ModelRetryBudget(params.signal, params.onRetry);
+      const text = new ReplayText();
+      for (let attempt = 0; ; attempt++) {
+        params.signal?.throwIfAborted();
+        if (!entry.enabled || !entry.child.healthy) throw new Error("Provider 已停用或进程已停止");
+        const pending: ProviderStreamEvent[] = [];
+        let streaming = false;
+        let result;
+        try {
+          result = await entry.child.generate({
+            model: upstream,
+            system: params.system,
+            messages: params.messages,
+            temperature: params.temperature,
+            maxOutputTokens: params.maxOutputTokens,
+            // Retries use a fresh IPC id so a late cancellation cannot target the new attempt.
+            requestId: attempt === 0 ? params.requestId : undefined,
+            tools: params.tools
+          }, {
+            signal: params.signal,
+            onEvent: (event) => {
+              streaming = true;
+              if (event.type !== "text-delta") { pending.push(event); return; }
+              const delta = text.push(event.text);
+              if (delta) onEvent?.({ type: "text-delta", text: delta });
+            }
+          });
+          if (!pending.some((event) => event.type === "finish")) {
+            throw Object.assign(new Error("Provider 响应缺少完成信号"), { code: "STREAM_INTERRUPTED" });
+          }
+        } catch (error) {
+          await budget.wait(error, streaming ? "stream" : "request");
+          text.restart();
+          continue;
+        }
+        params.signal?.throwIfAborted();
+        for (const event of pending) onEvent?.(event);
+        this.recordSuccess(entry.providerId);
+        return { ...result, providerId: entry.providerId, upstreamModelId: upstream, replacement: text.replacement };
+      }
     } catch (error) {
       if (!params.signal?.aborted) this.recordFailure(entry.providerId, error);
       throw error;

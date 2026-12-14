@@ -51,6 +51,8 @@ import { resolveImportedCodexPath, validateAntigravityModel, type ImportedEndpoi
 import { collectLocalCliText, isAntigravityCli, runLocalCliStream, type LocalCliMessage } from "./local-cli-runner.js";
 import { createOfficialModelFetch } from "./official-fetch.js";
 import { createCompatibleReasoningFetch } from "./reasoning-fetch.js";
+import { withModelRetries } from "./retrying-model.js";
+import type { RetryListener } from "./model-retry.js";
 
 export interface ProviderEndpoint {
   endpointId: string;
@@ -105,6 +107,7 @@ function streamFinishUsage(part: ModelStreamPart): ModelUsage | undefined {
 }
 
 interface StreamWithFallbackParams {
+  onRetry?: RetryListener;
   endpointId?: string;
   actualModelName?: string;
   source?: TaskModelOption["source"];
@@ -131,6 +134,7 @@ interface StreamWithFallbackParams {
   /** Task loop uses one SDK step per segment so compaction can run between tool turns. */
   contextManagedSteps?: boolean;
   lastInputTokens?: number;
+  onCompactingChange?: (active: boolean) => void;
   onContextCompacted?: (estimatedTokens: number) => void;
   /** 本机 CLI 会话持久化控制（默认 true 保持无痕，仅用户对话设为 false 同步到客户端） */
   ephemeral?: boolean;
@@ -1340,6 +1344,7 @@ export class ModelPoolGateway {
   }
 
   private async runProviderCandidate(ep: ProviderRouteEndpoint, params: {
+    onRetry?: RetryListener;
     system: string;
     prompt?: string;
     messages?: CoreMessage[];
@@ -1351,8 +1356,9 @@ export class ModelPoolGateway {
     expertId: string;
     onText?: (delta: string) => void;
     onCommit?: () => void;
-    onStepFinish?: () => void;
+    onStepFinish?: (replacement?: string) => void;
     onToolEvent?: (event: { type: "tool-call" | "tool-result"; toolCallId: string; toolName: string; args?: unknown; result?: unknown }) => void;
+    onCompactingChange?: (active: boolean) => void;
     onContextCompacted?: (estimatedTokens: number) => void;
     startedAt?: number;
   }): Promise<{ text: string; usage: { inputTokens: number; outputTokens: number; cachedInputTokens: number }; sawUsage: boolean }> {
@@ -1373,11 +1379,13 @@ export class ModelPoolGateway {
       temperature: params.temperature,
       taskId: params.traceId,
       abortSignal: params.abortSignal,
+      onRetry: params.onRetry,
       onText: params.onText ?? (() => undefined),
       onToolCall: params.onCommit,
       onStepFinish: params.onStepFinish,
       onToolEvent: params.onToolEvent,
       contextWindow: ep.providerModel.contextWindow,
+      onCompactingChange: params.onCompactingChange,
       onContextCompacted: params.onContextCompacted,
       // Provider keeps its own exact tool-message history; extend its total budget instead of replaying calls.
       maxSteps: params.maxSteps && params.maxSteps > 1 ? params.maxSteps * 4 : params.maxSteps,
@@ -1405,6 +1413,7 @@ export class ModelPoolGateway {
   }
 
   public async generateStructuredWithFallback<T>(params: {
+    onRetry?: RetryListener;
     endpointId?: string;
     actualModelName?: string;
     source?: TaskModelOption["source"];
@@ -1452,6 +1461,7 @@ export class ModelPoolGateway {
             tools: {},
             maxSteps: 1,
             abortSignal: params.abortSignal,
+            onRetry: params.onRetry,
             traceId: params.traceId,
             expertId: params.expertId,
             startedAt: startTime
@@ -1487,7 +1497,8 @@ export class ModelPoolGateway {
         }
         const model = this.createLanguageModel(ep);
         const res = await generateObject({
-          model,
+          model: withModelRetries(model, params.onRetry),
+          maxRetries: 0,
           schema: params.schema,
           system: params.system,
           prompt: params.prompt,
@@ -1518,6 +1529,8 @@ export class ModelPoolGateway {
   }
 
   public async generateWithFallback(params: {
+    abortSignal?: AbortSignal;
+    onRetry?: RetryListener;
     traceId: string;
     expertId: string;
     tier?: ModelCapability;
@@ -1558,6 +1571,8 @@ export class ModelPoolGateway {
             temperature: params.temperature,
             tools: params.tools,
             maxSteps: params.maxSteps,
+            abortSignal: params.abortSignal,
+            onRetry: params.onRetry,
             traceId: params.traceId,
             expertId: params.expertId,
             startedAt: startTime
@@ -1565,7 +1580,7 @@ export class ModelPoolGateway {
           return { text: providerResult.text, steps: [], usedEndpoint: ep.endpointId };
         }
         if (ep.providerType === "local-cli") {
-          const res = await collectLocalCliText(this.localCliParams(ep, { system: params.system, prompt: params.prompt, ephemeral: true }));
+          const res = await collectLocalCliText(this.localCliParams(ep, { system: params.system, prompt: params.prompt, ephemeral: true, abortSignal: params.abortSignal }));
           this.markSuccess(ep);
           daemonDb.recordUsage({
             traceId: params.traceId,
@@ -1581,7 +1596,9 @@ export class ModelPoolGateway {
         }
         const model = this.createLanguageModel(ep);
         const res = await generateText({
-          model,
+          model: withModelRetries(model, params.onRetry),
+          maxRetries: 0,
+          abortSignal: params.abortSignal,
           system: params.system,
           prompt: params.prompt,
           temperature: params.temperature ?? 0.2,
@@ -1602,8 +1619,10 @@ export class ModelPoolGateway {
         });
         return { text: res.text, steps: res.steps, usedEndpoint: ep.endpointId };
       } catch (err) {
+        if (params.abortSignal?.aborted) throw err;
         lastError = err;
-        this.markFailure(ep);
+        this.markFailure(ep, err);
+        if (hasTools) throw err;
       }
     }
     throw lastError;
@@ -1747,6 +1766,7 @@ export class ModelPoolGateway {
       let done = false;
       const notify = () => { const resolve = wake; wake = undefined; resolve?.(); };
       const resultPromise = this.runProviderCandidate(ep, {
+        onRetry: params.onRetry,
         system: params.system,
         prompt: params.prompt,
         messages: params.messages,
@@ -1763,9 +1783,10 @@ export class ModelPoolGateway {
           notify();
         },
         onCommit: () => params.onCandidateCommit?.(),
+        onCompactingChange: params.onCompactingChange,
         onContextCompacted: params.onContextCompacted,
         onToolEvent: (event) => { queue.push(event); notify(); },
-        onStepFinish: () => { queue.push({ type: "step-finish" }); notify(); }
+        onStepFinish: (replacement) => { queue.push({ type: "step-finish", replacement }); notify(); }
       }).then((result) => {
         queue.push({
           type: "finish",
@@ -1856,8 +1877,11 @@ export class ModelPoolGateway {
 
     const history = params.contextManagedSteps ? params.messages : undefined;
     const previous = history && this.stepModels.get(history);
-    const model = previous?.endpointId === ep.endpointId ? previous.model : this.createLanguageModel(ep);
-    if (history) this.stepModels.set(history, { endpointId: ep.endpointId, model });
+    const adapter = previous?.endpointId === ep.endpointId ? previous.model : this.createLanguageModel(ep);
+    if (history) this.stepModels.set(history, { endpointId: ep.endpointId, model: adapter });
+    // Preserve protocol state across tool turns but give each call its own retry budget and observer.
+    let replacement: string | undefined;
+    const model = withModelRetries(adapter, params.onRetry, (text) => { replacement = text; });
     const toolEntries = params.tools ? Object.keys(params.tools) : [];
     const normalizedToolLookup = new Map<string, string>();
     for (const key of toolEntries) {
@@ -1866,8 +1890,15 @@ export class ModelPoolGateway {
       normalizedToolLookup.set(key.replace(/[_:]/g, ".").toLowerCase(), key);
     }
 
+    let failed = false;
+    const reportFailure = (error: unknown) => {
+      if (failed || params.abortSignal?.aborted) return;
+      failed = true;
+      if (!(error instanceof Error && error.name === "AI_ToolExecutionError")) this.markFailure(ep, error);
+    };
     const startSdkStream = (messages: CoreMessage[]) => streamText({
       model,
+      maxRetries: 0,
       system: params.system,
       messages,
       temperature: params.temperature ?? 0.2,
@@ -1885,6 +1916,7 @@ export class ModelPoolGateway {
         return { ...toolCall, toolName: repaired };
       },
       onFinish: ({ usage }) => {
+        if (failed || params.abortSignal?.aborted) return;
         this.markSuccess(ep);
         daemonDb.recordUsage({
           traceId: params.traceId,
@@ -1897,9 +1929,7 @@ export class ModelPoolGateway {
           isSuccess: true
         });
       },
-      onError: ({ error }) => {
-        if (!params.abortSignal?.aborted) this.markFailure(ep, error);
-      }
+      onError: ({ error }) => reportFailure(error)
     });
     const inputMessages: CoreMessage[] = params.messages ?? [{ role: "user", content: params.prompt ?? "" }];
     const contextWindow = this.logicalModels.get(ep.logicalModelId)?.contextWindow;
@@ -1909,6 +1939,7 @@ export class ModelPoolGateway {
     });
     const prepared = compactContext({
       system: params.system, toolsDescription, messages: inputMessages, contextWindow, lastInputTokens: params.lastInputTokens,
+      onCompactingChange: params.onCompactingChange,
       fallbackOnSummaryError: true, signal: params.abortSignal,
       summarize: async (prompt) => {
         const result = await generateText({
@@ -1934,8 +1965,15 @@ export class ModelPoolGateway {
     const usage = prepared.then((stream) => stream.usage);
     usage.catch(() => undefined);
     async function* fullStream(): AsyncIterable<ModelStreamPart> {
-      try { for await (const part of (await prepared).fullStream) yield part as ModelStreamPart; }
-      catch (error) { yield { type: "error", error }; }
+      try {
+        for await (const part of (await prepared).fullStream) {
+          if (part.type === "step-finish" && replacement !== undefined) {
+            yield { ...part, replacement };
+            replacement = undefined;
+          } else yield part as ModelStreamPart;
+        }
+      }
+      catch (error) { reportFailure(error); yield { type: "error", error }; }
     }
     async function* textStream(): AsyncIterable<string> {
       for await (const part of fullStream()) {

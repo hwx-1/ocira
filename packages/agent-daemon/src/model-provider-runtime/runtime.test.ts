@@ -45,7 +45,7 @@ beforeEach(async () => {
         res.writeHead(404); res.end(); return;
       }
       if (body?.model === "rate-limited") {
-        res.writeHead(429, { "content-type": "application/json" });
+        res.writeHead(429, { "content-type": "application/json", "Retry-After": "3" });
         res.end(JSON.stringify({ error: { message: "rate limit sk-test-secret123456", code: "rate_limit_exceeded" } }));
         return;
       }
@@ -148,7 +148,7 @@ describe("ProviderChild OpenAI-compatible 独立进程", () => {
     await expect(pending).rejects.toMatchObject({ code: "CANCELLED" });
 
     await expect(child.generate({ model: "rate-limited", messages: [{ role: "user", content: "x" }] }))
-      .rejects.toMatchObject({ code: "RATE_LIMITED" });
+      .rejects.toMatchObject({ code: "RATE_LIMITED", retryAfterMs: 3000 });
     await expect(child.generate({ model: "boom", messages: [{ role: "user", content: "x" }] }))
       .rejects.toThrow(/\[REDACTED\]/);
     try {

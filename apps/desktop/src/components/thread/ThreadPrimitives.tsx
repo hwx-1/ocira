@@ -15,6 +15,7 @@ export function useNow(active: boolean, intervalMs = 1000): number {
 }
 
 const SPARK_FRAMES = ["·", "✢", "✳", "✶", "✻", "✽", "✻", "✶", "✳", "✢"];
+export const COMPACTING_LABEL = "正在压缩，请稍等";
 
 /** Claude Code 风格的星芒转圈：字符帧动画，比通用 spinner 更轻 */
 export function SparkSpinner({ className = "" }: { className?: string }) {
@@ -37,20 +38,27 @@ export function SparkSpinner({ className = "" }: { className?: string }) {
 export function WorkingIndicator({
   label,
   startedAt,
+  retryAt,
   meta,
   className = ""
 }: {
   label: string;
   startedAt?: number;
+  retryAt?: number;
   meta?: React.ReactNode;
   className?: string;
 }) {
-  const now = useNow(true);
+  const now = useNow(true, retryAt ? 250 : 1000);
   const elapsed = startedAt ? now - startedAt : undefined;
   return (
     <div className={`thread-enter flex min-w-0 items-center gap-2 py-0.5 text-[12.5px] ${className}`} role="status" aria-live="polite">
       <SparkSpinner />
       <span className="thinking-shimmer min-w-0 truncate font-medium">{label}…</span>
+      {retryAt !== undefined && (
+        <span className="shrink-0 tabular-nums text-fg-muted">
+          {retryAt > now ? `${Math.ceil((retryAt - now) / 1000)} 秒后重连` : "正在重连"}
+        </span>
+      )}
       {elapsed !== undefined && elapsed >= 1000 && (
         <span className="shrink-0 text-[11.5px] tabular-nums text-fg-thinking-head/75">{formatDuration(elapsed)}</span>
       )}

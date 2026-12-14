@@ -9,6 +9,7 @@ function fakeChild(models: Array<{ id: string; capabilities: string[] }>) {
     listModels: vi.fn(async () => models),
     generate: vi.fn(async (_params: unknown, options?: { onEvent?: (event: unknown) => void }) => {
       options?.onEvent?.({ type: "text-delta", text: "hello" });
+      options?.onEvent?.({ type: "finish", finishReason: "stop" });
       return { requestId: "r1", events: [], usage: { inputTokens: 1, outputTokens: 1 } };
     }),
     healthy: true
@@ -16,6 +17,28 @@ function fakeChild(models: Array<{ id: string; capabilities: string[] }>) {
 }
 
 describe("ProviderRegistry 模型路由", () => {
+  it("断连丢弃未提交的工具调用，保留请求历史且不累计熔断次数", async () => {
+    const child = fakeChild([{ id: "test", capabilities: ["tool_use"] }]);
+    const registry = new ProviderRegistry(() => child);
+    const [model] = await registry.register({ providerId: "p1", entry: "/tmp/fake-provider.mjs" });
+    vi.mocked(child.generate).mockImplementationOnce(async (_params, options) => {
+      options?.onEvent?.({ type: "text-delta", text: "hel" });
+      options?.onEvent?.({ type: "tool-call", id: "lost", name: "write", arguments: "{}" });
+      throw Object.assign(new Error("socket closed"), { code: "UNAVAILABLE" });
+    });
+    const events: unknown[] = [];
+    const onRetry = vi.fn();
+    await registry.generate(model.logicalModelId, {
+      messages: [{ role: "user", content: "hello" }], requestId: "req", onRetry
+    }, (event) => events.push(event));
+    expect(onRetry).toHaveBeenCalledWith(expect.objectContaining({ attempt: 1, phase: "stream" }));
+    expect(vi.mocked(child.generate).mock.calls[1][0].messages).toEqual(vi.mocked(child.generate).mock.calls[0][0].messages);
+    expect(vi.mocked(child.generate).mock.calls[1][0].requestId).toBeUndefined();
+    expect(events).toEqual([{ type: "text-delta", text: "hel" }, { type: "text-delta", text: "lo" }, { type: "finish", finishReason: "stop" }]);
+    expect(registry.list()[0].consecutiveFailures).toBe(0);
+    await registry.shutdown();
+  });
+
   it("生成非 cloud- 逻辑 ID，进入任务模型快照，停用后不可调用", async () => {
     const child = fakeChild([{ id: "upstream-x", capabilities: ["tool_use"] }]);
     const registry = new ProviderRegistry(() => child);

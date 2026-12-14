@@ -135,6 +135,8 @@ export async function compactContext<T extends ContextMessage>(params: {
   contextWindow?: number;
   lastInputTokens?: number;
   summarize: (input: string) => Promise<string>;
+  /** A single waiting interval for the whole async summary, including split chunks and retries. */
+  onCompactingChange?: (active: boolean) => void;
   /** 运行中编码任务允许在摘要模型短暂失败时回退为确定性压缩，避免长任务直接中断。 */
   fallbackOnSummaryError?: boolean;
   signal?: AbortSignal;
@@ -197,6 +199,7 @@ export async function compactContext<T extends ContextMessage>(params: {
       await summarizeChunk(chunk.slice(mid), false);
     }
   };
+  params.onCompactingChange?.(true);
   try {
     for (let offset = 0; offset < transcript.length; offset += chunkChars) {
       await summarizeChunk(transcript.slice(offset, offset + chunkChars), true);
@@ -204,6 +207,8 @@ export async function compactContext<T extends ContextMessage>(params: {
   } catch (err) {
     if (!params.fallbackOnSummaryError || params.signal?.aborted) throw err;
     summary = buildDeterministicFallbackSummary(older, ledger, Math.min(2000, Math.floor(window * 0.1)));
+  } finally {
+    params.onCompactingChange?.(false);
   }
   params.signal?.throwIfAborted();
   const buildCompacted = (summaryText: string, entries: LedgerEntry[]) => [

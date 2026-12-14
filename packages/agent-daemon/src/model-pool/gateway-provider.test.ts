@@ -26,7 +26,8 @@ const state = vi.hoisted(() => {
   };
 });
 
-vi.mock("ai", () => ({
+vi.mock("ai", async (original) => ({
+  ...await original<typeof import("ai")>(),
   generateText: state.generateText,
   generateObject: vi.fn(),
   streamText: (...args: unknown[]) => state.streamText(...args)

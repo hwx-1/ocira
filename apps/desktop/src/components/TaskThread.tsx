@@ -51,7 +51,7 @@ import { ActivityLog, type FileChangeStat } from "./thread/ActivityLog";
 import { LiveActivityDock } from "./thread/LiveActivityDock";
 import { CopyButton, Markdown } from "./thread/Markdown";
 import { PlanChecklist } from "./thread/PlanChecklist";
-import { ProcessSummaryBar, WorkingIndicator } from "./thread/ThreadPrimitives";
+import { COMPACTING_LABEL, ProcessSummaryBar, WorkingIndicator } from "./thread/ThreadPrimitives";
 import { WaitingQueueBar } from "./thread/WaitingQueueBar";
 import {
   classifyToolLabel,
@@ -655,7 +655,9 @@ function TurnSection({
   }, [workNodes, nodeSplits]);
 
   const runningNode = useMemo(
-    () => workNodes.find((n) => n.status === "running") ?? allNodes.find((n) => n.status === "running"),
+    () => allNodes.find((n) => n.status === "running" && n.contextCompacting) ??
+      allNodes.find((n) => n.status === "running" && n.modelRetry) ??
+      workNodes.find((n) => n.status === "running") ?? allNodes.find((n) => n.status === "running"),
     [workNodes, allNodes]
   );
   const allSteps = useMemo(() => workNodes.flatMap((n) => n.steps ?? []), [workNodes]);
@@ -725,17 +727,21 @@ function TurnSection({
 
   const processOpen = manualProcessOpen ?? (!isFinished || hasInterleavedNarration);
 
+  const compacting = runningNode?.contextCompacting && pendingApprovalItems.length === 0;
   const liveLabel = useMemo(() => {
+    if (compacting) return COMPACTING_LABEL;
     if (!detail?.loaded && isLastTurn) return "正在同步任务进展";
     if (turnStatus === "queued") return "排队中，等待执行槽位";
     if (pendingApprovalItems.length > 0) return "等待你的审批";
     if (runningNode) {
+      const retry = runningNode.modelRetry;
+      if (retry) return `自动重试 ${retry.attempt}/${retry.limit} · ${retry.reason}`;
       if (isSystemNodeId(runningNode.nodeId)) return /summary/.test(runningNode.nodeId) ? "正在汇总结果" : "正在理解需求并规划步骤";
       const activity = describeCurrentActivity(runningNode.steps);
       return multiStep ? `${runningNode.title} · ${activity}` : activity;
     }
     return workNodes.length > 0 ? "正在推进下一步" : "正在思考";
-  }, [detail?.loaded, isLastTurn, turnStatus, pendingApprovalItems.length, runningNode, multiStep, workNodes.length]);
+  }, [compacting, detail?.loaded, isLastTurn, turnStatus, pendingApprovalItems.length, runningNode, multiStep, workNodes.length]);
 
   const summaryTitle = useMemo(() => {
     const span = timing.start !== undefined && timing.end !== undefined ? timing.end - timing.start : undefined;
@@ -751,8 +757,10 @@ function TurnSection({
     if (multiStep) parts.push(`${workNodes.filter((n) => n.status === "completed").length}/${workNodes.length} 个步骤`);
     const work = summarizeSteps(allSteps);
     if (work) parts.push(work);
+    const retries = allNodes.reduce((sum, node) => sum + (node.retryCount ?? 0), 0);
+    if (retries) parts.push(`重试 ${retries} 次`);
     return parts.join(" · ");
-  }, [multiStep, workNodes, allSteps]);
+  }, [multiStep, workNodes, allSteps, allNodes]);
 
   const flow = detail ? (
     <div className="flex min-w-0 flex-col gap-1.5">
@@ -921,7 +929,9 @@ function TurnSection({
       ))}
 
       {/* 底部实时状态行 */}
-      {isRunning && <WorkingIndicator label={liveLabel} startedAt={timing.start} />}
+      {isRunning && <WorkingIndicator label={liveLabel} startedAt={compacting ? undefined : timing.start}
+        retryAt={!compacting && !pendingApprovalItems.length && runningNode?.modelRetry && runningNode.updatedAt
+          ? runningNode.updatedAt + runningNode.modelRetry.delayMs : undefined} />}
 
       {/* 最终回答 */}
       {isFinished && finalResult && (

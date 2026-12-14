@@ -1541,6 +1541,7 @@ export class DaemonControlHub {
         system: options.system,
         messages: continuationMessages,
         abortSignal: controller.signal,
+        onCompactingChange: (active) => this.sendTo(ws, { type: "chat.compaction", ...ids, active }),
         ephemeral: false,
         ociraSessionId: sessionId,
         getCliSessionId: (cliKind) => daemonDb.getChatCliSession(sessionId, cliKind),
