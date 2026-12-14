@@ -65,12 +65,15 @@ export function getAgentAccent(agentId: string): AgentAccent {
   return AGENT_ACCENTS[hash % AGENT_ACCENTS.length];
 }
 
-/** 续跑轮次的节点 ID 形如 r2_step_1；无前缀视为第 1 轮 */
-const ROUND_NODE_PREFIX_RE = /^r(\d+)_/;
+/**
+ * 续跑轮次的节点 ID 形如 r2_step_1；自动修复 / 复测节点会把轮次标记包在中间
+ * （fix_r2_step_1ab12、reverifyr2_step_1_ab12），因此在整串里查找；无标记视为第 1 轮。
+ */
+const ROUND_NODE_RE = /r(\d+)_/;
 
 /** 解析节点所属的对话轮次（首轮 = 1，每次跟进 +1） */
 export function nodeRoundOf(nodeId: string): number {
-  const matched = ROUND_NODE_PREFIX_RE.exec(nodeId);
+  const matched = ROUND_NODE_RE.exec(nodeId);
   if (!matched) return 1;
   const round = Number(matched[1]);
   return Number.isFinite(round) && round >= 1 ? round : 1;
