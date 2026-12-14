@@ -1300,6 +1300,8 @@ export class DaemonControlHub {
         );
         if (settled) this.emitBoardUpdated(settled);
       }
+      // 认领接续：任务结算后该成员转为空闲，重新评估任务板上剩余的待认领任务
+      this.scheduleBoardAutoDispatch(groupId, "board_task_settled");
     } else if (type === "ephemeral.agent_created") {
       post("progress", `临时子 Agent 已创建：${String(event.name ?? "子 Agent")}（${String(event.role ?? "worker")}）`, { status: "running" });
     } else if (type === "ephemeral.task_published") {
@@ -1338,9 +1340,14 @@ export class DaemonControlHub {
   }) {
     const message = daemonDb.appendGroupMessage({ ...row, kind: "board" });
     this.emit({ type: "group.message", groupId: row.groupId, message });
-    // 用户发布或 Bot 用 group.publishTask 发布新任务后，自动唤醒空闲 Bot 认领（无人认领的任务不再滞留）
-    if (row.meta.boardAction === "published") {
+    // 任务板自动认领的两个触发点：
+    // ① 新任务发布（用户 group.board.create / Bot group.publishTask）→ 唤醒空闲 Bot 认领，任务不再滞留 open；
+    // ② 条目结算（completed / failed）→ 认领者即将空闲，接续评估剩余的待认领任务。
+    const boardAction = row.meta.boardAction;
+    if (boardAction === "published") {
       this.scheduleBoardAutoDispatch(row.groupId, "board_task_published");
+    } else if (boardAction === "completed" || boardAction === "failed") {
+      this.scheduleBoardAutoDispatch(row.groupId, "board_task_settled");
     }
   }
 
@@ -2966,6 +2973,12 @@ export class DaemonControlHub {
               patch.approvalMode = params.approvalMode;
             }
             daemonDb.updateBot(botId, patch);
+            if (patch.enabled === true) {
+              // Bot 被重新启用：所在群若还有待认领任务，补一次自动派发
+              for (const group of daemonDb.listGroups()) {
+                if (group.memberIds.includes(botId)) this.scheduleBoardAutoDispatch(group.id, "bot_enabled");
+              }
+            }
             this.emit({ type: "bot.updated", botId });
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: this.botView(daemonDb.getBot(botId)!) }));
           } else if (method === "bot.delete") {
@@ -3208,7 +3221,11 @@ export class DaemonControlHub {
             if (!daemonDb.getGroup(groupId)) throw new Error("群聊不存在");
             if (!daemonDb.getBot(botId)) throw new Error("机器人不存在");
             const added = daemonDb.addGroupMember(groupId, botId);
-            if (added) this.emit({ type: "group.updated", groupId });
+            if (added) {
+              this.emit({ type: "group.updated", groupId });
+              // 新成员入群：任务板上仍有待认领任务时补一次自动派发
+              this.scheduleBoardAutoDispatch(groupId, "group_member_added");
+            }
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { added } }));
           } else if (method === "group.removeMember") {
             const groupId = String(params.groupId || "");
@@ -4689,7 +4706,15 @@ export class DaemonControlHub {
         const listenDesc = this.transport === "stdio" ? "stdio（桌面端托管，零端口）" : `ws://${daemonConfig.host}:${daemonConfig.port}`;
         console.log(`🚀 [Agent Daemon] 启动成功 | 模式: ${daemonConfig.mode} | 沙箱: ${engineSettings.get().sandbox.mode} | 传输: ${listenDesc}`);
         // 启动稍后恢复消化持久化积压队列（等 index.ts 的重启清理先完成）
-        setTimeout(() => void modelPool.syncOfficialModels().then(() => this.pumpQueue()), 500);
+        setTimeout(
+          () =>
+            void modelPool.syncOfficialModels().then(() => {
+              this.pumpQueue();
+              // 任务板仍有待认领任务（重启前发布、重启后无人认领）时补一次自动派发
+              this.sweepGroupBoardAutoDispatch();
+            }),
+          500
+        );
       }
     });
   }
@@ -5519,6 +5544,23 @@ export class DaemonControlHub {
     return busy;
   }
 
+  /**
+   * 正在认领中的 Bot：跑着任务板模式任务、但还没绑定具体条目（还没 claimTask 成功）。
+   * 它们已经能覆盖一部分待认领任务，重复派发只会让多个成员抢同一条。
+   */
+  private boardClaimingBotIds(groupId: string): Set<string> {
+    const claiming = new Set<string>();
+    for (const worker of daemonDb.listWorkers({ groupId, limit: 200 })) {
+      if (!worker.bot_id || !worker.task_id) continue;
+      const task = daemonDb.getTask(worker.task_id);
+      if (!task || (task.status !== "running" && task.status !== "queued")) continue;
+      if (!this.isGroupBoardTask(worker.task_id)) continue;
+      if (daemonDb.findGroupBoardTaskByTaskId(worker.task_id)) continue;
+      claiming.add(worker.bot_id);
+    }
+    return claiming;
+  }
+
   /** 任务板自动认领：合并同批次的多次触发，避免一次发布 N 条任务引发 N 轮派发 */
   private scheduleBoardAutoDispatch(groupId: string, reason: string, delayMs = 800) {
     if (!daemonConfig.groupBoardAutoDispatch) return;
@@ -5559,7 +5601,11 @@ export class DaemonControlHub {
     if (enabled.length === 0) return 0;
     const busy = this.busyGroupBotIds(groupId);
     const idle = enabled.filter((bot) => !busy.has(bot.id));
-    if (idle.length === 0) return 0;
+    // 已经在「认领中」（跑着任务板任务但还没绑定条目）的成员视为已覆盖一部分待认领任务，
+    // 避免同一批任务在结算前被重复派发多个人。
+    const claiming = this.boardClaimingBotIds(groupId);
+    const uncovered = openTasks.length - claiming.size;
+    if (idle.length === 0 || uncovered <= 0) return 0;
 
     const signature = openTasks.map((task) => task.id).sort().join(",");
     const state = this.boardAutoDispatchState.get(groupId);
@@ -5581,7 +5627,7 @@ export class DaemonControlHub {
       return 0;
     }
 
-    const targets = idle.slice(0, Math.min(openTasks.length, idle.length, MAX_BOARD_AUTO_DISPATCH_BOTS));
+    const targets = idle.slice(0, Math.min(uncovered, idle.length, MAX_BOARD_AUTO_DISPATCH_BOTS));
     if (targets.length === 0) return 0;
     this.boardAutoDispatchState.set(groupId, { signature, attempts: attempts + 1 });
 
