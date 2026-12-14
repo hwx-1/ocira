@@ -5,6 +5,8 @@ import {
   Brain,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Circle,
   CircleX,
   Clock,
@@ -19,6 +21,7 @@ import {
 } from "lucide-react";
 import type { DagNodeStatus, ExpertConfig } from "@myagent/protocol-sdk";
 import { getNodeResultText, type ApprovalItem } from "../../lib/workspace-types";
+import { collapseTextLines } from "../../lib/text-collapse";
 import { formatNodeDuration, type VisualNodeItem } from "./agent-visual-model";
 
 const STATUS_META: Record<DagNodeStatus, { label: string; chipClass: string }> = {
@@ -60,7 +63,13 @@ export function TaskNodeDetailDrawer({
   const outRef = useRef<HTMLPreElement>(null);
   const [copied, setCopied] = useState(false);
   const [outputTab, setOutputTab] = useState<"raw" | "result">("raw");
+  const [instructionExpanded, setInstructionExpanded] = useState(false);
   const [nowTick, setNowTick] = useState(() => Date.now());
+
+  // 切换节点时回到默认收起态
+  useEffect(() => {
+    setInstructionExpanded(false);
+  }, [item.nodeId]);
 
   // 节点运行中时每秒刷新一次耗时显示
   useEffect(() => {
@@ -86,6 +95,7 @@ export function TaskNodeDetailDrawer({
     return () => window.removeEventListener("keydown", onKey);
   }, [onClose]);
 
+  const instructionView = collapseTextLines(node.instruction ?? "", { expanded: instructionExpanded });
   const cleanResult = getNodeResultText(node);
   const displayOutput = outputTab === "result" && cleanResult ? cleanResult : node.output || cleanResult;
   const duration = formatNodeDuration(node.startedAt, node.completedAt, nowTick);
@@ -190,12 +200,38 @@ export function TaskNodeDetailDrawer({
           )}
         </section>
 
-        {/* 认领任务指令与验收标准 */}
+        {/* 认领任务指令与验收标准（默认收起，只展示 5 行） */}
         {node.instruction && (
           <section className="border-t border-line pt-4">
-            <div className="mb-1.5 text-[11.5px] font-medium text-fg-faint">认领任务说明</div>
-            <div className="text-[12.5px] leading-[1.65] break-words whitespace-pre-wrap text-fg">
-              {node.instruction}
+            <div className="mb-1.5 flex items-center justify-between gap-2">
+              <span className="flex items-center gap-1 text-[11.5px] font-medium text-fg-faint">
+                <span>认领任务说明</span>
+                {instructionView.truncatable && (
+                  <span className="text-[10.5px] tabular-nums text-fg-faint">
+                    {instructionView.totalLines} 行
+                  </span>
+                )}
+              </span>
+              {instructionView.truncatable && (
+                <button
+                  type="button"
+                  className="inline-flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-fg-muted hover:bg-hover hover:text-fg"
+                  aria-expanded={instructionExpanded}
+                  onClick={() => setInstructionExpanded((v) => !v)}
+                >
+                  {instructionExpanded ? <ChevronUp size={11} /> : <ChevronDown size={11} />}
+                  <span>
+                    {instructionExpanded ? "收起" : `展开全部（还有 ${instructionView.hiddenLines} 行）`}
+                  </span>
+                </button>
+              )}
+            </div>
+            <div
+              className={`text-[12.5px] leading-[1.65] break-words whitespace-pre-wrap text-fg ${
+                instructionView.hiddenLines > 0 ? "text-fg-muted" : ""
+              }`}
+            >
+              {instructionView.text}
             </div>
           </section>
         )}
