@@ -31,6 +31,8 @@ import { DEFAULT_GENERAL_EXPERT_ID, type ExpertConfig } from "@myagent/protocol-
 import { useAttachmentPreviews, type AttachmentPreview } from "../lib/attachment-cache";
 import { daemonRpc } from "../lib/daemon-rpc";
 import { chatScrollColumn } from "../lib/layout-column";
+import { BOTTOM_ANCHOR, captureScrollAnchor, restoreScrollTop, type ScrollAnchor } from "../lib/scroll-anchor";
+import { useVisibilityScrollRestore } from "../hooks/useVisibilityScrollRestore";
 import { useRepoChanges, type ChangesSource } from "../lib/useRepoChanges";
 import {
   baseName,
@@ -190,6 +192,10 @@ export function TaskThread(props: TaskThreadProps) {
   const pinnedRef = useRef(true);
   // 切换会话后详情异步加载：首次加载完成前强制贴底，避免停在顶部
   const forceBottomRef = useRef(true);
+  // 离开对话流（切执行视图 / 容器被 hidden）前的位置锚点：回来后据此恢复，而不是停在最早内容
+  const anchorRef = useRef<ScrollAnchor>(BOTTOM_ANCHOR);
+  // 恢复瞬间程序化改 scrollTop 会产生滚动事件，这段窗口内不要把它当成用户上滑
+  const suppressCaptureRef = useRef(false);
 
   // 实时同步当前任务的等待处理消息队列（支持编辑 / 删除 / 一键发送打断当前未完成任务）
   useEffect(() => {
@@ -289,10 +295,37 @@ export function TaskThread(props: TaskThreadProps) {
   const handleScroll = () => {
     const el = scrollRef.current;
     if (!el) return;
+    // 容器被 display:none 隐藏时布局盒不存在（clientHeight 为 0），此时浏览器归零 scrollTop 触发的
+    // 滚动事件不代表用户上滑，忽略它以免把锚点覆盖成「顶部」
+    if (el.clientHeight === 0) return;
     // 切换会话后的首次加载期间强制贴底，忽略内容撑高触发的滚动事件，避免误判为「用户上滑」
     if (forceBottomRef.current) return;
-    pinnedRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+    if (suppressCaptureRef.current) return;
+    const anchor = captureScrollAnchor({
+      scrollTop: el.scrollTop,
+      scrollHeight: el.scrollHeight,
+      clientHeight: el.clientHeight
+    });
+    anchorRef.current = anchor;
+    pinnedRef.current = anchor.pinned;
   };
+
+  /** 按锚点把滚动位置还原（贴底 → 底部；翻阅历史 → 原偏移），并压掉随之而来的滚动事件 */
+  const restoreScrollAnchor = React.useCallback(() => {
+    const el = scrollRef.current;
+    if (!el || el.clientHeight === 0) return;
+    suppressCaptureRef.current = true;
+    el.scrollTop = restoreScrollTop(anchorRef.current, {
+      scrollHeight: el.scrollHeight,
+      clientHeight: el.clientHeight
+    });
+    pinnedRef.current = anchorRef.current.pinned;
+    if (detail?.loaded) forceBottomRef.current = false;
+    // 滚动事件在下一帧派发，等到再下一帧才重新开始采集用户滚动
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      suppressCaptureRef.current = false;
+    }));
+  }, [detail?.loaded]);
 
   // 详情异步加载完成 / 实时增量时贴到最新消息；用 layout effect 在绘制前滚动，避免滚动锚定把视图留在顶部
   useLayoutEffect(() => {
@@ -304,9 +337,22 @@ export function TaskThread(props: TaskThreadProps) {
     }
   }, [detail, task.id]);
 
+  // 从执行视图切回对话流：容器是重新挂载的，scrollTop 归零 → 按离开前的锚点还原
+  // 只在视图切换时跑一次；restoreScrollAnchor 随 detail 变化，不应每次详情更新都重跑
+  const restoreAnchorRef = useRef(restoreScrollAnchor);
+  restoreAnchorRef.current = restoreScrollAnchor;
+  useLayoutEffect(() => {
+    if (threadMode !== "chat") return;
+    restoreAnchorRef.current();
+  }, [threadMode]);
+
+  // 容器被隐藏（切到工作区 / 全屏工具面板 / Bot 对话）后重新可见时同样按锚点还原
+  useVisibilityScrollRestore(scrollRef, restoreScrollAnchor, threadMode === "chat");
+
   useEffect(() => {
     forceBottomRef.current = true;
     pinnedRef.current = true;
+    anchorRef.current = BOTTOM_ANCHOR;
     const el = scrollRef.current;
     if (el) el.scrollTop = el.scrollHeight;
     setFocusNodeRequest(null);

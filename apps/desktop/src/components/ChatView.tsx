@@ -15,6 +15,8 @@ import { BotInspector } from "./BotInspector";
 import { BotModelSelector, type ReasoningEffort } from "./BotModelSelector";
 import { useChat } from "../hooks/useChat";
 import { chatColumnMax, chatScrollColumn } from "../lib/layout-column";
+import { BOTTOM_ANCHOR, captureScrollAnchor, restoreScrollTop, type ScrollAnchor } from "../lib/scroll-anchor";
+import { useVisibilityScrollRestore } from "../hooks/useVisibilityScrollRestore";
 import { useCloudHistory } from "../hooks/useCloudHistory";
 import { relativeTime, type ChatMessageView, type ProjectInfo } from "../lib/workspace-types";
 import { usePrefs } from "../hooks/usePrefs";
@@ -521,6 +523,30 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
     const el = scrollRef.current;
     if (el) el.scrollTop = el.scrollHeight;
   }, [chat.messages, chat.streaming]);
+
+  // 容器被 hidden（切到工作区 / 全屏工具面板 / Bot 对话）时 scrollTop 会被浏览器归零，
+  // 重新可见时按离开前的锚点还原：贴底 → 回到最新消息；翻阅历史 → 回到原偏移
+  const anchorRef = useRef<ScrollAnchor>(BOTTOM_ANCHOR);
+  const handleScrollAnchor = () => {
+    const el = scrollRef.current;
+    if (!el || el.clientHeight === 0) return;
+    anchorRef.current = captureScrollAnchor({
+      scrollTop: el.scrollTop,
+      scrollHeight: el.scrollHeight,
+      clientHeight: el.clientHeight
+    });
+  };
+  useVisibilityScrollRestore(
+    scrollRef,
+    React.useCallback(() => {
+      const el = scrollRef.current;
+      if (!el || el.clientHeight === 0) return;
+      el.scrollTop = restoreScrollTop(anchorRef.current, {
+        scrollHeight: el.scrollHeight,
+        clientHeight: el.clientHeight
+      });
+    }, [])
+  );
 
   // 云端只读会话首次打开时跟随到底部；加载更早消息（向前插入）不强制滚动到底部。
   const cloudScrolledIdRef = useRef<string | null>(null);
@@ -1032,7 +1058,11 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
             </button>
           </header>
         )}
-        <div className={`${chatScrollColumn(dockOpen)} flex min-h-0 flex-1 flex-col gap-3.5 overflow-y-auto px-5 pt-6 pb-3`} ref={scrollRef}>
+        <div
+          className={`${chatScrollColumn(dockOpen)} flex min-h-0 flex-1 flex-col gap-3.5 overflow-y-auto px-5 pt-6 pb-3`}
+          ref={scrollRef}
+          onScroll={handleScrollAnchor}
+        >
           {showingCloud && (
             <div className="flex w-full shrink-0 flex-wrap items-center gap-2 rounded-xl bg-subtle px-3.5 py-2 text-[11.5px] text-fg-muted">
               <Cloud size={13} className="shrink-0 text-fg-faint" />
