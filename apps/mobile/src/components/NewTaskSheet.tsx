@@ -104,7 +104,11 @@ export function NewTaskSheet({
 
   return (
     <Sheet visible={visible} onClose={onClose} title="发起新任务">
-      <ScrollView contentContainerStyle={styles.body} keyboardShouldPersistTaps="handled">
+      <ScrollView
+        contentContainerStyle={styles.body}
+        keyboardShouldPersistTaps="handled"
+        automaticallyAdjustKeyboardInsets
+      >
         {!active ? (
           <View style={styles.notReady}>
             <Text style={[styles.hint, { color: theme.textSecondary }]}>

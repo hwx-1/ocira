@@ -53,7 +53,11 @@ export function ApprovalSheet({
       }}
       title={rejectingId ? "拒绝并反馈给 Agent" : `待审批（${approvals.length}）`}
     >
-      <ScrollView contentContainerStyle={styles.body} keyboardShouldPersistTaps="handled">
+      <ScrollView
+        contentContainerStyle={styles.body}
+        keyboardShouldPersistTaps="handled"
+        automaticallyAdjustKeyboardInsets
+      >
         {error ? <Banner text={error} tone="red" onDismiss={() => setError(null)} /> : null}
 
         {rejectingId ? (

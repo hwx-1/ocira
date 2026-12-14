@@ -28,6 +28,7 @@ import {
   X
 } from "lucide-react-native";
 import type { Tone } from "../lib/format";
+import { useSheetKeyboardLayout } from "../lib/use-sheet-keyboard";
 import { useTheme } from "../theme/ThemeProvider";
 import { monoFont, motion, pressScale, radius, shadow, spacing, typeScale } from "../theme/tokens";
 
@@ -755,6 +756,18 @@ export function Sheet({
   const insets = useSafeAreaInsets();
   const progress = useRef(new Animated.Value(0)).current;
   const [mounted, setMounted] = useState(visible);
+  // Modal 里的抽屉不会自动躲开键盘：iOS 需要按键盘高度把面板顶上去
+  const keyboard = useSheetKeyboardLayout({ enabled: mounted && visible, insetsBottom: insets.bottom });
+  const liftProgress = useRef(new Animated.Value(0)).current;
+
+  useEffect(() => {
+    Animated.timing(liftProgress, {
+      toValue: keyboard.lift,
+      duration: keyboard.lift > 0 ? 240 : 200,
+      easing: Easing.out(Easing.cubic),
+      useNativeDriver: true
+    }).start();
+  }, [keyboard.lift, liftProgress]);
 
   useEffect(() => {
     if (visible) {
@@ -781,6 +794,9 @@ export function Sheet({
 
   if (!mounted) return null;
 
+  const slideY = progress.interpolate({ inputRange: [0, 1], outputRange: [640, 0] });
+  const liftY = Animated.multiply(liftProgress, -1);
+
   return (
     <Modal transparent visible animationType="none" onRequestClose={onClose}>
       <View style={styles.sheetRoot}>
@@ -793,8 +809,9 @@ export function Sheet({
             shadow("floating", theme),
             {
               backgroundColor: theme.bgElevated,
-              paddingBottom: Math.max(insets.bottom, spacing.l),
-              transform: [{ translateY: progress.interpolate({ inputRange: [0, 1], outputRange: [640, 0] }) }]
+              paddingBottom: keyboard.paddingBottom,
+              maxHeight: keyboard.maxHeight,
+              transform: [{ translateY: Animated.add(slideY, liftY) }]
             }
           ]}
         >
@@ -995,7 +1012,6 @@ const styles = StyleSheet.create({
   segmentLabel: { fontSize: 13, fontWeight: "600" },
   sheetRoot: { flex: 1, justifyContent: "flex-end" },
   sheet: {
-    maxHeight: "78%",
     borderTopLeftRadius: radius.xl,
     borderTopRightRadius: radius.xl
   },
