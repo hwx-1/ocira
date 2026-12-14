@@ -17,6 +17,18 @@ export interface CloudChatMessage {
   pending?: boolean;
 }
 
+/**
+ * 等待发送队列里的消息。
+ *
+ * 产品语义与桌面端 / 移动端一致：回复进行中按回车不打断本轮，而是进入等待区；
+ * 本轮收敛（正常结束或被手动停止）后立刻按 FIFO 自动发出队首。
+ */
+export interface QueuedCloudMessage {
+  id: string;
+  text: string;
+  createdAt: number;
+}
+
 let seq = 0;
 const nextId = () => `local-${Date.now().toString(36)}-${(seq++).toString(36)}`;
 
@@ -104,6 +116,7 @@ function mergeLatestPage(
 export function useCloudChat(modelId: string, signedIn = false) {
   const [messages, setMessages] = useState<CloudChatMessage[]>([]);
   const [input, setInput] = useState("");
+  const [queuedMessages, setQueuedMessages] = useState<QueuedCloudMessage[]>([]);
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<Error | null>(null);
 
@@ -128,12 +141,22 @@ export function useCloudChat(modelId: string, signedIn = false) {
   messagesRef.current = messages;
   const modelRef = useRef(modelId);
   modelRef.current = modelId;
+  const queuedRef = useRef<QueuedCloudMessage[]>(queuedMessages);
+  queuedRef.current = queuedMessages;
 
   const activeIdRef = useRef<string | null>(null);
   const epochRef = useRef(0);
   const runIdRef = useRef(0);
   const runRef = useRef<{ id: number; epoch: number; controller: AbortController } | null>(null);
   const loadingRunRef = useRef(false);
+  /** 本轮收敛后自动发送等待队列的入口（在 startRun 之后才定义，用 ref 打通顺序） */
+  const flushQueueRef = useRef<(() => void) | null>(null);
+
+  const updateQueue = useCallback((updater: (queue: QueuedCloudMessage[]) => QueuedCloudMessage[]) => {
+    const next = updater(queuedRef.current);
+    queuedRef.current = next;
+    setQueuedMessages(next);
+  }, []);
 
   const historyAbortRef = useRef<AbortController | null>(null);
   const loadingHistoryRef = useRef(false);
@@ -223,13 +246,15 @@ export function useCloudChat(modelId: string, signedIn = false) {
     setActiveConversationId(null);
     setMessages([]);
     setInput("");
+    // 新建 / 退出登录：上一段对话的等待队列不再有意义
+    updateQueue(() => []);
     setError(null);
     setIsLoading(false);
     setLoadingHistory(false);
     setLoadingOlder(false);
     setHasMoreHistory(false);
     setHistoryError(null);
-  }, []);
+  }, [updateQueue]);
 
   const selectConversation = useCallback(async (conversationId: string) => {
     if (!authRef.current || !conversationId) return;
@@ -249,6 +274,8 @@ export function useCloudChat(modelId: string, signedIn = false) {
     setActiveConversationId(conversationId);
     setMessages([]);
     setInput("");
+    // 切换会话：等待队列属于上一段对话，直接丢弃
+    updateQueue(() => []);
     setError(null);
     setIsLoading(false);
     setLoadingHistory(true);
@@ -276,7 +303,7 @@ export function useCloudChat(modelId: string, signedIn = false) {
         if (historyAbortRef.current === controller) historyAbortRef.current = null;
       }
     }
-  }, []);
+  }, [updateQueue]);
 
   const loadOlder = useCallback(async () => {
     const conversationId = activeIdRef.current;
@@ -356,13 +383,13 @@ export function useCloudChat(modelId: string, signedIn = false) {
   );
 
   const startRun = useCallback(
-    async (text: string, optimisticUserId: string) => {
+    async (text: string, optimisticUserId: string): Promise<boolean> => {
       const model = modelRef.current;
       if (!model) {
         setError(new Error("请先选择一个模型"));
-        return;
+        return false;
       }
-      if (loadingRunRef.current || loadingHistoryRef.current || !authRef.current) return;
+      if (loadingRunRef.current || loadingHistoryRef.current || !authRef.current) return false;
 
       const epoch = epochRef.current;
       const targetConversationId = activeIdRef.current;
@@ -412,7 +439,8 @@ export function useCloudChat(modelId: string, signedIn = false) {
           const delays = [350, 500, 800];
           for (let attempt = 0; attempt < delays.length; attempt += 1) {
             await abortableDelay(delays[attempt], controller.signal);
-            if (epoch !== epochRef.current) return;
+            // 会话已切走：消息早就被服务端受理，不当作「未发出」处理
+            if (epoch !== epochRef.current) return true;
             let page: CloudHistoryMessage[];
             try {
               const historyPage = await cloudApi.historyMessages(serverConversationId, {
@@ -424,7 +452,7 @@ export function useCloudChat(modelId: string, signedIn = false) {
               if (isAbortError(err)) throw err;
               break; // 历史补拉失败不影响已生成的回答，保留下方流式内容。
             }
-            if (epoch !== epochRef.current) return;
+            if (epoch !== epochRef.current) return true;
 
             let savedUserIndex = -1;
             for (let index = page.length - 1; index >= 0; index -= 1) {
@@ -451,8 +479,9 @@ export function useCloudChat(modelId: string, signedIn = false) {
           }
         }
         void refreshConversations({ silent: true });
+        return true;
       } catch (err) {
-        if (runRef.current?.id !== runId || epoch !== epochRef.current) return;
+        if (runRef.current?.id !== runId || epoch !== epochRef.current) return false;
         if (!controller.signal.aborted) {
           setError(new Error(errorMessage(err, "模型服务暂时不可用")));
         }
@@ -461,11 +490,16 @@ export function useCloudChat(modelId: string, signedIn = false) {
           prev.filter((message) => message.id !== assistantId || message.content.length > 0)
         );
         void refreshConversations({ silent: true });
+        return true;
       } finally {
         if (mountedRef.current && runRef.current?.id === runId) {
           runRef.current = null;
           loadingRunRef.current = false;
           setIsLoading(false);
+        }
+        // 本轮收敛（正常结束或被手动停止）后立刻发出等待队列里的下一条
+        if (mountedRef.current && epoch === epochRef.current && authRef.current) {
+          window.setTimeout(() => flushQueueRef.current?.(), 0);
         }
       }
     },
@@ -476,16 +510,9 @@ export function useCloudChat(modelId: string, signedIn = false) {
     setInput(e.target.value);
   }, []);
 
-  const handleSubmit = useCallback(
-    async (e?: FormEvent) => {
-      e?.preventDefault();
-      const text = input.trim();
-      if (!text || loadingRunRef.current || loadingHistoryRef.current || !authRef.current) return;
-      if (!modelRef.current) {
-        setError(new Error("请先选择一个模型"));
-        return;
-      }
-      setInput("");
+  /** 发送一条真实消息：先落乐观用户消息，再开一轮生成 */
+  const submitText = useCallback(
+    async (text: string) => {
       const optimisticUser: CloudChatMessage = {
         id: nextId(),
         role: "user",
@@ -494,9 +521,50 @@ export function useCloudChat(modelId: string, signedIn = false) {
         pending: true
       };
       setMessages((prev) => [...prev, optimisticUser]);
-      await startRun(text, optimisticUser.id);
+      return startRun(text, optimisticUser.id);
     },
-    [input, startRun]
+    [startRun]
+  );
+
+  /** 本轮收敛后取出队首消息直接发送（手动停止也是同一个入口） */
+  const flushQueue = useCallback(() => {
+    if (loadingRunRef.current || loadingHistoryRef.current || !authRef.current) return;
+    const [next, ...rest] = queuedRef.current;
+    if (!next) return;
+    updateQueue(() => rest);
+    void submitText(next.text).then((accepted) => {
+      // 没真正开跑（模型未选 / 历史加载中）时把它放回队首，等下次就绪再试
+      if (!accepted) updateQueue((queue) => [next, ...queue]);
+    });
+  }, [submitText, updateQueue]);
+
+  flushQueueRef.current = flushQueue;
+
+  const handleSubmit = useCallback(
+    async (e?: FormEvent) => {
+      e?.preventDefault();
+      const text = input.trim();
+      if (!text || loadingHistoryRef.current || !authRef.current) return;
+      if (!modelRef.current) {
+        setError(new Error("请先选择一个模型"));
+        return;
+      }
+      setInput("");
+      // 回复进行中按回车不打断本轮（只有点停止才会停），先把消息放进等待区
+      if (loadingRunRef.current) {
+        updateQueue((queue) => [...queue, { id: nextId(), text, createdAt: Date.now() }]);
+        return;
+      }
+      await submitText(text);
+    },
+    [input, submitText, updateQueue]
+  );
+
+  const removeQueuedMessage = useCallback(
+    (id: string) => {
+      updateQueue((queue) => queue.filter((item) => item.id !== id));
+    },
+    [updateQueue]
   );
 
   const reload = useCallback(() => {
@@ -516,6 +584,7 @@ export function useCloudChat(modelId: string, signedIn = false) {
   }, [selectConversation, startRun]);
 
   const stop = useCallback(() => {
+    // 只打断本轮生成：已生成内容与等待队列都保留，本轮收敛后会立刻发出队首
     runRef.current?.controller.abort();
   }, []);
 
@@ -565,6 +634,8 @@ export function useCloudChat(modelId: string, signedIn = false) {
     handleSubmit,
     isLoading,
     stop,
+    queuedMessages,
+    removeQueuedMessage,
     error,
     reload,
     clear: newConversation,
