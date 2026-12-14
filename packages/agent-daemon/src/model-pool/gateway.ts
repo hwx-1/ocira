@@ -1707,6 +1707,12 @@ export class ModelPoolGateway {
           }
           return;
         } catch (error) {
+          // 工具参数写错是模型自己的失误，不是通道故障：换通道再问一遍只会白花 N 次模型调用，
+          // 直接抛回上层，由编排器把「参数结构 + 校验错误」回灌给模型自愈重试。
+          if (isInvalidToolArgumentsError(error)) {
+            rejectUsage(error);
+            throw error;
+          }
           if (committed || params.abortSignal?.aborted) {
             rejectUsage(error);
             throw error;
@@ -1738,6 +1744,10 @@ export class ModelPoolGateway {
             }
             return;
           } catch (error) {
+            if (isInvalidToolArgumentsError(error)) {
+              rejectUsage(error);
+              throw error;
+            }
             if (candidateCommitted || params.abortSignal?.aborted) {
               rejectUsage(error);
               throw error;

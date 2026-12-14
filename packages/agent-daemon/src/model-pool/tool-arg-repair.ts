@@ -154,8 +154,29 @@ export function repairToolCallArgs(parameters: unknown, rawArgs: unknown): Recor
     const missing = propertyKeys
       .filter((key) => !(key in result))
       .sort((a, b) => Number(required.has(b)) - Number(required.has(a)));
+
+    // 一个模型提供的字段能等强匹配多个目标字段（例如 text → aText / bText）时是语义歧义：
+    // 宁可整单放弃、把参数结构回灌给模型自己写，也不要把内容塞进猜出来的字段里。
+    const unmatchedKeys = Object.keys(provided).filter((key) => !(key in properties));
+    const ambiguousKeys = new Set<string>();
+    for (const key of unmatchedKeys) {
+      let best = 0;
+      let bestCount = 0;
+      for (const target of missing) {
+        const score = keyMatchScore(key, target);
+        if (score > best) {
+          best = score;
+          bestCount = 1;
+        } else if (score > 0 && score === best) {
+          bestCount++;
+        }
+      }
+      if (best > 0 && bestCount > 1) ambiguousKeys.add(key);
+    }
+    if (ambiguousKeys.size > 0) return undefined;
+
     for (const target of missing) {
-      const candidates = Object.keys(provided)
+      const candidates = unmatchedKeys
         .filter((key) => !used.has(key) && valueFitsSchemaType(provided[key], properties[target]))
         .map((key) => ({ key, score: keyMatchScore(key, target) }))
         .filter((entry) => entry.score > 0)
@@ -193,6 +214,15 @@ export function describeToolArgsSchema(parameters: unknown): string {
     return `- ${key}: ${type}（${required.has(key) ? "必填" : "可选"}）`;
   });
   return lines.length > 0 ? lines.join("\n") : "（该工具无参数）";
+}
+
+/**
+ * 自愈预算用尽后对外抛出的最终错误：明确告诉用户 / 编排器「模型反复写错参数」，
+ * 而不是给一句看不出所以然的原始校验异常。保留 cause，便于上层继续识别为参数错误。
+ */
+export function describeToolArgSelfRepairFailure(error: unknown, rounds: number): Error {
+  const detail = error instanceof Error ? error.message : String(error);
+  return new Error(`模型连续 ${rounds} 次提交非法工具参数，自动纠错未成功：${detail}`, { cause: error });
 }
 
 /**

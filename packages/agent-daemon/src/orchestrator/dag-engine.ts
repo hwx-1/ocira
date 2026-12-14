@@ -22,6 +22,7 @@ import { ThinkStreamSplitter } from "../model-pool/think-stream.js";
 import {
   MAX_TOOL_ARG_SELF_REPAIR_ROUNDS,
   buildToolArgSelfRepairMessage,
+  describeToolArgSelfRepairFailure,
   isInvalidToolArgumentsError
 } from "../model-pool/tool-arg-repair.js";
 import { loadBotPrompt } from "../system/bot-store.js";
@@ -665,6 +666,7 @@ ${expertsCatalogText}
                 });
                 continue;
               }
+              if (isInvalidToolArgumentsError(err)) throw describeToolArgSelfRepairFailure(err, toolArgSelfRepairs);
               throw err;
             }
             capture.finishStep();
@@ -1343,6 +1345,7 @@ ${expertsCatalogText}
           this.emitNodeStatus(taskId, node, `\n🔧 [自动纠错 ${toolArgSelfRepairs}/${MAX_TOOL_ARG_SELF_REPAIR_ROUNDS}] 工具参数校验失败，已把校验错误与参数结构回灌给模型，由它自行修正后重试。\n`);
           continue;
         }
+        if (isInvalidToolArgumentsError(err)) throw describeToolArgSelfRepairFailure(err, toolArgSelfRepairs);
         throw err;
       } finally {
         flushBuffers();
