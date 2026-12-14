@@ -83,6 +83,15 @@ function isInside(root: string, real: string): boolean {
 }
 
 /**
+ * 模型常把「主目录」写成点路径（"."、"./"）：统一视为缺省主根，
+ * 否则这类入参会因为「既不是根名也不是根绝对路径」被误判成未知根目录。
+ */
+function isPrimarySelector(selector: string): boolean {
+  const trimmed = selector.trim().replace(/[\\/]+$/, "");
+  return trimmed === "" || trimmed === ".";
+}
+
+/**
  * 多根路径解析（逐根校验，不做「任一命中即放行」的宽松合并）：
  * - root 显式给出（根名或绝对路径）→ 只在该根内解析；
  * - root 缺省且为绝对路径 → 取 realpath 前缀匹配最长的根；
@@ -95,7 +104,8 @@ export function resolveSafePathInRoots(
   targetPath: string
 ): ResolvedPath {
   const entries = listRoots(toRoots(roots));
-  const selector = rootSelector?.trim();
+  const rawSelector = rootSelector?.trim();
+  const selector = rawSelector && !isPrimarySelector(rawSelector) ? rawSelector : undefined;
 
   if (selector) {
     const wanted = fs.existsSync(selector) ? fs.realpathSync(path.resolve(selector)) : path.resolve(selector);

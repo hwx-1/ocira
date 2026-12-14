@@ -2,6 +2,7 @@ import { z } from "zod";
 import type { DagExecutionPlan, DagNodeStatus } from "./dag.js";
 import { TaskModelChoiceSchema, type TaskModelChoice, type TaskModelOption } from "./model-pool.js";
 import type { RemoteRowsChangedEvent, RemoteStreamGapEvent } from "./remote-sync.js";
+import type { GroupBoardProposal, GroupMessageIntent } from "./group-discussion.js";
 
 export const RpcRequestSchema = z.object({
   jsonrpc: z.literal("2.0"),
@@ -169,6 +170,7 @@ export const RpcRequestSchema = z.object({
     "group.members",
     "group.board.list",
     "group.board.create",
+    "group.board.review",
     "group.board.cancel",
     "group.board.delete",
     "worker.list",
@@ -1095,8 +1097,11 @@ export interface GroupMemberStatus {
   updatedAt: number;
 }
 
-/** 群任务板条目状态：open 待认领 → claimed 已认领 → completed / failed / cancelled */
-export type GroupBoardTaskStatus = "open" | "claimed" | "completed" | "failed" | "cancelled";
+/** 手工发布走 open → claimed。讨论结论独立审批和定向派发，永不进入可抢单池。 */
+export type GroupBoardTaskStatus =
+  | "open" | "claimed"
+  | "pending_approval" | "revising" | "approved" | "queued" | "running"
+  | "completed" | "failed" | "cancelled";
 
 /** 任务板条目的阶段性汇报 */
 export interface GroupBoardTaskProgress {
@@ -1115,6 +1120,8 @@ export interface GroupBoardTaskView {
   /** 发布者：user 或 Bot ID */
   publisher: string;
   status: GroupBoardTaskStatus;
+  /** 仅讨论生成的任务有审批方案。 */
+  proposal?: GroupBoardProposal;
   claimedByBotId: string | null;
   /** 认领后绑定的执行任务 ID */
   taskId: string | null;
@@ -1145,6 +1152,7 @@ export interface GroupMessageMeta {
   branch?: string;
   error?: string;
   mode?: "chat" | "task" | "board";
+  intent?: GroupMessageIntent;
   modelId?: string;
   /** 流中断时保留的部分回复，不代表任务完成。 */
   incomplete?: boolean;
@@ -1156,7 +1164,7 @@ export interface GroupMessageMeta {
   };
   /** 任务板卡片：关联条目、动作类型与本条汇报的阶段信息 */
   boardTaskId?: string;
-  boardAction?: "published" | "claimed" | "progress" | "completed" | "failed" | "cancelled";
+  boardAction?: "published" | "claimed" | "progress" | "proposed" | "revising" | "revised" | "approved" | "dispatched" | "completed" | "failed" | "cancelled";
   boardTitle?: string;
   phase?: string;
   percent?: number;

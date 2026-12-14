@@ -10,7 +10,6 @@ import {
   Loader2,
   RefreshCw,
   Search,
-  ShieldCheck,
   Sparkles,
   Terminal
 } from "lucide-react";
@@ -47,9 +46,6 @@ export interface BotModelSelectorProps {
   /** 推理强度（视觉与偏好配置） */
   reasoningEffort?: ReasoningEffort;
   onReasoningEffortChange?: (effort: ReasoningEffort) => void;
-  /** 权限 / 审批策略（显示在弹窗底栏，对齐 Orca 权限栏） */
-  approvalMode?: "manual" | "policy";
-  onApprovalModeChange?: (mode: "manual" | "policy") => void;
   /** 触发器样式：field = 表单下拉框（新建/设置页），compact = 聊天栏紧凑触发器 */
   variant?: "field" | "compact";
   disabled?: boolean;
@@ -235,8 +231,6 @@ export function BotModelSelector({
   autoImportOnSelect = false,
   reasoningEffort = "default",
   onReasoningEffortChange,
-  approvalMode,
-  onApprovalModeChange,
   variant = "field",
   disabled = false,
   align = "left",
@@ -886,26 +880,6 @@ export function BotModelSelector({
               </div>
             </div>
           )}
-        </div>
-      )}
-
-      {/* 底栏：权限策略 */}
-      {approvalMode && onApprovalModeChange && (
-        <div className="flex items-center justify-between gap-2 bg-subtle/55 px-3.5 py-2 text-[11.5px]">
-          <span className="text-fg-faint">{isEn ? "Permissions" : "权限"}</span>
-          <button
-            type="button"
-            onClick={() => onApprovalModeChange(approvalMode === "manual" ? "policy" : "manual")}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-surface px-2.5 py-1 text-[11.5px] font-medium text-fg transition-colors hover:bg-hover"
-          >
-            <ShieldCheck size={12} className={approvalMode === "manual" ? "text-green" : "text-amber"} />
-            <span>
-              {approvalMode === "manual"
-                ? isEn ? "Manual approval" : "人工审批（推荐）"
-                : isEn ? "Follow workspace policy" : "与聊天相同 · 全局策略"}
-            </span>
-            <ChevronDown size={11} className="text-fg-faint" />
-          </button>
         </div>
       )}
     </div>,

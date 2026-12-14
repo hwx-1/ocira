@@ -11,6 +11,7 @@ import { z } from "zod";
 import {
   AUTH_RPC_ERRORS,
   ChatSendInputSchema,
+  DEFAULT_GENERAL_EXPERT_ID,
   NOT_IMPLEMENTED_RPC_ERROR,
   REMOTE_ERRORS,
   RpcRequestSchema,
@@ -920,7 +921,7 @@ export class DaemonControlHub {
       projectPath: request.projectPath,
       prompt: request.prompt,
       effectivePrompt: request.effectivePrompt,
-      expertId: request.bot.expert_id,
+      expertId: request.bot.expert_id ?? undefined,
       modelSelection,
       requirePlanApproval: request.requireApproval,
       hasUntrustedEvent: request.hasUntrustedEvent === true,
@@ -1013,7 +1014,7 @@ export class DaemonControlHub {
       prompt: input.prompt,
       effectivePrompt,
       skillPrompt: summonedSkills.prompt,
-      expertId: bot.expert_id,
+      expertId: bot.expert_id ?? undefined,
       modelSelection: modelPool.selectBotModel(bot.preferred_model_id),
       requirePlanApproval: bot.approval_mode === "manual",
       hasUntrustedEvent
@@ -1778,7 +1779,7 @@ export class DaemonControlHub {
             const messages: CoreMessage[] = [...groupHistory, { role: "user", content: userPrompt }];
             const startStream = (continuationMessages: CoreMessage[]) => modelPool.streamWithFallback({
               traceId: `grpchat_${randomUUID().slice(0, 8)}`,
-              expertId: freshBot.expert_id,
+              expertId: freshBot.expert_id ?? DEFAULT_GENERAL_EXPERT_ID,
               tier: "fast",
               ...modelPool.selectBotModel(freshBot.preferred_model_id),
               ...(routedEndpointId ? { endpointId: routedEndpointId, logicalModelId: routedModelId, preferredModelId: routedModelId, source: undefined, actualModelName: undefined, strict: true } : {}),
@@ -2910,13 +2911,12 @@ export class DaemonControlHub {
             const name = String(params.name || template?.name || "").trim();
             if (!name) throw new Error("机器人名称不能为空");
             const availableExperts = expertRegistry.listExperts();
-            const requestedExpertId = String(params.expertId || template?.expertId || "");
-            const expertId = availableExperts.some((e) => e.id === requestedExpertId)
+            // 模板不再绑定专家：只有调用方显式传 expertId 才绑定，且必须命中内置专家
+            const requestedExpertId = String(params.expertId || "").trim();
+            const expertId = requestedExpertId && availableExperts.some((e) => e.id === requestedExpertId)
               ? requestedExpertId
-              : template && availableExperts.some((e) => e.id === template.expertId)
-                ? template.expertId
-                : "";
-            if (!expertId) throw new Error(`专家不存在: ${requestedExpertId}`);
+              : "";
+            if (requestedExpertId && !expertId) throw new Error(`专家不存在: ${requestedExpertId}`);
             const botId = `bot_${randomUUID().slice(0, 8)}`;
             const directory = defaultBotDirectory(botId);
             const watches = params.watches !== undefined ? String(params.watches).trim() : undefined;
@@ -4305,7 +4305,7 @@ export class DaemonControlHub {
             const workspace = String(params.workspace || "").trim() || os.homedir();
             const summonedBot = params.botId ? this.requireBot(String(params.botId)) : undefined;
             if (summonedBot && !summonedBot.enabled) throw new Error("Bot 已暂停，请先启用");
-            const expertId = params.expertId ? String(params.expertId) : summonedBot?.expert_id;
+            const expertId = params.expertId ? String(params.expertId) : summonedBot?.expert_id ?? undefined;
             const skillIds = this.parseSkillIds(params.skillIds);
             const isolation = params.isolation === "worktree" ? "worktree" : "local";
             const attachmentIds = parseTaskAttachmentIds(params.attachmentIds);
@@ -4436,7 +4436,7 @@ export class DaemonControlHub {
               if (followUpMode === "interrupt") {
                 throw new Error("请等待本轮完成，或在设置中更改执行中的追问行为");
               }
-              const expertId = params.expertId ? String(params.expertId) : summonedBot?.expert_id;
+              const expertId = params.expertId ? String(params.expertId) : summonedBot?.expert_id ?? undefined;
               const attachmentIds = parseTaskAttachmentIds(params.attachmentIds);
               const modelChoice = params.modelChoice !== undefined ? TaskModelChoiceSchema.parse(params.modelChoice) : undefined;
               const queued = daemonDb.enqueueFollowUp(taskId, {
@@ -4465,7 +4465,7 @@ export class DaemonControlHub {
             if (task.isolation === "worktree" && (!task.worktreePath || !fs.existsSync(task.worktreePath))) {
               throw new Error("隔离工作树目录已不存在（可能被手动清理），请新建任务");
             }
-            const expertId = params.expertId ? String(params.expertId) : summonedBot?.expert_id;
+            const expertId = params.expertId ? String(params.expertId) : summonedBot?.expert_id ?? undefined;
             const attachmentIds = parseTaskAttachmentIds(params.attachmentIds);
             const modelChoice = params.modelChoice !== undefined
               ? TaskModelChoiceSchema.parse(params.modelChoice)
@@ -5581,7 +5581,7 @@ export class DaemonControlHub {
           prompt: `[${bot.name}] ${content}`,
           effectivePrompt,
           skillPrompt,
-          expertId: bot.expert_id,
+          expertId: bot.expert_id ?? undefined,
           modelSelection: modelPool.selectBotModel(bot.preferred_model_id)
         });
         dispatches.push({ botId: bot.id, botName: bot.name, workerId: dispatched.workerId, taskId: dispatched.taskId, status: dispatched.status });

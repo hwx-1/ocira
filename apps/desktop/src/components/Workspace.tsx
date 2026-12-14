@@ -594,7 +594,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
     const inline = resolveInlineSummons(rawText, { bots: collab.bots, skills: ws.skills });
     const effectiveBotId = turnBotId || inline.bot?.id || undefined;
     const effectiveSkillIds = [...new Set([...turnSkillIds, ...inline.skills.map((skill) => skill.id)])];
-    const effectiveExpertId = expertId || "";
+    const effectiveExpertId = effectiveBotId ? undefined : expertId || undefined;
     const text = inline.bot || inline.skills.length > 0 ? inline.cleanedText : rawText;
     setSubmitting(true);
     setSubmitError(null);
@@ -1076,14 +1076,14 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
           automations={collab.automations}
           botRuns={collab.botRuns}
           projects={ws.projects}
-          experts={ws.experts.filter((expert) => expert.enabled)}
+          experts={ws.experts}
           models={ws.models}
           taskModels={ws.taskModels}
           collab={collab}
           initialBotId={manageBotId}
           onClose={() => setPanel(null)}
           onRefresh={async () => {
-            await Promise.all([collab.refreshBots(), collab.refreshAutomations(), collab.refreshBotRuns(), ws.refreshModels()]);
+            await Promise.all([collab.refreshBots(), collab.refreshAutomations(), collab.refreshBotRuns(), ws.refreshModels(), ws.refreshExperts()]);
           }}
           onOpenChat={openBotChat}
           onOpenTask={openBotTask}
@@ -1096,7 +1096,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
           templates={collab.botTemplates}
           loadingTemplates={false}
           initialMode={quickCreateBotMode}
-          experts={ws.experts.filter((expert) => expert.enabled)}
+          experts={ws.experts}
           models={ws.models}
           taskModels={ws.taskModels}
           projects={ws.projects}

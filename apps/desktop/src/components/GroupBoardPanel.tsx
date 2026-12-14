@@ -7,6 +7,11 @@ import { chatScrollColumn } from "../lib/layout-column";
 const STATUS_LABEL: Record<GroupBoardTaskView["status"], string> = {
   open: "待认领",
   claimed: "已认领",
+  pending_approval: "待审批",
+  revising: "修订中",
+  approved: "已通过",
+  queued: "排队中",
+  running: "执行中",
   completed: "已完成",
   failed: "失败",
   cancelled: "已取消"
@@ -15,6 +20,11 @@ const STATUS_LABEL: Record<GroupBoardTaskView["status"], string> = {
 const STATUS_CHIP: Record<GroupBoardTaskView["status"], string> = {
   open: "bg-active text-fg-muted",
   claimed: "bg-blue/10 text-blue",
+  pending_approval: "bg-amber-bg text-amber",
+  revising: "bg-amber-bg text-amber",
+  approved: "bg-green-bg text-green",
+  queued: "bg-active text-fg-muted",
+  running: "bg-blue/10 text-blue",
   completed: "bg-green-bg text-green",
   failed: "bg-red-bg text-red",
   cancelled: "bg-active text-fg-faint"

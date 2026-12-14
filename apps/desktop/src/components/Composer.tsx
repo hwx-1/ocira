@@ -619,70 +619,72 @@ export function Composer(props: ComposerProps) {
             )}
           </Picker>
         )}
-        <div className="inline-flex items-center gap-0.5">
-          <Picker
-            variant="chip"
-            icon={<Bot size={13} className={expertId ? "text-amber" : undefined} />}
-            label={expertLabel}
-            title={expertId ? `已绑定专家：${expertLabel}（点击切换）` : "默认通用助手（点击绑定专家；输入 @ 召唤 Bot，输入 / 召唤 Skill）"}
-            menuClassName="w-[360px] max-w-[calc(100vw-32px)]"
-          >
-            {(close) => (
-              <>
-                <div className="sticky top-0 z-10 bg-surface px-1 pb-1.5">
-                  <input
-                    autoFocus
-                    value={expertQuery}
-                    onChange={(e) => setExpertQuery(e.target.value)}
-                    placeholder="搜索专家、领域或技能"
-                    className="h-8 w-full rounded-lg bg-subtle px-2.5 text-xs text-fg outline-none focus:bg-hover/60"
-                  />
-                </div>
-                <MenuItem
-                  primary="默认助手（不调用专家）"
-                  sub="标准通用模式，不注入专家库；输入 @ 可召唤 Bot，输入 / 可召唤本机 Skill"
-                  selected={!expertId}
-                  icon={<Sparkles size={13} className="text-fg-muted" />}
-                  onClick={() => {
-                    onExpertChange("");
-                    setExpertQuery("");
-                    close();
-                  }}
-                />
-                {expertGroups.map((group) => (
-                  <div key={group.domain}>
-                    <div className="px-2 pb-0.5 pt-2 text-[10.5px] font-semibold tracking-wide text-fg-faint">{group.label}</div>
-                    {group.experts.map((ex) => (
-                      <MenuItem
-                        key={ex.id}
-                        primary={ex.name}
-                        sub={ex.skills.slice(0, 3).join(" · ") || ex.description}
-                        selected={ex.id === expertId}
-                        onClick={() => {
-                          onExpertChange(ex.id);
-                          setExpertQuery("");
-                          close();
-                        }}
-                      />
-                    ))}
-                  </div>
-                ))}
-                {expertGroups.length === 0 && <div className="px-2 py-4 text-center text-[11.5px] text-fg-faint">没有匹配的专家</div>}
-              </>
-            )}
-          </Picker>
-          {expertId && (
-            <button
-              type="button"
-              className="flex h-6 w-6 items-center justify-center rounded-full text-fg-faint hover:bg-hover hover:text-fg"
-              title="退出专家模式，恢复默认助手"
-              aria-label="退出专家模式"
-              onClick={() => onExpertChange("")}
+        {!turnBot && (
+          <div className="inline-flex items-center gap-0.5">
+            <Picker
+              variant="chip"
+              icon={<Bot size={13} className={expertId ? "text-amber" : undefined} />}
+              label={expertLabel}
+              title={expertId ? `已绑定专家：${expertLabel}（点击切换）` : "默认通用助手（点击绑定专家；输入 @ 召唤 Bot，输入 / 召唤 Skill）"}
+              menuClassName="w-[360px] max-w-[calc(100vw-32px)]"
             >
-              <X size={12} />
-            </button>
-          )}
-        </div>
+              {(close) => (
+                <>
+                  <div className="sticky top-0 z-10 bg-surface px-1 pb-1.5">
+                    <input
+                      autoFocus
+                      value={expertQuery}
+                      onChange={(e) => setExpertQuery(e.target.value)}
+                      placeholder="搜索专家、领域或技能"
+                      className="h-8 w-full rounded-lg bg-subtle px-2.5 text-xs text-fg outline-none focus:bg-hover/60"
+                    />
+                  </div>
+                  <MenuItem
+                    primary="默认助手（不调用专家）"
+                    sub="标准通用模式，不注入专家库；输入 @ 可召唤 Bot，输入 / 可召唤本机 Skill"
+                    selected={!expertId}
+                    icon={<Sparkles size={13} className="text-fg-muted" />}
+                    onClick={() => {
+                      onExpertChange("");
+                      setExpertQuery("");
+                      close();
+                    }}
+                  />
+                  {expertGroups.map((group) => (
+                    <div key={group.domain}>
+                      <div className="px-2 pb-0.5 pt-2 text-[10.5px] font-semibold tracking-wide text-fg-faint">{group.label}</div>
+                      {group.experts.map((ex) => (
+                        <MenuItem
+                          key={ex.id}
+                          primary={ex.name}
+                          sub={ex.skills.slice(0, 3).join(" · ") || ex.description}
+                          selected={ex.id === expertId}
+                          onClick={() => {
+                            onExpertChange(ex.id);
+                            setExpertQuery("");
+                            close();
+                          }}
+                        />
+                      ))}
+                    </div>
+                  ))}
+                  {expertGroups.length === 0 && <div className="px-2 py-4 text-center text-[11.5px] text-fg-faint">没有匹配的专家</div>}
+                </>
+              )}
+            </Picker>
+            {expertId && (
+              <button
+                type="button"
+                className="flex h-6 w-6 items-center justify-center rounded-full text-fg-faint hover:bg-hover hover:text-fg"
+                title="退出专家模式，恢复默认助手"
+                aria-label="退出专家模式"
+                onClick={() => onExpertChange("")}
+              >
+                <X size={12} />
+              </button>
+            )}
+          </div>
+        )}
         {turnBot && (
           <TurnBotBadge bot={turnBot} onClear={() => onTurnBotChange?.("")} />
         )}
