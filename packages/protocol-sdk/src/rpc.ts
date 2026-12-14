@@ -18,6 +18,7 @@ export const RpcRequestSchema = z.object({
     "task.archive",
     "task.unarchive",
     "task.rename",
+    "task.recallTurn",
     "task.setPlanApproval",
     "task.followUp.list",
     "task.followUp.update",

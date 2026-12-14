@@ -1120,6 +1120,19 @@ export class DaemonControlHub {
     }
   }
 
+  /**
+   * 撤回某一轮对话：写入可回放的撤回事件，客户端据此隐藏该轮（含）之后的全部内容。
+   * 不物理删除事件，保证断线重连 / 重新打开会话后撤回状态仍然生效（不会「复活」）。
+   */
+  public recallTaskRound(taskId: string, rawRound: unknown): { taskId: string; round: number } {
+    const task = daemonDb.getTask(taskId);
+    if (!task) throw new Error(`任务不存在: ${taskId}`);
+    const round = Number(rawRound);
+    if (!Number.isInteger(round) || round < 1 || round > 999) throw new Error("撤回的对话轮次非法");
+    this.broadcast({ type: "task.round_recalled", taskId, round, timestamp: Date.now() });
+    return { taskId, round };
+  }
+
   /** 合并 250ms 内的任务行变化，下发一条 remote.rows_changed（只是提示，权威仍是快照行） */
   private scheduleRowsChanged(taskId: string, removed: boolean) {
     if (removed) this.pendingRemovedIds.add(taskId);
@@ -3992,6 +4005,9 @@ export class DaemonControlHub {
             historySync.poke();
             this.broadcast({ type: "task.renamed", taskId, title });
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { taskId, title } }));
+          } else if (method === "task.recallTurn") {
+            const result = this.recallTaskRound(String(params.taskId || ""), params.round);
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result }));
           } else if (method === "task.setPlanApproval") {
             const taskId = String(params.taskId || "");
             const task = daemonDb.getTask(taskId);

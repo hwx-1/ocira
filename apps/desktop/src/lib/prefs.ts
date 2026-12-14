@@ -67,6 +67,10 @@ export interface DesktopPrefs extends ThemePalette {
   voiceDictionary: string[];
   /** 最近录音（本地保留最近 20 条） */
   voiceRecent: VoiceRecording[];
+  /** 上次使用的对话模型（新会话默认沿用；空 = 自动路由） */
+  lastChatModelId: string;
+  /** 上次使用的任务模型（新任务默认沿用；空 = 自动路由） */
+  lastTaskModelId: string;
 }
 
 export const DEFAULT_PREFS: DesktopPrefs = {
@@ -103,7 +107,9 @@ export const DEFAULT_PREFS: DesktopPrefs = {
   voiceHotkey: "Mod+Alt+V",
   voiceMode: "hold",
   voiceDictionary: [],
-  voiceRecent: []
+  voiceRecent: [],
+  lastChatModelId: "",
+  lastTaskModelId: ""
 };
 
 const KEY = "myagent.desktop.prefs";
@@ -243,6 +249,30 @@ function readableAccentText(hex: string): string {
 }
 /** 与 Workspace 共用的默认隔离键：设置页修改后新会话立即沿用 */
 export const ISOLATION_STORAGE_KEY = "myagent.desktop.isolation";
+
+/** 记住上次使用模型的场景：对话（chat）与任务（task）各有独立模型池 */
+export type LastModelScope = "chat" | "task";
+
+const LAST_MODEL_KEYS: Record<LastModelScope, "lastChatModelId" | "lastTaskModelId"> = {
+  chat: "lastChatModelId",
+  task: "lastTaskModelId"
+};
+
+/** 读取上次使用过的模型 id：新对话 / 新任务默认沿用它，不必每次重新切换模型 */
+export function loadLastModel(scope: LastModelScope): string {
+  const value = loadPrefs()[LAST_MODEL_KEYS[scope]];
+  return typeof value === "string" ? value : "";
+}
+
+/** 记住本次选用的模型（空字符串表示用户显式选择了自动路由） */
+export function rememberLastModel(scope: LastModelScope, modelId: string) {
+  const key = LAST_MODEL_KEYS[scope];
+  const current = loadPrefs();
+  const next = modelId ?? "";
+  if ((current[key] ?? "") === next) return;
+  // 只写盘，不广播：该值只在新建对话 / 新建任务时读取，避免无谓的全局重渲染
+  savePrefs({ ...current, [key]: next });
+}
 
 export function loadPrefs(): DesktopPrefs {
   try {
