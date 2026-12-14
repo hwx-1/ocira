@@ -37,7 +37,9 @@ import {
   baseName,
   getNodeResultText,
   isSystemNodeId,
+  swarmForRound,
   type ApprovalItem,
+  type EphemeralSwarmView,
   type NodeState,
   type NodeStep,
   type TaskDetail,
@@ -87,6 +89,7 @@ interface TaskThreadProps {
 
 interface TurnGroup {
   key: string;
+  /** 对话轮次序号（首轮 = 1，每次跟进 +1），用于按轮次归属协同面板等轮内状态 */
   round: number;
   prompt: string;
   attachmentIds: string[];
@@ -295,6 +298,9 @@ export function TaskThread(props: TaskThreadProps) {
   const handleScroll = () => {
     const el = scrollRef.current;
     if (!el) return;
+    // 容器被 display:none 隐藏时布局盒不存在（clientHeight 为 0），此时浏览器归零 scrollTop 触发的
+    // 滚动事件不代表用户上滑，忽略它以免把锚点覆盖成「顶部」
+    if (el.clientHeight === 0) return;
     // 切换会话后的首次加载期间强制贴底，忽略内容撑高触发的滚动事件，避免误判为「用户上滑」
     if (forceBottomRef.current) return;
     pinnedRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < SCROLL_PIN_THRESHOLD_PX;
@@ -331,7 +337,10 @@ export function TaskThread(props: TaskThreadProps) {
    * 「N 条新消息 / 回到最新消息」悬浮按钮：本组件自己的贴底跟随（pinnedRef +
    * useLayoutEffect）保持不变，这里只统计用户离开底部后的新增条目并浮出按钮。
    */
-  const visibleTurnCount = turns.filter((turn) => !recalledKeys.has(turn.key)).length;
+  // 撤回的轮次不再参与展示（同时作为「本轮」判定的基准，避免已撤回轮次的残留继续显示）
+  const visibleTurns = useMemo(() => turns.filter((turn) => !recalledKeys.has(turn.key)), [turns, recalledKeys]);
+  const currentRoundItems = visibleTurns[visibleTurns.length - 1]?.items ?? [];
+  const visibleTurnCount = visibleTurns.length;
   const jump = useJumpToLatest({
     ref: scrollRef,
     count: visibleTurnCount + (detail?.items?.length ?? 0),
@@ -469,35 +478,31 @@ export function TaskThread(props: TaskThreadProps) {
             <div
               className={`${chatScrollColumn(changesOpen)} flex flex-col gap-6 px-5 pt-5 pb-10 transition-[max-width] duration-200`}
             >
-              {turns
-                .filter((turn) => !recalledKeys.has(turn.key))
-                .map((turn, idx, visibleTurns) => (
-                  <TurnSection
-                    key={`${task.id}_${turn.key}`}
-                    turn={turn}
-                    isFirstTurn={idx === 0}
-                    isLastTurn={idx === visibleTurns.length - 1}
-                    task={task}
-                    detail={detail}
-                    expertName={expertName}
-                    pendingIds={pendingIds}
-                    approvalBusy={approvalBusy}
-                    fileStats={fileStats}
-                    attachmentPreviews={attachmentPreviews}
-                    onPreviewImage={setLightboxImage}
-                    onEditPrompt={onEditPrompt}
-                    onRecallTurn={(turnKey, wasRunning) => {
-                      if (wasRunning) onCancelRunning?.();
-                      setRecalledKeys((prev) => new Set(prev).add(turnKey));
-                    }}
-                    onResolve={onResolve}
-                    onOpenChanges={onOpenChanges}
-                    onOpenVisual={openVisualForNode}
-                  />
-                ))}
-              {detail?.swarm && (detail.swarm.agents.length > 0 || detail.swarm.tasks.length > 0) && (
-                <EphemeralSwarmCard swarm={detail.swarm} />
-              )}
+              {visibleTurns.map((turn, idx) => (
+                <TurnSection
+                  key={`${task.id}_${turn.key}`}
+                  turn={turn}
+                  isFirstTurn={idx === 0}
+                  isLastTurn={idx === visibleTurns.length - 1}
+                  task={task}
+                  detail={detail}
+                  swarm={swarmForRound(detail?.swarm, turn.round)}
+                  expertName={expertName}
+                  pendingIds={pendingIds}
+                  approvalBusy={approvalBusy}
+                  fileStats={fileStats}
+                  attachmentPreviews={attachmentPreviews}
+                  onPreviewImage={setLightboxImage}
+                  onEditPrompt={onEditPrompt}
+                  onRecallTurn={(turnKey, wasRunning) => {
+                    if (wasRunning) onCancelRunning?.();
+                    setRecalledKeys((prev) => new Set(prev).add(turnKey));
+                  }}
+                  onResolve={onResolve}
+                  onOpenChanges={onOpenChanges}
+                  onOpenVisual={openVisualForNode}
+                />
+              ))}
               {/* 仅在对话完成后，在对话流末尾自然展示本次对话的修改文件汇总（去边框轻色块） */}
               {isTaskFinished && fileStats.length > 0 && (
                 <EditedFilesSummaryCard
@@ -555,6 +560,7 @@ export function TaskThread(props: TaskThreadProps) {
           <LiveActivityDock
             task={task}
             detail={detail}
+            items={currentRoundItems}
             onOpenChanges={() => onOpenChanges()}
             onOpenVisual={openVisualForNode}
           />
@@ -609,6 +615,7 @@ function TurnSection({
   isLastTurn,
   task,
   detail,
+  swarm,
   expertName,
   pendingIds,
   approvalBusy,
@@ -626,6 +633,8 @@ function TurnSection({
   isLastTurn: boolean;
   task: TaskSummary;
   detail: TaskDetail | undefined;
+  /** 本轮真正用到的临时多 Agent 协同视图；本轮没用则为空 */
+  swarm?: EphemeralSwarmView;
   expertName: (id: string) => string;
   pendingIds: Set<string>;
   approvalBusy: Record<string, "approve" | "reject">;
@@ -930,6 +939,11 @@ function TurnSection({
           />
           {processOpen && <div className="thread-enter pb-1">{flow}</div>}
         </div>
+      )}
+
+      {/* 本轮用了临时多 Agent 协同才出现；本轮没用就不出现，历史轮次留在各自那一轮里回看 */}
+      {swarm && (swarm.agents.length > 0 || swarm.tasks.length > 0) && (
+        <EphemeralSwarmCard swarm={swarm} />
       )}
 
       {/* 待人工审批卡片：始终暴露在主对话流中 */}

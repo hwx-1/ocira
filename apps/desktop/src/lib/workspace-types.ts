@@ -241,6 +241,8 @@ export interface EphemeralAgentView {
   depth: number;
   capabilities: string[];
   status: "idle" | "busy" | "destroyed";
+  /** 创建该 Agent 的对话轮次（首轮 = 1，每次跟进 +1） */
+  round?: number;
 }
 
 export interface EphemeralProgressView {
@@ -261,6 +263,8 @@ export interface EphemeralBoardTaskView {
   progress: EphemeralProgressView[];
   outputSummary?: string;
   error?: string;
+  /** 发布该任务板的对话轮次（首轮 = 1，每次跟进 +1） */
+  round?: number;
 }
 
 export interface EphemeralSwarmView {
@@ -269,6 +273,8 @@ export interface EphemeralSwarmView {
   destroyed: boolean;
   destroyedCount: number;
   destroyReason?: string;
+  /** 自动销毁发生的对话轮次 */
+  destroyedRound?: number;
 }
 
 export interface ComputerActionEntry {
@@ -332,6 +338,40 @@ function correctStepText(steps: NodeStep[], removeChars: number, text: string): 
     text = "";
   }
   return next;
+}
+
+/** 当前对话轮次：首轮 = 1，之后每一条 follow_up 增一轮（与时间线分轮完全一致） */
+function currentRound(detail: TaskDetail): number {
+  let round = 1;
+  for (const item of detail.items) if (item.kind === "follow_up") round += 1;
+  return round;
+}
+
+/**
+ * 按对话轮次裁剪协同视图：只保留本轮真正用到的临时 Agent / 任务板条目。
+ * 本轮既没创建 Agent 也没发布任务时返回 undefined —— 新一轮对话不该残留上一轮的协同卡片。
+ */
+export function swarmForRound(swarm: EphemeralSwarmView | undefined, round: number): EphemeralSwarmView | undefined {
+  if (!swarm) return undefined;
+  const tasks = swarm.tasks.filter((t) => (t.round ?? 1) === round);
+  // 上一轮创建的 Agent 若被本轮任务认领/派活，仍可能参与本轮，一并保留
+  const involved = new Set<string>();
+  for (const task of tasks) {
+    if (task.publisherAgentId) involved.add(task.publisherAgentId);
+    if (task.claimedByAgentId) involved.add(task.claimedByAgentId);
+  }
+  const agents = swarm.agents.filter((a) => (a.round ?? 1) === round || involved.has(a.id));
+  if (agents.length === 0 && tasks.length === 0) return undefined;
+  const destroyedHere = swarm.destroyed && (swarm.destroyedRound ?? 1) === round;
+  return {
+    ...swarm,
+    agents,
+    tasks,
+    destroyed: destroyedHere,
+    destroyedCount: destroyedHere
+      ? agents.filter((a) => a.status === "destroyed").length
+      : swarm.destroyedCount
+  };
 }
 
 /** 将单条 Daemon 事件归并进任务详情（回放与实时共用同一 reducer，按 seq 去重） */
@@ -449,7 +489,8 @@ export function applyTaskEvent(detail: TaskDetail, ev: Record<string, unknown>):
               parentAgentId: String(ev.parentAgentId ?? ""),
               depth: Number(ev.depth ?? 1),
               capabilities: Array.isArray(ev.capabilities) ? ev.capabilities.map(String) : [],
-              status: "idle"
+              status: "idle",
+              round: currentRound(next)
             }
           ]
         };
@@ -471,7 +512,8 @@ export function applyTaskEvent(detail: TaskDetail, ev: Record<string, unknown>):
               assigneeAgentId: typeof ev.assigneeAgentId === "string" ? ev.assigneeAgentId : undefined,
               dependsOn: Array.isArray(ev.dependsOn) ? ev.dependsOn.map(String) : [],
               status: "open",
-              progress: []
+              progress: [],
+              round: currentRound(next)
             }
           ]
         };
@@ -553,7 +595,8 @@ export function applyTaskEvent(detail: TaskDetail, ev: Record<string, unknown>):
         agents: cur.agents.map((a) => ({ ...a, status: "destroyed" })),
         destroyed: true,
         destroyedCount: Number(ev.destroyedCount ?? cur.agents.length),
-        destroyReason: typeof ev.reason === "string" ? ev.reason : undefined
+        destroyReason: typeof ev.reason === "string" ? ev.reason : undefined,
+        destroyedRound: currentRound(next)
       };
       break;
     }

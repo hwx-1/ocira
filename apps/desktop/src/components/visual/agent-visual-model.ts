@@ -65,6 +65,20 @@ export function getAgentAccent(agentId: string): AgentAccent {
   return AGENT_ACCENTS[hash % AGENT_ACCENTS.length];
 }
 
+/**
+ * 续跑轮次的节点 ID 形如 r2_step_1；自动修复 / 复测节点会把轮次标记包在中间
+ * （fix_r2_step_1ab12、reverifyr2_step_1_ab12），因此在整串里查找；无标记视为第 1 轮。
+ */
+const ROUND_NODE_RE = /r(\d+)_/;
+
+/** 解析节点所属的对话轮次（首轮 = 1，每次跟进 +1） */
+export function nodeRoundOf(nodeId: string): number {
+  const matched = ROUND_NODE_RE.exec(nodeId);
+  if (!matched) return 1;
+  const round = Number(matched[1]);
+  return Number.isFinite(round) && round >= 1 ? round : 1;
+}
+
 export interface VisualNodeItem {
   node: NodeState;
   nodeId: string;
@@ -73,6 +87,8 @@ export interface VisualNodeItem {
   agentName: string;
   agentAccent: AgentAccent;
   status: DagNodeStatus;
+  /** 所属对话轮次（首轮 = 1） */
+  round: number;
   stage: number;
   row: number;
   dependsOn: string[];
@@ -115,9 +131,21 @@ export interface AgentLane {
   latestActivity: string;
 }
 
+/** 画布上的一列阶段：归属于某一对话轮次，同一轮内保持拓扑顺序 */
+export interface VisualStage {
+  /** 所属对话轮次 */
+  round: number;
+  /** 该轮内的阶段序号（0 起） */
+  indexInRound: number;
+  nodes: VisualNodeItem[];
+}
+
 export interface VisualOverview {
   goalSummary: string;
-  stages: VisualNodeItem[][];
+  /** 阶段列：最新轮次在最前（顶部/最左），同一轮内按拓扑顺序递增 */
+  stages: VisualStage[];
+  /** 出现过节点的轮次（倒序，最新在前） */
+  rounds: number[];
   nodes: VisualNodeItem[];
   nodeMap: Record<string, VisualNodeItem>;
   edges: VisualEdge[];
@@ -221,16 +249,32 @@ export function buildTaskVisualOverview(
     return stage;
   };
 
-  const stageBuckets = new Map<number, NodeState[]>();
+  // 按「轮次 + 阶段」分桶：轮次之间没有依赖，续跑轮次的节点会各自落在本轮的阶段里
+  const stageBuckets = new Map<number, Map<number, NodeState[]>>();
   for (const n of orderedNodes) {
+    const round = nodeRoundOf(n.nodeId);
     const st = computeStage(n.nodeId);
-    const bucket = stageBuckets.get(st) ?? [];
+    const roundBuckets = stageBuckets.get(round) ?? new Map<number, NodeState[]>();
+    const bucket = roundBuckets.get(st) ?? [];
     bucket.push(n);
-    stageBuckets.set(st, bucket);
+    roundBuckets.set(st, bucket);
+    stageBuckets.set(round, roundBuckets);
   }
 
-  const maxStage = stageBuckets.size > 0 ? Math.max(...stageBuckets.keys()) : -1;
-  const stages: VisualNodeItem[][] = [];
+  // 最新轮次排在最前（画布最左/顶部），同一轮内阶段按拓扑顺序递增
+  const rounds = [...stageBuckets.keys()].sort((a, b) => b - a);
+  const stagePlan: Array<{ round: number; stage: number; indexInRound: number; nodes: NodeState[] }> = [];
+  for (const round of rounds) {
+    const roundBuckets = stageBuckets.get(round);
+    if (!roundBuckets) continue;
+    [...roundBuckets.keys()]
+      .sort((a, b) => a - b)
+      .forEach((stage, indexInRound) => {
+        stagePlan.push({ round, stage, indexInRound, nodes: roundBuckets.get(stage) ?? [] });
+      });
+  }
+
+  const stages: VisualStage[] = [];
   const nodeMap: Record<string, VisualNodeItem> = {};
   const visualNodes: VisualNodeItem[] = [];
 
@@ -240,9 +284,8 @@ export function buildTaskVisualOverview(
     taskStatus === "cancelled" ||
     taskStatus === "interrupted";
 
-  for (let s = 0; s <= maxStage; s++) {
-    const bucket = stageBuckets.get(s) ?? [];
-    const stageItems: VisualNodeItem[] = bucket.map((n, rowIdx) => {
+  for (const { round, stage, indexInRound, nodes } of stagePlan) {
+    const stageItems: VisualNodeItem[] = nodes.map((n, rowIdx) => {
       const exp = expertMap.get(n.expertId);
       const agentName = exp?.name ?? (n.expertId || "主控 Agent");
       // 任务本身已处于终态（如已完成/中断/取消或历史事件被裁剪）时，不允许子节点继续显示「执行中」
@@ -259,7 +302,8 @@ export function buildTaskVisualOverview(
         agentName,
         agentAccent: getAgentAccent(n.expertId || "default-agent"),
         status: effectiveStatus,
-        stage: s,
+        round,
+        stage,
         row: rowIdx,
         dependsOn: rawDeps.get(n.nodeId) ?? [],
         dependents: dependentsMap.get(n.nodeId) ?? [],
@@ -274,7 +318,7 @@ export function buildTaskVisualOverview(
       visualNodes.push(item);
       return item;
     });
-    if (stageItems.length > 0) stages.push(stageItems);
+    if (stageItems.length > 0) stages.push({ round, indexInRound, nodes: stageItems });
   }
 
   // 构建依赖连线
@@ -304,7 +348,7 @@ export function buildTaskVisualOverview(
     }
   }
 
-  // 按 Agent 聚合认领任务
+  // 按 Agent 聚合认领任务：同一 Agent 内最新轮次排前，Agent 之间也按最新轮次倒序（稳定排序）
   const agentOrder: string[] = [];
   const agentTasks = new Map<string, VisualNodeItem[]>();
   for (const item of visualNodes) {
@@ -315,8 +359,21 @@ export function buildTaskVisualOverview(
     agentTasks.get(item.expertId)!.push(item);
   }
 
-  const agents: AgentLane[] = agentOrder.map((expertId) => {
-    const tasks = agentTasks.get(expertId) ?? [];
+  const sortedAgentOrder = agentOrder
+    .map((expertId, index) => {
+      const tasks = agentTasks.get(expertId) ?? [];
+      return {
+        expertId,
+        index,
+        latestRound: tasks.reduce((max, t) => Math.max(max, t.round), 1)
+      };
+    })
+    .sort((a, b) => b.latestRound - a.latestRound || a.index - b.index)
+    .map((entry) => entry.expertId);
+
+  const agents: AgentLane[] = sortedAgentOrder.map((expertId) => {
+    // 最新轮次的任务置顶展示（同轮内保持计划顺序）
+    const tasks = [...(agentTasks.get(expertId) ?? [])].sort((a, b) => b.round - a.round);
     const exp = expertMap.get(expertId);
     const completedCount = tasks.filter((t) => t.status === "completed").length;
     const runningCount = tasks.filter((t) => t.status === "running").length;
@@ -330,7 +387,7 @@ export function buildTaskVisualOverview(
       tasks.find((t) => t.status === "waiting_approval") ??
       tasks.find((t) => t.status === "running") ??
       tasks.find((t) => t.status === "failed") ??
-      tasks[tasks.length - 1] ??
+      tasks[0] ??
       null;
     const latestActivity =
       activeTask?.latestPhase ||
@@ -385,6 +442,7 @@ export function buildTaskVisualOverview(
   return {
     goalSummary,
     stages,
+    rounds,
     nodes: visualNodes,
     nodeMap,
     edges,

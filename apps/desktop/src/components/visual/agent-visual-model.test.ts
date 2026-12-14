@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { ExpertConfig } from "@myagent/protocol-sdk";
 import { applyTaskEvent, emptyDetail } from "../../lib/workspace-types";
-import { buildGroupVisualAgents, buildTaskVisualOverview, formatNodeDuration } from "./agent-visual-model";
+import { buildGroupVisualAgents, buildTaskVisualOverview, formatNodeDuration, nodeRoundOf } from "./agent-visual-model";
 import { formatActionLabel, formatAppLabel } from "./ComputerUseMiniWindow";
 
 const EXPERT_BASE = {
@@ -106,8 +106,9 @@ describe("agent-visual-model", () => {
 
     expect(overview.goalSummary).toBe("并行修复错误并补单测，最后跑验证");
     expect(overview.stages).toHaveLength(2);
-    expect(overview.stages[0].map((n) => n.nodeId)).toEqual(["step_1", "step_2"]);
-    expect(overview.stages[1].map((n) => n.nodeId)).toEqual(["step_3"]);
+    expect(overview.stages[0].nodes.map((n) => n.nodeId)).toEqual(["step_1", "step_2"]);
+    expect(overview.stages[1].nodes.map((n) => n.nodeId)).toEqual(["step_3"]);
+    expect(overview.rounds).toEqual([1]);
 
     expect(overview.edges).toHaveLength(2);
     expect(overview.edges.find((e) => e.from === "step_1")?.to).toBe("step_3");
@@ -158,6 +159,72 @@ describe("agent-visual-model", () => {
     const overview = buildTaskVisualOverview(detail, EXPERTS, "running");
     expect(overview.nodes).toHaveLength(0);
     expect(overview.isPlanning).toBe(true);
+  });
+
+  it("puts the newest follow-up round first in stages and agent lanes", () => {
+    let detail = emptyDetail(true);
+    detail = applyTaskEvent(detail, {
+      seq: 1,
+      type: "dag.plan_created",
+      plan: {
+        goalSummary: "第一轮",
+        nodes: [
+          {
+            id: "step_1",
+            title: "老轮次任务",
+            expertId: "backend-expert",
+            instruction: "首轮任务",
+            dependsOn: [],
+            isVerificationStep: false
+          }
+        ]
+      }
+    });
+    detail = applyTaskEvent(detail, {
+      seq: 2,
+      type: "dag.plan_created",
+      plan: {
+        goalSummary: "第二轮",
+        nodes: [
+          {
+            id: "r2_step_1",
+            title: "最新轮次任务",
+            expertId: "backend-expert",
+            instruction: "续跑任务",
+            dependsOn: [],
+            isVerificationStep: false
+          }
+        ]
+      }
+    });
+    detail = applyTaskEvent(detail, {
+      seq: 3,
+      type: "dag.node_update",
+      nodeId: "r2_step_1",
+      expertId: "backend-expert",
+      status: "completed",
+      timestamp: 2000
+    });
+
+    const overview = buildTaskVisualOverview(detail, EXPERTS, "running");
+    // 最新轮次排在最前（画布最左 / 列表顶部）
+    expect(overview.rounds).toEqual([2, 1]);
+    expect(overview.stages.map((s) => s.round)).toEqual([2, 1]);
+    expect(overview.stages[0].nodes.map((n) => n.nodeId)).toEqual(["r2_step_1"]);
+    expect(overview.stages[1].nodes.map((n) => n.nodeId)).toEqual(["step_1"]);
+
+    // Agent 认领看板：同一 Agent 内最新轮次的任务置顶
+    const backend = overview.agents.find((a) => a.expertId === "backend-expert")!;
+    expect(backend.tasks.map((t) => t.nodeId)).toEqual(["r2_step_1", "step_1"]);
+  });
+
+  it("resolves round from node ids including auto-fix node ids", () => {
+    expect(nodeRoundOf("step_1")).toBe(1);
+    expect(nodeRoundOf("r2_step_1")).toBe(2);
+    expect(nodeRoundOf("r11_summary")).toBe(11);
+    // 自动修复 / 复测节点会把轮次标记包在中间
+    expect(nodeRoundOf("fix_r2_step_1ab12")).toBe(2);
+    expect(nodeRoundOf("reverifyr2_step_1_ab12")).toBe(2);
   });
 
   it("builds group visual agent cards with directed prompts, workers, and live progress", () => {

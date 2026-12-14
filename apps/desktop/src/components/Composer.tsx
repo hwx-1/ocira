@@ -421,12 +421,21 @@ export function Composer(props: ComposerProps) {
   ];
   const permissionLabel = permissionOptions.find((option) => option.value === sandboxMode)?.label ?? t("general.permission.workspaceWrite");
 
+  // 路径 chip 收敛：附加目录不再逐个铺成一行 chip，只在主目录后标注「+N 目录」，
+  // 明细与增删/设为主目录都在「项目目录」菜单里完成，避免多根工作区把输入框顶部堆满。
+  const extraRootCount = extraRoots.length;
+  const rootPaths = workspace.trim() ? [workspace.trim(), ...extraRoots] : extraRoots;
+  const rootsTitle = rootPaths.length > 0 ? rootPaths.join("\n") : t("composer.pickFolderTitle");
+  const rootLabel = workspace.trim() ? baseName(workspace) : t("composer.pickFolder");
+  const rootsBadge = extraRootCount > 0 ? t("composer.extraRootsBadge", { count: extraRootCount }) : "";
+  const isolationLabel = isolation === "worktree" ? t("composer.isolationWorktree") : t("composer.isolationLocal");
+
   // 与对话区共用同一栏宽：右侧面板展开收窄到 700，收起回到 880
   const widthClass = chatColumnMax(Boolean(dockOpen));
 
   return (
     <div
-      className={`relative mx-auto w-full ${widthClass} rounded-[22px] px-3.5 pt-3 pb-2.5 transition-all focus-within:bg-surface focus-within:shadow-[0_6px_28px_rgba(15,23,42,0.08)] focus-within:ring-1 focus-within:ring-line-strong ${
+      className={`relative mx-auto w-full ${widthClass} rounded-[20px] px-3 pt-2.5 pb-2 transition-all focus-within:bg-surface focus-within:shadow-[0_6px_28px_rgba(15,23,42,0.08)] focus-within:ring-1 focus-within:ring-line-strong ${
         dragOver ? "bg-surface ring-1 ring-accent" : "bg-subtle"
       }`}
       onDragOver={(e) => {
@@ -490,24 +499,25 @@ export function Composer(props: ComposerProps) {
           />
         </div>
       )}
-      {/* 上下文 chip 行（Codex 式）：项目目录 / 附加目录 / 执行专家 */}
-      <div className="mb-1.5 flex flex-wrap items-center gap-1.5">
+      {/* 上下文 chip 行（Codex 式）：项目目录（含附加目录计数）/ 执行专家 */}
+      <div className="mb-1 flex flex-wrap items-center gap-1.5">
         {mode === "followUp" ? (
           <span
-            className="flex h-7 min-w-0 max-w-[220px] items-center gap-1.5 rounded-full bg-hover/70 px-2.5 text-[12px] text-fg-muted"
-            title={workspace}
+            className="flex h-7 min-w-0 max-w-[240px] items-center gap-1.5 rounded-full bg-hover/70 px-2.5 text-[12px] text-fg-muted"
+            title={rootsTitle}
           >
             <Folder size={13} className="shrink-0" />
             <span className="truncate">
               {isolation === "worktree" ? branchName ?? baseName(workspace) : baseName(workspace)}
             </span>
+            {extraRootCount > 0 && <span className="shrink-0 text-[11px] text-fg-faint">{rootsBadge}</span>}
           </span>
         ) : (
           <Picker
             variant="chip"
             icon={<Folder size={13} />}
-            label={workspace.trim() ? baseName(workspace) : t("composer.pickFolder")}
-            title={workspace || t("composer.pickFolderTitle")}
+            label={rootsBadge ? `${rootLabel} ${rootsBadge}` : rootLabel}
+            title={workspace.trim() ? `${rootsTitle}\n${isolationLabel}` : t("composer.pickFolderTitle")}
           >
             {(close) => (
               <div className="p-1">
@@ -569,6 +579,28 @@ export function Composer(props: ComposerProps) {
                     </button>
                   </div>
                 ))}
+                {/* 执行位置（工作树 / 本地目录）与项目目录同属“任务落在哪里”，收进同一个菜单，工具栏只留权限 */}
+                <div className="px-2 pt-1.5 pb-1 text-[11px] text-fg-faint">{t("composer.isolationSection")}</div>
+                <MenuItem
+                  icon={<GitBranch size={13} className="shrink-0 text-fg-faint" />}
+                  primary={t("composer.isolationWorktree")}
+                  sub={t("composer.isolationWorktreeDesc")}
+                  selected={isolation === "worktree"}
+                  onClick={() => {
+                    onIsolationChange("worktree");
+                    close();
+                  }}
+                />
+                <MenuItem
+                  icon={<Monitor size={13} className="shrink-0 text-fg-faint" />}
+                  primary={t("composer.isolationLocal")}
+                  sub={t("composer.isolationLocalDesc")}
+                  selected={isolation === "local"}
+                  onClick={() => {
+                    onIsolationChange("local");
+                    close();
+                  }}
+                />
                 {recentWorkspaces.length > 0 && <div className="px-2 pt-1.5 pb-1 text-[11px] text-fg-faint">{t("composer.recentProjects")}</div>}
                 {recentWorkspaces.map((p) => (
                   <MenuItem
@@ -587,24 +619,6 @@ export function Composer(props: ComposerProps) {
             )}
           </Picker>
         )}
-        {mode === "new" && extraRoots.map((p) => (
-          <span
-            key={p}
-            className="flex h-7 min-w-0 max-w-[180px] items-center gap-1 rounded-full bg-hover/70 px-2.5 text-[12px] text-fg-muted"
-            title={p}
-          >
-            <Folder size={13} className="shrink-0" />
-            <span className="truncate">{baseName(p)}</span>
-            <button
-              type="button"
-              className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-fg-faint hover:bg-hover hover:text-fg"
-              title={t("composer.removeRoot")}
-              onClick={() => removeRoot(p)}
-            >
-              <X size={11} />
-            </button>
-          </span>
-        ))}
         <div className="inline-flex items-center gap-0.5">
           <Picker
             variant="chip"
@@ -694,7 +708,7 @@ export function Composer(props: ComposerProps) {
       <textarea
         ref={textareaRef}
         rows={1}
-        className="max-h-[200px] min-h-[46px] w-full resize-none border-0 bg-transparent px-1 py-1 text-[13px] leading-[1.6] text-fg outline-none placeholder:text-fg-faint disabled:opacity-50"
+        className="max-h-[200px] min-h-[42px] w-full resize-none border-0 bg-transparent px-1 py-1 text-[13px] leading-[1.6] text-fg outline-none placeholder:text-fg-faint disabled:opacity-50"
         value={value}
         placeholder={placeholder}
         disabled={disabled}
@@ -711,7 +725,7 @@ export function Composer(props: ComposerProps) {
         onKeyDown={handleKeyDown}
         onPaste={handlePaste}
       />
-      <div className="mt-2 flex items-center gap-1">
+      <div className="mt-1.5 flex items-center gap-1">
         <Picker
           icon={sandboxMode === "full-access" ? <ShieldAlert size={13} /> : <ShieldCheck size={13} />}
           label={permissionLabel}
@@ -741,39 +755,6 @@ export function Composer(props: ComposerProps) {
             </>
           )}
         </Picker>
-
-        {mode === "new" && (
-          <Picker
-            icon={<GitBranch size={13} />}
-            label={isolation === "worktree" ? "工作树隔离" : "本地目录"}
-            title="任务执行隔离模式"
-          >
-            {(close) => (
-              <>
-                <MenuItem
-                  icon={<GitBranch size={13} className="text-fg-faint" />}
-                  primary="工作树隔离（推荐）"
-                  sub="独立 Git worktree + 分支，多任务并行互不干扰，完成后一键应用"
-                  selected={isolation === "worktree"}
-                  onClick={() => {
-                    onIsolationChange("worktree");
-                    close();
-                  }}
-                />
-                <MenuItem
-                  icon={<Monitor size={13} className="text-fg-faint" />}
-                  primary="本地目录"
-                  sub="直接在项目目录执行，变更立即生效（非 Git 项目必选）"
-                  selected={isolation === "local"}
-                  onClick={() => {
-                    onIsolationChange("local");
-                    close();
-                  }}
-                />
-              </>
-            )}
-          </Picker>
-        )}
 
         <div className="flex-1" />
 
