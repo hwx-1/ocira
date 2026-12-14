@@ -31,6 +31,7 @@ import { DEFAULT_GENERAL_EXPERT_ID, type ExpertConfig } from "@myagent/protocol-
 import { useAttachmentPreviews, type AttachmentPreview } from "../lib/attachment-cache";
 import { daemonRpc } from "../lib/daemon-rpc";
 import { chatScrollColumn } from "../lib/layout-column";
+import { SCROLL_PIN_THRESHOLD_PX, useScrollAnchor } from "../lib/scroll-anchor";
 import { useRepoChanges, type ChangesSource } from "../lib/useRepoChanges";
 import {
   baseName,
@@ -185,10 +186,14 @@ export function TaskThread(props: TaskThreadProps) {
   const [lightboxImage, setLightboxImage] = useState<AttachmentPreview | null>(null);
   const [queuedFollowUps, setQueuedFollowUps] = useState<Array<{ id: number; prompt: string; attachmentIds?: string[] }>>([]);
   const [recalledKeys, setRecalledKeys] = useState<Set<string>>(() => new Set());
-  const scrollRef = useRef<HTMLDivElement>(null);
-  const pinnedRef = useRef(true);
   // 切换会话后详情异步加载：首次加载完成前强制贴底，避免停在顶部
   const forceBottomRef = useRef(true);
+  // 对话流 ⇄ 执行视图切换会卸载滚动容器，重新挂载时按离开前的锚点恢复位置
+  const { ref: scrollRef, pinnedRef } = useScrollAnchor<HTMLDivElement>({
+    key: `task-thread:${task.id}`,
+    enabled: threadMode === "chat",
+    shouldFreeze: () => forceBottomRef.current
+  });
 
   // 实时同步当前任务的等待处理消息队列（支持编辑 / 删除 / 一键发送打断当前未完成任务）
   useEffect(() => {
@@ -290,7 +295,7 @@ export function TaskThread(props: TaskThreadProps) {
     if (!el) return;
     // 切换会话后的首次加载期间强制贴底，忽略内容撑高触发的滚动事件，避免误判为「用户上滑」
     if (forceBottomRef.current) return;
-    pinnedRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+    pinnedRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < SCROLL_PIN_THRESHOLD_PX;
   };
 
   // 详情异步加载完成 / 实时增量时贴到最新消息；用 layout effect 在绘制前滚动，避免滚动锚定把视图留在顶部
