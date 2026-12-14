@@ -173,7 +173,7 @@ export const en: Record<string, string> = {
   "general.followUp.placeholder.steer": "Type a follow-up to steer the task…",
   "general.followUp.placeholder.interrupt": "You can send a follow-up when this round ends",
   "general.followUp.send": "Send follow-up",
-  "general.followUp.queueSend": "Send follow-up (queued)",
+  "general.followUp.queueHint": "Sending queues this message for the next round; only clicking stop interrupts the task.",
   "general.keepAwakeWhileRunning": "Prevent sleep while running",
   "general.keepAwakeWhileRunningDesc": "Keep the computer awake while a task, chat response or background job is running.",
   "general.keepAwakeUnsupported": "Available with the macOS or Linux engine.",

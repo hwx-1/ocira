@@ -248,13 +248,8 @@ export function Composer(props: ComposerProps) {
     !modelIssue &&
     (!running || canQueue) &&
     hasDraft;
-  /** 发送键与停止键合并为一个（Codex 风格）：空闲发送，执行中停止，排队模式下有草稿则发送排队 */
-  const control = composerControl({
-    busy: mode === "followUp" && Boolean(running),
-    allowQueue: Boolean(queueWhileRunning),
-    hasDraft,
-    sendBlocked: Boolean(disabled) || Boolean(attaching) || Boolean(modelIssue)
-  });
+  /** 发送键与停止键合并为一个（Codex 风格）：空闲发送，执行中始终停止（回车只把内容加入等待队列） */
+  const control = composerControl({ busy: mode === "followUp" && Boolean(running) });
 
   /** 弹窗确认：未选主目录时作为主目录，否则加入附加根；同时注册到侧栏项目 */
   const confirmProjectFolder = async ({ path, name }: { path: string; name: string }) => {
@@ -902,19 +897,16 @@ export function Composer(props: ComposerProps) {
             className="flex h-[30px] w-[30px] shrink-0 items-center justify-center rounded-full bg-accent text-accent-contrast hover:opacity-90 disabled:bg-active disabled:text-fg-faint"
             disabled={!canSend}
             onClick={onSubmit}
-            title={
-              mode === "followUp"
-                ? running
-                  ? t("general.followUp.queueSend")
-                  : "续跑任务"
-                : "派发任务"
-            }
-            aria-label={mode === "followUp" ? (running ? t("general.followUp.queueSend") : "续跑任务") : "派发任务"}
+            title={mode === "followUp" ? "续跑任务" : "派发任务"}
+            aria-label={mode === "followUp" ? "续跑任务" : "派发任务"}
           >
             {submitting ? <Loader2 size={15} className="animate-spin" /> : <ArrowUp size={16} />}
           </button>
         )}
       </div>
+      {control === "stop" && canSend && (
+        <p className="mt-1 px-1 text-[11.5px] text-fg-muted" role="status">{t("general.followUp.queueHint")}</p>
+      )}
       {showExtraRootRisk && !disabled && <p className="mt-1 px-1 text-[11.5px] text-amber" role="status">{t("composer.extraRootRisk")}</p>}
       {modelIssue && !disabled && !running && <p className="mt-1 px-1 text-[11.5px] text-fg-muted" role="status">{modelIssue}</p>}
       {voiceError && <p className="mt-1 px-1 text-[11.5px] text-red" role="status">{voiceError}</p>}

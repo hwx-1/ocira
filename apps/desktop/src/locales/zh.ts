@@ -173,7 +173,7 @@ export const zh: Record<string, string> = {
   "general.followUp.placeholder.steer": "输入追问以引导当前任务…",
   "general.followUp.placeholder.interrupt": "本轮结束后即可发送追问",
   "general.followUp.send": "发送追问",
-  "general.followUp.queueSend": "发送追问（加入等待队列）",
+  "general.followUp.queueHint": "发送后进入等待队列，本轮结束后执行；点击停止键才会中断当前任务。",
   "general.keepAwakeWhileRunning": "运行时阻止休眠",
   "general.keepAwakeWhileRunningDesc": "任务、对话回复或后台作业运行期间保持电脑唤醒。",
   "general.keepAwakeUnsupported": "此设置适用于 macOS 和 Linux 引擎。",

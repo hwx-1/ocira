@@ -1457,12 +1457,7 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
                 </>
               )}
             </Picker>}
-            {composerControl({
-              busy: chat.streaming,
-              allowQueue: true,
-              hasDraft: canSend,
-              sendBlocked: composerDisabled
-            }) === "stop" ? (
+            {composerControl({ busy: chat.streaming }) === "stop" ? (
               <button
                 type="button"
                 className="flex h-[30px] w-[30px] shrink-0 items-center justify-center rounded-full bg-accent text-accent-contrast hover:opacity-90"
@@ -1477,8 +1472,8 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
                 type="button"
                 className="flex h-[30px] w-[30px] shrink-0 items-center justify-center rounded-full bg-accent text-accent-contrast hover:opacity-90 disabled:bg-active disabled:text-fg-faint"
                 disabled={!canSend}
-                title={chat.streaming ? "加入等待发送队列" : t(taskMode ? "botChat.dispatch" : "botChat.send")}
-                aria-label={chat.streaming ? "加入等待发送队列" : t(taskMode ? "botChat.dispatch" : "botChat.send")}
+                title={t(taskMode ? "botChat.dispatch" : "botChat.send")}
+                aria-label={t(taskMode ? "botChat.dispatch" : "botChat.send")}
                 onClick={() => void submit()}
               >
                 {chat.dispatching ? <Loader2 size={14} className="animate-spin" /> : <ArrowUp size={16} />}

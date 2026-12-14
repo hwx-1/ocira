@@ -268,6 +268,7 @@ export function PillComposer({
   canSend,
   onSend,
   onStop,
+  submitOnEnter = false,
   onPressPlus,
   plusActive = false,
   onFocusInput,
@@ -290,6 +291,11 @@ export function PillComposer({
   canSend?: boolean;
   onSend: () => void;
   onStop?: () => void;
+  /**
+   * 键盘回车键=发送（而不是换行）。用于对话进行中：按钮此时是停止键，
+   * 用户输入内容后按键盘发送键会进入等待队列，停止必须点击停止按钮。
+   */
+  submitOnEnter?: boolean;
   onPressPlus?: () => void;
   plusActive?: boolean;
   onFocusInput?: () => void;
@@ -336,6 +342,10 @@ export function PillComposer({
           placeholderTextColor={voiceListening ? theme.textSecondary : theme.textTertiary}
           multiline
           maxLength={4000}
+          submitBehavior={submitOnEnter ? "submit" : "newline"}
+          onSubmitEditing={() => {
+            if (submitOnEnter && allowSend) onSend();
+          }}
           editable={!disabled && !voiceListening}
           onFocus={() => {
             setFocused(true);
