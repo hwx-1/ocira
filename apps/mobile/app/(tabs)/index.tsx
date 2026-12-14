@@ -56,6 +56,14 @@ import { ThinkingBlock, TypewriterCursor } from "@/components/ThinkingBlock";
 import { HistoryImage } from "@/components/HistoryImage";
 import { Appear, Banner, Button, PressableScale, Screen, Sheet, StatusDot } from "@/components/ui";
 import { ensureUploadedImages, type PickedImage } from "@/lib/attachments";
+import {
+  createQueuedChatSend,
+  enqueueChatSend,
+  queuedChatSendLabel,
+  removeChatSend,
+  takeNextChatSend,
+  type QueuedChatSend
+} from "@/lib/chat-queue";
 import { basename, formatRelativeTime, isTaskActive } from "@/lib/format";
 import { prefs } from "@/lib/storage";
 import { splitThinkContent, takeTypewriterStep } from "@/lib/stream-text";
@@ -154,6 +162,8 @@ export default function HomeChatScreen() {
   const [chatImages, setChatImages] = useState<PickedImage[]>([]);
   const [chatFiles, setChatFiles] = useState<PickedFile[]>([]);
   const [streaming, setStreaming] = useState(false);
+  /** 对话进行中按回车/发送排队的消息，本轮回复结束后按 FIFO 自动发送 */
+  const [queuedSends, setQueuedSends] = useState<QueuedChatSend[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [modelId, setModelId] = useState("");
   const [loadingHistory, setLoadingHistory] = useState(false);
@@ -185,6 +195,17 @@ export default function HomeChatScreen() {
   const earlyDesktopEventsRef = useRef<Array<Record<string, unknown>>>([]);
   const activeIdRef = useRef<string | null>(activeId);
   activeIdRef.current = activeId;
+  const queuedSendsRef = useRef<QueuedChatSend[]>([]);
+  const streamingRef = useRef(false);
+  streamingRef.current = streaming;
+
+  /** 队列状态与 ref 同步，供异步回调（流结束、停止）读到最新值 */
+  const updateQueue = useCallback((updater: (queue: QueuedChatSend[]) => QueuedChatSend[]) => {
+    const next = updater(queuedSendsRef.current);
+    queuedSendsRef.current = next;
+    setQueuedSends(next);
+  }, []);
+  const clearQueue = useCallback(() => updateQueue(() => []), [updateQueue]);
   const lastHandledOpenSeqRef = useRef(0);
   const conversationCacheRef = useRef<Map<string, ChatMessage[]>>(new Map());
   const requestSeqRef = useRef(0);
@@ -446,6 +467,8 @@ export default function HomeChatScreen() {
     setHasOlderMessages(false);
     setOlderCursor(null);
     setLoadingOlder(false);
+    // 切换 / 新建会话：上一会话的等待队列属于上一段对话，直接丢弃
+    clearQueue();
 
     const targetId = activeIdRef.current;
     if (!targetId) {
@@ -495,7 +518,7 @@ export default function HomeChatScreen() {
     return () => {
       cancelled = true;
     };
-  }, [openSeq, api, request, resetTypewriter]);
+  }, [openSeq, api, clearQueue, request, resetTypewriter]);
 
   /** 加载更早消息：按 before 游标向前翻页并去重；切换会话后丢弃旧响应。 */
   const loadOlderMessages = useCallback(async () => {
@@ -548,6 +571,8 @@ export default function HomeChatScreen() {
   const stop = useCallback(() => {
     abortRef.current?.abort();
     resetTypewriter();
+    // 停止是用户手动点按钮的显式打断：与桌面端 task.cancel 一致，同时丢弃等待队列
+    clearQueue();
     pendingDesktopSendRef.current = false;
     earlyDesktopEventsRef.current = [];
     if (desktopChatIdRef.current) {
@@ -559,13 +584,14 @@ export default function HomeChatScreen() {
       desktopAssistantIdRef.current = null;
     }
     setStreaming(false);
-  }, [request, resetTypewriter]);
+  }, [clearQueue, request, resetTypewriter]);
 
   const startNew = useCallback(() => {
     requestSeqRef.current += 1;
     abortRef.current?.abort();
     abortRef.current = null;
     resetTypewriter();
+    clearQueue();
     pendingDesktopSendRef.current = false;
     earlyDesktopEventsRef.current = [];
     if (desktopChatIdRef.current) {
@@ -586,13 +612,23 @@ export default function HomeChatScreen() {
     setToolsOpen(false);
     setError(null);
     open(null);
-  }, [open, request, resetTypewriter]);
+  }, [clearQueue, open, request, resetTypewriter]);
 
   const sendText = useCallback(
-    async (rawText: string, forceCloud = false) => {
+    async (
+      rawText: string,
+      options: {
+        forceCloud?: boolean;
+        images?: PickedImage[];
+        files?: PickedFile[];
+        /** 是否清空输入框草稿：等待队列自动发送时传 false，避免抹掉用户正在输入的内容 */
+        consumeDraft?: boolean;
+      } = {}
+    ) => {
+      const { forceCloud = false, consumeDraft = true } = options;
       const text = rawText.trim();
-      const attached = forceCloud ? [] : chatImages;
-      const attachedFiles = forceCloud ? [] : chatFiles;
+      const attached = forceCloud ? [] : options.images ?? chatImages;
+      const attachedFiles = forceCloud ? [] : options.files ?? chatFiles;
       if ((!text && attached.length === 0 && attachedFiles.length === 0) || streaming) return;
       const promptWithFiles = composeMessageWithFiles(text, attachedFiles);
 
@@ -632,9 +668,11 @@ export default function HomeChatScreen() {
               isolation: "local",
               attachmentIds
             });
-            setInput("");
-            setChatImages([]);
-            setChatFiles([]);
+            if (consumeDraft) {
+              setInput("");
+              setChatImages([]);
+              setChatFiles([]);
+            }
             router.push({ pathname: "/task/[id]", params: { id: result.taskId } });
           } catch (err) {
             setError(err instanceof Error ? err.message : String(err));
@@ -660,9 +698,11 @@ export default function HomeChatScreen() {
           userMessage,
           { id: assistantId, role: "assistant", content: "", modelId: active.hostName }
         ]);
-        setInput("");
-        setChatImages([]);
-        setChatFiles([]);
+        if (consumeDraft) {
+          setInput("");
+          setChatImages([]);
+          setChatFiles([]);
+        }
         setError(null);
         setStreaming(true);
         desktopAssistantIdRef.current = assistantId;
@@ -717,9 +757,11 @@ export default function HomeChatScreen() {
         userMessage,
         { id: assistantId, role: "assistant", content: "", modelId }
       ]);
-      setInput("");
-      setChatImages([]);
-      setChatFiles([]);
+      if (consumeDraft) {
+        setInput("");
+        setChatImages([]);
+        setChatFiles([]);
+      }
       setError(null);
 
       const controller = new AbortController();
@@ -802,6 +844,21 @@ export default function HomeChatScreen() {
     ]
   );
 
+  /** 是否允许「对话进行中按回车排队」：桌面任务模式下 streaming 只是一瞬的创建态，不排队 */
+  const queueingAllowed = !(target === "desktop" && desktopMode === "task");
+  const composerReady = target === "cloud" ? Boolean(modelId) : Boolean(active && peerOnline);
+  const queueFlushReady = !streaming && !loadingHistory && composerReady;
+
+  // 本轮回复结束后，按 FIFO 自动发送等待队列里的下一条消息（停止需用户手动点按钮）
+  useEffect(() => {
+    if (!queueFlushReady) return;
+    const { next, rest } = takeNextChatSend(queuedSendsRef.current);
+    if (!next) return;
+    queuedSendsRef.current = rest;
+    setQueuedSends(rest);
+    void sendText(next.text, { images: next.images, files: next.files, consumeDraft: false });
+  }, [queueFlushReady, sendText]);
+
   const handlePickLibrary = useCallback(async () => {
     setToolsOpen(false);
     try {
@@ -869,6 +926,27 @@ export default function HomeChatScreen() {
   });
 
   const inConversation = messages.length > 0;
+  const hasDraft = Boolean(input.trim()) || chatImages.length > 0 || chatFiles.length > 0;
+  const canSendDraft = hasDraft && !voice.listening && composerReady;
+
+  /**
+   * 输入区的唯一主按钮语义：空闲→发送；回复中→按钮变成停止键（点击才停止），
+   * 此时按回车走这里入队，不会打断当前回复。
+   */
+  const handleComposerSend = useCallback(() => {
+    if (voice.listening) voice.stop();
+    setToolsOpen(false);
+    if (streamingRef.current) {
+      const item = createQueuedChatSend({ text: input, images: chatImages, files: chatFiles });
+      if (!item) return;
+      updateQueue((queue) => enqueueChatSend(queue, item));
+      setInput("");
+      setChatImages([]);
+      setChatFiles([]);
+      return;
+    }
+    void sendText(input);
+  }, [chatFiles, chatImages, input, sendText, updateQueue, voice]);
   const recentChats = useMemo(() => conversations.slice(0, 3), [conversations]);
 
   const suggestions = useMemo(
@@ -1240,26 +1318,20 @@ export default function HomeChatScreen() {
           value={input}
           onChangeText={setInput}
           placeholder={
-            target === "cloud"
-              ? "给 ocira 发送消息"
-              : !active
-                ? "请先绑定电脑端"
-                : desktopMode === "task"
-                  ? `给 ${active.hostName} 下发任务指令…`
-                  : `向 ${active.hostName} 本机模型提问…`
+            streaming && queueingAllowed
+              ? "回复中：输入后按回车排队，点按钮停止"
+              : target === "cloud"
+                ? "给 ocira 发送消息"
+                : !active
+                  ? "请先绑定电脑端"
+                  : desktopMode === "task"
+                    ? `给 ${active.hostName} 下发任务指令…`
+                    : `向 ${active.hostName} 本机模型提问…`
           }
           streaming={streaming}
-          canSend={
-            (Boolean(input.trim()) || chatImages.length > 0 || chatFiles.length > 0) &&
-            !streaming &&
-            !voice.listening &&
-            (target === "cloud" ? Boolean(modelId) : Boolean(active && peerOnline))
-          }
-          onSend={() => {
-            if (voice.listening) voice.stop();
-            setToolsOpen(false);
-            void sendText(input);
-          }}
+          submitOnEnter={streaming && queueingAllowed}
+          canSend={canSendDraft}
+          onSend={handleComposerSend}
           onStop={stop}
           onPressPlus={() => {
             Keyboard.dismiss();
@@ -1288,8 +1360,41 @@ export default function HomeChatScreen() {
               : undefined
           }
           topSlot={
-            chatImages.length > 0 || chatFiles.length > 0 ? (
-              <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.thumbStrip}>
+            queuedSends.length > 0 || chatImages.length > 0 || chatFiles.length > 0 ? (
+              <View style={styles.topSlotStack}>
+                {queuedSends.length > 0 ? (
+                  <View
+                    style={[
+                      styles.queueBox,
+                      {
+                        backgroundColor: theme.mode === "dark" ? theme.bgHover : theme.bgSubtle,
+                        borderColor: theme.border
+                      }
+                    ]}
+                  >
+                    {queuedSends.map((item, index) => (
+                      <View key={item.id} style={styles.queueRow}>
+                        <Text style={[styles.queueIndex, { color: theme.textTertiary }]}>{index + 1}</Text>
+                        <Text style={[styles.queueText, { color: theme.text }]} numberOfLines={1}>
+                          {queuedChatSendLabel(item)}
+                        </Text>
+                        <PressableScale
+                          accessibilityLabel="移除等待中的消息"
+                          onPress={() => updateQueue((queue) => removeChatSend(queue, item.id))}
+                          scaleTo={pressScale.subtle}
+                          style={styles.queueRemove}
+                        >
+                          <X size={11} color={theme.textSecondary} strokeWidth={2.5} />
+                        </PressableScale>
+                      </View>
+                    ))}
+                    <Text style={[styles.queueHint, { color: theme.textTertiary }]}>
+                      本轮回复结束后自动发送
+                    </Text>
+                  </View>
+                ) : null}
+                {chatImages.length > 0 || chatFiles.length > 0 ? (
+                  <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.thumbStrip}>
                 {chatImages.map((img) => (
                   <View key={img.localId} style={[styles.thumbWrap, { borderColor: theme.border }]}>
                     <Image source={{ uri: img.uri }} style={styles.thumbImg} />
@@ -1332,6 +1437,8 @@ export default function HomeChatScreen() {
                   </View>
                 ))}
               </ScrollView>
+                ) : null}
+              </View>
             ) : undefined
           }
           bottomSlot={
@@ -1725,6 +1832,38 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontWeight: "500",
     flexShrink: 1
+  },
+  topSlotStack: {
+    gap: spacing.s
+  },
+  queueBox: {
+    gap: 4,
+    paddingVertical: 6,
+    paddingHorizontal: 8,
+    borderRadius: radius.m,
+    borderWidth: StyleSheet.hairlineWidth
+  },
+  queueRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6
+  },
+  queueIndex: {
+    ...typeScale.caption,
+    fontWeight: "700",
+    width: 12
+  },
+  queueText: {
+    ...typeScale.footnote,
+    fontWeight: "500",
+    flex: 1
+  },
+  queueRemove: {
+    padding: 2
+  },
+  queueHint: {
+    ...typeScale.caption,
+    fontWeight: "400"
   },
   thumbStrip: {
     flexDirection: "row",
