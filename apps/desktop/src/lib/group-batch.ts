@@ -199,7 +199,7 @@ export function batchItemSummary(item: GroupBatchItem): string {
 
 /** 清洁后的结论去掉「已生成素材」清单：速览只给一句话，素材以卡片形式在分栏里看 */
 function cleanBatchSummary(raw: string | undefined): string {
-  const cleaned = cleanGroupSummary(raw);
+  const cleaned = cleanGroupSummary(raw ?? "");
   if (!cleaned) return "";
   const { body, assets } = parseGeneratedAssets(cleaned);
   if (assets.length === 0) return cleaned;

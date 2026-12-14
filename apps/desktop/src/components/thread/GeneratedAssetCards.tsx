@@ -3,8 +3,9 @@ import {
   Check, Copy, ExternalLink, FileText, FileType2, ImageOff, Images, Loader2, X
 } from "lucide-react";
 import { daemonRpc } from "../../lib/daemon-rpc";
+import { useAssetPreview } from "../../lib/asset-preview-cache";
 import { loadPrefs } from "../../lib/prefs";
-import { joinPath, type FsReadResult } from "../../lib/workspace-types";
+import { joinPath } from "../../lib/workspace-types";
 import {
   AUTO_PREVIEW_MAX_BYTES,
   assetKindLabel,
@@ -16,7 +17,8 @@ import {
  * - 图片类自动拉取缩略预览（≤3MB），点开看大图；超限或加载失败时退化为「打开」按钮
  * - 所有素材都能「打开」（按设置页「文件默认打开方式」调用系统程序）与「复制路径」
  * - `variant="compact"`：分栏 / 窄容器里一行一个素材（小缩略图 + 文件名 + 打开），信息不丢
- * 素材是 daemon 真实写进项目的文件，卡片只是它的可视化入口，不做任何二次缓存。
+ * 素材是 daemon 真实写进项目的文件，卡片只是它的可视化入口；
+ * 预览读取结果走会话级缓存（`lib/asset-preview-cache`），同一张图在多处渲染只读一次。
  */
 
 const AUTO_PREVIEW_HINT = `超过 ${Math.round(AUTO_PREVIEW_MAX_BYTES / 1024 / 1024)}MB，点击预览`;
@@ -115,11 +117,10 @@ function AssetCard({
   variant: "card" | "row";
   onPreview: (payload: PreviewPayload) => void;
 }) {
-  const [dataUrl, setDataUrl] = useState<string | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
   const [opening, setOpening] = useState(false);
   const [copied, setCopied] = useState(false);
+  /** 打开（系统程序）失败的原因；预览读取失败由会话级缓存提供 */
+  const [openError, setOpenError] = useState<string | null>(null);
   /** 用户点了缩略图但图还没加载完：加载完成后直接弹大图 */
   const [wantPreview, setWantPreview] = useState(false);
   const aliveRef = useRef(true);
@@ -133,22 +134,19 @@ function AssetCard({
   const isImage = asset.kind === "image";
   const tooBigForAuto = asset.bytes !== undefined && asset.bytes > AUTO_PREVIEW_MAX_BYTES;
 
-  const loadPreview = useCallback(async () => {
-    if (!absPath || !isImage) return;
-    setLoading(true);
-    setError(null);
-    try {
-      const result = await daemonRpc.request<FsReadResult>("fs.read", { path: absPath, encoding: "base64" });
-      if (!aliveRef.current) return;
-      if (result?.dataUrl) setDataUrl(result.dataUrl);
-      else setError("这个文件无法预览，点击打开");
-    } catch (err) {
-      if (!aliveRef.current) return;
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      if (aliveRef.current) setLoading(false);
-    }
-  }, [absPath, isImage]);
+  // 预览读取走会话级缓存：同一张图在消息流 / 分栏 / 任务板多处渲染只发一次 fs.read
+  const {
+    dataUrl,
+    error: previewError,
+    loading,
+    load: loadPreview,
+    reload: reloadPreview
+  } = useAssetPreview(isImage ? absPath : "", asset.bytes);
+  const error = previewError ?? openError;
+  /** 已有失败结果时，点击按「重试」处理（force 忽略缓存） */
+  const loadOrRetry = useCallback(() => {
+    void (previewError ? reloadPreview() : loadPreview());
+  }, [previewError, reloadPreview, loadPreview]);
 
   // 图片素材自动加载缩略图：小图直接可见，大图等用户点「预览」
   useEffect(() => {
@@ -171,17 +169,17 @@ function AssetCard({
     }
     if (!absPath) return;
     setWantPreview(true);
-    void loadPreview();
-  }, [isImage, dataUrl, absPath, loadPreview, onPreview, asset.name, asset.path]);
+    loadOrRetry();
+  }, [isImage, dataUrl, absPath, loadOrRetry, onPreview, asset.name, asset.path]);
 
   const openExternal = useCallback(async () => {
     if (!absPath) return;
     setOpening(true);
-    setError(null);
+    setOpenError(null);
     try {
       await daemonRpc.request("fs.openExternal", { path: absPath, app: loadPrefs().defaultFileOpener });
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setOpenError(err instanceof Error ? err.message : String(err));
     } finally {
       if (aliveRef.current) setOpening(false);
     }
@@ -273,7 +271,7 @@ function AssetCard({
               type="button"
               className="flex h-full w-full flex-col items-center justify-center gap-1 text-[11.5px] text-fg-faint hover:bg-hover hover:text-fg"
               title={absPath ? (tooBigForAuto ? AUTO_PREVIEW_HINT : "加载预览") : "未绑定项目目录，无法预览"}
-              onClick={() => void loadPreview()}
+              onClick={loadOrRetry}
             >
               <ImageOff size={16} />
               <span>{absPath ? (tooBigForAuto ? "点击预览大图" : "点击加载预览") : "无法预览"}</span>
