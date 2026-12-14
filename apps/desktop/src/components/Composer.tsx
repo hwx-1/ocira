@@ -16,6 +16,7 @@ import {
   type SummonTriggerMatch
 } from "../lib/summon-invocation";
 import { shouldSendPrompt } from "../lib/shortcuts";
+import { composerControl } from "../lib/composer-control";
 import { chatColumnMax } from "../lib/layout-column";
 import { ProjectPickerDialog } from "./ProjectPickerDialog";
 import { SummonMenu, TurnBotBadge, TurnSkillBadges } from "./SummonMenu";
@@ -238,13 +239,22 @@ export function Composer(props: ComposerProps) {
     : !modelId ? (autoAvailable ? undefined : autoUnavailable)
     : selectedModel ? modelUnavailableReason(selectedModel, hasImages) : "所选模型已不可用，请重新选择";
 
+  const hasDraft = value.trim().length > 0 || attachments.length > 0;
+  const canQueue = mode === "followUp" && Boolean(running) && Boolean(queueWhileRunning);
   const canSend =
     !disabled &&
     !submitting &&
     !attaching &&
     !modelIssue &&
-    (!running || (mode === "followUp" && Boolean(queueWhileRunning))) &&
-    (value.trim().length > 0 || attachments.length > 0);
+    (!running || canQueue) &&
+    hasDraft;
+  /** 发送键与停止键合并为一个（Codex 风格）：空闲发送，执行中停止，排队模式下有草稿则发送排队 */
+  const control = composerControl({
+    busy: mode === "followUp" && Boolean(running),
+    allowQueue: Boolean(queueWhileRunning),
+    hasDraft,
+    sendBlocked: Boolean(disabled) || Boolean(attaching) || Boolean(modelIssue)
+  });
 
   /** 弹窗确认：未选主目录时作为主目录，否则加入附加根；同时注册到侧栏项目 */
   const confirmProjectFolder = async ({ path, name }: { path: string; name: string }) => {
@@ -876,17 +886,17 @@ export function Composer(props: ComposerProps) {
           )}
         </button>
 
-        {mode === "followUp" && running ? (
+        {control === "stop" ? (
           <button
             type="button"
             className="flex h-[30px] w-[30px] shrink-0 items-center justify-center rounded-full bg-accent text-accent-contrast hover:opacity-90"
             onClick={onStop}
             title="停止当前任务"
+            aria-label="停止当前任务"
           >
             <Square size={12} fill="currentColor" />
           </button>
-        ) : null}
-        {mode === "followUp" && running && !queueWhileRunning ? null : (
+        ) : (
           <button
             type="button"
             className="flex h-[30px] w-[30px] shrink-0 items-center justify-center rounded-full bg-accent text-accent-contrast hover:opacity-90 disabled:bg-active disabled:text-fg-faint"
@@ -895,10 +905,11 @@ export function Composer(props: ComposerProps) {
             title={
               mode === "followUp"
                 ? running
-                  ? t("general.followUp.send")
+                  ? t("general.followUp.queueSend")
                   : "续跑任务"
                 : "派发任务"
             }
+            aria-label={mode === "followUp" ? (running ? t("general.followUp.queueSend") : "续跑任务") : "派发任务"}
           >
             {submitting ? <Loader2 size={15} className="animate-spin" /> : <ArrowUp size={16} />}
           </button>
