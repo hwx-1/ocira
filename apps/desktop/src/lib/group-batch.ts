@@ -4,6 +4,7 @@
  * 仅做展示态聚合，事实全部来自群消息与 task 事件流。
  */
 import type { GroupTaskStepItem, GroupTaskStreamItem } from "../hooks/useCollab";
+import { parseGeneratedAssets } from "./generated-assets";
 import type { GroupMemberState, GroupMessageView } from "./workspace-types";
 
 export interface GroupBatchDispatch {
@@ -188,10 +189,19 @@ export function resolvePaneColumns(count: number, width: number, gap = 10): numb
 
 /** 收起态每个 Bot 的一行摘要：有结果看结果，没结果看当前运行进展 */
 export function batchItemSummary(item: GroupBatchItem): string {
-  if (item.status === "completed") return cleanGroupSummary(item.result);
+  if (item.status === "completed") return cleanBatchSummary(item.result);
   if (item.status === "failed") return cleanGroupSummary(item.error ?? "").split("\n")[0] || item.currentLabel || "执行失败";
   if (item.status === "cancelled") return "已取消";
   if (item.status === "waiting_input") return "等待你的回答";
-  if (item.status === "interrupted") return cleanGroupSummary(item.result) || "已中断";
+  if (item.status === "interrupted") return cleanBatchSummary(item.result) || "已中断";
   return item.currentLabel || "正在执行…";
+}
+
+/** 清洁后的结论去掉「已生成素材」清单：速览只给一句话，素材以卡片形式在分栏里看 */
+function cleanBatchSummary(raw: string | undefined): string {
+  const cleaned = cleanGroupSummary(raw);
+  if (!cleaned) return "";
+  const { body, assets } = parseGeneratedAssets(cleaned);
+  if (assets.length === 0) return cleaned;
+  return body || `已生成 ${assets.length} 个素材`;
 }

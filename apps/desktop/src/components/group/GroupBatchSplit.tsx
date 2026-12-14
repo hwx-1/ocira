@@ -12,6 +12,8 @@ import {
 } from "lucide-react";
 import type { GroupTaskStreamItem } from "../../hooks/useCollab";
 import { extractStructuredSteps, useTaskDetailStream } from "../../hooks/useTaskDetailStream";
+import { parseGeneratedAssets } from "../../lib/generated-assets";
+import { GeneratedAssetCards, GeneratedAssetChip } from "../thread/GeneratedAssetCards";
 import {
   relativeTime,
   type BotInfo,
@@ -63,6 +65,8 @@ export interface GroupBatchSplitProps {
   createdAt: number;
   dispatches: GroupBatchDispatch[];
   bots: Map<string, BotInfo>;
+  /** 群项目目录：结论里落盘的素材按它解析成可打开 / 可预览的卡片 */
+  projectPath?: string;
   streams: Record<string, GroupTaskStreamItem>;
   taskMessages: Map<string, GroupMessageView[]>;
   /** 群消息流里仍有待处理审批的任务（可能在分屏之外，仍需在 pane 上提示） */
@@ -98,6 +102,7 @@ export function GroupBatchSplit({
   createdAt,
   dispatches,
   bots,
+  projectPath,
   streams,
   taskMessages,
   pendingApprovalTaskIds,
@@ -231,6 +236,7 @@ export function GroupBatchSplit({
                 key={item.taskId}
                 item={item}
                 bot={bots.get(item.botId)}
+                projectPath={projectPath}
                 focused={focusedBotId === item.botId}
                 onRegister={(el) => {
                   if (el) paneRefs.current.set(item.botId, el);
@@ -276,6 +282,7 @@ function CollapsedTile({
     return cleanGroupSummary(splitFinalAnswer(steps).finalText);
   }, [detail, item.result, item.status]);
   const summary = batchItemSummary(item) || resultFallback;
+  const assetCount = parseGeneratedAssets(item.result || resultFallback).assets.length;
   const stepPercent = item.steps.length > 0 ? Math.round((item.completedSteps / item.steps.length) * 100) : 0;
   const tone =
     item.status === "awaiting_approval"
@@ -331,6 +338,12 @@ function CollapsedTile({
           )}
         </span>
       )}
+      {assetCount > 0 && (
+        <span className="flex min-w-0 items-center gap-1 pt-0.5">
+          <GeneratedAssetChip count={assetCount} />
+          <span className="shrink-0 text-[10px] text-fg-faint">展开可预览 / 打开</span>
+        </span>
+      )}
     </button>
   );
 }
@@ -338,6 +351,7 @@ function CollapsedTile({
 function BatchPane({
   item,
   bot,
+  projectPath,
   focused,
   onRegister,
   onInspect,
@@ -346,6 +360,7 @@ function BatchPane({
 }: {
   item: GroupBatchItem;
   bot?: BotInfo;
+  projectPath?: string;
   focused: boolean;
   onRegister: (el: HTMLElement | null) => void;
   onInspect: () => void;
@@ -360,6 +375,8 @@ function BatchPane({
   const processSteps = live ? structured.steps : split.processSteps;
   const cleanResult = cleanGroupSummary(item.result);
   const summary = cleanResult || (!live ? cleanGroupSummary(split.finalText) : "");
+  // 结论里带「已生成素材」清单时，摘出来渲染成可打开 / 可预览的卡片
+  const { body: summaryBody, assets: summaryAssets } = parseGeneratedAssets(summary);
   const bodyRef = useRef<HTMLDivElement>(null);
   const followKey = `${processSteps.length}:${summary.length}`;
   const stepPercent = item.steps.length > 0 ? Math.round((item.completedSteps / item.steps.length) * 100) : 0;
@@ -470,7 +487,14 @@ function BatchPane({
           <div
             className={`rounded-lg px-2.5 py-2 ${processSteps.length > 0 ? "mt-2.5 bg-subtle/50" : "mt-0.5"}`}
           >
-            <Markdown text={summary} className="text-[12.5px] leading-[1.65] text-fg" />
+            {summaryBody.trim() && (
+              <Markdown text={summaryBody} className="text-[12.5px] leading-[1.65] text-fg" />
+            )}
+            {summaryAssets.length > 0 && (
+              <div className={summaryBody.trim() ? "mt-2" : ""}>
+                <GeneratedAssetCards assets={summaryAssets} projectPath={projectPath} variant="compact" />
+              </div>
+            )}
           </div>
         )}
 

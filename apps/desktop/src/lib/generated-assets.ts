@@ -129,5 +129,13 @@ export function parseGeneratedAssets(text: string): { body: string; assets: Gene
   return { body, assets };
 }
 
+/**
+ * 只取「去掉素材清单后的正文」。
+ * 收起态速览、一行摘要这类只要一句话的地方用它，避免摘要里出现「已生成素材…」清单。
+ */
+export function stripGeneratedAssetsNotice(text: string): string {
+  return parseGeneratedAssets(text).body;
+}
+
 /** 卡片需要提前拉取预览的最大体积（超过则等用户点击再读，避免消息流一次拉太多字节） */
 export const AUTO_PREVIEW_MAX_BYTES = 3 * 1024 * 1024;

@@ -20,7 +20,9 @@ import {
   X
 } from "lucide-react";
 import type { DagNodeStatus, ExpertConfig } from "@myagent/protocol-sdk";
+import { parseGeneratedAssets } from "../../lib/generated-assets";
 import { getNodeResultText, type ApprovalItem } from "../../lib/workspace-types";
+import { GeneratedAssetCards } from "../thread/GeneratedAssetCards";
 import { Markdown } from "../thread/Markdown";
 import { formatNodeDuration, type VisualNodeItem } from "./agent-visual-model";
 
@@ -43,6 +45,8 @@ export interface TaskNodeDetailDrawerProps {
   onOpenChanges?: () => void;
   onClose: () => void;
   compact?: boolean;
+  /** 任务工作目录：节点输出里落盘的素材按它解析成可打开 / 可预览的卡片 */
+  projectPath?: string;
 }
 
 /** 节点任务详情抽屉：展示认领指令、所属 Agent、上下游依赖、实时步骤进度、思考记录与完整输出 */
@@ -56,7 +60,8 @@ export function TaskNodeDetailDrawer({
   onSelectNode,
   onOpenChanges,
   onClose,
-  compact = false
+  compact = false,
+  projectPath
 }: TaskNodeDetailDrawerProps) {
   const { node } = item;
   const statusMeta = STATUS_META[item.status];
@@ -97,6 +102,9 @@ export function TaskNodeDetailDrawer({
 
   const cleanResult = getNodeResultText(node);
   const displayOutput = outputTab === "result" && cleanResult ? cleanResult : node.output || cleanResult;
+  // 输出里带「已生成素材」清单时摘出来渲染成卡片，原始日志里不再重复这段文本
+  const { body: outputBody, assets: outputAssets } = parseGeneratedAssets(displayOutput);
+  const outputText = outputAssets.length > 0 ? outputBody : displayOutput;
   const duration = formatNodeDuration(node.startedAt, node.completedAt, nowTick);
   const instruction = (node.instruction ?? "").trim();
 
@@ -453,12 +461,19 @@ export function TaskNodeDetailDrawer({
             )}
           </div>
           {displayOutput ? (
-            <pre
-              ref={outRef}
-              className="m-0 max-h-[300px] overflow-y-auto rounded-lg bg-subtle/70 p-3 font-code text-[11.5px] leading-[1.6] break-words whitespace-pre-wrap text-fg"
-            >
-              {displayOutput}
-            </pre>
+            <div className="flex flex-col gap-2">
+              {outputAssets.length > 0 && (
+                <GeneratedAssetCards assets={outputAssets} projectPath={projectPath} variant="compact" />
+              )}
+              {outputText.trim() && (
+                <pre
+                  ref={outRef}
+                  className="m-0 max-h-[300px] overflow-y-auto rounded-lg bg-subtle/70 p-3 font-code text-[11.5px] leading-[1.6] break-words whitespace-pre-wrap text-fg"
+                >
+                  {outputText}
+                </pre>
+              )}
+            </div>
           ) : (
             <div className="py-3 text-[11.5px] text-fg-faint">
               暂无输出内容

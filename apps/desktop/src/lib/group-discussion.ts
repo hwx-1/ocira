@@ -4,6 +4,7 @@
  * 讨论消息由 daemon 以 meta.replyToId 指向用户消息，因此无需额外协议字段即可可靠归组。
  */
 import type { GroupChatStreamItem } from "../hooks/useCollab";
+import { parseGeneratedAssets } from "./generated-assets";
 import type { BotInfo, GroupMessageView } from "./workspace-types";
 
 export interface GroupDiscussionParticipant {
@@ -192,7 +193,9 @@ export function discussionPreview(participant: GroupDiscussionParticipant): stri
     const reason = stripMarkdownForPreview(participant.error ?? "") || "未知错误";
     return `回复失败：${reason}`;
   }
-  const text = stripMarkdownForPreview(participant.content) || stripMarkdownForPreview(participant.thinking);
-  if (!text) return "正在思考并组织回复…";
+  // 落盘清单是给卡片用的结构化文本，速览里只留正文；正文为空但写了素材时给一句人话
+  const { body, assets } = parseGeneratedAssets(participant.content);
+  const text = stripMarkdownForPreview(body) || stripMarkdownForPreview(participant.thinking);
+  if (!text) return assets.length > 0 ? `已生成 ${assets.length} 个素材（已写入项目）` : "正在思考并组织回复…";
   return text.length > 180 ? `${text.slice(0, 180)}…` : text;
 }

@@ -383,12 +383,15 @@ function ChatMessageItem({
   );
 }
 
-function ChatTaskCard({ task, onOpen }: {
+function ChatTaskCard({ task, projectPath, onOpen }: {
   task: NonNullable<ChatMessageView["task"]>;
+  /** 当前项目目录：任务结果里落盘的素材按它解析成可打开 / 可预览的卡片 */
+  projectPath?: string;
   onOpen?: (taskId: string) => void;
 }) {
   const { t } = useI18n();
   const active = task.status === "queued" || task.status === "running";
+  const { body: resultBody, assets: resultAssets } = parseGeneratedAssets(task.result ?? "");
   return (
     <div className="w-full rounded-xl bg-subtle/70 px-3.5 py-3">
       <div className="flex flex-wrap items-center gap-2 text-xs">
@@ -405,8 +408,11 @@ function ChatTaskCard({ task, onOpen }: {
         )}
       </div>
       {task.result && (
-        <div className="mt-2 max-h-60 overflow-y-auto text-[13px] leading-[1.7] text-fg">
-          <Markdown text={task.result} />
+        <div className="mt-2 flex max-h-60 flex-col gap-2 overflow-y-auto text-[13px] leading-[1.7] text-fg">
+          {resultBody.trim() && <Markdown text={resultBody} />}
+          {resultAssets.length > 0 && (
+            <GeneratedAssetCards assets={resultAssets} projectPath={projectPath} variant="compact" />
+          )}
         </div>
       )}
     </div>
@@ -1145,7 +1151,12 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
             const isLatestAssistant =
               index === chat.messages.length - 1 && message.role === "assistant";
             return message.task ? (
-              <ChatTaskCard key={message.id} task={message.task} onOpen={botChat?.onOpenTask} />
+              <ChatTaskCard
+                key={message.id}
+                task={message.task}
+                projectPath={assetProjectPath || undefined}
+                onOpen={botChat?.onOpenTask}
+              />
             ) : (
               <React.Fragment key={`${message.id}_${index}`}>
                 {isLatestAssistant && !chat.compacting && (chat.thinking || (chat.streaming && !message.content)) && (

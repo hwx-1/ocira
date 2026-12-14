@@ -694,6 +694,7 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
             <GroupDiscussionSplit
               thread={discussionThread}
               bots={botOf}
+              projectPath={active?.projectPath}
               onReply={(author, snippet, messageId) => setReplyTo({ id: messageId, author, snippet })}
               onAppendMention={appendMention}
             />
@@ -791,6 +792,7 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
           createdAt={m.createdAt}
           dispatches={m.meta.dispatches as GroupBatchDispatch[]}
           bots={botOf}
+          projectPath={active?.projectPath}
           streams={collab.groupTaskStreams}
           taskMessages={taskMessagesMap}
           pendingApprovalTaskIds={pendingApprovalTaskIds}
@@ -825,6 +827,8 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
       const boardTitle = typeof m.meta?.boardTitle === "string" ? m.meta.boardTitle : "";
       const percent = typeof m.meta?.percent === "number" ? `${m.meta.percent}%` : "";
       const output = typeof m.meta?.result === "string" ? m.meta.result : "";
+      // 任务板交付摘要里如果带「已生成素材」清单，同样渲染成可打开 / 可预览的卡片
+      const { body: outputBody, assets: outputAssets } = parseGeneratedAssets(cleanGroupSummary(output) || output);
       const tone = action === "failed" || action === "cancelled" ? "text-red" : action === "completed" ? "text-green" : "text-fg-muted";
       return (
         <div className="flex w-full items-start gap-1.5 rounded-xl bg-subtle/60 px-3 py-2 text-xs" key={m.id}>
@@ -841,7 +845,14 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
             <div className="mt-0.5 whitespace-pre-wrap break-words text-fg-muted">{m.content}</div>
             {output && (
               <div className="mt-1.5 max-h-48 overflow-y-auto rounded-lg bg-surface/80 px-2.5 py-1.5">
-                <Markdown text={cleanGroupSummary(output) || output} className="text-[12.5px] leading-6 text-fg" />
+                {outputBody.trim() && (
+                  <Markdown text={outputBody} className="text-[12.5px] leading-6 text-fg" />
+                )}
+                {outputAssets.length > 0 && (
+                  <div className={outputBody.trim() ? "mt-2" : ""}>
+                    <GeneratedAssetCards assets={outputAssets} projectPath={active?.projectPath} variant="compact" />
+                  </div>
+                )}
               </div>
             )}
           </div>
@@ -852,6 +863,10 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
     if (m.kind === "result") {
       const status = (m.meta?.status as GroupMemberState) ?? "completed";
       const result = typeof m.meta?.result === "string" ? m.meta.result : undefined;
+      // 任务结果里落盘的素材同样变成可打开 / 可预览的卡片（落在群项目目录）
+      const { body: resultBody, assets: resultAssets } = parseGeneratedAssets(
+        cleanGroupSummary(result ?? "") || result || ""
+      );
       return (
         <div className="group my-1.5 w-full rounded-xl bg-subtle/70 px-3.5 py-2.5 text-[12.5px]" key={m.id}>
           <div className="flex items-center gap-1.5">
@@ -886,7 +901,14 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
           </div>
           {result && (
             <div className="mt-2 max-h-72 overflow-y-auto rounded-lg bg-surface/80 px-3 py-2">
-              <Markdown text={cleanGroupSummary(result) || result} className="text-[13px] leading-6 text-fg" />
+              {resultBody.trim() && (
+                <Markdown text={resultBody} className="text-[13px] leading-6 text-fg" />
+              )}
+              {resultAssets.length > 0 && (
+                <div className={resultBody.trim() ? "mt-2" : ""}>
+                  <GeneratedAssetCards assets={resultAssets} projectPath={active?.projectPath} variant="compact" />
+                </div>
+              )}
             </div>
           )}
         </div>

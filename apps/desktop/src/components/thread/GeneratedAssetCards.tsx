@@ -15,6 +15,7 @@ import {
  * 对话 / 群聊里「AI 生成素材」的可见化卡片：
  * - 图片类自动拉取缩略预览（≤3MB），点开看大图；超限或加载失败时退化为「打开」按钮
  * - 所有素材都能「打开」（按设置页「文件默认打开方式」调用系统程序）与「复制路径」
+ * - `variant="compact"`：分栏 / 窄容器里一行一个素材（小缩略图 + 文件名 + 打开），信息不丢
  * 素材是 daemon 真实写进项目的文件，卡片只是它的可视化入口，不做任何二次缓存。
  */
 
@@ -38,16 +39,32 @@ function copyText(text: string): Promise<void> {
   return Promise.resolve();
 }
 
+/** 收起态速览 / 头部的小标签：提示这条回复带了 N 个素材（展开分栏即可看到卡片） */
+export function GeneratedAssetChip({ count, className = "" }: { count: number; className?: string }) {
+  if (count <= 0) return null;
+  return (
+    <span
+      className={`inline-flex shrink-0 items-center gap-1 rounded-full bg-accent/10 px-1.5 py-px text-[10px] font-medium whitespace-nowrap text-accent ${className}`}
+    >
+      <Images size={9} />
+      {count} 个素材
+    </span>
+  );
+}
+
 interface GeneratedAssetCardsProps {
   assets: GeneratedAssetView[];
   /** 素材所属项目根目录（缺省时只能复制路径，不能打开/预览） */
   projectPath?: string;
+  /** grid：消息流里的卡片网格；compact：分栏 / 抽屉 / 任务板里的紧凑行 */
+  variant?: "grid" | "compact";
 }
 
-export function GeneratedAssetCards({ assets, projectPath }: GeneratedAssetCardsProps) {
+export function GeneratedAssetCards({ assets, projectPath, variant = "grid" }: GeneratedAssetCardsProps) {
   const [lightbox, setLightbox] = useState<{ name: string; dataUrl: string; path: string } | null>(null);
   if (assets.length === 0) return null;
   const root = String(projectPath ?? "").trim();
+  const compact = variant === "compact";
 
   return (
     <div className="flex w-full flex-col gap-2">
@@ -55,35 +72,56 @@ export function GeneratedAssetCards({ assets, projectPath }: GeneratedAssetCards
         <Images size={12} className="shrink-0" />
         <span>{root ? `已生成素材 · 已写入项目（${assets.length}）` : `已生成素材（${assets.length}）`}</span>
       </div>
-      <div className="grid grid-cols-2 gap-2 sm:grid-cols-[repeat(auto-fill,minmax(210px,1fr))]">
-        {assets.map((asset) => (
-          <AssetCard
-            key={asset.path}
-            asset={asset}
-            absPath={root ? joinPath(root, asset.path) : ""}
-            onPreview={(payload) => setLightbox(payload)}
-          />
-        ))}
-      </div>
+      {compact ? (
+        <div className="flex min-w-0 flex-col gap-1.5">
+          {assets.map((asset) => (
+            <AssetCard
+              key={asset.path}
+              asset={asset}
+              absPath={root ? joinPath(root, asset.path) : ""}
+              variant="row"
+              onPreview={(payload) => setLightbox(payload)}
+            />
+          ))}
+        </div>
+      ) : (
+        <div className="grid grid-cols-2 gap-2 sm:grid-cols-[repeat(auto-fill,minmax(210px,1fr))]">
+          {assets.map((asset) => (
+            <AssetCard
+              key={asset.path}
+              asset={asset}
+              absPath={root ? joinPath(root, asset.path) : ""}
+              variant="card"
+              onPreview={(payload) => setLightbox(payload)}
+            />
+          ))}
+        </div>
+      )}
       {lightbox && <AssetLightbox {...lightbox} onClose={() => setLightbox(null)} />}
     </div>
   );
 }
 
+type PreviewPayload = { name: string; dataUrl: string; path: string };
+
 function AssetCard({
   asset,
   absPath,
+  variant,
   onPreview
 }: {
   asset: GeneratedAssetView;
   absPath: string;
-  onPreview: (payload: { name: string; dataUrl: string; path: string }) => void;
+  variant: "card" | "row";
+  onPreview: (payload: PreviewPayload) => void;
 }) {
   const [dataUrl, setDataUrl] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [opening, setOpening] = useState(false);
   const [copied, setCopied] = useState(false);
+  /** 用户点了缩略图但图还没加载完：加载完成后直接弹大图 */
+  const [wantPreview, setWantPreview] = useState(false);
   const aliveRef = useRef(true);
   useEffect(() => {
     aliveRef.current = true;
@@ -118,6 +156,24 @@ function AssetCard({
     void loadPreview();
   }, [isImage, absPath, tooBigForAuto, loadPreview]);
 
+  // 用户点了「先加载再预览」的缩略图：图到了就弹大图
+  useEffect(() => {
+    if (!wantPreview || !dataUrl) return;
+    setWantPreview(false);
+    onPreview({ name: asset.name, dataUrl, path: asset.path });
+  }, [wantPreview, dataUrl, asset.name, asset.path, onPreview]);
+
+  const requestPreview = useCallback(() => {
+    if (!isImage) return;
+    if (dataUrl) {
+      onPreview({ name: asset.name, dataUrl, path: asset.path });
+      return;
+    }
+    if (!absPath) return;
+    setWantPreview(true);
+    void loadPreview();
+  }, [isImage, dataUrl, absPath, loadPreview, onPreview, asset.name, asset.path]);
+
   const openExternal = useCallback(async () => {
     if (!absPath) return;
     setOpening(true);
@@ -138,6 +194,64 @@ function AssetCard({
       window.setTimeout(() => aliveRef.current && setCopied(false), 1400);
     });
   };
+
+  if (variant === "row") {
+    return (
+      <div className="group/asset flex min-w-0 items-center gap-2 rounded-lg border border-line/70 bg-subtle/50 px-2 py-1.5">
+        {isImage ? (
+          <button
+            type="button"
+            className="flex h-9 w-9 shrink-0 cursor-zoom-in items-center justify-center overflow-hidden rounded-md bg-surface/70 ring-1 ring-line/60"
+            title={dataUrl ? "点击查看大图" : absPath ? (tooBigForAuto ? AUTO_PREVIEW_HINT : "加载预览") : "未绑定项目目录，无法预览"}
+            onClick={requestPreview}
+          >
+            {dataUrl ? (
+              <img src={dataUrl} alt={asset.name} className="h-full w-full object-cover" />
+            ) : loading ? (
+              <Loader2 size={12} className="animate-spin text-fg-faint" />
+            ) : (
+              <ImageOff size={13} className="text-fg-faint" />
+            )}
+          </button>
+        ) : (
+          <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-md bg-surface/70 ring-1 ring-line/60">
+            <KindIcon kind={asset.kind} size={14} />
+          </span>
+        )}
+        <div className="flex min-w-0 flex-1 flex-col">
+          <div className="flex min-w-0 items-center gap-1.5">
+            <span className="min-w-0 flex-1 truncate text-[12px] font-medium text-fg" title={asset.path}>
+              {asset.name}
+            </span>
+            <span className="shrink-0 text-[10px] text-fg-faint">{assetKindLabel(asset.kind)}</span>
+          </div>
+          <div className="flex min-w-0 items-center gap-1.5 text-[10.5px] text-fg-faint">
+            <span className="min-w-0 flex-1 truncate font-code" title={asset.path}>{asset.path}</span>
+            {asset.bytes !== undefined && <span className="shrink-0">{formatBytes(asset.bytes)}</span>}
+          </div>
+        </div>
+        <button
+          type="button"
+          disabled={!absPath || opening}
+          title={absPath ? "用系统默认程序打开" : "未绑定项目目录，无法打开"}
+          className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md px-1.5 text-[11px] text-fg-muted transition-colors hover:bg-hover hover:text-fg disabled:opacity-40"
+          onClick={() => void openExternal()}
+        >
+          {opening ? <Loader2 size={11} className="animate-spin" /> : <ExternalLink size={11} />}
+          <span>打开</span>
+        </button>
+        <button
+          type="button"
+          title="复制项目内相对路径"
+          className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-fg-faint transition-colors hover:bg-hover hover:text-fg"
+          onClick={copyPath}
+        >
+          {copied ? <Check size={11} className="text-green" /> : <Copy size={11} />}
+        </button>
+        {error && <div className="min-w-0 shrink break-words text-[10.5px] text-red">{error}</div>}
+      </div>
+    );
+  }
 
   return (
     <div className="group/asset flex min-w-0 flex-col overflow-hidden rounded-xl border border-line/70 bg-subtle/50">
