@@ -45,8 +45,10 @@ describe("resolveSafePathInRoots", () => {
     expect(resolved.fullPath).toBe(fs.realpathSync(path.join(extra, "b.txt")));
   });
 
-  it("未知 root 报错", () => {
+  it("未知 root 报错并回列可用根目录", () => {
     expect(() => resolveSafePathInRoots(roots(), "nope", "a.txt")).toThrow(/未知的根目录/);
+    // 模型常把子目录当 root 传进来，报错需带回可用根目录，便于它下一轮自我纠正
+    expect(() => resolveSafePathInRoots(roots(), path.join(primary, "src"), "a.txt")).toThrow(/可用根目录/);
   });
 
   it("越界路径被拒绝", () => {
