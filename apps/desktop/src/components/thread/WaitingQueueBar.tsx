@@ -75,7 +75,7 @@ export function WaitingQueueBar({
       <div className="flex items-center gap-2 px-3.5 pt-2.5 pb-1.5">
         <Clock size={13} className="shrink-0 text-amber" />
         <span className="text-[12px] font-semibold text-fg">等待处理的消息 ({items.length})</span>
-        <span className="hidden text-[11px] text-fg-faint sm:inline">当前回复完成后将自动发送，也可随时编辑或一键抢发</span>
+        <span className="hidden text-[11px] text-fg-faint sm:inline">当前回复完成后将自动发送（停止本轮也会立刻发送），也可随时编辑或一键抢发</span>
         <button
           type="button"
           disabled={disabled}

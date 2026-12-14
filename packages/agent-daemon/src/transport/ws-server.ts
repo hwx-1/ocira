@@ -102,6 +102,7 @@ import { Semaphore } from "../system/semaphore.js";
 import { createQueueTools } from "../system/queue-tools.js";
 import { attachmentDataURL, parseTaskAttachmentIds, requireAttachments, saveAttachment } from "../system/attachments.js";
 import { prepareTaskExecution } from "../system/execution-preparation.js";
+import { decideQueuedFollowUps } from "../system/follow-up-queue.js";
 import { installPlugin, listPlugins, setPluginEnabled, uninstallPlugin } from "../system/plugins.js";
 import { PluginCenterService } from "../plugin-registry/service.js";
 import { createCoreHarness } from "../plugin-kernel/defaults.js";
@@ -370,7 +371,7 @@ export class DaemonControlHub {
   /** 全局任务并发上限；超出的任务排队等待槽位（随设置页「速度」动态调整） */
   private taskSemaphore = new Semaphore(engineSettings.get().execution.maxConcurrentTasks);
   /** 运行/排队中的任务 -> 取消控制器与启动状态 */
-  private activeTasks = new Map<string, { controller: AbortController; started: boolean; resumeAfterAbort?: boolean }>();
+  private activeTasks = new Map<string, { controller: AbortController; started: boolean }>();
   /** Codex-style mid-turn steering buffer: consumed between tool steps without aborting in-flight work. */
   private steeringQueues = new Map<string, Array<{ followUpId: number; prompt: string }>>();
   private resumingFollowUps = new Map<string, { cancelled: boolean }>();
@@ -4057,7 +4058,7 @@ export class DaemonControlHub {
             let stoppedCurrent = false;
             if (taskEntry?.started) {
               // 停止尚未完成的当前任务轮次，并立即切入执行最新队列消息
-              taskEntry.resumeAfterAbort = true;
+              // （本轮结算会保留等待区，由 finally 里的 continueQueuedFollowUp 续跑队首）
               this.abortTaskRound(taskId, "task-steered");
               stoppedCurrent = true;
             } else if (!taskEntry && !this.resumingFollowUps.has(taskId)) {
@@ -4628,7 +4629,6 @@ export class DaemonControlHub {
                 ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { cancelled: false, message: "任务不在运行或排队中（可能已结束）" } }));
               }
             } else {
-              entry.resumeAfterAbort = false;
               entry.controller.abort();
               // 该任务名下仍在挂起的审批全部自动拒绝，避免僵尸审批
               for (const [approvalId, pending] of this.pendingApprovals) {
@@ -5251,10 +5251,14 @@ export class DaemonControlHub {
       const post = runHooks("post-task", { taskId, cwd: task.worktreePath ?? task.workspacePath });
       if (!post.ok) console.error(`[Hooks] post-task 钩子失败（任务 ${taskId}）: ${post.failure?.reason}`);
     }
-    // 用户取消清空追问。转向只停止本轮，保留已接收的追问。
-    const explicitlyCancelled = status === "cancelled" && !this.activeTasks.get(taskId)?.resumeAfterAbort;
-    if (explicitlyCancelled) daemonDb.clearQueuedFollowUps(taskId);
-    const continueNext = !explicitlyCancelled && daemonDb.countQueuedFollowUps(taskId) > 0;
+    // 停止只打断本轮运行：等待区里的追问不清空，本轮收敛后由 finally 里的 continueQueuedFollowUp 立刻发送。
+    // 例外：任务还没真正开跑就被取消（activeTasks 已摘除、没有 finally 接手）时整任务取消，队列随之作废。
+    const queuedDecision = decideQueuedFollowUps({
+      roundStarted: this.activeTasks.get(taskId)?.started === true,
+      queuedCount: daemonDb.countQueuedFollowUps(taskId)
+    });
+    if (queuedDecision.discardQueued) daemonDb.clearQueuedFollowUps(taskId);
+    const continueNext = queuedDecision.continueNext;
     // worktree 隔离任务：终态时把工作树变更自动提交到任务分支，供变更面板审查与应用
     try {
       if (status !== "waiting_input" && task?.isolation === "worktree" && task.worktreeState === "active" && task.worktreePath && fs.existsSync(task.worktreePath)) {
