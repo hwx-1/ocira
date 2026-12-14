@@ -1091,7 +1091,11 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
           )}
           {!showingCloud && (chat.messages.length === 0 || isOnlyKickoffFailed) && !chat.loadingHistory && (
             <div className="m-auto flex w-full max-w-[440px] flex-col items-center gap-3 py-6 text-center">
-              {bot ? <BotAvatar avatar={bot.avatar} size="2xl" /> : <MessageSquare size={26} className="text-fg-faint" />}
+              {bot ? (
+                <BotAvatar avatar={bot.avatar} size="2xl" state={working ? "working" : "idle"} />
+              ) : (
+                <MessageSquare size={26} className="text-fg-faint" />
+              )}
               <div>
                 <h2 className="m-0 text-[21px] font-semibold tracking-tight text-fg">
                   {bot ? bot.name : "开始对话"}

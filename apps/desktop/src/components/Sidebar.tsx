@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { BotAvatar } from "./BotAvatar";
+import { BOT_AVATAR_MOTION_BUDGET } from "../lib/bot-avatar-state";
 import {
   Archive,
   Bot,
@@ -333,7 +334,7 @@ export function Sidebar(props: SidebarProps) {
 
         {bots.length > 0 ? (
           <div className="max-h-48 space-y-0.5 overflow-y-auto">
-            {bots.map((bot) => {
+            {bots.map((bot, botIdx) => {
               const active = bot.id === activeBotId;
               return (
                 <button
@@ -345,7 +346,7 @@ export function Sidebar(props: SidebarProps) {
                     active ? "bg-active text-fg" : "text-fg hover:bg-hover"
                   }`}
                 >
-                  <BotAvatar avatar={bot.avatar} size="md" />
+                  <BotAvatar avatar={bot.avatar} size="md" animated={botIdx < BOT_AVATAR_MOTION_BUDGET} />
                   <span className="min-w-0 flex-1">
                     <span className={`block truncate text-[12.5px] leading-tight ${active ? "font-semibold" : "font-medium"}`}>
                       {bot.name}

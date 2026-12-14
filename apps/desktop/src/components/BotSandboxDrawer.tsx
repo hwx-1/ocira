@@ -34,6 +34,7 @@ import {
   type WorkerState
 } from "../lib/workspace-types";
 import { BotAvatar } from "./BotAvatar";
+import { botVisualStateFromRuntime } from "../lib/bot-avatar-state";
 import { ActivityLog } from "./thread/ActivityLog";
 import { ThinkingRow } from "./thread/ThreadPrimitives";
 
@@ -255,7 +256,7 @@ export function BotSandboxDrawer({
     <div className="flex w-[440px] shrink-0 flex-col bg-sidebar max-[1100px]:w-[360px]">
       {/* 头部：Bot 身份 + 独立沙箱标识 */}
       <div className="flex items-center gap-2.5 px-3.5 pt-3 pb-2">
-        <BotAvatar avatar={bot.avatar} size="md" />
+        <BotAvatar avatar={bot.avatar} size="md" state={botVisualStateFromRuntime(effectiveState)} />
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-1.5">
             <span className="truncate text-[13px] font-semibold text-fg">{bot.name}</span>
