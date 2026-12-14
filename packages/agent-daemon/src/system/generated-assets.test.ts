@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   GENERATED_ASSET_DIR,
+  ensureAssetDirIgnored,
   extractGeneratedAssets,
   ingestGeneratedAssets,
   persistGeneratedAssets
@@ -122,6 +123,36 @@ describe("ingestGeneratedAssets", () => {
     const again = persistGeneratedAssets({ projectPath: project, assets: extractGeneratedAssets(["```svg logo.svg", SVG_SOURCE, "```"].join("\n")) });
     expect(again.map((a) => a.path)).toEqual([`${GENERATED_ASSET_DIR}/logo.svg`]);
     expect(fs.readdirSync(path.join(project, GENERATED_ASSET_DIR)).sort()).toEqual(["logo-2.svg", "logo.svg"]);
+  });
+
+  it("落盘后自动把 myagent-assets/ 追加进 git 仓库项目的 .gitignore", () => {
+    fs.mkdirSync(path.join(project, ".git"));
+    fs.writeFileSync(path.join(project, ".gitignore"), "node_modules/\n", "utf8");
+    const reply = ["```svg logo.svg", SVG_SOURCE, "```"].join("\n");
+    ingestGeneratedAssets({ text: reply, projectPath: project });
+
+    const content = fs.readFileSync(path.join(project, ".gitignore"), "utf8");
+    expect(content).toContain("node_modules/");
+    expect(content).toContain(`${GENERATED_ASSET_DIR}/`);
+
+    // 再来一次不会重复追加
+    ingestGeneratedAssets({ text: ["```svg badge.svg", SVG_SOURCE, "```"].join("\n"), projectPath: project });
+    const again = fs.readFileSync(path.join(project, ".gitignore"), "utf8");
+    expect(again.split("\n").filter((line) => line.trim() === `${GENERATED_ASSET_DIR}/`)).toHaveLength(1);
+  });
+
+  it("不是 git 仓库或没有 .gitignore 时不新建、不改动用户文件", () => {
+    expect(ensureAssetDirIgnored(project)).toBe(false);
+    expect(fs.existsSync(path.join(project, ".gitignore"))).toBe(false);
+
+    fs.mkdirSync(path.join(project, ".git"));
+    expect(ensureAssetDirIgnored(project)).toBe(false);
+    expect(fs.existsSync(path.join(project, ".gitignore"))).toBe(false);
+
+    fs.writeFileSync(path.join(project, ".gitignore"), "dist/\n", "utf8");
+    expect(ensureAssetDirIgnored(project)).toBe(true);
+    // 已经写过一次后再调用是幂等的
+    expect(ensureAssetDirIgnored(project)).toBe(false);
   });
 
   it("文件名里的目录穿越与非法字符被清理，落盘路径始终在项目目录内", () => {

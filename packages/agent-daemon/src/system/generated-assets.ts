@@ -377,6 +377,37 @@ function assetToBuffer(asset: ExtractedGeneratedAsset): Buffer | undefined {
   return undefined;
 }
 
+/**
+ * 让落盘目录不被误提交：项目是 git 仓库、根目录已有 .gitignore 时追加一行 `myagent-assets/`。
+ * 不新建 .gitignore（避免在用户目录里凭空造文件），也不改动已有条目。
+ */
+export function ensureAssetDirIgnored(projectPath: string, dirName: string = GENERATED_ASSET_DIR): boolean {
+  const root = String(projectPath ?? "").trim();
+  if (!root || !/^[A-Za-z0-9._-]+$/.test(dirName) || dirName === "." || dirName === "..") return false;
+  const ignoreFile = path.join(root, ".gitignore");
+  try {
+    if (!fs.existsSync(path.join(root, ".git"))) return false;
+    if (!fs.existsSync(ignoreFile)) return false;
+    const current = fs.readFileSync(ignoreFile, "utf8");
+    const entry = `${dirName}/`;
+    const patterns = new Set([entry, dirName, `/${entry}`, `/${dirName}`]);
+    const already = current
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .some((line) => patterns.has(line));
+    if (already) return false;
+    const prefix = current.length === 0 || current.endsWith("\n") ? "" : "\n";
+    fs.writeFileSync(
+      ignoreFile,
+      `${current}${prefix}\n# AI 对话生成的素材（自动落盘目录，不入库）\n${entry}\n`,
+      "utf8"
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** 把提取出的素材真实写入项目目录（同内容复用、异内容自动改名，避免覆盖用户文件） */
 export function persistGeneratedAssets(options: {
   projectPath?: string | null;
@@ -446,6 +477,8 @@ export function persistGeneratedAssets(options: {
       ...(asset.source ? { source: asset.source } : {})
     });
   }
+  // 素材真的落盘了才顺手把目录加进项目 .gitignore，避免污染用户的 git 变更
+  if (persisted.length > 0) ensureAssetDirIgnored(root, dirName);
   return persisted;
 }
 

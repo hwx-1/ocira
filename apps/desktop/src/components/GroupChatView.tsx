@@ -36,6 +36,8 @@ import { SummonMenu, TurnSkillBadges } from "./SummonMenu";
 import { JumpToLatestButton } from "./thread/JumpToLatestButton";
 import { useJumpToLatest } from "../hooks/useJumpToLatest";
 import { Markdown } from "./thread/Markdown";
+import { GeneratedAssetCards } from "./thread/GeneratedAssetCards";
+import { parseGeneratedAssets } from "../lib/generated-assets";
 import { ThinkingRow, WorkingIndicator } from "./thread/ThreadPrimitives";
 import { GroupBatchSplit } from "./group/GroupBatchSplit";
 import { GroupDiscussionSplit } from "./group/GroupDiscussionSplit";
@@ -705,6 +707,9 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
       const thinkingText = typeof m.meta?.thinking === "string" ? m.meta.thinking : "";
       const thinkingDurationMs = typeof m.meta?.thinkingDurationMs === "number" ? m.meta.thinkingDurationMs : undefined;
       const openThisBot = () => bot && inspectBot(bot.id, { messageId: m.id });
+      // 群聊发言里「已生成素材」清单同样渲染成可打开 / 可预览的卡片（素材落在群项目目录）
+      const summary = cleanGroupSummary(m.content) || m.content;
+      const { body: bodyText, assets: assetViews } = parseGeneratedAssets(summary);
       return (
         <div className="group flex w-full items-start gap-2.5" key={m.id}>
           <button
@@ -765,7 +770,12 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
               </div>
             )}
             <div className="pt-0.5">
-              <Markdown text={cleanGroupSummary(m.content) || m.content} className="text-[14px] leading-[1.78] text-fg" />
+              <Markdown text={bodyText} className="text-[14px] leading-[1.78] text-fg" />
+              {assetViews.length > 0 && (
+                <div className="mt-2">
+                  <GeneratedAssetCards assets={assetViews} projectPath={active?.projectPath} />
+                </div>
+              )}
             </div>
           </div>
         </div>

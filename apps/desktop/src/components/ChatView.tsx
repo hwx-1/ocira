@@ -34,6 +34,8 @@ import { composerControl } from "../lib/composer-control";
 import { SummonMenu, TurnBotBadge, TurnSkillBadges } from "./SummonMenu";
 import { MenuItem, Picker } from "./Picker";
 import { CopyButton, Markdown } from "./thread/Markdown";
+import { GeneratedAssetCards } from "./thread/GeneratedAssetCards";
+import { parseGeneratedAssets, type GeneratedAssetView } from "../lib/generated-assets";
 import { JumpToLatestButton } from "./thread/JumpToLatestButton";
 import { useJumpToLatest } from "../hooks/useJumpToLatest";
 import { MessageEditor } from "./thread/MessageEditor";
@@ -224,12 +226,15 @@ function ChatMessageItem({
   message,
   streaming,
   botId,
+  projectPath,
   onEdit,
   onRecall
 }: {
   message: ChatMessageView;
   streaming: boolean;
   botId?: string;
+  /** 当前项目目录：AI 生成素材的落盘清单一律按它解析成可打开 / 可预览的卡片 */
+  projectPath?: string;
   onEdit?: (messageId: number, newText: string, images: string[]) => Promise<void> | void;
   onRecall?: (messageId: number) => Promise<void> | void;
 }) {
@@ -243,7 +248,18 @@ function ChatMessageItem({
     [botId, message.role, message.content, typing]
   );
   const finalText = parsed ? parsed.cleanText : message.content;
-  const shown = useTypewriter(finalText, typing);
+  /**
+   * 助手消息末尾的「已生成素材」落盘清单：正文里去掉清单文本（避免和卡片重复），
+   * 由卡片呈现真实文件路径 + 缩略图 + 打开入口。流式输出途中不做替换，避免正文抖动。
+   */
+  const assetSplit = React.useMemo(
+    () =>
+      message.role === "assistant" && !typing
+        ? parseGeneratedAssets(finalText)
+        : { body: finalText, assets: [] as GeneratedAssetView[] },
+    [message.role, typing, finalText]
+  );
+  const shown = useTypewriter(assetSplit.body, typing);
 
   if (message.role === "user" && isBotCreatedKickoff(message.content)) {
     return (
@@ -351,6 +367,9 @@ function ChatMessageItem({
             }
           />
         </div>
+      )}
+      {!typing && assetSplit.assets.length > 0 && (
+        <GeneratedAssetCards assets={assetSplit.assets} projectPath={projectPath} />
       )}
       {!typing && finalText.trim() && (
         <div className="flex items-center gap-1 opacity-0 transition-opacity group-hover/answer:opacity-100 focus-within:opacity-100">
@@ -1142,6 +1161,7 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
                   message={message}
                   streaming={chat.streaming}
                   botId={botChat?.bot.id}
+                  projectPath={assetProjectPath || undefined}
                   onEdit={
                     !showingCloud
                       ? async (messageId, newText, imgs) => {

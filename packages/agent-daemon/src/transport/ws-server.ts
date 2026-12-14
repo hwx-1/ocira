@@ -3799,7 +3799,9 @@ export class DaemonControlHub {
           } else if (method === "fs.list") {
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: listDir(String(params.path || ""), Boolean(params.showHidden)) }));
           } else if (method === "fs.read") {
-            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: readFile(String(params.path || "")) }));
+            // encoding:"base64" → 返回 data URL，供聊天里生成的图片素材行内预览
+            const encoding = params.encoding === "base64" ? "base64" : undefined;
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: readFile(String(params.path || ""), { encoding }) }));
           } else if (method === "fs.write") {
             const result = writeFile(String(params.path || ""), String(params.content ?? ""), Boolean(params.createParents));
             this.broadcast({ type: "fs.changed", path: result.path, kind: "write" });
