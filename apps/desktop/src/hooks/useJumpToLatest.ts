@@ -120,25 +120,46 @@ export function useJumpToLatest(options: UseJumpToLatestOptions): JumpToLatestCo
 
   useEffect(() => () => stopJumping(), [stopJumping]);
 
-  // 监听滚动位置：判断是否贴底，回到底部时清零未读
-  useEffect(() => {
+  // 监听滚动位置：判断是否贴底，回到底部时清零未读。
+  // 滚动容器可能在渲染中被替换（群聊切到任务板再切回、任务详情切到执行视图再切回），
+  // 所以每次渲染后都校准绑定的元素，避免监听落在已经卸载的旧节点上。
+  const onScrollRef = useRef<() => void>(() => {});
+  onScrollRef.current = () => {
     const el = ref.current;
     if (!el) return;
-    const onScroll = () => {
-      const near = isNearBottom(el, threshold);
-      if (near) stopJumping();
-      else if (jumpingRef.current) return;
-      if (near === atBottomRef.current) return;
-      atBottomRef.current = near;
-      setAtBottom(near);
-      if (near) {
-        baselineRef.current = countRef.current;
-        setUnread(0);
+    const near = isNearBottom(el, threshold);
+    if (near) stopJumping();
+    else if (jumpingRef.current) return;
+    if (near === atBottomRef.current) return;
+    atBottomRef.current = near;
+    setAtBottom(near);
+    if (near) {
+      baselineRef.current = countRef.current;
+      setUnread(0);
+    }
+  };
+  const boundRef = useRef<HTMLElement | null>(null);
+  const listenerRef = useRef<(() => void) | null>(null);
+  useEffect(() => {
+    if (boundRef.current === ref.current) return;
+    if (boundRef.current && listenerRef.current) {
+      boundRef.current.removeEventListener("scroll", listenerRef.current);
+    }
+    boundRef.current = ref.current;
+    listenerRef.current = null;
+    if (!boundRef.current) return;
+    const listener = () => onScrollRef.current();
+    listenerRef.current = listener;
+    boundRef.current.addEventListener("scroll", listener, { passive: true });
+  });
+  useEffect(
+    () => () => {
+      if (boundRef.current && listenerRef.current) {
+        boundRef.current.removeEventListener("scroll", listenerRef.current);
       }
-    };
-    el.addEventListener("scroll", onScroll, { passive: true });
-    return () => el.removeEventListener("scroll", onScroll);
-  }, [ref, threshold, stopJumping]);
+    },
+    []
+  );
 
   // 内容变化：贴底时跟随，离开底部时累计未读
   useEffect(() => {

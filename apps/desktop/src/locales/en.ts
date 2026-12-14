@@ -828,6 +828,8 @@ export const en: Record<string, string> = {
   "chat.cloudLoadEarlier": "Load earlier messages",
   "chat.cloudNoMessages": "No cloud messages to show",
   "chat.cloudComposerHint": "This is read-only cloud history. To continue, open this conversation on the original device.",
+  "chat.jumpToLatest": "Jump to latest",
+  "chat.jumpToLatestUnread": "{count} new messages",
   "task.cloudHistory": "Cloud history",
   "task.cloudHistoryTitle": "Cloud sync for this task",
   "task.cloudUnavailable": "No cloud events yet; upload may still be in progress",
