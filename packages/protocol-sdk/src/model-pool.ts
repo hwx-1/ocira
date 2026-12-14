@@ -254,7 +254,12 @@ export const ChatSendInputSchema = z.object({
   /** 客户端用来识别早于 RPC 响应到达的流事件。 */
   requestId: z.string().min(1).max(128).optional(),
   /** 显式重试上一条未收到回复的用户消息，复用已落库的该条消息而不重复写入。 */
-  retry: z.boolean().optional()
+  retry: z.boolean().optional(),
+  /**
+   * 客户端当前打开的项目目录：AI 生成的素材（图片/图标/PDF 等）会写入该项目的 myagent-assets/ 目录。
+   * Bot 对话优先用 Bot 自己绑定的项目目录。
+   */
+  projectPath: z.string().min(1).optional()
 });
 
 export type ChatSendInput = z.input<typeof ChatSendInputSchema>;

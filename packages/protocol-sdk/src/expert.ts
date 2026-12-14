@@ -47,7 +47,7 @@ export const EXPERT_CAPABILITY_META: Record<ExpertCapability, { label: string; d
 };
 
 const READ_TOOLS: BuiltinSystemToolName[] = ["fs.readFile", "fs.listDir", "fs.searchCode", "fs.listRoots"];
-const CODE_TOOLS: BuiltinSystemToolName[] = [...READ_TOOLS, "fs.editFile", "fs.writeFile"];
+const CODE_TOOLS: BuiltinSystemToolName[] = [...READ_TOOLS, "fs.editFile", "fs.writeFile", "fs.writeAsset"];
 const TERMINAL_TOOLS: BuiltinSystemToolName[] = ["pty.execCommand", "job.status", "job.output", "job.kill"];
 const GIT_TOOLS: BuiltinSystemToolName[] = ["git.diff", "git.status"];
 const DELEGATE_TOOLS: BuiltinSystemToolName[] = [
@@ -94,7 +94,7 @@ export function inferExpertCapabilities(allowedTools: SystemToolName[]): ExpertC
     return ["all"];
   }
   const capabilities = new Set<ExpertCapability>();
-  if (tools.has("fs.writeFile") || tools.has("fs.editFile")) capabilities.add("code");
+  if (tools.has("fs.writeFile") || tools.has("fs.editFile") || tools.has("fs.writeAsset")) capabilities.add("code");
   if (READ_TOOLS.some((tool) => tools.has(tool))) capabilities.add("read");
   if (TERMINAL_TOOLS.some((tool) => tools.has(tool))) capabilities.add("terminal");
   if (GIT_TOOLS.some((tool) => tools.has(tool))) capabilities.add("git");

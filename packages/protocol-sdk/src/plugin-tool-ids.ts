@@ -4,6 +4,7 @@ export const BUILTIN_SYSTEM_TOOL_NAMES = [
   "fs.readFile",
   "fs.editFile",
   "fs.writeFile",
+  "fs.writeAsset",
   "fs.listDir",
   "fs.searchCode",
   "fs.listRoots",
