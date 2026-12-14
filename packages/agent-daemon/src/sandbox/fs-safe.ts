@@ -99,7 +99,14 @@ export function resolveSafePathInRoots(
   if (selector) {
     const wanted = fs.existsSync(selector) ? fs.realpathSync(path.resolve(selector)) : path.resolve(selector);
     const entry = entries.find((e) => e.path === wanted || e.name === selector);
-    if (!entry) throw new UnknownRootError(`未知的根目录: ${selector}`);
+    if (!entry) {
+      // 把可用根目录一并回给模型：否则模型只会反复猜同一个子目录，白跑若干步
+      const available = entries.map((e) => `${e.name}（${e.path}）`).join("、");
+      throw new UnknownRootError(
+        `未知的根目录: ${selector}；可用根目录: ${available}。`
+          + ` 用法：root 省略（相对路径落在主根 ${entries[0].name}），或传根名，或传根目录的绝对路径。`
+      );
+    }
     const fullPath = resolveRealPath(entry.path, targetPath);
     if (!isInside(entry.path, fullPath)) {
       throw new Error(`[Security] 拒绝访问工作区之外的路径: ${targetPath}`);

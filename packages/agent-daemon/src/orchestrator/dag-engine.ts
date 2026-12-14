@@ -126,6 +126,17 @@ export interface RuntimeDagNode extends PlannedDagNode {
 // 兼容既有引用（测试与外部调用从 dag-engine 直接取这个纯函数）。
 export { isIntroOnlyOutput };
 
+/**
+ * 模型通道连接类错误（网络抖动 / 上游重置 / 代理断开）：不是代码缺陷。
+ * 典型来源：fetch 在流式响应中途被对端 reset（ECONNRESET）、连接超时、DNS 抖动。
+ * 用途：①节点失败时给出「可直接继续续跑」的提示而非代码修复；②禁止为这类错误派发代码修复节点。
+ */
+export function isTransientModelLinkError(detail: string): boolean {
+  return /(ECONNRESET|ECONNABORTED|ECONNREFUSED|EPIPE|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH|EAI_AGAIN|ENOTFOUND|UND_ERR_SOCKET|UND_ERR_CLOSED|UND_ERR_CONNECT_TIMEOUT|UND_ERR_HEADERS_TIMEOUT|UND_ERR_BODY_TIMEOUT|socket hang up|other side closed|fetch failed|network error|net::ERR_|stream (?:closed|aborted))/i.test(
+    detail
+  );
+}
+
 const CONTINUATION_NUDGE =
   "上一段只有开场白。请沿用已取得的工具结果，继续完成本节点任务，不要重复有副作用的操作。" +
   "完成后给出完整结论（实际做了什么、验证了什么、还有哪些风险）。不要只回复打算做什么。";
@@ -1455,7 +1466,17 @@ ${expertsCatalogText}
         this.emitNodeStatus(taskId, node, `\n⏹ [节点已取消 ${node.id}] 任务被用户终止\n`);
         return;
       }
-      this.emitNodeStatus(taskId, node, `\n❌ [节点执行异常 ${node.id}] ${String(err)}\n`);
+      const detail = String(err);
+      if (isTransientModelLinkError(detail)) {
+        // 网络/上游波动不是本任务的代码问题：明确告知用户可以直接续跑，避免误以为任务坏了
+        this.emitNodeStatus(
+          taskId,
+          node,
+          `\n⚠️ [模型通道连接中断 ${node.id}] ${detail}\n💡 这是网络或上游模型服务的瞬时波动（不是代码问题），直接发送「继续」即可从当前进度续跑。\n`
+        );
+      } else {
+        this.emitNodeStatus(taskId, node, `\n❌ [节点执行异常 ${node.id}] ${detail}\n`);
+      }
     }
   }
 
@@ -1467,6 +1488,14 @@ ${expertsCatalogText}
   ) {
     // 禁止对修复节点/复测节点本身再次套娃触发自动修复
     if (failedNode.id.startsWith("fix_") || failedNode.id.startsWith("reverify")) {
+      return;
+    }
+    // 模型调用 / 鉴权 / 网络 / 配额异常不是代码缺陷，不应派发代码修复节点
+    if (!failedNode.isVerificationStep && /(API|401|403|404|429|500|502|503|timeout|ETIMEDOUT|ECONNREFUSED|ENOTFOUND|rate.?limit|quota|unauthorized|model.*not|没有可用模型|未配置模型)/i.test(errorDetail)) {
+      return;
+    }
+    // 连接被上游重置（ECONNRESET 等）同上：派代码修复节点只会白跑一轮
+    if (!failedNode.isVerificationStep && isTransientModelLinkError(errorDetail)) {
       return;
     }
     if (failedNode.retryCount >= this.maxFixRetries) {
