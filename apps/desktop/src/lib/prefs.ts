@@ -5,6 +5,7 @@
  */
 
 import { detectLanguage, setLanguage, type Language } from "./i18n";
+import { applyWindowChrome } from "./window-chrome";
 
 export type ThemePref = "system" | "light" | "dark";
 export type ThemeMode = Exclude<ThemePref, "system">;
@@ -341,6 +342,8 @@ export function applyPrefs(prefs: DesktopPrefs) {
     if (value) root.style.setProperty(name, value);
     else root.style.removeProperty(name);
   }
+  // 原生窗口外框（macOS 红绿灯 / 标题栏）跟主题统一：顶部不再是一条系统浅色条
+  applyWindowChrome({ background: palette.background });
 }
 
 /** 跟随系统主题时监听系统切换；返回取消订阅函数 */

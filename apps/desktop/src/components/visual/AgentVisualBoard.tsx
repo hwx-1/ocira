@@ -358,6 +358,7 @@ export function AgentVisualBoard({
           onOpenChanges={onOpenChanges}
           onClose={() => setSelectedNodeId(null)}
           compact={compact}
+          projectPath={task?.workspacePath}
         />
       )}
     </div>

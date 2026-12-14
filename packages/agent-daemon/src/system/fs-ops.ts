@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { FsEntry, FsReadResult } from "@myagent/protocol-sdk";
+import { resolveAssetMime } from "./generated-assets.js";
 
 /**
  * 用户级本地文件操作（桌面端「文件」视图的真实读写链路）。
@@ -12,6 +13,8 @@ import type { FsEntry, FsReadResult } from "@myagent/protocol-sdk";
 
 const READ_LIMIT = 2 * 1024 * 1024; // 2MB 编辑上限
 const WRITE_LIMIT = 5 * 1024 * 1024; // 5MB 写入上限
+/** 预览（data URL）读取上限：与素材落盘上限保持一致 */
+const DATA_URL_LIMIT = 8 * 1024 * 1024;
 const LIST_LIMIT = 2000;
 
 const DENIED_PREFIXES = [
@@ -86,10 +89,28 @@ function looksBinary(buf: Buffer): boolean {
   return n > 0 && suspicious / n > 0.1;
 }
 
-export function readFile(target: string): FsReadResult {
+export function readFile(target: string, options: { encoding?: "base64" } = {}): FsReadResult {
   const file = resolveUserPath(target);
   const st = fs.statSync(file);
   if (st.isDirectory()) throw new Error(`是目录而非文件: ${file}`);
+  if (options.encoding === "base64") {
+    // 图片预览：把文件读成 data URL（大小与素材落盘上限一致，避免把超大文件塞进消息流）
+    if (st.size > DATA_URL_LIMIT) {
+      throw new Error(`文件超过预览上限 ${DATA_URL_LIMIT / 1024 / 1024}MB: ${file}`);
+    }
+    const buf = fs.readFileSync(file);
+    const mimeType = resolveAssetMime(buf, undefined, path.basename(file));
+    return {
+      path: file,
+      content: "",
+      size: st.size,
+      mtime: st.mtimeMs,
+      truncated: false,
+      binary: true,
+      mimeType,
+      dataUrl: `data:${mimeType};base64,${buf.toString("base64")}`
+    };
+  }
   const fd = fs.openSync(file, "r");
   try {
     const head = Buffer.alloc(Math.min(st.size, 8192));

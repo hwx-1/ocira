@@ -216,7 +216,12 @@ export function Sidebar(props: SidebarProps) {
   };
 
   return (
-    <aside className="flex h-full w-[264px] shrink-0 flex-col bg-sidebar px-2.5 pt-2.5 pb-2 select-none max-[980px]:w-[216px]">
+    <aside
+      className="flex h-full w-[264px] shrink-0 flex-col bg-sidebar px-2.5 pt-2.5 pb-2 select-none max-[980px]:w-[216px]"
+      // macOS 悬浮标题栏：红绿灯浮在侧栏左上角，顶部留出安全高度；空白处按住可拖动窗口
+      data-titlebar-inset="sidebar"
+      data-tauri-drag-region
+    >
       <nav className="mb-2.5 flex flex-col gap-px">
         <NavButton icon={<SquarePen size={15} />} label={t("nav.newTask")} onClick={() => onNewThread()} />
         <NavButton icon={<MessageSquare size={15} />} label={t("nav.chat")} active={chatActive} onClick={onOpenChat} />

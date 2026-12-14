@@ -39,3 +39,6 @@ design/
 
 # 本地验证截图（体积大，不入库）
 .screenshots/
+
+# AI 对话生成的素材落盘目录（图片 / 图标 / PDF 等，属于运行时产物，不入库）
+myagent-assets/

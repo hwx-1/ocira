@@ -34,6 +34,8 @@ import { composerControl } from "../lib/composer-control";
 import { SummonMenu, TurnBotBadge, TurnSkillBadges } from "./SummonMenu";
 import { MenuItem, Picker } from "./Picker";
 import { CopyButton, Markdown } from "./thread/Markdown";
+import { GeneratedAssetCards } from "./thread/GeneratedAssetCards";
+import { parseGeneratedAssets, type GeneratedAssetView } from "../lib/generated-assets";
 import { JumpToLatestButton } from "./thread/JumpToLatestButton";
 import { useJumpToLatest } from "../hooks/useJumpToLatest";
 import { MessageEditor } from "./thread/MessageEditor";
@@ -63,6 +65,8 @@ interface ChatViewProps {
   skills?: LocalSkillView[];
   onRefreshSkills?: () => void;
   disabled: boolean;
+  /** 当前打开的项目目录：普通对话里 AI 生成的素材（图片/图标/PDF 等）会写进该项目的 myagent-assets/ */
+  workspacePath?: string;
   /** 右侧工具/变更面板展开时对话栏收窄（与任务详情同一规则） */
   dockOpen?: boolean;
 }
@@ -222,12 +226,15 @@ function ChatMessageItem({
   message,
   streaming,
   botId,
+  projectPath,
   onEdit,
   onRecall
 }: {
   message: ChatMessageView;
   streaming: boolean;
   botId?: string;
+  /** 当前项目目录：AI 生成素材的落盘清单一律按它解析成可打开 / 可预览的卡片 */
+  projectPath?: string;
   onEdit?: (messageId: number, newText: string, images: string[]) => Promise<void> | void;
   onRecall?: (messageId: number) => Promise<void> | void;
 }) {
@@ -241,7 +248,18 @@ function ChatMessageItem({
     [botId, message.role, message.content, typing]
   );
   const finalText = parsed ? parsed.cleanText : message.content;
-  const shown = useTypewriter(finalText, typing);
+  /**
+   * 助手消息末尾的「已生成素材」落盘清单：正文里去掉清单文本（避免和卡片重复），
+   * 由卡片呈现真实文件路径 + 缩略图 + 打开入口。流式输出途中不做替换，避免正文抖动。
+   */
+  const assetSplit = React.useMemo(
+    () =>
+      message.role === "assistant" && !typing
+        ? parseGeneratedAssets(finalText)
+        : { body: finalText, assets: [] as GeneratedAssetView[] },
+    [message.role, typing, finalText]
+  );
+  const shown = useTypewriter(assetSplit.body, typing);
 
   if (message.role === "user" && isBotCreatedKickoff(message.content)) {
     return (
@@ -350,6 +368,9 @@ function ChatMessageItem({
           />
         </div>
       )}
+      {!typing && assetSplit.assets.length > 0 && (
+        <GeneratedAssetCards assets={assetSplit.assets} projectPath={projectPath} />
+      )}
       {!typing && finalText.trim() && (
         <div className="flex items-center gap-1 opacity-0 transition-opacity group-hover/answer:opacity-100 focus-within:opacity-100">
           <CopyButton text={finalText} className="h-6 px-1.5" />
@@ -362,12 +383,15 @@ function ChatMessageItem({
   );
 }
 
-function ChatTaskCard({ task, onOpen }: {
+function ChatTaskCard({ task, projectPath, onOpen }: {
   task: NonNullable<ChatMessageView["task"]>;
+  /** 当前项目目录：任务结果里落盘的素材按它解析成可打开 / 可预览的卡片 */
+  projectPath?: string;
   onOpen?: (taskId: string) => void;
 }) {
   const { t } = useI18n();
   const active = task.status === "queued" || task.status === "running";
+  const { body: resultBody, assets: resultAssets } = parseGeneratedAssets(task.result ?? "");
   return (
     <div className="w-full rounded-xl bg-subtle/70 px-3.5 py-3">
       <div className="flex flex-wrap items-center gap-2 text-xs">
@@ -384,8 +408,11 @@ function ChatTaskCard({ task, onOpen }: {
         )}
       </div>
       {task.result && (
-        <div className="mt-2 max-h-60 overflow-y-auto text-[13px] leading-[1.7] text-fg">
-          <Markdown text={task.result} />
+        <div className="mt-2 flex max-h-60 flex-col gap-2 overflow-y-auto text-[13px] leading-[1.7] text-fg">
+          {resultBody.trim() && <Markdown text={resultBody} />}
+          {resultAssets.length > 0 && (
+            <GeneratedAssetCards assets={resultAssets} projectPath={projectPath} variant="compact" />
+          )}
         </div>
       )}
     </div>
@@ -393,7 +420,7 @@ function ChatTaskCard({ task, onOpen }: {
 }
 
 /** 多轮对话视图：会话管理（新建 / 切换 / 重命名 / 删除）+ 流式消息 + 图片识图 */
-export function ChatView({ chat, models, taskModels, experts = [], bots = [], skills = [], onRefreshSkills, disabled, dockOpen, botChat }: ChatViewProps & { botChat?: BotChatProps }) {
+export function ChatView({ chat, models, taskModels, experts = [], bots = [], skills = [], onRefreshSkills, disabled, dockOpen, workspacePath, botChat }: ChatViewProps & { botChat?: BotChatProps }) {
   const draftKey = botChat?.bot.id
     ? `bot:${botChat.bot.id}:${chat.activeId ?? "new"}`
     : `chat:${chat.activeId ?? "new"}`;
@@ -464,6 +491,8 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
   const bot = botChat?.bot;
   const visible = botChat?.visible ?? true;
   const projectPath = selectedProject ?? bot?.projectPath ?? "";
+  // AI 生成素材落盘的目标项目：Bot 与任务模式用选中的项目，普通对话回退到当前打开的项目目录
+  const assetProjectPath = projectPath || workspacePath || "";
   const working = chat.streaming || chat.dispatching;
   // 流式回复期间仍允许普通对话输入并自动进入等待发送队列，不锁死输入框
   const composerDisabled = disabled || chat.dispatching || (taskMode && chat.streaming) || switchingModel || chat.loadingHistory || bot?.enabled === false;
@@ -639,7 +668,7 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
           images.map((image) => image.dataURL),
           chosenModel,
           effectiveExpertId,
-          { summonedBotId: effectiveBotId, skillIds: effectiveSkillIds }
+          { summonedBotId: effectiveBotId, skillIds: effectiveSkillIds, projectPath: assetProjectPath || undefined }
         );
     if (accepted) {
       clearDraft(draftKey);
@@ -683,7 +712,7 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
       retryableUserMessage.images ?? [],
       chosenModel || undefined,
       undefined,
-      { retry: true }
+      { retry: true, projectPath: assetProjectPath || undefined }
     );
   };
 
@@ -1122,7 +1151,12 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
             const isLatestAssistant =
               index === chat.messages.length - 1 && message.role === "assistant";
             return message.task ? (
-              <ChatTaskCard key={message.id} task={message.task} onOpen={botChat?.onOpenTask} />
+              <ChatTaskCard
+                key={message.id}
+                task={message.task}
+                projectPath={assetProjectPath || undefined}
+                onOpen={botChat?.onOpenTask}
+              />
             ) : (
               <React.Fragment key={`${message.id}_${index}`}>
                 {isLatestAssistant && !chat.compacting && (chat.thinking || (chat.streaming && !message.content)) && (
@@ -1138,11 +1172,14 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
                   message={message}
                   streaming={chat.streaming}
                   botId={botChat?.bot.id}
+                  projectPath={assetProjectPath || undefined}
                   onEdit={
                     !showingCloud
                       ? async (messageId, newText, imgs) => {
                           const effectiveExpertId = !bot ? (boundExpertId || undefined) : undefined;
-                          await chat.editMessage(messageId, newText, imgs, chosenModel, effectiveExpertId);
+                          await chat.editMessage(messageId, newText, imgs, chosenModel, effectiveExpertId, {
+                            projectPath: assetProjectPath || undefined
+                          });
                         }
                       : undefined
                   }

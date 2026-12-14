@@ -134,6 +134,9 @@ export function UpdateBanner() {
     <div
       role="status"
       className="flex shrink-0 items-center justify-center gap-2 bg-subtle px-3 py-1.5 text-[12.5px]"
+      // macOS 悬浮标题栏下横幅贴在窗口最顶端：自己铺满标题栏那条并让文字避开红绿灯
+      data-titlebar-inset="banner"
+      data-tauri-drag-region
     >
       {phase === "available" && update && (
         <>

@@ -5,6 +5,7 @@ import { createTwoFilesPatch } from "diff";
 import { tool } from "ai";
 import { z } from "zod";
 import { withFileLock } from "./file-locks.js";
+import { MAX_ASSET_BYTES, resolveAssetMime } from "../system/generated-assets.js";
 import type { ApprovalDecision } from "./approvals.js";
 
 type ApprovalRequester = (params: {
@@ -594,6 +595,94 @@ export function createWorkspaceTools(
           fs.mkdirSync(path.dirname(fullPath), { recursive: true });
           fs.writeFileSync(fullPath, finalContent, "utf8");
           return { status: "applied", filePath, root: entry.name };
+        });
+      }
+    }),
+
+    "fs.writeAsset": tool({
+      description:
+        "把 AI 生成的素材（图片 / 图标 / PDF / 字体等）真实写入项目工作区：支持 text（如 SVG 源码）、base64 与 data URL，自动按内容嗅探校正 MIME 与大小。" +
+        "交付给用户的素材必须用它写进项目，不能只在回复里声称「已生成」。写入前会请求用户审批。",
+      parameters: z.object({
+        filePath: z.string().describe("相对于根目录的目标文件路径（含扩展名），如 assets/logo.svg"),
+        text: z.string().optional().describe("文本类素材内容（如 SVG 源码）；与 base64 / dataUrl 三选一"),
+        base64: z.string().optional().describe("二进制素材的 base64 内容；与 text / dataUrl 三选一"),
+        dataUrl: z.string().optional().describe("data:image/png;base64,... 形式的完整 data URL"),
+        mimeType: z.string().optional().describe("素材 MIME，如 image/png；缺省按扩展名与内容嗅探推断"),
+        reason: z.string().describe("本次写入的简要说明"),
+        root: rootParam
+      }),
+      execute: async ({ filePath, text, base64, dataUrl, mimeType, reason, root }) => {
+        if (abortSignal?.aborted) return { status: "cancelled", message: "任务已取消，写入未执行" };
+        const resolved = resolveFile(root, filePath);
+        if ("error" in resolved) return resolved;
+        const { root: entry, fullPath } = resolved;
+
+        let buffer: Buffer | undefined;
+        let declaredMime = mimeType;
+        if (dataUrl?.trim()) {
+          const match = /^data:([^;,]+)?(;base64)?,/i.exec(dataUrl.trim());
+          if (!match) return { error: "dataUrl 格式不正确，应形如 data:image/png;base64,...." };
+          declaredMime = declaredMime ?? match[1];
+          const body = dataUrl.trim().slice(match[0].length);
+          buffer = match[2]
+            ? Buffer.from(body.replace(/\s+/g, ""), "base64")
+            : Buffer.from(decodeURIComponent(body), "utf8");
+        } else if (base64?.trim()) {
+          buffer = Buffer.from(base64.replace(/\s+/g, ""), "base64");
+        } else if (typeof text === "string") {
+          buffer = Buffer.from(text, "utf8");
+        }
+        if (!buffer || buffer.length === 0) {
+          return { error: "必须提供 text / base64 / dataUrl 之一，且内容不能为空" };
+        }
+        if (buffer.length > MAX_ASSET_BYTES) {
+          return { error: `素材过大（${buffer.length} 字节），单文件上限 ${MAX_ASSET_BYTES} 字节` };
+        }
+        const mime = resolveAssetMime(buffer, declaredMime, filePath);
+
+        const snapshot = () => {
+          try {
+            const stat = fs.statSync(fullPath);
+            return `${stat.size}:${stat.mtimeMs}`;
+          } catch {
+            return "";
+          }
+        };
+        const before = snapshot();
+        // 二进制素材无法按行审阅：用可读摘要作为审批时的 Diff 文本
+        const oldSummary = before ? `（已有文件 ${before.split(":")[0]} 字节）` : "";
+        const newSummary = `（新素材 ${buffer.length} 字节 · ${mime}）`;
+        const unifiedDiff = createTwoFilesPatch(filePath, filePath, oldSummary, newSummary);
+        const decision = await requestApproval({
+          taskId,
+          riskLevel: "medium",
+          actionType: "fs.writeFile",
+          summary: multiRoot ? `[${entry.name}] 写入素材 ${filePath}: ${reason}` : `写入素材 ${filePath}: ${reason}`,
+          payload: { filePath, unifiedDiff, rootPath: entry.path, rootName: entry.name }
+        });
+        if (!decision.approved) {
+          return {
+            status: "rejected",
+            message: decision.feedback
+              ? `用户拒绝了此次素材写入，并给出以下审阅意见：\n${decision.feedback}\n请逐条处理后重新提交。`
+              : "用户拒绝了此次素材写入操作"
+          };
+        }
+        if (abortSignal?.aborted) return { status: "cancelled", message: "任务已取消，写入未执行" };
+
+        return withFileLock(fullPath, () => {
+          // 审批期间同路径文件被其他节点/任务改写时阻止写入，避免不知不觉覆盖已有素材
+          if (snapshot() !== before) {
+            return {
+              status: "conflict",
+              filePath,
+              message: "目标文件在审批期间已被其他并发节点或任务修改，本次写入已阻止。请重新确认后再写入。"
+            };
+          }
+          fs.mkdirSync(path.dirname(fullPath), { recursive: true });
+          fs.writeFileSync(fullPath, buffer);
+          return { status: "applied", filePath, root: entry.name, bytes: buffer.length, mimeType: mime };
         });
       }
     }),

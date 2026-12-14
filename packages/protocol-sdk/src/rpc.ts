@@ -1410,6 +1410,10 @@ export interface FsReadResult {
   /** 超过编辑上限被截断 */
   truncated: boolean;
   binary: boolean;
+  /** fs.read 传 encoding:"base64" 时的 data URL（图片 / PDF 行内预览用） */
+  dataUrl?: string;
+  /** 与 dataUrl 对应的 MIME（由内容魔数与扩展名推断） */
+  mimeType?: string;
 }
 
 /** 个人页账户总览（account.overview）：本机引擎真实用量 + 云账号会话状态 */

@@ -147,6 +147,34 @@ button {
   overflow: hidden;
 }
 
+/* ---------- macOS 悬浮标题栏（tauri.conf.json: titleBarStyle Overlay） ---------- */
+/* 系统标题栏变成覆盖在 webview 之上的透明层：顶部那条由应用自己画，侧栏 / 主面板的背景
+   一路铺到窗口最顶端，红绿灯直接浮在侧栏上，不再有系统绘制的浅色外框和标题文字。
+   这里只负责给各面板内容留出红绿灯的安全高度；---ui-zoom 是加在 body 上的整体缩放，
+   除回去保证任何界面缩放下留白高度都等于真实的标题栏高度。 */
+:root {
+  --titlebar-inset: 0px;
+}
+
+:root[data-titlebar-overlay="true"] {
+  --titlebar-inset: calc(28px / var(--ui-zoom, 1));
+}
+
+/* 侧栏：原有的 10px 顶部内边距 + 红绿灯高度 */
+:root[data-titlebar-overlay="true"] [data-titlebar-inset="sidebar"] {
+  padding-top: calc(var(--titlebar-inset) + 10px);
+}
+
+/* 主面板 / 右侧工作面板 / 工作区：内容整体下移一条标题栏高度 */
+:root[data-titlebar-overlay="true"] [data-titlebar-inset="pane"] {
+  padding-top: var(--titlebar-inset);
+}
+
+/* 更新横幅贴在窗口最顶端（自带 py-1.5 = 6px），背景自己铺满标题栏那条 */
+:root[data-titlebar-overlay="true"] [data-titlebar-inset="banner"] {
+  padding-top: calc(var(--titlebar-inset) + 6px);
+}
+
 /* ---------- 左侧栏 ---------- */
 .sidebar {
   width: 264px;

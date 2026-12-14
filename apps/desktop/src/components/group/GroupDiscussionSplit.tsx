@@ -7,15 +7,19 @@ import {
   type GroupDiscussionThread
 } from "../../lib/group-discussion";
 import { resolvePaneColumns } from "../../lib/group-batch";
+import { parseGeneratedAssets } from "../../lib/generated-assets";
 import { useElementWidth } from "../../hooks/useElementWidth";
 import { useTypewriter } from "../../hooks/useTypewriter";
 import { Markdown } from "../thread/Markdown";
+import { GeneratedAssetCards, GeneratedAssetChip } from "../thread/GeneratedAssetCards";
 import { ThinkingRow, WorkingIndicator } from "../thread/ThreadPrimitives";
 import { BotAvatar } from "../BotAvatar";
 
 export interface GroupDiscussionSplitProps {
   thread: GroupDiscussionThread;
   bots: Map<string, BotInfo>;
+  /** 群项目目录：讨论回复里落盘的素材按它解析成可打开 / 可预览的卡片 */
+  projectPath?: string;
   onReply: (author: string, snippet: string, messageId: number) => void;
   onAppendMention: (botName: string) => void;
 }
@@ -44,7 +48,7 @@ function DiscussionChip({ status }: { status: GroupDiscussionParticipant["status
  * 群聊并发讨论分屏：一轮 @多位 Bot 的讨论按 Bot 分栏并排展示，
  * 运行中默认展开实时看各自生成；全部回复后自动收起为结果速览，点卡片可展开读全文。
  */
-export function GroupDiscussionSplit({ thread, bots, onReply, onAppendMention }: GroupDiscussionSplitProps) {
+export function GroupDiscussionSplit({ thread, bots, projectPath, onReply, onAppendMention }: GroupDiscussionSplitProps) {
   const [manualOpen, setManualOpen] = useState<boolean | null>(null);
   const [focusedBotId, setFocusedBotId] = useState<string | null>(null);
   const panelRef = useRef<HTMLDivElement>(null);
@@ -52,6 +56,11 @@ export function GroupDiscussionSplit({ thread, bots, onReply, onAppendMention }:
   const width = useElementWidth(panelRef);
 
   const total = thread.participants.length;
+  // 这一轮讨论里落盘的素材总数：收起态也能一眼看到「有素材」
+  const assetCount = thread.participants.reduce(
+    (sum, participant) => sum + parseGeneratedAssets(participant.content).assets.length,
+    0
+  );
   const streamingCount = thread.participants.filter((p) => p.status === "streaming").length;
   const doneCount = thread.participants.filter((p) => p.status === "completed").length;
   const failedCount = thread.participants.filter((p) => p.status === "failed").length;
@@ -97,6 +106,7 @@ export function GroupDiscussionSplit({ thread, bots, onReply, onAppendMention }:
           </span>
         )}
         {thread.live && <span className="shrink-0 text-[10.5px] tabular-nums text-fg-faint">{percent}%</span>}
+        <GeneratedAssetChip count={assetCount} />
 
         <span className="ml-auto shrink-0 text-[10.5px] text-fg-faint">{relativeTime(thread.createdAt)}</span>
         <button
@@ -146,6 +156,7 @@ export function GroupDiscussionSplit({ thread, bots, onReply, onAppendMention }:
                 key={participant.botId}
                 participant={participant}
                 bot={bots.get(participant.botId)}
+                projectPath={projectPath}
                 focused={focusedBotId === participant.botId}
                 onRegister={(el) => {
                   if (el) paneRefs.current.set(participant.botId, el);
@@ -186,6 +197,7 @@ function DiscussionTile({
   onExpand: () => void;
 }) {
   const name = bot?.name ?? participant.botName;
+  const assetCount = parseGeneratedAssets(participant.content).assets.length;
   return (
     <button
       type="button"
@@ -209,6 +221,12 @@ function DiscussionTile({
       <span className="line-clamp-2 min-w-0 text-[11.5px] leading-[1.55] text-fg-muted">
         {discussionPreview(participant)}
       </span>
+      {assetCount > 0 && (
+        <span className="flex min-w-0 items-center gap-1 pt-0.5">
+          <GeneratedAssetChip count={assetCount} />
+          <span className="shrink-0 text-[10px] text-fg-faint">展开可预览 / 打开</span>
+        </span>
+      )}
     </button>
   );
 }
@@ -216,6 +234,7 @@ function DiscussionTile({
 function DiscussionPane({
   participant,
   bot,
+  projectPath,
   focused,
   onRegister,
   onReply,
@@ -223,6 +242,7 @@ function DiscussionPane({
 }: {
   participant: GroupDiscussionParticipant;
   bot?: BotInfo;
+  projectPath?: string;
   focused: boolean;
   onRegister: (el: HTMLElement | null) => void;
   onReply: (author: string, snippet: string, messageId: number) => void;
@@ -233,6 +253,10 @@ function DiscussionPane({
   const shown = useTypewriter(participant.content, streaming);
   const bodyRef = useRef<HTMLDivElement>(null);
   const followKey = `${participant.content.length}:${participant.thinking.length}`;
+  // 回复收尾后把「已生成素材」清单从正文里摘出来，渲染成可打开 / 可预览的卡片（生成中不替换，避免抖动）
+  const { body: paneText, assets: paneAssets } = streaming
+    ? { body: shown, assets: [] as ReturnType<typeof parseGeneratedAssets>["assets"] }
+    : parseGeneratedAssets(shown);
 
   useEffect(() => {
     if (!streaming) return;
@@ -273,8 +297,15 @@ function DiscussionPane({
               <span className="min-w-0 break-words">{participant.error || "回复失败"}</span>
             </div>
             {shown && (
-              <div className="mt-1.5 rounded-lg bg-subtle/40 px-2.5 py-2">
-                <Markdown text={shown} className="text-[12.5px] leading-[1.7] text-fg" />
+              <div className="mt-1.5 flex flex-col gap-2">
+                {paneText.trim() && (
+                  <div className="rounded-lg bg-subtle/40 px-2.5 py-2">
+                    <Markdown text={paneText} className="text-[12.5px] leading-[1.7] text-fg" />
+                  </div>
+                )}
+                {paneAssets.length > 0 && (
+                  <GeneratedAssetCards assets={paneAssets} projectPath={projectPath} variant="compact" />
+                )}
               </div>
             )}
           </>
@@ -292,12 +323,19 @@ function DiscussionPane({
             )}
 
             {shown ? (
-              <div className="rounded-lg bg-subtle/40 px-2.5 py-2">
-                <Markdown
-                  text={shown}
-                  className="text-[12.5px] leading-[1.7] text-fg"
-                  trailing={streaming ? <span className="inline-block h-[12px] w-[2px] animate-pulse bg-fg/70 align-middle" /> : undefined}
-                />
+              <div className="flex flex-col gap-2">
+                {paneText.trim() && (
+                  <div className="rounded-lg bg-subtle/40 px-2.5 py-2">
+                    <Markdown
+                      text={paneText}
+                      className="text-[12.5px] leading-[1.7] text-fg"
+                      trailing={streaming ? <span className="inline-block h-[12px] w-[2px] animate-pulse bg-fg/70 align-middle" /> : undefined}
+                    />
+                  </div>
+                )}
+                {paneAssets.length > 0 && (
+                  <GeneratedAssetCards assets={paneAssets} projectPath={projectPath} variant="compact" />
+                )}
               </div>
             ) : streaming ? (
               <WorkingIndicator label={participant.thinking.trim() ? "正在思考并组织回复" : "正在思考"} />

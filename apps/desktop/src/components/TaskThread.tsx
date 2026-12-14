@@ -30,6 +30,7 @@ import {
 import { DEFAULT_GENERAL_EXPERT_ID, type ExpertConfig } from "@myagent/protocol-sdk";
 import { useAttachmentPreviews, type AttachmentPreview } from "../lib/attachment-cache";
 import { daemonRpc } from "../lib/daemon-rpc";
+import { parseGeneratedAssets } from "../lib/generated-assets";
 import { chatScrollColumn } from "../lib/layout-column";
 import { SCROLL_PIN_THRESHOLD_PX, useScrollAnchor } from "../lib/scroll-anchor";
 import { useRepoChanges, type ChangesSource } from "../lib/useRepoChanges";
@@ -51,6 +52,7 @@ import { TaskCloudHistory } from "./TaskCloudHistory";
 import { AgentVisualBoard } from "./visual/AgentVisualBoard";
 import { EphemeralSwarmCard } from "./EphemeralSwarmCard";
 import { ActivityLog, type FileChangeStat } from "./thread/ActivityLog";
+import { GeneratedAssetCards } from "./thread/GeneratedAssetCards";
 import { LiveActivityDock } from "./thread/LiveActivityDock";
 import { CopyButton, Markdown } from "./thread/Markdown";
 import { JumpToLatestButton } from "./thread/JumpToLatestButton";
@@ -691,6 +693,11 @@ function TurnSection({
     if (sections.length <= 1) return sections[0]?.content ?? "";
     return sections.map((s) => `### ${s.title}\n\n${s.content}`).join("\n\n");
   }, [workNodes, nodeSplits]);
+  // 最终答复里如果带「已生成素材」清单，同样渲染成可打开 / 可预览的卡片（落在任务工作目录）
+  const { body: finalResultBody, assets: finalResultAssets } = useMemo(
+    () => parseGeneratedAssets(finalResult),
+    [finalResult]
+  );
 
   const runningNode = useMemo(
     () => allNodes.find((n) => n.status === "running" && n.contextCompacting) ??
@@ -966,9 +973,14 @@ function TurnSection({
       {/* 最终回答 */}
       {isFinished && finalResult && (
         <div className="group/answer flex flex-col gap-1.5 pt-1">
-          <div className="text-[15px] leading-[1.78] text-fg">
-            <Markdown text={finalResult} />
-          </div>
+          {finalResultBody.trim() && (
+            <div className="text-[15px] leading-[1.78] text-fg">
+              <Markdown text={finalResultBody} />
+            </div>
+          )}
+          {finalResultAssets.length > 0 && (
+            <GeneratedAssetCards assets={finalResultAssets} projectPath={task.workspacePath} />
+          )}
           <div className="flex items-center gap-1 opacity-0 transition-opacity group-hover/answer:opacity-100 focus-within:opacity-100">
             <CopyButton text={finalResult} className="h-6 px-1.5" />
           </div>

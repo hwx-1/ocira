@@ -195,6 +195,62 @@ describe("createWorkspaceTools 多根", () => {
     expect(fs.readFileSync(target, "utf8")).toBe("const a = 10;\nconst b = 2;\nconst c = 30;\n");
   });
 
+  it("fs.writeAsset 把 SVG / base64 / data URL 素材真实写入项目并嗅探纠正 MIME", async () => {
+    const approvals: Array<{ summary: string; payload: { unifiedDiff: string } }> = [];
+    const tools = createWorkspaceTools(roots(), "task_test", async (req) => {
+      approvals.push({ summary: req.summary, payload: { unifiedDiff: req.payload.unifiedDiff } });
+      return { approved: true };
+    });
+    const svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 4 4\"><rect width=\"4\" height=\"4\"/></svg>";
+
+    const textResult = await tools["fs.writeAsset"].execute!(
+      { filePath: "assets/logo.svg", text: svg, reason: "生成 logo" } as never,
+      {} as never
+    );
+    expect(textResult).toMatchObject({ status: "applied", filePath: "assets/logo.svg", mimeType: "image/svg+xml" });
+    expect(fs.readFileSync(path.join(primary, "assets", "logo.svg"), "utf8")).toBe(svg);
+
+    // 声明成 image/jpeg 但内容是 PNG：按魔数纠正为 image/png
+    const png = Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      Buffer.from("payload")
+    ]);
+    const base64Result = await tools["fs.writeAsset"].execute!(
+      { filePath: "assets/icon.png", base64: png.toString("base64"), mimeType: "image/jpeg", reason: "生成图标" } as never,
+      {} as never
+    );
+    expect(base64Result).toMatchObject({ status: "applied", mimeType: "image/png", bytes: png.length });
+    expect(fs.readFileSync(path.join(primary, "assets", "icon.png")).equals(png)).toBe(true);
+
+    const dataUrlResult = await tools["fs.writeAsset"].execute!(
+      {
+        filePath: "assets/from-dataurl.png",
+        dataUrl: `data:image/png;base64,${png.toString("base64")}`,
+        reason: "data URL"
+      } as never,
+      {} as never
+    );
+    expect(dataUrlResult).toMatchObject({ status: "applied", mimeType: "image/png" });
+    expect(approvals).toHaveLength(3);
+    expect(approvals[0].summary).toContain("assets/logo.svg");
+    expect(approvals[0].payload.unifiedDiff).toContain("image/svg+xml");
+
+    const empty = await tools["fs.writeAsset"].execute!(
+      { filePath: "assets/empty.png", reason: "空内容" } as never,
+      {} as never
+    );
+    expect(empty).toMatchObject({ error: expect.stringContaining("text / base64 / dataUrl") });
+    expect(approvals).toHaveLength(3);
+
+    const denied = createWorkspaceTools(roots(), "task_test", async () => ({ approved: false }));
+    const rejected = await denied["fs.writeAsset"].execute!(
+      { filePath: "assets/denied.svg", text: svg, reason: "被拒绝" } as never,
+      {} as never
+    );
+    expect(rejected).toMatchObject({ status: "rejected" });
+    expect(fs.existsSync(path.join(primary, "assets", "denied.svg"))).toBe(false);
+  });
+
   it("fs.listDir 跳过 node_modules 并返回清晰目录树，fs.searchCode 在非 Git 目录可检索", async () => {
     fs.mkdirSync(path.join(primary, "node_modules", "pkg"), { recursive: true });
     fs.writeFileSync(path.join(primary, "node_modules", "pkg", "ignored.ts"), "SEARCH_TARGET_TOKEN");
