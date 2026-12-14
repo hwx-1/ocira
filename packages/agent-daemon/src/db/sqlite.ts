@@ -130,6 +130,13 @@ export interface TaskTranscriptEntry {
   createdAt: number;
 }
 
+/** 每轮视觉模型产出的图片分析：持久化后供后续轮次继续引用 */
+export interface TaskVisionEntry {
+  round: number;
+  summary: string;
+  attachmentIds: string[];
+}
+
 /** 执行中追问的排队记录（本轮结束后按入队顺序自动续跑） */
 export interface QueuedFollowUp {
   /** Internal only. Do not expose expanded prompts in user messages or queue RPCs. */
@@ -275,6 +282,15 @@ class DaemonDatabase {
       );
 
       CREATE INDEX IF NOT EXISTS idx_task_transcript_task ON task_transcript(task_id, round, id);
+
+      CREATE TABLE IF NOT EXISTS task_vision (
+        task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+        round INTEGER NOT NULL,
+        summary TEXT NOT NULL,
+        attachment_ids TEXT NOT NULL DEFAULT '[]',
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (task_id, round)
+      );
 
       CREATE INDEX IF NOT EXISTS idx_task_events_task ON task_events(task_id, seq);
 
@@ -1132,6 +1148,56 @@ class DaemonDatabase {
       status: row.status,
       createdAt: row.created_at
     }));
+  }
+
+  /** 记录每轮图片分析，供后续轮次继续引用（同一轮重跑时覆盖） */
+  public saveTaskVision(entry: { taskId: string; round: number; summary: string; attachmentIds: string[] }): void {
+    this.db
+      .prepare(
+        `INSERT INTO task_vision (task_id, round, summary, attachment_ids, created_at) VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(task_id, round) DO UPDATE SET summary = excluded.summary, attachment_ids = excluded.attachment_ids, created_at = excluded.created_at`
+      )
+      .run(entry.taskId, entry.round, entry.summary, JSON.stringify(entry.attachmentIds), Date.now());
+  }
+
+  public listTaskVision(taskId: string): TaskVisionEntry[] {
+    const rows = this.db
+      .prepare("SELECT round, summary, attachment_ids FROM task_vision WHERE task_id = ? ORDER BY round ASC")
+      .all(taskId) as Array<{ round: number; summary: string; attachment_ids: string }>;
+    return rows.map((row) => ({
+      round: row.round,
+      summary: row.summary,
+      attachmentIds: JSON.parse(row.attachment_ids) as string[]
+    }));
+  }
+
+  /**
+   * 编辑某一轮：删除该轮及之后的轮次、事件与对话记录，把任务回退到这一轮重新执行。
+   * `eventBoundarySeq` 是该轮起始事件的 seq（第 1 轮传 0）；第 1 轮同时更新任务原文。
+   */
+  public rewindTask(
+    id: string,
+    round: number,
+    eventBoundarySeq: number,
+    execution: TaskRoundExecution,
+    prompt?: string
+  ): void {
+    this.db.transaction(() => {
+      const changed = this.db
+        .prepare(
+          "UPDATE tasks SET round = ?, status = 'queued', claimed_by = NULL, prompt = COALESCE(?, prompt), updated_at = ? WHERE id = ? AND status NOT IN ('running', 'queued')"
+        )
+        .run(round, prompt ?? null, Date.now(), id);
+      if (!changed.changes) throw new Error("任务状态已变化，请刷新后再编辑");
+      this.db.prepare("DELETE FROM task_rounds WHERE task_id = ? AND round >= ?").run(id, round);
+      this.db.prepare("DELETE FROM task_transcript WHERE task_id = ? AND round >= ?").run(id, round);
+      this.db.prepare("DELETE FROM task_events WHERE task_id = ? AND seq >= ?").run(id, eventBoundarySeq);
+      this.db.prepare("DELETE FROM task_followups WHERE task_id = ?").run(id);
+      this.db.prepare("DELETE FROM task_vision WHERE task_id = ? AND round >= ?").run(id, round);
+      this.db
+        .prepare("INSERT OR REPLACE INTO task_rounds (task_id, round, execution) VALUES (?, ?, ?)")
+        .run(id, round, JSON.stringify(execution));
+    })();
   }
 
   /** 云端历史同步：读取任务全部轮次；execution 由同步层做字段白名单与脱敏。 */

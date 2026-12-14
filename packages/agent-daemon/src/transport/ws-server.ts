@@ -59,7 +59,7 @@ import { scanLocalAgents } from "../model-pool/local-agents.js";
 import { analyzeImages } from "../model-pool/vision.js";
 import { MultiExpertDagOrchestrator, type TaskModelSelection } from "../orchestrator/dag-engine.js";
 import { resolveTurnIntent } from "../orchestrator/prompt-intent.js";
-import { buildFollowUpTurn } from "../orchestrator/turn-context.js";
+import { buildFollowUpTurn, buildVisionContext } from "../orchestrator/turn-context.js";
 import { buildTurnConversationMessages } from "../orchestrator/turn-history.js";
 import { createWorkspaceTools } from "../sandbox/fs-safe.js";
 import type { ApprovalDecision } from "../sandbox/approvals.js";
@@ -4432,6 +4432,81 @@ export class DaemonControlHub {
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: {
               taskId, round, status, modelChoice, modelName: modelSelection?.displayName, modelSource: modelSelection?.source
             } }));
+          } else if (method === "task.editTurn") {
+            const taskId = String(params.taskId || "");
+            const prompt = String(params.prompt || "").trim();
+            const round = Number(params.round);
+            if (!prompt) throw new Error("编辑内容不能为空");
+            if (!Number.isInteger(round) || round < 1) throw new Error("轮次非法");
+            const task = daemonDb.getTask(taskId);
+            if (!task) throw new Error(`任务不存在: ${taskId}`);
+            if (this.activeTasks.has(taskId) || this.resumingFollowUps.has(taskId) ||
+                task.status === "running" || task.status === "queued") {
+              throw new Error("任务执行中，请等待本轮结束后再编辑");
+            }
+            if (round > task.round) throw new Error("该轮对话已不存在，请刷新后重试");
+            if (task.workerId) throw new Error("该任务由 Worker 驱动，暂不支持覆盖编辑");
+            if (task.isolation === "worktree" && task.worktreeState === "discarded") {
+              throw new Error("该任务的隔离工作树已丢弃，无法重新执行");
+            }
+            if (task.isolation === "worktree" && (!task.worktreePath || !fs.existsSync(task.worktreePath))) {
+              throw new Error("隔离工作树目录已不存在（可能被手动清理），无法重新执行");
+            }
+            if (daemonDb.countQueuedFollowUps(taskId) > 0) {
+              throw new Error("还有排队中的追问，请先发送或撤回后再编辑");
+            }
+            const previous = daemonDb.getTaskRound(taskId, round);
+            if (!previous) throw new Error("找不到该轮对话记录，请刷新后重试");
+            const events = daemonDb.getAllTaskEvents(taskId);
+            let boundary = 0;
+            if (round > 1) {
+              const marker = events.find((row) =>
+                row.event.type === "task.follow_up" && Number(row.event.round) === round
+              );
+              if (!marker) throw new Error("找不到该轮对话起点，请刷新后重试");
+              boundary = marker.seq;
+            }
+            const attachmentIds = parseTaskAttachmentIds(params.attachmentIds ?? previous.attachmentIds);
+            const expertId = params.expertId ? String(params.expertId) : previous.expertId;
+            const { prompt: effectivePrompt, turnIntent } = round === 1
+              ? {
+                  prompt: [
+                    buildMemoryContext(path.resolve(task.workspacePath)), buildDirectives(), `【任务指令】${prompt}`
+                  ].filter(Boolean).join("\n\n"),
+                  turnIntent: resolveTurnIntent(prompt, "")
+                }
+              : this.buildFollowUpContext(task, prompt, round);
+            // 覆盖本轮：删除该轮及之后的事件/对话记录，再用新内容重新执行同一轮。
+            daemonDb.rewindTask(taskId, round, boundary, {
+              prompt: effectivePrompt,
+              rawPrompt: prompt,
+              turnIntent,
+              expertId,
+              attachmentIds,
+              modelChoice: previous.modelChoice,
+              modelSelection: previous.modelSelection
+            }, round === 1 ? prompt : undefined);
+            daemonDb.appendTaskTranscript({ taskId, round, role: "user", content: prompt });
+            if (round === 1 && task.isolation === "worktree" && task.worktreePath && task.branchName && task.baseRef) {
+              this.broadcast({
+                type: "worktree.created", taskId,
+                worktreePath: task.worktreePath, branch: task.branchName, baseRef: task.baseRef
+              });
+            }
+            // 第 1 轮是任务原文，编辑后由 tasks.prompt 承载，不再额外写 follow_up 边界事件。
+            if (round > 1) this.broadcast({ type: "task.follow_up", taskId, prompt, round, attachmentIds });
+            this.emit({ type: "task.turn_edited", taskId, round });
+            const status = this.launchTask(
+              taskId,
+              effectivePrompt,
+              task.worktreePath ?? task.workspacePath,
+              expertId,
+              previous.modelSelection,
+              round,
+              attachmentIds,
+              task.extraRootsJson ? JSON.parse(task.extraRootsJson) as string[] : []
+            );
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { taskId, round, status } }));
           } else if (method === "worktree.diff") {
             const task = this.requireWorktreeTask(String(params.taskId || ""));
             const info = this.worktreeInfoOf(task);
@@ -4845,6 +4920,12 @@ export class DaemonControlHub {
         if (attachmentIds.length === 0) return "";
         const rows = requireAttachments(attachmentIds);
         const summary = await analyzeImages(rows, prompt, controller.signal, modelSelection);
+        // Persist the full analysis for later rounds; the event is a capped copy for the live UI.
+        try {
+          daemonDb.saveTaskVision({ taskId, round, summary, attachmentIds });
+        } catch (err) {
+          console.warn(`[Daemon] 保存图片分析失败 (${taskId} r${round}): ${String(err)}`);
+        }
         this.broadcast({ type: "task.vision_analyzed", taskId, summary: summary.slice(0, 2000), attachmentIds });
         return `【附件图片分析（视觉模型产出，共 ${rows.length} 张）】\n${summary}`;
       };
@@ -5082,8 +5163,10 @@ export class DaemonControlHub {
     const { context, intent } = buildFollowUpTurn(
       task.prompt, daemonDb.getAllTaskEvents(task.id), newPrompt, round, current?.skillPrompt
     );
+    // 图片分析跨轮持久化：把此前轮次的视觉结论放在历史上下文之前，切到新模型/新轮次后仍可引用。
+    const vision = buildVisionContext(daemonDb.listTaskVision(task.id), round);
     const prompt = [
-      buildMemoryContext(path.resolve(task.workspacePath)), buildDirectives(),
+      buildMemoryContext(path.resolve(task.workspacePath)), buildDirectives(), vision,
       current?.botPrompt, current?.skillPrompt, context
     ].filter(Boolean).join("\n\n");
     return { prompt, turnIntent: intent };

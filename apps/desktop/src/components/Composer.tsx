@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
-import { ArrowUp, Bot, Folder, FolderPlus, GitBranch, Loader2, Mic, Monitor, Settings2, ShieldAlert, ShieldCheck, Sparkles, Square, X } from "lucide-react";
+import { ArrowUp, Bot, Folder, FolderPlus, GitBranch, ImagePlus, Loader2, Mic, Monitor, Settings2, ShieldAlert, ShieldCheck, Sparkles, Square, X } from "lucide-react";
 import type { BotInfo, ExpertConfig, LocalSkillView, LogicalModel, SandboxMode, TaskModelOption, UsageStats } from "@myagent/protocol-sdk";
 import { MODEL_GROUPS, modelUnavailableReason, taskModelName, taskModelSummary } from "../lib/task-models";
 import { usePrefs } from "../hooks/usePrefs";
@@ -135,6 +135,7 @@ export function Composer(props: ComposerProps) {
   } = props;
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const imageInputRef = useRef<HTMLInputElement>(null);
   const { prefs } = usePrefs();
   const sendShortcut = prefs.sendShortcut;
   const [dragOver, setDragOver] = useState(false);
@@ -384,7 +385,8 @@ export function Composer(props: ComposerProps) {
   };
 
   const pickImages = (files: File[]) => {
-    const images = files.filter((f) => f.type.startsWith("image/"));
+    const remaining = Math.max(0, 4 - attachments.length);
+    const images = files.filter((f) => f.type.startsWith("image/")).slice(0, remaining);
     if (images.length > 0) onAttach?.(images);
   };
 
@@ -833,6 +835,28 @@ export function Composer(props: ComposerProps) {
             </>
           )}
         </Picker>
+
+        <input
+          ref={imageInputRef}
+          type="file"
+          accept="image/png,image/jpeg,image/webp,image/gif"
+          multiple
+          className="hidden"
+          onChange={(e) => {
+            pickImages(Array.from(e.target.files ?? []));
+            e.target.value = "";
+          }}
+        />
+        <button
+          type="button"
+          className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-fg-muted hover:bg-hover disabled:opacity-50"
+          title={attachments.length >= 4 ? "最多 4 张图片" : "添加图片（也可粘贴或拖入）"}
+          aria-label="添加图片"
+          disabled={disabled || attaching || attachments.length >= 4}
+          onClick={() => imageInputRef.current?.click()}
+        >
+          {attaching ? <Loader2 size={13} className="animate-spin" /> : <ImagePlus size={13} />}
+        </button>
 
         <button
           type="button"

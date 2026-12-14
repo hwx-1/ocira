@@ -158,6 +158,26 @@ export function extractThinkingHeadline(text: string, max = 52): string {
   return first.length > max ? `${first.slice(0, max - 1)}…` : first;
 }
 
+/** 视觉分析摘要的一行预览：优先取首个 Markdown 标题，去掉标记并截断。 */
+export function visionSummaryPreview(summary: string, max = 120): string {
+  const lines = summary
+    .replace(/^【附件图片分析[^\n]*】\s*/, "")
+    .replace(/\r\n?/g, "\n")
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean);
+  const chosen =
+    lines.find((line) => /^#{1,6}\s+\S/.test(line)) ?? lines.find((line) => !line.startsWith("```")) ?? "";
+  const plain = chosen
+    .replace(/^#{1,6}\s+/, "")
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, "")
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+    .replace(/[*_`>]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  return plain.length > max ? `${plain.slice(0, max - 1).trimEnd()}…` : plain;
+}
+
 /** 步骤 → 展示条目：合并连续探索类工具调用，过滤空白思考 / 正文 */
 export function buildActivityEntries(steps: NodeStep[], keyPrefix = "s"): ActivityEntry[] {
   const entries: ActivityEntry[] = [];

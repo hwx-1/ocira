@@ -11,7 +11,8 @@ import {
   formatDuration,
   shortenTarget,
   splitFinalAnswer,
-  summarizeSteps
+  summarizeSteps,
+  visionSummaryPreview
 } from "./activity-model";
 import { __test as mdTest } from "./Markdown";
 
@@ -153,5 +154,19 @@ describe("thread activity model", () => {
     expect(extractThinkingHeadline("**Reviewing bot SVG requirements**\nChecking sizes and colors.")).toBe(
       "Reviewing bot SVG requirements"
     );
+  });
+
+  it("renders a compact one-line preview for the visual analysis", () => {
+    const summary = [
+      "【附件图片分析（视觉模型产出，共 3 张）】",
+      "",
+      "## 图一｜代码变更面板顶部工具条",
+      "",
+      "**布局问题（可直接定位）**",
+      "- 40 位完整 SHA 文本溢出，压到「应用」按钮下面。"
+    ].join("\n");
+    expect(visionSummaryPreview(summary)).toBe("图一｜代码变更面板顶部工具条");
+    expect(visionSummaryPreview("**重点** `code` [链接](https://example.com) 其余说明", 12)).toBe("重点 code 链接…");
+    expect(visionSummaryPreview("\n\n")).toBe("");
   });
 });

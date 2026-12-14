@@ -556,6 +556,26 @@ try {
   assert.ok(!compactLog.some((event) => /上下文已压缩|本段达到模型限制|正在压缩|SMOKE_SUMMARY/.test(event.outputChunk ?? "")));
   console.log("压缩显示通过：一次开始和结束，三次工具调用，摘要与计数不进入回答");
 
+  const editTask = await start("旧指令 SMOKE_EDIT", modelChoice(own.id));
+  await completed(editTask.taskId);
+  await rpc("task.editTurn", {
+    taskId: editTask.taskId, round: 1, prompt: "覆盖后的新指令 SMOKE_EDIT", attachmentIds: []
+  });
+  const edited = await until(async () => {
+    const task = (await rpc("task.list")).find((entry) => entry.id === editTask.taskId);
+    if (task?.status === "failed") throw new Error("编辑后任务失败\n" + daemonLog);
+    if (task?.status !== "completed") return null;
+    const events = (await rpc("task.events", { taskId: editTask.taskId })).events.map((item) => item.event);
+    return events.filter((event) => event.type === "task.finished").length === 1 ? { task, events } : null;
+  }, "编辑后重新执行超时");
+  assert.equal(edited.task.round, 1);
+  assert.equal(edited.task.prompt, "覆盖后的新指令 SMOKE_EDIT");
+  assert.ok(!edited.events.some((event) => event.prompt === "旧指令 SMOKE_EDIT"));
+  assert.equal(edited.events.filter((event) => event.type === "task.follow_up").length, 0);
+  assert.equal(edited.events.filter((event) => event.type === "dag.plan_created").length, 1);
+  assert.equal(edited.events.filter((event) => event.type === "task.finished").length, 1);
+  console.log("消息覆盖通过：编辑首轮后旧事件清空，同一轮按新内容重跑");
+
   await rpc("settings.update", { patch: { approval: { policy: "always" }, followUp: { mode: "queue" } } });
   await exerciseInterview(own.id, false);
   await exerciseInterview(own.id, true);

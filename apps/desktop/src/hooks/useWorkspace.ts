@@ -354,6 +354,14 @@ export function useWorkspace(enabled: boolean) {
       const taskId = typeof ev.taskId === "string" ? ev.taskId : null;
       if (!taskId) return;
 
+      if (type === "task.turn_edited") {
+        // 某一轮被覆盖：旧时间线已从事件流删除，必须从头回放，避免残留旧轮次。
+        loadingTasksRef.current.delete(taskId);
+        void ensureDetail(taskId, true);
+        void refreshTasks().catch(() => undefined);
+        return;
+      }
+
       if (type === "task.queued") {
         setTasks((prev) => prev.map((t) => (t.id === taskId ? { ...t, status: "queued" } : t)));
       }
@@ -408,7 +416,7 @@ export function useWorkspace(enabled: boolean) {
       unsubEvent();
       window.clearInterval(modelsTimer);
     };
-  }, [enabled, loadBasics, refreshTasks, refreshModels, refreshProjects, refreshPlugins, refreshSkills, refreshExperts, refreshMemories]);
+  }, [enabled, loadBasics, refreshTasks, refreshModels, refreshProjects, refreshPlugins, refreshSkills, refreshExperts, refreshMemories, ensureDetail]);
 
   const startTask = useCallback(
     async (params: {

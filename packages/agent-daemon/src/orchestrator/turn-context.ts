@@ -14,6 +14,21 @@ function excerpt(text: string, limit: number): string {
   return text.slice(0, half) + "\n…（历史节选）…\n" + text.slice(-half);
 }
 
+/** 把此前各轮的图片分析汇总为可持续引用的上下文；当前轮的分析由本轮 prompt 自带，避免重复。 */
+export function buildVisionContext(
+  vision: Array<{ round: number; summary: string }>,
+  beforeRound: number
+): string {
+  const items = vision.filter((item) => item.round < beforeRound && item.summary.trim());
+  if (items.length === 0) return "";
+  // 只保留最近几轮并限制总长度，避免图片多的长任务把上下文挤爆。
+  const body = excerpt(
+    items.slice(-4).map((item) => `第 ${item.round} 轮：${excerpt(item.summary.trim(), 3000)}`).join("\n\n"),
+    12_000
+  );
+  return `【此前图片分析（视觉模型产出，持续有效）】\n${body}`;
+}
+
 /** Only real user messages can change the route. Never feed old planner instructions back as a Skill. */
 export function buildFollowUpTurn(
   original: string,

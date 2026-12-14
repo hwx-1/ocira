@@ -32,6 +32,7 @@ import { shouldSendPrompt } from "../lib/shortcuts";
 import { SummonMenu, TurnBotBadge, TurnSkillBadges } from "./SummonMenu";
 import { MenuItem, Picker } from "./Picker";
 import { CopyButton, Markdown } from "./thread/Markdown";
+import { MessageEditor } from "./thread/MessageEditor";
 import { COMPACTING_LABEL, ThinkingRow, WorkingIndicator } from "./thread/ThreadPrimitives";
 import { WaitingQueueBar } from "./thread/WaitingQueueBar";
 import { clearDraft, loadDraft, saveDraft } from "../lib/draft-store";
@@ -263,42 +264,15 @@ function ChatMessageItem({
           </div>
         )}
         {editing ? (
-          <div className="w-full max-w-[85%] rounded-[18px] bg-subtle p-3 ring-1 ring-line-strong">
-            <textarea
-              rows={3}
-              autoFocus
-              className="w-full resize-none bg-transparent text-[13.5px] leading-[1.65] text-fg outline-none"
-              value={editDraft}
-              disabled={busy}
-              onChange={(e) => setEditDraft(e.target.value)}
-              onKeyDown={(e) => {
-                if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
-                  e.preventDefault();
-                  void commitEdit();
-                } else if (e.key === "Escape") {
-                  setEditing(false);
-                }
-              }}
-            />
-            <div className="mt-2 flex items-center justify-end gap-1.5">
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => setEditing(false)}
-                className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs text-fg-muted hover:bg-hover hover:text-fg"
-              >
-                <X size={12} /> 取消
-              </button>
-              <button
-                type="button"
-                disabled={busy || !editDraft.trim()}
-                onClick={() => void commitEdit()}
-                className="inline-flex items-center gap-1 rounded-full bg-accent px-3 py-1 text-xs font-medium text-accent-contrast hover:opacity-90 disabled:opacity-50"
-              >
-                <Check size={12} /> 保存并重发
-              </button>
-            </div>
-          </div>
+          <MessageEditor
+            value={editDraft}
+            onChange={setEditDraft}
+            onCancel={() => setEditing(false)}
+            onSave={() => void commitEdit()}
+            busy={busy}
+            saveLabel="保存并重发"
+            hint="保存后将从这条消息重新生成，后续回复会被覆盖"
+          />
         ) : (
           <>
             {shown && (
@@ -317,7 +291,7 @@ function ChatMessageItem({
                     setEditing(true);
                   }}
                   className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[11.5px] text-fg-faint transition-colors hover:bg-hover hover:text-fg"
-                  title="编辑并重新发送"
+                  title="编辑并覆盖后续对话"
                 >
                   <Pencil size={12} />
                   <span>编辑</span>

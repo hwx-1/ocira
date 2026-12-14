@@ -12,6 +12,7 @@ export const RpcRequestSchema = z.object({
     "task.list",
     "task.events",
     "task.followUp",
+    "task.editTurn",
     "task.enqueue",
     "task.claim",
     "task.release",
@@ -454,6 +455,12 @@ export type DaemonEvent = (
       type: "task.follow_up";
       taskId: string;
       prompt: string;
+      round: number;
+    }
+  | {
+      /** 某一轮被编辑覆盖：客户端应丢弃旧时间线并按 task.events 重新回放 */
+      type: "task.turn_edited";
+      taskId: string;
       round: number;
     }
   | {

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { resolveTurnIntent } from "./prompt-intent.js";
-import { buildFollowUpTurn } from "./turn-context.js";
+import { buildFollowUpTurn, buildVisionContext } from "./turn-context.js";
 
 const skill = "【用户通过 / 显式召唤的 Skill】\n### Skill: /grilling\nInterview the user. Wait for the user's answers.";
 const goal = "你给我把记忆功能给优化好，我想要的是自动进行总结记忆";
@@ -10,6 +10,20 @@ const update = (nodeId: string, outputChunk: string, status = "completed", chunk
 const follow = (round: number, prompt: string) => ({ event: { type: "task.follow_up", round, prompt } });
 
 describe("项目任务按轮路由", () => {
+  it("把此前轮次的图片分析持久带入后续轮次，当前轮和未来轮不提前引用", () => {
+    const vision = [
+      { round: 1, summary: "## 图一｜登录页\n按钮颜色 #111" },
+      { round: 2, summary: "## 图二｜报错截图\n堆栈指向 api.ts:42" },
+      { round: 3, summary: "## 图三｜本轮新图" }
+    ];
+    const context = buildVisionContext(vision, 3);
+    expect(context).toContain("【此前图片分析（视觉模型产出，持续有效）】");
+    expect(context).toContain("第 1 轮：## 图一｜登录页");
+    expect(context).toContain("第 2 轮：## 图二｜报错截图");
+    expect(context).not.toContain("第 3 轮");
+    expect(buildVisionContext(vision, 1)).toBe("");
+  });
+
   it("历史 Skill 和旧计划不能覆盖本轮目标，用户重新选择时才再次访谈", () => {
     const rows = [
       { event: { type: "dag.plan_created", plan: { goalSummary: "旧指令：禁止实现" } } },

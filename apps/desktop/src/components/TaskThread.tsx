@@ -3,6 +3,7 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  ChevronUp,
   Circle,
   CircleCheck,
   CircleSlash,
@@ -52,13 +53,15 @@ import { LiveActivityDock } from "./thread/LiveActivityDock";
 import { CopyButton, Markdown } from "./thread/Markdown";
 import { PlanChecklist } from "./thread/PlanChecklist";
 import { COMPACTING_LABEL, ProcessSummaryBar, WorkingIndicator } from "./thread/ThreadPrimitives";
+import { MessageEditor } from "./thread/MessageEditor";
 import { WaitingQueueBar } from "./thread/WaitingQueueBar";
 import {
   classifyToolLabel,
   describeCurrentActivity,
   formatDuration,
   splitFinalAnswer,
-  summarizeSteps
+  summarizeSteps,
+  visionSummaryPreview
 } from "./thread/activity-model";
 
 interface TaskThreadProps {
@@ -75,7 +78,7 @@ interface TaskThreadProps {
   onOpenChanges: (filePath?: string) => void;
   onOpenFiles?: () => void;
   onDiscardWorktree?: () => void;
-  onEditPrompt?: (newPrompt: string, attachmentIds: string[]) => Promise<void> | void;
+  onEditPrompt?: (newPrompt: string, attachmentIds: string[], round: number) => Promise<void> | void;
   onCancelRunning?: () => void;
   onOpenComputerWindow?: () => void;
   composer: React.ReactNode;
@@ -83,6 +86,7 @@ interface TaskThreadProps {
 
 interface TurnGroup {
   key: string;
+  round: number;
   prompt: string;
   attachmentIds: string[];
   items: TimelineItem[];
@@ -98,14 +102,16 @@ const META_ROW = "flex items-center gap-1.5 py-0.5 text-xs text-fg-faint";
 
 /** 按首轮 + 每次 follow_up 将时间线切分为多轮对话回合（并聚合每轮关联的图片附件 ID） */
 function groupTimelineTurns(initialPrompt: string, initialAttachmentIds: string[], items: TimelineItem[]): TurnGroup[] {
-  const turns: TurnGroup[] = [{ key: "round_1", prompt: initialPrompt, attachmentIds: [...initialAttachmentIds], items: [] }];
+  const turns: TurnGroup[] = [{ key: "round_1", round: 1, prompt: initialPrompt, attachmentIds: [...initialAttachmentIds], items: [] }];
   let current = turns[0];
   let roundIdx = 1;
   for (const item of items) {
     if (item.kind === "follow_up") {
       roundIdx += 1;
+      const round = item.round || roundIdx;
       current = {
-        key: `round_${item.round || roundIdx}_${turns.length}`,
+        key: `round_${round}_${turns.length}`,
+        round,
         prompt: item.prompt,
         attachmentIds: [...(item.attachmentIds ?? [])],
         items: []
@@ -604,7 +610,7 @@ function TurnSection({
   fileStats: FileChangeStat[];
   attachmentPreviews: Record<string, AttachmentPreview>;
   onPreviewImage: (img: AttachmentPreview) => void;
-  onEditPrompt?: (newPrompt: string, attachmentIds: string[]) => Promise<void> | void;
+  onEditPrompt?: (newPrompt: string, attachmentIds: string[], round: number) => Promise<void> | void;
   onRecallTurn?: (turnKey: string, wasRunning: boolean) => void;
   onResolve: (approvalId: string, approved: boolean, feedback?: string) => void;
   onOpenChanges: (filePath?: string) => void;
@@ -614,6 +620,7 @@ function TurnSection({
   const [editingPrompt, setEditingPrompt] = useState(false);
   const [promptDraft, setPromptDraft] = useState(turn.prompt);
   const [editBusy, setEditBusy] = useState(false);
+  const [editError, setEditError] = useState<string | null>(null);
 
   const finishItem = useMemo(
     () => [...turn.items].reverse().find((it): it is Extract<TimelineItem, { kind: "finished" }> => it.kind === "finished"),
@@ -793,9 +800,12 @@ function TurnSection({
     const trimmed = promptDraft.trim();
     if (!trimmed || !onEditPrompt) return;
     setEditBusy(true);
+    setEditError(null);
     try {
-      await onEditPrompt(trimmed, turn.attachmentIds);
+      await onEditPrompt(trimmed, turn.attachmentIds, turn.round);
       setEditingPrompt(false);
+    } catch (err) {
+      setEditError(err instanceof Error ? err.message : String(err));
     } finally {
       setEditBusy(false);
     }
@@ -825,41 +835,20 @@ function TurnSection({
           </div>
         )}
         {editingPrompt ? (
-          <div className="w-full max-w-[85%] rounded-[18px] border border-accent/50 bg-surface p-3 shadow-xs">
-            <textarea
-              rows={3}
-              autoFocus
-              className="w-full resize-none bg-transparent text-[13.5px] leading-[1.65] text-fg outline-none"
+          <div className="flex w-full flex-col items-end gap-1">
+            <MessageEditor
               value={promptDraft}
-              disabled={editBusy}
-              onChange={(e) => setPromptDraft(e.target.value)}
-              onKeyDown={(e) => {
-                if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
-                  e.preventDefault();
-                  void commitEditPrompt();
-                } else if (e.key === "Escape") {
-                  setEditingPrompt(false);
-                }
+              onChange={setPromptDraft}
+              onCancel={() => {
+                setEditingPrompt(false);
+                setEditError(null);
               }}
+              onSave={() => void commitEditPrompt()}
+              busy={editBusy}
+              saveLabel="保存并重发"
+              hint={turn.round < (task.round ?? 1) ? "覆盖本轮及之后的对话，不回滚已改文件" : "覆盖本轮并重新执行，不回滚已改文件"}
             />
-            <div className="mt-2 flex items-center justify-end gap-1.5">
-              <button
-                type="button"
-                disabled={editBusy}
-                onClick={() => setEditingPrompt(false)}
-                className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs text-fg-muted hover:bg-hover hover:text-fg"
-              >
-                <X size={12} /> 取消
-              </button>
-              <button
-                type="button"
-                disabled={editBusy || !promptDraft.trim()}
-                onClick={() => void commitEditPrompt()}
-                className="inline-flex items-center gap-1 rounded-full bg-accent px-3 py-1 text-xs font-medium text-accent-contrast hover:opacity-90 disabled:opacity-50"
-              >
-                <Check size={12} /> 保存并重发
-              </button>
-            </div>
+            {editError && <div className="max-w-[85%] text-[11.5px] text-red">{editError}</div>}
           </div>
         ) : (
           <>
@@ -868,15 +857,16 @@ function TurnSection({
             </div>
             <div className="flex items-center gap-1 opacity-0 transition-opacity group-hover/user:opacity-100 focus-within:opacity-100">
               <CopyButton text={turn.prompt} className="h-6 px-1.5" label="复制" />
-              {onEditPrompt && (
+              {onEditPrompt && isFinished && (
                 <button
                   type="button"
                   onClick={() => {
                     setPromptDraft(turn.prompt);
+                    setEditError(null);
                     setEditingPrompt(true);
                   }}
                   className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[11.5px] text-fg-faint transition-colors hover:bg-hover hover:text-fg"
-                  title="编辑此消息并重新发送"
+                  title="编辑此消息并覆盖本轮"
                 >
                   <Pencil size={12} />
                   <span>编辑</span>
@@ -977,6 +967,41 @@ function TurnSection({
   );
 }
 
+/** 图片分析：默认只占一行，点开后才展开完整 Markdown，避免整段分析淹没对话 */
+function VisionActivity({ item }: { item: Extract<TimelineItem, { kind: "vision" }> }) {
+  const [open, setOpen] = useState(false);
+  const summary = item.summary.trim();
+  const preview = useMemo(() => visionSummaryPreview(summary), [summary]);
+  return (
+    <div className="min-w-0 py-[3px] text-[12.5px] text-fg-muted">
+      <button
+        type="button"
+        className="group flex w-full min-w-0 items-center gap-2 text-left"
+        onClick={() => setOpen((value) => !value)}
+        aria-expanded={open}
+        title={summary ? (open ? "收起图片分析" : "展开图片分析") : undefined}
+      >
+        <ImageIcon size={13} className="shrink-0 text-fg-faint" />
+        <span className="shrink-0">已分析 {item.attachmentIds.length} 张图片</span>
+        {preview && !open && <span className="min-w-0 flex-1 truncate text-fg-faint">{preview}</span>}
+        {summary && (
+          <span className="ml-auto flex shrink-0 items-center gap-0.5 text-[11px] text-fg-faint group-hover:text-fg">
+            <span>{open ? "收起" : "展开"}</span>
+            {open ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+          </span>
+        )}
+      </button>
+      {open && summary && (
+        <div className="thread-enter mt-2 overflow-hidden rounded-xl border border-line/70 bg-subtle/40">
+          <div className="max-h-[360px] overflow-y-auto px-3.5 py-3">
+            <Markdown text={summary} className="text-[12.5px] leading-[1.7] text-fg-muted" />
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 /** 过程流中的单个时间线项 */
 function ProcessItemView({
   item,
@@ -1064,15 +1089,7 @@ function ProcessItemView({
         </div>
       );
     case "vision":
-      return (
-        <div className="flex min-w-0 items-start gap-2 py-[3px] text-[12.5px] text-fg-muted">
-          <ImageIcon size={13} className="mt-[3px] shrink-0 text-fg-faint" />
-          <span className="min-w-0">
-            已分析 {item.attachmentIds.length} 张图片
-            {item.summary && <span className="text-fg-faint"> · {item.summary}</span>}
-          </span>
-        </div>
-      );
+      return <VisionActivity item={item} />;
     case "worktree":
       return <WorktreeRow item={item} onOpenChanges={onOpenChanges} />;
     default:

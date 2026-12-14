@@ -911,12 +911,16 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
             setDockOpen(true);
           }}
           onDiscardWorktree={selectedTask.isolation === "worktree" ? () => void handleDiscardWorktree() : undefined}
-          onEditPrompt={async (newPrompt: string, attachmentIds: string[]) => {
-            const res = await ws.followUp(selectedTask.id, newPrompt, { attachmentIds });
-            if (res.queued && !res.steered) {
-              // 编辑重发时立即打断未完成轮次并执行最新内容
-              await daemonRpc.request("task.followUp.sendNow", { taskId: selectedTask.id });
-            }
+          onEditPrompt={async (newPrompt: string, attachmentIds: string[], round: number) => {
+            // 覆盖指定轮次：daemon 删除该轮及之后的事件后按同一轮重新执行。
+            await daemonRpc.request("task.editTurn", {
+              taskId: selectedTask.id,
+              round,
+              prompt: newPrompt,
+              attachmentIds
+            });
+            await ws.ensureDetail(selectedTask.id, true);
+            await ws.refreshTasks();
           }}
           onCancelRunning={taskRunning ? () => void handleStop() : undefined}
           onOpenComputerWindow={() => setComputerWindowNonce((n) => n + 1)}

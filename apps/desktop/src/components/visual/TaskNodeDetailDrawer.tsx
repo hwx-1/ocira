@@ -5,6 +5,8 @@ import {
   Brain,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Circle,
   CircleX,
   Clock,
@@ -19,6 +21,7 @@ import {
 } from "lucide-react";
 import type { DagNodeStatus, ExpertConfig } from "@myagent/protocol-sdk";
 import { getNodeResultText, type ApprovalItem } from "../../lib/workspace-types";
+import { Markdown } from "../thread/Markdown";
 import { formatNodeDuration, type VisualNodeItem } from "./agent-visual-model";
 
 const STATUS_META: Record<DagNodeStatus, { label: string; chipClass: string }> = {
@@ -60,6 +63,7 @@ export function TaskNodeDetailDrawer({
   const outRef = useRef<HTMLPreElement>(null);
   const [copied, setCopied] = useState(false);
   const [outputTab, setOutputTab] = useState<"raw" | "result">("raw");
+  const [instructionOpen, setInstructionOpen] = useState(false);
   const [nowTick, setNowTick] = useState(() => Date.now());
 
   // 节点运行中时每秒刷新一次耗时显示
@@ -86,9 +90,16 @@ export function TaskNodeDetailDrawer({
     return () => window.removeEventListener("keydown", onKey);
   }, [onClose]);
 
+  // 切换到另一个节点时，长说明重新收起，保持详情页默认紧凑
+  useEffect(() => {
+    setInstructionOpen(false);
+  }, [item.nodeId]);
+
   const cleanResult = getNodeResultText(node);
   const displayOutput = outputTab === "result" && cleanResult ? cleanResult : node.output || cleanResult;
   const duration = formatNodeDuration(node.startedAt, node.completedAt, nowTick);
+  const instruction = (node.instruction ?? "").trim();
+  const instructionLong = instruction.length > 260 || instruction.split("\n").length > 6;
 
   const handleCopy = async () => {
     if (!displayOutput) return;
@@ -191,12 +202,31 @@ export function TaskNodeDetailDrawer({
         </section>
 
         {/* 认领任务指令与验收标准 */}
-        {node.instruction && (
+        {instruction && (
           <section className="border-t border-line pt-4">
             <div className="mb-1.5 text-[11.5px] font-medium text-fg-faint">认领任务说明</div>
-            <div className="text-[12.5px] leading-[1.65] break-words whitespace-pre-wrap text-fg">
-              {node.instruction}
+            <div className={instructionLong && !instructionOpen ? "relative max-h-[8.5rem] overflow-hidden" : "relative"}>
+              <div className="text-[12.5px] leading-[1.7] break-words text-fg">
+                <Markdown text={instruction} />
+              </div>
+              {instructionLong && !instructionOpen && (
+                <div
+                  className="pointer-events-none absolute inset-x-0 bottom-0 h-10"
+                  style={{ background: "linear-gradient(to top, var(--color-surface), transparent)" }}
+                />
+              )}
             </div>
+            {instructionLong && (
+              <button
+                type="button"
+                className="mt-1.5 inline-flex items-center gap-1 text-[11.5px] font-medium text-fg-muted hover:text-fg"
+                onClick={() => setInstructionOpen((value) => !value)}
+                aria-expanded={instructionOpen}
+              >
+                <span>{instructionOpen ? "收起" : "展开全部"}</span>
+                {instructionOpen ? <ChevronUp size={11} /> : <ChevronDown size={11} />}
+              </button>
+            )}
           </section>
         )}
 
