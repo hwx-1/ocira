@@ -18,7 +18,6 @@ import {
   MoreHorizontal,
   Pencil,
   RefreshCw,
-  Square,
   Terminal,
   Trash2
 } from "lucide-react-native";
@@ -36,7 +35,6 @@ import {
   EmptyState,
   Field,
   Pill,
-  PressableScale,
   Screen,
   Sheet,
   StatusDot,
@@ -659,18 +657,15 @@ export default function TaskDetailScreen() {
             </>
           ) : null}
 
-          {activeTask ? (
-            <PressableScale onPress={confirmCancel} disabled={busy} style={styles.stopLink}>
-              <Square size={15} color={theme.red} strokeWidth={2.2} />
-              <Text style={[styles.stopLinkText, { color: theme.red }]}>停止任务</Text>
-            </PressableScale>
-          ) : null}
         </ScrollView>
 
         <PillComposer
           value={prompt}
           onChangeText={setPrompt}
-          placeholder={activeTask ? "执行中追加：本轮结束后排队续跑" : "给电脑发指令…"}
+          placeholder={activeTask ? "执行中：输入后按回车键排队，本轮结束后续跑（按钮为停止）" : "给电脑发指令…"}
+          streaming={Boolean(activeTask)}
+          onStop={confirmCancel}
+          submitOnEnter={Boolean(activeTask)}
           disabled={!peerOnline || busy}
           canSend={peerOnline && Boolean(prompt.trim()) && !busy && !voice.listening}
           onSend={() => {
@@ -835,14 +830,6 @@ const styles = StyleSheet.create({
   jobCommand: { fontFamily: "Menlo", fontSize: 12, lineHeight: 17 },
   output: { borderRadius: radius.m, paddingHorizontal: spacing.m, paddingVertical: spacing.s, maxHeight: 200 },
   outputText: { fontFamily: "Menlo", fontSize: 11.5, lineHeight: 17 },
-  stopLink: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "center",
-    gap: spacing.s,
-    paddingVertical: spacing.m
-  },
-  stopLinkText: { ...typeScale.callout, fontWeight: "600" },
   sheetContent: { paddingHorizontal: spacing.l, gap: spacing.m, paddingBottom: spacing.l },
   settingRow: { flexDirection: "row", alignItems: "center", gap: spacing.m, paddingVertical: spacing.s },
   settingTitle: { ...typeScale.footnote, fontWeight: "600" },

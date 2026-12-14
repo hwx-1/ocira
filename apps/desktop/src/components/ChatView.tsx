@@ -29,6 +29,7 @@ import {
   type SummonTriggerMatch
 } from "../lib/summon-invocation";
 import { shouldSendPrompt } from "../lib/shortcuts";
+import { composerControl } from "../lib/composer-control";
 import { SummonMenu, TurnBotBadge, TurnSkillBadges } from "./SummonMenu";
 import { MenuItem, Picker } from "./Picker";
 import { CopyButton, Markdown } from "./thread/Markdown";
@@ -1456,24 +1457,23 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
                 </>
               )}
             </Picker>}
-            {chat.streaming && (
+            {composerControl({ busy: chat.streaming }) === "stop" ? (
               <button
                 type="button"
-                className="flex h-[30px] w-[30px] shrink-0 items-center justify-center rounded-full bg-active text-fg hover:bg-hover"
+                className="flex h-[30px] w-[30px] shrink-0 items-center justify-center rounded-full bg-accent text-accent-contrast hover:opacity-90"
                 title={t("botChat.stop")}
                 aria-label={t("botChat.stop")}
                 onClick={() => void chat.cancel()}
               >
                 <Square size={11} fill="currentColor" />
               </button>
-            )}
-            {(!chat.streaming || canSend) && (
+            ) : (
               <button
                 type="button"
                 className="flex h-[30px] w-[30px] shrink-0 items-center justify-center rounded-full bg-accent text-accent-contrast hover:opacity-90 disabled:bg-active disabled:text-fg-faint"
                 disabled={!canSend}
-                title={chat.streaming ? "加入等待发送队列" : t(taskMode ? "botChat.dispatch" : "botChat.send")}
-                aria-label={chat.streaming ? "加入等待发送队列" : t(taskMode ? "botChat.dispatch" : "botChat.send")}
+                title={t(taskMode ? "botChat.dispatch" : "botChat.send")}
+                aria-label={t(taskMode ? "botChat.dispatch" : "botChat.send")}
                 onClick={() => void submit()}
               >
                 {chat.dispatching ? <Loader2 size={14} className="animate-spin" /> : <ArrowUp size={16} />}

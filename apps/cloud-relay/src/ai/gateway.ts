@@ -21,6 +21,8 @@ const STREAM_TIMEOUT_MS = 10 * 60_000;
 const REQUEST_TIMEOUT_MS = 3 * 60_000;
 /** 记忆提炼节奏：会话内每累计 N 条助手消息提炼一次 */
 const MEMORY_EXTRACT_EVERY = 6;
+/** 同一会话上一轮收尾落库的等待上限：新提问插队时先等它写完，避免历史顺序颠倒 */
+const TURN_TAIL_WAIT_MS = 1_200;
 /** 提炼时回看的消息条数与转录字符上限（控制成本） */
 const EXTRACT_LOOKBACK = 24;
 const EXTRACT_TRANSCRIPT_CHARS = 6000;
@@ -221,6 +223,38 @@ async function upstreamFailure(response: Response, channel: UpstreamChannel): Pr
 
 export class AiGateway {
   private readonly models = loadUpstreams();
+  /**
+   * 每个会话当前这一轮的「收尾落库」promise。
+   * 用户手动停止后客户端会立刻发出等待队列里的下一条提问，
+   * 新提问先等上一轮把已生成的部分回复写完，再写自己的用户消息，避免历史顺序乱掉。
+   */
+  private readonly conversationTails = new Map<string, Promise<void>>();
+
+  /** 等同一会话上一轮收尾完成；无在途轮次时立即返回，最多等 TURN_TAIL_WAIT_MS */
+  private async waitConversationTail(conversationId: string): Promise<void> {
+    const tail = this.conversationTails.get(conversationId);
+    if (!tail) return;
+    await Promise.race([
+      tail.catch(() => undefined),
+      new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, TURN_TAIL_WAIT_MS);
+        timer.unref?.();
+      })
+    ]);
+  }
+
+  /** 登记该会话有一轮正在进行，返回的 release 在本轮收尾落库后调用 */
+  private markConversationTurn(conversationId: string): () => void {
+    let release!: () => void;
+    const tail = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    this.conversationTails.set(conversationId, tail);
+    return () => {
+      if (this.conversationTails.get(conversationId) === tail) this.conversationTails.delete(conversationId);
+      release();
+    };
+  }
 
   constructor(
     private billing: BillingService,
@@ -293,6 +327,8 @@ export class AiGateway {
     // 手机端落库模式：服务端保存用户消息、注入记忆，并以云端历史作为上游上下文
     const persist = body.persist === true;
     let conversationId: string | null = null;
+    /** 本轮登记到会话尾链后的释放函数：本轮收尾落库完成后调用 */
+    let releaseTurn: (() => void) | null = null;
     let requestBody = body;
     if (persist) {
       const incoming = extractLastUserInput(body.messages);
@@ -306,6 +342,9 @@ export class AiGateway {
       } else {
         conversationId = await this.chat.createConversation(identity.userId, deriveTitle(incoming.persistedText));
       }
+      // 同一会话上一轮（可能刚被用户手动停止）先完成收尾落库，再写本轮提问，保证聊天历史顺序正确
+      await this.waitConversationTail(conversationId);
+      releaseTurn = this.markConversationTurn(conversationId);
       // 客户端稳定消息 ID：网络重试时同一条提问不会重复落库。
       const clientMessageId =
         typeof body.clientMessageId === "string" && body.clientMessageId.trim()
@@ -414,21 +453,29 @@ export class AiGateway {
       res.off("close", onClose);
     }
 
-    // 落库模式下先落库助手回答再结束响应，避免客户端紧接着切换会话拉历史时竞态漏消息；记忆提炼保持异步
+    // 落库模式下先落库助手回答再结束响应，避免客户端紧接着切换会话拉历史时竞态漏消息；记忆提炼保持异步。
+    // 用户「停止生成」会断开连接并 abort 本次请求，此时已流出的内容同样要落库，保证对话现场不丢；
+    // 上游中途失败/超时同理保留已生成部分，与桌面端 daemon 的行为保持一致。
     const replyText = usage.text ?? "";
-    if (persist && conversationId && status === "ok" && replyText.trim()) {
+    const stopped = status === "aborted";
+    const interrupted = status === "upstream_error";
+    if (persist && conversationId && (status === "ok" || stopped || interrupted) && replyText.trim()) {
       const targetConversation = conversationId;
+      const content = status === "ok" ? replyText : interrupted ? `${replyText.trim()}\n\n（回复中断，内容未完成）` : replyText;
       try {
         await this.chat.appendMessage(identity.userId, targetConversation, {
           role: "assistant",
-          content: replyText,
+          content,
           modelId: model.id
         });
-        void this.maybeExtractMemories(identity.userId, targetConversation);
+        if (status === "ok") void this.maybeExtractMemories(identity.userId, targetConversation);
       } catch (err) {
         console.warn("[CloudRelay] 对话落库失败:", err instanceof Error ? err.message : err);
       }
     }
+
+    // 本轮收尾完成才放行同一会话的下一轮提问
+    releaseTurn?.();
 
     if (res.destroyed) return;
     if (status === "ok") {
