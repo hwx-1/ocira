@@ -414,17 +414,22 @@ export class AiGateway {
       res.off("close", onClose);
     }
 
-    // 落库模式下先落库助手回答再结束响应，避免客户端紧接着切换会话拉历史时竞态漏消息；记忆提炼保持异步
+    // 落库模式下先落库助手回答再结束响应，避免客户端紧接着切换会话拉历史时竞态漏消息；记忆提炼保持异步。
+    // 用户「停止生成」会断开连接并 abort 本次请求，此时已流出的内容同样要落库，保证对话现场不丢；
+    // 上游中途失败/超时同理保留已生成部分，与桌面端 daemon 的行为保持一致。
     const replyText = usage.text ?? "";
-    if (persist && conversationId && status === "ok" && replyText.trim()) {
+    const stopped = status === "aborted";
+    const interrupted = status === "upstream_error";
+    if (persist && conversationId && (status === "ok" || stopped || interrupted) && replyText.trim()) {
       const targetConversation = conversationId;
+      const content = status === "ok" ? replyText : interrupted ? `${replyText.trim()}\n\n（回复中断，内容未完成）` : replyText;
       try {
         await this.chat.appendMessage(identity.userId, targetConversation, {
           role: "assistant",
-          content: replyText,
+          content,
           modelId: model.id
         });
-        void this.maybeExtractMemories(identity.userId, targetConversation);
+        if (status === "ok") void this.maybeExtractMemories(identity.userId, targetConversation);
       } catch (err) {
         console.warn("[CloudRelay] 对话落库失败:", err instanceof Error ? err.message : err);
       }

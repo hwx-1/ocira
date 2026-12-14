@@ -111,6 +111,10 @@ function mergeMessagePages(older: ChatMessage[], current: ChatMessage[]): ChatMe
 
 const DEFAULT_MODEL_ID = "deepseek-v4.1-flash";
 const LAST_CHAT_MODEL_PREF = "last-chat-model-id";
+/** 停止后等本轮请求真正收敛再放行等待队列，给云端留出把已生成内容落库的时间 */
+const STOP_QUEUE_GRACE_MS = 400;
+/** 桌面对话取消的兜底超时：daemon 未及时回 chat.done 时也要收敛 streaming */
+const CANCEL_WATCHDOG_MS = 1500;
 
 function isAbortError(err: unknown): boolean {
   return err instanceof Error && (err.name === "AbortError" || /abort/i.test(err.message));
@@ -162,6 +166,8 @@ export default function HomeChatScreen() {
   const [chatImages, setChatImages] = useState<PickedImage[]>([]);
   const [chatFiles, setChatFiles] = useState<PickedFile[]>([]);
   const [streaming, setStreaming] = useState(false);
+  /** 用户点了停止：本轮真正收敛前先不把等待队列发出去，避免和正在取消的 turn 抢同一会话 */
+  const [stopHold, setStopHold] = useState(false);
   /** 对话进行中按回车/发送排队的消息，本轮回复结束后按 FIFO 自动发送 */
   const [queuedSends, setQueuedSends] = useState<QueuedChatSend[]>([]);
   const [error, setError] = useState<string | null>(null);
@@ -192,6 +198,7 @@ export default function HomeChatScreen() {
   const desktopChatIdRef = useRef<string | null>(null);
   const desktopAssistantIdRef = useRef<string | null>(null);
   const pendingDesktopSendRef = useRef(false);
+  const cancelWatchdogRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const earlyDesktopEventsRef = useRef<Array<Record<string, unknown>>>([]);
   const activeIdRef = useRef<string | null>(activeId);
   activeIdRef.current = activeId;
@@ -243,6 +250,46 @@ export default function HomeChatScreen() {
     tw.thinkingStartedAt = null;
     tw.thinkingFinished = false;
     tw.onDrained = null;
+  }, []);
+
+  /**
+   * 停止 / 中断时把打字机缓冲里「已经收到但还没渲染完」的增量一次性写进消息，
+   * 保证「停止只停运行，AI 已经生成的内容不丢」。
+   */
+  const flushTypewriter = useCallback(() => {
+    const tw = typewriterRef.current;
+    const messageId = tw.messageId;
+    const thinking = tw.thinkingQueue;
+    const content = tw.contentQueue;
+    if (tw.timer) {
+      clearInterval(tw.timer);
+      tw.timer = null;
+    }
+    let durationMs: number | undefined;
+    if (content && !tw.thinkingFinished && tw.thinkingStartedAt) {
+      tw.thinkingFinished = true;
+      durationMs = Math.max(1000, Date.now() - tw.thinkingStartedAt);
+    }
+    tw.messageId = null;
+    tw.thinkingQueue = "";
+    tw.contentQueue = "";
+    tw.streamFinished = false;
+    tw.thinkingStartedAt = null;
+    tw.thinkingFinished = false;
+    tw.onDrained = null;
+    if (!messageId || (!thinking && !content)) return;
+    setMessages((prev) =>
+      prev.map((m) =>
+        m.id === messageId
+          ? {
+              ...m,
+              ...(thinking ? { thinking: (m.thinking ?? "") + thinking } : {}),
+              ...(content ? { content: m.content + content } : {}),
+              ...(durationMs !== undefined && !m.thinkingDurationMs ? { thinkingDurationMs: durationMs } : {})
+            }
+          : m
+      )
+    );
   }, []);
 
   const beginTypewriter = useCallback(
@@ -398,14 +445,14 @@ export default function HomeChatScreen() {
       } else if (event.type === "chat.error") {
         desktopChatIdRef.current = null;
         desktopAssistantIdRef.current = null;
-        resetTypewriter();
+        flushTypewriter();
         setStreaming(false);
         const msg = String(event.message ?? "桌面对话失败");
         if (assistantId) attachAssistantError(assistantId, msg);
         setError(msg);
       }
     },
-    [attachAssistantError, enqueueContent, enqueueThinking, finishTypewriter, resetTypewriter]
+    [attachAssistantError, enqueueContent, enqueueThinking, finishTypewriter, flushTypewriter]
   );
 
   // 订阅桌面端本机对话流（chat.thinking / chat.delta / chat.done / chat.error）
@@ -436,12 +483,12 @@ export default function HomeChatScreen() {
     earlyDesktopEventsRef.current = [];
     desktopChatIdRef.current = null;
     desktopAssistantIdRef.current = null;
-    resetTypewriter();
+    flushTypewriter();
     setStreaming(false);
     const msg = "桌面端已断开连接，对话已中断";
     attachAssistantError(assistantId, msg);
     setError(msg);
-  }, [attachAssistantError, peerOnline, resetTypewriter]);
+  }, [attachAssistantError, flushTypewriter, peerOnline]);
 
   // 仅在 openSeq 变化（显式切换或新建会话）时重载历史；bind() 回填 conversationId 不触发重置
   useEffect(() => {
@@ -463,6 +510,7 @@ export default function HomeChatScreen() {
       desktopAssistantIdRef.current = null;
     }
     setStreaming(false);
+    setStopHold(false);
     setError(null);
     setHasOlderMessages(false);
     setOlderCursor(null);
@@ -568,23 +616,41 @@ export default function HomeChatScreen() {
     return () => clearTimeout(timer);
   }, [messages, loadingOlder]);
 
+  /**
+   * 停止只打断「这一轮生成」：
+   * - 对话记录与 AI 已生成的内容（包括打字机缓冲里没渲染完的增量）全部保留；
+   * - 等待队列也保留，等本轮真正收敛后再继续按 FIFO 自动发送。
+   */
   const stop = useCallback(() => {
-    abortRef.current?.abort();
-    resetTypewriter();
-    // 停止是用户手动点按钮的显式打断：与桌面端 task.cancel 一致，同时丢弃等待队列
-    clearQueue();
+    flushTypewriter();
     pendingDesktopSendRef.current = false;
     earlyDesktopEventsRef.current = [];
-    if (desktopChatIdRef.current) {
-      const chatId = desktopChatIdRef.current;
-      desktopChatIdRef.current = null;
+    setStopHold(true);
+    const desktopChatId = desktopChatIdRef.current;
+    if (desktopChatId) {
+      // 桌面对话：保留 desktopChatIdRef，等 daemon 的 chat.done(cancelled) 回来再收敛 streaming
+      // （daemon 在同一会话还在回复时会拒绝新的 chat.send，等它真正结束才不会和队列抢）。
       desktopAssistantIdRef.current = null;
-      void request("chat.cancel", { chatId }).catch(() => undefined);
-    } else {
-      desktopAssistantIdRef.current = null;
+      void request("chat.cancel", { chatId: desktopChatId }).catch(() => undefined);
+      if (cancelWatchdogRef.current) clearTimeout(cancelWatchdogRef.current);
+      cancelWatchdogRef.current = setTimeout(() => {
+        cancelWatchdogRef.current = null;
+        if (desktopChatIdRef.current !== desktopChatId) return;
+        desktopChatIdRef.current = null;
+        setStreaming(false);
+      }, CANCEL_WATCHDOG_MS);
+      return;
+    }
+    desktopAssistantIdRef.current = null;
+    const controller = abortRef.current;
+    abortRef.current = null;
+    if (controller) {
+      // 云端流：abort 后由 streamChat 的 catch(AbortError) 收敛 streaming
+      controller.abort();
+      return;
     }
     setStreaming(false);
-  }, [clearQueue, request, resetTypewriter]);
+  }, [flushTypewriter, request]);
 
   const startNew = useCallback(() => {
     requestSeqRef.current += 1;
@@ -605,6 +671,7 @@ export default function HomeChatScreen() {
     setDesktopSessionId(null);
     setLoadingHistory(false);
     setStreaming(false);
+    setStopHold(false);
     setMessages([]);
     setInput("");
     setChatImages([]);
@@ -727,7 +794,7 @@ export default function HomeChatScreen() {
           earlyDesktopEventsRef.current = [];
           desktopChatIdRef.current = null;
           desktopAssistantIdRef.current = null;
-          resetTypewriter();
+          flushTypewriter();
           setStreaming(false);
           const errMsg = err instanceof Error ? err.message : String(err);
           attachAssistantError(assistantId, errMsg);
@@ -802,11 +869,14 @@ export default function HomeChatScreen() {
         });
       } catch (err) {
         if (requestSeqRef.current !== requestId) return;
-        resetTypewriter();
+        // 中止（用户点停止）时把已收到的内容写进消息，保留对话现场
+        flushTypewriter();
         abortRef.current = null;
         setStreaming(false);
         if (isAbortError(err)) {
+          // 已经生成出内容的消息保留；一字未出时才移除空占位气泡
           setMessages((prev) => prev.filter((m) => !(m.id === assistantId && !m.content && !m.thinking)));
+          void refreshConversations();
         } else {
           const errMsg = err instanceof Error ? err.message : String(err);
           attachAssistantError(assistantId, errMsg);
@@ -830,12 +900,12 @@ export default function HomeChatScreen() {
       enqueueContent,
       enqueueThinking,
       finishTypewriter,
+      flushTypewriter,
       modelId,
       peerOnline,
       projects,
       refreshConversations,
       request,
-      resetTypewriter,
       router,
       startTask,
       streaming,
@@ -847,7 +917,21 @@ export default function HomeChatScreen() {
   /** 是否允许「对话进行中按回车排队」：桌面任务模式下 streaming 只是一瞬的创建态，不排队 */
   const queueingAllowed = !(target === "desktop" && desktopMode === "task");
   const composerReady = target === "cloud" ? Boolean(modelId) : Boolean(active && peerOnline);
-  const queueFlushReady = !streaming && !loadingHistory && composerReady;
+  const queueFlushReady = !streaming && !stopHold && !loadingHistory && composerReady;
+
+  // 停止后：等本轮真正收敛（streaming 转 false）再等一小段时间，随后放行等待队列
+  useEffect(() => {
+    if (!stopHold || streaming) return;
+    const timer = setTimeout(() => setStopHold(false), STOP_QUEUE_GRACE_MS);
+    return () => clearTimeout(timer);
+  }, [stopHold, streaming]);
+
+  useEffect(
+    () => () => {
+      if (cancelWatchdogRef.current) clearTimeout(cancelWatchdogRef.current);
+    },
+    []
+  );
 
   // 本轮回复结束后，按 FIFO 自动发送等待队列里的下一条消息（停止需用户手动点按钮）
   useEffect(() => {
