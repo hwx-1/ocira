@@ -236,6 +236,8 @@ export function RightDock(props: RightDockProps) {
         } h-full min-h-0 flex-col bg-sidebar/45`}
         style={open && !maximized ? { width } : undefined}
         aria-label="右侧工作面板"
+        data-titlebar-inset="pane"
+        data-tauri-drag-region
       >
         {/* 顶部标签栏：已开标签 + 加号添加按钮 + 最大化 / 收起 */}
         <div className="flex h-[46px] shrink-0 items-center gap-1 px-2">

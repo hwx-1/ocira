@@ -896,11 +896,15 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
       <div
         className={`${primaryHidden || botChatVisible ? "hidden" : "flex"} relative min-h-0 min-w-[360px] flex-1 flex-col`}
         aria-hidden={primaryHidden || botChatVisible ? true : undefined}
+        // macOS 悬浮标题栏：内容整体下移一条标题栏高度，顶部空白处可拖动窗口
+        data-titlebar-inset="pane"
+        data-tauri-drag-region
       >
       {!dockOpen && view !== "groups" && !(view === "tasks" && selectedTask) && (
         <button
           type="button"
-          className="absolute top-2.5 right-3 z-20 flex h-7 items-center gap-1.5 rounded-lg bg-subtle px-2.5 text-xs text-fg-muted hover:bg-hover hover:text-fg"
+          className="absolute right-3 z-20 flex h-7 items-center gap-1.5 rounded-lg bg-subtle px-2.5 text-xs text-fg-muted hover:bg-hover hover:text-fg"
+          style={{ top: "calc(10px + var(--titlebar-inset, 0px))" }}
           onClick={() => setDockOpen(true)}
           title="打开右侧工作面板"
         >
@@ -979,7 +983,11 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
       </div>
 
       {chatBot && (
-        <div className={botChatVisible && !primaryHidden ? "flex min-h-0 min-w-0 flex-1" : "hidden"}>
+        <div
+          className={botChatVisible && !primaryHidden ? "flex min-h-0 min-w-0 flex-1" : "hidden"}
+          data-titlebar-inset="pane"
+          data-tauri-drag-region
+        >
           <BotChatView
             key={chatBot.id}
             bot={chatBot}
@@ -1009,7 +1017,11 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
 
       {/* 工作区常驻挂载：切走再切回不重启 PTY 会话 */}
       {shellMounted && (
-        <div className={view === "workspace" ? "min-h-0 min-w-0 flex-1" : "hidden"}>
+        <div
+          className={view === "workspace" ? "min-h-0 min-w-0 flex-1" : "hidden"}
+          data-titlebar-inset="pane"
+          data-tauri-drag-region
+        >
           <ShellWorkspace defaultCwd={effectiveWorkspace} connected={ws.connState === "open"} tasks={ws.tasks} visible={view === "workspace"} />
         </div>
       )}

@@ -1,0 +1,9 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "paths": {
+      "@myagent/protocol-sdk": ["../../packages/protocol-sdk/src/index.ts"],
+      "@myagent/protocol-sdk/*": ["../../packages/protocol-sdk/src/*"]
+    }
+  }
+}
