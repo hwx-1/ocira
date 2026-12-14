@@ -56,6 +56,12 @@ export const daemonConfig = {
   /** 共享队列自动派发：空闲槽位自动认领 auto 模式积压任务；0 关闭（仅显式认领/派发） */
   queueAutoDispatch: process.env.TASK_QUEUE_AUTO !== "0",
 
+  /**
+   * 群任务板自动认领：任务板上出现待认领任务、或群内任务结算后，自动派发空闲 Bot 认领剩余任务。
+   * 0 关闭（只在用户点击「让 Bot 认领并开工」时派发）。
+   */
+  groupBoardAutoDispatch: process.env.GROUP_BOARD_AUTO !== "0",
+
   /** 登录会话 Token 有效期（默认 30 天），到期后客户端需重新登录 */
   authTokenTtlMs: Number(process.env.AUTH_TOKEN_TTL_MS || 30 * 24 * 3600_000),
 
