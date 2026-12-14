@@ -15,6 +15,7 @@ import { BotInspector } from "./BotInspector";
 import { BotModelSelector, type ReasoningEffort } from "./BotModelSelector";
 import { useChat } from "../hooks/useChat";
 import { chatColumnMax, chatScrollColumn } from "../lib/layout-column";
+import { useScrollAnchor } from "../lib/scroll-anchor";
 import { useCloudHistory } from "../hooks/useCloudHistory";
 import { relativeTime, type ChatMessageView, type ProjectInfo } from "../lib/workspace-types";
 import { usePrefs } from "../hooks/usePrefs";
@@ -423,7 +424,8 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
   const sendShortcut = prefs.sendShortcut;
   const fileInputRef = useRef<HTMLInputElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
-  const scrollRef = useRef<HTMLDivElement>(null);
+  // 主对话栏被 CSS hidden 收起（打开 Bot 对话 / 工具面板）后重新可见时，按离开前的锚点恢复滚动位置
+  const { ref: scrollRef } = useScrollAnchor<HTMLDivElement>({ key: "chat-view" });
   const bot = botChat?.bot;
   const visible = botChat?.visible ?? true;
   const projectPath = selectedProject ?? bot?.projectPath ?? "";

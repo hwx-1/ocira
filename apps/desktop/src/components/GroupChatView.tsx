@@ -31,6 +31,7 @@ import { detectSummonTrigger, rankSummonSkills, resolveInlineSummons, stripSummo
 import { cleanGroupSummary, deriveTaskSteps, type GroupBatchDispatch } from "../lib/group-batch";
 import { buildDiscussionGroups } from "../lib/group-discussion";
 import { chatColumnMax, chatScrollColumn } from "../lib/layout-column";
+import { useScrollAnchor } from "../lib/scroll-anchor";
 import { SummonMenu, TurnSkillBadges } from "./SummonMenu";
 import { Markdown } from "./thread/Markdown";
 import { ThinkingRow, WorkingIndicator } from "./thread/ThreadPrimitives";
@@ -309,7 +310,8 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
 
-  const scrollRef = useRef<HTMLDivElement>(null);
+  // 主栏被 CSS hidden 收起后重新可见时，按离开前的锚点恢复滚动位置
+  const { ref: scrollRef } = useScrollAnchor<HTMLDivElement>({ key: "group-chat-view" });
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const workersMenuRef = useRef<HTMLDivElement>(null);
 
