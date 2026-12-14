@@ -3,7 +3,6 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
-  ChevronUp,
   Circle,
   CircleCheck,
   CircleSlash,
@@ -60,8 +59,7 @@ import {
   describeCurrentActivity,
   formatDuration,
   splitFinalAnswer,
-  summarizeSteps,
-  visionSummaryPreview
+  summarizeSteps
 } from "./thread/activity-model";
 
 interface TaskThreadProps {
@@ -693,18 +691,20 @@ function TurnSection({
     .find((it): it is Extract<TimelineItem, { kind: "worktree" }> => it.kind === "worktree" && it.action === "committed");
 
   const processItems = turn.items.filter((it) => {
-    if (it.kind === "finished" || it.kind === "follow_up") return false;
+    if (it.kind === "finished" || it.kind === "follow_up" || it.kind === "vision") return false;
     if (it.kind === "approval" && !it.resolved && pendingIds.has(it.approval.approvalId)) return false;
     if (isFinished && it === committedWorktreeItem && it.hasChanges) return false;
     return true;
   });
+  // 图片分析属于结论，不做折叠；执行步骤单独折叠为一行。
+  const visionItems = turn.items.filter((it): it is Extract<TimelineItem, { kind: "vision" }> => it.kind === "vision");
   const planItem = processItems.find((it): it is Extract<TimelineItem, { kind: "plan" }> => it.kind === "plan");
 
-  // 仅当过程里确实有可展开的内容时才展示折叠条，避免纯文本直出回合出现空折叠区
+  // 仅当执行过程里确实有可展开的内容时才展示折叠条，避免纯文本直出回合出现空折叠区
   const hasVisibleProcess = useMemo(() => {
     if (multiStep) return true;
     for (const item of processItems) {
-      if (item.kind === "terminal" || item.kind === "approval" || item.kind === "job" || item.kind === "vision" || item.kind === "worktree") {
+      if (item.kind === "terminal" || item.kind === "approval" || item.kind === "job" || item.kind === "worktree") {
         return true;
       }
       if (item.kind === "plan" && item.plan.goalSummary.trim()) return true;
@@ -723,16 +723,8 @@ function TurnSection({
     return false;
   }, [multiStep, processItems, detail, nodeSplits]);
 
-  const hasInterleavedNarration = useMemo(
-    () =>
-      !multiStep &&
-      workNodes.some((n) =>
-        (nodeSplits.get(n.nodeId)?.processSteps ?? []).some((s) => s.kind === "text" && s.text.trim().length > 0)
-      ),
-    [multiStep, workNodes, nodeSplits]
-  );
-
-  const processOpen = manualProcessOpen ?? (!isFinished || hasInterleavedNarration);
+  // 执行步骤默认收成一行；用户展开后再看完整过程。图片分析不在折叠范围内。
+  const processOpen = manualProcessOpen ?? false;
 
   const compacting = runningNode?.contextCompacting && pendingApprovalItems.length === 0;
   const liveLabel = useMemo(() => {
@@ -787,6 +779,14 @@ function TurnSection({
           onOpenChanges={onOpenChanges}
           onOpenVisual={onOpenVisual}
         />
+      ))}
+    </div>
+  ) : null;
+
+  const visionFlow = detail && visionItems.length > 0 ? (
+    <div className="flex min-w-0 flex-col gap-1.5">
+      {visionItems.map((item, i) => (
+        <VisionActivity key={i} item={item} />
       ))}
     </div>
   ) : null;
@@ -888,21 +888,22 @@ function TurnSection({
         )}
       </div>
 
-      {/* 运行中：过程实时平铺 */}
-      {!isFinished && flow}
+      {/* 图片分析是结论，始终完整展示，不参与折叠 */}
+      {visionFlow}
 
-      {/* 完成后：有阶段性叙事时按 Codex 样式直接平铺交错流；纯工具过程收起为一行摘要 */}
+      {/* 运行中：执行步骤默认收成一行，需要时展开查看 */}
+      {!isFinished && processOpen && flow}
+
+      {/* 完成后：执行步骤收成一行摘要，展开查看完整过程与叙事 */}
       {isFinished && hasVisibleProcess && (
         <div className="flex min-w-0 flex-col gap-2">
-          {!hasInterleavedNarration && (
-            <ProcessSummaryBar
-              title={summaryTitle}
-              meta={summaryMeta}
-              open={processOpen}
-              onToggle={() => setManualProcessOpen(!processOpen)}
-              tone={turnStatus === "failed" ? "danger" : turnStatus === "cancelled" ? "muted" : "default"}
-            />
-          )}
+          <ProcessSummaryBar
+            title={summaryTitle}
+            meta={summaryMeta}
+            open={processOpen}
+            onToggle={() => setManualProcessOpen(!processOpen)}
+            tone={turnStatus === "failed" ? "danger" : turnStatus === "cancelled" ? "muted" : "default"}
+          />
           {processOpen && <div className="thread-enter pb-1">{flow}</div>}
         </div>
       )}
@@ -918,10 +919,11 @@ function TurnSection({
         />
       ))}
 
-      {/* 底部实时状态行 */}
+      {/* 底部实时状态行：执行步骤的展开/收起入口也在这里，保持默认只有一行 */}
       {isRunning && <WorkingIndicator label={liveLabel} startedAt={compacting ? undefined : timing.start}
         retryAt={!compacting && !pendingApprovalItems.length && runningNode?.modelRetry && runningNode.updatedAt
-          ? runningNode.updatedAt + runningNode.modelRetry.delayMs : undefined} />}
+          ? runningNode.updatedAt + runningNode.modelRetry.delayMs : undefined}
+        steps={hasVisibleProcess ? { open: processOpen, onToggle: () => setManualProcessOpen(!processOpen) } : undefined} />}
 
       {/* 最终回答 */}
       {isFinished && finalResult && (
@@ -967,35 +969,18 @@ function TurnSection({
   );
 }
 
-/** 图片分析：默认只占一行，点开后才展开完整 Markdown，避免整段分析淹没对话 */
+/** 图片分析属于任务结论，完整展示（只做 Markdown 排版），不参与执行步骤折叠 */
 function VisionActivity({ item }: { item: Extract<TimelineItem, { kind: "vision" }> }) {
-  const [open, setOpen] = useState(false);
   const summary = item.summary.trim();
-  const preview = useMemo(() => visionSummaryPreview(summary), [summary]);
   return (
     <div className="min-w-0 py-[3px] text-[12.5px] text-fg-muted">
-      <button
-        type="button"
-        className="group flex w-full min-w-0 items-center gap-2 text-left"
-        onClick={() => setOpen((value) => !value)}
-        aria-expanded={open}
-        title={summary ? (open ? "收起图片分析" : "展开图片分析") : undefined}
-      >
+      <div className="flex min-w-0 items-center gap-2">
         <ImageIcon size={13} className="shrink-0 text-fg-faint" />
-        <span className="shrink-0">已分析 {item.attachmentIds.length} 张图片</span>
-        {preview && !open && <span className="min-w-0 flex-1 truncate text-fg-faint">{preview}</span>}
-        {summary && (
-          <span className="ml-auto flex shrink-0 items-center gap-0.5 text-[11px] text-fg-faint group-hover:text-fg">
-            <span>{open ? "收起" : "展开"}</span>
-            {open ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
-          </span>
-        )}
-      </button>
-      {open && summary && (
-        <div className="thread-enter mt-2 overflow-hidden rounded-xl border border-line/70 bg-subtle/40">
-          <div className="max-h-[360px] overflow-y-auto px-3.5 py-3">
-            <Markdown text={summary} className="text-[12.5px] leading-[1.7] text-fg-muted" />
-          </div>
+        <span>已分析 {item.attachmentIds.length} 张图片</span>
+      </div>
+      {summary && (
+        <div className="mt-1.5 rounded-xl border border-line/70 bg-subtle/40 px-3.5 py-2.5">
+          <Markdown text={summary} className="text-[12.5px] leading-[1.7] text-fg-muted" />
         </div>
       )}
     </div>

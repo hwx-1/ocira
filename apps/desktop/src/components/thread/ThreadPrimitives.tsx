@@ -40,12 +40,15 @@ export function WorkingIndicator({
   startedAt,
   retryAt,
   meta,
+  steps,
   className = ""
 }: {
   label: string;
   startedAt?: number;
   retryAt?: number;
   meta?: React.ReactNode;
+  /** 执行步骤的展开 / 收起入口：默认只保留一行实时状态 */
+  steps?: { open: boolean; onToggle: () => void };
   className?: string;
 }) {
   const now = useNow(true, retryAt ? 250 : 1000);
@@ -63,6 +66,17 @@ export function WorkingIndicator({
         <span className="shrink-0 text-[11.5px] tabular-nums text-fg-thinking-head/75">{formatDuration(elapsed)}</span>
       )}
       {meta}
+      {steps && (
+        <button
+          type="button"
+          onClick={steps.onToggle}
+          aria-expanded={steps.open}
+          className="ml-auto inline-flex shrink-0 items-center gap-0.5 rounded-full px-1.5 py-0.5 text-[11px] text-fg-faint transition-colors hover:bg-hover hover:text-fg"
+        >
+          <span>{steps.open ? "收起步骤" : "查看步骤"}</span>
+          {steps.open ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
+        </button>
+      )}
     </div>
   );
 }

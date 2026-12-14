@@ -63,7 +63,7 @@ export function TaskNodeDetailDrawer({
   const outRef = useRef<HTMLPreElement>(null);
   const [copied, setCopied] = useState(false);
   const [outputTab, setOutputTab] = useState<"raw" | "result">("raw");
-  const [instructionOpen, setInstructionOpen] = useState(false);
+  const [stepsOpen, setStepsOpen] = useState(false);
   const [nowTick, setNowTick] = useState(() => Date.now());
 
   // 节点运行中时每秒刷新一次耗时显示
@@ -90,16 +90,15 @@ export function TaskNodeDetailDrawer({
     return () => window.removeEventListener("keydown", onKey);
   }, [onClose]);
 
-  // 切换到另一个节点时，长说明重新收起，保持详情页默认紧凑
+  // 切换到另一个节点时，执行步骤重新收起，保持详情页默认紧凑
   useEffect(() => {
-    setInstructionOpen(false);
+    setStepsOpen(false);
   }, [item.nodeId]);
 
   const cleanResult = getNodeResultText(node);
   const displayOutput = outputTab === "result" && cleanResult ? cleanResult : node.output || cleanResult;
   const duration = formatNodeDuration(node.startedAt, node.completedAt, nowTick);
   const instruction = (node.instruction ?? "").trim();
-  const instructionLong = instruction.length > 260 || instruction.split("\n").length > 6;
 
   const handleCopy = async () => {
     if (!displayOutput) return;
@@ -201,32 +200,13 @@ export function TaskNodeDetailDrawer({
           )}
         </section>
 
-        {/* 认领任务指令与验收标准 */}
+        {/* 认领任务指令与验收标准：属于任务结论，完整展示，只做 Markdown 排版 */}
         {instruction && (
           <section className="border-t border-line pt-4">
             <div className="mb-1.5 text-[11.5px] font-medium text-fg-faint">认领任务说明</div>
-            <div className={instructionLong && !instructionOpen ? "relative max-h-[8.5rem] overflow-hidden" : "relative"}>
-              <div className="text-[12.5px] leading-[1.7] break-words text-fg">
-                <Markdown text={instruction} />
-              </div>
-              {instructionLong && !instructionOpen && (
-                <div
-                  className="pointer-events-none absolute inset-x-0 bottom-0 h-10"
-                  style={{ background: "linear-gradient(to top, var(--color-surface), transparent)" }}
-                />
-              )}
+            <div className="text-[12.5px] leading-[1.7] break-words text-fg">
+              <Markdown text={instruction} />
             </div>
-            {instructionLong && (
-              <button
-                type="button"
-                className="mt-1.5 inline-flex items-center gap-1 text-[11.5px] font-medium text-fg-muted hover:text-fg"
-                onClick={() => setInstructionOpen((value) => !value)}
-                aria-expanded={instructionOpen}
-              >
-                <span>{instructionOpen ? "收起" : "展开全部"}</span>
-                {instructionOpen ? <ChevronUp size={11} /> : <ChevronDown size={11} />}
-              </button>
-            )}
           </section>
         )}
 
@@ -350,45 +330,75 @@ export function TaskNodeDetailDrawer({
           </section>
         )}
 
-        {/* 实时执行进度轨迹 */}
+        {/* 实时执行步骤：默认收成一行（最新步骤 + 总数），按需展开完整轨迹 */}
         <section className="border-t border-line pt-4">
-          <div className="mb-2 flex items-center justify-between">
-            <span className="flex items-center gap-1 text-[11.5px] font-medium text-fg-faint">
-              <Sparkles size={11} />
-              <span>实时执行步骤</span>
-            </span>
-            {node.phases.length > 0 && (
-              <span className="text-[11px] text-fg-faint">{node.phases.length} 项</span>
-            )}
-          </div>
           {node.phases.length === 0 ? (
-            <div className="py-1 text-[11.5px] text-fg-faint">
-              {item.status === "pending"
-                ? "等待前置依赖完成后开始执行"
-                : item.status === "running"
-                  ? "Agent 正在分析上下文并准备工具调用…"
-                  : "暂无分步操作记录"}
-            </div>
+            <>
+              <div className="mb-2 flex items-center justify-between">
+                <span className="flex items-center gap-1 text-[11.5px] font-medium text-fg-faint">
+                  <Sparkles size={11} />
+                  <span>实时执行步骤</span>
+                </span>
+              </div>
+              <div className="py-1 text-[11.5px] text-fg-faint">
+                {item.status === "pending"
+                  ? "等待前置依赖完成后开始执行"
+                  : item.status === "running"
+                    ? "Agent 正在分析上下文并准备工具调用…"
+                    : "暂无分步操作记录"}
+              </div>
+            </>
           ) : (
-            <div className="space-y-1.5">
-              {node.phases.map((phase, idx) => {
-                const isLatestRunning = item.status === "running" && idx === node.phases.length - 1;
-                return (
-                  <div key={`${phase}_${idx}`} className="flex items-start gap-2 text-[12px]">
-                    <span className="mt-0.5 shrink-0">
-                      {isLatestRunning ? (
-                        <Loader2 size={12} className="animate-spin text-blue" />
-                      ) : (
-                        <Check size={12} className="text-green" />
-                      )}
-                    </span>
-                    <span className={`min-w-0 flex-1 leading-[1.5] break-words ${isLatestRunning ? "font-medium text-fg" : "text-fg-muted"}`}>
-                      {phase}
-                    </span>
-                  </div>
-                );
-              })}
-            </div>
+            <>
+              <button
+                type="button"
+                className="group flex w-full min-w-0 items-center justify-between gap-2 text-left"
+                onClick={() => setStepsOpen((value) => !value)}
+                aria-expanded={stepsOpen}
+              >
+                <span className="flex items-center gap-1 text-[11.5px] font-medium text-fg-faint transition-colors group-hover:text-fg">
+                  <Sparkles size={11} />
+                  <span>实时执行步骤</span>
+                </span>
+                <span className="flex shrink-0 items-center gap-1 text-[11px] text-fg-faint">
+                  <span>{node.phases.length} 项</span>
+                  {stepsOpen ? <ChevronUp size={11} /> : <ChevronDown size={11} />}
+                </span>
+              </button>
+              {!stepsOpen && (
+                <div className="mt-1.5 flex min-w-0 items-center gap-1.5 text-[11.5px] text-fg-muted">
+                  {item.status === "running" ? (
+                    <Loader2 size={11} className="shrink-0 animate-spin text-blue" />
+                  ) : (
+                    <Check size={11} className="shrink-0 text-green" />
+                  )}
+                  <span className="min-w-0 truncate" title={node.phases[node.phases.length - 1]}>
+                    {node.phases[node.phases.length - 1]}
+                  </span>
+                </div>
+              )}
+              {stepsOpen && (
+                <div className="mt-2 space-y-1.5">
+                  {node.phases.map((phase, idx) => {
+                    const isLatestRunning = item.status === "running" && idx === node.phases.length - 1;
+                    return (
+                      <div key={`${phase}_${idx}`} className="flex items-start gap-2 text-[12px]">
+                        <span className="mt-0.5 shrink-0">
+                          {isLatestRunning ? (
+                            <Loader2 size={12} className="animate-spin text-blue" />
+                          ) : (
+                            <Check size={12} className="text-green" />
+                          )}
+                        </span>
+                        <span className={`min-w-0 flex-1 leading-[1.5] break-words ${isLatestRunning ? "font-medium text-fg" : "text-fg-muted"}`}>
+                          {phase}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </>
           )}
         </section>
 
