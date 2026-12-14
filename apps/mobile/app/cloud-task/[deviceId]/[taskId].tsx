@@ -45,6 +45,21 @@ function toPendingApproval(approval: CloudTaskApprovalView, taskId: string): Pen
   };
 }
 
+function approvalStatusLabel(status: string | undefined): string {
+  switch (status) {
+    case "approved":
+      return "已允许";
+    case "rejected":
+      return "已拒绝";
+    case "expired":
+      return "已失效";
+    case "pending":
+      return "待处理";
+    default:
+      return "未知";
+  }
+}
+
 export default function CloudTaskDetailScreen() {
   const router = useRouter();
   const { theme } = useTheme();
@@ -61,6 +76,7 @@ export default function CloudTaskDetailScreen() {
   const [beforeSeq, setBeforeSeq] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [showRawEvents, setShowRawEvents] = useState(false);
+  const [showMissingApprovals, setShowMissingApprovals] = useState(false);
   const recordsRef = useRef<Map<number, DaemonEvent>>(new Map());
   const generationRef = useRef(0);
 
@@ -92,6 +108,7 @@ export default function CloudTaskDetailScreen() {
     const generation = ++generationRef.current;
     recordsRef.current.clear();
     setShowRawEvents(false);
+    setShowMissingApprovals(false);
     setLoading(true);
     setError(null);
     try {
@@ -281,13 +298,32 @@ export default function CloudTaskDetailScreen() {
 
             {missingApprovals.length > 0 ? (
               <View style={styles.section}>
-                <Text style={[styles.sectionLabel, { color: theme.textSecondary }]}>其他审批记录</Text>
-                {missingApprovals.map((approval) => (
-                  <View key={approval.approvalId} style={[styles.approvalFallback, { borderColor: theme.border }]}>
-                    <Text style={[styles.prompt, { color: theme.text }]}>{approval.summary}</Text>
-                    <Text style={[styles.meta, { color: theme.textTertiary }]}>状态：{approval.status ?? "未知"}</Text>
-                  </View>
-                ))}
+                <Button
+                  label={
+                    showMissingApprovals
+                      ? "收起其他审批记录"
+                      : `其他审批记录（${missingApprovals.length}）`
+                  }
+                  variant="ghost"
+                  size="sm"
+                  onPress={() => setShowMissingApprovals((value) => !value)}
+                />
+                {/* 云端审批表里已允许/已拒绝的记录默认收起，避免手机上满屏审批卡片 */}
+                {showMissingApprovals
+                  ? missingApprovals.map((approval) => (
+                      <View
+                        key={approval.approvalId}
+                        style={[styles.approvalFallback, { borderColor: theme.border }]}
+                      >
+                        <Text style={[styles.prompt, { color: theme.text }]} numberOfLines={2}>
+                          {approval.summary}
+                        </Text>
+                        <Text style={[styles.meta, { color: theme.textTertiary }]}>
+                          状态：{approvalStatusLabel(approval.status)}
+                        </Text>
+                      </View>
+                    ))
+                  : null}
               </View>
             ) : null}
 

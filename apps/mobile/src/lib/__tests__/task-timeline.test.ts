@@ -8,6 +8,8 @@ import {
   extractTurnResult,
   groupTimelineTurns,
   isSystemNodeId,
+  isTurnFinished,
+  normalizeTurnStatus,
   type TimelineItem,
   type TaskTimelineEvent,
   type TaskTimelineState
@@ -356,4 +358,22 @@ test("归并 thinkingChunk、phase、resultText 并按轮次切分与提取最�
 
   const round1Result = extractTurnResult([step1]);
   assert.equal(round1Result.plain, "已修复问题并通过测试。");
+});
+
+test("远程查看的非常规终态按已结束处理，避免过程一直展开", () => {
+  // 只有 running / queued 才算未结束
+  assert.equal(isTurnFinished("running"), false);
+  assert.equal(isTurnFinished("queued"), false);
+  assert.equal(isTurnFinished("completed"), true);
+  assert.equal(isTurnFinished("failed"), true);
+  assert.equal(isTurnFinished("cancelled"), true);
+  assert.equal(isTurnFinished("waiting_input"), true);
+  // 守护进程重启打上的 interrupted 是终态，之前用白名单判断会让过程永久展开、拿不到 Markdown 回答
+  assert.equal(isTurnFinished("interrupted"), true);
+  assert.equal(isTurnFinished(undefined), true);
+
+  // 中断态展示上按失败终态处理，其余原样返回
+  assert.equal(normalizeTurnStatus("interrupted"), "failed");
+  assert.equal(normalizeTurnStatus("waiting_input"), "waiting_input");
+  assert.equal(normalizeTurnStatus(undefined), "completed");
 });

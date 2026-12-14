@@ -14,6 +14,7 @@ import {
   FileImage,
   GitBranch,
   Loader2,
+  ListChecks,
   RotateCw,
   Send,
   ShieldAlert,
@@ -27,8 +28,11 @@ import type { PendingApproval, RemoteTask } from "@/lib/remote-client";
 import {
   extractTurnError,
   extractTurnResult,
+  getNodeResultText,
   groupTimelineTurns,
   isSystemNodeId,
+  isTurnFinished,
+  normalizeTurnStatus,
   type TaskTimelineState,
   type TimelineItem,
   type TimelineNode,
@@ -372,9 +376,11 @@ function TurnSection({
 
   const isRunning =
     isLastTurn && !finishItem && !taskTerminal && (taskStatus === "running" || taskStatus === "queued");
-  const turnStatus = finishItem ? finishItem.status : isLastTurn ? taskStatus : "completed";
-  const isFinished =
-    turnStatus === "waiting_input" || turnStatus === "completed" || turnStatus === "failed" || turnStatus === "cancelled" || (!isLastTurn && !isRunning);
+  const rawStatus = finishItem ? finishItem.status : isLastTurn ? taskStatus ?? "completed" : "completed";
+  // 远程查看可能遇到 interrupted 等非常规终态：除 running/queued 外一律按已结束处理（对齐桌面端），
+  // 否则过程会一直展开、最终回答也不会以 Markdown 呈现。
+  const turnStatus = normalizeTurnStatus(rawStatus);
+  const isFinished = isTurnFinished(rawStatus);
 
   const allNodes = useMemo(() => {
     const seen = new Set<string>();
@@ -437,7 +443,12 @@ function TurnSection({
       return item.status === "pending" && pendingById.has(item.approvalId);
     }
     if (item.kind === "plan") {
-      return Boolean(item.approvalId && pendingById.has(item.approvalId));
+      // 历史里已批准/已驳回的计划即使审批列表还在，也不能再当作待审批顶到最上面
+      return Boolean(
+        item.approvalId &&
+          pendingById.has(item.approvalId) &&
+          (item.reviewStatus === "pending" || !item.reviewStatus)
+      );
     }
     return false;
   };
@@ -450,7 +461,8 @@ function TurnSection({
     (it) => it.kind !== "finished" && it.kind !== "queued" && !isPendingItem(it)
   );
 
-  const processOpen = manualOpen ?? !isFinished;
+  // 与桌面端一致：思考与执行过程默认收成一行，仅用户主动展开时铺开
+  const processOpen = manualOpen ?? false;
 
   const liveStatusLabel = useMemo(() => {
     if (!timeline.loaded && isLastTurn) return "正在同步任务进展…";
@@ -650,6 +662,27 @@ function ProcessRow({
     case "plan": {
       const pending = item.approvalId ? pendingById.get(item.approvalId) : undefined;
       const nodes = Array.isArray(item.plan.nodes) ? item.plan.nodes : [];
+      const status =
+        item.reviewStatus === "pending" || !item.reviewStatus
+          ? timeline.finished !== undefined
+            ? "expired"
+            : pending
+              ? "pending"
+              : item.reviewStatus ?? "pending"
+          : item.reviewStatus;
+      // 已处理的历史计划只留一行摘要，不再把整张计划卡片铺在过程流里
+      if (status !== "pending") {
+        return (
+          <div className="flex items-center gap-2 rounded-lg border border-border bg-background px-3 py-2 text-xs text-muted-foreground">
+            <ListChecks className="h-3.5 w-3.5 shrink-0" />
+            <span className="shrink-0">执行计划 · 第 {item.round} 轮</span>
+            <span className="min-w-0 flex-1 truncate">{item.plan.goalSummary}</span>
+            <span className="shrink-0">
+              {status === "approved" ? "已批准" : status === "rejected" ? "已驳回" : "已过期"}
+            </span>
+          </div>
+        );
+      }
       return (
         <div className="rounded-lg border border-border bg-background p-3 text-xs">
           <div className="flex items-center justify-between gap-2 font-medium text-foreground">
@@ -703,7 +736,7 @@ function ProcessRow({
     }
     case "approval": {
       if (item.actionType === "plan.review") return null;
-      const live = pendingById.get(item.approvalId);
+      const live = item.status === "pending" ? pendingById.get(item.approvalId) : undefined;
       if (live) {
         return <InlineApprovalCard approval={live} busy={busy} onResolve={onResolveApproval} />;
       }
@@ -793,6 +826,8 @@ function WebNodeCard({ node }: { node: TimelineNode }) {
   const [manual, setManual] = useState<boolean | null>(null);
   const open = manual ?? (running || failed);
   const hasDetail = Boolean(node.output || node.thinking || node.phases.length > 0);
+  // 模型正文（过滤系统状态横幅）按 Markdown 排，只有纯日志/历史弯输出才回退到等宽纯文本
+  const prose = getNodeResultText(node);
 
   return (
     <div className="overflow-hidden rounded-lg border border-border bg-background">
@@ -844,10 +879,16 @@ function WebNodeCard({ node }: { node: TimelineNode }) {
               </pre>
             </div>
           )}
-          {node.output && (
-            <pre className="m-0 max-h-56 overflow-y-auto whitespace-pre-wrap break-words rounded-md bg-background p-2.5 font-mono text-[11px] leading-relaxed text-muted-foreground">
-              {node.output}
-            </pre>
+          {prose ? (
+            <div className="max-h-56 overflow-y-auto rounded-md bg-background p-2.5 text-[12px] leading-relaxed text-foreground">
+              <MarkdownMessage content={prose} />
+            </div>
+          ) : (
+            node.output && (
+              <pre className="m-0 max-h-56 overflow-y-auto whitespace-pre-wrap break-words rounded-md bg-background p-2.5 font-mono text-[11px] leading-relaxed text-muted-foreground">
+                {node.output}
+              </pre>
+            )
           )}
         </div>
       )}

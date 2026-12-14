@@ -10,14 +10,19 @@ import {
   CircleSlash,
   FileImage,
   GitBranch,
+  ListChecks,
+  ShieldCheck,
   Sparkles,
   Terminal
 } from "lucide-react-native";
 import {
   extractTurnError,
   extractTurnResult,
+  getNodeResultText,
   groupTimelineTurns,
   isSystemNodeId,
+  isTurnFinished,
+  normalizeTurnStatus,
   type TaskTimelineState,
   type TimelineItem,
   type TimelineNode,
@@ -93,8 +98,8 @@ function resolveNode(timeline: TaskTimelineState, round: number, nodeId: string)
 /**
  * Qoder / Codex 风格单轮对话块：
  * - 顶部：本轮用户消息气泡；
- * - 中间：可折叠「思考与执行过程」（运行中自动展开实时思考流 + 阶段进展 + 节点详情；结束后自动折叠，点击随时展开）；
- * - 审批：待人工审批卡片（含计划审批）始终置顶可见，不被折叠隐藏；
+ * - 中间：「思考与执行过程」默认收成一行（运行中在折叠行里显示实时进展，点开才铺开阶段进展与节点详情）；
+ * - 审批：待人工审批卡片（含计划审批）始终置顶可见，不被折叠隐藏；已处理的一律收成单行摘要；
  * - 底部：Markdown 渲染的干净最终回复。
  */
 function TurnSection({
@@ -131,13 +136,11 @@ function TurnSection({
 
   const isRunning =
     isLastTurn && !finishItem && !taskTerminal && (taskStatus === "running" || taskStatus === "queued");
-  const turnStatus = finishItem
-    ? finishItem.status
-    : isLastTurn && taskStatus
-      ? taskStatus
-      : "completed";
-  const isFinished =
-    turnStatus === "waiting_input" || turnStatus === "completed" || turnStatus === "failed" || turnStatus === "cancelled" || (!isLastTurn && !isRunning);
+  const rawStatus = finishItem ? finishItem.status : isLastTurn && taskStatus ? taskStatus : "completed";
+  // 远程查看时状态可能是 interrupted 等非常规终态：除 running/queued 外一律按已结束处理（对齐桌面端），
+  // 否则过程会一直展开、最终回答也不会以 Markdown 呈现。
+  const turnStatus = normalizeTurnStatus(rawStatus);
+  const isFinished = isTurnFinished(rawStatus);
 
   const allNodes = useMemo(() => {
     const seen = new Set<string>();
@@ -201,7 +204,12 @@ function TurnSection({
       return item.status === "pending" && pendingById.has(item.approvalId);
     }
     if (item.kind === "plan") {
-      return Boolean(item.approvalId && pendingById.has(item.approvalId));
+      // 历史里已批准/已驳回的计划即使审批列表还在，也不能再当作待审批顶到最上面
+      return Boolean(
+        item.approvalId &&
+          pendingById.has(item.approvalId) &&
+          (item.reviewStatus === "pending" || !item.reviewStatus)
+      );
     }
     return false;
   };
@@ -214,8 +222,8 @@ function TurnSection({
     (item) => item.kind !== "finished" && item.kind !== "queued" && !isItemPendingApproval(item)
   );
 
-  const autoOpenProcess = !isFinished;
-  const processOpen = manualProcessOpen ?? autoOpenProcess;
+  // 与桌面端一致：思考与执行过程默认收成一行（运行中在折叠行里显示实时进展），只在用户主动点开时铺开。
+  const processOpen = manualProcessOpen ?? false;
 
   const liveStatusLabel = useMemo(() => {
     if (!timeline.loaded && isLastTurn) return "正在同步任务进展…";
@@ -451,11 +459,19 @@ function ProcessTimelineItem({
       const pendingApproval = item.approvalId ? pendingById.get(item.approvalId) : undefined;
       const terminal = taskTerminal || timeline.finished !== undefined;
       const status =
-        terminal && (item.reviewStatus === "pending" || pendingApproval)
-          ? "expired"
-          : pendingApproval
-            ? "pending"
-            : item.reviewStatus;
+        item.reviewStatus === "approved" || item.reviewStatus === "rejected"
+          ? item.reviewStatus
+          : terminal
+            ? "expired"
+            : pendingApproval
+              ? "pending"
+              : item.reviewStatus ?? "pending";
+      // 已处理的历史计划不再铺满整张审批卡片，过程流里只留一行摘要
+      if (status !== "pending") {
+        return (
+          <PlanSummaryRow goal={item.plan.goalSummary ?? ""} round={item.round} status={status} />
+        );
+      }
       return (
         <PlanReviewCard
           plan={item.plan as never}
@@ -476,6 +492,9 @@ function ProcessTimelineItem({
     case "approval": {
       if (item.actionType === "plan.review") return null;
       const live = pendingById.get(item.approvalId);
+      const isPending = item.status === "pending" && live && !taskTerminal && timeline.finished === undefined;
+      // 已允许/已拒绝的卡片默认收成一行，避免远程查看时满屏“已允许”；需要看命令或补丁时再点开
+      if (!isPending) return <ResolvedApprovalRow item={item} />;
       const approval = live ?? {
         approvalId: item.approvalId,
         taskId: "",
@@ -484,23 +503,11 @@ function ProcessTimelineItem({
         payload: item.payload,
         createdAt: item.seq
       };
-      const isPending = item.status === "pending" && live && !taskTerminal && timeline.finished === undefined;
       return (
         <ApprovalCard
           approval={approval}
           busy={busy}
-          resolved={
-            isPending
-              ? null
-              : {
-                  approved: item.status === "approved",
-                  feedback: item.feedback,
-                  auto: item.auto,
-                  expired:
-                    item.status === "expired" ||
-                    (item.status === "pending" && (taskTerminal || timeline.finished !== undefined))
-                }
-          }
+          resolved={null}
           onResolve={(approved, feedback) => onResolveApproval(item.approvalId, approved, feedback)}
         />
       );
@@ -570,6 +577,10 @@ function NodeCard({ node }: { node: TimelineNode }) {
   const output = node.output ?? "";
   const thinking = node.thinking?.trim() ?? "";
   const hasDetail = Boolean(output || thinking || node.phases.length > 0);
+  // 模型正文（过滤系统状态横幅）按 Markdown 排，只有纯日志/历史弯输出才回退到等宽纯文本
+  const prose = getNodeResultText(node);
+  const shownProse =
+    prose.length > MAX_COLLAPSED_OUTPUT ? prose.slice(-MAX_COLLAPSED_OUTPUT) : prose;
   const shownOutput =
     output.length > MAX_COLLAPSED_OUTPUT ? output.slice(-MAX_COLLAPSED_OUTPUT) : output;
 
@@ -645,7 +656,16 @@ function NodeCard({ node }: { node: TimelineNode }) {
             </View>
           ) : null}
 
-          {shownOutput ? (
+          {shownProse ? (
+            <View style={[styles.output, { backgroundColor: theme.bgSubtle, borderColor: theme.border }]}>
+              <Markdown content={shownProse} />
+              {prose.length > MAX_COLLAPSED_OUTPUT ? (
+                <Text style={[styles.outputHint, { color: theme.textTertiary }]}>
+                  仅显示末尾 {MAX_COLLAPSED_OUTPUT} 字符
+                </Text>
+              ) : null}
+            </View>
+          ) : shownOutput ? (
             <View style={[styles.output, { backgroundColor: theme.bgSubtle, borderColor: theme.border }]}>
               <Text style={[styles.outputText, { color: theme.textSecondary }]} selectable>
                 {shownOutput}
@@ -669,11 +689,12 @@ function FinishedRow({ status }: { status: string }) {
   const { theme } = useTheme();
   const completed = status === "completed";
   const cancelled = status === "cancelled";
+  const interrupted = status === "interrupted";
   return (
     <View style={styles.finished}>
       {completed ? (
         <Check size={14} color={theme.green} />
-      ) : cancelled ? (
+      ) : cancelled || interrupted ? (
         <CircleSlash size={14} color={theme.textTertiary} />
       ) : (
         <CircleAlert size={14} color={theme.red} />
@@ -681,11 +702,105 @@ function FinishedRow({ status }: { status: string }) {
       <Text
         style={[
           styles.finishedText,
-          { color: completed ? theme.green : cancelled ? theme.textTertiary : theme.red }
+          { color: completed ? theme.green : cancelled || interrupted ? theme.textTertiary : theme.red }
         ]}
       >
-        {completed ? "本轮任务已完成" : cancelled ? "任务已取消" : "任务执行失败，请查看失败节点"}
+        {completed
+          ? "本轮任务已完成"
+          : cancelled
+            ? "任务已取消"
+            : interrupted
+              ? "本轮已中断（桌面端重启或离线）"
+              : "任务执行失败，请查看失败节点"}
       </Text>
+    </View>
+  );
+}
+
+/** 已允许/已拒绝等已处理审批：过程流里只占一行，点开后才展开完整卡片（命令/补丁/审阅意见） */
+function ResolvedApprovalRow({ item }: { item: Extract<TimelineItem, { kind: "approval" }> }) {
+  const { theme } = useTheme();
+  const [open, setOpen] = useState(false);
+  const label = item.status === "approved" ? "已允许" : item.status === "rejected" ? "已拒绝" : "已失效";
+  const color = item.status === "approved" ? theme.green : item.status === "rejected" ? theme.red : theme.textTertiary;
+  const hasDetail = Boolean(
+    item.payload?.command || item.payload?.filePath || item.payload?.unifiedDiff || item.feedback
+  );
+  const approval: PendingApproval = {
+    approvalId: item.approvalId,
+    taskId: "",
+    actionType: item.actionType,
+    summary: item.summary,
+    payload: item.payload,
+    createdAt: item.seq
+  };
+
+  return (
+    <View style={styles.approvalRowWrap}>
+      <PressableScale
+        accessibilityLabel={`${label}：${item.summary || item.actionType}`}
+        disabled={!hasDetail}
+        onPress={() => setOpen(!open)}
+        scaleTo={pressScale.subtle}
+        style={[styles.approvalRow, { borderColor: theme.border, backgroundColor: theme.bg }]}
+      >
+        {item.status === "approved" ? (
+          <ShieldCheck size={13} color={color} strokeWidth={2} />
+        ) : (
+          <CircleSlash size={13} color={color} strokeWidth={2} />
+        )}
+        <Text style={[styles.approvalRowLabel, { color }]}>{label}</Text>
+        <Text style={[styles.approvalRowSummary, { color: theme.textSecondary }]} numberOfLines={1}>
+          {item.summary || item.actionType}
+        </Text>
+        {hasDetail ? (
+          open ? (
+            <ChevronDown size={13} color={theme.textTertiary} />
+          ) : (
+            <ChevronRight size={13} color={theme.textTertiary} />
+          )
+        ) : null}
+      </PressableScale>
+      {open && hasDetail ? (
+        <ApprovalCard
+          approval={approval}
+          resolved={{
+            approved: item.status === "approved",
+            feedback: item.feedback,
+            auto: item.auto,
+            expired: item.status === "expired" || item.status === "pending"
+          }}
+          onResolve={() => undefined}
+        />
+      ) : null}
+    </View>
+  );
+}
+
+/** 已处理的历史计划：只留一行目标摘要，不再把整张计划审批卡铺在过程流里 */
+function PlanSummaryRow({
+  goal,
+  round,
+  status
+}: {
+  goal: string;
+  round?: number;
+  status?: "pending" | "approved" | "rejected" | "expired";
+}) {
+  const { theme } = useTheme();
+  const label =
+    status === "approved" ? "已允许" : status === "rejected" ? "已驳回" : status === "expired" ? "已失效" : "已制定";
+  const color = status === "approved" ? theme.green : status === "rejected" ? theme.red : theme.textTertiary;
+  return (
+    <View style={[styles.approvalRow, { borderColor: theme.border, backgroundColor: theme.bg }]}>
+      <ListChecks size={13} color={theme.textTertiary} strokeWidth={2} />
+      <Text style={[styles.approvalRowLabel, { color: theme.textSecondary }]}>
+        执行计划{round ? ` · 第 ${round} 轮` : ""}
+      </Text>
+      <Text style={[styles.approvalRowSummary, { color: theme.textTertiary }]} numberOfLines={1}>
+        {goal.trim()}
+      </Text>
+      <Text style={[styles.approvalRowLabel, { color }]}>{label}</Text>
     </View>
   );
 }
@@ -853,6 +968,18 @@ const styles = StyleSheet.create({
   },
   nodeMeta: { ...typeScale.caption, fontWeight: "400" },
   nodeDetail: { gap: spacing.s },
+  approvalRowWrap: { gap: 0 },
+  approvalRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: spacing.s,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderRadius: radius.m,
+    paddingHorizontal: spacing.m,
+    paddingVertical: spacing.s
+  },
+  approvalRowLabel: { ...typeScale.footnote, fontWeight: "600" },
+  approvalRowSummary: { ...typeScale.footnote, flex: 1 },
   nodeSubBox: {
     borderRadius: radius.s,
     borderWidth: StyleSheet.hairlineWidth,
