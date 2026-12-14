@@ -56,6 +56,10 @@ test("remote scope enforces dispatch, approvals and projects", async () => {
   assert.match(check("approval.resolve", { approvalId: "missing" }) ?? "", /不存在|失效/);
   assert.match(check("task.rename", { taskId: "missing_task" }) ?? "", /不存在|失效|范围/);
   assert.equal(check("attachment.upload", {}), null);
+  // 远程对话：纯文本对话不写盘照常放行，带 projectPath 时素材落盘目录必须在开放项目内。
+  assert.equal(check("chat.send", {}), null);
+  assert.equal(check("chat.send", { projectPath: project }), null);
+  assert.match(check("chat.send", { projectPath: other }) ?? "", /不在远程开放范围/);
   assert.match(check("task.followUp", {}) ?? "", /工作区|taskId/);
   assert.match(check("settings.update", { patch: {} }) ?? "", /未开放/);
   assert.match(check("fs.write", { path: path.join(project, "x") }) ?? "", /未开放/);

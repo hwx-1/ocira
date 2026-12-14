@@ -63,6 +63,8 @@ interface ChatViewProps {
   skills?: LocalSkillView[];
   onRefreshSkills?: () => void;
   disabled: boolean;
+  /** 当前打开的项目目录：普通对话里 AI 生成的素材（图片/图标/PDF 等）会写进该项目的 myagent-assets/ */
+  workspacePath?: string;
   /** 右侧工具/变更面板展开时对话栏收窄（与任务详情同一规则） */
   dockOpen?: boolean;
 }
@@ -393,7 +395,7 @@ function ChatTaskCard({ task, onOpen }: {
 }
 
 /** 多轮对话视图：会话管理（新建 / 切换 / 重命名 / 删除）+ 流式消息 + 图片识图 */
-export function ChatView({ chat, models, taskModels, experts = [], bots = [], skills = [], onRefreshSkills, disabled, dockOpen, botChat }: ChatViewProps & { botChat?: BotChatProps }) {
+export function ChatView({ chat, models, taskModels, experts = [], bots = [], skills = [], onRefreshSkills, disabled, dockOpen, workspacePath, botChat }: ChatViewProps & { botChat?: BotChatProps }) {
   const draftKey = botChat?.bot.id
     ? `bot:${botChat.bot.id}:${chat.activeId ?? "new"}`
     : `chat:${chat.activeId ?? "new"}`;
@@ -464,6 +466,8 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
   const bot = botChat?.bot;
   const visible = botChat?.visible ?? true;
   const projectPath = selectedProject ?? bot?.projectPath ?? "";
+  // AI 生成素材落盘的目标项目：Bot 与任务模式用选中的项目，普通对话回退到当前打开的项目目录
+  const assetProjectPath = projectPath || workspacePath || "";
   const working = chat.streaming || chat.dispatching;
   // 流式回复期间仍允许普通对话输入并自动进入等待发送队列，不锁死输入框
   const composerDisabled = disabled || chat.dispatching || (taskMode && chat.streaming) || switchingModel || chat.loadingHistory || bot?.enabled === false;
@@ -639,7 +643,7 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
           images.map((image) => image.dataURL),
           chosenModel,
           effectiveExpertId,
-          { summonedBotId: effectiveBotId, skillIds: effectiveSkillIds }
+          { summonedBotId: effectiveBotId, skillIds: effectiveSkillIds, projectPath: assetProjectPath || undefined }
         );
     if (accepted) {
       clearDraft(draftKey);
@@ -683,7 +687,7 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
       retryableUserMessage.images ?? [],
       chosenModel || undefined,
       undefined,
-      { retry: true }
+      { retry: true, projectPath: assetProjectPath || undefined }
     );
   };
 
@@ -1142,7 +1146,9 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
                     !showingCloud
                       ? async (messageId, newText, imgs) => {
                           const effectiveExpertId = !bot ? (boundExpertId || undefined) : undefined;
-                          await chat.editMessage(messageId, newText, imgs, chosenModel, effectiveExpertId);
+                          await chat.editMessage(messageId, newText, imgs, chosenModel, effectiveExpertId, {
+                            projectPath: assetProjectPath || undefined
+                          });
                         }
                       : undefined
                   }

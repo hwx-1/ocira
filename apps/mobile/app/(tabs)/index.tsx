@@ -771,9 +771,12 @@ export default function HomeChatScreen() {
         earlyDesktopEventsRef.current = [];
         beginTypewriter(assistantId);
         try {
+          const chatProjectPath = desktopWorkspace || projects[0]?.path || "";
           const res = await request<{ chatId: string; sessionId: string }>("chat.send", {
             messages: [{ role: "user", content: promptWithFiles || "请查看图片" }],
-            ...(desktopSessionId ? { sessionId: desktopSessionId } : {})
+            ...(desktopSessionId ? { sessionId: desktopSessionId } : {}),
+            // AI 生成的素材（图片/图标/PDF 等）落盘到当前选中项目
+            ...(chatProjectPath ? { projectPath: chatProjectPath } : {})
           });
           pendingDesktopSendRef.current = false;
           desktopChatIdRef.current = res.chatId;

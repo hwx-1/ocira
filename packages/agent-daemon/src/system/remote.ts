@@ -761,6 +761,13 @@ class RemoteManager {
           }
           return null;
         }
+        if (method === "chat.send") {
+          // 远程对话会把 AI 生成的素材写进 projectPath 对应项目的 myagent-assets/：
+          // 带项目目录时必须落在开放范围内；不带目录的纯文本对话不写盘，放行。
+          const chatProject = String(params.projectPath ?? "").trim();
+          if (!chatProject) return null;
+          return this.checkWorkspaceAllowed(chatProject, scope.allowedProjects);
+        }
         if (params.taskId) {
           const task = daemonDb.getTask(String(params.taskId));
           // 任务已删除 / ID 错误时不放宽范围；具体存在性由 RPC 统一报错。

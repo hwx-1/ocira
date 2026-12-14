@@ -5,7 +5,7 @@ import { createTwoFilesPatch } from "diff";
 import { tool } from "ai";
 import { z } from "zod";
 import { withFileLock } from "./file-locks.js";
-import { resolveAssetMime } from "../system/generated-assets.js";
+import { MAX_ASSET_BYTES, resolveAssetMime } from "../system/generated-assets.js";
 import type { ApprovalDecision } from "./approvals.js";
 
 type ApprovalRequester = (params: {

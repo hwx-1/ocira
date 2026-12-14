@@ -14,7 +14,8 @@ export const GENERATED_ASSET_DIR = "myagent-assets";
 
 /** 单条消息最多落盘的素材数量与单个素材体积上限 */
 const MAX_ASSETS_PER_MESSAGE = 8;
-const MAX_ASSET_BYTES = 8 * 1024 * 1024;
+/** 单个素材体积上限（fs.writeAsset 与对话自动落盘共用同一阈值） */
+export const MAX_ASSET_BYTES = 8 * 1024 * 1024;
 
 export interface ExtractedGeneratedAsset {
   /** 建议文件名（含扩展名） */

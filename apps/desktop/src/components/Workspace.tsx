@@ -932,6 +932,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
           bots={collab.bots}
           skills={ws.skills}
           onRefreshSkills={() => void ws.refreshSkills(effectiveWorkspace || undefined)}
+          workspacePath={effectiveWorkspace}
           disabled={ws.connState !== "open"}
           dockOpen={dockOpen}
         />

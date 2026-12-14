@@ -24,13 +24,22 @@ interface ChatTurn {
   cancelRequested?: boolean;
 }
 
+/** 普通对话的可选参数：召唤 Bot / Skill、重试、以及 AI 生成素材落盘的项目目录 */
+export interface ChatSendOptions {
+  retry?: boolean;
+  summonedBotId?: string;
+  skillIds?: string[];
+  /** 当前打开的项目目录：AI 生成的素材（图片/图标/PDF 等）会写进该项目的 myagent-assets/ */
+  projectPath?: string;
+}
+
 export interface QueuedChatMessage {
   id: string;
   text: string;
   images: string[];
   preferredModelId?: string;
   expertId?: string;
-  options?: { retry?: boolean; summonedBotId?: string; skillIds?: string[] };
+  options?: ChatSendOptions;
   createdAt: number;
 }
 
@@ -324,7 +333,7 @@ export function useChat(enabled: boolean, botId?: string) {
     images: string[],
     preferredModelId?: string,
     expertId?: string,
-    options?: { retry?: boolean; summonedBotId?: string; skillIds?: string[] }
+    options?: ChatSendOptions
   ) => {
     const trimmed = text.trim();
     if (!trimmed && !images.length) return false;
@@ -379,6 +388,7 @@ export function useChat(enabled: boolean, botId?: string) {
         botId,
         summonedBotId: options?.summonedBotId || undefined,
         skillIds: options?.skillIds && options.skillIds.length > 0 ? options.skillIds : undefined,
+        projectPath: options?.projectPath || undefined,
         requestId: turn.requestId,
         retry: options?.retry ? true : undefined
       });
@@ -529,7 +539,7 @@ export function useChat(enabled: boolean, botId?: string) {
       images: string[] = [],
       preferredModelId?: string,
       expertId?: string,
-      options?: { summonedBotId?: string; skillIds?: string[] }
+      options?: ChatSendOptions
     ) => {
       const trimmed = newText.trim();
       if (!trimmed && images.length === 0) return false;
