@@ -838,5 +838,20 @@ export const zh: Record<string, string> = {
   "task.cloudPending": "账号待同步：任务 {tasks}，事件 {events}",
   "task.cloudLastSuccess": "最近成功：{time}",
   "task.cloudOpen": "查看云端历史",
-  "task.cloudClose": "关闭"
+  "task.cloudClose": "关闭",
+
+  "nav.checkUpdateHint": "立即检查更新，有新版本时弹出更新卡片",
+  "update.checking": "正在检查更新…",
+  "update.uptodate": "已是最新版本",
+  "update.current": "当前版本 v{version}",
+  "update.available": "发现新版本 v{version}",
+  "update.download": "下载并更新",
+  "update.downloading": "正在下载并安装 v{version}…",
+  "update.ready": "v{version} 已安装",
+  "update.readyHint": "重启后生效",
+  "update.restart": "立即重启",
+  "update.error": "检查更新失败",
+  "update.error.network": "无法连接更新服务器，请检查网络或代理后重试",
+  "update.retry": "重试",
+  "update.later": "稍后提醒"
 };

@@ -1,15 +1,19 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { getVersion } from "@tauri-apps/api/app";
 import { check, type Update } from "@tauri-apps/plugin-updater";
 import { relaunch } from "@tauri-apps/plugin-process";
-import { ArrowUpCircle, Loader2, RefreshCw, X } from "lucide-react";
+import { ArrowUpCircle, CheckCircle2, Loader2, RefreshCw, X } from "lucide-react";
+import { t, useI18n } from "../lib/i18n";
 import { loadPrefs } from "../lib/prefs";
 
 /** Tauri 壳内才走真实更新器；mock.html 预览走演示后端；纯 web 部署隐藏 */
 const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 const isMockPreview = typeof window !== "undefined" && window.location.pathname.includes("mock.html");
 
-type Phase = "idle" | "checking" | "available" | "downloading" | "ready" | "error";
+/** 「已是最新版本」结果的停留时长：到点自动收起，不长期占视线 */
+const UPTODATE_MS = 3600;
+
+type Phase = "idle" | "checking" | "uptodate" | "available" | "downloading" | "ready" | "error";
 
 interface UpdateLike {
   version: string;
@@ -23,7 +27,7 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 function updateErrorMessage(err: unknown): string {
   const raw = err instanceof Error ? err.message : String(err);
   if (/sending request|dns|timed? ?out|connect|network/i.test(raw)) {
-    return "无法连接更新服务器，请检查网络或代理后重试";
+    return t("update.error.network");
   }
   return raw;
 }
@@ -43,28 +47,38 @@ const mockUpdate: UpdateLike = {
 };
 
 /**
- * 应用内更新横幅：启动时静默检查 GitHub Releases 的 latest.json；
- * 发现新版本 → 下载（带进度）→ 安装 → 一键重启完成更新。
+ * 更新提示卡片：启动静默检查（可关）或点击侧栏左下角「检查更新」按钮后，
+ * 从主区左下角推出卡片 → 下载（带进度）→ 安装 → 一键重启完成更新。
+ * 检查过程与结果都在卡片里反馈：检查中 / 已是最新 / 发现新版本 / 失败可重试。
  */
 export function UpdateBanner() {
+  // 语言切换时重渲染（卡片文案走 i18n）
+  useI18n();
   const [phase, setPhase] = useState<Phase>("idle");
+  const [manual, setManual] = useState(false);
   const [update, setUpdate] = useState<UpdateLike | null>(null);
   const [current, setCurrent] = useState("");
   const [percent, setPercent] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [dismissed, setDismissed] = useState(false);
+  /** 下载安装期间不允许重新触发检查，否则会丢掉正在进行的下载 */
+  const installingRef = useRef(false);
 
-  const doCheck = useCallback(async (manual = false) => {
+  const doCheck = useCallback(async (manualCheck = false) => {
     if (!isTauri && !isMockPreview) return;
+    if (installingRef.current) return;
+    setManual(manualCheck);
     setPhase("checking");
     setError(null);
     setDismissed(false);
     try {
       if (isMockPreview) {
-        if (!manual) {
+        if (!manualCheck) {
           setPhase("idle");
           return;
         }
+        // 演示后端：留一点等待时间，让「检查中」状态可见
+        await sleep(420);
         setCurrent("0.2.30");
         setUpdate(mockUpdate);
         setPhase("available");
@@ -77,12 +91,13 @@ export function UpdateBanner() {
         setPhase("available");
       } else {
         setUpdate(null);
-        setPhase("idle");
+        // 手动检查要给出「已是最新」的反馈；启动静默检查没更新就什么也不显示
+        setPhase(manualCheck ? "uptodate" : "idle");
       }
     } catch (err) {
       // 启动自动检查失败多半是断网/更新源不可达：静默跳过，不打扰使用；
-      // 只有用户手动点「检查应用更新」时才把原因显示出来。
-      if (!manual) {
+      // 只有用户手动点「检查更新」时才把原因显示出来。
+      if (!manualCheck) {
         setPhase("idle");
         return;
       }
@@ -92,15 +107,23 @@ export function UpdateBanner() {
   }, []);
 
   useEffect(() => {
-    // 个性化设置可关闭启动自动检查；手动「检查应用更新」不受影响
+    // 个性化设置可关闭启动自动检查；手动「检查更新」按钮不受影响
     if (loadPrefs().autoCheckUpdate) void doCheck();
-    const manual = () => void doCheck(true);
-    window.addEventListener("myagent:check-update", manual);
-    return () => window.removeEventListener("myagent:check-update", manual);
+    const onManual = () => void doCheck(true);
+    window.addEventListener("myagent:check-update", onManual);
+    return () => window.removeEventListener("myagent:check-update", onManual);
   }, [doCheck]);
+
+  // 「已是最新版本」短暂展示后自动收起
+  useEffect(() => {
+    if (phase !== "uptodate") return;
+    const timer = setTimeout(() => setPhase("idle"), UPTODATE_MS);
+    return () => clearTimeout(timer);
+  }, [phase]);
 
   const install = async () => {
     if (!update) return;
+    installingRef.current = true;
     setPhase("downloading");
     setPercent(0);
     let total = 0;
@@ -117,6 +140,8 @@ export function UpdateBanner() {
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
       setPhase("error");
+    } finally {
+      installingRef.current = false;
     }
   };
 
@@ -128,82 +153,121 @@ export function UpdateBanner() {
     await relaunch();
   };
 
-  if ((!isTauri && !isMockPreview) || dismissed || phase === "idle" || phase === "checking") return null;
+  // 静默检查（启动时）不显示「检查中」，避免每次启动都闪一下卡片
+  const silentChecking = phase === "checking" && !manual;
+  if ((!isTauri && !isMockPreview) || dismissed || phase === "idle" || silentChecking) return null;
+
+  const primaryBtn =
+    "flex h-7 shrink-0 items-center gap-1.5 rounded-lg bg-accent px-3 text-[12.5px] font-medium text-accent-contrast hover:opacity-90";
+  const ghostBtn =
+    "flex h-7 shrink-0 items-center gap-1.5 rounded-lg bg-subtle px-3 text-[12.5px] text-fg-muted hover:bg-hover hover:text-fg";
 
   return (
     <div
       role="status"
-      className="flex shrink-0 items-center justify-center gap-2 bg-subtle px-3 py-1.5 text-[12.5px]"
+      aria-live="polite"
+      className="thread-enter fixed bottom-3 left-[276px] z-[120] w-[336px] max-w-[calc(100vw-24px)] rounded-2xl bg-surface p-3 text-fg shadow-[0_18px_48px_rgba(15,23,42,0.18)] ring-1 ring-line max-[980px]:left-[228px]"
     >
-      {phase === "available" && update && (
-        <>
-          <ArrowUpCircle size={15} className="shrink-0 text-amber" />
-          <span className="min-w-0 truncate text-fg-muted">
-            发现新版本 <b className="text-fg">v{update.version}</b>
-            {current && <span className="text-[11.5px] text-fg-faint">（当前 v{current}）</span>}
-            {update.body ? ` · ${update.body.slice(0, 60)}` : ""}
-          </span>
+      <div className="flex items-start gap-2.5">
+        <span className="mt-px shrink-0" aria-hidden="true">
+          {phase === "checking" && <Loader2 size={16} className="animate-spin text-fg-muted" />}
+          {phase === "downloading" && <Loader2 size={16} className="animate-spin text-fg-muted" />}
+          {phase === "available" && <ArrowUpCircle size={16} className="text-amber" />}
+          {phase === "ready" && <CheckCircle2 size={16} className="text-green" />}
+          {phase === "uptodate" && <CheckCircle2 size={16} className="text-green" />}
+          {phase === "error" && <X size={16} className="text-red" />}
+        </span>
+
+        <div className="min-w-0 flex-1">
+          {phase === "checking" && (
+            <div className="text-[13px] font-medium">{t("update.checking")}</div>
+          )}
+
+          {phase === "available" && update && (
+            <>
+              <div className="text-[13px] font-semibold">
+                {t("update.available", { version: update.version })}
+              </div>
+              {current && (
+                <div className="mt-0.5 text-[12px] text-fg-muted">{t("update.current", { version: current })}</div>
+              )}
+              {update.body && (
+                <div className="mt-1.5 line-clamp-3 text-[12px] leading-[1.55] break-words whitespace-pre-wrap text-fg-muted">
+                  {update.body}
+                </div>
+              )}
+              <div className="mt-2.5 flex items-center gap-1.5">
+                <button type="button" className={primaryBtn} onClick={() => void install()}>
+                  {t("update.download")}
+                </button>
+              </div>
+            </>
+          )}
+
+          {phase === "downloading" && (
+            <>
+              <div className="text-[13px] font-medium">
+                {t("update.downloading", { version: update?.version ?? "" })}
+              </div>
+              <div className="mt-2 flex items-center gap-2">
+                <span className="h-1.5 min-w-0 flex-1 overflow-hidden rounded-full bg-active">
+                  <span
+                    className="block h-full rounded-full bg-accent transition-[width] duration-200"
+                    style={{ width: `${percent}%` }}
+                  />
+                </span>
+                <span className="shrink-0 text-[11.5px] text-fg-faint">{percent}%</span>
+              </div>
+            </>
+          )}
+
+          {phase === "ready" && (
+            <>
+              <div className="text-[13px] font-semibold">{t("update.ready", { version: update?.version ?? "" })}</div>
+              <div className="mt-0.5 text-[12px] text-fg-muted">{t("update.readyHint")}</div>
+              <div className="mt-2.5 flex items-center gap-1.5">
+                <button type="button" className={primaryBtn} onClick={() => void restart()}>
+                  <RefreshCw size={13} />
+                  {t("update.restart")}
+                </button>
+              </div>
+            </>
+          )}
+
+          {phase === "uptodate" && (
+            <>
+              <div className="text-[13px] font-semibold">{t("update.uptodate")}</div>
+              {current && (
+                <div className="mt-0.5 text-[12px] text-fg-muted">{t("update.current", { version: current })}</div>
+              )}
+            </>
+          )}
+
+          {phase === "error" && (
+            <>
+              <div className="text-[13px] font-semibold">{t("update.error")}</div>
+              <div className="mt-0.5 text-[12px] leading-[1.55] break-words text-fg-muted">{error}</div>
+              <div className="mt-2.5 flex items-center gap-1.5">
+                <button type="button" className={ghostBtn} onClick={() => void doCheck(true)}>
+                  {t("update.retry")}
+                </button>
+              </div>
+            </>
+          )}
+        </div>
+
+        {phase !== "downloading" && (
           <button
             type="button"
-            className="flex shrink-0 items-center gap-1 rounded-full bg-accent px-3 py-1 text-xs font-medium text-accent-contrast hover:opacity-90"
-            onClick={() => void install()}
-          >
-            下载并更新
-          </button>
-          <button
-            type="button"
-            className="flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded text-fg-faint hover:bg-hover hover:text-fg"
-            title="稍后提醒"
+            className="flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-md text-fg-faint hover:bg-hover hover:text-fg"
+            title={t("update.later")}
+            aria-label={t("update.later")}
             onClick={() => setDismissed(true)}
           >
-            <X size={12} />
+            <X size={13} />
           </button>
-        </>
-      )}
-      {phase === "downloading" && (
-        <>
-          <Loader2 size={14} className="shrink-0 animate-spin text-fg-muted" />
-          <span className="min-w-0 truncate text-fg-muted">正在下载并安装 v{update?.version}…</span>
-          <span className="h-1.5 w-[140px] shrink-0 overflow-hidden rounded-full bg-active">
-            <span className="block h-full rounded-full bg-accent" style={{ width: `${percent}%` }} />
-          </span>
-          <span className="shrink-0 text-[11.5px] text-fg-faint">{percent}%</span>
-        </>
-      )}
-      {phase === "ready" && (
-        <>
-          <ArrowUpCircle size={15} className="shrink-0 text-green" />
-          <span className="min-w-0 truncate text-fg-muted">v{update?.version} 已安装，重启后生效</span>
-          <button
-            type="button"
-            className="flex shrink-0 items-center gap-1 rounded-full bg-accent px-3 py-1 text-xs font-medium text-accent-contrast hover:opacity-90"
-            onClick={() => void restart()}
-          >
-            <RefreshCw size={12} />
-            立即重启
-          </button>
-        </>
-      )}
-      {phase === "error" && (
-        <>
-          <X size={14} className="shrink-0 text-red" />
-          <span className="min-w-0 truncate text-fg-muted">检查更新失败：{error}</span>
-          <button
-            type="button"
-            className="flex shrink-0 items-center gap-1 rounded-full bg-surface px-3 py-1 text-xs text-fg-muted hover:bg-hover"
-            onClick={() => void doCheck(true)}
-          >
-            重试
-          </button>
-          <button
-            type="button"
-            className="flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded text-fg-faint hover:bg-hover hover:text-fg"
-            onClick={() => setDismissed(true)}
-          >
-            <X size={12} />
-          </button>
-        </>
-      )}
+        )}
+      </div>
     </div>
   );
 }
