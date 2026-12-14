@@ -14,11 +14,23 @@ interface TaskEventsResult {
 
 const detailCache = new Map<string, TaskDetail>();
 const listeners = new Map<string, Set<() => void>>();
+const notifyTimers = new Map<string, number>();
+/** 与群聊流式事件同节奏合批：任务事件逐 token 推送，但订阅组件每 80ms 才刷新一次 */
+const NOTIFY_INTERVAL_MS = 80;
 
 function notifyTask(taskId: string) {
   const set = listeners.get(taskId);
   if (!set) return;
   for (const fn of set) fn();
+}
+
+function scheduleNotify(taskId: string) {
+  if (notifyTimers.has(taskId)) return;
+  const timer = window.setTimeout(() => {
+    notifyTimers.delete(taskId);
+    notifyTask(taskId);
+  }, NOTIFY_INTERVAL_MS);
+  notifyTimers.set(taskId, timer);
 }
 
 /**
@@ -84,13 +96,22 @@ export function useTaskDetailStream(taskId: string | null | undefined): TaskDeta
       const cur = detailCache.get(taskId) ?? emptyDetail(true);
       const next = applyTaskEvent(cur, { ...ev, timestamp: typeof ev.timestamp === "number" ? ev.timestamp : Date.now() });
       detailCache.set(taskId, next);
-      notifyTask(taskId);
+      scheduleNotify(taskId);
     });
 
     return () => {
       cancelled = true;
       unsub();
-      listeners.get(taskId)?.delete(onUpdate);
+      const remaining = listeners.get(taskId);
+      remaining?.delete(onUpdate);
+      if (remaining && remaining.size === 0) {
+        listeners.delete(taskId);
+        const timer = notifyTimers.get(taskId);
+        if (timer !== undefined) {
+          window.clearTimeout(timer);
+          notifyTimers.delete(taskId);
+        }
+      }
     };
   }, [taskId]);
 

@@ -1,5 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { daemonRpc } from "../lib/daemon-rpc";
+import {
+  applyGroupChatStreamBatch,
+  applyGroupTaskStreamBatch,
+  queueGroupChatStream,
+  queueGroupTaskStream,
+  STREAM_FLUSH_MS,
+  type PendingGroupChatStream,
+  type PendingGroupTaskStream
+} from "../lib/group-stream-coalesce";
 import type {
   BotInfo,
   BotAutomation,
@@ -97,6 +106,10 @@ export function useCollab(enabled: boolean) {
   openWorkerRef.current = openWorkerId;
   const openRunRef = useRef<string | null>(null);
   openRunRef.current = openRunId;
+  /** 高频流式事件先入队，按时间窗合并后再更新 React 状态，避免每个 token 重渲染整页 */
+  const pendingGroupChatRef = useRef<Map<string, PendingGroupChatStream>>(new Map());
+  const pendingGroupTaskRef = useRef<Map<string, PendingGroupTaskStream>>(new Map());
+  const streamFlushTimerRef = useRef<number | null>(null);
 
   const refreshBots = useCallback(async () => {
     setBots(await daemonRpc.request<BotInfo[]>("bot.list"));
@@ -380,6 +393,32 @@ export function useCollab(enabled: boolean) {
 
   useEffect(() => {
     if (!enabled) return;
+    /** 把当前窗口内累积的高频流式事件一次性写入状态（同一轮事件走一次 React 更新） */
+    const flushGroupStreams = () => {
+      streamFlushTimerRef.current = null;
+      const chatBatch = [...pendingGroupChatRef.current.values()];
+      if (chatBatch.length > 0) {
+        pendingGroupChatRef.current.clear();
+        setStreamingMessages((prev) => applyGroupChatStreamBatch(prev, chatBatch));
+      }
+      const taskBatch = [...pendingGroupTaskRef.current.values()];
+      if (taskBatch.length > 0) {
+        pendingGroupTaskRef.current.clear();
+        setGroupTaskStreams((prev) => applyGroupTaskStreamBatch(prev, taskBatch));
+      }
+    };
+    const scheduleGroupStreamFlush = (immediate = false) => {
+      if (immediate) {
+        if (streamFlushTimerRef.current !== null) {
+          window.clearTimeout(streamFlushTimerRef.current);
+          streamFlushTimerRef.current = null;
+        }
+        flushGroupStreams();
+        return;
+      }
+      if (streamFlushTimerRef.current !== null) return;
+      streamFlushTimerRef.current = window.setTimeout(flushGroupStreams, STREAM_FLUSH_MS);
+    };
     const unsubState = daemonRpc.onState((state) => {
       if (state === "open") {
         void refreshBots().catch(() => undefined);
@@ -425,69 +464,21 @@ export function useCollab(enabled: boolean) {
         const modelId = typeof ev.modelId === "string" && ev.modelId ? ev.modelId : undefined;
         const replyToId = typeof ev.replyToId === "number" ? ev.replyToId : undefined;
         if (!groupId || !streamId) return;
-        if (phase === "done" || phase === "error") {
-          setStreamingMessages((prev) => {
-            const list = prev[groupId];
-            if (!list) return prev;
-            const next = list.filter((item) => item.streamId !== streamId);
-            return next.length === list.length ? prev : { ...prev, [groupId]: next };
-          });
-          return;
-        }
-        setStreamingMessages((prev) => {
-          const list = prev[groupId] ?? [];
-          const existing = list.find((item) => item.streamId === streamId);
-          const now = Date.now();
-          if (phase === "start" && !existing) {
-            return {
-              ...prev,
-              [groupId]: [
-                ...list,
-                {
-                  streamId,
-                  botId,
-                  replyToId,
-                  thinking: "",
-                  thinkingStartedAt: null,
-                  content: "",
-                  modelId,
-                  startedAt: now
-                }
-              ]
-            };
-          }
-          const delta = typeof ev.delta === "string" ? ev.delta : "";
-          const base: GroupChatStreamItem = existing ?? {
+        queueGroupChatStream(
+          pendingGroupChatRef.current,
+          {
+            groupId,
             streamId,
             botId,
-            replyToId,
-            thinking: "",
-            thinkingStartedAt: null,
-            content: "",
+            phase,
+            delta: typeof ev.delta === "string" ? ev.delta : undefined,
             modelId,
-            startedAt: now
-          };
-          let updated: GroupChatStreamItem = { ...base, ...(modelId ? { modelId } : {}) };
-          if (phase === "thinking" && delta) {
-            updated = {
-              ...updated,
-              thinking: updated.thinking + delta,
-              thinkingStartedAt: updated.thinkingStartedAt ?? now
-            };
-          } else if (phase === "delta" && delta) {
-            updated = {
-              ...updated,
-              content: updated.content + delta,
-              thinkingDurationMs:
-                updated.thinkingDurationMs ??
-                (updated.thinkingStartedAt !== null ? now - updated.thinkingStartedAt : undefined)
-            };
-          }
-          return {
-            ...prev,
-            [groupId]: existing ? list.map((item) => (item.streamId === streamId ? updated : item)) : [...list, updated]
-          };
-        });
+            replyToId
+          },
+          Date.now()
+        );
+        // 结束事件立即落地，保证「生成中」及时消失；正文增量交给时间窗合并
+        scheduleGroupStreamFlush(phase === "done" || phase === "error");
         return;
       }
       if (type === "dag.plan_created") {
@@ -533,49 +524,12 @@ export function useCollab(enabled: boolean) {
         const phase = typeof ev.phase === "string" ? ev.phase : undefined;
         const nodeTitle = typeof ev.title === "string" ? ev.title : undefined;
         if (!thinkingChunk && !outputChunk && !phase && !nodeTitle && !nodeStatus) return;
-        setGroupTaskStreams((prev) => {
-          const cur: GroupTaskStreamItem = prev[taskId] ?? {
-            taskId,
-            status: "running",
-            thinking: "",
-            thinkingStartedAt: null,
-            output: ""
-          };
-          const now = Date.now();
-          let nextSteps = cur.steps;
-          if (nodeId && (nodeStatus === "running" || nodeStatus === "completed" || nodeStatus === "failed")) {
-            const mappedStatus = nodeStatus as GroupTaskStepItem["status"];
-            if (nextSteps && nextSteps.some((s) => s.id === nodeId)) {
-              nextSteps = nextSteps.map((s) => (s.id === nodeId ? { ...s, status: mappedStatus, ...(nodeTitle ? { title: nodeTitle } : {}) } : s));
-            } else if (nodeTitle) {
-              const existing = nextSteps ?? [];
-              nextSteps = [...existing, { id: nodeId, title: nodeTitle, status: mappedStatus }];
-            }
-          }
-          let next: GroupTaskStreamItem = {
-            ...cur,
-            ...(phase ? { phase } : {}),
-            ...(nodeTitle ? { nodeTitle } : {}),
-            ...(nextSteps ? { steps: nextSteps } : {})
-          };
-          if (thinkingChunk) {
-            next = {
-              ...next,
-              thinking: next.thinking + thinkingChunk,
-              thinkingStartedAt: next.thinkingStartedAt ?? now
-            };
-          }
-          if (outputChunk && chunkKind === "text") {
-            next = {
-              ...next,
-              output: next.output + outputChunk,
-              thinkingDurationMs:
-                next.thinkingDurationMs ??
-                (next.thinkingStartedAt !== null ? now - next.thinkingStartedAt : undefined)
-            };
-          }
-          return { ...prev, [taskId]: next };
-        });
+        queueGroupTaskStream(
+          pendingGroupTaskRef.current,
+          { taskId, nodeId, nodeStatus, nodeTitle, phase, thinkingChunk, outputChunk, chunkKind },
+          Date.now()
+        );
+        scheduleGroupStreamFlush();
         return;
       }
       if (type === "worktree.committed") {
@@ -696,6 +650,10 @@ export function useCollab(enabled: boolean) {
     return () => {
       unsubState();
       unsubEvent();
+      if (streamFlushTimerRef.current !== null) {
+        window.clearTimeout(streamFlushTimerRef.current);
+        streamFlushTimerRef.current = null;
+      }
     };
   }, [enabled, refreshBots, refreshAutomations, refreshBotRuns, refreshGroups, refreshWorkers, refreshRuns, openGroup, refreshStatuses, refreshWorkerDetail, openRun]);
 

@@ -86,7 +86,7 @@ export function WorkingIndicator({
  * - 独立冷灰蓝思考色阶（fg-thinking / bg-thinking），与最终纯黑正文形成清晰阅读分层；
  * - 去掉多余竖线与硬边框，仅以轻量色块与留白区分思考与答案。
  */
-export function ThinkingRow({
+function ThinkingRowView({
   text,
   live,
   durationMs,
@@ -151,6 +151,9 @@ export function ThinkingRow({
     </div>
   );
 }
+
+/** 历史思考块在群聊流式更新时会被父组件反复重渲染；内容未变则跳过 */
+export const ThinkingRow = React.memo(ThinkingRowView);
 
 /**
  * 极简过程折叠行：「已处理 2m 13s · 读取 5 个文件 ›」（去掉贯穿横线，用留白自然过渡到最终回答）

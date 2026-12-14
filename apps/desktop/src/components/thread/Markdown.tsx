@@ -454,14 +454,33 @@ function renderBlocks(blocks: Block[], keyBase: string): React.ReactNode[] {
   });
 }
 
-export function Markdown({ text, className = "", trailing }: { text: string; className?: string; trailing?: React.ReactNode }) {
+interface MarkdownProps {
+  text: string;
+  className?: string;
+  trailing?: React.ReactNode;
+}
+
+function MarkdownView({ text, className = "", trailing }: MarkdownProps) {
   const blocks = useMemo(() => parseBlocks(text), [text]);
+  const content = useMemo(() => renderBlocks(blocks, "md"), [blocks]);
   return (
     <div className={`flex min-w-0 flex-col gap-2.5 break-words ${className}`}>
-      {renderBlocks(blocks, "md")}
+      {content}
       {trailing}
     </div>
   );
 }
+
+/**
+ * 群聊流式更新会让父组件反复重渲染；text 未变的历史消息不应重新解析 Markdown 再 diff 一遍 DOM。
+ * trailing 只在流式光标出现/消失时变化，按「有无」比较即可。
+ */
+export const Markdown = React.memo(
+  MarkdownView,
+  (prev, next) =>
+    prev.text === next.text &&
+    prev.className === next.className &&
+    Boolean(prev.trailing) === Boolean(next.trailing)
+);
 
 export const __test = { parseBlocks };
