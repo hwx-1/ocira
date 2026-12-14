@@ -53,7 +53,7 @@ import { createOfficialModelFetch } from "./official-fetch.js";
 import { createCompatibleReasoningFetch } from "./reasoning-fetch.js";
 import { withModelRetries } from "./retrying-model.js";
 import type { RetryListener } from "./model-retry.js";
-import { isInvalidToolArgumentsError, repairToolCallArgs } from "./tool-arg-repair.js";
+import { isInvalidToolArgumentsError, isToolCallFormatError, repairToolCallArgs } from "./tool-arg-repair.js";
 
 export interface ProviderEndpoint {
   endpointId: string;
@@ -1707,9 +1707,9 @@ export class ModelPoolGateway {
           }
           return;
         } catch (error) {
-          // 工具参数写错是模型自己的失误，不是通道故障：换通道再问一遍只会白花 N 次模型调用，
-          // 直接抛回上层，由编排器把「参数结构 + 校验错误」回灌给模型自愈重试。
-          if (isInvalidToolArgumentsError(error)) {
+          // 工具调用写错（参数不合 schema / 工具名不存在）是模型自己的失误，不是通道故障：
+          // 换通道再问一遍只会白花 N 次模型调用，直接抛回上层，由编排器把「参数结构 + 校验错误」回灌给模型自愈重试。
+          if (isToolCallFormatError(error)) {
             rejectUsage(error);
             throw error;
           }
@@ -1744,7 +1744,7 @@ export class ModelPoolGateway {
             }
             return;
           } catch (error) {
-            if (isInvalidToolArgumentsError(error)) {
+            if (isToolCallFormatError(error)) {
               rejectUsage(error);
               throw error;
             }
@@ -1905,9 +1905,9 @@ export class ModelPoolGateway {
     const reportFailure = (error: unknown) => {
       if (failed || params.abortSignal?.aborted) return;
       failed = true;
-      // 工具执行失败 / 模型自己把工具参数写错，都不是通道故障：不记熔断，
-      // 参数错误由 repairToolCallArgs 与上层自愈重试处理。
-      if (error instanceof Error && (error.name === "AI_ToolExecutionError" || isInvalidToolArgumentsError(error))) return;
+      // 工具执行失败 / 模型自己把工具调用写错（参数或工具名），都不是通道故障：不记熔断，
+      // 由 repairToolCallArgs 与上层自愈重试处理。
+      if (error instanceof Error && (error.name === "AI_ToolExecutionError" || isToolCallFormatError(error))) return;
       this.markFailure(ep, error);
     };
     const startSdkStream = (messages: CoreMessage[]) => streamText({

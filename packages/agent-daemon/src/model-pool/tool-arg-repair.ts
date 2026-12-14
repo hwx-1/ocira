@@ -11,6 +11,10 @@
  *    真实 zod schema 校验时才采用，绝不猜测语义、绝不把错参数执行掉。
  * 2. `buildToolArgSelfRepairMessage`：修不了的时候，把校验错误 + 该工具要求的参数结构回灌给
  *    模型，让它在同一轮内自行重试（由编排器 / 子 Agent 循环执行重试预算）。
+ * 3. `appendToolArgSelfRepairInstruction`：把纠错指令安全地接到对话末尾（不产生连续两条 user 消息）。
+ *
+ * 同样的自愈也覆盖「模型调用了不存在的工具」（AI_NoSuchToolError）：那同样是模型自己写错了
+ * 工具名，而不是环境故障。
  */
 
 import { zodToJsonSchema } from "zod-to-json-schema";
@@ -18,12 +22,30 @@ import { zodToJsonSchema } from "zod-to-json-schema";
 /** 同一节点内允许因为「工具参数写错」自我纠正的最大轮数（避免模型反复写错导致死循环）。 */
 export const MAX_TOOL_ARG_SELF_REPAIR_ROUNDS = 2;
 
-/** 识别 AI SDK 的 AI_InvalidToolArgumentsError（跨包实例时 instanceof 不可靠，用 name 判断）。 */
-export function isInvalidToolArgumentsError(error: unknown): boolean {
+/** 某个工具调用因参数校验失败而未被执行时，补进历史里的工具结果说明。 */
+export const TOOL_CALL_NOT_EXECUTED_RESULT = "该工具调用因自身参数校验失败，未被执行。";
+
+/** 按 name 识别 AI SDK 错误（跨包实例时 instanceof 不可靠），并穿透 cause / originalError 包装。 */
+function matchesErrorName(error: unknown, name: string): boolean {
   if (!error || typeof error !== "object") return false;
-  const named = error as { name?: unknown; cause?: unknown };
-  if (named.name === "AI_InvalidToolArgumentsError") return true;
-  return isInvalidToolArgumentsError(named.cause);
+  const named = error as { name?: unknown; cause?: unknown; originalError?: unknown };
+  if (named.name === name) return true;
+  return matchesErrorName(named.cause, name) || matchesErrorName(named.originalError, name);
+}
+
+/** 识别 AI SDK 的 AI_InvalidToolArgumentsError。 */
+export function isInvalidToolArgumentsError(error: unknown): boolean {
+  return matchesErrorName(error, "AI_InvalidToolArgumentsError");
+}
+
+/** 识别 AI SDK 的 AI_NoSuchToolError（模型调用了不存在的工具）。 */
+export function isNoSuchToolError(error: unknown): boolean {
+  return matchesErrorName(error, "AI_NoSuchToolError");
+}
+
+/** 模型自己把工具调用写错（参数不合 schema / 工具名不存在）—— 可由编排器自愈，不必打挂整个节点。 */
+export function isToolCallFormatError(error: unknown): boolean {
+  return isInvalidToolArgumentsError(error) || isNoSuchToolError(error);
 }
 
 type ZodLikeSchema = {
@@ -222,7 +244,7 @@ export function describeToolArgsSchema(parameters: unknown): string {
  */
 export function describeToolArgSelfRepairFailure(error: unknown, rounds: number): Error {
   const detail = error instanceof Error ? error.message : String(error);
-  return new Error(`模型连续 ${rounds} 次提交非法工具参数，自动纠错未成功：${detail}`, { cause: error });
+  return new Error(`模型连续 ${rounds} 次提交非法的工具调用（参数或工具名写错），自动纠错未成功：${detail}`, { cause: error });
 }
 
 /**
@@ -234,10 +256,20 @@ export function buildToolArgSelfRepairMessage(params: {
   tools?: Record<string, { parameters?: unknown } | undefined>;
 }): string {
   const { error } = params;
-  const named = (error && typeof error === "object" ? error : {}) as { toolName?: unknown; toolArgs?: unknown; message?: unknown };
+  const named = (error && typeof error === "object" ? error : {}) as {
+    toolName?: unknown;
+    toolArgs?: unknown;
+    message?: unknown;
+    availableTools?: unknown;
+  };
   const toolName = typeof named.toolName === "string" ? named.toolName : "";
   const rawArgs = typeof named.toolArgs === "string" ? named.toolArgs : "";
   const errorText = typeof named.message === "string" ? named.message : String(error);
+  const noSuchTool = isNoSuchToolError(error);
+  const availableTools = Array.from(new Set([
+    ...(Array.isArray(named.availableTools) ? named.availableTools.filter((n): n is string => typeof n === "string") : []),
+    ...Object.keys(params.tools ?? {})
+  ])).slice(0, 80);
 
   let tool: { parameters?: unknown } | undefined = toolName ? params.tools?.[toolName] : undefined;
   if (!tool && toolName && params.tools) {
@@ -249,12 +281,39 @@ export function buildToolArgSelfRepairMessage(params: {
   }
 
   const lines = [
-    "【工具参数自愈】你上一次的工具调用被参数校验拦下了 —— 这是你自己写错了参数，不是环境或权限故障。",
+    noSuchTool
+      ? "【工具参数自愈】你上一次调用了不存在的工具 —— 这是你自己写错了工具名，不是环境或权限故障。"
+      : "【工具参数自愈】你上一次的工具调用被参数校验拦下了 —— 这是你自己写错了参数，不是环境或权限故障。",
     toolName ? `出错工具：${toolName}` : "",
-    `校验错误：${errorText.slice(0, 700)}`,
+    `${noSuchTool ? "错误信息" : "校验错误"}：${errorText.slice(0, 700)}`,
     rawArgs ? `你提交的参数（可能被截断）：${rawArgs.slice(0, 700)}` : "",
     tool ? `该工具要求的参数结构：\n${describeToolArgsSchema(tool.parameters)}` : "",
-    "请立即按上面的字段名与必填项重新调用同一个工具，完成刚才那一步；不要重复已完成的读取或修改，不要向用户提问，也不要只输出解释。"
+    noSuchTool && availableTools.length > 0 ? `可用工具：${availableTools.join(", ")}` : "",
+    noSuchTool
+      ? "请从上面的可用工具里挑出正确的那一个，立即重新完成刚才那一步；不要向用户提问，也不要只输出解释。"
+      : "请立即按上面的字段名与必填项重新调用同一个工具，完成刚才那一步；不要重复已完成的读取或修改，不要向用户提问，也不要只输出解释。"
   ].filter(Boolean);
   return lines.join("\n");
+}
+
+/**
+ * 把自愈纠错指令接到对话末尾，同时保证不出现连续两条 user 消息
+ * （多数 Provider 要求 user / assistant 严格交替，直接 push 会被直接拒绝）。
+ */
+export function appendToolArgSelfRepairInstruction<M extends { role: string; content: unknown }>(
+  messages: M[],
+  instruction: string
+): void {
+  const last = messages[messages.length - 1];
+  if (last && last.role === "user") {
+    if (typeof last.content === "string") {
+      messages[messages.length - 1] = { ...last, content: `${last.content}\n\n${instruction}` };
+      return;
+    }
+    if (Array.isArray(last.content)) {
+      messages[messages.length - 1] = { ...last, content: [...last.content, { type: "text", text: instruction }] };
+      return;
+    }
+  }
+  messages.push({ role: "user", content: instruction } as M);
 }

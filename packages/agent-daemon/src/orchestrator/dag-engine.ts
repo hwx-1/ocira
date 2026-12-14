@@ -21,9 +21,11 @@ import { ModelConnectionError, type RetryListener } from "../model-pool/model-re
 import { ThinkStreamSplitter } from "../model-pool/think-stream.js";
 import {
   MAX_TOOL_ARG_SELF_REPAIR_ROUNDS,
+  TOOL_CALL_NOT_EXECUTED_RESULT,
+  appendToolArgSelfRepairInstruction,
   buildToolArgSelfRepairMessage,
   describeToolArgSelfRepairFailure,
-  isInvalidToolArgumentsError
+  isToolCallFormatError
 } from "../model-pool/tool-arg-repair.js";
 import { loadBotPrompt } from "../system/bot-store.js";
 import { Semaphore } from "../system/semaphore.js";
@@ -654,19 +656,19 @@ ${expertsCatalogText}
                 if (part.type === "text-delta" && typeof part.textDelta === "string") { fullOutput += part.textDelta; capture.addText(part.textDelta); }
               }
             } catch (err) {
-              // 工具参数写错是模型自己的失误：把校验错误 + 正确参数结构回灌给它自己改，而不是把子任务打挂。
-              if (isInvalidToolArgumentsError(err) && toolArgSelfRepairs < MAX_TOOL_ARG_SELF_REPAIR_ROUNDS) {
+              // 工具调用写错（参数不合 schema / 工具名不存在）是模型自己的失误：把错误 + 正确参数结构回灌给它自己改，而不是把子任务打挂。
+              if (isToolCallFormatError(err) && toolArgSelfRepairs < MAX_TOOL_ARG_SELF_REPAIR_ROUNDS) {
                 toolArgSelfRepairs++;
-                capture.finishStep();
-                if (capture.safe) messages.push(...capture.messages);
-                messages.push({ role: "user", content: buildToolArgSelfRepairMessage({ error: err, tools }) });
+                // 已完成的工具结果原样保留、未拿到结果的补「未执行」，避免模型重放已完成的操作
+                messages.push(...capture.closeUnfinishedStep(TOOL_CALL_NOT_EXECUTED_RESULT));
+                appendToolArgSelfRepairInstruction(messages, buildToolArgSelfRepairMessage({ error: err, tools }));
                 swarm?.reportProgress({
                   boardTaskId: boardTask.id, agentId: agent.id, phase: "自动纠错",
-                  summary: `工具参数校验失败，已回灌校验错误并重试（${toolArgSelfRepairs}/${MAX_TOOL_ARG_SELF_REPAIR_ROUNDS}）`
+                  summary: `工具调用写错（参数或工具名），已回灌错误与参数结构并重试（${toolArgSelfRepairs}/${MAX_TOOL_ARG_SELF_REPAIR_ROUNDS}）`
                 });
                 continue;
               }
-              if (isInvalidToolArgumentsError(err)) throw describeToolArgSelfRepairFailure(err, toolArgSelfRepairs);
+              if (isToolCallFormatError(err)) throw describeToolArgSelfRepairFailure(err, toolArgSelfRepairs);
               throw err;
             }
             capture.finishStep();
@@ -1334,18 +1336,19 @@ ${expertsCatalogText}
           pendingText += tail.text;
         }
       } catch (err) {
-        // 工具参数写错是模型自己的失误（例如 content ↔ newContent）：把校验错误与正确的参数结构
+        // 工具调用写错是模型自己的失误（例如 content ↔ newContent、工具名拼写错）：把错误与正确的参数结构
         // 回灌给模型，让它在同一轮内自行改好，而不是让整个节点/整轮任务失败、等用户重新发消息。
         // 与第三方进程 Provider 通道（task-runner 把校验错误当工具结果回传）保持一致。
-        if (isInvalidToolArgumentsError(err) && toolArgSelfRepairs < MAX_TOOL_ARG_SELF_REPAIR_ROUNDS) {
+        if (isToolCallFormatError(err) && toolArgSelfRepairs < MAX_TOOL_ARG_SELF_REPAIR_ROUNDS) {
           toolArgSelfRepairs++;
-          capture.finishStep();
-          if (capture.safe) messages.push(...capture.messages);
-          messages.push({ role: "user", content: buildToolArgSelfRepairMessage({ error: err, tools }) });
-          this.emitNodeStatus(taskId, node, `\n🔧 [自动纠错 ${toolArgSelfRepairs}/${MAX_TOOL_ARG_SELF_REPAIR_ROUNDS}] 工具参数校验失败，已把校验错误与参数结构回灌给模型，由它自行修正后重试。\n`);
+          // 已完成执行的工具结果继续留在上下文里（含结果），没拿到结果的补「未执行」——
+          // 不能因为一个参数写错就丢掉前面已做的工作，否则模型会重放有副作用的操作。
+          messages.push(...capture.closeUnfinishedStep(TOOL_CALL_NOT_EXECUTED_RESULT));
+          appendToolArgSelfRepairInstruction(messages, buildToolArgSelfRepairMessage({ error: err, tools }));
+          this.emitNodeStatus(taskId, node, `\n🔧 [自动纠错 ${toolArgSelfRepairs}/${MAX_TOOL_ARG_SELF_REPAIR_ROUNDS}] 模型自己把工具调用写错了（参数或工具名），已把错误与正确的参数结构回灌给它，由它修正后重试。\n`);
           continue;
         }
-        if (isInvalidToolArgumentsError(err)) throw describeToolArgSelfRepairFailure(err, toolArgSelfRepairs);
+        if (isToolCallFormatError(err)) throw describeToolArgSelfRepairFailure(err, toolArgSelfRepairs);
         throw err;
       } finally {
         flushBuffers();
