@@ -142,6 +142,21 @@ export function getNodeResultText(node: TimelineNode): string {
   return stripStatusBanners(node.output);
 }
 
+/**
+ * 本轮是否已经结束：只有 running / queued 才算未结束。
+ * 远程查看与云端历史里可能出现 interrupted 等非常规终态，若用白名单判断，
+ * 这些任务会一直把「思考与执行过程」展开、并且拿不到 Markdown 最终回答。
+ */
+export function isTurnFinished(status: string | undefined): boolean {
+  return status !== "running" && status !== "queued";
+}
+
+/** 本轮状态的展示归一化：interrupted 等中断态按失败终态展示，其余原样返回 */
+export function normalizeTurnStatus(status: string | undefined): string {
+  if (!status) return "completed";
+  return status === "interrupted" ? "failed" : status;
+}
+
 export function groupTimelineTurns(initialPrompt: string, items: TimelineItem[]): TimelineTurnGroup[] {
   const turns: TimelineTurnGroup[] = [{ key: "round_1", round: 1, prompt: initialPrompt, items: [] }];
   let current = turns[0];
