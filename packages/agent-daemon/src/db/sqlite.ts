@@ -1265,7 +1265,13 @@ class DaemonDatabase {
   }
 
   public listTasks(limit = 50) {
-    return this.db.prepare(`${TASK_SELECT} WHERE archived_at IS NULL ORDER BY created_at DESC LIMIT ?`).all(limit);
+    // 最近活跃优先：老会话里再发一条消息（updated_at 被刷新）也会排回最前面，
+    // 同时也避免续跑过的老任务因为 created_at 太早被 limit 截掉。
+    return this.db
+      .prepare(
+        `${TASK_SELECT} WHERE archived_at IS NULL ORDER BY (CASE WHEN updated_at > created_at THEN updated_at ELSE created_at END) DESC, created_at DESC LIMIT ?`
+      )
+      .all(limit);
   }
 
   /** 已归档任务（设置页「已归档会话」）；按归档时间倒序 */

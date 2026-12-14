@@ -40,6 +40,7 @@ import { resolveInlineSummons } from "../lib/summon-invocation";
 import { seedAttachmentPreviews } from "../lib/attachment-cache";
 import { clearDraft, loadDraft, saveDraft } from "../lib/draft-store";
 import { formatCount, isAbsolutePath, isSystemNodeId, joinPath, type AccountOverview, type FileProposal } from "../lib/workspace-types";
+import { emptyTaskUnreadState, syncTaskUnread, type TaskUnreadState } from "../lib/task-activity";
 import { daemonRpc } from "../lib/daemon-rpc";
 import { useShortcuts } from "../lib/shortcuts";
 import { useVoiceInput } from "../hooks/useVoiceInput";
@@ -233,6 +234,20 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
   const [computerWindowNonce, setComputerWindowNonce] = useState(0);
 
   const selectedTask = ws.tasks.find((t) => t.id === selectedId) ?? null;
+  /**
+   * 侧栏未读蓝点：任务在用户不在该会话时跑完就记一个未读，点进会话即清除。
+   * 只在任务视图下「正在看的会话」才算已读，看别页时跑完仍会留蓝点。
+   */
+  const viewingTaskId = view === "tasks" ? selectedId : null;
+  const unreadRef = useRef<TaskUnreadState | null>(null);
+  const [unreadTaskIds, setUnreadTaskIds] = useState<ReadonlySet<string>>(() => new Set<string>());
+  useEffect(() => {
+    const prev = unreadRef.current ?? (unreadRef.current = emptyTaskUnreadState());
+    const next = syncTaskUnread({ prev, tasks: ws.tasks, viewingTaskId });
+    if (next === prev) return;
+    unreadRef.current = next;
+    setUnreadTaskIds(new Set(next.unread));
+  }, [ws.tasks, viewingTaskId]);
   const recentUnfinishedTask = ws.tasks.find((task) => task.workspacePath === effectiveWorkspace
     && !task.workerId && task.worktreeState !== "discarded" && (task.status === "interrupted" || task.status === "failed"));
   const savedModel = selectedTask?.modelChoice;
@@ -833,6 +848,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
         approvals={ws.approvals}
         projects={ws.projects}
         selectedId={view === "tasks" ? selectedId : null}
+        unreadTaskIds={unreadTaskIds}
         onSelect={handleSelect}
         onArchiveTask={(taskId) => {
           void daemonRpc

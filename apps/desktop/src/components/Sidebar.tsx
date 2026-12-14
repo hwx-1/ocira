@@ -31,6 +31,7 @@ import type { BotInfo } from "@myagent/protocol-sdk";
 import type { ConnectionState } from "../lib/daemon-rpc";
 import { t, useI18n } from "../lib/i18n";
 import { baseName, relativeTime, type ApprovalItem, type ProjectInfo, type TaskSummary } from "../lib/workspace-types";
+import { sortTasksByActivity, taskActivityTime } from "../lib/task-activity";
 import { ProjectPickerDialog } from "./ProjectPickerDialog";
 import type { SectionId } from "./settings/registry";
 
@@ -39,6 +40,8 @@ interface SidebarProps {
   approvals: ApprovalItem[];
   projects: ProjectInfo[];
   selectedId: string | null;
+  /** 跑完时用户不在该会话里的任务：侧栏显示蓝色未读点，点进去即清除 */
+  unreadTaskIds?: ReadonlySet<string>;
   onSelect: (taskId: string) => void;
   /** 归档任务（设置页「已归档会话」可恢复） */
   onArchiveTask?: (taskId: string) => void;
@@ -109,7 +112,7 @@ function NavButton({
 /** Codex 式左侧栏：新建任务 / 对话 / 专家 / 模型 / 插件 / 记忆 + 多项目分组任务线程 + 底部账户 */
 export function Sidebar(props: SidebarProps) {
   const {
-    tasks, approvals, projects, selectedId, onSelect, onArchiveTask, onNewThread, onOpenExperts, onOpenModels,
+    tasks, approvals, projects, selectedId, unreadTaskIds, onSelect, onArchiveTask, onNewThread, onOpenExperts, onOpenModels,
     onOpenChat, onOpenGroups, onNewGroup, onOpenBots, onQuickCreateBot, bots, activeBotId, onOpenBot, onOpenPlugins, onOpenMemory,
     onOpenSettings, onAddProject, onRemoveProject, chatActive, groupsActive, settingsActive,
     connState, accountName, nickname, accountChip, busy, onLogout
@@ -155,7 +158,8 @@ export function Sidebar(props: SidebarProps) {
       list.push(t);
       map.set(t.workspacePath, list);
     }
-    return [...map.entries()];
+    // 组内按「最近活跃」倒序：老会话里再发一条消息会被顶回最前面
+    return [...map.entries()].map(([path, list]) => [path, sortTasksByActivity(list)] as const);
   }, [tasks, projects]);
 
   const registeredPaths = useMemo(() => new Set(projects.map((p) => p.path)), [projects]);
@@ -197,6 +201,10 @@ export function Sidebar(props: SidebarProps) {
     if (t.status === "cancelled") return <span className="h-1.5 w-1.5 rounded-full bg-fg-faint" title="已取消" />;
     if (t.status === "waiting_input") return <span className="h-1.5 w-1.5 rounded-full bg-amber" title="等待你的回答" />;
     if (t.status === "interrupted") return <span className="h-1.5 w-1.5 rounded-full bg-fg-faint" title="已中断" />;
+    // 跑完时用户不在这个会话：蓝点提示有结果待查看（进入会话即清除）
+    if (unreadTaskIds?.has(t.id)) {
+      return <span className="h-1.5 w-1.5 rounded-full bg-blue" title={isEn ? "New result" : "有新结果"} />;
+    }
     if (t.isolation === "worktree" && t.worktreeState === "active") {
       return (
         <span title={`隔离工作树: ${t.branchName ?? ""}`} className="flex">
@@ -453,7 +461,7 @@ export function Sidebar(props: SidebarProps) {
                       <span className="flex w-3 shrink-0 items-center justify-center">{renderStatus(task)}</span>
                       <span className="min-w-0 flex-1 truncate">{task.prompt}</span>
                       <span className="shrink-0 text-[11px] text-fg-faint group-hover:hidden">
-                        {relativeTime(task.createdAt)}
+                        {relativeTime(taskActivityTime(task))}
                       </span>
                     </button>
                     {onArchiveTask && (
