@@ -1,0 +1,230 @@
+/**
+ * 工具调用「自愈」纯逻辑。
+ *
+ * 背景：直连通道（byok / 官方通道）走 AI SDK 的 streamText，模型一旦把工具参数写错
+ * （例如 fs.writeFile 传 content 而不是 newContent，或缺必填的 reason），
+ * SDK 会抛 AI_InvalidToolArgumentsError，整条流就此中断 —— 节点、甚至整轮任务直接失败，
+ * 必须用户再发一条消息才能继续。而第三方进程 Provider 通道对同样的错误是把校验结果作为
+ * 工具结果回灌给模型，模型自己改对即可继续。这里把直连通道补齐成同样的自愈能力：
+ *
+ * 1. `repairToolCallArgs`：对「命名风格漂移 / 同义字段」做确定性修复，且只在修复结果能通过
+ *    真实 zod schema 校验时才采用，绝不猜测语义、绝不把错参数执行掉。
+ * 2. `buildToolArgSelfRepairMessage`：修不了的时候，把校验错误 + 该工具要求的参数结构回灌给
+ *    模型，让它在同一轮内自行重试（由编排器 / 子 Agent 循环执行重试预算）。
+ */
+
+import { zodToJsonSchema } from "zod-to-json-schema";
+
+/** 同一节点内允许因为「工具参数写错」自我纠正的最大轮数（避免模型反复写错导致死循环）。 */
+export const MAX_TOOL_ARG_SELF_REPAIR_ROUNDS = 2;
+
+/** 识别 AI SDK 的 AI_InvalidToolArgumentsError（跨包实例时 instanceof 不可靠，用 name 判断）。 */
+export function isInvalidToolArgumentsError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const named = error as { name?: unknown; cause?: unknown };
+  if (named.name === "AI_InvalidToolArgumentsError") return true;
+  return isInvalidToolArgumentsError(named.cause);
+}
+
+type ZodLikeSchema = {
+  safeParse?: (value: unknown) => { success: boolean; data?: unknown };
+};
+
+type JsonSchemaLike = {
+  properties?: Record<string, JsonSchemaLike>;
+  required?: string[];
+  type?: string | string[];
+  items?: JsonSchemaLike;
+  enum?: unknown[];
+};
+
+function normalizeKey(key: string): string {
+  return key.toLowerCase().replace(/[^a-z0-9]/g, "");
+}
+
+function primaryType(schema: JsonSchemaLike | undefined): string | undefined {
+  if (!schema) return undefined;
+  const type = schema.type;
+  if (typeof type === "string") return type;
+  if (Array.isArray(type)) return type.find((entry) => entry !== "null");
+  return undefined;
+}
+
+/** 值是否可能是该字段的合法取值（只做粗粒度类型判断，用来避免把 filePath 误填进 newContent）。 */
+function valueFitsSchemaType(value: unknown, schema: JsonSchemaLike | undefined): boolean {
+  const type = primaryType(schema);
+  if (!type) return true;
+  if (value === null) return true;
+  if (type === "string") return typeof value === "string" || typeof value === "number" || typeof value === "boolean";
+  if (type === "number" || type === "integer") return typeof value === "number" || (typeof value === "string" && value.trim() !== "" && Number.isFinite(Number(value)));
+  if (type === "boolean") return typeof value === "boolean" || value === "true" || value === "false";
+  if (type === "array") return Array.isArray(value) || valueFitsSchemaType(value, schema?.items);
+  if (type === "object") return (typeof value === "object" && value !== null && !Array.isArray(value)) || typeof value === "string";
+  return true;
+}
+
+/** 0 = 不匹配；3 = 归一化后同名；2 = 名称互为子串（content → newContent 这类漂移）。 */
+function keyMatchScore(providedKey: string, targetKey: string): number {
+  const provided = normalizeKey(providedKey);
+  const target = normalizeKey(targetKey);
+  if (!provided || !target) return 0;
+  if (provided === target) return 3;
+  if (provided.length >= 4 && target.length >= 4 && (target.includes(provided) || provided.includes(target))) return 2;
+  return 0;
+}
+
+function coerceValue(value: unknown, schema: JsonSchemaLike | undefined): unknown {
+  const type = primaryType(schema);
+  if (!type) return value;
+  if (type === "string" && typeof value !== "string" && (typeof value === "number" || typeof value === "boolean")) {
+    return String(value);
+  }
+  if ((type === "number" || type === "integer") && typeof value === "string" && value.trim() !== "") {
+    const numeric = Number(value);
+    return Number.isFinite(numeric) ? numeric : value;
+  }
+  if (type === "boolean" && typeof value === "string") {
+    const lowered = value.trim().toLowerCase();
+    if (lowered === "true") return true;
+    if (lowered === "false") return false;
+  }
+  if (type === "array" && !Array.isArray(value)) {
+    if (valueFitsSchemaType(value, schema?.items)) return [coerceValue(value, schema?.items)];
+    return value;
+  }
+  if (type === "object" && typeof value === "string") {
+    try {
+      const parsed = JSON.parse(value);
+      if (parsed && typeof parsed === "object") return parsed;
+    } catch {
+      return value;
+    }
+  }
+  return value;
+}
+
+function readJsonSchema(parameters: unknown): JsonSchemaLike | undefined {
+  const schema = parameters as ZodLikeSchema & JsonSchemaLike;
+  if (!schema || typeof schema !== "object") return undefined;
+  // 已直接传 JSON Schema 的情况
+  if (schema.properties && typeof schema.properties === "object") return schema;
+  try {
+    // zod → JSON Schema，只用来拿字段名 / 必填项 / 粗粒度类型
+    return zodToJsonSchema(parameters as never) as JsonSchemaLike;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * 把模型写的参数尽量对齐到工具 schema：
+ * - 精确同名字段直接保留；
+ * - 命名风格漂移（content ↔ new_content ↔ newContent）在不产生歧义时改名；
+ * - 标量/数组/对象做保守类型纠正；
+ * - 最终必须通过真实 zod schema 校验才返回，否则返回 undefined（交给模型自我纠正）。
+ */
+export function repairToolCallArgs(parameters: unknown, rawArgs: unknown): Record<string, unknown> | undefined {
+  try {
+    const schema = parameters as ZodLikeSchema | undefined;
+    if (!schema || typeof schema.safeParse !== "function") return undefined;
+    let args: unknown = rawArgs;
+    if (typeof args === "string") {
+      if (args.trim() === "") args = {};
+      else {
+        try { args = JSON.parse(args); } catch { return undefined; }
+      }
+    }
+    if (!args || typeof args !== "object" || Array.isArray(args)) return undefined;
+    const provided = args as Record<string, unknown>;
+    const jsonSchema = readJsonSchema(parameters);
+    const properties = jsonSchema?.properties ?? {};
+    const propertyKeys = Object.keys(properties);
+    if (propertyKeys.length === 0) return undefined;
+    const required = new Set(jsonSchema?.required ?? []);
+
+    const result: Record<string, unknown> = {};
+    const used = new Set<string>();
+    for (const key of Object.keys(provided)) {
+      if (key in properties) {
+        result[key] = provided[key];
+        used.add(key);
+      }
+    }
+
+    const missing = propertyKeys
+      .filter((key) => !(key in result))
+      .sort((a, b) => Number(required.has(b)) - Number(required.has(a)));
+    for (const target of missing) {
+      const candidates = Object.keys(provided)
+        .filter((key) => !used.has(key) && valueFitsSchemaType(provided[key], properties[target]))
+        .map((key) => ({ key, score: keyMatchScore(key, target) }))
+        .filter((entry) => entry.score > 0)
+        .sort((a, b) => b.score - a.score);
+      if (candidates.length === 0) continue;
+      // 同样高的匹配有多个 → 存在歧义，宁可交给模型自己改，也不猜
+      if (candidates.length > 1 && candidates[0].score === candidates[1].score) continue;
+      result[target] = provided[candidates[0].key];
+      used.add(candidates[0].key);
+    }
+
+    const coerced: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(result)) {
+      coerced[key] = coerceValue(value, properties[key]);
+    }
+
+    const parsed = schema.safeParse(coerced);
+    if (!parsed.success) return undefined;
+    const data = parsed.data;
+    return data && typeof data === "object" && !Array.isArray(data)
+      ? (data as Record<string, unknown>)
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** 工具参数结构的可读描述，作为纠错指令回灌给模型。 */
+export function describeToolArgsSchema(parameters: unknown): string {
+  const jsonSchema = readJsonSchema(parameters);
+  const properties = jsonSchema?.properties ?? {};
+  const required = new Set(jsonSchema?.required ?? []);
+  const lines = Object.entries(properties).map(([key, value]) => {
+    const type = primaryType(value) ?? "any";
+    return `- ${key}: ${type}（${required.has(key) ? "必填" : "可选"}）`;
+  });
+  return lines.length > 0 ? lines.join("\n") : "（该工具无参数）";
+}
+
+/**
+ * 生成回灌给模型的纠错指令：告诉它刚才哪个工具的参数写错了、错在哪、正确的参数结构是什么，
+ * 并要求它在同一轮内立刻重试。明确「这是你自己写错了参数」以免模型误判为环境故障而放弃。
+ */
+export function buildToolArgSelfRepairMessage(params: {
+  error: unknown;
+  tools?: Record<string, { parameters?: unknown } | undefined>;
+}): string {
+  const { error } = params;
+  const named = (error && typeof error === "object" ? error : {}) as { toolName?: unknown; toolArgs?: unknown; message?: unknown };
+  const toolName = typeof named.toolName === "string" ? named.toolName : "";
+  const rawArgs = typeof named.toolArgs === "string" ? named.toolArgs : "";
+  const errorText = typeof named.message === "string" ? named.message : String(error);
+
+  let tool: { parameters?: unknown } | undefined = toolName ? params.tools?.[toolName] : undefined;
+  if (!tool && toolName && params.tools) {
+    const normalized = toolName.trim().toLowerCase();
+    const matched = Object.keys(params.tools).find((key) =>
+      key.toLowerCase() === normalized || key.replaceAll(".", "_").toLowerCase() === normalized.replaceAll(".", "_")
+    );
+    if (matched) tool = params.tools[matched];
+  }
+
+  const lines = [
+    "【工具参数自愈】你上一次的工具调用被参数校验拦下了 —— 这是你自己写错了参数，不是环境或权限故障。",
+    toolName ? `出错工具：${toolName}` : "",
+    `校验错误：${errorText.slice(0, 700)}`,
+    rawArgs ? `你提交的参数（可能被截断）：${rawArgs.slice(0, 700)}` : "",
+    tool ? `该工具要求的参数结构：\n${describeToolArgsSchema(tool.parameters)}` : "",
+    "请立即按上面的字段名与必填项重新调用同一个工具，完成刚才那一步；不要重复已完成的读取或修改，不要向用户提问，也不要只输出解释。"
+  ].filter(Boolean);
+  return lines.join("\n");
+}

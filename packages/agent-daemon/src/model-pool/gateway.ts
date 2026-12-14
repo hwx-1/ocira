@@ -53,6 +53,7 @@ import { createOfficialModelFetch } from "./official-fetch.js";
 import { createCompatibleReasoningFetch } from "./reasoning-fetch.js";
 import { withModelRetries } from "./retrying-model.js";
 import type { RetryListener } from "./model-retry.js";
+import { isInvalidToolArgumentsError, repairToolCallArgs } from "./tool-arg-repair.js";
 
 export interface ProviderEndpoint {
   endpointId: string;
@@ -1894,7 +1895,10 @@ export class ModelPoolGateway {
     const reportFailure = (error: unknown) => {
       if (failed || params.abortSignal?.aborted) return;
       failed = true;
-      if (!(error instanceof Error && error.name === "AI_ToolExecutionError")) this.markFailure(ep, error);
+      // 工具执行失败 / 模型自己把工具参数写错，都不是通道故障：不记熔断，
+      // 参数错误由 repairToolCallArgs 与上层自愈重试处理。
+      if (error instanceof Error && (error.name === "AI_ToolExecutionError" || isInvalidToolArgumentsError(error))) return;
+      this.markFailure(ep, error);
     };
     const startSdkStream = (messages: CoreMessage[]) => streamText({
       model,
@@ -1905,15 +1909,26 @@ export class ModelPoolGateway {
       tools: params.tools,
       maxSteps: params.contextManagedSteps ? 1 : (params.maxSteps ?? 10),
       abortSignal: params.abortSignal,
-      experimental_repairToolCall: async ({ toolCall }) => {
-        if (!params.tools || toolCall.toolName in params.tools) return null;
-        const raw = toolCall.toolName.trim();
-        const repaired =
-          normalizedToolLookup.get(raw.toLowerCase()) ??
-          normalizedToolLookup.get(raw.replace(/[.:]/g, "_").toLowerCase()) ??
-          normalizedToolLookup.get(raw.replace(/[_:]/g, ".").toLowerCase());
-        if (!repaired || !(repaired in params.tools)) return null;
-        return { ...toolCall, toolName: repaired };
+      experimental_repairToolCall: async ({ toolCall, error }) => {
+        if (!params.tools) return null;
+        let toolName = toolCall.toolName;
+        if (!(toolName in params.tools)) {
+          const raw = toolCall.toolName.trim();
+          const repaired =
+            normalizedToolLookup.get(raw.toLowerCase()) ??
+            normalizedToolLookup.get(raw.replace(/[.:]/g, "_").toLowerCase()) ??
+            normalizedToolLookup.get(raw.replace(/[_:]/g, ".").toLowerCase());
+          if (!repaired || !(repaired in params.tools)) return null;
+          toolName = repaired;
+        }
+        // 参数写错（例如 content 写成 newContent、缺必填字段）：能确定性修好就直接修，
+        // 修不好返回 null 交回上层把参数结构回灌给模型自我纠正，而不是整轮直接失败。
+        if (isInvalidToolArgumentsError(error)) {
+          const repairedArgs = repairToolCallArgs(params.tools[toolName]?.parameters, toolCall.args);
+          if (repairedArgs === undefined) return null;
+          return { ...toolCall, toolName, args: JSON.stringify(repairedArgs) };
+        }
+        return toolName === toolCall.toolName ? null : { ...toolCall, toolName };
       },
       onFinish: ({ usage }) => {
         if (failed || params.abortSignal?.aborted) return;

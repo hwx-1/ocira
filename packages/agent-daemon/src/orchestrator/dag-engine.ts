@@ -19,6 +19,11 @@ import { expertRegistry, rankExperts, resolveExpertCandidate, hasCapability } fr
 import { modelPool } from "../model-pool/gateway.js";
 import { ModelConnectionError, type RetryListener } from "../model-pool/model-retry.js";
 import { ThinkStreamSplitter } from "../model-pool/think-stream.js";
+import {
+  MAX_TOOL_ARG_SELF_REPAIR_ROUNDS,
+  buildToolArgSelfRepairMessage,
+  isInvalidToolArgumentsError
+} from "../model-pool/tool-arg-repair.js";
 import { loadBotPrompt } from "../system/bot-store.js";
 import { Semaphore } from "../system/semaphore.js";
 import { engineSettings } from "../system/settings.js";
@@ -607,6 +612,7 @@ ${expertsCatalogText}
           let route: { endpointId: string; logicalModelId: string } | undefined;
           let ordinaryContinuations = 0;
           const maxToolSegments = daemonConfig.taskNodeMaxSteps * 4;
+          let toolArgSelfRepairs = 0;
           for (let segment = 0; segment < maxToolSegments; segment++) {
             let stepStart = fullOutput.length;
             const capture = new StreamContinuationCapture();
@@ -628,22 +634,38 @@ ${expertsCatalogText}
             });
             let finishReason: string | undefined;
             let finished = false;
-            for await (const part of stream.fullStream) {
-              if (part.type === "error") throw part.error instanceof Error ? part.error : new Error(String(part.error));
-              if (part.type === "tool-call") capture.addCall(part.toolCallId, part.toolName, part.args);
-              if (part.type === "tool-result") capture.addResult(part.toolCallId, part.toolName, part.result);
-              if (part.type === "step-finish") {
-                const replacement = typeof part.replacement === "string" ? part.replacement : undefined;
-                if (replacement !== undefined) fullOutput = fullOutput.slice(0, stepStart) + replacement;
-                capture.finishStep(true, replacement);
-                stepStart = fullOutput.length;
+            try {
+              for await (const part of stream.fullStream) {
+                if (part.type === "error") throw part.error instanceof Error ? part.error : new Error(String(part.error));
+                if (part.type === "tool-call") capture.addCall(part.toolCallId, part.toolName, part.args);
+                if (part.type === "tool-result") capture.addResult(part.toolCallId, part.toolName, part.result);
+                if (part.type === "step-finish") {
+                  const replacement = typeof part.replacement === "string" ? part.replacement : undefined;
+                  if (replacement !== undefined) fullOutput = fullOutput.slice(0, stepStart) + replacement;
+                  capture.finishStep(true, replacement);
+                  stepStart = fullOutput.length;
+                }
+                if (part.type === "finish") {
+                  finished = true;
+                  if ("finishReason" in part && typeof part.finishReason === "string") finishReason = part.finishReason;
+                  if (part.usage && typeof part.usage === "object" && typeof part.usage.promptTokens === "number") lastInputTokens = part.usage.promptTokens;
+                }
+                if (part.type === "text-delta" && typeof part.textDelta === "string") { fullOutput += part.textDelta; capture.addText(part.textDelta); }
               }
-              if (part.type === "finish") {
-                finished = true;
-                if ("finishReason" in part && typeof part.finishReason === "string") finishReason = part.finishReason;
-                if (part.usage && typeof part.usage === "object" && typeof part.usage.promptTokens === "number") lastInputTokens = part.usage.promptTokens;
+            } catch (err) {
+              // 工具参数写错是模型自己的失误：把校验错误 + 正确参数结构回灌给它自己改，而不是把子任务打挂。
+              if (isInvalidToolArgumentsError(err) && toolArgSelfRepairs < MAX_TOOL_ARG_SELF_REPAIR_ROUNDS) {
+                toolArgSelfRepairs++;
+                capture.finishStep();
+                if (capture.safe) messages.push(...capture.messages);
+                messages.push({ role: "user", content: buildToolArgSelfRepairMessage({ error: err, tools }) });
+                swarm?.reportProgress({
+                  boardTaskId: boardTask.id, agentId: agent.id, phase: "自动纠错",
+                  summary: `工具参数校验失败，已回灌校验错误并重试（${toolArgSelfRepairs}/${MAX_TOOL_ARG_SELF_REPAIR_ROUNDS}）`
+                });
+                continue;
               }
-              if (part.type === "text-delta" && typeof part.textDelta === "string") { fullOutput += part.textDelta; capture.addText(part.textDelta); }
+              throw err;
             }
             capture.finishStep();
             if (!capture.safe) throw new Error("子 Agent 工具结果不完整，禁止重放");
@@ -1070,6 +1092,7 @@ ${expertsCatalogText}
       const maxToolBudget = Math.max(maxSteps * 4, 80);
       let ordinaryContinuations = 0;
       let toolContinuations = 0;
+      let toolArgSelfRepairs = 0;
       let forceFinalSummary = false;
       let lastInputTokens: number | undefined;
       const pendingToolTargets = new Map<string, { toolName: string; target?: string }>();
@@ -1308,6 +1331,19 @@ ${expertsCatalogText}
           capture.addText(tail.text);
           pendingText += tail.text;
         }
+      } catch (err) {
+        // 工具参数写错是模型自己的失误（例如 content ↔ newContent）：把校验错误与正确的参数结构
+        // 回灌给模型，让它在同一轮内自行改好，而不是让整个节点/整轮任务失败、等用户重新发消息。
+        // 与第三方进程 Provider 通道（task-runner 把校验错误当工具结果回传）保持一致。
+        if (isInvalidToolArgumentsError(err) && toolArgSelfRepairs < MAX_TOOL_ARG_SELF_REPAIR_ROUNDS) {
+          toolArgSelfRepairs++;
+          capture.finishStep();
+          if (capture.safe) messages.push(...capture.messages);
+          messages.push({ role: "user", content: buildToolArgSelfRepairMessage({ error: err, tools }) });
+          this.emitNodeStatus(taskId, node, `\n🔧 [自动纠错 ${toolArgSelfRepairs}/${MAX_TOOL_ARG_SELF_REPAIR_ROUNDS}] 工具参数校验失败，已把校验错误与参数结构回灌给模型，由它自行修正后重试。\n`);
+          continue;
+        }
+        throw err;
       } finally {
         flushBuffers();
       }
