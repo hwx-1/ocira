@@ -1,5 +1,6 @@
 import React, { useMemo } from "react";
 import { BotAvatar } from "../BotAvatar";
+import { BOT_AVATAR_MOTION_BUDGET, botVisualStateFromRuntime } from "../../lib/bot-avatar-state";
 import {
   CheckCircle2,
   ChevronRight,
@@ -119,7 +120,7 @@ export function GroupVisualBoard({
       {/* 机器人认领任务卡片墙 */}
       <div className="min-h-0 flex-1 overflow-y-auto p-4">
         <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2 xl:grid-cols-3">
-          {cards.map((card) => {
+          {cards.map((card, idx) => {
             const isSelected = Boolean(card.workerId && card.workerId === openWorkerId);
             const isRunning = card.status === "running";
             return (
@@ -137,7 +138,12 @@ export function GroupVisualBoard({
               >
                 {/* 头部：机器人身份 + 实时状态 */}
                 <div className="flex items-center gap-2 px-3.5 pt-3 pb-1">
-                  <BotAvatar avatar={card.avatar} size="md" />
+                  <BotAvatar
+                    avatar={card.avatar}
+                    size="md"
+                    state={botVisualStateFromRuntime(card.status)}
+                    animated={idx < BOT_AVATAR_MOTION_BUDGET}
+                  />
                   <div className="min-w-0 flex-1">
                     <div className="truncate text-[13px] font-semibold text-fg" title={card.name}>
                       {card.name}

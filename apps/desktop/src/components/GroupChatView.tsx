@@ -46,6 +46,7 @@ import { GroupVisualBoard } from "./visual/GroupVisualBoard";
 import { GroupBoardPanel } from "./GroupBoardPanel";
 import { GroupCreateDialog, GroupMembersDialog } from "./GroupDialogs";
 import { BotAvatar } from "./BotAvatar";
+import { botVisualStateFromRuntime } from "../lib/bot-avatar-state";
 import {
   baseName,
   relativeTime,
@@ -210,7 +211,7 @@ function GroupStreamingMessageCard({
         title="点击查看该 Bot 的思考过程与独立沙箱"
         onClick={onInspectBot}
       >
-        <BotAvatar avatar={bot?.avatar} size="md" />
+        <BotAvatar avatar={bot?.avatar} size="md" state="working" />
       </button>
       <div className="min-w-0 flex-1">
         <div className="mb-1.5 flex flex-wrap items-center gap-2">
@@ -845,7 +846,7 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
       return (
         <div className="group my-1.5 w-full rounded-xl bg-subtle/70 px-3.5 py-2.5 text-[12.5px]" key={m.id}>
           <div className="flex items-center gap-1.5">
-            <BotAvatar avatar={bot?.avatar} size="sm" title={bot?.name} />
+            <BotAvatar avatar={bot?.avatar} size="sm" title={bot?.name} state={botVisualStateFromRuntime(status)} />
             <span className="flex-none font-semibold text-fg">{bot?.name ?? "机器人"}</span>
             <span className={`${CHIP} ${STATE_CHIP[status] ?? STATE_CHIP.completed}`}>{STATE_LABEL[status] ?? status}</span>
             {!result && <span className="min-w-0 flex-1 truncate text-fg-muted">{m.content}</span>}
@@ -1138,7 +1139,7 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
                                   }
                                 }}
                               >
-                                <BotAvatar avatar={bot?.avatar} size="sm" />
+                                <BotAvatar avatar={bot?.avatar} size="sm" state={botVisualStateFromRuntime(w.state)} />
                                 <div className="min-w-0 flex-1">
                                   <div className="truncate font-medium text-fg">{bot?.name ?? w.id}</div>
                                   <div className="truncate text-[10px] text-fg-faint">
@@ -1244,7 +1245,7 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
                       <Loader2 size={12} className="shrink-0 animate-spin text-green" />
                       {runningBots.map((b) => (
                         <span key={b.id} className="inline-flex items-center gap-1">
-                          <BotAvatar avatar={b.avatar} size="xs" />
+                          <BotAvatar avatar={b.avatar} size="xs" state="working" />
                           <span>{b.name}</span>
                         </span>
                       ))}

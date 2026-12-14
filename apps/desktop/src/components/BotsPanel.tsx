@@ -10,6 +10,7 @@ import type { CollabApi } from "../hooks/useCollab";
 import { useI18n, type Language } from "../lib/i18n";
 import { BotCreateFlow } from "./BotCreateFlow";
 import { BotAvatar, BotAvatarPicker, normalizeBotAvatarId } from "./BotAvatar";
+import { BOT_AVATAR_MOTION_BUDGET, botVisualStateFromRuntime } from "../lib/bot-avatar-state";
 import { BotModelSelector, importPendingLocalSelection, type PendingLocalSelection } from "./BotModelSelector";
 
 const INPUT = "w-full rounded-lg border border-transparent bg-subtle px-2.5 py-1.5 text-xs text-fg outline-none focus:border-line-strong focus:bg-surface disabled:opacity-50";
@@ -339,9 +340,13 @@ export function BotsPanel({
               </button>
             </div>
             <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-3">
-              {bots.map((bot) => {
+              {bots.map((bot, botIdx) => {
                 const active = bot.id === selectedId && !creating;
                 const waiting = runs.some((r) => r.botId === bot.id && r.status === "waiting_approval");
+                // 侧边列表只看「正在进行」的自动化运行；历史运行不参与头像状态
+                const activeRun = runs.find(
+                  (r) => r.botId === bot.id && (r.status === "running" || r.status === "queued" || r.status === "waiting_approval")
+                );
                 return (
                   <button
                     key={bot.id}
@@ -349,7 +354,12 @@ export function BotsPanel({
                     onClick={() => openBot(bot.id)}
                     className={`mb-1 flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left transition-colors ${active ? "bg-active text-fg" : "text-fg-muted hover:bg-hover"}`}
                   >
-                    <BotAvatar avatar={bot.avatar} size="md" />
+                    <BotAvatar
+                      avatar={bot.avatar}
+                      size="md"
+                      state={botVisualStateFromRuntime(activeRun?.status)}
+                      animated={botIdx < BOT_AVATAR_MOTION_BUDGET}
+                    />
                     <span className="min-w-0 flex-1">
                       <span className="block truncate text-[12.5px] font-medium">{bot.name}</span>
                       <span className="block truncate text-[10.5px] text-fg-faint">{bot.enabled ? (waiting ? t("waitingYourApproval") : t("enabled")) : t("paused")}</span>
