@@ -166,7 +166,7 @@ export function UpdateBanner() {
     <div
       role="status"
       aria-live="polite"
-      className="thread-enter fixed bottom-3 left-[276px] z-[120] w-[336px] max-w-[calc(100vw-24px)] rounded-2xl bg-surface p-3 text-fg shadow-[0_18px_48px_rgba(15,23,42,0.18)] ring-1 ring-line max-[980px]:left-[228px]"
+      className="thread-enter fixed bottom-3 left-[calc(var(--sidebar-w)_+_12px)] z-[120] w-[336px] max-w-[calc(100vw_-_var(--sidebar-w)_-_24px)] rounded-2xl bg-surface p-3 text-fg shadow-[0_18px_48px_rgba(15,23,42,0.18)] ring-1 ring-line"
     >
       <div className="flex items-start gap-2.5">
         <span className="mt-px shrink-0" aria-hidden="true">

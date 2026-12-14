@@ -27,6 +27,9 @@
   --amber-bg: #fdf6e3;
   --amber-border: #ead8a6;
   --blue: #2563eb;
+  /* 布局尺寸：侧栏宽度。侧栏本体与贴靠它的浮层（如更新卡片）都读这一个变量，
+     窄窗口的收窄值在 @media (max-width: 980px) 里改这一处即可，别在组件里重复写死像素。 */
+  --sidebar-w: 264px;
   --radius-s: 8px;
   --radius-m: 12px;
   --radius-l: 22px;
@@ -149,8 +152,8 @@ button {
 
 /* ---------- 左侧栏 ---------- */
 .sidebar {
-  width: 264px;
-  min-width: 264px;
+  width: var(--sidebar-w);
+  min-width: var(--sidebar-w);
   background: var(--bg-sidebar);
   display: flex;
   flex-direction: column;
@@ -1055,9 +1058,9 @@ button {
 
 /* 窄窗口降级：压缩侧栏与变更面板，保证主对话区可用 */
 @media (max-width: 980px) {
-  .sidebar {
-    width: 216px;
-    min-width: 216px;
+  /* 侧栏收窄只改 token，.sidebar 与贴靠它的浮层自动跟随 */
+  :root {
+    --sidebar-w: 216px;
   }
   .changes-panel {
     width: 260px;

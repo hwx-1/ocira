@@ -208,7 +208,7 @@ export function Sidebar(props: SidebarProps) {
   };
 
   return (
-    <aside className="flex h-full w-[264px] shrink-0 flex-col bg-sidebar px-2.5 pt-2.5 pb-2 select-none max-[980px]:w-[216px]">
+    <aside className="flex h-full w-[var(--sidebar-w)] shrink-0 flex-col bg-sidebar px-2.5 pt-2.5 pb-2 select-none">
       <nav className="mb-2.5 flex flex-col gap-px">
         <NavButton icon={<SquarePen size={15} />} label={t("nav.newTask")} onClick={() => onNewThread()} />
         <NavButton icon={<MessageSquare size={15} />} label={t("nav.chat")} active={chatActive} onClick={onOpenChat} />
