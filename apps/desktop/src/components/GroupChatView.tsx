@@ -33,6 +33,8 @@ import { buildDiscussionGroups } from "../lib/group-discussion";
 import { chatColumnMax, chatScrollColumn } from "../lib/layout-column";
 import { useScrollAnchor } from "../lib/scroll-anchor";
 import { SummonMenu, TurnSkillBadges } from "./SummonMenu";
+import { JumpToLatestButton } from "./thread/JumpToLatestButton";
+import { useJumpToLatest } from "../hooks/useJumpToLatest";
 import { Markdown } from "./thread/Markdown";
 import { ThinkingRow, WorkingIndicator } from "./thread/ThreadPrimitives";
 import { GroupBatchSplit } from "./group/GroupBatchSplit";
@@ -449,10 +451,19 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
     setInspectedBot({ botId, workerId: opts?.workerId ?? null, messageId: opts?.messageId ?? null });
   };
 
-  useEffect(() => {
-    const el = scrollRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  }, [messages.length, streamingList.length, activeId, runningBots.length]);
+  /**
+   * 贴底跟随 + 「N 条新消息 / 回到最新消息」悬浮按钮（Codex 风格）：
+   * 贴底时新消息自动跟随，上滑看历史后不再拽回，改为累计未读并浮出按钮。
+   */
+  const jump = useJumpToLatest({
+    ref: scrollRef,
+    count: messages.length + streamingList.length,
+    streaming: streamingList.length > 0,
+    followKey: `${runningBots.length}:${groupView}`,
+    resetKey: activeId ?? "none",
+    // 只有群聊消息流才滚动：可视化板 / 任务板视图不参与
+    enabled: groupView === "messages" && Boolean(activeId)
+  });
 
   const applySkill = (skill: LocalSkillView) => {
     if (!skillTrigger) return;
@@ -526,6 +537,8 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
       setTextState("");
       setTurnSkillIds([]);
       setReplyTo(null);
+      // 自己发出消息后回到最新消息（即使用户此前上滑在看历史）
+      jump.jumpToLatest("auto");
       if (sendMode !== "chat") void collab.refreshWorkers().catch(() => undefined);
     } catch (err) {
       setSendError(err instanceof Error ? err.message : String(err));
@@ -1202,6 +1215,7 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
                   onOpenTask={onOpenTask}
                 />
               ) : (
+                <div className="relative flex min-h-0 flex-1 flex-col">
                 <div className={`${chatScrollColumn(dockOpen)} flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-5 pt-5 pb-3`} ref={scrollRef}>
                   {visibleMessages.length === 0 && (
                     <div className="m-auto flex flex-col items-center gap-2.5 text-center text-fg-faint">
@@ -1237,6 +1251,12 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
                       <span>正在思考…</span>
                     </div>
                   )}
+                </div>
+                  <JumpToLatestButton
+                    visible={jump.visible}
+                    unread={jump.unread}
+                    onClick={() => jump.jumpToLatest()}
+                  />
                 </div>
               )}
 

@@ -51,6 +51,8 @@ import { EphemeralSwarmCard } from "./EphemeralSwarmCard";
 import { ActivityLog, type FileChangeStat } from "./thread/ActivityLog";
 import { LiveActivityDock } from "./thread/LiveActivityDock";
 import { CopyButton, Markdown } from "./thread/Markdown";
+import { JumpToLatestButton } from "./thread/JumpToLatestButton";
+import { useJumpToLatest } from "../hooks/useJumpToLatest";
 import { PlanChecklist } from "./thread/PlanChecklist";
 import { COMPACTING_LABEL, ProcessSummaryBar, WorkingIndicator } from "./thread/ThreadPrimitives";
 import { MessageEditor } from "./thread/MessageEditor";
@@ -325,6 +327,18 @@ export function TaskThread(props: TaskThreadProps) {
     () => groupTimelineTurns(task.prompt, task.attachmentIds ?? [], detail?.items ?? []),
     [task.prompt, task.attachmentIds, detail?.items]
   );
+  /**
+   * 「N 条新消息 / 回到最新消息」悬浮按钮：本组件自己的贴底跟随（pinnedRef +
+   * useLayoutEffect）保持不变，这里只统计用户离开底部后的新增条目并浮出按钮。
+   */
+  const visibleTurnCount = turns.filter((turn) => !recalledKeys.has(turn.key)).length;
+  const jump = useJumpToLatest({
+    ref: scrollRef,
+    count: visibleTurnCount + (detail?.items?.length ?? 0),
+    resetKey: task.id,
+    autoFollow: false,
+    enabled: threadMode === "chat"
+  });
   const allAttachmentIds = useMemo(
     () => [...new Set(turns.flatMap((t) => t.attachmentIds))],
     [turns]
@@ -496,6 +510,11 @@ export function TaskThread(props: TaskThreadProps) {
               )}
             </div>
           </div>
+          <JumpToLatestButton
+            visible={jump.visible}
+            unread={jump.unread}
+            onClick={() => jump.jumpToLatest()}
+          />
         </div>
       )}
 

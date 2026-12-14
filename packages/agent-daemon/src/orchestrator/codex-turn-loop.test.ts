@@ -133,13 +133,13 @@ describe("Codex 对标单主循环执行引擎", () => {
         params.onRoute?.({ endpointId: "ep1", logicalModelId: "m1", toolEventsObservable: true });
         return {
           fullStream: (async function* () {
-            const askTool = params.tools["user.ask"];
+            const askTool = params.tools.user_ask;
             const result = await askTool.execute({
               summary: "已检查 app.ts",
               questions: [{ id: "Q1", question: "是否需要保留旧字段？", recommendation: "推荐保留以兼容老数据" }]
             });
-            yield { type: "tool-call", toolCallId: "ask1", toolName: "user.ask", args: {} };
-            yield { type: "tool-result", toolCallId: "ask1", toolName: "user.ask", result };
+            yield { type: "tool-call", toolCallId: "ask1", toolName: "user_ask", args: {} };
+            yield { type: "tool-result", toolCallId: "ask1", toolName: "user_ask", result };
             yield { type: "step-finish" };
             yield { type: "finish", finishReason: "tool-calls" };
           })()

@@ -57,7 +57,7 @@ vi.mock("../system/cloud-session.js", () => ({
   cloudSession: { getCloudUrl: () => "", getAccessToken: async () => undefined }
 }));
 
-import { ModelPoolGateway } from "./gateway.js";
+import { ModelPoolGateway, sanitizeModelToolNames } from "./gateway.js";
 
 const providerId = state.providerModel.logicalModelId;
 
@@ -311,6 +311,95 @@ describe("模型池：第三方 Provider 路由", () => {
     } finally {
       if (prev !== undefined) process.env.OLLAMA_BASE_URL = prev;
     }
+  });
+
+  it("工具名统一规范成 ASCII 安全名，冲突名加后缀不互相覆盖", () => {
+    const readFile = { parameters: z.object({}), execute: async () => "a" };
+    const groupTask = { parameters: z.object({}), execute: async () => "b" };
+    const duplicate = { parameters: z.object({}), execute: async () => "c" };
+    const tools = {
+      "fs.readFile": readFile,
+      "group.publishTask": groupTask,
+      "mcp:source:tool": duplicate
+    } as never;
+    expect(Object.keys(sanitizeModelToolNames(tools) ?? {})).toEqual([
+      "fs_readFile",
+      "group_publishTask",
+      "mcp_source_tool"
+    ]);
+    // 已安全的名字不重复改写，且原样返回同一引用（避免无意义的对象重建）
+    const safe = { fs_readFile: readFile } as never;
+    expect(sanitizeModelToolNames(safe)).toBe(safe);
+    // a.b 与 a_b 规范化后冲突：后者加后缀，不能静默顶掉前者
+    const collided = sanitizeModelToolNames({ "a.b": readFile, a_b: duplicate } as never) ?? {};
+    expect(Object.keys(collided)).toEqual(["a_b", "a_b_2"]);
+    expect(collided.a_b).toBe(readFile);
+    expect(collided.a_b_2).toBe(duplicate);
+  });
+
+  it("发给上游 SDK 的工具名不再带点号，避免 Invalid 'tools[0].function.name'", async () => {
+    const gateway = new ModelPoolGateway();
+    gateway.registerLogicalModel({
+      id: "toolname-model",
+      displayName: "ToolName",
+      capabilities: ["coding", "tool_use"],
+      contextWindow: 20000,
+      fallbackIds: []
+    });
+    gateway.registerEndpoint({
+      endpointId: "toolname-ep",
+      logicalModelId: "toolname-model",
+      providerType: "openai-compatible",
+      baseUrl: "https://example.invalid/v1",
+      actualModelName: "t",
+      apiKey: "k",
+      weight: 1,
+      enabled: true,
+      circuitOpenUntil: 0,
+      consecutiveFailures: 0
+    });
+    state.generateText.mockResolvedValue({ text: "", finishReason: "stop", usage: { promptTokens: 1, completionTokens: 1 } });
+    state.streamText.mockImplementation(() => ({
+      fullStream: (async function* () {
+        yield { type: "text-delta", textDelta: "ok" };
+        yield { type: "finish", finishReason: "stop", usage: { promptTokens: 1, completionTokens: 1 } };
+      })(),
+      usage: Promise.resolve({ promptTokens: 1, completionTokens: 1, totalTokens: 2 })
+    }));
+    const tools = {
+      "fs.readFile": { parameters: z.object({}), execute: async () => "a" },
+      "group.publishTask": { parameters: z.object({}), execute: async () => "b" }
+    } as never;
+    const result = await collect(gateway.streamWithFallback({
+      traceId: "trace-toolname",
+      expertId: "bot-group",
+      system: "sys",
+      prompt: "hi",
+      endpointId: "toolname-ep",
+      logicalModelId: "toolname-model",
+      preferredModelId: "toolname-model",
+      strict: true,
+      tools
+    }));
+    expect(result).toMatchObject({ text: "ok", error: undefined });
+    const sent = state.streamText.mock.calls[0][0] as { tools?: Record<string, unknown> };
+    expect(Object.keys(sent.tools ?? {})).toEqual(["fs_readFile", "group_publishTask"]);
+  });
+
+  it("Provider 路由拿到的工具名同样已规范化", async () => {
+    state.generate.mockImplementation(async (_id, _params, onEvent) => {
+      onEvent?.({ type: "text-delta", text: "provider-tools-ok" });
+      onEvent?.({ type: "finish", finishReason: "stop" });
+      return { providerId: "plugin-provider" };
+    });
+    const gateway = new ModelPoolGateway();
+    const stream = textStream(gateway, {
+      tools: { "fs.readFile": { parameters: z.object({}), execute: async () => "a" } } as never
+    });
+    const result = await collect(stream);
+    expect(result).toMatchObject({ text: "provider-tools-ok", error: undefined });
+    const params = state.generate.mock.calls[0][1] as { tools?: Array<{ name: string }> };
+    expect((params.tools ?? []).map((item) => item.name)).toEqual(["fs_readFile"]);
   });
 
   it("非锁定流式请求在候选 0 与候选 1 均产出 error part 时继续降级到候选 2", async () => {

@@ -79,7 +79,7 @@ export function GroupBoardPanel({ tasks, bots, disabled, onCreate, onCancel, onD
         <div className="mb-2 flex items-center gap-1.5 text-xs font-semibold text-fg">
           <ListChecks size={13} />
           发布任务到任务板
-          <span className="text-[11px] font-normal text-fg-faint">（每条任务只会被一个 Bot 认领）</span>
+          <span className="text-[11px] font-normal text-fg-faint">（每条任务只会被一个 Bot 认领；发布后空闲 Bot 会自动认领）</span>
         </div>
         <input
           className={`${INPUT} mb-1.5`}
@@ -104,7 +104,7 @@ export function GroupBoardPanel({ tasks, bots, disabled, onCreate, onCancel, onD
             type="button"
             className={SECONDARY_BTN}
             disabled={disabled || busy || openCount === 0}
-            title={openCount === 0 ? "任务板没有待认领任务" : "群内每个 Bot 各自认领一条任务并开工"}
+            title={openCount === 0 ? "任务板没有待认领任务" : "无需手动触发：发布后会自动派发空闲 Bot 认领；点这里可立即再派发一轮"}
             onClick={() => void run(onDispatch)}
           >
             <Play size={12} />
@@ -116,7 +116,7 @@ export function GroupBoardPanel({ tasks, bots, disabled, onCreate, onCancel, onD
 
       {tasks.length === 0 ? (
         <div className="m-auto text-center text-xs leading-[1.7] text-fg-faint">
-          任务板还是空的。发布几条任务后，点「让 Bot 认领并开工」，群内 Bot 会各自认领一条并在群里汇报进展。
+          任务板还是空的。发布任务后，群内空闲 Bot 会自动认领一条并开工（也可点「让 Bot 认领并开工」立即派发）。
         </div>
       ) : (
         <div className="flex w-full flex-col gap-2">

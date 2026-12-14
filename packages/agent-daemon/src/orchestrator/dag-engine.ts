@@ -572,7 +572,10 @@ ${expertsCatalogText}
       const evidenceBefore = intent === "edit" || intent === "resume_edit"
         ? await snapshotWorkspace(evidenceRoots, abortSignal) : undefined;
       const allSystemTools = this.hooks.getAllSystemTools({ primary: workspaceRoot, extra: extraRoots }, taskId, abortSignal);
-      const normalizeToolNames = Boolean(modelSelection?.endpointId);
+      // 模型侧工具名必须是 ASCII 安全名（OpenAI/Anthropic/Gemini 只接受 ^[a-zA-Z0-9_-]+$）。
+      // 不能挂在 modelSelection.endpointId 上：Bot 群聊/单聊/看板派活在选官方或个人模型时它为空，
+      // 会让带点号的工具名（fs.readFile 等）直接发到官方接口并触发 AI_APICallError。
+      const normalizeToolNames = true;
       const maxConcurrent = Math.max(4, engineSettings.get().execution.maxNodesPerTask * 2);
       swarm = new EphemeralAgentSwarm({
         taskId,
@@ -593,7 +596,7 @@ ${expertsCatalogText}
             roleHint,
             "执行过程中请在关键里程碑主动调用 agent.reportProgress 向主控和用户汇报阶段性进展（如调研完成、核心改动完成、验证结果）。",
             describeRoots(workspaceRoot, extraRoots),
-            normalizeToolNames ? "调用工具时，工具名称中的点对应下划线；mcp:source:tool 对应 mcp_source_tool。" : "",
+            "调用工具时，工具名称中的点对应下划线；mcp:source:tool 对应 mcp_source_tool。",
             buildDirectives()
           ]
             .filter(Boolean)
@@ -950,7 +953,8 @@ ${expertsCatalogText}
       .join("\n\n");
 
     // Skill 读取是所有节点的基础能力；MCP/插件工具仍必须出现在专家 allowedTools 中。
-    const normalizeModelNames = Boolean(modelSelection?.endpointId);
+    // 同上：工具名规范化与具体通道无关，始终开启（网关侧 sanitizeModelToolNames 也会兜底）。
+    const normalizeModelNames = true;
     const resolvedTools = resolveTaskTools({
       taskId,
       expert,
@@ -1073,7 +1077,7 @@ ${expertsCatalogText}
           const skillContext = pluginRuntime.skillPrompt();
           return skillContext ? `\n\n${skillContext}` : "";
         })()
-      + (modelSelection?.endpointId ? "\n调用工具时，工具名称中的点对应下划线；mcp:source:tool 对应 mcp_source_tool。" : "")
+      + "\n调用工具时，工具名称中的点对应下划线；mcp:source:tool 对应 mcp_source_tool。"
       + (() => {
           const directives = buildDirectives();
           return directives ? `\n\n${directives}` : "";

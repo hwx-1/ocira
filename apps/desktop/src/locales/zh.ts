@@ -829,6 +829,8 @@ export const zh: Record<string, string> = {
   "chat.cloudLoadEarlier": "加载更早消息",
   "chat.cloudNoMessages": "云端暂无可展示的消息",
   "chat.cloudComposerHint": "这是只读云端历史；如需继续，请在原设备打开该会话。",
+  "chat.jumpToLatest": "回到最新消息",
+  "chat.jumpToLatestUnread": "{count} 条新消息",
   "task.cloudHistory": "云端历史",
   "task.cloudHistoryTitle": "当前任务的云端同步",
   "task.cloudUnavailable": "暂无云端事件，可能尚未上行完成",

@@ -196,6 +196,13 @@ interface PendingApproval {
   timer?: NodeJS.Timeout;
 }
 
+/** 群任务板自动认领：自动派发给空闲 Bot 的指令（与用户手动「让 Bot 认领并开工」保持一致） */
+const BOARD_AUTO_CLAIM_PROMPT = "请从群任务板认领一条与你职责最匹配的任务，执行并在群里汇报进展。";
+/** 单轮自动派发最多唤起的空闲 Bot 数（避免一次拉起过多 worktree 与模型并发） */
+const MAX_BOARD_AUTO_DISPATCH_BOTS = 4;
+/** 同一批待认领任务最多自动派发几轮；全部无人认领即停止，避免空转烧模型 */
+const MAX_BOARD_AUTO_DISPATCH_ATTEMPTS = 2;
+
 /** 二期（experimental）能力被调用时抛出：客户端据此提示「暂未支持」而不是参数错误 */
 class NotImplementedError extends Error {
   public readonly code = NOT_IMPLEMENTED_RPC_ERROR;
@@ -379,6 +386,10 @@ export class DaemonControlHub {
   /** 群聊派发的任务 -> 归属群与机器人（任务事件聚合进群消息流的事实来源） */
   private groupTasks = new Map<string, { groupId: string; botId: string }>();
   private groupTaskStartedNodes = new Map<string, Set<string>>();
+  /** 群任务板自动认领：群 -> 合并触发的防抖定时器 */
+  private boardAutoDispatchTimers = new Map<string, NodeJS.Timeout>();
+  /** 群任务板自动认领：群 -> 最近一次派发的待认领集合签名与轮次（防止无人认领时空转） */
+  private boardAutoDispatchState = new Map<string, { signature: string; attempts: number; warned?: boolean }>();
   /** worker 当前执行中的指令 id（回合结算时据此落指令状态并投递 worker_done） */
   private workerCurrentInstruction = new Map<string, number>();
   /** worker 起轮互斥标记：避免并发 instruct / continue 重复起轮 */
@@ -1289,6 +1300,8 @@ export class DaemonControlHub {
         );
         if (settled) this.emitBoardUpdated(settled);
       }
+      // 认领接续：任务结算后该成员转为空闲，重新评估任务板上剩余的待认领任务
+      this.scheduleBoardAutoDispatch(groupId, "board_task_settled");
     } else if (type === "ephemeral.agent_created") {
       post("progress", `临时子 Agent 已创建：${String(event.name ?? "子 Agent")}（${String(event.role ?? "worker")}）`, { status: "running" });
     } else if (type === "ephemeral.task_published") {
@@ -1327,6 +1340,15 @@ export class DaemonControlHub {
   }) {
     const message = daemonDb.appendGroupMessage({ ...row, kind: "board" });
     this.emit({ type: "group.message", groupId: row.groupId, message });
+    // 任务板自动认领的两个触发点：
+    // ① 新任务发布（用户 group.board.create / Bot group.publishTask）→ 唤醒空闲 Bot 认领，任务不再滞留 open；
+    // ② 条目结算（completed / failed）→ 认领者即将空闲，接续评估剩余的待认领任务。
+    const boardAction = row.meta.boardAction;
+    if (boardAction === "published") {
+      this.scheduleBoardAutoDispatch(row.groupId, "board_task_published");
+    } else if (boardAction === "completed" || boardAction === "failed") {
+      this.scheduleBoardAutoDispatch(row.groupId, "board_task_settled");
+    }
   }
 
   private boardTaskView(row: GroupBoardTaskRow): GroupBoardTaskView {
@@ -2951,6 +2973,12 @@ export class DaemonControlHub {
               patch.approvalMode = params.approvalMode;
             }
             daemonDb.updateBot(botId, patch);
+            if (patch.enabled === true) {
+              // Bot 被重新启用：所在群若还有待认领任务，补一次自动派发
+              for (const group of daemonDb.listGroups()) {
+                if (group.memberIds.includes(botId)) this.scheduleBoardAutoDispatch(group.id, "bot_enabled");
+              }
+            }
             this.emit({ type: "bot.updated", botId });
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: this.botView(daemonDb.getBot(botId)!) }));
           } else if (method === "bot.delete") {
@@ -3193,7 +3221,11 @@ export class DaemonControlHub {
             if (!daemonDb.getGroup(groupId)) throw new Error("群聊不存在");
             if (!daemonDb.getBot(botId)) throw new Error("机器人不存在");
             const added = daemonDb.addGroupMember(groupId, botId);
-            if (added) this.emit({ type: "group.updated", groupId });
+            if (added) {
+              this.emit({ type: "group.updated", groupId });
+              // 新成员入群：任务板上仍有待认领任务时补一次自动派发
+              this.scheduleBoardAutoDispatch(groupId, "group_member_added");
+            }
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { added } }));
           } else if (method === "group.removeMember") {
             const groupId = String(params.groupId || "");
@@ -3352,57 +3384,16 @@ export class DaemonControlHub {
                 skillsPrompt: summonedSkills.prompt || undefined
               });
             } else {
-              const groupCtx = buildBotGroupContext(groupId, group.project_path);
-              const quoteBlock = replyTarget && replySnippet ? `【用户引用了 ${replyAuthor} 的消息】\n${replySnippet}` : "";
-              // 任务板模式：每个 Bot 各自从任务板认领一条任务执行，避免全员重复做同一件事
-              const boardBlock = mode === "board" ? buildGroupBoardPrompt(groupId) : "";
-              const peerNames = bots.map((b) => `${b.name}${b.persona ? `（${b.persona.split("\n")[0].slice(0, 40)}）` : ""}`).join("、");
-              const dispatches: { botId: string; botName: string; workerId: string; taskId: string; status: string }[] = [];
-              for (const bot of targets) {
-                try {
-                  const roleIsolationDirective = [
-                    `【群聊独立沙箱协作指令 — 你的专属身份：${bot.name}】`,
-                    `群内成员共有：${peerNames}。`,
-                    `你当前运行在专属的独立 Git worktree 沙箱中，可直接读写代码和运行校验命令。`,
-                    `1. 你只能以「${bot.name}」的身份和职责范围执行任务，严禁越俎代庖去重复其他成员的工作。`,
-                    `2. 严格依据【当前项目工作区概览】和【群聊上下文】中的真实目录、文件与接口契约直接修改代码并运行验证；调用 fs.searchCode 时请将子目录传给 dir 参数（不要把子目录传给 root）。`,
-                    `3. 最终回复将直接展示在群聊中作为「总结答案」，请用清晰的 Markdown 精简总结：① 完成的核心改动与结论；② 修改的文件路径列表；③ 测试/类型检查结果与衔接说明。不要把冗长终端日志粘贴在最终总结里。`
-                  ].join("\n");
-                  const effectivePrompt = [
-                    loadBotPrompt(bot, { projectPath: group.project_path, groupContext: groupCtx, instruction: content }),
-                    roleIsolationDirective,
-                    summonedSkills.prompt,
-                    quoteBlock,
-                    boardBlock,
-                    buildDirectives()
-                  ].filter(Boolean).join("\n\n");
-                  // 每个 bot 一个 worker：强制独立 worktree（不共享、不落主工作区），首条指令即第 1 轮
-                  const dispatched = this.createWorkerAndLaunch({
-                    groupId,
-                    botId: bot.id,
-                    projectPath: group.project_path,
-                    prompt: `[${bot.name}] ${content}`,
-                    effectivePrompt,
-                    skillPrompt: summonedSkills.prompt,
-                    expertId: bot.expert_id,
-                    modelSelection: modelPool.selectBotModel(bot.preferred_model_id)
-                  });
-                  dispatches.push({ botId: bot.id, botName: bot.name, workerId: dispatched.workerId, taskId: dispatched.taskId, status: dispatched.status });
-                } catch (err) {
-                  // 单个机器人派发失败不阻断其他成员：失败原因作为系统消息落群
-                  const message = daemonDb.appendGroupMessage({
-                    groupId,
-                    sender: "system",
-                    botId: bot.id,
-                    kind: "text",
-                    content: `派发 ${bot.name} 失败：${err instanceof Error ? err.message : String(err)}`,
-                    taskId: null,
-                    meta: { error: err instanceof Error ? err.message : String(err) }
-                  });
-                  this.emit({ type: "group.message", groupId, message });
-                  dispatches.push({ botId: bot.id, botName: bot.name, workerId: "", taskId: "", status: "failed" });
-                }
-              }
+              const dispatches = this.dispatchGroupWork({
+                groupId,
+                projectPath: group.project_path,
+                content,
+                mode,
+                targets,
+                members: bots,
+                skillPrompt: summonedSkills.prompt,
+                quoteBlock: replyTarget && replySnippet ? `【用户引用了 ${replyAuthor} 的消息】\n${replySnippet}` : ""
+              });
               const activeDispatches = dispatches.filter((d) => Boolean(d.taskId));
               if (activeDispatches.length > 0) {
                 const batchMsg = daemonDb.appendGroupMessage({
@@ -4715,7 +4706,15 @@ export class DaemonControlHub {
         const listenDesc = this.transport === "stdio" ? "stdio（桌面端托管，零端口）" : `ws://${daemonConfig.host}:${daemonConfig.port}`;
         console.log(`🚀 [Agent Daemon] 启动成功 | 模式: ${daemonConfig.mode} | 沙箱: ${engineSettings.get().sandbox.mode} | 传输: ${listenDesc}`);
         // 启动稍后恢复消化持久化积压队列（等 index.ts 的重启清理先完成）
-        setTimeout(() => void modelPool.syncOfficialModels().then(() => this.pumpQueue()), 500);
+        setTimeout(
+          () =>
+            void modelPool.syncOfficialModels().then(() => {
+              this.pumpQueue();
+              // 任务板仍有待认领任务（重启前发布、重启后无人认领）时补一次自动派发
+              this.sweepGroupBoardAutoDispatch();
+            }),
+          500
+        );
       }
     });
   }
@@ -5458,6 +5457,223 @@ export class DaemonControlHub {
    * 建 worker（强制独立 worktree）+ 执行记录 + 首条指令并起第 1 轮。
    * 群聊派发与 Run DAG 派发共用；cli 运行时由 PTY 路径接管（stage 3），此处仅 builtin。
    */
+  /**
+   * 群聊派发（task / board 模式）：为每个目标 Bot 建立独立 worktree worker 并启动第 1 轮执行。
+   * board 模式会把任务板快照拼进提示词，Bot 据此用 group.claimTask 认领任务。
+   * 用户手动派发与任务板自动派发共用同一条路径，保证两种入口行为一致。
+   */
+  private dispatchGroupWork(params: {
+    groupId: string;
+    projectPath: string;
+    content: string;
+    mode: "task" | "board";
+    /** 本次要派发的 Bot（手动派发=命中 @ 的已启用成员；自动认领=当前空闲成员） */
+    targets: BotRow[];
+    /** 群内全体成员，用于拼身份隔离提示（缺省同 targets） */
+    members?: BotRow[];
+    skillPrompt?: string;
+    quoteBlock?: string;
+  }): { botId: string; botName: string; workerId: string; taskId: string; status: string }[] {
+    const { groupId, projectPath, content, mode, targets } = params;
+    const members = params.members ?? targets;
+    const groupCtx = buildBotGroupContext(groupId, projectPath);
+    const quoteBlock = params.quoteBlock ?? "";
+    const skillPrompt = params.skillPrompt ?? "";
+    // 任务板模式：每个 Bot 各自从任务板认领一条任务执行，避免全员重复做同一件事
+    const boardBlock = mode === "board" ? buildGroupBoardPrompt(groupId) : "";
+    const peerNames = members
+      .map((b) => `${b.name}${b.persona ? `（${b.persona.split("\n")[0].slice(0, 40)}）` : ""}`)
+      .join("、");
+    const dispatches: { botId: string; botName: string; workerId: string; taskId: string; status: string }[] = [];
+    for (const bot of targets) {
+      try {
+        const roleIsolationDirective = [
+          `【群聊独立沙箱协作指令 — 你的专属身份：${bot.name}】`,
+          `群内成员共有：${peerNames}。`,
+          `你当前运行在专属的独立 Git worktree 沙箱中，可直接读写代码和运行校验命令。`,
+          `1. 你只能以「${bot.name}」的身份和职责范围执行任务，严禁越俎代庖去重复其他成员的工作。`,
+          `2. 严格依据【当前项目工作区概览】和【群聊上下文】中的真实目录、文件与接口契约直接修改代码并运行验证；调用 fs.searchCode 时请将子目录传给 dir 参数（不要把子目录传给 root）。`,
+          `3. 最终回复将直接展示在群聊中作为「总结答案」，请用清晰的 Markdown 精简总结：① 完成的核心改动与结论；② 修改的文件路径列表；③ 测试/类型检查结果与衔接说明。不要把冗长终端日志粘贴在最终总结里。`
+        ].join("\n");
+        const effectivePrompt = [
+          loadBotPrompt(bot, { projectPath, groupContext: groupCtx, instruction: content }),
+          roleIsolationDirective,
+          skillPrompt,
+          quoteBlock,
+          boardBlock,
+          buildDirectives()
+        ].filter(Boolean).join("\n\n");
+        // 每个 bot 一个 worker：强制独立 worktree（不共享、不落主工作区），首条指令即第 1 轮
+        const dispatched = this.createWorkerAndLaunch({
+          groupId,
+          botId: bot.id,
+          projectPath,
+          prompt: `[${bot.name}] ${content}`,
+          effectivePrompt,
+          skillPrompt,
+          expertId: bot.expert_id,
+          modelSelection: modelPool.selectBotModel(bot.preferred_model_id)
+        });
+        dispatches.push({ botId: bot.id, botName: bot.name, workerId: dispatched.workerId, taskId: dispatched.taskId, status: dispatched.status });
+      } catch (err) {
+        // 单个机器人派发失败不阻断其他成员：失败原因作为系统消息落群
+        const message = daemonDb.appendGroupMessage({
+          groupId,
+          sender: "system",
+          botId: bot.id,
+          kind: "text",
+          content: `派发 ${bot.name} 失败：${err instanceof Error ? err.message : String(err)}`,
+          taskId: null,
+          meta: { error: err instanceof Error ? err.message : String(err) }
+        });
+        this.emit({ type: "group.message", groupId, message });
+        dispatches.push({ botId: bot.id, botName: bot.name, workerId: "", taskId: "", status: "failed" });
+      }
+    }
+    return dispatches;
+  }
+
+  /** 群内正在跑（running / queued）群任务的 Bot：任务板自动派发时据此挑空闲成员，避免重复派发 */
+  private busyGroupBotIds(groupId: string): Set<string> {
+    const busy = new Set<string>();
+    for (const worker of daemonDb.listWorkers({ groupId, limit: 200 })) {
+      if (!worker.bot_id) continue;
+      const task = worker.task_id ? daemonDb.getTask(worker.task_id) : undefined;
+      if (task && (task.status === "running" || task.status === "queued")) busy.add(worker.bot_id);
+    }
+    return busy;
+  }
+
+  /**
+   * 正在认领中的 Bot：跑着任务板模式任务、但还没绑定具体条目（还没 claimTask 成功）。
+   * 它们已经能覆盖一部分待认领任务，重复派发只会让多个成员抢同一条。
+   */
+  private boardClaimingBotIds(groupId: string): Set<string> {
+    const claiming = new Set<string>();
+    for (const worker of daemonDb.listWorkers({ groupId, limit: 200 })) {
+      if (!worker.bot_id || !worker.task_id) continue;
+      const task = daemonDb.getTask(worker.task_id);
+      if (!task || (task.status !== "running" && task.status !== "queued")) continue;
+      if (!this.isGroupBoardTask(worker.task_id)) continue;
+      if (daemonDb.findGroupBoardTaskByTaskId(worker.task_id)) continue;
+      claiming.add(worker.bot_id);
+    }
+    return claiming;
+  }
+
+  /** 任务板自动认领：合并同批次的多次触发，避免一次发布 N 条任务引发 N 轮派发 */
+  private scheduleBoardAutoDispatch(groupId: string, reason: string, delayMs = 800) {
+    if (!daemonConfig.groupBoardAutoDispatch) return;
+    const existing = this.boardAutoDispatchTimers.get(groupId);
+    if (existing) clearTimeout(existing);
+    const timer = setTimeout(() => {
+      this.boardAutoDispatchTimers.delete(groupId);
+      try {
+        this.autoDispatchBoardTasks(groupId, reason);
+      } catch (err) {
+        console.error(`[Daemon] 群任务板自动派发失败: ${String(err)}`);
+      }
+    }, delayMs);
+    timer.unref?.();
+    this.boardAutoDispatchTimers.set(groupId, timer);
+  }
+
+  /**
+   * 任务板自动认领：把「待认领任务」自动派发给群内空闲 Bot。
+   * - 只有存在 open 任务且存在空闲 Bot 才会派发，派发数量 = min(待认领数, 空闲数, 上限)，每个 Bot 认领一条。
+   * - 群内 Bot 全忙时不派发，等任务结算事件再次触发（形成认领闭环）。
+   * - 同一批待认领任务连续多轮派发仍无人认领时停止并提示，避免空转烧模型。
+   */
+  private autoDispatchBoardTasks(groupId: string, reason: string): number {
+    if (!daemonConfig.groupBoardAutoDispatch) return 0;
+    const group = daemonDb.getGroup(groupId);
+    if (!group) return 0;
+    const openTasks = daemonDb.listGroupBoardTasks(groupId).filter((task) => task.status === "open");
+    if (openTasks.length === 0) {
+      this.boardAutoDispatchState.delete(groupId);
+      return 0;
+    }
+    const members = daemonDb
+      .listGroupMembers(groupId)
+      .map((id) => daemonDb.getBot(id))
+      .filter((bot): bot is BotRow => Boolean(bot));
+    const enabled = members.filter((bot) => bot.enabled);
+    if (enabled.length === 0) return 0;
+    const busy = this.busyGroupBotIds(groupId);
+    const idle = enabled.filter((bot) => !busy.has(bot.id));
+    // 已经在「认领中」（跑着任务板任务但还没绑定条目）的成员视为已覆盖一部分待认领任务，
+    // 避免同一批任务在结算前被重复派发多个人。
+    const claiming = this.boardClaimingBotIds(groupId);
+    const uncovered = openTasks.length - claiming.size;
+    if (idle.length === 0 || uncovered <= 0) return 0;
+
+    const signature = openTasks.map((task) => task.id).sort().join(",");
+    const state = this.boardAutoDispatchState.get(groupId);
+    const attempts = state && state.signature === signature ? state.attempts : 0;
+    if (attempts >= MAX_BOARD_AUTO_DISPATCH_ATTEMPTS) {
+      if (!state?.warned) {
+        this.boardAutoDispatchState.set(groupId, { signature, attempts, warned: true });
+        const message = daemonDb.appendGroupMessage({
+          groupId,
+          sender: "system",
+          botId: null,
+          kind: "text",
+          content: `任务板自动认领已停止：连续 ${MAX_BOARD_AUTO_DISPATCH_ATTEMPTS} 轮派发后仍有 ${openTasks.length} 条任务无人认领，请手动点「让 Bot 认领并开工」或调整任务指令。`,
+          taskId: null,
+          meta: { boardAutoDispatch: true, stopped: true, openCount: openTasks.length }
+        });
+        this.emit({ type: "group.message", groupId, message });
+      }
+      return 0;
+    }
+
+    const targets = idle.slice(0, Math.min(uncovered, idle.length, MAX_BOARD_AUTO_DISPATCH_BOTS));
+    if (targets.length === 0) return 0;
+    this.boardAutoDispatchState.set(groupId, { signature, attempts: attempts + 1 });
+
+    const dispatches = this.dispatchGroupWork({
+      groupId,
+      projectPath: group.project_path,
+      content: BOARD_AUTO_CLAIM_PROMPT,
+      mode: "board",
+      targets,
+      members
+    });
+    const active = dispatches.filter((dispatched) => Boolean(dispatched.taskId));
+    const message = daemonDb.appendGroupMessage({
+      groupId,
+      sender: "system",
+      botId: null,
+      kind: "text",
+      content:
+        active.length > 0
+          ? `任务板自动派发：${active.length} 个空闲 Bot 开始认领待认领任务（共 ${openTasks.length} 条待认领）`
+          : "任务板自动派发失败：空闲 Bot 未能启动任务，请检查模型与工作区配置",
+      taskId: null,
+      meta: {
+        boardAutoDispatch: true,
+        reason,
+        openCount: openTasks.length,
+        dispatches: active.map((dispatched) => ({
+          botId: dispatched.botId,
+          botName: dispatched.botName,
+          taskId: dispatched.taskId,
+          workerId: dispatched.workerId
+        }))
+      }
+    });
+    this.emit({ type: "group.message", groupId, message });
+    return active.length;
+  }
+
+  /** daemon 启动恢复：任务板上仍有待认领任务时补一次自动派发（覆盖重启前已发布、重启后无人认领的情况） */
+  private sweepGroupBoardAutoDispatch() {
+    for (const group of daemonDb.listGroups()) {
+      const hasOpen = daemonDb.listGroupBoardTasks(group.id).some((task) => task.status === "open");
+      if (hasOpen) this.scheduleBoardAutoDispatch(group.id, "startup", 300);
+    }
+  }
+
   private createWorkerAndLaunch(params: {
     agentKind?: "builtin" | "cli";
     agent?: string | null;

@@ -34,6 +34,8 @@ import { composerControl } from "../lib/composer-control";
 import { SummonMenu, TurnBotBadge, TurnSkillBadges } from "./SummonMenu";
 import { MenuItem, Picker } from "./Picker";
 import { CopyButton, Markdown } from "./thread/Markdown";
+import { JumpToLatestButton } from "./thread/JumpToLatestButton";
+import { useJumpToLatest } from "../hooks/useJumpToLatest";
 import { MessageEditor } from "./thread/MessageEditor";
 import { COMPACTING_LABEL, ThinkingRow, WorkingIndicator } from "./thread/ThreadPrimitives";
 import { WaitingQueueBar } from "./thread/WaitingQueueBar";
@@ -462,11 +464,6 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
     );
   }, [taskModels]);
 
-  useEffect(() => {
-    const el = scrollRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  }, [chat.messages, chat.streaming]);
-
   // 云端只读会话首次打开时跟随到底部；加载更早消息（向前插入）不强制滚动到底部。
   const cloudScrolledIdRef = useRef<string | null>(null);
   useEffect(() => {
@@ -481,18 +478,20 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
     }
   }, [cloud.messages.length, cloud.messagesLoading, viewingCloudId]);
 
-  // 打字机逐字铺开时消息高度持续增长：仅在用户停留在底部附近时跟随滚动
-  useEffect(() => {
-    if (!chat.streaming) return;
-    const el = scrollRef.current;
-    const content = el?.firstElementChild;
-    if (!el || !content) return;
-    const observer = new ResizeObserver(() => {
-      if (el.scrollHeight - el.scrollTop - el.clientHeight < 120) el.scrollTop = el.scrollHeight;
-    });
-    observer.observe(content);
-    return () => observer.disconnect();
-  }, [chat.streaming]);
+  /**
+   * 贴底跟随 + 「N 条新消息 / 回到最新消息」悬浮按钮（Codex 风格）：
+   * 用户在底部时新内容（含流式逐字铺开）自动跟随；上滑离开底部后不再拽回，
+   * 改为累计未读条数并浮出按钮，点击后平滑回到最新消息。
+   * 只读云端会话不启用（沿用上面按会话首次加载贴底的逻辑）。
+   */
+  const jump = useJumpToLatest({
+    ref: scrollRef,
+    enabled: !showingCloud,
+    count: showingCloud ? cloudMessages.length : chat.messages.length,
+    streaming: !showingCloud && chat.streaming,
+    followKey: `${showingCloud ? 1 : 0}:${chat.streaming ? 1 : 0}:${chat.compacting ? 1 : 0}:${chat.thinking ? 1 : 0}`,
+    resetKey: showingCloud ? `cloud:${viewingCloudId}` : `chat:${chat.activeId}`
+  });
 
   useEffect(() => {
     const el = textareaRef.current;
@@ -613,6 +612,8 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
       setTurnBotId("");
       setTurnSkillIds([]);
       setSummonTrigger(null);
+      // 自己发出消息后回到最新消息（即使用户此前上滑在看历史）
+      jump.jumpToLatest("auto");
     }
   };
 
@@ -971,6 +972,7 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
             </button>
           </header>
         )}
+        <div className="relative flex min-h-0 flex-1 flex-col">
         <div className={`${chatScrollColumn(dockOpen)} flex min-h-0 flex-1 flex-col gap-3.5 overflow-y-auto px-5 pt-6 pb-3`} ref={scrollRef}>
           {showingCloud && (
             <div className="flex w-full shrink-0 flex-wrap items-center gap-2 rounded-xl bg-subtle px-3.5 py-2 text-[11.5px] text-fg-muted">
@@ -1152,6 +1154,12 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
               )}
             </div>
           )}
+        </div>
+          <JumpToLatestButton
+            visible={jump.visible}
+            unread={jump.unread}
+            onClick={() => jump.jumpToLatest()}
+          />
         </div>
 
         {modelChangeError && (
