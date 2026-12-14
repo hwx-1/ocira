@@ -51,6 +51,9 @@ const EXTRA_ROOTS_STORAGE_KEY = "myagent.desktop.extraRoots";
 const ISOLATION_STORAGE_KEY = "myagent.desktop.isolation";
 const WEB_WORKBENCH_URL = "https://app.hwxzi.top";
 
+/** 空附件常量：保证「没有待发送图片」时引用稳定，避免多余重渲染 */
+const EMPTY_ATTACHMENTS: PendingAttachment[] = [];
+
 /** 读取持久化的附加根（多根工作区），脏数据一律回落为空数组 */
 function loadExtraRoots(): string[] {
   try {
@@ -183,7 +186,30 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
   const [account, setAccount] = useState<AccountOverview | null>(null);
   const [nickname, setNickname] = useState(() => loadPrefs().nickname);
   const [accountChip, setAccountChip] = useState(() => computeChip());
-  const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
+  /**
+   * 待发送图片按会话草稿隔离（与文本草稿共用 promptDraftKey）：
+   * 新对话上传的图片不会出现在老对话的输入框；切回原会话能看到自己未发送的图片。
+   */
+  const [attachmentDrafts, setAttachmentDrafts] = useState<Record<string, PendingAttachment[]>>({});
+  const attachments = attachmentDrafts[promptDraftKey] ?? EMPTY_ATTACHMENTS;
+  const writeAttachments = useCallback((key: string, updater: React.SetStateAction<PendingAttachment[]>) => {
+    setAttachmentDrafts((prev) => {
+      const current = prev[key] ?? EMPTY_ATTACHMENTS;
+      const next = typeof updater === "function" ? updater(current) : updater;
+      if (next === current) return prev;
+      if (next.length === 0) {
+        if (!(key in prev)) return prev;
+        const copy = { ...prev };
+        delete copy[key];
+        return copy;
+      }
+      return { ...prev, [key]: next };
+    });
+  }, []);
+  const setAttachments = useCallback(
+    (updater: React.SetStateAction<PendingAttachment[]>) => writeAttachments(promptDraftKey, updater),
+    [writeAttachments, promptDraftKey]
+  );
   const [attaching, setAttaching] = useState(false);
   const chat = useChat(ws.connState === "open");
   const collab = useCollab(ws.connState === "open");
@@ -445,6 +471,8 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
       setPrompt((prev) => (prev.trim() ? `${prev.trim()}\n\n${snippet}` : snippet));
       if (payload.screenshotDataUrl && ws.connState === "open") {
         setAttaching(true);
+        // 上传回来时可能已经切走会话：固定写回调开始的会话草稿键
+        const targetKey = promptDraftKey;
         void ws
           .uploadAttachment({
             name: `browser-annotation-${Date.now()}.png`,
@@ -452,7 +480,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
             data: payload.screenshotDataUrl
           })
           .then((info) => {
-            setAttachments((prev) => [...prev, { id: info.id, name: info.name, dataURL: payload.screenshotDataUrl! }]);
+            writeAttachments(targetKey, (prev) => [...prev, { id: info.id, name: info.name, dataURL: payload.screenshotDataUrl! }]);
           })
           .catch(() => undefined)
           .finally(() => setAttaching(false));
@@ -460,7 +488,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
     };
     window.addEventListener(BROWSER_ANNOTATE_EVENT, onAnnotate);
     return () => window.removeEventListener(BROWSER_ANNOTATE_EVENT, onAnnotate);
-  }, [ws]);
+  }, [ws, writeAttachments, promptDraftKey]);
 
   // 全局快捷键（可在设置页重绑定）：⌘, 打开设置；⌘N 新建任务；⌘⇧P 显示 / 隐藏宠物
   useShortcuts({
@@ -485,6 +513,8 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
     async (files: File[]) => {
       setAttaching(true);
       setSubmitError(null);
+      // 读取上传是异步的：先固定目标会话草稿键，避免期间切走会话后图片落到别的对话里
+      const targetKey = promptDraftKey;
       try {
         for (const file of files.slice(0, 4)) {
           const dataURL = await new Promise<string>((resolve, reject) => {
@@ -494,7 +524,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
             reader.readAsDataURL(file);
           });
           const info = await ws.uploadAttachment({ name: file.name, mimeType: file.type, data: dataURL });
-          setAttachments((prev) => [...prev, { id: info.id, name: info.name, dataURL }]);
+          writeAttachments(targetKey, (prev) => [...prev, { id: info.id, name: info.name, dataURL }]);
         }
       } catch (err) {
         setSubmitError(err instanceof Error ? err.message : String(err));
@@ -502,7 +532,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
         setAttaching(false);
       }
     },
-    [ws]
+    [ws, writeAttachments, promptDraftKey]
   );
 
   const handleWorkspaceChange = (v: string) => {
@@ -599,7 +629,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
     } finally {
       setSubmitting(false);
     }
-  }, [prompt, attachments, submitting, selectedTask, effectiveWorkspace, extraRoots, expertId, turnBotId, turnSkillIds, collab.bots, ws, modelId, isolation]);
+  }, [prompt, attachments, submitting, selectedTask, effectiveWorkspace, extraRoots, expertId, turnBotId, turnSkillIds, collab.bots, ws, modelId, isolation, setAttachments]);
 
   /** 编辑器「AI 改写」：把选中代码 + 指令派发成任务，模型走任务输入框同一份模型池 */
   const handleEditorEdit = useCallback(

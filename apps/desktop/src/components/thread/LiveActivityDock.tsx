@@ -17,7 +17,7 @@ import {
   Terminal,
   Wrench
 } from "lucide-react";
-import { isSystemNodeId, type NodeState, type TaskDetail, type TaskSummary } from "../../lib/workspace-types";
+import { isSystemNodeId, type NodeState, type TaskDetail, type TaskSummary, type TimelineItem } from "../../lib/workspace-types";
 import { classifyToolLabel, formatDuration, shortenTarget, type ToolCategory, type ToolStep } from "./activity-model";
 import { useNow } from "./ThreadPrimitives";
 
@@ -44,6 +44,8 @@ interface DockToolEntry {
 export interface LiveActivityDockProps {
   task: TaskSummary;
   detail: TaskDetail | undefined;
+  /** 仅当前一轮的时间线：本轮没用到的操作不再残留显示 */
+  items?: TimelineItem[];
   onOpenChanges: () => void;
   onOpenVisual: (nodeId?: string) => void;
 }
@@ -54,7 +56,7 @@ export interface LiveActivityDockProps {
  * - 收起态：单行极简展示当前正在执行或最近编辑的文件（如「✎ 已编辑 agent-model-smoke.mjs」）；
  * - 展开态：展示多步骤任务清单 + 实时文件编辑/命令列表，并支持直达变更 Diff 或编程视图。
  */
-export function LiveActivityDock({ task, detail, onOpenChanges, onOpenVisual }: LiveActivityDockProps) {
+export function LiveActivityDock({ task, detail, items, onOpenChanges, onOpenVisual }: LiveActivityDockProps) {
   const [expanded, setExpanded] = useState(false);
   const listRef = useRef<HTMLDivElement>(null);
 
@@ -65,20 +67,22 @@ export function LiveActivityDock({ task, detail, onOpenChanges, onOpenVisual }: 
     if (!detail) return [];
     const seen = new Set<string>();
     const list: NodeState[] = [];
-    for (const item of detail.items) {
+    for (const item of items ?? detail.items) {
       if (item.kind !== "node" || seen.has(item.nodeId)) continue;
       const node = detail.nodes[item.nodeId];
       if (!node || isSystemNodeId(node.nodeId)) continue;
       seen.add(node.nodeId);
       list.push(node);
     }
+    // 限定本轮时不回退到全局节点表，否则上一轮的节点会重新冒出来
+    if (items) return list;
     for (const node of Object.values(detail.nodes)) {
       if (seen.has(node.nodeId) || isSystemNodeId(node.nodeId)) continue;
       seen.add(node.nodeId);
       list.push(node);
     }
     return list;
-  }, [detail]);
+  }, [detail, items]);
 
   const tools = useMemo<DockToolEntry[]>(() => {
     const out: DockToolEntry[] = [];

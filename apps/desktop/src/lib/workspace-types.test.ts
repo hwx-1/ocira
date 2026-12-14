@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { applyTaskEvent, emptyDetail, getNodeResultText, isSystemNodeId, stripStatusBanners } from "./workspace-types";
+import { applyTaskEvent, emptyDetail, getNodeResultText, isSystemNodeId, stripStatusBanners, swarmForRound } from "./workspace-types";
 
 describe("workspace-types task timeline reducer", () => {
   it("keeps a single transient compaction state and clears it on resume or cancellation", () => {
@@ -143,6 +143,28 @@ describe("workspace-types task timeline reducer", () => {
     expect(detail.items.filter((item) => item.kind === "finished")).toEqual([
       { kind: "finished", status: "waiting_input" }, { kind: "finished", status: "completed" }
     ]);
+  });
+
+  it("only surfaces the swarm a new round actually used", () => {
+    let detail = emptyDetail(true);
+    detail = applyTaskEvent(detail, { seq: 1, type: "ephemeral.agent_created", agentId: "lead_1", name: "组长", role: "lead" });
+    detail = applyTaskEvent(detail, { seq: 2, type: "ephemeral.task_published", boardTaskId: "t1", title: "子任务", publisherAgentId: "lead_1" });
+    detail = applyTaskEvent(detail, { seq: 3, type: "ephemeral.swarm_destroyed", destroyedCount: 1 });
+    expect(swarmForRound(detail.swarm, 1)?.tasks.map((t) => t.id)).toEqual(["t1"]);
+    expect(swarmForRound(detail.swarm, 1)?.destroyed).toBe(true);
+
+    // 第二轮跟进没有再用多 Agent：本轮不出现协同卡片
+    detail = applyTaskEvent(detail, { seq: 4, type: "task.follow_up", prompt: "再补一句话", round: 2 });
+    expect(swarmForRound(detail.swarm, 2)).toBeUndefined();
+
+    // 第三轮真的用到了：只展示本轮新建的 Agent / 任务板
+    detail = applyTaskEvent(detail, { seq: 5, type: "task.follow_up", prompt: "再并发查一次", round: 3 });
+    detail = applyTaskEvent(detail, { seq: 6, type: "ephemeral.agent_created", agentId: "lead_2", name: "组长二", role: "lead" });
+    detail = applyTaskEvent(detail, { seq: 7, type: "ephemeral.task_published", boardTaskId: "t2", title: "新子任务", publisherAgentId: "lead_2" });
+    expect(swarmForRound(detail.swarm, 3)?.agents.map((a) => a.id)).toEqual(["lead_2"]);
+    expect(swarmForRound(detail.swarm, 3)?.tasks.map((t) => t.id)).toEqual(["t2"]);
+    expect(swarmForRound(detail.swarm, 3)?.destroyed).toBe(false);
+    expect(swarmForRound(detail.swarm, 2)).toBeUndefined();
   });
 
   it("settles lingering running nodes when task.finished arrives", () => {

@@ -36,6 +36,15 @@ import { COMPACTING_LABEL, ThinkingRow, WorkingIndicator } from "./thread/Thread
 import { WaitingQueueBar } from "./thread/WaitingQueueBar";
 import { clearDraft, loadDraft, saveDraft } from "../lib/draft-store";
 
+/** 输入框里待发送的图片草稿（dataURL 直接用于缩略图与发送） */
+interface ImageDraft {
+  name: string;
+  dataURL: string;
+}
+
+/** 空数组常量：避免每次渲染都新建引用，保证「无图片」判断稳定 */
+const EMPTY_IMAGES: ImageDraft[] = [];
+
 interface ChatViewProps {
   chat: ReturnType<typeof useChat>;
   models: LogicalModel[];
@@ -424,7 +433,30 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
   useEffect(() => {
     setDraftState(loadDraft(draftKey));
   }, [draftKey]);
-  const [images, setImages] = useState<{ name: string; dataURL: string }[]>([]);
+  /**
+   * 待发送图片按会话草稿隔离（与文本草稿共用 draftKey）：
+   * 在新对话上传的图片不会串到老对话的输入框；切回原会话仍能看到自己未发送的图片。
+   */
+  const [imageDrafts, setImageDrafts] = useState<Record<string, ImageDraft[]>>({});
+  const images = imageDrafts[draftKey] ?? EMPTY_IMAGES;
+  const writeImages = React.useCallback((key: string, updater: React.SetStateAction<ImageDraft[]>) => {
+    setImageDrafts((prev) => {
+      const current = prev[key] ?? EMPTY_IMAGES;
+      const next = typeof updater === "function" ? updater(current) : updater;
+      if (next === current) return prev;
+      if (next.length === 0) {
+        if (!(key in prev)) return prev;
+        const copy = { ...prev };
+        delete copy[key];
+        return copy;
+      }
+      return { ...prev, [key]: next };
+    });
+  }, []);
+  const setImages = React.useCallback(
+    (updater: React.SetStateAction<ImageDraft[]>) => writeImages(draftKey, updater),
+    [writeImages, draftKey]
+  );
   const [modelId, setModelId] = useState("");
   const [switchingModel, setSwitchingModel] = useState(false);
   const [modelChangeError, setModelChangeError] = useState<string | null>(null);
@@ -543,10 +575,14 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
 
   const attachFiles = async (files: File[]) => {
     if (taskMode || composerDisabled) return;
-    const picked = files.filter((f) => f.type.startsWith("image/")).slice(0, 4 - images.length);
+    // 读取是异步的：先固定目标会话草稿键，避免解析期间切走会话后图片落到别的对话里
+    const targetKey = draftKey;
+    const picked = files
+      .filter((f) => f.type.startsWith("image/"))
+      .slice(0, Math.max(0, 4 - (imageDrafts[targetKey] ?? EMPTY_IMAGES).length));
     for (const f of picked) {
       const dataURL = await readAsDataURL(f);
-      setImages((prev) => [...prev, { name: f.name, dataURL }]);
+      writeImages(targetKey, (prev) => [...prev, { name: f.name, dataURL }]);
     }
   };
 
@@ -690,6 +726,8 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
           onClick={() => {
             cloud.closeConversation();
             chat.newSession();
+            // 全新会话不继承上一个「新对话」草稿里未发送的图片
+            writeImages("chat:new", []);
             setBoundExpertId("");
             setTurnBotId("");
             setTurnSkillIds([]);
