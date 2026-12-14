@@ -540,6 +540,10 @@ struct BrowserOptions {
     /// 允许的域名（留空 = 不限制）；命中黑名单优先拦截
     allowed_domains: Vec<String>,
     blocked_domains: Vec<String>,
+    /// 与前端 EngineSettings.browser 的 `enableJavaScript` 对齐：`rename_all = "camelCase"`
+    /// 只会生成 `enableJavascript`，大小写不一致会让 browser_open 整个反序列化失败。
+    /// 同时兼容旧字段名，避免已发布的旧前端直接不可用。
+    #[serde(rename = "enableJavaScript", alias = "enableJavascript")]
     enable_javascript: bool,
     allow_downloads: bool,
     allow_popups: bool,
@@ -979,4 +983,43 @@ pub fn run() {
         }
         _ => {}
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn browser_options_accept_frontend_enable_javascript_casing() {
+        // 前端 EngineSettings.browser 用 enableJavaScript；serde 的 camelCase 默认会变成
+        // enableJavascript，字段对不上时 browser_open 会整体报 missing field 而打不开内置浏览器。
+        let options: BrowserOptions = serde_json::from_value(serde_json::json!({
+            "allowedDomains": [],
+            "blockedDomains": ["ads.example.com"],
+            "enableJavaScript": true,
+            "allowDownloads": false,
+            "allowPopups": true,
+            "downloadDir": "",
+        }))
+        .expect("前端设置字段应能反序列化为 BrowserOptions");
+
+        assert!(options.enable_javascript);
+        assert!(options.allow_popups);
+        assert_eq!(options.blocked_domains.len(), 1);
+    }
+
+    #[test]
+    fn browser_options_accept_legacy_enable_javascript_casing() {
+        let options: BrowserOptions = serde_json::from_value(serde_json::json!({
+            "allowedDomains": [],
+            "blockedDomains": [],
+            "enableJavascript": false,
+            "allowDownloads": true,
+            "allowPopups": false,
+        }))
+        .expect("旧字段名应继续兼容");
+
+        assert!(!options.enable_javascript);
+        assert!(options.allow_downloads);
+    }
 }

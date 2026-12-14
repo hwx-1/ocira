@@ -313,6 +313,8 @@ export function ChangesWorkspace(props: ChangesWorkspaceProps) {
     : 0;
   const discardAll = discardPaths?.length === files.length;
   const branch = c.changes?.branch ?? c.status?.branch;
+  const branchLabel = props.worktree?.branch ?? branch ?? "读取中…";
+  const baseRefLabel = props.worktree?.baseRef ?? source?.baseRef ?? "HEAD";
 
   const openFullReview = () => {
     if (!source) return;
@@ -360,6 +362,15 @@ export function ChangesWorkspace(props: ChangesWorkspaceProps) {
         <span className="min-w-0 flex-1 truncate">
           {query ? `${rows.filter((row) => row.node.kind === "file").length} 个匹配文件` : `已更改 ${files.length} 个文件`}
         </span>
+        {props.compact && c.isWorktree && (
+          <span
+            className="shrink-0 font-code text-[10px] tabular-nums text-fg-faint"
+            title={`${files.length} 个文件，+${totalAdditions} −${totalDeletions}`}
+          >
+            <span className="text-green">+{totalAdditions}</span>
+            <span className="ml-1 text-red">−{totalDeletions}</span>
+          </span>
+        )}
         {!c.isWorktree && (
           <button
             type="button"
@@ -398,22 +409,24 @@ export function ChangesWorkspace(props: ChangesWorkspaceProps) {
           return (
             <div
               key={`f:${node.path}`}
-              className={`change-file-row group relative flex h-[28px] cursor-pointer items-center gap-1.5 pr-1.5 text-[12px] ${active ? "bg-active text-fg" : "text-fg-muted hover:bg-hover"}`}
+              className={`change-file-row group relative flex h-[28px] cursor-pointer items-center gap-1.5 pr-1.5 text-[12px] ${c.isWorktree ? "" : "has-file-actions"} ${active ? "bg-active text-fg" : "text-fg-muted hover:bg-hover"}`}
               style={{ paddingLeft: 8 + depth * 13 + 15 }}
               onClick={() => selectFile(file)}
               title={`${file.oldPath ? `${file.oldPath} → ` : ""}${file.path}`}
             >
               <span className={`w-3.5 shrink-0 text-center font-code text-[11px] ${TONE_CLASS[tone]}`}>{status}</span>
               <span className={`min-w-0 flex-1 truncate ${seen ? "opacity-65" : ""}`}>{node.name}</span>
-              {(file.additions || file.deletions) && (
-                <span className="flex shrink-0 items-center gap-1 font-code text-[9.5px]">
-                  {file.additions ? <span className="text-green">+{file.additions}</span> : null}
-                  {file.deletions ? <span className="text-red">−{file.deletions}</span> : null}
-                </span>
-              )}
-              {seen && <Check size={11} className="shrink-0 text-fg-faint" />}
+              <span className="change-file-stats flex shrink-0 items-center gap-1">
+                {(file.additions || file.deletions) && (
+                  <span className="flex items-center gap-1 font-code text-[9.5px]">
+                    {file.additions ? <span className="text-green">+{file.additions}</span> : null}
+                    {file.deletions ? <span className="text-red">−{file.deletions}</span> : null}
+                  </span>
+                )}
+                {seen && <Check size={11} className="shrink-0 text-fg-faint" />}
+              </span>
               {!c.isWorktree && (
-                <div className="change-file-actions absolute right-1 flex items-center gap-0.5 rounded bg-surface/95 pl-1 shadow-sm">
+                <div className="change-file-actions absolute right-1 top-1/2 flex -translate-y-1/2 items-center gap-0.5 rounded bg-surface/95 pl-1 shadow-sm">
                   <button
                     type="button"
                     className="rounded p-0.5 text-fg-muted hover:text-fg"
@@ -469,22 +482,27 @@ export function ChangesWorkspace(props: ChangesWorkspaceProps) {
   return (
     <div className={`relative flex h-full min-h-0 min-w-0 flex-col bg-surface ${props.compact ? "text-xs" : ""}`}>
       <div className="flex min-h-[42px] shrink-0 flex-wrap items-center gap-x-2 gap-y-1.5 border-b border-line px-3 py-1.5">
-        <div className="flex min-w-0 flex-1 items-center gap-1.5 text-[12px]">
+        {/* 左区：仓库 / 分支 / 基线。窄面板里必须截断并裁剪溢出，
+            否则「相对基线 <sha>」会盖到右侧统计与「应用 / 丢弃」按钮上。 */}
+        <div className="flex min-w-[140px] flex-1 items-center gap-1.5 overflow-hidden text-[12px]">
           <GitCompareArrows size={14} className="shrink-0 text-fg-muted" />
-          {props.repositoryPicker}
+          {props.repositoryPicker ? <div className="min-w-0 shrink [&>select]:w-full [&>select]:min-w-0">{props.repositoryPicker}</div> : null}
           <span className="flex min-w-0 items-center gap-1 font-code text-fg">
             <GitBranch size={12} className="shrink-0 text-fg-muted" />
-            <span className={`${props.compact ? "max-w-[96px]" : "max-w-[180px]"} truncate`}>
-              {props.worktree?.branch ?? branch ?? "读取中…"}
+            <span className={`min-w-0 truncate ${props.compact ? "max-w-[88px]" : "max-w-[180px]"}`} title={branchLabel}>
+              {branchLabel}
             </span>
           </span>
           {c.isWorktree ? (
-            <span className="shrink-0 rounded-full bg-active px-2 py-0.5 text-[10.5px] whitespace-nowrap text-fg-muted">
-              相对基线 {props.worktree?.baseRef ?? source?.baseRef ?? "HEAD"}
+            <span
+              className={`min-w-0 shrink truncate rounded-full bg-active px-2 py-0.5 text-[10.5px] text-fg-muted ${props.compact ? "max-w-[132px]" : "max-w-[240px]"}`}
+              title={`相对基线 ${baseRefLabel}`}
+            >
+              相对基线 {baseRefLabel}
             </span>
           ) : (
             <select
-              className="max-w-[110px] shrink-0 rounded-md border border-line bg-surface px-1.5 py-0.5 text-[11px] text-fg-muted outline-none"
+              className="min-w-0 max-w-[110px] shrink rounded-md border border-line bg-surface px-1.5 py-0.5 text-[11px] text-fg-muted outline-none"
               value={c.scope}
               onChange={(event) => c.setScope(event.target.value as "working" | "staged")}
               title="变更范围"
@@ -494,11 +512,17 @@ export function ChangesWorkspace(props: ChangesWorkspaceProps) {
             </select>
           )}
         </div>
-        <span className="inline-flex shrink-0 items-center gap-1 text-[11.5px] whitespace-nowrap tabular-nums text-fg-faint">
-          <span>{files.length} 文件</span>
-          <span className="text-green">+{totalAdditions}</span>
-          <span className="text-red">−{totalDeletions}</span>
-        </span>
+        {/* Dock 紧凑且是 worktree 时（基线标签 + 应用/丢弃 已占满），总数移到文件树头部 */}
+        {(!props.compact || !c.isWorktree) && (
+          <span
+            className="inline-flex shrink-0 items-center gap-1 text-[11.5px] whitespace-nowrap tabular-nums text-fg-faint"
+            title={`${files.length} 个文件，+${totalAdditions} −${totalDeletions}`}
+          >
+            <span>{files.length} 文件</span>
+            <span className="text-green">+{totalAdditions}</span>
+            <span className="text-red">−{totalDeletions}</span>
+          </span>
+        )}
         {viewedCount > 0 && !props.compact && (
           <span className="hidden shrink-0 text-[10.5px] whitespace-nowrap text-fg-faint md:inline">已看 {viewedCount}/{files.length}</span>
         )}

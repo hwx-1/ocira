@@ -83,7 +83,7 @@ export function GitPanel({ connected, projects, tasks, selectedTaskId, onFollowU
       } : undefined}
       repositoryPicker={
         <select
-          className="h-7 max-w-[190px] shrink-0 rounded-md border border-line bg-surface px-1.5 text-[11.5px] text-fg outline-none focus:border-amber-border"
+          className="h-7 w-[190px] min-w-0 max-w-[190px] rounded-md border border-line bg-surface px-1.5 text-[11.5px] text-fg outline-none focus:border-amber-border"
           value={path}
           onChange={(event) => setPath(event.target.value)}
           title="选择仓库或任务工作树"

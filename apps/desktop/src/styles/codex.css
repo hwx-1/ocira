@@ -2563,12 +2563,21 @@ button {
   background: color-mix(in srgb, var(--amber) 22%, transparent);
   cursor: pointer;
 }
+.change-file-stats {
+  transition: opacity 120ms ease;
+}
 .change-file-row:hover .change-file-actions {
   opacity: 1;
+}
+/* 悬停时让出位置给 +/−（暂存、丢弃）按钮，避免文字和按钮叠在一起；
+   只在真正有操作按钮的行生效，worktree 模式仍然显示 +N/−N。 */
+.change-file-row.has-file-actions:hover .change-file-stats {
+  opacity: 0;
 }
 .change-file-actions {
   opacity: 0;
 }
 @media (max-width: 1100px) {
   .change-file-actions { opacity: 1; }
+  .change-file-row.has-file-actions .change-file-stats { opacity: 0; }
 }
