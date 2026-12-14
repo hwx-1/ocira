@@ -51,6 +51,20 @@ export function takeNextChatSend(queue: QueuedChatSend[]): {
   return { next, rest };
 }
 
+/**
+ * 本轮收敛后是否可以立刻发送等待队列里的消息。
+ *
+ * 正常结束与用户手动点停止一视同仁：只要不在生成中、没在加载历史、通道就绪就立刻发，
+ * 不再为「停止」额外等待（排队消息不会因为点过停止而被丢弃或延迟）。
+ */
+export function canFlushChatQueue(state: {
+  streaming: boolean;
+  loadingHistory: boolean;
+  ready: boolean;
+}): boolean {
+  return !state.streaming && !state.loadingHistory && state.ready;
+}
+
 /** 从队列中移除指定条目（用户手动撤回等待中的消息）。 */
 export function removeChatSend(queue: QueuedChatSend[], id: string): QueuedChatSend[] {
   return queue.filter((item) => item.id !== id);

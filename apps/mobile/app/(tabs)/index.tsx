@@ -57,6 +57,7 @@ import { HistoryImage } from "@/components/HistoryImage";
 import { Appear, Banner, Button, PressableScale, Screen, Sheet, StatusDot } from "@/components/ui";
 import { ensureUploadedImages, type PickedImage } from "@/lib/attachments";
 import {
+  canFlushChatQueue,
   createQueuedChatSend,
   enqueueChatSend,
   queuedChatSendLabel,
@@ -111,8 +112,6 @@ function mergeMessagePages(older: ChatMessage[], current: ChatMessage[]): ChatMe
 
 const DEFAULT_MODEL_ID = "deepseek-v4.1-flash";
 const LAST_CHAT_MODEL_PREF = "last-chat-model-id";
-/** 停止后等本轮请求真正收敛再放行等待队列，给云端留出把已生成内容落库的时间 */
-const STOP_QUEUE_GRACE_MS = 400;
 /** 桌面对话取消的兜底超时：daemon 未及时回 chat.done 时也要收敛 streaming */
 const CANCEL_WATCHDOG_MS = 1500;
 
@@ -166,9 +165,7 @@ export default function HomeChatScreen() {
   const [chatImages, setChatImages] = useState<PickedImage[]>([]);
   const [chatFiles, setChatFiles] = useState<PickedFile[]>([]);
   const [streaming, setStreaming] = useState(false);
-  /** 用户点了停止：本轮真正收敛前先不把等待队列发出去，避免和正在取消的 turn 抢同一会话 */
-  const [stopHold, setStopHold] = useState(false);
-  /** 对话进行中按回车/发送排队的消息，本轮回复结束后按 FIFO 自动发送 */
+  /** 对话进行中按回车/发送排队的消息，本轮回复结束（含用户手动停止）后立刻按 FIFO 发送 */
   const [queuedSends, setQueuedSends] = useState<QueuedChatSend[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [modelId, setModelId] = useState("");
@@ -510,7 +507,6 @@ export default function HomeChatScreen() {
       desktopAssistantIdRef.current = null;
     }
     setStreaming(false);
-    setStopHold(false);
     setError(null);
     setHasOlderMessages(false);
     setOlderCursor(null);
@@ -619,13 +615,12 @@ export default function HomeChatScreen() {
   /**
    * 停止只打断「这一轮生成」：
    * - 对话记录与 AI 已生成的内容（包括打字机缓冲里没渲染完的增量）全部保留；
-   * - 等待队列也保留，等本轮真正收敛后再继续按 FIFO 自动发送。
+   * - 等待队列也保留，本轮收敛（streaming 转 false）后立刻发送队首消息，不再另外等待。
    */
   const stop = useCallback(() => {
     flushTypewriter();
     pendingDesktopSendRef.current = false;
     earlyDesktopEventsRef.current = [];
-    setStopHold(true);
     const desktopChatId = desktopChatIdRef.current;
     if (desktopChatId) {
       // 桌面对话：保留 desktopChatIdRef，等 daemon 的 chat.done(cancelled) 回来再收敛 streaming
@@ -671,7 +666,6 @@ export default function HomeChatScreen() {
     setDesktopSessionId(null);
     setLoadingHistory(false);
     setStreaming(false);
-    setStopHold(false);
     setMessages([]);
     setInput("");
     setChatImages([]);
@@ -917,14 +911,8 @@ export default function HomeChatScreen() {
   /** 是否允许「对话进行中按回车排队」：桌面任务模式下 streaming 只是一瞬的创建态，不排队 */
   const queueingAllowed = !(target === "desktop" && desktopMode === "task");
   const composerReady = target === "cloud" ? Boolean(modelId) : Boolean(active && peerOnline);
-  const queueFlushReady = !streaming && !stopHold && !loadingHistory && composerReady;
-
-  // 停止后：等本轮真正收敛（streaming 转 false）再等一小段时间，随后放行等待队列
-  useEffect(() => {
-    if (!stopHold || streaming) return;
-    const timer = setTimeout(() => setStopHold(false), STOP_QUEUE_GRACE_MS);
-    return () => clearTimeout(timer);
-  }, [stopHold, streaming]);
+  // 本轮一收敛（正常结束或用户点停止）就立刻放行等待队列，不做额外延迟
+  const queueFlushReady = canFlushChatQueue({ streaming, loadingHistory, ready: composerReady });
 
   useEffect(
     () => () => {
@@ -933,7 +921,7 @@ export default function HomeChatScreen() {
     []
   );
 
-  // 本轮回复结束后，按 FIFO 自动发送等待队列里的下一条消息（停止需用户手动点按钮）
+  // 本轮回复结束（含用户手动停止）后立刻按 FIFO 发送等待队列里的下一条消息；停止按钮只由用户手动点击触发
   useEffect(() => {
     if (!queueFlushReady) return;
     const { next, rest } = takeNextChatSend(queuedSendsRef.current);

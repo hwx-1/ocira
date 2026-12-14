@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  canFlushChatQueue,
   createQueuedChatSend,
   enqueueChatSend,
   queuedChatSendLabel,
@@ -80,6 +81,15 @@ test("removeChatSend drops only the requested entry", () => {
   const rest = removeChatSend(queue, first.id);
   assert.deepEqual(rest.map((item) => item.text), ["第二条"]);
   assert.equal(queue.length, 2);
+});
+
+test("canFlushChatQueue flushes right after the turn settles (stop included)", () => {
+  // 本轮刚结束（含用户点停止）：立刻放行排队消息，不做额外等待
+  assert.equal(canFlushChatQueue({ streaming: false, loadingHistory: false, ready: true }), true);
+  // 仍在生成中 / 正在拉历史 / 通道未就绪（无模型或桌面端离线）：先不动队列
+  assert.equal(canFlushChatQueue({ streaming: true, loadingHistory: false, ready: true }), false);
+  assert.equal(canFlushChatQueue({ streaming: false, loadingHistory: true, ready: true }), false);
+  assert.equal(canFlushChatQueue({ streaming: false, loadingHistory: false, ready: false }), false);
 });
 
 test("queuedChatSendLabel falls back to attachment description", () => {
