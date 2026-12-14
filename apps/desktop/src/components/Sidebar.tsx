@@ -217,7 +217,7 @@ export function Sidebar(props: SidebarProps) {
 
   return (
     <aside
-      className="flex h-full w-[264px] shrink-0 flex-col bg-sidebar px-2.5 pt-2.5 pb-2 select-none max-[980px]:w-[216px]"
+      className="flex h-full w-[var(--sidebar-w)] shrink-0 flex-col bg-sidebar px-2.5 pt-2.5 pb-2 select-none"
       // macOS 悬浮标题栏：红绿灯浮在侧栏左上角，顶部留出安全高度；空白处按住可拖动窗口
       data-titlebar-inset="sidebar"
       data-tauri-drag-region
@@ -494,6 +494,16 @@ export function Sidebar(props: SidebarProps) {
           <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${connState === "open" ? "bg-green" : "bg-red"}`} />
           <span className="min-w-0 truncate">{connState === "open" ? t("nav.engineOnline") : t("nav.engineOffline")}</span>
         </div>
+        {/* 检查更新：外置按钮（不再藏在账户菜单里），点击直接检查并推出更新卡片 */}
+        <button
+          type="button"
+          className="mb-1 flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[12.5px] text-fg-muted hover:bg-hover hover:text-fg"
+          title={t("nav.checkUpdateHint")}
+          onClick={() => window.dispatchEvent(new CustomEvent("myagent:check-update"))}
+        >
+          <RefreshCw size={13} className="shrink-0" />
+          <span className="min-w-0 flex-1 truncate">{t("nav.checkUpdate")}</span>
+        </button>
         <div className="relative" ref={accountWrapRef}>
           {accountMenuOpen && (
             <div
@@ -525,18 +535,6 @@ export function Sidebar(props: SidebarProps) {
               >
                 <Settings size={14} className="shrink-0 text-fg-muted" />
                 <span>{t("nav.settings")}</span>
-              </button>
-              <button
-                type="button"
-                role="menuitem"
-                className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[12.5px] text-fg hover:bg-hover"
-                onClick={() => {
-                  setAccountMenuOpen(false);
-                  window.dispatchEvent(new CustomEvent("myagent:check-update"));
-                }}
-              >
-                <RefreshCw size={14} className="shrink-0 text-fg-muted" />
-                <span>{t("nav.checkUpdate")}</span>
               </button>
               <div className="my-1" />
               <button

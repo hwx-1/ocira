@@ -403,7 +403,7 @@ export default function TaskDetailScreen() {
 
   const confirmCancel = () => {
     if (!task) return;
-    Alert.alert("停止任务", "确定停止当前任务吗？正在执行的步骤会被中断，排队中的普通追问会清空。", [
+    Alert.alert("停止任务", "确定停止当前任务吗？正在执行的步骤会被中断，排队中的追问会在停止后立即发送。", [
       { text: "继续运行", style: "cancel" },
       {
         text: "停止任务",

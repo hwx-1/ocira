@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
-import { ArrowDown, Cloud, Cpu, Loader2, Play, RefreshCw, Square } from "lucide-react";
+import { ArrowDown, Cloud, Cpu, Loader2, Play, RefreshCw, Square, X } from "lucide-react";
 import type { CloudAttachmentView } from "@myagent/protocol-sdk";
 import type { CloudModel } from "@/lib/cloud-ai";
 import type { SendShortcutPref } from "@/lib/prefs";
@@ -70,6 +70,8 @@ export function ChatWorkspace({
     handleSubmit,
     isLoading,
     stop,
+    queuedMessages,
+    removeQueuedMessage,
     error,
     reload,
     activeConversation,
@@ -309,6 +311,28 @@ export function ChatWorkspace({
         className="mx-auto w-full max-w-3xl px-4 pb-4"
       >
         <div className="rounded-2xl border border-input bg-background p-2 shadow-popover focus-within:ring-2 focus-within:ring-ring">
+          {queuedMessages.length > 0 && (
+            <div className="mb-1.5 space-y-1 rounded-xl border border-border bg-surface px-2 py-1.5">
+              <p className="text-[11px] text-muted-foreground">等待发送 · 本轮结束后自动发出（点停止会立即发出）</p>
+              {queuedMessages.map((item, index) => (
+                <div key={item.id} className="flex items-center gap-2 text-caption text-foreground-secondary">
+                  <span className="shrink-0 font-mono text-[10px] text-muted-foreground">{index + 1}</span>
+                  <span className="min-w-0 flex-1 truncate" title={item.text}>
+                    {item.text}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => removeQueuedMessage(item.id)}
+                    aria-label="撤回等待中的消息"
+                    title="撤回等待中的消息"
+                    className="shrink-0 rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
           <textarea
             ref={composerRef}
             value={input}
@@ -319,17 +343,24 @@ export function ChatWorkspace({
                 sendShortcut === "enter" ? !e.shiftKey : Boolean(e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey;
               if (!shouldSend) return;
               e.preventDefault();
-              if (!isLoading && input.trim()) formRef.current?.requestSubmit();
+              // 回复进行中回车不打断本轮，而是进入等待队列（与桌面端 / 移动端一致）
+              if (input.trim()) formRef.current?.requestSubmit();
             }}
             rows={1}
-            placeholder="输入对话内容..."
+            placeholder={isLoading ? "回复中：输入内容后按回车加入等待队列" : "输入对话内容..."}
             aria-label="对话输入框"
             className="w-full resize-none bg-transparent px-2 py-1.5 text-sm leading-6 text-foreground placeholder:text-muted-foreground focus:outline-none"
           />
           <div className="flex items-center justify-between gap-2 px-1 pt-1">
             <ModelPicker models={models} selectedModel={selectedModel} onSelect={onModelChange} />
             {isLoading ? (
-              <Button type="button" variant="outline" onClick={() => stop()} className="gap-1.5">
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => stop()}
+                title={queuedMessages.length > 0 ? "停止本轮并立即发送等待中的消息" : "停止生成"}
+                className="gap-1.5"
+              >
                 <Square className="h-3.5 w-3.5" />
                 停止
               </Button>
@@ -346,7 +377,11 @@ export function ChatWorkspace({
           </div>
         </div>
         <p className="mt-1.5 text-center text-caption text-muted-foreground">
-          {sendShortcut === "enter" ? "Enter 发送 · Shift + Enter 换行" : "⌘ / Ctrl + Enter 发送 · Enter 换行"}
+          {isLoading
+            ? "回复中：回车加入等待队列 · 点停止立即发送等待消息"
+            : sendShortcut === "enter"
+              ? "Enter 发送 · Shift + Enter 换行"
+              : "⌘ / Ctrl + Enter 发送 · Enter 换行"}
         </p>
       </form>
     </div>

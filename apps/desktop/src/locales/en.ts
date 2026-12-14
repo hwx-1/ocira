@@ -846,5 +846,20 @@ export const en: Record<string, string> = {
   "task.cloudPending": "Pending upload: tasks {tasks}, events {events}",
   "task.cloudLastSuccess": "Last success: {time}",
   "task.cloudOpen": "View cloud history",
-  "task.cloudClose": "Close"
+  "task.cloudClose": "Close",
+
+  "nav.checkUpdateHint": "Check for updates now and show the update card when one is available",
+  "update.checking": "Checking for updates…",
+  "update.uptodate": "You're up to date",
+  "update.current": "Current v{version}",
+  "update.available": "New version v{version} available",
+  "update.download": "Download and install",
+  "update.downloading": "Downloading and installing v{version}…",
+  "update.ready": "v{version} installed",
+  "update.readyHint": "Restart to finish updating",
+  "update.restart": "Restart now",
+  "update.error": "Update check failed",
+  "update.error.network": "Couldn't reach the update server. Check your network or proxy and try again.",
+  "update.retry": "Retry",
+  "update.later": "Later"
 };
