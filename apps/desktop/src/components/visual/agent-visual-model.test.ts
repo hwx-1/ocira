@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { ExpertConfig } from "@myagent/protocol-sdk";
 import { applyTaskEvent, emptyDetail } from "../../lib/workspace-types";
-import { buildGroupVisualAgents, buildTaskVisualOverview, formatNodeDuration } from "./agent-visual-model";
+import { buildGroupVisualAgents, buildTaskVisualOverview, formatNodeDuration, nodeRoundOf } from "./agent-visual-model";
 import { formatActionLabel, formatAppLabel } from "./ComputerUseMiniWindow";
 
 const EXPERT_BASE = {
@@ -106,8 +106,9 @@ describe("agent-visual-model", () => {
 
     expect(overview.goalSummary).toBe("并行修复错误并补单测，最后跑验证");
     expect(overview.stages).toHaveLength(2);
-    expect(overview.stages[0].map((n) => n.nodeId)).toEqual(["step_1", "step_2"]);
-    expect(overview.stages[1].map((n) => n.nodeId)).toEqual(["step_3"]);
+    expect(overview.stages[0].nodes.map((n) => n.nodeId)).toEqual(["step_1", "step_2"]);
+    expect(overview.stages[1].nodes.map((n) => n.nodeId)).toEqual(["step_3"]);
+    expect(overview.rounds).toEqual([1]);
 
     expect(overview.edges).toHaveLength(2);
     expect(overview.edges.find((e) => e.from === "step_1")?.to).toBe("step_3");
@@ -146,8 +147,7 @@ describe("agent-visual-model", () => {
     expect(failedView.nodeMap.step_2.status).toBe("failed");
   });
 
-  it("filters out system orchestration nodes and flags planning state before plan arrives", () => {
-    let detail = emptyDetail(true);
+  it("filters out system orchestration nodes and flags planning state before plan arrives", () => {    let detail = emptyDetail(true);
     detail = applyTaskEvent(detail, {
       seq: 1,
       type: "dag.node_update",

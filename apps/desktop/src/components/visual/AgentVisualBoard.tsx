@@ -20,7 +20,8 @@ import {
   buildTaskVisualOverview,
   type AgentLane,
   type VisualEdge,
-  type VisualNodeItem
+  type VisualNodeItem,
+  type VisualStage
 } from "./agent-visual-model";
 import { TaskNodeDetailDrawer } from "./TaskNodeDetailDrawer";
 
@@ -126,10 +127,12 @@ export function AgentVisualBoard({
   const filteredStages = useMemo(
     () =>
       overview.stages
-        .map((stage) => stage.filter((n) => matchesFilter(n.status)))
-        .filter((stage) => stage.length > 0),
+        .map((stage) => ({ ...stage, nodes: stage.nodes.filter((n) => matchesFilter(n.status)) }))
+        .filter((stage) => stage.nodes.length > 0),
     [overview.stages, matchesFilter]
   );
+  // 存在多个对话轮次时，在阶段标题上标出所属轮次（最新轮次排在最前）
+  const showRoundLabel = overview.rounds.length > 1;
 
   const filteredAgents = useMemo(
     () =>
@@ -329,6 +332,7 @@ export function AgentVisualBoard({
               selectedNodeId={selectedNodeId}
               onSelectNode={(id) => setSelectedNodeId(id)}
               compact={compact}
+              showRoundLabel={showRoundLabel}
             />
           ) : (
             <AgentLanesBoard
@@ -360,19 +364,21 @@ export function AgentVisualBoard({
   );
 }
 
-/** 协作流程图画布：按拓扑阶段排布节点，用动态测量的 SVG 贝塞尔曲线连接依赖关系 */
+/** 协作流程图画布：按「轮次 + 拓扑阶段」排布节点（最新轮次在最前），用动态测量的 SVG 贝塞尔曲线连接依赖关系 */
 function DagGraphCanvas({
   stages,
   edges,
   selectedNodeId,
   onSelectNode,
-  compact
+  compact,
+  showRoundLabel
 }: {
-  stages: VisualNodeItem[][];
+  stages: VisualStage[];
   edges: VisualEdge[];
   selectedNodeId: string | null;
   onSelectNode: (nodeId: string) => void;
   compact: boolean;
+  showRoundLabel: boolean;
 }) {
   const canvasRef = useRef<HTMLDivElement>(null);
   const nodeRefs = useRef<Record<string, HTMLButtonElement | null>>({});
@@ -382,7 +388,7 @@ function DagGraphCanvas({
   const visibleIds = useMemo(() => {
     const set = new Set<string>();
     for (const st of stages) {
-      for (const item of st) set.add(item.nodeId);
+      for (const item of st.nodes) set.add(item.nodeId);
     }
     return set;
   }, [stages]);
@@ -474,13 +480,16 @@ function DagGraphCanvas({
         </svg>
       )}
 
-      {/* 阶段列 */}
+      {/* 阶段列：最新轮次在最前（最左），同一轮内按拓扑顺序递增 */}
       <div className={`relative z-10 flex items-start ${compact ? "gap-8" : "gap-12"}`}>
-        {stages.map((stageNodes, stageIdx) => (
-          <div key={stageIdx} className={`flex shrink-0 flex-col gap-3 ${compact ? "w-[236px]" : "w-[272px]"}`}>
+        {stages.map(({ round, indexInRound, nodes: stageNodes }, stageIdx) => (
+          <div
+            key={`${round}_${indexInRound}_${stageIdx}`}
+            className={`flex shrink-0 flex-col gap-3 ${compact ? "w-[236px]" : "w-[272px]"}`}
+          >
             <div className="flex items-center justify-between px-1">
               <span className="text-[11px] font-medium text-fg-faint">
-                阶段 {stageIdx + 1}
+                {showRoundLabel ? `第 ${round} 轮 · 阶段 ${indexInRound + 1}` : `阶段 ${indexInRound + 1}`}
                 {stageNodes.length > 1 ? ` · ${stageNodes.length} 并行` : ""}
               </span>
             </div>
