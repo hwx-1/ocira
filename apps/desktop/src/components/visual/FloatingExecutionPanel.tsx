@@ -29,7 +29,7 @@ export function FloatingExecutionPanel({
     <section
       aria-labelledby={titleId}
       data-execution-overlay
-      className={`absolute z-30 min-h-0 min-w-0 flex-col overflow-hidden rounded-2xl border border-line-strong bg-surface shadow-[0_14px_50px_rgba(0,0,0,0.19)] ${
+      className={`oc-popover absolute z-30 min-h-0 min-w-0 flex-col overflow-hidden rounded-2xl ${
         expanded
           ? "inset-2"
           : "top-2 right-2 h-[min(620px,88%)] w-[530px] max-w-[calc(100%-1rem)]"
@@ -40,7 +40,7 @@ export function FloatingExecutionPanel({
         onClose();
       }}
     >
-      <header className="flex h-10 shrink-0 items-center gap-2 border-b border-line bg-subtle/65 px-3">
+      <header className="flex h-10 shrink-0 items-center gap-2 bg-subtle/50 px-3">
         <span className="flex size-6 shrink-0 items-center justify-center rounded-lg bg-blue/12 text-blue">
           <Network size={13} aria-hidden />
         </span>

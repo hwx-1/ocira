@@ -88,7 +88,7 @@ export function HooksSection() {
       >
         {hooks.events.length === 0 && <div className="text-xs text-fg-faint">{t("hooks.empty")}</div>}
         {hooks.events.map((rule, index) => (
-          <div key={index} className="flex items-center gap-2 border-t border-line py-2 first:border-t-0">
+          <div key={index} className="flex items-center gap-2 py-2">
             <Select
               className="w-[116px] shrink-0"
               value={rule.event}

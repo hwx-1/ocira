@@ -28,7 +28,7 @@ const EMPTY_FILE: FileState = { data: null, loading: false, error: null };
 const POLL_MS = 4_000;
 
 function sourceKey(source: ChangesSource | null): string {
-  return source ? `${source.kind}:${source.cwd}:${source.baseRef ?? ""}` : "";
+  return source ? `${source.kind}:${source.cwd}:${source.baseRef ?? ""}:${source.taskId ?? ""}` : "";
 }
 
 /**
@@ -42,6 +42,7 @@ export function useRepoChanges(source: ChangesSource | null, active = true) {
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
   const [file, setFile] = useState<FileState>(EMPTY_FILE);
   const [revision, setRevision] = useState(0);
+  const [fileRetry, setFileRetry] = useState(0);
   const [actionBusy, setActionBusy] = useState<string | null>(null);
   const listSeq = useRef(0);
   const fileSeq = useRef(0);
@@ -58,6 +59,7 @@ export function useRepoChanges(source: ChangesSource | null, active = true) {
     setFile(EMPTY_FILE);
     setState({ status: null, changes: null, loading: false, error: null });
     setScope(source?.kind === "worktree" ? "base" : "working");
+    lastLoaded.current = 0;
     lastSignature.current = "";
     setRevision((n) => n + 1);
   }, [key]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -85,7 +87,7 @@ export function useRepoChanges(source: ChangesSource | null, active = true) {
       const signature = changes.files
         .map((file) => `${file.path}|${file.status}|${file.additions ?? 0}|${file.deletions ?? 0}`)
         .join("\n");
-      if (signature !== lastSignature.current) {
+      if (force || signature !== lastSignature.current) {
         lastSignature.current = signature;
         setRevision((n) => n + 1);
       }
@@ -95,7 +97,7 @@ export function useRepoChanges(source: ChangesSource | null, active = true) {
         return files[0]?.path ?? null;
       });
     } catch (err) {
-      if (seq !== listSeq.current) return;
+      if (seq !== listSeq.current || sourceKey(sourceRef.current) !== key) return;
       setState((prev) => ({
         ...prev,
         loading: false,
@@ -135,6 +137,7 @@ export function useRepoChanges(source: ChangesSource | null, active = true) {
   // 按需读取选中文件；列表刷新后 revision 变化会重新读取，保证 Agent 写入后 diff 不陈旧。
   useEffect(() => {
     const current = sourceRef.current;
+    if (!active) return;
     if (!current?.cwd || !selectedPath) {
       setFile(EMPTY_FILE);
       return;
@@ -149,17 +152,17 @@ export function useRepoChanges(source: ChangesSource | null, active = true) {
     daemonRpc
       .request<GitFileDiffResult>(method, params)
       .then((data) => {
-        if (seq !== fileSeq.current) return;
+        if (seq !== fileSeq.current || sourceKey(sourceRef.current) !== key) return;
         setFile({ data, loading: false, error: null });
       })
       .catch((err: unknown) => {
-        if (seq !== fileSeq.current) return;
+        if (seq !== fileSeq.current || sourceKey(sourceRef.current) !== key) return;
         setFile({ data: null, loading: false, error: err instanceof Error ? err.message : String(err) });
       });
     return () => {
-      // 不清 seq：下一次 effect 会递增；卸载后由 source 切换/组件卸载检查。
+      fileSeq.current++;
     };
-  }, [selectedPath, scope, revision, source?.cwd, source?.kind, source?.taskId]);
+  }, [selectedPath, scope, revision, key, fileRetry, active]);
 
   const operate = useCallback(async (method: "git.stage" | "git.unstage" | "git.discard", input: { paths?: string[]; all?: boolean }) => {
     const current = sourceRef.current;
@@ -187,6 +190,7 @@ export function useRepoChanges(source: ChangesSource | null, active = true) {
     setSelectedPath,
     refresh,
     revision,
+    retryFile: () => setFileRetry((n) => n + 1),
     actionBusy,
     operate,
     isWorktree: source?.kind === "worktree",

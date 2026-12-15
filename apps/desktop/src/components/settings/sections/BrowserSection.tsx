@@ -238,7 +238,7 @@ export function BrowserSection() {
         </Row>
 
         {historyOpen && (
-          <div className="border-b border-line py-3">
+          <div className="py-3">
             <div className="mb-2.5 flex items-center gap-2">
               <div className="relative flex-1">
                 <Search size={12} className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-fg-faint" />

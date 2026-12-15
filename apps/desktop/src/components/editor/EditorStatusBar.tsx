@@ -13,7 +13,7 @@ interface EditorStatusBarProps {
 /** 编辑器底部状态栏：语言 / 光标 / 模型 / 通知与错误 */
 export function EditorStatusBar({ language, cursor, hasFile, modelLabel, notice, error, onManageModels }: EditorStatusBarProps) {
   return (
-    <div className="flex h-6 shrink-0 items-center gap-3 border-t border-line bg-subtle px-3 text-[11px] text-fg-faint">
+    <div className="flex h-6 shrink-0 items-center gap-3 bg-subtle/60 px-3 text-[11px] text-fg-faint">
       <span>{hasFile ? language : "—"}</span>
       {hasFile && (
         <span>
@@ -34,7 +34,7 @@ export function EditorStatusBar({ language, cursor, hasFile, modelLabel, notice,
       )}
       <button
         type="button"
-        className="shrink-0 rounded px-1 hover:bg-hover hover:text-fg-muted"
+        className="oc-button oc-button--compact min-h-5 shrink-0 px-1 text-[11px]"
         onClick={onManageModels}
         title="改写所用模型（与任务输入框同一个模型池）"
       >

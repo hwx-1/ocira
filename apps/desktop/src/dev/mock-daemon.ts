@@ -4,7 +4,7 @@
  * 其余 WebSocket（如 Vite HMR）原样放行。不参与生产构建入口。
  */
 
-import type { ChatMessageView, CloudSyncStatus, ExpertConfig, TaskModelChoice, TaskModelOption } from "@myagent/protocol-sdk";
+import type { AttachmentInfo, ChatMessageView, CloudSyncStatus, ExpertConfig, TaskModelChoice, TaskModelOption } from "@myagent/protocol-sdk";
 import {
   buildLocalModelIds,
   DEFAULT_ENGINE_SETTINGS,
@@ -399,7 +399,16 @@ const projects: { path: string; name: string; createdAt: number }[] = [
   { path: "/Users/dev/projects/agent-platform", name: "agent-platform", createdAt: now - 86_400_000 }
 ];
 
-const attachments = new Map<string, { id: string; name: string; mimeType: string; size: number; createdAt: number }>();
+const attachments = new Map<string, AttachmentInfo & { dataUrl: string }>();
+
+function mockAttachmentMetadata(ids: unknown): AttachmentInfo[] {
+  return (Array.isArray(ids) ? ids : []).flatMap((id) => {
+    const row = attachments.get(String(id));
+    if (!row) return [];
+    const { dataUrl: _, ...info } = row;
+    return [info];
+  });
+}
 
 const plugins: { id: string; name: string; version: string; description: string; expertIds: string[]; source: string; enabled: boolean; createdAt: number }[] = [];
 
@@ -1019,13 +1028,26 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
     case "models.fetchRemoteModels":
       return { ok: true, models: ["deepseek-v4.1-flash", "glm-5.3-flash", "kimi-k3"], message: "读取到 3 个型号" };
     case "models.addPersonal":
-      taskModels.push({
-        id: "ep-demo-personal-" + taskModels.length, source: "byok",
+    case "models.updatePersonal": {
+      const current = taskModels.find((entry) => entry.id === params.endpointId);
+      if (method === "models.updatePersonal" && !current?.personal) throw new Error("模型不可编辑");
+      const logicalModelId = current?.logicalModelId ?? `personal-demo-${taskModels.length}`;
+      const updated: TaskModelOption = {
+        id: `ep-${logicalModelId}`, logicalModelId, source: "byok",
+        enabled: true, available: true, ...current,
+        personal: { providerType: params.providerType as NonNullable<TaskModelOption["personal"]>["providerType"], baseUrl: String(params.baseUrl) },
         displayName: String(params.displayName), actualModelName: String(params.actualModelName),
-        capabilities: params.vision ? ["vision", "tool_use", "structured_output"] : ["tool_use", "structured_output"],
-        enabled: true, available: true
-      });
+        capabilities: params.vision ? ["vision", "tool_use", "structured_output"] : ["tool_use", "structured_output"]
+      };
+      if (current) taskModels[taskModels.indexOf(current)] = updated;
+      else taskModels.push(updated);
+      const logical = { id: logicalModelId, displayName: updated.displayName, capabilities: updated.capabilities,
+        contextWindow: 128000, fallbackIds: [] };
+      const index = snapshot.logicalModels.findIndex((m) => m.id === logicalModelId);
+      if (index < 0) snapshot.logicalModels.push(logical);
+      else snapshot.logicalModels[index] = logical;
       return snapshot;
+    }
     case "models.toggleEndpoint": {
       const model = taskModels.find((entry) => entry.id === params.endpointId);
       if (model) {
@@ -1227,7 +1249,7 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
       }
       const attachmentIds = Array.isArray(params.attachmentIds) ? params.attachmentIds.map(String) : [];
       for (const id of attachmentIds) {
-        if (!attachments.has(id)) throw new Error(`图片附件不存在或已被清理: ${id}`);
+        if (!attachments.has(id)) throw new Error(`附件不存在或已被清理: ${id}`);
       }
       if (!projects.some((p) => p.path === workspace)) {
         const name = workspace.split("/").pop() || workspace;
@@ -1235,8 +1257,9 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
         broadcast({ type: "project.added", path: workspace, name });
       }
       const modelChoice = params.modelChoice as TaskModelChoice | undefined;
+      const imageIds = attachmentIds.filter((id) => attachments.get(id)?.kind === "image");
       const model = modelChoice?.mode === "manual" ? taskModels.find((entry) => entry.id === modelChoice.modelId)
-        : taskModels[attachmentIds.length > 0 ? 1 : 0];
+        : taskModels[imageIds.length > 0 ? 1 : 0];
       const task: MockTask = {
         id: taskId,
         prompt: String(params.prompt ?? ""),
@@ -1257,8 +1280,8 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
         modelSource: model?.source
       };
       tasks.unshift(task);
-      if (attachmentIds.length > 0) {
-        setTimeout(() => broadcast({ type: "task.vision_analyzed", taskId, summary: "截图为设置页：左侧导航 + 右侧表单，主色 #1a7f37，按钮圆角 8px。已提取布局与样式规格供后续节点使用。", attachmentIds }), 500);
+      if (imageIds.length > 0) {
+        setTimeout(() => broadcast({ type: "task.vision_analyzed", taskId, summary: "截图为设置页：左侧导航 + 右侧表单，主色 #1a7f37，按钮圆角 8px。已提取布局与样式规格供后续节点使用。", attachmentIds: imageIds }), 500);
       }
       if (isolation === "worktree") {
         setTimeout(() => broadcast({ type: "worktree.created", taskId, worktreePath: task.worktreePath, branch: task.branchName, baseRef: task.baseRef }), 300);
@@ -1293,14 +1316,15 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
       const prompt = String(params.prompt ?? "");
       const fuAttachments = Array.isArray(params.attachmentIds) ? params.attachmentIds.map(String) : [];
       const modelChoice = (params.modelChoice as TaskModelChoice | undefined) ?? task.modelChoice;
+      const imageIds = fuAttachments.filter((id) => attachments.get(id)?.kind === "image");
       const model = modelChoice?.mode === "manual" ? taskModels.find((entry) => entry.id === modelChoice.modelId)
-        : taskModels[fuAttachments.length > 0 ? 1 : 0];
+        : taskModels[imageIds.length > 0 ? 1 : 0];
       task.modelChoice = modelChoice;
       task.modelName = model?.displayName;
       task.modelSource = model?.source;
-      broadcast({ type: "task.follow_up", taskId, prompt, round });
-      if (fuAttachments.length > 0) {
-        setTimeout(() => broadcast({ type: "task.vision_analyzed", taskId, summary: "续跑附件已分析：新增报错截图中的堆栈指向 src/lib/api.ts:42。", attachmentIds: fuAttachments }), 400);
+      broadcast({ type: "task.follow_up", taskId, prompt, round, attachmentIds: fuAttachments });
+      if (imageIds.length > 0) {
+        setTimeout(() => broadcast({ type: "task.vision_analyzed", taskId, summary: "续跑附件已分析：新增报错截图中的堆栈指向 src/lib/api.ts:42。", attachmentIds: imageIds }), 400);
       }
       const rPlan = {
         goalSummary: `基于上一轮成果继续：${prompt}`,
@@ -1416,9 +1440,18 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
     case "attachment.upload": {
       const id = `att_mock${Math.random().toString(36).slice(2, 8)}`;
       const data = String(params.data ?? "");
-      const info = { id, name: String(params.name ?? "图片.png"), mimeType: String(params.mimeType ?? "image/png"), size: Math.round(data.length * 0.75), createdAt: Date.now() };
-      attachments.set(id, info);
+      const mimeType = String(params.mimeType ?? "image/png");
+      const info: AttachmentInfo = { id, name: String(params.name ?? "attachment"), mimeType,
+        kind: mimeType.startsWith("image/") ? "image" : "document",
+        size: Math.floor((data.split(",", 2)[1]?.replace(/=+$/, "").length ?? 0) * 0.75), createdAt: Date.now() };
+      attachments.set(id, { ...info, dataUrl: data });
       return info;
+    }
+    case "attachment.get":
+      return mockAttachmentMetadata(params.ids).map((info) => params.metadataOnly ? info : attachments.get(info.id));
+    case "task.artifacts": {
+      const task = tasks.find((task) => task.id === params.taskId);
+      return { artifacts: task?.events.flatMap((e) => e.type === "task.artifact_created" ? [e.artifact] : []) ?? [] };
     }
     case "skills.list":
       return [
@@ -1573,8 +1606,10 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
       const session = getMockChatSession(String(params.sessionId ?? ""), botId)
         ?? createMockChatSession(text.trim().slice(0, 40) || "新对话", botId);
       const sessionId = session.id;
-      chatMessages.push({ id: ++chatMsgSeq, sessionId, role: "user", content: text, images: images.length ? images : undefined, createdAt: Date.now() });
-      const reply = images.length > 0
+      const documents = mockAttachmentMetadata(params.attachmentIds);
+      chatMessages.push({ id: ++chatMsgSeq, sessionId, role: "user", content: text,
+        images: images.length ? images : undefined, attachments: documents.length ? documents : undefined, createdAt: Date.now() });
+      const reply = documents.length ? `已附上 ${documents.map((file) => file.name).join("、")}。这是演示回复。` : images.length > 0
         ? `我看到了 ${images.length} 张图片。这是一张界面截图：顶部为导航栏，中部是卡片列表，底部有主操作按钮。建议按以下顺序处理：1) 提取配色与间距规格；2) 对照现有组件库实现；3) 补充响应式断点。需要派发工程任务的话，把图片作为附件提交即可。`
         : `${bot ? `我是${bot.name}。` : ""}收到（${text.slice(0, 30)}${text.length > 30 ? "…" : ""}）。这是本机引擎的演示回复。`;
       const ids = { chatId, sessionId, requestId: params.requestId };
@@ -1682,7 +1717,7 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
       const workspace = String(params.projectPath || bot.projectPath || "");
       if (!workspace) throw new Error("请选择要执行任务的项目");
       const existing = getMockChatSession(String(params.sessionId ?? ""), bot.id);
-      const { taskId } = handleRpc("task.start", { workspace, prompt, isolation: "worktree" }, socket) as { taskId: string };
+      const { taskId } = handleRpc("task.start", { workspace, prompt, isolation: "worktree", attachmentIds: params.attachmentIds }, socket) as { taskId: string };
       const session = existing ?? createMockChatSession(prompt.slice(0, 40), bot.id);
       recordMockBotTaskChat(bot.id, prompt, taskId, session);
       return { taskId, workerId: `worker_${taskId}`, sessionId: session.id };

@@ -1,24 +1,14 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
-  Check,
-  FolderGit2,
-  FolderOpen,
-  GitCompareArrows,
-  GitPullRequest,
-  Globe,
-  ListTodo,
-  Maximize2,
-  Minimize2,
-  PanelRightClose,
-  Plus,
-  Search,
-  Terminal,
-  X
+  ArrowLeft, ArrowLeftFromLine, ArrowRightFromLine, ArrowUpRight, Check, FolderGit2, FolderOpen, GitCompareArrows, GitPullRequest,
+  Globe, ListTodo, Maximize2, Minimize2, PanelRightClose, PanelRightOpen, Plus, Search, Terminal, X
 } from "lucide-react";
+import { DOCK_DEFAULT_WIDTH, DOCK_MIN_WIDTH, dockLayout, TAB_STRIP_MIN_WIDTH, TAB_STRIP_TIGHT_WIDTH } from "../lib/dock-layout";
 import { useShell, type DockTab } from "../store/shell";
 
 interface RightDockProps {
-  suppressed?: boolean;
+  layout: ReturnType<typeof dockLayout>;
+  projectLabel?: string;
   summaryPane: React.ReactNode;
   filesPane: React.ReactNode;
   browserPane: React.ReactNode;
@@ -29,424 +19,368 @@ interface RightDockProps {
   filesBadge?: number;
   changesBadge?: number;
   onQuickOpenFile?: () => void;
-  /** `+` 下拉菜单打开/关闭通知：原生浏览器子 webview 需避让浮层 */
+  /** 原生浏览器 webview 需要避让添加工具的浮层。 */
   onMenuOpenChange?: (open: boolean) => void;
 }
 
-interface DockFeatureMeta {
-  id: DockTab;
-  label: string;
-  desc: string;
-  icon: React.ReactNode;
-  group: "primary" | "dev";
-}
-
-const FEATURES: DockFeatureMeta[] = [
-  {
-    id: "summary",
-    label: "任务摘要",
-    desc: "查看任务执行进展、待办汇总及关联文件",
-    icon: <ListTodo size={14} />,
-    group: "primary"
-  },
-  {
-    id: "files",
-    label: "文件",
-    desc: "浏览、预览和编辑项目文件",
-    icon: <FolderOpen size={14} />,
-    group: "primary"
-  },
-  {
-    id: "browser",
-    label: "浏览器",
-    desc: "浏览及调试网页",
-    icon: <Globe size={14} />,
-    group: "primary"
-  },
-  {
-    id: "changes",
-    label: "代码变更",
-    desc: "查看待提交、已提交和 AI 变更与审批",
-    icon: <GitCompareArrows size={14} />,
-    group: "dev"
-  },
-  {
-    id: "terminal",
-    label: "终端",
-    desc: "运行命令及脚本",
-    icon: <Terminal size={14} />,
-    group: "dev"
-  },
-  {
-    id: "git",
-    label: "Git",
-    desc: "提交、推送与 Pull Request 管理",
-    icon: <GitPullRequest size={14} />,
-    group: "dev"
-  },
-  {
-    id: "worktrees",
-    label: "工作树",
-    desc: "并行隔离任务与分支管理",
-    icon: <FolderGit2 size={14} />,
-    group: "dev"
-  }
-];
-
-const FEATURE_BY_ID: Record<DockTab, DockFeatureMeta> = Object.fromEntries(
-  FEATURES.map((item) => [item.id, item])
-) as Record<DockTab, DockFeatureMeta>;
-
+const FEATURES = [
+  { id: "browser", label: "浏览器", desc: "打开网页、验证本地预览", icon: Globe, group: "workspace" },
+  { id: "changes", label: "代码审查", desc: "检查工作区或任务工作树的差异", icon: GitCompareArrows, group: "workspace" },
+  { id: "files", label: "文件", desc: "浏览、查找和编辑项目文件", icon: FolderOpen, group: "workspace" },
+  { id: "terminal", label: "终端", desc: "保留当前命令行会话", icon: Terminal, group: "workspace" },
+  { id: "summary", label: "任务摘要", desc: "查看执行进度、待办和关联文件", icon: ListTodo, group: "task" },
+  { id: "git", label: "Git", desc: "管理提交、推送和 Pull Request", icon: GitPullRequest, group: "task" },
+  { id: "worktrees", label: "工作树", desc: "管理分支和并行任务", icon: FolderGit2, group: "task" }
+] as const satisfies readonly { id: DockTab; label: string; desc: string; icon: typeof Globe; group: string }[];
+const FEATURE_BY_ID = Object.fromEntries(FEATURES.map((item) => [item.id, item])) as Record<DockTab, typeof FEATURES[number]>;
+const ICON_BTN = "oc-button oc-button--icon oc-button--compact h-8 w-8 shrink-0";
 const IS_MAC = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.userAgent);
 
-/**
- * 右侧多标签工作面板（对齐图二至图五）：
- * - 始终与中央对话区并排，不覆盖聊天区（除非用户主动点击最大化）
- * - 空态显示「从这里开始」功能列表；点击任意功能在上方生成标签页
- * - 顶部右侧预留 `+` 按钮，随时添加/切换其他功能，所有功能统一在右侧展示
- */
+function Badge({ count }: { count?: number }) {
+  if (!count) return null;
+  return <span className="min-w-4 shrink-0 rounded-full bg-amber-bg px-1 text-center text-[10px] leading-4 font-medium text-amber">{count > 99 ? "99+" : count}</span>;
+}
+
+/** 每个对话入口共用右上角快捷操作，不离开当前对话。 */
+export function DockToolsButton({ compact = false }: { compact?: boolean }) {
+  const open = useShell((s) => s.dockOpen);
+  const active = useShell((s) => s.dockTab);
+  const toggle = useShell((s) => s.toggleDock);
+  const openTab = useShell((s) => s.openDockTab);
+  const rememberOpener = (control: HTMLButtonElement) => {
+    if (control.closest("[data-tools-primary]")) {
+      document.querySelectorAll<HTMLElement>("[data-tools-opener]").forEach((node) => delete node.dataset.toolsOpener);
+      control.dataset.toolsOpener = "true";
+    }
+  };
+  return (
+    <div className="inline-flex shrink-0 items-center gap-0.5" role="group" aria-label="工作台快捷操作">
+      {(["browser", "changes"] as const).map((id) => {
+        const { icon: Icon, label } = FEATURE_BY_ID[id];
+        const selected = open && active === id;
+        return <button key={id} type="button" className={`${ICON_BTN} ${selected ? "bg-active text-fg" : ""}`}
+          title={`打开${label}`} aria-label={`打开${label}`} aria-pressed={selected} onClick={(e) => { rememberOpener(e.currentTarget); openTab(id); }}>
+          <Icon size={14} aria-hidden />
+        </button>;
+      })}
+      <span className="mx-0.5 h-3.5 w-px bg-line" aria-hidden />
+      <button type="button"
+        className={`${ICON_BTN} ${compact ? "" : "w-auto gap-1.5 px-2 text-xs"}`}
+        title={open ? "收起右侧工作面板" : "打开右侧工作面板"}
+        aria-label={open ? "收起右侧工作面板" : "打开右侧工作面板"}
+        aria-expanded={open} aria-controls="right-tools-dock" onClick={(e) => { rememberOpener(e.currentTarget); toggle(); }}>
+        {open ? <PanelRightClose size={14} aria-hidden /> : <PanelRightOpen size={14} aria-hidden />}
+        {!compact && <span className="whitespace-nowrap">工具面板</span>}
+      </button>
+    </div>
+  );
+}
+
 export function RightDock(props: RightDockProps) {
-  const open = useShell((state) => state.dockOpen) && !props.suppressed;
-  const dockTabs = useShell((state) => state.dockTabs);
-  const activeTab = useShell((state) => state.dockTab);
-  const width = useShell((state) => state.dockWidth);
-  const maximized = useShell((state) => state.dockMaximized);
-  const openDockTab = useShell((state) => state.openDockTab);
-  const closeDockTab = useShell((state) => state.closeDockTab);
-  const setDockOpen = useShell((state) => state.setDockOpen);
-  const setDockWidth = useShell((state) => state.setDockWidth);
+  const { layout, onMenuOpenChange } = props;
+  const open = useShell((state) => state.dockOpen);
+  const tabs = useShell((state) => state.dockTabs);
+  const active = useShell((state) => state.dockTab);
+  const openTab = useShell((state) => state.openDockTab);
+  const closeTab = useShell((state) => state.closeDockTab);
+  const setOpen = useShell((state) => state.setDockOpen);
+  const setWidth = useShell((state) => state.setDockWidth);
   const toggleMaximized = useShell((state) => state.toggleDockMaximized);
-
-  const dragRef = useRef<{ startX: number; startWidth: number } | null>(null);
-  const menuRef = useRef<HTMLDivElement>(null);
+  const stripLimit = useShell((state) => state.dockTabStripLimit);
+  const setStripLimit = useShell((state) => state.setDockTabStripLimit);
+  const toggleStrip = useShell((state) => state.toggleDockTabStrip);
+  const [visited, setVisited] = useState<Set<DockTab>>(() => new Set(open && active ? [active] : []));
   const [menuOpen, setMenuOpen] = useState(false);
-  const [visited, setVisited] = useState<Set<DockTab>>(() => new Set(open && activeTab ? [activeTab] : []));
+  const menuRef = useRef<HTMLDivElement>(null);
+  const menuButton = useRef<HTMLButtonElement>(null);
+  const tabList = useRef<HTMLDivElement>(null);
+  const stripSlot = useRef<HTMLDivElement>(null);
+  const [stripAvailable, setStripAvailable] = useState(Math.max(0, layout.width - 168));
+  const stripRendered = Math.min(stripLimit ?? Infinity, Math.max(0, stripAvailable - 9));
+  const compactTabs = (stripLimit !== null && stripLimit <= TAB_STRIP_TIGHT_WIDTH) || stripRendered / Math.max(1, tabs.length) < 82;
+  const stripDrag = useRef<{ startX: number; initial: number; width: number } | null>(null);
+  const setRenderedStrip = (width: number, persist = false) => {
+    if (width >= stripAvailable - 9) setStripLimit(null, persist);
+    else setStripLimit(Math.max(TAB_STRIP_MIN_WIDTH, width), persist);
+  };
+  const finishStripDrag = () => {
+    const state = stripDrag.current;
+    stripDrag.current = null;
+    if (state && state.width !== state.initial) setRenderedStrip(state.width, true);
+  };
+  useLayoutEffect(() => {
+    const el = stripSlot.current;
+    if (!el || !open || !tabs.length) return;
+    const measure = () => setStripAvailable(el.clientWidth);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [open, tabs.length]);
+  const tabRefs = useRef<Partial<Record<DockTab, HTMLButtonElement | null>>>({});
+  const drag = useRef<{ startX: number; startWidth: number; liveWidth: number } | null>(null);
+  const returnFocus = useRef<HTMLElement | null>(null);
 
-  useEffect(() => {
-    props.onMenuOpenChange?.(menuOpen);
-  }, [menuOpen, props.onMenuOpenChange]);
-
+  useLayoutEffect(() => {
+    onMenuOpenChange?.(open && menuOpen);
+  }, [open, menuOpen, onMenuOpenChange]);
   useEffect(() => {
     if (!open) setMenuOpen(false);
-  }, [open]);
-
-  // 首次激活某标签后保持挂载，切走或关闭 Dock 不丢编辑器标签、草稿与 PTY 会话
-  useEffect(() => {
-    if (!open || !activeTab) return;
-    setVisited((prev) => (prev.has(activeTab) ? prev : new Set(prev).add(activeTab)));
-  }, [open, activeTab]);
-
-  // 窗口缩放时重新约束宽度，避免右侧面板挤压或覆盖聊天区
-  useEffect(() => {
-    const onResize = () => setDockWidth(useShell.getState().dockWidth);
-    window.addEventListener("resize", onResize);
-    return () => window.removeEventListener("resize", onResize);
-  }, [setDockWidth]);
-
-  // 点击外部或按 Escape 关闭 `+` 菜单
+    if (open && active) setVisited((prev) => prev.has(active) ? prev : new Set(prev).add(active));
+  }, [open, active]);
+  useLayoutEffect(() => {
+    if (open && active) {
+      const list = tabList.current;
+      const chip = tabRefs.current[active]?.parentElement;
+      if (list && chip) {
+        const bounds = list.getBoundingClientRect();
+        const target = chip.getBoundingClientRect();
+        if (target.left < bounds.left) list.scrollLeft -= bounds.left - target.left;
+        else if (target.right > bounds.right) list.scrollLeft += target.right - bounds.right;
+      }
+    }
+  }, [open, active, layout.width, stripRendered]);
   useEffect(() => {
     if (!menuOpen) return;
-    const onDown = (event: MouseEvent) => {
-      if (menuRef.current && !menuRef.current.contains(event.target as Node)) {
+    menuRef.current?.querySelector<HTMLButtonElement>("button[data-tool-menu]")?.focus();
+    const closeOutside = (e: PointerEvent) => {
+      if (!menuRef.current?.contains(e.target as Node)) setMenuOpen(false);
+    };
+    const closeOnEscape = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !e.defaultPrevented) {
+        e.preventDefault();
         setMenuOpen(false);
+        menuButton.current?.focus();
       }
     };
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setMenuOpen(false);
-    };
-    document.addEventListener("mousedown", onDown);
-    document.addEventListener("keydown", onKey);
+    document.addEventListener("pointerdown", closeOutside);
+    document.addEventListener("keydown", closeOnEscape);
     return () => {
-      document.removeEventListener("mousedown", onDown);
-      document.removeEventListener("keydown", onKey);
+      document.removeEventListener("pointerdown", closeOutside);
+      document.removeEventListener("keydown", closeOnEscape);
     };
   }, [menuOpen]);
 
-  const onPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    dragRef.current = { startX: e.clientX, startWidth: width };
-    e.currentTarget.setPointerCapture(e.pointerId);
+  /** Focus is moved only for keyboard actions or when a hidden primary view owned focus. */
+  useLayoutEffect(() => {
+    if (!open) return;
+    const current = document.activeElement;
+    const opener = document.querySelector<HTMLElement>("[data-tools-opener]");
+    if (opener) delete opener.dataset.toolsOpener;
+    if (opener || (current instanceof HTMLElement && current.closest("[data-tools-primary]"))) {
+      returnFocus.current = opener ?? current as HTMLElement;
+      if (layout.focused && (opener || !current?.closest("#right-tools-dock"))) (active ? tabRefs.current[active] : menuButton.current)?.focus();
+    }
+  }, [open, layout.focused, active]);
+  const collapse = () => {
+    setOpen(false);
+    const previous = returnFocus.current;
+    returnFocus.current = null;
+    requestAnimationFrame(() => {
+      const opener = previous?.isConnected && previous.getClientRects().length
+        ? previous : document.querySelector<HTMLElement>('[data-tools-primary]:not([hidden]) [aria-controls="right-tools-dock"]');
+      opener?.focus();
+    });
   };
-  const onPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    const drag = dragRef.current;
-    if (!drag) return;
-    setDockWidth(drag.startWidth + drag.startX - e.clientX);
+  const select = (id: DockTab, focus = false) => {
+    openTab(id);
+    if (focus) requestAnimationFrame(() => tabRefs.current[id]?.focus());
   };
-  const onPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!dragRef.current) return;
-    dragRef.current = null;
-    if (e.currentTarget.hasPointerCapture(e.pointerId)) e.currentTarget.releasePointerCapture(e.pointerId);
-    setDockWidth(useShell.getState().dockWidth, true);
+  const remove = (id: DockTab) => {
+    closeTab(id);
+    const next = useShell.getState().dockTab;
+    requestAnimationFrame(() => (next ? tabRefs.current[next] : menuButton.current)?.focus());
   };
-
-  const badgeOf = (id: DockTab) =>
-    id === "files" ? props.filesBadge : id === "changes" ? props.changesBadge : 0;
-
+  const setRenderedWidth = (candidate: number, persist = false) =>
+    setWidth(Math.max(DOCK_MIN_WIDTH, Math.min(candidate, layout.maxWidth)), persist);
+  const finishDrag = () => {
+    const current = drag.current;
+    drag.current = null;
+    if (current && current.startWidth !== current.liveWidth) setRenderedWidth(current.liveWidth, true);
+  };
+  const badgeOf = (id: DockTab) => id === "files" ? props.filesBadge : id === "changes" ? props.changesBadge : undefined;
   const panes: Record<DockTab, React.ReactNode> = {
-    summary: props.summaryPane,
-    files: props.filesPane,
-    browser: props.browserPane,
-    changes: props.changesPane,
-    terminal: props.terminalPane,
-    git: props.gitPane,
-    worktrees: props.worktreesPane
+    summary: props.summaryPane, files: props.filesPane, browser: props.browserPane,
+    changes: props.changesPane, terminal: props.terminalPane, git: props.gitPane, worktrees: props.worktreesPane
   };
-
-  const showLauncher = dockTabs.length === 0 || !activeTab;
 
   return (
     <>
-      {open && !maximized && (
-        <div
-          role="separator"
-          aria-orientation="vertical"
-          aria-label="右侧面板宽度"
-          aria-valuenow={width}
-          aria-valuemin={320}
-          aria-valuemax={Math.max(420, (typeof window === "undefined" ? 1440 : window.innerWidth) - 580)}
-          tabIndex={0}
-          className="w-1 shrink-0 cursor-col-resize bg-transparent outline-none hover:bg-amber-border focus-visible:bg-amber-border"
-          onPointerDown={onPointerDown}
-          onPointerMove={onPointerMove}
-          onPointerUp={onPointerUp}
-          onDoubleClick={() => setDockWidth(540, true)}
-          onKeyDown={(e) => {
-            if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
-              e.preventDefault();
-              setDockWidth(width + (e.key === "ArrowLeft" ? 24 : -24), true);
-            }
-          }}
-          title="拖拽调整右侧面板宽度，双击恢复默认宽度"
-        />
-      )}
-
-      <aside
-        className={`${
-          open ? (maximized ? "flex min-w-0 flex-1" : "flex shrink-0") : "hidden"
-        } h-full min-h-0 flex-col bg-sidebar/45`}
-        style={open && !maximized ? { width } : undefined}
-        aria-label="右侧工作面板"
-        data-titlebar-inset="pane"
-        data-tauri-drag-region
-      >
-        {/* 顶部标签栏：已开标签 + 加号添加按钮 + 最大化 / 收起 */}
-        <div className="flex h-[46px] shrink-0 items-center gap-1 px-2">
-          <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto no-scrollbar">
-            {dockTabs.map((tabId) => {
-              const meta = FEATURE_BY_ID[tabId];
-              const isActive = activeTab === tabId;
-              const badge = badgeOf(tabId);
-              return (
-                <div
-                  key={tabId}
-                  role="tab"
-                  aria-selected={isActive}
-                  tabIndex={0}
-                  onClick={() => openDockTab(tabId)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" || e.key === " ") {
-                      e.preventDefault();
-                      openDockTab(tabId);
-                    }
-                  }}
-                  className={`group flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-md px-2 text-xs whitespace-nowrap transition-colors ${
-                    isActive
-                      ? "bg-active font-medium text-fg"
-                      : "text-fg-muted hover:bg-hover hover:text-fg"
-                  }`}
-                >
-                  <span className="shrink-0 text-fg-muted">{meta.icon}</span>
-                  <span>{meta.label}</span>
-                  {badge ? (
-                    <span className="flex h-4 min-w-4 items-center justify-center rounded-full bg-amber-bg px-1 text-[10px] font-medium text-amber">
-                      {badge > 99 ? "99+" : badge}
-                    </span>
-                  ) : null}
-                  <button
-                    type="button"
-                    aria-label={`关闭 ${meta.label}`}
-                    className={`-mr-0.5 flex h-4 w-4 items-center justify-center rounded text-fg-faint hover:bg-hover hover:text-fg ${
-                      isActive ? "opacity-70 hover:opacity-100" : "opacity-0 group-hover:opacity-100"
-                    }`}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      closeDockTab(tabId);
-                    }}
-                  >
-                    <X size={11} />
+      {open && !layout.focused && <div role="separator" aria-orientation="vertical" aria-label="工作面板宽度"
+        aria-valuenow={layout.width} aria-valuemin={DOCK_MIN_WIDTH} aria-valuemax={layout.maxWidth} tabIndex={0}
+        className="group relative w-[5px] shrink-0 touch-none cursor-col-resize outline-none before:absolute before:inset-y-0 before:left-1/2 before:w-px before:bg-line hover:before:w-[2px] hover:before:bg-line-strong focus-visible:before:w-[2px] focus-visible:before:bg-accent"
+        title="拖动调整分栏宽度，双击恢复默认"
+        onPointerDown={(e) => {
+          if (e.button !== 0) return;
+          drag.current = { startX: e.clientX, startWidth: layout.width, liveWidth: layout.width };
+          e.currentTarget.setPointerCapture(e.pointerId);
+        }}
+        onPointerMove={(e) => {
+          const current = drag.current;
+          if (!current) return;
+          current.liveWidth = current.startWidth + current.startX - e.clientX;
+          setRenderedWidth(current.liveWidth);
+        }}
+        onLostPointerCapture={finishDrag}
+        onPointerUp={finishDrag}
+        onPointerCancel={finishDrag}
+        onDoubleClick={() => setWidth(DOCK_DEFAULT_WIDTH, true)}
+        onKeyDown={(e) => {
+          if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+            e.preventDefault();
+            setRenderedWidth(layout.width + (e.key === "ArrowLeft" ? 24 : -24), true);
+          }
+        }} />}
+      <aside id="right-tools-dock" data-titlebar-inset="pane" data-tauri-drag-region
+        aria-label="右侧工作面板" data-dock-mode={layout.focused ? "focused" : "split"}
+        className={`${open ? "flex" : "hidden"} ${layout.focused ? "flex-1" : "shrink-0"} h-full min-h-0 min-w-0 flex-col bg-surface`}
+        style={open && !layout.focused ? { width: layout.width } : undefined}>
+        <header className="flex h-[48px] shrink-0 items-center gap-1 border-b border-line px-2.5">
+          {layout.focused && <button type="button" className={ICON_BTN} title="返回对话" aria-label="返回对话" onClick={collapse}><ArrowLeft size={15} /></button>}
+          {tabs.length > 0 ? (
+            <div ref={stripSlot} className="flex min-w-0 flex-1 items-center">
+              <div ref={tabList} role="tablist" aria-label="工作面板标签" data-compact={compactTabs}
+                style={{ width: stripRendered }}
+                className="no-scrollbar flex min-w-0 shrink-0 items-center gap-1 overflow-x-auto px-0.5 py-0.5">
+              {tabs.map((id, index) => {
+                const { icon: Icon, label } = FEATURE_BY_ID[id];
+                const selected = active === id;
+                return <div key={id} role="presentation" style={{ flex: selected ? "1.25 0 0%" : "1 0 0%" }}
+                  className={`group flex items-center rounded-md pr-0.5 ${compactTabs ? "min-w-[46px]" : "min-w-[72px]"} ${selected ? "bg-active" : "hover:bg-hover"}`}>
+                  <button ref={(node) => { tabRefs.current[id] = node; }} type="button" role="tab" id={`dock-tab-${id}`}
+                    aria-label={label} title={label} aria-selected={selected} aria-controls={`dock-pane-${id}`} tabIndex={selected ? 0 : -1}
+                    className={`oc-button oc-button--compact flex h-7 min-w-0 flex-1 items-center justify-start gap-1.5 rounded-md pl-2 pr-1 text-xs whitespace-nowrap focus-visible:outline-offset-[-2px]! ${selected ? "font-medium text-fg" : "text-fg-muted"}`}
+                    onClick={() => select(id)}
+                    onKeyDown={(e) => {
+                      const next = e.key === "ArrowLeft" ? (index + tabs.length - 1) % tabs.length :
+                        e.key === "ArrowRight" ? (index + 1) % tabs.length : e.key === "Home" ? 0 : e.key === "End" ? tabs.length - 1 : -1;
+                      if (next >= 0) { e.preventDefault(); select(tabs[next], true); }
+                      else if (e.key === "Delete") { e.preventDefault(); remove(id); }
+                    }}>
+                    <Icon size={13} aria-hidden className="shrink-0" />
+                    {!compactTabs && <span className="min-w-0 truncate">{label}</span>}
+                    {!compactTabs && <Badge count={badgeOf(id)} />}
                   </button>
-                </div>
-              );
-            })}
-
-            {/* + 号添加功能菜单 */}
-            <div ref={menuRef} className="relative shrink-0">
-              <button
-                type="button"
-                aria-label="添加功能标签"
-                aria-expanded={menuOpen}
-                title="添加功能标签"
-                onClick={() => setMenuOpen((v) => !v)}
-                className={`flex h-7 w-7 items-center justify-center rounded-md text-fg-muted transition-colors ${
-                  menuOpen ? "bg-active text-fg" : "hover:bg-hover hover:text-fg"
-                }`}
-              >
-                <Plus size={14} />
-              </button>
-
-              {menuOpen && (
-                <div
-                  role="menu"
-                  className="fixed z-50 mt-1.5 w-52 rounded-2xl bg-surface p-1.5 shadow-[0_12px_36px_rgba(15,23,42,0.14)] ring-1 ring-line"
-                  style={{
-                    top: menuRef.current ? menuRef.current.getBoundingClientRect().bottom + 4 : 50,
-                    left: menuRef.current
-                      ? Math.min(menuRef.current.getBoundingClientRect().left, window.innerWidth - 224)
-                      : undefined
-                  }}
-                >
-                  {props.onQuickOpenFile && (
-                    <div className="mb-1.5">
-                      <button
-                        type="button"
-                        role="menuitem"
-                        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-fg hover:bg-hover"
-                        onClick={() => {
-                          setMenuOpen(false);
-                          props.onQuickOpenFile?.();
-                        }}
-                      >
-                        <Search size={13} className="shrink-0 text-fg-muted" />
-                        <span className="flex-1">搜索文件名</span>
-                        <kbd className="text-[10px] text-fg-faint">{IS_MAC ? "⌘P" : "Ctrl+P"}</kbd>
-                      </button>
-                    </div>
-                  )}
-
-                  {FEATURES.filter((f) => f.group === "primary").map((item) => {
-                    const opened = dockTabs.includes(item.id);
-                    const badge = badgeOf(item.id);
-                    return (
-                      <button
-                        key={item.id}
-                        type="button"
-                        role="menuitem"
-                        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-fg hover:bg-hover"
-                        onClick={() => {
-                          setMenuOpen(false);
-                          openDockTab(item.id);
-                        }}
-                      >
-                        <span className="shrink-0 text-fg-muted">{item.icon}</span>
-                        <span className="flex-1">{item.label}</span>
-                        {badge ? (
-                          <span className="rounded-full bg-amber-bg px-1.5 py-0.5 text-[10px] font-medium text-amber">
-                            {badge > 99 ? "99+" : badge}
-                          </span>
-                        ) : opened ? (
-                          <Check size={12} className="shrink-0 text-fg-faint" />
-                        ) : null}
-                      </button>
-                    );
-                  })}
-
-                  <div className="mt-1.5 pt-1">
-                    {FEATURES.filter((f) => f.group === "dev").map((item) => {
-                    const opened = dockTabs.includes(item.id);
-                    const badge = badgeOf(item.id);
-                    return (
-                      <button
-                        key={item.id}
-                        type="button"
-                        role="menuitem"
-                        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-fg hover:bg-hover"
-                        onClick={() => {
-                          setMenuOpen(false);
-                          openDockTab(item.id);
-                        }}
-                      >
-                        <span className="shrink-0 text-fg-muted">{item.icon}</span>
-                        <span className="flex-1">{item.label}</span>
-                        {badge ? (
-                          <span className="rounded-full bg-amber-bg px-1.5 py-0.5 text-[10px] font-medium text-amber">
-                            {badge > 99 ? "99+" : badge}
-                          </span>
-                        ) : opened ? (
-                          <Check size={12} className="shrink-0 text-fg-faint" />
-                        ) : null}
-                      </button>
-                    );
-                  })}
-                  </div>
-                </div>
-              )}
-            </div>
-          </div>
-
-          <div className="flex shrink-0 items-center gap-0.5 pl-1">
-            <button
-              type="button"
-              className="flex h-7 w-7 items-center justify-center rounded-md text-fg-muted hover:bg-hover hover:text-fg"
-              title={maximized ? "恢复分栏视图" : "展开右侧面板"}
-              onClick={toggleMaximized}
-            >
-              {maximized ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
-            </button>
-            <button
-              type="button"
-              className="flex h-7 w-7 items-center justify-center rounded-md text-fg-muted hover:bg-hover hover:text-fg"
-              title="收起右侧面板"
-              onClick={() => setDockOpen(false)}
-            >
-              <PanelRightClose size={14} />
-            </button>
-          </div>
-        </div>
-
-        {/* 主体区域：空态「从这里开始」或已打开的功能页 */}
-        <div className="relative min-h-0 flex-1">
-          {showLauncher ? (
-            <div className="flex h-full flex-col justify-center overflow-y-auto px-8 py-8">
-              <div className="mx-auto flex w-full max-w-[400px] flex-col gap-1">
-                <div className="mb-3 px-2.5 text-xs font-medium text-fg-faint">从这里开始</div>
-                {FEATURES.map((item) => {
-                  const badge = badgeOf(item.id);
-                  return (
-                    <button
-                      key={item.id}
-                      type="button"
-                      onClick={() => openDockTab(item.id)}
-                      className="group flex items-center gap-3 rounded-xl px-3 py-2.5 text-left transition-colors hover:bg-hover"
-                    >
-                      <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-subtle text-fg-muted group-hover:text-fg">
-                        {item.icon}
-                      </span>
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-2">
-                          <span className="shrink-0 whitespace-nowrap text-[13px] font-medium text-fg">{item.label}</span>
-                          <span className="min-w-0 truncate text-xs text-fg-faint">{item.desc}</span>
-                        </div>
-                      </div>
-                      {badge ? (
-                        <span className="shrink-0 rounded-full bg-amber-bg px-1.5 py-0.5 text-[10px] font-medium text-amber">
-                          {badge > 99 ? "99+" : badge}
-                        </span>
-                      ) : null}
-                    </button>
-                  );
-                })}
+                  <button type="button" title={`关闭 ${label}`} aria-label={`关闭 ${label}`}
+                    className="oc-button oc-button--icon oc-button--compact h-6 min-h-6 w-5 shrink-0 focus-visible:outline-offset-[-2px]!"
+                    onClick={() => remove(id)}><X size={11} /></button>
+                </div>;
+              })}
               </div>
+              <div role="separator" aria-label="顶部标签栏长度" aria-orientation="vertical"
+                aria-valuemin={Math.min(TAB_STRIP_MIN_WIDTH, stripRendered)} aria-valuemax={Math.max(stripRendered, stripAvailable - 9)}
+                aria-valuenow={stripRendered} tabIndex={0}
+                title="拖动调整顶部标签栏长度，双击展开至可用宽度"
+                className="relative h-7 w-[9px] shrink-0 touch-none cursor-col-resize rounded focus-visible:outline-none before:absolute before:inset-y-1 before:left-[3px] before:w-[2px] before:rounded-full before:bg-line-strong hover:before:bg-accent focus-visible:before:bg-accent"
+                onPointerDown={(e) => {
+                  if (e.button !== 0) return;
+                  stripDrag.current = { startX: e.clientX, initial: stripRendered, width: stripRendered };
+                  e.currentTarget.setPointerCapture(e.pointerId);
+                }}
+                onPointerMove={(e) => {
+                  const current = stripDrag.current;
+                  if (!current) return;
+                  current.width = current.initial + e.clientX - current.startX;
+                  setRenderedStrip(current.width);
+                }}
+                onLostPointerCapture={finishStripDrag} onPointerUp={finishStripDrag} onPointerCancel={finishStripDrag}
+                onDoubleClick={() => setStripLimit(null, true)}
+                onKeyDown={(e) => {
+                  if (["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)) {
+                    e.preventDefault();
+                    if (e.key === "End") setStripLimit(null, true);
+                    else if (e.key === "Home") setStripLimit(TAB_STRIP_MIN_WIDTH, true);
+                    else setRenderedStrip(stripRendered + (e.key === "ArrowLeft" ? -24 : 24), true);
+                  }
+                }} />
             </div>
           ) : (
-            FEATURES.map((item) => (
-              <div
-                key={item.id}
-                className={activeTab === item.id ? "h-full min-h-0" : "hidden"}
-                aria-hidden={activeTab !== item.id}
-              >
-                {visited.has(item.id) ? panes[item.id] : null}
-              </div>
-            ))
+            <div className="flex min-w-0 flex-1 items-center gap-2 pl-1 text-[13px] font-semibold text-fg">
+              <PanelRightOpen size={15} aria-hidden className="shrink-0 text-fg-muted" />
+              <span className="truncate">工具面板</span>
+            </div>
           )}
+          {tabs.length > 0 && (
+            <button type="button" className={ICON_BTN}
+              aria-label={stripLimit === null ? "缩短顶部标签栏" : "展开顶部标签栏"}
+              title={stripLimit === null ? "缩短顶部标签栏" : "展开顶部标签栏"}
+              onClick={toggleStrip}>{stripLimit === null ? <ArrowLeftFromLine size={14} /> : <ArrowRightFromLine size={14} />}</button>
+          )}
+          <div ref={menuRef} className="relative shrink-0">
+            <button ref={menuButton} type="button" className={`${ICON_BTN} ${menuOpen ? "bg-active text-fg" : ""}`}
+              title="添加功能标签" aria-label="添加功能标签" aria-expanded={menuOpen} aria-controls="dock-tool-menu"
+              onClick={() => setMenuOpen((prev) => !prev)}>
+              <Plus size={16} />
+            </button>
+            {menuOpen && (
+              <div id="dock-tool-menu" role="group" aria-label="所有工具" className="oc-popover absolute right-0 top-full z-[70] mt-1.5 max-h-[calc(100vh-98px)] w-56 overflow-y-auto p-1.5">
+                <div className="px-2 pt-1.5 pb-1 text-[11px] text-fg-muted">所有工具</div>
+                {FEATURES.map(({ id, label, icon: Icon, desc }) => (
+                  <button data-tool-menu type="button" key={id} title={desc}
+                    className="oc-button flex w-full items-center justify-start gap-2 px-2.5 py-2 text-left text-xs"
+                    onClick={() => { setMenuOpen(false); select(id, true); }}>
+                    <Icon size={14} className="shrink-0 text-fg-muted" aria-hidden />
+                    <span className="flex-1">{label}</span>
+                    <Badge count={badgeOf(id)} />
+                    {tabs.includes(id) && <Check size={13} className="text-fg-faint" aria-hidden />}
+                  </button>
+                ))}
+                {props.onQuickOpenFile && <div className="mt-1 border-t border-line pt-1">
+                  <button data-tool-menu type="button" className="oc-button flex w-full items-center justify-start gap-2 px-2.5 py-2 text-left text-xs"
+                    onClick={() => { setMenuOpen(false); props.onQuickOpenFile?.(); }}>
+                    <Search size={14} className="text-fg-muted" /><span className="flex-1">快速打开文件</span>
+                    <kbd className="text-[10px] text-fg-faint">{IS_MAC ? "⌘P" : "Ctrl+P"}</kbd>
+                  </button>
+                </div>}
+              </div>
+            )}
+          </div>
+          {!layout.narrow && <button type="button" className={ICON_BTN}
+            title={layout.focused ? "恢复分栏视图" : "最大化工作面板"} aria-label={layout.focused ? "恢复分栏视图" : "最大化工作面板"}
+            onClick={toggleMaximized}>{layout.focused ? <Minimize2 size={14} /> : <Maximize2 size={14} />}</button>}
+          {!layout.focused && <button type="button" className={ICON_BTN} title="收起面板" aria-label="收起面板" onClick={collapse}>
+            <PanelRightClose size={15} />
+          </button>}
+        </header>
+
+        <div className="relative min-h-0 flex-1 bg-surface">
+          {!active && <section className="h-full overflow-y-auto px-4 py-5 sm:px-6" aria-label="工具启动台">
+            <div className="mx-auto max-w-[650px]">
+              <div className="mb-5">
+                <p className="m-0 text-[11px] font-medium text-fg-faint">{props.projectLabel || "工作空间"}</p>
+                <h2 className="m-0 mt-1 text-base font-semibold tracking-tight text-fg">在当前对话旁打开工具</h2>
+                <p className="m-0 mt-1 text-xs leading-5 text-fg-muted">标签可并排切换；收起面板不会中断终端或浏览器会话。</p>
+              </div>
+              {(["workspace", "task"] as const).map((group) => (
+                <div key={group} className="mb-4">
+                  <h3 className="mb-2 text-[11px] font-medium text-fg-faint">{group === "workspace" ? "工作空间" : "任务和版本"}</h3>
+                  <div className={`grid gap-1.5 ${layout.width >= 490 ? "grid-cols-2" : "grid-cols-1"}`}>
+                    {FEATURES.filter((feature) => feature.group === group).map(({ id, icon: Icon, label, desc }) => (
+                      <button key={id} type="button" onClick={() => select(id, true)}
+                        className="oc-button group flex min-w-0 items-center justify-start gap-2.5 rounded-lg px-2.5 py-2.5 text-left">
+                        <span className="inline-flex h-8 w-8 shrink-0 items-center justify-center text-fg-muted group-hover:text-fg">
+                          <Icon size={15} aria-hidden />
+                        </span>
+                        <span className="min-w-0 flex-1">
+                          <span className="block text-[13px] font-medium text-fg">{label}</span>
+                          <span className="block truncate text-[11px] text-fg-muted" title={desc}>{desc}</span>
+                        </span>
+                        <Badge count={badgeOf(id)} />
+                        <ArrowUpRight size={13} className="shrink-0 text-fg-faint" aria-hidden />
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </section>}
+          {FEATURES.map(({ id }) => (
+            <div key={id} role="tabpanel" id={`dock-pane-${id}`} aria-labelledby={`dock-tab-${id}`}
+              className={open && active === id ? "h-full min-h-0" : "hidden"}
+              hidden={!open || active !== id}>
+              {visited.has(id) || (open && active === id) ? panes[id] : null}
+            </div>
+          ))}
         </div>
       </aside>
     </>

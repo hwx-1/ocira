@@ -4,11 +4,13 @@ import {
   formatDisplayUrl,
   importBrowserBookmarks,
   isLocalUrl,
+  isBrowserAddressAllowed,
   loadBrowserBookmarks,
   loadBrowserHistory,
   parseBookmarksFile,
   recordBrowserVisit,
   removeBrowserHistoryEntry,
+  resolveBrowserAddress,
   resolveLinkTarget
 } from "./browser";
 
@@ -46,6 +48,28 @@ describe("browser utilities", () => {
     expect(isLocalUrl("http://my-app.local/test")).toBe(true);
     expect(isLocalUrl("https://github.com/openai/codex")).toBe(false);
     expect(isLocalUrl("https://example.com")).toBe(false);
+  });
+
+  it("navigates web addresses and searches only when explicitly enabled", () => {
+    expect(resolveBrowserAddress(" localhost:5173/guide#top ")).toBe("http://localhost:5173/guide#top");
+    expect(resolveBrowserAddress("[::1]:1420")).toBe("http://[::1]:1420/");
+    expect(resolveBrowserAddress("api.dev.local:3000/v1")).toBe("http://api.dev.local:3000/v1");
+    expect(resolveBrowserAddress("docs.example.com/help?q=1")).toBe("https://docs.example.com/help?q=1");
+    expect(resolveBrowserAddress("北京 天气", "google")).toBe("https://www.google.com/search?q=%E5%8C%97%E4%BA%AC%20%E5%A4%A9%E6%B0%94");
+    expect(resolveBrowserAddress("开发 问题")).toBeNull();
+  });
+
+  it("rejects malformed addresses, unsupported schemes and embedded credentials", () => {
+    for (const value of ["", "file:///folder", "javascript:void(0)", "data:text/plain,note", "https://user:pass@example.com", "https:///example.com", "https://example.com:99999", "https://my site.test"]) {
+      expect(resolveBrowserAddress(value, "bing")).toBeNull();
+    }
+  });
+
+  it("matches allowed subdomains and gives blocked rules priority", () => {
+    const settings = { allowedDomains: [" .example.com "], blockedDomains: ["blocked.example.com"] };
+    expect(isBrowserAddressAllowed("https://docs.example.com/", settings)).toBe(true);
+    expect(isBrowserAddressAllowed("https://blocked.example.com/", settings)).toBe(false);
+    expect(isBrowserAddressAllowed("https://notexample.com/", settings)).toBe(false);
   });
 
   it("formats display URL according to showFullUrl preference", () => {

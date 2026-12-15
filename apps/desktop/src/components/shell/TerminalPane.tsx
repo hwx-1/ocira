@@ -370,7 +370,7 @@ export function TerminalPane({ paneId, cwd, visible }: TerminalPaneProps) {
               {(status === "error" || status === "closed") && (
                 <button
                   type="button"
-                  className="mt-3 inline-flex items-center gap-1 rounded-md border border-line bg-subtle px-2.5 py-1 text-xs text-fg hover:bg-hover"
+                  className="oc-button oc-button--subtle mt-3 gap-1 px-2.5 text-xs"
                   onClick={restart}
                 >
                   <RotateCcw size={12} />
@@ -381,7 +381,7 @@ export function TerminalPane({ paneId, cwd, visible }: TerminalPaneProps) {
           </div>
         )}
       </div>
-      <div className="flex h-6 shrink-0 items-center gap-2 border-t border-line bg-subtle px-2 text-[10px] text-fg-faint">
+      <div className="flex h-7 shrink-0 items-center gap-2 bg-subtle/60 px-2 text-[10px] text-fg-faint">
         <span
           className={`h-1.5 w-1.5 shrink-0 rounded-full ${
             status === "open" ? "bg-green" : status === "error" ? "bg-red" : "bg-fg-faint"
@@ -393,7 +393,7 @@ export function TerminalPane({ paneId, cwd, visible }: TerminalPaneProps) {
         </span>
         <button
           type="button"
-          className="rounded p-0.5 hover:bg-hover hover:text-fg"
+          className="oc-button oc-button--icon oc-button--compact min-h-5 h-5 w-6"
           title="清空回滚缓冲"
           onClick={() => termRef.current?.clear()}
         >
@@ -401,7 +401,7 @@ export function TerminalPane({ paneId, cwd, visible }: TerminalPaneProps) {
         </button>
         <button
           type="button"
-          className="rounded p-0.5 hover:bg-hover hover:text-fg"
+          className="oc-button oc-button--icon oc-button--compact min-h-5 h-5 w-6"
           title="重启终端（当前进程会结束）"
           onClick={restart}
         >

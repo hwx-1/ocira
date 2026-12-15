@@ -5,6 +5,7 @@ export interface WaitingQueueItem {
   id: string;
   text: string;
   imageCount?: number;
+  attachmentCount?: number;
 }
 
 interface WaitingQueueBarProps {
@@ -102,7 +103,7 @@ export function WaitingQueueBar({
                   <textarea
                     rows={2}
                     autoFocus
-                    className="w-full resize-none rounded-lg bg-surface px-2.5 py-1.5 text-[12.5px] leading-[1.55] text-fg outline-none focus:ring-1 focus:ring-line-strong"
+                    className="oc-field w-full resize-none rounded-lg px-2.5 py-1.5 text-[12.5px] leading-[1.55] text-fg"
                     value={draft}
                     disabled={disabled}
                     onChange={(e) => setDraft(e.target.value)}
@@ -138,6 +139,7 @@ export function WaitingQueueBar({
                 <>
                   <div className="min-w-0 flex-1 break-words whitespace-pre-wrap text-fg">
                     {item.text}
+                    {!!item.attachmentCount && <span className="text-[10px] text-fg-faint">含 {item.attachmentCount} 个文档</span>}
                     {item.imageCount ? (
                       <span className="ml-1.5 rounded bg-subtle px-1.5 py-px text-[10.5px] text-fg-muted">
                         含 {item.imageCount} 张图片

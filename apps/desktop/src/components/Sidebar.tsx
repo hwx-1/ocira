@@ -259,7 +259,7 @@ export function Sidebar(props: SidebarProps) {
 
           {botMenuOpen && (
             <div className="absolute top-[calc(100%+4px)] left-2 z-[90] flex items-start gap-1">
-              <div className="w-[152px] rounded-2xl bg-surface p-1.5 text-fg shadow-[0_12px_36px_rgba(15,23,42,0.14)] ring-1 ring-line">
+              <div className="w-[152px] oc-popover p-1.5 text-fg">
                 <button
                   type="button"
                   onMouseEnter={() => setBotSubmenuOpen(true)}
@@ -289,7 +289,7 @@ export function Sidebar(props: SidebarProps) {
               </div>
 
               {botSubmenuOpen && (
-                <div className="w-[164px] rounded-2xl bg-surface p-1.5 text-fg shadow-[0_12px_36px_rgba(15,23,42,0.14)] ring-1 ring-line">
+                <div className="w-[164px] oc-popover p-1.5 text-fg">
                   <button
                     type="button"
                     onClick={() => {
@@ -509,7 +509,7 @@ export function Sidebar(props: SidebarProps) {
           {accountMenuOpen && (
             <div
               role="menu"
-              className="absolute right-2 bottom-[calc(100%+6px)] left-2 z-[60] rounded-2xl bg-surface p-1.5 shadow-[0_12px_36px_rgba(15,23,42,0.14)] ring-1 ring-line"
+              className="absolute right-2 bottom-[calc(100%+6px)] left-2 z-[60] oc-popover p-1.5"
             >
               <button
                 type="button"

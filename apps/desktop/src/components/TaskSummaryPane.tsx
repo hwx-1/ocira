@@ -151,7 +151,8 @@ export function TaskSummaryPane({
       <section className="flex flex-col">
         <button
           type="button"
-          className="flex items-center gap-1 self-start rounded px-1 py-1 text-xs font-medium text-fg-muted hover:bg-hover hover:text-fg"
+          className="oc-button oc-button--compact self-start px-1 text-fg-muted"
+          aria-expanded={todosOpen}
           onClick={() => setTodosOpen((v) => !v)}
         >
           <span>待办</span>
@@ -214,7 +215,8 @@ export function TaskSummaryPane({
         <div className="flex items-center justify-between gap-2">
           <button
             type="button"
-            className="flex items-center gap-1 rounded px-1 py-1 text-xs font-medium text-fg-muted hover:bg-hover hover:text-fg"
+            className="oc-button oc-button--compact px-1 text-fg-muted"
+            aria-expanded={contextOpen}
             onClick={() => setContextOpen((v) => !v)}
           >
             <span>上下文</span>
@@ -238,6 +240,7 @@ export function TaskSummaryPane({
                 className={`flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium ${
                   contextTab === "files" ? "bg-active text-fg" : "text-fg-muted hover:bg-hover hover:text-fg"
                 }`}
+                aria-pressed={contextTab === "files"}
                 onClick={() => setContextTab("files")}
               >
                 <span className="h-1.5 w-1.5 rounded-full bg-blue-500" />
@@ -249,6 +252,7 @@ export function TaskSummaryPane({
                 className={`flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium ${
                   contextTab === "other" ? "bg-active text-fg" : "text-fg-muted hover:bg-hover hover:text-fg"
                 }`}
+                aria-pressed={contextTab === "other"}
                 onClick={() => setContextTab("other")}
               >
                 <span className="h-1.5 w-1.5 rounded-full bg-fg-faint" />
@@ -282,7 +286,7 @@ export function TaskSummaryPane({
                   <span>当前任务暂无关联文件记录。</span>
                   <button
                     type="button"
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-subtle px-2.5 py-1 text-fg hover:bg-hover"
+                    className="oc-button oc-button--compact oc-button--subtle"
                     onClick={onOpenFilesTab}
                   >
                     <FolderOpen size={12} />

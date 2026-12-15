@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { isBotCreatedKickoff, type BotTaskCreatedResult, type CloudSyncStatus } from "@myagent/protocol-sdk";
+import { isBotCreatedKickoff, type AttachmentInfo, type BotTaskCreatedResult, type CloudSyncStatus } from "@myagent/protocol-sdk";
 import { daemonRpc } from "../lib/daemon-rpc";
 import type { ChatMessageView, ChatSessionInfo } from "../lib/workspace-types";
+import { MAX_COMPOSER_ATTACHMENTS } from "../lib/document-attachments";
 import { CLOUD_HISTORY_REFRESH_EVENT } from "../lib/cloud-history-client";
 
 export type CloudSyncPhase = "local" | "synced" | "syncing" | "pending" | "failed";
@@ -26,6 +27,7 @@ interface ChatTurn {
 
 /** 普通对话的可选参数：召唤 Bot / Skill、重试、以及 AI 生成素材落盘的项目目录 */
 export interface ChatSendOptions {
+  attachments?: AttachmentInfo[];
   retry?: boolean;
   summonedBotId?: string;
   skillIds?: string[];
@@ -45,7 +47,7 @@ export interface QueuedChatMessage {
 
 type PendingTurn = ChatTurn | { kind: "task"; taskStateChanged: boolean };
 
-const TASK_STATE_EVENTS = new Set(["task.queued", "task.started", "task.finished", "approval.required", "approval.resolved"]);
+const TASK_STATE_EVENTS = new Set(["task.queued", "task.started", "task.finished", "task.artifact_created", "approval.required", "approval.resolved"]);
 
 function sameImages(a?: string[], b?: string[]) {
   const left = a ?? [];
@@ -313,6 +315,14 @@ export function useChat(enabled: boolean, botId?: string, options?: { fixedSessi
         }
         setMessages((prev) => prev.filter((message) => message.id !== -1));
       }
+      if (type === "chat.done" && Array.isArray(event.artifacts) && event.artifacts.length > 0) {
+        const artifacts = event.artifacts as AttachmentInfo[];
+        setMessages((prev) => {
+          const last = prev.at(-1);
+          if (last?.id === -1) return [...prev.slice(0, -1), { ...last, artifacts }];
+          return [...prev, { id: -1, sessionId: sessionId ?? "", role: "assistant", content: "", artifacts, createdAt: Date.now() }];
+        });
+      }
       if (sessionId) void loadHistory(sessionId, true);
       void refreshSessions().catch(() => undefined);
 
@@ -338,7 +348,7 @@ export function useChat(enabled: boolean, botId?: string, options?: { fixedSessi
     options?: ChatSendOptions
   ) => {
     const trimmed = text.trim();
-    if (!trimmed && !images.length) return false;
+    if (!trimmed && !images.length && !options?.attachments?.length) return false;
     // 上一条消息仍在处理中时，自动进入等待发送队列，支持用户编辑或一键打断并发送
     if (pending.current) {
       const queued: QueuedChatMessage = {
@@ -376,13 +386,14 @@ export function useChat(enabled: boolean, botId?: string, options?: { fixedSessi
       if (reuseLastUser && last?.role === "user" && last.content === trimmed && sameImages(last.images, images)) return prev;
       return [...prev, {
         id: -2, sessionId: activeIdRef.current ?? "", role: "user", content: trimmed,
-        images: images.length ? images : undefined, createdAt: Date.now()
+        images: images.length ? images : undefined, attachments: options?.attachments, createdAt: Date.now()
       }];
     });
 
     try {
       const res = await daemonRpc.request<{ chatId: string; sessionId: string }>("chat.send", {
         messages: [{ role: "user", content }],
+        attachmentIds: options?.attachments?.length ? options.attachments.map((file) => file.id) : undefined,
         sessionId: activeIdRef.current ?? undefined,
         preferredModelId: preferredModelId || undefined,
         strict: botId && preferredModelId ? true : undefined,
@@ -412,7 +423,7 @@ export function useChat(enabled: boolean, botId?: string, options?: { fixedSessi
     }
   }, [botId, setSession]);
 
-  const dispatch = useCallback(async (prompt: string, projectPath: string, skillIds?: string[]) => {
+  const dispatch = useCallback(async (prompt: string, projectPath: string, skillIds?: string[], attachmentIds?: string[]) => {
     if (!botId || pending.current) return false;
     const turn: PendingTurn = { kind: "task", taskStateChanged: false };
     pending.current = turn;
@@ -424,6 +435,7 @@ export function useChat(enabled: boolean, botId?: string, options?: { fixedSessi
         botId,
         prompt,
         projectPath,
+        attachmentIds: attachmentIds?.length ? attachmentIds : undefined,
         sessionId: activeIdRef.current ?? undefined,
         skillIds: skillIds && skillIds.length > 0 ? skillIds : undefined
       });
@@ -477,13 +489,21 @@ export function useChat(enabled: boolean, botId?: string, options?: { fixedSessi
       remaining = list.filter((item) => item.id !== id);
     } else {
       const latest = list[list.length - 1];
+      const mergedImages = [...new Set(list.flatMap((item) => item.images))];
+      const mergedAttachments = Array.from(new Map(list.flatMap((item) =>
+        (item.options?.attachments ?? []).map((file) => [file.id, file] as const))).values());
+      if (mergedImages.length + mergedAttachments.length > MAX_COMPOSER_ATTACHMENTS) {
+        setError("合并后附件超过 4 个，请逐条发送队列消息。");
+        return;
+      }
       target =
         list.length === 1
           ? latest
           : {
               ...latest,
               text: list.map((m) => m.text).filter(Boolean).join("\n\n"),
-              images: [...new Set(list.flatMap((m) => m.images))].slice(0, 4)
+              images: mergedImages,
+              options: { ...latest.options, attachments: mergedAttachments }
             };
       remaining = [];
     }
@@ -544,7 +564,7 @@ export function useChat(enabled: boolean, botId?: string, options?: { fixedSessi
       options?: ChatSendOptions
     ) => {
       const trimmed = newText.trim();
-      if (!trimmed && images.length === 0) return false;
+      if (!trimmed && images.length === 0 && !options?.attachments?.length) return false;
       await recallMessage(messageId);
       return send(trimmed, images, preferredModelId, expertId, options);
     },

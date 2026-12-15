@@ -24,10 +24,11 @@ export function PetsSection() {
               <button
                 key={pet.id}
                 type="button"
-                className={`flex flex-col items-center gap-1 rounded-lg border py-2.5 text-xs ${
+                aria-pressed={prefs.petId === pet.id}
+                className={`oc-button flex-col gap-1 py-2.5 text-xs ${
                   prefs.petId === pet.id
-                    ? "border-amber-border bg-active text-fg"
-                    : "border-line bg-surface text-fg-muted hover:bg-hover"
+                    ? "bg-active text-fg"
+                    : "text-fg-muted hover:bg-hover"
                 }`}
                 onClick={() => updatePrefs({ petId: pet.id })}
               >

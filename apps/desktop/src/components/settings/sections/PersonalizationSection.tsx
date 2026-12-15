@@ -134,7 +134,7 @@ export function PersonalizationSection() {
             {memories.map((memory) => (
               <div
                 key={memory.id}
-                className="flex items-start gap-2 border-b border-line py-2 text-xs last:border-b-0"
+                className="flex items-start gap-2 rounded-lg px-1.5 py-2 text-xs hover:bg-subtle"
               >
                 <span className="shrink-0 rounded bg-active px-1.5 py-0.5 text-[11px] text-fg-muted">
                   {t(`personalization.scope.${memory.scope}`)}

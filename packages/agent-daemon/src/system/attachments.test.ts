@@ -67,7 +67,30 @@ test("任务附件最多 4 个，重复 ID 去重，未知 ID 拒绝", () => {
   assert.deepEqual(attachments.parseTaskAttachmentIds(ids), ids);
   assert.deepEqual(attachments.parseTaskAttachmentIds([ids[0], ids[0], ids[1]]), [ids[0], ids[1]]);
   assert.deepEqual(attachments.parseTaskAttachmentIds(undefined), []);
-  assert.throws(() => attachments.parseTaskAttachmentIds([...ids, "att_fifth"]), /最多添加 4 张/);
+  assert.throws(() => attachments.parseTaskAttachmentIds([...ids, "att_fifth"]), /最多添加 4 份/);
   assert.throws(() => attachments.parseTaskAttachmentIds(["att_missing"]), /不存在或已被清理/);
   assert.throws(() => attachments.parseTaskAttachmentIds("att_x"), /字符串数组/);
+});
+
+test("上传文档对扩展名、签名和编码进行验证，防止伪装文档或路径逃逸", () => {
+  const entry = attachments.saveAttachment({ name: "../计划.md", data: Buffer.from("第一章").toString("base64") });
+  assert.equal(entry.kind, "document");
+  assert.equal(entry.mimeType, "text/markdown");
+  assert(!entry.name.includes("/"));
+  assert.equal(attachments.requireAttachments([entry.id])[0]?.kind, "document");
+  assert(!attachments.isImageAttachment(entry));
+  assert.throws(() => attachments.saveAttachment({ name: "伪装.pdf", data: Buffer.from("hello").toString("base64") }), /有效的 PDF/);
+  assert.throws(() => attachments.saveAttachment({ name: "旧演示.ppt", data: Buffer.from("hello").toString("base64") }), /DOC\/PPT/);
+  assert.throws(() => attachments.saveAttachment({ name: "损坏.txt", data: encoded([0xff, 0x01]) }), /UTF-8/);
+});
+
+test("文件成果有独立类型并以真实 Office 字节保存，不写入模型提供的路径", () => {
+  const bytes = Buffer.from([80, 75, 3, 4, 10]);
+  const saved = attachments.saveDocumentArtifact(bytes, "../../审查报告", "docx");
+  assert.equal(saved.kind, "artifact");
+  assert(saved.name.endsWith(".docx"));
+  const [row] = attachments.requireAttachments([saved.id]);
+  assert.equal(path.dirname(row.filePath), path.join(home, "uploads"));
+  assert.deepEqual(fs.readFileSync(row.filePath), bytes);
+  assert.deepEqual(attachments.getAttachmentInfo([saved.id])?.map(file => file.id), [saved.id]);
 });

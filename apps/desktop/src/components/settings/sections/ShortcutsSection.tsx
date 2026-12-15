@@ -111,7 +111,7 @@ export function ShortcutsSection() {
                     <KeyRecorder onCapture={(next) => capture(cmd.id, next)} onCancel={() => setRecording(null)} />
                   ) : (
                     <div className="flex items-center gap-2">
-                      <kbd className="rounded border border-line bg-surface px-2 py-1 font-code text-[11.5px] text-fg">
+                      <kbd className="rounded-md bg-subtle px-2 py-1 font-code text-[11.5px] text-fg">
                         {formatKeys(keys)}
                       </kbd>
                       {cmd.rebindable && (

@@ -193,6 +193,8 @@ export interface TaskModelOption {
   displayName: string;
   source: "official" | "byok" | "local";
   actualModelName: string;
+  /** 仅「我的模型」独立创建的通道可编辑。凭证始终留在引擎。 */
+  personal?: { providerType: NonNullable<AddPersonalModelInput["providerType"]>; baseUrl: string };
   /** 所属逻辑模型 id（待激活条目也带上，便于界面判断激活状态） */
   logicalModelId?: string;
   /** 第三方进程 Provider 的来源限定插件 ID；官方/普通 BYOK 通道无此字段。 */
@@ -223,6 +225,14 @@ export const AddPersonalModelInputSchema = z.object({
 });
 export type AddPersonalModelInput = z.input<typeof AddPersonalModelInputSchema>;
 
+export const UpdatePersonalModelInputSchema = AddPersonalModelInputSchema.extend({
+  endpointId: z.string().trim().min(1),
+  providerType: AddPersonalModelInputSchema.shape.providerType.removeDefault(),
+  vision: z.boolean(),
+  apiKey: z.string().trim().optional()
+});
+export type UpdatePersonalModelInput = z.input<typeof UpdatePersonalModelInputSchema>;
+
 /** 对话消息内容部分：纯文本或图片（dataURL / base64），支持多模态识图 */
 export const ChatContentPartSchema = z.union([
   z.object({ type: z.literal("text"), text: z.string() }),
@@ -239,6 +249,7 @@ export type ChatMessage = z.infer<typeof ChatMessageSchema>;
 
 export const ChatSendInputSchema = z.object({
   messages: z.array(ChatMessageSchema).min(1),
+  attachmentIds: z.array(z.string().min(1).max(128)).max(4).optional(),
   preferredModelId: z.string().optional(),
   strict: z.boolean().default(false),
   /** 续接已有会话；缺省时 daemon 新建会话并在结果中返回 sessionId */

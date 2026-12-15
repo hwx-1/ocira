@@ -38,13 +38,14 @@ import {
   type PendingLocalSelection,
   type ReasoningEffort
 } from "./BotModelSelector";
+import { useDialogFocus } from "../lib/dialog-focus";
 
 const BTN =
-  "inline-flex shrink-0 items-center justify-center gap-1.5 rounded-full border border-line bg-surface px-3 py-1.5 text-[12px] font-medium text-fg-muted transition-colors hover:bg-hover hover:text-fg disabled:opacity-50";
+  "oc-button oc-button--subtle shrink-0 px-3 py-1.5 text-xs";
 const PRIMARY =
-  "inline-flex shrink-0 items-center justify-center gap-1.5 rounded-full bg-accent px-4 py-1.5 text-[12.5px] font-medium text-accent-contrast transition-opacity hover:opacity-90 disabled:opacity-40";
+  "oc-button oc-button--primary shrink-0 px-4 py-1.5 text-[12.5px]";
 const INPUT =
-  "w-full rounded-xl border border-line-strong/80 bg-surface px-3 py-2 text-[12.5px] text-fg outline-none transition-colors focus:border-line-strong disabled:opacity-50";
+  "oc-field w-full px-3 py-2 text-[12.5px] disabled:opacity-50";
 
 const ACCENT_COLORS = [
   "#3b82f6",
@@ -162,17 +163,24 @@ export function BotCreateFlow({
 
 /** 独立居中弹窗（对齐 Orca 点击侧栏 + → 从空白开始弹出的紧凑「新建 bot」卡片） */
 export function BotQuickCreateModal(props: BotCreateFlowProps & { open: boolean }) {
-  if (!props.open) return null;
-  const { open: _open, ...flowProps } = props;
+  const { open, ...flowProps } = props;
+  const { lang } = useI18n();
   const isWide = flowProps.initialMode === "templates";
+  const close = () => { if (!flowProps.busy) flowProps.onCancel(); };
+  const dialogRef = useDialogFocus({ onClose: close, enabled: open, initialFocus: "[data-bot-focus], input[type=search]" });
+  if (!open) return null;
   return (
     <div
-      className="fixed inset-0 z-[130] flex items-center justify-center bg-black/25 p-4 backdrop-blur-[2px]"
-      onClick={flowProps.onCancel}
+      className="oc-dialog-backdrop fixed inset-0 z-[130] flex items-center justify-center p-4"
+      onClick={close}
     >
       <div
-        className={`max-h-[calc(100vh-48px)] w-full overflow-y-auto ${
-          isWide ? "max-w-[920px] rounded-2xl border border-line bg-surface p-5 shadow-[0_24px_80px_rgba(0,0,0,0.2)]" : "max-w-[500px]"
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-label={lang === "en" ? "Create a bot" : "创建 Bot"}
+        className={`oc-dialog-surface max-h-[calc(100vh-48px)] w-full overflow-y-auto ${
+          isWide ? "max-w-[920px] p-5" : "max-w-[540px]"
         }`}
         onClick={(e) => e.stopPropagation()}
       >
@@ -286,11 +294,11 @@ function BotTemplatesBrowser({
       </div>
 
       {loading && templates.length === 0 ? (
-        <div className="rounded-2xl border border-line bg-surface py-12 text-center text-xs text-fg-muted">
+        <div className="rounded-lg bg-subtle/50 py-12 text-center text-xs text-fg-muted">
           {isEn ? "Loading templates…" : "正在加载模板库…"}
         </div>
       ) : filtered.length === 0 ? (
-        <div className="rounded-2xl border border-line bg-surface px-6 py-10 text-center">
+        <div className="rounded-lg bg-subtle/50 px-6 py-10 text-center">
           <p className="text-xs font-medium text-fg">
             {isEn ? `No templates match “${query}”` : `没有匹配「${query}」的模板`}
           </p>
@@ -315,10 +323,11 @@ function BotTemplatesBrowser({
                   type="button"
                   onClick={() => setPreviewId(tpl.id)}
                   onDoubleClick={() => onUseTemplate(tpl)}
-                  className={`group flex flex-col rounded-2xl border p-3.5 text-left transition-all ${
+                  aria-pressed={selected}
+                  className={`group flex flex-col rounded-xl p-3.5 text-left transition-colors ${
                     selected
-                      ? "border-line-strong bg-subtle/60 ring-1 ring-fg/10"
-                      : "border-line bg-surface hover:border-line-strong hover:bg-subtle/30"
+                      ? "bg-active text-fg"
+                      : "bg-subtle/55 hover:bg-hover"
                   }`}
                 >
                   <div className="flex items-start gap-2.5">
@@ -353,7 +362,7 @@ function BotTemplatesBrowser({
           </div>
 
           {active && (
-            <div className="relative flex flex-col overflow-hidden rounded-2xl border border-line bg-surface">
+            <div className="relative flex flex-col overflow-hidden rounded-xl bg-subtle/35">
               <div
                 aria-hidden
                 className="pointer-events-none absolute inset-x-0 top-0 h-20"
@@ -473,6 +482,8 @@ function BotCreateStudio({
   const [importingLocal, setImportingLocal] = useState(false);
 
   const avatarWrapRef = useRef<HTMLDivElement>(null);
+  const avatarTriggerRef = useRef<HTMLButtonElement>(null);
+  const projectTriggerRef = useRef<HTMLButtonElement>(null);
   const projectWrapRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -481,18 +492,8 @@ function BotCreateStudio({
       if (avatarWrapRef.current && !avatarWrapRef.current.contains(target)) setAvatarMenuOpen(false);
       if (projectWrapRef.current && !projectWrapRef.current.contains(target)) setProjectMenuOpen(false);
     };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        setAvatarMenuOpen(false);
-        setProjectMenuOpen(false);
-      }
-    };
     document.addEventListener("mousedown", onDown);
-    document.addEventListener("keydown", onKey);
-    return () => {
-      document.removeEventListener("mousedown", onDown);
-      document.removeEventListener("keydown", onKey);
-    };
+    return () => document.removeEventListener("mousedown", onDown);
   }, []);
 
   const toggleSkill = (id: string) => {
@@ -546,7 +547,7 @@ function BotCreateStudio({
   return (
     <form
       onSubmit={handleSubmit}
-      className="relative mx-auto w-full max-w-[496px] overflow-visible rounded-2xl border border-line bg-surface shadow-[0_20px_64px_rgba(0,0,0,0.14)]"
+      className="relative mx-auto w-full max-w-[520px] overflow-visible"
     >
       {/* Orca 风格柔和浅蓝顶部微光 */}
       <div
@@ -591,21 +592,30 @@ function BotCreateStudio({
 
         {/* 头像（可点击弹出编辑）+ 无边框大号名称输入 */}
         <div className="flex items-center gap-3.5">
-          <div className="relative" ref={avatarWrapRef}>
+          <div className="relative" ref={avatarWrapRef} onKeyDown={(event) => {
+            if (avatarMenuOpen && event.key === "Escape") {
+              event.preventDefault();
+              event.stopPropagation();
+              setAvatarMenuOpen(false);
+              avatarTriggerRef.current?.focus();
+            }
+          }}>
             <button
               type="button"
+              ref={avatarTriggerRef}
+              aria-expanded={avatarMenuOpen}
               onClick={() => setAvatarMenuOpen((v) => !v)}
               title={isEn ? "Change avatar & theme color" : "更换头像与主题色"}
               className="group relative block rounded-2xl transition-transform hover:scale-[1.03]"
             >
               <BotAvatar avatar={avatar} accentColor={accentColor} size="xl" />
-              <span className="absolute -right-1 -bottom-1 flex h-5 w-5 items-center justify-center rounded-full border border-line-strong bg-surface text-fg-muted shadow-xs transition-colors group-hover:text-fg">
+              <span className="absolute -right-1 -bottom-1 flex h-5 w-5 items-center justify-center rounded-full bg-subtle text-fg-muted transition-colors group-hover:text-fg">
                 <Pencil size={10} />
               </span>
             </button>
 
             {avatarMenuOpen && (
-              <div className="absolute top-[calc(100%+8px)] left-0 z-[200] max-h-[min(340px,50vh)] w-[264px] overflow-y-auto rounded-2xl border border-line-strong bg-surface p-3 shadow-[0_16px_44px_rgba(0,0,0,0.16)]">
+              <div className="oc-popover absolute top-[calc(100%+8px)] left-0 z-[200] max-h-[min(340px,50vh)] w-[264px] overflow-y-auto p-3">
                 <div className="mb-2 text-[11px] font-medium text-fg-faint">
                   {isEn ? "Avatar" : "选择头像"}
                 </div>
@@ -643,13 +653,14 @@ function BotCreateStudio({
           </div>
 
           <input
-            autoFocus
+            data-bot-focus
+            aria-label={isEn ? "Bot name" : "Bot 名称"}
             required
             maxLength={40}
             value={name}
             onChange={(e) => setName(e.target.value)}
             placeholder={isEn ? "Name" : "名称"}
-            className="min-w-0 flex-1 bg-transparent text-[19px] font-semibold tracking-tight text-fg outline-none placeholder:font-medium placeholder:text-fg-faint"
+            className="oc-field min-w-0 flex-1 py-2 text-[19px] font-semibold tracking-tight placeholder:font-medium"
           />
         </div>
 
@@ -663,7 +674,7 @@ function BotCreateStudio({
             value={persona}
             onChange={(e) => setPersona(e.target.value)}
             placeholder={isEn ? "What should this bot do, and where should it stop?" : "它负责什么、怎样交付、哪些事情需要先问你？"}
-            className="block min-h-[112px] w-full resize-y rounded-xl border border-line-strong/75 bg-surface px-3.5 py-3 text-[13px] leading-relaxed text-fg outline-none transition-colors placeholder:text-fg-faint focus:border-line-strong"
+            className="oc-field block min-h-[112px] w-full resize-y px-3.5 py-3 text-[13px] leading-relaxed"
           />
         </label>
 
@@ -676,11 +687,12 @@ function BotCreateStudio({
                 <button
                   key={skill.id}
                   type="button"
+                  aria-pressed={checked}
                   onClick={() => toggleSkill(skill.id)}
-                  className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] transition-colors ${
+                  className={`oc-button oc-button--compact px-2.5 py-1 text-[11px] ${
                     checked
-                      ? "border-line-strong bg-subtle text-fg"
-                      : "border-line bg-surface text-fg-faint line-through"
+                      ? "bg-active text-fg"
+                      : "bg-subtle text-fg-muted line-through"
                   }`}
                 >
                   <BookOpen size={11} />
@@ -692,9 +704,10 @@ function BotCreateStudio({
             {template.schedules.length > 0 && (
               <button
                 type="button"
+                aria-pressed={createSchedules}
                 onClick={() => setCreateSchedules((v) => !v)}
-                className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] transition-colors ${
-                  createSchedules ? "border-line-strong bg-subtle text-fg" : "border-line bg-surface text-fg-faint"
+                className={`oc-button oc-button--compact px-2.5 py-1 text-[11px] ${
+                  createSchedules ? "bg-active text-fg" : "bg-subtle text-fg-muted"
                 }`}
               >
                 <Clock3 size={11} />
@@ -705,9 +718,10 @@ function BotCreateStudio({
             {template.events.length > 0 && (
               <button
                 type="button"
+                aria-pressed={createEvents}
                 onClick={() => setCreateEvents((v) => !v)}
-                className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] transition-colors ${
-                  createEvents ? "border-line-strong bg-subtle text-fg" : "border-line bg-surface text-fg-faint"
+                className={`oc-button oc-button--compact px-2.5 py-1 text-[11px] ${
+                  createEvents ? "bg-active text-fg" : "bg-subtle text-fg-muted"
                 }`}
               >
                 <Zap size={11} />
@@ -758,9 +772,16 @@ function BotCreateStudio({
 
         {/* 轻量级「+ 关联项目」胶囊（对齐 Orca + Link to a project） */}
         <div className="flex flex-wrap items-center gap-2">
-          <div className="relative" ref={projectWrapRef}>
+          <div className="relative" ref={projectWrapRef} onKeyDown={(event) => {
+            if (projectMenuOpen && event.key === "Escape") {
+              event.preventDefault();
+              event.stopPropagation();
+              setProjectMenuOpen(false);
+              projectTriggerRef.current?.focus();
+            }
+          }}>
             {selectedProject ? (
-              <span className="inline-flex h-7 items-center gap-1.5 rounded-full border border-line-strong bg-subtle/70 pr-1.5 pl-2.5 text-[12px] text-fg">
+              <span className="inline-flex h-7 items-center gap-1.5 rounded-full bg-subtle/70 pr-1.5 pl-2.5 text-[12px] text-fg">
                 <Folder size={12} className="text-fg-muted" />
                 <span className="max-w-[180px] truncate">{selectedProject.name}</span>
                 <button
@@ -775,8 +796,10 @@ function BotCreateStudio({
             ) : (
               <button
                 type="button"
+                ref={projectTriggerRef}
+                aria-expanded={projectMenuOpen}
                 onClick={() => setProjectMenuOpen((v) => !v)}
-                className="inline-flex h-7 items-center gap-1.5 rounded-full border border-line bg-surface px-2.5 text-[12px] text-fg-muted transition-colors hover:border-line-strong hover:bg-hover/60 hover:text-fg"
+                className="oc-button oc-button--subtle oc-button--compact px-2.5 text-xs"
               >
                 <Plus size={12} />
                 <span>{isEn ? "Link to a project" : "关联代码项目"}</span>
@@ -784,7 +807,7 @@ function BotCreateStudio({
             )}
 
             {projectMenuOpen && (
-              <div className="absolute top-[calc(100%+6px)] left-0 z-[200] w-[248px] rounded-xl border border-line-strong bg-surface p-1.5 shadow-[0_14px_40px_rgba(0,0,0,0.14)]">
+              <div className="oc-popover absolute top-[calc(100%+6px)] left-0 z-[200] w-[248px] p-1.5">
                 {projects.length === 0 ? (
                   <div className="px-2.5 py-3 text-center text-[11.5px] text-fg-faint">
                     {isEn ? "No projects yet — you can link one later" : "还没有登记项目，可在首次对话中指定"}
@@ -929,7 +952,7 @@ function BotImportStudio({
   const accent = bundle?.accentColor || "#3b82f6";
 
   return (
-    <div className="relative mx-auto w-full max-w-[540px] overflow-hidden rounded-2xl border border-line bg-surface shadow-[0_20px_64px_rgba(0,0,0,0.14)]">
+    <div className="relative mx-auto w-full max-w-[540px] overflow-hidden">
       <div
         aria-hidden
         className="pointer-events-none absolute inset-x-0 top-0 h-20"
@@ -991,10 +1014,11 @@ function BotImportStudio({
               <BotAvatar avatar={bundle.avatar} accentColor={accent} size="lg" />
               <div className="grid min-w-0 flex-1 grid-cols-1 gap-2 sm:grid-cols-2">
                 <input className={INPUT} value={name} onChange={(e) => setName(e.target.value)} placeholder={isEn ? "Name" : "名称"} />
-                <div className="flex items-center gap-1.5 rounded-xl border border-line-strong/80 bg-surface px-2.5 text-xs">
+                <div className="oc-field flex items-center gap-1.5 px-2.5 text-xs">
                   <Folder size={12} className="shrink-0 text-fg-faint" />
                   <select
-                    className="h-8 min-w-0 flex-1 bg-transparent text-xs text-fg outline-none"
+                    className="oc-field-inner h-8 min-w-0 flex-1 text-xs"
+                    aria-label={isEn ? "Linked project" : "关联项目"}
                     value={projectPath}
                     onChange={(e) => setProjectPath(e.target.value)}
                   >

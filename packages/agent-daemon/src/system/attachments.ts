@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import type { AttachmentInfo } from "@myagent/protocol-sdk";
 import { daemonConfig } from "../config.js";
 import { daemonDb } from "../db/sqlite.js";
 
@@ -13,6 +14,66 @@ const ALLOWED_MIME: Record<string, string> = {
 };
 const MAX_BYTES = 8 * 1024 * 1024;
 export const MAX_TASK_ATTACHMENTS = 4;
+export const MAX_DOCUMENT_BYTES = 6 * 1024 * 1024;
+const documents = {
+  ".pdf": ["pdf", "application/pdf"],
+  ".docx": ["docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"],
+  ".pptx": ["pptx", "application/vnd.openxmlformats-officedocument.presentationml.presentation"],
+  ".txt": ["text", "text/plain"],
+  ".md": ["text", "text/markdown"],
+  ".csv": ["text", "text/csv"]
+} as const;
+type DocumentExtension = keyof typeof documents;
+type AttachmentRow = NonNullable<ReturnType<typeof daemonDb.getAttachment>>;
+
+export const isImageAttachment = (row: Pick<AttachmentRow, "mimeType">) => Object.hasOwn(ALLOWED_MIME, row.mimeType);
+
+function safeName(input: unknown, fallback: string) {
+  const name = String(input ?? "").normalize("NFC").replace(/[\/\\\x00-\x1f\x7f<>:"|?*]/g, "_").trim().replace(/^\.+|[. ]+$/g, "");
+  return Array.from(name || fallback).slice(0, 116).join("");
+}
+
+function identifyDocument(name: unknown) {
+  const extension = path.extname(String(name ?? "")).toLowerCase() as DocumentExtension;
+  return Object.hasOwn(documents, extension) ? { extension, mime: documents[extension][1], format: documents[extension][0] } : null;
+}
+
+function persistAttachment(bytes: Uint8Array, name: string, mimeType: string, extension: string, kind: NonNullable<AttachmentInfo["kind"]>): AttachmentInfo {
+  const id = `att_${randomUUID()}`;
+  fs.mkdirSync(uploadsDir, { recursive: true, mode: 0o700 });
+  const filePath = path.join(uploadsDir, `${id}${extension}`);
+  fs.writeFileSync(filePath, bytes, { flag: "wx", mode: 0o600 });
+  try {
+    daemonDb.createAttachment({ id, name, mimeType, size: bytes.length, filePath, kind });
+  } catch (err) {
+    try { fs.unlinkSync(filePath); } catch { /* best effort rollback */ }
+    throw err;
+  }
+  return { id, name, mimeType, size: bytes.length, createdAt: Date.now(), kind };
+}
+
+export function saveDocumentArtifact(bytes: Uint8Array, title: string, format: "pdf" | "docx" | "pptx"): AttachmentInfo {
+  if (!bytes.length || bytes.length > MAX_DOCUMENT_BYTES) throw new Error("生成文件为空或超过 6 MiB 上限");
+  const extension = `.${format}` as const;
+  const stem = title.toLowerCase().endsWith(extension) ? title.slice(0, -extension.length) : title;
+  return persistAttachment(bytes, `${safeName(stem, "生成文档")}${extension}`, documents[extension][1], extension, "artifact");
+}
+
+export function attachmentInfo(row: AttachmentRow): AttachmentInfo {
+  return {
+    id: row.id, name: row.name, mimeType: row.mimeType, size: row.size, createdAt: row.createdAt,
+    kind: row.kind ?? (isImageAttachment(row) ? "image" : "document")
+  };
+}
+
+export function getAttachmentInfo(ids: string[] | undefined): AttachmentInfo[] | undefined {
+  const found = (ids ?? []).flatMap((id) => {
+    const row = daemonDb.getAttachment(id);
+    return row && fs.existsSync(row.filePath) ? [attachmentInfo(row)] : [];
+  });
+  return found.length ? found : undefined;
+}
+
 
 /** 真实图片文件头；只信任 MIME 会让任意字节被送进视觉模型。 */
 const IMAGE_SIGNATURES: Record<string, (buf: Buffer) => boolean> = {
@@ -34,13 +95,7 @@ const uploadsDir = path.join(daemonConfig.homeDir, "uploads");
  * 保存客户端上传的图片附件（base64 / dataURL），落盘 ~/.myagent/uploads 并登记 DB。
  * 任务派发与对话识图均以附件 id 引用，避免大 payload 在 RPC 间反复传输。
  */
-export function saveAttachment(input: { name?: string; mimeType?: string; data: string }): {
-  id: string;
-  name: string;
-  mimeType: string;
-  size: number;
-  createdAt: number;
-} {
+export function saveAttachment(input: { name?: string; mimeType?: string; data: string }): AttachmentInfo {
   let mimeType = String(input.mimeType ?? "").trim().toLowerCase();
   let base64 = String(input.data ?? "").trim();
   const dataUrl = /^data:([^;,]+);base64,([A-Za-z0-9+/=\s]*)$/s.exec(base64);
@@ -48,45 +103,51 @@ export function saveAttachment(input: { name?: string; mimeType?: string; data: 
     mimeType = mimeType || dataUrl[1].toLowerCase();
     base64 = dataUrl[2];
   }
-  if (!ALLOWED_MIME[mimeType]) {
-    throw new Error(`不支持的图片类型: ${mimeType || "(未知)"}（仅支持 PNG / JPEG / WebP / GIF）`);
+  const imageExt = Object.hasOwn(ALLOWED_MIME, mimeType) ? ALLOWED_MIME[mimeType] : undefined;
+  const document = imageExt ? null : identifyDocument(input.name);
+  if (!imageExt && !document) {
+    throw new Error("不支持的图片类型或文档格式。请选择 PDF、DOCX、PPTX、TXT、MD、CSV 或 PNG、JPEG、WebP、GIF；旧版 DOC/PPT 请先另存为 DOCX/PPTX。");
   }
-  if (base64.length === 0) throw new Error("图片内容为空");
-  if (base64.length > Math.ceil(MAX_BYTES / 3) * 4) {
-    throw new Error(`图片超过 ${MAX_BYTES / 1024 / 1024}MB 上限`);
-  }
-  // 只接受规范、带填充的标准 Base64；禁止 base64url、缺填充以及非规范尾部比特。
+  const label = imageExt ? "图片" : "文档";
+  const max = imageExt ? MAX_BYTES : MAX_DOCUMENT_BYTES;
+  if (base64.length === 0) throw new Error(`${label}内容为空`);
+  if (base64.length > Math.ceil(max / 3) * 4) throw new Error(`${label}超过 ${max / 1024 / 1024}MB 上限`);
   if (!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(base64)) {
-    throw new Error("图片数据不是规范的 Base64 编码");
+    throw new Error(`${label}数据不是规范的 Base64 编码`);
   }
   const buf = Buffer.from(base64, "base64");
-  if (buf.length === 0) throw new Error("图片内容为空");
-  if (buf.length > MAX_BYTES) throw new Error(`图片超过 ${MAX_BYTES / 1024 / 1024}MB 上限`);
-  if (buf.toString("base64") !== base64) throw new Error("图片 Base64 编码不规范，请重新选择图片");
-  if (!IMAGE_SIGNATURES[mimeType](buf)) {
-    throw new Error(`图片内容与声明类型 ${mimeType} 不符，或文件已损坏`);
+  if (buf.length === 0) throw new Error(`${label}内容为空`);
+  if (buf.length > max) throw new Error(`${label}超过 ${max / 1024 / 1024}MB 上限`);
+  if (buf.toString("base64") !== base64) throw new Error(`${label} Base64 编码不规范，请重新选择`);
+  if (imageExt && !IMAGE_SIGNATURES[mimeType](buf)) throw new Error(`图片内容与声明类型 ${mimeType} 不符，或文件已损坏`);
+  if (document) {
+    if (document.format === "pdf" && !buf.subarray(0, 1024).includes(Buffer.from("%PDF-"))) throw new Error("文件不是有效的 PDF");
+    if ((document.format === "docx" || document.format === "pptx") &&
+        !(buf[0] === 0x50 && buf[1] === 0x4b && buf[2] === 3 && buf[3] === 4)) throw new Error("Office 文档无效、已损坏或受密码保护");
+    if (document.format === "text") {
+      try {
+        if (buf.includes(0)) throw new Error("binary");
+        new TextDecoder("utf-8", { fatal: true }).decode(buf);
+      } catch { throw new Error("请将文本文件保存为 UTF-8 后再上传"); }
+    }
   }
-
-  const id = `att_${randomUUID().slice(0, 12)}`;
-  fs.mkdirSync(uploadsDir, { recursive: true });
-  const filePath = path.join(uploadsDir, `${id}${ALLOWED_MIME[mimeType]}`);
-  fs.writeFileSync(filePath, buf);
-  const name = String(input.name ?? `图片${ALLOWED_MIME[mimeType]}`).slice(0, 120);
-  daemonDb.createAttachment({ id, name, mimeType, size: buf.length, filePath });
-  return { id, name, mimeType, size: buf.length, createdAt: Date.now() };
+  const extension = imageExt ?? document!.extension;
+  const provided = String(input.name ?? label);
+  const display = provided.toLowerCase().endsWith(extension) ? provided.slice(0, -extension.length) : provided;
+  return persistAttachment(buf, `${safeName(display, label)}${extension}`, document?.mime ?? mimeType, extension, imageExt ? "image" : "document");
 }
 
-/** 任务轮次最多 4 张图片：去重后校验归属记录，避免重复 ID 绕过数量与视觉上下文膨胀。 */
+/** 每轮最多 4 份附件：去重后校验归属记录，避免重复 ID 绕过数量与视觉上下文膨胀。 */
 export function parseTaskAttachmentIds(value: unknown): string[] {
   if (value === undefined || value === null) return [];
   if (!Array.isArray(value)) throw new Error("attachmentIds 必须是字符串数组");
   const ids = value.map((id) => {
-    if (typeof id !== "string" || !id.trim()) throw new Error("图片附件 ID 非法");
+    if (typeof id !== "string" || !id.trim()) throw new Error("附件 ID 非法");
     return id.trim();
   });
   const unique = [...new Set(ids)];
   if (unique.length > MAX_TASK_ATTACHMENTS) {
-    throw new Error(`每轮最多添加 ${MAX_TASK_ATTACHMENTS} 张图片`);
+    throw new Error(`每轮最多添加 ${MAX_TASK_ATTACHMENTS} 份附件`);
   }
   if (unique.length > 0) requireAttachments(unique);
   return unique;
@@ -96,7 +157,7 @@ export function parseTaskAttachmentIds(value: unknown): string[] {
 export function requireAttachments(ids: string[]) {
   return ids.map((id) => {
     const row = daemonDb.getAttachment(id);
-    if (!row || !fs.existsSync(row.filePath)) throw new Error(`图片附件不存在或已被清理: ${id}`);
+    if (!row || !fs.existsSync(row.filePath)) throw new Error(`附件不存在或已被清理: ${id}`);
     return row;
   });
 }

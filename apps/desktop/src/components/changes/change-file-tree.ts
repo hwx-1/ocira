@@ -195,3 +195,17 @@ export function fileBaseName(path: string): string {
   const separatorIndex = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));
   return separatorIndex >= 0 ? path.slice(separatorIndex + 1) : path;
 }
+
+export type ReviewFileFilter = "all" | "unreviewed" | "staged" | "unstaged";
+
+/** 保留正在审查的文件，便于撤销已审标记和跳到下一项。 */
+export function filterReviewFiles(
+  files: GitFileChange[], filter: ReviewFileFilter, viewed: ReadonlySet<string>, selected: string | null
+): GitFileChange[] {
+  if (filter === "all") return files;
+  return files.filter((file) => {
+    if (filter === "unreviewed") return !viewed.has(file.path) || file.path === selected;
+    if (filter === "staged") return file.staged;
+    return file.unstaged || file.untracked;
+  });
+}

@@ -116,7 +116,7 @@ export function Segmented<T extends string>({
           aria-pressed={value === id}
           className={`rounded-md px-3 py-1 text-xs transition-colors disabled:opacity-50 ${
             value === id
-              ? "bg-surface font-medium text-fg shadow-[0_1px_2px_rgba(0,0,0,0.06)]"
+              ? "bg-active font-medium text-fg"
               : "text-fg-muted hover:text-fg"
           }`}
           onClick={() => onChange(id)}
@@ -146,7 +146,7 @@ export function Select({
   return (
     <select
       aria-label={label}
-      className={`rounded-lg bg-subtle px-2.5 py-1.5 text-xs text-fg outline-none hover:bg-hover focus:bg-surface focus:ring-1 focus:ring-line-strong disabled:opacity-50 ${className}`}
+      className={`oc-field px-2.5 py-1.5 text-xs disabled:opacity-50 ${className}`}
       value={value}
       disabled={disabled}
       onChange={(e) => onChange(e.target.value)}
@@ -161,7 +161,7 @@ export function Select({
 }
 
 export const INPUT_CLASS =
-  "w-full rounded-lg bg-subtle px-2.5 py-1.5 text-xs text-fg outline-none focus:bg-surface focus:ring-1 focus:ring-line-strong disabled:opacity-50";
+  "oc-field w-full px-2.5 py-1.5 text-xs disabled:opacity-50";
 
 export function TextInput(props: React.InputHTMLAttributes<HTMLInputElement>) {
   return <input {...props} className={`${INPUT_CLASS} ${props.className ?? ""}`} />;
@@ -178,7 +178,8 @@ export function Button({
   disabled,
   busy,
   type = "button",
-  title
+  title,
+  buttonRef
 }: {
   children: React.ReactNode;
   onClick?: () => void;
@@ -187,20 +188,23 @@ export function Button({
   busy?: boolean;
   type?: "button" | "submit";
   title?: string;
+  buttonRef?: React.Ref<HTMLButtonElement>;
 }) {
   const tone =
     variant === "primary"
-      ? "bg-accent text-accent-contrast hover:opacity-90"
+      ? "oc-button--primary"
       : variant === "danger"
-        ? "bg-red-bg text-red hover:opacity-85"
-        : "bg-subtle text-fg hover:bg-hover";
+        ? "oc-button--danger"
+        : "oc-button--subtle";
   return (
     <button
+      ref={buttonRef}
       type={type}
       title={title}
       onClick={onClick}
       disabled={disabled || busy}
-      className={`flex shrink-0 items-center justify-center gap-1.5 rounded-full px-3.5 py-1.5 text-[12.5px] font-medium transition-colors disabled:opacity-50 ${tone}`}
+      aria-busy={busy || undefined}
+      className={`oc-button shrink-0 px-3.5 py-1.5 text-[12.5px] ${tone}`}
     >
       {busy && <Loader2 size={13} className="animate-spin" />}
       {children}
@@ -227,24 +231,36 @@ export function DangerConfirm({
   disabled?: boolean;
 }) {
   const [armed, setArmed] = React.useState(false);
-  React.useEffect(() => {
-    if (!armed) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setArmed(false);
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+  const trigger = React.useRef<HTMLButtonElement>(null);
+  const cancelButton = React.useRef<HTMLButtonElement>(null);
+  const restore = React.useRef(false);
+  React.useLayoutEffect(() => {
+    if (armed) cancelButton.current?.focus();
+    else if (restore.current) {
+      restore.current = false;
+      trigger.current?.focus();
+    }
   }, [armed]);
+  const cancel = () => {
+    restore.current = true;
+    setArmed(false);
+  };
 
   if (!armed) {
     return (
-      <Button variant="danger" onClick={() => setArmed(true)} disabled={disabled}>
+      <Button variant="danger" buttonRef={trigger} onClick={() => setArmed(true)} disabled={disabled}>
         {label}
       </Button>
     );
   }
   return (
-    <div className="flex items-center gap-2">
+    <div className="flex items-center gap-2" onKeyDown={(event) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        cancel();
+      }
+    }}>
       <Button
         variant="danger"
         onClick={() => {
@@ -255,7 +271,7 @@ export function DangerConfirm({
       >
         {confirmLabel}
       </Button>
-      <Button onClick={() => setArmed(false)}>{t("common.cancel")}</Button>
+      <Button onClick={cancel} buttonRef={cancelButton}>{t("common.cancel")}</Button>
     </div>
   );
 }
@@ -271,7 +287,7 @@ export function KeyRecorder({ onCapture, onCancel, label = t("shortcuts.record")
       type="button"
       autoFocus
       data-shortcut-recorder
-      className="rounded-md border border-line bg-surface px-2.5 py-1.5 text-left text-xs text-fg outline-none focus:border-accent"
+      className="oc-field px-2.5 py-1.5 text-left text-xs"
       onKeyDown={(event) => {
         if (event.key === "Tab" && !event.metaKey && !event.ctrlKey && !event.altKey) return;
         event.preventDefault();

@@ -51,14 +51,14 @@ const INSTRUCTION_LABEL: Record<WorkerInstruction["state"], string> = {
 };
 
 const INPUT =
-  "w-full rounded-lg border border-line-strong bg-surface px-2 py-1.5 text-xs text-fg outline-none focus:border-amber-border";
+  "oc-field w-full rounded-lg px-2 py-1.5 text-xs text-fg";
 const CHIP = "inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium whitespace-nowrap";
 const PRIMARY_BTN =
   "flex items-center justify-center gap-1.5 rounded-full bg-accent px-3 py-1.5 text-[12.5px] font-medium text-accent-contrast hover:opacity-90 disabled:opacity-50";
 const SECONDARY_BTN =
-  "flex items-center justify-center gap-1.5 rounded-full border border-line px-3 py-1.5 text-[12.5px] font-medium text-fg-muted hover:bg-hover disabled:opacity-50";
+  "oc-button oc-button--compact oc-button--subtle px-3 py-1.5";
 const DANGER_BTN =
-  "flex items-center justify-center gap-1.5 rounded-full border border-red/30 px-3 py-1.5 text-[12.5px] font-medium text-red hover:bg-red-bg disabled:opacity-50";
+  "oc-button oc-button--compact oc-button--danger px-3 py-1.5";
 
 interface WorkerDrawerProps {
   collab: CollabApi;
@@ -180,7 +180,7 @@ export function WorkerDrawer({ collab, workerId, onClose, onOpenTask }: WorkerDr
       </div>
 
       {worker && (
-        <div className="flex flex-wrap items-center gap-1.5 border-b border-line px-3 py-2 text-[11.5px] text-fg-muted">
+        <div className="flex flex-wrap items-center gap-1.5 bg-subtle/50 px-3 py-2 text-[11.5px] text-fg-muted">
           <span className={CHIP + " bg-active"}>第 {worker.round} 轮</span>
           <span className={CHIP + " bg-active"}>排队 {worker.queuedInstructions}</span>
           {worker.paused && <span className={`${CHIP} bg-amber-bg text-amber`}>队列已暂停</span>}
@@ -244,7 +244,7 @@ export function WorkerDrawer({ collab, workerId, onClose, onOpenTask }: WorkerDr
               <div className="mb-4 flex flex-col gap-1 py-1">
                 {transcript.length === 0 && <div className="py-2 text-center text-xs text-fg-faint">暂无转录</div>}
                 {transcript.map((item) => (
-                  <div key={item.cursor} className="border-b border-line/60 py-1.5 last:border-b-0">
+                  <div key={item.cursor} className="py-1.5">
                     <div className="flex items-center gap-1 text-[10.5px] text-fg-faint">
                       <span>#{item.cursor}</span>
                       <span>{item.type}</span>
@@ -260,7 +260,7 @@ export function WorkerDrawer({ collab, workerId, onClose, onOpenTask }: WorkerDr
             <div className="mb-4 flex flex-col">
               {detail.instructions.length === 0 && <div className="py-1 text-xs text-fg-faint">暂无指令</div>}
               {detail.instructions.map((ins) => (
-                <div key={ins.id} className="border-b border-line py-2 last:border-b-0">
+                <div key={ins.id} className="py-2">
                   <div className="flex items-center gap-1.5 text-[11px] text-fg-faint">
                     <span>#{ins.id}</span>
                     <span className={CHIP + " bg-active"}>{INSTRUCTION_LABEL[ins.state]}</span>
@@ -297,7 +297,7 @@ export function WorkerDrawer({ collab, workerId, onClose, onOpenTask }: WorkerDr
             <div className="mb-4 flex flex-col">
               {detail.mailbox.length === 0 && <div className="py-1 text-xs text-fg-faint">暂无消息</div>}
               {detail.mailbox.map((m) => (
-                <div key={m.id} className="border-b border-line py-2 last:border-b-0">
+                <div key={m.id} className="py-2">
                   <div className="flex items-center gap-1.5 text-[11px] text-fg-faint">
                     <span>#{m.id}</span>
                     <span className={CHIP + " bg-active"}>{m.type}</span>
@@ -337,7 +337,7 @@ export function WorkerDrawer({ collab, workerId, onClose, onOpenTask }: WorkerDr
             <div className="flex flex-col">
               {detail.audit.length === 0 && <div className="py-1 text-xs text-fg-faint">暂无审计</div>}
               {detail.audit.map((a) => (
-                <div key={a.id} className="border-b border-line py-2 text-[11.5px] text-fg-muted last:border-b-0">
+                <div key={a.id} className="py-2 text-[11.5px] text-fg-muted">
                   <div className="flex items-center gap-1.5 text-[11px] text-fg-faint">
                     <span>{a.action}</span>
                     <span>{a.actor}</span>
@@ -361,7 +361,7 @@ export function WorkerDrawer({ collab, workerId, onClose, onOpenTask }: WorkerDr
         )}
         <textarea
           rows={2}
-          className="w-full resize-none rounded-lg border border-line-strong bg-surface px-2 py-1.5 text-xs leading-[1.6] text-fg outline-none focus:border-amber-border disabled:opacity-50"
+          className="oc-field w-full resize-none rounded-lg px-2 py-1.5 text-xs leading-[1.6] text-fg disabled:opacity-50"
           placeholder={overrideMode ? "覆盖：作废排队与执行中的指令，换成这条" : "追加指令（执行中则排队，本轮结束后续跑）"}
           value={prompt}
           disabled={released}

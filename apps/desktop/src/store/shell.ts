@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { DOCK_DEFAULT_WIDTH, normalizeDockWidth, normalizeTabStripLimit, TAB_STRIP_TIGHT_WIDTH } from "../lib/dock-layout";
 
 /**
  * 工作区布局：标签 + 分屏树（对齐 Orca 的 tabs / split panes）。
@@ -50,15 +51,11 @@ interface DockPrefs {
   tab: DockTab | null;
   width: number;
   maximized: boolean;
-}
-
-function clampDockWidth(width: number): number {
-  const maxByViewport = typeof window === "undefined" ? 860 : Math.max(420, window.innerWidth - 580);
-  return Math.min(Math.max(Math.round(width), 320), maxByViewport);
+  tabStripLimit: number | null;
 }
 
 function loadDockPrefs(): DockPrefs {
-  const fallback: DockPrefs = { open: false, tabs: [], tab: null, width: 440, maximized: false };
+  const fallback: DockPrefs = { open: false, tabs: [], tab: null, width: DOCK_DEFAULT_WIDTH, maximized: false, tabStripLimit: null };
   try {
     const raw = localStorage.getItem(DOCK_PREFS_KEY);
     if (!raw) return fallback;
@@ -76,15 +73,16 @@ function loadDockPrefs(): DockPrefs {
       open: parsed.tab === "visual" && tabs.length === 0 ? false : typeof parsed.open === "boolean" ? parsed.open : fallback.open,
       tabs,
       tab,
-      width: Number.isFinite(width) ? clampDockWidth(width) : fallback.width,
-      maximized: Boolean(parsed.maximized && isDockTab(parsed.tab))
+      width: Number.isFinite(width) ? normalizeDockWidth(width) : fallback.width,
+      maximized: Boolean(parsed.open && parsed.maximized && tab),
+      tabStripLimit: normalizeTabStripLimit(parsed.tabStripLimit)
     };
   } catch {
     return fallback;
   }
 }
 
-function persistDockPrefs(state: Pick<ShellState, "dockOpen" | "dockTabs" | "dockTab" | "dockWidth" | "dockMaximized">) {
+function persistDockPrefs(state: Pick<ShellState, "dockOpen" | "dockTabs" | "dockTab" | "dockWidth" | "dockMaximized" | "dockTabStripLimit">) {
   try {
     localStorage.setItem(
       DOCK_PREFS_KEY,
@@ -93,7 +91,8 @@ function persistDockPrefs(state: Pick<ShellState, "dockOpen" | "dockTabs" | "doc
         tabs: state.dockTabs,
         tab: state.dockTab,
         width: state.dockWidth,
-        maximized: state.dockMaximized
+        maximized: state.dockMaximized,
+        tabStripLimit: state.dockTabStripLimit
       })
     );
   } catch {
@@ -113,6 +112,9 @@ interface ShellState {
   dockTab: DockTab | null;
   dockWidth: number;
   dockMaximized: boolean;
+  dockTabStripLimit: number | null;
+  setDockTabStripLimit: (width: number | null, persist?: boolean) => void;
+  toggleDockTabStrip: () => void;
   setDockOpen: (open: boolean) => void;
   openDockTab: (tab: DockTab) => void;
   closeDockTab: (tab: DockTab) => void;
@@ -226,6 +228,17 @@ export const useShell = create<ShellState>((set, get) => ({
   dockTab: initialDockPrefs.tab,
   dockWidth: initialDockPrefs.width,
   dockMaximized: initialDockPrefs.maximized,
+  dockTabStripLimit: initialDockPrefs.tabStripLimit,
+
+  setDockTabStripLimit(width, persist = false) {
+    set({ dockTabStripLimit: normalizeTabStripLimit(width) });
+    if (persist) persistDockPrefs(get());
+  },
+
+  toggleDockTabStrip() {
+    const state = get();
+    state.setDockTabStripLimit(state.dockTabStripLimit === null ? TAB_STRIP_TIGHT_WIDTH : null, true);
+  },
 
   setDockOpen(open) {
     // 关闭最大化面板时同时还原布局，避免下次打开仍然只剩右侧工作区
@@ -251,7 +264,7 @@ export const useShell = create<ShellState>((set, get) => ({
         state.dockTab === tab
           ? (nextTabs[Math.min(index, nextTabs.length - 1)] ?? null)
           : state.dockTab;
-      return { dockTabs: nextTabs, dockTab: nextTab };
+      return { dockTabs: nextTabs, dockTab: nextTab, dockMaximized: nextTab !== null && state.dockMaximized };
     });
     persistDockPrefs(get());
   },
@@ -277,7 +290,7 @@ export const useShell = create<ShellState>((set, get) => ({
   },
 
   setDockWidth(width, persist = false) {
-    const next = clampDockWidth(width);
+    const next = normalizeDockWidth(width);
     set({ dockWidth: next });
     if (persist) persistDockPrefs(get());
   },

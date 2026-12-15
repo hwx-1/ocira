@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useId, useRef, useState } from "react";
 import { ChevronDown } from "lucide-react";
 
 interface PickerProps {
@@ -19,6 +19,14 @@ interface PickerProps {
 /** Composer 底部的胶囊选择器 + 上弹菜单（对齐 Codex 输入框工具条交互） */
 export function Picker({ icon, label, alignRight, menuClassName, variant, disabled, warning, children, title }: PickerProps) {
   const [open, setOpen] = useState(false);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+  const id = useId();
+  const close = (restore = false) => {
+    const hadMenuFocus = menuRef.current?.contains(document.activeElement);
+    setOpen(false);
+    if (restore || hadMenuFocus) triggerRef.current?.focus({ preventScroll: true });
+  };
   const trigger = variant === "chip"
     ? `px-2.5 text-[12px] ${open ? "bg-active text-fg" : "bg-hover/70 text-fg-muted hover:bg-hover hover:text-fg"}`
     : warning
@@ -27,14 +35,17 @@ export function Picker({ icon, label, alignRight, menuClassName, variant, disabl
   return (
     <div className="relative" onKeyDown={(event) => {
       if (event.key === "Escape" && open) {
+        event.preventDefault();
         event.stopPropagation();
-        setOpen(false);
+        close(true);
       }
     }}>
       <button
+        ref={triggerRef}
         type="button"
         title={title}
         aria-expanded={open}
+        aria-controls={open ? id : undefined}
         disabled={disabled}
         onClick={() => setOpen((v) => !v)}
         className={`flex h-7 min-w-0 max-w-[220px] items-center gap-1.5 rounded-full px-2 text-xs disabled:cursor-default disabled:opacity-50 ${trigger}`}
@@ -45,13 +56,13 @@ export function Picker({ icon, label, alignRight, menuClassName, variant, disabl
       </button>
       {open && (
         <>
-          <div className="fixed inset-0 z-50" onClick={() => setOpen(false)} />
-          <div
-            className={`absolute bottom-[calc(100%+6px)] z-[60] max-h-[300px] w-max max-w-[320px] overflow-y-auto rounded-2xl bg-surface p-1.5 shadow-[0_12px_36px_rgba(15,23,42,0.12)] ring-1 ring-line ${
+          <div className="fixed inset-0 z-50" aria-hidden="true" onClick={() => close()} />
+          <div ref={menuRef} id={id}
+            className={`oc-popover absolute bottom-[calc(100%+6px)] z-[60] max-h-[300px] w-max max-w-[320px] overflow-y-auto p-1.5 ${
               alignRight ? "right-0" : "left-0"
             } ${menuClassName ?? ""}`}
           >
-            {children(() => setOpen(false))}
+            {children(() => close())}
           </div>
         </>
       )}
@@ -65,15 +76,18 @@ interface MenuItemProps {
   onClick: () => void;
   primary: string;
   sub?: string;
+  hint?: string;
   icon?: React.ReactNode;
 }
 
-export function MenuItem({ selected, disabled, onClick, primary, sub, icon }: MenuItemProps) {
+export function MenuItem({ selected, disabled, onClick, primary, sub, icon, hint }: MenuItemProps) {
   return (
     <button
       type="button"
       disabled={disabled}
       aria-pressed={selected}
+      title={hint}
+      aria-description={hint}
       onClick={onClick}
       className={`flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[12.5px] text-fg disabled:cursor-default disabled:opacity-60 ${
         selected ? "bg-active" : "hover:bg-hover"
@@ -81,7 +95,7 @@ export function MenuItem({ selected, disabled, onClick, primary, sub, icon }: Me
     >
       {icon}
       <span className="min-w-0 flex-1">
-        <span className="block truncate" title={primary}>{primary}</span>
+        <span className="block truncate" title={hint || primary}>{primary}</span>
         {sub && <span className="block truncate text-[11px] text-fg-faint">{sub}</span>}
       </span>
     </button>

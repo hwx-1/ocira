@@ -14,7 +14,7 @@ interface EditorEmptyStateProps {
 const Hint = ({ keys, label, icon }: { keys: string; label: string; icon: React.ReactNode }) => (
   <span className="flex items-center gap-1.5 text-xs text-fg-faint">
     {icon}
-    <kbd className="rounded border border-line bg-subtle px-1.5 py-0.5 text-[10px] text-fg-muted">{keys}</kbd>
+    <kbd className="rounded bg-subtle px-1.5 py-0.5 text-[10px] text-fg-muted">{keys}</kbd>
     {label}
   </span>
 );
@@ -34,7 +34,7 @@ export function EditorEmptyState({ hasRoot, disabled, aiShortcut, onPickFolder, 
         {!hasRoot && (
           <button
             type="button"
-            className="rounded-full bg-accent px-4 py-1.5 text-xs text-accent-contrast disabled:opacity-50"
+            className="oc-button oc-button--primary px-4 py-1.5 text-xs"
             onClick={onPickFolder}
             disabled={disabled}
           >
@@ -44,7 +44,7 @@ export function EditorEmptyState({ hasRoot, disabled, aiShortcut, onPickFolder, 
         {!treeOpen && onShowTree && (
           <button
             type="button"
-            className="flex items-center gap-1.5 rounded-full border border-line px-4 py-1.5 text-xs text-fg hover:bg-hover"
+            className="oc-button gap-1.5 px-4 py-1.5 text-xs"
             onClick={onShowTree}
           >
             <FolderTree size={13} />
@@ -53,7 +53,7 @@ export function EditorEmptyState({ hasRoot, disabled, aiShortcut, onPickFolder, 
         )}
         <button
           type="button"
-          className="rounded-full border border-line px-4 py-1.5 text-xs text-fg hover:bg-hover disabled:opacity-50"
+          className="oc-button px-4 py-1.5 text-xs"
           onClick={onQuickOpen}
           disabled={disabled || !hasRoot}
         >

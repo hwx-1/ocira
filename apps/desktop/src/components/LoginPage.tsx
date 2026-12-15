@@ -46,12 +46,12 @@ export function LoginPage({ busy, error, browserWaiting, browserError, onBrowser
           <div className="flex w-full items-center gap-2.5 rounded-xl bg-subtle px-3.5 py-3 text-left text-fg-muted">
             <Loader2 size={18} className="shrink-0 animate-spin" />
             <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-              <strong className="text-[12.5px] text-fg">等待浏览器授权…</strong>
+              <strong className="text-[12.5px] text-fg" role="status">等待浏览器授权…</strong>
               <span className="text-[11px] leading-[1.5] text-fg-faint">已在系统浏览器打开授权页，完成登录后会自动回到这里</span>
             </div>
             <button
               type="button"
-              className="flex shrink-0 items-center gap-1.5 rounded-full border border-line-strong bg-surface px-3 py-1.5 text-[12.5px] font-medium text-fg hover:bg-hover"
+              className="oc-button oc-button--subtle shrink-0 px-3 py-1.5 text-[12.5px]"
               onClick={onCancelBrowser}
             >
               <X size={13} />
@@ -65,7 +65,7 @@ export function LoginPage({ busy, error, browserWaiting, browserError, onBrowser
                 <button
                   type="button"
                   key={p.id}
-                  className="flex w-full items-center justify-center gap-2 rounded-full bg-accent px-3.5 py-2.5 text-[13px] font-semibold text-accent-contrast hover:opacity-90 disabled:opacity-60"
+                  className="oc-button oc-button--subtle w-full px-3.5 py-2.5 text-[13px]"
                   disabled={busy}
                   onClick={() => onBrowserLogin(p.id)}
                 >
@@ -82,7 +82,7 @@ export function LoginPage({ busy, error, browserWaiting, browserError, onBrowser
         )}
 
         {displayError && (
-          <div className="w-full rounded-lg bg-red-bg px-3 py-2 text-left text-xs leading-[1.5] text-red">
+          <div className="w-full rounded-lg bg-red-bg px-3 py-2 text-left text-xs leading-[1.5] text-red" role="alert">
             {displayError}
           </div>
         )}

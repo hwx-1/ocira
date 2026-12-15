@@ -7,6 +7,7 @@ import { t, useI18n } from "../../lib/i18n";
 import type { AccountOverview } from "../../lib/workspace-types";
 import { SettingsProvider } from "./context";
 import { Note } from "./primitives";
+import { useDialogFocus } from "../../lib/dialog-focus";
 import { GROUPS, SECTIONS, type SectionId } from "./registry";
 
 export const OPEN_SETTINGS_EVENT = "myagent:open-settings";
@@ -80,23 +81,16 @@ export function SettingsShell(props: SettingsShellProps) {
     return () => window.removeEventListener(OPEN_SETTINGS_EVENT, onOpen);
   }, [select]);
 
-  // Escape：优先收起窄屏抽屉；如果不在快捷键录入或危险确认中，关闭整个设置弹窗
-  useEffect(() => {
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return;
-      if (event.defaultPrevented) return;
-      const target = event.target as HTMLElement | null;
-      if (target?.closest("[data-shortcut-recorder]")) return;
-      if (target === searchRef.current && query) return;
-      if (navOpen) {
-        setNavOpen(false);
-        return;
-      }
-      props.onBack?.();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [navOpen, props.onBack, query]);
+  const navToggleRef = useRef<HTMLButtonElement>(null);
+  const closeNav = () => {
+    setNavOpen(false);
+    requestAnimationFrame(() => navToggleRef.current?.focus());
+  };
+  const openNav = () => {
+    setNavOpen(true);
+    requestAnimationFrame(() => searchRef.current?.focus());
+  };
+  const dialogRef = useDialogFocus({ onClose: () => { if (navOpen) closeNav(); else props.onBack?.(); } });
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -158,22 +152,23 @@ export function SettingsShell(props: SettingsShellProps) {
   return (
     <SettingsProvider value={value}>
       <div
-        className="fixed inset-0 z-[90] flex items-center justify-center bg-black/25 p-3 backdrop-blur-[2px] sm:p-5"
-        role="dialog"
-        aria-modal="true"
-        aria-label={t("settings.title")}
+        className="oc-dialog-backdrop fixed inset-0 flex items-center justify-center z-[90] p-3 sm:p-5"
         onClick={() => props.onBack?.()}
       >
         <div
+          ref={dialogRef}
+          role="dialog"
+          aria-modal="true"
+          aria-label={t("settings.title")}
           data-settings-shell
-          className="@container relative flex h-[min(780px,calc(100vh-24px))] w-[min(1080px,calc(100vw-24px))] overflow-hidden rounded-2xl bg-surface shadow-[0_24px_80px_rgba(0,0,0,0.18)]"
+          className="oc-dialog-surface @container relative flex h-[min(780px,calc(100vh-24px))] w-[min(1080px,calc(100vw-24px))] overflow-hidden"
           onClick={(e) => e.stopPropagation()}
         >
           {/* 窄屏导航抽屉的遮罩 */}
           {navOpen && (
             <div
               className="absolute inset-0 z-20 bg-black/20 @min-[720px]:hidden"
-              onClick={() => setNavOpen(false)}
+              onClick={closeNav}
               aria-hidden="true"
             />
           )}
@@ -202,7 +197,7 @@ export function SettingsShell(props: SettingsShellProps) {
               <button
                 type="button"
                 className="flex h-7 w-7 items-center justify-center rounded-lg text-fg-muted hover:bg-hover @min-[720px]:hidden"
-                onClick={() => setNavOpen(false)}
+                onClick={closeNav}
                 aria-label={t("common.close")}
               >
                 <X size={15} />
@@ -214,7 +209,9 @@ export function SettingsShell(props: SettingsShellProps) {
               <Search size={13} className="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-fg-faint" />
               <input
                 ref={searchRef}
-                className="w-full rounded-full bg-surface py-1.5 pr-7 pl-8 text-xs text-fg outline-none placeholder:text-fg-faint focus:ring-1 focus:ring-line-strong"
+                type="search"
+                aria-label={t("settings.search")}
+                className="oc-field w-full py-1.5 pr-7 pl-8 text-xs"
                 value={query}
                 placeholder={t("settings.search")}
                 onChange={(e) => setQuery(e.target.value)}
@@ -228,6 +225,7 @@ export function SettingsShell(props: SettingsShellProps) {
                     }
                   } else if (e.key === "Enter" && visible[0]) {
                     select(visible[0].id);
+                    if (navOpen) closeNav();
                   }
                 }}
               />
@@ -281,7 +279,10 @@ export function SettingsShell(props: SettingsShellProps) {
                           className={`mb-0.5 flex h-8 w-full items-center gap-2.5 rounded-lg px-2 text-left text-[13px] transition-colors ${
                             selected ? "bg-active font-medium text-fg" : "text-fg-muted hover:bg-hover hover:text-fg"
                           }`}
-                          onClick={() => select(section.id)}
+                          onClick={() => {
+                            select(section.id);
+                            if (navOpen) closeNav();
+                          }}
                         >
                           <Icon size={15} className={`shrink-0 ${selected ? "text-fg" : "text-fg-faint"}`} />
                           <span className="min-w-0 flex-1 truncate">{t(`settings.section.${section.id}`)}</span>
@@ -325,7 +326,8 @@ export function SettingsShell(props: SettingsShellProps) {
               )}
               <button
                 type="button"
-                onClick={() => setNavOpen(true)}
+                ref={navToggleRef}
+                onClick={openNav}
                 aria-expanded={navOpen}
                 className="rounded-md px-2 py-1 text-xs text-fg-muted hover:bg-hover"
               >

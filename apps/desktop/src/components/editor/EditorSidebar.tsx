@@ -171,7 +171,7 @@ export function EditorSidebar(props: EditorSidebarProps) {
       <div className="flex h-9 shrink-0 items-center gap-1 px-2">
         <FolderOpen size={14} className="shrink-0 text-fg-muted" />
         <select
-          className="min-w-0 flex-1 truncate rounded bg-transparent px-1 py-1 text-xs text-fg outline-none hover:bg-hover disabled:opacity-50"
+          className="oc-field min-w-0 flex-1 truncate px-1 py-1 text-xs"
           value={activeRoot}
           onChange={(e) => onSelectRoot(e.target.value)}
           disabled={disabled}
@@ -184,38 +184,38 @@ export function EditorSidebar(props: EditorSidebarProps) {
             </option>
           ))}
         </select>
-        <button type="button" className="rounded p-1 text-fg-muted hover:bg-hover" title="快速打开文件（⌘P）" onClick={onQuickOpen}>
+        <button type="button" className="oc-button oc-button--icon oc-button--compact h-[26px] w-[26px]" title="快速打开文件（⌘P）" onClick={onQuickOpen}>
           <Search size={13} />
         </button>
         {onToggleHidden && (
           <button
             type="button"
-            className={`rounded p-1 hover:bg-hover ${showHidden ? "bg-active text-fg" : "text-fg-muted"}`}
+            className={`oc-button oc-button--icon oc-button--compact h-[26px] w-[26px] ${showHidden ? "bg-active text-fg" : "text-fg-muted"}`}
             title={showHidden ? "隐藏点开头的文件" : "显示隐藏文件"}
             onClick={onToggleHidden}
           >
             {showHidden ? <Eye size={13} /> : <EyeOff size={13} />}
           </button>
         )}
-        <button type="button" className="rounded p-1 text-fg-muted hover:bg-hover" title="刷新当前目录" onClick={onRefresh} disabled={!activeRoot}>
+        <button type="button" className="oc-button oc-button--icon oc-button--compact h-[26px] w-[26px]" title="刷新当前目录" onClick={onRefresh} disabled={!activeRoot}>
           <RefreshCw size={13} />
         </button>
-        <button type="button" className="rounded p-1 text-fg-muted hover:bg-hover" title="收起文件树（⌘B）" onClick={onCollapse}>
+        <button type="button" className="oc-button oc-button--icon oc-button--compact h-[26px] w-[26px]" title="收起文件树（⌘B）" onClick={onCollapse}>
           <PanelLeftClose size={13} />
         </button>
       </div>
 
-      <div className="relative mx-2 mb-2 flex h-7 shrink-0 items-center gap-1 rounded-md border border-line bg-surface px-2">
+      <div className="oc-field relative mx-2 mb-2 flex h-8 shrink-0 items-center gap-1 px-2">
         <Search size={12} className="shrink-0 text-fg-faint" />
         <input
-          className="min-w-0 flex-1 bg-transparent text-xs text-fg outline-none placeholder:text-fg-faint"
+          className="oc-field-inner min-w-0 flex-1 text-xs placeholder:text-fg-faint"
           value={filter}
           onChange={(e) => setFilter(e.target.value)}
           placeholder="筛选文件"
           aria-label="筛选当前文件树"
         />
         {filter && (
-          <button type="button" className="text-fg-faint hover:text-fg" title="清除筛选" onClick={() => setFilter("")}>
+          <button type="button" className="oc-button oc-button--icon oc-button--compact h-[26px] w-[26px]" title="清除筛选" onClick={() => setFilter("")}>
             <X size={11} />
           </button>
         )}
@@ -224,7 +224,7 @@ export function EditorSidebar(props: EditorSidebarProps) {
       <div className="flex shrink-0 items-center gap-1 px-2 pb-2">
         <button
           type="button"
-          className="flex min-w-0 flex-1 items-center gap-1 rounded border border-line px-2 py-1 text-xs text-fg-muted hover:bg-hover disabled:opacity-50"
+          className="oc-button oc-button--compact min-w-0 flex-1 justify-start gap-1 px-2 text-xs"
           onClick={() => (canPickFolder ? void onPickFolder() : setPathOpen(true))}
           disabled={disabled}
           title={canPickFolder ? "用系统选择器引入一个本机文件夹" : "浏览器预览下没有系统选择器：改用路径引入"}
@@ -232,10 +232,10 @@ export function EditorSidebar(props: EditorSidebarProps) {
           <FolderPlus size={13} />
           <span className="truncate">引入文件夹…</span>
         </button>
-        <button type="button" className="rounded p-1 text-fg-muted hover:bg-hover" title="新建文件" onClick={() => onStartCreate("file")} disabled={disabled || !activeRoot}>
+        <button type="button" className="oc-button oc-button--icon oc-button--compact h-[26px] w-[26px]" title="新建文件" onClick={() => onStartCreate("file")} disabled={disabled || !activeRoot}>
           <FilePlus2 size={13} />
         </button>
-        <button type="button" className="rounded p-1 text-fg-muted hover:bg-hover" title="新建文件夹" onClick={() => onStartCreate("dir")} disabled={disabled || !activeRoot}>
+        <button type="button" className="oc-button oc-button--icon oc-button--compact h-[26px] w-[26px]" title="新建文件夹" onClick={() => onStartCreate("dir")} disabled={disabled || !activeRoot}>
           <FolderPlus size={13} />
         </button>
       </div>
@@ -243,7 +243,7 @@ export function EditorSidebar(props: EditorSidebarProps) {
       {pathOpen && (
         <div className="flex shrink-0 items-center gap-1 px-2 pb-2">
           <input
-            className="min-w-0 flex-1 rounded border border-line bg-surface px-2 py-1 text-xs text-fg outline-none focus:border-amber-border"
+            className="oc-field min-w-0 flex-1 px-2 py-1 text-xs"
             placeholder="粘贴本机绝对路径，回车引入"
             value={rootInput}
             onChange={(e) => setRootInput(e.target.value)}
@@ -253,7 +253,7 @@ export function EditorSidebar(props: EditorSidebarProps) {
             }}
             disabled={disabled}
           />
-          <button type="button" className="rounded p-1 text-fg-muted hover:bg-hover" title="引入该路径" onClick={() => void submitPath()} disabled={disabled || !rootInput.trim()}>
+          <button type="button" className="oc-button oc-button--icon oc-button--compact h-[26px] w-[26px]" title="引入该路径" onClick={() => void submitPath()} disabled={disabled || !rootInput.trim()}>
             <FolderPlus size={13} />
           </button>
           {canPickFolder && (
@@ -266,7 +266,7 @@ export function EditorSidebar(props: EditorSidebarProps) {
       {!pathOpen && canPickFolder && (
         <button
           type="button"
-          className="mx-2 mb-2 shrink-0 rounded px-2 py-1 text-left text-[11px] text-fg-faint hover:bg-hover"
+          className="oc-button oc-button--compact mx-2 mb-2 shrink-0 justify-start px-2 text-left text-[11px] text-fg-muted"
           onClick={() => setPathOpen(true)}
         >
           用路径引入…
@@ -276,7 +276,7 @@ export function EditorSidebar(props: EditorSidebarProps) {
       {creating && (
         <div className="flex shrink-0 items-center gap-1 px-2 pb-2">
           <input
-            className="min-w-0 flex-1 rounded border border-line bg-surface px-2 py-1 text-xs text-fg outline-none focus:border-amber-border"
+            className="oc-field min-w-0 flex-1 px-2 py-1 text-xs"
             autoFocus
             placeholder={creating === "dir" ? "文件夹名（可含子路径）" : "文件名，如 notes.md"}
             value={createName}
@@ -286,10 +286,10 @@ export function EditorSidebar(props: EditorSidebarProps) {
               if (e.key === "Escape") onCancelCreate();
             }}
           />
-          <button type="button" className="rounded bg-accent px-2 py-1 text-xs text-accent-contrast" onClick={onSubmitCreate}>
+          <button type="button" className="oc-button oc-button--compact oc-button--primary px-2 text-xs" onClick={onSubmitCreate}>
             创建
           </button>
-          <button type="button" className="rounded p-1 text-fg-muted hover:bg-hover" onClick={onCancelCreate}>
+          <button type="button" className="oc-button oc-button--icon oc-button--compact h-[26px] w-[26px]" onClick={onCancelCreate}>
             <X size={12} />
           </button>
         </div>
@@ -300,7 +300,7 @@ export function EditorSidebar(props: EditorSidebarProps) {
         tabIndex={0}
         role="tree"
         aria-label="文件树"
-        className="min-h-0 flex-1 overflow-auto pb-2 outline-none"
+        className="min-h-0 flex-1 overflow-auto pb-2 focus-visible:outline-offset-[-2px]!"
         onKeyDown={onKeyDown}
       >
         {activeRoot ? (
@@ -320,7 +320,7 @@ export function EditorSidebar(props: EditorSidebarProps) {
                 role="treeitem"
                 aria-selected={active}
                 aria-expanded={entry.isDir ? showAsOpen : undefined}
-                className={`group flex h-7 w-full items-center gap-1 pr-2 text-left text-xs outline-none ${
+                className={`group mx-1 flex h-7 w-[calc(100%_-_0.5rem)] items-center gap-1 rounded-md pr-2 text-left text-xs focus-visible:outline-offset-[-2px]! ${
                   active ? "bg-active text-fg" : focused ? "bg-hover text-fg" : "text-fg-muted hover:bg-hover"
                 }`}
                 style={{ paddingLeft: 8 + depth * 14 }}

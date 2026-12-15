@@ -15,7 +15,6 @@ import {
   ListChecks,
   Loader2,
   Network,
-  PanelRight,
   Pencil,
   RotateCcw,
   RotateCw,
@@ -27,6 +26,8 @@ import {
   X
 } from "lucide-react";
 import { DEFAULT_GENERAL_EXPERT_ID, type ExpertConfig } from "@myagent/protocol-sdk";
+import { DocumentCards } from "./thread/DocumentCards";
+import { isImageAttachment, type AttachmentDisplay } from "../lib/document-attachments";
 import { useAttachmentPreviews, type AttachmentPreview } from "../lib/attachment-cache";
 import { daemonRpc } from "../lib/daemon-rpc";
 import { parseGeneratedAssets } from "../lib/generated-assets";
@@ -78,7 +79,7 @@ interface TaskThreadProps {
   onRefresh: () => void;
   onOpenWeb: () => void;
   changesOpen: boolean;
-  onToggleChanges: () => void;
+  toolbar?: React.ReactNode;
   onOpenChanges: (filePath?: string) => void;
   onOpenFiles?: () => void;
   onDiscardWorktree?: () => void;
@@ -135,7 +136,8 @@ function groupTimelineTurns(initialPrompt: string, initialAttachmentIds: string[
           if (!current.attachmentIds.includes(id)) current.attachmentIds.push(id);
         }
       }
-      current.items.push(item);
+      const owner = item.kind === "artifact" && item.round ? [...turns].reverse().find((turn) => turn.round === item.round) : undefined;
+      (owner ?? current).items.push(item);
     }
   }
   return turns;
@@ -185,7 +187,7 @@ export function TaskThread(props: TaskThreadProps) {
     onRefresh,
     onOpenWeb,
     changesOpen,
-    onToggleChanges,
+    toolbar,
     onOpenChanges,
     onDiscardWorktree,
     onEditPrompt,
@@ -363,6 +365,18 @@ export function TaskThread(props: TaskThreadProps) {
     [turns]
   );
   const attachmentPreviews = useAttachmentPreviews(allAttachmentIds);
+  const [artifactSnapshot, setArtifactSnapshot] = useState<{ taskId: string; files: (AttachmentDisplay & { round?: number })[] }>();
+  useEffect(() => {
+    if (!detail?.loaded) return;
+    let active = true;
+    void daemonRpc.request<{ artifacts: (AttachmentDisplay & { round?: number })[] }>("task.artifacts", { taskId: task.id })
+      .then((reply) => {
+        if (active && Array.isArray(reply?.artifacts)) setArtifactSnapshot({ taskId: task.id, files: reply.artifacts });
+      }).catch(() => undefined);
+    return () => { active = false; };
+  }, [task.id, task.round, task.status, task.updatedAt, detail?.loaded]);
+  const liveArtifactIds = new Set((detail?.items ?? []).flatMap((item) => item.kind === "artifact" ? [item.artifact.id] : []));
+  const fallbackArtifacts = artifactSnapshot?.taskId === task.id ? artifactSnapshot.files.filter((file) => !liveArtifactIds.has(file.id)) : [];
 
   const activeWorkStats = useMemo(() => {
     const workNodes = Object.values(detail?.nodes ?? {}).filter((n) => !isSystemNodeId(n.nodeId));
@@ -440,14 +454,7 @@ export function TaskThread(props: TaskThreadProps) {
         <button type="button" className={ICON_BTN} onClick={onOpenWeb} title="打开 Web 完整工作台">
           <ExternalLink size={14} />
         </button>
-        <button
-          type="button"
-          className={`${ICON_BTN} ${changesOpen ? "bg-active text-fg" : ""}`}
-          onClick={onToggleChanges}
-          title={changesOpen ? "收起右侧工作面板" : "打开右侧工作面板"}
-        >
-          <PanelRight size={14} />
-        </button>
+        {toolbar}
       </header>
 
       <div className="relative flex min-h-0 flex-1 overflow-hidden">
@@ -473,6 +480,7 @@ export function TaskThread(props: TaskThreadProps) {
                   approvalBusy={approvalBusy}
                   fileStats={fileStats}
                   attachmentPreviews={attachmentPreviews}
+                  fallbackArtifacts={fallbackArtifacts.filter((file) => file.round == null || !turns.some((entry) => entry.round === file.round) ? idx === visibleTurns.length - 1 : file.round === turn.round)}
                   onPreviewImage={setLightboxImage}
                   onEditPrompt={onEditPrompt}
                   onRecallTurn={(turnKey, wasRunning) => {
@@ -602,6 +610,7 @@ function TurnSection({
   approvalBusy,
   fileStats,
   attachmentPreviews,
+  fallbackArtifacts,
   onPreviewImage,
   onEditPrompt,
   onRecallTurn,
@@ -621,6 +630,7 @@ function TurnSection({
   approvalBusy: Record<string, "approve" | "reject">;
   fileStats: FileChangeStat[];
   attachmentPreviews: Record<string, AttachmentPreview>;
+  fallbackArtifacts: AttachmentDisplay[];
   onPreviewImage: (img: AttachmentPreview) => void;
   onEditPrompt?: (newPrompt: string, attachmentIds: string[], round: number) => Promise<void> | void;
   onRecallTurn?: (turnKey: string, wasRunning: boolean) => void;
@@ -710,7 +720,7 @@ function TurnSection({
     .find((it): it is Extract<TimelineItem, { kind: "worktree" }> => it.kind === "worktree" && it.action === "committed");
 
   const processItems = turn.items.filter((it) => {
-    if (it.kind === "finished" || it.kind === "follow_up" || it.kind === "vision") return false;
+    if (it.kind === "finished" || it.kind === "follow_up" || it.kind === "vision" || it.kind === "artifact") return false;
     if (it.kind === "approval" && !it.resolved && pendingIds.has(it.approval.approvalId)) return false;
     if (isFinished && it === committedWorktreeItem && it.hasChanges) return false;
     return true;
@@ -810,10 +820,13 @@ function TurnSection({
     </div>
   ) : null;
 
-  const turnImages = useMemo(
-    () => turn.attachmentIds.map((id) => attachmentPreviews[id]).filter((x): x is AttachmentPreview => Boolean(x)),
-    [turn.attachmentIds, attachmentPreviews]
-  );
+  const turnAttachments = turn.attachmentIds.map((id) => attachmentPreviews[id]).filter((x): x is AttachmentPreview => Boolean(x));
+  const turnImages = turnAttachments.filter((file) => file.dataUrl && isImageAttachment({ ...file, dataURL: file.dataUrl }));
+  const turnDocuments = turnAttachments.filter((file) => !isImageAttachment({ ...file, dataURL: file.dataUrl }));
+  const artifacts = Array.from(new Map([
+    ...fallbackArtifacts.map((file) => [file.id, file] as const),
+    ...turn.items.flatMap((item) => item.kind === "artifact" ? [[item.artifact.id, item.artifact] as const] : [])
+  ]).values());
 
   const commitEditPrompt = async () => {
     const trimmed = promptDraft.trim();
@@ -842,7 +855,7 @@ function TurnSection({
                 type="button"
                 onClick={() => onPreviewImage(img)}
                 title={`点击查看大图：${img.name}`}
-                className="group/img relative overflow-hidden rounded-xl border border-line bg-surface shadow-[0_2px_10px_rgba(0,0,0,0.06)] transition-transform hover:scale-[1.02]"
+                className="group/img relative overflow-hidden rounded-xl bg-subtle transition-transform hover:scale-[1.02]"
               >
                 <img
                   src={img.dataUrl}
@@ -853,6 +866,7 @@ function TurnSection({
             ))}
           </div>
         )}
+        <DocumentCards files={turnDocuments} alignEnd />
         {editingPrompt ? (
           <div className="flex w-full flex-col items-end gap-1">
             <MessageEditor
@@ -956,17 +970,18 @@ function TurnSection({
         />
       ))}
 
-      {isFinished && finalResult && (
-        <AssistantReply body={finalResultBody} copyText={finalResult}
+      {(artifacts.length > 0 || (isFinished && finalResult)) && (
+        <AssistantReply body={isFinished ? finalResultBody : ""} copyText={isFinished ? finalResult : undefined}
           state={turnStatus === "completed" ? "final" : "partial"}
           label={turnStatus === "completed" ? "最终回复" : turnStatus === "waiting_input" ? "等待你的回答" : "已有输出"}>
+          <DocumentCards files={artifacts} />
           {finalResultAssets.length > 0 && (
             <GeneratedAssetCards assets={finalResultAssets} projectPath={task.workspacePath} />
           )}
         </AssistantReply>
       )}
 
-      {turnStatus === "completed" && !finalResult && (
+      {turnStatus === "completed" && !finalResult && !artifacts.length && (
         <div className={META_ROW}>
           <CircleCheck size={14} className="text-green" />
           <span>任务已完成{hasVisibleProcess ? "，展开上方过程可查看执行详情" : ""}</span>
@@ -1008,7 +1023,7 @@ function VisionActivity({ item }: { item: Extract<TimelineItem, { kind: "vision"
         <span>已分析 {item.attachmentIds.length} 张图片</span>
       </div>
       {summary && (
-        <div className="mt-1.5 rounded-xl border border-line/70 bg-subtle/40 px-3.5 py-2.5">
+        <div className="mt-1.5 rounded-xl bg-subtle/65 px-3.5 py-2.5">
           <Markdown text={summary} className="text-[12.5px] leading-[1.7] text-fg-muted" />
         </div>
       )}
@@ -1410,7 +1425,7 @@ export function ApprovalCard({
       {!isResolved && rejectingPlan ? (
         <div className="mt-2 flex flex-col gap-2">
           <textarea
-            className="min-h-[64px] w-full resize-y rounded-lg bg-surface px-2.5 py-2 text-[12px] text-fg outline-none focus:ring-1 focus:ring-line-strong"
+            className="oc-field min-h-[64px] w-full resize-y rounded-lg px-2.5 py-2 text-[12px] text-fg"
             value={planFeedback}
             onChange={(event) => setPlanFeedback(event.target.value)}
             placeholder="说明计划需要如何调整（必填）"

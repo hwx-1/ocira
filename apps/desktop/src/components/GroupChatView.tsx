@@ -106,7 +106,7 @@ const WORKER_STATE_LABEL: Record<WorkerState, string> = { ...STATE_LABEL, releas
 const WORKER_STATE_DOT: Record<WorkerState, string> = { ...STATE_DOT, released: "bg-fg-faint" };
 
 const INPUT =
-  "w-full rounded-lg bg-subtle px-2.5 py-1.5 text-xs text-fg outline-none focus:bg-surface focus:ring-1 focus:ring-line-strong";
+  "oc-field w-full rounded-lg px-2.5 py-1.5 text-xs text-fg";
 const ICON_BTN =
   "flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded text-fg-faint hover:bg-hover hover:text-fg";
 const CHIP = "inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium whitespace-nowrap";
@@ -156,6 +156,8 @@ interface GroupChatViewProps {
   disabled: boolean;
   /** 右侧工具/变更面板展开时收窄，与对话、任务详情保持同一栏宽 */
   dockOpen?: boolean;
+  toolbar?: React.ReactNode;
+  onProjectPathChange?: (path: string | null) => void;
 }
 
 /** 叠放群成员头像组（仿 Orca BotGroupFaces） */
@@ -278,7 +280,7 @@ function GroupStreamingMessageCard({
 }
 
 /** Orca Bot Group 式群聊：支持「轻量多 Bot 并发讨论」与「独立 worktree 并行派活」双模式 */
-export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, setCreation, projects, approvals, approvalBusy, onResolve, onOpenTask, disabled, dockOpen }: GroupChatViewProps) {
+export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, setCreation, projects, approvals, approvalBusy, onResolve, onOpenTask, disabled, dockOpen, toolbar, onProjectPathChange }: GroupChatViewProps) {
   const { prefs } = usePrefs();
   const [activeId, setActiveId] = useState<string | null>(null);
   const [mode, setMode] = useState<"chat" | "runs">("chat");
@@ -331,6 +333,7 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
   const workersMenuRef = useRef<HTMLDivElement>(null);
 
   const active = collab.groups.find((g) => g.id === activeId) ?? null;
+  useEffect(() => { onProjectPathChange?.(active?.projectPath ?? null); }, [active?.projectPath, onProjectPathChange]);
   const messages = activeId ? collab.messages[activeId] ?? [] : [];
   const streamingList = activeId ? collab.streamingMessages[activeId] ?? [] : [];
   const statuses = activeId ? collab.statuses[activeId] ?? [] : [];
@@ -1074,8 +1077,8 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
         {/* 悬浮把手：贴在聊天区左边缘、竖直居中；>>> 展开，<<< 收起 */}
         <button
           type="button"
-          className={`absolute top-1/2 z-30 flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded-full border bg-surface text-fg-muted shadow-[0_2px_10px_rgba(15,23,42,0.14)] transition-all duration-200 hover:scale-105 hover:text-fg hover:shadow-[0_3px_14px_rgba(15,23,42,0.2)] focus-visible:ring-2 focus-visible:ring-line-strong focus-visible:outline-none ${
-            listCollapsed ? "left-1.5 border-line" : "-left-3.5 border-line-strong"
+          className={`absolute top-1/2 z-30 flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded-full bg-surface text-fg-muted shadow-[0_2px_10px_rgba(15,23,42,0.14)] transition-colors hover:bg-hover hover:text-fg ${
+            listCollapsed ? "left-1.5" : "-left-3.5"
           }`}
           title={listCollapsed ? "展开群聊列表（>>>）" : "收起群聊列表（<<<）"}
           aria-label={listCollapsed ? "展开群聊列表" : "收起群聊列表"}
@@ -1088,6 +1091,7 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
           </span>
         </button>
 
+        {mode === "runs" || !active ? toolbar && <div className="absolute top-2 right-3 z-20">{toolbar}</div> : null}
         {mode === "runs" ? (
           <RunsPanel collab={collab} projects={projects} />
         ) : (
@@ -1095,10 +1099,11 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
           {active ? (
             <>
               {/* 顶部 Header */}
-              <div className="flex items-center gap-2 px-4 py-2.5">
+              <div className="flex flex-wrap items-center gap-2 px-4 py-2.5">
                 <GroupFaces memberIds={active.memberIds} botOf={botOf} />
                 {renaming ? (
                   <input
+                    aria-label="重命名群聊"
                     className={`${INPUT} max-w-[200px]`}
                     autoFocus
                     value={renameDraft}
@@ -1180,7 +1185,7 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
                       <ChevronDown size={11} />
                     </button>
                     {workersOpen && (
-                      <div className="absolute top-full right-0 z-30 mt-1.5 w-[280px] rounded-2xl bg-surface p-1.5 shadow-[0_12px_36px_rgba(15,23,42,0.16)] ring-1 ring-line">
+                      <div className="absolute top-full right-0 z-30 mt-1.5 w-[280px] oc-popover rounded-2xl p-1.5">
                         <div className="flex items-center justify-between px-2 py-1 text-[10.5px] font-medium text-fg-faint">
                           <span>Bot 独立沙箱（点击查看过程与变更）</span>
                           <span>{groupWorkers.length} 个</span>
@@ -1249,6 +1254,7 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
                 >
                   <Trash2 size={13} />
                 </button>
+                {toolbar}
               </div>
 
               {groupView === "messages" && (
@@ -1351,7 +1357,7 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
               <div hidden={groupView !== "messages"} className={`relative mx-auto mt-1 mb-4 w-[calc(100%-40px)] ${chatColumnMax(dockOpen)}`}>
                 {/* @ 自动补全弹窗 */}
                 {mentionQuery && mentionOptions.length > 0 && (
-                  <div className="absolute right-0 bottom-full left-0 z-20 mb-1.5 max-h-[220px] overflow-y-auto rounded-2xl bg-surface p-1.5 shadow-[0_12px_36px_rgba(15,23,42,0.16)] ring-1 ring-line">
+                  <div className="absolute right-0 bottom-full left-0 z-20 mb-1.5 max-h-[220px] overflow-y-auto oc-popover rounded-2xl p-1.5">
                     <div className="px-2 py-1 text-[10.5px] font-medium text-fg-faint">
                       选择要 @ 的成员（↑↓ 选择 · Enter/Tab 确认）
                     </div>
@@ -1395,7 +1401,7 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
                   />
                 )}
 
-                <div className="rounded-[22px] bg-subtle px-3.5 pt-3 pb-2.5 transition-all focus-within:bg-surface focus-within:shadow-[0_6px_28px_rgba(15,23,42,0.08)] focus-within:ring-1 focus-within:ring-line-strong">
+                <div className="rounded-[22px] oc-field px-3.5 pt-3 pb-2.5">
                   {turnSkills.length > 0 && (
                     <div className="mb-1.5 flex flex-wrap items-center gap-1.5">
                       <TurnSkillBadges
@@ -1418,7 +1424,7 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
                   <textarea
                     ref={textareaRef}
                     rows={2}
-                    className="max-h-[200px] w-full resize-none border-0 bg-transparent px-1 py-0.5 text-[13px] leading-[1.6] text-fg outline-none placeholder:text-fg-faint disabled:opacity-50"
+                    className="max-h-[200px] w-full resize-none oc-field-inner px-1 py-0.5 text-[13px] leading-[1.6] text-fg placeholder:text-fg-faint disabled:opacity-50"
                     placeholder={
                       sendMode === "chat"
                         ? "在群里发起讨论，输入 @ 召唤 Bot（如 @all），输入 / 召唤本机 Skill…"
@@ -1596,9 +1602,9 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
         {active && (focusedBot || openedPrivateBots.length > 0) && (
           <aside aria-label={focusedBot ? `${focusedBot.name} 工作区` : "Bot 工作区"}
             data-group-bot-workspace
-            className={`absolute z-[35] min-h-0 min-w-0 flex-col overflow-hidden rounded-2xl border border-line-strong bg-surface shadow-[0_12px_38px_rgba(0,0,0,0.19)] ${
+            className={`oc-popover absolute z-[35] min-h-0 min-w-0 flex-col overflow-hidden rounded-2xl ${
               workspaceVisible ? "flex" : "hidden"
-            } ${workspaceExpanded ? "inset-2" : "bottom-2 right-2 top-[52px] w-[370px] max-w-[calc(100%-1rem)] @min-[850px]:static @min-[850px]:m-2 @min-[850px]:ml-0 @min-[850px]:shrink-0 @min-[850px]:shadow-none"}`}
+            } ${workspaceExpanded ? "inset-2" : "bottom-2 right-2 top-[52px] w-[370px] max-w-[calc(100%-1rem)] @min-[850px]:static @min-[850px]:m-2 @min-[850px]:ml-0 @min-[850px]:shrink-0 @min-[850px]:border-0 @min-[850px]:shadow-none"}`}
             onKeyDown={(event) => {
               if (event.key !== "Escape" || event.nativeEvent.isComposing || event.defaultPrevented) return;
               event.stopPropagation();
@@ -1607,7 +1613,7 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
             }}>
             {focusedBot && (
               <>
-                <header className="flex shrink-0 items-center gap-2 border-b border-line bg-subtle/65 p-3">
+                <header className="flex shrink-0 items-center gap-2 bg-subtle/55 p-3">
                   <BotAvatar avatar={focusedBot.avatar} size="sm" state={botVisualStateFromRuntime(selectedStatus?.status ?? "idle")} />
                   <div className="min-w-0 flex-1">
                     <div className="truncate text-[13px] font-semibold text-fg">{focusedBot.name} · 工作区</div>
@@ -1621,7 +1627,7 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
                   <button ref={workspaceCloseRef} type="button" className={ICON_BTN} aria-label="关闭 Bot 工作区"
                     title="关闭 Bot 工作区" onClick={closeBotWorkspace}><X size={16} /></button>
                 </header>
-                <div aria-label="工作区内容" role="group" className="flex shrink-0 items-center gap-1 border-b border-line px-3 py-1.5 text-xs">
+                <div aria-label="工作区内容" role="group" className="flex shrink-0 items-center gap-1 px-3 py-2 text-xs">
                   <button type="button" aria-pressed={workspaceTab === "work"} onClick={() => setWorkspaceTab("work")}
                     className={`rounded-lg px-2.5 py-1.5 ${workspaceTab === "work" ? "bg-active font-medium text-fg" : "text-fg-muted hover:bg-hover"}`}>工作树与进度</button>
                   <button type="button" aria-pressed={workspaceTab === "chat"}

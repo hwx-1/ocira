@@ -27,31 +27,31 @@ export interface AgentAccent {
 const AGENT_ACCENTS: AgentAccent[] = [
   {
     id: "indigo",
-    badgeClass: "bg-blue/10 text-blue border border-blue/20",
+    badgeClass: "bg-blue/10 text-blue",
     dotClass: "bg-blue",
     ringClass: "border-blue/40"
   },
   {
     id: "emerald",
-    badgeClass: "bg-green-bg text-green border border-green/20",
+    badgeClass: "bg-green-bg text-green",
     dotClass: "bg-green",
     ringClass: "border-green/40"
   },
   {
     id: "amber",
-    badgeClass: "bg-amber-bg text-amber border border-amber-border",
+    badgeClass: "bg-amber-bg text-amber",
     dotClass: "bg-amber",
     ringClass: "border-amber-border"
   },
   {
     id: "rose",
-    badgeClass: "bg-red-bg text-red border border-red/20",
+    badgeClass: "bg-red-bg text-red",
     dotClass: "bg-red",
     ringClass: "border-red/35"
   },
   {
     id: "slate",
-    badgeClass: "bg-active text-fg border border-line-strong",
+    badgeClass: "bg-active text-fg",
     dotClass: "bg-fg-muted",
     ringClass: "border-fg-faint"
   }

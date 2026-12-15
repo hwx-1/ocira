@@ -17,6 +17,7 @@ import {
   RpcRequestSchema,
   TaskModelChoiceSchema,
   TaskStartParamsSchema,
+  type AttachmentInfo,
   type BotInfo,
   type BotTaskCreatedResult,
   type BotWebhookFilter,
@@ -101,7 +102,8 @@ import { KeepAwake } from "../system/keep-awake.js";
 import { notifyDesktop } from "../system/notify.js";
 import { Semaphore } from "../system/semaphore.js";
 import { createQueueTools } from "../system/queue-tools.js";
-import { attachmentDataURL, parseTaskAttachmentIds, requireAttachments, saveAttachment } from "../system/attachments.js";
+import { attachmentDataURL, attachmentInfo, getAttachmentInfo, isImageAttachment, parseTaskAttachmentIds, requireAttachments, saveAttachment } from "../system/attachments.js";
+import { attachmentTitle, buildAttachmentContext, createDocumentTool, DOCUMENT_GENERATION_RULE, requestsDocumentOutput } from "../documents/document-tools.js";
 import { prepareTaskExecution } from "../system/execution-preparation.js";
 import { decideQueuedFollowUps } from "../system/follow-up-queue.js";
 import { installPlugin, listPlugins, setPluginEnabled, uninstallPlugin } from "../system/plugins.js";
@@ -275,9 +277,9 @@ function countToolCalls(entry: any, taskId: string, name: string, cwd: string) {
  */
 const CHAT_ASSET_RULE = [
   "【生成素材必须真实落盘】",
-  "- 用户需要图片、图标、PDF、字体等素材时，必须把完整素材内容直接写在回复里，系统会自动写入项目目录并在消息里列出文件路径；",
+  "- 用户需要图片、图标、字体等素材时，必须把完整素材内容直接写在回复里，系统会自动写入项目目录并在消息里列出文件路径；",
   "- SVG / 图标：用 ```svg 文件名.svg 代码块输出完整 <svg> 源码；",
-  '- PNG / JPG / PDF 等二进制素材：用 ```myagent-asset {"name":"文件名.png","mimeType":"image/png"} 代码块输出完整 base64 内容（或直接给出 data URL）；',
+  '- PNG / JPG 等图片素材：用 ```myagent-asset {"name":"文件名.png","mimeType":"image/png"} 代码块输出完整 base64 内容（或直接给出 data URL）；',
   "- 严禁只回一句「已生成」而不给出素材内容，也不要把素材拆成无法解析的片段。"
 ].join("\n");
 
@@ -397,6 +399,7 @@ export class DaemonControlHub {
   /** 全局任务并发上限；超出的任务排队等待槽位（随设置页「速度」动态调整） */
   private taskSemaphore = new Semaphore(engineSettings.get().execution.maxConcurrentTasks);
   /** 运行/排队中的任务 -> 取消控制器与启动状态 */
+  private taskDocumentTools = new Map<string, ReturnType<typeof createDocumentTool>>();
   private activeTasks = new Map<string, { controller: AbortController; started: boolean }>();
   /** Codex-style mid-turn steering buffer: consumed between tool steps without aborting in-flight work. */
   private steeringQueues = new Map<string, Array<{ followUpId: number; prompt: string }>>();
@@ -796,19 +799,20 @@ export class DaemonControlHub {
       // 群任务板工具与专家能力包无关：仅任务板模式派发的任务开放认领 / 汇报，避免「并行派活」被任务板带偏
       getExtraTools: (taskId) => {
         const task = daemonDb.getTask(taskId);
-        if (!task?.groupId || !task.botId) return {};
+        const document = this.taskDocumentTools.get(taskId);
+        const localTools = document ? { create_document: document } : {};
+        if (!task?.groupId || !task.botId) return localTools;
         const bot = daemonDb.getBot(task.botId);
-        if (!bot) return {};
-        if (!this.isGroupBoardTask(taskId)) return {};
+        if (!bot || !this.isGroupBoardTask(taskId)) return localTools;
         const groupId = task.groupId;
-        return createGroupBoardTools({
+        return { ...localTools, ...createGroupBoardTools({
           taskId,
           groupId,
           botId: bot.id,
           botName: bot.name,
           appendMessage: (row) => this.appendGroupBoardMessage({ groupId, ...row }),
           boardUpdated: (boardTask) => this.emitBoardUpdated(boardTask)
-        });
+        }) };
       }
     });
     // DeepSeek Harness「万物皆可插件」：12 类内置核心能力作为独立插件挂载到同一 Harness；
@@ -944,14 +948,14 @@ export class DaemonControlHub {
     return dispatched;
   }
 
-  private recordBotTaskChat(botId: string, taskId: string, prompt: string, title: string, sessionId?: string) {
+  private recordBotTaskChat(botId: string, taskId: string, prompt: string, title: string, sessionId?: string, attachmentIds?: string[]) {
     const chatSessionId = sessionId ?? `cs_${randomUUID()}`;
     daemonDb.appendChatTurn({
       sessionId: chatSessionId,
       botId,
       newTitle: sessionId ? undefined : title,
       messages: [
-        { role: "user", content: prompt },
+        { role: "user", content: prompt, attachmentIds },
         { role: "assistant", content: "", taskId }
       ]
     });
@@ -981,9 +985,13 @@ export class DaemonControlHub {
       botId: z.string().min(1),
       sessionId: z.string().min(1).optional(),
       projectPath: z.string().trim().min(1).optional(),
-      prompt: z.string().trim().min(1).max(20_000),
+      prompt: z.string().trim().max(20_000),
+      attachmentIds: z.array(z.string().min(1).max(128)).max(4).optional(),
       skillIds: z.array(z.string().min(1)).max(12).optional()
     }).parse(params);
+    const attachmentIds = parseTaskAttachmentIds(input.attachmentIds);
+    if (!input.prompt && !attachmentIds.length) throw new Error("请输入任务要求");
+    if (!input.prompt) input.prompt = "请阅读并总结附件。";
     const bot = this.requireBot(input.botId);
     if (!bot.enabled) throw new Error("Bot 已暂停，请先启用");
     const session = this.chatSessionForTurn(input.sessionId, bot.id);
@@ -1018,10 +1026,11 @@ export class DaemonControlHub {
       expertId: bot.expert_id ?? undefined,
       modelSelection: modelPool.selectBotModel(bot.preferred_model_id),
       requirePlanApproval: bot.approval_mode === "manual",
-      hasUntrustedEvent
+      hasUntrustedEvent,
+      attachmentIds
     });
     try {
-      const sessionId = this.recordBotTaskChat(bot.id, taskId, input.prompt, input.prompt.slice(0, 40), session?.id);
+      const sessionId = this.recordBotTaskChat(bot.id, taskId, input.prompt, input.prompt.slice(0, 40), session?.id, attachmentIds);
       return { sessionId, taskId, workerId };
     } catch (err) {
       this.cancelBotTask(taskId);
@@ -1197,6 +1206,7 @@ export class DaemonControlHub {
       if (client.readyState !== WebSocket.OPEN || !this.isAuthed(client)) continue;
       const pairingId = this.remotePairingIds.get(client);
       if (pairingId) {
+        if (type === "task.artifact_created") continue;
         // 远控只收到自己 attach 的终端输出，其他终端内容不外泄
         if (terminalEvent && !this.remoteTerminals.get(client)?.has(terminalId)) continue;
         remoteStream.deliver(pairingId, client, payload, seq);
@@ -1447,17 +1457,27 @@ export class DaemonControlHub {
     }
   }
 
-  private acceptChatTurn(ws: WebSocket, id: string | number | undefined, input: ChatSendInput) {
+  private async acceptChatTurn(ws: WebSocket, id: string | number | undefined, input: ChatSendInput) {
     const bot = input.botId ? this.requireBot(input.botId) : undefined;
     if (bot && !bot.enabled) throw new Error("Bot 已暂停，请先启用");
     const existing = this.chatSessionForTurn(input.sessionId, bot?.id);
     const last = input.messages.at(-1);
-    if (bot && (last?.role !== "user" || (!chatTextOf(last.content).trim() && !chatImagesOf(last.content).length))) {
+    const attached = requireAttachments(parseTaskAttachmentIds(input.attachmentIds));
+    if (this.remotePairingIds.has(ws) && attached.some((row) => !isImageAttachment(row))) throw new Error("文档附件仅支持本机桌面端");
+    if (attached.length > 0 && last?.role !== "user") throw new Error("附件必须随用户消息发送");
+    if (bot && (last?.role !== "user" || (!chatTextOf(last.content).trim() && !chatImagesOf(last.content).length && !attached.length))) {
       throw new Error("请输入消息");
     }
     const sessionId = existing?.id ?? `cs_${randomUUID()}`;
     const lastText = chatTextOf(last?.content).trim();
-    const lastImages = chatImagesOf(last?.content);
+    const lastImages = [...chatImagesOf(last?.content), ...attached.filter(isImageAttachment).map(attachmentDataURL)];
+    const docIds = attached.filter((row) => !isImageAttachment(row)).map((row) => row.id);
+    // Reject a damaged/encrypted/no-text upload before writing the user turn. Recheck the session
+    // afterward because another client may have started a reply while the parser was running.
+    if (docIds.length) {
+      await buildAttachmentContext(attached, true);
+      if (existing) this.chatSessionForTurn(existing.id, bot?.id);
+    }
     const firstUser = input.messages.find((message) => message.role === "user");
     const isFirstRunKickoff = Boolean(bot && isBotCreatedKickoff(lastText));
     // 重试未收到回复的首聊引导或失败消息时复用已落库的最后一条用户消息，避免每次重试都追加同一条消息。
@@ -1467,7 +1487,8 @@ export class DaemonControlHub {
     const sameImages =
       (previous?.images?.length ?? 0) === lastImages.length &&
       lastImages.every((img, idx) => previous?.images?.[idx] === img);
-    const reusePreviousUser = previous?.role === "user" && previous.content === lastText && sameImages;
+    const sameDocs = (!input.attachmentIds && input.retry) || JSON.stringify(previous?.attachmentIds ?? []) === JSON.stringify(docIds);
+    const reusePreviousUser = previous?.role === "user" && previous.content === lastText && sameImages && sameDocs;
     const incoming = existing || bot ? (last?.role === "user" && !reusePreviousUser ? [last] : []) : input.messages;
     const botAutomations = bot ? daemonDb.listBotAutomations(bot.id) : [];
     const botAutomationsSummary = bot && botAutomations.length > 0
@@ -1518,7 +1539,7 @@ export class DaemonControlHub {
     const instructions = [...system, scopeNotice, summonedSkills.prompt, buildDirectives()].filter(Boolean).join("\n\n");
     const defaultTitle = isFirstRunKickoff
       ? "初始化向导"
-      : chatTextOf(firstUser?.content).trim().slice(0, 40) || "新对话";
+      : chatTextOf(firstUser?.content).trim().slice(0, 40) || attachmentTitle(attached) || "新对话";
     daemonDb.appendChatTurn({
       sessionId,
       botId: bot?.id,
@@ -1526,7 +1547,8 @@ export class DaemonControlHub {
       messages: incoming.flatMap((message) => message.role === "system" ? [] : [{
         role: message.role,
         content: chatTextOf(message.content),
-        images: chatImagesOf(message.content)
+        images: message === last ? lastImages : chatImagesOf(message.content),
+        attachmentIds: message === last && docIds.length ? docIds : undefined
       }])
     });
     if ((existing?.title === "新对话" || existing?.title === "初始化向导") && lastText && !isFirstRunKickoff) {
@@ -1546,6 +1568,7 @@ export class DaemonControlHub {
           ? modelPool.selectBotModel(summonedBot.preferred_model_id)
           : { preferredModelId: input.preferredModelId ?? selectedExpert?.modelPreference.preferredModelId, strict: input.strict },
       system: instructions,
+      allowDocumentOutput: !this.remotePairingIds.has(ws) && requestsDocumentOutput(lastText),
       // 生成的素材（图片/图标/PDF 等）写入哪个项目：Bot 绑定的项目优先，其次当前打开的项目
       projectPath: existing?.groupId ? undefined : activeBot?.project_path ?? input.projectPath
     });
@@ -1572,6 +1595,7 @@ export class DaemonControlHub {
       requestId?: string;
       modelSelection?: TaskModelSelection;
       system: string;
+      allowDocumentOutput?: boolean;
       /** 生成素材落盘的项目目录；缺省则只在正文里给出内容，不写盘 */
       projectPath?: string;
     }
@@ -1583,15 +1607,28 @@ export class DaemonControlHub {
 
     let routed: { endpointId: string; logicalModelId: string } | null = null;
     let assistantText = "";
+    const artifacts: AttachmentInfo[] = [];
+    const documentTool = options.allowDocumentOutput ? createDocumentTool((artifact) => artifacts.push(artifact), controller.signal) : undefined;
+    const persistedArtifactIds = () => artifacts.length ? artifacts.map((artifact) => artifact.id) : undefined;
     try {
       // 原始历史保留在 DB；模型窗口不足时由上下文管理器摘要，而不是静默丢弃 40 条以前的消息。
       const history = daemonDb.getChatMessages(sessionId, -1);
-      const messages: CoreMessage[] = history.map((m) => {
+      const recentAttachmentIds = [...new Set(history.slice(-12).flatMap((m) => m.attachmentIds ?? []))].slice(-4);
+      const currentRows = (this.remotePairingIds.has(ws) ? [] : recentAttachmentIds).flatMap((id) => {
+        const row = daemonDb.getAttachment(id);
+        return row && fs.existsSync(row.filePath) ? [row] : [];
+      });
+      const documentContext = await buildAttachmentContext(currentRows);
+      let lastUserIndex = history.length - 1;
+      while (lastUserIndex >= 0 && history[lastUserIndex].role !== "user") lastUserIndex--;
+      const messages: CoreMessage[] = history.map((m, index) => {
+        const documentText = index === lastUserIndex ? documentContext : "";
+        const text = [m.content, documentText].filter(Boolean).join("\n\n");
         if (m.role === "user" && m.images?.length) {
           return {
             role: "user",
             content: [
-              ...(m.content ? [{ type: "text" as const, text: m.content }] : []),
+              ...(text ? [{ type: "text" as const, text }] : []),
               ...m.images.map((img) => ({ type: "image" as const, image: img }))
             ]
           };
@@ -1600,7 +1637,7 @@ export class DaemonControlHub {
           const task = this.chatTaskView(m.taskId);
           return { role: "assistant", content: `【历史任务 ${task.id} · ${task.status}】${task.result ? `\n${task.result}` : ""}` };
         }
-        return { role: m.role, content: m.content };
+        return { role: m.role, content: text };
       });
       const hasImages = history.some((m) => m.images && m.images.length > 0);
 
@@ -1611,7 +1648,9 @@ export class DaemonControlHub {
         ...options.modelSelection,
         ...(routed ? { endpointId: routed.endpointId, logicalModelId: routed.logicalModelId, preferredModelId: routed.logicalModelId, source: undefined, actualModelName: undefined, strict: true } : {}),
         temperature: options.temperature,
-        system: options.system,
+        system: documentTool ? `${options.system}\n\n${DOCUMENT_GENERATION_RULE}` : options.system,
+        tools: documentTool ? { create_document: documentTool } : undefined,
+        maxSteps: documentTool ? 5 : undefined,
         messages: continuationMessages,
         abortSignal: controller.signal,
         onCompactingChange: (active) => this.sendTo(ws, { type: "chat.compaction", ...ids, active }),
@@ -1628,7 +1667,7 @@ export class DaemonControlHub {
       // fullStream 的 error part 可显式抛出，finish part 携带真实 usage
       let usageInfo: { promptTokens?: number; completionTokens?: number } | undefined;
       const thinkSplitter = new ThinkStreamSplitter();
-      for await (const part of continueTextStream(messages, startStream, controller.signal)) {
+      for await (const part of documentTool ? startStream(messages) : continueTextStream(messages, startStream, controller.signal)) {
         if (part.type === "text-delta" && typeof part.textDelta === "string") {
           const split = thinkSplitter.push(part.textDelta);
           if (split.thinking) {
@@ -1655,6 +1694,15 @@ export class DaemonControlHub {
         this.sendTo(ws, { type: "chat.delta", ...ids, delta: tail.text });
       }
 
+      if (documentTool && artifacts.length === 0 && !controller.signal.aborted) {
+        const notice = "\n\n（本轮没有生成可下载的文件。可以切换到支持工具调用的模型后重试。）";
+        assistantText += notice;
+        this.sendTo(ws, { type: "chat.delta", ...ids, delta: notice });
+      }
+      if (artifacts.length && !assistantText.trim()) {
+        assistantText = "已生成文件，可在下方保存。";
+        this.sendTo(ws, { type: "chat.delta", ...ids, delta: assistantText });
+      }
       if (options.bot && !controller.signal.aborted && !assistantText.trim()) {
         throw new Error("模型没有返回回复内容，请重试或切换模型。");
       }
@@ -1672,12 +1720,13 @@ export class DaemonControlHub {
         }
       }
       if (assistantText.trim() && daemonDb.getChatSession(sessionId)) {
-        daemonDb.appendChatMessage({ sessionId, role: "assistant", content: assistantText });
+        daemonDb.appendChatMessage({ sessionId, role: "assistant", content: assistantText, artifactIds: persistedArtifactIds() });
       }
       const hit = routed as { endpointId: string; logicalModelId: string } | null;
       this.sendTo(ws, {
         type: "chat.done",
         ...ids,
+        artifacts: artifacts.length ? artifacts : undefined,
         cancelled: controller.signal.aborted,
         logicalModelId: hit?.logicalModelId ?? "",
         endpointId: hit?.endpointId ?? "",
@@ -1689,13 +1738,14 @@ export class DaemonControlHub {
     } catch (err) {
       if (controller.signal.aborted) {
         // 手动停止：已生成的部分也落库，保留对话现场
-        if (assistantText.trim() && daemonDb.getChatSession(sessionId)) {
-          daemonDb.appendChatMessage({ sessionId, role: "assistant", content: assistantText });
+        if ((assistantText.trim() || artifacts.length) && daemonDb.getChatSession(sessionId)) {
+          daemonDb.appendChatMessage({ sessionId, role: "assistant", content: assistantText, artifactIds: persistedArtifactIds() });
         }
         const hit = routed as { endpointId: string; logicalModelId: string } | null;
         this.sendTo(ws, {
           type: "chat.done",
           ...ids,
+          artifacts: artifacts.length ? artifacts : undefined,
           cancelled: true,
           logicalModelId: hit?.logicalModelId ?? "",
           endpointId: hit?.endpointId ?? "",
@@ -1703,7 +1753,7 @@ export class DaemonControlHub {
         });
       } else {
         // Keep already generated content visible and recoverable on interruption.
-        if (assistantText.trim() && daemonDb.getChatSession(sessionId)) daemonDb.appendChatMessage({ sessionId, role: "assistant", content: `${assistantText.trim()}\n\n（回复中断，内容未完成）` });
+        if ((assistantText.trim() || artifacts.length) && daemonDb.getChatSession(sessionId)) daemonDb.appendChatMessage({ sessionId, role: "assistant", artifactIds: persistedArtifactIds(), content: `${assistantText.trim()}\n\n（回复中断，内容未完成）` });
         this.sendTo(ws, { type: "chat.error", ...ids, message: err instanceof Error ? err.message : String(err) });
       }
     } finally {
@@ -2427,8 +2477,10 @@ export class DaemonControlHub {
           } else if (method === "models.snapshot") {
             await modelPool.syncOfficialModels();
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: modelPool.getSnapshot() }));
-          } else if (method === "models.addPersonal") {
-            const snap = await modelPool.addPersonalModel(params);
+          } else if (method === "models.addPersonal" || method === "models.updatePersonal") {
+            const snap = method === "models.updatePersonal"
+              ? await modelPool.updatePersonalModel(params)
+              : await modelPool.addPersonalModel(params);
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: snap }));
             this.broadcast({ type: "models.updated" });
           } else if (method === "models.addEndpoint") {
@@ -2469,7 +2521,7 @@ export class DaemonControlHub {
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: snap }));
             this.broadcast({ type: "models.updated" });
           } else if (method === "chat.send") {
-            this.acceptChatTurn(ws, id, ChatSendInputSchema.parse(params));
+            await this.acceptChatTurn(ws, id, ChatSendInputSchema.parse(params));
           } else if (method === "chat.cancel") {
             const chat = this.activeChats.get(String(params.chatId));
             const owned = chat?.owner === ws;
@@ -2508,9 +2560,15 @@ export class DaemonControlHub {
             }
             const rows = daemonDb.getChatMessages(sessionId, Number(params.limit || 200));
             const waiting = new Set(rows.some((row) => row.taskId) ? daemonDb.listPendingApprovals().map((a) => a.taskId) : []);
-            const messages: ChatMessageView[] = rows.map(({ taskId, images, ...message }) => ({
+            const messages: ChatMessageView[] = rows.map(({ taskId, images, attachmentIds, artifactIds, ...message }) => ({
               ...message,
               images: images ?? undefined,
+              // New document bytes and metadata stay on this device until the user saves them.
+              attachments: this.remotePairingIds.has(ws) ? undefined : getAttachmentInfo(attachmentIds),
+              artifacts: this.remotePairingIds.has(ws) ? undefined : [
+                ...(getAttachmentInfo(artifactIds) ?? []),
+                ...(taskId ? getAttachmentInfo(daemonDb.listTaskArtifactIds(taskId)) ?? [] : [])
+              ],
               task: taskId ? this.chatTaskView(taskId, waiting) : undefined
             }));
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { sessionId, messages } }));
@@ -2561,21 +2619,36 @@ export class DaemonControlHub {
           } else if (method === "project.list") {
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: daemonDb.listProjects() }));
           } else if (method === "attachment.upload") {
-            const info = saveAttachment(params as { name?: string; mimeType?: string; data: string });
+            const input = params as { name?: string; mimeType?: string; data: string };
+            const declared = (input.mimeType || /^data:([^;,]+)/.exec(String(input.data ?? ""))?.[1] || "").trim().toLowerCase();
+            if (this.remotePairingIds.has(ws) && !isImageAttachment({ mimeType: declared })) {
+              throw new Error("文档附件目前仅在本机桌面端使用");
+            }
+            const info = saveAttachment(input);
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: info }));
+          } else if (method === "task.artifacts") {
+            if (this.remotePairingIds.has(ws)) throw new Error("文件成果目前仅在本机桌面端使用");
+            const taskId = String(params.taskId || "");
+            if (!daemonDb.getTask(taskId)) throw new Error("任务不存在");
+            const artifacts = daemonDb.listTaskArtifacts(taskId).flatMap(({ id, round }) => {
+              const row = daemonDb.getAttachment(id);
+              return row && fs.existsSync(row.filePath) ? [{ ...attachmentInfo(row), round }] : [];
+            });
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { artifacts } }));
           } else if (method === "attachment.get") {
-            const rawIds = Array.isArray(params.ids) ? params.ids.map(String).slice(0, 20) : [];
-            const items = rawIds.flatMap((attId) => {
+            if (this.remotePairingIds.has(ws)) throw new Error("附件下载仅在本机桌面端使用");
+            const rawIds = Array.isArray(params.ids) ? [...new Set(params.ids.map(String))].slice(0, 20) : [];
+            let responseBytes = 0;
+            const items = rawIds.flatMap<AttachmentInfo & { dataUrl?: string }>((attId) => {
               const row = daemonDb.getAttachment(attId);
               if (!row) return [];
               try {
-                return [{
-                  id: row.id,
-                  name: row.name,
-                  mimeType: row.mimeType,
-                  size: row.size,
-                  dataUrl: attachmentDataURL(row)
-                }];
+                if (params.metadataOnly === true) return [attachmentInfo(row)];
+                // Keep a combined response bounded. The client requests document downloads one at a time.
+                if (responseBytes + row.size > 10 * 1024 * 1024) return [];
+                const item = { ...attachmentInfo(row), dataUrl: attachmentDataURL(row) };
+                responseBytes += row.size;
+                return [item];
               } catch {
                 return [];
               }
@@ -4312,7 +4385,10 @@ export class DaemonControlHub {
                 beforeSeq: params.beforeSeq === undefined ? undefined : Number(params.beforeSeq),
                 limit: Number(params.limit || 200)
               });
-              ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: page }));
+              const result = this.remotePairingIds.has(ws)
+                ? { ...page, events: page.events.filter(({ event }) => event.type !== "task.artifact_created") }
+                : page;
+              ws.send(JSON.stringify({ jsonrpc: "2.0", id, result }));
               return;
             }
             // 断线续传：按全局 seq 补拉错过的事件；taskId 可选（不传则拉全部任务）
@@ -4321,7 +4397,8 @@ export class DaemonControlHub {
               sinceSeq: Number(params.sinceSeq || 0),
               limit: Number(params.limit || 500)
             });
-            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { events } }));
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { events: this.remotePairingIds.has(ws)
+              ? events.filter(({ event }) => event.type !== "task.artifact_created") : events } }));
           } else if (method === "task.start") {
             const taskId = `task_${randomUUID().slice(0, 8)}`;
             const prompt = String(params.prompt || "");
@@ -4333,12 +4410,13 @@ export class DaemonControlHub {
             const skillIds = this.parseSkillIds(params.skillIds);
             const isolation = params.isolation === "worktree" ? "worktree" : "local";
             const attachmentIds = parseTaskAttachmentIds(params.attachmentIds);
+            if (this.remotePairingIds.has(ws) && requireAttachments(attachmentIds).some((row) => !isImageAttachment(row))) throw new Error("文档附件仅支持本机桌面端");
             const modelChoice = params.modelChoice === undefined ? undefined : TaskModelChoiceSchema.parse(params.modelChoice);
             const modelSelection: TaskModelSelection | undefined =
               summonedBot && summonedBot.preferred_model_id && (!modelChoice || modelChoice.mode === "auto") && !params.preferredModelId
                 ? modelPool.selectBotModel(summonedBot.preferred_model_id)
                 : modelChoice
-                  ? await modelPool.selectTaskModel(modelChoice, attachmentIds.length > 0)
+                  ? await modelPool.selectTaskModel(modelChoice, requireAttachments(attachmentIds).some(isImageAttachment))
                   : params.preferredModelId
                     ? { preferredModelId: String(params.preferredModelId), strict: Boolean(params.strict) }
                     : undefined;
@@ -4394,7 +4472,7 @@ export class DaemonControlHub {
               expertId,
               botId: summonedBot?.id,
               requirePlanApproval: params.requirePlanApproval === true,
-              execution: { prompt: effectivePrompt, rawPrompt: prompt, turnIntent: resolveTurnIntent(prompt, summonedSkills.prompt), expertId, attachmentIds, modelChoice, modelSelection }
+              execution: { prompt: effectivePrompt, rawPrompt: prompt, turnIntent: resolveTurnIntent(prompt, summonedSkills.prompt), expertId, attachmentIds, modelChoice, modelSelection, disableDocumentOutput: this.remotePairingIds.has(ws) }
             });
             daemonDb.appendTaskTranscript({ taskId, round: 1, role: "user", content: prompt });
             if (worktree) {
@@ -4413,7 +4491,11 @@ export class DaemonControlHub {
             } }));
           } else if (method === "task.followUp") {
             const taskId = String(params.taskId || "");
-            const prompt = String(params.prompt || "").trim();
+            const followUpAttachmentIds = parseTaskAttachmentIds(params.attachmentIds);
+            if (this.remotePairingIds.has(ws) && requireAttachments(followUpAttachmentIds).some((row) => !isImageAttachment(row))) {
+              throw new Error("文档附件仅支持本机桌面端");
+            }
+            const prompt = String(params.prompt || "").trim() || (followUpAttachmentIds.length ? "请阅读并总结附件。" : "");
             if (!prompt) throw new Error("追加内容不能为空");
             const task = daemonDb.getTask(taskId);
             if (!task) throw new Error(`任务不存在: ${taskId}`);
@@ -4424,7 +4506,7 @@ export class DaemonControlHub {
                 source: "user",
                 requestId: params.requestId ? String(params.requestId) : null,
                 expertId: params.expertId ? String(params.expertId) : undefined,
-                attachmentIds: Array.isArray(params.attachmentIds) ? params.attachmentIds.map(String) : [],
+                attachmentIds: followUpAttachmentIds,
                 modelChoice: params.modelChoice !== undefined ? TaskModelChoiceSchema.parse(params.modelChoice) : undefined
               });
               ws.send(
@@ -4461,14 +4543,14 @@ export class DaemonControlHub {
                 throw new Error("请等待本轮完成，或在设置中更改执行中的追问行为");
               }
               const expertId = params.expertId ? String(params.expertId) : summonedBot?.expert_id ?? undefined;
-              const attachmentIds = parseTaskAttachmentIds(params.attachmentIds);
+              const attachmentIds = followUpAttachmentIds;
               const modelChoice = params.modelChoice !== undefined ? TaskModelChoiceSchema.parse(params.modelChoice) : undefined;
               const queued = daemonDb.enqueueFollowUp(taskId, {
                 prompt, expertId, attachmentIds, modelChoice,
-                context: summonedBotBlock || summonedSkills.prompt
-                  ? { botPrompt: summonedBotBlock, skillPrompt: summonedSkills.prompt } : undefined
+                context: summonedBotBlock || summonedSkills.prompt || this.remotePairingIds.has(ws)
+                  ? { botPrompt: summonedBotBlock, skillPrompt: summonedSkills.prompt, disableDocumentOutput: this.remotePairingIds.has(ws) } : undefined
               });
-              const steered = followUpMode === "steer" && Boolean(taskEntry?.started);
+              const steered = followUpMode === "steer" && Boolean(taskEntry?.started) && attachmentIds.length === 0;
               if (steered && taskEntry) {
                 daemonDb.prioritizeQueuedFollowUp(taskId, queued.id);
                 // 对标 Codex 实时引导：优先在工具步之间无损注入当前推理上下文；若本轮无后续工具调用，结束时自动由 queued_followups 接力。
@@ -4490,7 +4572,7 @@ export class DaemonControlHub {
               throw new Error("隔离工作树目录已不存在（可能被手动清理），请新建任务");
             }
             const expertId = params.expertId ? String(params.expertId) : summonedBot?.expert_id ?? undefined;
-            const attachmentIds = parseTaskAttachmentIds(params.attachmentIds);
+            const attachmentIds = followUpAttachmentIds;
             const modelChoice = params.modelChoice !== undefined
               ? TaskModelChoiceSchema.parse(params.modelChoice)
               : params.preferredModelId ? undefined : daemonDb.getTaskRound(taskId, task.round)?.modelChoice;
@@ -4498,7 +4580,7 @@ export class DaemonControlHub {
               summonedBot && summonedBot.preferred_model_id && (!modelChoice || modelChoice.mode === "auto") && !params.preferredModelId
                 ? modelPool.selectBotModel(summonedBot.preferred_model_id)
                 : modelChoice
-                  ? await modelPool.selectTaskModel(modelChoice, attachmentIds.length > 0)
+                  ? await modelPool.selectTaskModel(modelChoice, requireAttachments(attachmentIds).some(isImageAttachment))
                   : params.preferredModelId
                     ? { preferredModelId: String(params.preferredModelId), strict: Boolean(params.strict) }
                     : undefined;
@@ -4506,7 +4588,7 @@ export class DaemonControlHub {
               botPrompt: summonedBotBlock, skillPrompt: summonedSkills.prompt
             });
             const round = daemonDb.queueTaskFollowUp(taskId, task.round, {
-              prompt: effectivePrompt, rawPrompt: prompt, turnIntent, expertId, attachmentIds, modelChoice, modelSelection
+              prompt: effectivePrompt, rawPrompt: prompt, turnIntent, expertId, attachmentIds, modelChoice, modelSelection, disableDocumentOutput: this.remotePairingIds.has(ws)
             });
             daemonDb.appendTaskTranscript({ taskId, round, role: "user", content: prompt });
             this.broadcast({ type: "task.follow_up", taskId, prompt, round, attachmentIds });
@@ -4549,6 +4631,7 @@ export class DaemonControlHub {
               boundary = marker.seq;
             }
             const attachmentIds = parseTaskAttachmentIds(params.attachmentIds ?? previous.attachmentIds);
+            if (this.remotePairingIds.has(ws) && requireAttachments(attachmentIds).some((row) => !isImageAttachment(row))) throw new Error("文档附件仅支持本机桌面端");
             const expertId = params.expertId ? String(params.expertId) : previous.expertId;
             const { prompt: effectivePrompt, turnIntent } = round === 1
               ? {
@@ -4562,6 +4645,7 @@ export class DaemonControlHub {
             daemonDb.rewindTask(taskId, round, boundary, {
               prompt: effectivePrompt,
               rawPrompt: prompt,
+              disableDocumentOutput: this.remotePairingIds.has(ws),
               turnIntent,
               expertId,
               attachmentIds,
@@ -4991,6 +5075,14 @@ export class DaemonControlHub {
       this.broadcast({ type: "task.started", taskId });
 
       const taskRecord = daemonDb.getTask(taskId);
+      const rawPrompt = daemonDb.getTaskRound(taskId, round)?.rawPrompt ?? taskRecord?.prompt ?? "";
+      if (taskRecord && !taskRecord.untrustedEvent && !daemonDb.getTaskRound(taskId, round)?.disableDocumentOutput && requestsDocumentOutput(rawPrompt)) {
+        this.taskDocumentTools.set(taskId, createDocumentTool((artifact) => {
+          daemonDb.linkTaskArtifact(taskId, round, artifact.id);
+          this.broadcast({ type: "task.artifact_created", taskId, round, artifact });
+        }, controller.signal));
+        prompt = `${prompt}\n\n${DOCUMENT_GENERATION_RULE}`;
+      }
       const deferPreparation = Boolean(taskRecord?.requirePlanApproval);
       const prepareEnvironment = (cwd: string) => {
         // 项目初始化脚本（设置页「环境」）：失败 / 超时直接让任务失败，避免在环境没就绪时继续执行
@@ -5008,15 +5100,22 @@ export class DaemonControlHub {
       const analyzeTaskImages = async (): Promise<string> => {
         if (attachmentIds.length === 0) return "";
         const rows = requireAttachments(attachmentIds);
-        const summary = await analyzeImages(rows, prompt, controller.signal, modelSelection);
-        // Persist the full analysis for later rounds; the event is a capped copy for the live UI.
-        try {
-          daemonDb.saveTaskVision({ taskId, round, summary, attachmentIds });
-        } catch (err) {
-          console.warn(`[Daemon] 保存图片分析失败 (${taskId} r${round}): ${String(err)}`);
+        const images = rows.filter(isImageAttachment);
+        const documentContext = await buildAttachmentContext(rows);
+        const summary = images.length ? await analyzeImages(images, prompt, controller.signal, modelSelection) : "";
+        const combined = [summary, documentContext].filter(Boolean).join("\n\n");
+        if (combined) {
+          try {
+            daemonDb.saveTaskVision({ taskId, round, summary: combined, attachmentIds });
+          } catch (err) {
+            console.warn(`[Daemon] 保存附件上下文失败 (${taskId} r${round}): ${String(err)}`);
+          }
         }
-        this.broadcast({ type: "task.vision_analyzed", taskId, summary: summary.slice(0, 2000), attachmentIds });
-        return `【附件图片分析（视觉模型产出，共 ${rows.length} 张）】\n${summary}`;
+        if (images.length) {
+          this.broadcast({ type: "task.vision_analyzed", taskId, summary: summary.slice(0, 2000), attachmentIds: images.map((row) => row.id) });
+        }
+        return [images.length ? `【附件图片分析（视觉模型产出，共 ${images.length} 张）】\n${summary}` : "", documentContext]
+          .filter(Boolean).join("\n\n");
       };
 
       // 图片分析 / 环境脚本 / MCP sync 统一编排：计划批准任务必须等到 reviewPlan 通过后才执行。
@@ -5070,6 +5169,7 @@ export class DaemonControlHub {
         })
         .finally(() => {
           this.activeTasks.delete(taskId);
+          this.taskDocumentTools.delete(taskId);
           this.steeringQueues.delete(taskId);
           if (!bypassQueue) {
             this.taskSemaphore.release();
@@ -5410,7 +5510,7 @@ export class DaemonControlHub {
       const attachmentIds = next.attachmentIds ?? [];
       const modelChoice = next.modelChoice ?? daemonDb.getTaskRound(taskId, task.round)?.modelChoice;
       const modelSelection: TaskModelSelection | undefined = modelChoice
-        ? await modelPool.selectTaskModel(modelChoice, attachmentIds.length > 0)
+        ? await modelPool.selectTaskModel(modelChoice, requireAttachments(attachmentIds).some(isImageAttachment))
         : undefined;
       if (resuming.cancelled) return;
       const { prompt: effectivePrompt, turnIntent } = this.buildFollowUpContext(task, next.prompt, task.round + 1, next.context);
@@ -5418,6 +5518,7 @@ export class DaemonControlHub {
         prompt: effectivePrompt, rawPrompt: next.prompt, turnIntent,
         expertId: next.expertId,
         attachmentIds,
+        disableDocumentOutput: next.context?.disableDocumentOutput,
         modelChoice,
         modelSelection
       });
@@ -5777,6 +5878,7 @@ export class DaemonControlHub {
     prompt: string;
     effectivePrompt: string;
     skillPrompt?: string;
+    attachmentIds?: string[];
     expertId?: string;
     modelSelection?: TaskModelSelection;
     runId?: string | null;
@@ -5822,6 +5924,7 @@ export class DaemonControlHub {
       groupId: params.groupId ?? undefined,
       botId: params.botId ?? undefined,
       workerId,
+      attachmentIds: params.attachmentIds,
       requirePlanApproval: params.requirePlanApproval === true,
       untrustedEvent: params.hasUntrustedEvent === true,
       execution: {
@@ -5829,7 +5932,7 @@ export class DaemonControlHub {
         rawPrompt: params.prompt,
         turnIntent: resolveTurnIntent(params.prompt, params.skillPrompt),
         expertId: params.expertId,
-        attachmentIds: [],
+        attachmentIds: params.attachmentIds ?? [],
         modelSelection: params.modelSelection
       }
     });
@@ -5838,7 +5941,8 @@ export class DaemonControlHub {
     const { instruction } = daemonDb.enqueueWorkerInstruction(workerId, {
       prompt: params.prompt,
       source: params.runId ? "run" : "user",
-      expertId: params.expertId ?? null
+      expertId: params.expertId ?? null,
+      attachmentIds: params.attachmentIds ?? []
     });
     daemonDb.markWorkerInstruction(instruction.id, { state: "running", round: 1, startedAt: Date.now() });
     this.workerCurrentInstruction.set(workerId, instruction.id);
@@ -5854,7 +5958,7 @@ export class DaemonControlHub {
     }
     this.emit({ type: "worker.created", worker: this.workerView(daemonDb.getWorker(workerId)!) });
     this.emit({ type: "worker.instruction_started", workerId, instructionId: instruction.id, taskId, round: 1 });
-    const status = this.launchTask(taskId, params.effectivePrompt, worktree.worktreePath ?? params.projectPath, params.expertId, params.modelSelection, 1, [], [], {
+    const status = this.launchTask(taskId, params.effectivePrompt, worktree.worktreePath ?? params.projectPath, params.expertId, params.modelSelection, 1, params.attachmentIds ?? [], [], {
       bypassQueue: Boolean(params.groupId)
     });
     this.emitWorkerStatus(workerId);
@@ -6070,7 +6174,7 @@ export class DaemonControlHub {
       ? (JSON.parse(instruction.model_choice) as TaskModelChoice)
       : previous?.modelChoice;
     const modelSelection: TaskModelSelection | undefined = modelChoice
-      ? await modelPool.selectTaskModel(modelChoice, attachmentIds.length > 0)
+      ? await modelPool.selectTaskModel(modelChoice, requireAttachments(attachmentIds).some(isImageAttachment))
       : previous?.modelSelection;
     const { prompt: effectivePrompt, turnIntent } = this.buildFollowUpContext(task, instruction.prompt, task.round + 1);
     const round = daemonDb.queueTaskFollowUp(task.id, task.round, {

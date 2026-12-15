@@ -155,9 +155,10 @@ export function TaskCloudHistory({ taskId, localLastSeq = 0, accountId }: TaskCl
             type="button"
             aria-label={t("task.cloudClose")}
             className="fixed inset-0 z-20 cursor-default bg-transparent"
+            tabIndex={-1}
             onClick={() => setOpen(false)}
           />
-          <div className="absolute top-[32px] right-0 z-30 w-[290px] rounded-xl border border-line-strong bg-surface p-3 text-left shadow-[0_10px_35px_rgba(0,0,0,0.16)]">
+          <div className="absolute top-[32px] right-0 z-30 oc-popover w-[290px] p-3 text-left">
             <div className="mb-2 flex items-center gap-1.5">
               <Cloud size={14} className="text-fg-muted" />
               <span className="min-w-0 flex-1 truncate text-[12.5px] font-semibold text-fg">
@@ -213,7 +214,7 @@ export function TaskCloudHistory({ taskId, localLastSeq = 0, accountId }: TaskCl
                   <span>{t("task.cloudLocalSeq")}</span>
                   <span className="tabular-nums text-fg-faint">{localLastSeq}</span>
                 </div>
-                <div className="border-t border-line pt-1.5 text-[10.5px] leading-[1.5] text-fg-faint">
+                <div className="pt-2 text-[10.5px] leading-[1.5] text-fg-faint">
                   {t("task.cloudPending", { tasks: status.pendingTasks, events: status.pendingEvents })}
                 </div>
                 {status.lastError && (

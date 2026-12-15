@@ -19,6 +19,7 @@ import { zodToJsonSchema } from "zod-to-json-schema";
 import { compactContext, ContextSummaryError } from "./context-compaction.js";
 import {
   AddPersonalModelInputSchema,
+  UpdatePersonalModelInputSchema,
   buildLocalModelIds,
   CreateEndpointInputSchema,
   CreateLogicalModelInputSchema,
@@ -252,6 +253,15 @@ export class ModelPoolGateway {
     return !tier || model.capabilities.includes(tier);
   }
 
+  /** 不能把同样归类为 BYOK 的环境变量、插件、内置/共享通道当作个人模型。 */
+  private personalConfig(ep: ProviderEndpoint, model: LogicalModel): TaskModelOption["personal"] {
+    if (model.builtIn || model.official || ep.official || ep.extraConfig?.localAppKind ||
+        !model.id.startsWith("personal-") || ep.endpointId !== `ep-${model.id}` ||
+        !ep.baseUrl || !(ep.providerType === "openai-compatible" || ep.providerType === "google" || ep.providerType === "anthropic") ||
+        this.endpoints.some((other) => other !== ep && other.logicalModelId === model.id)) return;
+    return { providerType: ep.providerType, baseUrl: ep.baseUrl };
+  }
+
   private getTaskModels(): TaskModelOption[] {
     const result: TaskModelOption[] = [];
     // 设置页「构成 → 模型能力筛选」：被隐藏的模型不进任务模型池（手动选择与 Auto 都不会命中）
@@ -273,6 +283,7 @@ export class ModelPoolGateway {
       result.push({
         id: ep.endpointId, displayName: model.displayName, actualModelName: ep.actualModelName,
         logicalModelId: model.id,
+        personal: this.personalConfig(ep, model),
         upstreamModelIds: cloud?.upstream_model_ids,
         source, capabilities: model.capabilities,
         // 官方云条目用云网关价格档；自带 Key 的内置模型沿用目录里的价格档（仅展示，不影响 Auto）
@@ -383,45 +394,91 @@ export class ModelPoolGateway {
     };
   }
 
-  public async addPersonalModel(rawInput: unknown): Promise<ModelPoolSnapshot> {
-    const input = AddPersonalModelInputSchema.parse(rawInput);
-    const url = new URL(input.baseUrl);
+  private personalUrl(baseUrl: string): string {
+    const url = new URL(baseUrl);
     if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
       throw new Error("请输入 HTTP(S) 基础地址，凭证请填写在 API Key 字段");
     }
+    return baseUrl.replace(/\/+$/, "");
+  }
+
+  public async addPersonalModel(rawInput: unknown): Promise<ModelPoolSnapshot> {
+    const input = AddPersonalModelInputSchema.parse(rawInput);
     const logicalId = `personal-${randomUUID()}`;
     const ep: ProviderEndpoint = {
       endpointId: `ep-${logicalId}`, logicalModelId: logicalId,
-      providerType: input.providerType, baseUrl: input.baseUrl.replace(/\/+$/, ""),
+      providerType: input.providerType, baseUrl: this.personalUrl(input.baseUrl),
       actualModelName: input.actualModelName, apiKey: input.apiKey, enabled: true, weight: 10,
       consecutiveFailures: 0, circuitOpenUntil: 0
     };
+    await this.verifyPersonal(ep, true, input.vision);
+    const capabilities: ModelCapability[] = ["coding", "reasoning", "tool_use", "structured_output"];
+    if (input.vision) capabilities.push("vision");
+    return this.savePersonal({
+      id: logicalId, displayName: input.displayName, capabilities, fallbackIds: [], contextWindow: 128_000
+    }, ep);
+  }
+
+  public async updatePersonalModel(rawInput: unknown): Promise<ModelPoolSnapshot> {
+    const input = UpdatePersonalModelInputSchema.parse(rawInput);
+    const current = this.endpoints.find((ep) => ep.endpointId === input.endpointId);
+    const logical = current && this.logicalModels.get(current.logicalModelId);
+    if (!current || !logical || !this.personalConfig(current, logical)) {
+      throw new Error("仅可编辑在「我的模型」中添加的独立模型，请刷新后重试");
+    }
+    const baseUrl = this.personalUrl(input.baseUrl);
+    const destinationChanged = baseUrl !== current.baseUrl || input.providerType !== current.providerType;
+    if (destinationChanged && !input.apiKey) throw new Error("修改 API 地址或协议后，请重新输入 API Key");
+    const connectionChanged = destinationChanged || input.actualModelName !== current.actualModelName || Boolean(input.apiKey);
+    const testVision = input.vision && (connectionChanged || !logical.capabilities.includes("vision"));
+    const changes = {
+      providerType: input.providerType, baseUrl, actualModelName: input.actualModelName,
+      apiKey: input.apiKey || current.apiKey
+    };
+    // 在副本上验证；改名和关闭识图不发请求。验证期间若有其他窗口编辑/删除，不覆盖新状态。
+    if (connectionChanged || testVision) {
+      await this.verifyPersonal({ ...current, ...changes }, connectionChanged, testVision);
+      if (!this.endpoints.includes(current) || this.logicalModels.get(logical.id) !== logical || !this.personalConfig(current, logical)) {
+        throw new Error("模型配置已变化，请刷新后重试");
+      }
+    }
+    const capabilities = logical.capabilities.filter((cap): boolean => cap !== "vision");
+    if (input.vision) capabilities.push("vision");
+    return this.savePersonal({ ...logical, displayName: input.displayName, capabilities }, {
+      ...current, ...changes,
+      ...(connectionChanged ? { consecutiveFailures: 0, circuitOpenUntil: 0 } : {})
+    });
+  }
+
+  private async verifyPersonal(ep: ProviderEndpoint, testConnection: boolean, testVision: boolean) {
     const model = this.createLanguageModel(ep);
     const abortSignal = AbortSignal.timeout(35_000);
-    try {
-      await generateObject({
-        model, schema: z.object({ ready: z.literal(true) }), temperature: 0.1,
-        prompt: "Return a JSON object with ready set to true.", maxRetries: 0, abortSignal
-      });
-    } catch {
-      throw new Error("结构化规划测试失败，请检查接口地址、API Key 和模型 ID，或换一个支持结构化输出的模型");
-    }
-    try {
-      const result = streamText({
-        model, prompt: "Call verify_connection with ready set to true.",
-        tools: { verify_connection: { parameters: z.object({ ready: z.literal(true) }) } },
-        toolChoice: { type: "tool", toolName: "verify_connection" }, maxRetries: 0, abortSignal
-      });
-      let called = false;
-      for await (const part of result.fullStream) {
-        if (part.type === "error") throw part.error;
-        if (part.type === "tool-call" && part.toolName === "verify_connection") called = true;
+    if (testConnection) {
+      try {
+        await generateObject({
+          model, schema: z.object({ ready: z.literal(true) }), temperature: 0.1,
+          prompt: "Return a JSON object with ready set to true.", maxRetries: 0, abortSignal
+        });
+      } catch {
+        throw new Error("结构化规划测试失败，请检查接口地址、API Key 和模型 ID，或换一个支持结构化输出的模型");
       }
-      if (!called) throw new Error("缺少验证工具调用");
-    } catch {
-      throw new Error("流式工具调用测试失败，请选择支持 Agent 工具调用的模型");
+      try {
+        const result = streamText({
+          model, prompt: "Call verify_connection with ready set to true.",
+          tools: { verify_connection: { parameters: z.object({ ready: z.literal(true) }) } },
+          toolChoice: { type: "tool", toolName: "verify_connection" }, maxRetries: 0, abortSignal
+        });
+        let called = false;
+        for await (const part of result.fullStream) {
+          if (part.type === "error") throw part.error;
+          if (part.type === "tool-call" && part.toolName === "verify_connection") called = true;
+        }
+        if (!called) throw new Error("缺少验证工具调用");
+      } catch {
+        throw new Error("流式工具调用测试失败，请选择支持 Agent 工具调用的模型");
+      }
     }
-    if (input.vision) {
+    if (testVision) {
       try {
         await generateText({
           model, maxRetries: 0, abortSignal,
@@ -436,18 +493,16 @@ export class ModelPoolGateway {
         throw new Error("图片输入测试失败，请检查模型的视觉能力");
       }
     }
-    const capabilities: ModelCapability[] = ["coding", "reasoning", "tool_use", "structured_output"];
-    if (input.vision) capabilities.push("vision");
-    const logical: LogicalModel = {
-      id: logicalId, displayName: input.displayName, capabilities, fallbackIds: [], contextWindow: 128_000
-    };
+  }
+
+  private savePersonal(logical: LogicalModel, ep: ProviderEndpoint): ModelPoolSnapshot {
     daemonDb.saveModelWithEndpoint({
-      id: logicalId, display_name: input.displayName, capabilities: JSON.stringify(capabilities),
-      context_window: logical.contextWindow, fallback_ids: "[]"
+      id: logical.id, display_name: logical.displayName, capabilities: JSON.stringify(logical.capabilities),
+      context_window: logical.contextWindow, fallback_ids: JSON.stringify(logical.fallbackIds)
     }, {
-      endpoint_id: ep.endpointId, logical_model_id: logicalId, provider_type: ep.providerType,
+      endpoint_id: ep.endpointId, logical_model_id: logical.id, provider_type: ep.providerType,
       base_url: ep.baseUrl ?? null, actual_model_name: ep.actualModelName, api_key: ep.apiKey,
-      weight: ep.weight, enabled: 1, extra_config: null
+      weight: ep.weight, enabled: ep.enabled ? 1 : 0, extra_config: ep.extraConfig ? JSON.stringify(ep.extraConfig) : null
     });
     this.registerLogicalModel(logical);
     this.registerEndpoint(ep);

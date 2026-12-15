@@ -12,13 +12,14 @@ import { botExpertPatch, canBindBotExpert, readBotExpert, selectBotExpert } from
 import { BotApprovalField, BotExpertField } from "./BotExecutionFields";
 import { BotCreateFlow } from "./BotCreateFlow";
 import { BotAvatar, BotAvatarPicker, normalizeBotAvatarId } from "./BotAvatar";
+import { useDialogFocus } from "../lib/dialog-focus";
 import { BOT_AVATAR_MOTION_BUDGET, botVisualStateFromRuntime } from "../lib/bot-avatar-state";
 import { BotModelSelector, importPendingLocalSelection, type PendingLocalSelection } from "./BotModelSelector";
 
-const INPUT = "w-full rounded-lg border border-transparent bg-subtle px-2.5 py-1.5 text-xs text-fg outline-none focus:border-line-strong focus:bg-surface disabled:opacity-50";
-const BTN = "inline-flex shrink-0 items-center justify-center gap-1.5 rounded-full bg-subtle px-3 py-1.5 text-[12px] font-medium text-fg hover:bg-hover disabled:opacity-50";
-const PRIMARY = "inline-flex shrink-0 items-center justify-center gap-1.5 rounded-full bg-accent px-3.5 py-1.5 text-[12px] font-medium text-accent-contrast hover:opacity-90 disabled:opacity-50";
-const ICON = "inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-fg-muted hover:bg-hover hover:text-fg disabled:opacity-40";
+const INPUT = "oc-field w-full px-2.5 py-1.5 text-xs disabled:opacity-50";
+const BTN = "oc-button oc-button--subtle shrink-0 px-3 py-1.5 text-xs";
+const PRIMARY = "oc-button oc-button--primary shrink-0 px-3.5 py-1.5 text-xs";
+const ICON = "oc-button oc-button--icon size-7 shrink-0";
 const CARD = "py-3";
 const LABEL = "mb-1 block text-[11px] font-medium text-fg-muted";
 const ACTIVE = new Set(["queued", "running", "waiting_approval"]);
@@ -273,6 +274,7 @@ export function BotsPanel({
   const [busy, setBusy] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
   const [notice, setNotice] = React.useState<string | null>(null);
+  const dialogRef = useDialogFocus({ onClose: () => { if (!busy) onClose(); } });
   const [secret, setSecret] = React.useState<{ automationId: string; url: string; key: string } | null>(null);
 
   const selected = bots.find((b) => b.id === selectedId) ?? null;
@@ -314,9 +316,13 @@ export function BotsPanel({
   };
 
   return (
-    <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/30" onClick={onClose}>
+    <div className="oc-dialog-backdrop fixed inset-0 z-[100] flex items-center justify-center" onClick={() => { if (!busy) onClose(); }}>
       <div
-        className="flex h-[min(760px,calc(100vh-64px))] w-[min(1040px,calc(100vw-48px))] flex-col overflow-hidden rounded-2xl bg-surface shadow-[0_24px_80px_rgba(0,0,0,0.2)]"
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-label="Bots"
+        className="oc-dialog-surface @container flex h-[min(760px,calc(100vh-48px))] w-[min(1040px,calc(100vw-32px))] flex-col overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
         <header className="flex h-14 shrink-0 items-center gap-2 px-5">
@@ -327,11 +333,11 @@ export function BotsPanel({
           <div className="flex-1" />
           {notice && <span className="text-[11px] text-green">{notice}</span>}
           <button className={ICON} title={t("refresh")} onClick={() => void refresh()}><RefreshCw size={14} /></button>
-          <button className={ICON} title={t("close")} onClick={onClose}><X size={16} /></button>
+          <button className={ICON} title={t("close")} disabled={busy} onClick={onClose}><X size={16} /></button>
         </header>
 
         <div className="flex min-h-0 flex-1">
-          <aside className="flex w-[220px] shrink-0 flex-col bg-sidebar">
+          <aside className="flex w-[156px] shrink-0 flex-col bg-sidebar @min-[700px]:w-[220px]">
             <div className="p-2.5">
               <button className={`${PRIMARY} w-full`} onClick={() => { setCreating("blank"); setSelectedId(null); }}>
                 <Plus size={13} /> {t("newBot")}
@@ -350,6 +356,7 @@ export function BotsPanel({
                     key={bot.id}
                     type="button"
                     onClick={() => openBot(bot.id)}
+                    aria-pressed={active}
                     className={`mb-1 flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left transition-colors ${active ? "bg-active text-fg" : "text-fg-muted hover:bg-hover"}`}
                   >
                     <BotAvatar
@@ -624,7 +631,7 @@ function messageOf(err: unknown) {
 
 function TabButton({ active, onClick, children }: { active: boolean; onClick: () => void; children: React.ReactNode }) {
   return (
-    <button type="button" onClick={onClick} className={`relative flex items-center gap-1.5 pb-3 text-xs font-medium transition-colors ${active ? "text-fg" : "text-fg-faint hover:text-fg-muted"}`}>
+    <button type="button" aria-pressed={active} onClick={onClick} className={`relative flex items-center gap-1.5 pb-3 text-xs font-medium transition-colors ${active ? "text-fg" : "text-fg-faint hover:text-fg-muted"}`}>
       {children}
       {active && <span className="absolute inset-x-0 -bottom-px h-0.5 rounded-full bg-accent" />}
     </button>
@@ -762,7 +769,7 @@ function BotHome({ bot, experts, models, taskModels, projects, collab, onError, 
               {(["SOUL.md", "MEMORY.md", "topics"] as const).map((kind) => (
                 <button
                   key={kind}
-                  className={`whitespace-nowrap rounded-md px-2 py-1 font-code text-[10.5px] ${file === kind ? "bg-surface text-fg shadow-sm" : "text-fg-faint"}`}
+                  className={`whitespace-nowrap rounded-md px-2 py-1 font-code text-[10.5px] ${file === kind ? "bg-active text-fg" : "text-fg-faint"}`}
                   disabled={saving}
                   onClick={() => {
                     setFile(kind);
@@ -883,7 +890,7 @@ function BotHome({ bot, experts, models, taskModels, projects, collab, onError, 
                   </div>
                 </div>
               ) : (
-                <div className="rounded-lg border border-dashed border-line py-8 text-center text-xs text-fg-faint">
+                <div className="py-8 text-center text-xs text-fg-muted">
                   {isEn ? "No topic memory files yet. Create one or ask the Bot in chat to save one." : "还没有主题记忆文件。可点击「新建主题」，或在对话中让 Bot 帮你整理归档。"}
                 </div>
               )}
@@ -913,7 +920,7 @@ function BotHome({ bot, experts, models, taskModels, projects, collab, onError, 
           </div>
 
           {editingSkillId && (
-            <div className="mb-2.5 space-y-2 rounded-lg border border-line bg-subtle/30 p-3">
+            <div className="mb-2.5 space-y-2 rounded-lg bg-subtle/50 p-3">
               <input
                 className={`${INPUT} font-code`}
                 placeholder={isEn ? "skill-id (letters, digits, -)" : "技能标识（如 release-check）"}
@@ -958,7 +965,7 @@ function BotHome({ bot, experts, models, taskModels, projects, collab, onError, 
           ) : (
             <div className="space-y-1.5">
               {skills.map((skill) => (
-                <div key={skill.id} className="flex items-center gap-2 rounded-lg border border-line bg-subtle/40 px-2.5 py-2">
+                <div key={skill.id} className="flex items-center gap-2 border-b border-line px-2.5 py-2 last:border-b-0">
                   <button
                     type="button"
                     className="min-w-0 flex-1 text-left"
@@ -1050,7 +1057,7 @@ function BotHome({ bot, experts, models, taskModels, projects, collab, onError, 
             } catch (err) { onError(messageOf(err)); } finally { setSavingSettings(false); }
           }}>{savingSettings ? <Loader2 size={12} className="animate-spin" /> : <Check size={12} />} {t("saveSettings")}</button>
         </div>
-        <button className={`${CARD} w-full text-left transition-colors hover:border-amber-border`} onClick={onOpenRuns}>
+        <button className={`${CARD} w-full rounded-lg text-left transition-colors hover:bg-hover`} onClick={onOpenRuns}>
           <div className="flex items-center gap-2 text-xs font-semibold text-fg"><ShieldCheck size={14} className="text-amber" /> {t("needsYou")}</div>
           <p className="mt-1.5 text-[11px] leading-5 text-fg-muted">{t("interventionDescription")}</p>
         </button>
@@ -1261,7 +1268,7 @@ function AutomationForm({ bot, automation, projects, groups, onCancel, onSubmit,
                   <button
                     key={preset.id}
                     type="button"
-                    className="rounded-full border border-line bg-surface px-2.5 py-1 text-[11px] text-fg-muted transition-colors hover:border-accent hover:text-fg"
+                    className="oc-button oc-button--subtle oc-button--compact px-2.5 py-1 text-[11px]"
                     onClick={() => {
                       setEvents(preset.events);
                       setRules(JSON.stringify(preset.rules, null, 2));

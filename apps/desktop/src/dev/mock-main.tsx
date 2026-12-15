@@ -4,6 +4,7 @@ import { installMockDaemon } from "./mock-daemon";
 import { App } from "../App";
 import "../styles/tailwind.css";
 import "../styles/codex.css";
+import "../styles/surface-system.css";
 
 installMockDaemon();
 

@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { useShell } from "../store/shell";
 import { TerminalPane } from "./shell/TerminalPane";
-import { BrowserPane } from "./shell/BrowserPane";
+import { BrowserPane, type BrowserNavigationRequest } from "./shell/BrowserPane";
 
 /**
  * RightDock 自己的单例会话。
@@ -27,7 +27,13 @@ export function DockTerminalPane({ cwd, connected }: { cwd?: string; connected: 
   return <TerminalPane paneId="right-dock-terminal" cwd={initialCwd} visible={visible} />;
 }
 
-export function DockBrowserPane({ overlayOpen = false }: { overlayOpen?: boolean }) {
+export function DockBrowserPane({
+  overlayOpen = false,
+  navigationRequest
+}: {
+  overlayOpen?: boolean;
+  navigationRequest?: BrowserNavigationRequest;
+}) {
   const visible = useShell((state) => state.dockOpen && state.dockTab === "browser") && !overlayOpen;
-  return <BrowserPane paneId="right-dock-browser" url="https://www.bing.com" visible={visible} />;
+  return <BrowserPane paneId="right-dock-browser" navigationRequest={navigationRequest} visible={visible} />;
 }

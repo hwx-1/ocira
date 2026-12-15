@@ -1,4 +1,5 @@
-import React, { useEffect } from "react";
+import React from "react";
+import { useDialogFocus } from "../lib/dialog-focus";
 import { ShieldAlert, X } from "lucide-react";
 import { t, useI18n } from "../lib/i18n";
 
@@ -12,34 +13,24 @@ export interface FullAccessConfirmDialogProps {
 export function FullAccessConfirmDialog({ open, onCancel, onConfirm }: FullAccessConfirmDialogProps) {
   useI18n();
 
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        event.stopPropagation();
-        onCancel();
-      }
-    };
-    window.addEventListener("keydown", onKey, true);
-    return () => window.removeEventListener("keydown", onKey, true);
-  }, [open, onCancel]);
+  const dialogRef = useDialogFocus({ onClose: onCancel, enabled: open, initialFocus: "[data-safe-cancel]" });
 
   if (!open) return null;
 
   return (
     <div
-      className="fixed inset-0 z-[90] flex items-center justify-center bg-black/35 p-5"
+      className="oc-dialog-backdrop fixed inset-0 z-[90] flex items-center justify-center p-5"
       role="presentation"
       onMouseDown={(event) => {
         if (event.target === event.currentTarget) onCancel();
       }}
     >
       <div
+        ref={dialogRef}
         role="dialog"
         aria-modal="true"
         aria-labelledby="full-access-dialog-title"
-        className="flex max-h-[90vh] w-[460px] max-w-full select-text flex-col overflow-hidden rounded-[18px] border border-line bg-surface shadow-[0_24px_80px_rgba(0,0,0,0.22)]"
+        className="oc-dialog-surface flex max-h-[90vh] w-[460px] max-w-full select-text flex-col overflow-hidden"
       >
         <div className="flex items-start justify-between px-6 pt-5 pb-1">
           <div className="flex items-center gap-2.5">
@@ -65,24 +56,25 @@ export function FullAccessConfirmDialog({ open, onCancel, onConfirm }: FullAcces
           <p className="m-0 text-[13px] leading-[1.65] text-fg-muted">
             {t("composer.permission.fullAccessDialogIntro")}
           </p>
-          <ul className="mt-3 mb-0 space-y-2 rounded-xl border border-amber-border bg-amber-bg/50 px-4 py-3 text-[12.5px] leading-[1.6] text-fg">
+          <ul className="mt-3 mb-0 space-y-2 rounded-lg bg-amber-bg px-4 py-3 text-[12.5px] leading-[1.6] text-fg">
             <li>• {t("composer.permission.fullAccessDialogRisk1")}</li>
             <li>• {t("composer.permission.fullAccessDialogRisk2")}</li>
             <li>• {t("composer.permission.fullAccessDialogRisk3")}</li>
           </ul>
         </div>
 
-        <div className="flex items-center justify-end gap-2 border-t border-line px-6 py-3.5">
+        <div className="flex items-center justify-end gap-2 px-6 pb-4">
           <button
             type="button"
-            className="rounded-lg border border-line-strong bg-surface px-3.5 py-1.5 text-[12.5px] font-medium text-fg hover:bg-hover"
+            data-safe-cancel
+            className="oc-button oc-button--subtle px-3.5 py-1.5 text-[12.5px]"
             onClick={onCancel}
           >
             {t("common.cancel")}
           </button>
           <button
             type="button"
-            className="rounded-lg bg-amber px-3.5 py-1.5 text-[12.5px] font-medium text-white hover:opacity-90"
+            className="oc-button bg-amber-bg px-3.5 py-1.5 text-[12.5px] text-amber"
             onClick={onConfirm}
           >
             {t("composer.permission.fullAccessDialogConfirm")}

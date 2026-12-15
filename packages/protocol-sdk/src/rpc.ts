@@ -12,6 +12,7 @@ export const RpcRequestSchema = z.object({
     "task.cancel",
     "task.list",
     "task.events",
+    "task.artifacts",
     "task.followUp",
     "task.editTurn",
     "task.enqueue",
@@ -72,6 +73,7 @@ export const RpcRequestSchema = z.object({
     "experts.route",
     "models.snapshot",
     "models.addPersonal",
+    "models.updatePersonal",
     "models.addEndpoint",
     "models.toggleEndpoint",
     "models.deleteEndpoint",
@@ -601,6 +603,7 @@ export type DaemonEvent = (
     }
   | {
       type: "chat.done";
+      artifacts?: AttachmentInfo[];
       chatId: string;
       sessionId?: string;
       requestId?: string;
@@ -673,6 +676,7 @@ export type DaemonEvent = (
   | {
       type: "memory.updated";
     }
+  | { type: "task.artifact_created"; taskId: string; round?: number; artifact: AttachmentInfo }
   | {
       type: "task.vision_analyzed";
       taskId: string;
@@ -1014,8 +1018,9 @@ export interface ProjectInfo {
   createdAt: number;
 }
 
-/** 上传的图片附件（attachment.upload 返回；任务派发时以 attachmentIds 引用） */
+/** 本机上传附件或生成文件；字节通过 attachment.get 按需读取。 */
 export interface AttachmentInfo {
+  kind?: "image" | "document" | "artifact";
   id: string;
   name: string;
   mimeType: string;
@@ -1058,6 +1063,8 @@ export interface ChatMessageView {
   role: "user" | "assistant";
   content: string;
   images?: string[];
+  attachments?: AttachmentInfo[];
+  artifacts?: AttachmentInfo[];
   task?: {
     id: string;
     status: TaskSummary["status"] | "waiting_approval" | "unknown";

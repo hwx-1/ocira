@@ -79,7 +79,7 @@ function ColorSetting({ label, value, fallback, onChange, background }: {
         <input
           type="color"
           aria-label={t("appearance.pickColor", { label })}
-          className="h-8 w-10 shrink-0 cursor-pointer rounded-md border border-line-strong bg-surface p-0.5"
+          className="h-8 w-10 shrink-0 cursor-pointer rounded-md border-0 bg-subtle p-0.5"
           value={parseHexColor(value) || fallback}
           onChange={(event) => onChange(event.currentTarget.value)}
         />

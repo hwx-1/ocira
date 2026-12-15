@@ -29,16 +29,18 @@ export function MessageEditor({
   }, [value]);
 
   return (
-    <div className="w-full max-w-[85%] rounded-[16px] bg-bubble px-3 py-2">
+    <div className="oc-field w-full max-w-[85%] rounded-[16px] px-3 py-2">
       <textarea
         ref={ref}
         rows={1}
         autoFocus
-        className="max-h-[180px] w-full resize-none bg-transparent text-[13.5px] leading-[1.65] text-fg outline-none disabled:opacity-60"
+        aria-label="编辑消息"
+        className="oc-field-inner max-h-[180px] w-full resize-none text-[13.5px] leading-[1.65] text-fg disabled:opacity-60"
         value={value}
         disabled={busy}
         onChange={(e) => onChange(e.target.value)}
         onKeyDown={(e) => {
+          if (e.nativeEvent.isComposing) return;
           if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
             e.preventDefault();
             if (value.trim() && !busy) onSave();

@@ -31,7 +31,7 @@ const STATUS_CHIP: Record<GroupBoardTaskView["status"], string> = {
 };
 
 const INPUT =
-  "w-full rounded-lg bg-surface px-2.5 py-1.5 text-xs text-fg outline-none focus:ring-1 focus:ring-line-strong";
+  "oc-field w-full rounded-lg bg-surface px-2.5 py-1.5 text-xs text-fg";
 const PRIMARY_BTN =
   "flex items-center justify-center gap-1.5 rounded-full bg-accent px-3 py-1.5 text-[12.5px] font-medium text-accent-contrast hover:opacity-90 disabled:opacity-50";
 const SECONDARY_BTN =
@@ -93,6 +93,7 @@ export function GroupBoardPanel({ tasks, bots, disabled, onCreate, onCancel, onD
         </div>
         <input
           className={`${INPUT} mb-1.5`}
+          aria-label="任务标题"
           placeholder="任务标题，如「补齐鉴权中间件单测」"
           value={title}
           disabled={disabled || busy}
@@ -100,6 +101,7 @@ export function GroupBoardPanel({ tasks, bots, disabled, onCreate, onCancel, onD
         />
         <textarea
           className={`${INPUT} min-h-[72px] resize-y`}
+          aria-label="执行指令与交付标准"
           placeholder="自包含的执行指令与交付标准（Bot 认领后按此执行）"
           value={instruction}
           disabled={disabled || busy}

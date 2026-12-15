@@ -2,6 +2,7 @@
  * 桌面端工作台视图模型：任务列表 / 任务时间线 / 审批。
  * 仅做展示态聚合，不含业务逻辑（核壳分离基线），全部事实来自 Daemon 事件。
  */
+import type { AttachmentDisplay } from "./document-attachments";
 import type { DagExecutionPlan, DagNodeStatus, ExpertConfig, LogicalModel, ModelRetryEvent, TaskModelChoice, TaskModelOption } from "@myagent/protocol-sdk";
 
 export interface TaskSummary {
@@ -215,6 +216,7 @@ export type TimelineItem =
   | { kind: "job"; jobId: string; command: string; status: string; exitCode: number | null }
   | { kind: "follow_up"; prompt: string; round: number; attachmentIds?: string[] }
   | { kind: "vision"; summary: string; attachmentIds: string[] }
+  | { kind: "artifact"; artifact: AttachmentDisplay; round?: number }
   | {
       kind: "worktree";
       action: "created" | "committed" | "applied" | "discarded";
@@ -804,6 +806,13 @@ export function applyTaskEvent(detail: TaskDetail, ev: Record<string, unknown>):
         attachmentIds: Array.isArray(ev.attachmentIds) ? ev.attachmentIds.map(String) : undefined
       });
       next.finished = undefined;
+      break;
+    }
+    case "task.artifact_created": {
+      const artifact = ev.artifact as AttachmentDisplay | undefined;
+      if (artifact && typeof artifact.id === "string" && typeof artifact.name === "string" && artifact.id && artifact.name) {
+        next.items.push({ kind: "artifact", artifact, round: typeof ev.round === "number" ? ev.round : undefined });
+      }
       break;
     }
     case "task.vision_analyzed": {

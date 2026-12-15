@@ -45,7 +45,7 @@ export function LocalUnlockPage({ busy, error, onSubmit }: LocalUnlockPageProps)
               <input
                 id="myagent-password"
                 type={showPassword ? "text" : "password"}
-                className="w-full rounded-[10px] border border-line-strong bg-surface py-2 pr-9 pl-3 text-[13px] text-fg outline-none focus:border-fg-faint"
+                className="oc-field w-full py-2 ps-3 pe-10 text-[13px]"
                 value={password}
                 autoFocus
                 autoComplete="current-password"
@@ -58,9 +58,8 @@ export function LocalUnlockPage({ busy, error, onSubmit }: LocalUnlockPageProps)
               />
               <button
                 type="button"
-                tabIndex={-1}
                 onClick={() => setShowPassword((v) => !v)}
-                className="absolute top-1/2 right-2 flex -translate-y-1/2 p-0.5 text-fg-faint hover:text-fg"
+                className="oc-button oc-button--icon oc-button--compact absolute inset-e-1 top-1/2 -translate-y-1/2 text-fg-muted"
                 aria-label={showPassword ? "隐藏密码" : "显示密码"}
               >
                 {showPassword ? <EyeOff size={15} /> : <Eye size={15} />}
@@ -69,14 +68,14 @@ export function LocalUnlockPage({ busy, error, onSubmit }: LocalUnlockPageProps)
           </div>
 
           {displayError && (
-            <div className="mb-3 rounded-lg bg-red-bg px-3 py-2 text-xs leading-[1.5] text-red">
+            <div className="mb-3 rounded-lg bg-red-bg px-3 py-2 text-xs leading-[1.5] text-red" role="alert">
               {displayError}
             </div>
           )}
 
           <button
             type="submit"
-            className="flex w-full items-center justify-center gap-2 rounded-full bg-accent px-3.5 py-2.5 text-[13px] font-semibold text-accent-contrast hover:opacity-90 disabled:opacity-60"
+            className="oc-button oc-button--primary w-full px-3.5 py-2.5 text-[13px]"
             disabled={busy}
           >
             {busy ? <Loader2 size={15} className="animate-spin" /> : <KeyRound size={15} />}

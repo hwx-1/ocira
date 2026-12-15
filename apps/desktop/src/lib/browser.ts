@@ -1,4 +1,4 @@
-import { DEFAULT_ENGINE_SETTINGS, type EngineSettings } from "@myagent/protocol-sdk";
+import { DEFAULT_ENGINE_SETTINGS, type BrowserSearchEngine, type EngineSettings } from "@myagent/protocol-sdk";
 import { openExternal } from "./cloud-client";
 
 export type BrowserSettings = EngineSettings["browser"];
@@ -110,6 +110,55 @@ export function isLocalUrl(rawUrl: string): boolean {
   } catch {
     return false;
   }
+}
+
+const SEARCH_URLS: Record<BrowserSearchEngine, (query: string) => string> = {
+  bing: (query) => `https://www.bing.com/search?q=${encodeURIComponent(query)}`,
+  google: (query) => `https://www.google.com/search?q=${encodeURIComponent(query)}`,
+  duckduckgo: (query) => `https://duckduckgo.com/?q=${encodeURIComponent(query)}`,
+  baidu: (query) => `https://www.baidu.com/s?wd=${encodeURIComponent(query)}`
+};
+
+/** Accept web addresses only. A search is permitted only for text typed into the address bar. */
+export function resolveBrowserAddress(
+  raw: string,
+  searchEngine?: BrowserSearchEngine
+): string | null {
+  const value = raw.trim();
+  if (!value) return null;
+  const looksLikeHost =
+    /^(?:(?:localhost|0\.0\.0\.0|127\.0\.0\.1|\[::1\])|(?:[\p{L}\p{N}-]+\.)+[\p{L}\p{N}-]+)(?::\d+)?(?:[/?#]|$)/iu.test(value);
+  let candidate: string;
+  if (/^https?:\/\//i.test(value)) {
+    candidate = value;
+  } else if (looksLikeHost) {
+    candidate = `${isLocalUrl(value) ? "http" : "https"}://${value}`;
+  } else if (/^[a-z][a-z0-9+.-]*:/i.test(value) || /^\/\//.test(value) || !searchEngine) {
+    return null;
+  } else {
+    return (SEARCH_URLS[searchEngine] ?? SEARCH_URLS.bing)(value);
+  }
+  // Do not accept implicit repairs of malformed URLs or embed credentials in browser history.
+  if (/[\\\s]/.test(candidate) || /^https?:\/\/\//i.test(candidate)) return null;
+  try {
+    const parsed = new URL(candidate);
+    return parsed.hostname && !parsed.username && !parsed.password ? parsed.href : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Mirror Tauri's direct-navigation domain checks for immediate feedback and preview mode. */
+export function isBrowserAddressAllowed(url: string, settings: Pick<BrowserSettings, "allowedDomains" | "blockedDomains">): boolean {
+  const parsed = new URL(url);
+  const host = parsed.hostname.toLowerCase();
+  const matches = (pattern: string) => {
+    const domain = pattern.trim().replace(/^\.+/, "").toLowerCase();
+    return domain !== "" && (host === domain || host.endsWith(`.${domain}`));
+  };
+  return (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+    !settings.blockedDomains.some(matches) &&
+    (settings.allowedDomains.length === 0 || settings.allowedDomains.some(matches));
 }
 
 /** 地址栏显示格式：开启「显示完整 URL」时展示全路径/参数/片段，关闭时仅展示简洁域名（本地或自定义端口保留端口） */

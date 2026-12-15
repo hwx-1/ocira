@@ -78,7 +78,7 @@ export function EditorToolbar(props: EditorToolbarProps) {
 
   if (reviewing) {
     return (
-      <div className="flex h-9 shrink-0 items-center gap-2 border-b border-line px-3 text-xs text-fg">
+      <div className="flex h-9 shrink-0 items-center gap-2 px-3 text-xs text-fg">
         <ShieldAlert size={14} className="text-amber" />
         <span>引擎提议改动 · 审阅中</span>
       </div>
@@ -87,12 +87,12 @@ export function EditorToolbar(props: EditorToolbarProps) {
 
   if (!filePath) {
     return (
-      <div className="flex h-9 shrink-0 items-center border-b border-line px-3 text-xs text-fg-faint">未打开文件</div>
+      <div className="flex h-9 shrink-0 items-center px-3 text-xs text-fg-faint">未打开文件</div>
     );
   }
 
   return (
-    <div className="flex h-9 shrink-0 items-center gap-2 border-b border-line px-3 text-xs">
+    <div className="flex h-9 shrink-0 items-center gap-2 px-3 text-xs">
       <span className="min-w-0 max-w-[42%] truncate font-code text-fg-muted" title={filePath}>
         {displayPath}
       </span>
@@ -103,12 +103,12 @@ export function EditorToolbar(props: EditorToolbarProps) {
       <div className="flex-1" />
 
       {compact && !treeOpen && onShowTree && (
-        <button type="button" className="rounded p-1 text-fg-muted hover:bg-hover" title="显示文件树（⌘B）" onClick={onShowTree}>
+        <button type="button" className="oc-button oc-button--icon oc-button--compact h-[26px] w-[26px]" title="显示文件树（⌘B）" onClick={onShowTree}>
           <FolderTree size={13} />
         </button>
       )}
       {compact && onExpand && (
-        <button type="button" className="rounded p-1 text-fg-muted hover:bg-hover" title="展开为完整工作区" onClick={onExpand}>
+        <button type="button" className="oc-button oc-button--icon oc-button--compact h-[26px] w-[26px]" title="展开为完整工作区" onClick={onExpand}>
           <Maximize2 size={13} />
         </button>
       )}
@@ -116,7 +116,7 @@ export function EditorToolbar(props: EditorToolbarProps) {
       {renaming ? (
         <>
           <input
-            className="w-44 rounded border border-line bg-surface px-2 py-1 text-xs text-fg outline-none focus:border-amber-border"
+            className="oc-field w-44 min-w-0 px-2 py-1 text-xs"
             autoFocus
             value={renameName}
             onChange={(e) => onRenameNameChange(e.target.value)}
@@ -125,39 +125,39 @@ export function EditorToolbar(props: EditorToolbarProps) {
               if (e.key === "Escape") onCancelRename();
             }}
           />
-          <button type="button" className="rounded bg-accent px-2 py-1 text-accent-contrast" onClick={onSubmitRename}>
+          <button type="button" className="oc-button oc-button--compact oc-button--primary px-2" onClick={onSubmitRename}>
             确定
           </button>
-          <button type="button" className="rounded border border-line px-2 py-1 text-fg-muted hover:bg-hover" onClick={onCancelRename}>
+          <button type="button" className="oc-button oc-button--compact px-2" onClick={onCancelRename}>
             取消
           </button>
         </>
       ) : (
         <>
-          <button type="button" className="rounded p-1 text-fg-muted hover:bg-hover disabled:opacity-50" title="从磁盘重载（丢弃本地修改）" onClick={onReload} disabled={disabled}>
+          <button type="button" className="oc-button oc-button--icon oc-button--compact h-[26px] w-[26px]" title="从磁盘重载（丢弃本地修改）" onClick={onReload} disabled={disabled}>
             <RefreshCw size={13} />
           </button>
-          <button type="button" className="rounded p-1 text-fg-muted hover:bg-hover disabled:opacity-50" title="重命名" onClick={onStartRename} disabled={disabled}>
+          <button type="button" className="oc-button oc-button--icon oc-button--compact h-[26px] w-[26px]" title="重命名" onClick={onStartRename} disabled={disabled}>
             <Pencil size={13} />
           </button>
           {deleteArmed ? (
             <>
-              <button type="button" className="rounded border border-red px-2 py-1 text-red hover:bg-red-bg" onClick={onDelete} disabled={disabled}>
+              <button type="button" className="oc-button oc-button--compact oc-button--danger px-2" onClick={onDelete} disabled={disabled}>
                 确认删除
               </button>
-              <button type="button" className="rounded border border-line px-2 py-1 text-fg-muted hover:bg-hover" onClick={onCancelDelete}>
+              <button type="button" className="oc-button oc-button--compact px-2" onClick={onCancelDelete}>
                 取消
               </button>
             </>
           ) : (
-            <button type="button" className="rounded p-1 text-fg-muted hover:bg-hover disabled:opacity-50" title="删除（二次确认）" onClick={onArmDelete} disabled={disabled}>
+            <button type="button" className="oc-button oc-button--icon oc-button--compact h-[26px] w-[26px]" title="删除（二次确认）" onClick={onArmDelete} disabled={disabled}>
               <Trash2 size={13} />
             </button>
           )}
           {!compact && canOpenInSplit && (
             <button
               type="button"
-              className="flex items-center gap-1 rounded border border-line px-2 py-1 text-fg-muted hover:bg-hover disabled:opacity-50"
+              className="oc-button oc-button--compact gap-1 px-2"
               onClick={onOpenInSplit}
               disabled={disabled || binary}
               title="把当前文件送到「工作区」的分屏里，和终端并排看"
@@ -168,7 +168,7 @@ export function EditorToolbar(props: EditorToolbarProps) {
           )}
           {!compact && <button
             type="button"
-            className="flex items-center gap-1 rounded border border-line px-2 py-1 text-fg-muted hover:bg-hover disabled:opacity-50"
+            className="oc-button oc-button--compact gap-1 px-2"
             onClick={onOpenExternal}
             disabled={disabled}
             title="用设置页「文件默认打开方式」配置的外部应用（留空 = 系统默认程序）打开"
@@ -178,7 +178,7 @@ export function EditorToolbar(props: EditorToolbarProps) {
           </button>}
           <button
             type="button"
-            className="flex items-center gap-1 rounded border border-line px-2 py-1 text-fg hover:bg-hover disabled:opacity-50"
+            className="oc-button oc-button--compact gap-1 px-2"
             onClick={onOpenAi}
             disabled={disabled || !canDispatchEdit || binary}
             title={`用模型池里的模型改写当前文件（${aiShortcut}）；派发给 Agent，改动以审批 diff 呈现`}
@@ -188,7 +188,7 @@ export function EditorToolbar(props: EditorToolbarProps) {
           </button>
           <button
             type="button"
-            className="flex items-center gap-1 rounded bg-accent px-3 py-1 text-accent-contrast disabled:opacity-50"
+            className="oc-button oc-button--compact oc-button--primary gap-1 px-3"
             onClick={onSave}
             disabled={disabled || !dirty || binary || saving}
           >

@@ -200,7 +200,7 @@ export function AccountSection() {
                   }
                 }}
                 onBlur={saveNickname}
-                className="h-8 min-w-0 flex-1 rounded-lg border border-transparent bg-subtle px-2.5 text-xs text-fg outline-none focus:border-line-strong focus:bg-surface"
+                className="oc-field h-8 min-w-0 flex-1 px-2.5 text-xs"
               />
               {nicknameDirty && (
                 <Button variant="primary" onClick={saveNickname}>

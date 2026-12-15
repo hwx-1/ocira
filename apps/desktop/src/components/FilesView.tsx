@@ -1,9 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Settings2, ShieldAlert, Sparkles } from "lucide-react";
+import { ShieldAlert } from "lucide-react";
 import type { GitStatusResult, LogicalModel, TaskModelOption } from "@myagent/protocol-sdk";
 import { daemonRpc } from "../lib/daemon-rpc";
 import { currentTheme, languageLabel, languageOf, moveModel, releaseModel, type EditorTheme } from "../lib/monaco-setup";
-import { MODEL_GROUPS, modelUnavailableReason, taskModelName, taskModelSummary } from "../lib/task-models";
+import { taskModelName } from "../lib/task-models";
 import { buildEditPrompt, EDITOR_MODEL_STORAGE_KEY, type EditorSelection } from "../lib/editor-ai";
 import { useShortcuts } from "../lib/shortcuts";
 import { loadPrefs } from "../lib/prefs";
@@ -26,7 +26,7 @@ import { EditorEmptyState } from "./editor/EditorEmptyState";
 import { AiRewritePanel } from "./editor/AiRewritePanel";
 import { QuickOpen } from "./editor/QuickOpen";
 import { ProposalReview } from "./editor/ProposalReview";
-import { MenuItem, Picker } from "./Picker";
+import { TaskModelPicker } from "./TaskModelPicker";
 
 const SIDEBAR_WIDTH_KEY = "myagent.editor.sidebarWidth";
 
@@ -137,7 +137,7 @@ export function FilesView({
   // 默认保留文件树（与竞品右栏一致），用户可随时收起给 Monaco 留空间
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const dragRef = useRef<{ startX: number; startWidth: number } | null>(null);
-  const [activeRoot, setActiveRoot] = useState<string>(projects[0]?.path ?? defaultRoot ?? "");
+  const [activeRoot, setActiveRoot] = useState<string>(defaultRoot || projects[0]?.path || "");
   const [tree, setTree] = useState<Record<string, FsEntry[]>>({});
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [loadingDir, setLoadingDir] = useState<string | null>(null);
@@ -676,74 +676,9 @@ export function FilesView({
 
   /** AI 改写的模型选择器：与任务输入框同一个模型池 */
   const modelPickerNode = (
-    <Picker
-      icon={<Sparkles size={12} />}
-      label={aiModelLabel}
-      alignRight
-      menuClassName="min-w-[272px]"
-      title="选择改写所用模型（与任务输入框同一个模型池）"
-    >
-      {(close) => (
-        <>
-          <MenuItem
-            primary="Auto"
-            sub={taskModels === null ? "由执行引擎自动选择" : "优先使用合适的低成本官方模型"}
-            selected={!aiModelId}
-            onClick={() => {
-              pickAiModel("");
-              close();
-            }}
-          />
-          {taskModels !== null
-            ? MODEL_GROUPS.map(({ source, label }) => (
-                <React.Fragment key={source}>
-                  <div className="mt-1 border-t border-line px-2 pt-2 pb-1 text-[11px] text-fg-muted">{label}</div>
-                  {taskModels
-                    .filter((m) => m.source === source)
-                    .map((m) => {
-                      const reason = modelUnavailableReason(m, false);
-                      return (
-                        <MenuItem
-                          key={m.id}
-                          primary={taskModelName(m)}
-                          sub={reason ?? taskModelSummary(m)}
-                          selected={m.id === aiModelId}
-                          disabled={Boolean(reason)}
-                          onClick={() => {
-                            pickAiModel(m.id);
-                            close();
-                          }}
-                        />
-                      );
-                    })}
-                  {!taskModels.some((m) => m.source === source) && <div className="px-2 py-1 text-xs text-fg-faint">暂无模型</div>}
-                </React.Fragment>
-              ))
-            : models.map((m) => (
-                <MenuItem
-                  key={m.id}
-                  primary={m.displayName}
-                  sub={m.capabilities.join(" · ")}
-                  selected={m.id === aiModelId}
-                  onClick={() => {
-                    pickAiModel(m.id);
-                    close();
-                  }}
-                />
-              ))}
-          {onManageModels && (
-            <MenuItem
-              primary="管理模型"
-              icon={<Settings2 size={14} />}
-              onClick={() => {
-                close();
-                onManageModels();
-              }}
-            />
-          )}
-        </>
-      )}
-    </Picker>
+    <TaskModelPicker title="选择改写所用模型（与任务输入框同一个模型池）"
+      label={aiModelLabel} modelId={aiModelId} models={models} taskModels={taskModels}
+      onChange={pickAiModel} onManage={onManageModels} />
   );
 
   const sidebarNode = sidebarOpen ? (
@@ -817,7 +752,7 @@ export function FilesView({
         {reviewCount > 0 && (
           <button
             type="button"
-            className="flex shrink-0 items-center gap-1.5 border-b border-line bg-amber-bg px-3 py-1 text-left text-xs text-amber"
+            className="oc-button oc-button--compact shrink-0 justify-start gap-1.5 rounded-none bg-amber-bg px-3 text-left text-xs text-amber"
             onClick={() => setReviewId((proposals ?? [])[0].approvalId)}
           >
             <ShieldAlert size={13} />

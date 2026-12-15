@@ -1,5 +1,4 @@
-import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { PanelRightOpen } from "lucide-react";
+import React, { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { CloudSession, MigrationScanResult, SandboxMode, TaskModelChoice } from "@myagent/protocol-sdk";
 import { useWorkspace } from "../hooks/useWorkspace";
 import { useChat } from "../hooks/useChat";
@@ -8,7 +7,7 @@ import { useDaemonSettings } from "../hooks/useDaemonSettings";
 import { useDesktopNotifications } from "../hooks/useDesktopNotifications";
 import { t } from "../lib/i18n";
 import { Sidebar } from "./Sidebar";
-import { RightDock } from "./RightDock";
+import { DockToolsButton, RightDock } from "./RightDock";
 import { TaskSummaryPane } from "./TaskSummaryPane";
 import { FloatingExecutionPanel } from "./visual/FloatingExecutionPanel";
 import { ComputerUseMiniWindow } from "./visual/ComputerUseMiniWindow";
@@ -26,6 +25,7 @@ import { DockBrowserPane, DockTerminalPane } from "./DockToolPanes";
 import { WorktreesView, type DispatchJob } from "./worktrees/WorktreesView";
 import { GitPanel } from "./git/GitPanel";
 import { TaskChangesView } from "./changes/TaskChangesView";
+import { dockLayout } from "../lib/dock-layout";
 import { useShell, type PaneInit } from "../store/shell";
 import { Composer, type PendingAttachment } from "./Composer";
 import { FullAccessConfirmDialog } from "./FullAccessConfirmDialog";
@@ -37,9 +37,10 @@ import { loadCloudSession, loadOverviewCache } from "../lib/cloud-client";
 import { BROWSER_ANNOTATE_EVENT, type BrowserAnnotationPayload } from "../lib/browser";
 import { loadPrefs, notifyPrefsChanged, savePrefs } from "../lib/prefs";
 import { resolveInlineSummons } from "../lib/summon-invocation";
+import { MAX_COMPOSER_ATTACHMENTS, prepareComposerFiles } from "../lib/document-attachments";
 import { seedAttachmentPreviews } from "../lib/attachment-cache";
 import { clearDraft, loadDraft, saveDraft } from "../lib/draft-store";
-import { formatCount, isAbsolutePath, joinPath, type AccountOverview, type FileProposal, type ChatMessageView, type TaskSummary } from "../lib/workspace-types";
+import { baseName, formatCount, isAbsolutePath, joinPath, type AccountOverview, type FileProposal, type ChatMessageView, type TaskSummary } from "../lib/workspace-types";
 import { emptyTaskUnreadState, syncTaskUnread, type TaskUnreadState } from "../lib/task-activity";
 import { daemonRpc } from "../lib/daemon-rpc";
 import { useShortcuts } from "../lib/shortcuts";
@@ -127,11 +128,29 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
   const [quickCreateBusy, setQuickCreateBusy] = useState(false);
   const dockOpen = useShell((state) => state.dockOpen);
   const dockTab = useShell((state) => state.dockTab);
+  const dockWidth = useShell((state) => state.dockWidth);
   const dockMaximized = useShell((state) => state.dockMaximized);
-  const setDockOpen = useShell((state) => state.setDockOpen);
   const setDockTab = useShell((state) => state.setDockTab);
   const setDockMaximized = useShell((state) => state.setDockMaximized);
-  const changesOpen = dockOpen && dockTab === "changes";
+  const shellRow = useRef<HTMLDivElement>(null);
+  const sidebarFrame = useRef<HTMLDivElement>(null);
+  const [toolsAvailableWidth, setToolsAvailableWidth] = useState(() => typeof window === "undefined" ? 936 : window.innerWidth - (window.innerWidth <= 980 ? 216 : 264));
+  useLayoutEffect(() => {
+    const row = shellRow.current;
+    const sidebar = sidebarFrame.current;
+    if (!row || !sidebar) return;
+    const measure = () => setToolsAvailableWidth(Math.max(0, row.clientWidth - sidebar.offsetWidth));
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(row);
+    observer.observe(sidebar);
+    return () => observer.disconnect();
+  }, []);
+  const toolsLayout = dockLayout(toolsAvailableWidth, dockWidth, dockMaximized);
+  const dockSplit = dockOpen && !toolsLayout.focused;
+  const changesOpen = dockOpen && dockTab === "changes" && view === "tasks";
+  const [groupProjectPath, setGroupProjectPath] = useState<string | null>(null);
+  const [browserRequest, setBrowserRequest] = useState<{ id: number; url: string }>();
   const [execution, setExecution] = useState<{
     taskId: string; open: boolean; focus?: { nodeId: string; nonce: number };
   } | null>(null);
@@ -220,10 +239,14 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
     [writeAttachments, promptDraftKey]
   );
   const [attaching, setAttaching] = useState(false);
+  const attachmentInFlight = useRef(false);
   const chat = useChat(ws.connState === "open");
   const collab = useCollab(ws.connState === "open");
   const chatBot = collab.bots.find((bot) => bot.id === botChatId);
   const botChatVisible = view === "bot" && Boolean(chatBot);
+  const contextProjectPath = (view === "bot" ? chatBot?.projectPath
+    : view === "groups" ? groupProjectPath
+    : effectiveWorkspace) || effectiveWorkspace;
   // 语音输入热键（全局）：识别结果通过事件注入当前输入框
   useVoiceInput(true);
   const [voiceError, setVoiceError] = useState<string | null>(null);
@@ -303,10 +326,9 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
 
   /** Git / 完整审阅页：回到任务上下文，并在右侧文件面板打开目标文件 */
   const openFileInDock = useCallback((filePath: string) => {
-    setDockMaximized(false);
     setDockTab("files");
-    setFileOpenRequest({ path: filePath, nonce: Date.now() });
-  }, [setDockMaximized, setDockTab]);
+    setFileOpenRequest((current) => ({ path: filePath, nonce: (current?.nonce ?? 0) + 1 }));
+  }, [setDockTab]);
 
   const handleQuickOpenFile = useCallback(() => {
     setDockTab("files");
@@ -394,6 +416,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
   const handleSelect = (taskId: string) => {
     setView("tasks");
     setSelectedId(taskId);
+    if (toolsLayout.narrow) useShell.getState().setDockOpen(false);
     if (useShell.getState().dockMaximized) setDockMaximized(false);
     setModelDraft(null);
     setSubmitError(null);
@@ -407,6 +430,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
     setBotChatId(botId);
     if (options?.kickoff) setKickoffBotId(botId);
     setView("bot");
+    if (toolsLayout.narrow) useShell.getState().setDockOpen(false);
     if (useShell.getState().dockMaximized) setDockMaximized(false);
   };
 
@@ -437,11 +461,12 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
     }
     setView("tasks");
     setSelectedId(null);
+    if (toolsLayout.narrow) useShell.getState().setDockOpen(false);
     if (useShell.getState().dockMaximized) setDockMaximized(false);
     setModelDraft(null);
     setSubmitError(null);
     setQueueNotice(null);
-  }, []);
+  }, [toolsLayout.narrow, setDockMaximized]);
 
   /** 打开设置弹窗；section 指定从个人主页 / 侧栏直接落到某个分区 */
   const showSettings = useCallback((section: SectionId = "account") => {
@@ -464,11 +489,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
     const openBrowser = (url?: string) => {
       setSettingsOpen(false);
       useShell.getState().openDockTab("browser");
-      if (url) {
-        setTimeout(() => {
-          window.dispatchEvent(new CustomEvent("myagent:browser-open-url", { detail: { url } }));
-        }, 60);
-      }
+      if (url) setBrowserRequest((prev) => ({ id: (prev?.id ?? 0) + 1, url }));
     };
     const onOpenBrowser = (event: Event) => {
       openBrowser((event as CustomEvent<{ url?: string }>).detail?.url);
@@ -494,6 +515,11 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
       setView("tasks");
       setPrompt((prev) => (prev.trim() ? `${prev.trim()}\n\n${snippet}` : snippet));
       if (payload.screenshotDataUrl && ws.connState === "open") {
+        if (attachmentInFlight.current || attachments.length >= MAX_COMPOSER_ATTACHMENTS) {
+          setSubmitError("批注文字已添加；附件正在上传或已满，截图未添加。");
+          return;
+        }
+        attachmentInFlight.current = true;
         setAttaching(true);
         // 上传回来时可能已经切走会话：固定写回调开始的会话草稿键
         const targetKey = promptDraftKey;
@@ -504,15 +530,15 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
             data: payload.screenshotDataUrl
           })
           .then((info) => {
-            writeAttachments(targetKey, (prev) => [...prev, { id: info.id, name: info.name, dataURL: payload.screenshotDataUrl! }]);
+            writeAttachments(targetKey, (prev) => [...prev, { ...info, kind: "image", dataURL: payload.screenshotDataUrl! }]);
           })
-          .catch(() => undefined)
-          .finally(() => setAttaching(false));
+          .catch((err) => setSubmitError(err instanceof Error ? err.message : String(err)))
+          .finally(() => { attachmentInFlight.current = false; setAttaching(false); });
       }
     };
     window.addEventListener(BROWSER_ANNOTATE_EVENT, onAnnotate);
     return () => window.removeEventListener(BROWSER_ANNOTATE_EVENT, onAnnotate);
-  }, [ws, writeAttachments, promptDraftKey]);
+  }, [ws, writeAttachments, promptDraftKey, attachments.length, setPrompt]);
 
   // 全局快捷键（可在设置页重绑定）：⌘, 打开设置；⌘N 新建任务；⌘⇧P 显示 / 隐藏宠物
   useShortcuts({
@@ -532,32 +558,24 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
     }
   });
 
-  /** 图片附件：读取为 dataURL → 上传 daemon 登记 → 派发时以 id 引用 */
-  const handleAttach = useCallback(
-    async (files: File[]) => {
-      setAttaching(true);
-      setSubmitError(null);
-      // 读取上传是异步的：先固定目标会话草稿键，避免期间切走会话后图片落到别的对话里
-      const targetKey = promptDraftKey;
-      try {
-        for (const file of files.slice(0, 4)) {
-          const dataURL = await new Promise<string>((resolve, reject) => {
-            const reader = new FileReader();
-            reader.onload = () => resolve(String(reader.result));
-            reader.onerror = () => reject(new Error("图片读取失败"));
-            reader.readAsDataURL(file);
-          });
-          const info = await ws.uploadAttachment({ name: file.name, mimeType: file.type, data: dataURL });
-          writeAttachments(targetKey, (prev) => [...prev, { id: info.id, name: info.name, dataURL }]);
-        }
-      } catch (err) {
-        setSubmitError(err instanceof Error ? err.message : String(err));
-      } finally {
-        setAttaching(false);
-      }
-    },
-    [ws, writeAttachments, promptDraftKey]
-  );
+  /** 文件登记在引擎中，任务只引用附件 ID；只保留缩略图字节在输入框里。 */
+  const handleAttach = useCallback(async (files: File[]) => {
+    if (attachmentInFlight.current) return;
+    attachmentInFlight.current = true;
+    setAttaching(true);
+    setSubmitError(null);
+    const targetKey = promptDraftKey;
+    try {
+      const errors = await prepareComposerFiles(files, attachments.length, async (file) => {
+        const info = await ws.uploadAttachment({ name: file.name, mimeType: file.mimeType, data: file.dataURL });
+        return { ...info, kind: file.kind, dataURL: file.kind === "image" ? file.dataURL : undefined };
+      }, (file) => writeAttachments(targetKey, (prev) => [...prev, file]));
+      if (errors.length) setSubmitError(errors.join(" "));
+    } finally {
+      attachmentInFlight.current = false;
+      setAttaching(false);
+    }
+  }, [ws.uploadAttachment, writeAttachments, promptDraftKey, attachments.length]);
 
   const handleWorkspaceChange = (v: string) => {
     setWorkspace(v);
@@ -598,7 +616,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
   const enabledExperts = useMemo(() => ws.experts.filter((expert) => expert.enabled), [ws.experts]);
 
   const handleSubmit = useCallback(async () => {
-    const rawText = prompt.trim() || (attachments.length > 0 ? "请分析附件图片，理解需求后完成相应处理" : "");
+    const rawText = prompt.trim() || (attachments.length > 0 ? "请阅读并分析附件，概括主要内容与关键发现。" : "");
     if (!rawText || submitting) return;
     const inline = resolveInlineSummons(rawText, { bots: collab.bots, skills: ws.skills });
     const effectiveBotId = turnBotId || inline.bot?.id || undefined;
@@ -710,6 +728,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
     // 设置页「默认终端位置」决定往哪边分屏：右侧 = row，底部 = column
     const direction = loadPrefs().terminalPosition === "right" ? "row" : "column";
     useShell.getState().openInSplit(init, direction);
+    useShell.getState().setDockOpen(false);
     setShellMounted(true);
     setView("workspace");
   }, []);
@@ -825,12 +844,12 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
       attaching={attaching}
       onAttach={(files) => void handleAttach(files)}
       onRemoveAttachment={(id) => setAttachments((prev) => prev.filter((a) => a.id !== id))}
-      dockOpen={dockOpen}
+      dockOpen={dockSplit}
     />
   );
 
   const errorBanner = (submitError || ws.error) && (
-    <div className="mb-2 w-full rounded-[10px] bg-red-bg px-3.5 py-2 text-xs text-red">
+    <div role="alert" className="mb-2 w-full rounded-[10px] bg-red-bg px-3.5 py-2 text-xs text-red">
       {submitError ?? ws.error}
     </div>
   );
@@ -878,10 +897,19 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
   };
 
   const dockVisible = dockOpen;
-  const primaryHidden = (dockVisible && dockMaximized) || view === "workspace";
+  const focusedTools = dockVisible && toolsLayout.focused;
+  const primaryHidden = focusedTools || view === "workspace";
+  const dockTask = view === "tasks" ? selectedTask : null;
+  const dockPendingApprovals = dockTask ? ws.approvals.filter((approval) => approval.taskId === dockTask.id) : [];
+  const openConversationView = (next: "chat" | "groups") => {
+    if (toolsLayout.narrow) useShell.getState().setDockOpen(false);
+    setDockMaximized(false);
+    setView(next);
+  };
 
   return (
-    <div className="flex h-full min-h-0 overflow-hidden">
+    <div ref={shellRow} className="flex h-full min-h-0 overflow-hidden">
+      <div ref={sidebarFrame} className="flex h-full shrink-0">
       <Sidebar
         tasks={ws.tasks}
         approvals={ws.approvals}
@@ -902,11 +930,11 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
         onNewThread={startNewThread}
         onOpenExperts={() => setPanel("experts")}
         onOpenModels={() => setPanel("models")}
-        onOpenChat={() => setView("chat")}
-        onOpenGroups={() => setView("groups")}
+        onOpenChat={() => openConversationView("chat")}
+        onOpenGroups={() => openConversationView("groups")}
         onNewGroup={() => {
           setGroupCreation({ botId: botChatVisible && botChatId ? botChatId : undefined });
-          setView("groups");
+          openConversationView("groups");
         }}
         onOpenBots={() => openBotSettings()}
         onQuickCreateBot={(mode) => {
@@ -931,25 +959,21 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
         busy={busy}
         onLogout={onLogout}
       />
+      </div>
 
       <div
-        className={`${primaryHidden || botChatVisible ? "hidden" : "flex"} relative min-h-0 min-w-[360px] flex-1 flex-col`}
+        className={`${primaryHidden || botChatVisible ? "hidden" : "flex"} relative min-h-0 min-w-0 flex-1 flex-col`}
+        hidden={primaryHidden || botChatVisible}
+        data-tools-primary
         aria-hidden={primaryHidden || botChatVisible ? true : undefined}
         // macOS 悬浮标题栏：内容整体下移一条标题栏高度，顶部空白处可拖动窗口
         data-titlebar-inset="pane"
         data-tauri-drag-region
       >
-      {!dockOpen && view !== "groups" && !(view === "tasks" && selectedTask) && (
-        <button
-          type="button"
-          className="absolute right-3 z-20 flex h-7 items-center gap-1.5 rounded-lg bg-subtle px-2.5 text-xs text-fg-muted hover:bg-hover hover:text-fg"
-          style={{ top: "calc(10px + var(--titlebar-inset, 0px))" }}
-          onClick={() => setDockOpen(true)}
-          title="打开右侧工作面板"
-        >
-          <PanelRightOpen size={14} />
-          <span>工具面板</span>
-        </button>
+      {view !== "groups" && view !== "chat" && !selectedTask && (
+        <div className="absolute right-3 z-20" style={{ top: "calc(10px + var(--titlebar-inset, 0px))" }}>
+          <DockToolsButton />
+        </div>
       )}
       {view === "groups" ? (
         <GroupChatView
@@ -964,7 +988,9 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
           onResolve={(id, approved) => void handleResolve(id, approved)}
           onOpenTask={handleSelect}
           disabled={ws.connState !== "open"}
-          dockOpen={dockOpen}
+          dockOpen={dockSplit}
+          toolbar={<DockToolsButton compact />}
+          onProjectPathChange={setGroupProjectPath}
         />
       ) : view === "chat" ? (
         <ChatView
@@ -977,7 +1003,8 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
           onRefreshSkills={() => void ws.refreshSkills(effectiveWorkspace || undefined)}
           workspacePath={effectiveWorkspace}
           disabled={ws.connState !== "open"}
-          dockOpen={dockOpen}
+          dockOpen={dockSplit}
+          toolbar={<DockToolsButton />}
           onInspectExecution={loadChatExecution}
           renderExecution={renderChatExecution}
         />
@@ -991,16 +1018,14 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
           onResolve={(id, approved) => void handleResolve(id, approved)}
           onRefresh={handleRefresh}
           onOpenWeb={() => window.open(WEB_WORKBENCH_URL, "_blank", "noreferrer")}
-          changesOpen={dockOpen}
-          onToggleChanges={() => setDockOpen(!dockOpen)}
+          changesOpen={dockSplit}
+          toolbar={<DockToolsButton compact />}
           onOpenChanges={(filePath?: string) => {
             if (filePath) setFocusChangeFile({ path: filePath, nonce: Date.now() });
             setDockTab("changes");
-            setDockOpen(true);
           }}
           onOpenFiles={() => {
             setDockTab("files");
-            setDockOpen(true);
           }}
           onDiscardWorktree={selectedTask.isolation === "worktree" ? () => void handleDiscardWorktree() : undefined}
           onEditPrompt={async (newPrompt: string, attachmentIds: string[], round: number) => {
@@ -1028,19 +1053,23 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
           composer={composerBlock}
         />
       ) : (
-        <NewThread composer={composerBlock} onSuggestion={setPrompt} recentTask={recentUnfinishedTask} onResume={handleSelect} dockOpen={dockOpen} />
+        <NewThread composer={composerBlock} onSuggestion={setPrompt} recentTask={recentUnfinishedTask} onResume={handleSelect} dockOpen={dockSplit} />
       )}
       </div>
 
       {chatBot && (
         <div
           className={botChatVisible && !primaryHidden ? "flex min-h-0 min-w-0 flex-1" : "hidden"}
+          hidden={!botChatVisible || primaryHidden}
+          data-tools-primary
           data-titlebar-inset="pane"
           data-tauri-drag-region
         >
           <BotChatView
             key={chatBot.id}
             bot={chatBot}
+            dockOpen={dockSplit}
+            toolbar={<DockToolsButton compact />}
             visible={botChatVisible && !primaryHidden && !panel && !quickCreateBotMode}
             autoKickoff={kickoffBotId === chatBot.id}
             onKickoffConsumed={() => setKickoffBotId((cur) => (cur === chatBot.id ? null : cur))}
@@ -1070,11 +1099,19 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
       {/* 工作区常驻挂载：切走再切回不重启 PTY 会话 */}
       {shellMounted && (
         <div
-          className={view === "workspace" ? "min-h-0 min-w-0 flex-1" : "hidden"}
+          className={view === "workspace" && !focusedTools ? "flex min-h-0 min-w-0 flex-1 flex-col" : "hidden"}
+          hidden={view !== "workspace" || focusedTools}
+          data-tools-primary
           data-titlebar-inset="pane"
           data-tauri-drag-region
         >
-          <ShellWorkspace defaultCwd={effectiveWorkspace} connected={ws.connState === "open"} tasks={ws.tasks} visible={view === "workspace"} />
+          <div className="flex shrink-0 items-center justify-between gap-2 border-b border-line px-3 py-1.5">
+            <button type="button" className="rounded-lg px-2 py-1 text-xs text-fg-muted hover:bg-hover hover:text-fg" onClick={() => setView("tasks")}>返回任务</button>
+            <DockToolsButton compact />
+          </div>
+          <div className="min-h-0 flex-1">
+            <ShellWorkspace defaultCwd={contextProjectPath} connected={ws.connState === "open"} tasks={ws.tasks} visible={view === "workspace" && !focusedTools} />
+          </div>
         </div>
       )}
 
@@ -1096,7 +1133,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
       )}
       {panel === "models" && (
         <ModelsPanel
-          models={ws.models} taskModels={ws.taskModels} onAddPersonal={ws.addPersonalModel}
+          models={ws.models} taskModels={ws.taskModels} onAddPersonal={ws.addPersonalModel} onUpdatePersonal={ws.updatePersonalModel}
           onLoadRemoteModels={ws.loadRemoteModels}
           onToggle={ws.toggleModel} onClose={() => setPanel(null)} onRefresh={ws.refreshModels}
         />
@@ -1186,19 +1223,20 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
       )}
 
       <RightDock
-        suppressed={view === "groups"}
+        layout={toolsLayout}
+        projectLabel={baseName(contextProjectPath)}
         filesBadge={fileProposals.length}
-        changesBadge={ws.approvals.filter((a) => !selectedId || a.taskId === selectedId).length}
+        changesBadge={dockPendingApprovals.length}
         onQuickOpenFile={handleQuickOpenFile}
         onMenuOpenChange={setDockMenuOpen}
         summaryPane={
           <TaskSummaryPane
-            task={selectedTask}
-            detail={detail}
+            task={dockTask}
+            detail={dockTask ? detail : undefined}
             experts={ws.experts}
-            fileProposals={fileProposals}
-            worktreeDiff={worktreeDiff}
-            workspacePath={effectiveWorkspace}
+            fileProposals={dockTask ? fileProposals : []}
+            worktreeDiff={dockTask ? worktreeDiff : { loading: false, data: null, error: null }}
+            workspacePath={contextProjectPath}
             onOpenFile={openFileInDock}
             onOpenFilesTab={() => setDockTab("files")}
           />
@@ -1207,7 +1245,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
           <Suspense fallback={<div className="flex h-full items-center justify-center text-xs text-fg-muted">正在加载编辑器…</div>}>
             <FilesView
               hidden={false}
-              docked={!dockMaximized}
+              docked={!toolsLayout.focused}
               visible={dockVisible && dockTab === "files"}
               openRequest={fileOpenRequest}
               quickOpenNonce={quickOpenNonce}
@@ -1218,27 +1256,26 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
               onResolveProposal={(id, approved, content, feedback) => void handleResolve(id, approved, content, feedback)}
               onOpenInSplit={(path) => openInShell({ kind: "editor", filePath: path })}
               onExpand={() => setDockMaximized(true)}
-              defaultRoot={effectiveWorkspace}
+              defaultRoot={contextProjectPath}
               models={ws.models}
               taskModels={ws.taskModels}
               onDispatchEdit={handleEditorEdit}
               onManageModels={() => setPanel("models")}
-              onOpenTask={(taskId) => {
-                setView("tasks");
-                setSelectedId(taskId);
-              }}
+              onOpenTask={handleSelect}
             />
           </Suspense>
         }
         changesPane={
-          selectedTask ? (
+          dockTask ? (
             <div className="flex h-full min-h-0 flex-col">
               <div className="min-h-0 flex-1">
                 <TaskChangesView
-                  task={selectedTask}
+                  task={dockTask}
                   worktreePathOverride={detail?.worktree?.worktreePath}
                   baseRefOverride={detail?.worktree?.baseRef}
-                  compact
+                  compact={!toolsLayout.focused}
+                  connected={ws.connState === "open"}
+                  active={dockVisible && dockTab === "changes"}
                   focusFileRequest={focusChangeFile}
                   onExpand={() => setDockMaximized(true)}
                   onFollowUp={async (taskId, prompt) => {
@@ -1251,16 +1288,16 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
                   worktreeMessage={worktreeMessage}
                 />
               </div>
-              {ws.approvals.filter((a) => a.taskId === selectedTask.id).length > 0 && (
+              {dockPendingApprovals.length > 0 && (
                 <div className="max-h-[34%] shrink-0 overflow-y-auto border-t border-line p-2">
                   <div className="px-1 pb-1 text-[11px] font-medium text-fg-muted">
-                    待处理审批 · {ws.approvals.filter((a) => a.taskId === selectedTask.id).length}
+                    待处理审批 · {dockPendingApprovals.length}
                   </div>
                   <ChangesPanel
                     approvalsOnly
-                    task={selectedTask}
+                    task={dockTask}
                     detail={detail}
-                    pendingApprovals={ws.approvals.filter((a) => a.taskId === selectedTask.id)}
+                    pendingApprovals={dockPendingApprovals}
                     approvalBusy={approvalBusy}
                     onResolve={(id, approved, feedback) => void handleResolve(id, approved, undefined, feedback)}
                     worktreeDiff={worktreeDiff}
@@ -1274,23 +1311,33 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
               )}
             </div>
           ) : (
-            <div className="flex h-full flex-col items-center justify-center gap-2 px-6 text-center text-xs text-fg-muted">
-              <span>选择一个任务后查看文件变更与审批。</span>
-              <button type="button" className="rounded-full border border-line px-3 py-1 hover:bg-hover" onClick={() => setDockTab("files")}>
-                浏览项目文件
-              </button>
-            </div>
+            <GitPanel
+              reviewOnly
+              defaultPath={contextProjectPath}
+              active={dockVisible && dockTab === "changes"}
+              connected={ws.connState === "open"}
+              projects={ws.projects}
+              tasks={ws.tasks}
+              selectedTaskId={null}
+              compact={!toolsLayout.focused}
+              onExpand={() => setDockMaximized(true)}
+              onFollowUp={async (taskId, prompt) => { await ws.followUp(taskId, prompt, { attachmentIds: [] }); }}
+              onOpenFile={openFileInDock}
+            />
           )
         }
-        terminalPane={<DockTerminalPane cwd={effectiveWorkspace} connected={ws.connState === "open"} />}
-        browserPane={<DockBrowserPane overlayOpen={(view === "tasks" && selectedTask && execution?.taskId === selectedTask.id && execution.open) || dockMenuOpen || Boolean(panel) || Boolean(quickCreateBotMode) || Boolean(groupCreation) || settingsOpen || migrationOpen} />}
+        terminalPane={<DockTerminalPane cwd={contextProjectPath} connected={ws.connState === "open"} />}
+        browserPane={<DockBrowserPane navigationRequest={browserRequest} overlayOpen={(view === "tasks" && selectedTask && execution?.taskId === selectedTask.id && execution.open) || dockMenuOpen || Boolean(panel) || Boolean(quickCreateBotMode) || Boolean(groupCreation) || settingsOpen || migrationOpen || fullAccessConfirmOpen} />}
         gitPane={
           <GitPanel
             connected={ws.connState === "open"}
             projects={ws.projects}
             tasks={ws.tasks}
-            selectedTaskId={selectedId}
-            compact={!dockMaximized}
+            selectedTaskId={dockTask?.id ?? null}
+            defaultPath={contextProjectPath}
+            active={dockVisible && dockTab === "git"}
+            compact={!toolsLayout.focused}
+            onExpand={() => setDockMaximized(true)}
             onFollowUp={async (taskId, prompt) => {
               await ws.followUp(taskId, prompt, { attachmentIds: [] });
             }}
@@ -1307,8 +1354,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
             connected={ws.connState === "open"}
             onDispatch={handleDispatchWorktrees}
             onOpenTask={(taskId, openChanges) => {
-              setView("tasks");
-              setSelectedId(taskId);
+              handleSelect(taskId);
               if (openChanges) setDockTab("changes");
             }}
             onApply={async (taskId) => {

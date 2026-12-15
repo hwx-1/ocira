@@ -150,7 +150,7 @@ export function WorktreesSection() {
         ) : (
           <div className="mt-2 flex flex-col">
             {items.map((item) => (
-              <div key={item.worktreePath} className="flex items-center gap-2 border-b border-line py-2 text-xs last:border-b-0">
+              <div key={item.worktreePath} className="flex items-center gap-2 rounded-lg px-1.5 py-2 text-xs hover:bg-subtle">
                 <span className="min-w-0 flex-1 truncate font-code text-[11.5px] text-fg" title={item.worktreePath}>
                   {item.branch ?? item.worktreePath}
                 </span>

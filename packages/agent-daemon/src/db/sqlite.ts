@@ -62,6 +62,8 @@ interface NewChatMessage {
   role: "user" | "assistant";
   content: string;
   images?: string[];
+  attachmentIds?: string[];
+  artifactIds?: string[];
   taskId?: string;
 }
 
@@ -71,10 +73,12 @@ type ChatSessionRow = Omit<ChatSessionInfo, "messageCount" | "botId"> & {
   archivedAt: number | null;
 };
 
-type ChatMessageRow = Omit<NewChatMessage, "images" | "taskId"> & {
+type ChatMessageRow = Omit<NewChatMessage, "images" | "taskId" | "attachmentIds" | "artifactIds"> & {
   id: number;
   sessionId: string;
   images: string | null;
+  attachmentIds: string | null;
+  artifactIds: string | null;
   taskId: string | null;
   createdAt: number;
 };
@@ -115,6 +119,7 @@ export interface TaskRoundExecution {
   prompt: string;
   /** Clean user input for this round (without injected memory/directives/history). */
   rawPrompt?: string;
+  disableDocumentOutput?: boolean;
   /** Persist the decision made before mixing in memory and history, including across queue recovery. */
   turnIntent?: TaskTurnIntent;
   expertId?: string;
@@ -144,7 +149,7 @@ export interface TaskVisionEntry {
 /** 执行中追问的排队记录（本轮结束后按入队顺序自动续跑） */
 export interface QueuedFollowUp {
   /** Internal only. Do not expose expanded prompts in user messages or queue RPCs. */
-  context?: { botPrompt?: string; skillPrompt?: string };
+  context?: { botPrompt?: string; skillPrompt?: string; disableDocumentOutput?: boolean };
   id: number;
   taskId: string;
   prompt: string;
@@ -331,6 +336,14 @@ class DaemonDatabase {
         path TEXT PRIMARY KEY,
         name TEXT NOT NULL,
         created_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS task_artifacts (
+        task_id TEXT NOT NULL,
+        round INTEGER NOT NULL,
+        attachment_id TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (task_id, attachment_id)
       );
 
       CREATE TABLE IF NOT EXISTS attachments (
@@ -747,6 +760,11 @@ class DaemonDatabase {
     }
     this.db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_sessions_group_bot ON chat_sessions(group_id, bot_id) WHERE group_id IS NOT NULL");
     const chatMessageCols = this.db.prepare("PRAGMA table_info(chat_messages)").all() as { name: string }[];
+    for (const column of ["attachment_ids", "artifact_ids"] as const) {
+      if (!chatMessageCols.some((c) => c.name === column)) this.db.exec(`ALTER TABLE chat_messages ADD COLUMN ${column} TEXT`);
+    }
+    const attachmentCols = this.db.prepare("PRAGMA table_info(attachments)").all() as { name: string }[];
+    if (!attachmentCols.some((c) => c.name === "kind")) this.db.exec("ALTER TABLE attachments ADD COLUMN kind TEXT");
     if (!chatMessageCols.some((c) => c.name === "task_id")) {
       this.db.exec("ALTER TABLE chat_messages ADD COLUMN task_id TEXT");
     }
@@ -1233,6 +1251,7 @@ class DaemonDatabase {
       this.db.prepare("DELETE FROM task_events WHERE task_id = ? AND seq >= ?").run(id, eventBoundarySeq);
       this.db.prepare("DELETE FROM task_followups WHERE task_id = ?").run(id);
       this.db.prepare("DELETE FROM task_vision WHERE task_id = ? AND round >= ?").run(id, round);
+      this.db.prepare("DELETE FROM task_artifacts WHERE task_id = ? AND round >= ?").run(id, round);
       this.db
         .prepare("INSERT OR REPLACE INTO task_rounds (task_id, round, execution) VALUES (?, ?, ?)")
         .run(id, round, JSON.stringify(execution));
@@ -1686,16 +1705,30 @@ class DaemonDatabase {
 
   // ---------- 图片附件 ----------
 
-  public createAttachment(row: { id: string; name: string; mimeType: string; size: number; filePath: string }) {
+  public createAttachment(row: { id: string; name: string; mimeType: string; size: number; filePath: string; kind?: "image" | "document" | "artifact" }) {
     this.db
-      .prepare("INSERT INTO attachments (id, name, mime_type, size, file_path, created_at) VALUES (?, ?, ?, ?, ?, ?)")
-      .run(row.id, row.name, row.mimeType, row.size, row.filePath, Date.now());
+      .prepare("INSERT INTO attachments (id, name, mime_type, size, file_path, created_at, kind) VALUES (?, ?, ?, ?, ?, ?, ?)")
+      .run(row.id, row.name, row.mimeType, row.size, row.filePath, Date.now(), row.kind ?? null);
   }
 
-  public getAttachment(id: string): { id: string; name: string; mimeType: string; size: number; filePath: string; createdAt: number } | undefined {
+  public getAttachment(id: string): { id: string; name: string; mimeType: string; size: number; filePath: string; createdAt: number; kind?: "image" | "document" | "artifact" | null } | undefined {
     return this.db
-      .prepare("SELECT id, name, mime_type as mimeType, size, file_path as filePath, created_at as createdAt FROM attachments WHERE id = ?")
-      .get(id) as { id: string; name: string; mimeType: string; size: number; filePath: string; createdAt: number } | undefined;
+      .prepare("SELECT id, name, mime_type as mimeType, size, file_path as filePath, created_at as createdAt, kind FROM attachments WHERE id = ?")
+      .get(id) as { id: string; name: string; mimeType: string; size: number; filePath: string; createdAt: number; kind?: "image" | "document" | "artifact" | null } | undefined;
+  }
+
+  public linkTaskArtifact(taskId: string, round: number, attachmentId: string) {
+    this.db.prepare("INSERT INTO task_artifacts (task_id, round, attachment_id, created_at) VALUES (?, ?, ?, ?)")
+      .run(taskId, round, attachmentId, Date.now());
+  }
+
+  public listTaskArtifacts(taskId: string): Array<{ id: string; round: number }> {
+    return this.db.prepare("SELECT attachment_id AS id, round FROM task_artifacts WHERE task_id = ? ORDER BY created_at, rowid")
+      .all(taskId) as Array<{ id: string; round: number }>;
+  }
+
+  public listTaskArtifactIds(taskId: string): string[] {
+    return this.listTaskArtifacts(taskId).map(({ id }) => id);
   }
 
   // ---------- 插件（专家技能包） ----------
@@ -1856,16 +1889,16 @@ class DaemonDatabase {
   public appendChatMessage(row: NewChatMessage & { sessionId: string }) {
     const now = Date.now();
     this.db
-      .prepare("INSERT INTO chat_messages (session_id, role, content, images, task_id, created_at) VALUES (?, ?, ?, ?, ?, ?)")
-      .run(row.sessionId, row.role, row.content, row.images?.length ? JSON.stringify(row.images) : null, row.taskId ?? null, now);
+      .prepare("INSERT INTO chat_messages (session_id, role, content, images, task_id, created_at, attachment_ids, artifact_ids) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+      .run(row.sessionId, row.role, row.content, row.images?.length ? JSON.stringify(row.images) : null, row.taskId ?? null, now, row.attachmentIds?.length ? JSON.stringify(row.attachmentIds) : null, row.artifactIds?.length ? JSON.stringify(row.artifactIds) : null);
     this.db.prepare("UPDATE chat_sessions SET updated_at = ? WHERE id = ?").run(now, row.sessionId);
   }
 
   public getChatMessages(sessionId: string, limit = 200) {
     const rows = this.db
-      .prepare("SELECT id, session_id as sessionId, role, content, images, task_id as taskId, created_at as createdAt FROM chat_messages WHERE session_id = ? ORDER BY id DESC LIMIT ?")
+      .prepare("SELECT id, session_id as sessionId, role, content, images, task_id as taskId, created_at as createdAt, attachment_ids as attachmentIds, artifact_ids as artifactIds FROM chat_messages WHERE session_id = ? ORDER BY id DESC LIMIT ?")
       .all(sessionId, limit) as ChatMessageRow[];
-    return rows.reverse().map((r) => ({ ...r, images: r.images ? (JSON.parse(r.images) as string[]) : null }));
+    return rows.reverse().map((r) => ({ ...r, images: r.images ? (JSON.parse(r.images) as string[]) : null, attachmentIds: r.attachmentIds ? JSON.parse(r.attachmentIds) as string[] : undefined, artifactIds: r.artifactIds ? JSON.parse(r.artifactIds) as string[] : undefined }));
   }
 
   // ---------- 记忆（全局 / 项目级 / 机器人级） ----------

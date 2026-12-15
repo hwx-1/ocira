@@ -231,24 +231,24 @@ export function AgentVisualBoard({
         }
       }}>
         {/* 顶部总览进度与视图切换栏 */}
-        <div className="shrink-0 border-b border-line/60 bg-[linear-gradient(120deg,var(--surface),color-mix(in_srgb,var(--blue)_8%,var(--surface)))] px-4 py-3">
+        <div className="shrink-0 bg-surface px-4 pt-3 pb-3.5">
           <div className="flex flex-wrap items-center gap-2">
             {onBackToChat && (
               <button
                 type="button"
                 onClick={onBackToChat}
-                className="inline-flex items-center gap-1 rounded-lg border border-line bg-surface px-2.5 py-1 text-[12px] font-medium text-fg shadow-2xs transition-colors hover:bg-hover"
+                className="oc-button oc-button--subtle oc-button--compact inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[12px] font-medium"
               >
                 <ArrowLeft size={13} />
                 <span>返回对话</span>
               </button>
             )}
             {/* 视图切换：协作流程图 / Agent 认领 */}
-            <div className="inline-flex gap-0.5 rounded-lg bg-subtle p-0.5 text-[11.5px]">
+            <div className="inline-flex gap-0.5 text-[11.5px]">
               <button
                 type="button"
                 className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 transition-colors ${
-                  viewMode === "graph" ? "bg-surface font-medium text-fg" : "text-fg-muted hover:text-fg"
+                  viewMode === "graph" ? "bg-active font-semibold text-fg" : "text-fg-muted hover:bg-hover hover:text-fg"
                 }`}
                 aria-pressed={viewMode === "graph"}
                 onClick={() => setViewMode("graph")}
@@ -259,8 +259,9 @@ export function AgentVisualBoard({
               <button
                 type="button"
                 className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 transition-colors ${
-                  viewMode === "agents" ? "bg-surface font-medium text-fg" : "text-fg-muted hover:text-fg"
+                  viewMode === "agents" ? "bg-active font-semibold text-fg" : "text-fg-muted hover:bg-hover hover:text-fg"
                 }`}
+                aria-label={floating ? "Agent 认领图" : "Agent 认领"}
                 aria-pressed={viewMode === "agents"}
                 onClick={() => setViewMode("agents")}
               >
@@ -278,7 +279,7 @@ export function AgentVisualBoard({
               {!floating && <button
                 type="button"
                 className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 transition-colors ${
-                  viewMode === "cards" ? "bg-surface font-medium text-fg" : "text-fg-muted hover:text-fg"
+                  viewMode === "cards" ? "bg-active font-semibold text-fg" : "text-fg-muted hover:bg-hover hover:text-fg"
                 }`}
                 aria-pressed={viewMode === "cards"}
                 onClick={() => setViewMode("cards")}
@@ -292,11 +293,11 @@ export function AgentVisualBoard({
             {/* 关键计数指标 */}
             {overview.totalTasks > 0 && (
               <div className="flex flex-wrap items-center gap-1.5 text-[11.5px] text-fg-muted">
-                <span className="inline-flex items-center gap-1 rounded-full bg-subtle px-2 py-0.5">
+                <span className="inline-flex items-center gap-1 px-1 py-0.5">
                   <Users size={11} className="text-fg-faint" />
                   <span>{overview.agents.length} 个 Agent</span>
                 </span>
-                <span className="inline-flex items-center gap-1 rounded-full bg-subtle px-2 py-0.5 tabular-nums">
+                <span className="inline-flex items-center gap-1 px-1 py-0.5 tabular-nums">
                   <span>
                     {overview.completedTasks}/{overview.totalTasks} 任务完成
                   </span>
@@ -370,10 +371,10 @@ export function AgentVisualBoard({
           </div>
 
           <div className="mt-3 flex flex-wrap items-center gap-2">
-            <label className="flex min-w-[136px] flex-1 items-center gap-2 rounded-lg border border-line bg-surface px-2.5 py-1.5 focus-within:border-blue">
+            <label className="oc-field flex min-w-[136px] flex-1 items-center gap-2 rounded-lg px-2.5 py-1.5">
               <Search size={13} className="text-fg-faint" />
               <input ref={searchRef} aria-label="搜索执行节点" value={query} onChange={(e) => setQuery(e.target.value)}
-                className="min-w-0 flex-1 bg-transparent text-xs text-fg outline-none" placeholder="搜索任务、Agent 或阶段"
+                className="oc-field-inner min-w-0 flex-1 text-xs text-fg" placeholder="搜索任务、Agent 或阶段"
                 onKeyDown={(event) => {
                   if (event.key === "Enter" && !event.nativeEvent.isComposing && visibleNodes[0]) {
                     event.preventDefault();
@@ -382,7 +383,7 @@ export function AgentVisualBoard({
                 }} />
             </label>
             {roundOptions.length > 1 && (
-              <select aria-label="筛选执行轮次" value={roundFilter ?? ""} className="rounded-lg border border-line bg-surface px-2 py-1.5 text-xs text-fg"
+              <select aria-label="筛选执行轮次" value={roundFilter ?? ""} className="oc-field rounded-lg px-2 py-1.5 text-xs text-fg"
                 onChange={(e) => setRoundFilter(e.target.value ? Number(e.target.value) : null)}>
                 <option value="">全部轮次</option>
                 {roundOptions.map((round) => <option key={round} value={round}>第 {round} 轮</option>)}
@@ -392,7 +393,7 @@ export function AgentVisualBoard({
             {(query || roundFilter !== null || statusFilter !== "all") &&
               <button type="button" className="rounded px-2 py-1 text-xs text-blue hover:bg-hover" onClick={resetFilters}>清除筛选</button>}
             {viewMode === "graph" && overview.totalTasks > 0 && (
-              <div className="inline-flex items-center gap-1 rounded-lg border border-line bg-surface px-1 py-0.5">
+              <div className="inline-flex items-center gap-1 rounded-lg bg-subtle px-1 py-0.5">
                 <button type="button" aria-label="缩小图谱" disabled={zoom <= .4} className="rounded p-1 hover:bg-hover disabled:opacity-40" onClick={() => setZoom(clampGraphZoom(zoom - .1))}><Minus size={13} /></button>
                 <button type="button" title="重置缩放" className="min-w-[42px] text-[11px] tabular-nums" onClick={() => setZoom(1)}>{Math.round(zoom*100)}%</button>
                 <button type="button" aria-label="放大图谱" disabled={zoom >= 1.6} className="rounded p-1 hover:bg-hover disabled:opacity-40" onClick={() => setZoom(clampGraphZoom(zoom + .1))}><Plus size={13} /></button>
@@ -449,11 +450,11 @@ export function AgentVisualBoard({
         </div>
 
         {priorityNodes.length > 0 && (
-          <section aria-label="需要关注的节点" className="flex shrink-0 items-center gap-2 overflow-x-auto border-b border-line bg-subtle px-4 py-2">
+          <section aria-label="需要关注的节点" className="flex shrink-0 items-center gap-2 overflow-x-auto px-4 pb-3">
             <span className="flex shrink-0 items-center gap-1 text-[11px] font-medium text-fg"><ShieldAlert size={13} />需要关注</span>
             {priorityNodes.slice(0, 5).map((node) => (
               <button type="button" key={node.nodeId} title={node.title} onClick={() => focusNode(node.nodeId)}
-                className={`max-w-[190px] shrink-0 truncate rounded-lg border border-line bg-surface px-2 py-1 text-[11px] hover:bg-hover ${node.status === "failed" ? "text-red" : "text-amber"}`}>
+                className={`max-w-[190px] shrink-0 truncate rounded-lg px-2 py-1 text-[11px] hover:opacity-80 ${node.status === "failed" ? "bg-red-bg text-red" : "bg-amber-bg text-amber"}`}>
                 {STATUS_LABEL[node.status]} · {node.title}
               </button>
             ))}
@@ -462,7 +463,7 @@ export function AgentVisualBoard({
         )}
 
         {/* 主画布内容 */}
-        <div ref={viewportRef} className="min-h-0 flex-1 overflow-auto bg-[radial-gradient(var(--line)_1px,transparent_1px)] bg-[length:18px_18px]">
+        <div ref={viewportRef} className="min-h-0 flex-1 overflow-auto bg-subtle/65">
           {floating && viewMode === "agents" && detail?.swarm && detail.swarm.tasks.length > 0 && (
             <AgentClaimMap swarm={detail.swarm} detail={detail} />
           )}
@@ -800,7 +801,7 @@ function TaskNodeCard({
             ? "bg-amber-bg/70 hover:bg-amber-bg"
             : isRunning
               ? "bg-blue/5 hover:bg-blue/10"
-              : "bg-subtle/75 hover:bg-hover/80"
+              : "bg-surface hover:bg-hover"
       }`}
     >
       {/* 顶部：认领 Agent 徽章 + 状态标签 */}
@@ -847,24 +848,23 @@ function TaskNodeCard({
                 : "正在执行…"}
       </div>
 
-      {/* 进度条 + 元数据 */}
-      <div className="mt-2.5 flex items-center gap-2">
+      {/* 进行中的节点保留进度；已完成或尚未开始不重复画装饰线。 */}
+      {item.status !== "completed" && item.status !== "pending" && <div className="mt-2.5 flex items-center gap-2"
+        role="progressbar" aria-label={`${item.title} 执行进度`} aria-valuemin={0} aria-valuemax={100} aria-valuenow={item.progressPct}>
         <div className="h-1 flex-1 overflow-hidden rounded-full bg-active">
           <div
             className={`h-full rounded-full transition-[width] duration-300 ${
               item.status === "failed"
                 ? "bg-red"
-                : item.status === "completed"
-                  ? "bg-green"
-                  : isWaiting
-                    ? "bg-amber"
-                    : "bg-blue"
+                : isWaiting
+                  ? "bg-amber"
+                  : "bg-blue"
             }`}
             style={{ width: `${item.progressPct}%` }}
           />
         </div>
         <span className="shrink-0 text-[10px] tabular-nums text-fg-faint">{item.progressPct}%</span>
-      </div>
+      </div>}
 
       <div className="mt-2 flex items-center justify-between text-[10.5px] text-fg-faint">
         <span>{item.phaseCount > 0 ? `${item.phaseCount} 步操作` : item.nodeId}</span>
@@ -1038,7 +1038,7 @@ function AgentLanesBoard({
           className="flex flex-col"
         >
           {/* Agent 头部 */}
-          <div className="border-b border-line px-1 pb-3">
+          <div className="px-1 pb-3">
             <div className="flex items-center gap-2">
               <span
                 className={`h-2.5 w-2.5 shrink-0 rounded-full ${agent.accent.dotClass} ${
@@ -1087,6 +1087,7 @@ function AgentLanesBoard({
                 <button
                   key={item.nodeId}
                   type="button"
+                  aria-pressed={isSelected}
                   onClick={() => onSelectNode(item.nodeId)}
                   className={`group flex w-full items-start gap-2.5 rounded-lg px-2 py-2.5 text-left transition-colors ${
                     isSelected ? "bg-active" : "hover:bg-hover/70"

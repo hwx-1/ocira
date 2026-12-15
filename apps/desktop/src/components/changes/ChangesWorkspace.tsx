@@ -11,6 +11,7 @@ import {
   GitCompareArrows,
   GitMerge,
   Inbox,
+  ListFilter,
   Loader2,
   MessageSquarePlus,
   RefreshCw,
@@ -31,6 +32,8 @@ import {
   allDirPaths,
   buildChangeTree,
   filterChangeTree,
+  filterReviewFiles,
+  type ReviewFileFilter,
   flattenChangeTree,
   primaryFileStatus,
   statusTone,
@@ -64,6 +67,8 @@ interface ChangesWorkspaceProps {
   /** 顶部额外的仓库/任务选择器 */
   repositoryPicker?: React.ReactNode;
   defaultShowWorkflow?: boolean;
+  reviewOnly?: boolean;
+  noSourceMessage?: string;
   compact?: boolean;
   /** Dock 紧凑模式下展开到主区域 */
   onExpand?: () => void;
@@ -86,7 +91,7 @@ function fileStatusLabel(file: GitFileChange): string {
 
 function ConfirmDiscard({ count, untracked, onCancel, onConfirm, busy }: { count: number; untracked: number; onCancel: () => void; onConfirm: () => void; busy: boolean }) {
   return (
-    <div className="absolute inset-x-3 bottom-3 z-30 rounded-xl border border-red/30 bg-surface p-3 shadow-[0_12px_36px_rgba(0,0,0,0.22)]">
+    <div className="oc-dialog-surface absolute inset-x-3 bottom-3 z-30 p-3">
       <div className="flex items-start gap-2 text-xs text-fg">
         <Trash2 size={15} className="mt-0.5 shrink-0 text-red" />
         <div className="min-w-0 flex-1">
@@ -98,8 +103,8 @@ function ConfirmDiscard({ count, untracked, onCancel, onConfirm, busy }: { count
         </div>
       </div>
       <div className="mt-2.5 flex justify-end gap-2">
-        <button type="button" className="rounded-full border border-line px-3 py-1 text-xs text-fg-muted hover:bg-hover" onClick={onCancel}>取消</button>
-        <button type="button" className="flex items-center gap-1 rounded-full bg-red-bg px-3 py-1 text-xs text-red hover:opacity-90 disabled:opacity-50" disabled={busy} onClick={onConfirm}>
+        <button type="button" className="oc-button oc-button--compact px-3 text-xs" onClick={onCancel}>取消</button>
+        <button type="button" className="oc-button oc-button--danger oc-button--compact gap-1 px-3 text-xs" disabled={busy} onClick={onConfirm}>
           {busy ? <Loader2 size={12} className="animate-spin" /> : <Trash2 size={12} />} 确认丢弃
         </button>
       </div>
@@ -142,8 +147,23 @@ function saveDiffViewPrefs(prefs: DiffViewPrefs) {
 /** 共享的 IDE 式变更工作区：文件树 + Monaco Diff + 批注 + Git/Worktree 操作。 */
 export function ChangesWorkspace(props: ChangesWorkspaceProps) {
   const { controller: c, source, connected, onFollowUp } = props;
+  const reviewContext = JSON.stringify([source?.kind, source?.cwd, source?.taskId, source?.baseRef]);
+  const contextRef = useRef(reviewContext);
+  contextRef.current = reviewContext;
   const files = useMemo(() => c.changes?.files ?? [], [c.changes?.files]);
   const [query, setQuery] = useState("");
+  const [filter, setFilter] = useState<ReviewFileFilter>("all");
+  const rootRef = useRef<HTMLDivElement>(null);
+  const [measuredWidth, setMeasuredWidth] = useState(0);
+  useEffect(() => {
+    const node = rootRef.current;
+    if (!node || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(([entry]) => {
+      if (entry.contentRect.width > 0) setMeasuredWidth(entry.contentRect.width);
+    });
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, []);
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
   const [treeWidth, setTreeWidth] = useState(props.compact ? 220 : 250);
   const [treeVisible, setTreeVisible] = useState(true);
@@ -196,13 +216,17 @@ export function ChangesWorkspace(props: ChangesWorkspaceProps) {
   // 切换仓库/任务：查询、折叠、查看进度和草稿都不能带到另一个上下文。
   useEffect(() => {
     setQuery("");
+    setFilter("all");
     setCollapsed(new Set());
     setViewed(new Set());
     setNotes([]);
     setDiscardPaths(null);
     setReviewNotice(null);
+    setReviewBusy(false);
     setActionError(null);
-  }, [source?.kind, source?.cwd, source?.taskId, source?.baseRef]);
+  }, [reviewContext]);
+
+  const setSelectedPath = c.setSelectedPath;
 
   // 响应外部点击具体修改文件：精确匹配或后缀匹配后立即定位到对应文件 Diff
   useEffect(() => {
@@ -213,12 +237,16 @@ export function ChangesWorkspace(props: ChangesWorkspaceProps) {
       files.find((f) => f.path === normalized) ??
       files.find((f) => normalized.endsWith(`/${f.path}`) || f.path.endsWith(`/${normalized}`) || f.path === normalized.split("/").pop());
     if (hit) {
-      c.setSelectedPath(hit.path);
-      setViewed((prev) => new Set(prev).add(hit.path));
+      setSelectedPath(hit.path);
+      setCollapsed((prev) => prev.size ? new Set() : prev);
     }
-  }, [props.focusFileRequest, files, c]);
+  }, [props.focusFileRequest, files, setSelectedPath]);
 
-  const tree = useMemo(() => buildChangeTree(files), [files]);
+  const matchingFiles = useMemo(
+    () => filterReviewFiles(files, filter, viewed, c.selectedPath),
+    [files, filter, viewed, c.selectedPath]
+  );
+  const tree = useMemo(() => buildChangeTree(matchingFiles), [matchingFiles]);
   const filtered = useMemo(() => filterChangeTree(tree, query), [tree, query]);
   const rows = useMemo(() => flattenChangeTree(filtered, collapsed), [filtered, collapsed]);
   const visiblePaths = useMemo(() => {
@@ -240,7 +268,7 @@ export function ChangesWorkspace(props: ChangesWorkspaceProps) {
   const noteCount = notes.length;
   const running = Boolean(props.worktree?.running);
   const discarded = props.worktree?.state === "discarded";
-  const reviewTaskId = props.reviewTaskId ?? (c.isWorktree ? source?.taskId : props.selectedTaskId) ?? null;
+  const reviewTaskId = props.reviewTaskId === undefined ? (c.isWorktree ? source?.taskId : props.selectedTaskId) ?? null : props.reviewTaskId;
 
   const toggleDir = (dir: string) => {
     setCollapsed((prev) => {
@@ -253,15 +281,15 @@ export function ChangesWorkspace(props: ChangesWorkspaceProps) {
 
   const selectFile = (file: GitFileChange) => {
     c.setSelectedPath(file.path);
-    setViewed((prev) => new Set(prev).add(file.path));
+
   };
 
   const stepFile = (delta: number) => {
-    if (selectedIndex < 0 || visiblePaths.length === 0) return;
+    if (visiblePaths.length === 0) return;
     const next = visiblePaths[Math.min(visiblePaths.length - 1, Math.max(0, selectedIndex + delta))];
     if (next) {
       c.setSelectedPath(next);
-      setViewed((prev) => new Set(prev).add(next));
+
     }
   };
 
@@ -299,21 +327,21 @@ export function ChangesWorkspace(props: ChangesWorkspaceProps) {
     setReviewNotice(null);
     try {
       await onFollowUp(reviewTaskId, buildReviewFeedback(notes));
+      if (contextRef.current !== reviewContext) return;
       setNotes([]);
       setReviewNotice("批注已回灌给 Agent");
     } catch (err) {
-      setReviewNotice(err instanceof Error ? err.message : String(err));
+      if (contextRef.current === reviewContext) setReviewNotice(err instanceof Error ? err.message : String(err));
     } finally {
-      setReviewBusy(false);
+      if (contextRef.current === reviewContext) setReviewBusy(false);
     }
   };
 
   const untrackedInDiscard = discardPaths
     ? files.filter((file) => discardPaths.includes(file.path) && file.untracked).length
     : 0;
-  const discardAll = discardPaths?.length === files.length;
   const branch = c.changes?.branch ?? c.status?.branch;
-  const branchLabel = props.worktree?.branch ?? branch ?? "读取中…";
+  const branchLabel = props.worktree?.branch ?? branch ?? (c.listLoading ? "正在读取…" : "未读取分支");
   const baseRefLabel = props.worktree?.baseRef ?? source?.baseRef ?? "HEAD";
 
   const openFullReview = () => {
@@ -330,27 +358,41 @@ export function ChangesWorkspace(props: ChangesWorkspaceProps) {
     }
   };
 
-  const treeOnRight = Boolean(props.compact);
+  const stacked = measuredWidth > 0 && measuredWidth < 555;
+  const narrowDiff = measuredWidth > 0 ? measuredWidth - (!stacked && treeVisible ? treeWidth : 0) < 620 : Boolean(props.compact);
+  const canExpand = props.compact && (props.onExpand || source?.kind === "worktree");
+  const repoUnavailable = !source || !connected;
+  const toggleViewed = () => {
+    if (!c.selectedPath || !c.data) return;
+    const key = c.selectedPath;
+    setViewed((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
 
   const treePane = treeVisible && (
     <div
-      className={`relative flex h-full shrink-0 flex-col bg-sidebar/40 ${treeOnRight ? "border-l border-line" : "border-r border-line"}`}
-      style={{ width: treeWidth }}
+      className={`relative flex shrink-0 flex-col bg-sidebar/40 ${stacked ? "h-[min(39%,230px)] min-h-[100px] border-b border-line" : "h-full border-r border-line"}`}
+      style={stacked ? undefined : { width: treeWidth }}
     >
-      <div className="flex h-10 shrink-0 items-center gap-1.5 border-b border-line px-2.5">
+      <div className="oc-field mx-2 mt-2 flex h-8 shrink-0 items-center gap-1.5 px-2">
         <Search size={13} className="shrink-0 text-fg-faint" />
         <input
-          className="min-w-0 flex-1 bg-transparent text-xs text-fg outline-none placeholder:text-fg-faint"
+          className="oc-field-inner min-w-0 flex-1 text-xs placeholder:text-fg-faint"
           value={query}
           onChange={(event) => setQuery(event.target.value)}
-          placeholder="筛选变更文件"
+          aria-label="筛选变更文件"
+          placeholder="搜索变更文件"
         />
         {query ? (
-          <button type="button" className="text-fg-faint hover:text-fg" onClick={() => setQuery("")} title="清除筛选"><X size={12} /></button>
+          <button type="button" className="oc-button oc-button--icon oc-button--compact h-[26px] w-[26px]" onClick={() => setQuery("")} title="清除筛选"><X size={12} /></button>
         ) : (
           <button
             type="button"
-            className="text-fg-faint hover:text-fg"
+            className="oc-button oc-button--icon oc-button--compact h-[26px] w-[26px]"
             title={collapsed.size > 0 ? "全部展开" : "全部折叠"}
             onClick={() => setCollapsed(collapsed.size > 0 ? new Set() : new Set(allDirPaths(tree)))}
           >
@@ -358,9 +400,17 @@ export function ChangesWorkspace(props: ChangesWorkspaceProps) {
           </button>
         )}
       </div>
-      <div className="flex h-8 shrink-0 items-center gap-1 border-b border-line px-2.5 text-[11px] text-fg-muted">
+      <div className="flex min-h-8 shrink-0 items-center gap-1 px-2 text-[11px] text-fg-muted">
+        <ListFilter size={12} className="shrink-0" />
+        <select aria-label="筛选状态" className="oc-field max-w-[100px] min-w-0 px-1 py-0.5 text-[11px]"
+          value={filter} onChange={(event) => setFilter(event.target.value as typeof filter)}>
+          <option value="all">全部</option>
+          <option value="unreviewed">待审查</option>
+          {!c.isWorktree && <option value="staged">含暂存</option>}
+          {!c.isWorktree && c.scope !== "staged" && <option value="unstaged">未暂存</option>}
+        </select>
         <span className="min-w-0 flex-1 truncate">
-          {query ? `${rows.filter((row) => row.node.kind === "file").length} 个匹配文件` : `已更改 ${files.length} 个文件`}
+          {query || filter !== "all" ? `${visiblePaths.length} 个匹配` : `已审 ${viewedCount}/${files.length}`}
         </span>
         {props.compact && c.isWorktree && (
           <span
@@ -371,7 +421,7 @@ export function ChangesWorkspace(props: ChangesWorkspaceProps) {
             <span className="ml-1 text-red">−{totalDeletions}</span>
           </span>
         )}
-        {!c.isWorktree && (
+        {!props.reviewOnly && !c.isWorktree && (
           <button
             type="button"
             className="rounded px-1 py-0.5 text-fg-faint hover:bg-hover hover:text-fg"
@@ -391,7 +441,7 @@ export function ChangesWorkspace(props: ChangesWorkspaceProps) {
                 type="button"
                 role="treeitem"
                 aria-expanded={open}
-                className="flex h-[27px] w-full items-center gap-1 pr-2 text-left text-[12px] text-fg-muted hover:bg-hover"
+                className="flex h-[27px] w-full items-center gap-1 pr-2 text-left text-[12px] text-fg-muted hover:bg-hover focus-visible:outline-offset-[-2px]!"
                 style={{ paddingLeft: 8 + depth * 13 }}
                 onClick={() => toggleDir(node.path)}
               >
@@ -409,8 +459,16 @@ export function ChangesWorkspace(props: ChangesWorkspaceProps) {
           return (
             <div
               key={`f:${node.path}`}
-              className={`change-file-row group relative flex h-[28px] cursor-pointer items-center gap-1.5 pr-1.5 text-[12px] ${c.isWorktree ? "" : "has-file-actions"} ${active ? "bg-active text-fg" : "text-fg-muted hover:bg-hover"}`}
+              className={`change-file-row group relative flex h-[28px] cursor-pointer focus-visible:outline-offset-[-2px]! items-center gap-1.5 pr-1.5 text-[12px] ${c.isWorktree || props.reviewOnly ? "" : "has-file-actions [&:focus-within_.change-file-stats]:opacity-0!"} ${active ? "bg-active text-fg" : "text-fg-muted hover:bg-hover"}`}
               style={{ paddingLeft: 8 + depth * 13 + 15 }}
+              role="treeitem"
+              tabIndex={0}
+              aria-selected={active}
+              onKeyDown={(event) => {
+                if (event.target !== event.currentTarget || (event.key !== "Enter" && event.key !== " ")) return;
+                event.preventDefault();
+                selectFile(file);
+              }}
               onClick={() => selectFile(file)}
               title={`${file.oldPath ? `${file.oldPath} → ` : ""}${file.path}`}
             >
@@ -425,11 +483,11 @@ export function ChangesWorkspace(props: ChangesWorkspaceProps) {
                 )}
                 {seen && <Check size={11} className="shrink-0 text-fg-faint" />}
               </span>
-              {!c.isWorktree && (
-                <div className="change-file-actions absolute right-1 top-1/2 flex -translate-y-1/2 items-center gap-0.5 rounded bg-surface/95 pl-1 shadow-sm">
+              {!props.reviewOnly && !c.isWorktree && (
+                <div className="change-file-actions absolute right-1 top-1/2 flex -translate-y-1/2 items-center gap-0.5 rounded bg-surface/95 pl-1 group-focus-within:opacity-100!">
                   <button
                     type="button"
-                    className="rounded p-0.5 text-fg-muted hover:text-fg"
+                    className="oc-button oc-button--icon oc-button--compact h-6 min-h-6 w-6"
                     title={file.staged ? "取消暂存" : "暂存此文件"}
                     disabled={c.actionBusy !== null}
                     onClick={(event) => {
@@ -441,7 +499,7 @@ export function ChangesWorkspace(props: ChangesWorkspaceProps) {
                   </button>
                   <button
                     type="button"
-                    className="rounded p-0.5 text-fg-faint hover:text-red"
+                    className="oc-button oc-button--icon oc-button--compact h-6 min-h-6 w-6 hover:text-red"
                     title="丢弃此文件改动"
                     disabled={c.actionBusy !== null || running}
                     onClick={(event) => {
@@ -456,31 +514,32 @@ export function ChangesWorkspace(props: ChangesWorkspaceProps) {
             </div>
           );
         })}
-        {files.length === 0 && !c.loading && (
+        {rows.length === 0 && !c.listLoading && (
           <div className="px-4 py-10 text-center text-[11.5px] leading-5 text-fg-faint">
             <Inbox size={24} strokeWidth={1.4} className="mx-auto mb-2" />
-            {c.error ? "读取变更失败" : c.scope === "staged" ? "暂存区还没有内容" : "没有文件变更"}
+            {c.error ? "读取变更失败" : files.length ? "没有匹配的变更文件" : c.scope === "staged" ? "暂存区还没有内容" : "工作区没有变更"}
           </div>
         )}
       </div>
       <div
-        className={`absolute top-0 ${treeOnRight ? "left-0" : "right-0"} h-full w-1 cursor-col-resize hover:bg-amber-border`}
+        className={`${stacked ? "hidden" : "absolute"} right-0 top-0 h-full w-1 cursor-col-resize hover:bg-amber-border`}
         onPointerDown={(event) => {
           dragRef.current = { x: event.clientX, width: treeWidth };
           event.currentTarget.setPointerCapture(event.pointerId);
         }}
         onPointerMove={(event) => {
           if (!dragRef.current) return;
-          const delta = treeOnRight ? dragRef.current.x - event.clientX : event.clientX - dragRef.current.x;
+          const delta = event.clientX - dragRef.current.x;
           setTreeWidth(Math.min(420, Math.max(180, dragRef.current.width + delta)));
         }}
         onPointerUp={() => { dragRef.current = null; }}
+        onPointerCancel={() => { dragRef.current = null; }}
       />
     </div>
   );
 
   return (
-    <div className={`relative flex h-full min-h-0 min-w-0 flex-col bg-surface ${props.compact ? "text-xs" : ""}`}>
+    <div ref={rootRef} className={`relative flex h-full min-h-0 min-w-0 flex-col bg-surface ${props.compact ? "text-xs" : ""}`}>
       <div className="flex min-h-[42px] shrink-0 flex-wrap items-center gap-x-2 gap-y-1.5 border-b border-line px-3 py-1.5">
         {/* 左区：仓库 / 分支 / 基线。窄面板里必须截断并裁剪溢出，
             否则「相对基线 <sha>」会盖到右侧统计与「应用 / 丢弃」按钮上。 */}
@@ -502,9 +561,12 @@ export function ChangesWorkspace(props: ChangesWorkspaceProps) {
             </span>
           ) : (
             <select
-              className="min-w-0 max-w-[110px] shrink rounded-md border border-line bg-surface px-1.5 py-0.5 text-[11px] text-fg-muted outline-none"
+              className="oc-field min-w-0 max-w-[110px] shrink px-1.5 py-0.5 text-[11px]"
               value={c.scope}
-              onChange={(event) => c.setScope(event.target.value as "working" | "staged")}
+              onChange={(event) => {
+                setFilter("all");
+                c.setScope(event.target.value as "working" | "staged");
+              }}
               title="变更范围"
             >
               <option value="working">工作区变更</option>
@@ -528,11 +590,11 @@ export function ChangesWorkspace(props: ChangesWorkspaceProps) {
         )}
         {props.worktree && (
           <div className="flex shrink-0 items-center gap-1.5">
-            {props.worktree.state === "active" && (
+            {!repoUnavailable && props.worktree.state === "active" && (
               <>
                 <button
                   type="button"
-                  className="flex items-center gap-1 rounded-full bg-accent px-2.5 py-1 text-[11px] text-accent-contrast disabled:opacity-45"
+                  className="oc-button oc-button--primary oc-button--compact gap-1 px-2.5 text-[11px]"
                   disabled={Boolean(props.worktree.busy) || running}
                   onClick={() => void props.worktree?.onApply?.()}
                   title="把任务分支变更应用到主工作区（不自动提交）"
@@ -541,7 +603,7 @@ export function ChangesWorkspace(props: ChangesWorkspaceProps) {
                 </button>
                 <button
                   type="button"
-                  className="flex items-center gap-1 rounded-full border border-line px-2.5 py-1 text-[11px] text-red hover:bg-red-bg disabled:opacity-45"
+                  className="oc-button oc-button--danger oc-button--compact gap-1 px-2.5 text-[11px]"
                   disabled={Boolean(props.worktree.busy) || running}
                   onClick={() => void props.worktree?.onDiscard?.()}
                 >
@@ -555,7 +617,7 @@ export function ChangesWorkspace(props: ChangesWorkspaceProps) {
         <div ref={diffSettingsRef} className="relative shrink-0">
           <button
             type="button"
-            className={`icon-btn ${diffSettingsOpen ? "bg-active text-fg" : ""}`}
+            className={`oc-button oc-button--icon oc-button--compact h-[26px] w-[26px] ${diffSettingsOpen ? "bg-active text-fg" : ""}`}
             title="差异视图设置"
             aria-label="差异视图设置"
             aria-expanded={diffSettingsOpen}
@@ -567,7 +629,7 @@ export function ChangesWorkspace(props: ChangesWorkspaceProps) {
           {diffSettingsOpen && (
             <div
               role="menu"
-              className="fixed z-50 w-52 rounded-xl border border-line-strong bg-surface p-1.5 shadow-lg"
+              className="oc-popover fixed z-50 w-52 p-1.5"
               style={{
                 top: diffSettingsRef.current ? diffSettingsRef.current.getBoundingClientRect().bottom + 6 : 92,
                 left: diffSettingsRef.current
@@ -578,10 +640,12 @@ export function ChangesWorkspace(props: ChangesWorkspaceProps) {
               <button
                 type="button"
                 role="menuitemradio"
-                aria-checked={diffPrefs.sideBySide}
+                aria-checked={diffPrefs.sideBySide && !narrowDiff}
                 className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs transition-colors ${
                   diffPrefs.sideBySide ? "bg-active font-medium text-fg" : "text-fg hover:bg-hover"
                 }`}
+                disabled={narrowDiff}
+                title={narrowDiff ? "展开面板后可使用双栏差异" : undefined}
                 onClick={() => updateDiffPrefs({ sideBySide: true })}
               >
                 <Columns2 size={14} className="shrink-0 text-fg-muted" />
@@ -591,7 +655,7 @@ export function ChangesWorkspace(props: ChangesWorkspaceProps) {
               <button
                 type="button"
                 role="menuitemradio"
-                aria-checked={!diffPrefs.sideBySide}
+                aria-checked={!diffPrefs.sideBySide || narrowDiff}
                 className={`mt-0.5 flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs transition-colors ${
                   !diffPrefs.sideBySide ? "bg-active font-medium text-fg" : "text-fg hover:bg-hover"
                 }`}
@@ -651,10 +715,10 @@ export function ChangesWorkspace(props: ChangesWorkspaceProps) {
         <button type="button" className="icon-btn" title={treeVisible ? "隐藏文件树" : "显示文件树"} onClick={() => setTreeVisible((v) => !v)}>
           <FolderOpen size={14} />
         </button>
-        <button type="button" className="icon-btn" title="刷新变更" disabled={c.loading} onClick={() => void c.refresh(true)}>
-          {c.loading ? <Loader2 size={14} className="animate-spin" /> : <RefreshCw size={14} />}
+        <button type="button" className="icon-btn" title="刷新变更" disabled={repoUnavailable || c.listLoading} onClick={() => void c.refresh(true)}>
+          {c.listLoading ? <Loader2 size={14} className="animate-spin" /> : <RefreshCw size={14} />}
         </button>
-        {props.compact && (
+        {canExpand && (
           <button type="button" className="icon-btn" title="展开为完整工作区审阅" onClick={openFullReview}>
             <ChevronsDownUp size={14} className="rotate-45" />
           </button>
@@ -671,41 +735,53 @@ export function ChangesWorkspace(props: ChangesWorkspaceProps) {
         </div>
       )}
 
-      <div className="flex min-h-0 flex-1">
-        {!treeOnRight && treePane}
+      {repoUnavailable ? (
+        <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2 px-5 text-center text-xs text-fg-muted">
+          <GitCompareArrows size={26} strokeWidth={1.4} aria-hidden="true" />
+          <strong className="text-[13px] text-fg">{!connected ? "本机引擎未连接" : "暂无可审查的工作区"}</strong>
+          <span>{!connected ? "连接后会自动重新读取代码变更。" : props.noSourceMessage ?? "添加或选择一个 Git 项目，即可审查本地改动。"}</span>
+        </div>
+      ) : (
+      <div className={`flex min-h-0 flex-1 ${stacked ? "flex-col" : ""}`}>
+        {treePane}
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col">
         <FileDiffViewer
           data={c.data}
-          loading={c.loading || c.fileLoading}
+          loading={c.listLoading || c.fileLoading}
           error={c.fileError}
+          emptyText={c.error ? "无法读取代码变更，请检查仓库后重试。" : c.changes?.files.length === 0 ? (c.scope === "staged" ? "暂存区没有改动。" : "工作区干净，没有待审查的改动。") : undefined}
           theme={theme}
-          sideBySide={diffPrefs.sideBySide}
+          sideBySide={diffPrefs.sideBySide && !narrowDiff}
           ignoreWhitespace={diffPrefs.ignoreWhitespace}
           wordWrap={diffPrefs.wordWrap}
-          onToggleLayout={() => updateDiffPrefs({ sideBySide: !diffPrefs.sideBySide })}
+          onToggleLayout={narrowDiff ? undefined : () => updateDiffPrefs({ sideBySide: !diffPrefs.sideBySide })}
           notes={notes}
           onAddNote={(note) => setNotes((prev) => [...prev.filter((item) => item.key !== note.key), note])}
           onRemoveNote={(key) => setNotes((prev) => prev.filter((note) => note.key !== key))}
-          onRetry={() => void c.refresh(true)}
-          onOpenFile={props.onOpenFile && source ? (filePath) => props.onOpenFile?.(`${source.cwd.replace(/[\\/]+$/, "")}/${filePath}`) : undefined}
+          reviewed={Boolean(c.selectedPath && viewed.has(c.selectedPath))}
+          onToggleReviewed={c.selectedPath && c.data && !c.fileLoading ? toggleViewed : undefined}
+          onRetry={c.retryFile}
+          onOpenFile={props.onOpenFile && source ? (filePath) => props.onOpenFile?.(`${(c.data?.repoRoot ?? c.changes?.repoRoot ?? source.cwd).replace(/[\\/]+$/, "")}/${filePath}`) : undefined}
           onPreviousFile={() => stepFile(-1)}
           onNextFile={() => stepFile(1)}
           hasPrevious={selectedIndex > 0}
-          hasNext={selectedIndex >= 0 && selectedIndex < visiblePaths.length - 1}
+          hasNext={selectedIndex < visiblePaths.length - 1}
           disabled={running || discarded}
         />
-        {treeOnRight && treePane}
+        </div>
       </div>
+      )}
 
-      {noteCount > 0 && (
+      {noteCount > 0 && !repoUnavailable && (
         <div className="flex h-11 shrink-0 items-center gap-2 border-t border-amber-border bg-amber-bg/35 px-3">
           <MessageSquarePlus size={14} className="shrink-0 text-amber" />
           <span className="min-w-0 flex-1 truncate text-[11.5px] text-fg-muted">
-            {running ? "任务执行中，结束后可回灌批注" : discarded ? "工作树已丢弃，无法回灌" : `已添加 ${noteCount} 条跨文件批注，按 文件:行号 结构化回灌`}
+            {running ? "任务执行中，结束后可回灌批注" : discarded ? "工作树已丢弃，无法回灌" : !reviewTaskId ? `${noteCount} 条本地批注；关联任务后可发送给 Agent` : `已添加 ${noteCount} 条跨文件批注，按文件与行号发送`}
           </span>
           <button type="button" className="rounded px-2 py-1 text-[11px] text-fg-muted hover:bg-hover" onClick={() => setNotes([])} disabled={reviewBusy}>清空</button>
           <button
             type="button"
-            className="flex items-center gap-1.5 rounded-full bg-accent px-3 py-1.5 text-[12px] text-accent-contrast hover:opacity-90 disabled:opacity-45"
+            className="oc-button oc-button--primary gap-1.5 px-3 text-xs"
             disabled={reviewBusy || running || discarded || !reviewTaskId}
             title={reviewTaskId ? "把批注回灌给当前任务续跑" : "请先选择一个任务作为回灌目标"}
             onClick={() => void submitReview()}
@@ -716,7 +792,7 @@ export function ChangesWorkspace(props: ChangesWorkspaceProps) {
         </div>
       )}
 
-      {!c.isWorktree && source && (
+      {!props.reviewOnly && !c.isWorktree && source && (
         <GitWorkflowPanel
           cwd={source.cwd}
           connected={connected}
@@ -735,7 +811,7 @@ export function ChangesWorkspace(props: ChangesWorkspaceProps) {
           untracked={untrackedInDiscard}
           busy={c.actionBusy === "git.discard"}
           onCancel={() => setDiscardPaths(null)}
-          onConfirm={() => void runOperation("git.discard", discardPaths, discardAll)}
+          onConfirm={() => void runOperation("git.discard", discardPaths)}
         />
       )}
     </div>

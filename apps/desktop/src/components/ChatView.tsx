@@ -1,12 +1,13 @@
+import { ModelIcon } from "./ModelIcon";
 import React, { useEffect, useRef, useState } from "react";
 import {
   AlertCircle, Archive, ArrowUp, Bot, Check, ChevronDown, ChevronRight, Cloud, GitBranch,
-  ImagePlus, Loader2, MessageSquare, Network, PanelRight, Pencil, Plus, RefreshCw, RotateCcw,
+  Paperclip, Loader2, MessageSquare, Network, PanelRight, Pencil, Plus, RefreshCw, RotateCcw,
   Settings2, Sparkles, Square, Trash2, Undo2, X
 } from "lucide-react";
 import {
   BOT_CREATED_KICKOFF, extractBotActionProposals, isBotCreatedKickoff,
-  type BotAutomation, type BotInfo, type BotRun, type ExpertConfig, type LocalSkillView, type LogicalModel, type TaskModelOption
+  type AttachmentInfo, type BotAutomation, type BotInfo, type BotRun, type ExpertConfig, type LocalSkillView, type LogicalModel, type TaskModelOption
 } from "@myagent/protocol-sdk";
 import { daemonRpc } from "../lib/daemon-rpc";
 import { BotActionCards } from "./BotActionCards";
@@ -44,14 +45,11 @@ import { COMPACTING_LABEL, ThinkingRow, WorkingIndicator } from "./thread/Thread
 import { WaitingQueueBar } from "./thread/WaitingQueueBar";
 import { clearDraft, loadDraft, saveDraft } from "../lib/draft-store";
 
-/** 输入框里待发送的图片草稿（dataURL 直接用于缩略图与发送） */
-interface ImageDraft {
-  name: string;
-  dataURL: string;
-}
+import { COMPOSER_ATTACHMENT_ACCEPT, COMPOSER_ATTACHMENT_HINT, COMPOSER_ATTACHMENT_LABEL, MAX_COMPOSER_ATTACHMENTS,
+  isImageAttachment, prepareComposerFiles, type ComposerAttachment } from "../lib/document-attachments";
+import { DocumentCards, DocumentDraftChip } from "./thread/DocumentCards";
 
-/** 空数组常量：避免每次渲染都新建引用，保证「无图片」判断稳定 */
-const EMPTY_IMAGES: ImageDraft[] = [];
+const EMPTY_FILES: ComposerAttachment[] = [];
 
 interface ChatViewProps {
   chat: ReturnType<typeof useChat>;
@@ -70,6 +68,7 @@ interface ChatViewProps {
   workspacePath?: string;
   /** 右侧工具/变更面板展开时对话栏收窄（与任务详情同一规则） */
   dockOpen?: boolean;
+  toolbar?: React.ReactNode;
   onInspectExecution?: (taskId: string) => void;
   renderExecution?: (message: ChatMessageView, open: boolean, onClose: () => void) => React.ReactNode;
 }
@@ -130,6 +129,8 @@ export function BotChatView(props: BotChatProps) {
         void loadBotSkills();
       }}
       disabled={props.disabled}
+      dockOpen={props.dockOpen}
+      toolbar={props.toolbar}
       onInspectExecution={props.onInspectExecution}
       renderExecution={props.renderExecution}
       botChat={props}
@@ -139,15 +140,6 @@ export function BotChatView(props: BotChatProps) {
 
 const ICON_BTN =
   "flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded text-fg-faint hover:bg-hover hover:text-fg";
-
-function readAsDataURL(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result));
-    reader.onerror = () => reject(new Error("图片读取失败"));
-    reader.readAsDataURL(file);
-  });
-}
 
 /**
  * 打字机效果：把模型返回的增量按稳定节奏逐字铺开。
@@ -300,6 +292,7 @@ function ChatMessageItem({
             ))}
           </div>
         )}
+        <DocumentCards files={message.attachments ?? []} alignEnd />
         {editing ? (
           <MessageEditor
             value={editDraft}
@@ -371,6 +364,7 @@ function ChatMessageItem({
           ))}
         </div>
       ) : null}
+      {!typing && <DocumentCards files={message.artifacts ?? []} />}
       {!typing && assetSplit.assets.length > 0 ? (
         <GeneratedAssetCards assets={assetSplit.assets} projectPath={projectPath} />
       ) : null}
@@ -378,8 +372,9 @@ function ChatMessageItem({
   );
 }
 
-function ChatTaskCard({ task, projectPath, onOpen, onInspect, executionOpen }: {
+function ChatTaskCard({ task, projectPath, onOpen, onInspect, executionOpen, artifacts = [] }: {
   task: NonNullable<ChatMessageView["task"]>;
+  artifacts?: AttachmentInfo[];
   /** 当前项目目录：任务结果里落盘的素材按它解析成可打开 / 可预览的卡片 */
   projectPath?: string;
   onOpen?: (taskId: string) => void;
@@ -410,10 +405,11 @@ function ChatTaskCard({ task, projectPath, onOpen, onInspect, executionOpen }: {
           </button>
         )}
       </div>
-      {task.result && (
-        <div className="mt-3 border-t border-line pt-2.5">
+      {(task.result || artifacts.length > 0) && (
+        <div className="mt-3 pt-2.5">
           <AssistantReply body={resultBody} copyText={task.result} state={task.status === "completed" ? "final" : "partial"}
             label={t(task.status === "completed" ? "botChat.finalReply" : "botChat.partialReply")}>
+            <DocumentCards files={artifacts} />
             {resultAssets.length > 0 ? (
               <GeneratedAssetCards assets={resultAssets} projectPath={projectPath} variant="compact" />
             ) : null}
@@ -425,7 +421,7 @@ function ChatTaskCard({ task, projectPath, onOpen, onInspect, executionOpen }: {
 }
 
 /** 多轮对话视图：会话管理（新建 / 切换 / 重命名 / 删除）+ 流式消息 + 图片识图 */
-export function ChatView({ chat, models, taskModels, experts = [], bots = [], skills = [], onRefreshSkills, disabled, dockOpen, workspacePath, botChat, onInspectExecution, renderExecution }: ChatViewProps & { botChat?: BotChatProps }) {
+export function ChatView({ chat, models, taskModels, experts = [], bots = [], skills = [], onRefreshSkills, disabled, dockOpen, toolbar, workspacePath, botChat, onInspectExecution, renderExecution }: ChatViewProps & { botChat?: BotChatProps }) {
   const draftKey = botChat?.bot.id
     ? `bot:${botChat.bot.id}:${chat.activeId ?? "new"}`
     : `chat:${chat.activeId ?? "new"}`;
@@ -447,11 +443,15 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
    * 待发送图片按会话草稿隔离（与文本草稿共用 draftKey）：
    * 在新对话上传的图片不会串到老对话的输入框；切回原会话仍能看到自己未发送的图片。
    */
-  const [imageDrafts, setImageDrafts] = useState<Record<string, ImageDraft[]>>({});
-  const images = imageDrafts[draftKey] ?? EMPTY_IMAGES;
-  const writeImages = React.useCallback((key: string, updater: React.SetStateAction<ImageDraft[]>) => {
-    setImageDrafts((prev) => {
-      const current = prev[key] ?? EMPTY_IMAGES;
+  const [fileDrafts, setFileDrafts] = useState<Record<string, ComposerAttachment[]>>({});
+  const [attaching, setAttaching] = useState(false);
+  const attachmentInFlight = useRef(false);
+  const [attachmentErrors, setAttachmentErrors] = useState<Record<string, string>>({});
+  const attachments = fileDrafts[draftKey] ?? EMPTY_FILES;
+  const imageData = attachments.flatMap((item) => isImageAttachment(item) && item.dataURL ? [item.dataURL] : []);
+  const writeFiles = React.useCallback((key: string, updater: React.SetStateAction<ComposerAttachment[]>) => {
+    setFileDrafts((prev) => {
+      const current = prev[key] ?? EMPTY_FILES;
       const next = typeof updater === "function" ? updater(current) : updater;
       if (next === current) return prev;
       if (next.length === 0) {
@@ -463,9 +463,9 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
       return { ...prev, [key]: next };
     });
   }, []);
-  const setImages = React.useCallback(
-    (updater: React.SetStateAction<ImageDraft[]>) => writeImages(draftKey, updater),
-    [writeImages, draftKey]
+  const setFiles = React.useCallback(
+    (updater: React.SetStateAction<ComposerAttachment[]>) => writeFiles(draftKey, updater),
+    [writeFiles, draftKey]
   );
   const [modelId, setModelId] = useState("");
   const [switchingModel, setSwitchingModel] = useState(false);
@@ -604,15 +604,21 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
   }, [visible]);
 
   const attachFiles = async (files: File[]) => {
-    if (taskMode || composerDisabled) return;
-    // 读取是异步的：先固定目标会话草稿键，避免解析期间切走会话后图片落到别的对话里
+    if (composerDisabled || attachmentInFlight.current || !files.length) return;
+    attachmentInFlight.current = true;
+    setAttaching(true);
     const targetKey = draftKey;
-    const picked = files
-      .filter((f) => f.type.startsWith("image/"))
-      .slice(0, Math.max(0, 4 - (imageDrafts[targetKey] ?? EMPTY_IMAGES).length));
-    for (const f of picked) {
-      const dataURL = await readAsDataURL(f);
-      writeImages(targetKey, (prev) => [...prev, { name: f.name, dataURL }]);
+    setAttachmentErrors((prev) => ({ ...prev, [targetKey]: "" }));
+    try {
+      const errors = await prepareComposerFiles(files, attachments.length, async (file) => {
+        if (!taskMode && isImageAttachment(file)) return file; // 保持历史对话的 dataURL 图像协议
+        const info = await daemonRpc.request<AttachmentInfo>("attachment.upload", { name: file.name, mimeType: file.mimeType, data: file.dataURL });
+        return { ...info, kind: file.kind, dataURL: file.kind === "image" ? file.dataURL : undefined };
+      }, (file) => writeFiles(targetKey, (prev) => [...prev, file]));
+      if (errors.length) setAttachmentErrors((prev) => ({ ...prev, [targetKey]: errors.join(" ") }));
+    } finally {
+      attachmentInFlight.current = false;
+      setAttaching(false);
     }
   };
 
@@ -668,9 +674,8 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
     });
   };
 
-  const canSend = !composerDisabled && (taskMode
-    ? Boolean(draft.trim() && projectPath)
-    : draft.trim().length > 0 || images.length > 0);
+  const hasContent = draft.trim().length > 0 || attachments.length > 0;
+  const canSend = !composerDisabled && !attaching && hasContent && (!taskMode || Boolean(projectPath));
 
   const chosenModel = bot ? (bot.preferredModelId ?? "") : modelId;
 
@@ -685,20 +690,25 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
     const effectiveBotId = turnBotId || inline.bot?.id || undefined;
     const effectiveSkillIds = [...new Set([...turnSkillIds, ...inline.skills.map((skill) => skill.id)])];
     const effectiveExpertId = !bot ? (boundExpertId || undefined) : undefined;
-    const textToSend = inline.bot || inline.skills.length > 0 ? inline.cleanedText : draft;
+    const textToSend = (inline.bot || inline.skills.length > 0 ? inline.cleanedText : draft).trim()
+      || (attachments.length ? "请阅读并分析附件，概括主要内容与关键发现。" : "");
+    const documents: AttachmentInfo[] = attachments.filter((file) => !isImageAttachment(file)).map((file) => ({
+      id: file.id, name: file.name, mimeType: file.mimeType ?? "application/octet-stream",
+      size: file.size ?? 0, createdAt: file.createdAt ?? Date.now(), kind: "document"
+    }));
     const accepted = taskMode
-      ? await chat.dispatch(textToSend, projectPath, effectiveSkillIds)
+      ? await chat.dispatch(textToSend, projectPath, effectiveSkillIds, attachments.map((file) => file.id))
       : await chat.send(
           textToSend,
-          images.map((image) => image.dataURL),
+          imageData,
           chosenModel,
           effectiveExpertId,
-          { summonedBotId: effectiveBotId, skillIds: effectiveSkillIds, projectPath: assetProjectPath || undefined }
+          { attachments: documents, summonedBotId: effectiveBotId, skillIds: effectiveSkillIds, projectPath: assetProjectPath || undefined }
         );
     if (accepted) {
       clearDraft(draftKey);
       setDraftState((current) => current === draft ? "" : current);
-      setImages((current) => current === images ? [] : current);
+      setFiles((current) => current === attachments ? [] : current);
       setTurnBotId("");
       setTurnSkillIds([]);
       setSummonTrigger(null);
@@ -737,7 +747,7 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
       retryableUserMessage.images ?? [],
       chosenModel || undefined,
       undefined,
-      { retry: true, projectPath: assetProjectPath || undefined }
+      { retry: true, attachments: retryableUserMessage.attachments, projectPath: assetProjectPath || undefined }
     );
   };
 
@@ -751,7 +761,7 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
   return (
     <div className="flex min-h-0 min-w-0 flex-1 bg-surface">
       {!bot && (
-      <div className="flex w-[230px] shrink-0 flex-col bg-sidebar max-[900px]:w-[180px]">
+      <div className={`flex shrink-0 flex-col bg-sidebar ${dockOpen ? "w-[132px]" : "w-[230px] max-[900px]:w-[180px]"}`}>
         <button
           type="button"
           className="mx-2.5 mt-2.5 flex items-center justify-center gap-1.5 rounded-full bg-accent px-3 py-1.5 text-[12.5px] font-medium text-accent-contrast hover:opacity-90 disabled:opacity-50"
@@ -759,7 +769,7 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
             cloud.closeConversation();
             chat.newSession();
             // 全新会话不继承上一个「新对话」草稿里未发送的图片
-            writeImages("chat:new", []);
+            writeFiles("chat:new", []);
             setBoundExpertId("");
             setTurnBotId("");
             setTurnSkillIds([]);
@@ -781,7 +791,7 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
             >
               {editingId === s.id ? (
                 <input
-                  className="min-w-0 flex-1 rounded-lg bg-surface px-2 py-1 text-xs font-normal text-fg outline-none ring-1 ring-line-strong"
+                  className="oc-field min-w-0 flex-1 rounded-lg px-2 py-1 text-xs font-normal text-fg"
                   autoFocus
                   value={editDraft}
                   onClick={(e) => e.stopPropagation()}
@@ -986,7 +996,7 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
               {sessionsOpen && (
                 <>
                   <div className="fixed inset-0 z-40" onClick={() => setSessionsOpen(false)} />
-                  <div className="absolute top-[calc(100%+6px)] left-0 z-50 w-[256px] rounded-2xl bg-surface p-1.5 shadow-[0_14px_40px_rgba(15,23,42,0.14)] ring-1 ring-line">
+                  <div className="absolute top-[calc(100%+6px)] left-0 z-50 w-[256px] oc-popover rounded-2xl p-1.5">
                     <div className="mb-1 flex items-center justify-between px-2 py-1 text-[11px] font-medium text-fg-faint">
                       <span>{isEn ? "Conversations" : "历史对话"}</span>
                       <button
@@ -1056,13 +1066,17 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
               type="button"
               onClick={() => setInspectorOpen((v) => !v)}
               title={isEn ? "Toggle Bot inspector" : "展开/收起右侧 Bot 主页"}
-              className={`hidden h-7 w-7 items-center justify-center rounded-lg transition-colors xl:flex ${
+              className={`hidden h-7 w-7 items-center justify-center rounded-lg transition-colors ${dockOpen ? "" : "xl:flex"} ${
                 inspectorOpen ? "bg-active text-fg" : "text-fg-muted hover:bg-hover hover:text-fg"
               }`}
             >
               <PanelRight size={14} />
             </button>
+            {toolbar}
           </header>
+        )}
+        {!bot && toolbar && (
+          <header className="flex h-[48px] shrink-0 items-center justify-end gap-2 px-3.5">{toolbar}</header>
         )}
         <div className="relative flex min-h-0 flex-1 flex-col">
         <div className={`${chatScrollColumn(dockOpen)} flex min-h-0 flex-1 flex-col gap-3.5 overflow-y-auto px-5 pt-6 pb-3`} ref={scrollRef}>
@@ -1183,6 +1197,7 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
               <ChatTaskCard
                 key={message.id}
                 task={message.task}
+                artifacts={message.artifacts}
                 projectPath={assetProjectPath || undefined}
                 onOpen={botChat?.onOpenTask}
                 onInspect={renderExecution ? () => toggleExecution(message) : undefined}
@@ -1209,7 +1224,7 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
                       ? async (messageId, newText, imgs) => {
                           const effectiveExpertId = !bot ? (boundExpertId || undefined) : undefined;
                           await chat.editMessage(messageId, newText, imgs, chosenModel, effectiveExpertId, {
-                            projectPath: assetProjectPath || undefined
+                            attachments: message.attachments, projectPath: assetProjectPath || undefined
                           });
                         }
                       : undefined
@@ -1280,7 +1295,7 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
         {!showingCloud && chat.queuedMessages.length > 0 && (
           <div className={`mx-auto mt-1 w-[calc(100%-40px)] ${chatColumnMax(dockOpen)}`}>
             <WaitingQueueBar
-              items={chat.queuedMessages.map((q) => ({ id: q.id, text: q.text, imageCount: q.images.length }))}
+              items={chat.queuedMessages.map((q) => ({ id: q.id, text: q.text, imageCount: q.images.length, attachmentCount: q.options?.attachments?.length }))}
               onUpdate={(id, newText) => chat.updateQueuedMessage(id, newText)}
               onDelete={(id) => chat.removeQueuedMessage(id)}
               onSendNow={(id) => chat.sendQueuedNow(id)}
@@ -1295,11 +1310,11 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
           </div>
         ) : (
         <div
-          className={`relative mx-auto mt-2 mb-4 w-[calc(100%-40px)] rounded-[22px] px-3.5 pt-3 pb-2.5 transition-all focus-within:bg-surface focus-within:shadow-[0_6px_28px_rgba(15,23,42,0.08)] focus-within:ring-1 focus-within:ring-line-strong ${chatColumnMax(dockOpen)} ${
-            dragOver ? "bg-surface ring-1 ring-accent" : "bg-subtle"
+          className={`relative mx-auto mt-2 mb-4 w-[calc(100%-40px)] rounded-[22px] px-3.5 pt-3 pb-2.5 oc-field ${chatColumnMax(dockOpen)} ${
+            dragOver ? "ring-1 ring-accent" : ""
           }`}
           onDragOver={(e) => {
-            if (!taskMode && !composerDisabled && e.dataTransfer.types.includes("Files")) {
+            if (!composerDisabled && !attaching && e.dataTransfer.types.includes("Files")) {
               e.preventDefault();
               setDragOver(true);
             }
@@ -1311,25 +1326,24 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
             void attachFiles(Array.from(e.dataTransfer.files));
           }}
         >
-          {images.length > 0 && (
+          {(attachments.length > 0 || attaching) && (
             <div className="flex flex-wrap gap-1.5 pb-2">
-              {images.map((img, i) => (
-                <span
-                  className="relative inline-flex h-[52px] w-[52px] items-center justify-center overflow-hidden rounded-lg bg-hover"
-                  key={i}
-                  title={img.name}
-                >
-                  <img src={img.dataURL} alt={img.name} className="h-full w-full object-cover" />
-                  <button
-                    type="button"
-                    className="absolute top-0.5 right-0.5 flex h-4 w-4 items-center justify-center rounded-full bg-black/60 text-white"
-                    onClick={() => setImages((prev) => prev.filter((_, j) => j !== i))}
-                  >
-                    <X size={10} />
-                  </button>
-                </span>
-              ))}
+              {attachments.map((file) => {
+                const remove = () => setFiles((prev) => prev.filter((item) => item.id !== file.id));
+                return isImageAttachment(file) ? (
+                  <span className="relative inline-flex h-[52px] w-[52px] items-center justify-center overflow-hidden rounded-lg bg-hover"
+                    key={file.id} title={file.name}>
+                    <img src={file.dataURL} alt={file.name} className="h-full w-full object-cover" />
+                    <button type="button" className="absolute top-0.5 right-0.5 flex h-4 w-4 items-center justify-center rounded-full bg-black/60 text-white"
+                      aria-label={`移除附件 ${file.name}`} onClick={remove}><X size={10} /></button>
+                  </span>
+                ) : <DocumentDraftChip file={file} key={file.id} onRemove={remove} />;
+              })}
+              {attaching && <span role="status" aria-label="正在上传附件" className="inline-flex h-[52px] w-[52px] items-center justify-center rounded-lg bg-hover text-fg-muted"><Loader2 size={14} className="animate-spin" /></span>}
             </div>
+          )}
+          {attachmentErrors[draftKey] && (
+            <p className="mb-1 rounded-lg bg-red-bg px-2 py-1 text-xs text-red" role="alert">{attachmentErrors[draftKey]}</p>
           )}
           {((!bot && experts.length > 0) || Boolean(turnBot) || turnSkills.length > 0) && (
             <div className="mb-1.5 flex flex-wrap items-center gap-1.5">
@@ -1350,7 +1364,7 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
                           value={expertQuery}
                           onChange={(e) => setExpertQuery(e.target.value)}
                           placeholder="搜索专家、领域或技能"
-                          className="h-8 w-full rounded-lg bg-subtle px-2.5 text-xs text-fg outline-none focus:bg-hover/60"
+                          className="oc-field h-8 w-full rounded-lg px-2.5 text-xs text-fg"
                         />
                       </div>
                       <MenuItem
@@ -1425,7 +1439,7 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
           <textarea
             ref={textareaRef}
             rows={1}
-            className="max-h-[160px] w-full resize-none border-0 bg-transparent px-1 py-0.5 text-[13px] leading-[1.6] text-fg outline-none placeholder:text-fg-faint disabled:opacity-50"
+            className="max-h-[160px] w-full resize-none oc-field-inner px-1 py-0.5 text-[13px] leading-[1.6] text-fg placeholder:text-fg-faint disabled:opacity-50"
             value={draft}
             aria-label={t(taskMode ? "botChat.taskPlaceholder" : "botChat.messagePlaceholder")}
             placeholder={chat.streaming ? t("botChat.replying") : t(taskMode ? "botChat.taskPlaceholder" : "botChat.messagePlaceholder")}
@@ -1480,7 +1494,7 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
             }}
             onPaste={(e) => {
               const files = Array.from(e.clipboardData?.files ?? []);
-              if (!taskMode && files.some((f) => f.type.startsWith("image/"))) {
+              if (files.length > 0) {
                 e.preventDefault();
                 void attachFiles(files);
               }
@@ -1489,7 +1503,7 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
           <input
             ref={fileInputRef}
             type="file"
-            accept="image/png,image/jpeg,image/webp,image/gif"
+            accept={COMPOSER_ATTACHMENT_ACCEPT}
             multiple
             className="hidden"
             onChange={(e) => {
@@ -1498,16 +1512,16 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
             }}
           />
           <div className="mt-1.5 flex flex-wrap items-center gap-1">
-            {!taskMode && <button
+            <button
               type="button"
               className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-fg-muted hover:bg-hover disabled:opacity-50"
-              title={t("botChat.attachImage")}
-              aria-label={t("botChat.attachImage")}
-              disabled={composerDisabled}
+              title={attachments.length >= MAX_COMPOSER_ATTACHMENTS ? "每条消息最多 4 个附件" : COMPOSER_ATTACHMENT_HINT}
+              aria-label={COMPOSER_ATTACHMENT_LABEL}
+              disabled={composerDisabled || attaching || attachments.length >= MAX_COMPOSER_ATTACHMENTS}
               onClick={() => fileInputRef.current?.click()}
             >
-              <ImagePlus size={13} />
-            </button>}
+              <Paperclip size={14} />
+            </button>
             {bot && (
               <div className="flex items-center gap-0.5 rounded-lg bg-active p-0.5">
                 {([false, true] as const).map((mode) => (
@@ -1516,7 +1530,8 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
                     type="button"
                     className={`rounded-md px-2 py-1 text-[11px] disabled:opacity-50 ${taskMode === mode ? "bg-surface font-medium text-fg shadow-sm" : "text-fg-muted hover:text-fg"}`}
                     aria-pressed={taskMode === mode}
-                    disabled={working || (mode && images.length > 0)}
+                    title={mode !== taskMode && imageData.length > 0 ? "移除图片后再切换发送模式" : undefined}
+                    disabled={working || attaching || (mode !== taskMode && imageData.length > 0)}
                     onClick={() => setTaskMode(mode)}
                   >
                     {t(mode ? "botChat.execute" : "botChat.chat")}
@@ -1528,7 +1543,7 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
             {botChat && bot && taskMode && (
               <select
                 aria-label={t("botChat.selectProject")}
-                className="min-w-0 max-w-[160px] rounded-md bg-surface px-1 py-1 text-xs text-fg-muted disabled:opacity-50"
+                className="oc-field min-w-0 max-w-[160px] rounded-md px-1 py-1 text-xs text-fg-muted disabled:opacity-50"
                 value={projectPath}
                 disabled={composerDisabled}
                 onChange={(event) => setSelectedProject(event.target.value)}
@@ -1554,17 +1569,18 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
                 disabled={composerDisabled}
               />
             )}
-            {!bot && <Picker icon={<Sparkles size={13} />} label={modelLabel} alignRight title="选择逻辑模型">
+            {!bot && <Picker icon={<ModelIcon name={modelLabel} size={13} fallback={modelId ? "lm-studio" : "auto"} />} label={modelLabel} alignRight title="选择逻辑模型">
               {(close) => (
                 <>
-                  <MenuItem primary="自动路由" sub="识图自动走视觉通道" selected={!modelId} onClick={() => { setModelId(""); close(); }} />
+                  <MenuItem primary="自动路由" icon={<Sparkles size={15} />} selected={!modelId} onClick={() => { setModelId(""); close(); }} />
                   {models.map((m) => {
                     const pending = activated !== null && !activated.has(m.id);
                     return (
                       <MenuItem
                         key={m.id}
                         primary={m.displayName}
-                        sub={pending ? "待激活：去模型池配 Key" : m.capabilities.join(" · ")}
+                        icon={<ModelIcon name={m.displayName} />}
+                        hint={pending ? "待激活：去模型池配 Key" : undefined}
                         disabled={pending}
                         selected={m.id === modelId}
                         onClick={() => { setModelId(m.id); close(); }}
@@ -1601,7 +1617,7 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
         )}
       </div>
 
-      {botChat && bot && inspectorOpen && (
+      {botChat && bot && inspectorOpen && !dockOpen && (
         <BotInspector
           bot={bot}
           automations={botChat.automations ?? []}

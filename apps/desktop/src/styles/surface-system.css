@@ -1,0 +1,112 @@
+/* Desktop chrome only. Editor internals, xterm, and embedded sites keep their own styles. */
+@layer base {
+  :root {
+    --oc-focus: #2563eb;
+    --oc-field: var(--bg-subtle);
+    --oc-edge: var(--border);
+    --oc-on-tone: var(--text-secondary);
+    --oc-pop-shadow: 0 8px 28px rgb(15 23 42 / .12);
+    --oc-dialog-shadow: 0 18px 60px rgb(15 23 42 / .22);
+  }
+
+  :root[data-theme="dark"] {
+    --oc-focus: #93c5fd;
+    --oc-pop-shadow: 0 8px 28px rgb(0 0 0 / .38);
+    --oc-dialog-shadow: 0 18px 60px rgb(0 0 0 / .58);
+  }
+
+  /* Remove platform inset edges while retaining explicit authored widths, checkbox,
+     radio, range, file, and select affordances. Never enable full preflight. */
+  :where(
+    input:not([type]),
+    input:is([type="text"], [type="search"], [type="password"], [type="email"], [type="url"], [type="tel"], [type="number"]),
+    textarea
+  ):not(:where(.monaco-editor *, .xterm *, [data-oc-native-control])) {
+    appearance: none;
+    border-width: 0;
+    border-style: solid;
+    background-color: transparent;
+    color: inherit;
+  }
+}
+
+@layer components {
+  .oc-field {
+    min-width: 0;
+    border: 1px solid transparent;
+    border-radius: var(--radius-s, 8px);
+    background: var(--oc-field);
+    color: var(--text-primary);
+  }
+
+  .oc-field:where(input, textarea, select) { padding-inline: .625rem; }
+  .oc-field:hover:not(:disabled) { background: var(--bg-hover); }
+  .oc-field:disabled { opacity: .52; cursor: not-allowed; }
+  .oc-field[aria-invalid="true"] { border-color: var(--red); }
+  .oc-field-inner { appearance: none; border: 0; padding: 0; background: transparent; min-width: 0; }
+  select.oc-field { appearance: auto; padding-inline-end: .375rem; color-scheme: light; }
+  :root[data-theme="dark"] select.oc-field { color-scheme: dark; }
+
+  .oc-button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: .375rem;
+    min-height: 30px;
+    padding: .25rem .625rem;
+    border: 1px solid transparent;
+    border-radius: var(--radius-s, 8px);
+    color: var(--text-primary);
+    font-size: .8125rem;
+    font-weight: 500;
+  }
+  .oc-button:hover:not(:disabled) { background: var(--bg-hover); }
+  .oc-button:active:not(:disabled), .oc-button[aria-pressed="true"] { background: var(--bg-active); }
+  .oc-button:disabled { opacity: .5; cursor: not-allowed; }
+  .oc-button--icon { width: 30px; padding-inline: 0; color: var(--oc-on-tone); flex-shrink: 0; }
+  .oc-button--compact { min-height: 26px; font-size: .75rem; }
+  .oc-button--subtle { background: var(--bg-subtle); }
+  .oc-button--primary { color: var(--accent-contrast); background: var(--accent); }
+  .oc-button--primary:hover:not(:disabled), .oc-button--primary:active:not(:disabled) { background: var(--accent); opacity: .9; }
+  .oc-button--danger { color: var(--red); background: var(--red-bg); }
+  .oc-button--danger:hover:not(:disabled), .oc-button--danger:active:not(:disabled) { color: var(--red); background: var(--red-bg); filter: brightness(.96); }
+
+  .oc-popover {
+    border: 1px solid var(--oc-edge);
+    border-radius: var(--radius-m, 12px);
+    background: var(--bg-main);
+    box-shadow: var(--oc-pop-shadow);
+  }
+
+  .oc-dialog-backdrop { background: rgb(15 23 42 / .32); }
+  :root[data-theme="dark"] .oc-dialog-backdrop { background: rgb(0 0 0 / .5); }
+  .oc-dialog-surface {
+    border: 1px solid var(--oc-edge);
+    border-radius: 16px;
+    background: var(--bg-main);
+    color: var(--text-primary);
+    box-shadow: var(--oc-dialog-shadow);
+  }
+}
+
+/* Unlayered on purpose: don't lose keyboard focus to local 'outline-none'.
+   Field shells delegate the ring to the actual wrapper, so the control
+   doesn't get a second frame when Tab enters it. */
+:where(button, a[href], input, select, textarea, summary, [role="tab"], [role="button"], [tabindex="0"]):focus-visible:not(:where(
+  .monaco-editor *, .xterm *, [data-oc-native-control], .oc-field-inner, [role="separator"]
+)) {
+  outline: 2px solid var(--oc-focus);
+  outline-offset: 2px;
+}
+
+.oc-field:has(.oc-field-inner:focus-visible), .oc-field:has(.oc-field-inner:focus) {
+  outline: 2px solid var(--oc-focus);
+  outline-offset: 1px;
+}
+
+.oc-field-inner:focus { outline: none; }
+
+@media (forced-colors: active) {
+  :root, :root[data-theme="dark"] { --oc-focus: Highlight; }
+  .oc-popover, .oc-dialog-surface { border-color: CanvasText; }
+}

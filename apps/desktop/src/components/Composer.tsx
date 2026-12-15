@@ -1,7 +1,8 @@
+import { TaskModelPicker } from "./TaskModelPicker";
 import React, { useEffect, useRef, useState } from "react";
-import { ArrowUp, Bot, Folder, FolderPlus, GitBranch, ImagePlus, Loader2, Mic, Monitor, Settings2, ShieldAlert, ShieldCheck, Sparkles, Square, X } from "lucide-react";
+import { ArrowUp, Bot, Folder, FolderPlus, GitBranch, Paperclip, Loader2, Mic, Monitor, ShieldAlert, ShieldCheck, Sparkles, Square, X } from "lucide-react";
 import type { BotInfo, ExpertConfig, LocalSkillView, LogicalModel, SandboxMode, TaskModelOption, UsageStats } from "@myagent/protocol-sdk";
-import { MODEL_GROUPS, modelUnavailableReason, taskModelName, taskModelSummary } from "../lib/task-models";
+import { modelUnavailableReason, taskModelName } from "../lib/task-models";
 import { usePrefs } from "../hooks/usePrefs";
 import { daemonRpc } from "../lib/daemon-rpc";
 import { t } from "../lib/i18n";
@@ -22,11 +23,10 @@ import { ProjectPickerDialog } from "./ProjectPickerDialog";
 import { SummonMenu, TurnBotBadge, TurnSkillBadges } from "./SummonMenu";
 import { MenuItem, Picker } from "./Picker";
 
-export interface PendingAttachment {
-  id: string;
-  name: string;
-  dataURL: string;
-}
+import { COMPOSER_ATTACHMENT_ACCEPT, COMPOSER_ATTACHMENT_HINT, COMPOSER_ATTACHMENT_LABEL, MAX_COMPOSER_ATTACHMENTS, isImageAttachment, type ComposerAttachment } from "../lib/document-attachments";
+import { DocumentDraftChip } from "./thread/DocumentCards";
+
+export type PendingAttachment = ComposerAttachment;
 
 export interface ComposerProps {
   value: string;
@@ -221,8 +221,8 @@ export function Composer(props: ComposerProps) {
     return () => observer.disconnect();
   }, [value]);
 
-  const hasImages = attachments.length > 0;
-  const previewAttachment = attachments.find((a) => a.id === previewId) ?? null;
+  const hasImages = attachments.some(isImageAttachment);
+  const previewAttachment = attachments.find((a) => a.id === previewId && isImageAttachment(a)) ?? null;
   useEffect(() => {
     if (!previewId) return;
     const onKey = (e: KeyboardEvent) => {
@@ -233,8 +233,8 @@ export function Composer(props: ComposerProps) {
   }, [previewId]);
   const selectedModel = taskModels?.find((model) => model.id === modelId);
   const autoAvailable = taskModels?.some((model) =>
-    model.source === "official" && model.priceTier !== "premium" && !modelUnavailableReason(model, hasImages));
-  const autoUnavailable = hasImages ? "暂无支持图片的官方模型，请手动选择" : "暂无可用官方模型，请手动选择或添加模型";
+    ((model.source === "official" && model.priceTier !== "premium") || model.providerId) && !modelUnavailableReason(model, hasImages));
+  const autoUnavailable = hasImages ? "暂无可自动选择的识图模型，请手动选择" : "暂无可自动选择的模型，请手动选择或添加模型";
   const modelIssue = taskModels === null ? undefined
     : !modelId ? (autoAvailable ? undefined : autoUnavailable)
     : selectedModel ? modelUnavailableReason(selectedModel, hasImages) : "所选模型已不可用，请重新选择";
@@ -389,17 +389,15 @@ export function Composer(props: ComposerProps) {
     if (canSend) onSubmit();
   };
 
-  const pickImages = (files: File[]) => {
-    const remaining = Math.max(0, 4 - attachments.length);
-    const images = files.filter((f) => f.type.startsWith("image/")).slice(0, remaining);
-    if (images.length > 0) onAttach?.(images);
+  const pickAttachments = (files: File[]) => {
+    if (files.length > 0 && !disabled && !attaching) onAttach?.(files);
   };
 
   const handlePaste = (e: React.ClipboardEvent) => {
     const files = Array.from(e.clipboardData?.files ?? []);
-    if (files.some((f) => f.type.startsWith("image/"))) {
+    if (files.length > 0) {
       e.preventDefault();
-      pickImages(files);
+      pickAttachments(files);
     }
   };
 
@@ -435,8 +433,8 @@ export function Composer(props: ComposerProps) {
 
   return (
     <div
-      className={`relative mx-auto w-full ${widthClass} rounded-[20px] px-3 pt-2.5 pb-2 transition-all focus-within:bg-surface focus-within:shadow-[0_6px_28px_rgba(15,23,42,0.08)] focus-within:ring-1 focus-within:ring-line-strong ${
-        dragOver ? "bg-surface ring-1 ring-accent" : "bg-subtle"
+      className={`relative mx-auto w-full ${widthClass} rounded-[20px] px-3 pt-2.5 pb-2 oc-field ${
+        dragOver ? "ring-1 ring-accent" : ""
       }`}
       onDragOver={(e) => {
         if (e.dataTransfer.types.includes("Files")) {
@@ -448,12 +446,12 @@ export function Composer(props: ComposerProps) {
       onDrop={(e) => {
         e.preventDefault();
         setDragOver(false);
-        pickImages(Array.from(e.dataTransfer.files));
+        pickAttachments(Array.from(e.dataTransfer.files));
       }}
     >
-      {attachments.length > 0 && (
+      {(attachments.length > 0 || attaching) && (
         <div className="flex flex-wrap gap-1.5 pb-2">
-          {attachments.map((a) => (
+          {attachments.map((a) => isImageAttachment(a) ? (
             <span
               className="relative inline-flex h-[52px] w-[52px] items-center justify-center overflow-hidden rounded-lg bg-hover"
               key={a.id}
@@ -476,9 +474,9 @@ export function Composer(props: ComposerProps) {
                 <X size={10} />
               </button>
             </span>
-          ))}
+          ) : <DocumentDraftChip key={a.id} file={a} onRemove={() => onRemoveAttachment?.(a.id)} />)}
           {attaching && (
-            <span className="relative inline-flex h-[52px] w-[52px] items-center justify-center overflow-hidden rounded-lg bg-hover text-fg-muted">
+            <span aria-label="正在上传附件" role="status" className="inline-flex h-[52px] w-[52px] items-center justify-center rounded-lg bg-hover text-fg-muted">
               <Loader2 size={14} className="animate-spin" />
             </span>
           )}
@@ -636,7 +634,7 @@ export function Composer(props: ComposerProps) {
                       value={expertQuery}
                       onChange={(e) => setExpertQuery(e.target.value)}
                       placeholder="搜索专家、领域或技能"
-                      className="h-8 w-full rounded-lg bg-subtle px-2.5 text-xs text-fg outline-none focus:bg-hover/60"
+                      className="oc-field h-8 w-full rounded-lg px-2.5 text-xs text-fg"
                     />
                   </div>
                   <MenuItem
@@ -710,7 +708,7 @@ export function Composer(props: ComposerProps) {
       <textarea
         ref={textareaRef}
         rows={1}
-        className="max-h-[200px] min-h-[42px] w-full resize-none border-0 bg-transparent px-1 py-1 text-[13px] leading-[1.6] text-fg outline-none placeholder:text-fg-faint disabled:opacity-50"
+        className="max-h-[200px] min-h-[42px] w-full resize-none oc-field-inner px-1 py-1 text-[13px] leading-[1.6] text-fg placeholder:text-fg-faint disabled:opacity-50"
         value={value}
         placeholder={placeholder}
         disabled={disabled}
@@ -769,81 +767,30 @@ export function Composer(props: ComposerProps) {
           </span>
         )}
 
-        <Picker icon={<Sparkles size={13} />} label={modelLabel} alignRight menuClassName="min-w-[272px]" title="选择任务模型">
-          {(close) => (
-            <>
-              <MenuItem
-                primary="Auto"
-                sub={taskModels === null ? "由执行引擎自动选择"
-                  : !autoAvailable ? autoUnavailable : "优先使用合适的低成本官方模型"}
-                disabled={taskModels !== null && !autoAvailable}
-                selected={!modelId}
-                onClick={() => {
-                  onModelChange("");
-                  close();
-                }}
-              />
-              {taskModels !== null ? MODEL_GROUPS.map(({ source, label }) => (
-                <React.Fragment key={source}>
-                  <div className="mt-1.5 px-2 pt-1.5 pb-1 text-[11px] text-fg-faint">{label}</div>
-                  {taskModels.filter((model) => model.source === source).map((model) => {
-                    const reason = modelUnavailableReason(model, hasImages);
-                    return (
-                      <MenuItem
-                        key={model.id}
-                        primary={taskModelName(model)}
-                        sub={reason ?? taskModelSummary(model)}
-                        selected={model.id === modelId}
-                        disabled={Boolean(reason)}
-                        onClick={() => {
-                          onModelChange(model.id);
-                          close();
-                        }}
-                      />
-                    );
-                  })}
-                  {!taskModels.some((model) => model.source === source) && <div className="px-2 py-1 text-xs text-fg-faint">暂无模型</div>}
-                </React.Fragment>
-              )) : models.map((m) => (
-                <MenuItem
-                  key={m.id}
-                  primary={m.displayName}
-                  sub={m.capabilities.join(" · ")}
-                  selected={m.id === modelId}
-                  onClick={() => {
-                    onModelChange(m.id);
-                    close();
-                  }}
-                />
-              ))}
-              <MenuItem primary="管理模型" icon={<Settings2 size={14} />} onClick={() => {
-                close();
-                onManageModels();
-              }} />
-            </>
-          )}
-        </Picker>
+        <TaskModelPicker title="选择任务模型" label={modelLabel} modelId={modelId} models={models}
+          taskModels={taskModels} hasImages={hasImages} onChange={onModelChange} onManage={onManageModels}
+          autoIssue={taskModels !== null && !autoAvailable ? autoUnavailable : undefined} />
 
         <input
           ref={imageInputRef}
           type="file"
-          accept="image/png,image/jpeg,image/webp,image/gif"
+          accept={COMPOSER_ATTACHMENT_ACCEPT}
           multiple
           className="hidden"
           onChange={(e) => {
-            pickImages(Array.from(e.target.files ?? []));
+            pickAttachments(Array.from(e.target.files ?? []));
             e.target.value = "";
           }}
         />
         <button
           type="button"
           className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-fg-muted hover:bg-hover disabled:opacity-50"
-          title={attachments.length >= 4 ? "最多 4 张图片" : "添加图片（也可粘贴或拖入）"}
-          aria-label="添加图片"
-          disabled={disabled || attaching || attachments.length >= 4}
+          title={attachments.length >= MAX_COMPOSER_ATTACHMENTS ? "每条消息最多 4 个附件" : COMPOSER_ATTACHMENT_HINT}
+          aria-label={COMPOSER_ATTACHMENT_LABEL}
+          disabled={disabled || attaching || attachments.length >= MAX_COMPOSER_ATTACHMENTS}
           onClick={() => imageInputRef.current?.click()}
         >
-          {attaching ? <Loader2 size={13} className="animate-spin" /> : <ImagePlus size={13} />}
+          {attaching ? <Loader2 size={13} className="animate-spin" /> : <Paperclip size={14} />}
         </button>
 
         <button

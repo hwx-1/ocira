@@ -13,7 +13,7 @@ export function GroupTeamOverview({ rows, selectedBotId, onOpen }: {
   const [expanded, setExpanded] = useState(true);
   const totals = summarizeTeam(rows);
   return (
-    <section aria-label="全群 Bot 进度" className="shrink-0 border-y border-line bg-subtle/50 px-3 py-2">
+    <section aria-label="全群 Bot 进度" className="shrink-0 bg-subtle/45 px-3 py-2.5">
       <button type="button" onClick={() => setExpanded((open) => !open)} aria-expanded={expanded}
         className="flex w-full flex-wrap items-center gap-x-2 gap-y-0.5 rounded-md px-1 py-1 text-left text-[11px] text-fg-muted hover:bg-hover">
         <Activity size={14} aria-hidden className={totals.running ? "text-blue" : "text-fg-muted"} />
@@ -26,12 +26,12 @@ export function GroupTeamOverview({ rows, selectedBotId, onOpen }: {
         {expanded ? <ChevronDown size={13} aria-hidden className="ml-auto" /> : <ChevronRight size={13} aria-hidden className="ml-auto" />}
       </button>
       {expanded && (
-        <div className="flex gap-2 overflow-x-auto px-1 pt-1 pb-0.5">
+        <div className="flex gap-2 overflow-x-auto px-1 pt-1.5 pb-1.5">
           {rows.length === 0 && <span className="py-1 text-xs text-fg-muted">群内还没有 Bot。</span>}
           {rows.map(({ bot, worker, label, phase, status, replying, steps, done }) => (
             <button key={bot.id} type="button" aria-label={`打开 ${bot.name} 工作区，${label}`}
               aria-pressed={selectedBotId === bot.id} onClick={() => onOpen(bot.id, worker?.id)}
-              className={`group flex w-[156px] shrink-0 flex-col gap-1 rounded-lg border px-2 py-1.5 text-left hover:bg-hover focus-visible:outline-2 focus-visible:outline-blue ${selectedBotId === bot.id ? "border-blue bg-blue/8" : "border-line bg-surface"}`}>
+              className={`group flex w-[156px] shrink-0 flex-col gap-1 rounded-lg px-2 py-1.5 text-left ${selectedBotId === bot.id ? "bg-blue/12" : "bg-surface hover:bg-hover"}`}>
               <span className="flex min-w-0 items-center gap-1.5">
                 <BotAvatar avatar={bot.avatar} size="xs" state={botVisualStateFromRuntime(replying && status === "idle" ? "running" : status)} />
                 <strong title={bot.name} className="min-w-0 flex-1 truncate text-[11px] font-medium text-fg">{bot.name}</strong>

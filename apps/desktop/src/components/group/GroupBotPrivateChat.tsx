@@ -73,7 +73,7 @@ function PrivateThread({ sessionId, bot, disabled }: { sessionId: string; bot: B
 
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-      <div className="flex shrink-0 items-center justify-center gap-1.5 border-b border-line px-3 py-2 text-[11px] text-fg-muted">
+      <div className="flex shrink-0 items-center justify-center gap-1.5 px-3 py-2 text-[11px] text-fg-muted">
         <Lock size={12} aria-hidden /> 仅在当前设备保存，不发到群里，也不会派活或写入项目。
       </div>
       <div className="relative flex min-h-0 flex-1 flex-col">
@@ -95,7 +95,7 @@ function PrivateThread({ sessionId, bot, disabled }: { sessionId: string; bot: B
       </div>
       <form className="mx-auto flex w-full max-w-[820px] shrink-0 items-end gap-2 p-3"
         onSubmit={(event) => { event.preventDefault(); void send(); }}>
-        <textarea aria-label={`单独发消息给 ${bot.name}`} className="min-w-0 flex-1 resize-y rounded-xl border border-line bg-subtle px-3 py-2 text-sm text-fg outline-none focus:border-blue"
+        <textarea aria-label={`单独发消息给 ${bot.name}`} className="oc-field min-w-0 flex-1 resize-y rounded-xl px-3 py-2 text-sm text-fg"
           rows={2} value={draft} disabled={!bot.enabled || disabled} placeholder={bot.enabled ? `单独发给 ${bot.name}…` : "这个 Bot 已暂停"}
           onChange={(e) => changeDraft(e.target.value)}
           onKeyDown={(event) => {

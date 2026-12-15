@@ -3,7 +3,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
+use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
+use tauri_plugin_dialog::DialogExt;
 use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
@@ -870,6 +872,43 @@ fn browser_clear_data(app: AppHandle) -> Result<usize, String> {
     Ok(cleared)
 }
 
+/// 保存真实的附件字节。只有原生另存为对话框选中的路径可以写入。
+#[tauri::command]
+async fn save_attachment_download(app: AppHandle, file_name: String, data: String) -> Result<bool, String> {
+    const LIMIT: usize = 8 * 1024 * 1024;
+    if data.len() > ((LIMIT + 2) / 3) * 4 {
+        return Err("附件大小超过上限".to_string());
+    }
+    let bytes = STANDARD
+        .decode(data)
+        .map_err(|_| "附件数据格式不正确".to_string())?;
+    if bytes.is_empty() || bytes.len() > LIMIT {
+        return Err("附件为空或大小超过上限".to_string());
+    }
+    let safe_name: String = file_name
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .map(|ch| if matches!(ch, '<' | '>' | ':' | '"' | '|' | '?' | '*') { '_' } else { ch })
+        .take(150)
+        .collect();
+    let safe_name = safe_name.trim_matches([' ', '.']);
+    let path = app
+        .dialog()
+        .file()
+        .set_title("保存附件")
+        .set_file_name(if safe_name.is_empty() { "attachment" } else { safe_name })
+        .blocking_save_file();
+    let Some(path) = path else {
+        return Ok(false);
+    };
+    std::fs::write(path.into_path().map_err(|err| err.to_string())?, bytes)
+        .map_err(|err| err.to_string())?;
+    Ok(true)
+}
+
 #[tauri::command]
 fn browser_get_download_dir(custom: Option<String>) -> Result<String, String> {
     let dir = resolve_browser_download_dir(custom.as_deref());
@@ -905,6 +944,7 @@ pub fn run() {
             browser_focus,
             browser_close,
             browser_clear_data,
+            save_attachment_download,
             browser_get_download_dir
         ])
         .setup(|app| {

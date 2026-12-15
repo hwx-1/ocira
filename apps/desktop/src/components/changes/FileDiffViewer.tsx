@@ -10,6 +10,7 @@ import {
   Loader2,
   MessageSquarePlus,
   Rows2,
+  ShieldCheck,
   Trash2,
   X
 } from "lucide-react";
@@ -23,6 +24,7 @@ interface FileDiffViewerProps {
   data: GitFileDiffResult | null;
   loading: boolean;
   error: string | null;
+  emptyText?: string;
   theme: EditorTheme;
   sideBySide: boolean;
   ignoreWhitespace?: boolean;
@@ -37,6 +39,8 @@ interface FileDiffViewerProps {
   onNextFile?: () => void;
   hasPrevious?: boolean;
   hasNext?: boolean;
+  reviewed?: boolean;
+  onToggleReviewed?: () => void;
   disabled?: boolean;
 }
 
@@ -100,7 +104,9 @@ export function FileDiffViewer(props: FileDiffViewerProps) {
   useEffect(() => {
     setDraft(null);
     setComment("");
-  }, [data?.path]);
+    originalSelection.current = null;
+    modifiedSelection.current = null;
+  }, [data?.path, data?.scope]);
 
   useEffect(() => {
     const host = hostRef.current;
@@ -151,6 +157,7 @@ export function FileDiffViewer(props: FileDiffViewerProps) {
     bind("new", editor.getModifiedEditor());
 
     return () => {
+      editor.setModel(null);
       editor.dispose();
       editorRef.current = null;
     };
@@ -183,11 +190,11 @@ export function FileDiffViewer(props: FileDiffViewerProps) {
       editor.setModel(null);
       return;
     }
-    const suffix = `${encodeURIComponent(data.path)}/${Date.now()}`;
-    const originalModel = monaco.editor.createModel(data.oldText, language, monaco.Uri.parse(`inmemory://changes/${suffix}/old`));
-    const modifiedModel = monaco.editor.createModel(data.newText, language, monaco.Uri.parse(`inmemory://changes/${suffix}/new`));
+    const originalModel = monaco.editor.createModel(data.oldText, language);
+    const modifiedModel = monaco.editor.createModel(data.newText, language);
     editor.setModel({ original: originalModel, modified: modifiedModel });
     return () => {
+      if (editorRef.current === editor && editor.getModel()?.original === originalModel) editor.setModel(null);
       originalModel.dispose();
       modifiedModel.dispose();
     };
@@ -244,9 +251,11 @@ export function FileDiffViewer(props: FileDiffViewerProps) {
     // 默认批注新侧；用户最近聚焦旧侧时 old 也会有光标，但优先有选区的一侧。
     const modifiedRange = pick(modified);
     const originalRange = pick(original);
-    const selection = modifiedSelection.current ?? modifiedRange ?? originalSelection.current ?? originalRange;
+    const oldHasSelection = originalRange && original?.getSelection()?.isEmpty() === false;
+    const newHasSelection = modifiedRange && modified?.getSelection()?.isEmpty() === false;
+    const side = oldHasSelection && !newHasSelection ? "old" : "new";
+    const selection = side === "old" ? originalRange : modifiedRange ?? modifiedSelection.current ?? originalRange;
     if (!selection) return;
-    const side = modifiedSelection.current ?? modifiedRange ? "new" : "old";
     setDraft({ side, ...selection });
     setComment("");
   };
@@ -277,7 +286,7 @@ export function FileDiffViewer(props: FileDiffViewerProps) {
       <div className="flex h-11 shrink-0 items-center gap-1.5 border-b border-line px-3">
         <button
           type="button"
-          className="flex h-7 w-7 items-center justify-center rounded-md text-fg-muted hover:bg-hover disabled:opacity-35"
+          className="oc-button oc-button--icon oc-button--compact h-[26px] w-[26px]"
           title="上一个文件"
           disabled={!props.hasPrevious || !props.onPreviousFile}
           onClick={props.onPreviousFile}
@@ -286,7 +295,7 @@ export function FileDiffViewer(props: FileDiffViewerProps) {
         </button>
         <button
           type="button"
-          className="flex h-7 w-7 items-center justify-center rounded-md text-fg-muted hover:bg-hover disabled:opacity-35"
+          className="oc-button oc-button--icon oc-button--compact h-[26px] w-[26px]"
           title="下一个文件"
           disabled={!props.hasNext || !props.onNextFile}
           onClick={props.onNextFile}
@@ -312,17 +321,17 @@ export function FileDiffViewer(props: FileDiffViewerProps) {
         </div>
         {data && (
           <>
-            <button type="button" className="icon-btn" title="复制相对路径" onClick={() => void copyPath()}>
+            <button type="button" className="oc-button oc-button--icon oc-button--compact h-[26px] w-[26px]" title="复制相对路径" onClick={() => void copyPath()}>
               {copied ? <Check size={14} className="text-green" /> : <Copy size={14} />}
             </button>
             {props.onOpenFile && (
-              <button type="button" className="icon-btn" title="在编辑器中打开完整文件" onClick={() => props.onOpenFile?.(data.path)}>
+              <button type="button" className="oc-button oc-button--icon oc-button--compact h-[26px] w-[26px]" title="在编辑器中打开完整文件" onClick={() => props.onOpenFile?.(data.path)}>
                 <ExternalLink size={14} />
               </button>
             )}
             <button
               type="button"
-              className="icon-btn"
+              className="oc-button oc-button--icon oc-button--compact h-[26px] w-[26px]"
               title="为当前选中的行添加批注（也可点击左侧行号）"
               onClick={beginSelectionNote}
               disabled={props.disabled || unavailable}
@@ -331,22 +340,34 @@ export function FileDiffViewer(props: FileDiffViewerProps) {
             </button>
           </>
         )}
+        {data && props.onToggleReviewed && (
+          <button
+            type="button"
+            className="oc-button oc-button--icon oc-button--compact h-[26px] w-[26px]"
+            aria-pressed={Boolean(props.reviewed)}
+            aria-label="标为已审查"
+            title={props.reviewed ? "已审查（点击撤销）" : "标为已审查"}
+            onClick={props.onToggleReviewed}
+          >
+            <ShieldCheck size={14} aria-hidden="true" />
+          </button>
+        )}
         {onToggleLayout && (
-          <button type="button" className="icon-btn" title={sideBySide ? "切换为单栏视图" : "切换为双栏对比"} onClick={onToggleLayout}>
+          <button type="button" className="oc-button oc-button--icon oc-button--compact h-[26px] w-[26px]" title={sideBySide ? "切换为单栏视图" : "切换为双栏对比"} onClick={onToggleLayout}>
             {sideBySide ? <Rows2 size={14} /> : <Columns2 size={14} />}
           </button>
         )}
       </div>
 
       {fileNotes.length > 0 && (
-        <div className="flex max-h-[92px] shrink-0 flex-col gap-1 overflow-y-auto border-b border-line bg-subtle/60 px-3 py-1.5">
+        <div className="flex max-h-[92px] shrink-0 flex-col gap-1 overflow-y-auto bg-subtle/60 px-3 py-1.5">
           {fileNotes.map((note) => (
             <div key={note.key} className="group flex items-start gap-2 text-[11.5px]">
               <span className="shrink-0 rounded bg-amber-bg px-1.5 py-0.5 font-code text-[10px] text-amber">
                 {note.side === "old" ? "旧" : "新"}:{note.line}
               </span>
               <span className="min-w-0 flex-1 break-words text-fg-muted">{note.text}</span>
-              <button type="button" className="text-fg-faint opacity-0 hover:text-red group-hover:opacity-100" title="删除批注" onClick={() => onRemoveNote(note.key)}>
+              <button type="button" className="oc-button oc-button--icon oc-button--compact h-6 min-h-6 w-6 opacity-0 hover:text-red group-hover:opacity-100 group-focus-within:opacity-100" title="删除批注" onClick={() => onRemoveNote(note.key)}>
                 <Trash2 size={12} />
               </button>
             </div>
@@ -358,20 +379,20 @@ export function FileDiffViewer(props: FileDiffViewerProps) {
         {/* 始终挂载：首屏 data 尚未返回时也要让 Monaco 创建实例，否则 host 出现后不会重建 */}
         <div ref={hostRef} className={data && !unavailable ? "absolute inset-0" : "hidden"} />
         {loading && (
-          <div className="absolute top-2 right-3 z-10 flex items-center gap-1.5 rounded-full border border-line bg-surface px-2.5 py-1 text-[11px] text-fg-muted shadow-sm">
+          <div className="absolute top-2 right-3 z-10 flex items-center gap-1.5 oc-popover px-2.5 py-1 text-[11px] text-fg-muted">
             <Loader2 size={12} className="animate-spin" /> 正在读取差异…
           </div>
         )}
         {!data && !loading && !error && (
           <div className="flex h-full flex-col items-center justify-center gap-2 px-6 text-center text-xs text-fg-faint">
             <FileWarning size={28} strokeWidth={1.4} />
-            从文件树中选择一个变更文件查看 Diff
+            {props.emptyText ?? "从文件树中选择一个变更文件查看差异。"}
           </div>
         )}
         {error && (
           <div className="flex h-full flex-col items-center justify-center gap-2 px-6 text-center text-xs text-red">
             {error}
-            {props.onRetry && <button type="button" className="rounded border border-line px-2.5 py-1 text-fg-muted hover:bg-hover" onClick={props.onRetry}>重试</button>}
+            {props.onRetry && <button type="button" className="oc-button oc-button--subtle oc-button--compact px-2.5" onClick={props.onRetry}>重试</button>}
           </div>
         )}
         {data?.binary && (
@@ -402,7 +423,7 @@ export function FileDiffViewer(props: FileDiffViewerProps) {
           <div className="flex items-center gap-2">
             <input
               autoFocus
-              className="min-w-0 flex-1 rounded-lg border border-line bg-surface px-2.5 py-1.5 text-xs text-fg outline-none focus:border-amber-border"
+              className="oc-field min-w-0 flex-1 px-2.5 py-1.5 text-xs"
               value={comment}
               onChange={(event) => setComment(event.target.value)}
               onKeyDown={(event) => {
@@ -415,7 +436,7 @@ export function FileDiffViewer(props: FileDiffViewerProps) {
             />
             <button
               type="button"
-              className="shrink-0 rounded-full bg-accent px-3 py-1.5 text-xs text-accent-contrast hover:opacity-90 disabled:opacity-40"
+              className="oc-button oc-button--primary shrink-0 px-3 text-xs"
               disabled={!comment.trim()}
               onClick={submitNote}
             >

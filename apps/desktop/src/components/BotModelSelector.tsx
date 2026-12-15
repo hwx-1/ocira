@@ -1,17 +1,14 @@
+import { ModelIcon, ProviderBrandIcon } from "./ModelIcon";
+export { ProviderBrandIcon } from "./ModelIcon";
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   Check,
   ChevronDown,
   ChevronRight,
-  Cloud,
-  Cpu,
-  KeyRound,
   Loader2,
   RefreshCw,
-  Search,
-  Sparkles,
-  Terminal
+  Search
 } from "lucide-react";
 import type {
   LocalAgentInfo,
@@ -24,6 +21,7 @@ import type {
 import { daemonRpc } from "../lib/daemon-rpc";
 import { buildPendingLocal, localModelChoices, poolChoicesForBot, type PendingLocalSelection } from "../lib/local-model-selection";
 import { useI18n } from "../lib/i18n";
+import { useDialogPortalRef } from "../lib/dialog-focus";
 
 export type ReasoningEffort = "default" | "minimal" | "low" | "medium" | "high";
 
@@ -70,7 +68,7 @@ interface ModelEntry {
   label: string;
   sub?: string;
   tag?: string;
-  tagTone?: "green" | "amber" | "muted";
+  iconName?: string;
   disabled?: boolean;
   localAgent?: LocalAgentInfo;
   localModel?: LocalDiscoveredModel;
@@ -84,123 +82,6 @@ const EFFORT_OPTIONS: Array<{ id: ReasoningEffort; zh: string; en: string }> = [
   { id: "medium", zh: "Medium", en: "Medium" },
   { id: "high", zh: "High", en: "High" }
 ];
-
-/** 简洁 Crisp 厂商 SVG 标识（对齐 Orca 左侧引擎图标栏） */
-export function ProviderBrandIcon({ id, size = 16 }: { id: string; size?: number }) {
-  if (id === "codex") {
-    return (
-      <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true">
-        <path
-          d="M12 2.75a4.6 4.6 0 0 1 4.1 2.52 4.6 4.6 0 0 1 3.74 6.23 4.6 4.6 0 0 1-1.92 6.95 4.6 4.6 0 0 1-5.92 2.8 4.6 4.6 0 0 1-4.1-2.52 4.6 4.6 0 0 1-3.74-6.23 4.6 4.6 0 0 1 1.92-6.95A4.6 4.6 0 0 1 12 2.75Z"
-          stroke="currentColor"
-          strokeWidth="1.75"
-        />
-        <circle cx="12" cy="12" r="2.75" stroke="currentColor" strokeWidth="1.75" />
-      </svg>
-    );
-  }
-  if (id === "claude-code") {
-    return (
-      <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true" className="text-[#D97757]">
-        <path
-          d="M12 2.5v19M4.2 7.2l15.6 9.6M19.8 7.2L4.2 16.8M7.5 3.6l9 16.8M16.5 3.6l-9 16.8"
-          stroke="currentColor"
-          strokeWidth="2"
-          strokeLinecap="round"
-        />
-      </svg>
-    );
-  }
-  if (id === "gemini-cli") {
-    return (
-      <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true" className="text-[#3B82F6]">
-        <path
-          d="M12 2.5C12.8 8.2 15.8 11.2 21.5 12c-5.7.8-8.7 3.8-9.5 9.5-.8-5.7-3.8-8.7-9.5-9.5 5.7-.8 8.7-3.8 9.5-9.5Z"
-          fill="currentColor"
-        />
-      </svg>
-    );
-  }
-  if (id === "ollama") {
-    return (
-      <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true" className="text-fg">
-        <path d="M7.5 8.5V4.8c0-.8 1-.9 1.5-.3l2 2.3h2l2-2.3c.5-.6 1.5-.5 1.5.3v3.7a6 6 0 0 1 1.5 4c0 3.6-2.7 6.5-6 6.5s-6-2.9-6-6.5a6 6 0 0 1 1.5-4Z" stroke="currentColor" strokeWidth="1.75" strokeLinejoin="round" />
-        <circle cx="9.8" cy="12.2" r="1" fill="currentColor" />
-        <circle cx="14.2" cy="12.2" r="1" fill="currentColor" />
-      </svg>
-    );
-  }
-  if (id === "lm-studio") {
-    return <Cpu size={size} strokeWidth={1.8} className="text-fg" />;
-  }
-  if (id === "antigravity") {
-    return (
-      <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true">
-        <defs>
-          <linearGradient id="agy-grad" x1="4" y1="20" x2="20" y2="4" gradientUnits="userSpaceOnUse">
-            <stop offset="0%" stopColor="#4285F4" />
-            <stop offset="55%" stopColor="#3B82F6" />
-            <stop offset="100%" stopColor="#34A853" />
-          </linearGradient>
-        </defs>
-        <path
-          d="M12 3L4.2 20.2h3.15l1.75-4h5.8l1.75 4h3.15L12 3Zm-1.65 10.4L12 9.2l1.65 4.2h-3.3Z"
-          fill="url(#agy-grad)"
-        />
-      </svg>
-    );
-  }
-  if (id === "cursor") {
-    return (
-      <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true" className="text-fg">
-        <path d="M12 2.5L20.5 7.25v9.5L12 21.5 3.5 16.75v-9.5L12 2.5Z" stroke="currentColor" strokeWidth="1.7" strokeLinejoin="round" />
-        <path d="M12 2.5v9.5m0 0l8.5-4.75M12 12L3.5 7.25m8.5 4.75v9.5" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round" />
-        <path d="M12 7.2l4.5 2.55-4.5 6.85-4.5-6.85L12 7.2Z" fill="currentColor" opacity="0.85" />
-      </svg>
-    );
-  }
-  if (id === "trae") {
-    return (
-      <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true" className="text-[#10B981]">
-        <rect x="3.5" y="4" width="17" height="16" rx="4" stroke="currentColor" strokeWidth="1.8" />
-        <path d="M7.5 8.8h9M12 8.8v7.2" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" />
-      </svg>
-    );
-  }
-  if (id === "doubao") {
-    return (
-      <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true" className="text-[#2563EB]">
-        <path
-          d="M12 3.2c4.8 0 8.5 3.5 8.5 8.1 0 4.5-3.4 8-8.1 8.4-.9.1-1.9.9-2.8 1.5-.3.2-.7 0-.6-.4l.3-1.4C5.8 18.4 3.5 15.2 3.5 11.3 3.5 6.7 7.2 3.2 12 3.2Z"
-          stroke="currentColor"
-          strokeWidth="1.8"
-          fill="currentColor"
-          fillOpacity="0.12"
-        />
-        <circle cx="9.2" cy="11" r="1.2" fill="currentColor" />
-        <circle cx="14.8" cy="11" r="1.2" fill="currentColor" />
-      </svg>
-    );
-  }
-  if (id === "kimi-cli") {
-    return (
-      <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true" className="text-fg">
-        <circle cx="12" cy="12" r="9" stroke="currentColor" strokeWidth="1.75" />
-        <path d="M9 7.5v9M15.5 7.5L10 12l5.5 4.5" stroke="currentColor" strokeWidth="1.85" strokeLinecap="round" strokeLinejoin="round" />
-      </svg>
-    );
-  }
-  if (id === "openclaw" || id === "opencode") {
-    return <Terminal size={size} strokeWidth={1.8} className="text-fg" />;
-  }
-  if (id === "byok") {
-    return <KeyRound size={size - 1} strokeWidth={1.8} className="text-fg-muted" />;
-  }
-  if (id === "cloud") {
-    return <Cloud size={size} strokeWidth={1.8} className="text-[#3B82F6]" />;
-  }
-  return <Sparkles size={size - 1} strokeWidth={1.8} className="text-fg-muted" />;
-}
 
 /** 轻量级前端缓存，避免多个 BotModelSelector 实例重复触发 local.scanAgents */
 let cachedLocalScan: { data: LocalScanResult; at: number } | null = null;
@@ -251,6 +132,17 @@ export function BotModelSelector({
 
   const triggerRef = useRef<HTMLButtonElement>(null);
   const popoverRef = useRef<HTMLDivElement>(null);
+  const searchRef = useRef<HTMLInputElement>(null);
+  const portalRef = useDialogPortalRef(() => triggerRef.current);
+  const trackPopover = useCallback((node: HTMLDivElement | null) => {
+    popoverRef.current = node;
+    portalRef(node);
+  }, [portalRef]);
+  const closeAndRestore = useCallback(() => {
+    setOpen(false);
+    triggerRef.current?.focus({ preventScroll: true });
+  }, []);
+
   const [pos, setPos] = useState<{ top: number; left: number; ready: boolean }>({ top: 0, left: 0, ready: false });
 
   const localScan = externalScan ?? internalScan;
@@ -313,7 +205,6 @@ export function BotModelSelector({
               ? "Detected app · configure API Key in Model Pool to run"
               : "已识别本机应用 · 暂不支持无头 CLI，请在模型池配 Key",
             tag: isEn ? "Detected" : "仅识别",
-            tagTone: "muted",
             disabled: true
           });
         }
@@ -350,7 +241,6 @@ export function BotModelSelector({
               : pending.imported
                 ? (isEn ? "Connected" : "已接入")
                 : (isEn ? "Local" : "本机"),
-            tagTone: pending.disabled ? "amber" : pending.imported ? "green" : "muted",
             localAgent: agent,
             localModel: m,
             disabled: pending.disabled,
@@ -371,7 +261,6 @@ export function BotModelSelector({
             : defaultImported
               ? (isEn ? "Connected" : "已接入")
               : (isEn ? "Auto-connect" : "免 Key"),
-          tagTone: defaultDisabled ? "amber" : defaultImported ? "green" : "muted",
           localAgent: agent,
           disabled: defaultDisabled,
           imported: defaultImported
@@ -408,19 +297,19 @@ export function BotModelSelector({
           key: `cloud:${m.id}`,
           logicalModelId: m.id,
           label: m.displayName,
+          iconName: options?.[0]?.upstreamModelIds?.[0] ?? options?.[0]?.actualModelName,
           sub: m.priceTier === "premium" ? (isEn ? "Premium cloud model" : "旗舰 · 官方云通道") : (isEn ? "Official cloud model" : "官方云通道"),
           tag: m.priceTier === "free" ? (isEn ? "Free" : "免费") : (isEn ? "Cloud" : "云端"),
-          tagTone: m.priceTier === "free" ? "green" : "amber",
           disabled: !available
         });
       } else {
         byokItems.push({
           key: `byok:${m.id}`,
           logicalModelId: m.id,
-          label: m.displayName.replace(/\s*[（(][^）)]*[）)]\s*$/, ""),
+          label: options?.[0]?.personal ? m.displayName : m.displayName.replace(/\s*[（(][^）)]*[）)]\s*$/, ""),
+          iconName: options?.[0]?.actualModelName,
           sub: available ? m.description || m.id : options?.[0]?.unavailableReason,
           tag: available ? (isEn ? "Ready" : "可用") : (isEn ? "Unavailable" : "不可用"),
-          tagTone: available ? "green" : "muted",
           disabled: !available
         });
       }
@@ -510,16 +399,14 @@ export function BotModelSelector({
       if (triggerRef.current?.contains(target) || popoverRef.current?.contains(target)) return;
       setOpen(false);
     };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !importingKey) setOpen(false);
-    };
     document.addEventListener("mousedown", onDown);
-    document.addEventListener("keydown", onKey);
-    return () => {
-      document.removeEventListener("mousedown", onDown);
-      document.removeEventListener("keydown", onKey);
-    };
+    return () => document.removeEventListener("mousedown", onDown);
   }, [open, importingKey]);
+
+  useLayoutEffect(() => {
+    // The portal must be registered with the dialog before moving focus to it.
+    if (open && pos.ready) searchRef.current?.focus({ preventScroll: true });
+  }, [open, pos.ready]);
 
   const activeGroup = groups.find((g) => g.id === activeGroupId) ?? groups[0] ?? null;
 
@@ -558,6 +445,7 @@ export function BotModelSelector({
         return {
           providerId: g.id,
           label: found.label,
+          iconName: found.iconName,
           isDefault: false
         };
       }
@@ -589,7 +477,7 @@ export function BotModelSelector({
           const importedId = await importPendingLocalSelection(pending);
           void refreshScan(true);
           onChange(importedId, null);
-          setOpen(false);
+          closeAndRestore();
         } catch (err) {
           setImportError(err instanceof Error ? err.message : String(err));
         } finally {
@@ -598,20 +486,43 @@ export function BotModelSelector({
         return;
       }
       onChange(pending.logicalModelId, pending.imported ? null : pending);
-      setOpen(false);
+      closeAndRestore();
       return;
     }
     onChange(item.logicalModelId, null);
-    setOpen(false);
+    closeAndRestore();
   };
 
   const effortSuffix = selectedDisplay.providerId !== "antigravity" && reasoningEffort !== "default" ? ` · ${EFFORT_OPTIONS.find((e) => e.id === reasoningEffort)?.en ?? reasoningEffort}` : "";
 
+  const renderModel = (group: ProviderGroup, item: ModelEntry) => {
+    const selected = value === item.logicalModelId;
+    const hint = [isEn ? group.labelEn : group.label, item.tag, item.disabled ? item.sub : null].filter(Boolean).join(" · ");
+    return (
+      <button key={item.key} type="button" title={`${item.label} · ${hint}`} aria-description={hint} aria-pressed={selected}
+        disabled={item.disabled || Boolean(importingKey)} onClick={() => void handleSelectItem(item)}
+        className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
+          selected ? "bg-active font-medium text-fg" : "text-fg hover:bg-hover/75"
+        }`}>
+        {importingKey === item.key ? <Loader2 size={15} className="shrink-0 animate-spin text-fg-muted" /> :
+          <ModelIcon name={item.iconName || item.label} fallback={group.id} />}
+        <span className="min-w-0 truncate">{item.label}</span>
+      </button>
+    );
+  };
+
   const popoverNode = open && pos.ready ? createPortal(
     <div
-      ref={popoverRef}
+      ref={trackPopover}
+      onKeyDown={(event) => {
+        if (event.key === "Escape") {
+          event.preventDefault();
+          event.stopPropagation();
+          if (!importingKey) closeAndRestore();
+        }
+      }}
       style={{ top: pos.top, left: pos.left, width: "min(468px, calc(100vw - 24px))" }}
-      className="fixed z-[260] overflow-hidden rounded-2xl bg-surface text-fg shadow-[0_18px_52px_rgba(15,23,42,0.16)] ring-1 ring-line"
+      className="oc-popover fixed z-[260] max-h-[calc(100vh-24px)] overflow-y-auto text-fg"
     >
       {/* 顶部「聊天默认」快捷项 */}
       <button
@@ -621,32 +532,31 @@ export function BotModelSelector({
           if (importingKey) return;
           setImportError(null);
           onChange("", null);
-          setOpen(false);
+          closeAndRestore();
         }}
         className={`flex w-full items-center justify-between gap-2 px-3.5 py-2.5 text-left text-[12.5px] transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
           !value && !pendingLocal ? "bg-subtle/80 font-medium text-fg" : "text-fg hover:bg-hover/60"
         }`}
       >
         <span className="flex items-center gap-2 min-w-0">
-          <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-fg-faint" />
+          <ModelIcon name="Auto" fallback="auto" />
           <span className="truncate">{isEn ? "Chat default" : "聊天默认"}</span>
-          <span className="truncate text-[11px] font-normal text-fg-faint">
-            {isEn ? "Auto · prefers connected local engines" : "自动路由 · 优先本机已接入引擎"}
-          </span>
         </span>
         {!value && !pendingLocal && <Check size={14} className="shrink-0 text-fg" />}
       </button>
 
       {/* 搜索框 */}
       <div className="px-3 py-2">
-        <div className="flex h-8 items-center gap-2 rounded-lg bg-subtle px-2.5 focus-within:bg-hover/70">
+        <div className="oc-field flex h-8 items-center gap-2 px-2.5">
           <Search size={13} className="shrink-0 text-fg-faint" />
           <input
-            autoFocus
+            ref={searchRef}
+            type="search"
+            aria-label={isEn ? "Search models" : "搜索模型"}
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder={isEn ? "Search all agents & models..." : "搜索所有智能体与模型…"}
-            className="min-w-0 flex-1 bg-transparent text-[12px] text-fg outline-none placeholder:text-fg-faint"
+            className="oc-field-inner min-w-0 flex-1 text-xs"
           />
           <button
             type="button"
@@ -675,43 +585,7 @@ export function BotModelSelector({
             </div>
           ) : (
             <div className="space-y-0.5">
-              {searchResults.map(({ group, item }) => {
-                const selected = value === item.logicalModelId;
-                return (
-                  <button
-                    key={item.key}
-                    type="button"
-                    disabled={item.disabled || Boolean(importingKey)}
-                    onClick={() => void handleSelectItem(item)}
-                    className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
-                      selected ? "bg-active font-medium text-fg" : "text-fg hover:bg-hover/70"
-                    }`}
-                  >
-                    <ProviderBrandIcon id={group.id} size={15} />
-                    <span className="min-w-0 flex-1">
-                      <span className="block truncate text-[12.5px]">{item.label}</span>
-                      <span className="block truncate text-[10.5px] text-fg-faint">
-                        {isEn ? group.labelEn : group.label}{item.sub ? ` · ${item.sub}` : ""}
-                      </span>
-                    </span>
-                    {importingKey === item.key ? (
-                      <Loader2 size={13} className="shrink-0 animate-spin text-fg-muted" />
-                    ) : selected ? (
-                      <Check size={13} className="shrink-0 text-fg" />
-                    ) : item.tag ? (
-                      <span className={`shrink-0 rounded-full px-1.5 py-0.5 text-[10px] ${
-                        item.tagTone === "green"
-                          ? "bg-green-bg text-green"
-                          : item.tagTone === "amber"
-                            ? "bg-amber-bg text-amber"
-                            : "bg-subtle text-fg-faint"
-                      }`}>
-                        {item.tag}
-                      </span>
-                    ) : null}
-                  </button>
-                );
-              })}
+              {searchResults.map(({ group, item }) => renderModel(group, item))}
             </div>
           )}
         </div>
@@ -726,10 +600,12 @@ export function BotModelSelector({
                   key={g.id}
                   type="button"
                   title={isEn ? g.labelEn : g.label}
+                  aria-label={isEn ? g.labelEn : g.label}
+                  aria-pressed={active}
                   onClick={() => setActiveGroupId(g.id)}
                   className={`relative flex h-9 w-9 shrink-0 items-center justify-center rounded-xl transition-all ${
                     active
-                      ? "bg-surface text-fg shadow-[0_1px_3px_rgba(0,0,0,0.08)]"
+                      ? "bg-active text-fg"
                       : "text-fg-muted hover:bg-hover/70 hover:text-fg"
                   }`}
                 >
@@ -787,44 +663,7 @@ export function BotModelSelector({
                   const hiddenCount = activeGroup.items.length - visibleItems.length;
                   return (
                     <div className="space-y-0.5">
-                      {visibleItems.map((item) => {
-                        const selected = value === item.logicalModelId;
-                        return (
-                          <button
-                            key={item.key}
-                            type="button"
-                            disabled={item.disabled || Boolean(importingKey)}
-                            onClick={() => void handleSelectItem(item)}
-                            className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
-                              selected
-                                ? "bg-active font-medium text-fg"
-                                : "text-fg hover:bg-hover/75"
-                            }`}
-                          >
-                            <span className="min-w-0 flex-1">
-                              <span className="block truncate text-[12.5px] leading-snug">{item.label}</span>
-                              {item.sub && (
-                                <span className="block truncate text-[10.5px] text-fg-faint">{item.sub}</span>
-                              )}
-                            </span>
-                            {importingKey === item.key ? (
-                              <Loader2 size={12} className="shrink-0 animate-spin text-fg-muted" />
-                            ) : selected ? (
-                              <Check size={13} className="shrink-0 text-fg" />
-                            ) : item.tag ? (
-                              <span className={`shrink-0 rounded-full px-1.5 py-0.5 text-[9.5px] ${
-                                item.tagTone === "green"
-                                  ? "bg-green-bg text-green"
-                                  : item.tagTone === "amber"
-                                    ? "bg-amber-bg text-amber"
-                                    : "bg-subtle text-fg-faint"
-                              }`}>
-                                {item.tag}
-                              </span>
-                            ) : null}
-                          </button>
-                        );
-                      })}
+                      {visibleItems.map((item) => renderModel(activeGroup, item))}
                       {hiddenCount > 0 && (
                         <button
                           type="button"
@@ -867,6 +706,7 @@ export function BotModelSelector({
                     <button
                       key={opt.id}
                       type="button"
+                      aria-pressed={selected}
                       onClick={() => onReasoningEffortChange?.(opt.id)}
                       className={`flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-left text-[12px] transition-colors ${
                         selected ? "bg-active font-medium text-fg" : "text-fg-muted hover:bg-hover/70 hover:text-fg"
@@ -908,7 +748,7 @@ export function BotModelSelector({
           {selectedDisplay.isDefault ? (
             <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-fg-faint" />
           ) : selectedDisplay.providerId ? (
-            <ProviderBrandIcon id={selectedDisplay.providerId} size={variant === "compact" ? 13 : 14} />
+            <ModelIcon name={selectedDisplay.iconName || selectedDisplay.label} fallback={selectedDisplay.providerId} size={variant === "compact" ? 13 : 14} />
           ) : null}
           <span className="truncate">
             {selectedDisplay.label}

@@ -51,7 +51,7 @@ export function ConnectingScreen({ offline, detail, onRetry, onCleanup, onLoadLo
           <div className="flex flex-wrap items-center justify-center gap-2">
             <button
               type="button"
-              className="flex items-center gap-1.5 rounded-full bg-accent px-3.5 py-1.5 text-[12.5px] font-medium text-accent-contrast hover:opacity-90"
+              className="oc-button oc-button--primary px-3.5 py-1.5 text-[12.5px]"
               onClick={onRetry}
             >
               <RefreshCw size={14} />
@@ -59,7 +59,7 @@ export function ConnectingScreen({ offline, detail, onRetry, onCleanup, onLoadLo
             </button>
             <button
               type="button"
-              className="flex items-center gap-1.5 rounded-full border border-line-strong bg-surface px-3.5 py-1.5 text-[12.5px] font-medium text-fg hover:bg-surface-hover"
+              className="oc-button oc-button--subtle px-3.5 py-1.5 text-[12.5px]"
               onClick={onCleanup}
             >
               <Trash2 size={14} />
@@ -67,7 +67,8 @@ export function ConnectingScreen({ offline, detail, onRetry, onCleanup, onLoadLo
             </button>
             <button
               type="button"
-              className="flex items-center gap-1.5 rounded-full border border-line bg-surface px-3.5 py-1.5 text-[12.5px] font-medium text-fg-muted hover:text-fg"
+              className="oc-button px-3.5 py-1.5 text-[12.5px]"
+              aria-expanded={logsOpen}
               onClick={() => void toggleLogs()}
             >
               <FileText size={14} />
@@ -76,7 +77,7 @@ export function ConnectingScreen({ offline, detail, onRetry, onCleanup, onLoadLo
           </div>
 
           {logsOpen ? (
-            <div className="mt-1 max-h-[220px] w-full max-w-[540px] overflow-auto rounded-lg border border-line bg-surface-subtle p-3 text-left font-mono text-[11px] leading-[1.6] text-fg-muted">
+            <div className="mt-1 max-h-[220px] w-full max-w-[540px] overflow-auto rounded-lg bg-subtle p-3 text-left font-mono text-[11px] leading-[1.6] text-fg-muted">
               {loadingLogs ? (
                 <span>正在读取日志...</span>
               ) : logs.length === 0 ? (

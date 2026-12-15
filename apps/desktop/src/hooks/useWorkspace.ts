@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { AddPersonalModelInput, ExpertConfig, LocalSkillView, LogicalModel, ModelPoolSnapshot, TaskModelChoice, TaskModelOption, WorktreeDiffResult } from "@myagent/protocol-sdk";
+import type { AddPersonalModelInput, UpdatePersonalModelInput, ExpertConfig, LocalSkillView, LogicalModel, ModelPoolSnapshot, TaskModelChoice, TaskModelOption, WorktreeDiffResult } from "@myagent/protocol-sdk";
 import { daemonRpc, type ConnectionState } from "../lib/daemon-rpc";
 import {
   applyTaskEvent,
@@ -110,6 +110,10 @@ export function useWorkspace(enabled: boolean) {
 
   const addPersonalModel = useCallback(async (input: AddPersonalModelInput) => {
     applyModelSnapshot(await daemonRpc.request<ModelPoolSnapshot>("models.addPersonal", input));
+  }, [applyModelSnapshot]);
+
+  const updatePersonalModel = useCallback(async (input: UpdatePersonalModelInput) => {
+    applyModelSnapshot(await daemonRpc.request<ModelPoolSnapshot>("models.updatePersonal", input));
   }, [applyModelSnapshot]);
 
   const loadRemoteModels = useCallback(async (input: Pick<AddPersonalModelInput, "providerType" | "baseUrl" | "apiKey">) => {
@@ -641,6 +645,7 @@ export function useWorkspace(enabled: boolean) {
     models,
     taskModels,
     addPersonalModel,
+    updatePersonalModel,
     loadRemoteModels,
     toggleModel,
     approvals,

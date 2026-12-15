@@ -6,6 +6,7 @@ import {
   fileBaseName,
   fileDirectory,
   filterChangeTree,
+  filterReviewFiles,
   flattenChangeTree,
   primaryFileStatus,
   statusTone,
@@ -209,5 +210,22 @@ describe("fileDirectory / fileBaseName", () => {
     expect(fileBaseName("src\\components/C.tsx")).toBe("C.tsx");
     expect(fileDirectory("README.md")).toBe("");
     expect(fileBaseName("README.md")).toBe("README.md");
+  });
+});
+
+describe("filterReviewFiles", () => {
+  const files = [
+    change("src/a.ts", { staged: true }),
+    change("src/b.ts", { staged: true, unstaged: true }),
+    change("src/c.ts", { untracked: true })
+  ];
+  const seen = new Set(["src/a.ts", "src/b.ts"]);
+  it("已审文件默认移出待审过滤，保留当前文件以便撤回标记", () => {
+    expect(filterReviewFiles(files, "unreviewed", seen, "src/b.ts").map(f => f.path)).toEqual(["src/b.ts", "src/c.ts"]);
+    expect(filterReviewFiles(files, "unreviewed", seen, null).map(f => f.path)).toEqual(["src/c.ts"]);
+  });
+  it("部分暂存同时出现在两种范围，未跟踪属于未暂存", () => {
+    expect(filterReviewFiles(files, "staged", seen, null).map(f => f.path)).toEqual(["src/a.ts", "src/b.ts"]);
+    expect(filterReviewFiles(files, "unstaged", seen, null).map(f => f.path)).toEqual(["src/b.ts", "src/c.ts"]);
   });
 });

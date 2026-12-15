@@ -1,4 +1,5 @@
 import React from "react";
+import { useDialogFocus } from "../lib/dialog-focus";
 import {
   AlertTriangle,
   Bot,
@@ -192,6 +193,11 @@ export function PluginsHarnessModal({
   const [error, setError] = React.useState<string | null>(null);
   const [showAddDialog, setShowAddDialog] = React.useState(false);
   const [showAllBuiltins, setShowAllBuiltins] = React.useState(false);
+  const dialogRef = useDialogFocus({ onClose, initialFocus: "[data-plugin-add]" });
+  const closeAdd = () => {
+    setShowAddDialog(false);
+    requestAnimationFrame(() => dialogRef.current?.querySelector<HTMLElement>("[data-plugin-add]")?.focus());
+  };
 
   const loadAll = React.useCallback(async () => {
     setLoading(true);
@@ -267,312 +273,317 @@ export function PluginsHarnessModal({
   const totalExternalCount = v2Plugins.length + plugins.length;
 
   return (
-    <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/40" onClick={onClose}>
-      <div
-        className="relative flex max-h-[min(700px,calc(100vh-72px))] w-[660px] max-w-[calc(100vw-48px)] flex-col overflow-hidden rounded-2xl border border-line bg-surface shadow-[0_24px_70px_rgba(0,0,0,0.35)]"
-        onClick={(e) => e.stopPropagation()}
-      >
-        {/* 顶部标题栏（对齐 DeepSeek Harness 插件页） */}
-        <div className="flex items-center gap-3 border-b border-line px-5 py-4">
-          <div className="min-w-0 flex-1">
-            <div className="flex items-center gap-2 text-[15px] font-semibold text-fg">
-              <Package size={16} className="text-fg-muted" />
-              <span>插件</span>
-              <span className="rounded-full bg-active px-2 py-0.5 text-[11px] font-medium text-fg-muted">
-                {localSkills.length} Skills · {totalExternalCount} 插件 · {builtinPlugins.length || 12} 内置
-              </span>
-            </div>
-            <p className="mt-0.5 text-xs text-fg-muted">安装、启用和配置插件（支持包名、GitHub 仓库链接或本地路径）</p>
-          </div>
-          <button
-            type="button"
-            className="flex h-8 items-center gap-1 rounded-lg border border-line px-2.5 text-xs text-fg-muted hover:bg-hover hover:text-fg disabled:opacity-40"
-            disabled={loading || scanning}
-            title="扫描本机已安装的 Skills 与插件目录"
-            onClick={() => void scanLocalAll()}
-          >
-            {scanning ? <Loader2 size={13} className="animate-spin" /> : <RefreshCw size={13} />}
-            <span>扫描本机</span>
-          </button>
-          <button
-            type="button"
-            className="flex items-center gap-1.5 rounded-lg bg-accent px-3 py-1.5 text-xs font-medium text-accent-contrast hover:opacity-90"
-            onClick={() => {
-              setError(null);
-              setNotice(null);
-              setShowAddDialog(true);
-            }}
-          >
-            <Plus size={14} />
-            添加插件
-          </button>
-          <button
-            type="button"
-            className="flex h-8 w-8 items-center justify-center rounded-lg text-fg-muted hover:bg-hover hover:text-fg"
-            title="关闭"
-            onClick={onClose}
-          >
-            <X size={15} />
-          </button>
-        </div>
-
-        {/* 主内容区 */}
-        <div className="min-h-0 flex-1 space-y-5 overflow-y-auto px-5 py-4">
-          {notice && (
-            <div className="flex items-center gap-2 rounded-xl border border-green/30 bg-green-bg px-3 py-2 text-xs text-green">
-              <Check size={14} className="shrink-0" />
-              <span className="flex-1">{notice}</span>
-              <button type="button" onClick={() => setNotice(null)} className="opacity-70 hover:opacity-100">
-                <X size={12} />
-              </button>
-            </div>
-          )}
-          {error && (
-            <div className="flex items-center gap-2 rounded-xl border border-red/30 bg-red/10 px-3 py-2 text-xs text-red">
-              <AlertTriangle size={14} className="shrink-0" />
-              <span className="flex-1">{error}</span>
-              <button type="button" onClick={() => setError(null)} className="opacity-70 hover:opacity-100">
-                <X size={12} />
-              </button>
-            </div>
-          )}
-
-          {/* 内置插件配置（DeepSeek Harness 万物皆可插件） */}
-          <section>
-            <div className="mb-2 flex items-center justify-between">
-              <h3 className="text-xs font-medium text-fg-muted">内置插件配置</h3>
-              {builtinPlugins.length > 4 && (
-                <button
-                  type="button"
-                  className="text-[11px] text-fg-muted hover:text-fg"
-                  onClick={() => setShowAllBuiltins((prev) => !prev)}
-                >
-                  {showAllBuiltins ? "收起" : `展开全部 (${builtinPlugins.length})`}
-                </button>
-              )}
-            </div>
-            <div className="space-y-1">
-              {visibleBuiltins.map((item) => {
-                const meta = BUILTIN_META[item.name] ?? {
-                  title: item.name,
-                  desc: `提供服务：${item.provides.join(", ") || "core"}`,
-                  icon: <Package size={15} className="text-fg-muted" />
-                };
-                return (
-                  <div
-                    key={item.name}
-                    className="flex items-center gap-3 rounded-xl px-3 py-2.5 transition-colors hover:bg-hover"
-                  >
-                    <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-active">
-                      {meta.icon}
-                    </div>
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-2">
-                        <span className="text-[13px] font-medium text-fg">{meta.title}</span>
-                        <span className="font-code text-[10px] text-fg-faint">{item.name}</span>
-                      </div>
-                      <p className="truncate text-xs text-fg-muted">{meta.desc}</p>
-                    </div>
-                    <span
-                      className={`shrink-0 rounded-full px-2 py-0.5 text-[10.5px] font-medium ${
-                        item.status === "active"
-                          ? "bg-green-bg text-green"
-                          : "bg-amber-bg text-amber"
-                      }`}
-                    >
-                      {item.status === "active" ? "运行中" : item.status}
-                    </span>
-                  </div>
-                );
-              })}
-              {builtinPlugins.length === 0 && (
-                <p className="px-3 py-2 text-xs text-fg-faint">正在读取 Harness 内置插件拓扑…</p>
-              )}
-            </div>
-          </section>
-
-          {/* 本机已安装 Skills（在输入框键入 / 即可随时召唤） */}
-          <section>
-            <div className="mb-2 flex items-center justify-between">
-              <h3 className="text-xs font-medium text-fg-muted">本机已安装 Skills（输入 / 召唤）</h3>
-              <span className="text-[11px] text-fg-faint">{localSkills.length} 项</span>
-            </div>
-            {localSkills.length === 0 ? (
-              <div className="rounded-xl border border-dashed border-line px-4 py-4 text-center text-xs text-fg-faint">
-                未在本机检测到已安装 Skill（自动扫描 ~/.agents/skills、~/.claude/skills、~/.codex/skills、~/.cursor/skills、~/.trae/skills、~/.gemini/antigravity/skills、~/.myagent/skills 等目录）
+    <>
+      <div className={showAddDialog ? "hidden" : "oc-dialog-backdrop fixed inset-0 z-[100] flex items-center justify-center"} onClick={onClose}>
+        <div
+          ref={dialogRef}
+          role="dialog"
+          aria-modal="true"
+          aria-label="插件"
+          className="oc-dialog-surface relative flex max-h-[min(700px,calc(100vh-48px))] w-[660px] max-w-[calc(100vw-32px)] flex-col overflow-hidden"
+          onClick={(e) => e.stopPropagation()}
+        >
+          {/* 顶部标题栏（对齐 DeepSeek Harness 插件页） */}
+          <div className="flex items-center gap-3 border-b border-line px-5 py-4">
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-2 text-[15px] font-semibold text-fg">
+                <Package size={16} className="text-fg-muted" />
+                <span>插件</span>
+                <span className="rounded-full bg-active px-2 py-0.5 text-[11px] font-medium text-fg-muted">
+                  {localSkills.length} Skills · {totalExternalCount} 插件 · {builtinPlugins.length || 12} 内置
+                </span>
               </div>
-            ) : (
-              <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
-                {localSkills.map((skill) => (
-                  <div
-                    key={skill.id}
-                    className="flex items-start gap-2.5 rounded-xl border border-line px-3 py-2 hover:bg-hover/40"
-                    title={skill.filePath}
-                  >
-                    <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-active text-accent">
-                      <Layers size={14} />
-                    </div>
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-1.5">
-                        <span className="truncate font-code text-[12px] font-medium text-fg">/{skill.name}</span>
-                        <span className="shrink-0 rounded-full bg-active px-1.5 py-0.5 text-[10px] text-fg-faint">
-                          {skill.sourceLabel}
-                        </span>
-                      </div>
-                      <p className="mt-0.5 line-clamp-2 text-[11px] text-fg-muted">
-                        {skill.description || skill.filePath}
-                      </p>
-                    </div>
-                  </div>
-                ))}
+              <p className="mt-0.5 text-xs text-fg-muted">安装、启用和配置插件（支持包名、GitHub 仓库链接或本地路径）</p>
+            </div>
+            <button
+              type="button"
+              className="oc-button oc-button--subtle h-8 px-2.5 text-xs"
+              disabled={loading || scanning}
+              title="扫描本机已安装的 Skills 与插件目录"
+              onClick={() => void scanLocalAll()}
+            >
+              {scanning ? <Loader2 size={13} className="animate-spin" /> : <RefreshCw size={13} />}
+              <span>扫描本机</span>
+            </button>
+            <button
+              type="button"
+              data-plugin-add
+              className="oc-button oc-button--primary px-3 py-1.5 text-xs"
+              onClick={() => {
+                setError(null);
+                setNotice(null);
+                setShowAddDialog(true);
+              }}
+            >
+              <Plus size={14} />
+              添加插件
+            </button>
+            <button
+              type="button"
+              className="oc-button oc-button--icon size-8"
+              title="关闭"
+              onClick={onClose}
+            >
+              <X size={15} />
+            </button>
+          </div>
+
+          {/* 主内容区 */}
+          <div className="min-h-0 flex-1 space-y-5 overflow-y-auto px-5 py-4">
+            {notice && (
+              <div className="flex items-center gap-2 rounded-lg bg-green-bg px-3 py-2 text-xs text-green">
+                <Check size={14} className="shrink-0" />
+                <span className="flex-1">{notice}</span>
+                <button type="button" onClick={() => setNotice(null)} className="opacity-70 hover:opacity-100">
+                  <X size={12} />
+                </button>
               </div>
             )}
-          </section>
-
-          {/* 已安装外部插件（Plugin v2 + 旧版专家技能包） */}
-          <section>
-            <div className="mb-2 flex items-center justify-between">
-              <h3 className="text-xs font-medium text-fg-muted">已安装与发现的插件</h3>
-              <span className="text-[11px] text-fg-faint">{totalExternalCount} 项</span>
-            </div>
-
-            {totalExternalCount === 0 ? (
-              <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-line px-4 py-7 text-center">
-                <Package size={22} className="mb-2 text-fg-faint" />
-                <p className="text-xs font-medium text-fg">还没有安装外部插件</p>
-                <p className="mt-1 text-[11.5px] text-fg-muted">
-                  点击右上角「添加插件」，直接输入插件名、npm 包名、GitHub 链接或本地目录即可识别安装。
-                </p>
-                <button
-                  type="button"
-                  className="mt-3 flex items-center gap-1.5 rounded-lg border border-line bg-active px-3 py-1.5 text-xs font-medium text-fg hover:bg-hover"
-                  onClick={() => setShowAddDialog(true)}
-                >
-                  <Plus size={13} />
-                  立即添加插件
+            {error && (
+              <div className="flex items-center gap-2 rounded-lg bg-red-bg px-3 py-2 text-xs text-red">
+                <AlertTriangle size={14} className="shrink-0" />
+                <span className="flex-1">{error}</span>
+                <button type="button" onClick={() => setError(null)} className="opacity-70 hover:opacity-100">
+                  <X size={12} />
                 </button>
               </div>
-            ) : (
-              <div className="space-y-1.5">
-                {v2Plugins.map((record) => {
-                  const isBusy = busyId === record.id;
+            )}
+
+            {/* 内置插件配置（DeepSeek Harness 万物皆可插件） */}
+            <section>
+              <div className="mb-2 flex items-center justify-between">
+                <h3 className="text-xs font-medium text-fg-muted">内置插件配置</h3>
+                {builtinPlugins.length > 4 && (
+                  <button
+                    type="button"
+                    className="text-[11px] text-fg-muted hover:text-fg"
+                    onClick={() => setShowAllBuiltins((prev) => !prev)}
+                  >
+                    {showAllBuiltins ? "收起" : `展开全部 (${builtinPlugins.length})`}
+                  </button>
+                )}
+              </div>
+              <div className="space-y-1">
+                {visibleBuiltins.map((item) => {
+                  const meta = BUILTIN_META[item.name] ?? {
+                    title: item.name,
+                    desc: `提供服务：${item.provides.join(", ") || "core"}`,
+                    icon: <Package size={15} className="text-fg-muted" />
+                  };
                   return (
                     <div
-                      key={record.id}
-                      className="flex items-center gap-3 rounded-xl border border-line px-3 py-2.5 hover:bg-hover/50"
+                      key={item.name}
+                      className="flex items-center gap-3 rounded-xl px-3 py-2.5 transition-colors hover:bg-hover"
                     >
-                      <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-active text-fg-muted">
-                        <Box size={15} />
+                      <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-active">
+                        {meta.icon}
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-2">
+                          <span className="text-[13px] font-medium text-fg">{meta.title}</span>
+                          <span className="font-code text-[10px] text-fg-faint">{item.name}</span>
+                        </div>
+                        <p className="truncate text-xs text-fg-muted">{meta.desc}</p>
+                      </div>
+                      <span
+                        className={`shrink-0 rounded-full px-2 py-0.5 text-[10.5px] font-medium ${
+                          item.status === "active"
+                            ? "bg-green-bg text-green"
+                            : "bg-amber-bg text-amber"
+                        }`}
+                      >
+                        {item.status === "active" ? "运行中" : item.status}
+                      </span>
+                    </div>
+                  );
+                })}
+                {builtinPlugins.length === 0 && (
+                  <p className="px-3 py-2 text-xs text-fg-faint">正在读取 Harness 内置插件拓扑…</p>
+                )}
+              </div>
+            </section>
+
+            {/* 本机已安装 Skills（在输入框键入 / 即可随时召唤） */}
+            <section>
+              <div className="mb-2 flex items-center justify-between">
+                <h3 className="text-xs font-medium text-fg-muted">本机已安装 Skills（输入 / 召唤）</h3>
+                <span className="text-[11px] text-fg-faint">{localSkills.length} 项</span>
+              </div>
+              {localSkills.length === 0 ? (
+                <div className="rounded-lg bg-subtle/40 px-4 py-4 text-center text-xs text-fg-faint">
+                  未在本机检测到已安装 Skill（自动扫描 ~/.agents/skills、~/.claude/skills、~/.codex/skills、~/.cursor/skills、~/.trae/skills、~/.gemini/antigravity/skills、~/.myagent/skills 等目录）
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                  {localSkills.map((skill) => (
+                    <div
+                      key={skill.id}
+                      className="flex items-start gap-2.5 px-2 py-2"
+                      title={skill.filePath}
+                    >
+                      <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-active text-accent">
+                        <Layers size={14} />
                       </div>
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center gap-1.5">
-                          <span className="truncate text-[13px] font-medium text-fg">{record.name}</span>
-                          <span className="rounded-full bg-active px-1.5 py-0.5 text-[10px] text-fg-muted">
-                            v{record.version}
+                          <span className="truncate font-code text-[12px] font-medium text-fg">/{skill.name}</span>
+                          <span className="shrink-0 rounded-full bg-active px-1.5 py-0.5 text-[10px] text-fg-faint">
+                            {skill.sourceLabel}
                           </span>
-                          {record.kinds.slice(0, 2).map((kind) => (
-                            <span key={kind} className="rounded-full bg-active px-1.5 py-0.5 text-[10px] text-fg-faint">
-                              {kind}
+                        </div>
+                        <p className="mt-0.5 line-clamp-2 text-[11px] text-fg-muted">
+                          {skill.description || skill.filePath}
+                        </p>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+
+            {/* 已安装外部插件（Plugin v2 + 旧版专家技能包） */}
+            <section>
+              <div className="mb-2 flex items-center justify-between">
+                <h3 className="text-xs font-medium text-fg-muted">已安装与发现的插件</h3>
+                <span className="text-[11px] text-fg-faint">{totalExternalCount} 项</span>
+              </div>
+
+              {totalExternalCount === 0 ? (
+                <div className="flex flex-col items-center justify-center rounded-lg bg-subtle/40 px-4 py-7 text-center">
+                  <Package size={22} className="mb-2 text-fg-faint" />
+                  <p className="text-xs font-medium text-fg">还没有安装外部插件</p>
+                  <p className="mt-1 text-[11.5px] text-fg-muted">
+                    点击右上角「添加插件」，直接输入插件名、npm 包名、GitHub 链接或本地目录即可识别安装。
+                  </p>
+                  <button
+                    type="button"
+                    className="oc-button oc-button--subtle mt-3 px-3 py-1.5 text-xs"
+                    onClick={() => setShowAddDialog(true)}
+                  >
+                    <Plus size={13} />
+                    立即添加插件
+                  </button>
+                </div>
+              ) : (
+                <div className="space-y-1.5">
+                  {v2Plugins.map((record) => {
+                    const isBusy = busyId === record.id;
+                    return (
+                      <div
+                        key={record.id}
+                        className="flex items-center gap-3 border-b border-line px-2 py-2.5 last:border-b-0"
+                      >
+                        <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-active text-fg-muted">
+                          <Box size={15} />
+                        </div>
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5">
+                            <span className="truncate text-[13px] font-medium text-fg">{record.name}</span>
+                            <span className="rounded-full bg-active px-1.5 py-0.5 text-[10px] text-fg-muted">
+                              v{record.version}
                             </span>
-                          ))}
+                            {record.kinds.slice(0, 2).map((kind) => (
+                              <span key={kind} className="rounded-full bg-active px-1.5 py-0.5 text-[10px] text-fg-faint">
+                                {kind}
+                              </span>
+                            ))}
+                          </div>
+                          <p className="truncate text-xs text-fg-muted">
+                            {record.manifest.description || record.source.packageName || record.source.root || record.id}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={record.enabled}
+                          disabled={isBusy}
+                          title={record.enabled ? "停用插件" : "启用插件"}
+                          onClick={() => void toggleV2Plugin(record)}
+                          className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full transition-colors disabled:opacity-40 ${
+                            record.enabled ? "bg-accent" : "bg-active"
+                          }`}
+                        >
+                          <span
+                            className={`inline-block h-3.5 w-3.5 rounded-full bg-white transition-transform ${
+                              record.enabled ? "translate-x-[18px]" : "translate-x-[3px]"
+                            }`}
+                          />
+                        </button>
+                        <button
+                          type="button"
+                          className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-fg-muted hover:bg-hover hover:text-red disabled:opacity-40"
+                          disabled={isBusy}
+                          title="卸载插件"
+                          onClick={() => void uninstallV2Plugin(record)}
+                        >
+                          {isBusy ? <Loader2 size={13} className="animate-spin" /> : <Trash2 size={13} />}
+                        </button>
+                      </div>
+                    );
+                  })}
+
+                  {plugins.map((p) => (
+                    <div
+                      key={`legacy:${p.id}`}
+                      className="flex items-center gap-3 border-b border-line px-2 py-2.5 last:border-b-0"
+                    >
+                      <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-active text-amber-400">
+                        <Package size={15} />
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5">
+                          <span className="truncate text-[13px] font-medium text-fg">{p.name}</span>
+                          <span className="rounded-full bg-active px-1.5 py-0.5 text-[10px] text-fg-muted">
+                            v{p.version}
+                          </span>
+                          <span className="rounded-full bg-active px-1.5 py-0.5 text-[10px] text-fg-faint">
+                            专家包
+                          </span>
                         </div>
                         <p className="truncate text-xs text-fg-muted">
-                          {record.manifest.description || record.source.packageName || record.source.root || record.id}
+                          {p.description || `专家：${p.expertIds.join(", ") || "无"}`}
                         </p>
                       </div>
                       <button
                         type="button"
-                        role="switch"
-                        aria-checked={record.enabled}
-                        disabled={isBusy}
-                        title={record.enabled ? "停用插件" : "启用插件"}
-                        onClick={() => void toggleV2Plugin(record)}
-                        className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full transition-colors disabled:opacity-40 ${
-                          record.enabled ? "bg-accent" : "bg-active border border-line-strong"
-                        }`}
-                      >
-                        <span
-                          className={`inline-block h-3.5 w-3.5 rounded-full bg-white shadow transition-transform ${
-                            record.enabled ? "translate-x-[18px]" : "translate-x-[3px]"
-                          }`}
-                        />
-                      </button>
-                      <button
-                        type="button"
                         className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-fg-muted hover:bg-hover hover:text-red disabled:opacity-40"
-                        disabled={isBusy}
+                        disabled={busyId === p.id}
                         title="卸载插件"
-                        onClick={() => void uninstallV2Plugin(record)}
+                        onClick={async () => {
+                          setBusyId(p.id);
+                          setError(null);
+                          try {
+                            await onUninstallLegacy(p.id);
+                            setNotice(`已卸载专家包 ${p.name}`);
+                          } catch (err) {
+                            setError(err instanceof Error ? err.message : String(err));
+                          } finally {
+                            setBusyId(null);
+                          }
+                        }}
                       >
-                        {isBusy ? <Loader2 size={13} className="animate-spin" /> : <Trash2 size={13} />}
+                        {busyId === p.id ? <Loader2 size={13} className="animate-spin" /> : <Trash2 size={13} />}
                       </button>
                     </div>
-                  );
-                })}
-
-                {plugins.map((p) => (
-                  <div
-                    key={`legacy:${p.id}`}
-                    className="flex items-center gap-3 rounded-xl border border-line px-3 py-2.5 hover:bg-hover/50"
-                  >
-                    <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-active text-amber-400">
-                      <Package size={15} />
-                    </div>
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-1.5">
-                        <span className="truncate text-[13px] font-medium text-fg">{p.name}</span>
-                        <span className="rounded-full bg-active px-1.5 py-0.5 text-[10px] text-fg-muted">
-                          v{p.version}
-                        </span>
-                        <span className="rounded-full bg-active px-1.5 py-0.5 text-[10px] text-fg-faint">
-                          专家包
-                        </span>
-                      </div>
-                      <p className="truncate text-xs text-fg-muted">
-                        {p.description || `专家：${p.expertIds.join(", ") || "无"}`}
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-fg-muted hover:bg-hover hover:text-red disabled:opacity-40"
-                      disabled={busyId === p.id}
-                      title="卸载插件"
-                      onClick={async () => {
-                        setBusyId(p.id);
-                        setError(null);
-                        try {
-                          await onUninstallLegacy(p.id);
-                          setNotice(`已卸载专家包 ${p.name}`);
-                        } catch (err) {
-                          setError(err instanceof Error ? err.message : String(err));
-                        } finally {
-                          setBusyId(null);
-                        }
-                      }}
-                    >
-                      {busyId === p.id ? <Loader2 size={13} className="animate-spin" /> : <Trash2 size={13} />}
-                    </button>
-                  </div>
-                ))}
-              </div>
-            )}
-          </section>
+                  ))}
+                </div>
+              )}
+            </section>
+          </div>
         </div>
-
-        {/* 二级弹窗：「添加插件」（复刻 DeepSeek Harness 图二 + 自动识别候选列表点击安装） */}
-        {showAddDialog && (
-          <AddPluginDialog
-            onClose={() => setShowAddDialog(false)}
-            onInstallLegacy={onInstallLegacy}
-            onInstalled={async (installedLabel) => {
-              setShowAddDialog(false);
-              setNotice(`已安装「${installedLabel}」，可在下方列表中启用或管理`);
-              await loadAll();
-            }}
-          />
-        )}
       </div>
-    </div>
+      {showAddDialog && (
+        <AddPluginDialog
+          onClose={closeAdd}
+          onInstallLegacy={onInstallLegacy}
+          onInstalled={async (installedLabel) => {
+            closeAdd();
+            setNotice(`已安装「${installedLabel}」，可在下方列表中启用或管理`);
+            await loadAll();
+          }}
+        />
+      )}
+    </>
   );
 }
 
@@ -593,6 +604,8 @@ function AddPluginDialog({
   const [selectedId, setSelectedId] = React.useState<string | null>(null);
   const [hint, setHint] = React.useState<string | null>(null);
   const [installingId, setInstallingId] = React.useState<string | null>(null);
+  const close = () => { if (!installingId) onClose(); };
+  const dialogRef = useDialogFocus({ onClose: close, initialFocus: "input" });
   const [error, setError] = React.useState<string | null>(null);
 
   const runResolve = React.useCallback(async (query: string, reg: string) => {
@@ -689,19 +702,24 @@ function AddPluginDialog({
 
   return (
     <div
-      className="fixed inset-0 z-[110] flex items-center justify-center bg-black/50"
-      onClick={onClose}
+      className="oc-dialog-backdrop fixed inset-0 z-[110] flex items-center justify-center"
+      onClick={close}
     >
       <div
-        className="flex max-h-[min(620px,calc(100vh-80px))] w-[500px] max-w-[calc(100vw-48px)] flex-col overflow-hidden rounded-2xl border border-line-strong bg-surface p-5 shadow-[0_24px_70px_rgba(0,0,0,0.45)]"
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="add-plugin-title"
+        className="oc-dialog-surface max-h-[min(620px,calc(100vh-48px))] w-[500px] max-w-[calc(100vw-32px)] overflow-y-auto p-5"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center justify-between">
-          <h2 className="text-[15px] font-semibold text-fg">添加插件</h2>
+          <h2 id="add-plugin-title" className="text-[15px] font-semibold text-fg">添加插件</h2>
           <button
             type="button"
-            className="flex h-7 w-7 items-center justify-center rounded-lg text-fg-muted hover:bg-hover hover:text-fg"
-            onClick={onClose}
+            className="oc-button oc-button--icon size-7"
+            disabled={Boolean(installingId)}
+            onClick={close}
             title="关闭"
           >
             <X size={15} />
@@ -715,8 +733,8 @@ function AddPluginDialog({
         {/* 智能识别输入框 */}
         <div className="relative mt-3">
           <input
-            autoFocus
-            className="w-full rounded-xl border border-line-strong bg-active/60 px-3.5 py-2.5 pr-9 text-[13px] text-fg outline-none transition-colors focus:border-accent"
+            aria-label="插件包名、链接或路径"
+            className="oc-field w-full px-3.5 py-2.5 pe-9 text-[13px]"
             placeholder="例如 dsh-plugin-whale-pet 或 https://github.com/owner/repo"
             value={input}
             onChange={(e) => setInput(e.target.value)}
@@ -748,7 +766,7 @@ function AddPluginDialog({
           <label className="flex items-center gap-1.5 text-xs text-fg-muted">
             <span>安装源</span>
             <select
-              className="rounded-lg border border-line-strong bg-active px-2 py-1 text-xs text-fg outline-none focus:border-accent"
+              className="oc-field px-2 py-1 text-xs"
               value={registry}
               onChange={(e) => setRegistry(e.target.value)}
             >
@@ -762,12 +780,12 @@ function AddPluginDialog({
         </div>
 
         {showExamples && (
-          <div className="mt-2 flex flex-wrap gap-1.5 rounded-xl border border-line bg-active/40 p-2.5">
+          <div className="mt-2 flex flex-wrap gap-1.5 rounded-lg bg-subtle p-2.5">
             {INSTALL_EXAMPLES.map((ex) => (
               <button
                 key={ex.label}
                 type="button"
-                className="rounded-lg border border-line bg-surface px-2 py-1 text-[11px] text-fg-muted hover:border-accent hover:text-fg"
+                className="oc-button oc-button--compact px-2 py-1 text-[11px]"
                 onClick={() => setInput(ex.value)}
               >
                 <span className="font-medium text-fg">{ex.label}：</span>
@@ -789,15 +807,19 @@ function AddPluginDialog({
                     <div
                       key={candidate.id}
                       role="button"
+                      aria-pressed={isSelected}
                       tabIndex={0}
                       onClick={() => setSelectedId(candidate.id)}
                       onKeyDown={(e) => {
-                        if (e.key === "Enter" || e.key === " ") setSelectedId(candidate.id);
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          setSelectedId(candidate.id);
+                        }
                       }}
-                      className={`flex cursor-pointer items-center gap-2.5 rounded-xl border px-3 py-2.5 transition-colors ${
+                      className={`flex cursor-pointer items-center gap-2.5 rounded-lg px-3 py-2.5 transition-colors ${
                         isSelected
-                          ? "border-accent bg-accent/10"
-                          : "border-line bg-active/30 hover:border-line-strong hover:bg-hover"
+                          ? "bg-active text-fg"
+                          : "bg-subtle/50 hover:bg-hover"
                       }`}
                     >
                       <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-active">
@@ -836,7 +858,7 @@ function AddPluginDialog({
               </div>
             )}
             {hint && candidates.length === 0 && (
-              <p className="rounded-xl border border-line bg-active/40 px-3 py-2.5 text-xs text-fg-muted">{hint}</p>
+              <p className="rounded-lg bg-subtle px-3 py-2.5 text-xs text-fg-muted">{hint}</p>
             )}
           </div>
         )}
@@ -865,7 +887,7 @@ function AddPluginDialog({
           type="button"
           disabled={!selectedCandidate || Boolean(installingId) || resolving}
           onClick={() => selectedCandidate && void installCandidate(selectedCandidate)}
-          className="mt-3.5 flex w-full items-center justify-center gap-2 rounded-xl bg-accent py-2.5 text-[13px] font-medium text-accent-contrast transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
+          className="oc-button oc-button--primary mt-3.5 w-full py-2.5 text-[13px]"
         >
           {installingId ? (
             <>

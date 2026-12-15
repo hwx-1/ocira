@@ -221,7 +221,7 @@ export function TaskNodeDetailDrawer({
 
         {/* 认领任务指令与验收标准：属于任务结论，完整展示，只做 Markdown 排版 */}
         {instruction && (
-          <section className="border-t border-line pt-4">
+          <section className="pt-1">
             <div className="mb-1.5 text-[11.5px] font-medium text-fg-faint">认领任务说明</div>
             <div className="text-[12.5px] leading-[1.7] break-words text-fg">
               <Markdown text={instruction} />
@@ -231,7 +231,7 @@ export function TaskNodeDetailDrawer({
 
         {/* 上下游依赖链 */}
         {(item.dependsOn.length > 0 || item.dependents.length > 0) && (
-          <section className="space-y-3 border-t border-line pt-4">
+          <section className="space-y-3 pt-1">
             {item.dependsOn.length > 0 && (
               <div>
                 <div className="mb-1.5 flex items-center gap-1 text-[11.5px] font-medium text-fg-faint">
@@ -350,7 +350,7 @@ export function TaskNodeDetailDrawer({
         )}
 
         {/* 实时执行步骤：默认收成一行（最新步骤 + 总数），按需展开完整轨迹 */}
-        <section className="border-t border-line pt-4">
+        <section className="pt-1">
           {node.phases.length === 0 ? (
             <>
               <div className="mb-2 flex items-center justify-between">
@@ -423,7 +423,7 @@ export function TaskNodeDetailDrawer({
 
         {/* 思考过程 */}
         {node.thinking.trim() && (
-          <section className="border-t border-line pt-4">
+          <section className="pt-1">
             <div className="mb-1.5 flex items-center gap-1 text-[11.5px] font-medium text-fg-faint">
               <Brain size={11} />
               <span>思考过程</span>
@@ -435,7 +435,7 @@ export function TaskNodeDetailDrawer({
         )}
 
         {/* 执行输出 */}
-        <section className="border-t border-line pt-4">
+        <section className="pt-1">
           <div className="mb-1.5 flex items-center gap-1.5">
             <span className="flex items-center gap-1 text-[11.5px] font-medium text-fg-faint">
               <Terminal size={11} />

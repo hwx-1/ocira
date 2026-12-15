@@ -163,7 +163,7 @@ export function WorktreesView({
         <GitBranch size={15} className="text-fg-muted" />
         <span className="text-sm font-medium text-fg">并行工作树</span>
         <select
-          className="rounded border border-line bg-surface px-2 py-1 text-xs text-fg"
+          className="oc-field max-w-full px-2 py-1 text-xs"
           value={filter}
           onChange={(e) => setFilter(e.target.value)}
           title="按项目筛选"
@@ -183,24 +183,26 @@ export function WorktreesView({
 
       <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-auto p-3">
         <section className="py-1">
-          <div className="mb-2 flex items-center gap-2">
+          <div className="mb-2 flex flex-wrap items-center gap-1.5">
             <button
               type="button"
-              className={`rounded px-2 py-1 text-xs ${mode === "instructions" ? "bg-active text-fg" : "text-fg-muted hover:bg-hover"}`}
+              className="oc-button oc-button--compact px-2 text-xs"
+              aria-pressed={mode === "instructions"}
               onClick={() => setMode("instructions")}
             >
               多指令并行
             </button>
             <button
               type="button"
-              className={`rounded px-2 py-1 text-xs ${mode === "models" ? "bg-active text-fg" : "text-fg-muted hover:bg-hover"}`}
+              className="oc-button oc-button--compact px-2 text-xs"
+              aria-pressed={mode === "models"}
               onClick={() => setMode("models")}
             >
               同需求多模型对比
             </button>
             <div className="flex-1" />
             <select
-              className="rounded border border-line bg-surface px-2 py-1 text-xs text-fg"
+              className="oc-field max-w-full px-2 py-1 text-xs"
               value={project}
               onChange={(e) => setProject(e.target.value)}
               title="工作树所在项目（必须是 Git 仓库）"
@@ -213,7 +215,7 @@ export function WorktreesView({
               ))}
             </select>
             <select
-              className="rounded border border-line bg-surface px-2 py-1 text-xs text-fg"
+              className="oc-field max-w-full px-2 py-1 text-xs"
               value={expertId}
               onChange={(e) => setExpertId(e.target.value)}
               title="专家（留空由主控规划）"
@@ -228,7 +230,7 @@ export function WorktreesView({
           </div>
 
           <textarea
-            className="h-24 w-full resize-y rounded border border-line bg-surface p-2 text-xs text-fg outline-none focus:border-amber-border"
+            className="oc-field h-24 w-full resize-y p-2 text-xs"
             value={text}
             onChange={(e) => setText(e.target.value)}
             placeholder={
@@ -249,7 +251,8 @@ export function WorktreesView({
                     <button
                       key={model.id}
                       type="button"
-                      className={`rounded border px-2 py-1 text-xs ${on ? "border-amber-border bg-amber-bg text-amber" : "border-line text-fg-muted hover:bg-hover"}`}
+                      className="oc-button oc-button--compact px-2 text-xs"
+                      aria-pressed={on}
                       onClick={() => setModelIds((prev) => (on ? prev.filter((id) => id !== model.id) : [...prev, model.id]))}
                       title={taskModelName(model)}
                     >
@@ -264,7 +267,7 @@ export function WorktreesView({
           <div className="mt-2 flex items-center gap-2">
             <button
               type="button"
-              className="flex items-center gap-1 rounded bg-amber-bg px-3 py-1 text-xs text-amber disabled:opacity-50"
+              className="oc-button oc-button--primary gap-1 px-3 text-xs"
               onClick={() => void dispatch()}
               disabled={!connected || dispatching || jobs.length === 0}
             >
@@ -276,7 +279,7 @@ export function WorktreesView({
           </div>
         </section>
 
-        <section className="flex flex-col gap-2">
+        <section className="flex flex-col divide-y divide-line">
           {visible.length === 0 ? (
             <div className="py-8 text-center text-xs text-fg-muted">
               还没有隔离工作树。上面填指令后点「并行派发」，每个任务都会拿到独立分支。
@@ -288,7 +291,7 @@ export function WorktreesView({
               const active = task.status === "running" || task.status === "queued";
               const state = task.worktreeState ?? worktree?.state ?? "active";
               return (
-                <div key={task.id} className="border-b border-line py-3 last:border-b-0">
+                <div key={task.id} className="py-2.5">
                   <div className="flex items-center gap-2">
                     <span className="font-code text-xs text-fg">{task.branchName ?? worktree?.branch ?? "（无分支）"}</span>
                     <span className={`rounded px-1.5 py-0.5 text-[11px] ${STATUS_CLASS[task.status]}`}>

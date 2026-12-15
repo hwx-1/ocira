@@ -48,17 +48,17 @@ const ORIGIN_LABEL: Record<LocalDiscoveredModel["origin"], string> = {
 };
 
 const CHIP_BASE = "inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10.5px] font-medium leading-none";
-const CHIP_GRAY = `${CHIP_BASE} bg-surface text-fg-muted border border-line`;
-const CHIP_GREEN = `${CHIP_BASE} bg-green/10 text-green border border-green/25`;
-const CHIP_AMBER = `${CHIP_BASE} bg-amber/10 text-amber border border-amber/25`;
-const CHIP_BLUE = `${CHIP_BASE} bg-accent/10 text-accent border border-accent/25`;
+const CHIP_GRAY = `${CHIP_BASE} bg-subtle text-fg-muted`;
+const CHIP_GREEN = `${CHIP_BASE} bg-green-bg text-green`;
+const CHIP_AMBER = `${CHIP_BASE} bg-amber-bg text-amber`;
+const CHIP_BLUE = `${CHIP_BASE} bg-active text-fg`;
 
 const BTN_SM =
-  "inline-flex items-center gap-1 rounded-md border border-line bg-bg px-2 py-1 text-[11.5px] text-fg transition hover:bg-surface disabled:opacity-50";
+  "oc-button oc-button--subtle oc-button--compact px-2 py-1 text-[11.5px]";
 const BTN_PRIMARY_SM =
   "inline-flex items-center gap-1 rounded-md bg-fg px-2 py-1 text-[11.5px] font-medium text-bg transition hover:opacity-90 disabled:opacity-50";
 const BTN_IMPORTED_SM =
-  "inline-flex items-center gap-1 rounded-md border border-green/30 bg-green/10 px-2 py-1 text-[11.5px] font-medium text-green transition hover:border-red/35 hover:bg-red/10 hover:text-red disabled:opacity-50";
+  "oc-button oc-button--compact bg-green-bg px-2 py-1 text-[11.5px] text-green hover:bg-red-bg hover:text-red";
 
 function CategoryIcon({ category }: { category?: LocalAppCategory }) {
   if (category === "editor") return <Code2 size={14} className="shrink-0 text-fg-muted" />;
@@ -226,7 +226,7 @@ export function LocalAppsImportPanel({
             className={`rounded-full px-2.5 py-1 text-[11px] transition ${
               filter === id
                 ? "bg-fg font-medium text-bg"
-                : "border border-line bg-surface text-fg-muted hover:text-fg"
+                : "bg-subtle text-fg-muted hover:text-fg"
             }`}
           >
             {label}
@@ -247,7 +247,7 @@ export function LocalAppsImportPanel({
 
       {/* 已安装应用列表 */}
       {installedAgents.length === 0 && scan && (
-        <div className="rounded-lg border border-line bg-surface px-3 py-4 text-center text-xs text-fg-faint">
+        <div className="rounded-lg bg-subtle px-3 py-4 text-center text-xs text-fg-muted">
           当前分类下未检测到已安装的本机 AI 应用。
         </div>
       )}
@@ -262,7 +262,7 @@ export function LocalAppsImportPanel({
           const importedInApp = models.filter((m) => m.imported).length + Number(hasDefaultImported);
 
           return (
-            <div key={agent.kind} className="overflow-hidden rounded-lg border border-line bg-bg">
+            <div key={agent.kind} className="overflow-hidden border-b border-line last:border-b-0">
               {/* 应用头部 */}
               <div className="flex items-start justify-between gap-2 px-3 py-2.5">
                 <button
@@ -330,7 +330,7 @@ export function LocalAppsImportPanel({
 
               {/* 展开的模型列表 */}
               {isOpen && (
-                <div className="border-t border-line bg-surface/50 px-3 py-2">
+                <div className="bg-subtle/40 px-3 py-2">
                   {models.length > 0 ? (
                     <div className="flex flex-col divide-y divide-line">
                       {models.map((model) => {
@@ -428,7 +428,7 @@ export function LocalAppsImportPanel({
 
       {/* 折叠的未安装应用列表 */}
       {uninstalledAgents.length > 0 && (
-        <div className="rounded-lg border border-line bg-surface/40">
+        <div className="rounded-lg bg-subtle/30">
           <button
             type="button"
             className="flex w-full items-center justify-between px-3 py-2 text-xs text-fg-muted hover:text-fg"
@@ -444,7 +444,7 @@ export function LocalAppsImportPanel({
               {uninstalledAgents.map((agent) => (
                 <div
                   key={agent.kind}
-                  className="flex items-center gap-1.5 rounded border border-line/70 bg-bg px-2 py-1.5 text-[11.5px] text-fg-muted"
+                  className="flex items-center gap-1.5 rounded bg-subtle px-2 py-1.5 text-[11.5px] text-fg-muted"
                 >
                   <CategoryIcon category={agent.category} />
                   <span className="truncate">{agent.label}</span>

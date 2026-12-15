@@ -1,12 +1,9 @@
 import { useEffect, useState } from "react";
+import { isImageAttachment, type AttachmentDisplay } from "./document-attachments";
 import { daemonRpc } from "./daemon-rpc";
 
-export interface AttachmentPreview {
-  id: string;
-  name: string;
-  mimeType?: string;
-  size?: number;
-  dataUrl: string;
+export interface AttachmentPreview extends AttachmentDisplay {
+  dataUrl?: string;
 }
 
 const cache = new Map<string, AttachmentPreview>();
@@ -18,12 +15,12 @@ function notify() {
 }
 
 /** 发送消息前把本地已有 dataURL 写入缓存，避免发送后缩略图闪烁或短暂消失 */
-export function seedAttachmentPreviews(items: Array<{ id: string; name: string; dataURL?: string; dataUrl?: string }>) {
+export function seedAttachmentPreviews(items: Array<AttachmentPreview & { dataURL?: string }>) {
   let changed = false;
-  for (const item of items) {
-    const url = item.dataUrl || item.dataURL;
-    if (!item.id || !url) continue;
-    cache.set(item.id, { id: item.id, name: item.name || item.id, dataUrl: url });
+  for (const { dataURL, ...item } of items) {
+    const url = item.dataUrl || dataURL;
+    if (!item.id || (!url && !item.mimeType)) continue;
+    cache.set(item.id, { ...item, name: item.name || item.id, dataUrl: url });
     changed = true;
   }
   if (changed) notify();
@@ -49,27 +46,29 @@ export function useAttachmentPreviews(ids: string[]): Record<string, AttachmentP
     if (missing.length === 0) return;
 
     for (const id of missing) pending.add(id);
-    let cancelled = false;
-    daemonRpc
-      .request<AttachmentPreview[]>("attachment.get", { ids: missing })
-      .then((list) => {
-        if (Array.isArray(list)) {
-          for (const item of list) {
-            if (item?.id && item?.dataUrl) {
-              cache.set(item.id, item);
+    void (async () => {
+      try {
+        // 老引擎可能忽略 metadataOnly 并返回内容，此时也不缓存文档字节。
+        for (let from = 0; from < missing.length; from += 20) {
+          const list = await daemonRpc.request<AttachmentPreview[]>("attachment.get", { ids: missing.slice(from, from + 20), metadataOnly: true });
+          if (!Array.isArray(list)) continue;
+          for (const { dataUrl, ...item } of list) {
+            if (!item.id) continue;
+            const image = isImageAttachment({ ...item, dataURL: dataUrl });
+            if (!image || dataUrl) cache.set(item.id, { ...item, dataUrl: image ? dataUrl : undefined });
+            else {
+              const imageData = await daemonRpc.request<AttachmentPreview[]>("attachment.get", { ids: [item.id] }).catch(() => []);
+              cache.set(item.id, { ...item, dataUrl: imageData?.[0]?.dataUrl });
             }
+            notify();
           }
         }
-      })
-      .catch(() => undefined)
-      .finally(() => {
+      } catch {
+        // 历史中的本地附件可能已被清理。
+      } finally {
         for (const id of missing) pending.delete(id);
-        if (!cancelled) notify();
-      });
-
-    return () => {
-      cancelled = true;
-    };
+      }
+    })();
   }, [key]);
 
   const result: Record<string, AttachmentPreview> = {};

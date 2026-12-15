@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   Check, Copy, ExternalLink, FileText, FileType2, ImageOff, Images, Loader2, X
 } from "lucide-react";
+import { useDialogFocus } from "../../lib/dialog-focus";
 import { daemonRpc } from "../../lib/daemon-rpc";
 import { useAssetPreview } from "../../lib/asset-preview-cache";
 import { loadPrefs } from "../../lib/prefs";
@@ -195,11 +196,11 @@ function AssetCard({
 
   if (variant === "row") {
     return (
-      <div className="group/asset flex min-w-0 items-center gap-2 rounded-lg border border-line/70 bg-subtle/50 px-2 py-1.5">
+      <div className="group/asset flex min-w-0 items-center gap-2 rounded-lg bg-subtle px-2 py-1.5">
         {isImage ? (
           <button
             type="button"
-            className="flex h-9 w-9 shrink-0 cursor-zoom-in items-center justify-center overflow-hidden rounded-md bg-surface/70 ring-1 ring-line/60"
+            className="flex h-9 w-9 shrink-0 cursor-zoom-in items-center justify-center overflow-hidden rounded-md bg-surface/70"
             title={dataUrl ? "点击查看大图" : absPath ? (tooBigForAuto ? AUTO_PREVIEW_HINT : "加载预览") : "未绑定项目目录，无法预览"}
             onClick={requestPreview}
           >
@@ -212,7 +213,7 @@ function AssetCard({
             )}
           </button>
         ) : (
-          <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-md bg-surface/70 ring-1 ring-line/60">
+          <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-md bg-surface/70">
             <KindIcon kind={asset.kind} size={14} />
           </span>
         )}
@@ -252,7 +253,7 @@ function AssetCard({
   }
 
   return (
-    <div className="group/asset flex min-w-0 flex-col overflow-hidden rounded-xl border border-line/70 bg-subtle/50">
+    <div className="group/asset flex min-w-0 flex-col overflow-hidden rounded-xl bg-subtle">
       {isImage && (
         <div className="relative flex h-[132px] items-center justify-center bg-surface/60">
           {dataUrl ? (
@@ -331,18 +332,14 @@ function AssetLightbox({
   dataUrl: string;
   onClose: () => void;
 }) {
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
+  const panelRef = useDialogFocus({ onClose, initialFocus: "button" });
 
   return (
     <div
       className="fixed inset-0 z-[120] flex flex-col items-center justify-center gap-3 bg-black/70 p-6"
+      ref={panelRef}
       role="dialog"
+      aria-modal="true"
       aria-label={name}
       onClick={onClose}
     >

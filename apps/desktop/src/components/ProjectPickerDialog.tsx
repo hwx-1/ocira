@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from "react";
 import { Folder, FolderOpen, Loader2, X } from "lucide-react";
 import { canPickFolder, pickFolder } from "../lib/folder-picker";
 import { t } from "../lib/i18n";
+import { useDialogFocus } from "../lib/dialog-focus";
 import { baseName } from "../lib/workspace-types";
 
 export interface ProjectPickerDialogProps {
@@ -30,8 +31,12 @@ export function ProjectPickerDialog({
   const [nameTouched, setNameTouched] = useState(false);
   const [picking, setPicking] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
-  const nameRef = useRef<HTMLInputElement>(null);
   const pathRef = useRef<HTMLInputElement>(null);
+  const dialogRef = useDialogFocus({
+    enabled: open,
+    onClose: () => { if (!busy && !picking) onClose(); },
+    initialFocus: canPickFolder ? "#project-dialog-name" : "[data-project-path]"
+  });
 
   useEffect(() => {
     if (!open) return;
@@ -40,25 +45,7 @@ export function ProjectPickerDialog({
     setNameTouched(false);
     setPicking(false);
     setLocalError(null);
-    const timer = window.setTimeout(() => {
-      if (canPickFolder) nameRef.current?.focus();
-      else pathRef.current?.focus();
-    }, 30);
-    return () => window.clearTimeout(timer);
   }, [open]);
-
-  useEffect(() => {
-    if (!open || busy) return;
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        event.stopPropagation();
-        onClose();
-      }
-    };
-    window.addEventListener("keydown", onKey, true);
-    return () => window.removeEventListener("keydown", onKey, true);
-  }, [open, busy, onClose]);
 
   if (!open) return null;
 
@@ -107,17 +94,18 @@ export function ProjectPickerDialog({
 
   return (
     <div
-      className="fixed inset-0 z-[90] flex items-center justify-center bg-black/35 p-5"
+      className="oc-dialog-backdrop fixed inset-0 z-[90] flex items-center justify-center p-5"
       role="presentation"
       onMouseDown={(event) => {
-        if (event.target === event.currentTarget && !busy) onClose();
+        if (event.target === event.currentTarget && !busy && !picking) onClose();
       }}
     >
       <div
+        ref={dialogRef}
         role="dialog"
         aria-modal="true"
         aria-labelledby="project-dialog-title"
-        className="flex max-h-[90vh] w-[560px] max-w-full select-text flex-col overflow-hidden rounded-[18px] border border-line bg-surface shadow-[0_24px_80px_rgba(0,0,0,0.22)]"
+        className="oc-dialog-surface flex max-h-[90vh] w-[560px] max-w-full select-text flex-col overflow-hidden"
       >
         <div className="flex items-start justify-between px-6 pt-5 pb-1">
           <h2 id="project-dialog-title" className="m-0 text-[17px] font-semibold tracking-[-0.01em] text-fg">
@@ -128,7 +116,7 @@ export function ProjectPickerDialog({
             className="-mr-1.5 -mt-1 flex h-7 w-7 items-center justify-center rounded-md text-fg-muted hover:bg-hover hover:text-fg disabled:opacity-50"
             title={t("common.close")}
             aria-label={t("common.close")}
-            disabled={busy}
+            disabled={busy || picking}
             onClick={onClose}
           >
             <X size={17} />
@@ -139,12 +127,11 @@ export function ProjectPickerDialog({
           <label className="mb-1.5 block text-[13px] font-semibold text-fg" htmlFor="project-dialog-name">
             {t("projectDialog.name")}
           </label>
-          <div className="flex h-10 items-center gap-2.5 rounded-[10px] border border-line-strong bg-surface px-3 transition-colors focus-within:border-fg-faint">
+          <div className="oc-field flex h-10 items-center gap-2.5 px-3">
             <Folder size={16} className="shrink-0 text-fg-muted" />
             <input
               id="project-dialog-name"
-              ref={nameRef}
-              className="min-w-0 flex-1 border-0 bg-transparent p-0 text-[13px] text-fg outline-none placeholder:text-fg-faint"
+              className="oc-field-inner min-w-0 flex-1 text-[13px]"
               value={name}
               maxLength={80}
               placeholder={t("projectDialog.namePlaceholder")}
@@ -163,10 +150,10 @@ export function ProjectPickerDialog({
           </div>
 
           <div className="mt-5 mb-1.5 text-[13px] font-semibold text-fg">{t("projectDialog.folder")}</div>
-          <div className="flex min-h-[238px] flex-col rounded-[12px] border border-line-strong px-5 py-6">
+          <div className="flex flex-col rounded-xl bg-subtle/45 p-3">
             {trimmedPath ? (
               <div className="flex flex-1 flex-col justify-center">
-                <div className="flex items-start gap-3 rounded-xl bg-subtle px-4 py-3.5">
+                <div className="flex items-start gap-3 rounded-lg px-2 py-2.5">
                   <FolderOpen size={22} className="mt-0.5 shrink-0 text-fg-muted" />
                   <div className="min-w-0 flex-1">
                     <div className="truncate text-[13.5px] font-medium text-fg" title={trimmedPath}>
@@ -176,7 +163,7 @@ export function ProjectPickerDialog({
                   </div>
                   <button
                     type="button"
-                    className="shrink-0 rounded-md border border-line-strong bg-surface px-2.5 py-1 text-[12px] text-fg hover:bg-hover disabled:opacity-50"
+                    className="oc-button oc-button--subtle oc-button--compact shrink-0 px-2.5 py-1 text-xs"
                     disabled={busy || picking}
                     onClick={() => void chooseFolder()}
                   >
@@ -186,7 +173,9 @@ export function ProjectPickerDialog({
                 {!canPickFolder && (
                   <input
                     ref={pathRef}
-                    className="mt-3 h-9 w-full rounded-[9px] border border-line-strong bg-surface px-3 font-code text-[12px] text-fg outline-none focus:border-fg-faint"
+                  data-project-path
+                  aria-label={t("projectDialog.folder")}
+                    className="mt-3 oc-field h-9 w-full px-3 font-code text-xs"
                     value={path}
                     placeholder="/Users/you/project"
                     onChange={(event) => updatePath(event.target.value)}
@@ -196,11 +185,11 @@ export function ProjectPickerDialog({
             ) : (
               <button
                 type="button"
-                className="group flex flex-1 cursor-pointer flex-col items-center justify-center rounded-lg text-center outline-none disabled:cursor-wait"
+                className="group flex min-h-[130px] flex-1 cursor-pointer flex-col items-center justify-center rounded-lg py-3 text-center transition-colors hover:bg-hover disabled:cursor-wait"
                 disabled={busy || picking}
                 onClick={() => void chooseFolder()}
               >
-                <span className="flex h-11 w-11 items-center justify-center rounded-[12px] border border-line bg-subtle text-fg-muted transition-colors group-hover:bg-active group-hover:text-fg">
+                <span className="flex h-11 w-11 items-center justify-center rounded-lg bg-subtle text-fg-muted transition-colors group-hover:bg-active group-hover:text-fg">
                   {picking ? <Loader2 size={21} className="animate-spin" /> : <Folder size={21} />}
                 </span>
                 <span className="mt-3 text-[14px] font-semibold text-fg">
@@ -215,7 +204,9 @@ export function ProjectPickerDialog({
             {!canPickFolder && !trimmedPath && (
               <input
                 ref={pathRef}
-                className="mt-4 h-9 w-full rounded-[9px] border border-line-strong bg-surface px-3 font-code text-[12px] text-fg outline-none focus:border-fg-faint"
+                data-project-path
+                aria-label={t("projectDialog.folder")}
+                className="mt-4 oc-field h-9 w-full px-3 font-code text-xs"
                 value={path}
                 placeholder={t("projectDialog.pathPlaceholder")}
                 onChange={(event) => updatePath(event.target.value)}
@@ -237,7 +228,7 @@ export function ProjectPickerDialog({
           <button
             type="button"
             className="h-9 rounded-[9px] bg-active px-4 text-[13px] font-medium text-fg hover:bg-line disabled:opacity-50"
-            disabled={busy}
+            disabled={busy || picking}
             onClick={onClose}
           >
             {t("common.cancel")}

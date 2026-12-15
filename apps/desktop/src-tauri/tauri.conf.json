@@ -53,6 +53,7 @@
       "dmg",
       "nsis"
     ],
+    "resources": ["notices/NotoSansSC-OFL.txt"],
     "externalBin": [
       "binaries/agent-daemon"
     ],

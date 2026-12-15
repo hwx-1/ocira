@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
   ArrowRight,
@@ -19,16 +19,19 @@ import {
 } from "lucide-react";
 import { invoke, isTauri as detectTauri } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { DEFAULT_ENGINE_SETTINGS, type BrowserSearchEngine, type EngineSettings } from "@myagent/protocol-sdk";
+import { DEFAULT_ENGINE_SETTINGS, type EngineSettings } from "@myagent/protocol-sdk";
 import {
   dispatchBrowserAnnotation,
   formatDisplayUrl,
+  getBrowserSettingsSnapshot,
+  isBrowserAddressAllowed,
   loadBrowserBookmarks,
   loadBrowserHistory,
   recordBrowserDownload,
   recordBrowserVisit,
   removeBrowserBookmark,
   removeBrowserHistoryEntry,
+  resolveBrowserAddress,
   subscribeBrowserBookmarks,
   subscribeBrowserHistory,
   syncBrowserSettingsSnapshot,
@@ -59,35 +62,11 @@ type BrowserOptions = EngineSettings["browser"];
 const DEFAULT_OPTIONS: BrowserOptions = DEFAULT_ENGINE_SETTINGS.browser;
 const DEFAULT_URL = "https://www.bing.com";
 
-const SEARCH_URLS: Record<BrowserSearchEngine, (q: string) => string> = {
-  bing: (q) => `https://www.bing.com/search?q=${encodeURIComponent(q)}`,
-  google: (q) => `https://www.google.com/search?q=${encodeURIComponent(q)}`,
-  duckduckgo: (q) => `https://duckduckgo.com/?q=${encodeURIComponent(q)}`,
-  baidu: (q) => `https://www.baidu.com/s?wd=${encodeURIComponent(q)}`
-};
-
 const QUICK_LINKS = [
   { label: "localhost:3000", url: "http://localhost:3000" },
   { label: "localhost:5173", url: "http://localhost:5173" },
-  { label: "localhost:1420", url: "http://localhost:1420" },
-  { label: "Bing", url: "https://www.bing.com" }
+  { label: "localhost:1420", url: "http://localhost:1420" }
 ];
-
-function normalizeUrl(raw: string, searchEngine: BrowserSearchEngine = "bing"): string {
-  const value = raw.trim();
-  if (!value) return "";
-  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(value)) return value;
-  const isLocal =
-    /^localhost(?::\d+)?(?:[/?#]|$)/i.test(value) ||
-    /^(?:127\.0\.0\.1|0\.0\.0\.0|\[::1\])(?::\d+)?(?:[/?#]|$)/.test(value) ||
-    /^[\w-]+\.local(?::\d+)?(?:[/?#]|$)/i.test(value);
-  if (isLocal) return `http://${value}`;
-  const looksLikeHost =
-    /^(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?(?:[/?#]|$)/.test(value) ||
-    /^[\w-]+(?:\.[\w-]+)+(?::\d+)?(?:[/?#]|$)/i.test(value);
-  if (looksLikeHost) return `https://${value}`;
-  return (SEARCH_URLS[searchEngine] ?? SEARCH_URLS.bing)(value);
-}
 
 interface BrowserEventPayload {
   label: string;
@@ -99,14 +78,20 @@ interface BrowserEventPayload {
   };
 }
 
+export interface BrowserNavigationRequest {
+  id: number;
+  url: string;
+}
+
 interface BrowserPaneProps {
   paneId: string;
   url?: string;
+  navigationRequest?: BrowserNavigationRequest;
   /** 所属标签和整个工作区是否可见：不可见时必须隐藏原生子 webview */
   visible: boolean;
 }
 
-export function BrowserPane({ paneId, url, visible }: BrowserPaneProps) {
+export function BrowserPane({ paneId, url, navigationRequest, visible }: BrowserPaneProps) {
   useI18n();
   const label = `browser-${paneId}`;
   const hostRef = useRef<HTMLDivElement>(null);
@@ -114,14 +99,21 @@ export function BrowserPane({ paneId, url, visible }: BrowserPaneProps) {
   const openedRef = useRef(false);
   const visibleRef = useRef(visible);
   const boundsFrameRef = useRef<number | null>(null);
+  const queuedBounds = useRef<Promise<unknown>>(Promise.resolve());
+  const handledRequest = useRef<number | null>(null);
   /** 串行化 close/open：React StrictMode 重挂载时，过期的 close 不能关掉新实例 */
   const lifecycleRef = useRef<Promise<void>>(Promise.resolve());
   const browserGenerationRef = useRef(0);
-  const currentRef = useRef(normalizeUrl(url ?? DEFAULT_URL) || DEFAULT_URL);
+  const currentRef = useRef(resolveBrowserAddress(url ?? "") ?? "");
   const [address, setAddress] = useState(currentRef.current);
   const [addressFocused, setAddressFocused] = useState(false);
   const [current, setCurrent] = useState(currentRef.current);
-  const [options, setOptions] = useState<BrowserOptions>(DEFAULT_OPTIONS);
+  const [options, setOptions] = useState<BrowserOptions>(getBrowserSettingsSnapshot);
+  const [requested, setRequested] = useState(false);
+  const [previewHistory, setPreviewHistory] = useState<{ entries: string[]; index: number }>(() => ({
+    entries: currentRef.current ? [currentRef.current] : [],
+    index: currentRef.current ? 0 : -1
+  }));
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -160,14 +152,6 @@ export function BrowserPane({ paneId, url, visible }: BrowserPaneProps) {
           const next = { ...DEFAULT_OPTIONS, ...res.settings.browser };
           setOptions(next);
           syncBrowserSettingsSnapshot(next);
-          if (!url && next.homepage && currentRef.current === DEFAULT_URL && next.homepage !== DEFAULT_URL) {
-            const home = normalizeUrl(next.homepage, next.searchEngine);
-            if (home) {
-              currentRef.current = home;
-              setCurrent(home);
-              setAddress(home);
-            }
-          }
         }
       })
       .catch(() => undefined);
@@ -184,29 +168,28 @@ export function BrowserPane({ paneId, url, visible }: BrowserPaneProps) {
       cancelled = true;
       window.removeEventListener("myagent:settings-changed", onSettingsChanged);
     };
-  }, [url]);
+  }, []);
 
   const syncBounds = useCallback(() => {
     if (!isTauri || !openedRef.current) return;
     if (boundsFrameRef.current !== null) cancelAnimationFrame(boundsFrameRef.current);
     boundsFrameRef.current = requestAnimationFrame(() => {
       boundsFrameRef.current = null;
-      const el = hostRef.current;
-      if (!el || !visibleRef.current) {
-        void invoke("browser_set_visible", { label, visible: false }).catch(() => undefined);
-        return;
-      }
-      const rect = el.getBoundingClientRect();
-      if (rect.width < 2 || rect.height < 2) {
-        void invoke("browser_set_visible", { label, visible: false }).catch(() => undefined);
-        return;
-      }
-      void invoke("browser_set_bounds", {
-        label,
-        x: rect.left,
-        y: rect.top,
-        width: rect.width,
-        height: rect.height
+      const generation = browserGenerationRef.current;
+      // Each operation reads the latest layout when it runs; a stale resize never re-shows a hidden pane.
+      queuedBounds.current = queuedBounds.current.catch(() => undefined).then(() => {
+        if (generation !== browserGenerationRef.current || !openedRef.current) return;
+        const rect = hostRef.current?.getBoundingClientRect();
+        if (!visibleRef.current || !rect || rect.width < 2 || rect.height < 2) {
+          return invoke("browser_set_visible", { label, visible: false });
+        }
+        return invoke("browser_set_bounds", {
+          label,
+          x: rect.left,
+          y: rect.top,
+          width: rect.width,
+          height: rect.height
+        });
       }).catch(() => undefined);
     });
   }, [label]);
@@ -220,21 +203,22 @@ export function BrowserPane({ paneId, url, visible }: BrowserPaneProps) {
       if (cancelled || message.payload?.label !== label) return;
       const event = message.payload.event;
       if (!event) return;
+      const eventUrl = resolveBrowserAddress(event.url ?? "");
       if (event.type === "loadStarted") {
         setLoading(true);
         setError(null);
-        if (event.url) {
-          currentRef.current = event.url;
-          setCurrent(event.url);
-          if (document.activeElement !== addressRef.current) setAddress(event.url);
+        if (eventUrl) {
+          currentRef.current = eventUrl;
+          setCurrent(eventUrl);
+          if (document.activeElement !== addressRef.current) setAddress(eventUrl);
         }
       } else if (event.type === "loadFinished") {
         setLoading(false);
-        if (event.url) {
-          currentRef.current = event.url;
-          setCurrent(event.url);
-          recordBrowserVisit(event.url);
-          if (document.activeElement !== addressRef.current) setAddress(event.url);
+        if (eventUrl) {
+          currentRef.current = eventUrl;
+          setCurrent(eventUrl);
+          recordBrowserVisit(eventUrl);
+          if (document.activeElement !== addressRef.current) setAddress(eventUrl);
         }
       } else if (event.type === "blocked") {
         setLoading(false);
@@ -256,7 +240,7 @@ export function BrowserPane({ paneId, url, visible }: BrowserPaneProps) {
     }).then((fn) => {
       if (cancelled) fn();
       else unlisten = fn;
-    });
+    }).catch(() => undefined);
     return () => {
       cancelled = true;
       unlisten?.();
@@ -265,6 +249,11 @@ export function BrowserPane({ paneId, url, visible }: BrowserPaneProps) {
 
   // 打开 / 安全策略变化时重建子 webview。current 不进依赖：地址变化走 navigate，避免丢页面状态。
   const browserEnabled = options.enabled !== false;
+  const currentAllowed = !current || isBrowserAddressAllowed(current, options);
+  const nativeEnabled = browserEnabled && currentAllowed;
+  useEffect(() => {
+    if (visible && current && nativeEnabled) setRequested(true);
+  }, [visible, current, nativeEnabled]);
   const optionsKey = JSON.stringify({
     enabled: browserEnabled,
     allowDownloads: options.allowDownloads,
@@ -276,7 +265,7 @@ export function BrowserPane({ paneId, url, visible }: BrowserPaneProps) {
   });
   useEffect(() => {
     if (!isTauri) return;
-    if (!browserEnabled) {
+    if (!nativeEnabled || !requested) {
       openedRef.current = false;
       setNativeReady(false);
       setLoading(false);
@@ -294,8 +283,6 @@ export function BrowserPane({ paneId, url, visible }: BrowserPaneProps) {
     setNativeReady(false);
     setError(null);
 
-    const rect = el.getBoundingClientRect();
-    const initial = currentRef.current || DEFAULT_URL;
     const generation = ++browserGenerationRef.current;
     const previous = lifecycleRef.current;
     const operation = previous
@@ -303,13 +290,15 @@ export function BrowserPane({ paneId, url, visible }: BrowserPaneProps) {
       .then(() => invoke("browser_close", { label }).catch(() => undefined))
       .then(() => {
         if (cancelled || generation !== browserGenerationRef.current) return;
+        setLoading(true);
+        // Start hidden so opening a new page cannot cover popovers during native creation.
         return invoke("browser_open", {
           label,
-          url: initial,
-          x: visibleRef.current ? rect.left : -10_000,
-          y: visibleRef.current ? rect.top : -10_000,
-          width: visibleRef.current ? Math.max(rect.width, 1) : 1,
-          height: visibleRef.current ? Math.max(rect.height, 1) : 1,
+          url: currentRef.current,
+          x: -10_000,
+          y: -10_000,
+          width: 1,
+          height: 1,
           options
         });
       })
@@ -317,11 +306,11 @@ export function BrowserPane({ paneId, url, visible }: BrowserPaneProps) {
         if (cancelled || generation !== browserGenerationRef.current) return;
         openedRef.current = true;
         setNativeReady(true);
-        setLoading(true);
         syncBounds();
       })
       .catch((err) => {
         if (!cancelled && generation === browserGenerationRef.current) {
+          setLoading(false);
           setError(err instanceof Error ? err.message : String(err));
         }
       });
@@ -331,7 +320,10 @@ export function BrowserPane({ paneId, url, visible }: BrowserPaneProps) {
       cancelled = true;
       openedRef.current = false;
       if (generation === browserGenerationRef.current) browserGenerationRef.current++;
-      if (boundsFrameRef.current !== null) cancelAnimationFrame(boundsFrameRef.current);
+      if (boundsFrameRef.current !== null) {
+        cancelAnimationFrame(boundsFrameRef.current);
+        boundsFrameRef.current = null;
+      }
       lifecycleRef.current = lifecycleRef.current
         .catch(() => undefined)
         .then(async () => {
@@ -339,7 +331,7 @@ export function BrowserPane({ paneId, url, visible }: BrowserPaneProps) {
         });
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isTauri, label, optionsKey, openKey]);
+  }, [label, nativeEnabled, requested, optionsKey, openKey, syncBounds]);
 
   // 布局变化（含内联历史/批注条展开收起）：尺寸 / 位置自动跟随
   useEffect(() => {
@@ -357,16 +349,10 @@ export function BrowserPane({ paneId, url, visible }: BrowserPaneProps) {
     };
   }, [syncBounds]);
 
-  // 标签 / 整个工作区切走：挪出可视区；切回：恢复真实矩形。
+  // Do not auto-focus the native page when the user switches tools or dismisses an overlay.
   useEffect(() => {
-    if (!isTauri || !openedRef.current) return;
-    if (visible) {
-      syncBounds();
-      void invoke("browser_focus", { label }).catch(() => undefined);
-    } else {
-      void invoke("browser_set_visible", { label, visible: false }).catch(() => undefined);
-    }
-  }, [visible, label, syncBounds, nativeReady]);
+    syncBounds();
+  }, [visible, syncBounds, nativeReady]);
 
   useEffect(() => {
     if (!notice) return;
@@ -374,68 +360,95 @@ export function BrowserPane({ paneId, url, visible }: BrowserPaneProps) {
     return () => clearTimeout(timer);
   }, [notice]);
 
-  const navigate = useCallback(
-    (raw: string) => {
-      const next = normalizeUrl(raw, options.searchEngine);
-      if (!next) return;
-      setError(null);
-      setNotice(null);
-      setHistoryOpen(false);
+  const showPreview = useCallback((next: string) => {
+    currentRef.current = next;
+    setCurrent(next);
+    setAddress(next);
+    setLoading(true);
+    setReloadKey((key) => key + 1);
+  }, []);
+
+  const navigate = useCallback((raw: string, allowSearch = false) => {
+    if (!browserEnabled) return false;
+    const next = resolveBrowserAddress(raw, allowSearch ? options.searchEngine : undefined);
+    if (!next) {
+      if (raw.trim()) setError("请输入有效的 HTTP 或 HTTPS 网址。");
+      return false;
+    }
+    if (!isBrowserAddressAllowed(next, options)) {
+      setError(`已按浏览器安全策略拦截：${formatDisplayUrl(next, false)}`);
+      return false;
+    }
+    setError(null);
+    setNotice(null);
+    setHistoryOpen(false);
+    setAnnotateOpen(false);
+    if (!isTauri) {
+      setPreviewHistory((history) => history.entries[history.index] === next
+        ? history
+        : { entries: [...history.entries.slice(0, history.index + 1), next], index: history.index + 1 });
+      showPreview(next);
+      return true;
+    }
+    setAddress(next);
+    if (!openedRef.current) {
       currentRef.current = next;
       setCurrent(next);
-      setAddress(next);
-      recordBrowserVisit(next);
-      if (!browserEnabled) return;
-      if (!isTauri) {
-        setReloadKey((key) => key + 1);
-        return;
-      }
-      if (!openedRef.current || !options) {
-        setOpenKey((key) => key + 1);
-        return;
-      }
-      setLoading(true);
-      void invoke("browser_navigate", { label, url: next, options }).catch((err) => {
-        setLoading(false);
-        setError(err instanceof Error ? err.message : String(err));
-      });
-    },
-    [browserEnabled, label, options]
-  );
+      setOpenKey((key) => key + 1);
+      return true;
+    }
+    setLoading(true);
+    const generation = browserGenerationRef.current;
+    void invoke("browser_navigate", { label, url: next, options }).catch((err) => {
+      if (generation !== browserGenerationRef.current) return;
+      setLoading(false);
+      setError(err instanceof Error ? err.message : String(err));
+    });
+    return true;
+  }, [browserEnabled, label, options, showPreview]);
 
-  // 响应设置页「打开内置浏览器」或 Agent browser.open 事件
   useEffect(() => {
-    const onOpenUrl = (event: Event) => {
-      const targetUrl = (event as CustomEvent<{ url?: string }>).detail?.url;
-      if (targetUrl) navigate(targetUrl);
-    };
-    window.addEventListener("myagent:browser-open-url", onOpenUrl);
-    return () => window.removeEventListener("myagent:browser-open-url", onOpenUrl);
-  }, [navigate]);
+    if (!visible || !navigationRequest || navigationRequest.id === handledRequest.current) return;
+    // Requests are scoped to this pane, even if an out-of-dock split browser is mounted.
+    handledRequest.current = navigationRequest.id;
+    navigate(navigationRequest.url);
+  }, [navigate, navigationRequest, visible]);
 
   const reload = useCallback(() => {
+    if (!nativeEnabled || !currentRef.current) return;
     setError(null);
-    if (isTauri && openedRef.current) {
+    if (!isTauri) {
+      showPreview(currentRef.current);
+    } else if (!openedRef.current) {
+      setOpenKey((key) => key + 1);
+    } else {
       setLoading(true);
       void invoke("browser_reload", { label }).catch((err) => {
         setLoading(false);
         setError(err instanceof Error ? err.message : String(err));
       });
+    }
+  }, [label, nativeEnabled, showPreview]);
+
+  const history = useCallback((direction: "back" | "forward" | "stop") => {
+    if (!isTauri) {
+      if (direction === "stop") return;
+      const index = previewHistory.index + (direction === "back" ? -1 : 1);
+      const next = previewHistory.entries[index];
+      if (!next || !isBrowserAddressAllowed(next, options)) return;
+      setError(null);
+      setPreviewHistory({ ...previewHistory, index });
+      showPreview(next);
       return;
     }
-    if (isTauri) setOpenKey((key) => key + 1);
-    else setReloadKey((key) => key + 1);
-  }, [label]);
-
-  const history = useCallback(
-    (direction: "back" | "forward" | "stop") => {
-      if (!isTauri || !openedRef.current) return;
-      void invoke("browser_history", { label, direction }).catch((err) =>
-        setError(err instanceof Error ? err.message : String(err))
-      );
-    },
-    [label]
-  );
+    if (!openedRef.current) return;
+    void invoke("browser_history", { label, direction }).then(() => {
+      if (direction === "stop") setLoading(false);
+    }).catch((err) => {
+      if (direction === "stop") setLoading(false);
+      setError(err instanceof Error ? err.message : String(err));
+    });
+  }, [label, options, previewHistory, showPreview]);
 
   const currentBookmarked = useMemo(
     () => bookmarks.some((item) => item.url === current),
@@ -444,7 +457,8 @@ export function BrowserPane({ paneId, url, visible }: BrowserPaneProps) {
 
   const sendAnnotation = async () => {
     const note = annotateText.trim();
-    if (!note || annotateBusy) return;
+    if (!note || annotateBusy || !nativeEnabled || !currentRef.current) return;
+    const url = currentRef.current;
     setAnnotateBusy(true);
     try {
       const mode = options.annotationScreenshot ?? "always";
@@ -459,7 +473,7 @@ export function BrowserPane({ paneId, url, visible }: BrowserPaneProps) {
         }
       }
       dispatchBrowserAnnotation({
-        url: currentRef.current,
+        url,
         note,
         screenshotDataUrl
       });
@@ -471,9 +485,22 @@ export function BrowserPane({ paneId, url, visible }: BrowserPaneProps) {
     }
   };
 
+  const canBack = isTauri
+    ? nativeReady && nativeEnabled
+    : nativeEnabled && previewHistory.index > 0 && isBrowserAddressAllowed(previewHistory.entries[previewHistory.index - 1], options);
+  const canForward = isTauri
+    ? nativeReady && nativeEnabled
+    : nativeEnabled && previewHistory.index + 1 < previewHistory.entries.length &&
+      isBrowserAddressAllowed(previewHistory.entries[previewHistory.index + 1], options);
+  const canStop = isTauri && nativeReady && loading;
+  const toolbarButton = "oc-button oc-button--icon oc-button--compact h-6 min-h-6 w-6 shrink-0";
   const displayAddress = addressFocused
     ? address
     : formatDisplayUrl(current, options.showFullUrl ?? false);
+
+  useLayoutEffect(() => {
+    if (addressFocused) addressRef.current?.select();
+  }, [addressFocused]);
 
   const iframeSandbox = [
     options?.enableJavaScript !== false ? "allow-scripts" : "",
@@ -486,38 +513,48 @@ export function BrowserPane({ paneId, url, visible }: BrowserPaneProps) {
     .join(" ");
 
   return (
-    <div className="flex h-full w-full min-h-0 flex-col bg-surface">
-      {/* 顶部导航栏：去多余线条，地址栏遵守「显示完整 URL」设置 */}
-      <div className="flex h-9 shrink-0 items-center gap-1 px-2">
+    <div
+      className="flex h-full w-full min-h-0 flex-col bg-surface"
+      onKeyDown={(event) => {
+        if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "l" && browserEnabled) {
+          event.preventDefault();
+          addressRef.current?.focus();
+          addressRef.current?.select();
+        }
+      }}
+    >
+      <div role="toolbar" aria-label="浏览器导航" className="flex h-10 shrink-0 items-center gap-0.5 px-2">
         <button
           type="button"
-          className="rounded p-1 text-fg-muted hover:bg-hover disabled:opacity-35"
+          className={toolbarButton}
           title="后退"
-          disabled={!nativeReady && isTauri}
+          disabled={!canBack}
           onClick={() => history("back")}
         >
           <ArrowLeft size={13} />
         </button>
         <button
           type="button"
-          className="rounded p-1 text-fg-muted hover:bg-hover disabled:opacity-35"
+          className={toolbarButton}
           title="前进"
-          disabled={!nativeReady && isTauri}
+          disabled={!canForward}
           onClick={() => history("forward")}
         >
           <ArrowRight size={13} />
         </button>
         <button
           type="button"
-          className="rounded p-1 text-fg-muted hover:bg-hover"
-          title={loading ? "停止加载" : t("common.refresh")}
-          onClick={() => (loading ? history("stop") : reload())}
+          className={toolbarButton}
+          title={canStop ? "停止加载" : t("common.refresh")}
+          disabled={!current || !nativeEnabled || (isTauri && loading && !nativeReady)}
+          onClick={() => (canStop ? history("stop") : reload())}
         >
-          {loading ? <Square size={11} /> : <RefreshCw size={13} />}
+          {canStop ? <Square size={11} /> : <RefreshCw size={13} />}
         </button>
         <button
           type="button"
-          className="rounded p-1 text-fg-muted hover:bg-hover"
+          className={toolbarButton}
+          disabled={!browserEnabled}
           title={t("browser.homepage")}
           onClick={() => navigate(options.homepage || DEFAULT_URL)}
         >
@@ -525,29 +562,27 @@ export function BrowserPane({ paneId, url, visible }: BrowserPaneProps) {
         </button>
 
         <form
-          className="flex min-w-0 flex-1 items-center gap-1.5 rounded-full border border-transparent bg-subtle px-2.5 py-1 transition-colors focus-within:border-line-strong focus-within:bg-surface"
+          className="oc-field mx-1 flex min-w-0 flex-1 items-center gap-1 rounded-full px-2 py-0.5"
           onSubmit={(event) => {
             event.preventDefault();
-            addressRef.current?.blur();
-            navigate(address);
+            if (navigate(address, true)) addressRef.current?.blur();
           }}
         >
-          {error ? (
-            <ShieldAlert size={11} className="shrink-0 text-red" />
-          ) : (
-            <Globe size={11} className="shrink-0 text-fg-faint" />
-          )}
+          {error && <ShieldAlert aria-hidden="true" size={11} className="shrink-0 text-red" />}
           <input
             ref={addressRef}
-            className="min-w-0 flex-1 bg-transparent text-xs text-fg outline-none"
+            className="oc-field-inner min-w-0 flex-1 text-xs"
             value={displayAddress}
             placeholder="搜索或输入网址"
+            aria-label="搜索或输入网址"
+            autoCapitalize="off"
+            autoComplete="off"
+            disabled={!browserEnabled}
             spellCheck={false}
             onChange={(event) => setAddress(event.target.value)}
-            onFocus={(event) => {
-              setAddressFocused(true);
+            onFocus={() => {
               setAddress(currentRef.current);
-              requestAnimationFrame(() => event.target.select());
+              setAddressFocused(true);
             }}
             onBlur={() => setAddressFocused(false)}
             onKeyDown={(event) => {
@@ -559,11 +594,11 @@ export function BrowserPane({ paneId, url, visible }: BrowserPaneProps) {
           />
           <button
             type="button"
-            className={`shrink-0 rounded p-0.5 transition-colors ${
-              currentBookmarked ? "text-amber" : "text-fg-faint hover:text-fg"
-            }`}
+            className={`${toolbarButton} ${currentBookmarked ? "text-amber" : ""}`}
+            aria-pressed={currentBookmarked}
             title={currentBookmarked ? t("browser.bookmarkRemove") : t("browser.bookmarkAdd")}
             onClick={() => toggleBrowserBookmark(currentRef.current)}
+            disabled={!current || !nativeEnabled}
           >
             <Star size={12} fill={currentBookmarked ? "currentColor" : "none"} />
           </button>
@@ -572,27 +607,24 @@ export function BrowserPane({ paneId, url, visible }: BrowserPaneProps) {
         {/* Codex 风格批注入口 */}
         <button
           type="button"
-          className={`flex items-center gap-1 rounded-md px-1.5 py-1 text-[11px] font-medium transition-colors ${
-            annotateOpen ? "bg-active text-fg" : "text-fg-muted hover:bg-hover hover:text-fg"
-          }`}
+          className={`${toolbarButton} ${annotateOpen ? "bg-active text-fg" : ""}`}
           title={t("browser.annotate")}
-          disabled={!browserEnabled}
+          disabled={!current || !nativeEnabled}
+          aria-expanded={annotateOpen}
           onClick={() => {
             setHistoryOpen(false);
             setAnnotateOpen((v) => !v);
           }}
         >
           <MessageSquarePlus size={13} />
-          <span className="hidden sm:inline">{t("browser.annotate")}</span>
         </button>
 
         {/* 浏览历史快捷入口 */}
         <button
           type="button"
-          className={`rounded p-1 transition-colors ${
-            historyOpen ? "bg-active text-fg" : "text-fg-muted hover:bg-hover hover:text-fg"
-          }`}
+          className={`${toolbarButton} ${historyOpen ? "bg-active text-fg" : ""}`}
           title={t("browser.history")}
+          aria-expanded={historyOpen}
           onClick={() => {
             setAnnotateOpen(false);
             setHistoryOpen((v) => !v);
@@ -603,16 +635,22 @@ export function BrowserPane({ paneId, url, visible }: BrowserPaneProps) {
 
         <button
           type="button"
-          className="rounded p-1 text-fg-muted hover:bg-hover"
+          className={toolbarButton}
           title="在系统浏览器中打开"
-          onClick={() => void openExternal(currentRef.current).catch((err) => setError(String(err)))}
+          disabled={!current || !nativeEnabled}
+          onClick={() => {
+            const address = resolveBrowserAddress(currentRef.current);
+            if (address && isBrowserAddressAllowed(address, options)) {
+              void openExternal(address).catch((err) => setError(String(err)));
+            }
+          }}
         >
           <ArrowUpRight size={13} />
         </button>
 
         <button
           type="button"
-          className="rounded p-1 text-fg-muted hover:bg-hover"
+          className={toolbarButton}
           title={t("browser.openSettings")}
           onClick={() => openSettings("browser")}
         >
@@ -626,12 +664,13 @@ export function BrowserPane({ paneId, url, visible }: BrowserPaneProps) {
           <button
             key={item.url}
             type="button"
-            className={`shrink-0 rounded-md px-2 py-0.5 text-[11px] transition-colors ${
-              current.startsWith(item.url)
+            className={`oc-button oc-button--compact shrink-0 px-2 py-0.5 text-[11px] ${
+              current === resolveBrowserAddress(item.url)
                 ? "bg-active font-medium text-fg"
                 : "text-fg-muted hover:bg-hover hover:text-fg"
             }`}
             onClick={() => navigate(item.url)}
+            disabled={!browserEnabled}
           >
             {item.label}
           </button>
@@ -645,15 +684,16 @@ export function BrowserPane({ paneId, url, visible }: BrowserPaneProps) {
           >
             <button
               type="button"
-              className="max-w-[140px] truncate"
+              className="oc-button oc-button--compact max-w-[140px] justify-start truncate"
               title={bm.url}
+              disabled={!browserEnabled}
               onClick={() => navigate(bm.url)}
             >
               {bm.title}
             </button>
             <button
               type="button"
-              className="hidden text-fg-faint hover:text-fg group-hover:inline-flex"
+              className="oc-button oc-button--icon oc-button--compact h-5 w-5 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100"
               title={t("browser.bookmarkRemove")}
               onClick={() => removeBrowserBookmark(bm.id)}
             >
@@ -664,15 +704,15 @@ export function BrowserPane({ paneId, url, visible }: BrowserPaneProps) {
       </div>
 
       {/* 内联批注条（置于原生 webview 上方，ResizeObserver 自动收缩 webview，无层级遮挡问题） */}
-      {annotateOpen && (
-        <div className="shrink-0 border-y border-line bg-subtle/60 px-3 py-2.5">
+      {annotateOpen && nativeEnabled && (
+        <div className="shrink-0 bg-subtle/60 px-3 py-2.5">
           <div className="mb-1.5 flex items-center justify-between gap-2 text-[11px] text-fg-muted">
             <span className="truncate font-medium text-fg">
               {t("browser.annotate")} · {formatDisplayUrl(current, options.showFullUrl ?? false)}
             </span>
             <button
               type="button"
-              className="rounded p-0.5 text-fg-faint hover:bg-hover hover:text-fg"
+              className="oc-button oc-button--icon oc-button--compact h-6 w-6"
               onClick={() => setAnnotateOpen(false)}
               aria-label={t("common.close")}
             >
@@ -686,7 +726,7 @@ export function BrowserPane({ paneId, url, visible }: BrowserPaneProps) {
               value={annotateText}
               onChange={(e) => setAnnotateText(e.target.value)}
               placeholder={t("browser.annotatePlaceholder")}
-              className="min-h-[44px] flex-1 resize-none rounded-lg border border-line bg-surface px-2.5 py-1.5 text-xs text-fg outline-none focus:border-line-strong"
+              className="oc-field min-h-[44px] min-w-0 flex-1 resize-none px-2.5 py-1.5 text-xs"
               onKeyDown={(e) => {
                 if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
                   e.preventDefault();
@@ -700,7 +740,7 @@ export function BrowserPane({ paneId, url, visible }: BrowserPaneProps) {
               type="button"
               disabled={!annotateText.trim() || annotateBusy}
               onClick={() => void sendAnnotation()}
-              className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full bg-accent px-3 text-xs font-medium text-accent-contrast hover:opacity-90 disabled:opacity-50"
+              className="oc-button oc-button--primary h-8 shrink-0 gap-1.5 px-3 text-xs"
             >
               {annotateBusy ? <Loader2 size={12} className="animate-spin" /> : <Send size={12} />}
               <span>{t("browser.annotateSend")}</span>
@@ -738,7 +778,7 @@ export function BrowserPane({ paneId, url, visible }: BrowserPaneProps) {
 
       {/* 内联历史记录抽屉（同样位于 webview 上方，自动收缩 webview，原生壳内完整可见） */}
       {historyOpen && (
-        <div className="max-h-[220px] shrink-0 overflow-y-auto border-y border-line bg-subtle/50 px-3 py-2">
+        <div className="max-h-[220px] shrink-0 overflow-y-auto bg-subtle/50 px-3 py-2">
           <div className="mb-1.5 flex items-center justify-between text-[11px]">
             <span className="font-medium text-fg-muted">{t("browser.history")}</span>
             <div className="flex items-center gap-2">
@@ -754,7 +794,7 @@ export function BrowserPane({ paneId, url, visible }: BrowserPaneProps) {
               </button>
               <button
                 type="button"
-                className="rounded p-0.5 text-fg-faint hover:bg-hover hover:text-fg"
+                className="oc-button oc-button--icon oc-button--compact h-6 w-6"
                 onClick={() => setHistoryOpen(false)}
                 aria-label={t("common.close")}
               >
@@ -770,7 +810,7 @@ export function BrowserPane({ paneId, url, visible }: BrowserPaneProps) {
                 <div key={item.id} className="group flex items-center gap-2 rounded-md px-1.5 py-1 text-xs hover:bg-hover">
                   <button
                     type="button"
-                    className="min-w-0 flex-1 text-left"
+                    className="oc-button oc-button--compact block min-w-0 flex-1 text-left"
                     title={item.url}
                     onClick={() => navigate(item.url)}
                   >
@@ -780,7 +820,7 @@ export function BrowserPane({ paneId, url, visible }: BrowserPaneProps) {
                   <span className="shrink-0 text-[10.5px] text-fg-faint tabular-nums">{relativeTime(item.visitedAt)}</span>
                   <button
                     type="button"
-                    className="hidden h-5 w-5 shrink-0 items-center justify-center rounded text-fg-faint hover:text-red group-hover:inline-flex"
+                    className="oc-button oc-button--icon oc-button--danger oc-button--compact h-6 w-6 shrink-0 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100"
                     title={t("common.delete")}
                     onClick={() => removeBrowserHistoryEntry(item.id)}
                   >
@@ -794,7 +834,7 @@ export function BrowserPane({ paneId, url, visible }: BrowserPaneProps) {
       )}
 
       {error && (
-        <div className="flex shrink-0 items-start gap-2 bg-red-bg px-3 py-1.5 text-[11px] leading-4 text-red">
+        <div role="alert" className="flex shrink-0 items-start gap-2 bg-red-bg px-3 py-1.5 text-[11px] leading-4 text-red">
           <span className="min-w-0 flex-1 break-words">{error}</span>
           <button type="button" className="shrink-0 underline" onClick={() => setError(null)}>
             关闭
@@ -814,40 +854,72 @@ export function BrowserPane({ paneId, url, visible }: BrowserPaneProps) {
             <button
               type="button"
               onClick={() => openSettings("browser")}
-              className="inline-flex items-center gap-1.5 rounded-full bg-subtle px-3.5 py-1.5 text-xs font-medium text-fg hover:bg-hover"
+              className="oc-button oc-button--subtle gap-1.5 px-3.5 py-1.5 text-xs"
             >
               <Settings2 size={13} />
               {t("browser.openSettings")}
             </button>
           </div>
         )}
-        {browserEnabled && !isTauri && (
+        {browserEnabled && !current && (
+          <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 px-6 text-center">
+            <div className="grid h-11 w-11 place-items-center text-fg-muted">
+              <Globe size={22} />
+            </div>
+            <p className="text-sm font-medium text-fg">在工作区内浏览</p>
+            <p className="max-w-[240px] text-xs leading-5 text-fg-muted">从地址栏打开网页，或使用上方的快捷方式预览本地项目。</p>
+            <button
+              type="button"
+              onClick={() => addressRef.current?.focus()}
+              className="oc-button oc-button--subtle px-3 py-1.5 text-xs"
+            >
+              输入网址
+            </button>
+          </div>
+        )}
+        {browserEnabled && current && !currentAllowed && (
+          <div role="status" className="absolute inset-0 flex flex-col items-center justify-center gap-3 px-6 text-center">
+            <ShieldAlert size={24} className="text-fg-muted" />
+            <p className="text-sm font-medium text-fg">安全策略不允许打开此网页</p>
+            <p className="text-xs text-fg-muted">请在地址栏输入其他网址，或在设置中检查域名规则。</p>
+          </div>
+        )}
+        {nativeEnabled && current && !isTauri && (
           <iframe
             key={`${current}-${reloadKey}`}
             className="absolute inset-0 h-full w-full border-0 bg-white"
             src={current}
             title="browser-preview"
             sandbox={iframeSandbox}
-            onLoad={() => setLoading(false)}
+            onLoad={() => {
+              setLoading(false);
+              if (currentRef.current === current) recordBrowserVisit(current);
+            }}
             onError={() => {
               setLoading(false);
               setError("页面加载失败；部分站点禁止 iframe 嵌入，请使用桌面端安装包。");
             }}
           />
         )}
-        {browserEnabled && isTauri && !nativeReady && !error && (
-          <div className="pointer-events-none absolute inset-0 flex items-center justify-center text-xs text-fg-muted">
-            正在启动内置浏览器…
+        {nativeEnabled && current && isTauri && !nativeReady && (
+          <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 px-6 text-center">
+            {error ? <ShieldAlert size={22} className="text-fg-muted" /> : <Loader2 size={18} className="animate-spin text-fg-muted" />}
+            <p className="text-xs text-fg-muted">{error ? "无法启动内置浏览器" : "正在启动内置浏览器…"}</p>
+            {error && (
+              <button type="button" onClick={reload} className="oc-button oc-button--subtle px-3 py-1.5 text-xs">
+                重试
+              </button>
+            )}
           </div>
         )}
       </div>
 
       <div className="flex h-6 shrink-0 items-center gap-2 bg-subtle/50 px-2.5 text-[10px] text-fg-faint">
-        <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${error ? "bg-red" : loading ? "bg-amber" : "bg-green"}`} />
-        <span className="min-w-0 flex-1 truncate" title={notice ?? current}>
-          {notice ?? (options.showFullUrl ? current : formatDisplayUrl(current, false))}
+        <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${error || !currentAllowed ? "bg-red" : loading ? "bg-amber" : nativeEnabled && current ? "bg-green" : "bg-line-strong"}`} />
+        <span role="status" className="min-w-0 flex-1 truncate" title={notice ?? current}>
+          {notice ?? (loading ? "正在加载…" : current ? formatDisplayUrl(current, options.showFullUrl ?? false) : "未打开网页")}
         </span>
-        {!isTauri && <span className="shrink-0">{t("browser.previewNote")}</span>}
+        {!isTauri && <span className="shrink-0" title="网页预览可能受站点的嵌入限制；完整浏览请使用桌面端。">{t("browser.previewNote")}</span>}
       </div>
     </div>
   );

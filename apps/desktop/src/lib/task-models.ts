@@ -25,12 +25,13 @@ export function modelUnavailableReason(model: TaskModelOption, hasImages: boolea
 }
 
 export function taskModelName(model: TaskModelOption) {
-  if (isPendingModel(model)) return model.displayName;
+  if (isPendingModel(model) || model.personal) return model.displayName;
   return model.upstreamModelIds?.length ? model.upstreamModelIds.join(" / ") : model.actualModelName;
 }
 
 export function taskModelSummary(model: TaskModelOption) {
   const features: string[] = [];
+  if (model.personal && model.actualModelName !== model.displayName) features.push(model.actualModelName);
   if (model.displayName !== taskModelName(model)) features.push(model.displayName);
   features.push(model.capabilities.includes("vision") ? "支持图片" : "文本");
   if (model.pricing) {

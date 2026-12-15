@@ -286,7 +286,8 @@ export function BotSandboxDrawer({
         <div className="flex items-center gap-1.5 px-3.5 py-1.5 text-[11px] text-fg-muted">
           <GitBranch size={11} className="shrink-0 text-fg-faint" />
           <select
-            className="min-w-0 flex-1 rounded-lg bg-surface px-2 py-1 text-[11px] text-fg outline-none"
+            aria-label="选择 Bot 工作轮次"
+            className="oc-field min-w-0 flex-1 rounded-lg px-2 py-1 text-[11px] text-fg"
             value={worker?.id ?? ""}
             onChange={(e) => {
               setSelectedWorkerId(e.target.value);
@@ -462,9 +463,9 @@ export function BotSandboxDrawer({
                   <span>底层原始事件日志 ({transcript.length} 条)</span>
                 </button>
                 {rawLogsOpen && (
-                  <div className="mt-1.5 flex max-h-[260px] flex-col gap-1 overflow-y-auto rounded-xl border border-line/70 bg-surface p-2.5">
+                  <div className="mt-1.5 flex max-h-[260px] flex-col gap-1 overflow-y-auto rounded-xl bg-subtle/60 p-2.5">
                     {transcript.map((item) => (
-                      <div key={item.cursor} className="border-b border-line/50 pb-1 last:border-b-0 last:pb-0">
+                      <div key={item.cursor} className="pb-1 last:pb-0">
                         <div className="flex items-center gap-1.5 text-[10px] text-fg-faint">
                           <span className="rounded bg-subtle px-1 py-px font-code">{item.type}</span>
                           <span className="ml-auto">{relativeTime(item.createdAt)}</span>
@@ -484,7 +485,7 @@ export function BotSandboxDrawer({
         {tab === "diff" && (
           <div className="flex flex-col gap-3">
             {!worker?.taskId ? (
-              <div className="rounded-xl border border-line/60 bg-surface/60 px-3 py-4 text-center text-xs text-fg-faint">
+              <div className="rounded-xl bg-subtle/50 px-3 py-4 text-center text-xs text-fg-faint">
                 该 Bot 还没有独立工作树分支。切到「并行派活」让它改代码后，可在此检视沙箱 Diff 并一键合并。
               </div>
             ) : (
@@ -492,7 +493,7 @@ export function BotSandboxDrawer({
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
-                    className="inline-flex items-center gap-1 rounded-full border border-line bg-surface px-2.5 py-1 text-[11.5px] text-fg-muted hover:bg-hover hover:text-fg"
+                    className="oc-button oc-button--compact oc-button--subtle px-2.5 py-1 text-[11.5px]"
                     disabled={diffLoading}
                     onClick={() => void loadDiff()}
                   >
@@ -519,7 +520,7 @@ export function BotSandboxDrawer({
                 </div>
 
                 {diff ? (
-                  <div className="rounded-xl border border-line bg-surface p-3">
+                  <div className="rounded-xl bg-subtle/45 p-3">
                     <div className="mb-2 flex items-center gap-2 text-[11px] text-fg-muted">
                       <GitBranch size={11} />
                       <span className="font-code">{diff.branch ?? "（无分支）"}</span>
@@ -547,16 +548,16 @@ export function BotSandboxDrawer({
         {tab === "control" && (
           <div className="flex flex-col gap-3">
             {!worker ? (
-              <div className="rounded-xl border border-line/60 bg-surface/60 px-3 py-4 text-center text-xs text-fg-faint">
+              <div className="rounded-xl bg-subtle/50 px-3 py-4 text-center text-xs text-fg-faint">
                 该 Bot 暂无活跃沙箱实例。
               </div>
             ) : (
               <>
-                <div className="rounded-xl border border-line bg-surface p-3">
+                <div className="rounded-xl bg-subtle/45 p-3">
                   <div className="mb-1.5 text-xs font-semibold text-fg">向此 Bot 沙箱定向下发补充指令</div>
                   <textarea
                     rows={3}
-                    className="w-full resize-none rounded-lg border border-line-strong bg-surface px-2.5 py-1.5 text-xs text-fg outline-none focus:border-amber-border"
+                    className="oc-field w-full resize-none rounded-lg px-2.5 py-1.5 text-xs text-fg"
                     placeholder="给该 Bot 独立沙箱追加或覆盖指令…"
                     value={prompt}
                     disabled={isReleased || busy !== null}
@@ -593,7 +594,7 @@ export function BotSandboxDrawer({
                 <div className="flex flex-wrap gap-2">
                   <button
                     type="button"
-                    className="inline-flex items-center gap-1 rounded-full border border-line bg-surface px-3 py-1 text-xs text-fg-muted hover:bg-hover hover:text-fg disabled:opacity-50"
+                    className="oc-button oc-button--compact oc-button--subtle px-3 py-1 text-xs"
                     disabled={isReleased || !isBusyRound || busy !== null}
                     onClick={() => void runAction("interrupt", () => collab.interruptWorker(worker.id))}
                   >
@@ -601,7 +602,7 @@ export function BotSandboxDrawer({
                   </button>
                   <button
                     type="button"
-                    className="inline-flex items-center gap-1 rounded-full border border-line bg-surface px-3 py-1 text-xs text-fg-muted hover:bg-hover hover:text-fg disabled:opacity-50"
+                    className="oc-button oc-button--compact oc-button--subtle px-3 py-1 text-xs"
                     disabled={isReleased || busy !== null}
                     onClick={() => void runAction("keep", () => collab.setWorkerKeepOpen(worker.id, !worker.keepOpen))}
                   >
@@ -609,7 +610,7 @@ export function BotSandboxDrawer({
                   </button>
                   <button
                     type="button"
-                    className="inline-flex items-center gap-1 rounded-full border border-red/30 px-3 py-1 text-xs text-red hover:bg-red-bg disabled:opacity-50"
+                    className="oc-button oc-button--compact oc-button--danger px-3 py-1 text-xs"
                     disabled={isReleased || !isBusyRound || busy !== null}
                     onClick={() => void runAction("stop", () => collab.stopWorker(worker.id))}
                   >
@@ -617,7 +618,7 @@ export function BotSandboxDrawer({
                   </button>
                   <button
                     type="button"
-                    className="inline-flex items-center gap-1 rounded-full border border-red/30 px-3 py-1 text-xs text-red hover:bg-red-bg disabled:opacity-50"
+                    className="oc-button oc-button--compact oc-button--danger px-3 py-1 text-xs"
                     disabled={isReleased || busy !== null}
                     onClick={() => void runAction("release", () => collab.releaseWorker(worker.id))}
                   >

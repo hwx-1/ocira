@@ -53,6 +53,8 @@ execSync("pnpm --filter @myagent/protocol-sdk build && pnpm --filter @myagent/da
 });
 
 const entry = "../../packages/agent-daemon/src/index.ts";
+// Bun 1.3 needs worker scripts as explicit embedded entrypoints for single-file builds.
+const pdfWorkerEntry = "../../packages/agent-daemon/src/documents/extract-pdf-worker.ts";
 
 function compileOne(triple) {
   const bunTarget = BUN_TARGETS[triple];
@@ -63,7 +65,7 @@ function compileOne(triple) {
   const outputFile = path.join(binDir, `agent-daemon-${triple}${ext}`);
   console.log(`📦 正在为目标平台 [${triple}] 编译单文件 Sidecar: ${outputFile}`);
   execSync(
-    `bun build ${entry} --compile --target=${bunTarget} --outfile "${outputFile}"`,
+    `bun build ${entry} ${pdfWorkerEntry} --compile --target=${bunTarget} --outfile "${outputFile}"`,
     { stdio: "inherit" }
   );
   return outputFile;

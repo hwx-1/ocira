@@ -16,6 +16,8 @@ interface TaskChangesViewProps {
   worktreeBusy?: "apply" | "discard" | null;
   worktreeMessage?: string | null;
   compact?: boolean;
+  active?: boolean;
+  connected?: boolean;
   onExpand?: () => void;
   focusFileRequest?: { path: string; nonce: number } | null;
 }
@@ -25,20 +27,22 @@ export function TaskChangesView(props: TaskChangesViewProps) {
   const { task } = props;
   const effectiveWorktreePath = props.worktreePathOverride || task.worktreePath;
   const effectiveBaseRef = props.baseRefOverride || task.baseRef || undefined;
-  const isWorktree = task.isolation === "worktree" && Boolean(effectiveWorktreePath);
+  const isWorktree = task.isolation === "worktree";
   const source: ChangesSource | null = isWorktree
-    ? { kind: "worktree", cwd: effectiveWorktreePath!, taskId: task.id, baseRef: effectiveBaseRef }
+    ? (effectiveWorktreePath && effectiveBaseRef ? { kind: "worktree", cwd: effectiveWorktreePath, taskId: task.id, baseRef: effectiveBaseRef } : null)
     : task.workspacePath
       ? { kind: "local", cwd: task.workspacePath }
       : null;
-  const controller = useRepoChanges(source, true);
+  const controller = useRepoChanges(source, props.active !== false && props.connected !== false);
   const running = task.status === "running" || task.status === "queued";
 
   return (
     <ChangesWorkspace
       controller={controller}
       source={source}
-      connected
+      connected={props.connected !== false}
+      reviewOnly
+      noSourceMessage={isWorktree ? "等待任务工作树与对比基线就绪。" : undefined}
       tasks={[task]}
       selectedTaskId={task.id}
       reviewTaskId={task.id}

@@ -22,12 +22,12 @@ const STATUS_CHIP: Record<RunTaskStatus, string> = {
 };
 
 const INPUT =
-  "w-full rounded-lg border border-line-strong bg-surface px-2 py-1.5 text-xs text-fg outline-none focus:border-amber-border";
+  "oc-field w-full rounded-lg px-2 py-1.5 text-xs text-fg";
 const CHIP = "inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium whitespace-nowrap";
 const PRIMARY_BTN =
   "flex items-center justify-center gap-1.5 rounded-full bg-accent px-3 py-1.5 text-[12.5px] font-medium text-accent-contrast hover:opacity-90 disabled:opacity-50";
 const SECONDARY_BTN =
-  "flex items-center justify-center gap-1.5 rounded-full border border-line px-3 py-1.5 text-[12.5px] font-medium text-fg-muted hover:bg-hover disabled:opacity-50";
+  "oc-button oc-button--compact oc-button--subtle px-3 py-1.5";
 
 interface RunsPanelProps {
   collab: CollabApi;
@@ -141,17 +141,17 @@ export function RunsPanel({ collab, projects }: RunsPanelProps) {
               </button>
             </div>
 
-            <div className="flex flex-col gap-1.5 border-b border-line bg-subtle px-4 py-2.5">
+            <div className="flex flex-col gap-1.5 bg-subtle px-4 py-2.5">
               <textarea
                 rows={2}
-                className="w-full resize-none rounded-lg border border-line-strong bg-surface px-2 py-1.5 text-xs leading-[1.6] text-fg outline-none focus:border-amber-border"
+                className="oc-field w-full resize-none rounded-lg px-2 py-1.5 text-xs leading-[1.6] text-fg"
                 placeholder="新任务指令（可勾选依赖；无依赖立即派发）"
                 value={spec}
                 onChange={(e) => setSpec(e.target.value)}
               />
               <div className="flex flex-wrap items-center gap-1.5">
                 {tasks.map((t) => (
-                  <label key={t.id} className="flex items-center gap-1 rounded-full border border-line bg-surface px-2 py-0.5 text-[11px] text-fg-muted">
+                  <label key={t.id} className="flex items-center gap-1 rounded-full bg-surface px-2 py-0.5 text-[11px] text-fg-muted">
                     <input
                       type="checkbox"
                       checked={deps.includes(t.id)}
@@ -182,7 +182,7 @@ export function RunsPanel({ collab, projects }: RunsPanelProps) {
               {tasks.length === 0 && <div className="py-6 text-center text-xs text-fg-faint">这个 Run 还没有任务</div>}
               <div className="flex flex-col gap-2">
                 {tasks.map((t) => (
-                  <div key={t.id} className="border-b border-line py-2.5 last:border-b-0">
+                  <div key={t.id} className="py-2.5">
                     <div className="flex items-center gap-1.5 text-[11px] text-fg-faint">
                       <span>{t.id}</span>
                       <span className={`${CHIP} ${STATUS_CHIP[t.status]}`}>{STATUS_LABEL[t.status]}</span>

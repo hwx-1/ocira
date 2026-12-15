@@ -78,21 +78,23 @@ export function GitWorkflowPanel(props: GitWorkflowPanelProps) {
   const hasFeedback = Boolean(pr && (failedChecks.length > 0 || pr.reviewComments.length > 0 || pr.comments.length > 0));
 
   return (
-    <section className="shrink-0 border-t border-line bg-sidebar/60">
+    <section className="shrink-0 border-t border-line bg-sidebar/35">
       <div className="flex h-9 items-center gap-1 px-2">
-        <button type="button" className="flex h-7 items-center gap-1 rounded px-1.5 text-[12px] font-medium text-fg hover:bg-hover" onClick={() => setOpen((v) => !v)}>
+        <button type="button" className="oc-button oc-button--compact h-7 gap-1 px-1.5 text-xs" onClick={() => setOpen((v) => !v)}>
           {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
           Git 操作
         </button>
-        <div className="ml-1 flex items-center gap-0.5 rounded-lg bg-active/70 p-0.5">
+        <div className="ml-1 flex items-center gap-0.5">
           <button
             type="button"
-            className={`rounded-md px-2 py-0.5 text-[11px] ${tab === "commit" ? "bg-surface text-fg shadow-sm" : "text-fg-muted"}`}
+            className="oc-button oc-button--compact px-2 text-[11px]"
+            aria-pressed={tab === "commit"}
             onClick={() => { setTab("commit"); setOpen(true); }}
           >提交 / 推送</button>
           <button
             type="button"
-            className={`rounded-md px-2 py-0.5 text-[11px] ${tab === "pr" ? "bg-surface text-fg shadow-sm" : "text-fg-muted"}`}
+            className="oc-button oc-button--compact px-2 text-[11px]"
+            aria-pressed={tab === "pr"}
             onClick={() => { setTab("pr"); setOpen(true); }}
           >Pull Request</button>
         </div>
@@ -102,9 +104,9 @@ export function GitWorkflowPanel(props: GitWorkflowPanelProps) {
       </div>
 
       {open && tab === "commit" && (
-        <div className="border-t border-line px-3 py-2.5">
+        <div className="px-3 py-2.5">
           <textarea
-            className="h-[68px] w-full resize-y rounded-lg border border-line bg-surface p-2 text-xs leading-5 text-fg outline-none focus:border-amber-border"
+            className="oc-field h-[68px] w-full resize-y p-2 text-xs leading-5"
             value={message}
             onChange={(event) => setMessage(event.target.value)}
             placeholder="提交信息（可点「AI 生成」起草）"
@@ -112,7 +114,7 @@ export function GitWorkflowPanel(props: GitWorkflowPanelProps) {
           <div className="mt-2 flex flex-wrap items-center gap-2">
             <button
               type="button"
-              className="flex items-center gap-1 rounded-md px-2 py-1 text-[11.5px] text-fg-muted hover:bg-hover disabled:opacity-45"
+              className="oc-button oc-button--compact gap-1 px-2 text-[11.5px]"
               disabled={!connected || busy !== null || !status?.dirty}
               onClick={() => void run("message", async () => {
                 const res = await daemonRpc.request<{ message: string; model: string }>("git.commitMessage", { cwd });
@@ -130,7 +132,7 @@ export function GitWorkflowPanel(props: GitWorkflowPanelProps) {
             <div className="flex-1" />
             <button
               type="button"
-              className="flex items-center gap-1 rounded-md px-2.5 py-1 text-[11.5px] text-fg-muted hover:bg-hover disabled:opacity-45"
+              className="oc-button oc-button--compact gap-1 px-2.5 text-[11.5px]"
               disabled={!connected || busy !== null}
               onClick={() => void run("push", async () => {
                 const res = await daemonRpc.request<{ branch: string }>("git.push", { cwd });
@@ -142,7 +144,7 @@ export function GitWorkflowPanel(props: GitWorkflowPanelProps) {
             </button>
             <button
               type="button"
-              className="flex items-center gap-1 rounded-full bg-amber-bg px-3 py-1.5 text-[12px] font-medium text-amber hover:opacity-90 disabled:opacity-45"
+              className="oc-button oc-button--primary gap-1 px-3 text-xs"
               disabled={!connected || busy !== null || !message.trim() || !status?.dirty}
               onClick={() => void run("commit", async () => {
                 const res = await daemonRpc.request<{ sha: string; files: number; branch: string }>("git.commit", { cwd, message, all: commitAll });
@@ -158,7 +160,7 @@ export function GitWorkflowPanel(props: GitWorkflowPanelProps) {
       )}
 
       {open && tab === "pr" && (
-        <div className="max-h-[280px] overflow-y-auto border-t border-line px-3 py-2.5">
+        <div className="max-h-[280px] overflow-y-auto px-3 py-2.5">
           <div className="mb-2 flex items-center gap-2">
             <span className="text-xs font-medium text-fg">Pull Request</span>
             <div className="flex-1" />
@@ -177,22 +179,22 @@ export function GitWorkflowPanel(props: GitWorkflowPanelProps) {
               {busy === "draftPr" ? <Loader2 size={12} className="animate-spin" /> : <Sparkles size={12} />} AI 起草 PR
             </button>
           </div>
-          <div className="grid grid-cols-[1fr_180px] gap-2">
+          <div className="grid grid-cols-[minmax(0,1fr)_minmax(0,.7fr)] gap-2">
             <input
-              className="rounded-lg border border-line bg-surface px-2.5 py-1.5 text-xs text-fg outline-none focus:border-amber-border"
+              className="oc-field px-2.5 py-1.5 text-xs"
               value={prTitle}
               onChange={(event) => setPrTitle(event.target.value)}
               placeholder="PR 标题"
             />
             <input
-              className="rounded-lg border border-line bg-surface px-2.5 py-1.5 text-xs text-fg outline-none focus:border-amber-border"
+              className="oc-field px-2.5 py-1.5 text-xs"
               value={prBase}
               onChange={(event) => setPrBase(event.target.value)}
               placeholder="基线分支（留空自动）"
             />
           </div>
           <textarea
-            className="mt-2 h-20 w-full resize-y rounded-lg border border-line bg-surface p-2.5 text-xs leading-5 text-fg outline-none focus:border-amber-border"
+            className="oc-field mt-2 h-20 w-full resize-y p-2.5 text-xs leading-5"
             value={prBody}
             onChange={(event) => setPrBody(event.target.value)}
             placeholder="PR 描述（Markdown）"
@@ -203,7 +205,7 @@ export function GitWorkflowPanel(props: GitWorkflowPanelProps) {
             </span>
             <button
               type="button"
-              className="flex items-center gap-1 rounded-full bg-amber-bg px-3 py-1.5 text-[12px] text-amber disabled:opacity-45"
+              className="oc-button oc-button--primary gap-1 px-3 text-xs"
               disabled={!connected || busy !== null || !prTitle.trim()}
               onClick={() => void run("createPr", async () => {
                 const res = await daemonRpc.request<{ url: string; number: number }>("git.prCreate", { cwd, title: prTitle, body: prBody, base: prBase || undefined });
@@ -215,7 +217,7 @@ export function GitWorkflowPanel(props: GitWorkflowPanelProps) {
           </div>
 
           {pr?.pr && (
-            <div className="mt-3 rounded-lg border border-line p-2.5">
+            <div className="mt-3 rounded-lg bg-subtle/60 p-2.5">
               <div className="flex flex-wrap items-center gap-2 text-xs">
                 <a className="text-blue underline" href={pr.pr.url} target="_blank" rel="noreferrer">#{pr.pr.number} {pr.pr.title}</a>
                 {pr.checks.map((check) => (

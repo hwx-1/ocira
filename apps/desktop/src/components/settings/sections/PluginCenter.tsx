@@ -321,7 +321,7 @@ export function PluginCenter() {
             <Button disabled={!connected || busy} onClick={() => void installLocal("folder")}>{t("plugins.install.folder")}</Button>
             <Button disabled={!connected || busy} onClick={() => void installLocal("zip")}>{t("plugins.install.zip")}</Button>
           </div>
-          <div className="grid gap-2 border-t border-line pt-2 md:grid-cols-3">
+          <div className="grid gap-2 pt-3 md:grid-cols-3">
             <TextInput value={npmName} onChange={(e) => setNpmName(e.target.value)} placeholder={t("plugins.install.npmName")} />
             <TextInput value={npmVersion} onChange={(e) => setNpmVersion(e.target.value)} placeholder="1.0.0" />
             <TextInput value={npmIntegrity} onChange={(e) => setNpmIntegrity(e.target.value)} placeholder="sha512-..." />

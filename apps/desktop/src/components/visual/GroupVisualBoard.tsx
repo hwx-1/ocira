@@ -213,7 +213,7 @@ export function GroupVisualBoard({
                   )}
 
                   {/* 实时进度流 */}
-                  <div className="mt-auto rounded-lg border border-line/70 bg-subtle/50 p-2">
+                  <div className="mt-auto rounded-lg bg-subtle/75 p-2">
                     {card.progressFeed.length > 0 ? (
                       <div className="flex flex-col gap-1">
                         {card.progressFeed.slice(-3).map((entry) => (
@@ -239,11 +239,11 @@ export function GroupVisualBoard({
                 </div>
 
                 {/* 底部操作：打开 Worker 实时详情 / 打开完整任务详情 */}
-                <div className="flex items-center gap-1.5 border-t border-line/80 bg-subtle/30 px-3 py-2">
+                <div className="flex items-center gap-1.5 px-3 pt-1 pb-2.5">
                   {card.workerId ? (
                     <button
                       type="button"
-                      className="inline-flex flex-1 items-center justify-center gap-1 rounded-lg border border-line bg-surface px-2.5 py-1 text-[11.5px] font-medium text-fg hover:bg-hover"
+                      className="oc-button oc-button--subtle inline-flex flex-1 items-center justify-center gap-1 rounded-lg px-2.5 py-1 text-[11.5px] font-medium"
                       onClick={() => onOpenWorker(card.workerId!)}
                     >
                       <Terminal size={11} />
@@ -253,7 +253,7 @@ export function GroupVisualBoard({
                   {card.taskId ? (
                     <button
                       type="button"
-                      className="inline-flex flex-1 items-center justify-center gap-1 rounded-lg border border-line bg-surface px-2.5 py-1 text-[11.5px] font-medium text-fg-muted hover:bg-hover hover:text-fg"
+                      className="oc-button oc-button--subtle inline-flex flex-1 items-center justify-center gap-1 rounded-lg px-2.5 py-1 text-[11.5px] font-medium"
                       onClick={() => onOpenTask(card.taskId!)}
                     >
                       <span>任务详情</span>
