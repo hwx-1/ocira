@@ -102,3 +102,8 @@ test("queuedChatSendLabel falls back to attachment description", () => {
   const fileOnly = createQueuedChatSend({ text: "", files: [file("f1")] })!;
   assert.equal(queuedChatSendLabel(fileOnly), "f1.txt");
 });
+
+test("queued items retain their original delivery destination", () => {
+  const queued = createQueuedChatSend({ text: "发给原配对桌面", destination: "desktop:original:chat" });
+  assert.equal(queued?.destination, "desktop:original:chat");
+});

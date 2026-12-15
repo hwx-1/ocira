@@ -1,4 +1,5 @@
 import { randomUUID } from "expo-crypto";
+import { buildDesktopChatParams } from "@/lib/desktop-chat-message";
 import * as Clipboard from "expo-clipboard";
 import * as Haptics from "expo-haptics";
 import { useRouter } from "expo-router";
@@ -747,6 +748,16 @@ export default function HomeChatScreen() {
         }
 
         // 桌面对话模式：经 E2EE 直连桌面引擎 chat.send 流式回复
+        let chatParams: ReturnType<typeof buildDesktopChatParams>;
+        try {
+          chatParams = buildDesktopChatParams(promptWithFiles, attached, {
+            sessionId: desktopSessionId,
+            projectPath: desktopWorkspace || projects[0]?.path
+          });
+        } catch (error) {
+          setError(error instanceof Error ? error.message : String(error));
+          return;
+        }
         messageSeqRef.current += 1;
         const userMessage: ChatMessage = {
           id: `desk-u-${messageSeqRef.current}`,
@@ -774,13 +785,8 @@ export default function HomeChatScreen() {
         earlyDesktopEventsRef.current = [];
         beginTypewriter(assistantId);
         try {
-          const chatProjectPath = desktopWorkspace || projects[0]?.path || "";
-          const res = await request<{ chatId: string; sessionId: string }>("chat.send", {
-            messages: [{ role: "user", content: promptWithFiles || "请查看图片" }],
-            ...(desktopSessionId ? { sessionId: desktopSessionId } : {}),
-            // AI 生成的素材（图片/图标/PDF 等）落盘到当前选中项目
-            ...(chatProjectPath ? { projectPath: chatProjectPath } : {})
-          });
+          const res = await request<{ chatId: string; sessionId: string }>("chat.send", chatParams);
+          if (desktopAssistantIdRef.current !== assistantId) return;
           pendingDesktopSendRef.current = false;
           desktopChatIdRef.current = res.chatId;
           if (res.sessionId) setDesktopSessionId(res.sessionId);
@@ -790,6 +796,7 @@ export default function HomeChatScreen() {
             if (String(evt.chatId ?? "") === res.chatId) applyDesktopChatEvent(evt);
           }
         } catch (err) {
+          if (desktopAssistantIdRef.current !== assistantId) return;
           pendingDesktopSendRef.current = false;
           earlyDesktopEventsRef.current = [];
           desktopChatIdRef.current = null;
@@ -915,6 +922,20 @@ export default function HomeChatScreen() {
   );
 
   /** 是否允许「对话进行中按回车排队」：桌面任务模式下 streaming 只是一瞬的创建态，不排队 */
+  const queueDestination = target === "desktop"
+    ? `desktop:${active?.pairingId ?? ""}:${desktopMode}`
+    : "cloud";
+  useEffect(() => {
+    if (target !== "desktop" || peerOnline || !desktopAssistantIdRef.current) return;
+    const assistantId = desktopAssistantIdRef.current;
+    pendingDesktopSendRef.current = false;
+    earlyDesktopEventsRef.current = [];
+    desktopAssistantIdRef.current = null;
+    desktopChatIdRef.current = null;
+    flushTypewriter();
+    attachAssistantError(assistantId, "桌面端连接已中断，重连后可重新发送");
+    setStreaming(false);
+  }, [attachAssistantError, flushTypewriter, peerOnline, target]);
   const queueingAllowed = !(target === "desktop" && desktopMode === "task");
   const composerReady = target === "cloud" ? Boolean(modelId) : Boolean(active && peerOnline);
   // 本轮一收敛（正常结束或用户点停止）就立刻放行等待队列，不做额外延迟
@@ -932,10 +953,11 @@ export default function HomeChatScreen() {
     if (!queueFlushReady) return;
     const { next, rest } = takeNextChatSend(queuedSendsRef.current);
     if (!next) return;
+    if (next.destination && next.destination !== queueDestination) return;
     queuedSendsRef.current = rest;
     setQueuedSends(rest);
     void sendText(next.text, { images: next.images, files: next.files, consumeDraft: false });
-  }, [queueFlushReady, sendText]);
+  }, [queueDestination, queueFlushReady, sendText]);
 
   const handlePickLibrary = useCallback(async () => {
     setToolsOpen(false);
@@ -1020,7 +1042,17 @@ export default function HomeChatScreen() {
     if (voice.listening) voice.stop();
     setToolsOpen(false);
     if (streamingRef.current) {
-      const item = createQueuedChatSend({ text: input, images: chatImages, files: chatFiles });
+      if (target === "desktop" && desktopMode === "chat") {
+        try {
+          buildDesktopChatParams(composeMessageWithFiles(input.trim(), chatFiles), chatImages, {
+            sessionId: desktopSessionId, projectPath: desktopWorkspace || projects[0]?.path
+          });
+        } catch (error) {
+          setError(error instanceof Error ? error.message : String(error));
+          return;
+        }
+      }
+      const item = createQueuedChatSend({ text: input, images: chatImages, files: chatFiles, destination: queueDestination });
       if (!item) return;
       updateQueue((queue) => enqueueChatSend(queue, item));
       setInput("");
@@ -1029,7 +1061,7 @@ export default function HomeChatScreen() {
       return;
     }
     void sendText(input);
-  }, [chatFiles, chatImages, input, sendText, updateQueue, voice]);
+  }, [chatFiles, chatImages, desktopMode, desktopSessionId, desktopWorkspace, input, projects, queueDestination, sendText, target, updateQueue, voice]);
   const recentChats = useMemo(() => conversations.slice(0, 3), [conversations]);
 
   const suggestions = useMemo(

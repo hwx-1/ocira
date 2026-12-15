@@ -137,6 +137,7 @@ export class RemoteEngineClient {
   private handshakeTimer: ReturnType<typeof setTimeout> | null = null;
   private disposed = true;
   private hostOnline = false;
+  private relayPeerOnline = false;
   private clientAppVersion: string | undefined;
 
   public setClientAppVersion(version: string | undefined): void {
@@ -160,7 +161,7 @@ export class RemoteEngineClient {
   }
 
   public get connected(): boolean {
-    if (this.ws?.readyState !== 1) return false;
+    if (this.ws?.readyState !== 1 || !this.hostOnline) return false;
     return this.protocol === 2 ? this.authenticated : true;
   }
 
@@ -188,13 +189,7 @@ export class RemoteEngineClient {
       if (!pairing.key) throw new Error("旧版配对缺少端到端密钥，请重新配对");
       this.key = importPairingKey(pairing.key);
     }
-    try {
-      await this.open();
-    } catch (err) {
-      this.ws = null;
-      this.scheduleReconnect();
-      throw err;
-    }
+    await this.open();
   }
 
   public disconnect(): void {
@@ -205,6 +200,7 @@ export class RemoteEngineClient {
     }
     this.clearHandshakeTimer();
     this.retries = 0;
+    this.relayPeerOnline = false;
     this.setHostOnline(false);
     const ws = this.ws;
     this.ws = null;
@@ -272,60 +268,95 @@ export class RemoteEngineClient {
 
     const protocol = this.protocol;
     const url = `${pairing.relay.replace(/^http/, "ws").replace(/\/+$/, "")}/v1/remote/ws?role=client&token=${encodeURIComponent(pairing.clientToken)}&protocol=${protocol}`;
-    const ws = new WebSocket(url);
-    this.ws = ws;
-
-    await new Promise<void>((resolve, reject) => {
-      const onOpen = () => {
-        ws.removeEventListener("error", onError);
-        resolve();
-      };
-      const onError = () => {
-        ws.removeEventListener("open", onOpen);
-        try {
-          ws.close();
-        } catch {
-          // 握手失败时关闭即可
-        }
-        reject(new Error("连接中继失败"));
-      };
-      ws.addEventListener("open", onOpen);
-      ws.addEventListener("error", onError);
-    });
-
-    if (this.ws !== ws) {
-      try {
-        ws.close();
-      } catch {
-        // 已被 disconnect 取代
-      }
+    let ws: WebSocket;
+    try {
+      ws = new WebSocket(url);
+    } catch {
+      this.scheduleReconnect();
       return;
     }
-    this.retries = 0;
+    this.ws = ws;
 
-    ws.addEventListener("message", (event: { data?: unknown }) => {
-      this.handleFrame(String(event.data ?? ""));
+    await new Promise<void>((resolve) => {
+      // Register all listeners synchronously: a peer announcement or rejection
+      // can already be queued by the relay when the socket opens.
+      ws.addEventListener("open", () => {
+        if (this.ws !== ws || this.disposed) return;
+        resolve();
+      });
+      ws.addEventListener("message", (event: { data?: unknown }) => {
+        if (this.ws === ws && !this.disposed) this.handleFrame(String(event.data ?? ""));
+      });
+      ws.addEventListener("close", (event: { code?: number }) => {
+        if (this.ws === ws && (event.code === 4001 || event.code === 4401 || event.code === 4402)) {
+          this.fail("远程操作凭证无效、配对已撤销或协议不受支持");
+        }
+        this.handleClose(ws);
+        resolve();
+      });
+      ws.addEventListener("error", () => {
+        this.handleClose(ws);
+        resolve();
+      });
     });
-    ws.addEventListener("close", () => this.handleClose(ws));
-    ws.addEventListener("error", () => this.handleClose(ws));
+  }
 
-    if (protocol === 2) {
-      // v2：连接建立后立刻发 e2ee_hello，等宿主 ready 后再在密文通道内鉴权
-      this.session = ClientSession.create({
-        pinnedHostPublicKeyB64: pairing.hostPublicKeyB64 as string,
+  private resetPeerSession(): void {
+    this.clearHandshakeTimer();
+    this.session = null;
+    this.authenticated = false;
+    this.hostCapabilities = [];
+    this.setHostOnline(false);
+    this.rejectPending("桌面端连接已中断");
+  }
+
+  private handlePeer(online: boolean): void {
+    const ws = this.ws;
+    if (!ws || ws.readyState !== 1) return;
+    const wasOnline = this.relayPeerOnline;
+    this.relayPeerOnline = online;
+    if (!online) {
+      this.resetPeerSession();
+      this.emitState("reconnecting");
+      return;
+    }
+
+    if (this.protocol === 1) {
+      this.retries = 0;
+      this.setHostOnline(true);
+      this.emitState("connected");
+      return;
+    }
+
+    // A repeated positive announcement can mean the relay replaced the host
+    // socket without an intervening offline message. Replace our socket too
+    // so in-flight frames from the old host cannot enter the new handshake.
+    if (wasOnline && this.session) {
+      this.handleClose(ws);
+      return;
+    }
+    this.resetPeerSession();
+    const pairing = this.pairing;
+    if (!pairing?.hostPublicKeyB64) {
+      this.fail("配对缺少宿主公钥，请重新配对");
+      return;
+    }
+    try {
+      const session = ClientSession.create({
+        pinnedHostPublicKeyB64: pairing.hostPublicKeyB64,
         transport: "relay",
         relayHostId: pairing.hostId,
         clientAppVersion: this.clientAppVersion
       });
+      this.session = session;
       this.emitState("handshaking");
       this.handshakeTimer = setTimeout(() => {
-        this.handshakeTimer = null;
-        this.fail("端到端握手超时");
+        if (this.ws === ws && this.session === session) this.handleClose(ws);
       }, HANDSHAKE_TIMEOUT_MS);
-      ws.send(JSON.stringify(this.session.hello));
-      return;
+      ws.send(JSON.stringify(session.hello));
+    } catch {
+      this.fail("无法启动端到端握手，请检查配对配置");
     }
-    this.emitState("connected");
   }
 
   private clearHandshakeTimer(): void {
@@ -338,13 +369,11 @@ export class RemoteEngineClient {
   private handleClose(ws: WebSocket): void {
     if (this.ws !== ws) return;
     this.ws = null;
-    this.session = null;
-    this.authenticated = false;
-    this.hostCapabilities = [];
-    this.clearHandshakeTimer();
-    this.setHostOnline(false);
-    this.rejectPending("连接已断开");
+    this.relayPeerOnline = false;
+    this.resetPeerSession();
+    try { ws.close(); } catch { /* 已关闭 */ }
     if (this.disposed) return;
+    this.emitState("reconnecting");
     this.scheduleReconnect();
   }
 
@@ -362,13 +391,9 @@ export class RemoteEngineClient {
   /** 握手 / 帧校验失败：断开并停止重连（需要用户重新配对或宿主升级） */
   private fail(message: string): void {
     this.disposed = true;
-    this.clearHandshakeTimer();
+    const ws = this.ws;
+    if (ws) this.handleClose(ws);
     this.emitState("failed", message);
-    try {
-      this.ws?.close();
-    } catch {
-      // 忽略
-    }
   }
 
   private handleFrame(raw: string): void {
@@ -380,20 +405,14 @@ export class RemoteEngineClient {
     }
     if (frame.sys) {
       if (frame.sys === "peer") {
-        this.setHostOnline(Boolean(frame.online));
+        if (typeof frame.online === "boolean") this.handlePeer(frame.online);
       } else if (frame.sys === "error") {
         // 中继明确拒绝：凭证失效或配对已撤销，重连无意义
-        this.disposed = true;
-        this.emitState("failed", frame.message ?? "远程操作凭证无效或配对已撤销");
-        try {
-          this.ws?.close();
-        } catch {
-          // 忽略
-        }
+        this.fail(frame.message ?? "远程操作凭证无效或配对已撤销");
       }
       return;
     }
-    if (frame.type === "e2ee_reject") {
+    if (frame.type === "e2ee_reject" && this.protocol === 2 && this.session) {
       const code = typeof frame.code === "number" ? `，错误码 ${frame.code}` : "";
       this.fail(`宿主拒绝握手（${frame.reason ?? "unknown"}${code}）`);
       return;
@@ -431,7 +450,8 @@ export class RemoteEngineClient {
         this.fail("握手状态异常");
         return;
       }
-      this.ws?.send(frameEnvelope(auth));
+      try { this.ws?.send(frameEnvelope(auth)); }
+      catch { if (this.ws) this.handleClose(this.ws); }
       return;
     }
 
@@ -449,7 +469,9 @@ export class RemoteEngineClient {
         return;
       }
       this.authenticated = true;
+      this.retries = 0;
       this.clearHandshakeTimer();
+      this.setHostOnline(true);
       this.emitState("connected");
       return;
     }

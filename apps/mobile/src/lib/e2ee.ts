@@ -434,7 +434,7 @@ export class ClientSession {
   }): ClientSession {
     const pinned = decodeCanonicalBase64(args.pinnedHostPublicKeyB64, KEY_LENGTH);
     if (!pinned) throw new Error("配对链接里的宿主公钥不是规范编码的 32 字节");
-    const secretKey = args.clientSecretKey ?? x25519.utils.randomSecretKey();
+    const secretKey = args.clientSecretKey ?? randomBytes(KEY_LENGTH);
     const publicKey = x25519.getPublicKey(secretKey);
     const clientNonce = args.clientNonce ?? randomBytes(NONCE_LENGTH);
     const hello: E2eeHello = {

@@ -241,14 +241,25 @@ export function RemoteProvider({ children }: { children: ReactNode }) {
     if (!client || !client.connected) return;
     if (!client.capabilities.includes("remote.events.ack.v1")) return;
     const stream = streamRef.current;
+    const token = stream.token;
     try {
       const result = await client.request<RemoteSubscribeResult>(
         "remote.subscribe",
-        stream.token ? { resume: { streamToken: stream.token, lastSeq: stream.lastSeq } } : {}
+        token ? { resume: { streamToken: token, lastSeq: stream.lastSeq } } : {}
       );
-      stream.token = result.streamToken;
+      if (streamRef.current === stream && client.connected) stream.token = result.streamToken;
     } catch {
+      if (streamRef.current !== stream || !client.connected) return;
       stream.token = undefined;
+      if (!token) return;
+      // A restarted desktop may no longer know the token from the prior
+      // process. Mint a subscription on the freshly authenticated connection.
+      try {
+        const result = await client.request<RemoteSubscribeResult>("remote.subscribe", {});
+        if (streamRef.current === stream && client.connected) stream.token = result.streamToken;
+      } catch {
+        // The connection may have dropped again; retry on the next handshake.
+      }
     }
   }, []);
 
@@ -391,7 +402,7 @@ export function RemoteProvider({ children }: { children: ReactNode }) {
         setProtocol(client.protocol);
         setCapabilities([...client.capabilities]);
       }
-      if (next === "connecting" || next === "reconnecting") {
+      if (next !== "connected") {
         setCapabilities([]);
       }
     });
@@ -505,7 +516,7 @@ export function RemoteProvider({ children }: { children: ReactNode }) {
 
   const connect = useCallback((pairing: RemotePairingRecord) => {
     setError(null);
-    setActive(pairing);
+    setActive({ ...pairing });
     void prefs.set(ACTIVE_PAIRING_PREF, pairing.pairingId);
   }, []);
 

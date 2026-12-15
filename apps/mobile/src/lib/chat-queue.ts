@@ -13,6 +13,7 @@ export interface QueuedChatSend {
   text: string;
   images: PickedImage[];
   files: PickedFile[];
+  destination?: string;
 }
 
 let queuedSeq = 0;
@@ -22,6 +23,7 @@ export function createQueuedChatSend(input: {
   text: string;
   images?: PickedImage[];
   files?: PickedFile[];
+  destination?: string;
 }): QueuedChatSend | null {
   const text = input.text.trim();
   const images = input.images ?? [];
@@ -32,7 +34,8 @@ export function createQueuedChatSend(input: {
     id: `queued-${Date.now()}-${queuedSeq}`,
     text,
     images: [...images],
-    files: [...files]
+    files: [...files],
+    ...(input.destination ? { destination: input.destination } : {})
   };
 }
 

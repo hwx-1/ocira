@@ -10,7 +10,8 @@ import {
   encodeIv,
   encodeTranscript,
   openFrame,
-  sealFrame
+  sealFrame,
+  setRemoteRandomSource
 } from "../e2ee";
 
 /**
@@ -210,4 +211,21 @@ test("握手：pin 不符 / nonce 未回显 / 多字段 / 版本过低一律拒�
     ok: false,
     reason: "server-too-old"
   });
+});
+
+test("injected native RNG supplies both the X25519 secret and nonce", () => {
+  const calls: number[] = [];
+  setRemoteRandomSource((n) => {
+    calls.push(n);
+    return Uint8Array.from(calls.length === 1 ? clientSecretKey : clientNonce);
+  });
+  try {
+    const session = ClientSession.create({
+      pinnedHostPublicKeyB64: vectors.expected.hostPublicKeyB64, transport: "relay", relayHostId: "host-vector"
+    });
+    assert.deepEqual(calls, [32, 32]);
+    assert.deepEqual(session.hello, vectors.inputs.hello);
+  } finally {
+    setRemoteRandomSource(null);
+  }
 });
