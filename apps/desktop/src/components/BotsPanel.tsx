@@ -999,7 +999,7 @@ function BotHome({ bot, experts, models, taskModels, projects, collab, onError, 
           <label className="mb-2.5 block"><span className={LABEL}>{t("name")}</span><input className={INPUT} value={draft.name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} /></label>
           <div className="mb-2.5">
             <span className={LABEL}>{t("botAvatar")}</span>
-            <BotAvatarPicker value={draft.avatar} onChange={(avatar) => setDraft({ ...draft, avatar })} />
+            <BotAvatarPicker isEn={isEn} value={draft.avatar} onChange={(avatar) => setDraft({ ...draft, avatar })} />
           </div>
           <label className="mb-2.5 block"><span className={LABEL}>{t("defaultProject")}</span><select className={INPUT} value={draft.projectPath} onChange={(e) => setDraft({ ...draft, projectPath: e.target.value })}><option value="">{t("selectLater")}</option>{projects.map((p) => <option key={p.path} value={p.path}>{p.name}</option>)}</select></label>
           <div className="mb-2.5">

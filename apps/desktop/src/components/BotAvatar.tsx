@@ -1,4 +1,14 @@
 import React from "react";
+import rabbit3d from "../assets/bot-avatar-3d/rabbit.webp";
+import fox3d from "../assets/bot-avatar-3d/fox.webp";
+import sloth3d from "../assets/bot-avatar-3d/sloth.webp";
+import bogoPortrait from "../assets/bot-avatar-3d/bogo.webp";
+import clawhauserPortrait from "../assets/bot-avatar-3d/clawhauser.webp";
+import gazellePortrait from "../assets/bot-avatar-3d/gazelle.webp";
+import bellwetherPortrait from "../assets/bot-avatar-3d/bellwether.webp";
+import lionheartPortrait from "../assets/bot-avatar-3d/lionheart.webp";
+import bonniePortrait from "../assets/bot-avatar-3d/bonnie.webp";
+import stuPortrait from "../assets/bot-avatar-3d/stu.webp";
 import {
   BookOpen,
   Bot,
@@ -30,9 +40,24 @@ export interface BotAvatarPreset {
   bg: string;
   icon?: LucideIcon;
   mascot?: BotMascotKind;
+  sprite?: string;
 }
 
+export const ANIMATED_3D_BOT_AVATARS = [
+  { id: "rabbit-3d", label: "朱迪", labelEn: "Judy Hopps", color: "#2a9687", bg: "#e0f4f0", sprite: rabbit3d },
+  { id: "fox-3d", label: "尼克", labelEn: "Nick Wilde", color: "#df672a", bg: "#fff0dc", sprite: fox3d },
+  { id: "sloth-3d", label: "闪电", labelEn: "Flash", color: "#996452", bg: "#f5e8df", sprite: sloth3d },
+  { id: "bogo-3d", label: "牛局长", labelEn: "Chief Bogo", color: "#4b6e88", bg: "#e4edf6", sprite: bogoPortrait },
+  { id: "clawhauser-3d", label: "豹警官", labelEn: "Clawhauser", color: "#cf8234", bg: "#fff0d7", sprite: clawhauserPortrait },
+  { id: "gazelle-3d", label: "夏奇羊", labelEn: "Gazelle", color: "#be4f75", bg: "#ffedf4", sprite: gazellePortrait },
+  { id: "bellwether-3d", label: "羊副市长", labelEn: "Bellwether", color: "#9574ad", bg: "#f4eafa", sprite: bellwetherPortrait },
+  { id: "lionheart-3d", label: "狮市长", labelEn: "Lionheart", color: "#b66b34", bg: "#f8eee1", sprite: lionheartPortrait },
+  { id: "bonnie-3d", label: "兔妈妈", labelEn: "Bonnie Hopps", color: "#a16583", bg: "#f8ecf4", sprite: bonniePortrait },
+  { id: "stu-3d", label: "兔爸爸", labelEn: "Stu Hopps", color: "#a47955", bg: "#f7ebdc", sprite: stuPortrait }
+] as const satisfies readonly BotAvatarPreset[];
+
 export const BOT_AVATAR_PRESETS: BotAvatarPreset[] = [
+  ...ANIMATED_3D_BOT_AVATARS,
   // 拟人动物角色插画头像（默认优先，按岗位分配人格）
   { id: "cat", label: "黑耳精灵", labelEn: "Neko", color: "#3b82f6", bg: "#dbeafe", mascot: "cat" },
   { id: "bear", label: "棕熊管家", labelEn: "Bear", color: "#8b5a2b", bg: "#dbeafe", mascot: "bear" },
@@ -93,7 +118,7 @@ export function normalizeBotAvatarId(raw?: string | null): string {
 }
 
 export function resolveBotAvatar(raw?: string | null): BotAvatarPreset {
-  return PRESET_BY_ID.get(normalizeBotAvatarId(raw)) ?? BOT_AVATAR_PRESETS[0];
+  return PRESET_BY_ID.get(normalizeBotAvatarId(raw)) ?? PRESET_BY_ID.get("cat")!;
 }
 
 /**
@@ -325,6 +350,28 @@ export function BotAvatar({
   } as const;
   const motionVars = { "--ba-delay": `${botAvatarMotionDelayMs(preset.id)}ms` } as React.CSSProperties;
 
+  if (preset.sprite) {
+    return (
+      <span
+        ref={hostRef}
+        title={title}
+        aria-hidden={title ? undefined : true}
+        {...motionProps}
+        data-renderer="3d-sprite"
+        className={`bot-avatar relative inline-flex shrink-0 overflow-hidden ${spec.box} ${className}`}
+        style={{ backgroundColor: preset.bg, ...motionVars }}
+      >
+        <img
+          src={preset.sprite}
+          className="ba-3d-strip"
+          alt=""
+          decoding="async"
+          draggable={false}
+        />
+      </span>
+    );
+  }
+
   if (preset.mascot) {
     return (
       <span
@@ -362,42 +409,58 @@ export function BotAvatar({
 export function BotAvatarPicker({
   value,
   onChange,
-  accentColor
+  accentColor,
+  isEn = false
 }: {
   value: string;
   onChange: (id: string) => void;
   accentColor?: string | null;
+  isEn?: boolean;
 }) {
   const currentId = normalizeBotAvatarId(value);
+  const [previewId, setPreviewId] = React.useState<string | null>(null);
+  const renderPreset = (preset: BotAvatarPreset) => {
+    const active = currentId === preset.id;
+    const animate = preset.sprite ? (previewId ?? currentId) === preset.id : active;
+    const label = isEn ? preset.labelEn : preset.label;
+    return (
+      <button
+        key={preset.id}
+        type="button"
+        title={label}
+        aria-label={label}
+        aria-pressed={active}
+        onClick={() => onChange(preset.id)}
+        onMouseEnter={() => setPreviewId(preset.id)}
+        onMouseLeave={() => setPreviewId(null)}
+        onFocus={() => setPreviewId(preset.id)}
+        onBlur={() => setPreviewId(null)}
+        className={`flex min-w-0 flex-col items-center justify-center gap-1 rounded-xl transition-colors focus-visible:outline-2 focus-visible:outline-accent ${preset.sprite ? "px-1 py-1.5" : "h-9 w-9"} ${
+          active ? "ring-2 ring-accent ring-offset-1 ring-offset-surface" : "hover:bg-subtle"
+        }`}
+      >
+        <BotAvatar
+          avatar={preset.id}
+          accentColor={preset.mascot || preset.sprite ? undefined : accentColor}
+          size={preset.sprite ? "lg" : "md"}
+          state={preset.sprite ? "idle" : active ? "working" : "idle"}
+          animated={animate}
+        />
+        {preset.sprite && <span className="max-w-full truncate text-[10px] text-fg-muted">{label}</span>}
+      </button>
+    );
+  };
+
   return (
-    <div className="grid grid-cols-6 gap-1.5">
-      {BOT_AVATAR_PRESETS.map((preset) => {
-        const active = currentId === preset.id;
-        return (
-          <button
-            key={preset.id}
-            type="button"
-            title={preset.label}
-            aria-label={preset.label}
-            aria-pressed={active}
-            onClick={() => onChange(preset.id)}
-            className={`flex h-9 w-9 items-center justify-center rounded-xl transition-all ${
-              active
-                ? "scale-105 ring-2 ring-accent ring-offset-1 ring-offset-surface"
-                : "opacity-85 hover:scale-105 hover:opacity-100"
-            }`}
-          >
-            {/* 选择器里 20 个头像同时眨眼是噪音：只让当前选中的那个演示动作 */}
-            <BotAvatar
-              avatar={preset.id}
-              accentColor={preset.mascot ? undefined : accentColor}
-              size="md"
-              state={active ? "working" : "idle"}
-              animated={active}
-            />
-          </button>
-        );
-      })}
+    <div className="space-y-3">
+      <div>
+        <div className="mb-2 text-[11px] font-semibold text-fg">{isEn ? "Zootopia portraits" : "《疯狂动物城》动态头像"}</div>
+        <div className="grid grid-cols-5 gap-1.5">{ANIMATED_3D_BOT_AVATARS.map(renderPreset)}</div>
+      </div>
+      <div>
+        <div className="mb-2 text-[11px] font-medium text-fg-faint">{isEn ? "Classic avatars" : "经典头像"}</div>
+        <div className="grid grid-cols-6 gap-1.5">{BOT_AVATAR_PRESETS.filter((preset) => !preset.sprite).map(renderPreset)}</div>
+      </div>
     </div>
   );
 }

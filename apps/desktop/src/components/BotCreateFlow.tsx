@@ -31,7 +31,7 @@ import type { ProjectInfo } from "../lib/workspace-types";
 import { useI18n } from "../lib/i18n";
 import { botRoleInput, canBindBotExpert, initialBotRole, readBotExpert, selectBotExpert } from "../lib/bot-identity";
 import { BotApprovalField, BotExpertField } from "./BotExecutionFields";
-import { BotAvatar, BotAvatarPicker, MASCOT_AVATAR_IDS, normalizeBotAvatarId } from "./BotAvatar";
+import { BotAvatar, BotAvatarPicker, ANIMATED_3D_BOT_AVATARS, normalizeBotAvatarId } from "./BotAvatar";
 import {
   BotModelSelector,
   importPendingLocalSelection,
@@ -447,7 +447,7 @@ function BotCreateStudio({
 }) {
   const defaultAvatar = template?.avatar
     ? normalizeBotAvatarId(template.avatar)
-    : MASCOT_AVATAR_IDS[existingBotCount % MASCOT_AVATAR_IDS.length];
+    : ANIMATED_3D_BOT_AVATARS[existingBotCount % ANIMATED_3D_BOT_AVATARS.length].id;
 
   const [name, setName] = useState(template?.name ?? seedName);
   const [avatar, setAvatar] = useState(defaultAvatar);
@@ -605,7 +605,7 @@ function BotCreateStudio({
             </button>
 
             {avatarMenuOpen && (
-              <div className="absolute top-[calc(100%+8px)] left-0 z-[200] w-[264px] rounded-2xl border border-line-strong bg-surface p-3 shadow-[0_16px_44px_rgba(0,0,0,0.16)]">
+              <div className="absolute top-[calc(100%+8px)] left-0 z-[200] max-h-[min(340px,50vh)] w-[264px] overflow-y-auto rounded-2xl border border-line-strong bg-surface p-3 shadow-[0_16px_44px_rgba(0,0,0,0.16)]">
                 <div className="mb-2 text-[11px] font-medium text-fg-faint">
                   {isEn ? "Avatar" : "选择头像"}
                 </div>
@@ -615,6 +615,7 @@ function BotCreateStudio({
                     setAvatar(next);
                   }}
                   accentColor={accentColor}
+                  isEn={isEn}
                 />
                 <div className="mt-3 border-t border-line pt-2.5">
                   <div className="mb-2 text-[11px] font-medium text-fg-faint">

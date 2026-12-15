@@ -2691,3 +2691,29 @@ button {
   .change-file-actions { opacity: 1; }
   .change-file-row.has-file-actions .change-file-stats { opacity: 0; }
 }
+
+/* Offline animated character portraits: play a bundled strip, not a WebGL
+   context. The untransformed frame is also the reduced-motion fallback. */
+.bot-avatar .ba-3d-strip {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 2400%;
+  max-width: none;
+  height: 100%;
+  pointer-events: none;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .bot-avatar[data-motion="on"]:not([data-state="done"]):not([data-state="error"]) .ba-3d-strip {
+    animation: bot-avatar-3d-frames 2.832s steps(24, end) infinite;
+    animation-delay: var(--ba-delay, 0ms);
+  }
+
+  .bot-avatar[data-motion="on"][data-state="working"] .ba-3d-strip {
+    animation-duration: 1.65s;
+  }
+}
+
+@keyframes bot-avatar-3d-frames {
+  to { transform: translateX(-100%); }
+}

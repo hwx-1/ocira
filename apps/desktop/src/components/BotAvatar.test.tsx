@@ -2,8 +2,10 @@ import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import {
+  ANIMATED_3D_BOT_AVATARS,
   BOT_AVATAR_PRESETS,
   BotAvatar,
+  BotAvatarPicker,
   MASCOT_AVATAR_IDS,
   normalizeBotAvatarId,
   resolveBotAvatar
@@ -97,5 +99,38 @@ describe("BotAvatar 渲染与降级", () => {
     expect(wrapperTag).toContain('title="黑耳精灵"');
     // 只有最外层载体承担可访问名称，内层插画始终是装饰
     expect(wrapperTag).not.toContain("aria-hidden");
+  });
+});
+
+describe("3D animal avatars", () => {
+  it("keeps stable avatar IDs and bundled sprite layers", () => {
+    expect(ANIMATED_3D_BOT_AVATARS.map((preset) => preset.id)).toEqual([
+      "rabbit-3d", "fox-3d", "sloth-3d", "bogo-3d", "clawhauser-3d",
+      "gazelle-3d", "bellwether-3d", "lionheart-3d", "bonnie-3d", "stu-3d"
+    ]);
+    for (const preset of ANIMATED_3D_BOT_AVATARS) {
+      expect(normalizeBotAvatarId(preset.id)).toBe(preset.id);
+      expect(resolveBotAvatar(preset.id).sprite).toBe(preset.sprite);
+      const markup = renderToStaticMarkup(<BotAvatar avatar={preset.id} size="xl" />);
+      expect(markup).toContain('data-renderer="3d-sprite"');
+      expect(markup).toContain('data-motion="on"');
+      expect(markup).toContain("ba-3d-strip");
+    }
+  });
+
+  it("shows the same 3D artwork with motion disabled at small sizes", () => {
+    const markup = renderToStaticMarkup(<BotAvatar avatar="fox-3d" size="xs" />);
+    expect(markup).toContain('data-motion="off"');
+    expect(markup).toContain("ba-3d-strip");
+  });
+
+  it("previews both 3D and legacy groups and restores the saved choice", () => {
+    const html = renderToStaticMarkup(<BotAvatarPicker value="fox-3d" onChange={() => {}} />);
+    expect(html).toContain("《疯狂动物城》动态头像");
+    expect(html).toContain("经典头像");
+    expect(html.match(/data-renderer="3d-sprite"/g)).toHaveLength(10);
+    expect(html).toContain('aria-label="尼克" aria-pressed="true"');
+    expect(html).toContain('data-avatar="fox-3d" data-state="idle" data-motion="on"');
+    expect(html).toContain('data-avatar="rabbit-3d" data-state="idle" data-motion="off"');
   });
 });
