@@ -19,6 +19,7 @@ import { useScrollAnchor } from "../lib/scroll-anchor";
 import { useCloudHistory } from "../hooks/useCloudHistory";
 import { relativeTime, type ChatMessageView, type ProjectInfo } from "../lib/workspace-types";
 import { usePrefs } from "../hooks/usePrefs";
+import { loadLastModel, rememberLastModel, resolveLastModel } from "../lib/prefs";
 import { useI18n } from "../lib/i18n";
 import { filterExperts, groupExpertsByDomain } from "../lib/expert-groups";
 import {
@@ -462,7 +463,8 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
     (updater: React.SetStateAction<ImageDraft[]>) => writeImages(draftKey, updater),
     [writeImages, draftKey]
   );
-  const [modelId, setModelId] = useState("");
+  // 新对话默认沿用上次选的逻辑模型（记住在 prefs，重启 / 切视图后仍生效）
+  const [modelId, setModelId] = useState(() => loadLastModel("chat"));
   const [switchingModel, setSwitchingModel] = useState(false);
   const [modelChangeError, setModelChangeError] = useState<string | null>(null);
   const [boundExpertId, setBoundExpertId] = useState("");
@@ -647,7 +649,29 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
     ? Boolean(draft.trim() && projectPath)
     : draft.trim().length > 0 || images.length > 0);
 
-  const chosenModel = bot ? (bot.preferredModelId ?? "") : modelId;
+  /**
+   * 记住的上次对话模型：模型池就绪后校验是否仍可选，已下线 / 停用就回落到自动路由，
+   * 免得选着一个不可用模型、发出去才报错。
+   */
+  const rememberedModelId = React.useMemo(
+    () => resolveLastModel("chat", models, taskModels ?? null, modelId),
+    [models, taskModels, modelId]
+  );
+
+  useEffect(() => {
+    if (rememberedModelId === modelId) return;
+    // 记住的模型已不可用：本地状态与偏好一并清掉，界面回到自动路由
+    setModelId(rememberedModelId);
+    rememberLastModel("chat", rememberedModelId);
+  }, [rememberedModelId, modelId]);
+
+  const chosenModel = bot ? (bot.preferredModelId ?? "") : rememberedModelId;
+
+  /** 选模型：立即记住，新对话不必每次重选 */
+  const chooseModel = (nextId: string) => {
+    setModelId(nextId);
+    rememberLastModel("chat", nextId);
+  };
 
   useEffect(() => {
     setModelChangeError(null);
@@ -677,6 +701,8 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
       setTurnBotId("");
       setTurnSkillIds([]);
       setSummonTrigger(null);
+      // 记住本次使用的逻辑模型：新对话默认沿用它（空 = 自动路由）
+      if (!bot) rememberLastModel("chat", chosenModel);
       // 自己发出消息后回到最新消息（即使用户此前上滑在看历史）
       jump.jumpToLatest("auto");
     }
@@ -1529,7 +1555,7 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
             {!bot && <Picker icon={<Sparkles size={13} />} label={modelLabel} alignRight title="选择逻辑模型">
               {(close) => (
                 <>
-                  <MenuItem primary="自动路由" sub="识图自动走视觉通道" selected={!modelId} onClick={() => { setModelId(""); close(); }} />
+                  <MenuItem primary="自动路由" sub="识图自动走视觉通道" selected={!rememberedModelId} onClick={() => { chooseModel(""); close(); }} />
                   {models.map((m) => {
                     const pending = activated !== null && !activated.has(m.id);
                     return (
@@ -1538,8 +1564,8 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
                         primary={m.displayName}
                         sub={pending ? "待激活：去模型池配 Key" : m.capabilities.join(" · ")}
                         disabled={pending}
-                        selected={m.id === modelId}
-                        onClick={() => { setModelId(m.id); close(); }}
+                        selected={m.id === rememberedModelId}
+                        onClick={() => { chooseModel(m.id); close(); }}
                       />
                     );
                   })}

@@ -4,6 +4,7 @@
  * 这里只放「本机设备级」偏好；影响引擎行为的项在引擎设置（settings.* RPC）里。
  */
 
+import type { LogicalModel, TaskModelOption } from "@myagent/protocol-sdk";
 import { detectLanguage, setLanguage, type Language } from "./i18n";
 import { applyWindowChrome } from "./window-chrome";
 
@@ -273,6 +274,26 @@ export function rememberLastModel(scope: LastModelScope, modelId: string) {
   if ((current[key] ?? "") === next) return;
   // 只写盘，不广播：该值只在新建对话 / 新建任务时读取，避免无谓的全局重渲染
   savePrefs({ ...current, [key]: next });
+}
+
+/**
+ * 解析新对话 / 新任务默认沿用的模型 id（空 = 自动路由）。
+ * 记住的模型可能已经下线（删了端点 / 停用通道），此时回落到自动路由，避免选中一个不可用模型卡住发送。
+ * 对话视图用逻辑模型 id（含本机型号的 logicalModelId），任务输入框用任务模型池的条目 id。
+ */
+export function resolveLastModel(
+  scope: LastModelScope,
+  models: LogicalModel[],
+  taskModels: TaskModelOption[] | null,
+  saved: string = loadLastModel(scope)
+): string {
+  if (!saved) return "";
+  // 模型池还没拿到（老引擎 / 快照未回）时先沿用记住的值，不做可用性判断
+  if (!taskModels) return saved;
+  const selectable = scope === "task"
+    ? taskModels.some((model) => model.id === saved && model.available && !model.id.startsWith("pending:"))
+    : models.some((model) => model.id === saved) || taskModels.some((model) => model.logicalModelId === saved);
+  return selectable ? saved : "";
 }
 
 export function loadPrefs(): DesktopPrefs {

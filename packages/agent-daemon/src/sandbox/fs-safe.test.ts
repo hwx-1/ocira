@@ -51,9 +51,11 @@ describe("resolveSafePathInRoots", () => {
     expect(() => resolveSafePathInRoots(roots(), path.join(primary, "src"), "a.txt")).toThrow(/可用根目录/);
   });
 
-  it("越界路径被拒绝", () => {
+  it("越界路径被拒绝，并在报错里回列可用根目录", () => {
     expect(() => resolveSafePathInRoots(roots(), undefined, path.join(outside, "secret.txt"))).toThrow(/拒绝访问工作区之外的路径/);
     expect(() => resolveSafePathInRoots(roots(), undefined, "../outside/secret.txt")).toThrow(/拒绝访问工作区之外的路径/);
+    // 报错需带可用根目录，模型才能下一轮自我纠正，而不是反复猜同一路径
+    expect(() => resolveSafePathInRoots(roots(), undefined, path.join(outside, "secret.txt"))).toThrow(/可用根目录/);
   });
 
   it("软链接逃逸被拒绝", () => {
@@ -268,5 +270,114 @@ describe("createWorkspaceTools 多根", () => {
     ) as { matches: string };
     expect(searched.matches).toContain("src/feature.ts:1:");
     expect(searched.matches).not.toContain("node_modules");
+  });
+});
+
+/**
+ * 工作树隔离任务：主目录是工作树（.git/myagent-worktrees/<taskId>），
+ * 源仓库主工作区作为「只读参考根」暴露，让模型能读到用户当前（含未提交）的代码。
+ */
+describe("createWorkspaceTools 只读参考根（工作树的源仓库）", () => {
+  let tmpBase: string;
+  let repo: string;
+  let worktree: string;
+
+  beforeAll(() => {
+    tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "fs-safe-ref-"));
+    repo = path.join(tmpBase, "repo");
+    worktree = path.join(repo, ".git", "myagent-worktrees", "task_x");
+    fs.mkdirSync(worktree, { recursive: true });
+    fs.writeFileSync(path.join(repo, "main-only.ts"), "export const local = '主工作区未提交改动';\n");
+    fs.writeFileSync(path.join(worktree, "task.ts"), "export const task = 1;\n");
+  });
+
+  afterAll(() => {
+    fs.rmSync(tmpBase, { recursive: true, force: true });
+  });
+
+  const refRoots = () => ({ primary: worktree, extra: [], reference: [repo] });
+  const noApproval = async () => {
+    throw new Error("不应进入审批");
+  };
+
+  it("绝对路径可读取参考根（主工作区）里的当前代码，并可检索", async () => {
+    const tools = createWorkspaceTools(refRoots(), "task_test", noApproval);
+    const read = await tools["fs.readFile"].execute!(
+      { filePath: path.join(repo, "main-only.ts") } as never,
+      {} as never
+    ) as { root: string; content: string };
+    expect(read.root).toBe("repo");
+    expect(read.content).toContain("主工作区未提交改动");
+
+    // 主目录仍是工作树：相对路径不会被参考根抢走
+    const inWorktree = await tools["fs.readFile"].execute!({ filePath: "task.ts" } as never, {} as never) as { root: string; content: string };
+    expect(inWorktree.root).toBe("task_x");
+    expect(inWorktree.content).toContain("task = 1");
+
+    // 工作树的绝对路径也仍归主目录（最长前缀匹配），不会被降级成只读
+    const absoluteWorktree = await tools["fs.readFile"].execute!(
+      { filePath: path.join(worktree, "task.ts") } as never,
+      {} as never
+    ) as { root: string };
+    expect(absoluteWorktree.root).toBe("task_x");
+
+    const searched = await tools["fs.searchCode"].execute!(
+      { query: "主工作区未提交改动", root: repo } as never,
+      {} as never
+    ) as { matches: string };
+    expect(searched.matches).toContain("main-only.ts:1:");
+  });
+
+  it("参考根禁止写入，且不会进入审批流程；主目录写入不受影响", async () => {
+    const tools = createWorkspaceTools(refRoots(), "task_test", noApproval);
+    const write = await tools["fs.writeFile"].execute!(
+      { filePath: path.join(repo, "main-only.ts"), newContent: "hack", reason: "改主工作区" } as never,
+      {} as never
+    );
+    expect(write).toMatchObject({ error: expect.stringContaining("只读参考根") });
+    expect(fs.readFileSync(path.join(repo, "main-only.ts"), "utf8")).toContain("主工作区未提交改动");
+
+    const edit = await tools["fs.editFile"].execute!(
+      { filePath: path.join(repo, "main-only.ts"), oldText: "主工作区未提交改动", newText: "x", reason: "改主工作区" } as never,
+      {} as never
+    );
+    expect(edit).toMatchObject({ error: expect.stringContaining("只读参考根") });
+
+    const asset = await tools["fs.writeAsset"].execute!(
+      { filePath: path.join(repo, "logo.svg"), text: "<svg/>", reason: "写主工作区" } as never,
+      {} as never
+    );
+    expect(asset).toMatchObject({ error: expect.stringContaining("只读参考根") });
+
+    const writable = createWorkspaceTools(refRoots(), "task_test", async () => ({ approved: true }));
+    const applied = await writable["fs.writeFile"].execute!(
+      { filePath: "new.ts", newContent: "export {};\n", reason: "写主目录" } as never,
+      {} as never
+    );
+    expect(applied).toMatchObject({ status: "applied", root: "task_x" });
+    expect(fs.existsSync(path.join(worktree, "new.ts"))).toBe(true);
+  });
+
+  it("fs.listRoots 标出只读参考根及其可写性", async () => {
+    const tools = createWorkspaceTools(refRoots(), "task_test", noApproval);
+    const res = await tools["fs.listRoots"].execute!({} as never, {} as never) as {
+      roots: Array<{ name: string; role: string; writable: boolean }>;
+    };
+    expect(res.roots.map((r) => ({ role: r.role, writable: r.writable }))).toEqual([
+      { role: "primary", writable: true },
+      { role: "reference", writable: false }
+    ]);
+  });
+
+  it("参考根已不存在时静默忽略，不影响主目录", async () => {
+    const tools = createWorkspaceTools(
+      { primary: worktree, extra: [], reference: [path.join(tmpBase, "gone")] },
+      "task_test",
+      noApproval
+    );
+    const res = await tools["fs.listRoots"].execute!({} as never, {} as never) as { roots: Array<{ role: string }> };
+    expect(res.roots.map((r) => r.role)).toEqual(["primary"]);
+    const read = await tools["fs.readFile"].execute!({ filePath: "task.ts" } as never, {} as never) as { content: string };
+    expect(read.content).toContain("task = 1");
   });
 });

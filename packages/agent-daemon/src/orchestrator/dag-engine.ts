@@ -41,6 +41,7 @@ import {
 } from "./output-guards.js";
 import { StreamContinuationCapture } from "./stream-continuation.js";
 import { snapshotWorkspace } from "./workspace-evidence.js";
+import { worktreeSourceRoot } from "../sandbox/git-worktree.js";
 import { EXECUTION_GUIDE, INTERACTIVE_CLARIFICATION_CONSTRAINT, resolveTurnIntent, type TaskTurnIntent } from "./prompt-intent.js";
 
 function retryStatus({ phase, reason, attempt, limit, delayMs }: ModelRetryEvent) {
@@ -192,6 +193,16 @@ function describeRoots(primary: string, extra: string[]): string {
   if (extra.length > 0) {
     lines.push("附加根（各自独立 Git 仓库，直接访问原目录、无工作树隔离；文件与 Git 工具可用 root 参数指定）:");
     for (const root of extra) lines.push(`- ${path.basename(root) || root} → ${root}`);
+  }
+  // 工作树隔离任务：主工作区里才是用户当前（含未提交）的代码，作为只读参考根可直接读取。
+  // 绝对路径传入即可（fs.readFile / fs.listDir / fs.searchCode / git.status / git.diff），写入会被拒绝。
+  const source = worktreeSourceRoot(primary);
+  if (source) {
+    lines.push(
+      "只读参考根（本次任务在 Git 工作树中隔离执行，除工作目录外的改动不在这里；这里是它所属的源仓库主工作区，"
+        + "存放用户当前的完整代码，含未提交修改；可用 fs.readFile / fs.listDir / fs.searchCode / git.status / git.diff "
+        + `直接传该绝对路径读取，禁止写入）: ${source}`
+    );
   }
   return lines.join("\n");
 }

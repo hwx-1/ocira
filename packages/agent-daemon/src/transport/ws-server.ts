@@ -76,6 +76,7 @@ import {
   repoRootOf,
   worktreeDiff,
   worktreeRootOf,
+  worktreeSourceRoot,
   type WorktreeInfo
 } from "../sandbox/git-worktree.js";
 import { PtySandboxRunner } from "../sandbox/pty-runner.js";
@@ -688,7 +689,11 @@ export class DaemonControlHub {
       },
       getAllSystemTools: (roots, taskId, abortSignal) => {
         const { primary, extra } = roots;
-        const fsTools = createWorkspaceTools(roots, taskId, (req) => this.requestApproval(req), abortSignal);
+        // 工作树隔离任务：执行目录只是某个提交的快照，主工作区里才是用户当前（含未提交）的代码。
+        // 把工作树所属的源仓库工作区作为「只读参考根」一并暴露，模型才能读到最新的全部改动。
+        const sourceRoot = worktreeSourceRoot(primary);
+        const reference = sourceRoot ? [sourceRoot] : [];
+        const fsTools = createWorkspaceTools({ primary, extra, reference }, taskId, (req) => this.requestApproval(req), abortSignal);
         const tools = {
           ...fsTools,
           "pty.execCommand": this.ptyRunner.createExecTool(primary, taskId, this.jobManager, abortSignal, extra),

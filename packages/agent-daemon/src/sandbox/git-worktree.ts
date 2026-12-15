@@ -36,6 +36,33 @@ export function repoRootOf(dir: string): string {
   return git(dir, ["rev-parse", "--show-toplevel"]);
 }
 
+/**
+ * 工作树所属的源仓库工作区（主工作区）：仅当 dir 位于 linked worktree 内时返回其主工作区路径。
+ * 用途：工作树隔离任务的执行目录只是某个提交的快照，主工作区里才是用户当前（含未提交）的代码，
+ * 因此把它作为「只读参考根」暴露给任务，让模型能读到真实的最新改动。
+ * 非工作树 / 非 Git 目录 / 裸仓库场景返回 undefined（不暴露）。
+ */
+export function worktreeSourceRoot(dir: string): string | undefined {
+  try {
+    const top = fs.realpathSync(git(dir, ["rev-parse", "--show-toplevel"]));
+    // git worktree list 的首条恒为主工作区
+    const listed = git(dir, ["worktree", "list", "--porcelain"]);
+    const main = listed
+      .split("\n")
+      .find((line) => line.startsWith("worktree "))
+      ?.slice("worktree ".length)
+      .trim();
+    if (!main) return undefined;
+    const mainReal = fs.realpathSync(main);
+    if (mainReal === top) return undefined;
+    // 裸仓库（无 .git 目录）不作为参考根，避免把 git 元数据目录暴露成工作区
+    if (!fs.existsSync(path.join(mainReal, ".git"))) return undefined;
+    return mainReal;
+  } catch {
+    return undefined;
+  }
+}
+
 export interface WorktreeInfo {
   worktreePath: string;
   branch: string;

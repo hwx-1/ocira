@@ -18,19 +18,28 @@ type ApprovalRequester = (params: {
 
 /**
  * 多根工作区：primary = 主目录（终端 cwd / 工作树基准），extra = 附加根
- * （各自独立 Git 仓库，直接访问原目录、无工作树隔离）。
+ * （各自独立 Git 仓库，直接访问原目录、无工作树隔离），
+ * reference = 只读参考根（如工作树隔离任务的源仓库工作区：可读可检索，禁止写入）。
  */
 export interface WorkspaceRoots {
   primary: string;
   extra: string[];
+  reference?: string[];
 }
 
 interface RootEntry {
   /** realpath 后的绝对路径 */
   path: string;
   name: string;
-  role: "primary" | "extra";
+  role: "primary" | "extra" | "reference";
 }
+
+/** 只读参考根的可读角色文案，用于工具报错与根清单 */
+const ROLE_LABEL: Record<RootEntry["role"], string> = {
+  primary: "主目录",
+  extra: "附加根",
+  reference: "只读参考根"
+};
 
 class UnknownRootError extends Error {}
 
@@ -47,18 +56,32 @@ function toRoots(input: WorkspaceRoots | string): WorkspaceRoots {
 function listRoots(roots: WorkspaceRoots): RootEntry[] {
   const seen = new Set<string>();
   const entries: RootEntry[] = [];
-  const push = (raw: string, role: RootEntry["role"]) => {
+  const push = (raw: string, role: RootEntry["role"], optional = false) => {
     const trimmed = String(raw || "").trim();
     if (!trimmed) return;
-    const real = fs.realpathSync(path.resolve(trimmed));
+    let real: string;
+    try {
+      real = fs.realpathSync(path.resolve(trimmed));
+    } catch (err) {
+      // 参考根可能已被清理（工作树已删除等）：静默忽略，不影响主根与附加根
+      if (optional) return;
+      throw err;
+    }
     if (seen.has(real)) return;
     seen.add(real);
     entries.push({ path: real, name: path.basename(real) || real, role });
   };
   push(roots.primary, "primary");
   for (const extra of roots.extra) push(extra, "extra");
+  for (const ref of roots.reference ?? []) push(ref, "reference", true);
   if (entries.length === 0) throw new Error("[Security] 工作区根目录为空");
   return entries;
+}
+
+/** 越界拒绝：把可用根目录一并回给模型，便于它下一轮自我纠正（而不是反复猜路径） */
+function outsideError(entries: RootEntry[], targetPath: string): Error {
+  const available = entries.map((e) => `${e.name}（${e.path}）`).join("、");
+  return new Error(`[Security] 拒绝访问工作区之外的路径: ${targetPath}；可用根目录: ${available}`);
 }
 
 /**
@@ -112,7 +135,9 @@ export function resolveSafePathInRoots(
     const entry = entries.find((e) => e.path === wanted || e.name === selector);
     if (!entry) {
       // 把可用根目录一并回给模型：否则模型只会反复猜同一个子目录，白跑若干步
-      const available = entries.map((e) => `${e.name}（${e.path}）`).join("、");
+      const available = entries
+        .map((e) => `${e.name}（${e.path}，${ROLE_LABEL[e.role]}）`)
+        .join("、");
       throw new UnknownRootError(
         `未知的根目录: ${selector}；可用根目录: ${available}。`
           + ` 用法：root 省略（相对路径落在主根 ${entries[0].name}），或传根名，或传根目录的绝对路径。`
@@ -120,7 +145,7 @@ export function resolveSafePathInRoots(
     }
     const fullPath = resolveRealPath(entry.path, targetPath);
     if (!isInside(entry.path, fullPath)) {
-      throw new Error(`[Security] 拒绝访问工作区之外的路径: ${targetPath}`);
+      throw outsideError(entries, targetPath);
     }
     return { root: entry, fullPath };
   }
@@ -129,7 +154,7 @@ export function resolveSafePathInRoots(
     const real = resolveRealPath(entries[0].path, targetPath);
     const hits = entries.filter((e) => isInside(e.path, real)).sort((a, b) => b.path.length - a.path.length);
     if (hits.length === 0) {
-      throw new Error(`[Security] 拒绝访问工作区之外的路径: ${targetPath}`);
+      throw outsideError(entries, targetPath);
     }
     return { root: hits[0], fullPath: real };
   }
@@ -137,7 +162,7 @@ export function resolveSafePathInRoots(
   const primary = entries[0];
   const fullPath = resolveRealPath(primary.path, targetPath);
   if (!isInside(primary.path, fullPath)) {
-    throw new Error(`[Security] 拒绝访问工作区之外的路径: ${targetPath}`);
+    throw outsideError(entries, targetPath);
   }
   return { root: primary, fullPath };
 }
@@ -264,7 +289,13 @@ export function createWorkspaceTools(
   abortSignal?: AbortSignal
 ) {
   const multiRoot = toRoots(roots).extra.length > 0;
-  const rootParam = z.string().optional().describe("仅限 fs.listRoots 列出的根目录，主目录请省略。子目录写入 filePath 或 dir");
+  /** 只读参考根（如工作树隔离任务的源仓库）只能读取检索，写入一律拒绝并指向主目录 */
+  const readOnlyRootError = (entry: { name: string; path: string }, filePath: string) => ({
+    error:
+      `「${entry.name}」是只读参考根（工作树隔离任务的源仓库工作区，${entry.path}），禁止写入: ${filePath}。`
+      + `修改请落到本次任务的主目录：省略 root 传相对路径即可。`
+  });
+  const rootParam = z.string().optional().describe("仅限 fs.listRoots 列出的根目录，主目录请省略。子目录写入 filePath 或 dir；只读参考根（reference）仅可读取，不能写入");
   // A wrong selector is a correctable tool argument. Keep the original root checks
   // and return the failed call to the model without guessing a substitute path.
   const resolveFile = (root: string | undefined, filePath: string) => {
@@ -510,6 +541,7 @@ export function createWorkspaceTools(
         const resolved = resolveFile(root, filePath);
         if ("error" in resolved) return resolved;
         const { root: entry, fullPath } = resolved;
+        if (entry.role === "reference") return readOnlyRootError(entry, filePath);
         if (!fs.existsSync(fullPath)) {
           return { error: `文件不存在: ${filePath}。若需创建新文件请改用 fs.writeFile` };
         }
@@ -569,6 +601,7 @@ export function createWorkspaceTools(
         const resolved = resolveFile(root, filePath);
         if ("error" in resolved) return resolved;
         const { root: entry, fullPath } = resolved;
+        if (entry.role === "reference") return readOnlyRootError(entry, filePath);
         const oldContent = fs.existsSync(fullPath) ? fs.readFileSync(fullPath, "utf8") : "";
         const unifiedDiff = createTwoFilesPatch(filePath, filePath, oldContent, newContent);
         const decision = await requestApproval({
@@ -627,6 +660,7 @@ export function createWorkspaceTools(
         const resolved = resolveFile(root, filePath);
         if ("error" in resolved) return resolved;
         const { root: entry, fullPath } = resolved;
+        if (entry.role === "reference") return readOnlyRootError(entry, filePath);
 
         let buffer: Buffer | undefined;
         let declaredMime = mimeType;
@@ -698,10 +732,15 @@ export function createWorkspaceTools(
     }),
 
     "fs.listRoots": tool({
-      description: "列出本次任务可访问的全部根目录（主目录 + 附加目录）",
+      description: "列出本次任务可访问的全部根目录（主目录 + 附加目录 + 只读参考根）",
       parameters: z.object({}),
       execute: async () => ({
-        roots: listRoots(toRoots(roots)).map((entry) => ({ name: entry.name, path: entry.path, role: entry.role }))
+        roots: listRoots(toRoots(roots)).map((entry) => ({
+          name: entry.name,
+          path: entry.path,
+          role: entry.role,
+          writable: entry.role !== "reference"
+        }))
       })
     })
   };

@@ -35,7 +35,7 @@ import { BotsPanel } from "./BotsPanel";
 import { BotQuickCreateModal } from "./BotCreateFlow";
 import { loadCloudSession, loadOverviewCache } from "../lib/cloud-client";
 import { BROWSER_ANNOTATE_EVENT, type BrowserAnnotationPayload } from "../lib/browser";
-import { loadPrefs, notifyPrefsChanged, savePrefs } from "../lib/prefs";
+import { loadLastModel, loadPrefs, notifyPrefsChanged, rememberLastModel, resolveLastModel, savePrefs } from "../lib/prefs";
 import { resolveInlineSummons } from "../lib/summon-invocation";
 import { seedAttachmentPreviews } from "../lib/attachment-cache";
 import { clearDraft, loadDraft, saveDraft } from "../lib/draft-store";
@@ -251,9 +251,24 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
   const recentUnfinishedTask = ws.tasks.find((task) => task.workspacePath === effectiveWorkspace
     && !task.workerId && task.worktreeState !== "discarded" && (task.status === "interrupted" || task.status === "failed"));
   const savedModel = selectedTask?.modelChoice;
+  /**
+   * 新任务默认沿用上次使用的任务模型（用户在输入框选过的那个）；
+   * 已选任务仍以任务自己存下的 modelChoice 为准，不跟着上一次的选择跑。
+   */
+  const [lastTaskModelId, setLastTaskModelId] = useState(() => loadLastModel("task"));
+  const rememberTaskModel = useCallback((nextId: string) => {
+    rememberLastModel("task", nextId);
+    setLastTaskModelId(nextId ?? "");
+  }, []);
+  const rememberedTaskModelId = useMemo(
+    () => resolveLastModel("task", ws.models, ws.taskModels, lastTaskModelId),
+    [ws.models, ws.taskModels, lastTaskModelId]
+  );
   const modelId = modelDraft && modelDraft.taskId === selectedId
     ? modelDraft.modelId
-    : savedModel?.mode === "manual" ? savedModel.modelId : "";
+    : selectedId
+      ? (savedModel?.mode === "manual" ? savedModel.modelId : "")
+      : rememberedTaskModelId;
   const detail = selectedId ? ws.details[selectedId] : undefined;
   const taskRunning = selectedTask?.status === "running" || selectedTask?.status === "queued";
   const configuredFollowUp = daemonSettings.settings.followUp.mode;
@@ -633,6 +648,8 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
         });
         setSelectedId(taskId);
       }
+      // 记住本次选用的模型：下一个新任务默认沿用它（空 = 自动路由）
+      rememberTaskModel(modelId);
       clearDraft(promptDraftKey);
       setPromptState("");
       setTurnBotId("");
@@ -644,7 +661,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
     } finally {
       setSubmitting(false);
     }
-  }, [prompt, attachments, submitting, selectedTask, effectiveWorkspace, extraRoots, expertId, turnBotId, turnSkillIds, collab.bots, ws, modelId, isolation, setAttachments]);
+  }, [prompt, attachments, submitting, selectedTask, effectiveWorkspace, extraRoots, expertId, turnBotId, turnSkillIds, collab.bots, ws, modelId, isolation, setAttachments, rememberTaskModel]);
 
   /** 编辑器「AI 改写」：把选中代码 + 指令派发成任务，模型走任务输入框同一份模型池 */
   const handleEditorEdit = useCallback(
@@ -800,7 +817,11 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
       taskModels={ws.taskModels}
       modelId={modelId}
       modelName={selectedTask?.modelName}
-      onModelChange={(id) => setModelDraft({ taskId: selectedId, modelId: id })}
+      onModelChange={(id) => {
+        setModelDraft({ taskId: selectedId, modelId: id });
+        // 新任务里选过就记住：即便未发送，下次新任务仍沿用这个模型
+        if (!selectedId) rememberTaskModel(id);
+      }}
       onManageModels={() => setPanel("models")}
       mode={selectedTask ? "followUp" : "new"}
       taskId={selectedId}
