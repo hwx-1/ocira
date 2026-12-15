@@ -17,14 +17,14 @@ async function extract(row: AttachmentRow) {
   const current = (async () => {
     const { extractDocument } = await import("./extract.js");
     const ext = row.name.split(".").at(-1)?.toLowerCase();
-    const format = /(?:\b(?:word|docx|pdf|pptx?|powerpoint|slides)\b|幻灯片|演示文稿)/i;
-  const action = /(?:生成|制作|做[一份个]|导出|输出|另存|转换|保存|转[成为]|发[一份给我]|下载|写[一份个]|给(?:我|一份)|整理(?:成|为)|create|make|generat|export|convert|save|download|deliver)/i;
-  const quoted = text.replace(/```[\s\S]*?```/g, "");
-  if (/^(?:请问|怎么|如何|为什么|what\b|how\b|why\b)/i.test(quoted.trim())) return false;
-  const positive = quoted.split(/[。；;！？!?\n]/).filter((clause) =>
-    !/(?:不要|不用|不必|无需|别|无需|do not|don't|no need to).{0,18}(?:生成|制作|导出|输出|保存|create|generat|export|save)/i.test(clause)
-  ).join(" ");
-  return format.test(positive) && action.test(positive);
+    const format = ext === "pdf" ? "pdf" : ext === "docx" ? "docx" : ext === "pptx" ? "pptx" : "text";
+    const bytes = await fs.promises.readFile(row.filePath);
+    return extractDocument(new Uint8Array(bytes), format);
+  })();
+  cache.set(row.id, current);
+  // 失败不缓存，避免一次瞬时错误永久挡住重试。
+  current.catch(() => cache.delete(row.id));
+  return current;
 }
 
 export async function buildAttachmentContext(rows: AttachmentRow[], strict = false): Promise<string> {
