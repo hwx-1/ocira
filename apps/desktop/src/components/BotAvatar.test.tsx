@@ -128,6 +128,9 @@ describe("3D animal avatars", () => {
     const html = renderToStaticMarkup(<BotAvatarPicker value="fox-3d" onChange={() => {}} />);
     expect(html).toContain("《疯狂动物城》动态头像");
     expect(html).toContain("经典头像");
+    expect(html).toContain('data-preview-avatar="fox-3d"');
+    expect(html).toContain('aria-label="出屏预览：尼克"');
+    expect(html.match(/class="ba-pop-strip"/g)).toHaveLength(2);
     expect(html.match(/data-renderer="3d-sprite"/g)).toHaveLength(10);
     expect(html).toContain('aria-label="尼克" aria-pressed="true"');
     expect(html).toContain('data-avatar="fox-3d" data-state="idle" data-motion="on"');

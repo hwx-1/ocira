@@ -615,7 +615,7 @@ function BotCreateStudio({
             </button>
 
             {avatarMenuOpen && (
-              <div className="oc-popover absolute top-[calc(100%+8px)] left-0 z-[200] max-h-[min(340px,50vh)] w-[264px] overflow-y-auto p-3">
+              <div className="oc-popover absolute top-[calc(100%+8px)] left-0 z-[200] max-h-[min(510px,66vh)] w-[min(284px,calc(100vw-32px))] overflow-y-auto p-3">
                 <div className="mb-2 text-[11px] font-medium text-fg-faint">
                   {isEn ? "Avatar" : "选择头像"}
                 </div>

@@ -114,6 +114,7 @@ interface TaskRow {
   archived_at: string | number | null;
   local_created_at: string | number;
   local_updated_at: string | number;
+  last_conversation_at?: string | number | null;
   synced_at: string | number;
   device_name?: string | null;
 }
@@ -282,9 +283,9 @@ export class HistoryService {
            user_id, device_id, task_id, prompt, title, workspace_path, workspace_name, status, isolation,
            worktree_path, branch_name, base_ref, worktree_state, round, priority, claimed_by, parent_task_id,
            claim_mode, expert_id, group_id, bot_id, worker_id, attachment_ids, extra_roots,
-           require_plan_approval, archived_at, local_created_at, local_updated_at, synced_at
+           require_plan_approval, archived_at, local_created_at, local_updated_at, synced_at, last_conversation_at
          ) VALUES (
-           $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29
+           $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30
          )
          ON CONFLICT (user_id, device_id, task_id) DO UPDATE SET
            prompt = EXCLUDED.prompt, title = EXCLUDED.title, workspace_path = EXCLUDED.workspace_path,
@@ -295,7 +296,8 @@ export class HistoryService {
            expert_id = EXCLUDED.expert_id, group_id = EXCLUDED.group_id, bot_id = EXCLUDED.bot_id,
            worker_id = EXCLUDED.worker_id, attachment_ids = EXCLUDED.attachment_ids, extra_roots = EXCLUDED.extra_roots,
            require_plan_approval = EXCLUDED.require_plan_approval, archived_at = EXCLUDED.archived_at,
-           local_updated_at = GREATEST(cloud_tasks.local_updated_at, EXCLUDED.local_updated_at), synced_at = EXCLUDED.synced_at`,
+           local_updated_at = GREATEST(cloud_tasks.local_updated_at, EXCLUDED.local_updated_at), synced_at = EXCLUDED.synced_at,
+           last_conversation_at = GREATEST(cloud_tasks.last_conversation_at, EXCLUDED.last_conversation_at)`,
         [
           userId,
           deviceId,
@@ -325,7 +327,8 @@ export class HistoryService {
           task.archivedAt == null ? null : integer(task.archivedAt, now),
           integer(task.createdAt, now),
           integer(task.updatedAt, now),
-          now
+          now,
+          task.lastConversationAt == null ? null : integer(task.lastConversationAt, 0) || null
         ]
       );
     }
@@ -538,6 +541,7 @@ export class HistoryService {
         archivedAt: row.archived_at == null ? null : num(row.archived_at),
         createdAt: num(row.local_created_at),
         updatedAt: num(row.local_updated_at),
+        lastConversationAt: row.last_conversation_at == null ? undefined : num(row.last_conversation_at),
         syncedAt: num(row.synced_at)
       })),
       hasMore,
@@ -587,6 +591,7 @@ export class HistoryService {
         archivedAt: row.archived_at == null ? null : num(row.archived_at),
         createdAt: num(row.local_created_at),
         updatedAt: num(row.local_updated_at),
+        lastConversationAt: row.last_conversation_at == null ? undefined : num(row.last_conversation_at),
         syncedAt: num(row.synced_at)
       },
       rounds: rounds.map((r) => ({ round: r.round, execution: JSON.parse(r.execution) as Record<string, unknown>, createdAt: num(r.created_at) })),

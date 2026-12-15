@@ -2717,3 +2717,88 @@ button {
 @keyframes bot-avatar-3d-frames {
   to { transform: translateX(-100%); }
 }
+
+/* Only the explicit picker preview uses depth. Sidebar and chat avatars stay clipped. */
+.ba-pop {
+  display: grid;
+  place-items: center;
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  box-sizing: border-box;
+  height: 154px;
+  margin-bottom: 5px;
+  perspective: 430px;
+  border-radius: 14px;
+  background: radial-gradient(ellipse at 50% 74%, color-mix(in srgb, var(--ba-pop-tint) 15%, transparent), transparent 72%);
+}
+
+.ba-pop-glow {
+  position: absolute;
+  width: 106px;
+  height: 24px;
+  bottom: 14px;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--ba-pop-tint) 40%, transparent);
+  filter: blur(10px);
+  opacity: .75;
+}
+
+.ba-pop-deck {
+  position: relative;
+  display: block;
+  width: 94px;
+  height: 94px;
+  transform-style: preserve-3d;
+  transform: rotateX(7deg) translateY(5px);
+}
+
+.ba-pop-portal,
+.ba-pop-foreground {
+  position: absolute;
+  inset: 0;
+  display: block;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.ba-pop-portal {
+  border-radius: 20px;
+  outline: 2px solid color-mix(in srgb, var(--ba-pop-tint) 57%, white);
+  outline-offset: 3px;
+  box-shadow: 0 11px 22px rgb(0 0 0 / .31);
+  filter: brightness(.65) saturate(.85);
+}
+
+.ba-pop-foreground {
+  clip-path: ellipse(45% 47% at 52% 49%);
+  transform: translate3d(0, -8px, 50px) scale(1.08);
+}
+
+.ba-pop-strip {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 2400%;
+  max-width: none;
+  height: 100%;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .ba-pop-strip { animation: bot-avatar-3d-frames 2.832s steps(24, end) infinite; }
+  .ba-pop-foreground {
+    animation: oc-avatar-pop-in 690ms cubic-bezier(.16,.82,.24,1) both;
+  }
+  .ba-pop-glow { animation: oc-avatar-pop-glow 690ms ease-out both; }
+}
+
+@keyframes oc-avatar-pop-in {
+  0% { transform: translate3d(0, 0, 0) scale(.91); opacity: .3; }
+  64% { transform: translate3d(0, -13px, 88px) scale(1.16); opacity: 1; }
+  100% { transform: translate3d(0, -8px, 50px) scale(1.08); opacity: 1; }
+}
+
+@keyframes oc-avatar-pop-glow {
+  0% { transform: scale(.55); opacity: .2; }
+  64% { transform: scale(1.18); opacity: .94; }
+  100% { transform: scale(1); opacity: .75; }
+}

@@ -1130,7 +1130,8 @@ export class HistorySyncManager {
       requirePlanApproval: row.requirePlanApproval === 1,
       archivedAt: row.archivedAt,
       createdAt: row.createdAt,
-      updatedAt: row.updatedAt
+      updatedAt: row.updatedAt,
+      lastConversationAt: row.lastConversationAt
     };
   }
 

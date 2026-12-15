@@ -1,5 +1,6 @@
 import { StyleSheet, Text, View } from "react-native";
-import { basename, formatRelativeTime, taskAttentionLabel, taskStatusLabel, taskStatusTone } from "../lib/format";
+import { basename, taskAttentionLabel, taskStatusLabel, taskStatusTone } from "../lib/format";
+import { taskRecency, taskRecencyLabel } from "../lib/task-project-groups";
 import type { CloudTaskSummary, PendingApproval, TaskStatus, TaskSummary } from "../lib/types";
 import { useTheme } from "../theme/ThemeProvider";
 import { pressScale, spacing, typeScale } from "../theme/tokens";
@@ -12,7 +13,8 @@ export function TaskRow({
   onPress,
   hideBorder = false,
   showDevice = false,
-  readOnly = false
+  readOnly = false,
+  grouped = false
 }: {
   task: TaskSummary | CloudTaskSummary;
   approvals?: PendingApproval[];
@@ -22,6 +24,7 @@ export function TaskRow({
   showDevice?: boolean;
   /** 只读历史不显示实时脉冲。 */
   readOnly?: boolean;
+  grouped?: boolean;
 }) {
   const { theme } = useTheme();
   // 云端任务只保存字符串状态，取值与本地一致，按同一套文案/色调映射。
@@ -32,17 +35,18 @@ export function TaskRow({
   const dotColor = tone === "neutral" ? theme.textTertiary : toneColors(theme, tone).fg;
   const deviceName = "deviceName" in task ? task.deviceName : undefined;
 
+  const recency = taskRecency(task);
   const metaParts = [
     attention ?? taskStatusLabel(status),
     showDevice ? deviceName ?? "云端" : null,
     readOnly ? "云端只读" : null,
-    basename(task.workspacePath),
+    grouped ? null : basename(task.workspacePath),
     task.branchName
   ].filter(Boolean);
 
   return (
     <PressableScale
-      accessibilityLabel={`任务：${task.title?.trim() || task.prompt}，${metaParts.join("，")}`}
+      accessibilityLabel={`任务：${task.title?.trim() || task.prompt}，${metaParts.join("，")}，${taskRecencyLabel(recency, true)}`}
       onPress={onPress}
       scaleTo={pressScale.subtle}
       style={(pressed) => [
@@ -63,7 +67,7 @@ export function TaskRow({
         </Text>
       </View>
       <Text style={[styles.time, { color: theme.textTertiary }]}>
-        {formatRelativeTime(task.updatedAt)}
+        {taskRecencyLabel(recency)}
       </Text>
     </PressableScale>
   );
@@ -96,6 +100,8 @@ const styles = StyleSheet.create({
   },
   time: {
     ...typeScale.caption,
-    fontWeight: "400"
+    fontWeight: "400",
+    maxWidth: "42%",
+    textAlign: "right"
   }
 });

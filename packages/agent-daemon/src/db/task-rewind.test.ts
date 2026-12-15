@@ -19,6 +19,21 @@ afterAll(() => {
 });
 
 describe("按轮编辑与图片分析持久化", () => {
+  it("最近对话取文字记录，不被工具摘要、改名、状态或归档时间改写", () => {
+    const taskId = "task_recency";
+    db.createTask({ id: taskId, prompt: "原始需求", workspacePath: tempRoot, status: "running" });
+    const createdAt = db.getTask(taskId)!.createdAt;
+    expect(db.getTask(taskId)?.lastConversationAt).toBe(createdAt);
+    const append = db.db.prepare("INSERT INTO task_transcript (task_id, round, role, content, created_at) VALUES (?, 1, 'assistant', ?, ?)");
+    append.run(taskId, "已回复", createdAt + 100);
+    append.run(taskId, "", createdAt + 500);
+    db.renameTask(taskId, "新标题");
+    db.updateTaskStatus(taskId, "completed");
+    db.setTaskArchived(taskId, true);
+    expect(db.getTask(taskId)?.lastConversationAt).toBe(createdAt + 100);
+    expect(db.listArchivedTasks()).toContainEqual(expect.objectContaining({ id: taskId, lastConversationAt: createdAt + 100 }));
+  });
+
   it("覆盖指定轮次时删除该轮及之后的事件、对话记录与图片分析", () => {
     const taskId = "task_rewind";
     db.createTask({

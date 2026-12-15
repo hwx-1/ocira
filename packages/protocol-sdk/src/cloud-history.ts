@@ -64,6 +64,8 @@ export interface CloudTaskSummary {
   archivedAt?: number | null;
   createdAt: number;
   updatedAt: number;
+  /** 最近一条持久化对话的时间，不受重命名、归档或任务状态变化影响。 */
+  lastConversationAt?: number;
   syncedAt?: number;
 }
 
@@ -174,6 +176,8 @@ export interface CloudTaskSyncInput {
   archivedAt?: number | null;
   createdAt: number;
   updatedAt: number;
+  /** 最近一条持久化对话的时间，不受重命名、归档或任务状态变化影响。 */
+  lastConversationAt?: number;
 }
 
 export interface CloudTaskEventSyncInput {

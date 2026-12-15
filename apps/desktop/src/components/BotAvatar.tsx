@@ -406,6 +406,32 @@ export function BotAvatar({
   );
 }
 
+/** A single sprite drives both the recessed portrait and the foreground window.
+ * The foreground may leave the frame, but never the dedicated preview stage. */
+export function BotAvatarPopPreview({ preset, label }: { preset: BotAvatarPreset; label: string }) {
+  if (!preset.sprite) return null;
+  const art = preset.sprite;
+  return (
+    <div
+      className="ba-pop"
+      role="img"
+      aria-label={label}
+      data-preview-avatar={preset.id}
+      style={{ "--ba-pop-tint": preset.color } as React.CSSProperties}
+    >
+      <span className="ba-pop-glow" aria-hidden="true" />
+      <span className="ba-pop-deck" aria-hidden="true">
+        <span className="ba-pop-portal">
+          <img className="ba-pop-strip" src={art} alt="" draggable={false} />
+        </span>
+        <span className="ba-pop-foreground">
+          <img className="ba-pop-strip" src={art} alt="" draggable={false} />
+        </span>
+      </span>
+    </div>
+  );
+}
+
 export function BotAvatarPicker({
   value,
   onChange,
@@ -418,7 +444,12 @@ export function BotAvatarPicker({
   isEn?: boolean;
 }) {
   const currentId = normalizeBotAvatarId(value);
-  const [previewId, setPreviewId] = React.useState<string | null>(null);
+  const [hoverId, setHoverId] = React.useState<string | null>(null);
+  const [focusId, setFocusId] = React.useState<string | null>(null);
+  const previewId = hoverId ?? focusId;
+  const preview = ANIMATED_3D_BOT_AVATARS.find((preset) => preset.id === (previewId ?? currentId))
+    ?? ANIMATED_3D_BOT_AVATARS.find((preset) => preset.id === currentId)
+    ?? ANIMATED_3D_BOT_AVATARS[0];
   const renderPreset = (preset: BotAvatarPreset) => {
     const active = currentId === preset.id;
     const animate = preset.sprite ? (previewId ?? currentId) === preset.id : active;
@@ -431,10 +462,10 @@ export function BotAvatarPicker({
         aria-label={label}
         aria-pressed={active}
         onClick={() => onChange(preset.id)}
-        onMouseEnter={() => setPreviewId(preset.id)}
-        onMouseLeave={() => setPreviewId(null)}
-        onFocus={() => setPreviewId(preset.id)}
-        onBlur={() => setPreviewId(null)}
+        onPointerEnter={(event) => { if (event.pointerType === "mouse") setHoverId(preset.id); }}
+        onPointerLeave={() => setHoverId(null)}
+        onFocus={() => setFocusId(preset.id)}
+        onBlur={() => setFocusId(null)}
         className={`flex min-w-0 flex-col items-center justify-center gap-1 rounded-xl transition-colors focus-visible:outline-2 focus-visible:outline-accent ${preset.sprite ? "px-1 py-1.5" : "h-9 w-9"} ${
           active ? "ring-2 ring-accent ring-offset-1 ring-offset-surface" : "hover:bg-subtle"
         }`}
@@ -455,6 +486,8 @@ export function BotAvatarPicker({
     <div className="space-y-3">
       <div>
         <div className="mb-2 text-[11px] font-semibold text-fg">{isEn ? "Zootopia portraits" : "《疯狂动物城》动态头像"}</div>
+        <BotAvatarPopPreview key={preview.id} preset={preview}
+          label={isEn ? `Depth preview: ${preview.labelEn}` : `出屏预览：${preview.label}`} />
         <div className="grid grid-cols-5 gap-1.5">{ANIMATED_3D_BOT_AVATARS.map(renderPreset)}</div>
       </div>
       <div>

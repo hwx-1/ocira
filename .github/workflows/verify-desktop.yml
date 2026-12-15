@@ -1,0 +1,82 @@
+name: Verify Desktop Build
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "apps/desktop/**"
+      - "packages/agent-daemon/**"
+      - "packages/protocol-sdk/**"
+      - ".github/workflows/verify-desktop.yml"
+  workflow_dispatch:
+
+jobs:
+  build-desktop:
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-latest
+            artifact: macos-dmg
+            installer: "**/*.dmg"
+            args: "--target universal-apple-darwin"
+            sidecarTarget: universal-apple-darwin
+          - platform: windows-latest
+            artifact: windows-nsis
+            installer: "**/*-setup.exe"
+            args: "--bundles nsis"
+            sidecarTarget: x86_64-pc-windows-msvc
+
+    runs-on: ${{ matrix.platform }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || 'x86_64-pc-windows-msvc' }}
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop/src-tauri
+
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build protocol SDK (desktop 依赖其 dist 产物)
+        run: pnpm --filter @myagent/protocol-sdk build
+
+      - name: Setup Bun (编译单文件 Sidecar)
+        uses: oven-sh/setup-bun@v2
+
+      - name: Build agent daemon sidecar
+        working-directory: apps/desktop
+        env:
+          SIDECAR_TARGET: ${{ matrix.sidecarTarget }}
+        run: pnpm build:sidecar
+
+      - name: Build Tauri installer without publishing a Release
+        working-directory: apps/desktop
+        run: pnpm exec tauri build ${{ matrix.args }} --config '{"bundle":{"createUpdaterArtifacts":false}}'
+
+      - name: Keep the installer as an Actions artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ocira-${{ matrix.artifact }}
+          path: apps/desktop/src-tauri/target/${{ matrix.installer }}
+          if-no-files-found: error
+          retention-days: 7

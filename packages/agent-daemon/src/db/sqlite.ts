@@ -291,6 +291,7 @@ class DaemonDatabase {
       );
 
       CREATE INDEX IF NOT EXISTS idx_task_transcript_task ON task_transcript(task_id, round, id);
+      CREATE INDEX IF NOT EXISTS idx_task_transcript_time ON task_transcript(task_id, created_at DESC) WHERE content <> '';
 
       CREATE TABLE IF NOT EXISTS task_vision (
         task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
@@ -3023,7 +3024,7 @@ class DaemonDatabase {
 }
 
 const TASK_SELECT =
-  "SELECT id, prompt, title, require_plan_approval as requirePlanApproval, untrusted_event as untrustedEvent, workspace_path as workspacePath, status, isolation, worktree_path as worktreePath, branch_name as branchName, base_ref as baseRef, worktree_state as worktreeState, round, priority, claimed_by as claimedBy, parent_task_id as parentTaskId, claim_mode as claimMode, expert_id as expertId, attachment_ids as attachmentIdsJson, group_id as groupId, bot_id as botId, worker_id as workerId, extra_roots as extraRootsJson, archived_at as archivedAt, created_at as createdAt, updated_at as updatedAt FROM tasks";
+  "SELECT id, prompt, title, require_plan_approval as requirePlanApproval, untrusted_event as untrustedEvent, workspace_path as workspacePath, status, isolation, worktree_path as worktreePath, branch_name as branchName, base_ref as baseRef, worktree_state as worktreeState, round, priority, claimed_by as claimedBy, parent_task_id as parentTaskId, claim_mode as claimMode, expert_id as expertId, attachment_ids as attachmentIdsJson, group_id as groupId, bot_id as botId, worker_id as workerId, extra_roots as extraRootsJson, archived_at as archivedAt, created_at as createdAt, updated_at as updatedAt, MAX(created_at, COALESCE((SELECT created_at FROM task_transcript WHERE task_id = tasks.id AND content <> '' ORDER BY created_at DESC LIMIT 1), created_at)) as lastConversationAt FROM tasks";
 
 const GROUP_BOARD_TASK_SELECT =
   "SELECT id, group_id as groupId, title, instruction, publisher, status, claimed_by_bot_id as claimedByBotId, task_id as taskId, progress, output, error, created_at as createdAt, updated_at as updatedAt, completed_at as completedAt FROM group_board_tasks";
@@ -3090,6 +3091,7 @@ export interface TaskRow {
   archivedAt: number | null;
   createdAt: number;
   updatedAt: number;
+  lastConversationAt?: number;
 }
 
 export interface PluginRow {

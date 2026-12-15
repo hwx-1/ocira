@@ -24,9 +24,10 @@ import {
   TopBar
 } from "@/components/ChatChrome";
 import { NewTaskSheet } from "@/components/NewTaskSheet";
-import { TaskRow } from "@/components/TaskRow";
+import { ProjectTaskGroups } from "@/components/ProjectTaskGroups";
 import { Appear, Banner, Button, EmptyState, Pill, Screen, Sheet } from "@/components/ui";
 import { isTaskActive } from "@/lib/format";
+import { groupProjectTasks, taskProjectPath } from "@/lib/task-project-groups";
 import type { CloudTaskSummary } from "@/lib/types";
 import { useDrawer } from "@/state/drawer";
 import { useRemote } from "@/state/remote";
@@ -68,6 +69,10 @@ export default function TasksScreen() {
   } = useRemote();
 
   const [filter, setFilter] = useState<TaskFilter>("all");
+  const [expandedProjects, setExpandedProjects] = useState<ReadonlyMap<string, boolean>>(() => new Map());
+  const toggleProject = useCallback((key: string, next: boolean) => {
+    setExpandedProjects((current) => new Map(current).set(key, next));
+  }, []);
   const [selectedProject, setSelectedProject] = useState<string | null>(null);
   const [projectPickerOpen, setProjectPickerOpen] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
@@ -105,9 +110,11 @@ export default function TasksScreen() {
       }
       if (!cloudHasMore || !cloudCursor || cloudLoadingMoreRef.current) return;
       cloudLoadingMoreRef.current = true;
+      const generation = cloudRequestRef.current;
       setCloudLoadingMore(true);
       try {
         const page = await api.fetchCloudTasks({ limit: 50, cursor: cloudCursor });
+        if (cloudRequestRef.current !== generation) return;
         setCloudTasks((current) => {
           const seen = new Set(current.map((task) => `${task.deviceId}:${task.id}`));
           return [...current, ...page.tasks.filter((task) => !seen.has(`${task.deviceId}:${task.id}`))];
@@ -115,7 +122,7 @@ export default function TasksScreen() {
         setCloudHasMore(page.hasMore);
         setCloudCursor(page.nextCursor);
       } catch (err) {
-        setCloudError(err instanceof Error ? err.message : String(err));
+        if (cloudRequestRef.current === generation) setCloudError(err instanceof Error ? err.message : String(err));
       } finally {
         cloudLoadingMoreRef.current = false;
         setCloudLoadingMore(false);
@@ -184,8 +191,13 @@ export default function TasksScreen() {
             ? tasks.filter((task) => !isTaskActive(task.status))
             : tasks;
     if (!selectedProject) return base;
-    return base.filter((task) => task.workspacePath === selectedProject);
+    return base.filter((task) => taskProjectPath(task.workspacePath) === taskProjectPath(selectedProject));
   }, [archivedTasks, filter, selectedProject, tasks]);
+
+  const liveGroups = useMemo(() => groupProjectTasks(
+    visibleTasks, "desktop", activePairingId ?? "", new Map(projects.map((project) => [taskProjectPath(project.path), project.name]))
+  ), [activePairingId, projects, visibleTasks]);
+  const cloudGroups = useMemo(() => groupProjectTasks(cloudTasks, "cloud", ""), [cloudTasks]);
 
   const handleRefresh = async () => {
     setRefreshing(true);
@@ -328,15 +340,8 @@ export default function TasksScreen() {
                 onAction={peerOnline ? () => setNewTaskOpen(true) : undefined}
               />
             ) : (
-              visibleTasks.map((task, idx) => (
-                <TaskRow
-                  key={task.id}
-                  task={task}
-                  approvals={approvals}
-                  hideBorder={idx === visibleTasks.length - 1}
-                  onPress={() => router.push({ pathname: "/task/[id]", params: { id: task.id } })}
-                />
-              ))
+              <ProjectTaskGroups key={activePairingId} groups={liveGroups} expanded={expandedProjects} onToggle={toggleProject}
+                approvals={approvals} onTask={(task) => router.push({ pathname: "/task/[id]", params: { id: task.id } })} />
             )}
           </Appear>
         )}
@@ -365,16 +370,8 @@ export default function TasksScreen() {
               </Text>
             )
           ) : (
-            cloudTasks.map((task, idx) => (
-              <TaskRow
-                key={`${task.deviceId}:${task.id}`}
-                task={task}
-                showDevice
-                readOnly
-                hideBorder={idx === cloudTasks.length - 1 && !cloudHasMore}
-                onPress={() => openCloudTask(task)}
-              />
-            ))
+            <ProjectTaskGroups groups={cloudGroups} expanded={expandedProjects} onToggle={toggleProject}
+              readOnly onTask={openCloudTask} />
           )}
           {cloudHasMore ? (
             <Button
