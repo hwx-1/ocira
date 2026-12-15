@@ -56,6 +56,7 @@ import { CopyButton, Markdown } from "./thread/Markdown";
 import { JumpToLatestButton } from "./thread/JumpToLatestButton";
 import { useJumpToLatest } from "../hooks/useJumpToLatest";
 import { PlanChecklist } from "./thread/PlanChecklist";
+import { AssistantReply } from "./thread/AssistantReply";
 import { COMPACTING_LABEL, ProcessSummaryBar, WorkingIndicator } from "./thread/ThreadPrimitives";
 import { MessageEditor } from "./thread/MessageEditor";
 import { WaitingQueueBar } from "./thread/WaitingQueueBar";
@@ -84,8 +85,9 @@ interface TaskThreadProps {
   onEditPrompt?: (newPrompt: string, attachmentIds: string[], round: number) => Promise<void> | void;
   onCancelRunning?: () => void;
   onOpenComputerWindow?: () => void;
-  /** 右侧执行视图（编程视图标签）是否处于打开且激活状态 */
+  /** 对话内悬浮执行面板 */
   executionOpen: boolean;
+  executionPanel?: React.ReactNode;
   /** 切换执行视图的展开/收起 */
   onToggleExecution: () => void;
   /** 在右侧展开执行视图，并可选聚焦到某个任务节点 */
@@ -190,14 +192,14 @@ export function TaskThread(props: TaskThreadProps) {
     onCancelRunning,
     onOpenComputerWindow,
     executionOpen,
+    executionPanel,
     onToggleExecution,
     onOpenExecution,
     composer
   } = props;
 
   const [lightboxImage, setLightboxImage] = useState<AttachmentPreview | null>(null);
-  // 右侧执行视图展开时同样收窄对话栏，避免正文被挤成细条
-  const narrowChat = changesOpen || executionOpen;
+  const narrowChat = changesOpen;
   const [queuedFollowUps, setQueuedFollowUps] = useState<Array<{ id: number; prompt: string; attachmentIds?: string[] }>>([]);
   const [recalledKeys, setRecalledKeys] = useState<Set<string>>(() => new Set());
   // 切换会话后详情异步加载：首次加载完成前强制贴底，避免停在顶部
@@ -407,7 +409,7 @@ export function TaskThread(props: TaskThreadProps) {
           </button>
         )}
         <div className="flex-1" />
-        {/* 对话流 / 右侧执行视图（编程视图标签）切换 */}
+        {/* 在当前对话内切换悬浮执行视图 */}
         <div className="inline-flex shrink-0 items-center gap-0.5 rounded-lg bg-subtle p-0.5 text-[11.5px]">
           <button
             type="button"
@@ -415,8 +417,8 @@ export function TaskThread(props: TaskThreadProps) {
               executionOpen ? "bg-surface font-medium text-fg shadow-2xs" : "text-fg-muted hover:text-fg"
             }`}
             onClick={onToggleExecution}
-            title={executionOpen ? "收起右侧执行视图" : "在对话右侧展开多 Agent 执行视图"}
-            aria-pressed={executionOpen}
+            title={executionOpen ? "收起悬浮执行视图" : "在对话内打开悬浮执行视图"}
+            aria-expanded={executionOpen}
           >
             <Network size={11} />
             <span>执行视图</span>
@@ -494,6 +496,7 @@ export function TaskThread(props: TaskThreadProps) {
               )}
             </div>
           </div>
+          {executionPanel}
           <JumpToLatestButton
             visible={jump.visible}
             unread={jump.unread}
@@ -739,8 +742,8 @@ function TurnSection({
     return false;
   }, [multiStep, processItems, detail, nodeSplits]);
 
-  // 执行步骤默认收成一行；用户展开后再看完整过程。图片分析不在折叠范围内。
-  const processOpen = manualProcessOpen ?? false;
+  // 运行时显示执行时间线；完成后默认折叠，用户手动展开的状态不被覆盖。
+  const processOpen = manualProcessOpen ?? isRunning;
 
   const compacting = runningNode?.contextCompacting && pendingApprovalItems.length === 0;
   const liveLabel = useMemo(() => {
@@ -907,20 +910,33 @@ function TurnSection({
       {/* 图片分析是结论，始终完整展示，不参与折叠 */}
       {visionFlow}
 
-      {/* 运行中：执行步骤默认收成一行，需要时展开查看 */}
-      {!isFinished && processOpen && flow}
-
-      {/* 完成后：执行步骤收成一行摘要，展开查看完整过程与叙事 */}
+      {isRunning && (
+        <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
+          <WorkingIndicator label={liveLabel} startedAt={compacting ? undefined : timing.start}
+            className="min-w-[min(240px,100%)] flex-1"
+            retryAt={!compacting && !pendingApprovalItems.length && runningNode?.modelRetry && runningNode.updatedAt
+              ? runningNode.updatedAt + runningNode.modelRetry.delayMs : undefined}
+            steps={hasVisibleProcess ? { open: processOpen, onToggle: () => setManualProcessOpen(!processOpen) } : undefined} />
+          {(multiStep || swarm?.tasks.length) ? (
+            <button type="button" className="inline-flex shrink-0 items-center gap-1 rounded-lg px-2 py-1 text-[11px] text-blue hover:bg-hover"
+              onClick={() => onOpenVisual(runningNode && !isSystemNodeId(runningNode.nodeId) ? runningNode.nodeId : undefined)}>
+              <Network size={12} aria-hidden /> 执行视图
+            </button>
+          ) : null}
+        </div>
+      )}
       {isFinished && hasVisibleProcess && (
-        <div className="flex min-w-0 flex-col gap-2">
-          <ProcessSummaryBar
-            title={summaryTitle}
-            meta={summaryMeta}
-            open={processOpen}
-            onToggle={() => setManualProcessOpen(!processOpen)}
-            tone={turnStatus === "failed" ? "danger" : turnStatus === "cancelled" ? "muted" : "default"}
-          />
-          {processOpen && <div className="thread-enter pb-1">{flow}</div>}
+        <ProcessSummaryBar
+          title={summaryTitle}
+          meta={summaryMeta}
+          open={processOpen}
+          onToggle={() => setManualProcessOpen(!processOpen)}
+          tone={turnStatus === "failed" ? "danger" : turnStatus === "cancelled" ? "muted" : "default"}
+        />
+      )}
+      {hasVisibleProcess && processOpen && flow && (
+        <div aria-label="执行过程" className="thread-enter min-w-0 border-l border-line pl-3">
+          {flow}
         </div>
       )}
 
@@ -940,27 +956,14 @@ function TurnSection({
         />
       ))}
 
-      {/* 底部实时状态行：执行步骤的展开/收起入口也在这里，保持默认只有一行 */}
-      {isRunning && <WorkingIndicator label={liveLabel} startedAt={compacting ? undefined : timing.start}
-        retryAt={!compacting && !pendingApprovalItems.length && runningNode?.modelRetry && runningNode.updatedAt
-          ? runningNode.updatedAt + runningNode.modelRetry.delayMs : undefined}
-        steps={hasVisibleProcess ? { open: processOpen, onToggle: () => setManualProcessOpen(!processOpen) } : undefined} />}
-
-      {/* 最终回答 */}
       {isFinished && finalResult && (
-        <div className="group/answer flex flex-col gap-1.5 pt-1">
-          {finalResultBody.trim() && (
-            <div className="text-[15px] leading-[1.78] text-fg">
-              <Markdown text={finalResultBody} />
-            </div>
-          )}
+        <AssistantReply body={finalResultBody} copyText={finalResult}
+          state={turnStatus === "completed" ? "final" : "partial"}
+          label={turnStatus === "completed" ? "最终回复" : turnStatus === "waiting_input" ? "等待你的回答" : "已有输出"}>
           {finalResultAssets.length > 0 && (
             <GeneratedAssetCards assets={finalResultAssets} projectPath={task.workspacePath} />
           )}
-          <div className="flex items-center gap-1 opacity-0 transition-opacity group-hover/answer:opacity-100 focus-within:opacity-100">
-            <CopyButton text={finalResult} className="h-6 px-1.5" />
-          </div>
-        </div>
+        </AssistantReply>
       )}
 
       {turnStatus === "completed" && !finalResult && (
@@ -1154,7 +1157,7 @@ function NodeActivity({
       steps={steps}
       live={live}
       mode="codex"
-      textVariant={!turnFinished && !multiStep ? "answer" : "narration"}
+      textVariant="narration"
       keyPrefix={node.nodeId}
       fileStats={fileStats}
       onOpenChanges={onOpenChanges}

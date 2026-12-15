@@ -10,6 +10,8 @@ import {
   ListChecks,
   Loader2,
   MessageSquare,
+  Maximize2,
+  Minimize2,
   Pencil,
   Plus,
   Reply,
@@ -39,6 +41,9 @@ import { Markdown } from "./thread/Markdown";
 import { GeneratedAssetCards } from "./thread/GeneratedAssetCards";
 import { parseGeneratedAssets } from "../lib/generated-assets";
 import { ThinkingRow, WorkingIndicator } from "./thread/ThreadPrimitives";
+import { GroupBotPrivateChat } from "./group/GroupBotPrivateChat";
+import { GroupTeamOverview } from "./group/GroupTeamOverview";
+import { deriveTeamProgress } from "../lib/group-team-progress";
 import { GroupBatchSplit } from "./group/GroupBatchSplit";
 import { GroupDiscussionSplit } from "./group/GroupDiscussionSplit";
 import { BotSandboxDrawer } from "./BotSandboxDrawer";
@@ -283,6 +288,11 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
   const [progressExpanded, setProgressExpanded] = useState(true);
   const [workersOpen, setWorkersOpen] = useState(false);
   const [inspectedBot, setInspectedBot] = useState<{ botId: string; workerId?: string | null; messageId?: number | null } | null>(null);
+  const [workspaceExpanded, setWorkspaceExpanded] = useState(false);
+  const [workspaceTab, setWorkspaceTab] = useState<"work" | "chat">("work");
+  const [openedPrivateBots, setOpenedPrivateBots] = useState<string[]>([]);
+  const workspaceCloseRef = useRef<HTMLButtonElement>(null);
+  const workspaceReturnFocus = useRef<HTMLElement | null>(null);
   const [membersOpen, setMembersOpen] = useState(false);
   const [renaming, setRenaming] = useState(false);
   const [renameDraft, setRenameDraft] = useState("");
@@ -337,6 +347,14 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
     () => (active ? active.memberIds.map((id) => botOf.get(id)).filter((b): b is BotInfo => Boolean(b)) : []),
     [active, botOf]
   );
+
+  const teamRows = useMemo(
+    () => deriveTeamProgress(activeBots, statuses, groupWorkers, streamingList, collab.groupTaskStreams),
+    [activeBots, statuses, groupWorkers, streamingList, collab.groupTaskStreams]
+  );
+  const focusedBot = activeBots.find((bot) => bot.id === inspectedBot?.botId);
+  const workspaceVisible = Boolean(focusedBot && active && mode === "chat");
+  const selectedStatus = teamRows.find((row) => row.bot.id === focusedBot?.id);
 
   /** 并发讨论按「用户消息 → 各 Bot 回复」聚成多栏；少于两位 Bot 的轮次保持原消息流 */
   const discussion = useMemo(
@@ -442,6 +460,10 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
     setRenaming(false);
     setSendError(null);
     setInspectedBot(null);
+    setWorkspaceExpanded(false);
+    setWorkspaceTab("work");
+    setOpenedPrivateBots([]);
+    collab.closeWorker();
     if (activeId) {
       void collab.openGroup(activeId).catch(() => undefined);
       void collab.refreshWorkers().catch(() => undefined);
@@ -450,9 +472,23 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
   }, [activeId]);
 
   const inspectBot = (botId: string, opts?: { workerId?: string | null; messageId?: number | null }) => {
-    collab.closeWorker();
+    if (!activeBots.some((bot) => bot.id === botId)) return;
+    if (!workspaceVisible) workspaceReturnFocus.current = document.activeElement as HTMLElement | null;
+    if (botId !== inspectedBot?.botId) collab.closeWorker();
+    setWorkspaceTab("work");
     setInspectedBot({ botId, workerId: opts?.workerId ?? null, messageId: opts?.messageId ?? null });
   };
+
+  const closeBotWorkspace = () => {
+    setInspectedBot(null);
+    setWorkspaceExpanded(false);
+    collab.closeWorker();
+    requestAnimationFrame(() => workspaceReturnFocus.current?.focus?.({ preventScroll: true }));
+  };
+
+  useEffect(() => {
+    if (workspaceVisible) workspaceCloseRef.current?.focus({ preventScroll: true });
+  }, [workspaceVisible, focusedBot?.id]);
 
   /**
    * 贴底跟随 + 「N 条新消息 / 回到最新消息」悬浮按钮（Codex 风格）：
@@ -1033,7 +1069,8 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
         </div>
       </div>
 
-      <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+      <div className="@container relative flex min-h-0 min-w-0 flex-1">
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col" inert={workspaceVisible && workspaceExpanded}>
         {/* 悬浮把手：贴在聊天区左边缘、竖直居中；>>> 展开，<<< 收起 */}
         <button
           type="button"
@@ -1203,14 +1240,21 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
                   className="flex h-[26px] w-[26px] shrink-0 items-center justify-center rounded-md text-fg-muted hover:bg-hover hover:text-red"
                   title="删除群聊（不删除机器人与任务）"
                   onClick={() => {
-                    if (!window.confirm(`确定删除群聊「${active.name}」吗？（不会删除 Bot 和历史任务）`)) return;
-                    void collab.deleteGroup(active.id);
-                    setActiveId(null);
+                    if (!window.confirm(`确定删除群聊「${active.name}」吗？群消息和群内单聊会删除，Bot 与历史任务会保留。`)) return;
+                    const deletingId = active.id;
+                    void collab.deleteGroup(deletingId)
+                      .then(() => setActiveId((current) => current === deletingId ? null : current))
+                      .catch((error) => setSendError(error instanceof Error ? error.message : String(error)));
                   }}
                 >
                   <Trash2 size={13} />
                 </button>
               </div>
+
+              {groupView === "messages" && (
+                <GroupTeamOverview key={active.id} rows={teamRows} selectedBotId={focusedBot?.id}
+                  onOpen={(botId, workerId) => inspectBot(botId, { workerId })} />
+              )}
 
               {/* 消息流 / 协作可视化视图 / 任务板 */}
               {groupView === "visual" ? (
@@ -1221,7 +1265,11 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
                   workers={collab.workers}
                   messages={messages}
                   openWorkerId={collab.openWorkerId}
-                  onOpenWorker={(workerId) => void collab.openWorker(workerId)}
+                  onOpenWorker={(workerId) => {
+                    const worker = groupWorkers.find((item) => item.id === workerId);
+                    if (worker?.botId) inspectBot(worker.botId, { workerId });
+                    else void collab.openWorker(workerId);
+                  }}
                   onOpenTask={onOpenTask}
                 />
               ) : groupView === "board" ? (
@@ -1300,7 +1348,7 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
               )}
 
               {/* 底部输入区：@ 自动补全浮层 + 引用回复条 + 双模式切换 */}
-              <div className={`relative mx-auto mt-1 mb-4 w-[calc(100%-40px)] ${chatColumnMax(dockOpen)}`}>
+              <div hidden={groupView !== "messages"} className={`relative mx-auto mt-1 mb-4 w-[calc(100%-40px)] ${chatColumnMax(dockOpen)}`}>
                 {/* @ 自动补全弹窗 */}
                 {mentionQuery && mentionOptions.length > 0 && (
                   <div className="absolute right-0 bottom-full left-0 z-20 mb-1.5 max-h-[220px] overflow-y-auto rounded-2xl bg-surface p-1.5 shadow-[0_12px_36px_rgba(15,23,42,0.16)] ring-1 ring-line">
@@ -1544,6 +1592,73 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
           )}
           </div>
         )}
+        </div>
+        {active && (focusedBot || openedPrivateBots.length > 0) && (
+          <aside aria-label={focusedBot ? `${focusedBot.name} 工作区` : "Bot 工作区"}
+            data-group-bot-workspace
+            className={`absolute z-[35] min-h-0 min-w-0 flex-col overflow-hidden rounded-2xl border border-line-strong bg-surface shadow-[0_12px_38px_rgba(0,0,0,0.19)] ${
+              workspaceVisible ? "flex" : "hidden"
+            } ${workspaceExpanded ? "inset-2" : "bottom-2 right-2 top-[52px] w-[370px] max-w-[calc(100%-1rem)] @min-[850px]:static @min-[850px]:m-2 @min-[850px]:ml-0 @min-[850px]:shrink-0 @min-[850px]:shadow-none"}`}
+            onKeyDown={(event) => {
+              if (event.key !== "Escape" || event.nativeEvent.isComposing || event.defaultPrevented) return;
+              event.stopPropagation();
+              if (workspaceExpanded) setWorkspaceExpanded(false);
+              else closeBotWorkspace();
+            }}>
+            {focusedBot && (
+              <>
+                <header className="flex shrink-0 items-center gap-2 border-b border-line bg-subtle/65 p-3">
+                  <BotAvatar avatar={focusedBot.avatar} size="sm" state={botVisualStateFromRuntime(selectedStatus?.status ?? "idle")} />
+                  <div className="min-w-0 flex-1">
+                    <div className="truncate text-[13px] font-semibold text-fg">{focusedBot.name} · 工作区</div>
+                    <div className="truncate text-[11px] text-fg-muted">{selectedStatus?.label} · {selectedStatus?.worker?.branchName || baseName(active.projectPath)}</div>
+                  </div>
+                  <button type="button" className={ICON_BTN} aria-label={workspaceExpanded ? "还原 Bot 工作区" : "放大 Bot 工作区"}
+                    aria-pressed={workspaceExpanded} title={workspaceExpanded ? "还原工作区" : "放大工作区"}
+                    onClick={() => setWorkspaceExpanded((open) => !open)}>
+                    {workspaceExpanded ? <Minimize2 size={15} /> : <Maximize2 size={15} />}
+                  </button>
+                  <button ref={workspaceCloseRef} type="button" className={ICON_BTN} aria-label="关闭 Bot 工作区"
+                    title="关闭 Bot 工作区" onClick={closeBotWorkspace}><X size={16} /></button>
+                </header>
+                <div aria-label="工作区内容" role="group" className="flex shrink-0 items-center gap-1 border-b border-line px-3 py-1.5 text-xs">
+                  <button type="button" aria-pressed={workspaceTab === "work"} onClick={() => setWorkspaceTab("work")}
+                    className={`rounded-lg px-2.5 py-1.5 ${workspaceTab === "work" ? "bg-active font-medium text-fg" : "text-fg-muted hover:bg-hover"}`}>工作树与进度</button>
+                  <button type="button" aria-pressed={workspaceTab === "chat"}
+                    onClick={() => {
+                      setOpenedPrivateBots((ids) => ids.includes(focusedBot.id) ? ids : [...ids, focusedBot.id]);
+                      setWorkspaceTab("chat");
+                    }}
+                    className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 ${workspaceTab === "chat" ? "bg-active font-medium text-fg" : "text-fg-muted hover:bg-hover"}`}>
+                    <MessageSquare size={12} aria-hidden /> 与 Bot 单聊
+                  </button>
+                </div>
+                {workspaceTab === "work" && (
+                  <BotSandboxDrawer
+                    key={`${active.id}:${focusedBot.id}`}
+                    embedded
+                    bot={focusedBot}
+                    collab={collab}
+                    messages={messages}
+                    streamingItem={streamingList.find((stream) => stream.botId === focusedBot.id)}
+                    botWorkers={groupWorkers.filter((worker) => worker.botId === focusedBot.id)}
+                    initialWorkerId={inspectedBot?.workerId ?? selectedStatus?.worker?.id}
+                    focusedMessageId={inspectedBot?.messageId}
+                    memberStatus={selectedStatus?.status}
+                    onClose={closeBotWorkspace}
+                    onOpenTask={onOpenTask}
+                  />
+                )}
+              </>
+            )}
+            {activeBots.filter((bot) => openedPrivateBots.includes(bot.id)).map((bot) => (
+              <div key={`${active.id}:${bot.id}`}
+                className={focusedBot?.id === bot.id && workspaceTab === "chat" ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
+                <GroupBotPrivateChat groupId={active.id} bot={bot} disabled={disabled} />
+              </div>
+            ))}
+          </aside>
+        )}
       </div>
 
       {creation && (
@@ -1574,23 +1689,7 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
         />
       )}
 
-      {inspectedBot && botOf.get(inspectedBot.botId) ? (
-        <BotSandboxDrawer
-          bot={botOf.get(inspectedBot.botId)!}
-          collab={collab}
-          messages={messages}
-          streamingItem={streamingList.find((s) => s.botId === inspectedBot.botId)}
-          botWorkers={groupWorkers.filter((w) => w.botId === inspectedBot.botId)}
-          initialWorkerId={inspectedBot.workerId}
-          focusedMessageId={inspectedBot.messageId}
-          memberStatus={statuses.find((s) => s.botId === inspectedBot.botId)?.status}
-          onClose={() => {
-            setInspectedBot(null);
-            collab.closeWorker();
-          }}
-          onOpenTask={onOpenTask}
-        />
-      ) : collab.openWorkerId ? (
+      {!workspaceVisible && collab.openWorkerId ? (
         <WorkerDrawer
           collab={collab}
           workerId={collab.openWorkerId}

@@ -167,4 +167,56 @@ describe("EphemeralAgentSwarm（一主多子 / 多主多子 / 认领汇报 / 自
     expect(order).toEqual(["第一步", "第二步"]);
     swarm.destroyAll("清理");
   });
+
+  it("keeps claimed work queued until a slot opens and isolates each lead's workers", async () => {
+    const events: Array<Record<string, unknown>> = [];
+    let releaseFirst!: () => void;
+    const gate = new Promise<void>((resolve) => { releaseFirst = resolve; });
+    const swarm = new EphemeralAgentSwarm({
+      taskId: "lifecycle", maxConcurrentPerDepth: 1,
+      broadcast: (event) => events.push(event), resolveScopedTools: () => ({}),
+      runSubagent: async ({ boardTask }) => {
+        if (boardTask.title === "first") await gate;
+        return "checked";
+      }
+    });
+    const make = (name: string, parentAgentId: string) =>
+      swarm.createAgent({ name, parentAgentId, parentDepth: 0, systemPrompt: "test" });
+    const worker = make("worker 1", "lead_a");
+    const nextWorker = make("worker 2", "lead_a");
+    const foreign = make("worker 3", "lead_b");
+    expect(() => swarm.publishTask({
+      title: "cross lead", instruction: "test", publisherAgentId: "lead_a", assigneeAgentId: foreign.id
+    })).toThrow(/不在本主控/);
+    const first = swarm.publishTask({ title: "first", instruction: "test", publisherAgentId: "lead_a", assigneeAgentId: worker.id });
+    const second = swarm.publishTask({ title: "second", instruction: "test", publisherAgentId: "lead_a", assigneeAgentId: nextWorker.id });
+    await Promise.resolve();
+    expect(first.status).toBe("running");
+    expect(second.status).toBe("claimed");
+    expect(() => swarm.reportProgress({ boardTaskId: first.id, agentId: foreign.id, phase: "invalid", summary: "test" })).toThrow(/当前执行者/);
+    releaseFirst();
+    expect((await swarm.waitTasks({ publisherAgentId: "lead_a" })).tasks.map((t) => t.status)).toEqual(["completed", "completed"]);
+    expect(events.filter((e) => e.boardTaskId === second.id).map((e) => e.type)).toEqual([
+      "ephemeral.task_published", "ephemeral.task_claimed", "ephemeral.task_started", "ephemeral.task_finished"
+    ]);
+  });
+
+  it("does not emit a second terminal event when a running worker returns after cancellation", async () => {
+    const events: Array<Record<string, unknown>> = [];
+    let finish!: (s: string) => void;
+    const result = new Promise<string>((resolve) => { finish = resolve; });
+    const swarm = new EphemeralAgentSwarm({
+      taskId: "cancel", broadcast: (event) => events.push(event),
+      resolveScopedTools: () => ({}), runSubagent: () => result
+    });
+    swarm.createAgent({ name: "worker", parentAgentId: "root", parentDepth: 0, systemPrompt: "test" });
+    const task = swarm.publishTask({ title: "test", instruction: "test", publisherAgentId: "root" });
+    await Promise.resolve();
+    swarm.destroyAll("取消测试");
+    finish("late result");
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(task.status).toBe("cancelled");
+    expect(events.filter((e) => e.type === "ephemeral.task_finished")).toHaveLength(1);
+  });
 });

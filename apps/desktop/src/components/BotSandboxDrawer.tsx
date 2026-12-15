@@ -81,6 +81,7 @@ export interface BotSandboxDrawerProps {
   initialWorkerId?: string | null;
   focusedMessageId?: number | null;
   memberStatus?: GroupMemberState;
+  embedded?: boolean;
   onClose: () => void;
   onOpenTask: (taskId: string) => void;
 }
@@ -102,6 +103,7 @@ export function BotSandboxDrawer({
   initialWorkerId,
   focusedMessageId,
   memberStatus,
+  embedded = false,
   onClose,
   onOpenTask
 }: BotSandboxDrawerProps) {
@@ -120,11 +122,11 @@ export function BotSandboxDrawer({
   // 切换 Bot 或外部指定 worker 时同步选中
   useEffect(() => {
     const nextWorker = initialWorkerId ?? botWorkers[0]?.id ?? null;
-    setSelectedWorkerId(nextWorker);
+    setSelectedWorkerId((previous) => initialWorkerId ?? previous ?? nextWorker);
     setDiff(null);
     setError(null);
     setTab("process");
-  }, [bot.id, initialWorkerId, botWorkers.length]);
+  }, [bot.id, initialWorkerId]);
 
   const worker = useMemo(
     () => (selectedWorkerId ? botWorkers.find((w) => w.id === selectedWorkerId) ?? botWorkers[0] ?? null : botWorkers[0] ?? null),
@@ -253,9 +255,9 @@ export function BotSandboxDrawer({
   const isReleased = worker?.state === "released";
 
   return (
-    <div className="flex w-[440px] shrink-0 flex-col bg-sidebar max-[1100px]:w-[360px]">
+    <div className={embedded ? "flex min-h-0 min-w-0 flex-1 flex-col bg-sidebar" : "flex w-[440px] shrink-0 flex-col bg-sidebar max-[1100px]:w-[360px]"}>
       {/* 头部：Bot 身份 + 独立沙箱标识 */}
-      <div className="flex items-center gap-2.5 px-3.5 pt-3 pb-2">
+      {!embedded && <div className="flex items-center gap-2.5 px-3.5 pt-3 pb-2">
         <BotAvatar avatar={bot.avatar} size="md" state={botVisualStateFromRuntime(effectiveState)} />
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-1.5">
@@ -277,7 +279,7 @@ export function BotSandboxDrawer({
         >
           <X size={14} />
         </button>
-      </div>
+      </div>}
 
       {/* 若该 Bot 有多轮 Worker，提供紧凑选择器 */}
       {botWorkers.length > 0 && (

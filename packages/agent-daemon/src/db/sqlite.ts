@@ -66,6 +66,7 @@ interface NewChatMessage {
 }
 
 type ChatSessionRow = Omit<ChatSessionInfo, "messageCount" | "botId"> & {
+  groupId: string | null;
   botId: string | null;
   archivedAt: number | null;
 };
@@ -741,6 +742,10 @@ class DaemonDatabase {
     if (!chatCols.some((c) => c.name === "cli_sessions")) {
       this.db.exec("ALTER TABLE chat_sessions ADD COLUMN cli_sessions TEXT");
     }
+    if (!chatCols.some((c) => c.name === "group_id")) {
+      this.db.exec("ALTER TABLE chat_sessions ADD COLUMN group_id TEXT");
+    }
+    this.db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_sessions_group_bot ON chat_sessions(group_id, bot_id) WHERE group_id IS NOT NULL");
     const chatMessageCols = this.db.prepare("PRAGMA table_info(chat_messages)").all() as { name: string }[];
     if (!chatMessageCols.some((c) => c.name === "task_id")) {
       this.db.exec("ALTER TABLE chat_messages ADD COLUMN task_id TEXT");
@@ -1731,9 +1736,21 @@ class DaemonDatabase {
       .run(id, title, botId, now, now);
   }
 
+  public getOrCreateGroupBotChat(groupId: string, botId: string, title: string, newId: string): string {
+    const now = Date.now();
+    this.db.prepare(
+      "INSERT OR IGNORE INTO chat_sessions (id, title, bot_id, group_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)"
+    ).run(newId, title, botId, groupId, now, now);
+    const row = this.db.prepare(
+      "SELECT id FROM chat_sessions WHERE group_id = ? AND bot_id = ?"
+    ).get(groupId, botId) as { id: string } | undefined;
+    if (!row) throw new Error("无法打开群内 Bot 单聊");
+    return row.id;
+  }
+
   public getChatSession(id: string): ChatSessionRow | undefined {
     return this.db
-      .prepare("SELECT id, title, bot_id as botId, archived_at as archivedAt, created_at as createdAt, updated_at as updatedAt FROM chat_sessions WHERE id = ?")
+      .prepare("SELECT id, title, bot_id as botId, group_id as groupId, archived_at as archivedAt, created_at as createdAt, updated_at as updatedAt FROM chat_sessions WHERE id = ?")
       .get(id) as ChatSessionRow | undefined;
   }
 
@@ -1807,7 +1824,7 @@ class DaemonDatabase {
       .prepare(
         `SELECT s.id, s.title, s.bot_id as botId, s.created_at as createdAt, s.updated_at as updatedAt,
                 (SELECT COUNT(*) FROM chat_messages m WHERE m.session_id = s.id) as messageCount
-         FROM chat_sessions s WHERE s.archived_at IS NULL AND s.bot_id IS ? ORDER BY s.updated_at DESC, s.rowid DESC LIMIT ?`
+         FROM chat_sessions s WHERE s.archived_at IS NULL AND s.group_id IS NULL AND s.bot_id IS ? ORDER BY s.updated_at DESC, s.rowid DESC LIMIT ?`
       )
       .all(botId, limit) as ChatSessionInfo[];
   }
@@ -1822,7 +1839,7 @@ class DaemonDatabase {
                           WHERE m.session_id = s.id ORDER BY m.id DESC LIMIT 1), b.project_path) as projectPath,
                 (SELECT COUNT(*) FROM chat_messages m WHERE m.session_id = s.id) as messageCount
          FROM chat_sessions s LEFT JOIN bots b ON b.id = s.bot_id
-         WHERE s.archived_at IS NOT NULL AND (? IS NULL OR s.bot_id = ?)
+         WHERE s.archived_at IS NOT NULL AND s.group_id IS NULL AND (? IS NULL OR s.bot_id = ?)
          ORDER BY s.archived_at DESC LIMIT ?`
       )
       .all(botId, botId, limit) as ChatSessionInfo[];
@@ -2250,10 +2267,14 @@ class DaemonDatabase {
   }
 
   public deleteGroup(id: string): boolean {
-    this.db.prepare("DELETE FROM group_messages WHERE group_id = ?").run(id);
-    this.db.prepare("DELETE FROM group_members WHERE group_id = ?").run(id);
-    this.db.prepare("DELETE FROM group_board_tasks WHERE group_id = ?").run(id);
-    return this.db.prepare("DELETE FROM groups WHERE id = ?").run(id).changes > 0;
+    return this.db.transaction(() => {
+      this.db.prepare("DELETE FROM chat_messages WHERE session_id IN (SELECT id FROM chat_sessions WHERE group_id = ?)").run(id);
+      this.db.prepare("DELETE FROM chat_sessions WHERE group_id = ?").run(id);
+      this.db.prepare("DELETE FROM group_messages WHERE group_id = ?").run(id);
+      this.db.prepare("DELETE FROM group_members WHERE group_id = ?").run(id);
+      this.db.prepare("DELETE FROM group_board_tasks WHERE group_id = ?").run(id);
+      return this.db.prepare("DELETE FROM groups WHERE id = ?").run(id).changes > 0;
+    })();
   }
 
   public addGroupMember(groupId: string, botId: string): boolean {

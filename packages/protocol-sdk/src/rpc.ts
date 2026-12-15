@@ -168,6 +168,7 @@ export const RpcRequestSchema = z.object({
     "group.send",
     "group.messages",
     "group.members",
+    "group.botChat.open",
     "group.board.list",
     "group.board.create",
     "group.board.review",
@@ -361,6 +362,15 @@ export type DaemonEvent = (
       agentName: string;
     }
   | {
+      /** 取得并发名额后才进入实际执行。 */
+      type: "ephemeral.task_started";
+      taskId: string;
+      boardTaskId: string;
+      agentId: string;
+      agentName: string;
+      timestamp: number;
+    }
+  | {
       /** 临时多 Agent 协同：子 Agent 阶段性汇报工作进度 */
       type: "ephemeral.progress";
       taskId: string;
@@ -370,6 +380,7 @@ export type DaemonEvent = (
       phase: string;
       summary: string;
       percent?: number;
+      timestamp?: number;
     }
   | {
       /** 临时多 Agent 协同：子任务完成或失败 */

@@ -10,8 +10,7 @@ import { t } from "../lib/i18n";
 import { Sidebar } from "./Sidebar";
 import { RightDock } from "./RightDock";
 import { TaskSummaryPane } from "./TaskSummaryPane";
-import { AgentVisualBoard } from "./visual/AgentVisualBoard";
-import { buildTaskVisualOverview, suggestVisualDockWidth } from "./visual/agent-visual-model";
+import { FloatingExecutionPanel } from "./visual/FloatingExecutionPanel";
 import { ComputerUseMiniWindow } from "./visual/ComputerUseMiniWindow";
 import { TaskThread } from "./TaskThread";
 import { NewThread } from "./NewThread";
@@ -40,7 +39,7 @@ import { loadPrefs, notifyPrefsChanged, savePrefs } from "../lib/prefs";
 import { resolveInlineSummons } from "../lib/summon-invocation";
 import { seedAttachmentPreviews } from "../lib/attachment-cache";
 import { clearDraft, loadDraft, saveDraft } from "../lib/draft-store";
-import { formatCount, isAbsolutePath, isSystemNodeId, joinPath, type AccountOverview, type FileProposal } from "../lib/workspace-types";
+import { formatCount, isAbsolutePath, joinPath, type AccountOverview, type FileProposal, type ChatMessageView, type TaskSummary } from "../lib/workspace-types";
 import { emptyTaskUnreadState, syncTaskUnread, type TaskUnreadState } from "../lib/task-activity";
 import { daemonRpc } from "../lib/daemon-rpc";
 import { useShortcuts } from "../lib/shortcuts";
@@ -132,12 +131,15 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
   const setDockOpen = useShell((state) => state.setDockOpen);
   const setDockTab = useShell((state) => state.setDockTab);
   const setDockMaximized = useShell((state) => state.setDockMaximized);
-  const setDockWidth = useShell((state) => state.setDockWidth);
   const changesOpen = dockOpen && dockTab === "changes";
-  /** 右侧「编程视图」标签处于打开且激活状态，即任务线程的执行视图 */
-  const visualActive = dockOpen && dockTab === "visual";
-  /** 从对话流点击阶段节点时，让右侧执行视图聚焦到对应节点 */
-  const [visualFocus, setVisualFocus] = useState<{ nodeId: string; nonce: number } | null>(null);
+  const [execution, setExecution] = useState<{
+    taskId: string; open: boolean; focus?: { nodeId: string; nonce: number };
+  } | null>(null);
+  const executionNonce = useRef(0);
+  const openExecution = (taskId: string, nodeId?: string) => {
+    setExecution({ taskId, open: true, focus: nodeId ? { nodeId, nonce: ++executionNonce.current } : undefined });
+  };
+  const closeExecution = () => setExecution((previous) => previous ? { ...previous, open: false } : previous);
   /** Git / 完整审阅页请求打开的文件；nonce 保证同一路径再次点击也能触发 */
   const [fileOpenRequest, setFileOpenRequest] = useState<{ path: string; nonce: number } | null>(null);
   const [quickOpenNonce, setQuickOpenNonce] = useState(0);
@@ -261,36 +263,10 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
     ? modelDraft.modelId
     : savedModel?.mode === "manual" ? savedModel.modelId : "";
   const detail = selectedId ? ws.details[selectedId] : undefined;
+  useEffect(() => { setExecution(null); }, [selectedTask?.id, view]);
   const taskRunning = selectedTask?.status === "running" || selectedTask?.status === "queued";
   const configuredFollowUp = daemonSettings.settings.followUp.mode;
   const followUpMode = selectedTask?.workerId && configuredFollowUp === "steer" ? "queue" : configuredFollowUp;
-
-  // 选中任务时自动在对话右侧展开执行视图（编程视图标签）；同一任务只自动打开一次，用户手动收起后不反复弹出
-  const visualAutoTaskRef = useRef<string | null>(null);
-  useEffect(() => {
-    if (view !== "tasks") return;
-    const taskId = selectedTask?.id;
-    if (!taskId || visualAutoTaskRef.current === taskId) return;
-    visualAutoTaskRef.current = taskId;
-    const shell = useShell.getState();
-    if (shell.dockMaximized) shell.setDockMaximized(false);
-    shell.openDockTab("visual");
-  }, [view, selectedTask?.id]);
-
-  // 切换任务时清空上一任务的节点聚焦请求
-  useEffect(() => {
-    setVisualFocus(null);
-  }, [selectedId]);
-
-  // 执行视图宽度按当前任务的阶段列与节点数自适应（手动拖拽后保持不变，直到数据或标签再次变化）
-  const visualDockWidth = useMemo(() => {
-    if (!visualActive || !selectedTask) return null;
-    return suggestVisualDockWidth(buildTaskVisualOverview(detail, ws.experts, selectedTask.status));
-  }, [visualActive, selectedTask, detail, ws.experts]);
-  useEffect(() => {
-    if (visualDockWidth === null || dockMaximized) return;
-    setDockWidth(visualDockWidth);
-  }, [visualDockWidth, dockMaximized, setDockWidth]);
 
   /** 待审阅的引擎文件改动：fs.writeFile 审批 → 编辑器内联 diff（绝对路径按任务工作区还原） */
   const fileProposals = useMemo<FileProposal[]>(() => {
@@ -871,6 +847,36 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
     </>
   );
 
+  const renderExecution = (
+    task: TaskSummary, open: boolean, onClose: () => void, focus?: { nodeId: string; nonce: number }
+  ) => (
+    <FloatingExecutionPanel
+      key={task.id}
+      open={open}
+      onClose={onClose}
+      task={task}
+      detail={ws.details[task.id]}
+      experts={ws.experts}
+      pendingApprovals={ws.approvals.filter((item) => item.taskId === task.id)}
+      approvalBusy={approvalBusy}
+      onResolve={(id, approved, feedback) => void handleResolve(id, approved, undefined, feedback)}
+      onOpenChanges={selectedId === task.id && view === "tasks" ? () => setDockTab("changes") : undefined}
+      onOpenComputerWindow={selectedId === task.id && view === "tasks" ? () => setComputerWindowNonce((n) => n + 1) : undefined}
+      focusNodeRequest={focus}
+    />
+  );
+  const loadChatExecution = (taskId: string) => { void ws.ensureDetail(taskId, true); };
+  const renderChatExecution = (message: ChatMessageView, open: boolean, onClose: () => void) => {
+    const task = message.task;
+    if (!task || task.status === "unknown") return null;
+    const known = ws.tasks.find((item) => item.id === task.id);
+    return renderExecution(known ?? {
+      id: task.id, prompt: message.content || "Agent 任务", workspacePath: "",
+      status: task.status === "waiting_approval" ? "running" : task.status,
+      createdAt: message.createdAt, updatedAt: message.createdAt
+    }, open, onClose);
+  };
+
   const dockVisible = dockOpen;
   const primaryHidden = (dockVisible && dockMaximized) || view === "workspace";
 
@@ -972,6 +978,8 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
           workspacePath={effectiveWorkspace}
           disabled={ws.connState !== "open"}
           dockOpen={dockOpen}
+          onInspectExecution={loadChatExecution}
+          renderExecution={renderChatExecution}
         />
       ) : selectedTask ? (
         <TaskThread
@@ -1008,20 +1016,15 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
           }}
           onCancelRunning={taskRunning ? () => void handleStop() : undefined}
           onOpenComputerWindow={() => setComputerWindowNonce((n) => n + 1)}
-          executionOpen={visualActive}
+          executionOpen={execution?.taskId === selectedTask.id && execution.open}
+          executionPanel={execution?.taskId === selectedTask.id
+            ? renderExecution(selectedTask, execution.open, closeExecution, execution.focus)
+            : null}
           onToggleExecution={() => {
-            if (visualActive) {
-              setDockOpen(false);
-              return;
-            }
-            if (dockMaximized) setDockMaximized(false);
-            setDockTab("visual");
+            if (execution?.taskId === selectedTask.id && execution.open) closeExecution();
+            else openExecution(selectedTask.id);
           }}
-          onOpenExecution={(nodeId) => {
-            if (dockMaximized) setDockMaximized(false);
-            setDockTab("visual");
-            if (nodeId) setVisualFocus({ nodeId, nonce: Date.now() });
-          }}
+          onOpenExecution={(nodeId) => openExecution(selectedTask.id, nodeId)}
           composer={composerBlock}
         />
       ) : (
@@ -1052,6 +1055,8 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
             disabled={ws.connState !== "open"}
             onManage={() => openBotSettings(chatBot.id)}
             onOpenTask={openBotTask}
+            onInspectExecution={loadChatExecution}
+            renderExecution={renderChatExecution}
             onUpdateBotModel={async (botId, preferredModelId) => {
               await collab.updateBot(botId, { preferredModelId });
             }}
@@ -1182,13 +1187,6 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
 
       <RightDock
         suppressed={view === "groups"}
-        visualBadge={
-          detail && (selectedTask?.status === "running" || selectedTask?.status === "queued")
-            ? Object.values(detail.nodes).filter(
-                (n) => !isSystemNodeId(n.nodeId) && (n.status === "running" || n.status === "waiting_approval")
-              ).length
-            : 0
-        }
         filesBadge={fileProposals.length}
         changesBadge={ws.approvals.filter((a) => !selectedId || a.taskId === selectedId).length}
         onQuickOpenFile={handleQuickOpenFile}
@@ -1203,23 +1201,6 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
             workspacePath={effectiveWorkspace}
             onOpenFile={openFileInDock}
             onOpenFilesTab={() => setDockTab("files")}
-          />
-        }
-        visualPane={
-          <AgentVisualBoard
-            compact={!dockMaximized}
-            task={selectedTask}
-            detail={detail}
-            experts={ws.experts}
-            pendingApprovals={selectedTask ? ws.approvals.filter((a) => a.taskId === selectedTask.id) : []}
-            approvalBusy={approvalBusy}
-            onResolve={(id, approved, feedback) => void handleResolve(id, approved, undefined, feedback)}
-            onOpenChanges={() => {
-              setDockTab("changes");
-              setDockOpen(true);
-            }}
-            onOpenComputerWindow={() => setComputerWindowNonce((n) => n + 1)}
-            focusNodeRequest={visualFocus}
           />
         }
         filesPane={
@@ -1302,7 +1283,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
           )
         }
         terminalPane={<DockTerminalPane cwd={effectiveWorkspace} connected={ws.connState === "open"} />}
-        browserPane={<DockBrowserPane overlayOpen={dockMenuOpen || Boolean(panel) || Boolean(quickCreateBotMode) || Boolean(groupCreation) || settingsOpen || migrationOpen} />}
+        browserPane={<DockBrowserPane overlayOpen={(view === "tasks" && selectedTask && execution?.taskId === selectedTask.id && execution.open) || dockMenuOpen || Boolean(panel) || Boolean(quickCreateBotMode) || Boolean(groupCreation) || settingsOpen || migrationOpen} />}
         gitPane={
           <GitPanel
             connected={ws.connState === "open"}

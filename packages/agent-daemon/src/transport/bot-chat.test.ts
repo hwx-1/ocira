@@ -138,6 +138,24 @@ if (!prompt || fs.existsSync("fail")) {
     const group = await rpc("group.create", {
       name: "Group", projectPath: home, memberIds: [missing.id, bot.id, legacy.id, auto.id]
     });
+    const beforePrivate = await rpc("group.messages", { groupId: group.id });
+    const openPrivate = (groupId: string, botId: string) => rpc("group.botChat.open", { groupId, botId });
+    const privateChat = await openPrivate(group.id, bot.id);
+    expect(await openPrivate(group.id, bot.id)).toEqual(privateChat);
+    expect((await openPrivate(group.id, auto.id)).sessionId).not.toBe(privateChat.sessionId);
+    const otherGroup = await rpc("group.create", { name: "Other", projectPath: home, memberIds: [bot.id] });
+    expect((await openPrivate(otherGroup.id, bot.id)).sessionId).not.toBe(privateChat.sessionId);
+    await expect(openPrivate(otherGroup.id, auto.id)).rejects.toThrow("不在这个群聊中");
+    await expect(chat(legacy.id, "wrong bot", privateChat.sessionId)).rejects.toThrow("其他对话");
+    expect(await chat(bot.id, "这一条只在单聊里", privateChat.sessionId)).toMatchObject({ type: "chat.done", logicalModelId });
+    const privateHistory = await rpc("chat.history", privateChat);
+    expect(privateHistory.messages[0]).toMatchObject({ content: "这一条只在单聊里" });
+    expect(await rpc("group.messages", { groupId: group.id })).toEqual(beforePrivate);
+    expect(await rpc("chat.sessions", { botId: bot.id })).not.toContainEqual(expect.objectContaining({ id: privateChat.sessionId }));
+    await rpc("group.removeMember", { groupId: group.id, botId: bot.id });
+    await expect(rpc("chat.history", privateChat)).rejects.toThrow("不在这个群聊中");
+    await rpc("group.addMember", { groupId: group.id, botId: bot.id });
+    expect(await openPrivate(group.id, bot.id)).toEqual(privateChat);
     const send = async (content: string) => {
       const { dispatches, messageId } = await rpc("group.send", { content, groupId: group.id, mode: "chat" });
       const pending = new Set(dispatches.map((d: { botId: string }) => d.botId));
@@ -161,7 +179,7 @@ if (!prompt || fs.existsSync("fail")) {
     expect(cloudCalls).toBe(0);
     const logs = new Database(db, { readonly: true });
     try {
-      expect(logs.prepare("SELECT is_success FROM usage_logs ORDER BY id").pluck().all()).toEqual([0, 1, 1, 1, 1, 1, 0]);
+      expect(logs.prepare("SELECT is_success FROM usage_logs ORDER BY id").pluck().all()).toEqual([0, 1, 1, 1, 1, 1, 1, 0]);
     } finally {
       logs.close();
     }

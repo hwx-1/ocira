@@ -208,6 +208,24 @@ describe("workspace-types task timeline reducer", () => {
     });
   });
 
+  it("replays claim, actual start, reported progress, and verified terminal state separately", () => {
+    let detail = emptyDetail(true);
+    for (const [i, entry] of [
+      { type: "ephemeral.task_published", title: "测试", publisherAgentId: "lead" },
+      { type: "ephemeral.task_claimed", agentId: "worker", agentName: "执行者" }
+    ].entries()) detail = applyTaskEvent(detail, { seq: i+1, boardTaskId: "x", ...entry });
+    expect(detail.swarm?.tasks[0]?.status).toBe("claimed");
+    detail = applyTaskEvent(detail, { seq: 3, boardTaskId: "x", type: "ephemeral.task_started", timestamp: 1000 });
+    expect(detail.swarm?.tasks[0]?.status).toBe("running");
+    detail = applyTaskEvent(detail, { seq: 4, boardTaskId: "x", type: "ephemeral.progress", phase: "验证", summary: "正在运行测试", percent: 90, timestamp: 2000 });
+    detail = applyTaskEvent(detail, { seq: 5, boardTaskId: "x", type: "ephemeral.task_finished", status: "completed", outputSummary: "测试通过" });
+    detail = applyTaskEvent(detail, { seq: 6, boardTaskId: "x", type: "ephemeral.progress", summary: "迟到的汇报" });
+    expect(detail.swarm?.tasks[0]).toMatchObject({ status: "completed", outputSummary: "测试通过", progress: [{ percent: 90, timestamp: 2000 }] });
+    expect(detail.swarm?.actions?.map((action) => action.kind)).toEqual([
+      "task_published", "task_claimed", "task_started", "task_progress", "task_finished"
+    ]);
+  });
+
   it("settles lingering running nodes when task.finished arrives", () => {
     let detail = emptyDetail(true);
     detail = applyTaskEvent(detail, {

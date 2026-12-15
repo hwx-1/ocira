@@ -251,6 +251,7 @@ export interface EphemeralProgressView {
   phase: string;
   summary: string;
   percent?: number;
+  timestamp?: number;
 }
 
 export interface EphemeralBoardTaskView {
@@ -275,6 +276,8 @@ export type EphemeralSwarmActionKind =
   | "agent_destroyed"
   | "task_published"
   | "task_claimed"
+  | "task_started"
+  | "task_progress"
   | "task_finished";
 
 export interface EphemeralSwarmAction {
@@ -288,6 +291,7 @@ export interface EphemeralSwarmAction {
   /** 对应的任务板条目 */
   boardTaskId?: string;
   title?: string;
+  summary?: string;
   role?: "lead" | "worker";
   status?: "completed" | "failed" | "cancelled";
 }
@@ -397,6 +401,7 @@ export function swarmForRound(swarm: EphemeralSwarmView | undefined, round: numb
   for (const task of tasks) {
     if (task.publisherAgentId) involved.add(task.publisherAgentId);
     if (task.claimedByAgentId) involved.add(task.claimedByAgentId);
+    if (task.assigneeAgentId) involved.add(task.assigneeAgentId);
   }
   const agents = swarm.agents.filter((a) => (a.round ?? 1) === round || involved.has(a.id));
   const actions = (swarm.actions ?? []).filter((action) => (action.round ?? 1) === round);
@@ -605,7 +610,7 @@ export function applyTaskEvent(detail: TaskDetail, ev: Record<string, unknown>):
         agents: cur.agents.map((a) => (a.id === agentId ? { ...a, status: "busy" } : a)),
         tasks: cur.tasks.map((t) =>
           t.id === boardTaskId
-            ? { ...t, status: "running", claimedByAgentId: agentId, claimedByName: agentName }
+            ? { ...t, status: "claimed", claimedByAgentId: agentId, claimedByName: agentName }
             : t
         )
       };
@@ -624,21 +629,37 @@ export function applyTaskEvent(detail: TaskDetail, ev: Record<string, unknown>):
       next.swarm = swarm;
       break;
     }
+    case "ephemeral.task_started":
     case "ephemeral.progress": {
       const cur = next.swarm;
-      if (!cur) break;
       const boardTaskId = String(ev.boardTaskId ?? "");
+      const task = cur?.tasks.find((t) => t.id === boardTaskId);
+      if (!cur || !task || (task.status !== "claimed" && task.status !== "running")) break;
+      const started = ev.type === "ephemeral.task_started";
+      const timestamp = swarmEventTimestamp(ev);
       const entry: EphemeralProgressView = {
         phase: String(ev.phase ?? "进展"),
         summary: String(ev.summary ?? ""),
-        percent: typeof ev.percent === "number" ? ev.percent : undefined
+        percent: typeof ev.percent === "number" && Number.isFinite(ev.percent)
+          ? Math.max(0, Math.min(100, ev.percent)) : undefined,
+        timestamp
       };
-      next.swarm = {
+      if (started && task.status === "running") break;
+      const kind = started ? "task_started" : "task_progress";
+      next.swarm = withSwarmAction({
         ...cur,
-        tasks: cur.tasks.map((t) =>
-          t.id === boardTaskId ? { ...t, progress: [...t.progress, entry] } : t
-        )
-      };
+        tasks: cur.tasks.map((t) => t.id === boardTaskId ? {
+          ...t,
+          status: "running",
+          progress: started ? t.progress : [...t.progress, entry]
+        } : t)
+      }, {
+        id: started ? `task_started:${boardTaskId}` : `task_progress:${boardTaskId}:${seq ?? task.progress.length}`,
+        kind, timestamp, round: task.round ?? currentRound(next),
+        agentId: task.claimedByAgentId, agentName: task.claimedByName,
+        boardTaskId, title: task.title,
+        summary: started ? undefined : `${entry.phase}：${entry.summary}`
+      });
       break;
     }
     case "ephemeral.task_finished": {
@@ -650,7 +671,8 @@ export function applyTaskEvent(detail: TaskDetail, ev: Record<string, unknown>):
         ? ev.status
         : "completed";
       const existing = cur.tasks.find((t) => t.id === boardTaskId);
-      const agentName = String(ev.agentName ?? existing?.claimedByName ?? agentId);
+      if (!existing || ["completed", "failed", "cancelled"].includes(existing.status)) break;
+      const agentName = String(ev.agentName || existing.claimedByName || agentId);
       const title = existing?.title ?? boardTaskId;
       let swarm: EphemeralSwarmView = {
         ...cur,
@@ -671,8 +693,8 @@ export function applyTaskEvent(detail: TaskDetail, ev: Record<string, unknown>):
           id: `task_finished:${boardTaskId}:${status}`,
           kind: "task_finished",
           timestamp: swarmEventTimestamp(ev),
-          round: currentRound(next),
-          agentId: agentId || existing?.claimedByAgentId,
+          round: existing.round ?? currentRound(next),
+          agentId: agentId || existing.claimedByAgentId,
           agentName,
           boardTaskId,
           title,

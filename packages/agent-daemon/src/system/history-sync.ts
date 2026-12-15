@@ -657,7 +657,7 @@ export class HistorySyncManager {
   }
 
   private claimAllUnowned(userId: string, account: AccountSyncState): void {
-    const conversations = this.db.db.prepare("SELECT id, created_at AS createdAt FROM chat_sessions").all() as Array<{
+    const conversations = this.db.db.prepare("SELECT id, created_at AS createdAt FROM chat_sessions WHERE group_id IS NULL").all() as Array<{
       id: string;
       createdAt: number;
     }>;
@@ -843,7 +843,7 @@ export class HistorySyncManager {
   private async syncConversationBatch(userId: string, account: AccountSyncState): Promise<boolean> {
     const rows = this.db.db
       .prepare(
-        "SELECT id, title, created_at AS createdAt, updated_at AS updatedAt, archived_at AS archivedAt FROM chat_sessions ORDER BY created_at ASC, id ASC"
+        "SELECT id, title, created_at AS createdAt, updated_at AS updatedAt, archived_at AS archivedAt FROM chat_sessions WHERE group_id IS NULL ORDER BY created_at ASC, id ASC"
       )
       .all() as ConversationRow[];
     const entries: Array<{
@@ -1366,7 +1366,7 @@ export class HistorySyncManager {
     let events = 0;
 
     const conversationRows = this.db.db
-      .prepare("SELECT id, title, created_at AS createdAt, updated_at AS updatedAt, archived_at AS archivedAt FROM chat_sessions")
+      .prepare("SELECT id, title, created_at AS createdAt, updated_at AS updatedAt, archived_at AS archivedAt FROM chat_sessions WHERE group_id IS NULL")
       .all() as Array<{ id: string; title: string; createdAt: number; updatedAt: number; archivedAt: number | null }>;
     for (const row of conversationRows) {
       if (account.tombstones.conversations[row.id]) continue;

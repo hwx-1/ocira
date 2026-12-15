@@ -1526,7 +1526,7 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
     case "chat.sessions":
       return chatSessions
         .filter((s) => (params.archived ? Boolean(s.archivedAt) : !s.archivedAt))
-        .filter((s) => params.archived && !params.botId || s.botId === params.botId)
+        .filter((s) => !s.id.startsWith("private:") && (params.archived && !params.botId || s.botId === params.botId))
         .map((s) => ({ ...s, messageCount: chatMessages.filter((m) => m.sessionId === s.id).length }))
         .sort((a, b) => b.updatedAt - a.updatedAt);
     case "chat.archiveSession":
@@ -1852,6 +1852,16 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
     case "worker.list":
     case "run.list":
       return [];
+    case "group.botChat.open": {
+      const group = groups.find((item) => item.id === String(params.groupId ?? ""));
+      const botId = String(params.botId ?? "");
+      if (!group?.memberIds.includes(botId)) throw new Error("该 Bot 不在这个群聊中");
+      const sessionId = `private:${group.id}:${botId}`;
+      if (!chatSessions.some((item) => item.id === sessionId)) {
+        chatSessions.push({ id: sessionId, botId, title: "群内单聊", createdAt: Date.now(), updatedAt: Date.now() });
+      }
+      return { sessionId };
+    }
     case "group.members":
       return mockMemberStatuses(String(params.groupId ?? ""));
     case "group.board.list":

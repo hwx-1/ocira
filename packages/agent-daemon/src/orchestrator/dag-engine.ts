@@ -652,15 +652,26 @@ ${expertsCatalogText}
             });
             let finishReason: string | undefined;
             let finished = false;
+            let completedToolCalls = 0;
             try {
               for await (const part of stream.fullStream) {
                 if (part.type === "error") throw part.error instanceof Error ? part.error : new Error(String(part.error));
                 if (part.type === "tool-call") capture.addCall(part.toolCallId, part.toolName, part.args);
-                if (part.type === "tool-result") capture.addResult(part.toolCallId, part.toolName, part.result);
+                if (part.type === "tool-result") {
+                  capture.addResult(part.toolCallId, part.toolName, part.result);
+                  if (part.toolName !== "agent.reportProgress" && part.toolName !== "agent_reportProgress") completedToolCalls++;
+                }
                 if (part.type === "step-finish") {
                   const replacement = typeof part.replacement === "string" ? part.replacement : undefined;
                   if (replacement !== undefined) fullOutput = fullOutput.slice(0, stepStart) + replacement;
                   capture.finishStep(true, replacement);
+                  if (completedToolCalls > 0 && !subSignal.aborted) {
+                    swarm?.reportProgress({
+                      boardTaskId: boardTask.id, agentId: agent.id, phase: "执行记录",
+                      summary: `本阶段已收到 ${completedToolCalls} 次工具调用结果，正在继续处理。`
+                    });
+                    completedToolCalls = 0;
+                  }
                   stepStart = fullOutput.length;
                 }
                 if (part.type === "finish") {
@@ -698,6 +709,12 @@ ${expertsCatalogText}
               continue;
             }
             if (!assessNodeOutput(capture.lastText, { finishReason }).ok) throw new Error(`子 Agent「${agent.name}」未产出有效结果或已达到执行上限`);
+            if (agent.role === "lead") {
+              const children = await swarm?.waitTasks({ publisherAgentId: agent.id });
+              if (children && (!children.completed || children.tasks.some((task) => task.status !== "completed"))) {
+                throw new Error(`子主控「${agent.name}」仍有未成功完成的下发任务`);
+              }
+            }
             return fullOutput;
           }
           throw new Error(`子 Agent「${agent.name}」达到执行上限，未完成`);
@@ -1455,6 +1472,16 @@ ${expertsCatalogText}
         return;
       }
 
+      if (canSwarmDelegate && swarm) {
+        const delegated = await swarm.waitTasks({ publisherAgentId: node.id });
+        if (!delegated.completed || delegated.tasks.some((task) => task.status !== "completed")) {
+          node.status = "failed";
+          node.output = fullOutput;
+          node.error = abortSignal?.aborted ? "任务已取消" : "仍有未成功完成的下发任务";
+          this.emitNodeStatus(taskId, node, `\n⚠️ [节点未结算 ${node.id}] ${node.error}。\n`);
+          return;
+        }
+      }
       node.status = "completed";
       node.output = fullOutput;
       this.emitNodeStatus(taskId, node, `\n✅ [节点完成 ${node.id}]\n`);

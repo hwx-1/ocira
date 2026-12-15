@@ -66,6 +66,7 @@ export function TaskNodeDetailDrawer({
   const { node } = item;
   const statusMeta = STATUS_META[item.status];
   const outRef = useRef<HTMLPreElement>(null);
+  const drawerRef = useRef<HTMLElement>(null);
   const [copied, setCopied] = useState(false);
   const [outputTab, setOutputTab] = useState<"raw" | "result">("raw");
   const [stepsOpen, setStepsOpen] = useState(false);
@@ -89,7 +90,10 @@ export function TaskNodeDetailDrawer({
   // Esc 关闭详情抽屉
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key !== "Escape" || e.defaultPrevented || e.isComposing) return;
+      const overlay = drawerRef.current?.closest("[data-execution-overlay]");
+      if (overlay && (!overlay.contains(e.target as Node) || overlay.classList.contains("hidden"))) return;
+      onClose();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -121,6 +125,13 @@ export function TaskNodeDetailDrawer({
 
   return (
     <aside
+      ref={drawerRef}
+      onKeyDown={(event) => {
+        if (event.key !== "Escape" || event.nativeEvent.isComposing) return;
+        event.preventDefault();
+        event.stopPropagation();
+        onClose();
+      }}
       className={
         compact
           ? "absolute inset-0 z-20 flex flex-col bg-surface"

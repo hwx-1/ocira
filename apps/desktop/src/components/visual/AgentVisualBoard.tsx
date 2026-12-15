@@ -1,4 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { AgentClaimMap } from "./AgentClaimMap";
+import { EphemeralSwarmCard } from "../EphemeralSwarmCard";
 import {
   ArrowLeft,
   Bot,
@@ -12,6 +14,11 @@ import {
   Loader2,
   Monitor,
   Network,
+  Search,
+  Minus,
+  Plus,
+  Maximize,
+  Crosshair,
   Send,
   ShieldAlert,
   ShieldCheck,
@@ -32,9 +39,10 @@ import {
   type VisualStage
 } from "./agent-visual-model";
 import { TaskNodeDetailDrawer } from "./TaskNodeDetailDrawer";
+import { clampGraphZoom, matchesExecutionNode, type ExecutionFilter } from "./execution-controls";
 
 type BoardViewMode = "graph" | "agents" | "cards";
-type StatusFilter = "all" | "active" | "completed" | "failed";
+
 
 const STATUS_LABEL: Record<DagNodeStatus, string> = {
   pending: "等待前置",
@@ -74,6 +82,7 @@ export interface AgentVisualBoardProps {
   focusNodeRequest?: { nodeId: string; nonce: number } | null;
   /** 在右侧窄 Dock 面板中展示时开启紧凑布局 */
   compact?: boolean;
+  floating?: boolean;
 }
 
 /** 多 Agent 编程可视化视图：支持「协作流程图（DAG）」「Agent 认领看板」「卡片」三种视图，点击任意任务查看实时详情 */
@@ -88,10 +97,19 @@ export function AgentVisualBoard({
   onOpenComputerWindow,
   onBackToChat,
   focusNodeRequest,
-  compact = false
+  compact = false,
+  floating = false
 }: AgentVisualBoardProps) {
   const [viewMode, setViewMode] = useState<BoardViewMode>("graph");
-  const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
+  const [statusFilter, setStatusFilter] = useState<ExecutionFilter>("all");
+  const [query, setQuery] = useState("");
+  const [roundFilter, setRoundFilter] = useState<number | null>(null);
+  const [zoom, setZoom] = useState(1);
+  const searchRef = useRef<HTMLInputElement>(null);
+  const viewportRef = useRef<HTMLDivElement>(null);
+  const canvasWidthRef = useRef(0);
+  const saveCanvasWidth = useCallback((width: number) => { canvasWidthRef.current = width; }, []);
+
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const appliedFocusNonceRef = useRef<number>(0);
 
@@ -99,6 +117,8 @@ export function AgentVisualBoard({
     () => buildTaskVisualOverview(detail, experts, task?.status),
     [detail, experts, task?.status]
   );
+  const roundOptions = [...overview.rounds].sort((a, b) => b - a);
+  const priorityNodes = overview.nodes.filter((item) => item.status === "waiting_approval" || item.status === "failed");
   const coordinationActions = useMemo(
     () => [
       ...buildDagCoordinationActions(overview),
@@ -109,7 +129,7 @@ export function AgentVisualBoard({
   const latestAction = useMemo(() => {
     let latest: SwarmActionItem | null = null;
     for (const action of coordinationActions) {
-      if (action.kind !== "task_published" && action.kind !== "task_claimed") continue;
+      if (!action.kind.startsWith("task_")) continue;
       if (!latest || (action.timestamp || 0) >= (latest.timestamp || 0)) latest = action;
     }
     return latest;
@@ -118,6 +138,10 @@ export function AgentVisualBoard({
   // 切换任务时重置选中的节点与已消费的聚焦序号
   useEffect(() => {
     setSelectedNodeId(null);
+    setQuery("");
+    setRoundFilter(null);
+    setStatusFilter("all");
+    setZoom(1);
     appliedFocusNonceRef.current = 0;
   }, [task?.id]);
 
@@ -127,6 +151,9 @@ export function AgentVisualBoard({
     if (appliedFocusNonceRef.current === focusNodeRequest.nonce) return;
     if (overview.nodeMap[focusNodeRequest.nodeId]) {
       appliedFocusNonceRef.current = focusNodeRequest.nonce;
+      setQuery("");
+      setRoundFilter(null);
+      setStatusFilter("all");
       setSelectedNodeId(focusNodeRequest.nodeId);
     }
   }, [focusNodeRequest, overview.nodeMap]);
@@ -138,19 +165,30 @@ export function AgentVisualBoard({
   );
 
   const matchesFilter = useCallback(
-    (status: DagNodeStatus) => {
-      if (statusFilter === "all") return true;
-      if (statusFilter === "active") return status === "running" || status === "waiting_approval" || status === "pending";
-      if (statusFilter === "completed") return status === "completed";
-      return status === "failed";
-    },
-    [statusFilter]
+    (item: VisualNodeItem) => matchesExecutionNode(item, statusFilter, roundFilter, query),
+    [statusFilter, roundFilter, query]
   );
+  const visibleNodes = overview.nodes.filter(matchesFilter);
+  const visibleCount = visibleNodes.length;
+  const resetFilters = () => { setQuery(""); setRoundFilter(null); setStatusFilter("all"); };
+  const fitGraph = () => {
+    if (canvasWidthRef.current && viewportRef.current) {
+      setZoom(clampGraphZoom(Math.min(1, (viewportRef.current.clientWidth - 24) / canvasWidthRef.current)));
+      viewportRef.current.scrollTo({ left: 0, top: 0 });
+    }
+  };
+  const focusNode = (id: string) => {
+    const viewport = viewportRef.current;
+    const node = viewport && Array.from(viewport.querySelectorAll<HTMLElement>("[data-execution-node]")).find(el => el.dataset.executionNode === id);
+    if (node) node.scrollIntoView({ block: "nearest", inline: "center" });
+    else resetFilters();
+    setSelectedNodeId(id);
+  };
 
   const filteredStages = useMemo(
     () =>
       overview.stages
-        .map((stage) => ({ ...stage, nodes: stage.nodes.filter((n) => matchesFilter(n.status)) }))
+        .map((stage) => ({ ...stage, nodes: stage.nodes.filter((n) => matchesFilter(n)) }))
         .filter((stage) => stage.nodes.length > 0),
     [overview.stages, matchesFilter]
   );
@@ -162,7 +200,7 @@ export function AgentVisualBoard({
       overview.agents
         .map((agent) => ({
           ...agent,
-          tasks: agent.tasks.filter((t) => matchesFilter(t.status))
+          tasks: agent.tasks.filter((t) => matchesFilter(t))
         }))
         .filter((agent) => agent.tasks.length > 0),
     [overview.agents, matchesFilter]
@@ -185,9 +223,15 @@ export function AgentVisualBoard({
   return (
     <div className="relative flex h-full min-h-0 min-w-0 flex-1 overflow-hidden bg-surface">
       {/* 左侧主画布区 */}
-      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col" onKeyDown={(event) => {
+        if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "f") {
+          event.preventDefault(); event.stopPropagation(); searchRef.current?.focus();
+        } else if (event.key === "Escape" && event.target === searchRef.current) {
+          event.preventDefault(); event.stopPropagation(); setQuery(""); searchRef.current?.blur();
+        }
+      }}>
         {/* 顶部总览进度与视图切换栏 */}
-        <div className="shrink-0 border-b border-line/60 bg-surface px-4 py-2.5">
+        <div className="shrink-0 border-b border-line/60 bg-[linear-gradient(120deg,var(--surface),color-mix(in_srgb,var(--blue)_8%,var(--surface)))] px-4 py-3">
           <div className="flex flex-wrap items-center gap-2">
             {onBackToChat && (
               <button
@@ -206,6 +250,7 @@ export function AgentVisualBoard({
                 className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 transition-colors ${
                   viewMode === "graph" ? "bg-surface font-medium text-fg" : "text-fg-muted hover:text-fg"
                 }`}
+                aria-pressed={viewMode === "graph"}
                 onClick={() => setViewMode("graph")}
               >
                 <Network size={12} />
@@ -216,10 +261,11 @@ export function AgentVisualBoard({
                 className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 transition-colors ${
                   viewMode === "agents" ? "bg-surface font-medium text-fg" : "text-fg-muted hover:text-fg"
                 }`}
+                aria-pressed={viewMode === "agents"}
                 onClick={() => setViewMode("agents")}
               >
                 <LayoutGrid size={12} />
-                <span>Agent 认领</span>
+                <span>{floating ? "Agent 认领图" : "Agent 认领"}</span>
                 {coordinationActions.length > 0 && (
                   <span
                     className="rounded-full bg-blue/15 px-1 text-[9.5px] tabular-nums text-blue"
@@ -229,17 +275,18 @@ export function AgentVisualBoard({
                   </span>
                 )}
               </button>
-              <button
+              {!floating && <button
                 type="button"
                 className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 transition-colors ${
                   viewMode === "cards" ? "bg-surface font-medium text-fg" : "text-fg-muted hover:text-fg"
                 }`}
+                aria-pressed={viewMode === "cards"}
                 onClick={() => setViewMode("cards")}
                 title="卡片模式：按轮次与阶段纵向排列任务卡片"
               >
                 <LayoutList size={12} />
                 <span>卡片</span>
-              </button>
+              </button>}
             </div>
 
             {/* 关键计数指标 */}
@@ -293,12 +340,13 @@ export function AgentVisualBoard({
               )}
 
             {/* 状态过滤（节点较多时便于快速聚焦） */}
-            {overview.totalTasks > 1 && !compact && (
+            {overview.totalTasks > 0 && (
               <div className="inline-flex items-center gap-1 text-[11px]">
                 {(
                   [
                     { id: "all", label: "全部" },
                     { id: "active", label: "进行中" },
+                    { id: "approval", label: "待审批" },
                     { id: "completed", label: "已完成" },
                     { id: "failed", label: "失败" }
                   ] as const
@@ -311,6 +359,7 @@ export function AgentVisualBoard({
                         ? "bg-active font-medium text-fg"
                         : "text-fg-faint hover:bg-hover hover:text-fg"
                     }`}
+                    aria-pressed={statusFilter === f.id}
                     onClick={() => setStatusFilter(f.id)}
                   >
                     {f.label}
@@ -320,8 +369,41 @@ export function AgentVisualBoard({
             )}
           </div>
 
+          <div className="mt-3 flex flex-wrap items-center gap-2">
+            <label className="flex min-w-[136px] flex-1 items-center gap-2 rounded-lg border border-line bg-surface px-2.5 py-1.5 focus-within:border-blue">
+              <Search size={13} className="text-fg-faint" />
+              <input ref={searchRef} aria-label="搜索执行节点" value={query} onChange={(e) => setQuery(e.target.value)}
+                className="min-w-0 flex-1 bg-transparent text-xs text-fg outline-none" placeholder="搜索任务、Agent 或阶段"
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" && !event.nativeEvent.isComposing && visibleNodes[0]) {
+                    event.preventDefault();
+                    focusNode(visibleNodes[0].nodeId);
+                  }
+                }} />
+            </label>
+            {roundOptions.length > 1 && (
+              <select aria-label="筛选执行轮次" value={roundFilter ?? ""} className="rounded-lg border border-line bg-surface px-2 py-1.5 text-xs text-fg"
+                onChange={(e) => setRoundFilter(e.target.value ? Number(e.target.value) : null)}>
+                <option value="">全部轮次</option>
+                {roundOptions.map((round) => <option key={round} value={round}>第 {round} 轮</option>)}
+              </select>
+            )}
+            <span className="tabular-nums text-[11px] text-fg-muted" aria-live="polite">{visibleCount}/{overview.totalTasks} 个节点</span>
+            {(query || roundFilter !== null || statusFilter !== "all") &&
+              <button type="button" className="rounded px-2 py-1 text-xs text-blue hover:bg-hover" onClick={resetFilters}>清除筛选</button>}
+            {viewMode === "graph" && overview.totalTasks > 0 && (
+              <div className="inline-flex items-center gap-1 rounded-lg border border-line bg-surface px-1 py-0.5">
+                <button type="button" aria-label="缩小图谱" disabled={zoom <= .4} className="rounded p-1 hover:bg-hover disabled:opacity-40" onClick={() => setZoom(clampGraphZoom(zoom - .1))}><Minus size={13} /></button>
+                <button type="button" title="重置缩放" className="min-w-[42px] text-[11px] tabular-nums" onClick={() => setZoom(1)}>{Math.round(zoom*100)}%</button>
+                <button type="button" aria-label="放大图谱" disabled={zoom >= 1.6} className="rounded p-1 hover:bg-hover disabled:opacity-40" onClick={() => setZoom(clampGraphZoom(zoom + .1))}><Plus size={13} /></button>
+                <button type="button" aria-label="适应画布" title="适应画布" className="rounded p-1 hover:bg-hover" onClick={fitGraph}><Maximize size={13} /></button>
+                {selectedNodeId && visibleNodes.some((node) => node.nodeId === selectedNodeId) && <button type="button" aria-label="定位选中节点" className="rounded p-1 hover:bg-hover" onClick={() => focusNode(selectedNodeId)}><Crosshair size={13} /></button>}
+              </div>
+            )}
+          </div>
+
           {/* 总体进度条与目标摘要 */}
-          <div className="mt-2 flex items-center gap-3">
+          <div className="mt-2 flex items-center gap-3" role="progressbar" aria-label="整体执行进度" aria-valuemin={0} aria-valuemax={100} aria-valuenow={overview.overallProgressPct}>
             <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-active">
               <div
                 className={`h-full rounded-full transition-[width] duration-300 ${
@@ -366,9 +448,34 @@ export function AgentVisualBoard({
           )}
         </div>
 
+        {priorityNodes.length > 0 && (
+          <section aria-label="需要关注的节点" className="flex shrink-0 items-center gap-2 overflow-x-auto border-b border-line bg-subtle px-4 py-2">
+            <span className="flex shrink-0 items-center gap-1 text-[11px] font-medium text-fg"><ShieldAlert size={13} />需要关注</span>
+            {priorityNodes.slice(0, 5).map((node) => (
+              <button type="button" key={node.nodeId} title={node.title} onClick={() => focusNode(node.nodeId)}
+                className={`max-w-[190px] shrink-0 truncate rounded-lg border border-line bg-surface px-2 py-1 text-[11px] hover:bg-hover ${node.status === "failed" ? "text-red" : "text-amber"}`}>
+                {STATUS_LABEL[node.status]} · {node.title}
+              </button>
+            ))}
+            {priorityNodes.length > 5 && <span className="shrink-0 text-[11px] text-fg-muted">另有 {priorityNodes.length - 5} 项</span>}
+          </section>
+        )}
+
         {/* 主画布内容 */}
-        <div className="min-h-0 flex-1 overflow-auto">
-          {overview.isPlanning ? (
+        <div ref={viewportRef} className="min-h-0 flex-1 overflow-auto bg-[radial-gradient(var(--line)_1px,transparent_1px)] bg-[length:18px_18px]">
+          {floating && viewMode === "agents" && detail?.swarm && detail.swarm.tasks.length > 0 && (
+            <AgentClaimMap swarm={detail.swarm} detail={detail} />
+          )}
+          {!floating && detail?.swarm && detail.swarm.tasks.length > 0 && (
+            <div className="px-3 pt-3">
+              <EphemeralSwarmCard key={task.id} swarm={detail.swarm} detail={detail} defaultOpen />
+            </div>
+          )}
+          {!detail?.loaded ? (
+            <div role="status" className="flex min-h-28 items-center justify-center gap-2 text-xs text-fg-muted">
+              <Loader2 size={14} className="motion-safe:animate-spin" /> 正在同步执行事件…
+            </div>
+          ) : overview.isPlanning && coordinationActions.length === 0 ? (
             <div className="flex h-full flex-col items-center justify-center gap-3 px-6 text-center">
               <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-subtle text-blue">
                 <Loader2 size={20} className="animate-spin" />
@@ -392,6 +499,8 @@ export function AgentVisualBoard({
             <DagGraphCanvas
               stages={filteredStages}
               edges={overview.edges}
+              zoom={zoom}
+              onCanvasWidth={saveCanvasWidth}
               selectedNodeId={selectedNodeId}
               onSelectNode={(id) => setSelectedNodeId(id)}
               compact={compact}
@@ -442,6 +551,8 @@ export function AgentVisualBoard({
 function DagGraphCanvas({
   stages,
   edges,
+  zoom,
+  onCanvasWidth,
   selectedNodeId,
   onSelectNode,
   compact,
@@ -449,6 +560,8 @@ function DagGraphCanvas({
 }: {
   stages: VisualStage[];
   edges: VisualEdge[];
+  zoom: number;
+  onCanvasWidth: (width: number) => void;
   selectedNodeId: string | null;
   onSelectNode: (nodeId: string) => void;
   compact: boolean;
@@ -485,18 +598,19 @@ function DagGraphCanvas({
 
       const fr = fromEl.getBoundingClientRect();
       const tr = toEl.getBoundingClientRect();
-      const x1 = fr.right - baseRect.left;
-      const y1 = fr.top + fr.height / 2 - baseRect.top;
-      const x2 = tr.left - baseRect.left;
-      const y2 = tr.top + tr.height / 2 - baseRect.top;
+      const x1 = (fr.right - baseRect.left) / zoom;
+      const y1 = (fr.top + fr.height / 2 - baseRect.top) / zoom;
+      const x2 = (tr.left - baseRect.left) / zoom;
+      const y2 = (tr.top + tr.height / 2 - baseRect.top) / zoom;
       const dx = Math.max(28, Math.abs(x2 - x1) * 0.45);
       const d = `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`;
       nextEdges.push({ edge, d, endX: x2, endY: y2 });
     }
 
+    onCanvasWidth(container.scrollWidth);
     setSvgSize({ width: container.scrollWidth, height: container.scrollHeight });
     setMeasuredEdges(nextEdges);
-  }, [activeEdges]);
+  }, [activeEdges, zoom, onCanvasWidth]);
 
   useLayoutEffect(() => {
     measure();
@@ -517,7 +631,8 @@ function DagGraphCanvas({
 
   return (
     <div
-      className="relative min-h-full min-w-max p-5"
+      className="relative min-h-full w-max p-5"
+      style={{ zoom }}
       ref={canvasRef}
     >
       {/* 动态依赖连线层 */}
@@ -537,8 +652,9 @@ function DagGraphCanvas({
                   : edge.state === "failed"
                     ? "var(--red)"
                     : "var(--border-strong)";
+            const connected = !selectedNodeId || edge.from === selectedNodeId || edge.to === selectedNodeId;
             return (
-              <g key={edge.id}>
+              <g key={edge.id} opacity={connected ? 1 : 0.2}>
                 <path
                   d={d}
                   fill="none"
@@ -556,9 +672,9 @@ function DagGraphCanvas({
 
       {/* 阶段列：最新轮次在最前（最左），同一轮内按拓扑顺序递增 */}
       <div className={`relative z-10 flex items-start ${compact ? "gap-8" : "gap-12"}`}>
-        {stages.map(({ round, indexInRound, nodes: stageNodes }, stageIdx) => (
+        {stages.map(({ round, indexInRound, nodes: stageNodes }) => (
           <div
-            key={`${round}_${indexInRound}_${stageIdx}`}
+            key={`${round}_${indexInRound}`}
             className={`flex shrink-0 flex-col gap-3 ${compact ? "w-[236px]" : "w-[272px]"}`}
           >
             <div className="flex items-center justify-between px-1">
@@ -674,6 +790,8 @@ function TaskNodeCard({
     <button
       ref={buttonRef}
       type="button"
+      data-execution-node={item.nodeId}
+      aria-pressed={selected}
       onClick={onSelect}
       className={`group flex w-full flex-col rounded-xl p-3.5 text-left transition-colors ${
         selected
@@ -773,6 +891,10 @@ function SwarmActionIcon({ action }: { action: SwarmActionItem }) {
       return <Send size={13} className="text-blue" />;
     case "task_claimed":
       return <Hand size={13} className="text-amber" />;
+    case "task_started":
+      return <Loader2 size={13} className="text-blue" />;
+    case "task_progress":
+      return <Send size={13} className="text-blue" />;
     case "task_finished":
       return <CheckCircle2 size={13} className="text-green" />;
   }
@@ -788,6 +910,10 @@ function swarmActionLabel(action: SwarmActionItem): string {
       return "发送任务";
     case "task_claimed":
       return "认领任务";
+    case "task_started":
+      return "开始执行";
+    case "task_progress":
+      return "汇报进度";
     case "task_finished":
       return action.status === "failed" ? "任务失败" : action.status === "cancelled" ? "任务取消" : "完成任务";
   }
@@ -832,7 +958,7 @@ function SwarmActionFeed({
       <div className="mb-2 flex items-center gap-2">
         <span className="text-[11.5px] font-semibold text-fg">Agent 调度动作</span>
         <span className="rounded-full bg-surface px-1.5 text-[10px] tabular-nums text-fg-faint">{actions.length}</span>
-        <span className="ml-auto truncate text-[10.5px] text-fg-faint">发送任务 / 认领任务</span>
+        <span className="ml-auto truncate text-[10.5px] text-fg-faint">派发 / 认领 / 执行 / 汇报 / 完成</span>
       </div>
       <div className="flex flex-col gap-3">
         {grouped.map(([round, roundActions]) => (
@@ -857,6 +983,7 @@ function SwarmActionFeed({
                       <span className="mx-1 text-fg-faint">·</span>
                       <span>{swarmActionLabel(action)}</span>
                       {action.taskTitle && <span className="text-fg">「{action.taskTitle}」</span>}
+                      {action.summary && <span className="block text-fg-muted">{action.summary}</span>}
                     </span>
                     {action.timestamp > 0 && (
                       <time className="shrink-0 text-[10px] tabular-nums text-fg-faint">

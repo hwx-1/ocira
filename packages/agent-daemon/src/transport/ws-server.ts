@@ -987,6 +987,7 @@ export class DaemonControlHub {
     const bot = this.requireBot(input.botId);
     if (!bot.enabled) throw new Error("Bot 已暂停，请先启用");
     const session = this.chatSessionForTurn(input.sessionId, bot.id);
+    if (session?.groupId) throw new Error("群内单聊不直接派发任务，请使用群聊派活或工作树指令");
     const projectPath = this.validateBotProject(input.projectPath ?? bot.project_path);
     if (!projectPath) throw new Error("请选择要执行任务的项目");
     if (!isGitRepo(projectPath)) throw new Error("Bot 任务使用独立工作树，请选择 Git 项目");
@@ -1432,6 +1433,9 @@ export class DaemonControlHub {
       return undefined;
     }
     if (session.botId !== (botId ?? null)) throw new Error("该会话属于其他对话");
+    if (session.groupId && (!botId || !daemonDb.getGroup(session.groupId) || !daemonDb.listGroupMembers(session.groupId).includes(botId))) {
+      throw new Error("该 Bot 不在这个群聊中");
+    }
     if (session.archivedAt && botId) throw new Error("请先恢复已归档的会话");
     this.assertChatIdle(session.id);
     return session;
@@ -1477,7 +1481,7 @@ export class DaemonControlHub {
           hasPausedAutomations: botAutomations.some((item) => !item.enabled)
         })
       : "";
-    const summonedBot = input.summonedBotId ? this.requireBot(input.summonedBotId) : undefined;
+    const summonedBot = !existing?.groupId && input.summonedBotId ? this.requireBot(input.summonedBotId) : undefined;
     if (summonedBot && !summonedBot.enabled) throw new Error("Bot 已暂停，请先启用");
     const activeBot = summonedBot ?? bot;
     const selectedExpert = !activeBot && input.expertId ? expertRegistry.getExpert(input.expertId) : undefined;
@@ -1508,7 +1512,10 @@ export class DaemonControlHub {
           : selectedExpert
             ? [selectedExpert.systemPrompt, expertVerification, buildMemoryContext()].filter(Boolean)
             : [CHAT_SYSTEM_PROMPT, buildMemoryContext()];
-    const instructions = [...system, summonedSkills.prompt, buildDirectives()].filter(Boolean).join("\n\n");
+    const scopeNotice = existing?.groupId
+      ? "【群内单聊】只和用户单独交流；此对话不会发到群里，不会自动派发任务，也不写入群项目文件。"
+      : "";
+    const instructions = [...system, scopeNotice, summonedSkills.prompt, buildDirectives()].filter(Boolean).join("\n\n");
     const defaultTitle = isFirstRunKickoff
       ? "初始化向导"
       : chatTextOf(firstUser?.content).trim().slice(0, 40) || "新对话";
@@ -1540,7 +1547,7 @@ export class DaemonControlHub {
           : { preferredModelId: input.preferredModelId ?? selectedExpert?.modelPreference.preferredModelId, strict: input.strict },
       system: instructions,
       // 生成的素材（图片/图标/PDF 等）写入哪个项目：Bot 绑定的项目优先，其次当前打开的项目
-      projectPath: activeBot?.project_path ?? input.projectPath
+      projectPath: existing?.groupId ? undefined : activeBot?.project_path ?? input.projectPath
     });
   }
 
@@ -1664,7 +1671,7 @@ export class DaemonControlHub {
           if (delta) this.sendTo(ws, { type: "chat.delta", ...ids, delta });
         }
       }
-      if (assistantText.trim()) {
+      if (assistantText.trim() && daemonDb.getChatSession(sessionId)) {
         daemonDb.appendChatMessage({ sessionId, role: "assistant", content: assistantText });
       }
       const hit = routed as { endpointId: string; logicalModelId: string } | null;
@@ -1682,7 +1689,7 @@ export class DaemonControlHub {
     } catch (err) {
       if (controller.signal.aborted) {
         // 手动停止：已生成的部分也落库，保留对话现场
-        if (assistantText.trim()) {
+        if (assistantText.trim() && daemonDb.getChatSession(sessionId)) {
           daemonDb.appendChatMessage({ sessionId, role: "assistant", content: assistantText });
         }
         const hit = routed as { endpointId: string; logicalModelId: string } | null;
@@ -1696,7 +1703,7 @@ export class DaemonControlHub {
         });
       } else {
         // Keep already generated content visible and recoverable on interruption.
-        if (assistantText.trim()) daemonDb.appendChatMessage({ sessionId, role: "assistant", content: `${assistantText.trim()}\n\n（回复中断，内容未完成）` });
+        if (assistantText.trim() && daemonDb.getChatSession(sessionId)) daemonDb.appendChatMessage({ sessionId, role: "assistant", content: `${assistantText.trim()}\n\n（回复中断，内容未完成）` });
         this.sendTo(ws, { type: "chat.error", ...ids, message: err instanceof Error ? err.message : String(err) });
       }
     } finally {
@@ -2494,7 +2501,11 @@ export class DaemonControlHub {
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { sessionId, archived, updated: ok } }));
           } else if (method === "chat.history") {
             const sessionId = String(params.sessionId || "");
-            if (!daemonDb.getChatSession(sessionId)) throw new Error(`会话不存在: ${sessionId}`);
+            const session = daemonDb.getChatSession(sessionId);
+            if (!session) throw new Error(`会话不存在: ${sessionId}`);
+            if (session.groupId && (!session.botId || !daemonDb.listGroupMembers(session.groupId).includes(session.botId))) {
+              throw new Error("该 Bot 不在这个群聊中");
+            }
             const rows = daemonDb.getChatMessages(sessionId, Number(params.limit || 200));
             const waiting = new Set(rows.some((row) => row.taskId) ? daemonDb.listPendingApprovals().map((a) => a.taskId) : []);
             const messages: ChatMessageView[] = rows.map(({ taskId, images, ...message }) => ({
@@ -2514,7 +2525,7 @@ export class DaemonControlHub {
             const sessionId = String(params.sessionId || "");
             this.assertChatIdle(sessionId);
             const existing = daemonDb.getChatSession(sessionId);
-            if (existing) historySync.recordConversationDelete(sessionId, existing.createdAt);
+            if (existing && !existing.groupId) historySync.recordConversationDelete(sessionId, existing.createdAt);
             const botId = existing?.botId;
             const ok = daemonDb.deleteChatSession(sessionId);
             if (ok && botId) this.emit({ type: "chat.session.updated", botId, sessionId });
@@ -3272,6 +3283,9 @@ export class DaemonControlHub {
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { renamed: true } }));
           } else if (method === "group.delete") {
             const groupId = String(params.groupId || "");
+            for (const chat of this.activeChats.values()) {
+              if (daemonDb.getChatSession(chat.sessionId)?.groupId === groupId) chat.controller.abort();
+            }
             const ok = daemonDb.deleteGroup(groupId);
             if (ok) this.emit({ type: "group.updated", groupId });
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { deleted: ok } }));
@@ -3298,6 +3312,16 @@ export class DaemonControlHub {
             const groupId = String(params.groupId || "");
             if (!daemonDb.getGroup(groupId)) throw new Error("群聊不存在");
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { groupId, messages: daemonDb.getGroupMessages(groupId, Number(params.limit || 300)) } }));
+          } else if (method === "group.botChat.open") {
+            const groupId = String(params.groupId || "");
+            const botId = String(params.botId || "");
+            const group = daemonDb.getGroup(groupId);
+            if (!group || !daemonDb.listGroupMembers(groupId).includes(botId)) {
+              throw new Error("该 Bot 不在这个群聊中");
+            }
+            const bot = this.requireBot(botId);
+            const sessionId = daemonDb.getOrCreateGroupBotChat(groupId, bot.id, `${group.name} · ${bot.name}`, `cs_${randomUUID()}`);
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { sessionId } }));
           } else if (method === "group.members") {
             const groupId = String(params.groupId || "");
             if (!daemonDb.getGroup(groupId)) throw new Error("群聊不存在");

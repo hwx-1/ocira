@@ -3,13 +3,18 @@ import { Bot, CheckCircle2, ChevronDown, ChevronRight, Hand, Loader2, Network, S
 import type { EphemeralSwarmView, TaskDetail } from "../lib/workspace-types";
 
 /** 临时多 Agent 协同面板：实时展示一主多子 / 多主多子创建、任务认领、阶段性汇报及任务结束后的自动销毁状态 */
-export function EphemeralSwarmCard({ swarm, detail }: { swarm: EphemeralSwarmView; detail?: TaskDetail }) {
-  const [open, setOpen] = useState(!swarm.destroyed);
+export function EphemeralSwarmCard({ swarm, detail, defaultOpen }: { swarm: EphemeralSwarmView; detail?: TaskDetail; defaultOpen?: boolean }) {
+  const [open, setOpen] = useState(defaultOpen ?? !swarm.destroyed);
   const isMultiLead = swarm.agents.some((a) => a.role === "lead" || a.depth >= 2);
-  const runningTasks = swarm.tasks.filter((t) => t.status === "running" || t.status === "claimed").length;
+  const runningTasks = swarm.tasks.filter((t) => t.status === "running").length;
   const completedTasks = swarm.tasks.filter((t) => t.status === "completed").length;
   const sentCount = swarm.tasks.length;
   const claimedCount = swarm.tasks.filter((t) => t.claimedByAgentId || t.claimedByName).length;
+  const taskTitle = new Map(swarm.tasks.map((task) => [task.id, task.title]));
+  const phaseLabel = {
+    open: "待认领", claimed: "已认领 · 排队中", running: "执行中",
+    completed: "已完成", failed: "失败", cancelled: "已取消"
+  } as const;
   const actions = (swarm.actions ?? []).filter(
     (action) => action.kind === "task_published" || action.kind === "task_claimed"
   );
@@ -28,7 +33,7 @@ export function EphemeralSwarmCard({ swarm, detail }: { swarm: EphemeralSwarmVie
     <div className="overflow-hidden rounded-xl bg-subtle/60">
       <button
         type="button"
-        className="flex w-full items-center gap-2 px-3.5 py-2.5 text-left text-xs hover:bg-hover/60"
+        className="flex w-full flex-wrap items-center gap-2 px-3.5 py-2.5 text-left text-xs hover:bg-hover/60"
         onClick={() => setOpen((v) => !v)}
         aria-expanded={open}
       >
@@ -83,6 +88,7 @@ export function EphemeralSwarmCard({ swarm, detail }: { swarm: EphemeralSwarmVie
                     style={{ marginLeft: agent.depth > 1 ? 8 : 0 }}
                   >
                     <Bot size={12} className="shrink-0" />
+                    <span className="text-fg-muted">{actorName(agent.parentAgentId)} →</span>
                     <span className="font-medium">{agent.name}</span>
                     <span className="rounded bg-black/5 px-1 text-[10px]">
                       {agent.role === "lead" ? "子主控" : "执行者"}
@@ -136,7 +142,7 @@ export function EphemeralSwarmCard({ swarm, detail }: { swarm: EphemeralSwarmVie
                 {swarm.tasks.map((task) => {
                   const latest = task.progress.at(-1);
                   return (
-                    <div key={task.id} className="rounded-lg bg-surface/80 px-3 py-2 text-xs">
+                    <div key={task.id} data-board-status={task.status} className="rounded-lg bg-surface/80 px-3 py-2 text-xs">
                       <div className="flex flex-wrap items-center gap-2">
                         {task.status === "completed" ? (
                           <CheckCircle2 size={13} className="shrink-0 text-green" />
@@ -146,6 +152,7 @@ export function EphemeralSwarmCard({ swarm, detail }: { swarm: EphemeralSwarmVie
                           <Loader2 size={13} className={`shrink-0 text-amber ${task.status === "open" ? "" : "animate-spin"}`} />
                         )}
                         <span className="font-medium text-fg">{task.title}</span>
+                        <span className="rounded-full bg-subtle px-2 py-0.5 text-[10.5px] text-fg-muted">{phaseLabel[task.status]}</span>
                         {task.claimedByName && (
                           <span className="rounded-full bg-subtle px-2 py-0.5 text-[10.5px] text-fg-muted">
                             认领者：{task.claimedByName}
@@ -155,6 +162,22 @@ export function EphemeralSwarmCard({ swarm, detail }: { swarm: EphemeralSwarmVie
                           <span className="ml-auto font-code text-[11px] text-fg-faint">{latest.percent}%</span>
                         )}
                       </div>
+                      <div className="mt-1.5 break-words text-[11px] text-fg-muted">
+                        派发：{actorName(task.publisherAgentId)} → {task.claimedByName ?? (task.assigneeAgentId ? actorName(task.assigneeAgentId) : "空闲协作者自动认领")}
+                      </div>
+                      {task.dependsOn.length > 0 && (
+                        <div className="mt-1 break-words text-[11px] text-fg-muted">
+                          依赖：{task.dependsOn.map((id) => taskTitle.get(id) ?? id).join("、")}
+                        </div>
+                      )}
+                      {(task.status === "completed" || latest?.percent !== undefined) && (
+                        <progress
+                          aria-label={`${task.title}的执行进度`}
+                          max={100}
+                          value={task.status === "completed" ? 100 : latest?.percent}
+                          className="mt-2 h-1.5 w-full accent-accent"
+                        />
+                      )}
                       {task.progress.length > 0 && (
                         <ul className="mt-1.5 space-y-1 border-l-2 border-line pl-2.5 text-[11.5px] text-fg-muted">
                           {task.progress.map((item, idx) => (
@@ -164,6 +187,11 @@ export function EphemeralSwarmCard({ swarm, detail }: { swarm: EphemeralSwarmVie
                             </li>
                           ))}
                         </ul>
+                      )}
+                      {task.outputSummary && (
+                        <div className="mt-2 whitespace-pre-wrap break-words rounded bg-subtle p-2 text-[11.5px] text-fg-muted">
+                          <span className="font-semibold text-fg">交付结果：</span>{task.outputSummary}
+                        </div>
                       )}
                       {task.error && (
                         <div className="mt-1.5 text-[11.5px] text-red">{task.error}</div>

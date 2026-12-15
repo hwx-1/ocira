@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
   AlertCircle, Archive, ArrowUp, Bot, Check, ChevronDown, ChevronRight, Cloud, GitBranch,
-  ImagePlus, Loader2, MessageSquare, PanelRight, Pencil, Plus, RefreshCw, RotateCcw,
+  ImagePlus, Loader2, MessageSquare, Network, PanelRight, Pencil, Plus, RefreshCw, RotateCcw,
   Settings2, Sparkles, Square, Trash2, Undo2, X
 } from "lucide-react";
 import {
@@ -33,6 +33,7 @@ import { shouldSendPrompt } from "../lib/shortcuts";
 import { composerControl } from "../lib/composer-control";
 import { SummonMenu, TurnBotBadge, TurnSkillBadges } from "./SummonMenu";
 import { MenuItem, Picker } from "./Picker";
+import { AssistantReply } from "./thread/AssistantReply";
 import { CopyButton, Markdown } from "./thread/Markdown";
 import { GeneratedAssetCards } from "./thread/GeneratedAssetCards";
 import { parseGeneratedAssets, type GeneratedAssetView } from "../lib/generated-assets";
@@ -69,6 +70,8 @@ interface ChatViewProps {
   workspacePath?: string;
   /** 右侧工具/变更面板展开时对话栏收窄（与任务详情同一规则） */
   dockOpen?: boolean;
+  onInspectExecution?: (taskId: string) => void;
+  renderExecution?: (message: ChatMessageView, open: boolean, onClose: () => void) => React.ReactNode;
 }
 
 interface BotChatProps extends Omit<ChatViewProps, "chat"> {
@@ -127,6 +130,8 @@ export function BotChatView(props: BotChatProps) {
         void loadBotSkills();
       }}
       disabled={props.disabled}
+      onInspectExecution={props.onInspectExecution}
+      renderExecution={props.renderExecution}
       botChat={props}
     />
   );
@@ -209,6 +214,7 @@ function ChatThinkingBlock({
           text={thinking}
           live={waiting}
           durationMs={waiting ? undefined : thinkingDurationMs}
+          defaultOpen={false}
         />
       )}
       {waiting && (
@@ -348,46 +354,37 @@ function ChatMessageItem({
   }
 
   return (
-    <div className="group/answer flex w-full flex-col items-start gap-1.5">
-      {message.images && message.images.length > 0 && (
+    <AssistantReply
+      body={shown}
+      state={typing ? "streaming" : "final"}
+      label={typing ? (shown ? (lang === "en" ? "Writing reply" : "正在撰写回复") : undefined) : undefined}
+      copyText={finalText}
+      codeCursor
+      actions={botId && parsed && parsed.proposals.length > 0
+        ? <BotActionCards botId={botId} proposals={parsed.proposals} />
+        : undefined}
+    >
+      {message.images && message.images.length > 0 ? (
         <div className="flex flex-wrap gap-1.5">
           {message.images.map((img, j) => (
             <img key={j} src={img} alt="附件图片" className="max-h-[140px] max-w-[180px] rounded-[10px] object-cover" />
           ))}
         </div>
-      )}
-      {(shown || typing) && (
-        <div className="w-full text-[14px] leading-[1.78] text-fg">
-          <Markdown
-            text={shown}
-            trailing={
-              typing ? (
-                <span className="inline-block h-[13px] w-[2px] animate-pulse rounded-full bg-fg-muted" />
-              ) : undefined
-            }
-          />
-        </div>
-      )}
-      {!typing && assetSplit.assets.length > 0 && (
+      ) : null}
+      {!typing && assetSplit.assets.length > 0 ? (
         <GeneratedAssetCards assets={assetSplit.assets} projectPath={projectPath} />
-      )}
-      {!typing && finalText.trim() && (
-        <div className="flex items-center gap-1 opacity-0 transition-opacity group-hover/answer:opacity-100 focus-within:opacity-100">
-          <CopyButton text={finalText} className="h-6 px-1.5" />
-        </div>
-      )}
-      {botId && parsed && parsed.proposals.length > 0 && (
-        <BotActionCards botId={botId} proposals={parsed.proposals} />
-      )}
-    </div>
+      ) : null}
+    </AssistantReply>
   );
 }
 
-function ChatTaskCard({ task, projectPath, onOpen }: {
+function ChatTaskCard({ task, projectPath, onOpen, onInspect, executionOpen }: {
   task: NonNullable<ChatMessageView["task"]>;
   /** 当前项目目录：任务结果里落盘的素材按它解析成可打开 / 可预览的卡片 */
   projectPath?: string;
   onOpen?: (taskId: string) => void;
+  onInspect?: () => void;
+  executionOpen?: boolean;
 }) {
   const { t } = useI18n();
   const active = task.status === "queued" || task.status === "running";
@@ -401,18 +398,26 @@ function ChatTaskCard({ task, projectPath, onOpen }: {
         <span className={task.status === "waiting_approval" ? "text-amber" : "text-fg-muted"} aria-live="polite">
           {t(`botChat.status.${task.status}`)}
         </span>
+        {onInspect && task.status !== "unknown" && (
+          <button type="button" aria-expanded={executionOpen} className="ml-auto inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-fg hover:bg-hover"
+            onClick={onInspect}>
+            <Network size={13} aria-hidden /> {t("botChat.executionView")}
+          </button>
+        )}
         {onOpen && task.status !== "unknown" && (
-          <button type="button" className="ml-auto rounded-md px-2 py-1 text-fg hover:bg-hover" onClick={() => onOpen(task.id)}>
+          <button type="button" className="rounded-md px-2 py-1 text-fg hover:bg-hover" onClick={() => onOpen(task.id)}>
             {t(task.status === "waiting_approval" ? "botChat.reviewTask" : "botChat.openTask")}
           </button>
         )}
       </div>
       {task.result && (
-        <div className="mt-2 flex max-h-60 flex-col gap-2 overflow-y-auto text-[13px] leading-[1.7] text-fg">
-          {resultBody.trim() && <Markdown text={resultBody} />}
-          {resultAssets.length > 0 && (
-            <GeneratedAssetCards assets={resultAssets} projectPath={projectPath} variant="compact" />
-          )}
+        <div className="mt-3 border-t border-line pt-2.5">
+          <AssistantReply body={resultBody} copyText={task.result} state={task.status === "completed" ? "final" : "partial"}
+            label={t(task.status === "completed" ? "botChat.finalReply" : "botChat.partialReply")}>
+            {resultAssets.length > 0 ? (
+              <GeneratedAssetCards assets={resultAssets} projectPath={projectPath} variant="compact" />
+            ) : null}
+          </AssistantReply>
         </div>
       )}
     </div>
@@ -420,7 +425,7 @@ function ChatTaskCard({ task, projectPath, onOpen }: {
 }
 
 /** 多轮对话视图：会话管理（新建 / 切换 / 重命名 / 删除）+ 流式消息 + 图片识图 */
-export function ChatView({ chat, models, taskModels, experts = [], bots = [], skills = [], onRefreshSkills, disabled, dockOpen, workspacePath, botChat }: ChatViewProps & { botChat?: BotChatProps }) {
+export function ChatView({ chat, models, taskModels, experts = [], bots = [], skills = [], onRefreshSkills, disabled, dockOpen, workspacePath, botChat, onInspectExecution, renderExecution }: ChatViewProps & { botChat?: BotChatProps }) {
   const draftKey = botChat?.bot.id
     ? `bot:${botChat.bot.id}:${chat.activeId ?? "new"}`
     : `chat:${chat.activeId ?? "new"}`;
@@ -507,6 +512,26 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
   const viewingCloudId = cloud.selectedId;
   const viewingCloud = viewingCloudId ? cloud.allItems.find((item) => item.id === viewingCloudId) : null;
   const showingCloud = Boolean(viewingCloudId);
+  const [execution, setExecution] = useState<{ sessionId: string; taskId: string; open: boolean } | null>(null);
+  const executionSessionId = execution?.sessionId;
+  useEffect(() => {
+    if (executionSessionId && (executionSessionId !== chat.activeId || showingCloud || botChat?.visible === false)) {
+      setExecution(null);
+    }
+  }, [chat.activeId, executionSessionId, showingCloud, botChat?.visible]);
+  const executionMessage = !showingCloud && execution?.sessionId === chat.activeId
+    ? chat.messages.find((item) => item.task?.id === execution.taskId && item.task.status !== "unknown")
+    : undefined;
+  const closeExecution = () => setExecution((previous) => previous ? { ...previous, open: false } : previous);
+  const toggleExecution = (message: ChatMessageView) => {
+    if (!message.task || message.task.status === "unknown" || !chat.activeId) return;
+    if (executionMessage?.task?.id === message.task.id && execution?.open) {
+      closeExecution();
+      return;
+    }
+    onInspectExecution?.(message.task.id);
+    setExecution({ sessionId: chat.activeId, taskId: message.task.id, open: true });
+  };
   const cloudMessages: ChatMessageView[] = cloud.messages.map((message) => ({
     id: message.createdAt,
     sessionId: viewingCloudId ?? "",
@@ -1160,6 +1185,8 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
                 task={message.task}
                 projectPath={assetProjectPath || undefined}
                 onOpen={botChat?.onOpenTask}
+                onInspect={renderExecution ? () => toggleExecution(message) : undefined}
+                executionOpen={Boolean(execution?.open && executionMessage?.task?.id === message.task.id)}
               />
             ) : (
               <React.Fragment key={`${message.id}_${index}`}>
@@ -1234,6 +1261,7 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
             </div>
           )}
         </div>
+          {executionMessage && renderExecution?.(executionMessage, Boolean(execution?.open), closeExecution)}
           <JumpToLatestButton
             visible={jump.visible}
             unread={jump.unread}

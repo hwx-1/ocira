@@ -6,9 +6,9 @@ import { create } from "zustand";
  */
 
 export type PaneKind = "terminal" | "editor" | "diff" | "browser";
-export type DockTab = "summary" | "visual" | "files" | "browser" | "changes" | "terminal" | "git" | "worktrees";
+export type DockTab = "summary" | "files" | "browser" | "changes" | "terminal" | "git" | "worktrees";
 
-const VALID_DOCK_TABS = new Set<DockTab>(["summary", "visual", "files", "browser", "changes", "terminal", "git", "worktrees"]);
+const VALID_DOCK_TABS = new Set<DockTab>(["summary", "files", "browser", "changes", "terminal", "git", "worktrees"]);
 function isDockTab(value: unknown): value is DockTab {
   return typeof value === "string" && VALID_DOCK_TABS.has(value as DockTab);
 }
@@ -62,7 +62,7 @@ function loadDockPrefs(): DockPrefs {
   try {
     const raw = localStorage.getItem(DOCK_PREFS_KEY);
     if (!raw) return fallback;
-    const parsed = JSON.parse(raw) as Partial<DockPrefs>;
+    const parsed = JSON.parse(raw) as Partial<Omit<DockPrefs, "tab" | "tabs">> & { tab?: unknown; tabs?: unknown };
     const tabs: DockTab[] = Array.isArray(parsed.tabs)
       ? Array.from(new Set(parsed.tabs.filter(isDockTab)))
       : isDockTab(parsed.tab)
@@ -73,11 +73,11 @@ function loadDockPrefs(): DockPrefs {
       : (tabs[0] ?? null);
     const width = Number(parsed.width);
     return {
-      open: typeof parsed.open === "boolean" ? parsed.open : fallback.open,
+      open: parsed.tab === "visual" && tabs.length === 0 ? false : typeof parsed.open === "boolean" ? parsed.open : fallback.open,
       tabs,
       tab,
       width: Number.isFinite(width) ? clampDockWidth(width) : fallback.width,
-      maximized: Boolean(parsed.maximized)
+      maximized: Boolean(parsed.maximized && isDockTab(parsed.tab))
     };
   } catch {
     return fallback;

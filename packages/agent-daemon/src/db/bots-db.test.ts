@@ -84,6 +84,20 @@ describe("Bot 数据库迁移与运行幂等", () => {
     expect(db.getChatMessages("cs_legacy")).toHaveLength(1);
   });
 
+  it("persists one local private chat per group and Bot, without listing it in ordinary chats", () => {
+    for (const id of ["team_A", "team_B"]) db.createGroup({ id, name: id, projectPath: tempRoot, isolation: "worktree" });
+    const first = db.getOrCreateGroupBotChat("team_A", "bot_legacy", "单聊", "private_A");
+    expect(db.getOrCreateGroupBotChat("team_A", "bot_legacy", "不同标题", "discarded_id")).toBe(first);
+    const second = db.getOrCreateGroupBotChat("team_B", "bot_legacy", "单聊", "private_B");
+    expect(second).not.toBe(first);
+    db.appendChatMessage({ sessionId: first, role: "user", content: "群内单聊独立保存" });
+    expect(db.listChatSessions(100, "bot_legacy")).toEqual([]);
+    db.deleteGroup("team_A");
+    expect(db.getChatSession(first)).toBeUndefined();
+    expect(db.getChatMessages(first)).toEqual([]);
+    expect(db.getChatSession(second)?.groupId).toBe("team_B");
+  });
+
   it("回填旧 Bot 档案且保留 persona", () => {
     const bot = db.getBot("bot_legacy");
     expect(bot?.persona).toBe("keep me");

@@ -9,7 +9,6 @@ import {
   ListTodo,
   Maximize2,
   Minimize2,
-  Network,
   PanelRightClose,
   Plus,
   Search,
@@ -21,14 +20,12 @@ import { useShell, type DockTab } from "../store/shell";
 interface RightDockProps {
   suppressed?: boolean;
   summaryPane: React.ReactNode;
-  visualPane: React.ReactNode;
   filesPane: React.ReactNode;
   browserPane: React.ReactNode;
   changesPane: React.ReactNode;
   terminalPane: React.ReactNode;
   gitPane: React.ReactNode;
   worktreesPane: React.ReactNode;
-  visualBadge?: number;
   filesBadge?: number;
   changesBadge?: number;
   onQuickOpenFile?: () => void;
@@ -50,13 +47,6 @@ const FEATURES: DockFeatureMeta[] = [
     label: "任务摘要",
     desc: "查看任务执行进展、待办汇总及关联文件",
     icon: <ListTodo size={14} />,
-    group: "primary"
-  },
-  {
-    id: "visual",
-    label: "编程视图",
-    desc: "可视化查看多 Agent 任务认领、实时进度与协作流程图",
-    icon: <Network size={14} />,
     group: "primary"
   },
   {
@@ -189,11 +179,10 @@ export function RightDock(props: RightDockProps) {
   };
 
   const badgeOf = (id: DockTab) =>
-    id === "visual" ? props.visualBadge : id === "files" ? props.filesBadge : id === "changes" ? props.changesBadge : 0;
+    id === "files" ? props.filesBadge : id === "changes" ? props.changesBadge : 0;
 
   const panes: Record<DockTab, React.ReactNode> = {
     summary: props.summaryPane,
-    visual: props.visualPane,
     files: props.filesPane,
     browser: props.browserPane,
     changes: props.changesPane,

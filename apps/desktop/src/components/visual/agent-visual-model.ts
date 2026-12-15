@@ -482,6 +482,7 @@ export interface SwarmActionItem {
   actorKind: "agent" | "node" | "unknown";
   taskId?: string;
   taskTitle?: string;
+  summary?: string;
   status?: "completed" | "failed" | "cancelled";
   role?: "lead" | "worker";
   /** 动作来源：DAG 主控调度 / 临时子 Agent 协同 */
@@ -524,6 +525,7 @@ export function buildSwarmActions(
         ...actor,
         taskId: action.boardTaskId,
         taskTitle: action.title,
+        summary: action.summary,
         status: action.status,
         role: action.role,
         source: "swarm"

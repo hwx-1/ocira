@@ -134,11 +134,11 @@ export class EphemeralAgentSwarm {
         title: t.title,
         publisherAgentId: t.publisherAgentId,
         assigneeAgentId: t.assigneeAgentId,
-        dependsOn: t.dependsOn,
+        dependsOn: [...t.dependsOn],
         status: t.status,
         claimedByAgentId: t.claimedByAgentId,
         claimedByName: t.claimedByName,
-        progress: t.progress,
+        progress: t.progress.map((entry) => ({ ...entry })),
         output: t.output?.slice(-2000),
         error: t.error
       }))
@@ -207,15 +207,16 @@ export class EphemeralAgentSwarm {
     dependsOn?: string[];
   }): BoardTaskRecord {
     if (this.destroyed) throw new Error("当前任务的临时 Agent 池已销毁，无法发布任务");
-    const dependsOn = (params.dependsOn ?? []).filter(Boolean);
+    const dependsOn = [...new Set((params.dependsOn ?? []).filter(Boolean))];
     for (const depId of dependsOn) {
       if (!this.tasks.has(depId)) throw new Error(`前置依赖任务不存在: ${depId}`);
     }
     if (params.assigneeAgentId) {
       const target = this.agents.get(params.assigneeAgentId);
-      if (!target || target.status === "destroyed") {
-        throw new Error(`指定的临时 Agent 不存在或已销毁: ${params.assigneeAgentId}`);
+      if (!target || target.status === "destroyed" || target.parentAgentId !== params.publisherAgentId) {
+        throw new Error(`指定的临时 Agent 不在本主控的下级或已销毁: ${params.assigneeAgentId}`);
       }
+      if (params.requiredRole && target.role !== params.requiredRole) throw new Error("指定 Agent 与任务要求的角色不一致");
     }
 
     const id = `bt_${randomUUID().slice(0, 8)}`;
@@ -240,7 +241,8 @@ export class EphemeralAgentSwarm {
       title: record.title,
       publisherAgentId: record.publisherAgentId,
       assigneeAgentId: record.assigneeAgentId,
-      dependsOn: record.dependsOn
+      dependsOn: record.dependsOn,
+      timestamp: record.createdAt
     });
 
     this.dispatchReadyTasks();
@@ -258,6 +260,9 @@ export class EphemeralAgentSwarm {
     const agent = this.agents.get(params.agentId);
     if (!task) throw new Error(`任务不存在: ${params.boardTaskId}`);
     if (!agent) throw new Error(`临时 Agent 不存在: ${params.agentId}`);
+    if (task.status !== "running" || task.claimedByAgentId !== agent.id || agent.currentTaskId !== task.id) {
+      throw new Error("仅允许当前执行者汇报正在执行的任务");
+    }
 
     const entry: BoardTaskProgress = {
       phase: params.phase.trim() || "进展汇报",
@@ -275,7 +280,8 @@ export class EphemeralAgentSwarm {
       agentName: agent.name,
       phase: entry.phase,
       summary: entry.summary,
-      percent: entry.percent
+      percent: entry.percent,
+      timestamp: entry.timestamp
     });
     return entry;
   }
@@ -374,6 +380,9 @@ export class EphemeralAgentSwarm {
       error?: string;
     }>;
   }> {
+    if (params.taskIds?.some((id) => !this.tasks.has(id))) {
+      throw new Error("无法等待不存在的子任务");
+    }
     const targetIds = params.taskIds?.length
       ? params.taskIds
       : Array.from(this.tasks.values())
@@ -435,15 +444,12 @@ export class EphemeralAgentSwarm {
   }
 
   private findClaimant(task: BoardTaskRecord): EphemeralAgentRecord | undefined {
-    const idleAgents = Array.from(this.agents.values()).filter((a) => a.status === "idle");
+    const idleAgents = Array.from(this.agents.values()).filter((a) => a.status === "idle" && a.parentAgentId === task.publisherAgentId);
     if (task.assigneeAgentId) {
       return idleAgents.find((a) => a.id === task.assigneeAgentId);
     }
     const matchesRole = (a: EphemeralAgentRecord) => !task.requiredRole || a.role === task.requiredRole;
-    return (
-      idleAgents.find((a) => a.parentAgentId === task.publisherAgentId && matchesRole(a))
-      ?? idleAgents.find(matchesRole)
-    );
+    return idleAgents.find(matchesRole);
   }
 
   private dispatchReadyTasks(): void {
@@ -508,7 +514,8 @@ export class EphemeralAgentSwarm {
         taskId: this.options.taskId,
         boardTaskId: task.id,
         agentId: claimant.id,
-        agentName: claimant.name
+        agentName: claimant.name,
+        timestamp: Date.now()
       });
 
       void this.executeClaimedTask(claimant, task);
@@ -524,14 +531,21 @@ export class EphemeralAgentSwarm {
     this.agentControllers.set(agent.id, controller);
 
     try {
-      if (this.destroyed || agent.status === "destroyed" || controller.signal.aborted) {
-        task.status = "cancelled";
-        task.error = "任务已取消或 Agent 已销毁";
-        task.completedAt = Date.now();
-        return;
+      if (TERMINAL_TASK_STATES.has(task.status)) return;
+      if (this.destroyed || agent.status === "destroyed" || controller.signal.aborted || this.options.parentAbortSignal?.aborted) {
+        controller.abort();
+        throw new Error("任务已取消或 Agent 已销毁");
       }
 
       task.status = "running";
+      this.options.broadcast({
+        type: "ephemeral.task_started",
+        taskId: this.options.taskId,
+        boardTaskId: task.id,
+        agentId: agent.id,
+        agentName: agent.name,
+        timestamp: Date.now()
+      });
       const upstreamContext = task.dependsOn
         .map((depId) => this.tasks.get(depId))
         .filter((dep): dep is BoardTaskRecord => Boolean(dep))
@@ -555,6 +569,7 @@ export class EphemeralAgentSwarm {
         abortSignal: controller.signal
       });
 
+      if (TERMINAL_TASK_STATES.has(task.status)) return;
       if (controller.signal.aborted || this.destroyed) {
         task.status = "cancelled";
         task.error = "任务已取消";
@@ -574,7 +589,8 @@ export class EphemeralAgentSwarm {
         error: task.error
       });
     } catch (err) {
-      const cancelled = controller.signal.aborted || this.destroyed;
+      if (TERMINAL_TASK_STATES.has(task.status)) return;
+      const cancelled = controller.signal.aborted || this.destroyed || agent.status === "destroyed";
       task.status = cancelled ? "cancelled" : "failed";
       task.error = err instanceof Error ? err.message : String(err);
       task.completedAt = Date.now();
@@ -693,7 +709,7 @@ export class EphemeralAgentSwarm {
           reason: z.string().optional().describe("销毁原因")
         }),
         execute: async ({ agentId, reason }) => ({
-          destroyed: this.destroyAgent(agentId, reason || "主控提前释放")
+          destroyed: this.agents.get(agentId)?.parentAgentId === context.agentId && this.destroyAgent(agentId, reason || "主控提前释放")
         })
       });
     }

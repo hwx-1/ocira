@@ -53,7 +53,7 @@ function sameImages(a?: string[], b?: string[]) {
   return left.length === right.length && left.every((img, idx) => img === right[idx]);
 }
 
-export function useChat(enabled: boolean, botId?: string) {
+export function useChat(enabled: boolean, botId?: string, options?: { fixedSession?: boolean }) {
   const [sessions, setSessions] = useState<ChatSessionInfo[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
   const [messages, setMessages] = useState<ChatMessageView[]>([]);
@@ -88,10 +88,12 @@ export function useChat(enabled: boolean, botId?: string) {
     setActiveId(sessionId);
   }, []);
 
+  const fixedSession = options?.fixedSession ?? false;
   const refreshSessions = useCallback(async () => {
+    if (fixedSession) return;
     const list = await daemonRpc.request<ChatSessionInfo[]>("chat.sessions", { botId, limit: 100 });
     setSessions(list);
-  }, [botId]);
+  }, [botId, fixedSession]);
 
   const refreshSyncStatus = useCallback(async () => {
     const requestId = ++syncRequestRef.current;
