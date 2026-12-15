@@ -71,7 +71,9 @@ jobs:
 
       - name: Build Tauri installer without publishing a Release
         working-directory: apps/desktop
-        run: pnpm exec tauri build ${{ matrix.args }} --config '{"bundle":{"createUpdaterArtifacts":false}}'
+        run: |
+          node -e "require('node:fs').writeFileSync('src-tauri/tauri.verify.json', JSON.stringify({bundle:{createUpdaterArtifacts:false}}))"
+          pnpm exec tauri build ${{ matrix.args }} --config src-tauri/tauri.verify.json
 
       - name: Keep the installer as an Actions artifact
         uses: actions/upload-artifact@v4
