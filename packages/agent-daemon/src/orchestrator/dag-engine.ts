@@ -350,10 +350,11 @@ export class MultiExpertDagOrchestrator {
       };
     }
 
-    // 对标 Codex 单主循环架构：默认不做无工具盲拆的多节点 DAG 规划，避免把上下文拆碎或卡在反复规划/提问。
-    // 仅在显式开启「计划审批」或显式切回 MYAGENT_ORCHESTRATOR_MODE=dag 时，才走结构化多节点规划。
+    // 默认恢复结构化多节点 DAG 规划：独立子任务并发展示为阶段任务卡片，续跑轮次同样按 r{round} 前缀拆分。
+    // 需要退回单主循环时，设置 MYAGENT_ORCHESTRATOR_MODE=single 显式关闭多节点规划。
     const taskRecord = daemonDb.getTask(taskId);
-    const needsStructuredDag = Boolean(taskRecord?.requirePlanApproval) || process.env.MYAGENT_ORCHESTRATOR_MODE === "dag";
+    const orchestratorMode = (process.env.MYAGENT_ORCHESTRATOR_MODE ?? "").trim().toLowerCase();
+    const needsStructuredDag = Boolean(taskRecord?.requirePlanApproval) || orchestratorMode !== "single";
     if (!needsStructuredDag) {
       const autoExperts = typeof expertRegistry.listAutoRoutableExperts === "function"
         ? expertRegistry.listAutoRoutableExperts()

@@ -151,6 +151,10 @@ describe("workspace-types task timeline reducer", () => {
     detail = applyTaskEvent(detail, { seq: 2, type: "ephemeral.task_published", boardTaskId: "t1", title: "子任务", publisherAgentId: "lead_1" });
     detail = applyTaskEvent(detail, { seq: 3, type: "ephemeral.swarm_destroyed", destroyedCount: 1 });
     expect(swarmForRound(detail.swarm, 1)?.tasks.map((t) => t.id)).toEqual(["t1"]);
+    expect(swarmForRound(detail.swarm, 1)?.actions?.map((a) => a.kind)).toEqual([
+      "agent_created",
+      "task_published"
+    ]);
     expect(swarmForRound(detail.swarm, 1)?.destroyed).toBe(true);
 
     // 第二轮跟进没有再用多 Agent：本轮不出现协同卡片
@@ -165,6 +169,43 @@ describe("workspace-types task timeline reducer", () => {
     expect(swarmForRound(detail.swarm, 3)?.tasks.map((t) => t.id)).toEqual(["t2"]);
     expect(swarmForRound(detail.swarm, 3)?.destroyed).toBe(false);
     expect(swarmForRound(detail.swarm, 2)).toBeUndefined();
+  });
+
+  it("records task send and claim actions for the execution view", () => {
+    let detail = emptyDetail(true);
+    detail = applyTaskEvent(detail, {
+      seq: 1,
+      type: "ephemeral.agent_created",
+      agentId: "a1",
+      name: "执行者",
+      role: "worker"
+    });
+    detail = applyTaskEvent(detail, {
+      seq: 2,
+      type: "ephemeral.task_published",
+      boardTaskId: "t1",
+      title: "子任务",
+      publisherAgentId: "lead_1"
+    });
+    detail = applyTaskEvent(detail, {
+      seq: 3,
+      type: "ephemeral.task_claimed",
+      boardTaskId: "t1",
+      agentId: "a1",
+      agentName: "执行者"
+    });
+
+    expect(detail.swarm?.actions?.map((action) => action.kind)).toEqual([
+      "agent_created",
+      "task_published",
+      "task_claimed"
+    ]);
+    expect(detail.swarm?.actions?.find((action) => action.kind === "task_claimed")).toMatchObject({
+      boardTaskId: "t1",
+      title: "子任务",
+      agentId: "a1",
+      agentName: "执行者"
+    });
   });
 
   it("settles lingering running nodes when task.finished arrives", () => {

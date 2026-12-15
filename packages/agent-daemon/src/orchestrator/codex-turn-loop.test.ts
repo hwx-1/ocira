@@ -56,15 +56,18 @@ function streamOf(parts: Array<Record<string, unknown>>) {
 const tempDirs: string[] = [];
 afterEach(async () => {
   await Promise.all(tempDirs.splice(0).map((dir) => fs.rm(dir, { recursive: true, force: true })));
+  vi.unstubAllEnvs();
 });
 beforeEach(() => {
+  // 本文件验证单主循环路径：显式关闭多节点 DAG 规划，避免每轮先调用规划模型。
+  vi.stubEnv("MYAGENT_ORCHESTRATOR_MODE", "single");
   state.stream.mockReset();
   state.planStructured.mockReset();
   state.upsertDagNode.mockReset();
 });
 
 describe("Codex 对标单主循环执行引擎", () => {
-  it("默认模式直接进入单主循环，不调用盲拆 generateStructuredWithFallback", async () => {
+  it("显式 single 模式直接进入单主循环，不调用盲拆 generateStructuredWithFallback", async () => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), "codex-loop-"));
     tempDirs.push(dir);
     await fs.writeFile(path.join(dir, "app.ts"), "export const v = 1;\n");
@@ -191,5 +194,41 @@ describe("Codex 对标单主循环执行引擎", () => {
     const secondMessages = state.stream.mock.calls[1][0].messages as Array<{ role: string; content: unknown }>;
     expect(secondMessages.at(-1)?.role).toBe("user");
     expect(String(secondMessages.at(-1)?.content)).toContain("另外把默认值也改成 true");
+  });
+
+  it("未显式设置 single 时默认走结构化多节点 DAG 规划", async () => {
+    vi.stubEnv("MYAGENT_ORCHESTRATOR_MODE", "");
+    state.planStructured.mockResolvedValue({
+      object: {
+        goalSummary: "拆成两个独立子任务",
+        nodes: [
+          {
+            id: "step_1",
+            title: "任务一",
+            expertId: "general-assistant",
+            instruction: "处理第一件事",
+            dependsOn: [],
+            isVerificationStep: false
+          },
+          {
+            id: "step_2",
+            title: "任务二",
+            expertId: "general-assistant",
+            instruction: "处理第二件事",
+            dependsOn: [],
+            isVerificationStep: false
+          }
+        ]
+      }
+    });
+    const orchestrator = new MultiExpertDagOrchestrator({
+      broadcast: vi.fn(),
+      getAllSystemTools: () => ({}) as never
+    });
+
+    const plan = await orchestrator.planDag("task_dag", "请处理两件事", "/tmp");
+
+    expect(state.planStructured).toHaveBeenCalledTimes(1);
+    expect(plan.nodes).toHaveLength(2);
   });
 });

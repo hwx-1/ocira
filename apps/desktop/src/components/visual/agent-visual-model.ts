@@ -2,6 +2,8 @@ import type { DagNodeStatus, ExpertConfig } from "@myagent/protocol-sdk";
 import {
   isSystemNodeId,
   type BotInfo,
+  type EphemeralSwarmActionKind,
+  type EphemeralSwarmView,
   type GroupInfo,
   type GroupMemberState,
   type GroupMemberStatus,
@@ -158,6 +160,17 @@ export interface VisualOverview {
   pendingTasks: number;
   overallProgressPct: number;
   isPlanning: boolean;
+}
+
+/**
+ * 执行视图停靠到对话右侧时的建议宽度：阶段列与任务数越多面板越宽，
+ * 单任务保持紧凑（380px），上限 880px（最终仍由 RightDock 按视口宽度约束）。
+ */
+export function suggestVisualDockWidth(overview: Pick<VisualOverview, "stages" | "totalTasks">): number {
+  const stageColumns = Math.min(overview.stages.length, 3);
+  const extraNodes = Math.min(Math.max(overview.totalTasks - 1, 0), 16);
+  const width = 380 + Math.max(stageColumns - 1, 0) * 268 + extraNodes * 18;
+  return Math.min(880, Math.max(380, width));
 }
 
 /** 估算单个节点的实时进度百分比，让执行中状态具有连续视觉反馈 */
@@ -456,6 +469,132 @@ export function buildTaskVisualOverview(
     overallProgressPct,
     isPlanning
   };
+}
+
+export interface SwarmActionItem {
+  id: string;
+  kind: EphemeralSwarmActionKind;
+  timestamp: number;
+  round: number;
+  actorId: string;
+  actorName: string;
+  /** agent = 临时子 Agent；node = 执行该动作的 DAG 节点（主控/专家节点） */
+  actorKind: "agent" | "node" | "unknown";
+  taskId?: string;
+  taskTitle?: string;
+  status?: "completed" | "failed" | "cancelled";
+  role?: "lead" | "worker";
+  /** 动作来源：DAG 主控调度 / 临时子 Agent 协同 */
+  source?: "orchestrator" | "swarm";
+}
+
+/**
+ * 把临时 Agent 的发送任务 / 认领任务动作整理成可展示的时间线。
+ * 发布者可能不是临时 Agent，而是正在执行子任务的 DAG 节点（如 step_2），
+ * 因此会先查临时 Agent 名称，再回退到 DAG 节点标题。
+ */
+export function buildSwarmActions(
+  swarm: EphemeralSwarmView | undefined,
+  nodeMap: Record<string, VisualNodeItem>
+): SwarmActionItem[] {
+  if (!swarm) return [];
+  const agentNames = new Map(swarm.agents.map((agent) => [agent.id, agent.name]));
+  const resolveActor = (agentId: string | undefined, fallbackName?: string) => {
+    if (agentId) {
+      const agentName = agentNames.get(agentId);
+      if (agentName) return { actorId: agentId, actorName: agentName, actorKind: "agent" as const };
+      const node = nodeMap[agentId];
+      if (node) return { actorId: agentId, actorName: node.title, actorKind: "node" as const };
+    }
+    if (fallbackName) {
+      return { actorId: agentId ?? "", actorName: fallbackName, actorKind: "unknown" as const };
+    }
+    return { actorId: agentId ?? "", actorName: agentId ?? "", actorKind: "unknown" as const };
+  };
+
+  const recorded = swarm.actions ?? [];
+  if (recorded.length > 0) {
+    return recorded.map((action) => {
+      const actor = resolveActor(action.agentId, action.agentName);
+      return {
+        id: action.id,
+        kind: action.kind,
+        timestamp: action.timestamp,
+        round: action.round ?? 1,
+        ...actor,
+        taskId: action.boardTaskId,
+        taskTitle: action.title,
+        status: action.status,
+        role: action.role,
+        source: "swarm"
+      };
+    });
+  }
+
+  // 兼容旧版保存的详情快照：没有动作时间线时，从任务板的发布者 / 认领者回退推导
+  const fallback: SwarmActionItem[] = [];
+  for (const task of swarm.tasks) {
+    fallback.push({
+      id: `fallback_publish:${task.id}`,
+      kind: "task_published",
+      timestamp: 0,
+      round: task.round ?? 1,
+      ...resolveActor(task.publisherAgentId),
+      taskId: task.id,
+      taskTitle: task.title,
+      source: "swarm"
+    });
+    if (task.claimedByAgentId || task.claimedByName) {
+      fallback.push({
+        id: `fallback_claim:${task.id}`,
+        kind: "task_claimed",
+        timestamp: 0,
+        round: task.round ?? 1,
+        ...resolveActor(task.claimedByAgentId, task.claimedByName),
+        taskId: task.id,
+        taskTitle: task.title,
+        source: "swarm"
+      });
+    }
+  }
+  return fallback;
+}
+
+/**
+ * 把 DAG 中「主控派发节点 / 专家认领节点」也映射成发送、认领动作，
+ * 这样没有临时子 Agent 的普通多节点任务，Agent 认领页同样能看到完整调度动作。
+ */
+export function buildDagCoordinationActions(overview: VisualOverview): SwarmActionItem[] {
+  const actions: SwarmActionItem[] = [];
+  for (const node of overview.nodes) {
+    actions.push({
+      id: `dag_send:${node.nodeId}`,
+      kind: "task_published",
+      timestamp: node.node.dispatchedAt ?? node.node.startedAt ?? node.node.updatedAt ?? 0,
+      round: node.round,
+      actorId: "orchestrator",
+      actorName: "主控",
+      actorKind: "unknown",
+      taskId: node.nodeId,
+      taskTitle: node.title,
+      source: "orchestrator"
+    });
+    if (node.node.startedAt !== undefined || node.status !== "pending") {
+      actions.push({
+        id: `dag_claim:${node.nodeId}`,
+        kind: "task_claimed",
+        timestamp: node.node.startedAt ?? node.node.updatedAt ?? 0,
+        round: node.round,
+        actorId: node.expertId,
+        actorName: node.agentName,
+        actorKind: "agent",
+        taskId: node.nodeId,
+        taskTitle: node.title,
+        source: "orchestrator"
+      });
+    }
+  }
+  return actions;
 }
 
 export interface GroupAgentCard {

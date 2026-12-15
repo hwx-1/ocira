@@ -11,6 +11,7 @@ import { Sidebar } from "./Sidebar";
 import { RightDock } from "./RightDock";
 import { TaskSummaryPane } from "./TaskSummaryPane";
 import { AgentVisualBoard } from "./visual/AgentVisualBoard";
+import { buildTaskVisualOverview, suggestVisualDockWidth } from "./visual/agent-visual-model";
 import { ComputerUseMiniWindow } from "./visual/ComputerUseMiniWindow";
 import { TaskThread } from "./TaskThread";
 import { NewThread } from "./NewThread";
@@ -131,7 +132,12 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
   const setDockOpen = useShell((state) => state.setDockOpen);
   const setDockTab = useShell((state) => state.setDockTab);
   const setDockMaximized = useShell((state) => state.setDockMaximized);
+  const setDockWidth = useShell((state) => state.setDockWidth);
   const changesOpen = dockOpen && dockTab === "changes";
+  /** 右侧「编程视图」标签处于打开且激活状态，即任务线程的执行视图 */
+  const visualActive = dockOpen && dockTab === "visual";
+  /** 从对话流点击阶段节点时，让右侧执行视图聚焦到对应节点 */
+  const [visualFocus, setVisualFocus] = useState<{ nodeId: string; nonce: number } | null>(null);
   /** Git / 完整审阅页请求打开的文件；nonce 保证同一路径再次点击也能触发 */
   const [fileOpenRequest, setFileOpenRequest] = useState<{ path: string; nonce: number } | null>(null);
   const [quickOpenNonce, setQuickOpenNonce] = useState(0);
@@ -258,6 +264,33 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
   const taskRunning = selectedTask?.status === "running" || selectedTask?.status === "queued";
   const configuredFollowUp = daemonSettings.settings.followUp.mode;
   const followUpMode = selectedTask?.workerId && configuredFollowUp === "steer" ? "queue" : configuredFollowUp;
+
+  // 选中任务时自动在对话右侧展开执行视图（编程视图标签）；同一任务只自动打开一次，用户手动收起后不反复弹出
+  const visualAutoTaskRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (view !== "tasks") return;
+    const taskId = selectedTask?.id;
+    if (!taskId || visualAutoTaskRef.current === taskId) return;
+    visualAutoTaskRef.current = taskId;
+    const shell = useShell.getState();
+    if (shell.dockMaximized) shell.setDockMaximized(false);
+    shell.openDockTab("visual");
+  }, [view, selectedTask?.id]);
+
+  // 切换任务时清空上一任务的节点聚焦请求
+  useEffect(() => {
+    setVisualFocus(null);
+  }, [selectedId]);
+
+  // 执行视图宽度按当前任务的阶段列与节点数自适应（手动拖拽后保持不变，直到数据或标签再次变化）
+  const visualDockWidth = useMemo(() => {
+    if (!visualActive || !selectedTask) return null;
+    return suggestVisualDockWidth(buildTaskVisualOverview(detail, ws.experts, selectedTask.status));
+  }, [visualActive, selectedTask, detail, ws.experts]);
+  useEffect(() => {
+    if (visualDockWidth === null || dockMaximized) return;
+    setDockWidth(visualDockWidth);
+  }, [visualDockWidth, dockMaximized, setDockWidth]);
 
   /** 待审阅的引擎文件改动：fs.writeFile 审批 → 编辑器内联 diff（绝对路径按任务工作区还原） */
   const fileProposals = useMemo<FileProposal[]>(() => {
@@ -975,6 +1008,20 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
           }}
           onCancelRunning={taskRunning ? () => void handleStop() : undefined}
           onOpenComputerWindow={() => setComputerWindowNonce((n) => n + 1)}
+          executionOpen={visualActive}
+          onToggleExecution={() => {
+            if (visualActive) {
+              setDockOpen(false);
+              return;
+            }
+            if (dockMaximized) setDockMaximized(false);
+            setDockTab("visual");
+          }}
+          onOpenExecution={(nodeId) => {
+            if (dockMaximized) setDockMaximized(false);
+            setDockTab("visual");
+            if (nodeId) setVisualFocus({ nodeId, nonce: Date.now() });
+          }}
           composer={composerBlock}
         />
       ) : (
@@ -1172,6 +1219,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
               setDockOpen(true);
             }}
             onOpenComputerWindow={() => setComputerWindowNonce((n) => n + 1)}
+            focusNodeRequest={visualFocus}
           />
         }
         filesPane={

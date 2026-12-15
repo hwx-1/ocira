@@ -1,13 +1,28 @@
 import React, { useState } from "react";
-import { Bot, CheckCircle2, ChevronDown, ChevronRight, Loader2, Network, Trash2, XCircle } from "lucide-react";
-import type { EphemeralSwarmView } from "../lib/workspace-types";
+import { Bot, CheckCircle2, ChevronDown, ChevronRight, Hand, Loader2, Network, Send, Trash2, XCircle } from "lucide-react";
+import type { EphemeralSwarmView, TaskDetail } from "../lib/workspace-types";
 
 /** 临时多 Agent 协同面板：实时展示一主多子 / 多主多子创建、任务认领、阶段性汇报及任务结束后的自动销毁状态 */
-export function EphemeralSwarmCard({ swarm }: { swarm: EphemeralSwarmView }) {
+export function EphemeralSwarmCard({ swarm, detail }: { swarm: EphemeralSwarmView; detail?: TaskDetail }) {
   const [open, setOpen] = useState(!swarm.destroyed);
   const isMultiLead = swarm.agents.some((a) => a.role === "lead" || a.depth >= 2);
   const runningTasks = swarm.tasks.filter((t) => t.status === "running" || t.status === "claimed").length;
   const completedTasks = swarm.tasks.filter((t) => t.status === "completed").length;
+  const sentCount = swarm.tasks.length;
+  const claimedCount = swarm.tasks.filter((t) => t.claimedByAgentId || t.claimedByName).length;
+  const actions = (swarm.actions ?? []).filter(
+    (action) => action.kind === "task_published" || action.kind === "task_claimed"
+  );
+  /** 发布者可能是临时 Agent，也可能是正在执行子任务的 DAG 节点，依次解析名称 */
+  const actorName = (agentId?: string, fallback?: string) => {
+    if (agentId) {
+      const agent = swarm.agents.find((a) => a.id === agentId);
+      if (agent) return agent.name;
+      const node = detail?.nodes?.[agentId];
+      if (node) return node.title;
+    }
+    return fallback || agentId || "主控";
+  };
 
   return (
     <div className="overflow-hidden rounded-xl bg-subtle/60">
@@ -24,6 +39,11 @@ export function EphemeralSwarmCard({ swarm }: { swarm: EphemeralSwarmView }) {
         <span className="rounded-full bg-active px-2 py-0.5 text-[11px] text-fg-muted">
           {swarm.agents.length} 个临时 Agent · {completedTasks}/{swarm.tasks.length} 任务完成
         </span>
+        {(sentCount > 0 || claimedCount > 0) && (
+          <span className="rounded-full bg-blue/10 px-2 py-0.5 text-[11px] text-blue">
+            发送 {sentCount} · 认领 {claimedCount}
+          </span>
+        )}
         {!swarm.destroyed && runningTasks > 0 && (
           <span className="inline-flex items-center gap-1 rounded-full bg-green-bg px-2 py-0.5 text-[11px] text-green">
             <Loader2 size={10} className="animate-spin" />
@@ -73,6 +93,39 @@ export function EphemeralSwarmCard({ swarm }: { swarm: EphemeralSwarmView }) {
                   </span>
                 ))}
               </div>
+            </div>
+          )}
+
+          {actions.length > 0 && (
+            <div>
+              <div className="mb-1.5 text-[11px] font-medium text-fg-faint">调度动作</div>
+              <ol className="space-y-1">
+                {actions.map((action) => (
+                  <li key={action.id} className="flex items-start gap-2 text-[11.5px] text-fg-muted">
+                    <span className="mt-0.5 shrink-0">
+                      {action.kind === "task_published" ? (
+                        <Send size={11} className="text-blue" />
+                      ) : (
+                        <Hand size={11} className="text-amber" />
+                      )}
+                    </span>
+                    <span className="min-w-0 flex-1 break-words">
+                      <span className="font-medium text-fg">{actorName(action.agentId, action.agentName)}</span>
+                      <span className="mx-1 text-fg-faint">·</span>
+                      <span>{action.kind === "task_published" ? "发送任务" : "认领任务"}</span>
+                      {action.title && <span className="text-fg">「{action.title}」</span>}
+                    </span>
+                    {action.timestamp > 0 && (
+                      <time className="shrink-0 text-[10px] tabular-nums text-fg-faint">
+                        {new Date(action.timestamp).toLocaleTimeString("zh-CN", {
+                          hour: "2-digit",
+                          minute: "2-digit"
+                        })}
+                      </time>
+                    )}
+                  </li>
+                ))}
+              </ol>
             </div>
           )}
 

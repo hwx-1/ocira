@@ -1,7 +1,15 @@
 import { describe, expect, it } from "vitest";
 import type { ExpertConfig } from "@myagent/protocol-sdk";
 import { applyTaskEvent, emptyDetail } from "../../lib/workspace-types";
-import { buildGroupVisualAgents, buildTaskVisualOverview, formatNodeDuration, nodeRoundOf } from "./agent-visual-model";
+import {
+  buildDagCoordinationActions,
+  buildGroupVisualAgents,
+  buildSwarmActions,
+  buildTaskVisualOverview,
+  formatNodeDuration,
+  nodeRoundOf,
+  suggestVisualDockWidth
+} from "./agent-visual-model";
 import { formatActionLabel, formatAppLabel } from "./ComputerUseMiniWindow";
 
 const EXPERT_BASE = {
@@ -216,6 +224,119 @@ describe("agent-visual-model", () => {
     // Agent 认领看板：同一 Agent 内最新轮次的任务置顶
     const backend = overview.agents.find((a) => a.expertId === "backend-expert")!;
     expect(backend.tasks.map((t) => t.nodeId)).toEqual(["r2_step_1", "step_1"]);
+  });
+
+  it("suggests a wider execution dock as stages and tasks grow", () => {
+    const widthFor = (stageCount: number, totalTasks: number) =>
+      suggestVisualDockWidth({
+        stages: Array.from({ length: stageCount }, (_, index) => ({
+          round: 1,
+          indexInRound: index,
+          nodes: []
+        })),
+        totalTasks
+      } as never);
+
+    expect(widthFor(1, 1)).toBe(380);
+    expect(widthFor(2, 2)).toBe(666);
+    expect(widthFor(3, 4)).toBe(880);
+    expect(widthFor(6, 30)).toBe(880);
+    expect(widthFor(2, 2)).toBeGreaterThan(widthFor(1, 1));
+  });
+
+  it("surfaces ephemeral agent task-send and claim actions with node/agent attribution", () => {
+    let detail = emptyDetail(true);
+    detail = applyTaskEvent(detail, {
+      seq: 1,
+      type: "dag.plan_created",
+      plan: {
+        goalSummary: "梳理",
+        nodes: [
+          { id: "step_1", title: "定位代码", expertId: "general-assistant", instruction: "定位", dependsOn: [] },
+          { id: "step_2", title: "梳理代码", expertId: "general-assistant", instruction: "梳理", dependsOn: ["step_1"] }
+        ]
+      }
+    });
+    detail = applyTaskEvent(detail, {
+      seq: 2,
+      type: "ephemeral.agent_created",
+      agentId: "ea_1",
+      name: "梳理员",
+      role: "worker"
+    });
+    detail = applyTaskEvent(detail, {
+      seq: 3,
+      type: "ephemeral.task_published",
+      boardTaskId: "bt_1",
+      title: "子任务",
+      publisherAgentId: "step_2"
+    });
+    detail = applyTaskEvent(detail, {
+      seq: 4,
+      type: "ephemeral.task_claimed",
+      boardTaskId: "bt_1",
+      agentId: "ea_1",
+      agentName: "梳理员"
+    });
+
+    const overview = buildTaskVisualOverview(detail, EXPERTS);
+    const actions = buildSwarmActions(detail.swarm, overview.nodeMap);
+    expect(actions.map((action) => action.kind)).toEqual(["agent_created", "task_published", "task_claimed"]);
+    expect(actions.find((action) => action.kind === "task_published")).toMatchObject({
+      actorKind: "node",
+      actorName: "梳理代码",
+      taskTitle: "子任务"
+    });
+    expect(actions.find((action) => action.kind === "task_claimed")).toMatchObject({
+      actorKind: "agent",
+      actorName: "梳理员",
+      taskTitle: "子任务"
+    });
+  });
+
+  it("surfaces DAG dispatch and claim actions even without ephemeral subagents", () => {
+    let detail = emptyDetail(true);
+    detail = applyTaskEvent(detail, {
+      seq: 1,
+      timestamp: 1000,
+      type: "dag.plan_created",
+      plan: {
+        goalSummary: "调研",
+        nodes: [
+          {
+            id: "step_1",
+            title: "调研代码",
+            expertId: "backend-expert",
+            instruction: "调研",
+            dependsOn: []
+          }
+        ]
+      }
+    });
+    detail = applyTaskEvent(detail, {
+      seq: 2,
+      timestamp: 2000,
+      type: "dag.node_update",
+      nodeId: "step_1",
+      status: "running",
+      expertId: "backend-expert",
+      outputChunk: ""
+    });
+
+    const overview = buildTaskVisualOverview(detail, EXPERTS);
+    const actions = buildDagCoordinationActions(overview);
+    expect(actions.find((action) => action.id === "dag_send:step_1")).toMatchObject({
+      kind: "task_published",
+      actorName: "主控",
+      taskTitle: "调研代码",
+      source: "orchestrator"
+    });
+    expect(actions.find((action) => action.id === "dag_claim:step_1")).toMatchObject({
+      kind: "task_claimed",
+      actorName: "后端专家",
+      taskTitle: "调研代码",
+      source: "orchestrator"
+    });
   });
 
   it("resolves round from node ids including auto-fix node ids", () => {

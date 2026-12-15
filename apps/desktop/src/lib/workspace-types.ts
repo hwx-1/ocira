@@ -72,6 +72,8 @@ export interface NodeState {
   dependsOn?: string[];
   /** 是否为验证步骤（测试 / 编译 / 审计） */
   isVerificationStep?: boolean;
+  /** 主控把该节点派发给 Agent 的时间戳（计划生成时间） */
+  dispatchedAt?: number;
   /** 节点首次进入 running 时的时间戳 */
   startedAt?: number;
   /** 节点完成或失败时的时间戳 */
@@ -267,9 +269,34 @@ export interface EphemeralBoardTaskView {
   round?: number;
 }
 
+/** 临时多 Agent 协调动作：任务发送 / 认领、Agent 创建 / 销毁等（用于执行视图的调度时间线） */
+export type EphemeralSwarmActionKind =
+  | "agent_created"
+  | "agent_destroyed"
+  | "task_published"
+  | "task_claimed"
+  | "task_finished";
+
+export interface EphemeralSwarmAction {
+  id: string;
+  kind: EphemeralSwarmActionKind;
+  timestamp: number;
+  round?: number;
+  /** 发起动作的 Agent / 节点 ID */
+  agentId?: string;
+  agentName?: string;
+  /** 对应的任务板条目 */
+  boardTaskId?: string;
+  title?: string;
+  role?: "lead" | "worker";
+  status?: "completed" | "failed" | "cancelled";
+}
+
 export interface EphemeralSwarmView {
   agents: EphemeralAgentView[];
   tasks: EphemeralBoardTaskView[];
+  /** 按发生顺序记录的任务发送 / 认领动作 */
+  actions?: EphemeralSwarmAction[];
   destroyed: boolean;
   destroyedCount: number;
   destroyReason?: string;
@@ -347,6 +374,17 @@ function currentRound(detail: TaskDetail): number {
   return round;
 }
 
+/** 记录一条临时 Agent 协调动作；同一任务/Agent 的同一动作只保留一次（重放与实时共用）。 */
+function withSwarmAction(swarm: EphemeralSwarmView, action: EphemeralSwarmAction): EphemeralSwarmView {
+  const actions = swarm.actions ?? [];
+  if (actions.some((item) => item.id === action.id)) return swarm;
+  return { ...swarm, actions: [...actions, action] };
+}
+
+function swarmEventTimestamp(ev: Record<string, unknown>): number {
+  return typeof ev.timestamp === "number" ? ev.timestamp : Date.now();
+}
+
 /**
  * 按对话轮次裁剪协同视图：只保留本轮真正用到的临时 Agent / 任务板条目。
  * 本轮既没创建 Agent 也没发布任务时返回 undefined —— 新一轮对话不该残留上一轮的协同卡片。
@@ -361,12 +399,14 @@ export function swarmForRound(swarm: EphemeralSwarmView | undefined, round: numb
     if (task.claimedByAgentId) involved.add(task.claimedByAgentId);
   }
   const agents = swarm.agents.filter((a) => (a.round ?? 1) === round || involved.has(a.id));
+  const actions = (swarm.actions ?? []).filter((action) => (action.round ?? 1) === round);
   if (agents.length === 0 && tasks.length === 0) return undefined;
   const destroyedHere = swarm.destroyed && (swarm.destroyedRound ?? 1) === round;
   return {
     ...swarm,
     agents,
     tasks,
+    actions,
     destroyed: destroyedHere,
     destroyedCount: destroyedHere
       ? agents.filter((a) => a.status === "destroyed").length
@@ -389,6 +429,7 @@ export function applyTaskEvent(detail: TaskDetail, ev: Record<string, unknown>):
   switch (ev.type) {
     case "dag.plan_created": {
       const plan = ev.plan as DagExecutionPlan;
+      const dispatchedAt = typeof ev.timestamp === "number" ? ev.timestamp : Date.now();
       next.items.push({ kind: "plan", plan });
       for (const n of plan.nodes) {
         next.nodes[n.id] = {
@@ -402,7 +443,8 @@ export function applyTaskEvent(detail: TaskDetail, ev: Record<string, unknown>):
           phases: [],
           instruction: n.instruction || "",
           dependsOn: Array.isArray(n.dependsOn) ? [...n.dependsOn] : [],
-          isVerificationStep: Boolean(n.isVerificationStep)
+          isVerificationStep: Boolean(n.isVerificationStep),
+          dispatchedAt
         };
         next.items.push({ kind: "node", nodeId: n.id });
       }
@@ -465,6 +507,7 @@ export function applyTaskEvent(detail: TaskDetail, ev: Record<string, unknown>):
         instruction: prev?.instruction,
         dependsOn: prev?.dependsOn,
         isVerificationStep: prev?.isVerificationStep,
+        dispatchedAt: prev?.dispatchedAt,
         startedAt,
         completedAt,
         updatedAt: ts,
@@ -477,15 +520,18 @@ export function applyTaskEvent(detail: TaskDetail, ev: Record<string, unknown>):
     case "ephemeral.agent_created": {
       const cur = next.swarm ?? { agents: [], tasks: [], destroyed: false, destroyedCount: 0 };
       const agentId = String(ev.agentId ?? "");
+      const agentName = String(ev.name ?? agentId);
+      const role = ev.role === "lead" ? "lead" : "worker";
+      let swarm = cur;
       if (agentId && !cur.agents.some((a) => a.id === agentId)) {
-        next.swarm = {
+        swarm = {
           ...cur,
           agents: [
             ...cur.agents,
             {
               id: agentId,
-              name: String(ev.name ?? agentId),
-              role: ev.role === "lead" ? "lead" : "worker",
+              name: agentName,
+              role,
               parentAgentId: String(ev.parentAgentId ?? ""),
               depth: Number(ev.depth ?? 1),
               capabilities: Array.isArray(ev.capabilities) ? ev.capabilities.map(String) : [],
@@ -495,20 +541,35 @@ export function applyTaskEvent(detail: TaskDetail, ev: Record<string, unknown>):
           ]
         };
       }
+      if (agentId) {
+        swarm = withSwarmAction(swarm, {
+          id: `agent_created:${agentId}`,
+          kind: "agent_created",
+          timestamp: swarmEventTimestamp(ev),
+          round: currentRound(next),
+          agentId,
+          agentName,
+          role
+        });
+      }
+      next.swarm = swarm;
       break;
     }
     case "ephemeral.task_published": {
       const cur = next.swarm ?? { agents: [], tasks: [], destroyed: false, destroyedCount: 0 };
       const boardTaskId = String(ev.boardTaskId ?? "");
+      const title = String(ev.title ?? boardTaskId);
+      const publisherAgentId = String(ev.publisherAgentId ?? "");
+      let swarm = cur;
       if (boardTaskId && !cur.tasks.some((t) => t.id === boardTaskId)) {
-        next.swarm = {
+        swarm = {
           ...cur,
           tasks: [
             ...cur.tasks,
             {
               id: boardTaskId,
-              title: String(ev.title ?? boardTaskId),
-              publisherAgentId: String(ev.publisherAgentId ?? ""),
+              title,
+              publisherAgentId,
               assigneeAgentId: typeof ev.assigneeAgentId === "string" ? ev.assigneeAgentId : undefined,
               dependsOn: Array.isArray(ev.dependsOn) ? ev.dependsOn.map(String) : [],
               status: "open",
@@ -518,6 +579,18 @@ export function applyTaskEvent(detail: TaskDetail, ev: Record<string, unknown>):
           ]
         };
       }
+      if (boardTaskId) {
+        swarm = withSwarmAction(swarm, {
+          id: `task_published:${boardTaskId}`,
+          kind: "task_published",
+          timestamp: swarmEventTimestamp(ev),
+          round: currentRound(next),
+          agentId: publisherAgentId,
+          boardTaskId,
+          title
+        });
+      }
+      next.swarm = swarm;
       break;
     }
     case "ephemeral.task_claimed": {
@@ -526,7 +599,8 @@ export function applyTaskEvent(detail: TaskDetail, ev: Record<string, unknown>):
       const boardTaskId = String(ev.boardTaskId ?? "");
       const agentId = String(ev.agentId ?? "");
       const agentName = String(ev.agentName ?? agentId);
-      next.swarm = {
+      const title = cur.tasks.find((t) => t.id === boardTaskId)?.title ?? boardTaskId;
+      let swarm: EphemeralSwarmView = {
         ...cur,
         agents: cur.agents.map((a) => (a.id === agentId ? { ...a, status: "busy" } : a)),
         tasks: cur.tasks.map((t) =>
@@ -535,6 +609,19 @@ export function applyTaskEvent(detail: TaskDetail, ev: Record<string, unknown>):
             : t
         )
       };
+      if (boardTaskId) {
+        swarm = withSwarmAction(swarm, {
+          id: `task_claimed:${boardTaskId}`,
+          kind: "task_claimed",
+          timestamp: swarmEventTimestamp(ev),
+          round: currentRound(next),
+          agentId,
+          agentName,
+          boardTaskId,
+          title
+        });
+      }
+      next.swarm = swarm;
       break;
     }
     case "ephemeral.progress": {
@@ -562,7 +649,10 @@ export function applyTaskEvent(detail: TaskDetail, ev: Record<string, unknown>):
       const status = (ev.status === "completed" || ev.status === "failed" || ev.status === "cancelled")
         ? ev.status
         : "completed";
-      next.swarm = {
+      const existing = cur.tasks.find((t) => t.id === boardTaskId);
+      const agentName = String(ev.agentName ?? existing?.claimedByName ?? agentId);
+      const title = existing?.title ?? boardTaskId;
+      let swarm: EphemeralSwarmView = {
         ...cur,
         agents: cur.agents.map((a) => (a.id === agentId && a.status !== "destroyed" ? { ...a, status: "idle" } : a)),
         tasks: cur.tasks.map((t) =>
@@ -576,16 +666,43 @@ export function applyTaskEvent(detail: TaskDetail, ev: Record<string, unknown>):
             : t
         )
       };
+      if (boardTaskId) {
+        swarm = withSwarmAction(swarm, {
+          id: `task_finished:${boardTaskId}:${status}`,
+          kind: "task_finished",
+          timestamp: swarmEventTimestamp(ev),
+          round: currentRound(next),
+          agentId: agentId || existing?.claimedByAgentId,
+          agentName,
+          boardTaskId,
+          title,
+          status
+        });
+      }
+      next.swarm = swarm;
       break;
     }
     case "ephemeral.agent_destroyed": {
       const cur = next.swarm;
       if (!cur) break;
       const agentId = String(ev.agentId ?? "");
-      next.swarm = {
+      const existing = cur.agents.find((a) => a.id === agentId);
+      const agentName = String(ev.name ?? existing?.name ?? agentId);
+      let swarm: EphemeralSwarmView = {
         ...cur,
         agents: cur.agents.map((a) => (a.id === agentId ? { ...a, status: "destroyed" } : a))
       };
+      if (agentId) {
+        swarm = withSwarmAction(swarm, {
+          id: `agent_destroyed:${agentId}`,
+          kind: "agent_destroyed",
+          timestamp: swarmEventTimestamp(ev),
+          round: currentRound(next),
+          agentId,
+          agentName
+        });
+      }
+      next.swarm = swarm;
       break;
     }
     case "ephemeral.swarm_destroyed": {

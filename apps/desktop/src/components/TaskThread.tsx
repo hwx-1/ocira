@@ -14,7 +14,6 @@ import {
   Image as ImageIcon,
   ListChecks,
   Loader2,
-  MessageSquare,
   Network,
   PanelRight,
   Pencil,
@@ -49,7 +48,6 @@ import {
 } from "../lib/workspace-types";
 import { DiffView } from "./DiffView";
 import { TaskCloudHistory } from "./TaskCloudHistory";
-import { AgentVisualBoard } from "./visual/AgentVisualBoard";
 import { EphemeralSwarmCard } from "./EphemeralSwarmCard";
 import { ActivityLog, type FileChangeStat } from "./thread/ActivityLog";
 import { GeneratedAssetCards } from "./thread/GeneratedAssetCards";
@@ -86,6 +84,12 @@ interface TaskThreadProps {
   onEditPrompt?: (newPrompt: string, attachmentIds: string[], round: number) => Promise<void> | void;
   onCancelRunning?: () => void;
   onOpenComputerWindow?: () => void;
+  /** 右侧执行视图（编程视图标签）是否处于打开且激活状态 */
+  executionOpen: boolean;
+  /** 切换执行视图的展开/收起 */
+  onToggleExecution: () => void;
+  /** 在右侧展开执行视图，并可选聚焦到某个任务节点 */
+  onOpenExecution?: (nodeId?: string) => void;
   composer: React.ReactNode;
 }
 
@@ -185,20 +189,23 @@ export function TaskThread(props: TaskThreadProps) {
     onEditPrompt,
     onCancelRunning,
     onOpenComputerWindow,
+    executionOpen,
+    onToggleExecution,
+    onOpenExecution,
     composer
   } = props;
 
-  const [threadMode, setThreadMode] = useState<"chat" | "visual">("chat");
-  const [focusNodeRequest, setFocusNodeRequest] = useState<{ nodeId: string; nonce: number } | null>(null);
   const [lightboxImage, setLightboxImage] = useState<AttachmentPreview | null>(null);
+  // 右侧执行视图展开时同样收窄对话栏，避免正文被挤成细条
+  const narrowChat = changesOpen || executionOpen;
   const [queuedFollowUps, setQueuedFollowUps] = useState<Array<{ id: number; prompt: string; attachmentIds?: string[] }>>([]);
   const [recalledKeys, setRecalledKeys] = useState<Set<string>>(() => new Set());
   // 切换会话后详情异步加载：首次加载完成前强制贴底，避免停在顶部
   const forceBottomRef = useRef(true);
-  // 对话流 ⇄ 执行视图切换会卸载滚动容器，重新挂载时按离开前的锚点恢复位置
+  // 执行视图改为右侧面板后聊天流不再卸载，仅在任务切换时按离开前的锚点恢复位置
   const { ref: scrollRef, pinnedRef } = useScrollAnchor<HTMLDivElement>({
     key: `task-thread:${task.id}`,
-    enabled: threadMode === "chat",
+    enabled: true,
     shouldFreeze: () => forceBottomRef.current
   });
 
@@ -323,7 +330,6 @@ export function TaskThread(props: TaskThreadProps) {
     pinnedRef.current = true;
     const el = scrollRef.current;
     if (el) el.scrollTop = el.scrollHeight;
-    setFocusNodeRequest(null);
     setLightboxImage(null);
     setRecalledKeys(new Set());
   }, [task.id]);
@@ -348,7 +354,7 @@ export function TaskThread(props: TaskThreadProps) {
     count: visibleTurnCount + (detail?.items?.length ?? 0),
     resetKey: task.id,
     autoFollow: false,
-    enabled: threadMode === "chat"
+    enabled: true
   });
   const allAttachmentIds = useMemo(
     () => [...new Set(turns.flatMap((t) => t.attachmentIds))],
@@ -367,10 +373,7 @@ export function TaskThread(props: TaskThreadProps) {
   }, [detail?.nodes, task.status]);
 
   const openVisualForNode = (nodeId?: string) => {
-    setThreadMode("visual");
-    if (nodeId) {
-      setFocusNodeRequest({ nodeId, nonce: Date.now() });
-    }
+    onOpenExecution?.(nodeId);
   };
 
   return (
@@ -404,26 +407,16 @@ export function TaskThread(props: TaskThreadProps) {
           </button>
         )}
         <div className="flex-1" />
-        {/* 对话流 / 执行视图 切换 */}
+        {/* 对话流 / 右侧执行视图（编程视图标签）切换 */}
         <div className="inline-flex shrink-0 items-center gap-0.5 rounded-lg bg-subtle p-0.5 text-[11.5px]">
           <button
             type="button"
             className={`inline-flex items-center gap-1 rounded-md px-2.5 py-0.5 transition-colors ${
-              threadMode === "chat" ? "bg-surface font-medium text-fg shadow-2xs" : "text-fg-muted hover:text-fg"
+              executionOpen ? "bg-surface font-medium text-fg shadow-2xs" : "text-fg-muted hover:text-fg"
             }`}
-            onClick={() => setThreadMode("chat")}
-            title="回到对话流视图"
-          >
-            <MessageSquare size={11} />
-            <span>对话</span>
-          </button>
-          <button
-            type="button"
-            className={`inline-flex items-center gap-1 rounded-md px-2.5 py-0.5 transition-colors ${
-              threadMode === "visual" ? "bg-surface font-medium text-fg shadow-2xs" : "text-fg-muted hover:text-fg"
-            }`}
-            onClick={() => setThreadMode("visual")}
-            title="多 Agent 执行视图：查看阶段流程图与单步详情"
+            onClick={onToggleExecution}
+            title={executionOpen ? "收起右侧执行视图" : "在对话右侧展开多 Agent 执行视图"}
+            aria-pressed={executionOpen}
           >
             <Network size={11} />
             <span>执行视图</span>
@@ -455,30 +448,14 @@ export function TaskThread(props: TaskThreadProps) {
         </button>
       </header>
 
-      {threadMode === "visual" ? (
-        <div className="flex min-h-0 flex-1 overflow-hidden">
-          <AgentVisualBoard
-            task={task}
-            detail={detail}
-            experts={experts}
-            pendingApprovals={pendingApprovals}
-            approvalBusy={approvalBusy}
-            onResolve={onResolve}
-            onOpenChanges={() => onOpenChanges()}
-            onOpenComputerWindow={onOpenComputerWindow}
-            onBackToChat={() => setThreadMode("chat")}
-            focusNodeRequest={focusNodeRequest}
-          />
-        </div>
-      ) : (
-        <div className="relative flex min-h-0 flex-1 overflow-hidden">
+      <div className="relative flex min-h-0 flex-1 overflow-hidden">
           <div
             className="min-h-0 flex-1 overflow-y-auto"
             ref={scrollRef}
             onScroll={handleScroll}
           >
             <div
-              className={`${chatScrollColumn(changesOpen)} flex flex-col gap-6 px-5 pt-5 pb-10 transition-[max-width] duration-200`}
+              className={`${chatScrollColumn(narrowChat)} flex flex-col gap-6 px-5 pt-5 pb-10 transition-[max-width] duration-200`}
             >
               {visibleTurns.map((turn, idx) => (
                 <TurnSection
@@ -523,9 +500,8 @@ export function TaskThread(props: TaskThreadProps) {
             onClick={() => jump.jumpToLatest()}
           />
         </div>
-      )}
 
-      <div className={`${chatScrollColumn(changesOpen)} shrink-0 px-5 pt-2 pb-4`}>
+      <div className={`${chatScrollColumn(narrowChat)} shrink-0 px-5 pt-2 pb-4`}>
         {/* 等待处理消息栏：支持编辑排队消息、撤回、一键发送（停止当前未完成任务并立刻执行最新队列） */}
         {queuedFollowUps.length > 0 && (
           <WaitingQueueBar
@@ -557,8 +533,8 @@ export function TaskThread(props: TaskThreadProps) {
             }}
           />
         )}
-        {/* 仅在对话视图且任务进行中时展示实时进度行，不与汇总卡或执行视图叠加 */}
-        {threadMode === "chat" && !isTaskFinished && (
+        {/* 仅在任务进行中时展示实时进度行，不与汇总卡叠加 */}
+        {!isTaskFinished && (
           <LiveActivityDock
             task={task}
             detail={detail}
@@ -950,7 +926,7 @@ function TurnSection({
 
       {/* 本轮用了临时多 Agent 协同才出现；本轮没用就不出现，历史轮次留在各自那一轮里回看 */}
       {swarm && (swarm.agents.length > 0 || swarm.tasks.length > 0) && (
-        <EphemeralSwarmCard swarm={swarm} />
+        <EphemeralSwarmCard swarm={swarm} detail={detail} />
       )}
 
       {/* 待人工审批卡片：始终暴露在主对话流中 */}
