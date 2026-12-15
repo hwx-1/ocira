@@ -55,8 +55,15 @@ test("Android 窗口未随键盘收缩时按键盘高度补偿上移", () => {
   assert.equal(layout.maxHeight, 844 - 300 - 16);
 });
 
-test("极端小窗口下最大高度有下限，不会压成 0", () => {
+test("极端小窗口不按固定的 240 高度顶出屏幕", () => {
   const layout = resolveSheetKeyboardLayout({ ...base, windowHeight: 300, keyboardHeight: 296 });
   assert.equal(layout.lift, 296);
-  assert.equal(layout.maxHeight, 240);
+  assert.equal(layout.maxHeight, 1);
+  assert.equal(layout.paddingBottom, 0);
+});
+
+test("小屏开启大键盘时，面板顶部仍避开刘海", () => {
+  const layout = resolveSheetKeyboardLayout({ ...base, windowHeight: 568, keyboardHeight: 344, insetsTop: 44 });
+  assert.equal(layout.maxHeight, 180);
+  assert.equal(568 - layout.lift - layout.maxHeight, 44);
 });

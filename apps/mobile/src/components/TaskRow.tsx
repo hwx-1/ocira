@@ -2,10 +2,10 @@ import { StyleSheet, Text, View } from "react-native";
 import { basename, formatRelativeTime, taskAttentionLabel, taskStatusLabel, taskStatusTone } from "../lib/format";
 import type { CloudTaskSummary, PendingApproval, TaskStatus, TaskSummary } from "../lib/types";
 import { useTheme } from "../theme/ThemeProvider";
-import { pressScale, radius, spacing, typeScale } from "../theme/tokens";
+import { pressScale, spacing, typeScale } from "../theme/tokens";
 import { PressableScale, StatusDot, toneColors } from "./ui";
 
-/** 扁平任务会话行（对齐设计稿 06-tasks）：状态圆点 + 标题 + 状态·项目·分支 + 时间 + 运行进度条 */
+/** 扁平任务会话行（对齐设计稿 06-tasks）：状态圆点 + 标题 + 状态·项目·分支 + 时间 */
 export function TaskRow({
   task,
   approvals = [],
@@ -20,7 +20,7 @@ export function TaskRow({
   hideBorder?: boolean;
   /** 云端记录可显示来源设备，避免与当前在线设备混淆。 */
   showDevice?: boolean;
-  /** 只读历史不显示实时脉冲与进行中进度动画。 */
+  /** 只读历史不显示实时脉冲。 */
   readOnly?: boolean;
 }) {
   const { theme } = useTheme();
@@ -42,7 +42,7 @@ export function TaskRow({
 
   return (
     <PressableScale
-      accessibilityLabel={`任务：${task.title || task.prompt}`}
+      accessibilityLabel={`任务：${task.title?.trim() || task.prompt}，${metaParts.join("，")}`}
       onPress={onPress}
       scaleTo={pressScale.subtle}
       style={(pressed) => [
@@ -61,11 +61,6 @@ export function TaskRow({
         <Text style={[styles.sub, { color: theme.textTertiary }]} numberOfLines={1}>
           {metaParts.join(" · ")}
         </Text>
-        {active && !readOnly ? (
-          <View style={[styles.progressTrack, { backgroundColor: theme.bgSubtle }]}>
-            <View style={[styles.progressFill, { backgroundColor: theme.accent }]} />
-          </View>
-        ) : null}
       </View>
       <Text style={[styles.time, { color: theme.textTertiary }]}>
         {formatRelativeTime(task.updatedAt)}
@@ -98,17 +93,6 @@ const styles = StyleSheet.create({
   },
   sub: {
     ...typeScale.footnote
-  },
-  progressTrack: {
-    height: 3,
-    borderRadius: radius.pill,
-    overflow: "hidden",
-    marginTop: 4
-  },
-  progressFill: {
-    width: "62%",
-    height: "100%",
-    borderRadius: radius.pill
   },
   time: {
     ...typeScale.caption,

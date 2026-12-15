@@ -69,6 +69,7 @@ export default function TasksScreen() {
 
   const [filter, setFilter] = useState<TaskFilter>("all");
   const [selectedProject, setSelectedProject] = useState<string | null>(null);
+  const [projectPickerOpen, setProjectPickerOpen] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [resyncHint, setResyncHint] = useState(false);
 
@@ -161,6 +162,12 @@ export default function TasksScreen() {
     if (error.includes("pin-mismatch") || error.includes("bad-transcript")) return "端到端握手校验失败，请重新配对桌面端";
     return null;
   })();
+
+  const activePairingId = active?.pairingId;
+  useEffect(() => {
+    setSelectedProject(null);
+    setProjectPickerOpen(false);
+  }, [activePairingId]);
 
   const selectedProjectObj = useMemo(
     () => projects.find((p) => p.path === selectedProject) ?? null,
@@ -296,34 +303,11 @@ export default function TasksScreen() {
               />
             ) : null}
 
-            {projects.length > 0 ? (
-              <>
-                <SectionLabel>电脑项目</SectionLabel>
-                {projects.map((project, idx) => {
-                  const count = tasks.filter((t) => t.workspacePath === project.path).length;
-                  const selected = selectedProject === project.path;
-                  return (
-                    <ListRow
-                      key={project.path}
-                      icon={Folder}
-                      iconColor={selected ? theme.text : theme.textSecondary}
-                      title={project.name}
-                      subtitle={`${project.path} · ${count} 个会话`}
-                      hideBorder={idx === projects.length - 1}
-                      chevron={!selected}
-                      right={selected ? <Check size={17} color={theme.text} strokeWidth={2.3} /> : undefined}
-                      onPress={() => setSelectedProject((curr) => (curr === project.path ? null : project.path))}
-                    />
-                  );
-                })}
-              </>
-            ) : null}
-
             <SectionLabel
-              actionLabel={selectedProjectObj ? "显示全部项目" : undefined}
-              onAction={selectedProjectObj ? () => setSelectedProject(null) : undefined}
+              actionLabel={projects.length > 0 ? "筛选项目" : undefined}
+              onAction={projects.length > 0 ? () => setProjectPickerOpen(true) : undefined}
             >
-              {selectedProjectObj ? `会话 · ${selectedProjectObj.name}` : "会话"}
+              {selectedProjectObj ? `会话 · ${selectedProjectObj.name}` : "桌面会话"}
             </SectionLabel>
 
             <View style={styles.filterRow}>
@@ -404,6 +388,28 @@ export default function TasksScreen() {
           ) : null}
         </View>
       </ScrollView>
+
+      <Sheet visible={projectPickerOpen} onClose={() => setProjectPickerOpen(false)} title="筛选项目">
+        <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={styles.sheetBody}>
+          <ListRow
+            icon={Folder}
+            title="所有项目"
+            right={!selectedProject ? <Check size={17} color={theme.text} /> : undefined}
+            onPress={() => { setSelectedProject(null); setProjectPickerOpen(false); }}
+          />
+          {projects.map((project, index) => (
+            <ListRow
+              key={project.path}
+              icon={Folder}
+              title={project.name}
+              subtitle={project.path}
+              hideBorder={index === projects.length - 1}
+              right={selectedProject === project.path ? <Check size={17} color={theme.text} /> : undefined}
+              onPress={() => { setSelectedProject(project.path); setProjectPickerOpen(false); }}
+            />
+          ))}
+        </ScrollView>
+      </Sheet>
 
       {/* 设备切换与刷新抽屉 */}
       <Sheet visible={deviceSheetOpen} onClose={() => setDeviceSheetOpen(false)} title="桌面设备">

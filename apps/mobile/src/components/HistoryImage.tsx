@@ -8,12 +8,13 @@ import {
   Text,
   View
 } from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { ImageOff, X } from "lucide-react-native";
 import type { CloudAttachmentView } from "../lib/types";
 import { useSession } from "../state/session";
 import { useTheme } from "../theme/ThemeProvider";
 import { radius, spacing, typeScale } from "../theme/tokens";
-import { PressableScale } from "./ui";
+import { PressableScale, useReducedMotion } from "./ui";
 
 /**
  * 历史图片：服务端详情已返回短期签名 URL，因此 <Image> 无需也不能附加 Authorization。
@@ -21,6 +22,8 @@ import { PressableScale } from "./ui";
  */
 export function HistoryImage({ attachment }: { attachment: CloudAttachmentView }) {
   const { api } = useSession();
+  const insets = useSafeAreaInsets();
+  const reduced = useReducedMotion();
   const { theme } = useTheme();
   const [failed, setFailed] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -63,19 +66,20 @@ export function HistoryImage({ attachment }: { attachment: CloudAttachmentView }
         ) : null}
       </PressableScale>
 
-      <Modal visible={preview} transparent animationType="fade" onRequestClose={() => setPreview(false)}>
-        <View style={styles.previewRoot}>
-          <Pressable style={StyleSheet.absoluteFill} onPress={() => setPreview(false)} />
+      <Modal visible={preview} transparent animationType={reduced ? "none" : "fade"} onRequestClose={() => setPreview(false)}>
+        <View accessibilityViewIsModal onAccessibilityEscape={() => setPreview(false)} style={styles.previewRoot}>
+          <Pressable accessible={false} style={StyleSheet.absoluteFill} onPress={() => setPreview(false)} />
           <Image source={{ uri: url }} style={styles.fullImage} resizeMode="contain" />
           <PressableScale
             accessibilityLabel="关闭图片预览"
             onPress={() => setPreview(false)}
             scaleTo={0.92}
-            style={[styles.closeButton, { backgroundColor: "rgba(0,0,0,0.62)" }]}
+            containerStyle={[styles.closePosition, { top: insets.top + spacing.m }]}
+            style={styles.closeButton}
           >
             <X size={22} color="#ffffff" />
           </PressableScale>
-          <Text style={styles.previewName} numberOfLines={1}>
+          <Text style={[styles.previewName, { bottom: insets.bottom + spacing.l }]} numberOfLines={1}>
             {attachment.name || "历史图片"}
           </Text>
         </View>
@@ -118,19 +122,17 @@ const styles = StyleSheet.create({
     justifyContent: "center"
   },
   fullImage: { width: "100%", height: "78%" },
+  closePosition: { position: "absolute", right: spacing.l },
   closeButton: {
-    position: "absolute",
-    top: 54,
-    right: 20,
-    width: 40,
-    height: 40,
-    borderRadius: 20,
+    width: 44,
+    height: 44,
+    borderRadius: 22,
+    backgroundColor: "rgba(0,0,0,0.62)",
     alignItems: "center",
     justifyContent: "center"
   },
   previewName: {
     position: "absolute",
-    bottom: 42,
     left: 28,
     right: 28,
     color: "#ffffff",

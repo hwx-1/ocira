@@ -28,13 +28,14 @@ import {
   type TimelineNode,
   type TimelineTurnGroup
 } from "../lib/task-timeline";
+import { jobStatusLabel } from "../lib/format";
 import type { PendingApproval } from "../lib/types";
 import { useTheme } from "../theme/ThemeProvider";
 import { monoFont, pressScale, radius, spacing, typeScale } from "../theme/tokens";
 import { ApprovalCard } from "./ApprovalCard";
 import { Markdown } from "./Markdown";
 import { PlanReviewCard } from "./PlanReviewCard";
-import { Pill, PressableScale } from "./ui";
+import { Appear, Pill, PressableScale } from "./ui";
 
 const MAX_COLLAPSED_OUTPUT = 2600;
 
@@ -45,6 +46,7 @@ export function TaskConversation({
   approvals,
   busy,
   taskTerminal = false,
+  readOnly = false,
   onResolveApproval,
   onResolvePlan
 }: {
@@ -55,6 +57,8 @@ export function TaskConversation({
   busy: boolean;
   /** 列表摘要中的终态；即使历史里缺少 task.finished 事件，也不能继续显示可操作的待审批。 */
   taskTerminal?: boolean;
+  /** Snapshot routes must never expose a live decision or imply an active connection. */
+  readOnly?: boolean;
   onResolveApproval: (id: string, approved: boolean, feedback?: string) => void;
   onResolvePlan: (approvalId: string, approved: boolean, feedback?: string) => void;
 }) {
@@ -80,6 +84,7 @@ export function TaskConversation({
           pendingById={pendingById}
           busy={busy}
           taskTerminal={taskTerminal}
+          readOnly={readOnly}
           onResolveApproval={onResolveApproval}
           onResolvePlan={onResolvePlan}
         />
@@ -99,7 +104,7 @@ function resolveNode(timeline: TaskTimelineState, round: number, nodeId: string)
  * Qoder / Codex 风格单轮对话块：
  * - 顶部：本轮用户消息气泡；
  * - 中间：「思考与执行过程」默认收成一行（运行中在折叠行里显示实时进展，点开才铺开阶段进展与节点详情）；
- * - 审批：待人工审批卡片（含计划审批）始终置顶可见，不被折叠隐藏；已处理的一律收成单行摘要；
+ * - 审批：待人工审批项（含计划审批）始终置顶可见，不被折叠隐藏；已处理的一律收成单行摘要；
  * - 底部：Markdown 渲染的干净最终回复。
  */
 function TurnSection({
@@ -110,6 +115,7 @@ function TurnSection({
   pendingById,
   busy,
   taskTerminal,
+  readOnly,
   onResolveApproval,
   onResolvePlan
 }: {
@@ -120,6 +126,7 @@ function TurnSection({
   pendingById: Map<string, PendingApproval>;
   busy: boolean;
   taskTerminal: boolean;
+  readOnly: boolean;
   onResolveApproval: (id: string, approved: boolean, feedback?: string) => void;
   onResolvePlan: (approvalId: string, approved: boolean, feedback?: string) => void;
 }) {
@@ -135,7 +142,7 @@ function TurnSection({
   );
 
   const isRunning =
-    isLastTurn && !finishItem && !taskTerminal && (taskStatus === "running" || taskStatus === "queued");
+    !readOnly && isLastTurn && !finishItem && !taskTerminal && (taskStatus === "running" || taskStatus === "queued");
   const rawStatus = finishItem ? finishItem.status : isLastTurn && taskStatus ? taskStatus : "completed";
   // 远程查看时状态可能是 interrupted 等非常规终态：除 running/queued 外一律按已结束处理（对齐桌面端），
   // 否则过程会一直展开、最终回答也不会以 Markdown 呈现。
@@ -198,16 +205,21 @@ function TurnSection({
   const latestPhase = allPhases[allPhases.length - 1]?.phase ?? "";
   const completedWorkCount = workNodes.filter((n) => n.status === "completed").length;
 
+  const liveDecision = (id: string) => {
+    const approval = pendingById.get(id);
+    return Boolean(approval && (!approval.status || approval.status === "pending"));
+  };
+
   const isItemPendingApproval = (item: TimelineItem): boolean => {
     if (taskTerminal || timeline.finished !== undefined) return false;
     if (item.kind === "approval" && item.actionType !== "plan.review") {
-      return item.status === "pending" && pendingById.has(item.approvalId);
+      return item.status === "pending" && liveDecision(item.approvalId);
     }
     if (item.kind === "plan") {
       // 历史里已批准/已驳回的计划即使审批列表还在，也不能再当作待审批顶到最上面
       return Boolean(
         item.approvalId &&
-          pendingById.has(item.approvalId) &&
+          liveDecision(item.approvalId) &&
           (item.reviewStatus === "pending" || !item.reviewStatus)
       );
     }
@@ -238,6 +250,7 @@ function TurnSection({
   }, [activeThinking, isLastTurn, latestPhase, runningNode, timeline.loaded, turnStatus]);
 
   const collapsedSummaryLabel = useMemo(() => {
+    if (readOnly && !isFinished) return "执行记录 · 上次同步";
     const parts: string[] = [];
     if (workNodes.length > 0) {
       parts.push(`已完成 ${completedWorkCount}/${workNodes.length} 个步骤`);
@@ -255,7 +268,7 @@ function TurnSection({
           : "执行已中止";
     }
     return parts.join(" · ");
-  }, [allNodes.length, allPhases.length, completedWorkCount, turnStatus, workNodes.length]);
+  }, [allNodes.length, allPhases.length, completedWorkCount, isFinished, readOnly, turnStatus, workNodes.length]);
 
   const showProcessBlock = isRunning || processItems.length > 0 || (!timeline.loaded && isLastTurn);
 
@@ -271,22 +284,14 @@ function TurnSection({
 
       {/* 可折叠的思考与执行过程区块 */}
       {showProcessBlock ? (
-        <View
-          style={[
-            processOpen ? styles.processCard : styles.processCollapsedWrap,
-            processOpen && { borderColor: theme.border, backgroundColor: theme.bgSubtle }
-          ]}
-        >
+        <View>
           <PressableScale
-            accessibilityLabel={processOpen ? "收起思考与执行过程" : "查看思考与执行过程"}
+            accessibilityLabel={isRunning ? liveStatusLabel : collapsedSummaryLabel}
+            accessibilityState={{ expanded: processOpen }}
+            accessibilityHint={processOpen ? "收起执行过程" : "查看执行过程"}
             onPress={() => setManualProcessOpen(!processOpen)}
             scaleTo={pressScale.subtle}
-            style={[
-              processOpen ? styles.processHeaderOpen : styles.processHeaderCollapsed,
-              processOpen
-                ? { borderBottomColor: theme.border }
-                : { backgroundColor: theme.bgSubtle, borderColor: theme.border }
-            ]}
+            style={styles.processHeader}
           >
             {isRunning ? (
               <ActivityIndicator size="small" color={theme.textSecondary} style={styles.spinner} />
@@ -297,7 +302,7 @@ function TurnSection({
               {isRunning ? liveStatusLabel : collapsedSummaryLabel}
             </Text>
             {workNodes.length > 0 && isRunning ? (
-              <View style={[styles.countBadge, { backgroundColor: theme.bg }]}>
+              <View>
                 <Text style={[styles.countBadgeText, { color: theme.textSecondary }]}>
                   {completedWorkCount}/{workNodes.length}
                 </Text>
@@ -316,10 +321,10 @@ function TurnSection({
           </PressableScale>
 
           {processOpen ? (
-            <View style={styles.processBody}>
+            <Appear offset={4} style={styles.processBody}>
               {/* 实时思考过程 */}
               {isRunning && activeThinking ? (
-                <View style={[styles.subPanel, { backgroundColor: theme.bg, borderColor: theme.border }]}>
+                <View style={styles.subPanel}>
                   <View style={styles.subPanelHead}>
                     <Sparkles size={12} color={theme.textTertiary} strokeWidth={2} />
                     <Text style={[styles.subPanelTitle, { color: theme.textTertiary }]}>思考过程</Text>
@@ -334,7 +339,7 @@ function TurnSection({
 
               {/* 实时阶段进展（工具调用链） */}
               {isRunning && allPhases.length > 0 ? (
-                <View style={[styles.subPanel, { backgroundColor: theme.bg, borderColor: theme.border }]}>
+                <View style={styles.subPanel}>
                   <Text style={[styles.subPanelTitle, { color: theme.textTertiary }]}>阶段进展</Text>
                   <View style={styles.phaseList}>
                     {allPhases.slice(-6).map((entry, idx) => (
@@ -354,7 +359,7 @@ function TurnSection({
               ) : null}
 
               {/* 等待首个事件时的提示 */}
-              {processItems.length === 0 ? (
+              {isRunning && processItems.length === 0 ? (
                 <View style={styles.waitingRow}>
                   <ActivityIndicator size="small" color={theme.textTertiary} style={styles.miniSpinner} />
                   <Text style={[styles.waitingText, { color: theme.textTertiary }]}>
@@ -374,11 +379,12 @@ function TurnSection({
                   pendingById={pendingById}
                   busy={busy}
                   taskTerminal={taskTerminal}
+                  readOnly={readOnly}
                   onResolveApproval={onResolveApproval}
                   onResolvePlan={onResolvePlan}
                 />
               ))}
-            </View>
+            </Appear>
           ) : null}
         </View>
       ) : null}
@@ -392,6 +398,7 @@ function TurnSection({
           pendingById={pendingById}
           busy={busy}
           taskTerminal={taskTerminal}
+          readOnly={readOnly}
           onResolveApproval={onResolveApproval}
           onResolvePlan={onResolvePlan}
         />
@@ -406,7 +413,7 @@ function TurnSection({
 
       {/* 失败摘要提示（避免失败原因被折叠隐藏） */}
       {isFinished && turnStatus === "failed" && errorSummary ? (
-        <View style={[styles.errorBanner, { backgroundColor: theme.redBg, borderColor: theme.red }]}>
+        <View accessibilityRole="alert" style={styles.errorBanner}>
           <CircleAlert size={15} color={theme.red} strokeWidth={2} />
           <Text style={[styles.errorBannerText, { color: theme.red }]} selectable>
             {errorSummary}
@@ -425,7 +432,7 @@ function TurnSection({
       {queuedItems.map((item) => (
         <View
           key={item.key}
-          style={[styles.queued, { borderColor: theme.border, backgroundColor: theme.bgSubtle }]}
+          style={styles.queued}
         >
           <Text style={[styles.queuedLabel, { color: theme.textTertiary }]}>已排队 · 本轮结束后执行</Text>
           <Text style={[styles.userText, { color: theme.textSecondary }]}>{item.prompt}</Text>
@@ -441,6 +448,7 @@ function ProcessTimelineItem({
   pendingById,
   busy,
   taskTerminal,
+  readOnly,
   onResolveApproval,
   onResolvePlan
 }: {
@@ -449,6 +457,7 @@ function ProcessTimelineItem({
   pendingById: Map<string, PendingApproval>;
   busy: boolean;
   taskTerminal: boolean;
+  readOnly: boolean;
   onResolveApproval: (id: string, approved: boolean, feedback?: string) => void;
   onResolvePlan: (approvalId: string, approved: boolean, feedback?: string) => void;
 }) {
@@ -458,15 +467,14 @@ function ProcessTimelineItem({
     case "plan": {
       const pendingApproval = item.approvalId ? pendingById.get(item.approvalId) : undefined;
       const terminal = taskTerminal || timeline.finished !== undefined;
-      const status =
-        item.reviewStatus === "approved" || item.reviewStatus === "rejected"
-          ? item.reviewStatus
-          : terminal
+      const status = item.reviewStatus && item.reviewStatus !== "pending"
+        ? item.reviewStatus
+        : pendingApproval?.status && pendingApproval.status !== "pending"
+          ? pendingApproval.status
+          : terminal && item.reviewStatus === "pending"
             ? "expired"
-            : pendingApproval
-              ? "pending"
-              : item.reviewStatus ?? "pending";
-      // 已处理的历史计划不再铺满整张审批卡片，过程流里只留一行摘要
+            : pendingApproval && !terminal ? "pending" : item.reviewStatus;
+      // 已处理的历史计划不再铺满整张审批项，过程流里只留一行摘要
       if (status !== "pending") {
         return (
           <PlanSummaryRow goal={item.plan.goalSummary ?? ""} round={item.round} status={status} />
@@ -474,7 +482,8 @@ function ProcessTimelineItem({
       }
       return (
         <PlanReviewCard
-          plan={item.plan as never}
+          plan={pendingApproval?.payload?.plan ?? item.plan}
+          readOnly={readOnly || !pendingApproval || terminal}
           round={item.round}
           status={status}
           feedback={item.feedback}
@@ -487,25 +496,21 @@ function ProcessTimelineItem({
     }
     case "node": {
       const node = resolveNode(timeline, item.round, item.nodeId);
-      return node ? <NodeCard node={node} /> : null;
+      return node ? <NodeDetails node={node} readOnly={readOnly || taskTerminal || timeline.finished !== undefined} /> : null;
     }
     case "approval": {
       if (item.actionType === "plan.review") return null;
       const live = pendingById.get(item.approvalId);
-      const isPending = item.status === "pending" && live && !taskTerminal && timeline.finished === undefined;
-      // 已允许/已拒绝的卡片默认收成一行，避免远程查看时满屏“已允许”；需要看命令或补丁时再点开
-      if (!isPending) return <ResolvedApprovalRow item={item} />;
-      const approval = live ?? {
-        approvalId: item.approvalId,
-        taskId: "",
-        actionType: item.actionType,
-        summary: item.summary,
-        payload: item.payload,
-        createdAt: item.seq
-      };
+      const isPending = item.status === "pending" && live && (!live.status || live.status === "pending")
+        && !taskTerminal && timeline.finished === undefined;
+      if (!isPending) {
+        const status = item.status === "pending" && live?.status ? live.status : item.status;
+        return <ResolvedApprovalRow item={{ ...item, status }} />;
+      }
       return (
         <ApprovalCard
-          approval={approval}
+          approval={live}
+          readOnly={readOnly}
           busy={busy}
           resolved={null}
           onResolve={(approved, feedback) => onResolveApproval(item.approvalId, approved, feedback)}
@@ -514,13 +519,13 @@ function ProcessTimelineItem({
     }
     case "job":
       return (
-        <View style={[styles.job, { borderColor: theme.border, backgroundColor: theme.bg }]}>
+        <View style={styles.job}>
           <Terminal size={14} color={theme.textTertiary} />
           <Text style={[styles.jobCommand, { color: theme.textSecondary }]} numberOfLines={3}>
             {item.command}
           </Text>
           <Pill
-            label={item.status}
+            label={jobStatusLabel(item.status)}
             tone={item.status === "completed" ? "green" : item.status === "failed" ? "red" : "neutral"}
           />
         </View>
@@ -537,7 +542,7 @@ function ProcessTimelineItem({
       );
     case "vision":
       return (
-        <View style={[styles.vision, { borderColor: theme.border, backgroundColor: theme.bg }]}>
+        <View style={styles.vision}>
           <FileImage size={14} color={theme.blue} />
           <Text style={[styles.systemText, { color: theme.textSecondary }]}>
             已分析 {item.attachmentIds.length} 张图片：{item.summary}
@@ -563,13 +568,20 @@ function UserBubble({ text, meta }: { text: string; meta?: string }) {
   );
 }
 
-function NodeCard({ node }: { node: TimelineNode }) {
+const NODE_LABELS: Record<string, string> = {
+  pending: "待执行", ready: "就绪", running: "执行中", waiting_approval: "待审批",
+  awaiting_approval: "待审批", completed: "已完成", failed: "失败", skipped: "已跳过",
+  cancelled: "已取消", interrupted: "已中断"
+};
+
+function NodeDetails({ node, readOnly }: { node: TimelineNode; readOnly: boolean }) {
   const { theme } = useTheme();
-  const running = node.status === "running" || node.status === "waiting_approval";
+  const running = !readOnly && (node.status === "running" || node.status === "waiting_approval");
   const failed = node.status === "failed";
   const completed = node.status === "completed";
 
   const [manual, setManual] = useState<boolean | null>(null);
+  const [showAll, setShowAll] = useState(false);
   const autoOpen = running || failed;
   const expanded = manual ?? autoOpen;
 
@@ -580,14 +592,15 @@ function NodeCard({ node }: { node: TimelineNode }) {
   // 模型正文（过滤系统状态横幅）按 Markdown 排，只有纯日志/历史弯输出才回退到等宽纯文本
   const prose = getNodeResultText(node);
   const shownProse =
-    prose.length > MAX_COLLAPSED_OUTPUT ? prose.slice(-MAX_COLLAPSED_OUTPUT) : prose;
+    !showAll && prose.length > MAX_COLLAPSED_OUTPUT ? prose.slice(-MAX_COLLAPSED_OUTPUT) : prose;
   const shownOutput =
-    output.length > MAX_COLLAPSED_OUTPUT ? output.slice(-MAX_COLLAPSED_OUTPUT) : output;
+    !showAll && output.length > MAX_COLLAPSED_OUTPUT ? output.slice(-MAX_COLLAPSED_OUTPUT) : output;
 
   return (
-    <View style={[styles.node, { borderColor: theme.border, backgroundColor: theme.bg }]}>
+    <View style={styles.node}>
       <PressableScale
         accessibilityLabel={`步骤：${node.title}`}
+        accessibilityState={{ expanded: expanded && hasDetail }}
         disabled={!hasDetail}
         onPress={() => setManual(!expanded)}
         scaleTo={pressScale.subtle}
@@ -613,7 +626,7 @@ function NodeCard({ node }: { node: TimelineNode }) {
             {node.title}
           </Text>
           {node.phases.length > 0 ? (
-            <View style={[styles.phasePill, { backgroundColor: theme.bgSubtle }]}>
+            <View>
               <Text style={[styles.phasePillText, { color: theme.textTertiary }]}>
                 {node.phases.length} 步
               </Text>
@@ -624,7 +637,7 @@ function NodeCard({ node }: { node: TimelineNode }) {
 
       {node.expertId ? (
         <Text style={[styles.nodeMeta, { color: theme.textTertiary }]}>
-          {node.expertId} · {node.status}
+          {node.expertId} · {NODE_LABELS[node.status] ?? node.status}
           {node.truncated ? " · 仅保留最近输出" : ""}
         </Text>
       ) : null}
@@ -632,7 +645,7 @@ function NodeCard({ node }: { node: TimelineNode }) {
       {expanded && hasDetail ? (
         <View style={styles.nodeDetail}>
           {node.phases.length > 0 ? (
-            <View style={[styles.nodeSubBox, { backgroundColor: theme.bgSubtle, borderColor: theme.border }]}>
+            <View style={styles.nodeSubBox}>
               {node.phases.map((phase, idx) => (
                 <View key={`${phase}_${idx}`} style={styles.phaseRow}>
                   <Check size={11} color={theme.textTertiary} strokeWidth={2} />
@@ -645,7 +658,7 @@ function NodeCard({ node }: { node: TimelineNode }) {
           ) : null}
 
           {thinking ? (
-            <View style={[styles.nodeSubBox, { backgroundColor: theme.bgSubtle, borderColor: theme.border }]}>
+            <View style={styles.nodeSubBox}>
               <View style={styles.subPanelHead}>
                 <Sparkles size={11} color={theme.textTertiary} strokeWidth={2} />
                 <Text style={[styles.subPanelTitle, { color: theme.textTertiary }]}>思考记录</Text>
@@ -657,25 +670,22 @@ function NodeCard({ node }: { node: TimelineNode }) {
           ) : null}
 
           {shownProse ? (
-            <View style={[styles.output, { backgroundColor: theme.bgSubtle, borderColor: theme.border }]}>
+            <View style={styles.output}>
               <Markdown content={shownProse} />
-              {prose.length > MAX_COLLAPSED_OUTPUT ? (
-                <Text style={[styles.outputHint, { color: theme.textTertiary }]}>
-                  仅显示末尾 {MAX_COLLAPSED_OUTPUT} 字符
-                </Text>
-              ) : null}
+
             </View>
           ) : shownOutput ? (
-            <View style={[styles.output, { backgroundColor: theme.bgSubtle, borderColor: theme.border }]}>
+            <View style={styles.output}>
               <Text style={[styles.outputText, { color: theme.textSecondary }]} selectable>
                 {shownOutput}
               </Text>
-              {output.length > MAX_COLLAPSED_OUTPUT ? (
-                <Text style={[styles.outputHint, { color: theme.textTertiary }]}>
-                  仅显示末尾 {MAX_COLLAPSED_OUTPUT} 字符
-                </Text>
-              ) : null}
+
             </View>
+          ) : null}
+          {(prose || output).length > MAX_COLLAPSED_OUTPUT ? (
+            <PressableScale accessibilityState={{ expanded: showAll }} onPress={() => setShowAll(!showAll)} style={styles.expandOutput}>
+              <Text style={[styles.outputHint, { color: theme.blue }]}>{showAll ? "只看末尾" : "展开完整输出"}</Text>
+            </PressableScale>
           ) : null}
         </View>
       ) : running && !hasDetail ? (
@@ -717,7 +727,7 @@ function FinishedRow({ status }: { status: string }) {
   );
 }
 
-/** 已允许/已拒绝等已处理审批：过程流里只占一行，点开后才展开完整卡片（命令/补丁/审阅意见） */
+/** 已允许/已拒绝等已处理审批：过程流里只占一行，点开后才展开完整记录（命令/补丁/审阅意见） */
 function ResolvedApprovalRow({ item }: { item: Extract<TimelineItem, { kind: "approval" }> }) {
   const { theme } = useTheme();
   const [open, setOpen] = useState(false);
@@ -740,9 +750,10 @@ function ResolvedApprovalRow({ item }: { item: Extract<TimelineItem, { kind: "ap
       <PressableScale
         accessibilityLabel={`${label}：${item.summary || item.actionType}`}
         disabled={!hasDetail}
+        accessibilityState={{ expanded: open }}
         onPress={() => setOpen(!open)}
         scaleTo={pressScale.subtle}
-        style={[styles.approvalRow, { borderColor: theme.border, backgroundColor: theme.bg }]}
+        style={styles.approvalRow}
       >
         {item.status === "approved" ? (
           <ShieldCheck size={13} color={color} strokeWidth={2} />
@@ -792,7 +803,7 @@ function PlanSummaryRow({
     status === "approved" ? "已允许" : status === "rejected" ? "已驳回" : status === "expired" ? "已失效" : "已制定";
   const color = status === "approved" ? theme.green : status === "rejected" ? theme.red : theme.textTertiary;
   return (
-    <View style={[styles.approvalRow, { borderColor: theme.border, backgroundColor: theme.bg }]}>
+    <View style={styles.approvalRow}>
       <ListChecks size={13} color={theme.textTertiary} strokeWidth={2} />
       <Text style={[styles.approvalRowLabel, { color: theme.textSecondary }]}>
         执行计划{round ? ` · 第 ${round} 轮` : ""}
@@ -818,41 +829,17 @@ const styles = StyleSheet.create({
     paddingVertical: spacing.m - 1
   },
   userText: { ...typeScale.body, lineHeight: 22 },
-  processCard: {
-    borderRadius: radius.l,
-    borderWidth: StyleSheet.hairlineWidth,
-    overflow: "hidden"
-  },
-  processCollapsedWrap: {
-    alignSelf: "flex-start",
-    maxWidth: "100%"
-  },
-  processHeaderOpen: {
+  processHeader: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 8,
-    paddingHorizontal: spacing.m,
-    paddingVertical: 10,
-    borderBottomWidth: StyleSheet.hairlineWidth
-  },
-  processHeaderCollapsed: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 7,
-    paddingHorizontal: 11,
-    paddingVertical: 7,
-    borderRadius: radius.m,
-    borderWidth: StyleSheet.hairlineWidth
+    gap: spacing.s,
+    minHeight: 44,
+    paddingVertical: spacing.s
   },
   processTitle: {
     ...typeScale.footnote,
     fontWeight: "600",
     flexShrink: 1
-  },
-  countBadge: {
-    paddingHorizontal: 6,
-    paddingVertical: 2,
-    borderRadius: radius.pill
   },
   countBadgeText: {
     fontSize: 10.5,
@@ -868,17 +855,8 @@ const styles = StyleSheet.create({
     fontSize: 11.5,
     fontWeight: "500"
   },
-  processBody: {
-    padding: spacing.m,
-    gap: spacing.s + 2
-  },
-  subPanel: {
-    borderRadius: radius.m,
-    borderWidth: StyleSheet.hairlineWidth,
-    paddingHorizontal: spacing.m,
-    paddingVertical: spacing.s + 2,
-    gap: 6
-  },
+  processBody: { gap: spacing.m, paddingBottom: spacing.s },
+  subPanel: { gap: spacing.s },
   subPanelHead: {
     flexDirection: "row",
     alignItems: "center",
@@ -927,96 +905,31 @@ const styles = StyleSheet.create({
   finalResult: {
     paddingHorizontal: 2
   },
-  errorBanner: {
-    flexDirection: "row",
-    alignItems: "flex-start",
-    gap: spacing.s,
-    borderRadius: radius.m,
-    borderWidth: StyleSheet.hairlineWidth,
-    padding: spacing.m
-  },
-  errorBannerText: {
-    ...typeScale.footnote,
-    flex: 1,
-    lineHeight: 19
-  },
-  queued: {
-    alignSelf: "flex-end",
-    maxWidth: "88%",
-    borderRadius: radius.l,
-    borderWidth: StyleSheet.hairlineWidth,
-    padding: spacing.m,
-    gap: 4
-  },
+  errorBanner: { flexDirection: "row", alignItems: "flex-start", gap: spacing.s, paddingVertical: spacing.s },
+  errorBannerText: { ...typeScale.footnote, flex: 1, lineHeight: 19 },
+  queued: { alignSelf: "flex-end", maxWidth: "88%", gap: 4 },
   queuedLabel: { ...typeScale.caption, fontWeight: "600" },
-  node: {
-    borderRadius: radius.m,
-    borderWidth: StyleSheet.hairlineWidth,
-    padding: spacing.m,
-    gap: 6
-  },
-  nodeHead: { flexDirection: "row", alignItems: "center", gap: 6 },
-  nodeTitle: { ...typeScale.footnote, fontWeight: "600", flex: 1 },
-  phasePill: {
-    paddingHorizontal: 6,
-    paddingVertical: 2,
-    borderRadius: radius.pill
-  },
-  phasePillText: {
-    fontSize: 10.5,
-    fontWeight: "500"
-  },
-  nodeMeta: { ...typeScale.caption, fontWeight: "400" },
-  nodeDetail: { gap: spacing.s },
+  node: { gap: 4 },
+  nodeHead: { flexDirection: "row", alignItems: "center", gap: 6, minHeight: 44 },
+  nodeTitle: { ...typeScale.callout, fontWeight: "600", flex: 1 },
+  phasePillText: { ...typeScale.caption, fontWeight: "500" },
+  nodeMeta: { ...typeScale.caption, fontWeight: "400", paddingLeft: spacing.xl },
+  nodeDetail: { gap: spacing.m, paddingLeft: spacing.xl, paddingTop: spacing.xs },
   approvalRowWrap: { gap: 0 },
-  approvalRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: spacing.s,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderRadius: radius.m,
-    paddingHorizontal: spacing.m,
-    paddingVertical: spacing.s
-  },
+  approvalRow: { flexDirection: "row", alignItems: "center", gap: spacing.s, minHeight: 44 },
   approvalRowLabel: { ...typeScale.footnote, fontWeight: "600" },
   approvalRowSummary: { ...typeScale.footnote, flex: 1 },
-  nodeSubBox: {
-    borderRadius: radius.s,
-    borderWidth: StyleSheet.hairlineWidth,
-    padding: spacing.s,
-    gap: 4
-  },
-  nodePhaseText: {
-    fontSize: 11.5,
-    lineHeight: 17,
-    flex: 1
-  },
-  output: {
-    borderRadius: radius.s,
-    borderWidth: StyleSheet.hairlineWidth,
-    padding: spacing.s,
-    gap: 4
-  },
-  outputText: { fontFamily: monoFont, fontSize: 11.5, lineHeight: 17 },
-  outputHint: { ...typeScale.caption, fontWeight: "400" },
-  systemRow: { flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 6 },
-  systemText: { ...typeScale.caption, fontWeight: "400", flexShrink: 1, lineHeight: 17 },
-  vision: {
-    flexDirection: "row",
-    gap: spacing.s,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderRadius: radius.m,
-    padding: spacing.m
-  },
-  job: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: spacing.s,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderRadius: radius.m,
-    padding: spacing.m
-  },
-  jobCommand: { flex: 1, fontFamily: monoFont, fontSize: 11 },
+  nodeSubBox: { gap: 4 },
+  nodePhaseText: { ...typeScale.footnote, flex: 1 },
+  output: { gap: 4 },
+  outputText: { fontFamily: monoFont, fontSize: 12, lineHeight: 18 },
+  expandOutput: { justifyContent: "center", minHeight: 44 },
+  outputHint: { ...typeScale.footnote, fontWeight: "500" },
+  systemRow: { flexDirection: "row", alignItems: "center", gap: 6 },
+  systemText: { ...typeScale.footnote, fontWeight: "400", flexShrink: 1 },
+  vision: { flexDirection: "row", gap: spacing.s, paddingVertical: spacing.s },
+  job: { flexDirection: "row", alignItems: "center", gap: spacing.s, paddingVertical: spacing.s },
+  jobCommand: { flex: 1, fontFamily: monoFont, fontSize: 12 },
   finished: {
     flexDirection: "row",
     alignItems: "center",

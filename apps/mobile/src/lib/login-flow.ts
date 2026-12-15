@@ -1,0 +1,47 @@
+/** Local to the sign-in screen. Never store the one-time code in a request ticket. */
+export interface LoginCodeTicket {
+  email: string;
+  resendAt: number;
+}
+
+export function loginEmail(raw: string): string | null {
+  const email = raw.trim().toLowerCase();
+  return email.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) ? email : null;
+}
+
+export function loginDigits(raw: string): string {
+  return raw.replace(/[０-９]/g, (digit) => String(digit.charCodeAt(0) - 0xff10))
+    .replace(/\D/g, "")
+    .slice(0, 6);
+}
+
+export function loginCodeTicket(email: string, now = Date.now()): LoginCodeTicket {
+  return { email, resendAt: now + 60_000 };
+}
+
+// An absolute deadline survives iOS suspending JS while the user checks Mail.
+export function retrySeconds(ticket: LoginCodeTicket | null, email: string, now = Date.now()): number {
+  if (!ticket || ticket.email !== loginEmail(email)) return 0;
+  return Math.max(0, Math.ceil((ticket.resendAt - now) / 1_000));
+}
+
+/** Bound the network phase only. Never interrupt keychain persistence or a browser login. */
+export async function withLoginTimeout<T>(
+  request: (signal: AbortSignal) => Promise<T>,
+  timeoutMs = 20_000
+): Promise<T> {
+  const controller = new AbortController();
+  // Also bound response decoding on transports that ignore abort after headers.
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error("连接超时，请检查网络后重试"));
+      controller.abort();
+    }, timeoutMs);
+  });
+  try {
+    return await Promise.race([request(controller.signal), deadline]);
+  } finally {
+    clearTimeout(timer);
+  }
+}

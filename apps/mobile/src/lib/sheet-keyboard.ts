@@ -18,6 +18,8 @@ export interface SheetKeyboardParams {
   baselineWindowHeight: number;
   /** 底部安全区（home indicator）高度 */
   insetsBottom: number;
+  /** 设备上方安全区；适配小屏和大键盘。 */
+  insetsTop?: number;
 }
 
 export interface SheetKeyboardLayout {
@@ -32,28 +34,22 @@ export interface SheetKeyboardLayout {
 const SHEET_MAX_HEIGHT_RATIO = 0.78;
 /** 面板顶部与屏幕顶部保留的最小间隙 */
 const SHEET_TOP_GAP = spacing.l;
-const MIN_SHEET_HEIGHT = 240;
-
 export function resolveSheetKeyboardLayout(params: SheetKeyboardParams): SheetKeyboardLayout {
-  const { platform, keyboardHeight, windowHeight, baselineWindowHeight, insetsBottom } = params;
+  const { platform, windowHeight, baselineWindowHeight, insetsBottom, insetsTop = 0 } = params;
+  const availableWindow = Math.max(1, Math.round(windowHeight));
+  const keyboardHeight = Math.min(Math.max(0, Math.round(params.keyboardHeight)), availableWindow);
   const keyboardUp = keyboardHeight > 0;
-  const availableWindow = Math.max(windowHeight, MIN_SHEET_HEIGHT);
-  // Android 的 Modal 窗口随键盘收缩后，面板已经自然跟随，不需要再上移
+  const topGap = Math.max(SHEET_TOP_GAP, Math.round(insetsTop));
+  // Android Modal 通常随键盘收缩，不要进行二次补偿。
   const windowShrank = baselineWindowHeight - availableWindow >= keyboardHeight * 0.5;
-  const lift = !keyboardUp ? 0 : platform !== "android" || !windowShrank ? keyboardHeight : 0;
-
-  if (lift > 0) {
-    return {
-      lift,
-      // 键盘已盖住 home indicator 区域，只需留一点点间隙
-      paddingBottom: spacing.m,
-      maxHeight: Math.max(Math.round(availableWindow - lift - SHEET_TOP_GAP), MIN_SHEET_HEIGHT)
-    };
-  }
+  const lift = keyboardUp && (platform !== "android" || !windowShrank) ? keyboardHeight : 0;
+  const space = Math.max(1, availableWindow - lift - topGap);
+  const preferredHeight = lift > 0 ? space : Math.round(availableWindow * SHEET_MAX_HEIGHT_RATIO);
+  const preferredPadding = keyboardUp ? spacing.m : Math.max(insetsBottom, spacing.l);
 
   return {
-    lift: 0,
-    paddingBottom: keyboardUp ? spacing.m : Math.max(insetsBottom, spacing.l),
-    maxHeight: Math.max(Math.round(availableWindow * SHEET_MAX_HEIGHT_RATIO), MIN_SHEET_HEIGHT)
+    lift,
+    paddingBottom: Math.min(preferredPadding, Math.max(0, space - 48)),
+    maxHeight: Math.min(space, Math.max(1, preferredHeight))
   };
 }

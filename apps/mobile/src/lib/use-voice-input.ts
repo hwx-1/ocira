@@ -1,6 +1,6 @@
 import * as Haptics from "expo-haptics";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Alert, Linking } from "react-native";
+import { showPermissionNotice } from "./permission-notice";
 
 import { joinTranscript } from "./voice-text";
 
@@ -157,14 +157,7 @@ export function useVoiceInput(params: {
       const permission = await ExpoSpeechRecognitionModule.requestPermissionsAsync();
       if (!permission.granted) {
         if (!permission.canAskAgain) {
-          Alert.alert(
-            "需要语音权限",
-            "请在系统设置中允许 ocira 使用「麦克风」与「语音识别」，以开启语音转文字。",
-            [
-              { text: "取消", style: "cancel" },
-              { text: "打开设置", onPress: () => void Linking.openSettings() }
-            ]
-          );
+          showPermissionNotice("voice");
         } else {
           onErrorRef.current?.("需要麦克风与语音识别权限才能使用语音转文字");
         }
@@ -185,7 +178,7 @@ export function useVoiceInput(params: {
       abortedRef.current = false;
       activeRef.current = true;
       setListening(true);
-      void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+      void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => undefined);
 
       ExpoSpeechRecognitionModule.start({
         lang,
@@ -207,7 +200,7 @@ export function useVoiceInput(params: {
 
   const stop = useCallback(() => {
     if (!activeRef.current) return;
-    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => undefined);
     try {
       ExpoSpeechRecognitionModule?.stop();
     } catch {
@@ -222,7 +215,7 @@ export function useVoiceInput(params: {
     activeRef.current = false;
     setListening(false);
     onChangeRef.current(baseTextRef.current);
-    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => undefined);
     try {
       ExpoSpeechRecognitionModule?.abort();
     } catch {

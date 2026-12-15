@@ -1,6 +1,7 @@
 import * as Haptics from "expo-haptics";
-import { useEffect, useRef, useState, type ComponentType, type ReactNode } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore, type ComponentType, type ReactNode } from "react";
 import {
+  AccessibilityInfo,
   ActivityIndicator,
   Animated,
   Easing,
@@ -14,13 +15,10 @@ import {
   type PressableProps,
   type StyleProp,
   type TextInputProps,
-  type TextStyle,
   type ViewStyle
 } from "react-native";
 import { SafeAreaView, useSafeAreaInsets } from "react-native-safe-area-context";
 import {
-  ChevronLeft,
-  ChevronRight,
   CircleAlert,
   CircleCheck,
   Info,
@@ -30,7 +28,7 @@ import {
 import type { Tone } from "../lib/format";
 import { useSheetKeyboardLayout } from "../lib/use-sheet-keyboard";
 import { useTheme } from "../theme/ThemeProvider";
-import { monoFont, motion, pressScale, radius, shadow, spacing, typeScale } from "../theme/tokens";
+import { motion, pressScale, radius, spacing, typeScale } from "../theme/tokens";
 
 export type IconComponent = ComponentType<{ size?: number; color?: string; strokeWidth?: number }>;
 
@@ -57,6 +55,73 @@ const TONE_ICON: Record<Tone, IconComponent> = {
   blue: Info
 };
 
+// Shared preference store: long lists must not attach a native listener per row.
+let reduceMotion: boolean | null = null;
+let motionSubscription: { remove: () => void } | undefined;
+let motionGeneration = 0;
+const motionListeners = new Set<() => void>();
+function publishMotion(value: boolean) {
+  if (reduceMotion === value) return;
+  reduceMotion = value;
+  for (const notify of motionListeners) notify();
+}
+function subscribeMotion(notify: () => void) {
+  motionListeners.add(notify);
+  if (!motionSubscription) {
+    const generation = ++motionGeneration;
+    let receivedChange = false;
+    motionSubscription = AccessibilityInfo.addEventListener("reduceMotionChanged", (value) => {
+      receivedChange = true;
+      publishMotion(value);
+    });
+    void AccessibilityInfo.isReduceMotionEnabled().then((value) => {
+      if (!receivedChange && generation === motionGeneration) publishMotion(value);
+    }).catch(() => {
+      if (!receivedChange && generation === motionGeneration) publishMotion(true);
+    });
+  }
+  return () => {
+    motionListeners.delete(notify);
+    if (motionListeners.size === 0) {
+      ++motionGeneration;
+      motionSubscription?.remove();
+      motionSubscription = undefined;
+      reduceMotion = null;
+    }
+  };
+}
+/** null means the first native preference read has not finished yet. */
+export function useMotionPreference() {
+  return useSyncExternalStore(subscribeMotion, () => reduceMotion, () => null);
+}
+export function useReducedMotion() {
+  return useMotionPreference() ?? true;
+}
+
+export function Toggle({ value, onValueChange, disabled = false, accessibilityLabel }: {
+  value: boolean;
+  onValueChange: (value: boolean) => void;
+  disabled?: boolean;
+  accessibilityLabel: string;
+}) {
+  const { theme } = useTheme();
+  return (
+    <Pressable
+      accessibilityRole="switch"
+      accessibilityLabel={accessibilityLabel}
+      accessibilityState={{ checked: value, disabled }}
+      disabled={disabled}
+      onPress={() => onValueChange(!value)}
+      style={{ minWidth: 48, minHeight: 44, alignItems: "center", justifyContent: "center", opacity: disabled ? 0.5 : 1 }}
+    >
+      <View style={{ width: 42, height: 24, borderRadius: 12, justifyContent: "center", paddingHorizontal: 3,
+        alignItems: value ? "flex-end" : "flex-start", backgroundColor: value ? theme.accent : theme.borderStrong }}>
+        <View style={{ width: 18, height: 18, borderRadius: 9, backgroundColor: value ? theme.accentContrast : theme.bg }} />
+      </View>
+    </Pressable>
+  );
+}
+
 /* ------------------------------------------------------------------ 动效基础 */
 
 /** 按下时整体缩放的按压容器：所有可点区域统一用它，保证触感反馈一致 */
@@ -80,6 +145,7 @@ export function PressableScale({
 }) {
   const scale = useRef(new Animated.Value(1)).current;
   const [pressed, setPressed] = useState(false);
+  const reduced = useReducedMotion();
 
   // 卸载时停掉还在跑的弹簧，避免原生动画节点继续向 JS 推送（会刷警告）
   useEffect(() => () => scale.stopAnimation(), [scale]);
@@ -96,19 +162,19 @@ export function PressableScale({
       style={containerStyle}
       onPressIn={() => {
         setPressed(true);
-        spring(scaleTo);
+        if (!reduced) spring(scaleTo);
       }}
       onPressOut={() => {
         setPressed(false);
-        spring(1);
+        if (!reduced) spring(1);
       }}
       onPress={() => {
-        if (haptic !== undefined) void Haptics.impactAsync(haptic);
+        if (haptic !== undefined) void Haptics.impactAsync(haptic).catch(() => undefined);
         onPress?.();
       }}
       {...rest}
     >
-      <Animated.View style={[resolvedStyle, { transform: [{ scale }] }]}>
+      <Animated.View style={[resolvedStyle, { transform: [{ scale: reduced ? 1 : scale }] }]}>
         {typeof children === "function" ? children(pressed) : children}
       </Animated.View>
     </Pressable>
@@ -127,8 +193,10 @@ export function Appear({
   offset?: number;
   style?: StyleProp<ViewStyle>;
 }) {
+  const reduced = useReducedMotion();
   const progress = useRef(new Animated.Value(0)).current;
   useEffect(() => {
+    if (reduced) { progress.setValue(1); return; }
     const animation = Animated.timing(progress, {
       toValue: 1,
       duration: motion.slow,
@@ -138,15 +206,15 @@ export function Appear({
     });
     animation.start();
     return () => animation.stop();
-  }, [delay, progress]);
+  }, [delay, progress, reduced]);
 
   return (
     <Animated.View
       style={[
         style,
         {
-          opacity: progress,
-          transform: [{ translateY: progress.interpolate({ inputRange: [0, 1], outputRange: [offset, 0] }) }]
+          opacity: reduced ? 1 : progress,
+          transform: [{ translateY: reduced ? 0 : progress.interpolate({ inputRange: [0, 1], outputRange: [offset, 0] }) }]
         }
       ]}
     >
@@ -158,18 +226,19 @@ export function Appear({
 /** 状态圆点：pulse 时带一圈向外扩散的呼吸光环（在线 / 执行中等活跃态） */
 export function StatusDot({ color, pulse = false, size = 8 }: { color: string; pulse?: boolean; size?: number }) {
   const value = useRef(new Animated.Value(0)).current;
+  const reduced = useReducedMotion();
   useEffect(() => {
-    if (!pulse) return;
+    if (!pulse || reduced) return;
     const loop = Animated.loop(
       Animated.timing(value, { toValue: 1, duration: 1600, easing: Easing.out(Easing.quad), useNativeDriver: true })
     );
     loop.start();
     return () => loop.stop();
-  }, [pulse, value]);
+  }, [pulse, reduced, value]);
 
   return (
     <View style={{ width: size, height: size }}>
-      {pulse ? (
+      {pulse && !reduced ? (
         <Animated.View
           style={{
             position: "absolute",
@@ -192,7 +261,9 @@ export function StatusDot({ color, pulse = false, size = 8 }: { color: string; p
 /** 等待态三点动画（模型生成中 / 加载中） */
 export function TypingDots({ color }: { color: string }) {
   const values = useRef([0, 1, 2].map(() => new Animated.Value(0))).current;
+  const reduced = useReducedMotion();
   useEffect(() => {
+    if (reduced) return;
     const animations = values.map((value, index) =>
       Animated.loop(
         Animated.sequence([
@@ -205,7 +276,7 @@ export function TypingDots({ color }: { color: string }) {
     );
     animations.forEach((animation) => animation.start());
     return () => animations.forEach((animation) => animation.stop());
-  }, [values]);
+  }, [reduced, values]);
 
   return (
     <View style={styles.typingDots}>
@@ -216,8 +287,8 @@ export function TypingDots({ color }: { color: string }) {
             styles.typingDot,
             {
               backgroundColor: color,
-              opacity: value.interpolate({ inputRange: [0, 1], outputRange: [0.35, 1] }),
-              transform: [{ translateY: value.interpolate({ inputRange: [0, 1], outputRange: [0, -3] }) }]
+              opacity: reduced ? 0.65 : value.interpolate({ inputRange: [0, 1], outputRange: [0.35, 1] }),
+              transform: [{ translateY: reduced ? 0 : value.interpolate({ inputRange: [0, 1], outputRange: [0, -3] }) }]
             }
           ]}
         />
@@ -228,147 +299,12 @@ export function TypingDots({ color }: { color: string }) {
 
 /* ------------------------------------------------------------------ 布局 */
 
-/** 图标容器：圆角方块 + 语义底色，让图标不再孤立悬浮 */
-export function IconTile({
-  icon: Icon,
-  tone = "neutral",
-  size = 36,
-  iconSize
-}: {
-  icon: IconComponent;
-  tone?: Tone;
-  size?: number;
-  iconSize?: number;
-}) {
-  const { theme } = useTheme();
-  const colors = toneColors(theme, tone);
-  return (
-    <View
-      style={[
-        styles.iconTile,
-        { width: size, height: size, borderRadius: Math.round(size * 0.3), backgroundColor: colors.bg }
-      ]}
-    >
-      <Icon size={iconSize ?? Math.round(size * 0.5)} color={colors.fg} strokeWidth={2} />
-    </View>
-  );
-}
-
-export function Divider() {
-  const { theme } = useTheme();
-  return <View style={[styles.divider, { backgroundColor: theme.border }]} />;
-}
-
 export function Screen({ children, style }: { children: ReactNode; style?: StyleProp<ViewStyle> }) {
   const { theme } = useTheme();
   return (
     <SafeAreaView edges={["top", "left", "right"]} style={[styles.screen, { backgroundColor: theme.bg }, style]}>
       {children}
     </SafeAreaView>
-  );
-}
-
-/**
- * 页头：Tab 主页面用大标题；带 onBack 时切成紧凑导航条（返回键 + 居中标题 + 右侧操作）。
- */
-export function Header({
-  title,
-  subtitle,
-  right,
-  onBack,
-  leading
-}: {
-  title: string;
-  subtitle?: string;
-  right?: ReactNode;
-  onBack?: () => void;
-  leading?: ReactNode;
-}) {
-  const { theme } = useTheme();
-
-  if (onBack) {
-    return (
-      <View style={[styles.navHeader, { borderBottomColor: theme.border }]}>
-        <PressableScale
-          accessibilityLabel="返回"
-          onPress={onBack}
-          hitSlop={8}
-          scaleTo={pressScale.strong}
-          style={[styles.navBack, { backgroundColor: theme.accentSoft }]}
-        >
-          <ChevronLeft size={20} color={theme.text} strokeWidth={2.2} />
-        </PressableScale>
-        <View style={styles.navTitleWrap}>
-          <Text style={[styles.navTitle, { color: theme.text }]} numberOfLines={1}>
-            {title}
-          </Text>
-          {subtitle ? (
-            <Text style={[styles.navSubtitle, { color: theme.textTertiary }]} numberOfLines={1}>
-              {subtitle}
-            </Text>
-          ) : null}
-        </View>
-        <View style={styles.headerRight}>{right}</View>
-      </View>
-    );
-  }
-
-  return (
-    <View style={styles.header}>
-      <View style={styles.headerText}>
-        {leading ? <View style={styles.headerLeading}>{leading}</View> : null}
-        <Text style={[styles.headerTitle, { color: theme.text }]} numberOfLines={1}>
-          {title}
-        </Text>
-        {subtitle ? (
-          <Text style={[styles.headerSubtitle, { color: theme.textTertiary }]} numberOfLines={1}>
-            {subtitle}
-          </Text>
-        ) : null}
-      </View>
-      {right ? <View style={styles.headerRight}>{right}</View> : null}
-    </View>
-  );
-}
-
-export function Card({
-  children,
-  style,
-  variant = "subtle",
-  padded = true
-}: {
-  children: ReactNode;
-  style?: StyleProp<ViewStyle>;
-  variant?: "subtle" | "plain" | "elevated";
-  padded?: boolean;
-}) {
-  const { theme } = useTheme();
-  const background = variant === "subtle" ? theme.bgSubtle : theme.bgElevated;
-  return (
-    <View
-      style={[
-        styles.card,
-        { backgroundColor: background, borderColor: theme.border },
-        variant === "elevated" ? shadow("floating", theme) : null,
-        padded ? null : styles.cardFlush,
-        style
-      ]}
-    >
-      {children}
-    </View>
-  );
-}
-
-export function SectionTitle({ children, right, icon: Icon }: { children: ReactNode; right?: ReactNode; icon?: IconComponent }) {
-  const { theme } = useTheme();
-  return (
-    <View style={styles.sectionTitleRow}>
-      <View style={styles.sectionTitleLeft}>
-        {Icon ? <Icon size={15} color={theme.textSecondary} strokeWidth={2} /> : null}
-        <Text style={[styles.sectionTitle, { color: theme.textSecondary }]}>{children}</Text>
-      </View>
-      {right}
-    </View>
   );
 }
 
@@ -414,7 +350,7 @@ export function Button({
     }
   })();
 
-  const height = size === "sm" ? 34 : size === "lg" ? 50 : 44;
+  const minHeight = size === "sm" ? 44 : size === "lg" ? 50 : 44;
   const iconSize = size === "sm" ? 14 : 17;
   const inactive = disabled || loading;
 
@@ -429,19 +365,19 @@ export function Button({
       style={[
         styles.button,
         {
-          height,
+          minHeight,
+          paddingVertical: spacing.s,
           paddingHorizontal: size === "sm" ? spacing.m : spacing.l,
           backgroundColor: palette.bg,
           borderColor: palette.border,
           opacity: disabled ? 0.4 : 1
         },
-        variant === "primary" ? shadow("card", theme) : null,
         style
       ]}
     >
       {loading ? <ActivityIndicator size="small" color={palette.fg} /> : null}
       {!loading && Icon ? <Icon size={iconSize} color={palette.fg} strokeWidth={2} /> : null}
-      <Text style={[styles.buttonLabel, { color: palette.fg, fontSize: size === "sm" ? 13 : 15 }]} numberOfLines={1}>
+      <Text style={[styles.buttonLabel, { color: palette.fg, fontSize: size === "sm" ? 13 : 15 }]}>
         {label}
       </Text>
     </PressableScale>
@@ -495,7 +431,9 @@ export function Field({
   const [focused, setFocused] = useState(false);
   const input = (
     <TextInput
-      placeholderTextColor={theme.textTertiary}
+      placeholderTextColor={theme.textSecondary}
+      underlineColorAndroid="transparent"
+      accessibilityLabel={label}
       {...props}
       onFocus={(event) => {
         setFocused(true);
@@ -509,9 +447,9 @@ export function Field({
         styles.fieldInput,
         {
           color: theme.text,
-          backgroundColor: theme.bg,
-          borderColor: error ? theme.red : focused ? theme.accent : theme.borderStrong,
-          borderWidth: focused || error ? 1.5 : StyleSheet.hairlineWidth
+          backgroundColor: theme.bgSubtle,
+          borderColor: error ? theme.red : focused ? theme.accent : "transparent",
+          borderWidth: 1
         },
         Icon ? styles.fieldInputWithIcon : null,
         props.multiline ? styles.fieldInputMultiline : null,
@@ -532,7 +470,7 @@ export function Field({
       ) : (
         input
       )}
-      {error ? <Text style={[styles.fieldHint, { color: theme.red }]}>{error}</Text> : null}
+      {error ? <Text accessibilityRole="alert" style={[styles.fieldHint, { color: theme.red }]}>{error}</Text> : null}
       {!error && hint ? <Text style={[styles.fieldHint, { color: theme.textTertiary }]}>{hint}</Text> : null}
     </View>
   );
@@ -568,7 +506,7 @@ export function Banner({
   return (
     <Appear offset={-6} style={[styles.banner, { backgroundColor: colors.bg, borderColor: colors.bg }]}>
       <Icon size={16} color={colors.fg} strokeWidth={2} />
-      <Text style={[styles.bannerText, { color: colors.fg }]}>{text}</Text>
+      <Text accessibilityRole={tone === "red" ? "alert" : undefined} accessibilityLiveRegion={tone === "red" ? "polite" : undefined} style={[styles.bannerText, { color: colors.fg }]}>{text}</Text>
       {onDismiss ? (
         <PressableScale accessibilityLabel="关闭提示" onPress={onDismiss} hitSlop={10} scaleTo={pressScale.strong}>
           <X size={15} color={colors.fg} strokeWidth={2.2} />
@@ -606,63 +544,6 @@ export function EmptyState({
   );
 }
 
-export function Row({
-  title,
-  subtitle,
-  right,
-  icon: Icon,
-  iconTone = "neutral",
-  onPress,
-  first,
-  last,
-  chevron
-}: {
-  title: string;
-  subtitle?: string;
-  right?: ReactNode;
-  icon?: IconComponent;
-  iconTone?: Tone;
-  onPress?: () => void;
-  first?: boolean;
-  last?: boolean;
-  chevron?: boolean;
-}) {
-  const { theme } = useTheme();
-  const content = (pressed: boolean) => (
-    <View
-      style={[
-        styles.row,
-        {
-          borderTopWidth: first ? 0 : StyleSheet.hairlineWidth,
-          borderTopColor: theme.border,
-          backgroundColor: pressed ? theme.bgHover : "transparent"
-        }
-      ]}
-    >
-      {Icon ? <IconTile icon={Icon} tone={iconTone} size={32} /> : null}
-      <View style={styles.rowText}>
-        <Text style={[styles.rowTitle, { color: theme.text }]} numberOfLines={1}>
-          {title}
-        </Text>
-        {subtitle ? (
-          <Text style={[styles.rowSubtitle, { color: theme.textTertiary }]} numberOfLines={2}>
-            {subtitle}
-          </Text>
-        ) : null}
-      </View>
-      {right}
-      {chevron ? <ChevronRight size={17} color={theme.textTertiary} strokeWidth={2} /> : null}
-    </View>
-  );
-
-  if (!onPress) return content(false);
-  return (
-    <PressableScale onPress={onPress} scaleTo={pressScale.subtle} accessibilityLabel={title}>
-      {content}
-    </PressableScale>
-  );
-}
-
 /** 分段控件：滑块带弹簧位移，切换不再是硬切 */
 export function Segmented<T extends string>({
   options,
@@ -674,6 +555,7 @@ export function Segmented<T extends string>({
   onChange: (next: T) => void;
 }) {
   const { theme } = useTheme();
+  const reduced = useReducedMotion();
   const [width, setWidth] = useState(0);
   const thumbX = useRef(new Animated.Value(0)).current;
 
@@ -687,13 +569,17 @@ export function Segmented<T extends string>({
   useEffect(() => () => thumbX.stopAnimation(), [thumbX]);
 
   useEffect(() => {
-    Animated.spring(thumbX, {
-      toValue: index * (thumbWidth + SEGMENT_GAP),
+    const next = index * (thumbWidth + SEGMENT_GAP);
+    if (reduced) { thumbX.setValue(next); return; }
+    const animation = Animated.spring(thumbX, {
+      toValue: next,
       useNativeDriver: true,
       speed: 28,
       bounciness: 4
-    }).start();
-  }, [index, thumbWidth, thumbX]);
+    });
+    animation.start();
+    return () => animation.stop();
+  }, [index, reduced, thumbWidth, thumbX]);
 
   return (
     <View
@@ -717,7 +603,7 @@ export function Segmented<T extends string>({
             accessibilityLabel={option.label}
             accessibilityState={{ selected: active }}
             onPress={() => {
-              void Haptics.selectionAsync();
+              void Haptics.selectionAsync().catch(() => undefined);
               onChange(option.value);
             }}
             style={styles.segmentItem}
@@ -744,109 +630,93 @@ export function Sheet({
   onClose,
   title,
   right,
+  dismissible = true,
   children
 }: {
   visible: boolean;
   onClose: () => void;
   title: string;
   right?: ReactNode;
+  dismissible?: boolean;
   children: ReactNode;
 }) {
   const { theme } = useTheme();
   const insets = useSafeAreaInsets();
+  const reduced = useReducedMotion();
+  const close = () => { if (visible && dismissible) onClose(); };
   const progress = useRef(new Animated.Value(0)).current;
   const [mounted, setMounted] = useState(visible);
   // Modal 里的抽屉不会自动躲开键盘：iOS 需要按键盘高度把面板顶上去
-  const keyboard = useSheetKeyboardLayout({ enabled: mounted && visible, insetsBottom: insets.bottom });
+  const keyboard = useSheetKeyboardLayout({ enabled: mounted && visible, insetsBottom: insets.bottom, insetsTop: insets.top });
   const liftProgress = useRef(new Animated.Value(0)).current;
 
   useEffect(() => {
-    Animated.timing(liftProgress, {
+    const animation = Animated.timing(liftProgress, {
       toValue: keyboard.lift,
-      duration: keyboard.lift > 0 ? 240 : 200,
+      duration: reduced ? 0 : keyboard.lift > 0 ? 220 : 180,
       easing: Easing.out(Easing.cubic),
       useNativeDriver: true
-    }).start();
-  }, [keyboard.lift, liftProgress]);
+    });
+    animation.start();
+    return () => animation.stop();
+  }, [keyboard.lift, liftProgress, reduced]);
 
   useEffect(() => {
-    if (visible) {
-      setMounted(true);
-      Animated.timing(progress, {
-        toValue: 1,
-        duration: motion.base + 60,
-        easing: Easing.out(Easing.cubic),
-        useNativeDriver: true
-      }).start();
+    if (reduced) {
+      progress.setValue(visible ? 1 : 0);
+      setMounted(visible);
       return;
     }
+    if (visible) setMounted(true);
     const animation = Animated.timing(progress, {
-      toValue: 0,
-      duration: motion.fast + 40,
-      easing: Easing.in(Easing.cubic),
+      toValue: visible ? 1 : 0,
+      duration: visible ? motion.base : motion.fast,
+      easing: visible ? Easing.out(Easing.cubic) : Easing.in(Easing.cubic),
       useNativeDriver: true
     });
     animation.start(({ finished }) => {
-      if (finished) setMounted(false);
+      if (finished && !visible) setMounted(false);
     });
     return () => animation.stop();
-  }, [progress, visible]);
+  }, [progress, reduced, visible]);
 
   if (!mounted) return null;
 
-  const slideY = progress.interpolate({ inputRange: [0, 1], outputRange: [640, 0] });
+  const slideY = progress.interpolate({ inputRange: [0, 1], outputRange: [24, 0] });
   const liftY = Animated.multiply(liftProgress, -1);
 
   return (
-    <Modal transparent visible animationType="none" onRequestClose={onClose}>
+    <Modal transparent visible animationType="none" onRequestClose={close}>
       <View style={styles.sheetRoot}>
         <Animated.View style={[StyleSheet.absoluteFill, { backgroundColor: theme.overlay, opacity: progress }]}>
-          <Pressable style={StyleSheet.absoluteFill} accessibilityLabel="关闭" onPress={onClose} />
+          <Pressable accessible={false} importantForAccessibility="no" style={StyleSheet.absoluteFill} onPress={close} />
         </Animated.View>
         <Animated.View
+          accessibilityViewIsModal
+          onAccessibilityEscape={close}
+          pointerEvents={visible ? "auto" : "none"}
           style={[
             styles.sheet,
-            shadow("floating", theme),
             {
               backgroundColor: theme.bgElevated,
+              opacity: progress,
               paddingBottom: keyboard.paddingBottom,
               maxHeight: keyboard.maxHeight,
               transform: [{ translateY: Animated.add(slideY, liftY) }]
             }
           ]}
         >
-          <View style={[styles.sheetGrabber, { backgroundColor: theme.borderStrong }]} />
           <View style={styles.sheetHeader}>
-            <Text style={[styles.sheetTitle, { color: theme.text }]}>{title}</Text>
+            <Text accessibilityRole="header" style={[styles.sheetTitle, { color: theme.text }]}>{title}</Text>
             <View style={styles.headerRight}>
               {right}
-              <IconButton icon={X} label="关闭" onPress={onClose} variant="soft" />
+              {dismissible ? <IconButton icon={X} label="关闭" onPress={close} variant="bare" /> : null}
             </View>
           </View>
           {children}
         </Animated.View>
       </View>
     </Modal>
-  );
-}
-
-export function MonoText({ children, style }: { children: ReactNode; style?: StyleProp<TextStyle> }) {
-  const { theme } = useTheme();
-  return <Text style={[styles.mono, { color: theme.textSecondary }, style]}>{children}</Text>;
-}
-
-export function KeyValue({ label, value, mono = false }: { label: string; value: string; mono?: boolean }) {
-  const { theme } = useTheme();
-  return (
-    <View style={styles.keyValue}>
-      <Text style={[styles.keyValueLabel, { color: theme.textTertiary }]}>{label}</Text>
-      <Text
-        style={[styles.keyValueValue, { color: theme.text }, mono ? { fontFamily: monoFont, fontSize: 12 } : null]}
-        numberOfLines={2}
-      >
-        {value}
-      </Text>
-    </View>
   );
 }
 
@@ -863,53 +733,7 @@ export function AppMark({ size = 56 }: { size?: number }) {
 
 const styles = StyleSheet.create({
   screen: { flex: 1 },
-  header: {
-    flexDirection: "row",
-    alignItems: "flex-end",
-    gap: spacing.m,
-    paddingHorizontal: spacing.l,
-    paddingTop: spacing.s,
-    paddingBottom: spacing.m
-  },
-  headerText: { flex: 1, gap: 3 },
-  headerLeading: { marginBottom: spacing.s },
-  headerTitle: { ...typeScale.largeTitle, letterSpacing: -0.4 },
-  headerSubtitle: { ...typeScale.footnote },
   headerRight: { flexDirection: "row", alignItems: "center", gap: spacing.s },
-  navHeader: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: spacing.m,
-    paddingHorizontal: spacing.m,
-    paddingTop: spacing.s,
-    paddingBottom: spacing.s,
-    borderBottomWidth: StyleSheet.hairlineWidth
-  },
-  navBack: {
-    width: 34,
-    height: 34,
-    alignItems: "center",
-    justifyContent: "center",
-    borderRadius: radius.pill
-  },
-  navTitleWrap: { flex: 1, gap: 1 },
-  navTitle: { ...typeScale.headline },
-  navSubtitle: { ...typeScale.caption, fontWeight: "400" },
-  card: {
-    borderRadius: radius.l,
-    borderWidth: StyleSheet.hairlineWidth,
-    padding: spacing.l,
-    gap: spacing.m
-  },
-  cardFlush: { padding: 0, gap: 0, overflow: "hidden" },
-  sectionTitleRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-    gap: spacing.s
-  },
-  sectionTitleLeft: { flexDirection: "row", alignItems: "center", gap: spacing.s },
-  sectionTitle: { ...typeScale.footnote, fontWeight: "600" },
   button: {
     flexDirection: "row",
     alignItems: "center",
@@ -918,16 +742,14 @@ const styles = StyleSheet.create({
     borderRadius: radius.m,
     borderWidth: StyleSheet.hairlineWidth
   },
-  buttonLabel: { fontWeight: "600", letterSpacing: 0.1 },
+  buttonLabel: { fontWeight: "600", letterSpacing: 0.1, flexShrink: 1, textAlign: "center" },
   iconButton: {
-    width: 36,
-    height: 36,
+    width: 44,
+    height: 44,
     alignItems: "center",
     justifyContent: "center",
     borderRadius: radius.pill
   },
-  iconTile: { alignItems: "center", justifyContent: "center" },
-  divider: { height: StyleSheet.hairlineWidth, width: "100%" },
   field: { gap: spacing.xs },
   fieldIconWrap: { position: "relative" },
   fieldIcon: { position: "absolute", left: spacing.m, top: 0, bottom: 0, justifyContent: "center", zIndex: 1 },
@@ -979,16 +801,6 @@ const styles = StyleSheet.create({
   emptyTitle: { ...typeScale.headline },
   emptySubtitle: { ...typeScale.footnote, textAlign: "center", lineHeight: 19 },
   emptyAction: { marginTop: spacing.m },
-  row: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: spacing.m,
-    paddingHorizontal: spacing.l,
-    paddingVertical: spacing.m
-  },
-  rowText: { flex: 1, gap: 2 },
-  rowTitle: { ...typeScale.body, fontWeight: "500" },
-  rowSubtitle: { ...typeScale.caption, fontWeight: "400" },
   segmented: {
     flexDirection: "row",
     borderRadius: radius.m,
@@ -1015,14 +827,8 @@ const styles = StyleSheet.create({
     borderTopLeftRadius: radius.xl,
     borderTopRightRadius: radius.xl
   },
-  sheetGrabber: {
-    width: 38,
-    height: 5,
-    borderRadius: radius.pill,
-    alignSelf: "center",
-    marginTop: spacing.s
-  },
   sheetHeader: {
+    flexShrink: 0,
     flexDirection: "row",
     alignItems: "center",
     gap: spacing.s,
@@ -1031,10 +837,6 @@ const styles = StyleSheet.create({
     paddingBottom: spacing.s
   },
   sheetTitle: { flex: 1, ...typeScale.headline },
-  mono: { fontFamily: monoFont, fontSize: 12 },
-  keyValue: { gap: 3 },
-  keyValueLabel: { ...typeScale.caption, fontWeight: "400" },
-  keyValueValue: { ...typeScale.callout },
   typingDots: { flexDirection: "row", alignItems: "center", gap: 5, height: 18 },
   typingDot: { width: 6, height: 6, borderRadius: 3 }
 });

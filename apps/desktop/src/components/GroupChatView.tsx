@@ -1134,8 +1134,11 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
                   <button
                     type="button"
                     className={`inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-0.5 whitespace-nowrap transition-colors ${
-                      groupView === "messages" ? "bg-surface font-medium text-fg shadow-2xs" : "text-fg-muted hover:text-fg"
+                      groupView === "messages" ? "bg-surface font-medium text-fg" : "text-fg-muted hover:text-fg"
                     }`}
+                    aria-label="消息"
+                    aria-pressed={groupView === "messages"}
+                    title="消息"
                     onClick={() => setGroupView("messages")}
                   >
                     <MessageSquare size={11} />
@@ -1144,8 +1147,11 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
                   <button
                     type="button"
                     className={`inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-0.5 whitespace-nowrap transition-colors ${
-                      groupView === "visual" ? "bg-surface font-medium text-fg shadow-2xs" : "text-fg-muted hover:text-fg"
+                      groupView === "visual" ? "bg-surface font-medium text-fg" : "text-fg-muted hover:text-fg"
                     }`}
+                    aria-label="协作"
+                    aria-pressed={groupView === "visual"}
+                    title="协作"
                     onClick={() => setGroupView("visual")}
                   >
                     <LayoutGrid size={11} />
@@ -1154,8 +1160,11 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
                   <button
                     type="button"
                     className={`inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-0.5 whitespace-nowrap transition-colors ${
-                      groupView === "board" ? "bg-surface font-medium text-fg shadow-2xs" : "text-fg-muted hover:text-fg"
+                      groupView === "board" ? "bg-surface font-medium text-fg" : "text-fg-muted hover:text-fg"
                     }`}
+                    aria-label="任务板"
+                    aria-pressed={groupView === "board"}
+                    title="任务板"
                     onClick={() => setGroupView("board")}
                   >
                     <ListChecks size={11} />
@@ -1280,6 +1289,7 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
                 />
               ) : groupView === "board" ? (
                 <GroupBoardPanel
+                  key={active.id}
                   tasks={boardTasks}
                   bots={collab.bots}
                   disabled={disabled}
@@ -1534,7 +1544,9 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
                             ? "bg-surface text-fg shadow-2xs"
                             : "text-fg-muted hover:text-fg"
                         }`}
-                        title="任务板认领：每个目标 Bot 先从任务板认领一条任务（先到先得），再在独立 worktree 执行并向群里汇报"
+                        aria-label="发送方式：任务板认领"
+                        aria-pressed={sendMode === "board"}
+                        title="让 Bot 从任务板认领并汇报进展"
                         onClick={() => setSendMode("board")}
                       >
                         <ListChecks size={11} />

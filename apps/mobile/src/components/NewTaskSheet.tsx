@@ -1,25 +1,21 @@
 import { useRouter } from "expo-router";
-import { useCallback, useEffect, useState } from "react";
-import { ScrollView, StyleSheet, Switch, Text, View } from "react-native";
-import { Check, QrCode, Send } from "lucide-react-native";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { Keyboard, ScrollView, StyleSheet, Text, View } from "react-native";
+import { Check, ChevronDown, ChevronUp, Folder, QrCode, Send } from "lucide-react-native";
 import { ensureUploadedImages, type PickedImage } from "../lib/attachments";
 import { prefs } from "../lib/storage";
 import { useRemote } from "../state/remote";
 import { useTheme } from "../theme/ThemeProvider";
-import { pressScale, spacing, typeScale } from "../theme/tokens";
+import { spacing, typeScale } from "../theme/tokens";
 import { AttachmentPicker } from "./AttachmentPicker";
-import { FilterChips, SectionLabel } from "./ChatChrome";
+import { FilterChips, ListRow } from "./ChatChrome";
 import { TaskModelPicker } from "./TaskModelPicker";
-import { Banner, Button, Field, PressableScale, Sheet } from "./ui";
+import { Appear, Banner, Button, Field, PressableScale, Sheet, Toggle } from "./ui";
 
 const LAST_TASK_MODEL_PREF = "last-task-model-id";
 
-/** 发起新任务底部抽屉（对齐设计稿 09-new-task）：工作区单选、隔离模式、指令输入、附件与模型 */
 export function NewTaskSheet({
-  visible,
-  onClose,
-  initialWorkspace,
-  initialPrompt
+  visible, onClose, initialWorkspace, initialPrompt
 }: {
   visible: boolean;
   onClose: () => void;
@@ -29,67 +25,78 @@ export function NewTaskSheet({
   const router = useRouter();
   const { theme } = useTheme();
   const { active, peerOnline, projects, taskModels, capabilities, startTask, uploadAttachment } = useRemote();
-
   const [workspace, setWorkspace] = useState(initialWorkspace ?? "");
+  const [choosingWorkspace, setChoosingWorkspace] = useState(false);
   const [isolation, setIsolation] = useState<"local" | "worktree">("local");
   const [prompt, setPrompt] = useState(initialPrompt ?? "");
   const [taskModelId, setTaskModelId] = useState<string | null>(null);
   const [requirePlanApproval, setRequirePlanApproval] = useState(false);
   const [images, setImages] = useState<PickedImage[]>([]);
   const [busy, setBusy] = useState(false);
+  const dispatching = useRef(false);
   const [error, setError] = useState<string | null>(null);
+  const selected = projects.find((project) => project.path === workspace);
+  const taskControl = capabilities.includes("remote.task-control.v1");
+  const device = useRef(active?.pairingId);
+  device.current = active?.pairingId;
+  const modelChanged = useRef(false);
 
   useEffect(() => {
     if (!visible) return;
-    if (initialWorkspace) setWorkspace(initialWorkspace);
-    else if (!workspace && projects.length > 0) setWorkspace(projects[0].path);
+    setError(null);
+    setChoosingWorkspace(false);
+    setWorkspace(initialWorkspace ?? "");
     if (initialPrompt) setPrompt(initialPrompt);
-  }, [initialPrompt, initialWorkspace, projects, visible, workspace]);
+  }, [initialPrompt, initialWorkspace, visible]);
+
+  useEffect(() => {
+    if (visible && !workspace && projects[0]) setWorkspace(projects[0].path);
+  }, [visible, projects, workspace]);
+
+  useEffect(() => {
+    setWorkspace(initialWorkspace ?? "");
+    setImages([]);
+    setRequirePlanApproval(false);
+    setIsolation("local");
+  }, [active?.pairingId, initialWorkspace]);
 
   useEffect(() => {
     void prefs.get<string>(LAST_TASK_MODEL_PREF, "").then((saved) => {
-      if (saved) setTaskModelId(saved);
+      if (saved && !modelChanged.current) setTaskModelId(saved);
     });
   }, []);
 
-  useEffect(() => {
-    if (!taskModelId || taskModels.length === 0) return;
-    const current = taskModels.find((m) => m.id === taskModelId);
-    if (!current || !current.available) {
-      setTaskModelId(null);
-      void prefs.set(LAST_TASK_MODEL_PREF, "");
-    }
-  }, [taskModelId, taskModels]);
-
-  const chooseModel = useCallback((modelId: string | null) => {
-    setTaskModelId(modelId);
-    void prefs.set(LAST_TASK_MODEL_PREF, modelId ?? "");
+  const chooseModel = useCallback((id: string | null) => {
+    modelChanged.current = true;
+    setTaskModelId(id);
+    void prefs.set(LAST_TASK_MODEL_PREF, id ?? "");
   }, []);
+
+  useEffect(() => {
+    if (taskModelId && taskModels.length && !taskModels.some((model) => model.id === taskModelId && model.available)) {
+      chooseModel(null);
+    }
+  }, [chooseModel, taskModelId, taskModels]);
 
   const handleDispatch = async () => {
     const text = prompt.trim();
-    if (!text) return;
-    if (!workspace) {
-      setError("请先选择一个工作区");
-      return;
-    }
+    if (dispatching.current || !active || !peerOnline || !text || !selected) return;
+    dispatching.current = true;
     setBusy(true);
     setError(null);
     try {
       const attachmentIds = await ensureUploadedImages(images, uploadAttachment, (localId, attachment) => {
-        setImages((current) =>
-          current.map((img) =>
-            img.localId === localId ? { ...img, uploadState: "uploaded", attachment, error: undefined } : img
-          )
-        );
+        setImages((current) => current.map((image) => image.localId === localId
+          ? { ...image, uploadState: "uploaded", attachment, error: undefined } : image));
       });
+      if (device.current !== active.pairingId) throw new Error("已切换设备，请重新确认工作区。");
       const result = await startTask({
         prompt: text,
-        workspace,
+        workspace: selected.path,
         isolation,
         ...(taskModelId ? { modelChoice: { mode: "manual" as const, modelId: taskModelId } } : {}),
         attachmentIds,
-        requirePlanApproval
+        requirePlanApproval: taskControl && requirePlanApproval
       });
       setPrompt("");
       setImages([]);
@@ -99,125 +106,86 @@ export function NewTaskSheet({
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(false);
+      dispatching.current = false;
     }
   };
 
   return (
-    <Sheet visible={visible} onClose={onClose} title="发起新任务">
-      <ScrollView
-        contentContainerStyle={styles.body}
-        keyboardShouldPersistTaps="handled"
-        automaticallyAdjustKeyboardInsets
-      >
+    <Sheet visible={visible} onClose={onClose} dismissible={!busy} title="新建任务">
+      <ScrollView contentContainerStyle={styles.body} keyboardShouldPersistTaps="handled" keyboardDismissMode="on-drag">
         {!active ? (
           <View style={styles.notReady}>
-            <Text style={[styles.hint, { color: theme.textSecondary }]}>
-              请先配对并连接一台桌面端，然后即可远程派发任务。
-            </Text>
-            <Button
-              label="去扫码配对"
-              icon={QrCode}
-              onPress={() => {
-                onClose();
-                router.push("/pair");
-              }}
-            />
+            <Text style={[styles.hint, { color: theme.textSecondary }]}>连接电脑后，即可把任务交给桌面端。</Text>
+            <Button label="扫码配对" icon={QrCode} onPress={() => { onClose(); router.push("/pair"); }} />
           </View>
         ) : !peerOnline ? (
-          <Banner text="桌面端当前离线，上线后才能派发新任务。" tone="amber" />
+          <Banner text="电脑已离线，重新连接后可以继续。" tone="amber" />
         ) : (
           <>
-            <Text style={[styles.subtitle, { color: theme.textTertiary }]}>
-              在 {active.hostName} 上执行
-            </Text>
-
-            {error ? <Banner text={error} tone="red" onDismiss={() => setError(null)} /> : null}
-
-            <SectionLabel style={styles.firstSection}>工作区</SectionLabel>
-            {projects.length === 0 ? (
-              <Text style={[styles.hint, { color: theme.textTertiary }]}>桌面端还没有登记项目目录</Text>
-            ) : (
-              <View>
-                {projects.map((project) => {
-                  const selected = project.path === workspace;
-                  return (
-                    <PressableScale
-                      key={project.path}
-                      accessibilityLabel={project.name}
-                      onPress={() => setWorkspace(project.path)}
-                      scaleTo={pressScale.subtle}
-                      style={[
-                        styles.projectRow,
-                        { borderBottomColor: theme.border }
-                      ]}
-                    >
-                      <View style={styles.flex}>
-                        <Text
-                          style={[
-                            styles.projectName,
-                            { color: theme.text, fontWeight: selected ? "700" : "500" }
-                          ]}
-                          numberOfLines={1}
-                        >
-                          {project.name}
-                        </Text>
-                        <Text style={[styles.projectPath, { color: theme.textTertiary }]} numberOfLines={1}>
-                          {project.path}
-                        </Text>
-                      </View>
-                      {selected ? <Check size={18} color={theme.text} strokeWidth={2.3} /> : null}
-                    </PressableScale>
-                  );
-                })}
-              </View>
-            )}
-
-            <SectionLabel>执行方式</SectionLabel>
-            <FilterChips
-              options={[
-                { value: "local", label: "项目目录执行" },
-                { value: "worktree", label: "工作树隔离" }
-              ]}
-              value={isolation}
-              onChange={setIsolation}
-            />
-            <Text style={[styles.hint, { color: theme.textTertiary }]}>
-              {isolation === "local"
-                ? "直接在所选项目目录中执行，请确保当前工作区已保存。"
-                : "在独立 git worktree 分支中执行，完成后可预览 Diff 再决定是否应用。"}
-            </Text>
-
-            <SectionLabel>任务指令</SectionLabel>
+            <Text style={[styles.hint, { color: theme.textSecondary }]}>在 {active.hostName} 上执行</Text>
             <Field
+              accessibilityLabel="任务指令"
               value={prompt}
               onChangeText={setPrompt}
-              placeholder="例如：修复推送注册逻辑，并补充测试"
+              placeholder="希望电脑完成什么？"
               multiline
               maxLength={4000}
+              editable={!busy}
             />
-
             <AttachmentPicker images={images} onChange={setImages} disabled={busy} onError={setError} />
-
-            <TaskModelPicker models={taskModels} value={taskModelId} onChange={chooseModel} />
-
-            {capabilities.includes("remote.task-control.v1") ? (
-              <View style={styles.planRow}>
-                <View style={styles.flex}>
-                  <Text style={[styles.planTitle, { color: theme.text }]}>批准计划后再执行</Text>
-                  <Text style={[styles.hint, { color: theme.textTertiary }]}>
-                    计划生成后先暂停，确认后再运行专家节点
-                  </Text>
-                </View>
-                <Switch value={requirePlanApproval} onValueChange={setRequirePlanApproval} disabled={busy} />
+            {projects.length === 0 ? (
+              <Text style={[styles.hint, { color: theme.amber }]}>请先在电脑端添加项目目录。</Text>
+            ) : (
+              <>
+                <PressableScale
+                  accessibilityLabel={`选择工作区，${selected?.path ?? "未选择"}`}
+                  accessibilityState={{ expanded: choosingWorkspace }}
+                  onPress={() => { Keyboard.dismiss(); setChoosingWorkspace(!choosingWorkspace); }}
+                  disabled={busy}
+                  style={styles.row}
+                >
+                  <Folder size={18} color={theme.textSecondary} />
+                  <View style={styles.flex}>
+                    <Text style={[styles.name, { color: theme.text }]} numberOfLines={1}>{selected?.name ?? "选择工作区"}</Text>
+                    {selected ? <Text style={[styles.path, { color: theme.textSecondary }]}>{selected.path}</Text> : null}
+                  </View>
+                  {choosingWorkspace ? <ChevronUp size={16} color={theme.textSecondary} /> : <ChevronDown size={16} color={theme.textSecondary} />}
+                </PressableScale>
+                {choosingWorkspace ? (
+                  <Appear offset={4}>
+                    {projects.map((project) => (
+                      <ListRow key={project.path} title={project.name} subtitle={project.path}
+                        selected={project.path === workspace} disabled={busy}
+                        right={project.path === workspace ? <Check size={18} color={theme.text} /> : undefined}
+                        onPress={() => { setWorkspace(project.path); setChoosingWorkspace(false); }} />
+                    ))}
+                  </Appear>
+                ) : null}
+              </>
+            )}
+            <TaskModelPicker models={taskModels} value={taskModelId} onChange={chooseModel} disabled={busy} />
+            <FilterChips
+              options={[{ value: "local", label: "项目目录" }, { value: "worktree", label: "隔离工作树" }]}
+              value={isolation}
+              disabled={busy}
+              onChange={setIsolation}
+            />
+            <Text style={[styles.hint, { color: theme.textSecondary }]}>
+              {isolation === "local" ? "直接修改所选目录。请先保存当前工作。" : "在独立分支执行，完成后可查看差异再应用。"}
+            </Text>
+            {taskControl ? (
+              <View style={styles.row}>
+                <Text style={[styles.name, styles.flex, { color: theme.text }]}>先审批计划，再执行</Text>
+                <Toggle accessibilityLabel="先审批计划，再执行" value={requirePlanApproval} onValueChange={setRequirePlanApproval} disabled={busy} />
               </View>
             ) : null}
-
+            {error ? <Banner text={error} tone="red" onDismiss={() => setError(null)} /> : null}
             <Button
-              label={busy && images.some((i) => i.uploadState !== "uploaded") ? "上传并派发…" : "派发到桌面端"}
+              label={busy ? "正在派发…" : "派发任务"}
               size="lg"
               icon={Send}
               loading={busy}
-              disabled={!prompt.trim() || !workspace}
+              disabled={!prompt.trim() || !selected || images.some((image) => Boolean(image.error) || !image.base64)}
               onPress={() => void handleDispatch()}
             />
           </>
@@ -229,20 +197,10 @@ export function NewTaskSheet({
 
 const styles = StyleSheet.create({
   flex: { flex: 1 },
-  body: { paddingHorizontal: spacing.l, paddingBottom: spacing.xl, gap: spacing.s },
-  subtitle: { ...typeScale.footnote, marginTop: -spacing.xs },
-  firstSection: { marginTop: spacing.s },
+  body: { paddingHorizontal: spacing.l, paddingBottom: spacing.l, gap: spacing.s },
   notReady: { gap: spacing.m, paddingVertical: spacing.m },
-  hint: { ...typeScale.caption, fontWeight: "400", lineHeight: 18 },
-  projectRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: spacing.m,
-    paddingVertical: 12,
-    borderBottomWidth: StyleSheet.hairlineWidth
-  },
-  projectName: { ...typeScale.body },
-  projectPath: { ...typeScale.caption, fontWeight: "400", marginTop: 2 },
-  planRow: { flexDirection: "row", alignItems: "center", gap: spacing.m, paddingVertical: spacing.xs },
-  planTitle: { ...typeScale.callout, fontWeight: "600" }
+  hint: { ...typeScale.footnote },
+  row: { flexDirection: "row", alignItems: "center", gap: spacing.m, minHeight: 48, paddingVertical: spacing.xs },
+  name: { ...typeScale.body },
+  path: { ...typeScale.caption, fontWeight: "400", marginTop: 2 }
 });

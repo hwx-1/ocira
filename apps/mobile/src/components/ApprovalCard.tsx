@@ -1,76 +1,80 @@
-import { ScrollView, StyleSheet, Text, View } from "react-native";
+import { StyleSheet, Text, View } from "react-native";
 import { FileCode, ShieldCheck, Terminal } from "lucide-react-native";
 import { actionTypeLabel, formatRelativeTime } from "../lib/format";
 import type { PendingApproval } from "../lib/types";
 import { useTheme } from "../theme/ThemeProvider";
-import { monoFont, radius, spacing, typeScale } from "../theme/tokens";
+import { monoFont, spacing, typeScale } from "../theme/tokens";
 import { DiffView } from "./DiffView";
-import { Button, IconTile, Pill } from "./ui";
+import { PlanSteps } from "./PlanReviewCard";
+import { Button } from "./ui";
 
-/** 待审批卡片：摘要 + 命令 / 文件路径 / 补丁预览 + 允许 / 拒绝 */
+/** A flat decision row. Command, path and diff stay visible before either action. */
 export function ApprovalCard({
-  approval,
-  busy,
-  onResolve,
-  resolved
+  approval, busy, onResolve, resolved, readOnly
 }: {
   approval: PendingApproval;
   busy?: boolean;
   onResolve: (approved: boolean, feedback?: string) => void;
   resolved?: { approved: boolean; feedback?: string; auto?: boolean; expired?: boolean } | null;
+  readOnly?: boolean;
 }) {
   const { theme } = useTheme();
+  const payload = approval.payload;
+  const status = resolved
+    ? resolved.expired ? "expired" : resolved.approved ? "approved" : "rejected"
+    : approval.status ?? "pending";
+  const pending = status === "pending";
+  const label = pending ? (readOnly ? "待审批 · 只读" : "待审批") : status === "expired" ? "已失效" : status === "approved" ? "已允许" : "已拒绝";
+  const tint = pending ? theme.amber : status === "approved" ? theme.green : theme.textSecondary;
+  const action = approval.actionType === "plan.review" ? "执行计划" : actionTypeLabel(approval.actionType);
+  const context = [
+    payload?.frontApp,
+    payload?.rootPath || payload?.rootName,
+    payload?.keys,
+    typeof payload?.x === "number" && typeof payload.y === "number" ? `坐标 ${payload.x}, ${payload.y}` : null,
+    payload?.direction ? `${payload.direction === "down" ? "向下" : "向上"}滚动 ${payload.amount ?? ""}` : null
+  ].filter(Boolean).join(" · ");
   return (
-    <View style={[styles.container, { backgroundColor: theme.bg, borderColor: theme.amberBorder }]}>
+    <View style={styles.container}>
       <View style={styles.header}>
-        <IconTile icon={ShieldCheck} tone="amber" size={32} />
+        <ShieldCheck size={19} color={tint} strokeWidth={2} />
         <View style={styles.headerText}>
-          <Text style={[styles.actionTitle, { color: theme.text }]} numberOfLines={1}>
-            {actionTypeLabel(approval.actionType)}
-          </Text>
-          <Text style={[styles.actionMeta, { color: theme.textTertiary }]}>
-            {formatRelativeTime(approval.createdAt) || "刚刚"}
-          </Text>
+          <Text style={[styles.actionTitle, { color: theme.text }]}>{action}</Text>
+          {approval.createdAt > 1e12 ? (
+            <Text style={[styles.actionMeta, { color: theme.textSecondary }]}>{formatRelativeTime(approval.createdAt)}</Text>
+          ) : null}
         </View>
-        <Pill
-          label={resolved ? (resolved.expired ? "已失效" : resolved.approved ? "已允许" : "已拒绝") : "待审批"}
-          tone={resolved ? (resolved.approved ? "green" : "neutral") : "amber"}
-          dot={!resolved}
-        />
+        <Text style={[styles.status, { color: tint }]}>{resolved?.auto ? "自动 · " : ""}{label}</Text>
       </View>
-
-      <Text style={[styles.summary, { color: theme.text }]}>{approval.summary}</Text>
-
-      {approval.payload?.command ? (
-        <View style={[styles.block, { backgroundColor: theme.bgSubtle, borderColor: theme.border }]}>
-          <Terminal size={13} color={theme.textTertiary} strokeWidth={2} />
-          <ScrollView horizontal showsHorizontalScrollIndicator={false}>
-            <Text style={[styles.commandText, { color: theme.text }]}>{approval.payload.command}</Text>
-          </ScrollView>
+      {approval.summary && approval.summary !== payload?.plan?.goalSummary ? (
+        <Text selectable style={[styles.summary, { color: theme.text }]}>{approval.summary}</Text>
+      ) : null}
+      {context ? <Text selectable style={[styles.summary, { color: theme.textSecondary }]}>{context}</Text> : null}
+      {payload?.reason && payload.reason !== approval.summary ? (
+        <Text selectable style={[styles.summary, { color: theme.textSecondary }]}>{payload.reason}</Text>
+      ) : null}
+      {payload?.text ? <Text selectable style={[styles.commandText, { color: theme.text }]}>{payload.text}</Text> : null}
+      {payload?.command ? (
+        <View style={styles.commandRow}>
+          <Terminal size={16} color={theme.textSecondary} strokeWidth={2} />
+          <Text selectable style={[styles.commandText, styles.grow, { color: theme.text }]}>{payload.command}</Text>
         </View>
       ) : null}
-
-      {approval.payload?.filePath ? (
-        <View style={styles.fileRow}>
-          <FileCode size={13} color={theme.textTertiary} strokeWidth={2} />
-          <Text style={[styles.filePath, { color: theme.textSecondary }]} numberOfLines={2}>
-            {approval.payload.filePath}
-          </Text>
+      {payload?.filePath ? (
+        <View style={styles.commandRow}>
+          <FileCode size={16} color={theme.textSecondary} strokeWidth={2} />
+          <Text selectable style={[styles.commandText, styles.grow, { color: theme.textSecondary }]}>{payload.filePath}</Text>
         </View>
       ) : null}
-
-      {approval.payload?.unifiedDiff ? <DiffView diff={approval.payload.unifiedDiff} /> : null}
-
+      {payload?.unifiedDiff ? <DiffView diff={payload.unifiedDiff} /> : null}
+      {payload?.plan ? <PlanSteps plan={payload.plan} /> : null}
       {resolved?.feedback ? (
-        <Text style={[styles.feedback, { color: theme.textSecondary, backgroundColor: theme.bgSubtle }]}>
-          审阅意见：{resolved.feedback}
-        </Text>
+        <Text style={[styles.summary, { color: theme.textSecondary }]}>审阅意见：{resolved.feedback}</Text>
       ) : null}
-
-      {!resolved ? (
+      {pending && !readOnly ? (
         <View style={styles.actions}>
-          <Button label="允许" variant="success" size="md" onPress={() => onResolve(true)} disabled={busy} style={styles.actionButton} />
-          <Button label="拒绝" variant="secondary" size="md" onPress={() => onResolve(false)} disabled={busy} style={styles.actionButton} />
+          <Button label="拒绝" accessibilityLabel={`拒绝：${action}`} variant="secondary" onPress={() => onResolve(false)} disabled={busy} style={styles.grow} />
+          <Button label="允许" accessibilityLabel={`允许：${action}`} onPress={() => onResolve(true)} disabled={busy} style={styles.grow} />
         </View>
       ) : null}
     </View>
@@ -78,30 +82,15 @@ export function ApprovalCard({
 }
 
 const styles = StyleSheet.create({
-  container: {
-    borderRadius: radius.l,
-    borderWidth: StyleSheet.hairlineWidth,
-    padding: spacing.m,
-    gap: spacing.s
-  },
+  container: { paddingVertical: spacing.m, gap: spacing.s },
+  grow: { flex: 1 },
   header: { flexDirection: "row", alignItems: "center", gap: spacing.s },
   headerText: { flex: 1, gap: 1 },
-  actionTitle: { ...typeScale.callout, fontWeight: "600" },
+  actionTitle: { ...typeScale.body, fontWeight: "600" },
   actionMeta: { ...typeScale.caption, fontWeight: "400" },
-  summary: { ...typeScale.callout, lineHeight: 20 },
-  block: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: spacing.s,
-    borderRadius: radius.s,
-    borderWidth: StyleSheet.hairlineWidth,
-    paddingHorizontal: spacing.s,
-    paddingVertical: 8
-  },
-  commandText: { fontFamily: monoFont, fontSize: 12, lineHeight: 17 },
-  fileRow: { flexDirection: "row", alignItems: "center", gap: 6 },
-  filePath: { flex: 1, fontSize: 12 },
-  actions: { flexDirection: "row", gap: spacing.s, marginTop: spacing.xs },
-  actionButton: { flex: 1 },
-  feedback: { ...typeScale.footnote, lineHeight: 18, borderRadius: radius.s, padding: spacing.s }
+  status: { ...typeScale.footnote, fontWeight: "600" },
+  summary: { ...typeScale.callout },
+  commandRow: { flexDirection: "row", alignItems: "flex-start", gap: spacing.s },
+  commandText: { fontFamily: monoFont, fontSize: 13, lineHeight: 19 },
+  actions: { flexDirection: "row", gap: spacing.s, marginTop: spacing.xs }
 });

@@ -1,389 +1,350 @@
-import { useEffect, useState, type ReactNode } from "react";
-import { KeyboardAvoidingView, Platform, ScrollView, StyleSheet, Text, View } from "react-native";
+import { useEffect, useRef, useState } from "react";
+import { ActivityIndicator, AppState, Keyboard, ScrollView, StyleSheet, Text, View } from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
+import { openBrowserAsync } from "expo-web-browser";
 import { Globe, KeyRound, Mail } from "lucide-react-native";
 import { GitHubIcon, GoogleIcon } from "@/components/BrandIcons";
-import { GlassBackdrop } from "@/components/GlassBackdrop";
-import { AppMark, Appear, Banner, Button, Field, PressableScale, Screen } from "@/components/ui";
+import { AppMark, Appear, Button, Field, PressableScale, Screen, Sheet } from "@/components/ui";
 import type { OAuthProvider } from "@/lib/cloud-api";
+import { loginCodeTicket, loginDigits, loginEmail, retrySeconds, type LoginCodeTicket } from "@/lib/login-flow";
+import { CLOUD_ERRORS } from "@/lib/types";
 import { useSession } from "@/state/session";
 import { useTheme } from "@/theme/ThemeProvider";
-import { pressScale, radius, shadow, spacing, typeScale } from "@/theme/tokens";
+import { spacing, typeScale } from "@/theme/tokens";
 
-const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-const RESEND_COOLDOWN_SECONDS = 60;
-
-const PROVIDERS: Array<{ id: OAuthProvider; label: string }> = [
-  { id: "google", label: "使用 Google 账户继续" },
-  { id: "github", label: "使用 GitHub 账户继续" }
+const PROVIDERS: { id: OAuthProvider; name: string }[] = [
+  { id: "google", name: "Google" },
+  { id: "github", name: "GitHub" }
 ];
 
-/** 第三方登录按钮：图标 + 文案居中，图标用各家的品牌图形 */
-function MethodButton({
-  icon,
-  label,
-  onPress,
-  disabled
-}: {
-  icon: ReactNode;
-  label: string;
-  onPress: () => void;
-  disabled?: boolean;
-}) {
-  const { theme } = useTheme();
-  const dark = theme.mode === "dark";
-  return (
-    <PressableScale
-      accessibilityLabel={label}
-      onPress={onPress}
-      disabled={disabled}
-      scaleTo={pressScale.subtle}
-      style={[
-        styles.methodBtn,
-        {
-          backgroundColor: dark ? "rgba(255,255,255,0.07)" : "rgba(255,255,255,0.7)",
-          borderColor: dark ? "rgba(255,255,255,0.14)" : "rgba(13,13,13,0.12)",
-          opacity: disabled ? 0.45 : 1
-        }
-      ]}
-    >
-      {icon}
-      <Text style={[styles.methodLabel, { color: theme.text }]} numberOfLines={1}>
-        {label}
-      </Text>
-    </PressableScale>
-  );
+type Panel = "email" | "code" | "server";
+type Action = OAuthProvider | "send" | "verify" | "server" | "terms" | "privacy";
+
+function useCooldown(ticket: LoginCodeTicket | null, email: string, visible: boolean) {
+  const [now, setNow] = useState(Date.now);
+  const remaining = retrySeconds(ticket, email, now);
+  const running = visible && remaining > 0;
+  useEffect(() => {
+    if (!running) return;
+    const tick = () => setNow(Date.now());
+    tick();
+    const interval = setInterval(tick, 1000);
+    const subscription = AppState.addEventListener("change", (state) => {
+      if (state === "active") tick();
+    });
+    return () => {
+      clearInterval(interval);
+      subscription.remove();
+    };
+  }, [ticket, running]);
+  return remaining;
 }
 
 export default function LoginScreen() {
   const { theme } = useTheme();
+  const insets = useSafeAreaInsets();
   const { sendCode, login, loginWithProvider, api } = useSession();
-
+  const [panel, setPanel] = useState<Panel>("email");
+  const [visible, setVisible] = useState(false);
   const [email, setEmail] = useState("");
   const [code, setCode] = useState("");
-  const [step, setStep] = useState<"email" | "code">("email");
-  const [busy, setBusy] = useState(false);
+  const [ticket, setTicket] = useState<LoginCodeTicket | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [cooldown, setCooldown] = useState(0);
+  const [pending, setPending] = useState<Action | null>(null);
+  const locked = useRef(false);
   const [serverUrl, setServerUrl] = useState(() => api.getServerUrl());
-  const [serverOpen, setServerOpen] = useState(false);
   const [serverDraft, setServerDraft] = useState("");
-  const [serverError, setServerError] = useState<string | null>(null);
   const [providers, setProviders] = useState<OAuthProvider[]>([]);
+  const cooldown = useCooldown(ticket, email, visible && panel !== "server");
+  const busy = pending !== null;
 
-  const dark = theme.mode === "dark";
-  const screenBg = dark ? "#14161a" : "#f3f5fb";
-  const cardBg = dark ? "rgba(255,255,255,0.07)" : "rgba(255,255,255,0.58)";
-  const cardBorder = dark ? "rgba(255,255,255,0.12)" : "rgba(255,255,255,0.75)";
-  const fieldBg = dark ? "rgba(255,255,255,0.06)" : "rgba(255,255,255,0.72)";
-  const fieldBorder = dark ? "rgba(255,255,255,0.14)" : "rgba(13,13,13,0.14)";
-  const fieldStyle = { backgroundColor: fieldBg, borderColor: fieldBorder };
-
-  // 云端配置了哪些第三方登录就展示哪些（未配置时不占位）
   useEffect(() => {
     let alive = true;
-    void api
-      .oauthProviders()
-      .then((list) => {
-        if (alive) setProviders(list.filter((item) => item.configured).map((item) => item.id));
-      })
-      .catch(() => undefined);
-    return () => {
-      alive = false;
-    };
+    void api.oauthProviders().then((list) => {
+      if (alive) setProviders(list.filter((item) => item.configured).map((item) => item.id));
+    }).catch(() => undefined);
+    return () => { alive = false; };
   }, [api, serverUrl]);
 
-  useEffect(() => {
-    if (cooldown <= 0) return;
-    const timer = setTimeout(() => setCooldown((value) => value - 1), 1000);
-    return () => clearTimeout(timer);
-  }, [cooldown]);
-
-  const handleSendCode = async () => {
-    const target = email.trim();
-    if (!EMAIL_PATTERN.test(target)) {
-      setError("请输入正确的邮箱地址");
-      return;
-    }
-    setBusy(true);
+  // Keyboard submit and a tap can arrive before React commits the disabled state.
+  const run = async (action: Action, task: () => Promise<void>) => {
+    if (locked.current) return;
+    locked.current = true;
+    setPending(action);
     setError(null);
     try {
-      await sendCode(target);
-      setStep("code");
-      setCooldown(RESEND_COOLDOWN_SECONDS);
+      await task();
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      const message = err instanceof Error ? err.message : "操作失败，请重试";
+      if (message !== "已取消授权") setError(message);
     } finally {
-      setBusy(false);
+      locked.current = false;
+      setPending(null);
     }
   };
 
-  const handleProvider = async (provider: OAuthProvider) => {
-    setBusy(true);
+  const open = (next: Panel) => {
+    if (locked.current) return;
+    if (next === "server") setServerDraft(api.getServerUrl());
+    setCode("");
     setError(null);
-    try {
-      await loginWithProvider(provider);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
-    }
+    setPanel(next);
+    setVisible(true);
   };
 
-  const handleSaveServer = async () => {
-    if (busy) return;
-    const before = api.getServerUrl();
-    const ok = await api.setServerUrl(serverDraft);
-    if (!ok) {
-      setServerError("地址需以 http:// 或 https:// 开头");
+  const close = () => {
+    Keyboard.dismiss();
+    setVisible(false);
+    setError(null);
+    setCode("");
+  };
+
+  const requestCode = () => {
+    const target = loginEmail(email);
+    if (!target) {
+      setError("请输入有效的邮箱地址");
       return;
     }
-    const next = api.getServerUrl();
-    if (next !== before) {
-      setProviders([]);
+    if (retrySeconds(ticket, target) > 0) {
+      if (panel === "email") open("code");
+      return;
+    }
+    void run("send", async () => {
+      try {
+        await sendCode(target);
+      } catch (err) {
+        // A code may already be in the inbox after a restart or lost response.
+        if (!(err && typeof err === "object" && "code" in err && err.code === CLOUD_ERRORS.RATE_LIMITED)) throw err;
+        setError("请使用上一封邮件中的验证码，或稍后重新发送。");
+      }
+      setEmail(target);
+      setTicket(loginCodeTicket(target));
       setCode("");
-      setStep("email");
-      setCooldown(0);
-      setServerUrl(next);
-    }
-    setServerError(null);
-    setError(null);
-    setServerOpen(false);
+      setPanel("code");
+    });
   };
 
-  const handleLogin = async () => {
-    const target = code.trim();
-    if (!/^\d{6}$/.test(target)) {
-      setError("请输入 6 位数字验证码");
+  const verify = () => {
+    if (!ticket || code.length !== 6) {
+      setError("请输入 6 位验证码");
       return;
     }
-    setBusy(true);
-    setError(null);
-    try {
-      await login(email.trim(), target);
-      // 登录成功后由根布局的登录门禁自动切回主界面
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
-    }
+    void run("verify", async () => {
+      await login(ticket.email, code);
+      // The root auth gate also handles a pending notification after login.
+      close();
+    });
   };
 
-  const visibleProviders = PROVIDERS.filter((provider) => providers.includes(provider.id));
+  const saveServer = () => {
+    void run("server", async () => {
+      if (!(await api.setServerUrl(serverDraft))) {
+        setError("地址需以 http:// 或 https:// 开头");
+        return;
+      }
+      const next = api.getServerUrl();
+      if (next !== serverUrl) {
+        setProviders([]);
+        setTicket(null);
+        setServerUrl(next);
+      }
+      close();
+    });
+  };
+
+  const showPolicy = (page: "terms" | "privacy") => {
+    void run(page, async () => {
+      await openBrowserAsync(`https://app.hwxzi.top/${page}`);
+    });
+  };
+
+  const configured = PROVIDERS.filter(({ id }) => providers.includes(id));
+  const resume = ticket && ticket.email === loginEmail(email);
+  const title = panel === "server" ? "服务器地址" : panel === "code" ? "输入验证码" : "邮箱登录";
 
   return (
-    <Screen style={{ backgroundColor: screenBg }}>
-      <GlassBackdrop />
-      <KeyboardAvoidingView style={styles.flex} behavior={Platform.OS === "ios" ? "padding" : undefined}>
-        <ScrollView contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
-          <Appear style={styles.cardWrap}>
-            <View style={[styles.glassCard, { backgroundColor: cardBg, borderColor: cardBorder }, shadow("floating", theme)]}>
-              <View style={styles.hero}>
-                <AppMark size={52} />
-                <Text style={[styles.title, { color: theme.text }]}>
-                  {step === "code" ? "输入验证码" : "登录 ocira"}
-                </Text>
-                <Text style={[styles.subtitle, { color: theme.textSecondary }]}>
-                  {step === "code" ? `验证码已发送至 ${email.trim()}` : "一个账号通 Web、桌面端与手机端"}
-                </Text>
-              </View>
+    <Screen>
+      <ScrollView
+        contentContainerStyle={[styles.page, { paddingBottom: Math.max(insets.bottom, spacing.l) }]}
+        showsVerticalScrollIndicator={false}
+      >
+        <Appear style={styles.main} offset={8}>
+          <View style={styles.identity}>
+            <AppMark size={72} />
+            <Text accessibilityRole="header" style={[styles.title, { color: theme.text }]}>登录 Ocira</Text>
+            <Text style={[styles.subtitle, { color: theme.textSecondary }]}>在手机上继续桌面端的对话和任务。</Text>
+          </View>
 
-              {error ? <Banner text={error} tone="red" onDismiss={() => setError(null)} /> : null}
-
-              <Appear key={step} offset={6}>
-                {step === "email" ? (
-                  <View style={styles.stepBody}>
-                    <Field
-                      label="邮箱地址"
-                      icon={Mail}
-                      value={email}
-                      onChangeText={setEmail}
-                      placeholder="you@example.com"
-                      autoCapitalize="none"
-                      autoCorrect={false}
-                      keyboardType="email-address"
-                      textContentType="emailAddress"
-                      returnKeyType="send"
-                      onSubmitEditing={() => void handleSendCode()}
-                      style={fieldStyle}
-                    />
-                    <Button
-                      label="继续"
-                      size="lg"
-                      onPress={() => void handleSendCode()}
-                      loading={busy}
-                      disabled={!email.trim()}
-                    />
-
-                    {visibleProviders.length > 0 ? (
-                      <>
-                        <View style={styles.dividerRow}>
-                          <View style={[styles.dividerLine, { backgroundColor: theme.border }]} />
-                          <Text style={[styles.dividerText, { color: theme.textTertiary }]}>或</Text>
-                          <View style={[styles.dividerLine, { backgroundColor: theme.border }]} />
-                        </View>
-                        <View style={styles.methodList}>
-                          {visibleProviders.map((provider) => (
-                            <MethodButton
-                              key={provider.id}
-                              label={provider.label}
-                              disabled={busy}
-                              onPress={() => void handleProvider(provider.id)}
-                              icon={
-                                provider.id === "google" ? (
-                                  <GoogleIcon size={20} />
-                                ) : (
-                                  <GitHubIcon size={20} color={theme.text} />
-                                )
-                              }
-                            />
-                          ))}
-                        </View>
-                      </>
-                    ) : null}
-                  </View>
-                ) : (
-                  <View style={styles.stepBody}>
-                    <Field
-                      label="验证码"
-                      icon={KeyRound}
-                      value={code}
-                      onChangeText={setCode}
-                      placeholder="6 位数字"
-                      keyboardType="number-pad"
-                      maxLength={6}
-                      autoFocus
-                      returnKeyType="go"
-                      onSubmitEditing={() => void handleLogin()}
-                      style={fieldStyle}
-                    />
-                    <Button
-                      label="登录"
-                      size="lg"
-                      onPress={() => void handleLogin()}
-                      loading={busy}
-                      disabled={code.trim().length < 6}
-                    />
-                    <Text style={[styles.hint, { color: theme.textTertiary }]}>
-                      没收到邮件？先看看垃圾邮件 / 推广邮件；仍没有可 1 分钟后重新发送。
-                    </Text>
-                    <View style={styles.secondaryActions}>
-                      <Button
-                        label={cooldown > 0 ? `重新发送（${cooldown}s）` : "重新发送"}
-                        variant="ghost"
-                        size="sm"
-                        onPress={() => void handleSendCode()}
-                        disabled={busy || cooldown > 0}
-                      />
-                      <Button
-                        label="更换邮箱"
-                        variant="ghost"
-                        size="sm"
-                        onPress={() => {
-                          setStep("email");
-                          setCode("");
-                          setError(null);
-                        }}
-                        disabled={busy}
-                      />
-                    </View>
-                  </View>
-                )}
+          <View style={styles.methods}>
+            <Button
+              size="lg"
+              icon={Mail}
+              label={resume ? "继续邮箱验证" : "使用邮箱继续"}
+              onPress={() => open(resume ? "code" : "email")}
+              disabled={busy}
+            />
+            {configured.length > 0 ? (
+              <Appear style={styles.row} offset={4}>
+                {configured.map(({ id, name }) => (
+                  <PressableScale
+                    key={id}
+                    accessibilityLabel={`使用 ${name} 登录`}
+                    accessibilityState={{ busy: pending === id, disabled: busy }}
+                    disabled={busy}
+                    onPress={() => void run(id, () => loginWithProvider(id))}
+                    style={[styles.provider, { opacity: busy && pending !== id ? 0.45 : 1 }]}
+                  >
+                    {pending === id ? <ActivityIndicator color={theme.text} /> : id === "google" ? (
+                      <GoogleIcon size={19} />
+                    ) : <GitHubIcon size={19} color={theme.text} />}
+                    <Text style={[styles.providerName, { color: theme.text }]}>{name}</Text>
+                  </PressableScale>
+                ))}
               </Appear>
+            ) : null}
+            {!visible && error ? (
+              <Text accessibilityRole="alert" style={[styles.subtitle, { color: theme.red }]}>{error}</Text>
+            ) : null}
+          </View>
+        </Appear>
 
-              <Text style={[styles.legalFoot, { color: theme.textSecondary }]}>
-                继续即表示同意《服务条款》与《隐私政策》
-              </Text>
-            </View>
-          </Appear>
-
+        <View style={styles.footer}>
           {__DEV__ ? (
-            <View style={styles.serverBlock}>
-              <PressableScale
-                accessibilityLabel="修改服务器地址"
-                onPress={() => {
-                  setServerDraft(api.getServerUrl());
-                  setServerError(null);
-                  setServerOpen((open) => !open);
-                }}
-                scaleTo={pressScale.subtle}
-                style={styles.serverRow}
-              >
-                <Globe size={14} color={theme.textTertiary} />
-                <Text style={[styles.serverText, { color: theme.textSecondary }]} numberOfLines={1}>
-                  服务器 {api.getServerUrl()}
-                </Text>
-                <Text style={[styles.serverAction, { color: theme.text }]}>{serverOpen ? "收起" : "修改"}</Text>
-              </PressableScale>
-
-              {serverOpen ? (
-                <View style={styles.serverForm}>
-                  <Field
-                    label="服务器地址"
-                    value={serverDraft}
-                    onChangeText={setServerDraft}
-                    placeholder="https://relay.example.com"
-                    autoCapitalize="none"
-                    autoCorrect={false}
-                    keyboardType="url"
-                    error={serverError}
-                    hint="仅开发调试可见；正式包固定使用云端网关"
-                    style={fieldStyle}
-                  />
-                  <Button label="保存" size="sm" onPress={() => void handleSaveServer()} />
-                </View>
-              ) : null}
-            </View>
+            <PressableScale
+              accessibilityLabel={`修改服务器地址，当前为 ${serverUrl}`}
+              onPress={() => open("server")}
+              disabled={busy}
+              style={styles.server}
+            >
+              <Globe size={15} color={theme.textSecondary} />
+              <Text style={[styles.serverUrl, { color: theme.textSecondary }]} numberOfLines={1}>{serverUrl}</Text>
+            </PressableScale>
           ) : null}
+          <View style={styles.consent}>
+            <Text style={[styles.legal, { color: theme.textSecondary }]}>继续即表示同意</Text>
+            <PressableScale accessibilityRole="link" disabled={busy} onPress={() => showPolicy("terms")} style={styles.link}>
+              <Text style={[styles.legal, { color: theme.text }]}>服务条款</Text>
+            </PressableScale>
+            <Text style={[styles.legal, { color: theme.textSecondary }]}>和</Text>
+            <PressableScale accessibilityRole="link" disabled={busy} onPress={() => showPolicy("privacy")} style={styles.link}>
+              <Text style={[styles.legal, { color: theme.text }]}>隐私政策</Text>
+            </PressableScale>
+          </View>
+        </View>
+      </ScrollView>
+
+      <Sheet visible={visible} dismissible={!busy} onClose={() => { if (!locked.current) close(); }} title={title}>
+        <ScrollView keyboardShouldPersistTaps="handled" keyboardDismissMode="on-drag" contentContainerStyle={styles.sheet}>
+          <Appear key={panel} offset={4} style={styles.step}>
+            {panel === "code" ? (
+              <>
+                <Text accessibilityLiveRegion="polite" style={[styles.detail, { color: theme.textSecondary }]}>
+                  验证码已发至 {ticket?.email}
+                </Text>
+                <Field
+                  accessibilityLabel="邮箱验证码"
+                  icon={KeyRound}
+                  autoFocus
+                  textContentType="oneTimeCode"
+                  autoComplete="one-time-code"
+                  keyboardType="number-pad"
+                  returnKeyType="go"
+                  autoCorrect={false}
+                  placeholder="6 位数字"
+                  value={code}
+                  editable={!busy}
+                  onChangeText={(value) => { setError(null); setCode(loginDigits(value)); }}
+                  onSubmitEditing={verify}
+                  error={error}
+                  style={styles.code}
+                />
+                <Button label="登录" size="lg" onPress={verify} disabled={code.length !== 6 || pending === "send"} loading={pending === "verify"} />
+                <View style={styles.codeActions}>
+                  <Button label="更换邮箱" variant="ghost" onPress={() => open("email")} disabled={busy} />
+                  <Button
+                    label={cooldown > 0 ? `${cooldown} 秒后重发` : "重新发送"}
+                    variant="ghost"
+                    loading={pending === "send"}
+                    disabled={cooldown > 0 || pending === "verify"}
+                    onPress={requestCode}
+                  />
+                </View>
+              </>
+            ) : panel === "email" ? (
+              <>
+                <Text style={[styles.detail, { color: theme.textSecondary }]}>首次验证会自动创建账号，无需密码。</Text>
+                <Field
+                  accessibilityLabel="邮箱地址"
+                  icon={Mail}
+                  autoFocus
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  keyboardType="email-address"
+                  textContentType="emailAddress"
+                  autoComplete="email"
+                  returnKeyType="send"
+                  placeholder="you@example.com"
+                  value={email}
+                  editable={!busy}
+                  onChangeText={(value) => { setError(null); setEmail(value); }}
+                  onSubmitEditing={requestCode}
+                  error={error}
+                />
+                <Button
+                  label={cooldown > 0 ? "输入已收到的验证码" : "发送验证码"}
+                  size="lg"
+                  disabled={!email.trim()}
+                  loading={pending === "send"}
+                  onPress={requestCode}
+                />
+              </>
+            ) : __DEV__ ? (
+              <>
+                <Field
+                  accessibilityLabel="服务器地址"
+                  icon={Globe}
+                  autoFocus
+                  keyboardType="url"
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  returnKeyType="done"
+                  placeholder="https://relay.example.com"
+                  value={serverDraft}
+                  editable={!busy}
+                  onChangeText={(value) => { setError(null); setServerDraft(value); }}
+                  onSubmitEditing={saveServer}
+                  hint="仅限开发调试，切换服务器后需重新验证。"
+                  error={error}
+                />
+                <Button label="保存" onPress={saveServer} disabled={!serverDraft.trim()} loading={pending === "server"} />
+              </>
+            ) : null}
+          </Appear>
         </ScrollView>
-      </KeyboardAvoidingView>
+      </Sheet>
     </Screen>
   );
 }
 
 const styles = StyleSheet.create({
-  flex: { flex: 1 },
-  content: {
-    paddingHorizontal: spacing.l,
-    paddingTop: spacing.m,
-    paddingBottom: spacing.xxl,
-    gap: spacing.m,
-    flexGrow: 1,
-    justifyContent: "center"
-  },
-  cardWrap: { width: "100%" },
-  glassCard: {
-    borderRadius: 28,
-    borderWidth: StyleSheet.hairlineWidth,
-    paddingTop: 22,
-    paddingHorizontal: 20,
-    paddingBottom: 16,
-    gap: spacing.m
-  },
-  hero: { alignItems: "center", gap: spacing.s, paddingBottom: spacing.xs },
-  title: { fontSize: 24, lineHeight: 30, fontWeight: "700", marginTop: spacing.xs },
-  subtitle: { ...typeScale.footnote, textAlign: "center" },
-  stepBody: { gap: spacing.m },
-  dividerRow: { flexDirection: "row", alignItems: "center", gap: spacing.m },
-  dividerLine: { flex: 1, height: StyleSheet.hairlineWidth },
-  dividerText: { ...typeScale.footnote },
-  methodList: { gap: spacing.s },
-  methodBtn: {
-    minHeight: 48,
-    borderRadius: radius.m + 2,
-    borderWidth: StyleSheet.hairlineWidth,
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "center",
-    gap: 10,
-    paddingHorizontal: spacing.m
-  },
-  methodLabel: { ...typeScale.body, fontWeight: "500" },
-  hint: { ...typeScale.footnote, lineHeight: 19 },
-  secondaryActions: { flexDirection: "row", justifyContent: "space-between" },
-  legalFoot: { ...typeScale.caption, fontWeight: "400", textAlign: "center" },
-  serverBlock: { gap: spacing.s, paddingHorizontal: spacing.xs },
-  serverRow: { flexDirection: "row", alignItems: "center", justifyContent: "center", gap: spacing.s },
-  serverText: { ...typeScale.footnote, flexShrink: 1 },
-  serverAction: { ...typeScale.caption, fontWeight: "600" },
-  serverForm: { gap: spacing.s }
+  page: { flexGrow: 1, alignItems: "center", paddingHorizontal: spacing.xl, paddingTop: spacing.xl },
+  main: { flexGrow: 1, width: "100%", maxWidth: 400, justifyContent: "center", gap: 44, paddingVertical: spacing.xxl },
+  identity: { alignItems: "center", gap: spacing.s },
+  title: { ...typeScale.largeTitle, marginTop: spacing.m, textAlign: "center" },
+  subtitle: { ...typeScale.callout, textAlign: "center" },
+  methods: { gap: spacing.m },
+  row: { flexDirection: "row", justifyContent: "center", flexWrap: "wrap", columnGap: spacing.l },
+  provider: { minHeight: 48, flexDirection: "row", alignItems: "center", paddingHorizontal: spacing.m, gap: spacing.s },
+  providerName: { ...typeScale.body, fontWeight: "500" },
+  footer: { alignItems: "center", maxWidth: 460, width: "100%" },
+  server: { flexDirection: "row", alignItems: "center", gap: spacing.s, minHeight: 44 },
+  serverUrl: { ...typeScale.footnote, flexShrink: 1 },
+  consent: { flexDirection: "row", justifyContent: "center", flexWrap: "wrap", alignItems: "center" },
+  link: { minHeight: 44, paddingHorizontal: spacing.xs, justifyContent: "center" },
+  legal: { ...typeScale.footnote },
+  sheet: { paddingHorizontal: spacing.l, paddingVertical: spacing.m, alignItems: "center" },
+  step: { width: "100%", maxWidth: 460, gap: spacing.l },
+  detail: { ...typeScale.callout },
+  code: { letterSpacing: 3, fontSize: 18, fontVariant: ["tabular-nums"] },
+  codeActions: { flexDirection: "row", justifyContent: "space-between", flexWrap: "wrap" }
 });

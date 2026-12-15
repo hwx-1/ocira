@@ -4,7 +4,7 @@ import { ArrowUpToLine, Pencil, Trash2 } from "lucide-react-native";
 import type { QueuedFollowUp } from "../lib/types";
 import { formatRelativeTime } from "../lib/format";
 import { useTheme } from "../theme/ThemeProvider";
-import { radius, spacing, typeScale } from "../theme/tokens";
+import { spacing, typeScale } from "../theme/tokens";
 import { Button, Field, IconButton } from "./ui";
 
 export function FollowUpQueue({
@@ -28,11 +28,11 @@ export function FollowUpQueue({
   return (
     <View style={styles.container}>
       {items.map((item, index) => (
-        <View key={item.id} style={[styles.row, { borderColor: theme.border, backgroundColor: theme.bg }]}>
+        <View key={item.id} style={styles.row}>
           <Text style={[styles.position, { color: theme.textTertiary }]}>{index + 1}</Text>
           <View style={styles.flex}>
             {editingId === item.id ? (
-              <Field value={draft} onChangeText={setDraft} multiline maxLength={4000} autoFocus />
+              <Field accessibilityLabel="编辑待执行追问" value={draft} onChangeText={setDraft} multiline maxLength={4000} autoFocus />
             ) : (
               <Text style={[styles.prompt, { color: theme.text }]}>{item.prompt}</Text>
             )}
@@ -56,13 +56,13 @@ export function FollowUpQueue({
           </View>
           {editingId !== item.id ? (
             <View style={styles.actions}>
-              <IconButton
+              {index > 0 ? <IconButton
                 icon={ArrowUpToLine}
                 label="移到队首"
                 size={15}
                 disabled={busy || index === 0}
                 onPress={() => void onPrioritize(item.id)}
-              />
+              /> : null}
               <IconButton
                 icon={Pencil}
                 label="编辑追问"
@@ -85,12 +85,12 @@ export function FollowUpQueue({
 
 const styles = StyleSheet.create({
   container: { gap: spacing.s },
-  row: { flexDirection: "row", gap: spacing.s, borderWidth: StyleSheet.hairlineWidth, borderRadius: radius.m, padding: spacing.m },
+  row: { flexDirection: "row", gap: spacing.s, paddingVertical: spacing.s },
   position: { ...typeScale.caption, fontWeight: "700", width: 18 },
   flex: { flex: 1, gap: 4 },
   prompt: { ...typeScale.footnote, lineHeight: 19 },
   meta: { ...typeScale.caption, fontWeight: "400" },
-  actions: { flexDirection: "row", alignItems: "flex-start" },
+  actions: { flexDirection: "row", flexWrap: "wrap", maxWidth: "48%", alignItems: "flex-start" },
   editActions: { flexDirection: "row", justifyContent: "flex-end", gap: spacing.s },
   hint: { ...typeScale.caption, fontWeight: "400", lineHeight: 17 }
 });

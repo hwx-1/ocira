@@ -5,7 +5,11 @@ import { ActivityIndicator, View } from "react-native";
 import * as Notifications from "expo-notifications";
 import { SafeAreaProvider } from "react-native-safe-area-context";
 import { routeNotificationData } from "@/lib/notification-navigation";
+import { PermissionSheet } from "@/components/PermissionSheet";
+import { WelcomeOverlay } from "@/components/WelcomeOverlay";
+import { dismissWelcome, INITIAL_WELCOME, syncWelcomeAccount } from "@/lib/welcome-transition";
 import { HistoryDrawer } from "@/components/HistoryDrawer";
+import { useReducedMotion } from "@/components/ui";
 import { ChatProvider } from "@/state/chat";
 import { DrawerProvider } from "@/state/drawer";
 import { RemoteProvider } from "@/state/remote";
@@ -32,6 +36,7 @@ export default function RootLayout() {
 
 function RootNavigator() {
   const { theme } = useTheme();
+  const reducedMotion = useReducedMotion();
   const { ready, session } = useSession();
   const segments = useSegments();
   const router = useRouter();
@@ -39,6 +44,11 @@ function RootNavigator() {
   const onLogin = segments[0] === "login";
   const [pending, setPending] = useState<Notifications.NotificationResponse | null>(null);
   const handled = useRef<string | null>(null);
+  const [welcome, setWelcome] = useState(INITIAL_WELCOME);
+  const account = ready ? session?.user.id ?? null : null;
+  const nextWelcome = syncWelcomeAccount(welcome, account);
+  if (welcome !== nextWelcome) setWelcome(nextWelcome);
+  const showingWelcome = account !== null && !nextWelcome.dismissed;
 
   // 登录门禁：未登录只放行 /login，登录后回到主界面
   useEffect(() => {
@@ -86,8 +96,23 @@ function RootNavigator() {
   return (
     <>
       <StatusBar style={theme.mode === "dark" ? "light" : "dark"} />
-      <Stack screenOptions={{ headerShown: false, contentStyle: { backgroundColor: theme.bg } }} />
-      {session ? <HistoryDrawer /> : null}
+      <View style={{ flex: 1 }} accessibilityElementsHidden={showingWelcome}
+        importantForAccessibility={showingWelcome ? "no-hide-descendants" : "auto"}
+        pointerEvents={showingWelcome ? "none" : "auto"}>
+        <Stack screenOptions={{
+          headerShown: false,
+          animation: reducedMotion ? "none" : "default",
+          contentStyle: { backgroundColor: theme.bg }
+        }} />
+        {session ? <>
+          <HistoryDrawer />
+          <PermissionSheet />
+        </> : null}
+      </View>
+      {showingWelcome && account ? (
+        <WelcomeOverlay key={account} running={Boolean(rootKey && !onLogin)}
+          onFinish={() => setWelcome((current) => dismissWelcome(current, account))} />
+      ) : null}
     </>
   );
 }

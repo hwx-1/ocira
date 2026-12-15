@@ -3,22 +3,21 @@ import { useState, type ReactNode } from "react";
 import { StyleSheet, Text, TextInput, View, type StyleProp, type ViewStyle } from "react-native";
 import { ArrowUp, AudioLines, Camera, Check, ChevronLeft, ChevronRight, Image as ImageIcon, Paperclip, Plus, Square, X } from "lucide-react-native";
 import { useTheme } from "../theme/ThemeProvider";
-import { pressScale, radius, shadow, spacing, typeScale } from "../theme/tokens";
-import { PressableScale, StatusDot, type IconComponent } from "./ui";
+import { pressScale, radius, spacing, typeScale } from "../theme/tokens";
+import { Appear, PressableScale, StatusDot, useReducedMotion, type IconComponent } from "./ui";
 
-/** ChatGPT iOS 风格悬浮圆形图标按钮 */
+/** 图标按钮共享 44pt 点击区域，按压时才亮起。 */
 export function CircleButton({
   icon: Icon,
   label,
   onPress,
-  disabled,
-  flat = false
+  disabled
 }: {
   icon: IconComponent;
   label: string;
   onPress?: () => void;
   disabled?: boolean;
-  /** 放入 PillGroup 内部时去掉自身外框与阴影 */
+  /** 兼容既有调用，所有图标现在都使用无框样式。 */
   flat?: boolean;
 }) {
   const { theme } = useTheme();
@@ -30,13 +29,8 @@ export function CircleButton({
       scaleTo={pressScale.strong}
       haptic={Haptics.ImpactFeedbackStyle.Light}
       style={(pressed) => [
-        flat ? styles.pillInnerBtn : styles.circleBtn,
-        !flat && shadow("card", theme),
-        !flat && {
-          backgroundColor: pressed ? theme.bgSubtle : theme.bgElevated,
-          borderColor: theme.border
-        },
-        flat && pressed ? { backgroundColor: theme.bgSubtle } : null,
+        styles.circleBtn,
+        pressed ? { backgroundColor: theme.bgHover } : null,
         disabled ? styles.disabled : null
       ]}
     >
@@ -45,28 +39,11 @@ export function CircleButton({
   );
 }
 
-/** 右上角胶囊组合按钮（例如「新建 | 更多」） */
-export function PillGroup({ children }: { children: ReactNode[] }) {
-  const { theme } = useTheme();
-  return (
-    <View
-      style={[
-        styles.pillGroup,
-        shadow("card", theme),
-        { backgroundColor: theme.bgElevated, borderColor: theme.border }
-      ]}
-    >
-      {children.map((child, index) => (
-        <View key={index} style={styles.pillGroupItem}>
-          {index > 0 ? <View style={[styles.pillDivider, { backgroundColor: theme.border }]} /> : null}
-          {child}
-        </View>
-      ))}
-    </View>
-  );
+/** A single, unboxed cluster; no visual divider between adjacent actions. */
+export function PillGroup({ children }: { children: ReactNode }) {
+  return <View style={styles.pillGroup}>{children}</View>;
 }
 
-/** 极简顶部导航栏：左侧圆形按钮 + 可选居中标题 + 右侧胶囊/圆形按钮 */
 export function TopBar({
   left,
   title,
@@ -85,7 +62,7 @@ export function TopBar({
         {onBack ? <CircleButton icon={ChevronLeft} label="返回" onPress={onBack} /> : left}
       </View>
       {title ? (
-        <Text style={[styles.topTitle, { color: theme.text }]} numberOfLines={1}>
+        <Text accessibilityRole="header" style={[styles.topTitle, { color: theme.text }]} numberOfLines={1}>
           {title}
         </Text>
       ) : (
@@ -109,8 +86,10 @@ export function ListRow({
   right,
   onPress,
   destructive = false,
-  hideBorder = false,
+  hideBorder = true,
   accessibilityLabel,
+  selected,
+  disabled,
   children
 }: {
   icon?: IconComponent;
@@ -126,6 +105,8 @@ export function ListRow({
   destructive?: boolean;
   hideBorder?: boolean;
   accessibilityLabel?: string;
+  selected?: boolean;
+  disabled?: boolean;
   children?: ReactNode;
 }) {
   const { theme } = useTheme();
@@ -133,6 +114,7 @@ export function ListRow({
     <View
       style={[
         styles.listRow,
+        disabled && styles.disabled,
         !hideBorder && { borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.border },
         pressed ? { backgroundColor: theme.bgSubtle } : null
       ]}
@@ -154,7 +136,7 @@ export function ListRow({
           {title}
         </Text>
         {subtitle ? (
-          <Text style={[styles.rowSub, { color: theme.textTertiary }]} numberOfLines={2}>
+          <Text style={[styles.rowSub, { color: theme.textSecondary }]} numberOfLines={2}>
             {subtitle}
           </Text>
         ) : null}
@@ -174,7 +156,9 @@ export function ListRow({
 
   return (
     <PressableScale
-      accessibilityLabel={accessibilityLabel ?? title}
+      accessibilityLabel={accessibilityLabel ?? [title, subtitle].filter(Boolean).join("，")}
+      accessibilityState={{ selected, disabled }}
+      disabled={disabled}
       onPress={onPress}
       scaleTo={pressScale.subtle}
     >
@@ -198,9 +182,9 @@ export function SectionLabel({
   const { theme } = useTheme();
   return (
     <View style={[styles.sectionRow, style]}>
-      <Text style={[styles.sectionText, { color: theme.textSecondary }]}>{children}</Text>
+      <Text accessibilityRole="header" style={[styles.sectionText, { color: theme.textSecondary }]}>{children}</Text>
       {actionLabel && onAction ? (
-        <PressableScale onPress={onAction} scaleTo={pressScale.subtle}>
+        <PressableScale onPress={onAction} hitSlop={10} scaleTo={pressScale.subtle}>
           <Text style={[styles.sectionAction, { color: theme.blue }]}>{actionLabel}</Text>
         </PressableScale>
       ) : null}
@@ -212,11 +196,13 @@ export function SectionLabel({
 export function FilterChips<T extends string>({
   options,
   value,
-  onChange
+  onChange,
+  disabled = false
 }: {
   options: Array<{ value: T; label: string }>;
   value: T;
   onChange: (next: T) => void;
+  disabled?: boolean;
 }) {
   const { theme } = useTheme();
   return (
@@ -227,7 +213,9 @@ export function FilterChips<T extends string>({
           <PressableScale
             key={option.value}
             accessibilityLabel={option.label}
-            accessibilityState={{ selected: active }}
+            accessibilityState={{ selected: active, disabled }}
+            disabled={disabled}
+            accessibilityRole="radio"
             onPress={() => {
               void Haptics.selectionAsync();
               onChange(option.value);
@@ -236,12 +224,11 @@ export function FilterChips<T extends string>({
             style={[
               styles.chip,
               {
-                backgroundColor: active ? theme.accent : theme.bg,
-                borderColor: active ? theme.accent : theme.borderStrong
+                backgroundColor: active ? theme.bgActive : "transparent"
               }
             ]}
           >
-            <Text style={[styles.chipText, { color: active ? theme.accentContrast : theme.text }]}>
+            <Text style={[styles.chipText, { fontWeight: active ? "600" : "400", color: active ? theme.text : theme.textSecondary }]}>
               {option.label}
             </Text>
           </PressableScale>
@@ -258,7 +245,7 @@ function formatVoiceDuration(sec: number): string {
   return `${mins}:${rem < 10 ? "0" : ""}${rem}`;
 }
 
-/** DeepSeek 风格底部一体化输入卡片（上方全宽输入框 + 底部左侧模式胶囊 + 底部右侧 + 与单一语音/发送/停止按钮） */
+/** 同一个输入区容纳附件、语音和发送动作。 */
 export function PillComposer({
   value,
   onChangeText,
@@ -312,8 +299,9 @@ export function PillComposer({
 }) {
   const { theme } = useTheme();
   const [focused, setFocused] = useState(false);
+  const reducedMotion = useReducedMotion();
   const hasDraft = Boolean(value.trim());
-  const allowSend = canSend ?? (hasDraft && !disabled);
+  const allowSend = !disabled && !voiceListening && (canSend ?? hasDraft);
 
   const barMultipliers = [0.45, 0.85, 1, 0.72, 0.5];
 
@@ -322,20 +310,16 @@ export function PillComposer({
       <View
         style={[
           styles.composerCard,
-          shadow("card", theme),
           {
-            backgroundColor: theme.mode === "dark" ? theme.bgSubtle : theme.bgElevated,
-            borderColor: voiceListening
-              ? theme.red
-              : focused
-                ? theme.borderStrong
-                : theme.border
+            backgroundColor: theme.bgSubtle,
+            borderColor: voiceListening ? theme.red : focused ? theme.borderStrong : "transparent"
           }
         ]}
       >
         {topSlot ? <View style={styles.composerTopSlot}>{topSlot}</View> : null}
 
         <TextInput
+          accessibilityLabel={placeholder}
           value={value}
           onChangeText={onChangeText}
           placeholder={voiceListening ? "正在聆听，请说话…" : placeholder}
@@ -359,9 +343,9 @@ export function PillComposer({
           <View style={styles.composerToolbar}>
             <View style={styles.voiceStatus}>
               <StatusDot color={theme.red} pulse size={8} />
-              <View style={styles.voiceWave}>
+              <View style={styles.voiceWave} accessible={false}>
                 {barMultipliers.map((mult, idx) => {
-                  const h = Math.round(5 + Math.max(0.12, voiceLevel) * 13 * mult);
+                  const h = Math.round(5 + (reducedMotion ? 0.5 : Math.max(0.12, voiceLevel)) * 13 * mult);
                   return (
                     <View
                       key={idx}
@@ -384,6 +368,7 @@ export function PillComposer({
             <View style={styles.composerRightActions}>
               {onCancelVoice ? (
                 <PressableScale
+                  hitSlop={4}
                   accessibilityLabel="取消语音输入"
                   onPress={onCancelVoice}
                   scaleTo={pressScale.strong}
@@ -396,6 +381,7 @@ export function PillComposer({
                 </PressableScale>
               ) : null}
               <PressableScale
+                hitSlop={4}
                 accessibilityLabel="完成语音输入"
                 onPress={onStopVoice ?? onPressVoice}
                 scaleTo={pressScale.strong}
@@ -413,22 +399,14 @@ export function PillComposer({
             <View style={styles.composerRightActions}>
               {onPressPlus ? (
                 <PressableScale
+                  hitSlop={4}
+                  disabled={disabled}
+                  accessibilityState={{ expanded: plusActive, disabled }}
                   accessibilityLabel={plusActive ? "收起附件面板" : "添加拍照、相册或文件"}
                   onPress={onPressPlus}
                   scaleTo={pressScale.strong}
                   haptic={Haptics.ImpactFeedbackStyle.Light}
-                  style={[
-                    styles.composerSecondaryBtn,
-                    plusActive
-                      ? {
-                          backgroundColor: "transparent",
-                          borderWidth: 1.5,
-                          borderColor: theme.text
-                        }
-                      : {
-                          backgroundColor: theme.mode === "dark" ? theme.bgHover : theme.bgSubtle
-                        }
-                  ]}
+                  style={[styles.composerSecondaryBtn, plusActive && { backgroundColor: theme.bgHover }, disabled && styles.disabled]}
                 >
                   {plusActive ? (
                     <X size={16} color={theme.text} strokeWidth={2.2} />
@@ -438,8 +416,19 @@ export function PillComposer({
                 </PressableScale>
               ) : null}
 
-              {streaming ? (
+              {streaming && submitOnEnter && allowSend ? (
                 <PressableScale
+                  accessibilityLabel="加入等待队列"
+                  onPress={onSend}
+                  hitSlop={4}
+                  style={[styles.composerSecondaryBtn, { backgroundColor: theme.bgHover }]}
+                >
+                  <ArrowUp size={18} color={theme.text} strokeWidth={2.4} />
+                </PressableScale>
+              ) : null}
+              {streaming && onStop ? (
+                <PressableScale
+                  hitSlop={4}
                   accessibilityLabel="停止生成"
                   onPress={onStop}
                   scaleTo={pressScale.strong}
@@ -449,6 +438,7 @@ export function PillComposer({
                 </PressableScale>
               ) : hasDraft || allowSend || !onPressVoice ? (
                 <PressableScale
+                  hitSlop={4}
                   accessibilityLabel="发送"
                   disabled={!allowSend}
                   onPress={onSend}
@@ -463,16 +453,18 @@ export function PillComposer({
                 </PressableScale>
               ) : (
                 <PressableScale
+                  hitSlop={4}
                   accessibilityLabel="语音转文字"
+                  disabled={disabled}
                   onPress={onPressVoice}
                   scaleTo={pressScale.strong}
                   haptic={Haptics.ImpactFeedbackStyle.Light}
                   style={[
                     styles.composerPrimaryBtn,
-                    { backgroundColor: "#0a84ff" }
+                    { backgroundColor: theme.accent, opacity: disabled ? 0.4 : 1 }
                   ]}
                 >
-                  <AudioLines size={17} color="#ffffff" strokeWidth={2.2} />
+                  <AudioLines size={17} color={theme.accentContrast} strokeWidth={2.2} />
                 </PressableScale>
               )}
             </View>
@@ -487,7 +479,7 @@ export function PillComposer({
   );
 }
 
-/** DeepSeek 风格点击 + 号后在输入框下方展开的三卡片附件面板（仅拍照、相册、文件） */
+/** 内联附件工具条：避免 Modal 正在退场时 iOS 无法打开相机或文件选择器。 */
 export function ComposerAttachTray({
   onCamera,
   onLibrary,
@@ -505,29 +497,25 @@ export function ComposerAttachTray({
   ] as const;
 
   return (
-    <View style={styles.attachTray}>
+    <Appear offset={6} style={styles.attachTray}>
       {items.map((item) => {
         const Icon = item.icon;
         return (
           <PressableScale
             key={item.key}
             accessibilityLabel={item.label}
+            containerStyle={styles.flex}
             onPress={item.onPress}
             scaleTo={pressScale.strong}
             haptic={Haptics.ImpactFeedbackStyle.Light}
-            style={[
-              styles.attachTile,
-              {
-                backgroundColor: theme.bgSubtle
-              }
-            ]}
+            style={(pressed) => [styles.attachTile, pressed && { backgroundColor: theme.bgHover }]}
           >
-            <Icon size={24} color={theme.text} strokeWidth={1.75} />
+            <Icon size={20} color={theme.text} strokeWidth={1.75} />
             <Text style={[styles.attachTileLabel, { color: theme.text }]}>{item.label}</Text>
           </PressableScale>
         );
       })}
-    </View>
+    </Appear>
   );
 }
 
@@ -538,10 +526,9 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
-    paddingHorizontal: spacing.l,
-    paddingTop: spacing.s,
-    paddingBottom: spacing.s,
-    minHeight: 54,
+    paddingHorizontal: spacing.s,
+    paddingVertical: spacing.xs,
+    minHeight: 52,
     gap: spacing.s
   },
   topSideLeft: { minWidth: 42, flexDirection: "row", alignItems: "center" },
@@ -553,37 +540,13 @@ const styles = StyleSheet.create({
     fontWeight: "600"
   },
   circleBtn: {
-    width: 40,
-    height: 40,
-    borderRadius: radius.pill,
-    borderWidth: StyleSheet.hairlineWidth,
-    alignItems: "center",
-    justifyContent: "center"
-  },
-  pillGroup: {
-    flexDirection: "row",
-    alignItems: "center",
-    height: 40,
-    borderRadius: radius.pill,
-    borderWidth: StyleSheet.hairlineWidth,
-    paddingHorizontal: 2,
-    overflow: "hidden"
-  },
-  pillGroupItem: {
-    flexDirection: "row",
-    alignItems: "center"
-  },
-  pillInnerBtn: {
-    width: 40,
-    height: 36,
+    width: 44,
+    height: 44,
     borderRadius: radius.pill,
     alignItems: "center",
     justifyContent: "center"
   },
-  pillDivider: {
-    width: StyleSheet.hairlineWidth,
-    height: 18
-  },
+  pillGroup: { flexDirection: "row", alignItems: "center" },
   listRow: {
     flexDirection: "row",
     alignItems: "center",
@@ -641,10 +604,9 @@ const styles = StyleSheet.create({
     marginVertical: spacing.xs
   },
   chip: {
-    height: 36,
+    minHeight: 44,
     borderRadius: radius.pill,
-    borderWidth: StyleSheet.hairlineWidth,
-    paddingHorizontal: spacing.m + 4,
+    paddingHorizontal: 12,
     alignItems: "center",
     justifyContent: "center"
   },
@@ -672,8 +634,8 @@ const styles = StyleSheet.create({
   composerInput: {
     maxHeight: 132,
     minHeight: 38,
-    fontSize: 15,
-    lineHeight: 22,
+    fontSize: 16,
+    lineHeight: 23,
     paddingTop: 2,
     paddingBottom: 2,
     paddingHorizontal: 2,
@@ -699,15 +661,15 @@ const styles = StyleSheet.create({
     gap: spacing.s
   },
   composerSecondaryBtn: {
-    width: 34,
-    height: 34,
+    width: 36,
+    height: 36,
     borderRadius: radius.pill,
     alignItems: "center",
     justifyContent: "center"
   },
   composerPrimaryBtn: {
-    width: 34,
-    height: 34,
+    width: 36,
+    height: 36,
     borderRadius: radius.pill,
     alignItems: "center",
     justifyContent: "center"
@@ -747,13 +709,14 @@ const styles = StyleSheet.create({
   attachTray: {
     flexDirection: "row",
     gap: spacing.m,
-    paddingTop: spacing.m,
+    paddingTop: spacing.xs,
     paddingBottom: spacing.xs
   },
   attachTile: {
-    flex: 1,
-    height: 92,
-    borderRadius: 18,
+    minHeight: 54,
+    flexDirection: "row",
+    flexWrap: "wrap",
+    borderRadius: radius.m,
     alignItems: "center",
     justifyContent: "center",
     gap: spacing.s

@@ -1,6 +1,7 @@
 import Constants from "expo-constants";
 import { fetch as streamingFetch } from "expo/fetch";
 import { createUtf8StreamDecoder } from "./bytes";
+import { withLoginTimeout } from "./login-flow";
 import { createSseParser, parseChatStreamPayload } from "./sse";
 import { prefs, secure } from "./storage";
 import { CLOUD_ERRORS, type ChatBillingOverview, type ChatConversationSummary, type ChatHistoryMessage, type ChatMemoryItem, type CloudConversationPage, type CloudMessagePage, type CloudModel, type CloudSession, type CloudTaskDetail, type CloudTaskEventPage, type CloudTaskPage, type CloudUser } from "./types";
@@ -143,14 +144,18 @@ export class CloudApi {
 
   /** 邮箱验证码免密登录：发送 6 位验证码（60s 限频） */
   public async sendLoginCode(email: string): Promise<void> {
-    await this.rawRequest("POST", "/v1/auth/email-code/send", { body: { email: email.trim().toLowerCase() } });
+    await withLoginTimeout((signal) =>
+      this.rawRequest("POST", "/v1/auth/email-code/send", { signal, body: { email: email.trim().toLowerCase() } })
+    );
   }
 
   /** 核验验证码即登录；未注册邮箱自动建号 */
   public async loginWithEmailCode(email: string, code: string): Promise<CloudSession> {
-    const session = await this.rawRequest<CloudSession>("POST", "/v1/auth/email-code/login", {
-      body: { email: email.trim().toLowerCase(), code: code.trim(), deviceName: deviceName() }
-    });
+    const session = await withLoginTimeout((signal) =>
+      this.rawRequest<CloudSession>("POST", "/v1/auth/email-code/login", {
+        signal, body: { email: email.trim().toLowerCase(), code: code.trim(), deviceName: deviceName() }
+      })
+    );
     await this.persist(session);
     return session;
   }
@@ -190,9 +195,10 @@ export class CloudApi {
 
   /** 云端可用的第三方登录方式 */
   public async oauthProviders(): Promise<Array<{ id: OAuthProvider; configured: boolean }>> {
-    const json = await this.rawRequest<{ providers?: Array<{ id?: string; configured?: boolean }> }>(
-      "GET",
-      "/v1/auth/oauth/providers"
+    const json = await withLoginTimeout((signal) =>
+      this.rawRequest<{ providers?: Array<{ id?: string; configured?: boolean }> }>(
+        "GET", "/v1/auth/oauth/providers", { signal }
+      )
     );
     return (json.providers ?? [])
       .filter((item) => item.id === "github" || item.id === "google")
@@ -200,7 +206,9 @@ export class CloudApi {
   }
 
   public async startOAuth(provider: OAuthProvider): Promise<{ flowId: string; authUrl: string }> {
-    return await this.rawRequest("POST", "/v1/auth/oauth/desktop-start", { body: { provider } });
+    return await withLoginTimeout((signal) =>
+      this.rawRequest<{ flowId: string; authUrl: string }>("POST", "/v1/auth/oauth/desktop-start", { signal, body: { provider } })
+    );
   }
 
   /** 轮询授权结果；成功后立刻落盘会话 */

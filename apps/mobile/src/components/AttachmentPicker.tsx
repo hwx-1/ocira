@@ -1,18 +1,14 @@
 import { useState } from "react";
-import { Image, StyleSheet, Text, View } from "react-native";
+import { Image, ScrollView, StyleSheet, Text, View } from "react-native";
 import { ImagePlus, X } from "lucide-react-native";
-import { pickTaskImages, type PickedImage } from "../lib/attachments";
+import { MAX_IMAGE_ATTACHMENTS, pickTaskImages, type PickedImage } from "../lib/attachments";
 import { useRemote } from "../state/remote";
 import { useTheme } from "../theme/ThemeProvider";
 import { radius, spacing, typeScale } from "../theme/tokens";
-import { IconButton, PressableScale } from "./ui";
+import { PressableScale } from "./ui";
 
-/** 选择图片并在本地维护上传态；父组件通过 ref-like onChange 拿到已上传附件 ID。 */
 export function AttachmentPicker({
-  images,
-  onChange,
-  disabled,
-  onError
+  images, onChange, disabled, onError
 }: {
   images: PickedImage[];
   onChange: (images: PickedImage[]) => void;
@@ -20,12 +16,12 @@ export function AttachmentPicker({
   onError: (message: string) => void;
 }) {
   const { theme } = useTheme();
-  const { uploadAttachment, capabilities } = useRemote();
+  const { capabilities } = useRemote();
   const [picking, setPicking] = useState(false);
-  const supported = capabilities.includes("remote.attachments.v1");
-  if (!supported) return null;
-
+  if (!capabilities.includes("remote.attachments.v1") && !images.length) return null;
+  const full = images.length >= MAX_IMAGE_ATTACHMENTS;
   const select = async () => {
+    if (picking || disabled || full) return;
     setPicking(true);
     try {
       const added = await pickTaskImages(images.length);
@@ -36,82 +32,47 @@ export function AttachmentPicker({
       setPicking(false);
     }
   };
-
-  const remove = (localId: string) => onChange(images.filter((image) => image.localId !== localId));
-
-  const upload = async (image: PickedImage) => {
-    if (image.uploadState === "uploaded" || image.uploadState === "uploading") return;
-    if (!image.base64 || image.error) return;
-    onChange(images.map((item) => item.localId === image.localId ? { ...item, uploadState: "uploading", error: undefined } : item));
-    try {
-      const attachment = await uploadAttachment({ name: image.name, mimeType: image.mimeType, data: image.base64 });
-      onChange(images.map((item) => item.localId === image.localId ? { ...item, uploadState: "uploaded", attachment } : item));
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      onChange(images.map((item) => item.localId === image.localId ? { ...item, uploadState: "failed", error: message } : item));
-      onError(message);
-    }
-  };
-
+  const errors = images.filter((image) => image.error || image.uploadState === "failed");
   return (
     <View style={styles.container}>
-      {images.length > 0 ? (
-        <View style={styles.row}>
-          {images.map((image) => (
-            <View key={image.localId} style={styles.thumbWrap}>
-              <Image source={{ uri: image.uri }} style={[styles.thumb, { borderColor: theme.border }]} />
-              <View style={styles.remove}>
-                <IconButton icon={X} label={`移除 ${image.name}`} size={12} onPress={() => remove(image.localId)} />
-              </View>
-              {image.uploadState === "failed" ? (
-                <PressableScale
-                  accessibilityLabel={`重试上传 ${image.name}`}
-                  onPress={() => void upload(image)}
-                  style={[styles.stateChip, { backgroundColor: theme.redBg }]}
-                >
-                  <Text style={[styles.stateText, { color: theme.red }]}>重试</Text>
-                </PressableScale>
-              ) : (
-                <View style={[styles.stateChip, { backgroundColor: image.uploadState === "uploaded" ? theme.greenBg : theme.bgSubtle }]}>
-                  <Text style={[styles.stateText, { color: image.uploadState === "uploaded" ? theme.green : theme.textTertiary }]}>
-                    {image.uploadState === "uploaded" ? "已上传" : image.uploadState === "uploading" ? "上传中" : "待上传"}
-                  </Text>
-                </View>
-              )}
-            </View>
-          ))}
-        </View>
-      ) : null}
-      <PressableScale
-        accessibilityLabel="添加图片附件"
-        disabled={disabled || picking || images.length >= 4}
-        onPress={() => void select()}
-        style={[styles.addButton, { borderColor: theme.border, opacity: disabled ? 0.4 : 1 }]}
-      >
-        <ImagePlus size={16} color={theme.textSecondary} strokeWidth={2} />
-        <Text style={[styles.addText, { color: theme.textSecondary }]}>{picking ? "打开相册…" : "添加图片"}</Text>
-      </PressableScale>
+      <ScrollView horizontal keyboardShouldPersistTaps="handled" contentContainerStyle={styles.row} showsHorizontalScrollIndicator={false}>
+        {images.map((image) => (
+          <PressableScale
+            key={image.localId}
+            disabled={disabled || picking}
+            accessibilityLabel={`移除图片：${image.name}${image.uploadState === "uploaded" ? "，已上传" : ""}`}
+            onPress={() => onChange(images.filter((item) => item.localId !== image.localId))}
+            style={styles.thumbWrap}
+          >
+            <Image source={{ uri: image.uri }} style={styles.thumb} />
+            <View style={styles.remove}><X size={14} color="#fff" strokeWidth={2.3} /></View>
+          </PressableScale>
+        ))}
+        {!full && capabilities.includes("remote.attachments.v1") ? (
+          <PressableScale accessibilityLabel="添加图片附件" disabled={disabled || picking} onPress={() => void select()}
+            style={[styles.addButton, disabled && styles.disabled]}>
+            <ImagePlus size={18} color={theme.textSecondary} />
+            <Text style={[styles.addText, { color: theme.textSecondary }]}>{picking ? "打开相册…" : images.length ? "继续添加" : "添加图片"}</Text>
+          </PressableScale>
+        ) : null}
+      </ScrollView>
+      {errors.map((image) => (
+        <Text key={image.localId} accessibilityRole="alert" style={[styles.error, { color: theme.red }]}>
+          {image.name}：{image.error ?? "图片不可用"}，点击缩略图移除后重新选择。
+        </Text>
+      ))}
     </View>
   );
 }
 
 const styles = StyleSheet.create({
-  container: { gap: spacing.s },
-  row: { flexDirection: "row", flexWrap: "wrap", gap: spacing.s },
-  thumbWrap: { width: 76, gap: 4 },
-  thumb: { width: 76, height: 76, borderRadius: radius.m, borderWidth: StyleSheet.hairlineWidth },
-  remove: { position: "absolute", top: -6, right: -6, backgroundColor: "rgba(0,0,0,0.55)", borderRadius: radius.pill },
-  stateChip: { borderRadius: radius.s, paddingHorizontal: 6, paddingVertical: 3, alignSelf: "flex-start" },
-  stateText: { ...typeScale.caption, fontSize: 10, fontWeight: "600" },
-  addButton: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "center",
-    gap: 6,
-    height: 38,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderRadius: radius.m,
-    borderStyle: "dashed"
-  },
-  addText: { ...typeScale.caption, fontWeight: "500" }
+  container: { gap: spacing.xs },
+  row: { alignItems: "center", gap: spacing.s },
+  thumbWrap: { width: 58, height: 58 },
+  thumb: { width: 58, height: 58, borderRadius: radius.m },
+  remove: { position: "absolute", top: 2, right: 2, padding: 3, backgroundColor: "rgba(0,0,0,0.65)", borderRadius: radius.pill },
+  addButton: { flexDirection: "row", alignItems: "center", gap: spacing.s, minHeight: 44 },
+  addText: { ...typeScale.callout, fontWeight: "500" },
+  disabled: { opacity: 0.45 },
+  error: { ...typeScale.footnote }
 });

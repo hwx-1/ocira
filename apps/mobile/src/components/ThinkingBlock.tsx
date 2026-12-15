@@ -2,14 +2,10 @@ import { useEffect, useRef, useState } from "react";
 import { ActivityIndicator, Animated, StyleSheet, Text, View } from "react-native";
 import { ChevronDown, ChevronUp, Sparkles } from "lucide-react-native";
 import { useTheme } from "../theme/ThemeProvider";
-import { pressScale, radius, spacing, typeScale } from "../theme/tokens";
-import { PressableScale } from "./ui";
+import { pressScale, spacing, typeScale } from "../theme/tokens";
+import { Appear, PressableScale, useReducedMotion } from "./ui";
 
-/**
- * DeepSeek 风格可折叠「深度思考」过程卡片：
- * - 思考中自动展开并实时计时；
- * - 思考结束后显示总耗时，支持随时点击折叠/展开。
- */
+/** 折叠后只显示进度，用户主动展开时才显示过程原文。 */
 export function ThinkingBlock({
   content,
   active,
@@ -22,7 +18,7 @@ export function ThinkingBlock({
   durationMs?: number;
 }) {
   const { theme } = useTheme();
-  const [expanded, setExpanded] = useState(true);
+  const [expanded, setExpanded] = useState(false);
   const [liveSec, setLiveSec] = useState(0);
   const startedAtRef = useRef<number | null>(null);
 
@@ -31,6 +27,7 @@ export function ThinkingBlock({
       startedAtRef.current = null;
       return;
     }
+    setLiveSec(0);
     if (!startedAtRef.current) startedAtRef.current = Date.now();
     const timer = setInterval(() => {
       if (!startedAtRef.current) return;
@@ -46,26 +43,22 @@ export function ThinkingBlock({
 
   const label = active
     ? liveSec > 0
-      ? `正在深度思考 ${liveSec}s`
-      : "正在深度思考…"
+      ? `正在思考 · ${liveSec} 秒`
+      : "正在思考…"
     : finishedSec
-      ? `已深度思考（用时 ${finishedSec} 秒）`
-      : "已深度思考";
+      ? `思考用时 ${finishedSec} 秒`
+      : "思考已完成";
 
   return (
     <View style={styles.wrap}>
       <PressableScale
-        accessibilityLabel={expanded ? "收起思考过程" : "展开思考过程"}
+        accessibilityLabel={label}
+        accessibilityState={{ expanded, disabled: !hasBody }}
+        accessibilityHint={hasBody ? expanded ? "收起思考过程" : "展开思考过程" : undefined}
         disabled={!hasBody}
         onPress={() => setExpanded((prev) => !prev)}
         scaleTo={pressScale.subtle}
-        style={[
-          styles.pill,
-          {
-            backgroundColor: theme.bgSubtle,
-            borderColor: theme.border
-          }
-        ]}
+        style={styles.pill}
       >
         {active ? (
           <ActivityIndicator size="small" color={theme.textSecondary} style={styles.spinner} />
@@ -83,12 +76,11 @@ export function ThinkingBlock({
       </PressableScale>
 
       {hasBody && expanded ? (
-        <View style={styles.bodyRow}>
-          <View style={[styles.guideBar, { backgroundColor: theme.borderStrong }]} />
+        <Appear offset={4} style={styles.bodyRow}>
           <Text style={[styles.bodyText, { color: theme.textSecondary }]} selectable>
             {trimmed}
           </Text>
-        </View>
+        </Appear>
       ) : null}
     </View>
   );
@@ -98,8 +90,10 @@ export function ThinkingBlock({
 export function TypewriterCursor() {
   const { theme } = useTheme();
   const opacity = useRef(new Animated.Value(1)).current;
+  const reduced = useReducedMotion();
 
   useEffect(() => {
+    if (reduced) { opacity.setValue(1); return; }
     const loop = Animated.loop(
       Animated.sequence([
         Animated.timing(opacity, { toValue: 0.15, duration: 420, useNativeDriver: true }),
@@ -108,7 +102,7 @@ export function TypewriterCursor() {
     );
     loop.start();
     return () => loop.stop();
-  }, [opacity]);
+  }, [opacity, reduced]);
 
   return (
     <Animated.View
@@ -132,10 +126,8 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     gap: 6,
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-    borderRadius: radius.m,
-    borderWidth: StyleSheet.hairlineWidth
+    minHeight: 44,
+    paddingVertical: 6
   },
   spinner: {
     transform: [{ scale: 0.72 }]
@@ -144,18 +136,8 @@ const styles = StyleSheet.create({
     ...typeScale.footnote,
     fontWeight: "500"
   },
-  bodyRow: {
-    flexDirection: "row",
-    gap: 10,
-    paddingLeft: 4
-  },
-  guideBar: {
-    width: 2,
-    borderRadius: 1,
-    marginVertical: 2
-  },
+  bodyRow: { paddingLeft: spacing.xl },
   bodyText: {
-    flex: 1,
     fontSize: 13,
     lineHeight: 20
   },

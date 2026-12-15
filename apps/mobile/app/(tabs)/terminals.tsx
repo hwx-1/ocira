@@ -1,153 +1,129 @@
-import { useRouter } from "expo-router";
-import { useCallback, useEffect, useState } from "react";
-import { RefreshControl, ScrollView, StyleSheet, Text, View } from "react-native";
-import { Laptop, Lock, Menu, Monitor, PlugZap, RefreshCw, Terminal } from "lucide-react-native";
+import { useFocusEffect, useRouter } from "expo-router";
+import { useCallback, useRef, useState } from "react";
+import { ActivityIndicator, RefreshControl, ScrollView, StyleSheet, Text, View } from "react-native";
+import { Lock, Monitor, PlugZap, RefreshCw, Terminal } from "lucide-react-native";
 import { CircleButton, ListRow, SectionLabel, TopBar } from "@/components/ChatChrome";
-import { Appear, Banner, EmptyState, Screen } from "@/components/ui";
+import { Banner, EmptyState, Screen, StatusDot } from "@/components/ui";
 import { basename } from "@/lib/format";
 import type { TerminalInfo } from "@/lib/types";
-import { useDrawer } from "@/state/drawer";
 import { useRemote } from "@/state/remote";
 import { useTheme } from "@/theme/ThemeProvider";
 import { spacing, typeScale } from "@/theme/tokens";
 
-/** 桌面端交互终端列表：扁平化列表 + 电脑屏幕快捷入口 */
 export default function TerminalsScreen() {
   const router = useRouter();
   const { theme } = useTheme();
-  const { openDrawer } = useDrawer();
-  const { active, peerOnline, protocol, capabilities, request } = useRemote();
-
+  const { active, peerOnline, capabilities, request } = useRemote();
+  const pairing = active?.pairingId;
+  const supported = capabilities.includes("terminal.mirror.v1");
+  const computerSupported = capabilities.includes("remote.computer.v1");
+  const canList = Boolean(pairing && peerOnline && supported);
   const [terminals, setTerminals] = useState<TerminalInfo[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
+  const requestId = useRef(0);
 
   const load = useCallback(async () => {
-    if (!active || !peerOnline) {
+    const seq = ++requestId.current;
+    if (!canList) {
       setTerminals([]);
+      setError(null);
+      setRefreshing(false);
       return;
     }
+    setRefreshing(true);
     try {
       const result = await request<{ terminals: TerminalInfo[] }>("terminal.list", {});
+      if (seq !== requestId.current) return;
       setTerminals(result.terminals ?? []);
       setError(null);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      if (seq === requestId.current) setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (seq === requestId.current) setRefreshing(false);
     }
-  }, [active, peerOnline, request]);
+  }, [canList, request]);
 
-  useEffect(() => {
+  // Returning from a mirror must not leave an exited session in the list.
+  useFocusEffect(useCallback(() => {
+    setTerminals([]);
+    setError(null);
     void load();
-  }, [load]);
-
-  const handleRefresh = async () => {
-    setRefreshing(true);
-    await load();
-    setRefreshing(false);
-  };
-
-  const supported = capabilities.includes("terminal.mirror.v1");
-  const computerSupported = capabilities.includes("remote.computer.v1");
+    return () => { requestId.current += 1; };
+  }, [load, pairing]));
 
   return (
     <Screen>
       <TopBar
-        left={<CircleButton icon={Menu} label="打开历史与菜单" onPress={openDrawer} />}
+        onBack={() => router.canGoBack() ? router.back() : router.replace("/(tabs)")}
         title="终端"
-        right={
-          active ? (
-            <CircleButton
-              icon={RefreshCw}
-              label="刷新终端"
-              onPress={() => void handleRefresh()}
-              disabled={refreshing}
-            />
-          ) : undefined
-        }
+        right={canList ? <CircleButton icon={RefreshCw} label="刷新终端" onPress={() => void load()} disabled={refreshing} /> : undefined}
       />
-
       <ScrollView
         contentContainerStyle={styles.content}
         showsVerticalScrollIndicator={false}
-        refreshControl={
-          <RefreshControl
-            refreshing={refreshing}
-            onRefresh={() => void handleRefresh()}
-            tintColor={theme.textTertiary}
-          />
-        }
+        refreshControl={canList ? (
+          <RefreshControl refreshing={refreshing && terminals.length > 0} onRefresh={() => void load()} tintColor={theme.textSecondary} />
+        ) : undefined}
       >
-        {error ? <Banner text={error} tone="red" onDismiss={() => setError(null)} /> : null}
-
         {!active ? (
           <EmptyState
             icon={PlugZap}
-            title="尚未连接桌面端"
-            subtitle="先配对并连接桌面端，再回来镜像交互终端或查看电脑屏幕。"
-            actionLabel="去配对桌面端"
+            title="连接你的电脑"
+            subtitle="配对后可以查看桌面端的终端和屏幕。"
+            actionLabel="配对桌面端"
             onAction={() => router.push("/pair")}
           />
         ) : (
-          <Appear>
-            <ListRow
-              icon={Laptop}
-              iconColor={peerOnline ? theme.text : theme.textTertiary}
-              title={active.hostName}
-              subtitle={peerOnline ? `在线 · 端到端加密 v${protocol}` : "桌面端离线"}
-            />
-
+          <>
+            <View style={styles.device}>
+              <StatusDot color={peerOnline ? theme.green : theme.textSecondary} size={7} />
+              <Text numberOfLines={1} style={[styles.deviceName, { color: theme.text }]}>{active.hostName}</Text>
+              <Text style={[typeScale.footnote, { color: theme.textSecondary }]}>{peerOnline ? "在线 · 端到端加密" : "离线"}</Text>
+            </View>
             {peerOnline && computerSupported ? (
               <ListRow
                 icon={Monitor}
-                iconColor={theme.blue}
-                title="电脑屏幕与受控触控"
-                subtitle="单步截图 · 每次点击与按键需桌面确认"
+                title="查看电脑屏幕"
+                subtitle="点击与按键需在桌面端确认"
+                hideBorder
                 chevron
                 onPress={() => router.push("/computer")}
               />
             ) : null}
-
             {!peerOnline ? (
-              <EmptyState icon={Terminal} title="桌面端离线" subtitle="桌面端上线后会自动列出已开启的终端。" />
+              <EmptyState icon={Terminal} title="等待电脑上线" subtitle="重新连接后会自动刷新终端。" />
             ) : !supported ? (
-              <View style={styles.bannerGap}>
-                <Banner text="桌面端不支持终端镜像（缺少 terminal.mirror.v1 能力位）" tone="amber" />
-              </View>
+              <EmptyState icon={Terminal} title="暂不支持终端镜像" subtitle="请将桌面端更新到支持镜像的版本。" />
             ) : (
               <>
-                <SectionLabel>桌面端终端</SectionLabel>
+                {error ? <Banner text={error} tone="red" onDismiss={() => setError(null)} /> : null}
                 {terminals.length === 0 ? (
-                  <EmptyState
-                    icon={Terminal}
-                    title="桌面端没有打开的终端"
-                    subtitle="在桌面端开一个交互终端后，这里会出现并可以镜像。"
-                  />
+                  refreshing ? <ActivityIndicator color={theme.textSecondary} style={styles.loading} /> :
+                  error ? null : <EmptyState icon={Terminal} title="暂无终端" subtitle="在电脑上打开一个交互终端，然后下拉刷新。" />
                 ) : (
-                  terminals.map((terminal, idx) => (
-                    <ListRow
-                      key={terminal.terminalId}
-                      dotColor={theme.green}
-                      dotPulse
-                      title={basename(terminal.cwd)}
-                      subtitle={`${terminal.shell} · ${terminal.cols}×${terminal.rows} · pid ${terminal.pid}`}
-                      chevron
-                      hideBorder={idx === terminals.length - 1}
-                      onPress={() =>
-                        router.push({ pathname: "/terminal/[id]", params: { id: terminal.terminalId } })
-                      }
-                    />
-                  ))
+                  <>
+                    <SectionLabel>正在运行</SectionLabel>
+                    {terminals.map((terminal) => (
+                      <ListRow
+                        key={terminal.terminalId}
+                        icon={Terminal}
+                        title={basename(terminal.cwd.replace(/\\/g, "/"))}
+                        subtitle={`${terminal.shell} · ${terminal.cols}×${terminal.rows} · PID ${terminal.pid}`}
+                        chevron
+                        hideBorder
+                        onPress={() => router.push({ pathname: "/terminal/[id]", params: { id: terminal.terminalId } })}
+                      />
+                    ))}
+                    <View style={styles.note}>
+                      <Lock size={14} color={theme.textSecondary} strokeWidth={1.9} />
+                      <Text style={[styles.noteText, { color: theme.textSecondary }]}>打开后默认只读。需要发送命令时，可申请输入权。</Text>
+                    </View>
+                  </>
                 )}
-
-                <View style={styles.noteRow}>
-                  <Lock size={14} color={theme.textTertiary} strokeWidth={1.9} />
-                  <Text style={[styles.noteText, { color: theme.textTertiary }]}>
-                    未挂载的终端不会向手机投递输出。镜像默认只读，申请输入权后才能发送命令。
-                  </Text>
-                </View>
               </>
             )}
-          </Appear>
+          </>
         )}
       </ScrollView>
     </Screen>
@@ -156,18 +132,9 @@ export default function TerminalsScreen() {
 
 const styles = StyleSheet.create({
   content: { paddingHorizontal: spacing.l, paddingBottom: spacing.xxl },
-  bannerGap: { marginTop: spacing.m },
-  noteRow: {
-    flexDirection: "row",
-    alignItems: "flex-start",
-    gap: spacing.s,
-    marginTop: spacing.l,
-    paddingHorizontal: 2
-  },
-  noteText: {
-    ...typeScale.caption,
-    fontWeight: "400",
-    lineHeight: 18,
-    flex: 1
-  }
+  device: { flexDirection: "row", alignItems: "center", gap: spacing.s, minHeight: 48 },
+  deviceName: { ...typeScale.body, fontWeight: "600", flex: 1 },
+  loading: { paddingVertical: spacing.xl },
+  note: { flexDirection: "row", alignItems: "flex-start", gap: spacing.s, marginTop: spacing.l },
+  noteText: { ...typeScale.footnote, flex: 1 }
 });

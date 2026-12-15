@@ -8,10 +8,12 @@ import { resolveSheetKeyboardLayout, type SheetKeyboardLayout } from "./sheet-ke
  */
 export function useSheetKeyboardLayout({
   enabled,
-  insetsBottom
+  insetsBottom,
+  insetsTop
 }: {
   enabled: boolean;
   insetsBottom: number;
+  insetsTop?: number;
 }): SheetKeyboardLayout {
   const { height: windowHeight } = useWindowDimensions();
   const [keyboardHeight, setKeyboardHeight] = useState(0);
@@ -69,8 +71,9 @@ export function useSheetKeyboardLayout({
         keyboardHeight,
         windowHeight,
         baselineWindowHeight: baselineRef.current,
-        insetsBottom
+        insetsBottom,
+      insetsTop
       }),
-    [insetsBottom, keyboardHeight, windowHeight]
+    [insetsBottom, insetsTop, keyboardHeight, windowHeight]
   );
 }

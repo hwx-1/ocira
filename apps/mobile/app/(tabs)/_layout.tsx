@@ -1,47 +1,16 @@
 import { Tabs } from "expo-router/js-tabs";
-import { useEffect, useRef } from "react";
-import { Animated, StyleSheet, View } from "react-native";
+import { ListChecks, MessageCircle, Settings2 } from "lucide-react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
-import { Home, ListChecks, Terminal, UserRound } from "lucide-react-native";
 import { useRemote } from "@/state/remote";
 import { useTheme } from "@/theme/ThemeProvider";
-import { radius, spacing } from "@/theme/tokens";
+import { StyleSheet, View } from "react-native";
 import type { IconComponent } from "@/components/ui";
 
-/** Tab 图标：选中时图标被一层胶囊底色托起，并带一次弹簧缩放 */
 function TabIcon({ icon: Icon, focused }: { icon: IconComponent; focused: boolean }) {
   const { theme } = useTheme();
-  const progress = useRef(new Animated.Value(focused ? 1 : 0)).current;
-
-  useEffect(() => {
-    Animated.spring(progress, {
-      toValue: focused ? 1 : 0,
-      useNativeDriver: true,
-      speed: 26,
-      bounciness: 10
-    }).start();
-  }, [focused, progress]);
-
-  // 卸载时停掉还在跑的弹簧，避免原生动画节点继续向 JS 推送（会刷警告）
-  useEffect(() => () => progress.stopAnimation(), [progress]);
-
   return (
-    <View style={styles.tabIcon}>
-      <Animated.View
-        style={[
-          styles.tabPill,
-          {
-            backgroundColor: theme.accentSoft,
-            opacity: progress,
-            transform: [{ scale: progress.interpolate({ inputRange: [0, 1], outputRange: [0.5, 1] }) }]
-          }
-        ]}
-      />
-      <Animated.View
-        style={{ transform: [{ scale: progress.interpolate({ inputRange: [0, 1], outputRange: [1, 1.08] }) }] }}
-      >
-        <Icon size={22} color={focused ? theme.text : theme.textTertiary} strokeWidth={focused ? 2.2 : 1.8} />
-      </Animated.View>
+    <View style={styles.icon}>
+      <Icon size={21} color={focused ? theme.text : theme.textSecondary} strokeWidth={focused ? 2.4 : 1.75} />
     </View>
   );
 }
@@ -50,82 +19,50 @@ export default function TabsLayout() {
   const { theme } = useTheme();
   const { approvals } = useRemote();
   const insets = useSafeAreaInsets();
-
   return (
     <Tabs
       screenOptions={{
         headerShown: false,
         tabBarActiveTintColor: theme.text,
-        tabBarInactiveTintColor: theme.textTertiary,
-        tabBarShowLabel: false,
+        tabBarInactiveTintColor: theme.textSecondary,
+        tabBarHideOnKeyboard: true,
+        tabBarLabelStyle: { fontSize: 11, fontWeight: "600" },
         tabBarStyle: {
           backgroundColor: theme.bg,
           borderTopColor: theme.border,
           borderTopWidth: StyleSheet.hairlineWidth,
-          height: 54 + insets.bottom,
-          paddingTop: 6,
+          height: 56 + insets.bottom,
+          paddingTop: 4,
           paddingBottom: insets.bottom
         },
-        tabBarItemStyle: { paddingVertical: 2 },
         tabBarBadgeStyle: {
           backgroundColor: theme.accent,
           color: theme.accentContrast,
           fontSize: 10,
-          fontWeight: "700",
-          minWidth: 18,
-          height: 18,
-          lineHeight: 15
+          fontWeight: "700"
         },
         sceneStyle: { backgroundColor: theme.bg }
       }}
     >
-      <Tabs.Screen
-        name="index"
-        options={{
-          title: "首页",
-          tabBarIcon: ({ focused }) => <TabIcon icon={Home} focused={focused} />
-        }}
-      />
-      <Tabs.Screen
-        name="tasks"
-        options={{
-          title: "任务",
-          tabBarIcon: ({ focused }) => <TabIcon icon={ListChecks} focused={focused} />,
-          tabBarBadge: approvals.length > 0 ? approvals.length : undefined
-        }}
-      />
-      <Tabs.Screen
-        name="terminals"
-        options={{
-          title: "终端",
-          tabBarIcon: ({ focused }) => <TabIcon icon={Terminal} focused={focused} />
-        }}
-      />
-      <Tabs.Screen
-        name="settings"
-        options={{
-          title: "主页",
-          tabBarIcon: ({ focused }) => <TabIcon icon={UserRound} focused={focused} />
-        }}
-      />
+      <Tabs.Screen name="index" options={{
+        title: "对话",
+        tabBarIcon: ({ focused }) => <TabIcon icon={MessageCircle} focused={focused} />
+      }} />
+      <Tabs.Screen name="tasks" options={{
+        title: "任务",
+        tabBarIcon: ({ focused }) => <TabIcon icon={ListChecks} focused={focused} />,
+        tabBarBadge: approvals.length > 99 ? "99+" : approvals.length || undefined
+      }} />
+      {/* Retain terminal deep links and return navigation without a top-level tab. */}
+      <Tabs.Screen name="terminals" options={{ href: null }} />
+      <Tabs.Screen name="settings" options={{
+        title: "设置",
+        tabBarIcon: ({ focused }) => <TabIcon icon={Settings2} focused={focused} />
+      }} />
     </Tabs>
   );
 }
 
 const styles = StyleSheet.create({
-  tabIcon: {
-    width: 52,
-    height: 30,
-    alignItems: "center",
-    justifyContent: "center"
-  },
-  tabPill: {
-    position: "absolute",
-    top: 0,
-    left: 0,
-    right: 0,
-    bottom: 0,
-    borderRadius: radius.pill,
-    marginHorizontal: spacing.xs
-  }
+  icon: { width: 44, height: 26, alignItems: "center", justifyContent: "center" }
 });

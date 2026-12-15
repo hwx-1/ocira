@@ -1,12 +1,10 @@
 import { useLocalSearchParams, useRouter } from "expo-router";
 import { useCallback, useEffect, useMemo, useRef, useState, type ComponentRef } from "react";
 import {
-  Alert,
   KeyboardAvoidingView,
   Platform,
   ScrollView,
   StyleSheet,
-  Switch,
   Text,
   View
 } from "react-native";
@@ -31,13 +29,13 @@ import { TaskModelPicker } from "@/components/TaskModelPicker";
 import {
   Banner,
   Button,
-  Card,
   EmptyState,
   Field,
   Pill,
   Screen,
   Sheet,
   StatusDot,
+  Toggle,
   toneColors
 } from "@/components/ui";
 import { ensureUploadedImages, type PickedImage } from "@/lib/attachments";
@@ -77,6 +75,7 @@ const MAX_JOB_OUTPUT_BYTES = 8000;
 
 export default function TaskDetailScreen() {
   const router = useRouter();
+  const goBack = () => router.canGoBack() ? router.back() : router.replace("/(tabs)/tasks");
   const { theme } = useTheme();
   const params = useLocalSearchParams<{ id?: string | string[] }>();
   const taskId = Array.isArray(params.id) ? params.id[0] : params.id ?? "";
@@ -136,8 +135,10 @@ export default function TaskDetailScreen() {
   const [images, setImages] = useState<PickedImage[]>([]);
   const [followModelId, setFollowModelId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [confirmation, setConfirmation] = useState<"stop" | "apply" | "discard" | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [manageOpen, setManageOpen] = useState(false);
+  const [changesOpen, setChangesOpen] = useState(false);
   const [attachOpen, setAttachOpen] = useState(false);
   const [renaming, setRenaming] = useState(false);
   const [titleDraft, setTitleDraft] = useState("");
@@ -401,52 +402,35 @@ export default function TaskDetailScreen() {
     }
   };
 
-  const confirmCancel = () => {
-    if (!task) return;
-    Alert.alert("停止任务", "确定停止当前任务吗？正在执行的步骤会被中断，排队中的追问会在停止后立即发送。", [
-      { text: "继续运行", style: "cancel" },
-      {
-        text: "停止任务",
-        style: "destructive",
-        onPress: async () => {
-          setBusy(true);
-          try {
-            await cancelTask(task.id);
-          } catch (err) {
-            setError(err instanceof Error ? err.message : String(err));
-          } finally {
-            setBusy(false);
-          }
-        }
+  const confirmCancel = () => { if (task) setConfirmation("stop"); };
+  const confirmWorktree = (action: "apply" | "discard") => { if (task) setConfirmation(action); };
+
+  const performConfirmedAction = async () => {
+    if (!task || busy || !confirmation) return;
+    setBusy(true);
+    setError(null);
+    const action = confirmation;
+    setConfirmation(null);
+    try {
+      if (action === "stop") await cancelTask(task.id);
+      else {
+        await request(action === "apply" ? "worktree.apply" : "worktree.discard", { taskId: task.id });
+        await loadChanges();
       }
-    ]);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
   };
 
-  const confirmWorktree = (action: "apply" | "discard") => {
-    if (!task) return;
-    Alert.alert(
-      action === "apply" ? "应用工作树变更" : "丢弃工作树",
-      action === "apply" ? "把任务分支的变更应用到主工作区？" : "确定丢弃该工作树？此操作不可撤销，建议先查看 Diff。",
-      [
-        { text: "取消", style: "cancel" },
-        {
-          text: action === "apply" ? "应用" : "丢弃",
-          style: action === "discard" ? "destructive" : "default",
-          onPress: async () => {
-            setBusy(true);
-            try {
-              await request(action === "apply" ? "worktree.apply" : "worktree.discard", { taskId: task.id });
-              await loadChanges();
-            } catch (err) {
-              setError(err instanceof Error ? err.message : String(err));
-            } finally {
-              setBusy(false);
-            }
-          }
-        }
-      ]
-    );
-  };
+  const confirmationTitle = confirmation === "stop" ? "停止任务" : confirmation === "apply" ? "应用工作树变更" : "丢弃工作树";
+  const confirmationDetail = confirmation === "stop"
+    ? "正在执行的步骤会被中断，排队中的追问会在停止后立即发送。"
+    : confirmation === "apply"
+      ? "将任务分支的变更应用到主工作区。"
+      : "此操作不可撤销，建议先查看代码差异。";
+
 
   const openRename = () => {
     setTitleDraft(task?.title ?? "");
@@ -456,13 +440,13 @@ export default function TaskDetailScreen() {
   if (!task) {
     return (
       <Screen>
-        <TopBar title="任务详情" onBack={() => router.back()} />
+        <TopBar title="任务详情" onBack={goBack} />
         <EmptyState
           icon={ListChecks}
           title="任务不存在或尚未同步"
           subtitle="如果刚派发任务，请等待列表刷新；也可能它已被清理或属于另一台桌面设备。"
           actionLabel="返回任务列表"
-          onAction={() => router.back()}
+          onAction={goBack}
         />
       </Screen>
     );
@@ -476,7 +460,7 @@ export default function TaskDetailScreen() {
     <Screen>
       <TopBar
         title={displayedTitle}
-        onBack={() => router.back()}
+        onBack={goBack}
         right={
           <CircleButton icon={MoreHorizontal} label="更多操作" onPress={() => setManageOpen(true)} />
         }
@@ -519,12 +503,6 @@ export default function TaskDetailScreen() {
               第 {task.round} 轮 · {formatRelativeTime(task.updatedAt)}
             </Text>
           </View>
-
-          {activeTask ? (
-            <View style={[styles.progressTrack, { backgroundColor: theme.bgSubtle }]}>
-              <View style={[styles.progressFill, { backgroundColor: theme.accent }]} />
-            </View>
-          ) : null}
 
           <SectionLabel style={styles.firstSection}>执行进展</SectionLabel>
 
@@ -595,42 +573,14 @@ export default function TaskDetailScreen() {
           ) : null}
 
           <SectionLabel
-            actionLabel={changesLoaded ? "刷新" : "加载变更"}
-            onAction={() => void loadChanges()}
+            actionLabel="查看"
+            onAction={() => {
+              setChangesOpen(true);
+              if (!changesLoaded && !loadingChanges && peerOnline) void loadChanges();
+            }}
           >
             文件变更
           </SectionLabel>
-
-          {!changesLoaded ? (
-            <Button
-              label={loadingChanges ? "正在读取…" : "查看文件变更"}
-              variant="secondary"
-              onPress={() => void loadChanges()}
-              disabled={!peerOnline || loadingChanges}
-            />
-          ) : task.isolation === "worktree" ? (
-            <View style={styles.changesBlock}>
-              <Text style={[styles.metaText, { color: theme.textSecondary }]}>
-                {worktreeDiff ? `${worktreeDiff.branch} · ${worktreeDiff.changedFiles} 个文件` : "没有可展示的工作树变更"}
-              </Text>
-              {worktreeDiff?.diffStat ? <Text style={[styles.diffStat, { color: theme.textTertiary }]}>{worktreeDiff.diffStat}</Text> : null}
-              {worktreeDiff ? <DiffView diff={worktreeDiff.diff} /> : null}
-              {task.worktreeState === "active" && !activeTask ? (
-                <View style={styles.metaRow}>
-                  <Button label="应用到工作区" size="sm" variant="success" disabled={busy} onPress={() => confirmWorktree("apply")} />
-                  <Button label="丢弃" size="sm" variant="danger" icon={Trash2} disabled={busy} onPress={() => confirmWorktree("discard")} />
-                </View>
-              ) : null}
-            </View>
-          ) : (
-            <View style={styles.changesBlock}>
-              <Text style={[styles.metaText, { color: theme.textSecondary }]}>
-                {gitStatus?.branch ? `分支 ${gitStatus.branch}` : "工作区"}
-                {gitStatus?.files ? ` · ${gitStatus.files.length} 个文件有改动` : ""}
-              </Text>
-              <DiffView diff={gitDiff} />
-            </View>
-          )}
 
           {jobs.length > 0 ? (
             <>
@@ -694,8 +644,9 @@ export default function TaskDetailScreen() {
         </View>
       </Sheet>
 
-      <Sheet visible={manageOpen} onClose={() => setManageOpen(false)} title="任务管理">
-        <ScrollView contentContainerStyle={styles.sheetContent}>
+      <Sheet visible={manageOpen} onClose={() => { setManageOpen(false); setRenaming(false); }} title="任务管理">
+        <ScrollView contentContainerStyle={styles.sheetContent} keyboardShouldPersistTaps="handled">
+          {error ? <Banner text={error} tone="red" onDismiss={() => setError(null)} /> : null}
           <Button
             label="刷新执行记录"
             icon={RefreshCw}
@@ -708,7 +659,7 @@ export default function TaskDetailScreen() {
           />
           {taskControl ? (
             renaming ? (
-              <Card>
+              <View style={styles.renameSection}>
                 <Field value={titleDraft} onChangeText={setTitleDraft} label="任务标题" maxLength={80} autoFocus />
                 <View style={styles.metaRow}>
                   <Button label="取消" variant="ghost" onPress={() => setRenaming(false)} />
@@ -728,7 +679,7 @@ export default function TaskDetailScreen() {
                     }}
                   />
                 </View>
-              </Card>
+              </View>
             ) : (
               <Button label="重命名任务" icon={Pencil} variant="secondary" onPress={openRename} />
             )
@@ -740,7 +691,8 @@ export default function TaskDetailScreen() {
                 <Text style={[styles.settingTitle, { color: theme.text }]}>后续轮次先批准计划</Text>
                 <Text style={[styles.settingHint, { color: theme.textTertiary }]}>对下一轮生效；当前正在执行的轮次不会被暂停。</Text>
               </View>
-              <Switch
+              <Toggle
+                accessibilityLabel="后续轮次先批准计划"
                 value={Boolean(task.requirePlanApproval)}
                 disabled={busy || activeTask}
                 onValueChange={(required) => {
@@ -769,12 +721,13 @@ export default function TaskDetailScreen() {
               label={task.archivedAt ? "恢复任务" : "归档任务"}
               icon={task.archivedAt ? ArchiveRestore : Archive}
               variant="secondary"
+              disabled={busy || !peerOnline}
               onPress={async () => {
                 setBusy(true);
                 try {
                   await archiveTask(task.id, !task.archivedAt);
                   setManageOpen(false);
-                  if (!task.archivedAt) router.back();
+                  if (!task.archivedAt) goBack();
                 } catch (err) {
                   setError(err instanceof Error ? err.message : String(err));
                 } finally {
@@ -788,9 +741,73 @@ export default function TaskDetailScreen() {
         </ScrollView>
       </Sheet>
 
-      <Sheet visible={Boolean(rejectingApproval)} onClose={() => setRejectingApproval(null)} title="拒绝并反馈">
+      <Sheet
+        visible={changesOpen}
+        onClose={() => { setChangesOpen(false); setConfirmation(null); }}
+        title={confirmation === "apply" || confirmation === "discard" ? confirmationTitle : "文件变更"}
+      >
+        {confirmation === "apply" || confirmation === "discard" ? (
+          <View style={styles.sheetContent}>
+            <Text style={{ ...typeScale.body, color: theme.textSecondary }}>{confirmationDetail}</Text>
+            <Button label={confirmation === "apply" ? "应用变更" : "丢弃工作树"} variant={confirmation === "apply" ? "primary" : "danger"} disabled={busy || !peerOnline} onPress={() => void performConfirmedAction()} />
+            <Button label="取消" variant="ghost" onPress={() => setConfirmation(null)} />
+          </View>
+        ) : (
+          <ScrollView contentContainerStyle={styles.sheetContent} keyboardShouldPersistTaps="handled">
+            {error ? <Banner text={error} tone="red" onDismiss={() => setError(null)} /> : null}
+            {!changesLoaded ? (
+              <Button
+                label={loadingChanges ? "正在读取…" : "查看文件变更"}
+                variant="secondary"
+                onPress={() => void loadChanges()}
+                disabled={!peerOnline || loadingChanges}
+              />
+            ) : task.isolation === "worktree" ? (
+              <View style={styles.changesBlock}>
+                <Text style={[styles.metaText, { color: theme.textSecondary }]}>
+                  {worktreeDiff ? `${worktreeDiff.branch} · ${worktreeDiff.changedFiles} 个文件` : "没有可展示的工作树变更"}
+                </Text>
+                {worktreeDiff?.diffStat ? <Text style={[styles.diffStat, { color: theme.textTertiary }]}>{worktreeDiff.diffStat}</Text> : null}
+                {worktreeDiff ? <DiffView diff={worktreeDiff.diff} /> : null}
+                {task.worktreeState === "active" && !activeTask ? (
+                  <View style={styles.metaRow}>
+                    <Button label="应用到工作区" size="sm" variant="success" disabled={busy} onPress={() => confirmWorktree("apply")} />
+                    <Button label="丢弃" size="sm" variant="danger" icon={Trash2} disabled={busy} onPress={() => confirmWorktree("discard")} />
+                  </View>
+                ) : null}
+              </View>
+            ) : (
+              <View style={styles.changesBlock}>
+                <Text style={[styles.metaText, { color: theme.textSecondary }]}>
+                  {gitStatus?.branch ? `分支 ${gitStatus.branch}` : "工作区"}
+                  {gitStatus?.files ? ` · ${gitStatus.files.length} 个文件有改动` : ""}
+                </Text>
+                <DiffView diff={gitDiff} />
+              </View>
+            )}
+
+            {changesLoaded ? <Button label="刷新文件变更" variant="ghost" disabled={!peerOnline || loadingChanges} onPress={() => void loadChanges()} /> : null}
+          </ScrollView>
+        )}
+      </Sheet>
+
+      <Sheet visible={confirmation === "stop"} onClose={() => setConfirmation(null)} title={confirmationTitle}>
         <View style={styles.sheetContent}>
-          <Text style={styles.settingHint}>意见会随审批结果写入任务，并在下次续跑时交给模型。</Text>
+          <Text style={{ ...typeScale.body, color: theme.textSecondary }}>{confirmationDetail}</Text>
+          <Button
+            label="停止任务"
+            variant="danger"
+            disabled={busy || !peerOnline}
+            onPress={() => void performConfirmedAction()}
+          />
+          <Button label="取消" variant="ghost" onPress={() => setConfirmation(null)} />
+        </View>
+      </Sheet>
+
+      <Sheet visible={Boolean(rejectingApproval)} onClose={() => setRejectingApproval(null)} title="拒绝并反馈">
+        <ScrollView contentContainerStyle={styles.sheetContent} keyboardShouldPersistTaps="handled">
+          {error ? <Banner text={error} tone="red" onDismiss={() => setError(null)} /> : null}
+          <Text style={[styles.settingHint, { color: theme.textSecondary }]}>意见会随审批结果写入任务，并在下次续跑时交给模型。</Text>
           <Field
             value={rejectFeedback}
             onChangeText={setRejectFeedback}
@@ -805,7 +822,7 @@ export default function TaskDetailScreen() {
             disabled={!rejectFeedback.trim() || busy}
             onPress={() => rejectingApproval && void handleResolve(rejectingApproval, false, rejectFeedback)}
           />
-        </View>
+        </ScrollView>
       </Sheet>
     </Screen>
   );
@@ -818,8 +835,6 @@ const styles = StyleSheet.create({
   metaLine: { ...typeScale.footnote, flex: 1 },
   toolsRow: { flexDirection: "row", alignItems: "center", gap: spacing.s },
   roundMeta: { ...typeScale.caption, fontWeight: "400" },
-  progressTrack: { height: 3, borderRadius: radius.pill, overflow: "hidden" },
-  progressFill: { width: "68%", height: "100%", borderRadius: radius.pill },
   firstSection: { marginTop: spacing.xs },
   centerHint: { ...typeScale.footnote, textAlign: "center", paddingVertical: spacing.l },
   changesBlock: { gap: spacing.s },
@@ -831,6 +846,7 @@ const styles = StyleSheet.create({
   output: { borderRadius: radius.m, paddingHorizontal: spacing.m, paddingVertical: spacing.s, maxHeight: 200 },
   outputText: { fontFamily: "Menlo", fontSize: 11.5, lineHeight: 17 },
   sheetContent: { paddingHorizontal: spacing.l, gap: spacing.m, paddingBottom: spacing.l },
+  renameSection: { gap: spacing.s },
   settingRow: { flexDirection: "row", alignItems: "center", gap: spacing.m, paddingVertical: spacing.s },
   settingTitle: { ...typeScale.footnote, fontWeight: "600" },
   settingHint: { ...typeScale.caption, fontWeight: "400", lineHeight: 18, marginTop: 3 }
