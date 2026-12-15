@@ -50,6 +50,9 @@ async function fetchToken(): Promise<{ token?: string; message: string | null }>
   if (Platform.OS !== "ios" && Platform.OS !== "android") {
     return { message: "当前平台不支持远程推送" };
   }
+  if (Platform.OS === "ios" && Constants.expoConfig?.extra?.iosRemoteNotifications !== true) {
+    return { message: "当前 iOS 构建仅支持本地通知；离线推送需要启用 APNs 后重新构建" };
+  }
   const id = projectId();
   if (!id) return { message: "未配置 EAS projectId" };
   try {

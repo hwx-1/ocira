@@ -4,19 +4,27 @@
 export function createSseParser(onData: (payload: string) => void): {
   feed: (text: string) => void;
   flush: () => void;
+  readonly done: boolean;
 } {
   let buffer = "";
+  let done = false;
 
   const consume = (line: string) => {
     if (!line.startsWith("data:")) return;
     const payload = line.slice(5).trim();
-    if (!payload || payload === "[DONE]") return;
+    if (payload === "[DONE]") {
+      done = true;
+      buffer = "";
+      return;
+    }
+    if (!payload) return;
     onData(payload);
   };
 
   return {
+    get done() { return done; },
     feed(text: string) {
-      if (!text) return;
+      if (done || !text) return;
       buffer += text;
       let index = buffer.indexOf("\n");
       while (index >= 0) {

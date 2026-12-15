@@ -185,14 +185,17 @@ export default function ProfileScreen() {
 
   const handleSaveGateway = async () => {
     setSavingGateway(true);
-    const ok = await api.setServerUrl(gatewayDraft);
-    setSavingGateway(false);
-    if (!ok) {
-      setGatewayError("服务器地址需要以 http:// 或 https:// 开头");
-      return;
+    try {
+      if (!(await api.setServerUrl(gatewayDraft))) {
+        setGatewayError("服务器地址需要以 http:// 或 https:// 开头");
+        return;
+      }
+      setGatewayOpen(false);
+    } catch (error) {
+      setGatewayError(error instanceof Error ? error.message : "无法切换服务器");
+    } finally {
+      setSavingGateway(false);
     }
-    setGatewayOpen(false);
-    await logout();
   };
 
   const pushEnabled = pushState.permission === "granted";

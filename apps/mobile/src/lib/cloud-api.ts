@@ -105,7 +105,14 @@ export class CloudApi {
     const raw = await secure.get(SESSION_KEY);
     if (raw) {
       const parsed = safeJson(raw) as CloudSession | null;
-      this.session = parsed && typeof parsed.accessToken === "string" ? parsed : null;
+      if (parsed && typeof parsed.accessToken === "string" && parsed.accessToken
+        && typeof parsed.refreshToken === "string" && parsed.refreshToken
+        && Number.isFinite(parsed.accessExpiresAt) && Number.isFinite(parsed.refreshExpiresAt)
+        && typeof parsed.user?.id === "string" && typeof parsed.user.email === "string") {
+        this.session = parsed;
+      } else {
+        await secure.remove(SESSION_KEY);
+      }
     }
   }
 
@@ -116,6 +123,8 @@ export class CloudApi {
   public async setServerUrl(raw: string): Promise<boolean> {
     const normalized = normalizeServerUrl(raw);
     if (!normalized) return false;
+    if (normalized === this.baseUrl) return true;
+    await this.logout();
     this.baseUrl = normalized;
     await prefs.set(SERVER_URL_PREF, normalized);
     return true;
@@ -160,15 +169,21 @@ export class CloudApi {
   }
 
   public async logout(): Promise<void> {
+    // Stop new authenticated requests immediately, and use the previous gateway for revocation.
     const refreshToken = this.session?.refreshToken;
+    const previousGateway = this.baseUrl;
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 5000);
+    const clearing = this.persist(null);
     if (refreshToken) {
       try {
-        await this.rawRequest("POST", "/v1/auth/logout", { body: { refreshToken } });
+        await this.rawRequest("POST", "/v1/auth/logout", { body: { refreshToken }, signal: controller.signal }, previousGateway);
       } catch {
         // 登出失败不阻塞本机清会话
       }
     }
-    await this.persist(null);
+    clearTimeout(timeout);
+    await clearing;
   }
 
   // ---------- 第三方授权（Codex 式浏览器授权 + 轮询取会话） ----------
@@ -190,12 +205,22 @@ export class CloudApi {
 
   /** 轮询授权结果；成功后立刻落盘会话 */
   public async pollOAuth(flowId: string): Promise<OAuthPollResult> {
-    const json = await this.rawRequest<OAuthPollResult>(
-      "GET",
-      `/v1/auth/oauth/desktop-poll?flow_id=${encodeURIComponent(flowId)}`
-    );
-    if (json.status === "success" && json.session) await this.persist(json.session);
-    return json;
+    const gateway = this.baseUrl;
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 8000);
+    try {
+      const json = await this.rawRequest<OAuthPollResult>(
+        "GET",
+        `/v1/auth/oauth/desktop-poll?flow_id=${encodeURIComponent(flowId)}`,
+        { signal: controller.signal },
+        gateway
+      );
+      if (this.baseUrl !== gateway) throw new Error("服务器已变更，请重新授权");
+      if (json.status === "success" && json.session) await this.persist(json.session);
+      return json;
+    } finally {
+      clearTimeout(timeout);
+    }
   }
 
   public async cancelOAuth(flowId: string): Promise<void> {
@@ -293,9 +318,17 @@ export class CloudApi {
       params.signal?.addEventListener("abort", onExternalAbort, { once: true });
     }
 
+    const gateway = this.baseUrl;
+    const userId = this.session?.user.id;
+    const assertCurrent = () => {
+      if (this.baseUrl !== gateway || !userId || this.session?.user.id !== userId) {
+        throw new RpcError(CLOUD_ERRORS.UNAUTHORIZED, "登录状态已变化");
+      }
+    };
     const openStream = async (token: string): Promise<Response> => {
+      assertCurrent();
       try {
-        return await streamingFetch(`${this.baseUrl}/v1/ai/chat/completions`, {
+        return await streamingFetch(`${gateway}/v1/ai/chat/completions`, {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
@@ -308,7 +341,7 @@ export class CloudApi {
       } catch (err) {
         if (timedOut) throw new RpcError(-32603, "模型响应超时，请稍后重试");
         if (params.signal?.aborted) throw err;
-        throw unreachableError(this.baseUrl);
+        throw unreachableError(gateway);
       }
     };
 
@@ -321,6 +354,7 @@ export class CloudApi {
         const text = await response.text().catch(() => "");
         const err = errorFrom(response.status, safeJson(text), text);
         if (response.status === 401 || err.code === CLOUD_ERRORS.UNAUTHORIZED) {
+          assertCurrent();
           const fresh = await this.refresh(true);
           armTimer(FIRST_BYTE_TIMEOUT_MS);
           response = await openStream(fresh.accessToken);
@@ -395,7 +429,7 @@ export class CloudApi {
             if (!receivedOutput && rawBuffer.length < 4096) rawBuffer += decoded;
             parser.feed(decoded);
           }
-          if (failure) break;
+          if (failure || parser.done) break;
         }
         parser.flush();
       } finally {
@@ -622,6 +656,9 @@ export class CloudApi {
       const fresh = await this.rawRequest<CloudSession>("POST", "/v1/auth/refresh", {
         body: { refreshToken: current.refreshToken }
       });
+      if (this.session?.refreshToken !== current.refreshToken) {
+        throw new RpcError(CLOUD_ERRORS.UNAUTHORIZED, "登录状态已变化");
+      }
       await this.persist(fresh);
       return fresh;
     })();
@@ -631,6 +668,7 @@ export class CloudApi {
     } catch (err) {
       // refreshToken 已失效（旋转作废 / 全端下线）：清会话回登录页
       if (
+        this.session?.refreshToken === current.refreshToken &&
         err instanceof RpcError &&
         (err.code === CLOUD_ERRORS.INVALID_REFRESH_TOKEN || err.code === CLOUD_ERRORS.UNAUTHORIZED)
       ) {
@@ -651,12 +689,12 @@ export class CloudApi {
 
   // ---------- HTTP 基建 ----------
 
-  private async rawRequest<T>(method: string, path: string, options: RequestOptions = {}): Promise<T> {
+  private async rawRequest<T>(method: string, path: string, options: RequestOptions = {}, baseUrl = this.baseUrl): Promise<T> {
     const headers: Record<string, string> = { "Content-Type": "application/json" };
     if (options.bearer) headers.Authorization = `Bearer ${options.bearer}`;
     let response: Response;
     try {
-      response = await fetch(`${this.baseUrl}${path}`, {
+      response = await fetch(`${baseUrl}${path}`, {
         method,
         headers,
         body: options.body === undefined ? undefined : JSON.stringify(options.body),
@@ -664,7 +702,7 @@ export class CloudApi {
       });
     } catch (err) {
       if (options.signal?.aborted) throw err;
-      throw unreachableError(this.baseUrl);
+      throw unreachableError(baseUrl);
     }
     const text = await response.text();
     const json = text ? safeJson(text) : null;
@@ -674,13 +712,23 @@ export class CloudApi {
 
   /** 带 Bearer 的请求：401 时静默刷新后重试一次 */
   private async authedRequest<T>(method: string, path: string, options: RequestOptions = {}): Promise<T> {
+    const gateway = this.baseUrl;
+    const userId = this.session?.user.id;
+    const assertCurrent = () => {
+      if (this.baseUrl !== gateway || !userId || this.session?.user.id !== userId) {
+        throw new RpcError(CLOUD_ERRORS.UNAUTHORIZED, "登录状态已变化");
+      }
+    };
     const token = await this.validAccessToken();
+    assertCurrent();
     try {
-      return await this.rawRequest<T>(method, path, { ...options, bearer: token });
+      return await this.rawRequest<T>(method, path, { ...options, bearer: token }, gateway);
     } catch (err) {
       if (err instanceof RpcError && err.code === CLOUD_ERRORS.UNAUTHORIZED) {
+        assertCurrent();
         const fresh = await this.refresh(true);
-        return await this.rawRequest<T>(method, path, { ...options, bearer: fresh.accessToken });
+        assertCurrent();
+        return await this.rawRequest<T>(method, path, { ...options, bearer: fresh.accessToken }, gateway);
       }
       throw err;
     }

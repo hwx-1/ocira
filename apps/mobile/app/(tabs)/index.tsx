@@ -1,3 +1,4 @@
+import { randomUUID } from "expo-crypto";
 import * as Clipboard from "expo-clipboard";
 import * as Haptics from "expo-haptics";
 import { useRouter } from "expo-router";
@@ -382,10 +383,10 @@ export default function HomeChatScreen() {
 
   // 将已绑定会话的消息同步到本地缓存，切换会话再切回时立刻可见
   useEffect(() => {
-    if (activeId && !loadingHistory && messages.length > 0) {
+    if (openSeq === lastHandledOpenSeqRef.current && activeId && !loadingHistory && messages.length > 0) {
       conversationCacheRef.current.set(activeId, messages);
     }
-  }, [activeId, loadingHistory, messages]);
+  }, [activeId, loadingHistory, messages, openSeq]);
 
   const displayName = session?.user.displayName || session?.user.email.split("@")[0] || "";
   const runningTasks = useMemo(() => tasks.filter((t) => isTaskActive(t.status)), [tasks]);
@@ -530,11 +531,13 @@ export default function HomeChatScreen() {
       setLoadingHistory(true);
     }
 
+    const historySeq = requestSeqRef.current;
     let cancelled = false;
+    const historyCurrent = () => !cancelled && requestSeqRef.current === historySeq && activeIdRef.current === targetId;
     void api
       .fetchMessagePage(targetId, { limit: 100 })
       .then((page) => {
-        if (cancelled) return;
+        if (!historyCurrent()) return;
         const remote = page.messages.map(toChatMessage).filter((item): item is ChatMessage => item !== null);
         setHasOlderMessages(page.hasMore);
         setOlderCursor(page.nextCursor);
@@ -554,10 +557,10 @@ export default function HomeChatScreen() {
         }
       })
       .catch((err: unknown) => {
-        if (!cancelled) setError(err instanceof Error ? err.message : String(err));
+        if (historyCurrent()) setError(err instanceof Error ? err.message : String(err));
       })
       .finally(() => {
-        if (!cancelled) setLoadingHistory(false);
+        if (!cancelled && activeIdRef.current === targetId) setLoadingHistory(false);
       });
     return () => {
       cancelled = true;
@@ -807,7 +810,7 @@ export default function HomeChatScreen() {
 
       messageSeqRef.current += 1;
       const userMessage: ChatMessage = {
-        id: `local-u-${messageSeqRef.current}`,
+        id: `local-u-${randomUUID()}`,
         role: "user",
         content: text,
         images: attached.map((img) => img.uri),
@@ -984,11 +987,16 @@ export default function HomeChatScreen() {
     const failed = messages[assistantIndex];
     for (let i = assistantIndex - 1; i >= 0; i--) {
       if (messages[i]?.role === "user") {
-        const userText = messages[i].content;
+        const original = messages[i];
+        if (original.images?.length || original.files?.length) {
+          setError("请重新选择原消息的附件后发送");
+          return;
+        }
+        const userText = original.content;
         if (failed?.role === "assistant" && failed.error && !failed.content) {
           setMessages((prev) => prev.filter((m) => m.id !== failed.id));
         }
-        void sendText(userText);
+        void sendText(userText, { images: [], files: [], consumeDraft: false });
         return;
       }
     }

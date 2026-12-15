@@ -1,4 +1,4 @@
-import { useRouter } from "expo-router";
+import { useLocalSearchParams, useRouter } from "expo-router";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { RefreshControl, ScrollView, StyleSheet, Text, View } from "react-native";
 import {
@@ -45,6 +45,7 @@ const FILTER_OPTIONS: Array<{ value: TaskFilter; label: string }> = [
 
 export default function TasksScreen() {
   const router = useRouter();
+  const { approvalId } = useLocalSearchParams<{ approvalId?: string }>();
   const { theme } = useTheme();
   const { openDrawer } = useDrawer();
   const { api } = useSession();
@@ -138,6 +139,12 @@ export default function TasksScreen() {
   const [newTaskOpen, setNewTaskOpen] = useState(false);
   const [approvalSheetOpen, setApprovalSheetOpen] = useState(false);
   const [deviceSheetOpen, setDeviceSheetOpen] = useState(false);
+  useEffect(() => {
+    if (!approvalId || !approvals.some((approval) => approval.approvalId === approvalId)) return;
+    setApprovalSheetOpen(true);
+    router.setParams({ approvalId: undefined });
+  }, [approvalId, approvals, router]);
+
 
   useEffect(() => {
     if (!resyncedAt) return;

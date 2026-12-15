@@ -1,6 +1,6 @@
-import { Stack, useRouter, useSegments } from "expo-router";
+import { Stack, useRootNavigationState, useRouter, useSegments } from "expo-router";
 import { StatusBar } from "expo-status-bar";
-import { useEffect } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ActivityIndicator, View } from "react-native";
 import * as Notifications from "expo-notifications";
 import { SafeAreaProvider } from "react-native-safe-area-context";
@@ -35,24 +35,45 @@ function RootNavigator() {
   const { ready, session } = useSession();
   const segments = useSegments();
   const router = useRouter();
+  const rootKey = useRootNavigationState()?.key;
+  const onLogin = segments[0] === "login";
+  const [pending, setPending] = useState<Notifications.NotificationResponse | null>(null);
+  const handled = useRef<string | null>(null);
 
   // 登录门禁：未登录只放行 /login，登录后回到主界面
   useEffect(() => {
-    if (!ready) return;
-    const onLogin = segments[0] === "login";
+    if (!ready || !rootKey) return;
     if (!session && !onLogin) router.replace("/login");
     else if (session && onLogin) router.replace("/");
-  }, [ready, session, segments, router]);
+  }, [ready, rootKey, session, onLogin, router]);
 
   useEffect(() => {
+    let active = true;
+    let receivedLive = false;
     const subscription = Notifications.addNotificationResponseReceivedListener((response) => {
-      routeNotificationData(router, response.notification.request.content.data);
+      receivedLive = true;
+      setPending(response);
     });
     void Notifications.getLastNotificationResponseAsync().then((response) => {
-      if (response) routeNotificationData(router, response.notification.request.content.data);
-    });
-    return () => subscription.remove();
-  }, [router]);
+      if (active && !receivedLive && response) setPending(response);
+    }).catch(() => undefined);
+    return () => {
+      active = false;
+      subscription.remove();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!ready || !rootKey || !session || onLogin || !pending) return;
+    const request = pending.notification.request;
+    const key = `${request.identifier}:${pending.actionIdentifier}`;
+    if (handled.current !== key) {
+      handled.current = key;
+      routeNotificationData(router, request.content.data);
+    }
+    setPending(null);
+    void Notifications.clearLastNotificationResponseAsync().catch(() => undefined);
+  }, [ready, rootKey, session, onLogin, pending, router]);
 
   if (!ready) {
     return (

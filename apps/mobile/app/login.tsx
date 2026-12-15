@@ -64,6 +64,7 @@ export default function LoginScreen() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [cooldown, setCooldown] = useState(0);
+  const [serverUrl, setServerUrl] = useState(() => api.getServerUrl());
   const [serverOpen, setServerOpen] = useState(false);
   const [serverDraft, setServerDraft] = useState("");
   const [serverError, setServerError] = useState<string | null>(null);
@@ -89,7 +90,7 @@ export default function LoginScreen() {
     return () => {
       alive = false;
     };
-  }, [api]);
+  }, [api, serverUrl]);
 
   useEffect(() => {
     if (cooldown <= 0) return;
@@ -129,10 +130,20 @@ export default function LoginScreen() {
   };
 
   const handleSaveServer = async () => {
+    if (busy) return;
+    const before = api.getServerUrl();
     const ok = await api.setServerUrl(serverDraft);
     if (!ok) {
       setServerError("地址需以 http:// 或 https:// 开头");
       return;
+    }
+    const next = api.getServerUrl();
+    if (next !== before) {
+      setProviders([]);
+      setCode("");
+      setStep("email");
+      setCooldown(0);
+      setServerUrl(next);
     }
     setServerError(null);
     setError(null);

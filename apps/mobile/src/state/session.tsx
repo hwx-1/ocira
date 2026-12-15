@@ -24,14 +24,16 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   const [session, setSession] = useState<CloudSession | null>(null);
 
   useEffect(() => {
+    let active = true;
     const off = api.onSessionChange(setSession);
     void api
       .hydrate()
       .then(() => {
-        setSession(api.getSession());
+        if (active) setSession(api.getSession());
       })
-      .finally(() => setReady(true));
-    return off;
+      .catch(() => { if (active) setSession(null); })
+      .finally(() => { if (active) setReady(true); });
+    return () => { active = false; off(); };
   }, [api]);
 
   const sendCode = useCallback((email: string) => api.sendLoginCode(email), [api]);
@@ -46,21 +48,45 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   const loginWithProvider = useCallback(
     async (provider: OAuthProvider) => {
       const { flowId, authUrl } = await api.startOAuth(provider);
-      // 浏览器要等用户手动关闭才 resolve，这里不 await，靠轮询拿结果
-      const browser = WebBrowser.openBrowserAsync(authUrl, { enableBarCollapsing: true });
+      // Android 返回 opened 不意味着用户关了浏览器；iOS 的 cancel/dismiss 才结束轮询。
+      let closed = false;
+      let browserError: unknown;
+      let wakePoll: (() => void) | undefined;
+      void Promise.resolve().then(() =>
+        WebBrowser.openBrowserAsync(authUrl, { enableBarCollapsing: true })
+      ).then((result) => {
+        closed = result.type === "cancel" || result.type === "dismiss";
+        if (closed) wakePoll?.();
+      }, (error: unknown) => {
+        closed = true;
+        browserError = error;
+        wakePoll?.();
+      });
       const deadline = Date.now() + 5 * 60_000;
+      let succeeded = false;
       try {
         while (Date.now() < deadline) {
-          await new Promise((resolve) => setTimeout(resolve, 1500));
+          if (!closed) {
+            await new Promise<void>((resolve) => {
+              const finish = () => { clearTimeout(timer); wakePoll = undefined; resolve(); };
+              const timer = setTimeout(finish, 1500);
+              wakePoll = finish;
+            });
+          }
+          if (browserError) throw browserError;
+          const finalPoll = closed;
           const result = await api.pollOAuth(flowId);
-          if (result.status === "success" && result.session) return;
+          if (result.status === "success" && result.session) {
+            succeeded = true;
+            return;
+          }
           if (result.status === "expired") throw new Error("授权已过期，请重新发起");
+          if (finalPoll) throw new Error("已取消授权");
         }
         throw new Error("授权超时（5 分钟），请重新发起");
       } finally {
-        void browser.catch(() => undefined);
-        await WebBrowser.dismissBrowser().catch(() => undefined);
-        await api.cancelOAuth(flowId);
+        if (!closed) void WebBrowser.dismissBrowser().catch(() => undefined);
+        if (!succeeded) void api.cancelOAuth(flowId);
       }
     },
     [api]

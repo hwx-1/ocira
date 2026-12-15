@@ -58,3 +58,15 @@ test("createSseParser handles split chunks and ignores [DONE]", () => {
     '{"choices":[{"delta":{"content":"好"}}]}'
   ]);
 });
+
+test("stream stops after a split DONE and drops trailing data", () => {
+  const payloads: string[] = [];
+  const parser = createSseParser((p) => payloads.push(p));
+  parser.feed("data: first\r\n\r\ndata: [DO");
+  assert.equal(parser.done, false);
+  parser.feed("NE]\r\ndata: ignored\r\n");
+  assert.equal(parser.done, true);
+  parser.feed("data: also ignored\n");
+  parser.flush();
+  assert.deepEqual(payloads, ["first"]);
+});

@@ -1,11 +1,19 @@
 import * as Haptics from "expo-haptics";
-import { ExpoSpeechRecognitionModule, useSpeechRecognitionEvent } from "expo-speech-recognition";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Alert, Linking } from "react-native";
 
 import { joinTranscript } from "./voice-text";
 
 export { joinTranscript };
+
+type SpeechPackage = typeof import("expo-speech-recognition");
+declare function require(name: "expo-speech-recognition"): SpeechPackage;
+const speech = (() => {
+  try { return require("expo-speech-recognition"); } catch { return null; }
+})();
+const ExpoSpeechRecognitionModule = speech?.ExpoSpeechRecognitionModule;
+const useSpeechRecognitionEvent: SpeechPackage["useSpeechRecognitionEvent"] =
+  speech?.useSpeechRecognitionEvent ?? (() => undefined);
 
 function localizeVoiceError(code: string, message?: string): string | null {
   switch (code) {
@@ -84,7 +92,7 @@ export function useVoiceInput(params: {
       if (activeRef.current) {
         activeRef.current = false;
         try {
-          ExpoSpeechRecognitionModule.abort();
+          ExpoSpeechRecognitionModule?.abort();
         } catch {
           // 忽略卸载时的清理异常
         }
@@ -201,7 +209,7 @@ export function useVoiceInput(params: {
     if (!activeRef.current) return;
     void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
     try {
-      ExpoSpeechRecognitionModule.stop();
+      ExpoSpeechRecognitionModule?.stop();
     } catch {
       activeRef.current = false;
       setListening(false);
@@ -216,7 +224,7 @@ export function useVoiceInput(params: {
     onChangeRef.current(baseTextRef.current);
     void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
     try {
-      ExpoSpeechRecognitionModule.abort();
+      ExpoSpeechRecognitionModule?.abort();
     } catch {
       // 忽略取消异常
     }

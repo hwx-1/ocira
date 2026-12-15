@@ -451,8 +451,8 @@ export function RemoteProvider({ children }: { children: ReactNode }) {
   }, [active, clearData, getClient]);
 
   useEffect(() => {
-    if (peerOnline) void refresh();
-  }, [peerOnline, refresh]);
+    if (state === "connected" && peerOnline) void refresh();
+  }, [state, peerOnline, refresh]);
 
   // 连接就绪后订阅事件流（宿主支持 ack 能力位时）
   useEffect(() => {

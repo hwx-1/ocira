@@ -7,6 +7,7 @@ import { Animated, Easing, ScrollView, StyleSheet, Text, View } from "react-nati
 import { Camera, ClipboardPaste, Link, Lock, QrCode } from "lucide-react-native";
 import { TopBar } from "@/components/ChatChrome";
 import { Appear, Banner, Button, Card, Field, IconTile, Screen, SectionTitle } from "@/components/ui";
+import { matchesPairingGateway } from "@/lib/pairing-gateway";
 import { claimPairing, parsePairingLink } from "@/lib/remote-client";
 import { useRemote } from "@/state/remote";
 import { useSession } from "@/state/session";
@@ -78,28 +79,29 @@ export default function PairScreen() {
   const [error, setError] = useState<string | null>(null);
   const [scanning, setScanning] = useState(false);
   const claimingRef = useRef(false);
+  const scanArmed = useRef(false);
 
   const claim = useCallback(
     async (raw: string) => {
       if (claimingRef.current) return;
-      const parsed = parsePairingLink(raw);
-      if (!parsed) {
-        setError("配对链接不完整（需要同时包含配对码与端到端密钥材料）");
-        return;
-      }
       claimingRef.current = true;
+      scanArmed.current = false;
+      setScanning(false);
       setBusy(true);
       setError(null);
       try {
+        const relay = api.getServerUrl();
+        const parsed = parsePairingLink(raw);
+        if (!parsed) throw new Error("配对链接无效");
+        if (!matchesPairingGateway(raw, parsed.relay, relay)) {
+          throw new Error("手机与桌面端的服务器不一致，请核对设置后重试");
+        }
+        const userId = api.getSession()?.user.id;
+        const current = () => userId && api.getSession()?.user.id === userId && api.getServerUrl() === relay;
         const accessToken = await api.validAccessToken();
-        const record = await claimPairing({
-          relay: parsed.relay || api.getServerUrl(),
-          accessToken,
-          code: parsed.code,
-          key: parsed.key,
-          hostPublicKeyB64: parsed.hostPublicKeyB64,
-          clientName: deviceName()
-        });
+        if (!current()) throw new Error("账号或服务器已变更，请重新配对");
+        const record = await claimPairing({ ...parsed, relay, accessToken, clientName: deviceName() });
+        if (!current()) throw new Error("账号或服务器已变更，请重新配对");
         await addPairing(record);
         router.replace("/");
       } catch (err) {
@@ -114,15 +116,20 @@ export default function PairScreen() {
   );
 
   const startScan = async () => {
-    if (!permission?.granted) {
-      const result = await requestPermission();
-      if (!result.granted) {
-        setError("需要相机权限才能扫码，也可以直接粘贴配对链接");
-        return;
+    try {
+      if (!permission?.granted) {
+        const result = await requestPermission();
+        if (!result.granted) {
+          setError("需要相机权限才能扫码，也可以直接粘贴配对链接");
+          return;
+        }
       }
+      setError(null);
+      scanArmed.current = true;
+      setScanning(true);
+    } catch {
+      setError("相机不可用，请粘贴配对链接");
     }
-    setError(null);
-    setScanning(true);
   };
 
   const pasteFromClipboard = async () => {
@@ -159,8 +166,13 @@ export default function PairScreen() {
                     style={styles.camera}
                     facing="back"
                     barcodeScannerSettings={{ barcodeTypes: ["qr"] }}
+                    onMountError={() => {
+                      scanArmed.current = false;
+                      setScanning(false);
+                      setError("无法启动相机，请粘贴配对链接");
+                    }}
                     onBarcodeScanned={({ data }) => {
-                      if (data) void claim(data);
+                      if (scanArmed.current && data) void claim(data);
                     }}
                   />
                   <View style={styles.frameOverlay}>
@@ -170,7 +182,7 @@ export default function PairScreen() {
                 <Button
                   label={busy ? "正在配对…" : "取消扫码"}
                   variant="secondary"
-                  onPress={() => setScanning(false)}
+                  onPress={() => { scanArmed.current = false; setScanning(false); }}
                   disabled={busy}
                 />
               </View>
