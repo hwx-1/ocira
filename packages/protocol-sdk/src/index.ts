@@ -15,3 +15,7 @@ export * from "./group-discussion.js";
 export * from "./plugin-kernel.js";
 export * from "./skills.js";
 export * from "./cloud-history.js";
+
+export * from "./project-conversations.js";
+
+export * from "./editor-migration.js";

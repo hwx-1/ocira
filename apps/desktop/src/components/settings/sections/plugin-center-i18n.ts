@@ -1,7 +1,13 @@
 import { getLanguage } from "../../../lib/i18n";
 
 const zh: Record<string, string> = {
+  "plugins.trust.confirm": "信任来自 {path} 的「{name}」这一配置来源？配置变更需要重新确认。",
+  "plugins.uninstall.confirm": "卸载或移除「{name}」的登记？当前不会删除原始插件包目录。",
+  "plugins.legacyRouting": "允许第三方专家参与路由",
+  "plugins.legacyRoutingDesc": "只控制旧版专家包是否参与任务路由，不会授予扩展权限，也不会启动或停止 MCP 等插件。",
   "plugins.center.title": "扩展与技能",
+  "plugins.center.offline": "引擎未连接。",
+  "plugins.center.loading": "正在读取扩展…",
   "plugins.center.empty": "没有匹配的扩展。点击“扫描”发现本机 Skill、MCP 和插件。",
   "plugins.scan": "扫描",
   "plugins.searchPlaceholder": "搜索名称、来源或路径",
@@ -48,7 +54,13 @@ const zh: Record<string, string> = {
 };
 
 const en: Record<string, string> = {
+  "plugins.trust.confirm": "Trust the configuration source for {name} from {path}? Configuration changes require new confirmation.",
+  "plugins.uninstall.confirm": "Uninstall or remove registration for {name}? Original package directories will not be deleted.",
+  "plugins.legacyRouting": "Allow third-party expert routing",
+  "plugins.legacyRoutingDesc": "Controls whether legacy expert packs participate in task routing. It does not grant permissions or start or stop MCP servers or other plugins.",
   "plugins.center.title": "Extensions & Skills",
+  "plugins.center.offline": "The engine is offline.",
+  "plugins.center.loading": "Loading extensions…",
   "plugins.center.empty": "No matching extensions. Scan to discover local Skills, MCP servers and plugins.",
   "plugins.scan": "Scan",
   "plugins.searchPlaceholder": "Search name, source or path",

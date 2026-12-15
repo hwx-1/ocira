@@ -1,8 +1,12 @@
-import { afterEach, expect, test } from "vitest";
+import { afterEach, expect, test, vi } from "vitest";
 import { applyWindowChrome, cssColorToRgb, TITLEBAR_OVERLAY } from "./window-chrome";
 
+const setBackgroundColor = vi.hoisted(() => vi.fn().mockResolvedValue(undefined));
+vi.mock("@tauri-apps/api/window", () => ({ getCurrentWindow: () => ({ setBackgroundColor }) }));
+
 afterEach(() => {
-  delete (globalThis as { document?: unknown }).document;
+  vi.unstubAllGlobals();
+  vi.clearAllMocks();
 });
 
 test("解析 hex 短写与长写背景色", () => {
@@ -26,16 +30,34 @@ test("不认识的颜色写法交给浏览器规范化，仍不认识则放弃",
 
 test("悬浮标题栏下给 <html> 打标记，关闭时不留标记", () => {
   const dataset: Record<string, string> = {};
-  (globalThis as { document?: unknown }).document = { documentElement: { dataset } };
+  vi.stubGlobal("document", { documentElement: { dataset } });
 
   applyWindowChrome({ overlay: true, background: "#111111" });
   expect(dataset.titlebarOverlay).toBe("true");
 
-  delete dataset.titlebarOverlay;
   applyWindowChrome({ overlay: false, background: "#111111" });
   expect(dataset.titlebarOverlay).toBeUndefined();
 });
 
 test("node / 浏览器预览下不认为是悬浮标题栏", () => {
   expect(TITLEBAR_OVERLAY).toBe(false);
+});
+
+test("原生窗口跟随内置深浅主题、切换自定义背景和恢复默认值，同色不重复同步", async () => {
+  vi.resetModules();
+  vi.stubGlobal("window", { __TAURI_INTERNALS__: {} });
+  vi.stubGlobal("navigator", { userAgent: "Macintosh" });
+  const root = { dataset: {} };
+  vi.stubGlobal("document", { documentElement: root });
+  const style = { backgroundColor: "rgb(24, 25, 28)" };
+  vi.stubGlobal("getComputedStyle", () => style);
+  const { applyWindowChrome: sync } = await import("./window-chrome");
+
+  sync({ background: "" });
+  sync({ background: "" });
+  expect(root.dataset).toMatchObject({ titlebarOverlay: "true" });
+  sync({ background: "#123" });
+  style.backgroundColor = "rgb(255, 255, 255)";
+  sync({ background: "" });
+  expect(setBackgroundColor.mock.calls).toEqual([[[24, 25, 28]], [[17, 34, 51]], [[255, 255, 255]]]);
 });

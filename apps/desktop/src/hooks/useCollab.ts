@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import type { RetryNotice } from "../lib/reply-progress";
 import { daemonRpc } from "../lib/daemon-rpc";
 import {
   applyGroupChatStreamBatch,
@@ -6,6 +7,7 @@ import {
   queueGroupChatStream,
   queueGroupTaskStream,
   STREAM_FLUSH_MS,
+  shouldFlushDiscussion,
   type PendingGroupChatStream,
   type PendingGroupTaskStream
 } from "../lib/group-stream-coalesce";
@@ -45,6 +47,8 @@ export interface WorkerDetail {
 }
 
 export interface GroupChatStreamItem {
+  retry?: RetryNotice;
+  compacting?: boolean;
   streamId: string;
   botId: string;
   replyToId?: number;
@@ -105,7 +109,7 @@ export function useCollab(enabled: boolean) {
   const openWorkerRef = useRef<string | null>(null);
   openWorkerRef.current = openWorkerId;
   const openRunRef = useRef<string | null>(null);
-  openRunRef.current = openRunId;
+  const runRequest = useRef(0);
   /** 高频流式事件先入队，按时间窗合并后再更新 React 状态，避免每个 token 重渲染整页 */
   const pendingGroupChatRef = useRef<Map<string, PendingGroupChatStream>>(new Map());
   const pendingGroupTaskRef = useRef<Map<string, PendingGroupTaskStream>>(new Map());
@@ -359,10 +363,21 @@ export function useCollab(enabled: boolean) {
     setRuns(await daemonRpc.request<RunInfo[]>("run.list", { limit: 50 }));
   }, []);
 
-  const openRun = useCallback(async (runId: string) => {
-    setOpenRunId(runId);
-    setRunDetail(await daemonRpc.request<RunDetail>("run.taskList", { runId }));
+  const refreshRunDetail = useCallback(async (runId: string) => {
+    if (openRunRef.current !== runId) return;
+    const request = ++runRequest.current;
+    const detail = await daemonRpc.request<RunDetail>("run.taskList", { runId });
+    if (openRunRef.current !== runId || runRequest.current !== request) return;
+    setRunDetail(detail);
+    setRuns((previous) => previous.map((run) => run.id === runId ? detail.run : run));
   }, []);
+
+  const openRun = useCallback(async (runId: string) => {
+    if (openRunRef.current !== runId) setRunDetail(null);
+    openRunRef.current = runId;
+    setOpenRunId(runId);
+    await refreshRunDetail(runId);
+  }, [refreshRunDetail]);
 
   const createRun = useCallback(
     async (params: { objective: string; projectPath?: string }) => {
@@ -376,24 +391,43 @@ export function useCollab(enabled: boolean) {
   const createRunTask = useCallback(
     async (params: { runId: string; spec: string; deps?: string[]; expertId?: string; preferredModelId?: string }) => {
       const task = await daemonRpc.request<RunTaskInfo>("run.taskCreate", params);
-      await openRun(params.runId);
+      await refreshRunDetail(params.runId);
       return task;
     },
-    [openRun]
+    [refreshRunDetail]
   );
 
   const updateRunTask = useCallback(
     async (params: { id: string; status?: string; note?: string }) => {
       const task = await daemonRpc.request<RunTaskInfo>("run.taskUpdate", params);
-      await openRun(task.runId);
+      await refreshRunDetail(task.runId);
       return task;
     },
-    [openRun]
+    [refreshRunDetail]
   );
 
   useEffect(() => {
-    if (!enabled) return;
+    if (!enabled) {
+      setStreamingMessages({});
+      return;
+    }
     /** 把当前窗口内累积的高频流式事件一次性写入状态（同一轮事件走一次 React 更新） */
+    let runRefreshTimer: number | undefined;
+    let runListDirty = false;
+    let runDetailDirty: string | undefined;
+    const scheduleRunRefresh = (runId: string, refreshList: boolean) => {
+      runListDirty ||= refreshList;
+      if (runId === openRunRef.current) runDetailDirty = runId;
+      if (runRefreshTimer !== undefined || (!runListDirty && !runDetailDirty)) return;
+      runRefreshTimer = window.setTimeout(() => {
+        runRefreshTimer = undefined;
+        if (runListDirty) void refreshRuns().catch(() => undefined);
+        if (runDetailDirty) void refreshRunDetail(runDetailDirty).catch(() => undefined);
+        runListDirty = false;
+        runDetailDirty = undefined;
+      }, 80);
+    };
+    const startedReplies = new Set<string>();
     const flushGroupStreams = () => {
       streamFlushTimerRef.current = null;
       const chatBatch = [...pendingGroupChatRef.current.values()];
@@ -429,6 +463,16 @@ export function useCollab(enabled: boolean) {
         for (const id of [...loadedRef.current]) void openGroup(id).catch(() => undefined);
       }
     });
+    // The final stream frame and the subsequent group.message share a message ID.
+    // Apply it in the same batch as stream removal to avoid a missing bubble.
+    const acceptMessage = (groupId: string, message?: GroupMessageView) => {
+      if (!message || message.groupId !== groupId || !Number.isSafeInteger(message.id)) return;
+      setMessages((prev) => {
+        const list = prev[groupId];
+        if (!list || list.some((m) => m.id === message.id)) return prev;
+        return { ...prev, [groupId]: [...list, message] };
+      });
+    };
     const unsubEvent = daemonRpc.onEvent((ev) => {
       const type = String(ev.type ?? "");
       if (type === "bot.updated") {
@@ -464,6 +508,8 @@ export function useCollab(enabled: boolean) {
         const modelId = typeof ev.modelId === "string" && ev.modelId ? ev.modelId : undefined;
         const replyToId = typeof ev.replyToId === "number" ? ev.replyToId : undefined;
         if (!groupId || !streamId) return;
+        if (phase === "done") acceptMessage(groupId, ev.message as GroupMessageView | undefined);
+        const delta = typeof ev.delta === "string" ? ev.delta : undefined;
         queueGroupChatStream(
           pendingGroupChatRef.current,
           {
@@ -471,14 +517,16 @@ export function useCollab(enabled: boolean) {
             streamId,
             botId,
             phase,
-            delta: typeof ev.delta === "string" ? ev.delta : undefined,
+            delta,
+            attempt: ev.attempt,
+            waitMs: ev.waitMs,
             modelId,
             replyToId
           },
           Date.now()
         );
-        // 结束事件立即落地，保证「生成中」及时消失；正文增量交给时间窗合并
-        scheduleGroupStreamFlush(phase === "done" || phase === "error");
+        // 首段正文直接显示；高频增量才合批，其余阶段变化不再逐字追赶。
+        scheduleGroupStreamFlush(shouldFlushDiscussion(startedReplies, groupId, streamId, phase, delta));
         return;
       }
       if (type === "dag.plan_created") {
@@ -566,12 +614,7 @@ export function useCollab(enabled: boolean) {
       }
       if (type === "group.message") {
         const groupId = String(ev.groupId ?? "");
-        const message = ev.message as GroupMessageView;
-        setMessages((prev) => {
-          const list = prev[groupId];
-          if (!list || list.some((m) => m.id === message.id)) return prev;
-          return { ...prev, [groupId]: [...list, message] };
-        });
+        acceptMessage(groupId, ev.message as GroupMessageView | undefined);
         return;
       }
       if (type === "group.member_status") {
@@ -634,8 +677,7 @@ export function useCollab(enabled: boolean) {
       }
       if (type === "run.updated" || type === "run.task_update") {
         const runId = String(ev.runId ?? "");
-        if (type === "run.updated") void refreshRuns().catch(() => undefined);
-        if (runId && runId === openRunRef.current) void openRun(runId).catch(() => undefined);
+        if (runId) scheduleRunRefresh(runId, type === "run.updated");
         return;
       }
     });
@@ -650,12 +692,16 @@ export function useCollab(enabled: boolean) {
     return () => {
       unsubState();
       unsubEvent();
+      if (runRefreshTimer !== undefined) window.clearTimeout(runRefreshTimer);
+      runRequest.current++;
+      pendingGroupChatRef.current.clear();
+      pendingGroupTaskRef.current.clear();
       if (streamFlushTimerRef.current !== null) {
         window.clearTimeout(streamFlushTimerRef.current);
         streamFlushTimerRef.current = null;
       }
     };
-  }, [enabled, refreshBots, refreshAutomations, refreshBotRuns, refreshGroups, refreshWorkers, refreshRuns, openGroup, refreshStatuses, refreshWorkerDetail, openRun]);
+  }, [enabled, refreshBots, refreshAutomations, refreshBotRuns, refreshGroups, refreshWorkers, refreshRuns, openGroup, refreshStatuses, refreshWorkerDetail, refreshRunDetail]);
 
   // ---------- 机器人 ----------
 
@@ -788,20 +834,26 @@ export function useCollab(enabled: boolean) {
     async (
       groupId: string,
       content: string,
-      options?: { mode?: "chat" | "task" | "board"; replyToId?: number; skillIds?: string[] }
+      options?: { mode?: "chat" | "task" | "board"; replyToId?: number; skillIds?: string[]; requestId?: string }
     ) => {
-      return daemonRpc.request<{
+      const result = await daemonRpc.request<{
         groupId: string;
         messageId: number;
         mode?: "chat" | "task" | "board";
+        dispatchUnknown?: boolean;
         dispatches: { botId: string; botName: string; workerId: string; taskId: string; status: string }[];
       }>("group.send", {
         groupId,
         content,
         mode: options?.mode ?? "task",
+        requestId: options?.requestId ?? globalThis.crypto.randomUUID(),
         ...(options?.replyToId ? { replyToId: options.replyToId } : {}),
         ...(options?.skillIds && options.skillIds.length > 0 ? { skillIds: options.skillIds } : {})
       });
+      if (result.dispatchUnknown) {
+        throw new Error("消息已保存，但上次派发结果未知；请先核对群消息或工作区，系统不会自动重复派发。");
+      }
+      return result;
     },
     []
   );

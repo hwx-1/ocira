@@ -192,6 +192,22 @@ function sendUpstream(
   });
 }
 
+/** Only advertise a timed outage, never a busy slot, disabled credential or permission denial. */
+function setCooldownHint(res: ServerResponse, model: UpstreamModel) {
+  const now = Date.now();
+  let earliest = Infinity;
+  for (const channel of model.channels) {
+    if (!channel.enabled || (channel.permissionDeniedUntil ?? 0) > now) continue;
+    const readyAt = Math.max(channel.retryAfter, channel.account.retryAfter);
+    if (readyAt <= now) return; // A ready channel may just be at its concurrency limit.
+    earliest = Math.min(earliest, readyAt);
+  }
+  // Recompute after settlement, rounding up so a retry cannot land inside cooldown.
+  // Send seconds only, never forward arbitrary upstream headers or error messages.
+  const seconds = Math.ceil((earliest - now) / 1000);
+  if (Number.isSafeInteger(seconds) && seconds > 0) res.setHeader("Retry-After", String(seconds));
+}
+
 async function upstreamFailure(response: Response, channel: UpstreamChannel): Promise<CloudApiError> {
   const now = Date.now();
   if ([401, 402].includes(response.status)) {
@@ -200,6 +216,7 @@ async function upstreamFailure(response: Response, channel: UpstreamChannel): Pr
   }
   if (response.status === 403) {
     channel.retryAfter = now + 60_000;
+    channel.permissionDeniedUntil = channel.retryAfter;
     return new CloudApiError(-32603, 503, "上游通道无权调用该模型或额度不足");
   }
   if (response.status === 429) {
@@ -293,6 +310,7 @@ export class AiGateway {
         display_name: m.displayName,
         upstream_model_ids: [...new Set(m.channels.map((channel) => channel.upstreamModel))],
         protocol: m.protocol,
+        reasoning_efforts: m.protocol === "gemini" ? undefined : m.reasoningEfforts,
         capabilities: m.capabilities,
         context_window: m.contextWindow,
         price_tier: m.priceTier,
@@ -304,6 +322,7 @@ export class AiGateway {
   }
 
   public async handleInference(req: IncomingMessage, res: ServerResponse, protocol: OfficialModelProtocol, modelAction?: string) {
+    const receivedAt = performance.now();
     const identity = await this.authenticate(req);
     const body = await readInferenceBody(req);
     let modelId = body.model;
@@ -322,7 +341,10 @@ export class AiGateway {
     const free = model.inputPer1k === 0 && model.outputPer1k === 0;
     await this.billing.assertCanUse(identity.userId, free);
     const candidates = availableChannels(model);
-    if (candidates.length === 0) throw new CloudApiError(-32603, 503, "该模型的官方通道目前不可用或已满载");
+    if (candidates.length === 0) {
+      setCooldownHint(res, model);
+      throw new CloudApiError(-32603, 503, "该模型的官方通道目前不可用或已满载");
+    }
 
     // 手机端落库模式：服务端保存用户消息、注入记忆，并以云端历史作为上游上下文
     const persist = body.persist === true;
@@ -377,6 +399,8 @@ export class AiGateway {
     if (res.destroyed) onClose();
     res.setHeader("X-Request-Id", requestId);
 
+    const preparedAt = performance.now();
+    let attempts = 0;
     let used = candidates[0];
     let usage: ModelUsage = { outputChars: 0 };
     let status: "ok" | "aborted" | "upstream_error" = "upstream_error";
@@ -395,6 +419,7 @@ export class AiGateway {
           : undefined;
         const signal = AbortSignal.any([controller.signal, firstResponse.signal]);
         try {
+          attempts++;
           const upstream = await sendUpstream(channel, protocol, requestBody, stream, signal);
           if (!upstream.ok) {
             const err = await upstreamFailure(upstream, channel);
@@ -403,7 +428,12 @@ export class AiGateway {
           }
           if (stream) {
             if (!upstream.body) throw new Error("上游没有返回事件流");
-            await forwardModelStream(upstream.body, res, signal, usage, protocol, () => clearTimeout(firstTimer));
+            await forwardModelStream(upstream.body, res, signal, usage, protocol, () => {
+              clearTimeout(firstTimer);
+              // Only relative counters. The first accepted SSE event may be a tool or
+              // reasoning signal, NOT the user's first visible reply token.
+              res.setHeader("Server-Timing", `ocira-prep;dur=${Math.round(preparedAt - receivedAt)}, ocira-first;dur=${Math.round(performance.now() - preparedAt)}, ocira-attempts;desc="${attempts}"`);
+            });
           } else {
             const reply = await upstream.json();
             readModelReply(reply, usage, protocol);
@@ -484,7 +514,10 @@ export class AiGateway {
       return;
     }
     if (status === "aborted") failure = new CloudApiError(-32603, 504, "模型调用超时");
-    if (!res.headersSent) throw failure;
+    if (!res.headersSent) {
+      if (failure.httpStatus === 502 || failure.httpStatus === 503) setCooldownHint(res, model);
+      throw failure;
+    }
     if (protocol === "gemini") {
       res.destroy(failure);
       return;

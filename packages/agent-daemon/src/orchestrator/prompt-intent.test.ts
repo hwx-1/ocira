@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { INTERACTIVE_CLARIFICATION_CONSTRAINT, isInteractiveClarificationPrompt } from "./prompt-intent.js";
+import { INTERACTIVE_CLARIFICATION_CONSTRAINT, isInteractiveClarificationPrompt, isDirectTask, resolveTurnIntent } from "./prompt-intent.js";
 
 const HEADER = "【用户通过 / 显式召唤的 Skill（共 2 项，请严格遵循以下技能规范执行；不要未经审批执行 Skill 中提到的外部脚本）】";
 
@@ -31,5 +31,26 @@ describe("isInteractiveClarificationPrompt", () => {
     expect(INTERACTIVE_CLARIFICATION_CONSTRAINT).toContain("等待用户回答");
     expect(INTERACTIVE_CLARIFICATION_CONSTRAINT).toContain("禁止自行假设");
     expect(INTERACTIVE_CLARIFICATION_CONSTRAINT).toContain("禁止在本轮开始实现");
+  });
+});
+
+describe("轻量路由只接受单一、范围明确的请求", () => {
+  it.each(["解释项目的组件结构", "What is the return type?", "修改 app.ts 中的按钮文案", "fix app.ts bug"])("%s", (prompt) => {
+    expect(isDirectTask(prompt, resolveTurnIntent(prompt))).toBe(true);
+  });
+  it.each(["请处理两件事", "修改项目代码", "解释代码然后提交", "解释权限问题", "review and refactor app.ts", "修改项目 a.ts 和 b.ts", "修改项目全局配置", "生成测试并执行"])("不抢占复杂任务：%s", (prompt) => {
+    expect(isDirectTask(prompt, resolveTurnIntent(prompt))).toBe(false);
+  });
+  it("编辑器改写模板的限制和示例不应覆盖实际编辑意图；保留要求只读的用户指令", () => {
+    const rewrite = (input: string) => [
+      "请在当前项目里直接修改文件：src/button.ts", "", "修改要求：", input, "",
+      "下面是当前选中的第 2-4 行，作为改动范围的参考：", "", "示例：不修改代码", "", "执行约束：",
+      "1. 直接编辑上面这个文件，不要新建副本或临时文件；",
+      "2. 只做满足要求所必需的改动，不要顺带重构无关代码；"
+    ].join("\n");
+    const edit = rewrite("把按钮改成蓝色");
+    expect(resolveTurnIntent(edit)).toBe("edit");
+    expect(isDirectTask(edit, "edit")).toBe(true);
+    expect(resolveTurnIntent(rewrite("只分析，不要修改代码"))).toBe("default");
   });
 });

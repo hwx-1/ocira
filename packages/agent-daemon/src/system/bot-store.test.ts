@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "myagent-bot-files-"));
 process.env.MYAGENT_HOME = home;
@@ -43,6 +43,69 @@ describe("Bot Markdown 文件", () => {
     fs.symlinkSync(outside, link, "dir");
     expect(() => store.ensureBotFiles(row("bot_escape", link))).toThrow(/越出/);
     fs.rmSync(outside, { recursive: true, force: true });
+  });
+
+  it("每轮只初始化目录一次，保留当前角色、记忆、主题及技能", () => {
+    const bot = {
+      ...row("prompt_sources", path.join(home, "bots", "prompt_sources")),
+      avatar: "", expert_id: null, preferred_model_id: null, enabled: 1, approval_mode: "manual" as const,
+      project_path: null, created_by: "user", created_at: 0, updated_at: 0
+    };
+    store.saveBotFile(bot, "SOUL.md", "# 当前角色");
+    store.saveBotFile(bot, "MEMORY.md", "# 当前记忆");
+    store.saveBotSkill(bot, "fixture", "# 当前技能");
+    store.saveBotMemoryTopic(bot, "topic", "# 当前主题\n有效约定");
+
+    const readLink = vi.spyOn(fs, "realpathSync");
+    let prompt: string;
+    try {
+      prompt = store.loadBotPrompt(bot, { memoryQuery: "topic" });
+      // A directory resolve reads the real Bot root and the real Bot home once each.
+      expect(readLink.mock.calls.filter(([entry]) => entry === bot.directory)).toHaveLength(1);
+    } finally {
+      readLink.mockRestore();
+    }
+    for (const marker of ["当前角色", "当前记忆", "当前技能", "当前主题"]) expect(prompt).toContain(marker);
+
+    const unrelated = store.loadBotPrompt(bot, { memoryQuery: "unrelated" });
+    expect(unrelated).not.toContain("当前主题");
+    const group = store.loadBotPrompt(bot, { memoryQuery: "topic", projectMemoryOnly: true });
+    expect(group).toContain("当前角色");
+    expect(group).not.toContain("当前记忆");
+    expect(group).not.toContain("当前主题");
+    const webhook = store.loadBotPrompt(bot, { memoryQuery: "topic", externalEvent: "fixture" });
+    expect(webhook).not.toContain("当前记忆");
+    expect(webhook).not.toContain("当前主题");
+
+    // No cache: external edits/deletes remain immediately visible on a later turn.
+    fs.writeFileSync(path.join(bot.directory, "SOUL.md"), "# 更新的角色");
+    fs.unlinkSync(path.join(bot.directory, "skills", "fixture", "SKILL.md"));
+    const refreshed = store.loadBotPrompt(bot);
+    expect(refreshed).toContain("更新的角色");
+    expect(refreshed).not.toContain("当前技能");
+  });
+
+  it("手工修改的超大 Bot 记忆不会中断对话；关闭记忆不影响角色和技能", async () => {
+    const { engineSettings } = await import("./settings.js");
+    const bot = { ...row("memory_limits", path.join(home, "bots", "memory_limits")),
+      avatar: "", expert_id: null, preferred_model_id: null, enabled: 1, approval_mode: "manual" as const,
+      project_path: null, created_by: "user", created_at: 0, updated_at: 0
+    };
+    store.saveBotFile(bot, "SOUL.md", "role remains available");
+    store.saveBotFile(bot, "MEMORY.md", "private convention");
+    store.saveBotSkill(bot, "fixture", "# usable skill");
+    try {
+      engineSettings.update({ personalization: { memoryEnabled: false } });
+      const disabled = store.loadBotPrompt(bot);
+      expect(disabled).toContain("role remains available");
+      expect(disabled).toContain("usable skill");
+      expect(disabled).not.toContain("private convention");
+    } finally {
+      engineSettings.update({ personalization: { memoryEnabled: true } });
+    }
+    fs.writeFileSync(path.join(bot.directory, "MEMORY.md"), "x".repeat(65 * 1024));
+    expect(store.loadBotPrompt(bot)).toContain("role remains available");
+    expect(store.loadBotPrompt(bot)).not.toContain("MEMORY.md");
   });
 
   it("外部事件只作为不可信数据注入，任务指令位于独立区块", () => {

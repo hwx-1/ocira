@@ -212,6 +212,10 @@ export class PtySandboxRunner {
               : "用户拒绝执行此终端命令"
           };
         }
+        // Cancellation may occur while a command is waiting for human approval.
+        if (abortSignal?.aborted) {
+          return { exitCode: -1, status: "cancelled", output: "任务已取消，命令未执行" };
+        }
         if (background) {
           if (!jobManager) return { error: "当前环境未启用后台 job 系统" };
           const { jobId, pid } = jobManager.start(workspaceRoot, taskId, command, extraRoots);

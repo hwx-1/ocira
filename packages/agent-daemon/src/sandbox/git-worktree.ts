@@ -334,7 +334,9 @@ export function removeWorktreeDir(repoRoot: string, worktreePath: string): boole
     }
     return false;
   }
-  git(repoRoot, ["worktree", "remove", "--force", worktreePath]);
+  // Never force cleanup: Git must reject both local edits and untracked data.
+  // Explicit task discard remains a separate action with its own confirmation.
+  git(repoRoot, ["worktree", "remove", worktreePath]);
   try {
     git(repoRoot, ["worktree", "prune"]);
   } catch {

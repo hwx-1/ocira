@@ -6,6 +6,21 @@
  * 只在能**逐行精确匹配**的情况下返回结果，任何不确定（上下文对不上 / hunk 越界）都返回 null，
  * 由调用方退回纯补丁视图——宁可让人看补丁，也不能给出一个错误的"未来文件"。
  */
+/** Bound both Monaco's line/model cost and pathological wrapped lines. */
+export function exceedsDiffBudget(text: string, maxLines = 50_000): boolean {
+  if (text.length > 2 * 1024 * 1024) return true;
+  let lines = 1;
+  let start = 0;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code !== 10 && code !== 13) continue;
+    if (i - start > 100_000 || ++lines > maxLines) return true;
+    if (code === 13 && text.charCodeAt(i + 1) === 10) i++;
+    start = i + 1;
+  }
+  return text.length - start > 100_000;
+}
+
 interface Op {
   type: "keep" | "add" | "del";
   text: string;
@@ -100,8 +115,9 @@ export function applyUnifiedDiff(original: string, patch: string, options?: { ac
       at = found;
     }
     if (at < cursor) return null;
-    out.push(...src.slice(cursor, at));
-    cursor = at;
+    // A small file can contain hundreds of thousands of lines. Spreading
+    // them into push exceeds WebKit/V8 argument limits during React render.
+    while (cursor < at) out.push(src[cursor++]);
     for (const op of hunk.ops) {
       if (op.type === "add") {
         out.push(op.text);
@@ -113,7 +129,7 @@ export function applyUnifiedDiff(original: string, patch: string, options?: { ac
     }
   }
 
-  out.push(...src.slice(cursor));
+  while (cursor < src.length) out.push(src[cursor++]);
   return out.join("\n");
 }
 

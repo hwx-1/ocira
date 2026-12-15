@@ -1,17 +1,32 @@
-import React, { useEffect, useState } from "react";
+import React, { useState } from "react";
 import type { MergeStrategy } from "@myagent/protocol-sdk";
-import { t, useI18n } from "../../../lib/i18n";
+import { useI18n } from "../../../lib/i18n";
 import { useSettings } from "../context";
-import { Card, Note, Row, SectionHeader, Segmented, Switch, TextInput } from "../primitives";
+import { useSettingsDraft } from "../use-settings-draft";
+import { Button, Card, Note, Row, SectionHeader, Segmented, Switch, TextInput } from "../primitives";
 
 /** Git：分支命名模板 / 合并策略 / PR 自动合并（force push 始终禁用） */
 export function GitSection() {
-  useI18n();
+  const { t, lang } = useI18n();
   const { daemon, connected } = useSettings();
   const git = daemon.settings.git;
-  const [template, setTemplate] = useState(git.branchTemplate);
-
-  useEffect(() => setTemplate(git.branchTemplate), [git.branchTemplate]);
+  const template = useSettingsDraft(git.branchTemplate);
+  const [confirming, setConfirming] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const next = template.draft.trim();
+  const validTemplate = Boolean(next) && !/[\s\x00-\x1f\x7f\\~^:?*\[\]]/u.test(next)
+    && !/(?:\.\.|@\{|\/\/|^[.\/-]|[.\/]$|(?:^|\/)\.|\.lock(?:\/|$))/u.test(next)
+    && !/[{}]/u.test(next.replaceAll("{taskId}", ""));
+  const blocked = !connected || daemon.ready === false || daemon.loading || daemon.saving;
+  const save = async (patch: Partial<typeof git>) => {
+    if (blocked) return;
+    setError(null);
+    try {
+      await daemon.update({ git: patch });
+      if (patch.branchTemplate) template.setDraft(patch.branchTemplate);
+      setConfirming(false);
+    } catch (err) { setError(err instanceof Error ? err.message : String(err)); }
+  };
 
   return (
     <div>
@@ -19,43 +34,43 @@ export function GitSection() {
 
       <Card title={t("git.branch")}>
         <Row label={t("git.branchTemplate")} desc={t("git.branchTemplateDesc")}>
-          <TextInput
-            className="w-[260px]"
-            value={template}
-            disabled={!connected}
-            onChange={(e) => setTemplate(e.target.value)}
-            onBlur={() => {
-              const next = template.trim();
-              if (next && next !== git.branchTemplate) void daemon.update({ git: { branchTemplate: next } });
-              else setTemplate(git.branchTemplate);
-            }}
-            onKeyDown={(e) => {
-              if (e.key === "Enter") e.currentTarget.blur();
-            }}
-          />
+          <div className="flex flex-wrap items-center gap-2">
+            <TextInput aria-label={t("git.branchTemplate")} className="w-[225px] max-w-full" value={template.draft}
+              disabled={blocked} onChange={e => template.setDraft(e.target.value)}
+              onKeyDown={e => { if (e.key === "Enter" && template.dirty && validTemplate) void save({ branchTemplate: next }); }} />
+            {template.dirty && <Button disabled={blocked} onClick={template.restore}>{t("common.cancel")}</Button>}
+            <Button disabled={blocked || !template.dirty || !validTemplate} onClick={() => void save({ branchTemplate: next })}>{t("common.save")}</Button>
+          </div>
         </Row>
+        {template.dirty && !validTemplate && <Note tone="err">{lang === "zh" ? "请输入有效的 Git 分支名模板，如 myagent/{taskId}。" : "Enter a valid Git branch template, such as myagent/{taskId}."}</Note>}
       </Card>
 
       <Card title={t("git.merge")}>
         <Row label={t("git.mergeStrategy")} desc={t("git.mergeStrategyDesc")}>
           <Segmented
             value={git.mergeStrategy}
-            disabled={!connected}
+            disabled={blocked}
             options={[
               ["squash", t("git.mergeStrategy.squash")],
               ["merge", t("git.mergeStrategy.merge")],
               ["rebase", t("git.mergeStrategy.rebase")]
             ]}
-            onChange={(mergeStrategy) => void daemon.update({ git: { mergeStrategy: mergeStrategy as MergeStrategy } })}
+            onChange={(mergeStrategy) => void save({ mergeStrategy: mergeStrategy as MergeStrategy })}
           />
         </Row>
         <Row label={t("git.prAutoMerge")} desc={t("git.prAutoMergeDesc")}>
           <Switch
+            label={t("git.prAutoMerge")}
             checked={git.prAutoMerge}
-            disabled={!connected}
-            onChange={(prAutoMerge) => void daemon.update({ git: { prAutoMerge } })}
+            disabled={blocked}
+            onChange={prAutoMerge => prAutoMerge ? setConfirming(true) : void save({ prAutoMerge: false })}
           />
         </Row>
+        {confirming && <Row label={lang === "zh" ? "允许随后创建的 PR 自动合并？" : "Enable automatic merge for future pull requests?"}>
+          <Button disabled={blocked} onClick={() => setConfirming(false)}>{t("common.cancel")}</Button>
+          <Button variant="primary" disabled={blocked} onClick={() => void save({ prAutoMerge: true })}>{lang === "zh" ? "确认开启" : "Enable"}</Button>
+        </Row>}
+        {error && <p role="alert" className="m-0 text-xs text-red">{error}</p>}
         <Note>{t("git.forcePushNote")}</Note>
       </Card>
     </div>

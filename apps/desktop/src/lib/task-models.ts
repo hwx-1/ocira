@@ -1,4 +1,4 @@
-import type { ModelPriceTier, TaskModelOption } from "@myagent/protocol-sdk";
+import type { ModelPriceTier, TaskModelChoice, TaskModelOption } from "@myagent/protocol-sdk";
 
 export const MODEL_GROUPS = [
   { source: "official", label: "官方模型" },
@@ -41,4 +41,16 @@ export function taskModelSummary(model: TaskModelOption) {
     features.push(PRICE_TIER_LABEL[model.priceTier]);
   }
   return features.join("，");
+}
+
+/** A blank picker on a follow-up can mean "unchanged", not "switch to Auto".
+ * Only send a fresh choice for a new task, a user edit, or an explicit summon.
+ * Otherwise let the daemon restore the previous round's effective Bot binding. */
+export function taskRouteRequest(options: {
+  modelId: string; hasModelDirectory: boolean; followUp: boolean; changed: boolean; summoned: boolean;
+}): { modelChoice?: TaskModelChoice; preferredModelId?: string } {
+  const { modelId, hasModelDirectory, followUp, changed, summoned } = options;
+  if (followUp && !changed && !summoned) return {};
+  if (!hasModelDirectory) return modelId ? { preferredModelId: modelId } : {};
+  return { modelChoice: modelId ? { mode: "manual", modelId } : { mode: "auto" } };
 }

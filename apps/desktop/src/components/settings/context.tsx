@@ -2,6 +2,7 @@ import React, { createContext, useContext } from "react";
 import type { CloudSession } from "@myagent/protocol-sdk";
 import type { DaemonSettingsState } from "../../hooks/useDaemonSettings";
 import type { DesktopPrefs } from "../../lib/prefs";
+import type { MemoryManagerProps } from "../MemoryManager";
 import type { AccountOverview } from "../../lib/workspace-types";
 
 export interface SettingsContextValue {
@@ -12,6 +13,10 @@ export interface SettingsContextValue {
   updatePrefs: (patch: Partial<DesktopPrefs>) => void;
   /** 引擎是否已连接：未连接时引擎设置只读 */
   connected: boolean;
+  memoryManager?: MemoryManagerProps;
+  onOpenProjectArchive?: () => void;
+  onMigrationChanged?: () => void;
+  onOpenMigratedProject?: (path: string) => void;
   overview: AccountOverview | null;
   session: CloudSession | null;
   onRefreshLocal: () => void;

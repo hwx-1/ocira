@@ -1,3 +1,4 @@
+import { timing } from "./turn-timing.js";
 import { wrapLanguageModel, type LanguageModelV1 } from "ai";
 import { ModelRetryBudget, ReplayText, type RetryListener } from "./model-retry.js";
 
@@ -14,23 +15,32 @@ export function withModelRetries(model: LanguageModelV1, onRetry?: RetryListener
   return wrapLanguageModel({
     model,
     middleware: {
-      wrapGenerate: ({ params, model }) => new ModelRetryBudget(params.abortSignal, onRetry).run(async () => {
-        const timeout = AbortSignal.timeout(IDLE_MS);
-        try {
-          return await model.doGenerate({ ...params, abortSignal: params.abortSignal ? AbortSignal.any([params.abortSignal, timeout]) : timeout });
-        } catch (error) { throw timeout.aborted ? timeout.reason : error; }
-      }),
+      wrapGenerate: ({ params, model }) => {
+        const trace = timing();
+        trace?.call();
+        return new ModelRetryBudget(params.abortSignal, onRetry).run(async () => {
+          trace?.attempt();
+          const timeout = AbortSignal.timeout(IDLE_MS);
+          try {
+            return await model.doGenerate({ ...params, abortSignal: params.abortSignal ? AbortSignal.any([params.abortSignal, timeout]) : timeout });
+          } catch (error) { throw timeout.aborted ? timeout.reason : error; }
+        });
+      },
       async wrapStream({ params, model }) {
+        const trace = timing();
+        trace?.call();
         const cancelled = new AbortController();
         const signal = params.abortSignal ? AbortSignal.any([params.abortSignal, cancelled.signal]) : cancelled.signal;
         const budget = new ModelRetryBudget(signal, onRetry);
         const replay = new ReplayText();
         const connect = () => budget.run(async () => {
+          trace?.attempt();
           const idle = new AbortController();
           const expire = () => idle.abort(new DOMException("模型连接超时", "TimeoutError"));
           const timer = setTimeout(expire, IDLE_MS);
           try {
             const response = await model.doStream({ ...params, abortSignal: AbortSignal.any([signal, idle.signal]) });
+            trace?.relay(response.rawResponse?.headers?.["server-timing"]);
             return { response, idle };
           } catch (error) {
             throw idle.signal.aborted ? idle.signal.reason : error;
@@ -61,6 +71,9 @@ export function withModelRetries(model: LanguageModelV1, onRetry?: RetryListener
                   if (done) break;
                   timer.refresh();
                   if (value.type === "error") throw value.error;
+                  if (value.type === "text-delta" || value.type === "reasoning" || value.type === "tool-call" || value.type === "tool-call-delta") {
+                    trace?.mark("firstSignalMs");
+                  }
                   if (value.type === "finish") finish = value;
                   else if (value.type === "tool-call" || value.type === "tool-call-delta") pending.push(value);
                   else if (value.type === "text-delta") {

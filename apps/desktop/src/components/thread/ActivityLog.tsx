@@ -202,7 +202,7 @@ function EntryView({
     case "thinking": {
       const stepLive = live && entry.step.endedAt === undefined;
       const duration = entry.step.endedAt !== undefined ? entry.step.endedAt - entry.step.startedAt : undefined;
-      return <ThinkingRow text={entry.step.text} live={stepLive} durationMs={duration} />;
+      return <ThinkingRow live={stepLive} durationMs={duration} />;
     }
     case "text":
       return textVariant === "answer" ? (
@@ -366,10 +366,8 @@ export function ActivityLog({
             return (
               <ThinkingRow
                 key={entry.key}
-                text={entry.step.text}
                 live={stepLive}
                 durationMs={duration}
-                defaultOpen={false}
               />
             );
           }

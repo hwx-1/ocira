@@ -1,8 +1,10 @@
+import { chatProjectMismatch, outgoingChatProject } from "../lib/chat-project";
+import { getReplyTimingRef } from "../lib/reply-timing";
 import { ModelIcon } from "./ModelIcon";
 import React, { useEffect, useRef, useState } from "react";
 import {
   AlertCircle, Archive, ArrowUp, Bot, Check, ChevronDown, ChevronRight, Cloud, GitBranch,
-  Paperclip, Loader2, MessageSquare, Network, PanelRight, Pencil, Plus, RefreshCw, RotateCcw,
+  Folder, Paperclip, Loader2, MessageSquare, Network, PanelRight, Pencil, Plus, RefreshCw, RotateCcw,
   Settings2, Sparkles, Square, Trash2, Undo2, X
 } from "lucide-react";
 import {
@@ -18,7 +20,7 @@ import { useChat } from "../hooks/useChat";
 import { chatColumnMax, chatScrollColumn } from "../lib/layout-column";
 import { useScrollAnchor } from "../lib/scroll-anchor";
 import { useCloudHistory } from "../hooks/useCloudHistory";
-import { relativeTime, type ChatMessageView, type ProjectInfo } from "../lib/workspace-types";
+import { baseName, relativeTime, type ChatMessageView, type ProjectInfo } from "../lib/workspace-types";
 import { usePrefs } from "../hooks/usePrefs";
 import { useI18n } from "../lib/i18n";
 import { filterExperts, groupExpertsByDomain } from "../lib/expert-groups";
@@ -41,7 +43,7 @@ import { parseGeneratedAssets, type GeneratedAssetView } from "../lib/generated-
 import { JumpToLatestButton } from "./thread/JumpToLatestButton";
 import { useJumpToLatest } from "../hooks/useJumpToLatest";
 import { MessageEditor } from "./thread/MessageEditor";
-import { COMPACTING_LABEL, ThinkingRow, WorkingIndicator } from "./thread/ThreadPrimitives";
+import { ReplyList } from "./thread/ReplyProgressRow";
 import { WaitingQueueBar } from "./thread/WaitingQueueBar";
 import { clearDraft, loadDraft, saveDraft } from "../lib/draft-store";
 
@@ -83,7 +85,7 @@ interface BotChatProps extends Omit<ChatViewProps, "chat"> {
   onKickoffConsumed?: () => void;
   onManage: () => void;
   onOpenTask: (taskId: string) => void;
-  onUpdateBotModel?: (botId: string, preferredModelId: string | null) => Promise<void> | void;
+  onUpdateBotModel?: (botId: string, preferredModelId: string | null, reasoningEffort: ReasoningEffort) => Promise<void> | void;
   onRunAutomation?: (automationId: string) => Promise<void> | void;
 }
 
@@ -114,8 +116,8 @@ export function BotChatView(props: BotChatProps) {
     kickedRef.current = true;
     props.onKickoffConsumed?.();
     chat.newSession();
-    void chat.send(BOT_CREATED_KICKOFF, [], props.bot.preferredModelId ?? undefined);
-  }, [props.autoKickoff, props.disabled, props.visible, props.bot.preferredModelId, props.onKickoffConsumed, chat]);
+    void chat.send(BOT_CREATED_KICKOFF, [], props.bot.preferredModelId ?? undefined, undefined, { reasoningEffort: props.bot.reasoningEffort });
+  }, [props.autoKickoff, props.disabled, props.visible, props.bot.preferredModelId, props.bot.reasoningEffort, props.onKickoffConsumed, chat]);
 
   return (
     <ChatView
@@ -141,86 +143,8 @@ export function BotChatView(props: BotChatProps) {
 const ICON_BTN =
   "flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded text-fg-faint hover:bg-hover hover:text-fg";
 
-/**
- * 打字机效果：把模型返回的增量按稳定节奏逐字铺开。
- * 网络分片往往一次给出一大段（甚至整段），直接渲染会「突然出现」；
- * 这里只在展示层做平滑追赶，不改变消息事实数据。
- */
-function useTypewriter(text: string, animate: boolean) {
-  const [shown, setShown] = useState(() => (animate ? "" : text));
-  const shownRef = useRef(animate ? "" : text);
-  const targetRef = useRef(text);
-  targetRef.current = text;
-
-  useEffect(() => {
-    if (!animate) return;
-    let frame = 0;
-    let last = performance.now();
-    const tick = (now: number) => {
-      const target = targetRef.current;
-      const current = shownRef.current;
-      if (!target.startsWith(current)) {
-        // 内容被整体替换（重新生成 / 历史回填）：直接对齐，避免逐字回退
-        shownRef.current = target;
-        setShown(target);
-      } else if (current.length < target.length) {
-        const elapsed = Math.min(now - last, 100);
-        last = now;
-        const backlog = target.length - current.length;
-        // 积压越多追赶越快：既保留打字机观感，也不会长时间落后于真实输出
-        const cps = backlog > 400 ? 900 : backlog > 160 ? 520 : backlog > 40 ? 240 : 110;
-        const step = Math.max(1, Math.round((cps * elapsed) / 1000));
-        const next = target.slice(0, current.length + step);
-        shownRef.current = next;
-        setShown(next);
-      }
-      frame = requestAnimationFrame(tick);
-    };
-    frame = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(frame);
-  }, [animate]);
-
-  return animate ? shown : text;
-}
-
-function ChatThinkingBlock({
-  thinking,
-  streaming,
-  hasReply,
-  turnStartedAt,
-  thinkingDurationMs
-}: {
-  thinking: string;
-  streaming: boolean;
-  hasReply: boolean;
-  turnStartedAt: number | null;
-  thinkingDurationMs?: number;
-}) {
-  const waiting = streaming && !hasReply;
-  if (!waiting && !thinking) return null;
-
-  return (
-    <div className="flex w-full flex-col gap-1.5">
-      {thinking && (
-        <ThinkingRow
-          text={thinking}
-          live={waiting}
-          durationMs={waiting ? undefined : thinkingDurationMs}
-          defaultOpen={false}
-        />
-      )}
-      {waiting && (
-        <WorkingIndicator
-          label={thinking ? "正在思考" : "正在生成回复"}
-          startedAt={turnStartedAt ?? undefined}
-        />
-      )}
-    </div>
-  );
-}
-
 /** 单条消息：用户侧柔和气泡（支持复制、编辑、撤回），助手侧直接平铺 Markdown 排版与复制操作 */
-function ChatMessageItem({
+const ChatMessageItem = React.memo(function ChatMessageItem({
   message,
   streaming,
   botId,
@@ -233,8 +157,8 @@ function ChatMessageItem({
   botId?: string;
   /** 当前项目目录：AI 生成素材的落盘清单一律按它解析成可打开 / 可预览的卡片 */
   projectPath?: string;
-  onEdit?: (messageId: number, newText: string, images: string[]) => Promise<void> | void;
-  onRecall?: (messageId: number) => Promise<void> | void;
+  onEdit?: (message: ChatMessageView, newText: string, images: string[]) => Promise<boolean>;
+  onRecall?: (messageId: number) => Promise<boolean>;
 }) {
   const { lang } = useI18n();
   const [editing, setEditing] = useState(false);
@@ -257,7 +181,8 @@ function ChatMessageItem({
         : { body: finalText, assets: [] as GeneratedAssetView[] },
     [message.role, typing, finalText]
   );
-  const shown = useTypewriter(assetSplit.body, typing);
+  // useChat 已按帧合并增量，不再逐字重放已收到的正文。
+  const shown = assetSplit.body;
 
   if (message.role === "user" && isBotCreatedKickoff(message.content)) {
     return (
@@ -276,8 +201,7 @@ function ChatMessageItem({
       if (!next || !onEdit) return;
       setBusy(true);
       try {
-        await onEdit(message.id, next, message.images ?? []);
-        setEditing(false);
+        if (await onEdit(message, next, message.images ?? [])) setEditing(false);
       } finally {
         setBusy(false);
       }
@@ -349,8 +273,8 @@ function ChatMessageItem({
   return (
     <AssistantReply
       body={shown}
+      bodyRef={getReplyTimingRef(message)}
       state={typing ? "streaming" : "final"}
-      label={typing ? (shown ? (lang === "en" ? "Writing reply" : "正在撰写回复") : undefined) : undefined}
       copyText={finalText}
       codeCursor
       actions={botId && parsed && parsed.proposals.length > 0
@@ -370,7 +294,7 @@ function ChatMessageItem({
       ) : null}
     </AssistantReply>
   );
-}
+});
 
 function ChatTaskCard({ task, projectPath, onOpen, onInspect, executionOpen, artifacts = [] }: {
   task: NonNullable<ChatMessageView["task"]>;
@@ -483,7 +407,6 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
   const [selectedProject, setSelectedProject] = useState<string | null>(null);
   const [inspectorOpen, setInspectorOpen] = useState(true);
   const [sessionsOpen, setSessionsOpen] = useState(false);
-  const [reasoningEffort, setReasoningEffort] = useState<ReasoningEffort>("default");
   const [cloudExpanded, setCloudExpanded] = useState(true);
   const { t, lang } = useI18n();
   const isEn = lang === "en";
@@ -494,10 +417,15 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
   // 主对话栏被 CSS hidden 收起（打开 Bot 对话 / 工具面板）后重新可见时，按离开前的锚点恢复滚动位置
   const { ref: scrollRef } = useScrollAnchor<HTMLDivElement>({ key: "chat-view" });
   const bot = botChat?.bot;
+  const reasoningEffort = bot?.reasoningEffort ?? "default";
   const visible = botChat?.visible ?? true;
   const projectPath = selectedProject ?? bot?.projectPath ?? "";
   // AI 生成素材落盘的目标项目：Bot 与任务模式用选中的项目，普通对话回退到当前打开的项目目录
-  const assetProjectPath = projectPath || workspacePath || "";
+  const newChatProject = bot?.projectPath || (!bot ? workspacePath : "") || "";
+  const sendProject = outgoingChatProject(chat.activeId, newChatProject);
+  const assetProjectPath = taskMode ? (projectPath || workspacePath || "")
+    : chat.activeId ? (chat.activeProjectPath ?? "") : newChatProject;
+  const botScopeConflict = chatProjectMismatch(chat.activeProjectPath, bot?.projectPath);
   const working = chat.streaming || chat.dispatching;
   // 流式回复期间仍允许普通对话输入并自动进入等待发送队列，不锁死输入框
   const composerDisabled = disabled || chat.dispatching || (taskMode && chat.streaming) || switchingModel || chat.loadingHistory || bot?.enabled === false;
@@ -566,7 +494,7 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
 
   /**
    * 贴底跟随 + 「N 条新消息 / 回到最新消息」悬浮按钮（Codex 风格）：
-   * 用户在底部时新内容（含流式逐字铺开）自动跟随；上滑离开底部后不再拽回，
+   * 用户在底部时新内容（含流式增量）自动跟随；上滑离开底部后不再拽回，
    * 改为累计未读条数并浮出按钮，点击后平滑回到最新消息。
    * 只读云端会话不启用（沿用上面按会话首次加载贴底的逻辑）。
    */
@@ -575,7 +503,7 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
     enabled: !showingCloud,
     count: showingCloud ? cloudMessages.length : chat.messages.length,
     streaming: !showingCloud && chat.streaming,
-    followKey: `${showingCloud ? 1 : 0}:${chat.streaming ? 1 : 0}:${chat.compacting ? 1 : 0}:${chat.thinking ? 1 : 0}`,
+    followKey: `${showingCloud ? 1 : 0}:${chat.streaming ? 1 : 0}:${chat.progress?.compacting ? 1 : 0}:${chat.progress?.reasoningAt ? 1 : 0}`,
     resetKey: showingCloud ? `cloud:${viewingCloudId}` : `chat:${chat.activeId}`
   });
 
@@ -675,9 +603,19 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
   };
 
   const hasContent = draft.trim().length > 0 || attachments.length > 0;
-  const canSend = !composerDisabled && !attaching && hasContent && (!taskMode || Boolean(projectPath));
+  const canSend = !composerDisabled && !attaching && hasContent && (taskMode ? Boolean(projectPath) : !botScopeConflict);
 
   const chosenModel = bot ? (bot.preferredModelId ?? "") : modelId;
+  const effectiveExpertId = !bot ? (boundExpertId || undefined) : undefined;
+  const { editMessage } = chat;
+  const editHistoryMessage = React.useCallback(
+    async (message: ChatMessageView, newText: string, images: string[]) => {
+      return editMessage(message.id, newText, images, chosenModel, effectiveExpertId, {
+        attachments: message.attachments, reasoningEffort: bot?.reasoningEffort
+      }, bot?.projectPath);
+    },
+    [editMessage, chosenModel, effectiveExpertId, bot?.reasoningEffort, bot?.projectPath]
+  );
 
   useEffect(() => {
     setModelChangeError(null);
@@ -689,7 +627,6 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
     const inline = resolveInlineSummons(draft, { bots, skills });
     const effectiveBotId = turnBotId || inline.bot?.id || undefined;
     const effectiveSkillIds = [...new Set([...turnSkillIds, ...inline.skills.map((skill) => skill.id)])];
-    const effectiveExpertId = !bot ? (boundExpertId || undefined) : undefined;
     const textToSend = (inline.bot || inline.skills.length > 0 ? inline.cleanedText : draft).trim()
       || (attachments.length ? "请阅读并分析附件，概括主要内容与关键发现。" : "");
     const documents: AttachmentInfo[] = attachments.filter((file) => !isImageAttachment(file)).map((file) => ({
@@ -703,7 +640,7 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
           imageData,
           chosenModel,
           effectiveExpertId,
-          { attachments: documents, summonedBotId: effectiveBotId, skillIds: effectiveSkillIds, projectPath: assetProjectPath || undefined }
+          { attachments: documents, reasoningEffort: bot?.reasoningEffort, summonedBotId: effectiveBotId, skillIds: effectiveSkillIds, projectPath: sendProject }
         );
     if (accepted) {
       clearDraft(draftKey);
@@ -722,13 +659,13 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
     ? (localChoice?.displayName ?? models.find((m) => m.id === chosenModel)?.displayName ?? chosenModel)
     : (bot ? (isEn ? "Chat default" : "聊天默认") : t("botChat.autoModel"));
 
-  const handleBotModelChange = async (nextId: string) => {
+  const handleBotModelChange = async (nextId: string, effort: ReasoningEffort = nextId === chosenModel ? reasoningEffort : "default") => {
     if (!bot || !botChat?.onUpdateBotModel || switchingModel) return;
     setModelChangeError(null);
-    if ((nextId || "") === chosenModel) return;
+    if ((nextId || "") === chosenModel && effort === reasoningEffort) return;
     setSwitchingModel(true);
     try {
-      await botChat.onUpdateBotModel(bot.id, nextId || null);
+      await botChat.onUpdateBotModel(bot.id, nextId || null, effort);
     } catch (err) {
       setModelChangeError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -740,14 +677,14 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
   const retryableUserMessage = lastMessage?.role === "user" ? lastMessage : null;
 
   const retryLastUserMessage = () => {
-    if (!retryableUserMessage || composerDisabled) return;
+    if (!retryableUserMessage || composerDisabled || botScopeConflict) return;
     setModelChangeError(null);
     void chat.send(
       retryableUserMessage.content,
       retryableUserMessage.images ?? [],
       chosenModel || undefined,
       undefined,
-      { retry: true, attachments: retryableUserMessage.attachments, projectPath: assetProjectPath || undefined }
+      { retry: true, reasoningEffort: bot?.reasoningEffort, attachments: retryableUserMessage.attachments, projectPath: sendProject }
     );
   };
 
@@ -1174,7 +1111,7 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
                     <button
                       type="button"
                       onClick={retryLastUserMessage}
-                      disabled={composerDisabled}
+                      disabled={composerDisabled || botScopeConflict}
                       className="inline-flex h-7 items-center gap-1.5 rounded-full bg-accent px-3 text-[12px] font-medium text-accent-contrast transition-opacity hover:opacity-90 disabled:opacity-50"
                     >
                       <RotateCcw size={12} />
@@ -1190,59 +1127,32 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
               <Loader2 size={20} className="animate-spin" />
             </div>
           )}
-          {!showingCloud && !isOnlyKickoffFailed && chat.messages.map((message, index) => {
-            const isLatestAssistant =
-              index === chat.messages.length - 1 && message.role === "assistant";
-            return message.task ? (
-              <ChatTaskCard
-                key={message.id}
-                task={message.task}
-                artifacts={message.artifacts}
-                projectPath={assetProjectPath || undefined}
-                onOpen={botChat?.onOpenTask}
-                onInspect={renderExecution ? () => toggleExecution(message) : undefined}
-                executionOpen={Boolean(execution?.open && executionMessage?.task?.id === message.task.id)}
-              />
-            ) : (
-              <React.Fragment key={`${message.id}_${index}`}>
-                {isLatestAssistant && !chat.compacting && (chat.thinking || (chat.streaming && !message.content)) && (
-                  <ChatThinkingBlock
-                    thinking={chat.thinking}
-                    streaming={chat.streaming}
-                    hasReply={Boolean(message.content)}
-                    turnStartedAt={chat.turnStartedAt}
-                    thinkingDurationMs={chat.thinkingDurationMs}
-                  />
-                )}
+          {!showingCloud && !isOnlyKickoffFailed && (
+            <ReplyList messages={chat.messages} progress={chat.progress}>{(message, index) => {
+              const isLatestAssistant =
+                index === chat.messages.length - 1 && message.role === "assistant";
+              return message.task ? (
+                <ChatTaskCard
+                  key={message.id}
+                  task={message.task}
+                  artifacts={message.artifacts}
+                  projectPath={assetProjectPath || undefined}
+                  onOpen={botChat?.onOpenTask}
+                  onInspect={renderExecution ? () => toggleExecution(message) : undefined}
+                  executionOpen={Boolean(execution?.open && executionMessage?.task?.id === message.task.id)}
+                />
+              ) : (
                 <ChatMessageItem
+                  key={`${message.id}_${index}`}
                   message={message}
-                  streaming={chat.streaming}
+                  streaming={isLatestAssistant && chat.streaming}
                   botId={botChat?.bot.id}
                   projectPath={assetProjectPath || undefined}
-                  onEdit={
-                    !showingCloud
-                      ? async (messageId, newText, imgs) => {
-                          const effectiveExpertId = !bot ? (boundExpertId || undefined) : undefined;
-                          await chat.editMessage(messageId, newText, imgs, chosenModel, effectiveExpertId, {
-                            attachments: message.attachments, projectPath: assetProjectPath || undefined
-                          });
-                        }
-                      : undefined
-                  }
-                  onRecall={!showingCloud ? (messageId) => chat.recallMessage(messageId) : undefined}
+                  onEdit={message.role === "user" && !working && !botScopeConflict ? editHistoryMessage : undefined}
+                  onRecall={message.role === "user" ? chat.recallMessage : undefined}
                 />
-              </React.Fragment>
-            );
-          })}
-          {!showingCloud && chat.compacting && <WorkingIndicator label={COMPACTING_LABEL} />}
-          {!showingCloud && !chat.compacting && chat.streaming && chat.messages.at(-1)?.role !== "assistant" && (
-            <ChatThinkingBlock
-              thinking={chat.thinking}
-              streaming={chat.streaming}
-              hasReply={false}
-              turnStartedAt={chat.turnStartedAt}
-              thinkingDurationMs={chat.thinkingDurationMs}
-            />
+              );
+            }}</ReplyList>
           )}
           {!showingCloud && chat.error && !isOnlyKickoffFailed && (
             <div role="alert" className="flex w-full flex-wrap items-center justify-between gap-2 rounded-xl bg-red-bg px-3.5 py-2.5 text-[12.5px] text-red">
@@ -1264,7 +1174,7 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
                     <button
                       type="button"
                       onClick={retryLastUserMessage}
-                      disabled={composerDisabled}
+                      disabled={composerDisabled || botScopeConflict}
                       className="inline-flex h-7 items-center gap-1 rounded-full bg-surface px-2.5 text-[11.5px] font-medium text-fg hover:bg-hover disabled:opacity-50"
                     >
                       <RotateCcw size={11} />
@@ -1284,6 +1194,17 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
           />
         </div>
 
+        {!showingCloud && !taskMode && chat.activeId && chat.activeProjectPath !== undefined &&
+          (chat.activeProjectPath || newChatProject) && (
+            <div className={`mx-auto flex w-[calc(100%-40px)] items-center gap-1.5 py-1 text-[11px] ${botScopeConflict ? "text-amber" : "text-fg-muted"} ${chatColumnMax(dockOpen)}`}>
+              <Folder size={12} className="shrink-0" aria-hidden />
+              <span className="min-w-0 flex-1 break-words" title={chat.activeProjectPath ?? undefined}>
+                {botScopeConflict ? t("projectArchive.botMoved") : chat.activeProjectPath
+                  ? t("projectArchive.chatProject", { project: baseName(chat.activeProjectPath) })
+                  : t("projectArchive.chatUnbound")}
+              </span>
+            </div>
+          )}
         {modelChangeError && (
           <div role="alert" className={`mx-auto flex w-[calc(100%-40px)] items-center gap-2 text-xs text-red ${chatColumnMax(dockOpen)}`}>
             <span className="min-w-0 flex-1 break-words">
@@ -1563,7 +1484,7 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
                 autoImportOnSelect
                 onChange={(nextId) => void handleBotModelChange(nextId)}
                 reasoningEffort={reasoningEffort}
-                onReasoningEffortChange={setReasoningEffort}
+                onReasoningEffortChange={(effort) => void handleBotModelChange(chosenModel, effort)}
                 variant="compact"
                 align="right"
                 disabled={composerDisabled}

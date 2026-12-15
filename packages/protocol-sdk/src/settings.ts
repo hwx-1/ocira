@@ -41,7 +41,7 @@ export const EngineSettingsSchema = z.object({
   approval: z.object({
     policy: ApprovalPolicySchema.default("by-risk"),
     /** 中风险审批挂起超时（0 = 不超时）；高风险始终等待人工 */
-    timeoutMs: z.number().int().min(0).default(30 * 60_000),
+    timeoutMs: z.number().int().min(0).max(2_147_483_647).default(30 * 60_000),
     /** by-risk 档下免审的命令前缀（只读白名单之外的补充） */
     allowedCommandPrefixes: z.array(z.string()).default([]),
     /** 免审可写路径（相对工作目录） */
@@ -66,7 +66,7 @@ export const EngineSettingsSchema = z.object({
     customInstructions: z.string().default(""),
     outputVerbosity: OutputVerbositySchema.default("default"),
     memoryEnabled: z.boolean().default(true),
-    /** 任务结束后后台从对话中提炼记忆（消耗模型额度） */
+    /** 允许本机已完成的对话和任务识别明确的长期记忆指令（不额外调用模型） */
     memoryAutoGenerate: z.boolean().default(false)
   }).default({}),
 
@@ -221,8 +221,8 @@ export function deepMerge<T>(base: T, overrides: unknown): T {
   if (!isPlainObject(overrides)) return (overrides === undefined ? base : (overrides as T));
   const target: Record<string, unknown> = isPlainObject(base) ? { ...(base as Record<string, unknown>) } : {};
   for (const [key, value] of Object.entries(overrides)) {
-    if (value === undefined) continue;
-    const current = target[key];
+    if (value === undefined || key === "__proto__" || key === "constructor" || key === "prototype") continue;
+    const current = Object.prototype.hasOwnProperty.call(target, key) ? target[key] : undefined;
     target[key] = isPlainObject(value) && isPlainObject(current) ? deepMerge(current, value) : value;
   }
   return target as T;

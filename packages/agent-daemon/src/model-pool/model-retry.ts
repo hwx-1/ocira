@@ -1,3 +1,4 @@
+import { timing } from "./turn-timing.js";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { ModelRetryEvent } from "@myagent/protocol-sdk";
 
@@ -72,7 +73,9 @@ export class ModelRetryBudget {
     const delayMs = Math.ceil(Math.max(after, 500 * 2 ** this.used * (0.8 + Math.random() * 0.4)));
     this.used++;
     this.onRetry?.({ phase, attempt: this.used, limit: this.limit, delayMs, reason: failure.reason });
-    await sleep(delayMs, undefined, { signal: this.signal });
+    const stop = timing()?.retry();
+    try { await sleep(delayMs, undefined, { signal: this.signal }); }
+    finally { stop?.(); }
   }
 
   async run<T>(request: () => PromiseLike<T>): Promise<T> {

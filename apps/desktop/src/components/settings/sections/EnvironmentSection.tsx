@@ -1,94 +1,99 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { RefreshCw } from "lucide-react";
 import type { ProjectInfo } from "@myagent/protocol-sdk";
 import { daemonRpc } from "../../../lib/daemon-rpc";
-import { t, useI18n } from "../../../lib/i18n";
+import { useI18n } from "../../../lib/i18n";
 import { useSettings } from "../context";
+import { useSettingsDraft } from "../use-settings-draft";
 import { Button, Card, Note, Row, SectionHeader, TextArea, TextInput } from "../primitives";
 
-/** 单个项目的初始化脚本：失焦提交，留空 = 不执行 */
+export function environmentTimeout(value: string): number | null {
+  const text = value.trim();
+  if (!/^\d+(?:\.\d{1,3})?$/u.test(text)) return null;
+  const ms = Math.round(Number(text) * 1000);
+  return ms >= 1_000 && ms <= 600_000 ? ms : null;
+}
+
 function ProjectEnvRow({ path, name }: { path: string; name: string }) {
+  const { t, lang } = useI18n();
   const { daemon, connected } = useSettings();
   const config = daemon.settings.environment.projects[path] ?? { setup: "", timeoutMs: 120_000 };
-  const [setup, setSetup] = useState(config.setup);
-  const [timeoutSec, setTimeoutSec] = useState(String(Math.round(config.timeoutMs / 1000)));
-
-  useEffect(() => {
-    setSetup(config.setup);
-    setTimeoutSec(String(Math.round(config.timeoutMs / 1000)));
-  }, [config.setup, config.timeoutMs]);
-
-  const commit = (nextSetup: string, nextTimeoutSec: number) => {
-    const timeoutMs = Math.min(Math.max(Math.round(nextTimeoutSec) || 120, 1), 600) * 1000;
-    if (nextSetup === config.setup && timeoutMs === config.timeoutMs) return;
-    void daemon.update({ environment: { projects: { [path]: { setup: nextSetup, timeoutMs } } } });
+  const setup = useSettingsDraft(config.setup);
+  const timeout = useSettingsDraft(String(config.timeoutMs / 1000));
+  const [confirming, setConfirming] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const dirty = setup.dirty || timeout.dirty;
+  const ms = environmentTimeout(timeout.draft);
+  const disabled = !connected || daemon.ready === false || daemon.loading || saving;
+  const save = async () => {
+    if (disabled || ms === null) return;
+    setSaving(true);
+    setError(null);
+    try {
+      const script = setup.draft.trim();
+      await daemon.update({ environment: { projects: { [path]: script ? { setup: script, timeoutMs: ms } : null } } });
+      setup.setDraft(script);
+      timeout.setDraft(String((script ? ms : 120_000) / 1000));
+      setConfirming(false);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSaving(false);
+    }
   };
-
   return (
-    <Row label={name} desc={path} stacked>
-      <TextArea
-        rows={3}
-        value={setup}
-        disabled={!connected}
-        placeholder={t("environment.setupPlaceholder")}
-        onChange={(e) => setSetup(e.target.value)}
-        onBlur={() => commit(setup.trim(), Number(timeoutSec))}
-      />
-      <div className="mt-1.5 flex items-center justify-end gap-2 text-xs text-fg-faint">
-        <span>{t("environment.timeout")}</span>
-        <TextInput
-          className="w-[84px]"
-          value={timeoutSec}
-          disabled={!connected}
-          onChange={(e) => setTimeoutSec(e.target.value)}
-          onBlur={() => commit(setup.trim(), Number(timeoutSec))}
-        />
-        <span>{t("hooks.seconds")}</span>
+    <Row label={name} desc={<span className="break-all">{path}</span>} stacked>
+      <TextArea rows={3} aria-label={t("environment.setupPlaceholder")} value={setup.draft} disabled={disabled}
+        placeholder={t("environment.setupPlaceholder")} onChange={e => { setup.setDraft(e.target.value); setConfirming(false); }} />
+      <div className="mt-2 flex flex-wrap items-center justify-end gap-2 text-xs text-fg-muted">
+        <label className="mr-auto flex flex-wrap items-center gap-2">{t("environment.timeout")}
+          <TextInput className="w-20" inputMode="decimal" value={timeout.draft} disabled={disabled}
+            onChange={e => { timeout.setDraft(e.target.value); setConfirming(false); }} />{t("hooks.seconds")}
+        </label>
+        {dirty && <Button disabled={saving} onClick={() => { setup.restore(); timeout.restore(); setConfirming(false); setError(null); }}>{t("common.cancel")}</Button>}
+        <Button variant="primary" busy={saving} disabled={disabled || !dirty || ms === null}
+          onClick={() => setup.draft.trim() && setup.dirty && !confirming ? setConfirming(true) : void save()}>
+          {confirming ? (lang === "zh" ? "确认保存脚本" : "Confirm script") : t("common.save")}
+        </Button>
       </div>
+      {ms === null && <Note tone="err">{lang === "zh" ? "超时须在 1 至 600 秒之间。" : "Enter a timeout between 1 and 600 seconds."}</Note>}
+      {confirming && <Note tone="warn">{lang === "zh" ? "此脚本会在此项目的任务开始前运行。请确认命令和来源可信。" : "This will run before tasks in this project. Verify the commands and their source."}</Note>}
+      {error && <p role="alert" className="m-0 text-xs text-red">{error}</p>}
     </Row>
   );
 }
 
-/** 环境：每个项目一条初始化脚本，任务启动前在执行目录运行 */
 export function EnvironmentSection() {
-  useI18n();
+  const { t } = useI18n();
   const { connected } = useSettings();
   const [projects, setProjects] = useState<ProjectInfo[]>([]);
   const [loading, setLoading] = useState(false);
-
+  const [error, setError] = useState<string | null>(null);
+  const latest = useRef(0);
   const load = useCallback(async () => {
-    if (!connected) return;
-    setLoading(true);
+    if (!connected) { setLoading(false); return; }
+    const request = ++latest.current;
+    setLoading(true); setError(null);
     try {
-      setProjects(await daemonRpc.request<ProjectInfo[]>("project.list", {}));
+      const data = await daemonRpc.request<ProjectInfo[]>("project.list", {});
+      if (request === latest.current) setProjects(data);
+    } catch (err) {
+      if (request === latest.current) setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setLoading(false);
+      if (request === latest.current) setLoading(false);
     }
   }, [connected]);
+  useEffect(() => { void load(); return () => { ++latest.current; }; }, [load]);
 
-  useEffect(() => {
-    void load();
-  }, [load]);
-
-  return (
-    <div>
-      <SectionHeader title={t("environment.title")} desc={t("environment.desc")} />
-
-      <Card
-        title={t("environment.projects")}
-        right={
-          <Button onClick={() => void load()} disabled={!connected} busy={loading}>
-            <RefreshCw size={13} />
-            {t("common.refresh")}
-          </Button>
-        }
-      >
-        {projects.length === 0 && <div className="text-xs text-fg-faint">{t("environment.empty")}</div>}
-        {projects.map((project) => (
-          <ProjectEnvRow key={project.path} path={project.path} name={project.name} />
-        ))}
-        <Note tone="warn">{t("environment.failureNote")}</Note>
-      </Card>
-    </div>
-  );
+  return <div>
+    <SectionHeader title={t("environment.title")} desc={t("environment.desc")} />
+    <Card title={t("environment.projects")} right={<Button onClick={() => void load()} disabled={!connected} busy={loading}>
+      <RefreshCw size={13} /> {t("common.refresh")}
+    </Button>}>
+      {error && <p role="alert" className="m-0 mb-2 text-xs text-red">{error}</p>}
+      {!projects.length && !loading && !error && connected && <Note>{t("environment.empty")}</Note>}
+      {projects.map(project => <ProjectEnvRow key={project.path} path={project.path} name={project.name} />)}
+    </Card>
+  </div>;
 }

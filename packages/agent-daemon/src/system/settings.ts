@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import {
@@ -8,82 +9,151 @@ import {
 } from "@myagent/protocol-sdk";
 import { daemonConfig } from "../config.js";
 
-/**
- * 引擎设置（设置页落到引擎侧的项）：
- * - 只落「用户改过的键」到 ~/.myagent/settings.json（可手改，支撑「打开配置文件」）；
- * - 有效值 = 环境变量默认值（config.ts）深合并 overrides，因此服务化部署的 env 仍然生效；
- * - 读取走 mtime 缓存：外部手改文件后下一次读取即生效，无需重启。
- */
-
 const SETTINGS_FILE = path.join(daemonConfig.homeDir, "settings.json");
+const MAX_SETTINGS_BYTES = 1024 * 1024;
+const INVALID_KEYS = new Set(["__proto__", "prototype", "constructor"]);
 
-/** 环境变量默认值：settings.json 未覆盖时沿用 config.ts 的启动配置 */
+function boundedInteger(input: number, min: number, max: number, fallback: number): number {
+  return Number.isSafeInteger(input) && input >= min && input <= max ? input : fallback;
+}
+
+/** 磁盘未覆盖时沿用有效的配置环境变量；错误的环境变量不应阻止引擎启动。 */
 function envDefaults(): EngineSettings {
-  const speed =
-    daemonConfig.maxConcurrentTasks <= 1 ? "slow" : daemonConfig.maxConcurrentTasks >= 6 ? "fast" : "standard";
+  const base = DEFAULT_ENGINE_SETTINGS;
+  const maxConcurrentTasks = boundedInteger(daemonConfig.maxConcurrentTasks, 1, 16, base.execution.maxConcurrentTasks);
+  const speed = maxConcurrentTasks <= 1 ? "slow" : maxConcurrentTasks >= 6 ? "fast" : "standard";
   return {
-    ...DEFAULT_ENGINE_SETTINGS,
-    sandbox: {
-      mode: daemonConfig.sandboxMode,
-      allowNetwork: daemonConfig.sandboxAllowNetwork
-    },
+    ...base,
+    sandbox: { mode: daemonConfig.sandboxMode, allowNetwork: daemonConfig.sandboxAllowNetwork },
     approval: {
-      ...DEFAULT_ENGINE_SETTINGS.approval,
-      timeoutMs: daemonConfig.approvalTimeoutMs
+      ...base.approval,
+      timeoutMs: boundedInteger(daemonConfig.approvalTimeoutMs, 0, 2_147_483_647, base.approval.timeoutMs)
     },
     execution: {
       speed,
-      maxConcurrentTasks: daemonConfig.maxConcurrentTasks,
-      maxNodesPerTask: daemonConfig.maxNodesPerTask,
+      maxConcurrentTasks,
+      maxNodesPerTask: boundedInteger(daemonConfig.maxNodesPerTask, 1, 16, base.execution.maxNodesPerTask),
       queueAutoDispatch: daemonConfig.queueAutoDispatch
     }
   };
 }
 
-class EngineSettingsStore {
+function plain(value: unknown): value is Record<string, unknown> {
+  if (value === null || typeof value !== "object") return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+const own = (value: object, key: string): boolean => Object.prototype.hasOwnProperty.call(value, key);
+
+/** Zod validates values; verify field names first so unknown/typo keys cannot silently persist. */
+function assertSettingsKeys(
+  patch: Record<string, unknown>,
+  shape: Record<string, unknown> = DEFAULT_ENGINE_SETTINGS,
+  at = ""
+): void {
+  for (const [key, value] of Object.entries(patch)) {
+    const field = at ? `${at}.${key}` : key;
+    if (INVALID_KEYS.has(key)) throw new Error("无效的设置字段");
+    if (at === "environment.projects") {
+      if (!path.isAbsolute(key) || key.includes("\0")) throw new Error("项目环境设置必须指定有效的绝对路径");
+      if (plain(value)) assertSettingsKeys(value, { setup: "", timeoutMs: 120_000 }, "environment.projects.<path>");
+      continue;
+    }
+    if (!own(shape, key)) throw new Error(`未知的设置字段：${field}`);
+    if (plain(value) && plain(shape[key])) assertSettingsKeys(value, shape[key], field);
+    if (field === "hooks.events" && Array.isArray(value)) {
+      for (const rule of value) {
+        if (plain(rule)) assertSettingsKeys(rule, { event: "", command: "", timeoutMs: 0 }, "hooks.events");
+      }
+    }
+  }
+}
+
+/** 对象递归合并，数组与标量替换；null 删除键，回落至环境默认值。 */
+function mergeOverrides(base: Record<string, unknown>, patch: Record<string, unknown>): EngineSettingsOverrides {
+  const out: Record<string, unknown> = { ...base };
+  for (const [key, value] of Object.entries(patch)) {
+    if (value === undefined) continue;
+    if (INVALID_KEYS.has(key)) throw new Error("无效的设置字段");
+    if (value === null) { delete out[key]; continue; }
+    if (plain(value)) {
+      const current = own(out, key) && plain(out[key]) ? out[key] : {};
+      const merged = mergeOverrides(current, value);
+      if (Object.keys(merged).length) out[key] = merged;
+      else delete out[key];
+    } else {
+      out[key] = value;
+    }
+  }
+  return out as EngineSettingsOverrides;
+}
+
+function checkedPatch(raw: unknown): Record<string, unknown> {
+  if (!plain(raw)) throw new Error("设置必须是 JSON 对象");
+  assertSettingsKeys(raw);
+  return raw;
+}
+
+function compactFile(content: string): string {
+  if (Buffer.byteLength(content, "utf8") > MAX_SETTINGS_BYTES) throw new Error("设置文件大小不能超过 1 MiB");
+  return content;
+}
+
+type Stamp = string | null;
+const fingerprint = (stat: fs.Stats) => [stat.dev, stat.ino, stat.mtimeMs, stat.ctimeMs, stat.size].join(":");
+
+export class EngineSettingsStore {
+  private readonly defaults: EngineSettings;
   private overrides: EngineSettingsOverrides = {};
-  private effective: EngineSettings = resolveEngineSettings({}, envDefaults());
-  private mtimeMs = -1;
+  private effective: EngineSettings;
+  private stamp: Stamp = null;
+  private rejectedStamp: Stamp = null;
   private lastError: string | null = null;
-  /** 有效设置变化时的订阅者（并发上限等需要即时生效的地方） */
   private listeners = new Set<(settings: EngineSettings) => void>();
 
-  constructor() {
+  constructor(public readonly filePath = SETTINGS_FILE, defaults: EngineSettings = envDefaults()) {
+    this.defaults = resolveEngineSettings({}, defaults);
+    this.effective = this.defaults;
     this.reload();
   }
 
-  public get filePath(): string {
-    return SETTINGS_FILE;
-  }
-
-  private reload(): boolean {
+  private reload(): void {
+    let attempted: Stamp = null;
     try {
-      const stat = fs.statSync(SETTINGS_FILE);
-      if (stat.mtimeMs === this.mtimeMs) return false;
-      this.mtimeMs = stat.mtimeMs;
-      const raw = JSON.parse(fs.readFileSync(SETTINGS_FILE, "utf8")) as unknown;
-      this.overrides = (raw && typeof raw === "object" ? raw : {}) as EngineSettingsOverrides;
-      this.effective = resolveEngineSettings(this.overrides, envDefaults());
+      const stat = fs.statSync(this.filePath);
+      const stamp = fingerprint(stat);
+      if ((this.stamp === stamp && this.lastError === null) || this.rejectedStamp === stamp) return;
+      attempted = stamp;
+      if (!stat.isFile() || stat.size > MAX_SETTINGS_BYTES) throw new Error("设置文件不是普通文件或超过 1 MiB");
+      const text = compactFile(fs.readFileSync(this.filePath, "utf8"));
+      const overrides = mergeOverrides({}, checkedPatch(JSON.parse(text.replace(/^\uFEFF/u, ""))));
+      const effective = resolveEngineSettings(overrides, this.defaults);
+      // 只在校验成功后整体替换，坏文件不能污染当前设置或后续更新。
+      const changed = JSON.stringify(overrides) !== JSON.stringify(this.overrides);
+      this.stamp = stamp;
+      this.rejectedStamp = null;
+      this.overrides = overrides;
+      this.effective = effective;
       this.lastError = null;
-      this.emit();
-      return true;
+      if (changed) this.emit();
     } catch (err) {
       if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
-        // 文件不存在 = 全部沿用默认值
         const changed = Object.keys(this.overrides).length > 0;
-        this.mtimeMs = -1;
+        this.stamp = null;
+        this.rejectedStamp = null;
         this.overrides = {};
-        this.effective = resolveEngineSettings({}, envDefaults());
+        this.effective = this.defaults;
         this.lastError = null;
         if (changed) this.emit();
-        return changed;
+      } else {
+        this.rejectedStamp = attempted;
+        this.lastError = err instanceof Error ? err.message : String(err);
       }
-      this.lastError = String(err);
-      return false;
     }
   }
 
-  private emit() {
+  private emit(): void {
     for (const listener of this.listeners) {
       try {
         listener(this.effective);
@@ -93,25 +163,27 @@ class EngineSettingsStore {
     }
   }
 
-  private write(next: EngineSettingsOverrides) {
-    // 先校验：写盘前确保合并结果合法，避免把坏值落盘
-    const effective = resolveEngineSettings(next, envDefaults());
-    fs.mkdirSync(path.dirname(SETTINGS_FILE), { recursive: true });
-    const tmp = `${SETTINGS_FILE}.tmp`;
-    fs.writeFileSync(tmp, `${JSON.stringify(next, null, 2)}\n`, "utf8");
-    fs.renameSync(tmp, SETTINGS_FILE);
+  private write(next: EngineSettingsOverrides): EngineSettings {
+    const effective = resolveEngineSettings(next, this.defaults);
+    const content = compactFile(`${JSON.stringify(next, null, 2)}\n`);
+    fs.mkdirSync(path.dirname(this.filePath), { recursive: true });
+    const tmp = `${this.filePath}.${randomUUID()}.tmp`;
+    try {
+      fs.writeFileSync(tmp, content, { encoding: "utf8", mode: 0o600, flag: "wx" });
+      fs.renameSync(tmp, this.filePath);
+    } finally {
+      try { fs.unlinkSync(tmp); } catch { /* 已替换或未创建 */ }
+    }
+    const changed = JSON.stringify(next) !== JSON.stringify(this.overrides);
     this.overrides = next;
     this.effective = effective;
-    try {
-      this.mtimeMs = fs.statSync(SETTINGS_FILE).mtimeMs;
-    } catch {
-      this.mtimeMs = -1;
-    }
+    try { this.stamp = fingerprint(fs.statSync(this.filePath)); } catch { this.stamp = null; }
+    this.rejectedStamp = null;
     this.lastError = null;
-    this.emit();
+    if (changed) this.emit();
+    return this.effective;
   }
 
-  /** 当前有效设置（每次调用都会检查文件是否被外部改动） */
   public get(): EngineSettings {
     this.reload();
     return this.effective;
@@ -123,11 +195,20 @@ class EngineSettingsStore {
   }
 
   public getDefaults(): EngineSettings {
-    return envDefaults();
+    return this.defaults;
   }
 
   public getLastError(): string | null {
+    this.reload();
     return this.lastError;
+  }
+
+  public snapshot() {
+    this.reload();
+    return {
+      settings: this.effective, overrides: this.overrides, defaults: this.defaults,
+      path: this.filePath, error: this.lastError, replaceSupported: true as const
+    };
   }
 
   public onChange(listener: (settings: EngineSettings) => void): () => void {
@@ -135,59 +216,35 @@ class EngineSettingsStore {
     return () => this.listeners.delete(listener);
   }
 
-  /** 深合并 patch 到 overrides；patch 非法时抛错且不落盘 */
+  private requireCleanFile() {
+    this.reload();
+    if (this.lastError) throw new Error(`设置文件无效，已保留上次有效配置。请修复文件或明确替换／重置：${this.lastError}`);
+  }
+
   public update(patch: unknown): EngineSettings {
-    this.reload();
-    const merged = mergeOverrides(this.overrides, patch);
-    this.write(merged);
-    return this.effective;
+    this.requireCleanFile();
+    return this.write(mergeOverrides(this.overrides, checkedPatch(patch)));
   }
 
-  /** 重置：scope 缺省 = 全部恢复默认；否则只清掉某个顶层分组 */
+  /** 整体替换：任何错误都不落盘，不会先清空现有设置。 */
+  public replace(raw: unknown): EngineSettings {
+    return this.write(mergeOverrides({}, checkedPatch(raw)));
+  }
+
   public reset(scope?: string): EngineSettings {
-    this.reload();
-    if (!scope) {
-      this.write({});
-      return this.effective;
-    }
-    const next = { ...this.overrides } as Record<string, unknown>;
+    if (scope === undefined) return this.write({});
+    if (!own(DEFAULT_ENGINE_SETTINGS, scope)) throw new Error("未知的设置分组");
+    this.requireCleanFile();
+    const next: Record<string, unknown> = { ...this.overrides };
     delete next[scope];
-    this.write(next as EngineSettingsOverrides);
-    return this.effective;
+    return this.write(next as EngineSettingsOverrides);
   }
 
-  /** 导出：返回配置文件路径与内容（供「打开配置文件 / 复制 JSON」） */
   public export(): { path: string; content: string; overrides: EngineSettingsOverrides } {
     this.reload();
-    let content = "";
-    try {
-      content = fs.readFileSync(SETTINGS_FILE, "utf8");
-    } catch {
-      content = `${JSON.stringify({}, null, 2)}\n`;
-    }
-    return { path: SETTINGS_FILE, content, overrides: this.overrides };
+    // Export the same last-good settings in both fields, never partially edited or invalid disk content.
+    return { path: this.filePath, content: `${JSON.stringify(this.overrides, null, 2)}\n`, overrides: this.overrides };
   }
-}
-
-/** overrides 深合并（数组整体覆盖；null 表示删除该键，回落到默认值） */
-function mergeOverrides(base: EngineSettingsOverrides, patch: unknown): EngineSettingsOverrides {
-  if (!patch || typeof patch !== "object" || Array.isArray(patch)) {
-    throw new Error("patch 必须是对象");
-  }
-  const out: Record<string, unknown> = { ...(base as Record<string, unknown>) };
-  for (const [key, value] of Object.entries(patch as Record<string, unknown>)) {
-    if (value === null) {
-      delete out[key];
-      continue;
-    }
-    const current = out[key];
-    if (value && typeof value === "object" && !Array.isArray(value) && current && typeof current === "object" && !Array.isArray(current)) {
-      out[key] = mergeOverrides(current as EngineSettingsOverrides, value);
-    } else {
-      out[key] = value;
-    }
-  }
-  return out as EngineSettingsOverrides;
 }
 
 export const engineSettings = new EngineSettingsStore();

@@ -13,6 +13,7 @@ import {
   PluginDiagnosticNotes,
   installLocalPlugin,
   installNpmPlugin,
+  removePluginWithConfirmation,
   PluginRuntimeError,
   PluginStatusBadge,
   setPluginEnabledWithConfirmation
@@ -207,7 +208,7 @@ describe("故障状态与诊断导出", () => {
 });
 
 describe("插件中心安装表单", () => {
-  it("首屏提供来源确认框与 folder/zip/npm 入口，默认未勾选", () => {
+  it("首屏提供分开的本地和 npm 确认框，默认未勾选", () => {
     const settings = { connected: true } as SettingsContextValue;
     const html = renderToStaticMarkup(
       <SettingsProvider value={settings}>
@@ -217,9 +218,26 @@ describe("插件中心安装表单", () => {
 
     expect(html).toContain("我已核对来源、版本和权限，确认安装");
     expect(html).toContain("导入文件夹");
-    expect(html).toContain("导入 zip");
+    expect(html).toContain("选择 zip");
     expect(html).toContain("下载并安装指定版本");
-    expect(html).toContain('type="checkbox"');
+    expect(html.match(/type="checkbox"/g)).toHaveLength(2);
     expect(html).not.toMatch(/type="checkbox"[^>]*\schecked(?:=|\s|\/>)/);
   });
+});
+
+it("does not unregister or delete files when uninstall confirmation is declined", async () => {
+  const request = vi.fn().mockResolvedValue(undefined);
+  const plugin = makePlugin();
+  await expect(removePluginWithConfirmation(plugin, () => false, request)).resolves.toBe(false);
+  expect(request).not.toHaveBeenCalled();
+  await expect(removePluginWithConfirmation(plugin, () => true, request)).resolves.toBe(true);
+  expect(request).toHaveBeenCalledWith("pluginV2.uninstall", { pluginId: plugin.id, deleteFiles: false });
+});
+
+it("uninstalls migrated expert packs from the legacy owner instead of the regenerated mirror", async () => {
+  const request = vi.fn().mockResolvedValue(undefined);
+  const plugin = makePlugin();
+  plugin.manifest.metadata = { legacyPluginId: "expert-pack" };
+  await removePluginWithConfirmation(plugin, () => true, request);
+  expect(request).toHaveBeenCalledWith("plugin.uninstall", { pluginId: "expert-pack" });
 });

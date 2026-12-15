@@ -1,7 +1,7 @@
-import React, { useCallback, useEffect, useState } from "react";
+import { ReplyTimingSummary } from "./ReplyTimingSummary";
+import React, { useState } from "react";
 import { RefreshCw } from "lucide-react";
-import type { UsageStats } from "@myagent/protocol-sdk";
-import { daemonRpc } from "../../../lib/daemon-rpc";
+import { useLocalUsage } from "./account-data";
 import { t, useI18n } from "../../../lib/i18n";
 import { BarList, StatTile, Trend } from "../charts";
 import { useSettings } from "../context";
@@ -9,35 +9,17 @@ import { Button, Card, Note, Row, SectionHeader, Segmented } from "../primitives
 
 /** 用量分析：按日趋势 + 按模型 / 按入口 / 按工具拆分（7 天 / 30 天） */
 export function UsageSection() {
-  useI18n();
+  const { lang } = useI18n();
+  const en = lang === "en";
   const { connected } = useSettings();
   const [days, setDays] = useState<"7" | "30">("30");
-  const [stats, setStats] = useState<UsageStats | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  const load = useCallback(async () => {
-    if (!connected) return;
-    setLoading(true);
-    setError(null);
-    try {
-      setStats(await daemonRpc.request<UsageStats>("usage.stats", { days: Number(days) }));
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setLoading(false);
-    }
-  }, [connected, days]);
-
-  useEffect(() => {
-    void load();
-  }, [load]);
+  const { data: stats, loading, error, refresh: load } = useLocalUsage(connected, Number(days));
 
   const totals = stats?.totals;
 
   return (
     <div>
-      <SectionHeader title={t("usage.title")} desc={t("usage.desc")} />
+      <SectionHeader title={t("usage.title")} desc={en ? "Model requests recorded by this device. Cloud charges are shown separately under Billing." : "本机记录的模型调用。云端计费请单独查看「用量与计费」。"} />
 
       <Card
         title={t("usage.range")}
@@ -58,13 +40,13 @@ export function UsageSection() {
             onChange={setDays}
           />
         </Row>
-        {stats ? (
+        {stats && totals?.requests ? (
           <>
             <div className="mt-3 grid grid-cols-2 gap-2.5 lg:grid-cols-4">
-              <StatTile value={String(totals!.requests)} label={t("billing.requests")} />
-              <StatTile value={totals!.inputTokens.toLocaleString()} label={t("billing.inputTokens")} />
-              <StatTile value={totals!.outputTokens.toLocaleString()} label={t("billing.outputTokens")} />
-              <StatTile value={`${Math.round(totals!.successRate * 100)}%`} label={t("usage.successRate")} />
+              <StatTile value={String(totals.requests)} label={t("billing.requests")} />
+              <StatTile value={totals.inputTokens.toLocaleString()} label={t("billing.inputTokens")} />
+              <StatTile value={totals.outputTokens.toLocaleString()} label={t("billing.outputTokens")} />
+              <StatTile value={`${Math.round(totals.successRate * 100)}%`} label={t("usage.successRate")} />
             </div>
             <div className="mt-4">
               <div className="mb-1 text-[11.5px] text-fg-faint">{t("usage.trend")}</div>
@@ -72,12 +54,13 @@ export function UsageSection() {
             </div>
           </>
         ) : (
-          <div className="mt-2 text-xs text-fg-faint">{loading ? t("common.loading") : t("common.empty")}</div>
+          <div className="mt-2 text-xs text-fg-faint">{!connected ? t("nav.engineOffline") : loading ? t("common.loading") : !error ? t("common.empty") : null}</div>
         )}
-        {error && <Note tone="err">{error}</Note>}
+        {error && <div role="alert"><Note tone="err">{error}</Note></div>}
       </Card>
 
-      {stats && (
+      <ReplyTimingSummary />
+      {Boolean(stats?.totals.requests) && stats && (
         <>
           <Card title={t("usage.byModel")}>
             <BarList rows={stats.byModel} emptyLabel={t("common.empty")} />

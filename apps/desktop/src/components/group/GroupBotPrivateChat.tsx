@@ -1,3 +1,4 @@
+import { getReplyTimingRef } from "../../lib/reply-timing";
 import React, { useEffect, useState } from "react";
 import { Lock, Loader2, Send, Square } from "lucide-react";
 import { daemonRpc } from "../../lib/daemon-rpc";
@@ -6,7 +7,7 @@ import { loadDraft, saveDraft } from "../../lib/draft-store";
 import { shouldSendPrompt } from "../../lib/shortcuts";
 import { usePrefs } from "../../hooks/usePrefs";
 import { AssistantReply } from "../thread/AssistantReply";
-import { ThinkingRow, WorkingIndicator } from "../thread/ThreadPrimitives";
+import { ReplyList } from "../thread/ReplyProgressRow";
 import { useJumpToLatest } from "../../hooks/useJumpToLatest";
 import { JumpToLatestButton } from "../thread/JumpToLatestButton";
 import type { BotInfo } from "../../lib/workspace-types";
@@ -82,12 +83,10 @@ function PrivateThread({ sessionId, bot, disabled }: { sessionId: string; bot: B
             {chat.loadingHistory && <div role="status" className="text-center text-xs text-fg-muted">正在读取单聊记录…</div>}
             {!chat.loadingHistory && chat.messages.length === 0 &&
               <div className="rounded-xl bg-subtle px-3 py-3 text-xs text-fg-muted">给「{bot.name}」发一条单聊消息，群消息和 Bot 任务照常运行。</div>}
-            {chat.messages.map((msg, index) => msg.role === "user"
+            <ReplyList messages={chat.messages} progress={chat.progress}>{(msg, index) => msg.role === "user"
               ? <div key={`${index}:${msg.id}`} className="ml-auto max-w-[85%] whitespace-pre-wrap break-words rounded-2xl bg-bubble px-3 py-2 text-sm text-fg">{msg.content}</div>
-              : <AssistantReply key={`${index}:${msg.id}`} body={msg.content} copyText={msg.content}
-                  state={msg.id === -1 && chat.streaming ? "streaming" : "final"} codeCursor />)}
-            {chat.streaming && chat.thinking && <ThinkingRow text={chat.thinking} live defaultOpen={false} />}
-            {chat.streaming && <WorkingIndicator label="正在撰写单聊回复" startedAt={chat.turnStartedAt ?? undefined} />}
+              : <AssistantReply key={`${index}:${msg.id}`} body={msg.content} bodyRef={getReplyTimingRef(msg)} copyText={msg.content}
+                  state={msg.id === -1 && chat.streaming ? "streaming" : "final"} codeCursor />}</ReplyList>
             {chat.error && <div role="alert" className="rounded-xl bg-red-bg px-3 py-2 text-xs text-red">{chat.error}</div>}
           </div>
         </div>

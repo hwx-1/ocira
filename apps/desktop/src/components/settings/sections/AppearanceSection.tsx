@@ -58,7 +58,18 @@ function AppearanceInput({ label, value, placeholder, parse, onChange, error }: 
         placeholder={placeholder}
         onChange={(event) => { setDraft(event.target.value); setInvalid(false); }}
         onBlur={commit}
-        onKeyDown={(event) => { if (event.key === "Enter") event.currentTarget.blur(); }}
+        onKeyDown={(event) => {
+          if (event.nativeEvent.isComposing) return;
+          if (event.key === "Enter") {
+            event.preventDefault();
+            event.currentTarget.blur();
+          } else if (event.key === "Escape") {
+            event.preventDefault();
+            event.stopPropagation();
+            setDraft(value);
+            setInvalid(false);
+          }
+        }}
       />
       {invalid && <p role="alert" className="mb-0 mt-1 text-[11px] text-red">{error}</p>}
     </div>
@@ -115,7 +126,18 @@ export function AppearanceSection() {
   const [message, setMessage] = useState<{ tone: "ok" | "err"; text: string } | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const [editingMode, setEditingMode] = useState<ThemeMode | null>(null);
-  const mode = editingMode ?? resolveTheme(prefs.theme);
+  const [systemMode, setSystemMode] = useState(() => resolveTheme("system"));
+  useEffect(() => {
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    const onChange = () => setSystemMode(mq.matches ? "dark" : "light");
+    if (typeof mq.addEventListener === "function") {
+      mq.addEventListener("change", onChange);
+      return () => mq.removeEventListener("change", onChange);
+    }
+    mq.addListener?.(onChange);
+    return () => mq.removeListener?.(onChange);
+  }, []);
+  const mode = editingMode ?? (prefs.theme === "system" ? systemMode : prefs.theme);
   const paletteKey = mode === "light" ? "lightPalette" : "darkPalette";
   const palette = themePalette(prefs, mode);
   const dark = mode === "dark";

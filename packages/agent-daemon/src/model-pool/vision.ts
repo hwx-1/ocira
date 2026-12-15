@@ -1,4 +1,5 @@
 import type { CoreMessage } from "ai";
+import { publicTextStream, replaceTextStep } from "./text-continuation.js";
 import { modelPool } from "./gateway.js";
 import { attachmentDataURL } from "../system/attachments.js";
 import type { TaskModelSelection } from "../orchestrator/dag-engine.js";
@@ -34,6 +35,11 @@ export async function analyzeImages(
     traceId: `vision_${Date.now()}`,
     expertId: "vision-analyzer",
     tier: "vision",
+    // Keep the same lock and effort as the task. Only Auto can fall back.
+    preferredModelId: modelSelection?.preferredModelId,
+    logicalModelId: modelSelection?.logicalModelId,
+    strict: modelSelection?.strict,
+    reasoningEffort: modelSelection?.reasoningEffort,
     endpointId: modelSelection?.endpointId,
     actualModelName: modelSelection?.actualModelName,
     source: modelSelection?.source,
@@ -43,8 +49,9 @@ export async function analyzeImages(
   });
 
   let text = "";
-  for await (const part of result.fullStream) {
+  for await (const part of publicTextStream(result.fullStream)) {
     if (part.type === "text-delta") text += part.textDelta;
+    else if (part.type === "step-finish") text = replaceTextStep(text, part);
     else if (part.type === "error") throw part.error instanceof Error ? part.error : new Error(String(part.error));
   }
   if (!text.trim()) throw new Error("视觉模型未返回有效分析结果");

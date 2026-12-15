@@ -275,24 +275,68 @@ export function rememberLastModel(scope: LastModelScope, modelId: string) {
   savePrefs({ ...current, [key]: next });
 }
 
+// Session fallback covers unavailable storage and quota errors without
+// repeatedly reverting changes or replacing another application's data.
+let volatilePrefs: DesktopPrefs | undefined;
+
+export function normalizeDesktopPrefs(raw: unknown): DesktopPrefs {
+  const input = raw && typeof raw === "object" && !Array.isArray(raw) ? raw as Record<string, unknown> : {};
+  const normalized = { ...DEFAULT_PREFS, ...parseThemeFile(input) };
+  const choice = <T extends string>(value: unknown, values: readonly T[], fallback: T): T =>
+    values.includes(value as T) ? value as T : fallback;
+  normalized.language = choice(input.language, ["system", "zh", "en"], DEFAULT_PREFS.language);
+  normalized.defaultIsolation = choice(input.defaultIsolation, ["local", "worktree"], DEFAULT_PREFS.defaultIsolation);
+  normalized.terminalPosition = choice(input.terminalPosition, ["bottom", "right"], DEFAULT_PREFS.terminalPosition);
+  normalized.sendShortcut = choice(input.sendShortcut, ["enter", "modEnterMultiline", "modEnter"], DEFAULT_PREFS.sendShortcut);
+  normalized.voiceMode = choice(input.voiceMode, ["hold", "toggle"], DEFAULT_PREFS.voiceMode);
+  for (const key of ["autoCheckUpdate", "showContextUsage", "showSuggestedPrompts", "petVisible"] as const) {
+    const value = input[key];
+    if (typeof value === "boolean") normalized[key] = value;
+  }
+  for (const key of [
+    "nickname", "cloudRelayUrl", "defaultFileOpener", "defaultWorkspace", "petId", "petCustom",
+    "voiceHotkey", "lastChatModelId", "lastTaskModelId"
+  ] as const) {
+    const value = input[key];
+    if (typeof value === "string") normalized[key] = value;
+  }
+  if (Array.isArray(input.voiceDictionary)) {
+    normalized.voiceDictionary = input.voiceDictionary.filter((entry): entry is string => typeof entry === "string");
+  }
+  if (Array.isArray(input.voiceRecent)) {
+    normalized.voiceRecent = input.voiceRecent.filter((entry): entry is VoiceRecording => entry != null
+      && typeof entry === "object" && typeof entry.text === "string" && Number.isFinite(entry.at)).slice(0, 20);
+  }
+  return normalized;
+}
+
 export function loadPrefs(): DesktopPrefs {
+  if (volatilePrefs) return volatilePrefs;
   try {
     const raw = localStorage.getItem(KEY);
-    if (!raw) return { ...DEFAULT_PREFS };
-    return { ...DEFAULT_PREFS, ...(JSON.parse(raw) as Partial<DesktopPrefs>) };
+    return normalizeDesktopPrefs(raw ? JSON.parse(raw) : undefined);
   } catch {
-    return { ...DEFAULT_PREFS };
+    return normalizeDesktopPrefs(undefined);
   }
 }
 
-export function savePrefs(prefs: DesktopPrefs) {
+export function savePrefs(prefs: DesktopPrefs, requirePersistence = false) {
+  const next = normalizeDesktopPrefs(prefs);
+  const previous = loadPrefs();
   try {
-    localStorage.setItem(KEY, JSON.stringify(prefs));
-    if (prefs.defaultIsolation === "local") localStorage.setItem(ISOLATION_STORAGE_KEY, "local");
-    else localStorage.removeItem(ISOLATION_STORAGE_KEY);
+    localStorage.setItem(KEY, JSON.stringify(next));
+    volatilePrefs = undefined;
   } catch {
-    /* noop */
+    if (requirePersistence) return false;
+    volatilePrefs = next;
   }
+  // Preserve the user's current task override on unrelated preference updates.
+  if (previous.defaultIsolation !== next.defaultIsolation) {
+    try {
+      localStorage.setItem(ISOLATION_STORAGE_KEY, next.defaultIsolation);
+    } catch { /* Preferences still take effect for this session. */ }
+  }
+  return volatilePrefs === undefined;
 }
 
 export function resolveTheme(theme: ThemePref): ThemeMode {
@@ -356,8 +400,19 @@ export function watchSystemTheme(getPrefs: () => DesktopPrefs): () => void {
       notifyPrefsChanged();
     }
   };
-  mq.addEventListener("change", onChange);
-  return () => mq.removeEventListener("change", onChange);
+  const onStorage = (event: StorageEvent) => {
+    if (event.key !== null && event.key !== KEY) return;
+    applyPrefs(getPrefs());
+    notifyPrefsChanged();
+  };
+  window.addEventListener("storage", onStorage);
+  if (typeof mq.addEventListener === "function") mq.addEventListener("change", onChange);
+  else mq.addListener?.(onChange);
+  return () => {
+    window.removeEventListener("storage", onStorage);
+    if (typeof mq.removeEventListener === "function") mq.removeEventListener("change", onChange);
+    else mq.removeListener?.(onChange);
+  };
 }
 
 /** 设置页修改后广播：侧栏昵称 / 默认隔离等跨组件即时刷新 */

@@ -1,0 +1,11 @@
+/* 在 React 和主样式加载前就绘制窗口，原生底色及各面板共用这一组主题变量。 */
+:root {
+  --bg-main: #ffffff;
+  background-color: var(--bg-main);
+  color-scheme: light;
+}
+
+:root[data-theme="dark"] {
+  --bg-main: #18191c;
+  color-scheme: dark;
+}

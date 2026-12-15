@@ -87,15 +87,17 @@ export function cssColorToRgb(
 
 /**
  * 主题（--bg-main）变化时调用：给 <html> 打上悬浮标题栏标记，并把窗口底色同步成同一颜色。
- * 浏览器预览 / 非 macOS 下是空操作（没有原生标题栏要融合）。
+ * 仅 macOS 留出标题栏空间，浏览器预览不调用原生接口。
  */
 export function applyWindowChrome(options: { overlay?: boolean; background?: string } = {}): void {
   const overlay = options.overlay ?? TITLEBAR_OVERLAY;
-  if (overlay && typeof document !== "undefined") {
-    document.documentElement.dataset.titlebarOverlay = "true";
-  }
+  if (typeof document === "undefined") return;
+  const root = document.documentElement;
+  if (overlay) root.dataset.titlebarOverlay = "true";
+  else delete root.dataset.titlebarOverlay;
   if (!isTauri) return;
-  const rgb = cssColorToRgb(options.background);
+  // 内置主题的 palette.background 为空；回读 CSS 实际值，恢复默认主题也要覆盖上次的自定义色。
+  const rgb = cssColorToRgb(options.background?.trim() || getComputedStyle(root).backgroundColor);
   if (!rgb) return;
   const key = rgb.join(",");
   if (key === appliedBackground) return;
@@ -103,7 +105,9 @@ export function applyWindowChrome(options: { overlay?: boolean; background?: str
   // 窗口底色只影响「webview 还没画出来」的那一瞬间，失败也不该打断主题应用
   void getCurrentWindow()
     .setBackgroundColor(rgb)
-    .catch(() => {});
+    .catch(() => {
+      if (appliedBackground === key) appliedBackground = null;
+    });
 }
 
 /** 仅供测试：清空「已同步过的背景色」记忆 */

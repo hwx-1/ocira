@@ -16,7 +16,7 @@ import {
 } from "lucide-react";
 import type { GitFileDiffResult } from "@myagent/protocol-sdk";
 import { languageOf, monaco, type EditorTheme } from "../../lib/monaco-setup";
-import type { ReviewNote } from "../../lib/unified-diff";
+import { exceedsDiffBudget, type ReviewNote } from "../../lib/unified-diff";
 import { usePrefs } from "../../hooks/usePrefs";
 import { codeTypography } from "../../lib/prefs";
 
@@ -113,6 +113,7 @@ export function FileDiffViewer(props: FileDiffViewerProps) {
     if (!host) return;
     const editor = monaco.editor.createDiffEditor(host, {
       automaticLayout: true,
+      maxComputationTime: 1500,
       readOnly: true,
       renderSideBySide: sideBySide,
       useInlineViewWhenSpaceIsLimited: false,
@@ -181,12 +182,15 @@ export function FileDiffViewer(props: FileDiffViewerProps) {
     monaco.editor.setTheme(theme);
   }, [theme]);
 
+  const oversized = useMemo(() => !!data && !data.binary && !data.truncated &&
+    (exceedsDiffBudget(data.oldText) || exceedsDiffBudget(data.newText)), [data?.oldText, data?.newText, data?.binary, data?.truncated]);
+  const unavailable = data?.binary || data?.truncated || oversized;
   const language = useMemo(() => languageOf(data?.path ?? ""), [data?.path]);
 
   useEffect(() => {
     const editor = editorRef.current;
     if (!editor || !data) return;
-    if (data.binary || data.truncated) {
+    if (unavailable) {
       editor.setModel(null);
       return;
     }
@@ -198,12 +202,12 @@ export function FileDiffViewer(props: FileDiffViewerProps) {
       originalModel.dispose();
       modifiedModel.dispose();
     };
-  }, [data, language]);
+  }, [data?.path, data?.scope, data?.oldText, data?.newText, unavailable, language]);
 
   // 已有批注的行高亮 + 行首标记。
   useEffect(() => {
     const editor = editorRef.current;
-    if (!editor || !data) return;
+    if (!editor || !data || unavailable) return;
     const collections: monaco.editor.IEditorDecorationsCollection[] = [];
     for (const [side, codeEditor] of [["old", editor.getOriginalEditor()], ["new", editor.getModifiedEditor()]] as const) {
       const sideNotes = notes.filter((note) => note.file === data.path && note.side === side);
@@ -219,7 +223,7 @@ export function FileDiffViewer(props: FileDiffViewerProps) {
       collections.push(codeEditor.createDecorationsCollection(decorations));
     }
     return () => collections.forEach((collection) => collection.clear());
-  }, [notes, data?.path]);
+  }, [notes, data?.path, data?.scope, data?.oldText, data?.newText, unavailable]);
 
   const copyPath = async () => {
     if (!data) return;
@@ -279,7 +283,7 @@ export function FileDiffViewer(props: FileDiffViewerProps) {
 
   const status = data ? statusOf(data) : "M";
   const fileNotes = data ? notes.filter((note) => note.file === data.path) : [];
-  const unavailable = data?.binary || data?.truncated;
+
 
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-surface">
@@ -400,10 +404,10 @@ export function FileDiffViewer(props: FileDiffViewerProps) {
             <FileWarning size={28} strokeWidth={1.4} /> 二进制文件不支持文本 Diff
           </div>
         )}
-        {data?.truncated && !data.binary && (
+        {(data?.truncated || oversized) && !data?.binary && (
           <div className="flex h-full flex-col items-center justify-center gap-2 px-8 text-center text-xs text-fg-muted">
             <FileWarning size={28} strokeWidth={1.4} />
-            文件超过 1 MiB，为保证流畅已跳过完整内容预览。
+            {oversized ? "文件行数或行长超出对比上限，已跳过完整预览。" : "文件超过 1 MiB，为保证流畅已跳过完整内容预览。"}
             <span className="text-fg-faint">可在编辑器中打开，或使用 Git 命令行查看。</span>
           </div>
         )}

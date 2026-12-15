@@ -327,6 +327,7 @@ pnpm --filter @myagent/daemon service install      # 引擎注册为 macOS Launc
 
 | 文档 | 内容 |
 | :--- | :--- |
+| [桌面编辑器迁移](docs/desktop-editor-migration.md) | 从 VS Code、Cursor、Codex 迁移配置和项目，预览、撤销及兼容范围 |
 | [BLUEPRINT_AND_FRAMEWORK.md](docs/BLUEPRINT_AND_FRAMEWORK.md) | 六层技术框架全景、业务链路数据流、四阶段演进蓝图 |
 | [BASELINE_AND_PROGRESS.md](docs/BASELINE_AND_PROGRESS.md) | 五项工程基线、模块进度总览、待完成清单 |
 | [ACCOUNT_AND_CLOUD.md](docs/ACCOUNT_AND_CLOUD.md) | 账号体系设计、三端链路、本地跑通与生产部署清单 |

@@ -98,7 +98,7 @@ export function EditorToolbar(props: EditorToolbarProps) {
       </span>
       {dirty && <span className="shrink-0 rounded bg-amber-bg px-1.5 py-0.5 text-[11px] text-amber">未保存</span>}
       {stale && <span className="shrink-0 rounded bg-amber-bg px-1.5 py-0.5 text-[11px] text-amber">磁盘已变更</span>}
-      {truncated && <span className="shrink-0 rounded bg-amber-bg px-1.5 py-0.5 text-[11px] text-amber">超限已截断</span>}
+      {truncated && <span className="shrink-0 rounded bg-amber-bg px-1.5 py-0.5 text-[11px] text-amber">超限已截断 · 只读</span>}
       {!compact && <span className="shrink-0 text-[11px] text-fg-faint">{sizeLabel}</span>}
       <div className="flex-1" />
 
@@ -190,7 +190,7 @@ export function EditorToolbar(props: EditorToolbarProps) {
             type="button"
             className="oc-button oc-button--compact oc-button--primary gap-1 px-3"
             onClick={onSave}
-            disabled={disabled || !dirty || binary || saving}
+            disabled={disabled || !dirty || binary || truncated || saving}
           >
             {saving ? <Loader2 size={12} className="animate-spin" /> : <Save size={12} />}
             保存

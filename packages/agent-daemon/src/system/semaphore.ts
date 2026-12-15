@@ -35,6 +35,10 @@ export class Semaphore {
   }
 
   public release() {
+    if (this.permits < 0) {
+      this.permits++; // repay over-allocation after a limit reduction first
+      return;
+    }
     const next = this.waiters.shift();
     if (next) {
       // 许可直接移交等待者，不经过空闲计数

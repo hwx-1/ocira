@@ -3,6 +3,7 @@ import { zodToJsonSchema } from "zod-to-json-schema";
 import { daemonDb } from "../db/sqlite.js";
 import { providerRegistry } from "./global.js";
 import { compactContext, ContextSummaryError } from "../model-pool/context-compaction.js";
+import type { SummaryScope } from "../model-pool/context-summary-cache.js";
 import type { RetryListener } from "../model-pool/model-retry.js";
 import type { ProviderMessage, ProviderStreamEvent, ProviderTool } from "./protocol.js";
 
@@ -23,6 +24,7 @@ export interface ProviderTaskRunnerParams {
   onToolEvent?: (event: { type: "tool-call" | "tool-result"; toolCallId: string; toolName: string; args?: unknown; result?: unknown }) => void;
   maxSteps?: number;
   contextWindow?: number;
+  summaryScope?: SummaryScope;
   onCompactingChange?: (active: boolean) => void;
   onContextCompacted?: (estimatedTokens: number) => void;
   /** 模型池统一计费时关闭内部记录，避免同一请求写两条 usage。 */
@@ -59,6 +61,7 @@ export async function runProviderTask(params: ProviderTaskRunnerParams): Promise
   for (let step = 0; step < maxSteps; step++) {
     if (params.abortSignal?.aborted) throw new Error("任务已取消");
     const compacted = await compactContext({
+      summaryScope: params.summaryScope,
       system: params.system, toolsDescription: tools, messages, contextWindow: params.contextWindow, lastInputTokens,
       onCompactingChange: params.onCompactingChange,
       fallbackOnSummaryError: true, signal: params.abortSignal,
@@ -79,6 +82,7 @@ export async function runProviderTask(params: ProviderTaskRunnerParams): Promise
         return result.replacement ?? summary;
       }
     });
+    params.abortSignal?.throwIfAborted();
     if (compacted.compacted) { messages = compacted.messages; lastInputTokens = undefined; params.onContextCompacted?.(compacted.estimatedTokens); }
     const toolCalls: Array<{ id: string; name: string; arguments: string }> = [];
     let assistantText = "";

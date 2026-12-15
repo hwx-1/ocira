@@ -83,8 +83,8 @@ emit({ type: "turn.completed", usage: { input_tokens: 11, output_tokens: 3 } });
     const logicalModelId = "local-codex-" + model;
     await rpc("local.importAgent", { kind: "codex", binPath, model });
     const expertId = (await rpc("experts.list"))[0].id;
-    const botA = await rpc("bot.create", { name: "Alpha", expertId, preferredModelId: logicalModelId });
-    const botB = await rpc("bot.create", { name: "Beta", expertId, preferredModelId: logicalModelId });
+    const botA = await rpc("bot.create", { name: "Alpha", expertId, preferredModelId: logicalModelId, approvalMode: "policy" });
+    const botB = await rpc("bot.create", { name: "Beta", expertId, preferredModelId: logicalModelId, approvalMode: "policy" });
     const group = await rpc("group.create", {
       name: "任务板群", projectPath: project, memberIds: [botA.id, botB.id]
     });

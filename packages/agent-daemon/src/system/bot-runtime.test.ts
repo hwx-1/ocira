@@ -96,7 +96,11 @@ describe("BotRuntime 运行生命周期", () => {
   it("真实 task.spawn 派生路径继承父任务安全字段", async () => {
     db.createTask({
       id: "task_parent_security", prompt: "parent", workspacePath: home, status: "running",
-      botId: "bot_runtime", requirePlanApproval: true, untrustedEvent: true
+      botId: "bot_runtime", requirePlanApproval: true, untrustedEvent: true,
+      execution: {
+        prompt: "parent", attachmentIds: [],
+        modelSelection: { preferredModelId: "locked", strict: true, reasoningEffort: "high" }
+      }
     });
     const { DaemonControlHub } = await import("../transport/ws-server.js");
     const spawn = (DaemonControlHub.prototype as unknown as {
@@ -108,6 +112,25 @@ describe("BotRuntime 运行生命周期", () => {
     expect(row?.botId).toBe("bot_runtime");
     expect(row?.requirePlanApproval).toBe(1);
     expect(row?.untrustedEvent).toBe(1);
+    const selection = { preferredModelId: "locked", strict: true, reasoningEffort: "high" };
+    expect(db.getTaskRound(child.taskId, 1)?.modelSelection).toEqual(selection);
+
+    const resume = (DaemonControlHub.prototype as unknown as {
+      continueQueuedFollowUp(this: unknown, taskId: string): Promise<void>;
+    }).continueQueuedFollowUp;
+    const hub = {
+      ...fake, resumingFollowUps: new Map(), launchTask: () => undefined,
+      buildFollowUpContext: () => ({ prompt: "follow up" })
+    };
+    db.updateTaskStatus(child.taskId, "completed");
+    db.enqueueFollowUp(child.taskId, { prompt: "follow up", attachmentIds: [] });
+    await resume.call(hub, child.taskId);
+    expect(db.getTaskRound(child.taskId, 2)?.modelSelection).toEqual(selection);
+    const next = { preferredModelId: "other", strict: true, reasoningEffort: "low" as const };
+    db.updateTaskStatus(child.taskId, "completed");
+    db.enqueueFollowUp(child.taskId, { prompt: "next", attachmentIds: [], context: { modelSelection: next } });
+    await resume.call(hub, child.taskId);
+    expect(db.getTaskRound(child.taskId, 3)?.modelSelection).toEqual(next);
   });
 
   it("声明式过滤支持事件名和点路径", async () => {

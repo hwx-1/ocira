@@ -1,4 +1,4 @@
-import React from "react";
+import React, { lazy } from "react";
 import {
   Activity,
   Archive,
@@ -24,28 +24,28 @@ import {
   Webhook,
   type LucideIcon
 } from "lucide-react";
-import { AccountSection } from "./sections/AccountSection";
-import { AppearanceSection } from "./sections/AppearanceSection";
-import { ArchivedSection } from "./sections/ArchivedSection";
-import { BillingSection } from "./sections/BillingSection";
-import { BrowserSection } from "./sections/BrowserSection";
-import { ConfigurationSection } from "./sections/ConfigurationSection";
-import { ComputerUseSection } from "./sections/ComputerUseSection";
-import { ConnectionSection } from "./sections/ConnectionSection";
-import { EnvironmentSection } from "./sections/EnvironmentSection";
-import { GeneralSection } from "./sections/GeneralSection";
-import { GitSection } from "./sections/GitSection";
-import { HooksSection } from "./sections/HooksSection";
-import { ImportSection } from "./sections/ImportSection";
-import { NotificationsSection } from "./sections/NotificationsSection";
-import { PersonalizationSection } from "./sections/PersonalizationSection";
-import { PetsSection } from "./sections/PetsSection";
-import { PluginsSection } from "./sections/PluginsSection";
-import { ProfileSection } from "./sections/ProfileSection";
-import { ShortcutsSection } from "./sections/ShortcutsSection";
-import { UsageSection } from "./sections/UsageSection";
-import { VoiceSection } from "./sections/VoiceSection";
-import { WorktreesSection } from "./sections/WorktreesSection";
+const AccountSection = lazy(() => import("./sections/AccountSection").then(module => ({ default: module.AccountSection })));
+const AppearanceSection = lazy(() => import("./sections/AppearanceSection").then(module => ({ default: module.AppearanceSection })));
+const ArchivedSection = lazy(() => import("./sections/ArchivedSection").then(module => ({ default: module.ArchivedSection })));
+const BillingSection = lazy(() => import("./sections/BillingSection").then(module => ({ default: module.BillingSection })));
+const BrowserSection = lazy(() => import("./sections/BrowserSection").then(module => ({ default: module.BrowserSection })));
+const ConfigurationSection = lazy(() => import("./sections/ConfigurationSection").then(module => ({ default: module.ConfigurationSection })));
+const ComputerUseSection = lazy(() => import("./sections/ComputerUseSection").then(module => ({ default: module.ComputerUseSection })));
+const ConnectionSection = lazy(() => import("./sections/ConnectionSection").then(module => ({ default: module.ConnectionSection })));
+const EnvironmentSection = lazy(() => import("./sections/EnvironmentSection").then(module => ({ default: module.EnvironmentSection })));
+const GeneralSection = lazy(() => import("./sections/GeneralSection").then(module => ({ default: module.GeneralSection })));
+const GitSection = lazy(() => import("./sections/GitSection").then(module => ({ default: module.GitSection })));
+const HooksSection = lazy(() => import("./sections/HooksSection").then(module => ({ default: module.HooksSection })));
+const ImportSection = lazy(() => import("./sections/ImportSection").then(module => ({ default: module.ImportSection })));
+const NotificationsSection = lazy(() => import("./sections/NotificationsSection").then(module => ({ default: module.NotificationsSection })));
+const PersonalizationSection = lazy(() => import("./sections/PersonalizationSection").then(module => ({ default: module.PersonalizationSection })));
+const PetsSection = lazy(() => import("./sections/PetsSection").then(module => ({ default: module.PetsSection })));
+const PluginsSection = lazy(() => import("./sections/PluginsSection").then(module => ({ default: module.PluginsSection })));
+const ProfileSection = lazy(() => import("./sections/ProfileSection").then(module => ({ default: module.ProfileSection })));
+const ShortcutsSection = lazy(() => import("./sections/ShortcutsSection").then(module => ({ default: module.ShortcutsSection })));
+const UsageSection = lazy(() => import("./sections/UsageSection").then(module => ({ default: module.UsageSection })));
+const VoiceSection = lazy(() => import("./sections/VoiceSection").then(module => ({ default: module.VoiceSection })));
+const WorktreesSection = lazy(() => import("./sections/WorktreesSection").then(module => ({ default: module.WorktreesSection })));
 
 export type GroupId = "personal" | "integrations" | "coding" | "archived";
 
@@ -77,7 +77,7 @@ export interface SectionDef {
   id: SectionId;
   group: GroupId;
   icon: LucideIcon;
-  Component: React.ComponentType;
+  Component: React.ComponentType | React.LazyExoticComponent<React.ComponentType>;
 }
 
 export const GROUPS: Array<{ id: GroupId; labelKey: string }> = [

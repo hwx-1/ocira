@@ -23,10 +23,9 @@ import {
   ShieldAlert,
   ShieldCheck,
   Sparkles,
-  Trash2,
-  Users
+  Trash2
 } from "lucide-react";
-import type { DagNodeStatus, ExpertConfig } from "@myagent/protocol-sdk";
+import type { ExpertConfig } from "@myagent/protocol-sdk";
 import type { ApprovalItem, TaskDetail, TaskSummary } from "../../lib/workspace-types";
 import {
   buildDagCoordinationActions,
@@ -36,24 +35,29 @@ import {
   type SwarmActionItem,
   type VisualEdge,
   type VisualNodeItem,
-  type VisualStage
+  type VisualStage,
+  type VisualNodeStatus
 } from "./agent-visual-model";
 import { TaskNodeDetailDrawer } from "./TaskNodeDetailDrawer";
+import { ApprovalCard } from "../TaskThread";
+import { executionAttention, nodeActivity, pendingTaskApprovals } from "./execution-attention";
 import { clampGraphZoom, matchesExecutionNode, type ExecutionFilter } from "./execution-controls";
 
 type BoardViewMode = "graph" | "agents" | "cards";
 
 
-const STATUS_LABEL: Record<DagNodeStatus, string> = {
-  pending: "等待前置",
+const STATUS_LABEL: Record<VisualNodeStatus, string> = {
+  pending: "未开始",
+  unconfirmed: "未确认",
   running: "执行中",
   waiting_approval: "待审批",
   completed: "已完成",
   failed: "失败"
 };
 
-const STATUS_CHIP: Record<DagNodeStatus, string> = {
+const STATUS_CHIP: Record<VisualNodeStatus, string> = {
   pending: "bg-active text-fg-muted",
+  unconfirmed: "bg-active text-fg-muted",
   running: "bg-blue/10 text-blue",
   waiting_approval: "bg-amber-bg text-amber",
   completed: "bg-green-bg text-green",
@@ -73,6 +77,7 @@ export interface AgentVisualBoardProps {
   experts: ExpertConfig[];
   pendingApprovals: ApprovalItem[];
   approvalBusy?: Record<string, "approve" | "reject">;
+  onReplyToTask?: () => void;
   onResolve?: (approvalId: string, approved: boolean, feedback?: string) => void;
   onOpenChanges?: () => void;
   onOpenComputerWindow?: () => void;
@@ -93,6 +98,7 @@ export function AgentVisualBoard({
   pendingApprovals,
   approvalBusy,
   onResolve,
+  onReplyToTask,
   onOpenChanges,
   onOpenComputerWindow,
   onBackToChat,
@@ -108,6 +114,7 @@ export function AgentVisualBoard({
   const searchRef = useRef<HTMLInputElement>(null);
   const viewportRef = useRef<HTMLDivElement>(null);
   const canvasWidthRef = useRef(0);
+  const approvalDisclosure = useRef<HTMLDetailsElement>(null);
   const saveCanvasWidth = useCallback((width: number) => { canvasWidthRef.current = width; }, []);
 
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
@@ -118,7 +125,7 @@ export function AgentVisualBoard({
     [detail, experts, task?.status]
   );
   const roundOptions = [...overview.rounds].sort((a, b) => b - a);
-  const priorityNodes = overview.nodes.filter((item) => item.status === "waiting_approval" || item.status === "failed");
+  const approvals = useMemo(() => task ? pendingTaskApprovals(task.id, pendingApprovals) : [], [task?.id, pendingApprovals]);
   const coordinationActions = useMemo(
     () => [
       ...buildDagCoordinationActions(overview),
@@ -126,15 +133,6 @@ export function AgentVisualBoard({
     ],
     [overview, detail?.swarm]
   );
-  const latestAction = useMemo(() => {
-    let latest: SwarmActionItem | null = null;
-    for (const action of coordinationActions) {
-      if (!action.kind.startsWith("task_")) continue;
-      if (!latest || (action.timestamp || 0) >= (latest.timestamp || 0)) latest = action;
-    }
-    return latest;
-  }, [coordinationActions]);
-
   // 切换任务时重置选中的节点与已消费的聚焦序号
   useEffect(() => {
     setSelectedNodeId(null);
@@ -267,14 +265,6 @@ export function AgentVisualBoard({
               >
                 <LayoutGrid size={12} />
                 <span>{floating ? "Agent 认领图" : "Agent 认领"}</span>
-                {coordinationActions.length > 0 && (
-                  <span
-                    className="rounded-full bg-blue/15 px-1 text-[9.5px] tabular-nums text-blue"
-                    title={`${coordinationActions.length} 条调度动作`}
-                  >
-                    {coordinationActions.length}
-                  </span>
-                )}
               </button>
               {!floating && <button
                 type="button"
@@ -290,45 +280,12 @@ export function AgentVisualBoard({
               </button>}
             </div>
 
-            {/* 关键计数指标 */}
-            {overview.totalTasks > 0 && (
-              <div className="flex flex-wrap items-center gap-1.5 text-[11.5px] text-fg-muted">
-                <span className="inline-flex items-center gap-1 px-1 py-0.5">
-                  <Users size={11} className="text-fg-faint" />
-                  <span>{overview.agents.length} 个 Agent</span>
-                </span>
-                <span className="inline-flex items-center gap-1 px-1 py-0.5 tabular-nums">
-                  <span>
-                    {overview.completedTasks}/{overview.totalTasks} 任务完成
-                  </span>
-                </span>
-                {overview.runningTasks > 0 && (
-                  <span className="inline-flex items-center gap-1 rounded-full bg-blue/10 px-2 py-0.5 text-blue">
-                    <Loader2 size={10} className="animate-spin" />
-                    <span>{overview.runningTasks} 执行中</span>
-                  </span>
-                )}
-                {overview.waitingApprovalTasks > 0 && (
-                  <span className="inline-flex items-center gap-1 rounded-full bg-amber-bg px-2 py-0.5 text-amber">
-                    <ShieldAlert size={10} />
-                    <span>{overview.waitingApprovalTasks} 待审批</span>
-                  </span>
-                )}
-                {overview.failedTasks > 0 && (
-                  <span className="inline-flex items-center gap-1 rounded-full bg-red-bg px-2 py-0.5 text-red">
-                    <CircleX size={10} />
-                    <span>{overview.failedTasks} 失败</span>
-                  </span>
-                )}
-              </div>
-            )}
-
             <div className="flex-1" />
 
             {/* 当前任务存在电脑操控记录或待审批时，提供一键唤起实时小窗入口 */}
             {onOpenComputerWindow &&
               ((detail?.computerActions?.length ?? 0) > 0 ||
-                pendingApprovals.some((a) => a.actionType.startsWith("computer."))) && (
+                approvals.some((a) => a.actionType.startsWith("computer."))) && (
                 <button
                   type="button"
                   onClick={onOpenComputerWindow}
@@ -403,64 +360,15 @@ export function AgentVisualBoard({
             )}
           </div>
 
-          {/* 总体进度条与目标摘要 */}
-          <div className="mt-2 flex items-center gap-3" role="progressbar" aria-label="整体执行进度" aria-valuemin={0} aria-valuemax={100} aria-valuenow={overview.overallProgressPct}>
-            <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-active">
-              <div
-                className={`h-full rounded-full transition-[width] duration-300 ${
-                  overview.failedTasks > 0
-                    ? "bg-red"
-                    : overview.completedTasks === overview.totalTasks && overview.totalTasks > 0
-                      ? "bg-green"
-                      : "bg-blue"
-                }`}
-                style={{ width: `${Math.max(overview.overallProgressPct, overview.isPlanning ? 12 : 0)}%` }}
-              />
-            </div>
-            <span className="shrink-0 text-[11px] font-medium tabular-nums text-fg-muted">
-              {overview.overallProgressPct}%
-            </span>
-          </div>
-          {overview.goalSummary && (
-            <p className="m-0 mt-1.5 line-clamp-2 text-[11.5px] leading-[1.55] text-fg-muted" title={overview.goalSummary}>
-              {overview.goalSummary}
-            </p>
-          )}
-          {latestAction && (
-            <button
-              type="button"
-              onClick={() => setViewMode("agents")}
-              className="mt-1.5 flex w-full items-center gap-1.5 rounded-lg bg-subtle/60 px-2 py-1 text-left text-[11px] text-fg-muted transition-colors hover:bg-hover"
-              title="查看全部 Agent 调度动作"
-            >
-              <span className="shrink-0">
-                <SwarmActionIcon action={latestAction} />
-              </span>
-              <span className="shrink-0 font-medium text-fg">调度动态</span>
-              <span className="min-w-0 flex-1 truncate">
-                {latestAction.actorKind === "node"
-                  ? `节点「${latestAction.actorName}」`
-                  : latestAction.actorName || "主控"}{" "}
-                · {swarmActionLabel(latestAction)}
-                {latestAction.taskTitle ? `「${latestAction.taskTitle}」` : ""}
-              </span>
-              <span className="shrink-0 text-fg-faint">全部 {coordinationActions.length}</span>
-            </button>
-          )}
         </div>
 
-        {priorityNodes.length > 0 && (
-          <section aria-label="需要关注的节点" className="flex shrink-0 items-center gap-2 overflow-x-auto px-4 pb-3">
-            <span className="flex shrink-0 items-center gap-1 text-[11px] font-medium text-fg"><ShieldAlert size={13} />需要关注</span>
-            {priorityNodes.slice(0, 5).map((node) => (
-              <button type="button" key={node.nodeId} title={node.title} onClick={() => focusNode(node.nodeId)}
-                className={`max-w-[190px] shrink-0 truncate rounded-lg px-2 py-1 text-[11px] hover:opacity-80 ${node.status === "failed" ? "bg-red-bg text-red" : "bg-amber-bg text-amber"}`}>
-                {STATUS_LABEL[node.status]} · {node.title}
-              </button>
-            ))}
-            {priorityNodes.length > 5 && <span className="shrink-0 text-[11px] text-fg-muted">另有 {priorityNodes.length - 5} 项</span>}
-          </section>
-        )}
+        <ExecutionAttention task={task} overview={overview} detail={detail} approvals={approvals}
+          approvalDisclosure={approvalDisclosure} approvalBusy={approvalBusy} onResolve={onResolve} onReplyToTask={onReplyToTask}
+          onFocusNode={focusNode} onViewHandoffs={() => {
+            resetFilters();
+            setViewMode("agents");
+            viewportRef.current?.scrollTo({ top: 0 });
+          }} />
 
         {/* 主画布内容 */}
         <div ref={viewportRef} className="min-h-0 flex-1 overflow-auto bg-subtle/65">
@@ -476,14 +384,14 @@ export function AgentVisualBoard({
             <div role="status" className="flex min-h-28 items-center justify-center gap-2 text-xs text-fg-muted">
               <Loader2 size={14} className="motion-safe:animate-spin" /> 正在同步执行事件…
             </div>
-          ) : overview.isPlanning && coordinationActions.length === 0 ? (
+          ) : overview.isPlanning && approvals.length === 0 && coordinationActions.length === 0 ? (
             <div className="flex h-full flex-col items-center justify-center gap-3 px-6 text-center">
               <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-subtle text-blue">
                 <Loader2 size={20} className="animate-spin" />
               </div>
-              <div className="text-[13.5px] font-semibold text-fg">正在拆解任务并分配给各 Agent…</div>
+              <div className="text-[13.5px] font-semibold text-fg">等待执行计划</div>
               <p className="m-0 max-w-[340px] text-[12px] leading-[1.65] text-fg-faint">
-                主控模型正在生成 DAG 协作计划，计划就绪后这里会实时展示每个 Agent 认领的任务与依赖关系。
+                计划到达后，这里会显示任务安排和依赖关系。
               </p>
             </div>
           ) : overview.totalTasks === 0 && coordinationActions.length === 0 ? (
@@ -500,6 +408,7 @@ export function AgentVisualBoard({
             <DagGraphCanvas
               stages={filteredStages}
               edges={overview.edges}
+              nodeMap={overview.nodeMap}
               zoom={zoom}
               onCanvasWidth={saveCanvasWidth}
               selectedNodeId={selectedNodeId}
@@ -510,6 +419,7 @@ export function AgentVisualBoard({
           ) : viewMode === "cards" && overview.totalTasks > 0 ? (
             <TaskCardWall
               stages={filteredStages}
+              nodeMap={overview.nodeMap}
               selectedNodeId={selectedNodeId}
               onSelectNode={(id) => setSelectedNodeId(id)}
               compact={compact}
@@ -518,6 +428,7 @@ export function AgentVisualBoard({
           ) : (
             <AgentLanesBoard
               agents={filteredAgents}
+              nodeMap={overview.nodeMap}
               actions={coordinationActions}
               selectedNodeId={selectedNodeId}
               onSelectNode={(id) => setSelectedNodeId(id)}
@@ -534,9 +445,13 @@ export function AgentVisualBoard({
           item={selectedItem}
           nodeMap={overview.nodeMap}
           expert={selectedExpert}
-          pendingApprovals={pendingApprovals}
-          approvalBusy={approvalBusy}
-          onResolve={onResolve}
+          onReviewApprovals={approvals.length > 0 ? () => {
+            setSelectedNodeId(null);
+            const disclosure = approvalDisclosure.current;
+            if (!disclosure) return;
+            disclosure.open = true;
+            disclosure.querySelector("summary")?.focus();
+          } : undefined}
           onSelectNode={(id) => setSelectedNodeId(id)}
           onOpenChanges={onOpenChanges}
           onClose={() => setSelectedNodeId(null)}
@@ -548,9 +463,93 @@ export function AgentVisualBoard({
   );
 }
 
+function ExecutionAttention({
+  task, overview, detail, approvals, approvalDisclosure, approvalBusy, onResolve, onReplyToTask, onFocusNode, onViewHandoffs
+}: {
+  task: TaskSummary;
+  overview: ReturnType<typeof buildTaskVisualOverview>;
+  detail?: TaskDetail;
+  approvals: ApprovalItem[];
+  approvalDisclosure: React.RefObject<HTMLDetailsElement | null>;
+  approvalBusy?: AgentVisualBoardProps["approvalBusy"];
+  onResolve?: AgentVisualBoardProps["onResolve"];
+  onReplyToTask?: () => void;
+  onFocusNode: (id: string) => void;
+  onViewHandoffs: () => void;
+}) {
+  const { round, nodes, handoffs, failed, blocker, workerFailure, running, activeHandoff } =
+    executionAttention(task, overview, detail?.swarm?.tasks ?? []);
+  const completedNodes = nodes.filter(node => node.status === "completed").length;
+  const completedHandoffs = handoffs.filter(item => item.status === "completed").length;
+  const firstBlockingNode = blocker ?? failed;
+  const handoffState = activeHandoff ? {
+    open: "已派发 · 待认领", claimed: "已认领 · 等待执行", running: "正在执行",
+    completed: "已完成", failed: "执行失败", cancelled: "已取消"
+  }[activeHandoff.status] : "";
+  const taskState = {
+    queued: "任务已排队", running: "任务运行中", completed: "任务已结束",
+    failed: "任务失败", cancelled: "任务已取消", interrupted: "任务已中断", waiting_input: "等待你的回复"
+  }[task.status];
+  const buttonClass = "shrink-0 rounded-md px-1.5 py-1 text-[11px] font-medium text-blue hover:bg-hover focus-visible:outline-2";
+  return (
+    <section aria-label="执行概览与下一步" className="shrink-0 px-4 pb-3">
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-fg-muted" data-execution-summary>
+        <span className="font-semibold text-fg">{taskState}</span>
+        {(round > 1 || nodes.length > 0 || handoffs.length > 0) && <span>第 {round} 轮</span>}
+        {nodes.length > 0 && <span className="tabular-nums">{completedNodes}/{nodes.length} 个节点已完成</span>}
+        {handoffs.length > 0 && <span className="tabular-nums">{completedHandoffs}/{handoffs.length} 个子任务已交付</span>}
+      </div>
+      {approvals.length > 0 ? (
+        <details ref={approvalDisclosure} className="mt-1.5 rounded-lg bg-amber-bg px-2.5 py-1.5">
+          <summary className="cursor-pointer text-[12px] font-semibold text-amber">
+            {onResolve ? "查看并处理" : "查看"} {approvals.length} 项待审批
+          </summary>
+          <div className="mt-1.5 grid max-h-52 gap-1.5 overflow-auto">
+            {approvals.map(approval => onResolve ? <ApprovalCard key={approval.approvalId}
+              item={{ kind: "approval", approval }} pending busy={approvalBusy?.[approval.approvalId]} onResolve={onResolve} />
+              : <p className="m-0 whitespace-pre-wrap text-xs text-fg" key={approval.approvalId}>{approval.summary}</p>)}
+          </div>
+        </details>
+      ) : task.status === "waiting_input" ? (
+        <div className="mt-1.5 flex items-center justify-between gap-2 rounded-lg bg-amber-bg px-2.5 py-1.5 text-[11.5px] text-amber">
+          <span>在任务对话中回复后继续</span>
+          {onReplyToTask && <button type="button" onClick={onReplyToTask} className={buttonClass}>前往任务对话</button>}
+        </div>
+      ) : nodes.some(node => node.status === "waiting_approval") ? (
+        <div className="mt-1.5 text-[11.5px] text-amber">节点在等待审批，尚未收到待处理审批项。</div>
+      ) : firstBlockingNode ? (
+        <div className="mt-1.5 flex items-center gap-2 rounded-lg bg-red-bg px-2.5 py-1 text-[11.5px] text-red">
+          <CircleX className="shrink-0" size={13} aria-hidden />
+          <span className="min-w-0 flex-1 truncate" title={nodeActivity(firstBlockingNode, overview.nodeMap)}>
+            {firstBlockingNode.title} · {nodeActivity(firstBlockingNode, overview.nodeMap)}
+          </span>
+          <button type="button" className={buttonClass} onClick={() => onFocusNode(firstBlockingNode.nodeId)}>查看阻塞</button>
+        </div>
+      ) : workerFailure ? (
+        <div className="mt-1.5 flex items-center gap-2 rounded-lg bg-red-bg px-2.5 py-1 text-[11.5px] text-red">
+          <span className="min-w-0 flex-1 truncate">{workerFailure.title} · {workerFailure.status === "failed" ? "执行失败" : "已取消"}</span>
+          <button type="button" onClick={onViewHandoffs} className={buttonClass}>查看认领</button>
+        </div>
+      ) : activeHandoff ? (
+        <div className="mt-1.5 flex items-center gap-2 rounded-lg bg-subtle px-2.5 py-1 text-[11.5px] text-fg-muted">
+          <span className="min-w-0 flex-1 truncate">{activeHandoff.title} · {handoffState}</span>
+          <button type="button" onClick={onViewHandoffs} className={buttonClass}>查看认领</button>
+        </div>
+      ) : running ? (
+        <div className="mt-1.5 flex items-center gap-2 text-[11.5px] text-fg-muted">
+          <span className="min-w-0 flex-1 truncate">{running.title} · {nodeActivity(running, overview.nodeMap)}</span>
+          <button type="button" className={buttonClass} onClick={() => onFocusNode(running.nodeId)}>查看节点</button>
+        </div>
+
+      ) : null}
+    </section>
+  );
+}
+
 /** 协作流程图画布：按「轮次 + 拓扑阶段」排布节点（最新轮次在最前），用动态测量的 SVG 贝塞尔曲线连接依赖关系 */
 function DagGraphCanvas({
   stages,
+  nodeMap,
   edges,
   zoom,
   onCanvasWidth,
@@ -560,6 +559,7 @@ function DagGraphCanvas({
   showRoundLabel
 }: {
   stages: VisualStage[];
+  nodeMap: Record<string, VisualNodeItem>;
   edges: VisualEdge[];
   zoom: number;
   onCanvasWidth: (width: number) => void;
@@ -690,6 +690,7 @@ function DagGraphCanvas({
                 <TaskNodeCard
                   key={item.nodeId}
                   item={item}
+                  activity={nodeActivity(item, nodeMap)}
                   selected={selectedNodeId === item.nodeId}
                   onSelect={() => onSelectNode(item.nodeId)}
                   buttonRef={(el) => {
@@ -708,12 +709,14 @@ function DagGraphCanvas({
 /** 卡片模式：不画连线，按「轮次 → 阶段」纵向铺开任务卡片墙，便于窄栏与多轮快速浏览 */
 function TaskCardWall({
   stages,
+  nodeMap,
   selectedNodeId,
   onSelectNode,
   compact,
   showRoundLabel
 }: {
   stages: VisualStage[];
+  nodeMap: Record<string, VisualNodeItem>;
   selectedNodeId: string | null;
   onSelectNode: (nodeId: string) => void;
   compact: boolean;
@@ -759,6 +762,7 @@ function TaskCardWall({
                   <TaskNodeCard
                     key={item.nodeId}
                     item={item}
+                    activity={nodeActivity(item, nodeMap)}
                     selected={selectedNodeId === item.nodeId}
                     onSelect={() => onSelectNode(item.nodeId)}
                   />
@@ -775,11 +779,13 @@ function TaskCardWall({
 /** 单个可点击任务节点卡片：展示认领 Agent、任务标题、实时进度条与当前阶段活动 */
 function TaskNodeCard({
   item,
+  activity,
   selected,
   onSelect,
   buttonRef
 }: {
   item: VisualNodeItem;
+  activity: string;
   selected: boolean;
   onSelect: () => void;
   buttonRef?: (el: HTMLButtonElement | null) => void;
@@ -835,36 +841,9 @@ function TaskNodeCard({
         )}
       </div>
 
-      {/* 实时阶段活动 / 认领说明预览 */}
-      <div className="mt-1.5 min-h-[18px] truncate text-[11px] text-fg-muted">
-        {item.latestPhase
-          ? item.latestPhase
-          : item.node.instruction
-            ? item.node.instruction
-            : item.status === "pending"
-              ? "等待前置任务完成"
-              : item.status === "completed"
-                ? "已完成交付，点击查看详情"
-                : "正在执行…"}
+      <div className="mt-1.5 min-h-[18px] truncate text-[11px] text-fg-muted" title={activity}>
+        {activity}
       </div>
-
-      {/* 进行中的节点保留进度；已完成或尚未开始不重复画装饰线。 */}
-      {item.status !== "completed" && item.status !== "pending" && <div className="mt-2.5 flex items-center gap-2"
-        role="progressbar" aria-label={`${item.title} 执行进度`} aria-valuemin={0} aria-valuemax={100} aria-valuenow={item.progressPct}>
-        <div className="h-1 flex-1 overflow-hidden rounded-full bg-active">
-          <div
-            className={`h-full rounded-full transition-[width] duration-300 ${
-              item.status === "failed"
-                ? "bg-red"
-                : isWaiting
-                  ? "bg-amber"
-                  : "bg-blue"
-            }`}
-            style={{ width: `${item.progressPct}%` }}
-          />
-        </div>
-        <span className="shrink-0 text-[10px] tabular-nums text-fg-faint">{item.progressPct}%</span>
-      </div>}
 
       <div className="mt-2 flex items-center justify-between text-[10.5px] text-fg-faint">
         <span>{item.phaseCount > 0 ? `${item.phaseCount} 步操作` : item.nodeId}</span>
@@ -1004,6 +983,7 @@ function SwarmActionFeed({
 /** 按 Agent 分组的认领看板视图：清晰呈现每个 Agent 认领了哪些任务、调度动作与实时工作进度 */
 function AgentLanesBoard({
   agents,
+  nodeMap,
   actions,
   selectedNodeId,
   onSelectNode,
@@ -1011,6 +991,7 @@ function AgentLanesBoard({
   showRoundLabel
 }: {
   agents: AgentLane[];
+  nodeMap: Record<string, VisualNodeItem>;
   actions: SwarmActionItem[];
   selectedNodeId: string | null;
   onSelectNode: (nodeId: string) => void;
@@ -1054,29 +1035,7 @@ function AgentLanesBoard({
               </span>
             </div>
 
-            {/* 实时活动 + 进度 */}
-            <div className="mt-1.5 truncate text-[11.5px] text-fg-muted" title={agent.latestActivity}>
-              {agent.latestActivity}
-            </div>
-            <div className="mt-2 flex items-center gap-2">
-              <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-active">
-                <div
-                  className={`h-full rounded-full transition-[width] duration-300 ${
-                    agent.status === "failed"
-                      ? "bg-red"
-                      : agent.status === "completed"
-                        ? "bg-green"
-                        : agent.status === "waiting_approval"
-                          ? "bg-amber"
-                          : "bg-blue"
-                  }`}
-                  style={{ width: `${agent.progressPct}%` }}
-                />
-              </div>
-              <span className="shrink-0 text-[10.5px] tabular-nums text-fg-faint">
-                {agent.completedCount}/{agent.totalCount} · {agent.progressPct}%
-              </span>
-            </div>
+            <div className="mt-1.5 text-[11px] text-fg-muted">{agent.completedCount}/{agent.totalCount} 个节点已完成</div>
           </div>
 
           {/* 该 Agent 认领的任务列表 */}
@@ -1116,12 +1075,7 @@ function AgentLanesBoard({
                       )}
                     </div>
                     <div className="mt-0.5 truncate text-[11px] text-fg-faint">
-                      {item.latestPhase ||
-                        (item.dependsOn.length > 0
-                          ? `依赖 ${item.dependsOn.length} 个前置任务`
-                          : item.status === "completed"
-                            ? "已完成 · 点击查看详情"
-                            : "点击查看任务详情")}
+                      {nodeActivity(item, nodeMap)}
                     </div>
                   </div>
                   <ChevronRight

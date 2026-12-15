@@ -14,9 +14,8 @@ export function usePrefs() {
   const update = useCallback((patch: Partial<DesktopPrefs>) => {
     const next = { ...loadPrefs(), ...patch };
     savePrefs(next);
-    applyPrefs(next);
+    applyPrefs(loadPrefs());
     notifyPrefsChanged();
-    setPrefs(next);
   }, []);
 
   return { prefs, update };

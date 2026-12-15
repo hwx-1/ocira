@@ -83,10 +83,10 @@ export function createGroupBoardTools(deps: GroupBoardDeps): Record<string, Core
   const activeTask = (boardTaskId?: string): GroupBoardTaskRow | undefined => {
     if (boardTaskId) {
       const task = daemonDb.getGroupBoardTask(boardTaskId);
-      return task && task.claimedByBotId === botId && task.status === "claimed" ? task : undefined;
+      return task && task.groupId === groupId && task.claimedByBotId === botId && task.status === "claimed" ? task : undefined;
     }
     const bound = daemonDb.findGroupBoardTaskByTaskId(taskId);
-    return bound && bound.claimedByBotId === botId && bound.status === "claimed" ? bound : undefined;
+    return bound && bound.groupId === groupId && bound.claimedByBotId === botId && bound.status === "claimed" ? bound : undefined;
   };
 
   return {
@@ -118,7 +118,7 @@ export function createGroupBoardTools(deps: GroupBoardDeps): Record<string, Core
           return { claimed: false, message: `你已经认领了任务「${existing.title}」，请先完成或汇报`, boardTaskId: existing.id };
         }
         const claimed = boardTaskId
-          ? daemonDb.claimGroupBoardTask(boardTaskId, botId, taskId)
+          ? daemonDb.claimGroupBoardTask(boardTaskId, groupId, botId, taskId)
             ? daemonDb.getGroupBoardTask(boardTaskId)
             : undefined
           : daemonDb.claimNextGroupBoardTask(groupId, botId, taskId);

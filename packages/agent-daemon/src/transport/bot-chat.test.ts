@@ -31,7 +31,7 @@ if (!prompt || fs.existsSync("fail")) {
   if (!args.includes("--ephemeral")) {
     emit({ type: "thread.started", thread_id: resumedId || "codex_thread_" + model });
   }
-  emit({ type: "item.completed", item: { type: "agent_message", text: (resumedId ? "续接 " + resumedId + " " : "收到 ") + model } });
+  emit({ type: "item.completed", item: { type: "agent_message", text: "<think>private-fixture</think>" + (resumedId ? "续接 " + resumedId + " " : "收到 ") + model } });
   emit({ type: "turn.completed", usage: { input_tokens: 11, output_tokens: 3 } });
 }
 `, { mode: 0o700 });
@@ -87,19 +87,22 @@ if (!prompt || fs.existsSync("fail")) {
     botId: string,
     content: string,
     sessionId?: string,
-    options?: { preferredModelId?: string; retry?: boolean }
+    options?: { preferredModelId?: string; retry?: boolean; committedTurnV1?: boolean }
   ) {
     const { chatId } = await rpc("chat.send", {
       botId,
       sessionId,
       preferredModelId: options?.preferredModelId,
       retry: options?.retry,
+      committedTurnV1: options?.committedTurnV1,
       messages: [{ role: "user", content }]
     });
     let answer = "";
     while (true) {
       const event = (await read()).params;
       if (event?.chatId !== chatId) continue;
+      expect(JSON.stringify(event)).not.toContain("private-fixture");
+      if (event.type === "chat.thinking") expect(event.active).toBe(true);
       if (event.type === "chat.delta") answer += event.delta;
       if (event.type === "chat.done" || event.type === "chat.error") return { ...event, answer };
     }
@@ -120,14 +123,23 @@ if (!prompt || fs.existsSync("fail")) {
     await rpc("local.importAgent", { kind: "codex", binPath, model });
     const bot = await create("Named", logicalModelId);
     fs.writeFileSync(failure, "");
-    const failed = await chat(bot.id, BOT_CREATED_KICKOFF);
+    const failed = await chat(bot.id, BOT_CREATED_KICKOFF, undefined, { committedTurnV1: true });
     expect(failed).toMatchObject({ type: "chat.error", message: expect.stringContaining("Local model unavailable") });
+    expect(failed.committedTurn).toMatchObject({ user: { role: "user", content: BOT_CREATED_KICKOFF }, assistant: null });
     expect(cloudCalls).toBe(0);
     fs.unlinkSync(failure);
-    const retry = await chat(bot.id, BOT_CREATED_KICKOFF, failed.sessionId);
+    const retry = await chat(bot.id, BOT_CREATED_KICKOFF, failed.sessionId, { committedTurnV1: true });
     expect(retry).toMatchObject({ type: "chat.done", answer: "收到 " + model + "\n", logicalModelId, fellBack: false });
     const history = await rpc("chat.history", { sessionId: failed.sessionId });
     expect(history.messages.map((m: { content: string }) => m.content)).toEqual([BOT_CREATED_KICKOFF, retry.answer]);
+    expect(retry.messageId).toBe(history.messages.at(-1).id);
+    const comparable = ({ id, role, sessionId, content, createdAt }: Record<string, unknown>) =>
+      ({ id, role, sessionId, content, createdAt });
+    expect(retry.committedTurn).toMatchObject({
+      user: comparable(history.messages[0]), assistant: comparable(history.messages[1])
+    });
+    expect(retry.timing).toMatchObject({ calls: 1, attempts: 1, firstTextMs: expect.any(Number) });
+    expect(Object.values(retry.timing).every(Number.isSafeInteger)).toBe(true);
     expect(await chat(bot.id, "续聊", failed.sessionId)).toMatchObject({
       type: "chat.done", logicalModelId, answer: `续接 codex_thread_${model} ${model}\n`
     });
@@ -168,6 +180,7 @@ if (!prompt || fs.existsSync("fail")) {
     };
     const replies = await send("@all 收到请回答");
     expect(replies).toHaveLength(4);
+    expect(JSON.stringify(replies)).not.toContain("private-fixture");
     expect(replies).toContainEqual(expect.objectContaining({ sender: "system", botId: missing.id }));
     for (const botId of [bot.id, legacy.id, auto.id]) {
       expect(replies).toContainEqual(expect.objectContaining({
@@ -184,6 +197,20 @@ if (!prompt || fs.existsSync("fail")) {
       logs.close();
     }
     fs.unlinkSync(failure);
+    // A transport timeout/retry must not fan out or recreate a model turn.
+    const payload = { groupId: group.id, mode: "chat", content: "@Auto 仅发一次", requestId: "group-retry-1" };
+    const firstSend = await rpc("group.send", payload);
+    expect(firstSend.dispatches.map((d: { botId: string }) => d.botId)).toEqual([auto.id]);
+    const replay = await rpc("group.send", payload);
+    expect(replay).toEqual({ ...firstSend, duplicated: true });
+    await expect(rpc("group.send", { ...payload, content: "不同消息" })).rejects.toThrow("不同的群消息");
+    const { messages: retried } = await rpc("group.messages", { groupId: group.id });
+    expect(retried.filter((message: { sender: string; content: string }) =>
+      message.sender === "user" && message.content === payload.content
+    )).toHaveLength(1);
+    // No @ now routes to one responder; explicit @all was exercised above.
+    const defaultSend = await rpc("group.send", { groupId: group.id, mode: "chat", content: "仅默认成员回复" });
+    expect(defaultSend.dispatches).toHaveLength(1);
     await rpc("local.importAgent", { kind: "codex", binPath, model: "default" });
     expect(await chat(legacy.id, "沿用 CLI 默认")).toMatchObject({
       type: "chat.done", logicalModelId: "local-codex", answer: "收到 default\n"
@@ -227,4 +254,4 @@ if (!prompt || fs.existsSync("fail")) {
     relay.close();
     fs.rmSync(home, { recursive: true, force: true });
   }
-}, 20_000);
+}, 60_000);

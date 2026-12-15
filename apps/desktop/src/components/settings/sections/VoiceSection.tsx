@@ -12,6 +12,7 @@ import {
 } from "../../../lib/selfcheck";
 import { formatKeys } from "../../../lib/shortcuts";
 import { useSettings } from "../context";
+import { useSettingsDraft } from "../use-settings-draft";
 import { Button, Card, KeyRecorder, Note, Row, SectionHeader, Segmented, Select, TextInput } from "../primitives";
 
 function timeOf(ts: number): string {
@@ -27,52 +28,55 @@ interface SelfCheckResult {
 
 /** 语音：热键 / 触发方式 / 识别通道 / 词典 / 最近录音 + 运行时自检 */
 export function VoiceSection() {
-  useI18n();
+  const { lang } = useI18n();
   const { daemon, prefs, updatePrefs, connected } = useSettings();
   const voice = daemon.settings.voice;
   const [recording, setRecording] = useState(false);
   const [endpoints, setEndpoints] = useState<EndpointStatusView[]>([]);
   const [draft, setDraft] = useState("");
-  const [whisper, setWhisper] = useState(voice.whisperPath);
-  const [language, setLanguage] = useState(voice.language);
+  const whisper = useSettingsDraft(voice.whisperPath);
+  const language = useSettingsDraft(voice.language);
+  const [diagnosticError, setDiagnosticError] = useState<string | null>(null);
+  const [channelError, setChannelError] = useState<string | null>(null);
+  const [testing, setTesting] = useState(false);
+  const [loadingEndpoints, setLoadingEndpoints] = useState(false);
+  const disabled = !connected || daemon.ready === false || daemon.loading || daemon.saving;
+  const updateVoice = async (patch: Partial<typeof voice>) => {
+    setChannelError(null);
+    try { await daemon.update({ voice: patch }); }
+    catch (err) { setChannelError(err instanceof Error ? err.message : String(err)); }
+  };
   const [mic, setMic] = useState<CheckState | null>(null);
   const [hotkey, setHotkey] = useState<CheckState>(() => getHotkeyStatus());
   const [engineCheck, setEngineCheck] = useState<SelfCheckResult | null>(null);
 
-  useEffect(() => setWhisper(voice.whisperPath), [voice.whisperPath]);
-  useEffect(() => setLanguage(voice.language), [voice.language]);
   useEffect(() => subscribeHotkeyStatus(() => setHotkey(getHotkeyStatus())), []);
 
   const runSelfCheck = useCallback(async () => {
-    setMic(await checkMicrophonePermission());
-    if (!connected) return;
+    if (testing) return;
+    setTesting(true); setDiagnosticError(null);
     try {
-      setEngineCheck(await daemonRpc.request<SelfCheckResult>("system.selfcheck", {}));
+      setMic(await checkMicrophonePermission());
+      if (connected) setEngineCheck(await daemonRpc.request<SelfCheckResult>("system.selfcheck", {}));
+      else setEngineCheck(null);
     } catch (err) {
-      setEngineCheck({
-        voice: { ok: false, channel: "none", detail: err instanceof Error ? err.message : String(err) },
-        vision: { ok: false, detail: "" }
-      });
-    }
-  }, [connected]);
-
-  useEffect(() => {
-    void runSelfCheck();
-  }, [runSelfCheck]);
+      setEngineCheck(null);
+      setDiagnosticError(err instanceof Error ? err.message : String(err));
+    } finally { setTesting(false); }
+  }, [connected, testing]);
 
   const loadEndpoints = useCallback(async () => {
-    if (!connected) return;
+    if (!connected) { setEndpoints([]); return; }
+    setLoadingEndpoints(true); setChannelError(null);
     try {
       const snap = await daemonRpc.request<{ endpoints: EndpointStatusView[] }>("models.snapshot", {});
-      setEndpoints((snap.endpoints ?? []).filter((ep) => ep.providerType === "openai-compatible"));
-    } catch {
-      /* 端点列表读取失败不影响其他设置 */
-    }
+      setEndpoints((snap.endpoints ?? []).filter(ep => ep.enabled && ep.providerType === "openai-compatible"));
+    } catch (err) {
+      setChannelError(err instanceof Error ? err.message : String(err));
+    } finally { setLoadingEndpoints(false); }
   }, [connected]);
 
-  useEffect(() => {
-    void loadEndpoints();
-  }, [loadEndpoints]);
+  useEffect(() => { void loadEndpoints(); }, [loadEndpoints]);
 
   const addWord = () => {
     const value = draft.trim();
@@ -88,7 +92,7 @@ export function VoiceSection() {
       <Card
         title={t("voice.selfcheck")}
         right={
-          <Button onClick={() => void runSelfCheck()} disabled={!connected}>
+          <Button onClick={() => void runSelfCheck()} disabled={testing} busy={testing}>
             <RefreshCw size={13} />
             {t("voice.selfcheckRun")}
           </Button>
@@ -138,48 +142,43 @@ export function VoiceSection() {
         <Note>{t("voice.globalNote")}</Note>
       </Card>
 
+      {diagnosticError && <p role="alert" className="m-0 text-xs text-red">{diagnosticError}</p>}
       <Card
         title={t("voice.channel")}
         right={
-          <Button onClick={() => void loadEndpoints()} disabled={!connected}>
+          <Button onClick={() => void loadEndpoints()} disabled={!connected} busy={loadingEndpoints}>
             <RefreshCw size={13} />
             {t("common.refresh")}
           </Button>
         }
       >
         <Row label={t("voice.whisperPath")} desc={t("voice.whisperPathDesc")}>
-          <TextInput
-            className="w-[260px]"
-            value={whisper}
-            disabled={!connected}
-            placeholder="/opt/homebrew/bin/whisper"
-            onChange={(e) => setWhisper(e.target.value)}
-            onBlur={() => {
-              if (whisper.trim() !== voice.whisperPath) void daemon.update({ voice: { whisperPath: whisper.trim() } });
-            }}
-          />
+          <div className="flex flex-wrap items-center gap-2">
+            <TextInput aria-label={t("voice.whisperPath")} className="w-[220px] max-w-full" value={whisper.draft}
+              disabled={disabled} placeholder="/opt/homebrew/bin/whisper" onChange={e => whisper.setDraft(e.target.value)} />
+            <Button disabled={disabled || !whisper.dirty} onClick={() => void updateVoice({ whisperPath: whisper.draft.trim() })}>{t("common.save")}</Button>
+          </div>
         </Row>
         <Row label={t("voice.endpoint")} desc={t("voice.endpointDesc")}>
           <Select
             className="w-[260px]"
             value={voice.endpointId}
-            disabled={!connected || Boolean(voice.whisperPath.trim())}
-            options={[["", t("voice.endpointAuto")], ...endpoints.map((ep) => [ep.endpointId, ep.logicalModelId] as [string, string])]}
-            onChange={(endpointId) => void daemon.update({ voice: { endpointId } })}
+            disabled={disabled || loadingEndpoints || Boolean(voice.whisperPath.trim())}
+            options={[["", t("voice.endpointAuto")],
+              ...(voice.endpointId && !endpoints.some(ep => ep.endpointId === voice.endpointId)
+                ? [[voice.endpointId, lang === "zh" ? `${voice.endpointId}（当前未列出）` : `${voice.endpointId} (not listed)`] as [string,string]] : []),
+              ...endpoints.map(ep => [ep.endpointId, ep.logicalModelId] as [string, string])]}
+            onChange={endpointId => void updateVoice({ endpointId })}
           />
         </Row>
         <Row label={t("voice.language")} desc={t("voice.languageDesc")}>
-          <TextInput
-            className="w-[120px]"
-            value={language}
-            disabled={!connected}
-            placeholder="zh"
-            onChange={(e) => setLanguage(e.target.value)}
-            onBlur={() => {
-              if (language.trim() !== voice.language) void daemon.update({ voice: { language: language.trim() } });
-            }}
-          />
+          <div className="flex flex-wrap items-center gap-2">
+            <TextInput aria-label={t("voice.language")} className="w-[120px]" value={language.draft}
+              disabled={disabled} placeholder="zh" onChange={e => language.setDraft(e.target.value)} />
+            <Button disabled={disabled || !language.dirty} onClick={() => void updateVoice({ language: language.draft.trim() })}>{t("common.save")}</Button>
+          </div>
         </Row>
+        {channelError && <p role="alert" className="m-0 text-xs text-red">{channelError}</p>}
       </Card>
 
       <Card title={t("voice.dictionary")}>

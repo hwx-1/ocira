@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Check, Columns2, FileWarning, Loader2, MessageSquarePlus, Rows2, ShieldAlert, X } from "lucide-react";
 import { daemonRpc } from "../../lib/daemon-rpc";
 import { languageOf, monaco, type EditorTheme } from "../../lib/monaco-setup";
-import { applyUnifiedDiff, diffStat, listHunks } from "../../lib/unified-diff";
+import { applyUnifiedDiff, diffStat, exceedsDiffBudget, listHunks } from "../../lib/unified-diff";
 import type { FileProposal, FsReadResult } from "../../lib/workspace-types";
 import { usePrefs } from "../../hooks/usePrefs";
 import { codeTypography } from "../../lib/prefs";
@@ -44,54 +44,74 @@ export function ProposalReview({ proposal, theme, compact = false, active = true
   const [sideBySide, setSideBySide] = useState(!compact);
   const [annotate, setAnnotate] = useState(false);
   const [accepted, setAccepted] = useState<boolean[]>([]);
-  const disabledRef = useRef(disabled);
-  disabledRef.current = disabled;
 
-  const hunks = useMemo(() => listHunks(proposal.unifiedDiff), [proposal.unifiedDiff]);
-  const stat = useMemo(() => diffStat(proposal.unifiedDiff), [proposal.unifiedDiff]);
+  // The fallback viewer and annotator each materialize one DOM row per line.
+  const oversizedPatch = useMemo(() => exceedsDiffBudget(proposal.unifiedDiff, 8_000), [proposal.unifiedDiff]);
+  const hunks = useMemo(() => oversizedPatch ? [] : listHunks(proposal.unifiedDiff), [proposal.unifiedDiff, oversizedPatch]);
+  const stat = useMemo(() => oversizedPatch ? null : diffStat(proposal.unifiedDiff), [proposal.unifiedDiff, oversizedPatch]);
   const language = useMemo(() => languageOf(proposal.filePath), [proposal.filePath]);
 
   /** 按当前勾选合并出的"提议后文件"；null = 补丁套不上（文件已被改动） */
   const proposed = useMemo(() => {
-    if (state.loading || state.error || !state.original) return null;
+    if (oversizedPatch || state.loading || state.error || !state.original) return null;
     return applyUnifiedDiff(state.original, proposal.unifiedDiff, { accept: accepted });
-  }, [state.loading, state.error, state.original, proposal.unifiedDiff, accepted]);
+  }, [state.loading, state.error, state.original, proposal.unifiedDiff, accepted, oversizedPatch]);
+  const oversizedResult = useMemo(() => proposed !== null && exceedsDiffBudget(proposed), [proposed]);
+  const canDiff = !state.loading && !state.error && proposed !== null && !oversizedResult;
 
   const acceptedCount = accepted.filter(Boolean).length;
+  const partial = hunks.length > 1 && accepted.length > 0 && acceptedCount !== hunks.length;
+  const canAccept = !disabled && !busy && !state.loading && !state.error && !oversizedPatch && !oversizedResult &&
+    (!partial || (canDiff && acceptedCount > 0));
 
   // 读取磁盘原文
   useEffect(() => {
     let alive = true;
+    setAnnotate(false);
+    if (oversizedPatch) {
+      setState({ loading: false, error: "补丁超出安全预览范围，请让 Agent 拆分改动。", original: "" });
+      setAccepted([]);
+      return;
+    }
     setState({ loading: true, error: null, original: "" });
     setAccepted([]);
     daemonRpc
       .request<FsReadResult>("fs.read", { path: proposal.filePath })
       .then((res) => {
         if (!alive) return;
+        if (res.truncated || exceedsDiffBudget(res.content)) {
+          setState({ loading: false, error: "文件过大或已截断，已停用部分内容合并与写入。", original: "" });
+          return;
+        }
         if (res.binary) {
           setState({ loading: false, error: "二进制文件不支持差异预览", original: "" });
           return;
         }
         setState({ loading: false, error: null, original: res.content });
-        setAccepted(listHunks(proposal.unifiedDiff).map(() => true));
+        setAccepted(hunks.map(() => true));
       })
       .catch((err: unknown) => {
         if (!alive) return;
-        setState({ loading: false, error: err instanceof Error ? err.message : String(err), original: "" });
+        const error = err instanceof Error ? err.message : String(err);
+        // New files do not exist yet. Only an explicit zero-line base can
+        // fall back to submitting the daemon's original, lock-checked patch.
+        const creating = /\bENOENT\b/.test(error) && hunks.length === 1 &&
+          /^@@ -[01],0 \+1(?:,\d+)? @@/.test(hunks[0].header) && hunks[0].removed === 0;
+        setState({ loading: false, error: creating ? null : error, original: "" });
       });
     return () => {
       alive = false;
     };
-  }, [proposal.approvalId, proposal.filePath, proposal.unifiedDiff]);
+  }, [proposal.approvalId, proposal.filePath, proposal.unifiedDiff, oversizedPatch, hunks]);
 
-  // DiffEditor 实例：只有切换视图模式（左右/行内）才重建
+  // Toggle layout in place. Returning from annotation must bind models again.
   useEffect(() => {
     const host = hostRef.current;
-    if (!host || state.loading || state.error) return;
+    if (!host || !canDiff || annotate) return;
     const diff = monaco.editor.createDiffEditor(host, {
       automaticLayout: true,
       readOnly: true,
-      renderSideBySide: sideBySide,
+      maxComputationTime: 1500,
       useInlineViewWhenSpaceIsLimited: false,
       originalEditable: false,
       renderOverviewRuler: false,
@@ -103,31 +123,31 @@ export function ProposalReview({ proposal, theme, compact = false, active = true
     });
     diffRef.current = diff;
     return () => {
+      diff.setModel(null);
       diff.dispose();
       diffRef.current = null;
     };
-  }, [state.loading, state.error, sideBySide, annotate]);
+  }, [canDiff, annotate]);
 
   useEffect(() => {
-    diffRef.current?.updateOptions({ fontFamily, fontSize, lineHeight: Math.round(fontSize * 1.6) });
-  }, [fontFamily, fontSize, state.loading, state.error, sideBySide, annotate]);
+    diffRef.current?.updateOptions({ renderSideBySide: sideBySide, fontFamily, fontSize, lineHeight: Math.round(fontSize * 1.6) });
+  }, [fontFamily, fontSize, canDiff, sideBySide, annotate]);
 
   // 勾选变化 → 只换 model，不重建编辑器（避免每次切换都闪一下）
   useEffect(() => {
     const diff = diffRef.current;
     if (!diff || proposed === null) return;
-    const suffix = `${encodeURIComponent(proposal.filePath)}/${Date.now()}`;
-    const originalModel = monaco.editor.createModel(state.original, language, monaco.Uri.parse(`inmemory://proposal/${suffix}/base`));
-    const modifiedModel = monaco.editor.createModel(proposed, language, monaco.Uri.parse(`inmemory://proposal/${suffix}/next`));
+    const originalModel = monaco.editor.createModel(state.original, language);
+    const modifiedModel = monaco.editor.createModel(proposed, language);
     const model = { original: originalModel, modified: modifiedModel };
     diff.setModel(model);
     return () => {
       // 先解除引用再 dispose，避免 Monaco 的异步语言服务仍按 URI 查找已销毁模型
-      if (diff.getModel() === model) diff.setModel(null);
+      if (diffRef.current === diff && diff.getModel()?.original === originalModel) diff.setModel(null);
       originalModel.dispose();
       modifiedModel.dispose();
     };
-  }, [proposed, state.original, language, proposal.filePath]);
+  }, [proposed, state.original, language, proposal.filePath, canDiff, annotate]);
 
   useEffect(() => {
     monaco.editor.setTheme(theme);
@@ -141,17 +161,15 @@ export function ProposalReview({ proposal, theme, compact = false, active = true
       if (target?.tagName === "INPUT" || target?.tagName === "TEXTAREA") return;
       if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
         e.preventDefault();
-        if (!disabledRef.current && !annotate) onResolve(true, proposed ?? undefined);
+        if (canAccept && !annotate) onResolve(true, proposed ?? undefined);
       } else if (e.key === "Escape") {
         onClose();
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [onResolve, onClose, proposed, annotate, active]);
+  }, [onResolve, onClose, proposed, annotate, active, canAccept]);
 
-  const canDiff = !state.loading && !state.error && proposed !== null;
-  const partial = hunks.length > 1 && acceptedCount !== hunks.length;
 
   const toggleHunk = (index: number) => {
     setAccepted((prev) => prev.map((v, i) => (i === index ? !v : v)));
@@ -167,14 +185,15 @@ export function ProposalReview({ proposal, theme, compact = false, active = true
           </span>
           <span className="review-sub">{proposal.summary}</span>
         </div>
-        <span className="review-stat">
+        {stat && <span className="review-stat">
           <span className="stat-add">+{stat.added}</span>
           <span className="stat-del">−{stat.removed}</span>
-        </span>
+        </span>}
         <button
           type="button"
           className="icon-btn"
           title={annotate ? "回到对比视图" : "行级批注审阅（批注作为拒绝理由回灌给专家）"}
+          disabled={oversizedPatch}
           aria-pressed={annotate}
           onClick={() => setAnnotate((v) => !v)}
         >
@@ -194,7 +213,7 @@ export function ProposalReview({ proposal, theme, compact = false, active = true
         </button>
       </div>
 
-      {hunks.length > 1 && (
+      {canDiff && hunks.length > 1 && (
         <div className="review-hunks">
           <span className="review-hunks-label">逐块接受</span>
           {hunks.map((hunk) => (
@@ -236,6 +255,7 @@ export function ProposalReview({ proposal, theme, compact = false, active = true
                 <Loader2 size={16} className="spin" /> 正在读取 {proposal.relPath}…
               </div>
             )}
+            {oversizedResult && <div className="review-hint review-error">结果超出安全预览范围，请让 Agent 拆分改动。</div>}
             {state.error && (
               <div className="review-hint review-error">
                 <FileWarning size={16} /> {state.error}
@@ -245,7 +265,7 @@ export function ProposalReview({ proposal, theme, compact = false, active = true
               <>
                 <div className="review-hint">
                   <FileWarning size={16} />
-                  文件自提议后已被改动，无法重建结果文件；以下是原始补丁，接受后仍以引擎校验为准。
+                  {state.original ? "文件自提议后已被改动，无法重建结果文件。" : "新建或空文件。"}以下是原始补丁，接受后仍以引擎校验为准。
                 </div>
                 <div className="review-scroll">
                   <DiffView diffText={proposal.unifiedDiff} filePath={proposal.relPath} />
@@ -271,7 +291,7 @@ export function ProposalReview({ proposal, theme, compact = false, active = true
           type="button"
           className="btn btn-primary"
           onClick={() => onResolve(true, proposed ?? undefined)}
-          disabled={disabled || Boolean(busy) || (partial && acceptedCount === 0)}
+          disabled={!canAccept}
         >
           {busy === "approve" ? <Loader2 size={13} className="spin" /> : <Check size={13} />}
           {partial ? `接受选中的 ${acceptedCount} 块` : "接受并写入"}

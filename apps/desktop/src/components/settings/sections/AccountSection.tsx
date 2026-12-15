@@ -8,20 +8,20 @@ import {
   Cpu,
   ExternalLink,
   Keyboard,
-  LogOut,
   Mic,
   Palette,
   RefreshCw,
   Settings2,
   Sparkles
 } from "lucide-react";
-import type { BillingOverview } from "@myagent/protocol-sdk";
-import { cloudOverview } from "../../../lib/cloud-client";
+import { cloudRequiresEngine } from "../../../lib/cloud-client";
+import { daemonRpc } from "../../../lib/daemon-rpc";
 import { t, useI18n } from "../../../lib/i18n";
-import { formatCount } from "../../../lib/workspace-types";
+import { formatCount, type AccountOverview } from "../../../lib/workspace-types";
 import { BarList } from "../charts";
 import { useSettings } from "../context";
-import { Button, Card, Note, Row, SectionHeader } from "../primitives";
+import { Button, Card, DangerConfirm, Note, Row, SectionHeader } from "../primitives";
+import { useCloudOverview, useScopedSettingsData } from "./account-data";
 
 function Metric({ value, label, hint }: { value: string; label: string; hint?: string }) {
   return (
@@ -63,45 +63,26 @@ function QuickLink({
 
 /** 个人主页（去卡片极简布局，对齐图三） */
 export function AccountSection() {
-  useI18n();
+  const { lang } = useI18n();
+  const en = lang === "en";
   const {
     prefs,
     updatePrefs,
-    overview,
     session,
     connected,
-    onRefreshLocal,
     onManageModels,
     onLogout,
     onOpenWeb,
     onNavigate
   } = useSettings();
   const [nickname, setNickname] = useState(prefs.nickname);
-  const [cloud, setCloud] = useState<BillingOverview | null>(null);
-  const [cloudLoading, setCloudLoading] = useState(false);
-  const [cloudError, setCloudError] = useState<string | null>(null);
+  const { data: cloud, loading: cloudLoading, error: cloudError, refresh: refreshCloud } =
+    useCloudOverview(prefs.cloudRelayUrl, session, connected);
+  const loadLocal = useCallback(() => daemonRpc.request<AccountOverview>("account.overview"), []);
+  const { data: overview, loading: localLoading, error: localError, refresh: refreshLocal } =
+    useScopedSettingsData(connected ? "account-overview" : null, loadLocal);
 
   useEffect(() => setNickname(prefs.nickname), [prefs.nickname]);
-
-  const refreshCloud = useCallback(async () => {
-    if (!session) {
-      setCloud(null);
-      return;
-    }
-    setCloudLoading(true);
-    setCloudError(null);
-    try {
-      setCloud(await cloudOverview(prefs.cloudRelayUrl, session));
-    } catch (err) {
-      setCloudError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setCloudLoading(false);
-    }
-  }, [prefs.cloudRelayUrl, session]);
-
-  useEffect(() => {
-    void refreshCloud();
-  }, [refreshCloud]);
 
   const displayName = prefs.nickname.trim() || session?.user.displayName || session?.user.email || overview?.device.name || "M";
   const avatar = displayName.slice(0, 1).toUpperCase();
@@ -109,13 +90,6 @@ export function AccountSection() {
   const nicknameDirty = nickname.trim() !== prefs.nickname;
   const usage = overview?.usage30d;
   const totalTokens = usage ? usage.inputTokens + usage.outputTokens : 0;
-  const periodPct = cloud
-    ? Math.min(100, Math.round((cloud.usage30d.credits / Math.max(1, cloud.plan.periodCredits)) * 100))
-    : 0;
-  const nextGrantAt = cloud?.periodStartedAt
-    ? cloud.periodStartedAt + cloud.plan.periodDays * 86_400_000
-    : null;
-
   const modelRows = useMemo(
     () => (overview?.byModel ?? []).slice(0, 5).map((row) => ({
       key: row.modelId,
@@ -172,10 +146,11 @@ export function AccountSection() {
           </div>
           <Button
             onClick={() => {
-              onRefreshLocal();
+              void refreshLocal();
               void refreshCloud();
             }}
-            busy={cloudLoading}
+            busy={cloudLoading || localLoading}
+            disabled={!connected && (!session || cloudRequiresEngine)}
             title={t("common.refresh")}
           >
             <RefreshCw size={13} />
@@ -199,7 +174,6 @@ export function AccountSection() {
                     saveNickname();
                   }
                 }}
-                onBlur={saveNickname}
                 className="oc-field h-8 min-w-0 flex-1 px-2.5 text-xs"
               />
               {nicknameDirty && (
@@ -235,28 +209,23 @@ export function AccountSection() {
           >
             <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 text-[12px]">
               <span className="text-fg-muted">
-                {t("billing.period")}{" "}
+                {en ? "Credits used in the last 30 days" : "最近 30 天消耗算力点"}{" · "}
                 <strong className="font-medium text-fg">{formatCount(cloud.usage30d.credits)}</strong>
-                {" / "}
-                {formatCount(cloud.plan.periodCredits)} · {periodPct}%
               </span>
               <span className="inline-flex items-center gap-0.5 text-fg-faint">
                 {cloud.planExpiresAt !== null
                   ? `${t("billing.expires")} ${new Date(cloud.planExpiresAt).toLocaleDateString()}`
-                  : nextGrantAt
-                    ? `${t("billing.nextGrant")} ${new Date(nextGrantAt).toLocaleDateString()}`
-                    : t("account.freePlan")}
+                  : t("account.openBilling")}
                 <ChevronRight size={12} className="shrink-0" />
               </span>
             </div>
-            <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-active">
-              <span className="block h-full rounded-full bg-accent transition-[width]" style={{ width: `${periodPct}%` }} />
-            </div>
           </button>
         )}
+        {cloudLoading && !cloud && <p role="status" className="mt-2 text-xs text-fg-muted">{t("common.loading")}</p>}
+        {session && cloudRequiresEngine && !connected && <Note tone="warn">{en ? "Signed in, but the local engine is offline. Cloud balance is unavailable." : "云账号已登录，但本机引擎未连接，暂时无法读取余额。"}</Note>}
         {cloudError && (
           <div className="mt-2">
-            <Note tone="err">{cloudError}</Note>
+            <div role="alert"><Note tone="err">{cloudError}</Note></div>
           </div>
         )}
       </section>
@@ -320,7 +289,7 @@ export function AccountSection() {
               </div>
               <div>
                 <div className="text-[17px] font-semibold text-fg tabular-nums">
-                  {Math.round((usage?.successRate ?? 0) * 100)}%
+                  {usage?.requests ? `${Math.round(usage.successRate * 100)}%` : "—"}
                 </div>
                 <div className="mt-0.5 text-[11.5px] text-fg-faint">{t("usage.successRate")}</div>
               </div>
@@ -334,7 +303,7 @@ export function AccountSection() {
           </>
         ) : (
           <div className="py-3 text-xs text-fg-faint">
-            {connected ? t("common.empty") : t("nav.engineOffline")}
+            {!connected ? t("nav.engineOffline") : localLoading ? t("common.loading") : localError ? <span role="alert">{localError}</span> : t("common.empty")}
           </div>
         )}
       </Card>
@@ -346,9 +315,11 @@ export function AccountSection() {
         </Row>
         <Row
           label={t("account.engine")}
-          desc={overview ? `v${overview.device.version} · ${overview.device.platform}` : t("nav.engineOffline")}
+          desc={overview ? `v${overview.device.version} · ${overview.device.platform}` : undefined}
         >
-          <span className={`h-2 w-2 rounded-full ${connected ? "bg-green" : "bg-red"}`} />
+          <span className={`text-xs ${connected ? "text-green" : "text-fg-muted"}`}>
+            {connected ? (en ? "Connected" : "已连接") : t("nav.engineOffline")}
+          </span>
         </Row>
         <Row label={t("account.openWeb")} desc={t("account.openWebDesc")}>
           <Button onClick={onOpenWeb}>
@@ -356,12 +327,9 @@ export function AccountSection() {
             <span>{t("common.open")}</span>
           </Button>
         </Row>
-        <Row label={t("account.logout")} desc={t("account.logoutDesc")}>
-          <Button variant="danger" onClick={onLogout}>
-            <LogOut size={13} />
-            {t("account.logout")}
-          </Button>
-        </Row>
+        {session && <Row label={t("account.logout")} desc={t("account.logoutDesc")}>
+          <DangerConfirm label={t("account.logout")} confirmLabel={en ? "Confirm sign out" : "确认退出登录"} onConfirm={onLogout} />
+        </Row>}
       </Card>
     </div>
   );

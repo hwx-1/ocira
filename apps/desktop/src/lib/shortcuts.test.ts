@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "vitest";
-import { bindingOf, findConflicts, formatKeys, matchesBinding, resetBindings, setBinding, shouldSendPrompt } from "./shortcuts";
+import { bindingOf, canBindShortcut, eventToKeys, findConflicts, formatKeys, matchesBinding, resetBindings, setBinding, shouldSendPrompt } from "./shortcuts";
 
 const key = (name: string, options: Partial<KeyboardEvent> = {}) => ({ key: name, metaKey: false, ctrlKey: false, ...options }) as KeyboardEvent;
 const modifier = formatKeys("Mod") === "⌘" ? { metaKey: true } : { ctrlKey: true };
@@ -25,4 +25,26 @@ test("only sends multiline prompts with the modifier in multiline mode", () => {
   expect(shouldSendPrompt(key("Enter"), "modEnter", "one line")).toBe(false);
   expect(shouldSendPrompt(key("Enter", { ...modifier, isComposing: true }), "modEnter", "one line")).toBe(false);
   expect(shouldSendPrompt(key("Enter", { keyCode: 229 }), "enter", "one line")).toBe(false);
+});
+
+test("editor and terminal can be visible together; conflicts and fixed commands cannot be written", () => {
+  expect(findConflicts("workspace.newTerminal", "Mod+p").map(({ id }) => id)).toEqual(["editor.quickOpen"]);
+  expect(setBinding("workspace.newTerminal", "Mod+p")).toBe(false);
+  expect(bindingOf("workspace.newTerminal")).toBe("Mod+T");
+  expect(setBinding("editor.save", "Mod+z")).toBe(false);
+  expect(bindingOf("editor.save")).toBe("Mod+S");
+  expect(setBinding("missing", "Mod+q")).toBe(false);
+});
+
+test("reserves focus navigation and preserves composed/AltGraph text entry", () => {
+  expect(canBindShortcut("Tab")).toBe(false);
+  expect(canBindShortcut("Mod+Tab")).toBe(false);
+  expect(canBindShortcut("Escape")).toBe(false);
+  expect(canBindShortcut("a")).toBe(false);
+  expect(canBindShortcut("F8")).toBe(true);
+  expect(setBinding("app.newTask", "shift+mod+m")).toBe(true);
+  expect(bindingOf("app.newTask")).toBe("Mod+Shift+m");
+  const altGraph = key("m", { ...modifier, shiftKey: true, getModifierState: (k) => k === "AltGraph" });
+  expect(eventToKeys(altGraph)).toBeNull();
+  expect(matchesBinding(altGraph, bindingOf("app.newTask"))).toBe(false);
 });

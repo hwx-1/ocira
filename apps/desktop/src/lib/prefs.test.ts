@@ -1,5 +1,5 @@
-import { expect, test } from "vitest";
-import { codeTypography, DEFAULT_PREFS, displayUiFontSize, parseThemeFile, themePalette, themePreferences } from "./prefs";
+import { afterEach, expect, test, vi } from "vitest";
+import { codeTypography, DEFAULT_PREFS, displayUiFontSize, parseThemeFile, themePalette, themePreferences, normalizeDesktopPrefs, loadPrefs, savePrefs, ISOLATION_STORAGE_KEY } from "./prefs";
 
 test("imports legacy appearance fields without changing unrelated preferences", () => {
   const patch = parseThemeFile({ theme: "light", background: "#abc", fontSize: "l", sendShortcut: "modEnter" });
@@ -22,4 +22,38 @@ test("preserves the configured code size under interface zoom", () => {
   const prefs = { ...DEFAULT_PREFS, uiFontSize: 20, codeFontSize: 15 };
   expect(displayUiFontSize(prefs)).toBe(20);
   expect(codeTypography(prefs).fontSize * (20 / 13)).toBeCloseTo(15);
+});
+
+afterEach(() => vi.unstubAllGlobals());
+
+test("invalid stored preferences fall back per field rather than losing the whole record", () => {
+  const prefs = normalizeDesktopPrefs({
+    theme: "bogus", lightPalette: null, darkPalette: { foreground: "red; background: yellow", accent: "blue" },
+    language: "en", sendShortcut: "whenReady", defaultWorkspace: 5, defaultIsolation: "slow", showContextUsage: "no",
+    voiceDictionary: ["word", null], voiceRecent: [{ text: "normal", at: 123 }, { text: "bad" }, null]
+  });
+  expect(prefs).toMatchObject({
+    theme: "system", lightPalette: {}, darkPalette: { accent: "blue" },
+    language: "en", sendShortcut: "enter", defaultWorkspace: "", defaultIsolation: "worktree", showContextUsage: false,
+    voiceDictionary: ["word"], voiceRecent: [{ text: "normal", at: 123 }]
+  });
+  expect(prefs.darkPalette).not.toHaveProperty("foreground");
+});
+
+test("quota failure retains setting for this launch, unrelated edits preserve the active isolation", () => {
+  const entries = new Map([[ISOLATION_STORAGE_KEY, "local"]]);
+  let fail = true;
+  vi.stubGlobal("localStorage", {
+    getItem: (key: string) => entries.get(key) ?? null,
+    setItem: (key: string, value: string) => { if (fail) throw new Error("quota"); entries.set(key, value); }
+  });
+  savePrefs({ ...DEFAULT_PREFS, language: "en" });
+  expect(loadPrefs().language).toBe("en");
+  fail = false;
+  savePrefs({ ...loadPrefs(), theme: "dark" });
+  expect(loadPrefs()).toMatchObject({ theme: "dark", language: "en" });
+  expect(entries.get(ISOLATION_STORAGE_KEY)).toBe("local");
+  savePrefs({ ...loadPrefs(), defaultIsolation: "local" });
+  savePrefs({ ...loadPrefs(), defaultIsolation: "worktree" });
+  expect(entries.get(ISOLATION_STORAGE_KEY)).toBe("worktree");
 });

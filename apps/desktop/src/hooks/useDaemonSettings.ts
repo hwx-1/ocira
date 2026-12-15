@@ -1,12 +1,11 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
-  DEFAULT_ENGINE_SETTINGS,
-  resolveEngineSettings,
-  type EngineSettings,
-  type EngineSettingsOverrides
+  DEFAULT_ENGINE_SETTINGS, resolveEngineSettings, type EngineSettings, type EngineSettingsOverrides
 } from "@myagent/protocol-sdk";
 import { daemonRpc } from "../lib/daemon-rpc";
 import { syncBrowserSettingsSnapshot } from "../lib/browser";
+import { getLanguage } from "../lib/i18n";
+import { createSettingsWriteQueue } from "../lib/settings-write-queue";
 
 export interface DaemonSettingsState {
   settings: EngineSettings;
@@ -15,90 +14,119 @@ export interface DaemonSettingsState {
   path: string;
   loading: boolean;
   error: string | null;
-  /** 引擎未连接时为 false：此时只能看默认值，改动会在连上后重试 */
   connected: boolean;
-  update: (patch: unknown) => Promise<void>;
+  ready?: boolean;
+  saving?: boolean;
+  replaceSupported?: boolean;
+  update: (patch: unknown, options?: { replace?: boolean }) => Promise<void>;
   reset: (scope?: string) => Promise<void>;
   refresh: () => Promise<void>;
 }
 
-interface SettingsGetResult {
+interface MutationResult {
   settings: EngineSettings;
   overrides: EngineSettingsOverrides;
-  defaults: EngineSettings;
-  path: string;
-  error: string | null;
+  error?: string | null;
 }
 
-/** 引擎设置（设置页落到引擎侧的项）：读取 / 深合并更新 / 按分组重置 */
-export function useDaemonSettings(connected: boolean): DaemonSettingsState {
-  const [state, setState] = useState<Omit<DaemonSettingsState, "update" | "reset" | "refresh">>({
-    settings: DEFAULT_ENGINE_SETTINGS,
-    overrides: {},
-    defaults: DEFAULT_ENGINE_SETTINGS,
-    path: "",
-    loading: connected,
-    error: null,
-    connected
-  });
+interface SettingsGetResult extends MutationResult {
+  defaults: EngineSettings;
+  path: string;
+  replaceSupported?: boolean;
+}
 
-  const refresh = useCallback(async () => {
-    if (!connected) {
-      setState((prev) => ({ ...prev, loading: false, connected: false }));
-      return;
-    }
-    setState((prev) => ({ ...prev, loading: true }));
-    try {
-      const res = await daemonRpc.request<SettingsGetResult>("settings.get", {});
-      const settings = resolveEngineSettings(res.settings);
-      syncBrowserSettingsSnapshot(settings.browser);
-      setState({
-        settings,
-        overrides: res.overrides,
-        defaults: resolveEngineSettings(res.defaults),
-        path: res.path,
-        loading: false,
-        error: res.error,
-        connected: true
-      });
-    } catch (err) {
-      setState((prev) => ({ ...prev, loading: false, error: err instanceof Error ? err.message : String(err) }));
-    }
+const offline = () => new Error(getLanguage() === "zh"
+  ? "本机引擎未连接，设置没有保存。请连接后重试。"
+  : "The local engine is offline. Changes were not saved. Reconnect and retry.");
+const unsupported = () => new Error(getLanguage() === "zh"
+  ? "当前引擎不支持安全替换设置。请升级引擎后再导入。"
+  : "This engine cannot safely replace settings. Update the engine before importing.");
+const messageOf = (err: unknown) => err instanceof Error ? err.message : String(err);
+const emitSettings = (settings: EngineSettings) => {
+  syncBrowserSettingsSnapshot(settings.browser);
+  window.dispatchEvent(new CustomEvent("myagent:settings-changed", { detail: settings }));
+};
+
+/** Local preferences are separate. Never overwrite live settings from a stale
+ * read, apply an old-engine reply after reconnect, or silently queue offline. */
+export function useDaemonSettings(connected: boolean): DaemonSettingsState {
+  const [state, setState] = useState<Omit<DaemonSettingsState, "update" | "reset" | "refresh" | "connected">>({
+    settings: DEFAULT_ENGINE_SETTINGS, overrides: {}, defaults: DEFAULT_ENGINE_SETTINGS,
+    path: "", loading: false, ready: false, saving: false, error: null, replaceSupported: false
+  });
+  const connection = useRef({ connected, epoch: 0 });
+  const operation = useRef({ read: 0, pending: 0, replaceSupported: false });
+  const queue = useRef(createSettingsWriteQueue());
+  useLayoutEffect(() => {
+    connection.current = { connected, epoch: connection.current.epoch + 1 };
+    operation.current = { read: 0, pending: 0, replaceSupported: false };
+    queue.current.invalidate();
+    setState(prev => ({ ...prev, loading: connected, ready: false, saving: false, error: null, replaceSupported: false }));
+    return () => {
+      connection.current = { connected: false, epoch: connection.current.epoch + 1 };
+      queue.current.invalidate();
+    };
   }, [connected]);
 
-  useEffect(() => {
-    void refresh();
+  const refresh = useCallback(async () => {
+    const here = connection.current;
+    if (!here.connected || operation.current.pending) return;
+    const request = ++operation.current.read;
+    const current = () => connection.current.epoch === here.epoch && request === operation.current.read;
+    setState(prev => ({ ...prev, loading: true }));
+    try {
+      const res = await daemonRpc.request<SettingsGetResult>("settings.get", {});
+      if (!current()) return;
+      const settings = resolveEngineSettings(res.settings);
+      operation.current.replaceSupported = res.replaceSupported === true;
+      setState(prev => ({
+        ...prev, settings, overrides: res.overrides ?? {}, defaults: resolveEngineSettings(res.defaults),
+        path: res.path, loading: false, ready: true, error: res.error ?? null, replaceSupported: res.replaceSupported === true
+      }));
+      emitSettings(settings);
+    } catch (err) {
+      if (current()) setState(prev => ({ ...prev, loading: false, error: messageOf(err) }));
+    }
+  }, []);
+  useEffect(() => { if (connected) void refresh(); }, [connected, refresh]);
+
+  const mutate = useCallback(async (method: "settings.update" | "settings.reset", params: Record<string, unknown>) => {
+    const here = connection.current;
+    if (!here.connected) throw offline();
+    const current = () => connection.current.epoch === here.epoch;
+    const op = operation.current;
+    ++op.read;
+    ++op.pending;
+    setState(prev => ({ ...prev, loading: false, saving: true }));
+    let refreshSupport = false;
+    try {
+      await queue.current.enqueue(async () => {
+        if (!current()) throw offline();
+        if (params.replace === true && !op.replaceSupported) throw unsupported();
+        const res = await daemonRpc.request<MutationResult>(method, params);
+        if (!current()) throw offline();
+        const settings = resolveEngineSettings(res.settings);
+        setState(prev => ({ ...prev, settings, overrides: res.overrides ?? {}, error: res.error ?? null }));
+        emitSettings(settings);
+        refreshSupport = !op.replaceSupported;
+      }, offline);
+    } catch (err) {
+      if (current()) setState(prev => ({ ...prev, error: messageOf(err) }));
+      throw err;
+    } finally {
+      if (current()) {
+        --op.pending;
+        if (op.pending === 0) {
+          setState(prev => ({ ...prev, saving: false }));
+          // Finish capability negotiation if a write superseded first load.
+          if (refreshSupport) void refresh();
+        }
+      }
+    }
   }, [refresh]);
 
-  const update = useCallback(
-    async (patch: unknown) => {
-      try {
-        const res = await daemonRpc.request<{ settings: EngineSettings; overrides: EngineSettingsOverrides }>(
-          "settings.update",
-          { patch }
-        );
-        const settings = resolveEngineSettings(res.settings);
-        syncBrowserSettingsSnapshot(settings.browser);
-        setState((prev) => ({ ...prev, settings, overrides: res.overrides, error: null }));
-        window.dispatchEvent(new CustomEvent("myagent:settings-changed", { detail: settings }));
-      } catch (err) {
-        setState((prev) => ({ ...prev, error: err instanceof Error ? err.message : String(err) }));
-        throw err;
-      }
-    },
-    []
-  );
-
-  const reset = useCallback(async (scope?: string) => {
-    const res = await daemonRpc.request<{ settings: EngineSettings; overrides: EngineSettingsOverrides }>(
-      "settings.reset",
-      scope ? { scope } : {}
-    );
-    const settings = resolveEngineSettings(res.settings);
-    syncBrowserSettingsSnapshot(settings.browser);
-    setState((prev) => ({ ...prev, settings, overrides: res.overrides, error: null }));
-    window.dispatchEvent(new CustomEvent("myagent:settings-changed", { detail: settings }));
-  }, []);
-
-  return { ...state, update, reset, refresh };
+  const update = useCallback((patch: unknown, options?: { replace?: boolean }) =>
+    mutate("settings.update", { patch, ...(options?.replace ? { replace: true } : {}) }), [mutate]);
+  const reset = useCallback((scope?: string) => mutate("settings.reset", scope ? { scope } : {}), [mutate]);
+  return { ...state, connected, update, reset, refresh };
 }

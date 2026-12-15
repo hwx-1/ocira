@@ -3,7 +3,7 @@
  * Tauri 壳内走 plugin-http（绕过 WebView CORS）；mock.html 预览走演示数据；纯 web 开发走 fetch。
  * 会话双 Token 存 localStorage，accessToken 临期自动 refresh。
  */
-import type { BillingOverview, BillingRedeemResult, CloudSession } from "@myagent/protocol-sdk";
+import { BillingOverviewSchema, BillingRedeemResultSchema, CloudSessionSchema, type BillingOverview, type BillingRedeemResult, type CloudSession } from "@myagent/protocol-sdk";
 import { daemonRpc } from "./daemon-rpc";
 
 const SESSION_KEY = "myagent.cloud.session";
@@ -17,6 +17,8 @@ export interface CloudOverviewCache {
 
 const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 export const isMockPreview = typeof window !== "undefined" && window.location.pathname.includes("mock.html");
+export const cloudRequiresEngine = isTauri && !isMockPreview;
+const normalizeBase = (base: string) => base.trim().replace(/\/+$/, "");
 
 export function loadCloudSession(): CloudSession | null {
   try {
@@ -80,7 +82,8 @@ async function httpFetch(url: string, init: RequestInit): Promise<Response> {
 }
 
 async function request<T>(base: string, path: string, opts: { method?: string; body?: unknown; token?: string }): Promise<T> {
-  const res = await httpFetch(base.replace(/\/+$/, "") + path, {
+  const res = await httpFetch(normalizeBase(base) + path, {
+    signal: AbortSignal.timeout(25_000),
     method: opts.method ?? "GET",
     headers: {
       "Content-Type": "application/json",
@@ -129,23 +132,41 @@ const demoOverview: BillingOverview = {
 
 // ---------- 对外 API ----------
 
+const matchesDesktopSession = (session: CloudSession) => {
+  const saved = loadCloudSession();
+  return saved?.user.id === session.user.id && saved.user.createdAt === session.user.createdAt;
+};
+
+export function assertBillingSession(base: string, expected: CloudSession, token: {
+  accessToken?: string | null;
+  status?: { linked?: boolean; userId?: string; cloudUrl?: string };
+}): string {
+  if (!token.status?.linked || token.status.userId !== expected.user.id ||
+      !token.status.cloudUrl || normalizeBase(token.status.cloudUrl) !== normalizeBase(base)) {
+    throw new Error("本机引擎的云账号或中继尚未同步，请稍后重试");
+  }
+  if (!token.accessToken) throw new Error("暂时无法获取云账号凭证，请检查网络后重试");
+  return token.accessToken;
+}
+
 async function freshToken(base: string, session: CloudSession): Promise<string> {
   if (isMockPreview) return session.accessToken;
+  if (!matchesDesktopSession(session)) throw new Error("云账号已切换，请刷新后重试");
   if (isTauri) {
-    // 凭证续期统一交给本机引擎：桌面端自己不刷新，避免两个进程用同一个旋转
-    // refreshToken 并发刷新，被云网关判定为重放而吊销全部会话。
+    // 发放和续期统一由本机引擎处理，且不把任意其他账号/中继的凭证送给当前页面。
     const result = await daemonRpc
-      .request<{ accessToken?: string | null; status?: { linked?: boolean } }>("cloud.token")
-      .catch((err) => {
-        throw new Error(`无法从本机引擎获取云账号凭证：${err instanceof Error ? err.message : String(err)}`);
-      });
-    if (result?.accessToken) return result.accessToken;
-    clearCloudSession();
-    notifyCloudChanged();
-    throw new Error("云账号会话已失效，请重新登录");
+      .request<{ accessToken?: string | null; status?: { linked?: boolean; userId?: string; cloudUrl?: string } }>("cloud.token")
+      .catch(() => { throw new Error("无法从本机引擎获取云账号凭证，请重新连接后重试"); });
+    if (!matchesDesktopSession(session)) throw new Error("云账号已切换，请刷新后重试");
+    // 短暂的刷新失败（仍 linked）不是退出登录。只有引擎确认已解除关联才提示重新登录。
+    if (!result?.status?.linked) throw new Error("本机引擎的云账号未连接，请重新登录或刷新");
+    return assertBillingSession(base, session, result);
   }
   if (session.accessExpiresAt > Date.now() + 60_000) return session.accessToken;
-  const next = await request<CloudSession>(base, "/v1/auth/refresh", { method: "POST", body: { refreshToken: session.refreshToken } });
+  const next = CloudSessionSchema.parse(await request<CloudSession>(base, "/v1/auth/refresh", {
+    method: "POST", body: { refreshToken: session.refreshToken }
+  }));
+  if (!matchesDesktopSession(session) || next.user.id !== session.user.id) throw new Error("云账号已切换，请刷新后重试");
   saveCloudSession(next);
   return next.accessToken;
 }
@@ -153,8 +174,8 @@ async function freshToken(base: string, session: CloudSession): Promise<string> 
 export async function cloudOverview(base: string, session: CloudSession): Promise<BillingOverview> {
   if (isMockPreview) return demoOverview;
   const token = await freshToken(base, session);
-  const overview = await request<BillingOverview>(base, "/v1/billing/overview", { token });
-  saveOverviewCache(overview);
+  const overview = BillingOverviewSchema.parse(await request<BillingOverview>(base, "/v1/billing/overview", { token }));
+  // Settings display is scoped to the initiating account. Do not create an unscoped cache.
   return overview;
 }
 
@@ -165,7 +186,9 @@ export async function cloudRedeem(base: string, session: CloudSession, code: str
     return { kind: "credits", planId: null, credits: 500_000, balance: demoOverview.balance, planExpiresAt: demoOverview.planExpiresAt };
   }
   const token = await freshToken(base, session);
-  return request<BillingRedeemResult>(base, "/v1/billing/redeem", { method: "POST", body: { code }, token });
+  return BillingRedeemResultSchema.parse(await request<BillingRedeemResult>(base, "/v1/billing/redeem", {
+    method: "POST", body: { code }, token
+  }));
 }
 
 export async function cloudLogout(base: string, session: CloudSession): Promise<void> {

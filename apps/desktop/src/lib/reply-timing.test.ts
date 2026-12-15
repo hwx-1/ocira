@@ -1,0 +1,50 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { getReplyTimingRef, recordEngineTiming, replyTimings, startReplyTiming } from "./reply-timing";
+
+afterEach(() => { replyTimings.clear(); vi.unstubAllGlobals(); });
+
+describe("local reply measurements", () => {
+  it("only stores fixed numeric fields and clears stale in-flight records", () => {
+    recordEngineTiming({ type: "task.finished", kind: "task", status: "done", timing: { engineMs: 240 } });
+    expect(replyTimings.getSnapshot()).toHaveLength(0);
+    for (let i = 0; i < 25; i++) {
+      recordEngineTiming({ type: "inference.timing", kind: "group", status: "done", id: "secret",
+        timing: { engineMs: i, path: "secret", text: "secret", token: 12, firstTextMs: -1, firstSignalMs: "secret" } });
+    }
+    expect(replyTimings.getSnapshot()).toHaveLength(20);
+    expect(replyTimings.getSnapshot()[0]).toEqual({ kind: "group", status: "done", engineMs: 24 });
+    const pending = startReplyTiming();
+    replyTimings.clear();
+    pending.finish("done", { engineMs: 5 });
+    expect(replyTimings.getSnapshot()).toHaveLength(0);
+  });
+
+  it("handles terminal-before-commit and a later visible frame without double counting", () => {
+    let tick = 50;
+    const frame = vi.fn();
+    vi.stubGlobal("document", { visibilityState: "visible" });
+    vi.stubGlobal("window", { innerWidth: 400, innerHeight: 400 });
+    vi.stubGlobal("requestAnimationFrame", frame);
+    const chat = startReplyTiming(() => tick);
+    tick = 56; chat.received();
+    tick = 57; chat.received();
+    tick = 64; chat.finish("done", { engineMs: 7, totalMs: 333, secret: "test" });
+    tick = 65; chat.accepted();
+    tick = 68;
+    const commit = getReplyTimingRef({ ...chat.binding })!;
+    const node = { isConnected: true, getBoundingClientRect: () => ({ width: 100, height: 50, top: 10, left: 10, bottom: 60, right: 110 }) } as HTMLDivElement;
+    commit(node); commit(null); commit(node);
+    tick = 76; frame.mock.calls[0][0]();
+    chat.finish("error");
+    expect(frame).toHaveBeenCalledTimes(1);
+    expect(replyTimings.getSnapshot()).toEqual([{ kind: "chat", status: "done", bridgeMs: 6, acceptedMs: 15, totalMs: 14, engineMs: 7, commitMs: 18, frameMs: 26 }]);
+  });
+
+  it("does not claim invisible or unmounted replies reached the screen", () => {
+    vi.stubGlobal("document", { visibilityState: "hidden" });
+    const chat = startReplyTiming(() => 12);
+    getReplyTimingRef(chat.binding)!({} as HTMLDivElement);
+    chat.finish("cancelled");
+    expect(replyTimings.getSnapshot()[0]).toEqual({ kind: "chat", status: "cancelled", totalMs: 0, commitMs: 0 });
+  });
+});

@@ -4,8 +4,10 @@ import { t, useI18n } from "../../../lib/i18n";
 import {
   SHORTCUT_COMMANDS,
   bindingOf,
+  canBindShortcut,
   findConflicts,
   formatKeys,
+  overrides,
   resetBindings,
   sameShortcut,
   setBinding,
@@ -24,6 +26,9 @@ export function ShortcutsSection() {
   const [searchBy, setSearchBy] = useState<"name" | "keys">("name");
   const [recording, setRecording] = useState<string | null>(null);
   const [conflict, setConflict] = useState<{ id: string; keys: string } | null>(null);
+  const [invalid, setInvalid] = useState(false);
+  const [searchRecording, setSearchRecording] = useState(false);
+  const [resetArmed, setResetArmed] = useState(false);
 
   useEffect(() => subscribeShortcuts(() => force((n) => n + 1)), []);
 
@@ -36,6 +41,11 @@ export function ShortcutsSection() {
   });
 
   const capture = (id: string, keys: string) => {
+    setInvalid(!canBindShortcut(keys));
+    if (!canBindShortcut(keys)) {
+      setConflict(null);
+      return;
+    }
     setRecording(null);
     const clashes = findConflicts(id, keys);
     if (clashes.length > 0) {
@@ -58,6 +68,9 @@ export function ShortcutsSection() {
             setSearchBy(mode);
             setQuery("");
             setRecording(null);
+            setSearchRecording(false);
+            setConflict(null);
+            setInvalid(false);
           }}
         />
         <div className="relative min-w-0 flex-1">
@@ -72,25 +85,41 @@ export function ShortcutsSection() {
                 onChange={(e) => setQuery(e.target.value)}
               />
             </>
+          ) : searchRecording ? (
+            <KeyRecorder onCapture={(keys) => {
+              setQuery(keys);
+              setSearchRecording(false);
+            }} onCancel={() => setSearchRecording(false)} />
           ) : (
-            <KeyRecorder
-              label={query ? formatKeys(query) : t("shortcuts.record")}
-              onCapture={setQuery}
-              onCancel={() => setQuery("")}
-            />
+            <div className="flex flex-wrap items-center gap-2">
+              <Button onClick={() => { setRecording(null); setSearchRecording(true); }}>{query ? formatKeys(query) : t("shortcuts.record")}</Button>
+              {query && <Button onClick={() => setQuery("")}>{t("shortcuts.clear")}</Button>}
+            </div>
           )}
         </div>
-        <Button
-          onClick={() => {
-            resetBindings();
-            setConflict(null);
-          }}
-        >
-          <RotateCcw size={13} />
-          {t("shortcuts.resetAll")}
-        </Button>
+        {resetArmed ? (
+          <div className="flex gap-2" onKeyDown={(event) => {
+            if (event.key === "Escape") {
+              event.stopPropagation();
+              setResetArmed(false);
+            }
+          }}>
+            <Button variant="danger" onClick={() => {
+              resetBindings();
+              setConflict(null);
+              setInvalid(false);
+              setRecording(null);
+              setSearchRecording(false);
+              setResetArmed(false);
+            }}>{t("shortcuts.resetAllConfirm")}</Button>
+            <Button onClick={() => setResetArmed(false)}>{t("common.cancel")}</Button>
+          </div>
+        ) : (
+          <Button disabled={Object.keys(overrides()).length === 0} onClick={() => setResetArmed(true)}><RotateCcw size={13} />{t("shortcuts.resetAll")}</Button>
+        )}
       </div>
 
+      {invalid && <Note tone="err">{t("shortcuts.invalidBinding")}</Note>}
       {conflict && (
         <Note tone="err">
           {t("shortcuts.conflict", { name: t(SHORTCUT_COMMANDS.find((c) => c.id === conflict.id)?.titleKey ?? conflict.id) })}
@@ -108,7 +137,7 @@ export function ShortcutsSection() {
               return (
                 <Row key={cmd.id} label={t(cmd.titleKey)} desc={cmd.rebindable ? undefined : t("shortcuts.fixed")}>
                   {recording === cmd.id ? (
-                    <KeyRecorder onCapture={(next) => capture(cmd.id, next)} onCancel={() => setRecording(null)} />
+                    <KeyRecorder onCapture={(next) => capture(cmd.id, next)} onCancel={() => { setRecording(null); setInvalid(false); }} />
                   ) : (
                     <div className="flex items-center gap-2">
                       <kbd className="rounded-md bg-subtle px-2 py-1 font-code text-[11.5px] text-fg">
@@ -116,7 +145,7 @@ export function ShortcutsSection() {
                       </kbd>
                       {cmd.rebindable && (
                         <>
-                          <Button onClick={() => setRecording(cmd.id)}>{t("common.edit")}</Button>
+                          <Button onClick={() => { setRecording(cmd.id); setSearchRecording(false); setConflict(null); setInvalid(false); }}>{t("common.edit")}</Button>
                           <Button disabled={sameShortcut(keys, cmd.defaultKeys)} onClick={() => {
                             const clashes = findConflicts(cmd.id, cmd.defaultKeys);
                             if (clashes.length) setConflict({ id: clashes[0].id, keys: cmd.defaultKeys });

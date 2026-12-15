@@ -5,14 +5,19 @@ import path from "node:path";
 
 const state = vi.hoisted(() => ({
   stream: vi.fn(),
+  task: vi.fn(),
+  turn: vi.fn(),
   planStructured: vi.fn(),
-  upsertDagNode: vi.fn()
+  upsertDagNode: vi.fn(),
+  memories: vi.fn()
 }));
 
 vi.mock("../db/sqlite.js", () => ({
   daemonDb: {
-    getTask: () => undefined,
+    getTask: state.task,
+    getTaskRound: state.turn,
     getBot: () => undefined,
+    memoryContextCandidates: state.memories,
     upsertDagNode: state.upsertDagNode,
     recordUsage: vi.fn(),
     recordToolCall: vi.fn()
@@ -36,7 +41,7 @@ vi.mock("../model-pool/gateway.js", () => ({
   }
 }));
 vi.mock("../system/settings.js", () => ({
-  engineSettings: { get: () => ({ execution: { maxNodesPerTask: 2 } }) }
+  engineSettings: { get: () => ({ execution: { maxNodesPerTask: 2 }, personalization: { memoryEnabled: true } }) }
 }));
 vi.mock("../system/directives.js", () => ({ buildDirectives: () => "" }));
 vi.mock("../system/bot-store.js", () => ({ loadBotPrompt: () => "" }));
@@ -62,8 +67,11 @@ beforeEach(() => {
   // 本文件验证单主循环路径：显式关闭多节点 DAG 规划，避免每轮先调用规划模型。
   vi.stubEnv("MYAGENT_ORCHESTRATOR_MODE", "single");
   state.stream.mockReset();
+  state.task.mockReset();
+  state.turn.mockReset();
   state.planStructured.mockReset();
   state.upsertDagNode.mockReset();
+  state.memories.mockReset().mockReturnValue([]);
 });
 
 describe("Codex 对标单主循环执行引擎", () => {
@@ -162,6 +170,7 @@ describe("Codex 对标单主循环执行引擎", () => {
 
     const outcome = await orchestrator.executeTask("task_ask", "修改项目代码", dir);
     expect(outcome).toBe("waiting_input");
+    expect(state.stream).toHaveBeenCalledTimes(1);
   });
 
   it("工具步之间拉取实时引导（steer）消息，无损注入同一推理上下文", async () => {
@@ -196,7 +205,7 @@ describe("Codex 对标单主循环执行引擎", () => {
     expect(String(secondMessages.at(-1)?.content)).toContain("另外把默认值也改成 true");
   });
 
-  it("未显式设置 single 时默认走结构化多节点 DAG 规划", async () => {
+  it("多项需求默认仍走结构化多节点规划", async () => {
     vi.stubEnv("MYAGENT_ORCHESTRATOR_MODE", "");
     state.planStructured.mockResolvedValue({
       object: {
@@ -230,5 +239,116 @@ describe("Codex 对标单主循环执行引擎", () => {
 
     expect(state.planStructured).toHaveBeenCalledTimes(1);
     expect(plan.nodes).toHaveLength(2);
+  });
+});
+
+describe("自动路由与依赖调度", () => {
+  beforeEach(() => vi.stubEnv("MYAGENT_ORCHESTRATOR_MODE", ""));
+  const noop = () => ({}) as never;
+  const node = (id: string, dependsOn: string[] = []) => ({
+    id, title: id, dependsOn, expertId: "general-assistant", instruction: "work " + id, isVerificationStep: false
+  });
+  const answer = (text: string) => streamOf([
+    { type: "text-delta", textDelta: text },
+    { type: "finish", finishReason: "stop" }
+  ]);
+
+  it("按真实本轮输入直达执行，短结论不重试，进度由事件产生，不泄露思考正文", async () => {
+    const broadcast = vi.fn();
+    const completed = vi.fn();
+    const engine = new MultiExpertDagOrchestrator({ broadcast, getAllSystemTools: noop, onTurnCompleted: completed });
+    state.turn.mockReturnValue({ rawPrompt: "解释这段代码" });
+    const result = "首先，建议使用紧凑视图。若要撤销，请用快捷键 Esc。";
+    state.stream.mockImplementation((params) => {
+      params.onRoute({ endpointId: "p", logicalModelId: "p", toolEventsObservable: true });
+      return { fullStream: (async function* () {
+        yield { type: "reasoning", textDelta: "fixture-private-a" };
+        yield { type: "text-delta", textDelta: "<thi" };
+        yield { type: "text-delta", textDelta: "nk>fixture-private-b</think>" + result };
+        // No waiting for a timer or stream termination for the first visible text.
+        expect(broadcast).toHaveBeenCalledWith(expect.objectContaining({ chunkKind: "text", outputChunk: result }));
+        yield { type: "finish", finishReason: "stop" };
+      })() };
+    });
+    await engine.executeTask("t", "【对话历史】重构所有模块\n【本轮新指令】解释这段代码", "/tmp", undefined, undefined, undefined, 2);
+    expect(state.planStructured).not.toHaveBeenCalled();
+    expect(state.stream).toHaveBeenCalledTimes(1);
+    expect(state.stream.mock.calls[0][0].tools).not.toHaveProperty("plan_update");
+    const events = broadcast.mock.calls.map(([event]) => event);
+    expect(events.filter((ev) => ev.thinkingChunk)).toHaveLength(1);
+    expect(events.some((ev) => ev.nodeId === "r2_planner")).toBe(false);
+    expect(events.some((ev) => ev.type === "dag.plan_created")).toBe(true);
+    expect(JSON.stringify([events, completed.mock.calls])).not.toContain("fixture-private");
+    expect(completed).toHaveBeenCalledWith(expect.objectContaining({ assistantOutput: result }));
+  });
+
+  it("简单请求也不能跳过计划审批、工具门和不可信事件规划", async () => {
+    const reviewPlan = vi.fn(async () => ({ approved: false, feedback: "范围待确认" }));
+    const prepareExecution = vi.fn();
+    const getAllSystemTools = vi.fn(noop);
+    const engine = new MultiExpertDagOrchestrator({ broadcast: vi.fn(), getAllSystemTools, reviewPlan, prepareExecution });
+    state.planStructured.mockResolvedValue({ object: { goalSummary: "look", nodes: [node("read")] } });
+    for (const flags of [{ requirePlanApproval: 1 }, { untrustedEvent: 1 }, { groupId: "g" }]) {
+      state.task.mockReturnValue(flags);
+      await expect(engine.executeTask("t", "解释这段代码", "/tmp")).rejects.toThrow(/范围待确认/);
+    }
+    expect(reviewPlan).toHaveBeenCalledTimes(3);
+    expect(state.planStructured).toHaveBeenCalledTimes(3);
+    expect(prepareExecution).not.toHaveBeenCalled();
+    expect(getAllSystemTools).not.toHaveBeenCalled();
+    expect(state.stream).not.toHaveBeenCalled();
+  });
+
+  it("执行时从原项目召回记忆，单次查库；记忆不会进入模型生成的计划参数", async () => {
+    const engine = new MultiExpertDagOrchestrator({ broadcast: vi.fn(), getAllSystemTools: noop });
+    const projectPath = path.resolve("/tmp/project-root");
+    state.task.mockReturnValue({ workspacePath: projectPath });
+    state.turn.mockReturnValue({ rawPrompt: "解释 pnpm 用法" });
+    state.memories.mockReturnValue([{ id: "m", scope: "project", projectPath, botId: null,
+      content: "当前项目采用 pnpm", source: "automatic", pinned: false, updatedAt: 1 }]);
+    state.stream.mockImplementation(() => answer("使用项目锁文件。"));
+    await engine.executeTask("t", "解释 pnpm 用法", "/tmp/isolated-worktree");
+    expect(state.memories).toHaveBeenCalledOnce();
+    expect(state.memories).toHaveBeenCalledWith(projectPath, undefined, { projectOnly: false });
+    expect(state.stream.mock.calls[0][0].system).toContain("当前项目采用 pnpm");
+    expect(JSON.stringify(state.stream.mock.calls[0][0].messages)).not.toContain("当前项目采用 pnpm");
+    expect(JSON.stringify(state.upsertDagNode.mock.calls)).not.toContain("当前项目采用 pnpm");
+  });
+
+  it("真正的开场白只提醒一次，不能无限重放，也不能误报完成", async () => {
+    const engine = new MultiExpertDagOrchestrator({ broadcast: vi.fn(), getAllSystemTools: noop });
+    state.stream.mockImplementation((params) => {
+      params.onRoute({ endpointId: "p", logicalModelId: "p", toolEventsObservable: true });
+      return answer("我先检查文件。");
+    });
+    await expect(engine.executeTask("t", "解释这段代码", "/tmp")).rejects.toThrow(/开场白/);
+    expect(state.stream).toHaveBeenCalledTimes(2);
+  });
+
+  it("只等直接依赖：A 完成便释放 C，不等无关 B；B 完成前整轮不结束", async () => {
+    const engine = new MultiExpertDagOrchestrator({ broadcast: vi.fn(), getAllSystemTools: noop });
+    state.planStructured.mockResolvedValue({ object: { goalSummary: "parallel", nodes: [node("A"), node("B"), node("C", ["A"])] } });
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let finished = false;
+    const started: string[] = [];
+    state.stream.mockImplementation(({ messages }) => {
+      const id = /【当前子任务目标】([ABC])/u.exec(messages[0].content)?.[1] ?? "";
+      started.push(id);
+      if (id === "C") expect(messages[0].content).toContain("done A");
+      if (id !== "B") return answer("done " + id);
+      return { fullStream: (async function* () {
+        await gate;
+        yield { type: "text-delta", textDelta: "done B" };
+        yield { type: "finish", finishReason: "stop" };
+      })() };
+    });
+    const task = engine.executeTask("t", "检查三个模块并行执行", "/tmp").then(() => { finished = true; });
+    try {
+      await vi.waitFor(() => expect(started).toEqual(["A", "B", "C"]));
+      expect(finished).toBe(false);
+    } finally { release(); }
+    await task;
+    expect(finished).toBe(true);
   });
 });

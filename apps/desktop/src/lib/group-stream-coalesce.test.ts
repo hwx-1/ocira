@@ -5,6 +5,7 @@ import {
   applyGroupTaskStreamBatch,
   queueGroupChatStream,
   queueGroupTaskStream,
+  shouldFlushDiscussion,
   type PendingGroupChatStream,
   type PendingGroupTaskStream
 } from "./group-stream-coalesce";
@@ -48,7 +49,7 @@ describe("群聊讨论流式合批", () => {
     queueGroupChatStream(pending, { groupId: "g1", streamId: "s1", botId: "b1", phase: "delta", delta: "答案", replyToId: 1 }, 1600);
     const next = applyGroupChatStreamBatch({}, [...pending.values()]);
     expect(next.g1[0]).toMatchObject({
-      thinking: "先想再想",
+      thinking: "推理",
       content: "答案",
       thinkingStartedAt: 1100,
       thinkingDurationMs: 500
@@ -121,5 +122,38 @@ describe("群聊任务流式合批", () => {
       steps: [{ id: "step_1", title: "步骤", status: "completed" }]
     });
     expect(base.output).toBe("旧文");
+  });
+});
+
+describe("群聊首段与重试", () => {
+  it("首个非空正文直接显示，分组隔离，重试/离开立即刷新", () => {
+    const seen = new Set<string>();
+    expect(shouldFlushDiscussion(seen, "a", "s", "delta", "")).toBe(false);
+    expect(shouldFlushDiscussion(seen, "a", "s", "delta", "  \n")).toBe(false);
+    expect(shouldFlushDiscussion(seen, "a", "s", "delta", "中文".repeat(500))).toBe(true);
+    expect(shouldFlushDiscussion(seen, "a", "s", "delta", "次段")).toBe(false);
+    expect(shouldFlushDiscussion(seen, "b", "s", "delta", "首段")).toBe(true);
+    expect(shouldFlushDiscussion(seen, "a", "s", "retry")).toBe(true);
+    expect(shouldFlushDiscussion(seen, "a", "s", "done")).toBe(true);
+    expect(shouldFlushDiscussion(seen, "b", "s", "error")).toBe(true);
+    expect(seen.size).toBe(0);
+  });
+
+  it("无明文的推理标记可以显示；重连后旧推理时长不会累加", () => {
+    const pending = new Map<string, PendingGroupChatStream>();
+    let state: Record<string, GroupChatStreamItem[]> = {};
+    const tick = (phase: string, time: number, delta?: string) => {
+      queueGroupChatStream(pending, { groupId: "g", botId: "b", streamId: "s", phase, delta, attempt: 1, waitMs: 300 }, time);
+      state = applyGroupChatStreamBatch(state, [...pending.values()]);
+      pending.clear();
+      return state.g[0];
+    };
+    expect(tick("compacting", 50).compacting).toBe(true);
+    expect(tick("ready", 70).compacting).toBe(false);
+    expect(tick("thinking", 100).thinkingStartedAt).toBe(100);
+    expect(tick("retry", 200)).toMatchObject({ thinkingStartedAt: null, retry: { retryAt: 500 } });
+    expect(tick("thinking", 600, "不应显示的旧推理")).toMatchObject({ thinkingStartedAt: 600, thinking: "推理", retry: undefined });
+    expect(tick("delta", 650, "  ")).toMatchObject({ thinkingDurationMs: undefined, content: "  " });
+    expect(tick("delta", 800, "完成")).toMatchObject({ thinkingDurationMs: 200, content: "  完成" });
   });
 });

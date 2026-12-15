@@ -13,8 +13,37 @@ export function isInteractiveClarificationPrompt(skillBlock: string): boolean {
 const READ_ONLY = /(?:不要|不许|不能|无需|不需要|禁止|不得|先不|暂不|不用|别|仅供|只需|只做|仅做).{0,12}(?:修改|改动|更改|写入|实现|代码|执行|动手|改|写)|(?:只|仅)(?:做|进行|给|输出)?(?:分析|审查|评审|解释|讨论|建议|方案|计划|看看|提问)|\b(?:do not|don't|without)\s+(?:modify|edit|change|implement|write)\b|\b(?:review|explain|analy[sz]e|plan|read)[ -]only\b/i;
 const QUESTION = /^(?:(?:请问|如何|怎么|为什么|能否解释)|(?:what|how|why)\b)/i;
 
+// The editor wraps a single file instruction with negative constraints ("不要顺带
+// 重构无关代码") and possibly a code sample. Neither is the user's intent.
+function inlineEditRequest(input: string): string | undefined {
+  const match = /^请在当前项目里直接修改文件：[^\n]+\n\n修改要求：\n([\s\S]*?)\n\n(?:下面是当前选中的第 \d+-\d+ 行，作为改动范围的参考：|执行约束：)/u.exec(input.trim());
+  return match?.[1].trim();
+}
+
+/**
+ * Auto-routing is an allow-list, not a shorter-prompt = easier-task heuristic.
+ * The original prompt and all tools/approval checks still reach the executor.
+ */
+export function isDirectTask(input: string, intent: TaskTurnIntent): boolean {
+  const rewrite = inlineEditRequest(input);
+  const request = rewrite ?? input.trim();
+  if (!request || request.length > 220 || /[\n；;、]|\b(?:and|then|multiple|all|entire|restructure|migrate|deploy|release|commit|push|agent[s]?|parallel|plan|audit|refactor)\b|(?:两件|多[个项步端]|全部|所有|整个|全[局面]|整体|先.+再|然后|以及|同时|分别|并[且行发]|协[同作]|分工|规划|计划|重构|迁移|部署|发布|提交|推送|审计|安全|鉴权|权限|删除)/iu.test(request)) return false;
+  if (rewrite !== undefined) return intent === "edit";
+  const sentence = request.replace(/^(?:请帮我|请|麻烦|帮我)\s*/u, "");
+  if (intent === "edit") {
+    // A named file and a small local change, not an unbounded implementation.
+    const files = sentence.match(/[\w./-]+\.[a-z][a-z0-9]{0,8}\b/gi);
+    return files?.length === 1 && /^(?:修改|修复|更改|调整|优化|改[为成]|fix\b|edit\b|modify\b|change\b)/iu.test(sentence);
+  }
+  return intent === "default"
+    && !/(?:改动|修复|修改|更改|实现|增加|新增|写入|执行|运行|优化|构建|生成|\b(?:edit|modify|fix|build|run|implement|create|generate|update|write)\b)/iu.test(sentence)
+    && /^(?:解释|说明|分析一下|查看|查找|找出|列出|概括|总结|翻译|怎么|为什么|如何|什么是|请问|what\b|why\b|how\b|explain\b|show\b|list\b|find\b|summari[sz]e\b|describe\b|translate\b)/iu.test(sentence);
+}
+
 /** Conservative evidence requirement for the user request, never for injected history or model text. */
 export function requiresWorkspaceChangeEvidence(prompt: string): boolean {
+  const rewrite = inlineEditRequest(prompt);
+  if (rewrite !== undefined) return Boolean(rewrite && !READ_ONLY.test(rewrite) && !QUESTION.test(rewrite));
   if (isInteractiveClarificationPrompt(prompt) || READ_ONLY.test(prompt) || QUESTION.test(prompt.trim())) return false;
   const action = /(修改|修复|实现|重构|新增|编写|完善|改造|解决|优化|改代码|写代码|改成|改为|打通|落地|fix|implement|refactor|patch|modify|edit|build|add)/i;
   const scope = /(代码|源码|程序|项目|工程|仓库|功能|组件|按钮|界面|页面|布局|弹窗|接口|记忆|菜单|面板|列表|架构|逻辑|链路|工具|模型|配置|设置|bug|code|software|project|repo|feature|component|app|application|memory|tool|panel|modal)/i;
@@ -35,6 +64,7 @@ function isDecisionReply(input: string): boolean {
 export function resolveTurnIntent(prompt: string, skillBlock = "", previousInputs: string[] = []): TaskTurnIntent {
   if (isInteractiveClarificationPrompt(skillBlock)) return "clarify";
   const input = prompt.trim();
+  if (inlineEditRequest(input) !== undefined) return requiresWorkspaceChangeEvidence(input) ? "edit" : "default";
   if (READ_ONLY.test(input) || QUESTION.test(input)) return "default";
   if (previousInputs.length && isDecisionReply(input)) {
     const goal = [...previousInputs].reverse().find((p) => !isDecisionReply(p));

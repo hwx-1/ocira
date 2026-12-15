@@ -1,4 +1,4 @@
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import fs from "node:fs";
 import { createServer, type Server } from "node:http";
 import os from "node:os";
@@ -11,9 +11,13 @@ import { z } from "zod";
 import {
   AUTH_RPC_ERRORS,
   ChatSendInputSchema,
+  ReasoningEffortSchema,
+  type ReasoningEffort,
   DEFAULT_GENERAL_EXPERT_ID,
   NOT_IMPLEMENTED_RPC_ERROR,
   REMOTE_ERRORS,
+  routeGroupTargets,
+  type GroupSendResult,
   RpcRequestSchema,
   TaskModelChoiceSchema,
   TaskStartParamsSchema,
@@ -51,15 +55,18 @@ import {
   type RunRow,
   type RunTaskRow,
   type TaskRow,
+  type TaskRoundExecution,
   type WorkerAuditRow,
   type WorkerInstructionRow,
   type WorkerRow
 } from "../db/sqlite.js";
 import { expertRegistry, rankExperts } from "../experts/loader.js";
 import { modelPool } from "../model-pool/gateway.js";
+import { timing, TurnTiming } from "../model-pool/turn-timing.js";
 import { scanLocalAgents } from "../model-pool/local-agents.js";
 import { analyzeImages } from "../model-pool/vision.js";
 import { MultiExpertDagOrchestrator, type TaskModelSelection } from "../orchestrator/dag-engine.js";
+import { parseRunDeps, runDependencyDecision, runHandoff } from "../orchestrator/run-dependencies.js";
 import { resolveTurnIntent } from "../orchestrator/prompt-intent.js";
 import { buildFollowUpTurn, buildVisionContext } from "../orchestrator/turn-context.js";
 import { buildTurnConversationMessages } from "../orchestrator/turn-history.js";
@@ -143,6 +150,7 @@ import {
   listBotMemoryTopics,
   listBotSkills,
   loadBotPrompt,
+  assertNoSecretInMemory,
   parseBotPackageBundle,
   readBotFile,
   readBotMemoryTopic,
@@ -156,12 +164,11 @@ import { BOT_TEMPLATES, buildBotFirstRunRules, buildStructuredSoul, findBotTempl
 import { GROUP_BOARD_PROMPT_MARK, buildGroupBoardPrompt, createGroupBoardTools } from "../system/group-board.js";
 import { buildDirectives } from "../system/directives.js";
 import { formatGeneratedAssetsNotice, ingestGeneratedAssets } from "../system/generated-assets.js";
-import { continueTextStream } from "../model-pool/text-continuation.js";
-import { ThinkStreamSplitter } from "../model-pool/think-stream.js";
+import { continueTextStream, publicTextStream, replaceTextStep } from "../model-pool/text-continuation.js";
 import { createEntry, deleteEntry, listDir, openExternal, readFile, renameEntry, writeFile } from "../system/fs-ops.js";
 import { buildAccountOverview } from "../system/account.js";
 import { buildUsageStats } from "../system/usage.js";
-import { maybeGenerateMemories } from "../system/memory-auto.js";
+import { captureChatMemories, captureTaskMemories, memoryCaptureEnabled } from "../system/memory-auto.js";
 import { transcribeAudio, voiceChannelStatus } from "../system/voice.js";
 import { runHooks } from "../system/hooks.js";
 import { runProjectEnv } from "../system/project-env.js";
@@ -188,9 +195,12 @@ import { remoteStream } from "../system/remote-stream.js";
 import { terminalLeases } from "../system/terminal-lease.js";
 import { pushManager } from "../system/push.js";
 import { SnapshotStore, buildTaskListSync } from "../system/remote-sync.js";
-import { importExternalSession, scanExternalSessions, type ExternalTool } from "../system/history-import.js";
-import { importFromExternalApps, scanExternalApps } from "../system/migration.js";
-import type { MigrationImportItem } from "@myagent/protocol-sdk";
+import { EditorMigrationService } from "../system/editor-migration.js";
+import {
+  exportProjectConversations, parseProjectConversationArchive, inspectProjectConversations,
+  importProjectConversations, listImportedProjectConversations, readImportedProjectConversation,
+  deleteImportedProjectConversation
+} from "../system/project-conversation-archive.js";
 import { BotRuntime, automationView, botRequiresManualApproval, inheritedTaskSecurity, requireBotAutomationGroup, runView, type BotDispatchRequest } from "../system/bot-runtime.js";
 import { botWebhookServer, webhookPublicBaseUrl } from "../system/bot-webhook-server.js";
 
@@ -366,6 +376,24 @@ class StdioClient {
   }
 }
 
+/** Auto re-evaluates on each turn, except when a Bot pinned the effective route.
+ * An explicit new choice always supersedes a previous pin. Persisted selections
+ * contain route IDs and effort only, never credentials. */
+async function followUpRoute(
+  previous: TaskRoundExecution | undefined, attachmentIds: string[],
+  choice?: TaskModelChoice, override?: TaskModelSelection
+) {
+  if (override) return { modelChoice: choice, modelSelection: override };
+  const modelChoice = choice ?? previous?.modelChoice;
+  if (!choice && previous?.modelSelection?.strict && modelChoice?.mode !== "manual") {
+    return { modelChoice, modelSelection: previous.modelSelection };
+  }
+  const modelSelection = modelChoice
+    ? await modelPool.selectTaskModel(modelChoice, requireAttachments(attachmentIds).some(isImageAttachment))
+    : previous?.modelSelection;
+  return { modelChoice, modelSelection };
+}
+
 export class DaemonControlHub {
   private wss: WebSocketServer;
   /** stdio 模式下不创建 HTTP server（零端口） */
@@ -387,6 +415,8 @@ export class DaemonControlHub {
   private pendingRemovedIds = new Set<string>();
   private pendingApprovals = new Map<string, PendingApproval>();
   private activeChats = new Map<string, ActiveChat>();
+  private readonly conversationArchiveKey = randomBytes(32);
+  private readonly editorMigration = new EditorMigrationService(daemonDb);
   private ptyRunner: PtySandboxRunner;
   private terminals: TerminalManager;
   /** cli 运行时（外部 agent + 真 PTY） */
@@ -400,7 +430,7 @@ export class DaemonControlHub {
   private taskSemaphore = new Semaphore(engineSettings.get().execution.maxConcurrentTasks);
   /** 运行/排队中的任务 -> 取消控制器与启动状态 */
   private taskDocumentTools = new Map<string, ReturnType<typeof createDocumentTool>>();
-  private activeTasks = new Map<string, { controller: AbortController; started: boolean }>();
+  private activeTasks = new Map<string, { controller: AbortController; started: boolean; preparationStarted?: boolean; remember?: { round: number; text: string } }>();
   /** Codex-style mid-turn steering buffer: consumed between tool steps without aborting in-flight work. */
   private steeringQueues = new Map<string, Array<{ followUpId: number; prompt: string }>>();
   private resumingFollowUps = new Map<string, { cancelled: boolean }>();
@@ -645,17 +675,7 @@ export class DaemonControlHub {
         if (task.isolation !== "worktree" || task.worktreePath) {
           return boardPrefix ? { promptPrefix: boardPrefix } : undefined;
         }
-        const worktree = createWorktree(task.workspacePath, task.workerId ?? taskId);
-        daemonDb.attachTaskWorktree(taskId, worktree);
-        if (task.workerId) daemonDb.attachWorkerWorktree(task.workerId, worktree);
-        this.broadcast({
-          type: "worktree.created",
-          taskId,
-          workerId: task.workerId,
-          worktreePath: worktree.worktreePath,
-          branch: worktree.branch,
-          baseRef: worktree.baseRef
-        });
+        const worktree = this.materializeTaskWorktree(task);
         return { workspaceRoot: worktree.worktreePath, promptPrefix: boardPrefix || undefined };
       },
       reviewPlan: async ({ taskId, round, plan, abortSignal }) => {
@@ -781,6 +801,16 @@ export class DaemonControlHub {
               if (self && self === targetId) return { error: "不能等待自己" };
               const target = daemonDb.getWorker(targetId);
               if (!target) return { error: `worker 不存在: ${targetId}` };
+              if (target.released_at) return { workerId: targetId, outcome: "exit" };
+              const view = this.workerView(target);
+              if (view.state === "queued" && target.agent_kind !== "cli") {
+                // A model tool holds the caller's execution slot. Waiting on a
+                // queued target can consume every slot needed to start it.
+                return { workerId: targetId, outcome: "queued", hint: "对方尚未取得执行槽位；请汇报当前进展后结束本轮，不要反复轮询。" };
+              }
+              if (kind !== "exit" && kind !== "tui-idle" && view.state !== "running" && view.state !== "awaiting_approval") {
+                return { workerId: targetId, outcome: "turn_complete" };
+              }
               const cap = Math.max(1000, Math.min(600_000, timeoutMs ?? 120_000));
               if (target.agent_kind === "cli" && kind !== "exit") {
                 const waited = await this.cliRuntime.waitForIdle(targetId, CLI_IDLE_MS, cap);
@@ -892,11 +922,22 @@ export class DaemonControlHub {
       return undefined;
     });
     // 设置页改动即时生效：并发上限调整到信号量；始终阻止休眠时立刻持有 caffeinate
+    const initialSettings = engineSettings.get();
+    let queueAutoDispatch = initialSettings.execution.queueAutoDispatch;
+    let queueSlots = initialSettings.execution.maxConcurrentTasks;
     engineSettings.onChange((settings) => {
-      this.taskSemaphore.setLimit(settings.execution.maxConcurrentTasks);
+      const dispatch = settings.execution.queueAutoDispatch &&
+        (!queueAutoDispatch || settings.execution.maxConcurrentTasks > queueSlots);
+      queueAutoDispatch = settings.execution.queueAutoDispatch;
+      queueSlots = settings.execution.maxConcurrentTasks;
+      this.taskSemaphore.setLimit(queueSlots);
       this.keepAwake.configure(settings.connection);
+      // Defer one tick: avoid re-entry from engineSettings.get(), including during initialization.
+      if (dispatch) queueMicrotask(() => {
+        try { this.pumpQueue(); } catch (error) { console.error(`[Queue] 应用设置后派发失败: ${String(error)}`); }
+      });
     });
-    this.keepAwake.configure(engineSettings.get().connection);
+    this.keepAwake.configure(initialSettings.connection);
     this.botRuntime = new BotRuntime({
       dispatch: (request) => this.dispatchBotRun(request),
       cancelTask: (taskId) => this.cancelBotTask(taskId),
@@ -918,7 +959,7 @@ export class DaemonControlHub {
   /** 自动运行唯一派发入口：复用 worker/worktree/DAG，并按 Bot 设置强制计划与执行审批。 */
   private dispatchBotRun(request: BotDispatchRequest) {
     const groupId = request.automation.group_id;
-    const modelSelection = modelPool.selectBotModel(request.bot.preferred_model_id);
+    const modelSelection = modelPool.selectBotModel(request.bot.preferred_model_id, request.bot.reasoning_effort);
     const dispatched = this.createWorkerAndLaunch({
       botId: request.bot.id,
       groupId,
@@ -948,12 +989,14 @@ export class DaemonControlHub {
     return dispatched;
   }
 
-  private recordBotTaskChat(botId: string, taskId: string, prompt: string, title: string, sessionId?: string, attachmentIds?: string[]) {
+  private recordBotTaskChat(botId: string, taskId: string, prompt: string, title: string,
+    sessionId?: string, attachmentIds?: string[], projectPath?: string) {
     const chatSessionId = sessionId ?? `cs_${randomUUID()}`;
     daemonDb.appendChatTurn({
       sessionId: chatSessionId,
       botId,
       newTitle: sessionId ? undefined : title,
+      projectPath,
       messages: [
         { role: "user", content: prompt, attachmentIds },
         { role: "assistant", content: "", taskId }
@@ -998,6 +1041,9 @@ export class DaemonControlHub {
     if (session?.groupId) throw new Error("群内单聊不直接派发任务，请使用群聊派活或工作树指令");
     const projectPath = this.validateBotProject(input.projectPath ?? bot.project_path);
     if (!projectPath) throw new Error("请选择要执行任务的项目");
+    if (session?.projectPath && path.resolve(projectPath) !== session.projectPath) {
+      throw new Error("该会话已绑定其他项目，请在目标项目中新建会话");
+    }
     if (!isGitRepo(projectPath)) throw new Error("Bot 任务使用独立工作树，请选择 Git 项目");
 
     const history = session ? daemonDb.getChatMessages(session.id, 16) : [];
@@ -1013,9 +1059,8 @@ export class DaemonControlHub {
       this.localSkillScanOptions({ workspacePath: projectPath, bot })
     );
     const effectivePrompt = [
-      loadBotPrompt(bot, { projectPath, instruction: input.prompt, conversationContext }),
-      summonedSkills.prompt,
-      buildDirectives()
+      loadBotPrompt(bot, { projectPath, instruction: input.prompt, conversationContext, includeMemory: false }),
+      summonedSkills.prompt
     ].filter(Boolean).join("\n\n");
     const { taskId, workerId } = this.createWorkerAndLaunch({
       botId: bot.id,
@@ -1024,13 +1069,13 @@ export class DaemonControlHub {
       effectivePrompt,
       skillPrompt: summonedSkills.prompt,
       expertId: bot.expert_id ?? undefined,
-      modelSelection: modelPool.selectBotModel(bot.preferred_model_id),
+      modelSelection: modelPool.selectBotModel(bot.preferred_model_id, bot.reasoning_effort),
       requirePlanApproval: bot.approval_mode === "manual",
       hasUntrustedEvent,
       attachmentIds
     });
     try {
-      const sessionId = this.recordBotTaskChat(bot.id, taskId, input.prompt, input.prompt.slice(0, 40), session?.id, attachmentIds);
+      const sessionId = this.recordBotTaskChat(bot.id, taskId, input.prompt, input.prompt.slice(0, 40), session?.id, attachmentIds, projectPath);
       return { sessionId, taskId, workerId };
     } catch (err) {
       this.cancelBotTask(taskId);
@@ -1112,6 +1157,10 @@ export class DaemonControlHub {
    * 鉴权启用后，事件只广播给已登录连接，防止未鉴权端窃取任务数据。
    */
   public broadcast(event: Record<string, unknown>) {
+    if (event.type === "dag.node_update" && event.chunkKind === "text" &&
+        typeof event.outputChunk === "string" && event.outputChunk.trim()) {
+      timing()?.mark("firstTextMs");
+    }
     let outbound = event;
     if (typeof event.taskId === "string") {
       try {
@@ -1435,6 +1484,33 @@ export class DaemonControlHub {
     }
   }
 
+  /** Ephemeral diagnostics. Never use emit/broadcast: those can sync or persist. */
+  private publishTiming(kind: "task" | "group", sample: TurnTiming, status: "done" | "cancelled" | "error" | "waiting") {
+    try {
+      for (const client of this.clients) {
+        if (client instanceof StdioClient && !this.remotePairingIds.has(client) && this.isAuthed(client)) {
+          this.sendTo(client, { type: "inference.timing", kind, status, timing: sample.snapshot() });
+        }
+      }
+    } catch { /* A diagnostic must not turn successful work into a failed task. */ }
+  }
+
+  private archiveToken(projectPath: string, archive: unknown, expires: number): string {
+    const digest = createHmac("sha256", this.conversationArchiveKey)
+      .update(JSON.stringify([projectPath, expires, archive])).digest("hex");
+    return `${expires}.${digest}`;
+  }
+
+  private requireArchivePreview(projectPath: string, archive: unknown, token?: string) {
+    const match = /^(\d{13})\.[a-f0-9]{64}$/u.exec(token ?? "");
+    const now = Date.now();
+    const expires = match ? Number(match[1]) : 0;
+    if (!match || expires <= now || expires > now + 600_000 ||
+        !timingSafeEqual(Buffer.from(this.archiveToken(projectPath, archive, expires)), Buffer.from(match[0]))) {
+      throw new Error("导入预览已失效，或文件／目标项目已更改，请重新预览");
+    }
+  }
+
   private chatSessionForTurn(sessionId?: string, botId?: string) {
     if (!sessionId) return undefined;
     const session = daemonDb.getChatSession(sessionId);
@@ -1461,6 +1537,16 @@ export class DaemonControlHub {
     const bot = input.botId ? this.requireBot(input.botId) : undefined;
     if (bot && !bot.enabled) throw new Error("Bot 已暂停，请先启用");
     const existing = this.chatSessionForTurn(input.sessionId, bot?.id);
+    const incomingProject = input.projectPath?.trim() || undefined;
+    // The session's backup scope is fixed on its first turn. A temporary @Bot
+    // never changes scope and cannot route another project's context into it.
+    const chosenProject = bot?.project_path ?? incomingProject;
+    if (existing?.projectPath) {
+      if ([incomingProject, bot?.project_path].some((value) => value && path.resolve(value) !== existing.projectPath)) {
+        throw new Error("该会话已绑定其他项目，请在目标项目中新建会话");
+      }
+    }
+    const sessionProject = existing?.projectPath ?? chosenProject;
     const last = input.messages.at(-1);
     const attached = requireAttachments(parseTaskAttachmentIds(input.attachmentIds));
     if (this.remotePairingIds.has(ws) && attached.some((row) => !isImageAttachment(row))) throw new Error("文档附件仅支持本机桌面端");
@@ -1490,11 +1576,23 @@ export class DaemonControlHub {
     const sameDocs = (!input.attachmentIds && input.retry) || JSON.stringify(previous?.attachmentIds ?? []) === JSON.stringify(docIds);
     const reusePreviousUser = previous?.role === "user" && previous.content === lastText && sameImages && sameDocs;
     const incoming = existing || bot ? (last?.role === "user" && !reusePreviousUser ? [last] : []) : input.messages;
-    const botAutomations = bot ? daemonDb.listBotAutomations(bot.id) : [];
+    const summonedBot = !existing?.groupId && input.summonedBotId ? this.requireBot(input.summonedBotId) : undefined;
+    if (summonedBot && !summonedBot.enabled) throw new Error("Bot 已暂停，请先启用");
+    if (sessionProject && summonedBot?.project_path && path.resolve(sessionProject) !== path.resolve(summonedBot.project_path)) {
+      throw new Error("不能在已绑定项目的会话中召唤其他项目的 Bot");
+    }
+    const activeBot = summonedBot ?? bot;
+    const memoryProjectPath = existing?.groupId
+      ? daemonDb.getGroup(existing.groupId)?.project_path
+      : sessionProject ?? summonedBot?.project_path;
+    const memoryVisible = !this.remotePairingIds.has(ws);
+    const chatMemory = () => memoryVisible ? buildMemoryContext(memoryProjectPath ?? undefined, undefined, lastText, { projectOnly: Boolean(existing?.groupId) }) : "";
+    const usesOwnBotPrompt = bot && (!summonedBot || summonedBot.id === bot.id);
+    const botAutomations = usesOwnBotPrompt ? daemonDb.listBotAutomations(bot.id) : [];
     const botAutomationsSummary = bot && botAutomations.length > 0
       ? `【当前 Bot 的自动化任务清单（供提案引用）】\n${botAutomations.map((a) => `- id=${a.id} | 名称=${a.name} | 类型=${a.trigger_type}${a.schedule ? ` (${a.schedule})` : ""} | 状态=${a.enabled ? "已启用" : "已暂停"}`).join("\n")}`
       : "";
-    const botFirstRunSystem = isFirstRunKickoff && bot
+    const botFirstRunSystem = isFirstRunKickoff && usesOwnBotPrompt
       ? buildBotFirstRunRules({
           botName: bot.name,
           template: findBotTemplate(readBotMetadata(bot)?.templateId),
@@ -1502,9 +1600,6 @@ export class DaemonControlHub {
           hasPausedAutomations: botAutomations.some((item) => !item.enabled)
         })
       : "";
-    const summonedBot = !existing?.groupId && input.summonedBotId ? this.requireBot(input.summonedBotId) : undefined;
-    if (summonedBot && !summonedBot.enabled) throw new Error("Bot 已暂停，请先启用");
-    const activeBot = summonedBot ?? bot;
     const selectedExpert = !activeBot && input.expertId ? expertRegistry.getExpert(input.expertId) : undefined;
     if (!activeBot && input.expertId && !selectedExpert) {
       throw new Error(`指定的专家不存在或已停用: ${input.expertId}`);
@@ -1512,38 +1607,41 @@ export class DaemonControlHub {
     const expertVerification = selectedExpert?.verification.length
       ? `【交付验收清单】\n${selectedExpert.verification.map((item, idx) => `${idx + 1}. ${item}`).join("\n")}`
       : "";
-    const summonedSkills = buildSummonedSkillsPrompt(
-      input.skillIds,
-      this.localSkillScanOptions({ workspacePath: activeBot?.project_path ?? undefined, bot: activeBot })
-    );
+    // buildSummonedSkillsPrompt itself handles an empty request, but preparing its
+    // options would still enumerate every project and plugin on ordinary sends.
+    const summonedSkillPrompt = input.skillIds?.some((id) => id.trim())
+      ? buildSummonedSkillsPrompt(input.skillIds,
+        this.localSkillScanOptions({ workspacePath: activeBot?.project_path ?? undefined, bot: activeBot })).prompt
+      : "";
     const system = bot && summonedBot && summonedBot.id !== bot.id
       ? [
-          loadBotPrompt(summonedBot, { projectPath: summonedBot.project_path }),
+          loadBotPrompt(summonedBot, { projectPath: memoryProjectPath, memoryQuery: lastText, includeMemory: memoryVisible }),
           `【本轮由用户通过 @ 召唤「${summonedBot.name}」协同作答】`,
           BOT_CHAT_SYSTEM_PROMPT
         ].filter(Boolean)
       : bot
-        ? [loadBotPrompt(bot, { projectPath: bot.project_path }), botAutomationsSummary, BOT_CHAT_SYSTEM_PROMPT, botFirstRunSystem].filter(Boolean)
+        ? [loadBotPrompt(bot, { projectPath: memoryProjectPath, memoryQuery: lastText, includeMemory: memoryVisible, projectMemoryOnly: Boolean(existing?.groupId) }), botAutomationsSummary, BOT_CHAT_SYSTEM_PROMPT, botFirstRunSystem].filter(Boolean)
         : summonedBot
           ? [
-              loadBotPrompt(summonedBot, { projectPath: summonedBot.project_path }),
+              loadBotPrompt(summonedBot, { projectPath: memoryProjectPath, memoryQuery: lastText, includeMemory: memoryVisible }),
               `【本轮由用户通过 @ 召唤「${summonedBot.name}」作答】`,
               BOT_CHAT_SYSTEM_PROMPT
             ].filter(Boolean)
           : selectedExpert
-            ? [selectedExpert.systemPrompt, expertVerification, buildMemoryContext()].filter(Boolean)
-            : [CHAT_SYSTEM_PROMPT, buildMemoryContext()];
+            ? [selectedExpert.systemPrompt, expertVerification, chatMemory()].filter(Boolean)
+            : [CHAT_SYSTEM_PROMPT, chatMemory()];
     const scopeNotice = existing?.groupId
       ? "【群内单聊】只和用户单独交流；此对话不会发到群里，不会自动派发任务，也不写入群项目文件。"
       : "";
-    const instructions = [...system, scopeNotice, summonedSkills.prompt, buildDirectives()].filter(Boolean).join("\n\n");
+    const instructions = [...system, scopeNotice, summonedSkillPrompt, buildDirectives()].filter(Boolean).join("\n\n");
     const defaultTitle = isFirstRunKickoff
       ? "初始化向导"
       : chatTextOf(firstUser?.content).trim().slice(0, 40) || attachmentTitle(attached) || "新对话";
-    daemonDb.appendChatTurn({
+    const appended = daemonDb.appendChatTurn({
       sessionId,
       botId: bot?.id,
       newTitle: existing ? undefined : defaultTitle,
+      projectPath: this.remotePairingIds.has(ws) ? undefined : sessionProject,
       messages: incoming.flatMap((message) => message.role === "system" ? [] : [{
         role: message.role,
         content: chatTextOf(message.content),
@@ -1555,22 +1653,49 @@ export class DaemonControlHub {
       daemonDb.renameChatSession(sessionId, lastText.slice(0, 40));
     }
     historySync.poke();
+    // Fast reconciliation is opt-in, local-only, and never repeats image data
+    // over IPC. A scripted/imported multi-message turn uses full history.
+    const committedUserId = input.committedTurnV1 && ws instanceof StdioClient && !this.remotePairingIds.has(ws)
+      && input.messages.length === 1 && last?.role === "user" && lastText.length <= 32_768
+      && lastImages.length === 0 && !docIds.length && !previous?.attachmentIds?.length
+        ? (reusePreviousUser ? previous?.id : appended.length === 1 ? appended[0] : undefined)
+        : undefined;
+    const rememberUserId = appended.length === 1 ? appended[0] : undefined;
+    // Only an explicit statement from the authenticated local desktop can be
+    // captured. Never scan pasted histories, group threads, images or documents.
+    const memoryCapture = ws instanceof StdioClient && !this.remotePairingIds.has(ws)
+      && !existing?.groupId && !isFirstRunKickoff && !input.retry && !summonedBot
+      && input.messages.length === 1 && last?.role === "user" && Boolean(lastText)
+      && !lastImages.length && !attached.length && !previous?.attachmentIds?.length
+      && rememberUserId !== undefined && memoryCaptureEnabled()
+        ? { userMessageId: rememberUserId, rawUserMessage: lastText,
+            projectPath: input.projectPath ?? memoryProjectPath ?? undefined, botId: bot?.id }
+        : undefined;
     const chatId = `chat_${randomUUID()}`;
     ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { chatId, sessionId, status: "accepted" } }));
     void this.runChatStream(ws, chatId, sessionId, {
       bot,
+      activeBotId: activeBot?.id,
+      committedUserId,
+      memoryCapture,
       expertId: summonedBot?.expert_id ?? selectedExpert?.id,
       temperature: selectedExpert?.modelPreference.temperature,
       requestId: input.requestId,
       modelSelection: bot
-        ? modelPool.selectBotModel(input.preferredModelId?.trim() || bot.preferred_model_id)
+        ? modelPool.selectBotModel(input.preferredModelId?.trim() || bot.preferred_model_id,
+          input.reasoningEffort ?? (!input.preferredModelId?.trim() || input.preferredModelId.trim() === bot.preferred_model_id
+            ? bot.reasoning_effort : undefined))
         : summonedBot && !input.preferredModelId?.trim() && summonedBot.preferred_model_id
-          ? modelPool.selectBotModel(summonedBot.preferred_model_id)
-          : { preferredModelId: input.preferredModelId ?? selectedExpert?.modelPreference.preferredModelId, strict: input.strict },
+          ? modelPool.selectBotModel(summonedBot.preferred_model_id, summonedBot.reasoning_effort)
+          : { preferredModelId: input.preferredModelId ?? selectedExpert?.modelPreference.preferredModelId,
+            strict: input.strict, reasoningEffort: input.reasoningEffort },
       system: instructions,
       allowDocumentOutput: !this.remotePairingIds.has(ws) && requestsDocumentOutput(lastText),
       // 生成的素材（图片/图标/PDF 等）写入哪个项目：Bot 绑定的项目优先，其次当前打开的项目
-      projectPath: existing?.groupId ? undefined : activeBot?.project_path ?? input.projectPath
+      projectPath: existing?.groupId ? undefined
+        // Paired clients still use only the explicit write target checked by the
+        // remote project allowlist. A stored desktop path isn't remote consent.
+        : this.remotePairingIds.has(ws) ? incomingProject : sessionProject ?? summonedBot?.project_path ?? undefined
     });
   }
 
@@ -1590,6 +1715,9 @@ export class DaemonControlHub {
     sessionId: string,
     options: {
       bot?: BotRow;
+      activeBotId?: string;
+      committedUserId?: number;
+      memoryCapture?: Omit<Parameters<typeof captureChatMemories>[0], "sessionId" | "assistantMessageId">;
       expertId?: string;
       temperature?: number;
       requestId?: string;
@@ -1604,6 +1732,36 @@ export class DaemonControlHub {
     this.activeChats.set(chatId, { controller, owner: ws, sessionId, botId: options.bot?.id });
     this.keepAwake.acquire();
     const ids = { chatId, sessionId, requestId: options.requestId };
+    // Some native CLIs don't accept a new system prompt on resume. Rebuild
+    // their conversation from Ocira history if scope/settings/recall changes,
+    // instead of reusing a session that still contains a forgotten memory.
+    const recalledMemory = options.system.match(/<ocira-(?:memory-data|bot-memory-data)>[^\n]*<\/ocira-(?:memory-data|bot-memory-data)>/gu) ?? [];
+    const cliContext = "ocira-v2:" + createHash("sha256").update(JSON.stringify([
+      options.activeBotId, options.projectPath ?? null, this.remotePairingIds.has(ws), recalledMemory
+    ])).digest("hex") + ":";
+    const cliKey = (kind: string) => this.remotePairingIds.has(ws) ? `remote:${kind}` : kind;
+    // Only the initiating desktop receives this ephemeral numeric sample.
+    const trace = timing();
+    const sample = () => ws instanceof StdioClient && !this.remotePairingIds.has(ws) ? trace?.snapshot() : undefined;
+    let messageId: number | undefined;
+    let committedUser: ChatMessageView | undefined;
+    let committedAssistant: ChatMessageView | null = null;
+    const persistReply = (content: string) => {
+      const createdAt = Date.now();
+      messageId = daemonDb.appendChatMessage({ sessionId, role: "assistant", content, artifactIds: persistedArtifactIds(), createdAt });
+      if (committedUser && content.length <= 65_536) {
+        committedAssistant = { id: messageId, sessionId, role: "assistant", content, createdAt,
+          artifacts: artifacts.length ? artifacts : undefined };
+      }
+    };
+    const committedTurn = () => committedUser && (messageId === undefined || committedAssistant)
+      ? { user: committedUser, assistant: committedAssistant } : undefined;
+    let reasoningActive = false;
+    const markReasoning = () => {
+      if (reasoningActive) return;
+      reasoningActive = true;
+      this.sendTo(ws, { type: "chat.thinking", ...ids, active: true });
+    };
 
     let routed: { endpointId: string; logicalModelId: string } | null = null;
     let assistantText = "";
@@ -1613,6 +1771,11 @@ export class DaemonControlHub {
     try {
       // 原始历史保留在 DB；模型窗口不足时由上下文管理器摘要，而不是静默丢弃 40 条以前的消息。
       const history = daemonDb.getChatMessages(sessionId, -1);
+      const savedUser = history.at(-1);
+      if (savedUser?.role === "user" && savedUser.id === options.committedUserId) {
+        const { id, role, content, createdAt } = savedUser;
+        committedUser = { id, role, content, createdAt, sessionId };
+      }
       const recentAttachmentIds = [...new Set(history.slice(-12).flatMap((m) => m.attachmentIds ?? []))].slice(-4);
       const currentRows = (this.remotePairingIds.has(ws) ? [] : recentAttachmentIds).flatMap((id) => {
         const row = daemonDb.getAttachment(id);
@@ -1641,10 +1804,11 @@ export class DaemonControlHub {
       });
       const hasImages = history.some((m) => m.images && m.images.length > 0);
 
+      trace?.mark("preparedMs");
       const startStream = (continuationMessages: CoreMessage[]) => modelPool.streamWithFallback({
         traceId: chatId,
         expertId: options.bot?.expert_id ?? options.expertId ?? "user-chat",
-        tier: options.modelSelection?.strict && options.modelSelection.preferredModelId ? undefined : hasImages ? "vision" : "fast",
+        tier: hasImages ? "vision" : options.modelSelection?.strict && options.modelSelection.preferredModelId ? undefined : "fast",
         ...options.modelSelection,
         ...(routed ? { endpointId: routed.endpointId, logicalModelId: routed.logicalModelId, preferredModelId: routed.logicalModelId, source: undefined, actualModelName: undefined, strict: true } : {}),
         temperature: options.temperature,
@@ -1654,11 +1818,24 @@ export class DaemonControlHub {
         messages: continuationMessages,
         abortSignal: controller.signal,
         onCompactingChange: (active) => this.sendTo(ws, { type: "chat.compaction", ...ids, active }),
+        onRetry: ({ attempt, delayMs }) => {
+          reasoningActive = false;
+          this.sendTo(ws, { type: "chat.retry", ...ids, attempt, waitMs: delayMs });
+        },
         ephemeral: false,
         ociraSessionId: sessionId,
-        getCliSessionId: (cliKind) => daemonDb.getChatCliSession(sessionId, cliKind),
-        onCliSessionId: (cliKind, cliSessionId) => daemonDb.setChatCliSession(sessionId, cliKind, cliSessionId),
+        contextOwner: ["chat", sessionId, options.activeBotId ?? "", this.remotePairingIds.has(ws) ? "remote" : "desktop"],
+        getCliSessionId: (cliKind) => {
+          const cached = daemonDb.getChatCliSession(sessionId, cliKey(cliKind));
+          return cached?.startsWith(cliContext) ? cached.slice(cliContext.length) || undefined : undefined;
+        },
+        onCliSessionId: (cliKind, cliSessionId) =>
+          daemonDb.setChatCliSession(sessionId, cliKey(cliKind), cliContext + cliSessionId),
         onRoute: (info) => {
+          if (routed && routed.endpointId !== info.endpointId) {
+            reasoningActive = false;
+            this.sendTo(ws, { type: "chat.retry", ...ids, attempt: 1, waitMs: 0 });
+          }
           routed = info;
         }
       }).fullStream;
@@ -1666,32 +1843,22 @@ export class DaemonControlHub {
       // 消费 fullStream 而非 textStream：ai v4 的 textStream 会吞掉错误导致请求永不收敛，
       // fullStream 的 error part 可显式抛出，finish part 携带真实 usage
       let usageInfo: { promptTokens?: number; completionTokens?: number } | undefined;
-      const thinkSplitter = new ThinkStreamSplitter();
-      for await (const part of documentTool ? startStream(messages) : continueTextStream(messages, startStream, controller.signal)) {
+      const stream = documentTool ? publicTextStream(startStream(messages)) : continueTextStream(messages, startStream, controller.signal);
+      for await (const part of stream) {
         if (part.type === "text-delta" && typeof part.textDelta === "string") {
-          const split = thinkSplitter.push(part.textDelta);
-          if (split.thinking) {
-            this.sendTo(ws, { type: "chat.thinking", ...ids, delta: split.thinking });
-          }
-          if (split.text) {
-            assistantText += split.text;
-            this.sendTo(ws, { type: "chat.delta", ...ids, delta: split.text });
-          }
+          if (part.textDelta.trim()) trace?.mark("firstTextMs");
+          reasoningActive = false;
+          assistantText += part.textDelta;
+          this.sendTo(ws, { type: "chat.delta", ...ids, delta: part.textDelta });
+        } else if (part.type === "step-finish") {
+          assistantText = replaceTextStep(assistantText, part);
         } else if (part.type === "reasoning" && "textDelta" in part && typeof part.textDelta === "string" && part.textDelta) {
-          this.sendTo(ws, { type: "chat.thinking", ...ids, delta: part.textDelta });
+          markReasoning();
         } else if (part.type === "error") {
           throw part.error instanceof Error ? part.error : new Error(String(part.error));
         } else if (part.type === "finish") {
           usageInfo = part.usage;
         }
-      }
-      const tail = thinkSplitter.flush();
-      if (tail.thinking) {
-        this.sendTo(ws, { type: "chat.thinking", ...ids, delta: tail.thinking });
-      }
-      if (tail.text) {
-        assistantText += tail.text;
-        this.sendTo(ws, { type: "chat.delta", ...ids, delta: tail.text });
       }
 
       if (documentTool && artifacts.length === 0 && !controller.signal.aborted) {
@@ -1720,11 +1887,11 @@ export class DaemonControlHub {
         }
       }
       if (assistantText.trim() && daemonDb.getChatSession(sessionId)) {
-        daemonDb.appendChatMessage({ sessionId, role: "assistant", content: assistantText, artifactIds: persistedArtifactIds() });
+        persistReply(assistantText);
       }
       const hit = routed as { endpointId: string; logicalModelId: string } | null;
       this.sendTo(ws, {
-        type: "chat.done",
+        type: "chat.done", messageId, committedTurn: committedTurn(), timing: sample(),
         ...ids,
         artifacts: artifacts.length ? artifacts : undefined,
         cancelled: controller.signal.aborted,
@@ -1735,15 +1902,20 @@ export class DaemonControlHub {
           ? { inputTokens: usageInfo.promptTokens ?? 0, outputTokens: usageInfo.completionTokens ?? 0 }
           : undefined
       });
+      const assistantMessageId = messageId;
+      const memoryCapture = options.memoryCapture;
+      if (assistantMessageId !== undefined && !controller.signal.aborted && memoryCapture) {
+        this.completeMemoryCapture(() => captureChatMemories({ sessionId, assistantMessageId, ...memoryCapture }));
+      }
     } catch (err) {
       if (controller.signal.aborted) {
         // 手动停止：已生成的部分也落库，保留对话现场
         if ((assistantText.trim() || artifacts.length) && daemonDb.getChatSession(sessionId)) {
-          daemonDb.appendChatMessage({ sessionId, role: "assistant", content: assistantText, artifactIds: persistedArtifactIds() });
+          persistReply(assistantText);
         }
         const hit = routed as { endpointId: string; logicalModelId: string } | null;
         this.sendTo(ws, {
-          type: "chat.done",
+          type: "chat.done", messageId, committedTurn: committedTurn(), timing: sample(),
           ...ids,
           artifacts: artifacts.length ? artifacts : undefined,
           cancelled: true,
@@ -1753,20 +1925,20 @@ export class DaemonControlHub {
         });
       } else {
         // Keep already generated content visible and recoverable on interruption.
-        if ((assistantText.trim() || artifacts.length) && daemonDb.getChatSession(sessionId)) daemonDb.appendChatMessage({ sessionId, role: "assistant", artifactIds: persistedArtifactIds(), content: `${assistantText.trim()}\n\n（回复中断，内容未完成）` });
-        this.sendTo(ws, { type: "chat.error", ...ids, message: err instanceof Error ? err.message : String(err) });
+        if ((assistantText.trim() || artifacts.length) && daemonDb.getChatSession(sessionId)) persistReply(`${assistantText.trim()}\n\n（回复中断，内容未完成）`);
+        this.sendTo(ws, { type: "chat.error", ...ids, messageId, committedTurn: committedTurn(), timing: sample(), message: err instanceof Error ? err.message : String(err) });
       }
     } finally {
       // 成功、停止后部分消息落库均已发生；错误无新消息时只是一次轻量扫描提示。
       historySync.poke();
       this.activeChats.delete(chatId);
       this.keepAwake.release();
-      if (options.bot) this.emit({ type: "chat.session.updated", botId: options.bot.id, sessionId });
+      if (options.bot) this.emit({ type: "chat.session.updated", botId: options.bot.id, sessionId, requestId: options.requestId });
     }
   }
 
   /**
-   * 群聊轻量讨论模式：按顺序让目标 Bot 依次发言，每位 Bot 都能看到前面成员刚刚发布的观点。
+   * 群聊轻量讨论模式：目标 Bot 使用同一份既有上下文并发发言。
    * 不创建 worktree / worker，适合方案评审、分工讨论、头脑风暴与追问。
    */
   private async runGroupChatDiscussion(options: {
@@ -1793,13 +1965,13 @@ export class DaemonControlHub {
         });
       // 并发唤醒所有目标 Bot，实时流式推送思考过程与正文，避免排队阻塞
       await Promise.all(
-        options.targets.map(async (bot) => {
+        options.targets.map((bot) => new TurnTiming().run(async () => {
           if (!daemonDb.getGroup(options.groupId)) return;
           const freshBot = daemonDb.getBot(bot.id);
           if (!freshBot || !freshBot.enabled) return;
 
           const streamId = `grpstream_${randomUUID().slice(0, 8)}`;
-          const startedAt = Date.now();
+          const trace = timing()!;
           let thinkingStartedAt: number | null = null;
           let thinkingDurationMs: number | undefined;
 
@@ -1814,15 +1986,19 @@ export class DaemonControlHub {
           });
 
           let replyText = "";
-          let thinkingText = "";
+          const stage = (phase: "compacting" | "ready" | "retry" | "thinking", details: { attempt?: number; waitMs?: number; active?: boolean } = {}) => {
+            this.emit({ type: "group.chat_stream", groupId: options.groupId, botId: freshBot.id,
+              streamId, replyToId: options.replyToId, phase, ...details });
+          };
           let routedModelId = "";
           let routedEndpointId = "";
-          const thinkSplitter = new ThinkStreamSplitter();
           try {
             const roleDirective = `【并发群聊分工提醒】你是群内成员「${freshBot.name}」。请严格基于你的身份与职责视角并发作答，聚焦你最擅长的部分，不要机械复读其他成员的视角。`;
             const system = [
               loadBotPrompt(freshBot, {
                 projectPath: options.projectPath,
+                memoryQuery: options.userContent,
+                projectMemoryOnly: true,
                 groupContext: groupCtx
               }),
               roleDirective,
@@ -1834,40 +2010,45 @@ export class DaemonControlHub {
               .join("\n\n");
 
             const messages: CoreMessage[] = [...groupHistory, { role: "user", content: userPrompt }];
+            trace.mark("preparedMs");
             const startStream = (continuationMessages: CoreMessage[]) => modelPool.streamWithFallback({
               traceId: `grpchat_${randomUUID().slice(0, 8)}`,
+              contextOwner: ["group", options.groupId, freshBot.id],
               expertId: freshBot.expert_id ?? DEFAULT_GENERAL_EXPERT_ID,
-              tier: "fast",
-              ...modelPool.selectBotModel(freshBot.preferred_model_id),
+              tier: freshBot.preferred_model_id ? undefined : "fast",
+              ...modelPool.selectBotModel(freshBot.preferred_model_id, freshBot.reasoning_effort),
               ...(routedEndpointId ? { endpointId: routedEndpointId, logicalModelId: routedModelId, preferredModelId: routedModelId, source: undefined, actualModelName: undefined, strict: true } : {}),
               system,
               messages: continuationMessages,
+              onRetry: ({ attempt, delayMs }) => {
+                thinkingStartedAt = null;
+                stage("retry", { attempt, waitMs: delayMs });
+              },
+              onCompactingChange: (active) => stage(active ? "compacting" : "ready"),
               onRoute: (info) => {
+                if (routedEndpointId && routedEndpointId !== info.endpointId) {
+                  thinkingStartedAt = null;
+                  stage("retry", { attempt: 1, waitMs: 0 });
+                }
                 routedModelId = info.logicalModelId;
                 routedEndpointId = info.endpointId;
               }
             }).fullStream;
 
             const emitThinking = (delta: string) => {
-              if (!delta) return;
-              if (thinkingStartedAt === null) thinkingStartedAt = Date.now();
-              thinkingText += delta;
-              this.emit({
-                type: "group.chat_stream",
-                groupId: options.groupId,
-                botId: freshBot.id,
-                streamId,
-                replyToId: options.replyToId,
-                phase: "thinking",
-                delta,
-                modelId: routedModelId || undefined
-              });
+              if (!delta || thinkingStartedAt !== null) return;
+              thinkingStartedAt = performance.now();
+              stage("thinking", { active: true });
+            };
+            const finishThinking = () => {
+              if (thinkingStartedAt === null) return;
+              thinkingDurationMs = (thinkingDurationMs ?? 0) + Math.round(performance.now() - thinkingStartedAt);
+              thinkingStartedAt = null;
             };
             const emitText = (delta: string) => {
               if (!delta) return;
-              if (thinkingStartedAt !== null && thinkingDurationMs === undefined) {
-                thinkingDurationMs = Date.now() - thinkingStartedAt;
-              }
+              if (delta.trim()) trace.mark("firstTextMs");
+              finishThinking();
               replyText += delta;
               this.emit({
                 type: "group.chat_stream",
@@ -1883,22 +2064,17 @@ export class DaemonControlHub {
 
             for await (const part of continueTextStream(messages, startStream)) {
               if (part.type === "text-delta" && typeof part.textDelta === "string") {
-                const split = thinkSplitter.push(part.textDelta);
-                emitThinking(split.thinking);
-                emitText(split.text);
+                emitText(part.textDelta);
+              } else if (part.type === "step-finish") {
+                replyText = replaceTextStep(replyText, part);
               } else if (part.type === "reasoning" && "textDelta" in part && typeof part.textDelta === "string" && part.textDelta) {
                 emitThinking(part.textDelta);
               } else if (part.type === "error") {
                 throw part.error instanceof Error ? part.error : new Error(String(part.error));
               }
             }
-            const tail = thinkSplitter.flush();
-            emitThinking(tail.thinking);
-            emitText(tail.text);
 
-            if (thinkingStartedAt !== null && thinkingDurationMs === undefined) {
-              thinkingDurationMs = Date.now() - thinkingStartedAt;
-            }
+            finishThinking();
             const finalText = replyText.trim();
             if (!finalText) throw new Error("模型没有返回回复内容，请重试或切换模型。");
             // 群聊讨论同样没有文件工具：把发言里的素材写进项目，并在消息里列出落盘路径
@@ -1918,7 +2094,7 @@ export class DaemonControlHub {
                 mode: "chat",
                 modelId: routedModelId || undefined,
                 replyToId: options.replyToId,
-                ...(thinkingText.trim() ? { thinking: thinkingText.trim(), thinkingDurationMs: thinkingDurationMs ?? (Date.now() - startedAt) } : {})
+                ...(thinkingDurationMs !== undefined ? { thinkingDurationMs } : {})
               }
             });
             this.emit({
@@ -1933,6 +2109,7 @@ export class DaemonControlHub {
             });
             this.emit({ type: "group.message", groupId: options.groupId, message: msg });
             this.emit({ type: "group.member_status", groupId: options.groupId, botId: freshBot.id, taskId: null, status: "completed" });
+            this.publishTiming("group", trace, "done");
           } catch (err) {
             const errMsg = err instanceof Error ? err.message : String(err);
             if (replyText.trim()) {
@@ -1963,8 +2140,9 @@ export class DaemonControlHub {
             });
             this.emit({ type: "group.message", groupId: options.groupId, message: sysMsg });
             this.emit({ type: "group.member_status", groupId: options.groupId, botId: freshBot.id, taskId: null, status: "failed" });
+            this.publishTiming("group", trace, "error");
           }
-        })
+        }))
       );
     } finally {
       this.keepAwake.release();
@@ -2392,25 +2570,18 @@ export class DaemonControlHub {
             }
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result }));
           } else if (method === "settings.get") {
-            ws.send(
-              JSON.stringify({
-                jsonrpc: "2.0",
-                id,
-                result: {
-                  settings: engineSettings.get(),
-                  overrides: engineSettings.getOverrides(),
-                  defaults: engineSettings.getDefaults(),
-                  path: engineSettings.filePath,
-                  error: engineSettings.getLastError()
-                }
-              })
-            );
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: engineSettings.snapshot() }));
           } else if (method === "settings.update") {
-            const settings = engineSettings.update(params.patch);
-            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { settings, overrides: engineSettings.getOverrides() } }));
+            if (params.replace !== undefined && typeof params.replace !== "boolean") throw new Error("replace 必须是布尔值");
+            if (params.replace === true) engineSettings.replace(params.patch);
+            else engineSettings.update(params.patch);
+            const { settings, overrides, error } = engineSettings.snapshot();
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { settings, overrides, error } }));
           } else if (method === "settings.reset") {
-            const settings = engineSettings.reset(params.scope ? String(params.scope) : undefined);
-            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { settings, overrides: engineSettings.getOverrides() } }));
+            if (params.scope !== undefined && typeof params.scope !== "string") throw new Error("scope 必须是设置分组名");
+            engineSettings.reset(typeof params.scope === "string" ? params.scope : undefined);
+            const { settings, overrides, error } = engineSettings.snapshot();
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { settings, overrides, error } }));
           } else if (method === "settings.export") {
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: engineSettings.export() }));
           } else if (method === "experts.list") {
@@ -2521,7 +2692,7 @@ export class DaemonControlHub {
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: snap }));
             this.broadcast({ type: "models.updated" });
           } else if (method === "chat.send") {
-            await this.acceptChatTurn(ws, id, ChatSendInputSchema.parse(params));
+            await new TurnTiming().run(() => this.acceptChatTurn(ws, id, ChatSendInputSchema.parse(params)));
           } else if (method === "chat.cancel") {
             const chat = this.activeChats.get(String(params.chatId));
             const owned = chat?.owner === ws;
@@ -2531,7 +2702,7 @@ export class DaemonControlHub {
             const limit = Number(params.limit || 100);
             const botId = typeof params.botId === "string" && params.botId ? params.botId : null;
             let sessions = params.archived ? daemonDb.listArchivedChatSessions(limit, botId) : daemonDb.listChatSessions(limit, botId);
-            if (params.archived && this.remotePairingIds.has(ws)) {
+            if (this.remotePairingIds.has(ws)) {
               sessions = sessions.map(({ botName: _botName, projectPath: _projectPath, ...session }) => session);
             }
             ws.send(
@@ -2571,7 +2742,10 @@ export class DaemonControlHub {
               ],
               task: taskId ? this.chatTaskView(taskId, waiting) : undefined
             }));
-            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { sessionId, messages } }));
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: {
+              sessionId, messages,
+              ...(!this.remotePairingIds.has(ws) ? { projectPath: session.projectPath } : {})
+            } }));
           } else if (method === "chat.renameSession") {
             const title = String(params.title || "").trim();
             if (!title) throw new Error("会话标题不能为空");
@@ -2586,6 +2760,7 @@ export class DaemonControlHub {
             if (existing && !existing.groupId) historySync.recordConversationDelete(sessionId, existing.createdAt);
             const botId = existing?.botId;
             const ok = daemonDb.deleteChatSession(sessionId);
+            if (ok) modelPool.clearContextSummaries();
             if (ok && botId) this.emit({ type: "chat.session.updated", botId, sessionId });
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { deleted: ok } }));
           } else if (method === "chat.recallMessage") {
@@ -2595,12 +2770,80 @@ export class DaemonControlHub {
               throw new Error("缺少合法的 sessionId 或 messageId");
             }
             const existing = daemonDb.getChatSession(sessionId);
+            if (params.forEdit === true) {
+              if (!existing) throw new Error("会话不存在");
+              this.chatSessionForTurn(sessionId, existing.botId ?? undefined);
+              const bot = existing.botId ? daemonDb.getBot(existing.botId) : undefined;
+              if (existing.botId && !bot?.enabled) throw new Error("Bot 已暂停或不存在，未改动原对话");
+              if (existing.projectPath && bot?.project_path && path.resolve(bot.project_path) !== existing.projectPath) {
+                throw new Error("Bot 已切换所属项目，请新建会话，原对话未改动");
+              }
+            }
             const deleted = daemonDb.recallChatMessagesFrom(sessionId, messageId);
             if (deleted > 0) {
+              modelPool.clearContextSummaries();
               historySync.poke();
               if (existing?.botId) this.emit({ type: "chat.session.updated", botId: existing.botId, sessionId });
             }
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { sessionId, messageId, deleted } }));
+          } else if (method.startsWith("project.conversations.")) {
+            // This contains full transcript bodies, including opted-in project
+            // information. Never expose it on WS/relay to remote paired clients.
+            if (!(ws instanceof StdioClient) || this.remotePairingIds.has(ws)) {
+              throw new Error("项目对话备份仅在本机桌面端可用");
+            }
+            const input = z.object({
+              projectPath: z.string().trim().min(1).max(4096),
+              archive: z.unknown().optional(),
+              confirmationToken: z.string().max(100).optional(),
+              id: z.string().min(1).max(128).optional(),
+              before: z.number().int().positive().safe().optional(),
+              limit: z.number().int().min(1).max(100).optional()
+            }).parse(params);
+            if (!path.isAbsolute(input.projectPath)) throw new Error("必须选择已登记的本机项目");
+            const projectPath = path.resolve(input.projectPath);
+            const project = daemonDb.getProject(projectPath);
+            if (!project) throw new Error("目标项目未登记或已移除");
+            const count = (archive: ReturnType<typeof parseProjectConversationArchive>) => ({
+              conversationCount: archive.conversations.length,
+              messageCount: archive.conversations.reduce((total, conversation) => total + conversation.messages.length, 0)
+            });
+            let result: unknown;
+            switch (method) {
+              case "project.conversations.export": {
+                const archive = exportProjectConversations(projectPath);
+                result = { archive, ...count(archive) };
+                break;
+              }
+              case "project.conversations.preview": {
+                const archive = parseProjectConversationArchive(input.archive);
+                result = {
+                  projectName: archive.projectName, destinationName: project.name, ...count(archive),
+                  ...inspectProjectConversations(projectPath, archive),
+                  confirmationToken: this.archiveToken(projectPath, archive, Date.now() + 600_000)
+                };
+                break;
+              }
+              case "project.conversations.import": {
+                const archive = parseProjectConversationArchive(input.archive);
+                this.requireArchivePreview(projectPath, archive, input.confirmationToken);
+                result = importProjectConversations(projectPath, archive);
+                // Imported records are inert, read-only snapshots, not live
+                // chat/session history. No historySync or Agent dispatch here.
+                break;
+              }
+              case "project.conversations.list":
+                result = listImportedProjectConversations(projectPath, input.limit, input.before);
+                break;
+              case "project.conversations.read":
+                result = readImportedProjectConversation(projectPath, input.id ?? "");
+                if (!result) throw new Error("此项目不存在该对话快照");
+                break;
+              case "project.conversations.delete":
+                result = { deleted: deleteImportedProjectConversation(projectPath, input.id ?? "") };
+                break;
+            }
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result }));
           } else if (method === "project.add") {
             const projectPath = path.resolve(String(params.path || "").trim());
             if (!projectPath || !fs.existsSync(projectPath) || !fs.statSync(projectPath).isDirectory()) {
@@ -2964,31 +3207,54 @@ export class DaemonControlHub {
             });
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result }));
           } else if (method === "memory.list") {
-            const projectPath = params.projectPath ? path.resolve(String(params.projectPath)) : undefined;
-            const botId = params.botId ? String(params.botId) : undefined;
-            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: daemonDb.listMemories(projectPath, botId) }));
+            const list = z.object({
+              projectPath: z.string().trim().min(1).max(4096).optional(),
+              botId: z.string().trim().min(1).max(128).optional()
+            }).parse(params);
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: daemonDb.listMemories(
+              list.projectPath ? path.resolve(list.projectPath) : undefined, list.botId
+            ) }));
           } else if (method === "memory.add") {
-            const content = String(params.content || "").trim();
-            if (!content) throw new Error("记忆内容不能为空");
-            const scope = params.scope === "project" ? "project" : params.scope === "bot" ? "bot" : "global";
-            const projectPath = scope === "project" ? path.resolve(String(params.projectPath || "").trim()) : null;
-            if (scope === "project" && !projectPath) throw new Error("项目级记忆必须指定 projectPath");
-            const botId = scope === "bot" ? String(params.botId || "").trim() : null;
-            if (scope === "bot" && !daemonDb.getBot(botId!)) throw new Error("机器人级记忆必须指定存在的 botId");
-            const memId = `mem_${randomUUID().slice(0, 8)}`;
-            daemonDb.addMemory({ id: memId, scope, projectPath, botId, content: content.slice(0, 500) });
-            this.broadcast({ type: "memory.updated" });
-            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { id: memId, scope, projectPath, botId, content, createdAt: Date.now(), updatedAt: Date.now() } }));
+            const input = z.object({
+              content: z.string().trim().min(1).max(500),
+              scope: z.enum(["global", "project", "bot"]).default("global"),
+              projectPath: z.string().trim().min(1).max(4096).nullable().optional(),
+              botId: z.string().trim().min(1).max(128).nullable().optional(),
+              pinned: z.boolean().optional()
+            }).parse(params);
+            if (input.scope === "project" && !input.projectPath) throw new Error("项目级记忆必须指定 projectPath");
+            if (input.scope === "bot" && (!input.botId || !daemonDb.getBot(input.botId))) {
+              throw new Error("机器人级记忆必须指定存在的 botId");
+            }
+            if ((input.scope !== "project" && input.projectPath) || (input.scope !== "bot" && input.botId)) {
+              throw new Error("记忆的项目或 Bot 标识与所选作用域不符");
+            }
+            assertNoSecretInMemory(input.content);
+            const row = daemonDb.addMemory({
+              id: `mem_${randomUUID()}`,
+              scope: input.scope,
+              projectPath: input.scope === "project" ? path.resolve(input.projectPath!) : null,
+              botId: input.scope === "bot" ? input.botId : null,
+              content: input.content,
+              pinned: input.pinned
+            });
+            this.emit({ type: "memory.updated" });
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: row }));
           } else if (method === "memory.update") {
-            const content = String(params.content || "").trim();
-            if (!content) throw new Error("记忆内容不能为空");
-            const ok = daemonDb.updateMemory(String(params.id || ""), content.slice(0, 500));
-            if (!ok) throw new Error("记忆条目不存在");
-            this.broadcast({ type: "memory.updated" });
+            const { id: memoryId, ...changes } = z.object({
+              id: z.string().trim().min(1).max(128),
+              content: z.string().trim().min(1).max(500).optional(),
+              pinned: z.boolean().optional()
+            }).parse(params);
+            if (changes.content === undefined && changes.pinned === undefined) throw new Error("未提供记忆修改内容");
+            if (changes.content !== undefined) assertNoSecretInMemory(changes.content);
+            if (!daemonDb.updateMemory(memoryId, changes)) throw new Error("记忆条目不存在");
+            this.emit({ type: "memory.updated" });
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { updated: true } }));
           } else if (method === "memory.delete") {
-            const ok = daemonDb.deleteMemory(String(params.id || ""));
-            if (ok) this.broadcast({ type: "memory.updated" });
+            const { id: memoryId } = z.object({ id: z.string().trim().min(1).max(128) }).parse(params);
+            const ok = daemonDb.deleteMemory(memoryId);
+            if (ok) this.emit({ type: "memory.updated" });
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { deleted: ok } }));
           } else if (method === "bot.create") {
             const template = findBotTemplate(params.templateId ? String(params.templateId) : null);
@@ -3014,6 +3280,7 @@ export class DaemonControlHub {
               expertId,
               persona: personaText,
               preferredModelId: params.preferredModelId ? String(params.preferredModelId) : null,
+              reasoningEffort: ReasoningEffortSchema.optional().parse(params.reasoningEffort),
               directory,
               projectPath: this.validateBotProject(params.projectPath),
               enabled: params.enabled !== false,
@@ -3092,6 +3359,7 @@ export class DaemonControlHub {
             if (!daemonDb.getBot(botId)) throw new Error(`机器人不存在: ${botId}`);
             const patch: {
               name?: string; avatar?: string; expertId?: string; persona?: string; preferredModelId?: string | null;
+              reasoningEffort?: ReasoningEffort;
               projectPath?: string | null; enabled?: boolean; approvalMode?: "manual" | "policy";
             } = {};
             if (params.name !== undefined) {
@@ -3107,6 +3375,7 @@ export class DaemonControlHub {
             }
             if (params.persona !== undefined) patch.persona = String(params.persona).slice(0, 2000);
             if (params.preferredModelId !== undefined) patch.preferredModelId = params.preferredModelId ? String(params.preferredModelId) : null;
+            if (params.reasoningEffort !== undefined) patch.reasoningEffort = ReasoningEffortSchema.parse(params.reasoningEffort);
             if (params.projectPath !== undefined) {
               patch.projectPath = params.projectPath ? path.resolve(String(params.projectPath)) : null;
               if (patch.projectPath && (!fs.existsSync(patch.projectPath) || !fs.statSync(patch.projectPath).isDirectory())) {
@@ -3137,6 +3406,7 @@ export class DaemonControlHub {
             if (activeAutomation) throw new Error("该 Bot 仍有运行中的任务，请先取消运行后再删除");
             const affected = daemonDb.listGroups().filter((g) => g.memberIds.includes(botId)).map((g) => g.id);
             const ok = daemonDb.deleteBot(botId);
+            if (ok) modelPool.clearContextSummaries();
             if (ok) {
               this.emit({ type: "bot.updated", botId });
               for (const groupId of affected) this.emit({ type: "group.updated", groupId });
@@ -3360,6 +3630,7 @@ export class DaemonControlHub {
               if (daemonDb.getChatSession(chat.sessionId)?.groupId === groupId) chat.controller.abort();
             }
             const ok = daemonDb.deleteGroup(groupId);
+            if (ok) modelPool.clearContextSummaries();
             if (ok) this.emit({ type: "group.updated", groupId });
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { deleted: ok } }));
           } else if (method === "group.list") {
@@ -3468,12 +3739,22 @@ export class DaemonControlHub {
             const content = String(params.content || "").trim();
             if (!content) throw new Error("消息内容不能为空");
             const mode: "chat" | "task" | "board" = params.mode === "chat" ? "chat" : params.mode === "board" ? "board" : "task";
-            if (mode === "board" && daemonDb.listGroupBoardTasks(groupId).length === 0) {
-              throw new Error("任务板还没有任务，请先在任务板发布任务");
+            const replyToId = typeof params.replyToId === "number" && Number.isSafeInteger(params.replyToId)
+              ? params.replyToId : null;
+            const skillIds = this.parseSkillIds(params.skillIds);
+            const requestId = params.requestId === undefined ? undefined
+              : z.string().min(1).max(128).regex(/^[a-zA-Z0-9_-]+$/).parse(params.requestId);
+            const requestHash = requestId
+              ? createHash("sha256").update(JSON.stringify([mode, content, replyToId, skillIds])).digest("hex")
+              : undefined;
+            if (requestId && requestHash) {
+              const replay = daemonDb.replayGroupSend(groupId, requestId, requestHash);
+              if (replay) {
+                ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: replay }));
+                return;
+              }
             }
-            const replyToId = typeof params.replyToId === "number" && Number.isFinite(params.replyToId)
-              ? params.replyToId
-              : null;
+
             const replyTarget = replyToId
               ? daemonDb.getGroupMessages(groupId, 300).find((m) => m.id === replyToId) ?? null
               : null;
@@ -3481,16 +3762,24 @@ export class DaemonControlHub {
               .listGroupMembers(groupId)
               .map((id) => daemonDb.getBot(id))
               .filter((b): b is BotRow => Boolean(b));
-            if (bots.length === 0) throw new Error("群内还没有机器人，请先添加成员");
-            // @ 路由：支持 @all/@全体 唤醒全员；显式 @ 某些机器人则定向接力；无 @ 默认全员参与
-            const mentionAll = /(?:^|[^a-zA-Z0-9_.+@-])@(?:all|全体成员|全体)(?![\p{L}\p{N}_])/iu.test(content);
-            const names = bots.map((bot) => bot.name).sort((a, b) => b.length - a.length);
-            const pattern = names.map((name) => name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
-            const mentions = pattern
-              ? new Set([...content.matchAll(new RegExp(`(?:^|[^a-zA-Z0-9_.+@-])@(${pattern})(?![\\p{L}\\p{N}_])`, "gu"))].map((match) => match[1]))
-              : new Set<string>();
-            const targets = bots.filter((bot) => bot.enabled && (mentionAll || !mentions.size || mentions.has(bot.name)));
-            if (targets.length === 0) throw new Error("这条消息的 Bot 已暂停，请先启用");
+            if (bots.length === 0) throw new Error("群聊不存在可派发的成员，请先添加 Bot");
+            const openCount = mode === "board"
+              ? daemonDb.listGroupBoardTasks(groupId).filter((task) => task.status === "open").length
+              : 0;
+            if (mode === "board" && openCount === 0) {
+              throw new Error("没有待认领任务；已有任务可能正在执行或等待审批");
+            }
+            const boardSlots = mode === "board"
+              ? Math.min(MAX_BOARD_AUTO_DISPATCH_BOTS, openCount - this.boardClaimingBotIds(groupId).size)
+              : undefined;
+            const targets = routeGroupTargets(bots, content, mode, {
+              replyBotId: replyTarget?.botId ?? undefined,
+              boardSlots,
+              busyIds: mode === "board" ? this.busyGroupBotIds(groupId) : undefined
+            });
+            if (targets.length === 0) throw new Error(mode === "board"
+              ? "待认领任务已有 Bot 处理，或指定 Bot 正在忙"
+              : "这条消息的 Bot 已暂停，请先启用");
 
             const replyAuthor = replyTarget
               ? replyTarget.sender === "user"
@@ -3500,8 +3789,8 @@ export class DaemonControlHub {
             const replySnippet = replyTarget
               ? (typeof replyTarget.meta?.result === "string" ? replyTarget.meta.result : replyTarget.content).slice(0, 180)
               : null;
-            const userMeta: Record<string, unknown> = { mode };
-            const skillIds = this.parseSkillIds(params.skillIds);
+            const intent: GroupSendResult["intent"] = mode === "chat" ? "discussion" : mode === "board" ? "board" : "direct";
+            const userMeta: Record<string, unknown> = { mode, intent, ...(requestHash ? { requestHash } : {}) };
             const summonedSkills = buildSummonedSkillsPrompt(
               skillIds,
               this.localSkillScanOptions({ workspacePath: group.project_path })
@@ -3514,6 +3803,7 @@ export class DaemonControlHub {
             }
             const userMsg = daemonDb.appendGroupMessage({
               groupId,
+              requestId,
               sender: "user",
               botId: null,
               kind: "text",
@@ -3524,7 +3814,7 @@ export class DaemonControlHub {
             this.emit({ type: "group.message", groupId, message: userMsg });
 
             if (mode === "chat") {
-              // 轻量讨论模式：顺序调用目标 Bot 的模型发言，后发言者可看到前一位刚发表的观点
+              // 显式提及多位成员时才并发讨论，不建立工作树。
               const dispatches = targets.map((bot) => ({
                 botId: bot.id,
                 botName: bot.name,
@@ -3532,7 +3822,9 @@ export class DaemonControlHub {
                 taskId: "",
                 status: "running"
               }));
-              ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { groupId, messageId: userMsg.id, mode: "chat", dispatches } }));
+              const result: GroupSendResult = { groupId, messageId: userMsg.id, mode, intent, dispatches };
+              if (requestId) daemonDb.saveGroupSendResult(result);
+              ws.send(JSON.stringify({ jsonrpc: "2.0", id, result }));
               void this.runGroupChatDiscussion({
                 groupId,
                 projectPath: group.project_path,
@@ -3550,6 +3842,7 @@ export class DaemonControlHub {
                 mode,
                 targets,
                 members: bots,
+                sourceMessageId: userMsg.id,
                 skillPrompt: summonedSkills.prompt,
                 quoteBlock: replyTarget && replySnippet ? `【用户引用了 ${replyAuthor} 的消息】\n${replySnippet}` : ""
               });
@@ -3572,7 +3865,9 @@ export class DaemonControlHub {
                 });
                 this.emit({ type: "group.message", groupId, message: batchMsg });
               }
-              ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { groupId, messageId: userMsg.id, mode, dispatches } }));
+              const result: GroupSendResult = { groupId, messageId: userMsg.id, mode, intent, dispatches };
+              if (requestId) daemonDb.saveGroupSendResult(result);
+              ws.send(JSON.stringify({ jsonrpc: "2.0", id, result }));
             }
           } else if (method === "worker.list") {
             const workers = daemonDb
@@ -3838,7 +4133,11 @@ export class DaemonControlHub {
             if (!run) throw new Error("Run 不存在");
             const spec = String(params.spec || "").trim();
             if (!spec) throw new Error("任务指令不能为空");
-            const deps = Array.isArray(params.deps) ? params.deps.map(String) : [];
+            const deps = params.deps === undefined ? [] : parseRunDeps(JSON.stringify(params.deps));
+            if (!deps || deps.length > 32) throw new Error("依赖必须是有效的任务列表（最多 32 项）");
+            const retryOf = params.retryOf ? String(params.retryOf) : null;
+            if (retryOf && daemonDb.getRunTask(retryOf)?.run_id !== run.id) throw new Error("重试任务不存在或不属于该 Run");
+            if (run.status === "cancelled") throw new Error("已取消的 Run 不能添加任务");
             for (const dep of deps) {
               const depRow = daemonDb.getRunTask(dep);
               if (!depRow || depRow.run_id !== run.id) throw new Error(`依赖任务不存在或不属于该 Run: ${dep}`);
@@ -3851,8 +4150,12 @@ export class DaemonControlHub {
               deps,
               expertId: params.expertId ? String(params.expertId) : null,
               preferredModelId: params.preferredModelId ? String(params.preferredModelId) : null,
-              retryOf: params.retryOf ? String(params.retryOf) : null
+              retryOf
             });
+            if (run.status !== "active") {
+              daemonDb.setRunStatus(run.id, "active");
+              this.emit({ type: "run.updated", runId: run.id, status: "active" });
+            }
             this.emitRunTaskUpdate(daemonDb.getRunTask(runTaskId)!);
             await this.pumpRun(run.id);
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: this.runTaskView(daemonDb.getRunTask(runTaskId)!) }));
@@ -3868,14 +4171,22 @@ export class DaemonControlHub {
             const runTask = daemonDb.getRunTask(String(params.id || ""));
             if (!runTask) throw new Error("Run 任务不存在");
             const status = params.status ? String(params.status) : undefined;
-            if (status && !["pending", "ready", "dispatched", "completed", "failed", "blocked"].includes(status)) {
+            if (status && !["pending", "ready", "completed", "failed", "blocked"].includes(status)) {
               throw new Error(`非法状态: ${status}`);
             }
+            if (status && runTask.status === "dispatched") throw new Error("先停止或等待当前 worker 结算，不可绕过正在执行的任务");
+            if (status && daemonDb.getRun(runTask.run_id)?.status === "cancelled") throw new Error("该 Run 已取消");
+            const retry = status === "pending" || status === "ready";
             daemonDb.updateRunTask(runTask.id, {
-              status,
+              status: retry ? "pending" : status,
+              ...(retry ? { workerId: null, taskId: null } : {}),
               note: params.note !== undefined ? (params.note ? String(params.note) : null) : undefined,
-              result: params.result !== undefined ? (params.result ? String(params.result) : null) : undefined
+              result: retry ? null : params.result !== undefined ? (params.result ? String(params.result) : null) : undefined
             });
+            if ((retry || status === "completed") && daemonDb.getRun(runTask.run_id)?.status !== "active") {
+              daemonDb.setRunStatus(runTask.run_id, "active");
+              this.emit({ type: "run.updated", runId: runTask.run_id, status: "active" });
+            }
             this.emitRunTaskUpdate(daemonDb.getRunTask(runTask.id)!);
             await this.pumpRun(runTask.run_id);
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: this.runTaskView(daemonDb.getRunTask(runTask.id)!) }));
@@ -3933,6 +4244,7 @@ export class DaemonControlHub {
             // 桌面端登录云账号后把会话交给本机引擎：云网关官方模型随之可用（无需设备接入凭证）
             historySync.beforeCloudSessionChange();
             cloudSession.set(String(params.cloudUrl ?? ""), params.session ?? null);
+            modelPool.clearContextSummaries();
             historySync.onCloudSessionChanged();
             await modelPool.syncCloudModels();
             // 账号变化会影响远程操作：换号后旧配对作废并按新账号重连
@@ -3949,47 +4261,19 @@ export class DaemonControlHub {
               this.broadcast({ type: "models.updated" });
             }
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { accessToken, status: cloudSession.status() } }));
-          } else if (method === "history.scan") {
-            // 设置页「导入」：扫描 Claude Code / Cursor 的本地会话历史（只读）
-            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: scanExternalSessions() }));
-          } else if (method === "history.import") {
-            const tool = String(params.tool || "") as ExternalTool;
-            const result = importExternalSession(tool, String(params.id || ""));
-            historySync.poke();
-            this.broadcast({ type: "chat.imported", sessionId: result.sessionId });
+          } else if (method.startsWith("migration.") || method === "history.scan" || method === "history.import") {
+            if (!(ws instanceof StdioClient) || this.remotePairingIds.has(ws)) {
+              throw new Error("编辑器迁移仅在本机桌面端可用");
+            }
+            const result = await this.editorMigration.request(method, params, (event) => {
+              // Project names/paths from this private operation never go into the relay or persistent events.
+              ws.send(JSON.stringify({ jsonrpc: "2.0", method: "daemon.event", params: event }));
+            });
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result }));
           } else if (method === "history.syncStatus") {
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: historySync.getStatus() }));
           } else if (method === "history.syncNow") {
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: historySync.syncNow() }));
-          } else if (method === "migration.scan") {
-            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: scanExternalApps() }));
-          } else if (method === "migration.import") {
-            const rawItems = Array.isArray(params.items)
-              ? (params.items as MigrationImportItem[])
-              : params.app
-                ? [params as unknown as MigrationImportItem]
-                : [];
-            const result = importFromExternalApps(rawItems, {
-              onProjectAdded: (projectPath, name) => this.broadcast({ type: "project.added", path: projectPath, name })
-            });
-            if (result.importedSessions > 0) {
-              this.broadcast({ type: "chat.imported", sessionId: "batch" });
-            }
-            if (result.importedSkills > 0) {
-              try {
-                const scan = await this.pluginScanner.scan({
-                  projectPaths: daemonDb.listProjects().map((p) => p.path)
-                });
-                this.pluginCenter.ingestScan(scan);
-                this.pluginRuntimeReady = pluginRuntime.sync();
-                await this.pluginRuntimeReady;
-                this.broadcast({ type: "pluginV2.changed", scanId: scan.scanId, phase: "scan-finished", status: "completed" });
-              } catch {
-                /* 技能已落盘，后续扫描仍可发现 */
-              }
-            }
-            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result }));
           } else if (method === "remote.status") {
             // 设置页「连接 → 远程操作」：开关 / 中继连接态 / 已配对设备
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: await remoteManager.status() }));
@@ -4414,7 +4698,7 @@ export class DaemonControlHub {
             const modelChoice = params.modelChoice === undefined ? undefined : TaskModelChoiceSchema.parse(params.modelChoice);
             const modelSelection: TaskModelSelection | undefined =
               summonedBot && summonedBot.preferred_model_id && (!modelChoice || modelChoice.mode === "auto") && !params.preferredModelId
-                ? modelPool.selectBotModel(summonedBot.preferred_model_id)
+                ? modelPool.selectBotModel(summonedBot.preferred_model_id, summonedBot.reasoning_effort)
                 : modelChoice
                   ? await modelPool.selectTaskModel(modelChoice, requireAttachments(attachmentIds).some(isImageAttachment))
                   : params.preferredModelId
@@ -4436,13 +4720,12 @@ export class DaemonControlHub {
               }
               extraRoots.push(resolved);
             }
-            const memory = buildMemoryContext(projectPath);
-            const directives = buildDirectives();
+            // DAG planner / executor each inject global directives once as system context.
             const summonedSkills = buildSummonedSkillsPrompt(
               skillIds,
               this.localSkillScanOptions({ workspacePath: projectPath, bot: summonedBot })
             );
-            const effectivePrompt = [memory, directives, summonedSkills.prompt, `【任务指令】${prompt}`].filter(Boolean).join("\n\n");
+            const effectivePrompt = [summonedSkills.prompt, `【任务指令】${prompt}`].filter(Boolean).join("\n\n");
             for (const root of [projectPath, ...extraRoots]) {
               if (!daemonDb.listProjects().some((p) => p.path === root)) {
                 const name = path.basename(root);
@@ -4452,7 +4735,7 @@ export class DaemonControlHub {
             }
 
             // 计划批准任务的工作树延迟到批准后创建；普通任务保持原有“先建工作树再落任务”行为。
-            const requirePlanApproval = params.requirePlanApproval === true;
+            const requirePlanApproval = params.requirePlanApproval === true || summonedBot?.approval_mode === "manual";
             let worktree: WorktreeInfo | null = null;
             if (isolation === "worktree" && !requirePlanApproval) {
               worktree = createWorktree(workspace, taskId);
@@ -4471,7 +4754,7 @@ export class DaemonControlHub {
               attachmentIds,
               expertId,
               botId: summonedBot?.id,
-              requirePlanApproval: params.requirePlanApproval === true,
+              requirePlanApproval,
               execution: { prompt: effectivePrompt, rawPrompt: prompt, turnIntent: resolveTurnIntent(prompt, summonedSkills.prompt), expertId, attachmentIds, modelChoice, modelSelection, disableDocumentOutput: this.remotePairingIds.has(ws) }
             });
             daemonDb.appendTaskTranscript({ taskId, round: 1, role: "user", content: prompt });
@@ -4484,7 +4767,11 @@ export class DaemonControlHub {
                 baseRef: worktree.baseRef
               });
             }
-            const status = this.launchTask(taskId, effectivePrompt, worktree?.worktreePath ?? workspace, expertId, modelSelection, 1, attachmentIds, extraRoots);
+            const status = this.launchTask(taskId, effectivePrompt, worktree?.worktreePath ?? workspace, expertId, modelSelection, 1, attachmentIds, extraRoots, {
+              remember: ws instanceof StdioClient && !this.remotePairingIds.has(ws) && typeof params.workspace === "string"
+                && Boolean(params.workspace.trim()) && !attachmentIds.length && memoryCaptureEnabled()
+                ? { round: 1, text: prompt } : undefined
+            });
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: {
               taskId, status, isolation, branch: worktree?.branch, modelChoice,
               modelName: modelSelection?.displayName, modelSource: modelSelection?.source
@@ -4535,8 +4822,14 @@ export class DaemonControlHub {
               this.localSkillScanOptions({ workspacePath: path.resolve(task.workspacePath), bot: summonedBot })
             );
             const summonedBotBlock = summonedBot && summonedBot.id !== task.botId
-              ? loadBotPrompt(summonedBot, { projectPath: path.resolve(task.workspacePath) })
+              ? loadBotPrompt(summonedBot, { projectPath: path.resolve(task.workspacePath), includeMemory: false })
               : "";
+            const choice = params.modelChoice !== undefined ? TaskModelChoiceSchema.parse(params.modelChoice) : undefined;
+            const override: TaskModelSelection | undefined = !choice && params.preferredModelId
+              ? { preferredModelId: String(params.preferredModelId), strict: Boolean(params.strict) }
+              : summonedBot?.preferred_model_id && choice?.mode !== "manual" && !params.preferredModelId
+                ? modelPool.selectBotModel(summonedBot.preferred_model_id, summonedBot.reasoning_effort)
+                : undefined;
             if (active) {
               const followUpMode = engineSettings.get().followUp.mode;
               if (followUpMode === "interrupt") {
@@ -4544,13 +4837,14 @@ export class DaemonControlHub {
               }
               const expertId = params.expertId ? String(params.expertId) : summonedBot?.expert_id ?? undefined;
               const attachmentIds = followUpAttachmentIds;
-              const modelChoice = params.modelChoice !== undefined ? TaskModelChoiceSchema.parse(params.modelChoice) : undefined;
               const queued = daemonDb.enqueueFollowUp(taskId, {
-                prompt, expertId, attachmentIds, modelChoice,
-                context: summonedBotBlock || summonedSkills.prompt || this.remotePairingIds.has(ws)
-                  ? { botPrompt: summonedBotBlock, skillPrompt: summonedSkills.prompt, disableDocumentOutput: this.remotePairingIds.has(ws) } : undefined
+                prompt, expertId, attachmentIds, modelChoice: choice,
+                context: summonedBotBlock || summonedSkills.prompt || this.remotePairingIds.has(ws) || override
+                  ? { botPrompt: summonedBotBlock, skillPrompt: summonedSkills.prompt, disableDocumentOutput: this.remotePairingIds.has(ws), modelSelection: override } : undefined
               });
-              const steered = followUpMode === "steer" && Boolean(taskEntry?.started) && attachmentIds.length === 0;
+              // A new model or Bot cannot be applied inside an in-flight generation.
+              const steered = followUpMode === "steer" && Boolean(taskEntry?.started) && attachmentIds.length === 0
+                && !override && choice?.mode !== "manual" && !summonedBotBlock;
               if (steered && taskEntry) {
                 daemonDb.prioritizeQueuedFollowUp(taskId, queued.id);
                 // 对标 Codex 实时引导：优先在工具步之间无损注入当前推理上下文；若本轮无后续工具调用，结束时自动由 queued_followups 接力。
@@ -4573,17 +4867,9 @@ export class DaemonControlHub {
             }
             const expertId = params.expertId ? String(params.expertId) : summonedBot?.expert_id ?? undefined;
             const attachmentIds = followUpAttachmentIds;
-            const modelChoice = params.modelChoice !== undefined
-              ? TaskModelChoiceSchema.parse(params.modelChoice)
-              : params.preferredModelId ? undefined : daemonDb.getTaskRound(taskId, task.round)?.modelChoice;
-            const modelSelection: TaskModelSelection | undefined =
-              summonedBot && summonedBot.preferred_model_id && (!modelChoice || modelChoice.mode === "auto") && !params.preferredModelId
-                ? modelPool.selectBotModel(summonedBot.preferred_model_id)
-                : modelChoice
-                  ? await modelPool.selectTaskModel(modelChoice, requireAttachments(attachmentIds).some(isImageAttachment))
-                  : params.preferredModelId
-                    ? { preferredModelId: String(params.preferredModelId), strict: Boolean(params.strict) }
-                    : undefined;
+            const { modelChoice, modelSelection } = await followUpRoute(
+              daemonDb.getTaskRound(taskId, task.round), attachmentIds, choice, override
+            );
             const { prompt: effectivePrompt, turnIntent } = this.buildFollowUpContext(task, prompt, task.round + 1, {
               botPrompt: summonedBotBlock, skillPrompt: summonedSkills.prompt
             });
@@ -4592,7 +4878,11 @@ export class DaemonControlHub {
             });
             daemonDb.appendTaskTranscript({ taskId, round, role: "user", content: prompt });
             this.broadcast({ type: "task.follow_up", taskId, prompt, round, attachmentIds });
-            const status = this.launchTask(taskId, effectivePrompt, executionRoot, expertId, modelSelection, round, attachmentIds, task.extraRootsJson ? JSON.parse(task.extraRootsJson) as string[] : []);
+            const status = this.launchTask(taskId, effectivePrompt, executionRoot, expertId, modelSelection, round, attachmentIds, task.extraRootsJson ? JSON.parse(task.extraRootsJson) as string[] : [], {
+              remember: ws instanceof StdioClient && !this.remotePairingIds.has(ws) && !task.groupId && !task.workerId && !summonedBot
+                && !attachmentIds.length && !task.untrustedEvent && memoryCaptureEnabled()
+                ? { round, text: prompt } : undefined
+            });
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: {
               taskId, round, status, modelChoice, modelName: modelSelection?.displayName, modelSource: modelSelection?.source
             } }));
@@ -4635,9 +4925,7 @@ export class DaemonControlHub {
             const expertId = params.expertId ? String(params.expertId) : previous.expertId;
             const { prompt: effectivePrompt, turnIntent } = round === 1
               ? {
-                  prompt: [
-                    buildMemoryContext(path.resolve(task.workspacePath)), buildDirectives(), `【任务指令】${prompt}`
-                  ].filter(Boolean).join("\n\n"),
+                  prompt: `【任务指令】${prompt}`,
                   turnIntent: resolveTurnIntent(prompt, "")
                 }
               : this.buildFollowUpContext(task, prompt, round);
@@ -4731,7 +5019,7 @@ export class DaemonControlHub {
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: res }));
           } else if (method === "worktree.list") {
             const repoRoot = repoRootOf(String(params.cwd || ""));
-            const tasks = [...daemonDb.listTasks(500), ...daemonDb.listArchivedTasks(500)] as TaskRow[];
+            const tasks = daemonDb.listTaskWorktrees();
             const real = (target: string) => {
               try {
                 return fs.realpathSync(target);
@@ -4815,7 +5103,10 @@ export class DaemonControlHub {
             const priority = Math.max(0, Math.min(10, Number(params.priority ?? 0) || 0));
             const claimMode = params.claimMode === "manual" ? "manual" : "auto";
             const expertId = params.expertId ? String(params.expertId) : undefined;
-            daemonDb.createTask({ id: taskId, prompt, workspacePath: workspace, status: "queued", priority, claimMode, expertId });
+            daemonDb.createTask({
+              id: taskId, prompt, workspacePath: workspace, status: "queued", priority, claimMode, expertId,
+              ...(this.remotePairingIds.has(ws) ? { execution: { prompt, rawPrompt: prompt, attachmentIds: [], expertId, disableDocumentOutput: true } } : {})
+            });
             this.broadcast({ type: "task.enqueued", taskId, prompt, priority, claimMode });
             this.pumpQueue();
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { taskId, status: "queued", priority, claimMode } }));
@@ -4883,6 +5174,7 @@ export class DaemonControlHub {
         setTimeout(
           () =>
             void modelPool.syncOfficialModels().then(() => {
+              this.recoverRunDependencies();
               this.pumpQueue();
               // 任务板仍有待认领任务（重启前发布、重启后无人认领）时补一次自动派发
               this.sweepGroupBoardAutoDispatch();
@@ -4908,6 +5200,10 @@ export class DaemonControlHub {
   }
 
   private launchQueuedTask(task: TaskRow) {
+    if (task.workerId && !this.workerCurrentInstruction.has(task.workerId)) {
+      const instruction = daemonDb.getRunningWorkerRound(task.workerId, task.round);
+      if (instruction) this.workerCurrentInstruction.set(task.workerId, instruction.id);
+    }
     const execution = daemonDb.getTaskRound(task.id, task.round);
     return this.launchTask(
       task.id, execution?.prompt ?? task.prompt, task.worktreePath ?? task.workspacePath,
@@ -4952,7 +5248,7 @@ export class DaemonControlHub {
       expertId: params.expertId,
       // 子任务不得降低父 Bot 的安全边界：继承 Bot 身份、人工审批要求与不可信事件标记。
       ...inheritedTaskSecurity(parent),
-      execution: execution?.modelChoice ? {
+      execution: execution?.modelChoice || execution?.modelSelection ? {
         prompt: params.prompt, expertId: params.expertId, attachmentIds: [],
         modelChoice: execution.modelChoice, modelSelection: execution.modelSelection
       } : undefined
@@ -5045,10 +5341,11 @@ export class DaemonControlHub {
     round = 1,
     attachmentIds: string[] = [],
     extraRoots: string[] = [],
-    options?: { bypassQueue?: boolean }
+    options?: { bypassQueue?: boolean; remember?: { round: number; text: string } }
   ): "queued" | "accepted" {
     const controller = new AbortController();
-    this.activeTasks.set(taskId, { controller, started: false });
+    const trace = new TurnTiming();
+    this.activeTasks.set(taskId, { controller, started: false, remember: options?.remember });
     const bypassQueue = options?.bypassQueue === true;
     const willQueue = !bypassQueue && this.taskSemaphore.available <= 0;
     daemonDb.updateTaskStatus(taskId, willQueue ? "queued" : "running");
@@ -5070,6 +5367,7 @@ export class DaemonControlHub {
         }
         return;
       }
+      trace.mark("queueMs");
       entry.started = true;
       daemonDb.updateTaskStatus(taskId, "running");
       this.broadcast({ type: "task.started", taskId });
@@ -5085,8 +5383,10 @@ export class DaemonControlHub {
       }
       const deferPreparation = Boolean(taskRecord?.requirePlanApproval);
       const prepareEnvironment = (cwd: string) => {
+        controller.signal.throwIfAborted();
+        entry.preparationStarted = true;
         // 项目初始化脚本（设置页「环境」）：失败 / 超时直接让任务失败，避免在环境没就绪时继续执行
-        const env = runProjectEnv(cwd);
+        const env = runProjectEnv(cwd, taskRecord?.workspacePath);
         if (!env.ok) {
           throw new Error(`项目初始化脚本失败（${env.projectPath}）：${env.reason}\n${env.output}`.trim());
         }
@@ -5133,6 +5433,10 @@ export class DaemonControlHub {
 
       // 图片分析与编排同处一条 Promise 链，失败走统一 catch/finally（终态 + 释放槽位）。
       const run = async () => {
+        controller.signal.throwIfAborted();
+        if (taskRecord?.isolation === "worktree" && !taskRecord.worktreePath && !deferPreparation) {
+          executionRoot = this.materializeTaskWorktree(taskRecord).worktreePath;
+        }
         if (modelSelection?.source === "official") await modelPool.syncOfficialModels();
         if (modelSelection?.displayName) {
           this.broadcast({
@@ -5142,6 +5446,7 @@ export class DaemonControlHub {
           });
         }
         const prepared = await prepare();
+        trace.mark("preparedMs");
         return this.executeTaskWithKernel(
           taskId,
           prepared.prompt,
@@ -5155,11 +5460,14 @@ export class DaemonControlHub {
         );
       };
 
-      return run()
-        .then((result) => this.finishTask(taskId,
-          controller.signal.aborted ? "cancelled" : result === "waiting_input" ? "waiting_input" : "completed"
-        ))
+      return trace.run(run)
+        .then((result) => {
+          const status = controller.signal.aborted ? "cancelled" : result === "waiting_input" ? "waiting_input" : "completed";
+          this.finishTask(taskId, status);
+          this.publishTiming("task", trace, status === "completed" ? "done" : status === "waiting_input" ? "waiting" : "cancelled");
+        })
         .catch((err) => {
+          this.publishTiming("task", trace, controller.signal.aborted ? "cancelled" : "error");
           if (controller.signal.aborted) {
             this.finishTask(taskId, "cancelled");
           } else {
@@ -5318,6 +5626,7 @@ export class DaemonControlHub {
       expertId: row.expert_id,
       persona: row.persona,
       preferredModelId: row.preferred_model_id,
+      reasoningEffort: row.reasoning_effort ?? "default",
       directory: row.directory,
       projectPath: row.project_path,
       enabled: row.enabled !== 0,
@@ -5355,7 +5664,7 @@ export class DaemonControlHub {
     // 图片分析跨轮持久化：把此前轮次的视觉结论放在历史上下文之前，切到新模型/新轮次后仍可引用。
     const vision = buildVisionContext(daemonDb.listTaskVision(task.id), round);
     const prompt = [
-      buildMemoryContext(path.resolve(task.workspacePath)), buildDirectives(), vision,
+      vision,
       current?.botPrompt, current?.skillPrompt, context
     ].filter(Boolean).join("\n\n");
     return { prompt, turnIntent: intent };
@@ -5381,12 +5690,13 @@ export class DaemonControlHub {
 
   /**
    * 清理旧工作树目录（设置页「Worktrees」）：
-   * - 只动「已应用 / 已丢弃 / 任务已不存在」的目录，运行中与未应用的一律跳过；
+   * - 只动有明确归属的已应用 / 已丢弃目录；运行中、仍可继续、无归属一律跳过；
    * - 按任务更新时间保留最近 keep 个，keep = 0 表示不清理；
    * - 只删目录、保留分支，提交仍可通过分支恢复。
    */
   private pruneWorktrees(repoRoot: string, keepOverride?: number): { removed: string[]; skipped: string[] } {
     const keep = keepOverride ?? engineSettings.get().worktrees.keep;
+    if (!Number.isInteger(keep) || keep < 0 || keep > 200) throw new Error("保留数量必须为 0–200 的整数");
     const removed: string[] = [];
     const skipped: string[] = [];
     if (keep <= 0) return { removed, skipped };
@@ -5400,21 +5710,31 @@ export class DaemonControlHub {
         return path.resolve(target);
       }
     };
-    const tasks = [...daemonDb.listTasks(500), ...daemonDb.listArchivedTasks(500)] as TaskRow[];
-    const byPath = new Map(tasks.filter((t) => t.worktreePath).map((t) => [real(t.worktreePath!), t]));
+    const byPath = new Map<string, ReturnType<typeof daemonDb.listTaskWorktrees>>();
+    for (const task of daemonDb.listTaskWorktrees()) {
+      if (!task.worktreePath) continue;
+      const key = real(task.worktreePath);
+      const related = byPath.get(key) ?? [];
+      related.push(task);
+      byPath.set(key, related);
+    }
     const realRoot = real(root);
     const items = listWorktrees(repoRoot)
       .map((item) => ({ ...item, worktreePath: real(item.worktreePath) }))
       .filter((item) => item.worktreePath.startsWith(realRoot + path.sep));
 
     const candidates = items.filter((item) => {
-      const task = byPath.get(item.worktreePath);
-      if (!task) return true;
-      if (task.status === "running" || task.status === "queued") return false;
-      return task.worktreeState === "applied" || task.worktreeState === "discarded";
+      const tasks = byPath.get(item.worktreePath);
+      if (!tasks?.length) return false;
+      return tasks.every((task) =>
+        ["completed", "failed", "cancelled"].includes(task.status) &&
+        !this.activeTasks.has(task.id) && !this.resumingFollowUps.has(task.id) &&
+        (task.worktreeState === "applied" || task.worktreeState === "discarded")
+      );
     });
     candidates.sort(
-      (a, b) => (byPath.get(b.worktreePath)?.updatedAt ?? 0) - (byPath.get(a.worktreePath)?.updatedAt ?? 0)
+      (a, b) => Math.max(...(byPath.get(b.worktreePath) ?? []).map((task) => task.updatedAt)) -
+        Math.max(...(byPath.get(a.worktreePath) ?? []).map((task) => task.updatedAt))
     );
 
     for (const item of items) {
@@ -5431,26 +5751,35 @@ export class DaemonControlHub {
     return { removed, skipped };
   }
 
+  private completeMemoryCapture(capture: () => number) {
+    try {
+      if (capture() > 0) this.emit({ type: "memory.updated" });
+    } catch {
+      // Do not expose candidate text, or convert a persisted answer into an error.
+      console.warn("[Memory] Unable to persist optional memory");
+    }
+  }
+
   private finishTask(taskId: string, status: "completed" | "failed" | "cancelled" | "waiting_input") {
     // post-task 钩子（设置页「钩子」）：只记录结果，不改变任务终态
     const task = daemonDb.getTask(taskId);
-    // worker 任务：先结算本轮指令（指令状态 / worker_done 邮箱 / wait 唤醒）
-    this.settleWorkerRound(taskId, status);
-    if (task) {
+    const active = this.activeTasks.get(taskId);
+    const roundStarted = active?.started === true;
+    if (active?.preparationStarted && task && (task.isolation !== "worktree" || task.worktreePath)) {
       const post = runHooks("post-task", { taskId, cwd: task.worktreePath ?? task.workspacePath });
       if (!post.ok) console.error(`[Hooks] post-task 钩子失败（任务 ${taskId}）: ${post.failure?.reason}`);
     }
     // 停止只打断本轮运行：等待区里的追问不清空，本轮收敛后由 finally 里的 continueQueuedFollowUp 立刻发送。
     // 例外：任务还没真正开跑就被取消（activeTasks 已摘除、没有 finally 接手）时整任务取消，队列随之作废。
     const queuedDecision = decideQueuedFollowUps({
-      roundStarted: this.activeTasks.get(taskId)?.started === true,
+      roundStarted,
       queuedCount: daemonDb.countQueuedFollowUps(taskId)
     });
     if (queuedDecision.discardQueued) daemonDb.clearQueuedFollowUps(taskId);
     const continueNext = queuedDecision.continueNext;
     // worktree 隔离任务：终态时把工作树变更自动提交到任务分支，供变更面板审查与应用
     try {
-      if (status !== "waiting_input" && task?.isolation === "worktree" && task.worktreeState === "active" && task.worktreePath && fs.existsSync(task.worktreePath)) {
+      if (active?.preparationStarted && status !== "waiting_input" && task?.isolation === "worktree" && task.worktreeState === "active" && task.worktreePath && fs.existsSync(task.worktreePath)) {
         const info = this.worktreeInfoOf(task);
         const res = commitWorktreeChanges(info, `myagent(${taskId}): ${task.prompt.slice(0, 60)}`);
         this.broadcast({
@@ -5466,6 +5795,12 @@ export class DaemonControlHub {
       console.error(`[Daemon] 任务 ${taskId} 工作树自动提交失败（不影响任务终态）: ${String(err)}`);
     }
     daemonDb.updateTaskStatus(taskId, status);
+    if (status === "completed" && active?.remember) {
+      const { round, text: rawUserMessage } = active.remember;
+      this.completeMemoryCapture(() => captureTaskMemories({ taskId, round, rawUserMessage }));
+    }
+    // Waiters and downstream work see the persisted result and worktree first.
+    this.settleWorkerRound(taskId, status);
     this.keepAwake.release();
     if (continueNext && status !== "waiting_input") {
       // 状态先落终态（queueTaskFollowUp 要求非 running/queued），后续轮次由 continueQueuedFollowUp 接手
@@ -5473,13 +5808,6 @@ export class DaemonControlHub {
     }
     this.broadcast({ type: "task.finished", taskId, status });
     if (status === "waiting_input") return;
-    // 记忆自动生成（设置页「个性化」）：含 Webhook 等不可信外部事件的任务禁止自动沉淀长期记忆。
-    const hasUntrustedEvent = task?.untrustedEvent === 1;
-    if (status === "completed" && !hasUntrustedEvent) {
-      void maybeGenerateMemories(taskId).then((added) => {
-        if (added > 0) this.broadcast({ type: "memory.updated" });
-      });
-    }
     if (engineSettings.get().notifications.onTaskComplete && status !== "cancelled" && !this.hasOnlineClients()) {
       // 上一行已排除 cancelled，这里只会是 completed 或 failed。
       const label = status === "completed" ? "已完成" : "执行失败";
@@ -5508,10 +5836,9 @@ export class DaemonControlHub {
     this.resumingFollowUps.set(taskId, resuming);
     try {
       const attachmentIds = next.attachmentIds ?? [];
-      const modelChoice = next.modelChoice ?? daemonDb.getTaskRound(taskId, task.round)?.modelChoice;
-      const modelSelection: TaskModelSelection | undefined = modelChoice
-        ? await modelPool.selectTaskModel(modelChoice, requireAttachments(attachmentIds).some(isImageAttachment))
-        : undefined;
+      const { modelChoice, modelSelection } = await followUpRoute(
+        daemonDb.getTaskRound(taskId, task.round), attachmentIds, next.modelChoice, next.context?.modelSelection
+      );
       if (resuming.cancelled) return;
       const { prompt: effectivePrompt, turnIntent } = this.buildFollowUpContext(task, next.prompt, task.round + 1, next.context);
       const round = daemonDb.queueTaskFollowUp(taskId, task.round, {
@@ -5666,16 +5993,18 @@ export class DaemonControlHub {
     targets: BotRow[];
     /** 群内全体成员，用于拼身份隔离提示（缺省同 targets） */
     members?: BotRow[];
+    sourceMessageId?: number;
     skillPrompt?: string;
     quoteBlock?: string;
   }): { botId: string; botName: string; workerId: string; taskId: string; status: string }[] {
     const { groupId, projectPath, content, mode, targets } = params;
     const members = params.members ?? targets;
-    const groupCtx = buildBotGroupContext(groupId, projectPath);
+    const groupCtx = buildBotGroupContext(groupId, projectPath, true, params.sourceMessageId);
     const quoteBlock = params.quoteBlock ?? "";
     const skillPrompt = params.skillPrompt ?? "";
-    // 任务板模式：每个 Bot 各自从任务板认领一条任务执行，避免全员重复做同一件事
-    const boardBlock = mode === "board" ? buildGroupBoardPrompt(groupId) : "";
+    // The durable marker opens board tools. prepareExecution provides the one
+    // fresh board snapshot to executors after planning/approval, not stale copies.
+    const boardBlock = mode === "board" ? `${GROUP_BOARD_PROMPT_MARK} 先认领一条可执行任务，再按任务指令推进。` : "";
     const peerNames = members
       .map((b) => `${b.name}${b.persona ? `（${b.persona.split("\n")[0].slice(0, 40)}）` : ""}`)
       .join("、");
@@ -5691,12 +6020,11 @@ export class DaemonControlHub {
           `3. 最终回复将直接展示在群聊中作为「总结答案」，请用清晰的 Markdown 精简总结：① 完成的核心改动与结论；② 修改的文件路径列表；③ 测试/类型检查结果与衔接说明。不要把冗长终端日志粘贴在最终总结里。`
         ].join("\n");
         const effectivePrompt = [
-          loadBotPrompt(bot, { projectPath, groupContext: groupCtx, instruction: content }),
+          loadBotPrompt(bot, { projectPath, groupContext: groupCtx, instruction: content, includeMemory: false }),
           roleIsolationDirective,
           skillPrompt,
           quoteBlock,
-          boardBlock,
-          buildDirectives()
+          boardBlock
         ].filter(Boolean).join("\n\n");
         // 每个 bot 一个 worker：强制独立 worktree（不共享、不落主工作区），首条指令即第 1 轮
         const dispatched = this.createWorkerAndLaunch({
@@ -5707,7 +6035,8 @@ export class DaemonControlHub {
           effectivePrompt,
           skillPrompt,
           expertId: bot.expert_id ?? undefined,
-          modelSelection: modelPool.selectBotModel(bot.preferred_model_id)
+          modelSelection: modelPool.selectBotModel(bot.preferred_model_id, bot.reasoning_effort),
+          requirePlanApproval: bot.approval_mode === "manual"
         });
         dispatches.push({ botId: bot.id, botName: bot.name, workerId: dispatched.workerId, taskId: dispatched.taskId, status: dispatched.status });
       } catch (err) {
@@ -5869,6 +6198,22 @@ export class DaemonControlHub {
     }
   }
 
+  /** Attach an isolated checkout only once the job can run (and, for manual mode, after review). */
+  private materializeTaskWorktree(task: TaskRow): WorktreeInfo {
+    const worktree = createWorktree(task.workspacePath, task.workerId ?? task.id);
+    daemonDb.attachTaskWorktree(task.id, worktree);
+    if (task.workerId) daemonDb.attachWorkerWorktree(task.workerId, worktree);
+    this.broadcast({
+      type: "worktree.created",
+      taskId: task.id,
+      workerId: task.workerId,
+      worktreePath: worktree.worktreePath,
+      branch: worktree.branch,
+      baseRef: worktree.baseRef
+    });
+    return worktree;
+  }
+
   private createWorkerAndLaunch(params: {
     agentKind?: "builtin" | "cli";
     agent?: string | null;
@@ -5894,7 +6239,7 @@ export class DaemonControlHub {
     const taskId = `task_${randomUUID().slice(0, 8)}`;
     const isolation = params.isolation ?? "worktree";
     // 默认每个 worker 独立 worktree；仅 Bot 明确选择 local 时直接在原项目执行。
-    const worktree = isolation === "worktree" && params.requirePlanApproval !== true
+    const worktree = isolation === "worktree" && !params.groupId && !params.runId && params.requirePlanApproval !== true
       ? createWorktree(params.projectPath, workerId)
       : { worktreePath: null, branch: null, baseRef: null };
     daemonDb.createWorker({
@@ -5958,9 +6303,8 @@ export class DaemonControlHub {
     }
     this.emit({ type: "worker.created", worker: this.workerView(daemonDb.getWorker(workerId)!) });
     this.emit({ type: "worker.instruction_started", workerId, instructionId: instruction.id, taskId, round: 1 });
-    const status = this.launchTask(taskId, params.effectivePrompt, worktree.worktreePath ?? params.projectPath, params.expertId, params.modelSelection, 1, params.attachmentIds ?? [], [], {
-      bypassQueue: Boolean(params.groupId)
-    });
+    // Group workers use the same model/IO backpressure as other tasks.
+    const status = this.launchTask(taskId, params.effectivePrompt, worktree.worktreePath ?? params.projectPath, params.expertId, params.modelSelection, 1, params.attachmentIds ?? []);
     this.emitWorkerStatus(workerId);
     return { workerId, taskId, status };
   }
@@ -6169,13 +6513,10 @@ export class DaemonControlHub {
     if (!task) throw new Error(`worker ${worker.id} 没有关联的执行记录`);
     const attachmentIds = JSON.parse(instruction.attachment_ids) as string[];
     // 模型沿用：显式选择 > 上一轮的选择 > 上一轮实际落地的通道（保持与首轮一致）
-    const previous = daemonDb.getTaskRound(task.id, task.round);
-    const modelChoice = instruction.model_choice
-      ? (JSON.parse(instruction.model_choice) as TaskModelChoice)
-      : previous?.modelChoice;
-    const modelSelection: TaskModelSelection | undefined = modelChoice
-      ? await modelPool.selectTaskModel(modelChoice, requireAttachments(attachmentIds).some(isImageAttachment))
-      : previous?.modelSelection;
+    const { modelChoice, modelSelection } = await followUpRoute(
+      daemonDb.getTaskRound(task.id, task.round), attachmentIds,
+      instruction.model_choice ? JSON.parse(instruction.model_choice) as TaskModelChoice : undefined
+    );
     const { prompt: effectivePrompt, turnIntent } = this.buildFollowUpContext(task, instruction.prompt, task.round + 1);
     const round = daemonDb.queueTaskFollowUp(task.id, task.round, {
       prompt: effectivePrompt, rawPrompt: instruction.prompt, turnIntent,
@@ -6391,12 +6732,7 @@ export class DaemonControlHub {
   }
 
   private runTaskView(row: RunTaskRow): RunTaskInfo {
-    let deps: string[] = [];
-    try {
-      deps = JSON.parse(row.deps) as string[];
-    } catch {
-      deps = [];
-    }
+    const deps = parseRunDeps(row.deps) ?? [];
     return {
       id: row.id,
       runId: row.run_id,
@@ -6440,36 +6776,46 @@ export class DaemonControlHub {
     try {
       const run = daemonDb.getRun(runId);
       if (!run || run.status !== "active") return;
-      const depsOf = (row: RunTaskRow): string[] => {
-        try {
-          return JSON.parse(row.deps) as string[];
-        } catch {
-          return [];
-        }
+      // Recompute in the same pump after a dispatch fails, so grandchildren
+      // don't stay pending forever when there is no worker left to wake the run.
+      const tasks = daemonDb.listRunTasks(runId);
+      const byId = new Map(tasks.map((row) => [row.id, row] as const));
+      const update = (row: RunTaskRow, status: "ready" | "pending" | "blocked", note: string | null) => {
+        daemonDb.updateRunTask(row.id, { status, note });
+        row.status = status;
+        row.note = note;
+        this.emitRunTaskUpdate(row);
       };
-      // 1) 依赖全部完成 → ready；上游 failed / blocked → blocked
-      let tasks = daemonDb.listRunTasks(runId);
-      const byId = new Map(tasks.map((t) => [t.id, t] as const));
-      for (const t of tasks) {
-        if (t.status !== "pending") continue;
-        const deps = depsOf(t);
-        const blocked = deps.some((d) => {
-          const dep = byId.get(d);
-          return !dep || dep.status === "failed" || dep.status === "blocked";
-        });
-        if (blocked) daemonDb.updateRunTask(t.id, { status: "blocked", note: "上游任务失败或已熔断" });
-        else if (deps.every((d) => byId.get(d)?.status === "completed")) daemonDb.updateRunTask(t.id, { status: "ready" });
-        else continue;
-        this.emitRunTaskUpdate(daemonDb.getRunTask(t.id)!);
+      let changed: boolean;
+      do {
+        changed = false;
+        for (const row of tasks) {
+          const dependencyBlocked = row.status === "blocked" &&
+            (row.note?.startsWith("上游任务未完成：") || row.note === "上游任务失败或已熔断");
+          if (row.status !== "pending" && row.status !== "ready" && !dependencyBlocked) continue;
+          const decision = runDependencyDecision(row, byId);
+          if (row.status !== decision.status) {
+            update(row, decision.status, decision.note);
+            changed = true;
+          }
+          if (row.status !== "ready") continue;
+          try {
+            this.dispatchRunTask(run, row);
+          } catch {
+            daemonDb.updateRunTask(row.id, { status: "failed", note: "派发初始化失败，请核对项目与专家配置后重试。" });
+            this.emitRunTaskUpdate(daemonDb.getRunTask(row.id)!);
+          }
+          const fresh = daemonDb.getRunTask(row.id)!;
+          Object.assign(row, fresh);
+          changed = true;
+        }
+      } while (changed);
+      // No executable roots means the stored graph is invalid (e.g. old/cyclic).
+      if (tasks.length && tasks.every((row) => row.status !== "dispatched" && row.status !== "ready")) {
+        for (const row of tasks) {
+          if (row.status === "pending") update(row, "blocked", "没有可执行的上游任务；请核对依赖链");
+        }
       }
-      // 2) ready → 派发 worker
-      tasks = daemonDb.listRunTasks(runId);
-      for (const t of tasks) {
-        if (t.status !== "ready") continue;
-        this.dispatchRunTask(run, t);
-      }
-      // 3) 无活任务 → Run 终态
-      tasks = daemonDb.listRunTasks(runId);
       const alive = tasks.some((t) => t.status === "pending" || t.status === "ready" || t.status === "dispatched");
       if (!alive && tasks.length > 0) {
         // 已确认 run 为 active（上方守卫），无活任务即进入终态
@@ -6480,6 +6826,16 @@ export class DaemonControlHub {
     } finally {
       this.runPumping.delete(runId);
     }
+  }
+
+  private recoverRunDependencies() {
+    daemonDb.settleInterruptedRunTasks();
+    for (const row of daemonDb.listUnsettledCompletedRunTasks()) {
+      daemonDb.updateRunTask(row.id, { status: "completed", result: daemonDb.getLatestTaskOutput(row.task_id!)?.slice(-6000) ?? null, note: null });
+    }
+    // Re-evaluate persisted dependencies and failures without replaying
+    // interrupted workers. Existing queued tasks are restored by pumpQueue.
+    for (const runId of daemonDb.listActiveRunIds()) void this.pumpRun(runId);
   }
 
   /** 派发一个 ready 的 Run 任务：建 worker（独立 worktree）+ 起第 1 轮 */
@@ -6505,8 +6861,9 @@ export class DaemonControlHub {
     const modelSelection: TaskModelSelection | undefined = runTask.preferred_model_id
       ? { preferredModelId: runTask.preferred_model_id, strict: false }
       : undefined;
-    const memory = buildMemoryContext(path.resolve(projectPath));
-    const effectivePrompt = [memory, buildDirectives(), `【Run 目标】${run.objective}`, `【本任务指令】${runTask.spec}`]
+    const dependencies = daemonDb.listRunTasks(run.id);
+    const handoff = runHandoff(runTask, new Map(dependencies.map((row) => [row.id, row])));
+    const effectivePrompt = [`【Run 目标】${run.objective}`, handoff, `【本任务指令】${runTask.spec}`]
       .filter(Boolean)
       .join("\n\n");
     try {
@@ -6537,8 +6894,7 @@ export class DaemonControlHub {
   /**
    * worker 回合结算 → 结算 Run 任务：
    * - 完成：解锁下游（pumpRun 继续推进）
-   * - 失败：按重试链自动重试（同一链连续 3 次失败 → circuit_broken）
-   * - 取消 / unverifiable：不自动重试，留给人工用 run.taskUpdate 处理
+   * - 失败 / 取消 / unverifiable：保留工作区和结果，通过人工检查后再尝试，避免重放副作用。
    */
   private settleRunTask(
     worker: WorkerRow,
@@ -6547,10 +6903,11 @@ export class DaemonControlHub {
   ) {
     if (!worker.run_task_id) return;
     const runTask = daemonDb.getRunTask(worker.run_task_id);
-    if (!runTask || runTask.status !== "dispatched") return;
+    if (!runTask || runTask.status !== "dispatched" || runTask.worker_id !== worker.id || runTask.task_id !== worker.task_id) return;
     const runId = runTask.run_id;
     if (outcome === "completed") {
-      daemonDb.updateRunTask(runTask.id, { status: "completed", result: opts.detail ?? null, note: null });
+      const result = opts.detail ?? (worker.task_id ? daemonDb.getLatestTaskOutput(worker.task_id) : null);
+      daemonDb.updateRunTask(runTask.id, { status: "completed", result: result?.slice(-6_000) ?? null, note: null });
     } else if (outcome === "cancelled") {
       daemonDb.updateRunTask(runTask.id, { status: "failed", note: "worker 被取消（不自动重试）" });
     } else if (opts.unverifiable) {
@@ -6559,22 +6916,11 @@ export class DaemonControlHub {
         note: "unverifiable：进程状态不可证，不自动重试；请人工确认后用 run.taskUpdate 处理"
       });
     } else {
-      const failures = Math.max(runTask.attempts + 1, daemonDb.countRunTaskChainFailures(runTask.id) + 1);
-      if (failures >= 3) {
-        daemonDb.updateRunTask(runTask.id, {
-          status: "failed",
-          attempts: failures,
-          note: "circuit_broken：同一重试链连续 3 次失败"
-        });
-      } else {
-        daemonDb.updateRunTask(runTask.id, {
-          status: "ready",
-          attempts: failures,
-          workerId: null,
-          taskId: null,
-          note: `第 ${failures} 次失败，自动重试`
-        });
-      }
+      daemonDb.updateRunTask(runTask.id, {
+        status: "failed",
+        attempts: runTask.attempts + 1,
+        note: "执行失败，未自动重跑。请先检查执行记录与已有副作用，再决定是否重试。"
+      });
     }
     this.emitRunTaskUpdate(daemonDb.getRunTask(runTask.id)!);
     void this.pumpRun(runId);

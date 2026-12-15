@@ -6,6 +6,7 @@
       "displayName": "gpt-6.2-sol",
       "capabilities": ["reasoning", "coding", "tool_use", "structured_output"],
       "protocol": "responses",
+      "reasoningEfforts": ["low", "medium", "high"],
       "priceTier": "standard",
       "usdPerMillion": { "input": 2, "output": 10 },
       "baseUrl": "https://run.fluxlane.ai/v1",
@@ -17,6 +18,7 @@
       "displayName": "gpt-6.2-astra",
       "capabilities": ["reasoning", "coding", "tool_use", "structured_output"],
       "protocol": "responses",
+      "reasoningEfforts": ["low", "medium", "high"],
       "priceTier": "premium",
       "usdPerMillion": { "input": 8, "output": 40 },
       "baseUrl": "https://run.fluxlane.ai/v1",
@@ -94,6 +96,7 @@
     {
       "id": "deepseek-v4.1-flash",
       "displayName": "deepseek-v4.1-flash",
+      "reasoningEfforts": ["low", "high", "max"],
       "capabilities": ["fast", "reasoning", "coding", "vision", "tool_use", "structured_output"],
       "protocol": "chat-completions",
       "priceTier": "low",

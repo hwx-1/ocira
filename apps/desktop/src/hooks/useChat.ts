@@ -1,5 +1,11 @@
+import { chatProjectMismatch, outgoingChatProject } from "../lib/chat-project";
+import { t } from "../lib/i18n";
+import { startReplyTiming } from "../lib/reply-timing";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { isBotCreatedKickoff, type AttachmentInfo, type BotTaskCreatedResult, type CloudSyncStatus } from "@myagent/protocol-sdk";
+import { isBotCreatedKickoff, type AttachmentInfo, type BotTaskCreatedResult, type CloudSyncStatus, type ReasoningEffort } from "@myagent/protocol-sdk";
+import { advanceReply, type ReplyProgress } from "../lib/reply-progress";
+import { applyCommittedChat, parseCommittedChat } from "../lib/chat-finalization";
+import { createChatStream } from "../lib/chat-stream";
 import { daemonRpc } from "../lib/daemon-rpc";
 import type { ChatMessageView, ChatSessionInfo } from "../lib/workspace-types";
 import { MAX_COMPOSER_ATTACHMENTS } from "../lib/document-attachments";
@@ -23,10 +29,16 @@ interface ChatTurn {
   requestId: string;
   chatId?: string;
   cancelRequested?: boolean;
+  stream: ReturnType<typeof createChatStream>;
+  timing: ReturnType<typeof startReplyTiming>;
+  progress: ReplyProgress;
+  images: string[];
+  attachments?: AttachmentInfo[];
 }
 
 /** 普通对话的可选参数：召唤 Bot / Skill、重试、以及 AI 生成素材落盘的项目目录 */
 export interface ChatSendOptions {
+  reasoningEffort?: ReasoningEffort;
   attachments?: AttachmentInfo[];
   retry?: boolean;
   summonedBotId?: string;
@@ -58,13 +70,11 @@ function sameImages(a?: string[], b?: string[]) {
 export function useChat(enabled: boolean, botId?: string, options?: { fixedSession?: boolean }) {
   const [sessions, setSessions] = useState<ChatSessionInfo[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
+  const [historyProject, setHistoryProject] = useState<{ sessionId: string; path: string | null } | null>(null);
   const [messages, setMessages] = useState<ChatMessageView[]>([]);
   const [queuedMessages, setQueuedMessages] = useState<QueuedChatMessage[]>([]);
   const [sending, setSending] = useState<"chat" | "task" | null>(null);
-  const [thinking, setThinking] = useState("");
-  const [compacting, setCompacting] = useState(false);
-  const [turnStartedAt, setTurnStartedAt] = useState<number | null>(null);
-  const [thinkingDurationMs, setThinkingDurationMs] = useState<number | undefined>(undefined);
+  const [progress, setProgress] = useState<ReplyProgress | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loadingHistory, setLoadingHistory] = useState(false);
   const [cloudStatus, setCloudStatus] = useState<CloudSyncStatus | null>(null);
@@ -75,9 +85,14 @@ export function useChat(enabled: boolean, botId?: string, options?: { fixedSessi
   const syncTimersRef = useRef<number[]>([]);
 
   const activeIdRef = useRef<string | null>(null);
+  const activeProjectPath = historyProject?.sessionId === activeId
+    ? historyProject?.path : sessions.find(session => session.id === activeId)?.projectPath;
+  const activeProjectRef = useRef(activeProjectPath);
+  activeProjectRef.current = activeProjectPath;
   const pending = useRef<PendingTurn | null>(null);
-  const thinkingStartRef = useRef<number | null>(null);
   const historyVersion = useRef(0);
+  const hydratedSession = useRef<string | null>(null);
+  const settledRequest = useRef<string | undefined>(undefined);
   const messagesRef = useRef(messages);
   messagesRef.current = messages;
   const queuedRef = useRef(queuedMessages);
@@ -86,6 +101,10 @@ export function useChat(enabled: boolean, botId?: string, options?: { fixedSessi
   const sendNowRef = useRef<((item: QueuedChatMessage) => Promise<boolean>) | null>(null);
 
   const setSession = useCallback((sessionId: string | null) => {
+    if (activeIdRef.current !== sessionId) {
+      activeProjectRef.current = undefined;
+      setHistoryProject(null);
+    }
     activeIdRef.current = sessionId;
     setActiveId(sessionId);
   }, []);
@@ -192,8 +211,15 @@ export function useChat(enabled: boolean, botId?: string, options?: { fixedSessi
     const version = ++historyVersion.current;
     if (!quiet) setLoadingHistory(true);
     try {
-      const res = await daemonRpc.request<{ messages: ChatMessageView[] }>("chat.history", { sessionId, limit: 200 });
-      if (version === historyVersion.current && sessionId === activeIdRef.current) setMessages(res.messages);
+      const res = await daemonRpc.request<{ messages: ChatMessageView[]; projectPath?: string | null }>("chat.history", { sessionId, limit: 200 });
+      if (version === historyVersion.current && sessionId === activeIdRef.current) {
+        hydratedSession.current = sessionId;
+        if (typeof res.projectPath === "string" || res.projectPath === null) {
+          activeProjectRef.current = res.projectPath;
+          setHistoryProject({ sessionId, path: res.projectPath });
+        }
+        setMessages(res.messages);
+      }
     } catch (err) {
       if (version === historyVersion.current && sessionId === activeIdRef.current) {
         setError(err instanceof Error ? err.message : String(err));
@@ -205,14 +231,12 @@ export function useChat(enabled: boolean, botId?: string, options?: { fixedSessi
 
   const selectSession = useCallback((sessionId: string) => {
     if (pending.current) return;
+    hydratedSession.current = null;
     setSession(sessionId);
     setMessages([]);
     setQueuedMessages([]);
     immediateNextRef.current = null;
-    setThinking("");
-    thinkingStartRef.current = null;
-    setTurnStartedAt(null);
-    setThinkingDurationMs(undefined);
+    setProgress(null);
     setError(null);
     void loadHistory(sessionId);
   }, [loadHistory, setSession]);
@@ -220,14 +244,12 @@ export function useChat(enabled: boolean, botId?: string, options?: { fixedSessi
   const newSession = useCallback(() => {
     if (pending.current) return;
     historyVersion.current += 1;
+    hydratedSession.current = null;
     setSession(null);
     setMessages([]);
     setQueuedMessages([]);
     immediateNextRef.current = null;
-    setThinking("");
-    thinkingStartRef.current = null;
-    setTurnStartedAt(null);
-    setThinkingDurationMs(undefined);
+    setProgress(null);
     setError(null);
     setLoadingHistory(false);
   }, [setSession]);
@@ -235,9 +257,11 @@ export function useChat(enabled: boolean, botId?: string, options?: { fixedSessi
   useEffect(() => {
     if (!enabled) {
       if (pending.current) {
+        if (pending.current.kind === "chat") pending.current.stream.cancel();
         pending.current = null;
         setSending(null);
         setMessages((prev) => prev.filter((message) => message.id >= 0));
+        setProgress(null);
         setError("连接已断开");
       }
       return;
@@ -248,6 +272,7 @@ export function useChat(enabled: boolean, botId?: string, options?: { fixedSessi
     const unsubscribe = daemonRpc.onEvent((event) => {
       const type = String(event.type ?? "");
       if (type === "chat.session.updated" && botId && event.botId === botId) {
+        if (typeof event.requestId === "string" && event.requestId === settledRequest.current) return;
         void refreshSessions().catch(() => undefined);
         const current = activeIdRef.current;
         if (current && current === event.sessionId && !pending.current) void loadHistory(current, true);
@@ -261,7 +286,7 @@ export function useChat(enabled: boolean, botId?: string, options?: { fixedSessi
         }
         return;
       }
-      if (type !== "chat.delta" && type !== "chat.thinking" && type !== "chat.done" && type !== "chat.error" && type !== "chat.compaction") return;
+      if (type !== "chat.delta" && type !== "chat.thinking" && type !== "chat.done" && type !== "chat.error" && type !== "chat.compaction" && type !== "chat.retry") return;
       const turn = pending.current;
       if (turn?.kind !== "chat") return;
       const eventChatId = typeof event.chatId === "string" ? event.chatId : undefined;
@@ -271,74 +296,96 @@ export function useChat(enabled: boolean, botId?: string, options?: { fixedSessi
         return;
       }
       turn.chatId = eventChatId ?? turn.chatId;
+      if (type === "chat.delta" && typeof event.delta === "string" && event.delta.trim()) turn.timing.received();
+      if (type === "chat.done" || type === "chat.error") {
+        turn.timing.finish(type === "chat.error" ? "error" : event.cancelled ? "cancelled" : "done", event.timing);
+      }
       const sessionId = typeof event.sessionId === "string" ? event.sessionId : activeIdRef.current;
-      if (sessionId) setSession(sessionId);
+      if (sessionId && sessionId !== activeIdRef.current) setSession(sessionId);
 
+      const advance = (step: Parameters<typeof advanceReply>[1]) => {
+        const next = advanceReply(turn.progress, step, Date.now());
+        if (next === turn.progress) return;
+        turn.progress = next;
+        setProgress(next);
+      };
       if (type === "chat.compaction") {
-        setCompacting(event.active === true);
+        advance({ type: "compact", active: event.active === true });
+        return;
+      }
+      if (type === "chat.retry") {
+        advance({ type: "retry", attempt: event.attempt, waitMs: event.waitMs });
         return;
       }
       if (type === "chat.thinking") {
-        const delta = String(event.delta ?? "");
-        if (delta) {
-          if (thinkingStartRef.current === null) thinkingStartRef.current = Date.now();
-          setThinking((prev) => prev + delta);
-        }
+        // Both the current marker and a legacy text delta are just stage signals.
+        if (event.active === true || event.delta) advance({ type: "reasoning" });
         return;
       }
 
       if (type === "chat.delta") {
         const delta = String(event.delta ?? "");
-        if (thinkingStartRef.current !== null) {
-          setThinkingDurationMs(Date.now() - thinkingStartRef.current);
-          thinkingStartRef.current = null;
-        }
-        setMessages((prev) => {
-          const last = prev.at(-1);
-          return last?.id === -1
-            ? [...prev.slice(0, -1), { ...last, content: last.content + delta }]
-            : [...prev, { id: -1, sessionId: sessionId ?? "", role: "assistant", content: delta, createdAt: Date.now() }];
-        });
+        if (!delta) return;
+        const firstBody = turn.progress.firstTextAt === undefined;
+        const resumed = firstBody || turn.progress.retry || turn.progress.compacting;
+        // Preserve leading Markdown whitespace without counting it as visible text.
+        const visible = resumed && !!delta.trim();
+        if (visible) advance({ type: "text" });
+        turn.stream.push(type, delta);
+        if (firstBody && visible) turn.stream.flush();
         return;
       }
 
-      if (thinkingStartRef.current !== null) {
-        setThinkingDurationMs(Date.now() - thinkingStartRef.current);
-        thinkingStartRef.current = null;
-      }
+      const committed = sessionId ? parseCommittedChat(event.committedTurn, sessionId, event.messageId) : null;
+      advance({ type: "done", messageId: typeof event.messageId === "number" ? event.messageId : undefined,
+        cancelled: event.cancelled === true || type === "chat.error" });
+      settledRequest.current = turn.requestId;
+      if (committed) turn.stream.cancel();
+      else turn.stream.flush();
       pending.current = null;
       setSending(null);
-      if (type === "chat.error") {
-        // 主动打断以立刻发送最新队列时，不展示打断错误提示
-        if (!immediateNextRef.current) {
-          setError(String(event.message ?? "对话失败"));
+      if (type === "chat.error" && !immediateNextRef.current) setError(String(event.message ?? "对话失败"));
+      if (committed) {
+        hydratedSession.current = sessionId;
+        historyVersion.current += 1;
+        setLoadingHistory(false);
+        setMessages((prev) => applyCommittedChat(prev, committed, turn.images, turn.attachments));
+      } else {
+        if (type === "chat.error") setMessages((prev) => prev.filter((message) => message.id !== -1));
+        if (type === "chat.done" && Array.isArray(event.artifacts) && event.artifacts.length > 0) {
+          const artifacts = event.artifacts as AttachmentInfo[];
+          setMessages((prev) => {
+            const last = prev.at(-1);
+            if (last?.id === -1) return [...prev.slice(0, -1), { ...last, artifacts }];
+            return [...prev, { id: -1, sessionId: sessionId ?? "", role: "assistant", content: "", artifacts, createdAt: Date.now() }];
+          });
         }
-        setMessages((prev) => prev.filter((message) => message.id !== -1));
+        if (sessionId) void loadHistory(sessionId, true);
       }
-      if (type === "chat.done" && Array.isArray(event.artifacts) && event.artifacts.length > 0) {
-        const artifacts = event.artifacts as AttachmentInfo[];
-        setMessages((prev) => {
-          const last = prev.at(-1);
-          if (last?.id === -1) return [...prev.slice(0, -1), { ...last, artifacts }];
-          return [...prev, { id: -1, sessionId: sessionId ?? "", role: "assistant", content: "", artifacts, createdAt: Date.now() }];
-        });
-      }
-      if (sessionId) void loadHistory(sessionId, true);
       void refreshSessions().catch(() => undefined);
 
       // 若有「一键发送」待立刻执行的消息，优先执行；否则按 FIFO 自动消耗等待队列
+      // A persisted terminal event is the handoff point. Wait only for the
+      // next event-loop turn, not a fixed animation delay. Legacy daemons
+      // still have the history reload path.
+      const nextTurnDelay = committed ? 0 : 40;
       const immediate = immediateNextRef.current;
       if (immediate) {
         immediateNextRef.current = null;
-        window.setTimeout(() => void sendNowRef.current?.(immediate), 40);
+        window.setTimeout(() => void sendNowRef.current?.(immediate), nextTurnDelay);
       } else if (type === "chat.done" && queuedRef.current.length > 0) {
         const [nextItem, ...rest] = queuedRef.current;
         setQueuedMessages(rest);
-        window.setTimeout(() => void sendNowRef.current?.(nextItem), 40);
+        window.setTimeout(() => void sendNowRef.current?.(nextItem), nextTurnDelay);
       }
     });
     return unsubscribe;
   }, [enabled, botId, refreshSessions, loadHistory, setSession]);
+
+  // 事件订阅可能随配置变更重新绑定；仅卸载时取消当前轮的待渲染帧。
+  useEffect(() => () => {
+    if (pending.current?.kind === "chat") pending.current.stream.cancel();
+  }, []);
 
   const send = useCallback(async (
     text: string,
@@ -363,15 +410,31 @@ export function useChat(enabled: boolean, botId?: string, options?: { fixedSessi
       setQueuedMessages((prev) => [...prev, queued]);
       return true;
     }
-    const turn: ChatTurn = { kind: "chat", requestId: globalThis.crypto?.randomUUID?.() ?? Math.random().toString(36).slice(2) };
+    const requestId = globalThis.crypto?.randomUUID?.() ?? Math.random().toString(36).slice(2);
+    const turn: ChatTurn = {
+      kind: "chat",
+      timing: startReplyTiming(),
+      requestId,
+      images,
+      attachments: options?.attachments,
+      progress: { requestId, startedAt: Date.now() },
+      stream: createChatStream((phase, delta) => {
+        if (pending.current !== turn) return;
+        if (phase === "chat.thinking") return;
+        const sessionId = activeIdRef.current ?? "";
+        const createdAt = Date.now();
+        setMessages((prev) => {
+          const last = prev.at(-1);
+          return last?.id === -1
+            ? [...prev.slice(0, -1), { ...last, content: last.content + delta }]
+            : [...prev, { id: -1, sessionId, role: "assistant", content: delta, createdAt, ...turn.timing.binding }];
+        });
+      })
+    };
     pending.current = turn;
     historyVersion.current += 1;
     setError(null);
-    setCompacting(false);
-    setThinking("");
-    thinkingStartRef.current = null;
-    setTurnStartedAt(Date.now());
-    setThinkingDurationMs(undefined);
+    setProgress(turn.progress);
     setSending("chat");
     const content = images.length
       ? [
@@ -396,15 +459,18 @@ export function useChat(enabled: boolean, botId?: string, options?: { fixedSessi
         attachmentIds: options?.attachments?.length ? options.attachments.map((file) => file.id) : undefined,
         sessionId: activeIdRef.current ?? undefined,
         preferredModelId: preferredModelId || undefined,
+        reasoningEffort: options?.reasoningEffort,
         strict: botId && preferredModelId ? true : undefined,
         expertId: !botId && expertId ? expertId : undefined,
         botId,
         summonedBotId: options?.summonedBotId || undefined,
         skillIds: options?.skillIds && options.skillIds.length > 0 ? options.skillIds : undefined,
-        projectPath: options?.projectPath || undefined,
+        projectPath: outgoingChatProject(activeIdRef.current, options?.projectPath),
         requestId: turn.requestId,
+        committedTurnV1: activeIdRef.current === null || hydratedSession.current === activeIdRef.current,
         retry: options?.retry ? true : undefined
       });
+      turn.timing.accepted();
       if (pending.current === turn) {
         turn.chatId = res.chatId;
         setSession(res.sessionId);
@@ -413,8 +479,11 @@ export function useChat(enabled: boolean, botId?: string, options?: { fixedSessi
       return true;
     } catch (err) {
       if (pending.current === turn) {
+        turn.timing.finish("error");
+        turn.stream.cancel();
         pending.current = null;
         setSending(null);
+        setProgress(null);
         setError(err instanceof Error ? err.message : String(err));
         // 引导消息没有输入框草稿，RPC 未受理时也保留它供用户重试。
         if (!kickoff) setMessages((prev) => prev.filter((message) => message.id !== -2));
@@ -428,6 +497,7 @@ export function useChat(enabled: boolean, botId?: string, options?: { fixedSessi
     const turn: PendingTurn = { kind: "task", taskStateChanged: false };
     pending.current = turn;
     historyVersion.current += 1;
+    setProgress(null);
     setSending("task");
     setError(null);
     try {
@@ -508,15 +578,19 @@ export function useChat(enabled: boolean, botId?: string, options?: { fixedSessi
       remaining = [];
     }
     setQueuedMessages(remaining);
-    if (pending.current?.kind === "chat") {
+    const turn = pending.current;
+    if (turn?.kind === "chat") {
       immediateNextRef.current = target;
       await cancel();
       // 兜底：若 1.2s 内流尚未结束，强制重置并直接发出最新队列消息
       window.setTimeout(() => {
         if (immediateNextRef.current === target) {
           immediateNextRef.current = null;
-          pending.current = null;
-          setSending(null);
+          if (pending.current === turn) {
+            turn.stream.flush();
+            pending.current = null;
+            setSending(null);
+          }
           void send(target.text, target.images, target.preferredModelId, target.expertId, target.options);
         }
       }, 1200);
@@ -525,35 +599,56 @@ export function useChat(enabled: boolean, botId?: string, options?: { fixedSessi
     }
   }, [cancel, send]);
 
-  /** 撤回指定用户消息（含其后的助手回复）；若正在生成则同时停止生成 */
-  const recallMessage = useCallback(async (messageId: number) => {
+  /** Confirm the daemon's destructive recall before replacing local history.
+   * forEdit enables the server's current Bot/project check before deletion. */
+  const recallMessage = useCallback(async (messageId: number, forEdit = false) => {
     const sessionId = activeIdRef.current;
-    if (pending.current?.kind === "chat") {
+    const turn = pending.current;
+    if (turn?.kind === "task") return false;
+    if (forEdit && turn) return false;
+    if (turn?.kind === "chat") {
       immediateNextRef.current = null;
       await cancel();
+      if ((pending.current && pending.current !== turn) || (sessionId && activeIdRef.current !== sessionId)) return false;
+      turn.stream.cancel();
       pending.current = null;
       setSending(null);
     }
     if (messageId < 0) {
-      setMessages((prev) => prev.filter((m) => m.id >= 0));
-      return;
+      if (forEdit) return false;
+      setMessages(prev => prev.filter(message => message.id >= 0));
+      setProgress(null);
+      return true;
     }
-    setMessages((prev) => {
-      const idx = prev.findIndex((m) => m.id === messageId);
-      return idx >= 0 ? prev.slice(0, idx) : prev;
-    });
-    if (sessionId) {
-      try {
-        await daemonRpc.request("chat.recallMessage", { sessionId, messageId });
-        void refreshSessions().catch(() => undefined);
-      } catch (err) {
-        setError(err instanceof Error ? err.message : String(err));
+    if (!sessionId) return false;
+    try {
+      const result = await daemonRpc.request<{ deleted: number }>("chat.recallMessage", {
+        sessionId, messageId, ...(forEdit ? { forEdit: true } : {})
+      });
+      if (activeIdRef.current !== sessionId) return false;
+      if (forEdit && !(result.deleted > 0)) {
+        setError(t("projectArchive.editUnavailable"));
         void loadHistory(sessionId, true);
+        return false;
       }
+      setProgress(null);
+      setMessages(prev => {
+        const idx = prev.findIndex(message => message.id === messageId);
+        return idx >= 0 ? prev.slice(0, idx) : prev;
+      });
+      void refreshSessions().catch(() => undefined);
+      return true;
+    } catch (err) {
+      if (activeIdRef.current === sessionId) {
+        setError(err instanceof Error ? err.message : String(err));
+        if (!forEdit) void loadHistory(sessionId, true);
+      }
+      return false;
     }
   }, [cancel, loadHistory, refreshSessions]);
 
-  /** 编辑指定用户消息并重新发送（撤回原消息及后续回复后立刻发送新内容） */
+  /** Validate scope before calling a destructive recall, and do not send
+   * unless the exact active session's recall succeeded. */
   const editMessage = useCallback(
     async (
       messageId: number,
@@ -561,12 +656,20 @@ export function useChat(enabled: boolean, botId?: string, options?: { fixedSessi
       images: string[] = [],
       preferredModelId?: string,
       expertId?: string,
-      options?: ChatSendOptions
+      options?: ChatSendOptions,
+      botProjectPath?: string | null
     ) => {
       const trimmed = newText.trim();
-      if (!trimmed && images.length === 0 && !options?.attachments?.length) return false;
-      await recallMessage(messageId);
-      return send(trimmed, images, preferredModelId, expertId, options);
+      if ((!trimmed && images.length === 0 && !options?.attachments?.length) ||
+        !activeIdRef.current || messageId < 0 || pending.current) return false;
+      const bound = activeProjectRef.current;
+      if (chatProjectMismatch(bound, options?.projectPath) || chatProjectMismatch(bound, botProjectPath)) {
+        setError(t("projectArchive.chatProjectMismatch"));
+        return false;
+      }
+      if (!await recallMessage(messageId, true)) return false;
+      historyVersion.current += 1;
+      return send(trimmed, images, preferredModelId, expertId, { ...options, projectPath: undefined });
     },
     [recallMessage, send]
   );
@@ -603,12 +706,10 @@ export function useChat(enabled: boolean, botId?: string, options?: { fixedSessi
   return {
     sessions,
     activeId,
+    activeProjectPath,
     messages,
     queuedMessages,
-    thinking,
-    compacting: sending === "chat" && compacting,
-    turnStartedAt,
-    thinkingDurationMs,
+    progress,
     streaming: sending === "chat",
     dispatching: sending === "task",
     error,

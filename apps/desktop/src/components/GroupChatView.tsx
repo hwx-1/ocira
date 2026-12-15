@@ -2,7 +2,6 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   AtSign,
   Bot,
-  Brain,
   Check,
   ChevronDown,
   Cpu,
@@ -27,7 +26,6 @@ import type { LocalSkillView } from "@myagent/protocol-sdk";
 import type { CollabApi, GroupChatStreamItem } from "../hooks/useCollab";
 import { clearDraft, loadDraft, saveDraft } from "../lib/draft-store";
 import { usePrefs } from "../hooks/usePrefs";
-import { useTypewriter } from "../hooks/useTypewriter";
 import { shouldSendPrompt } from "../lib/shortcuts";
 import { detectSummonTrigger, rankSummonSkills, resolveInlineSummons, stripSummonTrigger } from "../lib/summon-invocation";
 import { cleanGroupSummary, deriveTaskSteps, type GroupBatchDispatch } from "../lib/group-batch";
@@ -40,7 +38,7 @@ import { useJumpToLatest } from "../hooks/useJumpToLatest";
 import { Markdown } from "./thread/Markdown";
 import { GeneratedAssetCards } from "./thread/GeneratedAssetCards";
 import { parseGeneratedAssets } from "../lib/generated-assets";
-import { ThinkingRow, WorkingIndicator } from "./thread/ThreadPrimitives";
+import { ReplyProgressRow } from "./thread/ReplyProgressRow";
 import { GroupBotPrivateChat } from "./group/GroupBotPrivateChat";
 import { GroupTeamOverview } from "./group/GroupTeamOverview";
 import { deriveTeamProgress } from "../lib/group-team-progress";
@@ -210,14 +208,13 @@ function GroupStreamingMessageCard({
   bot?: BotInfo;
   onInspectBot?: () => void;
 }) {
-  const shown = useTypewriter(item.content, true);
-  const waiting = !item.content;
+  const shown = item.content;
   return (
     <div className="group flex w-full items-start gap-2.5">
       <button
         type="button"
         className="mt-0.5 shrink-0 rounded-lg transition-transform hover:scale-105"
-        title="点击查看该 Bot 的思考过程与独立沙箱"
+        title="点击查看该 Bot 的处理过程与独立沙箱"
         onClick={onInspectBot}
       >
         <BotAvatar avatar={bot?.avatar} size="md" state="working" />
@@ -227,7 +224,7 @@ function GroupStreamingMessageCard({
           <button
             type="button"
             className="text-xs font-semibold text-fg hover:text-accent hover:underline"
-            title="点击查看该 Bot 的思考过程与独立沙箱"
+            title="点击查看该 Bot 的处理过程与独立沙箱"
             onClick={onInspectBot}
           >
             {bot?.name ?? "机器人"}
@@ -237,34 +234,9 @@ function GroupStreamingMessageCard({
               {item.modelId}
             </span>
           )}
-          <span className="inline-flex items-center gap-1 rounded-full bg-green-bg px-1.5 py-px text-[10px] font-medium text-green">
-            <Loader2 size={10} className="animate-spin" />
-            {item.thinking && waiting ? "思考中" : "生成结论中"}
-          </span>
-          {item.thinking && onInspectBot && (
-            <button
-              type="button"
-              className="inline-flex items-center gap-1 rounded-full bg-subtle px-2 py-px text-[10.5px] text-fg-muted hover:bg-hover hover:text-fg"
-              onClick={onInspectBot}
-            >
-              <Brain size={10} />
-              <span>查看思考过程</span>
-            </button>
-          )}
         </div>
-        {item.thinking && (
-          <div className="mb-1.5">
-            <ThinkingRow
-              text={item.thinking}
-              live={waiting}
-              durationMs={waiting ? undefined : item.thinkingDurationMs}
-              defaultOpen={false}
-            />
-          </div>
-        )}
-        {waiting && (
-          <WorkingIndicator label={item.thinking ? "正在思考，点击上方标题可展开思考过程" : "正在整理总结回复"} startedAt={item.startedAt} />
-        )}
+        <ReplyProgressRow streaming hasReply={!!shown.trim()} reasoning={!!item.thinking}
+          compacting={item.compacting} retry={item.retry} startedAt={item.startedAt} durationMs={item.thinkingDurationMs} />
         {shown && (
           <div className="pt-0.5">
             <Markdown
@@ -306,6 +278,8 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
   });
 
   const groupDraftKey = activeId ? `group:${activeId}` : "group:none";
+  const shownGroupRef = useRef(activeId);
+  shownGroupRef.current = activeId;
   const [text, setTextState] = useState(() => loadDraft("group:none"));
   const setText = React.useCallback(
     (next: React.SetStateAction<string>) => {
@@ -325,6 +299,8 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
   const [skillIdx, setSkillIdx] = useState(0);
   const [turnSkillIds, setTurnSkillIds] = useState<string[]>([]);
   const [sending, setSending] = useState(false);
+  const sendingRef = useRef(false);
+  const pendingGroupSend = useRef<{ key: string; requestId: string } | null>(null);
   const [sendError, setSendError] = useState<string | null>(null);
 
   // 主栏被 CSS hidden 收起后重新可见时，按离开前的锚点恢复滚动位置
@@ -563,19 +539,27 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
   };
 
   const submit = async () => {
-    if (!activeId || !text.trim() || sending || disabled) return;
+    if (!activeId || !text.trim() || sendingRef.current || disabled) return;
+    sendingRef.current = true;
     setSending(true);
     setSendError(null);
     try {
       const inline = resolveInlineSummons(text.trim(), { skills });
       const effectiveSkillIds = [...new Set([...turnSkillIds, ...inline.skills.map((s) => s.id)])];
       const contentToSend = inline.skills.length > 0 ? inline.cleanedText : text.trim();
+      const key = JSON.stringify([activeId, contentToSend, sendMode, replyTo?.id, effectiveSkillIds]);
+      const requestId = pendingGroupSend.current?.key === key
+        ? pendingGroupSend.current.requestId : globalThis.crypto.randomUUID();
+      pendingGroupSend.current = { key, requestId };
       await collab.sendGroupMessage(activeId, contentToSend, {
         mode: sendMode,
         replyToId: replyTo?.id,
-        skillIds: effectiveSkillIds
+        skillIds: effectiveSkillIds,
+        requestId
       });
+      pendingGroupSend.current = null;
       clearDraft(groupDraftKey);
+      if (shownGroupRef.current !== activeId) return;
       setTextState("");
       setTurnSkillIds([]);
       setReplyTo(null);
@@ -583,8 +567,9 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
       jump.jumpToLatest("auto");
       if (sendMode !== "chat") void collab.refreshWorkers().catch(() => undefined);
     } catch (err) {
-      setSendError(err instanceof Error ? err.message : String(err));
+      if (shownGroupRef.current === activeId) setSendError(err instanceof Error ? err.message : String(err));
     } finally {
+      sendingRef.current = false;
       setSending(false);
     }
   };
@@ -756,7 +741,7 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
           <button
             type="button"
             className="mt-0.5 shrink-0 rounded-lg transition-transform hover:scale-105"
-            title="点击查看该 Bot 的独立沙箱运行过程与思考过程"
+            title="点击查看该 Bot 的独立沙箱与处理过程"
             onClick={openThisBot}
           >
             <BotAvatar avatar={bot?.avatar} size="md" />
@@ -766,7 +751,7 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
               <button
                 type="button"
                 className="text-xs font-semibold text-fg hover:text-accent hover:underline"
-                title="点击查看该 Bot 的独立沙箱与思考过程"
+                title="点击查看该 Bot 的独立沙箱与处理过程"
                 onClick={openThisBot}
               >
                 {bot?.name ?? "机器人"}
@@ -805,10 +790,8 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
                 )}
               </div>
             </div>
-            {thinkingText && (
-              <div className="mb-2">
-                <ThinkingRow text={thinkingText} live={false} durationMs={thinkingDurationMs} defaultOpen={false} />
-              </div>
+            {(thinkingText || thinkingDurationMs !== undefined) && (
+              <ReplyProgressRow streaming={false} hasReply reasoning durationMs={thinkingDurationMs} />
             )}
             <div className="pt-0.5">
               <Markdown text={bodyText} className="text-[14px] leading-[1.78] text-fg" />
@@ -1321,7 +1304,7 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
                       </span>
                       <h3 className="m-0 text-base font-semibold text-fg">群聊已就绪</h3>
                       <p className="m-0 max-w-[420px] text-[12px] leading-[1.7]">
-                        切换下方「群聊讨论」让多位 Bot 并发交流观点，或切到「并行派活」在独立 worktree 中并发写代码；输入 <code className="rounded bg-active px-1">@</code> 可随时自动补全定向接力。
+                        默认由一位 Bot 回应。输入 <code className="rounded bg-active px-1">@</code> 可指定成员，或用 <code className="rounded bg-active px-1">@all</code> 邀请全体；派活模式为每位受邀成员提供独立工作树。
                       </p>
                     </div>
                   )}
@@ -1345,7 +1328,7 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
                           <span>{b.name}</span>
                         </span>
                       ))}
-                      <span>正在思考…</span>
+                      <span>正在处理请求…</span>
                     </div>
                   )}
                 </div>
@@ -1437,13 +1420,13 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
                     className="max-h-[200px] w-full resize-none oc-field-inner px-1 py-0.5 text-[13px] leading-[1.6] text-fg placeholder:text-fg-faint disabled:opacity-50"
                     placeholder={
                       sendMode === "chat"
-                        ? "在群里发起讨论，输入 @ 召唤 Bot（如 @all），输入 / 召唤本机 Skill…"
+                        ? "发起讨论，默认一位 Bot 回应；输入 @ 指定成员…"
                         : sendMode === "board"
                           ? "让群内 Bot 各自从任务板认领一条任务并执行（输入 / 可召唤本机 Skill）…"
-                          : "向群里派发代码/命令任务（输入 @ 召唤 Bot，输入 / 召唤本机 Skill）…"
+                          : "默认派给一位 Bot；输入 @ 指定成员或 @all 派给全体…"
                     }
                     value={text}
-                    disabled={disabled}
+                    disabled={disabled || sending}
                     onChange={(e) => {
                       setText(e.target.value);
                       setCursorPos(e.target.selectionStart ?? e.target.value.length);
@@ -1518,7 +1501,7 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
                             ? "bg-surface text-fg shadow-2xs"
                             : "text-fg-muted hover:text-fg"
                         }`}
-                        title="轻量快速讨论：按顺序让群内 Bot 直接回复观点，不建 worktree"
+                        title="快速讨论：默认一位 Bot 回应，明确 @ 多位时并发回复"
                         onClick={() => setSendMode("chat")}
                       >
                         <MessageSquare size={11} />

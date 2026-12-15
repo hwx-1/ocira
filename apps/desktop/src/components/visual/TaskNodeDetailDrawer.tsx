@@ -19,15 +19,16 @@ import {
   Terminal,
   X
 } from "lucide-react";
-import type { DagNodeStatus, ExpertConfig } from "@myagent/protocol-sdk";
+import type { ExpertConfig } from "@myagent/protocol-sdk";
 import { parseGeneratedAssets } from "../../lib/generated-assets";
-import { getNodeResultText, type ApprovalItem } from "../../lib/workspace-types";
+import { getNodeResultText } from "../../lib/workspace-types";
 import { GeneratedAssetCards } from "../thread/GeneratedAssetCards";
 import { Markdown } from "../thread/Markdown";
-import { formatNodeDuration, type VisualNodeItem } from "./agent-visual-model";
+import { formatNodeDuration, type VisualNodeItem, type VisualNodeStatus } from "./agent-visual-model";
 
-const STATUS_META: Record<DagNodeStatus, { label: string; chipClass: string }> = {
-  pending: { label: "等待前置", chipClass: "bg-active text-fg-muted" },
+const STATUS_META: Record<VisualNodeStatus, { label: string; chipClass: string }> = {
+  unconfirmed: { label: "未确认", chipClass: "bg-active text-fg-muted" },
+  pending: { label: "未开始", chipClass: "bg-active text-fg-muted" },
   running: { label: "执行中", chipClass: "bg-blue/10 text-blue" },
   waiting_approval: { label: "等待审批", chipClass: "bg-amber-bg text-amber" },
   completed: { label: "已完成", chipClass: "bg-green-bg text-green" },
@@ -38,9 +39,7 @@ export interface TaskNodeDetailDrawerProps {
   item: VisualNodeItem;
   nodeMap: Record<string, VisualNodeItem>;
   expert?: ExpertConfig;
-  pendingApprovals: ApprovalItem[];
-  approvalBusy?: Record<string, "approve" | "reject">;
-  onResolve?: (approvalId: string, approved: boolean, feedback?: string) => void;
+  onReviewApprovals?: () => void;
   onSelectNode: (nodeId: string) => void;
   onOpenChanges?: () => void;
   onClose: () => void;
@@ -54,9 +53,7 @@ export function TaskNodeDetailDrawer({
   item,
   nodeMap,
   expert,
-  pendingApprovals,
-  approvalBusy,
-  onResolve,
+  onReviewApprovals,
   onSelectNode,
   onOpenChanges,
   onClose,
@@ -166,6 +163,11 @@ export function TaskNodeDetailDrawer({
             )}
           </div>
           <h3 className="m-0 mt-1.5 text-[14px] leading-[1.4] font-semibold text-fg">{item.title}</h3>
+          {item.status === "waiting_approval" && onReviewApprovals &&
+            <button type="button" className="mt-1 text-xs font-medium text-blue hover:underline" onClick={onReviewApprovals}>
+              查看当前任务的待审批
+            </button>}
+
         </div>
         <button
           type="button"
@@ -189,25 +191,10 @@ export function TaskNodeDetailDrawer({
                 {expert.domain}
               </span>
             )}
-            <span className="ml-auto text-[11px] tabular-nums text-fg-faint">进度 {item.progressPct}%</span>
           </div>
           {expert?.description && (
             <p className="m-0 mt-1 text-[11.5px] leading-[1.55] text-fg-muted">{expert.description}</p>
           )}
-          <div className="mt-2.5 h-1.5 w-full overflow-hidden rounded-full bg-active">
-            <div
-              className={`h-full rounded-full transition-[width] duration-300 ${
-                item.status === "failed"
-                  ? "bg-red"
-                  : item.status === "completed"
-                    ? "bg-green"
-                    : item.status === "waiting_approval"
-                      ? "bg-amber"
-                      : "bg-blue"
-              }`}
-              style={{ width: `${Math.max(item.progressPct, item.status === "pending" ? 0 : 8)}%` }}
-            />
-          </div>
           {expert && expert.skills.length > 0 && (
             <div className="mt-2 flex flex-wrap gap-1">
               {expert.skills.slice(0, 6).map((skill) => (
@@ -304,53 +291,10 @@ export function TaskNodeDetailDrawer({
           </section>
         )}
 
-        {/* 待审批提示（当节点处于等待审批且存在待处理审批项时展示） */}
-        {item.status === "waiting_approval" && pendingApprovals.length > 0 && onResolve && (
-          <section className="rounded-xl bg-amber-bg p-3">
-            <div className="mb-1.5 flex items-center gap-1.5 text-[12px] font-semibold text-amber">
-              <ShieldAlert size={13} />
-              <span>等待人工审批（{pendingApprovals.length}）</span>
-            </div>
-            <div className="space-y-2">
-              {pendingApprovals.map((app) => {
-                const busy = approvalBusy?.[app.approvalId];
-                return (
-                  <div key={app.approvalId} className="rounded-lg bg-surface/80 p-2.5">
-                    <div className="text-[12px] leading-[1.5] text-fg">{app.summary}</div>
-                    {app.payload.command && (
-                      <code className="mt-1 block rounded bg-subtle px-2 py-1 font-code text-[11px] text-fg-muted">
-                        $ {app.payload.command}
-                      </code>
-                    )}
-                    <div className="mt-2 flex gap-1.5">
-                      <button
-                        type="button"
-                        disabled={Boolean(busy)}
-                        className="inline-flex items-center gap-1 rounded-full bg-accent px-3 py-1 text-[11.5px] font-medium text-accent-contrast hover:opacity-90 disabled:opacity-50"
-                        onClick={() => onResolve(app.approvalId, true)}
-                      >
-                        {busy === "approve" ? <Loader2 size={11} className="animate-spin" /> : <Check size={11} />}
-                        允许执行
-                      </button>
-                      <button
-                        type="button"
-                        disabled={Boolean(busy)}
-                        className="inline-flex items-center gap-1 rounded-full bg-red-bg px-3 py-1 text-[11.5px] font-medium text-red hover:opacity-85 disabled:opacity-50"
-                        onClick={() => onResolve(app.approvalId, false)}
-                      >
-                        {busy === "reject" ? <Loader2 size={11} className="animate-spin" /> : <X size={11} />}
-                        拒绝
-                      </button>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          </section>
-        )}
-
         {/* 实时执行步骤：默认收成一行（最新步骤 + 总数），按需展开完整轨迹 */}
         <section className="pt-1">
+          {item.status === "unconfirmed" &&
+            <p className="mb-2 text-[11.5px] text-fg-muted">未收到节点的终态事件。</p>}
           {node.phases.length === 0 ? (
             <>
               <div className="mb-2 flex items-center justify-between">
@@ -426,11 +370,8 @@ export function TaskNodeDetailDrawer({
           <section className="pt-1">
             <div className="mb-1.5 flex items-center gap-1 text-[11.5px] font-medium text-fg-faint">
               <Brain size={11} />
-              <span>思考过程</span>
+              <span>已收到推理信号</span>
             </div>
-            <pre className="m-0 max-h-[160px] overflow-y-auto rounded-lg bg-subtle/60 p-3 font-sans text-[11.5px] leading-[1.6] break-words whitespace-pre-wrap text-fg-muted">
-              {node.thinking}
-            </pre>
           </section>
         )}
 

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { GitChangesResult, GitDiffScope, GitFileDiffResult, GitPathOperationResult, GitStatusResult } from "@myagent/protocol-sdk";
+import { belongsToRoot, createRefreshBatch } from "./editor-refresh";
 import { daemonRpc } from "./daemon-rpc";
 
 export interface ChangesSource {
@@ -35,7 +36,7 @@ function sourceKey(source: ChangesSource | null): string {
  * 统一本地仓库 / 任务 worktree 的变更数据：
  * 列表只在面板可见时轮询；选中文件按需读取，避免一次拉取整仓 patch。
  */
-export function useRepoChanges(source: ChangesSource | null, active = true) {
+export function useRepoChanges(source: ChangesSource | null, active = true, { listOnly = false } = {}) {
   const key = sourceKey(source);
   const [scope, setScope] = useState<GitDiffScope>(source?.kind === "worktree" ? "base" : "working");
   const [state, setState] = useState<RepoChangesState>({ status: null, changes: null, loading: false, error: null });
@@ -75,7 +76,7 @@ export function useRepoChanges(source: ChangesSource | null, active = true) {
     try {
       const effectiveScope: GitDiffScope = current.kind === "worktree" ? "base" : scope;
       const [status, changes] = await Promise.all([
-        daemonRpc.request<GitStatusResult>("git.status", { cwd: current.cwd }),
+        listOnly ? null : daemonRpc.request<GitStatusResult>("git.status", { cwd: current.cwd }),
         daemonRpc.request<GitChangesResult>("git.changes", {
           cwd: current.cwd,
           scope: effectiveScope,
@@ -91,6 +92,7 @@ export function useRepoChanges(source: ChangesSource | null, active = true) {
         lastSignature.current = signature;
         setRevision((n) => n + 1);
       }
+      if (listOnly) return;
       setSelectedPath((previous) => {
         const files = changes.files;
         if (previous && files.some((item) => item.path === previous)) return previous;
@@ -104,29 +106,43 @@ export function useRepoChanges(source: ChangesSource | null, active = true) {
         error: err instanceof Error ? err.message : String(err)
       }));
     }
-  }, [active, scope, key]);
+  }, [active, scope, key, listOnly]);
 
   useEffect(() => {
     void refresh(true);
+    return () => { listSeq.current++; };
   }, [refresh]);
 
   // 可见时低频轮询 + 窗口聚焦/引擎事件即时刷新。
   useEffect(() => {
     if (!active || !source?.cwd) return;
-    const timer = window.setInterval(() => void refresh(false), POLL_MS);
-    const onFocus = () => void refresh(true);
+    let force = false;
+    const batch = createRefreshBatch(async () => {
+      const forced = force;
+      force = false;
+      await refresh(forced);
+    });
+    const timer = window.setInterval(() => {
+      if (document.visibilityState !== "hidden") batch.request();
+    }, POLL_MS);
+    const onFocus = () => {
+      force = true;
+      batch.request();
+    };
     const onVisibility = () => {
-      if (document.visibilityState === "visible") void refresh(true);
+      if (document.visibilityState === "visible") onFocus();
     };
     const unsub = daemonRpc.onEvent((ev) => {
       const type = String(ev.type ?? "");
       if (type === "git.changed" || type === "fs.changed" || type === "worktree.committed" || type === "task.finished") {
-        void refresh(true);
+        if (type === "fs.changed" && !belongsToRoot(String(ev.path ?? ""), source.cwd)) return;
+        onFocus();
       }
     });
     window.addEventListener("focus", onFocus);
     document.addEventListener("visibilitychange", onVisibility);
     return () => {
+      batch.dispose();
       window.clearInterval(timer);
       window.removeEventListener("focus", onFocus);
       document.removeEventListener("visibilitychange", onVisibility);
@@ -137,7 +153,7 @@ export function useRepoChanges(source: ChangesSource | null, active = true) {
   // 按需读取选中文件；列表刷新后 revision 变化会重新读取，保证 Agent 写入后 diff 不陈旧。
   useEffect(() => {
     const current = sourceRef.current;
-    if (!active) return;
+    if (!active || listOnly) return;
     if (!current?.cwd || !selectedPath) {
       setFile(EMPTY_FILE);
       return;
@@ -162,7 +178,7 @@ export function useRepoChanges(source: ChangesSource | null, active = true) {
     return () => {
       fileSeq.current++;
     };
-  }, [selectedPath, scope, revision, key, fileRetry, active]);
+  }, [selectedPath, scope, revision, key, fileRetry, active, listOnly]);
 
   const operate = useCallback(async (method: "git.stage" | "git.unstage" | "git.discard", input: { paths?: string[]; all?: boolean }) => {
     const current = sourceRef.current;

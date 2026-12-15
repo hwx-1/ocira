@@ -183,6 +183,8 @@ export const ExpertConfigSchema = ExpertDefinitionSchema.transform((raw) => {
 export type ExpertConfig = z.infer<typeof ExpertConfigSchema>;
 
 export const ExpertSaveParamsSchema = z.object({
+  /** Creation must not replace an existing or reserved expert ID. */
+  createOnly: z.boolean().optional(),
   id: z.string().min(1).max(80),
   name: z.string().min(1).max(80),
   description: z.string().max(1000).default(""),

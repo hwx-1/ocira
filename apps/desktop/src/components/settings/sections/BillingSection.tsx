@@ -1,149 +1,115 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useLayoutEffect, useRef, useState } from "react";
 import { RefreshCw } from "lucide-react";
-import type { BillingOverview, CloudSession } from "@myagent/protocol-sdk";
-import { cloudOverview, cloudRedeem, loadCloudSession, saveOverviewCache } from "../../../lib/cloud-client";
+import type { CloudSession } from "@myagent/protocol-sdk";
+import { cloudRedeem, cloudRequiresEngine } from "../../../lib/cloud-client";
 import { t, useI18n } from "../../../lib/i18n";
 import { formatCount } from "../../../lib/workspace-types";
 import { useSettings } from "../context";
 import { Button, Card, Note, Row, SectionHeader, TextInput } from "../primitives";
+import { StatTile } from "../charts";
+import { errorText, nextGrantAt, useCloudOverview } from "./account-data";
 
-function Stat({ value, label }: { value: string; label: string }) {
+function Redeem({ base, session, refresh }: { base: string; session: CloudSession; refresh: () => Promise<void> }) {
+  const { lang } = useI18n();
+  const en = lang === "en";
+  const [code, setCode] = useState("");
+  const [pending, setPending] = useState(false);
+  const [feedback, setFeedback] = useState<{ error: boolean; text: string } | null>(null);
+  const current = useRef(false);
+  const locked = useRef(false);
+  useLayoutEffect(() => {
+    current.current = true;
+    return () => { current.current = false; };
+  }, []);
+  const send = async () => {
+    if (locked.current || code.trim().length < 6) return;
+    locked.current = true;
+    setPending(true);
+    setFeedback(null);
+    try {
+      const result = await cloudRedeem(base, session, code.trim());
+      if (!current.current) return;
+      setCode("");
+      setFeedback({
+        error: false,
+        text: en
+          ? `${result.kind === "plan" ? "Plan redeemed." : "Credits redeemed."} Balance: ${formatCount(result.balance)}`
+          : `${result.kind === "plan" ? "套餐兑换成功。" : "算力点兑换成功。"}余额：${formatCount(result.balance)}`
+      });
+      await refresh();
+    } catch (error) {
+      if (current.current) setFeedback({ error: true, text: errorText(error) });
+    } finally {
+      locked.current = false;
+      if (current.current) setPending(false);
+    }
+  };
   return (
-    <div className="flex flex-col gap-0.5 py-2">
-      <strong className="text-[18px] font-semibold tracking-[-0.02em] text-fg tabular-nums">{value}</strong>
-      <span className="text-[11.5px] text-fg-faint">{label}</span>
-    </div>
+    <Card title={en ? "Redeem a code" : "兑换码"}>
+      <div className="flex flex-wrap gap-2">
+        <TextInput className="min-w-0 flex-1 basis-52" value={code} disabled={pending} maxLength={256}
+          autoComplete="off" spellCheck={false} aria-label={t("billing.redeemPlaceholder")}
+          placeholder={t("billing.redeemPlaceholder")} onChange={(event) => setCode(event.target.value)}
+          onKeyDown={(event) => { if (event.key === "Enter" && !event.nativeEvent.isComposing) { event.preventDefault(); void send(); } }} />
+        <Button variant="primary" disabled={code.trim().length < 6} busy={pending} onClick={() => void send()}>
+          {t("billing.redeemAction")}
+        </Button>
+      </div>
+      {feedback && <div role={feedback.error ? "alert" : "status"}>
+        <Note tone={feedback.error ? "err" : "ok"}>{feedback.text}</Note>
+      </div>}
+    </Card>
   );
 }
 
-/** 用量与计费：套餐 / 余额 / 周期用量 / 兑换码（数据来自云网关计费接口） */
 export function BillingSection() {
-  useI18n();
-  const { connected, prefs, onRefreshLocal } = useSettings();
-  const [session] = useState<CloudSession | null>(() => loadCloudSession());
-  const [cloud, setCloud] = useState<BillingOverview | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [redeemCode, setRedeemCode] = useState("");
-  const [redeemBusy, setRedeemBusy] = useState(false);
-  const [redeemMsg, setRedeemMsg] = useState<string | null>(null);
-
-  const refresh = useCallback(async () => {
-    const current = loadCloudSession();
-    if (!current) return;
-    setLoading(true);
-    setError(null);
-    try {
-      const overview = await cloudOverview(prefs.cloudRelayUrl, current);
-      setCloud(overview);
-      saveOverviewCache(overview);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setLoading(false);
-    }
-  }, [prefs.cloudRelayUrl]);
-
-  useEffect(() => {
-    void refresh();
-  }, [refresh]);
-
-  const redeem = async () => {
-    if (!session) return;
-    setRedeemBusy(true);
-    setRedeemMsg(null);
-    setError(null);
-    try {
-      const result = await cloudRedeem(prefs.cloudRelayUrl, session, redeemCode.trim());
-      setRedeemMsg(
-        result.kind === "plan"
-          ? `兑换成功：已开通套餐，余额 ${formatCount(result.balance)} 算力点`
-          : `兑换成功：+${formatCount(result.credits)} 算力点，余额 ${formatCount(result.balance)}`
-      );
-      setRedeemCode("");
-      await refresh();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setRedeemBusy(false);
-    }
-  };
-
-  const periodPct = cloud
-    ? Math.min(100, Math.round((cloud.usage30d.credits / Math.max(1, cloud.plan.periodCredits)) * 100))
-    : 0;
-  const nextGrantAt = cloud ? cloud.periodStartedAt + cloud.plan.periodDays * 86400_000 : 0;
-
+  const { lang } = useI18n();
+  const en = lang === "en";
+  const { connected, prefs, session } = useSettings();
+  const base = prefs.cloudRelayUrl;
+  const { data: cloud, loading, error, refresh } = useCloudOverview(base, session, connected);
+  const ready = Boolean(session && (connected || !cloudRequiresEngine));
+  const nextGrant = cloud ? nextGrantAt(cloud) : null;
   return (
     <div>
-      <SectionHeader title={t("billing.title")} desc={t("billing.desc")} />
-
-      <Card
-        title={t("billing.plan")}
-        right={
-          <Button
-            onClick={() => {
-              onRefreshLocal();
-              void refresh();
-            }}
-            disabled={!connected || loading}
-            busy={loading}
-          >
-            <RefreshCw size={13} />
-            {t("common.refresh")}
-          </Button>
-        }
-      >
-        {session && cloud ? (
+      <SectionHeader title={t("billing.title")} desc={en ? "Cloud plan, credit balance and the last 30 days of cloud usage." : "云账号套餐、算力点余额和最近 30 天的云端用量。"} />
+      <Card title={t("billing.plan")} right={
+        <Button onClick={() => void refresh()} disabled={!ready} busy={loading}>
+          <RefreshCw size={13} />{t("common.refresh")}
+        </Button>
+      }>
+        {!session ? <Note>{en ? "Sign in to see your cloud balance and redeem a code." : "登录云账号后可查看余额和兑换算力点。"}</Note>
+          : !ready ? <Note tone="warn">{en ? "Signed in, but the local engine is offline. Cloud balance is unavailable." : "云账号已登录，但本机引擎未连接，暂时无法读取余额。"}</Note>
+          : !cloud && loading ? <div role="status" className="text-xs text-fg-muted">{t("common.loading")}</div>
+          : null}
+        {error && <div role="alert"><Note tone="err">{error}</Note></div>}
+        {cloud && (
           <>
-            <div className="flex flex-wrap items-baseline gap-3">
-              <span className="rounded-full bg-accent px-2.5 py-0.5 text-[11px] font-semibold text-accent-contrast">{cloud.plan.name}</span>
-              <span className="text-[22px] font-semibold text-fg">
-                {formatCount(cloud.balance)}
-                <em className="ml-1.5 text-[11.5px] font-normal text-fg-faint">{t("billing.balance")}</em>
-              </span>
-              {cloud.planExpiresAt !== null && (
-                <span className="text-[11.5px] text-fg-faint">
-                  {t("billing.expires")} {new Date(cloud.planExpiresAt).toLocaleDateString()}
-                </span>
-              )}
+            <div className="grid grid-cols-2 gap-x-5">
+              <StatTile value={formatCount(cloud.balance)} label={t("billing.balance")} />
+              <StatTile value={cloud.plan.name} label={t("billing.plan")} />
             </div>
-            <div className="mt-2.5 h-1.5 overflow-hidden rounded-full bg-active">
-              <span className="block h-full rounded-full bg-accent" style={{ width: `${periodPct}%` }} />
-            </div>
-            <div className="mt-2 text-[11.5px] text-fg-faint">
-              {t("billing.period")} {formatCount(cloud.usage30d.credits)} / {formatCount(cloud.plan.periodCredits)}（{periodPct}%） ·{" "}
-              {t("billing.nextGrant")} {new Date(nextGrantAt).toLocaleDateString()}
-            </div>
-            <div className="mt-3 grid grid-cols-2 gap-2.5 lg:grid-cols-4">
-              <Stat value={formatCount(cloud.usage30d.requests)} label={t("billing.requests")} />
-              <Stat value={formatCount(cloud.usage30d.inputTokens)} label={t("billing.inputTokens")} />
-              <Stat value={formatCount(cloud.usage30d.outputTokens)} label={t("billing.outputTokens")} />
-              <Stat value={formatCount(cloud.usage30d.credits)} label={t("billing.credits")} />
-            </div>
-            <div className="mt-3 flex flex-wrap items-center gap-2">
-              <TextInput
-                className="min-w-0 flex-1 basis-52"
-                value={redeemCode}
-                placeholder={t("billing.redeemPlaceholder")}
-                onChange={(e) => setRedeemCode(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && !redeemBusy && redeemCode.trim().length >= 6) void redeem();
-                }}
-              />
-              <Button variant="primary" disabled={redeemBusy || redeemCode.trim().length < 6} busy={redeemBusy} onClick={() => void redeem()}>
-                {t("billing.redeemAction")}
-              </Button>
-            </div>
-            {redeemMsg && <Note tone="ok">{redeemMsg}</Note>}
+            <Row label={en ? "Credits per cycle" : "每周期发放"} desc={en ? `Every ${cloud.plan.periodDays} days` : `每 ${cloud.plan.periodDays} 天`}>
+              <span className="tabular-nums text-sm">{formatCount(cloud.plan.periodCredits)}</span>
+            </Row>
+            {cloud.planExpiresAt !== null && <Row label={t("billing.expires")}>
+              <span className="text-xs">{new Date(cloud.planExpiresAt).toLocaleDateString()}</span>
+            </Row>}
+            {nextGrant !== null && <Row label={t("billing.nextGrant")}>
+              <span className="text-xs">{new Date(nextGrant).toLocaleDateString()}</span>
+            </Row>}
           </>
-        ) : session ? (
-          <div className="text-[11.5px] text-fg-faint">{loading ? t("common.loading") : t("billing.cloudFailed")}</div>
-        ) : (
-          <p className="m-0 text-xs text-fg-muted">登录云端账号后显示算力点额度、周期用量与模型费率；兑换码可开通套餐或充值算力点。</p>
         )}
-        {error && <Note tone="err">{error}</Note>}
       </Card>
+      {cloud && <Card title={en ? "Cloud usage · Last 30 days" : "云端用量 · 最近 30 天"}>
+        <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+          <StatTile value={formatCount(cloud.usage30d.requests)} label={t("billing.requests")} />
+          <StatTile value={formatCount(cloud.usage30d.inputTokens)} label={t("billing.inputTokens")} />
+          <StatTile value={formatCount(cloud.usage30d.outputTokens)} label={t("billing.outputTokens")} />
+          <StatTile value={formatCount(cloud.usage30d.credits)} label={t("billing.credits")} />
+        </div>
+      </Card>}
+      {ready && session && <Redeem key={JSON.stringify([base, session.user.id, session.user.createdAt])} base={base} session={session} refresh={refresh} />}
     </div>
   );
 }

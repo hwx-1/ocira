@@ -60,6 +60,12 @@ test("remote scope enforces dispatch, approvals and projects", async () => {
   assert.equal(check("chat.send", {}), null);
   assert.equal(check("chat.send", { projectPath: project }), null);
   assert.match(check("chat.send", { projectPath: other }) ?? "", /不在远程开放范围/);
+  for (const operation of ["export", "preview", "import", "list", "read", "delete"]) {
+    assert.match(check(`project.conversations.${operation}`, { projectPath: project }) ?? "", /未开放/);
+  }
+  for (const operation of ["preview", "apply", "deviceResult", "undo", "receipts", "review", "dismiss", "scan", "import"]) {
+    assert.match(check(`migration.${operation}`) ?? "", /未开放/);
+  }
   assert.match(check("task.followUp", {}) ?? "", /工作区|taskId/);
   assert.match(check("settings.update", { patch: {} }) ?? "", /未开放/);
   assert.match(check("fs.write", { path: path.join(project, "x") }) ?? "", /未开放/);

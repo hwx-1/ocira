@@ -1,74 +1,104 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { ShieldAlert } from "lucide-react";
 import { SPEED_PRESETS, type SandboxMode, type Speed } from "@myagent/protocol-sdk";
 import { t, useI18n } from "../../../lib/i18n";
 import { formatKeys } from "../../../lib/shortcuts";
 import { useSettings } from "../context";
 import { Button, Card, Note, Row, SectionHeader, Segmented, Select, Switch, TextInput } from "../primitives";
+import { executionPreset, useRuntimeSettingsWrite } from "./runtime-settings";
 
-/** 失焦或回车才提交：避免每敲一个字符就写一次设置 */
-function CommitInput({
-  value,
-  onCommit,
-  placeholder,
-  disabled
-}: {
+const slots: Array<[string, string]> = Array.from({ length: 16 }, (_, i) => [String(i + 1), String(i + 1)]);
+
+/** Explicit save keeps failed edits available to retry and never commits
+ * merely because the user navigates away or presses Escape. */
+function CommitInput({ value, onCommit, placeholder, disabled, label }: {
   value: string;
-  onCommit: (next: string) => void;
-  placeholder?: string;
+  onCommit: (next: string) => boolean | Promise<boolean>;
+  placeholder: string;
+  label: string;
   disabled?: boolean;
 }) {
-  const [draft, setDraft] = useState(value);
-  useEffect(() => setDraft(value), [value]);
+  const [draft, setDraft] = useState<string | null>(null);
+  const changed = draft !== null && draft.trim() !== value;
+  const save = async () => {
+    if (disabled || !changed) return;
+    if (await onCommit(draft.trim())) setDraft(null);
+  };
   return (
-    <TextInput
-      className="w-[260px] max-w-full"
-      value={draft}
-      placeholder={placeholder}
-      disabled={disabled}
-      onChange={(e) => setDraft(e.target.value)}
-      onBlur={() => {
-        if (draft !== value) onCommit(draft.trim());
-      }}
-      onKeyDown={(e) => {
-        if (e.key === "Enter") e.currentTarget.blur();
-      }}
-    />
+    <div className="flex max-w-full flex-wrap items-center justify-end gap-2">
+      <TextInput
+        className="w-[240px] max-w-full"
+        aria-label={label}
+        value={draft ?? value}
+        placeholder={placeholder}
+        disabled={disabled}
+        onChange={(event) => setDraft(event.target.value)}
+        onKeyDown={(event) => {
+          if (event.key === "Escape" && draft !== null) {
+            event.stopPropagation();
+            setDraft(null);
+          } else if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+            event.preventDefault();
+            void save();
+          }
+        }}
+      />
+      {changed && <>
+        <Button variant="primary" disabled={disabled} onClick={() => void save()}>{t("common.save")}</Button>
+        <Button disabled={disabled} onClick={() => setDraft(null)}>{t("common.cancel")}</Button>
+      </>}
+    </div>
   );
 }
 
 /** 一般：权限、执行节奏、输入行为和文件与终端默认值。 */
 export function GeneralSection() {
-  useI18n();
+  const { lang } = useI18n();
+  const isEn = lang === "en";
   const { daemon, prefs, updatePrefs, connected } = useSettings();
   const sandbox = daemon.settings.sandbox;
   const execution = daemon.settings.execution;
   const wakeSupported = typeof navigator !== "undefined" && /Macintosh|Linux/.test(navigator.userAgent);
   const modifier = formatKeys("Mod");
   const [armedFullAccess, setArmedFullAccess] = useState(false);
+  const cancelFullAccess = useRef<HTMLButtonElement>(null);
+  const write = useRuntimeSettingsWrite(connected && !daemon.loading && daemon.ready !== false && !daemon.saving);
+  const preset = executionPreset(execution);
+  useEffect(() => { if (!connected) setArmedFullAccess(false); }, [connected]);
+  useEffect(() => { if (armedFullAccess) cancelFullAccess.current?.focus(); }, [armedFullAccess]);
 
   const setSpeed = (speed: Speed) => {
-    void daemon.update({ execution: { speed, ...SPEED_PRESETS[speed] } });
+    if (speed !== preset) void write.run(() => daemon.update({ execution: { speed, ...SPEED_PRESETS[speed] } }));
   };
 
   const setSandboxMode = (mode: SandboxMode) => {
+    if (write.blocked || mode === sandbox.mode) return;
     if (mode === "full-access" && sandbox.mode !== "full-access") {
       setArmedFullAccess(true);
       return;
     }
     setArmedFullAccess(false);
-    void daemon.update({ sandbox: { mode } });
+    void write.run(() => daemon.update({ sandbox: { mode } }));
   };
 
   return (
     <div>
       <SectionHeader title={t("general.title")} desc={t("general.desc")} />
+      {!connected && <Note>{isEn ? "The local engine is disconnected. Device preferences are still editable." : "本机引擎未连接，仍可修改设备偏好。"}</Note>}
+      {connected && daemon.ready === false && !daemon.loading && !daemon.saving && (
+        <Row label={isEn ? "Engine settings not loaded" : "引擎设置尚未读取"}
+          desc={isEn ? "Refresh before making changes." : "刷新成功后才能修改，避免覆盖未知设置。"}>
+          <Button onClick={() => void daemon.refresh()}>{t("common.refresh")}</Button>
+        </Row>
+      )}
+      {write.busy && <div role="status"><Note>{isEn ? "Saving engine settings…" : "正在保存引擎设置…"}</Note></div>}
+      {write.error && <div role="alert"><Note tone="err">{write.error}</Note></div>}
 
       <Card title={t("general.permission")}>
         <Row label={t("general.mode")} desc={t("general.modeDesc")}>
           <Segmented
             value={sandbox.mode}
-            disabled={!connected}
+            disabled={write.blocked}
             options={[
               ["read-only", t("general.permission.readOnly")],
               ["workspace-write", t("general.permission.workspaceWrite")],
@@ -78,24 +108,31 @@ export function GeneralSection() {
           />
         </Row>
         {armedFullAccess && (
+          <div role="group" aria-label={t("general.permission.fullAccessWarn")}
+            onKeyDown={(event) => {
+              if (event.key === "Escape") { event.stopPropagation(); setArmedFullAccess(false); }
+            }}>
           <Row label={t("general.permission.fullAccessWarn")}>
+            <Button buttonRef={cancelFullAccess} onClick={() => setArmedFullAccess(false)}>{t("common.cancel")}</Button>
             <Button
               variant="danger"
+              disabled={write.blocked}
               onClick={() => {
                 setArmedFullAccess(false);
-                void daemon.update({ sandbox: { mode: "full-access" } });
+                void write.run(() => daemon.update({ sandbox: { mode: "full-access" } }));
               }}
             >
               {t("general.permission.fullAccessConfirm")}
             </Button>
-            <Button onClick={() => setArmedFullAccess(false)}>{t("common.cancel")}</Button>
           </Row>
+          </div>
         )}
         <Row label={t("general.allowNetwork")} desc={t("general.allowNetworkDesc")}>
           <Switch
+            label={t("general.allowNetwork")}
             checked={sandbox.allowNetwork}
-            disabled={!connected || sandbox.mode === "full-access"}
-            onChange={(allowNetwork) => void daemon.update({ sandbox: { allowNetwork } })}
+            disabled={write.blocked || armedFullAccess || sandbox.mode === "full-access"}
+            onChange={(allowNetwork) => void write.run(() => daemon.update({ sandbox: { allowNetwork } }))}
           />
         </Row>
         {sandbox.mode === "full-access" && (
@@ -108,31 +145,77 @@ export function GeneralSection() {
         )}
       </Card>
 
-      <Card title={t("general.speed")}>
-        <Row label={t("general.mode")} desc={t("general.speedDesc")}>
-          <Segmented
-            value={execution.speed}
-            disabled={!connected}
+      <Card title={isEn ? "Task execution" : "任务执行"}>
+        <Row label={isEn ? "Concurrency preset" : "并发预设"} desc={t("general.speedDesc")}>
+          <Segmented<Speed | "custom">
+            value={preset ?? "custom"}
+            disabled={write.blocked}
             options={[
               ["slow", t("general.speed.slow")],
               ["standard", t("general.speed.standard")],
               ["fast", t("general.speed.fast")]
             ]}
-            onChange={setSpeed}
+            onChange={(speed) => { if (speed !== "custom") setSpeed(speed); }}
+          />
+          {!preset && <span className="text-xs text-fg-muted">{isEn ? "Custom" : "自定义"}</span>}
+        </Row>
+        <Row label={isEn ? "Simultaneous tasks" : "同时运行的任务"} desc={isEn ? "The local engine can run 1–16 tasks at once." : "本机引擎可同时运行 1–16 个任务。"}>
+          <Select
+            label={isEn ? "Simultaneous tasks" : "同时运行的任务"}
+            options={slots}
+            value={String(execution.maxConcurrentTasks)}
+            disabled={write.blocked}
+            onChange={(value) => void write.run(() => daemon.update({ execution: { maxConcurrentTasks: Number(value) } }))}
           />
         </Row>
-        <Row label={t("general.concurrency")}>
-          <div className="flex items-center gap-2 text-xs text-fg-muted">
-            <span>
-              {execution.maxConcurrentTasks} 任务 / {execution.maxNodesPerTask} 节点
-            </span>
-          </div>
+        <Row label={isEn ? "Parallel nodes per task" : "每个任务的并行节点"} desc={isEn ? "Independent execution steps can run in parallel. Dependencies still apply." : "仅并行运行彼此独立的步骤，依赖顺序不变。"}>
+          <Select
+            label={isEn ? "Parallel nodes per task" : "每个任务的并行节点"}
+            options={slots}
+            value={String(execution.maxNodesPerTask)}
+            disabled={write.blocked}
+            onChange={(value) => void write.run(() => daemon.update({ execution: { maxNodesPerTask: Number(value) } }))}
+          />
+        </Row>
+        <Row label={isEn ? "Dispatch queued tasks automatically" : "自动派发排队任务"}
+          desc={isEn ? "Start tasks marked for automatic dispatch when a slot is free. Manually claimed tasks and approval rules are unchanged." : "有空闲执行槽时启动标为自动派发的任务；不改变手动认领和审批规则。"}>
+          <Switch
+            label={isEn ? "Dispatch queued tasks automatically" : "自动派发排队任务"}
+            checked={execution.queueAutoDispatch}
+            disabled={write.blocked}
+            onChange={(queueAutoDispatch) => void write.run(() => daemon.update({ execution: { queueAutoDispatch } }))}
+          />
+        </Row>
+        <Row label={t("general.followUp")} desc={isEn
+          ? "Queue waits for this round. Steer inserts the follow-up between tool steps when possible; other requests stay queued. Block waits for you to send after the round ends."
+          : "排队会等待本轮结束。引导会尝试在工具步骤之间插入追问，不适用时仍排队。禁止则须等本轮结束后再发送。"}>
+          <Segmented
+            value={daemon.settings.followUp.mode}
+            disabled={write.blocked}
+            options={[
+              ["queue", t("general.followUp.queue")],
+              ["steer", t("general.followUp.steer")],
+              ["interrupt", t("general.followUp.interrupt")]
+            ]}
+            onChange={(mode) => { if (mode !== daemon.settings.followUp.mode) void write.run(() => daemon.update({ followUp: { mode } })); }}
+          />
+        </Row>
+        <Row label={t("general.keepAwakeWhileRunning")} desc={t(wakeSupported
+          ? "general.keepAwakeWhileRunningDesc"
+          : "general.keepAwakeUnsupported")}>
+          <Switch
+            label={t("general.keepAwakeWhileRunning")}
+            checked={daemon.settings.connection.keepAwakeWhileRunning}
+            disabled={write.blocked || !wakeSupported || daemon.settings.connection.keepAwakeAlways}
+            onChange={(keepAwakeWhileRunning) => void write.run(() => daemon.update({ connection: { keepAwakeWhileRunning } }))}
+          />
         </Row>
       </Card>
 
       <Card title={t("general.interface")}>
         <Row label={t("general.language")}>
           <Select
+            label={t("general.language")}
             value={prefs.language}
             options={[
               ["system", t("general.language.system")],
@@ -164,36 +247,15 @@ export function GeneralSection() {
             onChange={(sendShortcut) => updatePrefs({ sendShortcut: sendShortcut as typeof prefs.sendShortcut })}
           />
         </Row>
-        <Row label={t("general.followUp")} desc={t("general.followUpDesc")}>
-          <Segmented
-            value={daemon.settings.followUp.mode}
-            disabled={!connected}
-            options={[
-              ["queue", t("general.followUp.queue")],
-              ["steer", t("general.followUp.steer")],
-              ["interrupt", t("general.followUp.interrupt")]
-            ]}
-            onChange={(mode) => void daemon.update({ followUp: { mode } }).catch(() => undefined)}
-          />
-        </Row>
-        <Row label={t("general.keepAwakeWhileRunning")} desc={t(wakeSupported
-          ? "general.keepAwakeWhileRunningDesc"
-          : "general.keepAwakeUnsupported")}>
-          <Switch
-            label={t("general.keepAwakeWhileRunning")}
-            checked={daemon.settings.connection.keepAwakeWhileRunning}
-            disabled={!connected || !wakeSupported || daemon.settings.connection.keepAwakeAlways}
-            onChange={(keepAwakeWhileRunning) => void daemon.update({ connection: { keepAwakeWhileRunning } }).catch(() => undefined)}
-          />
-        </Row>
         <Row label={t("general.showContextUsage")} desc={t("general.showContextUsageDesc")}>
           <Switch
+            label={t("general.showContextUsage")}
             checked={prefs.showContextUsage}
             onChange={(showContextUsage) => updatePrefs({ showContextUsage })}
           />
         </Row>
         <Row label={t("general.autoUpdate")} desc={t("general.autoUpdateDesc")}>
-          <Switch checked={prefs.autoCheckUpdate} onChange={(autoCheckUpdate) => updatePrefs({ autoCheckUpdate })} />
+          <Switch label={t("general.autoUpdate")} checked={prefs.autoCheckUpdate} onChange={(autoCheckUpdate) => updatePrefs({ autoCheckUpdate })} />
         </Row>
       </Card>
 
@@ -210,24 +272,27 @@ export function GeneralSection() {
         </Row>
         <Row label={t("general.terminalShell")} desc={t("general.terminalShellDesc")}>
           <CommitInput
+            label={t("general.terminalShell")}
             value={daemon.settings.terminal.shell}
-            disabled={!connected}
+            disabled={write.blocked}
             placeholder="/bin/zsh"
-            onCommit={(shell) => void daemon.update({ terminal: { shell } })}
+            onCommit={(shell) => write.run(() => daemon.update({ terminal: { shell } }))}
           />
         </Row>
         <Row label={t("general.fileOpener")} desc={t("general.fileOpenerDesc")}>
           <CommitInput
+            label={t("general.fileOpener")}
             value={prefs.defaultFileOpener}
             placeholder="Visual Studio Code"
-            onCommit={(defaultFileOpener) => updatePrefs({ defaultFileOpener })}
+            onCommit={(defaultFileOpener) => { updatePrefs({ defaultFileOpener }); return true; }}
           />
         </Row>
         <Row label={t("general.defaultWorkspace")} desc={t("general.defaultWorkspaceDesc")}>
           <CommitInput
+            label={t("general.defaultWorkspace")}
             value={prefs.defaultWorkspace}
             placeholder="~/"
-            onCommit={(defaultWorkspace) => updatePrefs({ defaultWorkspace })}
+            onCommit={(defaultWorkspace) => { updatePrefs({ defaultWorkspace }); return true; }}
           />
         </Row>
       </Card>

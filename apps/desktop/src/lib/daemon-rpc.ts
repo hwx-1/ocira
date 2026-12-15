@@ -1,3 +1,4 @@
+import { recordEngineTiming, replyTimings } from "./reply-timing";
 /**
  * 桌面端与本机引擎的 JSON-RPC 2.0 客户端。
  *
@@ -329,3 +330,5 @@ class DaemonRpcClient {
 }
 
 export const daemonRpc = new DaemonRpcClient();
+daemonRpc.onEvent(recordEngineTiming);
+daemonRpc.onState((state) => { if (state === "closed") replyTimings.clear(); });

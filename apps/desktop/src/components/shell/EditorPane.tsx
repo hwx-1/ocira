@@ -50,6 +50,10 @@ export function EditorPane({ filePath }: EditorPaneProps) {
       .request<FsReadResult>("fs.read", { path: filePath })
       .then((res) => {
         if (!alive) return;
+        if (res.truncated) {
+          setState({ loading: false, error: "文件超出编辑上限，请在外部编辑器中打开。", content: "", binary: false });
+          return;
+        }
         setState({ loading: false, error: null, content: res.content, binary: res.binary });
       })
       .catch((err: unknown) => {

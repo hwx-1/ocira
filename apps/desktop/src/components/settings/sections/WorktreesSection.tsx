@@ -1,10 +1,10 @@
-import React, { useCallback, useEffect, useState } from "react";
-import { RefreshCw, Trash2 } from "lucide-react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import { RefreshCw } from "lucide-react";
 import type { ProjectInfo } from "@myagent/protocol-sdk";
 import { daemonRpc } from "../../../lib/daemon-rpc";
 import { t, useI18n } from "../../../lib/i18n";
 import { useSettings } from "../context";
-import { Button, Card, Note, Row, SectionHeader, Select, Switch, TextInput } from "../primitives";
+import { Button, Card, DangerConfirm, Note, Row, SectionHeader, Select, Switch, TextInput } from "../primitives";
 
 interface WorktreeItem {
   worktreePath: string;
@@ -23,56 +23,98 @@ export function WorktreesSection() {
   const [projects, setProjects] = useState<ProjectInfo[]>([]);
   const [cwd, setCwd] = useState("");
   const [items, setItems] = useState<WorktreeItem[]>([]);
-  const [busy, setBusy] = useState<"list" | "prune" | null>(null);
-  const [message, setMessage] = useState<string | null>(null);
+  const [loadingProjects, setLoadingProjects] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [pruning, setPruning] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [message, setMessage] = useState<{ tone: "ok" | "err"; text: string } | null>(null);
   const [root, setRoot] = useState(worktrees.root);
   const [keep, setKeep] = useState(String(worktrees.keep));
+  const rootValid = !root.trim() || /^(?:\/|[a-z]:[/\\]|\\\\)/iu.test(root.trim());
+  const nextKeep = Number(keep);
+  const keepValid = /^\d+$/u.test(keep) && Number.isInteger(nextKeep) && nextKeep >= 0 && nextKeep <= 200;
+  const storageDirty = root.trim() !== worktrees.root || keep !== String(worktrees.keep);
+  const requests = useRef({ projects: 0, list: 0 });
+  const action = useRef(false);
+  const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
 
   useEffect(() => setRoot(worktrees.root), [worktrees.root]);
   useEffect(() => setKeep(String(worktrees.keep)), [worktrees.keep]);
 
-  useEffect(() => {
+  const loadProjects = useCallback(async () => {
     if (!connected) return;
-    void daemonRpc
-      .request<ProjectInfo[]>("project.list", {})
-      .then((list) => {
-        setProjects(list);
-        if (list[0]) setCwd(list[0].path);
-      })
-      .catch(() => undefined);
+    const id = ++requests.current.projects;
+    setLoadingProjects(true);
+    try {
+      const list = await daemonRpc.request<ProjectInfo[]>("project.list", {});
+      if (requests.current.projects !== id) return;
+      setProjects(list);
+      setCwd((current) => list.some((project) => project.path === current) ? current : list[0]?.path ?? "");
+    } catch (error) {
+      if (requests.current.projects === id) setMessage({ tone: "err", text: errorText(error) });
+    } finally {
+      if (requests.current.projects === id) setLoadingProjects(false);
+    }
   }, [connected]);
+
+  useEffect(() => {
+    if (!connected) {
+      setProjects([]); setCwd(""); setItems([]);
+      setLoadingProjects(false); setLoading(false);
+    }
+    void loadProjects();
+    const stop = connected ? daemonRpc.onEvent((event) => {
+      if (event.type === "project.added" || event.type === "project.removed") void loadProjects();
+    }) : undefined;
+    return () => { requests.current.projects++; stop?.(); };
+  }, [connected, loadProjects]);
 
   const loadList = useCallback(async () => {
     if (!connected || !cwd) return;
-    setBusy("list");
-    setMessage(null);
+    const id = ++requests.current.list;
+    setLoading(true);
     try {
       const res = await daemonRpc.request<{ worktrees: WorktreeItem[] }>("worktree.list", { cwd });
-      setItems(res.worktrees);
-    } catch (err) {
-      setMessage(err instanceof Error ? err.message : String(err));
+      if (requests.current.list === id) setItems(res.worktrees);
+    } catch (error) {
+      if (requests.current.list === id) setMessage({ tone: "err", text: errorText(error) });
     } finally {
-      setBusy(null);
+      if (requests.current.list === id) setLoading(false);
     }
   }, [connected, cwd]);
 
   useEffect(() => {
+    setItems([]);
+    setLoading(false);
     void loadList();
+    return () => { requests.current.list++; };
   }, [loadList]);
 
+  const save = async (patch: Partial<typeof worktrees>) => {
+    if (!connected || action.current) return;
+    action.current = true;
+    setSaving(true);
+    setMessage(null);
+    try {
+      await daemon.update({ worktrees: patch });
+      setMessage({ tone: "ok", text: t("worktrees.settingsSaved") });
+    } catch (error) {
+      setMessage({ tone: "err", text: errorText(error) });
+    } finally { action.current = false; setSaving(false); }
+  };
+
   const prune = async () => {
-    if (!cwd) return;
-    setBusy("prune");
+    if (!connected || !cwd || !worktrees.keep || action.current || loading) return;
+    action.current = true;
+    setPruning(true);
     setMessage(null);
     try {
       const res = await daemonRpc.request<{ removed: string[]; skipped: string[] }>("worktree.prune", { cwd });
-      setMessage(t("worktrees.pruneResult", { removed: res.removed.length, skipped: res.skipped.length }));
+      setMessage({ tone: "ok", text: t("worktrees.pruneResult", { removed: res.removed.length, skipped: res.skipped.length }) });
       await loadList();
-    } catch (err) {
-      setMessage(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(null);
-    }
+    } catch (error) {
+      setMessage({ tone: "err", text: errorText(error) });
+    } finally { action.current = false; setPruning(false); }
   };
 
   return (
@@ -84,39 +126,40 @@ export function WorktreesSection() {
           <TextInput
             className="w-[260px]"
             value={root}
-            placeholder="<git 公共目录>/myagent-worktrees"
-            disabled={!connected}
+            placeholder={t("worktrees.rootPlaceholder")}
+            disabled={!connected || saving || pruning}
             onChange={(e) => setRoot(e.target.value)}
-            onBlur={() => {
-              if (root.trim() !== worktrees.root) void daemon.update({ worktrees: { root: root.trim() } });
-            }}
+            aria-label={t("worktrees.root")} aria-invalid={!rootValid || undefined}
           />
         </Row>
         <Row label={t("worktrees.keep")} desc={t("worktrees.keepDesc")}>
           <TextInput
             className="w-[96px]"
             value={keep}
-            disabled={!connected}
+            disabled={!connected || saving || pruning}
             onChange={(e) => setKeep(e.target.value)}
-            onBlur={() => {
-              const next = Math.min(Math.max(Number(keep) || 0, 0), 200);
-              setKeep(String(next));
-              if (next !== worktrees.keep) void daemon.update({ worktrees: { keep: next } });
-            }}
+            inputMode="numeric" aria-label={t("worktrees.keep")} aria-invalid={!keepValid || undefined}
           />
+        </Row>
+        {(!rootValid || !keepValid) && <Note tone="err">{t(!rootValid ? "worktrees.invalidRoot" : "worktrees.invalidKeep")}</Note>}
+        <Row label={t("worktrees.storage")}>
+          <Button variant="primary" disabled={!connected || !storageDirty || !rootValid || !keepValid || pruning}
+            busy={saving} onClick={() => void save({ root: root.trim(), keep: nextKeep })}>{t("worktrees.save")}</Button>
         </Row>
         <Row label={t("worktrees.autoCleanup")} desc={t("worktrees.autoCleanupDesc")}>
           <Switch
             checked={worktrees.autoCleanup}
-            disabled={!connected}
-            onChange={(autoCleanup) => void daemon.update({ worktrees: { autoCleanup } })}
+            disabled={!connected || saving || pruning}
+            label={t("worktrees.autoCleanup")}
+            onChange={(autoCleanup) => void save({ autoCleanup })}
           />
         </Row>
         <Row label={t("worktrees.deleteOnArchive")} desc={t("worktrees.deleteOnArchiveDesc")}>
           <Switch
             checked={worktrees.deleteOnArchive}
-            disabled={!connected}
-            onChange={(deleteOnArchive) => void daemon.update({ worktrees: { deleteOnArchive } })}
+            disabled={!connected || saving || pruning}
+            label={t("worktrees.deleteOnArchive")}
+            onChange={(deleteOnArchive) => void save({ deleteOnArchive })}
           />
         </Row>
       </Card>
@@ -125,14 +168,13 @@ export function WorktreesSection() {
         title={t("worktrees.current")}
         right={
           <div className="flex items-center gap-2">
-            <Button onClick={() => void loadList()} disabled={!connected || !cwd} busy={busy === "list"}>
+            <Button onClick={() => { setMessage(null); void loadProjects(); if (cwd) void loadList(); }} disabled={!connected || pruning} busy={loading || loadingProjects}>
               <RefreshCw size={13} />
               {t("common.refresh")}
             </Button>
-            <Button variant="danger" onClick={() => void prune()} disabled={!connected || !cwd} busy={busy === "prune"}>
-              <Trash2 size={13} />
-              {t("worktrees.prune")}
-            </Button>
+            <DangerConfirm key={cwd} label={t("worktrees.prune")} confirmLabel={t("worktrees.confirmPrune")}
+              disabled={!connected || !cwd || !worktrees.keep || loading || pruning || saving || storageDirty}
+              onConfirm={() => void prune()} />
           </div>
         }
       >
@@ -140,13 +182,14 @@ export function WorktreesSection() {
           <Select
             className="w-[320px]"
             value={cwd}
-            disabled={!connected || projects.length === 0}
+            disabled={!connected || projects.length === 0 || pruning}
             options={projects.map((project) => [project.path, project.name] as [string, string])}
-            onChange={setCwd}
+            onChange={(path) => { setMessage(null); setCwd(path); }}
           />
         </Row>
+        <Note>{t("worktrees.pruneSafety")}</Note>
         {items.length === 0 ? (
-          <div className="mt-2 text-xs text-fg-faint">{t("worktrees.empty")}</div>
+          <div className="mt-2 text-xs text-fg-faint">{t(loading || loadingProjects ? "common.loading" : !cwd ? "worktrees.noProject" : "worktrees.empty")}</div>
         ) : (
           <div className="mt-2 flex flex-col">
             {items.map((item) => (
@@ -155,13 +198,14 @@ export function WorktreesSection() {
                   {item.branch ?? item.worktreePath}
                 </span>
                 <span className="shrink-0 text-[11px] text-fg-faint">
-                  {item.taskId ? `${item.taskId} · ${item.worktreeState ?? "—"}` : t("worktrees.orphan")}
+                  {[item.taskId ? `${item.taskId} · ${item.worktreeState ?? "—"}` : t("worktrees.orphan"),
+                    !item.exists ? t("worktrees.missing") : ""].filter(Boolean).join(" · ")}
                 </span>
               </div>
             ))}
           </div>
         )}
-        {message && <Note>{message}</Note>}
+        {message && <div role={message.tone === "err" ? "alert" : "status"}><Note tone={message.tone}>{message.text}</Note></div>}
       </Card>
     </div>
   );

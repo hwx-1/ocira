@@ -147,10 +147,22 @@ export class ExpertRegistry {
     this.saveState();
   }
 
-  private atomicWrite(filePath: string, content: string): void {
+  private atomicWrite(filePath: string, content: string, createOnly = false): void {
     const tmp = `${filePath}.${process.pid}.${crypto.randomUUID().slice(0, 6)}.tmp`;
-    fs.writeFileSync(tmp, content, "utf8");
-    fs.renameSync(tmp, filePath);
+    try {
+      fs.writeFileSync(tmp, content, { encoding: "utf8", flag: "wx" });
+      // A same-directory hard link publishes the completed file while refusing
+      // to overwrite an expert created externally after the registry check.
+      if (createOnly) fs.linkSync(tmp, filePath);
+      else fs.renameSync(tmp, filePath);
+    } catch (err) {
+      if (createOnly && (err as NodeJS.ErrnoException).code === "EEXIST") {
+        throw new Error(`专家文件已存在: ${path.basename(filePath)}，请更换 ID`);
+      }
+      throw err;
+    } finally {
+      try { fs.unlinkSync(tmp); } catch { /* renamed or unavailable */ }
+    }
   }
 
   private watchChanges(): void {
@@ -318,7 +330,8 @@ export class ExpertRegistry {
       throw new Error("专家 ID 只能包含字母、数字、点、下划线和连字符，且必须以字母或数字开头");
     }
     const existing = this.experts.get(input.id);
-    if (existing && this.pluginStatus?.(input.id)) {
+    if (input.createOnly && this.idUnavailable(input.id)) throw new Error(`专家 ID 已存在或被占用: ${input.id}`);
+    if (this.pluginStatus?.(input.id)) {
       throw new Error("插件专家为只读，请通过插件升级或卸载修改");
     }
 
@@ -360,14 +373,14 @@ export class ExpertRegistry {
     if (version !== undefined) frontmatter.version = version;
 
     const content = this.serialize(frontmatter, input.systemPrompt);
-    this.atomicWrite(filePath, content);
+    this.atomicWrite(filePath, content, !existing);
     const config = this.loadSingleFile(filePath);
     if (!config) throw new Error("保存后的专家配置校验失败，请检查字段");
     return this.decorate(this.experts.get(config.id)!);
   }
 
   private resolveCapabilities(input: ExpertSaveParams, existing?: ExpertRecord): ExpertCapability[] {
-    if (input.capabilities?.length) return [...new Set(input.capabilities)];
+    if (input.capabilities !== undefined) return [...new Set(input.capabilities)];
     if (input.allowedTools?.length) {
       // 由协议层在加载时推导；这里仅用于落盘前的统一字段。
       const temp = ExpertConfigSchema.parse({
@@ -425,19 +438,31 @@ export class ExpertRegistry {
     return this.getAnyExpert(id)!;
   }
 
+  private idUnavailable(id: string): boolean {
+    return this.experts.has(id) || !!this.seedFor(id) || !!this.pluginStatus?.(id)
+      || fs.existsSync(path.join(this.dirPath, sanitizeFileName(id)));
+  }
+
+  private availableId(base: string): string {
+    let candidate = base.slice(0, 80);
+    for (let number = 2; this.idUnavailable(candidate); number++) {
+      const suffix = `-${number}`;
+      candidate = base.slice(0, 80 - suffix.length) + suffix;
+    }
+    return candidate;
+  }
+
   public duplicateExpert(id: string, newId?: string, newName?: string): ExpertConfig {
     const source = this.experts.get(id);
     if (!source) throw new Error(`专家不存在: ${id}`);
-    const baseId = newId?.trim() || `${id}-copy`;
-    let candidate = baseId;
-    let suffix = 2;
-    while (this.experts.has(candidate) || fs.existsSync(path.join(this.dirPath, sanitizeFileName(candidate)))) {
-      candidate = `${baseId}-${suffix++}`;
-    }
+    const baseId = newId?.trim() || `${id.slice(0, 75)}-copy`;
+    if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$/.test(baseId)) throw new Error("专家 ID 格式不合法");
+    const candidate = this.availableId(baseId);
     const original = source.config;
     return this.saveExpert({
       id: candidate,
-      name: newName?.trim() || `${original.name} 副本`,
+      createOnly: true,
+      name: newName?.trim() || `${original.name.slice(0, 77)} 副本`,
       description: original.description,
       domain: original.domain,
       skills: original.skills,
@@ -493,20 +518,13 @@ export class ExpertRegistry {
         const data = parsed.data as Record<string, unknown>;
         const originalId = String(data.id ?? "").trim();
         if (!originalId) throw new Error("缺少 id");
-        let id = originalId;
-        if (this.experts.has(id)) {
-          if (!options.rename) throw new Error(`专家 ID 已存在: ${id}`);
-          let suffix = 2;
-          const base = `${originalId}-imported`;
-          id = base;
-          while (this.experts.has(id)) id = `${base}-${suffix++}`;
-        }
-        if (this.seedFor(id) || this.pluginStatus?.(id)) {
-          if (!options.rename) throw new Error(`专家 ID 被内置或插件占用: ${id}`);
-          id = `${id}-imported`;
-        }
+        if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$/.test(originalId)) throw new Error("专家 ID 格式不合法");
+        const occupied = this.idUnavailable(originalId);
+        if (occupied && !options.rename) throw new Error(`专家 ID 已存在或被占用: ${originalId}`);
+        const id = occupied ? this.availableId(`${originalId.slice(0, 71)}-imported`) : originalId;
         const saved = this.saveExpert({
           id,
+          createOnly: true,
           name: String(data.name ?? id),
           description: String(data.description ?? ""),
           domain: (["engineering", "ai-data", "product-design", "business", "general"].includes(String(data.domain))

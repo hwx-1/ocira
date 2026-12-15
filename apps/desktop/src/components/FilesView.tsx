@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ShieldAlert } from "lucide-react";
 import type { GitStatusResult, LogicalModel, TaskModelOption } from "@myagent/protocol-sdk";
+import { belongsToRoot, canReload, createRefreshBatch } from "../lib/editor-refresh";
 import { daemonRpc } from "../lib/daemon-rpc";
 import { currentTheme, languageLabel, languageOf, moveModel, releaseModel, type EditorTheme } from "../lib/monaco-setup";
 import { taskModelName } from "../lib/task-models";
@@ -59,6 +60,7 @@ interface FilesViewProps {
   onDispatchEdit?: (input: { root: string; prompt: string; modelId: string }) => Promise<{ taskId: string }>;
   onManageModels?: () => void;
   onOpenTask?: (taskId: string) => void;
+  getEditProgress?: (taskId: string) => string;
   /** 把当前文件送到工作区的分屏里（编辑器 pane） */
   onOpenInSplit?: (filePath: string) => void;
 }
@@ -84,11 +86,6 @@ interface OpenFile {
 function parentDir(path: string): string {
   const idx = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));
   return idx > 0 ? path.slice(0, idx) : "";
-}
-
-function isInside(child: string, dir: string): boolean {
-  const base = dir.replace(/[/\\]+$/, "");
-  return child === dir || child.startsWith(`${base}/`) || child.startsWith(`${base}\\`);
 }
 
 /** 相对工作区根的展示路径 */
@@ -123,6 +120,7 @@ export function FilesView({
   onDispatchEdit,
   onManageModels,
   onOpenTask,
+  getEditProgress,
   onOpenInSplit
 }: FilesViewProps) {
   const [extraRoots, setExtraRoots] = useState<string[]>([]);
@@ -178,6 +176,17 @@ export function FilesView({
 
   const editorRef = useRef<CodeEditorHandle | null>(null);
   const tabsRef = useRef<OpenFile[]>(tabs);
+  const treeRef = useRef(tree);
+  treeRef.current = tree;
+  // Synchronous versions protect edits made while a read or save is in flight.
+  const versions = useRef(new Map<string, number>());
+  const nextVersion = useRef(0);
+  const touch = useCallback((path: string) => {
+    const version = ++nextVersion.current;
+    versions.current.set(path, version);
+    return version;
+  }, []);
+  const statusSeq = useRef(0);
   const activePathRef = useRef<string | null>(activePath);
   const seenProposals = useRef<Set<string>>(new Set());
   tabsRef.current = tabs;
@@ -228,7 +237,6 @@ export function FilesView({
       const res = await onDispatchEdit({ root: aiRoot, prompt, modelId: aiModelId });
       setAiTaskId(res.taskId);
       setAiInstruction("");
-      flash("AI 改写任务已派发，改动会以 diff 出现在这里");
     } catch (err) {
       setAiError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -291,6 +299,7 @@ export function FilesView({
   };
 
   const refreshGitStatus = useCallback(async () => {
+    const seq = ++statusSeq.current;
     if (!activeRoot || disabled) {
       setGitStatus(null);
       return;
@@ -298,10 +307,10 @@ export function FilesView({
     try {
       const next = await daemonRpc.request<GitStatusResult>("git.status", { cwd: activeRoot });
       // 多根工作区可能选中的是子目录：优先使用引擎返回的真实 repoRoot 拼接路径
-      setGitStatus({ ...next, repoRoot: next.repoRoot || activeRoot });
+      if (seq === statusSeq.current) setGitStatus({ ...next, repoRoot: next.repoRoot || activeRoot });
     } catch {
       // 普通目录 / 无 Git 仓库：文件树仍正常使用，不显示错误条
-      setGitStatus(null);
+      if (seq === statusSeq.current) setGitStatus(null);
     }
   }, [activeRoot, disabled]);
 
@@ -342,16 +351,6 @@ export function FilesView({
     void refreshGitStatus();
   }, [refreshGitStatus]);
 
-  // Agent 落盘 / 提交后同步文件树的 Git 装饰；其他窗口的 git.changed 也走同一入口
-  useEffect(() => {
-    const off = daemonRpc.onEvent((ev) => {
-      if (ev.type === "git.changed" || ev.type === "task.finished" || ev.type === "worktree.changed") {
-        void refreshGitStatus();
-      }
-    });
-    return off;
-  }, [refreshGitStatus]);
-
   // 主题跟随外壳（设置页切换 / 系统深浅色）
   useEffect(() => {
     const onPrefs = () => setTheme(currentTheme());
@@ -364,10 +363,25 @@ export function FilesView({
     };
   }, []);
 
-  /** 从磁盘重读某个已打开文件（保留/丢弃草稿由调用方决定） */
-  const reloadPath = useCallback(async (path: string, announce = true) => {
+  const markStale = useCallback((path: string) => {
+    setTabs((prev) => prev.map((t) => t.path === path && !t.stale ? { ...t, stale: true } : t));
+  }, []);
+
+  /** Only explicit, confirmed reloads can discard a draft. Never replace newer keystrokes. */
+  const reloadPath = useCallback(async (path: string, explicit = true) => {
+    const tab = tabsRef.current.find((t) => t.path === path);
+    if (!canReload(tab, explicit, true)) return;
+    if (tab?.dirty && !window.confirm(`${baseName(path)} 有未保存的修改，重载后丢弃？`)) return;
+    const version = touch(path);
     try {
       const res = await daemonRpc.request<FsReadResult>("fs.read", { path });
+      const current = tabsRef.current.find((t) => t.path === path);
+      if (!canReload(current, explicit, versions.current.get(path) === version)) return;
+      if (activePathRef.current !== path || (!current?.binary && !editorRef.current)) {
+        markStale(path);
+        return;
+      }
+      if (!res.binary) editorRef.current?.setValue(res.content);
       setTabs((prev) =>
         prev.map((t) =>
           t.path === path
@@ -375,30 +389,68 @@ export function FilesView({
             : t
         )
       );
-      if (activePathRef.current === path) editorRef.current?.setValue(res.content);
-      if (announce) flash(`已重载 ${baseName(path)}（${res.size} 字节）`);
+      if (explicit) flash(`已重载 ${baseName(path)}（${res.size} 字节）`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      if (versions.current.get(path) === version) setError(err instanceof Error ? err.message : String(err));
     }
-  }, []);
+  }, [markStale, touch]);
 
-  // 其他窗口 / Agent 落盘后：刷新已加载目录；已打开文件按"是否当前 + 是否脏"决定重载还是打标
+  // Coalesce notifications before issuing RPCs. React can replay state updaters;
+  // never perform directory reads from inside one.
   useEffect(() => {
-    return daemonRpc.onEvent((ev) => {
-      if (String(ev.type ?? "") !== "fs.changed") return;
+    if (disabled) return;
+    let disposed = false;
+    const dirs = new Set<string>();
+    const changedTabs = new Set<string>();
+    const batch = createRefreshBatch(async () => {
+      const pending = [...dirs];
+      const paths = [...changedTabs];
+      dirs.clear();
+      changedTabs.clear();
+      const active = activePathRef.current;
+      const tab = tabsRef.current.find((t) => t.path === active);
+      const reload = tab && !tab.dirty && paths.includes(tab.path) && editorRef.current
+        ? reloadPath(tab.path, false) : undefined;
+      const refresh = refreshGitStatus();
+      for (const dir of pending) {
+        if (disposed) break;
+        await loadDir(dir);
+      }
+      await Promise.all([refresh, reload]);
+    });
+    const off = daemonRpc.onEvent((ev) => {
+      const type = String(ev.type ?? "");
+      if (type === "git.changed" || type === "task.finished" || type === "worktree.changed") {
+        batch.request();
+        return;
+      }
+      if (type !== "fs.changed") return;
       const changed = String(ev.path ?? "");
       if (!changed) return;
-      void refreshGitStatus();
-      setTree((prev) => {
-        for (const dir of Object.keys(prev)) if (isInside(changed, dir)) void loadDir(dir);
-        return prev;
-      });
       const tab = tabsRef.current.find((t) => t.path === changed);
-      if (!tab) return;
-      if (changed === activePathRef.current && !tab.dirty) void reloadPath(changed, false);
-      else setTabs((prev) => prev.map((t) => (t.path === changed ? { ...t, stale: true } : t)));
+      if (tab && !changedTabs.has(changed)) {
+        changedTabs.add(changed);
+        markStale(changed);
+      }
+      if (!belongsToRoot(changed, activeRoot)) {
+        if (tab) batch.request();
+        return;
+      }
+      // Only the closest loaded parent lists the changed entry.
+      for (let dir = parentDir(changed); dir; dir = parentDir(dir)) {
+        if (treeRef.current[dir]) {
+          dirs.add(dir);
+          break;
+        }
+      }
+      batch.request();
     });
-  }, [loadDir, reloadPath, refreshGitStatus]);
+    return () => {
+      disposed = true;
+      batch.dispose();
+      off();
+    };
+  }, [activeRoot, disabled, loadDir, markStale, reloadPath, refreshGitStatus]);
 
   /** 新提议自动打开审阅（每个 approvalId 只强开一次）；提议消失后退出审阅 */
   useEffect(() => {
@@ -451,12 +503,12 @@ export function FilesView({
     const existing = tabsRef.current.find((t) => t.path === entryPath);
     if (existing) {
       setActivePath(entryPath);
-      if (existing.stale) void reloadPath(entryPath, false);
+      if (existing.stale && !existing.dirty) void reloadPath(entryPath, false);
       return;
     }
     try {
       const res = await daemonRpc.request<FsReadResult>("fs.read", { path: entryPath });
-      setTabs((prev) => [
+      setTabs((prev) => prev.some((t) => t.path === res.path) ? prev : [
         ...prev,
         {
           path: res.path,
@@ -479,7 +531,7 @@ export function FilesView({
     setReviewId(null);
     const tab = tabsRef.current.find((t) => t.path === path);
     setActivePath(path);
-    if (tab?.stale) void reloadPath(path, false);
+    if (tab?.stale && !tab.dirty) void reloadPath(path, false);
   };
 
   // Git / 变更审阅页请求「在编辑器打开」：常驻挂载时组件不会重新执行 props 初始化，
@@ -520,6 +572,7 @@ export function FilesView({
   const closeTab = (path: string) => {
     const tab = tabsRef.current.find((t) => t.path === path);
     if (tab?.dirty && !window.confirm(`${baseName(path)} 有未保存的修改，关闭后丢弃？`)) return;
+    versions.current.delete(path);
     releaseModel(path);
     setTabs((prev) => {
       const index = prev.findIndex((t) => t.path === path);
@@ -536,11 +589,15 @@ export function FilesView({
 
   const saveValue = useCallback(async (value: string) => {
     const path = activePathRef.current;
-    if (!path || saving) return;
+    const tab = tabsRef.current.find((t) => t.path === path);
+    if (!path || !tab || tab.binary || tab.truncated || saving || disabled) return;
+    if (tab.stale && !window.confirm(`${baseName(path)} 已在磁盘上变更，仍要覆盖？`)) return;
+    const version = touch(path);
     setSaving(true);
     setError(null);
     try {
       const res = await daemonRpc.request<{ path: string; bytes: number; mtime: number }>("fs.write", { path, content: value });
+      if (versions.current.get(path) !== version) return;
       setTabs((prev) => prev.map((t) => (t.path === path ? { ...t, content: value, size: res.bytes, mtime: res.mtime, dirty: false, stale: false } : t)));
       flash(`已保存 ${baseName(path)} · ${res.bytes} 字节`);
     } catch (err) {
@@ -548,14 +605,16 @@ export function FilesView({
     } finally {
       setSaving(false);
     }
-  }, [saving]);
+  }, [saving, disabled, touch]);
 
   /** Monaco 每次内容变化只上报"脏"，不把全文提升到 React 状态 */
   const markDirty = useCallback(() => {
     const path = activePathRef.current;
     if (!path) return;
-    setTabs((prev) => prev.map((t) => (t.path === path ? (t.dirty ? t : { ...t, dirty: true }) : t)));
-  }, []);
+    touch(path);
+    if (tabsRef.current.find((t) => t.path === path)?.dirty) return;
+    setTabs((prev) => prev.map((t) => t.path === path ? { ...t, dirty: true } : t));
+  }, [touch]);
 
   const createEntry = async () => {
     if (!creating || !createName.trim() || !activeRoot) return;
@@ -582,6 +641,7 @@ export function FilesView({
         path: activeTab.path,
         newPath: joinPath(parent, renameName.trim())
       });
+      versions.current.delete(res.path);
       moveModel(res.path, res.newPath);
       setTabs((prev) => prev.map((t) => (t.path === res.path ? { ...t, path: res.newPath } : t)));
       if (activePathRef.current === res.path) setActivePath(res.newPath);
@@ -599,6 +659,7 @@ export function FilesView({
     setError(null);
     try {
       await daemonRpc.request("fs.delete", { path, recursive: true });
+      versions.current.delete(path);
       releaseModel(path);
       setTabs((prev) => prev.filter((t) => t.path !== path));
       setActivePath((cur) => (cur === path ? null : cur));
@@ -801,6 +862,7 @@ export function FilesView({
         <div className="relative min-h-0 flex-1">
           {reviewProposal ? (
             <ProposalReview
+              key={reviewProposal.approvalId}
               proposal={reviewProposal}
               compact={docked}
               active={visible}
@@ -824,7 +886,7 @@ export function FilesView({
                 path={activeTab.path}
                 content={activeTab.content}
                 theme={theme}
-                readOnly={disabled}
+                readOnly={disabled || activeTab.truncated}
                 onChange={markDirty}
                 onSave={(value) => void saveValue(value)}
                 onCursor={setCursor}
@@ -857,6 +919,7 @@ export function FilesView({
               error={aiError}
               dirty={dirty}
               taskId={aiTaskId}
+              progress={aiTaskId && visible ? getEditProgress?.(aiTaskId) : undefined}
               busy={aiBusy}
               disabled={disabled}
               canSubmit={Boolean(aiInstruction.trim()) && !aiBusy && !disabled && Boolean(aiRoot)}

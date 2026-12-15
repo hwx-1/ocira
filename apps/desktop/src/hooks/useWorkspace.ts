@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { AddPersonalModelInput, UpdatePersonalModelInput, ExpertConfig, LocalSkillView, LogicalModel, ModelPoolSnapshot, TaskModelChoice, TaskModelOption, WorktreeDiffResult } from "@myagent/protocol-sdk";
+import { t } from "../lib/i18n";
+import type { ManagedMemory, MemoryPatch } from "../lib/memory-manager";
 import { daemonRpc, type ConnectionState } from "../lib/daemon-rpc";
 import {
   applyTaskEvent,
@@ -8,7 +10,6 @@ import {
   type AttachmentInfo,
   type ComputerActionEntry,
   type ComputerFrameSnapshot,
-  type MemoryEntry,
   type PluginInfo,
   type ProjectInfo,
   type TaskDetail,
@@ -27,15 +28,20 @@ interface TaskEventsResult {
 export function useWorkspace(enabled: boolean) {
   const [connState, setConnState] = useState<ConnectionState>(daemonRpc.getState());
   const [tasks, setTasks] = useState<TaskSummary[]>([]);
+  const [tasksReady, setTasksReady] = useState(false);
   const [details, setDetails] = useState<Record<string, TaskDetail>>({});
   const [experts, setExperts] = useState<ExpertConfig[]>([]);
+  const expertRead = useRef(0);
   const [models, setModels] = useState<LogicalModel[]>([]);
   const [taskModels, setTaskModels] = useState<TaskModelOption[] | null>(null);
   const [approvals, setApprovals] = useState<ApprovalItem[]>([]);
   const [projects, setProjects] = useState<ProjectInfo[]>([]);
   const [plugins, setPlugins] = useState<PluginInfo[]>([]);
   const [skills, setSkills] = useState<LocalSkillView[]>([]);
-  const [memories, setMemories] = useState<MemoryEntry[]>([]);
+  const [memories, setMemories] = useState<ManagedMemory[]>([]);
+  const [memoriesReady, setMemoriesReady] = useState(false);
+  const [memoryError, setMemoryError] = useState<string | null>(null);
+  const memoryRead = useRef(0);
   const [computerActions, setComputerActions] = useState<ComputerActionEntry[]>([]);
   const [latestComputerFrame, setLatestComputerFrame] = useState<ComputerFrameSnapshot | null>(null);
   const [loading, setLoading] = useState(false);
@@ -54,40 +60,54 @@ export function useWorkspace(enabled: boolean) {
   const refreshTasks = useCallback(async () => {
     const list = await daemonRpc.request<TaskSummary[]>("task.list", { limit: 100 });
     setTasks(list.filter((t) => !(t as { groupId?: string | null }).groupId));
+    setTasksReady(true);
   }, []);
 
   const refreshExperts = useCallback(async () => {
+    const version = ++expertRead.current;
     const list = await daemonRpc.request<ExpertConfig[]>("experts.list", { includeDisabled: true });
-    setExperts(list);
+    if (version === expertRead.current) setExperts(list);
   }, []);
+
+  const applyExpert = useCallback((saved: ExpertConfig) => {
+    ++expertRead.current;
+    setExperts((previous) => previous.some((expert) => expert.id === saved.id)
+      ? previous.map((expert) => expert.id === saved.id ? saved : expert)
+      : [...previous, saved]);
+    // Keep returned state immediately, then reconcile any out-of-band watcher updates.
+    void refreshExperts().catch(() => undefined);
+  }, [refreshExperts]);
 
   const saveExpert = useCallback(async (input: unknown) => {
     const saved = await daemonRpc.request<ExpertConfig>("experts.save", { expert: input });
-    setExperts((prev) => [...prev.filter((expert) => expert.id !== saved.id), saved]);
+    applyExpert(saved);
     return saved;
-  }, []);
+  }, [applyExpert]);
 
   const deleteExpert = useCallback(async (id: string) => {
-    await daemonRpc.request("experts.delete", { id });
+    const result = await daemonRpc.request<{ deleted: boolean }>("experts.delete", { id });
+    if (!result.deleted) throw new Error("专家删除未确认");
+    ++expertRead.current;
     setExperts((prev) => prev.filter((expert) => expert.id !== id));
-  }, []);
+    void refreshExperts().catch(() => undefined);
+  }, [refreshExperts]);
 
   const setExpertEnabled = useCallback(async (id: string, enabled: boolean) => {
     const saved = await daemonRpc.request<ExpertConfig>("experts.setEnabled", { id, enabled });
-    setExperts((prev) => prev.map((expert) => expert.id === id ? saved : expert));
-  }, []);
+    applyExpert(saved);
+  }, [applyExpert]);
 
   const duplicateExpert = useCallback(async (id: string) => {
     const saved = await daemonRpc.request<ExpertConfig>("experts.duplicate", { id });
-    setExperts((prev) => [...prev.filter((expert) => expert.id !== saved.id), saved]);
+    applyExpert(saved);
     return saved;
-  }, []);
+  }, [applyExpert]);
 
   const resetBuiltinExpert = useCallback(async (id: string) => {
     const saved = await daemonRpc.request<ExpertConfig>("experts.resetBuiltin", { id });
-    setExperts((prev) => prev.map((expert) => expert.id === id ? saved : expert));
+    applyExpert(saved);
     return saved;
-  }, []);
+  }, [applyExpert]);
 
   const exportExperts = useCallback(async (ids?: string[]) => {
     return daemonRpc.request<{ files: Array<{ fileName: string; content: string }> }>("experts.export", { ids });
@@ -95,7 +115,9 @@ export function useWorkspace(enabled: boolean) {
 
   const importExperts = useCallback(async (files: Array<{ fileName: string; content: string }>) => {
     const result = await daemonRpc.request<{ imported: string[]; skipped: Array<{ fileName: string; reason: string }> }>("experts.import", { files });
-    await refreshExperts();
+    // The import is already committed. A failed refresh must not tell the
+    // user to import a second time and accidentally create another copy.
+    await refreshExperts().catch(() => undefined);
     return result;
   }, [refreshExperts]);
 
@@ -151,8 +173,20 @@ export function useWorkspace(enabled: boolean) {
   }, []);
 
   const refreshMemories = useCallback(async () => {
-    const list = await daemonRpc.request<MemoryEntry[]>("memory.list");
-    setMemories(list);
+    const version = ++memoryRead.current;
+    try {
+      const list = await daemonRpc.request<ManagedMemory[]>("memory.list");
+      if (version !== memoryRead.current) return;
+      setMemories(list);
+      setMemoriesReady(true);
+      setMemoryError(null);
+    } catch (err) {
+      if (version === memoryRead.current) {
+        setMemoriesReady(false);
+        setMemoryError(err instanceof Error ? err.message : String(err));
+      }
+      throw err;
+    }
   }, []);
 
   const loadBasics = useCallback(async () => {
@@ -223,6 +257,12 @@ export function useWorkspace(enabled: boolean) {
     const unsubState = daemonRpc.onState((state) => {
       setConnState(state);
       if (state === "open") void loadBasics();
+      else {
+        ++expertRead.current;
+        ++memoryRead.current;
+        setMemoriesReady(false);
+        setMemoryError(null);
+      }
     });
 
     const unsubEvent = daemonRpc.onEvent((ev) => {
@@ -604,21 +644,29 @@ export function useWorkspace(enabled: boolean) {
 
   // ---------- 记忆管理 ----------
 
-  const addMemory = useCallback(async (content: string, scope: "global" | "project" | "bot", projectPath?: string, botId?: string) => {
-    const entry = await daemonRpc.request<MemoryEntry>("memory.add", { content, scope, projectPath, botId });
-    setMemories((prev) => [...prev, entry]);
+  const addMemory = useCallback(async (content: string, scope: ManagedMemory["scope"], projectPath?: string, botId?: string) => {
+    const entry = await daemonRpc.request<ManagedMemory>("memory.add", { content, scope, projectPath, botId });
+    ++memoryRead.current;
+    setMemories(prev => [...prev.filter(item => item.id !== entry.id), entry]);
+    void refreshMemories().catch(() => undefined);
     return entry;
-  }, []);
+  }, [refreshMemories]);
 
-  const updateMemory = useCallback(async (id: string, content: string) => {
-    await daemonRpc.request("memory.update", { id, content });
-    setMemories((prev) => prev.map((m) => (m.id === id ? { ...m, content, updatedAt: Date.now() } : m)));
-  }, []);
+  const updateMemory = useCallback(async (id: string, patch: MemoryPatch) => {
+    const result = await daemonRpc.request<{ updated: boolean }>("memory.update", { id, ...patch });
+    if (result?.updated !== true) throw new Error(t("memory.unconfirmed"));
+    ++memoryRead.current;
+    // Only show the accepted update. Reconcile timestamps and source with the engine.
+    setMemories(prev => prev.map(memory => memory.id === id ? { ...memory, ...patch } : memory));
+    void refreshMemories().catch(() => undefined);
+  }, [refreshMemories]);
 
   const deleteMemory = useCallback(async (id: string) => {
     await daemonRpc.request("memory.delete", { id });
-    setMemories((prev) => prev.filter((m) => m.id !== id));
-  }, []);
+    ++memoryRead.current;
+    setMemories(prev => prev.filter(memory => memory.id !== id));
+    void refreshMemories().catch(() => undefined);
+  }, [refreshMemories]);
 
   const refreshComputerFrame = useCallback(async () => {
     const snap = await daemonRpc.request<ComputerFrameSnapshot>("computer.testScreenshot");
@@ -649,10 +697,13 @@ export function useWorkspace(enabled: boolean) {
     loadRemoteModels,
     toggleModel,
     approvals,
+    tasksReady,
     projects,
     plugins,
     skills,
     memories,
+    memoriesReady,
+    memoryError,
     computerActions,
     latestComputerFrame,
     refreshComputerFrame,

@@ -1,5 +1,6 @@
 import { ArrowRight, Bot, Clock3, Send } from "lucide-react";
 import type { EphemeralSwarmView, TaskDetail } from "../../lib/workspace-types";
+import { dependencyState } from "./execution-attention";
 import { EphemeralSwarmCard } from "../EphemeralSwarmCard";
 
 const STATUS = {
@@ -13,6 +14,7 @@ const STATUS = {
 
 export function AgentClaimMap({ swarm, detail }: { swarm: EphemeralSwarmView; detail?: TaskDetail }) {
   const agentNames = new Map(swarm.agents.map((agent) => [agent.id, agent.name]));
+  const board = new Map(swarm.tasks.map(task => [task.id, task]));
   const actor = (id: string) => agentNames.get(id) ?? detail?.nodes[id]?.title ?? id;
   return (
     <section aria-label="任务派发与认领关系" className="flex flex-col gap-3 px-3 pt-3">
@@ -20,7 +22,10 @@ export function AgentClaimMap({ swarm, detail }: { swarm: EphemeralSwarmView; de
         {swarm.tasks.map((task) => {
           const claimant = task.claimedByName || (task.claimedByAgentId ? actor(task.claimedByAgentId) : "");
           const latest = task.progress.at(-1);
+          const dependency = dependencyState(task.dependsOn, id => board.get(id));
           const [status, color] = STATUS[task.status];
+          const dependencyText = dependency.kind === "blocked" ? `前置未交付：${dependency.title}`
+            : dependency.kind === "waiting" ? `等待前置：${dependency.title}` : "";
           return (
             <li key={task.id} data-claim-state={task.status} className="rounded-xl bg-surface px-3 py-2.5">
               <div className="flex flex-wrap items-baseline justify-between gap-1.5">
@@ -42,10 +47,17 @@ export function AgentClaimMap({ swarm, detail }: { swarm: EphemeralSwarmView; de
                   </span>
                 </div>
               </div>
-              {latest && (
+              {dependencyText && (task.status === "open" || task.status === "claimed" || task.status === "failed" || task.status === "cancelled") &&
+                <div className="mt-1 text-[11px] text-fg-muted">{dependencyText}</div>}
+              {task.error && (task.status === "failed" || task.status === "cancelled") &&
+                <div className="mt-1 break-words text-[11px] text-red">{task.error}</div>}
+              {task.status === "completed" && task.outputSummary &&
+                <div className="mt-1 break-words text-[11px] text-fg-muted">交付：{task.outputSummary}</div>}
+              {latest && task.status === "running" && (
                 <div className="mt-1.5 flex items-start justify-between gap-2 text-[11px] text-fg-muted">
                   <span className="min-w-0 break-words" title={latest.summary}>{latest.phase} · {latest.summary}</span>
-                  {latest.percent !== undefined && <span className="shrink-0 tabular-nums">{latest.percent}%</span>}
+                  {task.status === "running" && typeof latest.percent === "number" && Number.isFinite(latest.percent)
+                    && latest.percent >= 0 && latest.percent <= 100 && <span className="shrink-0 tabular-nums">{latest.percent}%</span>}
                 </div>
               )}
             </li>

@@ -317,7 +317,7 @@ export class BotRuntime {
       const projectPath = this.resolveProject(bot, automation);
       const groupContext = automation.group_id ? buildBotGroupContext(automation.group_id) : undefined;
       const effectivePrompt = [
-        loadBotPrompt(bot, { projectPath, groupContext, instruction: input.prompt || automation.prompt, externalEvent: input.externalEvent }),
+        loadBotPrompt(bot, { projectPath, groupContext, instruction: input.prompt || automation.prompt, externalEvent: input.externalEvent, includeMemory: false }),
         buildDirectives()
       ].filter(Boolean).join("\n\n");
       const dispatched = this.hooks.dispatch({

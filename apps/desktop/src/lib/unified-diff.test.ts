@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { applyUnifiedDiff, diffStat, listHunks } from "./unified-diff";
+import { applyUnifiedDiff, diffStat, exceedsDiffBudget, listHunks } from "./unified-diff";
 
 const SINGLE = [
   "--- src/lib/api.ts",
@@ -86,5 +86,21 @@ describe("listHunks", () => {
 describe("diffStat", () => {
   it("合计增删行，不把 --- / +++ 文件头算进去", () => {
     expect(diffStat(MULTI)).toEqual({ added: 2, removed: 2 });
+  });
+});
+
+describe("large file review", () => {
+  it("does not exceed the engine argument limit for long prefixes or suffixes", () => {
+    const middle = "a\n".repeat(160_000);
+    const file = "first\n" + middle + "last";
+    expect(applyUnifiedDiff(file, "@@ -1 +1 @@\n-first\n+start")).toBe("start\n" + middle + "last");
+    expect(applyUnifiedDiff(file, "@@ -160002 +160002 @@\n-last\n+end")).toBe("first\n" + middle + "end");
+  });
+
+  it("bounds line counts, minified lines and bytes before mounting a diff", () => {
+    expect(exceedsDiffBudget("hello\r\nworld", 2)).toBe(false);
+    expect(exceedsDiffBudget("a\n".repeat(50_000))).toBe(true);
+    expect(exceedsDiffBudget("x".repeat(100_001))).toBe(true);
+    expect(exceedsDiffBudget(("x".repeat(500) + "\n").repeat(5_000))).toBe(true);
   });
 });

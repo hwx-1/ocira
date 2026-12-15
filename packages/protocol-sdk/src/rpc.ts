@@ -96,6 +96,12 @@ export const RpcRequestSchema = z.object({
     "project.add",
     "project.remove",
     "project.list",
+    "project.conversations.export",
+    "project.conversations.preview",
+    "project.conversations.import",
+    "project.conversations.list",
+    "project.conversations.read",
+    "project.conversations.delete",
     "attachment.upload",
     "attachment.get",
     "plugin.list",
@@ -232,6 +238,13 @@ export const RpcRequestSchema = z.object({
     "history.syncNow",
     "migration.scan",
     "migration.import",
+    "migration.preview",
+    "migration.apply",
+    "migration.deviceResult",
+    "migration.undo",
+    "migration.receipts",
+    "migration.review",
+    "migration.dismiss",
     "remote.status",
     "remote.pair",
     "remote.revoke",
@@ -588,6 +601,21 @@ export type DaemonEvent = (
       chunk: string;
     }
   | {
+      type: "chat.retry";
+      chatId: string;
+      sessionId?: string;
+      requestId?: string;
+      attempt: number;
+      waitMs: number;
+    }
+  | {
+      type: "chat.thinking";
+      chatId: string;
+      sessionId?: string;
+      requestId?: string;
+      active: boolean;
+    }
+  | {
       type: "chat.compaction";
       chatId: string;
       sessionId?: string;
@@ -603,6 +631,9 @@ export type DaemonEvent = (
     }
   | {
       type: "chat.done";
+      messageId?: number;
+      committedTurn?: { user: ChatMessageView; assistant: ChatMessageView | null };
+      timing?: Record<string, number>;
       artifacts?: AttachmentInfo[];
       chatId: string;
       sessionId?: string;
@@ -616,6 +647,9 @@ export type DaemonEvent = (
     }
   | {
       type: "chat.error";
+      messageId?: number;
+      committedTurn?: { user: ChatMessageView; assistant: ChatMessageView | null };
+      timing?: Record<string, number>;
       chatId: string;
       sessionId?: string;
       requestId?: string;
@@ -623,6 +657,7 @@ export type DaemonEvent = (
     }
   | {
       type: "chat.session.updated";
+      requestId?: string;
       botId: string;
       sessionId: string;
     }
@@ -1084,6 +1119,11 @@ export interface MemoryEntry {
   content: string;
   createdAt: number;
   updatedAt: number;
+  /** Older daemon versions omit capture metadata. */
+  source?: "manual" | "automatic";
+  pinned?: boolean;
+  sourceTaskId?: string | null;
+  sourceSessionId?: string | null;
 }
 
 /** 群聊房间：多个 Bot 在同一项目下并行工作 */

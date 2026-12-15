@@ -533,6 +533,7 @@ function BotCreateStudio({
         expertId,
         ...botRoleInput(template, persona),
         preferredModelId: finalModelId,
+        reasoningEffort,
         projectPath: projectPath || null,
         approvalMode,
         templateId: template?.id ?? null,
@@ -752,6 +753,7 @@ function BotCreateStudio({
               taskModels={taskModels}
               onChange={(nextId, nextPending) => {
                 setLocalImportError(null);
+                if (preferredModelId !== nextId) setReasoningEffort("default");
                 setPreferredModelId(nextId);
                 setPendingLocal(nextPending);
               }}

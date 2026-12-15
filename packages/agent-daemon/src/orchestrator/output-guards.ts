@@ -11,7 +11,13 @@
 export function isIntroOnlyOutput(text: string): boolean {
   const t = text.trim();
   if (!t || t.length > 200) return false;
-  return /^(I'll|I will|Let me|First,?|Now I|我会先|我将先|我先|我来|首先|我需要先|让我|接下来我|我先看|我先熟悉|我先查看|我先了解)/i.test(t);
+  // A discourse marker ("First", "首先") says nothing about whether the answer
+  // is complete. Only continue a short, unambiguous announcement of future work.
+  // Never reinterpret a second sentence, code block, link or conclusion as a preface.
+  const body = t.replace(/[。.！!…]+$/u, "");
+  if (/[\n！？?。；;：:]|\.\s|[，,]\s*(?:结论|建议|原因|已|发现|结果)|(?:完成了|已经|发现了|查到)|\b(?:was|found)\b/iu.test(body)) return false;
+  return /^(?:首先[，,]?\s*)?(?:我(?:将|会|需要)?先|我来|让我)(?:先)?(?:看|查|读|检查|分析|了解|梳理|定位|熟悉|摸清|确认|搜索|检索|浏览|处理|开始|修改|修复|实现|跑|运行|测试|验证|对比|核实|探[索查])/u.test(body)
+    || /^(?:First,?\s+)?(?:I'll|I will|Let me|Now I(?:'ll| will))\s+(?:first\s+)?(?:start|begin|check|inspect|review|look|read|find|search|explore|analy[sz]e|investigate|implement|fix|run|test|verify|examine|trace)\b/i.test(body);
 }
 
 export type NodeOutputProblem = "empty" | "intro-only" | "step-limit" | "length" | "content-filter" | "interrupted";

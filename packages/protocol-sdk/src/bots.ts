@@ -3,6 +3,8 @@
  * 所有时间戳均为 Unix ms；View 不暴露数据库行结构。
  */
 
+import type { ReasoningEffort } from "./model-pool.js";
+
 export type BotApprovalMode = "manual" | "policy";
 export type BotFileKind = "SOUL.md" | "MEMORY.md";
 export type BotTriggerType = "manual" | "schedule" | "webhook";
@@ -277,6 +279,7 @@ export interface BotInfo extends BotExpertSelection {
   /** 角色与职责摘要。SOUL.md 保存完整设定，描述本身不授权工具。 */
   persona: string;
   preferredModelId: string | null;
+  reasoningEffort?: ReasoningEffort;
   /** Bot 文件目录（绝对路径） */
   directory: string;
   /** 默认代码项目；null = 由自动化单独指定或回退首个项目 */
@@ -374,6 +377,7 @@ export interface CreateBotInput {
   expertId?: string | null;
   persona?: string;
   preferredModelId?: string;
+  reasoningEffort?: ReasoningEffort;
   projectPath?: string | null;
   enabled?: boolean;
   approvalMode?: BotApprovalMode;
@@ -401,6 +405,7 @@ export interface UpdateBotInput {
   expertId?: string | null;
   persona?: string;
   preferredModelId?: string | null;
+  reasoningEffort?: ReasoningEffort;
   projectPath?: string | null;
   enabled?: boolean;
   approvalMode?: BotApprovalMode;

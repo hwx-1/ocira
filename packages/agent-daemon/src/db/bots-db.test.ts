@@ -106,6 +106,20 @@ describe("Bot 数据库迁移与运行幂等", () => {
     expect(bot?.approval_mode).toBe("manual");
   });
 
+  it("迁移默认档位、保留同型号偏好并在切换型号时重置", () => {
+    expect(db.getBot("bot_legacy")?.reasoning_effort).toBe("default");
+    db.createBot({ id: "bot_effort", name: "Effort", avatar: "bot", persona: "",
+      preferredModelId: "custom", reasoningEffort: "high", directory: path.join(tempRoot, "bots", "bot_effort") });
+    expect(db.getBot("bot_effort")?.reasoning_effort).toBe("high");
+    db.updateBot("bot_effort", { name: "New", preferredModelId: "custom" });
+    expect(db.getBot("bot_effort")?.reasoning_effort).toBe("high");
+    db.updateBot("bot_effort", { reasoningEffort: "low" });
+    expect(db.listBots().find((b) => b.id === "bot_effort")?.reasoning_effort).toBe("low");
+    db.updateBot("bot_effort", { preferredModelId: "another" });
+    expect(db.getBot("bot_effort")?.reasoning_effort).toBe("default");
+    db.deleteBot("bot_effort");
+  });
+
   it("重复执行迁移不报错", async () => {
     // 构造函数中的迁移已完整跑过；再次执行同一组 PRAGMA/ALTER 条件应全部跳过。
     const cols = db.db.prepare("PRAGMA table_info(bots)").all() as { name: string }[];

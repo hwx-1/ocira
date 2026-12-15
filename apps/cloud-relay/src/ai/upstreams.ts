@@ -1,6 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
 import {
+  ExplicitReasoningEffortSchema,
+  type ExplicitReasoningEffort,
   ModelCapabilitySchema,
   ModelPriceTierSchema,
   OfficialModelProtocolSchema,
@@ -28,6 +30,8 @@ const ModelSchema = z.object({
   id: z.string().min(1),
   displayName: z.string().min(1),
   capabilities: z.array(ModelCapabilitySchema).default([]),
+  // Only advertise effort values that every channel for this logical model accepts.
+  reasoningEfforts: z.array(ExplicitReasoningEffortSchema).optional(),
   contextWindow: z.number().int().min(1024).max(10_000_000).default(128_000),
   protocol: OfficialModelProtocolSchema.default("chat-completions"),
   priceTier: ModelPriceTierSchema.optional(),
@@ -60,6 +64,8 @@ export interface UpstreamChannel {
   apiKey: string;
   enabled: boolean;
   retryAfter: number;
+  /** A model permission failure is not a transient retry hint. */
+  permissionDeniedUntil?: number;
   account: { maxConcurrent: number; inFlight: number; retryAfter: number };
 }
 
@@ -67,6 +73,7 @@ export interface UpstreamModel {
   id: string;
   displayName: string;
   capabilities: ModelCapability[];
+  reasoningEfforts?: ExplicitReasoningEffort[];
   contextWindow: number;
   protocol: OfficialModelProtocol;
   priceTier: ModelPriceTier;

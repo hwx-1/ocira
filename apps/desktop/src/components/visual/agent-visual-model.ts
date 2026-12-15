@@ -81,6 +81,10 @@ export function nodeRoundOf(nodeId: string): number {
   return Number.isFinite(round) && round >= 1 ? round : 1;
 }
 
+// A closed turn can outlive its last visible node event (legacy/replayed data).
+// Do not promote that unknown outcome to contractual completion or failure.
+export type VisualNodeStatus = DagNodeStatus | "unconfirmed";
+
 export interface VisualNodeItem {
   node: NodeState;
   nodeId: string;
@@ -88,7 +92,7 @@ export interface VisualNodeItem {
   expertId: string;
   agentName: string;
   agentAccent: AgentAccent;
-  status: DagNodeStatus;
+  status: VisualNodeStatus;
   /** 所属对话轮次（首轮 = 1） */
   round: number;
   stage: number;
@@ -121,7 +125,7 @@ export interface AgentLane {
   domain: string;
   skills: string[];
   accent: AgentAccent;
-  status: DagNodeStatus;
+  status: VisualNodeStatus;
   tasks: VisualNodeItem[];
   completedCount: number;
   runningCount: number;
@@ -195,11 +199,12 @@ export function estimateNodeProgress(node: NodeState): number {
 }
 
 /** 汇总一个 Agent 名下所有认领任务的优先级状态 */
-function aggregateAgentStatus(tasks: VisualNodeItem[]): DagNodeStatus {
+function aggregateAgentStatus(tasks: VisualNodeItem[]): VisualNodeStatus {
   if (tasks.some((t) => t.status === "waiting_approval")) return "waiting_approval";
   if (tasks.some((t) => t.status === "running")) return "running";
   if (tasks.some((t) => t.status === "failed")) return "failed";
   if (tasks.length > 0 && tasks.every((t) => t.status === "completed")) return "completed";
+  if (tasks.some((t) => t.status === "unconfirmed")) return "unconfirmed";
   return "pending";
 }
 
@@ -302,13 +307,13 @@ export function buildTaskVisualOverview(
       const exp = expertMap.get(n.expertId);
       const agentName = exp?.name ?? (n.expertId || "主控 Agent");
       // 任务本身已处于终态（如已完成/中断/取消或历史事件被裁剪）时，不允许子节点继续显示「执行中」
-      const effectiveStatus: DagNodeStatus =
-        isTerminalTask && (n.status === "running" || n.status === "waiting_approval")
-          ? (taskStatus === "completed" ? "completed" : "failed")
+      const effectiveStatus: VisualNodeStatus =
+        (isTerminalTask || taskStatus === "waiting_input") &&
+        (n.status === "running" || n.status === "waiting_approval" || n.status === "pending")
+          ? "unconfirmed"
           : n.status;
-      const effectiveNode: NodeState = effectiveStatus === n.status ? n : { ...n, status: effectiveStatus };
       const item: VisualNodeItem = {
-        node: effectiveNode,
+        node: n,
         nodeId: n.nodeId,
         title: n.title,
         expertId: n.expertId || "default-agent",
@@ -321,7 +326,7 @@ export function buildTaskVisualOverview(
         dependsOn: rawDeps.get(n.nodeId) ?? [],
         dependents: dependentsMap.get(n.nodeId) ?? [],
         isVerificationStep: Boolean(n.isVerificationStep),
-        progressPct: estimateNodeProgress(effectiveNode),
+        progressPct: effectiveStatus === "unconfirmed" ? 0 : estimateNodeProgress(n),
         latestPhase: n.phases[n.phases.length - 1] ?? "",
         phaseCount: n.phases.length,
         hasOutput: Boolean(n.output.trim()),

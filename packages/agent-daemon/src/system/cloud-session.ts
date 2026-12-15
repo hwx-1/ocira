@@ -27,9 +27,9 @@ export interface CloudSessionStatus {
   accessExpiresAt?: number;
 }
 
-class CloudSessionStore {
+export class CloudSessionStore {
   private stored: StoredSession | null;
-  private refreshing: Promise<string | null> | null = null;
+  private refreshing: { owner: StoredSession; promise: Promise<string | null> } | null = null;
 
   constructor() {
     this.stored = this.read();
@@ -93,10 +93,12 @@ class CloudSessionStore {
     const stored = this.stored;
     if (!stored) return null;
     if (stored.session.accessExpiresAt - REFRESH_SKEW_MS > Date.now()) return stored.session.accessToken;
-    this.refreshing ??= this.refresh(stored).finally(() => {
-      this.refreshing = null;
+    if (this.refreshing?.owner === stored) return this.refreshing.promise;
+    const promise = this.refresh(stored).finally(() => {
+      if (this.refreshing?.owner === stored) this.refreshing = null;
     });
-    return this.refreshing;
+    this.refreshing = { owner: stored, promise };
+    return promise;
   }
 
   private async refresh(stored: StoredSession): Promise<string | null> {
@@ -107,6 +109,7 @@ class CloudSessionStore {
         body: JSON.stringify({ refreshToken: stored.session.refreshToken }),
         signal: AbortSignal.timeout(15_000)
       });
+      if (this.stored !== stored) return null;
       if (!res.ok) {
         // 只有凭证本身失效（401/403）才清会话；网络抖动 / 5xx 保留，下次再试
         if (res.status === 401 || res.status === 403) {
@@ -118,6 +121,7 @@ class CloudSessionStore {
         return null;
       }
       const session = CloudSessionSchema.parse(await res.json());
+      if (this.stored !== stored || session.user.id !== stored.session.user.id) return null;
       this.write({ cloudUrl: stored.cloudUrl, session });
       return session.accessToken;
     } catch (err) {

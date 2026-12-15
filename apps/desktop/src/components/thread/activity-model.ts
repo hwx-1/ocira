@@ -271,9 +271,9 @@ export function splitFinalAnswer(steps: NodeStep[]): { processSteps: NodeStep[];
 export function describeCurrentActivity(steps: NodeStep[] | undefined): string {
   const last = steps?.[steps.length - 1];
   if (!last) return "正在准备";
-  if (last.kind === "thinking") return "正在思考";
-  if (last.kind === "text") return last.endedAt === undefined ? "正在撰写回复" : "正在思考";
-  if (last.status !== "running") return "正在思考";
+  if (last.kind === "thinking") return "正在推理";
+  if (last.kind === "text") return last.endedAt === undefined ? "正在撰写回复" : "等待下一步";
+  if (last.status !== "running") return "等待下一步";
   const info = classifyToolLabel(last.label);
   return info.target ? `${info.activeVerb} ${shortenTarget(info.target)}` : info.activeVerb;
 }

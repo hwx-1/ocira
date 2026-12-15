@@ -668,6 +668,7 @@ function BotHome({ bot, experts, models, taskModels, projects, collab, onError, 
   const isEn = lang === "en";
   const [draft, setDraft] = React.useState({
     name: bot.name, avatar: normalizeBotAvatarId(bot.avatar), preferredModelId: bot.preferredModelId ?? "",
+    reasoningEffort: bot.reasoningEffort ?? "default",
     projectPath: bot.projectPath ?? "", approvalMode: bot.approvalMode
   });
   const [pendingLocal, setPendingLocal] = React.useState<PendingLocalSelection | null>(null);
@@ -809,8 +810,8 @@ function BotHome({ bot, experts, models, taskModels, projects, collab, onError, 
             <div className="space-y-3">
               <p className="text-[11px] leading-5 text-fg-faint">
                 {isEn
-                  ? "Structured topic files under memory/<topic>.md. Their index is injected into every chat; secrets are blocked."
-                  : "按主题归档的详细记忆文件（memory/<topic>.md）。索引会自动注入对话上下文，且自动拦截敏感密钥写入。"}
+                  ? "Long-term topic notes under memory/<topic>.md. Only relevant excerpts are recalled in private Bot chats when memory is on."
+                  : "按主题归档的长期记忆（memory/<topic>.md）。开启记忆后，Bot 私聊只读取与当前话题相关的摘录。"}
               </p>
               <div className="flex flex-wrap items-center gap-1.5">
                 {topics.map((topic) => (
@@ -1023,11 +1024,14 @@ function BotHome({ bot, experts, models, taskModels, projects, collab, onError, 
             <span className={LABEL}>{t("model")}</span>
             <BotModelSelector
               value={draft.preferredModelId}
+              reasoningEffort={draft.reasoningEffort}
+              onReasoningEffortChange={(effort) => setDraft((prev) => ({ ...prev, reasoningEffort: effort }))}
               pendingLocal={pendingLocal}
               models={models}
               taskModels={taskModels}
               onChange={(nextId, nextPending) => {
-                setDraft((prev) => ({ ...prev, preferredModelId: nextId }));
+                setDraft((prev) => ({ ...prev, preferredModelId: nextId,
+                  reasoningEffort: prev.preferredModelId === nextId ? prev.reasoningEffort : "default" }));
                 setPendingLocal(nextPending);
               }}
               variant="field"
@@ -1049,7 +1053,7 @@ function BotHome({ bot, experts, models, taskModels, projects, collab, onError, 
               }
               await collab.updateBot(bot.id, {
                 name: draft.name.trim() || bot.name, avatar: draft.avatar, ...expertPatch,
-                preferredModelId: finalModelId,
+                preferredModelId: finalModelId, reasoningEffort: draft.reasoningEffort,
                 projectPath: draft.projectPath || null, approvalMode: draft.approvalMode
               });
               setExpertChoice(undefined);

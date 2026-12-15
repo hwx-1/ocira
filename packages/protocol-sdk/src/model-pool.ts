@@ -1,5 +1,12 @@
 import { z } from "zod";
 
+// "default" means no wire override. Do not infer effort support from the generic
+// reasoning capability: most providers use a different protocol or fixed settings.
+export const ExplicitReasoningEffortSchema = z.enum(["minimal", "low", "medium", "high", "xhigh", "max"]);
+export type ExplicitReasoningEffort = z.infer<typeof ExplicitReasoningEffortSchema>;
+export const ReasoningEffortSchema = z.union([z.literal("default"), ExplicitReasoningEffortSchema]);
+export type ReasoningEffort = z.infer<typeof ReasoningEffortSchema>;
+
 export const ModelCapabilitySchema = z.enum([
   "reasoning",
   "coding",
@@ -62,6 +69,8 @@ export type CreateLogicalModelInput = z.infer<typeof CreateLogicalModelInputSche
 
 /** Azure / Bedrock 等原生协议的附加凭据与配置（不使用裸 apiKey 的厂商走这里） */
 export const EndpointExtraConfigSchema = z.object({
+  /** OpenAI-compatible custom proxy: declare ONLY levels accepted by the actual upstream. */
+  reasoningEfforts: z.array(ExplicitReasoningEffortSchema).optional(),
   azureResourceName: z.string().optional(),
   azureApiVersion: z.string().optional(),
   bedrockRegion: z.string().optional(),
@@ -176,6 +185,7 @@ export const OfficialModelDirectorySchema = z.object({
   data: z.array(z.object({
     id: z.string().min(1),
     display_name: z.string().min(1),
+    reasoning_efforts: z.array(ExplicitReasoningEffortSchema).optional(),
     upstream_model_ids: z.array(z.string().min(1)).optional(),
     protocol: OfficialModelProtocolSchema.default("chat-completions"),
     capabilities: z.array(ModelCapabilitySchema).default([]),
@@ -201,6 +211,7 @@ export interface TaskModelOption {
   providerId?: string;
   /** 完整上游型号。官方通道的 actualModelName 是云网关请求所用的目录 ID。 */
   upstreamModelIds?: string[];
+  reasoningEfforts?: ExplicitReasoningEffort[];
   capabilities: ModelCapability[];
   priceTier?: ModelPriceTier;
   pricing?: z.infer<typeof ModelPricingSchema>;
@@ -251,6 +262,7 @@ export const ChatSendInputSchema = z.object({
   messages: z.array(ChatMessageSchema).min(1),
   attachmentIds: z.array(z.string().min(1).max(128)).max(4).optional(),
   preferredModelId: z.string().optional(),
+  reasoningEffort: ReasoningEffortSchema.optional(),
   strict: z.boolean().default(false),
   /** 续接已有会话；缺省时 daemon 新建会话并在结果中返回 sessionId */
   sessionId: z.string().optional(),
@@ -264,6 +276,8 @@ export const ChatSendInputSchema = z.object({
   skillIds: z.array(z.string().min(1)).max(12).optional(),
   /** 客户端用来识别早于 RPC 响应到达的流事件。 */
   requestId: z.string().min(1).max(128).optional(),
+  /** Local desktop can reconcile persisted rows without fetching the entire thread. */
+  committedTurnV1: z.boolean().optional(),
   /** 显式重试上一条未收到回复的用户消息，复用已落库的该条消息而不重复写入。 */
   retry: z.boolean().optional(),
   /**

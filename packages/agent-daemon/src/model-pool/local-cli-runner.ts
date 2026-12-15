@@ -1,3 +1,4 @@
+import { timing } from "./turn-timing.js";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -165,6 +166,9 @@ export function buildLocalCliCommand(params: LocalCliRunParams): { args: string[
 
 export function runLocalCliStream(params: LocalCliRunParams): LocalCliStreamResult {
   const { args, mode, stdin } = buildLocalCliCommand(params);
+  // A local CLI is opaque: count the process, never infer its internal model turns.
+  timing()?.call();
+  timing()?.attempt();
   if (mode === "antigravity-agentapi") {
     return runAntigravityAgentApi(params, args);
   }

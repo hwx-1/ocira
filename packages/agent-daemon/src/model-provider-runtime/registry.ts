@@ -1,3 +1,4 @@
+import { timing } from "../model-pool/turn-timing.js";
 import {
   providerLogicalModelId,
   redactProviderText,
@@ -173,6 +174,8 @@ export class ProviderRegistry {
     const upstream = this.upstreamModelId(logicalModelId, entry.providerId);
     if (!upstream) throw new Error("Provider 模型目录已变化，请重新扫描");
     try {
+      const trace = timing();
+      trace?.call();
       const budget = new ModelRetryBudget(params.signal, params.onRetry);
       const text = new ReplayText();
       for (let attempt = 0; ; attempt++) {
@@ -182,6 +185,7 @@ export class ProviderRegistry {
         let streaming = false;
         let result;
         try {
+          trace?.attempt();
           result = await entry.child.generate({
             model: upstream,
             system: params.system,
@@ -195,6 +199,7 @@ export class ProviderRegistry {
             signal: params.signal,
             onEvent: (event) => {
               streaming = true;
+              if (event.type === "text-delta" || event.type === "tool-call") trace?.mark("firstSignalMs");
               if (event.type !== "text-delta") { pending.push(event); return; }
               const delta = text.push(event.text);
               if (delta) onEvent?.({ type: "text-delta", text: delta });

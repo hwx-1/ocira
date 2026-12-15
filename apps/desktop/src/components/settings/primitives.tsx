@@ -1,13 +1,24 @@
-import React from "react";
+import React, { createContext, useContext, useId } from "react";
 import { Loader2 } from "lucide-react";
 import { t } from "../../lib/i18n";
 import { eventToKeys } from "../../lib/shortcuts";
+
+const RowLabelContext = createContext<{ labelId: string; descriptionId?: string } | null>(null);
+
+function useRowA11y(explicitLabel?: string) {
+  const row = useContext(RowLabelContext);
+  if (!row) return {};
+  return {
+    ...(!explicitLabel ? { "aria-labelledby": row.labelId } : {}),
+    "aria-describedby": row.descriptionId
+  };
+}
 
 /** 设置页通用控件：全部走 Tailwind 工具类，风格与 Codex 设置页一致（紧凑行、分段控件、胶囊按钮） */
 
 export function SectionHeader({ title, desc }: { title: string; desc?: string }) {
   return (
-    <header className="mb-7">
+    <header className="mb-5">
       <h2 className="m-0 text-[22px] font-semibold tracking-[-0.02em] text-fg">{title}</h2>
       {desc && <p className="m-0 mt-1.5 text-[13px] leading-[1.6] text-fg-muted">{desc}</p>}
     </header>
@@ -26,7 +37,7 @@ export function Card({
   className?: string;
 }) {
   return (
-    <section className={`mb-8 ${className}`}>
+    <section className={`mb-6 ${className}`}>
       {(title || right) && (
         <div className="mb-2 flex items-center justify-between gap-2 pb-1">
           {title && <h3 className="m-0 text-[13px] font-semibold text-fg">{title}</h3>}
@@ -50,6 +61,8 @@ export function Row({
   /** 控件独占一行（长输入 / 列表用） */
   stacked?: boolean;
 }) {
+  const labelId = useId();
+  const heading = { labelId, descriptionId: desc ? `${labelId}-description` : undefined };
   return (
     <div
       className={`gap-x-4 gap-y-2 py-2.5 ${
@@ -57,12 +70,12 @@ export function Row({
       }`}
     >
       <div className={stacked ? "min-w-0" : "min-w-0 flex-1 basis-40"}>
-        <div className="text-[13px] font-medium text-fg">{label}</div>
-        {desc && <div className="mt-0.5 text-[12px] leading-[1.55] text-fg-faint">{desc}</div>}
+        <div id={heading.labelId} className="text-[13px] font-medium text-fg">{label}</div>
+        {desc && <div id={heading.descriptionId} className="mt-0.5 text-[12px] leading-[1.55] text-fg-muted">{desc}</div>}
       </div>
       {children && (
-        <div className={stacked ? "" : "flex max-w-full shrink-0 flex-wrap items-center justify-end gap-2"}>
-          {children}
+        <div className={stacked ? "min-w-0" : "flex min-w-0 max-w-full shrink-0 flex-wrap items-center justify-end gap-2"}>
+          <RowLabelContext.Provider value={heading}>{children}</RowLabelContext.Provider>
         </div>
       )}
     </div>
@@ -80,17 +93,21 @@ export function Switch({
   disabled?: boolean;
   label?: string;
 }) {
+  const ari = useRowA11y(label);
   return (
     <button
       type="button"
       role="switch"
       aria-checked={checked}
       aria-label={label}
+      {...ari}
       disabled={disabled}
       onClick={() => onChange(!checked)}
-      className={`relative h-5 w-9 shrink-0 rounded-full transition-colors disabled:opacity-50 ${checked ? "bg-green" : "bg-active"}`}
+      className="relative inline-flex h-7 w-10 shrink-0 items-center justify-center rounded-full disabled:opacity-50"
     >
-      <span className={`absolute top-0.5 h-4 w-4 rounded-full bg-surface shadow-sm transition-all ${checked ? "left-[18px]" : "left-0.5"}`} />
+      <span aria-hidden className={`relative h-5 w-9 rounded-full motion-safe:transition-colors ${checked ? "bg-green" : "bg-active"}`}>
+        <span className={`absolute left-0.5 top-0.5 h-4 w-4 rounded-full bg-surface shadow-sm motion-safe:transition-transform ${checked ? "translate-x-4" : ""}`} />
+      </span>
     </button>
   );
 }
@@ -99,15 +116,29 @@ export function Segmented<T extends string>({
   value,
   options,
   onChange,
-  disabled
+  disabled,
+  label
 }: {
   value: T;
   options: Array<[T, string]>;
   onChange: (id: T) => void;
   disabled?: boolean;
+  label?: string;
 }) {
+  const ari = useRowA11y(label);
   return (
-    <div className="inline-flex max-w-full flex-wrap gap-0.5 rounded-lg bg-subtle p-0.5">
+    <div role="group" aria-label={label} {...ari} className="inline-flex max-w-full flex-wrap gap-0.5 rounded-lg bg-subtle p-0.5"
+      onKeyDown={event => {
+        if (event.nativeEvent.isComposing || event.altKey || event.ctrlKey || event.metaKey || disabled) return;
+        const keys = ["ArrowLeft", "ArrowRight", "Home", "End"];
+        if (!keys.includes(event.key)) return;
+        const controls = [...event.currentTarget.querySelectorAll<HTMLButtonElement>("button:not([disabled])")];
+        if (!controls.length) return;
+        const index = controls.indexOf(event.target as HTMLButtonElement);
+        const i = event.key === "Home" ? 0 : event.key === "End" ? controls.length - 1
+          : (Math.max(index, 0) + (event.key === "ArrowRight" ? 1 : -1) + controls.length) % controls.length;
+        event.preventDefault(); controls[i]?.focus();
+      }}>
       {options.map(([id, label]) => (
         <button
           type="button"
@@ -143,9 +174,11 @@ export function Select({
   label?: string;
   className?: string;
 }) {
+  const ari = useRowA11y(label);
   return (
     <select
       aria-label={label}
+      {...ari}
       className={`oc-field px-2.5 py-1.5 text-xs disabled:opacity-50 ${className}`}
       value={value}
       disabled={disabled}
@@ -164,11 +197,13 @@ export const INPUT_CLASS =
   "oc-field w-full px-2.5 py-1.5 text-xs disabled:opacity-50";
 
 export function TextInput(props: React.InputHTMLAttributes<HTMLInputElement>) {
-  return <input {...props} className={`${INPUT_CLASS} ${props.className ?? ""}`} />;
+  const aria = useRowA11y(props["aria-label"] || props["aria-labelledby"]);
+  return <input {...aria} {...props} className={`${INPUT_CLASS} ${props.className ?? ""}`} />;
 }
 
 export function TextArea(props: React.TextareaHTMLAttributes<HTMLTextAreaElement>) {
-  return <textarea {...props} className={`${INPUT_CLASS} resize-y ${props.className ?? ""}`} />;
+  const aria = useRowA11y(props["aria-label"] || props["aria-labelledby"]);
+  return <textarea {...aria} {...props} className={`${INPUT_CLASS} resize-y ${props.className ?? ""}`} />;
 }
 
 export function Button({
@@ -179,7 +214,8 @@ export function Button({
   busy,
   type = "button",
   title,
-  buttonRef
+  buttonRef,
+  ariaLabel
 }: {
   children: React.ReactNode;
   onClick?: () => void;
@@ -189,6 +225,7 @@ export function Button({
   type?: "button" | "submit";
   title?: string;
   buttonRef?: React.Ref<HTMLButtonElement>;
+  ariaLabel?: string;
 }) {
   const tone =
     variant === "primary"
@@ -201,12 +238,13 @@ export function Button({
       ref={buttonRef}
       type={type}
       title={title}
+      aria-label={ariaLabel}
       onClick={onClick}
       disabled={disabled || busy}
       aria-busy={busy || undefined}
       className={`oc-button shrink-0 px-3.5 py-1.5 text-[12.5px] ${tone}`}
     >
-      {busy && <Loader2 size={13} className="animate-spin" />}
+      {busy && <Loader2 size={13} className="motion-safe:animate-spin" aria-hidden /> }
       {children}
     </button>
   );
@@ -245,6 +283,9 @@ export function DangerConfirm({
     restore.current = true;
     setArmed(false);
   };
+  React.useEffect(() => {
+    if (disabled && armed) setArmed(false);
+  }, [disabled, armed]);
 
   if (!armed) {
     return (
@@ -254,8 +295,8 @@ export function DangerConfirm({
     );
   }
   return (
-    <div className="flex items-center gap-2" onKeyDown={(event) => {
-      if (event.key === "Escape") {
+    <div className="flex flex-wrap items-center gap-2" role="group" aria-label={confirmLabel} onKeyDown={(event) => {
+      if (event.key === "Escape" && !event.nativeEvent.isComposing) {
         event.preventDefault();
         event.stopPropagation();
         cancel();
@@ -264,7 +305,7 @@ export function DangerConfirm({
       <Button
         variant="danger"
         onClick={() => {
-          setArmed(false);
+          cancel();
           onConfirm();
         }}
         disabled={disabled}

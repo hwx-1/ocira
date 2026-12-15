@@ -71,12 +71,14 @@ async function api(pathname, { method = "GET", body, token, adminKey } = {}) {
   const text = await res.text();
   let data;
   try { data = JSON.parse(text); } catch { data = { raw: text }; }
-  return { status: res.status, data };
+  return { status: res.status, data, retryAfter: res.headers.get("Retry-After") };
 }
 
 // ---------- mock 官方模型上游 ----------
 const USAGE = { prompt_tokens: 1200, completion_tokens: 800, total_tokens: 2000 };
 const attempts = [];
+let releaseSlot;
+const slot = new Promise((resolve) => { releaseSlot = resolve; });
 const upstreamServer = createServer(async (req, res) => {
   if (req.method !== "POST") return res.writeHead(404).end();
   const chunks = [];
@@ -102,6 +104,9 @@ const upstreamServer = createServer(async (req, res) => {
     if (req.headers["x-goog-api-key"] !== "mock-primary-key" || req.headers.authorization || !body.contents) {
       return res.writeHead(400).end();
     }
+    if (body.contents[0]?.parts?.[0]?.text === "共享限流") {
+      return res.writeHead(429, { "Retry-After": "90" }).end('{"error":{"message":"private detail"}}');
+    }
     const candidate = { content: { parts: [{ text: "Gemini 结果" }] } };
     const usageMetadata = { promptTokenCount: 1200, candidatesTokenCount: 600, thoughtsTokenCount: 200 };
     if (req.url.endsWith(":generateContent")) {
@@ -119,6 +124,12 @@ const upstreamServer = createServer(async (req, res) => {
   if (!req.url.endsWith("/chat/completions")) return res.writeHead(404).end();
   const prompt = body.messages?.[0]?.content;
   const primary = req.headers.authorization === "Bearer mock-primary-key";
+  if (prompt === "占用并发槽") {
+    attempts.push({ prompt });
+    await slot;
+  }
+  if (prompt === "暂时故障") return res.writeHead(503).end();
+  if (prompt === "备用限流") return res.writeHead(429).end();
   if (prompt === "测试首包前切换" || prompt === "测试首包后中断") {
     attempts.push({ prompt, primary, model: body.model });
     if (primary && body.stream) {
@@ -163,7 +174,8 @@ fs.writeFileSync(modelsConfig, JSON.stringify({
         { id: "backup", baseUrl: UPSTREAM, apiKey: "mock-backup-key", upstreamModel: "mock-upstream" }
       ]
     },
-    { id: "test-free", displayName: "免费测试模型", baseUrl: UPSTREAM, apiKey: "mock-platform-key", upstreamModel: "mock-upstream", inputPer1k: 0, outputPer1k: 0 },
+    { id: "test-free", displayName: "免费测试模型", inputPer1k: 0, outputPer1k: 0,
+      channels: [{ baseUrl: UPSTREAM, apiKey: "mock-platform-key", upstreamModel: "mock-upstream", maxConcurrent: 1 }] },
     ...["responses", "gemini"].map((protocol) => ({
       id: `test-${protocol}`, displayName: protocol, protocol,
       baseUrl: UPSTREAM, apiKey: "mock-primary-key", upstreamModel: `mock-${protocol}`,
@@ -202,6 +214,7 @@ async function main() {
       CLOUD_RELAY_HOME: path.join(tmpHome, "relay"),
       WEB_APP_URL: "http://localhost:3000",
       DATABASE_URL: "",
+      MYAGENT_ENFORCE_CREDITS: "1",
       ADMIN_API_KEY: ADMIN_KEY,
       OFFICIAL_MODELS_CONFIG: modelsConfig
     },
@@ -268,6 +281,8 @@ async function main() {
     body: JSON.stringify({ model: "test-paid", stream: true, messages: [{ role: "user", content: "hi" }] })
   });
   const sseText = await streamRes.text();
+  assert(/^ocira-prep;dur=\d+, ocira-first;dur=\d+, ocira-attempts;desc="1"$/.test(streamRes.headers.get("Server-Timing") ?? ""),
+    "SSE 流响应只携带时长和尝试计数");
   assert(streamRes.status === 200 && sseText.includes("[DONE]") && sseText.includes("你好"), "流式对话 SSE 透传");
   const ov3 = await overview(token);
   assert(ov3.balance === 2_100_000 - 18, "流式请求按 usage  chunk 计量扣减", `balance=${ov3.balance}`);
@@ -329,7 +344,7 @@ async function main() {
   const beforeFallback = await overview(token);
   const fallback = await chatStream("测试首包前切换");
   const fallbackAttempts = attempts.filter((attempt) => attempt.prompt === "测试首包前切换");
-  assert(fallback.data.raw.includes("你好") && fallback.data.raw.includes("[DONE]")
+  assert(fallback.retryAfter === null && fallback.data.raw.includes("你好") && fallback.data.raw.includes("[DONE]")
     && fallbackAttempts.length === 2 && fallbackAttempts[0].primary && !fallbackAttempts[1].primary
     && fallbackAttempts.every((attempt) => attempt.model === "mock-upstream"), "首个有效 SSE 事件前切换至同型号备用通道");
   const afterFallback = await overview(token);
@@ -366,8 +381,37 @@ async function main() {
   assert(afterProtocols.balance === beforeProtocols.balance - 36, "两种协议各两次请求按上游精确扣点（含 Gemini 推理 tokens）");
   const restricted = await api("/v1/ai/responses", { token, body: { ...responseParams, input: "无模型权限" } });
   const isolated = await api(protocolListPath, { token });
-  assert(restricted.status === 503 && isolated.data.data.find((model) => model.id === "test-responses")?.available === false
+  assert(restricted.status === 503 && restricted.retryAfter === null && isolated.data.data.find((model) => model.id === "test-responses")?.available === false
     && isolated.data.data.find((model) => model.id === "test-gemini")?.available === true, "单型号 403 不停用共享密钥的其他模型");
+
+  console.log("— 阶段 9：通道冷却与重试提示");
+  const freeRequest = (content) => api("/v1/ai/chat/completions", {
+    token, body: { model: "test-free", stream: true, messages: [{ role: "user", content }] }
+  });
+  const held = freeRequest("占用并发槽");
+  try {
+    await waitFor(async () => attempts.some((item) => item.prompt === "占用并发槽"), 5000, "等待并发槽");
+    const busy = await freeRequest("满载");
+    assert(busy.status === 503 && busy.retryAfter === null, "仅并发满载时不猜测恢复时间");
+  } finally {
+    releaseSlot();
+    await held;
+  }
+  const failed = await freeRequest("暂时故障");
+  const cooling = await freeRequest("冷却中");
+  assert(failed.status === 502 && Number(failed.retryAfter) > 0 && Number(failed.retryAfter) <= 5
+    && cooling.status === 503 && Number(cooling.retryAfter) > 0 && Number(cooling.retryAfter) <= Number(failed.retryAfter),
+  "首个失败和后续无可用通道均提示剩余冷却秒数");
+  const limited = await api(`${geminiPath}:generateContent`, {
+    token, body: { contents: [{ role: "user", parts: [{ text: "共享限流" }] }] }
+  });
+  assert(limited.status === 503 && Number(limited.retryAfter) > 60 && Number(limited.retryAfter) <= 90
+    && !JSON.stringify(limited.data).includes("private detail"), "保留超过客户端自动等待上限的提示，不透传错误正文");
+  const alternate = await chatStream("其他账号可用");
+  assert(alternate.status === 200 && alternate.retryAfter === null, "共享密钥限流时仍可立即走另一账号");
+  const allLimited = await chatStream("备用限流");
+  assert(allLimited.status === 503 && Number(allLimited.retryAfter) > 5 && Number(allLimited.retryAfter) <= 15,
+    "共享账号和备用账号均限流时，采用最早可恢复的账号冷却时间");
 
   console.log(`\n🎉 计费全链路冒烟通过：${passed} 项断言全绿\n`);
 }

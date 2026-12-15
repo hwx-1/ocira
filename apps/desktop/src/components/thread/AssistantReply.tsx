@@ -1,10 +1,11 @@
-import React from "react";
+import React, { memo } from "react";
 import { CheckCircle2 } from "lucide-react";
 import { CopyButton, Markdown } from "./Markdown";
 
 /** Shared, unboxed answer layout; process entries are rendered separately by the owning turn. */
-export function AssistantReply({
+export const AssistantReply = memo(function AssistantReply({
   body,
+  bodyRef,
   copyText,
   state,
   label,
@@ -13,6 +14,7 @@ export function AssistantReply({
   actions
 }: {
   body: string;
+  bodyRef?: React.Ref<HTMLDivElement>;
   copyText?: string;
   state: "streaming" | "final" | "partial";
   label?: string;
@@ -31,8 +33,8 @@ export function AssistantReply({
         </div>
       )}
       {body && (
-        <div className="min-w-0 w-full break-words text-[14px] leading-[1.78] text-fg">
-          <Markdown text={body} trailing={state === "streaming" && codeCursor
+        <div ref={body.trim() ? bodyRef : undefined} className="min-w-0 w-full break-words text-[14px] leading-[1.78] text-fg">
+          <Markdown text={body} streaming={state === "streaming"} trailing={state === "streaming" && codeCursor
             ? <span aria-hidden className="inline-block h-[13px] w-[2px] rounded-full bg-fg-muted motion-safe:animate-pulse" />
             : undefined} />
         </div>
@@ -46,4 +48,4 @@ export function AssistantReply({
       {actions}
     </article>
   );
-}
+});

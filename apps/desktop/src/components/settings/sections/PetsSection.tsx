@@ -1,7 +1,7 @@
-import React from "react";
+import React, { useEffect, useState } from "react";
 import { t, useI18n } from "../../../lib/i18n";
 import { BUILTIN_PETS, CUSTOM_PET_ID, petGlyph } from "../../../lib/pets";
-import { bindingOf, formatKeys } from "../../../lib/shortcuts";
+import { bindingOf, formatKeys, subscribeShortcuts } from "../../../lib/shortcuts";
 import { useSettings } from "../context";
 import { Card, Note, Row, SectionHeader, Switch, TextInput } from "../primitives";
 
@@ -9,6 +9,8 @@ import { Card, Note, Row, SectionHeader, Switch, TextInput } from "../primitives
 export function PetsSection() {
   useI18n();
   const { prefs, updatePrefs } = useSettings();
+  const [keys, setKeys] = useState(() => bindingOf("app.togglePet"));
+  useEffect(() => subscribeShortcuts(() => setKeys(bindingOf("app.togglePet"))), []);
 
   return (
     <div>
@@ -16,10 +18,10 @@ export function PetsSection() {
 
       <Card title={t("pets.show")}>
         <Row label={t("pets.show")}>
-          <Switch checked={prefs.petVisible} onChange={(petVisible) => updatePrefs({ petVisible })} />
+          <Switch label={t("pets.show")} checked={prefs.petVisible} onChange={(petVisible) => updatePrefs({ petVisible })} />
         </Row>
         <Row label={t("pets.builtin")} stacked>
-          <div className="grid grid-cols-4 gap-2">
+          <div className="grid grid-cols-[repeat(auto-fit,minmax(92px,1fr))] gap-2">
             {BUILTIN_PETS.map((pet) => (
               <button
                 key={pet.id}
@@ -43,13 +45,14 @@ export function PetsSection() {
             <span className="text-lg leading-none">{petGlyph(CUSTOM_PET_ID, prefs.petCustom)}</span>
             <TextInput
               className="w-[120px]"
+              aria-label={t("pets.custom")}
               value={prefs.petCustom}
               maxLength={4}
               onChange={(e) => updatePrefs({ petCustom: e.target.value, petId: CUSTOM_PET_ID })}
             />
           </div>
         </Row>
-        <Note>{t("pets.toggleShortcut", { keys: formatKeys(bindingOf("app.togglePet")) })}</Note>
+        <Note>{t("pets.toggleShortcut", { keys: formatKeys(keys) })}</Note>
       </Card>
     </div>
   );

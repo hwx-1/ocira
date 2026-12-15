@@ -69,6 +69,15 @@ describe("群任务板：发布 → 各自认领 → 汇报 → 结算", () => {
     expect(first.updates).toContain("bt_a:claimed");
   });
 
+  it("不能通过明确 ID 认领另一个群的任务", async () => {
+    db.createGroup({ id: "grp_other", name: "另一群", projectPath: tempRoot, isolation: "worktree" });
+    db.createGroupBoardTask({ id: "bt_other", groupId: "grp_other", title: "另一群任务", instruction: "不应跨群认领" });
+    const outsider = toolsFor("bot_outsider", "task_outsider");
+    expect(await outsider.call("group.claimTask", { boardTaskId: "bt_other" })).toMatchObject({ claimed: false });
+    expect(db.getGroupBoardTask("bt_other")?.status).toBe("open");
+    expect(outsider.messages).toHaveLength(0);
+  });
+
   it("汇报追加进度并落群消息，结算后不可重复写入", async () => {
     const worker = toolsFor("bot_1", "task_1");
 

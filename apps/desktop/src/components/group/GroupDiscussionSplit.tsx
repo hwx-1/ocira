@@ -9,10 +9,9 @@ import {
 import { resolvePaneColumns } from "../../lib/group-batch";
 import { parseGeneratedAssets } from "../../lib/generated-assets";
 import { useElementWidth } from "../../hooks/useElementWidth";
-import { useTypewriter } from "../../hooks/useTypewriter";
 import { Markdown } from "../thread/Markdown";
 import { GeneratedAssetCards, GeneratedAssetChip } from "../thread/GeneratedAssetCards";
-import { ThinkingRow, WorkingIndicator } from "../thread/ThreadPrimitives";
+import { ReplyProgressRow } from "../thread/ReplyProgressRow";
 import { BotAvatar } from "../BotAvatar";
 
 export interface GroupDiscussionSplitProps {
@@ -250,7 +249,7 @@ function DiscussionPane({
 }) {
   const name = bot?.name ?? participant.botName;
   const streaming = participant.status === "streaming";
-  const shown = useTypewriter(participant.content, streaming);
+  const shown = participant.content;
   const bodyRef = useRef<HTMLDivElement>(null);
   const followKey = `${participant.content.length}:${participant.thinking.length}`;
   // 回复收尾后把「已生成素材」清单从正文里摘出来，渲染成可打开 / 可预览的卡片（生成中不替换，避免抖动）
@@ -278,7 +277,7 @@ function DiscussionPane({
         <span className="min-w-0 flex-1 truncate text-[12px] font-semibold text-fg" title={name}>
           {name}
         </span>
-        <DiscussionChip status={participant.status} />
+        {!streaming && <DiscussionChip status={participant.status} />}
       </header>
 
       {participant.modelId && (
@@ -311,16 +310,11 @@ function DiscussionPane({
           </>
         ) : (
           <>
-            {participant.thinking.trim() && (
-              <div className="mb-1.5">
-                <ThinkingRow
-                  text={participant.thinking}
-                  live={streaming}
-                  durationMs={streaming ? undefined : participant.thinkingDurationMs}
-                  defaultOpen={false}
-                />
-              </div>
-            )}
+            <ReplyProgressRow
+              streaming={streaming} hasReply={!!shown.trim()} reasoning={!!participant.thinking}
+              retry={participant.retry} compacting={participant.compacting}
+              durationMs={participant.thinkingDurationMs} startedAt={participant.createdAt}
+            />
 
             {shown ? (
               <div className="flex flex-col gap-2">
@@ -337,9 +331,7 @@ function DiscussionPane({
                   <GeneratedAssetCards assets={paneAssets} projectPath={projectPath} variant="compact" />
                 )}
               </div>
-            ) : streaming ? (
-              <WorkingIndicator label={participant.thinking.trim() ? "正在思考并组织回复" : "正在思考"} />
-            ) : (
+            ) : streaming ? null : (
               <p className="m-0 text-[11.5px] leading-[1.6] text-fg-faint">没有返回回复内容。</p>
             )}
           </>

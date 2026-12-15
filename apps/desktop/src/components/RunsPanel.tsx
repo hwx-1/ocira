@@ -1,12 +1,12 @@
-import React, { useState } from "react";
-import { Check, Loader2, Plus, RefreshCw, Workflow } from "lucide-react";
+import React, { useEffect, useRef, useState } from "react";
+import { Check, Loader2, Plus, RefreshCw, RotateCw, Workflow } from "lucide-react";
 import type { CollabApi } from "../hooks/useCollab";
 import { baseName, relativeTime, type ProjectInfo, type RunTaskStatus } from "../lib/workspace-types";
 
 const STATUS_LABEL: Record<RunTaskStatus, string> = {
   pending: "等待依赖",
   ready: "可派发",
-  dispatched: "执行中",
+  dispatched: "已派发",
   completed: "已完成",
   failed: "失败",
   blocked: "已阻塞"
@@ -20,6 +20,8 @@ const STATUS_CHIP: Record<RunTaskStatus, string> = {
   failed: "bg-red-bg text-red",
   blocked: "bg-amber-bg text-amber"
 };
+
+const RUN_LABEL = { active: "进行中", completed: "已完成", failed: "需处理", cancelled: "已取消" };
 
 const INPUT =
   "oc-field w-full rounded-lg px-2 py-1.5 text-xs text-fg";
@@ -42,11 +44,22 @@ export function RunsPanel({ collab, projects }: RunsPanelProps) {
   const [deps, setDeps] = useState<string[]>([]);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [confirm, setConfirm] = useState<{ id: string; action: "complete" | "retry" }>();
+  const busyRef = useRef(false);
 
   const run = collab.runDetail?.run ?? null;
   const tasks = collab.runDetail?.tasks ?? [];
+  const doneCount = tasks.filter((task) => task.status === "completed").length;
+  const reviewCount = tasks.filter((task) => task.status === "failed" || task.status === "blocked").length;
+  useEffect(() => {
+    setDeps([]);
+    setConfirm(undefined);
+    setSpec("");
+  }, [run?.id]);
 
   const withBusy = async (key: string, fn: () => Promise<void>) => {
+    if (busyRef.current) return;
+    busyRef.current = true;
     setBusy(key);
     setError(null);
     try {
@@ -54,6 +67,7 @@ export function RunsPanel({ collab, projects }: RunsPanelProps) {
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
+      busyRef.current = false;
       setBusy(null);
     }
   };
@@ -94,7 +108,7 @@ export function RunsPanel({ collab, projects }: RunsPanelProps) {
         <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-2.5">
           {collab.runs.length === 0 && (
             <div className="px-2 py-1.5 text-xs leading-[1.7] text-fg-faint">
-              还没有 Run。Run 是跨任务的 DAG：任务可声明依赖，引擎自动推进并在失败时按重试链重试。
+              还没有 Run。可以把同一目标拆成多个任务，按依赖顺序自动派发。
             </div>
           )}
           {collab.runs.map((r) => (
@@ -113,7 +127,7 @@ export function RunsPanel({ collab, projects }: RunsPanelProps) {
                 </span>
               </span>
               <span className="flex items-center gap-1.5 text-[11px] text-fg-faint">
-                <span className={CHIP + " bg-active"}>{r.status}</span>
+                <span className={CHIP + " bg-active"}>{RUN_LABEL[r.status] ?? r.status}</span>
                 <span>{r.taskCount} 个任务</span>
                 <span className="ml-auto">{relativeTime(r.updatedAt)}</span>
               </span>
@@ -133,7 +147,8 @@ export function RunsPanel({ collab, projects }: RunsPanelProps) {
               <span className="min-w-0 truncate text-[13.5px] font-semibold text-fg" title={run.objective}>
                 {run.objective}
               </span>
-              <span className={`${CHIP} bg-active text-fg-muted`}>{run.status}</span>
+              <span className={`${CHIP} bg-active text-fg-muted`}>{RUN_LABEL[run.status] ?? run.status}</span>
+              <span className="shrink-0 text-[11px] text-fg-muted">已完成 {doneCount}/{tasks.length}{reviewCount ? ` · ${reviewCount} 项需处理` : ""}</span>
               {run.projectPath && <span className={`${CHIP} bg-active text-fg-muted`}>{baseName(run.projectPath)}</span>}
               <div className="flex-1" />
               <button type="button" className={SECONDARY_BTN} onClick={() => void collab.openRun(run.id)}>
@@ -164,7 +179,7 @@ export function RunsPanel({ collab, projects }: RunsPanelProps) {
                 <button
                   type="button"
                   className={PRIMARY_BTN}
-                  disabled={!spec.trim() || busy !== null}
+                  disabled={run.status === "cancelled" || !spec.trim() || busy !== null}
                   onClick={() =>
                     void withBusy("task", async () => {
                       await collab.createRunTask({ runId: run.id, spec: spec.trim(), deps });
@@ -186,7 +201,7 @@ export function RunsPanel({ collab, projects }: RunsPanelProps) {
                     <div className="flex items-center gap-1.5 text-[11px] text-fg-faint">
                       <span>{t.id}</span>
                       <span className={`${CHIP} ${STATUS_CHIP[t.status]}`}>{STATUS_LABEL[t.status]}</span>
-                      {t.attempts > 0 && <span className={CHIP + " bg-active"}>第 {t.attempts} 次失败</span>}
+                      {t.attempts > 0 && <span className={CHIP + " bg-active"}>失败 {t.attempts} 次</span>}
                       {t.workerId && (
                         <button
                           type="button"
@@ -201,33 +216,36 @@ export function RunsPanel({ collab, projects }: RunsPanelProps) {
                     <div className="mt-1 text-xs leading-[1.6] break-words whitespace-pre-wrap text-fg">{t.spec}</div>
                     {t.deps.length > 0 && <div className="mt-1 text-[11px] text-fg-faint">依赖：{t.deps.join("、")}</div>}
                     {t.note && <div className="mt-1 text-[11px] text-amber">备注：{t.note}</div>}
-                    {t.result && <div className="mt-1 text-[11px] text-fg-muted">结果：{t.result}</div>}
-                    <div className="mt-1.5 flex flex-wrap gap-1.5">
-                      <button
-                        type="button"
-                        className={SECONDARY_BTN}
-                        disabled={busy !== null || t.status === "completed"}
-                        onClick={() =>
-                          void withBusy(`done:${t.id}`, async () => {
-                            await collab.updateRunTask({ id: t.id, status: "completed", note: "人工确认完成" });
-                          })
-                        }
-                      >
-                        <Check size={12} /> 标记完成
-                      </button>
-                      <button
-                        type="button"
-                        className={SECONDARY_BTN}
-                        disabled={busy !== null || t.status === "dispatched"}
-                        onClick={() =>
-                          void withBusy(`requeue:${t.id}`, async () => {
-                            await collab.updateRunTask({ id: t.id, status: "ready", note: "人工重新排队" });
-                          })
-                        }
-                      >
-                        重新排队
-                      </button>
-                    </div>
+                    {t.result && <details className="mt-1 text-[11px] text-fg-muted">
+                      <summary className="cursor-pointer">查看交接结果</summary>
+                      <p className="m-0 mt-1 whitespace-pre-wrap break-words">{t.result}</p>
+                    </details>}
+                    {run.status !== "cancelled" && (t.status === "failed" || t.status === "blocked") && (
+                      <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                        {confirm?.id === t.id ? <>
+                          <span className="text-[11px] text-fg-muted" role="status">
+                            {confirm.action === "retry" ? "先核对上次的改动和副作用，确认后再重试。" : "确认已核对产出？下游可能立即开始。"}
+                          </span>
+                          <button type="button" className={SECONDARY_BTN} disabled={busy !== null} onClick={() =>
+                            void withBusy(`run:${t.id}`, async () => {
+                              const retry = confirm.action === "retry";
+                              await collab.updateRunTask({ id: t.id, status: retry ? "pending" : "completed",
+                                note: retry ? "人工确认后重新排队" : "人工核对后标记完成" });
+                              setConfirm(undefined);
+                            })}>{confirm.action === "retry" ? "确认重试" : "确认完成"}</button>
+                          <button type="button" className={SECONDARY_BTN} onClick={() => setConfirm(undefined)}>取消</button>
+                        </> : <>
+                          {t.status === "failed" && <button type="button" className={SECONDARY_BTN} disabled={busy !== null}
+                            onClick={() => setConfirm({ id: t.id, action: "retry" })}>
+                            <RotateCw size={12} /> 重试
+                          </button>}
+                          <button type="button" className={SECONDARY_BTN} disabled={busy !== null}
+                            onClick={() => setConfirm({ id: t.id, action: "complete" })}>
+                            <Check size={12} /> 人工确认完成
+                          </button>
+                        </>}
+                      </div>
+                    )}
                   </div>
                 ))}
               </div>
@@ -238,7 +256,7 @@ export function RunsPanel({ collab, projects }: RunsPanelProps) {
             <Workflow size={28} />
             <h3 className="m-0 text-[19px] font-semibold text-fg">跨任务 Run / Task DAG</h3>
             <p className="m-0 max-w-[420px] text-[12.5px] leading-[1.7]">
-              左侧新建 Run，再往里加任务并勾选依赖。引擎会自动推进：依赖满足即派发 worker，失败按重试链重试，同一链连续 3 次失败熔断，下游自动阻塞。
+              新建 Run 后添加任务并勾选依赖。上游完成才会派发下游；失败会保留现场，等待你核对后重试。
             </p>
           </div>
         )}

@@ -12,6 +12,7 @@ import {
   Cpu,
   CircleUserRound,
   Folder,
+  FolderArchive,
   FolderPlus,
   GitBranch,
   LayoutGrid,
@@ -62,6 +63,7 @@ interface SidebarProps {
   onOpenSettings: (section?: SectionId) => void;
   onAddProject: (path: string, name?: string) => Promise<unknown>;
   onRemoveProject: (path: string) => Promise<unknown>;
+  onOpenProjectArchive?: (path: string) => void;
   chatActive: boolean;
   groupsActive: boolean;
   settingsActive: boolean;
@@ -115,7 +117,7 @@ export function Sidebar(props: SidebarProps) {
   const {
     tasks, approvals, projects, selectedId, unreadTaskIds, onSelect, onArchiveTask, onNewThread, onOpenExperts, onOpenModels,
     onOpenChat, onOpenGroups, onNewGroup, onOpenBots, onQuickCreateBot, bots, activeBotId, onOpenBot, onOpenPlugins, onOpenMemory,
-    onOpenSettings, onAddProject, onRemoveProject, chatActive, groupsActive, settingsActive,
+    onOpenSettings, onAddProject, onRemoveProject, onOpenProjectArchive, chatActive, groupsActive, settingsActive,
     connState, accountName, nickname, accountChip, busy, onLogout
   } = props;
   // 订阅语言切换（导航文案走 i18n）
@@ -433,6 +435,15 @@ export function Sidebar(props: SidebarProps) {
                 >
                   <CirclePlus size={13} />
                 </button>
+                {registeredPaths.has(path) && onOpenProjectArchive && (
+                  <button type="button"
+                    className="flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded text-fg-faint hover:bg-hover hover:text-fg"
+                    title={t("projectArchive.title")}
+                    aria-label={t("projectArchive.openProject", { project: projectNames.get(path) || baseName(path) })}
+                    onClick={() => onOpenProjectArchive(path)}>
+                    <FolderArchive size={13} aria-hidden />
+                  </button>
+                )}
                 {registeredPaths.has(path) && (
                   <button
                     type="button"

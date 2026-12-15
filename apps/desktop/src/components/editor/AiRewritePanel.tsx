@@ -12,6 +12,7 @@ interface AiRewritePanelProps {
   error: string | null;
   dirty: boolean;
   taskId: string | null;
+  progress?: string;
   busy: boolean;
   disabled: boolean;
   canSubmit: boolean;
@@ -102,10 +103,10 @@ export function AiRewritePanel(props: AiRewritePanelProps) {
         </p>
       )}
       {taskId && (
-        <p className="mx-3 mt-1 text-[11px] text-green" role="status">
-          已派发任务 <code className="font-code">{taskId.slice(0, 10)}</code>
+        <p className="mx-3 mt-1 flex min-w-0 items-center gap-1.5 text-[11px] text-fg-muted" role="status">
+          <span className="min-w-0 truncate" title={props.progress}>{disabled ? "引擎离线" : props.progress ?? "已派发任务"}</span>
           {onOpenTask && (
-            <button type="button" className="ml-1 underline" onClick={() => onOpenTask(taskId)}>
+            <button type="button" className="shrink-0 text-blue hover:underline" onClick={() => onOpenTask(taskId)}>
               查看任务
             </button>
           )}

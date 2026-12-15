@@ -1,127 +1,92 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { Plus, Trash2 } from "lucide-react";
 import type { HookEvent, HookRule } from "@myagent/protocol-sdk";
-import { t, useI18n } from "../../../lib/i18n";
+import { useI18n } from "../../../lib/i18n";
 import { useSettings } from "../context";
 import { Button, Card, Note, Row, SectionHeader, Select, Switch, TextInput } from "../primitives";
+import { environmentTimeout } from "./EnvironmentSection";
 
 const EVENTS: HookEvent[] = ["pre-task", "post-task", "pre-tool", "post-tool"];
+type DraftRule = { event: HookEvent; command: string; seconds: string };
+const draftsOf = (events: HookRule[]): DraftRule[] =>
+  events.map(({ event, command, timeoutMs }) => ({ event, command, seconds: String(timeoutMs / 1000) }));
 
-/** 命令输入：失焦 / 回车才提交；清空时回退到原值（引擎 schema 不接受空命令） */
-function CommandInput({ value, disabled, onCommit }: { value: string; disabled?: boolean; onCommit: (next: string) => void }) {
-  const [draft, setDraft] = useState(value);
-  useEffect(() => setDraft(value), [value]);
-  return (
-    <TextInput
-      value={draft}
-      disabled={disabled}
-      placeholder={t("hooks.commandPlaceholder")}
-      onChange={(e) => setDraft(e.target.value)}
-      onBlur={() => {
-        const next = draft.trim();
-        if (!next) setDraft(value);
-        else if (next !== value) onCommit(next);
-      }}
-      onKeyDown={(e) => {
-        if (e.key === "Enter") e.currentTarget.blur();
-      }}
-    />
-  );
-}
-
-/** 钩子：任务 / 工具前后执行本机命令；默认关闭，开启需二次确认 */
 export function HooksSection() {
-  useI18n();
+  const { t, lang } = useI18n();
   const { daemon, connected } = useSettings();
   const hooks = daemon.settings.hooks;
-  const [armed, setArmed] = useState(false);
-
-  const update = (patch: Partial<typeof hooks>) => void daemon.update({ hooks: { ...hooks, ...patch } });
-  const setRule = (index: number, patch: Partial<HookRule>) => {
-    const events = hooks.events.map((rule, i) => (i === index ? { ...rule, ...patch } : rule));
-    update({ events });
+  const baseline = JSON.stringify(draftsOf(hooks.events));
+  const prior = useRef(baseline);
+  const [rules, setRules] = useState(() => draftsOf(hooks.events));
+  const [armed, setArmed] = useState<"enable" | "save" | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const dirty = JSON.stringify(rules) !== baseline;
+  const disabled = !connected || daemon.ready === false || daemon.loading || saving;
+  const valid = rules.every(rule => rule.command.trim() && environmentTimeout(rule.seconds) !== null);
+  useEffect(() => {
+    const previous = prior.current;
+    prior.current = baseline;
+    setRules(current => JSON.stringify(current) === previous ? JSON.parse(baseline) as DraftRule[] : current);
+  }, [baseline]);
+  const edit = (next: DraftRule[]) => { setRules(next); setArmed(null); };
+  const update = async (patch: Partial<typeof hooks>) => {
+    if (disabled) return;
+    setSaving(true); setError(null);
+    try { await daemon.update({ hooks: patch }); setArmed(null); }
+    catch (err) { setError(err instanceof Error ? err.message : String(err)); }
+    finally { setSaving(false); }
+  };
+  const setRule = (index: number, patch: Partial<DraftRule>) =>
+    edit(rules.map((rule, i) => i === index ? { ...rule, ...patch } : rule));
+  const save = () => {
+    if (!dirty || !valid) return;
+    if (hooks.enabled && armed !== "save") { setArmed("save"); return; }
+    void update({ events: rules.map(({ command, event, seconds }) => ({
+      event, command: command.trim(), timeoutMs: environmentTimeout(seconds)!
+    })) });
   };
 
-  return (
-    <div>
-      <SectionHeader title={t("hooks.title")} desc={t("hooks.desc")} />
-
-      <Card title={t("hooks.enable")}>
-        <Row label={t("hooks.enable")} desc={t("hooks.enableDesc")}>
-          <Switch
-            checked={hooks.enabled}
-            disabled={!connected}
-            onChange={(next) => {
-              if (next && !hooks.enabled) setArmed(true);
-              else update({ enabled: next });
-            }}
-          />
-        </Row>
-        {armed && (
-          <Row label={t("hooks.warn")}>
-            <Button
-              variant="danger"
-              onClick={() => {
-                setArmed(false);
-                update({ enabled: true });
-              }}
-            >
-              {t("hooks.confirmEnable")}
-            </Button>
-            <Button onClick={() => setArmed(false)}>{t("common.cancel")}</Button>
-          </Row>
-        )}
-        <Note tone="warn">{t("hooks.safety")}</Note>
-      </Card>
-
-      <Card
-        title={t("hooks.rules")}
-        right={
-          <Button
-            disabled={!connected}
-            onClick={() => update({ events: [...hooks.events, { event: "pre-task", command: "true", timeoutMs: 60_000 }] })}
-          >
-            <Plus size={13} />
-            {t("hooks.addRule")}
-          </Button>
-        }
-      >
-        {hooks.events.length === 0 && <div className="text-xs text-fg-faint">{t("hooks.empty")}</div>}
-        {hooks.events.map((rule, index) => (
-          <div key={index} className="flex items-center gap-2 py-2">
-            <Select
-              className="w-[116px] shrink-0"
-              value={rule.event}
-              disabled={!connected}
-              options={EVENTS.map((event) => [event, t(`hooks.event.${event}`)] as [string, string])}
-              onChange={(event) => setRule(index, { event: event as HookEvent })}
-            />
-            <CommandInput
-              value={rule.command}
-              disabled={!connected}
-              onCommit={(command) => setRule(index, { command })}
-            />
-            <TextInput
-              className="w-[84px] shrink-0"
-              value={String(Math.round(rule.timeoutMs / 1000))}
-              disabled={!connected}
-              onChange={(e) => {
-                const sec = Number(e.target.value);
-                if (Number.isFinite(sec) && sec >= 1) setRule(index, { timeoutMs: Math.min(sec, 600) * 1000 });
-              }}
-            />
-            <span className="shrink-0 text-[11px] text-fg-faint">{t("hooks.seconds")}</span>
-            <button
-              type="button"
-              className="shrink-0 rounded p-1 text-fg-muted hover:bg-hover hover:text-red"
-              title={t("common.delete")}
-              onClick={() => update({ events: hooks.events.filter((_, i) => i !== index) })}
-            >
-              <Trash2 size={13} />
-            </button>
-          </div>
-        ))}
-      </Card>
-    </div>
-  );
+  return <div>
+    <SectionHeader title={t("hooks.title")} desc={t("hooks.desc")} />
+    <Card title={t("hooks.enable")}>
+      <Row label={t("hooks.enable")} desc={t("hooks.enableDesc")}>
+        <Switch label={t("hooks.enable")} checked={hooks.enabled} disabled={disabled || (!hooks.enabled && dirty)}
+          onChange={next => { if (next) setArmed("enable"); else void update({ enabled: false }); }} />
+      </Row>
+      {armed === "enable" && <Row label={t("hooks.warn")}>
+        <Button variant="danger" disabled={disabled} onClick={() => void update({ enabled: true })}>{t("hooks.confirmEnable")}</Button>
+        <Button disabled={saving} onClick={() => setArmed(null)}>{t("common.cancel")}</Button>
+      </Row>}
+      <Note tone="warn">{t("hooks.safety")}</Note>
+    </Card>
+    <Card title={t("hooks.rules")} right={<Button disabled={disabled || rules.length >= 50}
+      onClick={() => edit([...rules, { event: "pre-task", command: "", seconds: "60" }])}>
+      <Plus size={13} /> {t("hooks.addRule")}
+    </Button>}>
+      {!rules.length && <Note>{t("hooks.empty")}</Note>}
+      {rules.map((rule, index) => <div key={index} className="flex flex-wrap items-center gap-2 py-2">
+        <Select label={lang === "zh" ? `第 ${index + 1} 条触发时机` : `Trigger ${index + 1}`}
+          value={rule.event} disabled={disabled}
+          options={EVENTS.map(event => [event, t(`hooks.event.${event}`)] as [string, string])}
+          onChange={event => setRule(index, { event: event as HookEvent })} />
+        <TextInput className="min-w-36 flex-1" aria-label={t("hooks.commandPlaceholder")} value={rule.command}
+          disabled={disabled} placeholder={t("hooks.commandPlaceholder")} onChange={e => setRule(index, { command: e.target.value })} />
+        <TextInput className="w-20" aria-label={t("environment.timeout")} inputMode="decimal" value={rule.seconds}
+          disabled={disabled} onChange={e => setRule(index, { seconds: e.target.value })} />
+        <span className="text-xs text-fg-muted">{t("hooks.seconds")}</span>
+        <button type="button" className="oc-button oc-button--icon size-7" aria-label={t("common.delete")}
+          disabled={disabled} onClick={() => edit(rules.filter((_, i) => i !== index))}><Trash2 size={13} /></button>
+      </div>)}
+      {dirty && <div className="mt-2 flex flex-wrap justify-end gap-2">
+        <Button disabled={saving} onClick={() => edit(draftsOf(hooks.events))}>{t("common.cancel")}</Button>
+        <Button variant="primary" disabled={disabled || !valid} busy={saving} onClick={save}>
+          {armed === "save" ? (lang === "zh" ? "确认保存生效" : "Confirm and apply") : t("common.save")}
+        </Button>
+      </div>}
+      {!valid && <Note tone="err">{lang === "zh" ? "每条规则须有命令，超时 1 至 600 秒。" : "Enter a command and a 1–600 second timeout for each rule."}</Note>}
+      {armed === "save" && <Note tone="warn">{t("hooks.warn")}</Note>}
+      {error && <p role="alert" className="m-0 mt-2 text-xs text-red">{error}</p>}
+    </Card>
+  </div>;
 }

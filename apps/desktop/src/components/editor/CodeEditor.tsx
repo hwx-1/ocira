@@ -58,6 +58,7 @@ export const CodeEditor = forwardRef<CodeEditorHandle, CodeEditorProps>(function
   const hostRef = useRef<HTMLDivElement | null>(null);
   const editorRef = useRef<MonacoTypes.editor.IStandaloneCodeEditor | null>(null);
   const activePathRef = useRef<string | null>(null);
+  const replacing = useRef(false);
   const contentRef = useRef(content);
   const callbacksRef = useRef({ onChange, onSave, onCursor });
   contentRef.current = content;
@@ -70,8 +71,13 @@ export const CodeEditor = forwardRef<CodeEditorHandle, CodeEditorProps>(function
         const editor = editorRef.current;
         const model = editor?.getModel();
         if (!editor || !model || model.getValue() === value) return;
-        editor.executeEdits("external", [{ range: model.getFullModelRange(), text: value, forceMoveMarkers: true }]);
-        editor.pushUndoStop();
+        replacing.current = true;
+        try {
+          editor.executeEdits("external", [{ range: model.getFullModelRange(), text: value, forceMoveMarkers: true }]);
+          editor.pushUndoStop();
+        } finally {
+          replacing.current = false;
+        }
       },
       getValue() {
         return editorRef.current?.getValue() ?? "";
@@ -106,7 +112,9 @@ export const CodeEditor = forwardRef<CodeEditorHandle, CodeEditorProps>(function
     editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => {
       callbacksRef.current.onSave(editor.getValue());
     });
-    const contentSub = editor.onDidChangeModelContent(() => callbacksRef.current.onChange());
+    const contentSub = editor.onDidChangeModelContent(() => {
+      if (!replacing.current) callbacksRef.current.onChange();
+    });
     const cursorSub = editor.onDidChangeCursorPosition((e) =>
       callbacksRef.current.onCursor({ line: e.position.lineNumber, column: e.position.column })
     );

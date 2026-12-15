@@ -4,6 +4,7 @@
  * 逐条 setState 会让整页（消息历史 + 多栏分屏 + Markdown）每个 token 都重渲染一次。
  * 这里把同一时间窗内的事件合并成一次状态更新：正文仍实时增长，只是渲染节奏从「每 token」变为「每帧窗口」。
  */
+import { retryNotice, type RetryNotice } from "./reply-progress";
 import type { GroupChatStreamItem, GroupTaskStepItem, GroupTaskStreamItem } from "../hooks/useCollab";
 
 /** 合批窗口：足够小以保证实时观感，又足以把每 token 的更新压到每秒十余次 */
@@ -15,6 +16,8 @@ export interface GroupChatStreamEvent {
   botId: string;
   phase: string;
   delta?: string;
+  attempt?: unknown;
+  waitMs?: unknown;
   modelId?: string;
   replyToId?: number;
 }
@@ -32,6 +35,24 @@ export interface PendingGroupChatStream {
   thinkingStartedAt: number | null;
   contentAt?: number;
   remove: boolean;
+  retry?: RetryNotice;
+  compacting?: boolean;
+}
+
+/** A leading edge per stream; never charge first text the coalescing delay. */
+export function shouldFlushDiscussion(
+  seen: Set<string>, groupId: string, streamId: string, phase: string, delta?: string
+): boolean {
+  const key = `${groupId}\u0000${streamId}`;
+  if (phase === "done" || phase === "error") {
+    seen.delete(key);
+    return true;
+  }
+  if (phase === "delta" && !seen.has(key) && delta?.trim()) {
+    seen.add(key);
+    return true;
+  }
+  return phase === "retry" || phase === "compacting" || phase === "ready";
 }
 
 export function queueGroupChatStream(
@@ -81,14 +102,18 @@ export function queueGroupChatStream(
   if (ev.replyToId !== undefined) cur.replyToId = ev.replyToId;
   if (ev.modelId) cur.modelId = ev.modelId;
   cur.phase = ev.phase;
-  const delta = typeof ev.delta === "string" ? ev.delta : "";
-  if (!delta) return;
-  if (ev.phase === "thinking") {
-    cur.thinking += delta;
+  if (ev.phase === "retry") {
+    cur.retry = retryNotice(ev.attempt, ev.waitMs, now);
+    cur.compacting = false;
+  } else if (ev.phase === "compacting" || ev.phase === "ready") {
+    cur.compacting = ev.phase === "compacting";
+  } else if (ev.phase === "thinking") {
+    // Discard raw deltas from old engines. This field carries a marker only.
+    cur.thinking = "推理";
     if (cur.thinkingStartedAt === null) cur.thinkingStartedAt = now;
-  } else if (ev.phase === "delta") {
-    cur.content += delta;
-    if (cur.contentAt === undefined) cur.contentAt = now;
+  } else if (ev.phase === "delta" && ev.delta) {
+    cur.content += ev.delta;
+    if (cur.contentAt === undefined && ev.delta.trim()) cur.contentAt = now;
   }
 }
 
@@ -111,7 +136,9 @@ export function applyGroupChatStreamBatch(
     }
     const idx = list.findIndex((item) => item.streamId === q.streamId);
     const base = idx >= 0 ? list[idx] : undefined;
-    const thinkingStartedAt = base?.thinkingStartedAt ?? q.thinkingStartedAt;
+    const reset = !!q.retry && !base?.content.trim() && !q.content.trim();
+    const resumed = q.contentAt !== undefined || !!q.thinking;
+    const thinkingStartedAt = reset ? null : base?.thinkingStartedAt ?? q.thinkingStartedAt;
     const thinkingDurationMs =
       base?.thinkingDurationMs ??
       (q.contentAt !== undefined && thinkingStartedAt !== null ? Math.max(0, q.contentAt - thinkingStartedAt) : undefined);
@@ -119,7 +146,9 @@ export function applyGroupChatStreamBatch(
       streamId: q.streamId,
       botId: base?.botId ?? q.botId,
       replyToId: base?.replyToId ?? q.replyToId,
-      thinking: (base?.thinking ?? "") + q.thinking,
+      retry: q.retry ?? (resumed ? undefined : base?.retry),
+      compacting: q.compacting ?? (!resumed && base?.compacting),
+      thinking: reset ? "" : q.thinking || base?.thinking || "",
       thinkingDurationMs,
       thinkingStartedAt,
       content: (base?.content ?? "") + q.content,

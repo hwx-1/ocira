@@ -149,12 +149,11 @@ export function BotSandboxDrawer({
 
   // 提取该 Bot 的思考记录（优先流式思考 → 聚焦消息思考 → 最近带思考的消息）
   const thinkingBlocks = useMemo(() => {
-    const blocks: Array<{ id: string; label: string; text: string; live?: boolean; durationMs?: number; createdAt?: number }> = [];
+    const blocks: Array<{ id: string; label: string; live?: boolean; durationMs?: number; createdAt?: number }> = [];
     if (streamingItem?.thinking) {
       blocks.push({
         id: `stream_${streamingItem.streamId}`,
-        label: "实时讨论思考中",
-        text: streamingItem.thinking,
+        label: streamingItem.content ? "讨论 · 推理结束" : "讨论 · 正在推理",
         live: !streamingItem.content,
         durationMs: streamingItem.thinkingDurationMs,
         createdAt: streamingItem.startedAt
@@ -163,20 +162,18 @@ export function BotSandboxDrawer({
     if (taskStream?.thinking) {
       blocks.push({
         id: `taskstream_${taskStream.taskId}`,
-        label: "沙箱任务思考过程",
-        text: taskStream.thinking,
+        label: "沙箱任务 · 收到推理信号",
         live: taskStream.status === "running" && !taskStream.output,
         durationMs: taskStream.thinkingDurationMs
       });
     }
     const botMsgsWithThinking = messages
-      .filter((m) => m.botId === bot.id && typeof m.meta?.thinking === "string" && m.meta.thinking.trim())
+      .filter((m) => m.botId === bot.id && (typeof m.meta?.thinkingDurationMs === "number" || (typeof m.meta?.thinking === "string" && m.meta.thinking.trim())))
       .reverse();
     for (const m of botMsgsWithThinking.slice(0, 6)) {
       blocks.push({
         id: `msg_${m.id}`,
-        label: m.id === focusedMessageId ? "当前消息的思考过程" : "历史回复思考过程",
-        text: String(m.meta?.thinking ?? ""),
+        label: m.id === focusedMessageId ? "当前回复 · 推理阶段" : "历史回复 · 推理阶段",
         durationMs: typeof m.meta?.thinkingDurationMs === "number" ? m.meta.thinkingDurationMs : undefined,
         createdAt: m.createdAt
       });
@@ -268,7 +265,7 @@ export function BotSandboxDrawer({
             </span>
           </div>
           <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-fg-faint">
-            <span className="truncate">{worker?.branchName ? `沙箱分支：${worker.branchName}` : "独立沙箱 & 思考过程"}</span>
+            <span className="truncate">{worker?.branchName ? `沙箱分支：${worker.branchName}` : "独立沙箱与运行记录"}</span>
           </div>
         </div>
         <button
@@ -323,7 +320,7 @@ export function BotSandboxDrawer({
           onClick={() => setTab("process")}
         >
           <Brain size={12} />
-          <span>思考与过程</span>
+          <span>运行过程</span>
         </button>
         <button
           type="button"
@@ -365,16 +362,15 @@ export function BotSandboxDrawer({
               <section className="rounded-xl bg-surface px-3 py-2.5">
                 <div className="mb-1.5 flex items-center gap-1.5 text-[11px] font-semibold text-fg-thinking-head">
                   <Brain size={12} className="text-thinking-accent" />
-                  <span>思考过程（点击展开）</span>
+                  <span>推理阶段记录</span>
                 </div>
                 <div className="flex flex-col gap-1.5">
                   {thinkingBlocks.map((tb) => (
                     <ThinkingRow
                       key={tb.id}
-                      text={tb.text}
+                      label={tb.createdAt ? `${tb.label} · ${new Date(tb.createdAt).toLocaleTimeString()}` : tb.label}
                       live={Boolean(tb.live)}
                       durationMs={tb.durationMs}
-                      defaultOpen={false}
                     />
                   ))}
                 </div>

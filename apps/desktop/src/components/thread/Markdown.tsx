@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Check, Copy } from "lucide-react";
 import { openSmartUrl } from "../../lib/browser";
 
@@ -91,12 +91,18 @@ function normalizeBareCodeBlock(src: string): string {
 }
 
 function parseBlocks(src: string): Block[] {
-  const lines = normalizeBareCodeBlock(src).replace(/\r\n?/g, "\n").split("\n");
+  return parseLines(normalizeBareCodeBlock(src).replace(/\r\n?/g, "\n").split("\n"));
+}
+
+function parseLines(lines: string[], onBoundary?: (line: number, blockCount: number) => void): Block[] {
   const blocks: Block[] = [];
   let i = 0;
   while (i < lines.length) {
     const line = lines[i];
     if (!line.trim()) {
+      // Keep the following (possibly partial) line in the tail. In particular,
+      // an unfinished list item may become a continuation across a blank line.
+      if (i + 2 < lines.length) onBoundary?.(i + 1, blocks.length);
       i++;
       continue;
     }
@@ -158,7 +164,11 @@ function parseBlocks(src: string): Block[] {
       i = next;
       continue;
     }
-    const para: string[] = [];
+    // This branch owns the current line. Some partial markers (e.g. "# ")
+    // are not complete headings yet; a continuation check must not leave i
+    // unchanged and spin the renderer forever on a valid partial stream.
+    const para: string[] = [line];
+    i++;
     while (
       i < lines.length &&
       lines[i].trim() &&
@@ -361,9 +371,9 @@ function CodeBlock({ lang, content, open }: { lang: string; content: string; ope
   );
 }
 
-function renderBlocks(blocks: Block[], keyBase: string): React.ReactNode[] {
+function renderBlocks(blocks: Block[], keyBase: string, offset = 0): React.ReactNode[] {
   return blocks.map((block, idx) => {
-    const key = `${keyBase}_${idx}`;
+    const key = `${keyBase}_${offset + idx}`;
     switch (block.kind) {
       case "code":
         return <CodeBlock key={key} lang={block.lang} content={block.content} open={block.open} />;
@@ -454,15 +464,59 @@ function renderBlocks(blocks: Block[], keyBase: string): React.ReactNode[] {
   });
 }
 
+interface StreamMarkdown {
+  source: string;
+  offset: number;
+  prefix: React.ReactNode[];
+  content: React.ReactNode[];
+}
+
+/** Format complete blocks once; later chunks can only reinterpret the live tail.
+ * Whole-reply heuristics (e.g. recognizing bare JSON/HTML) still run at completion. */
+function streamMarkdown(source: string, previous: StreamMarkdown | null): StreamMarkdown {
+  if (previous?.source === source) return previous;
+  const append = previous && source.startsWith(previous.source);
+  const offset = append ? previous.offset : 0;
+  const prefix = append ? previous.prefix : [];
+  const tail = source.slice(offset);
+  const lines = tail.replace(/\r\n?/g, "\n").split("\n");
+  let boundaryLine = 0;
+  let boundaryBlock = 0;
+  const blocks = parseLines(lines, (line, blockCount) => {
+    boundaryLine = line;
+    boundaryBlock = blockCount;
+  });
+  const rendered = renderBlocks(blocks, "md", prefix.length);
+  // Use original source offsets. A CRLF split across chunks never becomes a
+  // cached boundary, because parseLines requires a complete following line.
+  let sealedChars = 0;
+  if (boundaryLine) {
+    const lineBreak = /\r\n?|\n/g;
+    for (let i = 0; i < boundaryLine; i++) {
+      if (!lineBreak.exec(tail)) break;
+      sealedChars = lineBreak.lastIndex;
+    }
+  }
+  return {
+    source,
+    offset: offset + sealedChars,
+    prefix: boundaryBlock ? prefix.concat(rendered.slice(0, boundaryBlock)) : prefix,
+    content: prefix.concat(rendered)
+  };
+}
+
 interface MarkdownProps {
   text: string;
   className?: string;
   trailing?: React.ReactNode;
+  streaming?: boolean;
 }
 
-function MarkdownView({ text, className = "", trailing }: MarkdownProps) {
-  const blocks = useMemo(() => parseBlocks(text), [text]);
-  const content = useMemo(() => renderBlocks(blocks, "md"), [blocks]);
+function MarkdownView({ text, className = "", trailing, streaming = false }: MarkdownProps) {
+  const last = useRef<StreamMarkdown | null>(null);
+  const frame = useMemo(() => streaming ? streamMarkdown(text, last.current) : null, [text, streaming]);
+  useLayoutEffect(() => { last.current = frame; }, [frame]);
+  const content = useMemo(() => frame?.content ?? renderBlocks(parseBlocks(text), "md"), [frame, text]);
   return (
     <div className={`flex min-w-0 flex-col gap-2.5 break-words ${className}`}>
       {content}
@@ -480,7 +534,8 @@ export const Markdown = React.memo(
   (prev, next) =>
     prev.text === next.text &&
     prev.className === next.className &&
+    prev.streaming === next.streaming &&
     Boolean(prev.trailing) === Boolean(next.trailing)
 );
 
-export const __test = { parseBlocks };
+export const __test = { parseBlocks, streamMarkdown };

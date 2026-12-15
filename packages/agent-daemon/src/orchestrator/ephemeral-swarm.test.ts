@@ -220,3 +220,168 @@ describe("EphemeralAgentSwarm（一主多子 / 多主多子 / 认领汇报 / 自
     expect(events.filter((e) => e.type === "ephemeral.task_finished")).toHaveLength(1);
   });
 });
+
+
+describe("swarm cancellation and task-board invariants", () => {
+  it("settles queued claims and dependents immediately on cancellation, without executing them", async () => {
+    const parent = new AbortController();
+    const events: Array<Record<string, unknown>> = [];
+    const starts: string[] = [];
+    const toolSignals: AbortSignal[] = [];
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const swarm = new EphemeralAgentSwarm({
+      taskId: "abort", parentAbortSignal: parent.signal, maxConcurrentPerDepth: 1,
+      broadcast: (event) => events.push(event),
+      resolveScopedTools: (_agent, signal) => { toolSignals.push(signal); return {}; },
+      runSubagent: async ({ boardTask, abortSignal }) => {
+        expect(toolSignals.at(-1)).toBe(abortSignal);
+        starts.push(boardTask.id);
+        await gate;
+        expect(abortSignal.aborted).toBe(true);
+        return "late";
+      }
+    });
+    for (const name of ["first", "second"]) swarm.createAgent({ name, parentAgentId: "root", parentDepth: 0, systemPrompt: "test" });
+    const first = swarm.publishTask({ title: "running", instruction: "test", publisherAgentId: "root" });
+    const second = swarm.publishTask({ title: "reserved", instruction: "test", publisherAgentId: "root" });
+    const dependent = swarm.publishTask({ title: "blocked", instruction: "test", publisherAgentId: "root", dependsOn: [second.id] });
+    await Promise.resolve();
+    expect([first.status, second.status, dependent.status]).toEqual(["running", "claimed", "open"]);
+    const waiting = swarm.waitTasks({ publisherAgentId: "root" });
+    parent.abort();
+    const result = await waiting;
+    expect(result.completed).toBe(true);
+    expect(result.tasks.map((task) => task.status)).toEqual(["cancelled", "cancelled", "cancelled"]);
+    release();
+    await Promise.resolve();
+    expect(starts).toEqual([first.id]);
+    expect(toolSignals.map((signal) => signal.aborted)).toEqual([true]);
+    expect(events.filter((e) => e.type === "ephemeral.task_finished")).toHaveLength(3);
+    expect(swarm.destroyAll()).toBe(0);
+  });
+
+  it("cancels a destroyed lead's entire subtree but lets other publishers finish", async () => {
+    let announce!: () => void;
+    const ready = new Promise<void>((resolve) => { announce = resolve; });
+    const swarm = new EphemeralAgentSwarm({
+      taskId: "subtree", broadcast: () => undefined, resolveScopedTools: () => ({}),
+      runSubagent: async ({ agent, boardTask, tools, abortSignal }) => {
+        if (boardTask.title === "other") return "unrelated result";
+        if (agent.role !== "lead") {
+          await new Promise<void>((resolve) => abortSignal.addEventListener("abort", () => resolve(), { once: true }));
+          return "late";
+        }
+        const worker = swarm.createAgent({ name: "worker", parentAgentId: agent.id, parentDepth: agent.depth, systemPrompt: "test" });
+        const child = swarm.publishTask({ publisherAgentId: agent.id, assigneeAgentId: worker.id, title: "child", instruction: "test" });
+        announce();
+        const waiting = await tools["agent.waitTasks"]!.execute!({ taskIds: [child.id] }, { toolCallId: "wait", messages: [] });
+        expect(waiting.tasks[0].status).toBe("cancelled");
+        return "late";
+      }
+    });
+    const lead = swarm.createAgent({ name: "lead", role: "lead", parentAgentId: "root", parentDepth: 0, systemPrompt: "test" });
+    swarm.createAgent({ name: "other", parentAgentId: "other-root", parentDepth: 0, systemPrompt: "test" });
+    swarm.publishTask({ publisherAgentId: "root", assigneeAgentId: lead.id, title: "lead", instruction: "test" });
+    const other = swarm.publishTask({ publisherAgentId: "other-root", title: "other", instruction: "test" });
+    await ready;
+    swarm.closePublisher("root", "parent finished");
+    expect(swarm.snapshot().tasks.filter((t) => t.id !== other.id).map((t) => t.status)).toEqual(["cancelled", "cancelled"]);
+    expect(swarm.snapshot().agents.find((a) => a.parentAgentId === lead.id)?.status).toBe("destroyed");
+    expect((await swarm.waitTasks({ taskIds: [other.id] })).tasks[0].output).toBe("unrelated result");
+    expect(() => swarm.publishTask({ publisherAgentId: "root", title: "late", instruction: "test" })).toThrow(/已销毁/);
+    swarm.destroyAll();
+  });
+
+  it("fails impossible final assignments, propagates dependency failures, and rejects foreign waits", async () => {
+    const swarm = new EphemeralAgentSwarm({
+      taskId: "dependency", broadcast: () => undefined, resolveScopedTools: () => ({}),
+      runSubagent: async () => "unexpected"
+    });
+    swarm.createAgent({ name: "worker", parentAgentId: "root", parentDepth: 0, systemPrompt: "test" });
+    const first = swarm.publishTask({ publisherAgentId: "root", title: "needs lead", instruction: "test", requiredRole: "lead" });
+    const dependent = swarm.publishTask({ publisherAgentId: "root", title: "needs result", instruction: "test", dependsOn: [first.id] });
+    await expect(swarm.waitTasks({ publisherAgentId: "other-root", taskIds: [first.id] })).rejects.toThrow(/当前主控/);
+    expect(() => swarm.publishTask({
+      publisherAgentId: "other-root", title: "unsafe dependency", instruction: "test", dependsOn: [first.id]
+    })).toThrow(/其他主控/);
+    const result = await swarm.waitTasks({ publisherAgentId: "root", requireClaimant: true });
+    expect(result.timedOut).toBe(false);
+    expect(result.tasks.map((t) => t.status)).toEqual(["failed", "failed"]);
+    expect(dependent.error).toContain("needs lead");
+    swarm.destroyAll();
+  });
+
+  it("rejects a lead's early success with unfinished children and blocks stale tool deliveries", async () => {
+    let createLate!: () => Promise<unknown>;
+    const swarm = new EphemeralAgentSwarm({
+      taskId: "unfinished", broadcast: () => undefined, resolveScopedTools: () => ({}),
+      runSubagent: async ({ agent, tools }) => {
+        createLate = async () => tools["agent.create"]!.execute!(
+          { name: "late", role: "worker", systemPrompt: "test" }, { toolCallId: "late", messages: [] }
+        );
+        swarm.publishTask({ publisherAgentId: agent.id, title: "orphan", instruction: "test" });
+        return "premature";
+      }
+    });
+    const lead = swarm.createAgent({ name: "lead", role: "lead", parentAgentId: "root", parentDepth: 0, systemPrompt: "test" });
+    swarm.publishTask({ publisherAgentId: "root", assigneeAgentId: lead.id, title: "lead", instruction: "test" });
+    const result = await swarm.waitTasks({ publisherAgentId: "root" });
+    expect(result.tasks[0].status).toBe("failed");
+    expect(swarm.snapshot().tasks[1].status).toBe("cancelled");
+    await expect(createLate()).rejects.toThrow(/子任务已结束/);
+    swarm.destroyAll();
+  });
+
+  it("replays identical create and publish deliveries without creating or claiming duplicate work", async () => {
+    const events: Array<Record<string, unknown>> = [];
+    const swarm = new EphemeralAgentSwarm({
+      taskId: "replay", broadcast: (ev) => events.push(ev), resolveScopedTools: () => ({}), runSubagent: async () => "ok"
+    });
+    const tools = swarm.createToolsForAgent({ agentId: "root", depth: 0, canDelegate: true });
+    const create = () => tools["agent.create"]!.execute!(
+      { name: "worker", role: "worker", systemPrompt: "test" }, { toolCallId: "create", messages: [] }
+    );
+    const [created, replayedCreate] = await Promise.all([create(), create()]);
+    expect(created).toEqual(replayedCreate);
+    const publish = (id: string, title: string) => tools["agent.publishTask"]!.execute!(
+      { title, instruction: "test", assigneeAgentId: created.agentId }, { toolCallId: id, messages: [] }
+    );
+    const [one, replayedPublish] = await Promise.all([publish("publish", "work"), publish("publish", "work")]);
+    expect(one).toEqual(replayedPublish);
+    await publish("publish", "different arguments");
+    await swarm.waitTasks({ publisherAgentId: "root" });
+    expect(events.filter((e) => e.type === "ephemeral.agent_created")).toHaveLength(1);
+    expect(events.filter((e) => e.type === "ephemeral.task_claimed")).toHaveLength(2);
+    swarm.destroyAll();
+  });
+});
+
+it("hands off only compact final output and actual receipts from direct dependents", async () => {
+  const contexts = new Map<string, string>();
+  const swarm = new EphemeralAgentSwarm({
+    taskId: "handoffs", broadcast: () => {}, resolveScopedTools: () => ({}),
+    runSubagent: async ({ boardTask, upstreamContext }) => {
+      contexts.set(boardTask.title, upstreamContext);
+      if (boardTask.title === "查阅") return {
+        output: "do not reuse raw stream", deliverable: "真实交接：" + "长".repeat(4000) + "结束",
+        receipts: [{ toolName: "fs_readFile", target: "src/handoff.ts", status: "ok", evidence: "source-read" }]
+      };
+      return "另一步产出：" + boardTask.title;
+    }
+  });
+  swarm.createAgent({ name: "worker", role: "worker", systemPrompt: "test", parentAgentId: "root", parentDepth: 0 });
+  const direct = swarm.publishTask({ title: "查阅", instruction: "test", publisherAgentId: "root" });
+  const other = swarm.publishTask({ title: "独立", instruction: "test", publisherAgentId: "root" });
+  const downstream = swarm.publishTask({ title: "使用产出", instruction: "test", publisherAgentId: "root", dependsOn: [direct.id] });
+  try {
+    await swarm.waitTasks({ taskIds: [direct.id, other.id, downstream.id], publisherAgentId: "root" });
+    const handoff = contexts.get("使用产出") ?? "";
+    expect(handoff).toContain("真实交接");
+    expect(handoff).toContain("结束");
+    expect(handoff).toContain("fs_readFile(src/handoff.ts)=ok");
+    expect(handoff).not.toContain("do not reuse raw stream");
+    expect(handoff).not.toContain("独立");
+    expect(handoff.length).toBeLessThan(2300);
+  } finally { swarm.destroyAll(); }
+});

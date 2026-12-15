@@ -3,6 +3,7 @@
  * 供 GroupDiscussionSplit 渲染「运行中多栏 / 收起后结果速览」。
  * 讨论消息由 daemon 以 meta.replyToId 指向用户消息，因此无需额外协议字段即可可靠归组。
  */
+import type { RetryNotice } from "./reply-progress";
 import type { GroupChatStreamItem } from "../hooks/useCollab";
 import { parseGeneratedAssets } from "./generated-assets";
 import type { BotInfo, GroupMessageView } from "./workspace-types";
@@ -14,6 +15,8 @@ export interface GroupDiscussionParticipant {
   content: string;
   thinking: string;
   thinkingDurationMs?: number;
+  retry?: RetryNotice;
+  compacting?: boolean;
   modelId?: string;
   /** 最终消息 id；流式/失败时为空 */
   messageId?: number;
@@ -142,7 +145,9 @@ export function buildDiscussionGroups({
           botName: bots.get(botId)?.name ?? "机器人",
           status: message?.meta?.incomplete === true || entry.error ? ("failed" as const) : message ? ("completed" as const) : ("streaming" as const),
           content: message?.content ?? stream?.content ?? "",
-          thinking: metaString(message, "thinking") ?? stream?.thinking ?? "",
+          thinking: metaString(message, "thinking") || metaNumber(message, "thinkingDurationMs") !== undefined || stream?.thinking ? "推理" : "",
+          retry: stream?.retry,
+          compacting: stream?.compacting,
           thinkingDurationMs: metaNumber(message, "thinkingDurationMs") ?? stream?.thinkingDurationMs,
           modelId: metaString(message, "modelId") ?? stream?.modelId,
           messageId: message?.id,
@@ -187,7 +192,7 @@ export function stripMarkdownForPreview(raw: string): string {
     .trim();
 }
 
-/** 收起态每个 Bot 的摘要：完成看正文，未出正文看首行思考/等待 */
+/** 收起态每个 Bot 的摘要：完成看正文，未出正文只展示已确认的阶段 */
 export function discussionPreview(participant: GroupDiscussionParticipant): string {
   if (participant.status === "failed") {
     const reason = stripMarkdownForPreview(participant.error ?? "") || "未知错误";
@@ -195,7 +200,13 @@ export function discussionPreview(participant: GroupDiscussionParticipant): stri
   }
   // 落盘清单是给卡片用的结构化文本，速览里只留正文；正文为空但写了素材时给一句人话
   const { body, assets } = parseGeneratedAssets(participant.content);
-  const text = stripMarkdownForPreview(body) || stripMarkdownForPreview(participant.thinking);
-  if (!text) return assets.length > 0 ? `已生成 ${assets.length} 个素材（已写入项目）` : "正在思考并组织回复…";
+  const text = stripMarkdownForPreview(body);
+  if (!text) {
+    if (assets.length > 0) return `已生成 ${assets.length} 个素材（已写入项目）`;
+    if (participant.status !== "streaming") return "没有返回回复内容。";
+    if (participant.compacting) return "正在整理上下文…";
+    if (participant.retry) return `第 ${participant.retry.attempt} 次重试中…`;
+    return participant.thinking ? "正在推理…" : "等待模型回复…";
+  }
   return text.length > 180 ? `${text.slice(0, 180)}…` : text;
 }

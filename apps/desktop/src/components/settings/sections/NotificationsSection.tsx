@@ -1,7 +1,9 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
+import { isTauri } from "@tauri-apps/api/core";
 import {
   deliverDesktopNotification,
-  hasNotificationPermission,
+  notificationAccess,
+  type NotificationAccess,
   requestNotificationPermission,
   supportsNotifications
 } from "../../../lib/desktop-notifications";
@@ -13,37 +15,67 @@ export function NotificationsSection() {
   const { t } = useI18n();
   const { daemon, connected } = useSettings();
   const { notifications } = daemon.settings;
-  const [granted, setGranted] = useState<boolean | null>(null);
+  const [permission, setPermission] = useState<NotificationAccess | null>(null);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<{ tone: "ok" | "err"; text: string } | null>(null);
   const supported = supportsNotifications();
+  const canPromptAutomatically = supported && isTauri();
+  const sequence = useRef(0);
+  const osAction = useRef(false);
 
   useEffect(() => {
     if (!supported) return;
     const refresh = () => {
-      void hasNotificationPermission().then(setGranted).catch(() => setGranted(false));
+      if (osAction.current) return;
+      const version = ++sequence.current;
+      void notificationAccess().then((access) => {
+        if (version === sequence.current) setPermission(access);
+      }).catch((err: unknown) => {
+        if (version === sequence.current) {
+          setPermission(null);
+          setNotice({ tone: "err", text: String(err) });
+        }
+      });
     };
     refresh();
     window.addEventListener("focus", refresh);
-    return () => window.removeEventListener("focus", refresh);
+    return () => {
+      sequence.current++;
+      window.removeEventListener("focus", refresh);
+    };
   }, [supported]);
 
   const save = (patch: Partial<typeof notifications>) => {
-    setError(null);
-    void daemon.update({ notifications: patch }).catch((err: unknown) => setError(String(err)));
+    if (!connected) return;
+    void daemon.update({ notifications: patch }).catch(() => undefined);
   };
 
-  const requestAccess = async () => {
+  const runOsAction = async (action: "request" | "test") => {
+    if (osAction.current || !supported) return;
+    osAction.current = true;
+    const version = ++sequence.current;
     setBusy(true);
-    setError(null);
+    setNotice(null);
     try {
-      setGranted(await requestNotificationPermission());
+      const sent = action === "test" && await deliverDesktopNotification("Ocira", t("notifications.testMessage"));
+      const requested = action === "request" && await requestNotificationPermission();
+      const access = requested || sent ? "granted" : await notificationAccess();
+      if (version === sequence.current) {
+        setPermission(access);
+        if (sent) setNotice({ tone: "ok", text: t("notifications.testRequested") });
+      }
     } catch (err) {
-      setError(String(err));
+      if (version === sequence.current) setNotice({ tone: "err", text: String(err) });
     } finally {
-      setBusy(false);
+      osAction.current = false;
+      if (version === sequence.current) setBusy(false);
     }
   };
+
+  const permissionLabel = !supported ? "notifications.unsupported"
+    : permission === null ? notice?.tone === "err" ? "notifications.permissionUnavailable" : "common.loading"
+      : permission === "granted" ? "notifications.granted"
+        : permission === "denied" ? "notifications.denied" : "notifications.notGranted";
 
   return (
     <div>
@@ -63,23 +95,19 @@ export function NotificationsSection() {
         </Row>
       </Card>
       <Card title={t("notifications.permissions")}>
-        <Row label={t("notifications.permission")} desc={t(
-          !supported ? "notifications.unsupported" : granted === null ? "common.loading" : granted ? "notifications.granted" : "notifications.notGranted"
-        )}>
-          {supported && granted === true && (
-            <Button onClick={() => void deliverDesktopNotification("Ocira", t("notifications.testMessage"))
-              .catch((err: unknown) => setError(String(err)))}>{t("notifications.test")}</Button>
-          )}
-          {supported && granted === false && (
-            <Button busy={busy} disabled={busy} onClick={() => void requestAccess()}>{t("notifications.request")}</Button>
-          )}
+        <Row label={t("notifications.permission")} desc={t(permissionLabel)}>
+          {supported && permission === "granted" &&
+            <Button busy={busy} disabled={busy} onClick={() => void runOsAction("test")}>{t("notifications.test")}</Button>}
+          {supported && permission === "prompt" &&
+            <Button busy={busy} disabled={busy} onClick={() => void runOsAction("request")}>{t("notifications.request")}</Button>}
         </Row>
-        <Row label={t("notifications.promptForPermission")} desc={t("notifications.promptForPermissionDesc")}>
-          <Switch label={t("notifications.promptForPermission")} checked={notifications.promptForPermission} disabled={!connected || !supported}
+        {canPromptAutomatically && <Row label={t("notifications.promptForPermission")} desc={t("notifications.promptForPermissionDesc")}>
+          <Switch label={t("notifications.promptForPermission")} checked={notifications.promptForPermission} disabled={!connected}
             onChange={(promptForPermission) => save({ promptForPermission })} />
-        </Row>
+        </Row>}
       </Card>
-      {error && <Note tone="err">{error}</Note>}
+      {daemon.error && <Note tone="err">{daemon.error}</Note>}
+      {notice && <Note tone={notice.tone}>{notice.text}</Note>}
     </div>
   );
 }

@@ -7,11 +7,21 @@
 import type { AttachmentInfo, ChatMessageView, CloudSyncStatus, ExpertConfig, TaskModelChoice, TaskModelOption } from "@myagent/protocol-sdk";
 import {
   buildLocalModelIds,
+  expandExpertCapabilities,
+  ExpertSaveParamsSchema,
   DEFAULT_ENGINE_SETTINGS,
   deepMerge,
   resolveEngineSettings,
+  routeGroupTargets,
   type EngineSettingsOverrides
 } from "@myagent/protocol-sdk";
+
+import {
+  PROJECT_CONVERSATION_ARCHIVE_FORMAT, PROJECT_CONVERSATION_ARCHIVE_VERSION,
+  type ProjectConversationArchive, type ProjectConversationSnapshot
+} from "@myagent/protocol-sdk";
+import { createMockEditorMigration } from "./mock-editor-migration";
+import type { ManagedMemory } from "../lib/memory-manager";
 
 type Listener = ((ev: { data?: string }) => void) | null;
 
@@ -219,6 +229,15 @@ const experts: ExpertConfig[] = [
   { ...expertMeta, id: "expert-research-analyst", name: "深度调研与总结专家", description: "资料检索、来源交叉验证与报告", domain: "business", skills: ["调研", "报告", "交叉验证"], routingTriggers: [], capabilities: ["read", "code"], allowedTools: [], verification: ["关键事实可追溯"], modelPreference: { tier: "reasoning", temperature: 0.2 }, systemPrompt: "...", source: "builtin", builtIn: true, enabled: true, disabledBy: [], readOnly: false, modified: false }
 ];
 
+const expertSeeds = new Map(experts.map(expert => [expert.id, { ...expert }]));
+experts.push({
+  ...expertMeta, id: "expert-plugin-ux-review", name: "体验走查助手", description: "来自设计插件的只读专家",
+  domain: "product-design", skills: ["可用性", "无障碍"], routingTriggers: [], capabilities: ["read"],
+  allowedTools: ["fs.readFile"], verification: ["记录观察和改进建议"], modelPreference: { tier: "fast", temperature: 0.2 },
+  systemPrompt: "用简短清单记录真实观察。", source: "plugin", builtIn: false, readOnly: true, modified: false,
+  pluginId: "demo-design-plugin", enabled: false, disabledBy: ["plugin"]
+});
+
 const taskModels: TaskModelOption[] = [
   { id: "ep-demo-fast", displayName: "日常 Agent", source: "official", actualModelName: "agent-fast",
     logicalModelId: "claude-sonnet",
@@ -412,19 +431,28 @@ function mockAttachmentMetadata(ids: unknown): AttachmentInfo[] {
 
 const plugins: { id: string; name: string; version: string; description: string; expertIds: string[]; source: string; enabled: boolean; createdAt: number }[] = [];
 
-const memories: { id: string; scope: "global" | "project" | "bot"; projectPath: string | null; botId?: string | null; content: string; createdAt: number; updatedAt: number }[] = [
-  { id: "mem_demo01", scope: "global", projectPath: null, botId: null, content: "回复与提交信息统一使用中文", createdAt: now - 3_600_000, updatedAt: now - 3_600_000 }
+const memories: ManagedMemory[] = [
+  { id: "mem_demo01", scope: "global", projectPath: null, botId: null, content: "回复与提交信息统一使用中文",
+    source: "manual", pinned: true, createdAt: now - 3_600_000, updatedAt: now - 3_600_000 },
+  { id: "mem_demo02", scope: "project", projectPath: projects[0]?.path ?? null, botId: null,
+    content: "使用 pnpm，提交前运行单元测试。", source: "automatic", pinned: false,
+    sourceTaskId: "task_demo", createdAt: now - 2_600_000, updatedAt: now - 2_600_000 }
 ];
 
-interface MockChatSession { id: string; title: string; createdAt: number; updatedAt: number; archivedAt?: number | null; botId?: string }
+interface MockChatSession { id: string; title: string; createdAt: number; updatedAt: number; archivedAt?: number | null; botId?: string; projectPath: string | null }
 const chatSessions: MockChatSession[] = [
-  { id: "cs_demo01", title: "如何给 Vite 项目加 PWA", createdAt: now - 7_200_000, updatedAt: now - 7_000_000 }
+  { id: "cs_demo01", projectPath: projects[0]?.path ?? null, title: "如何给 Vite 项目加 PWA", createdAt: now - 7_200_000, updatedAt: now - 7_000_000 }
 ];
 let chatMsgSeq = 0;
 const chatMessages: (Omit<ChatMessageView, "task"> & { taskId?: string })[] = [
   { id: ++chatMsgSeq, sessionId: "cs_demo01", role: "user", content: "如何给 Vite 项目加 PWA？", createdAt: now - 7_200_000 },
   { id: ++chatMsgSeq, sessionId: "cs_demo01", role: "assistant", content: "可以用 vite-plugin-pwa：安装后在 vite.config.ts 注册插件，配置 manifest 与 workbox 缓存策略即可。需要我派发一个工程任务帮你接入吗？", createdAt: now - 7_000_000 }
 ];
+const projectArchiveCopies = new Map<string, ProjectConversationSnapshot[]>();
+const projectArchivePreviews = new Map<string, { path: string; identity: string }>();
+let projectArchiveCursor = 0;
+const mockEditorMigration = createMockEditorMigration(projects, projectArchiveCopies, () => ++projectArchiveCursor);
+
 const chatStops = new Map<string, () => void>();
 
 function getMockChatSession(sessionId: string, botId?: string) {
@@ -434,8 +462,8 @@ function getMockChatSession(sessionId: string, botId?: string) {
   return session;
 }
 
-function createMockChatSession(title: string, botId?: string) {
-  const session = { id: `cs_${Math.random().toString(36).slice(2, 8)}`, title, botId, createdAt: Date.now(), updatedAt: Date.now() };
+function createMockChatSession(title: string, botId?: string, projectPath: string | null = null) {
+  const session = { id: `cs_${Math.random().toString(36).slice(2, 8)}`, title, botId, projectPath, createdAt: Date.now(), updatedAt: Date.now() };
   chatSessions.push(session);
   return session;
 }
@@ -658,101 +686,14 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
       };
     case "remote.revoke":
       return { revoked: true };
-    case "history.scan":
-      return {
-        tools: [
-          {
-            tool: "claude-code",
-            available: true,
-            detail: "~/.claude/projects（预览数据）",
-            sessions: [
-              {
-                tool: "claude-code",
-                id: "demo-session",
-                title: "演示会话",
-                projectPath: "/Users/demo/project",
-                messageCount: 12,
-                updatedAt: Date.now() - 3600_000,
-                imported: false
-              }
-            ]
-          },
-          { tool: "cursor", available: false, detail: "预览模式：不会读取本机 Cursor 数据文件", sessions: [] }
-        ]
-      };
-    case "history.import":
-      return { sessionId: "cs_ext_demo", imported: true, messageCount: 12, title: "Claude Code · 演示会话" };
-    case "migration.scan":
-      return {
-        scannedAt: Date.now(),
-        apps: [
-          {
-            app: "codex",
-            name: "Codex",
-            detected: true,
-            detail: "2 Skills · 2 会话 · 1 项目",
-            skills: [
-              { id: "frontend-design", app: "codex", name: "frontend-design", description: "UI 与视觉设计指南", sourcePath: "~/.codex/skills/frontend-design", imported: false },
-              { id: "apple-design", app: "codex", name: "apple-design", description: "Apple HIG 设计规范", sourcePath: "~/.codex/skills/apple-design", imported: false }
-            ],
-            sessions: [
-              { tool: "codex", id: "codex-1", title: "重构桌面端设置页与浏览器面板", projectPath: "/Users/demo/my-agent-platform", messageCount: 18, updatedAt: Date.now() - 1800_000, imported: false },
-              { tool: "codex", id: "codex-2", title: "排查 WebSocket 断线重连问题", projectPath: "/Users/demo/my-agent-platform", messageCount: 9, updatedAt: Date.now() - 7200_000, imported: false }
-            ],
-            projects: [
-              { path: "/Users/demo/my-agent-platform", name: "my-agent-platform", imported: false }
-            ]
-          },
-          {
-            app: "claude-code",
-            name: "Claude Code",
-            detected: true,
-            detail: "1 Skills · 1 会话 · 1 项目",
-            skills: [
-              { id: "reverse-engineer-anything", app: "claude-code", name: "reverse-engineer-anything", description: "逆向分析工具集", sourcePath: "~/.claude/skills/reverse-engineer-anything", imported: false }
-            ],
-            sessions: [
-              { tool: "claude-code", id: "claude-1", title: "编写单元测试与性能分析", projectPath: "/Users/demo/web-app", messageCount: 14, updatedAt: Date.now() - 3600_000, imported: false }
-            ],
-            projects: [
-              { path: "/Users/demo/web-app", name: "web-app", imported: false }
-            ]
-          },
-          {
-            app: "trae",
-            name: "Trae",
-            detected: true,
-            detail: "1 Skills · 1 项目",
-            skills: [
-              { id: "ui-shadcn-studio", app: "trae", name: "ui-shadcn-studio", description: "shadcn/studio 组件库", sourcePath: "~/.trae-cn/skills/ui-shadcn-studio", imported: false }
-            ],
-            sessions: [],
-            projects: [
-              { path: "/Users/demo/trae-project", name: "trae-project", imported: false }
-            ]
-          },
-          {
-            app: "cursor",
-            name: "Cursor",
-            detected: false,
-            detail: "未检测到",
-            skills: [],
-            sessions: [],
-            projects: []
-          },
-          {
-            app: "agents",
-            name: "Agent Skills",
-            detected: false,
-            detail: "未检测到",
-            skills: [],
-            sessions: [],
-            projects: []
-          }
-        ]
-      };
-    case "migration.import":
-      return { importedSkills: 2, importedSessions: 2, importedProjects: 1, skipped: 0, errors: [] };
+    case "migration.preview":
+    case "migration.apply":
+    case "migration.deviceResult":
+    case "migration.undo":
+    case "migration.receipts":
+    case "migration.review":
+    case "migration.dismiss":
+      return mockEditorMigration(method, params);
     case "worktree.list":
       return {
         repoRoot: String(params.cwd ?? ""),
@@ -841,10 +782,11 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
         overrides: mockSettings,
         defaults: DEFAULT_ENGINE_SETTINGS,
         path: "~/.myagent/settings.json",
+        replaceSupported: true,
         error: null
       };
     case "settings.update":
-      mockSettings = deepMerge(mockSettings, params.patch ?? {}) as EngineSettingsOverrides;
+      mockSettings = deepMerge(params.replace === true ? {} : mockSettings, params.patch ?? {}) as EngineSettingsOverrides;
       return { settings: resolveEngineSettings(mockSettings), overrides: mockSettings };
     case "settings.reset": {
       const scope = params.scope ? String(params.scope) : "";
@@ -951,6 +893,8 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
       return mockCloudStatus();
     }
     case "task.list":
+      // Preview first run without interrupting the default running-task fixture.
+      if (new URLSearchParams(window.location.search).get("migration") === "1") return [];
       return tasks
         .filter((t) => (params.archived ? Boolean(t.archivedAt) : !t.archivedAt))
         .map(({ events: _events, ...rest }) => rest);
@@ -980,47 +924,94 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
     case "experts.list":
       return params.includeDisabled === true ? experts : experts.filter((expert) => expert.enabled);
     case "experts.save": {
-      const input = (params.expert ?? params) as Partial<ExpertConfig> & Record<string, unknown>;
-      const saved = {
-        ...experts[0],
-        ...input,
-        domain: input.domain ?? "general",
-        skills: Array.isArray(input.skills) ? input.skills : [],
-        capabilities: Array.isArray(input.capabilities) ? input.capabilities : ["read"],
-        verification: Array.isArray(input.verification) ? input.verification : [],
-        enabled: true,
-        source: "custom" as const,
-        builtIn: false
-      } as ExpertConfig;
-      const index = experts.findIndex((expert) => expert.id === saved.id);
+      const input = ExpertSaveParamsSchema.parse(params.expert ?? params);
+      const index = experts.findIndex((expert) => expert.id === input.id);
+      const existing = experts[index];
+      if (existing && input.createOnly) throw new Error("专家 ID 已存在");
+      if (existing?.readOnly) throw new Error("插件专家为只读，请先复制");
+      const capabilities = input.capabilities ?? existing?.capabilities ?? ["read" as const];
+      const { createOnly: _guard, ...fields } = input;
+      const saved: ExpertConfig = {
+        ...expertMeta, ...existing, ...fields, capabilities,
+        allowedTools: input.capabilities !== undefined ? expandExpertCapabilities(capabilities)
+          : existing?.allowedTools ?? expandExpertCapabilities(capabilities),
+        routingTriggers: input.skills,
+        modelPreference: input.modelPreference ?? existing?.modelPreference ?? { tier: "coding", temperature: 0.2 },
+        enabled: existing?.enabled ?? true, disabledBy: existing?.disabledBy ?? [],
+        source: existing?.source ?? "custom", builtIn: existing?.builtIn ?? false,
+        modified: existing?.source === "builtin", readOnly: false
+      };
       if (index >= 0) experts[index] = saved;
       else experts.push(saved);
+      broadcast({ type: "experts.updated", expertId: saved.id });
       return saved;
     }
     case "experts.delete": {
       const index = experts.findIndex((expert) => expert.id === params.id);
-      if (index >= 0) experts.splice(index, 1);
-      return { deleted: index >= 0 };
+      if (index < 0 || experts[index].source !== "custom") throw new Error("只能删除自定义专家");
+      experts.splice(index, 1);
+      broadcast({ type: "experts.updated", expertId: params.id });
+      return { deleted: true };
     }
     case "experts.setEnabled": {
       const expert = experts.find((item) => item.id === params.id);
       if (!expert) throw new Error("专家不存在");
-      expert.enabled = Boolean(params.enabled);
+      expert.disabledBy = expert.disabledBy.filter(reason => reason !== "user");
+      if (!params.enabled) expert.disabledBy.push("user");
+      expert.enabled = !expert.disabledBy.length;
+      broadcast({ type: "experts.updated", expertId: expert.id });
       return expert;
     }
     case "experts.duplicate": {
       const source = experts.find((item) => item.id === params.id);
       if (!source) throw new Error("专家不存在");
-      const copy = { ...source, id: `${source.id}-copy`, name: `${source.name} 副本`, source: "custom" as const, builtIn: false };
+      const base = `${source.id.slice(0, 75)}-copy`;
+      let id = base;
+      for (let number = 2; experts.some(entry => entry.id === id); number++) id = `${base.slice(0, 77)}-${number}`;
+      const copy: ExpertConfig = { ...source, id, name: `${source.name} 副本`,
+        source: "custom", builtIn: false, readOnly: false, pluginId: undefined, modified: false,
+        enabled: true, disabledBy: [], invocationMode: "manual" };
       experts.push(copy);
+      broadcast({ type: "experts.updated", expertId: copy.id });
       return copy;
     }
-    case "experts.resetBuiltin":
-      return experts.find((item) => item.id === params.id) ?? experts[0];
-    case "experts.export":
-      return { files: experts.map((expert) => ({ fileName: `${expert.id}.md`, content: `---\nid: ${expert.id}\nname: ${expert.name}\n---\n${expert.systemPrompt}` })) };
-    case "experts.import":
-      return { imported: [], skipped: [] };
+    case "experts.resetBuiltin": {
+      const index = experts.findIndex((item) => item.id === params.id);
+      const seed = expertSeeds.get(String(params.id));
+      if (index < 0 || !seed) throw new Error("不是内置专家");
+      experts[index] = { ...seed, enabled: true, disabledBy: [] };
+      broadcast({ type: "experts.updated", expertId: seed.id });
+      return experts[index];
+    }
+    case "experts.export": {
+      const wanted = new Set(Array.isArray(params.ids) ? params.ids : []);
+      return { files: experts.filter(expert => !wanted.size || wanted.has(expert.id)).map((expert) => ({
+        fileName: `${expert.id}.md`, content: `---\nid: ${expert.id}\nname: ${JSON.stringify(expert.name)}\n---\n${expert.systemPrompt}`
+      })) };
+    }
+    case "experts.import": {
+      // Preview fixture only: model the registry response without evaluating
+      // imported Markdown or granting tools from it.
+      const imported: string[] = [];
+      const skipped: Array<{ fileName: string; reason: string }> = [];
+      for (const item of Array.isArray(params.files) ? params.files : []) {
+        const fileName = String(item.fileName ?? "expert.md");
+        const raw = /^---\r?\n([\s\S]*?)\r?\n---\r?\n([\s\S]*)$/u.exec(String(item.content ?? ""));
+        const originalId = raw && /^id:\s*([\w.-]+)\s*$/mu.exec(raw[1])?.[1];
+        if (!raw || !originalId || !raw[2].trim()) { skipped.push({ fileName, reason: "文件格式不正确" }); continue; }
+        let id = originalId;
+        for (let number = 1; experts.some(entry => entry.id === id); number++) id = `${originalId}-imported${number > 1 ? "-" + number : ""}`;
+        const displayName = /^name:\s*(.+)$/mu.exec(raw[1])?.[1]?.trim();
+        const seed = expertSeeds.values().next().value!;
+        experts.push({ ...seed, id, name: displayName?.replace(/^"|"$/g, "") || id,
+          description: "", skills: [], routingTriggers: [], capabilities: ["read"], allowedTools: ["fs.readFile"],
+          verification: [], systemPrompt: raw[2].trim(), invocationMode: "manual",
+          source: "custom", builtIn: false, readOnly: false, enabled: true, disabledBy: [], modified: false });
+        imported.push(id);
+      }
+      if (imported.length) broadcast({ type: "experts.updated" });
+      return { imported, skipped };
+    }
     case "experts.route":
       return experts.slice(0, 3).map((expert) => ({ expert, score: 1, reasons: ["演示候选"] }));
     case "models.snapshot":
@@ -1418,6 +1409,75 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
         binary: false, truncated: false, additions: 3, deletions: 2, oldLineCount: 5, newLineCount: 6
       };
     }
+    case "project.conversations.export":
+    case "project.conversations.preview":
+    case "project.conversations.import":
+    case "project.conversations.list":
+    case "project.conversations.read":
+    case "project.conversations.delete": {
+      const projectPath = String(params.projectPath ?? "");
+      const project = projects.find(item => item.path === projectPath);
+      if (!project) throw new Error("目标项目未登记或已移除");
+      const copies = projectArchiveCopies.get(projectPath) ?? [];
+      if (method === "project.conversations.list") {
+        const before = Number(params.before ?? Number.MAX_SAFE_INTEGER);
+        return copies.filter(item => item.cursor < before).sort((a, b) => b.cursor - a.cursor)
+          .slice(0, Number(params.limit ?? 100)).map(({ messages: _, ...item }) => item);
+      }
+      if (method === "project.conversations.read") {
+        const item = copies.find(item => item.id === params.id);
+        if (!item) throw new Error("此项目不存在该对话快照");
+        return item;
+      }
+      if (method === "project.conversations.delete") {
+        projectArchiveCopies.set(projectPath, copies.filter(item => item.id !== params.id));
+        return { deleted: copies.some(item => item.id === params.id) };
+      }
+      if (method === "project.conversations.export") {
+        const archive: ProjectConversationArchive = {
+          format: PROJECT_CONVERSATION_ARCHIVE_FORMAT, version: PROJECT_CONVERSATION_ARCHIVE_VERSION, projectName: project.name, exportedAt: Date.now(),
+          conversations: chatSessions.filter(session => session.projectPath === projectPath && !session.id.startsWith("private:"))
+            .map(session => ({
+              kind: "chat", title: session.title, createdAt: session.createdAt, updatedAt: session.updatedAt,
+              archived: Boolean(session.archivedAt), messages: chatMessages.filter(message => message.sessionId === session.id)
+                .map(message => ({ role: message.role, text: message.content, createdAt: message.createdAt }))
+            }))
+        };
+        return { archive, conversationCount: archive.conversations.length,
+          messageCount: archive.conversations.reduce((n, conversation) => n + conversation.messages.length, 0) };
+      }
+      const archive = params.archive as ProjectConversationArchive;
+      if (archive?.format !== PROJECT_CONVERSATION_ARCHIVE_FORMAT || archive.version !== PROJECT_CONVERSATION_ARCHIVE_VERSION
+        || !Array.isArray(archive.conversations) || archive.conversations.some(item => !Array.isArray(item.messages))) {
+        throw new Error("只支持 Ocira 聊天归档 JSON");
+      }
+      const key = (item: ProjectConversationArchive["conversations"][number]) =>
+        JSON.stringify([item.kind, item.title, item.createdAt, item.updatedAt, Boolean(item.archived), item.messages]);
+      const seen = new Set(copies.map(key));
+      const additions = archive.conversations.filter(item => {
+        const fingerprint = key(item);
+        if (seen.has(fingerprint)) return false;
+        seen.add(fingerprint);
+        return true;
+      });
+      const summary = { added: additions.length, skipped: archive.conversations.length - additions.length };
+      const identity = JSON.stringify(archive);
+      if (method === "project.conversations.preview") {
+        const confirmationToken = `preview_${Math.random().toString(36).slice(2)}`;
+        projectArchivePreviews.set(confirmationToken, { path: projectPath, identity });
+        return { ...summary, confirmationToken, projectName: archive.projectName, destinationName: project.name,
+          conversationCount: archive.conversations.length,
+          messageCount: archive.conversations.reduce((n, conversation) => n + conversation.messages.length, 0) };
+      }
+      const approval = projectArchivePreviews.get(String(params.confirmationToken ?? ""));
+      if (approval?.path !== projectPath || approval.identity !== identity) throw new Error("导入前请重新预览该文件和目标项目");
+      projectArchivePreviews.delete(String(params.confirmationToken));
+      const imported = additions.map(item => ({
+        ...item, id: `snapshot_${++projectArchiveCursor}`, cursor: projectArchiveCursor, importedAt: Date.now(), messageCount: item.messages.length
+      }));
+      projectArchiveCopies.set(projectPath, [...copies, ...imported]);
+      return summary;
+    }
     case "project.list":
       return projects;
     case "project.add": {
@@ -1524,17 +1584,21 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
       return { uninstalled: true, expertIds: removed.expertIds };
     }
     case "memory.list":
-      return params.projectPath ? memories.filter((m) => m.scope === "global" || m.projectPath === params.projectPath) : memories;
+      return memories.filter(memory => !params.projectPath && !params.botId || memory.scope === "global" ||
+        memory.scope === "project" && memory.projectPath === params.projectPath ||
+        memory.scope === "bot" && memory.botId === params.botId);
     case "memory.add": {
       const content = String(params.content ?? "").trim();
       if (!content) throw new Error("记忆内容不能为空");
       const scope = params.scope === "project" ? "project" : params.scope === "bot" ? "bot" : "global";
-      const entry = {
+      const entry: ManagedMemory = {
         id: `mem_${Math.random().toString(36).slice(2, 8)}`,
         scope: scope as "global" | "project" | "bot",
         projectPath: scope === "project" ? String(params.projectPath ?? "") : null,
         botId: scope === "bot" ? String(params.botId ?? "") : null,
         content,
+        source: "manual",
+        pinned: false,
         createdAt: Date.now(),
         updatedAt: Date.now()
       };
@@ -1545,7 +1609,11 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
     case "memory.update": {
       const m = memories.find((x) => x.id === String(params.id ?? ""));
       if (!m) throw new Error("记忆条目不存在");
-      m.content = String(params.content ?? "");
+      if (typeof params.content === "string") {
+        if (!params.content.trim()) throw new Error("记忆内容不能为空");
+        m.content = params.content.trim();
+      }
+      if (typeof params.pinned === "boolean") m.pinned = params.pinned;
       m.updatedAt = Date.now();
       broadcast({ type: "memory.updated" });
       return { updated: true };
@@ -1571,7 +1639,8 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
     }
     case "chat.history": {
       const sessionId = String(params.sessionId ?? "");
-      if (!chatSessions.some((s) => s.id === sessionId)) throw new Error(`会话不存在: ${sessionId}`);
+      const session = chatSessions.find(s => s.id === sessionId);
+      if (!session) throw new Error(`会话不存在: ${sessionId}`);
       const waiting = new Set(pendingApprovals().map((approval) => approval.taskId));
       const messages = chatMessages.filter((message) => message.sessionId === sessionId).map(({ taskId, ...message }) => {
         if (!taskId) return message;
@@ -1580,7 +1649,7 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
         const result = status === "completed" ? "演示任务已完成。可打开任务查看变更与执行记录。" : undefined;
         return { ...message, task: { id: taskId, status, result } };
       });
-      return { sessionId, messages };
+      return { sessionId, messages, projectPath: session.projectPath };
     }
     case "chat.renameSession": {
       const s = chatSessions.find((x) => x.id === String(params.sessionId ?? ""));
@@ -1588,6 +1657,27 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
       s.title = String(params.title ?? "").slice(0, 60);
       s.updatedAt = Date.now();
       return { renamed: true };
+    }
+    case "chat.recallMessage": {
+      const session = chatSessions.find(item => item.id === params.sessionId);
+      if (!session) throw new Error("会话不存在");
+      const bot = bots.find(item => item.id === session.botId);
+      if (params.forEdit === true && session.botId &&
+        (!bot?.enabled || (session.projectPath && bot.projectPath && session.projectPath !== bot.projectPath))) {
+        throw new Error("Bot 已切换所属项目或已停用，原对话未改动");
+      }
+      const selected = chatMessages.find(item => item.sessionId === session.id && item.id === params.messageId && item.role === "user");
+      let deleted = 0;
+      if (selected) {
+        for (let i = chatMessages.length - 1; i >= 0; --i) {
+          const message = chatMessages[i];
+          if (message.sessionId === selected.sessionId && message.id >= selected.id) {
+            chatMessages.splice(i, 1);
+            deleted++;
+          }
+        }
+      }
+      return { sessionId: session.id, messageId: params.messageId, deleted };
     }
     case "chat.deleteSession": {
       return { deleted: deleteMockChatSession(String(params.sessionId ?? "")) };
@@ -1603,8 +1693,12 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
       const imagesOf = (c: unknown): string[] => Array.isArray(c) ? c.filter((p: any) => p?.type === "image").map((p: any) => p.image) : [];
       const text = textOf(last?.content);
       const images = imagesOf(last?.content);
-      const session = getMockChatSession(String(params.sessionId ?? ""), botId)
-        ?? createMockChatSession(text.trim().slice(0, 40) || "新对话", botId);
+      const previous = getMockChatSession(String(params.sessionId ?? ""), botId);
+      const requestedProject = typeof params.projectPath === "string" ? params.projectPath : null;
+      if (previous?.projectPath && [requestedProject, bot?.projectPath].some(path => path && path !== previous.projectPath)) {
+        throw new Error("该会话已绑定其他项目，请新建会话");
+      }
+      const session = previous ?? createMockChatSession(text.trim().slice(0, 40) || "新对话", botId, bot?.projectPath ?? requestedProject);
       const sessionId = session.id;
       const documents = mockAttachmentMetadata(params.attachmentIds);
       chatMessages.push({ id: ++chatMsgSeq, sessionId, role: "user", content: text,
@@ -1893,7 +1987,7 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
       if (!group?.memberIds.includes(botId)) throw new Error("该 Bot 不在这个群聊中");
       const sessionId = `private:${group.id}:${botId}`;
       if (!chatSessions.some((item) => item.id === sessionId)) {
-        chatSessions.push({ id: sessionId, botId, title: "群内单聊", createdAt: Date.now(), updatedAt: Date.now() });
+        chatSessions.push({ id: sessionId, botId, projectPath: null, title: "群内单聊", createdAt: Date.now(), updatedAt: Date.now() });
       }
       return { sessionId };
     }
@@ -1965,8 +2059,12 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
       if (!content) throw new Error("消息内容不能为空");
       const members = g.memberIds.map((id) => bots.find((b) => b.id === id)).filter((b): b is MockBot => Boolean(b));
       if (members.length === 0) throw new Error("群内还没有机器人，请先添加成员");
-      const mentioned = members.filter((b) => content.includes(`@${b.name}`));
-      const targets = (mentioned.length > 0 ? mentioned : members).filter((bot) => bot.enabled);
+      const mode = params.mode === "task" || params.mode === "board" ? params.mode : "chat";
+      const replyBotId = groupMessages.find((m) => m.groupId === groupId && m.id === params.replyToId)?.botId ?? undefined;
+      const targets = routeGroupTargets(members, content, mode, {
+        replyBotId,
+        boardSlots: boardTasks.filter((t) => t.groupId === groupId && t.status === "open").length
+      });
       if (!targets.length) throw new Error("这条消息的 Bot 已暂停，请先启用");
       const userMsg = postGroupMessage(groupId, "user", null, "text", content, null, {
         mode: params.mode ? String(params.mode) : "chat"

@@ -149,10 +149,11 @@ describe("agent-visual-model", () => {
     // 任务进入终态时，不再把残留 running 节点显示为「执行中」
     const completedView = buildTaskVisualOverview(detail, EXPERTS, "completed");
     expect(completedView.runningTasks).toBe(0);
-    expect(completedView.nodeMap.step_2.status).toBe("completed");
+    expect(completedView.nodeMap.step_2.status).toBe("unconfirmed");
+    expect(completedView.completedTasks).toBe(1);
     const failedView = buildTaskVisualOverview(detail, EXPERTS, "interrupted");
     expect(failedView.runningTasks).toBe(0);
-    expect(failedView.nodeMap.step_2.status).toBe("failed");
+    expect(failedView.nodeMap.step_2.status).toBe("unconfirmed");
   });
 
   it("filters out system orchestration nodes and flags planning state before plan arrives", () => {

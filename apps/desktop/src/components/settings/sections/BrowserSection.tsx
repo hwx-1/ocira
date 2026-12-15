@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { ArrowUpRight, ExternalLink, FolderOpen, Globe, Search, Trash2, Upload, X } from "lucide-react";
+import { ArrowUpRight, ExternalLink, FolderOpen, Globe, Search, Upload, X } from "lucide-react";
 import { invoke, isTauri as detectTauri } from "@tauri-apps/api/core";
 import type {
   BrowserAnnotationScreenshot,
@@ -20,8 +20,9 @@ import { daemonRpc } from "../../../lib/daemon-rpc";
 import { t, useI18n } from "../../../lib/i18n";
 import { relativeTime } from "../../../lib/workspace-types";
 import { useSettings } from "../context";
+import { useSettingsDraft } from "../use-settings-draft";
 import { StringList } from "../StringList";
-import { Button, Card, Note, Row, SectionHeader, Select, Switch, TextInput } from "../primitives";
+import { Button, Card, DangerConfirm, Note, Row, SectionHeader, Select, Switch, TextInput } from "../primitives";
 
 const isTauri =
   typeof window !== "undefined" &&
@@ -41,11 +42,12 @@ function BrowserControlIcon() {
 
 /** 浏览器设置（对齐 Codex Browser Use 设置结构与极简平铺排版） */
 export function BrowserSection() {
-  useI18n();
+  const { lang } = useI18n();
   const { daemon, connected } = useSettings();
   const browser = daemon.settings.browser;
-  const [homepage, setHomepage] = useState(browser.homepage);
-  const [downloadDir, setDownloadDir] = useState(browser.downloadDir);
+  const homepage = useSettingsDraft(browser.homepage);
+  const downloadDir = useSettingsDraft(browser.downloadDir);
+  const blocked = !connected || daemon.ready === false || daemon.loading || daemon.saving;
   const [busy, setBusy] = useState<"clear" | "downloads" | "import" | null>(null);
   const [notice, setNotice] = useState<{ tone: "ok" | "err"; text: string } | null>(null);
   const [historyOpen, setHistoryOpen] = useState(false);
@@ -53,8 +55,23 @@ export function BrowserSection() {
   const [historyItems, setHistoryItems] = useState<BrowserHistoryEntry[]>(() => loadBrowserHistory());
   const importInputRef = useRef<HTMLInputElement>(null);
 
-  useEffect(() => setHomepage(browser.homepage), [browser.homepage]);
-  useEffect(() => setDownloadDir(browser.downloadDir), [browser.downloadDir]);
+  const save = async (patch: Partial<typeof browser>) => {
+    setNotice(null);
+    try { await daemon.update({ browser: patch }); }
+    catch (err) { setNotice({ tone: "err", text: err instanceof Error ? err.message : String(err) }); }
+  };
+  const saveHomepage = () => {
+    const next = homepage.draft.trim() || daemon.defaults.browser.homepage;
+    try {
+      const url = new URL(next);
+      if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) throw new Error();
+    } catch {
+      setNotice({ tone: "err", text: lang === "zh" ? "请输入不含用户名或密码的 HTTP / HTTPS 地址。" : "Enter an HTTP or HTTPS URL without credentials." });
+      return;
+    }
+    if (next !== browser.homepage) void save({ homepage: next });
+    else homepage.restore();
+  };
 
   useEffect(() => {
     const sync = () => setHistoryItems(loadBrowserHistory());
@@ -99,6 +116,7 @@ export function BrowserSection() {
     setBusy("import");
     setNotice(null);
     try {
+      if (file.size > 2 * 1024 * 1024) throw new Error(lang === "zh" ? "书签文件不得超过 2 MiB。" : "Bookmark files must be 2 MiB or smaller.");
       const text = await file.text();
       const parsed = parseBookmarksFile(text);
       if (parsed.length === 0) {
@@ -155,8 +173,8 @@ export function BrowserSection() {
         <Switch
           label={t("browser.enable")}
           checked={browser.enabled}
-          disabled={!connected}
-          onChange={(enabled) => void daemon.update({ browser: { enabled } })}
+          disabled={blocked}
+          onChange={(enabled) => void save({ enabled })}
         />
       </div>
 
@@ -187,13 +205,13 @@ export function BrowserSection() {
           <Select
             label={t("browser.webLinkTarget")}
             value={browser.webLinkTarget}
-            disabled={!connected}
+            disabled={blocked}
             options={[
               ["external", t("browser.target.external")],
               ["in-app", t("browser.target.inApp")]
             ]}
             onChange={(webLinkTarget) =>
-              void daemon.update({ browser: { webLinkTarget: webLinkTarget as BrowserLinkTarget } })
+              void save({ webLinkTarget: webLinkTarget as BrowserLinkTarget })
             }
           />
         </Row>
@@ -202,13 +220,13 @@ export function BrowserSection() {
           <Select
             label={t("browser.localLinkTarget")}
             value={browser.localLinkTarget}
-            disabled={!connected}
+            disabled={blocked}
             options={[
               ["in-app", t("browser.target.inApp")],
               ["external", t("browser.target.external")]
             ]}
             onChange={(localLinkTarget) =>
-              void daemon.update({ browser: { localLinkTarget: localLinkTarget as BrowserLinkTarget } })
+              void save({ localLinkTarget: localLinkTarget as BrowserLinkTarget })
             }
           />
         </Row>
@@ -217,15 +235,15 @@ export function BrowserSection() {
           <Switch
             label={t("browser.showFullUrl")}
             checked={browser.showFullUrl}
-            disabled={!connected || !browser.enabled}
-            onChange={(showFullUrl) => void daemon.update({ browser: { showFullUrl } })}
+            disabled={blocked || !browser.enabled}
+            onChange={(showFullUrl) => void save({ showFullUrl })}
           />
         </Row>
 
         <Row label={t("browser.clearData")} desc={t("browser.clearDataDesc")}>
-          <Button onClick={() => void clearBrowsingData()} busy={busy === "clear"}>
-            {t("browser.clearDataAction")}
-          </Button>
+          <DangerConfirm label={t("browser.clearDataAction")}
+            confirmLabel={lang === "zh" ? "确认清除浏览数据" : "Confirm clear browser data"}
+            onConfirm={() => void clearBrowsingData()} disabled={busy !== null} />
         </Row>
 
         <Row label={t("browser.history")} desc={t("browser.historyDesc")}>
@@ -250,10 +268,9 @@ export function BrowserSection() {
                 />
               </div>
               {historyItems.length > 0 && (
-                <Button variant="danger" onClick={() => clearBrowserHistory()}>
-                  <Trash2 size={12} />
-                  {t("browser.historyClearAll")}
-                </Button>
+                <DangerConfirm label={t("browser.historyClearAll")}
+                  confirmLabel={lang === "zh" ? "确认清除历史" : "Confirm clear history"}
+                  onConfirm={clearBrowserHistory} />
               )}
             </div>
             {filteredHistory.length === 0 ? (
@@ -279,7 +296,7 @@ export function BrowserSection() {
                     </span>
                     <button
                       type="button"
-                      className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-fg-faint opacity-0 hover:bg-active hover:text-fg group-hover:opacity-100"
+                      className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-fg-faint opacity-75 hover:bg-active hover:text-fg hover:opacity-100"
                       onClick={() => openBuiltInBrowser(item.url)}
                       title={t("browser.launchAction")}
                     >
@@ -287,7 +304,7 @@ export function BrowserSection() {
                     </button>
                     <button
                       type="button"
-                      className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-fg-faint opacity-0 hover:bg-red-bg hover:text-red group-hover:opacity-100"
+                      className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-fg-faint opacity-75 hover:bg-red-bg hover:text-red hover:opacity-100"
                       onClick={() => removeBrowserHistoryEntry(item.id)}
                       title={t("common.delete")}
                     >
@@ -304,16 +321,14 @@ export function BrowserSection() {
           <Select
             label={t("browser.annotationScreenshot")}
             value={browser.annotationScreenshot}
-            disabled={!connected || !browser.enabled}
+            disabled={blocked || !browser.enabled}
             options={[
               ["always", t("browser.annotation.always")],
               ["ask", t("browser.annotation.ask")],
               ["never", t("browser.annotation.never")]
             ]}
             onChange={(annotationScreenshot) =>
-              void daemon.update({
-                browser: { annotationScreenshot: annotationScreenshot as BrowserAnnotationScreenshot }
-              })
+              void save({ annotationScreenshot: annotationScreenshot as BrowserAnnotationScreenshot })
             }
           />
         </Row>
@@ -332,25 +347,22 @@ export function BrowserSection() {
         <Row label={t("browser.homepage")} desc={t("browser.homepageDesc")}>
           <TextInput
             className="w-[260px] max-w-full"
-            value={homepage}
-            disabled={!connected || !browser.enabled}
+            aria-label={t("browser.homepage")} value={homepage.draft}
+            disabled={blocked || !browser.enabled}
             placeholder="https://www.bing.com"
-            onChange={(e) => setHomepage(e.target.value)}
-            onBlur={() => {
-              const next = homepage.trim() || "https://www.bing.com";
-              setHomepage(next);
-              if (next !== browser.homepage) void daemon.update({ browser: { homepage: next } });
-            }}
-            onKeyDown={(e) => {
-              if (e.key === "Enter") e.currentTarget.blur();
-            }}
+            onChange={e => homepage.setDraft(e.target.value)}
+            onKeyDown={e => { if (e.key === "Enter" && homepage.dirty) saveHomepage(); }}
           />
         </Row>
+        {homepage.dirty && <div className="flex justify-end gap-2">
+          <Button disabled={blocked} onClick={homepage.restore}>{t("common.cancel")}</Button>
+          <Button disabled={blocked || !browser.enabled} onClick={saveHomepage}>{t("common.save")}</Button>
+        </div>}
         <Row label={t("browser.searchEngine")} desc={t("browser.searchEngineDesc")}>
           <Select
             className="w-[160px]"
             value={browser.searchEngine}
-            disabled={!connected || !browser.enabled}
+            disabled={blocked || !browser.enabled}
             options={[
               ["bing", "Bing"],
               ["google", "Google"],
@@ -358,7 +370,7 @@ export function BrowserSection() {
               ["baidu", "Baidu"]
             ]}
             onChange={(searchEngine) =>
-              void daemon.update({ browser: { searchEngine: searchEngine as BrowserSearchEngine } })
+              void save({ searchEngine: searchEngine as BrowserSearchEngine })
             }
           />
         </Row>
@@ -366,19 +378,14 @@ export function BrowserSection() {
           <div className="flex flex-wrap items-center gap-2">
             <TextInput
               className="w-[220px] max-w-full"
-              value={downloadDir}
-              disabled={!connected || !browser.enabled}
+              aria-label={t("browser.downloadDir")} value={downloadDir.draft}
+              disabled={blocked || !browser.enabled}
               placeholder="~/Downloads/Ocira"
-              onChange={(e) => setDownloadDir(e.target.value)}
-              onBlur={() => {
-                const next = downloadDir.trim();
-                if (next !== browser.downloadDir) void daemon.update({ browser: { downloadDir: next } });
-              }}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") e.currentTarget.blur();
-              }}
+              onChange={e => downloadDir.setDraft(e.target.value)}
+              onKeyDown={e => { if (e.key === "Enter" && downloadDir.dirty) void save({ downloadDir: downloadDir.draft.trim() }); }}
             />
-            <Button onClick={() => void openDownloadsFolder()} disabled={!connected} busy={busy === "downloads"}>
+            {downloadDir.dirty && <Button disabled={blocked || !browser.enabled} onClick={() => void save({ downloadDir: downloadDir.draft.trim() })}>{t("common.save")}</Button>}
+            <Button onClick={() => void openDownloadsFolder()} disabled={blocked} busy={busy === "downloads"}>
               <FolderOpen size={13} />
               {t("browser.openDownloads")}
             </Button>
@@ -391,22 +398,22 @@ export function BrowserSection() {
         <Row label={t("browser.js")} desc={t("browser.jsDesc")}>
           <Switch
             checked={browser.enableJavaScript}
-            disabled={!connected || !browser.enabled}
-            onChange={(enableJavaScript) => void daemon.update({ browser: { enableJavaScript } })}
+            disabled={blocked || !browser.enabled}
+            onChange={(enableJavaScript) => void save({ enableJavaScript })}
           />
         </Row>
         <Row label={t("browser.downloads")} desc={t("browser.downloadsDesc")}>
           <Switch
             checked={browser.allowDownloads}
-            disabled={!connected || !browser.enabled}
-            onChange={(allowDownloads) => void daemon.update({ browser: { allowDownloads } })}
+            disabled={blocked || !browser.enabled}
+            onChange={(allowDownloads) => void save({ allowDownloads })}
           />
         </Row>
         <Row label={t("browser.popups")} desc={t("browser.popupsDesc")}>
           <Switch
             checked={browser.allowPopups}
-            disabled={!connected || !browser.enabled}
-            onChange={(allowPopups) => void daemon.update({ browser: { allowPopups } })}
+            disabled={blocked || !browser.enabled}
+            onChange={(allowPopups) => void save({ allowPopups })}
           />
         </Row>
       </Card>
@@ -417,16 +424,16 @@ export function BrowserSection() {
           <StringList
             items={browser.blockedDomains}
             placeholder="example.com"
-            disabled={!connected || !browser.enabled}
-            onChange={(blockedDomains) => void daemon.update({ browser: { blockedDomains } })}
+            disabled={blocked || !browser.enabled}
+            onChange={(blockedDomains) => void save({ blockedDomains })}
           />
         </Row>
         <Row label={t("browser.allowedDomains")} desc={t("browser.allowedDomainsDesc")} stacked>
           <StringList
             items={browser.allowedDomains}
             placeholder="docs.example.com"
-            disabled={!connected || !browser.enabled}
-            onChange={(allowedDomains) => void daemon.update({ browser: { allowedDomains } })}
+            disabled={blocked || !browser.enabled}
+            onChange={(allowedDomains) => void save({ allowedDomains })}
           />
         </Row>
         <Note>

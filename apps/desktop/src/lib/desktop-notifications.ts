@@ -2,7 +2,8 @@ import { isTauri } from "@tauri-apps/api/core";
 import { isPermissionGranted, requestPermission, sendNotification } from "@tauri-apps/plugin-notification";
 
 export function supportsNotifications(): boolean {
-  return typeof Notification !== "undefined";
+  // The Tauri notification plugin installs the same constructor in its WebView.
+  return typeof Notification === "function";
 }
 
 export async function hasNotificationPermission(): Promise<boolean> {
@@ -16,8 +17,16 @@ export async function requestNotificationPermission(): Promise<boolean> {
   return result === "granted";
 }
 
-export async function deliverDesktopNotification(title: string, body: string): Promise<void> {
-  if (!(await hasNotificationPermission())) return;
+export type NotificationAccess = "granted" | "denied" | "prompt";
+export async function notificationAccess(): Promise<NotificationAccess> {
+  if (await hasNotificationPermission()) return "granted";
+  return supportsNotifications() && Notification.permission === "denied" ? "denied" : "prompt";
+}
+
+/** true means submission to the notification API, not observed OS delivery. */
+export async function deliverDesktopNotification(title: string, body: string): Promise<boolean> {
+  if (!(await hasNotificationPermission())) return false;
   if (isTauri()) sendNotification({ title, body });
   else new Notification(title, { body });
+  return true;
 }

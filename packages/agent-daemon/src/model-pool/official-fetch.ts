@@ -73,12 +73,51 @@ function restoreGeminiTurn(contents: GeminiContent[], index: number, parts: Gemi
   });
 }
 
+/** Keep encrypted tool continuation local to this generation. The caller owns
+ * authentication: BYOK must never fetch or forward the user's relay token. */
+export function createResponsesFetch(modelId: string): typeof fetch {
+  const responsesReasoning = new Map<string, ResponsesItem[]>();
+  const isGpt6 = /^gpt-6(?:\.\d+)?-/.test(modelId);
+  return async (input, init) => {
+    if (typeof init?.body !== "string") return fetch(input, init);
+    const body = JSON.parse(init.body) as Record<string, unknown> & {
+      input?: ResponsesItem[];
+      tools?: { type: string; strict?: boolean }[];
+      text?: { format?: { type: string; strict?: boolean } };
+    };
+    if (isGpt6) {
+      delete body.temperature;
+      delete body.top_p;
+      body.store = false;
+      body.include = ["reasoning.encrypted_content"];
+      body.tools = body.tools?.map((tool) => tool.type === "function" ? { ...tool, strict: false } : tool);
+      if (body.text?.format?.type === "json_schema") body.text.format.strict = false;
+    }
+    if (Array.isArray(body.input)) {
+      body.input = body.input.flatMap((item) => item.type === "function_call" && item.call_id
+        ? [...(responsesReasoning.get(item.call_id) ?? []), item]
+        : [item]);
+    }
+    const response = await fetch(input, { ...init, body: JSON.stringify(body) });
+    if (!body.tools?.length) return response;
+    return observeReply<{ output?: ResponsesItem[]; response?: { output?: ResponsesItem[] } }>(response, body.stream === true, (data) => {
+      let reasoning: ResponsesItem[] = [];
+      for (const item of data.response?.output ?? data.output ?? []) {
+        if (item.type === "reasoning") reasoning.push(item);
+        if (item.type === "function_call" && item.call_id && reasoning.length > 0) {
+          responsesReasoning.set(item.call_id, reasoning);
+          reasoning = [];
+        }
+      }
+    });
+  };
+}
+
 export function createOfficialModelFetch(protocol: OfficialModelProtocol, modelId: string): typeof fetch {
   // Each model instance is created for one generation with all of its tool steps.
   const geminiTurns = new Map<number, GeminiPart[]>();
-  const responsesReasoning = new Map<string, ResponsesItem[]>();
+  const responsesFetch = protocol === "responses" ? createResponsesFetch(modelId) : undefined;
   const chatReasoning = new Map<string, string>();
-  const isGpt62 = modelId.startsWith("gpt-6.2-");
   const isKimiK3 = modelId === "kimi-k3" || modelId === "kimi-k3.1-pro";
   const isDeepSeekFlash = modelId === "deepseek-v4.1-flash";
   const keepChatReasoning = isKimiK3 || isDeepSeekFlash || /^(glm-5\.3|qwen3\.7-)/.test(modelId);
@@ -90,6 +129,7 @@ export function createOfficialModelFetch(protocol: OfficialModelProtocol, modelI
     headers.set("Authorization", `Bearer ${token}`);
     headers.delete("x-goog-api-key");
     const request = { ...init, headers };
+    if (responsesFetch) return responsesFetch(input, request);
     if (typeof init?.body !== "string") return fetch(input, request);
 
     if (protocol === "gemini") {
@@ -104,39 +144,6 @@ export function createOfficialModelFetch(protocol: OfficialModelProtocol, modelI
       return observeReply<{ candidates?: { content?: { parts?: GeminiPart[] } }[] }>(response, stream, (data) => {
         parts.push(...(data.candidates?.[0]?.content?.parts ?? []));
         if (parts.some((part) => part.thoughtSignature || part.functionCall?.id)) geminiTurns.set(index, parts);
-      });
-    }
-
-    if (protocol === "responses") {
-      const body = JSON.parse(init.body) as Record<string, unknown> & {
-        input?: ResponsesItem[];
-        tools?: { type: string; strict?: boolean }[];
-        text?: { format?: { type: string; strict?: boolean } };
-      };
-      if (isGpt62) {
-        delete body.temperature;
-        delete body.top_p;
-        body.store = false;
-        body.include = ["reasoning.encrypted_content"];
-        body.tools = body.tools?.map((tool) => tool.type === "function" ? { ...tool, strict: false } : tool);
-        if (body.text?.format?.type === "json_schema") body.text.format.strict = false;
-      }
-      if (Array.isArray(body.input)) {
-        body.input = body.input.flatMap((item) => item.type === "function_call" && item.call_id
-          ? [...(responsesReasoning.get(item.call_id) ?? []), item]
-          : [item]);
-      }
-      const response = await fetch(input, { ...request, body: JSON.stringify(body) });
-      if (!body.tools?.length) return response;
-      return observeReply<{ output?: ResponsesItem[]; response?: { output?: ResponsesItem[] } }>(response, body.stream === true, (data) => {
-        let reasoning: ResponsesItem[] = [];
-        for (const item of data.response?.output ?? data.output ?? []) {
-          if (item.type === "reasoning") reasoning.push(item);
-          if (item.type === "function_call" && item.call_id && reasoning.length > 0) {
-            responsesReasoning.set(item.call_id, reasoning);
-            reasoning = [];
-          }
-        }
       });
     }
 

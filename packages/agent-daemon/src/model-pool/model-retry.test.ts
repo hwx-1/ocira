@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { LanguageModelV1 } from "ai";
 import { ModelRetryBudget, ReplayText, retryableFailure } from "./model-retry.js";
+import { TurnTiming } from "./turn-timing.js";
 import { withModelRetries } from "./retrying-model.js";
 
 const { delay } = vi.hoisted(() => ({ delay: vi.fn() }));
@@ -92,7 +93,9 @@ describe("model transport retries", () => {
     const send = vi.fn().mockResolvedValueOnce(stream(text("读取"), call, { type: "error", error: reset }))
       .mockResolvedValueOnce(stream(text("读"), text("取"), { ...finish, finishReason: "unknown" }))
       .mockResolvedValueOnce(stream(text("读取完成"), success, { ...finish, finishReason: "tool-calls" }));
-    const result = await read(withModelRetries(modelWith(send)));
+    const trace = new TurnTiming();
+    const result = await trace.run(() => read(withModelRetries(modelWith(send))));
+    expect(trace.snapshot()).toMatchObject({ calls: 1, attempts: 3, retries: 2, firstSignalMs: expect.any(Number) });
     expect(result.filter((part) => part.type === "tool-call")).toEqual([success]);
     expect(result.filter((part) => part.type === "text-delta").map((part) => part.textDelta).join("")).toBe("读取完成");
     expect(send).toHaveBeenCalledTimes(3);

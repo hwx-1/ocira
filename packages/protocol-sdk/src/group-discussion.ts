@@ -58,6 +58,7 @@ export interface GroupSendResult {
   intent: GroupMessageIntent;
   boardTaskId?: string;
   duplicated?: boolean;
+  dispatchUnknown?: boolean;
   dispatches: { botId: string; botName: string; workerId: string; taskId: string; status: string }[];
 }
 
@@ -176,4 +177,36 @@ export function groupPlanInstruction(plan: GroupBoardPlan): string {
     "任务目标：" + plan.goal, "具体工作：" + plan.work, "交付物：" + plan.deliverables, "验收要求：" + plan.acceptanceCriteria,
     ...(plan.dependsOn.length ? ["前置任务：" + plan.dependsOn.join("、")] : [])
   ].join("\n");
+}
+
+/**
+ * A single unaddressed message should not start one independent job per member.
+ * Explicit mentions preserve collaboration; task-board workers claim distinct items.
+ * Input member order is the group's default responder order.
+ */
+export function routeGroupTargets<T extends { id: string; name: string; enabled: boolean | number }>(
+  members: readonly T[],
+  content: string,
+  mode: GroupSendInput["mode"],
+  options: { replyBotId?: string; busyIds?: ReadonlySet<string>; boardSlots?: number } = {}
+): T[] {
+  const mentionAll = /(?:^|[^a-zA-Z0-9_.+@-])@(?:all|全体成员|全体)(?![\p{L}\p{N}_])/iu.test(content);
+  const names = [...new Set(members.map((bot) => bot.name).filter(Boolean))]
+    .sort((a, b) => b.length - a.length)
+    .map((name) => name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  const mentions = names.length
+    ? new Set([...content.matchAll(new RegExp(
+      `(?:^|[^a-zA-Z0-9_.+@-])@(${names.join("|")})(?![\\p{L}\\p{N}_])`, "gu"
+    ))].map((match) => match[1]))
+    : new Set<string>();
+
+  const enabled = members.filter((bot) => bot.enabled);
+  const targets = enabled.filter((bot) => mentionAll || !mentions.size || mentions.has(bot.name));
+  if (mode === "board") {
+    return targets.filter((bot) => !options.busyIds?.has(bot.id))
+      .slice(0, Math.max(0, options.boardSlots ?? 0));
+  }
+  if (mentionAll || mentions.size) return targets;
+  const replyBot = targets.find((bot) => bot.id === options.replyBotId);
+  return replyBot ? [replyBot] : targets.slice(0, 1);
 }

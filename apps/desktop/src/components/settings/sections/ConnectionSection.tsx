@@ -1,8 +1,10 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Copy, RefreshCw, Smartphone } from "lucide-react";
 import { renderSVG } from "uqr";
 import type { RemotePairResult, RemoteStatus } from "@myagent/protocol-sdk";
+import { AccountRequestScope, errorText, useScopedSettingsData } from "./account-data";
 import { daemonRpc } from "../../../lib/daemon-rpc";
+import { isMockPreview } from "../../../lib/cloud-client";
 import { t, useI18n } from "../../../lib/i18n";
 import { useSettings } from "../context";
 import { StringList } from "../StringList";
@@ -16,78 +18,124 @@ function timeOf(ts: number): string {
 
 /** 连接：阻止休眠 + 远程操作（开关 / 配对码二维码 / 已配对设备 / 同步范围） */
 export function ConnectionSection() {
-  useI18n();
-  const { daemon, connected } = useSettings();
+  const { lang } = useI18n();
+  const en = lang === "en";
+  const { daemon, connected, session, prefs } = useSettings();
   const remote = daemon.settings.remote;
-  const [status, setStatus] = useState<RemoteStatus | null>(null);
-  const [pair, setPair] = useState<RemotePairResult | null>(null);
+  const accountId = session?.user.id;
+  const base = prefs.cloudRelayUrl.trim().replace(/\/+$/, "");
+  const scope = connected ? JSON.stringify([base, accountId, remote.enabled]) : null;
+  const requestStatus = useCallback(async () => {
+    const status = await daemonRpc.request<RemoteStatus>("remote.status", {});
+    if (!status.cloudLinked) return { ...status, pairings: [] };
+    if (isMockPreview) return status;
+    const active = await daemonRpc.request<{ userId?: string; cloudUrl: string; linked: boolean }>("cloud.status");
+    if (!accountId || !active.linked || active.userId !== accountId || active.cloudUrl !== base || status.cloudUrl !== base) {
+      // The daemon may still be switching accounts. Never present old pairings or enable mutations.
+      return { ...status, cloudLinked: false, connected: false, pairings: [], lastError: null };
+    }
+    return status;
+  }, [base, accountId]);
+  const { data: status, loading, error: statusError, refresh: loadStatus } = useScopedSettingsData(scope, requestStatus);
+  const operation = useRef<AccountRequestScope | null>(null);
+  const lock = useRef(false);
+  const [pairOffer, setPair] = useState<{ scope: AccountRequestScope; offer: RemotePairResult } | null>(null);
   const [busy, setBusy] = useState(false);
-  const [copied, setCopied] = useState(false);
-  const [message, setMessage] = useState<string | null>(null);
+  const [message, setMessage] = useState<{ text: string; error: boolean } | null>(null);
+  const [copyState, setCopyState] = useState<{ pairingId: string; copied: boolean } | null>(null);
   const [now, setNow] = useState(() => Date.now());
 
-  const loadStatus = useCallback(async () => {
-    if (!connected) return;
-    try {
-      setStatus(await daemonRpc.request<RemoteStatus>("remote.status", {}));
-    } catch (err) {
-      setMessage(err instanceof Error ? err.message : String(err));
-    }
-  }, [connected]);
+  useLayoutEffect(() => {
+    const active = new AccountRequestScope(scope);
+    operation.current = active;
+    lock.current = false;
+    setBusy(false);
+    setMessage(null);
+    setPair(null);
+    setCopyState(null);
+    return () => { active.invalidate(); operation.current = null; };
+  }, [scope]);
 
-  useEffect(() => {
-    void loadStatus();
-  }, [loadStatus, remote.enabled]);
-
-  // 配对码倒计时：过期后按钮重新可用
-  useEffect(() => {
-    if (!pair) return;
-    const timer = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(timer);
-  }, [pair]);
-
+  const cloudLinked = Boolean(session && status?.cloudLinked);
+  const pair = connected && remote.enabled && cloudLinked && pairOffer?.scope === operation.current &&
+    pairOffer.scope.key === scope ? pairOffer.offer : null;
+  const used = Boolean(pair && status?.pairings.some(({ id, pairedAt, revoked }) => id === pair.pairingId && (pairedAt || revoked)));
   const expired = Boolean(pair && pair.expiresAt <= now);
   const qr = useMemo(
-    () => (pair && !expired ? renderSVG(pair.url, { pixelSize: 4, border: 2 }) : ""),
-    [pair, expired]
+    () => (pair && !expired && !used ? renderSVG(pair.url, { pixelSize: 4, border: 2 }) : ""),
+    [pair, expired, used]
   );
 
-  const createPairing = async () => {
+  // Refresh local status after pairing, then at low frequency while visible.
+  // An expired, used, disabled or disconnected pairing cannot be copied.
+  useEffect(() => {
+    if (!connected || !remote.enabled || loading) return;
+    const timer = setInterval(() => {
+      if (document.visibilityState === "visible" && !lock.current) void loadStatus();
+    }, pair && !expired && !used ? 5_000 : 30_000);
+    return () => clearInterval(timer);
+  }, [connected, remote.enabled, pair, expired, used, loadStatus, loading]);
+  useEffect(() => {
+    if (!pair || expired || used) return;
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [pair, expired, used]);
+
+  async function run(work: (current: () => boolean, active: AccountRequestScope) => Promise<void>) {
+    const active = operation.current;
+    if (!connected || lock.current || !active || active.key !== scope) return;
+    lock.current = true;
+    const current = active.ticket();
     setBusy(true);
     setMessage(null);
     try {
-      setPair(await daemonRpc.request<RemotePairResult>("remote.pair", {}));
-      await loadStatus();
+      await work(current, active);
     } catch (err) {
-      setMessage(err instanceof Error ? err.message : String(err));
+      if (current()) setMessage({ error: true, text: errorText(err) });
     } finally {
-      setBusy(false);
+      if (current()) { lock.current = false; setBusy(false); }
     }
-  };
+  }
 
-  const revoke = async (pairingId: string) => {
-    setMessage(null);
-    try {
-      await daemonRpc.request("remote.revoke", { pairingId });
-      if (pair?.pairingId === pairingId) setPair(null);
-      await loadStatus();
-    } catch (err) {
-      setMessage(err instanceof Error ? err.message : String(err));
-    }
-  };
-
+  const update = (patch: unknown) => run(async (current) => {
+    await daemon.update(patch);
+    if (current()) setMessage({ error: false, text: en ? "Saved" : "已保存" });
+  });
+  const createPairing = () => run(async (current, active) => {
+    if (!remote.enabled || !cloudLinked) return;
+    const offer = await daemonRpc.request<RemotePairResult>("remote.pair", {});
+    if (!current()) return;
+    setPair({ scope: active, offer });
+    setNow(Date.now());
+    setCopyState(null);
+    await loadStatus();
+  });
+  const revoke = (pairingId: string) => run(async (current) => {
+    if (!cloudLinked) return;
+    const result = await daemonRpc.request<{ revoked: boolean }>("remote.revoke", { pairingId });
+    if (!current()) return;
+    if (pair?.pairingId === pairingId) setPair(null);
+    await loadStatus();
+    if (!result.revoked) throw new Error(en ? "This pairing is no longer available. The list has been refreshed." : "该配对已不存在，列表已刷新。");
+    if (current()) setMessage({ text: en ? "Pairing revoked" : "已撤销配对", error: false });
+  });
   const copyLink = async () => {
-    if (!pair) return;
+    if (!pair || used || pair.expiresAt <= Date.now()) return;
+    const active = operation.current;
     try {
       await navigator.clipboard.writeText(pair.url);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
+      if (operation.current === active) setCopyState({ pairingId: pair.pairingId, copied: true });
     } catch {
-      setMessage(t("connection.remoteLink"));
+      if (operation.current === active) setCopyState({ pairingId: pair.pairingId, copied: false });
     }
   };
-
-  const cloudLinked = status?.cloudLinked ?? false;
+  const pairings = status?.pairings.filter((item) => !item.revoked && (item.pairedAt || item.expiresAt > now)) ?? [];
+  const statusLabel = !connected ? t("nav.engineOffline")
+    : !remote.enabled ? (en ? "Disabled" : "已关闭")
+    : statusError ? (en ? "Unavailable" : "状态不可用")
+    : !status ? t("common.loading")
+    : !cloudLinked ? (session ? (en ? "Cloud account not linked to this engine" : "本机引擎尚未关联此云账号") : t("account.notLoggedIn"))
+    : status.connected ? t("connection.remoteConnected") : t("connection.remoteDisconnected");
 
   return (
     <div>
@@ -97,8 +145,8 @@ export function ConnectionSection() {
         <Row label={t("connection.keepAwakeAlways")} desc={t("connection.keepAwakeAlwaysDesc")}>
           <Switch
             checked={daemon.settings.connection.keepAwakeAlways}
-            disabled={!connected}
-            onChange={(keepAwakeAlways) => void daemon.update({ connection: { keepAwakeAlways } })}
+            disabled={!connected || busy || daemon.loading}
+            onChange={(keepAwakeAlways) => void update({ connection: { keepAwakeAlways } })}
           />
         </Row>
       </Card>
@@ -106,7 +154,7 @@ export function ConnectionSection() {
       <Card
         title={t("connection.remote")}
         right={
-          <Button onClick={() => void loadStatus()} disabled={!connected}>
+          <Button onClick={() => void loadStatus()} disabled={!connected || busy} busy={loading}>
             <RefreshCw size={13} />
             {t("common.refresh")}
           </Button>
@@ -115,17 +163,19 @@ export function ConnectionSection() {
         <Row label={t("connection.remoteEnable")} desc={t("connection.remoteEnableDesc")}>
           <Switch
             checked={remote.enabled}
-            disabled={!connected}
-            onChange={(enabled) => void daemon.update({ remote: { enabled } })}
+            disabled={!connected || busy || daemon.loading}
+            onChange={(enabled) => void update({ remote: { enabled } })}
           />
         </Row>
         <Row label={t("connection.remoteStatus")} desc={status ? `${t("connection.remoteHost")}: ${status.deviceName}` : undefined}>
-          <span className={`text-xs ${status?.connected ? "text-green" : "text-fg-faint"}`}>
-            {status?.connected ? t("connection.remoteConnected") : t("connection.remoteDisconnected")}
+          <span className={`text-xs ${remote.enabled && cloudLinked && status?.connected ? "text-green" : "text-fg-faint"}`}>
+            {statusLabel}
           </span>
         </Row>
-        {status && !cloudLinked && <Note tone="warn">{t("connection.remoteNeedCloud")}</Note>}
-        {status?.lastError && <Note tone="err">{status.lastError}</Note>}
+        {remote.enabled && status && !session && <Note tone="warn">{t("connection.remoteNeedCloud")}</Note>}
+        {remote.enabled && status?.lastError && <Note tone="warn">{status.lastError}</Note>}
+        {statusError && <div role="alert"><Note tone="err">{statusError}</Note></div>}
+        {message && <div role={message.error ? "alert" : "status"}><Note tone={message.error ? "err" : "ok"}>{message.text}</Note></div>}
         <Note>{t("connection.remoteDesc")}</Note>
       </Card>
 
@@ -133,13 +183,13 @@ export function ConnectionSection() {
         <Card
           title={t("connection.remotePair")}
           right={
-            <Button onClick={() => void createPairing()} disabled={!connected || busy || !cloudLinked} busy={busy}>
+            <Button onClick={() => void createPairing()} disabled={!connected || busy || !cloudLinked || !status?.enabled || daemon.loading} busy={busy}>
               {t("connection.remotePair")}
             </Button>
           }
         >
           <Note>{t("connection.remotePairHint")}</Note>
-          {pair && !expired && (
+          {pair && !expired && !used && (
             <div className="mt-3 flex flex-wrap items-start gap-4">
               <div
                 className="rounded-lg bg-white p-2 [&_svg]:block [&_svg]:h-[168px] [&_svg]:w-[168px]"
@@ -150,29 +200,33 @@ export function ConnectionSection() {
                 <div className="font-code text-lg tracking-[0.2em] text-fg">{pair.code}</div>
                 <div className="mt-2 text-[11.5px] text-fg-faint">{t("connection.remoteLink")}</div>
                 <div className="mt-1 flex items-center gap-2">
-                  <code className="min-w-0 flex-1 truncate rounded bg-surface px-2 py-1 font-code text-[11px] text-fg-muted">
-                    {pair.url}
-                  </code>
+                  <span className="min-w-0 flex-1 truncate text-[11px] text-fg-muted">
+                    {en ? "Share only with your own device." : "仅在自己的设备上打开此链接。"}
+                  </span>
                   <Button onClick={() => void copyLink()}>
                     <Copy size={13} />
-                    {copied ? t("common.copied") : t("common.copy")}
+                    {copyState?.pairingId === pair.pairingId && copyState.copied ? t("common.copied") : t("common.copy")}
                   </Button>
                 </div>
+                {copyState?.pairingId === pair.pairingId && !copyState.copied && <div role="alert"><Note tone="err">
+                  {en ? "Clipboard access failed. Scan the code instead." : "无法复制链接，请直接扫码。"}
+                </Note></div>}
                 <Note>{t("connection.remoteExpires", { time: timeOf(pair.expiresAt) })}</Note>
               </div>
             </div>
           )}
           {pair && expired && <Note tone="warn">{t("connection.remoteExpired")}</Note>}
-          {message && <Note tone="err">{message}</Note>}
+          {used && <div role="status"><Note tone="ok">{en ? "This pairing offer is no longer active." : "此配对码已不能再次使用。"}</Note></div>}
         </Card>
       )}
 
       {remote.enabled && (
         <Card title={t("connection.remoteDevices")}>
-          {(status?.pairings ?? []).length === 0 && (
+          {status && !pairings.length && (
             <div className="text-xs text-fg-faint">{t("connection.remoteDevicesEmpty")}</div>
           )}
-          {(status?.pairings ?? []).map((item) => (
+          {!status && <div className="text-xs text-fg-muted">{statusLabel}</div>}
+          {pairings.map((item) => (
             <Row
               key={item.id}
               label={
@@ -189,6 +243,7 @@ export function ConnectionSection() {
               <DangerConfirm
                 label={t("connection.remoteRevoke")}
                 confirmLabel={t("connection.remoteRevokeConfirm")}
+                disabled={!connected || !cloudLinked || busy || daemon.loading}
                 onConfirm={() => void revoke(item.id)}
               />
             </Row>
@@ -201,30 +256,30 @@ export function ConnectionSection() {
           <Row label={t("connection.remoteAllowDispatch")} desc={t("connection.remoteAllowDispatchDesc")}>
             <Switch
               checked={remote.allowDispatch}
-              disabled={!connected}
-              onChange={(allowDispatch) => void daemon.update({ remote: { allowDispatch } })}
+              disabled={!connected || busy || daemon.loading}
+              onChange={(allowDispatch) => void update({ remote: { allowDispatch } })}
             />
           </Row>
           <Row label={t("connection.remoteAllowApprovals")} desc={t("connection.remoteAllowApprovalsDesc")}>
             <Switch
               checked={remote.allowApprovals}
-              disabled={!connected}
-              onChange={(allowApprovals) => void daemon.update({ remote: { allowApprovals } })}
+              disabled={!connected || busy || daemon.loading}
+              onChange={(allowApprovals) => void update({ remote: { allowApprovals } })}
             />
           </Row>
           <Row label={t("connection.remoteAllowTerminal")} desc={t("connection.remoteAllowTerminalDesc")}>
             <Switch
               checked={remote.allowTerminal}
-              disabled={!connected}
-              onChange={(allowTerminal) => void daemon.update({ remote: { allowTerminal } })}
+              disabled={!connected || busy || daemon.loading}
+              onChange={(allowTerminal) => void update({ remote: { allowTerminal } })}
             />
           </Row>
           <Row label={t("connection.remoteAllowedProjects")} desc={t("connection.remoteAllowedProjectsDesc")} stacked>
             <StringList
               items={remote.allowedProjects}
               placeholder="/Users/me/projects/demo"
-              disabled={!connected}
-              onChange={(allowedProjects) => void daemon.update({ remote: { allowedProjects } })}
+              disabled={!connected || busy || daemon.loading}
+              onChange={(allowedProjects) => void update({ remote: { allowedProjects } })}
             />
           </Row>
           <Note>{t("connection.remoteE2eNote")}</Note>

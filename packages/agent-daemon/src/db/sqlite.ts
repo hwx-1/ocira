@@ -1,9 +1,12 @@
 import type Database from "better-sqlite3";
+import { createHash, randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import path from "node:path";
+import type { ProjectConversation, ProjectConversationSnapshot, ProjectConversationSummary, ProjectConversationMessage,
+  ProjectConversationImportResult } from "@myagent/protocol-sdk";
 import type { GroupBoardProposal, GroupBoardTaskView, GroupBoardTaskProgress, GroupBoardTaskStatus, GroupSendResult } from "@myagent/protocol-sdk";
 export type { GroupBoardTaskStatus, GroupBoardTaskProgress } from "@myagent/protocol-sdk";
-import type { BotApprovalMode, BotRunStatus, BotTriggerType, BotWebhookFilter, ChatSessionInfo, TaskModelChoice } from "@myagent/protocol-sdk";
+import type { ReasoningEffort, BotApprovalMode, BotRunStatus, BotTriggerType, BotWebhookFilter, ChatSessionInfo, TaskModelChoice } from "@myagent/protocol-sdk";
 import { daemonConfig } from "../config.js";
 import type { TaskTurnIntent } from "../orchestrator/prompt-intent.js";
 import { wasLegacyDefault } from "../system/bot-identity.js";
@@ -34,7 +37,8 @@ function openDatabase(dbPath: string): Database.Database {
           run: (...args: unknown[]) => stmt.run(...normalizeArgs(args)),
           // better-sqlite3 无结果时返回 undefined，bun:sqlite 返回 null，对齐前者
           get: (...args: unknown[]) => stmt.get(...normalizeArgs(args)) ?? undefined,
-          all: (...args: unknown[]) => stmt.all(...normalizeArgs(args))
+          all: (...args: unknown[]) => stmt.all(...normalizeArgs(args)),
+          iterate: (...args: unknown[]) => stmt.iterate(...normalizeArgs(args))
         };
       },
       transaction: (fn: (...args: unknown[]) => unknown) => raw.transaction(fn),
@@ -70,6 +74,7 @@ interface NewChatMessage {
 type ChatSessionRow = Omit<ChatSessionInfo, "messageCount" | "botId"> & {
   groupId: string | null;
   botId: string | null;
+  projectPath: string | null;
   archivedAt: number | null;
 };
 
@@ -149,7 +154,7 @@ export interface TaskVisionEntry {
 /** 执行中追问的排队记录（本轮结束后按入队顺序自动续跑） */
 export interface QueuedFollowUp {
   /** Internal only. Do not expose expanded prompts in user messages or queue RPCs. */
-  context?: { botPrompt?: string; skillPrompt?: string; disableDocumentOutput?: boolean };
+  context?: { botPrompt?: string; skillPrompt?: string; disableDocumentOutput?: boolean; modelSelection?: TaskModelSelection };
   id: number;
   taskId: string;
   prompt: string;
@@ -170,7 +175,7 @@ interface FollowUpRow {
   created_at: number;
 }
 
-class DaemonDatabase {
+export class DaemonDatabase {
   public db: Database.Database;
 
   constructor(dbPath: string) {
@@ -709,11 +714,43 @@ class DaemonDatabase {
         ALTER TABLE tasks ADD COLUMN bot_id TEXT;
       `);
     }
-    // 迁移：机器人级记忆 scope
-    const memCols = this.db.prepare("PRAGMA table_info(memories)").all() as { name: string }[];
-    if (!memCols.some((c) => c.name === "bot_id")) {
-      this.db.exec("ALTER TABLE memories ADD COLUMN bot_id TEXT");
+    // 老记录的来源不可可靠回溯，按手工记录保留原文与时间，不将其当成自动生成。
+    const memoryColumns = new Set((this.db.prepare("PRAGMA table_info(memories)").all() as { name: string }[]).map((c) => c.name));
+    const memoryMigrations: [string, string][] = [
+      ["bot_id", "TEXT"],
+      ["source", "TEXT NOT NULL DEFAULT 'manual' CHECK (source IN ('manual', 'automatic'))"],
+      ["pinned", "INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0, 1))"],
+      ["source_task_id", "TEXT"],
+      ["source_session_id", "TEXT"],
+      ["content_key", "TEXT"]
+    ];
+    for (const [name, declaration] of memoryMigrations) {
+      if (!memoryColumns.has(name)) this.db.exec(`ALTER TABLE memories ADD COLUMN ${name} ${declaration}`);
     }
+    this.db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_memories_context_pinned
+        ON memories(scope, project_path, bot_id, pinned, updated_at DESC, id);
+      CREATE INDEX IF NOT EXISTS idx_memories_context_source
+        ON memories(scope, project_path, bot_id, pinned, source, updated_at DESC, id);
+      CREATE INDEX IF NOT EXISTS idx_memories_scope_content
+        ON memories(scope, project_path, bot_id, content_key);
+
+      CREATE TABLE IF NOT EXISTS memory_tombstones (
+        scope TEXT NOT NULL,
+        scope_id TEXT NOT NULL,
+        content_key TEXT NOT NULL,
+        PRIMARY KEY (scope, scope_id, content_key)
+      );
+      CREATE TABLE IF NOT EXISTS memory_capture_operations (
+        scope TEXT NOT NULL,
+        scope_id TEXT NOT NULL,
+        operation_id TEXT NOT NULL,
+        PRIMARY KEY (scope, scope_id, operation_id)
+      );
+    `);
+    const legacyMemories = this.db.prepare("SELECT id, content FROM memories WHERE content_key IS NULL").all() as { id: string; content: string }[];
+    const setContentKey = this.db.prepare("UPDATE memories SET content_key = ? WHERE id = ?");
+    for (const row of legacyMemories) setContentKey.run(memoryContentKey(row.content), row.id);
     // 极旧/受损副本可能只有 id/trace_id；逐列补齐，避免 models.snapshot 的用量查询令 Daemon 启动崩溃。
     // 旧行没有的计量字段使用 0/unknown，不虚构 token 或费用。
     const usageCols = new Set(
@@ -759,6 +796,50 @@ class DaemonDatabase {
     if (!chatCols.some((c) => c.name === "group_id")) {
       this.db.exec("ALTER TABLE chat_sessions ADD COLUMN group_id TEXT");
     }
+    if (!chatCols.some((c) => c.name === "project_path")) {
+      // Historical chat ownership cannot be inferred from the user's latest workspace or a mutable Bot profile.
+      this.db.exec("ALTER TABLE chat_sessions ADD COLUMN project_path TEXT");
+    }
+    this.db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_chat_sessions_project ON chat_sessions(project_path, id) WHERE group_id IS NULL;
+      CREATE INDEX IF NOT EXISTS idx_groups_project ON groups(project_path, id);
+      CREATE INDEX IF NOT EXISTS idx_tasks_workspace ON tasks(workspace_path, id);
+
+      -- Editor migration is local-only. Never join these rows with live chat, plugin or sync data.
+      CREATE TABLE IF NOT EXISTS editor_migration_batches (
+        id TEXT PRIMARY KEY,
+        preview_hash TEXT NOT NULL UNIQUE,
+        selection_hash TEXT NOT NULL,
+        receipt TEXT NOT NULL,
+        effects TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS editor_migration_review (
+        id TEXT PRIMARY KEY,
+        fingerprint TEXT NOT NULL UNIQUE,
+        source TEXT NOT NULL,
+        kind TEXT NOT NULL CHECK(kind IN ('rule', 'skill')),
+        title TEXT NOT NULL,
+        project_path TEXT,
+        content TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS project_conversation_snapshots (
+        id TEXT PRIMARY KEY,
+        project_path TEXT NOT NULL,
+        fingerprint TEXT NOT NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('task', 'chat', 'group')),
+        title TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        archived INTEGER NOT NULL CHECK (archived IN (0, 1)),
+        message_count INTEGER NOT NULL,
+        messages_json TEXT NOT NULL,
+        imported_at INTEGER NOT NULL,
+        UNIQUE(project_path, fingerprint)
+      );
+      CREATE INDEX IF NOT EXISTS idx_project_conversation_snapshots_project
+        ON project_conversation_snapshots(project_path);
+    `);
     this.db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_sessions_group_bot ON chat_sessions(group_id, bot_id) WHERE group_id IS NOT NULL");
     const chatMessageCols = this.db.prepare("PRAGMA table_info(chat_messages)").all() as { name: string }[];
     for (const column of ["attachment_ids", "artifact_ids"] as const) {
@@ -833,6 +914,7 @@ class DaemonDatabase {
     // 迁移：Orca 式 Bot 档案扩展（目录 / 默认项目 / 开关 / 自动任务审批模式）
     const botCols = this.db.prepare("PRAGMA table_info(bots)").all() as { name: string }[];
     const botAdditions: Array<[string, string]> = [
+      ["reasoning_effort", "TEXT NOT NULL DEFAULT 'default'"],
       ["directory", "TEXT"],
       ["project_path", "TEXT"],
       ["enabled", "INTEGER NOT NULL DEFAULT 1"],
@@ -1399,6 +1481,13 @@ class DaemonDatabase {
       .all(limit);
   }
 
+  /** Cleanup must not mistake a task outside the sidebar's existing limit for an orphan. */
+  public listTaskWorktrees(): Pick<TaskRow, "id" | "status" | "worktreePath" | "worktreeState" | "updatedAt">[] {
+    return this.db.prepare(
+      "SELECT id, status, worktree_path as worktreePath, worktree_state as worktreeState, updated_at as updatedAt FROM tasks WHERE worktree_path IS NOT NULL"
+    ).all() as Pick<TaskRow, "id" | "status" | "worktreePath" | "worktreeState" | "updatedAt">[];
+  }
+
   /** 已归档任务（设置页「已归档会话」）；按归档时间倒序 */
   public listArchivedTasks(limit = 100) {
     return this.db
@@ -1477,7 +1566,7 @@ class DaemonDatabase {
 
   /** 释放认领回队列（仅限尚未开跑的 queued 任务） */
   public releaseClaim(id: string): boolean {
-    return this.db.prepare("UPDATE tasks SET claimed_by = NULL, updated_at = ? WHERE id = ? AND status = 'queued'").run(Date.now(), id).changes === 1;
+    return this.db.prepare("UPDATE tasks SET claimed_by = NULL, updated_at = ? WHERE id = ? AND status = 'queued' AND claimed_by IS NOT NULL").run(Date.now(), id).changes === 1;
   }
 
   /** 某任务派生的子任务列表（task.query 无参时按父任务聚合） */
@@ -1704,6 +1793,120 @@ class DaemonDatabase {
       .all() as { path: string; name: string; createdAt: number }[];
   }
 
+  public getProject(projectPath: string): { path: string; name: string; createdAt: number } | undefined {
+    return this.db.prepare("SELECT path, name, created_at AS createdAt FROM projects WHERE path = ?").get(projectPath) as
+      { path: string; name: string; createdAt: number } | undefined;
+  }
+
+  // ---------- Inert, read-only project conversation snapshots ----------
+
+  public readProjectConversationSources(projectPath: string, maxConversations: number, maxMessages: number): ProjectConversation[] {
+    // Never materialize tool logs, paths, prompt envelopes, group progress, approvals or attachment payloads.
+    // Native sessions without recorded ownership (including private group-member chats) are intentionally excluded.
+    const limitError = () => new Error("项目对话超过本次导出的大小限制，未导出不完整副本");
+    type Source = Omit<ProjectConversation, "messages" | "archived"> & { id: string; archived: number };
+    const present = "content <> '' AND role IN ('user', 'assistant')";
+    const groupPresent = `content <> '' AND kind = 'text' AND sender IN ('user', 'bot', 'system')
+      AND NOT EXISTS (SELECT 1 FROM tasks WHERE id = group_messages.task_id AND untrusted_event <> 0)`;
+    const tasks = this.db.prepare(`
+      SELECT id, 'task' AS kind, COALESCE(NULLIF(TRIM(title), ''), '任务对话') AS title,
+        created_at AS createdAt, updated_at AS updatedAt, archived_at IS NOT NULL AS archived
+      FROM tasks WHERE workspace_path = ? AND untrusted_event = 0
+        AND EXISTS (SELECT 1 FROM task_transcript WHERE task_id = tasks.id AND ${present})
+      ORDER BY id LIMIT ?
+    `).all(projectPath, maxConversations + 1) as Source[];
+    const chats = this.db.prepare(`
+      SELECT id, 'chat' AS kind, title, created_at AS createdAt, updated_at AS updatedAt,
+        archived_at IS NOT NULL AS archived
+      FROM chat_sessions WHERE project_path = ? AND group_id IS NULL
+        AND EXISTS (SELECT 1 FROM chat_messages WHERE session_id = chat_sessions.id AND ${present})
+      ORDER BY id LIMIT ?
+    `).all(projectPath, Math.max(1, maxConversations + 1 - tasks.length)) as Source[];
+    const groups = this.db.prepare(`
+      SELECT id, 'group' AS kind, name AS title, created_at AS createdAt, updated_at AS updatedAt, 0 AS archived
+      FROM groups WHERE project_path = ?
+        AND EXISTS (SELECT 1 FROM group_messages WHERE group_id = groups.id AND ${groupPresent})
+      ORDER BY id LIMIT ?
+    `).all(projectPath, Math.max(1, maxConversations + 1 - tasks.length - chats.length)) as Source[];
+    const sources = [...tasks, ...chats, ...groups];
+    if (sources.length > maxConversations) throw limitError();
+    const exportText = "CASE WHEN length(CAST(content AS BLOB)) <= 262144 THEN content END";
+    const readMessages = {
+      task: this.db.prepare(`SELECT role, ${exportText} AS text, created_at AS createdAt FROM task_transcript
+        WHERE task_id = ? AND ${present} ORDER BY round, id LIMIT ?`),
+      chat: this.db.prepare(`SELECT role, ${exportText} AS text, created_at AS createdAt FROM chat_messages
+        WHERE session_id = ? AND ${present} ORDER BY id LIMIT ?`),
+      group: this.db.prepare(`SELECT CASE WHEN sender = 'bot' THEN 'assistant' ELSE sender END AS role,
+        CASE WHEN sender = 'bot' THEN NULLIF(SUBSTR(TRIM((SELECT name FROM bots WHERE id = group_messages.bot_id)), 1, 60), '') END AS author,
+        ${exportText} AS text, created_at AS createdAt FROM group_messages
+        WHERE group_id = ? AND ${groupPresent} ORDER BY id LIMIT ?`)
+    };
+    let remainingMessages = maxMessages;
+    let totalBytes = 0;
+    const textByteLimit = 4 * 1024 * 1024;
+    const snapshot: ProjectConversation[] = [];
+    for (const { id, archived, ...source } of sources) {
+      const messages = [];
+      for (const row of readMessages[source.kind].iterate(id, remainingMessages + 1) as Iterable<ProjectConversationMessage>) {
+        if (typeof row.text !== "string") throw limitError();
+        totalBytes += Buffer.byteLength(row.text, "utf8");
+        if (--remainingMessages < 0 || totalBytes > textByteLimit) throw limitError();
+        const { author, ...message } = row;
+        messages.push(author ? { ...message, author } : message);
+      }
+      snapshot.push({ ...source, archived: archived === 1, messages });
+    }
+    return snapshot;
+  }
+
+  public projectConversationFingerprints(projectPath: string, records: readonly { fingerprint: string }[]): Set<string> {
+    const select = this.db.prepare("SELECT 1 FROM project_conversation_snapshots WHERE project_path = ? AND fingerprint = ?");
+    return new Set(records.filter(({ fingerprint }) => select.get(projectPath, fingerprint)).map(({ fingerprint }) => fingerprint));
+  }
+
+  public storeProjectConversationSnapshots(projectPath: string, records: readonly {
+    fingerprint: string; conversation: ProjectConversation;
+  }[]): ProjectConversationImportResult {
+    return this.db.transaction(() => {
+      if (!this.getProject(projectPath)) throw new Error("只能导入到已登记项目");
+      const now = Date.now();
+      const insert = this.db.prepare(`
+        INSERT INTO project_conversation_snapshots
+          (id, project_path, fingerprint, kind, title, created_at, updated_at, archived, message_count, messages_json, imported_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(project_path, fingerprint) DO NOTHING
+      `);
+      let added = 0;
+      for (const { fingerprint, conversation } of records) {
+        added += insert.run(`pc_${randomUUID()}`, projectPath, fingerprint, conversation.kind,
+          conversation.title, conversation.createdAt, conversation.updatedAt, conversation.archived ? 1 : 0,
+          conversation.messages.length, JSON.stringify(conversation.messages), now).changes;
+      }
+      return { added, skipped: records.length - added };
+    }).immediate();
+  }
+
+  public listImportedProjectConversations(projectPath: string, limit: number, before?: number): ProjectConversationSummary[] {
+    const where = before === undefined ? "project_path = ?" : "project_path = ? AND rowid < ?";
+    const args = before === undefined ? [projectPath, limit] : [projectPath, before, limit];
+    return (this.db.prepare(`${PROJECT_CONVERSATION_SELECT} FROM project_conversation_snapshots
+      WHERE ${where} ORDER BY rowid DESC LIMIT ?`).all(...args) as StoredProjectConversation[])
+      .map(({ archived, ...row }) => ({ ...row, archived: archived === 1 }));
+  }
+
+  public readImportedProjectConversation(projectPath: string, id: string): ProjectConversationSnapshot | undefined {
+    const row = this.db.prepare(`${PROJECT_CONVERSATION_SELECT}, messages_json AS messagesJson
+      FROM project_conversation_snapshots WHERE project_path = ? AND id = ?`).get(projectPath, id) as
+      (StoredProjectConversation & { messagesJson: string }) | undefined;
+    if (!row) return;
+    const { archived, messagesJson, ...summary } = row;
+    return { ...summary, archived: archived === 1, messages: JSON.parse(messagesJson) as ProjectConversationMessage[] };
+  }
+
+  public deleteImportedProjectConversation(projectPath: string, id: string): boolean {
+    return this.db.prepare("DELETE FROM project_conversation_snapshots WHERE project_path = ? AND id = ?").run(projectPath, id).changes > 0;
+  }
+
   // ---------- 图片附件 ----------
 
   public createAttachment(row: { id: string; name: string; mimeType: string; size: number; filePath: string; kind?: "image" | "document" | "artifact" }) {
@@ -1764,10 +1967,12 @@ class DaemonDatabase {
 
   // ---------- 多轮对话会话 ----------
 
-  public createChatSession(id: string, title: string, botId: string | null = null) {
+  public createChatSession(id: string, title: string, botId: string | null = null, projectPath?: string) {
     const now = Date.now();
-    this.db.prepare("INSERT INTO chat_sessions (id, title, bot_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?)")
-      .run(id, title, botId, now, now);
+    const registeredPath = projectPath && path.isAbsolute(projectPath) && !projectPath.includes("\0")
+      ? this.getProject(path.resolve(projectPath))?.path : undefined;
+    this.db.prepare("INSERT INTO chat_sessions (id, title, bot_id, project_path, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)")
+      .run(id, title, botId, registeredPath ?? null, now, now);
   }
 
   public getOrCreateGroupBotChat(groupId: string, botId: string, title: string, newId: string): string {
@@ -1784,7 +1989,7 @@ class DaemonDatabase {
 
   public getChatSession(id: string): ChatSessionRow | undefined {
     return this.db
-      .prepare("SELECT id, title, bot_id as botId, group_id as groupId, archived_at as archivedAt, created_at as createdAt, updated_at as updatedAt FROM chat_sessions WHERE id = ?")
+      .prepare("SELECT id, title, bot_id as botId, group_id as groupId, project_path as projectPath, archived_at as archivedAt, created_at as createdAt, updated_at as updatedAt FROM chat_sessions WHERE id = ?")
       .get(id) as ChatSessionRow | undefined;
   }
 
@@ -1821,11 +2026,12 @@ class DaemonDatabase {
     sessionId: string;
     botId?: string;
     newTitle?: string;
+    projectPath?: string;
     messages: NewChatMessage[];
   }) {
-    this.db.transaction(() => {
-      if (input.newTitle !== undefined) this.createChatSession(input.sessionId, input.newTitle, input.botId);
-      for (const message of input.messages) this.appendChatMessage({ sessionId: input.sessionId, ...message });
+    return this.db.transaction(() => {
+      if (input.newTitle !== undefined) this.createChatSession(input.sessionId, input.newTitle, input.botId, input.projectPath);
+      return input.messages.map((message) => this.appendChatMessage({ sessionId: input.sessionId, ...message }));
     })();
   }
 
@@ -1857,7 +2063,7 @@ class DaemonDatabase {
     return this.db
       .prepare(
         `SELECT s.id, s.title, s.bot_id as botId, s.created_at as createdAt, s.updated_at as updatedAt,
-                (SELECT COUNT(*) FROM chat_messages m WHERE m.session_id = s.id) as messageCount
+                s.project_path as projectPath, (SELECT COUNT(*) FROM chat_messages m WHERE m.session_id = s.id) as messageCount
          FROM chat_sessions s WHERE s.archived_at IS NULL AND s.group_id IS NULL AND s.bot_id IS ? ORDER BY s.updated_at DESC, s.rowid DESC LIMIT ?`
       )
       .all(botId, limit) as ChatSessionInfo[];
@@ -1869,7 +2075,7 @@ class DaemonDatabase {
       .prepare(
         `SELECT s.id, s.title, s.bot_id as botId, s.created_at as createdAt, s.updated_at as updatedAt,
                 s.archived_at as archivedAt, b.name as botName,
-                COALESCE((SELECT t.workspace_path FROM chat_messages m JOIN tasks t ON t.id = m.task_id
+                COALESCE(s.project_path, (SELECT t.workspace_path FROM chat_messages m JOIN tasks t ON t.id = m.task_id
                           WHERE m.session_id = s.id ORDER BY m.id DESC LIMIT 1), b.project_path) as projectPath,
                 (SELECT COUNT(*) FROM chat_messages m WHERE m.session_id = s.id) as messageCount
          FROM chat_sessions s LEFT JOIN bots b ON b.id = s.bot_id
@@ -1887,12 +2093,13 @@ class DaemonDatabase {
     );
   }
 
-  public appendChatMessage(row: NewChatMessage & { sessionId: string }) {
-    const now = Date.now();
-    this.db
+  public appendChatMessage(row: NewChatMessage & { sessionId: string; createdAt?: number }) {
+    const now = row.createdAt ?? Date.now();
+    const inserted = this.db
       .prepare("INSERT INTO chat_messages (session_id, role, content, images, task_id, created_at, attachment_ids, artifact_ids) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
       .run(row.sessionId, row.role, row.content, row.images?.length ? JSON.stringify(row.images) : null, row.taskId ?? null, now, row.attachmentIds?.length ? JSON.stringify(row.attachmentIds) : null, row.artifactIds?.length ? JSON.stringify(row.artifactIds) : null);
     this.db.prepare("UPDATE chat_sessions SET updated_at = ? WHERE id = ?").run(now, row.sessionId);
+    return Number(inserted.lastInsertRowid);
   }
 
   public getChatMessages(sessionId: string, limit = 200) {
@@ -1902,37 +2109,161 @@ class DaemonDatabase {
     return rows.reverse().map((r) => ({ ...r, images: r.images ? (JSON.parse(r.images) as string[]) : null, attachmentIds: r.attachmentIds ? JSON.parse(r.attachmentIds) as string[] : undefined, artifactIds: r.artifactIds ? JSON.parse(r.artifactIds) as string[] : undefined }));
   }
 
-  // ---------- 记忆（全局 / 项目级 / 机器人级） ----------
-
-  public addMemory(row: { id: string; scope: "global" | "project" | "bot"; projectPath: string | null; botId?: string | null; content: string }) {
-    const now = Date.now();
-    this.db
-      .prepare("INSERT INTO memories (id, scope, project_path, bot_id, content, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
-      .run(row.id, row.scope, row.projectPath, row.botId ?? null, row.content, now, now);
+  /** Prove the just-committed pair without materializing any assistant answer,
+   * image data, or trailing history in the memory capture path. */
+  public hasCompletedChatTextPair(sessionId: string, userId: number, assistantId: number, userText: string): boolean {
+    const rows = this.db.prepare(`SELECT id, role, task_id,
+      CASE WHEN role = 'user' THEN content END AS user_text,
+      CASE WHEN role = 'user' THEN images IS NULL AND attachment_ids IS NULL ELSE 0 END AS text_only
+      FROM chat_messages WHERE session_id = ? ORDER BY id DESC LIMIT 2`)
+      .all(sessionId) as Array<{ id: number; role: string; task_id: string | null; user_text: string | null; text_only: number }>;
+    const [assistant, user] = rows;
+    return Boolean(assistant?.id === assistantId && assistant.role === "assistant" && !assistant.task_id
+      && user?.id === userId && user.role === "user" && !user.task_id && user.text_only
+      && user.user_text?.trim() === userText.trim());
   }
 
-  public updateMemory(id: string, content: string): boolean {
-    return this.db.prepare("UPDATE memories SET content = ?, updated_at = ? WHERE id = ?").run(content, Date.now(), id).changes > 0;
+  // ---------- 记忆（全局 / 项目级 / 机器人级） ----------
+
+  private assertMemorySubject(identity: MemoryIdentity): void {
+    if (identity.botId !== null && !this.db.prepare("SELECT 1 FROM bots WHERE id = ?").get(identity.botId)) {
+      throw new Error("机器人级记忆必须指定存在的 botId");
+    }
+  }
+
+  public getMemory(id: string): MemoryRow | undefined {
+    const row = this.db.prepare(`${MEMORY_SELECT} WHERE id = ?`).get(id) as StoredMemoryRow | undefined;
+    return row && parseMemoryRow(row);
+  }
+
+  public addMemory(row: MemoryScopeInput & { id: string; content: string; pinned?: boolean }): MemoryRow {
+    const identity = memoryIdentity(row);
+    const content = memoryContent(row.content);
+    const now = Date.now();
+    return this.db.transaction(() => {
+      this.assertMemorySubject(identity);
+      this.db.prepare(`
+        INSERT INTO memories (id, scope, project_path, bot_id, content, content_key, pinned, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(row.id, identity.scope, identity.projectPath, identity.botId, content, memoryContentKey(content), row.pinned === true ? 1 : 0, now, now);
+      return this.getMemory(row.id)!;
+    }).immediate();
+  }
+
+  /** Automatic capture is best-effort. Dedupe and recording are one write transaction per source. */
+  public addAutomaticMemories(row: MemoryScopeInput & {
+    contents: readonly string[];
+    sourceTaskId?: string | null;
+    sourceSessionId?: string | null;
+    operationId?: string;
+  }): number {
+    const identity = memoryIdentity(row);
+    const contents = row.contents.map((item) => item.trim() ? memoryContent(item) : "").filter(Boolean);
+    if (!contents.length) return 0;
+    const now = Date.now();
+    return this.db.transaction(() => {
+      this.assertMemorySubject(identity);
+      if (row.operationId) {
+        const registered = this.db.prepare(`
+          INSERT INTO memory_capture_operations (scope, scope_id, operation_id) VALUES (?, ?, ?)
+          ON CONFLICT DO NOTHING
+        `).run(identity.scope, identity.scopeId, row.operationId);
+        if (!registered.changes) return 0;
+      }
+      const alreadyExists = this.db.prepare(`
+        SELECT 1 FROM memories WHERE scope = ? AND project_path IS ? AND bot_id IS ? AND content_key = ?
+        UNION ALL
+        SELECT 1 FROM memory_tombstones WHERE scope = ? AND scope_id = ? AND content_key = ?
+        LIMIT 1
+      `);
+      const insert = this.db.prepare(`
+        INSERT INTO memories (id, scope, project_path, bot_id, content, content_key, source, source_task_id, source_session_id, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, 'automatic', ?, ?, ?, ?)
+      `);
+      let count = 0;
+      for (const content of contents) {
+        const key = memoryContentKey(content);
+        if (alreadyExists.get(identity.scope, identity.projectPath, identity.botId, key, identity.scope, identity.scopeId, key)) continue;
+        insert.run(`mem_${randomUUID()}`, identity.scope, identity.projectPath, identity.botId, content, key, row.sourceTaskId ?? null, row.sourceSessionId ?? null, now, now);
+        count++;
+      }
+      return count;
+    }).immediate();
+  }
+
+  /** Keep the previous call shape for existing integrations. */
+  public updateMemory(id: string, patch: string | { content?: string; pinned?: boolean }): boolean {
+    const changes = typeof patch === "string" ? { content: patch } : patch;
+    const content = changes.content === undefined ? undefined : memoryContent(changes.content);
+    const pin = changes.pinned === undefined ? undefined : (changes.pinned ? 1 : 0);
+    if (content === undefined && pin === undefined) return false;
+    return this.db.transaction(() => {
+      const before = this.getMemory(id);
+      if (!before) return false;
+      if (content !== undefined && memoryContentKey(content) !== memoryContentKey(before.content)) {
+        this.suppressMemoryCapture(before);
+      }
+      return this.db.prepare(`
+        UPDATE memories SET content = COALESCE(?, content), content_key = COALESCE(?, content_key),
+          pinned = COALESCE(?, pinned), updated_at = ? WHERE id = ?
+      `).run(content ?? null, content === undefined ? null : memoryContentKey(content), pin ?? null, Date.now(), id).changes > 0;
+    }).immediate();
+  }
+
+  private suppressMemoryCapture(row: MemoryRow): void {
+    let identity: MemoryIdentity;
+    try {
+      identity = memoryIdentity(row);
+    } catch {
+      // Malformed legacy rows remain manageable, but have no valid automatic capture scope.
+      return;
+    }
+    this.db.prepare(`
+      INSERT INTO memory_tombstones (scope, scope_id, content_key) VALUES (?, ?, ?)
+      ON CONFLICT DO NOTHING
+    `).run(identity.scope, identity.scopeId, memoryContentKey(row.content));
   }
 
   public deleteMemory(id: string): boolean {
-    return this.db.prepare("DELETE FROM memories WHERE id = ?").run(id).changes > 0;
+    return this.db.transaction(() => {
+      const before = this.getMemory(id);
+      if (!before) return false;
+      this.suppressMemoryCapture(before);
+      return this.db.prepare("DELETE FROM memories WHERE id = ?").run(id).changes > 0;
+    }).immediate();
   }
 
   public deleteMemoriesByBot(botId: string): number {
+    this.db.prepare("DELETE FROM memory_tombstones WHERE scope = 'bot' AND scope_id = ?").run(botId);
+    this.db.prepare("DELETE FROM memory_capture_operations WHERE scope = 'bot' AND scope_id = ?").run(botId);
     return this.db.prepare("DELETE FROM memories WHERE scope = 'bot' AND bot_id = ?").run(botId).changes;
   }
 
   public listMemories(projectPath?: string, botId?: string): MemoryRow[] {
-    const rows = this.db.prepare(`${MEMORY_SELECT} ORDER BY created_at ASC`).all() as MemoryRow[];
-    if (!projectPath && !botId) return rows;
-    return rows.filter(
-      (m) =>
-        m.scope === "global" ||
-        (m.scope === "project" && projectPath && m.projectPath === projectPath) ||
-        (m.scope === "bot" && botId && m.botId === botId)
-    );
+    if (projectPath === undefined && botId === undefined) {
+      return (this.db.prepare(`${MEMORY_SELECT} ORDER BY created_at, id`).all() as StoredMemoryRow[]).map(parseMemoryRow);
+    }
+    const list = this.db.prepare(`${MEMORY_SELECT} WHERE scope = ? AND project_path IS ? AND bot_id IS ? ORDER BY created_at, id`);
+    return memoryContextIdentities(projectPath, botId)
+      .flatMap((identity) => list.all(identity.scope, identity.projectPath, identity.botId) as StoredMemoryRow[])
+      .map(parseMemoryRow)
+      .sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
   }
+
+  /** Indexed, separately bounded buckets prevent automatic facts from hiding manual/pinned memories. */
+  public memoryContextCandidates(projectPath?: string, botId?: string, options?: { projectOnly?: boolean }): MemoryRow[] {
+    const where = "WHERE scope = ? AND project_path IS ? AND bot_id IS ?";
+    const pinned = this.db.prepare(`${MEMORY_SELECT} ${where} AND pinned = 1 ORDER BY updated_at DESC, id LIMIT 32`);
+    const unpinned = this.db.prepare(`${MEMORY_SELECT} ${where} AND pinned = 0 AND source = ? ORDER BY updated_at DESC, id LIMIT 32`);
+    const identities = memoryContextIdentities(projectPath, botId)
+      .filter(({ scope }) => !options?.projectOnly || scope === "project");
+    return identities.flatMap(({ scope, projectPath, botId }) => [
+      ...pinned.all(scope, projectPath, botId),
+      ...unpinned.all(scope, projectPath, botId, "manual"),
+      ...unpinned.all(scope, projectPath, botId, "automatic")
+    ] as StoredMemoryRow[]).map(parseMemoryRow);
+  }
+
 
   // ---------- 自定义机器人（持久身份） ----------
 
@@ -1944,6 +2275,7 @@ class DaemonDatabase {
     legacyExpertId?: string | null;
     persona: string;
     preferredModelId: string | null;
+    reasoningEffort?: ReasoningEffort;
     directory: string;
     projectPath?: string | null;
     enabled?: boolean;
@@ -1953,11 +2285,11 @@ class DaemonDatabase {
     const now = Date.now();
     this.db
       .prepare(`INSERT INTO bots
-        (id, name, avatar, expert_id, legacy_expert_id, persona, preferred_model_id, directory, project_path, enabled, approval_mode, created_by, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        (id, name, avatar, expert_id, legacy_expert_id, persona, preferred_model_id, reasoning_effort, directory, project_path, enabled, approval_mode, created_by, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
       .run(
         row.id, row.name, row.avatar, row.expertId?.trim() || "", row.expertId?.trim() ? null : row.legacyExpertId || null,
-        row.persona, row.preferredModelId,
+        row.persona, row.preferredModelId, row.preferredModelId ? row.reasoningEffort ?? "default" : "default",
         row.directory, row.projectPath ?? null, row.enabled === false ? 0 : 1,
         row.approvalMode ?? "manual", row.createdBy ?? "owner", now, now
       );
@@ -1982,14 +2314,19 @@ class DaemonDatabase {
     expertId?: string | null;
     persona?: string;
     preferredModelId?: string | null;
+    reasoningEffort?: ReasoningEffort;
     projectPath?: string | null;
     enabled?: boolean;
     approvalMode?: BotApprovalMode;
   }): boolean {
     const cur = this.getBot(id);
     if (!cur) return false;
+    const modelId = patch.preferredModelId === undefined ? cur.preferred_model_id : patch.preferredModelId;
+    const effort = modelId
+      ? patch.reasoningEffort ?? (modelId === cur.preferred_model_id ? cur.reasoning_effort : undefined)
+      : undefined;
     this.db
-      .prepare(`UPDATE bots SET name = ?, avatar = ?, expert_id = ?, legacy_expert_id = ?, persona = ?, preferred_model_id = ?,
+      .prepare(`UPDATE bots SET name = ?, avatar = ?, expert_id = ?, legacy_expert_id = ?, persona = ?, preferred_model_id = ?, reasoning_effort = ?,
         project_path = ?, enabled = ?, approval_mode = ?, updated_at = ? WHERE id = ?`)
       .run(
         patch.name ?? cur.name,
@@ -1997,7 +2334,7 @@ class DaemonDatabase {
         (patch.expertId === undefined ? cur.expert_id : patch.expertId?.trim()) || "",
         patch.expertId === undefined ? cur.legacy_expert_id : null,
         patch.persona ?? cur.persona,
-        patch.preferredModelId === undefined ? cur.preferred_model_id : patch.preferredModelId,
+        modelId, effort ?? "default",
         patch.projectPath === undefined ? cur.project_path : patch.projectPath,
         patch.enabled === undefined ? cur.enabled : patch.enabled ? 1 : 0,
         patch.approvalMode ?? cur.approval_mode,
@@ -2324,7 +2661,7 @@ class DaemonDatabase {
   }
 
   public listGroupMembers(groupId: string): string[] {
-    return (this.db.prepare("SELECT bot_id FROM group_members WHERE group_id = ? ORDER BY added_at ASC").all(groupId) as { bot_id: string }[]).map(
+    return (this.db.prepare("SELECT bot_id FROM group_members WHERE group_id = ? ORDER BY added_at ASC, rowid ASC").all(groupId) as { bot_id: string }[]).map(
       (r) => r.bot_id
     );
   }
@@ -2365,7 +2702,7 @@ class DaemonDatabase {
     const meta = JSON.parse(row.meta);
     if (meta.requestHash !== hash) throw new Error("同一 requestId 不能用于不同的群消息");
     const result = row.send_result ? JSON.parse(row.send_result) : {
-      groupId, messageId: row.id, mode: meta.mode, intent: meta.intent, dispatches: []
+      groupId, messageId: row.id, mode: meta.mode, intent: meta.intent, dispatches: [], dispatchUnknown: true
     };
     return { ...result, duplicated: true };
   }
@@ -2476,14 +2813,14 @@ class DaemonDatabase {
   }
 
   /** 定向认领：条件 UPDATE 即互斥锁，同一条任务只会被一个 Bot 认领成功 */
-  public claimGroupBoardTask(id: string, botId: string, taskId?: string | null): boolean {
+  public claimGroupBoardTask(id: string, groupId: string, botId: string, taskId?: string | null): boolean {
     return (
       this.db
         .prepare(
           `UPDATE group_board_tasks SET status = 'claimed', claimed_by_bot_id = ?, task_id = ?, updated_at = ?
-           WHERE id = ? AND status = 'open' AND claimed_by_bot_id IS NULL`
+           WHERE id = ? AND group_id = ? AND status = 'open' AND claimed_by_bot_id IS NULL`
         )
-        .run(botId, taskId ?? null, Date.now(), id).changes === 1
+        .run(botId, taskId ?? null, Date.now(), id, groupId).changes === 1
     );
   }
 
@@ -2496,7 +2833,7 @@ class DaemonDatabase {
         )
         .get(groupId) as { id: string } | undefined;
       if (!next) return undefined;
-      return this.claimGroupBoardTask(next.id, botId, taskId) ? this.getGroupBoardTask(next.id) : undefined;
+      return this.claimGroupBoardTask(next.id, groupId, botId, taskId) ? this.getGroupBoardTask(next.id) : undefined;
     });
     return tx();
   }
@@ -2684,6 +3021,11 @@ class DaemonDatabase {
     return this.db
       .prepare("SELECT * FROM worker_instructions WHERE worker_id = ? ORDER BY id DESC LIMIT ?")
       .all(workerId, limit) as WorkerInstructionRow[];
+  }
+
+  public getRunningWorkerRound(workerId: string, round: number): WorkerInstructionRow | undefined {
+    return this.db.prepare("SELECT * FROM worker_instructions WHERE worker_id = ? AND round = ? AND state = 'running' ORDER BY id DESC LIMIT 1")
+      .get(workerId, round) as WorkerInstructionRow | undefined;
   }
 
   public countQueuedWorkerInstructions(workerId: string): number {
@@ -2905,6 +3247,29 @@ class DaemonDatabase {
     return this.db.prepare("SELECT * FROM runs ORDER BY created_at DESC LIMIT ?").all(limit) as RunRow[];
   }
 
+  public listActiveRunIds(): string[] {
+    return (this.db.prepare("SELECT id FROM runs WHERE status = 'active' ORDER BY created_at ASC").all() as { id: string }[])
+      .map((row) => row.id);
+  }
+
+  public settleInterruptedRunTasks(): number {
+    return this.db.prepare(`UPDATE run_tasks
+       SET status = 'failed', note = '引擎重启后未能确认上一次执行结果。未自动重跑；请先检查工作树与执行记录。', updated_at = ?
+       WHERE status = 'dispatched' AND EXISTS (
+         SELECT 1 FROM runs WHERE runs.id = run_tasks.run_id AND runs.status = 'active'
+       ) AND (task_id IS NULL OR NOT EXISTS (
+         SELECT 1 FROM tasks WHERE tasks.id = run_tasks.task_id AND tasks.status IN ('queued', 'running', 'waiting_input')
+       )) AND NOT EXISTS (
+         SELECT 1 FROM tasks WHERE tasks.id = run_tasks.task_id AND tasks.status = 'completed'
+       )`).run(Date.now()).changes;
+  }
+
+  public listUnsettledCompletedRunTasks(): RunTaskRow[] {
+    return this.db.prepare(`SELECT run_tasks.* FROM run_tasks
+      JOIN tasks ON tasks.id = run_tasks.task_id JOIN runs ON runs.id = run_tasks.run_id
+      WHERE run_tasks.status = 'dispatched' AND tasks.status = 'completed' AND runs.status = 'active'`).all() as RunTaskRow[];
+  }
+
   public setRunStatus(id: string, status: string) {
     this.db.prepare("UPDATE runs SET status = ?, updated_at = ? WHERE id = ?").run(status, Date.now(), id);
   }
@@ -3106,8 +3471,15 @@ export interface PluginRow {
   created_at: number;
 }
 
-const MEMORY_SELECT =
-  "SELECT id, scope, project_path as projectPath, bot_id as botId, content, created_at as createdAt, updated_at as updatedAt FROM memories";
+const PROJECT_CONVERSATION_SELECT = `SELECT id, kind, title, created_at AS createdAt, updated_at AS updatedAt,
+  archived, message_count AS messageCount, imported_at AS importedAt, rowid AS cursor`;
+type StoredProjectConversation = Omit<ProjectConversationSummary, "archived"> & { archived: number };
+
+const MEMORY_SELECT = `
+  SELECT id, scope, project_path AS projectPath, bot_id AS botId, content,
+    created_at AS createdAt, updated_at AS updatedAt, source, pinned,
+    source_task_id AS sourceTaskId, source_session_id AS sourceSessionId
+  FROM memories`;
 
 export interface MemoryRow {
   id: string;
@@ -3117,11 +3489,58 @@ export interface MemoryRow {
   content: string;
   createdAt: number;
   updatedAt: number;
+  source: "manual" | "automatic";
+  pinned: boolean;
+  sourceTaskId: string | null;
+  sourceSessionId: string | null;
+}
+
+type StoredMemoryRow = Omit<MemoryRow, "pinned"> & { pinned: number };
+type MemoryScopeInput = Pick<MemoryRow, "scope"> & Partial<Pick<MemoryRow, "projectPath" | "botId">>;
+type MemoryIdentity = Pick<MemoryRow, "scope" | "projectPath" | "botId"> & { scopeId: string };
+
+function parseMemoryRow(row: StoredMemoryRow): MemoryRow {
+  return { ...row, pinned: row.pinned === 1 };
+}
+
+function memoryIdentity(row: MemoryScopeInput): MemoryIdentity {
+  const projectPath = row.projectPath ?? null;
+  const botId = row.botId ?? null;
+  if (row.scope === "global" && projectPath === null && botId === null) {
+    return { scope: "global", projectPath: null, botId: null, scopeId: "" };
+  }
+  if (row.scope === "project" && botId === null && projectPath && !projectPath.includes("\0") && path.isAbsolute(projectPath)) {
+    const canonical = path.resolve(projectPath);
+    return { scope: "project", projectPath: canonical, botId: null, scopeId: canonical };
+  }
+  if (row.scope === "bot" && projectPath === null && botId && botId === botId.trim() && !botId.includes("\0")) {
+    return { scope: "bot", projectPath: null, botId, scopeId: botId };
+  }
+  throw new Error("记忆作用域与项目或 Bot 标识不匹配");
+}
+
+function memoryContextIdentities(projectPath?: string, botId?: string): MemoryIdentity[] {
+  const scopes = [memoryIdentity({ scope: "global" })];
+  if (projectPath && !projectPath.includes("\0") && path.isAbsolute(projectPath)) scopes.push(memoryIdentity({ scope: "project", projectPath }));
+  if (botId && botId === botId.trim() && !botId.includes("\0")) scopes.push(memoryIdentity({ scope: "bot", botId }));
+  return scopes;
+}
+
+function memoryContent(content: string): string {
+  const clipped = Array.from(content.trim()).slice(0, 500).join("");
+  if (!clipped) throw new Error("记忆内容不能为空");
+  return clipped;
+}
+
+function memoryContentKey(content: string): string {
+  // No plaintext tombstones. Keep strict scope and punctuation so semantically different facts aren't merged.
+  const normalized = content.normalize("NFC").trim().replace(/\s+/gu, " ").toLowerCase();
+  return createHash("sha256").update(normalized).digest("hex");
 }
 
 // 旧表 expert_id 有 NOT NULL 约束。空串仅存在于 SQLite，业务层统一使用 null。
 const BOT_SELECT = `SELECT id, name, avatar, NULLIF(expert_id, '') AS expert_id, legacy_expert_id, persona,
-  preferred_model_id, directory, project_path, enabled, approval_mode, created_by, created_at, updated_at FROM bots`;
+  preferred_model_id, reasoning_effort, directory, project_path, enabled, approval_mode, created_by, created_at, updated_at FROM bots`;
 
 export interface BotRow {
   id: string;
@@ -3131,6 +3550,7 @@ export interface BotRow {
   legacy_expert_id?: string | null;
   persona: string;
   preferred_model_id: string | null;
+  reasoning_effort?: ReasoningEffort;
   directory: string;
   project_path: string | null;
   enabled: number;

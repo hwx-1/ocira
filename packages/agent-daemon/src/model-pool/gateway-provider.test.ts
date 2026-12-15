@@ -44,6 +44,7 @@ vi.mock("../db/sqlite.js", () => ({
 vi.mock("../model-provider-runtime/global.js", () => ({
   providerRegistry: {
     taskModels: state.taskModels,
+    getByLogicalModel: () => state.providerModel,
     routableModels: state.routable,
     generate: state.generate,
     recordSuccess: state.recordSuccess,
@@ -54,7 +55,7 @@ vi.mock("../system/settings.js", () => ({
   engineSettings: { get: () => ({ models: { hiddenIds: [] } }) }
 }));
 vi.mock("../system/cloud-session.js", () => ({
-  cloudSession: { getCloudUrl: () => "", getAccessToken: async () => undefined }
+  cloudSession: { status: () => ({ linked: false, cloudUrl: "" }), getCloudUrl: () => "", getAccessToken: async () => undefined }
 }));
 
 import { ModelPoolGateway, sanitizeModelToolNames } from "./gateway.js";
@@ -175,6 +176,50 @@ describe("模型池：第三方 Provider 路由", () => {
     const result = await collect(stream);
     expect(result.error).toBeInstanceOf(Error);
     expect(String(result.error)).not.toContain("provider crashed");
+  });
+
+  it("选定已知 BYOK/Provider 不等官方目录；未知/Auto/官方需刷新且不跳过视觉校验", async () => {
+    const gateway = new ModelPoolGateway();
+    const sync = vi.spyOn(gateway, "syncOfficialModels").mockResolvedValue();
+    const manual = { mode: "manual" as const, modelId: providerId };
+    await expect(gateway.selectTaskModel(manual, false)).resolves.toMatchObject({ strict: true, source: "byok" });
+    await expect(gateway.selectTaskModel(manual, true)).rejects.toThrow("图片");
+    gateway.registerLogicalModel({ id: "byok", displayName: "Test", capabilities: ["tool_use"], contextWindow: 10000, fallbackIds: [] });
+    gateway.registerEndpoint({ endpointId: "key", logicalModelId: "byok", providerType: "openai-compatible", actualModelName: "test",
+      apiKey: "test", weight: 1, enabled: true, circuitOpenUntil: 0, consecutiveFailures: 0 });
+    await expect(gateway.selectTaskModel({ ...manual, modelId: "key" }, false)).resolves.toMatchObject({ endpointId: "key" });
+    expect(sync).not.toHaveBeenCalled();
+    await gateway.selectTaskModel({ mode: "auto" }, false);
+    await expect(gateway.selectTaskModel({ ...manual, modelId: "absent" }, false)).rejects.toThrow();
+    await expect(gateway.selectTaskModel({ ...manual, modelId: "ep-cloud-test" }, false)).rejects.toThrow();
+    expect(sync).toHaveBeenCalledTimes(3);
+  });
+
+  it("Provider 复用同群同 Bot 摘要，不把另一个 Bot 或群视为同一身份", async () => {
+    const gateway = new ModelPoolGateway();
+    state.routable.mockImplementation(() => [{ ...state.providerModel, contextWindow: 10000 }]);
+    let count = 0;
+    state.generate.mockImplementation(async (_id, params, onEvent) => {
+      const isSummary = params.requestId.includes("-compact-");
+      if (isSummary) count++;
+      onEvent({ type: "text-delta", text: isSummary ? "摘要" : "正常结果" });
+      onEvent({ type: "finish", finishReason: "stop" });
+      return { providerId: "plugin-provider", usage: { inputTokens: 10, outputTokens: 5 } };
+    });
+    const request = (group: string, bot: string) => collect(textStream(gateway, {
+      messages: Array.from({ length: 11 }, (_, i) => ({ role: i % 2 ? "assistant" : "user", content: "文".repeat(800) })),
+      contextOwner: ["group", group, bot]
+    }));
+    await expect(request("g", "a")).resolves.toEqual({ text: "正常结果", error: undefined });
+    expect(count).toBe(2);
+    await request("g", "a");
+    expect(count).toBe(2);
+    expect((await request("g", "b")).error).toBeUndefined();
+    await request("other", "a");
+    expect(count).toBe(6);
+    gateway.clearContextSummaries();
+    await request("g", "a");
+    expect(count).toBe(8);
   });
 
   it("Auto 在没有官方模型时才选择 Provider，手动模型快照保留 providerId", async () => {

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { continueTextStream } from "./text-continuation.js";
+import { continueTextStream, publicTextStream, replaceTextStep } from "./text-continuation.js";
 const stream = (text: string, finishReason: string) => (async function* () { yield { type: "text-delta", textDelta: text }; yield { type: "finish", finishReason }; })();
 async function collect(iterator: AsyncIterable<unknown>) { const out = []; for await (const part of iterator) out.push(part); return out; }
 describe("text-only continuation", () => {
@@ -17,5 +17,23 @@ describe("text-only continuation", () => {
   it("无结束信号、内容过滤不当成成功", async () => {
     await expect(collect(continueTextStream([], () => (async function* () { yield { type: "text-delta", textDelta: "中断" }; })()))).rejects.toThrow(/没有完成信号/);
     await expect(collect(continueTextStream([], () => stream("部分", "content-filter")))).rejects.toThrow(/过滤/);
+  });
+
+  it.each(["", "短", "<think>内部</think>短"])("重连覆盖仅影响当前步骤，可缩短或清空：%s", async (replacement) => {
+    const stream = (async function* () {
+      yield { type: "text-delta", textDelta: "前一步" };
+      yield { type: "step-finish" };
+      yield { type: "text-delta", textDelta: "短稿件<th" };
+      yield { type: "text-delta", textDelta: "ink>未完成" };
+      yield { type: "step-finish", replacement };
+      yield { type: "text-delta", textDelta: "后一步" };
+      yield { type: "finish", finishReason: "stop" };
+    })();
+    let answer = "";
+    for await (const part of publicTextStream(stream)) {
+      if (part.type === "text-delta") answer += part.textDelta;
+      if (part.type === "step-finish") answer = replaceTextStep(answer, part);
+    }
+    expect(answer).toBe("前一步" + (replacement ? "短" : "") + "后一步");
   });
 });

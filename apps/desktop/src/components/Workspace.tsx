@@ -1,16 +1,17 @@
-import React, { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import type { CloudSession, MigrationScanResult, SandboxMode, TaskModelChoice } from "@myagent/protocol-sdk";
+import React, { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentProps } from "react";
+import type { CloudSession, SandboxMode, TaskModelChoice } from "@myagent/protocol-sdk";
 import { useWorkspace } from "../hooks/useWorkspace";
 import { useChat } from "../hooks/useChat";
 import { useCollab } from "../hooks/useCollab";
 import { useDaemonSettings } from "../hooks/useDaemonSettings";
 import { useDesktopNotifications } from "../hooks/useDesktopNotifications";
-import { t } from "../lib/i18n";
+import { useI18n } from "../lib/i18n";
 import { Sidebar } from "./Sidebar";
 import { DockToolsButton, RightDock } from "./RightDock";
 import { TaskSummaryPane } from "./TaskSummaryPane";
 import { FloatingExecutionPanel } from "./visual/FloatingExecutionPanel";
 import { ComputerUseMiniWindow } from "./visual/ComputerUseMiniWindow";
+import { rewriteProgress } from "./editor/rewrite-progress";
 import { TaskThread } from "./TaskThread";
 import { NewThread } from "./NewThread";
 import { BotChatView, ChatView } from "./ChatView";
@@ -29,13 +30,16 @@ import { dockLayout } from "../lib/dock-layout";
 import { useShell, type PaneInit } from "../store/shell";
 import { Composer, type PendingAttachment } from "./Composer";
 import { FullAccessConfirmDialog } from "./FullAccessConfirmDialog";
-import { MIGRATION_PROMPTED_KEY, MigrationModal, countUnimported } from "./MigrationWizard";
-import { ExpertsPanel, MemoryPanel, ModelsPanel, PluginsPanel } from "./LibraryPanels";
+import { canMigrateEditors } from "../lib/editor-migration";
+import { finishMigrationOnboarding, migrationOnboardingPending } from "../lib/migration-onboarding";
+import { ProjectArchiveDialog } from "./ProjectArchiveDialog";
+import { MemoryPanel, ModelsPanel, PluginsPanel } from "./LibraryPanels";
+import { ExpertsPanel } from "./ExpertsPanel";
 import { BotsPanel } from "./BotsPanel";
 import { BotQuickCreateModal } from "./BotCreateFlow";
-import { loadCloudSession, loadOverviewCache } from "../lib/cloud-client";
 import { BROWSER_ANNOTATE_EVENT, type BrowserAnnotationPayload } from "../lib/browser";
 import { loadPrefs, notifyPrefsChanged, savePrefs } from "../lib/prefs";
+import { taskRouteRequest } from "../lib/task-models";
 import { resolveInlineSummons } from "../lib/summon-invocation";
 import { MAX_COMPOSER_ATTACHMENTS, prepareComposerFiles } from "../lib/document-attachments";
 import { seedAttachmentPreviews } from "../lib/attachment-cache";
@@ -47,6 +51,8 @@ import { useShortcuts } from "../lib/shortcuts";
 import { useVoiceInput } from "../hooks/useVoiceInput";
 import { subscribeVoice } from "../lib/voice";
 import { PetOverlay } from "./PetOverlay";
+
+const MigrationModal = lazy(() => import("./MigrationWizard").then(m => ({ default: m.MigrationModal })));
 
 const WORKSPACE_STORAGE_KEY = "myagent.desktop.workspace";
 const EXTRA_ROOTS_STORAGE_KEY = "myagent.desktop.extraRoots";
@@ -67,13 +73,6 @@ function loadExtraRoots(): string[] {
   }
 }
 
-/** 左下角账户芯片：显示云账户状态 */
-function computeChip(): string {
-  const session = loadCloudSession();
-  if (!session) return "云账户";
-  return "无限使用";
-}
-
 interface WorkspaceProps {
   session: CloudSession | null;
   busy: boolean;
@@ -82,9 +81,17 @@ interface WorkspaceProps {
 
 /** 登录后的 Codex 式工作台：左侧任务线程 + 中央对话流（支持同任务续跑）+ 右侧变更面板 */
 export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
+  const { t } = useI18n();
   const ws = useWorkspace(true);
   // 权限档位同时显示在 Composer；设置页复用同一份状态，避免两处各读一份
   const daemonSettings = useDaemonSettings(ws.connState === "open");
+  const hiddenModelsKey = JSON.stringify([...daemonSettings.settings.models.hiddenIds].sort());
+  const refreshedVisibility = useRef(hiddenModelsKey);
+  useEffect(() => {
+    if (ws.connState !== "open" || !daemonSettings.ready || refreshedVisibility.current === hiddenModelsKey) return;
+    refreshedVisibility.current = hiddenModelsKey;
+    void ws.refreshModels().catch(() => { refreshedVisibility.current = ""; });
+  }, [ws.connState, ws.refreshModels, daemonSettings.ready, hiddenModelsKey]);
   useDesktopNotifications(daemonSettings.connected && ws.connState === "open", daemonSettings.settings.notifications);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const promptDraftKey = selectedId ? `task:${selectedId}` : "task:new";
@@ -120,6 +127,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
   const [panel, setPanel] = useState<"experts" | "models" | "plugins" | "memory" | "bots" | null>(null);
   const [view, setView] = useState<"tasks" | "chat" | "bot" | "groups" | "workspace" | "worktrees" | "git" | "changes">("tasks");
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [projectArchive, setProjectArchive] = useState<{ path: string } | null>(null);
   const [botChatId, setBotChatId] = useState<string | null>(null);
   const [kickoffBotId, setKickoffBotId] = useState<string | null>(null);
   const [manageBotId, setManageBotId] = useState<string | undefined>(undefined);
@@ -164,56 +172,23 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
   const [quickOpenNonce, setQuickOpenNonce] = useState(0);
   const [dockMenuOpen, setDockMenuOpen] = useState(false);
   const [fullAccessConfirmOpen, setFullAccessConfirmOpen] = useState(false);
-  const [migrationScan, setMigrationScan] = useState<MigrationScanResult | null>(null);
+  // Never inspect another editor at launch. The invitation only opens the wizard.
   const [migrationOpen, setMigrationOpen] = useState(false);
-  const migrationCheckedRef = useRef(false);
-
-  // 登录后自动扫描一次已安装的外部 AI 工具（Codex / Claude Code / Trae / Cursor / Skills）
-  useEffect(() => {
-    if (ws.connState !== "open" || migrationCheckedRef.current) return;
-    migrationCheckedRef.current = true;
-    try {
-      if (localStorage.getItem(MIGRATION_PROMPTED_KEY)) return;
-    } catch {
-      /* noop */
-    }
-    let cancelled = false;
-    void daemonRpc
-      .request<MigrationScanResult>("migration.scan", {})
-      .then((res) => {
-        if (cancelled) return;
-        if (countUnimported(res) > 0) {
-          setMigrationScan(res);
-          setMigrationOpen(true);
-        } else {
-          try {
-            localStorage.setItem(MIGRATION_PROMPTED_KEY, "1");
-          } catch {
-            /* noop */
-          }
-        }
-      })
-      .catch(() => undefined);
-    return () => {
-      cancelled = true;
-    };
-  }, [ws.connState]);
-
-  const closeMigrationModal = useCallback(() => {
+  const mayOfferMigration = useRef(canMigrateEditors && migrationOnboardingPending());
+  const closeMigrationModal: ComponentProps<typeof MigrationModal>["onClose"] = useCallback((outcome) => {
     setMigrationOpen(false);
-    try {
-      localStorage.setItem(MIGRATION_PROMPTED_KEY, "1");
-    } catch {
-      /* noop */
-    }
+    if (outcome === "skipped" || outcome === "completed") finishMigrationOnboarding(outcome);
   }, []);
+  const refreshMigratedProjects = useCallback(() => {
+    void ws.refreshProjects().catch(() => undefined);
+  }, [ws.refreshProjects]);
   /** 每次从外部打开设置都带递增序号，确保已在设置页时也能跳到目标分区 */
   const [settingsRoute, setSettingsRoute] = useState<{ section: SectionId; nonce: number }>({ section: "account", nonce: 0 });
   /** 首次进入分屏工作区后常驻挂载：切走再切回不重启 PTY 会话 */
   const [shellMounted, setShellMounted] = useState(false);
   const [account, setAccount] = useState<AccountOverview | null>(null);
   const [nickname, setNickname] = useState(() => loadPrefs().nickname);
-  const [accountChip, setAccountChip] = useState(() => computeChip());
+  const accountChip = t(session ? "account.cloud" : "account.notLoggedIn");
   /**
    * 待发送图片按会话草稿隔离（与文本草稿共用 promptDraftKey）：
    * 新对话上传的图片不会出现在老对话的输入框；切回原会话能看到自己未发送的图片。
@@ -265,6 +240,18 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
   const [computerWindowNonce, setComputerWindowNonce] = useState(0);
 
   const selectedTask = ws.tasks.find((t) => t.id === selectedId) ?? null;
+  useEffect(() => {
+    if (!mayOfferMigration.current || ws.connState !== "open" || !ws.tasksReady || migrationOpen) return;
+    // Don't open an unsolicited dialog over an active or already-selected conversation.
+    if (view !== "tasks" || selectedId || settingsOpen || panel || chat.streaming || chat.dispatching
+        || ws.tasks.some(task => task.status === "running" || task.status === "queued" || task.status === "waiting_input")) {
+      mayOfferMigration.current = false;
+      return;
+    }
+    mayOfferMigration.current = false;
+    setMigrationOpen(true);
+  }, [ws.connState, ws.tasksReady, ws.tasks, migrationOpen, view, selectedId, settingsOpen, panel, chat.streaming, chat.dispatching]);
+
   /**
    * 侧栏未读蓝点：任务在用户不在该会话时跑完就记一个未读，点进会话即清除。
    * 只在任务视图下「正在看的会话」才算已读，看别页时跑完仍会留蓝点。
@@ -374,12 +361,9 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
         setIsolation(localStorage.getItem(ISOLATION_STORAGE_KEY) === "local" ? "local" : "worktree");
       }
     };
-    const onCloud = () => setAccountChip(computeChip());
     window.addEventListener("myagent:prefs-changed", onPrefs);
-    window.addEventListener("myagent:cloud-changed", onCloud);
     return () => {
       window.removeEventListener("myagent:prefs-changed", onPrefs);
-      window.removeEventListener("myagent:cloud-changed", onCloud);
     };
   }, [selectedId]);
 
@@ -556,7 +540,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
       notifyPrefsChanged();
       return true;
     }
-  });
+  }, !migrationOpen);
 
   /** 文件登记在引擎中，任务只引用附件 ID；只保留缩略图字节在输入框里。 */
   const handleAttach = useCallback(async (files: File[]) => {
@@ -630,15 +614,14 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
     if (attachments.length > 0) {
       seedAttachmentPreviews(attachments);
     }
-    const modelChoice: TaskModelChoice | undefined = ws.taskModels === null
-      ? undefined
-      : modelId ? { mode: "manual", modelId } : { mode: "auto" };
     const selection = {
       expertId: effectiveExpertId,
       botId: effectiveBotId,
       skillIds: effectiveSkillIds,
-      modelChoice,
-      preferredModelId: modelChoice ? undefined : modelId,
+      ...taskRouteRequest({
+        modelId, hasModelDirectory: ws.taskModels !== null, followUp: Boolean(selectedTask),
+        changed: modelDraft?.taskId === selectedTask?.id, summoned: Boolean(effectiveBotId)
+      }),
       attachmentIds
     };
     try {
@@ -671,7 +654,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
     } finally {
       setSubmitting(false);
     }
-  }, [prompt, attachments, submitting, selectedTask, effectiveWorkspace, extraRoots, expertId, turnBotId, turnSkillIds, collab.bots, ws, modelId, isolation, setAttachments]);
+  }, [prompt, attachments, submitting, selectedTask, effectiveWorkspace, extraRoots, expertId, turnBotId, turnSkillIds, collab.bots, ws, modelId, modelDraft, isolation, setAttachments]);
 
   /** 编辑器「AI 改写」：把选中代码 + 指令派发成任务，模型走任务输入框同一份模型池 */
   const handleEditorEdit = useCallback(
@@ -882,6 +865,10 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
       onOpenChanges={selectedId === task.id && view === "tasks" ? () => setDockTab("changes") : undefined}
       onOpenComputerWindow={selectedId === task.id && view === "tasks" ? () => setComputerWindowNonce((n) => n + 1) : undefined}
       focusNodeRequest={focus}
+      onReplyToTask={task.status === "waiting_input" ? () => {
+        onClose();
+        if (selectedId !== task.id || view !== "tasks") handleSelect(task.id);
+      } : undefined}
     />
   );
   const loadChatExecution = (taskId: string) => { void ws.ensureDetail(taskId, true); };
@@ -894,6 +881,12 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
       status: task.status === "waiting_approval" ? "running" : task.status,
       createdAt: message.createdAt, updatedAt: message.createdAt
     }, open, onClose);
+  };
+
+  const memoryManager = {
+    memories: ws.memories, projects: ws.projects, bots: collab.bots,
+    connected: ws.connState === "open", ready: ws.memoriesReady, loadError: ws.memoryError,
+    onRefresh: ws.refreshMemories, onAdd: ws.addMemory, onUpdate: ws.updateMemory, onDelete: ws.deleteMemory
   };
 
   const dockVisible = dockOpen;
@@ -949,6 +942,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
         onOpenSettings={showSettings}
         onAddProject={(p, name) => ws.addProject(p, name)}
         onRemoveProject={(p) => ws.removeProject(p)}
+        onOpenProjectArchive={(path) => setProjectArchive({ path })}
         chatActive={view === "chat"}
         groupsActive={view === "groups"}
         settingsActive={settingsOpen}
@@ -1086,8 +1080,8 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
             onOpenTask={openBotTask}
             onInspectExecution={loadChatExecution}
             renderExecution={renderChatExecution}
-            onUpdateBotModel={async (botId, preferredModelId) => {
-              await collab.updateBot(botId, { preferredModelId });
+            onUpdateBotModel={async (botId, preferredModelId, reasoningEffort) => {
+              await collab.updateBot(botId, { preferredModelId, reasoningEffort });
             }}
             onRunAutomation={async (automationId) => {
               await collab.runAutomation(automationId);
@@ -1120,6 +1114,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
       {panel === "experts" && (
         <ExpertsPanel
           experts={ws.experts}
+          connected={ws.connState === "open"}
           onClose={() => setPanel(null)}
           onRefresh={ws.refreshExperts}
           onSave={ws.saveExpert}
@@ -1149,14 +1144,12 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
       )}
       {panel === "memory" && (
         <MemoryPanel
-          memories={ws.memories}
-          projects={ws.projects}
-          bots={collab.bots}
+          {...memoryManager}
           onClose={() => setPanel(null)}
-          onRefresh={ws.refreshMemories}
-          onAdd={(content, scope, projectPath, botId) => ws.addMemory(content, scope, projectPath, botId)}
-          onUpdate={(id, content) => ws.updateMemory(id, content)}
-          onDelete={(id) => ws.deleteMemory(id)}
+          onOpenSettings={() => {
+            setPanel(null);
+            showSettings("personalization");
+          }}
         />
       )}
       {panel === "bots" && (
@@ -1260,6 +1253,10 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
               models={ws.models}
               taskModels={ws.taskModels}
               onDispatchEdit={handleEditorEdit}
+              getEditProgress={(taskId) => rewriteProgress(
+                ws.tasks.find(task => task.id === taskId)?.status, ws.details[taskId],
+                ws.approvals.some(item => item.taskId === taskId)
+              )}
               onManageModels={() => setPanel("models")}
               onOpenTask={handleSelect}
             />
@@ -1375,6 +1372,13 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
         <SettingsShell
           connected={ws.connState === "open"}
           daemon={daemonSettings}
+          memoryManager={memoryManager}
+          onOpenProjectArchive={() => setProjectArchive({ path: "" })}
+          onMigrationChanged={refreshMigratedProjects}
+          onOpenMigratedProject={(path) => {
+            setSettingsOpen(false);
+            startNewThread(path);
+          }}
           overview={account}
           session={session}
           initialSection={settingsRoute.section}
@@ -1394,6 +1398,10 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
         />
       )}
 
+      {projectArchive && <ProjectArchiveDialog projects={ws.projects}
+        initialProjectPath={projectArchive.path} connected={ws.connState === "open"}
+        onClose={() => setProjectArchive(null)} />}
+
       <PetOverlay tasks={ws.tasks} />
 
       <ComputerUseMiniWindow
@@ -1407,12 +1415,16 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
         openNonce={computerWindowNonce}
       />
 
-      <MigrationModal
-        open={migrationOpen}
-        connected={ws.connState === "open"}
-        initialScan={migrationScan}
-        onClose={closeMigrationModal}
-      />
+      {migrationOpen && <Suspense fallback={null}>
+        <MigrationModal
+          open={migrationOpen}
+          connected={ws.connState === "open"}
+          onClose={closeMigrationModal}
+          onChanged={refreshMigratedProjects}
+          onOpenProject={startNewThread}
+          onOpenArchive={() => setProjectArchive({ path: "" })}
+        />
+      </Suspense>}
 
       <FullAccessConfirmDialog
         open={fullAccessConfirmOpen}

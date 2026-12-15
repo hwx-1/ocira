@@ -1,4 +1,4 @@
-import React, { useEffect } from "react";
+import React, { useLayoutEffect } from "react";
 import { ConnectingScreen } from "./components/ConnectingScreen";
 import { LocalUnlockPage } from "./components/LocalUnlockPage";
 import { LoginPage } from "./components/LoginPage";
@@ -11,7 +11,7 @@ export function App() {
   const auth = useDesktopAuth();
 
   // 个性化偏好（主题 / 强调色 / 字号）启动即生效，跟随系统时监听系统切换
-  useEffect(() => {
+  useLayoutEffect(() => {
     applyPrefs(loadPrefs());
     return watchSystemTheme(loadPrefs);
   }, []);

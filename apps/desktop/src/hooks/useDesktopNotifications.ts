@@ -2,7 +2,7 @@ import { useEffect, useRef } from "react";
 import { isTauri } from "@tauri-apps/api/core";
 import type { EngineSettings } from "@myagent/protocol-sdk";
 import { daemonRpc } from "../lib/daemon-rpc";
-import { deliverDesktopNotification, hasNotificationPermission, requestNotificationPermission } from "../lib/desktop-notifications";
+import { deliverDesktopNotification, notificationAccess, requestNotificationPermission, supportsNotifications } from "../lib/desktop-notifications";
 import { t } from "../lib/i18n";
 
 export function useDesktopNotifications(enabled: boolean, settings: EngineSettings["notifications"]) {
@@ -11,11 +11,15 @@ export function useDesktopNotifications(enabled: boolean, settings: EngineSettin
 
   useEffect(() => {
     if (!promptForPermission) prompted.current = false;
-    if (!enabled || !promptForPermission || (!onTaskComplete && !onApprovalNeeded) || prompted.current || !isTauri()) return;
-    prompted.current = true;
-    void hasNotificationPermission().then((granted) => {
-      if (!granted) return requestNotificationPermission();
+    if (!enabled || !promptForPermission || (!onTaskComplete && !onApprovalNeeded)
+        || prompted.current || !isTauri() || !supportsNotifications()) return;
+    let active = true;
+    void notificationAccess().then((access) => {
+      if (!active || prompted.current) return;
+      prompted.current = true;
+      if (access === "prompt") return requestNotificationPermission();
     }).catch(() => undefined);
+    return () => { active = false; };
   }, [enabled, promptForPermission, onTaskComplete, onApprovalNeeded]);
 
   useEffect(() => {

@@ -190,10 +190,10 @@ describe("buildDiscussionGroups", () => {
 });
 
 describe("discussionPreview", () => {
-  it("优先展示正文，没有正文时回退到思考", () => {
+  it("优先展示正文；旧引擎只展示阶段，不回显原始推理", () => {
     expect(discussionPreview({ botId: "b1", botName: "A", status: "completed", content: "正文", thinking: "" })).toBe("正文");
-    expect(discussionPreview({ botId: "b1", botName: "A", status: "streaming", content: "", thinking: "正在读代码" })).toBe("正在读代码");
-    expect(discussionPreview({ botId: "b1", botName: "A", status: "streaming", content: "", thinking: "" })).toContain("正在思考");
+    expect(discussionPreview({ botId: "b1", botName: "A", status: "streaming", content: "", thinking: "正在读代码" })).toBe("正在推理…");
+    expect(discussionPreview({ botId: "b1", botName: "A", status: "streaming", content: "", thinking: "" })).toContain("等待模型回复");
   });
 
   it("预览会去掉 Markdown 标记并把换行压成一行", () => {

@@ -15,6 +15,16 @@ describe("assistant reply", () => {
     expect(html).toContain("下一步");
   });
 
+  it("renders bare code as a complete code block once the stream ends", () => {
+    const body = '{ "value": 5 }';
+    const stream = renderToStaticMarkup(<AssistantReply body={body} state="streaming" />);
+    const final = renderToStaticMarkup(<AssistantReply body={body} state="final" />);
+    expect(stream).not.toContain("<pre");
+    expect(final).toContain("<pre");
+    expect(final).toContain("json");
+    expect(final).toContain("value");
+  });
+
   it("does not show an empty placeholder or offer a copy control mid-stream", () => {
     expect(renderToStaticMarkup(<AssistantReply body="" state="streaming" />)).toBe("");
     const html = renderToStaticMarkup(<AssistantReply body="正在输出" state="streaming" copyText="正在输出" codeCursor />);

@@ -24,6 +24,7 @@ import { buildPendingLocal, localModelChoices } from "../lib/local-model-selecti
 import { daemonRpc } from "../lib/daemon-rpc";
 
 export interface LocalAppsImportPanelProps {
+  autoScan?: boolean;
   connected?: boolean;
   /** 导入或取消导入成功后回调（例如刷新外层 models.snapshot） */
   onChanged?: () => void | Promise<void>;
@@ -80,7 +81,8 @@ export function LocalAppsImportPanel({
   connected = true,
   onChanged,
   onConfigureByok,
-  compact = false
+  compact = false,
+  autoScan = true
 }: LocalAppsImportPanelProps) {
   const [scan, setScan] = useState<LocalScanResult | null>(null);
   const [loading, setLoading] = useState(false);
@@ -115,8 +117,8 @@ export function LocalAppsImportPanel({
   }, [connected]);
 
   useEffect(() => {
-    void runScan();
-  }, [runScan]);
+    if (autoScan) void runScan();
+  }, [autoScan, runScan]);
 
   const agents = scan?.agents ?? [];
 
@@ -194,7 +196,7 @@ export function LocalAppsImportPanel({
               <strong className="text-green">{stats.importedCount}</strong> 个
             </>
           ) : (
-            "正在扫描本机已安装的 AI 编辑器、桌面应用与模型服务…"
+            loading ? "正在扫描本机已安装的 AI 编辑器、桌面应用与模型服务…" : "手动检测并连接本机 AI 工具与模型，独立于编辑器配置迁移。"
           )}
         </div>
         <button
@@ -204,7 +206,7 @@ export function LocalAppsImportPanel({
           onClick={() => void runScan()}
         >
           <RefreshCw size={12} className={loading ? "animate-spin" : undefined} />
-          {loading ? "扫描中" : "重新扫描"}
+          {loading ? "扫描中" : scan ? "重新扫描" : "检测本机 AI 工具"}
         </button>
       </div>
 

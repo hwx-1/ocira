@@ -9,7 +9,8 @@ vi.mock("../db/sqlite.js", () => ({ daemonDb: {
 } }));
 vi.mock("../model-provider-runtime/global.js", () => ({ providerRegistry: { taskModels: () => [], routableModels: () => [] } }));
 vi.mock("../system/settings.js", () => ({ engineSettings: { get: () => ({ models: { hiddenIds: [] } }) } }));
-vi.mock("../system/cloud-session.js", () => ({ cloudSession: { getCloudUrl: () => "", getAccessToken: async () => undefined } }));
+vi.mock("../system/cloud-session.js", () => ({ cloudSession: { status: () => ({ linked: false, cloudUrl: "" }), getCloudUrl: () => "", getAccessToken: async () => undefined } }));
+import { continueTextStream, replaceTextStep } from "./text-continuation.js";
 import { ModelPoolGateway } from "./gateway.js";
 import { StreamContinuationCapture } from "../orchestrator/stream-continuation.js";
 import type { CoreMessage } from "ai";
@@ -71,5 +72,60 @@ describe("native SDK context flow", () => {
     }
     expect(output).toBe("已完成。"); expect(execute).toHaveBeenCalledTimes(1); expect(summaries).toBe(1); expect(streams).toBe(2);
     expect(JSON.stringify(requests[2])).toContain("call-1");
+
+    // Each chat request is rebuilt from the original history as it is in ws-server.
+    const chat = async (session: string, turnId: string) => {
+      const stream = gateway.streamWithFallback({
+        ...common, traceId: turnId, ociraSessionId: session, contextManagedSteps: false, tools: undefined,
+        messages: Array.from({ length: 11 }, (_, i) => ({ role: i % 2 ? "assistant" : "user", content: "文".repeat(800) }))
+      });
+      for await (const part of stream.fullStream) if (part.type === "error") throw part.error;
+    };
+    await chat("first", "r1");
+    expect(summaries).toBe(3);
+    await chat("first", "r2");
+    expect(summaries).toBe(3);
+    await chat("second", "r3");
+    expect(summaries).toBe(5);
+    expect(streams).toBe(5);
+  });
+
+  it("中断重连后只把权威答复传给续写请求，不混入废弃素材和思考内容", async () => {
+    const requests: CoreMessage[][] = [];
+    server = createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(Buffer.from(chunk));
+      requests.push(JSON.parse(Buffer.concat(chunks).toString()).messages);
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      const emit = (content: string, reason: string | null) => {
+        const choices = [{ index: 0, delta: { content }, finish_reason: reason }];
+        res.write("data: " + JSON.stringify({ id: "s", object: "chat.completion.chunk", created: 1, model: "mock", choices }) + "\n\n");
+      };
+      if (requests.length === 1) {
+        emit("放弃的草稿<svg>旧图</svg>", null);
+        res.end();
+        return;
+      }
+      if (requests.length === 2) emit("<think>不应保留</think>新稿", "length");
+      else emit("完成。", "stop");
+      res.end("data: [DONE]\n\n");
+    });
+    await new Promise<void>((resolve) => server!.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as { port: number }).port;
+    const gateway = new ModelPoolGateway();
+    gateway.registerLogicalModel({ id: "mock-model", displayName: "Mock", capabilities: ["coding"], contextWindow: 10000, fallbackIds: [] });
+    gateway.registerEndpoint({ endpointId: "mock-ep", logicalModelId: "mock-model", providerType: "openai-compatible", baseUrl: "http://127.0.0.1:" + port + "/v1", actualModelName: "mock", apiKey: "test", weight: 1, enabled: true, circuitOpenUntil: 0, consecutiveFailures: 0 });
+    const start = (messages: CoreMessage[]) => gateway.streamWithFallback({
+      traceId: "t", expertId: "e", system: "sys", endpointId: "mock-ep", logicalModelId: "mock-model", strict: true, messages
+    }).fullStream;
+    let answer = "";
+    for await (const part of continueTextStream([{ role: "user", content: "写作" }], start)) {
+      if (part.type === "error") throw part.error;
+      if (part.type === "text-delta") answer += part.textDelta;
+      if (part.type === "step-finish") answer = replaceTextStep(answer, part);
+    }
+    expect(requests).toHaveLength(3);
+    expect(requests[2].find(message => message.role === "assistant")?.content).toBe("新稿");
+    expect(answer).toBe("新稿完成。");
   });
 });

@@ -1,5 +1,5 @@
 import React, { useRef, useState } from "react";
-import { Download, Upload } from "lucide-react";
+import { Archive, Download, Upload } from "lucide-react";
 import type { ChatSessionInfo, EngineSettingsOverrides, ProjectInfo, TaskSummary } from "@myagent/protocol-sdk";
 import { daemonRpc } from "../../../lib/daemon-rpc";
 import { t, useI18n } from "../../../lib/i18n";
@@ -15,19 +15,47 @@ function downloadJson(name: string, data: unknown) {
   const link = document.createElement("a");
   link.href = url;
   link.download = name;
+  document.body.appendChild(link);
   link.click();
-  URL.revokeObjectURL(url);
+  link.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-/** 导入：按 App 扫描并导入 Codex / Claude Code / Trae / Cursor 的 Skills、会话与项目 + 设置文件导出导入 */
+/** Validate before staging. The daemon is still the authority for field values. */
+export function parseSettingsPreview(text: string): Record<string, unknown> {
+  let parsed: unknown;
+  try { parsed = JSON.parse(text); }
+  catch { throw new Error(t("import.invalidFile")); }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error(t("import.invalidFile"));
+  return parsed as Record<string, unknown>;
+}
+
+export function buildSettingsManifest(projects: ProjectInfo[], tasks: TaskSummary[], sessions: ChatSessionInfo[]) {
+  return {
+    exportedAt: new Date().toISOString(),
+    limitPerList: 500,
+    projects: projects.map(({ name, path }) => ({ name, path })),
+    // Both title fields can be derived from a user's first message; omit them.
+    tasks: tasks.map(({ id, workspacePath, status, createdAt, updatedAt }) => ({ id, workspacePath, status, createdAt, updatedAt })),
+    chatSessions: sessions.map(({ id, botId, projectPath, createdAt, updatedAt, messageCount }) =>
+      ({ id, botId, projectPath, createdAt, updatedAt, messageCount }))
+  };
+}
+
+/** 编辑器迁移、本机运行时连接和 Ocira 自身备份保持独立。 */
 export function ImportSection() {
   useI18n();
-  const { daemon, connected } = useSettings();
+  const { daemon, connected, onOpenProjectArchive, onMigrationChanged, onOpenMigratedProject } = useSettings();
   const fileRef = useRef<HTMLInputElement>(null);
-  const [busy, setBusy] = useState<"export" | "import" | "manifest" | null>(null);
+  const [busy, setBusy] = useState<"export" | "read" | "import" | "manifest" | null>(null);
+  const locked = useRef(false);
+  const [preview, setPreview] = useState<{ filename: string; patch: Record<string, unknown> } | null>(null);
+  const [reviewed, setReviewed] = useState(false);
   const [message, setMessage] = useState<{ tone: "ok" | "err"; text: string } | null>(null);
 
   const exportSettings = async () => {
+    if (!connected || locked.current) return;
+    locked.current = true;
     setBusy("export");
     setMessage(null);
     try {
@@ -36,37 +64,55 @@ export function ImportSection() {
         {}
       );
       downloadJson("myagent-settings.json", res.overrides);
-      setMessage({ tone: "ok", text: res.path });
+      setMessage({ tone: "ok", text: t("import.settingsExported") });
     } catch (err) {
       setMessage({ tone: "err", text: err instanceof Error ? err.message : String(err) });
     } finally {
+      locked.current = false;
       setBusy(null);
     }
   };
 
-  const importSettings = async (file: File) => {
-    setBusy("import");
+  const previewSettings = async (file: File) => {
+    if (locked.current) return;
+    locked.current = true;
+    setBusy("read");
     setMessage(null);
+    setPreview(null);
+    setReviewed(false);
     try {
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(await file.text());
-      } catch {
-        throw new Error(t("import.invalidFile"));
-      }
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error(t("import.invalidFile"));
-      await daemon.reset();
-      await daemon.update(parsed);
-      setMessage({ tone: "ok", text: t("import.imported", { count: Object.keys(parsed as object).length }) });
+      if (file.size > 1024 * 1024) throw new Error(t("import.fileLimit"));
+      setPreview({ filename: file.name, patch: parseSettingsPreview(await file.text()) });
     } catch (err) {
-      setMessage({ tone: "err", text: t("import.importFailed", { message: err instanceof Error ? err.message : String(err) }) });
+      setMessage({ tone: "err", text: err instanceof Error ? err.message : String(err) });
     } finally {
+      locked.current = false;
       setBusy(null);
       if (fileRef.current) fileRef.current.value = "";
     }
   };
 
+  const applySettings = async () => {
+    if (!preview || !reviewed || !connected || locked.current) return;
+    locked.current = true;
+    setBusy("import");
+    setMessage(null);
+    try {
+      await daemon.update(preview.patch, { replace: true });
+      setMessage({ tone: "ok", text: t("import.imported", { count: Object.keys(preview.patch).length }) });
+      setPreview(null);
+      setReviewed(false);
+    } catch (err) {
+      setMessage({ tone: "err", text: t("import.importFailed", { message: err instanceof Error ? err.message : String(err) }) });
+    } finally {
+      locked.current = false;
+      setBusy(null);
+    }
+  };
+
   const exportManifest = async () => {
+    if (!connected || locked.current) return;
+    locked.current = true;
     setBusy("manifest");
     setMessage(null);
     try {
@@ -75,22 +121,12 @@ export function ImportSection() {
         daemonRpc.request<TaskSummary[]>("task.list", { limit: 500 }),
         daemonRpc.request<ChatSessionInfo[]>("chat.sessions", { limit: 500 })
       ]);
-      downloadJson("myagent-manifest.json", {
-        exportedAt: new Date().toISOString(),
-        projects,
-        tasks: tasks.map((task) => ({
-          id: task.id,
-          prompt: task.prompt,
-          workspacePath: task.workspacePath,
-          status: task.status,
-          createdAt: task.createdAt,
-          updatedAt: task.updatedAt
-        })),
-        chatSessions: sessions
-      });
+      downloadJson("myagent-manifest.json", buildSettingsManifest(projects, tasks, sessions));
+      setMessage({ tone: "ok", text: t("import.manifestExported") });
     } catch (err) {
       setMessage({ tone: "err", text: err instanceof Error ? err.message : String(err) });
     } finally {
+      locked.current = false;
       setBusy(null);
     }
   };
@@ -99,21 +135,30 @@ export function ImportSection() {
     <div>
       <SectionHeader title={t("import.title")} desc={t("import.desc")} />
 
-      <Card title="本机 AI 编辑器与模型导入">
-        <LocalAppsImportPanel connected={connected} />
+      {onOpenProjectArchive && (
+        <Card>
+          <Row label={t("projectArchive.title")} desc={t("projectArchive.settingsDescription")}>
+            <Button onClick={onOpenProjectArchive}><Archive size={13} aria-hidden />{t("projectArchive.open")}</Button>
+          </Row>
+        </Card>
+      )}
+
+      <Card>
+        <MigrationPanel connected={connected} compact onChanged={onMigrationChanged}
+          onOpenProject={onOpenMigratedProject} onOpenArchive={onOpenProjectArchive} />
       </Card>
 
-      <Card title={t("import.external")}>
-        <MigrationPanel connected={connected} compact />
+      <Card title={t("import.localEditors")}>
+        <LocalAppsImportPanel connected={connected} autoScan={false} />
       </Card>
 
       <Card title={t("import.settings")}>
         <Row label={t("import.settings")} desc={t("import.settingsDesc")}>
-          <Button onClick={() => void exportSettings()} disabled={!connected} busy={busy === "export"}>
+          <Button onClick={() => void exportSettings()} disabled={!connected || busy !== null} busy={busy === "export"}>
             <Download size={13} />
             {t("import.export")}
           </Button>
-          <Button onClick={() => fileRef.current?.click()} disabled={!connected} busy={busy === "import"}>
+          <Button onClick={() => fileRef.current?.click()} disabled={!connected || busy !== null} busy={busy === "read"}>
             <Upload size={13} />
             {t("import.import")}
           </Button>
@@ -124,24 +169,45 @@ export function ImportSection() {
             className="hidden"
             onChange={(e) => {
               const file = e.target.files?.[0];
-              if (file) void importSettings(file);
+              if (file) void previewSettings(file);
             }}
           />
         </Row>
+        {preview && (
+          <div className="mt-2 rounded-lg bg-subtle p-3">
+            <p className="mb-1 text-xs font-medium text-fg">{t("import.preview", { name: preview.filename })}</p>
+            <Note tone="warn">{t("import.replaceWarning")}</Note>
+            {daemon.replaceSupported === false && <Note tone="warn">{t("import.replaceUnsupported")}</Note>}
+            <pre className="my-3 max-h-48 overflow-auto whitespace-pre-wrap break-all font-code text-xs text-fg-muted">
+              {JSON.stringify(preview.patch, null, 2)}
+            </pre>
+            <label className="flex items-center gap-2 text-xs text-fg">
+              <input type="checkbox" checked={reviewed} disabled={busy === "import"} onChange={(event) => setReviewed(event.currentTarget.checked)} />
+              {t("import.confirmReviewed")}
+            </label>
+            <div className="mt-2 flex flex-wrap gap-2">
+              <Button variant="danger" disabled={!connected || !reviewed || daemon.replaceSupported === false || busy !== null}
+                busy={busy === "import"} onClick={() => void applySettings()}>{t("import.applyReplace")}</Button>
+              <Button disabled={busy !== null} onClick={() => { setPreview(null); setReviewed(false); setMessage(null); }}>
+                {t("common.cancel")}
+              </Button>
+            </div>
+          </div>
+        )}
         <Row label={t("import.configPath")}>
           <span className="font-code text-[11.5px] text-fg-muted">{daemon.path || "—"}</span>
         </Row>
-        {message && <Note tone={message.tone}>{message.text}</Note>}
       </Card>
 
       <Card title={t("import.manifest")}>
         <Row label={t("import.manifest")} desc={t("import.manifestDesc")}>
-          <Button onClick={() => void exportManifest()} disabled={!connected} busy={busy === "manifest"}>
+          <Button onClick={() => void exportManifest()} disabled={!connected || busy !== null} busy={busy === "manifest"}>
             <Download size={13} />
             {t("import.exportManifest")}
           </Button>
         </Row>
       </Card>
+      {message && <div role={message.tone === "err" ? "alert" : "status"}><Note tone={message.tone}>{message.text}</Note></div>}
     </div>
   );
 }

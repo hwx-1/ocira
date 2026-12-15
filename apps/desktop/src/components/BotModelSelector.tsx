@@ -16,6 +16,7 @@ import type {
   LocalScanResult,
   LogicalModel,
   ModelPoolSnapshot,
+  ReasoningEffort,
   TaskModelOption
 } from "@myagent/protocol-sdk";
 import { daemonRpc } from "../lib/daemon-rpc";
@@ -23,7 +24,7 @@ import { buildPendingLocal, localModelChoices, poolChoicesForBot, type PendingLo
 import { useI18n } from "../lib/i18n";
 import { useDialogPortalRef } from "../lib/dialog-focus";
 
-export type ReasoningEffort = "default" | "minimal" | "low" | "medium" | "high";
+export type { ReasoningEffort } from "@myagent/protocol-sdk";
 
 export { buildPendingLocal, type PendingLocalSelection } from "../lib/local-model-selection";
 
@@ -41,7 +42,7 @@ export interface BotModelSelectorProps {
   onChange: (logicalModelId: string, pending: PendingLocalSelection | null) => void;
   /** 是否在点击未导入本机模型时立即调用 local.importAgent（适用于 Bot 对话内即时切换） */
   autoImportOnSelect?: boolean;
-  /** 推理强度（视觉与偏好配置） */
+  /** 持久化 Bot 级推理强度；仅列出所选逻辑模型所有已启用通道都支持的档位。 */
   reasoningEffort?: ReasoningEffort;
   onReasoningEffortChange?: (effort: ReasoningEffort) => void;
   /** 触发器样式：field = 表单下拉框（新建/设置页），compact = 聊天栏紧凑触发器 */
@@ -80,7 +81,9 @@ const EFFORT_OPTIONS: Array<{ id: ReasoningEffort; zh: string; en: string }> = [
   { id: "minimal", zh: "Minimal", en: "Minimal" },
   { id: "low", zh: "Low", en: "Low" },
   { id: "medium", zh: "Medium", en: "Medium" },
-  { id: "high", zh: "High", en: "High" }
+  { id: "high", zh: "High", en: "High" },
+  { id: "xhigh", zh: "XHigh", en: "XHigh" },
+  { id: "max", zh: "Max", en: "Max" }
 ];
 
 /** 轻量级前端缓存，避免多个 BotModelSelector 实例重复触发 local.scanAgents */
@@ -493,7 +496,13 @@ export function BotModelSelector({
     closeAndRestore();
   };
 
-  const effortSuffix = selectedDisplay.providerId !== "antigravity" && reasoningEffort !== "default" ? ` · ${EFFORT_OPTIONS.find((e) => e.id === reasoningEffort)?.en ?? reasoningEffort}` : "";
+  const routes = taskModelByLogical.get(value)?.filter((route) => route.enabled) ?? [];
+  const supported = EFFORT_OPTIONS.filter(({ id }) => id === "default" ||
+    (routes.length > 0 && routes.every((route) => route.reasoningEfforts?.includes(id))));
+  // Keep the reset action available when an endpoint changed under a saved Bot.
+  const staleEffort = !supported.some(({ id }) => id === reasoningEffort);
+  const effortSuffix = staleEffort ? (isEn ? " · Reset effort" : " · 请重置档位")
+    : reasoningEffort !== "default" ? ` · ${supported.find((e) => e.id === reasoningEffort)?.en}` : "";
 
   const renderModel = (group: ProviderGroup, item: ModelEntry) => {
     const selected = value === item.logicalModelId;
@@ -693,21 +702,22 @@ export function BotModelSelector({
             )}
           </div>
 
-          {/* Antigravity 的推理档位已经是型号的一部分。 */}
-          {activeGroup?.id !== "antigravity" && onReasoningEffortChange && (
+          {/* Always scope options to the selected model, not the group being browsed. */}
+          {(supported.length > 1 || staleEffort) && onReasoningEffortChange && (
             <div className="flex w-[124px] shrink-0 flex-col bg-subtle/30 px-1.5 py-2">
               <div className="px-2 pb-1.5 text-[11px] font-medium text-fg-faint">
                 {isEn ? "Reasoning" : "推理强度"}
               </div>
               <div className="space-y-0.5">
-                {EFFORT_OPTIONS.map((opt) => {
+                {supported.map((opt) => {
                   const selected = reasoningEffort === opt.id;
                   return (
                     <button
                       key={opt.id}
                       type="button"
                       aria-pressed={selected}
-                      onClick={() => onReasoningEffortChange?.(opt.id)}
+                      disabled={disabled || Boolean(importingKey)}
+                      onClick={() => { onReasoningEffortChange(opt.id); closeAndRestore(); }}
                       className={`flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-left text-[12px] transition-colors ${
                         selected ? "bg-active font-medium text-fg" : "text-fg-muted hover:bg-hover/70 hover:text-fg"
                       }`}

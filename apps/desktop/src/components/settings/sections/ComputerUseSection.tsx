@@ -38,6 +38,13 @@ export function ComputerUseSection() {
   const [shot, setShot] = useState<RemoteScreenshotResult | null>(null);
   const [takingShot, setTakingShot] = useState(false);
   const [sessionInfo, setSessionInfo] = useState<RemoteComputerSessionInfo | null>(null);
+  const [stopping, setStopping] = useState(false);
+  const blocked = !connected || daemon.ready === false || daemon.loading || daemon.saving;
+  const update = async (patch: Partial<typeof computerUse>) => {
+    setMessage(null);
+    try { await daemon.update({ computerUse: patch }); }
+    catch (err) { setMessage(err instanceof Error ? err.message : String(err)); }
+  };
 
   const loadPermissions = useCallback(async () => {
     if (!connected || !IS_MAC) return;
@@ -65,25 +72,30 @@ export function ComputerUseSection() {
   }, [connected]);
 
   const loadSession = useCallback(async () => {
-    if (!connected) return;
+    if (!connected || !IS_MAC) { setSessionInfo(null); return; }
     try {
       setSessionInfo(await daemonRpc.request<RemoteComputerSessionInfo>("computer.sessionStatus", {}));
     } catch {
-      /* noop */
+      setSessionInfo(null);
     }
   }, [connected]);
 
   useEffect(() => {
+    if (!connected) { setShot(null); setPermissions(null); setApps([]); return; }
+    const unsubscribe = daemonRpc.onEvent(event => {
+      if (typeof event.type === "string" && event.type.startsWith("computer.session_")) void loadSession();
+    });
     void loadPermissions();
     void loadApps();
     void loadSession();
-  }, [loadPermissions, loadApps, loadSession]);
+    return unsubscribe;
+  }, [connected, loadPermissions, loadApps, loadSession]);
 
   const toggleApp = (bundleId: string, allow: boolean) => {
     const next = allow
       ? [...new Set([...computerUse.allowedApps, bundleId])]
       : computerUse.allowedApps.filter((id) => id !== bundleId);
-    void daemon.update({ computerUse: { allowedApps: next } });
+    void update({ allowedApps: next });
   };
 
   const addFrontApp = async () => {
@@ -111,12 +123,14 @@ export function ComputerUseSection() {
   };
 
   const stopSession = async () => {
+    if (!connected || stopping) return;
+    setStopping(true); setMessage(null);
     try {
       await daemonRpc.request("computer.sessionStop", {});
       await loadSession();
     } catch (err) {
       setMessage(err instanceof Error ? err.message : String(err));
-    }
+    } finally { setStopping(false); }
   };
 
   const filteredApps = useMemo(() => {
@@ -145,13 +159,14 @@ export function ComputerUseSection() {
       <Card title={t("computerUse.enable")}>
         <Row label={t("computerUse.enable")} desc={t("computerUse.enableDesc")}>
           <Switch
+            label={t("computerUse.enable")}
             checked={computerUse.enabled}
-            disabled={!connected}
+            disabled={blocked}
             onChange={(next) => {
               if (next && !computerUse.enabled) setArmedEnable(true);
               else {
                 setArmedEnable(false);
-                void daemon.update({ computerUse: { enabled: next } });
+                void update({ enabled: next });
               }
             }}
           />
@@ -160,9 +175,10 @@ export function ComputerUseSection() {
           <Row label={t("computerUse.warn")}>
             <Button
               variant="danger"
+              disabled={blocked}
               onClick={() => {
                 setArmedEnable(false);
-                void daemon.update({ computerUse: { enabled: true } });
+                void update({ enabled: true });
               }}
             >
               {t("computerUse.confirmEnable")}
@@ -173,18 +189,18 @@ export function ComputerUseSection() {
         <Row label={t("computerUse.scope")} desc={t("computerUse.scopeDesc")}>
           <Segmented
             value={computerUse.allowAnyApp ? "any" : "allowlist"}
-            disabled={!connected || !computerUse.enabled}
+            disabled={blocked || !computerUse.enabled}
             options={[
               ["allowlist", t("computerUse.scopeAllowlist")],
               ["any", t("computerUse.scopeAny")]
             ]}
             onChange={(mode) => {
-              if (mode === "any" && !computerUse.allowAnyApp) {
-                setArmedAnyApp(true);
-              } else {
-                setArmedAnyApp(false);
-                void daemon.update({ computerUse: { allowAnyApp: false } });
+              if (mode === "any") {
+                if (!computerUse.allowAnyApp) setArmedAnyApp(true);
+                return;
               }
+              setArmedAnyApp(false);
+              if (computerUse.allowAnyApp) void update({ allowAnyApp: false });
             }}
           />
         </Row>
@@ -192,9 +208,10 @@ export function ComputerUseSection() {
           <Row label={t("computerUse.anyAppWarn")}>
             <Button
               variant="danger"
+              disabled={blocked}
               onClick={() => {
                 setArmedAnyApp(false);
-                void daemon.update({ computerUse: { allowAnyApp: true } });
+                void update({ allowAnyApp: true });
               }}
             >
               {t("computerUse.confirmAnyApp")}
@@ -205,14 +222,16 @@ export function ComputerUseSection() {
         <Row label={t("computerUse.resolution")} desc={t("computerUse.resolutionDesc")}>
           <Select
             value={String(computerUse.screenshotMaxEdge)}
-            disabled={!connected || !computerUse.enabled}
+            disabled={blocked || !computerUse.enabled}
             options={[
               ["1024", "1024 px"],
               ["1280", "1280 px"],
               ["1600", "1600 px"],
-              ["1920", "1920 px"]
+              ["1920", "1920 px"],
+              ...(![1024, 1280, 1600, 1920].includes(computerUse.screenshotMaxEdge)
+                ? [[String(computerUse.screenshotMaxEdge), `${computerUse.screenshotMaxEdge} px`] as [string, string]] : [])
             ]}
-            onChange={(v) => void daemon.update({ computerUse: { screenshotMaxEdge: Number(v) } })}
+            onChange={(v) => void update({ screenshotMaxEdge: Number(v) })}
           />
         </Row>
         <Note tone="warn">
@@ -231,7 +250,7 @@ export function ComputerUseSection() {
               sessionInfo.frontApp ? ` · ${sessionInfo.frontApp}` : ""
             }`}
           >
-            <Button variant="danger" onClick={() => void stopSession()}>
+            <Button variant="danger" disabled={!connected} busy={stopping} onClick={() => void stopSession()}>
               <Square size={12} />
               {t("computerUse.stopSession")}
             </Button>
@@ -300,7 +319,7 @@ export function ComputerUseSection() {
             items={computerUse.allowedApps}
             placeholder="com.google.Chrome"
             disabled={!connected}
-            onChange={(allowedApps) => void daemon.update({ computerUse: { allowedApps } })}
+            onChange={(allowedApps) => void update({ allowedApps })}
           />
         </Row>
       </Card>

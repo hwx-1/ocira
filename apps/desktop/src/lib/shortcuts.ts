@@ -6,7 +6,7 @@ import type { SendShortcut } from "./prefs";
  * 全局快捷键注册表（设置页「键盘快捷键」的数据源）：
  * - 命令表 + 默认绑定集中在这里，组件不再各自 window.addEventListener；
  * - 用户重绑定落 localStorage（myagent.desktop.shortcuts），只存与默认不同的项；
- * - 冲突检测按 scope 比较（同 scope 内不允许两个命令占用同一组键）；
+ * - 全局、编辑器和工作区可同时激活，不允许重叠命令占用同一组键；
  * - 绑定写法：Mod+Shift+P（Mod = macOS ⌘ / 其他平台 Ctrl），键名用 KeyboardEvent.key。
  */
 
@@ -36,28 +36,64 @@ export const SHORTCUT_COMMANDS: ShortcutCommand[] = [
 const STORAGE_KEY = "myagent.desktop.shortcuts";
 const IS_MAC = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.userAgent);
 
+const MODIFIERS = ["Mod", "Control", "Alt", "Shift"] as const;
+const STANDALONE_KEYS = /^F(?:[1-9]|1[0-9]|2[0-4])$/i;
+const UNUSABLE_KEYS = /^(?:Meta|Control|Shift|Alt|OS|Dead|Process|Unidentified|Escape|Tab)$/i;
 let bindings: Record<string, string> | null = null;
+
+function canonicalKeys(keys: string): string | null {
+  const parts = keys.trim().split("+").map((part) => part.trim());
+  const key = parts.pop();
+  const mods = new Set(parts.map((part) => part.toLowerCase()));
+  if (!key || UNUSABLE_KEYS.test(key) || /\s/u.test(key) || mods.size !== parts.length
+      || parts.some((part) => !MODIFIERS.some((modifier) => modifier.toLowerCase() === part.toLowerCase()))) return null;
+  // On non-Mac keyboards Mod already denotes Control.
+  if (!IS_MAC && mods.delete("control")) mods.add("mod");
+  const requiredModifier = mods.has("mod") || mods.has("alt") || (IS_MAC && mods.has("control"));
+  if (!requiredModifier && !STANDALONE_KEYS.test(key)) return null;
+  return [...MODIFIERS.filter((mod) => mods.has(mod.toLowerCase())), key].join("+");
+}
+
+export function canBindShortcut(keys: string): boolean { return canonicalKeys(keys) !== null; }
+
+function readStoredBindings(raw: unknown): Record<string, string> {
+  const safe: Record<string, string> = {};
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return safe;
+  const input = raw as Record<string, unknown>;
+  for (const command of SHORTCUT_COMMANDS) {
+    if (!command.rebindable) continue;
+    const keys = input[command.id];
+    if (typeof keys === "string") {
+      const canonical = keys === "" ? "" : canonicalKeys(keys);
+      if (canonical !== null) safe[command.id] = canonical;
+    }
+  }
+  return safe;
+}
 const listeners = new Set<() => void>();
 
 function load(): Record<string, string> {
   if (bindings) return bindings;
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
-    bindings = raw ? (JSON.parse(raw) as Record<string, string>) : {};
+    bindings = readStoredBindings(raw ? JSON.parse(raw) : undefined);
   } catch {
     bindings = {};
   }
   return bindings;
 }
 
-function persist(next: Record<string, string>) {
-  bindings = next;
+function persist(next: Record<string, string>, requirePersistence = false) {
+  let saved = true;
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
   } catch {
-    /* 隐私模式下不可写：快捷键重绑定只是偏好，忽略 */
+    if (requirePersistence) return false;
+    saved = false; // The settings UI may still use the session-only override.
   }
+  bindings = next;
   for (const listener of listeners) listener();
+  return saved;
 }
 
 export function subscribeShortcuts(listener: () => void): () => void {
@@ -77,28 +113,32 @@ export function overrides(): Record<string, string> {
 }
 
 /** 设为 null 表示恢复默认 */
-export function setBinding(id: string, keys: string | null) {
+export function setBinding(id: string, keys: string | null, requirePersistence = false): boolean {
+  const command = SHORTCUT_COMMANDS.find((c) => c.id === id);
+  if (!command?.rebindable) return false;
+  const canonical = keys === "" ? "" : keys == null ? command.defaultKeys : canonicalKeys(keys);
+  if (canonical === null || findConflicts(id, canonical).length) return false;
   const next = { ...load() };
-  if (keys === null || sameShortcut(keys, SHORTCUT_COMMANDS.find((c) => c.id === id)?.defaultKeys ?? "")) delete next[id];
-  else next[id] = keys;
-  persist(next);
+  if (sameShortcut(canonical, command.defaultKeys)) delete next[id];
+  else next[id] = canonical;
+  const saved = persist(next, requirePersistence);
+  return !requirePersistence || saved;
 }
 
 export function resetBindings() {
   persist({});
 }
 
-/** 全局命令也会与编辑器或工作区中的快捷键争用。 */
+/** All three scopes can be active together in a split workspace. */
 export function findConflicts(id: string, keys: string): ShortcutCommand[] {
-  const scope = SHORTCUT_COMMANDS.find((c) => c.id === id)?.scope;
   if (!keys) return [];
-  return SHORTCUT_COMMANDS.filter((c) =>
-    c.id !== id && (c.scope === scope || c.scope === "global" || scope === "global") && sameShortcut(bindingOf(c.id), keys)
-  );
+  return SHORTCUT_COMMANDS.filter((c) => c.id !== id && sameShortcut(bindingOf(c.id), keys));
 }
 
 export function sameShortcut(left: string, right: string): boolean {
-  return left.toLowerCase() === right.toLowerCase();
+  const a = canonicalKeys(left);
+  const b = canonicalKeys(right);
+  return a !== null && b !== null ? a.toLowerCase() === b.toLowerCase() : left.toLowerCase() === right.toLowerCase();
 }
 
 const MOD_LABEL = IS_MAC ? "⌘" : "Ctrl";
@@ -122,7 +162,8 @@ export function formatKeys(keys: string): string {
 /** 把键盘事件规范成绑定写法；无法识别时返回 null */
 export function eventToKeys(e: KeyboardEvent): string | null {
   const key = e.key;
-  if (e.isComposing || !key || ["Meta", "Control", "Shift", "Alt", "OS", "Dead", "Process", "Unidentified"].includes(key)) return null;
+  if (e.isComposing || e.keyCode === 229 || e.getModifierState?.("AltGraph") || !key
+      || /^(?:Meta|Control|Shift|Alt|OS|Dead|Process|Unidentified)$/i.test(key)) return null;
   const parts: string[] = [];
   if (IS_MAC ? e.metaKey : e.ctrlKey) parts.push("Mod");
   if (IS_MAC && e.ctrlKey) parts.push("Control");
@@ -141,7 +182,8 @@ export function matchesBinding(e: KeyboardEvent, keys: string): boolean {
 }
 
 export function shouldSendPrompt(event: KeyboardEvent, setting: SendShortcut, text: string): boolean {
-  if (event.key !== "Enter" || event.isComposing || event.keyCode === 229 || event.shiftKey || event.altKey) return false;
+  if (event.key !== "Enter" || event.isComposing || event.keyCode === 229 || event.shiftKey || event.altKey
+      || event.getModifierState?.("AltGraph")) return false;
   const modified = event.metaKey || event.ctrlKey;
   if (setting === "modEnter") return modified;
   return setting !== "modEnterMultiline" || modified || !text.includes("\n");
@@ -166,7 +208,8 @@ export function useShortcuts(handlers: ShortcutHandlers, enabled = true) {
       if (target?.closest("[data-shortcut-recorder]")) return;
       if (!(e.metaKey || e.ctrlKey || e.altKey) && target?.closest("input, textarea, [contenteditable='true']")) return;
       for (const id of Object.keys(ref.current)) {
-        if (!matchesBinding(e, bindingOf(id))) continue;
+        const keys = bindingOf(id);
+        if (!canBindShortcut(keys) || !matchesBinding(e, keys)) continue;
         const handled = ref.current[id](e);
         if (handled !== false) {
           e.preventDefault();

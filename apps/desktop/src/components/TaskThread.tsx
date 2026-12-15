@@ -251,7 +251,8 @@ export function TaskThread(props: TaskThreadProps) {
     }
     return task.workspacePath ? { kind: "local", cwd: task.workspacePath } : null;
   }, [task.id, isWorktreeTask, effectiveWorktreePath, effectiveBaseRef, task.workspacePath]);
-  const repoChanges = useRepoChanges(changesSource, true);
+  // The thread only needs file statistics, not a full preview of the first file.
+  const repoChanges = useRepoChanges(changesSource, true, { listOnly: true });
 
   /** 提取当前对话实际编辑过的文件路径集合（用于本地目录模式下严格隔离其他对话的改动） */
   const ownEditedTargets = useMemo(() => {
@@ -768,7 +769,7 @@ function TurnSection({
       const activity = describeCurrentActivity(runningNode.steps);
       return multiStep ? `${runningNode.title} · ${activity}` : activity;
     }
-    return workNodes.length > 0 ? "正在推进下一步" : "正在思考";
+    return workNodes.length > 0 ? "正在推进下一步" : "正在准备任务";
   }, [compacting, detail?.loaded, isLastTurn, turnStatus, pendingApprovalItems.length, runningNode, multiStep, workNodes.length]);
 
   const summaryTitle = useMemo(() => {

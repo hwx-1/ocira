@@ -128,16 +128,31 @@ describe("DAG 续跑与完成判定", () => {
   });
 
   it("修复并复测成功后，原有下游依赖可以继续执行", async () => {
-    for (const text of ["验证失败 [VERIFY_FAILED]", "已经修复了错误。", "验证成功 [VERIFY_PASSED]", "后续步骤已完成。 "]) {
-      state.stream.mockImplementationOnce(() => streamOf([{ type: "text-delta", textDelta: text }, { type: "finish", finishReason: "stop" }]));
-    }
+    const answer = (text: string) => streamOf([
+      { type: "text-delta", textDelta: text }, { type: "finish", finishReason: "stop" }
+    ]);
+    const check = (exitCode: number, id: string) => streamOf([
+      { type: "tool-call", toolCallId: id, toolName: "pty_execCommand", args: { command: "npm test" } },
+      { type: "tool-result", toolCallId: id, toolName: "pty_execCommand", result: { exitCode, output: "never forward raw stdout to downstream" } },
+      { type: "step-finish" }, { type: "finish", finishReason: "tool-calls" }
+    ]);
+    state.stream
+      .mockImplementationOnce(() => check(1, "check1"))
+      .mockImplementationOnce(() => answer("验证失败\n[VERIFY_FAILED]"))
+      .mockImplementationOnce(() => answer("已经修复了错误。"))
+      .mockImplementationOnce(() => check(0, "check2"))
+      .mockImplementationOnce(() => answer("验证成功\n[VERIFY_PASSED]"))
+      .mockImplementationOnce(() => answer("后续步骤已完成。"));
     const verify = { ...node, id: "check", title: "验证", isVerificationStep: true };
     const downstream = { ...node, id: "after", title: "后续", dependsOn: ["check"] };
     const { orchestrator } = setup([verify, downstream]);
     await expect(orchestrator.executeTask("t", "需求", "/tmp", "coder", selected)).resolves.toBeUndefined();
-    expect(state.stream).toHaveBeenCalledTimes(4);
-    expect(state.stream.mock.calls[3][0].messages[0].content).toContain("验证成功 [VERIFY_PASSED]");
-    expect(state.stream.mock.calls[3][0].messages[0].content).not.toContain("验证失败 [VERIFY_FAILED]");
+    expect(state.stream).toHaveBeenCalledTimes(6);
+    const handoff = state.stream.mock.calls[5][0].messages[0].content;
+    expect(handoff).toContain("验证成功\n[VERIFY_PASSED]");
+    expect(handoff).toContain("实际工具回执：pty_execCommand(npm)=ok");
+    expect(handoff).not.toContain("验证失败");
+    expect(handoff).not.toContain("never forward raw stdout");
   });
 
   it("指定专家也遵守需要等待用户回答的交互 Skill", async () => {
@@ -216,4 +231,69 @@ describe("DAG 续跑与完成判定", () => {
     expect(await fs.readFile(path.join(dir, "app.ts"), "utf8")).toBe("after");
   });
 
+});
+
+describe("DAG 交接与失败条件", () => {
+  it.each([
+    [{ ...node, id: "A", dependsOn: ["missing"] }],
+    [{ ...node, id: "A" }, { ...node, id: "A" }],
+    [{ ...node, id: "A", dependsOn: ["B"] }, { ...node, id: "B", dependsOn: ["A"] }],
+    [{ ...node, id: "planner" }]
+  ].map((nodes) => [nodes]))("拒绝损坏的计划，不创建工作树、工具或审批请求", async (nodes) => {
+    const prepareExecution = vi.fn();
+    const getAllSystemTools = vi.fn();
+    const reviewPlan = vi.fn();
+    const broadcast = vi.fn();
+    const orchestrator = new MultiExpertDagOrchestrator({ prepareExecution, getAllSystemTools, reviewPlan, broadcast });
+    vi.spyOn(orchestrator, "planDag").mockResolvedValue({ goalSummary: "bad plan", nodes });
+    await expect(orchestrator.executeTask("t", "需求", "/tmp")).rejects.toThrow("执行计划");
+    expect(prepareExecution).not.toHaveBeenCalled();
+    expect(getAllSystemTools).not.toHaveBeenCalled();
+    expect(reviewPlan).not.toHaveBeenCalled();
+    expect(state.stream).not.toHaveBeenCalled();
+  });
+
+  it("标记验证通过但无实际回执不能交付或唤醒依赖，不推测性派发修复", async () => {
+    const verify = { ...node, id: "verify", isVerificationStep: true };
+    const downstream = { ...node, id: "consumer", dependsOn: ["verify"] };
+    const { orchestrator, broadcast } = setup([verify, downstream]);
+    state.stream.mockImplementationOnce(() => streamOf([
+      { type: "text-delta", textDelta: "声称验证通过\n[VERIFY_PASSED]" },
+      { type: "finish", finishReason: "stop" }
+    ]));
+    await expect(orchestrator.executeTask("t", "需求", "/tmp", "coder", selected)).rejects.toThrow("没有观察到通过");
+    expect(state.stream).toHaveBeenCalledTimes(1);
+    expect(broadcast).toHaveBeenCalledWith(expect.objectContaining({ nodeId: "consumer", status: "failed" }));
+    expect(JSON.stringify(broadcast.mock.calls)).not.toContain("自动修复");
+  });
+
+  it("合法前向依赖按顺序执行一次，仅交接直接依赖的末轮正文和实际工具证据", async () => {
+    const downstream = { ...node, id: "consumer", title: "消费", dependsOn: ["source"] };
+    const unrelated = { ...node, id: "unrelated", title: "无关" };
+    const source = { ...node, id: "source", title: "来源" };
+    const { orchestrator } = setup([downstream, unrelated, source]);
+    const answer = (text: string) => streamOf([
+      { type: "text-delta", textDelta: text }, { type: "finish", finishReason: "stop" }
+    ]);
+    state.stream
+      .mockImplementationOnce(() => answer("不得交接这个无关任务结论"))
+      .mockImplementationOnce(() => streamOf([
+        { type: "text-delta", textDelta: "冗余旧步骤" },
+        { type: "tool-call", toolCallId: "file1", toolName: "fs_readFile", args: { filePath: "src/unit.ts" } },
+        { type: "tool-result", toolCallId: "file1", toolName: "fs_readFile", result: { content: "不要交接原始源码" } },
+        { type: "step-finish" }, { type: "finish", finishReason: "tool-calls" }
+      ]))
+      .mockImplementationOnce(() => answer("接口最终结论：" + "较长文本".repeat(1200) + "末尾备注"))
+      .mockImplementationOnce(() => answer("依赖一次性完结"));
+    await orchestrator.executeTask("t", "需求", "/tmp", "coder", selected);
+    expect(state.stream).toHaveBeenCalledTimes(4);
+    const handoff = state.stream.mock.calls[3][0].messages[0].content;
+    expect(handoff).toContain("接口最终结论");
+    expect(handoff).toContain("末尾备注");
+    expect(handoff).toContain("fs_readFile(src/unit.ts)=ok");
+    expect(handoff).not.toContain("冗余旧步骤");
+    expect(handoff).not.toContain("不要交接原始源码");
+    expect(handoff).not.toContain("不得交接这个无关任务结论");
+    expect(handoff.length).toBeLessThan(3100);
+  });
 });

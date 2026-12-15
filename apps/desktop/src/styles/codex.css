@@ -2,7 +2,6 @@
 :root {
   --sidebar-base: #f7f7f8;
   --bg-sidebar: var(--sidebar-base);
-  --bg-main: #ffffff;
   --bg-hover: #eeeff2;
   --bg-active: #e8eaee;
   --bg-bubble: #f1f2f5;
@@ -249,6 +248,7 @@ button {
 
 /* 主面板 / 右侧工作面板 / 工作区：内容整体下移一条标题栏高度 */
 :root[data-titlebar-overlay="true"] [data-titlebar-inset="pane"] {
+  background-color: var(--bg-main);
   padding-top: var(--titlebar-inset);
 }
 
@@ -1776,7 +1776,6 @@ button {
 /* ---------- 个性化：深色主题 / 强调色 / 字号 ---------- */
 :root[data-theme="dark"] {
   --sidebar-base: #121316;
-  --bg-main: #18191c;
   --bg-hover: #23252b;
   --bg-active: #2b2e36;
   --bg-bubble: #252830;

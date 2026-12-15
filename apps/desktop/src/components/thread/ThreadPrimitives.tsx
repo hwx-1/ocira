@@ -1,6 +1,6 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useState } from "react";
 import { ChevronDown, ChevronRight } from "lucide-react";
-import { extractThinkingHeadline, formatDuration } from "./activity-model";
+import { formatDuration } from "./activity-model";
 
 /** 每秒刷新的当前时间（仅在 active 时计时，避免空转渲染） */
 export function useNow(active: boolean, intervalMs = 1000): number {
@@ -81,79 +81,24 @@ export function WorkingIndicator({
   );
 }
 
-/**
- * 思考块（融合 Claude 极简无边框 + DeepSeek/Codex 独立色阶）：
- * - 独立冷灰蓝思考色阶（fg-thinking / bg-thinking），与最终纯黑正文形成清晰阅读分层；
- * - 去掉多余竖线与硬边框，仅以轻量色块与留白区分思考与答案。
- */
-function ThinkingRowView({
-  text,
-  live,
-  durationMs,
-  defaultOpen
+/** Legacy streams may still contain private text. Render only an observed milestone. */
+export const ThinkingRow = React.memo(function ThinkingRow({
+  live, durationMs, label
 }: {
-  text: string;
   live: boolean;
   durationMs?: number;
-  defaultOpen?: boolean;
+  label?: string;
 }) {
-  const [manual, setManual] = useState<boolean | null>(null);
-  const open = manual ?? (defaultOpen ?? live);
-  const bodyRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    const el = bodyRef.current;
-    if (el && live) el.scrollTop = el.scrollHeight;
-  }, [text, live]);
-
-  const headline = extractThinkingHeadline(text);
-  const durationLabel = durationMs !== undefined && durationMs >= 1000 ? formatDuration(durationMs) : "";
-  const label = headline
-    ? headline
-    : live
-      ? "思考中"
-      : durationLabel
-        ? `已思考 ${durationLabel}`
-        : "已思考";
-
   return (
-    <div className="flex min-w-0 flex-col">
-      <button
-        type="button"
-        className={`group -ml-2 inline-flex w-fit max-w-full items-center gap-1.5 rounded-full px-2 py-1 text-left text-[12.5px] transition-colors ${
-          open ? "bg-thinking text-fg-thinking-head" : "text-fg-thinking-head hover:bg-thinking-hover"
-        }`}
-        onClick={() => setManual(!open)}
-        aria-expanded={open}
-      >
-        <span
-          aria-hidden="true"
-          className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-            live ? "animate-pulse bg-thinking-accent" : "bg-thinking-accent/45"
-          }`}
-        />
-        <span className={live ? "thinking-shimmer truncate font-medium" : "truncate font-medium"}>{label}</span>
-        {headline && !live && durationLabel && (
-          <span className="shrink-0 text-[11px] tabular-nums text-fg-thinking-head/70">{durationLabel}</span>
-        )}
-        {text.trim() && (open ? <ChevronDown size={13} className="shrink-0 opacity-70" /> : <ChevronRight size={13} className="shrink-0 opacity-70" />)}
-      </button>
-      {open && text.trim() && (
-        <div
-          ref={bodyRef}
-          className={`thread-enter mt-1.5 overflow-y-auto rounded-xl bg-thinking px-3.5 py-2.5 text-[12.5px] leading-[1.68] break-words whitespace-pre-wrap text-fg-thinking ${
-            live ? "max-h-[148px]" : "max-h-[340px]"
-          }`}
-        >
-          {text.trim()}
-        </div>
+    <div className="flex min-w-0 items-center gap-1.5 py-1 text-[12px] text-fg-thinking-head">
+      <span aria-hidden className={`size-1.5 shrink-0 rounded-full ${live ? "motion-safe:animate-pulse bg-thinking-accent" : "bg-thinking-accent/45"}`} />
+      <span className="truncate">{label ?? (live ? "正在推理" : "收到推理信号")}</span>
+      {!live && durationMs !== undefined && durationMs >= 1000 && (
+        <span className="shrink-0 tabular-nums text-fg-faint">{formatDuration(durationMs)}</span>
       )}
     </div>
   );
-}
-
-/** 历史思考块在群聊流式更新时会被父组件反复重渲染；内容未变则跳过 */
-export const ThinkingRow = React.memo(ThinkingRowView);
+});
 
 /**
  * 极简过程折叠行：「已处理 2m 13s · 读取 5 个文件 ›」（去掉贯穿横线，用留白自然过渡到最终回答）
