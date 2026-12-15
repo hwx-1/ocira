@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
-import { ArrowUp, Bot, Folder, FolderPlus, GitBranch, ImagePlus, Loader2, Mic, Monitor, Settings2, ShieldAlert, ShieldCheck, Sparkles, Square, X } from "lucide-react";
+import { ArrowUp, Bot, Folder, FolderPlus, GitBranch, ImagePlus, Loader2, Mic, Monitor, Pencil, Settings2, ShieldAlert, ShieldCheck, Sparkles, Square, X } from "lucide-react";
 import type { BotInfo, ExpertConfig, LocalSkillView, LogicalModel, SandboxMode, TaskModelOption, UsageStats } from "@myagent/protocol-sdk";
-import { MODEL_GROUPS, modelUnavailableReason, taskModelName, taskModelSummary } from "../lib/task-models";
+import { MODEL_GROUPS, modelUnavailableReason, taskModelName } from "../lib/task-models";
 import { usePrefs } from "../hooks/usePrefs";
 import { daemonRpc } from "../lib/daemon-rpc";
 import { t } from "../lib/i18n";
@@ -21,6 +21,10 @@ import { chatColumnMax } from "../lib/layout-column";
 import { ProjectPickerDialog } from "./ProjectPickerDialog";
 import { SummonMenu, TurnBotBadge, TurnSkillBadges } from "./SummonMenu";
 import { MenuItem, Picker } from "./Picker";
+import { ModelBrandIcon } from "./ModelBrandIcon";
+import { PersonalModelEditorModal } from "./PersonalModelEditorModal";
+import { taskModelBrand } from "../lib/model-brand";
+import { isPersonalModelId } from "../lib/personal-model";
 
 export interface PendingAttachment {
   id: string;
@@ -150,6 +154,8 @@ export function Composer(props: ComposerProps) {
   const [projectSaving, setProjectSaving] = useState(false);
   const [summonTrigger, setSummonTrigger] = useState<SummonTriggerMatch | null>(null);
   const [summonIndex, setSummonIndex] = useState(0);
+  /** 正在编辑的自建模型（模型列表里的铅笔按钮） */
+  const [editingPersonal, setEditingPersonal] = useState<{ logicalModelId: string; taskModel?: TaskModelOption } | null>(null);
 
   // 语音输入：订阅录音状态；热键识别结果通过事件注入（别的输入框有焦点时不抢）
   const latest = useRef({ value, onChange });
@@ -774,8 +780,7 @@ export function Composer(props: ComposerProps) {
             <>
               <MenuItem
                 primary="Auto"
-                sub={taskModels === null ? "由执行引擎自动选择"
-                  : !autoAvailable ? autoUnavailable : "优先使用合适的低成本官方模型"}
+                sub={taskModels !== null && !autoAvailable ? autoUnavailable : undefined}
                 disabled={taskModels !== null && !autoAvailable}
                 selected={!modelId}
                 onClick={() => {
@@ -788,13 +793,24 @@ export function Composer(props: ComposerProps) {
                   <div className="mt-1.5 px-2 pt-1.5 pb-1 text-[11px] text-fg-faint">{label}</div>
                   {taskModels.filter((model) => model.source === source).map((model) => {
                     const reason = modelUnavailableReason(model, hasImages);
+                    const personal = isPersonalModelId(model.logicalModelId);
                     return (
                       <MenuItem
                         key={model.id}
+                        icon={<ModelBrandIcon brand={taskModelBrand(model)} size={14} />}
                         primary={taskModelName(model)}
-                        sub={reason ?? taskModelSummary(model)}
+                        // 只保留不可用原因（可操作提示），不再展示描述/入多少出多少的价格文案
+                        sub={reason ?? undefined}
                         selected={model.id === modelId}
                         disabled={Boolean(reason)}
+                        action={personal ? {
+                          icon: <Pencil size={12} />,
+                          title: "编辑模型",
+                          onClick: () => {
+                            setEditingPersonal({ logicalModelId: model.logicalModelId!, taskModel: model });
+                            close();
+                          }
+                        } : undefined}
                         onClick={() => {
                           onModelChange(model.id);
                           close();
@@ -807,8 +823,8 @@ export function Composer(props: ComposerProps) {
               )) : models.map((m) => (
                 <MenuItem
                   key={m.id}
+                  icon={<ModelBrandIcon brand={taskModelBrand({ id: m.id, displayName: m.displayName, actualModelName: m.id, logicalModelId: m.id })} size={14} />}
                   primary={m.displayName}
-                  sub={m.capabilities.join(" · ")}
                   selected={m.id === modelId}
                   onClick={() => {
                     onModelChange(m.id);
@@ -902,6 +918,13 @@ export function Composer(props: ComposerProps) {
         }}
         onConfirm={confirmProjectFolder}
       />
+      {editingPersonal && (
+        <PersonalModelEditorModal
+          logicalModelId={editingPersonal.logicalModelId}
+          taskModel={editingPersonal.taskModel}
+          onClose={() => setEditingPersonal(null)}
+        />
+      )}
     </div>
   );
 }

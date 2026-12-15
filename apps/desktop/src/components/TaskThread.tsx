@@ -58,7 +58,7 @@ import { CopyButton, Markdown } from "./thread/Markdown";
 import { JumpToLatestButton } from "./thread/JumpToLatestButton";
 import { useJumpToLatest } from "../hooks/useJumpToLatest";
 import { PlanChecklist } from "./thread/PlanChecklist";
-import { COMPACTING_LABEL, ProcessSummaryBar, WorkingIndicator } from "./thread/ThreadPrimitives";
+import { COMPACTING_LABEL, ProcessSummaryBar, ThinkingRow, WorkingIndicator } from "./thread/ThreadPrimitives";
 import { MessageEditor } from "./thread/MessageEditor";
 import { WaitingQueueBar } from "./thread/WaitingQueueBar";
 import {
@@ -606,7 +606,8 @@ export function TaskThread(props: TaskThreadProps) {
 
 /**
  * 单轮对话视图（对齐 Claude Code / Codex 的进度呈现）：
- * - 运行中：按时间顺序平铺「思考 → 工具调用 → 正文」，多步骤任务顶部有实时打勾的计划清单，
+ * - 运行中：正在生成的思考过程实时流式铺在对话流里（折叠态也可见），过程明细仍可展开步骤查看，
+ *   多步骤任务顶部有实时打勾的计划清单，
  *   底部固定一行「✻ 正在读取 …/App.tsx… 12s」告诉用户 AI 此刻在做什么、做了多久；
  * - 完成后：过程收起为「已处理 2m 13s · 读取 5 个文件 · 运行 2 条命令 ›」，最终回答以 Markdown 直接呈现；
  * - 待人工审批卡片始终暴露在主对话流中，不被折叠。
@@ -706,6 +707,23 @@ function TurnSection({
     [workNodes, allNodes]
   );
   const allSteps = useMemo(() => workNodes.flatMap((n) => n.steps ?? []), [workNodes]);
+
+  // 运行中把正在生成的思考过程实时铺到对话流里：不再等思考结束、整轮完成才在过程里回看
+  const liveThinking = useMemo(() => {
+    if (isFinished || !runningNode || runningNode.contextCompacting) return null;
+    const steps = runningNode.steps ?? [];
+    for (let i = steps.length - 1; i >= 0; i--) {
+      const step = steps[i];
+      if (step.kind !== "thinking" || !step.text.trim()) continue;
+      return {
+        key: `${runningNode.nodeId}_${i}`,
+        text: step.text,
+        live: step.endedAt === undefined,
+        durationMs: step.endedAt !== undefined ? step.endedAt - step.startedAt : undefined
+      };
+    }
+    return null;
+  }, [isFinished, runningNode]);
 
   // 本轮耗时：节点最早开始 → 最晚结束（首轮在尚无节点时回退 task.createdAt，让计时器立刻生效）
   const timing = useMemo(() => {
@@ -933,6 +951,16 @@ function TurnSection({
 
       {/* 运行中：执行步骤默认收成一行，需要时展开查看 */}
       {!isFinished && processOpen && flow}
+
+      {/* 运行中：展开步骤时思考过程已在过程流里，这里只在折叠态实时铺出正在生成的思考 */}
+      {!isFinished && !processOpen && liveThinking && (
+        <ThinkingRow
+          key={liveThinking.key}
+          text={liveThinking.text}
+          live={liveThinking.live}
+          durationMs={liveThinking.durationMs}
+        />
+      )}
 
       {/* 完成后：执行步骤收成一行摘要，展开查看完整过程与叙事 */}
       {isFinished && hasVisibleProcess && (

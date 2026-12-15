@@ -369,7 +369,6 @@ export function ActivityLog({
                 text={entry.step.text}
                 live={stepLive}
                 durationMs={duration}
-                defaultOpen={false}
               />
             );
           }

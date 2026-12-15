@@ -202,6 +202,10 @@ export interface TaskModelOption {
   capabilities: ModelCapability[];
   priceTier?: ModelPriceTier;
   pricing?: z.infer<typeof ModelPricingSchema>;
+  /** 通道协议类型：界面据此推断模型品牌图标（如 anthropic → Claude） */
+  providerType?: ProviderType;
+  /** 通道基础地址：界面据此推断模型品牌图标（如 api.deepseek.com → DeepSeek） */
+  baseUrl?: string;
   enabled: boolean;
   available: boolean;
   unavailableReason?: string;
@@ -222,6 +226,18 @@ export const AddPersonalModelInputSchema = z.object({
   vision: z.boolean().default(false)
 });
 export type AddPersonalModelInput = z.input<typeof AddPersonalModelInputSchema>;
+
+/** 编辑用户自己添加的模型：API Key 留空表示继续沿用已保存的 Key，避免回显凭据 */
+export const UpdatePersonalModelInputSchema = z.object({
+  logicalModelId: z.string().trim().min(1).max(128),
+  displayName: LogicalModelSchema.shape.displayName.trim().min(1),
+  providerType: z.enum(["openai-compatible", "anthropic", "google"]).default("openai-compatible"),
+  baseUrl: z.string().trim().url(),
+  actualModelName: z.string().trim().min(1).max(256),
+  apiKey: z.string().trim().optional(),
+  vision: z.boolean().default(false)
+});
+export type UpdatePersonalModelInput = z.input<typeof UpdatePersonalModelInputSchema>;
 
 /** 对话消息内容部分：纯文本或图片（dataURL / base64），支持多模态识图 */
 export const ChatContentPartSchema = z.union([

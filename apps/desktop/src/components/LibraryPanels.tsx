@@ -1,6 +1,10 @@
 import React from "react";
 import { Brain, Check, Cpu, Download, Loader2, Package, Pencil, Plus, RefreshCw, Search, Shapes, Trash2, Upload, X, Copy, RotateCcw, Power, ChevronDown, ChevronRight } from "lucide-react";
 import { EXPERT_CAPABILITIES, EXPERT_CAPABILITY_META, EXPERT_DOMAINS, EXPERT_DOMAIN_META, type AddPersonalModelInput, type ExpertCapability, type ExpertConfig, type ExpertDomain, type ExpertInvocationMode, type LogicalModel, type TaskModelOption } from "@myagent/protocol-sdk";
+import { PERSONAL_PROVIDERS, isPersonalModelId, personalPresetOf, type PersonalProviderProtocol, type PersonalProviderPresetId } from "../lib/personal-model";
+import { ModelBrandIcon } from "./ModelBrandIcon";
+import { PersonalModelEditorModal } from "./PersonalModelEditorModal";
+import { taskModelBrand } from "../lib/model-brand";
 import type { BotInfo, MemoryEntry, PluginInfo, ProjectInfo } from "../lib/workspace-types";
 import { baseName } from "../lib/workspace-types";
 import { MODEL_GROUPS, PRICE_TIER_LABEL, isPendingModel, taskModelName, taskModelSummary } from "../lib/task-models";
@@ -454,13 +458,6 @@ export function ExpertsPanel({
   );
 }
 
-const PERSONAL_PROVIDERS = {
-  "openai-compatible": { label: "OpenAI 兼容", url: "https://api.openai.com/v1", protocol: "openai-compatible" },
-  fluxlane: { label: "FluxLane", url: "https://run.fluxlane.ai/v1", protocol: "openai-compatible" },
-  anthropic: { label: "Anthropic", url: "https://api.anthropic.com/v1", protocol: "anthropic" },
-  google: { label: "Google Gemini", url: "https://generativelanguage.googleapis.com/v1beta", protocol: "google" }
-} as const;
-
 export function ModelsPanel({ models, taskModels, onAddPersonal, onLoadRemoteModels, onToggle, onClose, onRefresh }: PanelProps & {
   models: LogicalModel[];
   taskModels: TaskModelOption[] | null;
@@ -478,6 +475,8 @@ export function ModelsPanel({ models, taskModels, onAddPersonal, onLoadRemoteMod
   const [busy, setBusy] = React.useState<string | null>(null);
   const [error, setError] = React.useState<string | null>(null);
   const [success, setSuccess] = React.useState<string | null>(null);
+  /** 正在编辑的自建模型（列表里的「编辑」按钮） */
+  const [editing, setEditing] = React.useState<{ logicalModelId: string; taskModel?: TaskModelOption } | null>(null);
 
   const loadModels = async () => {
     if (busy) return;
@@ -570,9 +569,8 @@ export function ModelsPanel({ models, taskModels, onAddPersonal, onLoadRemoteMod
                       onChange={(e) => setDraft({ ...draft, displayName: e.target.value })} />
                   </label>
                   <label className="grid min-w-0 gap-1 text-xs text-fg-muted">供应商或协议
-                    <select className={INPUT} value={draft.baseUrl.replace(/\/+$/, "") === PERSONAL_PROVIDERS.fluxlane.url
-                      && draft.providerType === "openai-compatible" ? "fluxlane" : draft.providerType} onChange={(e) => {
-                      const preset = PERSONAL_PROVIDERS[e.target.value as keyof typeof PERSONAL_PROVIDERS];
+                    <select className={INPUT} value={personalPresetOf(draft.providerType, draft.baseUrl)} onChange={(e) => {
+                      const preset = PERSONAL_PROVIDERS[e.target.value as PersonalProviderPresetId];
                       setDraft({ ...draft, providerType: preset.protocol, baseUrl: preset.url });
                       setRemoteModels(null);
                     }}>
@@ -633,24 +631,38 @@ export function ModelsPanel({ models, taskModels, onAddPersonal, onLoadRemoteMod
                 </div>
               </form>
             )}
-            {taskModels.filter((model) => model.source === source).map((model) => (
-              <div className="flex items-center justify-between gap-2.5 border-t border-line py-2.5" key={model.id}>
-                <div className="min-w-0 break-words">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <strong className="font-code text-[13px] text-fg">{taskModelName(model)}</strong>
-                    {model.priceTier && <span className={CHIP_GRAY}>{PRICE_TIER_LABEL[model.priceTier]}</span>}
-                    {isPendingModel(model) && <span className={CHIP_AMBER}>待激活</span>}
+            {taskModels.filter((model) => model.source === source).map((model) => {
+              const personal = isPersonalModelId(model.logicalModelId);
+              const meta = model.unavailableReason ?? taskModelSummary(model);
+              return (
+                <div className="flex items-center justify-between gap-2.5 border-t border-line py-2.5" key={model.id}>
+                  <div className="min-w-0 break-words">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <ModelBrandIcon brand={taskModelBrand(model)} size={14} />
+                      <strong className="font-code text-[13px] text-fg">{taskModelName(model)}</strong>
+                      {model.priceTier && <span className={CHIP_GRAY}>{PRICE_TIER_LABEL[model.priceTier]}</span>}
+                      {isPendingModel(model) && <span className={CHIP_AMBER}>待激活</span>}
+                    </div>
+                    {meta && <div className="text-[11px] text-fg-faint">{meta}</div>}
                   </div>
-                  <div className="text-[11px] text-fg-faint">{model.unavailableReason ?? taskModelSummary(model)}</div>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    {personal && (
+                      <button type="button" className={BTN} disabled={busy !== null}
+                        aria-label={`编辑 ${taskModelName(model)}`}
+                        onClick={() => { setEditing({ logicalModelId: model.logicalModelId!, taskModel: model }); setError(null); setSuccess(null); }}>
+                        <Pencil size={12} /> 编辑
+                      </button>
+                    )}
+                    {!isPendingModel(model) && (
+                      <button type="button" className={BTN} disabled={busy !== null} onClick={() => void toggle(model)}
+                        aria-label={`${model.enabled ? "停用" : "启用"} ${taskModelName(model)}`}>
+                        {model.enabled ? "停用" : "启用"}
+                      </button>
+                    )}
+                  </div>
                 </div>
-                {!isPendingModel(model) && (
-                  <button type="button" className={BTN} disabled={busy !== null} onClick={() => void toggle(model)}
-                    aria-label={`${model.enabled ? "停用" : "启用"} ${taskModelName(model)}`}>
-                    {model.enabled ? "停用" : "启用"}
-                  </button>
-                )}
-              </div>
-            ))}
+              );
+            })}
             {!taskModels.some((model) => model.source === source) && (source !== "byok" || !adding) && (
               <p className="m-0 mt-2 text-xs text-fg-muted">
                 {source === "official"
@@ -662,6 +674,14 @@ export function ModelsPanel({ models, taskModels, onAddPersonal, onLoadRemoteMod
             )}
           </section>
         ))}
+        {editing && (
+          <PersonalModelEditorModal
+            logicalModelId={editing.logicalModelId}
+            taskModel={editing.taskModel}
+            onClose={() => setEditing(null)}
+            onSaved={(input) => setSuccess(`${input.displayName} 已更新。`)}
+          />
+        )}
       </ModalShell>
     );
   }

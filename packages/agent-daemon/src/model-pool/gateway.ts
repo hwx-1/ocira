@@ -19,6 +19,7 @@ import { zodToJsonSchema } from "zod-to-json-schema";
 import { compactContext, ContextSummaryError } from "./context-compaction.js";
 import {
   AddPersonalModelInputSchema,
+  UpdatePersonalModelInputSchema,
   buildLocalModelIds,
   CreateEndpointInputSchema,
   CreateLogicalModelInputSchema,
@@ -278,6 +279,8 @@ export class ModelPoolGateway {
         // 官方云条目用云网关价格档；自带 Key 的内置模型沿用目录里的价格档（仅展示，不影响 Auto）
         priceTier: source === "official" ? cloud?.price_tier : model.priceTier,
         pricing: source === "official" ? cloud?.pricing : undefined,
+        providerType: ep.providerType,
+        baseUrl: ep.baseUrl,
         enabled: ep.enabled, available: !unavailableReason, unavailableReason
       });
     }
@@ -383,19 +386,8 @@ export class ModelPoolGateway {
     };
   }
 
-  public async addPersonalModel(rawInput: unknown): Promise<ModelPoolSnapshot> {
-    const input = AddPersonalModelInputSchema.parse(rawInput);
-    const url = new URL(input.baseUrl);
-    if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
-      throw new Error("请输入 HTTP(S) 基础地址，凭证请填写在 API Key 字段");
-    }
-    const logicalId = `personal-${randomUUID()}`;
-    const ep: ProviderEndpoint = {
-      endpointId: `ep-${logicalId}`, logicalModelId: logicalId,
-      providerType: input.providerType, baseUrl: input.baseUrl.replace(/\/+$/, ""),
-      actualModelName: input.actualModelName, apiKey: input.apiKey, enabled: true, weight: 10,
-      consecutiveFailures: 0, circuitOpenUntil: 0
-    };
+  /** 自带 Key 模型的连通性探针：结构化输出 + 流式工具调用（+ 可选视觉），三项都要过 */
+  private async probePersonalModel(ep: ProviderEndpoint, vision: boolean): Promise<void> {
     const model = this.createLanguageModel(ep);
     const abortSignal = AbortSignal.timeout(35_000);
     try {
@@ -421,7 +413,7 @@ export class ModelPoolGateway {
     } catch {
       throw new Error("流式工具调用测试失败，请选择支持 Agent 工具调用的模型");
     }
-    if (input.vision) {
+    if (vision) {
       try {
         await generateText({
           model, maxRetries: 0, abortSignal,
@@ -436,8 +428,29 @@ export class ModelPoolGateway {
         throw new Error("图片输入测试失败，请检查模型的视觉能力");
       }
     }
+  }
+
+  private personalCapabilities(vision: boolean): ModelCapability[] {
     const capabilities: ModelCapability[] = ["coding", "reasoning", "tool_use", "structured_output"];
-    if (input.vision) capabilities.push("vision");
+    if (vision) capabilities.push("vision");
+    return capabilities;
+  }
+
+  public async addPersonalModel(rawInput: unknown): Promise<ModelPoolSnapshot> {
+    const input = AddPersonalModelInputSchema.parse(rawInput);
+    const url = new URL(input.baseUrl);
+    if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
+      throw new Error("请输入 HTTP(S) 基础地址，凭证请填写在 API Key 字段");
+    }
+    const logicalId = `personal-${randomUUID()}`;
+    const ep: ProviderEndpoint = {
+      endpointId: `ep-${logicalId}`, logicalModelId: logicalId,
+      providerType: input.providerType, baseUrl: input.baseUrl.replace(/\/+$/, ""),
+      actualModelName: input.actualModelName, apiKey: input.apiKey, enabled: true, weight: 10,
+      consecutiveFailures: 0, circuitOpenUntil: 0
+    };
+    await this.probePersonalModel(ep, input.vision);
+    const capabilities = this.personalCapabilities(input.vision);
     const logical: LogicalModel = {
       id: logicalId, displayName: input.displayName, capabilities, fallbackIds: [], contextWindow: 128_000
     };
@@ -448,6 +461,54 @@ export class ModelPoolGateway {
       endpoint_id: ep.endpointId, logical_model_id: logicalId, provider_type: ep.providerType,
       base_url: ep.baseUrl ?? null, actual_model_name: ep.actualModelName, api_key: ep.apiKey,
       weight: ep.weight, enabled: 1, extra_config: null
+    });
+    this.registerLogicalModel(logical);
+    this.registerEndpoint(ep);
+    return this.getSnapshot();
+  }
+
+  /** 编辑用户自己添加的模型：改完重新探针验证，通过后原位更新（ID/通道不变，历史用量归底保留） */
+  public async updatePersonalModel(rawInput: unknown): Promise<ModelPoolSnapshot> {
+    const input = UpdatePersonalModelInputSchema.parse(rawInput);
+    const logicalId = input.logicalModelId;
+    if (!logicalId.startsWith("personal-")) {
+      throw new Error("只能编辑自己添加的模型");
+    }
+    const existingLogical = this.logicalModels.get(logicalId);
+    const existingEp = this.endpoints.find((ep) => ep.logicalModelId === logicalId);
+    if (!existingLogical || !existingEp) throw new Error("模型不存在或已删除，请刷新后重试");
+
+    const url = new URL(input.baseUrl);
+    if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
+      throw new Error("请输入 HTTP(S) 基础地址，凭证请填写在 API Key 字段");
+    }
+    const nextKey = input.apiKey?.trim() || existingEp.apiKey;
+    if (!nextKey) throw new Error("请填写 API Key");
+    const ep: ProviderEndpoint = {
+      ...existingEp,
+      providerType: input.providerType,
+      baseUrl: input.baseUrl.replace(/\/+$/, ""),
+      actualModelName: input.actualModelName,
+      apiKey: nextKey,
+      // 修改配置后重置熔断状态，避免旧的失败计数挡住新配置
+      consecutiveFailures: 0,
+      circuitOpenUntil: 0
+    };
+    await this.probePersonalModel(ep, input.vision);
+    const capabilities = this.personalCapabilities(input.vision);
+    const logical: LogicalModel = {
+      ...existingLogical,
+      displayName: input.displayName,
+      capabilities,
+      contextWindow: existingLogical.contextWindow
+    };
+    daemonDb.saveModelWithEndpoint({
+      id: logicalId, display_name: logical.displayName, capabilities: JSON.stringify(capabilities),
+      context_window: logical.contextWindow, fallback_ids: JSON.stringify(logical.fallbackIds ?? [])
+    }, {
+      endpoint_id: ep.endpointId, logical_model_id: logicalId, provider_type: ep.providerType,
+      base_url: ep.baseUrl ?? null, actual_model_name: ep.actualModelName, api_key: ep.apiKey,
+      weight: ep.weight, enabled: ep.enabled ? 1 : 0, extra_config: ep.extraConfig ? JSON.stringify(ep.extraConfig) : null
     });
     this.registerLogicalModel(logical);
     this.registerEndpoint(ep);

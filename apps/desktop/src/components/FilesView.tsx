@@ -3,7 +3,7 @@ import { Settings2, ShieldAlert, Sparkles } from "lucide-react";
 import type { GitStatusResult, LogicalModel, TaskModelOption } from "@myagent/protocol-sdk";
 import { daemonRpc } from "../lib/daemon-rpc";
 import { currentTheme, languageLabel, languageOf, moveModel, releaseModel, type EditorTheme } from "../lib/monaco-setup";
-import { MODEL_GROUPS, modelUnavailableReason, taskModelName, taskModelSummary } from "../lib/task-models";
+import { MODEL_GROUPS, modelUnavailableReason, taskModelName } from "../lib/task-models";
 import { buildEditPrompt, EDITOR_MODEL_STORAGE_KEY, type EditorSelection } from "../lib/editor-ai";
 import { useShortcuts } from "../lib/shortcuts";
 import { loadPrefs } from "../lib/prefs";
@@ -27,6 +27,8 @@ import { AiRewritePanel } from "./editor/AiRewritePanel";
 import { QuickOpen } from "./editor/QuickOpen";
 import { ProposalReview } from "./editor/ProposalReview";
 import { MenuItem, Picker } from "./Picker";
+import { ModelBrandIcon } from "./ModelBrandIcon";
+import { taskModelBrand } from "../lib/model-brand";
 
 const SIDEBAR_WIDTH_KEY = "myagent.editor.sidebarWidth";
 
@@ -687,7 +689,6 @@ export function FilesView({
         <>
           <MenuItem
             primary="Auto"
-            sub={taskModels === null ? "由执行引擎自动选择" : "优先使用合适的低成本官方模型"}
             selected={!aiModelId}
             onClick={() => {
               pickAiModel("");
@@ -705,8 +706,10 @@ export function FilesView({
                       return (
                         <MenuItem
                           key={m.id}
+                          icon={<ModelBrandIcon brand={taskModelBrand(m)} size={14} />}
                           primary={taskModelName(m)}
-                          sub={reason ?? taskModelSummary(m)}
+                          // 不再展示能力/价格描述，仅保留不可用原因
+                          sub={reason ?? undefined}
                           selected={m.id === aiModelId}
                           disabled={Boolean(reason)}
                           onClick={() => {
@@ -722,8 +725,8 @@ export function FilesView({
             : models.map((m) => (
                 <MenuItem
                   key={m.id}
+                  icon={<ModelBrandIcon brand={taskModelBrand({ id: m.id, displayName: m.displayName, actualModelName: m.id, logicalModelId: m.id })} size={14} />}
                   primary={m.displayName}
-                  sub={m.capabilities.join(" · ")}
                   selected={m.id === aiModelId}
                   onClick={() => {
                     pickAiModel(m.id);

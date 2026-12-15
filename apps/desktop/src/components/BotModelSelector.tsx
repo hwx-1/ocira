@@ -4,14 +4,10 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
-  Cloud,
-  Cpu,
-  KeyRound,
   Loader2,
+  Pencil,
   RefreshCw,
-  Search,
-  Sparkles,
-  Terminal
+  Search
 } from "lucide-react";
 import type {
   LocalAgentInfo,
@@ -24,6 +20,12 @@ import type {
 import { daemonRpc } from "../lib/daemon-rpc";
 import { buildPendingLocal, localModelChoices, poolChoicesForBot, type PendingLocalSelection } from "../lib/local-model-selection";
 import { useI18n } from "../lib/i18n";
+import { MODEL_BRAND_LABEL, MODEL_BRAND_ORDER, modelBrandOf, type ModelBrandId } from "../lib/model-brand";
+import { isPersonalModelId } from "../lib/personal-model";
+import { ProviderBrandIcon } from "./ModelBrandIcon";
+import { PersonalModelEditorModal } from "./PersonalModelEditorModal";
+
+export { ProviderBrandIcon } from "./ModelBrandIcon";
 
 export type ReasoningEffort = "default" | "minimal" | "low" | "medium" | "high";
 
@@ -57,9 +59,12 @@ interface ProviderGroup {
   id: string;
   label: string;
   labelEn: string;
+  /** 图标：缺省用 id；品牌分组用品牌 id 展示对应公司标识 */
+  iconId?: string;
   badge?: string;
   badgeTone?: "green" | "amber" | "muted";
   kind: "local" | "byok" | "cloud";
+  brand?: ModelBrandId;
   agent?: LocalAgentInfo;
   items: ModelEntry[];
 }
@@ -72,6 +77,9 @@ interface ModelEntry {
   tag?: string;
   tagTone?: "green" | "amber" | "muted";
   disabled?: boolean;
+  brand?: ModelBrandId;
+  /** 自己添加的模型（personal-*）：支持编辑配置 */
+  personalModelId?: string;
   localAgent?: LocalAgentInfo;
   localModel?: LocalDiscoveredModel;
   imported?: boolean;
@@ -84,123 +92,6 @@ const EFFORT_OPTIONS: Array<{ id: ReasoningEffort; zh: string; en: string }> = [
   { id: "medium", zh: "Medium", en: "Medium" },
   { id: "high", zh: "High", en: "High" }
 ];
-
-/** 简洁 Crisp 厂商 SVG 标识（对齐 Orca 左侧引擎图标栏） */
-export function ProviderBrandIcon({ id, size = 16 }: { id: string; size?: number }) {
-  if (id === "codex") {
-    return (
-      <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true">
-        <path
-          d="M12 2.75a4.6 4.6 0 0 1 4.1 2.52 4.6 4.6 0 0 1 3.74 6.23 4.6 4.6 0 0 1-1.92 6.95 4.6 4.6 0 0 1-5.92 2.8 4.6 4.6 0 0 1-4.1-2.52 4.6 4.6 0 0 1-3.74-6.23 4.6 4.6 0 0 1 1.92-6.95A4.6 4.6 0 0 1 12 2.75Z"
-          stroke="currentColor"
-          strokeWidth="1.75"
-        />
-        <circle cx="12" cy="12" r="2.75" stroke="currentColor" strokeWidth="1.75" />
-      </svg>
-    );
-  }
-  if (id === "claude-code") {
-    return (
-      <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true" className="text-[#D97757]">
-        <path
-          d="M12 2.5v19M4.2 7.2l15.6 9.6M19.8 7.2L4.2 16.8M7.5 3.6l9 16.8M16.5 3.6l-9 16.8"
-          stroke="currentColor"
-          strokeWidth="2"
-          strokeLinecap="round"
-        />
-      </svg>
-    );
-  }
-  if (id === "gemini-cli") {
-    return (
-      <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true" className="text-[#3B82F6]">
-        <path
-          d="M12 2.5C12.8 8.2 15.8 11.2 21.5 12c-5.7.8-8.7 3.8-9.5 9.5-.8-5.7-3.8-8.7-9.5-9.5 5.7-.8 8.7-3.8 9.5-9.5Z"
-          fill="currentColor"
-        />
-      </svg>
-    );
-  }
-  if (id === "ollama") {
-    return (
-      <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true" className="text-fg">
-        <path d="M7.5 8.5V4.8c0-.8 1-.9 1.5-.3l2 2.3h2l2-2.3c.5-.6 1.5-.5 1.5.3v3.7a6 6 0 0 1 1.5 4c0 3.6-2.7 6.5-6 6.5s-6-2.9-6-6.5a6 6 0 0 1 1.5-4Z" stroke="currentColor" strokeWidth="1.75" strokeLinejoin="round" />
-        <circle cx="9.8" cy="12.2" r="1" fill="currentColor" />
-        <circle cx="14.2" cy="12.2" r="1" fill="currentColor" />
-      </svg>
-    );
-  }
-  if (id === "lm-studio") {
-    return <Cpu size={size} strokeWidth={1.8} className="text-fg" />;
-  }
-  if (id === "antigravity") {
-    return (
-      <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true">
-        <defs>
-          <linearGradient id="agy-grad" x1="4" y1="20" x2="20" y2="4" gradientUnits="userSpaceOnUse">
-            <stop offset="0%" stopColor="#4285F4" />
-            <stop offset="55%" stopColor="#3B82F6" />
-            <stop offset="100%" stopColor="#34A853" />
-          </linearGradient>
-        </defs>
-        <path
-          d="M12 3L4.2 20.2h3.15l1.75-4h5.8l1.75 4h3.15L12 3Zm-1.65 10.4L12 9.2l1.65 4.2h-3.3Z"
-          fill="url(#agy-grad)"
-        />
-      </svg>
-    );
-  }
-  if (id === "cursor") {
-    return (
-      <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true" className="text-fg">
-        <path d="M12 2.5L20.5 7.25v9.5L12 21.5 3.5 16.75v-9.5L12 2.5Z" stroke="currentColor" strokeWidth="1.7" strokeLinejoin="round" />
-        <path d="M12 2.5v9.5m0 0l8.5-4.75M12 12L3.5 7.25m8.5 4.75v9.5" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round" />
-        <path d="M12 7.2l4.5 2.55-4.5 6.85-4.5-6.85L12 7.2Z" fill="currentColor" opacity="0.85" />
-      </svg>
-    );
-  }
-  if (id === "trae") {
-    return (
-      <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true" className="text-[#10B981]">
-        <rect x="3.5" y="4" width="17" height="16" rx="4" stroke="currentColor" strokeWidth="1.8" />
-        <path d="M7.5 8.8h9M12 8.8v7.2" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" />
-      </svg>
-    );
-  }
-  if (id === "doubao") {
-    return (
-      <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true" className="text-[#2563EB]">
-        <path
-          d="M12 3.2c4.8 0 8.5 3.5 8.5 8.1 0 4.5-3.4 8-8.1 8.4-.9.1-1.9.9-2.8 1.5-.3.2-.7 0-.6-.4l.3-1.4C5.8 18.4 3.5 15.2 3.5 11.3 3.5 6.7 7.2 3.2 12 3.2Z"
-          stroke="currentColor"
-          strokeWidth="1.8"
-          fill="currentColor"
-          fillOpacity="0.12"
-        />
-        <circle cx="9.2" cy="11" r="1.2" fill="currentColor" />
-        <circle cx="14.8" cy="11" r="1.2" fill="currentColor" />
-      </svg>
-    );
-  }
-  if (id === "kimi-cli") {
-    return (
-      <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true" className="text-fg">
-        <circle cx="12" cy="12" r="9" stroke="currentColor" strokeWidth="1.75" />
-        <path d="M9 7.5v9M15.5 7.5L10 12l5.5 4.5" stroke="currentColor" strokeWidth="1.85" strokeLinecap="round" strokeLinejoin="round" />
-      </svg>
-    );
-  }
-  if (id === "openclaw" || id === "opencode") {
-    return <Terminal size={size} strokeWidth={1.8} className="text-fg" />;
-  }
-  if (id === "byok") {
-    return <KeyRound size={size - 1} strokeWidth={1.8} className="text-fg-muted" />;
-  }
-  if (id === "cloud") {
-    return <Cloud size={size} strokeWidth={1.8} className="text-[#3B82F6]" />;
-  }
-  return <Sparkles size={size - 1} strokeWidth={1.8} className="text-fg-muted" />;
-}
 
 /** 轻量级前端缓存，避免多个 BotModelSelector 实例重复触发 local.scanAgents */
 let cachedLocalScan: { data: LocalScanResult; at: number } | null = null;
@@ -248,6 +139,8 @@ export function BotModelSelector({
   const [scanning, setScanning] = useState(false);
   const [importingKey, setImportingKey] = useState<string | null>(null);
   const [importError, setImportError] = useState<string | null>(null);
+  /** 正在编辑的自建模型（点击列表里的铅笔按钮打开） */
+  const [editingPersonal, setEditingPersonal] = useState<{ logicalModelId: string; taskModel?: TaskModelOption } | null>(null);
 
   const triggerRef = useRef<HTMLButtonElement>(null);
   const popoverRef = useRef<HTMLDivElement>(null);
@@ -391,8 +284,8 @@ export function BotModelSelector({
       });
     }
 
-    // 自带 Key / 已接入的其它模型
-    const byokItems: ModelEntry[] = [];
+    // 自带 Key / 已接入的其它模型：按品牌（公司）分组，图标栏展示对应公司标识
+    const byokByBrand = new Map<ModelBrandId, ModelEntry[]>();
     const cloudItems: ModelEntry[] = [];
 
     for (const m of models) {
@@ -402,43 +295,57 @@ export function BotModelSelector({
       if (!taskModels && m.id.startsWith("local-")) continue;
       const isCloud = m.id.startsWith("cloud-") || options?.some((o) => o.source === "official");
       const available = options ? options.some((o) => o.enabled && o.available) : true;
+      const primary = options?.[0];
+      const brand = modelBrandOf({
+        providerType: primary?.providerType,
+        baseUrl: primary?.baseUrl,
+        actualModelName: primary?.actualModelName,
+        logicalModelId: m.id,
+        displayName: m.displayName
+      });
 
       if (isCloud) {
         cloudItems.push({
           key: `cloud:${m.id}`,
           logicalModelId: m.id,
           label: m.displayName,
-          sub: m.priceTier === "premium" ? (isEn ? "Premium cloud model" : "旗舰 · 官方云通道") : (isEn ? "Official cloud model" : "官方云通道"),
-          tag: m.priceTier === "free" ? (isEn ? "Free" : "免费") : (isEn ? "Cloud" : "云端"),
-          tagTone: m.priceTier === "free" ? "green" : "amber",
+          brand,
+          // 描述与价格文案不展示：列表只保留图标 + 名称，不可用时才提示原因
+          sub: available ? undefined : primary?.unavailableReason,
           disabled: !available
         });
       } else {
-        byokItems.push({
+        const entry: ModelEntry = {
           key: `byok:${m.id}`,
           logicalModelId: m.id,
           label: m.displayName.replace(/\s*[（(][^）)]*[）)]\s*$/, ""),
-          sub: available ? m.description || m.id : options?.[0]?.unavailableReason,
-          tag: available ? (isEn ? "Ready" : "可用") : (isEn ? "Unavailable" : "不可用"),
-          tagTone: available ? "green" : "muted",
-          disabled: !available
-        });
+          brand,
+          sub: available ? undefined : primary?.unavailableReason,
+          disabled: !available,
+          personalModelId: isPersonalModelId(m.id) ? m.id : undefined
+        };
+        const list = byokByBrand.get(brand);
+        if (list) list.push(entry);
+        else byokByBrand.set(brand, [entry]);
       }
     }
 
-    // 可用通道排在前面
-    byokItems.sort((a, b) => Number(Boolean(a.disabled)) - Number(Boolean(b.disabled)));
-
-    if (byokItems.length > 0) {
-      const readyCount = byokItems.filter((i) => !i.disabled).length;
+    for (const brand of MODEL_BRAND_ORDER) {
+      const items = byokByBrand.get(brand);
+      if (!items || items.length === 0) continue;
+      // 可用通道排在前面
+      items.sort((a, b) => Number(Boolean(a.disabled)) - Number(Boolean(b.disabled)));
+      const readyCount = items.filter((i) => !i.disabled).length;
       result.push({
-        id: "byok",
-        label: "API Key 模型",
-        labelEn: "API Key Models",
+        id: `byok:${brand}`,
+        iconId: brand,
+        brand,
+        label: MODEL_BRAND_LABEL[brand].zh,
+        labelEn: MODEL_BRAND_LABEL[brand].en,
         badge: readyCount > 0 ? (isEn ? `${readyCount} ready` : `${readyCount} 个可用`) : (isEn ? "Needs Key" : "待配置"),
         badgeTone: readyCount > 0 ? "green" : "muted",
         kind: "byok",
-        items: byokItems
+        items
       });
     }
 
@@ -556,7 +463,7 @@ export function BotModelSelector({
       const found = g.items.find((i) => i.logicalModelId === value);
       if (found) {
         return {
-          providerId: g.id,
+          providerId: g.iconId ?? g.id,
           label: found.label,
           isDefault: false
         };
@@ -571,12 +478,21 @@ export function BotModelSelector({
         isDefault: false
       };
     }
+    const primary = taskModelByLogical.get(value)?.[0];
     return {
-      providerId: value.startsWith("cloud-") ? "cloud" : "byok",
+      providerId: value.startsWith("cloud-")
+        ? "cloud"
+        : modelBrandOf({
+          providerType: primary?.providerType,
+          baseUrl: primary?.baseUrl,
+          actualModelName: primary?.actualModelName,
+          logicalModelId: value,
+          displayName: model?.displayName
+        }),
       label: model ? model.displayName.replace(/\s*[（(][^）)]*[）)]\s*$/, "") : value,
       isDefault: false
     };
-  }, [pendingLocal, value, groups, models, localScan, isEn]);
+  }, [pendingLocal, value, groups, models, localScan, taskModelByLogical, isEn]);
 
   const handleSelectItem = async (item: ModelEntry) => {
     if (item.disabled || importingKey) return;
@@ -687,7 +603,7 @@ export function BotModelSelector({
                       selected ? "bg-active font-medium text-fg" : "text-fg hover:bg-hover/70"
                     }`}
                   >
-                    <ProviderBrandIcon id={group.id} size={15} />
+                    <ProviderBrandIcon id={group.iconId ?? group.id} size={15} />
                     <span className="min-w-0 flex-1">
                       <span className="block truncate text-[12.5px]">{item.label}</span>
                       <span className="block truncate text-[10.5px] text-fg-faint">
@@ -733,7 +649,7 @@ export function BotModelSelector({
                       : "text-fg-muted hover:bg-hover/70 hover:text-fg"
                   }`}
                 >
-                  <ProviderBrandIcon id={g.id} size={17} />
+                  <ProviderBrandIcon id={g.iconId ?? g.id} size={17} />
                   {g.kind === "local" && (
                     <span
                       className={`absolute right-1.5 bottom-1.5 h-1.5 w-1.5 rounded-full ring-1 ring-surface ${
@@ -789,18 +705,16 @@ export function BotModelSelector({
                     <div className="space-y-0.5">
                       {visibleItems.map((item) => {
                         const selected = value === item.logicalModelId;
-                        return (
-                          <button
-                            key={item.key}
-                            type="button"
-                            disabled={item.disabled || Boolean(importingKey)}
-                            onClick={() => void handleSelectItem(item)}
-                            className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
-                              selected
-                                ? "bg-active font-medium text-fg"
-                                : "text-fg hover:bg-hover/75"
-                            }`}
-                          >
+                        const rowClass = `flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
+                          selected
+                            ? "bg-active font-medium text-fg"
+                            : "text-fg hover:bg-hover/75"
+                        }`;
+                        const rowBody = (
+                          <>
+                            {item.brand && (
+                              <ProviderBrandIcon id={item.brand} size={14} />
+                            )}
                             <span className="min-w-0 flex-1">
                               <span className="block truncate text-[12.5px] leading-snug">{item.label}</span>
                               {item.sub && (
@@ -822,7 +736,47 @@ export function BotModelSelector({
                                 {item.tag}
                               </span>
                             ) : null}
-                          </button>
+                          </>
+                        );
+                        const selectClass = item.personalModelId ? `${rowClass} min-w-0 flex-1` : rowClass;
+                        if (!item.personalModelId) {
+                          return (
+                            <button
+                              key={item.key}
+                              type="button"
+                              disabled={item.disabled || Boolean(importingKey)}
+                              onClick={() => void handleSelectItem(item)}
+                              className={selectClass}
+                            >
+                              {rowBody}
+                            </button>
+                          );
+                        }
+                        return (
+                          <div key={item.key} className="flex items-center gap-0.5">
+                            <button
+                              type="button"
+                              disabled={item.disabled || Boolean(importingKey)}
+                              onClick={() => void handleSelectItem(item)}
+                              className={selectClass}
+                            >
+                              {rowBody}
+                            </button>
+                            <button
+                              type="button"
+                              title={isEn ? "Edit model" : "编辑模型"}
+                              aria-label={isEn ? `Edit ${item.label}` : `编辑 ${item.label}`}
+                              disabled={Boolean(importingKey)}
+                              onClick={() => {
+                                const taskModel = taskModels?.find((m) => m.logicalModelId === item.personalModelId);
+                                setEditingPersonal({ logicalModelId: item.personalModelId!, taskModel });
+                                setOpen(false);
+                              }}
+                              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-fg-faint hover:bg-hover hover:text-fg disabled:opacity-45"
+                            >
+                              <Pencil size={12} />
+                            </button>
+                          </div>
                         );
                       })}
                       {hiddenCount > 0 && (
@@ -918,6 +872,13 @@ export function BotModelSelector({
         <ChevronDown size={13} className={`shrink-0 text-fg-faint transition-transform ${open ? "rotate-180" : ""}`} />
       </button>
       {popoverNode}
+      {editingPersonal && (
+        <PersonalModelEditorModal
+          logicalModelId={editingPersonal.logicalModelId}
+          taskModel={editingPersonal.taskModel}
+          onClose={() => setEditingPersonal(null)}
+        />
+      )}
     </>
   );
 }

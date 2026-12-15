@@ -2424,6 +2424,10 @@ export class DaemonControlHub {
             const snap = await modelPool.addPersonalModel(params);
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: snap }));
             this.broadcast({ type: "models.updated" });
+          } else if (method === "models.updatePersonal") {
+            const snap = await modelPool.updatePersonalModel(params);
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: snap }));
+            this.broadcast({ type: "models.updated" });
           } else if (method === "models.addEndpoint") {
             const snap = modelPool.addAndPersistEndpoint(params);
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: snap }));

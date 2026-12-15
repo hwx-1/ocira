@@ -66,16 +66,18 @@ interface MenuItemProps {
   primary: string;
   sub?: string;
   icon?: React.ReactNode;
+  /** 行尾附加操作（如自建模型的「编辑」）；不会触发选中 */
+  action?: { icon: React.ReactNode; title: string; onClick: () => void; disabled?: boolean };
 }
 
-export function MenuItem({ selected, disabled, onClick, primary, sub, icon }: MenuItemProps) {
-  return (
+export function MenuItem({ selected, disabled, onClick, primary, sub, icon, action }: MenuItemProps) {
+  const row = (
     <button
       type="button"
       disabled={disabled}
       aria-pressed={selected}
       onClick={onClick}
-      className={`flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[12.5px] text-fg disabled:cursor-default disabled:opacity-60 ${
+      className={`flex min-w-0 flex-1 items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[12.5px] text-fg disabled:cursor-default disabled:opacity-60 ${
         selected ? "bg-active" : "hover:bg-hover"
       }`}
     >
@@ -85,5 +87,21 @@ export function MenuItem({ selected, disabled, onClick, primary, sub, icon }: Me
         {sub && <span className="block truncate text-[11px] text-fg-faint">{sub}</span>}
       </span>
     </button>
+  );
+  if (!action) return row;
+  return (
+    <div className="flex items-center gap-0.5">
+      {row}
+      <button
+        type="button"
+        title={action.title}
+        aria-label={action.title}
+        disabled={action.disabled}
+        onClick={action.onClick}
+        className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-fg-faint hover:bg-hover hover:text-fg disabled:opacity-45"
+      >
+        {action.icon}
+      </button>
+    </div>
   );
 }

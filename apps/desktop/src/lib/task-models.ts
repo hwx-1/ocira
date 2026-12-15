@@ -29,15 +29,12 @@ export function taskModelName(model: TaskModelOption) {
   return model.upstreamModelIds?.length ? model.upstreamModelIds.join(" / ") : model.actualModelName;
 }
 
-export function taskModelSummary(model: TaskModelOption) {
-  const features: string[] = [];
-  if (model.displayName !== taskModelName(model)) features.push(model.displayName);
-  features.push(model.capabilities.includes("vision") ? "支持图片" : "文本");
-  if (model.pricing) {
-    const { input_per_1k: input, output_per_1k: output } = model.pricing;
-    features.push(input === 0 && output === 0 ? "免费" : `入 ${input} / 出 ${output} 点/千 token`);
-  } else if (model.priceTier) {
-    features.push(PRICE_TIER_LABEL[model.priceTier]);
-  }
-  return features.join("，");
+/**
+ * 模型条目的副标题：不再输出「支持图片 / 文本 / 免费 / 入 x 出 y 点/千 token」这类描述与价格文案，
+ * 只在展示名与型号不同的时候补一个别名（选择器以品牌图标 + 名称为主）。
+ */
+export function taskModelSummary(model: TaskModelOption): string {
+  if (isPendingModel(model)) return "";
+  const name = taskModelName(model);
+  return model.displayName && model.displayName !== name ? model.displayName : "";
 }

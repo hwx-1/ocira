@@ -72,6 +72,7 @@ export const RpcRequestSchema = z.object({
     "experts.route",
     "models.snapshot",
     "models.addPersonal",
+    "models.updatePersonal",
     "models.addEndpoint",
     "models.toggleEndpoint",
     "models.deleteEndpoint",

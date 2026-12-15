@@ -4,7 +4,7 @@
  * 其余 WebSocket（如 Vite HMR）原样放行。不参与生产构建入口。
  */
 
-import type { ChatMessageView, CloudSyncStatus, ExpertConfig, TaskModelChoice, TaskModelOption } from "@myagent/protocol-sdk";
+import type { ChatMessageView, CloudSyncStatus, EndpointStatusView, ExpertConfig, ModelPoolSnapshot, ProviderType, TaskModelChoice, TaskModelOption } from "@myagent/protocol-sdk";
 import {
   buildLocalModelIds,
   DEFAULT_ENGINE_SETTINGS,
@@ -232,7 +232,7 @@ const taskModels: TaskModelOption[] = [
     pricing: { input_per_1k: 2, output_per_1k: 8 } }
 ];
 
-const snapshot = {
+const snapshot: ModelPoolSnapshot = {
   logicalModels: [
     { id: "claude-sonnet", displayName: "Claude Sonnet 4.5", capabilities: ["coding", "reasoning", "tool_use"], contextWindow: 200000, fallbackIds: ["deepseek-v3"], official: true },
     { id: "deepseek-v3", displayName: "DeepSeek V3.1", capabilities: ["coding", "fast"], contextWindow: 128000, fallbackIds: [] },
@@ -1018,14 +1018,50 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
       return snapshot;
     case "models.fetchRemoteModels":
       return { ok: true, models: ["deepseek-v4.1-flash", "glm-5.3-flash", "kimi-k3"], message: "读取到 3 个型号" };
-    case "models.addPersonal":
+    case "models.addPersonal": {
+      const logicalModelId = "personal-demo-" + (taskModels.length + 1);
+      const providerType = (params.providerType as ProviderType | undefined) ?? "openai-compatible";
+      const baseUrl = String(params.baseUrl ?? "");
+      snapshot.logicalModels.push({
+        id: logicalModelId, displayName: String(params.displayName),
+        capabilities: params.vision ? ["coding", "reasoning", "tool_use", "structured_output", "vision"] : ["coding", "reasoning", "tool_use", "structured_output"],
+        contextWindow: 128000, fallbackIds: []
+      });
+      snapshot.endpoints.push({
+        endpointId: "ep-" + logicalModelId, logicalModelId, providerType, baseUrl,
+        actualModelName: String(params.actualModelName), maskedKey: "sk-****demo",
+        weight: 10, enabled: true, status: "healthy",
+        consecutiveFailures: 0, circuitOpenRemainingSec: 0, totalCalls: 0, avgLatencyMs: 0
+      } satisfies EndpointStatusView);
       taskModels.push({
-        id: "ep-demo-personal-" + taskModels.length, source: "byok",
+        id: "ep-" + logicalModelId, logicalModelId, source: "byok", providerType, baseUrl,
         displayName: String(params.displayName), actualModelName: String(params.actualModelName),
         capabilities: params.vision ? ["vision", "tool_use", "structured_output"] : ["tool_use", "structured_output"],
         enabled: true, available: true
       });
       return snapshot;
+    }
+    case "models.updatePersonal": {
+      const logicalModelId = String(params.logicalModelId ?? "");
+      const model = taskModels.find((entry) => entry.logicalModelId === logicalModelId);
+      if (!model) throw new Error("模型不存在或已删除，请刷新后重试");
+      model.displayName = String(params.displayName ?? model.displayName);
+      model.actualModelName = String(params.actualModelName ?? model.actualModelName);
+      model.providerType = (params.providerType as ProviderType | undefined) ?? model.providerType;
+      model.baseUrl = String(params.baseUrl ?? model.baseUrl ?? "");
+      model.capabilities = params.vision
+        ? ["vision", "tool_use", "structured_output"]
+        : ["tool_use", "structured_output"];
+      const logical = snapshot.logicalModels.find((entry) => entry.id === logicalModelId);
+      if (logical) logical.displayName = model.displayName;
+      const endpoint = snapshot.endpoints.find((entry) => entry.logicalModelId === logicalModelId);
+      if (endpoint) {
+        endpoint.providerType = model.providerType ?? endpoint.providerType;
+        endpoint.baseUrl = String(model.baseUrl ?? endpoint.baseUrl);
+        endpoint.actualModelName = model.actualModelName;
+      }
+      return snapshot;
+    }
     case "models.toggleEndpoint": {
       const model = taskModels.find((entry) => entry.id === params.endpointId);
       if (model) {
