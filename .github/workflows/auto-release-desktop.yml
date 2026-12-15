@@ -1,6 +1,6 @@
 name: Auto Release Desktop (patch bump + tag)
 
-# 桌面端自动化发版：main 上 desktop / protocol-sdk 有变更 → 自动 patch bump
+# 桌面端自动化发版：main 上 desktop / protocol-sdk / agent-daemon 有变更 → 自动 patch bump
 # 四处版本号 → 提交回 main → 打 v* tag → 触发 release-desktop.yml 构建发布。
 # 用户桌面 App 启动检查 / 手动检查更新即可升到新版。
 #
@@ -13,6 +13,9 @@ on:
     paths:
       - "apps/desktop/**"
       - "packages/protocol-sdk/**"
+      # agent-daemon 是桌面安装包内置 sidecar 的源码（apps/desktop/scripts/build-sidecar.mjs
+      # 编译 packages/agent-daemon/src/index.ts），daemon 改动必须重新发版桌面端。
+      - "packages/agent-daemon/**"
   workflow_dispatch:
 
 concurrency:
