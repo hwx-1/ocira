@@ -223,7 +223,11 @@ const MAX_BOARD_AUTO_DISPATCH_BOTS = 4;
 /** 同一批待认领任务最多自动派发几轮；全部无人认领即停止，避免空转烧模型 */
 const MAX_BOARD_AUTO_DISPATCH_ATTEMPTS = 2;
 
-/** 二期（experimental）能力被调用时抛出：客户端据此提示「暂未支持」而不是参数错误 */
+// 先读取请求编号，保证旧版和未知方法也能收到对应回复。业务分发仍受 SDK 的方法列表约束。
+const RpcEnvelopeSchema = RpcRequestSchema.extend({ method: z.string() });
+const retiredMigrations = new Set(["history.scan", "history.import", "migration.scan", "migration.import"]);
+
+/** 保留但未开放的能力使用 SDK 的统一错误码。 */
 class NotImplementedError extends Error {
   public readonly code = NOT_IMPLEMENTED_RPC_ERROR;
   constructor(message: string) {
@@ -2320,9 +2324,9 @@ export class DaemonControlHub {
       ws.on("message", async (raw) => {
         let requestId: string | number | undefined;
         try {
-          const parsed = RpcRequestSchema.safeParse(JSON.parse(raw.toString()));
+          const parsed = RpcEnvelopeSchema.safeParse(JSON.parse(raw.toString()));
           if (!parsed.success) {
-            ws.send(JSON.stringify({ jsonrpc: "2.0", error: { code: -32600, message: "Invalid RPC Request" } }));
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid RPC Request" } }));
             return;
           }
 
@@ -2369,6 +2373,15 @@ export class DaemonControlHub {
                 error: { code: AUTH_RPC_ERRORS.UNAUTHORIZED, message: "连接未鉴权，请先登录（auth.login / auth.verify）" }
               })
             );
+            return;
+          }
+
+          if (!RpcRequestSchema.shape.method.safeParse(method).success) {
+            if (method === "group.board.review") throw new NotImplementedError("群任务板审批暂未开放");
+            const message = retiredMigrations.has(method)
+              ? "旧版迁移接口已停用，请在本机设置中重新选择来源并预览后应用"
+              : "Method not found";
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32601, message } }));
             return;
           }
 
@@ -4311,7 +4324,7 @@ export class DaemonControlHub {
               this.broadcast({ type: "models.updated" });
             }
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { accessToken, status: cloudSession.status() } }));
-          } else if (method.startsWith("migration.") || method === "history.scan" || method === "history.import") {
+          } else if (method.startsWith("migration.")) {
             if (!(ws instanceof StdioClient) || this.remotePairingIds.has(ws)) {
               throw new Error("编辑器迁移仅在本机桌面端可用");
             }
@@ -5225,6 +5238,8 @@ export class DaemonControlHub {
                   : "任务未被认领，无需释放";
               ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { released: false, message } }));
             }
+          } else {
+            throw new NotImplementedError("当前引擎暂不支持此方法");
           }
         } catch (err) {
           // 鉴权业务错误 / 参数校验错误映射为明确的 JSON-RPC 错误码，便于客户端精准提示
