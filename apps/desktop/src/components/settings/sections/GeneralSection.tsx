@@ -299,7 +299,7 @@ export function GeneralSection() {
           <CommitInput
             label={t("general.defaultWorkspace")}
             value={prefs.defaultWorkspace}
-            placeholder="~/"
+            placeholder="~/.myagent/workspaces/…"
             onCommit={(defaultWorkspace) => { updatePrefs({ defaultWorkspace }); return true; }}
           />
         </Row>

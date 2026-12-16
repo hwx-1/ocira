@@ -78,6 +78,8 @@ export default function RemotePage() {
   const [approvals, setApprovals] = useState<PendingApproval[]>([]);
   const [projects, setProjects] = useState<RemoteProject[]>([]);
   const [workspace, setWorkspace] = useState("");
+  const [localFolder, setLocalFolder] = useState("");
+  const useLocalFolder = !!workspace && workspace === localFolder;
   const [prompt, setPrompt] = useState("");
   const [logs, setLogs] = useState<LogLine[]>([]);
   const [protocol, setProtocol] = useState<1 | 2>(1);
@@ -222,6 +224,7 @@ export default function RemotePage() {
         client.request<PendingApproval[]>("approval.list", {}),
         client.request<RemoteProject[]>("project.list", {})
       ]);
+      if (client !== clientRef.current) return;
       if (taskResult) {
         snapshotIdRef.current = taskResult.snapshotId;
         if (!taskResult.unchanged) {
@@ -238,13 +241,15 @@ export default function RemotePage() {
         }
       } else {
         const rows = await client.request<RemoteTask[]>("task.list", { limit: 20 });
+        if (client !== clientRef.current) return;
         rowsRef.current = rows ?? [];
         snapshotIdRef.current = undefined;
       }
       setTasks(rowsRef.current);
       setApprovals(approvalList ?? []);
       setProjects(projectList ?? []);
-      setWorkspace((prev) => prev || projectList?.[0]?.path || "");
+      setWorkspace(prev => projectList?.some(project => project.path === prev) ? prev : projectList?.[0]?.path ?? "");
+      setLocalFolder(prev => projectList?.some(project => project.path === prev) ? prev : "");
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
@@ -307,6 +312,7 @@ export default function RemotePage() {
     });
     const offPeer = client.onPeer((online) => {
       setPeerOnline(online);
+      if (!online) setLocalFolder("");
       if (online && client.protocol === 1) void refresh();
     });
     const offEvent = client.onEvent((event) => {
@@ -351,9 +357,12 @@ export default function RemotePage() {
           .catch(() => undefined);
         return;
       }
-      if (type.startsWith("task.") || type.startsWith("approval.") || type === "remote.rows_changed") void refresh();
+      if (type.startsWith("task.") || type.startsWith("approval.") || type === "plan.review_expired" || type === "remote.rows_changed") void refresh();
     });
     setPeerOnline(false);
+    setLocalFolder("");
+    setWorkspace("");
+    setProjects([]);
     setLogs([]);
     setConnState("connecting");
     void client.connect(active).catch((err) => setError(err instanceof Error ? err.message : String(err)));
@@ -370,10 +379,14 @@ export default function RemotePage() {
 
   const dispatchTask = async () => {
     const client = clientRef.current;
-    if (!client || !prompt.trim()) return;
+    if (!client || !peerOnline || !prompt.trim()) return;
     setError(null);
+    setLocalFolder("");
     try {
-      const res = await client.request<{ taskId?: string }>("task.start", { prompt: prompt.trim(), workspace });
+      const res = await client.request<{ taskId?: string }>("task.start", {
+        prompt: prompt.trim(), workspace, isolation: useLocalFolder ? "local" : undefined
+      });
+      if (client !== clientRef.current) return;
       setPrompt("");
       await refresh();
       if (res?.taskId) setSelectedTaskId(res.taskId);
@@ -573,7 +586,7 @@ export default function RemotePage() {
                 id="remote-workspace"
                 className="h-9 rounded-lg border border-input bg-background px-3 text-sm"
                 value={workspace}
-                onChange={(e) => setWorkspace(e.target.value)}
+                onChange={(e) => { setWorkspace(e.target.value); setLocalFolder(""); }}
               >
                 {projects.map((project) => (
                   <option key={project.path} value={project.path}>
@@ -581,6 +594,12 @@ export default function RemotePage() {
                   </option>
                 ))}
               </select>
+              {workspace && (
+                <label className="flex items-center gap-2 text-xs text-muted-foreground">
+                  <input type="checkbox" checked={useLocalFolder} disabled={!peerOnline} onChange={e => setLocalFolder(e.target.checked ? workspace : "")} />
+                  本次直接修改原目录（Git 项目默认使用工作树，普通文件夹直接执行）
+                </label>
+              )}
               <div className="flex gap-2">
                 <Input
                   value={prompt}

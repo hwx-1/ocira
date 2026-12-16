@@ -20,7 +20,6 @@ import {
   type GroupSendResult,
   RpcRequestSchema,
   TaskModelChoiceSchema,
-  TaskStartParamsSchema,
   TaskInputSchema,
   TaskInputKeySchema,
   formatTaskInputReply,
@@ -117,6 +116,7 @@ import { createQueueTools } from "../system/queue-tools.js";
 import { attachmentDataURL, attachmentInfo, getAttachmentInfo, isImageAttachment, parseTaskAttachmentIds, requireAttachments, saveAttachment } from "../system/attachments.js";
 import { attachmentTitle, buildAttachmentContext, createDocumentTool, DOCUMENT_GENERATION_RULE, requestsDocumentOutput } from "../documents/document-tools.js";
 import { prepareTaskExecution } from "../system/execution-preparation.js";
+import { resolveTaskWorkspace } from "../system/task-workspace.js";
 import { decideQueuedFollowUps } from "../system/follow-up-queue.js";
 import { installPlugin, listPlugins, setPluginEnabled, uninstallPlugin } from "../system/plugins.js";
 import { PluginCenterService } from "../plugin-registry/service.js";
@@ -4749,13 +4749,10 @@ export class DaemonControlHub {
           } else if (method === "task.start") {
             const taskId = `task_${randomUUID().slice(0, 8)}`;
             const prompt = String(params.prompt || "");
-            // 项目外任务目录：桌面端未给目录时落到系统主目录（设置页「项目外任务目录」留空的兜底）
-            const workspace = String(params.workspace || "").trim() || os.homedir();
             const summonedBot = params.botId ? this.requireBot(String(params.botId)) : undefined;
             if (summonedBot && !summonedBot.enabled) throw new Error("Bot 已暂停，请先启用");
             const expertId = params.expertId ? String(params.expertId) : summonedBot?.expert_id ?? undefined;
             const skillIds = this.parseSkillIds(params.skillIds);
-            const isolation = params.isolation === "worktree" ? "worktree" : "local";
             const attachmentIds = parseTaskAttachmentIds(params.attachmentIds);
             if (this.remotePairingIds.has(ws) && requireAttachments(attachmentIds).some((row) => !isImageAttachment(row))) throw new Error("文档附件仅支持本机桌面端");
             const modelChoice = params.modelChoice === undefined ? undefined : TaskModelChoiceSchema.parse(params.modelChoice);
@@ -4768,28 +4765,15 @@ export class DaemonControlHub {
                     ? { preferredModelId: String(params.preferredModelId), strict: Boolean(params.strict) }
                     : undefined;
 
-            // 派发即注册项目：侧栏多项目列表与任务分组共用同一事实来源
-            const projectPath = path.resolve(workspace);
-            // 附加根（多根工作区）：归一化 + 去重 + 校验存在且为目录；不满足则整体报错，不静默丢弃
-            const parsedStart = TaskStartParamsSchema.safeParse(params);
-            const extraRoots: string[] = [];
-            for (const raw of parsedStart.success ? parsedStart.data.extraRoots ?? [] : []) {
-              const trimmed = String(raw || "").trim();
-              if (!trimmed) continue;
-              const resolved = path.resolve(trimmed);
-              if (resolved === projectPath || extraRoots.includes(resolved)) continue;
-              if (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) {
-                throw new Error(`附加目录不存在或不是文件夹: ${resolved}`);
-              }
-              extraRoots.push(resolved);
-            }
+            const { workspace, isolation, extraRoots, project } = resolveTaskWorkspace(taskId, params);
             // DAG planner / executor each inject global directives once as system context.
             const summonedSkills = buildSummonedSkillsPrompt(
               skillIds,
-              this.localSkillScanOptions({ workspacePath: projectPath, bot: summonedBot })
+              this.localSkillScanOptions({ workspacePath: workspace, bot: summonedBot })
             );
             const effectivePrompt = [summonedSkills.prompt, `【任务指令】${prompt}`].filter(Boolean).join("\n\n");
-            for (const root of [projectPath, ...extraRoots]) {
+            // 项目外任务的专用目录不注册为用户项目。
+            for (const root of project ? [workspace, ...extraRoots] : []) {
               if (!daemonDb.listProjects().some((p) => p.path === root)) {
                 const name = path.basename(root);
                 daemonDb.addProject(root, name);
@@ -4836,7 +4820,7 @@ export class DaemonControlHub {
                 ? { round: 1, text: prompt } : undefined
             });
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: {
-              taskId, status, isolation, branch: worktree?.branch, modelChoice,
+              taskId, status, workspacePath: workspace, isolation, extraRoots, branch: worktree?.branch, modelChoice,
               modelName: modelSelection?.displayName, modelSource: modelSelection?.source
             } }));
           } else if (method === "task.followUp") {
@@ -5189,17 +5173,17 @@ export class DaemonControlHub {
             const taskId = `task_${randomUUID().slice(0, 8)}`;
             const prompt = String(params.prompt || "").trim();
             if (!prompt) throw new Error("任务指令不能为空");
-            const workspace = String(params.workspace || process.cwd());
+            const { workspace, isolation, extraRoots } = resolveTaskWorkspace(taskId, params);
             const priority = Math.max(0, Math.min(10, Number(params.priority ?? 0) || 0));
             const claimMode = params.claimMode === "manual" ? "manual" : "auto";
             const expertId = params.expertId ? String(params.expertId) : undefined;
             daemonDb.createTask({
-              id: taskId, prompt, workspacePath: workspace, status: "queued", priority, claimMode, expertId,
+              id: taskId, prompt, workspacePath: workspace, isolation, extraRoots, status: "queued", priority, claimMode, expertId,
               ...(this.remotePairingIds.has(ws) ? { execution: { prompt, rawPrompt: prompt, attachmentIds: [], expertId, disableDocumentOutput: true } } : {})
             });
             this.broadcast({ type: "task.enqueued", taskId, prompt, priority, claimMode });
             this.pumpQueue();
-            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { taskId, status: "queued", priority, claimMode } }));
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { taskId, status: "queued", priority, claimMode, workspacePath: workspace, isolation, extraRoots } }));
           } else if (method === "task.claim") {
             // 认领即获得任务所有权；槽位满时先排队等待（task.queued），断线/释放则归还队列
             const workerId = String(params.workerId || "client");

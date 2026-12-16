@@ -23,10 +23,11 @@ interface NodeBadge {
 interface AppProps {
   wsUrl: string;
   workspace: string;
+  isolation?: "local" | "worktree";
   initialPrompt?: string;
 }
 
-export function App({ wsUrl, workspace, initialPrompt }: AppProps) {
+export function App({ wsUrl, workspace, isolation, initialPrompt }: AppProps) {
   const { exit } = useApp();
   const clientRef = useRef<CliRpcClient | null>(null);
   const initialDispatchedRef = useRef(false);
@@ -55,6 +56,7 @@ export function App({ wsUrl, workspace, initialPrompt }: AppProps) {
 
     const unsubConn = client.onConnectionChange((ok) => {
       setConnected(ok);
+      if (!ok) setApprovals([]);
     });
 
     // 鉴权引导完成后（开放接入 / Token 续验 / 密码登录）再拉取专家与模型目录
@@ -103,8 +105,14 @@ export function App({ wsUrl, workspace, initialPrompt }: AppProps) {
         setApprovals((prev) =>
           prev.some((a) => a.approvalId === ev.approvalId) ? prev : [...prev, ev]
         );
-      } else if (ev.type === "approval.resolved") {
+      } else if (ev.type === "approval.resolved" || ev.type === "plan.review_resolved" ||
+                 ev.type === "approval.expired" || ev.type === "plan.review_expired") {
         setApprovals((prev) => prev.filter((a) => a.approvalId !== ev.approvalId));
+      } else if (ev.type === "task.finished") {
+        setApprovals((prev) => prev.filter((a) => a.taskId !== ev.taskId));
+        if (ev.taskId === lastTaskIdRef.current && ev.error) {
+          setStreamLog((prev) => (prev + `\n⚠️ ${ev.error}\n`).slice(-6000));
+        }
       }
     });
 
@@ -114,7 +122,7 @@ export function App({ wsUrl, workspace, initialPrompt }: AppProps) {
       unsubAuth();
       unsubEv();
     };
-  }, [wsUrl, initialPrompt]);
+  }, [wsUrl, initialPrompt, workspace, isolation]);
 
   const dispatchPrompt = async (client: CliRpcClient, text: string) => {
     setNodes({});
@@ -124,9 +132,18 @@ export function App({ wsUrl, workspace, initialPrompt }: AppProps) {
     const res = await client.startTask({
       prompt: text,
       workspace,
+      isolation,
       preferredModelId: sel.preferredModelId,
       strict: sel.strict || undefined
+    }).catch(err => {
+      setStreamLog(prev => (prev + `⚠️ 派发失败 ${String(err)}\n`).slice(-6000));
+      return null;
     });
+    if (!res) return;
+    if (res.isolation) {
+      const target = res.isolation === "worktree" ? `工作树 ${res.branch ?? res.taskId}` : "本地目录";
+      setStreamLog(prev => (prev + `执行位置 · ${target}\n`).slice(-6000));
+    }
     lastTaskIdRef.current = res.taskId;
     if (res.status === "queued") {
       setStreamLog((prev) => (prev + `⏳ 并发槽位已满，任务 ${res.taskId} 排队中（/cancel 可取消）\n`).slice(-6000));
@@ -243,8 +260,9 @@ export function App({ wsUrl, workspace, initialPrompt }: AppProps) {
         return;
       }
       try {
-        const res = await clientRef.current.enqueueTask({ prompt: rest, workspace, claimMode: manual ? "manual" : "auto" });
-        setStreamLog((prev) => (prev + `📥 已入队 ${res.taskId}（${manual ? "等待认领 /claim" : "空闲槽位自动执行"}）\n`).slice(-6000));
+        const res = await clientRef.current.enqueueTask({ prompt: rest, workspace, isolation, claimMode: manual ? "manual" : "auto" });
+        const target = res.isolation === "worktree" ? " · 工作树" : res.isolation === "local" ? " · 本地目录" : "";
+        setStreamLog((prev) => (prev + `📥 已入队 ${res.taskId}（${manual ? "等待认领 /claim" : "空闲槽位自动执行"}${target}）\n`).slice(-6000));
       } catch (err) {
         setStreamLog((prev) => (prev + `⚠️ 入队失败: ${String(err)}\n`).slice(-6000));
       }

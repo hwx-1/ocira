@@ -272,15 +272,17 @@ export const RpcRequestSchema = z.object({
 export type RpcRequest = z.infer<typeof RpcRequestSchema>;
 
 /**
- * task.start 入参（多根工作区）。
- * 引擎侧用 safeParse 取值：未知字段放行，兼容旧客户端与后续扩展。
- * workspace = 主根（缺省由引擎兜底）；extraRoots = 附加根，各自独立 Git 仓库、直接访问原目录。
+ * task.start 入参。task.enqueue 复用工作目录相关字段。
+ * 未选项目时使用独立任务目录。Git 项目默认 worktree，普通文件夹默认 local。
+ * extraRoots 总是直接访问原目录，不能与隔离的主项目重叠。
  */
 export const TaskStartParamsSchema = z
   .object({
     prompt: z.string().default(""),
     workspace: z.string().optional(),
     extraRoots: z.array(z.string()).optional(),
+    /** 工作树模式下，调用方已确认附加目录会直接访问原件。 */
+    allowLocalExtraRoots: z.boolean().optional(),
     expertId: z.string().optional(),
     /** 通过 @ 召唤的 Bot ID（可选，指定后按该 Bot 的人设/记忆/技能执行任务） */
     botId: z.string().min(1).optional(),

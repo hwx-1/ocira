@@ -223,11 +223,12 @@ export class CliRpcClient {
   public startTask(params: {
     prompt: string;
     workspace: string;
+    isolation?: "local" | "worktree";
     expertId?: string;
     preferredModelId?: string;
     strict?: boolean;
   }) {
-    return this.call<{ taskId: string; status: string }>("task.start", params);
+    return this.call<{ taskId: string; status: string; isolation?: "local" | "worktree"; branch?: string }>("task.start", params);
   }
 
   public cancelTask(taskId: string) {
@@ -240,8 +241,8 @@ export class CliRpcClient {
     >("task.list", { limit });
   }
 
-  public enqueueTask(params: { prompt: string; workspace: string; priority?: number; claimMode?: "auto" | "manual" }) {
-    return this.call<{ taskId: string; status: string; priority: number; claimMode: string }>("task.enqueue", params);
+  public enqueueTask(params: { prompt: string; workspace: string; isolation?: "local" | "worktree"; priority?: number; claimMode?: "auto" | "manual" }) {
+    return this.call<{ taskId: string; status: string; priority: number; claimMode: string; isolation?: "local" | "worktree" }>("task.enqueue", params);
   }
 
   public claimTask(params: { workerId?: string; taskId?: string } = {}) {
