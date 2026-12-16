@@ -14,7 +14,9 @@ const replies = {
   "terminal.list": { terminals: [terminal] },
   "terminal.attach": { info: terminal, terminalId: terminal.terminalId, snapshot: "只读镜像测试成功" },
   "terminal.detach": { ok: true },
-  "task.list": [], "project.list": [], "approval.list": [], "models.snapshot": {},
+  "task.list": [], "task.start": { taskId: "fixture-task" },
+  "project.list": [{ name: "fixture-project", path: "/demo/project" }, { name: "fixture-other", path: "/demo/other" }],
+  "approval.list": [], "models.snapshot": {},
   "computer.remoteScreenshot": {
     width: 800, height: 600, logicalWidth: 400, logicalHeight: 300,
     dataUrl: "data:image/svg+xml;base64," + btoa('<svg xmlns="http://www.w3.org/2000/svg" width="800" height="600"><rect width="800" height="600" fill="teal"/></svg>')
