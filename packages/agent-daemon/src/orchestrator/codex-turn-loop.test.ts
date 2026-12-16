@@ -147,7 +147,7 @@ describe("Codex 对标单主循环执行引擎", () => {
             const askTool = params.tools.user_ask;
             const result = await askTool.execute({
               summary: "已检查 app.ts",
-              questions: [{ id: "Q1", question: "是否需要保留旧字段？", recommendation: "推荐保留以兼容老数据" }]
+              questions: [{ id: "Q1", question: "是否需要保留旧字段？", options: ["保留", "移除"], recommendation: "推荐保留以兼容老数据" }]
             });
             yield { type: "tool-call", toolCallId: "ask1", toolName: "user_ask", args: {} };
             yield { type: "tool-result", toolCallId: "ask1", toolName: "user_ask", result };
@@ -163,7 +163,9 @@ describe("Codex 对标单主循环执行引擎", () => {
         ])
       );
 
+    const onTurnCompleted = vi.fn();
     const orchestrator = new MultiExpertDagOrchestrator({
+      onTurnCompleted,
       broadcast: vi.fn(),
       getAllSystemTools: () => ({ "fs.readFile": {} }) as never
     });
@@ -171,6 +173,11 @@ describe("Codex 对标单主循环执行引擎", () => {
     const outcome = await orchestrator.executeTask("task_ask", "修改项目代码", dir);
     expect(outcome).toBe("waiting_input");
     expect(state.stream).toHaveBeenCalledTimes(1);
+    expect(onTurnCompleted.mock.calls[0][0]).toMatchObject({
+      taskId: "task_ask", status: "waiting_input",
+      input: { round: 1, requestId: expect.any(String), sections: [{ summary: "已检查 app.ts",
+        questions: [{ id: "Q1", options: ["保留", "移除"], recommendation: "推荐保留以兼容老数据" }] }] }
+    });
   });
 
   it("工具步之间拉取实时引导（steer）消息，无损注入同一推理上下文", async () => {

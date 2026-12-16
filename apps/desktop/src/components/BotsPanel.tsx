@@ -22,7 +22,7 @@ const PRIMARY = "oc-button oc-button--primary shrink-0 px-3.5 py-1.5 text-xs";
 const ICON = "oc-button oc-button--icon size-7 shrink-0";
 const CARD = "py-3";
 const LABEL = "mb-1 block text-[11px] font-medium text-fg-muted";
-const ACTIVE = new Set(["queued", "running", "waiting_approval"]);
+const ACTIVE = new Set(["queued", "running", "waiting_approval", "waiting_input"]);
 const TERMINAL = new Set(["completed", "failed", "cancelled", "interrupted", "skipped"]);
 
 type BotCollab = Pick<CollabApi,
@@ -37,7 +37,7 @@ type Tab = "home" | "automations" | "runs";
 
 const MESSAGES = {
   zh: {
-    statusQueued: "排队中", statusRunning: "执行中", statusWaitingApproval: "待审批",
+    statusQueued: "排队中", statusRunning: "执行中", statusWaitingApproval: "待审批", statusWaitingInput: "待回答",
     statusCompleted: "已完成", statusFailed: "失败", statusCancelled: "已取消",
     statusInterrupted: "已中断", statusSkipped: "已跳过", statusIdle: "未运行",
     durationSeconds: "{count} 秒", durationMinutes: "{minutes} 分 {seconds} 秒",
@@ -111,7 +111,7 @@ const MESSAGES = {
     noFinalResult: "任务尚未产生最终结果。"
   },
   en: {
-    statusQueued: "Queued", statusRunning: "Running", statusWaitingApproval: "Needs approval",
+    statusQueued: "Queued", statusRunning: "Running", statusWaitingApproval: "Needs approval", statusWaitingInput: "Needs input",
     statusCompleted: "Completed", statusFailed: "Failed", statusCancelled: "Cancelled",
     statusInterrupted: "Interrupted", statusSkipped: "Skipped", statusIdle: "Not run",
     durationSeconds: "{count}s", durationMinutes: "{minutes}m {seconds}s",
@@ -206,6 +206,7 @@ function statusText(t: Translate, status: string | null | undefined) {
   switch (status) {
     case "queued": return t("statusQueued");
     case "running": return t("statusRunning");
+    case "waiting_input": return t("statusWaitingInput");
     case "waiting_approval": return t("statusWaitingApproval");
     case "completed": return t("statusCompleted");
     case "failed": return t("statusFailed");
@@ -217,7 +218,7 @@ function statusText(t: Translate, status: string | null | undefined) {
 }
 
 function statusClass(status: string | null | undefined) {
-  if (status === "waiting_approval") return "bg-amber-bg text-amber";
+  if (status === "waiting_approval" || status === "waiting_input") return "bg-amber-bg text-amber";
   if (status === "completed") return "bg-green-bg text-green";
   if (status === "failed" || status === "interrupted") return "bg-red-bg text-red";
   if (status === "running" || status === "queued") return "bg-blue-bg text-blue";
@@ -349,7 +350,7 @@ export function BotsPanel({
                 const waiting = runs.some((r) => r.botId === bot.id && r.status === "waiting_approval");
                 // 侧边列表只看「正在进行」的自动化运行；历史运行不参与头像状态
                 const activeRun = runs.find(
-                  (r) => r.botId === bot.id && (r.status === "running" || r.status === "queued" || r.status === "waiting_approval")
+                  (r) => r.botId === bot.id && ACTIVE.has(r.status)
                 );
                 return (
                   <button

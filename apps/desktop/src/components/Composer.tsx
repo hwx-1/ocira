@@ -406,7 +406,7 @@ export function Composer(props: ComposerProps) {
   const turnSkills = turnSkillIds
     .map((id) => skills.find((s) => s.id === id))
     .filter((s): s is LocalSkillView => Boolean(s));
-  const expertLabel = boundExpert?.name ?? (expertId || "默认助手");
+  const expertLabel = boundExpert?.name ?? (expertId || t("team.assistant"));
   const [expertQuery, setExpertQuery] = useState("");
   const expertGroups = groupExpertsByDomain(filterExperts(experts, expertQuery));
   const modelLabel = modelId
@@ -623,7 +623,7 @@ export function Composer(props: ComposerProps) {
               variant="chip"
               icon={<Bot size={13} className={expertId ? "text-amber" : undefined} />}
               label={expertLabel}
-              title={expertId ? `已绑定专家：${expertLabel}（点击切换）` : "默认通用助手（点击绑定专家；输入 @ 召唤 Bot，输入 / 召唤 Skill）"}
+              title={expertId ? t("team.bound", { name: expertLabel }) : t("team.bind")}
               menuClassName="w-[360px] max-w-[calc(100vw-32px)]"
             >
               {(close) => (
@@ -633,13 +633,13 @@ export function Composer(props: ComposerProps) {
                       autoFocus
                       value={expertQuery}
                       onChange={(e) => setExpertQuery(e.target.value)}
-                      placeholder="搜索专家、领域或技能"
+                      placeholder={t("expertLibrary.searchPlaceholder")}
                       className="oc-field h-8 w-full rounded-lg px-2.5 text-xs text-fg"
                     />
                   </div>
                   <MenuItem
-                    primary="默认助手（不调用专家）"
-                    sub="标准通用模式，不注入专家库；输入 @ 可召唤 Bot，输入 / 可召唤本机 Skill"
+                    primary={t("team.assistant")}
+                    sub={t("team.noTemplate")}
                     selected={!expertId}
                     icon={<Sparkles size={13} className="text-fg-muted" />}
                     onClick={() => {
@@ -650,7 +650,7 @@ export function Composer(props: ComposerProps) {
                   />
                   {expertGroups.map((group) => (
                     <div key={group.domain}>
-                      <div className="px-2 pb-0.5 pt-2 text-[10.5px] font-semibold tracking-wide text-fg-faint">{group.label}</div>
+                      <div className="px-2 pb-0.5 pt-2 text-[10.5px] font-semibold tracking-wide text-fg-faint">{t(`expertLibrary.domain.${group.domain}`)}</div>
                       {group.experts.map((ex) => (
                         <MenuItem
                           key={ex.id}
@@ -666,7 +666,7 @@ export function Composer(props: ComposerProps) {
                       ))}
                     </div>
                   ))}
-                  {expertGroups.length === 0 && <div className="px-2 py-4 text-center text-[11.5px] text-fg-faint">没有匹配的专家</div>}
+                  {expertGroups.length === 0 && <div className="px-2 py-4 text-center text-[11.5px] text-fg-faint">{t("expertLibrary.noMatches")}</div>}
                 </>
               )}
             </Picker>
@@ -674,8 +674,8 @@ export function Composer(props: ComposerProps) {
               <button
                 type="button"
                 className="flex h-6 w-6 items-center justify-center rounded-full text-fg-faint hover:bg-hover hover:text-fg"
-                title="退出专家模式，恢复默认助手"
-                aria-label="退出专家模式"
+                title={t("team.unbind")}
+                aria-label={t("team.unbind")}
                 onClick={() => onExpertChange("")}
               >
                 <X size={12} />

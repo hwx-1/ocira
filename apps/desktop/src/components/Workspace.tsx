@@ -1,5 +1,6 @@
 import React, { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentProps } from "react";
 import type { CloudSession, SandboxMode, TaskModelChoice } from "@myagent/protocol-sdk";
+import { useExecutionActivity } from "./visual/execution-activity";
 import { useWorkspace } from "../hooks/useWorkspace";
 import { useChat } from "../hooks/useChat";
 import { useCollab } from "../hooks/useCollab";
@@ -10,7 +11,8 @@ import { Sidebar } from "./Sidebar";
 import { DockToolsButton, RightDock } from "./RightDock";
 import { TaskSummaryPane } from "./TaskSummaryPane";
 import { FloatingExecutionPanel } from "./visual/FloatingExecutionPanel";
-import { ComputerUseMiniWindow } from "./visual/ComputerUseMiniWindow";
+import { DecisionContext } from "./visual/DecisionCard";
+import { ComputerUseContext, RemoteComputerApproval } from "./visual/ComputerUseMiniWindow";
 import { rewriteProgress } from "./editor/rewrite-progress";
 import { TaskThread } from "./TaskThread";
 import { NewThread } from "./NewThread";
@@ -34,7 +36,7 @@ import { canMigrateEditors } from "../lib/editor-migration";
 import { finishMigrationOnboarding, migrationOnboardingPending } from "../lib/migration-onboarding";
 import { ProjectArchiveDialog } from "./ProjectArchiveDialog";
 import { MemoryPanel, ModelsPanel, PluginsPanel } from "./LibraryPanels";
-import { ExpertsPanel } from "./ExpertsPanel";
+import { AgentTeamPanel } from "./AgentTeamPanel";
 import { BotsPanel } from "./BotsPanel";
 import { BotQuickCreateModal } from "./BotCreateFlow";
 import { BROWSER_ANNOTATE_EVENT, type BrowserAnnotationPayload } from "../lib/browser";
@@ -133,6 +135,8 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
   const [manageBotId, setManageBotId] = useState<string | undefined>(undefined);
   const [quickCreateBotMode, setQuickCreateBotMode] = useState<"blank" | "templates" | "import" | null>(null);
   const [groupCreation, setGroupCreation] = useState<{ botId?: string } | null>(null);
+  const [teamRequest, setTeamRequest] = useState<{ botId: string; sessionId: string | null } | null>(null);
+  const [agentDialogOpen, setAgentDialogOpen] = useState(false);
   const [quickCreateBusy, setQuickCreateBusy] = useState(false);
   const dockOpen = useShell((state) => state.dockOpen);
   const dockTab = useShell((state) => state.dockTab);
@@ -159,14 +163,6 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
   const changesOpen = dockOpen && dockTab === "changes" && view === "tasks";
   const [groupProjectPath, setGroupProjectPath] = useState<string | null>(null);
   const [browserRequest, setBrowserRequest] = useState<{ id: number; url: string }>();
-  const [execution, setExecution] = useState<{
-    taskId: string; open: boolean; focus?: { nodeId: string; nonce: number };
-  } | null>(null);
-  const executionNonce = useRef(0);
-  const openExecution = (taskId: string, nodeId?: string) => {
-    setExecution({ taskId, open: true, focus: nodeId ? { nodeId, nonce: ++executionNonce.current } : undefined });
-  };
-  const closeExecution = () => setExecution((previous) => previous ? { ...previous, open: false } : previous);
   /** Git / 完整审阅页请求打开的文件；nonce 保证同一路径再次点击也能触发 */
   const [fileOpenRequest, setFileOpenRequest] = useState<{ path: string; nonce: number } | null>(null);
   const [quickOpenNonce, setQuickOpenNonce] = useState(0);
@@ -217,6 +213,9 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
   const attachmentInFlight = useRef(false);
   const chat = useChat(ws.connState === "open");
   const collab = useCollab(ws.connState === "open");
+  const syncTeam = useCallback(async () => {
+    await Promise.all([collab.refreshBots(), collab.refreshGroups(), ws.refreshExperts(), ws.refreshModels(), ws.refreshProjects()]);
+  }, [collab.refreshBots, collab.refreshGroups, ws.refreshExperts, ws.refreshModels, ws.refreshProjects]);
   const chatBot = collab.bots.find((bot) => bot.id === botChatId);
   const botChatVisible = view === "bot" && Boolean(chatBot);
   const contextProjectPath = (view === "bot" ? chatBot?.projectPath
@@ -229,6 +228,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
     () => subscribeVoice((state, message) => setVoiceError(state === "error" ? message ?? "语音输入失败" : null)),
     []
   );
+  const resolving = useRef(new Set<string>());
   const [approvalBusy, setApprovalBusy] = useState<Record<string, "approve" | "reject">>({});
   const [focusChangeFile, setFocusChangeFile] = useState<{ path: string; nonce: number } | null>(null);
   const [worktreeDiff, setWorktreeDiff] = useState<WorktreeDiffState>({ loading: false, data: null, error: null });
@@ -273,7 +273,8 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
     ? modelDraft.modelId
     : savedModel?.mode === "manual" ? savedModel.modelId : "";
   const detail = selectedId ? ws.details[selectedId] : undefined;
-  useEffect(() => { setExecution(null); }, [selectedTask?.id, view]);
+  const execution = useExecutionActivity(view === "tasks" ? selectedId : null, selectedTask ? [selectedTask] : []);
+  const executionTasks = useMemo(() => new Map(ws.tasks.map(task => [task.id, task])), [ws.tasks]);
   const taskRunning = selectedTask?.status === "running" || selectedTask?.status === "queued";
   const configuredFollowUp = daemonSettings.settings.followUp.mode;
   const followUpMode = selectedTask?.workerId && configuredFollowUp === "steer" ? "queue" : configuredFollowUp;
@@ -689,13 +690,18 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
   }, [selectedTask, ws]);
 
   const handleResolve = useCallback(
-    async (approvalId: string, approved: boolean, content?: string, feedback?: string) => {
+    async (approvalId: string, approved: boolean, content?: string, feedback?: string, inline = false) => {
+      if (resolving.current.has(approvalId)) return false;
+      resolving.current.add(approvalId);
       setApprovalBusy((prev) => ({ ...prev, [approvalId]: approved ? "approve" : "reject" }));
       try {
         await ws.resolveApproval(approvalId, approved, content, feedback);
+        return true;
       } catch (err) {
-        setSubmitError(err instanceof Error ? err.message : String(err));
+        if (!inline) setSubmitError(err instanceof Error ? err.message : String(err));
+        return false;
       } finally {
+        resolving.current.delete(approvalId);
         setApprovalBusy((prev) => {
           const next = { ...prev };
           delete next[approvalId];
@@ -850,12 +856,14 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
   );
 
   const renderExecution = (
-    task: TaskSummary, open: boolean, onClose: () => void, focus?: { nodeId: string; nonce: number }
+    task: TaskSummary, open: boolean, onClose: () => void, focus?: { nodeId: string; nonce: number },
+    onInspect?: () => void
   ) => (
     <FloatingExecutionPanel
-      key={task.id}
+      key={`${task.id}:${task.round ?? 1}`}
       open={open}
       onClose={onClose}
+      onInspect={onInspect}
       task={task}
       detail={ws.details[task.id]}
       experts={ws.experts}
@@ -863,7 +871,10 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
       approvalBusy={approvalBusy}
       onResolve={(id, approved, feedback) => void handleResolve(id, approved, undefined, feedback)}
       onOpenChanges={selectedId === task.id && view === "tasks" ? () => setDockTab("changes") : undefined}
-      onOpenComputerWindow={selectedId === task.id && view === "tasks" ? () => setComputerWindowNonce((n) => n + 1) : undefined}
+      onOpenComputerWindow={selectedId === task.id && view === "tasks" ? () => {
+        onClose();
+        setComputerWindowNonce((n) => n + 1);
+      } : undefined}
       focusNodeRequest={focus}
       onReplyToTask={task.status === "waiting_input" ? () => {
         onClose();
@@ -871,16 +882,16 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
       } : undefined}
     />
   );
-  const loadChatExecution = (taskId: string) => { void ws.ensureDetail(taskId, true); };
-  const renderChatExecution = (message: ChatMessageView, open: boolean, onClose: () => void) => {
+  const loadChatExecution = useCallback((taskId: string) => { void ws.ensureDetail(taskId, true); }, [ws.ensureDetail]);
+  const renderChatExecution = (message: ChatMessageView, open: boolean, onClose: () => void, onInspect?: () => void) => {
     const task = message.task;
     if (!task || task.status === "unknown") return null;
-    const known = ws.tasks.find((item) => item.id === task.id);
+    const known = executionTasks.get(task.id);
     return renderExecution(known ?? {
       id: task.id, prompt: message.content || "Agent 任务", workspacePath: "",
       status: task.status === "waiting_approval" ? "running" : task.status,
       createdAt: message.createdAt, updatedAt: message.createdAt
-    }, open, onClose);
+    }, open, onClose, undefined, onInspect);
   };
 
   const memoryManager = {
@@ -901,6 +912,18 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
   };
 
   return (
+    <DecisionContext.Provider value={{
+      details: ws.details, approvals: ws.approvals, connected: ws.connState === "open",
+      approvalsReady: ws.approvalsReady, busy: approvalBusy, ensureDetail: ws.ensureDetail,
+      refresh: async taskId => {
+        await Promise.allSettled([ws.refreshTasks(), ws.ensureDetail(taskId, true), ws.refreshApprovals()]);
+      },
+      resolve: (id, approved, feedback) => handleResolve(id, approved, undefined, feedback, true)
+    }}>
+    <ComputerUseContext.Provider value={{
+      details: ws.details, approvals: ws.approvals, connected: ws.connState === "open",
+      busy: approvalBusy, resolve: handleResolve, cancel: ws.cancelTask, ensureDetail: ws.ensureDetail
+    }}>
     <div ref={shellRow} className="flex h-full min-h-0 overflow-hidden">
       <div ref={sidebarFrame} className="flex h-full shrink-0">
       <Sidebar
@@ -989,6 +1012,9 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
       ) : view === "chat" ? (
         <ChatView
           chat={chat}
+          teamRequest={teamRequest}
+          onTeamRequestHandled={() => setTeamRequest(null)}
+          agentProfiles={{ create: collab.createBot, update: collab.updateBot, onModalChange: setAgentDialogOpen }}
           models={ws.models}
           taskModels={ws.taskModels}
           experts={enabledExperts}
@@ -1001,6 +1027,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
           toolbar={<DockToolsButton />}
           onInspectExecution={loadChatExecution}
           renderExecution={renderChatExecution}
+          executionTasks={executionTasks}
         />
       ) : selectedTask ? (
         <TaskThread
@@ -1009,7 +1036,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
           experts={ws.experts}
           pendingApprovals={ws.approvals.filter((a) => a.taskId === selectedTask.id)}
           approvalBusy={approvalBusy}
-          onResolve={(id, approved) => void handleResolve(id, approved)}
+          onResolve={(id, approved, feedback) => void handleResolve(id, approved, undefined, feedback)}
           onRefresh={handleRefresh}
           onOpenWeb={() => window.open(WEB_WORKBENCH_URL, "_blank", "noreferrer")}
           changesOpen={dockSplit}
@@ -1034,16 +1061,14 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
             await ws.refreshTasks();
           }}
           onCancelRunning={taskRunning ? () => void handleStop() : undefined}
-          onOpenComputerWindow={() => setComputerWindowNonce((n) => n + 1)}
-          executionOpen={execution?.taskId === selectedTask.id && execution.open}
-          executionPanel={execution?.taskId === selectedTask.id
-            ? renderExecution(selectedTask, execution.open, closeExecution, execution.focus)
+          computerWindowNonce={computerWindowNonce}
+          executionOpen={execution.mode === "board"}
+          executionPanel={execution.mode !== "closed"
+            ? renderExecution(selectedTask, true, execution.close, execution.focus,
+              execution.mode === "activity" ? () => execution.inspect(selectedTask.id) : undefined)
             : null}
-          onToggleExecution={() => {
-            if (execution?.taskId === selectedTask.id && execution.open) closeExecution();
-            else openExecution(selectedTask.id);
-          }}
-          onOpenExecution={(nodeId) => openExecution(selectedTask.id, nodeId)}
+          onToggleExecution={() => execution.toggle(selectedTask.id)}
+          onOpenExecution={(nodeId) => execution.inspect(selectedTask.id, nodeId)}
           composer={composerBlock}
         />
       ) : (
@@ -1080,6 +1105,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
             onOpenTask={openBotTask}
             onInspectExecution={loadChatExecution}
             renderExecution={renderChatExecution}
+            executionTasks={executionTasks}
             onUpdateBotModel={async (botId, preferredModelId, reasoningEffort) => {
               await collab.updateBot(botId, { preferredModelId, reasoningEffort });
             }}
@@ -1112,7 +1138,23 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
 
 
       {panel === "experts" && (
-        <ExpertsPanel
+        <AgentTeamPanel
+          bots={collab.bots}
+          profiles={{ create: collab.createBot, update: collab.updateBot }}
+          groups={collab.groups}
+          models={ws.models}
+          taskModels={ws.taskModels}
+          projects={ws.projects}
+          chatProject={chat.activeId ? chat.activeProjectPath ?? "" : effectiveWorkspace}
+          chatBusy={chat.loadingHistory || chat.dispatching || chat.streaming}
+          onSync={syncTeam}
+          onUseAgent={botId => {
+            setTeamRequest({ botId, sessionId: chat.activeId });
+            setPanel(null);
+            openConversationView("chat");
+          }}
+          onChat={openBotChat}
+          onManage={openBotSettings}
           experts={ws.experts}
           connected={ws.connState === "open"}
           onClose={() => setPanel(null)}
@@ -1324,7 +1366,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
           )
         }
         terminalPane={<DockTerminalPane cwd={contextProjectPath} connected={ws.connState === "open"} />}
-        browserPane={<DockBrowserPane navigationRequest={browserRequest} overlayOpen={(view === "tasks" && selectedTask && execution?.taskId === selectedTask.id && execution.open) || dockMenuOpen || Boolean(panel) || Boolean(quickCreateBotMode) || Boolean(groupCreation) || settingsOpen || migrationOpen || fullAccessConfirmOpen} />}
+        browserPane={<DockBrowserPane navigationRequest={browserRequest} overlayOpen={agentDialogOpen || (view === "tasks" && execution.mode === "board") || dockMenuOpen || Boolean(panel) || Boolean(quickCreateBotMode) || Boolean(groupCreation) || settingsOpen || migrationOpen || fullAccessConfirmOpen} />}
         gitPane={
           <GitPanel
             connected={ws.connState === "open"}
@@ -1404,16 +1446,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
 
       <PetOverlay tasks={ws.tasks} />
 
-      <ComputerUseMiniWindow
-        actions={ws.computerActions}
-        latestFrame={ws.latestComputerFrame}
-        pendingApprovals={ws.approvals}
-        approvalBusy={approvalBusy}
-        onResolve={(id, approved, feedback) => void handleResolve(id, approved, undefined, feedback)}
-        onRefreshFrame={ws.refreshComputerFrame}
-        onOpenTask={handleSelect}
-        openNonce={computerWindowNonce}
-      />
+      <RemoteComputerApproval />
 
       {migrationOpen && <Suspense fallback={null}>
         <MigrationModal
@@ -1444,5 +1477,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
         </div>
       )}
     </div>
+    </ComputerUseContext.Provider>
+    </DecisionContext.Provider>
   );
 }

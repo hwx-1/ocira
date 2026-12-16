@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeAll, beforeEach, test, vi } from "vitest";
 import type { CloudSyncBatchRequest, CloudSyncBatchResult } from "@myagent/protocol-sdk";
+import { NamedAgentStore } from "../db/named-agent-store.js";
 import type { CloudSessionStatus } from "./cloud-session.js";
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "myagent-history-sync-"));
@@ -541,4 +542,30 @@ test("旧状态文件缺少附件字段时按空集合处理", async () => {
   const persisted = JSON.parse(fs.readFileSync(stateFile, "utf8")).accounts["user-a"];
   assert.deepEqual(persisted.pendingAttachments, {});
   assert.deepEqual(Object.keys(persisted.attachments), [`cs_legacy:${messageId}:0`]);
+});
+
+test("isolated agent pairs stay local across cloud sync, archive export and later ordinary turns", async () => {
+  const { requests } = installFetch();
+  const { manager } = makeManager();
+  const store = new NamedAgentStore(daemonDb);
+  const sessionId = "cs_mixed";
+  daemonDb.addProject(home, "Project");
+  daemonDb.createChatSession(sessionId, "Mixed", null, home);
+  daemonDb.appendChatMessage({ sessionId, role: "user", content: "ordinary-before" });
+  const run = store.create("desktop", {
+    sessionId, botId: "bot_local", botName: "private-agent", requestId: "r1",
+    projectPath: home, preferredModelId: null, prompt: "private-prompt"
+  }, false);
+  await manager.syncNowAndWait();
+  store.change("desktop", run, { status: "completed", result: "private-answer" });
+  daemonDb.appendChatMessage({ sessionId, role: "assistant", content: "ordinary-after" });
+  const status = await manager.syncNowAndWait();
+  assert.equal(status.pendingConversations, 0);
+  const wire = requests.flatMap(({ body }) => body.conversations?.flatMap((c) => c.messages.map((m) => m.content)) ?? []);
+  assert.deepEqual(wire, ["ordinary-before", "ordinary-after"]);
+  const exported = daemonDb.readProjectConversationSources(home, 20, 20);
+  assert.deepEqual(exported[0].messages.map((m) => m.text), wire);
+  assert.deepEqual(daemonDb.getChatMessages(sessionId).map((m) => m.content), wire);
+  assert.equal(daemonDb.getChatMessages(sessionId, 200, "desktop").length, 4);
+  assert.equal(daemonDb.getChatMessages(sessionId, 200, "different").length, 2);
 });

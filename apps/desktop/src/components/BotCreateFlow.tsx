@@ -18,6 +18,7 @@ import {
   Zap
 } from "lucide-react";
 import type {
+  BotInfo,
   BotPackageBundle,
   BotTemplate,
   BotTemplateCategory,
@@ -68,7 +69,10 @@ const CATEGORIES: Array<{ id: "all" | BotTemplateCategory; zh: string; en: strin
   { id: "personal", zh: "个人效率", en: "Personal" }
 ];
 
+type AgentProfileMode = { edit?: BotInfo; prefill?: Pick<BotInfo, "name" | "persona">; error?: string };
+
 export interface BotCreateFlowProps {
+  agentProfile?: AgentProfileMode;
   templates: BotTemplate[];
   loadingTemplates: boolean;
   initialMode?: "templates" | "blank" | "import";
@@ -85,6 +89,7 @@ export interface BotCreateFlowProps {
 }
 
 export function BotCreateFlow({
+  agentProfile,
   templates,
   loadingTemplates,
   initialMode = "blank",
@@ -144,6 +149,7 @@ export function BotCreateFlow({
 
   return (
     <BotCreateStudio
+      agentProfile={agentProfile}
       template={selectedTemplate}
       seedName={seedName}
       experts={experts}
@@ -178,7 +184,7 @@ export function BotQuickCreateModal(props: BotCreateFlowProps & { open: boolean 
         ref={dialogRef}
         role="dialog"
         aria-modal="true"
-        aria-label={lang === "en" ? "Create a bot" : "创建 Bot"}
+        aria-label={flowProps.agentProfile ? (lang === "en" ? "Agent profile" : "智能体配置") : lang === "en" ? "Create a bot" : "创建 Bot"}
         className={`oc-dialog-surface max-h-[calc(100vh-48px)] w-full overflow-y-auto ${
           isWide ? "max-w-[920px] p-5" : "max-w-[540px]"
         }`}
@@ -426,6 +432,7 @@ function BotTemplatesBrowser({
 }
 
 function BotCreateStudio({
+  agentProfile,
   template,
   seedName,
   experts,
@@ -440,6 +447,7 @@ function BotCreateStudio({
   onCancel,
   onSubmit
 }: {
+  agentProfile?: AgentProfileMode;
   template: BotTemplate | null;
   seedName: string;
   experts: ExpertConfig[];
@@ -454,14 +462,15 @@ function BotCreateStudio({
   onCancel: () => void;
   onSubmit: (input: CreateBotInput, options: { startFirstRun: boolean }) => Promise<void> | void;
 }) {
+  const editing = agentProfile?.edit;
   const defaultAvatar = template?.avatar
     ? normalizeBotAvatarId(template.avatar)
     : ANIMATED_3D_BOT_AVATARS[existingBotCount % ANIMATED_3D_BOT_AVATARS.length].id;
 
-  const [name, setName] = useState(template?.name ?? seedName);
-  const [avatar, setAvatar] = useState(defaultAvatar);
+  const [name, setName] = useState(editing?.name ?? agentProfile?.prefill?.name ?? template?.name ?? seedName);
+  const [avatar, setAvatar] = useState(editing?.avatar ?? defaultAvatar);
   const [accentColor, setAccentColor] = useState(template?.accentColor ?? ACCENT_COLORS[0]);
-  const [persona, setPersona] = useState(() => initialBotRole(template));
+  const [persona, setPersona] = useState(() => editing?.persona ?? agentProfile?.prefill?.persona ?? initialBotRole(template));
   const [keptSkills, setKeptSkills] = useState<Set<string>>(
     () => new Set(template?.skills.map((s) => s.id) ?? [])
   );
@@ -469,9 +478,9 @@ function BotCreateStudio({
   const [createEvents, setCreateEvents] = useState(false);
 
   const [expertId, setExpertId] = useState<string | null>(null);
-  const [preferredModelId, setPreferredModelId] = useState("");
+  const [preferredModelId, setPreferredModelId] = useState(editing?.preferredModelId ?? "");
   const [pendingLocal, setPendingLocal] = useState<PendingLocalSelection | null>(null);
-  const [reasoningEffort, setReasoningEffort] = useState<ReasoningEffort>("default");
+  const [reasoningEffort, setReasoningEffort] = useState<ReasoningEffort>(editing?.reasoningEffort ?? "default");
   const [projectPath, setProjectPath] = useState("");
   const [approvalMode, setApprovalMode] = useState<"manual" | "policy">("manual");
   const [startFirstRun, setStartFirstRun] = useState(true);
@@ -506,11 +515,12 @@ function BotCreateStudio({
   };
 
   const validExpert = canBindBotExpert(expertId, experts);
+  const validRole = !agentProfile || Boolean(persona.trim());
   const selectedProject = projects.find((p) => p.path === projectPath);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!name.trim() || !validExpert || busy || importingLocal) return;
+    if (!name.trim() || !validRole || !validExpert || busy || importingLocal) return;
     setLocalImportError(null);
     let finalModelId = preferredModelId || undefined;
     if (pendingLocal && !pendingLocal.imported) {
@@ -541,7 +551,7 @@ function BotCreateStudio({
         createSchedules: template ? createSchedules : undefined,
         createEvents: template ? createEvents : undefined
       },
-      { startFirstRun }
+      { startFirstRun: agentProfile ? false : startFirstRun }
     );
   };
 
@@ -575,7 +585,9 @@ function BotCreateStudio({
               </button>
             )}
             <h3 className="text-[14px] font-semibold text-fg">
-              {template
+              {agentProfile
+                ? (editing ? (isEn ? "Edit agent" : "编辑智能体") : (isEn ? "New agent" : "新建智能体"))
+                : template
                 ? isEn ? `New bot · ${template.name}` : `新建 bot · ${template.name}`
                 : isEn ? "New bot" : "新建 bot"}
             </h3>
@@ -655,7 +667,7 @@ function BotCreateStudio({
 
           <input
             data-bot-focus
-            aria-label={isEn ? "Bot name" : "Bot 名称"}
+            aria-label={agentProfile ? (isEn ? "Agent name" : "智能体名称") : isEn ? "Bot name" : "Bot 名称"}
             required
             maxLength={40}
             value={name}
@@ -667,10 +679,11 @@ function BotCreateStudio({
 
         <label className="block">
           <span className="mb-1.5 block text-[11.5px] font-medium text-fg-muted">
-            {isEn ? "Role and boundaries · SOUL.md" : "职责与边界 · SOUL.md"}
+            {agentProfile ? (isEn ? "Role and instructions" : "职责与交付要求") : isEn ? "Role and boundaries · SOUL.md" : "职责与边界 · SOUL.md"}
           </span>
           <textarea
             rows={4}
+            required={Boolean(agentProfile)}
             maxLength={2000}
             value={persona}
             onChange={(e) => setPersona(e.target.value)}
@@ -733,15 +746,24 @@ function BotCreateStudio({
           </div>
         )}
 
-        <BotExpertField
+        {agentProfile?.prefill && <p className="text-xs leading-relaxed text-fg">
+          {isEn ? "Only the name and description were prefilled. No template link, instructions or permissions are copied."
+            : "仅预填名称和简介，不绑定模板，也不复制模板指令或工具权限。"}
+        </p>}
+        {agentProfile ? (
+          <p className="text-xs leading-relaxed text-fg-muted">
+            {isEn ? "A shared Bot profile. Independent runs use the role above and one text prompt only. No files, tools or chat history. Choose an API or official cloud model, not a local CLI."
+              : "与 Bot 共用此配置。独立调用只使用上述职责和本次输入，不读取项目文件或对话历史，不调用工具。请选择 API 或官方云模型，不支持本机 CLI。"}
+          </p>
+        ) : <BotExpertField
           experts={experts}
           expertId={expertId}
           onChange={setExpertId}
           isEn={isEn}
           disabled={busy || importingLocal}
-        />
+        />}
 
-        <div className="grid grid-cols-2 gap-3">
+        <div className={agentProfile ? "min-w-0" : "grid grid-cols-2 gap-3"}>
           <div className="min-w-0">
             <div className="mb-1.5 text-[11.5px] font-medium text-fg-muted">
               {isEn ? "Model" : "模型"}
@@ -750,7 +772,8 @@ function BotCreateStudio({
               value={preferredModelId}
               pendingLocal={pendingLocal}
               models={models}
-              taskModels={taskModels}
+              apiOnly={Boolean(agentProfile)}
+              taskModels={agentProfile ? taskModels?.filter(option => option.source !== "local" && !option.providerId) : taskModels}
               onChange={(nextId, nextPending) => {
                 setLocalImportError(null);
                 if (preferredModelId !== nextId) setReasoningEffort("default");
@@ -763,9 +786,10 @@ function BotCreateStudio({
               align="left"
             />
           </div>
-          <BotApprovalField isEn={isEn} value={approvalMode} onChange={setApprovalMode} />
+          {!agentProfile && <BotApprovalField isEn={isEn} value={approvalMode} onChange={setApprovalMode} />}
         </div>
 
+        {agentProfile?.error && <p role="alert" className="break-words text-xs text-red">{agentProfile.error}</p>}
         {localImportError && (
           <div className="rounded-xl border border-red/25 bg-red-bg px-3 py-2 text-[11.5px] text-red">
             {localImportError}
@@ -773,7 +797,7 @@ function BotCreateStudio({
         )}
 
         {/* 轻量级「+ 关联项目」胶囊（对齐 Orca + Link to a project） */}
-        <div className="flex flex-wrap items-center gap-2">
+        {!agentProfile && <div className="flex flex-wrap items-center gap-2">
           <div className="relative" ref={projectWrapRef} onKeyDown={(event) => {
             if (projectMenuOpen && event.key === "Escape") {
               event.preventDefault();
@@ -835,11 +859,16 @@ function BotCreateStudio({
               </div>
             )}
           </div>
-        </div>
+        </div>}
 
         {/* 底栏 */}
         <div className="flex items-center justify-between gap-2 border-t border-line pt-4">
-          <div className="flex items-center gap-3 text-[11.5px] text-fg-faint">
+          {agentProfile ? (
+            <span className="text-[11.5px] text-fg-muted">
+              {editing ? (isEn ? "Shared profile · existing runs unchanged" : "同步修改 Bot，不影响已启动的任务")
+                : (isEn ? "Select after saving. Send to run." : "保存后选中，点击发送才会运行")}
+            </span>
+          ) : <div className="flex items-center gap-3 text-[11.5px] text-fg-faint">
             <button
               type="button"
               onClick={onOpenTemplates}
@@ -863,18 +892,18 @@ function BotCreateStudio({
               />
               <span>{isEn ? "Open chat" : "创建后立即对话"}</span>
             </label>
-          </div>
+          </div>}
 
           <button
             type="submit"
-            disabled={busy || importingLocal || !name.trim() || !validExpert}
+            disabled={busy || importingLocal || !name.trim() || !validRole || !validExpert}
             className={PRIMARY}
           >
             {importingLocal || busy ? <Loader2 size={13} className="animate-spin" /> : <Sparkles size={13} />}
             <span>
               {importingLocal
                 ? isEn ? "Connecting…" : "接入引擎中…"
-                : isEn ? "Create bot" : "创建 Bot"}
+                : agentProfile ? (isEn ? "Save agent" : "保存智能体") : isEn ? "Create bot" : "创建 Bot"}
             </span>
           </button>
         </div>

@@ -2,6 +2,8 @@
  * 桌面端工作台视图模型：任务列表 / 任务时间线 / 审批。
  * 仅做展示态聚合，不含业务逻辑（核壳分离基线），全部事实来自 Daemon 事件。
  */
+import { TaskInputSchema, type TaskInput } from "@myagent/protocol-sdk";
+import { mergeComputerAction } from "./computer-preview";
 import type { AttachmentDisplay } from "./document-attachments";
 import type { DagExecutionPlan, DagNodeStatus, ExpertConfig, LogicalModel, ModelRetryEvent, TaskModelChoice, TaskModelOption } from "@myagent/protocol-sdk";
 
@@ -51,6 +53,10 @@ export interface ApprovalItem {
     amount?: number;
     reason?: string;
     source?: "agent" | "remote";
+    button?: "left" | "right";
+    clicks?: 1 | 2;
+    mode?: "view" | "control";
+    durationMinutes?: number;
   };
   createdAt?: number;
 }
@@ -316,28 +322,17 @@ export interface ComputerActionEntry {
   actionType: string;
   status: "awaiting_approval" | "running" | "completed" | "failed";
   frontApp: string;
-  summary: string;
-  reason?: string;
+  round: number;
+  rejected?: boolean;
   x?: number;
   y?: number;
-  text?: string;
-  keys?: string;
   direction?: "up" | "down";
   amount?: number;
   logicalWidth?: number;
   logicalHeight?: number;
   screenshotDataUrl?: string;
-  description?: string;
-  error?: string;
+  capturedAt?: number;
   timestamp: number;
-}
-
-export interface ComputerFrameSnapshot {
-  dataUrl: string;
-  logicalWidth: number;
-  logicalHeight: number;
-  frontApp: string;
-  capturedAt: number;
 }
 
 export interface TaskDetail {
@@ -346,9 +341,11 @@ export interface TaskDetail {
   lastSeq: number;
   loaded: boolean;
   finished?: TurnEndStatus;
+  input?: TaskInput;
   worktree?: WorktreeView;
   swarm?: EphemeralSwarmView;
   computerActions?: ComputerActionEntry[];
+  computerRound?: number;
 }
 
 export function emptyDetail(loaded = false): TaskDetail {
@@ -606,7 +603,11 @@ export function applyTaskEvent(detail: TaskDetail, ev: Record<string, unknown>):
       const boardTaskId = String(ev.boardTaskId ?? "");
       const agentId = String(ev.agentId ?? "");
       const agentName = String(ev.agentName ?? agentId);
-      const title = cur.tasks.find((t) => t.id === boardTaskId)?.title ?? boardTaskId;
+      const existing = cur.tasks.find((t) => t.id === boardTaskId);
+      // A claim is a one-way transition. A replay with a newer seq is not a restart.
+      if (!existing || existing.status !== "open" || !agentId ||
+        cur.agents.some(a => a.id === agentId && a.status === "destroyed")) break;
+      const title = existing.title;
       let swarm: EphemeralSwarmView = {
         ...cur,
         agents: cur.agents.map((a) => (a.id === agentId ? { ...a, status: "busy" } : a)),
@@ -798,11 +799,21 @@ export function applyTaskEvent(detail: TaskDetail, ev: Record<string, unknown>):
       }
       break;
     }
+    case "task.round_recalled":
+    case "task.turn_edited":
+      next.input = undefined;
+      break;
+    case "task.started":
+      next.input = undefined;
+      next.finished = undefined;
+      break;
     case "task.follow_up": {
+      next.input = undefined;
+      next.computerRound = Number(ev.round ?? currentRound(next) + 1);
       next.items.push({
         kind: "follow_up",
         prompt: String(ev.prompt ?? ""),
-        round: Number(ev.round ?? 1),
+        round: next.computerRound,
         attachmentIds: Array.isArray(ev.attachmentIds) ? ev.attachmentIds.map(String) : undefined
       });
       next.finished = undefined;
@@ -872,41 +883,18 @@ export function applyTaskEvent(detail: TaskDetail, ev: Record<string, unknown>):
       break;
     }
     case "computer.action": {
-      const actionId = String(ev.actionId ?? `ca_${Date.now()}`);
-      const prevList = next.computerActions ?? [];
-      const prevIdx = prevList.findIndex((a) => a.actionId === actionId);
-      const prev = prevIdx >= 0 ? prevList[prevIdx] : undefined;
-      const entry: ComputerActionEntry = {
-        actionId,
-        taskId: String(ev.taskId ?? prev?.taskId ?? ""),
-        actionType: String(ev.actionType ?? prev?.actionType ?? "computer.action"),
-        status: (ev.status as ComputerActionEntry["status"]) ?? prev?.status ?? "running",
-        frontApp: String(ev.frontApp ?? prev?.frontApp ?? ""),
-        summary: String(ev.summary ?? prev?.summary ?? ""),
-        reason: typeof ev.reason === "string" ? ev.reason : prev?.reason,
-        x: typeof ev.x === "number" ? ev.x : prev?.x,
-        y: typeof ev.y === "number" ? ev.y : prev?.y,
-        text: typeof ev.text === "string" ? ev.text : prev?.text,
-        keys: typeof ev.keys === "string" ? ev.keys : prev?.keys,
-        direction: ev.direction === "up" || ev.direction === "down" ? ev.direction : prev?.direction,
-        amount: typeof ev.amount === "number" ? ev.amount : prev?.amount,
-        logicalWidth: typeof ev.logicalWidth === "number" ? ev.logicalWidth : prev?.logicalWidth,
-        logicalHeight: typeof ev.logicalHeight === "number" ? ev.logicalHeight : prev?.logicalHeight,
-        screenshotDataUrl: typeof ev.screenshotDataUrl === "string" ? ev.screenshotDataUrl : prev?.screenshotDataUrl,
-        description: typeof ev.description === "string" ? ev.description : prev?.description,
-        error: typeof ev.error === "string" ? ev.error : prev?.error,
-        timestamp: typeof ev.timestamp === "number" ? ev.timestamp : Date.now()
-      };
-      const updated = prevIdx >= 0
-        ? prevList.map((a, i) => (i === prevIdx ? entry : a))
-        : [...prevList.slice(-39), entry];
-      next.computerActions = updated;
+      // 与对话分轮一致；重连和历史回放也不把上轮截图带入新一轮。
+      const round = next.computerRound ?? 1;
+      next.computerActions = mergeComputerAction(next.computerActions ?? [], ev, round, Boolean(next.finished));
       break;
     }
     case "task.finished": {
       const status = turnEndStatus(ev.status);
       const ts = typeof ev.timestamp === "number" ? ev.timestamp : Date.now();
       next.finished = status;
+      const parsed = status === "waiting_input" ? TaskInputSchema.safeParse(ev.input) : null;
+      next.input = parsed?.success && (!next.computerRound || next.computerRound === parsed.data.round)
+        ? parsed.data : undefined;
       next.items.push({ kind: "finished", status });
       // 任务进入终态时，收敛所有尚未落盘终态的运行中节点，避免右侧编程视图永久停留在「执行中」
       const settledStatus: DagNodeStatus = status === "completed" || status === "waiting_input" ? "completed" : "failed";

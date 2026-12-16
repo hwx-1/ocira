@@ -1,3 +1,6 @@
+import { isDockApproval } from "../lib/decision-queue";
+import { DecisionCard } from "./visual/DecisionCard";
+import { ComputerApproval, ComputerUseMiniWindow, ComputerUseRecap, formatActionLabel } from "./visual/ComputerUseMiniWindow";
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Check,
@@ -85,7 +88,7 @@ interface TaskThreadProps {
   onDiscardWorktree?: () => void;
   onEditPrompt?: (newPrompt: string, attachmentIds: string[], round: number) => Promise<void> | void;
   onCancelRunning?: () => void;
-  onOpenComputerWindow?: () => void;
+  computerWindowNonce?: number;
   /** 对话内悬浮执行面板 */
   executionOpen: boolean;
   executionPanel?: React.ReactNode;
@@ -192,7 +195,7 @@ export function TaskThread(props: TaskThreadProps) {
     onDiscardWorktree,
     onEditPrompt,
     onCancelRunning,
-    onOpenComputerWindow,
+    computerWindowNonce,
     executionOpen,
     executionPanel,
     onToggleExecution,
@@ -506,6 +509,7 @@ export function TaskThread(props: TaskThreadProps) {
             </div>
           </div>
           {executionPanel}
+          <ComputerUseMiniWindow key={task.id} tasks={[task]} openNonce={computerWindowNonce} />
           <JumpToLatestButton
             visible={jump.visible}
             unread={jump.unread}
@@ -555,6 +559,7 @@ export function TaskThread(props: TaskThreadProps) {
             onOpenVisual={openVisualForNode}
           />
         )}
+        <DecisionCard key={task.id} tasks={[{ ...task, label: task.title || task.prompt }]} />
         <div className="relative z-10">{composer}</div>
       </div>
 
@@ -955,13 +960,15 @@ function TurnSection({
         </div>
       )}
 
+      <ComputerUseRecap task={task} round={turn.round} detail={detail} />
+
       {/* 本轮用了临时多 Agent 协同才出现；本轮没用就不出现，历史轮次留在各自那一轮里回看 */}
       {swarm && (swarm.agents.length > 0 || swarm.tasks.length > 0) && (
         <EphemeralSwarmCard swarm={swarm} detail={detail} />
       )}
 
-      {/* 待人工审批卡片：始终暴露在主对话流中 */}
-      {pendingApprovalItems.map((item) => (
+      {/* The dock handles these requests; keep the dedicated computer/plugin review UI. */}
+      {pendingApprovalItems.filter(it => !isDockApproval(it.approval)).map((item) => (
         <ApprovalCard
           key={item.approval.approvalId}
           item={item}
@@ -1092,11 +1099,11 @@ function ProcessItemView({
       return <TerminalBlock text={item.text} defaultOpen={false} />;
     case "approval":
       return (
-        <div className="flex min-w-0 items-center gap-2 py-[3px] text-[12.5px] text-fg-muted" title={item.approval.summary}>
+        <div className="flex min-w-0 items-center gap-2 py-[3px] text-[12.5px] text-fg-muted" title={item.approval.actionType.startsWith("computer.") ? formatActionLabel(item.approval.actionType) : item.approval.summary}>
           {item.approved ? <ShieldCheck size={13} className="shrink-0 text-green" /> : <ShieldAlert size={13} className="shrink-0 text-red" />}
           <span className="shrink-0">{item.resolved ? (item.approved ? "已允许" : "已拒绝") : "审批已失效"}</span>
-          <span className="min-w-0 truncate text-fg-faint">{item.approval.summary}</span>
-          {item.feedback && <span className="min-w-0 truncate text-fg-faint">· {item.feedback}</span>}
+          <span className="min-w-0 truncate text-fg-faint">{item.approval.actionType.startsWith("computer.") ? formatActionLabel(item.approval.actionType) : item.approval.summary}</span>
+          {item.feedback && !item.approval.actionType.startsWith("computer.") && <span className="min-w-0 truncate text-fg-faint">· {item.feedback}</span>}
         </div>
       );
     case "job":
@@ -1338,14 +1345,19 @@ export function ApprovalCard({
   const [rejectingPlan, setRejectingPlan] = React.useState(false);
   const [planFeedback, setPlanFeedback] = React.useState("");
   const isResolved = resolved || !pending;
+  if (approval.actionType.startsWith("computer.")) return (
+    <div className="rounded-xl bg-subtle p-3.5">
+      {isResolved ? <span className="text-xs text-fg-muted">{formatActionLabel(approval.actionType)} · {
+        resolved ? (approved ? "已允许" : "已拒绝") : "无待处理请求"
+      }</span> : <ComputerApproval key={approval.approvalId} item={approval} />}
+    </div>
+  );
   const actionLabel =
     approval.actionType === "fs.writeFile"
       ? "写入文件"
-      : approval.actionType.startsWith("computer.")
-        ? "手机远程电脑操控"
-        : approval.actionType === "plan.review"
-          ? "执行前计划审查"
-          : "执行命令";
+      : approval.actionType === "plan.review"
+        ? "执行前计划审查"
+        : "执行命令";
 
   return (
     <div className={`rounded-xl p-3.5 ${isResolved ? "bg-subtle" : "bg-amber-bg"}`}>
@@ -1377,16 +1389,6 @@ export function ApprovalCard({
           </ol>
         </div>
       ) : null}
-      {approval.actionType.startsWith("computer.") && (
-        <div className="mb-2 rounded-lg bg-surface/80 px-2.5 py-2 text-[11.5px] leading-[1.6] text-fg-muted">
-          <div>目标应用：{approval.payload.frontApp ?? "未知"}</div>
-          {approval.payload.x !== undefined && <div>坐标：({approval.payload.x}, {approval.payload.y})</div>}
-          {approval.payload.text && <div className="break-all">文本：{approval.payload.text}</div>}
-          {approval.payload.keys && <div>按键：{approval.payload.keys}</div>}
-          {approval.payload.direction && <div>滚动：{approval.payload.direction} × {approval.payload.amount ?? 5}</div>}
-          <div className="text-amber">此请求来自手机远程操控；允许后只执行这一次动作。</div>
-        </div>
-      )}
       {approval.payload.command && (
         <pre className="m-0 rounded-lg bg-surface/80 px-2.5 py-2 font-code text-[11.5px] break-all whitespace-pre-wrap text-fg">
           $ {approval.payload.command}

@@ -1,580 +1,343 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import {
-  ArrowDown,
-  ArrowUp,
-  Camera,
-  Check,
-  CheckCircle2,
-  ChevronDown,
-  ChevronUp,
-  CircleX,
-  ExternalLink,
-  Keyboard,
-  Loader2,
-  Maximize2,
-  Minimize2,
-  Minus,
-  Monitor,
-  MousePointerClick,
-  RefreshCw,
-  ShieldAlert,
-  X
+  Check, ChevronDown, CircleAlert, Eye, EyeOff, Loader2, Maximize2, Minimize2, Minus,
+  Monitor, ShieldAlert, Square, X
 } from "lucide-react";
 import {
-  relativeTime,
-  type ApprovalItem,
-  type ComputerActionEntry,
-  type ComputerFrameSnapshot
-} from "../../lib/workspace-types";
+  actionLabels, actionsFor, actionStatus, formatActionLabel, formatAppLabel, isRemoteApproval, selectComputerActivity,
+  taskLive, unfinished, type ComputerTask
+} from "../../lib/computer-preview";
+import type { ApprovalItem, ComputerActionEntry, TaskDetail } from "../../lib/workspace-types";
+import "./computer-preview.css";
 
-export interface ComputerUseMiniWindowProps {
-  actions: ComputerActionEntry[];
-  latestFrame: ComputerFrameSnapshot | null;
-  pendingApprovals: ApprovalItem[];
-  approvalBusy?: Record<string, "approve" | "reject">;
-  onResolve?: (approvalId: string, approved: boolean, feedback?: string) => void;
-  onRefreshFrame: () => Promise<unknown>;
-  onOpenTask?: (taskId: string) => void;
-  /** 外部手动唤起小窗（例如点击编程视图顶栏按钮） */
-  openNonce?: number;
+export { formatActionLabel, formatAppLabel } from "../../lib/computer-preview";
+
+interface ComputerUseState {
+  details: Record<string, TaskDetail>;
+  approvals: ApprovalItem[];
+  connected: boolean;
+  busy: Record<string, "approve" | "reject">;
+  ensureDetail: (taskId: string, force?: boolean) => Promise<void>;
+  resolve: (id: string, approved: boolean) => Promise<boolean>;
+  cancel: (taskId: string) => Promise<{ cancelled: boolean }>;
 }
 
-type WindowMode = "normal" | "expanded" | "minimized" | "closed";
+export const ComputerUseContext = createContext<ComputerUseState | null>(null);
 
-/** 将 macOS bundle id（如 com.apple.Safari）美化为短应用名 */
-export function formatAppLabel(bundleId: string): string {
-  const trimmed = bundleId.trim();
-  if (!trimmed) return "桌面";
-  const parts = trimmed.split(".");
-  return parts[parts.length - 1] || trimmed;
+const iconButton = "inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-fg-muted hover:bg-hover hover:text-fg";
+const smallButton = "inline-flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-xs text-fg-muted hover:bg-hover hover:text-fg disabled:opacity-50";
+
+function IconButton({ label, onClick, children }: { label: string; onClick: () => void; children: ReactNode }) {
+  return <button type="button" title={label} aria-label={label} onClick={onClick} className={iconButton}>{children}</button>;
 }
 
-/** 格式化动作类型中文名 */
-export function formatActionLabel(actionType: string): string {
-  switch (actionType) {
-    case "computer.screenshot":
-      return "截屏观察";
-    case "computer.click":
-      return "鼠标点击";
-    case "computer.type":
-      return "输入文本";
-    case "computer.keys":
-      return "发送按键";
-    case "computer.scroll":
-      return "页面滚动";
-    default:
-      return "桌面操控";
-  }
+function clock(time: number) {
+  return new Date(time).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
 }
 
-/** 将按键串（如 cmd+shift+p）拆成键帽显示 */
-function formatKeyCaps(keys: string): string[] {
-  const MAP: Record<string, string> = {
-    cmd: "⌘",
-    command: "⌘",
-    meta: "⌘",
-    ctrl: "⌃",
-    control: "⌃",
-    alt: "⌥",
-    option: "⌥",
-    shift: "⇧",
-    return: "↵",
-    enter: "↵",
-    escape: "Esc",
-    tab: "⇥",
-    space: "Space",
-    delete: "⌫",
-    up: "↑",
-    down: "↓",
-    left: "←",
-    right: "→"
-  };
-  return keys
-    .split("+")
-    .map((p) => p.trim())
-    .filter(Boolean)
-    .map((p) => MAP[p.toLowerCase()] ?? p.toUpperCase());
+function locationLabel({ x, y, direction, amount }: ApprovalItem["payload"]) {
+  if (typeof x === "number" && typeof y === "number") return " · (" + x + ", " + y + ")";
+  if (direction) return " · " + (direction === "down" ? "向下" : "向上") + " × " + (amount ?? 5);
+  return "";
 }
 
-/**
- * Codex 风格电脑操控小窗可视化（Picture-in-Picture）：
- * - 当检测到 computer.* 动作或审批时自动在右下角弹出（支持自由拖拽、放大、最小化为胶囊或关闭）；
- * - 实时渲染桌面画面，并在画面上叠加点击准星/波纹、输入文本 HUD、按键键帽与滚动方向；
- * - 待审批时支持直接在小窗内一键允许或拒绝，并可回看近期操控步骤。
- */
-export function ComputerUseMiniWindow({
-  actions,
-  latestFrame,
-  pendingApprovals,
-  approvalBusy,
-  onResolve,
-  onRefreshFrame,
-  onOpenTask,
-  openNonce = 0
-}: ComputerUseMiniWindowProps) {
-  const computerApprovals = useMemo(
-    () => pendingApprovals.filter((a) => a.actionType.startsWith("computer.")),
-    [pendingApprovals]
-  );
-
-  const hasActivity = actions.length > 0 || computerApprovals.length > 0 || Boolean(latestFrame);
-  const [mode, setMode] = useState<WindowMode>(() => (hasActivity ? "normal" : "closed"));
-  const [selectedActionId, setSelectedActionId] = useState<string | null>(null);
-  const [historyOpen, setHistoryOpen] = useState(false);
-  const [refreshing, setRefreshing] = useState(false);
-  const [refreshError, setRefreshError] = useState<string | null>(null);
-
-  // 拖拽偏移量（相对于右下角初始锚点）
-  const [offset, setOffset] = useState({ x: 0, y: 0 });
-  const dragRef = useRef<{ startX: number; startY: number; origX: number; origY: number } | null>(null);
-  const lastSeenKeyRef = useRef<string>("");
-
-  const latestAction = actions[actions.length - 1] ?? null;
-
-  // 有新的电脑操控动作或待审批请求到达时，自动唤起小窗并切回最新动作
-  useEffect(() => {
-    const key = `${latestAction?.actionId ?? ""}:${latestAction?.status ?? ""}:${computerApprovals.map((a) => a.approvalId).join(",")}`;
-    if (!hasActivity || key === lastSeenKeyRef.current) return;
-    lastSeenKeyRef.current = key;
-    setSelectedActionId(null);
-    setMode((prev) => (prev === "closed" ? "normal" : prev));
-  }, [hasActivity, latestAction?.actionId, latestAction?.status, computerApprovals]);
-
-  // 外部手动唤起
-  useEffect(() => {
-    if (openNonce > 0) {
-      setMode((prev) => (prev === "expanded" ? "expanded" : "normal"));
-    }
-  }, [openNonce]);
-
-  const activeAction = useMemo(() => {
-    if (selectedActionId) {
-      const found = actions.find((a) => a.actionId === selectedActionId);
-      if (found) return found;
-    }
-    return latestAction;
-  }, [actions, selectedActionId, latestAction]);
-
-  // 优先展示选中动作自带的截图，否则回退到最近一帧画面
-  const displayFrameUrl = activeAction?.screenshotDataUrl ?? latestFrame?.dataUrl ?? null;
-  const logicalWidth = activeAction?.logicalWidth ?? latestFrame?.logicalWidth ?? 1440;
-  const logicalHeight = activeAction?.logicalHeight ?? latestFrame?.logicalHeight ?? 900;
-  const frontApp = activeAction?.frontApp || latestFrame?.frontApp || "";
-
-  const isRunning = activeAction?.status === "running";
-  const isWaiting = computerApprovals.length > 0 || activeAction?.status === "awaiting_approval";
-  const isFailed = activeAction?.status === "failed";
-  const primaryApproval = computerApprovals[0] ?? null;
-
-  const handleRefresh = async () => {
-    if (refreshing) return;
-    setRefreshing(true);
-    setRefreshError(null);
+/** 审批作为独立事实展示。不会因为某次点击与当前工具同名，就把另一条请求当作已批准。 */
+export function ComputerApproval({ item }: { item: ApprovalItem }) {
+  const context = useContext(ComputerUseContext);
+  const [reviewing, setReviewing] = useState(false);
+  const [error, setError] = useState(false);
+  const { taskId, approvalId, actionType } = item;
+  const pending = context?.approvals.find(a => a.approvalId === approvalId && a.taskId === taskId && a.actionType === actionType);
+  const payload = pending?.payload ?? item.payload;
+  const busy = context?.busy[approvalId];
+  const session = actionType === "computer.session";
+  const payloadValid = session ? (payload.mode === "view" || payload.mode === "control") &&
+    Number.isInteger(payload.durationMinutes) && Number(payload.durationMinutes) > 0 :
+    actionType === "computer.type" ? typeof payload.text === "string" :
+    actionType === "computer.keys" ? typeof payload.keys === "string" :
+    actionType === "computer.click" ? Number.isFinite(payload.x) && Number.isFinite(payload.y) :
+    actionType === "computer.scroll" ? !!payload.direction : actionLabels.has(actionType);
+  const decided = useRef(false);
+  const submit = async (approved: boolean) => {
+    if (!pending || !context?.connected || (!isRemoteApproval(pending) && context.details[taskId]?.finished) || busy || decided.current || (approved && (!reviewing || !payloadValid))) return;
+    decided.current = true;
+    setError(false);
     try {
-      await onRefreshFrame();
-    } catch (err) {
-      setRefreshError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setRefreshing(false);
-    }
+      if (!(await context.resolve(approvalId, approved))) setError(true);
+    } catch { setError(true); }
+    finally { decided.current = false; }
   };
-
-  const onDragStart = (e: React.PointerEvent<HTMLDivElement>) => {
-    if ((e.target as HTMLElement).closest("button")) return;
-    dragRef.current = { startX: e.clientX, startY: e.clientY, origX: offset.x, origY: offset.y };
-    e.currentTarget.setPointerCapture(e.pointerId);
-  };
-
-  const onDragMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    const drag = dragRef.current;
-    if (!drag) return;
-    const dx = e.clientX - drag.startX;
-    const dy = e.clientY - drag.startY;
-    const maxLeft = typeof window !== "undefined" ? -(window.innerWidth - 220) : -900;
-    const maxUp = typeof window !== "undefined" ? -(window.innerHeight - 160) : -600;
-    setOffset({
-      x: Math.min(20, Math.max(maxLeft, drag.origX + dx)),
-      y: Math.min(20, Math.max(maxUp, drag.origY + dy))
-    });
-  };
-
-  const onDragEnd = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!dragRef.current) return;
-    dragRef.current = null;
-    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-      e.currentTarget.releasePointerCapture(e.pointerId);
-    }
-  };
-
-  if (mode === "closed" || !hasActivity) return null;
-
-  // 最小化态：右下角紧凑悬浮胶囊
-  if (mode === "minimized") {
-    return (
-      <div
-        className="fixed right-5 bottom-5 z-40"
-        style={{ transform: `translate3d(${offset.x}px, ${offset.y}px, 0)` }}
-      >
-        <button
-          type="button"
-          onClick={() => setMode("normal")}
-          className={`flex items-center gap-2 rounded-full border px-3.5 py-2 text-[12px] font-medium shadow-lg transition-transform hover:scale-[1.02] ${
-            isWaiting
-              ? "border-amber-border bg-amber-bg text-amber"
-              : "border-line-strong bg-surface text-fg"
-          }`}
-          title="展开电脑操控小窗"
-        >
-          <span className="relative flex h-2 w-2 shrink-0">
-            {(isRunning || isWaiting) && (
-              <span
-                className={`absolute inline-flex h-full w-full animate-ping rounded-full opacity-75 ${
-                  isWaiting ? "bg-amber" : "bg-blue"
-                }`}
-              />
-            )}
-            <span
-              className={`relative inline-flex h-2 w-2 rounded-full ${
-                isWaiting ? "bg-amber" : isRunning ? "bg-blue" : isFailed ? "bg-red" : "bg-green"
-              }`}
-            />
-          </span>
-          <Monitor size={13} className="shrink-0" />
-          <span>电脑操控</span>
-          {frontApp && <span className="text-[11px] opacity-75">{formatAppLabel(frontApp)}</span>}
-          {activeAction && (
-            <span className="max-w-[140px] truncate text-[11px] opacity-80">
-              · {formatActionLabel(activeAction.actionType)}
-            </span>
-          )}
-          {computerApprovals.length > 0 && (
-            <span className="rounded-full bg-amber px-1.5 py-0.5 text-[10px] font-semibold text-white">
-              待审批 {computerApprovals.length}
-            </span>
-          )}
-        </button>
-      </div>
-    );
-  }
-
-  // 计算点击坐标在预览图中的百分比位置
-  const clickPos =
-    activeAction?.actionType === "computer.click" &&
-    typeof activeAction.x === "number" &&
-    typeof activeAction.y === "number" &&
-    logicalWidth > 0 &&
-    logicalHeight > 0
-      ? {
-          leftPct: Math.min(98, Math.max(2, (activeAction.x / logicalWidth) * 100)),
-          topPct: Math.min(98, Math.max(2, (activeAction.y / logicalHeight) * 100))
-        }
-      : null;
-
-  const isExpanded = mode === "expanded";
-  const widthClass = isExpanded ? "w-[660px] max-w-[calc(100vw-40px)]" : "w-[360px] max-w-[calc(100vw-32px)]";
-
   return (
-    <section
-      className={`fixed right-5 bottom-5 z-40 flex flex-col overflow-hidden rounded-2xl border border-line-strong bg-surface shadow-[0_14px_40px_rgba(0,0,0,0.18)] ${widthClass}`}
-      style={{ transform: `translate3d(${offset.x}px, ${offset.y}px, 0)` }}
-      aria-label="电脑操控实时小窗"
-    >
-      {/* 顶栏（支持拖拽移动小窗位置） */}
-      <div
-        className="flex cursor-grab items-center gap-2 border-b border-line bg-subtle/80 px-3 py-2 select-none active:cursor-grabbing"
-        onPointerDown={onDragStart}
-        onPointerMove={onDragMove}
-        onPointerUp={onDragEnd}
-      >
-        <span className="relative flex h-2 w-2 shrink-0">
-          {(isRunning || isWaiting) && (
-            <span
-              className={`absolute inline-flex h-full w-full animate-ping rounded-full opacity-75 ${
-                isWaiting ? "bg-amber" : "bg-blue"
-              }`}
-            />
-          )}
-          <span
-            className={`relative inline-flex h-2 w-2 rounded-full ${
-              isWaiting ? "bg-amber" : isRunning ? "bg-blue" : isFailed ? "bg-red" : "bg-green"
-            }`}
-          />
-        </span>
-
-        <Monitor size={13} className="shrink-0 text-fg-muted" />
-        <span className="text-[12px] font-semibold text-fg">电脑操控</span>
-
-        {frontApp && (
-          <span
-            className="max-w-[110px] truncate rounded-full border border-line bg-surface px-2 py-0.5 text-[10.5px] text-fg-muted"
-            title={frontApp}
-          >
-            {formatAppLabel(frontApp)}
-          </span>
-        )}
-
-        <span
-          className={`shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-medium ${
-            isWaiting
-              ? "bg-amber-bg text-amber"
-              : isRunning
-                ? "bg-blue/10 text-blue"
-                : isFailed
-                  ? "bg-red-bg text-red"
-                  : "bg-green-bg text-green"
-          }`}
-        >
-          {isWaiting ? "待审批" : isRunning ? "操控中" : isFailed ? "已中止" : "实时画面"}
-        </span>
-
-        <div className="flex-1" />
-
-        <button
-          type="button"
-          className="flex h-6 w-6 items-center justify-center rounded-md text-fg-muted hover:bg-hover hover:text-fg disabled:opacity-40"
-          title="立即截取当前画面"
-          disabled={refreshing}
-          onClick={() => void handleRefresh()}
-        >
-          <RefreshCw size={12} className={refreshing ? "animate-spin" : ""} />
-        </button>
-        <button
-          type="button"
-          className="flex h-6 w-6 items-center justify-center rounded-md text-fg-muted hover:bg-hover hover:text-fg"
-          title={isExpanded ? "还原小窗" : "放大预览"}
-          onClick={() => setMode(isExpanded ? "normal" : "expanded")}
-        >
-          {isExpanded ? <Minimize2 size={12} /> : <Maximize2 size={12} />}
-        </button>
-        <button
-          type="button"
-          className="flex h-6 w-6 items-center justify-center rounded-md text-fg-muted hover:bg-hover hover:text-fg"
-          title="最小化为悬浮胶囊"
-          onClick={() => setMode("minimized")}
-        >
-          <Minus size={12} />
-        </button>
-        <button
-          type="button"
-          className="flex h-6 w-6 items-center justify-center rounded-md text-fg-muted hover:bg-hover hover:text-fg"
-          title="关闭小窗（下次电脑操控时自动恢复）"
-          onClick={() => setMode("closed")}
-        >
-          <X size={12} />
-        </button>
+    <div className="min-w-0 break-words text-xs leading-5" data-computer-approval>
+      <div className="flex items-center gap-1.5 font-medium text-amber">
+        <ShieldAlert size={14} aria-hidden />
+        {isRemoteApproval(item) ? "远程设备" : "Agent"} · {formatActionLabel(actionType)}
       </div>
-
-      {/* 屏幕实时预览视口 */}
-      <div className="relative aspect-[16/10] w-full overflow-hidden bg-[#111318]">
-        {displayFrameUrl ? (
-          <img
-            src={displayFrameUrl}
-            alt="电脑操控实时画面"
-            className="h-full w-full object-contain select-none"
-            draggable={false}
-          />
-        ) : (
-          <div className="flex h-full w-full flex-col items-center justify-center gap-2 px-4 text-center text-white/75">
-            <Monitor size={24} className="opacity-60" />
-            <div className="text-[12px] font-medium">
-              {isWaiting ? "等待确认后执行电脑操控" : "等待屏幕画面帧…"}
-            </div>
-            <button
-              type="button"
-              disabled={refreshing}
-              onClick={() => void handleRefresh()}
-              className="mt-1 inline-flex items-center gap-1.5 rounded-full border border-white/20 bg-white/10 px-3 py-1 text-[11px] text-white hover:bg-white/20 disabled:opacity-50"
-            >
-              {refreshing ? <Loader2 size={11} className="animate-spin" /> : <Camera size={11} />}
-              <span>抓取当前画面</span>
+      <p className="m-0 break-all text-fg-muted">{payload.frontApp || "未提供目标应用"}{locationLabel(payload)}</p>
+      {session && payloadValid && <p className="m-0 text-red">
+        {payload.mode === "view" ? "仅观看屏幕" : "观看并控制屏幕"} · {payload.durationMinutes} 分钟
+      </p>}
+      {pending && context?.connected && (isRemoteApproval(pending) || !context.details[taskId]?.finished) ? (
+        <>
+          {reviewing && <div className="my-1 max-h-40 overflow-auto rounded-lg bg-subtle p-2 whitespace-pre-wrap break-all">
+            {payload.reason && <div>原因：{payload.reason}</div>}
+            {actionType === "computer.click" && <div>{payload.button === "right" ? "右键" : "左键"}{payload.clicks === 2 ? "双击" : "单击"}</div>}
+            {typeof payload.text === "string" && <div>将输入：{payload.text}</div>}
+            {typeof payload.keys === "string" && <div>按键：{payload.keys}</div>}
+            {payload.command && <div>操作：{payload.command}</div>}
+            {!payloadValid ? "缺少授权范围或操作内容，无法允许。" : session ?
+              "授权期间可连续访问，无需逐次确认。" : "仅允许本次操作。屏幕快照可能包含敏感信息。"}
+          </div>}
+          <div className="mt-1 flex flex-wrap items-center gap-1.5">
+            <button type="button" className={smallButton} disabled={!!busy} onClick={() => void submit(false)}>
+              {busy === "reject" && <Loader2 size={12} className="animate-spin" />} 拒绝
             </button>
+            <button type="button" className={smallButton} aria-expanded={reviewing} disabled={!!busy}
+              onClick={() => setReviewing(!reviewing)}>{reviewing ? "隐藏详情" : "查看申请"}</button>
+            {reviewing && <button type="button" disabled={!!busy || !payloadValid}
+              className="inline-flex items-center gap-1 rounded-full bg-accent px-3 py-1 text-xs text-accent-contrast disabled:opacity-50"
+              onClick={() => void submit(true)}>
+              {busy === "approve" && <Loader2 size={12} className="animate-spin" />}
+              {session ? "授权此会话" : "允许一次"}
+            </button>}
           </div>
-        )}
+          {error && <div role="alert" className="text-red">审批未提交，请检查连接后重试。</div>}
+        </>
+      ) : <span className="text-fg-muted">{context?.connected ? "当前无待处理请求" : "连接已断开，审批不可用"}</span>}
+    </div>
+  );
+}
 
-        {/* 点击坐标准星与波纹叠加层 */}
-        {clickPos && (
-          <div
-            className="pointer-events-none absolute -translate-x-1/2 -translate-y-1/2"
-            style={{ left: `${clickPos.leftPct}%`, top: `${clickPos.topPct}%` }}
-          >
-            <span className="absolute -inset-3 animate-ping rounded-full bg-blue/40" />
-            <span className="relative flex h-5 w-5 items-center justify-center rounded-full border-2 border-white bg-blue/90 shadow-md">
-              <span className="h-1.5 w-1.5 rounded-full bg-white" />
-            </span>
-            <span className="absolute top-6 left-1/2 -translate-x-1/2 rounded-full bg-black/80 px-2 py-0.5 font-code text-[10px] whitespace-nowrap text-white shadow">
-              ({Math.round(activeAction!.x!)}, {Math.round(activeAction!.y!)})
-            </span>
-          </div>
-        )}
+/** 手机会话不属于某个对话。保留独立的审批入口，绝不把其画面作为 Agent 预览。 */
+export function RemoteComputerApproval() {
+  const context = useContext(ComputerUseContext);
+  const requests = context?.approvals.filter(isRemoteApproval) ?? [];
+  if (!context?.connected || !requests.length) return null;
+  return <aside className="oc-computer-remote" aria-label="远程设备请求">
+    <ComputerApproval item={requests[0]} key={requests[0].approvalId} />
+    {requests.length > 1 && <div className="text-xs text-fg-muted">另有 {requests.length - 1} 项请求</div>}
+  </aside>;
+}
 
-        {/* 底部实时动作 HUD 浮条 */}
-        {activeAction && (
-          <div className="pointer-events-none absolute right-2.5 bottom-2.5 left-2.5 flex items-center gap-2 rounded-xl bg-black/75 px-2.5 py-1.5 text-[11px] text-white backdrop-blur-md">
-            <span className="shrink-0">
-              {activeAction.actionType === "computer.click" ? (
-                <MousePointerClick size={12} className="text-sky-300" />
-              ) : activeAction.actionType === "computer.type" || activeAction.actionType === "computer.keys" ? (
-                <Keyboard size={12} className="text-amber-300" />
-              ) : activeAction.actionType === "computer.scroll" ? (
-                activeAction.direction === "up" ? (
-                  <ArrowUp size={12} className="text-emerald-300" />
-                ) : (
-                  <ArrowDown size={12} className="text-emerald-300" />
-                )
-              ) : (
-                <Camera size={12} className="text-sky-300" />
-              )}
-            </span>
+/** 授权动作附带的静态快照。没有请求屏幕、轮询、外部地址、全局最近帧或跨动作回退。 */
+function Snapshot({ action }: { action: ComputerActionEntry }) {
+  const [visible, setVisible] = useState(false);
+  const [invalid, setInvalid] = useState(false);
+  if (!action.screenshotDataUrl) return null;
+  if (invalid) return <div className="py-1 text-xs text-fg-muted">快照不可用</div>;
+  return <div className="my-1">
+    <button type="button" className={smallButton} aria-expanded={visible} onClick={() => setVisible(!visible)}>
+      {visible ? <EyeOff size={13} /> : <Eye size={13} />} {visible ? "隐藏快照" : "查看本步快照"}
+      <span className="tabular-nums text-fg-faint">{clock(action.capturedAt ?? action.timestamp)}</span>
+    </button>
+    {visible && <div className="relative mx-auto w-fit max-w-full overflow-hidden rounded-lg bg-subtle">
+      <img src={action.screenshotDataUrl} alt="本步的已授权屏幕快照" draggable={false} onError={() => setInvalid(true)}
+        className="block max-h-[45vh] max-w-full object-contain" />
+    </div>}
+  </div>;
+}
 
-            {activeAction.actionType === "computer.keys" && activeAction.keys ? (
-              <div className="flex min-w-0 flex-1 items-center gap-1 overflow-hidden">
-                <span className="shrink-0 text-white/75">按键</span>
-                {formatKeyCaps(activeAction.keys).map((cap, idx) => (
-                  <kbd
-                    key={`${cap}_${idx}`}
-                    className="rounded border border-white/25 bg-white/15 px-1.5 py-0.5 font-code text-[10px] text-white"
-                  >
-                    {cap}
-                  </kbd>
-                ))}
-              </div>
-            ) : activeAction.actionType === "computer.type" && activeAction.text ? (
-              <span className="min-w-0 flex-1 truncate">
-                输入：<code className="font-code text-amber-200">{activeAction.text}</code>
-              </span>
-            ) : (
-              <span className="min-w-0 flex-1 truncate">{activeAction.summary || formatActionLabel(activeAction.actionType)}</span>
-            )}
+function Step({ action, live, connected }: { action: ComputerActionEntry; live: boolean; connected: boolean }) {
+  const pending = live && connected && unfinished(action);
+  return <div className="min-w-0 py-1">
+    <div className="flex min-w-0 items-center gap-1.5 text-xs">
+      {action.status === "completed" ? <Check size={14} className="shrink-0 text-green" /> :
+        pending ? <Loader2 size={13} className="shrink-0 animate-spin text-fg-muted" /> :
+        <CircleAlert size={13} className="shrink-0 text-red" />}
+      <span className="min-w-0 flex-1 truncate">{formatActionLabel(action.actionType)} · {formatAppLabel(action.frontApp)}{locationLabel(action)}</span>
+      <span className="shrink-0 text-fg-muted">{actionStatus(action, live, connected)}</span>
+      <time className="shrink-0 tabular-nums text-fg-faint">{clock(action.timestamp)}</time>
+    </div>
+    {action.screenshotDataUrl && <Snapshot key={action.actionId + ":" + action.capturedAt} action={action} />}
+  </div>;
+}
 
-            <span className="shrink-0 text-[10px] text-white/65">
-              {relativeTime(activeAction.timestamp)}
-            </span>
-          </div>
-        )}
-      </div>
+/** 只为进入可视区的历史任务补拉详情。没有电脑操作时不留下空卡片。 */
+export function ComputerUseRecap({ task, round, detail }: { task: ComputerTask; round?: number; detail?: TaskDetail }) {
+  const context = useContext(ComputerUseContext);
+  const target = useRef<HTMLDivElement>(null);
+  const [expanded, setExpanded] = useState(false);
+  const state = detail ?? context?.details[task.id];
+  const ensure = context?.ensureDetail;
+  useEffect(() => {
+    if (!context?.connected || !ensure || state?.loaded || !target.current || !window.IntersectionObserver) return;
+    const observer = new IntersectionObserver(entries => {
+      if (entries.some(entry => entry.isIntersecting)) {
+        observer.disconnect();
+        void ensure(task.id);
+      }
+    });
+    observer.observe(target.current);
+    return () => observer.disconnect();
+  }, [context?.connected, ensure, task.id, state?.loaded]);
+  const actions = actionsFor(task.id, state, round);
+  if (!actions.length) return state?.loaded ? null : <div ref={target} aria-hidden />;
+  const live = taskLive(task.status) && !state?.finished;
+  const done = actions.filter(a => a.status === "completed").length;
+  const rejected = actions.filter(a => a.rejected).length;
+  const failed = actions.filter(a => a.status === "failed" && !a.rejected).length;
+  const pending = actions.length - done - rejected - failed;
+  const inProgress = live ? actions.filter(a => unfinished(a) && a.round === (state?.computerRound ?? 1)).length : 0;
+  return <details className="group/computer min-w-0 text-fg" data-computer-recap
+    onToggle={event => setExpanded(event.currentTarget.open)}>
+    <summary className="flex cursor-pointer list-none flex-wrap items-center gap-1.5 py-1.5 text-xs text-fg-muted hover:text-fg">
+      <Monitor size={14} /> 电脑操作 · {actions.length} 步
+      {done > 0 && <span>完成 {done}</span>}
+      {rejected > 0 && <span>拒绝 {rejected}</span>}
+      {failed > 0 && <span className="text-red">失败 {failed}</span>}
+      {pending > inProgress && <span>未完成 {pending - inProgress}</span>}
+      {inProgress > 0 && <span>{context?.connected ? "处理中" : "已断开"} {inProgress}</span>}
+      <ChevronDown size={12} className="group-open/computer:rotate-180" />
+    </summary>
+    {expanded && <div className="max-h-64 overflow-y-auto pr-1">
+      {actions.map(action => <Step key={action.actionId} action={action}
+        live={live && (state?.computerRound ?? 1) === action.round} connected={!!context?.connected} />)}
+    </div>}
+  </details>;
+}
 
-      {/* 刷新错误提示 */}
-      {refreshError && (
-        <div className="border-t border-red/20 bg-red-bg px-3 py-1.5 text-[11px] text-red">
-          {refreshError}
-        </div>
-      )}
+function StopTask({ taskId, context }: { taskId: string; context: ComputerUseState }) {
+  const [state, setState] = useState<"idle" | "confirm" | "sending" | "waiting" | "failed">("idle");
+  const stop = async () => {
+    if (!context.connected || state !== "confirm") return;
+    setState("sending");
+    try { setState((await context.cancel(taskId)).cancelled ? "waiting" : "failed"); }
+    catch { setState("failed"); }
+  };
+  return <div className="flex flex-wrap items-center gap-1 text-xs text-fg-muted">
+    {state === "confirm" ? <>
+      <span>将停止整个任务，无法撤销已执行的操作。</span>
+      <button type="button" className={smallButton} onClick={() => setState("idle")}>返回</button>
+      <button type="button" className={smallButton} onClick={() => void stop()}>确认停止</button>
+    </> : state === "sending" || state === "waiting" ? <span role="status">已请求停止，等待任务结束</span> : <>
+      <button type="button" className={smallButton} onClick={() => setState("confirm")}><Square size={11} />停止整个任务</button>
+      {state === "failed" && <span role="alert" className="text-red">停止失败，请重试</span>}
+    </>}
+  </div>;
+}
 
-      {/* 待人工审批快捷条：直接在小窗内允许或拒绝 */}
-      {primaryApproval && onResolve && (
-        <div className="border-t border-amber-border bg-amber-bg px-3 py-2">
-          <div className="flex items-start gap-1.5 text-[11.5px] text-amber">
-            <ShieldAlert size={13} className="mt-0.5 shrink-0" />
-            <span className="min-w-0 flex-1 leading-[1.45] font-medium">{primaryApproval.summary}</span>
-          </div>
-          <div className="mt-2 flex items-center gap-1.5">
-            <button
-              type="button"
-              disabled={Boolean(approvalBusy?.[primaryApproval.approvalId])}
-              onClick={() => onResolve(primaryApproval.approvalId, true)}
-              className="inline-flex items-center gap-1 rounded-full bg-accent px-3 py-1 text-[11px] font-medium text-accent-contrast hover:opacity-90 disabled:opacity-50"
-            >
-              {approvalBusy?.[primaryApproval.approvalId] === "approve" ? (
-                <Loader2 size={11} className="animate-spin" />
-              ) : (
-                <Check size={11} />
-              )}
-              <span>允许执行</span>
-            </button>
-            <button
-              type="button"
-              disabled={Boolean(approvalBusy?.[primaryApproval.approvalId])}
-              onClick={() => onResolve(primaryApproval.approvalId, false)}
-              className="inline-flex items-center gap-1 rounded-full border border-line-strong bg-surface px-3 py-1 text-[11px] font-medium text-red hover:bg-red-bg disabled:opacity-50"
-            >
-              {approvalBusy?.[primaryApproval.approvalId] === "reject" ? (
-                <Loader2 size={11} className="animate-spin" />
-              ) : (
-                <X size={11} />
-              )}
-              <span>拒绝</span>
-            </button>
-            {computerApprovals.length > 1 && (
-              <span className="ml-auto text-[10.5px] text-amber">另有 {computerApprovals.length - 1} 项待审</span>
-            )}
-          </div>
-        </div>
-      )}
+/** 只测量所属对话，不使用视口宽度猜测分屏大小。为最新一条消息保留真实的小窗高度。 */
+function useConversationInset(visible: boolean) {
+  const ref = useRef<HTMLElement>(null);
+  useLayoutEffect(() => {
+    const card = ref.current;
+    const parent = card?.parentElement;
+    if (!visible || !card || !parent || typeof ResizeObserver === "undefined") return;
+    let overlay: HTMLElement | null = null;
+    const measure = () => {
+      const width = parent.clientWidth;
+      const height = parent.clientHeight;
+      const reserve = overlay && overlay.offsetWidth + card.offsetWidth + 36 > width
+        ? overlay.offsetHeight + 34 : 24;
+      // 已展开且占满小窗位置的执行看板优先，关闭后恢复小窗。
+      const available = Math.max(0, height - reserve);
+      card.style.setProperty("--oc-computer-max", available + "px");
+      card.style.visibility = available < 40 ? "hidden" : "";
+      parent.style.setProperty("--oc-computer-inset",
+        (available >= 40 && card.offsetHeight > 0 ? Math.min(card.offsetHeight + 24, height * 0.74) : 0) + "px");
+    };
+    const resize = new ResizeObserver(measure);
+    const sync = () => {
+      const next = parent.querySelector<HTMLElement>(":scope > [data-execution-overlay]");
+      if (next !== overlay) {
+        if (overlay) resize.unobserve(overlay);
+        overlay = next;
+        if (overlay) resize.observe(overlay);
+      }
+      measure();
+    };
+    const children = new MutationObserver(sync);
+    children.observe(parent, { childList: true });
+    resize.observe(parent);
+    resize.observe(card);
+    sync();
+    return () => {
+      children.disconnect();
+      resize.disconnect();
+      parent.style.removeProperty("--oc-computer-inset");
+    };
+  }, [visible]);
+  return ref;
+}
 
-      {/* 底部动作记录栏（可展开回看每一步截图与坐标） */}
-      <div className="border-t border-line bg-surface px-3 py-2">
-        <div className="flex items-center gap-2 text-[11px]">
-          <button
-            type="button"
-            className="inline-flex items-center gap-1 font-medium text-fg-muted hover:text-fg"
-            onClick={() => setHistoryOpen((v) => !v)}
-          >
-            <span>操控轨迹（{actions.length}）</span>
-            {historyOpen ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
-          </button>
-          {selectedActionId && (
-            <button
-              type="button"
-              className="rounded-full bg-active px-2 py-0.5 text-[10.5px] text-fg-muted hover:text-fg"
-              onClick={() => setSelectedActionId(null)}
-            >
-              回到最新
-            </button>
-          )}
-          <div className="flex-1" />
-          {activeAction?.taskId && onOpenTask && (
-            <button
-              type="button"
-              className="inline-flex items-center gap-1 text-[11px] text-fg-muted hover:text-fg"
-              onClick={() => onOpenTask(activeAction.taskId)}
-            >
-              <span>查看任务</span>
-              <ExternalLink size={10} />
-            </button>
-          )}
-        </div>
+type Mode = "minimized" | "normal" | "expanded";
 
-        {activeAction?.description && (
-          <p className="m-0 mt-1.5 line-clamp-2 rounded-lg bg-subtle px-2 py-1.5 text-[11px] leading-[1.5] text-fg-muted">
-            {activeAction.description}
-          </p>
-        )}
-
-        {historyOpen && actions.length > 0 && (
-          <div className="mt-2 flex max-h-[156px] flex-col gap-1 overflow-y-auto pr-0.5">
-            {[...actions].reverse().map((act) => {
-              const isSelected = activeAction?.actionId === act.actionId;
-              return (
-                <button
-                  key={act.actionId}
-                  type="button"
-                  onClick={() => setSelectedActionId(act.actionId)}
-                  className={`flex items-center gap-2 rounded-lg border px-2 py-1.5 text-left text-[11px] transition-colors ${
-                    isSelected
-                      ? "border-accent/40 bg-active/70 text-fg"
-                      : "border-transparent bg-subtle/50 text-fg-muted hover:bg-hover"
-                  }`}
-                >
-                  <span className="shrink-0">
-                    {act.status === "running" ? (
-                      <Loader2 size={11} className="animate-spin text-blue" />
-                    ) : act.status === "awaiting_approval" ? (
-                      <ShieldAlert size={11} className="text-amber" />
-                    ) : act.status === "failed" ? (
-                      <CircleX size={11} className="text-red" />
-                    ) : (
-                      <CheckCircle2 size={11} className="text-green" />
-                    )}
-                  </span>
-                  <span className="shrink-0 font-medium text-fg">{formatActionLabel(act.actionType)}</span>
-                  <span className="min-w-0 flex-1 truncate text-fg-faint">{act.summary}</span>
-                  <span className="shrink-0 text-[10px] text-fg-faint">{relativeTime(act.timestamp)}</span>
-                </button>
-              );
-            })}
-          </div>
-        )}
-      </div>
-    </section>
+export function ComputerUseMiniWindow({ tasks, openNonce = 0 }: { tasks: ComputerTask[]; openNonce?: number }) {
+  const context = useContext(ComputerUseContext);
+  const [mode, setMode] = useState<Mode>("normal");
+  const [reviewId, setReviewId] = useState<string>();
+  const [closedId, setClosedId] = useState<string>();
+  const [lastActive, setLastActive] = useState<{ taskId: string; actionId: string }>();
+  const seenNonce = useRef(openNonce);
+  const { pending, executing } = selectComputerActivity(tasks, context?.details ?? {}, context?.approvals ?? []);
+  const request = pending[0];
+  const current = request ? executing.find(action => action.taskId === request.taskId) : executing[0];
+  const activeId = request?.taskId ?? current?.taskId;
+  const taskId = activeId ?? reviewId ?? lastActive?.taskId;
+  const task = tasks.find(t => t.id === taskId);
+  const detail = taskId ? context?.details[taskId] : undefined;
+  const history = taskId ? actionsFor(taskId, detail) : [];
+  const identifier = taskId && JSON.stringify([taskId, current?.actionId ?? request?.approvalId ?? lastActive?.actionId]);
+  const reach = tasks[0]?.id;
+  useEffect(() => {
+    if (openNonce === seenNonce.current) return;
+    seenNonce.current = openNonce;
+    setReviewId(reach);
+    setLastActive(undefined);
+    setMode("normal");
+    setClosedId(undefined);
+  }, [openNonce, reach]);
+  // 只短暂停留本窗口亲眼观察到的结果，不因历史回放自动弹窗。
+  useEffect(() => {
+    if (activeId) {
+      setReviewId(undefined);
+      setLastActive(current?.taskId === activeId ? { taskId: activeId, actionId: current.actionId } : undefined);
+    } else if (lastActive) {
+      const timer = window.setTimeout(() => setLastActive(undefined), 2500);
+      return () => window.clearTimeout(timer);
+    }
+  }, [activeId, current?.taskId, current?.actionId, !activeId && !!lastActive]);
+  const action = current ?? (lastActive ? history.find(a => a.actionId === lastActive.actionId) : history[history.length - 1]);
+  const visible = Boolean(context?.connected && task && taskId && (activeId || history.length) &&
+    (!identifier || closedId !== identifier) && (request || action));
+  const card = useConversationInset(visible);
+  if (!visible || !context || !task || !taskId) return null;
+  const close = () => { setClosedId(identifier); setReviewId(undefined); setLastActive(undefined); };
+  const minimized = mode === "minimized";
+  const expanded = mode === "expanded";
+  const status = request ? "等待审批" : action && !reviewId ? actionStatus(action, !!activeId, true) : "操作记录";
+  return (
+    <aside ref={card} data-computer-preview data-mode={mode} className="oc-computer-window" aria-label="电脑操作预览"
+      onKeyDown={event => {
+        if (event.key !== "Escape") return;
+        event.stopPropagation();
+        if (expanded) setMode("normal");
+        else if (minimized) close();
+        else setMode("minimized");
+      }}>
+      <header className="flex min-w-0 items-center gap-0.5">
+        <button type="button" className="flex min-w-0 flex-1 items-center gap-1.5 rounded-lg px-1.5 py-1 text-left text-xs text-fg hover:bg-hover"
+          aria-expanded={!minimized} aria-label={minimized ? "恢复电脑操作预览" : "收起电脑操作预览"}
+          onClick={() => setMode(minimized ? "normal" : "minimized")}>
+          <Monitor size={15} className="shrink-0" />
+          <span className="min-w-0 truncate font-medium">{task.label || "电脑操作"}</span>
+          <span className="shrink-0 text-fg-muted" role="status">{status}</span>
+          {pending.length > 1 && <span className="text-amber">{pending.length}</span>}
+        </button>
+        {!minimized && <>
+          <IconButton label={expanded ? "还原预览" : "放大预览"} onClick={() => setMode(expanded ? "normal" : "expanded")}>
+            {expanded ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
+          </IconButton>
+          <IconButton label="最小化" onClick={() => setMode("minimized")}><Minus size={14} /></IconButton>
+        </>}
+        <IconButton label="关闭预览，不停止任务" onClick={close}><X size={14} /></IconButton>
+      </header>
+      {!minimized && <div className="min-h-0 overflow-y-auto px-1.5 py-1">
+        {request ? <ComputerApproval key={request.approvalId} item={request} /> :
+          action && <Step key={action.actionId} action={action} live={!!activeId} connected={context.connected} />}
+        {expanded && history.length > 0 && <ComputerUseRecap key={taskId} task={task} />}
+        {activeId && <StopTask key={taskId + ":" + (detail?.computerRound ?? 1)} taskId={taskId} context={context} />}
+      </div>}
+    </aside>
   );
 }

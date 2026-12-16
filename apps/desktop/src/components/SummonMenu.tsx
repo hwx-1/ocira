@@ -5,6 +5,7 @@ import { BotAvatar } from "./BotAvatar";
 
 export interface SummonMenuProps {
   trigger: "/" | "@";
+  independentAgent?: boolean;
   query: string;
   skills?: LocalSkillView[];
   bots?: BotInfo[];
@@ -19,6 +20,7 @@ export interface SummonMenuProps {
 /** 输入框上方弹出的召唤浮层：「/」召唤本机 Skill，「@」召唤 Bot */
 export function SummonMenu({
   trigger,
+  independentAgent,
   query,
   skills = [],
   bots = [],
@@ -34,7 +36,7 @@ export function SummonMenu({
   return (
     <div
       role="listbox"
-      aria-label={isSkill ? "召唤 Skill" : "召唤 Bot"}
+      aria-label={isSkill ? "召唤 Skill" : independentAgent ? "选择智能体" : "召唤 Bot"}
       className="absolute right-0 bottom-full left-0 z-30 mb-1.5 overflow-hidden rounded-2xl bg-surface shadow-[0_14px_40px_rgba(15,23,42,0.16)] ring-1 ring-line"
     >
       <div className="flex items-center justify-between bg-subtle/70 px-3 py-1.5 text-[11px] text-fg-muted">
@@ -44,7 +46,7 @@ export function SummonMenu({
           ) : (
             <AtSign size={12} className="text-amber" />
           )}
-          <span>{isSkill ? "召唤本机 Skill（仅本次生效）" : "召唤 Bot（仅本次生效）"}</span>
+          <span>{isSkill ? "召唤本机 Skill（仅本次生效）" : independentAgent ? "选择智能体 · 独立文本任务" : "召唤 Bot（仅本次生效）"}</span>
           {query && <span className="font-code text-fg-faint">· {trigger}{query}</span>}
         </span>
         <span className="flex items-center gap-2 text-[10.5px] text-fg-faint">
@@ -112,7 +114,7 @@ export function SummonMenu({
           )
         ) : bots.length === 0 ? (
           <div className="px-3 py-4 text-center text-[12px] text-fg-faint">
-            {query ? `没有匹配「${query}」的已启用 Bot` : "还没有可用的 Bot，可在左侧栏新建 Bot 后使用 @ 召唤"}
+            {independentAgent ? "没有可用的匹配项，请通过输入框下方「智能体」新建或选择。" : query ? `没有匹配「${query}」的已启用 Bot` : "还没有可用的 Bot，可在左侧栏新建 Bot 后使用 @ 召唤"}
           </div>
         ) : (
           bots.map((bot, index) => {

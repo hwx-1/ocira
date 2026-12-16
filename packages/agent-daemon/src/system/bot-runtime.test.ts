@@ -57,6 +57,11 @@ describe("BotRuntime 运行生命周期", () => {
     runtime.onTaskEvent("task_1", "approval.resolved", { approvalId: "a1", approved: true });
     expect(db.getBotRun(created.run.id)?.status).toBe("running");
 
+    runtime.onTaskEvent("task_1", "task.finished", { status: "waiting_input" });
+    expect(db.getBotRun(created.run.id)).toMatchObject({ status: "waiting_input", finished_at: null });
+    runtime.onTaskEvent("task_1", "task.started");
+    expect(db.getBotRun(created.run.id)?.status).toBe("running");
+
     db.upsertDagNode({ id: "task_1:final", taskId: "task_1", expertId: "test", status: "completed", outputPayload: "修复完成" });
     runtime.onTaskEvent("task_1", "task.finished", { status: "completed" });
     expect(db.getBotRun(created.run.id)?.status).toBe("completed");

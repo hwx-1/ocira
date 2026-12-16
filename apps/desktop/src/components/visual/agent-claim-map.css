@@ -1,0 +1,178 @@
+/* A publisher and its branches share a fixed first-line baseline. Expanding a
+   long report moves the branches below it without measuring DOM rectangles. */
+.oc-claim-map {
+  container: oc-claim / inline-size;
+  padding: 5px 10px 12px;
+  color: var(--text-primary);
+  --claim-wire: color-mix(in srgb, var(--text-secondary) 30%, transparent);
+  --claim-rail: 30px;
+  --claim-mid: 19px;
+}
+.oc-claim-map :is(svg, button) { flex-shrink: 0; }
+.oc-claim-round {
+  padding: 7px 3px 2px;
+  font-size: 11px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+.oc-claim-hub {
+  display: grid;
+  grid-template-columns: clamp(80px, 24%, 164px) minmax(0, 1fr);
+  align-items: start;
+  padding: 5px 0;
+  font-size: 12px;
+  line-height: 1.45;
+}
+.oc-claim-hub ol { list-style: none; padding: 0; margin: 0; min-width: 0; }
+.oc-claim-hub > ol { margin-left: 5px; }
+.oc-claim-hub > ol > li {
+  position: relative;
+  min-width: 0;
+  padding: 0 0 5px var(--claim-rail);
+  --claim-state: var(--text-secondary);
+}
+.oc-claim-hub > ol > li:is([data-claim-state="running"]) { --claim-state: var(--blue); }
+.oc-claim-hub > ol > li[data-claim-state="completed"] { --claim-state: var(--green); }
+.oc-claim-hub > ol > li[data-claim-state="failed"] { --claim-state: var(--red); }
+.oc-claim-hub > ol > li[data-claim-state="waiting_approval"] { --claim-state: var(--amber); }
+.oc-claim-publisher,
+.oc-claim-leaf {
+  position: relative;
+  min-width: 0;
+  text-align: left;
+  color: inherit;
+  font-size: inherit;
+  border-radius: 9px;
+  line-height: inherit;
+  overflow-wrap: anywhere;
+}
+.oc-claim-hub :is(button:hover, button[aria-pressed="true"], button[aria-expanded="true"].oc-claim-leaf) {
+  background: var(--bg-hover);
+}
+.oc-claim-map button:focus-visible { outline: 2px solid var(--blue); outline-offset: 1px; }
+.oc-claim-publisher {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  justify-items: start;
+  padding: 10px 6px 6px;
+  gap: 3px;
+  background: var(--bg-subtle);
+}
+.oc-claim-publisher span, .oc-claim-who, .oc-claim-state {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  max-width: 100%;
+}
+.oc-claim-publisher span:last-child,
+.oc-claim-publisher .oc-claim-parent {
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+.oc-claim-publisher .oc-claim-parent { display: block; }
+.oc-claim-publisher[aria-expanded="true"] span:last-child svg,
+.oc-claim-leaf[aria-expanded="true"] .oc-claim-chevron { transform: rotate(90deg); }
+.oc-claim-publisher[aria-expanded="true"]::after {
+  content: "";
+  position: absolute;
+  top: var(--claim-mid);
+  left: 100%;
+  width: 6px;
+  height: 1.5px;
+  background: var(--claim-wire);
+}
+.oc-claim-hub[data-folded="true"] { grid-template-columns: 1fr; }
+.oc-claim-hub[data-folded="true"] .oc-claim-publisher {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+  padding-block: 7px;
+}
+.oc-claim-hub > ol > li:not(:last-child)::before {
+  content: "";
+  position: absolute;
+  top: var(--claim-mid);
+  left: 0;
+  height: calc(100% - 9px);
+  width: 1.5px;
+  background: var(--claim-wire);
+}
+.oc-claim-edge {
+  position: absolute;
+  top: calc(var(--claim-mid) - 9.25px);
+  left: .75px;
+  overflow: visible;
+  height: 20px;
+  width: var(--claim-rail);
+  stroke-width: 1.5;
+  stroke: var(--claim-wire);
+  fill: none;
+  pointer-events: none;
+}
+.oc-claim-edge [data-claim-flow] {
+  stroke: var(--blue);
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-dasharray: 7 29;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .oc-claim-edge [data-claim-flow] { animation: oc-branch-flow 1.2s linear infinite; }
+  .oc-claim-hub [data-claim-state="running"] .oc-claim-output > span { animation: oc-report-in .18s ease-out; }
+}
+@keyframes oc-branch-flow { to { stroke-dashoffset: -36; } }
+@keyframes oc-report-in { from { opacity: .3; transform: translateY(2px); } to { opacity: 1; transform: none; } }
+.oc-claim-leaf {
+  display: grid;
+  width: 100%;
+  gap: 2px;
+  padding: 10px 7px 5px;
+}
+.oc-claim-hub :is(b, .oc-claim-title, .oc-claim-output > span, .oc-claim-parent) {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+.oc-claim-hub b { font-weight: 600; }
+.oc-claim-who > b { margin-right: auto; }
+.oc-claim-state, .oc-claim-percent {
+  font-size: 11px;
+  line-height: 17px;
+  color: var(--claim-state);
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+.oc-claim-title, .oc-claim-output { min-width: 0; }
+.oc-claim-output > span { display: block; }
+.oc-claim-chevron, .oc-claim-output, .oc-claim-transcript {
+  color: var(--text-secondary);
+  font-size: 11px;
+}
+.oc-claim-transcript {
+  padding: 7px;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  user-select: text;
+  line-height: 1.65;
+}
+.oc-claim-transcript strong, .oc-claim-transcript li span { font-weight: 500; color: var(--text-primary); }
+.oc-claim-transcript li { padding-block: 2px; }
+@container oc-claim (max-width: 360px) {
+  .oc-claim-hub { --claim-rail: 18px; grid-template-columns: 72px minmax(0, 1fr); }
+  .oc-claim-who { flex-wrap: wrap; gap: 2px 4px; }
+  .oc-claim-who b { max-width: calc(100% - 36px); }
+  .oc-claim-who > .oc-claim-state { flex-shrink: 1; }
+  .oc-claim-leaf { padding-inline: 5px; }
+  .oc-claim-publisher { padding-inline: 5px; }
+}
+@container oc-claim (max-width: 245px) {
+  .oc-claim-hub { display: block; }
+  .oc-claim-publisher { display: flex; flex-wrap: wrap; gap: 4px; width: 100%; padding-block: 5px; }
+  .oc-claim-publisher[aria-expanded="true"]::after { display: none; }
+  .oc-claim-hub > ol > li:first-child::after {
+    content: ""; position: absolute; top: 0; left: 0; width: 1.5px;
+    height: var(--claim-mid); background: var(--claim-wire);
+  }
+}

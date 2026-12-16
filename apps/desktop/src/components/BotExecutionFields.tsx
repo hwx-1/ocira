@@ -29,7 +29,7 @@ export function BotExpertField({
   return (
     <div className="min-w-0 space-y-1.5">
       <label className="block">
-        <span className={LABEL}>{isEn ? "Expert (optional)" : "绑定专家（可选）"}</span>
+        <span className={LABEL}>{isEn ? "Role template (optional)" : "绑定角色模板（可选）"}</span>
         <span className="relative block">
           <select
             className={FIELD}
@@ -37,7 +37,7 @@ export function BotExpertField({
             disabled={disabled || (!expertId && !available.length)}
             onChange={(event) => onChange(event.target.value || null)}
           >
-            <option value="">{isEn ? "No expert" : "不绑定专家"}</option>
+            <option value="">{isEn ? "No template" : "不绑定模板"}</option>
             {unavailable && (
               <option disabled value={expertId}>
                 {bound?.name ?? expertId} · {bound ? disabledLabel : missingLabel}
@@ -50,12 +50,12 @@ export function BotExpertField({
       </label>
       <p className="text-[11px] leading-4 text-fg-muted">
         {isEn
-          ? "SOUL.md defines the bot’s role. An expert adds guidance. Tool approvals are set separately."
-          : "职责由 SOUL.md 定义。专家补充工作方法，工具审批单独设置。"}
+          ? "SOUL.md defines the bot’s role. A role template adds guidance. Tool approvals are set separately."
+          : "职责由 SOUL.md 定义。角色模板补充工作方法，工具审批单独设置。"}
       </p>
       {unavailable && (
         <p className="text-[11px] leading-4 text-amber">
-          {isEn ? "This expert is unavailable. Choose another or select No expert." : "该专家当前不可用，可更换或选择「不绑定专家」解除绑定。"}
+          {isEn ? "This template is unavailable. Choose another or select No template." : "该模板当前不可用，可更换或选择「不绑定模板」解除绑定。"}
         </p>
       )}
       {legacyExpertId && (

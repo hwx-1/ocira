@@ -115,8 +115,12 @@ export function useCollab(enabled: boolean) {
   const pendingGroupTaskRef = useRef<Map<string, PendingGroupTaskStream>>(new Map());
   const streamFlushTimerRef = useRef<number | null>(null);
 
+  // A slow list response must not roll back a freshly saved or deleted profile.
+  const botRead = useRef(0);
   const refreshBots = useCallback(async () => {
-    setBots(await daemonRpc.request<BotInfo[]>("bot.list"));
+    const read = ++botRead.current;
+    const list = await daemonRpc.request<BotInfo[]>("bot.list");
+    if (read === botRead.current) setBots(list);
   }, []);
 
   const refreshBotTemplates = useCallback(async () => {
@@ -707,6 +711,7 @@ export function useCollab(enabled: boolean) {
 
   const createBot = useCallback(async (params: CreateBotInput) => {
     const bot = await daemonRpc.request<BotInfo>("bot.create", params);
+    ++botRead.current;
     setBots((prev) => [...prev.filter((b) => b.id !== bot.id), bot]);
     if (params.templateId) {
       void refreshAutomations(bot.id).catch(() => undefined);
@@ -720,6 +725,7 @@ export function useCollab(enabled: boolean) {
 
   const importBotBundle = useCallback(async (input: ImportBotBundleInput) => {
     const bot = await daemonRpc.request<BotInfo>("bot.import", input);
+    ++botRead.current;
     setBots((prev) => [...prev.filter((b) => b.id !== bot.id), bot]);
     void refreshAutomations(bot.id).catch(() => undefined);
     return bot;
@@ -727,12 +733,14 @@ export function useCollab(enabled: boolean) {
 
   const updateBot = useCallback(async (botId: string, patch: Omit<UpdateBotInput, "botId">) => {
     const bot = await daemonRpc.request<BotInfo>("bot.update", { botId, ...patch });
+    ++botRead.current;
     setBots((prev) => prev.map((b) => (b.id === botId ? bot : b)));
     return bot;
   }, []);
 
   const deleteBot = useCallback(async (botId: string) => {
     await daemonRpc.request("bot.delete", { botId });
+    ++botRead.current;
     setBots((prev) => prev.filter((b) => b.id !== botId));
     void refreshGroups().catch(() => undefined);
   }, [refreshGroups]);

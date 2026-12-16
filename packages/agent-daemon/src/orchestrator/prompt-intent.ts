@@ -74,7 +74,7 @@ export function resolveTurnIntent(prompt: string, skillBlock = "", previousInput
 }
 
 export const INTERACTIVE_CLARIFICATION_CONSTRAINT =
-  "【本轮访谈】先用可用的只读工具查证事实，只问影响决策且无法自行核实的问题，给出推荐答案并等待用户回答。" +
+  "【本轮访谈】先用可用的只读工具查证事实，只问影响决策且无法自行核实的问题。可用时调用 user.ask，给出简短选项和推荐理由，等待用户回答。" +
   "禁止自行假设用户答案，禁止在本轮开始实现或修改代码。已回答的问题不要重复。";
 
 export const EXECUTION_GUIDE =

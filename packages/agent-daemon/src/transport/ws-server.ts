@@ -21,6 +21,10 @@ import {
   RpcRequestSchema,
   TaskModelChoiceSchema,
   TaskStartParamsSchema,
+  TaskInputSchema,
+  TaskInputKeySchema,
+  formatTaskInputReply,
+  type TaskInput,
   type AttachmentInfo,
   type BotInfo,
   type BotTaskCreatedResult,
@@ -44,6 +48,7 @@ import {
   type WorkerTranscriptItem,
   type WorkerWaitResult
 } from "@myagent/protocol-sdk";
+import { NamedAgentRuntime, namedAgentOwner } from "./named-agent-runtime.js";
 import { AuthRpcError, authService } from "../auth/service.js";
 import { daemonConfig } from "../config.js";
 import {
@@ -415,6 +420,8 @@ export class DaemonControlHub {
   private pendingRemovedIds = new Set<string>();
   private pendingApprovals = new Map<string, PendingApproval>();
   private activeChats = new Map<string, ActiveChat>();
+  private readonly namedAgents = new NamedAgentRuntime((sessionId) =>
+    [...this.activeChats.values()].some((chat) => chat.sessionId === sessionId));
   private readonly conversationArchiveKey = randomBytes(32);
   private readonly editorMigration = new EditorMigrationService(daemonDb);
   private ptyRunner: PtySandboxRunner;
@@ -430,7 +437,7 @@ export class DaemonControlHub {
   private taskSemaphore = new Semaphore(engineSettings.get().execution.maxConcurrentTasks);
   /** 运行/排队中的任务 -> 取消控制器与启动状态 */
   private taskDocumentTools = new Map<string, ReturnType<typeof createDocumentTool>>();
-  private activeTasks = new Map<string, { controller: AbortController; started: boolean; preparationStarted?: boolean; remember?: { round: number; text: string } }>();
+  private activeTasks = new Map<string, { controller: AbortController; started: boolean; preparationStarted?: boolean; input?: TaskInput; remember?: { round: number; text: string } }>();
   /** Codex-style mid-turn steering buffer: consumed between tool steps without aborting in-flight work. */
   private steeringQueues = new Map<string, Array<{ followUpId: number; prompt: string }>>();
   private resumingFollowUps = new Map<string, { cancelled: boolean }>();
@@ -635,7 +642,9 @@ export class DaemonControlHub {
           currentPrompt: stripped
         });
       },
-      onTurnCompleted: ({ taskId, round, status, assistantOutput, toolSummary }) => {
+      onTurnCompleted: ({ taskId, round, status, assistantOutput, toolSummary, input }) => {
+        const active = this.activeTasks.get(taskId);
+        if (active && status === "waiting_input" && input?.round === round) active.input = input;
         try {
           if (!assistantOutput.trim() && !toolSummary?.trim()) return;
           daemonDb.appendTaskTranscript({
@@ -948,6 +957,7 @@ export class DaemonControlHub {
     this.botRuntime.start();
     botWebhookServer.start(this.botRuntime).catch((err) => console.error(`[Bots] Webhook 服务启动失败: ${String(err)}`));
     const shutdownBots = () => {
+      this.namedAgents.shutdown();
       this.botRuntime.stop();
       void botWebhookServer.stop();
       void this.coreKernel?.shutdown();
@@ -1083,9 +1093,21 @@ export class DaemonControlHub {
     }
   }
 
+  private cancelWaitingTask(taskId: string, actor: "owner" | "client") {
+    const target = daemonDb.getTask(taskId);
+    if (target?.status !== "waiting_input") return;
+    if (target.workerId) this.stopWorker(target.workerId, { reason: "task.cancel", actor });
+    daemonDb.clearQueuedFollowUps(taskId);
+    daemonDb.updateTaskStatus(taskId, "cancelled");
+    this.settleWorkerRound(taskId, "cancelled");
+    this.broadcast({ type: "task.finished", taskId, status: "cancelled" });
+    this.broadcast({ type: "task.follow_ups_changed", taskId, reason: "deleted" });
+  }
+
   /** Bot 运行取消：走与 task.cancel 相同的 worker 停止/审批拒绝路径，不经过 WS 响应对象。 */
   private cancelBotTask(taskId: string) {
     const task = daemonDb.getTask(taskId);
+    if (task?.status === "waiting_input") return this.cancelWaitingTask(taskId, "owner");
     if (task?.workerId) {
       this.stopWorker(task.workerId, { reason: "bot-run-cancel", actor: "owner" });
       return;
@@ -1523,11 +1545,18 @@ export class DaemonControlHub {
       throw new Error("该 Bot 不在这个群聊中");
     }
     if (session.archivedAt && botId) throw new Error("请先恢复已归档的会话");
-    this.assertChatIdle(session.id);
+    // Named-agent pairs are reserved atomically and excluded from ordinary
+    // model context, so a chat reply need not wait for them to finish.
+    this.assertChatIdle(session.id, true);
     return session;
   }
 
-  private assertChatIdle(sessionId: string) {
+  private agentOwner(ws: WebSocket) {
+    return ws instanceof StdioClient && !this.remotePairingIds.has(ws) ? namedAgentOwner() : undefined;
+  }
+
+  private assertChatIdle(sessionId: string, allowNamedAgents = false) {
+    if (!allowNamedAgents && this.namedAgents.busy(sessionId)) throw new Error("请先等待或取消此会话的智能体任务");
     if ([...this.activeChats.values()].some((chat) => chat.sessionId === sessionId)) {
       throw new Error("该会话正在回复，请等待回复结束");
     }
@@ -1537,6 +1566,7 @@ export class DaemonControlHub {
     const bot = input.botId ? this.requireBot(input.botId) : undefined;
     if (bot && !bot.enabled) throw new Error("Bot 已暂停，请先启用");
     const existing = this.chatSessionForTurn(input.sessionId, bot?.id);
+    if (existing) this.namedAgents.assertOwns(existing.id, this.agentOwner(ws));
     const incomingProject = input.projectPath?.trim() || undefined;
     // The session's backup scope is fixed on its first turn. A temporary @Bot
     // never changes scope and cannot route another project's context into it.
@@ -2258,6 +2288,7 @@ export class DaemonControlHub {
 
       ws.on("close", () => {
         this.clients.delete(ws);
+        this.namedAgents.interruptDisconnected();
         this.authedSockets.delete(ws);
         // 远控连接断开：释放它持有的输入租约、实时桌面推流与终端挂载
         const pairingId = this.remotePairingIds.get(ws);
@@ -2324,6 +2355,7 @@ export class DaemonControlHub {
           if (method === "auth.logout") {
             const result = authService.logout(params);
             if (this.authedSockets.get(ws) === String(params.token)) this.authedSockets.delete(ws);
+            this.namedAgents.interruptDisconnected();
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result }));
             return;
           }
@@ -2691,6 +2723,13 @@ export class DaemonControlHub {
             const snap = modelPool.unimportLocalAgent(params);
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: snap }));
             this.broadcast({ type: "models.updated" });
+          } else if (method === "agent.invoke" || method === "agent.runs" || method === "agent.cancel" || method === "agent.retry") {
+            if (!this.agentOwner(ws)) throw new Error("智能体任务仅支持本机桌面端");
+            const result = this.namedAgents.handle(method, params, {
+              connected: () => this.clients.has(ws) && this.isAuthed(ws) && ws.readyState === WebSocket.OPEN,
+              notify: (run) => this.sendTo(ws, { type: "agent.run.updated", run })
+            });
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result }));
           } else if (method === "chat.send") {
             await new TurnTiming().run(() => this.acceptChatTurn(ws, id, ChatSendInputSchema.parse(params)));
           } else if (method === "chat.cancel") {
@@ -2701,7 +2740,8 @@ export class DaemonControlHub {
           } else if (method === "chat.sessions") {
             const limit = Number(params.limit || 100);
             const botId = typeof params.botId === "string" && params.botId ? params.botId : null;
-            let sessions = params.archived ? daemonDb.listArchivedChatSessions(limit, botId) : daemonDb.listChatSessions(limit, botId);
+            const owner = this.agentOwner(ws);
+            let sessions = params.archived ? daemonDb.listArchivedChatSessions(limit, botId, owner) : daemonDb.listChatSessions(limit, botId, owner);
             if (this.remotePairingIds.has(ws)) {
               sessions = sessions.map(({ botName: _botName, projectPath: _projectPath, ...session }) => session);
             }
@@ -2716,6 +2756,7 @@ export class DaemonControlHub {
             const sessionId = String(params.sessionId || "");
             const chatSession = daemonDb.getChatSession(sessionId);
             if (!chatSession) throw new Error(`会话不存在: ${sessionId}`);
+            this.namedAgents.assertOwns(sessionId, this.agentOwner(ws));
             this.assertChatIdle(sessionId);
             const archived = method === "chat.archiveSession";
             const ok = daemonDb.setChatSessionArchived(sessionId, archived);
@@ -2729,10 +2770,14 @@ export class DaemonControlHub {
             if (session.groupId && (!session.botId || !daemonDb.listGroupMembers(session.groupId).includes(session.botId))) {
               throw new Error("该 Bot 不在这个群聊中");
             }
-            const rows = daemonDb.getChatMessages(sessionId, Number(params.limit || 200));
+            const owner = this.agentOwner(ws);
+            this.namedAgents.assertOwns(sessionId, owner);
+            const rows = daemonDb.getChatMessages(sessionId, Number(params.limit || 200), owner);
+            const agentRuns = owner && rows.length ? daemonDb.namedAgentMessages(sessionId, owner, rows[0].id) : undefined;
             const waiting = new Set(rows.some((row) => row.taskId) ? daemonDb.listPendingApprovals().map((a) => a.taskId) : []);
             const messages: ChatMessageView[] = rows.map(({ taskId, images, attachmentIds, artifactIds, ...message }) => ({
               ...message,
+              agentRun: agentRuns?.get(message.id),
               images: images ?? undefined,
               // New document bytes and metadata stay on this device until the user saves them.
               attachments: this.remotePairingIds.has(ws) ? undefined : getAttachmentInfo(attachmentIds),
@@ -2749,12 +2794,14 @@ export class DaemonControlHub {
           } else if (method === "chat.renameSession") {
             const title = String(params.title || "").trim();
             if (!title) throw new Error("会话标题不能为空");
+            this.namedAgents.assertOwns(String(params.sessionId || ""), this.agentOwner(ws));
             const ok = daemonDb.renameChatSession(String(params.sessionId || ""), title.slice(0, 60));
             if (!ok) throw new Error("会话不存在");
             historySync.poke();
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { renamed: true } }));
           } else if (method === "chat.deleteSession") {
             const sessionId = String(params.sessionId || "");
+            this.namedAgents.assertOwns(sessionId, this.agentOwner(ws));
             this.assertChatIdle(sessionId);
             const existing = daemonDb.getChatSession(sessionId);
             if (existing && !existing.groupId) historySync.recordConversationDelete(sessionId, existing.createdAt);
@@ -2769,6 +2816,8 @@ export class DaemonControlHub {
             if (!sessionId || !Number.isInteger(messageId) || messageId <= 0) {
               throw new Error("缺少合法的 sessionId 或 messageId");
             }
+            this.namedAgents.assertOwns(sessionId, this.agentOwner(ws));
+            if (this.namedAgents.busy(sessionId)) throw new Error("请先等待或取消此会话的智能体任务");
             const existing = daemonDb.getChatSession(sessionId);
             if (params.forEdit === true) {
               if (!existing) throw new Error("会话不存在");
@@ -4244,6 +4293,7 @@ export class DaemonControlHub {
             // 桌面端登录云账号后把会话交给本机引擎：云网关官方模型随之可用（无需设备接入凭证）
             historySync.beforeCloudSessionChange();
             cloudSession.set(String(params.cloudUrl ?? ""), params.session ?? null);
+            this.namedAgents.interruptDisconnected();
             modelPool.clearContextSummaries();
             historySync.onCloudSessionChanged();
             await modelPool.syncCloudModels();
@@ -4780,12 +4830,18 @@ export class DaemonControlHub {
             if (this.remotePairingIds.has(ws) && requireAttachments(followUpAttachmentIds).some((row) => !isImageAttachment(row))) {
               throw new Error("文档附件仅支持本机桌面端");
             }
-            const prompt = String(params.prompt || "").trim() || (followUpAttachmentIds.length ? "请阅读并总结附件。" : "");
-            if (!prompt) throw new Error("追加内容不能为空");
             const task = daemonDb.getTask(taskId);
             if (!task) throw new Error(`任务不存在: ${taskId}`);
+            // A card reply is never queued as a new instruction, and cannot change agent, tools or model.
+            if (params.inputReply !== undefined && Object.keys(params).some(k => k !== "taskId" && k !== "inputReply")) {
+              throw new Error("请单独提交本轮回答");
+            }
+            const input = params.inputReply !== undefined ? this.requirePendingInput(taskId, params.inputReply) : undefined;
+            const prompt = input ? formatTaskInputReply(input, params.inputReply)
+              : String(params.prompt || "").trim() || (followUpAttachmentIds.length ? "请阅读并总结附件。" : "");
+            if (!prompt) throw new Error("追加内容不能为空");
             // worker 任务：追加指令走 worker 指令队列（可覆盖），不再走 task_followups
-            if (task.workerId) {
+            if (task.workerId && !input) {
               const forwarded = await this.instructWorker(task.workerId, {
                 prompt,
                 source: "user",
@@ -4863,21 +4919,35 @@ export class DaemonControlHub {
             if (task.isolation === "worktree" && (!task.worktreePath || !fs.existsSync(task.worktreePath))) {
               throw new Error("隔离工作树目录已不存在（可能被手动清理），请新建任务");
             }
-            const expertId = params.expertId ? String(params.expertId) : summonedBot?.expert_id ?? undefined;
+            const previous = daemonDb.getTaskRound(taskId, task.round);
+            const expertId = input ? previous?.expertId ?? task.expertId ?? undefined : params.expertId ? String(params.expertId) : summonedBot?.expert_id ?? undefined;
             const attachmentIds = followUpAttachmentIds;
             const { modelChoice, modelSelection } = await followUpRoute(
-              daemonDb.getTaskRound(taskId, task.round), attachmentIds, choice, override
+              previous, attachmentIds, choice, override
             );
+            // A different client may have answered, cancelled or rewritten this same round during routing.
+            if (input) this.requirePendingInput(taskId, params.inputReply);
             const { prompt: effectivePrompt, turnIntent } = this.buildFollowUpContext(task, prompt, task.round + 1, {
               botPrompt: summonedBotBlock, skillPrompt: summonedSkills.prompt
             });
             const round = daemonDb.queueTaskFollowUp(taskId, task.round, {
-              prompt: effectivePrompt, rawPrompt: prompt, turnIntent, expertId, attachmentIds, modelChoice, modelSelection, disableDocumentOutput: this.remotePairingIds.has(ws)
+              prompt: effectivePrompt, rawPrompt: prompt, turnIntent: input ? "default" : turnIntent,
+              expertId, attachmentIds, modelChoice, modelSelection,
+              disableDocumentOutput: this.remotePairingIds.has(ws) || Boolean(input && previous?.disableDocumentOutput)
             });
             daemonDb.appendTaskTranscript({ taskId, round, role: "user", content: prompt });
+            if (input && task.workerId) {
+              // Resume the waiting worker before (not in place of) older queued instructions.
+              const workerId = task.workerId;
+              const { instruction } = daemonDb.enqueueWorkerInstruction(workerId, {
+                prompt, source: "user", expertId, modelChoice
+              });
+              daemonDb.appendWorkerAudit({ workerId, action: "instruct", actor: "user", newPrompt: prompt });
+              this.markWorkerStarted(workerId, taskId, instruction.id, round);
+            }
             this.broadcast({ type: "task.follow_up", taskId, prompt, round, attachmentIds });
             const status = this.launchTask(taskId, effectivePrompt, executionRoot, expertId, modelSelection, round, attachmentIds, task.extraRootsJson ? JSON.parse(task.extraRootsJson) as string[] : [], {
-              remember: ws instanceof StdioClient && !this.remotePairingIds.has(ws) && !task.groupId && !task.workerId && !summonedBot
+              remember: !input && ws instanceof StdioClient && !this.remotePairingIds.has(ws) && !task.groupId && !task.workerId && !summonedBot
                 && !attachmentIds.length && !task.untrustedEvent && memoryCaptureEnabled()
                 ? { round, text: prompt } : undefined
             });
@@ -5059,6 +5129,13 @@ export class DaemonControlHub {
           } else if (method === "task.cancel") {
             const taskId = String(params.taskId || "");
             const cancelTarget = daemonDb.getTask(taskId);
+            // The cancel button belongs to one question only; never interrupt a newer round.
+            if (params.inputKey !== undefined) this.requirePendingInput(taskId, params.inputKey);
+            if (cancelTarget?.status === "waiting_input") {
+              this.cancelWaitingTask(taskId, "client");
+              ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { cancelled: true, taskId } }));
+              return;
+            }
             if (cancelTarget?.workerId) {
               // worker 任务：取消 = 停止 worker（取消排队指令 + 打断当前回合；worktree 保留供审阅）
               const stopped = this.stopWorker(cancelTarget.workerId, { reason: "task.cancel", actor: "client" });
@@ -5485,6 +5562,8 @@ export class DaemonControlHub {
           // 排队中的追问：清场之后起下一轮（必须在 activeTasks 清理之后，否则新轮次会被旧 finally 误删）
           // worker 任务改由 worker 指令队列续跑（指令可被覆盖，普通追问队列不可）
           const settled = daemonDb.getTask(taskId);
+          // Neither the backlog nor a worker release is an answer from the user.
+          if (settled?.status === "waiting_input") return;
           if (settled?.workerId) void this.continueWorkerInstructions(settled.workerId);
           else void this.continueQueuedFollowUp(taskId);
         });
@@ -5758,6 +5837,26 @@ export class DaemonControlHub {
     }
   }
 
+  /** Resolve the daemon-owned, persisted question, never a client-supplied question or arbitrary prose. */
+  private requirePendingInput(taskId: string, key: unknown): TaskInput {
+    const request = TaskInputKeySchema.parse(key);
+    const task = daemonDb.getTask(taskId);
+    const event = daemonDb.lastInputEvent(taskId);
+    const input = TaskInputSchema.safeParse(event?.input);
+    if (!task || task.archivedAt || task.status !== "waiting_input" || task.round !== request.round ||
+        this.activeTasks.has(taskId) || this.resumingFollowUps.has(taskId) ||
+        event?.type !== "task.finished" || event.taskId !== taskId || event.status !== "waiting_input" ||
+        !input.success || input.data.round !== task.round || input.data.requestId !== request.requestId) {
+      throw new Error("问题已更新、取消或由其他窗口回答，请刷新任务");
+    }
+    if (task.workerId) {
+      const worker = this.requireWorker(task.workerId);
+      if (worker.task_id !== taskId || worker.agent_kind !== "builtin" || worker.released_at ||
+          worker.paused || this.workerStarting.has(worker.id)) throw new Error("原智能体不可用，请刷新工作区");
+    }
+    return input.data;
+  }
+
   private finishTask(taskId: string, status: "completed" | "failed" | "cancelled" | "waiting_input") {
     // post-task 钩子（设置页「钩子」）：只记录结果，不改变任务终态
     const task = daemonDb.getTask(taskId);
@@ -5804,7 +5903,8 @@ export class DaemonControlHub {
       // 状态先落终态（queueTaskFollowUp 要求非 running/queued），后续轮次由 continueQueuedFollowUp 接手
       return;
     }
-    this.broadcast({ type: "task.finished", taskId, status });
+    const input = status === "waiting_input" && active?.input?.round === task?.round ? active?.input : undefined;
+    this.broadcast({ type: "task.finished", taskId, status, ...(input && { input }) });
     if (status === "waiting_input") return;
     if (engineSettings.get().notifications.onTaskComplete && status !== "cancelled" && !this.hasOnlineClients()) {
       // 上一行已排除 cancelled，这里只会是 completed 或 failed。
@@ -6061,7 +6161,7 @@ export class DaemonControlHub {
     for (const worker of daemonDb.listWorkers({ groupId, limit: 200 })) {
       if (!worker.bot_id) continue;
       const task = worker.task_id ? daemonDb.getTask(worker.task_id) : undefined;
-      if (task && (task.status === "running" || task.status === "queued")) busy.add(worker.bot_id);
+      if (task && (task.status === "running" || task.status === "queued" || task.status === "waiting_input")) busy.add(worker.bot_id);
     }
     return busy;
   }
@@ -6524,10 +6624,8 @@ export class DaemonControlHub {
       modelSelection
     });
     daemonDb.appendTaskTranscript({ taskId: task.id, round, role: "user", content: instruction.prompt });
-    daemonDb.markWorkerInstruction(instruction.id, { state: "running", round, startedAt: Date.now() });
-    this.workerCurrentInstruction.set(worker.id, instruction.id);
     this.broadcast({ type: "task.follow_up", taskId: task.id, prompt: instruction.prompt, round });
-    this.emit({ type: "worker.instruction_started", workerId: worker.id, instructionId: instruction.id, taskId: task.id, round });
+    this.markWorkerStarted(worker.id, task.id, instruction.id, round);
     this.launchTask(
       task.id,
       effectivePrompt,
@@ -6539,6 +6637,12 @@ export class DaemonControlHub {
       task.extraRootsJson ? (JSON.parse(task.extraRootsJson) as string[]) : []
     );
     this.emitWorkerStatus(worker.id);
+  }
+
+  private markWorkerStarted(workerId: string, taskId: string, instructionId: number, round: number) {
+    daemonDb.markWorkerInstruction(instructionId, { state: "running", round, startedAt: Date.now() });
+    this.workerCurrentInstruction.set(workerId, instructionId);
+    this.emit({ type: "worker.instruction_started", workerId, instructionId, taskId, round });
   }
 
   /** 回合结算：落指令状态（已被覆盖的保持 overridden）、投递 worker_done、唤醒 wait */

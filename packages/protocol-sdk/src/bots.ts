@@ -250,6 +250,7 @@ export type BotRunStatus =
   | "queued"
   | "running"
   | "waiting_approval"
+  | "waiting_input"
   | "completed"
   | "failed"
   | "cancelled"

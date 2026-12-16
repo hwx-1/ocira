@@ -1,70 +1,154 @@
-import { ArrowRight, Bot, Clock3, Send } from "lucide-react";
-import type { EphemeralSwarmView, TaskDetail } from "../../lib/workspace-types";
-import { dependencyState } from "./execution-attention";
-import { EphemeralSwarmCard } from "../EphemeralSwarmCard";
+import React, { useId, useState } from "react";
+import {
+  Bot, CheckCircle2, ChevronRight, Circle, CircleAlert, CircleX, Clock3, GitFork, Hand,
+  Network, PauseCircle, PlayCircle, ShieldAlert
+} from "lucide-react";
+import { buildClaimForest, type ClaimBranch, type ClaimHub, type ClaimOptions } from "./claim-forest";
+import "./agent-claim-map.css";
 
 const STATUS = {
-  open: ["待认领", "text-fg-muted"],
-  claimed: ["已认领 · 等待执行", "text-blue"],
-  running: ["执行中", "text-blue"],
-  completed: ["已完成", "text-green"],
-  failed: ["失败", "text-red"],
-  cancelled: ["已取消", "text-fg-muted"]
+  open: ["待认领", Clock3],
+  claimed: ["已认领 · 等待执行", Hand],
+  running: ["执行中", PlayCircle],
+  completed: ["已完成", CheckCircle2],
+  failed: ["失败", CircleX],
+  cancelled: ["已取消", PauseCircle],
+  waiting_approval: ["待审批", ShieldAlert],
+  pending: ["未开始", Clock3],
+  unconfirmed: ["未确认", CircleAlert],
+  idle: ["待命", Circle],
+  destroyed: ["已释放", Circle]
 } as const;
 
-export function AgentClaimMap({ swarm, detail }: { swarm: EphemeralSwarmView; detail?: TaskDetail }) {
-  const agentNames = new Map(swarm.agents.map((agent) => [agent.id, agent.name]));
-  const board = new Map(swarm.tasks.map(task => [task.id, task]));
-  const actor = (id: string) => agentNames.get(id) ?? detail?.nodes[id]?.title ?? id;
+function Connector({ live, first }: { live: boolean; first: boolean }) {
+  const path = first ? "M0 10H36" : "M0 0Q0 10 11 10H36";
   return (
-    <section aria-label="任务派发与认领关系" className="flex flex-col gap-3 px-3 pt-3">
-      <ol className="m-0 grid list-none gap-2 p-0">
-        {swarm.tasks.map((task) => {
-          const claimant = task.claimedByName || (task.claimedByAgentId ? actor(task.claimedByAgentId) : "");
-          const latest = task.progress.at(-1);
-          const dependency = dependencyState(task.dependsOn, id => board.get(id));
-          const [status, color] = STATUS[task.status];
-          const dependencyText = dependency.kind === "blocked" ? `前置未交付：${dependency.title}`
-            : dependency.kind === "waiting" ? `等待前置：${dependency.title}` : "";
-          return (
-            <li key={task.id} data-claim-state={task.status} className="rounded-xl bg-surface px-3 py-2.5">
-              <div className="flex flex-wrap items-baseline justify-between gap-1.5">
-                <strong className="min-w-0 break-words text-xs font-semibold text-fg">{task.title}</strong>
-                <span className={`shrink-0 text-[11px] font-medium ${color}`}>{status}</span>
-              </div>
-              <div className="mt-2 grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-2 text-[11px]">
-                <div className="min-w-0 py-1">
-                  <span className="flex items-center gap-1 text-fg-muted"><Send size={11} aria-hidden /> 派发方</span>
-                  <span className="block break-words font-medium text-fg">{actor(task.publisherAgentId)}</span>
-                </div>
-                <ArrowRight size={14} aria-hidden className={claimant ? "text-blue" : "text-fg-faint"} />
-                <div className="min-w-0 py-1">
-                  <span className="flex items-center gap-1 text-fg-muted">
-                    {claimant ? <Bot size={11} aria-hidden /> : <Clock3 size={11} aria-hidden />} 认领方
-                  </span>
-                  <span className={`block break-words font-medium ${claimant ? "text-blue" : "text-fg"}`}>
-                    {claimant || (task.status === "open" && task.assigneeAgentId ? `待 ${actor(task.assigneeAgentId)} 认领` : task.status === "open" ? "尚未认领" : "无认领记录")}
-                  </span>
-                </div>
-              </div>
-              {dependencyText && (task.status === "open" || task.status === "claimed" || task.status === "failed" || task.status === "cancelled") &&
-                <div className="mt-1 text-[11px] text-fg-muted">{dependencyText}</div>}
-              {task.error && (task.status === "failed" || task.status === "cancelled") &&
-                <div className="mt-1 break-words text-[11px] text-red">{task.error}</div>}
-              {task.status === "completed" && task.outputSummary &&
-                <div className="mt-1 break-words text-[11px] text-fg-muted">交付：{task.outputSummary}</div>}
-              {latest && task.status === "running" && (
-                <div className="mt-1.5 flex items-start justify-between gap-2 text-[11px] text-fg-muted">
-                  <span className="min-w-0 break-words" title={latest.summary}>{latest.phase} · {latest.summary}</span>
-                  {task.status === "running" && typeof latest.percent === "number" && Number.isFinite(latest.percent)
-                    && latest.percent >= 0 && latest.percent <= 100 && <span className="shrink-0 tabular-nums">{latest.percent}%</span>}
-                </div>
-              )}
+    <svg className="oc-claim-edge" viewBox="0 0 36 20" preserveAspectRatio="none" aria-hidden="true">
+      <path d={path} pathLength="36" />
+      {live && <path d={path} pathLength="36" data-claim-flow="" />}
+    </svg>
+  );
+}
+
+const EVENTS = {
+  agent_created: "创建", agent_destroyed: "释放", task_published: "派发", task_claimed: "认领",
+  task_started: "开始执行", task_progress: "汇报", task_finished: "结束"
+} as const;
+const actionTime = new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
+
+function ExpandedHandoff({ branch }: { branch: ClaimBranch }) {
+  const t = branch.task;
+  if (!t) return null;
+  return (
+    <div className="oc-claim-transcript">
+      <strong>{branch.title}</strong> · {branch.agent}
+      {branch.dependencies && branch.dependencies.length > 0 && <div>前置：{branch.dependencies.join("、")}</div>}
+      {branch.history?.length ? (
+        <ol aria-label="进度记录">
+          {branch.history.map(event => (
+            <li key={event.id}>
+              {Number.isFinite(event.timestamp) && event.timestamp > 0 && event.timestamp < 8.64e15 &&
+                <time className="mr-1.5 tabular-nums">{actionTime.format(event.timestamp)}</time>}
+              <span>{event.status ? STATUS[event.status][0] : EVENTS[event.kind]}</span>
+              {event.summary && ` · ${event.summary}`}
             </li>
-          );
-        })}
+          ))}
+        </ol>
+      ) : t.progress.length > 0 && (
+        <ol aria-label="进度记录">
+          {t.progress.map((p, i) => (
+            <li key={i}><span>{p.phase}</span> {p.summary}</li>
+          ))}
+        </ol>
+      )}
+      {t.status === "completed" && t.outputSummary && <div>交付：{t.outputSummary}</div>}
+      {t.error && ["failed", "cancelled"].includes(t.status) && <div className="text-red">{t.error}</div>}
+      {branch.state === "unconfirmed" && <div>未收到子任务终态</div>}
+    </div>
+  );
+}
+
+interface ClaimMapProps extends ClaimOptions {
+  forest?: ReturnType<typeof buildClaimForest>;
+  onSelectNode?: (id: string) => void;
+  selectedNodeId?: string | null;
+}
+
+function Branch({ branch, first, onSelectNode, selectedNodeId }: Pick<ClaimMapProps, "onSelectNode" | "selectedNodeId"> & { branch: ClaimBranch; first: boolean }) {
+  const [expanded, setExpanded] = useState(false);
+  const panel = useId();
+  const live = branch.state === "running";
+  const [stateLabel, Icon] = STATUS[branch.state];
+  const clickable = Boolean(branch.task || (branch.nodeId && onSelectNode));
+  const body = <>
+    <span className="oc-claim-who">
+      {branch.role === "lead" ? <GitFork size={13} aria-label="子主控" /> : <Bot size={13} aria-hidden />}
+      <b title={branch.agent}>{branch.agent}</b>
+      <span className="oc-claim-state"><Icon size={12} aria-hidden />{stateLabel}</span>
+      {branch.percent !== undefined && <span className="oc-claim-percent">{branch.percent}%</span>}
+      {clickable && <ChevronRight className="oc-claim-chevron" size={12} aria-hidden />}
+    </span>
+    <span className="oc-claim-title" title={branch.title}>{branch.title}</span>
+    {branch.note && stateLabel !== branch.note && (
+      <span className="oc-claim-output" title={branch.note}>
+        <span key={live ? branch.note : undefined}>{branch.note}</span>
+      </span>
+    )}
+  </>;
+  return (
+    <li data-claim-state={branch.state} data-board-status={branch.task && branch.state}>
+      <Connector live={live} first={first} />
+      {clickable ? (
+        <button className="oc-claim-leaf" type="button"
+          data-execution-node={branch.nodeId}
+          aria-pressed={branch.nodeId ? selectedNodeId === branch.nodeId : undefined}
+          aria-expanded={branch.task ? expanded : undefined}
+          aria-controls={branch.task && expanded ? panel : undefined}
+          onClick={() => branch.nodeId ? onSelectNode?.(branch.nodeId) : setExpanded(open => !open)}>
+          {body}
+        </button>
+      ) : <div className="oc-claim-leaf">{body}</div>}
+      {expanded && branch.task && <div id={panel}><ExpandedHandoff branch={branch} /></div>}
+    </li>
+  );
+}
+
+function Hub({ hub, onSelectNode, selectedNodeId }: Pick<ClaimMapProps, "onSelectNode" | "selectedNodeId"> & { hub: ClaimHub }) {
+  const [folded, setFolded] = useState(false);
+  const list = useId();
+  const live = hub.branches.filter(b => b.state === "running").length;
+  return (
+    <div className="oc-claim-hub" data-folded={folded}>
+      <button type="button" className="oc-claim-publisher" aria-expanded={!folded}
+        aria-label={`${folded ? "展开" : "收起"} ${hub.publisher} 的 ${hub.branches.length} 条分支`}
+        aria-controls={list} onClick={() => setFolded(!folded)}>
+        {hub.parent && <span className="oc-claim-parent" title={hub.parent}>{hub.parent} ›</span>}
+        <span><Network size={13} aria-hidden /><b title={hub.publisher}>{hub.publisher}</b></span>
+        <span>{live > 1 ? `${live} 路并行` : `${hub.branches.length} 项`}<ChevronRight size={11} aria-hidden /></span>
+      </button>
+      <ol id={list} hidden={folded} aria-label={hub.publisher + " 的认领分支"}>
+        {hub.branches.map((branch, i) => <Branch key={branch.key} branch={branch} first={i === 0}
+          onSelectNode={onSelectNode} selectedNodeId={selectedNodeId} />)}
       </ol>
-      <EphemeralSwarmCard swarm={swarm} detail={detail} defaultOpen={false} />
+    </div>
+  );
+}
+
+export function AgentClaimMap({ forest, onSelectNode, selectedNodeId, ...options }: ClaimMapProps) {
+  const { groups, rounds } = forest ?? buildClaimForest(options);
+  if (groups.length === 0) return (
+    <div role="status" className="p-4 text-center text-xs text-fg-muted">
+      {rounds.length ? "当前筛选条件下没有匹配的分支" : "尚无派发或认领记录"}
+    </div>
+  );
+  return (
+    <section aria-label="任务派发与认领关系" className="oc-claim-map">
+      {groups.map((hub, i) => <React.Fragment key={hub.key}>
+        {rounds.length > 1 && hub.round !== groups[i - 1]?.round && (
+          <div className="oc-claim-round">第 {hub.round} 轮</div>
+        )}
+        <Hub hub={hub} onSelectNode={onSelectNode} selectedNodeId={selectedNodeId} />
+      </React.Fragment>)}
     </section>
   );
 }

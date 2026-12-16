@@ -548,6 +548,16 @@ export class HistorySyncManager {
     return this.getStatus();
   }
 
+  /** Read-only ownership check: do not claim or sync a session on an agent RPC. */
+  public canUseConversation(id: string, createdAt: number): boolean {
+    const owner = this.state.owners.conversations[id];
+    const { userId } = this.cloud.status();
+    if (owner) return owner === userId;
+    if (!userId) return true;
+    const account = this.state.accounts[userId];
+    return !!account && this.canClaim(createdAt, account);
+  }
+
   /** cloud.session 写入前调用：把已产生但尚未扫描的无主数据留给旧账号。 */
   public beforeCloudSessionChange(): void {
     const current = this.cloud.status();
@@ -873,7 +883,7 @@ export class HistorySyncManager {
       const cursor = this.getConversationCursor(account, row.id);
       if (!this.owns("conversations", row.id, row.createdAt, account, userId)) continue;
       const maxRow = this.db.db
-        .prepare("SELECT COALESCE(MAX(id), 0) AS maxId FROM chat_messages WHERE session_id = ?")
+        .prepare("SELECT COALESCE(MAX(id), 0) AS maxId FROM chat_messages WHERE named_agent_owner IS NULL AND session_id = ?")
         .get(row.id) as { maxId: number };
       const maxMessageId = Number(maxRow.maxId) || 0;
       const metaSignature = hashSignature([row.title, row.archivedAt]);
@@ -891,7 +901,7 @@ export class HistorySyncManager {
       if (available <= 0) break;
       const newMessages = this.db.db
         .prepare(
-          "SELECT id, role, content, images, created_at AS createdAt FROM chat_messages WHERE session_id = ? AND id > ? ORDER BY id ASC LIMIT ?"
+          "SELECT id, role, content, images, created_at AS createdAt FROM chat_messages WHERE named_agent_owner IS NULL AND session_id = ? AND id > ? ORDER BY id ASC LIMIT ?"
         )
         .all(row.id, afterId, Math.min(available, MESSAGE_BATCH_SIZE)) as MessageRow[];
       // 上一轮附件失败的已发送消息需要重新取出来补传：messageKey 不变，服务端按唯一键补写 attachments。
@@ -902,7 +912,7 @@ export class HistorySyncManager {
         resendIds.length > 0
           ? (this.db.db
               .prepare(
-                `SELECT id, role, content, images, created_at AS createdAt FROM chat_messages WHERE session_id = ? AND id IN (${resendIds
+                `SELECT id, role, content, images, created_at AS createdAt FROM chat_messages WHERE named_agent_owner IS NULL AND session_id = ? AND id IN (${resendIds
                   .map(() => "?")
                   .join(", ")}) ORDER BY id ASC`
               )
@@ -1375,7 +1385,7 @@ export class HistorySyncManager {
       if (owner ? owner !== userId : !this.canClaim(row.createdAt, account)) continue;
       const cursor = this.getConversationCursor(account, row.id);
       const maxRow = this.db.db
-        .prepare("SELECT COALESCE(MAX(id), 0) AS maxId FROM chat_messages WHERE session_id = ?")
+        .prepare("SELECT COALESCE(MAX(id), 0) AS maxId FROM chat_messages WHERE named_agent_owner IS NULL AND session_id = ?")
         .get(row.id) as { maxId: number };
       const metaSignature = hashSignature([row.title, row.archivedAt]);
       if (

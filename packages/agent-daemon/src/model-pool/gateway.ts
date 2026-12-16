@@ -113,6 +113,8 @@ function streamFinishUsage(part: ModelStreamPart): ModelUsage | undefined {
 }
 
 interface StreamWithFallbackParams {
+  /** Host-only: named agent jobs never dispatch plugins, editor integrations or CLI processes. */
+  isolatedTextOnly?: boolean;
   reasoningEffort?: ReasoningEffort;
   onRetry?: RetryListener;
   endpointId?: string;
@@ -1789,7 +1791,7 @@ export class ModelPoolGateway {
     // 工具名在这里统一规范化：任何通道（官方 SDK 或第三方 Provider）都不会收到非法 function.name。
     params = { ...params, tools: sanitizeModelToolNames(params.tools) };
     const hasTools = Boolean(params.tools && Object.keys(params.tools).length > 0);
-    const rawCandidates = this.resolveCandidateEndpoints({
+    let rawCandidates = this.resolveCandidateEndpoints({
       endpointId: params.endpointId,
       actualModelName: params.actualModelName,
       source: params.source,
@@ -1799,6 +1801,19 @@ export class ModelPoolGateway {
       strict: params.strict,
       requiredCapability: hasTools ? "tool_use" : params.tier === "vision" ? "vision" : undefined
     });
+    if (params.isolatedTextOnly) {
+      // Restrict candidates BEFORE route selection, including after a user changes a Bot's model.
+      // Never fall through to a different endpoint, process or paid provider on error.
+      const hidden = new Set(engineSettings.get().models.hiddenIds);
+      if (hasTools || params.cwd || params.allowWrite || !params.strict || params.contextOwner || params.ociraSessionId) {
+        throw new Error("隔离智能体只支持单轮文本请求");
+      }
+      rawCandidates = rawCandidates.filter((ep) => !isProviderRoute(ep)
+        && ep.providerType !== "local-cli" && !ep.extraConfig?.localAppKind
+        && !hidden.has(ep.endpointId) && !hidden.has(ep.logicalModelId)
+        && (ep.providerType !== "official-cloud" || (this.cloudModels.has(ep.logicalModelId)
+          && ep.baseUrl === `${cloudSession.getCloudUrl()}/v1/ai`)));
+    }
     const canLocalCliEdit = Boolean(params.cwd && params.allowWrite);
     // A pinned text-only Bot must not send images to a different service.
     // Auto may fall back, but only to routes that actually advertise vision.

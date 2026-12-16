@@ -1,3 +1,5 @@
+import { activeAgent, mergeAgentRun, retryableAgent } from "../lib/named-agent";
+import type { NamedAgentRun } from "@myagent/protocol-sdk";
 import { chatProjectMismatch, outgoingChatProject } from "../lib/chat-project";
 import { t } from "../lib/i18n";
 import { startReplyTiming } from "../lib/reply-timing";
@@ -84,6 +86,9 @@ export function useChat(enabled: boolean, botId?: string, options?: { fixedSessi
   const syncRequestRef = useRef(0);
   const syncTimersRef = useRef<number[]>([]);
 
+  const [agentSyncError, setAgentSyncError] = useState(false);
+  const agentAck = useRef<{ requestId: string; latest?: NamedAgentRun } | null>(null);
+  const cancelling = useRef(new Set<string>());
   const activeIdRef = useRef<string | null>(null);
   const activeProjectPath = historyProject?.sessionId === activeId
     ? historyProject?.path : sessions.find(session => session.id === activeId)?.projectPath;
@@ -104,6 +109,7 @@ export function useChat(enabled: boolean, botId?: string, options?: { fixedSessi
     if (activeIdRef.current !== sessionId) {
       activeProjectRef.current = undefined;
       setHistoryProject(null);
+      setAgentSyncError(false);
     }
     activeIdRef.current = sessionId;
     setActiveId(sessionId);
@@ -178,6 +184,20 @@ export function useChat(enabled: boolean, botId?: string, options?: { fixedSessi
       // 先撤下旧账号 ID 与缓存视图，再向引擎确认新会话，避免退出/换号后的短暂串号。
       setCloudStatus(null);
       setCloudUserId(null);
+      if (agentAck.current || messagesRef.current.some(message => message.agentRun)) {
+        historyVersion.current++;
+        if (pending.current?.kind === "chat") pending.current.stream.cancel();
+        agentAck.current = null;
+        pending.current = null;
+        setSending(null);
+        setProgress(null);
+        setMessages([]);
+        setQueuedMessages([]);
+        setSession(null);
+        setLoadingHistory(false);
+        setError(null);
+        void refreshSessions().catch(() => undefined);
+      }
       void refreshSyncStatus();
     };
     window.addEventListener("focus", onFocus);
@@ -189,7 +209,7 @@ export function useChat(enabled: boolean, botId?: string, options?: { fixedSessi
       syncRequestRef.current++;
       for (const pendingTimer of syncTimersRef.current.splice(0)) window.clearTimeout(pendingTimer);
     };
-  }, [enabled, refreshSyncStatus]);
+  }, [enabled, refreshSyncStatus, refreshSessions, setSession]);
 
   const pendingSyncCount = cloudStatus
     ? cloudStatus.pendingConversations + cloudStatus.pendingTasks + cloudStatus.pendingEvents
@@ -218,7 +238,9 @@ export function useChat(enabled: boolean, botId?: string, options?: { fixedSessi
           activeProjectRef.current = res.projectPath;
           setHistoryProject({ sessionId, path: res.projectPath });
         }
-        setMessages(res.messages);
+        setMessages(prev => prev.reduce((rows, message) =>
+          message.agentRun ? mergeAgentRun(rows, sessionId, message.agentRun) : rows, res.messages));
+        setAgentSyncError(false);
       }
     } catch (err) {
       if (version === historyVersion.current && sessionId === activeIdRef.current) {
@@ -256,6 +278,7 @@ export function useChat(enabled: boolean, botId?: string, options?: { fixedSessi
 
   useEffect(() => {
     if (!enabled) {
+      agentAck.current = null;
       if (pending.current) {
         if (pending.current.kind === "chat") pending.current.stream.cancel();
         pending.current = null;
@@ -271,6 +294,18 @@ export function useChat(enabled: boolean, botId?: string, options?: { fixedSessi
 
     const unsubscribe = daemonRpc.onEvent((event) => {
       const type = String(event.type ?? "");
+      if (!botId && type === "agent.run.updated") {
+        const run = event.run as NamedAgentRun | undefined;
+        if (!run?.sessionId || !run.requestId) return;
+        const ack = agentAck.current;
+        if (ack && ack.requestId === run.requestId && (!ack.latest || ack.latest.updatedAt < run.updatedAt)) {
+          ack.latest = run;
+        }
+        if (run.sessionId === activeIdRef.current) {
+          setMessages(rows => mergeAgentRun(rows, run.sessionId, run));
+        }
+        return;
+      }
       if (type === "chat.session.updated" && botId && event.botId === botId) {
         if (typeof event.requestId === "string" && event.requestId === settledRequest.current) return;
         void refreshSessions().catch(() => undefined);
@@ -386,6 +421,33 @@ export function useChat(enabled: boolean, botId?: string, options?: { fixedSessi
   useEffect(() => () => {
     if (pending.current?.kind === "chat") pending.current.stream.cancel();
   }, []);
+
+  // Events are the fast path. Poll only while there are unsettled rows, never replace a
+  // live ordinary chat stream with a full history reload on a lost terminal event.
+  const hasLiveAgents = messages.some(row => row.agentRun && activeAgent(row.agentRun));
+  useEffect(() => {
+    if (!enabled || botId || !activeId || !hasLiveAgents) return;
+    let stale = false;
+    let polling = false;
+    const refresh = async () => {
+      if (polling) return;
+      polling = true;
+      try {
+        const runs = await daemonRpc.request<NamedAgentRun[]>("agent.runs", { sessionId: activeId });
+        if (stale || activeIdRef.current !== activeId) return;
+        if (!Array.isArray(runs) || messagesRef.current.some(row => row.agentRun && activeAgent(row.agentRun)
+          && !runs.some(run => run.id === row.agentRun!.id && run.sessionId === activeId))) throw new Error("agent.runs");
+        setMessages(rows => runs.reduce((next, run) => mergeAgentRun(next, activeId, run), rows));
+        setAgentSyncError(false);
+      } catch {
+        if (!stale && activeIdRef.current === activeId) setAgentSyncError(true);
+      } finally {
+        polling = false;
+      }
+    };
+    const timer = window.setInterval(() => void refresh(), 6000);
+    return () => { stale = true; window.clearInterval(timer); };
+  }, [activeId, enabled, botId, hasLiveAgents]);
 
   const send = useCallback(async (
     text: string,
@@ -527,6 +589,75 @@ export function useChat(enabled: boolean, botId?: string, options?: { fixedSessi
     }
   }, [botId, loadHistory, refreshSessions, setSession]);
 
+  // The daemon persists each pair before ack. Hold the ordinary composer lock only for
+  // this handshake, not the independent run. Never re-route to chat.send on rejection.
+  const startAgent = useCallback(async (
+    input: { botId: string; prompt: string; projectPath?: string } | { retry: NamedAgentRun }
+  ) => {
+    const sessionId = activeIdRef.current;
+    if (!enabled || botId || pending.current || loadingHistory) return false;
+    const retry = "retry" in input ? input.retry : undefined;
+    if (retry && (retry.sessionId !== sessionId || !retryableAgent(retry))) return false;
+    const turn: PendingTurn = { kind: "task", taskStateChanged: false };
+    pending.current = turn;
+    historyVersion.current++;
+    setError(null);
+    setSending("task");
+    try {
+      const requestId = crypto.randomUUID();
+      const ack: { requestId: string; latest?: NamedAgentRun } = { requestId };
+      agentAck.current = ack;
+      const run = await daemonRpc.request<NamedAgentRun>(retry ? "agent.retry" : "agent.invoke", {
+        ...(retry ? { runId: retry.id } : input), requestId, sessionId: sessionId ?? undefined
+      });
+      if (pending.current !== turn) return false;
+      if (!run?.sessionId || (sessionId && run.sessionId !== sessionId) || run.requestId !== requestId ||
+          run.botId !== ("retry" in input ? input.retry.botId : input.botId) ||
+          (retry && run.retryOf !== retry.id) || !mergeAgentRun([], run.sessionId, run, true).length) {
+        throw new Error("智能体回执不匹配，请重新打开会话核对记录");
+      }
+      setSession(run.sessionId);
+      if (!sessionId) {
+        activeProjectRef.current = run.projectPath;
+        setHistoryProject({ sessionId: run.sessionId, path: run.projectPath });
+        hydratedSession.current = run.sessionId;
+      }
+      const latest = ack.latest;
+      setMessages(rows => {
+        const paired = mergeAgentRun(rows, run.sessionId, run, true);
+        return latest ? mergeAgentRun(paired, run.sessionId, latest) : paired;
+      });
+      setAgentSyncError(false);
+      return true;
+    } catch (err) {
+      if (pending.current === turn) setError(err instanceof Error ? err.message : String(err));
+      return false;
+    } finally {
+      if (pending.current === turn) {
+        pending.current = null;
+        agentAck.current = null;
+        setSending(null);
+        void refreshSessions().catch(() => undefined);
+      }
+    }
+  }, [enabled, botId, loadingHistory, setSession, refreshSessions]);
+
+  const cancelAgent = useCallback(async (run: NamedAgentRun) => {
+    const sessionId = activeIdRef.current;
+    if (!enabled || botId || sessionId !== run.sessionId || !activeAgent(run) || cancelling.current.has(run.id)) return;
+    cancelling.current.add(run.id);
+    setError(null);
+    try {
+      const updated = await daemonRpc.request<NamedAgentRun>("agent.cancel", { sessionId, runId: run.id });
+      if (updated?.id !== run.id || updated.sessionId !== sessionId) throw new Error("智能体取消回执不匹配");
+      if (activeIdRef.current === sessionId) setMessages(rows => mergeAgentRun(rows, sessionId, updated));
+    } catch (err) {
+      if (activeIdRef.current === sessionId) setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      cancelling.current.delete(run.id);
+    }
+  }, [enabled, botId]);
+
   sendNowRef.current = (item) => send(item.text, item.images, item.preferredModelId, item.expertId, item.options);
 
   const cancel = useCallback(async () => {
@@ -604,7 +735,8 @@ export function useChat(enabled: boolean, botId?: string, options?: { fixedSessi
   const recallMessage = useCallback(async (messageId: number, forEdit = false) => {
     const sessionId = activeIdRef.current;
     const turn = pending.current;
-    if (turn?.kind === "task") return false;
+    if (turn?.kind === "task" || messagesRef.current.some(row =>
+      row.agentRun && (row.agentRun.userMessageId === messageId || activeAgent(row.agentRun)))) return false;
     if (forEdit && turn) return false;
     if (turn?.kind === "chat") {
       immediateNextRef.current = null;
@@ -716,6 +848,9 @@ export function useChat(enabled: boolean, botId?: string, options?: { fixedSessi
     loadingHistory,
     send,
     dispatch,
+    startAgent,
+    cancelAgent,
+    agentSyncError: agentSyncError && hasLiveAgents,
     cancel,
     updateQueuedMessage,
     removeQueuedMessage,

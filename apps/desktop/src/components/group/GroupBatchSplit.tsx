@@ -1,3 +1,4 @@
+import { ComputerUseRecap } from "../visual/ComputerUseMiniWindow";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ChevronUp,
@@ -498,6 +499,7 @@ function BatchPane({
           </div>
         )}
 
+        <ComputerUseRecap task={{ id: item.taskId, status: item.status }} detail={detail} />
         {item.status === "failed" && item.error && (
           <div
             className={`flex items-start gap-1.5 rounded-lg bg-red-bg/60 px-2.5 py-2 text-[11.5px] leading-[1.6] text-red ${

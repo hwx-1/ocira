@@ -8,7 +8,7 @@ import { AgentClaimMap } from "./AgentClaimMap";
 const task: TaskSummary = { id: "demo", prompt: "界面回归", workspacePath: "/demo", status: "running", createdAt: 0, updatedAt: 0 };
 
 describe("floating execution view", () => {
-  it("renders both views inside one named non-modal panel and keeps a mounted collapsed state", () => {
+  it("renders both views inside one named non-modal panel and unmounts the idle board", () => {
     const render = (open: boolean) => renderToStaticMarkup(<FloatingExecutionPanel
       open={open} task={task} detail={undefined} experts={[]} pendingApprovals={[]} onClose={() => {}} />);
     const open = render(true);
@@ -18,7 +18,24 @@ describe("floating execution view", () => {
     expect(open).toContain("Agent 认领图");
     expect(open).toContain("正在同步执行事件");
     expect(open).not.toContain(">卡片<");
-    expect(render(false)).toMatch(/<section[^>]+class="[^"]+ hidden"/);
+    expect(render(false)).toBe("");
+  });
+
+  it("auto-reveals a compact activity summary without mounting the graph or echoing private tool output", () => {
+    let detail = applyTaskEvent(emptyDetail(true), {
+      type: "dag.plan_created", plan: { nodes: [{ id: "step_1", title: "检查变更" }] }
+    });
+    detail = applyTaskEvent(detail, {
+      type: "dag.node_update", nodeId: "step_1", status: "running", outputChunk: "secret stdout", thinkingChunk: "private reasoning"
+    });
+    const html = renderToStaticMarkup(<FloatingExecutionPanel
+      open task={task} detail={detail} experts={[]} pendingApprovals={[]} onClose={() => {}} onInspect={() => {}} />);
+    expect(html).toContain('data-display="activity"');
+    expect(html).toContain("检查变更");
+    expect(html).toContain("查看协作");
+    expect(html).not.toContain("secret stdout");
+    expect(html).not.toContain("private reasoning");
+    expect(html).not.toContain("搜索执行节点");
   });
 
   it("distinguishes assignment, claim, and actual execution", () => {

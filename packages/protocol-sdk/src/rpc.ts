@@ -1,6 +1,7 @@
 import { z } from "zod";
+import type { TaskInput } from "./task-input.js";
 import type { DagExecutionPlan, DagNodeStatus } from "./dag.js";
-import { TaskModelChoiceSchema, type TaskModelChoice, type TaskModelOption } from "./model-pool.js";
+import { TaskModelChoiceSchema, type ReasoningEffort, type TaskModelChoice, type TaskModelOption } from "./model-pool.js";
 import type { RemoteRowsChangedEvent, RemoteStreamGapEvent } from "./remote-sync.js";
 import type { GroupBoardProposal, GroupMessageIntent } from "./group-discussion.js";
 
@@ -84,6 +85,10 @@ export const RpcRequestSchema = z.object({
     "local.scanAgents",
     "local.importAgent",
     "local.unimportAgent",
+    "agent.invoke",
+    "agent.runs",
+    "agent.cancel",
+    "agent.retry",
     "chat.send",
     "chat.cancel",
     "chat.sessions",
@@ -327,6 +332,7 @@ export interface ModelRetryEvent {
 }
 
 export type DaemonEvent = (
+  | { type: "agent.run.updated"; run: NamedAgentRun }
   | {
       type: "dag.plan_created";
       taskId: string;
@@ -479,6 +485,7 @@ export type DaemonEvent = (
       taskId: string;
       /** The turn has stopped. waiting_input accepts a reply via task.followUp. */
       status: "completed" | "failed" | "cancelled" | "waiting_input";
+      input?: TaskInput;
     }
   | {
       type: "task.follow_up";
@@ -1093,8 +1100,32 @@ export interface ChatSessionInfo {
   messageCount: number;
 }
 
+/** Explicit, text-only subagent turn in an ordinary desktop chat. Timestamps are epoch ms. */
+export interface NamedAgentRun {
+  id: string;
+  sessionId: string;
+  botId: string;
+  botName: string;
+  prompt: string;
+  requestId: string;
+  status: "queued" | "running" | "completed" | "failed" | "cancelled" | "interrupted";
+  createdAt: number;
+  updatedAt: number;
+  preferredModelId: string | null;
+  actualModelId?: string;
+  reasoningEffort?: ReasoningEffort;
+  projectPath: string | null;
+  result?: string;
+  error?: string;
+  retryOf?: string;
+  userMessageId: number;
+  messageId: number;
+}
+
 /** 会话内单条消息（chat.history）；images 为 dataURL 列表（仅用户消息可能携带） */
 export interface ChatMessageView {
+  /** Present on the assistant message, not its paired user prompt. */
+  agentRun?: NamedAgentRun;
   id: number;
   sessionId: string;
   role: "user" | "assistant";

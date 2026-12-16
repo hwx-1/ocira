@@ -23,7 +23,7 @@ import {
   Plus,
   RefreshCw,
   Settings,
-  Shapes,
+  UsersRound,
   SquarePen,
   Upload,
   Users,
@@ -112,7 +112,7 @@ function NavButton({
   );
 }
 
-/** Codex 式左侧栏：新建任务 / 对话 / 专家 / 模型 / 插件 / 记忆 + 多项目分组任务线程 + 底部账户 */
+/** Codex 式左侧栏：新建任务 / 对话 / 智能体团队 / 模型 / 插件 / 记忆 + 多项目分组任务线程 + 底部账户 */
 export function Sidebar(props: SidebarProps) {
   const {
     tasks, approvals, projects, selectedId, unreadTaskIds, onSelect, onArchiveTask, onNewThread, onOpenExperts, onOpenModels,
@@ -229,7 +229,7 @@ export function Sidebar(props: SidebarProps) {
         <NavButton icon={<SquarePen size={15} />} label={t("nav.newTask")} onClick={() => onNewThread()} />
         <NavButton icon={<MessageSquare size={15} />} label={t("nav.chat")} active={chatActive} onClick={onOpenChat} />
         <NavButton icon={<Users size={15} />} label={t("nav.groups")} active={groupsActive} onClick={onOpenGroups} />
-        <NavButton icon={<Shapes size={15} />} label={t("nav.experts")} onClick={onOpenExperts} />
+        <NavButton icon={<UsersRound size={15} />} label={t("nav.experts")} onClick={onOpenExperts} />
         <NavButton icon={<Cpu size={15} />} label={t("nav.models")} onClick={onOpenModels} />
         <NavButton icon={<Package size={15} />} label={t("nav.plugins")} onClick={onOpenPlugins} />
         <NavButton icon={<Brain size={15} />} label={t("nav.memory")} onClick={onOpenMemory} />

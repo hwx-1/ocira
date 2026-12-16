@@ -4,7 +4,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { createRequire } from "node:module";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { WebSocket, type RawData } from "ws";
 
 /**
@@ -95,8 +95,10 @@ export async function startIsolatedDaemon(options: IsolatedDaemonOptions = {}): 
     ...options.env
   };
 
-  const tsxCli = nodeRequire.resolve("tsx/cli");
-  const child = spawn(process.execPath, [tsxCli, entry], {
+  // Use the same loader as the stdio fixtures. The CLI starts a separate IPC
+  // listener which is unavailable on restricted test runners.
+  const loader = pathToFileURL(nodeRequire.resolve("tsx")).href;
+  const child = spawn(process.execPath, ["--import", loader, entry], {
     cwd: workspace,
     env,
     stdio: ["ignore", "pipe", "pipe"]

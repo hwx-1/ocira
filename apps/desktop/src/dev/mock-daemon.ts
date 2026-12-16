@@ -4,9 +4,12 @@
  * 其余 WebSocket（如 Vite HMR）原样放行。不参与生产构建入口。
  */
 
-import type { AttachmentInfo, ChatMessageView, CloudSyncStatus, ExpertConfig, TaskModelChoice, TaskModelOption } from "@myagent/protocol-sdk";
+import type { AttachmentInfo, ChatMessageView, NamedAgentRun, ReasoningEffort, CloudSyncStatus, ExpertConfig, TaskModelChoice, TaskModelOption } from "@myagent/protocol-sdk";
 import {
   buildLocalModelIds,
+  TaskInputSchema,
+  TaskInputKeySchema,
+  formatTaskInputReply,
   expandExpertCapabilities,
   ExpertSaveParamsSchema,
   DEFAULT_ENGINE_SETTINGS,
@@ -40,7 +43,7 @@ interface MockTask {
   id: string;
   prompt: string;
   workspacePath: string;
-  status: "queued" | "running" | "completed" | "failed" | "cancelled" | "interrupted";
+  status: "queued" | "running" | "completed" | "failed" | "cancelled" | "interrupted" | "waiting_input";
   createdAt: number;
   updatedAt: number;
   events: Record<string, unknown>[];
@@ -172,6 +175,23 @@ const tasks: MockTask[] = [
       summary: "Bot 自动任务等待人工确认：修改界面样式", payload: { filePath: "src/index.css", unifiedDiff: DIFF_SAMPLE }
     })],
     isolation: "worktree", branchName: "myagent/task_demo_approval", worktreePath: "/tmp/task_demo_approval", baseRef: "main", worktreeState: "active", round: 1
+  },
+  {
+    id: "task_fa825fb9", prompt: "设计周报的展示方式", workspacePath: "/Users/dev/projects/fitness-tracker",
+    status: "waiting_input", createdAt: now - 480_000, updatedAt: now - 90_000, isolation: "local",
+    branchName: null, worktreePath: null, baseRef: null, worktreeState: null, round: 1,
+    events: [
+      ev("task_fa825fb9", { type: "dag.node_update", nodeId: "step_1", title: "梳理周报需求", expertId: "docs-expert",
+        status: "completed", outputChunk: "周报主要给谁看？希望重点展示什么？", chunkKind: "text" }),
+      ev("task_fa825fb9", { type: "task.finished", status: "waiting_input", input: {
+        requestId: "20b52fbb-47a8-480f-a6c1-85bf416ea005", round: 1, sections: [{ nodeId: "step_1",
+          summary: "现有周报包含 8 个项目的进度和风险。", questions: [
+            { question: "周报主要给谁看？", options: ["项目负责人", "团队成员", "外部客户"],
+              recommendation: "项目负责人更关心进度与阻塞，适合先展示摘要。" },
+            { question: "希望重点展示什么？", options: ["下周计划", "风险与依赖"] }
+          ] }]
+      } })
+    ]
   }
 ];
 
@@ -291,6 +311,7 @@ function broadcast(event: Record<string, unknown>) {
 // ---------- 群聊（Bot Group）mock 状态 ----------
 
 interface MockBot {
+  reasoningEffort?: ReasoningEffort;
   id: string; name: string; avatar: string; expertId: string; persona: string; preferredModelId: string | null;
   directory: string; projectPath: string | null; enabled: boolean; approvalMode: "manual" | "policy"; createdBy: string;
   createdAt: number; updatedAt: number;
@@ -1197,8 +1218,9 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
     case "approval.resolve": {
       const approvalId = String(params.approvalId);
       const owner = tasks.find((t) => t.events.some((e) => e.type === "approval.required" && e.approvalId === approvalId));
+      if (!pendingApprovals().some(a => a.approvalId === approvalId)) return { resolved: false };
       if (owner) {
-        broadcast({ type: "approval.resolved", approvalId, taskId: owner.id, approved: Boolean(params.approved) });
+        broadcast({ type: "approval.resolved", approvalId, taskId: owner.id, approved: Boolean(params.approved), feedback: params.feedback });
         if (params.approved && groupTaskMap.has(owner.id)) {
           // 群任务审批通过：只推进该机器人自己的节点并收尾
           setTimeout(() => {
@@ -1301,10 +1323,12 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
       if (!task) throw new Error(`任务不存在: ${taskId}`);
       if (task.status === "running" || task.status === "queued") throw new Error("任务正在执行中，请等待本轮完成后再追加上下文");
       if (task.worktreeState === "discarded") throw new Error("该任务的隔离工作树已丢弃，无法续跑，请新建任务");
+      const prompt = params.inputReply !== undefined
+        ? formatTaskInputReply(TaskInputSchema.parse(task.events.at(-1)?.input), params.inputReply)
+        : String(params.prompt ?? "");
       task.round += 1;
       task.status = "running";
       const round = task.round;
-      const prompt = String(params.prompt ?? "");
       const fuAttachments = Array.isArray(params.attachmentIds) ? params.attachmentIds.map(String) : [];
       const modelChoice = (params.modelChoice as TaskModelChoice | undefined) ?? task.modelChoice;
       const imageIds = fuAttachments.filter((id) => attachments.get(id)?.kind === "image");
@@ -1338,7 +1362,12 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
     case "task.cancel": {
       const taskId = String(params.taskId ?? "");
       const task = tasks.find((t) => t.id === taskId);
-      if (!task || (task.status !== "running" && task.status !== "queued")) return { cancelled: false };
+      if (params.inputKey) {
+        const key = TaskInputKeySchema.parse(params.inputKey);
+        const input = TaskInputSchema.parse(task?.events.at(-1)?.input);
+        if (input.requestId !== key.requestId || input.round !== key.round) return { cancelled: false };
+      } else if (!task || (task.status !== "running" && task.status !== "queued")) return { cancelled: false };
+      if (!task) return { cancelled: false };
       task.status = "cancelled";
       broadcast({ type: "task.finished", taskId, status: "cancelled" });
       return { cancelled: true, taskId };
@@ -1624,6 +1653,63 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
       broadcast({ type: "memory.updated" });
       return { deleted: idx >= 0 };
     }
+    case "agent.runs":
+      return chatMessages.flatMap(row => row.sessionId === params.sessionId && row.agentRun ? [row.agentRun] : []);
+    case "agent.cancel":
+    case "agent.retry":
+    case "agent.invoke": {
+      // mock.html only. The production UI never generates acknowledgements or results.
+      const previous = chatMessages.find(row => row.sessionId === params.sessionId && row.agentRun?.id === params.runId)?.agentRun;
+      if (method !== "agent.invoke" && !previous) throw new Error("本会话中没有此任务");
+      if (method === "agent.cancel" && previous) {
+        if (previous.status === "queued" || previous.status === "running") {
+          previous.status = "cancelled";
+          previous.updatedAt = Math.max(Date.now(), previous.updatedAt + 1);
+          broadcast({ type: "agent.run.updated", run: previous });
+        }
+        return previous;
+      }
+      if (previous && !["cancelled", "interrupted", "failed"].includes(previous.status)) throw new Error("无法重试");
+      const requestId = String(params.requestId);
+      const found = chatMessages.find(row => row.agentRun?.requestId === requestId)?.agentRun;
+      if (found) return found;
+      const bot = bots.find(item => item.id === (previous?.botId ?? params.botId));
+      if (!bot?.enabled) throw new Error("智能体已停用或已删除");
+      const prompt = previous?.prompt ?? String(params.prompt ?? "").trim();
+      if (!prompt || prompt.length > 16000) throw new Error("无效任务");
+      const existing = getMockChatSession(String(params.sessionId ?? ""));
+      if (params.sessionId && !existing) throw new Error("会话不存在");
+      const project = existing ? existing.projectPath : typeof params.projectPath === "string" ? params.projectPath : null;
+      if (bot.projectPath && project !== bot.projectPath) throw new Error("项目不匹配");
+      const session = existing ?? createMockChatSession(`智能体任务 · ${new Date().toLocaleTimeString()}`, undefined, project);
+      const createdAt = Date.now();
+      session.updatedAt = createdAt;
+      const run: NamedAgentRun = {
+        id: `agent_mock_${crypto.randomUUID()}`, requestId, sessionId: session.id, botId: bot.id, botName: bot.name,
+        prompt, status: "queued", createdAt, updatedAt: createdAt, preferredModelId: bot.preferredModelId,
+        reasoningEffort: bot.reasoningEffort, retryOf: previous?.id, projectPath: project,
+        userMessageId: ++chatMsgSeq, messageId: ++chatMsgSeq
+      };
+      chatMessages.push(
+        { sessionId: session.id, id: run.userMessageId, role: "user", content: prompt, createdAt },
+        { sessionId: session.id, id: run.messageId, role: "assistant", content: "模拟智能体任务", agentRun: run, createdAt }
+      );
+      const role = bot.persona;
+      window.setTimeout(() => {
+        if (run.status !== "queued") return;
+        run.status = "running";
+        run.updatedAt = Date.now();
+        broadcast({ type: "agent.run.updated", run });
+      }, 280);
+      window.setTimeout(() => {
+        if (run.status !== "running") return;
+        run.status = "completed";
+        run.updatedAt = Date.now();
+        run.result = `模拟结果（没有调用真实模型）· ${role}：${prompt}`;
+        broadcast({ type: "agent.run.updated", run });
+      }, 3200);
+      return run;
+    }
     case "chat.sessions":
       return chatSessions
         .filter((s) => (params.archived ? Boolean(s.archivedAt) : !s.archivedAt))
@@ -1742,13 +1828,14 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
       const name = String(params.name ?? "").trim();
       if (!name) throw new Error("机器人名称不能为空");
       const expertId = String(params.expertId ?? "");
-      if (!experts.some((e) => e.id === expertId)) throw new Error(`专家不存在: ${expertId}`);
+      if (expertId && !experts.some((e) => e.id === expertId)) throw new Error(`专家不存在: ${expertId}`);
       const bot: MockBot = {
         id: `bot_mock${Math.random().toString(36).slice(2, 8)}`,
         name,
         avatar: String(params.avatar ?? "\u{1F916}"),
         expertId,
         persona: String(params.persona ?? ""),
+        reasoningEffort: params.reasoningEffort as ReasoningEffort | undefined,
         preferredModelId: params.preferredModelId ? String(params.preferredModelId) : null,
         directory: `~/.myagent/bots/${String(params.name ?? "bot").toLowerCase().replace(/[^a-z0-9]+/g, "-")}-${Date.now()}`,
         projectPath: params.projectPath ? String(params.projectPath) : null,
@@ -1769,6 +1856,7 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
       if (params.name !== undefined) bot.name = String(params.name);
       if (params.avatar !== undefined) bot.avatar = String(params.avatar);
       if (params.expertId !== undefined) bot.expertId = String(params.expertId);
+      if (params.reasoningEffort !== undefined) bot.reasoningEffort = params.reasoningEffort as ReasoningEffort;
       if (params.persona !== undefined) bot.persona = String(params.persona);
       if (params.preferredModelId !== undefined) bot.preferredModelId = params.preferredModelId ? String(params.preferredModelId) : null;
       if (params.projectPath !== undefined) bot.projectPath = params.projectPath ? String(params.projectPath) : null;

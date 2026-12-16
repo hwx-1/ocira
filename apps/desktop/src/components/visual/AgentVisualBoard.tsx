@@ -1,15 +1,14 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { AgentClaimMap } from "./AgentClaimMap";
+import { buildClaimForest, claimRound } from "./claim-forest";
 import { EphemeralSwarmCard } from "../EphemeralSwarmCard";
 import {
   ArrowLeft,
-  Bot,
   CheckCircle2,
   ChevronRight,
   Circle,
   CircleX,
-  Hand,
-  LayoutGrid,
+  GitFork,
   LayoutList,
   Loader2,
   Monitor,
@@ -19,20 +18,15 @@ import {
   Plus,
   Maximize,
   Crosshair,
-  Send,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
-  Trash2
+  SlidersHorizontal
 } from "lucide-react";
 import type { ExpertConfig } from "@myagent/protocol-sdk";
 import type { ApprovalItem, TaskDetail, TaskSummary } from "../../lib/workspace-types";
 import {
-  buildDagCoordinationActions,
-  buildSwarmActions,
   buildTaskVisualOverview,
-  type AgentLane,
-  type SwarmActionItem,
   type VisualEdge,
   type VisualNodeItem,
   type VisualStage,
@@ -44,7 +38,6 @@ import { executionAttention, nodeActivity, pendingTaskApprovals } from "./execut
 import { clampGraphZoom, matchesExecutionNode, type ExecutionFilter } from "./execution-controls";
 
 type BoardViewMode = "graph" | "agents" | "cards";
-
 
 const STATUS_LABEL: Record<VisualNodeStatus, string> = {
   pending: "未开始",
@@ -106,7 +99,8 @@ export function AgentVisualBoard({
   compact = false,
   floating = false
 }: AgentVisualBoardProps) {
-  const [viewMode, setViewMode] = useState<BoardViewMode>("graph");
+  const [preferredMode, setPreferredMode] = useState<BoardViewMode | null>(null);
+  const [filterOpen, setFilterOpen] = useState(false);
   const [statusFilter, setStatusFilter] = useState<ExecutionFilter>("all");
   const [query, setQuery] = useState("");
   const [roundFilter, setRoundFilter] = useState<number | null>(null);
@@ -124,18 +118,32 @@ export function AgentVisualBoard({
     () => buildTaskVisualOverview(detail, experts, task?.status),
     [detail, experts, task?.status]
   );
-  const roundOptions = [...overview.rounds].sort((a, b) => b - a);
+  const current = claimRound({ task: task ?? undefined, detail, overview, swarm: detail?.swarm });
+  const hasDelegation = Boolean(detail?.swarm?.tasks.some(entry => (entry.round ?? 1) === current)
+    || detail?.swarm?.agents.some(entry => (entry.round ?? 1) === current));
+  const viewMode = preferredMode ?? (floating && hasDelegation ? "agents" : "graph");
+  const setViewMode = (next: BoardViewMode) => {
+    setPreferredMode(next);
+    viewportRef.current?.scrollTo({ top: 0, left: 0 });
+  };
+  const forest = useMemo(() => viewMode !== "agents" ? undefined : buildClaimForest({
+    task: task ?? undefined, overview, swarm: detail?.swarm, detail, query, round: roundFilter, filter: statusFilter
+  }), [viewMode, task, overview, detail, query, roundFilter, statusFilter]);
+  const roundOptions = forest?.rounds ?? overview.rounds;
   const approvals = useMemo(() => task ? pendingTaskApprovals(task.id, pendingApprovals) : [], [task?.id, pendingApprovals]);
-  const coordinationActions = useMemo(
-    () => [
-      ...buildDagCoordinationActions(overview),
-      ...buildSwarmActions(detail?.swarm, overview.nodeMap)
-    ],
-    [overview, detail?.swarm]
-  );
+  const hasSwarmRecords = Boolean(detail?.swarm?.agents.length || detail?.swarm?.tasks.length);
+  const visibleBranches = forest?.groups.reduce((n, group) => n + group.branches.length, 0);
+  const filtered = Boolean(query || roundFilter !== null || statusFilter !== "all");
+  const showFilters = (!floating && viewMode !== "agents") || filterOpen || filtered;
+  const focusSearch = () => {
+    setFilterOpen(true);
+    requestAnimationFrame(() => searchRef.current?.focus());
+  };
   // 切换任务时重置选中的节点与已消费的聚焦序号
   useEffect(() => {
     setSelectedNodeId(null);
+    setPreferredMode(null);
+    setFilterOpen(false);
     setQuery("");
     setRoundFilter(null);
     setStatusFilter("all");
@@ -193,17 +201,6 @@ export function AgentVisualBoard({
   // 存在多个对话轮次时，在阶段标题上标出所属轮次（最新轮次排在最前）
   const showRoundLabel = overview.rounds.length > 1;
 
-  const filteredAgents = useMemo(
-    () =>
-      overview.agents
-        .map((agent) => ({
-          ...agent,
-          tasks: agent.tasks.filter((t) => matchesFilter(t))
-        }))
-        .filter((agent) => agent.tasks.length > 0),
-    [overview.agents, matchesFilter]
-  );
-
   if (!task) {
     return (
       <div className="flex h-full min-h-0 flex-1 flex-col items-center justify-center gap-2.5 bg-surface px-6 text-center">
@@ -223,13 +220,13 @@ export function AgentVisualBoard({
       {/* 左侧主画布区 */}
       <div className="flex min-h-0 min-w-0 flex-1 flex-col" onKeyDown={(event) => {
         if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "f") {
-          event.preventDefault(); event.stopPropagation(); searchRef.current?.focus();
+          event.preventDefault(); event.stopPropagation(); focusSearch();
         } else if (event.key === "Escape" && event.target === searchRef.current) {
-          event.preventDefault(); event.stopPropagation(); setQuery(""); searchRef.current?.blur();
+          event.preventDefault(); event.stopPropagation(); setQuery(""); setFilterOpen(false); searchRef.current?.blur();
         }
       }}>
         {/* 顶部总览进度与视图切换栏 */}
-        <div className="shrink-0 bg-surface px-4 pt-3 pb-3.5">
+        <div className={floating ? "max-h-[45%] shrink-0 overflow-auto bg-surface px-2 py-1" : "shrink-0 bg-surface px-4 pt-3 pb-3.5"}>
           <div className="flex flex-wrap items-center gap-2">
             {onBackToChat && (
               <button
@@ -263,7 +260,7 @@ export function AgentVisualBoard({
                 aria-pressed={viewMode === "agents"}
                 onClick={() => setViewMode("agents")}
               >
-                <LayoutGrid size={12} />
+                <GitFork size={12} />
                 <span>{floating ? "Agent 认领图" : "Agent 认领"}</span>
               </button>
               {!floating && <button
@@ -297,9 +294,20 @@ export function AgentVisualBoard({
                 </button>
               )}
 
+            {(floating || viewMode === "agents") && (
+              <button type="button" aria-label="筛选与搜索" aria-expanded={showFilters}
+                title="筛选与搜索 (Ctrl / ⌘ F)" className="rounded-lg p-1.5 text-fg-muted hover:bg-hover hover:text-fg"
+                onClick={() => {
+                  if (showFilters) { resetFilters(); setFilterOpen(false); }
+                  else focusSearch();
+                }}><SlidersHorizontal size={13} aria-hidden /></button>
+            )}
+          </div>
+
+          {showFilters && <div className="mt-1.5 flex flex-wrap items-center gap-2">
             {/* 状态过滤（节点较多时便于快速聚焦） */}
-            {overview.totalTasks > 0 && (
-              <div className="inline-flex items-center gap-1 text-[11px]">
+            {(overview.totalTasks > 0 || hasSwarmRecords) && (
+              <div className="inline-flex flex-wrap items-center gap-1 text-[11px]">
                 {(
                   [
                     { id: "all", label: "全部" },
@@ -325,15 +333,15 @@ export function AgentVisualBoard({
                 ))}
               </div>
             )}
-          </div>
-
-          <div className="mt-3 flex flex-wrap items-center gap-2">
             <label className="oc-field flex min-w-[136px] flex-1 items-center gap-2 rounded-lg px-2.5 py-1.5">
               <Search size={13} className="text-fg-faint" />
               <input ref={searchRef} aria-label="搜索执行节点" value={query} onChange={(e) => setQuery(e.target.value)}
                 className="oc-field-inner min-w-0 flex-1 text-xs text-fg" placeholder="搜索任务、Agent 或阶段"
                 onKeyDown={(event) => {
-                  if (event.key === "Enter" && !event.nativeEvent.isComposing && visibleNodes[0]) {
+                  if (event.key === "Enter" && !event.nativeEvent.isComposing && viewMode === "agents") {
+                    event.preventDefault();
+                    viewportRef.current?.querySelector<HTMLButtonElement>("ol:not([hidden]) > li > button.oc-claim-leaf")?.focus();
+                  } else if (event.key === "Enter" && !event.nativeEvent.isComposing && visibleNodes[0]) {
                     event.preventDefault();
                     focusNode(visibleNodes[0].nodeId);
                   }
@@ -346,7 +354,7 @@ export function AgentVisualBoard({
                 {roundOptions.map((round) => <option key={round} value={round}>第 {round} 轮</option>)}
               </select>
             )}
-            <span className="tabular-nums text-[11px] text-fg-muted" aria-live="polite">{visibleCount}/{overview.totalTasks} 个节点</span>
+            <span className="tabular-nums text-[11px] text-fg-muted" aria-live="polite">{forest ? `${visibleBranches} 条分支` : `${visibleCount}/${overview.totalTasks} 个节点`}</span>
             {(query || roundFilter !== null || statusFilter !== "all") &&
               <button type="button" className="rounded px-2 py-1 text-xs text-blue hover:bg-hover" onClick={resetFilters}>清除筛选</button>}
             {viewMode === "graph" && overview.totalTasks > 0 && (
@@ -358,24 +366,22 @@ export function AgentVisualBoard({
                 {selectedNodeId && visibleNodes.some((node) => node.nodeId === selectedNodeId) && <button type="button" aria-label="定位选中节点" className="rounded p-1 hover:bg-hover" onClick={() => focusNode(selectedNodeId)}><Crosshair size={13} /></button>}
               </div>
             )}
-          </div>
+          </div>}
 
         </div>
 
-        <ExecutionAttention task={task} overview={overview} detail={detail} approvals={approvals}
-          approvalDisclosure={approvalDisclosure} approvalBusy={approvalBusy} onResolve={onResolve} onReplyToTask={onReplyToTask}
-          onFocusNode={focusNode} onViewHandoffs={() => {
-            resetFilters();
-            setViewMode("agents");
-            viewportRef.current?.scrollTo({ top: 0 });
-          }} />
+        <div className={floating ? "max-h-[36%] shrink-0 overflow-auto" : "contents"}>
+          <ExecutionAttention compactMap={viewMode === "agents"} task={task} overview={overview} detail={detail} approvals={approvals}
+            approvalDisclosure={approvalDisclosure} approvalBusy={approvalBusy} onResolve={onResolve} onReplyToTask={onReplyToTask}
+            onFocusNode={focusNode} onViewHandoffs={() => {
+              resetFilters();
+              setViewMode("agents");
+            }} />
+        </div>
 
         {/* 主画布内容 */}
-        <div ref={viewportRef} className="min-h-0 flex-1 overflow-auto bg-subtle/65">
-          {floating && viewMode === "agents" && detail?.swarm && detail.swarm.tasks.length > 0 && (
-            <AgentClaimMap swarm={detail.swarm} detail={detail} />
-          )}
-          {!floating && detail?.swarm && detail.swarm.tasks.length > 0 && (
+        <div ref={viewportRef} className={`min-h-0 flex-1 overflow-auto ${viewMode === "agents" ? "bg-surface" : "bg-subtle/65"}`}>
+          {!floating && viewMode !== "agents" && detail?.swarm && detail.swarm.tasks.length > 0 && (
             <div className="px-3 pt-3">
               <EphemeralSwarmCard key={task.id} swarm={detail.swarm} detail={detail} defaultOpen />
             </div>
@@ -384,17 +390,17 @@ export function AgentVisualBoard({
             <div role="status" className="flex min-h-28 items-center justify-center gap-2 text-xs text-fg-muted">
               <Loader2 size={14} className="motion-safe:animate-spin" /> 正在同步执行事件…
             </div>
-          ) : overview.isPlanning && approvals.length === 0 && coordinationActions.length === 0 ? (
+          ) : overview.isPlanning && approvals.length === 0 && !hasSwarmRecords ? (
             <div className="flex h-full flex-col items-center justify-center gap-3 px-6 text-center">
               <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-subtle text-blue">
-                <Loader2 size={20} className="animate-spin" />
+                <Loader2 size={20} className="motion-safe:animate-spin" />
               </div>
               <div className="text-[13.5px] font-semibold text-fg">等待执行计划</div>
               <p className="m-0 max-w-[340px] text-[12px] leading-[1.65] text-fg-faint">
                 计划到达后，这里会显示任务安排和依赖关系。
               </p>
             </div>
-          ) : overview.totalTasks === 0 && coordinationActions.length === 0 ? (
+          ) : overview.totalTasks === 0 && !hasSwarmRecords ? (
             <div className="flex h-full flex-col items-center justify-center gap-2.5 px-6 text-center">
               <div className="flex h-10 w-10 items-center justify-center rounded-2xl bg-subtle text-fg-faint">
                 <Sparkles size={18} />
@@ -404,7 +410,13 @@ export function AgentVisualBoard({
                 当任务拆解为多个子步骤或由多个专家 Agent 协同执行时，认领关系与实时进度会自动呈现在这里。
               </p>
             </div>
-          ) : viewMode === "graph" && overview.totalTasks > 0 ? (
+          ) : viewMode !== "agents" && overview.totalTasks === 0 ? (
+            <div className="flex flex-wrap items-center justify-center gap-1 p-3 text-xs text-fg-muted">
+              暂无流程节点
+              <button type="button" className="rounded px-1.5 py-1 text-blue hover:bg-hover"
+                onClick={() => setViewMode("agents")}>查看认领图</button>
+            </div>
+          ) : viewMode === "graph" ? (
             <DagGraphCanvas
               stages={filteredStages}
               edges={overview.edges}
@@ -416,7 +428,7 @@ export function AgentVisualBoard({
               compact={compact}
               showRoundLabel={showRoundLabel}
             />
-          ) : viewMode === "cards" && overview.totalTasks > 0 ? (
+          ) : viewMode === "cards" ? (
             <TaskCardWall
               stages={filteredStages}
               nodeMap={overview.nodeMap}
@@ -426,15 +438,9 @@ export function AgentVisualBoard({
               showRoundLabel={showRoundLabel}
             />
           ) : (
-            <AgentLanesBoard
-              agents={filteredAgents}
-              nodeMap={overview.nodeMap}
-              actions={coordinationActions}
-              selectedNodeId={selectedNodeId}
-              onSelectNode={(id) => setSelectedNodeId(id)}
-              compact={compact}
-              showRoundLabel={showRoundLabel}
-            />
+            <AgentClaimMap key={task.id} forest={forest} detail={detail} task={task} swarm={detail.swarm}
+              overview={overview} selectedNodeId={selectedNodeId} onSelectNode={setSelectedNodeId}
+              query={query} round={roundFilter} filter={statusFilter} />
           )}
         </div>
       </div>
@@ -464,8 +470,9 @@ export function AgentVisualBoard({
 }
 
 function ExecutionAttention({
-  task, overview, detail, approvals, approvalDisclosure, approvalBusy, onResolve, onReplyToTask, onFocusNode, onViewHandoffs
+  compactMap, task, overview, detail, approvals, approvalDisclosure, approvalBusy, onResolve, onReplyToTask, onFocusNode, onViewHandoffs
 }: {
+  compactMap: boolean;
   task: TaskSummary;
   overview: ReturnType<typeof buildTaskVisualOverview>;
   detail?: TaskDetail;
@@ -492,7 +499,7 @@ function ExecutionAttention({
   }[task.status];
   const buttonClass = "shrink-0 rounded-md px-1.5 py-1 text-[11px] font-medium text-blue hover:bg-hover focus-visible:outline-2";
   return (
-    <section aria-label="执行概览与下一步" className="shrink-0 px-4 pb-3">
+    <section aria-label="执行概览与下一步" className={compactMap ? "shrink-0 px-3 pb-1" : "shrink-0 px-4 pb-3"}>
       <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-fg-muted" data-execution-summary>
         <span className="font-semibold text-fg">{taskState}</span>
         {(round > 1 || nodes.length > 0 || handoffs.length > 0) && <span>第 {round} 轮</span>}
@@ -525,7 +532,7 @@ function ExecutionAttention({
           </span>
           <button type="button" className={buttonClass} onClick={() => onFocusNode(firstBlockingNode.nodeId)}>查看阻塞</button>
         </div>
-      ) : workerFailure ? (
+      ) : compactMap ? null : workerFailure ? (
         <div className="mt-1.5 flex items-center gap-2 rounded-lg bg-red-bg px-2.5 py-1 text-[11.5px] text-red">
           <span className="min-w-0 flex-1 truncate">{workerFailure.title} · {workerFailure.status === "failed" ? "执行失败" : "已取消"}</span>
           <button type="button" onClick={onViewHandoffs} className={buttonClass}>查看认领</button>
@@ -820,7 +827,7 @@ function TaskNodeCard({
           <span className="truncate">{item.agentName}</span>
         </span>
         <span className={`ml-auto inline-flex shrink-0 items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] font-medium ${STATUS_CHIP[item.status]}`}>
-          {isRunning && <Loader2 size={9} className="animate-spin" />}
+          {isRunning && <Loader2 size={9} className="motion-safe:animate-spin" />}
           {item.status === "completed" && <CheckCircle2 size={9} />}
           {item.status === "failed" && <CircleX size={9} />}
           {isWaiting && <ShieldAlert size={9} />}
@@ -853,243 +860,5 @@ function TaskNodeCard({
         </span>
       </div>
     </button>
-  );
-}
-
-/** 单条调度动作的图标 */
-function SwarmActionIcon({ action }: { action: SwarmActionItem }) {
-  if (action.kind === "task_finished" && (action.status === "failed" || action.status === "cancelled")) {
-    return <CircleX size={13} className="text-red" />;
-  }
-  switch (action.kind) {
-    case "agent_created":
-      return <Bot size={13} className="text-blue" />;
-    case "agent_destroyed":
-      return <Trash2 size={13} className="text-fg-faint" />;
-    case "task_published":
-      return <Send size={13} className="text-blue" />;
-    case "task_claimed":
-      return <Hand size={13} className="text-amber" />;
-    case "task_started":
-      return <Loader2 size={13} className="text-blue" />;
-    case "task_progress":
-      return <Send size={13} className="text-blue" />;
-    case "task_finished":
-      return <CheckCircle2 size={13} className="text-green" />;
-  }
-}
-
-function swarmActionLabel(action: SwarmActionItem): string {
-  switch (action.kind) {
-    case "agent_created":
-      return action.role === "lead" ? "创建子主控 Agent" : "创建临时 Agent";
-    case "agent_destroyed":
-      return "销毁临时 Agent";
-    case "task_published":
-      return "发送任务";
-    case "task_claimed":
-      return "认领任务";
-    case "task_started":
-      return "开始执行";
-    case "task_progress":
-      return "汇报进度";
-    case "task_finished":
-      return action.status === "failed" ? "任务失败" : action.status === "cancelled" ? "任务取消" : "完成任务";
-  }
-}
-
-function formatSwarmActionTime(timestamp: number): string {
-  const date = new Date(timestamp);
-  return `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
-}
-
-/** 调度动作时间线：把「发送任务 / 认领任务」等临时 Agent 协调动作按轮次呈现 */
-function SwarmActionFeed({
-  actions,
-  compact,
-  showRoundLabel
-}: {
-  actions: SwarmActionItem[];
-  compact: boolean;
-  showRoundLabel: boolean;
-}) {
-  const grouped = useMemo(() => {
-    const map = new Map<number, SwarmActionItem[]>();
-    for (const action of actions) {
-      const list = map.get(action.round) ?? [];
-      list.push(action);
-      map.set(action.round, list);
-    }
-    for (const list of map.values()) {
-      list.sort((a, b) => {
-        const at = a.timestamp > 0 ? a.timestamp : Number.MAX_SAFE_INTEGER;
-        const bt = b.timestamp > 0 ? b.timestamp : Number.MAX_SAFE_INTEGER;
-        return at - bt;
-      });
-    }
-    return [...map.entries()].sort((a, b) => b[0] - a[0]);
-  }, [actions]);
-
-  if (actions.length === 0) return null;
-
-  return (
-    <section className={`rounded-xl bg-subtle/55 ${compact ? "p-2.5" : "p-3"}`}>
-      <div className="mb-2 flex items-center gap-2">
-        <span className="text-[11.5px] font-semibold text-fg">Agent 调度动作</span>
-        <span className="rounded-full bg-surface px-1.5 text-[10px] tabular-nums text-fg-faint">{actions.length}</span>
-        <span className="ml-auto truncate text-[10.5px] text-fg-faint">派发 / 认领 / 执行 / 汇报 / 完成</span>
-      </div>
-      <div className="flex flex-col gap-3">
-        {grouped.map(([round, roundActions]) => (
-          <div key={round}>
-            {showRoundLabel && (
-              <div className="mb-1 px-1 text-[10.5px] font-medium text-fg-faint">第 {round} 轮</div>
-            )}
-            <ol className="flex flex-col gap-0.5">
-              {roundActions.map((action) => {
-                const actorLabel =
-                  action.actorKind === "node" ? `节点「${action.actorName}」` : action.actorName || "主控";
-                return (
-                  <li
-                    key={action.id}
-                    className="flex items-start gap-2 rounded-lg px-1.5 py-1.5 text-[11.5px] leading-[1.5]"
-                  >
-                    <span className="mt-0.5 shrink-0">
-                      <SwarmActionIcon action={action} />
-                    </span>
-                    <span className="min-w-0 flex-1 break-words text-fg-muted">
-                      <span className="font-medium text-fg">{actorLabel}</span>
-                      <span className="mx-1 text-fg-faint">·</span>
-                      <span>{swarmActionLabel(action)}</span>
-                      {action.taskTitle && <span className="text-fg">「{action.taskTitle}」</span>}
-                      {action.summary && <span className="block text-fg-muted">{action.summary}</span>}
-                    </span>
-                    {action.timestamp > 0 && (
-                      <time className="shrink-0 text-[10px] tabular-nums text-fg-faint">
-                        {formatSwarmActionTime(action.timestamp)}
-                      </time>
-                    )}
-                  </li>
-                );
-              })}
-            </ol>
-          </div>
-        ))}
-      </div>
-    </section>
-  );
-}
-
-/** 按 Agent 分组的认领看板视图：清晰呈现每个 Agent 认领了哪些任务、调度动作与实时工作进度 */
-function AgentLanesBoard({
-  agents,
-  nodeMap,
-  actions,
-  selectedNodeId,
-  onSelectNode,
-  compact,
-  showRoundLabel
-}: {
-  agents: AgentLane[];
-  nodeMap: Record<string, VisualNodeItem>;
-  actions: SwarmActionItem[];
-  selectedNodeId: string | null;
-  onSelectNode: (nodeId: string) => void;
-  compact: boolean;
-  showRoundLabel: boolean;
-}) {
-  if (agents.length === 0 && actions.length === 0) {
-    return (
-      <div className="flex h-full items-center justify-center p-6 text-xs text-fg-faint">
-        当前筛选条件下暂无匹配的 Agent 任务
-      </div>
-    );
-  }
-
-  return (
-    <div className={compact ? "flex flex-col gap-3.5 p-3.5" : "flex flex-col gap-5 p-5"}>
-      {actions.length > 0 && (
-        <SwarmActionFeed actions={actions} compact={compact} showRoundLabel={showRoundLabel} />
-      )}
-      {agents.length > 0 && (
-        <div className={compact ? "flex flex-col gap-3" : "grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3"}>
-          {agents.map((agent) => (
-        <section
-          key={agent.expertId}
-          className="flex flex-col"
-        >
-          {/* Agent 头部 */}
-          <div className="px-1 pb-3">
-            <div className="flex items-center gap-2">
-              <span
-                className={`h-2.5 w-2.5 shrink-0 rounded-full ${agent.accent.dotClass} ${
-                  agent.status === "running" ? "animate-pulse" : ""
-                }`}
-              />
-              <span className="min-w-0 flex-1 truncate text-[13px] font-semibold text-fg" title={agent.name}>
-                {agent.name}
-              </span>
-              <span className={`inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium ${STATUS_CHIP[agent.status]}`}>
-                {agent.status === "running" && <Loader2 size={10} className="animate-spin" />}
-                <span>{STATUS_LABEL[agent.status]}</span>
-              </span>
-            </div>
-
-            <div className="mt-1.5 text-[11px] text-fg-muted">{agent.completedCount}/{agent.totalCount} 个节点已完成</div>
-          </div>
-
-          {/* 该 Agent 认领的任务列表 */}
-          <div className="mt-1 flex flex-col gap-0.5">
-            {agent.tasks.map((item) => {
-              const isSelected = selectedNodeId === item.nodeId;
-              return (
-                <button
-                  key={item.nodeId}
-                  type="button"
-                  aria-pressed={isSelected}
-                  onClick={() => onSelectNode(item.nodeId)}
-                  className={`group flex w-full items-start gap-2.5 rounded-lg px-2 py-2.5 text-left transition-colors ${
-                    isSelected ? "bg-active" : "hover:bg-hover/70"
-                  }`}
-                >
-                  <span className="mt-0.5 shrink-0">
-                    {item.status === "running" ? (
-                      <Loader2 size={13} className="animate-spin text-blue" />
-                    ) : item.status === "completed" ? (
-                      <CheckCircle2 size={13} className="text-green" />
-                    ) : item.status === "failed" ? (
-                      <CircleX size={13} className="text-red" />
-                    ) : item.status === "waiting_approval" ? (
-                      <ShieldAlert size={13} className="text-amber" />
-                    ) : (
-                      <Circle size={13} className="text-fg-faint" />
-                    )}
-                  </span>
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-1.5">
-                      <span className="min-w-0 flex-1 truncate text-[12.5px] font-medium text-fg">
-                        {item.title}
-                      </span>
-                      {item.isVerificationStep && (
-                        <ShieldCheck size={12} className="shrink-0 text-fg-faint" />
-                      )}
-                    </div>
-                    <div className="mt-0.5 truncate text-[11px] text-fg-faint">
-                      {nodeActivity(item, nodeMap)}
-                    </div>
-                  </div>
-                  <ChevronRight
-                    size={13}
-                    className="mt-0.5 shrink-0 text-fg-faint opacity-50 transition-opacity group-hover:opacity-100"
-                  />
-                </button>
-              );
-            })}
-          </div>
-        </section>
-          ))}
-        </div>
-      )}
-    </div>
   );
 }

@@ -1,0 +1,46 @@
+.oc-computer-window, .oc-computer-remote {
+  color: var(--text-primary);
+  background: var(--bg-main);
+  box-shadow: var(--oc-pop-shadow);
+  border-radius: 16px;
+  overflow: auto;
+  width: 312px;
+  padding: 7px;
+  max-width: calc(100% - 24px);
+  max-height: calc(100% - 24px);
+  animation: oc-computer-in 160ms ease-out;
+}
+.oc-computer-window {
+  position: absolute;
+  display: flex;
+  flex-direction: column;
+  bottom: 12px;
+  left: 12px;
+  z-index: 29;
+  max-height: min(68%, 380px, var(--oc-computer-max, 100%));
+}
+.oc-computer-window header { flex-shrink: 0; }
+.oc-computer-window[data-mode="minimized"] { width: 208px; border-radius: 999px; padding: 4px; }
+.oc-computer-window[data-mode="expanded"] { width: 510px; max-height: min(calc(100% - 24px), var(--oc-computer-max, 100%)); }
+:has(> .oc-computer-window) > .overflow-y-auto {
+  padding-bottom: max(12px, var(--oc-computer-inset, 0px));
+  scroll-padding-bottom: var(--oc-computer-inset, 0px);
+}
+.oc-computer-remote {
+  position: fixed;
+  bottom: 16px;
+  right: 16px;
+  z-index: 48;
+  padding: 14px;
+}
+:has(> [data-execution-overlay][data-maximized="true"]) > .oc-computer-window { display: none; }
+@keyframes oc-computer-in {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .oc-computer-window, .oc-computer-window *, .oc-computer-remote, .oc-computer-remote * { animation: none !important; transition: none !important; }
+}
+@media (forced-colors: active) {
+  .oc-computer-window, .oc-computer-remote { outline: 1px solid CanvasText; }
+}

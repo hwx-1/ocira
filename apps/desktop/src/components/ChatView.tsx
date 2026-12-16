@@ -1,3 +1,8 @@
+import { DecisionCard } from "./visual/DecisionCard";
+import { AgentActivity, AgentPicker, NamedAgentCard, type AgentProfiles } from "./NamedAgents";
+import { activeAgent, agentAvailable, appendAgentQuote, parseAgentAddress } from "../lib/named-agent";
+import { chatExecutionTasks, useExecutionActivity, type ActivityTask } from "./visual/execution-activity";
+import { ComputerUseMiniWindow, ComputerUseRecap } from "./visual/ComputerUseMiniWindow";
 import { chatProjectMismatch, outgoingChatProject } from "../lib/chat-project";
 import { getReplyTimingRef } from "../lib/reply-timing";
 import { ModelIcon } from "./ModelIcon";
@@ -55,6 +60,9 @@ const EMPTY_FILES: ComposerAttachment[] = [];
 
 interface ChatViewProps {
   chat: ReturnType<typeof useChat>;
+  agentProfiles?: AgentProfiles;
+  teamRequest?: { botId: string; sessionId: string | null } | null;
+  onTeamRequestHandled?: () => void;
   models: LogicalModel[];
   /** 任务模型池：用来判断哪些逻辑模型还没配通道（待激活） */
   taskModels?: TaskModelOption[] | null;
@@ -72,7 +80,8 @@ interface ChatViewProps {
   dockOpen?: boolean;
   toolbar?: React.ReactNode;
   onInspectExecution?: (taskId: string) => void;
-  renderExecution?: (message: ChatMessageView, open: boolean, onClose: () => void) => React.ReactNode;
+  renderExecution?: (message: ChatMessageView, open: boolean, onClose: () => void, onInspect?: () => void) => React.ReactNode;
+  executionTasks?: ReadonlyMap<string, ActivityTask>;
 }
 
 interface BotChatProps extends Omit<ChatViewProps, "chat"> {
@@ -135,6 +144,7 @@ export function BotChatView(props: BotChatProps) {
       toolbar={props.toolbar}
       onInspectExecution={props.onInspectExecution}
       renderExecution={props.renderExecution}
+      executionTasks={props.executionTasks}
       botChat={props}
     />
   );
@@ -329,6 +339,7 @@ function ChatTaskCard({ task, projectPath, onOpen, onInspect, executionOpen, art
           </button>
         )}
       </div>
+      {task.status !== "unknown" && <ComputerUseRecap key={task.id} task={task} />}
       {(task.result || artifacts.length > 0) && (
         <div className="mt-3 pt-2.5">
           <AssistantReply body={resultBody} copyText={task.result} state={task.status === "completed" ? "final" : "partial"}
@@ -345,7 +356,7 @@ function ChatTaskCard({ task, projectPath, onOpen, onInspect, executionOpen, art
 }
 
 /** 多轮对话视图：会话管理（新建 / 切换 / 重命名 / 删除）+ 流式消息 + 图片识图 */
-export function ChatView({ chat, models, taskModels, experts = [], bots = [], skills = [], onRefreshSkills, disabled, dockOpen, toolbar, workspacePath, botChat, onInspectExecution, renderExecution }: ChatViewProps & { botChat?: BotChatProps }) {
+export function ChatView({ chat, teamRequest, onTeamRequestHandled, agentProfiles, models, taskModels, experts = [], bots = [], skills = [], onRefreshSkills, disabled, dockOpen, toolbar, workspacePath, botChat, onInspectExecution, renderExecution, executionTasks }: ChatViewProps & { botChat?: BotChatProps }) {
   const draftKey = botChat?.bot.id
     ? `bot:${botChat.bot.id}:${chat.activeId ?? "new"}`
     : `chat:${chat.activeId ?? "new"}`;
@@ -397,8 +408,20 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
   const [boundExpertId, setBoundExpertId] = useState("");
   const [turnBotId, setTurnBotId] = useState("");
   const [turnSkillIds, setTurnSkillIds] = useState<string[]>([]);
-  const [expertQuery, setExpertQuery] = useState("");
   const [summonTrigger, setSummonTrigger] = useState<SummonTriggerMatch | null>(null);
+  const [recipient, setRecipient] = useState(() => ({ key: draftKey, id: loadDraft(`agent:${draftKey}`) }));
+  const agentId = recipient.key === draftKey ? recipient.id : loadDraft(`agent:${draftKey}`);
+  const selectAgent = (id: string) => {
+    saveDraft(`agent:${draftKey}`, id);
+    setRecipient({ key: draftKey, id });
+    setSummonTrigger(null);
+  };
+  useEffect(() => {
+    setTurnBotId("");
+    setTurnSkillIds([]);
+    setSummonTrigger(null);
+  }, [draftKey]);
+  const [expertQuery, setExpertQuery] = useState("");
   const [summonIndex, setSummonIndex] = useState(0);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editDraft, setEditDraft] = useState("");
@@ -440,26 +463,62 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
   const viewingCloudId = cloud.selectedId;
   const viewingCloud = viewingCloudId ? cloud.allItems.find((item) => item.id === viewingCloudId) : null;
   const showingCloud = Boolean(viewingCloudId);
-  const [execution, setExecution] = useState<{ sessionId: string; taskId: string; open: boolean } | null>(null);
-  const executionSessionId = execution?.sessionId;
-  useEffect(() => {
-    if (executionSessionId && (executionSessionId !== chat.activeId || showingCloud || botChat?.visible === false)) {
-      setExecution(null);
-    }
-  }, [chat.activeId, executionSessionId, showingCloud, botChat?.visible]);
-  const executionMessage = !showingCloud && execution?.sessionId === chat.activeId
-    ? chat.messages.find((item) => item.task?.id === execution.taskId && item.task.status !== "unknown")
-    : undefined;
-  const closeExecution = () => setExecution((previous) => previous ? { ...previous, open: false } : previous);
-  const toggleExecution = (message: ChatMessageView) => {
-    if (!message.task || message.task.status === "unknown" || !chat.activeId) return;
-    if (executionMessage?.task?.id === message.task.id && execution?.open) {
-      closeExecution();
-      return;
-    }
-    onInspectExecution?.(message.task.id);
-    setExecution({ sessionId: chat.activeId, taskId: message.task.id, open: true });
+  const agentMode = Boolean(!bot && !showingCloud && agentProfiles);
+  const address = agentMode ? parseAgentAddress(draft, bots) : null;
+  const targeted = agentMode && Boolean(agentId || address);
+  const targetAgent = agentId ? bots.find(item => item.id === agentId) : address?.bot;
+  const agentPrompt = (address?.prompt ?? draft).trim();
+  const agentRuns = React.useMemo(() => chat.messages.flatMap(row =>
+    row.agentRun && row.sessionId === chat.activeId && row.agentRun.sessionId === chat.activeId &&
+      row.id === row.agentRun.messageId ? [row.agentRun] : []), [chat.messages, chat.activeId]);
+  const agentUserIds = new Set(agentRuns.map(run => run.userMessageId));
+  const activeRuns = agentRuns.filter(activeAgent);
+  const hasActiveAgents = agentMode && activeRuns.length > 0;
+  const mixedInvocation = agentMode && !targeted && draft.trimStart().startsWith("/") &&
+    Boolean(resolveInlineSummons(draft, { skills, bots }).bot);
+  const agentConflict = !targeted ? "" :
+    !targetAgent ? address?.ambiguous ? (isEn ? "Duplicate name. Select one agent below." : "名称重复，请从下方「智能体」中明确选择。")
+      : (isEn ? "Select an available agent or remove the mention." : "请选择可用智能体，或移除 @ 提及。")
+    : !agentAvailable(targetAgent, assetProjectPath) ? (isEn ? "Agent paused or outside this project." : "智能体已停用或不属于当前项目。")
+    : (agentId && address && address.bot?.id !== agentId) || agentPrompt.startsWith("@")
+      ? (isEn ? "One agent per request. Remove the extra mention." : "每条任务只能交给一个智能体，请移除额外的 @ 提及。")
+    : attachments.length || turnSkillIds.length || boundExpertId || turnBotId || resolveInlineSummons(agentPrompt, { skills }).skills.length
+      ? (isEn ? "Remove attachments, skills or role templates before sending." : "独立任务仅支持文本，请先移除附件、技能或角色模板。")
+    : agentPrompt.length > 16000 ? (isEn ? "Maximum 16,000 characters." : "任务文本不能超过 16,000 字。") : "";
+  const chooseAgent = (agent: BotInfo) => {
+    if (address) setDraft(address.prompt);
+    setTurnBotId("");
+    selectAgent(agent.id);
+    requestAnimationFrame(() => textareaRef.current?.focus());
   };
+  // Team selection is a one-shot address change in the same local draft. Never send,
+  // discard its text, or silently address a different session if the user changed chats.
+  useEffect(() => {
+    if (!teamRequest || bot) return;
+    onTeamRequestHandled?.();
+    if (teamRequest.sessionId !== chat.activeId || !agentProfiles || disabled) return;
+    const member = bots.find(item => item.id === teamRequest.botId);
+    if (!member || !agentAvailable(member, chat.activeId ? chat.activeProjectPath ?? "" : newChatProject)) return;
+    if (showingCloud) cloud.closeConversation();
+    setTaskMode(false);
+    setTurnBotId("");
+    setSessionsOpen(false);
+    selectAgent(member.id);
+    requestAnimationFrame(() => textareaRef.current?.focus());
+  }, [teamRequest]);
+  const executionScope = !showingCloud && visible && renderExecution ? chat.activeId : null;
+  const localTasks = React.useMemo(
+    () => chatExecutionTasks(executionScope, chat.messages, executionTasks),
+    [executionScope, chat.messages, executionTasks]
+  );
+  const execution = useExecutionActivity(executionScope, localTasks);
+  const executionId = execution.mode !== "closed" ? execution.current?.id : undefined;
+  const executionMessage = executionId ? chat.messages.find(item =>
+    item.sessionId === executionScope && item.task?.id === executionId && item.task.status !== "unknown"
+  ) : undefined;
+  useEffect(() => {
+    if (!disabled && executionId) onInspectExecution?.(executionId);
+  }, [disabled, executionId, onInspectExecution]);
   const cloudMessages: ChatMessageView[] = cloud.messages.map((message) => ({
     id: message.createdAt,
     sessionId: viewingCloudId ?? "",
@@ -533,6 +592,10 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
 
   const attachFiles = async (files: File[]) => {
     if (composerDisabled || attachmentInFlight.current || !files.length) return;
+    if (targeted) {
+      setAttachmentErrors(prev => ({ ...prev, [draftKey]: isEn ? "Agent tasks accept text only. File not uploaded." : "智能体仅接收文本，文件未上传。" }));
+      return;
+    }
     attachmentInFlight.current = true;
     setAttaching(true);
     const targetKey = draftKey;
@@ -551,7 +614,8 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
   };
 
   const summonSkills = summonTrigger?.trigger === "/" ? rankSummonSkills(skills, summonTrigger.query) : [];
-  const summonBots = summonTrigger?.trigger === "@" ? rankSummonBots(bots, summonTrigger.query) : [];
+  const summonBots = summonTrigger?.trigger === "@" ? rankSummonBots(
+    agentMode ? bots.filter(item => agentAvailable(item, assetProjectPath)) : bots, summonTrigger.query) : [];
   const summonCount = summonTrigger?.trigger === "/" ? summonSkills.length : summonBots.length;
   const boundExpert = !bot && boundExpertId ? experts.find((x) => x.id === boundExpertId) : undefined;
   const turnBot = turnBotId ? bots.find((x) => x.id === turnBotId) : undefined;
@@ -591,7 +655,10 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
     if (!summonTrigger) return;
     const stripped = stripSummonTrigger(draft, summonTrigger);
     setDraft(stripped.text);
-    setTurnBotId(pickedBot.id);
+    if (agentMode) {
+      setTurnBotId("");
+      selectAgent(pickedBot.id);
+    } else setTurnBotId(pickedBot.id);
     setSummonTrigger(null);
     requestAnimationFrame(() => {
       const el = textareaRef.current;
@@ -603,7 +670,9 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
   };
 
   const hasContent = draft.trim().length > 0 || attachments.length > 0;
-  const canSend = !composerDisabled && !attaching && hasContent && (taskMode ? Boolean(projectPath) : !botScopeConflict);
+  const canSend = !composerDisabled && !attaching && hasContent && !mixedInvocation &&
+    (targeted ? !chat.streaming && !agentConflict && !!agentPrompt :
+      (taskMode ? Boolean(projectPath) : !botScopeConflict));
 
   const chosenModel = bot ? (bot.preferredModelId ?? "") : modelId;
   const effectiveExpertId = !bot ? (boundExpertId || undefined) : undefined;
@@ -624,7 +693,19 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
   const submit = async () => {
     if (!canSend) return;
     setModelChangeError(null);
-    const inline = resolveInlineSummons(draft, { bots, skills });
+    if (targeted) {
+      if (!targetAgent || agentConflict) return;
+      const accepted = await chat.startAgent({ botId: targetAgent.id, prompt: agentPrompt, projectPath: sendProject });
+      if (accepted) {
+        clearDraft(draftKey);
+        selectAgent("");
+        setDraftState(current => current === draft ? "" : current);
+        setAttachmentErrors(prev => ({ ...prev, [draftKey]: "" }));
+        jump.jumpToLatest("auto");
+      }
+      return;
+    }
+    const inline = resolveInlineSummons(draft, { bots: agentMode ? [] : bots, skills });
     const effectiveBotId = turnBotId || inline.bot?.id || undefined;
     const effectiveSkillIds = [...new Set([...turnSkillIds, ...inline.skills.map((skill) => skill.id)])];
     const textToSend = (inline.bot || inline.skills.length > 0 ? inline.cleanedText : draft).trim()
@@ -674,7 +755,7 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
   };
 
   const lastMessage = chat.messages.at(-1);
-  const retryableUserMessage = lastMessage?.role === "user" ? lastMessage : null;
+  const retryableUserMessage = lastMessage?.role === "user" && !agentUserIds.has(lastMessage.id) && !hasActiveAgents ? lastMessage : null;
 
   const retryLastUserMessage = () => {
     if (!retryableUserMessage || composerDisabled || botScopeConflict) return;
@@ -774,12 +855,12 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
                       type="button"
                       className={ICON_BTN}
                       title="归档会话"
-                      disabled={working}
+                      disabled={working || (hasActiveAgents && s.id === chat.activeId)}
                       onClick={() => void chat.archiveSession(s.id)}
                     >
                       <Archive size={11} />
                     </button>
-                    <button type="button" className={ICON_BTN} title="删除会话" disabled={working} onClick={() => void chat.deleteSession(s.id)}>
+                    <button type="button" className={ICON_BTN} title="删除会话" disabled={working || (hasActiveAgents && s.id === chat.activeId)} onClick={() => void chat.deleteSession(s.id)}>
                       <Trash2 size={11} />
                     </button>
                   </span>
@@ -1131,15 +1212,37 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
             <ReplyList messages={chat.messages} progress={chat.progress}>{(message, index) => {
               const isLatestAssistant =
                 index === chat.messages.length - 1 && message.role === "assistant";
-              return message.task ? (
+              const namedPrompt = agentUserIds.has(message.id);
+              const protectedTurn = namedPrompt || hasActiveAgents;
+              return message.agentRun && message.sessionId === chat.activeId && message.agentRun.sessionId === chat.activeId
+                && message.id === message.agentRun.messageId ? (
+                <NamedAgentCard key={message.agentRun.id} run={message.agentRun} disabled={disabled || !agentMode}
+                  busy={working || chat.loadingHistory} stale={chat.agentSyncError} onCancel={chat.cancelAgent}
+                  onQuote={!agentMode || composerDisabled || targeted || turnBotId || turnSkillIds.length || boundExpertId
+                    ? undefined : run => {
+                      if (run.sessionId !== chat.activeId) return;
+                      setDraft(current => appendAgentQuote(current, run, isEn));
+                      setSummonTrigger(null);
+                      requestAnimationFrame(() => {
+                        const field = textareaRef.current;
+                        field?.focus();
+                        if (field) field.setSelectionRange(field.value.length, field.value.length);
+                      });
+                    }}
+                  onRetry={async retry => {
+                    const accepted = await chat.startAgent({ retry });
+                    if (accepted) jump.jumpToLatest("auto");
+                    return accepted;
+                  }} />
+              ) : message.task ? (
                 <ChatTaskCard
                   key={message.id}
                   task={message.task}
                   artifacts={message.artifacts}
                   projectPath={assetProjectPath || undefined}
                   onOpen={botChat?.onOpenTask}
-                  onInspect={renderExecution ? () => toggleExecution(message) : undefined}
-                  executionOpen={Boolean(execution?.open && executionMessage?.task?.id === message.task.id)}
+                  onInspect={renderExecution ? () => execution.toggle(message.task!.id) : undefined}
+                  executionOpen={execution.mode === "board" && executionId === message.task.id}
                 />
               ) : (
                 <ChatMessageItem
@@ -1148,8 +1251,8 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
                   streaming={isLatestAssistant && chat.streaming}
                   botId={botChat?.bot.id}
                   projectPath={assetProjectPath || undefined}
-                  onEdit={message.role === "user" && !working && !botScopeConflict ? editHistoryMessage : undefined}
-                  onRecall={message.role === "user" ? chat.recallMessage : undefined}
+                  onEdit={message.role === "user" && !protectedTurn && !working && !botScopeConflict ? editHistoryMessage : undefined}
+                  onRecall={message.role === "user" && !protectedTurn ? chat.recallMessage : undefined}
                 />
               );
             }}</ReplyList>
@@ -1186,7 +1289,12 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
             </div>
           )}
         </div>
-          {executionMessage && renderExecution?.(executionMessage, Boolean(execution?.open), closeExecution)}
+          {executionMessage && executionId && renderExecution?.(executionMessage, true, execution.close,
+            execution.mode === "activity" ? () => execution.inspect(executionId) : undefined)}
+          {!showingCloud && !chat.loadingHistory && chat.activeId && botChat?.visible !== false && (
+            <ComputerUseMiniWindow key={chat.activeId}
+              tasks={chat.messages.flatMap(m => m.sessionId === chat.activeId && m.task && m.task.status !== "unknown" ? [m.task] : [])} />
+          )}
           <JumpToLatestButton
             visible={jump.visible}
             unread={jump.unread}
@@ -1213,6 +1321,9 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
             <button type="button" aria-label={isEn ? "Dismiss" : "关闭"} onClick={() => setModelChangeError(null)}><X size={14} /></button>
           </div>
         )}
+        {agentMode && activeRuns.length > 0 && <div className={`mx-auto mt-1 w-[calc(100%-40px)] ${chatColumnMax(dockOpen)}`}>
+          <AgentActivity key={chat.activeId} runs={activeRuns} stale={disabled || chat.agentSyncError} />
+        </div>}
         {!showingCloud && chat.queuedMessages.length > 0 && (
           <div className={`mx-auto mt-1 w-[calc(100%-40px)] ${chatColumnMax(dockOpen)}`}>
             <WaitingQueueBar
@@ -1222,6 +1333,13 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
               onSendNow={(id) => chat.sendQueuedNow(id)}
               className="mb-0"
             />
+          </div>
+        )}
+        {executionScope && !chat.loadingHistory && !botScopeConflict && (
+          <div className={`mx-auto w-[calc(100%-40px)] ${chatColumnMax(dockOpen)}`}>
+            <DecisionCard key={executionScope} tasks={localTasks.map(task => ({
+              ...task, label: bot?.name || activeSessionTitle
+            }))} />
           </div>
         )}
         {showingCloud ? (
@@ -1266,15 +1384,42 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
           {attachmentErrors[draftKey] && (
             <p className="mb-1 rounded-lg bg-red-bg px-2 py-1 text-xs text-red" role="alert">{attachmentErrors[draftKey]}</p>
           )}
-          {((!bot && experts.length > 0) || Boolean(turnBot) || turnSkills.length > 0) && (
+          {mixedInvocation && <p role="alert" className="mb-1 text-xs text-amber">
+            {isEn ? "Skills cannot run with an independent agent. Remove the skill or the mention."
+              : "独立智能体不支持同时调用技能。请移除技能或 @ 提及。"}
+          </p>}
+          {targeted && chat.streaming && <p className="mb-1 text-[11.5px] text-fg-muted">
+            {isEn ? "Wait until the current chat reply finishes before starting a new run." : "当前对话回复结束后，可发送新的智能体任务。"}
+          </p>}
+          {targeted && <div data-agent-target className="mb-2 space-y-1 text-[11.5px] text-fg-muted">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="inline-flex max-w-full items-center gap-1.5 rounded-full bg-active px-2.5 py-1 text-fg">
+                <Bot size={13} className="shrink-0 text-accent" />
+                <strong className="max-w-[180px] truncate font-medium">@{targetAgent?.name || address?.token || agentId}</strong>
+                <span>{isEn ? "Independent task" : "独立任务"}</span>
+                <button type="button" aria-label={isEn ? "Clear agent" : "移除智能体"} disabled={chat.dispatching}
+                  onClick={() => { if (address) setDraft(address.prompt); selectAgent(""); setAttachmentErrors(prev => ({ ...prev, [draftKey]: "" })); }}
+                  className="rounded-full p-0.5 hover:bg-hover"><X size={12} /></button>
+              </span>
+              {targetAgent && agentAvailable(targetAgent, assetProjectPath) && <button type="button"
+                className="rounded-full px-2 py-1 hover:bg-hover hover:text-fg" disabled={chat.dispatching}
+                title={isEn ? "Use as a persona in regular chat instead" : "改为在普通对话中借用角色，不启动独立任务"}
+                onClick={() => { if (address) setDraft(address.prompt); selectAgent(""); setTurnBotId(targetAgent.id); }}>
+                {isEn ? "Use persona instead" : "切换为仅借用人设"}
+              </button>}
+            </div>
+            <p>{isEn ? "Only this text and the saved role. No project files, history or tools." : "仅使用本次输入和已保存的职责，不读取项目文件、对话历史或调用工具。"}</p>
+            {agentConflict && <p role="alert" className="text-amber">{agentConflict}</p>}
+          </div>}
+          {((!bot && (!targeted || !!boundExpertId) && experts.length > 0) || Boolean(turnBot) || turnSkills.length > 0) && (
             <div className="mb-1.5 flex flex-wrap items-center gap-1.5">
-              {!bot && experts.length > 0 && (
+              {!bot && (!targeted || !!boundExpertId) && experts.length > 0 && (
               <div className="inline-flex items-center gap-0.5">
                 <Picker
                   variant="chip"
                   icon={<Bot size={13} className={boundExpertId ? "text-amber" : undefined} />}
-                  label={boundExpert?.name ?? (boundExpertId || "默认助手")}
-                  title={boundExpertId ? `会话已绑定专家：${boundExpert?.name ?? boundExpertId}` : "默认对话模式（点击绑定专家；输入 @ 召唤 Bot，输入 / 召唤 Skill）"}
+                  label={boundExpert?.name ?? (boundExpertId || t("team.assistant"))}
+                  title={boundExpertId ? t("team.bound", { name: boundExpert?.name ?? boundExpertId }) : t("team.bind")}
                   menuClassName="w-[340px] max-w-[calc(100vw-32px)]"
                 >
                   {(close) => (
@@ -1284,13 +1429,13 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
                           autoFocus
                           value={expertQuery}
                           onChange={(e) => setExpertQuery(e.target.value)}
-                          placeholder="搜索专家、领域或技能"
+                          placeholder={t("expertLibrary.searchPlaceholder")}
                           className="oc-field h-8 w-full rounded-lg px-2.5 text-xs text-fg"
                         />
                       </div>
                       <MenuItem
-                        primary="默认助手（不调用专家）"
-                        sub="普通对话模式，不注入任何专家提示词；输入 @ 召唤 Bot，/ 召唤 Skill"
+                        primary={t("team.assistant")}
+                        sub={t("team.noTemplate")}
                         selected={!boundExpertId}
                         icon={<Sparkles size={13} className="text-fg-muted" />}
                         onClick={() => {
@@ -1301,7 +1446,7 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
                       />
                       {expertGroups.map((group) => (
                         <div key={group.domain}>
-                          <div className="px-2 pb-0.5 pt-2 text-[10.5px] font-semibold tracking-wide text-fg-faint">{group.label}</div>
+                          <div className="px-2 pb-0.5 pt-2 text-[10.5px] font-semibold tracking-wide text-fg-faint">{t(`expertLibrary.domain.${group.domain}`)}</div>
                           {group.experts.map((ex) => (
                             <MenuItem
                               key={ex.id}
@@ -1317,7 +1462,7 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
                           ))}
                         </div>
                       ))}
-                      {expertGroups.length === 0 && <div className="px-2 py-4 text-center text-[11.5px] text-fg-faint">没有匹配的专家</div>}
+                      {expertGroups.length === 0 && <div className="px-2 py-4 text-center text-[11.5px] text-fg-faint">{t("expertLibrary.noMatches")}</div>}
                     </>
                   )}
                 </Picker>
@@ -1325,8 +1470,8 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
                   <button
                     type="button"
                     className="flex h-6 w-6 items-center justify-center rounded-full text-fg-faint hover:bg-hover hover:text-fg"
-                    title="退出专家模式，恢复默认助手"
-                    aria-label="退出专家模式"
+                    title={t("team.unbind")}
+                    aria-label={t("team.unbind")}
                     onClick={() => setBoundExpertId("")}
                   >
                     <X size={12} />
@@ -1345,6 +1490,7 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
           )}
           {summonTrigger && (
             <SummonMenu
+              independentAgent={agentMode}
               trigger={summonTrigger.trigger}
               query={summonTrigger.query}
               skills={summonSkills}
@@ -1363,7 +1509,8 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
             className="max-h-[160px] w-full resize-none oc-field-inner px-1 py-0.5 text-[13px] leading-[1.6] text-fg placeholder:text-fg-faint disabled:opacity-50"
             value={draft}
             aria-label={t(taskMode ? "botChat.taskPlaceholder" : "botChat.messagePlaceholder")}
-            placeholder={chat.streaming ? t("botChat.replying") : t(taskMode ? "botChat.taskPlaceholder" : "botChat.messagePlaceholder")}
+            placeholder={targeted ? (isEn ? "Describe a text task or paste a snippet…" : "描述任务或粘贴需要处理的文本…")
+              : chat.streaming ? t("botChat.replying") : t(taskMode ? "botChat.taskPlaceholder" : "botChat.messagePlaceholder")}
             disabled={composerDisabled}
             onChange={(e) => {
               setDraft(e.target.value);
@@ -1438,11 +1585,14 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
               className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-fg-muted hover:bg-hover disabled:opacity-50"
               title={attachments.length >= MAX_COMPOSER_ATTACHMENTS ? "每条消息最多 4 个附件" : COMPOSER_ATTACHMENT_HINT}
               aria-label={COMPOSER_ATTACHMENT_LABEL}
-              disabled={composerDisabled || attaching || attachments.length >= MAX_COMPOSER_ATTACHMENTS}
+              disabled={targeted || composerDisabled || attaching || attachments.length >= MAX_COMPOSER_ATTACHMENTS}
               onClick={() => fileInputRef.current?.click()}
             >
               <Paperclip size={14} />
             </button>
+            {agentMode && agentProfiles && <AgentPicker key={draftKey} profiles={agentProfiles}
+              bots={bots} models={models} taskModels={taskModels} selectedId={targetAgent?.id}
+              projectPath={assetProjectPath} disabled={composerDisabled || attaching} onSelect={chooseAgent} />}
             {bot && (
               <div className="flex items-center gap-0.5 rounded-lg bg-active p-0.5">
                 {([false, true] as const).map((mode) => (
@@ -1490,7 +1640,11 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
                 disabled={composerDisabled}
               />
             )}
-            {!bot && <Picker icon={<ModelIcon name={modelLabel} size={13} fallback={modelId ? "lm-studio" : "auto"} />} label={modelLabel} alignRight title="选择逻辑模型">
+            {targeted && targetAgent && <span className="max-w-[175px] truncate px-2 text-xs text-fg-muted">
+              {targetAgent.preferredModelId || (isEn ? "Automatic" : "自动模型")}
+              {targetAgent.reasoningEffort && targetAgent.reasoningEffort !== "default" ? ` · ${targetAgent.reasoningEffort}` : ""}
+            </span>}
+            {!bot && !targeted && <Picker icon={<ModelIcon name={modelLabel} size={13} fallback={modelId ? "lm-studio" : "auto"} />} label={modelLabel} alignRight title="选择逻辑模型">
               {(close) => (
                 <>
                   <MenuItem primary="自动路由" icon={<Sparkles size={15} />} selected={!modelId} onClick={() => { setModelId(""); close(); }} />
@@ -1526,8 +1680,8 @@ export function ChatView({ chat, models, taskModels, experts = [], bots = [], sk
                 type="button"
                 className="flex h-[30px] w-[30px] shrink-0 items-center justify-center rounded-full bg-accent text-accent-contrast hover:opacity-90 disabled:bg-active disabled:text-fg-faint"
                 disabled={!canSend}
-                title={t(taskMode ? "botChat.dispatch" : "botChat.send")}
-                aria-label={t(taskMode ? "botChat.dispatch" : "botChat.send")}
+                title={targeted ? (isEn ? "Run agent" : "交给智能体") : t(taskMode ? "botChat.dispatch" : "botChat.send")}
+                aria-label={targeted ? (isEn ? "Run agent" : "交给智能体") : t(taskMode ? "botChat.dispatch" : "botChat.send")}
                 onClick={() => void submit()}
               >
                 {chat.dispatching ? <Loader2 size={14} className="animate-spin" /> : <ArrowUp size={16} />}

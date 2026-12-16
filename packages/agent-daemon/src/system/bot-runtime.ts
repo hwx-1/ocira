@@ -354,8 +354,8 @@ export class BotRuntime {
   public onTaskEvent(taskId: string, eventType: string, payload?: { status?: string; approvalId?: string; approved?: boolean }) {
     const runRow = daemonDb.getBotRunByTask(taskId);
     if (!runRow || TERMINAL.has(runRow.status)) return;
-    if (eventType === "task.started" && runRow.status === "queued") {
-      daemonDb.updateBotRun(runRow.id, { status: "running", startedAt: Date.now() });
+    if (eventType === "task.started" && (runRow.status === "queued" || runRow.status === "waiting_input")) {
+      daemonDb.updateBotRun(runRow.id, { status: "running", startedAt: runRow.started_at ?? Date.now() });
       this.emitRun(runRow.id, runRow.bot_id);
       return;
     }
@@ -372,6 +372,11 @@ export class BotRuntime {
     }
     if (eventType !== "task.finished") return;
     const status = payload?.status;
+    if (status === "waiting_input") {
+      daemonDb.updateBotRun(runRow.id, { status });
+      this.emitRun(runRow.id, runRow.bot_id);
+      return;
+    }
     const next: BotRunStatus = status === "completed" ? "completed" : status === "cancelled" ? "cancelled" : "failed";
     const result = next === "completed" ? clipResult(daemonDb.getLatestTaskOutput(taskId)) : null;
     const error = next === "failed" ? "任务执行失败，请打开任务查看节点错误。" : next === "cancelled" ? "运行已取消" : null;

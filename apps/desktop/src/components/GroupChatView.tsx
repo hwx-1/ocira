@@ -1,3 +1,5 @@
+import { DecisionCard } from "./visual/DecisionCard";
+import { ComputerApproval, ComputerUseMiniWindow, ComputerUseRecap, formatActionLabel } from "./visual/ComputerUseMiniWindow";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   AtSign,
@@ -922,6 +924,7 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
               )}
             </div>
           </div>
+          {m.taskId && <ComputerUseRecap task={{ id: m.taskId, status }} />}
           {result && (
             <div className="mt-2 max-h-72 overflow-y-auto rounded-lg bg-surface/80 px-3 py-2">
               {resultBody.trim() && (
@@ -942,6 +945,14 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
     const approvalId = String(m.meta?.approvalId ?? "");
     const pending = pendingApprovalIds.has(approvalId);
     const busy = approvalBusy[approvalId];
+    const approval = approvals.find(a => a.approvalId === approvalId && a.taskId === m.taskId);
+    const actionType = approval?.actionType ?? String(m.meta?.actionType ?? "");
+    if (actionType.startsWith("computer.")) return (
+      <div key={m.id} className="my-1.5 w-full rounded-xl bg-subtle/50 p-3 text-xs text-fg-muted">
+        <span className="font-medium">{bot?.name ?? "机器人"} · </span>
+        {approval ? <ComputerApproval key={approvalId} item={approval} /> : formatActionLabel(actionType) + " · 无待处理请求"}
+      </div>
+    );
     return (
       <div
         className={`w-full my-1.5 rounded-xl p-3.5 ${pending ? "bg-amber-bg" : "bg-subtle/50"}`}
@@ -1332,6 +1343,12 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
                     </div>
                   )}
                 </div>
+                  <ComputerUseMiniWindow key={active.id} tasks={[
+                    ...statuses.flatMap(row => row.taskId ?
+                      [{ id: row.taskId, status: row.status, label: botOf.get(row.botId)?.name }] : []),
+                    ...groupWorkers.flatMap(worker => worker.taskId && worker.botId && worker.state !== "released" ?
+                      [{ id: worker.taskId, status: worker.state, label: botOf.get(worker.botId)?.name }] : [])
+                  ]} />
                   <JumpToLatestButton
                     visible={jump.visible}
                     unread={jump.unread}
@@ -1346,6 +1363,16 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
                 </div>
               )}
 
+              {groupView === "messages" && (
+                <div className={`mx-auto w-[calc(100%-40px)] ${chatColumnMax(dockOpen)}`}>
+                  <DecisionCard key={active.id} tasks={[
+                    ...statuses.flatMap(row => row.taskId
+                      ? [{ id: row.taskId, status: row.status, label: botOf.get(row.botId)?.name }] : []),
+                    ...groupWorkers.flatMap(worker => worker.taskId && worker.botId && worker.state !== "released"
+                      ? [{ id: worker.taskId, status: worker.state, label: botOf.get(worker.botId)?.name, round: worker.round }] : [])
+                  ]} />
+                </div>
+              )}
               {/* 底部输入区：@ 自动补全浮层 + 引用回复条 + 双模式切换 */}
               <div hidden={groupView !== "messages"} className={`relative mx-auto mt-1 mb-4 w-[calc(100%-40px)] ${chatColumnMax(dockOpen)}`}>
                 {/* @ 自动补全弹窗 */}

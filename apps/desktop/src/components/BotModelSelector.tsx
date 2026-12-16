@@ -42,6 +42,8 @@ export interface BotModelSelectorProps {
   onChange: (logicalModelId: string, pending: PendingLocalSelection | null) => void;
   /** 是否在点击未导入本机模型时立即调用 local.importAgent（适用于 Bot 对话内即时切换） */
   autoImportOnSelect?: boolean;
+  /** Isolated text agents must not discover or import CLI/extension providers. */
+  apiOnly?: boolean;
   /** 持久化 Bot 级推理强度；仅列出所选逻辑模型所有已启用通道都支持的档位。 */
   reasoningEffort?: ReasoningEffort;
   onReasoningEffortChange?: (effort: ReasoningEffort) => void;
@@ -113,6 +115,7 @@ export function BotModelSelector({
   onLocalScanChange,
   onChange,
   autoImportOnSelect = false,
+  apiOnly = false,
   reasoningEffort = "default",
   onReasoningEffortChange,
   variant = "field",
@@ -148,7 +151,7 @@ export function BotModelSelector({
 
   const [pos, setPos] = useState<{ top: number; left: number; ready: boolean }>({ top: 0, left: 0, ready: false });
 
-  const localScan = externalScan ?? internalScan;
+  const localScan = apiOnly ? null : externalScan ?? internalScan;
 
   const refreshScan = useCallback(async (force = false) => {
     if (!force && cachedLocalScan && Date.now() - cachedLocalScan.at < SCAN_TTL_MS) {
@@ -171,15 +174,15 @@ export function BotModelSelector({
   }, [onLocalScanChange]);
 
   useEffect(() => {
-    if (!localScan) void refreshScan(false);
-  }, [localScan, refreshScan]);
+    if (!apiOnly && !localScan) void refreshScan(false);
+  }, [apiOnly, localScan, refreshScan]);
 
   useEffect(() => {
-    if (!open || externalScan) return;
+    if (apiOnly || !open || externalScan) return;
     if (!cachedLocalScan || Date.now() - cachedLocalScan.at >= SCAN_TTL_MS) {
       void refreshScan(false);
     }
-  }, [open, externalScan, refreshScan]);
+  }, [apiOnly, open, externalScan, refreshScan]);
 
   const taskModelByLogical = useMemo(() => poolChoicesForBot(taskModels), [taskModels]);
 
@@ -567,7 +570,7 @@ export function BotModelSelector({
             placeholder={isEn ? "Search all agents & models..." : "搜索所有智能体与模型…"}
             className="oc-field-inner min-w-0 flex-1 text-xs"
           />
-          <button
+          {!apiOnly && <button
             type="button"
             title={isEn ? "Rescan local AI tools" : "重新扫描本机 AI 工具"}
             onClick={() => void refreshScan(true)}
@@ -575,7 +578,7 @@ export function BotModelSelector({
             className="flex h-5 w-5 shrink-0 items-center justify-center rounded text-fg-faint hover:bg-hover hover:text-fg"
           >
             <RefreshCw size={11} className={scanning ? "animate-spin" : ""} />
-          </button>
+          </button>}
         </div>
       </div>
 

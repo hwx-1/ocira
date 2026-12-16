@@ -1,10 +1,11 @@
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { tool, type CoreMessage } from "ai";
-import { z } from "zod";
 import {
   DEFAULT_GENERAL_EXPERT_ID,
   DagExecutionPlanSchema,
+  UserAskSchema,
+  type TaskInput,
   expandExpertCapabilities,
   type DagExecutionPlan,
   type DagNodeStatus,
@@ -116,6 +117,7 @@ export interface RuntimeDagNode extends PlannedDagNode {
   clarification?: boolean;
   requestedUserInput?: boolean;
   askedQuestionsText?: string;
+  inputSections?: TaskInput["sections"];
   mayHaveSideEffects?: boolean;
   toolEventsObservable?: boolean;
   toolLedger?: ToolLedgerEntry[];
@@ -161,6 +163,7 @@ export interface DagEngineHooks {
     round: number;
     status: "completed" | "waiting_input" | "failed";
     assistantOutput: string;
+    input?: TaskInput;
     toolSummary?: string;
   }) => void;
   /** 可选：在工具步之间拉取用户实时纠偏（steer）消息，不中断当前推理上下文 */
@@ -845,6 +848,10 @@ ${expertsCatalogText}
       // Any unrecovered failure means the requested workflow did not complete.
       // A successful repair counts only when its explicit re-verification succeeded.
       const workNodes = Array.from(nodeMap.values());
+      const pendingInput = (): TaskInput | undefined => {
+        const sections = workNodes.flatMap(node => node.inputSections ?? []);
+        return sections.length ? { requestId: randomUUID(), round, sections } : undefined;
+      };
       const collectTurnRecord = () => {
         const assistantOutput = workNodes
           .map((n) => (n.output?.trim() || n.askedQuestionsText?.trim() || ""))
@@ -905,7 +912,7 @@ ${expertsCatalogText}
             if (retry.status !== "completed") throw new Error("尝试继续执行后仍未完成，请检查节点错误和权限");
             if (retry.requestedUserInput) {
               const rec = collectTurnRecord();
-              this.hooks.onTurnCompleted?.({ taskId, round, status: "waiting_input", assistantOutput: rec.assistantOutput, toolSummary: rec.toolSummary });
+              this.hooks.onTurnCompleted?.({ taskId, round, status: "waiting_input", input: pendingInput(), assistantOutput: rec.assistantOutput, toolSummary: rec.toolSummary });
               this.hooks.broadcast({
                 type: "dag.node_update",
                 taskId,
@@ -930,6 +937,7 @@ ${expertsCatalogText}
         taskId,
         round,
         status: waitingForUser ? "waiting_input" : "completed",
+        input: waitingForUser ? pendingInput() : undefined,
         assistantOutput: finalRecord.assistantOutput,
         toolSummary: finalRecord.toolSummary
       });
@@ -1099,18 +1107,8 @@ ${expertsCatalogText}
       rawInteractiveTools["user.ask"] = tool({
         description:
           "仅在遇到无法从代码自行核实、且会实质改变方向的关键决策（或本轮显式要求访谈）时调用。" +
-          "调用后本轮将安全暂停并等待用户回答；不要在用户已确认方案后再次调用。",
-        parameters: z.object({
-          summary: z.string().optional().describe("已查证的事实摘要"),
-          questions: z.array(
-            z.object({
-              id: z.string().optional().describe("问题编号，如 Q1"),
-              question: z.string().describe("需要用户确认的具体问题"),
-              recommendation: z.string().optional().describe("推荐方案与简短理由"),
-              options: z.array(z.string()).optional().describe("可选项列表")
-            })
-          ).min(1).max(10)
-        }),
+          "给出简短、互斥的选项与推荐理由；这是需求澄清，不可索要密码、权限或代替操作审批。调用后本轮暂停；不要重复提问。",
+        parameters: UserAskSchema,
         execute: async ({ summary, questions }) => {
           node.requestedUserInput = true;
           const formatted = [
@@ -1122,7 +1120,8 @@ ${expertsCatalogText}
               return `${label}: ${q.question}${opts}${rec}`;
             })
           ].filter(Boolean).join("\n\n");
-          node.askedQuestionsText = formatted;
+          (node.inputSections ??= []).push({ nodeId: node.id, summary, questions });
+          node.askedQuestionsText = [node.askedQuestionsText, formatted].filter(Boolean).join("\n\n");
           return {
             status: "waiting_for_user",
             message: "已记录待用户确认的问题。请停止继续调用其他工具，清晰整理上述问题和推荐方案后结束本轮回复，等待用户回答。"
@@ -1498,7 +1497,7 @@ ${expertsCatalogText}
         break;
       }
 
-      if (node.requestedUserInput && !finalText.trim() && node.askedQuestionsText) {
+      if (node.requestedUserInput && node.askedQuestionsText && !finalText.includes(node.askedQuestionsText)) {
         finalText = node.askedQuestionsText;
         fullOutput = fullOutput ? `${fullOutput}\n\n${node.askedQuestionsText}` : node.askedQuestionsText;
         this.hooks.broadcast({

@@ -8,8 +8,6 @@ import {
   emptyDetail,
   type ApprovalItem,
   type AttachmentInfo,
-  type ComputerActionEntry,
-  type ComputerFrameSnapshot,
   type PluginInfo,
   type ProjectInfo,
   type TaskDetail,
@@ -35,6 +33,8 @@ export function useWorkspace(enabled: boolean) {
   const [models, setModels] = useState<LogicalModel[]>([]);
   const [taskModels, setTaskModels] = useState<TaskModelOption[] | null>(null);
   const [approvals, setApprovals] = useState<ApprovalItem[]>([]);
+  const [approvalsReady, setApprovalsReady] = useState(false);
+  const approvalRead = useRef(0);
   const [projects, setProjects] = useState<ProjectInfo[]>([]);
   const [plugins, setPlugins] = useState<PluginInfo[]>([]);
   const [skills, setSkills] = useState<LocalSkillView[]>([]);
@@ -42,8 +42,6 @@ export function useWorkspace(enabled: boolean) {
   const [memoriesReady, setMemoriesReady] = useState(false);
   const [memoryError, setMemoryError] = useState<string | null>(null);
   const memoryRead = useRef(0);
-  const [computerActions, setComputerActions] = useState<ComputerActionEntry[]>([]);
-  const [latestComputerFrame, setLatestComputerFrame] = useState<ComputerFrameSnapshot | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -149,8 +147,11 @@ export function useWorkspace(enabled: boolean) {
   }, [applyModelSnapshot]);
 
   const refreshApprovals = useCallback(async () => {
+    const version = ++approvalRead.current;
     const list = await daemonRpc.request<ApprovalItem[]>("approval.list");
+    if (version !== approvalRead.current) return;
     setApprovals(list);
+    setApprovalsReady(true);
   }, []);
 
   const refreshProjects = useCallback(async () => {
@@ -231,7 +232,8 @@ export function useWorkspace(enabled: boolean) {
           // 回放时用落库时间补齐事件时间戳，保证步骤耗时（「已处理 2m 13s」）可还原
           const evTs = (row.event as Record<string, unknown>).timestamp;
           const timestamp = typeof evTs === "number" ? evTs : row.createdAt;
-          detail = applyTaskEvent(detail, { ...row.event, seq: row.seq, timestamp });
+          if ((row.taskId && row.taskId !== taskId) || (row.event.taskId && row.event.taskId !== taskId)) continue;
+          detail = applyTaskEvent(detail, { ...row.event, taskId, seq: row.seq, timestamp });
         }
         if (rows.length < PAGE_LIMIT) break;
         const nextSeq = rows[rows.length - 1]?.seq ?? sinceSeq;
@@ -260,6 +262,8 @@ export function useWorkspace(enabled: boolean) {
       else {
         ++expertRead.current;
         ++memoryRead.current;
+        ++approvalRead.current;
+        setApprovalsReady(false);
         setMemoriesReady(false);
         setMemoryError(null);
       }
@@ -290,54 +294,6 @@ export function useWorkspace(enabled: boolean) {
         void refreshMemories().catch(() => undefined);
         return;
       }
-      if (type === "computer.frame" && typeof ev.dataUrl === "string") {
-        setLatestComputerFrame({
-          dataUrl: ev.dataUrl,
-          logicalWidth: typeof ev.logicalWidth === "number" ? ev.logicalWidth : typeof ev.width === "number" ? ev.width : 1440,
-          logicalHeight: typeof ev.logicalHeight === "number" ? ev.logicalHeight : typeof ev.height === "number" ? ev.height : 900,
-          frontApp: typeof ev.frontApp === "string" ? ev.frontApp : "",
-          capturedAt: typeof ev.capturedAt === "number" ? ev.capturedAt : Date.now()
-        });
-        return;
-      }
-      if (type === "computer.action") {
-        const actionId = String(ev.actionId ?? `ca_${Date.now()}`);
-        setComputerActions((prev) => {
-          const idx = prev.findIndex((a) => a.actionId === actionId);
-          const existing = idx >= 0 ? prev[idx] : undefined;
-          const entry: ComputerActionEntry = {
-            actionId,
-            taskId: String(ev.taskId ?? existing?.taskId ?? ""),
-            actionType: String(ev.actionType ?? existing?.actionType ?? "computer.action"),
-            status: (ev.status as ComputerActionEntry["status"]) ?? existing?.status ?? "running",
-            frontApp: String(ev.frontApp ?? existing?.frontApp ?? ""),
-            summary: String(ev.summary ?? existing?.summary ?? ""),
-            reason: typeof ev.reason === "string" ? ev.reason : existing?.reason,
-            x: typeof ev.x === "number" ? ev.x : existing?.x,
-            y: typeof ev.y === "number" ? ev.y : existing?.y,
-            text: typeof ev.text === "string" ? ev.text : existing?.text,
-            keys: typeof ev.keys === "string" ? ev.keys : existing?.keys,
-            direction: ev.direction === "up" || ev.direction === "down" ? ev.direction : existing?.direction,
-            amount: typeof ev.amount === "number" ? ev.amount : existing?.amount,
-            logicalWidth: typeof ev.logicalWidth === "number" ? ev.logicalWidth : existing?.logicalWidth,
-            logicalHeight: typeof ev.logicalHeight === "number" ? ev.logicalHeight : existing?.logicalHeight,
-            screenshotDataUrl: typeof ev.screenshotDataUrl === "string" ? ev.screenshotDataUrl : existing?.screenshotDataUrl,
-            description: typeof ev.description === "string" ? ev.description : existing?.description,
-            error: typeof ev.error === "string" ? ev.error : existing?.error,
-            timestamp: typeof ev.timestamp === "number" ? ev.timestamp : Date.now()
-          };
-          return idx >= 0 ? prev.map((a, i) => (i === idx ? entry : a)) : [...prev.slice(-39), entry];
-        });
-        if (typeof ev.screenshotDataUrl === "string") {
-          setLatestComputerFrame({
-            dataUrl: ev.screenshotDataUrl,
-            logicalWidth: typeof ev.logicalWidth === "number" ? ev.logicalWidth : 1440,
-            logicalHeight: typeof ev.logicalHeight === "number" ? ev.logicalHeight : 900,
-            frontApp: typeof ev.frontApp === "string" ? ev.frontApp : "",
-            capturedAt: typeof ev.timestamp === "number" ? ev.timestamp : Date.now()
-          });
-        }
-      }
       if (type === "approval.required") {
         const item: ApprovalItem = {
           approvalId: String(ev.approvalId),
@@ -351,48 +307,9 @@ export function useWorkspace(enabled: boolean) {
         setApprovals((prev) =>
           prev.some((a) => a.approvalId === item.approvalId) ? prev : [...prev, item]
         );
-        // 兼容手机远控或未提前发 computer.action 的审批请求：自动登记一条待审批电脑操控记录，拉起小窗
-        if (item.actionType.startsWith("computer.")) {
-          const synthId = `app_${item.approvalId}`;
-          setComputerActions((prev) => {
-            const hasRecentSame = prev.some(
-              (a) =>
-                a.taskId === item.taskId &&
-                a.actionType === item.actionType &&
-                a.status === "awaiting_approval" &&
-                Date.now() - a.timestamp < 5000
-            );
-            if (hasRecentSame || prev.some((a) => a.actionId === synthId)) return prev;
-            const entry: ComputerActionEntry = {
-              actionId: synthId,
-              taskId: item.taskId,
-              actionType: item.actionType,
-              status: "awaiting_approval",
-              frontApp: item.payload.frontApp ?? "",
-              summary: item.summary,
-              reason: item.payload.reason,
-              x: item.payload.x,
-              y: item.payload.y,
-              text: item.payload.text,
-              keys: item.payload.keys,
-              direction: item.payload.direction,
-              amount: item.payload.amount,
-              timestamp: Date.now()
-            };
-            return [...prev.slice(-39), entry];
-          });
-        }
       }
       if (type === "approval.resolved") {
         setApprovals((prev) => prev.filter((a) => a.approvalId !== ev.approvalId));
-        const synthId = `app_${String(ev.approvalId)}`;
-        setComputerActions((prev) =>
-          prev.map((a) =>
-            a.actionId === synthId
-              ? { ...a, status: ev.approved ? "completed" : "failed", error: ev.approved ? undefined : "已拒绝" }
-              : a
-          )
-        );
       }
 
       const taskId = typeof ev.taskId === "string" ? ev.taskId : null;
@@ -439,6 +356,13 @@ export function useWorkspace(enabled: boolean) {
       }
 
       const detail = detailsRef.current[taskId];
+      if (type === "computer.action" && !detail?.loaded && !taskId.startsWith("remote_")) {
+        // 主聊天、群聊的后台任务也会收到动作；按任务复用同一条带 seq 的回放流。
+        void ensureDetail(taskId);
+      }
+      if (loadingTasksRef.current.has(taskId)) {
+        (liveBufferRef.current[taskId] ??= []).push(ev);
+      }
       if (detail?.loaded) {
         setDetails((prev) => {
           const cur = prev[taskId];
@@ -446,8 +370,6 @@ export function useWorkspace(enabled: boolean) {
           const next = applyTaskEvent(cur, ev);
           return next === cur ? prev : { ...prev, [taskId]: next };
         });
-      } else if (loadingTasksRef.current.has(taskId)) {
-        (liveBufferRef.current[taskId] ??= []).push(ev);
       }
     });
 
@@ -583,13 +505,14 @@ export function useWorkspace(enabled: boolean) {
 
   /** content：逐块接受时把合并后的最终内容交给引擎（仅 fs.writeFile 审批使用）；feedback：拒绝时附带的行级批注 */
   const resolveApproval = useCallback(async (approvalId: string, approved: boolean, content?: string, feedback?: string) => {
-    await daemonRpc.request("approval.resolve", {
+    const result = await daemonRpc.request<{ resolved: boolean }>("approval.resolve", {
       approvalId,
       approved,
       ...(content === undefined ? {} : { content }),
       ...(feedback ? { feedback } : {})
     });
-    setApprovals((prev) => prev.filter((a) => a.approvalId !== approvalId));
+    if (typeof result?.resolved === "boolean") setApprovals((prev) => prev.filter((a) => a.approvalId !== approvalId));
+    if (result?.resolved !== true) throw new Error("审批已失效或已由其他窗口处理，请刷新任务状态。");
     // 乐观更新已加载时间线中的审批卡片（广播到达后按 seq 幂等覆盖）
     setDetails((prev) => {
       const next = { ...prev };
@@ -668,16 +591,6 @@ export function useWorkspace(enabled: boolean) {
     void refreshMemories().catch(() => undefined);
   }, [refreshMemories]);
 
-  const refreshComputerFrame = useCallback(async () => {
-    const snap = await daemonRpc.request<ComputerFrameSnapshot>("computer.testScreenshot");
-    setLatestComputerFrame(snap);
-    return snap;
-  }, []);
-
-  const clearComputerActions = useCallback(() => {
-    setComputerActions([]);
-  }, []);
-
   return {
     connState,
     tasks,
@@ -697,6 +610,8 @@ export function useWorkspace(enabled: boolean) {
     loadRemoteModels,
     toggleModel,
     approvals,
+    approvalsReady,
+    refreshApprovals,
     tasksReady,
     projects,
     plugins,
@@ -704,10 +619,6 @@ export function useWorkspace(enabled: boolean) {
     memories,
     memoriesReady,
     memoryError,
-    computerActions,
-    latestComputerFrame,
-    refreshComputerFrame,
-    clearComputerActions,
     loading,
     error,
     ensureDetail,

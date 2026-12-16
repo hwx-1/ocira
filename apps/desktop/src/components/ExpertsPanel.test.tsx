@@ -16,11 +16,11 @@ function html(connected = true) {
 }
 afterEach(() => setLanguage("zh"));
 
-describe("Expert Library modal", () => {
+describe("Role templates modal", () => {
   it("renders one readable list and detail surface, keeping full instructions behind a disclosure", () => {
     const output = html();
     expect(output).toContain('aria-modal="true"');
-    expect(output).toContain('aria-label="搜索专家"');
+    expect(output).toContain('aria-label="搜索模板"');
     expect(output).toContain('aria-label="来源"');
     expect(output).toContain('data-expert-select="sample"');
     expect(output).toContain('data-expert-detail="sample"');
@@ -32,9 +32,9 @@ describe("Expert Library modal", () => {
   it("localizes the core actions and reports offline controls disabled", () => {
     setLanguage("en");
     const output = html(false);
-    expect(output).toContain("Expert Library");
+    expect(output).toContain("Role templates");
     expect(output).toContain("The local engine is offline");
-    expect(output).toMatch(/aria-label="Import expert files"[^>]*disabled/);
+    expect(output).toMatch(/aria-label="Import template files"[^>]*disabled/);
     expect(output).toMatch(/data-expert-detail-edit="true"[^>]+disabled/);
   });
 });

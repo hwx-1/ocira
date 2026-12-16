@@ -6,7 +6,7 @@ import type { ProjectConversation, ProjectConversationSnapshot, ProjectConversat
   ProjectConversationImportResult } from "@myagent/protocol-sdk";
 import type { GroupBoardProposal, GroupBoardTaskView, GroupBoardTaskProgress, GroupBoardTaskStatus, GroupSendResult } from "@myagent/protocol-sdk";
 export type { GroupBoardTaskStatus, GroupBoardTaskProgress } from "@myagent/protocol-sdk";
-import type { ReasoningEffort, BotApprovalMode, BotRunStatus, BotTriggerType, BotWebhookFilter, ChatSessionInfo, TaskModelChoice } from "@myagent/protocol-sdk";
+import type { NamedAgentRun, ReasoningEffort, BotApprovalMode, BotRunStatus, BotTriggerType, BotWebhookFilter, ChatSessionInfo, TaskModelChoice } from "@myagent/protocol-sdk";
 import { daemonConfig } from "../config.js";
 import type { TaskTurnIntent } from "../orchestrator/prompt-intent.js";
 import { wasLegacyDefault } from "../system/bot-identity.js";
@@ -389,6 +389,23 @@ export class DaemonDatabase {
       );
 
       CREATE INDEX IF NOT EXISTS idx_chat_messages_session ON chat_messages(session_id, id);
+
+      CREATE TABLE IF NOT EXISTS named_agent_runs (
+        id TEXT PRIMARY KEY,
+        owner TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        request_id TEXT NOT NULL,
+        user_message_id INTEGER NOT NULL UNIQUE,
+        message_id INTEGER NOT NULL UNIQUE,
+        status TEXT NOT NULL CHECK(status IN ('queued','running','completed','failed','cancelled','interrupted')),
+        payload TEXT NOT NULL,
+        UNIQUE(owner, request_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_named_agent_session ON named_agent_runs(session_id, owner, message_id);
+      CREATE TRIGGER IF NOT EXISTS drop_named_agent_run AFTER DELETE ON chat_messages
+        BEGIN
+          DELETE FROM named_agent_runs WHERE message_id = OLD.id OR user_message_id = OLD.id;
+        END;
 
       CREATE TABLE IF NOT EXISTS memories (
         id TEXT PRIMARY KEY,
@@ -842,7 +859,7 @@ export class DaemonDatabase {
     `);
     this.db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_sessions_group_bot ON chat_sessions(group_id, bot_id) WHERE group_id IS NOT NULL");
     const chatMessageCols = this.db.prepare("PRAGMA table_info(chat_messages)").all() as { name: string }[];
-    for (const column of ["attachment_ids", "artifact_ids"] as const) {
+    for (const column of ["attachment_ids", "artifact_ids", "named_agent_owner"] as const) {
       if (!chatMessageCols.some((c) => c.name === column)) this.db.exec(`ALTER TABLE chat_messages ADD COLUMN ${column} TEXT`);
     }
     const attachmentCols = this.db.prepare("PRAGMA table_info(attachments)").all() as { name: string }[];
@@ -1582,6 +1599,14 @@ export class DaemonDatabase {
     return Number(res.lastInsertRowid);
   }
 
+  /** Read just the latest lifecycle marker. Renames, queue updates and timing events must not erase a question. */
+  public lastInputEvent(taskId: string): Record<string, unknown> | undefined {
+    const row = this.db.prepare(`SELECT event_json FROM task_events WHERE task_id = ?
+      AND json_extract(event_json, '$.type') IN ('task.finished','task.started','task.follow_up','task.round_recalled','task.turn_edited')
+      ORDER BY seq DESC LIMIT 1`).get(taskId) as { event_json: string } | undefined;
+    return row ? JSON.parse(row.event_json) : undefined;
+  }
+
   /** 最近事件 / 向更早翻页：内部倒序取 limit+1，返回仍按 seq 升序，避免客户端再猜测顺序 */
   public getTaskEventPage(params: { taskId: string; beforeSeq?: number; limit?: number }) {
     const limit = Math.max(1, Math.min(params.limit ?? 200, 500));
@@ -1819,7 +1844,7 @@ export class DaemonDatabase {
       SELECT id, 'chat' AS kind, title, created_at AS createdAt, updated_at AS updatedAt,
         archived_at IS NOT NULL AS archived
       FROM chat_sessions WHERE project_path = ? AND group_id IS NULL
-        AND EXISTS (SELECT 1 FROM chat_messages WHERE session_id = chat_sessions.id AND ${present})
+        AND EXISTS (SELECT 1 FROM chat_messages WHERE session_id = chat_sessions.id AND named_agent_owner IS NULL AND ${present})
       ORDER BY id LIMIT ?
     `).all(projectPath, Math.max(1, maxConversations + 1 - tasks.length)) as Source[];
     const groups = this.db.prepare(`
@@ -1835,7 +1860,7 @@ export class DaemonDatabase {
       task: this.db.prepare(`SELECT role, ${exportText} AS text, created_at AS createdAt FROM task_transcript
         WHERE task_id = ? AND ${present} ORDER BY round, id LIMIT ?`),
       chat: this.db.prepare(`SELECT role, ${exportText} AS text, created_at AS createdAt FROM chat_messages
-        WHERE session_id = ? AND ${present} ORDER BY id LIMIT ?`),
+        WHERE session_id = ? AND named_agent_owner IS NULL AND ${present} ORDER BY id LIMIT ?`),
       group: this.db.prepare(`SELECT CASE WHEN sender = 'bot' THEN 'assistant' ELSE sender END AS role,
         CASE WHEN sender = 'bot' THEN NULLIF(SUBSTR(TRIM((SELECT name FROM bots WHERE id = group_messages.bot_id)), 1, 60), '') END AS author,
         ${exportText} AS text, created_at AS createdAt FROM group_messages
@@ -2049,9 +2074,12 @@ export class DaemonDatabase {
   /** 撤回会话中从指定消息 ID 起（含该条及之后的所有回复）的消息记录 */
   public recallChatMessagesFrom(sessionId: string, messageId: number): number {
     return this.db.transaction(() => {
+      // A named-agent turn is indivisible. Recalling either half removes both.
+      const pair = this.db.prepare("SELECT user_message_id FROM named_agent_runs WHERE session_id = ? AND message_id = ?")
+        .get(sessionId, messageId) as { user_message_id: number } | undefined;
       const deleted = this.db
         .prepare("DELETE FROM chat_messages WHERE session_id = ? AND id >= ?")
-        .run(sessionId, messageId).changes;
+        .run(sessionId, pair?.user_message_id ?? messageId).changes;
       if (deleted > 0) {
         this.db.prepare("UPDATE chat_sessions SET updated_at = ? WHERE id = ?").run(Date.now(), sessionId);
       }
@@ -2059,18 +2087,20 @@ export class DaemonDatabase {
     })();
   }
 
-  public listChatSessions(limit = 100, botId: string | null = null): ChatSessionInfo[] {
+  public listChatSessions(limit = 100, botId: string | null = null, owner?: string): ChatSessionInfo[] {
     return this.db
       .prepare(
         `SELECT s.id, s.title, s.bot_id as botId, s.created_at as createdAt, s.updated_at as updatedAt,
                 s.project_path as projectPath, (SELECT COUNT(*) FROM chat_messages m WHERE m.session_id = s.id) as messageCount
-         FROM chat_sessions s WHERE s.archived_at IS NULL AND s.group_id IS NULL AND s.bot_id IS ? ORDER BY s.updated_at DESC, s.rowid DESC LIMIT ?`
+         FROM chat_sessions s WHERE s.archived_at IS NULL AND s.group_id IS NULL AND s.bot_id IS ?
+           AND NOT EXISTS (SELECT 1 FROM named_agent_runs a WHERE a.session_id = s.id AND a.owner IS NOT ?)
+         ORDER BY s.updated_at DESC, s.rowid DESC LIMIT ?`
       )
-      .all(botId, limit) as ChatSessionInfo[];
+      .all(botId, owner ?? null, limit) as ChatSessionInfo[];
   }
 
   /** 已归档会话（设置页「已归档会话」）；按归档时间倒序 */
-  public listArchivedChatSessions(limit = 100, botId: string | null = null): ChatSessionInfo[] {
+  public listArchivedChatSessions(limit = 100, botId: string | null = null, owner?: string): ChatSessionInfo[] {
     return this.db
       .prepare(
         `SELECT s.id, s.title, s.bot_id as botId, s.created_at as createdAt, s.updated_at as updatedAt,
@@ -2080,9 +2110,10 @@ export class DaemonDatabase {
                 (SELECT COUNT(*) FROM chat_messages m WHERE m.session_id = s.id) as messageCount
          FROM chat_sessions s LEFT JOIN bots b ON b.id = s.bot_id
          WHERE s.archived_at IS NOT NULL AND s.group_id IS NULL AND (? IS NULL OR s.bot_id = ?)
+           AND NOT EXISTS (SELECT 1 FROM named_agent_runs a WHERE a.session_id = s.id AND a.owner IS NOT ?)
          ORDER BY s.archived_at DESC LIMIT ?`
       )
-      .all(botId, botId, limit) as ChatSessionInfo[];
+      .all(botId, botId, owner ?? null, limit) as ChatSessionInfo[];
   }
 
   public setChatSessionArchived(id: string, archived: boolean): boolean {
@@ -2102,11 +2133,20 @@ export class DaemonDatabase {
     return Number(inserted.lastInsertRowid);
   }
 
-  public getChatMessages(sessionId: string, limit = 200) {
+  // No owner means ordinary model history, plugins and non-desktop clients:
+  // named-agent inputs and answers must never become implicit model context.
+  public getChatMessages(sessionId: string, limit = 200, namedAgentOwner?: string) {
     const rows = this.db
-      .prepare("SELECT id, session_id as sessionId, role, content, images, task_id as taskId, created_at as createdAt, attachment_ids as attachmentIds, artifact_ids as artifactIds FROM chat_messages WHERE session_id = ? ORDER BY id DESC LIMIT ?")
-      .all(sessionId, limit) as ChatMessageRow[];
+      .prepare("SELECT id, session_id as sessionId, role, content, images, task_id as taskId, created_at as createdAt, attachment_ids as attachmentIds, artifact_ids as artifactIds FROM chat_messages WHERE session_id = ? AND (named_agent_owner IS NULL OR named_agent_owner = ?) ORDER BY id DESC LIMIT ?")
+      .all(sessionId, namedAgentOwner ?? null, limit) as ChatMessageRow[];
     return rows.reverse().map((r) => ({ ...r, images: r.images ? (JSON.parse(r.images) as string[]) : null, attachmentIds: r.attachmentIds ? JSON.parse(r.attachmentIds) as string[] : undefined, artifactIds: r.artifactIds ? JSON.parse(r.artifactIds) as string[] : undefined }));
+  }
+
+  public namedAgentMessages(sessionId: string, owner: string, firstMessageId: number): Map<number, NamedAgentRun> {
+    const rows = this.db.prepare(`SELECT message_id, payload FROM named_agent_runs
+      WHERE session_id = ? AND owner = ? AND message_id >= ? ORDER BY message_id`)
+      .all(sessionId, owner, firstMessageId) as { message_id: number; payload: string }[];
+    return new Map(rows.map((r) => [r.message_id, JSON.parse(r.payload) as NamedAgentRun]));
   }
 
   /** Prove the just-committed pair without materializing any assistant answer,

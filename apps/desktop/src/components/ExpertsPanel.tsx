@@ -1,7 +1,8 @@
 import React, { useEffect, useId, useMemo, useRef, useState } from "react";
-import { ArrowLeft, Check, ChevronRight, Copy, Download, FileText, Loader2, Pencil, Plus, Power, RefreshCw, RotateCcw, Search, Shapes, Trash2, Upload, X } from "lucide-react";
-import { EXPERT_DOMAINS, type ExpertConfig, type ExpertExportFile, type ExpertImportResult } from "@myagent/protocol-sdk";
+import { ArrowLeft, Check, ChevronRight, Copy, Download, FileText, Loader2, Pencil, Plus, Power, RefreshCw, RotateCcw, Search, Shapes, Trash2, Upload, UsersRound, X } from "lucide-react";
+import { EXPERT_DOMAINS, type BotInfo, type ExpertConfig, type ExpertExportFile, type ExpertImportResult } from "@myagent/protocol-sdk";
 import { useI18n } from "../lib/i18n";
+import { readBotExpert } from "../lib/bot-identity";
 import { useDialogFocus } from "../lib/dialog-focus";
 import {
   DEFAULT_EXPERT_FILTERS, expertDraft, expertSaveInput, filterExpertLibrary, selectExpertByOffset,
@@ -10,6 +11,7 @@ import {
 import { readExpertPackage, saveExpertPackage } from "../lib/expert-package";
 import { groupExpertsByDomain } from "../lib/expert-groups";
 import { Button, Select } from "./settings/primitives";
+import { TeamNavigation } from "./TeamNavigation";
 import { ExpertEditor } from "./ExpertEditor";
 
 export interface ExpertsPanelProps {
@@ -35,12 +37,16 @@ const LABEL = "m-0 text-[12px] font-semibold text-fg";
 const META = "m-0 text-[11.5px] leading-relaxed text-fg-muted";
 
 export function ExpertsPanel({
-  experts, connected = true, onClose, onRefresh, onSave, onDelete, onSetEnabled, onDuplicate, onResetBuiltin, onExport, onImport
-}: ExpertsPanelProps) {
+  initialExpertId, onShowMembers, onPrefill, members, experts, connected = true, onClose, onRefresh, onSave, onDelete, onSetEnabled, onDuplicate, onResetBuiltin, onExport, onImport
+}: ExpertsPanelProps & {
+  initialExpertId?: string; members?: BotInfo[]; onShowMembers?: (id?: string) => void;
+  onPrefill?: (name: string, description: string) => void;
+}) {
   const { t } = useI18n();
+  const HeaderIcon = onShowMembers ? UsersRound : Shapes;
   const [filters, setFilters] = useState<ExpertFilters>(DEFAULT_EXPERT_FILTERS);
-  const [requested, setRequested] = useState<string | null>(null);
-  const [mobileDetail, setMobileDetail] = useState(false);
+  const [requested, setRequested] = useState<string | null>(initialExpertId ?? null);
+  const [mobileDetail, setMobileDetail] = useState(Boolean(initialExpertId));
   const [editor, setEditor] = useState<Editor | null>(null);
   const [pending, setPending] = useState<Action | null>(null);
   const [confirm, setConfirm] = useState<Confirm | null>(null);
@@ -65,6 +71,7 @@ export function ExpertsPanel({
   const orderedIds = useMemo(() => groups.flatMap(group => group.experts.map(expert => expert.id)), [groups]);
   const selectedId = requested && orderedIds.includes(requested) ? requested : orderedIds[0] ?? null;
   const selected = visible.find(expert => expert.id === selectedId);
+  const linkedMembers = members?.filter(bot => readBotExpert(bot).expertId === selectedId) ?? [];
   const enabledCount = experts.filter(expert => expert.enabled).length;
   const editorTitle = editor?.original ? t("expertLibrary.editTitle", { name: editor.original.name }) : t("expertLibrary.create");
 
@@ -75,7 +82,7 @@ export function ExpertsPanel({
     if (inconsistentDraft) setConfirm({ op: "close" });
     else onClose();
   };
-  const dialogRef = useDialogFocus({ onClose: handleClose, initialFocus: "input[type=search]" });
+  const dialogRef = useDialogFocus({ onClose: handleClose, initialFocus: initialExpertId ? "[data-expert-heading]" : "input[type=search]" });
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   useEffect(() => {
     if (editor) rightPane.current?.querySelector<HTMLElement>("[data-expert-editor-name]")?.focus({ preventScroll: true });
@@ -205,10 +212,10 @@ export function ExpertsPanel({
     <div ref={dialogRef} role="dialog" aria-modal="true" aria-labelledby={labelledBy} data-experts-panel
       className="oc-dialog-surface flex h-[min(680px,calc(100dvh-2rem))] w-[960px] max-w-full flex-col overflow-hidden">
       <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 px-4 pt-3.5 pb-3 sm:px-5">
-        <div className="flex min-w-0 flex-1 items-center gap-2.5">
-          <Shapes size={20} className="shrink-0 text-fg-muted" aria-hidden />
+        <div className="flex min-w-[128px] flex-1 items-center gap-2.5">
+          <HeaderIcon size={20} className="shrink-0 text-fg-muted" aria-hidden />
           <div className="min-w-0">
-            <h2 id={labelledBy} className="m-0 truncate text-[17px] font-semibold tracking-[-0.02em] text-fg">{t("expertLibrary.title")}</h2>
+            <h2 id={labelledBy} className="m-0 truncate text-[17px] font-semibold tracking-[-0.02em] text-fg">{t(onShowMembers ? "nav.experts" : "expertLibrary.title")}</h2>
             <p className={META}>{t("expertLibrary.count", { enabled: enabledCount, total: experts.length })}</p>
           </div>
         </div>
@@ -235,6 +242,7 @@ export function ExpertsPanel({
           }} />
       </header>
 
+      {onShowMembers && <TeamNavigation templates disabled={modalIsLocked || Boolean(editor)} onSwitch={() => onShowMembers()} />}
       {!connected && <p className="m-0 px-4 pb-1 text-xs text-amber sm:px-5" role="status">{t("expertLibrary.offline")}</p>}
       {notice && <p className="m-0 px-4 pb-1 text-xs text-green sm:px-5" role="status">{notice}</p>}
       {error && <p className="m-0 max-h-24 overflow-auto whitespace-pre-wrap break-words px-4 pb-1 text-xs text-red sm:px-5" role="alert">{error}</p>}
@@ -316,8 +324,24 @@ export function ExpertsPanel({
             <h3 className="m-0 mb-3 text-base font-semibold text-fg">{editorTitle}</h3>
             <ExpertEditor draft={editor.draft} isNew={!editor.original} disabled={!connected || pending !== null}
               onChange={draft => setEditor(previous => previous ? { ...previous, draft } : previous)} />
-          </> : selected ? <ExpertDetail expert={selected} promptOpen={promptOpen} setPromptOpen={setPromptOpen}
-            sourceLabel={sourceLabel(selected)} /> : (
+          </> : selected ? <>
+            <ExpertDetail expert={selected} promptOpen={promptOpen} setPromptOpen={setPromptOpen}
+              sourceLabel={sourceLabel(selected)} />
+            {onShowMembers && <section className="mt-4 space-y-1.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h4 className={LABEL}>{t("team.linked")}</h4>
+                {onPrefill && <Button disabled={disabled || !selected.enabled}
+                  onClick={() => onPrefill(selected.name, selected.description)}>
+                  <Plus size={13} aria-hidden />{t("team.prefill")}
+                </Button>}
+              </div>
+              {linkedMembers.length ? <div className="flex flex-wrap gap-1.5">{linkedMembers.map(bot =>
+                <button type="button" key={bot.id} onClick={() => onShowMembers(bot.id)}
+                  className="inline-flex min-w-0 max-w-full items-center gap-1 rounded-lg bg-subtle px-2 py-1 text-xs text-fg hover:bg-hover">
+                  <span className="truncate">{bot.name}</span><ChevronRight size={12} aria-hidden />
+                </button>)}</div> : <p className={META}>{t("team.noLinks")}</p>}
+            </section>}
+          </> : (
             <div className="flex min-h-48 flex-col items-center justify-center gap-2 text-center text-xs text-fg-muted">
               <Shapes size={22} aria-hidden />{t("expertLibrary.selectExpert")}
             </div>
@@ -401,7 +425,7 @@ function ExpertDetail({ expert, promptOpen, setPromptOpen, sourceLabel }: {
         <span aria-hidden>·</span><span className={expert.enabled ? "text-green" : "text-fg-muted"}>{t(`expertLibrary.${availability}`)}</span>
         {expert.modified && <span className="text-amber">{t("expertLibrary.modified")}</span>}
       </div>
-      <h3 className="m-0 break-words text-[23px] font-semibold leading-tight tracking-[-0.03em] text-fg">{expert.name}</h3>
+      <h3 data-expert-heading tabIndex={-1} className="m-0 break-words text-[23px] font-semibold leading-tight tracking-[-0.03em] text-fg">{expert.name}</h3>
       <p className="m-0 whitespace-pre-wrap break-words text-[13px] leading-relaxed text-fg-muted">
         {expert.description || t("expertLibrary.noDescription")}
       </p>

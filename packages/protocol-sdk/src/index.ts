@@ -19,3 +19,4 @@ export * from "./cloud-history.js";
 export * from "./project-conversations.js";
 
 export * from "./editor-migration.js";
+export * from "./task-input.js";
