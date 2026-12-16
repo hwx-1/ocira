@@ -1,3 +1,5 @@
+import { PromptTextarea } from "../PromptTextarea";
+import { chatPrediction } from "../../lib/prompt-prediction";
 import { getReplyTimingRef } from "../../lib/reply-timing";
 import React, { useEffect, useState } from "react";
 import { Lock, Loader2, Send, Square } from "lucide-react";
@@ -94,14 +96,20 @@ function PrivateThread({ sessionId, bot, disabled }: { sessionId: string; bot: B
       </div>
       <form className="mx-auto flex w-full max-w-[820px] shrink-0 items-end gap-2 p-3"
         onSubmit={(event) => { event.preventDefault(); void send(); }}>
-        <textarea aria-label={`单独发消息给 ${bot.name}`} className="oc-field min-w-0 flex-1 resize-y rounded-xl px-3 py-2 text-sm text-fg"
-          rows={2} value={draft} disabled={!bot.enabled || disabled} placeholder={bot.enabled ? `单独发给 ${bot.name}…` : "这个 Bot 已暂停"}
-          onChange={(e) => changeDraft(e.target.value)}
-          onKeyDown={(event) => {
-            if (event.nativeEvent.isComposing || !shouldSendPrompt(event.nativeEvent, prefs.sendShortcut, draft)) return;
-            event.preventDefault();
-            if (canSend) void send();
-          }} />
+        <div className="oc-field min-w-0 flex-1 rounded-xl px-2 py-1.5">
+          <PromptTextarea aria-label={`单独发消息给 ${bot.name}`}
+            className="oc-field-inner w-full resize-y px-1 py-0.5 text-[13px] leading-[1.6] text-fg placeholder:text-fg-faint"
+            prediction={prefs.showSuggestedPrompts && chat.activeId === sessionId && !chat.loadingHistory &&
+              !chat.streaming && !chat.error ? chatPrediction(sessionId, chat.messages.at(-1), "private") : null}
+            onAccept={changeDraft}
+            rows={2} value={draft} disabled={!bot.enabled || disabled} placeholder={bot.enabled ? `单独发给 ${bot.name}…` : "这个 Bot 已暂停"}
+            onChange={(e) => changeDraft(e.target.value)}
+            onKeyDown={(event) => {
+              if (event.nativeEvent.isComposing || !shouldSendPrompt(event.nativeEvent, prefs.sendShortcut, draft)) return;
+              event.preventDefault();
+              if (canSend) void send();
+            }} />
+        </div>
         {chat.streaming ?
           <button type="button" className="rounded-full bg-active p-2 text-fg" aria-label="停止单聊回复" onClick={() => void chat.cancel()}><Square size={16} /></button> :
           <button type="submit" className="rounded-full bg-accent p-2 text-accent-contrast disabled:opacity-45" aria-label="发送单聊消息" disabled={!canSend}><Send size={16} /></button>}

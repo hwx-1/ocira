@@ -1,7 +1,9 @@
+import { PromptTextarea } from "./PromptTextarea";
+import { chatPrediction } from "../lib/prompt-prediction";
 import { DecisionCard } from "./visual/DecisionCard";
 import { AgentActivity, AgentPicker, NamedAgentCard, type AgentProfiles } from "./NamedAgents";
 import { activeAgent, agentAvailable, appendAgentQuote, parseAgentAddress } from "../lib/named-agent";
-import { chatExecutionTasks, useExecutionActivity, type ActivityTask } from "./visual/execution-activity";
+import { chatExecutionTasks, isLiveExecution, useExecutionActivity, type ActivityTask } from "./visual/execution-activity";
 import { ComputerUseMiniWindow, ComputerUseRecap } from "./visual/ComputerUseMiniWindow";
 import { chatProjectMismatch, outgoingChatProject } from "../lib/chat-project";
 import { getReplyTimingRef } from "../lib/reply-timing";
@@ -1503,8 +1505,14 @@ export function ChatView({ chat, teamRequest, onTeamRequestHandled, agentProfile
               onClose={() => setSummonTrigger(null)}
             />
           )}
-          <textarea
-            ref={textareaRef}
+          <PromptTextarea
+            fieldRef={textareaRef}
+            prediction={prefs.showSuggestedPrompts && visible && !working && !hasActiveAgents &&
+              !targeted && !summonTrigger && !turnBotId && !turnSkillIds.length && !attaching && !attachments.length &&
+              !chat.loadingHistory && !chat.queuedMessages.length && !chat.error && !botScopeConflict &&
+              !localTasks.some(isLiveExecution) && !taskMode
+                ? chatPrediction(chat.activeId, lastMessage, bot ? "bot" : "chat") : null}
+            onAccept={setDraft}
             rows={1}
             className="max-h-[160px] w-full resize-none oc-field-inner px-1 py-0.5 text-[13px] leading-[1.6] text-fg placeholder:text-fg-faint disabled:opacity-50"
             value={draft}
@@ -1700,10 +1708,6 @@ export function ChatView({ chat, teamRequest, onTeamRequestHandled, agentProfile
           onManage={botChat.onManage}
           onRunAutomation={botChat.onRunAutomation}
           onOpenTask={botChat.onOpenTask}
-          onUseSuggestion={(text) => {
-            setDraft(text);
-            textareaRef.current?.focus();
-          }}
         />
       )}
     </div>

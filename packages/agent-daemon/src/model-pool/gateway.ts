@@ -18,6 +18,7 @@ import {
 import { z } from "zod";
 import { zodToJsonSchema } from "zod-to-json-schema";
 import { compactContext, ContextSummaryError } from "./context-compaction.js";
+import { budgetGroupHandoff, HandoffBudgetError, type GroupHandoff } from "./handoff-budget.js";
 import { ContextSummaryCache, type SummaryScope } from "./context-summary-cache.js";
 import {
   AddPersonalModelInputSchema,
@@ -113,6 +114,8 @@ function streamFinishUsage(part: ModelStreamPart): ModelUsage | undefined {
 }
 
 interface StreamWithFallbackParams {
+  /** Internal only: typed mandatory handoff and optional route-sized supporting context. */
+  groupHandoff?: GroupHandoff;
   /** Host-only: named agent jobs never dispatch plugins, editor integrations or CLI processes. */
   isolatedTextOnly?: boolean;
   reasoningEffort?: ReasoningEffort;
@@ -152,6 +155,13 @@ interface StreamWithFallbackParams {
   ociraSessionId?: string;
   getCliSessionId?: (sessionKey: string) => string | undefined;
   onCliSessionId?: (sessionKey: string, sessionId: string) => void;
+}
+
+function describeTools(tools?: Record<string, CoreTool>) {
+  return Object.entries(tools ?? {}).map(([name, tool]) => {
+    try { return { name, description: tool.description, parameters: zodToJsonSchema(tool.parameters as never, { target: "openAi" }) }; }
+    catch { return { name, description: tool.description }; }
+  });
 }
 
 function isProviderRoute(ep: CandidateEndpoint): ep is ProviderRouteEndpoint {
@@ -1450,6 +1460,27 @@ export class ModelPoolGateway {
     };
   }
 
+  /** Must run after resolving an actual physical route, including every fallback.
+   * Never resume a local CLI session for this path: several CLIs silently ignore
+   * the new system text on resume. Their internal model state is not observable. */
+  private prepareHandoff(ep: CandidateEndpoint, handoff: GroupHandoff, system: string, messages: CoreMessage[], tools: unknown) {
+    const provider = isProviderRoute(ep);
+    const cli = !provider && ep.providerType === "local-cli";
+    const stdin = cli && (ep.extraConfig?.cliKind === "codex" ||
+      (ep.extraConfig?.cliKind === "antigravity" && isAntigravityCli(ep.extraConfig.cliPath ?? "")));
+    // The registration placeholder for custom models and generic local runtimes
+    // is not verified capacity. Use the conservative unknown-window policy instead.
+    const guessedWindow = !provider && (ep.logicalModelId.startsWith("personal-") ||
+      (cli && ["ollama", "lm-studio"].includes(ep.extraConfig?.cliKind ?? "")));
+    const window = provider ? ep.providerModel.contextWindow
+      : guessedWindow ? undefined : this.logicalModels.get(ep.logicalModelId)?.contextWindow;
+    return budgetGroupHandoff(handoff, {
+      window, opaqueCli: cli,
+      maxSystemChars: provider ? 200_000 : undefined,
+      maxPromptBytes: cli && !stdin ? (process.platform === "win32" ? 22_000 : 96_000) : undefined
+    }, system, messages, cli ? [] : tools);
+  }
+
   private markSuccess(ep: CandidateEndpoint) {
     if (isProviderRoute(ep)) {
       providerRegistry.recordSuccess(ep.providerModel.providerId);
@@ -1460,6 +1491,7 @@ export class ModelPoolGateway {
   }
 
   private markFailure(ep: CandidateEndpoint, error?: unknown) {
+    if (error instanceof HandoffBudgetError) return; // Payload size is not an endpoint fault.
     if (isProviderRoute(ep)) {
       // ProviderRegistry.generate 已按真实 IPC/上游结果记录失败与熔断；此处不重复计数。
       return;
@@ -1514,6 +1546,7 @@ export class ModelPoolGateway {
     onContextCompacted?: (estimatedTokens: number) => void;
     startedAt?: number;
     summaryScope?: SummaryScope;
+    handoffContextWindow?: number;
   }): Promise<{ text: string; usage: { inputTokens: number; outputTokens: number; cachedInputTokens: number }; sawUsage: boolean }> {
     const providerMessages = params.messages
       ? params.messages.map((message) => ({
@@ -1537,7 +1570,7 @@ export class ModelPoolGateway {
       onToolCall: params.onCommit,
       onStepFinish: params.onStepFinish,
       onToolEvent: params.onToolEvent,
-      contextWindow: ep.providerModel.contextWindow,
+      contextWindow: params.handoffContextWindow ?? ep.providerModel.contextWindow,
       summaryScope: params.summaryScope,
       onCompactingChange: params.onCompactingChange,
       onContextCompacted: params.onContextCompacted,
@@ -1567,6 +1600,7 @@ export class ModelPoolGateway {
   }
 
   public async generateStructuredWithFallback<T>(params: {
+    groupHandoff?: GroupHandoff;
     onRetry?: RetryListener;
     endpointId?: string;
     actualModelName?: string;
@@ -1608,12 +1642,17 @@ export class ModelPoolGateway {
       const finishPlanning = params.expertId === "system-orchestrator" ? timing()?.plan() : undefined;
       const startTime = Date.now();
       try {
+        const textSchema = isProviderRoute(ep) || ep.providerType === "local-cli";
+        const schema = textSchema || params.groupHandoff ? zodToJsonSchema(params.schema as never, { target: "openAi" }) : undefined;
+        const prompt = textSchema
+          ? `${params.prompt}\n\n请只输出一个符合以下 JSON Schema 的 JSON 对象，不要输出解释、Markdown 代码块或任何其他文本：\n${JSON.stringify(schema)}`
+          : params.prompt;
+        const prepared = params.groupHandoff && this.prepareHandoff(ep, params.groupHandoff, params.system,
+          [{ role: "user", content: prompt }], textSchema ? [] : schema);
+        const system = prepared?.system ?? params.system;
         if (isProviderRoute(ep)) {
-          const { zodToJsonSchema } = await import("zod-to-json-schema");
-          const schemaText = JSON.stringify(zodToJsonSchema(params.schema as any, { target: "openAi" }));
           const providerResult = await this.runProviderCandidate(ep, {
-            system: params.system,
-            prompt: `${params.prompt}\n\n请只输出一个符合以下 JSON Schema 的 JSON 对象，不要输出解释、Markdown 代码块或任何其他文本：\n${schemaText}`,
+            system, prompt, handoffContextWindow: prepared?.contextWindow,
             temperature: 0.1,
             tools: {},
             maxSteps: 1,
@@ -1628,12 +1667,9 @@ export class ModelPoolGateway {
         }
         if (ep.providerType === "local-cli") {
           // 本机 CLI 无原生结构化输出：以 JSON Schema 约束提示 + 文本提取 + zod 强校验兜底
-          const { zodToJsonSchema } = await import("zod-to-json-schema");
-          const schemaText = JSON.stringify(zodToJsonSchema(params.schema as any, { target: "openAi" }));
           const res = await collectLocalCliText(
             this.localCliParams(ep, {
-              system: params.system,
-              prompt: `${params.prompt}\n\n请只输出一个符合以下 JSON Schema 的 JSON 对象，不要输出解释、Markdown 代码块或任何其他文本：\n${schemaText}`,
+              system, prompt,
               abortSignal: params.abortSignal,
               ephemeral: true
             })
@@ -1657,8 +1693,7 @@ export class ModelPoolGateway {
           model: withModelRetries(model, params.onRetry),
           maxRetries: 0,
           schema: params.schema,
-          system: params.system,
-          prompt: params.prompt,
+          system, prompt,
           temperature: 0.1,
           abortSignal: params.abortSignal
         });
@@ -1952,6 +1987,29 @@ export class ModelPoolGateway {
     }
 
     const ep = candidates[0];
+    let handoffContextWindow: number | undefined;
+    const toolsDescription = params.groupHandoff ? describeTools(params.tools) : undefined;
+    if (params.groupHandoff) {
+      try {
+        const prepared = this.prepareHandoff(ep, params.groupHandoff, params.system,
+          params.messages ?? [{ role: "user", content: params.prompt ?? "" }], toolsDescription);
+        handoffContextWindow = prepared.contextWindow;
+        params = { ...params, system: prepared.system, ephemeral: true,
+          messages: params.messages ? prepared.messages : undefined };
+      } catch (error) {
+        // The first route is constructed synchronously by the Auto wrapper.
+        // Return the error as a stream event so it can consider another allowed
+        // route before any model/tool/process starts, as on transport failures.
+        if (!(error instanceof HandoffBudgetError)) throw error;
+        const usage = Promise.reject<ModelUsage>(error);
+        usage.catch(() => undefined);
+        return {
+          usage,
+          textStream: (async function* (): AsyncIterable<string> { throw error; })(),
+          fullStream: (async function* (): AsyncIterable<ModelStreamPart> { yield { type: "error", error }; })()
+        };
+      }
+    }
     params.onRoute?.({ endpointId: ep.endpointId, logicalModelId: ep.logicalModelId, toolEventsObservable: isProviderRoute(ep) || ep.providerType !== "local-cli" });
     const startTime = Date.now();
 
@@ -1973,6 +2031,7 @@ export class ModelPoolGateway {
         expertId: params.expertId,
         startedAt: startTime,
         summaryScope: this.summaryScope(ep, params),
+        handoffContextWindow,
         onText: (delta) => {
           params.onCandidateCommit?.();
           queue.push({ type: "text-delta", textDelta: delta });
@@ -2144,14 +2203,13 @@ export class ModelPoolGateway {
       onError: ({ error }) => reportFailure(error)
     });
     const inputMessages: CoreMessage[] = params.messages ?? [{ role: "user", content: params.prompt ?? "" }];
-    const contextWindow = this.logicalModels.get(ep.logicalModelId)?.contextWindow;
-    const toolsDescription = Object.entries(params.tools ?? {}).map(([name, tool]) => {
-      try { return { name, description: tool.description, parameters: zodToJsonSchema(tool.parameters as never, { target: "openAi" }) }; }
-      catch { return { name, description: tool.description }; }
-    });
+    const contextWindow = handoffContextWindow ?? this.logicalModels.get(ep.logicalModelId)?.contextWindow;
+    // A failed smaller route's summary must not replace an independent larger
+    // route's original messages before a single model output was committed.
+    let adoptCompaction: (() => void) | undefined;
     const prepared = compactContext({
       summaryScope: this.summaryScope(ep, params),
-      system: params.system, toolsDescription, messages: inputMessages, contextWindow, lastInputTokens: params.lastInputTokens,
+      system: params.system, toolsDescription: toolsDescription ?? describeTools(params.tools), messages: inputMessages, contextWindow, lastInputTokens: params.lastInputTokens,
       onCompactingChange: params.onCompactingChange,
       fallbackOnSummaryError: true, signal: params.abortSignal,
       summarize: async (prompt) => {
@@ -2172,8 +2230,12 @@ export class ModelPoolGateway {
     }).then((value) => {
       params.abortSignal?.throwIfAborted();
       if (value.compacted) {
-        if (params.messages) params.messages.splice(0, params.messages.length, ...value.messages);
-        params.onContextCompacted?.(value.estimatedTokens);
+        const adopt = () => {
+          if (params.messages) params.messages.splice(0, params.messages.length, ...value.messages);
+          params.onContextCompacted?.(value.estimatedTokens);
+        };
+        if (params.groupHandoff) adoptCompaction = adopt;
+        else adopt();
       }
       return startSdkStream(value.messages);
     });
@@ -2184,6 +2246,10 @@ export class ModelPoolGateway {
     async function* fullStream(): AsyncIterable<ModelStreamPart> {
       try {
         for await (const part of (await prepared).fullStream) {
+          if (adoptCompaction && (part.type === "text-delta" || part.type === "tool-call" || part.type === "finish")) {
+            adoptCompaction();
+            adoptCompaction = undefined;
+          }
           if (part.type === "step-finish" && replacement !== undefined) {
             yield { ...part, replacement };
             replacement = undefined;

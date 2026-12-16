@@ -124,6 +124,9 @@ export interface TaskRoundExecution {
   prompt: string;
   /** Clean user input for this round (without injected memory/directives/history). */
   rawPrompt?: string;
+  /** Daemon-owned public message boundary, never derived from model output. */
+  groupBeforeMessageId?: number;
+  groupBoardMode?: boolean;
   disableDocumentOutput?: boolean;
   /** Persist the decision made before mixing in memory and history, including across queue recovery. */
   turnIntent?: TaskTurnIntent;
@@ -457,6 +460,14 @@ export class DaemonDatabase {
       );
 
       CREATE INDEX IF NOT EXISTS idx_group_messages_group ON group_messages(group_id, id);
+
+      CREATE TABLE IF NOT EXISTS group_handoffs (
+        group_id TEXT PRIMARY KEY,
+        revision INTEGER NOT NULL,
+        entries TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_group_public_results ON group_messages(group_id,id) WHERE kind = 'result';
+      CREATE INDEX IF NOT EXISTS idx_group_dialogue ON group_messages(group_id,id) WHERE kind IN ('text','result');
 
       CREATE TABLE IF NOT EXISTS group_board_tasks (
         id TEXT PRIMARY KEY,
@@ -2681,6 +2692,7 @@ export class DaemonDatabase {
     return this.db.transaction(() => {
       this.db.prepare("DELETE FROM chat_messages WHERE session_id IN (SELECT id FROM chat_sessions WHERE group_id = ?)").run(id);
       this.db.prepare("DELETE FROM chat_sessions WHERE group_id = ?").run(id);
+      this.db.prepare("DELETE FROM group_handoffs WHERE group_id = ?").run(id);
       this.db.prepare("DELETE FROM group_messages WHERE group_id = ?").run(id);
       this.db.prepare("DELETE FROM group_members WHERE group_id = ?").run(id);
       this.db.prepare("DELETE FROM group_board_tasks WHERE group_id = ?").run(id);

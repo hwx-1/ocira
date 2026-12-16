@@ -30,7 +30,32 @@ emit({ type: "item.completed", item: { type: "agent_message", text: "已查看�
 emit({ type: "turn.completed", usage: { input_tokens: 11, output_tokens: 3 } });
 `, { mode: 0o700 });
 
-  const relay = createServer((_req, res) => {
+  const bodies: {messages: {role: string; content: string}[]; tools: {function: {name: string}}[]}[] = [];
+  const relay = createServer(async (req, res) => {
+    if (req.url === "/v1/chat/completions") {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(Buffer.from(chunk));
+      bodies.push(JSON.parse(Buffer.concat(chunks).toString()));
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      const emit = (delta: object, finish_reason: string | null) => {
+        const choices = [{ index: 0, delta, finish_reason }];
+        res.write("data: " + JSON.stringify({ id: "s", object: "chat.completion.chunk", created: 1, model: "fixture", choices }) + "\n\n");
+      };
+      emit({ role: "assistant" }, null);
+      const call = [
+        { name: "group_claimTask", arguments: "{}" },
+        { name: "group_completeTask", arguments: JSON.stringify({ output: "已核对交接约定" }) }
+      ][bodies.length - 1];
+      if (call) {
+        emit({ tool_calls: [{ id: "call" + bodies.length, index: 0, type: "function", function: call }] }, null);
+        emit({}, "tool_calls");
+      } else {
+        emit({ content: "已核对公开约定，完成。" }, null);
+        emit({}, "stop");
+      }
+      res.end("data: [DONE]\n\n");
+      return;
+    }
     res.setHeader("Content-Type", "application/json");
     res.end(JSON.stringify({ data: [{ id: "test", display_name: "Cloud", capabilities: ["fast"], pricing: { input_per_1k: 1, output_per_1k: 1 } }] }));
   });
@@ -119,6 +144,25 @@ emit({ type: "turn.completed", usage: { input_tokens: 11, output_tokens: 3 } });
     // 停止后不再重复派发：任务板条目保持待认领，等用户手动处理
     const board = await rpc("group.board.list", { groupId: group.id });
     expect(board).toMatchObject([{ title: "补齐鉴权单测", status: "open", claimedByBotId: null }]);
+
+    // Tool-capable route: host-owned handoff flows through real dispatch, model & claim, then back into receipts.
+    const api = "board-fixture";
+    await rpc("models.createLogicalModel", { id: api, displayName: "Fixture", capabilities: ["tool_use", "coding"] });
+    await rpc("models.addEndpoint", { logicalModelId: api, providerType: "openai-compatible",
+      baseUrl: "http://127.0.0.1:" + address.port + "/v1", actualModelName: api, apiKey: "fixture-key" });
+    const bot = await rpc("bot.create", { name: "Gamma", expertId, preferredModelId: api, approvalMode: "policy" });
+    const { id: groupId } = await rpc("group.create", { name: "群交接", projectPath: project, memberIds: [bot.id] });
+    await rpc("group.handoff.edit", { groupId, action: "save", confirmed: true, revision: 0,
+      entry: { kind: "contract", text: "任务板约定 v37", sourceMessageId: null } });
+    await rpc("group.board.create", { groupId, title: "核对公开约定", instruction: "核对本群约定并报告" });
+    const receipt = await waitForMessage(groupId, m => m.kind === "result", 15_000);
+    expect(receipt?.meta?.status, JSON.stringify(receipt) + log.slice(-400)).toBe("completed");
+    expect(bodies[0].messages.map(m => m.content).join("")).toContain("任务板约定 v37");
+    expect(bodies[0].tools.map(t => t.function.name)).toContain("group_readSource");
+    expect(bodies[1].messages.filter(m => m.role === "tool").map(m => m.content).join("")).toContain("任务板约定 v37");
+    expect(await rpc("group.board.list", { groupId })).toMatchObject([{ status: "completed", output: "已核对交接约定" }]);
+    expect(await rpc("group.handoff.read", { groupId })).toMatchObject({ revision: 1,
+      receipts: [{ taskId: receipt.taskId, messageId: receipt.id, botId: bot.id, status: "completed" }] });
   } finally {
     if (engine.exitCode === null && engine.signalCode === null) {
       const exit = once(engine, "exit");
