@@ -903,7 +903,7 @@ export const en: Record<string, string> = {
   "connection.remoteRevokeConfirm": "Confirm revoke",
   "connection.remoteScope": "Sync scope",
   "connection.remoteAllowDispatch": "Allow dispatching tasks",
-  "connection.remoteAllowDispatchDesc": "When off the remote side can only watch: no new task, follow-up or chat",
+  "connection.remoteAllowDispatchDesc": "Remote devices can create and edit tasks, send follow-ups and chats, upload files, transcribe speech, and apply or discard worktree changes. Reviews, approvals and terminal access have separate controls.",
   "connection.remoteAllowApprovals": "Allow handling approvals",
   "connection.remoteAllowApprovalsDesc": "When off approvals and remote computer actions can only be handled on the desktop",
   "connection.remoteAllowBotReview": "Allow Bot reviews on mobile",

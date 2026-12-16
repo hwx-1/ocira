@@ -903,7 +903,7 @@ export const zh: Record<string, string> = {
   "connection.remoteRevokeConfirm": "确认撤销",
   "connection.remoteScope": "同步范围",
   "connection.remoteAllowDispatch": "允许下发任务",
-  "connection.remoteAllowDispatchDesc": "关闭后远端只能查看，不能新建任务 / 追问 / 对话",
+  "connection.remoteAllowDispatchDesc": "允许远端创建或修改任务、追问、发消息、上传附件、转写语音，以及应用或丢弃工作树改动。验收、审批和终端权限单独设置。",
   "connection.remoteAllowApprovals": "允许处理审批",
   "connection.remoteAllowApprovalsDesc": "关闭后审批和手机电脑操控只能在桌面端处理",
   "connection.remoteAllowBotReview": "允许手机验收 Bot 结果",
