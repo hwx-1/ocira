@@ -33,6 +33,8 @@ export interface PluginDiagnosticsExport {
     dagExtension: boolean;
     /** 经内核 dag 扩展实际分派的任务数；legacy 模式应保持为 0。 */
     dispatchedTasks: number;
+    loopExtension?: boolean;
+    dispatchedNodes?: number;
     error?: string;
     /** DeepSeek Harness「万物皆可插件」运行时拓扑摘要。 */
     harness?: {

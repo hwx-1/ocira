@@ -80,7 +80,7 @@ export type TimelineItem =
       seq: number;
     }
   | { kind: "vision"; key: string; summary: string; attachmentIds: string[]; seq: number }
-  | { kind: "finished"; key: string; status: string; error?: string; seq: number };
+  | { kind: "finished"; key: string; status: string; error?: string; receiptSummary?: string; seq: number };
 
 export interface TaskTimelineState {
   items: TimelineItem[];
@@ -532,14 +532,15 @@ export function applyTaskEvents(state: TaskTimelineState, events: RemoteDaemonEv
     if (type === "task.finished") {
       const status = readString(event.status) || "completed";
       const error = readString(event.error) || undefined;
+      const receiptSummary = readString(event.receiptSummary) || undefined;
       const round = readRound(event.round) ?? latestRound(current.items) ?? 1;
       const key = `finished:${round}`;
       const idx = current.items.findIndex((it) => it.kind === "finished" && it.key === key);
       if (idx >= 0) {
         const prev = current.items[idx] as Extract<TimelineItem, { kind: "finished" }>;
-        current.items[idx] = { ...prev, status, error, seq: hasSeq ? Math.max(prev.seq, seq) : prev.seq };
+        current.items[idx] = { ...prev, status, error, ...(receiptSummary && { receiptSummary }), seq: hasSeq ? Math.max(prev.seq, seq) : prev.seq };
       } else {
-        current.items.push({ kind: "finished", key, status, error, seq });
+        current.items.push({ kind: "finished", key, status, error, ...(receiptSummary && { receiptSummary }), seq });
       }
       current.finished = status;
       for (let i = 0; i < current.items.length; i += 1) {

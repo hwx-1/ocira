@@ -470,6 +470,9 @@ export function TaskThread(props: TaskThreadProps) {
             <div
               className={`${chatScrollColumn(narrowChat)} flex flex-col gap-6 px-5 pt-5 pb-10 transition-[max-width] duration-200`}
             >
+              {detail?.historyPruned && (
+                <div className="text-center text-xs text-fg-faint">早期执行记录已清理，以下为保留的记录。</div>
+              )}
               {visibleTurns.map((turn, idx) => (
                 <TurnSection
                   key={`${task.id}_${turn.key}`}
@@ -994,6 +997,10 @@ function TurnSection({
           <CircleCheck size={14} className="text-green" />
           <span>任务已完成{hasVisibleProcess ? "，展开上方过程可查看执行详情" : ""}</span>
         </div>
+      )}
+
+      {finishItem?.receiptSummary && (
+        <div className="select-text break-words text-[12px] tabular-nums text-fg-muted">{finishItem.receiptSummary}</div>
       )}
 
       {/* 代码变更入口：紧跟最终回答（当底部已有详细汇总卡时不重复显示 WorktreeRow） */}

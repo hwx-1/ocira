@@ -59,7 +59,7 @@ export function createCoreExtensionDeps(overrides: Partial<CoreExtensionDeps> = 
       request: async () => ({ approved: false, reason: "审批扩展尚未连接" })
     },
     loop: {
-      run: async () => { throw new Error("Agent loop 默认实现仍由 MultiExpertDagOrchestrator 承载，Task 17 切换"); }
+      run: async (input) => (await import("../orchestrator/agent-loop.js")).runAgentLoop(input)
     },
     dag: {
       executeTask: async () => { throw new Error("DAG 默认实现由 ws-server.orchestrator 注入"); }

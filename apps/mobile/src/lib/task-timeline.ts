@@ -187,7 +187,7 @@ export type TimelineItem =
       seq: number;
     }
   | { kind: "vision"; key: string; summary: string; attachmentIds: string[]; seq: number }
-  | { kind: "finished"; key: string; status: string; error?: string; seq: number }
+  | { kind: "finished"; key: string; status: string; error?: string; receiptSummary?: string; seq: number }
   | {
       kind: "status";
       key: string;
@@ -446,6 +446,7 @@ function applyEvent(
   if (type === "task.finished") {
     const status = readString(event.status) || "finished";
     const error = readOptionalNonEmptyString(event.error);
+    const receiptSummary = readOptionalNonEmptyString(event.receiptSummary);
     const round = readRound(event.round) ?? latestRound(state.items) ?? 1;
     const key = `finished:${round}`;
     const index = state.items.findIndex((item) => item.kind === "finished" && item.key === key);
@@ -455,10 +456,11 @@ function applyEvent(
         ...item,
         status,
         error,
+        ...(receiptSummary && { receiptSummary }),
         seq: nextItemSeq(item.seq, seq, hasSeq)
       };
     } else {
-      state.items.push({ kind: "finished", key, status, error, seq });
+      state.items.push({ kind: "finished", key, status, error, ...(receiptSummary && { receiptSummary }), seq });
     }
     state.finished = status;
     // 任务已到终局时不可能再处理人工决策；即使旧宿主漏发 expired，也不能保留可点击的“待批准”。

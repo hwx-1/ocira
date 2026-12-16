@@ -1,6 +1,6 @@
 import { createRequire } from "node:module";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { PluginProcessHost } from "../plugin-runtime/host.js";
 import { normalizeInject } from "../plugin-kernel/service.js";
 import { analyzeDshCompatibility, type DshPackageMetadata } from "./compat.js";
@@ -10,7 +10,7 @@ const childEntry = path.join(here, "child-entry.ts");
 
 function resolveTsxImport(): string {
   try {
-    return createRequire(import.meta.url).resolve("tsx");
+    return pathToFileURL(createRequire(import.meta.url).resolve("tsx")).href;
   } catch {
     throw new Error("当前打包环境未内置 tsx，暂不支持启动 TypeScript 版 DSH 插件子进程");
   }

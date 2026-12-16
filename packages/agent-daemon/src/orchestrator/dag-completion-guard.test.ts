@@ -32,6 +32,40 @@ afterEach(async () => { await Promise.all(tempDirs.splice(0).map((dir) => fs.rm(
 beforeEach(() => { state.stream.mockReset(); state.upsertDagNode.mockReset(); });
 
 describe("DAG 续跑与完成判定", () => {
+  it("DAG 只向每个节点派发一次循环，依赖仅收到前一节点的交付", async () => {
+    const controller = new AbortController();
+    const dispatched: string[] = [];
+    const orchestrator = new MultiExpertDagOrchestrator({
+      broadcast: vi.fn(), getAllSystemTools: () => ({}) as never,
+      runAgentLoop: async ({ taskId, node, prompt, signal, modelSelection }) => {
+        expect(taskId).toBe("scoped");
+        expect(signal).toBe(controller.signal);
+        expect(modelSelection).toEqual(selected);
+        if (node.id === "next") expect(prompt).toContain("已核对来源");
+        dispatched.push(node.id);
+        const finalText = node.id === "source" ? "已核对来源，结果如下。" : "最终交付内容。";
+        return { fullOutput: finalText, finalText, continuedBody: "", finishReason: "stop" };
+      }
+    });
+    vi.spyOn(orchestrator, "planDag").mockResolvedValue({ goalSummary: "test", nodes: [
+      { ...node, id: "next", dependsOn: ["source"] }, { ...node, id: "source" }
+    ] } as never);
+    await orchestrator.executeTask("scoped", "需求", "/tmp", "coder", selected, controller.signal);
+    expect(dispatched).toEqual(["source", "next"]);
+    expect(state.stream).not.toHaveBeenCalled();
+  });
+
+  it.each(["interrupted", "error", "other", "custom", undefined])("循环结束原因 %s 不能放行依赖或触发二次执行", async finishReason => {
+    const runAgentLoop = vi.fn(async () => ({ fullOutput: "半段", finalText: "半段", continuedBody: "", finishReason }));
+    const orchestrator = new MultiExpertDagOrchestrator({ broadcast: vi.fn(), getAllSystemTools: () => ({}) as never, runAgentLoop });
+    vi.spyOn(orchestrator, "planDag").mockResolvedValue({ goalSummary: "test", nodes: [
+      node, { ...node, id: "next", dependsOn: [node.id] }
+    ] } as never);
+    await expect(orchestrator.executeTask("t", "需求", "/tmp", "coder", selected)).rejects.toThrow();
+    expect(runAgentLoop).toHaveBeenCalledOnce();
+    expect(state.stream).not.toHaveBeenCalled();
+  });
+
   it("工具步数耗尽后保留工具调用及结果、带工具继续，而不是用无工具摘要冒充完成", async () => {
     state.stream.mockImplementationOnce(() => streamOf([
       { type: "text-delta", textDelta: "我先查看代码。" },

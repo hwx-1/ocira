@@ -294,6 +294,19 @@ export class DaemonDatabase {
       );
       CREATE UNIQUE INDEX IF NOT EXISTS idx_live_attempt ON task_attempts(task_id) WHERE status = 'running';
       CREATE INDEX IF NOT EXISTS idx_attempt_history ON task_attempts(task_id, round);
+      CREATE TABLE IF NOT EXISTS task_checkpoints (
+        task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+        round INTEGER NOT NULL,
+        attempt_id TEXT NOT NULL UNIQUE REFERENCES task_attempts(id) ON DELETE CASCADE,
+        scope TEXT NOT NULL,
+        total INTEGER NOT NULL DEFAULT 0,
+        completed INTEGER NOT NULL DEFAULT 0,
+        failed INTEGER NOT NULL DEFAULT 0,
+        verified INTEGER NOT NULL DEFAULT 0,
+        possible_changes INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY(task_id, round)
+      );
       CREATE TABLE IF NOT EXISTS worktree_applications (
         task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
         operation_id TEXT NOT NULL UNIQUE,
@@ -1402,6 +1415,7 @@ export class DaemonDatabase {
         .run(round, prompt ?? null, Date.now(), id);
       if (!changed.changes) throw new Error("任务状态已变化，请刷新后再编辑");
       this.db.prepare("DELETE FROM task_rounds WHERE task_id = ? AND round >= ?").run(id, round);
+      this.db.prepare("DELETE FROM task_checkpoints WHERE task_id = ? AND round >= ?").run(id, round);
       // Editing chat must never erase proof of an already executed Git operation.
       if (this.db.prepare("SELECT 1 FROM task_attempts WHERE task_id = ? AND status = 'running' AND intent IS NOT NULL").get(id)) {
         throw new Error("任务结算尚未完成，请先核对结果");

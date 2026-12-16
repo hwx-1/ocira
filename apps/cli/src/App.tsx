@@ -111,6 +111,9 @@ export function App({ wsUrl, workspace, isolation, initialPrompt }: AppProps) {
         setApprovals((prev) => prev.filter((a) => a.approvalId !== ev.approvalId));
       } else if (ev.type === "task.finished") {
         setApprovals((prev) => prev.filter((a) => a.taskId !== ev.taskId));
+        if (ev.taskId === lastTaskIdRef.current && ev.receiptSummary) {
+          setStreamLog((prev) => (prev + `\n${ev.receiptSummary}\n`).slice(-6000));
+        }
         if (ev.taskId === lastTaskIdRef.current && ev.error) {
           setStreamLog((prev) => (prev + `\n⚠️ ${ev.error}\n`).slice(-6000));
         }

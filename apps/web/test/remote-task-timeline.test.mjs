@@ -2,6 +2,14 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { applyTaskEvents, createEmptyTimeline } from "../src/lib/remote-task-timeline.ts";
 
+test("keeps the checkpoint receipt attached to its round", () => {
+  const receiptSummary = "检查通过 2/2 · 任务分支 a1f5bee9";
+  const ev = { type: "task.finished", taskId: "t", round: 1, seq: 5, status: "completed", receiptSummary };
+  const replay = applyTaskEvents(createEmptyTimeline(), [ev, ev]);
+  assert.equal(replay.items.length, 1);
+  assert.equal(replay.items[0].receiptSummary, receiptSummary);
+});
+
 test("keeps the final failure reason even if the model produced a result", () => {
   const error = "工作树自动提交失败";
   const replay = applyTaskEvents(createEmptyTimeline(), [

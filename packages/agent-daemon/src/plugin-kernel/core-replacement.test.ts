@@ -49,7 +49,10 @@ describe("Task 12 核心扩展替换", () => {
         broadcast: (event) => { calls.push(`transport:${String(event.type)}`); }
       },
       loop: {
-        run: async ({ taskId }) => { calls.push(`loop:${taskId}`); return { finished: true }; }
+        run: async ({ taskId }) => {
+          calls.push(`loop:${taskId}`);
+          return { fullOutput: "ok", finalText: "ok", continuedBody: "", finishReason: "stop" };
+        }
       }
     };
     const shadow = await createShadowCoreKernel(overrides);
@@ -67,7 +70,13 @@ describe("Task 12 核心扩展替换", () => {
       await dag.executeTask("task-1", "prompt", "/tmp");
       await scheduler.sync?.();
       transport.broadcast({ type: "test.event" });
-      await loop.run({ taskId: "task-1", prompt: "prompt" });
+      const result = await loop.run({
+        taskId: "task-1", prompt: "prompt", round: 1, node: { id: "only", title: "one" },
+        expert: { id: "demo", modelPreference: { tier: "coding", temperature: 0.2 } },
+        workspaceRoot: ".", systemPrompt: "", tools: {}, allowWrite: false,
+        broadcast() {}, progress() {}
+      });
+      expect(result.finalText).toBe("ok");
 
       expect(calls).toEqual([
         "storage",

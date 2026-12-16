@@ -613,6 +613,10 @@ function TurnSection({
         </div>
       )}
 
+      {finishItem?.receiptSummary && (
+        <div className="break-words text-xs tabular-nums text-muted-foreground">{finishItem.receiptSummary}</div>
+      )}
+
       {turnStatus === "waiting_input" ? (
         <div className="text-center text-xs text-muted-foreground">{isLastTurn ? "等待你的回答" : "已提出问题"}</div>
       ) : finishItem && (!finalResult || finishItem.status !== "completed") && (

@@ -15,6 +15,27 @@ export interface TaskCheckReceipt {
   jobId?: string;
 }
 
+/** Task-local progress and references only. Excludes prompts, tool output, commands and permissions. */
+export interface TaskCheckpoint {
+  taskId: string;
+  attemptId: string;
+  round: number;
+  status: TaskSummary["status"];
+  updatedAt: number;
+  total: number;
+  completed: number;
+  failed: number;
+  verified: number;
+  possibleChanges: boolean;
+  totalChecks: number;
+  passedChecks: number;
+  delivery?: "task_branch" | "workspace" | "draft" | "applied";
+  baseRef?: string;
+  commitSha?: string;
+  operationId?: string;
+  ownerBotId?: string;
+}
+
 export const RpcRequestSchema = z.object({
   jsonrpc: z.literal("2.0"),
   id: z.union([z.string(), z.number()]),
@@ -496,6 +517,8 @@ export type DaemonEvent = (
       attemptId?: string;
       evidence?: "executor" | "user_review";
       checks?: TaskCheckReceipt[];
+      checkpoint?: TaskCheckpoint;
+      receiptSummary?: string;
       operationId?: string;
       delivery?: "task_branch" | "workspace" | "draft";
       commitSha?: string;
@@ -958,6 +981,7 @@ export interface TaskEventRecord {
 /** Optional metadata is backwards-compatible with servers returning just events. */
 export interface TaskEventsResult {
   events: TaskEventRecord[];
+  checkpoint?: TaskCheckpoint;
   hasMore?: boolean;
   nextSinceSeq?: number;
   historyPruned?: boolean;
