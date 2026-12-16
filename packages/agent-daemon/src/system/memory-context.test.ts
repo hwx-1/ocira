@@ -46,6 +46,7 @@ describe("local memory context", () => {
     const rows = [
       fact({ id: "p", scope: "project", projectPath, content: "selected project" }),
       fact({ id: "pp", scope: "project", projectPath: join(projectPath, "child"), content: "not ancestor" }),
+      fact({ id: "sibling", scope: "project", projectPath: resolve("other", "dir"), content: "same name elsewhere" }),
       fact({ id: "b", scope: "bot", botId: "bot1", content: "selected bot" }),
       fact({ id: "bb", scope: "bot", botId: "bot2", content: "not other bot" }),
     ];
@@ -53,6 +54,17 @@ describe("local memory context", () => {
       global: [], project: [{ id: "p" }], bot: [{ id: "b" }]
     });
     expect(rankMemoryContext(rows)).toEqual({ global: [], project: [], bot: [] });
+  });
+
+  it("keeps identically named projects on different roots separate", () => {
+    const [first, second] = process.platform === "win32"
+      ? [resolve("C:/projects/dir"), resolve("D:/projects/dir")]
+      : [resolve("/first/projects/dir"), resolve("/second/projects/dir")];
+    const rows = [first, second].map((projectPath, index) =>
+      fact({ id: String(index), scope: "project", projectPath, pinned: true, content: "rule " + index })
+    );
+    expect(rankMemoryContext(rows, { projectPath: first }).project.map(row => row.id)).toEqual(["0"]);
+    expect(rankMemoryContext(rows, { projectPath: second }).project.map(row => row.id)).toEqual(["1"]);
   });
 
   it("group-visible projection can read only the exact project, even with pinned private candidates", () => {
