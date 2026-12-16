@@ -146,6 +146,8 @@ export const en: Record<string, string> = {
   "general.permission.fullAccessWarn": "Full access lifts file and network limits; the risk of data loss and leakage rises significantly.",
   "general.permission.fullAccessConfirm": "Confirm full access",
   "general.allowNetwork": "Allow network",
+  "general.autoSaveChatAssets": "Automatically save chat assets",
+  "general.autoSaveChatAssetsDesc": "Save images and other assets from project and group chats directly to myagent-assets/ in the original project, outside task worktrees. Saving pauses in read-only mode.",
   "general.allowNetworkDesc": "When off, commands cannot reach the network (keep it on for installs and builds)",
   "general.defaultIsolation": "Default isolation",
   "general.defaultIsolation.worktree": "Worktree isolation",

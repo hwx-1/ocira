@@ -146,6 +146,8 @@ export const zh: Record<string, string> = {
   "general.permission.fullAccessWarn": "完全访问会放开文件与网络限制，数据丢失与泄露风险显著上升。",
   "general.permission.fullAccessConfirm": "确认开启完全访问",
   "general.allowNetwork": "允许联网",
+  "general.autoSaveChatAssets": "自动保存聊天素材",
+  "general.autoSaveChatAssetsDesc": "把项目对话和群聊中生成的图片等素材直接写入原项目的 myagent-assets/ 目录。工作树不隔离这些文件。只读模式下暂停保存。",
   "general.allowNetworkDesc": "关闭后命令执行时禁止访问网络（安装依赖、构建需要联网时请保持开启）",
   "general.defaultIsolation": "默认隔离",
   "general.defaultIsolation.worktree": "工作树隔离",

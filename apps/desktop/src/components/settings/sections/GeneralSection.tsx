@@ -135,6 +135,14 @@ export function GeneralSection() {
             onChange={(allowNetwork) => void write.run(() => daemon.update({ sandbox: { allowNetwork } }))}
           />
         </Row>
+        <Row label={t("general.autoSaveChatAssets")} desc={t("general.autoSaveChatAssetsDesc")}>
+          <Switch
+            label={t("general.autoSaveChatAssets")}
+            checked={sandbox.autoSaveChatAssets === true}
+            disabled={write.blocked || armedFullAccess || (sandbox.mode === "read-only" && !sandbox.autoSaveChatAssets)}
+            onChange={(autoSaveChatAssets) => void write.run(() => daemon.update({ sandbox: { autoSaveChatAssets } }))}
+          />
+        </Row>
         {sandbox.mode === "full-access" && (
           <Note tone="warn">
             <span className="inline-flex items-center gap-1">

@@ -1,12 +1,13 @@
 import fs from "node:fs";
 import path from "node:path";
+import type { EngineSettings } from "@myagent/protocol-sdk";
 
 /**
  * AI 生成素材「落盘」：
  * 对话（普通对话 / Bot 对话）与群聊讨论是纯文本流，模型没有文件工具，
  * 于是经常只回一句「已生成 logo.svg」而磁盘上什么都没有。
  * 这里把回复里内联的素材内容（SVG 代码块、base64 / data URL 等）确定性提取出来，
- * 写进项目目录 myagent-assets/，并在消息里附上真实的项目相对路径，保证「说的」就是「有的」。
+ * 用户开启自动保存后才写进项目目录 myagent-assets/，并在消息里附上真实的项目相对路径，保证「说的」就是「有的」。
  */
 
 /** 生成素材落盘目录（相对项目根目录，可见、可直接在文件面板打开） */
@@ -377,38 +378,10 @@ function assetToBuffer(asset: ExtractedGeneratedAsset): Buffer | undefined {
   return undefined;
 }
 
-/**
- * 让落盘目录不被误提交：项目是 git 仓库、根目录已有 .gitignore 时追加一行 `myagent-assets/`。
- * 不新建 .gitignore（避免在用户目录里凭空造文件），也不改动已有条目。
- */
-export function ensureAssetDirIgnored(projectPath: string, dirName: string = GENERATED_ASSET_DIR): boolean {
-  const root = String(projectPath ?? "").trim();
-  if (!root || !/^[A-Za-z0-9._-]+$/.test(dirName) || dirName === "." || dirName === "..") return false;
-  const ignoreFile = path.join(root, ".gitignore");
-  try {
-    if (!fs.existsSync(path.join(root, ".git"))) return false;
-    if (!fs.existsSync(ignoreFile)) return false;
-    const current = fs.readFileSync(ignoreFile, "utf8");
-    const entry = `${dirName}/`;
-    const patterns = new Set([entry, dirName, `/${entry}`, `/${dirName}`]);
-    const already = current
-      .split(/\r?\n/)
-      .map((line) => line.trim())
-      .some((line) => patterns.has(line));
-    if (already) return false;
-    const prefix = current.length === 0 || current.endsWith("\n") ? "" : "\n";
-    fs.writeFileSync(
-      ignoreFile,
-      `${current}${prefix}\n# AI 对话生成的素材（自动落盘目录，不入库）\n${entry}\n`,
-      "utf8"
-    );
-    return true;
-  } catch {
-    return false;
-  }
+export function canSaveChatAssets(sandbox?: EngineSettings["sandbox"]): boolean {
+  return sandbox?.autoSaveChatAssets === true && (sandbox.mode === "workspace-write" || sandbox.mode === "full-access");
 }
 
-/** 把提取出的素材真实写入项目目录（同内容复用、异内容自动改名，避免覆盖用户文件） */
 export function persistGeneratedAssets(options: {
   projectPath?: string | null;
   assets: ExtractedGeneratedAsset[];
@@ -428,6 +401,8 @@ export function persistGeneratedAssets(options: {
   const absDir = path.join(root, dirName);
   try {
     fs.mkdirSync(absDir, { recursive: true });
+    // 不跟随已有的目录链接或 Windows 联接点写入其他位置。
+    if (!fs.lstatSync(absDir).isDirectory()) return [];
   } catch {
     return [];
   }
@@ -442,32 +417,25 @@ export function persistGeneratedAssets(options: {
     const stem = path.basename(baseName, path.extname(baseName));
     const ext = path.extname(baseName);
 
-    let finalName = baseName;
-    let absPath = path.join(absDir, finalName);
-    let reused = false;
-    for (let attempt = 2; attempt <= 50; attempt += 1) {
-      if (!fs.existsSync(absPath)) break;
-      let existing: Buffer | undefined;
+    let finalName: string | undefined;
+    for (let attempt = 1; attempt <= 50; attempt++) {
+      const candidate = attempt === 1 ? baseName : `${stem}-${attempt}${ext}`;
+      const absPath = path.join(absDir, candidate);
       try {
-        existing = fs.readFileSync(absPath);
-      } catch {
-        existing = undefined;
+        fs.writeFileSync(absPath, buffer, { flag: "wx" });
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST") break;
+        try {
+          const existing = fs.lstatSync(absPath);
+          if (!existing.isFile() || existing.size !== buffer.length || !fs.readFileSync(absPath).equals(buffer)) continue;
+        } catch {
+          continue;
+        }
       }
-      if (existing && existing.equals(buffer)) {
-        reused = true;
-        break;
-      }
-      finalName = `${stem}-${attempt}${ext}`;
-      absPath = path.join(absDir, finalName);
+      finalName = candidate;
+      break;
     }
-
-    if (!reused) {
-      try {
-        fs.writeFileSync(absPath, buffer);
-      } catch {
-        continue;
-      }
-    }
+    if (!finalName) continue;
     persisted.push({
       path: `${dirName}/${finalName}`,
       name: finalName,
@@ -477,8 +445,6 @@ export function persistGeneratedAssets(options: {
       ...(asset.source ? { source: asset.source } : {})
     });
   }
-  // 素材真的落盘了才顺手把目录加进项目 .gitignore，避免污染用户的 git 变更
-  if (persisted.length > 0) ensureAssetDirIgnored(root, dirName);
   return persisted;
 }
 
@@ -501,10 +467,12 @@ function escapeRegExp(value: string): string {
  */
 export function ingestGeneratedAssets(options: {
   text: string;
+  sandbox?: EngineSettings["sandbox"];
   projectPath?: string | null;
   dirName?: string;
 }): { text: string; assets: PersistedGeneratedAsset[]; dropped: number } {
   const raw = String(options.text ?? "");
+  if (!canSaveChatAssets(options.sandbox)) return { text: raw, assets: [], dropped: 0 };
   const extracted = extractGeneratedAssets(raw);
   if (extracted.length === 0) return { text: raw, assets: [], dropped: 0 };
   const persisted = persistGeneratedAssets({
