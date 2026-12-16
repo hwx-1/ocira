@@ -1,3 +1,5 @@
+import { PromptTextarea } from "./PromptTextarea";
+import { groupPrediction } from "../lib/prompt-prediction";
 import { DecisionCard } from "./visual/DecisionCard";
 import { ComputerApproval, ComputerUseMiniWindow, ComputerUseRecap, formatActionLabel } from "./visual/ComputerUseMiniWindow";
 import React, { useEffect, useMemo, useRef, useState } from "react";
@@ -7,6 +9,7 @@ import {
   Check,
   ChevronDown,
   Cpu,
+  FileText,
   LayoutGrid,
   ListChecks,
   Loader2,
@@ -42,6 +45,7 @@ import { GeneratedAssetCards } from "./thread/GeneratedAssetCards";
 import { parseGeneratedAssets } from "../lib/generated-assets";
 import { ReplyProgressRow } from "./thread/ReplyProgressRow";
 import { GroupBotPrivateChat } from "./group/GroupBotPrivateChat";
+import { GroupHandoffDialog } from "./group/GroupHandoffDialog";
 import { GroupTeamOverview } from "./group/GroupTeamOverview";
 import { deriveTeamProgress } from "../lib/group-team-progress";
 import { GroupBatchSplit } from "./group/GroupBatchSplit";
@@ -269,6 +273,7 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
   const [openedPrivateBots, setOpenedPrivateBots] = useState<string[]>([]);
   const workspaceCloseRef = useRef<HTMLButtonElement>(null);
   const workspaceReturnFocus = useRef<HTMLElement | null>(null);
+  const [handoff, setHandoff] = useState<{ groupId: string; initial?: GroupMessageView }>();
   const [membersOpen, setMembersOpen] = useState(false);
   const [renaming, setRenaming] = useState(false);
   const [renameDraft, setRenameDraft] = useState("");
@@ -437,6 +442,7 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
   }, [collab.groups, activeId]);
 
   useEffect(() => {
+    setHandoff(undefined);
     setReplyTo(null);
     setRenaming(false);
     setSendError(null);
@@ -714,6 +720,8 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
                   {msgMode === "chat" ? "讨论" : msgMode === "board" ? "认领" : "派活"}
                 </span>
               )}
+              <button type="button" className={ICON_BTN + " opacity-0 group-hover:opacity-100 focus-visible:opacity-100"}
+                title="提炼为群交接" aria-label="提炼为群交接" onClick={() => setHandoff({ groupId: m.groupId, initial: m })}><FileText size={12} /></button>
               <span>{relativeTime(m.createdAt)}</span>
             </div>
           </div>
@@ -1171,6 +1179,11 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
                   </button>
                 </div>
 
+                <button type="button" className={ICON_BTN} aria-label="群交接" title="群交接" disabled={disabled}
+                  onClick={() => setHandoff({ groupId: active.id })}><FileText size={15} /></button>
+                {handoff?.groupId === active.id && <GroupHandoffDialog key={active.id} groupId={active.id} bots={botOf}
+                  messages={messages} initial={handoff.initial} onClose={() => setHandoff(undefined)} />}
+
                 {groupWorkers.length > 0 && (
                   <div className="relative shrink-0" ref={workersMenuRef}>
                     <button
@@ -1248,7 +1261,7 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
                   className="flex h-[26px] w-[26px] shrink-0 items-center justify-center rounded-md text-fg-muted hover:bg-hover hover:text-red"
                   title="删除群聊（不删除机器人与任务）"
                   onClick={() => {
-                    if (!window.confirm(`确定删除群聊「${active.name}」吗？群消息和群内单聊会删除，Bot 与历史任务会保留。`)) return;
+                    if (!window.confirm(`确定删除群聊「${active.name}」吗？群消息、群交接和群内单聊会删除，Bot 与历史任务会保留。`)) return;
                     const deletingId = active.id;
                     void collab.deleteGroup(deletingId)
                       .then(() => setActiveId((current) => current === deletingId ? null : current))
@@ -1441,8 +1454,13 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
                     </div>
                   )}
 
-                  <textarea
-                    ref={textareaRef}
+                  <PromptTextarea
+                    fieldRef={textareaRef}
+                    prediction={prefs.showSuggestedPrompts && sendMode === "chat" && !replyTo && !mentionQuery &&
+                      !skillTrigger && !turnSkillIds.length && !streamingList.length && !activeWorkers.length &&
+                      !statuses.some(row => ["running", "queued", "awaiting_approval", "waiting_input"].includes(row.status))
+                        ? groupPrediction(active.id, messages.at(-1)) : null}
+                    onAccept={(prompt) => { setText(prompt); setCursorPos(prompt.length); }}
                     rows={2}
                     className="max-h-[200px] w-full resize-none oc-field-inner px-1 py-0.5 text-[13px] leading-[1.6] text-fg placeholder:text-fg-faint disabled:opacity-50"
                     placeholder={

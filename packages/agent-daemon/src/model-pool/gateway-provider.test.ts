@@ -58,6 +58,7 @@ vi.mock("../system/cloud-session.js", () => ({
   cloudSession: { status: () => ({ linked: false, cloudUrl: "" }), getCloudUrl: () => "", getAccessToken: async () => undefined }
 }));
 
+import * as cli from "./local-cli-runner.js";
 import { ModelPoolGateway, sanitizeModelToolNames } from "./gateway.js";
 
 const providerId = state.providerModel.logicalModelId;
@@ -106,6 +107,127 @@ describe("模型池：第三方 Provider 路由", () => {
         textStream: (async function* () { throw error; })()
       };
     });
+  });
+
+  it("同一份交接经失败切换重新按实际 Provider 窗口装配，不继承另一模型的删减", async () => {
+    const gateway = new ModelPoolGateway();
+    const core = '<ocira-group-handoff>{"group":"g","decision":"冻结接口"}</ocira-group-handoff>';
+    const history = Array.from({ length: 12 }, (_, i) => ({ role: i % 2 ? "assistant" as const : "user" as const, content: "较长对话".repeat(100) }));
+    const messages = [...history, { role: "user" as const, content: "我的当轮输入" }];
+    const detail = "补充材料".repeat(400);
+    state.routable.mockImplementation(() => [{ ...state.providerModel, contextWindow: 32000 }]);
+    state.generate.mockImplementation(async (_id, _params, onEvent) => {
+      onEvent({ type: "text-delta", text: "接手" }); onEvent({ type: "finish", finishReason: "stop" });
+      return { providerId: "plugin-provider" };
+    });
+    gateway.registerLogicalModel({ id: "first", displayName: "small", capabilities: ["coding"], contextWindow: 2048, fallbackIds: [] });
+    gateway.registerEndpoint({ endpointId: "small", logicalModelId: "first", providerType: "openai-compatible", actualModelName: "small",
+      apiKey: "fixture", weight: 10, enabled: true, circuitOpenUntil: 0, consecutiveFailures: 0 });
+    const stream = gateway.streamWithFallback({ traceId: "t", expertId: "bot", endpointId: "small", preferredModelId: "first", strict: false,
+      system: "role", groupHandoff: { core, historyLength: 12, details: [detail] }, messages, contextOwner: ["group", "g", "bot"] });
+    expect(await collect(stream)).toEqual({ text: "接手", error: undefined });
+    const first = state.streamText.mock.calls[0][0];
+    expect(first.system).toContain(core);
+    expect(first.system).not.toContain(detail);
+    expect(first.messages.length).toBeLessThan(messages.length);
+    expect(first.messages.at(-1).content).toBe("我的当轮输入");
+    const next = state.generate.mock.calls[0][1];
+    expect(next.system).toContain(core);
+    expect(next.system).toContain(detail);
+    expect(next.messages).toEqual(messages);
+    expect(messages).toHaveLength(13);
+    expect(state.generateText).not.toHaveBeenCalled();
+  });
+
+  it("最小窗口装不下必选交接时，strict 失败且零出站；Auto 跳过该通道，不计熔断", async () => {
+    const gateway = new ModelPoolGateway();
+    gateway.registerLogicalModel({ id: "small", displayName: "small", capabilities: ["coding"], contextWindow: 1024, fallbackIds: [] });
+    gateway.registerEndpoint({ endpointId: "small", logicalModelId: "small", providerType: "openai-compatible", actualModelName: "small",
+      apiKey: "test", weight: 1, enabled: true, circuitOpenUntil: 0, consecutiveFailures: 0 });
+    const core = "不可截断".repeat(300);
+    const params = { traceId: "t", expertId: "e", endpointId: "small", preferredModelId: "small", system: "角色",
+      prompt: "原始请求", groupHandoff: {core} };
+    const strict = gateway.streamWithFallback({ ...params, strict: true });
+    expect(String((await collect(strict)).error)).toContain("未截断");
+    await expect(strict.usage).rejects.toThrow(/未截断/);
+    expect(state.generate).not.toHaveBeenCalled();
+    expect(state.streamText).not.toHaveBeenCalled();
+    state.generate.mockImplementation(async (_id, _params, onEvent) => {
+      onEvent({ type: "text-delta", text: "成功" }); onEvent({ type: "finish", finishReason: "stop" });
+      return { providerId: "plugin-provider" };
+    });
+    expect((await collect(gateway.streamWithFallback({ ...params, strict: false }))).text).toBe("成功");
+    expect(state.generate.mock.calls[0][1].system).toContain(core);
+    expect(gateway.getSnapshot().endpoints.find(ep => ep.endpointId === "small")?.consecutiveFailures).toBe(0);
+    expect(state.streamText).not.toHaveBeenCalled();
+  });
+
+  it("结构化规划也保留交接，未知窗口提供保守上限，不把 schema 当作可裁剪历史", async () => {
+    const gateway = new ModelPoolGateway();
+    state.generate.mockImplementation(async (_id, _params, onEvent) => {
+      onEvent({ type: "text-delta", text: '{"ok":true}' }); onEvent({ type: "finish", finishReason: "stop" });
+      return { providerId: "plugin-provider" };
+    });
+    const params = {traceId: "t", expertId: "e", endpointId: providerId, preferredModelId: providerId, strict: true,
+      system: "role", prompt: "任务", schema: z.object({ ok: z.boolean() })};
+    await gateway.generateStructuredWithFallback({ ...params, groupHandoff: {core:"交接 v4", details:["细节".repeat(5000)]} });
+    expect(state.generate.mock.calls[0][1].system).toBe("role\n\n交接 v4");
+    expect(state.generate.mock.calls[0][1].messages[0].content).toContain("JSON Schema");
+    await expect(gateway.generateStructuredWithFallback({ ...params, groupHandoff: {core:"交接".repeat(5000)} })).rejects.toThrow(/未截断/);
+    expect(state.generate).toHaveBeenCalledTimes(1);
+  });
+
+  it("原生 CLI 强制无痕携带本轮完整交接，拒绝先前会话；超限时不会启动可写进程", async () => {
+    const gateway = new ModelPoolGateway();
+    const core = "<ocira-group-handoff>交接 V7</ocira-group-handoff>";
+    gateway.registerLogicalModel({ id: "codex-test", displayName: "Codex", capabilities: ["coding"], contextWindow: 2048, fallbackIds: [] });
+    gateway.registerEndpoint({ endpointId: "codex-ep", logicalModelId: "codex-test", providerType: "local-cli", actualModelName: "mock",
+      apiKey: "", weight: 1, enabled: true, circuitOpenUntil: 0, consecutiveFailures: 0, extraConfig: { cliKind: "codex", cliPath: "/fixture/codex" } });
+    const run = vi.spyOn(cli, "runLocalCliStream").mockImplementation(() => ({
+      textStream: (async function* () { yield "完成"; })(),
+      usage: Promise.resolve({promptTokens: 50, completionTokens: 2})
+    }));
+    try {
+      const getCliSessionId = vi.fn(() => "old-session");
+      const params = { traceId: "t", expertId: "bot", endpointId: "codex-ep", preferredModelId: "codex-test", strict: true,
+        system: "角色", prompt: "请继续", ephemeral: false, ociraSessionId: "old", getCliSessionId, allowWrite: true, cwd: "/fixture" };
+      const response = await collect(gateway.streamWithFallback({ ...params, groupHandoff: {core} }));
+      expect(response.text).toBe("完成");
+      expect(getCliSessionId).not.toHaveBeenCalled();
+      const command = cli.buildLocalCliCommand(run.mock.calls[0][0]);
+      expect(command.stdin).toContain(core);
+      expect(command.stdin).toContain("请继续");
+      expect(command.args).toContain("--ephemeral");
+      expect(command.args).not.toContain("resume");
+      const commit = vi.fn();
+      const rejected = await collect(gateway.streamWithFallback({ ...params, groupHandoff: {core: core.repeat(120)}, onCandidateCommit: commit }));
+      expect(String(rejected.error)).toContain("未截断");
+      expect(commit).not.toHaveBeenCalled();
+      expect(run).toHaveBeenCalledTimes(1);
+    } finally { run.mockRestore(); }
+  });
+
+  it("交接随轮次更新时摘要缓存必须隔离；失败候选不得改写调用者历史", async () => {
+    const gateway = new ModelPoolGateway();
+    gateway.registerLogicalModel({ id: "sdk", displayName: "sdk", capabilities: ["coding"], contextWindow: 10000, fallbackIds: [] });
+    gateway.registerEndpoint({ endpointId: "sdk", logicalModelId: "sdk", providerType: "openai-compatible", actualModelName: "mock",
+      apiKey: "fixture", weight: 1, enabled: true, circuitOpenUntil: 0, consecutiveFailures: 0 });
+    state.generateText.mockResolvedValue({ text: "历史摘要", finishReason: "stop", usage: {promptTokens: 1, completionTokens: 2} });
+    const messages = Array.from({ length: 11 }, (_, i) => ({role: i % 2 ? "assistant" as const : "user" as const, content: "文".repeat(800) }));
+    const before = JSON.stringify(messages);
+    const request = (core: string) => collect(gateway.streamWithFallback({
+      traceId: "task", expertId: "bot", endpointId: "sdk", preferredModelId: "sdk", strict: true,
+      contextOwner: ["group", "g", "a"], system: "系统", groupHandoff: {core}, messages
+    }));
+    expect((await request("v1")).error).toBeInstanceOf(Error);
+    expect(state.generateText).toHaveBeenCalledTimes(2);
+    expect(JSON.stringify(messages)).toBe(before);
+    await request("v1");
+    expect(state.generateText).toHaveBeenCalledTimes(2);
+    await request("v2");
+    expect(state.generateText).toHaveBeenCalledTimes(4);
+    expect(state.streamText.mock.calls[2][0].system).toBe("系统\n\nv2");
+    expect(JSON.stringify(messages)).toBe(before);
   });
 
   it("手动选择的 Provider 经统一 fullStream 输出，并以 provider 逻辑 ID 记录非云用量", async () => {

@@ -1,3 +1,4 @@
+import { groupHandoffSnapshot, groupWorkerScope } from "./group-handoff.js";
 import { randomUUID } from "node:crypto";
 import { tool, type CoreTool } from "ai";
 import { z } from "zod";
@@ -32,7 +33,7 @@ function clip(text: string, max: number): string {
   return text.length > max ? `${text.slice(0, max)}\n…（内容已截断）` : text;
 }
 
-/** 任务板提示词标记：任务板模式派发的任务靠它在执行期识别并开放认领 / 汇报工具 */
+/** 任务板提示词标记，仅用于显示和兼容旧版派发。新任务由后台记录派发模式。 */
 export const GROUP_BOARD_PROMPT_MARK = "【群任务板】";
 
 /** 任务板快照：拼进 Bot 的执行提示词，让模型知道有哪些活可以认领 */
@@ -62,6 +63,11 @@ export function buildGroupBoardPrompt(groupId: string): string {
 
 export function createGroupBoardTools(deps: GroupBoardDeps): Record<string, CoreTool> {
   const { taskId, groupId, botId, botName } = deps;
+  // A member can be removed between model steps; re-check at the actual tool call.
+  const authorized = () => {
+    const worker = daemonDb.getTask(taskId);
+    return worker?.status === "running" && worker.botId === botId && groupWorkerScope(worker)?.id === groupId;
+  };
 
   const post = (
     action: "published" | "claimed" | "progress" | "completed" | "failed" | "cancelled",
@@ -81,9 +87,10 @@ export function createGroupBoardTools(deps: GroupBoardDeps): Record<string, Core
 
   /** 当前执行任务已认领的任务板条目（report / complete 的默认目标） */
   const activeTask = (boardTaskId?: string): GroupBoardTaskRow | undefined => {
+    if (!authorized()) return;
     if (boardTaskId) {
       const task = daemonDb.getGroupBoardTask(boardTaskId);
-      return task && task.groupId === groupId && task.claimedByBotId === botId && task.status === "claimed" ? task : undefined;
+      return task && task.groupId === groupId && task.taskId === taskId && task.claimedByBotId === botId && task.status === "claimed" ? task : undefined;
     }
     const bound = daemonDb.findGroupBoardTaskByTaskId(taskId);
     return bound && bound.groupId === groupId && bound.claimedByBotId === botId && bound.status === "claimed" ? bound : undefined;
@@ -94,7 +101,7 @@ export function createGroupBoardTools(deps: GroupBoardDeps): Record<string, Core
       description: "查看本群任务板：全部任务的标题、状态、认领者与阶段性汇报。",
       parameters: z.object({}),
       execute: async () => ({
-        tasks: daemonDb.listGroupBoardTasks(groupId).map((task) => ({
+        tasks: (authorized() ? daemonDb.listGroupBoardTasks(groupId) : []).map((task) => ({
           id: task.id,
           title: task.title,
           status: task.status,
@@ -113,6 +120,9 @@ export function createGroupBoardTools(deps: GroupBoardDeps): Record<string, Core
         boardTaskId: z.string().optional().describe("可选：指定要认领的任务板条目 ID；留空自动认领最早一条")
       }),
       execute: async ({ boardTaskId }) => {
+        if (!authorized()) {
+          return { claimed: false, message: "当前任务没有本群的认领权限" };
+        }
         const existing = activeTask();
         if (existing) {
           return { claimed: false, message: `你已经认领了任务「${existing.title}」，请先完成或汇报`, boardTaskId: existing.id };
@@ -131,6 +141,9 @@ export function createGroupBoardTools(deps: GroupBoardDeps): Record<string, Core
           boardTaskId: claimed.id,
           title: claimed.title,
           instruction: claimed.instruction,
+          // A queued worker can claim after the planning snapshot. Re-read confirmed
+          // decisions and public receipt IDs here; no private history or raw logs.
+          groupHandoff: groupHandoffSnapshot(groupId).core,
           hint: "现在按指令执行；关键节点用 group.report 汇报，完成后用 group.completeTask 提交产出摘要"
         };
       }
@@ -184,6 +197,7 @@ export function createGroupBoardTools(deps: GroupBoardDeps): Record<string, Core
         instruction: z.string().min(1).max(8000).describe("自包含的执行指令与交付标准")
       }),
       execute: async ({ title, instruction }) => {
+        if (!authorized()) return { published: false, message: "当前任务没有本群的发布权限" };
         const created = daemonDb.createGroupBoardTask({
           id: `bt_${randomUUID().slice(0, 8)}`,
           groupId,

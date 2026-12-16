@@ -44,11 +44,23 @@ describe("群任务板：发布 → 各自认领 → 汇报 → 结算", () => {
     db.createGroupBoardTask({ id: "bt_a", groupId: GROUP_ID, title: "补齐鉴权单测", instruction: "为鉴权中间件补单测" });
     db.createGroupBoardTask({ id: "bt_b", groupId: GROUP_ID, title: "修复登录样式", instruction: "修复登录页按钮对比度" });
 
+    for (const n of [1, 2]) {
+      db.addGroupMember(GROUP_ID, "bot_" + n);
+      db.createTask({ id: "task_" + n, workspacePath: tempRoot, groupId: GROUP_ID, botId: "bot_" + n, prompt: "执行任务" });
+    }
     const first = toolsFor("bot_1", "task_1");
     const second = toolsFor("bot_2", "task_2");
 
+    const { editGroupHandoff } = await import("./group-handoff.js");
+    editGroupHandoff({ action: "save", groupId: GROUP_ID, revision: 0, confirmed: true,
+      entry: { kind: "contract", text: "归档接口使用 v3", sourceMessageId: null } });
     const claimedA = await first.call("group.claimTask", { boardTaskId: "bt_a" });
     expect(claimedA).toMatchObject({ claimed: true, title: "补齐鉴权单测" });
+
+    expect(claimedA.groupHandoff).toContain("归档接口使用 v3");
+    const duplicateWorker = toolsFor("bot_1", "another-task");
+    expect(await duplicateWorker.call("group.completeTask", { boardTaskId: "bt_a", output: "覆盖" })).toMatchObject({ finished: false });
+    expect(await duplicateWorker.call("group.report", { boardTaskId: "bt_a", phase: "伪", summary: "跨任务" })).toMatchObject({ recorded: false });
 
     // 同一任务已被认领：定向认领失败，自动认领会落到另一条
     const duplicated = await second.call("group.claimTask", { boardTaskId: "bt_a" });

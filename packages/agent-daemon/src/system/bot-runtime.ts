@@ -315,7 +315,8 @@ export class BotRuntime {
 
     try {
       const projectPath = this.resolveProject(bot, automation);
-      const groupContext = automation.group_id ? buildBotGroupContext(automation.group_id) : undefined;
+      // The model gateway budgets public history separately. Untrusted event turns receive no handoff.
+      const groupContext = automation.group_id ? buildBotGroupContext(automation.group_id, undefined, false) : undefined;
       const effectivePrompt = [
         loadBotPrompt(bot, { projectPath, groupContext, instruction: input.prompt || automation.prompt, externalEvent: input.externalEvent, includeMemory: false }),
         buildDirectives()

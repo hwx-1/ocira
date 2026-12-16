@@ -6,6 +6,7 @@
 
 import type { AttachmentInfo, ChatMessageView, NamedAgentRun, ReasoningEffort, CloudSyncStatus, ExpertConfig, TaskModelChoice, TaskModelOption } from "@myagent/protocol-sdk";
 import {
+  GroupHandoffEditSchema, type GroupHandoffView,
   buildLocalModelIds,
   TaskInputSchema,
   TaskInputKeySchema,
@@ -361,6 +362,7 @@ const groups: MockGroup[] = [
 ];
 let groupMsgSeq = 0;
 const groupMessages: MockGroupMessage[] = [];
+const handoffSheets = new Map<string, GroupHandoffView>();
 const groupTaskMap = new Map<string, { groupId: string; botId: string }>();
 const boardTasks: MockBoardTask[] = [];
 
@@ -2042,6 +2044,7 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
       const id = String(params.groupId ?? "");
       const idx = groups.findIndex((x) => x.id === id);
       if (idx >= 0) groups.splice(idx, 1);
+      handoffSheets.delete(id);
       for (let i = groupMessages.length - 1; i >= 0; i--) if (groupMessages[i].groupId === id) groupMessages.splice(i, 1);
       broadcast({ type: "group.updated", groupId: id });
       return { deleted: idx >= 0 };
@@ -2060,6 +2063,29 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
       g.memberIds = g.memberIds.filter((m) => m !== String(params.botId ?? ""));
       broadcast({ type: "group.updated", groupId: g.id });
       return { removed: true };
+    }
+    case "group.handoff.read":
+    case "group.handoff.edit": {
+      const groupId = String(params.groupId);
+      if (!groups.some(g => g.id === groupId)) throw new Error("群聊不存在");
+      const sheet = handoffSheets.get(groupId) ?? { groupId, revision: 0, entries: [], sources: [], receipts: [] };
+      const visible = groupMessages.filter(m => m.groupId === groupId && m.sender !== "system" && !m.meta?.incomplete && (m.kind === "result" || m.kind === "text"));
+      if (method === "group.handoff.edit") {
+        const edit = GroupHandoffEditSchema.parse(params);
+        if (edit.revision !== sheet.revision) throw new Error("群交接已更新，请刷新后核对再保存");
+        if (edit.action === "save" && edit.entry.sourceMessageId && !visible.some(m => m.id === edit.entry.sourceMessageId)) {
+          throw new Error("来源必须是本群公开消息");
+        }
+        sheet.entries = sheet.entries.filter(e => e.id !== edit.id);
+        if (edit.action === "save") sheet.entries.push({ ...edit.entry, id: edit.id ?? crypto.randomUUID(), updatedAt: Date.now() });
+        sheet.revision++;
+      }
+      const rows = visible.map(m => ({ messageId: m.id, taskId: m.taskId, botId: m.botId, createdAt: m.createdAt,
+        text: String(m.meta?.result || m.content), status: String(m.meta?.status || "") }));
+      sheet.sources = rows.filter(r => sheet.entries.some(e => e.sourceMessageId === r.messageId));
+      sheet.receipts = rows.filter(r => r.taskId).slice(-3).reverse();
+      handoffSheets.set(groupId, sheet);
+      return sheet;
     }
     case "group.messages": {
       const groupId = String(params.groupId ?? "");

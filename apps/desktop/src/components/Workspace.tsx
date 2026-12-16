@@ -15,6 +15,7 @@ import { DecisionContext } from "./visual/DecisionCard";
 import { ComputerUseContext, RemoteComputerApproval } from "./visual/ComputerUseMiniWindow";
 import { rewriteProgress } from "./editor/rewrite-progress";
 import { TaskThread } from "./TaskThread";
+import { taskPrediction } from "../lib/prompt-prediction";
 import { NewThread } from "./NewThread";
 import { BotChatView, ChatView } from "./ChatView";
 import { GroupChatView } from "./GroupChatView";
@@ -83,7 +84,7 @@ interface WorkspaceProps {
 
 /** 登录后的 Codex 式工作台：左侧任务线程 + 中央对话流（支持同任务续跑）+ 右侧变更面板 */
 export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
   const ws = useWorkspace(true);
   // 权限档位同时显示在 Composer；设置页复用同一份状态，避免两处各读一份
   const daemonSettings = useDaemonSettings(ws.connState === "open");
@@ -783,8 +784,14 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
     if (changesOpen) void refreshWorktreeDiff();
   }, [ws, selectedId, changesOpen, refreshWorktreeDiff]);
 
+  const prediction = useMemo(() =>
+    (selectedId && !selectedTask) || ws.approvals.some(a => a.taskId === selectedId)
+      ? null : taskPrediction(selectedTask, detail),
+    [selectedId, selectedTask, detail, ws.approvals, lang]);
+
   const composer = (
     <Composer
+      prediction={prediction}
       value={prompt}
       onChange={setPrompt}
       onSubmit={() => void handleSubmit()}
@@ -1072,7 +1079,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
           composer={composerBlock}
         />
       ) : (
-        <NewThread composer={composerBlock} onSuggestion={setPrompt} recentTask={recentUnfinishedTask} onResume={handleSelect} dockOpen={dockSplit} />
+        <NewThread composer={composerBlock} recentTask={recentUnfinishedTask} onResume={handleSelect} dockOpen={dockSplit} />
       )}
       </div>
 

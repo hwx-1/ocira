@@ -19,6 +19,7 @@ test.skipIf(process.platform === "win32")("Bot 首聊、重试、续聊与群聊
   fs.writeFileSync(binPath, `#!/usr/bin/env node
 const fs = require("node:fs");
 const prompt = fs.readFileSync(0, "utf8");
+if (prompt.includes("检查公开交接")) fs.writeFileSync("group-prompt.txt", prompt);
 const emit = data => console.log(JSON.stringify(data));
 if (!prompt || fs.existsSync("fail")) {
   emit({ type: "turn.failed", error: { message: "Local model unavailable" } });
@@ -197,6 +198,21 @@ if (!prompt || fs.existsSync("fail")) {
       logs.close();
     }
     fs.unlinkSync(failure);
+    // Exercise the same local RPC as the desktop, then inspect what reaches a real CLI boundary.
+    const source = (await rpc("group.messages", { groupId: group.id })).messages.find((m: any) => m.sender === "user");
+    const edit = { action: "save", groupId: group.id, revision: 0, confirmed: true,
+      entry: { kind: "contract", text: "接口采用 v42", sourceMessageId: source.id } };
+    const saved = await rpc("group.handoff.edit", edit);
+    expect(saved).toMatchObject({ revision: 1, sources: [{ text: "@all 收到请回答" }] });
+    expect(await rpc("group.handoff.read", { groupId: group.id })).toEqual(saved);
+    await expect(rpc("group.handoff.edit", edit)).rejects.toThrow("已更新");
+    await expect(rpc("group.handoff.edit", { ...edit, groupId: otherGroup.id })).rejects.toThrow("本群公开消息");
+    expect(await send("@Auto 检查公开交接")).toMatchObject([{ sender: "bot", botId: auto.id }]);
+    const prompt = fs.readFileSync(path.join(home, "group-prompt.txt"), "utf8");
+    expect(prompt.match(/接口采用 v42/g)).toHaveLength(1);
+    expect(prompt.match(/检查公开交接/g)).toHaveLength(1);
+    expect(prompt).not.toContain("这一条只在单聊里");
+
     // A transport timeout/retry must not fan out or recreate a model turn.
     const payload = { groupId: group.id, mode: "chat", content: "@Auto 仅发一次", requestId: "group-retry-1" };
     const firstSend = await rpc("group.send", payload);

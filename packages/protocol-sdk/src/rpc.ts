@@ -180,6 +180,8 @@ export const RpcRequestSchema = z.object({
     "group.removeMember",
     "group.send",
     "group.messages",
+    "group.handoff.read",
+    "group.handoff.edit",
     "group.members",
     "group.botChat.open",
     "group.board.list",

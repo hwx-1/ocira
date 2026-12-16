@@ -385,3 +385,50 @@ it("hands off only compact final output and actual receipts from direct dependen
     expect(handoff.length).toBeLessThan(2300);
   } finally { swarm.destroyAll(); }
 });
+
+it("ships a stable direct-dependency index and paginates only authorized handoff text", async () => {
+  const delivery = "起点" + "🧭".repeat(1700) + "终点";
+  let dependencyId = "";
+  let otherId = "";
+  let recovered = "";
+  let observed: unknown;
+  let rejectedUnrelated = false;
+  let readAfterCompletion: (() => Promise<unknown>) | undefined;
+  const swarm = new EphemeralAgentSwarm({
+    taskId: "paged-handoff", broadcast: () => {}, resolveScopedTools: () => ({}),
+    runSubagent: async ({ boardTask, handoffIndex, tools }) => {
+      if (boardTask.title === "<schema>") return { output: "discard raw stream", deliverable: delivery };
+      if (boardTask.title === "unrelated") return "not visible";
+      observed = JSON.parse(handoffIndex);
+      const read = tools["agent.readHandoff"].execute!;
+      const invoke = (id: string, offset = 0) =>
+        read({ dependencyId: id, offset }, { toolCallId: "read", messages: [] }) as Promise<{
+          text: string; offset: number; nextOffset: number | null;
+        }>;
+      let offset: number | null = 0;
+      while (offset !== null) {
+        const page = await invoke(dependencyId, offset);
+        expect(Array.from(page.text).length).toBeLessThanOrEqual(800);
+        recovered += page.text;
+        offset = page.nextOffset;
+      }
+      await expect(invoke(otherId)).rejects.toThrow("直接依赖范围");
+      rejectedUnrelated = true;
+      readAfterCompletion = () => invoke(dependencyId);
+      return "done";
+    }
+  });
+  try {
+    swarm.createAgent({ name: "reader", role: "worker", systemPrompt: "test", parentAgentId: "root", parentDepth: 0 });
+    dependencyId = swarm.publishTask({ title: "<schema>", instruction: "test", publisherAgentId: "root" }).id;
+    otherId = swarm.publishTask({ title: "unrelated", instruction: "test", publisherAgentId: "root" }).id;
+    swarm.publishTask({ title: "downstream", instruction: "test", publisherAgentId: "root", dependsOn: [dependencyId] });
+    const status = await swarm.waitTasks({ publisherAgentId: "root" });
+    expect(status.tasks.at(-1)?.status).toBe("completed");
+    expect(observed).toEqual({ version: 1, dependencies: [{ id: dependencyId, title: "<schema>",
+      length: 1704, revision: expect.stringMatching(/^[a-f0-9]{64}$/) }] });
+    expect(recovered).toBe(delivery);
+    expect(rejectedUnrelated).toBe(true);
+    await expect(readAfterCompletion!()).rejects.toThrow("直接依赖范围");
+  } finally { swarm.destroyAll(); }
+});

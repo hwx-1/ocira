@@ -12,6 +12,7 @@ export * from "./git.js";
 export * from "./settings.js";
 export * from "./bots.js";
 export * from "./group-discussion.js";
+export * from "./group-handoff.js";
 export * from "./plugin-kernel.js";
 export * from "./skills.js";
 export * from "./cloud-history.js";

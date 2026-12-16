@@ -7,7 +7,6 @@ import {
   Loader2,
   Play,
   Settings,
-  Sparkles,
   Webhook
 } from "lucide-react";
 import type { BotAutomation, BotInfo, BotRun } from "@myagent/protocol-sdk";
@@ -24,20 +23,7 @@ export interface BotInspectorProps {
   onManage: () => void;
   onRunAutomation?: (automationId: string) => Promise<void> | void;
   onOpenTask: (taskId: string) => void;
-  onUseSuggestion: (text: string) => void;
 }
-
-const DEFAULT_SUGGESTIONS_ZH = [
-  "先介绍一下你的职责范围和当前可用能力",
-  "帮我巡检当前项目的最近改动与潜在风险",
-  "整理一条可长期复用的工作习惯写入 MEMORY.md"
-];
-
-const DEFAULT_SUGGESTIONS_EN = [
-  "Introduce your responsibilities and current capabilities",
-  "Review recent changes in this workspace for risks",
-  "Summarize a reusable workflow rule into MEMORY.md"
-];
 
 export function BotInspector({
   bot,
@@ -45,8 +31,7 @@ export function BotInspector({
   runs,
   onManage,
   onRunAutomation,
-  onOpenTask,
-  onUseSuggestion
+  onOpenTask
 }: BotInspectorProps) {
   const { lang } = useI18n();
   const isEn = lang === "en";
@@ -58,7 +43,6 @@ export function BotInspector({
 
   const activeRuns = runs.filter((r) => r.status === "running" || r.status === "queued" || r.status === "waiting_approval");
   const recentRuns = runs.slice(0, 5);
-  const suggestions = isEn ? DEFAULT_SUGGESTIONS_EN : DEFAULT_SUGGESTIONS_ZH;
 
   useEffect(() => {
     if (tab !== "files") return;
@@ -213,26 +197,6 @@ export function BotInspector({
                   ))}
                 </div>
               )}
-            </div>
-
-            {/* 建议 */}
-            <div>
-              <div className="mb-2 text-[11.5px] font-medium text-fg-faint">
-                {isEn ? "Suggestions" : "建议"}
-              </div>
-              <div className="space-y-1">
-                {suggestions.map((text) => (
-                  <button
-                    key={text}
-                    type="button"
-                    onClick={() => onUseSuggestion(text)}
-                    className="flex w-full items-start gap-2 rounded-lg px-2 py-1.5 text-left text-[12px] leading-5 text-fg-muted transition-colors hover:bg-hover hover:text-fg"
-                  >
-                    <Sparkles size={12} className="mt-1 shrink-0 text-fg-faint" />
-                    <span>{text}</span>
-                  </button>
-                ))}
-              </div>
             </div>
           </div>
         )}

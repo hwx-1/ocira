@@ -1,3 +1,5 @@
+import { PromptTextarea } from "./PromptTextarea";
+import type { PromptPrediction } from "../lib/prompt-prediction";
 import { TaskModelPicker } from "./TaskModelPicker";
 import React, { useEffect, useRef, useState } from "react";
 import { ArrowUp, Bot, Folder, FolderPlus, GitBranch, Paperclip, Loader2, Mic, Monitor, ShieldAlert, ShieldCheck, Sparkles, Square, X } from "lucide-react";
@@ -29,6 +31,7 @@ import { DocumentDraftChip } from "./thread/DocumentCards";
 export type PendingAttachment = ComposerAttachment;
 
 export interface ComposerProps {
+  prediction: PromptPrediction | null;
   value: string;
   onChange: (v: string) => void;
   onSubmit: () => void;
@@ -705,10 +708,14 @@ export function Composer(props: ComposerProps) {
           onClose={() => setSummonTrigger(null)}
         />
       )}
-      <textarea
-        ref={textareaRef}
+      <PromptTextarea
+        fieldRef={textareaRef}
+        prediction={prefs.showSuggestedPrompts && !submitting && !running && !summonTrigger &&
+          !turnBotId && !turnSkillIds.length && !attachments.length && !attaching &&
+          voiceState !== "recording" && voiceState !== "transcribing" ? props.prediction : null}
+        onAccept={onChange}
         rows={1}
-        className="max-h-[200px] min-h-[42px] w-full resize-none oc-field-inner px-1 py-1 text-[13px] leading-[1.6] text-fg placeholder:text-fg-faint disabled:opacity-50"
+        className="max-h-[200px] min-h-[42px] w-full resize-none oc-field-inner px-1 py-0.5 text-[13px] leading-[1.6] text-fg placeholder:text-fg-faint disabled:opacity-50"
         value={value}
         placeholder={placeholder}
         disabled={disabled}
