@@ -102,4 +102,6 @@ out="$(mktemp -d)"
 node scripts/diagnostics/mobile-parity.mjs "$out"
 ```
 
+可用 `node --test scripts/diagnostics/mobile-parity.test.mjs` 验证匹配规则。对同扩展名的共享模块，按当前平台专用文件、`.native` 文件、通用文件的顺序在源码目录中选择预期实现，再逐字核对导出内容。例如 Android 应包含 `picked-document.android.ts`，iOS 使用 `picked-document.ts`。
+
 带目录的复核再检查 Metro 源映射中的页面、布局、共享组件、状态文件及 iOS 引用的通用业务模块是否与当前源码一致，以及 NEXT 的 esbuild 输出清单中这些模块是否产出代码、原生依赖是否走适配层。应在同一份干净源码上连续执行，勿复用旧产物。它不能证明系统接口可用、页面像素一致或原生包可安装。发布前还需用 Android SDK 与 DevEco Studio 分别编译、签名、安装并执行上述回归。
