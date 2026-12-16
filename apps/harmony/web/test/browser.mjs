@@ -248,7 +248,7 @@ test("speech events and document picker reach the shared composer and upload", a
   await page.waitForFunction(() => window.calls.some(c => c.method === "http.start" && c.params.body?.includes("文档测试内容")));
 });
 
-test("simulated QR to encrypted terminal and screen: touch coordinates, no real peer", async t => {
+async function pairedPage(t) {
   const peer = buildSync({
     absWorkingDir: fileURLToPath(new URL("..", import.meta.url)),
     entryPoints: ["test/desktop.ts"], bundle: true, write: false,
@@ -259,6 +259,42 @@ test("simulated QR to encrypted terminal and screen: touch coordinates, no real 
   await text(page, "连接电脑").tap();
   await text(page, "扫码配对").tap();
   await text(page, "已连接 · 端到端加密 v2").waitFor();
+  return page;
+}
+
+test("quick dispatch and the new task sheet default to worktree and local is a one-time choice", async t => {
+  const page = await pairedPage(t);
+  await page.getByLabel(/^发送到：/).tap();
+  await text(page, "执行电脑任务").tap();
+  await text(page, "fixture-project").tap();
+  await page.locator("textarea:visible").fill("quick");
+  await page.getByLabel("发送", { exact: true }).tap();
+  await route(page, "/task/[id]");
+  const dispatched = () => page.evaluate(() => window.mockRpc.filter(r => r.method === "task.start")
+    .map(r => [r.params.workspace, r.params.isolation]));
+  assert.deepEqual(await dispatched(), [["/demo/project", "worktree"]]);
+  await back(page);
+  await route(page, "/(tabs)/index");
+  await text(page, "新建电脑任务").tap();
+  await page.getByText(/在独立分支执行/).waitFor();
+  await text(page, "项目目录").tap();
+  await back(page);
+  await page.getByRole("dialog").waitFor({ state: "hidden" });
+  await text(page, "新建电脑任务").tap();
+  await page.getByText(/在独立分支执行/).waitFor();
+  await text(page, "项目目录").tap();
+  await page.getByLabel("选择工作区，/demo/project").tap();
+  await text(page, "fixture-other").tap();
+  await page.getByText(/在独立分支执行/).waitFor();
+  await text(page, "项目目录").tap();
+  await page.getByLabel("任务指令", { exact: true }).fill("local");
+  await text(page, "派发任务").tap();
+  await route(page, "/task/[id]");
+  assert.deepEqual(await dispatched(), [["/demo/project", "worktree"], ["/demo/other", "local"]]);
+});
+
+test("simulated QR to encrypted terminal and screen: touch coordinates, no real peer", async t => {
+  const page = await pairedPage(t);
   await page.getByLabel("更多", { exact: true }).tap();
   await text(page, "终端").tap();
   await route(page, "/(tabs)/terminals");

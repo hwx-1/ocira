@@ -115,7 +115,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
   const [workspace, setWorkspace] = useState(() => localStorage.getItem(WORKSPACE_STORAGE_KEY) ?? "");
   /** 附加根（多根工作区）：与主目录共同访问的其它本机文件夹，各自独立 Git 仓库 */
   const [extraRoots, setExtraRoots] = useState<string[]>(loadExtraRoots);
-  /** 设置页「项目外任务目录」：未选项目时任务落到这里（留空则由引擎兜底到主目录） */
+  /** 设置页「项目外任务目录」：未选项目时任务落到这里（留空则由引擎分配独立任务目录） */
   const [defaultWorkspace, setDefaultWorkspace] = useState(() => String(loadPrefs().defaultWorkspace ?? ""));
   const effectiveWorkspace = String(workspace ?? "").trim() || String(defaultWorkspace ?? "").trim();
   const [isolation, setIsolation] = useState<"local" | "worktree">(
@@ -601,7 +601,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
 
   const enabledExperts = useMemo(() => ws.experts.filter((expert) => expert.enabled), [ws.experts]);
 
-  const handleSubmit = useCallback(async () => {
+  const handleSubmit = useCallback(async (allowLocalExtraRoots: boolean) => {
     const rawText = prompt.trim() || (attachments.length > 0 ? "请阅读并分析附件，概括主要内容与关键发现。" : "");
     if (!rawText || submitting) return;
     const inline = resolveInlineSummons(rawText, { bots: collab.bots, skills: ws.skills });
@@ -633,15 +633,16 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
         if (result.steered) setQueueNotice(t("general.followUp.steering"));
         else if (result.queued) setQueueNotice(t("general.followUp.queued", { position: result.position ?? 1 }));
       } else {
-        // 未选项目目录也允许派发：任务落到「项目外任务目录」（留空由引擎兜底到主目录）
+        // 没有项目时由引擎分配任务专用目录，不把界面默认的工作树选项传给非 Git 目录。
         if (effectiveWorkspace) localStorage.setItem(WORKSPACE_STORAGE_KEY, effectiveWorkspace);
         const taskId = await ws.startTask({
           prompt: text,
           workspace: effectiveWorkspace,
           ...selection,
-          isolation,
+          isolation: effectiveWorkspace ? isolation : undefined,
           attachmentIds,
-          extraRoots: effectiveWorkspace ? extraRoots : []
+          extraRoots: effectiveWorkspace ? extraRoots : [],
+          allowLocalExtraRoots
         });
         setSelectedId(taskId);
       }
@@ -794,7 +795,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
       prediction={prediction}
       value={prompt}
       onChange={setPrompt}
-      onSubmit={() => void handleSubmit()}
+      onSubmit={(confirmed) => void handleSubmit(confirmed)}
       submitting={submitting}
       disabled={ws.connState !== "open"}
       placeholder={

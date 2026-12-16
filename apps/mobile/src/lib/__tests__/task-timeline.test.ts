@@ -243,8 +243,9 @@ test("task.finished 保留结束项；新一轮 follow_up 清除 finished", () =
   assert.equal(itemsOf(state, "follow_up")[0].round, 2);
   assert.equal(itemsOf(state, "finished").length, 1);
 
-  state = applyTaskEvent(state, event(3, "task.finished", { status: "failed" }));
+  state = applyTaskEvent(state, event(3, "task.finished", { status: "failed", error: "工作树自动提交失败" }));
   assert.equal(state.finished, "failed");
+  assert.equal(itemsOf(state, "finished").at(-1)?.error, "工作树自动提交失败");
   state = applyTaskEvent(state, { type: "task.follow_up", prompt: "无 seq 追问", round: 3 });
   assert.equal(state.finished, undefined);
   assert.equal(state.lastSeq, 3);
@@ -272,6 +273,17 @@ test("重启/终局将遗留计划与普通审批降级为 expired，不覆盖�
   state = applyTaskEvent(state, event(8, "task.finished", { status: "interrupted", reason: "daemon-restart" }));
   assert.equal(itemsOf(state, "plan").find((item) => item.approvalId === "plan_new")?.reviewStatus, "expired");
   assert.equal(state.planPending, false);
+});
+
+test("计划过期同步更新同一编号的审批卡，无需等待任务结束", () => {
+  const state = applyTaskEvents(createEmptyTimeline(), [
+    event(1, "approval.required", { approvalId: "plan", actionType: "plan.review", payload: { round: 1 } }),
+    event(2, "plan.review_required", { approvalId: "plan", round: 1, plan: plan() }),
+    event(3, "approval.required", { approvalId: "other", actionType: "fs.writeFile", payload: {} }),
+    event(4, "plan.review_expired", { approvalId: "plan", round: 1, reason: "daemon-restart" })
+  ]);
+  assert.equal(itemsOf(state, "plan")[0].reviewStatus, "expired");
+  assert.deepEqual(itemsOf(state, "approval").map(item => item.status), ["expired", "pending"]);
 });
 
 test("节点输出仅保留最后 64000 字符并持续标记 truncated", () => {

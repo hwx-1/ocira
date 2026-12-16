@@ -308,7 +308,8 @@ export function useWorkspace(enabled: boolean) {
           prev.some((a) => a.approvalId === item.approvalId) ? prev : [...prev, item]
         );
       }
-      if (type === "approval.resolved") {
+      if (type === "approval.resolved" || type === "plan.review_resolved" ||
+          type === "approval.expired" || type === "plan.review_expired") {
         setApprovals((prev) => prev.filter((a) => a.approvalId !== ev.approvalId));
       }
 
@@ -337,6 +338,7 @@ export function useWorkspace(enabled: boolean) {
       }
       if (type === "task.finished") {
         const status = turnEndStatus(ev.status);
+        setApprovals((prev) => prev.filter((a) => a.taskId !== taskId));
         setTasks((prev) =>
           prev.map((t) => (t.id === taskId ? { ...t, status, updatedAt: Date.now() } : t))
         );
@@ -390,6 +392,7 @@ export function useWorkspace(enabled: boolean) {
       workspace: string;
       /** 附加根：与主目录共同访问的其它本机文件夹（各自独立 Git 仓库，直接访问原目录） */
       extraRoots?: string[];
+      allowLocalExtraRoots?: boolean;
       expertId?: string;
       botId?: string;
       skillIds?: string[];
@@ -398,7 +401,9 @@ export function useWorkspace(enabled: boolean) {
       isolation?: "local" | "worktree";
       attachmentIds?: string[];
     }) => {
-      const res = await daemonRpc.request<Pick<TaskSummary, "modelChoice" | "modelName" | "modelSource"> & { taskId: string; status: string; isolation?: string; branch?: string }>(
+      const res = await daemonRpc.request<Pick<TaskSummary, "modelChoice" | "modelName" | "modelSource" | "isolation" | "extraRoots"> & {
+        taskId: string; status: string; workspacePath?: string; branch?: string
+      }>(
         "task.start",
         {
           prompt: params.prompt,
@@ -409,7 +414,8 @@ export function useWorkspace(enabled: boolean) {
           skillIds: params.skillIds && params.skillIds.length > 0 ? params.skillIds : undefined,
           preferredModelId: params.preferredModelId || undefined,
           modelChoice: params.modelChoice,
-          isolation: params.isolation ?? "local",
+          isolation: params.isolation,
+          allowLocalExtraRoots: params.allowLocalExtraRoots || undefined,
           attachmentIds: params.attachmentIds && params.attachmentIds.length > 0 ? params.attachmentIds : undefined
         }
       );
@@ -417,12 +423,12 @@ export function useWorkspace(enabled: boolean) {
       const summary: TaskSummary = {
         id: res.taskId,
         prompt: params.prompt,
-        workspacePath: params.workspace,
-        extraRoots: params.extraRoots && params.extraRoots.length > 0 ? params.extraRoots : undefined,
+        workspacePath: res.workspacePath ?? params.workspace,
+        extraRoots: res.extraRoots ?? params.extraRoots,
         status: res.status === "queued" ? "queued" : "running",
         createdAt: now,
         updatedAt: now,
-        isolation: params.isolation ?? "local",
+        isolation: res.isolation ?? params.isolation,
         branchName: res.branch ?? null,
         worktreeState: res.branch ? "active" : null,
         round: 1,
@@ -521,7 +527,7 @@ export function useWorkspace(enabled: boolean) {
         next[id] = {
           ...d,
           items: d.items.map((it) =>
-            it.kind === "approval" && it.approval.approvalId === approvalId
+            it.kind === "approval" && !it.expired && it.approval.approvalId === approvalId
               ? { ...it, resolved: true, approved }
               : it
           )

@@ -35,7 +35,9 @@ export const ProjectEnvSchema = z.object({
 export const EngineSettingsSchema = z.object({
   sandbox: z.object({
     mode: SandboxModeSchema.default("workspace-write"),
-    allowNetwork: z.boolean().default(true)
+    allowNetwork: z.boolean().default(true),
+    /** 允许项目对话和群聊将内联素材写到原项目。只读模式始终禁止。 */
+    autoSaveChatAssets: z.boolean().default(false)
   }).default({}),
 
   approval: z.object({

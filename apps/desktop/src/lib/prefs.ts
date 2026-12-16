@@ -54,7 +54,7 @@ export interface DesktopPrefs extends ThemePalette {
   /** 输入框显示当前任务上下文用量 */
   showContextUsage: boolean;
   showSuggestedPrompts: boolean;
-  /** 项目外任务默认目录（空 = 系统主目录） */
+  /** 项目外任务默认目录（空 = 独立任务目录） */
   defaultWorkspace: string;
   /** 宠物：内置 id 或 custom */
   petId: string;

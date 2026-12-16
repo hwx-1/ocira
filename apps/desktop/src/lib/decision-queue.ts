@@ -30,7 +30,7 @@ export function decisionQueue(tasks: DecisionTask[], details: Record<string, Tas
         if (approval.taskId !== task.id || !isDockApproval(approval) || !approval.approvalId ||
             !approval.payload || (approval.payload.round && task.round && approval.payload.round !== task.round)) continue;
         const recorded = detail?.items.find(it => it.kind === "approval" && it.approval.approvalId === approval.approvalId);
-        if (recorded?.kind === "approval" && recorded.resolved) continue;
+        if (recorded?.kind === "approval" && (recorded.resolved || recorded.expired)) continue;
         result.push({ kind: "approval", key: task.id + ":approval:" + approval.approvalId, task,
           round: approval.payload.round ?? task.round ?? detail?.computerRound ?? 1, approval });
       }

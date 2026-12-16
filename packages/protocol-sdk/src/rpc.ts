@@ -186,7 +186,6 @@ export const RpcRequestSchema = z.object({
     "group.botChat.open",
     "group.board.list",
     "group.board.create",
-    "group.board.review",
     "group.board.cancel",
     "group.board.delete",
     "worker.list",
@@ -205,7 +204,7 @@ export const RpcRequestSchema = z.object({
     "mailbox.check",
     "mailbox.reply",
     "mailbox.requestShow",
-    // 二期（experimental）：跨任务 Run/Task DAG 与外部 CLI 运行时；一期仅定契约，未实现返回 not_implemented
+    // 跨任务 Run/Task DAG 与外部 CLI 运行时
     "run.create",
     "run.list",
     "run.taskCreate",
@@ -239,12 +238,8 @@ export const RpcRequestSchema = z.object({
     "computer.streamStart",
     "computer.streamStop",
     "system.selfcheck",
-    "history.scan",
-    "history.import",
     "history.syncStatus",
     "history.syncNow",
-    "migration.scan",
-    "migration.import",
     "migration.preview",
     "migration.apply",
     "migration.deviceResult",
@@ -279,15 +274,17 @@ export const RpcRequestSchema = z.object({
 export type RpcRequest = z.infer<typeof RpcRequestSchema>;
 
 /**
- * task.start 入参（多根工作区）。
- * 引擎侧用 safeParse 取值：未知字段放行，兼容旧客户端与后续扩展。
- * workspace = 主根（缺省由引擎兜底）；extraRoots = 附加根，各自独立 Git 仓库、直接访问原目录。
+ * task.start 入参。task.enqueue 复用工作目录相关字段。
+ * 未选项目时使用独立任务目录。Git 项目默认 worktree，普通文件夹默认 local。
+ * extraRoots 总是直接访问原目录，不能与隔离的主项目重叠。
  */
 export const TaskStartParamsSchema = z
   .object({
     prompt: z.string().default(""),
     workspace: z.string().optional(),
     extraRoots: z.array(z.string()).optional(),
+    /** 工作树模式下，调用方已确认附加目录会直接访问原件。 */
+    allowLocalExtraRoots: z.boolean().optional(),
     expertId: z.string().optional(),
     /** 通过 @ 召唤的 Bot ID（可选，指定后按该 Bot 的人设/记忆/技能执行任务） */
     botId: z.string().min(1).optional(),
@@ -486,7 +483,10 @@ export type DaemonEvent = (
       type: "task.finished";
       taskId: string;
       /** The turn has stopped. waiting_input accepts a reply via task.followUp. */
-      status: "completed" | "failed" | "cancelled" | "waiting_input";
+      status: "completed" | "failed" | "cancelled" | "waiting_input" | "interrupted";
+      reason?: "daemon-restart";
+      /** 可直接展示的结算失败说明。 */
+      error?: string;
       input?: TaskInput;
     }
   | {
@@ -523,6 +523,14 @@ export type DaemonEvent = (
       approvalId: string;
       round: number;
       plan: import("./dag.js").DagExecutionPlan;
+    }
+  | {
+      type: "plan.review_expired";
+      taskId: string;
+      approvalId: string;
+      actionType: "plan.review";
+      reason: "daemon-restart";
+      round?: number;
     }
   | {
       type: "plan.review_resolved";
@@ -572,6 +580,13 @@ export type DaemonEvent = (
       exitCode: number | null;
     }
   | {
+      type: "approval.expired";
+      taskId: string;
+      approvalId: string;
+      actionType: string;
+      reason: "daemon-restart";
+    }
+  | {
       type: "approval.required";
       approvalId: string;
       taskId: string;
@@ -579,6 +594,7 @@ export type DaemonEvent = (
       actionType:
         | "pty.execCommand"
         | "fs.writeFile"
+        | "plan.review"
         | "computer.screenshot"
         | "computer.click"
         | "computer.type"
@@ -590,7 +606,7 @@ export type DaemonEvent = (
         /** MCP/插件工具调用：payload.pluginId/toolName/args 提供摘要，不伪装成 shell 或文件写入。 */
         | "mcp.tool";
       summary: string;
-      payload: { command?: string; filePath?: string; unifiedDiff?: string };
+      payload: { command?: string; filePath?: string; unifiedDiff?: string; plan?: DagExecutionPlan; round?: number };
     }
   | {
       /** 审批已出结论：人工决策，或被审批策略自动放行 / 超时拒绝（auto = 非人工） */

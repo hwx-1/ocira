@@ -34,7 +34,7 @@ export interface ComposerProps {
   prediction: PromptPrediction | null;
   value: string;
   onChange: (v: string) => void;
-  onSubmit: () => void;
+  onSubmit: (allowLocalExtraRoots: boolean) => void;
   submitting: boolean;
   disabled?: boolean;
   placeholder: string;
@@ -242,6 +242,10 @@ export function Composer(props: ComposerProps) {
     : !modelId ? (autoAvailable ? undefined : autoUnavailable)
     : selectedModel ? modelUnavailableReason(selectedModel, hasImages) : "所选模型已不可用，请重新选择";
 
+  // 确认只针对本次派发、当前选定的目录，不能随记住的附加目录自动沿用。
+  const rootSelection = mode === "new" && isolation === "worktree" && workspace.trim() && extraRoots.length > 0
+    ? JSON.stringify([workspace, ...extraRoots]) : null;
+  const [confirmedRoots, setConfirmedRoots] = useState<string | null>(null);
   const hasDraft = value.trim().length > 0 || attachments.length > 0;
   const canQueue = mode === "followUp" && Boolean(running) && Boolean(queueWhileRunning);
   const canSend =
@@ -249,8 +253,14 @@ export function Composer(props: ComposerProps) {
     !submitting &&
     !attaching &&
     !modelIssue &&
+    (!rootSelection || confirmedRoots === rootSelection) &&
     (!running || canQueue) &&
     hasDraft;
+  const submit = () => {
+    if (!canSend) return;
+    onSubmit(Boolean(rootSelection && confirmedRoots === rootSelection));
+    setConfirmedRoots(null);
+  };
   /** 发送键与停止键合并为一个（Codex 风格）：空闲发送，执行中始终停止（回车只把内容加入等待队列） */
   const control = composerControl({ busy: mode === "followUp" && Boolean(running) });
 
@@ -289,8 +299,6 @@ export function Composer(props: ComposerProps) {
     onWorkspaceChange(path);
     onExtraRootsChange?.(primary ? [primary, ...rest] : rest);
   };
-
-  const showExtraRootRisk = mode === "new" && isolation === "worktree" && extraRoots.length > 0;
 
   const summonSkills = summonTrigger?.trigger === "/" ? rankSummonSkills(skills, summonTrigger.query) : [];
   const summonBots = summonTrigger?.trigger === "@" ? rankSummonBots(bots, summonTrigger.query) : [];
@@ -389,7 +397,7 @@ export function Composer(props: ComposerProps) {
     }
     if (!shouldSendPrompt(e.nativeEvent, sendShortcut, value)) return;
     e.preventDefault();
-    if (canSend) onSubmit();
+    submit();
   };
 
   const pickAttachments = (files: File[]) => {
@@ -833,7 +841,7 @@ export function Composer(props: ComposerProps) {
             type="button"
             className="flex h-[30px] w-[30px] shrink-0 items-center justify-center rounded-full bg-accent text-accent-contrast hover:opacity-90 disabled:bg-active disabled:text-fg-faint"
             disabled={!canSend}
-            onClick={onSubmit}
+            onClick={submit}
             title={mode === "followUp" ? "续跑任务" : "派发任务"}
             aria-label={mode === "followUp" ? "续跑任务" : "派发任务"}
           >
@@ -844,7 +852,20 @@ export function Composer(props: ComposerProps) {
       {control === "stop" && canSend && (
         <p className="mt-1 px-1 text-[11.5px] text-fg-muted" role="status">{t("general.followUp.queueHint")}</p>
       )}
-      {showExtraRootRisk && !disabled && <p className="mt-1 px-1 text-[11.5px] text-amber" role="status">{t("composer.extraRootRisk")}</p>}
+      {mode === "new" && !workspace.trim() && (
+        <p className="mt-1 px-1 text-[11.5px] text-fg-muted">{t("composer.separateFolder")}</p>
+      )}
+      {rootSelection && !disabled && (
+        <label className="mt-1 flex items-start gap-2 px-1 text-[11.5px] text-amber">
+          <input
+            type="checkbox"
+            className="mt-0.5 shrink-0"
+            checked={confirmedRoots === rootSelection}
+            onChange={(event) => setConfirmedRoots(event.target.checked ? rootSelection : null)}
+          />
+          <span className="break-all">{t("composer.extraRootRisk")} · {extraRoots.join(" · ")}</span>
+        </label>
+      )}
       {modelIssue && !disabled && !running && <p className="mt-1 px-1 text-[11.5px] text-fg-muted" role="status">{modelIssue}</p>}
       {voiceError && <p className="mt-1 px-1 text-[11.5px] text-red" role="status">{voiceError}</p>}
       <ProjectPickerDialog

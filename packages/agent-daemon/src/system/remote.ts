@@ -753,9 +753,8 @@ class RemoteManager {
       if (!scope.allowDispatch) return "桌面端未开放远程下发任务";
       if (scope.allowedProjects.length > 0) {
         if (method === "task.start" || method === "task.enqueue") {
-          // 与 RPC 默认值保持一致：task.start 落 homedir，task.enqueue 落进程 cwd；缺省时不能按另一个目录放行。
-          const defaultWorkspace = method === "task.enqueue" ? process.cwd() : os.homedir();
-          const denial = this.checkWorkspaceAllowed(String(params.workspace ?? "").trim() || defaultWorkspace, scope.allowedProjects);
+          // 项目外任务由引擎单独分配目录，不能借助 cwd 或用户主目录通过项目范围检查。
+          const denial = this.checkWorkspaceAllowed(String(params.workspace ?? "").trim(), scope.allowedProjects);
           if (denial) return denial;
           const extraRoots = Array.isArray(params.extraRoots) ? params.extraRoots : [];
           for (const root of extraRoots) {
@@ -765,7 +764,7 @@ class RemoteManager {
           return null;
         }
         if (method === "chat.send") {
-          // 远程对话会把 AI 生成的素材写进 projectPath 对应项目的 myagent-assets/：
+          // 开启自动保存后，远程对话可能把 AI 生成的素材写进 projectPath 对应项目的 myagent-assets/：
           // 带项目目录时必须落在开放范围内；不带目录的纯文本对话不写盘，放行。
           const chatProject = String(params.projectPath ?? "").trim();
           if (!chatProject) return null;

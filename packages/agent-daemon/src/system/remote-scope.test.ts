@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { test, vi } from "vitest";
+import { test } from "vitest";
 
 /** 远控方法白名单与项目范围负向测试；不建立真实中继连接。 */
 test("remote scope enforces dispatch, approvals and projects", async () => {
@@ -38,16 +38,14 @@ test("remote scope enforces dispatch, approvals and projects", async () => {
   assert.match(check("task.enqueue", { workspace: other }) ?? "", /不在远程开放范围/);
   assert.equal(check("task.enqueue", { workspace: project }), null);
 
-  // task.enqueue 缺省使用 process.cwd()，不能误用 homedir 放行。
-  const cwdSpy = vi.spyOn(process, "cwd").mockReturnValue(other);
-  assert.match(check("task.enqueue", {}) ?? "", /不在远程开放范围/);
-  cwdSpy.mockReturnValue(project);
-  assert.equal(check("task.enqueue", {}), null);
-  cwdSpy.mockRestore();
+  for (const method of ["task.start", "task.enqueue"]) {
+    assert.match(check(method, {}) ?? "", /无法确定任务所属工作区/);
+    assert.match(check(method, { workspace: "  " }) ?? "", /无法确定任务所属工作区/);
+  }
 
   // 白名单内的 symlink 指向范围外时，按 realpath 拒绝；不存在的目录也不猜测放行。
   const linked = path.join(project, "linked-outside");
-  fs.symlinkSync(other, linked, "dir");
+  fs.symlinkSync(other, linked, process.platform === "win32" ? "junction" : "dir");
   assert.match(check("task.start", { workspace: linked }) ?? "", /不在远程开放范围/);
   assert.match(check("task.start", { workspace: project, extraRoots: [linked] }) ?? "", /不在远程开放范围/);
   assert.match(check("task.start", { workspace: path.join(project, "missing") }) ?? "", /不存在|无法解析/);

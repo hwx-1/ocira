@@ -226,6 +226,33 @@ describe("workspace-types task timeline reducer", () => {
     ]);
   });
 
+  it("preserves an interrupted turn when replaying daemon restart recovery", () => {
+    const detail = applyTaskEvent(emptyDetail(true), {
+      type: "task.finished", taskId: "alpha", status: "interrupted", reason: "daemon-restart", seq: 1
+    });
+    expect(detail.finished).toBe("interrupted");
+    expect(detail.items).toEqual([{ kind: "finished", status: "interrupted" }]);
+  });
+
+  it("preserves the daemon's final error even when all model steps finished", () => {
+    const error = "工作树自动提交失败";
+    const detail = applyTaskEvent(emptyDetail(true), { type: "task.finished", status: "failed", error });
+    expect(detail.items).toEqual([{ kind: "finished", status: "failed", error }]);
+  });
+
+  it("expires only unanswered approvals if a recording ends without expiry events", () => {
+    let detail = emptyDetail(true);
+    for (const approvalId of ["a", "b"]) {
+      detail = applyTaskEvent(detail, { type: "approval.required", approvalId, taskId: "alpha", actionType: "fs.writeFile" });
+    }
+    detail = applyTaskEvent(detail, { type: "approval.resolved", approvalId: "a", approved: true });
+    detail = applyTaskEvent(detail, { type: "task.finished", status: "interrupted" });
+    expect(detail.items[0]).toMatchObject({ resolved: true, approved: true });
+    expect(detail.items[0]).not.toHaveProperty("expired");
+    expect(detail.items[1]).toMatchObject({ expired: true });
+    expect(detail.items[1]).not.toHaveProperty("approved");
+  });
+
   it("settles lingering running nodes when task.finished arrives", () => {
     let detail = emptyDetail(true);
     detail = applyTaskEvent(detail, {

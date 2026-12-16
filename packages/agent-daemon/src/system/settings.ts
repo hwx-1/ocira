@@ -24,7 +24,7 @@ function envDefaults(): EngineSettings {
   const speed = maxConcurrentTasks <= 1 ? "slow" : maxConcurrentTasks >= 6 ? "fast" : "standard";
   return {
     ...base,
-    sandbox: { mode: daemonConfig.sandboxMode, allowNetwork: daemonConfig.sandboxAllowNetwork },
+    sandbox: { ...base.sandbox, mode: daemonConfig.sandboxMode, allowNetwork: daemonConfig.sandboxAllowNetwork },
     approval: {
       ...base.approval,
       timeoutMs: boundedInteger(daemonConfig.approvalTimeoutMs, 0, 2_147_483_647, base.approval.timeoutMs)

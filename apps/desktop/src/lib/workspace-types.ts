@@ -208,17 +208,17 @@ export function getNodeResultText(node: NodeState): string {
   return stripStatusBanners(node.output);
 }
 
-export type TurnEndStatus = "completed" | "failed" | "cancelled" | "waiting_input";
+export type TurnEndStatus = Exclude<TaskSummary["status"], "running" | "queued">;
 
 export function turnEndStatus(value: unknown): TurnEndStatus {
-  return value === "completed" || value === "cancelled" || value === "waiting_input" ? value : "failed";
+  return value === "completed" || value === "cancelled" || value === "interrupted" || value === "waiting_input" ? value : "failed";
 }
 
 export type TimelineItem =
   | { kind: "plan"; plan: DagExecutionPlan }
   | { kind: "node"; nodeId: string }
   | { kind: "terminal"; id: string; text: string }
-  | { kind: "approval"; approval: ApprovalItem; resolved?: boolean; approved?: boolean; feedback?: string }
+  | { kind: "approval"; approval: ApprovalItem; resolved?: boolean; expired?: boolean; approved?: boolean; feedback?: string }
   | { kind: "job"; jobId: string; command: string; status: string; exitCode: number | null }
   | { kind: "follow_up"; prompt: string; round: number; attachmentIds?: string[] }
   | { kind: "vision"; summary: string; attachmentIds: string[] }
@@ -232,7 +232,7 @@ export type TimelineItem =
       changedFiles?: number;
       hasChanges?: boolean;
     }
-  | { kind: "finished"; status: TurnEndStatus };
+  | { kind: "finished"; status: TurnEndStatus; error?: string };
 
 export interface WorktreeView {
   branch: string;
@@ -766,12 +766,22 @@ export function applyTaskEvent(detail: TaskDetail, ev: Record<string, unknown>):
       });
       break;
     }
+    case "approval.expired":
+    case "plan.review_expired": {
+      // Plan review and its approval card share one id. Expiry is not a rejection.
+      next.items = next.items.map(item =>
+        item.kind === "approval" && !item.resolved && item.approval.approvalId === ev.approvalId
+          ? { ...item, expired: true } : item);
+      break;
+    }
+    case "plan.review_resolved":
     case "approval.resolved": {
       const idx = next.items.findIndex(
         (it) => it.kind === "approval" && it.approval.approvalId === ev.approvalId
       );
       if (idx >= 0) {
         const item = next.items[idx] as Extract<TimelineItem, { kind: "approval" }>;
+        if (item.expired) break;
         next.items[idx] = {
           ...item,
           resolved: true,
@@ -892,10 +902,13 @@ export function applyTaskEvent(detail: TaskDetail, ev: Record<string, unknown>):
       const status = turnEndStatus(ev.status);
       const ts = typeof ev.timestamp === "number" ? ev.timestamp : Date.now();
       next.finished = status;
+      // Older recordings may have a terminal event without individual expiry events.
+      next.items = next.items.map(item => item.kind === "approval" && !item.resolved && !item.expired
+        ? { ...item, expired: true } : item);
       const parsed = status === "waiting_input" ? TaskInputSchema.safeParse(ev.input) : null;
       next.input = parsed?.success && (!next.computerRound || next.computerRound === parsed.data.round)
         ? parsed.data : undefined;
-      next.items.push({ kind: "finished", status });
+      next.items.push({ kind: "finished", status, ...(typeof ev.error === "string" && { error: ev.error }) });
       // 任务进入终态时，收敛所有尚未落盘终态的运行中节点，避免右侧编程视图永久停留在「执行中」
       const settledStatus: DagNodeStatus = status === "completed" || status === "waiting_input" ? "completed" : "failed";
       for (const [id, node] of Object.entries(next.nodes)) {

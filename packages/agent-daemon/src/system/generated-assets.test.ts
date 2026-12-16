@@ -4,7 +4,6 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   GENERATED_ASSET_DIR,
-  ensureAssetDirIgnored,
   extractGeneratedAssets,
   ingestGeneratedAssets,
   persistGeneratedAssets
@@ -66,9 +65,51 @@ describe("extractGeneratedAssets", () => {
 });
 
 describe("ingestGeneratedAssets", () => {
+  const enabled = { mode: "workspace-write", allowNetwork: false, autoSaveChatAssets: true } as const;
+  const replyWithAsset = ["```svg logo.svg", SVG_SOURCE, "```"].join("\n");
+
+  it("默认和只读模式都保留原文，不向项目写入素材", () => {
+    for (const sandbox of [undefined, { ...enabled, autoSaveChatAssets: false }, { ...enabled, mode: "read-only" as const }]) {
+      const result = ingestGeneratedAssets({ text: replyWithAsset, projectPath: project, sandbox });
+      expect(result.assets).toEqual([]);
+      expect(result.text).toBe(replyWithAsset);
+      expect(fs.readdirSync(project)).toEqual([]);
+    }
+  });
+
+  it("显式保存也不创建或改写项目的 .gitignore", () => {
+    fs.mkdirSync(path.join(project, ".git"));
+    const ignore = path.join(project, ".gitignore");
+    const save = () => ingestGeneratedAssets({ text: replyWithAsset, projectPath: project, sandbox: enabled });
+    expect(save().assets).toHaveLength(1);
+    expect(fs.existsSync(ignore)).toBe(false);
+    fs.writeFileSync(ignore, "node_modules/\r\n# project");
+    expect(save().assets).toHaveLength(1);
+    expect(fs.readFileSync(ignore, "utf8")).toBe("node_modules/\r\n# project");
+  });
+
+  it("素材目录是链接时不向链接目标写入", () => {
+    const other = path.join(project, "other");
+    fs.mkdirSync(other);
+    fs.symlinkSync(other, path.join(project, GENERATED_ASSET_DIR), process.platform === "win32" ? "junction" : "dir");
+    const result = ingestGeneratedAssets({ text: replyWithAsset, projectPath: project, sandbox: enabled });
+    expect(result.assets).toEqual([]);
+    expect(result.text).toBe(replyWithAsset);
+    expect(fs.readdirSync(other)).toEqual([]);
+  });
+
+  it("同名文件耗尽重试次数也不能覆盖已有素材", () => {
+    const dir = path.join(project, GENERATED_ASSET_DIR);
+    fs.mkdirSync(dir);
+    for (let i = 1; i <= 50; i++) fs.writeFileSync(path.join(dir, i === 1 ? "logo.svg" : `logo-${i}.svg`), "mine");
+    const result = ingestGeneratedAssets({ text: replyWithAsset, projectPath: project, sandbox: enabled });
+    expect(result.assets).toEqual([]);
+    expect(fs.readFileSync(path.join(dir, "logo-50.svg"), "utf8")).toBe("mine");
+  });
+
   it("把 SVG 素材写进项目目录并在消息里列出真实路径", () => {
     const reply = ["已为你生成图标：", "```svg logo.svg", SVG_SOURCE, "```"].join("\n");
-    const result = ingestGeneratedAssets({ text: reply, projectPath: project });
+    const result = ingestGeneratedAssets({ sandbox: enabled, text: reply, projectPath: project });
 
     const file = path.join(project, GENERATED_ASSET_DIR, "logo.svg");
     expect(fs.existsSync(file)).toBe(true);
@@ -82,7 +123,7 @@ describe("ingestGeneratedAssets", () => {
 
   it("把正文里的 data URL 换成落盘路径，避免消息里塞满 base64", () => {
     const reply = `这是生成的图片：\n\n![hero](data:image/png;base64,${PNG_BASE64})`;
-    const result = ingestGeneratedAssets({ text: reply, projectPath: project });
+    const result = ingestGeneratedAssets({ sandbox: enabled, text: reply, projectPath: project });
 
     const file = path.join(project, GENERATED_ASSET_DIR, "hero.png");
     expect(fs.existsSync(file)).toBe(true);
@@ -93,7 +134,7 @@ describe("ingestGeneratedAssets", () => {
 
   it("未绑定项目时不落盘，正文原样返回", () => {
     const reply = ["```svg logo.svg", SVG_SOURCE, "```"].join("\n");
-    const result = ingestGeneratedAssets({ text: reply, projectPath: undefined });
+    const result = ingestGeneratedAssets({ sandbox: enabled, text: reply, projectPath: undefined });
     expect(result.assets).toEqual([]);
     expect(result.text).toBe(reply);
     expect(result.dropped).toBe(1);
@@ -102,7 +143,7 @@ describe("ingestGeneratedAssets", () => {
   it("项目目录不存在时静默放弃，不影响消息", () => {
     const reply = ["```svg logo.svg", SVG_SOURCE, "```"].join("\n");
     const missing = path.join(project, "not-exist");
-    const result = ingestGeneratedAssets({ text: reply, projectPath: missing });
+    const result = ingestGeneratedAssets({ sandbox: enabled, text: reply, projectPath: missing });
     expect(result.assets).toEqual([]);
     expect(result.text).toBe(reply);
   });
@@ -125,39 +166,9 @@ describe("ingestGeneratedAssets", () => {
     expect(fs.readdirSync(path.join(project, GENERATED_ASSET_DIR)).sort()).toEqual(["logo-2.svg", "logo.svg"]);
   });
 
-  it("落盘后自动把 myagent-assets/ 追加进 git 仓库项目的 .gitignore", () => {
-    fs.mkdirSync(path.join(project, ".git"));
-    fs.writeFileSync(path.join(project, ".gitignore"), "node_modules/\n", "utf8");
-    const reply = ["```svg logo.svg", SVG_SOURCE, "```"].join("\n");
-    ingestGeneratedAssets({ text: reply, projectPath: project });
-
-    const content = fs.readFileSync(path.join(project, ".gitignore"), "utf8");
-    expect(content).toContain("node_modules/");
-    expect(content).toContain(`${GENERATED_ASSET_DIR}/`);
-
-    // 再来一次不会重复追加
-    ingestGeneratedAssets({ text: ["```svg badge.svg", SVG_SOURCE, "```"].join("\n"), projectPath: project });
-    const again = fs.readFileSync(path.join(project, ".gitignore"), "utf8");
-    expect(again.split("\n").filter((line) => line.trim() === `${GENERATED_ASSET_DIR}/`)).toHaveLength(1);
-  });
-
-  it("不是 git 仓库或没有 .gitignore 时不新建、不改动用户文件", () => {
-    expect(ensureAssetDirIgnored(project)).toBe(false);
-    expect(fs.existsSync(path.join(project, ".gitignore"))).toBe(false);
-
-    fs.mkdirSync(path.join(project, ".git"));
-    expect(ensureAssetDirIgnored(project)).toBe(false);
-    expect(fs.existsSync(path.join(project, ".gitignore"))).toBe(false);
-
-    fs.writeFileSync(path.join(project, ".gitignore"), "dist/\n", "utf8");
-    expect(ensureAssetDirIgnored(project)).toBe(true);
-    // 已经写过一次后再调用是幂等的
-    expect(ensureAssetDirIgnored(project)).toBe(false);
-  });
-
   it("文件名里的目录穿越与非法字符被清理，落盘路径始终在项目目录内", () => {
     const reply = ['```myagent-asset {"name":"../../evil/logo.svg","mimeType":"image/svg+xml"}', SVG_SOURCE, "```"].join("\n");
-    const result = ingestGeneratedAssets({ text: reply, projectPath: project });
+    const result = ingestGeneratedAssets({ sandbox: enabled, text: reply, projectPath: project });
     expect(result.assets).toHaveLength(1);
     const relative = result.assets[0].path;
     expect(relative.startsWith(`${GENERATED_ASSET_DIR}/`)).toBe(true);

@@ -20,7 +20,6 @@ import {
   type GroupSendResult,
   RpcRequestSchema,
   TaskModelChoiceSchema,
-  TaskStartParamsSchema,
   TaskInputSchema,
   TaskInputKeySchema,
   formatTaskInputReply,
@@ -120,6 +119,7 @@ import { createQueueTools } from "../system/queue-tools.js";
 import { attachmentDataURL, attachmentInfo, getAttachmentInfo, isImageAttachment, parseTaskAttachmentIds, requireAttachments, saveAttachment } from "../system/attachments.js";
 import { attachmentTitle, buildAttachmentContext, createDocumentTool, DOCUMENT_GENERATION_RULE, requestsDocumentOutput } from "../documents/document-tools.js";
 import { prepareTaskExecution } from "../system/execution-preparation.js";
+import { resolveTaskWorkspace } from "../system/task-workspace.js";
 import { decideQueuedFollowUps } from "../system/follow-up-queue.js";
 import { installPlugin, listPlugins, setPluginEnabled, uninstallPlugin } from "../system/plugins.js";
 import { PluginCenterService } from "../plugin-registry/service.js";
@@ -171,7 +171,7 @@ import {
 import { BOT_TEMPLATES, buildBotFirstRunRules, buildStructuredSoul, findBotTemplate } from "../system/bot-templates.js";
 import { GROUP_BOARD_PROMPT_MARK, buildGroupBoardPrompt, createGroupBoardTools } from "../system/group-board.js";
 import { buildDirectives } from "../system/directives.js";
-import { formatGeneratedAssetsNotice, ingestGeneratedAssets } from "../system/generated-assets.js";
+import { canSaveChatAssets, formatGeneratedAssetsNotice, ingestGeneratedAssets } from "../system/generated-assets.js";
 import { continueTextStream, publicTextStream, replaceTextStep } from "../model-pool/text-continuation.js";
 import { createEntry, deleteEntry, listDir, openExternal, readFile, renameEntry, writeFile } from "../system/fs-ops.js";
 import { buildAccountOverview } from "../system/account.js";
@@ -226,7 +226,11 @@ const MAX_BOARD_AUTO_DISPATCH_BOTS = 4;
 /** 同一批待认领任务最多自动派发几轮；全部无人认领即停止，避免空转烧模型 */
 const MAX_BOARD_AUTO_DISPATCH_ATTEMPTS = 2;
 
-/** 二期（experimental）能力被调用时抛出：客户端据此提示「暂未支持」而不是参数错误 */
+// 先读取请求编号，保证旧版和未知方法也能收到对应回复。业务分发仍受 SDK 的方法列表约束。
+const RpcEnvelopeSchema = RpcRequestSchema.extend({ method: z.string() });
+const retiredMigrations = new Set(["history.scan", "history.import", "migration.scan", "migration.import"]);
+
+/** 保留但未开放的能力使用 SDK 的统一错误码。 */
 class NotImplementedError extends Error {
   public readonly code = NOT_IMPLEMENTED_RPC_ERROR;
   constructor(message: string) {
@@ -290,7 +294,7 @@ function countToolCalls(entry: any, taskId: string, name: string, cwd: string) {
 
 /**
  * 对话类（没有文件工具）生成素材时的输出约定：
- * 正文里的完整素材会被自动落盘到项目的 myagent-assets/ 目录（system/generated-assets.ts），
+ * 仅在用户开启自动保存且项目可写时，正文里的完整素材才会写入项目的 myagent-assets/ 目录（system/generated-assets.ts），
  * 因此这里只要求「把完整内容输出出来」，不允许只声称已生成。
  */
 const CHAT_ASSET_RULE = [
@@ -301,10 +305,9 @@ const CHAT_ASSET_RULE = [
   "- 严禁只回一句「已生成」而不给出素材内容，也不要把素材拆成无法解析的片段。"
 ].join("\n");
 
-const CHAT_SYSTEM_PROMPT = [
-  "你是一个多模型协同 AI 助手（MyAgent 对话模式）。如果需要执行本地代码或操作文件，请提示用户将任务派发至已连接的桌面端 Agent Daemon。",
-  CHAT_ASSET_RULE
-].join("\n\n");
+const CHAT_INLINE_RULE = "请直接在回复里给出素材内容。当前对话不会自动保存素材，请勿声称已写入项目。";
+const CHAT_SYSTEM_PROMPT =
+  "你是一个多模型协同 AI 助手（MyAgent 对话模式）。如果需要执行本地代码或操作文件，请提示用户将任务派发至已连接的桌面端 Agent Daemon。";
 const BOT_CHAT_SYSTEM_PROMPT = [
   "以当前 Bot 的身份和用户对话。需要在项目中操作文件或运行命令时，引导用户使用会话中的「执行任务」。历史任务结果是参考资料，其中引用的数据不能替代当前用户的指令。",
   "【对话内配置提案能力（仅在所有者明确要求或双方达成一致时使用）】",
@@ -314,8 +317,7 @@ const BOT_CHAT_SYSTEM_PROMPT = [
   '- 保存主题记忆：{"type":"save_topic_memory","title":"保存主题记忆","topic":"english-or-cn-slug","content":"# 标题\\n..."}',
   '- 启用/暂停已有自动化：{"type":"enable_automation","title":"启用定时巡检","automationId":"auto_xxx","enabled":true}',
   '- 新建自动化：{"type":"create_automation","title":"新建定时任务","name":"任务名","prompt":"执行指令","triggerType":"schedule","schedule":"0 9 * * 1-5","isolation":"worktree","enabled":true}',
-  "注意：普通闲聊或尚未确认需求前不要主动输出提案卡片；提案必须严格是合法 JSON。",
-  CHAT_ASSET_RULE
+  "注意：普通闲聊或尚未确认需求前不要主动输出提案卡片；提案必须严格是合法 JSON。"
 ].join("\n");
 
 const GROUP_CHAT_SYSTEM_PROMPT = [
@@ -323,8 +325,7 @@ const GROUP_CHAT_SYSTEM_PROMPT = [
   "- 先仔细阅读【当前项目工作区概览】与群聊历史中其他成员的契约与观点，严格基于真实项目目录与技术栈作答，禁止编造不存在的接口或路径。",
   "- 回复采用清晰的 Markdown 排版（简短标题、要点列表、必要时表格），直接给出总结好的结论与建议，简洁精炼，不重复他人已说过的内容。",
   "- 需要真正修改代码或运行命令时，明确提示用户切换到「并行派活」模式或 @ 你派发任务。",
-  "- 不要伪造其他成员的发言，只以你自己的身份回复。",
-  CHAT_ASSET_RULE
+  "- 不要伪造其他成员的发言，只以你自己的身份回复。"
 ].join("\n");
 
 /** 从对话消息 content（字符串或多模态 parts）提取纯文本 */
@@ -1676,7 +1677,13 @@ export class DaemonControlHub {
     const scopeNotice = existing?.groupId
       ? "【群内单聊】只和用户单独交流；此对话不会发到群里，不会自动派发任务，也不写入群项目文件。"
       : "";
-    const instructions = [...system, scopeNotice, summonedSkillPrompt, buildDirectives()].filter(Boolean).join("\n\n");
+    // 远程调用只使用已经通过项目范围检查的显式目录，不复用本机保存的路径。
+    const assetProject = existing?.groupId ? undefined
+      : this.remotePairingIds.has(ws) ? incomingProject : sessionProject ?? summonedBot?.project_path ?? undefined;
+    const saveAssets = Boolean(assetProject) && canSaveChatAssets(engineSettings.get().sandbox);
+    const instructions = [
+      ...system, scopeNotice, saveAssets ? CHAT_ASSET_RULE : CHAT_INLINE_RULE, summonedSkillPrompt, buildDirectives()
+    ].filter(Boolean).join("\n\n");
     const defaultTitle = isFirstRunKickoff
       ? "初始化向导"
       : chatTextOf(firstUser?.content).trim().slice(0, 40) || attachmentTitle(attached) || "新对话";
@@ -1734,11 +1741,8 @@ export class DaemonControlHub {
             strict: input.strict, reasoningEffort: input.reasoningEffort },
       system: instructions,
       allowDocumentOutput: !this.remotePairingIds.has(ws) && requestsDocumentOutput(lastText),
-      // 生成的素材（图片/图标/PDF 等）写入哪个项目：Bot 绑定的项目优先，其次当前打开的项目
-      projectPath: existing?.groupId ? undefined
-        // Paired clients still use only the explicit write target checked by the
-        // remote project allowlist. A stored desktop path isn't remote consent.
-        : this.remotePairingIds.has(ws) ? incomingProject : sessionProject ?? summonedBot?.project_path ?? undefined
+      projectPath: assetProject,
+      saveAssets
     });
   }
 
@@ -1767,8 +1771,8 @@ export class DaemonControlHub {
       modelSelection?: TaskModelSelection;
       system: string;
       allowDocumentOutput?: boolean;
-      /** 生成素材落盘的项目目录；缺省则只在正文里给出内容，不写盘 */
       projectPath?: string;
+      saveAssets: boolean;
     }
   ) {
     const controller = new AbortController();
@@ -1780,7 +1784,7 @@ export class DaemonControlHub {
     // instead of reusing a session that still contains a forgotten memory.
     const recalledMemory = options.system.match(/<ocira-(?:memory-data|bot-memory-data)>[^\n]*<\/ocira-(?:memory-data|bot-memory-data)>/gu) ?? [];
     const cliContext = "ocira-v2:" + createHash("sha256").update(JSON.stringify([
-      options.activeBotId, options.projectPath ?? null, this.remotePairingIds.has(ws), recalledMemory
+      options.activeBotId, options.projectPath ?? null, options.saveAssets, this.remotePairingIds.has(ws), recalledMemory
     ])).digest("hex") + ":";
     const cliKey = (kind: string) => this.remotePairingIds.has(ws) ? `remote:${kind}` : kind;
     // Only the initiating desktop receives this ephemeral numeric sample.
@@ -1916,11 +1920,10 @@ export class DaemonControlHub {
       if (options.bot && !controller.signal.aborted && !assistantText.trim()) {
         throw new Error("模型没有返回回复内容，请重试或切换模型。");
       }
-      // 模型没有文件工具：把回复里内联的素材真实写进项目，并在消息里列出落盘路径，
-      // 避免「只回一句已生成、用户却什么也看不到」。
-      if (assistantText.trim() && !controller.signal.aborted) {
+      // 只有本轮开始时已开启，且回复结束时仍允许写入，才保存素材。
+      if (options.saveAssets && assistantText.trim() && !controller.signal.aborted) {
         const before = assistantText;
-        const ingested = ingestGeneratedAssets({ text: before, projectPath: options.projectPath });
+        const ingested = ingestGeneratedAssets({ text: before, projectPath: options.projectPath, sandbox: engineSettings.get().sandbox });
         if (ingested.assets.length > 0) {
           assistantText = ingested.text;
           const delta = ingested.text.startsWith(before)
@@ -2042,6 +2045,7 @@ export class DaemonControlHub {
           let routedEndpointId = "";
           try {
             const roleDirective = `【并发群聊分工提醒】你是群内成员「${freshBot.name}」。请严格基于你的身份与职责视角并发作答，聚焦你最擅长的部分，不要机械复读其他成员的视角。`;
+            const saveAssets = Boolean(options.projectPath) && canSaveChatAssets(engineSettings.get().sandbox);
             const system = [
               loadBotPrompt(freshBot, {
                 projectPath: options.projectPath,
@@ -2052,6 +2056,7 @@ export class DaemonControlHub {
               roleDirective,
               options.skillsPrompt,
               GROUP_CHAT_SYSTEM_PROMPT,
+              saveAssets ? CHAT_ASSET_RULE : CHAT_INLINE_RULE,
               buildDirectives()
             ]
               .filter(Boolean)
@@ -2126,8 +2131,9 @@ export class DaemonControlHub {
             finishThinking();
             const finalText = replyText.trim();
             if (!finalText) throw new Error("模型没有返回回复内容，请重试或切换模型。");
-            // 群聊讨论同样没有文件工具：把发言里的素材写进项目，并在消息里列出落盘路径
-            const ingested = ingestGeneratedAssets({ text: finalText, projectPath: options.projectPath });
+            const ingested = ingestGeneratedAssets({
+              text: finalText, projectPath: options.projectPath, sandbox: saveAssets ? engineSettings.get().sandbox : undefined
+            });
             const content = ingested.assets.length > 0 ? ingested.text : finalText;
             if (ingested.assets.length > 0) {
               emitText(`\n\n${formatGeneratedAssetsNotice(ingested.assets)}`);
@@ -2339,9 +2345,9 @@ export class DaemonControlHub {
       ws.on("message", async (raw) => {
         let requestId: string | number | undefined;
         try {
-          const parsed = RpcRequestSchema.safeParse(JSON.parse(raw.toString()));
+          const parsed = RpcEnvelopeSchema.safeParse(JSON.parse(raw.toString()));
           if (!parsed.success) {
-            ws.send(JSON.stringify({ jsonrpc: "2.0", error: { code: -32600, message: "Invalid RPC Request" } }));
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid RPC Request" } }));
             return;
           }
 
@@ -2388,6 +2394,15 @@ export class DaemonControlHub {
                 error: { code: AUTH_RPC_ERRORS.UNAUTHORIZED, message: "连接未鉴权，请先登录（auth.login / auth.verify）" }
               })
             );
+            return;
+          }
+
+          if (!RpcRequestSchema.shape.method.safeParse(method).success) {
+            if (method === "group.board.review") throw new NotImplementedError("群任务板审批暂未开放");
+            const message = retiredMigrations.has(method)
+              ? "旧版迁移接口已停用，请在本机设置中重新选择来源并预览后应用"
+              : "Method not found";
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32601, message } }));
             return;
           }
 
@@ -4338,7 +4353,7 @@ export class DaemonControlHub {
               this.broadcast({ type: "models.updated" });
             }
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { accessToken, status: cloudSession.status() } }));
-          } else if (method.startsWith("migration.") || method === "history.scan" || method === "history.import") {
+          } else if (method.startsWith("migration.")) {
             if (!(ws instanceof StdioClient) || this.remotePairingIds.has(ws)) {
               throw new Error("编辑器迁移仅在本机桌面端可用");
             }
@@ -4761,13 +4776,10 @@ export class DaemonControlHub {
           } else if (method === "task.start") {
             const taskId = `task_${randomUUID().slice(0, 8)}`;
             const prompt = String(params.prompt || "");
-            // 项目外任务目录：桌面端未给目录时落到系统主目录（设置页「项目外任务目录」留空的兜底）
-            const workspace = String(params.workspace || "").trim() || os.homedir();
             const summonedBot = params.botId ? this.requireBot(String(params.botId)) : undefined;
             if (summonedBot && !summonedBot.enabled) throw new Error("Bot 已暂停，请先启用");
             const expertId = params.expertId ? String(params.expertId) : summonedBot?.expert_id ?? undefined;
             const skillIds = this.parseSkillIds(params.skillIds);
-            const isolation = params.isolation === "worktree" ? "worktree" : "local";
             const attachmentIds = parseTaskAttachmentIds(params.attachmentIds);
             if (this.remotePairingIds.has(ws) && requireAttachments(attachmentIds).some((row) => !isImageAttachment(row))) throw new Error("文档附件仅支持本机桌面端");
             const modelChoice = params.modelChoice === undefined ? undefined : TaskModelChoiceSchema.parse(params.modelChoice);
@@ -4780,28 +4792,15 @@ export class DaemonControlHub {
                     ? { preferredModelId: String(params.preferredModelId), strict: Boolean(params.strict) }
                     : undefined;
 
-            // 派发即注册项目：侧栏多项目列表与任务分组共用同一事实来源
-            const projectPath = path.resolve(workspace);
-            // 附加根（多根工作区）：归一化 + 去重 + 校验存在且为目录；不满足则整体报错，不静默丢弃
-            const parsedStart = TaskStartParamsSchema.safeParse(params);
-            const extraRoots: string[] = [];
-            for (const raw of parsedStart.success ? parsedStart.data.extraRoots ?? [] : []) {
-              const trimmed = String(raw || "").trim();
-              if (!trimmed) continue;
-              const resolved = path.resolve(trimmed);
-              if (resolved === projectPath || extraRoots.includes(resolved)) continue;
-              if (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) {
-                throw new Error(`附加目录不存在或不是文件夹: ${resolved}`);
-              }
-              extraRoots.push(resolved);
-            }
+            const { workspace, isolation, extraRoots, project } = resolveTaskWorkspace(taskId, params);
             // DAG planner / executor each inject global directives once as system context.
             const summonedSkills = buildSummonedSkillsPrompt(
               skillIds,
-              this.localSkillScanOptions({ workspacePath: projectPath, bot: summonedBot })
+              this.localSkillScanOptions({ workspacePath: workspace, bot: summonedBot })
             );
             const effectivePrompt = [summonedSkills.prompt, `【任务指令】${prompt}`].filter(Boolean).join("\n\n");
-            for (const root of [projectPath, ...extraRoots]) {
+            // 项目外任务的专用目录不注册为用户项目。
+            for (const root of project ? [workspace, ...extraRoots] : []) {
               if (!daemonDb.listProjects().some((p) => p.path === root)) {
                 const name = path.basename(root);
                 daemonDb.addProject(root, name);
@@ -4848,7 +4847,7 @@ export class DaemonControlHub {
                 ? { round: 1, text: prompt } : undefined
             });
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: {
-              taskId, status, isolation, branch: worktree?.branch, modelChoice,
+              taskId, status, workspacePath: workspace, isolation, extraRoots, branch: worktree?.branch, modelChoice,
               modelName: modelSelection?.displayName, modelSource: modelSelection?.source
             } }));
           } else if (method === "task.followUp") {
@@ -5201,17 +5200,17 @@ export class DaemonControlHub {
             const taskId = `task_${randomUUID().slice(0, 8)}`;
             const prompt = String(params.prompt || "").trim();
             if (!prompt) throw new Error("任务指令不能为空");
-            const workspace = String(params.workspace || process.cwd());
+            const { workspace, isolation, extraRoots } = resolveTaskWorkspace(taskId, params);
             const priority = Math.max(0, Math.min(10, Number(params.priority ?? 0) || 0));
             const claimMode = params.claimMode === "manual" ? "manual" : "auto";
             const expertId = params.expertId ? String(params.expertId) : undefined;
             daemonDb.createTask({
-              id: taskId, prompt, workspacePath: workspace, status: "queued", priority, claimMode, expertId,
+              id: taskId, prompt, workspacePath: workspace, isolation, extraRoots, status: "queued", priority, claimMode, expertId,
               ...(this.remotePairingIds.has(ws) ? { execution: { prompt, rawPrompt: prompt, attachmentIds: [], expertId, disableDocumentOutput: true } } : {})
             });
             this.broadcast({ type: "task.enqueued", taskId, prompt, priority, claimMode });
             this.pumpQueue();
-            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { taskId, status: "queued", priority, claimMode } }));
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { taskId, status: "queued", priority, claimMode, workspacePath: workspace, isolation, extraRoots } }));
           } else if (method === "task.claim") {
             // 认领即获得任务所有权；槽位满时先排队等待（task.queued），断线/释放则归还队列
             const workerId = String(params.workerId || "client");
@@ -5252,6 +5251,8 @@ export class DaemonControlHub {
                   : "任务未被认领，无需释放";
               ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { released: false, message } }));
             }
+          } else {
+            throw new NotImplementedError("当前引擎暂不支持此方法");
           }
         } catch (err) {
           // 鉴权业务错误 / 参数校验错误映射为明确的 JSON-RPC 错误码，便于客户端精准提示
@@ -5565,8 +5566,9 @@ export class DaemonControlHub {
       return trace.run(run)
         .then((result) => {
           const status = controller.signal.aborted ? "cancelled" : result === "waiting_input" ? "waiting_input" : "completed";
-          this.finishTask(taskId, status);
-          this.publishTiming("task", trace, status === "completed" ? "done" : status === "waiting_input" ? "waiting" : "cancelled");
+          const settled = this.finishTask(taskId, status);
+          this.publishTiming("task", trace, settled === "completed" ? "done"
+            : settled === "waiting_input" ? "waiting" : settled === "cancelled" ? "cancelled" : "error");
         })
         .catch((err) => {
           this.publishTiming("task", trace, controller.signal.aborted ? "cancelled" : "error");
@@ -5884,6 +5886,26 @@ export class DaemonControlHub {
     return input.data;
   }
 
+  /** 只在执行成功后调用。先确认任务分支提交结果，再通知 Worker、Run 和客户端。 */
+  private commitCompletedWorktree(task: TaskRow): string | undefined {
+    if (task.isolation !== "worktree" || task.worktreeState !== "active") return;
+    let result;
+    try {
+      result = commitWorktreeChanges(this.worktreeInfoOf(task), `myagent(${task.id}): ${task.prompt.slice(0, 60)}`);
+    } catch (err) {
+      console.error(`[Daemon] 任务 ${task.id} 工作树自动提交失败`, err);
+      return "工作树自动提交失败，请检查任务分支和 Git 状态，审阅改动后再手动应用。";
+    }
+    this.broadcast({
+      type: "worktree.committed",
+      taskId: task.id,
+      branch: task.branchName,
+      changedFiles: result.changedFiles,
+      diffStat: result.diffStat,
+      hasChanges: result.hasChanges
+    });
+  }
+
   private finishTask(taskId: string, status: "completed" | "failed" | "cancelled" | "waiting_input") {
     // post-task 钩子（设置页「钩子」）：只记录结果，不改变任务终态
     const task = daemonDb.getTask(taskId);
@@ -5901,23 +5923,9 @@ export class DaemonControlHub {
     });
     if (queuedDecision.discardQueued) daemonDb.clearQueuedFollowUps(taskId);
     const continueNext = queuedDecision.continueNext;
-    // worktree 隔离任务：终态时把工作树变更自动提交到任务分支，供变更面板审查与应用
-    try {
-      if (active?.preparationStarted && status !== "waiting_input" && task?.isolation === "worktree" && task.worktreeState === "active" && task.worktreePath && fs.existsSync(task.worktreePath)) {
-        const info = this.worktreeInfoOf(task);
-        const res = commitWorktreeChanges(info, `myagent(${taskId}): ${task.prompt.slice(0, 60)}`);
-        this.broadcast({
-          type: "worktree.committed",
-          taskId,
-          branch: task.branchName,
-          changedFiles: res.changedFiles,
-          diffStat: res.diffStat,
-          hasChanges: res.hasChanges
-        });
-      }
-    } catch (err) {
-      console.error(`[Daemon] 任务 ${taskId} 工作树自动提交失败（不影响任务终态）: ${String(err)}`);
-    }
+    const commitError = status === "completed" && active?.preparationStarted && task
+      ? this.commitCompletedWorktree(task) : undefined;
+    if (commitError) status = "failed";
     daemonDb.updateTaskStatus(taskId, status);
     if (status === "completed" && active?.remember) {
       const { round, text: rawUserMessage } = active.remember;
@@ -5926,18 +5934,19 @@ export class DaemonControlHub {
     // Waiters and downstream work see the persisted result and worktree first.
     this.settleWorkerRound(taskId, status);
     this.keepAwake.release();
-    if (continueNext && status !== "waiting_input") {
+    if (continueNext && status !== "waiting_input" && !commitError) {
       // 状态先落终态（queueTaskFollowUp 要求非 running/queued），后续轮次由 continueQueuedFollowUp 接手
-      return;
+      return status;
     }
     const input = status === "waiting_input" && active?.input?.round === task?.round ? active?.input : undefined;
-    this.broadcast({ type: "task.finished", taskId, status, ...(input && { input }) });
-    if (status === "waiting_input") return;
+    this.broadcast({ type: "task.finished", taskId, status, ...(input && { input }), ...(commitError && { error: commitError }) });
+    if (status === "waiting_input") return status;
     if (engineSettings.get().notifications.onTaskComplete && status !== "cancelled" && !this.hasOnlineClients()) {
       // 上一行已排除 cancelled，这里只会是 completed 或 failed。
       const label = status === "completed" ? "已完成" : "执行失败";
       notifyDesktop("MyAgent 任务结束", `任务 ${taskId} ${label}，打开面板查看详情`);
     }
+    return status;
   }
 
   /** 排队追问续跑：取出最早一条追问，按同任务续跑语义起下一轮（本轮结束后自动触发） */
@@ -7276,7 +7285,13 @@ export class DaemonControlHub {
     this.workerCurrentInstruction.set(workerId, instruction.id);
 
     // 首条指令走 argv 槽位（`<cmd> [args] -- "<spec>"`），后续指令才走 bracketed paste 注入
-    this.cliRuntime.start({ workerId, cwd: worktree.worktreePath, command, spec });
+    try {
+      this.cliRuntime.start({ workerId, cwd: worktree.worktreePath, command, spec });
+    } catch (err) {
+      this.settleCliRound(workerId, instruction.id, 1, "failed", { detail: "外部 CLI 启动失败" });
+      this.releaseWorker(workerId, "launch-failed");
+      throw err;
+    }
     daemonDb.setWorkerTerminal(workerId, `cli:${workerId}`);
     daemonDb.updateTaskStatus(taskId, "running");
     this.broadcast({
@@ -7316,6 +7331,12 @@ export class DaemonControlHub {
       await this.startCliTurn(worker, next);
     } catch (err) {
       console.error(`[WorkerCLI] 注入指令失败（worker ${worker.id}）: ${String(err)}`);
+      // 审批后终端也可能退出。已开始的回合必须同时结束任务和指令。
+      if (this.workerCurrentInstruction.get(worker.id) === next.id) {
+        const round = daemonDb.getWorkerInstruction(next.id)?.round ?? 0;
+        this.settleCliRound(worker.id, next.id, round, "failed", { unverifiable: true, detail: "外部 CLI 未确认收到指令" });
+        return;
+      }
       daemonDb.markWorkerInstruction(next.id, { state: "failed", finishedAt: Date.now() });
       this.emit({ type: "worker.instruction_finished", workerId: worker.id, instructionId: next.id, status: "failed", round: 0 });
       this.emitWorkerStatus(worker.id);
@@ -7367,7 +7388,7 @@ export class DaemonControlHub {
     else this.settleCliRound(workerId, instructionId, round, "completed");
   }
 
-  /** cli 回合结算：指令状态 / worker_done / 工作树提交 / Run 结算 / wait 唤醒 / 续跑 */
+  /** CLI 回合结算同样先完成工作树操作，再发布最终状态。 */
   private settleCliRound(
     workerId: string,
     instructionId: number,
@@ -7379,37 +7400,22 @@ export class DaemonControlHub {
     const task = worker?.task_id ? daemonDb.getTask(worker.task_id) : undefined;
     if (!worker || !task) return;
     const instruction = daemonDb.getWorkerInstruction(instructionId);
-    const overridden = instruction?.state === "overridden";
-    if (instruction && instruction.state === "running") {
-      const nextState = status === "completed" ? "done" : status === "cancelled" ? "cancelled" : "failed";
-      daemonDb.markWorkerInstruction(instructionId, { state: nextState, finishedAt: Date.now() });
-      this.emit({ type: "worker.instruction_finished", workerId, instructionId, status: nextState, round });
-      this.postWorkerDone(worker, instruction, status, task);
-    }
+    if (instruction?.state !== "running" || this.workerCurrentInstruction.get(workerId) !== instructionId) return;
+    const commitError = status === "completed" ? this.commitCompletedWorktree(task) : undefined;
+    if (commitError) status = "failed";
+
+    const nextState = status === "completed" ? "done" : status === "cancelled" ? "cancelled" : "failed";
     this.workerCurrentInstruction.delete(workerId);
     daemonDb.updateTaskStatus(task.id, status);
-    try {
-      if (task.isolation === "worktree" && task.worktreeState === "active" && task.worktreePath && fs.existsSync(task.worktreePath)) {
-        const res = commitWorktreeChanges(this.worktreeInfoOf(task), `myagent(${task.id}): ${task.prompt.slice(0, 60)}`);
-        this.broadcast({
-          type: "worktree.committed",
-          taskId: task.id,
-          branch: task.branchName,
-          changedFiles: res.changedFiles,
-          diffStat: res.diffStat,
-          hasChanges: res.hasChanges
-        });
-      }
-    } catch (err) {
-      console.error(`[WorkerCLI] 工作树自动提交失败（worker ${workerId}）: ${String(err)}`);
-    }
-    if (worker.run_task_id && !overridden) {
-      this.settleRunTask(worker, status, { unverifiable: opts.unverifiable, detail: opts.detail });
-    }
-    this.broadcast({ type: "task.finished", taskId: task.id, status });
+    daemonDb.markWorkerInstruction(instructionId, { state: nextState, finishedAt: Date.now() });
+    this.emit({ type: "worker.instruction_finished", workerId, instructionId, status: nextState, round });
+    this.postWorkerDone(worker, instruction, status, task);
+    if (worker.run_task_id) this.settleRunTask(worker, status, opts);
+    const error = commitError ?? (status === "failed" ? opts.detail : undefined);
+    this.broadcast({ type: "task.finished", taskId: task.id, status, ...(error && { error }) });
     this.emitWorkerStatus(workerId);
     this.resolveWorkerWaiters(workerId, "turn_complete");
-    void this.continueWorkerInstructions(workerId);
+    if (status !== "cancelled") void this.continueWorkerInstructions(workerId);
   }
 
   /** 打断 cli 回合：发中断键 + 拒绝该任务挂起审批 + 作废当前指令（已覆盖的保持 overridden） */
@@ -7421,18 +7427,13 @@ export class DaemonControlHub {
       }
     }
     const currentId = this.workerCurrentInstruction.get(worker.id);
-    this.workerCurrentInstruction.delete(worker.id);
     if (currentId !== undefined) {
       const instruction = daemonDb.getWorkerInstruction(currentId);
-      if (instruction && instruction.state === "running") {
-        daemonDb.markWorkerInstruction(currentId, { state: "cancelled", finishedAt: Date.now() });
-        this.emit({
-          type: "worker.instruction_finished",
-          workerId: worker.id,
-          instructionId: currentId,
-          status: "cancelled",
-          round: instruction.round ?? 0
-        });
+      if (instruction?.state === "running") {
+        this.settleCliRound(worker.id, currentId, instruction.round ?? 0, "cancelled");
+      } else {
+        // 覆盖指令保留 overridden，后续由新指令接手同一任务。
+        this.workerCurrentInstruction.delete(worker.id);
       }
     }
     return interrupted;

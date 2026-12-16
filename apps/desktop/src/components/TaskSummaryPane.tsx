@@ -127,7 +127,7 @@ export function TaskSummaryPane({
         if (item.kind === "approval" && item.approval.payload.filePath) {
           push(
             item.approval.payload.filePath,
-            item.resolved ? (item.approved ? "已写入" : "已拒绝") : "待审阅",
+            item.expired ? "已失效" : item.resolved ? (item.approved ? "已批准" : "已拒绝") : "待审阅",
             item.approval.payload.rootPath
           );
         }

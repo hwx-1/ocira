@@ -27,7 +27,7 @@ export function NewTaskSheet({
   const { active, peerOnline, projects, taskModels, capabilities, startTask, uploadAttachment } = useRemote();
   const [workspace, setWorkspace] = useState(initialWorkspace ?? "");
   const [choosingWorkspace, setChoosingWorkspace] = useState(false);
-  const [isolation, setIsolation] = useState<"local" | "worktree">("local");
+  const [isolation, setIsolation] = useState<"local" | "worktree">("worktree");
   const [prompt, setPrompt] = useState(initialPrompt ?? "");
   const [taskModelId, setTaskModelId] = useState<string | null>(null);
   const [requirePlanApproval, setRequirePlanApproval] = useState(false);
@@ -57,8 +57,12 @@ export function NewTaskSheet({
     setWorkspace(initialWorkspace ?? "");
     setImages([]);
     setRequirePlanApproval(false);
-    setIsolation("local");
   }, [active?.pairingId, initialWorkspace]);
+
+  // 直接修改原目录的选择仅适用于当前设备、当前项目和本次打开的任务。
+  useEffect(() => {
+    setIsolation("worktree");
+  }, [active?.pairingId, peerOnline, visible, workspace]);
 
   useEffect(() => {
     void prefs.get<string>(LAST_TASK_MODEL_PREF, "").then((saved) => {
@@ -165,13 +169,13 @@ export function NewTaskSheet({
             )}
             <TaskModelPicker models={taskModels} value={taskModelId} onChange={chooseModel} disabled={busy} />
             <FilterChips
-              options={[{ value: "local", label: "项目目录" }, { value: "worktree", label: "隔离工作树" }]}
+              options={[{ value: "worktree", label: "隔离工作树" }, { value: "local", label: "项目目录" }]}
               value={isolation}
               disabled={busy}
               onChange={setIsolation}
             />
             <Text style={[styles.hint, { color: theme.textSecondary }]}>
-              {isolation === "local" ? "直接修改所选目录。请先保存当前工作。" : "在独立分支执行，完成后可查看差异再应用。"}
+              {isolation === "local" ? "直接修改所选目录。请先保存当前工作。" : "在独立分支执行，完成后可查看差异再应用。非 Git 文件夹请选择「项目目录」。"}
             </Text>
             {taskControl ? (
               <View style={styles.row}>

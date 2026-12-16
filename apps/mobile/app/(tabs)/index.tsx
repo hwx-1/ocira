@@ -180,6 +180,8 @@ export default function HomeChatScreen() {
   const [target, setTarget] = useState<"cloud" | "desktop">("cloud");
   const [desktopMode, setDesktopMode] = useState<"task" | "chat">("task");
   const [desktopWorkspace, setDesktopWorkspace] = useState("");
+  const activeDevice = useRef(active?.pairingId);
+  activeDevice.current = active?.pairingId;
   const [desktopSessionId, setDesktopSessionId] = useState<string | null>(null);
   const [panel, setPanel] = useState<"more" | "destination" | "project" | "model" | null>(null);
   const [showLatest, setShowLatest] = useState(false);
@@ -730,10 +732,11 @@ export default function HomeChatScreen() {
                     );
                   })
                 : [];
+            if (activeDevice.current !== active.pairingId) throw new Error("已切换设备，请重新确认工作区。");
             const result = await startTask({
               prompt: promptWithFiles || "请查看附带的图片",
               workspace,
-              isolation: "local",
+              isolation: "worktree",
               attachmentIds
             });
             if (consumeDraft) {
@@ -1383,7 +1386,7 @@ export default function HomeChatScreen() {
           footnote={
             creatingTask ? "正在派发任务…"
               : target === "desktop" && (!active || !peerOnline) ? "电脑已离线，重新连接后可发送。"
-              : !keyboardOpen && target === "desktop" && desktopMode === "task" ? "直接在所选项目目录执行。需要隔离时，请使用新建电脑任务。"
+              : !keyboardOpen && target === "desktop" && desktopMode === "task" ? "使用 Git 工作树。直接修改原目录请选「新建电脑任务」。"
               : !inConversation && !keyboardOpen && target === "cloud" && currentModel ? currentModel.displayName : undefined
           }
           topSlot={
@@ -1529,7 +1532,7 @@ export default function HomeChatScreen() {
           ) : panel === "project" ? (
             <>
               <Text style={[styles.sheetSub, { color: theme.textSecondary }]}>
-                {projects.length ? "直接在所选项目目录执行任务。需要工作树隔离或计划审批时，请使用新建电脑任务。" : "请先在电脑端添加项目目录。"}
+                {projects.length ? "快捷派发使用独立工作树，请选择 Git 仓库根目录。普通文件夹或需要计划审批时，请使用「新建电脑任务」。" : "请先在电脑端添加项目目录。"}
               </Text>
               {projects.map((item) => (
                 <ListRow key={item.path} icon={Folder} title={item.name} subtitle={item.path}

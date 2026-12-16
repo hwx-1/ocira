@@ -1,3 +1,4 @@
+import type { DaemonEvent } from "@myagent/protocol-sdk";
 import { daemonDb } from "../db/sqlite.js";
 
 /**
@@ -11,16 +12,12 @@ export function recoverInterruptedTaskEvents(): { expiredApprovals: number; inte
 
   for (const approval of staleApprovals) {
     if (!approval.taskId || approval.taskId.startsWith("remote_")) continue;
-    daemonDb.appendTaskEvent(approval.taskId, {
-      type: approval.actionType === "plan.review" ? "plan.review_expired" : "approval.expired",
-      taskId: approval.taskId,
-      approvalId: approval.approvalId,
-      actionType: approval.actionType,
-      reason: "daemon-restart",
-      ...(approval.actionType === "plan.review" && typeof approval.payload.round === "number"
-        ? { round: approval.payload.round }
-        : {})
-    });
+    const { taskId, approvalId, actionType, payload } = approval;
+    const expired = { taskId, approvalId, reason: "daemon-restart" } as const;
+    const event: DaemonEvent = actionType === "plan.review"
+      ? { ...expired, type: "plan.review_expired", actionType, ...(typeof payload.round === "number" && { round: payload.round }) }
+      : { ...expired, type: "approval.expired", actionType };
+    daemonDb.appendTaskEvent(taskId, event);
   }
 
   for (const taskId of runningTaskIds) {
@@ -29,7 +26,7 @@ export function recoverInterruptedTaskEvents(): { expiredApprovals: number; inte
       taskId,
       status: "interrupted",
       reason: "daemon-restart"
-    });
+    } satisfies DaemonEvent);
   }
 
   return { expiredApprovals: staleApprovals.length, interruptedTasks };

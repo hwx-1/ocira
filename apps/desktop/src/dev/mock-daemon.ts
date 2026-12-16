@@ -1257,8 +1257,10 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
     }
     case "task.start": {
       const taskId = `task_mock${Math.random().toString(36).slice(2, 8)}`;
-      const isolation = params.isolation === "worktree" ? "worktree" : "local";
-      const workspace = String(params.workspace ?? "/Users/dev/projects/demo");
+      const project = String(params.workspace ?? "").trim();
+      const workspace = project || `/Users/dev/.myagent/workspaces/${taskId}`;
+      const isolation = params.isolation === "local" || params.isolation === "worktree"
+        ? params.isolation : project && !project.includes("not-git") ? "worktree" : "local";
       if (isolation === "worktree" && workspace.includes("not-git")) {
         throw new Error("该项目不是 Git 仓库，无法使用工作树隔离。请切换为「本地目录」模式。");
       }
@@ -1266,7 +1268,7 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
       for (const id of attachmentIds) {
         if (!attachments.has(id)) throw new Error(`附件不存在或已被清理: ${id}`);
       }
-      if (!projects.some((p) => p.path === workspace)) {
+      if (project && !projects.some((p) => p.path === workspace)) {
         const name = workspace.split("/").pop() || workspace;
         projects.push({ path: workspace, name, createdAt: Date.now() });
         broadcast({ type: "project.added", path: workspace, name });
@@ -1316,7 +1318,7 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
         });
         broadcast({ type: "dag.node_update", taskId, nodeId: "step_1", expertId: "backend-expert", status: "waiting_approval" });
       }, 3600);
-      return { taskId, status: "accepted", isolation, branch: task.branchName ?? undefined,
+      return { taskId, status: "accepted", isolation, workspacePath: workspace, branch: task.branchName ?? undefined,
         modelChoice, modelName: task.modelName, modelSource: task.modelSource };
     }
     case "task.followUp": {

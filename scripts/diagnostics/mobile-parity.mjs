@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { checkMetroSources } from "./metro-sources.mjs";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const read = path => readFileSync(path, "utf8");
@@ -45,11 +46,7 @@ if (!dir) {
         }
       }
     }
-    for (const file of inventory) {
-      const index = map.sources.indexOf("/" + file);
-      assert(index !== -1, platform + ": missing " + file);
-      assert(map.sourcesContent[index] === read(join(mobile, file)), platform + ": stale " + file);
-    }
+    checkMetroSources(mobile, platform, inventory, map);
     console.log(platform + ": " + inventory.size + " shared modules in Metro map.");
   }
   const meta = json(join(dir, "harmony.json"));
