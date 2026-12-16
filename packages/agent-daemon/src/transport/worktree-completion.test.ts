@@ -61,8 +61,43 @@ function fixture(kind: "builtin" | "cli", taskId: string) {
     else if (status === "cancelled") hub.stopWorker(workerId);
     else hub.settleCliRound(workerId, instruction.id, 1, status);
   }
-  return { info, finish, events, instructionId: instruction.id };
+  return { info, finish, events, instructionId: instruction.id, hub, workerId };
 }
+
+it("settles a CLI task if the process exits between approval and paste", async () => {
+  const taskId = "cli_paste";
+  const { info, events, instructionId, hub, workerId } = fixture("cli", taskId);
+  hub.workerCurrentInstruction.clear();
+  db.markWorkerInstruction(instructionId, { state: "queued" });
+  hub.workerStarting = new Set();
+  hub.requestApproval = async () => ({ approved: true });
+  hub.cliRuntime.info = () => ({});
+  hub.cliRuntime.paste = () => false;
+  await hub.pumpCliWorker(db.getWorker(workerId));
+  expect(db.getTask(taskId)?.status).toBe("failed");
+  expect(db.getWorkerInstruction(instructionId)?.state).toBe("failed");
+  expect(hub.workerCurrentInstruction.has(workerId)).toBe(false);
+  expect(events.filter(e => e.type === "worker.instruction_finished")).toHaveLength(1);
+  expect(events).toContainEqual(expect.objectContaining({ type: "task.finished", taskId, status: "failed" }));
+  expect(git(info.worktreePath, "rev-parse", "HEAD")).toBe(info.baseRef);
+}, 30_000);
+
+it("leaves no running instruction behind when a CLI fails to launch", async () => {
+  const { info, events, hub } = fixture("cli", "cli_start");
+  let id = "";
+  hub.cliRuntime.start = ({ workerId }: { workerId: string }) => {
+    id = workerId;
+    throw new Error("PTY unavailable");
+  };
+  await expect(hub.startCliWorker({ projectPath: info.repoRoot, command: ["fixture"], spec: "test" }))
+    .rejects.toThrow("PTY unavailable");
+  const worker = db.getWorker(id)!;
+  expect(db.getTask(worker.task_id!)?.status).toBe("failed");
+  expect(db.listWorkerInstructions(id)[0]?.state).toBe("failed");
+  expect(hub.workerCurrentInstruction.has(id)).toBe(false);
+  expect(worker.released_at).toBeTruthy();
+  expect(events).toContainEqual(expect.objectContaining({ type: "task.finished", taskId: worker.task_id, status: "failed" }));
+}, 30_000);
 
 it.each([
   ["builtin", "failed"], ["builtin", "cancelled"], ["builtin", "waiting_input"],

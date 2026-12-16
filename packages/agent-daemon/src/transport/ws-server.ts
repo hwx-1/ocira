@@ -7252,7 +7252,13 @@ export class DaemonControlHub {
     this.workerCurrentInstruction.set(workerId, instruction.id);
 
     // 首条指令走 argv 槽位（`<cmd> [args] -- "<spec>"`），后续指令才走 bracketed paste 注入
-    this.cliRuntime.start({ workerId, cwd: worktree.worktreePath, command, spec });
+    try {
+      this.cliRuntime.start({ workerId, cwd: worktree.worktreePath, command, spec });
+    } catch (err) {
+      this.settleCliRound(workerId, instruction.id, 1, "failed", { detail: "外部 CLI 启动失败" });
+      this.releaseWorker(workerId, "launch-failed");
+      throw err;
+    }
     daemonDb.setWorkerTerminal(workerId, `cli:${workerId}`);
     daemonDb.updateTaskStatus(taskId, "running");
     this.broadcast({
@@ -7292,6 +7298,12 @@ export class DaemonControlHub {
       await this.startCliTurn(worker, next);
     } catch (err) {
       console.error(`[WorkerCLI] 注入指令失败（worker ${worker.id}）: ${String(err)}`);
+      // 审批后终端也可能退出。已开始的回合必须同时结束任务和指令。
+      if (this.workerCurrentInstruction.get(worker.id) === next.id) {
+        const round = daemonDb.getWorkerInstruction(next.id)?.round ?? 0;
+        this.settleCliRound(worker.id, next.id, round, "failed", { unverifiable: true, detail: "外部 CLI 未确认收到指令" });
+        return;
+      }
       daemonDb.markWorkerInstruction(next.id, { state: "failed", finishedAt: Date.now() });
       this.emit({ type: "worker.instruction_finished", workerId: worker.id, instructionId: next.id, status: "failed", round: 0 });
       this.emitWorkerStatus(worker.id);
@@ -7366,7 +7378,8 @@ export class DaemonControlHub {
     this.emit({ type: "worker.instruction_finished", workerId, instructionId, status: nextState, round });
     this.postWorkerDone(worker, instruction, status, task);
     if (worker.run_task_id) this.settleRunTask(worker, status, opts);
-    this.broadcast({ type: "task.finished", taskId: task.id, status, ...(commitError && { error: commitError }) });
+    const error = commitError ?? (status === "failed" ? opts.detail : undefined);
+    this.broadcast({ type: "task.finished", taskId: task.id, status, ...(error && { error }) });
     this.emitWorkerStatus(workerId);
     this.resolveWorkerWaiters(workerId, "turn_complete");
     if (status !== "cancelled") void this.continueWorkerInstructions(workerId);
