@@ -3,6 +3,7 @@
  * 移动端在其上补充 iOS 质感所需的层级、阴影、字阶与动效参数。
  */
 import type { ViewStyle } from "react-native";
+export { monoFont } from "./mono-font";
 
 export type ThemeMode = "light" | "dark";
 
@@ -175,6 +176,3 @@ export function shadow(level: ShadowLevel, theme: Theme): ViewStyle {
     elevation: 10
   };
 }
-
-/** 等宽字体栈：iOS 用 SF Mono / Menlo */
-export const monoFont = "Menlo";

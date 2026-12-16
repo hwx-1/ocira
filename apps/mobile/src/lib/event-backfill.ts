@@ -38,6 +38,10 @@ export async function drainEventGap<T extends BackfillRecord>(params: {
     }
 
     const result = await params.fetchPage(cursor, pageSize);
+    // A device switch can happen during the fetch. Do not replay or ACK across connections.
+    if (params.shouldContinue && !params.shouldContinue()) {
+      return { cursor, completed: false, pages: page + 1, records };
+    }
     const pageRecords = result.events ?? [];
     if (pageRecords.length === 0) {
       await params.onAck(cursor);

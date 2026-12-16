@@ -4335,19 +4335,17 @@ export class DaemonControlHub {
               );
               return;
             }
-            pushManager.register(pairingId, {
-              token: String(params.token || ""),
-              platform: String(params.platform || "ios"),
-              clientName: typeof params.clientName === "string" ? params.clientName : undefined
-            });
-            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { registered: true } }));
+            const result = remoteManager.canUpdatePush(pairingId, ws, params.platform === "harmony")
+              ? pushManager.register(pairingId, params)
+              : { registered: false, reason: "inactive_pairing" };
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result }));
           } else if (method === "notifications.unregisterPush") {
             const pairingId = this.remotePairingIds.get(ws);
             ws.send(
               JSON.stringify({
                 jsonrpc: "2.0",
                 id,
-                result: { unregistered: pairingId ? pushManager.unregister(pairingId) : false }
+                result: { unregistered: pairingId && remoteManager.canUpdatePush(pairingId, ws, false) ? pushManager.unregister(pairingId) : false }
               })
             );
           } else if (method === "approval.resolve") {

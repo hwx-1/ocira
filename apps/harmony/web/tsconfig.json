@@ -1,0 +1,18 @@
+{
+  "extends": "../../mobile/tsconfig.json",
+  "compilerOptions": {
+    "paths": {
+      "@/*": [
+        "../../mobile/src/*"
+      ],
+      "react-native": [
+        "../../mobile/node_modules/react-native/types_generated/index.d.ts"
+      ]
+    }
+  },
+  "include": [
+    "src/**/*.ts",
+    "src/**/*.tsx",
+    "test/desktop.ts"
+  ]
+}

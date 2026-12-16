@@ -1,9 +1,9 @@
+import { requireHttpsGateway } from "@/lib/cloud-api";
 import Constants from "expo-constants";
 import * as Haptics from "expo-haptics";
-import * as Notifications from "expo-notifications";
 import { useRouter } from "expo-router";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { AppState, Linking, ScrollView, StyleSheet, Text, View } from "react-native";
+import { AppState, ScrollView, StyleSheet, Text, View } from "react-native";
 import {
   Bell, Brain, ChartNoAxesColumn, Check, Laptop, LogOut, Menu, Moon,
   Pencil, QrCode, RefreshCw, Smartphone, Sun, Trash2
@@ -11,7 +11,7 @@ import {
 import { CircleButton, ListRow, SectionLabel, TopBar } from "@/components/ChatChrome";
 import { Appear, Banner, Button, Field, IconButton, PressableScale, Screen, Sheet } from "@/components/ui";
 import { formatRelativeTime } from "@/lib/format";
-import type { PushPermission } from "@/lib/push";
+import { openPushSettings, readPushPermission, type PushPermission } from "@/lib/push";
 import type { ChatBillingOverview } from "@/lib/types";
 import { useChat } from "@/state/chat";
 import { useDrawer } from "@/state/drawer";
@@ -81,6 +81,7 @@ export default function ProfileScreen() {
   const appearance = APPEARANCE_OPTIONS.find((option) => option.value === preference) ?? APPEARANCE_OPTIONS[0];
   const pushSummary = permission === "granted"
     ? pushState.remote ? "在线和离线" : "已允许通知"
+    : permission === "channel-blocked" ? "任务与审批通知已关闭"
     : permission === "denied" ? "系统已关闭通知" : "未开启";
 
   const loadOverview = useCallback(async () => {
@@ -106,17 +107,18 @@ export default function ProfileScreen() {
   useEffect(() => {
     setPermission(pushState.permission);
     // Returning from the OS settings may change authorization without a reconnect.
-    let alive = true;
+    let revision = 0;
     const syncPermission = () => {
-      void Notifications.getPermissionsAsync().then((result) => {
-        if (alive) setPermission(result.granted ? "granted" : result.canAskAgain ? "undetermined" : "denied");
+      const request = ++revision;
+      void readPushPermission().then((result) => {
+        if (request === revision) setPermission(result);
       }).catch(() => undefined);
     };
     syncPermission();
     const subscription = AppState.addEventListener("change", (next) => {
       if (next === "active") syncPermission();
     });
-    return () => { alive = false; subscription.remove(); };
+    return () => { revision++; subscription.remove(); };
   }, [pushState.permission]);
 
   const show = (next: Panel | null) => {
@@ -157,7 +159,7 @@ export default function ProfileScreen() {
           break;
         }
         case "gateway":
-          if (!await api.setServerUrl(draft)) throw new Error("请输入以 http:// 或 https:// 开头的服务器地址");
+          if (!await api.setServerUrl(draft)) throw new Error(requireHttpsGateway ? "请输入有效的 HTTPS 服务器地址" : "请输入有效的 HTTP 或 HTTPS 服务器地址");
           break;
         case "forget":
           if (!device) throw new Error("这台设备已不在配对列表中");
@@ -178,7 +180,7 @@ export default function ProfileScreen() {
             await enablePush();
             return;
           }
-          await Linking.openSettings();
+          await openPushSettings(permission);
           return;
         default:
           return;
@@ -313,21 +315,23 @@ export default function ProfileScreen() {
           {panel === "notifications" ? (
             <>
               <Text style={[typeScale.body, { color: theme.text }]}>
-                {permission === "denied" ? "通知权限已关闭。请在系统设置中允许 Ocira 发送通知。" :
+                {permission === "channel-blocked" ? "系统已关闭「任务与审批」通知渠道。请在系统设置中重新开启，才能收到任务进度和审批提醒。" :
+                  permission === "denied" ? "通知权限已关闭。请在系统设置中允许 Ocira 发送通知。" :
                   permission === "granted" ? pushState.remote ? "可以接收在线与离线通知。" : "系统允许发送通知。离线提醒还需要桌面端连接和推送配置。" :
                   "收到待审批请求或任务结束时，Ocira 可以通知你。"}
               </Text>
               {permission === "granted" && pushState.remoteMessage ? (
                 <Text style={[typeScale.footnote, { color: theme.textSecondary }]}>{pushState.remoteMessage}</Text>
               ) : null}
-              {!active && permission !== "denied" ? (
+              {!active && permission !== "denied" && permission !== "channel-blocked" ? (
                 <Button label={pairings.length ? "选择桌面端" : "配对桌面端"} icon={Laptop}
                   onPress={() => {
                     show(pairings.length ? "devices" : null);
                     if (!pairings.length) router.push("/pair");
                   }} />
               ) : (
-                <Button label={permission === "undetermined" ? "允许通知" :
+                <Button label={permission === "channel-blocked" ? "打开任务与审批通知设置" :
+                  permission === "undetermined" ? "允许通知" :
                   permission === "granted" && pushState.permission !== "granted" ? "更新通知权限" : "打开系统设置"}
                   icon={Bell} loading={saving} onPress={() => void submit()} />
               )}

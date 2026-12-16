@@ -119,7 +119,7 @@ pnpm desktop:dev        # 桌面端（端口 1420）
 |  ├─ [Web]      Next.js 15 + React 19 + Tailwind + shadcn/ui  官网 + /app 纯对话工作台  |
 |  ├─ [CLI]      Ink 5 (React for CLI)  终端 TUI、Y/N 快捷审批、队列与认领命令           |
 |  ├─ [Desktop]  Tauri 2 (Rust) + Vite + Monaco  对话 / 任务 / 文件 / 编辑器 / 设置     |
-|  └─ [Mobile]   React Native (Expo)  云端对话 + 远程操作桌面端（Android / 鸿蒙后续）     |
+|  └─ [Mobile]   共享 React 页面 (iOS / Android Expo，鸿蒙 ArkWeb + ArkTS)     |
 +==========================================|===========================================+
                                            | JSON-RPC 2.0（Request/Response + Event Stream）
                                            v
@@ -251,7 +251,7 @@ pnpm desktop:dev        # 桌面端（端口 1420）
 
 | 方向 | 计划 |
 | :--- | :--- |
-| **全平台移动端** | 基于共享 `protocol-sdk` 契约，用 Flutter-OH 一套代码补齐 Android / 纯血鸿蒙，三端共用同一账号与额度 |
+| **全平台移动端** | iOS、Android、HarmonyOS NEXT 共享页面和云端协议；按 [对齐验收清单](docs/mobile-parity.md) 验证系统能力、签名和发布 |
 | **跨机器共享队列** | 当前队列与认领在单引擎内闭环；多机场景需设计跨实例同步与租约机制（等真实多机需求出现再做） |
 | **云端执行（可选）** | 保留「本机执行」为默认；未来为无本机环境的用户提供云端沙箱执行，但平台 Key 永不下发与本机优先两条原则不变 |
 | **多租户与团队协作** | 团队套餐下的成员 / 项目 / 专家共享与权限模型，审计日志导出 |
@@ -327,6 +327,7 @@ pnpm --filter @myagent/daemon service install      # 引擎注册为 macOS Launc
 
 | 文档 | 内容 |
 | :--- | :--- |
+| [移动端三端对齐验收](docs/mobile-parity.md) | iOS、Android、HarmonyOS NEXT 路由清单、原生能力与测试矩阵 |
 | [桌面编辑器迁移](docs/desktop-editor-migration.md) | 从 VS Code、Cursor、Codex 迁移配置和项目，预览、撤销及兼容范围 |
 | [BLUEPRINT_AND_FRAMEWORK.md](docs/BLUEPRINT_AND_FRAMEWORK.md) | 六层技术框架全景、业务链路数据流、四阶段演进蓝图 |
 | [BASELINE_AND_PROGRESS.md](docs/BASELINE_AND_PROGRESS.md) | 五项工程基线、模块进度总览、待完成清单 |

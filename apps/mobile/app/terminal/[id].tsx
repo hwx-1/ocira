@@ -1,3 +1,4 @@
+import { mobileDeviceName } from "@/lib/device-name";
 import { useFocusEffect, useLocalSearchParams, useRouter } from "expo-router";
 import { useCallback, useEffect, useRef, useState, type ElementRef } from "react";
 import { ActivityIndicator, KeyboardAvoidingView, Platform, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
@@ -130,7 +131,7 @@ export default function TerminalMirrorScreen() {
         await request("terminal.releaseInput", { terminalId });
         if (seq === generation.current) setLease(null);
       } else {
-        const result = await request<TerminalInputLease>("terminal.claimInput", { terminalId, clientId: "iPhone" });
+        const result = await request<TerminalInputLease>("terminal.claimInput", { terminalId, clientId: mobileDeviceName() });
         if (seq === generation.current) setLease(result);
       }
       if (seq === generation.current) setError(null);

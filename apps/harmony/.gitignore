@@ -1,0 +1,13 @@
+.ohos/
+.idea/
+.hvigor/
+build/
+oh_modules/
+local.properties
+*.p12
+*.cer
+*.p7b
+*.csr
+*.hap
+*.app
+/entry/src/main/resources/rawfile/web/

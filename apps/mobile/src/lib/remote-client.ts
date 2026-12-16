@@ -175,6 +175,10 @@ export class RemoteEngineClient {
   }
 
   /** 宿主在握手里声明的能力位（v1 恒为空） */
+  public get activePairingId(): string | undefined {
+    return this.pairing?.pairingId;
+  }
+
   public get capabilities(): string[] {
     return this.hostCapabilities;
   }

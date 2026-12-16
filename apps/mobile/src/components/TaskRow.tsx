@@ -1,4 +1,4 @@
-import { StyleSheet, Text, View } from "react-native";
+import { StyleSheet, Text, useWindowDimensions, View } from "react-native";
 import { basename, taskAttentionLabel, taskStatusLabel, taskStatusTone } from "../lib/format";
 import { taskRecency, taskRecencyLabel } from "../lib/task-project-groups";
 import type { CloudTaskSummary, PendingApproval, TaskStatus, TaskSummary } from "../lib/types";
@@ -27,6 +27,8 @@ export function TaskRow({
   grouped?: boolean;
 }) {
   const { theme } = useTheme();
+  const { width, fontScale } = useWindowDimensions();
+  const stackTime = width / Math.max(1, fontScale) < 375;
   // 云端任务只保存字符串状态，取值与本地一致，按同一套文案/色调映射。
   const status = task.status as TaskStatus;
   const active = status === "running" || status === "queued";
@@ -62,13 +64,12 @@ export function TaskRow({
         <Text style={[styles.title, { color: theme.text }]} numberOfLines={1}>
           {task.title?.trim() || task.prompt}
         </Text>
-        <Text style={[styles.sub, { color: theme.textTertiary }]} numberOfLines={1}>
+        <Text style={[styles.sub, { color: theme.textSecondary }]} numberOfLines={stackTime ? 2 : 1}>
           {metaParts.join(" · ")}
         </Text>
+        {stackTime ? <Text style={[typeScale.caption, { color: theme.textSecondary }]}>{taskRecencyLabel(recency)}</Text> : null}
       </View>
-      <Text style={[styles.time, { color: theme.textTertiary }]}>
-        {taskRecencyLabel(recency)}
-      </Text>
+      {!stackTime ? <Text style={[styles.time, { color: theme.textSecondary }]}>{taskRecencyLabel(recency)}</Text> : null}
     </PressableScale>
   );
 }

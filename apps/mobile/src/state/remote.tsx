@@ -1,9 +1,11 @@
+import { mobileDeviceName } from "../lib/device-name";
 import Constants from "expo-constants";
-import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { AppState, Platform } from "react-native";
 import { drainEventGap, EVENT_PAGE_SIZE } from "../lib/event-backfill";
 import { describeEvent, eventTone, type Tone } from "../lib/format";
-import { loadPairings, removePairing, savePairing } from "../lib/pairings";
+import { loadPairings, removePairings, savePairing, type PairingIdentity } from "../lib/pairings";
+import { createRemoteSnapshots } from "../lib/remote-snapshots";
 import {
   configureNotificationHandler,
   getPushState,
@@ -20,7 +22,6 @@ import type {
   RemotePairingRecord,
   RemoteSubscribeResult,
   TaskEventsResult,
-  TaskListSyncResult,
   TaskModelOption,
   TaskSummary,
   AttachmentInfo,
@@ -36,10 +37,10 @@ export interface RemoteLogLine {
   taskId?: string;
 }
 
-type SyncScope = "active" | "archived";
-
 interface RemoteContextValue {
   pairings: RemotePairingRecord[];
+  pairingWarning: string | null;
+  retryPairings: () => void;
   active: RemotePairingRecord | null;
   state: RemoteConnectionState;
   /** 桌面宿主是否在线 */
@@ -104,7 +105,11 @@ const ACK_BATCH = 20;
 const ACK_INTERVAL_MS = 2000;
 
 export function RemoteProvider({ children }: { children: ReactNode }) {
-  const { session } = useSession();
+  const { api, session } = useSession();
+  const userId = session?.user.id;
+  const gateway = api.getServerUrl();
+  const owner = useMemo(() => userId ? { userId, gateway } : null, [userId, gateway]);
+  const [pairingWarning, setPairingWarning] = useState<string | null>(null);
   const [pairings, setPairings] = useState<RemotePairingRecord[]>([]);
   const [active, setActive] = useState<RemotePairingRecord | null>(null);
   const [state, setState] = useState<RemoteConnectionState>("idle");
@@ -130,10 +135,10 @@ export function RemoteProvider({ children }: { children: ReactNode }) {
   const logSeqRef = useRef(0);
   const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const extraListenersRef = useRef(new Set<(event: DaemonEvent, opts?: { replay?: boolean }) => void>());
-  const accountRef = useRef<string | null>(null);
-  /** 行数据与快照 id（增量合并的事实来源，state 只是投影） */
-  const rowsRef = useRef<Record<SyncScope, TaskSummary[]>>({ active: [], archived: [] });
-  const snapshotIdsRef = useRef<Partial<Record<SyncScope, string>>>({});
+  const accountRef = useRef<PairingIdentity | null>(null);
+  const pairingLoadRef = useRef(0);
+  const snapshots = useMemo(() => createRemoteSnapshots(), []);
+  const pushAttempt = useRef(0);
   /** 事件流续订状态：token 绑定当前配对，跨重连复用 */
   const streamRef = useRef<{ pairingId?: string; token?: string; lastSeq: number; unacked: number }>({
     lastSeq: 0,
@@ -149,70 +154,28 @@ export function RemoteProvider({ children }: { children: ReactNode }) {
     setTaskModels([]);
     setLogs([]);
     seqRef.current = 0;
-    rowsRef.current = { active: [], archived: [] };
-    snapshotIdsRef.current = {};
+    snapshots.clear();
+    if (refreshTimerRef.current) clearTimeout(refreshTimerRef.current);
+    refreshTimerRef.current = null;
     setResyncedAt(null);
-  }, []);
-
-  /** 单个 scope 的列表同步：宿主支持快照增量时走增量，否则回落全量 */
-  const syncScope = useCallback(async (client: RemoteEngineClient, scope: SyncScope, limit: number): Promise<TaskSummary[]> => {
-    const archived = scope === "archived";
-    if (!client.capabilities.includes("remote.tasks.snapshot.v1")) {
-      const rows = await client.request<TaskSummary[]>("task.list", archived ? { limit, archived: true } : { limit });
-      rowsRef.current[scope] = rows ?? [];
-      snapshotIdsRef.current[scope] = undefined;
-      return rowsRef.current[scope];
-    }
-
-    const after = snapshotIdsRef.current[scope];
-    const result = await client.request<TaskListSyncResult>("task.list", {
-      limit,
-      acceptRowDelta: true,
-      ...(archived ? { archived: true } : {}),
-      ...(after ? { afterSnapshotId: after } : {})
-    });
-    snapshotIdsRef.current[scope] = result.snapshotId;
-    if (result.unchanged) return rowsRef.current[scope];
-
-    if (result.rows) {
-      // 之前持有快照却拿到全量：说明快照已被淘汰或行漂移，提示一次
-      if (after) setResyncedAt(Date.now());
-      rowsRef.current[scope] = result.rows;
-      return rowsRef.current[scope];
-    }
-    if (result.delta) {
-      const byId = new Map(rowsRef.current[scope].map((task) => [task.id, task]));
-      for (const row of result.delta.upserts) byId.set(row.id, row);
-      for (const id of result.delta.removes) byId.delete(id);
-      const order = result.order;
-      const merged = [...byId.values()];
-      rowsRef.current[scope] = order
-        ? order.map((id) => byId.get(id)).filter((task): task is TaskSummary => task !== undefined)
-        : merged.sort((a, b) => b.createdAt - a.createdAt);
-    }
-    return rowsRef.current[scope];
-  }, []);
+    setError(null);
+    ++pushAttempt.current;
+    setPushState(previous => ({ permission: previous.permission, remote: false, remoteMessage: null }));
+  }, [snapshots]);
 
   const refresh = useCallback(async () => {
     const client = clientRef.current;
-    if (!client || !client.connected) return;
-    try {
-      const [activeRows, archivedRows, approvalList, projectList, modelSnapshot] = await Promise.all([
-        syncScope(client, "active", 50),
-        syncScope(client, "archived", 30),
-        client.request<PendingApproval[]>("approval.list", {}),
-        client.request<ProjectInfo[]>("project.list", {}),
-        client.request<{ taskModels?: TaskModelOption[] }>("models.snapshot", {})
-      ]);
-      setTasks(activeRows);
-      setArchivedTasks(archivedRows);
-      setApprovals(approvalList ?? []);
-      setProjects(projectList ?? []);
-      setTaskModels(modelSnapshot?.taskModels ?? []);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    }
-  }, [syncScope]);
+    const account = accountRef.current;
+    if (!client || !account) return;
+    await snapshots.refresh(JSON.stringify([account.gateway, account.userId]), client, view => {
+      setTasks(view.tasks);
+      setArchivedTasks(view.archivedTasks);
+      setApprovals(view.approvals);
+      setProjects(view.projects);
+      setTaskModels(view.models);
+      if (view.resynced) setResyncedAt(Date.now());
+    }, err => setError(err instanceof Error ? err.message : String(err)));
+  }, [snapshots]);
 
   const scheduleRefresh = useCallback(() => {
     if (refreshTimerRef.current) return;
@@ -263,18 +226,19 @@ export function RemoteProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
-  const backfillRunningRef = useRef(false);
+  const backfillRunningRef = useRef<typeof streamRef.current | null>(null);
   const backfill = useCallback(async (fromSeq: number, targetSeq?: number) => {
     const client = clientRef.current;
-    if (!client || !client.connected || backfillRunningRef.current) return;
-    backfillRunningRef.current = true;
+    const stream = streamRef.current;
+    if (!client || !client.connected || backfillRunningRef.current === stream) return;
+    backfillRunningRef.current = stream;
     try {
       // 大缺口必须循环补完：宿主在收到 gapTo 的 ack 前会保持 paused，单次 500 条会永久卡住。
       await drainEventGap({
         fromSeq,
         toSeq: targetSeq,
         pageSize: EVENT_PAGE_SIZE,
-        shouldContinue: () => client.connected,
+        shouldContinue: () => streamRef.current === stream && clientRef.current === client && client.connected,
         fetchPage: (cursor, limit) =>
           client.request<TaskEventsResult>("task.events", { sinceSeq: cursor, limit }),
         onRecord: (record) => {
@@ -282,38 +246,74 @@ export function RemoteProvider({ children }: { children: ReactNode }) {
         },
         onAck: (cursor) => {
           // 即使记录已在实时流中见过，也要推进到实际返回位置，才能解除宿主 paused。
-          streamRef.current.lastSeq = Math.max(streamRef.current.lastSeq, cursor);
+          if (streamRef.current !== stream) return;
+          stream.lastSeq = Math.max(stream.lastSeq, cursor);
           return flushAck(true);
         }
       });
     } catch {
       // 保留当前 lastSeq；下一次 gap / 重连 / 手动刷新会继续，不推进未收到的事件。
     } finally {
-      backfillRunningRef.current = false;
+      if (backfillRunningRef.current === stream) backfillRunningRef.current = null;
     }
   }, [flushAck]);
 
-  /** 应用推送状态：拿到 token 且宿主支持时把凭证注册到宿主（失败不影响在线通知） */
-  const applyPushState = useCallback(async (next: PushState) => {
-    setPushState(next);
+  /** Revoke only the currently authenticated pairing, and don't delay removing local keys. */
+  const releasePush = useCallback(async (pairingId: string | undefined) => {
     const client = clientRef.current;
-    if (!next.remote || !next.token || !client?.connected) return;
-    if (!client.capabilities.includes("notifications.remote-push.v1")) return;
+    if (!pairingId || !client?.connected || client.activePairingId !== pairingId ||
+        !client.capabilities.includes("notifications.remote-push.v1")) return;
+    ++pushAttempt.current;
+    let timeout: ReturnType<typeof setTimeout> | undefined;
     try {
-      await client.request("notifications.registerPush", {
+      await Promise.race([
+        client.request("notifications.unregisterPush", {}),
+        new Promise<void>((resolve) => { timeout = setTimeout(resolve, 1_200); })
+      ]);
+    } catch { /* A host already offline can be revoked in the desktop pairing list. */ }
+    finally { if (timeout) clearTimeout(timeout); }
+  }, []);
+
+  /** Token acquisition isn't successful delivery. Show offline push only after host registration. */
+  const applyPushState = useCallback(async (next: PushState) => {
+    const attempt = ++pushAttempt.current;
+    const client = clientRef.current;
+    const update = (state: PushState) => {
+      if (pushAttempt.current === attempt && client === clientRef.current) setPushState(state);
+    };
+    if (!next.remote || !next.token) { update(next); return; }
+    const offline = (remoteMessage: string) => update({ ...next, remote: false, remoteMessage });
+    if (!client?.connected) { offline("桌面端未连接；连接后再注册离线通知"); return; }
+    const harmony = (Platform.OS as string) === "harmony";
+    if (!client.capabilities.includes("notifications.remote-push.v1") ||
+        (harmony && !client.capabilities.some(capability => capability === "notifications.harmony-push.v1"))) {
+      offline(harmony ? "桌面端未启用鸿蒙 Push Kit，仍可使用在线通知" : "此桌面端不支持离线通知");
+      return;
+    }
+    offline("正在向桌面端注册离线通知…");
+    try {
+      const result = await client.request<{ registered?: boolean; reason?: string }>("notifications.registerPush", {
         token: next.token,
         platform: Platform.OS,
-        clientName: Constants.deviceName ?? "iPhone"
+        clientName: mobileDeviceName()
       });
+      if (result?.registered !== true) {
+        offline(result?.reason === "harmony_not_configured"
+          ? "桌面端未配置鸿蒙 Push Kit，仍可使用在线通知"
+          : "桌面端未接受离线通知注册，仍可使用在线通知");
+        return;
+      }
+      update(next);
     } catch {
-      // 注册失败只影响离线推送，在线通知照常
+      offline("离线通知注册失败，仍可使用在线通知");
     }
   }, []);
 
   /** 用户主动开启：申请通知权限 + 尝试离线推送（没有 APNs 凭证时降级为仅在线通知） */
   const enablePush = useCallback(async () => {
+    const stream = streamRef.current;
     const next = await setupPush();
-    await applyPushState(next);
+    if (streamRef.current === stream) await applyPushState(next);
   }, [applyPushState]);
 
   const handleEvent = useCallback(
@@ -395,6 +395,7 @@ export function RemoteProvider({ children }: { children: ReactNode }) {
     const client = new RemoteEngineClient();
     client.setClientAppVersion(Constants.expoConfig?.version ?? undefined);
     client.onState((next, message) => {
+      if (clientRef.current !== client) return;
       setState(next);
       if (next === "failed") setError(message ?? "远程操作连接失败");
       if (next === "connected") {
@@ -406,58 +407,80 @@ export function RemoteProvider({ children }: { children: ReactNode }) {
         setCapabilities([]);
       }
     });
-    client.onPeer(setPeerOnline);
-    client.onEvent((event) => handleEventRef.current(event));
+    client.onPeer((online) => {
+      if (clientRef.current !== client) return;
+      if (!online) snapshots.clear();
+      setPeerOnline(online);
+    });
+    client.onEvent((event) => {
+      if (clientRef.current === client) handleEventRef.current(event);
+    });
     clientRef.current = client;
     return client;
-  }, []);
+  }, [snapshots]);
 
-  // 账号维度：登录后加载配对；换号或登出时旧凭证整体作废
-  useEffect(() => {
-    const email = session?.user.email ?? null;
-    if (accountRef.current === email) return;
-    const previous = accountRef.current;
-    accountRef.current = email;
-
-    if (email !== null && previous === null) {
-      void (async () => {
-        const list = await loadPairings();
-        setPairings(list);
-        const savedId = await prefs.get<string>(ACTIVE_PAIRING_PREF, "");
-        const found = list.find((item) => item.pairingId === savedId);
-        if (found) setActive(found);
-      })();
-      return;
-    }
-
+  const retryPairings = useCallback(() => {
+    if (!owner || accountRef.current !== owner) return;
+    const generation = ++pairingLoadRef.current;
+    const current = () => accountRef.current === owner && pairingLoadRef.current === generation;
+    setPairingWarning(null);
     void (async () => {
-      const list = await loadPairings();
-      for (const record of list) await removePairing(record.pairingId);
+      const { records, unverified } = await loadPairings(owner, () => api.listPairingProofs(), current);
+      if (!current()) return;
+      const savedId = await prefs.get<string>(ACTIVE_PAIRING_PREF, "");
+      if (!current()) return;
+      setPairings(records);
+      if (unverified) setPairingWarning("部分旧配对尚未通过当前账号验证，已暂时隐藏。联网后可重试或重新扫码配对。");
+      const found = records.find((item) => item.pairingId === savedId);
+      if (found) setActive(previous => previous ?? found);
+    })().catch(() => {
+      if (current()) setPairingWarning("读取已配对设备失败，请重试。");
+    });
+  }, [api, owner]);
+
+  // Clear visible data before painting a new account. Detach the old client
+  // immediately, but allow its bounded notification revocation to finish.
+  useLayoutEffect(() => {
+    const previous = accountRef.current;
+    accountRef.current = owner;
+    ++pairingLoadRef.current;
+    if (previous && previous !== owner) {
+      const old = clientRef.current;
+      const releasing = releasePush(old?.activePairingId);
+      clientRef.current = null;
+      void releasing.finally(() => old?.disconnect());
+      streamRef.current = { lastSeq: 0, unacked: 0 };
+      clearData();
+      setState("idle");
+      setPeerOnline(false);
+      setCapabilities([]);
+      setProtocol(1);
+      setPairingWarning(null);
       setPairings([]);
       setActive(null);
-      await prefs.set(ACTIVE_PAIRING_PREF, "");
-    })();
-  }, [session]);
+      void removePairings(previous).catch(() => undefined);
+      void prefs.set(ACTIVE_PAIRING_PREF, "");
+    }
+    if (owner) retryPairings();
+    return () => { ++pairingLoadRef.current; };
+  }, [owner, clearData, releasePush, retryPairings]);
 
-  // 连接 / 断开当前配对
-  useEffect(() => {
+  // A pairing change invalidates both snapshot cursors and event high-water
+  // marks. Automatic reconnects within the same pairing keep stream state.
+  useLayoutEffect(() => {
+    clearData();
     const client = getClient();
+    const stream = streamRef.current = { pairingId: active?.pairingId, lastSeq: 0, unacked: 0 };
+    setPeerOnline(false);
+    setProtocol(1);
+    setCapabilities([]);
     if (!active) {
       client.disconnect();
       setState("idle");
-      setPeerOnline(false);
-      setProtocol(1);
-      setCapabilities([]);
-      clearData();
       return;
     }
-    // 换了配对：旧 streamToken 失效，重新订阅
-    if (streamRef.current.pairingId !== active.pairingId) {
-      streamRef.current = { pairingId: active.pairingId, lastSeq: 0, unacked: 0 };
-    }
-    clearData();
     void client.connect(active).catch((err: unknown) => {
-      setError(err instanceof Error ? err.message : String(err));
+      if (streamRef.current === stream) setError(err instanceof Error ? err.message : String(err));
     });
   }, [active, clearData, getClient]);
 
@@ -478,10 +501,12 @@ export function RemoteProvider({ children }: { children: ReactNode }) {
   // 连接就绪后静默探测推送状态（不弹权限框）：权限已授予则顺带注册离线推送凭证
   useEffect(() => {
     if (state !== "connected") return;
-    void (async () => {
-      const next = await getPushState();
-      await applyPushState(next);
-    })();
+    let current = true;
+    const stream = streamRef.current;
+    void getPushState().then(next => {
+      if (current && streamRef.current === stream) return applyPushState(next);
+    });
+    return () => { current = false; };
   }, [state, applyPushState]);
 
   // 定时把未确认的事件推进给宿主
@@ -496,16 +521,19 @@ export function RemoteProvider({ children }: { children: ReactNode }) {
   useEffect(
     () => () => {
       if (refreshTimerRef.current) clearTimeout(refreshTimerRef.current);
+      snapshots.clear();
       clientRef.current?.disconnect();
     },
-    []
+    [snapshots]
   );
 
   const request = useCallback(<T,>(method: string, params: Record<string, unknown> = {}): Promise<T> => {
     const client = clientRef.current;
-    if (!client) return Promise.reject(new Error("尚未连接桌面端"));
+    if (!client || !active || accountRef.current !== owner || client.activePairingId !== active.pairingId) {
+      return Promise.reject(new Error("桌面连接已变更，请重新选择设备"));
+    }
     return client.request<T>(method, params);
-  }, []);
+  }, [active, owner]);
 
   const subscribeEvents = useCallback((listener: (event: DaemonEvent, opts?: { replay?: boolean }) => void) => {
     extraListenersRef.current.add(listener);
@@ -515,35 +543,45 @@ export function RemoteProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const connect = useCallback((pairing: RemotePairingRecord) => {
-    setError(null);
-    setActive({ ...pairing });
+    if (!owner || owner !== accountRef.current || pairing.relay !== owner.gateway) return;
+    const saved = pairings.find(record => record.pairingId === pairing.pairingId);
+    if (!saved) return;
+    ++pairingLoadRef.current;
+    setActive({ ...saved });
     void prefs.set(ACTIVE_PAIRING_PREF, pairing.pairingId);
-  }, []);
+  }, [owner, pairings]);
 
   const disconnect = useCallback(() => {
+    if (owner !== accountRef.current) return;
+    ++pairingLoadRef.current;
     setActive(null);
     void prefs.set(ACTIVE_PAIRING_PREF, "");
-  }, []);
+  }, [owner]);
 
   const addPairing = useCallback(async (record: RemotePairingRecord) => {
-    await savePairing(record);
-    setPairings(await loadPairings());
-    setError(null);
+    if (!owner || owner !== accountRef.current) throw new Error("账号或服务器已变更，请重新配对");
+    const generation = ++pairingLoadRef.current;
+    await savePairing(record, owner);
+    if (owner !== accountRef.current) throw new Error("账号或服务器已变更，请重新配对");
+    setPairings(previous => [record, ...previous.filter(item => item.pairingId !== record.pairingId)]);
+    if (generation !== pairingLoadRef.current) return;
     setActive(record);
     await prefs.set(ACTIVE_PAIRING_PREF, record.pairingId);
-  }, []);
+  }, [owner]);
 
-  const forget = useCallback(
-    async (pairingId: string) => {
-      await removePairing(pairingId);
-      setPairings(await loadPairings());
-      if (active?.pairingId === pairingId) {
-        setActive(null);
-        await prefs.set(ACTIVE_PAIRING_PREF, "");
-      }
-    },
-    [active]
-  );
+  const forget = useCallback(async (pairingId: string) => {
+    if (!owner || owner !== accountRef.current) return;
+    ++pairingLoadRef.current;
+    await releasePush(pairingId);
+    if (owner !== accountRef.current) return;
+    await removePairings(owner, pairingId);
+    if (owner !== accountRef.current) return;
+    setPairings(previous => previous.filter(item => item.pairingId !== pairingId));
+    if (streamRef.current.pairingId === pairingId) {
+      setActive(null);
+      await prefs.set(ACTIVE_PAIRING_PREF, "");
+    }
+  }, [owner, releasePush]);
 
   const startTask = useCallback(
     async (params: {
@@ -673,6 +711,8 @@ export function RemoteProvider({ children }: { children: ReactNode }) {
   const value = useMemo<RemoteContextValue>(
     () => ({
       pairings,
+      pairingWarning,
+      retryPairings,
       active,
       state,
       peerOnline,
@@ -711,6 +751,8 @@ export function RemoteProvider({ children }: { children: ReactNode }) {
     }),
     [
       pairings,
+      pairingWarning,
+      retryPairings,
       active,
       state,
       peerOnline,

@@ -171,11 +171,13 @@ export function ListRow({
 export function SectionLabel({
   children,
   actionLabel,
+  actionDisabled = false,
   onAction,
   style
 }: {
   children: string;
   actionLabel?: string;
+  actionDisabled?: boolean;
   onAction?: () => void;
   style?: StyleProp<ViewStyle>;
 }) {
@@ -184,7 +186,8 @@ export function SectionLabel({
     <View style={[styles.sectionRow, style]}>
       <Text accessibilityRole="header" style={[styles.sectionText, { color: theme.textSecondary }]}>{children}</Text>
       {actionLabel && onAction ? (
-        <PressableScale onPress={onAction} hitSlop={10} scaleTo={pressScale.subtle}>
+        <PressableScale onPress={onAction} disabled={actionDisabled} accessibilityState={{ busy: actionDisabled }}
+          style={styles.sectionActionTarget} scaleTo={pressScale.subtle}>
           <Text style={[styles.sectionAction, { color: theme.blue }]}>{actionLabel}</Text>
         </PressableScale>
       ) : null}
@@ -196,28 +199,30 @@ export function SectionLabel({
 export function FilterChips<T extends string>({
   options,
   value,
+  groupLabel,
   onChange,
   disabled = false
 }: {
   options: Array<{ value: T; label: string }>;
   value: T;
+  groupLabel?: string;
   onChange: (next: T) => void;
   disabled?: boolean;
 }) {
   const { theme } = useTheme();
   return (
-    <View style={styles.chips}>
+    <View accessibilityRole="radiogroup" accessibilityLabel={groupLabel} style={styles.chips}>
       {options.map((option) => {
         const active = option.value === value;
         return (
           <PressableScale
             key={option.value}
             accessibilityLabel={option.label}
-            accessibilityState={{ selected: active, disabled }}
+            accessibilityState={{ checked: active, disabled }}
             disabled={disabled}
             accessibilityRole="radio"
             onPress={() => {
-              void Haptics.selectionAsync();
+              void Haptics.selectionAsync().catch(() => undefined);
               onChange(option.value);
             }}
             scaleTo={pressScale.subtle}
@@ -590,14 +595,23 @@ const styles = StyleSheet.create({
     marginBottom: spacing.xs
   },
   sectionText: {
+    flexShrink: 1,
+    marginRight: spacing.s,
     ...typeScale.footnote,
     fontWeight: "500"
+  },
+  sectionActionTarget: {
+    minHeight: 44,
+    minWidth: 44,
+    alignItems: "flex-end",
+    justifyContent: "center"
   },
   sectionAction: {
     ...typeScale.footnote,
     fontWeight: "600"
   },
   chips: {
+    maxWidth: "100%",
     flexDirection: "row",
     flexWrap: "wrap",
     gap: spacing.s,

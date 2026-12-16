@@ -1,12 +1,14 @@
 import { useLocalSearchParams, useRouter } from "expo-router";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { ScrollView, StyleSheet, Text, View } from "react-native";
 import { ListChecks } from "lucide-react-native";
 import { TopBar } from "@/components/ChatChrome";
 import { TaskConversation } from "@/components/TaskConversation";
 import { Banner, Button, EmptyState, Pill, Screen, Sheet, StatusDot, toneColors } from "@/components/ui";
 import { basename, describeEvent, formatRelativeTime, isTaskActive, taskStatusLabel, taskStatusTone } from "@/lib/format";
-import { applyTaskEvents, createEmptyTimeline, type TaskTimelineState } from "@/lib/task-timeline";
+import { applyTaskEvents, createEmptyTimeline } from "@/lib/task-timeline";
+import { useHistoryPages } from "@/lib/history-pages";
+import { taskProjectPath } from "@/lib/task-project-groups";
 import type {
   CloudTaskApprovalView,
   CloudTaskDetail,
@@ -17,7 +19,7 @@ import type {
 } from "@/lib/types";
 import { useSession } from "@/state/session";
 import { useTheme } from "@/theme/ThemeProvider";
-import { spacing, typeScale } from "@/theme/tokens";
+import { monoFont, spacing, typeScale } from "@/theme/tokens";
 
 const PAGE_SIZE = 200;
 
@@ -60,98 +62,64 @@ function approvalStatusLabel(status: string | undefined): string {
   }
 }
 
+const eventKey = (record: CloudTaskEventView) => record.seq;
+
 export default function CloudTaskDetailScreen() {
   const router = useRouter();
   const goBack = () => router.canGoBack() ? router.back() : router.replace("/(tabs)/tasks");
-  const { theme } = useTheme();
-  const { api } = useSession();
+  const { api, session } = useSession();
   const params = useLocalSearchParams<{ deviceId?: string | string[]; taskId?: string | string[] }>();
   const deviceId = Array.isArray(params.deviceId) ? params.deviceId[0] ?? "" : params.deviceId ?? "";
   const taskId = Array.isArray(params.taskId) ? params.taskId[0] ?? "" : params.taskId ?? "";
+  if (!session) return null;
+  if (!deviceId || !taskId) return (
+    <Screen>
+      <TopBar title="云端任务详情" onBack={goBack} />
+      <EmptyState icon={ListChecks} title="任务链接不完整" subtitle="链接缺少设备或任务 ID。"
+        actionLabel="返回任务列表" onAction={goBack} />
+    </Screen>
+  );
+  return (
+    <CloudRecord key={JSON.stringify([api.getServerUrl(), session.user.id, deviceId, taskId])}
+      deviceId={deviceId} taskId={taskId} goBack={goBack} />
+  );
+}
 
+function CloudRecord({ deviceId, taskId, goBack }: { deviceId: string; taskId: string; goBack: () => void }) {
+  const { theme } = useTheme();
+  const { api } = useSession();
   const [detail, setDetail] = useState<CloudTaskDetail | null>(null);
-  const [timeline, setTimeline] = useState<TaskTimelineState>(() => createEmptyTimeline(true));
-  const [loading, setLoading] = useState(true);
-  const [loadingOlder, setLoadingOlder] = useState(false);
-  const [hasMore, setHasMore] = useState(false);
-  const [beforeSeq, setBeforeSeq] = useState<number | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [detailError, setDetailError] = useState<string | null>(null);
+  const [attempt, setAttempt] = useState(0);
   const [showRawEvents, setShowRawEvents] = useState(false);
   const [showMissingApprovals, setShowMissingApprovals] = useState(false);
-  const recordsRef = useRef<Map<number, DaemonEvent>>(new Map());
-  const generationRef = useRef(0);
 
-  const rebuild = useCallback(() => {
-    const events = [...recordsRef.current.entries()]
-      .sort((a, b) => a[0] - b[0])
-      .map(([seq, event]) => ({ ...event, seq }));
-    setTimeline(applyTaskEvents(createEmptyTimeline(true), events));
-  }, []);
-
-  const mergeEvents = useCallback(
-    (events: CloudTaskEventView[]) => {
-      for (const record of events) {
-        if (!recordsRef.current.has(record.seq)) {
-          recordsRef.current.set(record.seq, { ...(record.event as DaemonEvent), seq: record.seq });
-        }
-      }
-      rebuild();
-    },
-    [rebuild]
-  );
-
-  const loadInitial = useCallback(async () => {
-    if (!deviceId || !taskId) {
-      setLoading(false);
-      setError("任务链接缺少设备或任务 id。");
-      return;
-    }
-    const generation = ++generationRef.current;
-    recordsRef.current.clear();
-    setShowRawEvents(false);
-    setShowMissingApprovals(false);
-    setLoading(true);
-    setError(null);
-    try {
-      const [nextDetail, eventPage] = await Promise.all([
-        api.fetchCloudTask(deviceId, taskId),
-        api.fetchCloudTaskEvents(deviceId, taskId, { limit: PAGE_SIZE })
-      ]);
-      if (generationRef.current !== generation) return;
-      setDetail(nextDetail);
-      mergeEvents(eventPage.events);
-      setHasMore(eventPage.hasMore);
-      setBeforeSeq(eventPage.nextBeforeSeq);
-    } catch (err) {
-      if (generationRef.current === generation) {
-        setError(err instanceof Error ? err.message : String(err));
-      }
-    } finally {
-      if (generationRef.current === generation) setLoading(false);
-    }
-  }, [api, deviceId, mergeEvents, taskId]);
-
+  // Fetch in parallel, but never hide a readable task or its approvals just
+  // because the (often much larger) event history failed or is still loading.
   useEffect(() => {
-    void loadInitial();
-  }, [loadInitial]);
+    const request = new AbortController();
+    setDetailError(null);
+    void api.fetchCloudTask(deviceId, taskId, request.signal).then((next) => {
+      if (request.signal.aborted) return;
+      if (next.task?.deviceId !== deviceId || next.task.id !== taskId) {
+        throw new Error("返回的任务与当前链接不符，请重新加载。");
+      }
+      setDetail(next);
+    }).catch((err) => {
+      if (!request.signal.aborted) setDetailError(err instanceof Error ? err.message : String(err));
+    });
+    return () => request.abort();
+  }, [api, deviceId, taskId, attempt]);
 
-  const loadOlder = async () => {
-    if (!beforeSeq || loadingOlder) return;
-    setLoadingOlder(true);
-    try {
-      const page = await api.fetchCloudTaskEvents(deviceId, taskId, {
-        limit: PAGE_SIZE,
-        beforeSeq
-      });
-      mergeEvents(page.events);
-      setHasMore(page.hasMore);
-      setBeforeSeq(page.nextBeforeSeq);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setLoadingOlder(false);
-    }
-  };
+  const fetchEvents = useCallback(async (beforeSeq: number | null, signal: AbortSignal) => {
+    const page = await api.fetchCloudTaskEvents(deviceId, taskId, { limit: PAGE_SIZE, beforeSeq, signal });
+    if (page.events.some((event) => event.taskId !== taskId)) throw new Error("事件与当前任务不符，请重新加载。");
+    return { rows: page.events, next: page.hasMore ? page.nextBeforeSeq : null };
+  }, [api, deviceId, taskId]);
+  const history = useHistoryPages(fetchEvents, eventKey);
+  const rawEvents = useMemo(() => [...history.rows].sort((a, b) => a.seq - b.seq), [history.rows]);
+  const timeline = useMemo(() => applyTaskEvents(createEmptyTimeline(true),
+    rawEvents.map(({ seq, event }) => ({ ...(event as DaemonEvent), seq }))), [rawEvents]);
 
   const approvals = useMemo(
     () => (detail?.approvals ?? []).map((item) => toPendingApproval(item, taskId)),
@@ -167,14 +135,6 @@ export default function CloudTaskDetailScreen() {
     );
     return approvals.filter((approval) => !displayed.has(approval.approvalId));
   }, [approvals, timeline.items]);
-  const rawEvents = useMemo(
-    () =>
-      [...recordsRef.current.entries()]
-        .sort((a, b) => a[0] - b[0])
-        .map(([seq, event]) => ({ seq, event })),
-    // timeline 更新会触发渲染；此处读取同一批已归并的原始记录。
-    [timeline]
-  );
   const task = detail?.task;
   const title = task?.title?.trim() || task?.prompt || "云端任务";
   // 云端只存字符串状态；与本地 TaskStatus 同名取值，直接按同一套文案映射。
@@ -190,26 +150,22 @@ export default function CloudTaskDetailScreen() {
         keyboardShouldPersistTaps="handled"
         showsVerticalScrollIndicator={false}
       >
-        <Banner
-          text="这是桌面端同步的只读云端记录，不代表设备当前在线；追问、审批、停止和文件控制请在设备在线时操作。"
-          tone="blue"
-        />
-        {error ? <Banner text={error} tone="red" onDismiss={() => setError(null)} /> : null}
-
-        {loading && !task ? (
-          <Text style={[styles.centerHint, { color: theme.textTertiary }]}>正在读取云端任务与事件…</Text>
-        ) : !task ? (
+        {!task && detailError ? (
           <EmptyState
             icon={ListChecks}
-            title="云端任务不存在"
-            subtitle={error ?? "它可能已被删除，或链接中的设备与任务 id 不完整。"}
-            actionLabel="返回任务列表"
-            onAction={goBack}
+            title="无法读取云端任务"
+            subtitle={detailError}
+            actionLabel="重新加载任务"
+            onAction={() => setAttempt((n) => n + 1)}
           />
+        ) : !task ? (
+          <Text accessibilityLiveRegion="polite" style={[styles.centerHint, { color: theme.textSecondary }]}>
+            正在读取云端任务…
+          </Text>
         ) : (
           <>
             <View style={styles.titleBlock}>
-              <Text style={[styles.title, { color: theme.text }]}>{title}</Text>
+              <Text accessibilityRole="header" style={[styles.title, { color: theme.text }]}>{title}</Text>
               <View style={styles.metaRow}>
                 <StatusDot color={dotColor} size={8} />
                 <Text style={[styles.meta, { color: theme.textSecondary }]}>
@@ -218,7 +174,10 @@ export default function CloudTaskDetailScreen() {
                 <Pill label="云端只读" tone="neutral" />
               </View>
               <Text style={[styles.meta, { color: theme.textTertiary }]} numberOfLines={2}>
-                {basename(task.workspacePath)} · 第 {task.round ?? 0} 轮 · 更新于 {formatRelativeTime(task.updatedAt)}
+                {task.workspaceName || basename(taskProjectPath(task.workspacePath)) || "未归类项目"} · 第 {task.round ?? 0} 轮 · 更新于 {formatRelativeTime(task.updatedAt)}
+              </Text>
+              <Text style={[styles.meta, { color: theme.textSecondary }]}>
+                这是上次同步的记录。要追问、审批或停止任务，请打开对应电脑的实时会话。
               </Text>
             </View>
 
@@ -249,23 +208,31 @@ export default function CloudTaskDetailScreen() {
             <View style={styles.section}>
               <View style={styles.sectionHeading}>
                 <Text style={[styles.sectionLabel, { color: theme.textSecondary }]}>执行事件</Text>
-                {hasMore ? (
+                {history.next !== null && !history.error ? (
                   <Button
-                    label={loadingOlder ? "加载中…" : "加载更早事件"}
+                    label={history.busy ? "加载中…" : "加载更早事件"}
                     variant="ghost"
                     size="sm"
-                    disabled={loadingOlder || !beforeSeq}
-                    onPress={() => void loadOlder()}
+                    loading={history.busy !== null}
+                    onPress={() => void history.load("older")}
                   />
                 ) : null}
               </View>
+              {history.error ? (
+                <>
+                  <Banner text={history.error.message} tone="red" />
+                  <Button label={history.error.mode === "older" ? "重试加载更早事件" : "重新加载事件"}
+                    variant="ghost" size="sm" onPress={() => void history.load(history.error?.mode)} />
+                </>
+              ) : null}
               {timeline.items.length === 0 ? (
-                <Text style={[styles.centerHint, { color: theme.textTertiary }]}>
-                  暂未同步可展示的执行事件；任务轮次与审批资料仍会保留。
-                </Text>
+                history.error ? null : (
+                  <Text accessibilityLiveRegion="polite" style={[styles.centerHint, { color: theme.textSecondary }]}>
+                    {history.busy ? "正在读取执行事件…" : "暂未同步可展示的执行事件。"}
+                  </Text>
+                )
               ) : (
                 <TaskConversation
-                  initialPrompt={task.prompt}
                   taskStatus={task.status}
                   timeline={timeline}
                   approvals={approvals}
@@ -291,9 +258,9 @@ export default function CloudTaskDetailScreen() {
         <ScrollView contentContainerStyle={styles.content}>
           {rawEvents.map(({ seq, event }) => (
             <View key={seq} style={[styles.rawEvent, { borderColor: theme.border }]}>
-              <Text style={[styles.rawType, { color: theme.textSecondary }]} numberOfLines={1}>#{seq} · {event.type}</Text>
+              <Text style={[styles.rawType, { color: theme.textSecondary }]} numberOfLines={1}>#{seq} · {String(event.type ?? "未知事件")}</Text>
               <Text style={[styles.rawSummary, { color: theme.textTertiary }]} selectable>
-                {describeEvent(event) ?? stringifyEvent(event)}
+                {describeEvent(event as DaemonEvent) ?? stringifyEvent(event as DaemonEvent)}
               </Text>
             </View>
           ))}
@@ -323,12 +290,12 @@ const styles = StyleSheet.create({
   promptBlock: { paddingVertical: spacing.s, gap: 6 },
   prompt: { ...typeScale.callout, lineHeight: 21 },
   section: { gap: spacing.s },
-  sectionHeading: { flexDirection: "row", alignItems: "center", justifyContent: "space-between" },
+  sectionHeading: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between" },
   sectionLabel: { ...typeScale.footnote, fontWeight: "700" },
   followUp: { borderTopWidth: StyleSheet.hairlineWidth, paddingVertical: spacing.m, gap: 4 },
   followUpMeta: { ...typeScale.caption },
   approvalFallback: { borderTopWidth: StyleSheet.hairlineWidth, paddingVertical: spacing.m, gap: 6 },
   rawEvent: { borderTopWidth: StyleSheet.hairlineWidth, paddingVertical: spacing.s, gap: 3 },
-  rawType: { fontFamily: "Menlo", fontSize: 11, fontWeight: "600" },
+  rawType: { fontFamily: monoFont, fontSize: 11, fontWeight: "600" },
   rawSummary: { ...typeScale.caption, lineHeight: 17 },
 });

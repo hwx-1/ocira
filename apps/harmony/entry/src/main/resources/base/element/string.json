@@ -1,0 +1,6 @@
+{
+  "string": [
+    { "name": "camera_reason", "value": "扫描桌面端配对二维码或拍摄任务附件。" },
+    { "name": "microphone_reason", "value": "将语音转成对话输入框中的文字。" }
+  ]
+}

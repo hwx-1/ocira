@@ -1,4 +1,15 @@
-import { formatRelativeTime, formatTime } from "./format";
+import { formatRelativeTime, formatTime, isTaskActive } from "./format";
+import type { TaskStatus } from "./types";
+
+export type TaskFilter = "all" | "running" | "done" | "archived";
+
+/** A paused task still needs a reply. Its engine is idle, but the conversation hasn't ended. */
+export function matchesTaskFilter(status: TaskStatus, filter: TaskFilter) {
+  const ongoing = isTaskActive(status) || status === "waiting_input";
+  if (filter === "running") return ongoing;
+  if (filter === "done") return !ongoing;
+  return true;
+}
 
 export interface TaskProjectEntry {
   id: string;

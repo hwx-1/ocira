@@ -1,3 +1,4 @@
+import { AppState, Platform } from "react-native";
 import * as Haptics from "expo-haptics";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { showPermissionNotice } from "./permission-notice";
@@ -6,6 +7,7 @@ import { joinTranscript } from "./voice-text";
 
 export { joinTranscript };
 
+const isHarmony = (Platform.OS as string) === "harmony";
 type SpeechPackage = typeof import("expo-speech-recognition");
 declare function require(name: "expo-speech-recognition"): SpeechPackage;
 const speech = (() => {
@@ -24,7 +26,10 @@ function localizeVoiceError(code: string, message?: string): string | null {
       return "未检测到语音，请靠近麦克风重试";
     case "not-allowed":
     case "service-not-allowed":
-      return "未获得语音识别权限，请在系统设置中开启「麦克风」与「语音识别」";
+      if (isHarmony) return "请在系统设置中允许 Ocira 使用麦克风，并检查中文离线语音包";
+      return Platform.OS === "android"
+        ? "请在系统设置中允许 Ocira 使用麦克风，并确认已启用语音识别服务"
+        : "未获得语音识别权限，请在系统设置中开启「麦克风」与「语音识别」";
     case "network":
       return "语音识别网络连接失败，请稍后重试";
     case "audio-capture":
@@ -62,6 +67,7 @@ export function useVoiceInput(params: {
   const [level, setLevel] = useState(0);
 
   const activeRef = useRef(false);
+  const startingRef = useRef<symbol | null>(null);
   const abortedRef = useRef(false);
   const receivedTextRef = useRef(false);
   const baseTextRef = useRef("");
@@ -88,7 +94,21 @@ export function useVoiceInput(params: {
   }, [listening]);
 
   useEffect(() => {
+    // On Android the permission request may resolve after the activity has
+    // been closed. Never start or continue dictation in the background.
+    const subscription = Platform.OS === "android" || isHarmony ? AppState.addEventListener("change", (state) => {
+      // Android pauses the activity for the permission dialog too. A pending
+      // request checks AppState on resolution; only abort an active recorder.
+      if (state !== "background") return;
+      if (activeRef.current) {
+        activeRef.current = false;
+        setListening(false);
+        try { ExpoSpeechRecognitionModule?.abort(); } catch { /* Already stopped. */ }
+      }
+    }) : undefined;
     return () => {
+      subscription?.remove();
+      startingRef.current = null;
       if (activeRef.current) {
         activeRef.current = false;
         try {
@@ -144,22 +164,26 @@ export function useVoiceInput(params: {
   });
 
   const start = useCallback(async () => {
-    if (activeRef.current) return;
+    if (activeRef.current || startingRef.current) return;
+    const attempt = Symbol();
+    startingRef.current = attempt;
     try {
       if (
         !ExpoSpeechRecognitionModule ||
         typeof ExpoSpeechRecognitionModule.requestPermissionsAsync !== "function"
       ) {
-        onErrorRef.current?.("当前安装包尚未包含原生语音识别模块，请重新构建 iOS 客户端");
+        onErrorRef.current?.("当前安装包尚未包含原生语音识别模块，请重新构建客户端");
         return;
       }
 
       const permission = await ExpoSpeechRecognitionModule.requestPermissionsAsync();
+      if (startingRef.current !== attempt || ((Platform.OS === "android" || isHarmony) && AppState.currentState === "background")) return;
       if (!permission.granted) {
         if (!permission.canAskAgain) {
           showPermissionNotice("voice");
         } else {
-          onErrorRef.current?.("需要麦克风与语音识别权限才能使用语音转文字");
+          onErrorRef.current?.(Platform.OS === "android" || isHarmony
+            ? "需要麦克风权限才能使用语音转文字" : "需要麦克风与语音识别权限才能使用语音转文字");
         }
         return;
       }
@@ -168,7 +192,8 @@ export function useVoiceInput(params: {
         typeof ExpoSpeechRecognitionModule.isRecognitionAvailable === "function" &&
         !ExpoSpeechRecognitionModule.isRecognitionAvailable()
       ) {
-        onErrorRef.current?.("当前设备暂不支持系统语音识别");
+        onErrorRef.current?.(Platform.OS === "android"
+          ? "未找到语音识别服务，请在系统设置中安装或启用语音输入" : "当前设备暂不支持系统语音识别");
         return;
       }
 
@@ -183,8 +208,9 @@ export function useVoiceInput(params: {
       ExpoSpeechRecognitionModule.start({
         lang,
         interimResults: true,
-        continuous: true,
-        addsPunctuation: true,
+        // Android 12 and older only support one utterance at a time.
+        continuous: Platform.OS !== "android" || Number(Platform.Version) >= 33,
+        addsPunctuation: Platform.OS !== "android" || Number(Platform.Version) >= 33,
         iosTaskHint: "dictation",
         volumeChangeEventOptions: {
           enabled: true,
@@ -192,9 +218,12 @@ export function useVoiceInput(params: {
         }
       });
     } catch (err) {
+      if (startingRef.current !== attempt) return;
       activeRef.current = false;
       setListening(false);
       onErrorRef.current?.(err instanceof Error ? err.message : "启动语音识别失败");
+    } finally {
+      if (startingRef.current === attempt) startingRef.current = null;
     }
   }, [lang]);
 
@@ -210,6 +239,7 @@ export function useVoiceInput(params: {
   }, []);
 
   const cancel = useCallback(() => {
+    startingRef.current = null;
     if (!activeRef.current) return;
     abortedRef.current = true;
     activeRef.current = false;

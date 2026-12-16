@@ -1,4 +1,8 @@
 import Constants from "expo-constants";
+import { Platform } from "react-native";
+import { normalizeGatewayUrl } from "./gateway-url";
+import type { PairingProof } from "./pairings";
+import { mobileDeviceName } from "./device-name";
 import { fetch as streamingFetch } from "expo/fetch";
 import { createUtf8StreamDecoder } from "./bytes";
 import { withLoginTimeout } from "./login-flow";
@@ -13,6 +17,8 @@ import { CLOUD_ERRORS, type ChatBillingOverview, type ChatConversationSummary, t
 
 const SESSION_KEY = "myagent.cloud-session";
 const SERVER_URL_PREF = "server-url";
+export const requireHttpsGateway = Constants.expoConfig?.extra?.enforceHttps === true ||
+  (Platform.OS === "android" && typeof __DEV__ !== "undefined" && !__DEV__);
 
 /** 与桌面端默认的云端网关保持一致；本地联调可用 EXPO_PUBLIC_CLOUD_API_URL 覆盖 */
 export const DEFAULT_SERVER_URL =
@@ -40,14 +46,7 @@ export interface OAuthPollResult {
 }
 
 export function normalizeServerUrl(raw: string): string | null {
-  const trimmed = raw.trim().replace(/\/+$/, "");
-  if (!/^https?:\/\/[^/\s]+/i.test(trimmed)) return null;
-  return trimmed;
-}
-
-function deviceName(): string {
-  const name = Constants.deviceName;
-  return typeof name === "string" && name.trim() ? name.trim().slice(0, 64) : "iPhone";
+  return normalizeGatewayUrl(raw, requireHttpsGateway);
 }
 
 function safeJson(text: string): Record<string, unknown> | null {
@@ -102,7 +101,13 @@ export class CloudApi {
   /** 启动时读回服务器地址与已登录会话 */
   public async hydrate(): Promise<void> {
     const saved = await prefs.get<string>(SERVER_URL_PREF, DEFAULT_SERVER_URL);
-    this.baseUrl = normalizeServerUrl(saved) ?? DEFAULT_SERVER_URL;
+    const restored = typeof saved === "string" ? normalizeServerUrl(saved) : null;
+    this.baseUrl = restored ?? DEFAULT_SERVER_URL;
+    if (!restored) {
+      // Sessions obtained on a now-invalid gateway cannot be sent to the default.
+      await secure.remove(SESSION_KEY);
+      return;
+    }
     const raw = await secure.get(SESSION_KEY);
     if (raw) {
       const parsed = safeJson(raw) as CloudSession | null;
@@ -153,7 +158,7 @@ export class CloudApi {
   public async loginWithEmailCode(email: string, code: string): Promise<CloudSession> {
     const session = await withLoginTimeout((signal) =>
       this.rawRequest<CloudSession>("POST", "/v1/auth/email-code/login", {
-        signal, body: { email: email.trim().toLowerCase(), code: code.trim(), deviceName: deviceName() }
+        signal, body: { email: email.trim().toLowerCase(), code: code.trim(), deviceName: mobileDeviceName() }
       })
     );
     await this.persist(session);
@@ -540,6 +545,13 @@ export class CloudApi {
     await this.authedRequest("DELETE", `/v1/history/conversations/${encodeURIComponent(conversationId)}`);
   }
 
+  /** Upgrade pre-account-scoped device keys only after checking the authenticated relay. */
+  public async listPairingProofs(): Promise<PairingProof[]> {
+    const result = await withLoginTimeout(signal =>
+      this.authedRequest<{ pairings?: PairingProof[] }>("GET", "/v1/remote/pairings", { signal }));
+    return Array.isArray(result.pairings) ? result.pairings : [];
+  }
+
   // ---------- 云端任务历史（只读；实时控制仍走 RemoteEngineClient） ----------
 
   public async fetchCloudTasks(options: {
@@ -547,6 +559,7 @@ export class CloudApi {
     deviceId?: string;
     archived?: boolean;
     cursor?: string | null;
+    signal?: AbortSignal;
   } = {}): Promise<CloudTaskPage> {
     const result = await this.authedRequest<Partial<CloudTaskPage>>(
       "GET",
@@ -555,7 +568,8 @@ export class CloudApi {
         deviceId: options.deviceId,
         archived: options.archived === true,
         cursor: options.cursor
-      })}`
+      })}`,
+      { signal: options.signal }
     );
     return {
       tasks: result.tasks ?? [],
@@ -564,24 +578,26 @@ export class CloudApi {
     };
   }
 
-  public async fetchCloudTask(deviceId: string, taskId: string): Promise<CloudTaskDetail> {
+  public async fetchCloudTask(deviceId: string, taskId: string, signal?: AbortSignal): Promise<CloudTaskDetail> {
     return await this.authedRequest<CloudTaskDetail>(
       "GET",
-      `/v1/history/tasks/${encodeURIComponent(deviceId)}/${encodeURIComponent(taskId)}`
+      `/v1/history/tasks/${encodeURIComponent(deviceId)}/${encodeURIComponent(taskId)}`,
+      { signal }
     );
   }
 
   public async fetchCloudTaskEvents(
     deviceId: string,
     taskId: string,
-    options: { limit?: number; beforeSeq?: number | null } = {}
+    options: { limit?: number; beforeSeq?: number | null; signal?: AbortSignal } = {}
   ): Promise<CloudTaskEventPage> {
     const result = await this.authedRequest<Partial<CloudTaskEventPage>>(
       "GET",
       `/v1/history/tasks/${encodeURIComponent(deviceId)}/${encodeURIComponent(taskId)}/events${historyQuery({
         limit: options.limit ?? 200,
         beforeSeq: options.beforeSeq
-      })}`
+      })}`,
+      { signal: options.signal }
     );
     return {
       events: result.events ?? [],
@@ -630,7 +646,12 @@ export class CloudApi {
   }
 
   public async fetchBillingOverview(): Promise<ChatBillingOverview> {
-    return await this.authedRequest<ChatBillingOverview>("GET", "/v1/billing/overview");
+    const data = await this.authedRequest<Partial<ChatBillingOverview> | null>("GET", "/v1/billing/overview");
+    if (!data || typeof data.plan?.id !== "string" || typeof data.plan?.name !== "string" ||
+        !Number.isFinite(data.balance) || !Number.isFinite(data.usage30d?.requests) || !Number.isFinite(data.usage30d?.credits)) {
+      throw new RpcError(-32603, "服务器返回的账单数据不完整");
+    }
+    return data as ChatBillingOverview;
   }
 
   /** 云端语音转文字：POST /v1/ai/audio/transcriptions */

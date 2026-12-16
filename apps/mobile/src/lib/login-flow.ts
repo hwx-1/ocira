@@ -45,3 +45,17 @@ export async function withLoginTimeout<T>(
     clearTimeout(timer);
   }
 }
+
+const BROWSER_RETURN_GRACE_MS = 3000;
+
+export function oauthBrowserLifecycle(
+  current: { leftApp: boolean; returnDeadline: number | null },
+  state: string,
+  now = Date.now()
+): { leftApp: boolean; returnDeadline: number | null } {
+  if (state === "background") return { leftApp: true, returnDeadline: null };
+  if (state === "active" && current.leftApp) {
+    return { leftApp: false, returnDeadline: now + BROWSER_RETURN_GRACE_MS };
+  }
+  return current;
+}

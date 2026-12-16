@@ -1570,9 +1570,9 @@ export interface TerminalInputLease {
 // ---------- 推送注册（远控） ----------
 
 export interface PushRegistration {
-  /** Expo Push Token（ExponentPushToken[...]） */
+  /** Expo Push Token；仅在宿主声明 notifications.harmony-push.v1 时可注册 HarmonyOS NEXT Push Kit Token。 */
   token: string;
-  platform: "ios" | "android" | "web";
+  platform: "ios" | "android" | "web" | "harmony";
   /** 设备名，便于宿主侧展示与排错 */
   clientName?: string;
 }

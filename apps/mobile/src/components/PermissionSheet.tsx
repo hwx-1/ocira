@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Linking, ScrollView, Text } from "react-native";
+import { Linking, Platform, ScrollView, Text } from "react-native";
 import { Settings2 } from "lucide-react-native";
 import { Button, Sheet } from "./ui";
 import { subscribePermissionNotice, type PermissionNotice } from "../lib/permission-notice";
@@ -9,7 +9,11 @@ import { spacing, typeScale } from "../theme/tokens";
 const COPY: Record<PermissionNotice, [title: string, message: string]> = {
   photos: ["允许访问照片", "在系统设置中允许 Ocira 访问照片，随后就能给消息添加图片。"],
   camera: ["允许使用相机", "在系统设置中开启 Ocira 的相机权限，随后就能拍照添加到消息。"],
-  voice: ["允许语音输入", "在系统设置中开启 Ocira 的麦克风与语音识别权限。"]
+  voice: ["允许语音输入", (Platform.OS as string) === "harmony"
+    ? "在系统设置中允许 Ocira 使用麦克风，并确认已安装中文离线语音包。"
+    : Platform.OS === "android"
+      ? "在系统设置中允许 Ocira 使用麦克风。"
+      : "在系统设置中开启 Ocira 的麦克风与语音识别权限。"]
 };
 
 export function PermissionSheet() {

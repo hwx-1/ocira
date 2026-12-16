@@ -1,5 +1,5 @@
 import { useLocalSearchParams, useRouter } from "expo-router";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { RefreshControl, ScrollView, StyleSheet, Text, View } from "react-native";
 import {
   Check,
@@ -26,8 +26,8 @@ import {
 import { NewTaskSheet } from "@/components/NewTaskSheet";
 import { ProjectTaskGroups } from "@/components/ProjectTaskGroups";
 import { Appear, Banner, Button, EmptyState, Pill, Screen, Sheet } from "@/components/ui";
-import { isTaskActive } from "@/lib/format";
-import { groupProjectTasks, taskProjectPath } from "@/lib/task-project-groups";
+import { useHistoryPages } from "@/lib/history-pages";
+import { groupProjectTasks, matchesTaskFilter, taskProjectPath, type TaskFilter } from "@/lib/task-project-groups";
 import type { CloudTaskSummary } from "@/lib/types";
 import { useDrawer } from "@/state/drawer";
 import { useRemote } from "@/state/remote";
@@ -35,7 +35,7 @@ import { useSession } from "@/state/session";
 import { useTheme } from "@/theme/ThemeProvider";
 import { spacing, typeScale } from "@/theme/tokens";
 
-type TaskFilter = "all" | "running" | "done" | "archived";
+const cloudTaskKey = (task: CloudTaskSummary) => JSON.stringify([task.deviceId, task.id]);
 
 const FILTER_OPTIONS: Array<{ value: TaskFilter; label: string }> = [
   { value: "all", label: "全部" },
@@ -45,6 +45,12 @@ const FILTER_OPTIONS: Array<{ value: TaskFilter; label: string }> = [
 ];
 
 export default function TasksScreen() {
+  const { session, api } = useSession();
+  // CloudApi survives re-authentication. Never paint the previous account's history, even for one frame.
+  return session ? <TasksView key={JSON.stringify([api.getServerUrl(), session.user.id])} /> : null;
+}
+
+function TasksView() {
   const router = useRouter();
   const { approvalId } = useLocalSearchParams<{ approvalId?: string }>();
   const { theme } = useTheme();
@@ -52,6 +58,8 @@ export default function TasksScreen() {
   const { api } = useSession();
   const {
     pairings,
+    pairingWarning,
+    retryPairings,
     active,
     state,
     peerOnline,
@@ -78,64 +86,12 @@ export default function TasksScreen() {
   const [refreshing, setRefreshing] = useState(false);
   const [resyncHint, setResyncHint] = useState(false);
 
-  const [cloudTasks, setCloudTasks] = useState<CloudTaskSummary[]>([]);
-  const [cloudHasMore, setCloudHasMore] = useState(false);
-  const [cloudCursor, setCloudCursor] = useState<string | null>(null);
-  const [cloudLoading, setCloudLoading] = useState(false);
-  const [cloudLoadingMore, setCloudLoadingMore] = useState(false);
-  const [cloudError, setCloudError] = useState<string | null>(null);
-  const cloudRequestRef = useRef(0);
-  const cloudLoadingMoreRef = useRef(false);
-
-  const loadCloudTasks = useCallback(
-    async (reset = true) => {
-      if (reset) {
-        const requestId = ++cloudRequestRef.current;
-        setCloudLoading(true);
-        setCloudError(null);
-        try {
-          const page = await api.fetchCloudTasks({ limit: 50 });
-          if (cloudRequestRef.current !== requestId) return;
-          setCloudTasks(page.tasks);
-          setCloudHasMore(page.hasMore);
-          setCloudCursor(page.nextCursor);
-        } catch (err) {
-          if (cloudRequestRef.current === requestId) {
-            setCloudError(err instanceof Error ? err.message : String(err));
-          }
-        } finally {
-          if (cloudRequestRef.current === requestId) setCloudLoading(false);
-        }
-        return;
-      }
-      if (!cloudHasMore || !cloudCursor || cloudLoadingMoreRef.current) return;
-      cloudLoadingMoreRef.current = true;
-      const generation = cloudRequestRef.current;
-      setCloudLoadingMore(true);
-      try {
-        const page = await api.fetchCloudTasks({ limit: 50, cursor: cloudCursor });
-        if (cloudRequestRef.current !== generation) return;
-        setCloudTasks((current) => {
-          const seen = new Set(current.map((task) => `${task.deviceId}:${task.id}`));
-          return [...current, ...page.tasks.filter((task) => !seen.has(`${task.deviceId}:${task.id}`))];
-        });
-        setCloudHasMore(page.hasMore);
-        setCloudCursor(page.nextCursor);
-      } catch (err) {
-        if (cloudRequestRef.current === generation) setCloudError(err instanceof Error ? err.message : String(err));
-      } finally {
-        cloudLoadingMoreRef.current = false;
-        setCloudLoadingMore(false);
-      }
-    },
-    [api, cloudCursor, cloudHasMore]
-  );
-
-  useEffect(() => {
-    void loadCloudTasks(true);
-    // 仅页面挂载时取首屏；翻页与下拉刷新由显式操作触发。
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [api]);
+  const [cloudArchived, setCloudArchived] = useState(false);
+  const fetchTasks = useCallback(async (cursor: string | null, signal: AbortSignal) => {
+    const page = await api.fetchCloudTasks({ limit: 50, archived: cloudArchived, cursor, signal });
+    return { rows: page.tasks, next: page.hasMore ? page.nextCursor || null : null };
+  }, [api, cloudArchived]);
+  const cloud = useHistoryPages(fetchTasks, cloudTaskKey);
 
   const openCloudTask = (task: CloudTaskSummary) => {
     router.push({
@@ -181,28 +137,29 @@ export default function TasksScreen() {
     [projects, selectedProject]
   );
 
+  useEffect(() => {
+    if (selectedProject && !selectedProjectObj) setSelectedProject(null);
+  }, [selectedProject, selectedProjectObj]);
+
   const visibleTasks = useMemo(() => {
-    const base =
-      filter === "archived"
-        ? archivedTasks
-        : filter === "running"
-          ? tasks.filter((task) => isTaskActive(task.status))
-          : filter === "done"
-            ? tasks.filter((task) => !isTaskActive(task.status))
-            : tasks;
-    if (!selectedProject) return base;
-    return base.filter((task) => taskProjectPath(task.workspacePath) === taskProjectPath(selectedProject));
-  }, [archivedTasks, filter, selectedProject, tasks]);
+    const base = filter === "archived" ? archivedTasks : tasks;
+    const path = selectedProjectObj ? taskProjectPath(selectedProjectObj.path) : null;
+    return base.filter((task) => matchesTaskFilter(task.status, filter) &&
+      (path === null || taskProjectPath(task.workspacePath) === path));
+  }, [archivedTasks, filter, selectedProjectObj, tasks]);
 
   const liveGroups = useMemo(() => groupProjectTasks(
     visibleTasks, "desktop", activePairingId ?? "", new Map(projects.map((project) => [taskProjectPath(project.path), project.name]))
   ), [activePairingId, projects, visibleTasks]);
-  const cloudGroups = useMemo(() => groupProjectTasks(cloudTasks, "cloud", ""), [cloudTasks]);
+  const cloudGroups = useMemo(() => groupProjectTasks(cloud.rows, "cloud", ""), [cloud.rows]);
 
   const handleRefresh = async () => {
     setRefreshing(true);
-    await Promise.all([refresh(), loadCloudTasks(true)]);
-    setRefreshing(false);
+    try {
+      await Promise.all([refresh(), cloud.load()]);
+    } finally {
+      setRefreshing(false);
+    }
   };
 
   const connectionLabel =
@@ -258,6 +215,12 @@ export default function TasksScreen() {
       >
         {error ? <Banner text={error} tone="red" onDismiss={clearError} /> : null}
         {incompatibleHint ? <Banner text={incompatibleHint} tone="amber" /> : null}
+        {pairingWarning ? (
+          <>
+            <Banner text={pairingWarning} tone="amber" />
+            <Button label="重新验证配对" variant="ghost" onPress={retryPairings} />
+          </>
+        ) : null}
 
         {!active ? (
           <Appear style={styles.unpaired}>
@@ -323,14 +286,21 @@ export default function TasksScreen() {
             </SectionLabel>
 
             <View style={styles.filterRow}>
-              <FilterChips options={FILTER_OPTIONS} value={filter} onChange={setFilter} />
+              <FilterChips groupLabel="桌面会话状态" options={FILTER_OPTIONS} value={filter} onChange={setFilter} />
               {resyncHint ? <Pill label="已重同步" tone="blue" /> : null}
             </View>
 
-            {visibleTasks.length === 0 ? (
+            {!visibleTasks.length && (filter !== "all" || selectedProjectObj) ? (
               <EmptyState
                 icon={ListChecks}
-                title={filter === "archived" ? "没有归档会话" : "还没有会话"}
+                title="没有符合筛选条件的会话"
+                actionLabel="清除筛选"
+                onAction={() => { setFilter("all"); setSelectedProject(null); }}
+              />
+            ) : !visibleTasks.length ? (
+              <EmptyState
+                icon={ListChecks}
+                title="还没有会话"
                 subtitle={
                   peerOnline
                     ? "点击右上角 + 发起一条新任务，给电脑下发指令。"
@@ -340,7 +310,7 @@ export default function TasksScreen() {
                 onAction={peerOnline ? () => setNewTaskOpen(true) : undefined}
               />
             ) : (
-              <ProjectTaskGroups key={activePairingId} groups={liveGroups} expanded={expandedProjects} onToggle={toggleProject}
+              <ProjectTaskGroups key={JSON.stringify([activePairingId, filter, selectedProjectObj?.path])} groups={liveGroups} expanded={expandedProjects} onToggle={toggleProject}
                 approvals={approvals} onTask={(task) => router.push({ pathname: "/task/[id]", params: { id: task.id } })} />
             )}
           </Appear>
@@ -348,39 +318,49 @@ export default function TasksScreen() {
 
         <View style={styles.cloudSection}>
           <SectionLabel
-            actionLabel={cloudLoading ? "读取中…" : "刷新"}
-            onAction={() => void loadCloudTasks(true)}
+            actionLabel={cloud.busy === "refresh" ? "读取中…" : "刷新"}
+            actionDisabled={cloud.busy === "refresh"}
+            onAction={() => void cloud.load()}
           >
             云端任务历史（只读）
           </SectionLabel>
-          <Text style={[styles.cloudHint, { color: theme.textTertiary }]}>
+          <FilterChips
+            options={[{ value: "current" as const, label: "未归档" }, { value: "archived" as const, label: "已归档" }]}
+            groupLabel="云端任务历史"
+            value={cloudArchived ? "archived" : "current"}
+            onChange={(value) => setCloudArchived(value === "archived")}
+          />
+          <Text style={[styles.cloudHint, { color: theme.textSecondary }]}>
             {peerOnline && active
-              ? "独立于当前实时列表，汇总账号下各设备已同步的任务；不会冒充在线控制状态。"
-              : "当前未连接桌面端，仅可查看已同步的云端任务与事件；追问、审批和停止等实时操作不可用。"}
+              ? "这里汇总各设备已同步的任务。要追问、审批或停止，请打开对应电脑的实时会话。"
+              : "这里仅显示已同步的记录。连接电脑后才能追问、审批或停止任务。"}
           </Text>
-          {cloudError ? (
-            <Banner text={cloudError} tone="red" onDismiss={() => setCloudError(null)} />
+          {cloud.error ? (
+            <>
+              <Banner text={cloud.error.message} tone="red" />
+              <Button
+                label={cloud.error.mode === "older" ? "重试加载更早任务" : "重试读取云端任务"}
+                variant="ghost" size="sm" onPress={() => void cloud.load(cloud.error?.mode)}
+              />
+            </>
           ) : null}
-          {cloudTasks.length === 0 ? (
-            cloudLoading ? (
-              <Text style={[styles.cloudEmpty, { color: theme.textTertiary }]}>正在读取云端任务…</Text>
-            ) : (
-              <Text style={[styles.cloudEmpty, { color: theme.textTertiary }]}>
-                暂无已同步的云端任务。桌面端开启历史同步后，长任务与事件会显示在这里。
-              </Text>
-            )
-          ) : (
-            <ProjectTaskGroups groups={cloudGroups} expanded={expandedProjects} onToggle={toggleProject}
+          {cloud.rows.length ? (
+            <ProjectTaskGroups key={String(cloudArchived)} groups={cloudGroups} expanded={expandedProjects} onToggle={toggleProject}
               readOnly onTask={openCloudTask} />
-          )}
-          {cloudHasMore ? (
+          ) : !cloud.error ? (
+            <Text accessibilityLiveRegion="polite" style={[styles.cloudEmpty, { color: theme.textSecondary }]}>
+              {cloud.busy ? "正在读取云端任务…" : cloudArchived ? "暂无已归档的云端任务。" :
+                "暂无已同步的云端任务。桌面端开启历史同步后，任务会显示在这里。"}
+            </Text>
+          ) : null}
+          {cloud.next !== null && !cloud.error ? (
             <Button
-              label={cloudLoadingMore ? "正在加载…" : "加载更早云端任务"}
+              label={cloud.busy === "older" ? "正在加载…" : "加载更早云端任务"}
               variant="ghost"
               size="sm"
-              loading={cloudLoadingMore}
-              disabled={cloudLoadingMore}
-              onPress={() => void loadCloudTasks(false)}
+              loading={cloud.busy === "older"}
+              disabled={cloud.busy !== null}
+              onPress={() => void cloud.load("older")}
             />
           ) : null}
         </View>
@@ -391,6 +371,7 @@ export default function TasksScreen() {
           <ListRow
             icon={Folder}
             title="所有项目"
+            selected={!selectedProject}
             right={!selectedProject ? <Check size={17} color={theme.text} /> : undefined}
             onPress={() => { setSelectedProject(null); setProjectPickerOpen(false); }}
           />
@@ -400,6 +381,7 @@ export default function TasksScreen() {
               icon={Folder}
               title={project.name}
               subtitle={project.path}
+              selected={selectedProject === project.path}
               hideBorder={index === projects.length - 1}
               right={selectedProject === project.path ? <Check size={17} color={theme.text} /> : undefined}
               onPress={() => { setSelectedProject(project.path); setProjectPickerOpen(false); }}
@@ -483,7 +465,7 @@ export default function TasksScreen() {
       <NewTaskSheet
         visible={newTaskOpen}
         onClose={() => setNewTaskOpen(false)}
-        initialWorkspace={selectedProject ?? undefined}
+        initialWorkspace={selectedProjectObj?.path}
       />
     </Screen>
   );
@@ -499,6 +481,7 @@ const styles = StyleSheet.create({
   },
   filterRow: {
     flexDirection: "row",
+    flexWrap: "wrap",
     alignItems: "center",
     justifyContent: "space-between",
     gap: spacing.s

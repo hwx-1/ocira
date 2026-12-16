@@ -1,5 +1,5 @@
 import { Component, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { Animated, AppState, Pressable, StyleSheet, Text, View } from "react-native";
+import { Animated, AppState, BackHandler, Platform, Pressable, StyleSheet, Text, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { createWelcomeClock, WELCOME_LOAD_LIMIT } from "../lib/welcome-transition";
 import { useTheme } from "../theme/ThemeProvider";
@@ -46,6 +46,13 @@ export function WelcomeOverlay({ running, onFinish }: { running: boolean; onFini
     setForeground(isForeground());
     return () => subscription.remove();
   }, []);
+
+  // Android system Back dismisses the overlay instead of closing the app or popping a route behind it.
+  useEffect(() => {
+    if (Platform.OS !== "android") return;
+    const back = BackHandler.addEventListener("hardwareBackPress", () => { complete(); return true; });
+    return () => back.remove();
+  }, [complete]);
 
   // Native Metro may include the module in the binary; defer its evaluation and SVG setup.
   useEffect(() => {

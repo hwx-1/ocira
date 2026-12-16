@@ -131,6 +131,7 @@ export function PressableScale({
   style,
   containerStyle,
   disabled,
+  accessibilityState,
   scaleTo = pressScale.normal,
   haptic,
   ...rest
@@ -158,6 +159,7 @@ export function PressableScale({
   return (
     <Pressable
       accessibilityRole="button"
+      accessibilityState={{ ...accessibilityState, disabled: disabled ?? accessibilityState?.disabled }}
       disabled={disabled}
       style={containerStyle}
       onPressIn={() => {
@@ -357,6 +359,7 @@ export function Button({
   return (
     <PressableScale
       accessibilityLabel={accessibilityLabel ?? label}
+      accessibilityState={{ busy: Boolean(loading) }}
       disabled={inactive}
       onPress={onPress}
       containerStyle={style}

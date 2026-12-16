@@ -1,5 +1,6 @@
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
-import { REMOTE_CAPABILITIES, type RemoteSubscribeResult } from "@myagent/protocol-sdk";
+import type { RemoteSubscribeResult } from "@myagent/protocol-sdk";
+import { hostCapabilities } from "./remote-capabilities.js";
 
 /**
  * 远控事件流「续订 + ack」：
@@ -76,7 +77,7 @@ class RemoteStreamRegistry {
       epoch,
       resumedFromSeq: headSeq,
       headSeq,
-      capabilities: [...REMOTE_CAPABILITIES]
+      capabilities: hostCapabilities()
     };
   }
 
@@ -94,7 +95,7 @@ class RemoteStreamRegistry {
       epoch: subscription.epoch,
       resumedFromSeq: subscription.lastAckedSeq,
       headSeq,
-      capabilities: [...REMOTE_CAPABILITIES]
+      capabilities: hostCapabilities()
     };
   }
 

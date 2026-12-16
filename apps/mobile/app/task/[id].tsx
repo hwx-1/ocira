@@ -68,7 +68,7 @@ import type {
 } from "@/lib/types";
 import { useRemote } from "@/state/remote";
 import { useTheme } from "@/theme/ThemeProvider";
-import { radius, spacing, typeScale } from "@/theme/tokens";
+import { monoFont, radius, spacing, typeScale } from "@/theme/tokens";
 
 const PAGE_SIZE = 160;
 const MAX_JOB_OUTPUT_BYTES = 8000;
@@ -466,7 +466,7 @@ export default function TaskDetailScreen() {
         }
       />
 
-      <KeyboardAvoidingView style={styles.flex} behavior={Platform.OS === "ios" ? "padding" : "height"} keyboardVerticalOffset={0}>
+      <KeyboardAvoidingView style={styles.flex} behavior={Platform.OS === "ios" ? "padding" : undefined} keyboardVerticalOffset={0}>
         <ScrollView
           ref={scrollRef}
           contentContainerStyle={styles.content}
@@ -840,11 +840,11 @@ const styles = StyleSheet.create({
   changesBlock: { gap: spacing.s },
   metaRow: { flexDirection: "row", alignItems: "center", gap: spacing.s, flexWrap: "wrap" },
   metaText: { ...typeScale.caption, fontWeight: "400" },
-  diffStat: { fontFamily: "Menlo", fontSize: 11 },
+  diffStat: { fontFamily: monoFont, fontSize: 11 },
   jobRow: { borderRadius: radius.m, borderWidth: StyleSheet.hairlineWidth, padding: spacing.m, gap: spacing.s },
-  jobCommand: { fontFamily: "Menlo", fontSize: 12, lineHeight: 17 },
+  jobCommand: { fontFamily: monoFont, fontSize: 12, lineHeight: 17 },
   output: { borderRadius: radius.m, paddingHorizontal: spacing.m, paddingVertical: spacing.s, maxHeight: 200 },
-  outputText: { fontFamily: "Menlo", fontSize: 11.5, lineHeight: 17 },
+  outputText: { fontFamily: monoFont, fontSize: 11.5, lineHeight: 17 },
   sheetContent: { paddingHorizontal: spacing.l, gap: spacing.m, paddingBottom: spacing.l },
   renameSection: { gap: spacing.s },
   settingRow: { flexDirection: "row", alignItems: "center", gap: spacing.m, paddingVertical: spacing.s },

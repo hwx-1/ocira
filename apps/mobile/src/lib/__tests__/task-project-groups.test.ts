@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { groupProjectTasks, taskProjectPath, taskRecency, taskRecencyLabel, type TaskProjectEntry } from "../task-project-groups";
+import { groupProjectTasks, matchesTaskFilter, taskProjectPath, taskRecency, taskRecencyLabel, type TaskProjectEntry } from "../task-project-groups";
 
 const entry = (id: string, path: string, overrides: Partial<TaskProjectEntry> = {}): TaskProjectEntry => ({
   id, workspacePath: path, createdAt: 100, updatedAt: 500, ...overrides
@@ -40,4 +40,17 @@ test("旧记录明确回退到最近活动，改名或归档时间不会顶替�
 
 test("空路径记录收进未归类项目", () => {
   assert.equal(groupProjectTasks([entry("1", "")], "desktop", "p")[0].title, "未归类项目");
+});
+
+test("等待用户回答的任务属于进行中，已结束筛选不隐藏待处理项的真实状态", () => {
+  for (const status of ["waiting_input", "running", "queued"] as const) {
+    assert.equal(matchesTaskFilter(status, "running"), true);
+    assert.equal(matchesTaskFilter(status, "done"), false);
+    assert.equal(matchesTaskFilter(status, "archived"), true);
+  }
+  for (const status of ["completed", "failed", "cancelled", "interrupted"] as const) {
+    assert.equal(matchesTaskFilter(status, "running"), false);
+    assert.equal(matchesTaskFilter(status, "done"), true);
+    assert.equal(matchesTaskFilter(status, "all"), true);
+  }
 });

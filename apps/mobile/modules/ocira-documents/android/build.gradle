@@ -1,0 +1,15 @@
+plugins {
+  id 'com.android.library'
+  id 'expo-module-gradle-plugin'
+}
+
+group = "com.ocira.documents"
+version = "1.0.0"
+
+android {
+  namespace "com.ocira.documents"
+}
+
+dependencies {
+  testImplementation 'junit:junit:4.13.2'
+}

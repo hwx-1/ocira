@@ -1,4 +1,5 @@
 import * as ImagePicker from "expo-image-picker";
+import { Platform } from "react-native";
 import type { AttachmentInfo } from "./types";
 
 export const MAX_IMAGE_ATTACHMENTS = 4;
@@ -21,11 +22,18 @@ export function imageBytesFromBase64(base64: string): number {
   return Math.floor((base64.length * 3) / 4) - padding;
 }
 
+// AndroidX PickVisualMedia grants access to selected URIs only. Asking for
+// READ/WRITE_EXTERNAL_STORAGE first would block selection on Android 10–12.
+export async function photoPickerPermission() {
+  if (Platform.OS === "android") return { granted: true, canAskAgain: true };
+  return ImagePicker.requestMediaLibraryPermissionsAsync();
+}
+
 /** 相册图片统一转 JPEG；宿主现有视觉通道支持 PNG/JPEG/WebP/GIF。 */
 export async function pickTaskImages(existingCount: number): Promise<PickedImage[]> {
   const remaining = Math.max(0, MAX_IMAGE_ATTACHMENTS - existingCount);
   if (remaining === 0) throw new Error(`一次最多添加 ${MAX_IMAGE_ATTACHMENTS} 张图片`);
-  const permission = await ImagePicker.requestMediaLibraryPermissionsAsync();
+  const permission = await photoPickerPermission();
   if (!permission.granted) throw new Error("需要相册权限才能添加图片，也可以在系统设置中稍后开启");
   const result = await ImagePicker.launchImageLibraryAsync({
     mediaTypes: ["images"],
@@ -36,7 +44,7 @@ export async function pickTaskImages(existingCount: number): Promise<PickedImage
     exif: false
   });
   if (result.canceled) return [];
-  return result.assets.map((asset, index) => {
+  return result.assets.slice(0, remaining).map((asset, index) => {
     const base64 = asset.base64 ?? "";
     const size = imageBytesFromBase64(base64);
     const name = asset.fileName?.replace(/\.[^.]+$/, ".jpg") || `图片-${Date.now()}-${index + 1}.jpg`;
@@ -58,7 +66,7 @@ export async function pickTaskImages(existingCount: number): Promise<PickedImage
         uri: asset.uri,
         name,
         mimeType: "image/jpeg",
-        base64,
+        base64: "",
         size,
         uploadState: "failed",
         error: "图片超过 8 MiB，请选择较小的图片"

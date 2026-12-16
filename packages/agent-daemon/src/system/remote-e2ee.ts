@@ -23,7 +23,6 @@ import {
   REMOTE_E2EE_TAG_LENGTH,
   REMOTE_PROTOCOL_VERSION,
   REMOTE_MIN_CLIENT_PROTOCOL_VERSION,
-  REMOTE_CAPABILITIES,
   RemoteE2eeAuthSchema,
   RemoteE2eeAuthenticatedSchema,
   RemoteE2eeHelloSchema,
@@ -42,6 +41,7 @@ import {
   type RemoteE2eeReady,
   type RemoteE2eeRejectReason
 } from "@myagent/protocol-sdk";
+import { hostCapabilities } from "./remote-capabilities.js";
 
 /**
  * 宿主侧端到端加密 v2（node:crypto 实现）：
@@ -275,7 +275,7 @@ export class HostSession {
       selection: { framing: 2, payloadKinds: ["text", "binary"] },
       hostProtocolVersion: REMOTE_PROTOCOL_VERSION,
       minClientProtocolVersion: REMOTE_MIN_CLIENT_PROTOCOL_VERSION,
-      capabilities: [...REMOTE_CAPABILITIES],
+      capabilities: hostCapabilities(),
       context: hello.context
     };
 

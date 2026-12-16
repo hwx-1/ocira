@@ -1,6 +1,8 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import * as WebBrowser from "expo-web-browser";
+import { AppState, Platform } from "react-native";
 import { CloudApi, type OAuthProvider } from "../lib/cloud-api";
+import { oauthBrowserLifecycle } from "../lib/login-flow";
 import type { CloudSession } from "../lib/types";
 
 interface SessionContextValue {
@@ -52,6 +54,14 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       let closed = false;
       let browserError: unknown;
       let wakePoll: (() => void) | undefined;
+      let browserState = { leftApp: false, returnDeadline: null as number | null };
+      // Custom Tabs reports "opened" immediately on Android, with no close callback.
+      // Once the app returns, allow the relay a short grace period to finish exchanging the code.
+      const lifecycle = (Platform.OS === "android" || (Platform.OS as string) === "harmony") ? AppState.addEventListener("change", (state) => {
+        const previous = browserState;
+        browserState = oauthBrowserLifecycle(previous, state);
+        if (browserState.returnDeadline !== null && previous !== browserState) wakePoll?.();
+      }) : undefined;
       void Promise.resolve().then(() =>
         WebBrowser.openBrowserAsync(authUrl, { enableBarCollapsing: true })
       ).then((result) => {
@@ -74,18 +84,19 @@ export function SessionProvider({ children }: { children: ReactNode }) {
             });
           }
           if (browserError) throw browserError;
-          const finalPoll = closed;
+          const finalPoll = closed || (browserState.returnDeadline !== null && Date.now() >= browserState.returnDeadline);
           const result = await api.pollOAuth(flowId);
           if (result.status === "success" && result.session) {
             succeeded = true;
             return;
           }
           if (result.status === "expired") throw new Error("授权已过期，请重新发起");
-          if (finalPoll) throw new Error("已取消授权");
+          if (finalPoll && (closed || browserState.returnDeadline !== null)) throw new Error("已取消授权");
         }
         throw new Error("授权超时（5 分钟），请重新发起");
       } finally {
-        if (!closed) void WebBrowser.dismissBrowser().catch(() => undefined);
+        lifecycle?.remove();
+        if (!closed && Platform.OS === "ios") void WebBrowser.dismissBrowser().catch(() => undefined);
         if (!succeeded) void api.cancelOAuth(flowId);
       }
     },

@@ -1,14 +1,14 @@
 import * as DocumentPicker from "expo-document-picker";
 import * as ImagePicker from "expo-image-picker";
 import { showPermissionNotice } from "./permission-notice";
-import type { PickedImage } from "./attachments";
+import { Platform } from "react-native";
+import { copyPickedDocuments, readPickedDocument } from "./picked-document";
+import { imageBytesFromBase64, photoPickerPermission, type PickedImage } from "./attachments";
 import type { CloudApi } from "./cloud-api";
 
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
 const MAX_CHAT_IMAGES = 4;
-const MAX_FILE_BYTES = 10 * 1024 * 1024;
 const MAX_CHAT_FILES = 4;
-const MAX_TEXT_FILE_CHARS = 32_000;
 
 export interface PickedFile {
   localId: string;
@@ -35,16 +35,18 @@ function isReadableTextFile(name: string, mimeType: string): boolean {
 
 function toPickedImage(asset: ImagePicker.ImagePickerAsset): PickedImage | null {
   if (!asset.base64) return null;
-  const approxBytes = Math.ceil((asset.base64.length * 3) / 4);
-  if (approxBytes > MAX_IMAGE_BYTES) return null;
+  const size = imageBytesFromBase64(asset.base64);
+  if (size > MAX_IMAGE_BYTES) return null;
   imageSeq += 1;
   return {
     localId: `chat-img-${Date.now()}-${imageSeq}`,
     uri: asset.uri,
-    name: asset.fileName ?? `photo-${imageSeq}.jpg`,
+    name: Platform.OS === "android"
+      ? (asset.fileName?.replace(/\.[^.]+$/, "") || `photo-${imageSeq}`) + ".jpg"
+      : asset.fileName ?? `photo-${imageSeq}.jpg`,
     mimeType: "image/jpeg",
     base64: asset.base64,
-    size: approxBytes,
+    size,
     uploadState: "pending"
   };
 }
@@ -54,7 +56,7 @@ export async function pickImagesFromLibrary(existingCount: number): Promise<Pick
   const remaining = Math.max(0, MAX_CHAT_IMAGES - existingCount);
   if (remaining === 0) throw new Error(`单条消息最多附加 ${MAX_CHAT_IMAGES} 张图片`);
 
-  const permission = await ImagePicker.requestMediaLibraryPermissionsAsync();
+  const permission = await photoPickerPermission();
   if (!permission.granted) {
     if (!permission.canAskAgain) {
       showPermissionNotice("photos");
@@ -71,7 +73,10 @@ export async function pickImagesFromLibrary(existingCount: number): Promise<Pick
     base64: true
   });
   if (result.canceled) return [];
-  const picked = result.assets.map(toPickedImage).filter((item): item is PickedImage => item !== null);
+  const picked = result.assets.slice(0, remaining).map(toPickedImage).filter((item): item is PickedImage => item !== null);
+  if (Platform.OS === "android" && picked.length < Math.min(remaining, result.assets.length)) {
+    throw new Error("所选图片含超过 8 MiB 或无法读取的文件，本次未添加，请重新选择");
+  }
   if (picked.length === 0 && result.assets.length > 0) {
     throw new Error("图片体积超过 8MB 上限或无法读取");
   }
@@ -94,6 +99,18 @@ export async function captureImageFromCamera(existingCount: number): Promise<Pic
     mediaTypes: ["images"],
     quality: 0.72,
     base64: true
+  }).catch((error: unknown): never => {
+    if (Platform.OS !== "android") throw error;
+    const code = (error as { code?: string } | null)?.code;
+    if (code === "ERR_MISSING_ACTIVITY_TO_HANDLE_INTENT") {
+      throw new Error("未找到可用相机，请启用系统相机或从相册选择图片");
+    }
+    if (code === "ERR_USER_REJECTED_PERMISSIONS") {
+      throw new Error(Number(Platform.Version) < 29
+        ? "当前系统拍照需要相机与存储权限，也可以直接从相册选择"
+        : "未能打开相机，请在系统设置中检查相机权限或从相册选择");
+    }
+    throw new Error("未能读取拍摄结果，请重试或从相册选择图片");
   });
   if (result.canceled || !result.assets[0]) return null;
   const picked = toPickedImage(result.assets[0]);
@@ -108,31 +125,18 @@ export async function pickFilesFromDevice(existingCount: number): Promise<Picked
 
   const result = await DocumentPicker.getDocumentAsync({
     type: "*/*",
-    copyToCacheDirectory: true,
-    multiple: true
+    copyToCacheDirectory: copyPickedDocuments,
+    multiple: remaining > 1
   });
   if (result.canceled || !result.assets?.length) return [];
 
+  if (Platform.OS === "android" && result.assets.length > remaining) {
+    throw new Error(`还能选择 ${remaining} 个文件，本次未添加，请重新选择`);
+  }
   const picked: PickedFile[] = [];
   for (const asset of result.assets.slice(0, remaining)) {
-    const size = asset.size ?? 0;
-    if (size > MAX_FILE_BYTES) {
-      throw new Error(`文件「${asset.name}」超过 10MB 上限`);
-    }
     const mimeType = asset.mimeType || "application/octet-stream";
-    let textContent: string | undefined;
-    if (isReadableTextFile(asset.name, mimeType)) {
-      try {
-        const resp = await fetch(asset.uri);
-        const raw = await resp.text();
-        textContent =
-          raw.length > MAX_TEXT_FILE_CHARS
-            ? `${raw.slice(0, MAX_TEXT_FILE_CHARS)}\n…（内容过长，已截断前 ${MAX_TEXT_FILE_CHARS} 字符）`
-            : raw;
-      } catch {
-        // 无法读取文本时仍保留文件元信息
-      }
-    }
+    const { size, textContent } = await readPickedDocument(asset, isReadableTextFile(asset.name, mimeType));
     fileSeq += 1;
     picked.push({
       localId: `chat-file-${Date.now()}-${fileSeq}`,

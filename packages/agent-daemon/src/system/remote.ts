@@ -4,7 +4,6 @@ import os from "node:os";
 import path from "node:path";
 import { WebSocket } from "ws";
 import {
-  REMOTE_CAPABILITIES,
   REMOTE_ERRORS,
   REMOTE_MIN_CLIENT_PROTOCOL_VERSION,
   REMOTE_PROTOCOL_VERSION,
@@ -16,6 +15,7 @@ import {
   type RemoteStatus,
   type RemoteE2eeRejectReason
 } from "@myagent/protocol-sdk";
+import { hostCapabilities } from "./remote-capabilities.js";
 import { daemonConfig } from "../config.js";
 import { daemonDb } from "../db/sqlite.js";
 import { cloudSession } from "./cloud-session.js";
@@ -346,6 +346,7 @@ class RemoteManager {
     if (!email) return false;
     if (this.store.account && this.store.account !== email) {
       this.stop();
+      for (const id of Object.keys(this.store.pairings)) pushManager.unregister(id);
       this.store = { ...this.store, hostId: null, hostToken: null, account: email, pairings: {} };
       this.writeStore();
       console.log(`[Remote] 云账号已切换为 ${email}，旧配对已作废`);
@@ -489,8 +490,10 @@ class RemoteManager {
       this.handleClientFrame(pairingId, link, frame);
     });
 
-    ws.on("close", () => {
+    ws.on("close", (code) => {
       if (link.ws !== ws) return;
+      // 中继主动撤销配对或拒绝旧凭证时，不能当作普通离线设备继续推送。
+      if (code === 4001 || code === 4401) pushManager.unregister(pairingId);
       link.ws = null;
       link.client?.disconnect();
       link.client = null;
@@ -850,7 +853,7 @@ class RemoteManager {
         hostToken: this.store.hostToken,
         hostPublicKeyB64,
         protocolVersion: REMOTE_PROTOCOL_VERSION,
-        capabilities: [...REMOTE_CAPABILITIES],
+        capabilities: hostCapabilities(),
         minClientProtocolVersion: REMOTE_MIN_CLIENT_PROTOCOL_VERSION
       }
     });
@@ -885,6 +888,7 @@ class RemoteManager {
       this.links.delete(pairingId);
     }
     if (local) {
+      pushManager.unregister(pairingId);
       delete this.store.pairings[pairingId];
       this.writeStore();
     }
@@ -897,6 +901,17 @@ class RemoteManager {
       console.error(`[Remote] 中继侧撤销配对失败: ${String(err)}`);
       return { revoked: Boolean(local) };
     }
+  }
+
+  /** 不信任客户端上报的配对 ID；只接受当前已认证连接自己的注册请求。 */
+  public canUpdatePush(pairingId: string, client: WebSocket, harmony: boolean): boolean {
+    const pairing = this.store.pairings[pairingId];
+    const link = this.links.get(pairingId);
+    const cloud = cloudSession.status();
+    return Boolean(engineSettings.get().remote.enabled && cloud.linked && cloud.email === this.store.account &&
+      pairing && !pairing.revoked && link?.attached && link.peerOnline &&
+      Object.is(link.client, client) &&
+      (!harmony || (link.protocol === 2 && link.session?.isReady)));
   }
 
   /** 事件触发推送：只推给「已注册推送凭证且当前不在线」的配对（在线时手机自己弹本地通知） */
@@ -919,9 +934,24 @@ class RemoteManager {
     if (!message) return;
 
     for (const [pairingId, pairing] of Object.entries(this.store.pairings)) {
-      if (pairing.revoked) continue;
-      if (this.links.get(pairingId)?.peerOnline) continue;
-      if (!pushManager.tokenOf(pairingId)) continue;
+      if (pairing.revoked || this.store.pairings[pairingId] !== pairing) continue;
+      if (this.links.get(pairingId)?.peerOnline || !pushManager.tokenOf(pairingId)) continue;
+      // 上一次异步推送期间可能已换号、关闭远控、收紧项目范围或撤销配对。
+      const scope = engineSettings.get().remote;
+      const cloud = cloudSession.status();
+      if (!scope.enabled || !cloud.linked || cloud.email !== this.store.account) return;
+      if (type !== "task.finished" && !scope.allowApprovals) return;
+      if (scope.allowedProjects.length) {
+        try {
+          const task = daemonDb.getTask(message.data.taskId);
+          if (!task || this.checkWorkspaceAllowed(task.workspacePath, scope.allowedProjects)) return;
+          const roots: unknown = task.extraRootsJson ? JSON.parse(task.extraRootsJson) : [];
+          if (!Array.isArray(roots) || roots.some(root =>
+            typeof root !== "string" || this.checkWorkspaceAllowed(root, scope.allowedProjects))) return;
+        } catch {
+          return;
+        }
+      }
       await pushManager.send(pairingId, message);
     }
   }
@@ -938,6 +968,7 @@ class RemoteManager {
         for (const [id, stored] of Object.entries(this.store.pairings)) {
           const meta = byId.get(id);
           if (meta?.revoked) {
+            pushManager.unregister(id);
             delete this.store.pairings[id];
             const link = this.links.get(id);
             if (link) {
@@ -984,7 +1015,7 @@ class RemoteManager {
       pairings,
       protocolVersion: REMOTE_PROTOCOL_VERSION,
       minClientProtocolVersion: REMOTE_MIN_CLIENT_PROTOCOL_VERSION,
-      capabilities: [...REMOTE_CAPABILITIES],
+      capabilities: hostCapabilities(),
       e2ee: {
         hostPublicKeyFingerprint: readHostKeyFingerprint(daemonConfig.homeDir),
         latchV2: this.isLatched()

@@ -1,4 +1,4 @@
-import Constants from "expo-constants";
+import { mobileDeviceName } from "@/lib/device-name";
 import * as Clipboard from "expo-clipboard";
 import { CameraView, useCameraPermissions } from "expo-camera";
 import { useFocusEffect, useRouter } from "expo-router";
@@ -14,10 +14,6 @@ import { useSession } from "@/state/session";
 import { useTheme } from "@/theme/ThemeProvider";
 import { radius, spacing, typeScale } from "@/theme/tokens";
 
-function deviceName(): string {
-  const name = Constants.deviceName;
-  return typeof name === "string" && name.trim() ? name.trim().slice(0, 64) : "iPhone";
-}
 
 /** Keep the four static corners when the user prefers reduced motion. */
 function ScanFrame() {
@@ -120,7 +116,7 @@ export default function PairScreen() {
       const accessToken = await api.validAccessToken();
       if (!current()) throw new Error("账号或服务器已变更，请重新配对");
       if (!screenActive.current) return;
-      const record = await claimPairing({ ...parsed, relay, accessToken, clientName: deviceName() });
+      const record = await claimPairing({ ...parsed, relay, accessToken, clientName: mobileDeviceName() });
       if (!current()) throw new Error("账号或服务器已变更，请重新配对");
       await addPairing(record);
       setLink("");
@@ -157,8 +153,11 @@ export default function PairScreen() {
   const pasteFromClipboard = async () => {
     const generation = ++pasteGeneration.current;
     try {
-      const text = (await Clipboard.getStringAsync()).trim();
-      if (generation !== pasteGeneration.current) return;
+      const raw = await Clipboard.getStringAsync();
+      // NEXT returns null on system PasteButton dismissal; an empty string
+      // means the clipboard was actually read and contained no text.
+      if (generation !== pasteGeneration.current || raw == null) return;
+      const text = raw.trim();
       if (!text) {
         setError("剪贴板中没有文字，请复制桌面端生成的配对链接");
         return;
@@ -181,9 +180,10 @@ export default function PairScreen() {
                 style={StyleSheet.absoluteFill}
                 facing="back"
                 barcodeScannerSettings={{ barcodeTypes: ["qr"] }}
-                onMountError={() => {
+                onMountError={(event) => {
                   if (!scanArmed.current) return;
                   stopScan();
+                  if (event?.message === "scan-cancelled") return;
                   setError("无法启动相机，请改用配对链接");
                 }}
                 onBarcodeScanned={({ data }) => {

@@ -1,0 +1,7 @@
+{
+  "modelVersion": "5.1.0",
+  "name": "ocira",
+  "version": "0.1.0",
+  "description": "Ocira HarmonyOS NEXT client",
+  "dependencies": {}
+}

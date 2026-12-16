@@ -20,8 +20,8 @@ export function ProjectTaskGroups<T extends TaskSummary | CloudTaskSummary>({ gr
   const firstKey = groups[0]?.key;
   const [initialKey, setInitialKey] = useState<string>();
   useEffect(() => {
-    if (initialKey === undefined && firstKey !== undefined) setInitialKey(firstKey);
-  }, [firstKey, initialKey]);
+    if (firstKey !== undefined && !groups.some((group) => group.key === initialKey)) setInitialKey(firstKey);
+  }, [firstKey, groups, initialKey]);
   return (
     <View style={styles.groups}>
       {groups.map((group) => {
@@ -47,8 +47,8 @@ export function ProjectTaskGroups<T extends TaskSummary | CloudTaskSummary>({ gr
                   <Text numberOfLines={1} style={[styles.name, { color: theme.text }]}>{group.title}</Text>
                   <Text style={[typeScale.caption, { color: theme.textSecondary }]}>{group.tasks.length}</Text>
                 </View>
-                <Text numberOfLines={1} style={[typeScale.caption, { color: theme.textSecondary }]}>{taskRecencyLabel(group.latest)}</Text>
-                {titleMeta ? <Text numberOfLines={1} style={[typeScale.caption, { color: theme.textTertiary }]}>{titleMeta}</Text> : null}
+                <Text style={[typeScale.caption, { color: theme.textSecondary }]}>{taskRecencyLabel(group.latest)}</Text>
+                {titleMeta ? <Text numberOfLines={1} ellipsizeMode="middle" style={[typeScale.caption, { color: theme.textSecondary }]}>{titleMeta}</Text> : null}
               </View>
               <Chevron size={17} color={theme.textSecondary} strokeWidth={1.8} />
             </PressableScale>

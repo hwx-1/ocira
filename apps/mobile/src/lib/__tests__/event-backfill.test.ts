@@ -93,3 +93,14 @@ test("游标不前进时停止，避免异常服务端导致忙循环", async ()
   assert.equal(result.cursor, 9);
   assert.equal(records, 1);
 });
+
+test("翻页等待时切换设备，不能回放旧事件或向新设备提交旧游标", async () => {
+  let current = true;
+  const result = await drainEventGap({
+    fromSeq: 10, shouldContinue: () => current,
+    fetchPage: async () => { current = false; return { events: [{ seq: 20 }] }; },
+    onRecord: () => assert.fail("旧配对的事件"),
+    onAck: () => assert.fail("旧配对的确认")
+  });
+  assert.deepEqual(result, { cursor: 9, completed: false, pages: 1, records: 0 });
+});
