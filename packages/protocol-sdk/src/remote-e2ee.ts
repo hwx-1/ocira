@@ -28,7 +28,8 @@ export const REMOTE_CAPABILITIES = [
   "remote.task-control.v1",
   "remote.computer.v1",
   "remote.computer.live.v1",
-  "remote.attachments.v1"
+  "remote.attachments.v1",
+  "remote.task-review.v1"
 ] as const;
 export type RemoteCapability = (typeof REMOTE_CAPABILITIES)[number];
 

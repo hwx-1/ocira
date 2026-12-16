@@ -53,7 +53,7 @@ export function useWorkspace(enabled: boolean) {
   const loadingTasksRef = useRef(new Map<string, Record<string, unknown>[]>());
 
   const refreshTasks = useCallback(async () => {
-    const list = await daemonRpc.request<TaskSummary[]>("task.list", { limit: 100 });
+    const list = await daemonRpc.request<TaskSummary[]>("task.list", { limit: 100, includeBotReview: true });
     setTasks(list.filter((t) => !(t as { groupId?: string | null }).groupId));
     setTasksReady(true);
   }, []);
@@ -297,6 +297,9 @@ export function useWorkspace(enabled: boolean) {
       const taskId = typeof ev.taskId === "string" ? ev.taskId : null;
       if (!taskId) return;
 
+      if (type === "bot.run.updated" && ev.status === "completed") {
+        void refreshTasks().catch(() => undefined);
+      }
       if (type === "task.turn_edited" || type === "task.round_recalled") {
         // 某一轮被覆盖：旧时间线已从事件流删除，必须从头回放，避免残留旧轮次。
         void ensureDetail(taskId, true);
@@ -311,7 +314,7 @@ export function useWorkspace(enabled: boolean) {
         setTasks((prev) =>
           prev.map((t) =>
             t.id === taskId
-              ? { ...t, status: "running", updatedAt: Date.now(), round: type === "task.follow_up" ? Number(ev.round ?? t.round) : t.round }
+              ? { ...t, returnAttemptId: undefined, status: "running", updatedAt: Date.now(), round: type === "task.follow_up" ? Number(ev.round ?? t.round) : t.round }
               : t
           )
         );
@@ -432,6 +435,8 @@ export function useWorkspace(enabled: boolean) {
       prompt: string,
       options: { expertId?: string; botId?: string; skillIds?: string[]; preferredModelId?: string; modelChoice?: TaskModelChoice; attachmentIds: string[] }
     ): Promise<{ queued: boolean; round?: number; position?: number; steered?: boolean }> => {
+      const task = tasksRef.current.find(t => t.id === taskId);
+      const returnAttemptId = task?.status === "completed" ? task.returnAttemptId : undefined;
       const res = await daemonRpc.request<
         Pick<TaskSummary, "modelChoice" | "modelName" | "modelSource"> & {
           taskId: string;
@@ -445,6 +450,7 @@ export function useWorkspace(enabled: boolean) {
       >("task.followUp", {
         taskId,
         prompt,
+        ...(returnAttemptId && { returnAttemptId }),
         expertId: options.expertId || undefined,
         botId: options.botId || undefined,
         skillIds: options.skillIds && options.skillIds.length > 0 ? options.skillIds : undefined,

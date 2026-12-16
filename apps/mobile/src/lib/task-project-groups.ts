@@ -1,13 +1,14 @@
 import { formatRelativeTime, formatTime, isTaskActive } from "./format";
-import type { TaskStatus } from "./types";
+import type { TaskBotReview, TaskStatus } from "./types";
 
-export type TaskFilter = "all" | "running" | "done" | "archived";
+export type TaskFilter = "all" | "running" | "review" | "done" | "archived";
 
-/** A paused task still needs a reply. Its engine is idle, but the conversation hasn't ended. */
-export function matchesTaskFilter(status: TaskStatus, filter: TaskFilter) {
-  const ongoing = isTaskActive(status) || status === "waiting_input";
+/** A paused or returned task still needs a reply, even when the worker is idle. */
+export function matchesTaskFilter(status: TaskStatus, filter: TaskFilter, review?: TaskBotReview["state"]) {
+  const ongoing = isTaskActive(status) || status === "waiting_input" || review === "returned";
   if (filter === "running") return ongoing;
-  if (filter === "done") return !ongoing;
+  if (filter === "review") return review === "pending";
+  if (filter === "done") return !ongoing && review !== "pending";
   return true;
 }
 

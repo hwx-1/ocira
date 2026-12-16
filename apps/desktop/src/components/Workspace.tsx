@@ -46,7 +46,7 @@ import { taskRouteRequest } from "../lib/task-models";
 import { resolveInlineSummons } from "../lib/summon-invocation";
 import { MAX_COMPOSER_ATTACHMENTS, prepareComposerFiles } from "../lib/document-attachments";
 import { seedAttachmentPreviews } from "../lib/attachment-cache";
-import { clearDraft, loadDraft, saveDraft } from "../lib/draft-store";
+import { clearDraft, draftMatchesReturn, loadDraft, saveDraft } from "../lib/draft-store";
 import { baseName, formatCount, isAbsolutePath, joinPath, type AccountOverview, type FileProposal, type ChatMessageView, type TaskSummary } from "../lib/workspace-types";
 import { emptyTaskUnreadState, syncTaskUnread, type TaskUnreadState } from "../lib/task-activity";
 import { daemonRpc } from "../lib/daemon-rpc";
@@ -97,17 +97,19 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
   }, [ws.connState, ws.refreshModels, daemonSettings.ready, hiddenModelsKey]);
   useDesktopNotifications(daemonSettings.connected && ws.connState === "open", daemonSettings.settings.notifications);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const selectedTask = ws.tasks.find((t) => t.id === selectedId) ?? null;
+  const returnAttemptId = selectedTask?.status === "completed" ? selectedTask.returnAttemptId : undefined;
   const promptDraftKey = selectedId ? `task:${selectedId}` : "task:new";
   const [prompt, setPromptState] = useState(() => loadDraft("task:new"));
   const setPrompt = useCallback(
     (next: React.SetStateAction<string>) => {
       setPromptState((prev) => {
         const value = typeof next === "function" ? next(prev) : next;
-        saveDraft(promptDraftKey, value);
+        saveDraft(promptDraftKey, value, returnAttemptId);
         return value;
       });
     },
-    [promptDraftKey]
+    [promptDraftKey, returnAttemptId]
   );
   useEffect(() => {
     setPromptState(loadDraft(promptDraftKey));
@@ -240,7 +242,6 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
   /** 手动唤起电脑操控可视化小窗的递增序号 */
   const [computerWindowNonce, setComputerWindowNonce] = useState(0);
 
-  const selectedTask = ws.tasks.find((t) => t.id === selectedId) ?? null;
   useEffect(() => {
     if (!mayOfferMigration.current || ws.connState !== "open" || !ws.tasksReady || migrationOpen) return;
     // Don't open an unsolicited dialog over an active or already-selected conversation.
@@ -604,6 +605,10 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
   const handleSubmit = useCallback(async (allowLocalExtraRoots: boolean) => {
     const rawText = prompt.trim() || (attachments.length > 0 ? "请阅读并分析附件，概括主要内容与关键发现。" : "");
     if (!rawText || submitting) return;
+    if (selectedTask && !draftMatchesReturn(promptDraftKey, returnAttemptId)) {
+      setSubmitError(t("general.followUp.returnChanged"));
+      return;
+    }
     const inline = resolveInlineSummons(rawText, { bots: collab.bots, skills: ws.skills });
     const effectiveBotId = turnBotId || inline.bot?.id || undefined;
     const effectiveSkillIds = [...new Set([...turnSkillIds, ...inline.skills.map((skill) => skill.id)])];
@@ -657,7 +662,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
     } finally {
       setSubmitting(false);
     }
-  }, [prompt, attachments, submitting, selectedTask, effectiveWorkspace, extraRoots, expertId, turnBotId, turnSkillIds, collab.bots, ws, modelId, modelDraft, isolation, setAttachments]);
+  }, [prompt, promptDraftKey, returnAttemptId, t, attachments, submitting, selectedTask, effectiveWorkspace, extraRoots, expertId, turnBotId, turnSkillIds, collab.bots, ws, modelId, modelDraft, isolation, setAttachments]);
 
   /** 编辑器「AI 改写」：把选中代码 + 指令派发成任务，模型走任务输入框同一份模型池 */
   const handleEditorEdit = useCallback(

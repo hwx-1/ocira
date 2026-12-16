@@ -33,6 +33,26 @@ function desktop() {
   return { client, views, errors, start, clear: snapshots.clear };
 }
 
+test("只有支持任务验收的宿主会在未归档列表按需返回回执，行增量可清除旧决定", async () => {
+  const d = desktop();
+  const legacy = d.start();
+  assert.equal(legacy.active.params.includeBotReview, undefined);
+  await legacy.complete("old");
+  d.client.capabilities.push("remote.task-review.v1");
+  const next = d.start();
+  assert.equal(next.active.params.includeBotReview, true);
+  assert.equal(next.archive.params.includeBotReview, undefined);
+  assert.equal(next.active.params.reviewLimit, 30);
+  assert.equal(next.archive.params.reviewLimit, undefined);
+  next.active.resolve({ snapshotId: "fresh", rows: [{ id: "t", botReview: { state: "pending" } }] });
+  await next.complete("fresh");
+  assert.equal(d.views.at(-1)?.tasks[0].botReview?.state, "pending");
+  const delta = d.start();
+  delta.active.resolve({ snapshotId: "updated", delta: { upserts: [{ id: "t" }], removes: [] } });
+  await delta.complete("updated");
+  assert.equal(d.views.at(-1)?.tasks[0].botReview, undefined);
+});
+
 test("同一设备乱序刷新：快照、审批、项目和模型只提交最新完整批次", async () => {
   const d = desktop();
   await d.start().complete("base");

@@ -24,7 +24,7 @@ export function ConnectionSection() {
   const remote = daemon.settings.remote;
   const accountId = session?.user.id;
   const base = prefs.cloudRelayUrl.trim().replace(/\/+$/, "");
-  const scope = connected ? JSON.stringify([base, accountId, remote.enabled]) : null;
+  const scope = connected ? JSON.stringify([base, accountId, remote.enabled, remote.e2eeV2]) : null;
   const requestStatus = useCallback(async () => {
     const status = await daemonRpc.request<RemoteStatus>("remote.status", {});
     if (!status.cloudLinked) return { ...status, pairings: [] };
@@ -188,6 +188,15 @@ export function ConnectionSection() {
             </Button>
           }
         >
+          {remote.e2eeV2 !== "only" && (
+            <Row label={t("connection.remotePairV2")} desc={t("connection.remotePairV2Desc")}>
+              <Switch
+                checked={remote.e2eeV2 === "on"}
+                disabled={!connected || busy || daemon.loading}
+                onChange={(on) => void update({ remote: { e2eeV2: on ? "on" : "off" } })}
+              />
+            </Row>
+          )}
           <Note>{t("connection.remotePairHint")}</Note>
           {pair && !expired && !used && (
             <div className="mt-3 flex flex-wrap items-start gap-4">
@@ -265,6 +274,13 @@ export function ConnectionSection() {
               checked={remote.allowApprovals}
               disabled={!connected || busy || daemon.loading}
               onChange={(allowApprovals) => void update({ remote: { allowApprovals } })}
+            />
+          </Row>
+          <Row label={t("connection.remoteAllowBotReview")} desc={t("connection.remoteAllowBotReviewDesc")}>
+            <Switch
+              checked={remote.allowBotReview === true}
+              disabled={!connected || busy || daemon.loading}
+              onChange={(allowBotReview) => void update({ remote: { allowBotReview } })}
             />
           </Row>
           <Row label={t("connection.remoteAllowTerminal")} desc={t("connection.remoteAllowTerminalDesc")}>

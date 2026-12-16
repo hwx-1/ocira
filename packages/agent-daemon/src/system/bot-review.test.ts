@@ -136,6 +136,15 @@ describe("Bot 交付验收", () => {
     expect(db.getWorker(id)?.released_at).toBeTruthy();
   });
 
+  it("旧客户端仍可凭原 requestId 找到同一条接续指令，另一轮不能占用该编号", () => {
+    const worker = "return-compat";
+    const input = { prompt: "核对接口", requestId: "legacy-request" };
+    const first = db.enqueueWorkerInstruction(worker, { ...input, returnAttemptId: "first" });
+    expect(db.enqueueWorkerInstruction(worker, input)).toMatchObject({ duplicated: true, instruction: { id: first.instruction.id } });
+    expect(() => db.enqueueWorkerInstruction(worker, { ...input, returnAttemptId: "another" })).toThrow(/其他轮次/);
+    expect(db.listWorkerInstructions(worker)).toHaveLength(1);
+  });
+
   it("待决定与待验收不被历史记录挤到下一页或清理", () => {
     const id = "retention";
     const attemptId = start(id);

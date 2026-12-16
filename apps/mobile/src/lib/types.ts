@@ -235,8 +235,26 @@ export interface RemoteClaimResult {
 
 export type TaskStatus = "waiting_input" | "queued" | "running" | "completed" | "failed" | "cancelled" | "interrupted";
 
+/** Small task-scoped view. The host resolves the owning Bot run and the current execution. */
+export interface TaskBotReview {
+  taskId: string;
+  attemptId: string;
+  round: number;
+  botName: string;
+  state: "pending" | "accepted" | "returned" | "superseded";
+  decidedAt?: number;
+  canReview: boolean;
+  canFollowUp: boolean;
+  passedChecks: number;
+  totalChecks: number;
+  delivery?: "task_branch" | "workspace" | "draft" | "applied";
+  commitSha?: string;
+  pullRequest?: { repository: string; pullNumber: number; headSha: string };
+}
+
 export interface TaskSummary {
   id: string;
+  botReview?: TaskBotReview;
   prompt: string;
   title?: string | null;
   requirePlanApproval?: boolean;

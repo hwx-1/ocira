@@ -17,7 +17,7 @@ import {
 } from "@myagent/protocol-sdk";
 import { hostCapabilities } from "./remote-capabilities.js";
 import { daemonConfig } from "../config.js";
-import { daemonDb } from "../db/sqlite.js";
+import { daemonDb, type TaskRow } from "../db/sqlite.js";
 import { cloudSession } from "./cloud-session.js";
 import { engineSettings } from "./settings.js";
 import {
@@ -731,6 +731,11 @@ class RemoteManager {
   private checkScope(method: string, params: Record<string, unknown>): string | null {
     const scope = engineSettings.get().remote;
     if (ALWAYS_ALLOWED_METHODS.has(method) || READ_ONLY_METHODS.has(method) || PLUGIN_READ_METHODS.has(method)) return null;
+    if (method === "task.reviewBotResult") {
+      if (!scope.enabled || !scope.allowBotReview) return "桌面端未开放手机验收";
+      const task = typeof params.taskId === "string" && daemonDb.getTask(params.taskId);
+      return task ? this.reviewScopeDenial(task, scope.allowedProjects) : "任务不存在或不在验收范围";
+    }
     if (CLIENT_STATE_METHODS.has(method)) return null;
     if (method.startsWith("pluginV2.")) return "插件安装、信任、授权和运行控制仅允许在本机桌面端操作";
     if (TERMINAL_METHODS.has(method)) {
@@ -902,15 +907,38 @@ class RemoteManager {
     }
   }
 
-  /** 不信任客户端上报的配对 ID；只接受当前已认证连接自己的注册请求。 */
+  private reviewScopeDenial(task: TaskRow, allowed: string[]) {
+    if (!allowed.length) return null;
+    const denial = this.checkWorkspaceAllowed(task.workspacePath, allowed);
+    if (denial) return denial;
+    try {
+      const roots: unknown = task.extraRootsJson ? JSON.parse(task.extraRootsJson) : [];
+      if (Array.isArray(roots) && roots.every(root =>
+        typeof root === "string" && root.trim() && !this.checkWorkspaceAllowed(root, allowed))) return null;
+    } catch { /* Invalid metadata cannot establish a project boundary. */ }
+    return "附加目录不在远程开放范围";
+  }
+
+  public taskReviewAccess(pairingId: string, client: WebSocket, task: TaskRow) {
+    if (!this.isCurrentClient(pairingId, client, true)) return;
+    const scope = engineSettings.get().remote;
+    if (this.reviewScopeDenial(task, scope.allowedProjects)) return;
+    return { canReview: scope.allowBotReview === true, canFollowUp: scope.allowDispatch === true };
+  }
+
   public canUpdatePush(pairingId: string, client: WebSocket, harmony: boolean): boolean {
+    return this.isCurrentClient(pairingId, client, harmony);
+  }
+
+  /** Pairing identity comes from the live connection, never from RPC parameters. */
+  private isCurrentClient(pairingId: string, client: WebSocket, requireV2: boolean): boolean {
     const pairing = this.store.pairings[pairingId];
     const link = this.links.get(pairingId);
     const cloud = cloudSession.status();
     return Boolean(engineSettings.get().remote.enabled && cloud.linked && cloud.email === this.store.account &&
       pairing && !pairing.revoked && link?.attached && link.peerOnline &&
       Object.is(link.client, client) &&
-      (!harmony || (link.protocol === 2 && link.session?.isReady)));
+      (!requireV2 || (link.protocol === 2 && link.session?.isReady)));
   }
 
   /** 事件触发推送：只推给「已注册推送凭证且当前不在线」的配对（在线时手机自己弹本地通知） */

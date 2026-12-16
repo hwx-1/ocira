@@ -16,6 +16,9 @@ export const TASK_ROW_HASH_LENGTH = 22;
 export const TaskListSyncParamsSchema = z.object({
   limit: z.number().int().min(1).max(200).optional(),
   archived: z.boolean().optional(),
+  includeBotReview: z.boolean().optional(),
+  /** Additional receipt-bearing tasks, separate from the recent-task limit. */
+  reviewLimit: z.number().int().min(1).max(30).optional(),
   /** 客户端当前持有的快照 id；不传 = 全量 */
   afterSnapshotId: z.string().min(1).max(128).optional(),
   /** 显式声明支持行增量（不带该标志时 task.list 仍返回旧数组，兼容桌面端 / CLI） */

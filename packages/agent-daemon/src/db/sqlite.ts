@@ -752,6 +752,7 @@ export class DaemonDatabase {
     // 老任务保持 open / claimed 语义；不回扫历史聊天，也不把老任务自动转成待派发任务。
     for (const [table, columns] of [
       ["group_messages", ["request_id", "send_result"]],
+      ["worker_instructions", ["return_attempt_id"]],
       ["group_board_tasks", ["proposal", "proposal_key", "prerequisite_id", "assignee_bot_id"]]
     ] as const) {
       const existing = this.db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
@@ -761,6 +762,7 @@ export class DaemonDatabase {
     }
     this.db.exec(`
       CREATE UNIQUE INDEX IF NOT EXISTS idx_group_send_request ON group_messages(group_id, request_id) WHERE request_id IS NOT NULL;
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_worker_return_attempt ON worker_instructions(return_attempt_id) WHERE return_attempt_id IS NOT NULL;
       CREATE UNIQUE INDEX IF NOT EXISTS idx_group_proposal_source
         ON group_board_tasks(group_id, json_extract(proposal, '$.sourceMessageId')) WHERE proposal IS NOT NULL;
       CREATE UNIQUE INDEX IF NOT EXISTS idx_group_proposal_key ON group_board_tasks(group_id, proposal_key)
@@ -1611,6 +1613,17 @@ export class DaemonDatabase {
     return this.db.prepare(
       "SELECT id, status, worktree_path as worktreePath, worktree_state as worktreeState, updated_at as updatedAt FROM tasks WHERE worktree_path IS NOT NULL"
     ).all() as Pick<TaskRow, "id" | "status" | "worktreePath" | "worktreeState" | "updatedAt">[];
+  }
+
+  /** Select candidate IDs only. The paired client still needs a live scope and matching receipt. */
+  public listBotReviewCandidates() {
+    return this.db.prepare(`SELECT t.id AS taskId
+      FROM bot_run_receipts r JOIN bot_runs b ON b.id=r.run_id
+      JOIN task_checkpoints c ON c.attempt_id=r.attempt_id AND c.task_id=b.task_id
+      JOIN tasks t ON t.id=c.task_id AND t.round=c.round AND t.bot_id=b.bot_id
+      WHERE t.archived_at IS NULL AND t.group_id IS NULL AND t.status='completed' AND b.status='completed'
+        AND NOT EXISTS (SELECT 1 FROM github_check_sources g WHERE g.run_id=b.id AND g.superseded=1)
+      ORDER BY r.decision IS NULL DESC, b.updated_at DESC, r.id DESC LIMIT 200`).all() as { taskId: string }[];
   }
 
   /** 已归档任务（设置页「已归档会话」）；按归档时间倒序 */
@@ -3242,6 +3255,7 @@ export class DaemonDatabase {
       prompt: string;
       source?: "user" | "coordinator" | "run";
       requestId?: string | null;
+      returnAttemptId?: string;
       expertId?: string | null;
       attachmentIds?: string[];
       modelChoice?: TaskModelChoice;
@@ -3250,19 +3264,21 @@ export class DaemonDatabase {
     if (input.requestId) {
       const existing = this.workerInstructionForRequest(workerId, input.requestId);
       if (existing) {
+        if (input.returnAttemptId && existing.return_attempt_id !== input.returnAttemptId) throw new Error("指令已属于其他轮次，请刷新后核对");
         return { instruction: this.instructionRow(existing), position: this.countQueuedWorkerInstructions(workerId), duplicated: true };
       }
     }
     this.db
       .prepare(
-        `INSERT INTO worker_instructions (worker_id, prompt, source, state, request_id, expert_id, attachment_ids, model_choice, round, created_at)
-         VALUES (?, ?, ?, 'queued', ?, ?, ?, ?, NULL, ?)`
+        `INSERT INTO worker_instructions (worker_id, prompt, source, state, request_id, return_attempt_id, expert_id, attachment_ids, model_choice, round, created_at)
+         VALUES (?, ?, ?, 'queued', ?, ?, ?, ?, ?, NULL, ?)`
       )
       .run(
         workerId,
         input.prompt,
         input.source ?? "user",
         input.requestId ?? null,
+        input.returnAttemptId ?? null,
         input.expertId ?? null,
         JSON.stringify(input.attachmentIds ?? []),
         input.modelChoice ? JSON.stringify(input.modelChoice) : null,
@@ -3276,6 +3292,11 @@ export class DaemonDatabase {
 
   public getWorkerInstruction(id: number): WorkerInstructionRow | undefined {
     return this.db.prepare("SELECT * FROM worker_instructions WHERE id = ?").get(id) as WorkerInstructionRow | undefined;
+  }
+
+  public workerInstructionForReturn(workerId: string, attemptId: string): WorkerInstructionRow | undefined {
+    return this.db.prepare("SELECT * FROM worker_instructions WHERE worker_id = ? AND return_attempt_id = ?")
+      .get(workerId, attemptId) as WorkerInstructionRow | undefined;
   }
 
   public workerInstructionForRequest(workerId: string, requestId: string): WorkerInstructionRow | undefined {
@@ -3970,6 +3991,7 @@ export interface WorkerInstructionRow {
   source: string;
   state: string;
   request_id: string | null;
+  return_attempt_id: string | null;
   expert_id: string | null;
   attachment_ids: string;
   model_choice: string | null;

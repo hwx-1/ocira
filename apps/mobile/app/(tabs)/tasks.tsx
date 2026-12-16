@@ -27,6 +27,7 @@ import { NewTaskSheet } from "@/components/NewTaskSheet";
 import { ProjectTaskGroups } from "@/components/ProjectTaskGroups";
 import { Appear, Banner, Button, EmptyState, Pill, Screen, Sheet } from "@/components/ui";
 import { useHistoryPages } from "@/lib/history-pages";
+import { currentBotReview } from "@/lib/bot-review";
 import { groupProjectTasks, matchesTaskFilter, taskProjectPath, type TaskFilter } from "@/lib/task-project-groups";
 import type { CloudTaskSummary } from "@/lib/types";
 import { useDrawer } from "@/state/drawer";
@@ -40,6 +41,7 @@ const cloudTaskKey = (task: CloudTaskSummary) => JSON.stringify([task.deviceId, 
 const FILTER_OPTIONS: Array<{ value: TaskFilter; label: string }> = [
   { value: "all", label: "全部" },
   { value: "running", label: "进行中" },
+  { value: "review", label: "待验收" },
   { value: "done", label: "已结束" },
   { value: "archived", label: "已归档" }
 ];
@@ -130,6 +132,7 @@ function TasksView() {
   useEffect(() => {
     setSelectedProject(null);
     setProjectPickerOpen(false);
+    setFilter((current) => current === "review" ? "all" : current);
   }, [activePairingId]);
 
   const selectedProjectObj = useMemo(
@@ -141,10 +144,12 @@ function TasksView() {
     if (selectedProject && !selectedProjectObj) setSelectedProject(null);
   }, [selectedProject, selectedProjectObj]);
 
+  const hasReviews = tasks.some(task => currentBotReview(task)?.state === "pending");
+  const filters = hasReviews || filter === "review" ? FILTER_OPTIONS : FILTER_OPTIONS.filter(option => option.value !== "review");
   const visibleTasks = useMemo(() => {
     const base = filter === "archived" ? archivedTasks : tasks;
     const path = selectedProjectObj ? taskProjectPath(selectedProjectObj.path) : null;
-    return base.filter((task) => matchesTaskFilter(task.status, filter) &&
+    return base.filter((task) => matchesTaskFilter(task.status, filter, currentBotReview(task)?.state) &&
       (path === null || taskProjectPath(task.workspacePath) === path));
   }, [archivedTasks, filter, selectedProjectObj, tasks]);
 
@@ -286,14 +291,14 @@ function TasksView() {
             </SectionLabel>
 
             <View style={styles.filterRow}>
-              <FilterChips groupLabel="桌面会话状态" options={FILTER_OPTIONS} value={filter} onChange={setFilter} />
+              <FilterChips groupLabel="桌面会话状态" options={filters} value={filter} onChange={setFilter} />
               {resyncHint ? <Pill label="已重同步" tone="blue" /> : null}
             </View>
 
             {!visibleTasks.length && (filter !== "all" || selectedProjectObj) ? (
               <EmptyState
                 icon={ListChecks}
-                title="没有符合筛选条件的会话"
+                title={filter === "review" ? "当前没有待验收的结果" : "没有符合筛选条件的会话"}
                 actionLabel="清除筛选"
                 onAction={() => { setFilter("all"); setSelectedProject(null); }}
               />

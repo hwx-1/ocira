@@ -9,6 +9,7 @@ import type { DagExecutionPlan, DagNodeStatus, ExpertConfig, LogicalModel, Model
 
 export interface TaskSummary {
   id: string;
+  returnAttemptId?: string;
   prompt: string;
   title?: string | null;
   workerId?: string | null;

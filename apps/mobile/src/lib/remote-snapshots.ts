@@ -1,3 +1,4 @@
+import { REVIEW_CAPABILITY } from "./bot-review";
 import type { RemoteEngineClient } from "./remote-client";
 import type { PendingApproval, ProjectInfo, TaskListSyncResult, TaskModelOption, TaskSummary } from "./types";
 
@@ -15,7 +16,9 @@ type DesktopView = {
 // A scope is computed from the **committed** rows that matched afterSnapshotId.
 // Never mutate a shared map while the other four RPCs are still pending.
 async function syncScope(client: Desktop, archived: boolean, previous: Scope): Promise<Scope> {
-  const params = archived ? { limit: 30, archived: true } : { limit: 50 };
+  const params = archived ? { limit: 30, archived: true } : {
+    limit: 50, ...(client.capabilities.includes(REVIEW_CAPABILITY) && { includeBotReview: true, reviewLimit: 30 })
+  };
   if (!client.capabilities.includes("remote.tasks.snapshot.v1")) {
     return { rows: (await client.request<TaskSummary[]>("task.list", params)) ?? [] };
   }
