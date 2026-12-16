@@ -135,8 +135,10 @@ export interface WorktreeCommitResult {
 /** 任务结束时把工作树内的全部变更自动提交到任务分支（专家已自行提交的部分保持原样） */
 export function commitWorktreeChanges(info: WorktreeInfo, message: string): WorktreeCommitResult {
   const { worktreePath, baseRef } = info;
-  if (!fs.existsSync(worktreePath)) {
-    return { hasChanges: false, changedFiles: 0, diffStat: "" };
+  if (!worktreePath || !fs.existsSync(worktreePath)) throw new Error("任务工作树已不存在");
+  // 用户可能在任务运行期间切换了分支，不能把结果提交到其他分支或游离 HEAD。
+  if (git(worktreePath, ["symbolic-ref", "--quiet", "HEAD"]) !== `refs/heads/${info.branch}`) {
+    throw new Error("工作树当前分支与任务分支不一致");
   }
   const dirty = git(worktreePath, ["status", "--porcelain"]);
   if (dirty) {

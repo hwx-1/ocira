@@ -234,6 +234,12 @@ describe("workspace-types task timeline reducer", () => {
     expect(detail.items).toEqual([{ kind: "finished", status: "interrupted" }]);
   });
 
+  it("preserves the daemon's final error even when all model steps finished", () => {
+    const error = "工作树自动提交失败";
+    const detail = applyTaskEvent(emptyDetail(true), { type: "task.finished", status: "failed", error });
+    expect(detail.items).toEqual([{ kind: "finished", status: "failed", error }]);
+  });
+
   it("expires only unanswered approvals if a recording ends without expiry events", () => {
     let detail = emptyDetail(true);
     for (const approvalId of ["a", "b"]) {

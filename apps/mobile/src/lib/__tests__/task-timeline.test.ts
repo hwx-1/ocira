@@ -243,8 +243,9 @@ test("task.finished 保留结束项；新一轮 follow_up 清除 finished", () =
   assert.equal(itemsOf(state, "follow_up")[0].round, 2);
   assert.equal(itemsOf(state, "finished").length, 1);
 
-  state = applyTaskEvent(state, event(3, "task.finished", { status: "failed" }));
+  state = applyTaskEvent(state, event(3, "task.finished", { status: "failed", error: "工作树自动提交失败" }));
   assert.equal(state.finished, "failed");
+  assert.equal(itemsOf(state, "finished").at(-1)?.error, "工作树自动提交失败");
   state = applyTaskEvent(state, { type: "task.follow_up", prompt: "无 seq 追问", round: 3 });
   assert.equal(state.finished, undefined);
   assert.equal(state.lastSeq, 3);

@@ -662,7 +662,8 @@ function TurnSection({
   const allNodes = useMemo(() => collectTurnNodes(turn.items, detail), [turn.items, detail]);
   const workNodes = useMemo(() => allNodes.filter((n) => !isSystemNodeId(n.nodeId)), [allNodes]);
   const multiStep = workNodes.length > 1;
-  const errorSummary = useMemo(() => (turnStatus === "failed" ? extractTurnError(allNodes) : ""), [turnStatus, allNodes]);
+  const errorSummary = useMemo(() => turnStatus === "failed" ? finishItem?.error || extractTurnError(allNodes) : "",
+    [turnStatus, finishItem, allNodes]);
 
   // 每个业务节点拆出「过程步骤」与「最终回答」：最后一次工具调用之后的正文即回答
   const nodeSplits = useMemo(() => {

@@ -481,6 +481,8 @@ export type DaemonEvent = (
       /** The turn has stopped. waiting_input accepts a reply via task.followUp. */
       status: "completed" | "failed" | "cancelled" | "waiting_input" | "interrupted";
       reason?: "daemon-restart";
+      /** 可直接展示的结算失败说明。 */
+      error?: string;
       input?: TaskInput;
     }
   | {

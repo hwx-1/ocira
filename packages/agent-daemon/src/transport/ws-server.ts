@@ -5553,8 +5553,9 @@ export class DaemonControlHub {
       return trace.run(run)
         .then((result) => {
           const status = controller.signal.aborted ? "cancelled" : result === "waiting_input" ? "waiting_input" : "completed";
-          this.finishTask(taskId, status);
-          this.publishTiming("task", trace, status === "completed" ? "done" : status === "waiting_input" ? "waiting" : "cancelled");
+          const settled = this.finishTask(taskId, status);
+          this.publishTiming("task", trace, settled === "completed" ? "done"
+            : settled === "waiting_input" ? "waiting" : settled === "cancelled" ? "cancelled" : "error");
         })
         .catch((err) => {
           this.publishTiming("task", trace, controller.signal.aborted ? "cancelled" : "error");
@@ -5872,6 +5873,26 @@ export class DaemonControlHub {
     return input.data;
   }
 
+  /** 只在执行成功后调用。先确认任务分支提交结果，再通知 Worker、Run 和客户端。 */
+  private commitCompletedWorktree(task: TaskRow): string | undefined {
+    if (task.isolation !== "worktree" || task.worktreeState !== "active") return;
+    let result;
+    try {
+      result = commitWorktreeChanges(this.worktreeInfoOf(task), `myagent(${task.id}): ${task.prompt.slice(0, 60)}`);
+    } catch (err) {
+      console.error(`[Daemon] 任务 ${task.id} 工作树自动提交失败`, err);
+      return "工作树自动提交失败，请检查任务分支和 Git 状态，审阅改动后再手动应用。";
+    }
+    this.broadcast({
+      type: "worktree.committed",
+      taskId: task.id,
+      branch: task.branchName,
+      changedFiles: result.changedFiles,
+      diffStat: result.diffStat,
+      hasChanges: result.hasChanges
+    });
+  }
+
   private finishTask(taskId: string, status: "completed" | "failed" | "cancelled" | "waiting_input") {
     // post-task 钩子（设置页「钩子」）：只记录结果，不改变任务终态
     const task = daemonDb.getTask(taskId);
@@ -5889,23 +5910,9 @@ export class DaemonControlHub {
     });
     if (queuedDecision.discardQueued) daemonDb.clearQueuedFollowUps(taskId);
     const continueNext = queuedDecision.continueNext;
-    // worktree 隔离任务：终态时把工作树变更自动提交到任务分支，供变更面板审查与应用
-    try {
-      if (active?.preparationStarted && status !== "waiting_input" && task?.isolation === "worktree" && task.worktreeState === "active" && task.worktreePath && fs.existsSync(task.worktreePath)) {
-        const info = this.worktreeInfoOf(task);
-        const res = commitWorktreeChanges(info, `myagent(${taskId}): ${task.prompt.slice(0, 60)}`);
-        this.broadcast({
-          type: "worktree.committed",
-          taskId,
-          branch: task.branchName,
-          changedFiles: res.changedFiles,
-          diffStat: res.diffStat,
-          hasChanges: res.hasChanges
-        });
-      }
-    } catch (err) {
-      console.error(`[Daemon] 任务 ${taskId} 工作树自动提交失败（不影响任务终态）: ${String(err)}`);
-    }
+    const commitError = status === "completed" && active?.preparationStarted && task
+      ? this.commitCompletedWorktree(task) : undefined;
+    if (commitError) status = "failed";
     daemonDb.updateTaskStatus(taskId, status);
     if (status === "completed" && active?.remember) {
       const { round, text: rawUserMessage } = active.remember;
@@ -5914,18 +5921,19 @@ export class DaemonControlHub {
     // Waiters and downstream work see the persisted result and worktree first.
     this.settleWorkerRound(taskId, status);
     this.keepAwake.release();
-    if (continueNext && status !== "waiting_input") {
+    if (continueNext && status !== "waiting_input" && !commitError) {
       // 状态先落终态（queueTaskFollowUp 要求非 running/queued），后续轮次由 continueQueuedFollowUp 接手
-      return;
+      return status;
     }
     const input = status === "waiting_input" && active?.input?.round === task?.round ? active?.input : undefined;
-    this.broadcast({ type: "task.finished", taskId, status, ...(input && { input }) });
-    if (status === "waiting_input") return;
+    this.broadcast({ type: "task.finished", taskId, status, ...(input && { input }), ...(commitError && { error: commitError }) });
+    if (status === "waiting_input") return status;
     if (engineSettings.get().notifications.onTaskComplete && status !== "cancelled" && !this.hasOnlineClients()) {
       // 上一行已排除 cancelled，这里只会是 completed 或 failed。
       const label = status === "completed" ? "已完成" : "执行失败";
       notifyDesktop("MyAgent 任务结束", `任务 ${taskId} ${label}，打开面板查看详情`);
     }
+    return status;
   }
 
   /** 排队追问续跑：取出最早一条追问，按同任务续跑语义起下一轮（本轮结束后自动触发） */
@@ -7349,7 +7357,7 @@ export class DaemonControlHub {
     else this.settleCliRound(workerId, instructionId, round, "completed");
   }
 
-  /** cli 回合结算：指令状态 / worker_done / 工作树提交 / Run 结算 / wait 唤醒 / 续跑 */
+  /** CLI 回合结算同样先完成工作树操作，再发布最终状态。 */
   private settleCliRound(
     workerId: string,
     instructionId: number,
@@ -7361,37 +7369,21 @@ export class DaemonControlHub {
     const task = worker?.task_id ? daemonDb.getTask(worker.task_id) : undefined;
     if (!worker || !task) return;
     const instruction = daemonDb.getWorkerInstruction(instructionId);
-    const overridden = instruction?.state === "overridden";
-    if (instruction && instruction.state === "running") {
-      const nextState = status === "completed" ? "done" : status === "cancelled" ? "cancelled" : "failed";
-      daemonDb.markWorkerInstruction(instructionId, { state: nextState, finishedAt: Date.now() });
-      this.emit({ type: "worker.instruction_finished", workerId, instructionId, status: nextState, round });
-      this.postWorkerDone(worker, instruction, status, task);
-    }
+    if (instruction?.state !== "running" || this.workerCurrentInstruction.get(workerId) !== instructionId) return;
+    const commitError = status === "completed" ? this.commitCompletedWorktree(task) : undefined;
+    if (commitError) status = "failed";
+
+    const nextState = status === "completed" ? "done" : status === "cancelled" ? "cancelled" : "failed";
     this.workerCurrentInstruction.delete(workerId);
     daemonDb.updateTaskStatus(task.id, status);
-    try {
-      if (task.isolation === "worktree" && task.worktreeState === "active" && task.worktreePath && fs.existsSync(task.worktreePath)) {
-        const res = commitWorktreeChanges(this.worktreeInfoOf(task), `myagent(${task.id}): ${task.prompt.slice(0, 60)}`);
-        this.broadcast({
-          type: "worktree.committed",
-          taskId: task.id,
-          branch: task.branchName,
-          changedFiles: res.changedFiles,
-          diffStat: res.diffStat,
-          hasChanges: res.hasChanges
-        });
-      }
-    } catch (err) {
-      console.error(`[WorkerCLI] 工作树自动提交失败（worker ${workerId}）: ${String(err)}`);
-    }
-    if (worker.run_task_id && !overridden) {
-      this.settleRunTask(worker, status, { unverifiable: opts.unverifiable, detail: opts.detail });
-    }
-    this.broadcast({ type: "task.finished", taskId: task.id, status });
+    daemonDb.markWorkerInstruction(instructionId, { state: nextState, finishedAt: Date.now() });
+    this.emit({ type: "worker.instruction_finished", workerId, instructionId, status: nextState, round });
+    this.postWorkerDone(worker, instruction, status, task);
+    if (worker.run_task_id) this.settleRunTask(worker, status, opts);
+    this.broadcast({ type: "task.finished", taskId: task.id, status, ...(commitError && { error: commitError }) });
     this.emitWorkerStatus(workerId);
     this.resolveWorkerWaiters(workerId, "turn_complete");
-    void this.continueWorkerInstructions(workerId);
+    if (status !== "cancelled") void this.continueWorkerInstructions(workerId);
   }
 
   /** 打断 cli 回合：发中断键 + 拒绝该任务挂起审批 + 作废当前指令（已覆盖的保持 overridden） */
@@ -7403,18 +7395,13 @@ export class DaemonControlHub {
       }
     }
     const currentId = this.workerCurrentInstruction.get(worker.id);
-    this.workerCurrentInstruction.delete(worker.id);
     if (currentId !== undefined) {
       const instruction = daemonDb.getWorkerInstruction(currentId);
-      if (instruction && instruction.state === "running") {
-        daemonDb.markWorkerInstruction(currentId, { state: "cancelled", finishedAt: Date.now() });
-        this.emit({
-          type: "worker.instruction_finished",
-          workerId: worker.id,
-          instructionId: currentId,
-          status: "cancelled",
-          round: instruction.round ?? 0
-        });
+      if (instruction?.state === "running") {
+        this.settleCliRound(worker.id, currentId, instruction.round ?? 0, "cancelled");
+      } else {
+        // 覆盖指令保留 overridden，后续由新指令接手同一任务。
+        this.workerCurrentInstruction.delete(worker.id);
       }
     }
     return interrupted;

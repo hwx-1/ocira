@@ -232,7 +232,7 @@ export type TimelineItem =
       changedFiles?: number;
       hasChanges?: boolean;
     }
-  | { kind: "finished"; status: TurnEndStatus };
+  | { kind: "finished"; status: TurnEndStatus; error?: string };
 
 export interface WorktreeView {
   branch: string;
@@ -908,7 +908,7 @@ export function applyTaskEvent(detail: TaskDetail, ev: Record<string, unknown>):
       const parsed = status === "waiting_input" ? TaskInputSchema.safeParse(ev.input) : null;
       next.input = parsed?.success && (!next.computerRound || next.computerRound === parsed.data.round)
         ? parsed.data : undefined;
-      next.items.push({ kind: "finished", status });
+      next.items.push({ kind: "finished", status, ...(typeof ev.error === "string" && { error: ev.error }) });
       // 任务进入终态时，收敛所有尚未落盘终态的运行中节点，避免右侧编程视图永久停留在「执行中」
       const settledStatus: DagNodeStatus = status === "completed" || status === "waiting_input" ? "completed" : "failed";
       for (const [id, node] of Object.entries(next.nodes)) {

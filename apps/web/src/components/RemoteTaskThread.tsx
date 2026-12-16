@@ -401,8 +401,8 @@ function TurnSection({
   const workNodes = useMemo(() => allNodes.filter((n) => !isSystemNodeId(n.id)), [allNodes]);
   const { plain: finalResult } = useMemo(() => extractTurnResult(workNodes), [workNodes]);
   const errorSummary = useMemo(
-    () => (turnStatus === "failed" ? extractTurnError(allNodes) : ""),
-    [allNodes, turnStatus]
+    () => (rawStatus === "failed" ? finishItem?.error || extractTurnError(allNodes) : ""),
+    [allNodes, rawStatus, finishItem]
   );
 
   const runningNode = useMemo(
