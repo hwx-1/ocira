@@ -479,7 +479,8 @@ export type DaemonEvent = (
       type: "task.finished";
       taskId: string;
       /** The turn has stopped. waiting_input accepts a reply via task.followUp. */
-      status: "completed" | "failed" | "cancelled" | "waiting_input";
+      status: "completed" | "failed" | "cancelled" | "waiting_input" | "interrupted";
+      reason?: "daemon-restart";
       input?: TaskInput;
     }
   | {
@@ -516,6 +517,14 @@ export type DaemonEvent = (
       approvalId: string;
       round: number;
       plan: import("./dag.js").DagExecutionPlan;
+    }
+  | {
+      type: "plan.review_expired";
+      taskId: string;
+      approvalId: string;
+      actionType: "plan.review";
+      reason: "daemon-restart";
+      round?: number;
     }
   | {
       type: "plan.review_resolved";
@@ -565,6 +574,13 @@ export type DaemonEvent = (
       exitCode: number | null;
     }
   | {
+      type: "approval.expired";
+      taskId: string;
+      approvalId: string;
+      actionType: string;
+      reason: "daemon-restart";
+    }
+  | {
       type: "approval.required";
       approvalId: string;
       taskId: string;
@@ -572,6 +588,7 @@ export type DaemonEvent = (
       actionType:
         | "pty.execCommand"
         | "fs.writeFile"
+        | "plan.review"
         | "computer.screenshot"
         | "computer.click"
         | "computer.type"
@@ -583,7 +600,7 @@ export type DaemonEvent = (
         /** MCP/插件工具调用：payload.pluginId/toolName/args 提供摘要，不伪装成 shell 或文件写入。 */
         | "mcp.tool";
       summary: string;
-      payload: { command?: string; filePath?: string; unifiedDiff?: string };
+      payload: { command?: string; filePath?: string; unifiedDiff?: string; plan?: DagExecutionPlan; round?: number };
     }
   | {
       /** 审批已出结论：人工决策，或被审批策略自动放行 / 超时拒绝（auto = 非人工） */

@@ -416,6 +416,7 @@ export function applyTaskEvents(state: TaskTimelineState, events: RemoteDaemonEv
       const idx = findPlanIndex(current.items, round, approvalId);
       if (idx >= 0) {
         const prev = current.items[idx] as Extract<TimelineItem, { kind: "plan" }>;
+        if (type === "plan.review_expired" && prev.reviewStatus !== "pending") continue;
         current.items[idx] = {
           ...prev,
           approvalId: approvalId || prev.approvalId,
@@ -426,7 +427,8 @@ export function applyTaskEvents(state: TaskTimelineState, events: RemoteDaemonEv
         };
       }
       current.planPending = current.items.some((it) => it.kind === "plan" && it.reviewStatus === "pending");
-      continue;
+      // A single expiry covers both the plan and its matching approval card.
+      if (type !== "plan.review_expired") continue;
     }
 
     if (type === "approval.required") {
@@ -448,14 +450,15 @@ export function applyTaskEvents(state: TaskTimelineState, events: RemoteDaemonEv
       continue;
     }
 
-    if (type === "approval.resolved" || type === "approval.expired") {
+    if (type === "approval.resolved" || type === "approval.expired" || type === "plan.review_expired") {
       const approvalId = readString(event.approvalId);
       if (!approvalId) continue;
       const status =
-        type === "approval.expired" ? "expired" : event.approved === true ? "approved" : "rejected";
+        type !== "approval.resolved" ? "expired" : event.approved === true ? "approved" : "rejected";
       const idx = current.items.findIndex((it) => it.kind === "approval" && it.approvalId === approvalId);
       if (idx >= 0) {
         const prev = current.items[idx] as Extract<TimelineItem, { kind: "approval" }>;
+        if (status === "expired" && prev.status !== "pending") continue;
         current.items[idx] = {
           ...prev,
           status,

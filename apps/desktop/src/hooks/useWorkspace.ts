@@ -308,7 +308,8 @@ export function useWorkspace(enabled: boolean) {
           prev.some((a) => a.approvalId === item.approvalId) ? prev : [...prev, item]
         );
       }
-      if (type === "approval.resolved") {
+      if (type === "approval.resolved" || type === "plan.review_resolved" ||
+          type === "approval.expired" || type === "plan.review_expired") {
         setApprovals((prev) => prev.filter((a) => a.approvalId !== ev.approvalId));
       }
 
@@ -337,6 +338,7 @@ export function useWorkspace(enabled: boolean) {
       }
       if (type === "task.finished") {
         const status = turnEndStatus(ev.status);
+        setApprovals((prev) => prev.filter((a) => a.taskId !== taskId));
         setTasks((prev) =>
           prev.map((t) => (t.id === taskId ? { ...t, status, updatedAt: Date.now() } : t))
         );
@@ -521,7 +523,7 @@ export function useWorkspace(enabled: boolean) {
         next[id] = {
           ...d,
           items: d.items.map((it) =>
-            it.kind === "approval" && it.approval.approvalId === approvalId
+            it.kind === "approval" && !it.expired && it.approval.approvalId === approvalId
               ? { ...it, resolved: true, approved }
               : it
           )

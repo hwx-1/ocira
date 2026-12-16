@@ -619,7 +619,7 @@ function TurnSection({
         <div className="flex items-center justify-center gap-1.5 text-xs text-muted-foreground">
           {finishItem.status === "completed" ? (
             <CircleCheck className="h-3.5 w-3.5 text-emerald-600" />
-          ) : finishItem.status === "cancelled" ? (
+          ) : finishItem.status === "cancelled" || finishItem.status === "interrupted" ? (
             <CircleSlash className="h-3.5 w-3.5" />
           ) : (
             <CircleAlert className="h-3.5 w-3.5 text-destructive" />
@@ -629,7 +629,9 @@ function TurnSection({
               ? "本轮任务已完成"
               : finishItem.status === "cancelled"
                 ? "任务已取消"
-                : "任务执行失败，请展开过程查看详情"}
+                : finishItem.status === "interrupted"
+                  ? "任务已中断"
+                  : "任务执行失败，请展开过程查看详情"}
           </span>
         </div>
       )}

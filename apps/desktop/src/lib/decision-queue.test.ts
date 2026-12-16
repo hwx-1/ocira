@@ -45,6 +45,24 @@ describe("conversation decision queue", () => {
     expect(reviewable({ ...approval, payload: { filePath: "no-diff" } })).toBe(false);
     expect(reviewable({ ...approval, actionType: "computer.session" })).toBe(false);
   });
+  it.each([
+    { type: "approval.expired", actionType: "fs.writeFile" },
+    { type: "plan.review_expired", actionType: "plan.review", round: 1 }
+  ])("removes only the matching decision on $type even if approval.list is stale", (expiry) => {
+    const running = { ...task, status: "running" };
+    const stale = { ...approval, actionType: expiry.actionType, payload: expiry.round ? { round: expiry.round } : approval.payload };
+    const live = { ...approval, approvalId: "b" };
+    let detail = applyTaskEvent(emptyDetail(true), { type: "approval.required", ...stale, seq: 1 });
+    detail = applyTaskEvent(detail, { type: "approval.required", ...live, seq: 2 });
+    const expired = { ...expiry, taskId: task.id, approvalId: stale.approvalId, reason: "daemon-restart", seq: 3 };
+    detail = applyTaskEvent(detail, expired);
+
+    expect(decisionQueue([running], { alpha: detail }, [stale, live])).toMatchObject([{ approval: live }]);
+    const item = detail.items[0];
+    expect(item).toMatchObject({ kind: "approval", expired: true });
+    expect(item).not.toHaveProperty("approved", expect.any(Boolean));
+    expect(applyTaskEvent(detail, expired)).toBe(detail);
+  });
   it("matches parallel questions by position even for duplicate model IDs; no recommendation is preselected", () => {
     expect(completeAnswer(undefined)).toBe(false);
     expect(completeAnswer({ text: "  " })).toBe(false);

@@ -274,6 +274,17 @@ test("重启/终局将遗留计划与普通审批降级为 expired，不覆盖�
   assert.equal(state.planPending, false);
 });
 
+test("计划过期同步更新同一编号的审批卡，无需等待任务结束", () => {
+  const state = applyTaskEvents(createEmptyTimeline(), [
+    event(1, "approval.required", { approvalId: "plan", actionType: "plan.review", payload: { round: 1 } }),
+    event(2, "plan.review_required", { approvalId: "plan", round: 1, plan: plan() }),
+    event(3, "approval.required", { approvalId: "other", actionType: "fs.writeFile", payload: {} }),
+    event(4, "plan.review_expired", { approvalId: "plan", round: 1, reason: "daemon-restart" })
+  ]);
+  assert.equal(itemsOf(state, "plan")[0].reviewStatus, "expired");
+  assert.deepEqual(itemsOf(state, "approval").map(item => item.status), ["expired", "pending"]);
+});
+
 test("节点输出仅保留最后 64000 字符并持续标记 truncated", () => {
   let state = createEmptyTimeline();
   const a = "a".repeat(30_000);

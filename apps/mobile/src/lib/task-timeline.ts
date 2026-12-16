@@ -384,19 +384,8 @@ function applyEvent(
   }
 
   if (type === "plan.review_expired") {
-    const approvalId = readString(event.approvalId);
-    const round = readRound(event.round);
-    const index = findPlanIndex(state.items, round, approvalId);
-    if (index >= 0) {
-      const item = state.items[index] as PlanItem;
-      state.items[index] = {
-        ...item,
-        reviewStatus: "expired",
-        seq: nextItemSeq(item.seq, seq, hasSeq)
-      };
-    }
-    rememberApprovalId(state, approvalId);
-    state.planPending = hasPendingPlan(state.items);
+    // The daemon emits only one expiry event for the plan and its approval card.
+    if (readString(event.approvalId)) applyApprovalExpired(state, { ...event, actionType: "plan.review" }, seq, hasSeq);
     return;
   }
 

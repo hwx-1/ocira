@@ -276,7 +276,7 @@ export function TaskThread(props: TaskThreadProps) {
       }
     }
     for (const item of detail?.items ?? []) {
-      if (item.kind === "approval" && item.approval.actionType === "fs.writeFile" && item.approved !== false) {
+      if (item.kind === "approval" && item.approval.actionType === "fs.writeFile" && item.approved === true) {
         add(item.approval.payload.filePath);
       }
     }
@@ -656,9 +656,7 @@ function TurnSection({
   );
 
   const isRunning = isLastTurn && !finishItem && (task.status === "running" || task.status === "queued");
-  const turnStatus = finishItem?.status ?? (isLastTurn
-    ? task.status === "interrupted" ? "failed" : task.status
-    : "completed");
+  const turnStatus = finishItem?.status ?? (isLastTurn ? task.status : "completed");
   const isFinished = turnStatus !== "running" && turnStatus !== "queued";
 
   const allNodes = useMemo(() => collectTurnNodes(turn.items, detail), [turn.items, detail]);
@@ -719,7 +717,7 @@ function TurnSection({
 
   const pendingApprovalItems = turn.items.filter(
     (it): it is Extract<TimelineItem, { kind: "approval" }> =>
-      it.kind === "approval" && !it.resolved && pendingIds.has(it.approval.approvalId)
+      it.kind === "approval" && !it.resolved && !it.expired && pendingIds.has(it.approval.approvalId)
   );
   const committedWorktreeItem = [...turn.items]
     .reverse()
@@ -727,7 +725,7 @@ function TurnSection({
 
   const processItems = turn.items.filter((it) => {
     if (it.kind === "finished" || it.kind === "follow_up" || it.kind === "vision" || it.kind === "artifact") return false;
-    if (it.kind === "approval" && !it.resolved && pendingIds.has(it.approval.approvalId)) return false;
+    if (it.kind === "approval" && !it.resolved && !it.expired && pendingIds.has(it.approval.approvalId)) return false;
     if (isFinished && it === committedWorktreeItem && it.hasChanges) return false;
     return true;
   });
@@ -782,6 +780,7 @@ function TurnSection({
     const d = span !== undefined && span >= 1000 ? ` ${formatDuration(span)}` : "";
     if (turnStatus === "waiting_input") return isLastTurn ? "等待你的回答" : "已提出问题";
     if (turnStatus === "failed") return `执行失败${d ? ` ·${d}` : ""}`;
+    if (turnStatus === "interrupted") return `已中断${d ? ` ·${d}` : ""}`;
     if (turnStatus === "cancelled") return `已取消${d ? ` ·${d}` : ""}`;
     return `已处理${d}`;
   }, [timing, turnStatus, isLastTurn]);
@@ -1011,10 +1010,10 @@ function TurnSection({
         </div>
       )}
 
-      {turnStatus === "cancelled" && (
+      {(turnStatus === "cancelled" || turnStatus === "interrupted") && (
         <div className={META_ROW}>
           <CircleSlash size={14} className="text-fg-faint" />
-          <span>任务已取消</span>
+          <span>{turnStatus === "interrupted" ? "任务已中断" : "任务已取消"}</span>
         </div>
       )}
     </div>
@@ -1344,11 +1343,11 @@ export function ApprovalCard({
   const { approval, resolved, approved } = item;
   const [rejectingPlan, setRejectingPlan] = React.useState(false);
   const [planFeedback, setPlanFeedback] = React.useState("");
-  const isResolved = resolved || !pending;
+  const isResolved = resolved || item.expired || !pending;
   if (approval.actionType.startsWith("computer.")) return (
     <div className="rounded-xl bg-subtle p-3.5">
       {isResolved ? <span className="text-xs text-fg-muted">{formatActionLabel(approval.actionType)} · {
-        resolved ? (approved ? "已允许" : "已拒绝") : "无待处理请求"
+        resolved ? (approved ? "已允许" : "已拒绝") : "审批已失效"
       }</span> : <ComputerApproval key={approval.approvalId} item={approval} />}
     </div>
   );
@@ -1364,9 +1363,9 @@ export function ApprovalCard({
       <div className={`mb-1.5 flex items-center gap-2 text-[13px] font-semibold ${isResolved ? "text-fg-muted" : "text-amber"}`}>
         {isResolved ? <ShieldCheck size={15} /> : <ShieldAlert size={15} />}
         <span>
-          {isResolved ? `${actionLabel} · 已处理` : `${actionLabel} · 等待人工审批`}
+          {actionLabel} · {resolved ? "已处理" : isResolved ? "审批已失效" : "等待人工审批"}
         </span>
-        {isResolved && (
+        {resolved && (
           <span className={approved ? CHIP_GREEN : CHIP_RED}>{approved ? "已允许" : "已拒绝"}</span>
         )}
       </div>
