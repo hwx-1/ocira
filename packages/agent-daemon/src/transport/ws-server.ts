@@ -221,6 +221,7 @@ import {
 } from "../system/project-conversation-archive.js";
 import { BotRuntime, persistBotApproval, automationView, botRequiresManualApproval, inheritedTaskSecurity, requireBotAutomationGroup, runView, type BotDispatchRequest } from "../system/bot-runtime.js";
 import { botWebhookServer, webhookPublicBaseUrl } from "../system/bot-webhook-server.js";
+import { prepareReturn } from "../system/bot-review.js";
 
 interface PendingApproval {
   resolve: (decision: ApprovalDecision) => void;
@@ -3691,6 +3692,7 @@ export class DaemonControlHub {
             const result = daemonDb.listBotRuns({
               botId,
               automationId: params.automationId ? String(params.automationId) : undefined,
+              prioritizeOpen: params.prioritizeOpen === true,
               limit: Number(params.limit || 50),
               offset: Number(params.offset || 0)
             });
@@ -3699,6 +3701,9 @@ export class DaemonControlHub {
             const run = daemonDb.getBotRun(String(params.runId || ""));
             if (!run) throw new Error("运行不存在");
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: runView(run) }));
+          } else if (method === "bot.run.review") {
+            const run = this.botRuntime.review(String(params.runId || ""), String(params.attemptId || ""), params.decision);
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: run }));
           } else if (method === "bot.run.cancel") {
             const run = this.botRuntime.cancel(String(params.runId || ""));
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: run }));
@@ -4890,6 +4895,7 @@ export class DaemonControlHub {
             if (task.workerId && !input) {
               const forwarded = await this.instructWorker(task.workerId, {
                 prompt,
+                followUpTaskId: task.id,
                 source: "user",
                 requestId: params.requestId ? String(params.requestId) : null,
                 expertId: params.expertId ? String(params.expertId) : undefined,
@@ -4903,7 +4909,7 @@ export class DaemonControlHub {
                   result: {
                     taskId,
                     forwarded: true,
-                    workerId: task.workerId,
+                    workerId: forwarded.instruction.workerId,
                     instructionId: forwarded.instruction.id,
                     position: forwarded.position,
                     duplicated: forwarded.duplicated
@@ -6498,6 +6504,7 @@ export class DaemonControlHub {
     workerId: string,
     input: {
       prompt: string;
+      followUpTaskId?: string;
       source?: "user" | "coordinator" | "run";
       requestId?: string | null;
       expertId?: string;
@@ -6507,20 +6514,26 @@ export class DaemonControlHub {
     }
   ): Promise<{ instruction: WorkerInstruction; position: number; duplicated: boolean }> {
     const worker = this.requireWorker(workerId);
-    if (worker.released_at) throw new Error("worker 已释放，无法追加指令（请重新派发，或在释放前开启 keepOpen）");
+    const replace = worker.released_at && input.followUpTaskId && input.source === "user"
+      ? prepareReturn(worker, input.followUpTaskId, input.requestId) : undefined;
+    if (worker.released_at && !replace) throw new Error("worker 已释放，无法追加指令（请重新派发，或在释放前开启 keepOpen）");
     const prompt = input.prompt.trim();
     if (!prompt) throw new Error("指令内容不能为空");
     // 缺省沿用 worker 所属 bot 的专家：续跑轮次与首轮保持同一条执行路径（不退回主控规划器）
     const bot = worker.bot_id ? daemonDb.getBot(worker.bot_id) : undefined;
     const attachmentIds = parseTaskAttachmentIds(input.attachmentIds);
-    const { instruction, position, duplicated } = daemonDb.enqueueWorkerInstruction(workerId, {
-      prompt,
-      source: input.source ?? "user",
-      requestId: input.requestId ?? null,
-      expertId: input.expertId ?? bot?.expert_id ?? null,
-      attachmentIds,
-      modelChoice: input.modelChoice
-    });
+    const { instruction, position, duplicated } = daemonDb.db.transaction(() => {
+      if (replace) workerId = replace();
+      return daemonDb.enqueueWorkerInstruction(workerId, {
+        prompt,
+        source: input.source ?? "user",
+        requestId: input.requestId ?? null,
+        expertId: input.expertId ?? bot?.expert_id ?? null,
+        attachmentIds,
+        modelChoice: input.modelChoice
+      });
+    })();
+    if (replace) this.emit({ type: "worker.created", worker: this.workerView(this.requireWorker(workerId)) });
     if (duplicated) return { instruction: this.instructionView(instruction), position, duplicated: true };
     daemonDb.setWorkerFlags(workerId, { paused: false });
     daemonDb.appendWorkerAudit({ workerId, action: "instruct", actor: input.actor ?? "user", newPrompt: prompt });

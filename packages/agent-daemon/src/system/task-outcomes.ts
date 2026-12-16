@@ -1,5 +1,6 @@
 import { daemonDb as db, type TaskRow, type WorkerRow } from "../db/sqlite.js";
 import { persistBotOutcome } from "./bot-runtime.js";
+import type { TaskInput } from "@myagent/protocol-sdk";
 
 export type TaskOutcome = Exclude<TaskRow["status"], "running" | "queued">;
 export type TaskEvent = Record<string, unknown>;
@@ -91,7 +92,7 @@ function persistGroup(task: TaskRow, status: TaskOutcome, error: string | undefi
 
 /** All database projections share the receipt transaction. The caller owns network and UI notifications. */
 export function persistOutcome(task: TaskRow, instructionId: number | null, status: TaskOutcome,
-  options: { error?: string; unverifiable?: boolean; continueNext?: boolean; transcript?: { content: string } }) {
+  options: { error?: string; input?: TaskInput; unverifiable?: boolean; continueNext?: boolean; transcript?: { content: string } }) {
   const notifications: TaskEvent[] = [];
   const worker = persistWorker(task, instructionId, status, !!options.unverifiable, notifications);
   const board = options.continueNext
@@ -108,6 +109,11 @@ export function persistOutcome(task: TaskRow, instructionId: number | null, stat
     });
     notifications.push({ type: "group.message", groupId, message });
   }
-  if (!options.continueNext) persistBotOutcome(task.id, status, notifications);
-  return { notifications, worker, board, children };
+  const botRunId = options.continueNext ? undefined : persistBotOutcome(task.id, status, notifications, {
+    result: status === "waiting_input"
+      ? options.input?.sections.flatMap(s => s.questions.map(q => q.question)).join("\n")
+      : board?.output || options.transcript?.content,
+    error: options.error
+  });
+  return { notifications, worker, board, children, botRunId };
 }

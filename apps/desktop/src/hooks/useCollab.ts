@@ -37,7 +37,7 @@ import type {
   WorkerState,
   WorkerTranscriptItem
 } from "../lib/workspace-types";
-import type { BotMemoryTopicView, BotPackageBundle, BotSkillView, BotTemplate, CreateBotAutomationInput, CreateBotInput, GroupSendResult, ImportBotBundleInput, UpdateBotAutomationInput, UpdateBotInput } from "@myagent/protocol-sdk";
+import type { BotMemoryTopicView, BotReviewDecision, BotPackageBundle, BotSkillView, BotTemplate, CreateBotAutomationInput, CreateBotInput, GroupSendResult, ImportBotBundleInput, UpdateBotAutomationInput, UpdateBotInput } from "@myagent/protocol-sdk";
 
 /** 单个 worker 的抽屉详情（转录按游标增量累积） */
 export interface WorkerDetail {
@@ -177,7 +177,7 @@ export function useCollab(enabled: boolean) {
 
   const refreshBotRuns = useCallback(async (botId?: string, automationId?: string) => {
     const result = await daemonRpc.request<{ runs: BotRun[]; total: number }>("bot.run.list", {
-      botId, automationId, limit: 100
+      botId, automationId, limit: 100, prioritizeOpen: true
     });
     setBotRuns((prev) => {
       if (automationId) {
@@ -835,6 +835,17 @@ export function useCollab(enabled: boolean) {
     return run;
   }, []);
 
+  const reviewBotRun = useCallback(async (runId: string, attemptId: string, decision: BotReviewDecision) => {
+    try {
+      const run = await daemonRpc.request<BotRun>("bot.run.review", { runId, attemptId, decision });
+      setBotRuns(prev => prev.map(r => r.id === runId && r.review?.attemptId === attemptId ? run : r));
+      return run;
+    } catch (err) {
+      void refreshBotRuns().catch(() => undefined);
+      throw err;
+    }
+  }, [refreshBotRuns]);
+
   const retryBotRun = useCallback(async (runId: string) => {
     const run = await daemonRpc.request<BotRun>("bot.run.retry", { runId });
     await refreshBotRuns();
@@ -961,6 +972,7 @@ export function useCollab(enabled: boolean) {
     getWebhookSecret,
     cancelBotRun,
     retryBotRun,
+    reviewBotRun,
     groups,
     messages,
     streamingMessages,
