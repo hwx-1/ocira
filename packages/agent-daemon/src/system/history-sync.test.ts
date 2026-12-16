@@ -6,6 +6,7 @@ import { afterEach, beforeAll, beforeEach, test, vi } from "vitest";
 import type { CloudSyncBatchRequest, CloudSyncBatchResult } from "@myagent/protocol-sdk";
 import { NamedAgentStore } from "../db/named-agent-store.js";
 import type { CloudSessionStatus } from "./cloud-session.js";
+import { assertPrivatePaths } from "../testing/private-permissions.js";
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "myagent-history-sync-"));
 process.env.MYAGENT_HOME = home;
@@ -268,7 +269,7 @@ test("删除 tombstone 持久化，重建同 ID 也不会复活或重发删除",
 
   const persisted = JSON.parse(fs.readFileSync(stateFile, "utf8"));
   assert.ok(persisted.accounts["user-a"].tombstones.conversations.cs_deleted.ackedAt);
-  assert.equal(fs.statSync(stateFile).mode & 0o777, 0o600);
+  assertPrivatePaths([stateFile]);
 
   const reloaded = new HistorySyncManager({
     homeDir: path.dirname(stateFile),

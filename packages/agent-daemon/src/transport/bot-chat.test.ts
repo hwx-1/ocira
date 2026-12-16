@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { windowsTestHome, nodeCliFixture } from "../testing/windows-environment.js";
 import { once } from "node:events";
 import fs from "node:fs";
 import { createServer } from "node:http";
@@ -11,7 +12,7 @@ import { BOT_CREATED_KICKOFF } from "@myagent/protocol-sdk";
 import { expect, test } from "vitest";
 
 // 与桌面端一样走 stdio。使用临时 CLI 和拒绝所有推理请求的本地云网关，不读取真实凭证。
-test.skipIf(process.platform === "win32")("Bot 首聊、重试、续聊与群聊只走绑定的本机通道", async () => {
+test("Bot 首聊、重试、续聊与群聊只走绑定的本机通道", async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "ocira-bot-chat-"));
   const db = path.join(home, "test.db");
   const binPath = path.join(home, "codex");
@@ -60,6 +61,8 @@ if (!prompt || fs.existsSync("fail")) {
   const engine = spawn(process.execPath, ["--import", "tsx", "src/index.ts"], {
     cwd: fileURLToPath(new URL("../../", import.meta.url)),
     env: {
+      ...windowsTestHome(home),
+      ...nodeCliFixture(binPath),
       PATH: [path.dirname(process.execPath), process.env.PATH].join(path.delimiter),
       HOME: home, MYAGENT_HOME: home, DAEMON_DB_PATH: db, MYAGENT_TRANSPORT: "stdio",
       EXPERTS_DIR: path.join(home, "experts"), TASK_QUEUE_AUTO: "0", BOT_WEBHOOK_ENABLED: "0"

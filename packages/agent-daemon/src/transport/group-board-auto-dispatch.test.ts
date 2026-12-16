@@ -1,4 +1,5 @@
 import { execFileSync, spawn } from "node:child_process";
+import { windowsTestHome, nodeCliFixture } from "../testing/windows-environment.js";
 import { once } from "node:events";
 import fs from "node:fs";
 import { createServer } from "node:http";
@@ -11,7 +12,7 @@ import { expect, test } from "vitest";
 
 // 任务板自动认领闭环（真实 daemon + 假 CLI 模型）：发布任务 → 自动派发空闲 Bot → 结算后接续 → 无人认领则停止。
 // 认领动作本身由模型调用 group.claimTask 完成，这里覆盖的是「没有派发者」这一环：系统必须自己把任务派出去。
-test.skipIf(process.platform === "win32")("群任务板发布任务后自动派发空闲 Bot，结算后接续，连续无人认领则停止", async () => {
+test("群任务板发布任务后自动派发空闲 Bot，结算后接续，连续无人认领则停止", async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "ocira-board-auto-"));
   const db = path.join(home, "test.db");
   const project = path.join(home, "project");
@@ -87,6 +88,8 @@ emit({ type: "turn.completed", usage: { input_tokens: 11, output_tokens: 3 } });
   const engine = spawn(process.execPath, ["--import", "tsx", "src/index.ts"], {
     cwd: fileURLToPath(new URL("../../", import.meta.url)),
     env: {
+      ...windowsTestHome(home),
+      ...nodeCliFixture(binPath),
       PATH: [path.dirname(process.execPath), process.env.PATH].join(path.delimiter),
       HOME: home, MYAGENT_HOME: home, DAEMON_DB_PATH: db, MYAGENT_TRANSPORT: "stdio",
       EXPERTS_DIR: path.join(home, "experts"), TASK_QUEUE_AUTO: "0", BOT_WEBHOOK_ENABLED: "0"

@@ -4,9 +4,10 @@ import path from "node:path";
 import { expect, test, vi } from "vitest";
 import type { BotInfo, GroupInfo, LocalScanResult, ModelPoolSnapshot } from "@myagent/protocol-sdk";
 import { startIsolatedDaemon } from "../testing/isolated-daemon.js";
+import { nodeCliFixture } from "../testing/windows-environment.js";
 
 // 真实的 RPC、SQLite、Bot 和群聊。只有 agy 使用临时替身，避免依赖个人账号和额度。
-test.skipIf(process.platform === "win32")("扫描 Antigravity、导入、建 Bot 和群聊时逐个保持所选型号", async ({ onTestFinished }) => {
+test("扫描 Antigravity、导入、建 Bot 和群聊时逐个保持所选型号", async ({ onTestFinished }) => {
   const bin = fs.mkdtempSync(path.join(os.tmpdir(), "ocira-test-agy-"));
   onTestFinished(() => fs.rmSync(bin, { recursive: true, force: true }));
   const agy = path.join(bin, "agy");
@@ -37,7 +38,11 @@ if (args[0] === "models") {
 }
 `, { mode: 0o700 });
   const daemon = await startIsolatedDaemon({
-    env: { PATH: [bin, path.dirname(process.execPath), "/usr/bin", "/bin"].join(path.delimiter), BOT_WEBHOOK_ENABLED: "0" }
+    env: {
+      ...nodeCliFixture(agy),
+      PATH: [bin, path.dirname(process.execPath), ...(process.platform === "win32" ? [] : ["/usr/bin", "/bin"])].join(path.delimiter),
+      BOT_WEBHOOK_ENABLED: "0"
+    }
   });
   onTestFinished(daemon.stop);
   const { rpc } = daemon;

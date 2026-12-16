@@ -1,6 +1,5 @@
-import { execFileSync } from "node:child_process";
+import { unpackPluginZip } from "../plugin-registry/plugin-archive.js";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import matter from "gray-matter";
 import { ExpertConfigSchema, type PluginInfo } from "@myagent/protocol-sdk";
@@ -23,20 +22,6 @@ interface Manifest {
 function slugify(raw: string): string {
   const slug = raw.trim().toLowerCase().replace(/[^a-z0-9-_]+/g, "-").replace(/^-+|-+$/g, "");
   return slug || "plugin";
-}
-
-/** 解压 zip 到临时目录（macOS/Linux 自带 unzip）；返回内容根目录 */
-function extractZip(zipPath: string): { root: string; cleanup: () => void } {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "myagent-plugin-"));
-  try {
-    execFileSync("unzip", ["-o", "-q", zipPath, "-d", tmp], { stdio: "pipe" });
-  } catch (err) {
-    fs.rmSync(tmp, { recursive: true, force: true });
-    throw new Error(`zip 解压失败（需要系统 unzip 命令）: ${err instanceof Error ? err.message : String(err)}`);
-  }
-  const entries = fs.readdirSync(tmp).filter((e) => !e.startsWith("__MACOSX") && !e.startsWith("."));
-  const root = entries.length === 1 && fs.statSync(path.join(tmp, entries[0])).isDirectory() ? path.join(tmp, entries[0]) : tmp;
-  return { root, cleanup: () => fs.rmSync(tmp, { recursive: true, force: true }) };
 }
 
 /** 收集技能包内的专家 md 文件（根目录或 experts/ 子目录），并校验配置合法性 */
@@ -73,7 +58,7 @@ export function installPlugin(sourcePath: string): PluginInfo {
   let cleanup: (() => void) | null = null;
   if (fs.statSync(source).isFile()) {
     if (!source.toLowerCase().endsWith(".zip")) throw new Error("文件来源仅支持 .zip 技能包");
-    const extracted = extractZip(source);
+    const extracted = unpackPluginZip(source);
     root = extracted.root;
     cleanup = extracted.cleanup;
   }

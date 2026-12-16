@@ -1,4 +1,5 @@
 import { execFileSync, spawn } from "node:child_process";
+import { windowsTestHome } from "../testing/windows-environment.js";
 import { once } from "node:events";
 import fs from "node:fs";
 import { createServer } from "node:http";
@@ -9,7 +10,7 @@ import { fileURLToPath } from "node:url";
 import { expect, test } from "vitest";
 
 // Real stdio -> group.send task -> model SSE -> large tool receipt -> public result.
-test.skipIf(process.platform === "win32")("群派活首轮大文件返回后仍继续，保留原任务和协作约定", async () => {
+test("群派活首轮大文件返回后仍继续，保留原任务和协作约定", async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "ocira-board-auto-"));
   const db = path.join(home, "test.db");
   const project = path.join(home, "project");
@@ -56,6 +57,7 @@ test.skipIf(process.platform === "win32")("群派活首轮大文件返回后仍�
   const engine = spawn(process.execPath, ["--import", "tsx", "src/index.ts"], {
     cwd: fileURLToPath(new URL("../../", import.meta.url)),
     env: {
+      ...windowsTestHome(home),
       PATH: [path.dirname(process.execPath), process.env.PATH].join(path.delimiter),
       HOME: home, MYAGENT_HOME: home, DAEMON_DB_PATH: db, MYAGENT_TRANSPORT: "stdio",
       EXPERTS_DIR: path.join(home, "experts"), TASK_QUEUE_AUTO: "0", BOT_WEBHOOK_ENABLED: "0"

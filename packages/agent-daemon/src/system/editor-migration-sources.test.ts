@@ -184,17 +184,19 @@ test("missing, empty, unsupported, oversized and permission-denied differ; raw e
   stat.mockRestore();
 });
 
-test.skipIf(process.platform === "win32")("rejects symlinks at root, parent and leaf plus hard-linked documents", async () => {
+test("rejects symlinks at root, parent and leaf plus hard-linked documents", async () => {
   const other = path.join(temp, "other");
   await fs.mkdir(other);
   await fs.writeFile(path.join(other, "settings.json"), '{"editor.fontSize":18}');
-  await fs.symlink(other, path.join(root, "User"), "dir");
+  await fs.symlink(other, path.join(root, "User"), process.platform === "win32" ? "junction" : "dir");
   const opened = vi.spyOn(fs, "open");
   expect((await scan()).items).toHaveLength(0);
   expect((await scan({ root: path.join(root, "User") })).items).toHaveLength(0);
   await fs.unlink(path.join(root, "User"));
   await fs.mkdir(path.join(root, "User"));
-  await fs.symlink(path.join(other, "settings.json"), path.join(root, "User/settings.json"));
+  const leaf = path.join(root, "User/settings.json");
+  if (process.platform === "win32") await fs.symlink(other, leaf, "junction");
+  else await fs.symlink(path.join(other, "settings.json"), leaf, "file");
   await fs.link(path.join(other, "settings.json"), path.join(root, "User/keybindings.json"));
   expect((await scan()).items).toHaveLength(0);
   expect(opened).not.toHaveBeenCalled();

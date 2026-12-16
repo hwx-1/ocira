@@ -4,6 +4,7 @@ import path from "node:path";
 import Database from "better-sqlite3";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createPluginMigrationBackup, restorePluginMigrationBackup } from "./backup.js";
+import { assertPrivatePaths } from "../testing/private-permissions.js";
 
 let home: string;
 let dbPath: string;
@@ -28,11 +29,10 @@ describe("插件迁移备份与回滚", () => {
     const originalSettings = fs.readFileSync(settingsPath, "utf8");
     const backup = createPluginMigrationBackup({ dbPath, homeDir: home, now: () => 123 });
     expect(backup).toBeDefined();
-    expect(fs.statSync(path.dirname(backup!.databasePath)).mode & 0o777).toBe(0o700);
-    expect(fs.statSync(backup!.databasePath).mode & 0o777).toBe(0o600);
-    expect(fs.statSync(backup!.settingsPath!).mode & 0o777).toBe(0o600);
-    expect(fs.statSync(backup!.manifestPath).mode & 0o777).toBe(0o600);
-    expect(fs.statSync(settingsPath).mode & 0o777).toBe(0o600);
+    assertPrivatePaths(
+      [backup!.databasePath, backup!.settingsPath!, backup!.manifestPath, settingsPath],
+      [path.dirname(backup!.databasePath)]
+    );
 
     const db = new Database(dbPath);
     db.exec("DROP TABLE plugins; CREATE TABLE new_table(id TEXT); INSERT INTO new_table VALUES('failed-migration');");
@@ -61,7 +61,6 @@ describe("插件迁移备份与回滚", () => {
     expect(fs.existsSync(`${dbPath}-wal`)).toBe(false);
     expect(fs.existsSync(`${dbPath}-shm`)).toBe(false);
     expect(fs.readFileSync(settingsPath, "utf8")).toBe(originalSettings);
-    expect(fs.statSync(settingsPath).mode & 0o777).toBe(0o600);
 
     const restored = new Database(dbPath, { readonly: true });
     expect(restored.prepare("SELECT name FROM plugins WHERE id='old'").get()).toEqual({ name: "Old" });
@@ -69,7 +68,16 @@ describe("插件迁移备份与回滚", () => {
     restored.close();
     const rollbackCopies = fs.readdirSync(home).filter((name) => name.startsWith("agent-daemon.db.before-rollback-"));
     expect(rollbackCopies).toHaveLength(1);
-    expect(fs.statSync(path.join(home, rollbackCopies[0])).mode & 0o777).toBe(0o600);
+    assertPrivatePaths([dbPath, settingsPath, path.join(home, rollbackCopies[0])]);
+  });
+
+  it("同一毫秒的第二次备份不会清理第一次的快照", () => {
+    const options = { dbPath, homeDir: home, now: () => 1000 };
+    const first = createPluginMigrationBackup(options)!;
+    const data = fs.readFileSync(first.databasePath);
+    expect(() => createPluginMigrationBackup(options)).toThrow();
+    expect(fs.readFileSync(first.databasePath)).toEqual(data);
+    expect(fs.existsSync(first.manifestPath)).toBe(true);
   });
 
   it("源库仍有已提交但未检查点的 WAL 时，VACUUM INTO 备份仍包含该记录", () => {

@@ -11,6 +11,11 @@ async function temp(git = true) {
   if (git) execFileSync("git", ["init", "-q", dir]);
   return dir;
 }
+async function linkDependency(dir: string) {
+  const dependency = await temp(false);
+  await fs.writeFile(path.join(dependency, "library.ts"), "dependency");
+  await fs.symlink(dependency, path.join(dir, "node_modules"), process.platform === "win32" ? "junction" : "dir");
+}
 afterEach(async () => { await Promise.all(dirs.splice(0).map((dir) => fs.rm(dir, { force: true, recursive: true }))); });
 const digest = async (dir: string) => { const snap = await snapshotWorkspace([dir]); expect(snap.ok).toBe(true); return snap.ok ? snap.digest : "error"; };
 describe("真实工作区交付证据", () => {
@@ -19,7 +24,7 @@ describe("真实工作区交付证据", () => {
     await fs.writeFile(path.join(dir, "app.ts"), "old");
     execFileSync("git", ["-C", dir, "add", "app.ts"]);
     const before = await digest(dir);
-    await fs.symlink("/tmp/dependency", path.join(dir, "node_modules"));
+    await linkDependency(dir);
     expect(await digest(dir)).toBe(before);
     execFileSync("git", ["-C", dir, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "first"]);
     expect(await digest(dir)).toBe(before);
@@ -32,7 +37,7 @@ describe("真实工作区交付证据", () => {
   });
   it("非 Git 工作区可检测文件变更且不遍历依赖软链接", async () => {
     const dir = await temp(false); await fs.writeFile(path.join(dir, "main.ts"), "a");
-    const before = await digest(dir); await fs.symlink("/tmp", path.join(dir, "node_modules"));
+    const before = await digest(dir); await linkDependency(dir);
     expect(await digest(dir)).toBe(before);
     await fs.writeFile(path.join(dir, "main.ts"), "b"); expect(await digest(dir)).not.toBe(before);
   });

@@ -107,7 +107,9 @@ describe("git changes", () => {
     expect(file.patch.length).toBeGreaterThan(0);
   });
 
-  it("stage/unstage/discard only affects requested paths", () => {
+  it.each(["lf", "crlf"])("stage/unstage/discard only affects requested paths (eol=%s)", (eol) => {
+    // Assert the exact checkout bytes requested by this repository, independent of the host's core.autocrlf.
+    write(".git/info/attributes", "tracked.txt text eol=" + eol + "\n");
     write("tracked.txt", "discard this\n");
     write("delete.txt", "keep this modification for now\n");
     const staged = gitStage(repo, { paths: ["tracked.txt"] });
@@ -118,13 +120,14 @@ describe("git changes", () => {
 
     const discarded = gitDiscard(repo, { paths: ["tracked.txt"] });
     expect(discarded.ok).toBe(true);
-    expect(read("tracked.txt")).toBe("one\ntwo\n");
+    expect(read("tracked.txt")).toBe(eol === "crlf" ? "one\r\ntwo\r\n" : "one\ntwo\n");
+    expect(git("status", "--porcelain", "--", "tracked.txt")).toBe("");
     expect(read("delete.txt")).toBe("keep this modification for now\n");
 
     write("scratch.txt", "untracked\n");
     gitDiscard(repo, { paths: ["scratch.txt"] });
     expect(fs.existsSync(path.join(repo, "scratch.txt"))).toBe(false);
-  });
+  }, 20_000);
 
   it("rejects path escape and reports binary or oversized files", () => {
     expect(() => normalizeRepoPath("../outside.txt")).toThrow();
