@@ -33,8 +33,9 @@ import { clearDraft, loadDraft, saveDraft } from "../lib/draft-store";
 import { usePrefs } from "../hooks/usePrefs";
 import { shouldSendPrompt } from "../lib/shortcuts";
 import { detectSummonTrigger, rankSummonSkills, resolveInlineSummons, stripSummonTrigger } from "../lib/summon-invocation";
-import { cleanGroupSummary, deriveTaskSteps, type GroupBatchDispatch } from "../lib/group-batch";
+import { buildBatchItems, cleanGroupSummary, type GroupBatchDispatch } from "../lib/group-batch";
 import { buildDiscussionGroups } from "../lib/group-discussion";
+import { isUnconfirmedGroupSendError } from "../lib/group-recovery";
 import { chatColumnMax, chatScrollColumn } from "../lib/layout-column";
 import { useScrollAnchor } from "../lib/scroll-anchor";
 import { SummonMenu, TurnSkillBadges } from "./SummonMenu";
@@ -307,8 +308,9 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
   const [turnSkillIds, setTurnSkillIds] = useState<string[]>([]);
   const [sending, setSending] = useState(false);
   const sendingRef = useRef(false);
-  const pendingGroupSend = useRef<{ key: string; requestId: string } | null>(null);
+  const pendingGroupSends = useRef(new Map<string, { key: string; requestId: string }>());
   const [sendError, setSendError] = useState<string | null>(null);
+  const [sendNotice, setSendNotice] = useState<string | null>(null);
 
   // 主栏被 CSS hidden 收起后重新可见时，按离开前的锚点恢复滚动位置
   const { ref: scrollRef } = useScrollAnchor<HTMLDivElement>({ key: "group-chat-view" });
@@ -325,6 +327,7 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
     () => (activeId ? collab.workers.filter((w) => w.groupId === activeId) : []),
     [collab.workers, activeId]
   );
+  const groupWorkersById = useMemo(() => new Map(groupWorkers.map((worker) => [worker.id, worker])), [groupWorkers]);
   const botOf = useMemo(() => new Map(collab.bots.map((b) => [b.id, b])), [collab.bots]);
   const pendingApprovalIds = useMemo(() => new Set(approvals.map((a) => a.approvalId)), [approvals]);
   const pendingApprovalTaskIds = useMemo(() => new Set(approvals.map((a) => a.taskId)), [approvals]);
@@ -446,6 +449,7 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
     setReplyTo(null);
     setRenaming(false);
     setSendError(null);
+    setSendNotice(null);
     setInspectedBot(null);
     setWorkspaceExpanded(false);
     setWorkspaceTab("work");
@@ -551,58 +555,64 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
     sendingRef.current = true;
     setSending(true);
     setSendError(null);
+    setSendNotice(null);
+    const draftAtSend = text;
     try {
-      const inline = resolveInlineSummons(text.trim(), { skills });
-      const effectiveSkillIds = [...new Set([...turnSkillIds, ...inline.skills.map((s) => s.id)])];
-      const contentToSend = inline.skills.length > 0 ? inline.cleanedText : text.trim();
-      const key = JSON.stringify([activeId, contentToSend, sendMode, replyTo?.id, effectiveSkillIds]);
-      const requestId = pendingGroupSend.current?.key === key
-        ? pendingGroupSend.current.requestId : globalThis.crypto.randomUUID();
-      pendingGroupSend.current = { key, requestId };
-      await collab.sendGroupMessage(activeId, contentToSend, {
-        mode: sendMode,
-        replyToId: replyTo?.id,
-        skillIds: effectiveSkillIds,
-        requestId
+      const inline = resolveInlineSummons(draftAtSend.trim(), { skills });
+      const skillIds = [...new Set([...turnSkillIds, ...inline.skills.map((s) => s.id)])];
+      const content = inline.skills.length > 0 ? inline.cleanedText : draftAtSend.trim();
+      const key = JSON.stringify([content, sendMode, replyTo?.id, skillIds]);
+      const pending = pendingGroupSends.current.get(activeId);
+      const requestId = pending?.key === key ? pending.requestId : globalThis.crypto.randomUUID();
+      pendingGroupSends.current.set(activeId, { key, requestId });
+      const result = await collab.sendGroupMessage(activeId, content, {
+        mode: sendMode, replyToId: replyTo?.id, skillIds, requestId
       });
-      pendingGroupSend.current = null;
-      clearDraft(groupDraftKey);
-      if (shownGroupRef.current !== activeId) return;
-      setTextState("");
-      setTurnSkillIds([]);
-      setReplyTo(null);
-      // 自己发出消息后回到最新消息（即使用户此前上滑在看历史）
-      jump.jumpToLatest("auto");
+      pendingGroupSends.current.delete(activeId);
+      // A receipt can arrive after switching rooms. Never clear another room or a newer draft.
+      const sameDraft = loadDraft(groupDraftKey) === draftAtSend;
+      if (sameDraft) clearDraft(groupDraftKey);
       if (sendMode !== "chat") void collab.refreshWorkers().catch(() => undefined);
+      if (shownGroupRef.current !== activeId) return;
+      if (sameDraft) {
+        setTextState("");
+        setTurnSkillIds([]);
+        setReplyTo(null);
+      }
+      if (result.dispatchUnknown) {
+        setSendNotice("消息已保存，但派发结果未确认。请核对群聊记录和工作区；系统未重复派发。");
+      } else if (result.dispatches.some(({ status }) => status === "failed")) {
+        setSendNotice("部分或全部 Bot 未能启动，请查看群内的派发结果。");
+      }
+      jump.jumpToLatest("auto");
     } catch (err) {
-      if (shownGroupRef.current === activeId) setSendError(err instanceof Error ? err.message : String(err));
+      if (shownGroupRef.current === activeId) {
+        const message = err instanceof Error ? err.message : String(err);
+        if (isUnconfirmedGroupSendError(message)) {
+          setSendNotice("尚未收到发送回执。请检查群聊记录；重试同一条消息会沿用原请求，不会重复派发。");
+          void collab.openGroup(activeId).catch(() => undefined);
+        } else {
+          pendingGroupSends.current.delete(activeId);
+          setSendError(message);
+        }
+      }
     } finally {
       sendingRef.current = false;
       setSending(false);
     }
   };
 
-  const { batchedTaskIds, taskMessagesMap, latestBatch } = useMemo(() => {
+  const { batchedTaskIds, taskMessagesMap, latestDispatches } = useMemo(() => {
     const taskIds = new Set<string>();
     const map = new Map<string, GroupMessageView[]>();
-    let latest: {
-      id: number;
-      prompt: string;
-      createdAt: number;
-      dispatches: GroupBatchDispatch[];
-    } | null = null;
+    let latestDispatches: GroupBatchDispatch[] = [];
     for (const m of messages) {
       if (m.meta?.taskSessionBatch === true && Array.isArray(m.meta.dispatches)) {
         const dispatches = m.meta.dispatches as GroupBatchDispatch[];
         for (const d of dispatches) {
           if (d?.taskId) taskIds.add(d.taskId);
         }
-        latest = {
-          id: m.id,
-          prompt: typeof m.meta.prompt === "string" ? m.meta.prompt : "",
-          createdAt: m.createdAt,
-          dispatches
-        };
+        latestDispatches = dispatches;
       }
       if (m.taskId && (m.kind === "progress" || m.kind === "result")) {
         const list = map.get(m.taskId) ?? [];
@@ -610,57 +620,14 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
         map.set(m.taskId, list);
       }
     }
-    return { batchedTaskIds: taskIds, taskMessagesMap: map, latestBatch: latest };
+    return { batchedTaskIds: taskIds, taskMessagesMap: map, latestDispatches };
   }, [messages]);
 
-  /** 实时编排进度汇总（优先展示正在进行的批处理或运行中的成员） */
-  const liveProgressSummary = useMemo(() => {
-    if (!latestBatch && runningBots.length === 0) return null;
-    const items = (latestBatch?.dispatches ?? []).map((d) => {
-      const bot = botOf.get(d.botId);
-      const tMsgs = taskMessagesMap.get(d.taskId) ?? [];
-      const resultMsg = [...tMsgs].reverse().find((m) => m.kind === "result");
-      const progressMsgs = tMsgs.filter((m) => m.kind === "progress");
-      const stream = collab.groupTaskStreams[d.taskId];
-      const status: GroupMemberState = resultMsg
-        ? ((resultMsg.meta?.status as GroupMemberState) ?? "completed")
-        : stream?.status ?? (d.status === "failed" ? "failed" : "running");
-      const steps = deriveTaskSteps(stream, progressMsgs);
-      const completedSteps = steps.filter((s) => s.status === "completed").length;
-      const runningStep = steps.find((s) => s.status === "running");
-      const latestMsg = progressMsgs.at(-1)?.content;
-      const errorDetail = typeof resultMsg?.meta?.error === "string" ? resultMsg.meta.error : undefined;
-      return {
-        botId: d.botId,
-        name: bot?.name ?? d.botName,
-        avatar: bot?.avatar,
-        taskId: d.taskId,
-        status,
-        steps,
-        completedSteps,
-        currentLabel:
-          status === "completed"
-            ? "已完成"
-            : status === "failed"
-              ? errorDetail?.split("\n")[0] || resultMsg?.content || "执行失败"
-              : runningStep?.title || stream?.phase || stream?.nodeTitle || latestMsg || "正在执行…"
-      };
-    });
-    const total = items.length;
-    const completed = items.filter((i) => i.status === "completed").length;
-    const failed = items.filter((i) => i.status === "failed" || i.status === "cancelled").length;
-    const running = items.filter((i) => i.status === "running" || i.status === "queued" || i.status === "awaiting_approval").length;
-    const percent = total > 0 ? Math.round(((completed + failed) / total) * 100) : 0;
-    return {
-      prompt: latestBatch?.prompt ?? "",
-      items,
-      total,
-      completed,
-      failed,
-      running,
-      percent
-    };
-  }, [latestBatch, runningBots.length, botOf, taskMessagesMap, collab.groupTaskStreams]);
+  const hasActiveBatch = useMemo(() => buildBatchItems({
+    dispatches: latestDispatches, taskMessages: taskMessagesMap, streams: collab.groupTaskStreams,
+    pendingApprovalTaskIds, workers: groupWorkersById
+  }).some(({ status }) => status === "running" || status === "queued"),
+    [latestDispatches, taskMessagesMap, collab.groupTaskStreams, pendingApprovalTaskIds, groupWorkersById]);
 
   const visibleMessages = useMemo(
     () =>
@@ -828,6 +795,7 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
           projectPath={active?.projectPath}
           streams={collab.groupTaskStreams}
           taskMessages={taskMessagesMap}
+          workers={groupWorkersById}
           pendingApprovalTaskIds={pendingApprovalTaskIds}
           onInspectSandbox={(botId, workerId) => inspectBot(botId, { workerId })}
           onReply={(author, snippet, messageId) => setReplyTo({ id: messageId, author, snippet })}
@@ -1298,7 +1266,7 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
                 <GroupBoardPanel
                   key={active.id}
                   tasks={boardTasks}
-                  bots={collab.bots}
+                  bots={activeBots}
                   disabled={disabled}
                   onCreate={async (tasks) => {
                     await collab.createBoardTasks(active.id, tasks);
@@ -1311,10 +1279,31 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
                   }}
                   dockOpen={dockOpen}
                   onDispatch={async () => {
-                    await collab.sendGroupMessage(active.id, "请从群任务板认领一条与你职责最匹配的任务，执行并在群里汇报进展。", {
-                      mode: "board"
-                    });
-                    void collab.refreshWorkers().catch(() => undefined);
+                    const content = "请从群任务板认领一条与你职责最匹配的任务，执行并在群里汇报进展。";
+                    const key = JSON.stringify([content, "board"]);
+                    const pending = pendingGroupSends.current.get(active.id);
+                    const requestId = pending?.key === key ? pending.requestId : globalThis.crypto.randomUUID();
+                    pendingGroupSends.current.set(active.id, { key, requestId });
+                    setSendNotice(null);
+                    setSendError(null);
+                    try {
+                      const result = await collab.sendGroupMessage(active.id, content, { mode: "board", requestId });
+                      pendingGroupSends.current.delete(active.id);
+                      if (shownGroupRef.current === active.id && result.dispatchUnknown) {
+                        setSendNotice("消息已保存，但认领派发结果未确认。请核对任务板；系统未重复派发。");
+                      }
+                      void collab.refreshWorkers().catch(() => undefined);
+                    } catch (err) {
+                      const message = err instanceof Error ? err.message : String(err);
+                      if (!isUnconfirmedGroupSendError(message)) {
+                        pendingGroupSends.current.delete(active.id);
+                        throw err;
+                      }
+                      if (shownGroupRef.current === active.id) {
+                        setSendNotice("尚未收到认领回执。请核对任务板；再次点击会沿用同一次派发请求。");
+                      }
+                      void collab.openGroup(active.id).catch(() => undefined);
+                    }
                   }}
                   onOpenTask={onOpenTask}
                 />
@@ -1343,7 +1332,7 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
                         onInspectBot={() => inspectBot(item.botId)}
                       />
                     ))}
-                  {runningBots.length > 0 && streamingList.length === 0 && !liveProgressSummary?.running && (
+                  {runningBots.length > 0 && streamingList.length === 0 && !hasActiveBatch && (
                     <div className="flex w-full flex-wrap items-center gap-1.5 px-1 py-1 text-xs text-fg-faint">
                       <Loader2 size={12} className="shrink-0 animate-spin text-green" />
                       {runningBots.map((b) => (
@@ -1371,8 +1360,26 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
               )}
 
               {sendError && (
-                <div className={`mx-auto mb-1 w-[calc(100%-40px)] rounded-xl bg-red-bg px-3.5 py-2 text-[12px] text-red ${chatColumnMax(dockOpen)}`}>
+                <div role="alert" className={`mx-auto mb-1 w-[calc(100%-40px)] rounded-xl bg-red-bg px-3.5 py-2 text-[12px] text-red ${chatColumnMax(dockOpen)}`}>
                   {sendError}
+                </div>
+              )}
+
+              {sendNotice && (
+                <div role="status" className={`mx-auto mb-1 flex w-[calc(100%-40px)] items-start gap-2 rounded-xl bg-amber-bg px-3.5 py-2 text-[12px] text-amber ${chatColumnMax(dockOpen)}`}>
+                  <span className="min-w-0 flex-1">{sendNotice}</span>
+                  <button type="button" className="shrink-0 rounded px-1 font-medium hover:bg-active"
+                    onClick={() => {
+                      void collab.openGroup(active.id).catch(() => {
+                        if (shownGroupRef.current === active.id) setSendError("暂时无法刷新群聊，请检查本机引擎连接。");
+                      });
+                      void collab.refreshWorkers().catch(() => undefined);
+                    }}>
+                    刷新记录
+                  </button>
+                  <button type="button" aria-label="关闭派发提示" onClick={() => setSendNotice(null)}>
+                    <X size={13} />
+                  </button>
                 </div>
               )}
 

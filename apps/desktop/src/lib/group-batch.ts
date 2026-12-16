@@ -5,7 +5,8 @@
  */
 import type { GroupTaskStepItem, GroupTaskStreamItem } from "../hooks/useCollab";
 import { parseGeneratedAssets } from "./generated-assets";
-import type { GroupMemberState, GroupMessageView } from "./workspace-types";
+import { groupTaskOutcome } from "./group-recovery";
+import type { GroupMemberState, GroupMessageView, WorkerInfo } from "./workspace-types";
 
 export interface GroupBatchDispatch {
   botId: string;
@@ -13,6 +14,8 @@ export interface GroupBatchDispatch {
   workerId: string;
   taskId: string;
   status: string;
+  /** An individual dispatch may fail before its worker exists. */
+  error?: string;
 }
 
 export interface GroupBatchItem {
@@ -90,47 +93,63 @@ function resolveStatus(
   dispatch: GroupBatchDispatch,
   stream: GroupTaskStreamItem | undefined,
   resultMsg: GroupMessageView | undefined,
-  awaitingApproval: boolean
+  waitingForInput: boolean,
+  awaitingApproval: boolean,
+  workerState: WorkerInfo["state"] | undefined
 ): GroupMemberState {
-  if (awaitingApproval) return "awaiting_approval";
-  if (resultMsg) return (resultMsg.meta?.status as GroupMemberState) ?? "completed";
-  if (stream?.status) return stream.status;
-  if (dispatch.status === "failed") return "failed";
-  if (dispatch.status === "cancelled") return "cancelled";
-  if (dispatch.status === "queued") return "queued";
-  return "running";
+  if (!dispatch.taskId && dispatch.status === "failed") return "failed";
+  if (resultMsg) return groupTaskOutcome(resultMsg.meta?.status) ?? (resultMsg.meta?.error ? "failed" : "completed");
+  if (stream && isTerminalState(stream.status)) return stream.status;
+  const workerOutcome = groupTaskOutcome(workerState);
+  if (workerOutcome && isTerminalState(workerOutcome)) return workerOutcome;
+  if (awaitingApproval || workerState === "awaiting_approval") return "awaiting_approval";
+  if (waitingForInput || stream?.status === "waiting_input" || workerOutcome === "waiting_input") return "waiting_input";
+  if (workerState === "queued" || workerState === "running") return workerState;
+  if (stream?.status === "running") return "running";
+  return groupTaskOutcome(dispatch.status) ?? (dispatch.status === "queued" ? "queued" : "running");
 }
 
-/**
- * 聚合一个批次内所有 Bot 的进度：状态、步骤、当前进展、结果与分支信息。
- * 状态优先级：待审批 > 结果消息 > task 事件流 > dispatch 状态。
- */
+/** Aggregate both live events and durable receipts. Older results from the same worker must
+ * not hide a new round: the daemon writes an explicit start receipt for each round. */
 export function buildBatchItems({
   dispatches,
   taskMessages,
   streams,
-  pendingApprovalTaskIds
+  pendingApprovalTaskIds,
+  workers
 }: {
   dispatches: GroupBatchDispatch[];
   taskMessages: Map<string, GroupMessageView[]>;
   streams: Record<string, GroupTaskStreamItem>;
   pendingApprovalTaskIds: Set<string>;
+  workers?: ReadonlyMap<string, WorkerInfo>;
 }): GroupBatchItem[] {
   return dispatches.map((dispatch) => {
     const messages = taskMessages.get(dispatch.taskId) ?? [];
-    const resultMsg = [...messages].reverse().find((m) => m.kind === "result");
-    const progressMsgs = messages.filter((m) => m.kind === "progress");
+    let lastStart = messages.length - 1;
+    while (lastStart > 0) {
+      const message = messages[lastStart];
+      if (message.kind === "progress" && (message.meta?.kind === "task_started" ||
+        (message.meta?.status === "running" && message.content === "开始执行任务"))) break;
+      lastStart--;
+    }
+    const currentRound = lastStart === 0 ? messages : messages.slice(lastStart);
+    const resultMsg = [...currentRound].reverse().find((m) => m.kind === "result");
+    const progressMsgs = currentRound.filter((m) => m.kind === "progress");
+    const latestWait = progressMsgs.some((m) => m.meta?.status === "waiting_input");
     const stream = streams[dispatch.taskId];
-    const awaitingApproval = pendingApprovalTaskIds.has(dispatch.taskId);
-    const status = resolveStatus(dispatch, stream, resultMsg, awaitingApproval);
+    const worker = workers?.get(dispatch.workerId);
+    const status = resolveStatus(dispatch, stream, resultMsg, latestWait, pendingApprovalTaskIds.has(dispatch.taskId),
+      worker?.taskId === dispatch.taskId ? worker.state : undefined);
+    const awaitingApproval = status === "awaiting_approval";
     const steps = deriveTaskSteps(stream, progressMsgs);
     const completedSteps = steps.filter((s) => s.status === "completed").length;
     const runningStep = steps.find((s) => s.status === "running");
     const latestProgress = progressMsgs.at(-1)?.content;
     const result =
       (typeof resultMsg?.meta?.result === "string" ? resultMsg.meta.result : "") || stream?.output || "";
-    const error = typeof resultMsg?.meta?.error === "string" ? resultMsg.meta.error : undefined;
-    const branchMsg = [...progressMsgs].reverse().find((m) => typeof m.meta?.branch === "string");
+    const error = resultMsg?.meta?.error || stream?.error || dispatch.error;
+    const branchMsg = [...messages].reverse().find((m) => m.kind === "progress" && typeof m.meta?.branch === "string");
     const branch = stream?.branch ?? (branchMsg?.meta?.branch as string | undefined);
     const changedFiles =
       typeof branchMsg?.meta?.changedFiles === "number" ? branchMsg.meta.changedFiles : undefined;
@@ -147,9 +166,9 @@ export function buildBatchItems({
               ? "已中断"
               : status === "awaiting_approval"
                 ? "等待人工审批后继续执行"
-                : status === "queued"
-                  ? "排队中"
-                  : runningStep?.title || streamLabel || latestProgress || "正在执行…";
+                : status === "waiting_input"
+                  ? "等待你的回答"
+                  : status === "queued" ? "排队中" : runningStep?.title || streamLabel || latestProgress || "正在执行…";
 
     return {
       botId: dispatch.botId,

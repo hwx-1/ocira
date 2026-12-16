@@ -2,6 +2,8 @@
 const fields = [
   "engineMs", "queueMs", "preparedMs", "firstAttemptMs", "firstSignalMs", "firstTextMs",
   "calls", "attempts", "retries", "fallbacks", "retryWaitMs", "summaries", "compactionMs",
+  "contextWindow", "contextEstimatedTokens", "contextOmittedDetails", "contextOmittedMessages",
+  "contextCompactions", "contextRejections",
   "plans", "planMs", "relayPrepareMs", "relayFirstMs", "relayAttempts"
 ] as const;
 type Metrics = Partial<Record<typeof fields[number] | "acceptedMs" | "bridgeMs" | "commitMs" | "frameMs" | "totalMs", number>>;

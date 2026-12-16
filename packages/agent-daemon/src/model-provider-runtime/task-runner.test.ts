@@ -15,6 +15,8 @@ vi.mock("../db/sqlite.js", () => ({
 
 import { runProviderTask } from "./task-runner.js";
 import type { ProviderMessage } from "./protocol.js";
+import { TurnTiming } from "../model-pool/turn-timing.js";
+import { estimateContextTokens } from "../model-pool/context-compaction.js";
 
 describe("Provider 任务工具循环", () => {
   beforeEach(() => {
@@ -132,6 +134,8 @@ describe("Provider 任务工具循环", () => {
   });
 
   it("Provider 达到阈值时摘要历史，工具只执行一次并继续", async () => {
+    // Ordinary large read receipts can now be fitted without any summary.
+    // Force a genuinely overlong text history here to exercise summarization.
     let step = 0; let summaryCalls = 0;
     const requests: ProviderMessage[][] = [];
     generateMock.mockImplementation(async (_id: string, params: { requestId: string; messages: ProviderMessage[] }, onEvent: (event: unknown) => void) => {
@@ -148,11 +152,87 @@ describe("Provider 任务工具循环", () => {
     const execute = vi.fn(async () => ({ content: "x".repeat(3500) }));
     const onCompactingChange = vi.fn();
     const result = await runProviderTask({ logicalModelId: "p", system: "", prompt: "原始任务", taskId: "t", contextWindow: 5000, onCompactingChange,
+      messages: [{ role: "user", content: "原始任务" }, { role: "assistant", content: "过程".repeat(2400) },
+        { role: "user", content: "继续" }, { role: "assistant", content: "正在执行" },
+        { role: "user", content: "检查" }, { role: "assistant", content: "检查中" }],
       onText: () => undefined, tools: { read: { parameters: z.object({}), execute } as never } });
     expect(result).toBe("已完成"); expect(summaryCalls).toBeGreaterThan(0); expect(execute).toHaveBeenCalledTimes(5);
     expect(onCompactingChange.mock.calls.flat().join(",")).toMatch(/^(true,false)(,true,false)*$/);
     expect(requests.some((messages) => messages.some((m) => m.content.includes("[上下文压缩记录 v1]")))).toBe(true);
     expect(requests.at(-1)?.[0].content).toBe("原始任务");
+  });
+
+  it("每轮按当前工具与历史重配交接，先去附录再动回执，不把前一轮用量当成本轮输入", async () => {
+    const detail = "内部附录".repeat(260);
+    const original = [{ role: "user" as const, content: "当前任务" }];
+    const execute = vi.fn(async () => "a".repeat(3000));
+    const trace = new TurnTiming();
+    const calls: Array<{system: string; messages: ProviderMessage[]; tools: unknown}> = [];
+    generateMock.mockImplementation(async (_id, request, emit) => {
+      calls.push(request);
+      const first = calls.length === 1;
+      if (first) emit({ type: "tool-call", id: "r", name: "read", arguments: "{}" });
+      else emit({ type: "text-delta", text: "完成" });
+      emit({ type: "finish", finishReason: first ? "tool-calls" : "stop" });
+      return { providerId: "p", usage: { inputTokens: 2100, outputTokens: 1 } };
+    });
+    const output = await trace.run(() => runProviderTask({
+      logicalModelId: "p", system: "角色", prompt: "", taskId: "t", contextWindow: 2400, messages: original,
+      groupHandoff: { core: "关键交接", details: [detail] }, onText: () => undefined,
+      tools: { read: { parameters: z.object({}), execute } }
+    }));
+    expect(output).toBe("完成");
+    expect(execute).toHaveBeenCalledOnce();
+    expect(calls).toHaveLength(2);
+    expect(calls[0].system).toBe("角色\n\n关键交接\n\n" + detail);
+    expect(calls[1].system).toBe("角色\n\n关键交接");
+    expect(calls[0].messages).toEqual(original);
+    expect(calls[1].messages).toEqual([original[0],
+      { role: "assistant", content: "", toolCalls: [{ id: "r", name: "read", arguments: "{}" }] },
+      { role: "tool", toolCallId: "r", content: "a".repeat(3000) }]);
+    for (const call of calls) {
+      expect(estimateContextTokens([call.system, call.tools, call.messages])).toBeLessThan(1920);
+    }
+    expect(trace.snapshot()).toMatchObject({ contextWindow: 2400, contextOmittedDetails: 1, contextCompactions: 0 });
+    expect(Object.values(trace.snapshot()).every(Number.isSafeInteger)).toBe(true);
+  });
+
+  it("超长 JSON 回执保留尾部失败状态，下一步不会重放调用", async () => {
+    const execute = vi.fn(async () => ({ stdout: "x".repeat(70_000), exitCode: 71, success: false }));
+    generateMock.mockImplementation(async (_id, _request, emit) => {
+      emit({ type: "tool-call", id: "same", name: "write", arguments: "{}" });
+      emit({ type: "finish", finishReason: "tool-calls" });
+      return { providerId: "p" };
+    });
+    await expect(runProviderTask({ logicalModelId: "p", system: "", prompt: "执行", taskId: "t",
+      onText: () => undefined, tools: { write: { parameters: z.object({}), execute } }
+    })).rejects.toThrow(/重复/);
+    expect(execute).toHaveBeenCalledOnce();
+    expect(generateMock).toHaveBeenCalledTimes(2);
+    const message = generateMock.mock.calls[1][1].messages.at(-1);
+    expect(message.toolCallId).toBe("same");
+    expect(JSON.parse(message.content)).toMatchObject({ truncated: true, success: false, exitCode: 71 });
+  });
+
+  it("公开历史裁剪后续写仍使用原始边界，不将当前用户问题视作可选文本", async () => {
+    const history = Array.from({ length: 10 }, (_, i) => ({ role: i % 2 ? "assistant" as const : "user" as const,
+      content: "早期".repeat(200) }));
+    const messages = [...history, { role: "user" as const, content: "当前问题" }];
+    generateMock.mockImplementation(async (_id, _request, emit) => {
+      const first = generateMock.mock.calls.length === 1;
+      emit({ type: "text-delta", text: first ? "上半段" : "下半段" });
+      emit({ type: "finish", finishReason: first ? "length" : "stop" });
+      return { providerId: "p", usage: { inputTokens: 9999, outputTokens: 1 } };
+    });
+    const output = await runProviderTask({ logicalModelId: "p", system: "role", prompt: "", taskId: "t", messages,
+      contextWindow: 2400, groupHandoff: { core: "关键交接", historyLength: history.length },
+      onText: () => undefined, tools: {} });
+    expect(output).toBe("上半段下半段");
+    expect(generateMock).toHaveBeenCalledTimes(2);
+    expect(generateMock.mock.calls[1][1].messages.slice(-3)).toMatchObject([
+      { role: "user", content: "当前问题" }, { role: "assistant", content: "上半段" }, { role: "user" }
+    ]);
+    expect(messages.length).toBe(11);
   });
 
   it("Provider 内容过滤不能算成功", async () => {

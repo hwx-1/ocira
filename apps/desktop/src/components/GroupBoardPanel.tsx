@@ -8,6 +8,8 @@ import { chatScrollColumn } from "../lib/layout-column";
 
 const STATUS_LABEL: Record<GroupBoardTaskView["status"], string> = {
   open: "待认领",
+  waiting_dependency: "等待前置任务",
+  submitted: "收尾中",
   claimed: "已认领",
   pending_approval: "待审批",
   revising: "修订中",
@@ -21,6 +23,8 @@ const STATUS_LABEL: Record<GroupBoardTaskView["status"], string> = {
 
 const STATUS_CHIP: Record<GroupBoardTaskView["status"], string> = {
   open: "bg-active text-fg-muted",
+  waiting_dependency: "bg-amber-bg text-amber",
+  submitted: "bg-blue/10 text-blue",
   claimed: "bg-blue/10 text-blue",
   pending_approval: "bg-amber-bg text-amber",
   revising: "bg-amber-bg text-amber",
@@ -39,7 +43,7 @@ interface GroupBoardPanelProps {
   tasks: GroupBoardTaskView[];
   bots: BotInfo[];
   disabled: boolean;
-  onCreate: (tasks: { title: string; instruction: string }[]) => Promise<void>;
+  onCreate: (tasks: { title: string; instruction: string; prerequisiteId?: string; assigneeBotId?: string }[]) => Promise<void>;
   onCancel: (boardTaskId: string) => Promise<void>;
   onDelete: (boardTaskId: string) => Promise<void>;
   /** 让群内 Bot 各自认领一条任务并开工（发送任务板模式消息） */
@@ -54,6 +58,8 @@ export function GroupBoardPanel({ tasks, bots, disabled, onCreate, onCancel, onD
   const [composing, setComposing] = useState(false);
   const [title, setTitle] = useState("");
   const [instruction, setInstruction] = useState("");
+  const [prerequisiteId, setPrerequisiteId] = useState("");
+  const [assigneeBotId, setAssigneeBotId] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const instructionRef = useRef<HTMLTextAreaElement>(null);
@@ -66,11 +72,17 @@ export function GroupBoardPanel({ tasks, bots, disabled, onCreate, onCancel, onD
   const dialogRef = useDialogFocus({ onClose: close, enabled: composing, initialFocus: "input" });
 
   const botOf = new Map(bots.map((bot) => [bot.id, bot]));
+  const byId = new Map(tasks.map(task => [task.id, task]));
+  const predecessors = tasks.filter(task => !["failed", "cancelled"].includes(task.status));
+  const assignedUnavailable = assigneeBotId && !botOf.get(assigneeBotId)?.enabled;
+  const predecessorUnavailable = prerequisiteId && !predecessors.some(task => task.id === prerequisiteId);
+  const blockedDeletion = new Set(tasks.flatMap(task => task.prerequisiteId
+    && !["failed", "cancelled", "completed"].includes(task.status) ? [task.prerequisiteId] : []));
   const empty = tasks.length === 0;
   const openCount = tasks.filter((task) => task.status === "open").length;
   const completed = tasks.filter((task) => task.status === "completed").length;
   const locked = disabled || busy;
-  const canPublish = !locked && Boolean(title.trim() && instruction.trim());
+  const canPublish = !locked && !assignedUnavailable && !predecessorUnavailable && Boolean(title.trim() && instruction.trim());
 
   const run = async (action: () => Promise<void>) => {
     if (locked || inFlight.current) return;
@@ -90,7 +102,13 @@ export function GroupBoardPanel({ tasks, bots, disabled, onCreate, onCancel, onD
   const publish = () => {
     if (!canPublish) return;
     void run(async () => {
-      await onCreate([{ title: title.trim(), instruction: instruction.trim() }]);
+      await onCreate([{
+        title: title.trim(), instruction: instruction.trim(),
+        ...(assigneeBotId ? { assigneeBotId } : {}),
+        ...(prerequisiteId ? { prerequisiteId } : {})
+      }]);
+      setAssigneeBotId("");
+      setPrerequisiteId("");
       setTitle("");
       setInstruction("");
       setComposing(false);
@@ -195,10 +213,32 @@ export function GroupBoardPanel({ tasks, bots, disabled, onCreate, onCancel, onD
                 onChange={(event) => setInstruction(event.target.value)}
               />
             </div>
+            <div className="grid min-w-0 grid-cols-2 gap-2 text-xs text-fg-muted">
+              <label className="min-w-0">认领成员
+                <select className="oc-field mt-1 w-full truncate rounded-lg border-0 px-2 py-1.5 text-fg"
+                  value={assigneeBotId} disabled={locked} onChange={event => setAssigneeBotId(event.target.value)}>
+                  <option value="">空闲成员</option>
+                  {assignedUnavailable && <option value={assigneeBotId} disabled>成员不可用</option>}
+                  {bots.filter(bot => bot.enabled).map(bot => <option key={bot.id} value={bot.id}>{bot.name}</option>)}
+                </select>
+              </label>
+              <label className="min-w-0">前置任务
+                <select className="oc-field mt-1 w-full truncate rounded-lg border-0 px-2 py-1.5 text-fg"
+                  value={prerequisiteId} disabled={locked} onChange={event => setPrerequisiteId(event.target.value)}>
+                  <option value="">无需等待</option>
+                  {predecessorUnavailable && <option value={prerequisiteId} disabled>前置任务不可用</option>}
+                  {predecessors.map(task => <option key={task.id} value={task.id}>
+                    {task.title} · {STATUS_LABEL[task.status]} · {task.id.slice(-6)}
+                  </option>)}
+                </select>
+              </label>
+            </div>
+            {(assignedUnavailable || predecessorUnavailable) &&
+              <p role="alert" className="m-0 text-xs text-red">成员或前置任务已变化，请重新选择。</p>}
             {error && <p role="alert" className="m-0 text-xs text-red [overflow-wrap:anywhere]">{error}</p>}
             <div className="flex items-center gap-1.5 pl-1 text-xs text-fg-muted">
               <Bot size={15} aria-hidden="true" />
-              空闲 Bot 自动认领
+              {prerequisiteId ? "前置任务成功后才派发" : assigneeBotId ? "仅指定成员可认领" : "空闲 Bot 自动认领"}
               <button
                 type="button"
                 className={`${PRIMARY_BTN} ml-auto size-8`}
@@ -216,14 +256,15 @@ export function GroupBoardPanel({ tasks, bots, disabled, onCreate, onCancel, onD
       )}
 
       {tasks.map((task) => {
-        const ownerId = task.claimedByBotId ?? task.publisher;
+        const ownerId = task.claimedByBotId ?? task.assigneeBotId ?? task.publisher;
         const owner = botOf.get(ownerId);
         const ownerName = owner?.name ?? (ownerId === "user" ? "我" : "Bot");
-        const ownerRole = task.claimedByBotId ? "认领者" : "发布者";
+        const ownerRole = task.claimedByBotId ? "认领者" : task.assigneeBotId ? "指定成员" : "发布者";
         const finished = task.status === "completed" || task.status === "failed" || task.status === "cancelled";
         const taskId = task.taskId;
         // group.board.cancel 只结算条目，不会终止关联的执行任务。
         const linked = !finished && Boolean(taskId);
+        const keepSource = finished && blockedDeletion.has(task.id);
         const actionLabel = finished ? "从任务板删除" : linked ? "取消任务板条目" : "取消任务";
         return (
           <article key={task.id} aria-label={task.title} className="rounded-xl px-2 py-3 text-[12.5px] [overflow-wrap:anywhere] hover:bg-subtle/60 focus-within:bg-subtle/60">
@@ -240,14 +281,22 @@ export function GroupBoardPanel({ tasks, bots, disabled, onCreate, onCancel, onD
               <button
                 type="button"
                 className={`${ICON_BTN} hover:text-red`}
-                title={linked ? "取消任务板条目，不会停止关联任务的执行" : actionLabel}
+                title={keepSource ? "有未结束的任务依赖这份交付，暂不能删除" : linked ? "取消任务板条目，不会停止关联任务的执行" : actionLabel}
                 aria-label={actionLabel}
-                disabled={locked}
+                disabled={locked || keepSource}
                 onClick={() => void run(() => finished ? onDelete(task.id) : onCancel(task.id))}
               >
                 {finished ? <Trash2 size={14} aria-hidden="true" /> : <Ban size={14} aria-hidden="true" />}
               </button>
             </div>
+            {task.prerequisiteId && (
+              <p className="m-0 mt-1 truncate text-xs text-fg-muted">
+                前置：{byId.get(task.prerequisiteId)?.title ?? task.prerequisiteId}
+              </p>
+            )}
+            {task.status === "open" && task.assigneeBotId && !owner?.enabled && (
+              <p className="m-0 mt-1 text-xs text-amber">指定成员不可用，请恢复成员或取消后重新派发。</p>
+            )}
             <p className="m-0 mt-1 leading-relaxed whitespace-pre-wrap text-fg-muted">{task.instruction}</p>
             <div className="mt-2 flex items-center gap-2 text-[11.5px] text-fg-muted">
               <span title={`${ownerRole}：${ownerName}`} className="inline-flex min-w-0 items-center gap-1.5">

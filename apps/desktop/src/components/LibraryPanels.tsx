@@ -103,10 +103,11 @@ export function ModelsPanel({ models, taskModels, onAddPersonal, onUpdatePersona
   const [editing, setEditing] = React.useState<TaskModelOption | "add" | null>(null);
   const [query, setQuery] = React.useState("");
   const [showLocalScanner, setShowLocalScanner] = React.useState(false);
-  const [draft, setDraft] = React.useState<Required<AddPersonalModelInput>>({
+  const [draft, setDraft] = React.useState<Required<Omit<AddPersonalModelInput, "contextWindow">>>({
     providerType: "openai-compatible", baseUrl: PERSONAL_PROVIDERS["openai-compatible"].url,
     displayName: "", actualModelName: "", apiKey: "", vision: false
   });
+  const [windowText, setWindowText] = React.useState("");
   const [remoteModels, setRemoteModels] = React.useState<string[] | null>(null);
   const [busy, setBusy] = React.useState<string | null>(null);
   const [error, setError] = React.useState<string | null>(null);
@@ -125,6 +126,7 @@ export function ModelsPanel({ models, taskModels, onAddPersonal, onUpdatePersona
       vision: model?.capabilities.includes("vision") ?? false,
       apiKey: ""
     });
+    setWindowText(model?.personal?.contextWindow?.toString() ?? "");
     setEditing(model ?? "add");
     setRemoteModels(null);
     setError(null);
@@ -165,11 +167,15 @@ export function ModelsPanel({ models, taskModels, onAddPersonal, onUpdatePersona
       const actualModelName = draft.actualModelName.trim();
       if (!actualModelName) throw new Error("请输入模型 ID");
       if (needsKey && !apiKey) throw new Error("请输入 API Key");
+      const contextWindow = windowText.trim() ? Number(windowText) : undefined;
+      if (contextWindow !== undefined && (!Number.isSafeInteger(contextWindow) || contextWindow < 1024 || contextWindow > 10_000_000)) {
+        throw new Error("上下文窗口请输入 1,024 到 10,000,000 之间的整数，或留空使用保守估算。");
+      }
       if (original) {
-        await onUpdatePersonal({ ...draft, actualModelName, displayName, endpointId: original.id, apiKey: apiKey || undefined });
+        await onUpdatePersonal({ ...draft, contextWindow: contextWindow ?? null, actualModelName, displayName, endpointId: original.id, apiKey: apiKey || undefined });
         setSuccess(`${displayName} 已保存 · ${draft.vision ? "文本与图片" : "仅文本"}`);
       } else {
-        await onAddPersonal({ ...draft, actualModelName, apiKey, displayName });
+        await onAddPersonal({ ...draft, contextWindow, actualModelName, apiKey, displayName });
         setSuccess(`${displayName} 已通过验证，可以在任务输入框中选择。`);
       }
       setQuery("");
@@ -209,6 +215,7 @@ export function ModelsPanel({ models, taskModels, onAddPersonal, onUpdatePersona
               <select className={INPUT} value={draft.baseUrl.replace(/\/+$/, "") === PERSONAL_PROVIDERS.fluxlane.url
                 && draft.providerType === "openai-compatible" ? "fluxlane" : draft.providerType} onChange={(e) => {
                 const preset = PERSONAL_PROVIDERS[e.target.value as keyof typeof PERSONAL_PROVIDERS];
+                setWindowText("");
                 setDraft({ ...draft, providerType: preset.protocol, baseUrl: preset.url, apiKey: "" });
                 setRemoteModels(null);
               }}>
@@ -218,13 +225,14 @@ export function ModelsPanel({ models, taskModels, onAddPersonal, onUpdatePersona
             <label className="col-span-full grid min-w-0 gap-1 text-xs text-fg-muted">API 地址
               <input className={INPUT} required type="url" value={draft.baseUrl}
                 onChange={(e) => {
+                  setWindowText("");
                   setDraft({ ...draft, baseUrl: e.target.value, apiKey: "" });
                   setRemoteModels(null);
                 }} />
             </label>
             <label className="grid min-w-0 gap-1 text-xs text-fg-muted">模型 ID
               <input className={INPUT} required maxLength={256} value={draft.actualModelName}
-                onChange={(e) => setDraft({ ...draft, actualModelName: e.target.value })} />
+                onChange={(e) => { setWindowText(""); setDraft({ ...draft, actualModelName: e.target.value }); }} />
             </label>
             <label className="grid min-w-0 gap-1 text-xs text-fg-muted">API Key
               <input className={INPUT} required={needsKey} placeholder={needsKey ? "请输入 API Key" : "留空保留原密钥"} type="password" autoComplete="new-password" value={draft.apiKey}
@@ -248,12 +256,19 @@ export function ModelsPanel({ models, taskModels, onAddPersonal, onUpdatePersona
               <label className="col-span-full grid min-w-0 gap-1 text-xs text-fg-muted">
                 可用型号（{remoteModels.length}）
                 <select className={INPUT} value={remoteModels.includes(draft.actualModelName) ? draft.actualModelName : ""}
-                  onChange={(e) => setDraft({ ...draft, actualModelName: e.target.value })}>
+                  onChange={(e) => { setWindowText(""); setDraft({ ...draft, actualModelName: e.target.value }); }}>
                   <option value="" disabled>选择完整型号</option>
                   {remoteModels.map((id) => <option key={id} value={id}>{id}</option>)}
                 </select>
               </label>
             )}
+            <label className="col-span-full grid min-w-0 gap-1 text-xs text-fg-muted">
+              上下文窗口（tokens，选填）
+              <input className={INPUT} type="number" inputMode="numeric" min={1024} max={10_000_000} step={1}
+                aria-label="上下文窗口（tokens）" placeholder="留空按 8,192 估算" value={windowText}
+                onChange={(e) => setWindowText(e.target.value)} />
+              <span className="text-[11.5px] leading-relaxed">按当前接口的实际输入和输出总上限填写。切换地址、协议或型号后请重新确认。</span>
+            </label>
             <label className="col-span-full flex cursor-pointer items-center gap-3 rounded-lg bg-subtle/50 px-3 py-2">
               <span className="min-w-0 flex-1">
                 <span className="block text-[13px] font-medium text-fg">图片识别</span>

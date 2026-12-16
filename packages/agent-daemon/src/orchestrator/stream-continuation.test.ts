@@ -71,3 +71,43 @@ describe("异常中断时的步骤收尾", () => {
     expect(toolContent[0].result).toContain("工具结果过长");
   });
 });
+
+describe("工具回执在上下文预算之前保留执行语义", () => {
+  it.each(["pending", "awaiting_approval", "waiting_for_user", "rejected", "denied"])(
+    "%s 的审批和反馈在常规与异常收尾时均原样保留", status => {
+      for (const size of [16, 50_000]) {
+        const receipt = { status, message: "保留".repeat(size) };
+        for (const result of [receipt, JSON.stringify(receipt)]) {
+          const capture = new StreamContinuationCapture();
+          capture.addCall("c1", "fs_editFile", {});
+          capture.addResult("c1", "fs_editFile", result);
+          capture.finishStep();
+          expect(capture.safe).toBe(true);
+          const parts = capture.messages[1].content as Array<{ result: unknown }>;
+          expect(parts[0].result).toBe(result);
+          capture.addCall("c2", "fs_editFile", {});
+          capture.addResult("c2", "fs_editFile", result);
+          const closed = capture.closeUnfinishedStep(REASON);
+          expect((closed[1].content as Array<{ result: unknown }>)[0].result).toBe(result);
+        }
+      }
+    }
+  );
+
+  it("超过传输上限的日志在两个截取点之间记录的失败状态不能丢失", () => {
+    const receipt = { stdout: "A".repeat(30_000), exitCode: 9, error: "校验出错", status: "failed", stderr: "Z".repeat(30_000) };
+    for (const result of [receipt, JSON.stringify(receipt)]) {
+      const capture = new StreamContinuationCapture();
+      capture.addCall("c1", "pty_execCommand", {});
+      capture.addResult("c1", "pty_execCommand", result);
+      capture.finishStep();
+      const parts = capture.messages[1].content as Array<{ result: unknown }>;
+      const projected = typeof result === "string" ? JSON.parse(String(parts[0].result)) : parts[0].result;
+      expect(projected).toMatchObject({
+        truncated: true, exitCode: 9, status: "failed", error: "校验出错",
+        preview: expect.stringMatching(/勿重放.*AAAA.*ZZZZ/s)
+      });
+      expect(JSON.stringify(projected).length).toBeLessThan(36_000);
+    }
+  });
+});

@@ -11,14 +11,16 @@ import {
   generateObject,
   generateText,
   streamText,
+  wrapLanguageModel,
   type CoreMessage,
   type LanguageModelV1,
   type CoreTool
 } from "ai";
 import { z } from "zod";
 import { zodToJsonSchema } from "zod-to-json-schema";
-import { compactContext, ContextSummaryError } from "./context-compaction.js";
-import { budgetGroupHandoff, HandoffBudgetError, type GroupHandoff } from "./handoff-budget.js";
+import { ContextSummaryError, estimateContextTokens, isContextBudgetError } from "./context-compaction.js";
+import { prepareContextStep } from "./step-budget.js";
+import { budgetGroupHandoff, handoffWindow, HandoffBudgetError, type GroupHandoff } from "./handoff-budget.js";
 import { ContextSummaryCache, type SummaryScope } from "./context-summary-cache.js";
 import {
   AddPersonalModelInputSchema,
@@ -168,6 +170,12 @@ function isProviderRoute(ep: CandidateEndpoint): ep is ProviderRouteEndpoint {
   return "providerModel" in ep;
 }
 
+/** Only a handoff rejected before any call can try another Auto route. Never
+ * turn a local compaction failure into a model transport retry. */
+function terminalBudgetFailure(error: unknown) {
+  return isContextBudgetError(error) && !(error instanceof HandoffBudgetError);
+}
+
 function maskApiKey(key: string): string {
   if (!key || key === "ollama") return "local-no-key";
   if (key.length <= 8) return "****";
@@ -305,13 +313,20 @@ export class ModelPoolGateway {
     return !tier || model.capabilities.includes(tier);
   }
 
+  private personalWindow(ep: ProviderEndpoint, model: LogicalModel): number | undefined {
+    // Old personal models always persisted 128k without asking the user. Never
+    // confuse that placeholder with an explicitly declared 128k context window.
+    const declared = ep.extraConfig?.personalWindowDeclared ?? (model.contextWindow !== 128_000);
+    return declared ? model.contextWindow : undefined;
+  }
+
   /** 不能把同样归类为 BYOK 的环境变量、插件、内置/共享通道当作个人模型。 */
   private personalConfig(ep: ProviderEndpoint, model: LogicalModel): TaskModelOption["personal"] {
     if (model.builtIn || model.official || ep.official || ep.extraConfig?.localAppKind ||
         !model.id.startsWith("personal-") || ep.endpointId !== `ep-${model.id}` ||
         !ep.baseUrl || !(ep.providerType === "openai-compatible" || ep.providerType === "google" || ep.providerType === "anthropic") ||
         this.endpoints.some((other) => other !== ep && other.logicalModelId === model.id)) return;
-    return { providerType: ep.providerType, baseUrl: ep.baseUrl };
+    return { providerType: ep.providerType, baseUrl: ep.baseUrl, contextWindow: this.personalWindow(ep, model) };
   }
 
   private getTaskModels(): TaskModelOption[] {
@@ -471,13 +486,14 @@ export class ModelPoolGateway {
       endpointId: `ep-${logicalId}`, logicalModelId: logicalId,
       providerType: input.providerType, baseUrl: this.personalUrl(input.baseUrl),
       actualModelName: input.actualModelName, apiKey: input.apiKey, enabled: true, weight: 10,
+      extraConfig: { personalWindowDeclared: input.contextWindow !== undefined },
       consecutiveFailures: 0, circuitOpenUntil: 0
     };
     await this.verifyPersonal(ep, true, input.vision);
     const capabilities: ModelCapability[] = ["coding", "reasoning", "tool_use", "structured_output"];
     if (input.vision) capabilities.push("vision");
     return this.savePersonal({
-      id: logicalId, displayName: input.displayName, capabilities, fallbackIds: [], contextWindow: 128_000
+      id: logicalId, displayName: input.displayName, capabilities, fallbackIds: [], contextWindow: handoffWindow(input.contextWindow)
     }, ep);
   }
 
@@ -506,8 +522,12 @@ export class ModelPoolGateway {
     }
     const capabilities = logical.capabilities.filter((cap): boolean => cap !== "vision");
     if (input.vision) capabilities.push("vision");
-    return this.savePersonal({ ...logical, displayName: input.displayName, capabilities }, {
+    const sameModel = !destinationChanged && current.actualModelName === input.actualModelName;
+    const declared = input.contextWindow === undefined && sameModel
+      ? this.personalWindow(current, logical) : input.contextWindow ?? undefined;
+    return this.savePersonal({ ...logical, displayName: input.displayName, capabilities, contextWindow: handoffWindow(declared) }, {
       ...current, ...changes,
+      extraConfig: { ...current.extraConfig, personalWindowDeclared: declared !== undefined },
       ...(connectionChanged ? { consecutiveFailures: 0, circuitOpenUntil: 0 } : {})
     });
   }
@@ -1460,25 +1480,37 @@ export class ModelPoolGateway {
     };
   }
 
+  private routeWindow(ep: CandidateEndpoint): number {
+    if (isProviderRoute(ep)) return handoffWindow(ep.providerModel.contextWindow);
+    const model = this.logicalModels.get(ep.logicalModelId);
+    if (!model) return handoffWindow();
+    if (model.id.startsWith("personal-")) return handoffWindow(this.personalWindow(ep, model));
+    // Generic imported OpenAI-compatible local runtimes have no fixed capacity.
+    if (["ollama", "lm-studio"].includes(ep.extraConfig?.localAppKind ?? "")) return handoffWindow();
+    return handoffWindow(model.contextWindow);
+  }
+
   /** Must run after resolving an actual physical route, including every fallback.
    * Never resume a local CLI session for this path: several CLIs silently ignore
    * the new system text on resume. Their internal model state is not observable. */
-  private prepareHandoff(ep: CandidateEndpoint, handoff: GroupHandoff, system: string, messages: CoreMessage[], tools: unknown) {
-    const provider = isProviderRoute(ep);
-    const cli = !provider && ep.providerType === "local-cli";
+  private prepareHandoff(ep: ProviderEndpoint, handoff: GroupHandoff, system: string, messages: CoreMessage[], tools: unknown) {
+    const cli = ep.providerType === "local-cli";
     const stdin = cli && (ep.extraConfig?.cliKind === "codex" ||
       (ep.extraConfig?.cliKind === "antigravity" && isAntigravityCli(ep.extraConfig.cliPath ?? "")));
-    // The registration placeholder for custom models and generic local runtimes
-    // is not verified capacity. Use the conservative unknown-window policy instead.
-    const guessedWindow = !provider && (ep.logicalModelId.startsWith("personal-") ||
-      (cli && ["ollama", "lm-studio"].includes(ep.extraConfig?.cliKind ?? "")));
-    const window = provider ? ep.providerModel.contextWindow
-      : guessedWindow ? undefined : this.logicalModels.get(ep.logicalModelId)?.contextWindow;
-    return budgetGroupHandoff(handoff, {
-      window, opaqueCli: cli,
-      maxSystemChars: provider ? 200_000 : undefined,
-      maxPromptBytes: cli && !stdin ? (process.platform === "win32" ? 22_000 : 96_000) : undefined
-    }, system, messages, cli ? [] : tools);
+    const window = this.routeWindow(ep);
+    const schema = cli ? [] : tools;
+    try {
+      const result = budgetGroupHandoff(handoff, {
+        window, opaqueCli: cli,
+        maxPromptBytes: cli && !stdin ? (process.platform === "win32" ? 22_000 : 96_000) : undefined
+      }, system, messages, schema);
+      timing()?.context(window, estimateContextTokens([result.system, schema, result.messages]),
+        (handoff.details?.length ?? 0) - result.includedDetails, result.omitted, "fit");
+      return result;
+    } catch (error) {
+      if (isContextBudgetError(error)) timing()?.context(window, error.estimatedTokens, 0, 0, "rejected");
+      throw error;
+    }
   }
 
   private markSuccess(ep: CandidateEndpoint) {
@@ -1491,7 +1523,7 @@ export class ModelPoolGateway {
   }
 
   private markFailure(ep: CandidateEndpoint, error?: unknown) {
-    if (error instanceof HandoffBudgetError) return; // Payload size is not an endpoint fault.
+    if (isContextBudgetError(error)) return; // A local context limit is not an endpoint fault.
     if (isProviderRoute(ep)) {
       // ProviderRegistry.generate 已按真实 IPC/上游结果记录失败与熔断；此处不重复计数。
       return;
@@ -1546,7 +1578,7 @@ export class ModelPoolGateway {
     onContextCompacted?: (estimatedTokens: number) => void;
     startedAt?: number;
     summaryScope?: SummaryScope;
-    handoffContextWindow?: number;
+    groupHandoff?: GroupHandoff;
   }): Promise<{ text: string; usage: { inputTokens: number; outputTokens: number; cachedInputTokens: number }; sawUsage: boolean }> {
     const providerMessages = params.messages
       ? params.messages.map((message) => ({
@@ -1570,7 +1602,8 @@ export class ModelPoolGateway {
       onToolCall: params.onCommit,
       onStepFinish: params.onStepFinish,
       onToolEvent: params.onToolEvent,
-      contextWindow: params.handoffContextWindow ?? ep.providerModel.contextWindow,
+      contextWindow: this.routeWindow(ep),
+      groupHandoff: params.groupHandoff,
       summaryScope: params.summaryScope,
       onCompactingChange: params.onCompactingChange,
       onContextCompacted: params.onContextCompacted,
@@ -1647,12 +1680,12 @@ export class ModelPoolGateway {
         const prompt = textSchema
           ? `${params.prompt}\n\n请只输出一个符合以下 JSON Schema 的 JSON 对象，不要输出解释、Markdown 代码块或任何其他文本：\n${JSON.stringify(schema)}`
           : params.prompt;
-        const prepared = params.groupHandoff && this.prepareHandoff(ep, params.groupHandoff, params.system,
-          [{ role: "user", content: prompt }], textSchema ? [] : schema);
+        const prepared = !isProviderRoute(ep) && params.groupHandoff ? this.prepareHandoff(ep, params.groupHandoff, params.system,
+          [{ role: "user", content: prompt }], textSchema ? [] : schema) : undefined;
         const system = prepared?.system ?? params.system;
         if (isProviderRoute(ep)) {
           const providerResult = await this.runProviderCandidate(ep, {
-            system, prompt, handoffContextWindow: prepared?.contextWindow,
+            system, prompt, groupHandoff: params.groupHandoff,
             temperature: 0.1,
             tools: {},
             maxSteps: 1,
@@ -1712,7 +1745,7 @@ export class ModelPoolGateway {
         return { object: res.object as T, usedEndpoint: ep.endpointId };
       } catch (err) {
         // 用户取消：立即上抛，不再降级尝试其他通道，也不计入通道故障
-        if (params.abortSignal?.aborted) throw err;
+        if (params.abortSignal?.aborted || terminalBudgetFailure(err)) throw err;
         lastError = err;
         this.markFailure(ep, err);
       } finally { finishPlanning?.(); }
@@ -1813,7 +1846,7 @@ export class ModelPoolGateway {
         });
         return { text: res.text, steps: res.steps, usedEndpoint: ep.endpointId };
       } catch (err) {
-        if (params.abortSignal?.aborted) throw err;
+        if (params.abortSignal?.aborted || terminalBudgetFailure(err)) throw err;
         lastError = err;
         this.markFailure(ep, err);
         if (hasTools) throw err;
@@ -1927,7 +1960,7 @@ export class ModelPoolGateway {
         } catch (error) {
           // 工具调用写错（参数不合 schema / 工具名不存在）是模型自己的失误，不是通道故障：
           // 换通道再问一遍只会白花 N 次模型调用，直接抛回上层，由编排器把「参数结构 + 校验错误」回灌给模型自愈重试。
-          if (isToolCallFormatError(error)) {
+          if (isToolCallFormatError(error) || terminalBudgetFailure(error)) {
             rejectUsage(error);
             throw error;
           }
@@ -1963,7 +1996,7 @@ export class ModelPoolGateway {
             }
             return;
           } catch (error) {
-            if (isToolCallFormatError(error)) {
+            if (isToolCallFormatError(error) || terminalBudgetFailure(error)) {
               rejectUsage(error);
               throw error;
             }
@@ -1987,13 +2020,10 @@ export class ModelPoolGateway {
     }
 
     const ep = candidates[0];
-    let handoffContextWindow: number | undefined;
-    const toolsDescription = params.groupHandoff ? describeTools(params.tools) : undefined;
-    if (params.groupHandoff) {
+    if (params.groupHandoff && !isProviderRoute(ep) && ep.providerType === "local-cli") {
       try {
         const prepared = this.prepareHandoff(ep, params.groupHandoff, params.system,
-          params.messages ?? [{ role: "user", content: params.prompt ?? "" }], toolsDescription);
-        handoffContextWindow = prepared.contextWindow;
+          params.messages ?? [{ role: "user", content: params.prompt ?? "" }], []);
         params = { ...params, system: prepared.system, ephemeral: true,
           messages: params.messages ? prepared.messages : undefined };
       } catch (error) {
@@ -2031,7 +2061,7 @@ export class ModelPoolGateway {
         expertId: params.expertId,
         startedAt: startTime,
         summaryScope: this.summaryScope(ep, params),
-        handoffContextWindow,
+        groupHandoff: params.groupHandoff,
         onText: (delta) => {
           params.onCandidateCommit?.();
           queue.push({ type: "text-delta", textDelta: delta });
@@ -2156,13 +2186,32 @@ export class ModelPoolGateway {
       if (error instanceof Error && (error.name === "AI_ToolExecutionError" || isToolCallFormatError(error))) return;
       this.markFailure(ep, error);
     };
-    const startSdkStream = (messages: CoreMessage[]) => streamText({
-      model,
+    // The SDK may start an executor before the consumer sees its tool-call
+    // event. Commit the Auto route before any admitted tool can have effects.
+    const sdkTools = params.onCandidateCommit && params.tools
+      ? Object.fromEntries(Object.entries(params.tools).map(([key, tool]) => {
+          const execute = tool.execute;
+          if (!execute) return [key, tool];
+          const guarded: CoreTool = { ...tool, execute(args, options) {
+            params.onCandidateCommit?.();
+            params.abortSignal?.throwIfAborted();
+            return execute(args, options);
+          } };
+          return [key, guarded];
+        }))
+      : params.tools;
+    const toolsDescription = describeTools(params.tools);
+    const contextWindow = this.routeWindow(ep);
+    const startSdkStream = (messages: CoreMessage[], system: string) => streamText({
+      // A DAG already supplies separate SDK steps. For autonomous SDK loops
+      // (e.g. document tools) also budget each subsequent wire prompt.
+      model: params.contextManagedSteps || !hasTools || params.maxSteps === 1
+        ? model : budgetSdkContinuations(model, system),
       maxRetries: 0,
-      system: params.system,
+      system,
       messages,
       temperature: params.temperature ?? 0.2,
-      tools: params.tools,
+      tools: sdkTools,
       maxSteps: params.contextManagedSteps ? 1 : (params.maxSteps ?? 10),
       abortSignal: params.abortSignal,
       experimental_repairToolCall: async ({ toolCall, error }) => {
@@ -2203,16 +2252,15 @@ export class ModelPoolGateway {
       onError: ({ error }) => reportFailure(error)
     });
     const inputMessages: CoreMessage[] = params.messages ?? [{ role: "user", content: params.prompt ?? "" }];
-    const contextWindow = handoffContextWindow ?? this.logicalModels.get(ep.logicalModelId)?.contextWindow;
     // A failed smaller route's summary must not replace an independent larger
     // route's original messages before a single model output was committed.
     let adoptCompaction: (() => void) | undefined;
-    const prepared = compactContext({
+    const contextPolicy = {
       summaryScope: this.summaryScope(ep, params),
-      system: params.system, toolsDescription: toolsDescription ?? describeTools(params.tools), messages: inputMessages, contextWindow, lastInputTokens: params.lastInputTokens,
+      system: params.system, toolsDescription, contextWindow, groupHandoff: params.groupHandoff,
       onCompactingChange: params.onCompactingChange,
       fallbackOnSummaryError: true, signal: params.abortSignal,
-      summarize: async (prompt) => {
+      summarize: async (prompt: string) => {
         const summaryStartedAt = Date.now();
         const result = await generateText({
           model: params.reasoningEffort && params.reasoningEffort !== "default"
@@ -2227,6 +2275,36 @@ export class ModelPoolGateway {
         if (result.finishReason !== "stop") throw new ContextSummaryError(result.finishReason);
         return result.text;
       }
+    };
+    const budgetSdkContinuations = (base: LanguageModelV1, initialSystem: string) => {
+      let first = true;
+      return wrapLanguageModel({ model: base, middleware: {
+        async transformParams({ params: wire }) {
+          // The first admission happened above the SDK and before streamText.
+          // This middleware sits OUTSIDE the transport retry wrapper.
+          if (first) { first = false; return wire; }
+          params.onCandidateCommit?.();
+          const body = wire.prompt[0]?.role === "system" && wire.prompt[0].content === initialSystem
+            ? wire.prompt.slice(1) : wire.prompt;
+          const next = await prepareContextStep({
+            ...contextPolicy, messages: body,
+            toolsDescription: wire.mode.type === "regular" ? wire.mode.tools : toolsDescription
+          });
+          if (next.compacted) params.onContextCompacted?.(next.estimatedTokens);
+          // The compactor may insert an ordinary text summary. At this SDK
+          // boundary text must be represented as typed parts, not bare strings.
+          const prompt: typeof wire.prompt = [{ role: "system", content: next.system }];
+          for (const message of next.messages) {
+            if (message.role === "user" && typeof message.content === "string") {
+              prompt.push({ ...message, content: [{ type: "text", text: message.content }] });
+            } else prompt.push(message);
+          }
+          return { ...wire, prompt };
+        }
+      } });
+    };
+    const prepared = prepareContextStep({
+      ...contextPolicy, messages: inputMessages, lastInputTokens: params.lastInputTokens
     }).then((value) => {
       params.abortSignal?.throwIfAborted();
       if (value.compacted) {
@@ -2234,10 +2312,10 @@ export class ModelPoolGateway {
           if (params.messages) params.messages.splice(0, params.messages.length, ...value.messages);
           params.onContextCompacted?.(value.estimatedTokens);
         };
-        if (params.groupHandoff) adoptCompaction = adopt;
+        if (params.groupHandoff || params.onCandidateCommit) adoptCompaction = adopt;
         else adopt();
       }
-      return startSdkStream(value.messages);
+      return startSdkStream(value.messages, value.system);
     });
     // Both branches are lazy consumers of the same stream; callers consume one.
     prepared.catch(() => undefined);

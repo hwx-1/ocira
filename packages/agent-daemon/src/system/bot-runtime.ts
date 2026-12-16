@@ -11,7 +11,7 @@ import type {
 } from "@myagent/protocol-sdk";
 import { daemonDb, type BotAutomationRow, type BotRow, type BotRunRow, type TaskRow } from "../db/sqlite.js";
 import { buildDirectives } from "./directives.js";
-import { buildBotGroupContext, loadBotPrompt } from "./bot-store.js";
+import { composeBotTaskInput, loadBotPrompt } from "./bot-store.js";
 import { nextRunAt, parseSchedule, scheduleKey } from "./bot-schedule.js";
 
 export interface BotDispatchRequest {
@@ -315,10 +315,11 @@ export class BotRuntime {
 
     try {
       const projectPath = this.resolveProject(bot, automation);
-      // The model gateway budgets public history separately. Untrusted event turns receive no handoff.
-      const groupContext = automation.group_id ? buildBotGroupContext(automation.group_id, undefined, false) : undefined;
-      const effectivePrompt = [
-        loadBotPrompt(bot, { projectPath, groupContext, instruction: input.prompt || automation.prompt, externalEvent: input.externalEvent, includeMemory: false }),
+      // Group roles are resolved once at execution time. An external trigger must
+      // not inherit public group history or workspace metadata through this path.
+      const payload = { instruction: input.prompt || automation.prompt, externalEvent: input.externalEvent };
+      const effectivePrompt = automation.group_id ? composeBotTaskInput(payload) : [
+        loadBotPrompt(bot, { projectPath, ...payload, includeMemory: false }),
         buildDirectives()
       ].filter(Boolean).join("\n\n");
       const dispatched = this.hooks.dispatch({

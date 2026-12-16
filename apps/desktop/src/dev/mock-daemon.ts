@@ -334,8 +334,9 @@ interface MockRun {
 interface MockGroup { id: string; name: string; projectPath: string; isolation: "local" | "worktree"; memberIds: string[]; createdAt: number; updatedAt: number }
 interface MockGroupMessage { id: number; groupId: string; sender: "user" | "bot" | "system"; botId: string | null; kind: "text" | "progress" | "result" | "approval" | "board"; content: string; taskId: string | null; meta: Record<string, unknown> | null; createdAt: number }
 interface MockBoardTask {
+  prerequisiteId?: string; assigneeBotId?: string;
   id: string; groupId: string; title: string; instruction: string; publisher: string;
-  status: "open" | "claimed" | "completed" | "failed" | "cancelled";
+  status: "open" | "waiting_dependency" | "claimed" | "completed" | "failed" | "cancelled";
   claimedByBotId: string | null; taskId: string | null;
   progress: { phase: string; summary: string; percent?: number; timestamp: number }[];
   output: string | null; error: string | null; createdAt: number; updatedAt: number; completedAt: number | null;
@@ -369,6 +370,14 @@ const boardTasks: MockBoardTask[] = [];
 function emitBoard(task: MockBoardTask) {
   const payload = eventEnvelope({ type: "group.board.updated", groupId: task.groupId, task });
   for (const s of sockets) s.onmessage?.({ data: payload });
+  if (["completed", "failed", "cancelled"].includes(task.status)) {
+    for (const child of boardTasks.filter(item => item.groupId === task.groupId && item.status === "waiting_dependency"
+      && item.prerequisiteId === task.id)) {
+      child.status = task.status === "completed" ? "open" : "failed";
+      if (child.status === "failed") child.error = "前置任务未完成，未派发。";
+      emitBoard(child);
+    }
+  }
 }
 
 function postGroupMessage(groupId: string, sender: "user" | "bot" | "system", botId: string | null, kind: MockGroupMessage["kind"], content: string, taskId: string | null, meta: Record<string, unknown> | null = null) {
@@ -2116,13 +2125,18 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
       if (!groups.some((g) => g.id === groupId)) throw new Error("群聊不存在");
       const items = (Array.isArray(params.tasks) ? params.tasks : [params]) as Record<string, unknown>[];
       const created = items.map((item) => {
+        const prerequisiteId = item.prerequisiteId ? String(item.prerequisiteId) : undefined;
+        const assigneeBotId = item.assigneeBotId ? String(item.assigneeBotId) : undefined;
+        const prior = boardTasks.find(task => task.groupId === groupId && task.id === prerequisiteId);
+        if (prerequisiteId && (!prior || ["failed", "cancelled"].includes(prior.status))) throw new Error("前置任务不可用");
         const task: MockBoardTask = {
+          prerequisiteId, assigneeBotId,
           id: `bt_mock${Math.random().toString(36).slice(2, 8)}`,
           groupId,
           title: String(item.title ?? "").trim(),
           instruction: String(item.instruction ?? "").trim(),
           publisher: "user",
-          status: "open",
+          status: prior && prior.status !== "completed" ? "waiting_dependency" : "open",
           claimedByBotId: null,
           taskId: null,
           progress: [],
@@ -2147,7 +2161,7 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
     case "group.board.cancel": {
       const task = boardTasks.find((t) => t.id === String(params.boardTaskId ?? ""));
       if (!task) throw new Error("任务不存在");
-      if (task.status === "open" || task.status === "claimed") {
+      if (task.status === "open" || task.status === "waiting_dependency" || task.status === "claimed") {
         task.status = "cancelled";
         task.error = "用户取消";
         task.completedAt = Date.now();
@@ -2179,6 +2193,7 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
       const replyBotId = groupMessages.find((m) => m.groupId === groupId && m.id === params.replyToId)?.botId ?? undefined;
       const targets = routeGroupTargets(members, content, mode, {
         replyBotId,
+        boardItems: boardTasks.filter(t => t.groupId === groupId),
         boardSlots: boardTasks.filter((t) => t.groupId === groupId && t.status === "open").length
       });
       if (!targets.length) throw new Error("这条消息的 Bot 已暂停，请先启用");
@@ -2240,8 +2255,9 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
         const open = boardTasks.filter((t) => t.groupId === groupId && t.status === "open");
         if (open.length === 0) throw new Error("任务板还没有任务，请先在任务板发布任务");
         targets.forEach((bot, i) => {
-          const boardTask = open.shift();
+          const boardTask = open.find(task => task.assigneeBotId === bot.id) ?? open.find(task => !task.assigneeBotId);
           if (!boardTask) return;
+          open.splice(open.indexOf(boardTask), 1);
           const taskId = `task_mock${Math.random().toString(36).slice(2, 8)}`;
           boardTask.status = "claimed";
           boardTask.claimedByBotId = bot.id;
@@ -2255,6 +2271,7 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
           emitBoard(boardTask);
           dispatches.push({ botId: bot.id, botName: bot.name, taskId, status: "accepted" });
           setTimeout(() => {
+            if (boardTask.status !== "claimed") return;
             const entry = { phase: "核心实现", summary: `已完成「${boardTask.title}」的主要改动`, percent: 60, timestamp: Date.now() };
             boardTask.progress = [...boardTask.progress, entry];
             boardTask.updatedAt = Date.now();
@@ -2268,6 +2285,7 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
             emitBoard(boardTask);
           }, 900 + i * 300);
           setTimeout(() => {
+            if (boardTask.status !== "claimed") return;
             boardTask.status = "completed";
             boardTask.output = `已完成「${boardTask.title}」，自测通过。`;
             boardTask.completedAt = Date.now();

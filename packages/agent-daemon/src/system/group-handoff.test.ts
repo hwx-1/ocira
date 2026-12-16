@@ -129,3 +129,21 @@ test("oversized, duplicate and credential-like records reject atomically without
   expect(() => h.editGroupHandoff(save(g, 4, "长".repeat(281)))).toThrow();
   expect(h.groupHandoffSnapshot(g)).toEqual(before);
 });
+
+
+test("工作树记录按同一群、工作区与轮次边界过滤，不纳入外部事件或未来分支", () => {
+  const g = group("branch_history");
+  const record = (taskId: string, branch: string) => db.appendGroupMessage({
+    groupId: g, taskId, sender: "bot", botId: "a", kind: "progress", content: "工作树", meta: { branch }
+  });
+  record(g + "a", "branch_before");
+  db.createTask({ id: "untrusted-branch", workspacePath: home, prompt: "event", untrustedEvent: true, groupId: g, botId: "a" });
+  record("untrusted-branch", "branch_untrusted");
+  record(g + "b", "branch_mismatch");
+  const now = user(g, "current");
+  record(g + "a", "branch_future");
+  const context = h.taskGroupHandoff(db.getTask(g + "a"), now.id)!;
+  expect(context.details.join("")).toContain("branch_before");
+  expect(context.details.join("")).not.toMatch(/branch_future|branch_untrusted|branch_mismatch/);
+  expect(h.groupReferenceDetails(g, path.join(home, "elsewhere"))).toEqual([]);
+});

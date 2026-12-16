@@ -59,7 +59,7 @@ export interface GroupSendResult {
   boardTaskId?: string;
   duplicated?: boolean;
   dispatchUnknown?: boolean;
-  dispatches: { botId: string; botName: string; workerId: string; taskId: string; status: string }[];
+  dispatches: { botId: string; botName: string; workerId: string; taskId: string; status: string; error?: string }[];
 }
 
 type Member = { id: string; name: string; enabled: boolean | number; persona?: string };
@@ -188,7 +188,13 @@ export function routeGroupTargets<T extends { id: string; name: string; enabled:
   members: readonly T[],
   content: string,
   mode: GroupSendInput["mode"],
-  options: { replyBotId?: string; busyIds?: ReadonlySet<string>; boardSlots?: number } = {}
+  options: {
+    replyBotId?: string;
+    busyIds?: ReadonlySet<string>;
+    boardSlots?: number;
+    boardItems?: readonly { status: string; assigneeBotId?: string | null }[];
+    claimingIds?: ReadonlySet<string>;
+  } = {}
 ): T[] {
   const mentionAll = /(?:^|[^a-zA-Z0-9_.+@-])@(?:all|全体成员|全体)(?![\p{L}\p{N}_])/iu.test(content);
   const names = [...new Set(members.map((bot) => bot.name).filter(Boolean))]
@@ -203,8 +209,18 @@ export function routeGroupTargets<T extends { id: string; name: string; enabled:
   const enabled = members.filter((bot) => bot.enabled);
   const targets = enabled.filter((bot) => mentionAll || !mentions.size || mentions.has(bot.name));
   if (mode === "board") {
-    return targets.filter((bot) => !options.busyIds?.has(bot.id))
-      .slice(0, Math.max(0, options.boardSlots ?? 0));
+    const idle = targets.filter(bot => !options.busyIds?.has(bot.id) && !options.claimingIds?.has(bot.id));
+    const cap = Math.max(0, options.boardSlots ?? 0);
+    if (!options.boardItems) return idle.slice(0, cap);
+    // Reserve directed work first. A claimant covers at most one eligible item;
+    // a busy/paused assignee is never silently replaced by a different member.
+    const open = options.boardItems.filter(item => item.status === "open");
+    const reserved = new Set(open.flatMap(item => item.assigneeBotId ? [item.assigneeBotId] : []));
+    let free = open.filter(item => !item.assigneeBotId).length;
+    for (const id of options.claimingIds ?? []) if (!reserved.has(id)) free--;
+    const directed = idle.filter(bot => reserved.has(bot.id));
+    const shared = idle.filter(bot => !reserved.has(bot.id)).slice(0, Math.max(0, free));
+    return [...directed, ...shared].slice(0, cap);
   }
   if (mentionAll || mentions.size) return targets;
   const replyBot = targets.find((bot) => bot.id === options.replyBotId);

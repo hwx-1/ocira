@@ -58,6 +58,39 @@ describe("编辑个人模型", () => {
     expect(state.probe).toHaveBeenCalledOnce();
   });
 
+  it("个人模型窗口可显式声明 128k，旧客户端修改名称时保留，显式留空回退 8192", async () => {
+    const pool = new ModelPoolGateway();
+    const options = { ...edit, vision: false };
+    const saveWindow = async (contextWindow?: number | null) => {
+      const snapshot = await pool.updatePersonalModel({ ...options, contextWindow });
+      return snapshot.taskModels?.find(m => m.id === edit.endpointId)?.personal;
+    };
+    expect((await saveWindow(128_000))?.contextWindow).toBe(128_000);
+    expect((await saveWindow())?.contextWindow).toBe(128_000);
+    expect(state.save.mock.calls.at(-1)?.[1].extra_config).toContain('"personalWindowDeclared":true');
+    expect((await saveWindow(null))?.contextWindow).toBeUndefined();
+    expect(state.save.mock.calls.at(-1)?.[0].context_window).toBe(8192);
+    expect(state.save.mock.calls.at(-1)?.[1].extra_config).toContain('"personalWindowDeclared":false');
+    expect(state.plan).not.toHaveBeenCalled();
+    expect(state.stream).not.toHaveBeenCalled();
+    expect(state.probe).not.toHaveBeenCalled();
+  });
+
+  it("不接受小数、过小和过大窗口，换型号不继承旧窗口", async () => {
+    const pool = new ModelPoolGateway();
+    for (const contextWindow of [1023, 1234.5, 10_000_001, NaN, Infinity]) {
+      await expect(pool.updatePersonalModel({ ...edit, contextWindow })).rejects.toThrow();
+    }
+    expect(state.save).not.toHaveBeenCalled();
+    expect(state.probe).not.toHaveBeenCalled();
+    state.stream.mockReturnValue({ fullStream: (async function* () {
+      yield { type: "tool-call", toolName: "verify_connection" };
+    })() });
+    const changed = await pool.updatePersonalModel({ ...edit, actualModelName: "another", vision: false });
+    expect(changed.taskModels?.find(m => m.id === edit.endpointId)?.personal?.contextWindow).toBeUndefined();
+    expect(state.save.mock.calls[0][0].context_window).toBe(8192);
+  });
+
   it("不把已有密钥传给新地址或协议，不允许编辑非个人模型", async () => {
     const pool = new ModelPoolGateway();
     await expect(pool.updatePersonalModel({ ...edit, baseUrl: "https://other.example.org" })).rejects.toThrow("API Key");

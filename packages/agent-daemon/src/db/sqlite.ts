@@ -683,7 +683,7 @@ export class DaemonDatabase {
     // 老任务保持 open / claimed 语义；不回扫历史聊天，也不把老任务自动转成待派发任务。
     for (const [table, columns] of [
       ["group_messages", ["request_id", "send_result"]],
-      ["group_board_tasks", ["proposal", "proposal_key"]]
+      ["group_board_tasks", ["proposal", "proposal_key", "prerequisite_id", "assignee_bot_id"]]
     ] as const) {
       const existing = this.db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
       for (const column of columns) {
@@ -696,6 +696,8 @@ export class DaemonDatabase {
         ON group_board_tasks(group_id, json_extract(proposal, '$.sourceMessageId')) WHERE proposal IS NOT NULL;
       CREATE UNIQUE INDEX IF NOT EXISTS idx_group_proposal_key ON group_board_tasks(group_id, proposal_key)
         WHERE proposal_key IS NOT NULL AND status NOT IN ('completed','failed','cancelled');
+      CREATE INDEX IF NOT EXISTS idx_group_board_prerequisite ON group_board_tasks(group_id,prerequisite_id)
+        WHERE prerequisite_id IS NOT NULL;
       CREATE INDEX IF NOT EXISTS idx_group_board_worker ON group_board_tasks(task_id) WHERE task_id IS NOT NULL;
     `);
 
@@ -2780,16 +2782,85 @@ export class DaemonDatabase {
 
   // ---------- 群任务板：发布 / 原子认领 / 阶段性汇报 / 结算 ----------
 
-  public createGroupBoardTask(row: { id: string; groupId: string; title: string; instruction: string; publisher?: string }): GroupBoardTaskRow {
-    const now = Date.now();
-    this.db
-      .prepare(
-        `INSERT INTO group_board_tasks
-          (id, group_id, title, instruction, publisher, status, claimed_by_bot_id, task_id, progress, output, error, created_at, updated_at, completed_at)
-         VALUES (?, ?, ?, ?, ?, 'open', NULL, NULL, '[]', NULL, NULL, ?, ?, NULL)`
-      )
-      .run(row.id, row.groupId, row.title, row.instruction, row.publisher ?? "user", now, now);
-    return this.getGroupBoardTask(row.id)!;
+  public createGroupBoardTask(row: {
+    id: string; groupId: string; title: string; instruction: string; publisher?: string;
+    prerequisiteId?: string; assigneeBotId?: string;
+  }): GroupBoardTaskRow {
+    // Edges are immutable and can only point to an existing item. A new id
+    // therefore cannot introduce a cycle, including in a multi-create transaction.
+    return this.db.transaction(() => {
+      const now = Date.now();
+      const parent = row.prerequisiteId ? this.getGroupBoardTask(row.prerequisiteId) : undefined;
+      if (row.prerequisiteId !== undefined && (!parent || parent.groupId !== row.groupId || parent.id === row.id)) {
+        throw new Error("前置任务必须是本群已有的其他任务");
+      }
+      if (parent && ["failed", "cancelled"].includes(parent.status)) throw new Error("前置任务已失败或取消，请重新选择");
+      if (row.assigneeBotId !== undefined && (!this.listGroupMembers(row.groupId).includes(row.assigneeBotId)
+          || !this.getBot(row.assigneeBotId)?.enabled)) throw new Error("指定成员不在本群或已停用");
+      this.db.prepare(`INSERT INTO group_board_tasks
+        (id, group_id, title, instruction, publisher, status, prerequisite_id, assignee_bot_id, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        .run(row.id, row.groupId, row.title, row.instruction, row.publisher ?? "user",
+          parent && parent.status !== "completed" ? "waiting_dependency" : "open",
+          row.prerequisiteId ?? null, row.assigneeBotId ?? null, now, now);
+      return this.getGroupBoardTask(row.id)!;
+    })();
+  }
+
+  /** Publish a model's proposed output without treating it as a worker receipt.
+   * Worktree commit, cancellation, approval or validation can still fail. */
+  public submitGroupBoardOutput(id: string, taskId: string, output: string) {
+    const changed = this.db.prepare(`UPDATE group_board_tasks SET status='submitted', output=?, updated_at=?
+      WHERE id=? AND task_id=? AND status='claimed'`).run(output, Date.now(), id, taskId);
+    return changed.changes === 1 ? this.getGroupBoardTask(id) : undefined;
+  }
+
+  /** Resolve waiting descendants, including a chain blocked by a failed parent.
+   * This is idempotent so startup can replay it after a process interruption. */
+  public resolveGroupBoardDependencies(groupId: string): GroupBoardTaskRow[] {
+    return this.db.transaction(() => {
+      const changed: GroupBoardTaskRow[] = [];
+      const wake = this.db.prepare(`UPDATE group_board_tasks SET status = ?, error = ?, updated_at = ?, completed_at = ?
+        WHERE id = ? AND group_id = ? AND status = 'waiting_dependency'`);
+      const waiting = this.db.prepare(`SELECT c.id, p.status, p.title
+        FROM group_board_tasks c LEFT JOIN group_board_tasks p ON p.id=c.prerequisite_id AND p.group_id=c.group_id
+        WHERE c.group_id=? AND c.status='waiting_dependency'
+          AND (p.id IS NULL OR p.status IN ('completed','failed','cancelled'))`);
+      for (;;) {
+        const rows = waiting.all(groupId) as { id: string; status: string | null; title: string | null }[];
+        if (!rows.length) break;
+        const now = Date.now();
+        for (const row of rows) {
+          const ready = row.status === "completed";
+          const reason = row.status === "cancelled" ? "已取消" : row.status === "failed" ? "失败" : "已不存在";
+          const error = ready ? null : `前置任务「${row.title ?? "未知"}」${reason}，未派发。`;
+          if (wake.run(ready ? "open" : "failed", error, now, ready ? null : now, row.id, groupId).changes) {
+            changed.push(this.getGroupBoardTask(row.id)!);
+          }
+        }
+      }
+      return changed;
+    })();
+  }
+
+  /** Reconcile durable claims after startup recovery; never relaunch orphaned work. */
+  public recoverGroupBoardClaims(groupId: string) {
+    return this.db.transaction(() => {
+      const rows = this.db.prepare(`SELECT b.id, t.status, b.task_id AS taskId, b.output
+        FROM group_board_tasks b LEFT JOIN tasks t ON t.id=b.task_id AND t.group_id=b.group_id AND t.bot_id=b.claimed_by_bot_id
+        WHERE b.group_id=? AND b.status IN ('claimed','submitted')
+          AND (t.id IS NULL OR t.status IN ('interrupted','failed','cancelled','completed'))`).all(groupId) as
+          { id: string; status: string | null; taskId: string; output: string | null }[];
+      const changed = rows.flatMap(row => {
+        const output = row.status === "completed" ? row.output || this.getLatestTaskOutput(row.taskId)?.slice(-6000) : null;
+        const ok = Boolean(output?.trim());
+        const item = this.finishGroupBoardTask(row.id, ok ? "completed" : "failed",
+          ok ? output : null,
+          ok ? null : "执行中断或未成功，未启动后续任务。");
+        return item ? [item] : [];
+      });
+      return [...changed, ...this.resolveGroupBoardDependencies(groupId)];
+    })();
   }
 
   public createGroupProposal(row: {
@@ -2870,9 +2941,10 @@ export class DaemonDatabase {
       this.db
         .prepare(
           `UPDATE group_board_tasks SET status = 'claimed', claimed_by_bot_id = ?, task_id = ?, updated_at = ?
-           WHERE id = ? AND group_id = ? AND status = 'open' AND claimed_by_bot_id IS NULL`
+           WHERE id = ? AND group_id = ? AND ${BOARD_CLAIMABLE}
+             AND NOT EXISTS (SELECT 1 FROM group_board_tasks prior WHERE prior.task_id = ?)`
         )
-        .run(botId, taskId ?? null, Date.now(), id, groupId).changes === 1
+        .run(botId, taskId ?? null, Date.now(), id, groupId, botId, taskId ?? null).changes === 1
     );
   }
 
@@ -2881,9 +2953,10 @@ export class DaemonDatabase {
     const tx = this.db.transaction((): GroupBoardTaskRow | undefined => {
       const next = this.db
         .prepare(
-          "SELECT id FROM group_board_tasks WHERE group_id = ? AND status = 'open' AND claimed_by_bot_id IS NULL ORDER BY created_at ASC LIMIT 1"
+          `SELECT id FROM group_board_tasks WHERE group_id = ? AND ${BOARD_CLAIMABLE}
+           ORDER BY assignee_bot_id IS NULL, created_at ASC, rowid ASC LIMIT 1`
         )
-        .get(groupId) as { id: string } | undefined;
+        .get(groupId, botId) as { id: string } | undefined;
       if (!next) return undefined;
       return this.claimGroupBoardTask(next.id, groupId, botId, taskId) ? this.getGroupBoardTask(next.id) : undefined;
     });
@@ -2909,9 +2982,9 @@ export class DaemonDatabase {
     const changed = this.db
       .prepare(
         `UPDATE group_board_tasks SET status = ?, output = ?, error = ?, updated_at = ?, completed_at = ?
-         WHERE id = ? AND (status IN ('claimed', 'running')
+         WHERE id = ? AND (status IN ('claimed', 'submitted', 'running')
            OR (status = 'queued' AND (? <> 'completed' OR task_id IS NOT NULL))
-           OR (status IN ('open','pending_approval','revising','approved') AND ? = 'cancelled'))`
+           OR (status IN ('open','waiting_dependency','pending_approval','revising','approved') AND ? = 'cancelled'))`
       )
       .run(status, output ?? null, error ?? null, now, now, id, status, status).changes;
     return changed === 1 ? this.getGroupBoardTask(id) : undefined;
@@ -2919,7 +2992,9 @@ export class DaemonDatabase {
 
   public deleteGroupBoardTask(id: string): boolean {
     return this.db.prepare(`DELETE FROM group_board_tasks WHERE id = ?
-      AND (proposal IS NULL OR status IN ('completed','failed','cancelled'))`).run(id).changes > 0;
+      AND status IN ('completed','failed','cancelled')
+      AND NOT EXISTS (SELECT 1 FROM group_board_tasks child WHERE child.prerequisite_id=group_board_tasks.id
+        AND child.group_id=group_board_tasks.group_id AND child.status NOT IN ('completed','failed','cancelled'))`).run(id).changes > 0;
   }
 
   // ---------- Worker：身份 / 指令队列（可覆盖） / 邮箱（只追加） / 审计 ----------
@@ -3443,8 +3518,17 @@ export class DaemonDatabase {
 const TASK_SELECT =
   "SELECT id, prompt, title, require_plan_approval as requirePlanApproval, untrusted_event as untrustedEvent, workspace_path as workspacePath, status, isolation, worktree_path as worktreePath, branch_name as branchName, base_ref as baseRef, worktree_state as worktreeState, round, priority, claimed_by as claimedBy, parent_task_id as parentTaskId, claim_mode as claimMode, expert_id as expertId, attachment_ids as attachmentIdsJson, group_id as groupId, bot_id as botId, worker_id as workerId, extra_roots as extraRootsJson, archived_at as archivedAt, created_at as createdAt, updated_at as updatedAt, MAX(created_at, COALESCE((SELECT created_at FROM task_transcript WHERE task_id = tasks.id AND content <> '' ORDER BY created_at DESC LIMIT 1), created_at)) as lastConversationAt FROM tasks";
 
+// Shared SQL for directed and automatic claim. Recheck the authoritative
+// predecessor at UPDATE time, even if a stale client thought the item was open.
+const BOARD_CLAIMABLE = `status='open' AND claimed_by_bot_id IS NULL AND proposal IS NULL
+  AND (assignee_bot_id IS NULL OR assignee_bot_id=?)
+  AND (prerequisite_id IS NULL OR EXISTS (
+    SELECT 1 FROM group_board_tasks parent WHERE parent.id=group_board_tasks.prerequisite_id
+      AND parent.group_id=group_board_tasks.group_id AND parent.status='completed'
+  ))`;
+
 const GROUP_BOARD_TASK_SELECT =
-  "SELECT id, group_id as groupId, title, instruction, publisher, status, claimed_by_bot_id as claimedByBotId, task_id as taskId, progress, output, error, created_at as createdAt, updated_at as updatedAt, completed_at as completedAt FROM group_board_tasks";
+  "SELECT id, group_id as groupId, title, instruction, publisher, status, prerequisite_id as prerequisiteId, assignee_bot_id as assigneeBotId, claimed_by_bot_id as claimedByBotId, task_id as taskId, progress, output, error, created_at as createdAt, updated_at as updatedAt, completed_at as completedAt FROM group_board_tasks";
 
 export interface GroupBoardTaskRow {
   id: string;
@@ -3454,6 +3538,8 @@ export interface GroupBoardTaskRow {
   /** 发布者：user 或 Bot ID */
   publisher: string;
   status: GroupBoardTaskStatus;
+  prerequisiteId: string | null;
+  assigneeBotId: string | null;
   claimedByBotId: string | null;
   /** 认领后绑定的执行任务（worker task） */
   taskId: string | null;

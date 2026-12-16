@@ -1,5 +1,4 @@
-import type { CoreMessage } from "ai";
-import { estimateContextTokens } from "./context-compaction.js";
+import { ContextBudgetError, estimateContextTokens, type ContextMessage } from "./context-compaction.js";
 
 /** Host-only request sidecar. Never inferred from model output, RPC text or markup.
  * The core and each detail are already framed by their respective owners as data.
@@ -10,9 +9,9 @@ export interface GroupHandoff {
   readonly historyLength?: number;
 }
 
-export class HandoffBudgetError extends Error {
-  constructor(message: string) {
-    super(message);
+export class HandoffBudgetError extends ContextBudgetError {
+  constructor(message: string, estimatedTokens?: number, contextWindow?: number) {
+    super(message, estimatedTokens, contextWindow);
     this.name = "HandoffBudgetError";
   }
 }
@@ -38,11 +37,11 @@ const append = (system: string, block: string) => !block ? system : !system ? bl
 /** Slice only the request's optional history and independently framed supplementary
  * records. A route must take the entire pinned core, or decline before any RPC.
  * All candidates are rebuilt from the same immutable logical request. */
-export function budgetGroupHandoff(
+export function budgetGroupHandoff<T extends ContextMessage>(
   handoff: GroupHandoff,
   route: HandoffRoute,
   system: string,
-  messages: CoreMessage[],
+  messages: T[],
   toolsDescription: unknown
 ) {
   const contextWindow = handoffWindow(route.window);
@@ -58,14 +57,15 @@ export function budgetGroupHandoff(
   }
   const pinned = append(system, handoff.core);
   const required = messages.slice(history);
-  const size = (msg: CoreMessage) => estimateContextTokens(msg) + 4;
-  const bytes = (msg: CoreMessage) => maxBytes === Infinity ? 0 : Buffer.byteLength(JSON.stringify(msg)) + 12;
+  const size = (msg: T) => estimateContextTokens(msg) + 4;
+  const bytes = (msg: T) => maxBytes === Infinity ? 0 : Buffer.byteLength(JSON.stringify(msg)) + 12;
   const byteCost = (s: string) => maxBytes === Infinity ? 0 : Buffer.byteLength(s);
-  const fail = () => new HandoffBudgetError(
-    `模型上下文不足以完整容纳交接、工具与当前请求（窗口 ${contextWindow} tokens）。未截断关键约定，请缩短当前输入或换用更大窗口的模型。`
-  );
   const header = estimateContextTokens([pinned, toolsDescription]) + 4;
   const requiredTokens = required.reduce((n, message) => n + size(message), header);
+  const fail = () => new HandoffBudgetError(
+    `当前模型无法完整容纳角色、交接、工具与当前请求（必需内容约 ${requiredTokens} tokens，窗口 ${contextWindow} tokens）。未截断关键约定，请确认模型窗口设置、减少附加内容或换用更大窗口的模型。`,
+    requiredTokens, contextWindow
+  );
   const requiredBytes = required.reduce((n, message) => n + bytes(message), byteCost(pinned));
   // For real DAG tool histories leave pruning, paired tool calls, attachments and
   // summaries to compactContext, never treat them as disposable group discussion.

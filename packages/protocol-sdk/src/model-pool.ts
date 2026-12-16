@@ -69,6 +69,8 @@ export type CreateLogicalModelInput = z.infer<typeof CreateLogicalModelInputSche
 
 /** Azure / Bedrock 等原生协议的附加凭据与配置（不使用裸 apiKey 的厂商走这里） */
 export const EndpointExtraConfigSchema = z.object({
+  /** Distinguishes an explicit 128k window from the placeholder saved by old clients. */
+  personalWindowDeclared: z.boolean().optional(),
   /** OpenAI-compatible custom proxy: declare ONLY levels accepted by the actual upstream. */
   reasoningEfforts: z.array(ExplicitReasoningEffortSchema).optional(),
   azureResourceName: z.string().optional(),
@@ -204,7 +206,7 @@ export interface TaskModelOption {
   source: "official" | "byok" | "local";
   actualModelName: string;
   /** 仅「我的模型」独立创建的通道可编辑。凭证始终留在引擎。 */
-  personal?: { providerType: NonNullable<AddPersonalModelInput["providerType"]>; baseUrl: string };
+  personal?: { providerType: NonNullable<AddPersonalModelInput["providerType"]>; baseUrl: string; contextWindow?: number };
   /** 所属逻辑模型 id（待激活条目也带上，便于界面判断激活状态） */
   logicalModelId?: string;
   /** 第三方进程 Provider 的来源限定插件 ID；官方/普通 BYOK 通道无此字段。 */
@@ -232,6 +234,7 @@ export const AddPersonalModelInputSchema = z.object({
   baseUrl: z.string().trim().url(),
   actualModelName: z.string().trim().min(1).max(256),
   apiKey: z.string().trim().min(1),
+  contextWindow: LogicalModelSchema.shape.contextWindow.removeDefault().optional(),
   vision: z.boolean().default(false)
 });
 export type AddPersonalModelInput = z.input<typeof AddPersonalModelInputSchema>;
@@ -240,6 +243,8 @@ export const UpdatePersonalModelInputSchema = AddPersonalModelInputSchema.extend
   endpointId: z.string().trim().min(1),
   providerType: AddPersonalModelInputSchema.shape.providerType.removeDefault(),
   vision: z.boolean(),
+  /** Omit to retain the same model's window, null to clear it explicitly. */
+  contextWindow: AddPersonalModelInputSchema.shape.contextWindow.nullable(),
   apiKey: z.string().trim().optional()
 });
 export type UpdatePersonalModelInput = z.input<typeof UpdatePersonalModelInputSchema>;

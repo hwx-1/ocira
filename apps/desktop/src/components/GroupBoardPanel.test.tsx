@@ -48,7 +48,7 @@ describe("群任务板", () => {
   });
 
   it("审批、排队和执行中的任务可取消但不能删除，结束后才显示删除", () => {
-    for (const status of ["open", "claimed", "pending_approval", "revising", "approved", "queued", "running"] as const) {
+    for (const status of ["open", "waiting_dependency", "submitted", "claimed", "pending_approval", "revising", "approved", "queued", "running"] as const) {
       const html = render([task(status)]);
       expect(html).toContain('aria-label="取消任务"');
       expect(html).not.toContain("从任务板删除");
@@ -68,6 +68,18 @@ describe("群任务板", () => {
       expect(html).toContain("不会停止关联任务的执行");
       expect(html).not.toContain('aria-label="取消任务"');
     }
+  });
+
+  it("等待中的任务显示前置与指定成员，不能抢跑或删除交接来源", () => {
+    const html = render([task("submitted", { id: "prd", title: "产品方案" }),
+      task("waiting_dependency", { prerequisiteId: "prd", assigneeBotId: bot.id })]);
+    expect(html).toContain("等待前置任务");
+    expect(html).toContain("前置：产品方案");
+    expect(html).toContain("指定成员：前端审查官");
+    expect(html).not.toContain("让 Bot 认领并开工");
+    const ready = render([task("completed", { id: "prd" }), task("open", { prerequisiteId: "prd" })]);
+    expect(ready).toContain("暂不能删除");
+    expect(ready).toContain("让 Bot 认领并开工");
   });
 
   it("保留认领人、执行入口、最近五条汇报、结果与错误", () => {

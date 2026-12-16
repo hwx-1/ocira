@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { GroupTaskStreamItem } from "../hooks/useCollab";
-import type { GroupMessageView } from "./workspace-types";
+import type { GroupMessageView, WorkerInfo } from "./workspace-types";
 import {
   batchItemSummary,
   buildBatchItems,
@@ -128,6 +128,66 @@ describe("buildBatchItems", () => {
       }
     });
     expect(batchItemSummary(running)).toBe("正在跑测试");
+  });
+
+  it("任务已结算时，不被旧的审批提示或运行消息覆盖", () => {
+    const result = msg({ kind: "result", meta: { status: "failed", error: "启动配置错误" } });
+    const [item] = buildBatchItems({
+      ...base,
+      dispatches: [dispatch()],
+      taskMessages: new Map([["t1", [result]]]),
+      streams: { t1: stream() },
+      pendingApprovalTaskIds: new Set(["t1"])
+    });
+    expect(item).toMatchObject({ terminal: true, status: "failed", awaitingApproval: false, error: "启动配置错误" });
+  });
+
+  it("重连后从持久化消息恢复等待回答，不把它算作运行或完成", () => {
+    const [item] = buildBatchItems({
+      ...base,
+      dispatches: [dispatch()],
+      taskMessages: new Map([["t1", [msg({ meta: { status: "waiting_input" } })]]])
+    });
+    expect(item).toMatchObject({ terminal: false, status: "waiting_input", currentLabel: "等待你的回答" });
+  });
+
+  it("新一轮开始后不展示同一个工作区旧一轮的失败或结果", () => {
+    const [item] = buildBatchItems({
+      ...base,
+      dispatches: [dispatch()],
+      taskMessages: new Map([["t1", [
+        msg({ id: 2, kind: "result", meta: { status: "failed", error: "旧错误" } }),
+        msg({ id: 3, content: "开始执行任务", meta: { status: "running" } })
+      ]]])
+    });
+    expect(item).toMatchObject({ terminal: false, status: "running" });
+    expect(item.error).toBeUndefined();
+    expect(item.resultMessageId).toBeUndefined();
+  });
+
+  it("在结果消息缺失时，从同一个任务的持久化 worker 恢复状态", () => {
+    const [recovered] = buildBatchItems({
+      ...base,
+      dispatches: [dispatch()],
+      workers: new Map([["w1", { id: "w1", taskId: "t1", state: "interrupted" } as WorkerInfo]])
+    });
+    const [unrelated] = buildBatchItems({
+      ...base,
+      dispatches: [dispatch()],
+      workers: new Map([["w1", { id: "w1", taskId: "t2", state: "interrupted" } as WorkerInfo]])
+    });
+    expect(recovered).toMatchObject({ terminal: true, status: "interrupted" });
+    expect(unrelated.status).toBe("running");
+  });
+
+  it("部分成员未创建工作区时，保留失败原因而非丢掉该成员", () => {
+    const [running, failed] = buildBatchItems({
+      ...base,
+      dispatches: [dispatch(), { ...dispatch({ botId: "b2", status: "failed" }), taskId: "", workerId: "", error: "工作区不可用" }]
+    });
+    expect(running.status).toBe("running");
+    expect(failed).toMatchObject({ botId: "b2", taskId: "", status: "failed", terminal: true });
+    expect(batchItemSummary(failed)).toBe("工作区不可用");
   });
 
   it("dispatch 排队中且没有事件流时显示排队", () => {

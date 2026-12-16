@@ -19,7 +19,8 @@ import {
   relativeTime,
   type BotInfo,
   type GroupMemberState,
-  type GroupMessageView
+  type GroupMessageView,
+  type WorkerInfo
 } from "../../lib/workspace-types";
 import {
   batchItemSummary,
@@ -70,6 +71,7 @@ export interface GroupBatchSplitProps {
   projectPath?: string;
   streams: Record<string, GroupTaskStreamItem>;
   taskMessages: Map<string, GroupMessageView[]>;
+  workers: ReadonlyMap<string, WorkerInfo>;
   /** 群消息流里仍有待处理审批的任务（可能在分屏之外，仍需在 pane 上提示） */
   pendingApprovalTaskIds: Set<string>;
   onInspectSandbox: (botId: string, workerId?: string | null) => void;
@@ -106,14 +108,15 @@ export function GroupBatchSplit({
   projectPath,
   streams,
   taskMessages,
+  workers,
   pendingApprovalTaskIds,
   onInspectSandbox,
   onReply,
   onOpenTask
 }: GroupBatchSplitProps) {
   const items = useMemo(
-    () => buildBatchItems({ dispatches, taskMessages, streams, pendingApprovalTaskIds }),
-    [dispatches, taskMessages, streams, pendingApprovalTaskIds]
+    () => buildBatchItems({ dispatches, taskMessages, streams, pendingApprovalTaskIds, workers }),
+    [dispatches, taskMessages, streams, pendingApprovalTaskIds, workers]
   );
   const [manualOpen, setManualOpen] = useState<boolean | null>(null);
   const [focusedBotId, setFocusedBotId] = useState<string | null>(null);
@@ -123,14 +126,13 @@ export function GroupBatchSplit({
 
   const total = items.length;
   const runningCount = items.filter((i) => i.status === "running" || i.status === "queued").length;
-  const waitingCount = items.filter((i) => i.status === "awaiting_approval").length;
+  const waitingCount = items.filter((i) => i.status === "awaiting_approval" || i.status === "waiting_input").length;
   const doneCount = items.filter((i) => i.status === "completed").length;
-  const failedCount = items.filter(
-    (i) => i.status === "failed" || i.status === "cancelled" || i.status === "interrupted"
-  ).length;
+  const failedCount = items.filter((i) => i.status === "failed").length;
+  const stoppedCount = items.filter((i) => i.status === "cancelled" || i.status === "interrupted").length;
   const live = items.some((i) => !i.terminal);
   const open = manualOpen ?? live;
-  const percent = total > 0 ? Math.round(((doneCount + failedCount) / total) * 100) : 0;
+  const percent = total > 0 ? Math.round(((doneCount + failedCount + stoppedCount) / total) * 100) : 0;
   const columns = resolvePaneColumns(total, width);
   const panelId = `group-batch-panel-${batchId}`;
 
@@ -168,7 +170,7 @@ export function GroupBatchSplit({
         {waitingCount > 0 && (
           <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-amber-bg px-1.5 py-px text-[10px] font-medium text-amber">
             <span className="h-1.5 w-1.5 rounded-full bg-amber" />
-            {waitingCount} 待审批
+            {waitingCount} 待处理
           </span>
         )}
         {doneCount > 0 && (
@@ -181,6 +183,11 @@ export function GroupBatchSplit({
           <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-red-bg px-1.5 py-px text-[10px] font-medium text-red">
             <span className="h-1.5 w-1.5 rounded-full bg-red" />
             {failedCount} 失败
+          </span>
+        )}
+        {stoppedCount > 0 && (
+          <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-active px-1.5 py-px text-[10px] font-medium text-fg-muted">
+            {stoppedCount} 已停止
           </span>
         )}
         {live && <span className="shrink-0 text-[10.5px] tabular-nums text-fg-faint">{percent}%</span>}
@@ -205,7 +212,8 @@ export function GroupBatchSplit({
       <div
         className="mt-2 mb-2.5 h-[3px] w-full overflow-hidden rounded-full bg-active"
         role="progressbar"
-        aria-label="并行任务完成进度"
+        aria-label="并行任务处理进度"
+        aria-valuetext={`已结束 ${doneCount + failedCount + stoppedCount}/${total}，其中 ${doneCount} 项完成`}
         aria-valuemin={0}
         aria-valuemax={100}
         aria-valuenow={percent}
@@ -216,6 +224,9 @@ export function GroupBatchSplit({
           )}
           {failedCount > 0 && (
             <div className="h-full bg-red transition-all duration-300" style={{ width: `${(failedCount / total) * 100}%` }} />
+          )}
+          {stoppedCount > 0 && (
+            <div className="h-full bg-fg-faint/65 transition-all duration-300" style={{ width: `${(stoppedCount / total) * 100}%` }} />
           )}
           {(runningCount > 0 || waitingCount > 0) && (
             <div
@@ -234,7 +245,7 @@ export function GroupBatchSplit({
           >
             {items.map((item) => (
               <BatchPane
-                key={item.taskId}
+                key={item.taskId || item.botId}
                 item={item}
                 bot={bots.get(item.botId)}
                 projectPath={projectPath}
@@ -253,7 +264,7 @@ export function GroupBatchSplit({
           <div className={`grid gap-2 ${total === 1 ? "grid-cols-1" : "grid-cols-1 sm:grid-cols-2"}`}>
             {items.map((item) => (
               <CollapsedTile
-                key={item.taskId}
+                key={item.taskId || item.botId}
                 item={item}
                 bot={bots.get(item.botId)}
                 onExpand={() => focusPane(item.botId)}
@@ -404,15 +415,17 @@ function BatchPane({
           {name}
         </span>
         <StatusChip status={item.status} />
-        <button
-          type="button"
-          className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-fg-faint transition-colors hover:bg-hover hover:text-fg"
-          title="在独立沙箱中查看完整运行过程、思考与代码变更"
-          aria-label={`打开 ${name} 的沙箱详情`}
-          onClick={onInspect}
-        >
-          <Terminal size={12} />
-        </button>
+        {item.workerId && (
+          <button
+            type="button"
+            className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-fg-faint transition-colors hover:bg-hover hover:text-fg"
+            title="在独立沙箱中查看完整运行过程、思考与代码变更"
+            aria-label={`打开 ${name} 的沙箱详情`}
+            onClick={onInspect}
+          >
+            <Terminal size={12} />
+          </button>
+        )}
       </header>
 
       {(item.steps.length > 0 || item.branch) && (
@@ -478,6 +491,13 @@ function BatchPane({
           </div>
         )}
 
+        {item.status === "waiting_input" && (
+          <div className="mt-1.5 flex items-start gap-1.5 rounded-lg bg-amber-bg/70 px-2.5 py-2 text-[11.5px] leading-[1.6] text-amber">
+            <ShieldAlert size={13} className="mt-0.5 shrink-0" />
+            <span>等待你的回答。可在对话区选答，也可打开任务详情查看问题。</span>
+          </div>
+        )}
+
         {processSteps.length === 0 && !live && !summary && item.status !== "failed" && (
           <p className="m-0 pt-1 text-[11.5px] leading-[1.6] text-fg-faint">
             没有可展示的过程记录，可打开沙箱查看完整日志。
@@ -499,38 +519,40 @@ function BatchPane({
           </div>
         )}
 
-        <ComputerUseRecap task={{ id: item.taskId, status: item.status }} detail={detail} />
-        {item.status === "failed" && item.error && (
+        {item.taskId && <ComputerUseRecap task={{ id: item.taskId, status: item.status }} detail={detail} />}
+        {item.status === "failed" && (
           <div
             className={`flex items-start gap-1.5 rounded-lg bg-red-bg/60 px-2.5 py-2 text-[11.5px] leading-[1.6] text-red ${
               summary ? "mt-1.5" : "mt-1"
             }`}
           >
             <CircleX size={13} className="mt-0.5 shrink-0" />
-            <span className="min-w-0 break-words">{item.error}</span>
+            <span className="min-w-0 break-words">{item.error || item.currentLabel}</span>
           </div>
         )}
       </div>
 
-      <footer className="mt-auto flex min-w-0 items-center gap-1 border-t border-line/50 px-2.5 py-1.5">
-        {item.resultMessageId !== undefined && (
+      {(item.taskId || item.resultMessageId !== undefined) && (
+        <footer className="mt-auto flex min-w-0 items-center gap-1 border-t border-line/50 px-2.5 py-1.5">
+          {item.resultMessageId !== undefined && (
+            <button
+              type="button"
+              className="inline-flex shrink-0 items-center gap-0.5 rounded px-1 py-0.5 text-[10.5px] text-fg-faint transition-colors hover:bg-hover hover:text-fg"
+              onClick={() => onReply(name, (summary || item.result || item.currentLabel).slice(0, 120), item.resultMessageId!)}
+            >
+              <Reply size={10} /> 引用接力
+            </button>
+          )}
           <button
             type="button"
-            className="inline-flex shrink-0 items-center gap-0.5 rounded px-1 py-0.5 text-[10.5px] text-fg-faint transition-colors hover:bg-hover hover:text-fg"
-            onClick={() => onReply(name, (summary || item.result || item.currentLabel).slice(0, 120), item.resultMessageId!)}
+            className="ml-auto inline-flex shrink-0 items-center gap-0.5 rounded px-1 py-0.5 text-[10.5px] text-fg-faint transition-colors hover:bg-hover hover:text-fg"
+            title="打开该 Bot 的任务线程"
+            onClick={() => onOpenTask(item.taskId)}
           >
-            <Reply size={10} /> 引用接力
+            任务详情
           </button>
-        )}
-        <button
-          type="button"
-          className="ml-auto inline-flex shrink-0 items-center gap-0.5 rounded px-1 py-0.5 text-[10.5px] text-fg-faint transition-colors hover:bg-hover hover:text-fg"
-          title="打开该 Bot 的任务线程"
-          onClick={() => onOpenTask(item.taskId)}
-        >
-          任务详情
-        </button>
-      </footer>
+        </footer>
+      )}
     </article>
   );
 }

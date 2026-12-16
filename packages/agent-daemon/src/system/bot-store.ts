@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { daemonConfig } from "../config.js";
 import type { BotAutomation, BotFileKind, BotMemoryTopicView, BotPackageBundle, BotSkillView, BotTemplateSkill } from "@myagent/protocol-sdk";
-import { daemonDb, type BotRow } from "../db/sqlite.js";
+import type { BotRow } from "../db/sqlite.js";
 import { buildMemoryContext } from "./memory-context.js";
 import { engineSettings } from "./settings.js";
 import { assertNoSecretInMemory } from "./memory-privacy.js";
@@ -456,6 +456,17 @@ export function composeBotPrompt(params: {
   }
   if (params.memoryContext?.trim()) sections.push(params.memoryContext.trim());
   if (params.groupContext?.trim()) sections.push(params.groupContext.trim());
+  return [sections.join("\n\n"), composeBotTaskInput(params)].filter(Boolean).join("\n\n");
+}
+
+/** Persist only the task payload. Bot identity and skills are loaded by the
+ * orchestrator, never stored in the owner instruction, plan or transcript. */
+export function composeBotTaskInput(params: {
+  instruction?: string;
+  externalEvent?: string | null;
+  conversationContext?: string;
+}): string {
+  const sections: string[] = [];
   if (params.conversationContext?.trim()) {
     sections.push(`【对话背景】\n以下为此前的对话记录，当前任务以本轮指令为准。\n${params.conversationContext.trim()}`);
   }
@@ -566,7 +577,30 @@ export function loadBotPrompt(bot: BotRow, options: {
   });
 }
 
-function describeProjectWorkspace(projectPath?: string): string {
+/** Group turns pin the complete role, including boundaries at the end of SOUL.
+ * Attached checklists are independent optional records, never partial files.
+ * Explicit slash skills belong to the user's request and are not part of this list. */
+export function loadGroupBotRole(bot: Pick<BotRow, "id" | "name" | "persona" | "directory">) {
+  const directory = ensureBotFiles(bot);
+  const soul = readBotFileFromDirectory(bot.id, directory, "SOUL.md").content.trim();
+  const details: string[] = [];
+  let remaining = BOT_FILE_MAX_BYTES;
+  for (const skill of readBotSkills(directory)) {
+    const body = skill.content.trim();
+    if (!body) continue;
+    const block = `【Bot 专属技能 (skills/)：${skill.id}】\n${body}`;
+    const bytes = Buffer.byteLength(block);
+    if (bytes > remaining) continue;
+    remaining -= bytes;
+    details.push(block);
+  }
+  return {
+    system: `【Bot：${bot.name}】\n\n【SOUL.md — 角色设定与职责】\n${soul}`,
+    details
+  };
+}
+
+export function describeProjectWorkspace(projectPath?: string): string {
   if (!projectPath || !fs.existsSync(projectPath)) return "";
   try {
     const topEntries = fs
@@ -580,6 +614,7 @@ function describeProjectWorkspace(projectPath?: string): string {
       if (!fs.existsSync(full)) continue;
       try {
         for (const sub of fs.readdirSync(full, { withFileTypes: true })) {
+          if (subModules.length >= 24) break;
           if (sub.isDirectory() && !sub.name.startsWith(".")) {
             subModules.push(`${dirName}/${sub.name}`);
           }
@@ -592,11 +627,12 @@ function describeProjectWorkspace(projectPath?: string): string {
     let pkgHint = "";
     if (fs.existsSync(pkgPath)) {
       try {
+        if (!fs.lstatSync(pkgPath).isFile() || fs.statSync(pkgPath).size > 1024 * 1024) throw new Error("Skip package metadata");
         const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8")) as { name?: string; packageManager?: string; scripts?: Record<string, string> };
         const scriptNames = Object.keys(pkg.scripts ?? {}).slice(0, 8).join(", ");
         pkgHint = [pkg.name ? `项目名：${pkg.name}` : "", pkg.packageManager ? `包管理：${pkg.packageManager}` : "", scriptNames ? `脚本：${scriptNames}` : ""]
           .filter(Boolean)
-          .join(" · ");
+          .join(" · ").slice(0, 480);
       } catch {
         // 忽略解析异常
       }
@@ -606,71 +642,12 @@ function describeProjectWorkspace(projectPath?: string): string {
       `- 工作区路径：${projectPath}`,
       pkgHint ? `- 项目信息：${pkgHint}` : "",
       topEntries.length ? `- 顶层目录/文件：${topEntries.join(", ")}` : "",
-      subModules.length ? `- Monorepo 模块：${subModules.join(", ")}` : "",
-      `- 重要提醒：所有方案与代码改动必须严格基于上述真实项目结构，禁止编造不存在的目录、接口或技术栈。`
+      subModules.length ? `- Monorepo 模块：${subModules.join(", ")}` : ""
     ].filter(Boolean);
     return lines.join("\n");
   } catch {
     return "";
   }
-}
-
-export function buildBotGroupContext(groupId: string, projectPath?: string, includeDialogue = true, excludeMessageId?: number): string {
-  const allRecent = daemonDb.getGroupMessages(groupId, 100).filter((m) => m.id !== excludeMessageId);
-  const names = new Map(daemonDb.listBots().map((bot) => [bot.id, bot.name]));
-
-  const sections: string[] = [];
-  const wsSummary = describeProjectWorkspace(projectPath);
-  if (wsSummary) sections.push(wsSummary);
-
-  // 汇总最近沙箱工作树分支与变更文件，便于其他 Bot 衔接
-  const branchNotes: string[] = [];
-  const seenBranches = new Set<string>();
-  for (let i = allRecent.length - 1; i >= 0 && branchNotes.length < 6; i--) {
-    const m = allRecent[i];
-    const branch = typeof m.meta?.branch === "string" ? m.meta.branch : "";
-    if (!branch || seenBranches.has(branch)) continue;
-    seenBranches.add(branch);
-    const author = names.get(m.botId ?? "") ?? "Bot";
-    const changed = typeof m.meta?.changedFiles === "number" ? `（改动 ${m.meta.changedFiles} 个文件）` : "";
-    branchNotes.push(`- ${author} → 分支 \`${branch}\`${changed}`);
-  }
-  if (branchNotes.length > 0) {
-    sections.push(`【最近沙箱工作树产出】\n${branchNotes.reverse().join("\n")}`);
-  }
-
-  // 过滤系统批次容器卡片，只保留真实对话与任务结论，最近 8 条高保真保留（不截断架构契约）
-  const dialogue = !includeDialogue ? [] : allRecent
-    .filter((message) => {
-      if (message.kind === "result") return true;
-      if (message.kind === "text") {
-        if (message.sender === "system" && message.meta?.taskSessionBatch === true) return false;
-        return true;
-      }
-      return false;
-    })
-    .slice(-24);
-
-  if (dialogue.length > 0) {
-    const fullStart = Math.max(0, dialogue.length - 8);
-    const lines = dialogue.map((message, idx) => {
-      const limit = idx >= fullStart ? 2400 : 500;
-      const author = message.sender === "user" ? "用户" : names.get(message.botId ?? "") ?? "系统";
-      if (message.kind === "result") {
-        const resultText =
-          typeof message.meta?.result === "string" && message.meta.result.trim()
-            ? message.meta.result
-            : typeof message.meta?.error === "string" && message.meta.error.trim()
-              ? `执行失败：${message.meta.error}`
-              : message.content;
-        return `### ${author}（沙箱执行结论）\n${clip(resultText.trim(), limit)}`;
-      }
-      return `### ${author}\n${clip(message.content.trim(), limit)}`;
-    });
-    sections.push(`【群聊上下文（保留完整近期契约与结论）】\n${clip(lines.join("\n\n"), 18000)}`);
-  }
-
-  return sections.join("\n\n");
 }
 
 export function buildExternalEventBlock(event: {

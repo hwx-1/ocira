@@ -2,7 +2,9 @@ import type { CoreTool } from "ai";
 import { zodToJsonSchema } from "zod-to-json-schema";
 import { daemonDb } from "../db/sqlite.js";
 import { providerRegistry } from "./global.js";
-import { compactContext, ContextSummaryError } from "../model-pool/context-compaction.js";
+import { ContextSummaryError } from "../model-pool/context-compaction.js";
+import type { GroupHandoff } from "../model-pool/handoff-budget.js";
+import { prepareContextStep } from "../model-pool/step-budget.js";
 import type { SummaryScope } from "../model-pool/context-summary-cache.js";
 import type { RetryListener } from "../model-pool/model-retry.js";
 import type { ProviderMessage, ProviderStreamEvent, ProviderTool } from "./protocol.js";
@@ -24,6 +26,8 @@ export interface ProviderTaskRunnerParams {
   onToolEvent?: (event: { type: "tool-call" | "tool-result"; toolCallId: string; toolName: string; args?: unknown; result?: unknown }) => void;
   maxSteps?: number;
   contextWindow?: number;
+  /** Immutable sidecar; combine with the raw system against each live step. */
+  groupHandoff?: GroupHandoff;
   summaryScope?: SummaryScope;
   onCompactingChange?: (active: boolean) => void;
   onContextCompacted?: (estimatedTokens: number) => void;
@@ -42,6 +46,7 @@ export async function runProviderTask(params: ProviderTaskRunnerParams): Promise
   let messages: ProviderMessage[] = params.messages
     ? [...params.messages]
     : [{ role: "user", content: params.prompt }];
+  const seenCalls = new Set(messages.flatMap(m => m.toolCalls?.map(call => call.id) ?? []));
   let fullOutput = "";
   const maxSteps = params.maxSteps ?? 10;
   const tools = Object.entries(params.tools).flatMap(([name, tool]): ProviderTool[] => {
@@ -60,7 +65,8 @@ export async function runProviderTask(params: ProviderTaskRunnerParams): Promise
   let summaryIndex = 0;
   for (let step = 0; step < maxSteps; step++) {
     if (params.abortSignal?.aborted) throw new Error("任务已取消");
-    const compacted = await compactContext({
+    const compacted = await prepareContextStep({
+      groupHandoff: params.groupHandoff, maxSystemChars: 200_000,
       summaryScope: params.summaryScope,
       system: params.system, toolsDescription: tools, messages, contextWindow: params.contextWindow, lastInputTokens,
       onCompactingChange: params.onCompactingChange,
@@ -102,8 +108,10 @@ export async function runProviderTask(params: ProviderTaskRunnerParams): Promise
     const startedAt = Date.now();
     try {
       const result = await providerRegistry.generate(params.logicalModelId, {
-        system: params.system,
-        messages,
+        system: compacted.system,
+        // Optional discussion history is sliced only for this call, never
+        // removed from the authoritative transcript behind historyLength.
+        messages: [...compacted.messages],
         temperature: params.temperature,
         requestId: `${params.taskId}-step-${step}-${Date.now()}`,
         onRetry: params.onRetry,
@@ -113,8 +121,8 @@ export async function runProviderTask(params: ProviderTaskRunnerParams): Promise
       replacement = result.replacement;
       assistantText = replacement ?? assistantText;
       fullOutput += assistantText;
+      lastInputTokens = result.usage?.inputTokens;
       if (result.usage) {
-        lastInputTokens = result.usage.inputTokens;
         params.onUsage?.(result.usage);
         if (params.recordUsage !== false) {
           daemonDb.recordUsage({
@@ -161,12 +169,19 @@ export async function runProviderTask(params: ProviderTaskRunnerParams): Promise
       params.onStepFinish?.(replacement);
       return fullOutput || assistantText;
     }
+    // Validate the whole batch before executing any of it. Even after a
+    // summary removes the original pair, a duplicate ID is never replayed.
+    for (const call of toolCalls) {
+      if (seenCalls.has(call.id)) throw new Error("Provider 返回重复的工具调用 ID，已阻止重复执行。");
+      seenCalls.add(call.id);
+    }
     messages.push({
       role: "assistant",
       content: assistantText,
       toolCalls: toolCalls.map((call) => ({ id: call.id, name: call.name, arguments: call.arguments }))
     });
     for (const call of toolCalls) {
+      params.abortSignal?.throwIfAborted();
       const tool = params.tools[call.name] ?? params.tools[call.name.replaceAll("_", ".")];
       let args: unknown;
       try { args = JSON.parse(call.arguments || "{}"); } catch { args = call.arguments; }
@@ -187,7 +202,9 @@ export async function runProviderTask(params: ProviderTaskRunnerParams): Promise
         }
       }
       params.onToolEvent?.({ type: "tool-result", toolCallId: call.id, toolName: call.name, result });
-      messages.push({ role: "tool", toolCallId: call.id, content: typeof result === "string" ? result : (JSON.stringify(result) ?? "null").slice(0, 60_000) });
+      // Slicing JSON loses trailing error/exit status and can yield invalid
+      // JSON. Project the complete receipt against the next step's budget.
+      messages.push({ role: "tool", toolCallId: call.id, content: typeof result === "string" ? result : JSON.stringify(result) ?? "null" });
     }
     params.onStepFinish?.(replacement);
   }

@@ -1208,7 +1208,7 @@ export interface GroupMemberStatus {
 
 /** 手工发布走 open → claimed。讨论结论独立审批和定向派发，永不进入可抢单池。 */
 export type GroupBoardTaskStatus =
-  | "open" | "claimed"
+  | "open" | "claimed" | "waiting_dependency" | "submitted"
   | "pending_approval" | "revising" | "approved" | "queued" | "running"
   | "completed" | "failed" | "cancelled";
 
@@ -1229,6 +1229,9 @@ export interface GroupBoardTaskView {
   /** 发布者：user 或 Bot ID */
   publisher: string;
   status: GroupBoardTaskStatus;
+  /** Optional, immutable same-group predecessor and assignment set by the owner. */
+  prerequisiteId?: string | null;
+  assigneeBotId?: string | null;
   /** 仅讨论生成的任务有审批方案。 */
   proposal?: GroupBoardProposal;
   claimedByBotId: string | null;

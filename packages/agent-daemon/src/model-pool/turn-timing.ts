@@ -11,9 +11,10 @@ export function timing() { return scope.getStore(); }
 export class TurnTiming {
   private readonly start: number;
   private readonly metrics: Partial<Record<"queueMs" | "preparedMs" | "firstAttemptMs" | "firstSignalMs" |
+    "contextWindow" | "contextEstimatedTokens" | "contextOmittedDetails" | "contextOmittedMessages" |
     "firstTextMs" | "relayPrepareMs" | "relayFirstMs" | "relayAttempts", number>> = {};
   private readonly counts = { calls: 0, attempts: 0, retries: 0, retryWaitMs: 0, fallbacks: 0,
-    summaries: 0, plans: 0, planMs: 0, compactionMs: 0 };
+    contextCompactions: 0, contextRejections: 0, summaries: 0, plans: 0, planMs: 0, compactionMs: 0 };
   private compactSince?: number;
   private activeCompactions = 0;
 
@@ -22,6 +23,16 @@ export class TurnTiming {
   private elapsed() { return Math.max(0, Math.round(this.now() - this.start)); }
   mark(stage: "queueMs" | "preparedMs" | "firstAttemptMs" | "firstSignalMs" | "firstTextMs") {
     this.metrics[stage] ??= this.elapsed();
+  }
+  /** Latest step of this answer, never a sum of unrelated model windows. */
+  context(window: number, estimate: number | undefined, details: number, messages: number, outcome: "fit" | "compacted" | "rejected") {
+    this.metrics.contextWindow = window;
+    if (estimate !== undefined && Number.isSafeInteger(estimate) && estimate >= 0) this.metrics.contextEstimatedTokens = estimate;
+    else delete this.metrics.contextEstimatedTokens;
+    this.metrics.contextOmittedDetails = details;
+    this.metrics.contextOmittedMessages = messages;
+    if (outcome === "compacted") this.counts.contextCompactions++;
+    if (outcome === "rejected") this.counts.contextRejections++;
   }
   call() { this.counts.calls++; }
   attempt() { this.counts.attempts++; this.mark("firstAttemptMs"); }

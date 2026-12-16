@@ -59,6 +59,8 @@ vi.mock("../system/cloud-session.js", () => ({
 }));
 
 import * as cli from "./local-cli-runner.js";
+import { TurnTiming } from "./turn-timing.js";
+import { isContextBudgetError } from "./context-compaction.js";
 import { ModelPoolGateway, sanitizeModelToolNames } from "./gateway.js";
 
 const providerId = state.providerModel.logicalModelId;
@@ -160,6 +162,75 @@ describe("模型池：第三方 Provider 路由", () => {
     expect(state.generate.mock.calls[0][1].system).toContain(core);
     expect(gateway.getSnapshot().endpoints.find(ep => ep.endpointId === "small")?.consecutiveFailures).toBe(0);
     expect(state.streamText).not.toHaveBeenCalled();
+  });
+
+  it("本地超预算不是通道故障：不发请求、不切换模型，连续三次也不熔断", async () => {
+    const gateway = new ModelPoolGateway();
+    gateway.registerLogicalModel({ id: "tiny", displayName: "tiny", capabilities: ["coding"], contextWindow: 1024, fallbackIds: [] });
+    gateway.registerEndpoint({ endpointId: "tiny", logicalModelId: "tiny", providerType: "openai-compatible", actualModelName: "small",
+      apiKey: "fixture", weight: 1, enabled: true, circuitOpenUntil: 0, consecutiveFailures: 0 });
+    const trace = new TurnTiming();
+    const params = { traceId: "t", expertId: "e", endpointId: "tiny", preferredModelId: "tiny",
+      system: "role", prompt: "不出站".repeat(1000) };
+    for (const strict of [true, true, false]) {
+      const stream = trace.run(() => gateway.streamWithFallback({ ...params, strict }));
+      const result = await collect(stream).catch(error => ({ error }));
+      expect(isContextBudgetError(result.error)).toBe(true);
+      await expect(stream.usage).rejects.toMatchObject({ code: "CONTEXT_BUDGET_EXCEEDED" });
+    }
+    expect(trace.snapshot()).toMatchObject({ contextWindow: 1024, contextRejections: 3, attempts: 0, fallbacks: 0 });
+    expect(gateway.getSnapshot().endpoints.find(e => e.endpointId === "tiny")).toMatchObject({ consecutiveFailures: 0, status: "healthy" });
+    expect(state.generate).not.toHaveBeenCalled();
+    expect(state.streamText).not.toHaveBeenCalled();
+    expect(state.recordUsage).not.toHaveBeenCalled();
+  });
+
+  it("个人模型旧占位 128k 不当作容量；显式声明后普通对话和群聊使用同一窗口", async () => {
+    const gateway = new ModelPoolGateway();
+    const id = "personal-test";
+    gateway.registerLogicalModel({ id, displayName: id, capabilities: ["coding"], contextWindow: 128_000, fallbackIds: [] });
+    const endpoint = { endpointId: "ep-" + id, logicalModelId: id, providerType: "openai-compatible" as const, actualModelName: "small",
+      apiKey: "fixture", weight: 1, enabled: true, circuitOpenUntil: 0, consecutiveFailures: 0 };
+    const params = { traceId: "t", expertId: "e", endpointId: endpoint.endpointId, preferredModelId: id, strict: true,
+      system: "role", prompt: "长文".repeat(3000) };
+    gateway.registerEndpoint(endpoint);
+    for (const groupHandoff of [undefined, { core: "交接" }]) {
+      const result = await collect(gateway.streamWithFallback({ ...params, groupHandoff }));
+      expect(result.error).toMatchObject({ code: "CONTEXT_BUDGET_EXCEEDED", contextWindow: 8192 });
+    }
+    expect(state.streamText).not.toHaveBeenCalled();
+    gateway.registerEndpoint({ ...endpoint, extraConfig: { personalWindowDeclared: true } });
+    state.streamText.mockImplementation(() => ({
+      fullStream: (async function* () { yield { type: "text-delta", textDelta: "完成" }; })()
+    }));
+    for (const groupHandoff of [undefined, { core: "交接" }]) {
+      const result = await collect(gateway.streamWithFallback({ ...params, groupHandoff }));
+      expect(result.text).toBe("完成");
+    }
+    expect(state.streamText).toHaveBeenCalledTimes(2);
+  });
+
+  it("Provider 已接收工具后不能因固定审批回执超限而降级、重放或发起摘要", async () => {
+    const gateway = new ModelPoolGateway();
+    gateway.registerLogicalModel({ id: "backup", displayName: "large", capabilities: ["coding", "tool_use"], contextWindow: 128000, fallbackIds: [] });
+    gateway.registerEndpoint({ endpointId: "backup", logicalModelId: "backup", providerType: "openai-compatible", actualModelName: "large",
+      apiKey: "fixture", weight: 1, enabled: true, circuitOpenUntil: 0, consecutiveFailures: 0 });
+    const execute = vi.fn(async () => ({ decision: "denied", feedback: "不可裁剪".repeat(2500) }));
+    state.generate.mockImplementation(async (_id, _request, emit) => {
+      emit({ type: "tool-call", id: "decision-1", name: "user_ask", arguments: "{}" });
+      emit({ type: "finish", finishReason: "tool-calls" });
+      return { providerId: "plugin-provider" };
+    });
+    const stream = textStream(gateway, {
+      strict: false, endpointId: undefined, actualModelName: undefined, preferredModelId: providerId, tier: "coding",
+      groupHandoff: { core: "不能丢约定" }, tools: { user_ask: { parameters: z.object({}), execute } }
+    });
+    const result = await collect(stream).catch(error => ({ error }));
+    expect(isContextBudgetError(result.error)).toBe(true);
+    expect(execute).toHaveBeenCalledOnce();
+    expect(state.generate).toHaveBeenCalledOnce();
+    expect(state.streamText).not.toHaveBeenCalled();
+    expect(state.recordFailure).not.toHaveBeenCalled();
   });
 
   it("结构化规划也保留交接，未知窗口提供保守上限，不把 schema 当作可裁剪历史", async () => {

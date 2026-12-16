@@ -25,6 +25,12 @@ export function ReplyTimingSummary() {
     ["relayAttempts", en ? "Upstream attempts" : "中继 · 上游尝试次数"],
     ["plans", en ? "Plans" : "规划次数"], ["planMs", en ? "Planning" : "规划耗时"],
     ["summaries", en ? "Summary requests" : "摘要请求"], ["compactionMs", en ? "Summarizing" : "摘要耗时"],
+    ["contextWindow", en ? "Latest window (tokens)" : "最近一步 · 上下文窗口（tokens）"],
+    ["contextEstimatedTokens", en ? "Latest input (estimated tokens)" : "最近一步 · 预计输入（tokens）"],
+    ["contextOmittedDetails", en ? "Optional records omitted" : "最近一步 · 未载入的补充资料数"],
+    ["contextOmittedMessages", en ? "Optional turns omitted (messages)" : "最近一步 · 未载入的群消息数"],
+    ["contextCompactions", en ? "Context reductions" : "上下文压缩次数"],
+    ["contextRejections", en ? "Local budget rejections" : "本地预算拦截次数"],
     ["fallbacks", en ? "Fallbacks" : "切换通道"], ["retries", en ? "Retries" : "重试次数"],
     ["retryWaitMs", en ? "Backoff" : "重试等待"]
   ];

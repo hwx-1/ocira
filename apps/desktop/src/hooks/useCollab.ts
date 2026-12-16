@@ -2,6 +2,10 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { RetryNotice } from "../lib/reply-progress";
 import { daemonRpc } from "../lib/daemon-rpc";
 import {
+  discussionReceiptKey, groupTaskOutcome, mergeGroupMessages, reconcileGroupMembers, settleGroupTaskStream,
+  terminalDiscussionKey, withoutSettledDiscussion, type GroupTaskOutcome
+} from "../lib/group-recovery";
+import {
   applyGroupChatStreamBatch,
   applyGroupTaskStreamBatch,
   queueGroupChatStream,
@@ -33,7 +37,7 @@ import type {
   WorkerState,
   WorkerTranscriptItem
 } from "../lib/workspace-types";
-import type { BotMemoryTopicView, BotPackageBundle, BotSkillView, BotTemplate, CreateBotAutomationInput, CreateBotInput, ImportBotBundleInput, UpdateBotAutomationInput, UpdateBotInput } from "@myagent/protocol-sdk";
+import type { BotMemoryTopicView, BotPackageBundle, BotSkillView, BotTemplate, CreateBotAutomationInput, CreateBotInput, GroupSendResult, ImportBotBundleInput, UpdateBotAutomationInput, UpdateBotInput } from "@myagent/protocol-sdk";
 
 /** 单个 worker 的抽屉详情（转录按游标增量累积） */
 export interface WorkerDetail {
@@ -68,7 +72,8 @@ export interface GroupTaskStepItem {
 
 export interface GroupTaskStreamItem {
   taskId: string;
-  status: "running" | "completed" | "failed" | "cancelled";
+  status: "running" | GroupTaskOutcome;
+  error?: string;
   thinking: string;
   thinkingDurationMs?: number;
   thinkingStartedAt: number | null;
@@ -113,6 +118,7 @@ export function useCollab(enabled: boolean) {
   /** 高频流式事件先入队，按时间窗合并后再更新 React 状态，避免每个 token 重渲染整页 */
   const pendingGroupChatRef = useRef<Map<string, PendingGroupChatStream>>(new Map());
   const pendingGroupTaskRef = useRef<Map<string, PendingGroupTaskStream>>(new Map());
+  const settledDiscussionRef = useRef(new Set<string>());
   const streamFlushTimerRef = useRef<number | null>(null);
 
   // A slow list response must not roll back a freshly saved or deleted profile.
@@ -219,22 +225,61 @@ export function useCollab(enabled: boolean) {
     setWorkers(list);
   }, []);
 
-  /** 打开群：拉历史消息 + 成员状态 + 任务板（此后实时事件增量维护） */
-  const openGroup = useCallback(async (groupId: string) => {
-    const [msgRes, members, board] = await Promise.all([
-      daemonRpc.request<{ groupId: string; messages: GroupMessageView[] }>("group.messages", { groupId, limit: 300 }),
-      daemonRpc.request<GroupMemberStatus[]>("group.members", { groupId }),
-      daemonRpc.request<GroupBoardTaskView[]>("group.board.list", { groupId })
-    ]);
-    loadedRef.current.add(groupId);
-    setMessages((prev) => ({ ...prev, [groupId]: msgRes.messages }));
-    setStatuses((prev) => ({ ...prev, [groupId]: members }));
-    setBoardTasks((prev) => ({ ...prev, [groupId]: board }));
+  const acceptGroupMessages = useCallback((groupId: string, incoming: GroupMessageView[]) => {
+    if (!incoming.length || !loadedRef.current.has(groupId)) return;
+    setMessages((prev) => {
+      const merged = mergeGroupMessages(prev[groupId], incoming);
+      return merged === prev[groupId] ? prev : { ...prev, [groupId]: merged };
+    });
+    const receipts = new Set(incoming.map(terminalDiscussionKey).filter((key) => key !== undefined));
+    if (!receipts.size) return;
+    const settled = settledDiscussionRef.current;
+    for (const receipt of receipts) settled.add(JSON.stringify([groupId, receipt]));
+    // Bound the reconnect buffer; only recent turns can still have frames in flight.
+    if (settled.size > 1024) settledDiscussionRef.current = new Set([...settled].slice(-1024));
+    for (const [key, queued] of pendingGroupChatRef.current) {
+      const receiptKey = discussionReceiptKey(queued.botId, queued.replyToId);
+      if (queued.groupId === groupId && receiptKey !== undefined && receipts.has(receiptKey)) {
+        pendingGroupChatRef.current.delete(key);
+      }
+    }
+    setStreamingMessages((prev) => {
+      const streams = prev[groupId];
+      if (!streams?.length) return prev;
+      const next = withoutSettledDiscussion(streams, incoming);
+      return next === streams ? prev : { ...prev, [groupId]: next };
+    });
   }, []);
 
+  const refreshGroupMessages = useCallback(async (groupId: string) => {
+    const result = await daemonRpc.request<{ groupId: string; messages: GroupMessageView[] }>("group.messages", { groupId, limit: 300 });
+    if (result.groupId === groupId) acceptGroupMessages(groupId, result.messages);
+    return result.messages;
+  }, [acceptGroupMessages]);
+
+  /** Opening starts live collection before the history RPC completes; neither response can erase the other. */
+  const openGroup = useCallback(async (groupId: string) => {
+    loadedRef.current.add(groupId);
+    const requestedAt = Date.now();
+    await Promise.all([
+      refreshGroupMessages(groupId),
+      daemonRpc.request<GroupMemberStatus[]>("group.members", { groupId }).then((members) => {
+        if (loadedRef.current.has(groupId)) setStatuses((prev) => ({
+          ...prev, [groupId]: reconcileGroupMembers(prev[groupId], members, requestedAt)
+        }));
+      }),
+      daemonRpc.request<GroupBoardTaskView[]>("group.board.list", { groupId }).then((board) => {
+        if (loadedRef.current.has(groupId)) setBoardTasks((prev) => ({ ...prev, [groupId]: board }));
+      })
+    ]);
+  }, [refreshGroupMessages]);
+
   const refreshStatuses = useCallback(async (groupId: string) => {
+    const requestedAt = Date.now();
     const members = await daemonRpc.request<GroupMemberStatus[]>("group.members", { groupId });
-    setStatuses((prev) => ({ ...prev, [groupId]: members }));
+    if (loadedRef.current.has(groupId)) setStatuses((prev) => ({
+      ...prev, [groupId]: reconcileGroupMembers(prev[groupId], members, requestedAt)
+    }));
   }, []);
 
   const refreshBoard = useCallback(async (groupId: string) => {
@@ -467,15 +512,9 @@ export function useCollab(enabled: boolean) {
         for (const id of [...loadedRef.current]) void openGroup(id).catch(() => undefined);
       }
     });
-    // The final stream frame and the subsequent group.message share a message ID.
-    // Apply it in the same batch as stream removal to avoid a missing bubble.
+    // Both final frames and group.message can carry the same persisted message ID.
     const acceptMessage = (groupId: string, message?: GroupMessageView) => {
-      if (!message || message.groupId !== groupId || !Number.isSafeInteger(message.id)) return;
-      setMessages((prev) => {
-        const list = prev[groupId];
-        if (!list || list.some((m) => m.id === message.id)) return prev;
-        return { ...prev, [groupId]: [...list, message] };
-      });
+      if (message?.groupId === groupId && Number.isSafeInteger(message.id)) acceptGroupMessages(groupId, [message]);
     };
     const unsubEvent = daemonRpc.onEvent((ev) => {
       const type = String(ev.type ?? "");
@@ -513,6 +552,9 @@ export function useCollab(enabled: boolean) {
         const replyToId = typeof ev.replyToId === "number" ? ev.replyToId : undefined;
         if (!groupId || !streamId) return;
         if (phase === "done") acceptMessage(groupId, ev.message as GroupMessageView | undefined);
+        const receipt = discussionReceiptKey(botId, replyToId);
+        if (phase !== "done" && phase !== "error" && receipt !== undefined &&
+          settledDiscussionRef.current.has(JSON.stringify([groupId, receipt]))) return;
         const delta = typeof ev.delta === "string" ? ev.delta : undefined;
         queueGroupChatStream(
           pendingGroupChatRef.current,
@@ -595,25 +637,26 @@ export function useCollab(enabled: boolean) {
         });
         return;
       }
-      if (type === "task.finished") {
-        const taskId = String(ev.taskId ?? "");
-        if (!taskId) return;
-        const status = (ev.status as GroupTaskStreamItem["status"]) || "completed";
-        setGroupTaskStreams((prev) => {
-          const cur = prev[taskId];
-          if (!cur) return prev;
-          const now = Date.now();
-          return {
-            ...prev,
-            [taskId]: {
-              ...cur,
-              status,
-              thinkingDurationMs:
-                cur.thinkingDurationMs ??
-                (cur.thinkingStartedAt !== null ? now - cur.thinkingStartedAt : undefined)
-            }
-          };
+      if (type === "task.started") {
+        const taskId = typeof ev.taskId === "string" ? ev.taskId : "";
+        if (taskId) setGroupTaskStreams((prev) => {
+          const current = prev[taskId];
+          if (!current || current.status === "running") return prev;
+          return { ...prev, [taskId]: { taskId, status: "running", thinking: "", thinkingStartedAt: null, output: "", branch: current.branch } };
         });
+        return;
+      }
+      if (type === "task.finished") {
+        const taskId = typeof ev.taskId === "string" ? ev.taskId : "";
+        const status = groupTaskOutcome(ev.status);
+        if (!taskId || !status) return;
+        const now = Date.now();
+        const error = typeof ev.error === "string" ? ev.error : undefined;
+        scheduleGroupStreamFlush(true);
+        setGroupTaskStreams((prev) => ({
+          ...prev,
+          [taskId]: settleGroupTaskStream(prev[taskId], taskId, status, now, error)
+        }));
         return;
       }
       if (type === "group.message") {
@@ -624,16 +667,18 @@ export function useCollab(enabled: boolean) {
       if (type === "group.member_status") {
         const groupId = String(ev.groupId ?? "");
         const botId = String(ev.botId ?? "");
+        const now = Date.now();
         setStatuses((prev) => {
-          const list = prev[groupId];
-          if (!list) return prev;
-          const next: GroupMemberStatus = {
-            botId,
-            taskId: typeof ev.taskId === "string" ? ev.taskId : null,
-            status: ev.status as GroupMemberStatus["status"],
-            updatedAt: Date.now()
-          };
-          return { ...prev, [groupId]: list.map((s) => (s.botId === botId ? next : s)) };
+          if (!loadedRef.current.has(groupId) || !botId) return prev;
+          const list = prev[groupId] ?? [];
+          const taskId = typeof ev.taskId === "string" ? ev.taskId : null;
+          const current = list.find((member) => member.botId === botId);
+          // Text-only discussion reports no task ID. It must not overwrite an independent
+          // job's status; discussion frames maintain the speaking indicator separately.
+          if (!taskId && current?.taskId) return prev;
+          const next: GroupMemberStatus = { botId, taskId, status: ev.status as GroupMemberStatus["status"], updatedAt: now };
+          return { ...prev, [groupId]: list.some((s) => s.botId === botId)
+            ? list.map((s) => (s.botId === botId ? next : s)) : [...list, next] };
         });
         return;
       }
@@ -705,7 +750,7 @@ export function useCollab(enabled: boolean) {
         streamFlushTimerRef.current = null;
       }
     };
-  }, [enabled, refreshBots, refreshAutomations, refreshBotRuns, refreshGroups, refreshWorkers, refreshRuns, openGroup, refreshStatuses, refreshWorkerDetail, refreshRunDetail]);
+  }, [enabled, refreshBots, refreshAutomations, refreshBotRuns, refreshGroups, refreshWorkers, refreshRuns, openGroup, refreshStatuses, refreshWorkerDetail, refreshRunDetail, acceptGroupMessages]);
 
   // ---------- 机器人 ----------
 
@@ -844,13 +889,7 @@ export function useCollab(enabled: boolean) {
       content: string,
       options?: { mode?: "chat" | "task" | "board"; replyToId?: number; skillIds?: string[]; requestId?: string }
     ) => {
-      const result = await daemonRpc.request<{
-        groupId: string;
-        messageId: number;
-        mode?: "chat" | "task" | "board";
-        dispatchUnknown?: boolean;
-        dispatches: { botId: string; botName: string; workerId: string; taskId: string; status: string }[];
-      }>("group.send", {
+      const result = await daemonRpc.request<GroupSendResult>("group.send", {
         groupId,
         content,
         mode: options?.mode ?? "task",
@@ -858,17 +897,17 @@ export function useCollab(enabled: boolean) {
         ...(options?.replyToId ? { replyToId: options.replyToId } : {}),
         ...(options?.skillIds && options.skillIds.length > 0 ? { skillIds: options.skillIds } : {})
       });
-      if (result.dispatchUnknown) {
-        throw new Error("消息已保存，但上次派发结果未知；请先核对群消息或工作区，系统不会自动重复派发。");
-      }
+      // A confirmed send is not a failure just because a UI refresh is still pending.
+      // Recover a missed push event without sending the work a second time.
+      if (result.duplicated || result.dispatchUnknown) void refreshGroupMessages(groupId).catch(() => undefined);
       return result;
     },
-    []
+    [refreshGroupMessages]
   );
 
   /** 任务板：发布（可一次多条）/ 取消 / 删除；Bot 侧认领与汇报由 daemon 工具写入 */
   const createBoardTasks = useCallback(
-    async (groupId: string, tasks: { title: string; instruction: string }[]) => {
+    async (groupId: string, tasks: { title: string; instruction: string; prerequisiteId?: string; assigneeBotId?: string }[]) => {
       const result = await daemonRpc.request<{ tasks: GroupBoardTaskView[] }>("group.board.create", { groupId, tasks });
       await refreshBoard(groupId);
       return result.tasks;

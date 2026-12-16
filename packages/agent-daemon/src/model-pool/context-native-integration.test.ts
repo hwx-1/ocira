@@ -12,6 +12,7 @@ vi.mock("../system/settings.js", () => ({ engineSettings: { get: () => ({ models
 vi.mock("../system/cloud-session.js", () => ({ cloudSession: { status: () => ({ linked: false, cloudUrl: "" }), getCloudUrl: () => "", getAccessToken: async () => undefined } }));
 import { continueTextStream, replaceTextStep } from "./text-continuation.js";
 import { ModelPoolGateway } from "./gateway.js";
+import { TurnTiming } from "./turn-timing.js";
 import { StreamContinuationCapture } from "../orchestrator/stream-continuation.js";
 import type { CoreMessage } from "ai";
 let server: Server | undefined;
@@ -88,6 +89,60 @@ describe("native SDK context flow", () => {
     await chat("second", "r3");
     expect(summaries).toBe(5);
     expect(streams).toBe(5);
+  });
+
+  it.each([3000, 28000])("SDK 内部工具循环每步重算预算，首轮工具 %i 字符只执行一次", async size => {
+    const requests: Array<{ messages: Array<{ role: string; content: string; tool_call_id?: string }> }> = [];
+    server = createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(Buffer.from(chunk));
+      requests.push(JSON.parse(Buffer.concat(chunks).toString()));
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      const emit = (delta: unknown, finish_reason: string | null) => res.write("data: " + JSON.stringify({
+        id: "s", object: "chat.completion.chunk", created: 1, model: "mock", choices: [{ index: 0, delta, finish_reason }]
+      }) + "\n\n");
+      if (requests.length === 1) {
+        emit({ role: "assistant", tool_calls: [{ index: 0, id: "once", type: "function", function: { name: "read", arguments: "{}" } }] }, null);
+        emit({}, "tool_calls");
+      } else {
+        emit({ role: "assistant", content: "完成" }, null);
+        emit({}, "stop");
+      }
+      res.end("data: [DONE]\n\n");
+    });
+    await new Promise<void>(resolve => server!.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as { port: number }).port;
+    const gateway = new ModelPoolGateway();
+    gateway.registerLogicalModel({ id: "sdk", displayName: "SDK", capabilities: ["coding", "tool_use"], contextWindow: 2400, fallbackIds: [] });
+    gateway.registerEndpoint({ endpointId: "sdk", logicalModelId: "sdk", providerType: "openai-compatible",
+      baseUrl: "http://127.0.0.1:" + port + "/v1", actualModelName: "mock", apiKey: "test",
+      weight: 1, enabled: true, circuitOpenUntil: 0, consecutiveFailures: 0 });
+    const execute = vi.fn(async () => ({ stdout: "a".repeat(size), exitCode: 7, success: false }));
+    const detail = "附录材料".repeat(260);
+    const trace = new TurnTiming();
+    let output = "";
+    await trace.run(async () => {
+      const stream = gateway.streamWithFallback({
+        traceId: "t", expertId: "e", endpointId: "sdk", preferredModelId: "sdk", strict: true,
+        system: "角色", prompt: "检查", groupHandoff: { core: "工作约定", details: [detail] },
+        tools: { read: { parameters: z.object({}), execute } }, maxSteps: 3
+      });
+      for await (const part of stream.fullStream) {
+        if (part.type === "error") throw part.error;
+        if (part.type === "text-delta") output += part.textDelta;
+      }
+    });
+    expect(output).toBe("完成");
+    expect(execute).toHaveBeenCalledOnce();
+    expect(requests).toHaveLength(2);
+    expect(requests[0].messages[0].content).toContain(detail);
+    expect(requests[1].messages[0].content).toBe("角色\n\n工作约定");
+    expect(requests[1].messages.at(-1)).toMatchObject({ role: "tool", tool_call_id: "once" });
+    const receipt = JSON.parse(requests[1].messages.at(-1)!.content);
+    expect(receipt).toMatchObject({ exitCode: 7, success: false });
+    if (size === 3000) expect(receipt.stdout).toBe("a".repeat(size));
+    else expect(receipt.truncated).toBe(true);
+    expect(trace.snapshot()).toMatchObject({ contextOmittedDetails: 1, contextCompactions: Number(size > 3000), summaries: 0 });
   });
 
   it("中断重连后只把权威答复传给续写请求，不混入废弃素材和思考内容", async () => {

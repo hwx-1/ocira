@@ -1,3 +1,4 @@
+import { redactProviderText } from "../model-provider-runtime/protocol.js";
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import fs from "node:fs";
 import { createServer, type Server } from "node:http";
@@ -48,7 +49,7 @@ import {
   type WorkerWaitResult
 } from "@myagent/protocol-sdk";
 import {
-  editGroupHandoff, readGroupHandoff, groupHandoffSnapshot, publicGroupSource, recentGroupDialogue, groupSourceDetail, groupWorkerScope
+  editGroupHandoff, readGroupHandoff, groupHandoffSnapshot, groupReferenceDetails, publicGroupSource, recentGroupDialogue, groupSourceDetail, groupWorkerScope
 } from "../system/group-handoff.js";
 import { NamedAgentRuntime, namedAgentOwner } from "./named-agent-runtime.js";
 import { AuthRpcError, authService } from "../auth/service.js";
@@ -149,7 +150,8 @@ import { buildMemoryContext } from "../system/memory-context.js";
 import { isBotCreatedKickoff } from "@myagent/protocol-sdk";
 import {
   appendBotMemory,
-  buildBotGroupContext,
+  composeBotTaskInput,
+  loadGroupBotRole,
   buildBotPackageBundle,
   defaultBotDirectory,
   deleteBotMemoryTopic,
@@ -683,8 +685,11 @@ export class DaemonControlHub {
       prepareExecution: async ({ taskId }) => {
         const task = daemonDb.getTask(taskId);
         if (!task) return;
+        if (task.groupId && task.botId && !task.untrustedEvent && !groupWorkerScope(task)) {
+          throw new Error("审批期间群聊成员或工作区已变化，已停止执行。");
+        }
         // 任务板模式：把最新任务板快照与认领规则注入每个执行节点，避免主控拆解时丢掉「先认领再执行」
-        const boardPrefix = task.groupId && groupWorkerScope(task) && this.isGroupBoardTask(taskId) ? buildGroupBoardPrompt(task.groupId) : "";
+        const boardPrefix = task.groupId && groupWorkerScope(task) && this.isGroupBoardTask(taskId) ? buildGroupBoardPrompt(task.groupId, task.botId ?? undefined) : "";
         if (task.isolation !== "worktree" || task.worktreePath) {
           return boardPrefix ? { promptPrefix: boardPrefix } : undefined;
         }
@@ -1327,7 +1332,7 @@ export class DaemonControlHub {
       post("progress", "已进入执行队列，等待空闲槽位", { status: "queued" });
     } else if (type === "task.started") {
       setStatus("running");
-      post("progress", "开始执行任务", { status: "running" });
+      post("progress", "开始执行任务", { status: "running", kind: "task_started" });
     } else if (type === "dag.plan_created") {
       const plan = (event.plan ?? {}) as {
         goalSummary?: string;
@@ -1416,16 +1421,25 @@ export class DaemonControlHub {
         result,
         ...(errText ? { error: errText } : {})
       });
-      // Bot 未显式结算任务板条目时，按任务终态兜底回写，保证「认领 → 汇报 → 结算」闭环不悬挂
+      // A model submission is provisional. Only the actual worker terminal event,
+      // after any worktree commit and verification, can release downstream work.
       const boardTask = daemonDb.findGroupBoardTaskByTaskId(taskId);
-      if (boardTask && boardTask.status === "claimed") {
+      if (boardTask && (boardTask.status === "claimed" || boardTask.status === "submitted")) {
+        const output = boardTask.output || result;
+        const success = status === "completed" && Boolean(output?.trim());
         const settled = daemonDb.finishGroupBoardTask(
-          boardTask.id,
-          status === "completed" ? "completed" : "failed",
-          result ?? null,
-          status === "completed" ? null : label
+          boardTask.id, success ? "completed" : status === "cancelled" ? "cancelled" : "failed",
+          success ? output : null, success ? null : status === "completed" ? "没有可交接的产出" : (errText?.slice(0, 600) || label)
         );
-        if (settled) this.emitBoardUpdated(settled);
+        if (settled) {
+          this.emitBoardUpdated(settled);
+          this.appendGroupBoardMessage({
+            groupId, sender: "bot", botId, taskId,
+            content: `${success ? "完成任务" : "任务未完成"}：${settled.title}`,
+            meta: { boardTaskId: settled.id, boardAction: settled.status, boardTitle: settled.title,
+              result: settled.output, error: settled.error }
+          });
+        }
       }
       // 认领接续：任务结算后该成员转为空闲，重新评估任务板上剩余的待认领任务
       this.scheduleBoardAutoDispatch(groupId, "board_task_settled");
@@ -1488,6 +1502,8 @@ export class DaemonControlHub {
       instruction: row.instruction,
       publisher: row.publisher,
       status: row.status,
+      prerequisiteId: row.prerequisiteId,
+      assigneeBotId: row.assigneeBotId,
       claimedByBotId: row.claimedByBotId,
       taskId: row.taskId,
       progress: row.progress,
@@ -1500,7 +1516,18 @@ export class DaemonControlHub {
   }
 
   private emitBoardUpdated(task: GroupBoardTaskRow) {
-    this.emit({ type: "group.board.updated", groupId: task.groupId, task: this.boardTaskView(task) });
+    const { groupId } = task;
+    this.emit({ type: "group.board.updated", groupId, task: this.boardTaskView(task) });
+    if (["completed", "failed", "cancelled"].includes(task.status)) {
+      for (const child of daemonDb.resolveGroupBoardDependencies(groupId)) {
+        this.emit({ type: "group.board.updated", groupId, task: this.boardTaskView(child) });
+        this.appendGroupBoardMessage({
+          groupId, sender: "system", botId: null, taskId: null,
+          content: child.error ? `${child.title}：${child.error}` : `前置任务已完成，等待认领：${child.title}`,
+          meta: { boardTaskId: child.id, boardTitle: child.title, boardAction: child.status === "open" ? "published" : "failed" }
+        });
+      }
+    }
   }
 
   /** 成员状态事实来源：最近一次群派发任务的状态 + 挂起审批 */
@@ -1998,7 +2025,7 @@ export class DaemonControlHub {
   }) {
     this.keepAwake.acquire();
     try {
-      const groupCtx = buildBotGroupContext(options.groupId, options.projectPath, false);
+      const references = groupReferenceDetails(options.groupId, options.projectPath, options.replyToId);
       const userPrompt = [options.replyQuote, options.userContent].filter(Boolean).join("\n\n");
       const groupNames = new Map(daemonDb.listBots().map((bot) => [bot.id, bot.name]));
       const snapshot = groupHandoffSnapshot(options.groupId, options.replyToId);
@@ -2046,13 +2073,10 @@ export class DaemonControlHub {
           try {
             const roleDirective = `【并发群聊分工提醒】你是群内成员「${freshBot.name}」。请严格基于你的身份与职责视角并发作答，聚焦你最擅长的部分，不要机械复读其他成员的视角。`;
             const saveAssets = Boolean(options.projectPath) && canSaveChatAssets(engineSettings.get().sandbox);
+            const role = loadGroupBotRole(freshBot);
             const system = [
-              loadBotPrompt(freshBot, {
-                projectPath: options.projectPath,
-                memoryQuery: options.userContent,
-                projectMemoryOnly: true,
-                groupContext: groupCtx
-              }),
+              role.system,
+              buildMemoryContext(options.projectPath, freshBot.id, options.userContent, { projectOnly: true }),
               roleDirective,
               options.skillsPrompt,
               GROUP_CHAT_SYSTEM_PROMPT,
@@ -2067,7 +2091,7 @@ export class DaemonControlHub {
             const startStream = (continuationMessages: CoreMessage[]) => modelPool.streamWithFallback({
               traceId: `grpchat_${randomUUID().slice(0, 8)}`,
               contextOwner: ["group", options.groupId, freshBot.id],
-              groupHandoff,
+              groupHandoff: { ...groupHandoff, details: [...role.details, ...references] },
               expertId: freshBot.expert_id ?? DEFAULT_GENERAL_EXPERT_ID,
               tier: freshBot.preferred_model_id ? undefined : "fast",
               ...modelPool.selectBotModel(freshBot.preferred_model_id, freshBot.reasoning_effort),
@@ -3772,20 +3796,17 @@ export class DaemonControlHub {
           } else if (method === "group.board.create") {
             const groupId = String(params.groupId || "");
             if (!daemonDb.getGroup(groupId)) throw new Error("群聊不存在");
-            const items = Array.isArray(params.tasks) ? params.tasks : [params];
-            const created: GroupBoardTaskView[] = [];
-            for (const item of items) {
-              const record = (item ?? {}) as Record<string, unknown>;
-              const title = String(record.title ?? "").trim();
-              const instruction = String(record.instruction ?? "").trim();
-              if (!title || !instruction) throw new Error("任务标题与指令不能为空");
-              const task = daemonDb.createGroupBoardTask({
-                id: `bt_${randomUUID().slice(0, 8)}`,
-                groupId,
-                title: title.slice(0, 120),
-                instruction: instruction.slice(0, 8000),
-                publisher: "user"
-              });
+            const items = z.array(z.object({
+              title: z.string().trim().min(1).max(120),
+              instruction: z.string().trim().min(1).max(8000),
+              prerequisiteId: z.string().trim().min(1).max(128).optional(),
+              assigneeBotId: z.string().trim().min(1).max(128).optional()
+            })).min(1).max(100).parse(Array.isArray(params.tasks) ? params.tasks : [params]);
+            // Validate and insert the entire batch before publishing any events.
+            const created = daemonDb.db.transaction(() => items.map(item => daemonDb.createGroupBoardTask({
+              ...item, id: `bt_${randomUUID().slice(0, 8)}`, groupId, publisher: "user"
+            })))();
+            for (const task of created) {
               this.appendGroupBoardMessage({
                 groupId,
                 sender: "system",
@@ -3795,9 +3816,8 @@ export class DaemonControlHub {
                 meta: { boardTaskId: task.id, boardAction: "published", boardTitle: task.title }
               });
               this.emitBoardUpdated(task);
-              created.push(this.boardTaskView(task));
             }
-            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { tasks: created } }));
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { tasks: created.map(task => this.boardTaskView(task)) } }));
           } else if (method === "group.board.cancel") {
             const boardTaskId = String(params.boardTaskId || "");
             const existing = daemonDb.getGroupBoardTask(boardTaskId);
@@ -3822,6 +3842,7 @@ export class DaemonControlHub {
             const existing = daemonDb.getGroupBoardTask(boardTaskId);
             if (!existing) throw new Error("任务不存在");
             const deleted = daemonDb.deleteGroupBoardTask(boardTaskId);
+            if (!deleted) throw new Error("任务尚未结束或仍有后续任务依赖它，暂不能删除");
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { deleted, groupId: existing.groupId, boardTaskId } }));
           } else if (method === "group.send") {
             const groupId = String(params.groupId || "");
@@ -3854,22 +3875,19 @@ export class DaemonControlHub {
               .map((id) => daemonDb.getBot(id))
               .filter((b): b is BotRow => Boolean(b));
             if (bots.length === 0) throw new Error("群聊不存在可派发的成员，请先添加 Bot");
-            const openCount = mode === "board"
-              ? daemonDb.listGroupBoardTasks(groupId).filter((task) => task.status === "open").length
-              : 0;
-            if (mode === "board" && openCount === 0) {
-              throw new Error("没有待认领任务；已有任务可能正在执行或等待审批");
+            const boardItems = mode === "board" ? daemonDb.listGroupBoardTasks(groupId) : undefined;
+            if (boardItems && !boardItems.some(item => item.status === "open")) {
+              throw new Error("没有待认领任务；请检查前置任务、审批或执行状态");
             }
-            const boardSlots = mode === "board"
-              ? Math.min(MAX_BOARD_AUTO_DISPATCH_BOTS, openCount - this.boardClaimingBotIds(groupId).size)
-              : undefined;
             const targets = routeGroupTargets(bots, content, mode, {
               replyBotId: replyTarget?.botId ?? undefined,
-              boardSlots,
-              busyIds: mode === "board" ? this.busyGroupBotIds(groupId) : undefined
+              boardSlots: MAX_BOARD_AUTO_DISPATCH_BOTS,
+              boardItems,
+              claimingIds: boardItems ? this.boardClaimingBotIds(groupId) : undefined,
+              busyIds: boardItems ? this.busyGroupBotIds(groupId) : undefined
             });
             if (targets.length === 0) throw new Error(mode === "board"
-              ? "待认领任务已有 Bot 处理，或指定 Bot 正在忙"
+              ? "任务已有成员在处理，或指定成员不在群内、已暂停或正在忙"
               : "这条消息的 Bot 已暂停，请先启用");
 
             const replyAuthor = replyTarget
@@ -3932,26 +3950,26 @@ export class DaemonControlHub {
                 content,
                 mode,
                 targets,
-                members: bots,
                 sourceMessageId: userMsg.id,
                 skillPrompt: summonedSkills.prompt,
                 quoteBlock: replyTarget && replySnippet ? `【用户引用了 ${replyAuthor} 的消息】\n${replySnippet}` : ""
               });
               const activeDispatches = dispatches.filter((d) => Boolean(d.taskId));
-              if (activeDispatches.length > 0) {
+              if (dispatches.length > 0) {
                 const batchMsg = daemonDb.appendGroupMessage({
                   groupId,
                   sender: "system",
                   botId: null,
                   kind: "text",
-                  content: `已创建 ${activeDispatches.length} 个群聊并发任务会话`,
+                  content: `已创建 ${activeDispatches.length} 个群聊并发任务会话`
+                    + (dispatches.length === activeDispatches.length ? "" : `，${dispatches.length - activeDispatches.length} 个未能派发`),
                   taskId: null,
                   meta: {
                     taskSessionBatch: true,
                     mode,
                     prompt: content,
                     replyToId: userMsg.id,
-                    dispatches: activeDispatches
+                    dispatches
                   }
                 });
                 this.emit({ type: "group.message", groupId, message: batchMsg });
@@ -5576,7 +5594,7 @@ export class DaemonControlHub {
             this.finishTask(taskId, "cancelled");
           } else {
             console.error(`[Daemon] 任务 ${taskId} 异常: ${String(err)}`);
-            this.finishTask(taskId, "failed");
+            this.finishTask(taskId, "failed", redactProviderText(err instanceof Error ? err.message : String(err)).slice(0, 600));
           }
         })
         .finally(() => {
@@ -5906,7 +5924,7 @@ export class DaemonControlHub {
     });
   }
 
-  private finishTask(taskId: string, status: "completed" | "failed" | "cancelled" | "waiting_input") {
+  private finishTask(taskId: string, status: "completed" | "failed" | "cancelled" | "waiting_input", failureReason?: string) {
     // post-task 钩子（设置页「钩子」）：只记录结果，不改变任务终态
     const task = daemonDb.getTask(taskId);
     const active = this.activeTasks.get(taskId);
@@ -5939,7 +5957,8 @@ export class DaemonControlHub {
       return status;
     }
     const input = status === "waiting_input" && active?.input?.round === task?.round ? active?.input : undefined;
-    this.broadcast({ type: "task.finished", taskId, status, ...(input && { input }), ...(commitError && { error: commitError }) });
+    const error = commitError ?? (status === "failed" ? failureReason : undefined);
+    this.broadcast({ type: "task.finished", taskId, status, ...(input && { input }), ...(error && { error }) });
     if (status === "waiting_input") return status;
     if (engineSettings.get().notifications.onTaskComplete && status !== "cancelled" && !this.hasOnlineClients()) {
       // 上一行已排除 cancelled，这里只会是 completed 或 failed。
@@ -6125,42 +6144,23 @@ export class DaemonControlHub {
     mode: "task" | "board";
     /** 本次要派发的 Bot（手动派发=命中 @ 的已启用成员；自动认领=当前空闲成员） */
     targets: BotRow[];
-    /** 群内全体成员，用于拼身份隔离提示（缺省同 targets） */
-    members?: BotRow[];
     sourceMessageId?: number;
     skillPrompt?: string;
     quoteBlock?: string;
-  }): { botId: string; botName: string; workerId: string; taskId: string; status: string }[] {
+  }): GroupSendResult["dispatches"] {
     const { groupId, projectPath, content, mode, targets } = params;
-    const members = params.members ?? targets;
-    // Optional history travels separately through the actual model route. Do not persist it in user instructions.
-    const groupCtx = buildBotGroupContext(groupId, projectPath, false, params.sourceMessageId);
     const quoteBlock = params.quoteBlock ?? "";
     const skillPrompt = params.skillPrompt ?? "";
     // Daemon-owned round metadata opens board tools. prepareExecution provides the one
     // fresh board snapshot to executors after planning/approval, not stale copies.
     const boardBlock = mode === "board" ? `${GROUP_BOARD_PROMPT_MARK} 先认领一条可执行任务，再按任务指令推进。` : "";
-    const peerNames = members
-      .map((b) => `${b.name}${b.persona ? `（${b.persona.split("\n")[0].slice(0, 40)}）` : ""}`)
-      .join("、");
-    const dispatches: { botId: string; botName: string; workerId: string; taskId: string; status: string }[] = [];
+    // Do not persist the role, project tree or history in task_rounds.
+    // The planner/executor resolve them once per turn, after group authorization.
+    const effectivePrompt = [composeBotTaskInput({ instruction: content }), skillPrompt, quoteBlock, boardBlock]
+      .filter(Boolean).join("\n\n");
+    const dispatches: GroupSendResult["dispatches"] = [];
     for (const bot of targets) {
       try {
-        const roleIsolationDirective = [
-          `【群聊独立沙箱协作指令 — 你的专属身份：${bot.name}】`,
-          `群内成员共有：${peerNames}。`,
-          `你当前运行在专属的独立 Git worktree 沙箱中，可直接读写代码和运行校验命令。`,
-          `1. 你只能以「${bot.name}」的身份和职责范围执行任务，严禁越俎代庖去重复其他成员的工作。`,
-          `2. 严格依据【当前项目工作区概览】和【群聊上下文】中的真实目录、文件与接口契约直接修改代码并运行验证；调用 fs.searchCode 时请将子目录传给 dir 参数（不要把子目录传给 root）。`,
-          `3. 最终回复将直接展示在群聊中作为「总结答案」，请用清晰的 Markdown 精简总结：① 完成的核心改动与结论；② 修改的文件路径列表；③ 测试/类型检查结果与衔接说明。不要把冗长终端日志粘贴在最终总结里。`
-        ].join("\n");
-        const effectivePrompt = [
-          loadBotPrompt(bot, { projectPath, groupContext: groupCtx, instruction: content, includeMemory: false }),
-          roleIsolationDirective,
-          skillPrompt,
-          quoteBlock,
-          boardBlock
-        ].filter(Boolean).join("\n\n");
         // 每个 bot 一个 worker：强制独立 worktree（不共享、不落主工作区），首条指令即第 1 轮
         const dispatched = this.createWorkerAndLaunch({
           groupId,
@@ -6176,19 +6176,22 @@ export class DaemonControlHub {
           requirePlanApproval: bot.approval_mode === "manual"
         });
         dispatches.push({ botId: bot.id, botName: bot.name, workerId: dispatched.workerId, taskId: dispatched.taskId, status: dispatched.status });
-      } catch (err) {
+      } catch {
         // 单个机器人派发失败不阻断其他成员：失败原因作为系统消息落群
+        // A thrown provider error can contain credentials or local paths.
+        // Publish only a safe actionable status; keep it in the batch on replay.
+        const error = "未能创建任务，请检查成员配置和项目目录后重试。";
         const message = daemonDb.appendGroupMessage({
           groupId,
           sender: "system",
           botId: bot.id,
           kind: "text",
-          content: `派发 ${bot.name} 失败：${err instanceof Error ? err.message : String(err)}`,
+          content: `派发 ${bot.name} 失败：${error}`,
           taskId: null,
-          meta: { error: err instanceof Error ? err.message : String(err) }
+          meta: { error }
         });
         this.emit({ type: "group.message", groupId, message });
-        dispatches.push({ botId: bot.id, botName: bot.name, workerId: "", taskId: "", status: "failed" });
+        dispatches.push({ botId: bot.id, botName: bot.name, workerId: "", taskId: "", status: "failed", error });
       }
     }
     return dispatches;
@@ -6258,15 +6261,12 @@ export class DaemonControlHub {
       .listGroupMembers(groupId)
       .map((id) => daemonDb.getBot(id))
       .filter((bot): bot is BotRow => Boolean(bot));
-    const enabled = members.filter((bot) => bot.enabled);
-    if (enabled.length === 0) return 0;
-    const busy = this.busyGroupBotIds(groupId);
-    const idle = enabled.filter((bot) => !busy.has(bot.id));
-    // 已经在「认领中」（跑着任务板任务但还没绑定条目）的成员视为已覆盖一部分待认领任务，
-    // 避免同一批任务在结算前被重复派发多个人。
-    const claiming = this.boardClaimingBotIds(groupId);
-    const uncovered = openTasks.length - claiming.size;
-    if (idle.length === 0 || uncovered <= 0) return 0;
+    const targets = routeGroupTargets(members, "", "board", {
+      boardSlots: MAX_BOARD_AUTO_DISPATCH_BOTS,
+      boardItems: openTasks, busyIds: this.busyGroupBotIds(groupId),
+      claimingIds: this.boardClaimingBotIds(groupId)
+    });
+    if (!targets.length) return 0;
 
     const signature = openTasks.map((task) => task.id).sort().join(",");
     const state = this.boardAutoDispatchState.get(groupId);
@@ -6288,8 +6288,6 @@ export class DaemonControlHub {
       return 0;
     }
 
-    const targets = idle.slice(0, Math.min(uncovered, idle.length, MAX_BOARD_AUTO_DISPATCH_BOTS));
-    if (targets.length === 0) return 0;
     this.boardAutoDispatchState.set(groupId, { signature, attempts: attempts + 1 });
 
     const dispatches = this.dispatchGroupWork({
@@ -6297,8 +6295,7 @@ export class DaemonControlHub {
       projectPath: group.project_path,
       content: BOARD_AUTO_CLAIM_PROMPT,
       mode: "board",
-      targets,
-      members
+      targets
     });
     const active = dispatches.filter((dispatched) => Boolean(dispatched.taskId));
     const message = daemonDb.appendGroupMessage({
@@ -6330,6 +6327,7 @@ export class DaemonControlHub {
   /** daemon 启动恢复：任务板上仍有待认领任务时补一次自动派发（覆盖重启前已发布、重启后无人认领的情况） */
   private sweepGroupBoardAutoDispatch() {
     for (const group of daemonDb.listGroups()) {
+      for (const task of daemonDb.recoverGroupBoardClaims(group.id)) this.emitBoardUpdated(task);
       const hasOpen = daemonDb.listGroupBoardTasks(group.id).some((task) => task.status === "open");
       if (hasOpen) this.scheduleBoardAutoDispatch(group.id, "startup", 300);
     }

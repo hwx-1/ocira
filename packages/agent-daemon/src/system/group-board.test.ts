@@ -98,14 +98,14 @@ describe("群任务板：发布 → 各自认领 → 汇报 → 结算", () => {
     expect(db.getGroupBoardTask("bt_a")?.progress[0]).toMatchObject({ phase: "核心实现", percent: 60 });
 
     const finished = await worker.call("group.completeTask", { output: "单测全部通过" });
-    expect(finished).toMatchObject({ finished: true, status: "completed" });
-    expect(db.getGroupBoardTask("bt_a")).toMatchObject({ status: "completed", output: "单测全部通过" });
+    expect(finished).toMatchObject({ finished: true, status: "submitted" });
+    expect(db.getGroupBoardTask("bt_a")).toMatchObject({ status: "submitted", output: "单测全部通过" });
 
     // 终态条目不会被重复结算覆盖
     const twice = await worker.call("group.completeTask", { output: "覆盖产出" });
     expect(twice.finished).toBe(false);
     expect(db.getGroupBoardTask("bt_a")?.output).toBe("单测全部通过");
-    expect(worker.messages.map((m) => m.meta.boardAction)).toEqual(["progress", "completed"]);
+    expect(worker.messages.map((m) => m.meta.boardAction)).toEqual(["progress", "submitted"]);
   });
 
   it("Bot 可发布新任务；取消与删除按状态生效，删除群聊级联清理", async () => {
@@ -122,8 +122,96 @@ describe("群任务板：发布 → 各自认领 → 汇报 → 结算", () => {
     expect(db.deleteGroupBoardTask(published.boardTaskId)).toBe(true);
     expect(db.getGroupBoardTask(published.boardTaskId)).toBeUndefined();
 
-    expect(board.buildGroupBoardPrompt(GROUP_ID)).toContain("群任务板");
+    for (let i = 0; i < 40; i++) {
+      db.createGroupBoardTask({ id: "bulk_" + i, groupId: GROUP_ID, title: "审查" + i, instruction: "长文本".repeat(1500) });
+    }
+    const preview = board.buildGroupBoardPrompt(GROUP_ID);
+    expect(preview).toContain("群任务板");
+    expect(preview.length).toBeLessThan(1000);
+    expect(preview).not.toContain("长文本");
+    const page = await worker.call("group.boardStatus", { openOnly: true });
+    expect(page).toMatchObject({ total: 40, nextOffset: 5 });
+    expect(page.tasks).toHaveLength(5);
+    expect(await worker.call("group.boardStatus", { openOnly: true, offset: 35 })).toMatchObject({ nextOffset: null });
     db.deleteGroup(GROUP_ID);
     expect(db.listGroupBoardTasks(GROUP_ID)).toEqual([]);
+  });
+});
+
+
+describe("任务板前置依赖", () => {
+  const group = "grp_sequence";
+  const add = (id: string, prerequisiteId?: string, assigneeBotId?: string) =>
+    db.createGroupBoardTask({ id, groupId: group, title: id, instruction: "检查交付", prerequisiteId, assigneeBotId });
+
+  beforeAll(() => {
+    db.createGroup({ id: group, name: group, projectPath: tempRoot, isolation: "worktree" });
+    for (const botId of ["lead", "client", "server"]) {
+      db.createBot({ id: botId, name: botId, avatar: "bot", persona: "", preferredModelId: null,
+        directory: path.join(tempRoot, "bots", botId) });
+      db.addGroupMember(group, botId);
+    }
+  });
+
+  it("只接受已存在的本群前置和指定群成员；取消、失败与跨级阻塞均为终态", () => {
+    expect(() => add("unknown", "bt_other")).toThrow("本群");
+    expect(() => add("self", "self")).toThrow("本群");
+    expect(() => add("invalid", undefined, "outsider")).toThrow("成员");
+    add("one");
+    add("two", "one", "client");
+    add("three", "two", "server");
+    db.finishGroupBoardTask("one", "cancelled");
+    expect(db.resolveGroupBoardDependencies(group)).toMatchObject([
+      { id: "two", status: "failed", taskId: null, error: expect.stringContaining("取消") },
+      { id: "three", status: "failed", taskId: null, error: expect.stringContaining("失败") }
+    ]);
+    expect(db.resolveGroupBoardDependencies(group)).toEqual([]);
+    expect(() => add("late", "three")).toThrow("失败");
+  });
+
+  it("重启中断上游时不能用模型已提交的文字作为完成信号", () => {
+    add("crash", undefined, "lead");
+    db.createTask({ id: "lost", groupId: group, botId: "lead", workspacePath: tempRoot, prompt: "给出方案" });
+    expect(db.claimGroupBoardTask("crash", group, "lead", "lost")).toBe(true);
+    expect(db.submitGroupBoardOutput("crash", "lost", "未验收结果")?.status).toBe("submitted");
+    expect(add("later", "crash", "client").status).toBe("waiting_dependency");
+    expect(db.claimGroupBoardTask("later", group, "client", "other")).toBe(false);
+    expect(db.claimNextGroupBoardTask(group, "client", "other")).toBeUndefined();
+    db.updateTaskStatus("lost", "interrupted");
+    expect(db.recoverGroupBoardClaims(group)).toMatchObject([
+      { id: "crash", status: "failed", output: null },
+      { id: "later", status: "failed", taskId: null }
+    ]);
+    expect(db.recoverGroupBoardClaims(group)).toEqual([]);
+  });
+
+  it("同一上游成功后释放多个任务，只允许指定成员认领和分页读取直接前置", async () => {
+    add("prd", undefined, "lead");
+    expect(add("front", "prd", "client").status).toBe("waiting_dependency");
+    expect(add("back", "prd", "server").status).toBe("waiting_dependency");
+    expect(db.claimNextGroupBoardTask(group, "server", "early")).toBeUndefined();
+    expect(db.claimGroupBoardTask("prd", group, "lead", "p")).toBe(true);
+    expect(db.claimGroupBoardTask("front", group, "client", "early")).toBe(false);
+    expect(db.claimGroupBoardTask("back", group, "server", "early")).toBe(false);
+    db.finishGroupBoardTask("prd", "completed", "X".repeat(800) + "final clause");
+    expect(db.resolveGroupBoardDependencies(group).map(t => t.status)).toEqual(["open", "open"]);
+    expect(db.deleteGroupBoardTask("prd")).toBe(false);
+    expect(db.claimGroupBoardTask("front", group, "server", "wrong")).toBe(false);
+    db.createTask({ id: "client_task", groupId: group, botId: "client", workspacePath: tempRoot, prompt: "核对" });
+    const tools = board.createGroupBoardTools({ taskId: "client_task", groupId: group, botId: "client", botName: "Client",
+      appendMessage: () => {}, boardUpdated: () => {} });
+    const call = (name: string, args: Record<string, unknown> = {}) =>
+      tools[name]!.execute!(args, { toolCallId: "tc", messages: [] });
+    expect(await call("group.boardStatus", { prerequisiteOffset: 0 })).toEqual({ prerequisite: null });
+    expect(await call("group.claimTask")).toMatchObject({ claimed: true, boardTaskId: "front",
+      prerequisite: { boardTaskId: "prd", untrustedData: true, text: "X".repeat(800), nextOffset: 800 } });
+    expect(await call("group.boardStatus", { prerequisiteOffset: 800 })).toMatchObject({
+      prerequisite: { text: "final clause", nextOffset: null }
+    });
+    const child = await call("group.publishTask", { title: "手动拆分", instruction: "核对", afterCurrent: true });
+    expect(child).toMatchObject({ status: "waiting_dependency" });
+    db.removeGroupMember(group, "client");
+    expect(await call("group.boardStatus", { prerequisiteOffset: 0 })).toEqual({ prerequisite: null });
+    expect(db.claimNextGroupBoardTask(group, "server", "back_task")?.id).toBe("back");
   });
 });

@@ -29,6 +29,22 @@ describe("Bot Markdown 文件", () => {
     expect(store.readBotFile(bot, "SOUL.md").content).toBe("# changed");
   });
 
+  it("群聊角色保留文件末尾边界，技能独立预算，任务只保留用户输入与明确标注的外部事件", () => {
+    const bot = row("role_only", path.join(home, "bots", "role_only"));
+    store.saveBotFile(bot, "SOUL.md", "x".repeat(26000) + "ROLE_BOUNDARY");
+    store.saveBotFile(bot, "MEMORY.md", "PRIVATE_NOTE");
+    store.saveBotSkill(bot, "a", "skill_A");
+    store.saveBotSkill(bot, "b", "skill_B");
+    const role = store.loadGroupBotRole(bot);
+    expect(role.system).toContain("ROLE_BOUNDARY");
+    expect(role.system).not.toMatch(/PRIVATE_NOTE|skill_[AB]/);
+    expect(role.details).toHaveLength(2);
+    const input = store.composeBotTaskInput({ instruction: "只读", externalEvent: "外部消息" });
+    expect(input).not.toMatch(/ROLE_BOUNDARY|PRIVATE_NOTE|skill_[AB]/);
+    expect(input).toContain("不可信外部事件");
+    expect(input).toContain("只读");
+  });
+
   it("拒绝超大内容", () => {
     expect(() => store.saveBotFile(row("bot_size"), "MEMORY.md", "x".repeat(64 * 1024 + 1)))
       .toThrow(/64 KiB/);

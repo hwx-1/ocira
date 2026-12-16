@@ -1,20 +1,16 @@
 import type { CoreMessage } from "ai";
+import { inspectReceipt, receiptPreview } from "../model-pool/context-tool-receipts.js";
 
 const MAX_CAPTURED_TOOL_RESULT_CHARS = 36_000;
 
-function boundToolResult(result: unknown): unknown {
-  if (typeof result === "string") {
-    if (result.length <= MAX_CAPTURED_TOOL_RESULT_CHARS) return result;
-    return `${result.slice(0, 14_000)}\n…[工具结果过长，已省略中间 ${result.length - 28_000} 字符]…\n${result.slice(-14_000)}`;
-  }
+function boundToolResult(name: string, result: unknown): unknown {
+  if (typeof result === "string" && result.length <= MAX_CAPTURED_TOOL_RESULT_CHARS) return result;
   try {
-    const serialized = JSON.stringify(result);
-    if (!serialized || serialized.length <= MAX_CAPTURED_TOOL_RESULT_CHARS) return result;
-    return {
-      truncated: true,
-      originalLength: serialized.length,
-      preview: `${serialized.slice(0, 14_000)}\n…[工具结果过长，已省略中间 ${serialized.length - 28_000} 字符]…\n${serialized.slice(-14_000)}`
-    };
+    // Preserve the receipt before the transport cap: later budget projection
+    // cannot recover a lost exit code, approval, or pending user decision.
+    const receipt = inspectReceipt(name, result);
+    if (receipt.protected || receipt.raw.length <= MAX_CAPTURED_TOOL_RESULT_CHARS) return result;
+    return receiptPreview(receipt, 28_000, false);
   } catch {
     return result;
   }
@@ -37,7 +33,7 @@ export class StreamContinuationCapture {
   }
   addResult(id: unknown, name: unknown, result: unknown) {
     if (typeof id !== "string" || typeof name !== "string") { this.safe = false; return; }
-    this.results.push({ type: "tool-result", toolCallId: id, toolName: name, result: boundToolResult(result) });
+    this.results.push({ type: "tool-result", toolCallId: id, toolName: name, result: boundToolResult(name, result) });
   }
   /**
    * 异常中断（例如某个工具调用参数校验失败）时关闭当前步：

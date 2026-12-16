@@ -28,6 +28,23 @@ describe("group message routing", () => {
     expect(routeGroupTargets(bots, "team@all.example", "chat")).toHaveLength(1);
   });
 
+  it("reserves directed board work and never runs waiting or unavailable assignees", () => {
+    const items = [
+      { status: "open", assigneeBotId: "review2" },
+      { status: "waiting_dependency", assigneeBotId: "lead" },
+      { status: "open", assigneeBotId: "disabled" }
+    ];
+    const route = (boardItems: typeof items, claimingIds = new Set<string>()) =>
+      routeGroupTargets(bots, "@all", "board", { boardItems, claimingIds, boardSlots: 4 }).map(b => b.id);
+    expect(route(items)).toEqual(["review2"]);
+    expect(route(items, new Set(["review2"]))).toEqual([]);
+    const mixed = [...items, { status: "open", assigneeBotId: "" }];
+    expect(route(mixed)).toEqual(["review2", "lead"]);
+    expect(route(mixed, new Set(["lead"]))).toEqual(["review2"]);
+    expect(route(mixed, new Set(["review2"]))).toEqual(["lead"]);
+    expect(routeGroupTargets(bots, "@领队 认领", "board", { boardItems: items, boardSlots: 8 })).toEqual([]);
+  });
+
   it("only picks as many idle workers as there are uncovered board items", () => {
     expect(routeGroupTargets(bots, "@all 认领", "board", { busyIds: new Set(["lead"]), boardSlots: 1 }).map(x => x.id))
       .toEqual(["review"]);

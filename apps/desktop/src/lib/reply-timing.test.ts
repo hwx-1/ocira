@@ -19,6 +19,16 @@ describe("local reply measurements", () => {
     expect(replyTimings.getSnapshot()).toHaveLength(0);
   });
 
+  it("retains only numeric context budgets, never the prompt, tool names or receipts", () => {
+    recordEngineTiming({ type: "inference.timing", kind: "task", status: "error", timing: {
+      engineMs: 91, contextEstimatedTokens: 7020, contextWindow: 8192,
+      contextRejections: 1, contextCompactions: 2, contextOmittedDetails: 3, contextOmittedMessages: -1,
+      system: "private", detail: "private", toolName: "private", toolResult: "private"
+    } });
+    expect(replyTimings.getSnapshot()).toEqual([{ kind: "task", status: "error", engineMs: 91,
+      contextEstimatedTokens: 7020, contextWindow: 8192, contextRejections: 1, contextCompactions: 2, contextOmittedDetails: 3 }]);
+  });
+
   it("handles terminal-before-commit and a later visible frame without double counting", () => {
     let tick = 50;
     const frame = vi.fn();
