@@ -122,18 +122,22 @@ it("resumes from host evidence on another model after a process restart and even
   }
 }, 100_000);
 
+async function createFixtureBot(daemon: IsolatedDaemon, workspace: string, port: number, approvalMode = "policy") {
+  const model = "fixture-a";
+  await daemon.rpc("models.createLogicalModel", { id: model, displayName: model, contextWindow: 32768, capabilities: ["tool_use", "coding"] });
+  await daemon.rpc("models.addEndpoint", { logicalModelId: model, providerType: "openai-compatible",
+    baseUrl: `http://127.0.0.1:${port}/v1`, actualModelName: model, apiKey: "fixture" });
+  const [expert] = await daemon.rpc<Array<{ id: string }>>("experts.list");
+  return daemon.rpc<{ id: string }>("bot.create", { name: "接口维护", projectPath: workspace,
+    expertId: expert.id, approvalMode, preferredModelId: model });
+}
+
 it("persists a returned Bot result through restart and accepts only the reviewed follow-up", async () => {
   const { workspace, requests, start, address, dispose } = await modelFixture();
   let daemon: IsolatedDaemon | undefined;
   try {
     daemon = await start();
-    const model = "fixture-a";
-    await daemon.rpc("models.createLogicalModel", { id: model, displayName: model, contextWindow: 32768, capabilities: ["tool_use", "coding"] });
-    await daemon.rpc("models.addEndpoint", { logicalModelId: model, providerType: "openai-compatible",
-      baseUrl: `http://127.0.0.1:${address.port}/v1`, actualModelName: model, apiKey: "fixture" });
-    const [expert] = await daemon.rpc<Array<{ id: string }>>("experts.list");
-    const bot = await daemon.rpc<{ id: string }>("bot.create", { name: "接口维护", projectPath: workspace,
-      expertId: expert.id, approvalMode: "policy", preferredModelId: model });
+    const bot = await createFixtureBot(daemon, workspace, address.port);
     const { automation } = await daemon.rpc<{ automation: { id: string } }>("bot.automation.create", {
       botId: bot.id, name: "核对约定", prompt: "列出接口约定的重点。", triggerType: "manual", projectPath: workspace, isolation: "local"
     });
@@ -180,6 +184,61 @@ it("persists a returned Bot result through restart and accepts only the reviewed
   }
 }, 100_000);
 
+it("accepts a failed webhook registration once across restarts without bypassing approval", async () => {
+  const { workspace, requests, start, address, dispose, file } = await modelFixture();
+  let daemon: IsolatedDaemon | undefined;
+  try {
+    const port = await freePort();
+    const env = { BOT_WEBHOOK_ENABLED: "1", BOT_WEBHOOK_PORT: String(port) };
+    daemon = await start(env);
+    const bot = await createFixtureBot(daemon, workspace, address.port, "manual");
+    const { automation, signingKey, webhookUrl } = await daemon.rpc<BotWebhookSecret>("bot.automation.create", {
+      botId: bot.id, name: "检查事件", prompt: "核对接口文档。", triggerType: "webhook",
+      projectPath: workspace, isolation: "local", requireSignature: true
+    });
+    expect(new URL(webhookUrl).origin).toBe("http://127.0.0.1:" + port);
+    const body = JSON.stringify({ action: "opened" });
+    const timestamp = String(Date.now());
+    const signature = "sha256=" + createHmac("sha256", signingKey).update(timestamp + "." + body).digest("hex");
+    const send = async (id: string) => {
+      const res = await fetch(webhookUrl, { method: "POST", body, headers: {
+        "content-type": "application/json", "x-myagent-timestamp": timestamp,
+        "x-myagent-delivery-id": id, "x-myagent-signature": signature
+      } });
+      return { http: res.status, ...await res.json() as { runId: string | null; duplicate?: boolean } };
+    };
+
+    const db = new Database(file);
+    try {
+      db.exec(`CREATE TRIGGER fail_run BEFORE INSERT ON bot_runs
+        BEGIN SELECT RAISE(ABORT, 'temporary fixture failure'); END`);
+      const failure = await send("stable-id");
+      db.exec("DROP TRIGGER fail_run");
+      expect(failure).toMatchObject({ http: 503, runId: null });
+      expect(db.prepare("SELECT count(*) FROM bot_webhook_deliveries").pluck().get()).toBe(0);
+    } finally { db.close(); }
+
+    await daemon.stop();
+    daemon = await start(env);
+    const accepted = await send("stable-id");
+    expect(accepted.http).toBe(202);
+    expect(accepted.runId).toBeTruthy();
+    await expect.poll(async () =>
+      (await daemon!.rpc<BotRun>("bot.run.get", { runId: accepted.runId })).status,
+      { timeout: 20_000, interval: 200 }).toBe("waiting_approval");
+
+    await daemon.stop();
+    daemon = await start(env);
+    expect(await send("renamed-id")).toMatchObject({ http: 200, runId: accepted.runId, duplicate: true });
+    const list = await daemon.rpc<{ total: number }>("bot.run.list", { automationId: automation.id });
+    expect(list.total).toBe(1);
+    expect(requests).toHaveLength(0);
+  } finally {
+    await daemon?.stop();
+    dispose();
+  }
+}, 100_000);
+
 it.each([false, true])("checks the PR again after approval, protecting newer commits (moved=%s)", async moved => {
   const { workspace, requests, start, address, dispose, file } = await modelFixture();
   let daemon: IsolatedDaemon | undefined;
@@ -214,13 +273,7 @@ it.each([false, true])("checks the PR again after approval, protecting newer com
     const webhookPort = await freePort();
     daemon = await start({ BOT_WEBHOOK_ENABLED: "1", BOT_WEBHOOK_PORT: String(webhookPort),
       NODE_OPTIONS: "--import=" + pathToFileURL(fixture).href });
-    const model = "fixture-a";
-    await daemon.rpc("models.createLogicalModel", { id: model, displayName: model, contextWindow: 32768, capabilities: ["tool_use", "coding"] });
-    await daemon.rpc("models.addEndpoint", { logicalModelId: model, providerType: "openai-compatible",
-      baseUrl: `http://127.0.0.1:${address.port}/v1`, actualModelName: model, apiKey: "fixture" });
-    const [expert] = await daemon.rpc<Array<{ id: string }>>("experts.list");
-    const bot = await daemon.rpc<{ id: string }>("bot.create", { name: "接口维护", projectPath: workspace,
-      expertId: expert.id, approvalMode: "policy", preferredModelId: model });
+    const bot = await createFixtureBot(daemon, workspace, address.port);
     const config = { botId: bot.id, name: "CI", prompt: "检查失败来源，给出报告。", triggerType: "webhook",
       projectPath: workspace, isolation: "worktree", webhookFilter: { gitHubCheck: { repository: "acme/fixture", pullNumber: 5 } } };
     await expect(daemon.rpc("bot.automation.create", { ...config, requireSignature: false })).rejects.toThrow();

@@ -3,7 +3,7 @@ import { createServer, type Server } from "node:http";
 import type { BotWebhookResult, BotWebhookStatus, BotWebhookFilter } from "@myagent/protocol-sdk";
 import { daemonDb } from "../db/sqlite.js";
 import { buildExternalEventBlock } from "./bot-store.js";
-import { webhookMatches, type BotRuntime } from "./bot-runtime.js";
+import { DuplicateWebhookDelivery, webhookMatches, type BotRuntime } from "./bot-runtime.js";
 import { checkFromEvent, checkIsCurrent, checkKey, requireCheckPolicy, validGitHubSignature } from "./github-check.js";
 import { verifyProjectCommit } from "../sandbox/git-worktree.js";
 
@@ -222,37 +222,32 @@ class BotWebhookServer {
         this.send(res, 202, { runId: null, status: "ignored", reason: "事件不符合过滤条件" });
         return;
       }
-      const duplicateResponse = async (runId: string | null) => {
-        let existing = runId ? daemonDb.getBotRun(runId) : undefined;
-        if (!existing) existing = daemonDb.getBotRunByDelivery(automation.id, deliveryId);
-        for (let i = 0; i < 20 && !existing; i++) {
-          await new Promise((resolve) => setTimeout(resolve, 25));
-          existing = daemonDb.getBotRunByDelivery(automation.id, deliveryId);
+      const replyToDuplicate = () => {
+        const receipt = daemonDb.getBotWebhookReceipt(automation.id, deliveryId, requestHash);
+        if (!receipt) return false;
+        const existing = receipt.run_id
+          ? daemonDb.getBotRun(receipt.run_id)
+          : daemonDb.getBotRunByDelivery(automation.id, receipt.delivery_id);
+        const runId = existing?.id ?? receipt.run_id;
+        if (!runId && receipt.status !== "ignored") {
+          // Old releases recorded the delivery separately. A missing run may also mean
+          // its history was pruned. Never redispatch an operation with an unknown outcome.
+          this.send(res, 409, { runId: null, status: "ignored", reason: "旧投递缺少运行回执，请人工核对原任务" });
+        } else {
+          this.send(res, 200, {
+            runId, status: existing?.status ?? (receipt.status === "ignored" ? "ignored" : "duplicate"), duplicate: true
+          });
         }
-        this.send(res, 200, {
-          runId: existing?.id ?? runId,
-          status: existing?.status ?? "duplicate",
-          duplicate: true
-        });
+        return true;
       };
-      if (requestHash) {
-        const replay = daemonDb.findBotWebhookRequest(automation.id, requestHash);
-        if (replay) {
-          await duplicateResponse(replay.run_id);
-          return;
-        }
-      }
+      if (replyToDuplicate()) return;
       if (check) {
         if (!await checkIsCurrent(check)) {
           this.send(res, 202, { runId: null, status: "ignored", reason: "已过期的 PR 或检查结果" });
           return;
         }
         // A second request can have completed while awaiting the read-only API.
-        const replay = daemonDb.findBotWebhookRequest(automation.id, requestHash!);
-        if (replay) {
-          await duplicateResponse(replay.run_id);
-          return;
-        }
+        if (replyToDuplicate()) return;
       }
       const current = daemonDb.getBotAutomationByToken(token);
       if (!current?.enabled || current.id !== automation.id || current.require_signature !== automation.require_signature ||
@@ -274,36 +269,39 @@ class BotWebhookServer {
           return;
         }
       }
-      if (!daemonDb.recordBotWebhookDelivery({ automationId: automation.id, deliveryId, requestHash,
-        status: check ? "github-check" : "received" })) {
-        await duplicateResponse(requestHash ? daemonDb.findBotWebhookRequest(automation.id, requestHash)?.run_id ?? null : null);
-        return;
-      }
-      if (!this.runtime) throw new Error("Bot 运行时尚未就绪");
-      const result = this.runtime.trigger({
-        automationId: automation.id,
-        source: "webhook",
-        deliveryId,
-        eventName,
-        gitHubCheck: check,
-        externalEvent: buildExternalEventBlock({
-          source: check ? "github-check" : "generic-webhook",
-          eventName,
+      if (!this.runtime) throw Object.assign(new Error("Bot 运行时尚未就绪"), { status: 503 });
+      let result: ReturnType<BotRuntime["trigger"]>;
+      try {
+        result = this.runtime.trigger({
+          automationId: automation.id,
+          source: "webhook",
           deliveryId,
-          remoteAddress: check ? undefined : req.socket.remoteAddress,
-          body: check ? JSON.stringify({ ...check, conclusion: "failure" }) : rawBody || "{}"
-        })
-      });
-      if (requestHash) daemonDb.updateBotWebhookDeliveryRun(automation.id, requestHash, result.run.id);
+          requestHash,
+          eventName,
+          gitHubCheck: check,
+          externalEvent: buildExternalEventBlock({
+            source: check ? "github-check" : "generic-webhook",
+            eventName,
+            deliveryId,
+            remoteAddress: check ? undefined : req.socket.remoteAddress,
+            body: check ? JSON.stringify({ ...check, conclusion: "failure" }) : rawBody || "{}"
+          })
+        });
+      } catch (error) {
+        if (error instanceof DuplicateWebhookDelivery && replyToDuplicate()) return;
+        throw Object.assign(new Error("暂时无法登记 Webhook 运行", { cause: error }), { status: 503 });
+      }
       this.send(res, result.duplicated ? 200 : 202, {
         runId: result.run.id,
         status: result.run.status,
         duplicate: result.duplicated === true
       });
     } catch (err) {
-      const status = (err as { status?: number }).status ?? 400;
+      const { code, status: explicitStatus } = err as { code?: string; status?: number };
+      const storageError = typeof code === "string" && code.startsWith("SQLITE_");
+      const status = explicitStatus ?? (storageError ? 503 : 400);
       const message = status === 413 ? String((err as Error).message) : "Webhook 请求无法处理";
-      if (status >= 500) console.error(`[Bots] Webhook 处理失败: ${String(err)}`);
+      if (status >= 500) console.error(`[Bots] Webhook 处理失败: ${storageError ? code : String(err)}`);
       this.send(res, status, { runId: null, status: "ignored", error: message });
     }
   }

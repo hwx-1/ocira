@@ -84,6 +84,52 @@ async function post(body: string, opts: { timestamp?: string; signature?: string
 }
 
 describe("通用 Webhook HTTP", () => {
+  it("创建运行失败不会吞掉通用 Webhook，恢复后原事件可重投", async () => {
+    const body = JSON.stringify({ message: "transactional-delivery" });
+    const options = { delivery: "db-fault", timestamp: String(Date.now()) };
+    const row = () => db.db.prepare("SELECT run_id FROM bot_webhook_deliveries WHERE delivery_id='db-fault'").get();
+    db.db.exec(`CREATE TEMP TRIGGER fail_hook_run BEFORE INSERT ON bot_runs WHEN new.delivery_id='db-fault'
+      BEGIN SELECT RAISE(ABORT, 'simulated write failure'); END`);
+    const first = await post(body, options).finally(() => db.db.exec("DROP TRIGGER fail_hook_run"));
+    const reserved = row();
+    const retry = await post(body, options);
+    if (retry.json.runId) db.updateBotRun(retry.json.runId, { status: "completed" });
+    expect({ first: first.status, reserved, retry: retry.status }).toEqual({ first: 503, reserved: undefined, retry: 202 });
+    expect(retry.json.runId).toBeTruthy();
+    expect(row()).toEqual({ run_id: retry.json.runId });
+    expect((await post(body, { ...options, delivery: "retry-another-id" })).json.runId).toBe(retry.json.runId);
+  });
+
+  it("暂时读不到投递回执时返回可重试的 503，不向调用方暴露数据库信息", async () => {
+    const body = JSON.stringify({ message: "receipt-unavailable" });
+    const options = { delivery: "db-read-fault", timestamp: String(Date.now()) };
+    // Shadow the receipts table only on this connection, leaving the stored data intact.
+    db.db.exec("CREATE TEMP VIEW bot_webhook_deliveries AS SELECT * FROM missing_receipt_storage");
+    const first = await post(body, options).finally(() => db.db.exec("DROP VIEW temp.bot_webhook_deliveries"));
+    expect(db.getBotRunByDelivery("auto_hook_http", options.delivery)).toBeUndefined();
+    const retry = await post(body, options);
+    if (retry.json.runId) db.updateBotRun(retry.json.runId, { status: "completed" });
+    expect(first.status).toBe(503);
+    expect(first.json.error).toBe("Webhook 请求无法处理");
+    expect(retry.status).toBe(202);
+    expect(retry.json.runId).toBeTruthy();
+  });
+
+  it("首次查询后出现同指纹回执时，回滚多余运行并返回原运行号", async () => {
+    const body = JSON.stringify({ message: "late-receipt" });
+    const timestamp = String(Date.now());
+    const first = await post(body, { timestamp, delivery: "late-first" });
+    if (first.json.runId) db.updateBotRun(first.json.runId, { status: "completed" });
+    expect(first.json.runId).toBeTruthy();
+    const before = dispatched.length;
+    const preflight = vi.spyOn(db, "getBotWebhookReceipt").mockReturnValueOnce(undefined);
+    const replay = await post(body, { timestamp, delivery: "late-retry" }).finally(() => preflight.mockRestore());
+    expect(replay.status).toBe(200);
+    expect(replay.json).toMatchObject({ runId: first.json.runId, duplicate: true });
+    expect(db.getBotRunByDelivery("auto_hook_http", "late-retry")).toBeUndefined();
+    expect(dispatched).toHaveLength(before);
+  });
+
   it("有效签名创建运行，相同 delivery 幂等返回同一 run", async () => {
     const body = JSON.stringify({ action: "opened", text: "hello" });
     const first = await post(body, { delivery: "delivery-http-1" });
@@ -208,6 +254,59 @@ describe("GitHub PR 检查事件", () => {
     } });
     return { httpStatus: response.status, ...await response.json() as { runId?: string; duplicate?: boolean } };
   }
+
+  it("写入投递回执失败时恢复到未接收状态，派发前回执已有运行号", async () => {
+    db.db.exec(`CREATE TEMP TRIGGER fail_delivery BEFORE INSERT ON bot_webhook_deliveries
+      BEGIN SELECT RAISE(ABORT, 'simulated delivery write failure'); END`);
+    const failed = await deliver().finally(() => db.db.exec("DROP TRIGGER fail_delivery"));
+    expect(failed.httpStatus).toBe(503);
+    expect(dispatched).toHaveLength(0);
+    expect(db.listBotRuns({ automationId: target, limit: 10 }).total).toBe(0);
+    expect(db.db.prepare("SELECT run_id FROM github_check_sources WHERE automation_id=?").get(target)).toBeUndefined();
+    db.db.exec(`CREATE TEMP TRIGGER require_run_id BEFORE INSERT ON bot_webhook_deliveries
+      WHEN new.run_id IS NULL OR NOT EXISTS (SELECT 1 FROM bot_runs WHERE id=new.run_id)
+      BEGIN SELECT RAISE(ABORT, 'receipt requires an existing run'); END`);
+    const retry = await deliver().finally(() => db.db.exec("DROP TRIGGER require_run_id"));
+    expect(retry.httpStatus).toBe(202);
+    expect(dispatched).toHaveLength(1);
+  });
+
+  it("运行历史清理后仍返回原编号，不能重复触发已经执行的检查", async () => {
+    const original = await deliver();
+    db.updateBotRun(original.runId!, { status: "failed" });
+    db.pruneBotRuns(target, 0);
+    expect(db.getBotRun(original.runId!)).toBeUndefined();
+    expect(await deliver(event, "another-id")).toMatchObject({
+      httpStatus: 200, duplicate: true, runId: original.runId
+    });
+    expect(dispatched).toHaveLength(1);
+  });
+
+  it("GitHub 来源写入失败回滚整次接收，重投只派发一次", async () => {
+    db.db.exec(`CREATE TEMP TRIGGER fail_check_source BEFORE INSERT ON github_check_sources
+      BEGIN SELECT RAISE(ABORT, 'simulated source write failure'); END`);
+    const first = await deliver().finally(() => db.db.exec("DROP TRIGGER fail_check_source"));
+    const reserved = db.db.prepare("SELECT run_id FROM bot_webhook_deliveries WHERE automation_id=?").get(target);
+    const count = db.listBotRuns({ automationId: target, limit: 10 }).total;
+    const retry = await deliver();
+    expect({ first: first.httpStatus, reserved, count, retry: retry.httpStatus }).toEqual({
+      first: 503, reserved: undefined, count: 0, retry: 202
+    });
+    expect(retry.runId).toBeTruthy();
+    const replay = await deliver(event, "other-id");
+    expect(replay).toMatchObject({ duplicate: true, runId: retry.runId });
+    expect(dispatched).toHaveLength(1);
+  });
+
+  it("旧版未回填运行号的投递按原编号核对，不确定的结果交给人工", async () => {
+    const run = await deliver();
+    db.db.prepare("UPDATE bot_webhook_deliveries SET run_id=NULL WHERE automation_id=?").run(target);
+    const replay = await deliver(event, "new-identifier");
+    expect(replay).toMatchObject({ duplicate: true, runId: run.runId });
+    db.db.prepare("DELETE FROM bot_runs WHERE id=?").run(run.runId);
+    expect((await deliver()).httpStatus).toBe(409);
+    expect(dispatched).toHaveLength(1);
+  });
 
   it("验签并核对当前 PR 和最新失败，同一提交只派发一次，事件正文不进入指令", async () => {
     const first = await deliver();
