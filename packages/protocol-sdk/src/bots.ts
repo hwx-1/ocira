@@ -292,8 +292,38 @@ export interface BotEventFilterRule {
   value: string | number | boolean | Array<string | number | boolean>;
 }
 
+export interface GitHubCheckTarget {
+  repository: string;
+  pullNumber: number;
+  ignoreActor?: string;
+}
+
+export interface GitHubCheckSource {
+  repository: string;
+  pullNumber: number;
+  headSha: string;
+  checkId: number;
+  checkName: string;
+  pullUrl: string;
+}
+
+/** Strict opt-in for public, same-repository PR checks. Never read a host name from the event. */
+export function parseGitHubCheckTarget(value: unknown): GitHubCheckTarget {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("请指定 GitHub 仓库和 PR 编号");
+  const { repository, pullNumber, ignoreActor } = value as GitHubCheckTarget;
+  if (typeof repository !== "string" || !/^[a-z\d](?:[a-z\d-]{0,37}[a-z\d])?\/[a-z\d_.-]{1,100}$/i.test(repository) ||
+    /^\.{1,2}$/.test(repository.split("/")[1])) throw new Error("请使用 owner/repo 格式的 GitHub 仓库名");
+  if (!Number.isSafeInteger(pullNumber) || pullNumber < 1) throw new Error("PR 编号必须是正整数");
+  if (ignoreActor !== undefined && (typeof ignoreActor !== "string" || !/^[a-z\d-]{1,80}(?:\[bot\])?$/i.test(ignoreActor))) {
+    throw new Error("请填写要忽略的 GitHub 用户名或 Bot 名称");
+  }
+  return { repository: repository.toLowerCase(), pullNumber, ...(ignoreActor && { ignoreActor: ignoreActor.toLowerCase() }) };
+}
+
 /** 通用 Webhook 过滤：所有条件按 AND 组合；events 为空表示接收全部事件 */
 export interface BotWebhookFilter {
+  /** GitHub native signatures and a verified, same-repository PR. Off unless selected. */
+  gitHubCheck?: GitHubCheckTarget;
   events?: string[];
   type?: string;
   rules?: BotEventFilterRule[];
@@ -359,6 +389,7 @@ export interface BotWebhookSecret {
 }
 
 export interface BotRun {
+  gitHubCheck?: GitHubCheckSource;
   /** Current progress or the immutable receipt of this run. Older runs may lack proof. */
   checkpoint?: TaskCheckpoint;
   /** A user decision about the recorded result. It never authorizes a tool or a merge. */

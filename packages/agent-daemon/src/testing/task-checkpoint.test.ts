@@ -1,12 +1,15 @@
 import { once } from "node:events";
+import { execFileSync } from "node:child_process";
+import { createHmac } from "node:crypto";
+import { pathToFileURL } from "node:url";
 import fs from "node:fs";
 import { createServer } from "node:http";
 import os from "node:os";
 import path from "node:path";
 import Database from "better-sqlite3";
 import { expect, it } from "vitest";
-import type { BotRun, TaskEventsResult } from "@myagent/protocol-sdk";
-import { startIsolatedDaemon, type IsolatedDaemon } from "./isolated-daemon.js";
+import type { BotRun, BotWebhookSecret, TaskEventsResult } from "@myagent/protocol-sdk";
+import { freePort, startIsolatedDaemon, type IsolatedDaemon } from "./isolated-daemon.js";
 
 async function modelFixture() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ocira-switch-model-"));
@@ -25,6 +28,19 @@ async function modelFixture() {
     for await (const chunk of req) chunks.push(Buffer.from(chunk));
     const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
     requests.push(body);
+    if (!body.stream) {
+      const plan = { goalSummary: "核对交接", nodes: [{ id: "step_1", title: "核对交接",
+        instruction: "核对已有的公开约定并简要报告", expertId: "general-assistant", dependsOn: [], isVerificationStep: false }] };
+      const name = body.tools?.[0]?.function?.name;
+      const message = name ? { role: "assistant", content: null,
+        tool_calls: [{ id: "planCall", type: "function", function: { name, arguments: JSON.stringify(plan) } }] }
+        : { role: "assistant", content: JSON.stringify(plan) };
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify({ id: "plan", object: "chat.completion", created: 1, model: "fixture",
+        choices: [{ index: 0, message, finish_reason: name ? "tool_calls" : "stop" }],
+        usage: { prompt_tokens: 20, completion_tokens: 5, total_tokens: 25 } }));
+      return;
+    }
     res.writeHead(200, { "content-type": "text/event-stream" });
     const emit = (delta: object, finish_reason: string | null = null) => {
       res.write("data: " + JSON.stringify({ id: "fixture", object: "chat.completion.chunk", created: 1, model: body.model,
@@ -40,8 +56,8 @@ async function modelFixture() {
   const address = relay.address();
   if (!address || typeof address === "string") throw new Error("no fixture port");
 
-  const start = () => startIsolatedDaemon({ workspace, env: {
-    MYAGENT_HOME: home, DAEMON_DB_PATH: file, EXPERTS_DIR: path.join(home, "experts"), BOT_WEBHOOK_ENABLED: "0"
+  const start = (env: Record<string, string> = {}) => startIsolatedDaemon({ workspace, env: {
+    MYAGENT_HOME: home, DAEMON_DB_PATH: file, EXPERTS_DIR: path.join(home, "experts"), BOT_WEBHOOK_ENABLED: "0", ...env
   } });
   const dispose = () => {
     relay.closeAllConnections();
@@ -158,6 +174,104 @@ it("persists a returned Bot result through restart and accepts only the reviewed
     expect(accepted.review?.state).toBe("accepted");
     expect(await decide(next.review!.attemptId, "accepted")).toEqual(accepted);
     expect(requests).toHaveLength(2);
+  } finally {
+    await daemon?.stop();
+    dispose();
+  }
+}, 100_000);
+
+it.each([false, true])("checks the PR again after approval, protecting newer commits (moved=%s)", async moved => {
+  const { workspace, requests, start, address, dispose, file } = await modelFixture();
+  let daemon: IsolatedDaemon | undefined;
+  try {
+    fs.mkdirSync(workspace);
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: workspace, stdio: "pipe", encoding: "utf8" }).trim();
+    git("init", "-q", "-b", "fixture");
+    git("config", "user.name", "Ocira fixtures");
+    git("config", "user.email", "qa@invalid");
+    git("commit", "-qm", "base", "--allow-empty");
+    git("remote", "add", "origin", "https://github.com/acme/fixture.git");
+    const sha = git("rev-parse", "HEAD");
+    const repo = { full_name: "acme/fixture" };
+    const check = { id: 77, name: "unit", head_sha: sha, status: "completed", conclusion: "failure",
+      pull_requests: [{ number: 5, head: { sha } }] };
+    const movedFile = file + ".moved";
+    const fixture = file + ".mjs";
+    // Keep API and model traffic isolated. Only the real webhook endpoint and local model are contacted.
+    fs.writeFileSync(fixture, `
+      import { existsSync } from "node:fs";
+      const native = globalThis.fetch;
+      globalThis.fetch = async (input, init) => {
+        const url = new URL(input.url || input);
+        if (url.hostname === "127.0.0.1" || url.hostname === "localhost") return native(input, init);
+        if (url.origin !== "https://api.github.com") throw new Error("offline test");
+        if (url.pathname.endsWith("/check-runs")) return Response.json({ check_runs: [${JSON.stringify(check)}] });
+        const repo = ${JSON.stringify(repo)};
+        const sha = existsSync(${JSON.stringify(movedFile)}) ? "f".repeat(40) : "${sha}";
+        return Response.json({ state: "open", number: 5, base: { repo }, head: { sha, repo } });
+      };
+    `);
+    const webhookPort = await freePort();
+    daemon = await start({ BOT_WEBHOOK_ENABLED: "1", BOT_WEBHOOK_PORT: String(webhookPort),
+      NODE_OPTIONS: "--import=" + pathToFileURL(fixture).href });
+    const model = "fixture-a";
+    await daemon.rpc("models.createLogicalModel", { id: model, displayName: model, contextWindow: 32768, capabilities: ["tool_use", "coding"] });
+    await daemon.rpc("models.addEndpoint", { logicalModelId: model, providerType: "openai-compatible",
+      baseUrl: `http://127.0.0.1:${address.port}/v1`, actualModelName: model, apiKey: "fixture" });
+    const [expert] = await daemon.rpc<Array<{ id: string }>>("experts.list");
+    const bot = await daemon.rpc<{ id: string }>("bot.create", { name: "接口维护", projectPath: workspace,
+      expertId: expert.id, approvalMode: "policy", preferredModelId: model });
+    const config = { botId: bot.id, name: "CI", prompt: "检查失败来源，给出报告。", triggerType: "webhook",
+      projectPath: workspace, isolation: "worktree", webhookFilter: { gitHubCheck: { repository: "acme/fixture", pullNumber: 5 } } };
+    await expect(daemon.rpc("bot.automation.create", { ...config, requireSignature: false })).rejects.toThrow();
+    await expect(daemon.rpc("bot.automation.create", { ...config, isolation: "local" })).rejects.toThrow();
+    const { automation, signingKey, webhookUrl } = await daemon.rpc<BotWebhookSecret>("bot.automation.create", config);
+    expect(automation.enabled).toBe(false);
+    expect(new URL(webhookUrl).port).toBe(String(webhookPort));
+    expect(new URL(webhookUrl).hostname).toBe("127.0.0.1");
+    await expect(daemon.rpc("bot.automation.update", { automationId: automation.id, requireSignature: false })).rejects.toThrow();
+    await daemon.rpc("bot.automation.update", { automationId: automation.id, enabled: true });
+    const body = JSON.stringify({ action: "completed", repository: repo, check_run: check });
+    const signature = "sha256=" + createHmac("sha256", signingKey).update(body).digest("hex");
+    const response = await fetch(webhookUrl, { method: "POST", body, headers: {
+      "x-hub-signature-256": signature, "x-github-event": "check_run", "x-github-delivery": "check-1"
+    } });
+    const { runId } = await response.json() as { runId: string };
+    expect(runId).toBeTruthy();
+    const read = () => daemon!.rpc<BotRun>("bot.run.get", { runId });
+    const poll = { timeout: 25_000, interval: 200 };
+    await expect.poll(async () => {
+      const r = await read();
+      return r.error || r.status;
+    }, poll).toBe("waiting_approval");
+    const first = await read();
+    const approvals = await daemon.rpc<Array<{ approvalId: string; taskId: string; summary: string }>>("approval.list");
+    const approval = approvals.find(a => a.taskId === first.taskId)!;
+    expect(approval.summary).toContain("acme/fixture#5");
+    expect(approval.summary).toContain(sha.slice(0, 10));
+    expect(git("worktree", "list", "--porcelain").match(/^worktree /gm)).toHaveLength(1);
+    if (moved) fs.writeFileSync(movedFile, "yes");
+    await daemon.rpc("approval.resolve", { approvalId: approval.approvalId, approved: true });
+    await expect.poll(async () => (await read()).status, poll).toBe(moved ? "failed" : "completed");
+    const final = await read();
+    expect(final.gitHubCheck?.pullUrl).toBe("https://github.com/acme/fixture/pull/5");
+    expect(git("worktree", "list", "--porcelain").match(/^worktree /gm)).toHaveLength(moved ? 1 : 2);
+    await expect(daemon.rpc("task.setPlanApproval", { taskId: first.taskId, required: false })).rejects.toThrow();
+    if (moved) {
+      expect(final.review).toBeUndefined();
+      expect(requests).toHaveLength(0);
+    } else {
+      expect(requests).toHaveLength(1);
+      expect(final.review?.state).toBe("pending");
+      expect(final.checkpoint?.baseRef).toBe(sha);
+      const history = await daemon.rpc<TaskEventsResult>("task.events", { taskId: first.taskId, tail: true });
+      expect(history.checkpoint?.gitHubCheck).toEqual(final.gitHubCheck);
+      expect(JSON.stringify(history.events.at(-1)?.event)).toContain("https://github.com/acme/fixture/pull/5");
+      fs.writeFileSync(movedFile, "yes");
+      await expect(daemon.rpc("worktree.apply", { taskId: first.taskId })).rejects.toThrow(/GitHub/);
+      await expect(daemon.rpc("bot.run.review", { runId, attemptId: final.review!.attemptId, decision: "accepted" })).rejects.toThrow();
+      expect((await read()).review?.state).toBe("superseded");
+    }
   } finally {
     await daemon?.stop();
     dispose();

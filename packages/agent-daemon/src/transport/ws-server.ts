@@ -221,6 +221,8 @@ import {
 } from "../system/project-conversation-archive.js";
 import { BotRuntime, persistBotApproval, automationView, botRequiresManualApproval, inheritedTaskSecurity, requireBotAutomationGroup, runView, type BotDispatchRequest } from "../system/bot-runtime.js";
 import { botWebhookServer, webhookPublicBaseUrl } from "../system/bot-webhook-server.js";
+import { parseGitHubCheckTarget } from "@myagent/protocol-sdk";
+import { checkForTask, linkCheckTask, validateCheckTask, requireCheckPolicy } from "../system/github-check.js";
 import { prepareReturn } from "../system/bot-review.js";
 
 interface PendingApproval {
@@ -718,7 +720,11 @@ export class DaemonControlHub {
         }
         return items.map((item) => item.prompt);
       },
-      prepareExecution: async ({ taskId }) => {
+      prepareExecution: async ({ taskId, abortSignal }) => {
+        if (checkForTask(taskId)) {
+          await validateCheckTask(taskId, true);
+          abortSignal?.throwIfAborted();
+        }
         const task = daemonDb.getTask(taskId);
         if (!task) return;
         if (task.groupId && task.botId && !task.untrustedEvent && !groupWorkerScope(task)) {
@@ -735,14 +741,16 @@ export class DaemonControlHub {
       reviewPlan: async ({ taskId, round, plan, abortSignal }) => {
         const task = daemonDb.getTask(taskId);
         if (!task?.requirePlanApproval) return { approved: true };
+        const check = checkForTask(taskId);
+        const scope = check ? `${check.repository}#${check.pullNumber} · ${check.headSha.slice(0, 10)} · ` : "";
         const approvalId = `plan_${randomUUID().slice(0, 8)}`;
         const decisionPromise = this.requestApproval({
           approvalId,
           taskId,
           riskLevel: "high",
           actionType: "plan.review",
-          summary: `第 ${round} 轮执行计划待批准：${plan.goalSummary}`,
-          payload: { plan, round }
+          summary: `${scope}第 ${round} 轮执行计划待批准：${plan.goalSummary}`,
+          payload: { plan, round, ...(check && { gitHubCheck: check }) }
         });
         const onAbort = () => this.invalidateApproval(approvalId, "task-cancelled");
         abortSignal?.addEventListener("abort", onAbort, { once: true });
@@ -1019,6 +1027,7 @@ export class DaemonControlHub {
       modelSelection,
       requirePlanApproval: request.requireApproval,
       hasUntrustedEvent: request.hasUntrustedEvent === true,
+      gitHubRunId: request.gitHubCheck ? request.runId : undefined,
       isolation: groupId ? "worktree" : request.automation.isolation
     });
     try {
@@ -3702,6 +3711,10 @@ export class DaemonControlHub {
             if (!run) throw new Error("运行不存在");
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: runView(run) }));
           } else if (method === "bot.run.review") {
+            const target = daemonDb.getBotRun(String(params.runId || ""));
+            if (target?.task_id && checkForTask(target.task_id) && runView(target).review?.state === "pending") {
+              await validateCheckTask(target.task_id);
+            }
             const run = this.botRuntime.review(String(params.runId || ""), String(params.attemptId || ""), params.decision);
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: run }));
           } else if (method === "bot.run.cancel") {
@@ -4464,6 +4477,11 @@ export class DaemonControlHub {
             );
           } else if (method === "approval.resolve") {
             if (typeof params.approved !== "boolean") throw new Error("审批决定必须为布尔值");
+            const approval = params.approved && daemonDb.getApproval(String(params.approvalId));
+            // Plans are checked in prepareExecution so a stale plan stops the task before any project hook runs.
+            if (approval && approval.status === "pending" && approval.actionType !== "plan.review" && checkForTask(approval.taskId)) {
+              await validateCheckTask(approval.taskId);
+            }
             const ok = this.resolveApproval(
               String(params.approvalId),
               params.approved,
@@ -4552,6 +4570,7 @@ export class DaemonControlHub {
               throw new Error("任务已经开始，计划批准开关将在下一轮生效；请在任务结束后修改");
             }
             const required = Boolean(params.required);
+            if (!required && checkForTask(taskId)) throw new Error("GitHub 检查任务必须保留人工审批");
             daemonDb.setTaskPlanApproval(taskId, required);
             this.broadcast({ type: "task.plan_approval_changed", taskId, required });
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { taskId, requirePlanApproval: required } }));
@@ -5106,6 +5125,7 @@ export class DaemonControlHub {
             });
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result }));
           } else if (method === "worktree.apply") {
+            if (checkForTask(String(params.taskId || ""))) await validateCheckTask(String(params.taskId));
             const task = this.requireWorktreeTask(String(params.taskId || ""));
             if (task.status === "running" || task.status === "queued" || this.activeTasks.has(task.id) || this.resumingFollowUps.has(task.id)) {
               throw new Error("任务仍在执行中，请等待完成后再应用变更");
@@ -5597,6 +5617,11 @@ export class DaemonControlHub {
             if (this.activeTasks.get(taskId) !== entry) return;
             if (controller.signal.aborted) status = "cancelled";
           }
+          if (status === "completed" && checkForTask(taskId)) {
+            await validateCheckTask(taskId);
+            if (this.activeTasks.get(taskId) !== entry) return;
+            if (controller.signal.aborted) status = "cancelled";
+          }
           const settled = this.finishTask(taskId, status);
           this.publishTiming("task", trace, settled === "completed" ? "done"
             : settled === "waiting_input" ? "waiting" : settled === "cancelled" ? "cancelled" : "error");
@@ -5664,12 +5689,14 @@ export class DaemonControlHub {
     const triggerType = params.triggerType === "schedule" || params.triggerType === "webhook" ? params.triggerType : "manual";
     const timezone = String(params.timezone || "Asia/Shanghai");
     const schedule = params.schedule ? String(params.schedule) : null;
-    const enabled = params.enabled !== false;
+    const webhookFilter = this.parseBotWebhookFilter(params.webhookFilter);
+    const enabled = webhookFilter.gitHubCheck ? params.enabled === true : params.enabled !== false;
     const groupId = params.groupId ? requireBotAutomationGroup(String(params.groupId), bot.id).id : null;
     const projectPath = groupId ? null : this.validateBotProject(params.projectPath);
     const isolation = params.isolation === "local" ? "local" : "worktree";
     const scheduleState = this.botRuntime.validateSchedule(schedule, timezone, enabled, triggerType);
-    const webhookFilter = this.parseBotWebhookFilter(params.webhookFilter);
+    if (webhookFilter.gitHubCheck) requireCheckPolicy({ trigger_type: triggerType, group_id: groupId, isolation,
+      project_path: projectPath, require_signature: Number(params.requireSignature !== false) });
     const id = `auto_${randomUUID().slice(0, 10)}`;
     const webhookToken = triggerType === "webhook" ? randomBytes(24).toString("base64url") : null;
     const signingKey = triggerType === "webhook" ? randomBytes(32).toString("base64url") : null;
@@ -5718,6 +5745,12 @@ export class DaemonControlHub {
     if (params.isolation !== undefined) patch.isolation = params.isolation === "local" ? "local" : "worktree";
     if (params.webhookFilter !== undefined) patch.webhookFilter = this.parseBotWebhookFilter(params.webhookFilter);
     if (params.requireSignature !== undefined) patch.requireSignature = params.requireSignature !== false;
+    const oldFilter = automationView(current).webhookFilter;
+    const nextFilter = patch.webhookFilter ?? oldFilter;
+    if (oldFilter.gitHubCheck && !nextFilter.gitHubCheck) throw new Error("GitHub 检查不能降级为通用 Webhook");
+    if (nextFilter.gitHubCheck) requireCheckPolicy({ trigger_type: triggerType, group_id: groupId,
+      isolation: patch.isolation ?? current.isolation, require_signature: Number(patch.requireSignature ?? current.require_signature),
+      project_path: patch.projectPath === undefined ? current.project_path : patch.projectPath });
     daemonDb.updateBotAutomation(current.id, patch);
     return this.requireBotAutomation(current.id);
   }
@@ -5729,7 +5762,10 @@ export class DaemonControlHub {
       try { parsed = JSON.parse(value); } catch { throw new Error("Webhook 过滤条件必须是合法 JSON"); }
     }
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("Webhook 过滤条件必须是对象");
-    const filter = parsed as { events?: unknown; type?: unknown; rules?: unknown };
+    const filter = parsed as { gitHubCheck?: unknown; events?: unknown; type?: unknown; rules?: unknown };
+    if (filter.gitHubCheck !== undefined) {
+      return { events: ["check_run"], gitHubCheck: parseGitHubCheckTarget(filter.gitHubCheck) };
+    }
     if (filter.events !== undefined && (!Array.isArray(filter.events) || filter.events.some((e) => typeof e !== "string"))) {
       throw new Error("events 必须是字符串数组");
     }
@@ -6387,7 +6423,7 @@ export class DaemonControlHub {
 
   /** Attach an isolated checkout only once the job can run (and, for manual mode, after review). */
   private materializeTaskWorktree(task: TaskRow): WorktreeInfo {
-    const worktree = createWorktree(task.workspacePath, task.workerId ?? task.id);
+    const worktree = createWorktree(task.workspacePath, task.workerId ?? task.id, checkForTask(task.id));
     daemonDb.attachTaskWorktree(task.id, worktree);
     if (task.workerId) daemonDb.attachWorkerWorktree(task.workerId, worktree);
     this.broadcast({
@@ -6421,6 +6457,7 @@ export class DaemonControlHub {
     requirePlanApproval?: boolean;
     /** 含 Webhook 等不可信事件：禁止任务结束后自动提炼长期记忆。 */
     hasUntrustedEvent?: boolean;
+    gitHubRunId?: string;
     /** Bot 可显式选择 local；群聊/Run 缺省仍强制独立 worktree。 */
     isolation?: "worktree" | "local";
   }): { workerId: string; taskId: string; status: string } {
@@ -6471,6 +6508,7 @@ export class DaemonControlHub {
         modelSelection: params.modelSelection
       }
     });
+    if (params.gitHubRunId) linkCheckTask(params.gitHubRunId, taskId);
     daemonDb.appendTaskTranscript({ taskId, round: 1, role: "user", content: params.prompt });
     if (params.keepOpen) daemonDb.setWorkerFlags(workerId, { keepOpen: true });
     const { instruction } = daemonDb.enqueueWorkerInstruction(workerId, {

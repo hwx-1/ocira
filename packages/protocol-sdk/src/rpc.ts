@@ -34,6 +34,7 @@ export interface TaskCheckpoint {
   commitSha?: string;
   operationId?: string;
   ownerBotId?: string;
+  gitHubCheck?: import("./bots.js").GitHubCheckSource;
 }
 
 export const RpcRequestSchema = z.object({

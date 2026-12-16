@@ -60,6 +60,26 @@ function setup(id: string, gitTask = false) {
     done: () => hub.finishTask(id, "completed") };
 }
 
+it("pins GitHub review worktrees to the verified commit, never a new checkout HEAD or another remote", async () => {
+  const { createWorktree, discardWorktree } = await import("../sandbox/git-worktree.js");
+  const { cwd, git } = setup("source-pin", true);
+  git("remote", "add", "origin", "git@github.com:Test/Project.git");
+  const headSha = git("rev-parse", "HEAD");
+  const pin = { repository: "test/project", headSha };
+  git("add", "--", "draft");
+  git("commit", "-qm", "later");
+  const worktree = createWorktree(cwd, "check-pinned", pin);
+  try {
+    expect(worktree.baseRef).toBe(headSha);
+    expect(fs.existsSync(path.join(worktree.worktreePath, "draft"))).toBe(false);
+  } finally { discardWorktree(worktree); }
+  git("remote", "set-url", "origin", "https://example.org/test/project");
+  expect(() => createWorktree(cwd, "wrong-repo", pin)).toThrow();
+  git("remote", "set-url", "origin", "https://github.com/test/project.git");
+  expect(() => createWorktree(cwd, "bad-ref", { ...pin, headSha: "HEAD" })).toThrow();
+  expect(() => createWorktree(cwd, "missing-src", { ...pin, headSha: "1".repeat(40) })).toThrow();
+}, 45_000);
+
 it("rejects a stale Bot acceptance when a verified branch changes, preserving both draft and receipt", async () => {
   const { runView } = await import("../system/bot-runtime.js");
   const { decideBotRun } = await import("../system/bot-review.js");

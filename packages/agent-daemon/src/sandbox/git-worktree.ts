@@ -103,7 +103,26 @@ function linkIgnoredNodeModules(repoRoot: string, worktreePath: string): void {
   }
 }
 
-export function createWorktree(workspacePath: string, taskId: string): WorktreeInfo {
+type PinnedCommit = { repository: string; headSha: string };
+
+/** Only an already present object in the explicitly configured GitHub project can be used. */
+export function verifyProjectCommit(workspacePath: string, pin: PinnedCommit) {
+  const origin = git(workspacePath, ["config", "--get", "remote.origin.url"]);
+  const match = /^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)([a-z\d-]+\/[a-z\d._-]+?)(?:\.git)?\/?$/i.exec(origin);
+  if (!match || match[1].toLowerCase() !== pin.repository.toLowerCase()) {
+    throw new Error("项目 origin 与 GitHub 检查仓库不一致");
+  }
+  if (!/^[a-f0-9]{40}$/.test(pin.headSha)) throw new Error("无效的 GitHub 提交");
+  try {
+    // Disable implicit object downloads from partial clones, too.
+    const sha = git(workspacePath, ["rev-parse", "--verify", pin.headSha + "^{commit}"], GIT_TIMEOUT_MS,
+      { ...process.env, GIT_NO_LAZY_FETCH: "1", GIT_NO_REPLACE_OBJECTS: "1" });
+    if (sha === pin.headSha) return sha;
+  } catch { /* Show a bounded message, never an origin URL or credentials. */ }
+  throw new Error("本机尚无该 PR 的提交，请同步后再试");
+}
+
+export function createWorktree(workspacePath: string, taskId: string, pin?: PinnedCommit): WorktreeInfo {
   if (!fs.existsSync(workspacePath)) {
     throw new Error(`项目目录不存在: ${workspacePath}`);
   }
@@ -111,9 +130,10 @@ export function createWorktree(workspacePath: string, taskId: string): WorktreeI
     throw new Error("该项目不是 Git 仓库，无法使用工作树隔离。请切换为「本地目录」模式，或先 git init 并提交一次。");
   }
   const repoRoot = git(workspacePath, ["rev-parse", "--show-toplevel"]);
+  const pinned = pin && verifyProjectCommit(repoRoot, pin);
   let baseRef: string;
   try {
-    baseRef = git(repoRoot, ["rev-parse", "HEAD"]);
+    baseRef = pinned ?? git(repoRoot, ["rev-parse", "HEAD"]);
   } catch {
     throw new Error("Git 仓库还没有任何提交，无法创建工作树。请先完成一次初始提交。");
   }
@@ -124,7 +144,7 @@ export function createWorktree(workspacePath: string, taskId: string): WorktreeI
 
   fs.mkdirSync(path.dirname(worktreePath), { recursive: true });
   git(repoRoot, ["worktree", "add", "-b", branch, worktreePath, baseRef]);
-  linkIgnoredNodeModules(repoRoot, worktreePath);
+  if (!pin) linkIgnoredNodeModules(repoRoot, worktreePath);
   return { worktreePath, branch, baseRef, repoRoot };
 }
 

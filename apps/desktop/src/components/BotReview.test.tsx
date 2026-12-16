@@ -17,6 +17,15 @@ const current: BotRun = {
 const props = { onOpenTask: vi.fn(), onCancel: vi.fn(), onRetry: vi.fn(), onReview: vi.fn() };
 
 describe("Bot 验收清单", () => {
+  it("显示核验过的 PR、检查和对应版本，停用脱离来源的重试", () => {
+    const runs: BotRun[] = [{ ...base, gitHubCheck: { repository: "acme/project", pullNumber: 5,
+      headSha: "cd".repeat(20), checkId: 11, checkName: "unit", pullUrl: "https://github.com/acme/project/pull/5" } }];
+    const html = renderToStaticMarkup(<RunHistory runs={runs} {...props} />);
+    expect(html).toContain("acme/project#5");
+    expect(html).toContain("cdcdcdcdcd");
+    expect(html).toContain("unit");
+    expect(html).not.toContain("重试为新运行");
+  });
   it("先显示待决事项，展示提交版本和检查数，用原任务查看结果", () => {
     const runs = [base, current, { ...base, id: "q", status: "queued" as const },
       { ...base, id: "ask", status: "waiting_input" as const, result: "要选哪个分支？" }];

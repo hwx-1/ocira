@@ -221,7 +221,7 @@ export function BotInspector({
                 <div key={auto.id} className="rounded-xl bg-surface p-3">
                   <div className="flex items-center justify-between gap-2">
                     <span className="truncate text-[12.5px] font-medium text-fg">{auto.name}</span>
-                    {onRunAutomation && auto.enabled && (
+                    {onRunAutomation && auto.enabled && !auto.webhookFilter.gitHubCheck && (
                       <button
                         type="button"
                         disabled={runningAutoId === auto.id}

@@ -1,9 +1,11 @@
 import { createHmac } from "node:crypto";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import type { BotDispatchRequest } from "./bot-runtime.js";
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "myagent-webhook-"));
 process.env.MYAGENT_HOME = home;
@@ -21,6 +23,8 @@ function freePort(): Promise<number> {
 }
 
 let db: typeof import("../db/sqlite.js").daemonDb;
+let runView: typeof import("./bot-runtime.js").runView;
+const dispatched: BotDispatchRequest[] = [];
 let runtime: InstanceType<typeof import("./bot-runtime.js").BotRuntime>;
 let webhook: typeof import("./bot-webhook-server.js").botWebhookServer;
 let base = "";
@@ -36,6 +40,7 @@ beforeAll(async () => {
   process.env.BOT_WEBHOOK_PORT = String(port);
   ({ daemonDb: db } = await import("../db/sqlite.js"));
   const { BotRuntime } = await import("./bot-runtime.js");
+  ({ runView } = await import("./bot-runtime.js"));
   ({ botWebhookServer: webhook } = await import("./bot-webhook-server.js"));
   db.createBot({
     id: "bot_hook_http", name: "Hook", avatar: "🤖", expertId: "expert", persona: "",
@@ -48,7 +53,10 @@ beforeAll(async () => {
     webhookFilter: {}, requireSignature: true
   });
   runtime = new BotRuntime({
-    dispatch: () => ({ workerId: "worker_hook", taskId: "task_hook", status: "accepted" }),
+    dispatch: request => {
+      dispatched.push(request);
+      return { workerId: "worker_hook", taskId: request.gitHubCheck ? request.runId : "task_hook", status: "accepted" };
+    },
     cancelTask: () => undefined,
     emit: () => undefined
   });
@@ -139,5 +147,167 @@ describe("通用 Webhook HTTP", () => {
     db.updateBotAutomation("auto_hook_http", { enabled: false });
     const disabled = await post('{"ok":true}', { delivery: "disabled-1" });
     expect(disabled.status).toBe(401);
+  });
+});
+
+describe("GitHub PR 检查事件", () => {
+  const project = path.join(home, "project");
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: project, encoding: "utf8", stdio: "pipe" }).trim();
+  let sha: string;
+  const config = { repository: "test/project", pullNumber: 17, ignoreActor: "our-bot[bot]" };
+  const check = { id: 2001, status: "completed", conclusion: "failure", name: "unit", head_sha: "",
+    pull_requests: [{ number: 17, head: { sha: "" } }], output: { text: "UNTRUSTED_LOG_DO_NOT_FORWARD" } };
+  const event = { action: "completed", repository: { full_name: "Test/Project" }, sender: { login: "source" }, check_run: check };
+  const repo = { full_name: "test/project" };
+  const pull = { number: 17, state: "open", base: { repo }, head: { sha: "", repo } };
+  beforeAll(() => {
+    fs.mkdirSync(project);
+    git("init", "-q", "-b", "fixtures");
+    git("-c", "user.name=Tests", "-c", "user.email=qa@invalid", "commit", "-qm", "fixture", "--allow-empty");
+    git("remote", "add", "origin", "https://github.com/test/project.git");
+    sha = git("rev-parse", "HEAD");
+    pull.head.sha = check.head_sha = check.pull_requests[0].head.sha = sha;
+  });
+  const api = vi.fn();
+  const nativeFetch = globalThis.fetch;
+  let count = 0;
+  let target = "";
+  let url = "";
+  beforeEach(() => {
+    const key = "native" + String(++count).padStart(28, "0");
+    target = "auto_" + key;
+    url = base.replace(token, key);
+    db.createBotAutomation({
+      id: target, botId: "bot_hook_http", name: "原生检查", prompt: "确认失败原因", enabled: true,
+      triggerType: "webhook", projectPath: project, isolation: "worktree", schedule: null,
+      timezone: "UTC", nextRunAt: null, webhookToken: key, webhookSigningKey: secret,
+      webhookFilter: { gitHubCheck: config }, requireSignature: true
+    });
+    api.mockReset().mockImplementation(async (input: string | URL, init?: RequestInit) => {
+      const address = new URL(input);
+      expect(address.origin).toBe("https://api.github.com");
+      expect(init?.redirect).toBe("error");
+      expect(new Headers(init?.headers).has("authorization")).toBe(false);
+      if (address.pathname === "/repos/test/project/pulls/17") return Response.json(pull);
+      expect(address.pathname).toBe("/repos/test/project/commits/" + sha + "/check-runs");
+      expect(address.searchParams.get("filter")).toBe("latest");
+      expect(address.searchParams.get("check_name")).toBe(check.name);
+      return Response.json({ total_count: 1, check_runs: [check] });
+    });
+    vi.stubGlobal("fetch", api);
+    dispatched.length = 0;
+  });
+  afterEach(() => vi.unstubAllGlobals());
+
+  async function deliver(body: unknown = event, id = "delivery-1", signature?: string, eventName = "check_run") {
+    const raw = JSON.stringify(body);
+    const digest = "sha256=" + createHmac("sha256", secret).update(raw).digest("hex");
+    const response = await nativeFetch(url, { method: "POST", body: raw, headers: {
+      "content-type": "application/json", "x-github-event": eventName, "x-github-delivery": id,
+      "x-hub-signature-256": signature ?? digest
+    } });
+    return { httpStatus: response.status, ...await response.json() as { runId?: string; duplicate?: boolean } };
+  }
+
+  it("验签并核对当前 PR 和最新失败，同一提交只派发一次，事件正文不进入指令", async () => {
+    const first = await deliver();
+    expect(first.runId).toBeTruthy();
+    expect(api).toHaveBeenCalledTimes(2);
+    expect(dispatched).toHaveLength(1);
+    expect(dispatched[0]).toMatchObject({ requireApproval: true, hasUntrustedEvent: true, gitHubCheck: {
+      repository: "test/project", pullNumber: 17, headSha: sha, checkId: 2001, checkName: "unit",
+      pullUrl: "https://github.com/test/project/pull/17"
+    } });
+    expect(dispatched[0].effectivePrompt).not.toContain("UNTRUSTED_LOG_DO_NOT_FORWARD");
+    expect(dispatched[0].effectivePrompt).toContain(sha);
+    const run = db.getBotRun(first.runId!)!;
+    expect(run.prompt).not.toContain(sha);
+    expect(runView(run).gitHubCheck?.headSha).toBe(sha);
+    expect((await deliver()).runId).toBe(first.runId);
+    expect((await deliver({ ...event, check_run: { ...check, id: 3000 } }, "new-id")).runId).toBe(first.runId);
+    expect(dispatched).toHaveLength(1);
+    expect(api).toHaveBeenCalledTimes(2);
+    expect(() => runtime.trigger({ automationId: target, source: "manual" })).toThrow();
+    db.updateBotRun(run.id, { status: "failed" });
+    expect(() => runtime.retry(run.id)).toThrow();
+  });
+
+  it("签名模式互不替代，不能通过取消签名要求绕开", async () => {
+    const rejected = await deliver(event, "1", sign(String(Date.now()), JSON.stringify(event)));
+    expect(rejected.runId).toBeFalsy();
+    db.updateBotAutomation(target, { requireSignature: false });
+    expect((await deliver()).runId).toBeFalsy();
+    expect(dispatched).toHaveLength(0);
+    expect(api).not.toHaveBeenCalled();
+  });
+
+  it("过滤成功、无关联、旧头、自身活动、其他仓库和错误事件类型", async () => {
+    const other = "b".repeat(40);
+    const bodies = [{ ...event, action: "created" }, { ...event, sender: { login: "OUR-BOT[bot]" } },
+      { ...event, repository: { full_name: "elsewhere/repo" } }, { ...event, check_run: { ...check, conclusion: "success" } },
+      { ...event, check_run: { ...check, pull_requests: [] } },
+      { ...event, check_run: { ...check, pull_requests: [{ number: 17, head: { sha: other } }] } },
+      { ...event, check_run: { ...check, pull_requests: [{ number: 18, head: { sha } }] } }];
+    for (const [i, body] of bodies.entries()) expect((await deliver(body, String(i))).runId).toBeFalsy();
+    expect((await deliver(event, "other", undefined, "pull_request")).runId).toBeFalsy();
+    expect(api).not.toHaveBeenCalled();
+    expect(dispatched).toHaveLength(0);
+  });
+
+  it("重跑已成功、PR 已更新或只读核对失败时禁止派发，允许稍后重投", async () => {
+    const good = api.getMockImplementation()!;
+    api.mockImplementation(async (input: string | URL, init: RequestInit) => String(input).includes("/pulls/")
+      ? Response.json({ ...pull, head: { repo, sha: "b".repeat(40) } }) : good(input, init));
+    expect((await deliver()).runId).toBeFalsy();
+    api.mockImplementation(async (input: string | URL, init: RequestInit) => String(input).includes("/check-runs")
+      ? Response.json({ total_count: 1, check_runs: [{ ...check, id: 2500, conclusion: "success" }] }) : good(input, init));
+    expect((await deliver()).runId).toBeFalsy();
+    api.mockImplementation(async () => new Response("", { status: 503 }));
+    expect((await deliver()).runId).toBeFalsy();
+    expect(dispatched).toHaveLength(0);
+    api.mockImplementation(good);
+    expect((await deliver()).runId).toBeTruthy();
+    expect(dispatched).toHaveLength(1);
+  });
+
+  it("本地仓库不匹配或前一任务仍在处理时，不消耗投递编号，恢复后允许重投", async () => {
+    git("remote", "set-url", "origin", "https://github.com/test/other.git");
+    try { expect((await deliver()).httpStatus).toBe(409); }
+    finally { git("remote", "set-url", "origin", "https://github.com/test/project.git"); }
+    const active = db.createBotRun({ id: "busy", automationId: target, botId: "bot_hook_http", triggerType: "manual",
+      projectPath: project, prompt: "previous", status: "running" });
+    expect((await deliver()).httpStatus).toBe(409);
+    db.updateBotRun(active.run.id, { status: "completed" });
+    expect((await deliver()).runId).toBeTruthy();
+    expect(dispatched).toHaveLength(1);
+  });
+
+  it("等待版本核对期间已被另一请求判定过期，旧的成功响应不能恢复执行", async () => {
+    const { linkCheckTask, validateCheckTask } = await import("./github-check.js");
+    const { runId } = await deliver();
+    db.createTask({ id: runId!, botId: "bot_hook_http", prompt: "验证", workspacePath: project,
+      requirePlanApproval: true, untrustedEvent: true, isolation: "worktree" });
+    linkCheckTask(runId!, runId!);
+    const good = api.getMockImplementation()!;
+    api.mockImplementationOnce((input: string | URL, init: RequestInit) => {
+      db.db.prepare("UPDATE github_check_sources SET superseded=1 WHERE run_id=?").run(runId);
+      return good(input, init);
+    });
+    await expect(validateCheckTask(runId!)).rejects.toThrow(/已变化，原任务不能继续交付/);
+  });
+
+  it("两个并发投递和一次异步核对期间停用都安全", async () => {
+    const good = api.getMockImplementation()!;
+    api.mockImplementation(async (input: string | URL, init: RequestInit) => {
+      db.updateBotAutomation(target, { enabled: false });
+      return good(input, init);
+    });
+    expect((await deliver()).runId).toBeFalsy();
+    db.updateBotAutomation(target, { enabled: true });
+    api.mockImplementation(good);
+    const [a, b] = await Promise.all([deliver(event, "one"), deliver(event, "two")]);
+    expect(a.runId).toBeTruthy();
+    expect(b.runId).toBe(a.runId);
+    expect(dispatched).toHaveLength(1);
   });
 });

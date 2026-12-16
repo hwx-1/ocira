@@ -31,7 +31,7 @@ const nodeRequire = createRequire(import.meta.url);
 const daemonDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const entry = path.join(daemonDir, "src/index.ts");
 
-async function freePort(): Promise<number> {
+export async function freePort(): Promise<number> {
   return new Promise((resolve, reject) => {
     const server = net.createServer();
     server.unref();

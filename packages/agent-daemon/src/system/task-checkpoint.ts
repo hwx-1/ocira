@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type { TaskCheckpoint, TaskCheckReceipt } from "@myagent/protocol-sdk";
 import { daemonDb as db, type TaskRow } from "../db/sqlite.js";
+import { checkForTask } from "./github-check.js";
 
 interface Step {
   status: string;
@@ -64,6 +65,7 @@ export function readCheckpoint(taskId: string, round?: number): TaskCheckpoint |
     ...facts, status: facts.status === "running" && task.status === "queued" ? "queued" : facts.status,
     possibleChanges: !!possibleChanges, totalChecks: checks.length, passedChecks: checks.filter(c => c.status === "passed").length,
     ...(task.botId && { ownerBotId: task.botId }),
+    ...(task.untrustedEvent && { gitHubCheck: checkForTask(taskId) }),
     ...(task.baseRef && { baseRef: task.baseRef }),
     ...(proof.commitSha && { commitSha: proof.commitSha }),
     ...(proof.operationId && { operationId: proof.operationId }),
@@ -75,6 +77,7 @@ export function readCheckpoint(taskId: string, round?: number): TaskCheckpoint |
 export function receiptSummary(point?: TaskCheckpoint): string | undefined {
   if (!point) return;
   const parts: string[] = [];
+  if (point.gitHubCheck) parts.push(`PR ${point.gitHubCheck.pullUrl} · ${point.gitHubCheck.headSha.slice(0, 10)}`);
   if (point.total > 1 || (point.status === "interrupted" && point.total)) parts.push(`步骤完成 ${point.completed}/${point.total}`);
   if (point.totalChecks) parts.push(`检查通过 ${point.passedChecks}/${point.totalChecks}`);
   if (point.delivery === "task_branch" && point.commitSha) {
