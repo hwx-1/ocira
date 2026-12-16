@@ -7,6 +7,9 @@ export interface BackfillRecord {
 
 export interface EventGapResult<T extends BackfillRecord> {
   events: T[];
+  nextSinceSeq?: number;
+  hasMore?: boolean;
+  historyPruned?: boolean;
 }
 
 /**
@@ -22,7 +25,8 @@ export async function drainEventGap<T extends BackfillRecord>(params: {
   toSeq?: number;
   fetchPage: (sinceSeq: number, limit: number) => Promise<EventGapResult<T>>;
   onRecord: (record: T) => void;
-  onAck: (seq: number) => void | Promise<void>;
+  onAck: (seq: number) => void | Promise<void | number>;
+  onPruned?: () => void;
   shouldContinue?: () => boolean;
   pageSize?: number;
   maxPages?: number;
@@ -31,6 +35,7 @@ export async function drainEventGap<T extends BackfillRecord>(params: {
   const maxPages = Math.max(1, params.maxPages ?? MAX_BACKFILL_PAGES);
   let cursor = Math.max(0, Math.floor(params.fromSeq) - 1);
   let records = 0;
+  let pruned = false;
 
   for (let page = 0; page < maxPages; page += 1) {
     if (params.shouldContinue && !params.shouldContinue()) {
@@ -43,28 +48,27 @@ export async function drainEventGap<T extends BackfillRecord>(params: {
       return { cursor, completed: false, pages: page + 1, records };
     }
     const pageRecords = result.events ?? [];
-    if (pageRecords.length === 0) {
-      await params.onAck(cursor);
-      return { cursor, completed: true, pages: page + 1, records };
+    if (result.historyPruned && !pruned) {
+      pruned = true;
+      params.onPruned?.();
     }
 
     const pageStartCursor = cursor;
     for (const record of pageRecords) {
-      if (!Number.isFinite(record.seq)) continue;
+      if (!Number.isSafeInteger(record.seq) || record.seq <= cursor) continue;
       params.onRecord(record);
       cursor = Math.max(cursor, record.seq);
       records += 1;
     }
 
-    // 服务端异常返回旧游标时不能忙循环；已处理记录仍可 ack 到实际高水位。
+    // 宿主可能过滤了整页事件，仍应推进到该页实际读取的位置。
+    if (Number.isSafeInteger(result.nextSinceSeq)) cursor = Math.max(cursor, result.nextSinceSeq!);
+    const head = await params.onAck(cursor);
     if (cursor === pageStartCursor) {
-      await params.onAck(cursor);
-      return { cursor, completed: false, pages: page + 1, records };
+      const completed = pageRecords.length === 0 && !result.hasMore && !(head && head > cursor);
+      return { cursor, completed, pages: page + 1, records };
     }
-
-    await params.onAck(cursor);
-    // 即使 cursor 已超过本次 gapTo，也要再拉一页确认没有暂停期间产生的新缺口。
-    if (pageRecords.length < pageSize) {
+    if (!(result.hasMore ?? pageRecords.length >= pageSize) && !(head && head > cursor)) {
       return { cursor, completed: true, pages: page + 1, records };
     }
   }

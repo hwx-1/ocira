@@ -4,7 +4,7 @@
  * 约定（对齐 Orca 拉起「任意 CLI agent」的方式）：
  * - 首条指令走 argv 槽位：`<cmd> [args] -- "<spec>"`；
  * - 后续指令等 TUI 空闲后用 bracketed paste 注入（`\x1b[200~ … \x1b[201~` + 回车）；
- * - 打断发中断键（Ctrl-C）；回合结束以「静默一段时间」判定（tui-idle）；
+ * - 静默只触发人工复核，新的终端输出会使待确认结果失效；
  * - 进程退出且未确认回合完成时，状态不可证（unverifiable），上层不得自动恢复。
  *
  * 安全边界：只允许通过 worker 指令队列注入（上层走审批），不提供任意终端打字通道；
@@ -69,6 +69,7 @@ interface CliSession {
   info: CliSessionInfo;
   proc: import("node-pty").IPty;
   buffer: string;
+  onActivity?: (reason: string) => void;
 }
 
 const BUFFER_LIMIT = 256 * 1024;
@@ -122,12 +123,14 @@ export class WorkerCliRuntime {
       session.buffer = (session.buffer + data).slice(-BUFFER_LIMIT);
       info.lastOutputAt = Date.now();
       info.outputBytes += Buffer.byteLength(data);
+      session.onActivity?.("cli-resumed");
       this.emit({ type: "worker.output", workerId: params.workerId, data });
     });
     proc.onExit(({ exitCode }) => {
       info.exited = true;
       info.exitCode = exitCode ?? null;
       this.sessions.delete(params.workerId);
+      session.onActivity?.("cli-exit");
       this.emit({ type: "worker.exit", workerId: params.workerId, exitCode: exitCode ?? null });
     });
     return info;
@@ -166,6 +169,21 @@ export class WorkerCliRuntime {
     const session = this.sessions.get(workerId);
     if (!session) return null;
     return session.buffer.slice(-maxBytes);
+  }
+
+  /** Invalidate a pending review on the first new byte, exit, or overall turn deadline. */
+  public onActivity(workerId: string, deadline: number, notify: (reason: string) => void) {
+    const session = this.sessions.get(workerId);
+    if (!session) throw new Error("外部 CLI 已退出");
+    const clear = () => {
+      clearTimeout(timer);
+      if (session.onActivity === invalidate) delete session.onActivity;
+    };
+    const invalidate = (reason: string) => { clear(); notify(reason); };
+    const timer = setTimeout(() => invalidate("cli-timeout"), Math.max(0, deadline - Date.now()));
+    timer.unref();
+    session.onActivity = invalidate;
+    return clear;
   }
 
   /** 静默 idleMs 视为 TUI 空闲 */

@@ -811,10 +811,10 @@ function InlineApprovalCard({
       )}
       <div className="mt-2.5 flex gap-2">
         <Button size="sm" variant="success" disabled={busy} onClick={() => void onResolve(approval.approvalId, true)}>
-          允许
+          {approval.actionType === "terminal.complete" ? "确认并提交" : "允许"}
         </Button>
         <Button size="sm" variant="outline" disabled={busy} onClick={() => void onResolve(approval.approvalId, false)}>
-          拒绝
+          {approval.actionType === "terminal.complete" ? "保留草稿" : "拒绝"}
         </Button>
       </div>
     </div>

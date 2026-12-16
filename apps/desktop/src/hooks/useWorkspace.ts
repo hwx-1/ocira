@@ -15,9 +15,7 @@ import {
   type TaskSummary
 } from "../lib/workspace-types";
 
-interface TaskEventsResult {
-  events: { seq: number; taskId: string; event: Record<string, unknown>; createdAt?: number }[];
-}
+import { readTaskDetail, type TaskEventsResult } from "../lib/task-detail-replay";
 
 /**
  * 工作台数据源：任务列表 + 按任务聚合的时间线 + 专家 / 模型 / 待审批。
@@ -52,8 +50,7 @@ export function useWorkspace(enabled: boolean) {
   const tasksRef = useRef(tasks);
   tasksRef.current = tasks;
   /** 正在回放加载的任务：期间到达的实时事件先入缓冲，回放完成后按 seq 归并 */
-  const loadingTasksRef = useRef<Set<string>>(new Set());
-  const liveBufferRef = useRef<Record<string, Record<string, unknown>[]>>({});
+  const loadingTasksRef = useRef(new Map<string, Record<string, unknown>[]>());
 
   const refreshTasks = useCallback(async () => {
     const list = await daemonRpc.request<TaskSummary[]>("task.list", { limit: 100 });
@@ -195,6 +192,7 @@ export function useWorkspace(enabled: boolean) {
     setLoading(true);
     setError(null);
     // 重连后旧详情失效，选中时按 seq 全量回放重建
+    loadingTasksRef.current.clear();
     setDetails((prev) => {
       const next: Record<string, TaskDetail> = {};
       for (const [id, d] of Object.entries(prev)) next[id] = { ...d, loaded: false };
@@ -218,38 +216,21 @@ export function useWorkspace(enabled: boolean) {
   /** 拉取任务全部历史事件并重建时间线（按 seq 分页拉满，避免超过单页 2000 条被截断；force=true 时强制重建） */
   const ensureDetail = useCallback(async (taskId: string, force = false) => {
     const existing = detailsRef.current[taskId];
-    if ((!force && existing?.loaded) || loadingTasksRef.current.has(taskId)) return;
-    loadingTasksRef.current.add(taskId);
+    if (!force && (existing?.loaded || loadingTasksRef.current.has(taskId))) return;
+    const buffer: Record<string, unknown>[] = [];
+    loadingTasksRef.current.set(taskId, buffer);
+    const current = () => loadingTasksRef.current.get(taskId) === buffer;
     try {
-      const PAGE_LIMIT = 2000;
-      const MAX_PAGES = 50;
-      let sinceSeq = 0;
-      let detail = emptyDetail(true);
-      for (let page = 0; page < MAX_PAGES; page++) {
-        const res = await daemonRpc.request<TaskEventsResult>("task.events", { taskId, sinceSeq, limit: PAGE_LIMIT });
-        const rows = res.events ?? [];
-        for (const row of rows) {
-          // 回放时用落库时间补齐事件时间戳，保证步骤耗时（「已处理 2m 13s」）可还原
-          const evTs = (row.event as Record<string, unknown>).timestamp;
-          const timestamp = typeof evTs === "number" ? evTs : row.createdAt;
-          if ((row.taskId && row.taskId !== taskId) || (row.event.taskId && row.event.taskId !== taskId)) continue;
-          detail = applyTaskEvent(detail, { ...row.event, taskId, seq: row.seq, timestamp });
-        }
-        if (rows.length < PAGE_LIMIT) break;
-        const nextSeq = rows[rows.length - 1]?.seq ?? sinceSeq;
-        if (nextSeq <= sinceSeq) break;
-        sinceSeq = nextSeq;
-      }
-      for (const ev of liveBufferRef.current[taskId] ?? []) {
-        detail = applyTaskEvent(detail, ev);
-      }
-      delete liveBufferRef.current[taskId];
+      const detail = await readTaskDetail(taskId,
+        (sinceSeq, limit) => daemonRpc.request<TaskEventsResult>("task.events", { taskId, sinceSeq, limit }),
+        current, buffer);
+      if (!detail || !current()) return;
       detailsRef.current = { ...detailsRef.current, [taskId]: detail };
       setDetails((prev) => ({ ...prev, [taskId]: detail }));
     } catch {
-      setDetails((prev) => ({ ...prev, [taskId]: prev[taskId] ?? emptyDetail(true) }));
+      if (current()) setDetails((prev) => ({ ...prev, [taskId]: prev[taskId] ?? emptyDetail(false) }));
     } finally {
-      loadingTasksRef.current.delete(taskId);
+      if (current()) loadingTasksRef.current.delete(taskId);
     }
   }, []);
 
@@ -316,9 +297,8 @@ export function useWorkspace(enabled: boolean) {
       const taskId = typeof ev.taskId === "string" ? ev.taskId : null;
       if (!taskId) return;
 
-      if (type === "task.turn_edited") {
+      if (type === "task.turn_edited" || type === "task.round_recalled") {
         // 某一轮被覆盖：旧时间线已从事件流删除，必须从头回放，避免残留旧轮次。
-        loadingTasksRef.current.delete(taskId);
         void ensureDetail(taskId, true);
         void refreshTasks().catch(() => undefined);
         return;
@@ -362,9 +342,7 @@ export function useWorkspace(enabled: boolean) {
         // 主聊天、群聊的后台任务也会收到动作；按任务复用同一条带 seq 的回放流。
         void ensureDetail(taskId);
       }
-      if (loadingTasksRef.current.has(taskId)) {
-        (liveBufferRef.current[taskId] ??= []).push(ev);
-      }
+      loadingTasksRef.current.get(taskId)?.push(ev);
       if (detail?.loaded) {
         setDetails((prev) => {
           const cur = prev[taskId];
@@ -383,6 +361,7 @@ export function useWorkspace(enabled: boolean) {
       unsubState();
       unsubEvent();
       window.clearInterval(modelsTimer);
+      loadingTasksRef.current.clear();
     };
   }, [enabled, loadBasics, refreshTasks, refreshModels, refreshProjects, refreshPlugins, refreshSkills, refreshExperts, refreshMemories, ensureDetail]);
 

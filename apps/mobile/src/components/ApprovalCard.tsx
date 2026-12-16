@@ -73,8 +73,8 @@ export function ApprovalCard({
       ) : null}
       {pending && !readOnly ? (
         <View style={styles.actions}>
-          <Button label="拒绝" accessibilityLabel={`拒绝：${action}`} variant="secondary" onPress={() => onResolve(false)} disabled={busy} style={styles.grow} />
-          <Button label="允许" accessibilityLabel={`允许：${action}`} onPress={() => onResolve(true)} disabled={busy} style={styles.grow} />
+          <Button label={approval.actionType === "terminal.complete" ? "保留草稿" : "拒绝"} accessibilityLabel={`拒绝：${action}`} variant="secondary" onPress={() => onResolve(false)} disabled={busy} style={styles.grow} />
+          <Button label={approval.actionType === "terminal.complete" ? "确认并提交" : "允许"} accessibilityLabel={`允许：${action}`} onPress={() => onResolve(true)} disabled={busy} style={styles.grow} />
         </View>
       ) : null}
     </View>

@@ -25,6 +25,7 @@ import {
   TaskInputKeySchema,
   formatTaskInputReply,
   type TaskInput,
+  type TaskCheckReceipt,
   type AttachmentInfo,
   type BotInfo,
   type BotTaskCreatedResult,
@@ -81,9 +82,10 @@ import { buildTurnConversationMessages } from "../orchestrator/turn-history.js";
 import { createWorkspaceTools } from "../sandbox/fs-safe.js";
 import type { ApprovalDecision } from "../sandbox/approvals.js";
 import { APP_VERSION, DAEMON_VERSION } from "../version.js";
+import { applyTaskWorktree } from "../system/worktree-delivery.js";
 import {
-  applyWorktreeToWorkspace,
-  commitWorktreeChanges,
+  reviewWorktree,
+  type WorktreeRevision,
   createWorktree,
   discardWorktree,
   isGitRepo,
@@ -94,6 +96,9 @@ import {
   worktreeRootOf,
   type WorktreeInfo
 } from "../sandbox/git-worktree.js";
+import { beginAttempt, pendingAttemptId, prepareRecovery, settleAttempt, type TaskReceipt } from "../system/task-settlement.js";
+import { WorkspaceChecks } from "../orchestrator/workspace-checks.js";
+import { persistRunOutcome } from "../system/task-outcomes.js";
 import { PtySandboxRunner } from "../sandbox/pty-runner.js";
 import { TerminalManager } from "../terminal/sessions.js";
 import { WorkerCliRuntime } from "../workers/cli-runtime.js";
@@ -211,14 +216,24 @@ import {
   importProjectConversations, listImportedProjectConversations, readImportedProjectConversation,
   deleteImportedProjectConversation
 } from "../system/project-conversation-archive.js";
-import { BotRuntime, automationView, botRequiresManualApproval, inheritedTaskSecurity, requireBotAutomationGroup, runView, type BotDispatchRequest } from "../system/bot-runtime.js";
+import { BotRuntime, persistBotApproval, automationView, botRequiresManualApproval, inheritedTaskSecurity, requireBotAutomationGroup, runView, type BotDispatchRequest } from "../system/bot-runtime.js";
 import { botWebhookServer, webhookPublicBaseUrl } from "../system/bot-webhook-server.js";
 
 interface PendingApproval {
   resolve: (decision: ApprovalDecision) => void;
   taskId: string;
-  actionType?: string;
+  planRound?: number;
+  invalidated?: string;
   timer?: NodeJS.Timeout;
+}
+
+function recordApprovalChange(taskId: string, events: Record<string, unknown>[], change: () => void) {
+  return daemonDb.db.transaction(() => {
+    change();
+    const update = persistBotApproval(taskId, String(events[0].type));
+    const stored = events.map(event => ({ event, seq: daemonDb.appendTaskEvent(taskId, event) }));
+    return { stored, update };
+  })();
 }
 
 /** 群任务板自动认领：自动派发给空闲 Bot 的指令（与用户手动「让 Bot 认领并开工」保持一致） */
@@ -257,7 +272,7 @@ const WAKING_MAILBOX_TYPES = new Set(["question", "handoff", "dispatch"]);
 /** 邮箱允许的消息类型（不做 decision_gate：审批复用现有三档流） */
 const MAILBOX_TYPES = ["status", "question", "dispatch", "handoff", "worker_done", "escalation"] as const;
 
-/** cli 运行时：静默多久视为 TUI 空闲（回合结束） */
+/** TUI 静默只意味着可以探测，不能证明本轮完成。 */
 const CLI_IDLE_MS = 1500;
 /** cli 运行时：单回合最长等待；超时按失败结算，不自动重试 */
 const CLI_TURN_TIMEOUT_MS = 10 * 60_000;
@@ -270,7 +285,7 @@ interface WorkerWaiter {
 }
 
 /** 给工具的 execute 包一层：记录调用次数（用量分析「工具活动」）+ 跑 pre/post-tool 钩子；统计失败不影响工具本身 */
-function countToolCalls(entry: any, taskId: string, name: string, cwd: string) {
+function countToolCalls(entry: any, taskId: string, name: string, cwd: string, checks?: WorkspaceChecks) {
   if (!entry || typeof entry.execute !== "function") return entry;
   const execute = entry.execute.bind(entry);
   return {
@@ -286,7 +301,9 @@ function countToolCalls(entry: any, taskId: string, name: string, cwd: string) {
       } catch {
         /* 统计写库失败不应阻断任务 */
       }
-      const result = await execute(...args);
+      const result = checks
+        ? await checks.observe(name, args[0] as Record<string, unknown>, () => execute(...args))
+        : await execute(...args);
       const post = runHooks("post-tool", { taskId, cwd, toolName: name });
       if (!post.ok) console.error(`[Hooks] post-tool 钩子失败（任务 ${taskId} · ${name}）: ${post.failure?.reason}`);
       return result;
@@ -443,7 +460,15 @@ export class DaemonControlHub {
   private taskSemaphore = new Semaphore(engineSettings.get().execution.maxConcurrentTasks);
   /** 运行/排队中的任务 -> 取消控制器与启动状态 */
   private taskDocumentTools = new Map<string, ReturnType<typeof createDocumentTool>>();
-  private activeTasks = new Map<string, { controller: AbortController; started: boolean; preparationStarted?: boolean; input?: TaskInput; remember?: { round: number; text: string } }>();
+  private readonly receiptTimers = new Map<string, NodeJS.Timeout>();
+  private activeTasks = new Map<string, {
+    controller: AbortController; attemptId: string; started: boolean; preparationStarted?: boolean;
+    input?: TaskInput; remember?: { round: number; text: string };
+    transcript?: { content: string; toolSummary?: string };
+    reported?: "completed" | "waiting_input" | "failed";
+    checks?: WorkspaceChecks; verified?: TaskCheckReceipt[]; checkedRevision?: WorktreeRevision;
+    postRan?: boolean;
+  }>();
   /** Codex-style mid-turn steering buffer: consumed between tool steps without aborting in-flight work. */
   private steeringQueues = new Map<string, Array<{ followUpId: number; prompt: string }>>();
   private resumingFollowUps = new Map<string, { cancelled: boolean }>();
@@ -648,21 +673,13 @@ export class DaemonControlHub {
           currentPrompt: stripped
         });
       },
-      onTurnCompleted: ({ taskId, round, status, assistantOutput, toolSummary, input }) => {
+      onTurnCompleted: ({ taskId, round, status, assistantOutput, toolSummary, input, signal }) => {
         const active = this.activeTasks.get(taskId);
-        if (active && status === "waiting_input" && input?.round === round) active.input = input;
-        try {
-          if (!assistantOutput.trim() && !toolSummary?.trim()) return;
-          daemonDb.appendTaskTranscript({
-            taskId,
-            round,
-            role: "assistant",
-            content: assistantOutput.trim(),
-            toolSummary: toolSummary?.trim() || null,
-            status
-          });
-        } catch (err) {
-          console.warn(`[Daemon] 保存任务对话记录失败 (${taskId} r${round}): ${String(err)}`);
+        if (!active || active.controller.signal !== signal || signal?.aborted) return;
+        active.reported = status;
+        if (status === "waiting_input" && input?.round === round) active.input = input;
+        if (assistantOutput.trim() || toolSummary?.trim()) {
+          active.transcript = { content: assistantOutput.trim(), toolSummary: toolSummary?.trim() || undefined };
         }
       },
       consumeSteeringMessages: (taskId) => {
@@ -708,20 +725,11 @@ export class DaemonControlHub {
           summary: `第 ${round} 轮执行计划待批准：${plan.goalSummary}`,
           payload: { plan, round }
         });
-        this.broadcast({ type: "plan.review_required", taskId, approvalId, round, plan });
-        const onAbort = () => this.resolveApproval(approvalId, false, "task-cancelled");
+        const onAbort = () => this.invalidateApproval(approvalId, "task-cancelled");
         abortSignal?.addEventListener("abort", onAbort, { once: true });
         if (abortSignal?.aborted) onAbort();
         try {
           const decision = await decisionPromise;
-          this.broadcast({
-            type: "plan.review_resolved",
-            taskId,
-            approvalId,
-            approved: decision.approved,
-            feedback: decision.feedback,
-            round
-          });
           return { approved: decision.approved, feedback: decision.feedback };
         } finally {
           abortSignal?.removeEventListener("abort", onAbort);
@@ -830,7 +838,7 @@ export class DaemonControlHub {
                 return { workerId: targetId, outcome: "turn_complete" };
               }
               const cap = Math.max(1000, Math.min(600_000, timeoutMs ?? 120_000));
-              if (target.agent_kind === "cli" && kind !== "exit") {
+              if (target.agent_kind === "cli" && kind === "tui-idle") {
                 const waited = await this.cliRuntime.waitForIdle(targetId, CLI_IDLE_MS, cap);
                 return { workerId: targetId, outcome: waited === "idle" ? "tui_idle" : waited };
               }
@@ -839,9 +847,17 @@ export class DaemonControlHub {
             }
           })
         } as Record<string, any>;
-        // 统一在这里包一层：记录工具调用次数（用量分析「工具活动」）+ 跑工具钩子，统计失败不影响执行
+        // Bind host-side check results to this execution; no model-generated output can create a receipt.
+        const entry = this.activeTasks.get(taskId);
+        if (entry && entry.controller.signal === abortSignal && !entry.checks) {
+          const task = daemonDb.getTask(taskId);
+          const intent = task && daemonDb.getTaskRound(taskId, task.round)?.turnIntent;
+          if (task?.isolation === "worktree" || intent === "edit" || intent === "resume_edit") {
+            entry.checks = new WorkspaceChecks([primary, ...extra], abortSignal);
+          }
+        }
         return Object.fromEntries(
-          Object.entries(tools).map(([name, entry]) => [name, countToolCalls(entry, taskId, name, primary)])
+          Object.entries(tools).map(([name, tool]) => [name, countToolCalls(tool, taskId, name, primary, entry?.checks)])
         ) as Record<SystemToolName, any>;
       },
       // 群任务板工具与专家能力包无关：仅任务板模式派发的任务开放认领 / 汇报，避免「并行派活」被任务板带偏
@@ -974,6 +990,8 @@ export class DaemonControlHub {
     this.botRuntime.start();
     botWebhookServer.start(this.botRuntime).catch((err) => console.error(`[Bots] Webhook 服务启动失败: ${String(err)}`));
     const shutdownBots = () => {
+      for (const timer of this.receiptTimers.values()) clearTimeout(timer);
+      this.receiptTimers.clear();
       this.namedAgents.shutdown();
       this.botRuntime.stop();
       void botWebhookServer.stop();
@@ -1114,10 +1132,7 @@ export class DaemonControlHub {
     const target = daemonDb.getTask(taskId);
     if (target?.status !== "waiting_input") return;
     if (target.workerId) this.stopWorker(target.workerId, { reason: "task.cancel", actor });
-    daemonDb.clearQueuedFollowUps(taskId);
-    daemonDb.updateTaskStatus(taskId, "cancelled");
-    this.settleWorkerRound(taskId, "cancelled");
-    this.broadcast({ type: "task.finished", taskId, status: "cancelled" });
+    this.recordOutcome(target, { status: "cancelled", discardQueued: true });
     this.broadcast({ type: "task.follow_ups_changed", taskId, reason: "deleted" });
   }
 
@@ -1134,9 +1149,8 @@ export class DaemonControlHub {
     for (const [approvalId, pending] of this.pendingApprovals) {
       if (pending.taskId === taskId) this.resolveApproval(approvalId, false, "bot-run-cancelled");
     }
-    if (task?.status === "queued") {
-      daemonDb.updateTaskStatus(taskId, "cancelled");
-      this.broadcast({ type: "task.finished", taskId, status: "cancelled" });
+    if (task?.status === "queued" && !entry) {
+      this.recordOutcome(task, { status: "cancelled", discardQueued: true });
     }
   }
 
@@ -1195,7 +1209,7 @@ export class DaemonControlHub {
    * 客户端断线重连后可通过 task.events 按 seq 补拉错过的事件。
    * 鉴权启用后，事件只广播给已登录连接，防止未鉴权端窃取任务数据。
    */
-  public broadcast(event: Record<string, unknown>) {
+  public broadcast(event: Record<string, unknown>, recordedSeq?: number) {
     if (event.type === "dag.node_update" && event.chunkKind === "text" &&
         typeof event.outputChunk === "string" && event.outputChunk.trim()) {
       timing()?.mark("firstTextMs");
@@ -1203,7 +1217,7 @@ export class DaemonControlHub {
     let outbound = event;
     if (typeof event.taskId === "string") {
       try {
-        const seq = daemonDb.appendTaskEvent(event.taskId, event);
+        const seq = recordedSeq ?? daemonDb.appendTaskEvent(event.taskId, event);
         outbound = { ...event, seq };
         if (++this.eventCountSincePrune >= 500) {
           this.eventCountSincePrune = 0;
@@ -1211,17 +1225,21 @@ export class DaemonControlHub {
         }
         historySync.poke();
       } catch (err) {
-        console.error(`[Daemon] 事件持久化失败（不影响广播）: ${String(err)}`);
+        // A delivery failure after COMMIT cannot invalidate the saved sequence.
+        if (!recordedSeq && !("seq" in outbound) && /^(task\.finished|worktree\.committed|approval\.|plan\.review)/.test(String(event.type))) {
+          throw err;
+        }
+        console.error(`[Daemon] 事件写入或同步失败: ${String(err)}`);
       }
       // 群聊任务：把执行事件聚合为群内进度/结果/审批消息与成员状态
       try {
-        this.relayGroupEvent(event.taskId, outbound);
+        if (event.type !== "task.finished" && !(recordedSeq && event.type === "worktree.committed")) this.relayGroupEvent(event.taskId, outbound);
       } catch (err) {
         console.error(`[Daemon] 群事件聚合失败（不影响广播）: ${String(err)}`);
       }
       // Bot 自动化运行：审批等待/恢复与任务终态回写（内部幂等，旧终态不会被覆盖）
       try {
-        this.botRuntime?.onTaskEvent(event.taskId, String(event.type ?? ""), {
+        if (event.type !== "task.finished" && !(recordedSeq && String(event.type).startsWith("approval."))) this.botRuntime?.onTaskEvent(event.taskId, String(event.type ?? ""), {
           status: typeof event.status === "string" ? event.status : undefined,
           approvalId: typeof event.approvalId === "string" ? event.approvalId : undefined,
           approved: typeof event.approved === "boolean" ? event.approved : undefined
@@ -1390,7 +1408,7 @@ export class DaemonControlHub {
       });
     } else if (type === "approval.resolved") {
       const approved = Boolean(event.approved);
-      if (!approved) {
+      if (!approved && event.resolvedBy !== "cli-resumed") {
         post("progress", "审批已拒绝", { status: "failed" });
       }
       setStatus(this.groupMemberStateOf(daemonDb.getTask(taskId)));
@@ -1399,50 +1417,6 @@ export class DaemonControlHub {
         changedFiles: Number(event.changedFiles ?? 0),
         branch: String(event.branch ?? "")
       });
-    } else if (type === "task.finished") {
-      this.groupTaskStartedNodes.delete(taskId);
-      const status = String(event.status ?? "failed") as GroupMemberState;
-      setStatus(status);
-      if (status === "waiting_input") {
-        post("progress", daemonDb.getLatestTaskOutput(taskId)?.trim() || "等待你的回答", { status });
-        return;
-      }
-      const label = status === "completed" ? "任务完成" : status === "cancelled" ? "任务已取消" : "任务失败";
-      const latestOutput = daemonDb.getLatestTaskOutput(taskId)?.trim();
-      const result = status === "completed" ? latestOutput?.slice(-6_000) : undefined;
-      const errText =
-        status !== "completed"
-          ? (typeof event.error === "string" && event.error.trim()
-              ? event.error.trim()
-              : latestOutput?.slice(-600))
-          : undefined;
-      post("result", errText && status === "failed" ? `${label}：${errText.split("\n")[0].slice(0, 160)}` : label, {
-        status,
-        result,
-        ...(errText ? { error: errText } : {})
-      });
-      // A model submission is provisional. Only the actual worker terminal event,
-      // after any worktree commit and verification, can release downstream work.
-      const boardTask = daemonDb.findGroupBoardTaskByTaskId(taskId);
-      if (boardTask && (boardTask.status === "claimed" || boardTask.status === "submitted")) {
-        const output = boardTask.output || result;
-        const success = status === "completed" && Boolean(output?.trim());
-        const settled = daemonDb.finishGroupBoardTask(
-          boardTask.id, success ? "completed" : status === "cancelled" ? "cancelled" : "failed",
-          success ? output : null, success ? null : status === "completed" ? "没有可交接的产出" : (errText?.slice(0, 600) || label)
-        );
-        if (settled) {
-          this.emitBoardUpdated(settled);
-          this.appendGroupBoardMessage({
-            groupId, sender: "bot", botId, taskId,
-            content: `${success ? "完成任务" : "任务未完成"}：${settled.title}`,
-            meta: { boardTaskId: settled.id, boardAction: settled.status, boardTitle: settled.title,
-              result: settled.output, error: settled.error }
-          });
-        }
-      }
-      // 认领接续：任务结算后该成员转为空闲，重新评估任务板上剩余的待认领任务
-      this.scheduleBoardAutoDispatch(groupId, "board_task_settled");
     } else if (type === "ephemeral.agent_created") {
       post("progress", `临时子 Agent 已创建：${String(event.name ?? "子 Agent")}（${String(event.role ?? "worker")}）`, { status: "running" });
     } else if (type === "ephemeral.task_published") {
@@ -2233,12 +2207,12 @@ export class DaemonControlHub {
     approvalId?: string;
     taskId: string;
     riskLevel: "medium" | "high";
-    actionType: "pty.execCommand" | "fs.writeFile" | "terminal.input" | "plan.review" | "mcp.tool" | "computer.session" | ComputerActionType;
+    actionType: "pty.execCommand" | "fs.writeFile" | "terminal.input" | "terminal.complete" | "plan.review" | "mcp.tool" | "computer.session" | ComputerActionType;
     summary: string;
     payload: { command?: string; filePath?: string; unifiedDiff?: string; [key: string]: unknown };
   }): Promise<ApprovalDecision> {
     const approvalId = params.approvalId ?? `app_${randomUUID().slice(0, 8)}`;
-    daemonDb.createApproval({
+    const create = () => daemonDb.createApproval({
       id: approvalId,
       taskId: params.taskId,
       actionType: params.actionType,
@@ -2267,66 +2241,84 @@ export class DaemonControlHub {
         currentSettings.approval.policy === "by-risk" && currentSettings.sandbox.mode === "full-access"
           ? "sandbox:full-access"
           : `policy:${currentSettings.approval.policy}`;
-      daemonDb.resolveApproval(approvalId, true, resolvedBy);
-      this.broadcast({
-        type: "approval.resolved",
-        approvalId,
-        taskId: params.taskId,
-        approved: true,
-        auto: true,
-        reason: outcome.reason
+      const { stored, update } = recordApprovalChange(params.taskId, [{
+        type: "approval.resolved", approvalId, taskId: params.taskId,
+        approved: true, auto: true, reason: outcome.reason
+      }], () => {
+        create();
+        daemonDb.resolveApproval(approvalId, true, resolvedBy);
       });
+      for (const { event, seq } of stored) this.broadcast(event, seq);
+      if (update) this.emit(update);
       return Promise.resolve({ approved: true });
     }
 
-    this.broadcast({
-      type: "approval.required",
-      approvalId,
-      ...params
-    });
-
-    // 无人在线时通过系统通知提醒审批，避免后台任务静默卡在审批点
-    if (engineSettings.get().notifications.onApprovalNeeded && !this.hasOnlineClients()) {
-      notifyDesktop("MyAgent 等待审批", params.summary);
+    const events: Record<string, unknown>[] = [{ ...params, type: "approval.required", approvalId }];
+    const planRound = params.actionType === "plan.review" ? Number(params.payload.round ?? task?.round ?? 1) : undefined;
+    if (planRound !== undefined) {
+      events.push({ type: "plan.review_required", taskId: params.taskId, approvalId, round: planRound, plan: params.payload.plan });
     }
-
-    return new Promise<ApprovalDecision>((resolve) => {
-      const pending: PendingApproval = { resolve, taskId: params.taskId };
+    const { stored, update } = recordApprovalChange(params.taskId, events, create);
+    const decision = new Promise<ApprovalDecision>((resolve) => {
+      const pending: PendingApproval = { resolve, taskId: params.taskId, planRound };
       // 中风险审批超时自动拒绝，避免后台任务被永久卡死；高风险始终等待人工决策
       const approvalTimeoutMs = engineSettings.get().approval.timeoutMs;
       if (params.riskLevel === "medium" && approvalTimeoutMs > 0) {
         pending.timer = setTimeout(() => {
           console.log(`[Daemon] 审批 ${approvalId} 超时（${approvalTimeoutMs}ms），自动视为拒绝`);
-          this.resolveApproval(approvalId, false, "timeout");
+          this.invalidateApproval(approvalId, "timeout");
         }, approvalTimeoutMs);
       }
       this.pendingApprovals.set(approvalId, pending);
     });
+    for (const { event, seq } of stored) this.broadcast(event, seq);
+    if (update) this.emit(update);
+    if (engineSettings.get().notifications.onApprovalNeeded && !this.hasOnlineClients()) {
+      notifyDesktop("MyAgent 等待审批", params.summary);
+    }
+    return decision;
+  }
+
+  /** A failed database write must not allow a stale prompt to be accepted, or escape a PTY/timeout callback. */
+  private invalidateApproval(approvalId: string, reason: string) {
+    const pending = this.pendingApprovals.get(approvalId);
+    if (!pending) return;
+    pending.invalidated = reason;
+    try {
+      this.resolveApproval(approvalId, false, reason);
+    } catch (error) {
+      console.error("[Daemon] 待重新记录已失效的审批", error);
+      if (pending.timer) clearTimeout(pending.timer);
+      pending.timer = setTimeout(() => this.invalidateApproval(approvalId, reason), 1000);
+      pending.timer.unref();
+    }
   }
 
   /** content：逐块接受时由客户端回传的最终文件内容（仅 fs.writeFile 审批使用）；feedback：拒绝时附带的审阅意见 */
   public resolveApproval(approvalId: string, approved: boolean, resolvedBy = "client", content?: string, feedback?: string) {
     const pending = this.pendingApprovals.get(approvalId);
-    if (!pending) return false;
-
+    if (!pending || (approved && pending.invalidated)) return false;
+    const events: Record<string, unknown>[] = [{
+      type: "approval.resolved", approvalId, taskId: pending.taskId, approved, reason: resolvedBy,
+      ...(feedback ? { feedback } : {}), resolvedBy
+    }];
+    if (pending.planRound !== undefined) {
+      events.push({ type: "plan.review_resolved", taskId: pending.taskId, approvalId,
+        approved, feedback, round: pending.planRound });
+    }
+    const { stored, update } = recordApprovalChange(pending.taskId, events, () => {
+      if (!daemonDb.resolveApproval(approvalId, approved, resolvedBy)) throw new Error("审批已失效");
+    });
     this.pendingApprovals.delete(approvalId);
     if (pending.timer) clearTimeout(pending.timer);
-    daemonDb.resolveApproval(approvalId, approved, resolvedBy);
     pending.resolve({
       approved,
       ...(approved && typeof content === "string" ? { content } : {}),
       ...(feedback ? { feedback } : {})
     });
 
-    this.broadcast({
-      type: "approval.resolved",
-      approvalId,
-      taskId: pending.taskId,
-      approved,
-      reason: resolvedBy,
-      ...(feedback ? { feedback } : {}),
-      resolvedBy
-    });
+    for (const { event, seq } of stored) this.broadcast(event, seq);
+    if (update) this.emit(update);
     return true;
   }
 
@@ -4031,7 +4023,7 @@ export class DaemonControlHub {
             const timeoutMs = Math.max(1000, Math.min(55_000, Number(params.timeoutMs ?? 30_000)));
             let outcome: WorkerWaitResult["outcome"];
             if (params.for === "tui-idle") {
-              // cli 运行时：静默 idleMs 视为 TUI 空闲（回合结束）
+              // 仅显式请求 tui-idle 时返回静默状态。
               const idleMs = Math.max(200, Number(params.idleMs ?? 1500));
               const waited = await this.cliRuntime.waitForIdle(worker.id, idleMs, timeoutMs);
               outcome = waited === "idle" ? "tui_idle" : waited === "exit" ? "exit" : "timed_out";
@@ -4425,7 +4417,8 @@ export class DaemonControlHub {
             }
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result }));
           } else if (method === "remote.ack") {
-            const result = remoteStream.ack(String(params.streamToken || ""), Number(params.seq || 0));
+            const pairingId = this.remotePairingIds.get(ws);
+            const result = pairingId ? remoteStream.ack(String(params.streamToken || ""), Number(params.seq ?? 0), pairingId) : null;
             if (!result) {
               ws.send(JSON.stringify({ jsonrpc: "2.0", id, error: { code: REMOTE_ERRORS.STREAM_TOKEN_INVALID, message: "streamToken 无效或已过期" } }));
               return;
@@ -4459,9 +4452,10 @@ export class DaemonControlHub {
               })
             );
           } else if (method === "approval.resolve") {
+            if (typeof params.approved !== "boolean") throw new Error("审批决定必须为布尔值");
             const ok = this.resolveApproval(
               String(params.approvalId),
-              Boolean(params.approved),
+              params.approved,
               "client",
               typeof params.content === "string" ? params.content : undefined,
               typeof params.feedback === "string" ? params.feedback : undefined
@@ -4784,13 +4778,13 @@ export class DaemonControlHub {
               return;
             }
             // 断线续传：按全局 seq 补拉错过的事件；taskId 可选（不传则拉全部任务）
-            const events = daemonDb.getTaskEvents({
+            const page = daemonDb.getTaskEventWindow({
               taskId: params.taskId ? String(params.taskId) : undefined,
               sinceSeq: Number(params.sinceSeq || 0),
               limit: Number(params.limit || 500)
             });
-            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { events: this.remotePairingIds.has(ws)
-              ? events.filter(({ event }) => event.type !== "task.artifact_created") : events } }));
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { ...page, events: this.remotePairingIds.has(ws)
+              ? page.events.filter(({ event }) => event.type !== "task.artifact_created") : page.events } }));
           } else if (method === "task.start") {
             const taskId = `task_${randomUUID().slice(0, 8)}`;
             const prompt = String(params.prompt || "");
@@ -5042,7 +5036,7 @@ export class DaemonControlHub {
                 }
               : this.buildFollowUpContext(task, prompt, round);
             // 覆盖本轮：删除该轮及之后的事件/对话记录，再用新内容重新执行同一轮。
-            daemonDb.rewindTask(taskId, round, boundary, {
+            const edited = daemonDb.editTaskTurn(taskId, round, boundary, {
               prompt: effectivePrompt,
               rawPrompt: prompt,
               disableDocumentOutput: this.remotePairingIds.has(ws),
@@ -5051,17 +5045,8 @@ export class DaemonControlHub {
               attachmentIds,
               modelChoice: previous.modelChoice,
               modelSelection: previous.modelSelection
-            }, round === 1 ? prompt : undefined);
-            daemonDb.appendTaskTranscript({ taskId, round, role: "user", content: prompt });
-            if (round === 1 && task.isolation === "worktree" && task.worktreePath && task.branchName && task.baseRef) {
-              this.broadcast({
-                type: "worktree.created", taskId,
-                worktreePath: task.worktreePath, branch: task.branchName, baseRef: task.baseRef
-              });
-            }
-            // 第 1 轮是任务原文，编辑后由 tasks.prompt 承载，不再额外写 follow_up 边界事件。
-            if (round > 1) this.broadcast({ type: "task.follow_up", taskId, prompt, round, attachmentIds });
-            this.emit({ type: "task.turn_edited", taskId, round });
+            });
+            for (const { event, seq } of edited) this.broadcast(event, seq);
             const status = this.launchTask(
               taskId,
               effectivePrompt,
@@ -5115,10 +5100,9 @@ export class DaemonControlHub {
               throw new Error(task.worktreeState === "applied" ? "变更已应用过，请勿重复操作" : "工作树已丢弃，无可应用变更");
             }
             const info = this.worktreeInfoOf(task);
-            const res = applyWorktreeToWorkspace(info, `myagent(${task.id}): ${task.prompt.slice(0, 60)}`);
-            if (res.applied) {
-              daemonDb.setTaskWorktreeState(task.id, "applied");
-              this.broadcast({ type: "worktree.applied", taskId: task.id, branch: task.branchName, changedFiles: res.changedFiles });
+            const { result: res, receipt } = applyTaskWorktree(task, info, engineSettings.get().git.mergeStrategy);
+            if (receipt) {
+              this.broadcast(receipt.event, receipt.seq);
               // 设置页「Worktrees → 自动清理」：应用完成后按保留数量清掉旧工作树目录（分支保留）
               if (engineSettings.get().worktrees.autoCleanup) {
                 try {
@@ -5192,10 +5176,8 @@ export class DaemonControlHub {
             if (!entry) {
               // 共享队列中尚未派发的积压任务也可以直接取消
               const task = daemonDb.getTask(taskId);
-              if (task && (task.status === "queued" || resuming)) {
-                daemonDb.clearQueuedFollowUps(taskId);
-                daemonDb.updateTaskStatus(taskId, "cancelled");
-                this.broadcast({ type: "task.finished", taskId, status: "cancelled" });
+              if (task && (task.status === "queued" || task.status === "waiting_input" || resuming)) {
+                this.recordOutcome(task, { status: "cancelled", discardQueued: true, betweenRounds: !!resuming });
                 ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { cancelled: true, taskId } }));
               } else {
                 ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { cancelled: false, message: "任务不在运行或排队中（可能已结束）" } }));
@@ -5466,7 +5448,9 @@ export class DaemonControlHub {
   ): "queued" | "accepted" {
     const controller = new AbortController();
     const trace = new TurnTiming();
-    this.activeTasks.set(taskId, { controller, started: false, remember: options?.remember });
+    const workerId = daemonDb.getTask(taskId)?.workerId;
+    const attemptId = beginAttempt(taskId, round, workerId ? this.workerCurrentInstruction.get(workerId) : undefined);
+    this.activeTasks.set(taskId, { controller, attemptId, started: false, remember: options?.remember });
     const bypassQueue = options?.bypassQueue === true;
     const willQueue = !bypassQueue && this.taskSemaphore.available <= 0;
     daemonDb.updateTaskStatus(taskId, willQueue ? "queued" : "running");
@@ -5582,13 +5566,29 @@ export class DaemonControlHub {
       };
 
       return trace.run(run)
-        .then((result) => {
-          const status = controller.signal.aborted ? "cancelled" : result === "waiting_input" ? "waiting_input" : "completed";
+        .then(async (result) => {
+          if (this.activeTasks.get(taskId) !== entry) return;
+          const reported = result ?? entry.reported;
+          let status = controller.signal.aborted ? "cancelled" as const : reported === "waiting_input" ? "waiting_input" as const
+            : reported === "completed" && entry.reported !== "failed" ? "completed" as const : "failed" as const;
+          if (status === "completed" && entry.checks?.size) {
+            const task = daemonDb.getTask(taskId)!;
+            if (entry.preparationStarted) {
+              entry.postRan = true;
+              const post = runHooks("post-task", { taskId, cwd: task.worktreePath ?? task.workspacePath });
+              if (!post.ok) throw new Error("任务结束钩子失败，未通过验收");
+            }
+            if (task.worktreeState === "active") entry.checkedRevision = reviewWorktree(this.worktreeInfoOf(task));
+            entry.verified = await entry.checks.verify();
+            if (this.activeTasks.get(taskId) !== entry) return;
+            if (controller.signal.aborted) status = "cancelled";
+          }
           const settled = this.finishTask(taskId, status);
           this.publishTiming("task", trace, settled === "completed" ? "done"
             : settled === "waiting_input" ? "waiting" : settled === "cancelled" ? "cancelled" : "error");
         })
         .catch((err) => {
+          if (this.activeTasks.get(taskId) !== entry) return;
           this.publishTiming("task", trace, controller.signal.aborted ? "cancelled" : "error");
           if (controller.signal.aborted) {
             this.finishTask(taskId, "cancelled");
@@ -5598,9 +5598,12 @@ export class DaemonControlHub {
           }
         })
         .finally(() => {
-          this.activeTasks.delete(taskId);
-          this.taskDocumentTools.delete(taskId);
-          this.steeringQueues.delete(taskId);
+          const ownsAttempt = this.activeTasks.get(taskId) === entry;
+          if (ownsAttempt) {
+            this.activeTasks.delete(taskId);
+            this.taskDocumentTools.delete(taskId);
+            this.steeringQueues.delete(taskId);
+          }
           if (!bypassQueue) {
             this.taskSemaphore.release();
             // 槽位空出后立即尝试派发共享队列中的积压任务
@@ -5610,7 +5613,8 @@ export class DaemonControlHub {
           // worker 任务改由 worker 指令队列续跑（指令可被覆盖，普通追问队列不可）
           const settled = daemonDb.getTask(taskId);
           // Neither the backlog nor a worker release is an answer from the user.
-          if (settled?.status === "waiting_input") return;
+          if (!ownsAttempt || !settled || settled.status === "waiting_input" || settled.status === "running" ||
+              settled.status === "queued" || settled.status === "interrupted") return;
           if (settled?.workerId) void this.continueWorkerInstructions(settled.workerId);
           else void this.continueQueuedFollowUp(taskId);
         });
@@ -5904,68 +5908,105 @@ export class DaemonControlHub {
     return input.data;
   }
 
-  /** 只在执行成功后调用。先确认任务分支提交结果，再通知 Worker、Run 和客户端。 */
-  private commitCompletedWorktree(task: TaskRow): string | undefined {
-    if (task.isolation !== "worktree" || task.worktreeState !== "active") return;
-    let result;
-    try {
-      result = commitWorktreeChanges(this.worktreeInfoOf(task), `myagent(${task.id}): ${task.prompt.slice(0, 60)}`);
-    } catch (err) {
-      console.error(`[Daemon] 任务 ${task.id} 工作树自动提交失败`, err);
-      return "工作树自动提交失败，请检查任务分支和 Git 状态，审阅改动后再手动应用。";
+  /** Persisted outcomes are the only source of completion, including after retries. */
+  private publishReceipt(receipt: TaskReceipt) {
+    const { task, status, pending, notifications, worker, board, instructionId } = receipt;
+    if (task.workerId && instructionId != null && this.workerCurrentInstruction.get(task.workerId) === instructionId) {
+      this.workerCurrentInstruction.delete(task.workerId);
     }
-    this.broadcast({
-      type: "worktree.committed",
-      taskId: task.id,
-      branch: task.branchName,
-      changedFiles: result.changedFiles,
-      diffStat: result.diffStat,
-      hasChanges: result.hasChanges
-    });
+    for (const event of notifications) this.emit(event);
+    if (worker?.mailbox) this.emit({ type: "mailbox.message", message: this.mailboxView(worker.mailbox) });
+    if (board) {
+      for (const row of [board, ...receipt.children]) {
+        this.emit({ type: "group.board.updated", groupId: row.groupId, task: this.boardTaskView(row) });
+      }
+    }
+    for (const { event, seq } of pending) this.broadcast(event, seq);
+    if (task.workerId) {
+      this.emitWorkerStatus(task.workerId);
+      this.resolveWorkerWaiters(task.workerId, "turn_complete");
+    }
+    if (worker?.runTask) {
+      this.emitRunTaskUpdate(worker.runTask);
+      void this.pumpRun(worker.runTask.run_id);
+    }
+    if (receipt.continueNext || status === "waiting_input") return;
+    if (task.groupId && task.botId) {
+      this.groupTaskStartedNodes.delete(task.id);
+      this.scheduleBoardAutoDispatch(task.groupId, "board_task_settled");
+    }
+    if (engineSettings.get().notifications.onTaskComplete && status !== "cancelled" && !this.hasOnlineClients()) {
+      const label = status === "completed" ? "已完成" : status === "interrupted" ? "需核对" : "执行失败";
+      notifyDesktop("MyAgent 任务结束", `任务 ${task.id} ${label}，打开面板查看详情`);
+    }
+  }
+
+  private recordOutcome(task: TaskRow, options: Parameters<typeof settleAttempt>[1]) {
+    let receipt: TaskReceipt | undefined;
+    try {
+      receipt = settleAttempt(task, options);
+    } catch (err) {
+      console.error(`[Daemon] 任务 ${task.id} 结算未落盘，暂停后续操作`, err);
+      const attemptId = options.attemptId ?? pendingAttemptId(task.id);
+      if (attemptId) this.retryReceipt(task.id, attemptId);
+      return;
+    }
+    if (receipt) this.publishReceipt(receipt);
+    return receipt;
+  }
+
+  /** Retry SQLite and read-only reconciliation, never a tool call or a Git mutation. */
+  private retryReceipt(taskId: string, attemptId: string, count = 0) {
+    if (!this.receiptTimers || this.receiptTimers.has(attemptId)) return;
+    const timer = setTimeout(() => {
+      this.receiptTimers.delete(attemptId);
+      try {
+        const task = daemonDb.getTask(taskId);
+        if (!task) return;
+        const receipt = prepareRecovery(task, attemptId)?.();
+        if (!receipt) return;
+        this.publishReceipt(receipt);
+        if (receipt.status !== "completed" || receipt.unverifiable) return;
+        if (task.workerId) void this.continueWorkerInstructions(task.workerId);
+        else if (receipt.continueNext) void this.continueQueuedFollowUp(taskId);
+      } catch (err) {
+        console.error(`[Daemon] 任务 ${taskId} 恢复写入失败`, err);
+        this.retryReceipt(taskId, attemptId, count + 1);
+      }
+    }, Math.min(60_000, 500 * 2 ** count));
+    timer.unref();
+    this.receiptTimers.set(attemptId, timer);
   }
 
   private finishTask(taskId: string, status: "completed" | "failed" | "cancelled" | "waiting_input", failureReason?: string) {
     // post-task 钩子（设置页「钩子」）：只记录结果，不改变任务终态
     const task = daemonDb.getTask(taskId);
     const active = this.activeTasks.get(taskId);
-    const roundStarted = active?.started === true;
-    if (active?.preparationStarted && task && (task.isolation !== "worktree" || task.worktreePath)) {
+    if (!task || (task.status !== "running" && task.status !== "queued")) return;
+    if (active?.preparationStarted && !active.postRan && (task.isolation !== "worktree" || task.worktreePath)) {
       const post = runHooks("post-task", { taskId, cwd: task.worktreePath ?? task.workspacePath });
       if (!post.ok) console.error(`[Hooks] post-task 钩子失败（任务 ${taskId}）: ${post.failure?.reason}`);
     }
-    // 停止只打断本轮运行：等待区里的追问不清空，本轮收敛后由 finally 里的 continueQueuedFollowUp 立刻发送。
-    // 例外：任务还没真正开跑就被取消（activeTasks 已摘除、没有 finally 接手）时整任务取消，队列随之作废。
-    const queuedDecision = decideQueuedFollowUps({
-      roundStarted,
+    const decision = decideQueuedFollowUps({
+      roundStarted: active?.started === true,
       queuedCount: daemonDb.countQueuedFollowUps(taskId)
     });
-    if (queuedDecision.discardQueued) daemonDb.clearQueuedFollowUps(taskId);
-    const continueNext = queuedDecision.continueNext;
-    const commitError = status === "completed" && active?.preparationStarted && task
-      ? this.commitCompletedWorktree(task) : undefined;
-    if (commitError) status = "failed";
-    daemonDb.updateTaskStatus(taskId, status);
-    if (status === "completed" && active?.remember) {
+    const instructionId = task.workerId ? this.workerCurrentInstruction.get(task.workerId) : undefined;
+    const replaced = instructionId != null && daemonDb.getWorkerInstruction(instructionId)?.state === "overridden";
+    const receipt = this.recordOutcome(task, {
+      status, attemptId: active?.attemptId, instructionId, commit: active?.preparationStarted,
+      error: status === "failed" ? failureReason : undefined,
+      transcript: active?.transcript, checks: active?.verified, checkedRevision: active?.checkedRevision,
+      input: status === "waiting_input" && active?.input?.round === task.round ? active.input : undefined,
+      discardQueued: decision.discardQueued,
+      continueNext: (decision.continueNext && status !== "waiting_input") || replaced
+    });
+    this.keepAwake.release();
+    if (receipt?.status === "completed" && active?.remember) {
       const { round, text: rawUserMessage } = active.remember;
       this.completeMemoryCapture(() => captureTaskMemories({ taskId, round, rawUserMessage }));
     }
-    // Waiters and downstream work see the persisted result and worktree first.
-    this.settleWorkerRound(taskId, status);
-    this.keepAwake.release();
-    if (continueNext && status !== "waiting_input" && !commitError) {
-      // 状态先落终态（queueTaskFollowUp 要求非 running/queued），后续轮次由 continueQueuedFollowUp 接手
-      return status;
-    }
-    const input = status === "waiting_input" && active?.input?.round === task?.round ? active?.input : undefined;
-    const error = commitError ?? (status === "failed" ? failureReason : undefined);
-    this.broadcast({ type: "task.finished", taskId, status, ...(input && { input }), ...(error && { error }) });
-    if (status === "waiting_input") return status;
-    if (engineSettings.get().notifications.onTaskComplete && status !== "cancelled" && !this.hasOnlineClients()) {
-      // 上一行已排除 cancelled，这里只会是 completed 或 failed。
-      const label = status === "completed" ? "已完成" : "执行失败";
-      notifyDesktop("MyAgent 任务结束", `任务 ${taskId} ${label}，打开面板查看详情`);
-    }
-    return status;
+    return receipt?.status;
   }
 
   /** 排队追问续跑：取出最早一条追问，按同任务续跑语义起下一轮（本轮结束后自动触发） */
@@ -5980,9 +6021,7 @@ export class DaemonControlHub {
       (task.worktreePath ? !fs.existsSync(task.worktreePath) : !task.requirePlanApproval)
     );
     if (worktreeGone) {
-      daemonDb.clearQueuedFollowUps(taskId);
-      daemonDb.updateTaskStatus(taskId, "failed");
-      this.broadcast({ type: "task.finished", taskId, status: "failed" });
+      this.recordOutcome(task, { status: "failed", discardQueued: true, betweenRounds: true });
       return;
     }
     const resuming = { cancelled: false };
@@ -6008,8 +6047,7 @@ export class DaemonControlHub {
     } catch (err) {
       if (resuming.cancelled) return;
       console.error(`[Daemon] 排队追问续跑失败（任务 ${taskId}）: ${String(err)}`);
-      daemonDb.updateTaskStatus(taskId, "failed");
-      this.broadcast({ type: "task.finished", taskId, status: "failed" });
+      this.recordOutcome(daemonDb.getTask(taskId) ?? task, { status: "failed", betweenRounds: true });
     } finally {
       this.resumingFollowUps.delete(taskId);
     }
@@ -6497,45 +6535,51 @@ export class DaemonControlHub {
     const prompt = input.prompt.trim();
     if (!prompt) throw new Error("指令内容不能为空");
     const actor = input.actor ?? "user";
-    const overridden = daemonDb.overrideQueuedWorkerInstructions(workerId, actor);
-    const overriddenIds = overridden.map((r) => r.id);
-    const audited: WorkerInstructionRow[] = [...overridden];
-    const currentId = this.workerCurrentInstruction.get(workerId);
-    if (currentId !== undefined) {
-      const current = daemonDb.getWorkerInstruction(currentId);
-      if (current && current.state === "running") {
-        daemonDb.markWorkerInstruction(currentId, {
-          state: "overridden",
-          overriddenBy: actor,
-          overriddenAt: Date.now(),
-          finishedAt: Date.now()
-        });
-        overriddenIds.push(currentId);
-        audited.push(current);
+    const {instruction, overriddenIds, duplicated} = daemonDb.db.transaction(() => {
+      const existing = input.requestId && daemonDb.workerInstructionForRequest(workerId, input.requestId);
+      if (existing) return { instruction: existing, overriddenIds: [] as number[], duplicated: true };
+      const overridden = daemonDb.overrideQueuedWorkerInstructions(workerId, actor);
+      const overriddenIds = overridden.map((r) => r.id);
+      const audited: WorkerInstructionRow[] = [...overridden];
+      const currentId = this.workerCurrentInstruction.get(workerId);
+      if (currentId !== undefined) {
+        const current = daemonDb.getWorkerInstruction(currentId);
+        if (current && current.state === "running") {
+          daemonDb.markWorkerInstruction(currentId, {
+            state: "overridden",
+            overriddenBy: actor,
+            overriddenAt: Date.now(),
+            finishedAt: Date.now()
+          });
+          overriddenIds.push(currentId);
+          audited.push(current);
+        }
       }
-    }
-    const { instruction, duplicated } = daemonDb.enqueueWorkerInstruction(workerId, {
-      prompt,
-      source: "user",
-      requestId: input.requestId ?? null,
-      expertId: worker.bot_id ? (daemonDb.getBot(worker.bot_id)?.expert_id ?? null) : null
-    });
-    if (audited.length > 0) {
-      for (const row of audited) {
-        daemonDb.appendWorkerAudit({
-          workerId,
-          action: "override",
-          actor,
-          originalInstructionId: row.id,
-          originalPrompt: row.prompt,
-          newPrompt: prompt,
-          reason: input.reason ?? null
-        });
+      const { instruction, duplicated } = daemonDb.enqueueWorkerInstruction(workerId, {
+        prompt,
+        source: "user",
+        requestId: input.requestId ?? null,
+        expertId: worker.bot_id ? (daemonDb.getBot(worker.bot_id)?.expert_id ?? null) : null
+      });
+      if (audited.length > 0) {
+        for (const row of audited) {
+          daemonDb.appendWorkerAudit({
+            workerId,
+            action: "override",
+            actor,
+            originalInstructionId: row.id,
+            originalPrompt: row.prompt,
+            newPrompt: prompt,
+            reason: input.reason ?? null
+          });
+        }
+      } else {
+        daemonDb.appendWorkerAudit({ workerId, action: "override", actor, newPrompt: prompt, reason: input.reason ?? null });
       }
-    } else {
-      daemonDb.appendWorkerAudit({ workerId, action: "override", actor, newPrompt: prompt, reason: input.reason ?? null });
-    }
-    daemonDb.setWorkerFlags(workerId, { paused: false });
+      daemonDb.setWorkerFlags(workerId, { paused: false });
+      return { instruction, overriddenIds, duplicated };
+    })();
+    if (duplicated) return { workerId, instruction: this.instructionView(instruction), overriddenIds, interrupted: false };
     this.emit({
       type: "worker.instruction_overridden",
       workerId,
@@ -6544,14 +6588,12 @@ export class DaemonControlHub {
       actor,
       ...(input.reason ? { reason: input.reason } : {})
     });
-    if (!duplicated) {
-      this.emit({
-        type: "worker.instruction_queued",
-        workerId,
-        instruction: this.instructionView(instruction),
-        position: daemonDb.countQueuedWorkerInstructions(workerId)
-      });
-    }
+    this.emit({
+      type: "worker.instruction_queued",
+      workerId,
+      instruction: this.instructionView(instruction),
+      position: daemonDb.countQueuedWorkerInstructions(workerId)
+    });
     const interrupted =
       worker.agent_kind === "cli"
         ? this.abortCliTurn(worker)
@@ -6685,59 +6727,6 @@ export class DaemonControlHub {
     this.emit({ type: "worker.instruction_started", workerId, instructionId, taskId, round });
   }
 
-  /** 回合结算：落指令状态（已被覆盖的保持 overridden）、投递 worker_done、唤醒 wait */
-  private settleWorkerRound(taskId: string, status: "completed" | "failed" | "cancelled" | "waiting_input") {
-    const task = daemonDb.getTask(taskId);
-    if (!task?.workerId) return;
-    const worker = daemonDb.getWorker(task.workerId);
-    if (!worker) return;
-    const instructionId = this.workerCurrentInstruction.get(worker.id);
-    this.workerCurrentInstruction.delete(worker.id);
-    if (instructionId !== undefined) {
-      const instruction = daemonDb.getWorkerInstruction(instructionId);
-      // 已被覆盖的指令不再改写状态，也不投递 worker_done
-      if (instruction && instruction.state === "running") {
-        const nextState = status === "completed" || status === "waiting_input" ? "done" : status === "cancelled" ? "cancelled" : "failed";
-        daemonDb.markWorkerInstruction(instructionId, { state: nextState, finishedAt: Date.now() });
-        this.emit({
-          type: "worker.instruction_finished",
-          workerId: worker.id,
-          instructionId,
-          status: nextState,
-          round: task.round
-        });
-        if (status !== "waiting_input") this.postWorkerDone(worker, instruction, status, task);
-      }
-    }
-    // Run DAG 结算：被覆盖的回合不结算（新指令会重新起轮），其余按完成 / 失败 / 取消结算
-    if (worker.run_task_id && status !== "waiting_input") {
-      const current = instructionId !== undefined ? daemonDb.getWorkerInstruction(instructionId) : undefined;
-      if (current?.state !== "overridden") this.settleRunTask(worker, status);
-    }
-    this.emitWorkerStatus(worker.id);
-    this.resolveWorkerWaiters(worker.id, "turn_complete");
-  }
-
-  /** 一期最小邮箱：回合结束自动投递 worker_done（requestId 幂等，重复结算不重复投递） */
-  private postWorkerDone(
-    worker: WorkerRow,
-    instruction: WorkerInstructionRow,
-    status: "completed" | "failed" | "cancelled",
-    task: TaskRow
-  ) {
-    const requestId = `worker_done:${instruction.id}`;
-    if (daemonDb.findMailboxByRequestId(requestId, "coordinator")) return;
-    const label = status === "completed" ? "完成" : status === "cancelled" ? "已取消" : "失败";
-    const message = daemonDb.appendMailboxMessage({
-      workerId: worker.id,
-      to: "coordinator",
-      type: "worker_done",
-      subject: `worker ${worker.id} 第 ${task.round} 轮${label}`,
-      body: `指令：${instruction.prompt.slice(0, 200)}`,
-      requestId
-    });
-    this.emit({ type: "mailbox.message", message: this.mailboxView(message) });
-  }
 
   /** worker.read：转录级读取（游标 = task_events 全局 seq），不依赖屏幕 */
   private readWorkerTranscript(worker: WorkerRow, cursor: number, limit: number): WorkerReadResult {
@@ -7043,29 +7032,10 @@ export class DaemonControlHub {
     outcome: "completed" | "failed" | "cancelled",
     opts: { unverifiable?: boolean; detail?: string } = {}
   ) {
-    if (!worker.run_task_id) return;
-    const runTask = daemonDb.getRunTask(worker.run_task_id);
-    if (!runTask || runTask.status !== "dispatched" || runTask.worker_id !== worker.id || runTask.task_id !== worker.task_id) return;
-    const runId = runTask.run_id;
-    if (outcome === "completed") {
-      const result = opts.detail ?? (worker.task_id ? daemonDb.getLatestTaskOutput(worker.task_id) : null);
-      daemonDb.updateRunTask(runTask.id, { status: "completed", result: result?.slice(-6_000) ?? null, note: null });
-    } else if (outcome === "cancelled") {
-      daemonDb.updateRunTask(runTask.id, { status: "failed", note: "worker 被取消（不自动重试）" });
-    } else if (opts.unverifiable) {
-      daemonDb.updateRunTask(runTask.id, {
-        status: "failed",
-        note: "unverifiable：进程状态不可证，不自动重试；请人工确认后用 run.taskUpdate 处理"
-      });
-    } else {
-      daemonDb.updateRunTask(runTask.id, {
-        status: "failed",
-        attempts: runTask.attempts + 1,
-        note: "执行失败，未自动重跑。请先检查执行记录与已有副作用，再决定是否重试。"
-      });
-    }
-    this.emitRunTaskUpdate(daemonDb.getRunTask(runTask.id)!);
-    void this.pumpRun(runId);
+    const updated = persistRunOutcome(worker, outcome, opts);
+    if (!updated) return;
+    this.emitRunTaskUpdate(updated);
+    void this.pumpRun(updated.run_id);
   }
 
   /** 邮箱收件人解析：coordinator | worker:<id> | @all | @idle | @worktree:<id> */
@@ -7281,6 +7251,7 @@ export class DaemonControlHub {
     const { instruction } = daemonDb.enqueueWorkerInstruction(workerId, { prompt: spec, source: params.runId ? "run" : "user" });
     daemonDb.markWorkerInstruction(instruction.id, { state: "running", round: 1, startedAt: Date.now() });
     this.workerCurrentInstruction.set(workerId, instruction.id);
+    beginAttempt(taskId, 1, instruction.id);
 
     // 首条指令走 argv 槽位（`<cmd> [args] -- "<spec>"`），后续指令才走 bracketed paste 注入
     try {
@@ -7354,16 +7325,24 @@ export class DaemonControlHub {
       summary: `向 ${worker.agent ?? "外部 agent"} 的终端注入指令（worker ${worker.id}）`,
       payload: { command: instruction.prompt.slice(0, 500) }
     });
+    if (daemonDb.getWorkerInstruction(instruction.id)?.state !== "queued") return;
     if (!decision.approved) {
       daemonDb.markWorkerInstruction(instruction.id, { state: "cancelled", finishedAt: Date.now() });
       this.emit({ type: "worker.instruction_finished", workerId: worker.id, instructionId: instruction.id, status: "cancelled", round: 0 });
       this.emitWorkerStatus(worker.id);
       return;
     }
-    const round = daemonDb.listWorkerInstructions(worker.id, 200).reduce((max, i) => Math.max(max, i.round ?? 0), 0) + 1;
-    daemonDb.markWorkerInstruction(instruction.id, { state: "running", round, startedAt: Date.now() });
+    const latest = daemonDb.getWorker(worker.id);
+    if (!latest || latest.paused || latest.released_at || latest.task_id !== task.id ||
+        daemonDb.getWorkerInstruction(instruction.id)?.state !== "queued") return;
+    const round = task.round + 1;
+    daemonDb.db.transaction(() => {
+      daemonDb.db.prepare("UPDATE tasks SET round = ?, status = 'running', updated_at = ? WHERE id = ?")
+        .run(round, Date.now(), task.id);
+      daemonDb.markWorkerInstruction(instruction.id, { state: "running", round, startedAt: Date.now() });
+      beginAttempt(task.id, round, instruction.id);
+    })();
     this.workerCurrentInstruction.set(worker.id, instruction.id);
-    daemonDb.updateTaskStatus(task.id, "running");
     this.broadcast({ type: "task.started", taskId: task.id });
     this.emit({ type: "worker.instruction_started", workerId: worker.id, instructionId: instruction.id, taskId: task.id, round });
     if (!this.cliRuntime.paste(worker.id, instruction.prompt)) {
@@ -7373,47 +7352,78 @@ export class DaemonControlHub {
     void this.watchCliTurn(worker.id, instruction.id, round);
   }
 
-  /** 等 TUI 空闲判定回合结束；进程退出且未确认完成 → unverifiable（不自动恢复） */
-  private async watchCliTurn(workerId: string, instructionId: number, round: number) {
-    const outcome = await this.cliRuntime.waitForIdle(workerId, CLI_IDLE_MS, CLI_TURN_TIMEOUT_MS);
-    const worker = daemonDb.getWorker(workerId);
-    if (!worker || worker.released_at) return;
-    const instruction = daemonDb.getWorkerInstruction(instructionId);
-    // 指令已被覆盖 / 取消：本次等待作废（覆盖路径会重新注入并重新等待）
-    if (!instruction || instruction.state !== "running") return;
-    if (outcome === "exit") this.settleCliRound(workerId, instructionId, round, "failed", { unverifiable: true });
-    else if (outcome === "timed_out") this.settleCliRound(workerId, instructionId, round, "failed", { detail: "回合超时未确认完成" });
-    else this.settleCliRound(workerId, instructionId, round, "completed");
+  /** Silence is not completion. A manual decision binds one live instruction and one reviewed Git tree. */
+  private async watchCliTurn(workerId: string, instructionId: number, round: number, deadline = Date.now() + CLI_TURN_TIMEOUT_MS) {
+    const current = () => {
+      const worker = daemonDb.getWorker(workerId);
+      const instruction = daemonDb.getWorkerInstruction(instructionId);
+      if (!worker?.task_id || worker.released_at || instruction?.state !== "running" ||
+          instruction.worker_id !== workerId || instruction.round !== round ||
+          this.workerCurrentInstruction.get(workerId) !== instructionId) return;
+      const task = daemonDb.getTask(worker.task_id);
+      return task?.status === "running" && task.round === round && task.workerId === workerId ? task : undefined;
+    };
+    const fail = (detail: string) => this.settleCliRound(workerId, instructionId, round, "failed", { unverifiable: true, detail });
+    const outcome = await this.cliRuntime.waitForIdle(workerId, CLI_IDLE_MS, Math.max(0, deadline - Date.now()));
+    const task = current();
+    if (!task) return;
+    const session = this.cliRuntime.info(workerId);
+    if (outcome === "exit" || !session) return fail("外部 CLI 已退出，无法确认本轮结果，草稿已保留");
+    if (outcome === "timed_out" || Date.now() >= deadline) return fail("回合超时未确认完成，草稿已保留");
+    const bytes = session.outputBytes;
+    const lastOutputAt = session.lastOutputAt;
+    const approvalId = `cli_${randomUUID()}`;
+    let reviewed: WorktreeRevision;
+    try {
+      reviewed = reviewWorktree(this.worktreeInfoOf(task));
+    } catch {
+      return fail("无法核对外部 CLI 的工作树，请检查任务分支");
+    }
+    const changed = () => this.cliRuntime.info(workerId) !== session ||
+      bytes !== session.outputBytes || lastOutputAt !== session.lastOutputAt;
+    const resume = () => this.watchCliTurn(workerId, instructionId, round, deadline);
+    const confirm = async () => {
+      const stop = this.cliRuntime.onActivity(workerId, deadline, reason => {
+        this.invalidateApproval(approvalId, reason);
+      });
+      try {
+        const answer = await this.requestApproval({
+          approvalId, taskId: task.id, actionType: "terminal.complete", riskLevel: "high",
+          summary: `外部 CLI 暂无输出，完成情况未知。请核对第 ${round} 轮终端、改动和检查结果。确认后将提交到任务分支 ${reviewed.branch}（文件树 ${reviewed.tree.slice(0, 12)}） 并继续下游任务，拒绝则保留草稿。`,
+          payload: { workerId, instructionId, round, ...reviewed }
+        });
+        if (!current()) return;
+        if (Date.now() >= deadline) return fail("回合超时未确认完成，草稿已保留");
+        if (changed()) return resume();
+        if (!answer.approved) return fail("未确认外部 CLI 已完成，草稿已保留");
+        this.settleCliRound(workerId, instructionId, round, "completed", { reviewed });
+      } finally {
+        stop();
+      }
+    };
+    void confirm().catch((err) => {
+      console.error("[WorkerCLI] 无法确认执行结果", err);
+      if (current()) fail("外部 CLI 的验收未完成，草稿已保留");
+    });
   }
 
   /** CLI 回合结算同样先完成工作树操作，再发布最终状态。 */
   private settleCliRound(
-    workerId: string,
-    instructionId: number,
-    round: number,
+    workerId: string, instructionId: number, round: number,
     status: "completed" | "failed" | "cancelled",
-    opts: { unverifiable?: boolean; detail?: string } = {}
+    opts: { unverifiable?: boolean; detail?: string; reviewed?: WorktreeRevision } = {}
   ) {
     const worker = daemonDb.getWorker(workerId);
     const task = worker?.task_id ? daemonDb.getTask(worker.task_id) : undefined;
-    if (!worker || !task) return;
     const instruction = daemonDb.getWorkerInstruction(instructionId);
-    if (instruction?.state !== "running" || this.workerCurrentInstruction.get(workerId) !== instructionId) return;
-    const commitError = status === "completed" ? this.commitCompletedWorktree(task) : undefined;
-    if (commitError) status = "failed";
-
-    const nextState = status === "completed" ? "done" : status === "cancelled" ? "cancelled" : "failed";
-    this.workerCurrentInstruction.delete(workerId);
-    daemonDb.updateTaskStatus(task.id, status);
-    daemonDb.markWorkerInstruction(instructionId, { state: nextState, finishedAt: Date.now() });
-    this.emit({ type: "worker.instruction_finished", workerId, instructionId, status: nextState, round });
-    this.postWorkerDone(worker, instruction, status, task);
-    if (worker.run_task_id) this.settleRunTask(worker, status, opts);
-    const error = commitError ?? (status === "failed" ? opts.detail : undefined);
-    this.broadcast({ type: "task.finished", taskId: task.id, status, ...(error && { error }) });
-    this.emitWorkerStatus(workerId);
-    this.resolveWorkerWaiters(workerId, "turn_complete");
-    if (status !== "cancelled") void this.continueWorkerInstructions(workerId);
+    if (!worker || !task || worker.released_at || task.workerId !== worker.id || task.round !== round ||
+        instruction?.state !== "running" || instruction.worker_id !== worker.id || instruction.round !== round ||
+        this.workerCurrentInstruction.get(workerId) !== instructionId) return;
+    const receipt = this.recordOutcome(task, {
+      status, instructionId, commit: true, reviewed: opts.reviewed, unverifiable: opts.unverifiable,
+      error: status === "failed" ? opts.detail : undefined
+    });
+    if (receipt?.status === "completed" && !receipt.unverifiable) void this.continueWorkerInstructions(workerId);
   }
 
   /** 打断 cli 回合：发中断键 + 拒绝该任务挂起审批 + 作废当前指令（已覆盖的保持 overridden） */
@@ -7421,7 +7431,7 @@ export class DaemonControlHub {
     const interrupted = this.cliRuntime.interrupt(worker.id);
     if (worker.task_id) {
       for (const [approvalId, pending] of this.pendingApprovals) {
-        if (pending.taskId === worker.task_id) this.resolveApproval(approvalId, false, "worker-interrupt");
+        if (pending.taskId === worker.task_id) this.invalidateApproval(approvalId, "worker-interrupt");
       }
     }
     const currentId = this.workerCurrentInstruction.get(worker.id);
@@ -7429,8 +7439,11 @@ export class DaemonControlHub {
       const instruction = daemonDb.getWorkerInstruction(currentId);
       if (instruction?.state === "running") {
         this.settleCliRound(worker.id, currentId, instruction.round ?? 0, "cancelled");
+      } else if (instruction?.state === "overridden" && worker.task_id) {
+        // The replacement may still be rejected at its own input prompt. Close the old turn now.
+        const task = daemonDb.getTask(worker.task_id);
+        if (task) this.recordOutcome(task, { status: "cancelled", instructionId: currentId });
       } else {
-        // 覆盖指令保留 overridden，后续由新指令接手同一任务。
         this.workerCurrentInstruction.delete(worker.id);
       }
     }

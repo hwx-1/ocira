@@ -5,6 +5,16 @@ import { TaskModelChoiceSchema, type ReasoningEffort, type TaskModelChoice, type
 import type { RemoteRowsChangedEvent, RemoteStreamGapEvent } from "./remote-sync.js";
 import type { GroupBoardProposal, GroupMessageIntent } from "./group-discussion.js";
 
+/** Captured by the host, never derived from assistant prose or raw stdout. */
+export interface TaskCheckReceipt {
+  key: string;
+  runner: string;
+  status: "passed" | "failed" | "pending" | "blocked" | "stale";
+  exitCode?: number;
+  digest?: string;
+  jobId?: string;
+}
+
 export const RpcRequestSchema = z.object({
   jsonrpc: z.literal("2.0"),
   id: z.union([z.string(), z.number()]),
@@ -482,6 +492,13 @@ export type DaemonEvent = (
   | {
       type: "task.finished";
       taskId: string;
+      round?: number;
+      attemptId?: string;
+      evidence?: "executor" | "user_review";
+      checks?: TaskCheckReceipt[];
+      operationId?: string;
+      delivery?: "task_branch" | "workspace" | "draft";
+      commitSha?: string;
       /** The turn has stopped. waiting_input accepts a reply via task.followUp. */
       status: "completed" | "failed" | "cancelled" | "waiting_input" | "interrupted";
       reason?: "daemon-restart";
@@ -550,6 +567,10 @@ export type DaemonEvent = (
   | {
       type: "worktree.committed";
       taskId: string;
+      attemptId?: string;
+      operationId?: string;
+      round?: number;
+      commitSha?: string;
       branch: string;
       changedFiles: number;
       diffStat: string;
@@ -558,6 +579,10 @@ export type DaemonEvent = (
   | {
       type: "worktree.applied";
       taskId: string;
+      round?: number;
+      operationId?: string;
+      strategy?: "squash" | "merge" | "rebase";
+      targetHead?: string;
       branch: string;
       changedFiles: number;
     }
@@ -603,10 +628,12 @@ export type DaemonEvent = (
         | "computer.session"
         /** 向 worker 的 PTY 注入按键 / bracketed paste（cli 运行时的改写路径） */
         | "terminal.input"
+        /** Manual confirmation of a particular external CLI result, never auto-approved. */
+        | "terminal.complete"
         /** MCP/插件工具调用：payload.pluginId/toolName/args 提供摘要，不伪装成 shell 或文件写入。 */
         | "mcp.tool";
       summary: string;
-      payload: { command?: string; filePath?: string; unifiedDiff?: string; plan?: DagExecutionPlan; round?: number };
+      payload: { command?: string; filePath?: string; unifiedDiff?: string; plan?: DagExecutionPlan; round?: number; workerId?: string; instructionId?: number; branch?: string; parent?: string; tree?: string };
     }
   | {
       /** 审批已出结论：人工决策，或被审批策略自动放行 / 超时拒绝（auto = 非人工） */
@@ -928,10 +955,13 @@ export interface TaskEventRecord {
   createdAt?: number;
 }
 
-/** task.events 分页结果；不带 tail/beforeSeq 时保留旧的 { events } 形态 */
+/** Optional metadata is backwards-compatible with servers returning just events. */
 export interface TaskEventsResult {
   events: TaskEventRecord[];
   hasMore?: boolean;
+  nextSinceSeq?: number;
+  historyPruned?: boolean;
+  snapshot?: { taskId: string; status: TaskSummary["status"]; round: number; headSeq: number };
   nextBeforeSeq?: number | null;
   firstSeq?: number | null;
   lastSeq?: number | null;

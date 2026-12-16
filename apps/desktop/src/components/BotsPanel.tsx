@@ -5,6 +5,8 @@ import {
   Trash2, Upload, Webhook, X
 } from "lucide-react";
 import type { BotMemoryTopicView, BotSkillView, CreateBotAutomationInput, ExpertConfig, GroupInfo, LogicalModel, TaskModelOption } from "@myagent/protocol-sdk";
+import { botRunNeedsAttention, isBotRunActive } from "@myagent/protocol-sdk";
+import { botRunClass, botRunLabel } from "../lib/bot-run-status";
 import type { BotInfo, BotAutomation, BotRun, ProjectInfo } from "../lib/workspace-types";
 import type { CollabApi } from "../hooks/useCollab";
 import { useI18n, type Language } from "../lib/i18n";
@@ -22,7 +24,6 @@ const PRIMARY = "oc-button oc-button--primary shrink-0 px-3.5 py-1.5 text-xs";
 const ICON = "oc-button oc-button--icon size-7 shrink-0";
 const CARD = "py-3";
 const LABEL = "mb-1 block text-[11px] font-medium text-fg-muted";
-const ACTIVE = new Set(["queued", "running", "waiting_approval", "waiting_input"]);
 const TERMINAL = new Set(["completed", "failed", "cancelled", "interrupted", "skipped"]);
 
 type BotCollab = Pick<CollabApi,
@@ -37,13 +38,10 @@ type Tab = "home" | "automations" | "runs";
 
 const MESSAGES = {
   zh: {
-    statusQueued: "排队中", statusRunning: "执行中", statusWaitingApproval: "待审批", statusWaitingInput: "待回答",
-    statusCompleted: "已完成", statusFailed: "失败", statusCancelled: "已取消",
-    statusInterrupted: "已中断", statusSkipped: "已跳过", statusIdle: "未运行",
     durationSeconds: "{count} 秒", durationMinutes: "{minutes} 分 {seconds} 秒",
     refreshed: "已刷新", refresh: "刷新", close: "关闭",
     tagline: "本机执行 · 独立记忆 · 自动运行", newBot: "新建 Bot",
-    waitingYourApproval: "等待你审批", enabled: "已启用", paused: "已暂停",
+    enabled: "已启用", paused: "已暂停",
     noBotsSidebar: "创建一个有明确职责的 Bot，再给它定时或 Webhook 任务。",
     copied: "已复制到剪贴板",
     automationIntro: "定时、手动和 Webhook 共用同一套 Worker、审批与运行历史。",
@@ -111,13 +109,10 @@ const MESSAGES = {
     noFinalResult: "任务尚未产生最终结果。"
   },
   en: {
-    statusQueued: "Queued", statusRunning: "Running", statusWaitingApproval: "Needs approval", statusWaitingInput: "Needs input",
-    statusCompleted: "Completed", statusFailed: "Failed", statusCancelled: "Cancelled",
-    statusInterrupted: "Interrupted", statusSkipped: "Skipped", statusIdle: "Not run",
     durationSeconds: "{count}s", durationMinutes: "{minutes}m {seconds}s",
     refreshed: "Refreshed", refresh: "Refresh", close: "Close",
     tagline: "Runs locally · Separate memory · Automated", newBot: "New Bot",
-    waitingYourApproval: "Needs your approval", enabled: "Enabled", paused: "Paused",
+    enabled: "Enabled", paused: "Paused",
     noBotsSidebar: "Create a Bot with clear responsibilities, then give it scheduled or webhook tasks.",
     copied: "Copied to clipboard",
     automationIntro: "Scheduled, manual, and webhook runs share workers, approvals, and run history.",
@@ -202,29 +197,6 @@ function useBotText() {
   return { lang, t };
 }
 
-function statusText(t: Translate, status: string | null | undefined) {
-  switch (status) {
-    case "queued": return t("statusQueued");
-    case "running": return t("statusRunning");
-    case "waiting_input": return t("statusWaitingInput");
-    case "waiting_approval": return t("statusWaitingApproval");
-    case "completed": return t("statusCompleted");
-    case "failed": return t("statusFailed");
-    case "cancelled": return t("statusCancelled");
-    case "interrupted": return t("statusInterrupted");
-    case "skipped": return t("statusSkipped");
-    default: return t("statusIdle");
-  }
-}
-
-function statusClass(status: string | null | undefined) {
-  if (status === "waiting_approval" || status === "waiting_input") return "bg-amber-bg text-amber";
-  if (status === "completed") return "bg-green-bg text-green";
-  if (status === "failed" || status === "interrupted") return "bg-red-bg text-red";
-  if (status === "running" || status === "queued") return "bg-blue-bg text-blue";
-  return "bg-active text-fg-muted";
-}
-
 function formatTime(lang: Language, ts: number | null | undefined) {
   if (!ts) return "—";
   return new Date(ts).toLocaleString(lang === "zh" ? "zh-CN" : "en-US", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
@@ -281,7 +253,7 @@ export function BotsPanel({
   const selected = bots.find((b) => b.id === selectedId) ?? null;
   const botAutomations = automations.filter((a) => a.botId === selected?.id);
   const botRuns = runs.filter((r) => r.botId === selected?.id);
-  const needsApproval = botRuns.filter((r) => r.status === "waiting_approval").length;
+  const needsAttention = botRuns.filter((r) => botRunNeedsAttention(r.status)).length;
 
   const { refreshBotTemplates } = collab;
   React.useEffect(() => {
@@ -347,11 +319,8 @@ export function BotsPanel({
             <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-3">
               {bots.map((bot, botIdx) => {
                 const active = bot.id === selectedId && !creating;
-                const waiting = runs.some((r) => r.botId === bot.id && r.status === "waiting_approval");
-                // 侧边列表只看「正在进行」的自动化运行；历史运行不参与头像状态
-                const activeRun = runs.find(
-                  (r) => r.botId === bot.id && ACTIVE.has(r.status)
-                );
+                const waiting = runs.find((r) => r.botId === bot.id && botRunNeedsAttention(r.status));
+                const activeRun = waiting ?? runs.find((r) => r.botId === bot.id && isBotRunActive(r.status));
                 return (
                   <button
                     key={bot.id}
@@ -368,7 +337,7 @@ export function BotsPanel({
                     />
                     <span className="min-w-0 flex-1">
                       <span className="block truncate text-[12.5px] font-medium">{bot.name}</span>
-                      <span className="block truncate text-[10.5px] text-fg-faint">{bot.enabled ? (waiting ? t("waitingYourApproval") : t("enabled")) : t("paused")}</span>
+                      <span className="block truncate text-[10.5px] text-fg-faint">{waiting ? botRunLabel(lang, waiting.status) : bot.enabled ? t("enabled") : t("paused")}</span>
                     </span>
                     {waiting ? <span className="h-1.5 w-1.5 flex-none rounded-full bg-amber" /> : <ChevronRight size={12} className="flex-none opacity-40" />}
                   </button>
@@ -494,7 +463,7 @@ export function BotsPanel({
                     </TabButton>
                     <TabButton active={tab === "runs"} onClick={() => setTab("runs")}>
                       {t("runs")} <span className="text-fg-faint">{botRuns.length}</span>
-                      {needsApproval > 0 && <span className="ml-1 rounded-full bg-amber-bg px-1.5 text-[10px] text-amber">{needsApproval}</span>}
+                      {needsAttention > 0 && <span className="ml-1 rounded-full bg-amber-bg px-1.5 text-[10px] text-amber">{needsAttention}</span>}
                     </TabButton>
                   </div>
                 </div>
@@ -565,7 +534,7 @@ export function BotsPanel({
                             setError(null);
                             try {
                               const result = await collab.runAutomation(automation.id);
-                              if (result.run.status === "failed") setError(result.run.error ?? t("statusFailed"));
+                              if (result.run.status === "failed") setError(result.run.error ?? botRunLabel(lang, "failed"));
                               else setNotice(result.run.status === "skipped" ? t("previousRunningSkipped") : t("runCreated"));
                               setTab("runs");
                             } catch (err) { setError(messageOf(err)); }
@@ -1084,7 +1053,7 @@ function AutomationRow({ automation, groupLabel, onEdit, onToggle, onRun, onDele
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2">
             <span className="truncate text-[12.5px] font-semibold text-fg">{automation.name}</span>
-            <span className={`rounded-full px-2 py-0.5 text-[10px] ${statusClass(automation.lastRunStatus)}`}>{statusText(t, automation.lastRunStatus)}</span>
+            <span className={`rounded-full px-2 py-0.5 text-[10px] ${botRunClass(automation.lastRunStatus)}`}>{botRunLabel(lang, automation.lastRunStatus)}</span>
           </div>
           <div className="mt-1 truncate text-[10.5px] text-fg-faint">
             {automation.triggerType === "schedule" ? `${automation.schedule} · ${automation.timezone} · ${t("nextRun", { time: formatTime(lang, automation.nextRunAt) })}` : automation.triggerType === "webhook" ? `POST Webhook · ${automation.requireSignature ? t("hmacSignature") : t("tokenOnly")}` : t("manualTrigger")}
@@ -1343,11 +1312,11 @@ function RunHistory({ runs, onOpenTask, onCancel, onRetry }: {
       {runs.map((run) => (
         <div key={run.id} className={CARD}>
           <div className="flex items-center gap-2.5">
-            <span className={`rounded-full px-2 py-1 text-[10.5px] font-medium ${statusClass(run.status)}`}>{statusText(t, run.status)}</span>
+            <span className={`rounded-full px-2 py-1 text-[10.5px] font-medium ${botRunClass(run.status)}`}>{botRunLabel(lang, run.status)}</span>
             <span className="rounded bg-active px-1.5 py-0.5 text-[10px] text-fg-faint">{run.triggerType === "schedule" ? t("triggerSchedule") : run.triggerType === "webhook" ? "Webhook" : t("triggerManual")}</span>
             <button className="min-w-0 flex-1 truncate text-left text-[11.5px] text-fg-muted hover:text-fg" onClick={() => setExpanded(expanded === run.id ? null : run.id)}>{run.prompt}</button>
             <span className="shrink-0 text-[10.5px] text-fg-faint">{formatTime(lang, run.createdAt)} · {duration(t, run)}</span>
-            {ACTIVE.has(run.status) && <button className={ICON} title={t("cancelRun")} onClick={() => onCancel(run.id)}><Square size={13} /></button>}
+            {isBotRunActive(run.status) && <button className={ICON} title={t("cancelRun")} onClick={() => onCancel(run.id)}><Square size={13} /></button>}
             {TERMINAL.has(run.status) && <button className={ICON} title={t("retryRun")} onClick={() => onRetry(run.id)}><RotateCcw size={13} /></button>}
             {run.taskId && <button className={BTN} onClick={() => onOpenTask(run.taskId!)}><ExternalLink size={12} /> {t("openTask")}</button>}
           </div>

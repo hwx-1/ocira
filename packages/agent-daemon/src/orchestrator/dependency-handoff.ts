@@ -24,7 +24,7 @@ const normalizeName = (name: string) => name.replaceAll("_", ".");
 const CHECK_COMMAND = /^(?:npm|pnpm|yarn|bun)(?:\s+(?:--(?:filter[=\s]\S+|silent|quiet)|-[wq]))*\s+(?:run\s+)?(?:test(?=[:\s]|$)|lint(?=[:\s]|$)|typecheck(?=[:\s]|$)|check(?=[:\s]|$)|build(?=[:\s]|$)|exec\s+(?:tsc|vitest|jest|eslint)\b|(?:vitest|jest|tsc|eslint)\b)|^(?:npx|bunx)\s+(?:--no-install\s+)?(?:tsc|vitest|jest|eslint|biome)\b|^(?:\.\/node_modules\/\.bin\/)?(?:tsc|vitest|jest|eslint|pytest|swiftlint)\b|^(?:python(?:3|\.\d+)?\s+-m\s+(?:pytest|unittest|mypy|ruff)\b|(?:cargo|go)\s+(?:test|check|build|vet|clippy)\b|swift\s+(?:test|build)\b|xcodebuild\s+.*\b(?:build|test|build-for-testing)\b|git\s+diff\b.*\s--check\b|(?:make|just)\s+(?:test|check|lint|build)\b)/i;
 
 /** Reject trivial shell success masks and arbitrary commands as verification evidence. */
-function isValidationCommand(command?: string): boolean {
+export function isValidationCommand(command?: string): boolean {
   return Boolean(command && !/[\r\n;&|<>`]|\$\(/u.test(command) &&
     !/(?:^|\s)(?:--(?:help|version|listTests|list|showConfig|init|dry-run|noEmitOnError=false)(?:\s|$|=)|-h(?:\s|$))/iu.test(command) &&
     CHECK_COMMAND.test(command.trim()));

@@ -160,6 +160,7 @@ export interface DagEngineHooks {
   getConversationMessages?: (taskId: string, round: number, currentTurnPrompt: string) => CoreMessage[] | undefined;
   /** 可选：每轮结束（含 waiting_input / failed）时持久化本轮助手回复与工具账本 */
   onTurnCompleted?: (params: {
+    signal?: AbortSignal;
     taskId: string;
     round: number;
     status: "completed" | "waiting_input" | "failed";
@@ -901,7 +902,7 @@ ${expertsCatalogText}
         const rec = collectTurnRecord();
         const cause = failed.find((n) => n.error)?.error;
         this.hooks.onTurnCompleted?.({
-          taskId,
+          taskId, signal: abortSignal,
           round,
           status: "failed",
           assistantOutput: rec.assistantOutput || (cause ? `执行失败：${cause}` : "本轮执行未完成"),
@@ -947,7 +948,7 @@ ${expertsCatalogText}
             if (retry.status !== "completed") throw new Error("尝试继续执行后仍未完成，请检查节点错误和权限");
             if (retry.requestedUserInput) {
               const rec = collectTurnRecord();
-              this.hooks.onTurnCompleted?.({ taskId, round, status: "waiting_input", input: pendingInput(), assistantOutput: rec.assistantOutput, toolSummary: rec.toolSummary });
+              this.hooks.onTurnCompleted?.({ taskId, round, signal: abortSignal, status: "waiting_input", input: pendingInput(), assistantOutput: rec.assistantOutput, toolSummary: rec.toolSummary });
               this.hooks.broadcast({
                 type: "dag.node_update",
                 taskId,
@@ -969,7 +970,7 @@ ${expertsCatalogText}
       }
       const finalRecord = collectTurnRecord();
       this.hooks.onTurnCompleted?.({
-        taskId,
+        taskId, signal: abortSignal,
         round,
         status: waitingForUser ? "waiting_input" : "completed",
         input: waitingForUser ? pendingInput() : undefined,

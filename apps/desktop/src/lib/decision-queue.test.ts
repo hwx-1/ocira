@@ -32,6 +32,15 @@ describe("conversation decision queue", () => {
     }
     expect(applyTaskEvent(emptyDetail(true), { type: "dag.node_update", nodeId: "1", outputChunk: JSON.stringify(event) }).input).toBeUndefined();
   });
+  it("requires a scoped worker instruction and exact Git revision for CLI completion", () => {
+    const request = { ...approval, actionType: "terminal.complete", payload: {
+      workerId: "w", instructionId: 12, round: 1, branch: "topic", parent: "1".repeat(40), tree: "a".repeat(40)
+    }};
+    expect(decisionQueue([{ ...task, status: "running" }], {}, [request])).toHaveLength(1);
+    expect(reviewable(request)).toBe(true);
+    expect(reviewable({...request, payload:{...request.payload, tree: ""}})).toBe(false);
+    expect(decisionQueue([{ ...task, status: "running", round: 2 }], {}, [request])).toEqual([]);
+  });
   it("offers a live scoped approval once, never replays a stale action or takes over computer use", () => {
     const running = { ...task, status: "running" };
     const detail = applyTaskEvent(emptyDetail(true), { ...approval, type: "approval.required" });

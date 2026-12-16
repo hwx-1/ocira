@@ -44,6 +44,11 @@ export interface ApprovalItem {
     rootName?: string;
     plan?: DagExecutionPlan;
     round?: number;
+    workerId?: string;
+    instructionId?: number;
+    branch?: string;
+    tree?: string;
+    parent?: string;
     frontApp?: string;
     x?: number;
     y?: number;
@@ -340,6 +345,7 @@ export interface TaskDetail {
   nodes: Record<string, NodeState>;
   lastSeq: number;
   loaded: boolean;
+  historyPruned?: boolean;
   finished?: TurnEndStatus;
   input?: TaskInput;
   worktree?: WorktreeView;

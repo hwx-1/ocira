@@ -58,10 +58,11 @@ export function buildGroupBoardPrompt(groupId: string, botId?: string): string {
 
 export function createGroupBoardTools(deps: GroupBoardDeps): Record<string, CoreTool> {
   const { taskId, groupId, botId, botName } = deps;
+  const round = daemonDb.getTask(taskId)?.round;
   // A member can be removed between model steps; re-check at the actual tool call.
   const authorized = () => {
     const worker = daemonDb.getTask(taskId);
-    return worker?.status === "running" && worker.botId === botId && groupWorkerScope(worker)?.id === groupId;
+    return worker?.status === "running" && worker.round === round && worker.botId === botId && groupWorkerScope(worker)?.id === groupId;
   };
 
   const post = (
@@ -148,8 +149,8 @@ export function createGroupBoardTools(deps: GroupBoardDeps): Record<string, Core
         if (!authorized()) {
           return { claimed: false, message: "当前任务没有本群的认领权限" };
         }
-        const existing = activeTask();
-        if (existing) {
+        const existing = daemonDb.findGroupBoardTaskByTaskId(taskId);
+        if (existing && ["claimed", "submitted", "running"].includes(existing.status)) {
           return { claimed: false, message: `你已经认领了任务「${existing.title}」，请先完成或汇报`, boardTaskId: existing.id };
         }
         const claimed = boardTaskId
@@ -195,9 +196,9 @@ export function createGroupBoardTools(deps: GroupBoardDeps): Record<string, Core
     }),
 
     "group.completeTask": tool({
-      description: "结算当前已认领的任务：提交产出摘要（失败时给出原因），群内会收到完成汇报。",
+      description: "提交本轮交付摘要或报告失败。收到 submitted 后结束本轮，等待执行结果和工作树检查完成。",
       parameters: z.object({
-        output: z.string().min(1).max(6000).describe("产出摘要：实际做了什么、验证结果与剩余风险"),
+        output: z.string().trim().min(1).max(6000).describe("产出摘要：实际做了什么、验证结果与剩余风险"),
         status: z.enum(["completed", "failed"]).optional().describe("默认 completed；无法完成时传 failed"),
         error: z.string().max(1000).optional().describe("失败原因（status = failed 时填写）"),
         boardTaskId: z.string().optional().describe("可选：指定任务板条目 ID；留空使用当前任务认领的条目")
@@ -205,17 +206,14 @@ export function createGroupBoardTools(deps: GroupBoardDeps): Record<string, Core
       execute: async ({ output, status, error, boardTaskId }) => {
         const target = activeTask(boardTaskId);
         if (!target) return { finished: false, message: "还没有认领任务，无法结算" };
-        const finalStatus = status === "failed" ? "failed" : "submitted";
-        const finished = finalStatus === "failed"
-          ? daemonDb.finishGroupBoardTask(target.id, "failed", output, error ?? "成员报告执行失败")
-          : daemonDb.submitGroupBoardOutput(target.id, taskId, output);
-        if (!finished) return { finished: false, message: "任务板条目已结算，无需重复提交" };
-        post(finalStatus, finished, finalStatus === "submitted" ? `已提交产出，等待执行结束：${finished.title}` : `任务失败：${finished.title}`, {
-          result: output,
-          error: error ?? undefined
+        const reason = status === "failed" ? error?.trim() || "成员报告执行失败" : null;
+        const submitted = daemonDb.submitGroupBoardOutput(target.id, taskId, output.trim(), reason);
+        if (!submitted) return { finished: false, submitted: false, message: "任务已提交或状态已变化，请刷新任务板" };
+        post("submitted", submitted, reason ? `已报告失败，等待执行结束：${submitted.title}` : `已提交产出，等待执行结束：${submitted.title}`, {
+          result: submitted.output, error: reason ?? undefined
         });
-        return { finished: true, boardTaskId: finished.id, status: finalStatus,
-          ...(finalStatus === "submitted" ? { hint: "已接收交付，请结束本轮。执行成功后才会释放后续任务。" } : {}) };
+        return { submitted: true, finished: false, boardTaskId: submitted.id, status: "submitted",
+          hint: "已收到汇报，请结束本轮。仅执行成功后才会释放后续任务。" };
       }
     }),
 

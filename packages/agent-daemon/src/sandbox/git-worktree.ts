@@ -5,7 +5,9 @@
  * 所有 git 调用使用 execFileSync 参数数组，杜绝 shell 注入。
  */
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import type { MergeStrategy } from "@myagent/protocol-sdk";
 import { engineSettings } from "../system/settings.js";
@@ -13,9 +15,9 @@ import { engineSettings } from "../system/settings.js";
 const GIT_TIMEOUT_MS = 30_000;
 const MAX_DIFF_CHARS = 200_000;
 
-function git(cwd: string, args: string[], timeoutMs = GIT_TIMEOUT_MS): string {
+function git(cwd: string, args: string[], timeoutMs = GIT_TIMEOUT_MS, env?: NodeJS.ProcessEnv): string {
   return execFileSync("git", args, {
-    cwd,
+    cwd, env,
     encoding: "utf8",
     timeout: timeoutMs,
     maxBuffer: 16 * 1024 * 1024,
@@ -132,26 +134,84 @@ export interface WorktreeCommitResult {
   diffStat: string;
 }
 
-/** 任务结束时把工作树内的全部变更自动提交到任务分支（专家已自行提交的部分保持原样） */
-export function commitWorktreeChanges(info: WorktreeInfo, message: string): WorktreeCommitResult {
-  const { worktreePath, baseRef } = info;
-  if (!worktreePath || !fs.existsSync(worktreePath)) throw new Error("任务工作树已不存在");
-  // 用户可能在任务运行期间切换了分支，不能把结果提交到其他分支或游离 HEAD。
-  if (git(worktreePath, ["symbolic-ref", "--quiet", "HEAD"]) !== `refs/heads/${info.branch}`) {
+const paths = ["--", ".", ":(exclude)node_modules", ":(exclude)**/node_modules"];
+
+export interface WorktreeRevision {
+  branch: string;
+  parent: string;
+  tree: string;
+}
+
+function requireBranch(info: WorktreeInfo) {
+  if (!info.worktreePath || !fs.existsSync(info.worktreePath)) throw new Error("任务工作树已不存在");
+  if (git(info.worktreePath, ["symbolic-ref", "--quiet", "HEAD"]) !== `refs/heads/${info.branch}`) {
     throw new Error("工作树当前分支与任务分支不一致");
   }
-  const dirty = git(worktreePath, ["status", "--porcelain"]);
-  if (dirty) {
-    // linkIgnoredNodeModules 会为工作树建 node_modules 软链；.gitignore 的 `node_modules/`
-    // 只匹配目录、不匹配软链，直接 add -A 会把软链提交进任务分支。这里显式排除。
-    git(worktreePath, ["add", "-A", "--", ".", ":(exclude)node_modules", ":(exclude)**/node_modules"]);
-    // 空变更保护：add 后可能没有实际可提交内容（如仅 ignore 文件）
-    const staged = git(worktreePath, ["diff", "--cached", "--name-only"]);
-    if (staged) {
-      git(worktreePath, ["commit", "-m", message, "--no-verify"]);
-    }
+}
+
+/** Capture exactly the content being offered for manual review, without changing the user's index. */
+export function reviewWorktree(info: WorktreeInfo): WorktreeRevision {
+  requireBranch(info);
+  const parent = git(info.worktreePath, ["rev-parse", "HEAD"]);
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), "ocira-review-"));
+  const env = { ...process.env, GIT_INDEX_FILE: path.join(temp, "index") };
+  try {
+    git(info.worktreePath, ["read-tree", parent], GIT_TIMEOUT_MS, env);
+    git(info.worktreePath, ["add", "-A", ...paths], GIT_TIMEOUT_MS, env);
+    return { branch: info.branch, parent, tree: git(info.worktreePath, ["write-tree"], GIT_TIMEOUT_MS, env) };
+  } finally {
+    fs.rmSync(temp, { recursive: true, force: true });
   }
-  return summarizeDiff(worktreePath, baseRef);
+}
+
+/** Recovery is read-only. A different commit with similar files is not a receipt. */
+export function inspectWorktreeCommit(info: WorktreeInfo, revision: WorktreeRevision, operationId: string) {
+  requireBranch(info);
+  const { worktreePath, branch, baseRef } = info;
+  const [commitSha, parents, tree, ...text] = git(worktreePath, ["show", "-s", "--format=%H%n%P%n%T%n%B", "HEAD"]).split("\n");
+  const originalTree = git(worktreePath, ["rev-parse", revision.parent + "^{tree}"]);
+  const matches = originalTree === revision.tree
+    ? commitSha === revision.parent
+    : parents === revision.parent && text.at(-1) === `Ocira-Operation: ${operationId}`;
+  if (branch !== revision.branch || !matches || tree !== revision.tree ||
+      git(worktreePath, ["status", "--porcelain", "--untracked-files=normal", ...paths])) {
+    throw new Error("工作树与已核验的结果不一致，请核对任务分支");
+  }
+  return { ...summarizeDiff(worktreePath, baseRef), commitSha };
+}
+
+/** Persist the exact staged tree before Git can advance the branch. */
+export function commitWorktreeChanges(info: WorktreeInfo, message: string, attempt?: {
+  id: string;
+  reviewed?: WorktreeRevision;
+  prepare: (revision: WorktreeRevision, willCommit: boolean) => string;
+}): WorktreeCommitResult & { commitSha?: string } {
+  requireBranch(info);
+  const { worktreePath, branch, baseRef } = info;
+  const parent = git(worktreePath, ["rev-parse", "HEAD"]);
+  if (attempt?.reviewed && (parent !== attempt.reviewed.parent || branch !== attempt.reviewed.branch)) {
+    throw new Error("分支已变化，请重新核对");
+  }
+  // Capture the input without staging in the real index. The intent must be durable before Git mutates it.
+  const snapshot = attempt ? reviewWorktree(info) : undefined;
+  if (snapshot && (snapshot.parent !== parent || (attempt?.reviewed && snapshot.tree !== attempt.reviewed.tree))) {
+    throw new Error("内容已变化，请重新核对");
+  }
+  const previousTree = git(worktreePath, ["rev-parse", "HEAD^{tree}"]);
+  const operationId = snapshot && attempt ? attempt.prepare(snapshot, snapshot.tree !== previousTree) : undefined;
+  if (git(worktreePath, ["status", "--porcelain", ...paths])) git(worktreePath, ["add", "-A", ...paths]);
+  const tree = git(worktreePath, ["write-tree"]);
+  if (snapshot && tree !== snapshot.tree) throw new Error("暂存内容已变化，请重新核对");
+  const revision = { branch, parent, tree };
+  if (tree !== previousTree) {
+    requireBranch(info);
+    if (parent !== git(worktreePath, ["rev-parse", "HEAD"]) || tree !== git(worktreePath, ["write-tree"])) {
+      throw new Error("工作树在提交前发生变化");
+    }
+    const trailer = attempt ? ["-m", `Ocira-Attempt: ${attempt.id}\nOcira-Operation: ${operationId}`] : [];
+    git(worktreePath, ["commit", "-m", message, ...trailer, "--no-verify"]);
+  }
+  return attempt ? inspectWorktreeCommit(info, revision, operationId ?? attempt.id) : summarizeDiff(worktreePath, baseRef);
 }
 
 /** 工作树相对基线的完整 Diff（已提交 + 未提交），供变更面板展示 */
@@ -201,6 +261,18 @@ function summarizeDiff(worktreePath: string, baseRef: string): WorktreeCommitRes
   }
 }
 
+/** Read-only fingerprint of the receiving repository, including staged and merge states. */
+export function applicationTarget(root: string) {
+  const branch = git(root, ["rev-parse", "--abbrev-ref", "HEAD"]);
+  const head = git(root, ["rev-parse", "HEAD"]);
+  let mergeHead: string | undefined;
+  try { mergeHead = git(root, ["rev-parse", "--verify", "MERGE_HEAD"]); } catch { /* no merge */ }
+  const index = createHash("sha256").update(git(root, ["ls-files", "--stage", "-z"])).digest("hex");
+  const dirty = !!git(root, ["status", "--porcelain", "--untracked-files=normal"]);
+  git(root, ["diff", "--quiet", "--no-ext-diff"]);
+  return { branch, head, index, mergeHead: mergeHead ?? null, dirty };
+}
+
 export interface WorktreeApplyResult {
   applied: boolean;
   changedFiles: number;
@@ -217,14 +289,17 @@ export interface WorktreeApplyResult {
 export function applyWorktreeToWorkspace(
   info: WorktreeInfo,
   commitMessage: string,
-  strategy: MergeStrategy = engineSettings.get().git.mergeStrategy
+  strategy: MergeStrategy = engineSettings.get().git.mergeStrategy,
+  operation?: { id: string; reviewed: WorktreeRevision }
 ): WorktreeApplyResult {
   const { repoRoot, worktreePath, branch } = info;
   const dirty = git(repoRoot, ["status", "--porcelain"]);
   if (dirty) {
     throw new Error("本地工作区存在未提交变更，请先提交或 git stash 后再应用任务变更。");
   }
-  const summary = commitWorktreeChanges(info, commitMessage);
+  const summary = commitWorktreeChanges(info, commitMessage, operation ? {
+    id: operation.id, reviewed: operation.reviewed, prepare: () => operation.id
+  } : undefined);
   if (!summary.hasChanges) {
     return { applied: false, changedFiles: 0, message: "任务没有产生任何代码变更" };
   }
