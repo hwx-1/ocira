@@ -85,11 +85,19 @@ try {
   $start.UseShellExecute = $false
   $start.WorkingDirectory = $profileDir
   $start.Environment.Clear()
-  foreach ($key in 'PATH','SystemRoot','ComSpec','PATHEXT','WINDIR','ProgramData','ProgramFiles','ProgramFiles(x86)','ProgramW6432','SystemDrive','USERDOMAIN','USERNAME') {
+  # Keep the runner's real Windows profile for native Known Folder resolution.
+  # Redirect only the application/sidecar state, WebView2 data, and temporary files.
+  foreach ($key in @(
+    'PATH','SystemRoot','ComSpec','PATHEXT','WINDIR','ProgramData','ProgramFiles','ProgramFiles(x86)',
+    'ProgramW6432','CommonProgramFiles','CommonProgramFiles(x86)','CommonProgramW6432',
+    'SystemDrive','USERDOMAIN','USERNAME','USERPROFILE','APPDATA','LOCALAPPDATA',
+    'HOMEDRIVE','HOMEPATH','PUBLIC','ALLUSERSPROFILE','COMPUTERNAME','OS',
+    'PROCESSOR_ARCHITECTURE','NUMBER_OF_PROCESSORS'
+  )) {
     $value = [Environment]::GetEnvironmentVariable($key)
     if ($value) { $start.Environment[$key] = $value }
   }
-  foreach ($key in 'HOME','USERPROFILE','APPDATA','LOCALAPPDATA','TEMP','TMP') { $start.Environment[$key] = $profileDir }
+  foreach ($key in 'HOME','TEMP','TMP') { $start.Environment[$key] = $profileDir }
   foreach ($key in 'BOT_WEBHOOK_ENABLED','TASK_QUEUE_AUTO','GROUP_BOARD_AUTO') { $start.Environment[$key] = '0' }
   $start.Environment['MYAGENT_HOME'] = $state
   $start.Environment['WEBVIEW2_USER_DATA_FOLDER'] = Join-Path $root 'WebView2'

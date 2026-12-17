@@ -2,7 +2,7 @@ name: Verify Desktop Build
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'ci/desktop/v0.2.64-windows-smoke']
     paths:
       - "apps/desktop/**"
       - "packages/agent-daemon/**"
@@ -33,7 +33,8 @@ on:
 
 jobs:
   execution-fixtures:
-    runs-on: ubuntu-latest
+    # Keep the pinned Playwright release on a supported distribution.
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
     timeout-minutes: 10
