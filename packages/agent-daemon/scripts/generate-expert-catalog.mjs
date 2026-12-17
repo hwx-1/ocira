@@ -1,6 +1,5 @@
 import fs from "node:fs";
 import path from "node:path";
-import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 import matter from "gray-matter";
 
@@ -9,25 +8,15 @@ const packageRoot = path.resolve(here, "..");
 const expertsDir = path.join(packageRoot, "experts");
 const outputFile = path.join(packageRoot, "src/experts/builtin-catalog.ts");
 
-// 旧版三专家的原始文件哈希：仅用于把存量安装识别为可升级的内置文件。
-const legacyFiles = ["fullstack-coder.md", "security-auditor.md", "test-verifier.md"];
-const legacyHashes = legacyFiles
-  .map((file) => {
-    const filePath = path.join(expertsDir, file);
-    return fs.existsSync(filePath) ? sha256(fs.readFileSync(filePath, "utf8")) : undefined;
-  })
-  .filter(Boolean);
-
-// 上面的哈希必须来自升级前版本；当前目录已是新版，因此固定记录已知旧哈希。
+// 仅已知旧版本可用这些哈希识别升级，当前工作区的换行方式不能改变这份清单。
 const knownLegacyHashes = [
   "28fae702cc11c95d42f3b17b45e0ee23f910cb47575e03cd63190acfdda2f2c5",
   "fc5d996d8bcdf8dd976d61905ae887c4a61807856202ecf3641d9c3ab598b49e",
   "1e4d88f17d16de86969e79ccd1945522f347bec7fa5d6f9ac510e54787911e6a"
 ];
-void legacyHashes;
 
-function sha256(content) {
-  return crypto.createHash("sha256").update(content).digest("hex");
+function readCatalogText(file) {
+  return fs.readFileSync(file, "utf8").replace(/\r\n/g, "\n");
 }
 
 const seeds = fs
@@ -35,7 +24,7 @@ const seeds = fs
   .filter((file) => file.endsWith(".md"))
   .sort()
   .map((fileName) => {
-    const content = fs.readFileSync(path.join(expertsDir, fileName), "utf8");
+    const content = readCatalogText(path.join(expertsDir, fileName));
     const { data } = matter(content);
     if (!data.id || !Number.isInteger(data.version)) {
       throw new Error(`内置专家 ${fileName} 缺少 id 或整数 version`);
@@ -63,6 +52,9 @@ export const BUILTIN_EXPERT_SEEDS: BuiltinExpertSeed[] = ${JSON.stringify(seeds,
 export const LEGACY_BUILTIN_HASHES: string[] = ${JSON.stringify(knownLegacyHashes, null, 2)};
 `;
 
-fs.mkdirSync(path.dirname(outputFile), { recursive: true });
-fs.writeFileSync(outputFile, output, "utf8");
-console.log(`[Experts] 已生成 ${seeds.length} 个内置专家目录 -> ${path.relative(packageRoot, outputFile)}`);
+// Windows 检出可能使用 CRLF。内容相同时保留工作区原文件和时间戳。
+if (!fs.existsSync(outputFile) || readCatalogText(outputFile) !== output) {
+  fs.mkdirSync(path.dirname(outputFile), { recursive: true });
+  fs.writeFileSync(outputFile, output, "utf8");
+}
+console.log(`[Experts] 已核对 ${seeds.length} 个内置专家 -> ${path.relative(packageRoot, outputFile)}`);
