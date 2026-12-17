@@ -46,6 +46,16 @@
 - **退回并补充**记录退回并打开原任务。用户写下补充要求并发送，才开启新一轮。原内置执行器若已自动释放，引擎核对项目、审批策略、Bot 和群成员后，会在同一任务下分配新的内置执行器。人工释放、停用、已应用或已丢弃的工作树须另行处理。
 - 运行进入下一轮后，旧的验收页面不能代替用户确认新结果。尚待处理的运行在分页和历史清理时优先保留。
 
+## 用一个 Bot 跟进一个公开 PR
+
+1. 在桌面端打开 Bot → 自动化 → Webhook，选择「跟进公开 GitHub PR 的失败检查」。指定 GitHub.com 仓库、PR 号、本地项目和处理要求，可填写要忽略的发送者。该模式默认关闭，使用隔离工作树和人工计划审批。
+2. 本地项目的 `origin` 必须与所填仓库一致，支持标准 HTTPS 和 SSH 地址。请预先同步 PR 的头提交。引擎不会代拉代码。
+3. 如已获仓库授权，可用受控 HTTPS 入口转发到本机 Webhook，并设置 `BOT_WEBHOOK_PUBLIC_BASE_URL`。在 GitHub 上填写创建时显示的完整地址，将签名密钥填入 Secret，内容类型选 `application/json`，订阅 Check runs。地址含令牌，日志需隐藏路径和密钥。确认后再启用自动化。详见 [GitHub 签名验证](https://docs.github.com/en/webhooks/using-webhooks/validating-webhook-deliveries)和 [check_run 事件](https://docs.github.com/en/webhooks/webhook-events-and-payloads#check_run)。
+4. 仅当同仓库且仍打开的 PR 收到已完成的失败检查，且事件指向当前头提交时，才会安排任务。引擎匿名只读核对 [PR](https://docs.github.com/en/rest/pulls/pulls#get-a-pull-request) 和[最新检查](https://docs.github.com/en/rest/checks/runs#list-check-runs-for-a-git-reference)。来自 fork、无关联及过时的事件会被忽略。每条规则下，同一 PR 的同一提交只派发一次。
+5. 核对审批卡上的仓库、PR 和提交。计划批准后再次核对失败检查，才创建对应提交的工作树。交付、验收和应用前还会核对 PR 版本。已确认过期的结果转入历史。可从运行记录返回原 PR。验收不会向 GitHub 写入、推送或合并。
+
+收到 HTTP 409 时，先等上一次任务结束或核对本地仓库和提交。收到 HTTP 503 时，等 GitHub 只读查询恢复。两种情况都可重新投递原事件。已经派发过的提交不会因检查重跑而循环触发。
+
 ## 排查执行路径
 
 默认内核通过 `dag` 扩展安排依赖、并发和验收。每个节点由 `agent-loop` 扩展执行模型调用、工具往返和有上限的续写。循环的返回值必须带有可识别的结束原因。没有明确结果时不会切换路径重放。

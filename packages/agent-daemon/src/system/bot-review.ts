@@ -12,11 +12,13 @@ interface Receipt {
   checkpoint: string;
   decision: BotReviewDecision | null;
   decided_at: number | null;
+  superseded: number;
 }
 
 function latest(runId: string) {
-  return db.db.prepare(`SELECT attempt_id, checkpoint, decision, decided_at
-    FROM bot_run_receipts WHERE run_id=? ORDER BY id DESC LIMIT 1`).get(runId) as Receipt | undefined;
+  return db.db.prepare(`SELECT r.attempt_id, r.checkpoint, r.decision, r.decided_at, COALESCE(g.superseded, 0) AS superseded
+    FROM bot_run_receipts r LEFT JOIN github_check_sources g ON g.run_id=r.run_id
+    WHERE r.run_id=? ORDER BY r.id DESC LIMIT 1`).get(runId) as Receipt | undefined;
 }
 
 /** Called only by the receipt transaction, after the optional Git operation was reconciled. */
@@ -44,7 +46,7 @@ export function runEvidence(run: BotRunRow): Pick<BotRun, "review" | "checkpoint
   }
   const task = db.getTask(run.task_id);
   const current = task?.status === "completed" && task.botId === run.bot_id ? readCheckpoint(run.task_id) : undefined;
-  const eligible = current && current.attemptId === attemptId && current.status === "completed" &&
+  const eligible = !receipt.superseded && current && current.attemptId === attemptId && current.status === "completed" &&
     current.totalChecks === current.passedChecks && current.delivery !== "draft" &&
     (current.delivery !== "task_branch" || !!current.commitSha);
   return eligible
@@ -90,7 +92,7 @@ export function prepareReturn(worker: WorkerRow, taskId: string, requestId?: str
   if (!task || task.status !== "completed" || task.archivedAt || !task.botId || !run || run.status !== "completed" ||
     run.bot_id !== task.botId || run.worker_id !== worker.id || worker.id !== task.workerId || worker.task_id !== taskId ||
     worker.bot_id !== task.botId || worker.agent_kind !== "builtin" || !worker.released_at || worker.paused ||
-    worker.run_id || worker.run_task_id || receipt?.decision !== "returned" ||
+    worker.run_id || worker.run_task_id || receipt?.decision !== "returned" || receipt.superseded ||
     receipt.attempt_id !== readCheckpoint(taskId)?.attemptId) {
     throw new Error("执行器已释放，请先核对任务和本轮退回记录");
   }

@@ -1,9 +1,11 @@
 import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import { createServer, type Server } from "node:http";
-import type { BotWebhookResult, BotWebhookStatus } from "@myagent/protocol-sdk";
+import type { BotWebhookResult, BotWebhookStatus, BotWebhookFilter } from "@myagent/protocol-sdk";
 import { daemonDb } from "../db/sqlite.js";
 import { buildExternalEventBlock } from "./bot-store.js";
 import { webhookMatches, type BotRuntime } from "./bot-runtime.js";
+import { checkFromEvent, checkIsCurrent, checkKey, requireCheckPolicy, validGitHubSignature } from "./github-check.js";
+import { verifyProjectCommit } from "../sandbox/git-worktree.js";
 
 const MAX_BODY_BYTES = 256 * 1024;
 const TIMESTAMP_WINDOW_MS = 5 * 60_000;
@@ -124,7 +126,7 @@ class BotWebhookServer {
     return false;
   }
 
-  private async readRawBody(req: import("node:http").IncomingMessage): Promise<string> {
+  private async readRawBody(req: import("node:http").IncomingMessage): Promise<Buffer> {
     const chunks: Buffer[] = [];
     let size = 0;
     for await (const chunk of req) {
@@ -137,7 +139,7 @@ class BotWebhookServer {
       }
       chunks.push(buffer);
     }
-    return Buffer.concat(chunks).toString("utf8");
+    return Buffer.concat(chunks);
   }
 
   private send(res: import("node:http").ServerResponse, status: number, body: BotWebhookResult & { error?: string }) {
@@ -176,11 +178,24 @@ class BotWebhookServer {
         this.send(res, 429, { runId: null, status: "ignored", error: "请求过于频繁" });
         return;
       }
-      const rawBody = await this.readRawBody(req);
+      const bytes = await this.readRawBody(req);
+      const rawBody = bytes.toString("utf8");
       const headers = req.headers;
       const timestamp = String(headers["x-myagent-timestamp"] ?? "");
       const signature = String(headers["x-myagent-signature"] ?? "");
-      if (automation.require_signature) {
+      const filter = JSON.parse(automation.webhook_filter || "{}") as BotWebhookFilter;
+      const target = filter.gitHubCheck;
+      if (target !== undefined) {
+        requireCheckPolicy(automation);
+        if (!target || !validGitHubSignature(automation.webhook_signing_key, bytes, String(headers["x-hub-signature-256"] ?? ""))) {
+          this.send(res, 401, { runId: null, status: "ignored", error: "GitHub 签名无效" });
+          return;
+        }
+        if (headers["x-github-event"] !== "check_run") {
+          this.send(res, 202, { runId: null, status: "ignored", reason: "仅接收 check_run 事件" });
+          return;
+        }
+      } else if (automation.require_signature) {
         const verified = verifyWebhookSignature(automation.webhook_signing_key, timestamp, rawBody, signature);
         if (!verified.ok) {
           this.send(res, 401, { runId: null, status: "ignored", error: verified.reason });
@@ -192,15 +207,16 @@ class BotWebhookServer {
         try { payload = JSON.parse(rawBody); } catch { payload = { text: rawBody }; }
       }
       const eventName = eventNameOf(payload, headers);
-      const deliveryId = deliveryIdOf(payload, headers);
-      // 签名时间戳 + 原文构成请求指纹，独立于可随意更换的 delivery ID。
-      // 未启用签名时没有可信时间戳，不做请求指纹去重；调用方应提供唯一 delivery ID。
-      const requestHash = automation.require_signature
+      const deliveryId = target ? String(headers["x-github-delivery"] ?? "") : deliveryIdOf(payload, headers);
+      const check = target && checkFromEvent(target, payload);
+      if (target && (!check || !/^[a-zA-Z0-9-]{1,160}$/.test(deliveryId))) {
+        this.send(res, 202, { runId: null, status: "ignored", reason: "不属于当前目标的检查失败" });
+        return;
+      }
+      // Native events can be redelivered under another ID, including a fresh check run for the same commit.
+      const requestHash = check ? checkKey(check) : automation.require_signature
         ? createHmac("sha256", automation.webhook_signing_key).update(`${timestamp}.${rawBody}`).digest("hex")
         : null;
-      const filter = (() => {
-        try { return JSON.parse(automation.webhook_filter || "{}"); } catch { return {}; }
-      })();
       if (!webhookMatches(filter, payload, eventName)) {
         daemonDb.recordBotWebhookDelivery({ automationId: automation.id, deliveryId, status: "ignored" });
         this.send(res, 202, { runId: null, status: "ignored", reason: "事件不符合过滤条件" });
@@ -226,8 +242,41 @@ class BotWebhookServer {
           return;
         }
       }
-      if (!daemonDb.recordBotWebhookDelivery({ automationId: automation.id, deliveryId, requestHash, status: "received" })) {
-        await duplicateResponse(null);
+      if (check) {
+        if (!await checkIsCurrent(check)) {
+          this.send(res, 202, { runId: null, status: "ignored", reason: "已过期的 PR 或检查结果" });
+          return;
+        }
+        // A second request can have completed while awaiting the read-only API.
+        const replay = daemonDb.findBotWebhookRequest(automation.id, requestHash!);
+        if (replay) {
+          await duplicateResponse(replay.run_id);
+          return;
+        }
+      }
+      const current = daemonDb.getBotAutomationByToken(token);
+      if (!current?.enabled || current.id !== automation.id || current.require_signature !== automation.require_signature ||
+        current.project_path !== automation.project_path || current.isolation !== automation.isolation ||
+        current.group_id !== automation.group_id || current.prompt !== automation.prompt ||
+        current.webhook_signing_key !== automation.webhook_signing_key || current.webhook_filter !== automation.webhook_filter ||
+        !daemonDb.getBot(current.bot_id)?.enabled) {
+        this.send(res, 401, { runId: null, status: "ignored", error: "自动化配置已变化" });
+        return;
+      }
+      if (check) {
+        if (daemonDb.hasActiveBotRun(automation.id)) {
+          this.send(res, 409, { runId: null, status: "ignored", reason: "已有活动任务，请在结束后重新投递" });
+          return;
+        }
+        try { verifyProjectCommit(current.project_path!, check); }
+        catch {
+          this.send(res, 409, { runId: null, status: "ignored", reason: "请核对本地仓库并同步对应提交后重新投递" });
+          return;
+        }
+      }
+      if (!daemonDb.recordBotWebhookDelivery({ automationId: automation.id, deliveryId, requestHash,
+        status: check ? "github-check" : "received" })) {
+        await duplicateResponse(requestHash ? daemonDb.findBotWebhookRequest(automation.id, requestHash)?.run_id ?? null : null);
         return;
       }
       if (!this.runtime) throw new Error("Bot 运行时尚未就绪");
@@ -236,12 +285,13 @@ class BotWebhookServer {
         source: "webhook",
         deliveryId,
         eventName,
+        gitHubCheck: check,
         externalEvent: buildExternalEventBlock({
-          source: "generic-webhook",
+          source: check ? "github-check" : "generic-webhook",
           eventName,
           deliveryId,
-          remoteAddress: req.socket.remoteAddress,
-          body: rawBody || "{}"
+          remoteAddress: check ? undefined : req.socket.remoteAddress,
+          body: check ? JSON.stringify({ ...check, conclusion: "failure" }) : rawBody || "{}"
         })
       });
       if (requestHash) daemonDb.updateBotWebhookDeliveryRun(automation.id, requestHash, result.run.id);

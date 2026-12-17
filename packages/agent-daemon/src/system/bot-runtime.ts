@@ -7,13 +7,16 @@ import type {
   BotRunStatus,
   BotTriggerType,
   BotWebhookFilter,
-  BotWebhookStatus
+  BotWebhookStatus,
+  GitHubCheckSource
 } from "@myagent/protocol-sdk";
 import { daemonDb, type BotAutomationRow, type BotRow, type BotRunRow, type TaskRow } from "../db/sqlite.js";
 import { buildDirectives } from "./directives.js";
 import { composeBotTaskInput, loadBotPrompt } from "./bot-store.js";
 import { nextRunAt, parseSchedule, scheduleKey } from "./bot-schedule.js";
 import { decideBotRun, runEvidence } from "./bot-review.js";
+import { checkForRun, requireCheckPolicy } from "./github-check.js";
+import { parseGitHubCheckTarget } from "@myagent/protocol-sdk";
 
 export interface BotDispatchRequest {
   runId: string;
@@ -24,6 +27,7 @@ export interface BotDispatchRequest {
   effectivePrompt: string;
   requireApproval: boolean;
   hasUntrustedEvent?: boolean;
+  gitHubCheck?: GitHubCheckSource;
 }
 
 export interface BotDispatchResult {
@@ -48,6 +52,7 @@ export interface TriggerBotRunInput {
   deliveryId?: string | null;
   eventName?: string | null;
   requestHash?: string | null;
+  gitHubCheck?: GitHubCheckSource;
   /** false 时只创建 skipped 记录（如重叠执行），不调用派发器 */
   allowOverlap?: boolean;
 }
@@ -112,6 +117,7 @@ export function requireBotAutomationGroup(groupId: string, botId: string) {
 export function runView(row: BotRunRow): BotRun {
   return {
     ...runEvidence(row),
+    ...(row.trigger_type === "webhook" && { gitHubCheck: checkForRun(row.id) }),
     id: row.id,
     automationId: row.automation_id,
     botId: row.bot_id,
@@ -318,21 +324,35 @@ export class BotRuntime {
     const bot = daemonDb.getBot(automation.bot_id);
     if (!bot) throw new Error("Bot 已删除");
     if (!bot.enabled) throw new Error("Bot 已停用");
+    const check = input.gitHubCheck;
+    const filter = parseFilter(automation.webhook_filter);
+    if (filter.gitHubCheck || check) {
+      requireCheckPolicy(automation);
+      const target = parseGitHubCheckTarget(filter.gitHubCheck);
+      if (input.source !== "webhook" || !input.externalEvent || !check || check.repository !== target.repository ||
+        check.pullNumber !== target.pullNumber) throw new Error("此任务仅接收已核对的 GitHub 检查事件");
+    }
 
     const scheduledKey = input.source === "schedule" ? scheduleKey(input.scheduledAt ?? Date.now()) : null;
     const deliveryId = input.deliveryId ? input.deliveryId.slice(0, 160) : null;
-    const created = daemonDb.createBotRun({
-      id: `run_${randomUUID().slice(0, 10)}`,
-      automationId: automation.id,
-      botId: bot.id,
-      triggerType: input.source,
-      status: "queued",
-      scheduledKey,
-      deliveryId,
-      eventName: input.eventName ?? null,
-      projectPath: automation.project_path || bot.project_path,
-      prompt: input.prompt || automation.prompt
-    });
+    const created = daemonDb.db.transaction(() => {
+      const result = daemonDb.createBotRun({
+        id: `run_${randomUUID().slice(0, 10)}`,
+        automationId: automation.id,
+        botId: bot.id,
+        triggerType: input.source,
+        status: "queued",
+        scheduledKey,
+        deliveryId,
+        eventName: input.eventName ?? null,
+        projectPath: automation.project_path || bot.project_path,
+        prompt: input.prompt || automation.prompt
+      });
+      if (check && !result.duplicated) daemonDb.db.prepare(
+        "INSERT INTO github_check_sources (run_id, automation_id, source) VALUES (?, ?, ?)"
+      ).run(result.run.id, automation.id, JSON.stringify(check));
+      return result;
+    })();
     if (created.duplicated) {
       return { run: runView(created.run), duplicated: true };
     }
@@ -366,7 +386,8 @@ export class BotRuntime {
         projectPath,
         prompt: input.prompt || automation.prompt,
         effectivePrompt,
-        requireApproval: bot.approval_mode === "manual",
+        requireApproval: !!check || bot.approval_mode === "manual",
+        gitHubCheck: check,
         hasUntrustedEvent: Boolean(input.externalEvent)
       });
       const queued = dispatched.status === "queued";
@@ -459,6 +480,7 @@ export class BotRuntime {
     const old = daemonDb.getBotRun(runId);
     if (!old) throw new Error("运行不存在");
     if (!TERMINAL.has(old.status)) throw new Error("运行尚未结束，不能重试");
+    if (checkForRun(runId)) throw new Error("请使用当前 GitHub 检查事件，不能重放旧版本");
     // 只复用运行记录中的所有者指令；externalEvent 不持久化到 prompt，因此不会重放旧事件正文。
     const result = this.trigger({ automationId: old.automation_id, source: "manual", prompt: old.prompt });
     return result.run;

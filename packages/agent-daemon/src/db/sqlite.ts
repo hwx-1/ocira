@@ -188,6 +188,7 @@ const BOT_RUN_PRIORITY = `CASE
     JOIN tasks t ON t.id=c.task_id AND t.round=c.round
     WHERE r.run_id=bot_runs.id AND r.decision IS NULL AND t.status='completed'
       AND t.id=bot_runs.task_id AND t.bot_id=bot_runs.bot_id
+      AND NOT EXISTS (SELECT 1 FROM github_check_sources g WHERE g.run_id=r.run_id AND g.superseded=1)
   ) THEN 2 ELSE 3 END`;
 
 export class DaemonDatabase {
@@ -728,6 +729,14 @@ export class DaemonDatabase {
       );
       CREATE INDEX IF NOT EXISTS idx_bot_run_receipts_run ON bot_run_receipts(run_id, id DESC);
 
+      CREATE TABLE IF NOT EXISTS github_check_sources (
+        run_id TEXT PRIMARY KEY,
+        automation_id TEXT NOT NULL,
+        task_id TEXT UNIQUE REFERENCES tasks(id) ON DELETE SET NULL,
+        superseded INTEGER NOT NULL DEFAULT 0,
+        source TEXT NOT NULL
+      );
+
       CREATE TABLE IF NOT EXISTS bot_webhook_deliveries (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         automation_id TEXT NOT NULL,
@@ -1024,6 +1033,8 @@ export class DaemonDatabase {
       this.db.exec("ALTER TABLE bot_webhook_deliveries ADD COLUMN request_hash TEXT");
     }
     this.db.exec("CREATE INDEX IF NOT EXISTS idx_bot_webhook_request ON bot_webhook_deliveries(automation_id, request_hash)");
+    this.db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_bot_check_delivery
+      ON bot_webhook_deliveries(automation_id, request_hash) WHERE status='github-check'`);
     // 旧 Bot 没有目录：使用稳定 id 生成路径，读取档案时再惰性创建 SOUL/MEMORY。
     const botsWithoutDir = this.db.prepare("SELECT id, name FROM bots WHERE directory IS NULL OR directory = ''").all() as { id: string; name: string }[];
     const updateBotDir = this.db.prepare("UPDATE bots SET directory = ? WHERE id = ?");

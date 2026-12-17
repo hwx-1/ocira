@@ -5,7 +5,8 @@ import {
   Trash2, Upload, Webhook, X
 } from "lucide-react";
 import type { BotMemoryTopicView, BotSkillView, CreateBotAutomationInput, ExpertConfig, GroupInfo, LogicalModel, TaskModelOption } from "@myagent/protocol-sdk";
-import { botRunBucket, botRunBuckets, botRunNeedsAttention, isBotRunActive, type BotReviewDecision } from "@myagent/protocol-sdk";
+import { parseGitHubCheckTarget, botRunBucket, botRunBuckets, botRunNeedsAttention, isBotRunActive, type BotReviewDecision } from "@myagent/protocol-sdk";
+import { openExternal } from "../lib/cloud-client";
 import { botBucketLabel, botProgressLabel, botResultLabel, botRunClass, botRunLabel } from "../lib/bot-run-status";
 import type { BotInfo, BotAutomation, BotRun, ProjectInfo } from "../lib/workspace-types";
 import type { CollabApi } from "../hooks/useCollab";
@@ -492,6 +493,7 @@ export function BotsPanel({
                   {tab === "automations" && !editingAutomation && secret && (
                     <WebhookSecretCard
                       secret={secret}
+                      nativeGitHub={!!automations.find(a => a.id === secret.automationId)?.webhookFilter.gitHubCheck}
                       onClose={() => setSecret(null)}
                       onCopy={(text) => void copyText(text, () => setNotice(t("copied")))}
                     />
@@ -1076,12 +1078,13 @@ function AutomationRow({ automation, groupLabel, onEdit, onToggle, onRun, onDele
           </div>
           <div className="mt-1 truncate text-[10.5px] text-fg-faint">
             {automation.triggerType === "schedule" ? `${automation.schedule} · ${automation.timezone} · ${t("nextRun", { time: formatTime(lang, automation.nextRunAt) })}` : automation.triggerType === "webhook" ? `POST Webhook · ${automation.requireSignature ? t("hmacSignature") : t("tokenOnly")}` : t("manualTrigger")}
+            {automation.webhookFilter.gitHubCheck && ` · ${automation.webhookFilter.gitHubCheck.repository}#${automation.webhookFilter.gitHubCheck.pullNumber}`}
             {" · "}{automation.groupId || automation.isolation === "worktree" ? t("isolatedWorktree") : t("localDirectory")}
             {" · "}{groupLabel ?? t("botChatDestination")}
           </div>
         </div>
         <button className={ICON} title={automation.enabled ? t("pause") : t("enable")} onClick={onToggle}>{automation.enabled ? <Square size={13} /> : <Play size={13} />}</button>
-        <button className={BTN} onClick={onRun} disabled={!automation.enabled} title={automation.enabled ? t("runNow") : t("runNowDisabled")}><Play size={12} /> {t("runNow")}</button>
+        {!automation.webhookFilter.gitHubCheck && <button className={BTN} onClick={onRun} disabled={!automation.enabled} title={automation.enabled ? t("runNow") : t("runNowDisabled")}><Play size={12} /> {t("runNow")}</button>}
         {onWebhook && <button className={ICON} title={t("viewWebhook")} onClick={onWebhook}><KeyRound size={14} /></button>}
         {onRotate && <button className={ICON} title={t("rotateWebhook")} onClick={onRotate}><RefreshCw size={14} /></button>}
         <button className={ICON} title={t("edit")} onClick={onEdit}><FileText size={14} /></button>
@@ -1188,6 +1191,12 @@ function AutomationForm({ bot, automation, projects, groups, onCancel, onSubmit,
   const [isolation, setIsolation] = React.useState<"worktree" | "local">(automation?.isolation ?? "worktree");
   const [enabled, setEnabled] = React.useState(automation?.enabled ?? true);
   const [requireSignature, setRequireSignature] = React.useState(automation?.requireSignature ?? true);
+  const target = automation?.webhookFilter.gitHubCheck;
+  const [native, setNative] = React.useState(!!target);
+  const [repository, setRepository] = React.useState(target?.repository ?? "");
+  const [pullNumber, setPullNumber] = React.useState(target ? String(target.pullNumber) : "");
+  const [ignoreActor, setIgnoreActor] = React.useState(target?.ignoreActor ?? "");
+  const useChecks = triggerType === "webhook" && native;
   const [events, setEvents] = React.useState((automation?.webhookFilter.events ?? []).join(", "));
   const [rules, setRules] = React.useState(JSON.stringify(automation?.webhookFilter.rules ?? [], null, 2));
   const [filterError, setFilterError] = React.useState<string | null>(null);
@@ -1197,7 +1206,17 @@ function AutomationForm({ bot, automation, projects, groups, onCancel, onSubmit,
   const submit = () => {
     let parsedRules: BotAutomation["webhookFilter"]["rules"] = [];
     setFilterError(null);
-    if (triggerType === "webhook" && rules.trim()) {
+    let gitHubCheck: BotAutomation["webhookFilter"]["gitHubCheck"];
+    if (useChecks) {
+      if (!projectPath) { setFilterError(lang === "en" ? "Select a local Git repository." : "请选择本地 Git 仓库。"); return; }
+      try {
+        gitHubCheck = parseGitHubCheckTarget({ repository: repository.trim(), pullNumber: Number(pullNumber),
+          ignoreActor: ignoreActor.trim() || undefined });
+      } catch (err) {
+        setFilterError(lang === "en" ? "Check the repository, PR number and excluded actor." : messageOf(err));
+        return;
+      }
+    } else if (triggerType === "webhook" && rules.trim()) {
       try {
         parsedRules = JSON.parse(rules);
         if (!Array.isArray(parsedRules)) throw new Error(t("rulesArrayError"));
@@ -1210,8 +1229,8 @@ function AutomationForm({ bot, automation, projects, groups, onCancel, onSubmit,
       isolation: groupId ? "worktree" : isolation,
       schedule: triggerType === "schedule" ? schedule.trim() : null,
       timezone,
-      requireSignature,
-      webhookFilter: triggerType === "webhook" ? {
+      requireSignature: useChecks || requireSignature,
+      webhookFilter: gitHubCheck ? { gitHubCheck, events: ["check_run"] } : triggerType === "webhook" ? {
         events: events.split(",").map((e) => e.trim()).filter(Boolean),
         rules: parsedRules
       } : {}
@@ -1230,7 +1249,7 @@ function AutomationForm({ bot, automation, projects, groups, onCancel, onSubmit,
         <div className="grid grid-cols-2 gap-3">
           <label><span className={LABEL}>{t("triggerType")}</span><select className={INPUT} value={triggerType} disabled={Boolean(automation)} title={automation ? "Trigger type is fixed after creation; create a new automation to change it." : undefined} onChange={(e) => setTriggerType(e.target.value as BotAutomation["triggerType"])}><option value="schedule">{t("scheduleTrigger")}</option><option value="webhook">{t("webhookTrigger")}</option><option value="manual">{t("manualOnly")}</option></select></label>
           <label><span className={LABEL}>{t("automationDestination")}</span>
-            <select className={INPUT} value={groupId} onChange={(event) => setGroupId(event.target.value)}>
+            <select className={INPUT} disabled={useChecks} value={groupId} onChange={(event) => setGroupId(event.target.value)}>
               <option value="">{t("botChatDestination")}</option>
               {groupId && !group && <option value={groupId}>{t("missingGroup")}</option>}
               {eligibleGroups.map((entry) => <option key={entry.id} value={entry.id}>{entry.name}</option>)}
@@ -1253,38 +1272,74 @@ function AutomationForm({ bot, automation, projects, groups, onCancel, onSubmit,
 
         {triggerType === "webhook" && (
           <div className="space-y-3 rounded-lg bg-active/50 p-3">
-            <div className="flex items-center gap-2 text-[11px] text-fg-muted"><Globe2 size={13} /> {t("webhookLocalNotice")}</div>
-            <div>
-              <span className={LABEL}>{lang === "en" ? "Quick event presets (auto-fills filter rules)" : "常见 Webhook 场景预设（一键填充过滤条件）"}</span>
-              <div className="flex flex-wrap gap-1.5">
-                {WEBHOOK_PRESETS.map((preset) => (
-                  <button
-                    key={preset.id}
-                    type="button"
-                    className="oc-button oc-button--subtle oc-button--compact px-2.5 py-1 text-[11px]"
-                    onClick={() => {
-                      setEvents(preset.events);
-                      setRules(JSON.stringify(preset.rules, null, 2));
-                      setFilterError(null);
-                      if (!name.trim()) setName(preset.defaultName);
-                      if (!prompt.trim()) setPrompt(preset.prompt);
-                    }}
-                  >
-                    {lang === "en" ? preset.labelEn : preset.labelZh}
-                  </button>
-                ))}
-              </div>
-            </div>
-            <label className="block"><span className={LABEL}>{t("eventFilter")}</span><input className={INPUT} value={events} onChange={(e) => setEvents(e.target.value)} placeholder="issues, pull_request" /></label>
-            <label className="block"><span className={LABEL}>{t("fieldConditions")}</span><textarea className={`${INPUT} min-h-[92px] font-code text-[11px]`} value={rules} onChange={(e) => setRules(e.target.value)} /></label>
-            <p className="text-[10.5px] leading-5 text-fg-faint">{t("filterExample")}</p>
-            <label className="flex items-center gap-2 text-xs text-fg-muted"><input type="checkbox" checked={requireSignature} onChange={(e) => setRequireSignature(e.target.checked)} /> {t("requireSignature")}</label>
+            <label className="flex items-center gap-2 text-xs font-medium text-fg">
+              <input type="checkbox" checked={useChecks} disabled={!!target}
+                onChange={e => {
+                  setNative(e.target.checked);
+                  setFilterError(null);
+                  if (!e.target.checked) return;
+                  setEnabled(false);
+                  setGroupId("");
+                  setIsolation("worktree");
+                  setRequireSignature(true);
+                  if (!projectPath && bot.projectPath) setProjectPath(bot.projectPath);
+                  if (!name.trim()) setName(lang === "en" ? "PR check failure" : "PR 检查失败跟进");
+                  if (!prompt.trim()) setPrompt(lang === "en"
+                    ? "Investigate the failing check on this exact revision. Report the cause and verification steps. Do not push or merge."
+                    : "核对该版本的失败检查，报告原因和验证步骤。不要推送或合并。");
+                }} />
+              {lang === "en" ? "Follow failed checks on a public GitHub PR" : "跟进公开 GitHub PR 的失败检查"}
+            </label>
+            {useChecks ? (
+              <>
+                <div className="grid grid-cols-2 gap-3">
+                  <label><span className={LABEL}>{lang === "en" ? "Repository" : "仓库"}</span>
+                    <input className={INPUT} value={repository} onChange={e => setRepository(e.target.value)} placeholder="owner/repo" /></label>
+                  <label><span className={LABEL}>{lang === "en" ? "PR number" : "PR 编号"}</span>
+                    <input className={INPUT} type="number" min={1} step={1} value={pullNumber} onChange={e => setPullNumber(e.target.value)} /></label>
+                </div>
+                <label className="block"><span className={LABEL}>{lang === "en" ? "Ignore this actor (optional)" : "忽略该账号的事件（可选）"}</span>
+                  <input className={INPUT} value={ignoreActor} onChange={e => setIgnoreActor(e.target.value)} placeholder="example[bot]" /></label>
+                <p className="text-[11px] leading-5 text-fg-muted">{lang === "en"
+                  ? "Choose the matching local repository and sync the commit first. Signed check_run failures start once per commit. Approval is required before execution in an isolated worktree."
+                  : "请选择匹配的本地仓库，提前同步 PR 提交。仅接收已签名的 check_run 失败事件，每个提交最多触发一次。人工批准后才在隔离工作树中执行。"}</p>
+              </>
+            ) : (
+              <>
+                <div className="flex items-center gap-2 text-[11px] text-fg-muted"><Globe2 size={13} /> {t("webhookLocalNotice")}</div>
+                <div>
+                  <span className={LABEL}>{lang === "en" ? "Quick event presets (auto-fills filter rules)" : "常见 Webhook 场景预设（一键填充过滤条件）"}</span>
+                  <div className="flex flex-wrap gap-1.5">
+                    {WEBHOOK_PRESETS.map((preset) => (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        className="oc-button oc-button--subtle oc-button--compact px-2.5 py-1 text-[11px]"
+                        onClick={() => {
+                          setEvents(preset.events);
+                          setRules(JSON.stringify(preset.rules, null, 2));
+                          setFilterError(null);
+                          if (!name.trim()) setName(preset.defaultName);
+                          if (!prompt.trim()) setPrompt(preset.prompt);
+                        }}
+                      >
+                        {lang === "en" ? preset.labelEn : preset.labelZh}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <label className="block"><span className={LABEL}>{t("eventFilter")}</span><input className={INPUT} value={events} onChange={(e) => setEvents(e.target.value)} placeholder="issues, pull_request" /></label>
+                <label className="block"><span className={LABEL}>{t("fieldConditions")}</span><textarea className={`${INPUT} min-h-[92px] font-code text-[11px]`} value={rules} onChange={(e) => setRules(e.target.value)} /></label>
+                <p className="text-[10.5px] leading-5 text-fg-faint">{t("filterExample")}</p>
+                <label className="flex items-center gap-2 text-xs text-fg-muted"><input type="checkbox" checked={requireSignature} onChange={(e) => setRequireSignature(e.target.checked)} /> {t("requireSignature")}</label>
+              </>
+            )}
             {filterError && <p className="text-xs text-red">{filterError}</p>}
           </div>
         )}
 
         <div className="grid grid-cols-2 gap-3">
-          <label><span className={LABEL}>{t("executionIsolation")}</span><select className={INPUT} value={groupId ? "worktree" : isolation} disabled={Boolean(groupId)} onChange={(e) => setIsolation(e.target.value as "worktree" | "local")}><option value="worktree">{t("worktreeRecommended")}</option><option value="local">{t("localExecution")}</option></select></label>
+          <label><span className={LABEL}>{t("executionIsolation")}</span><select className={INPUT} value={groupId ? "worktree" : isolation} disabled={Boolean(groupId) || useChecks} onChange={(e) => setIsolation(e.target.value as "worktree" | "local")}><option value="worktree">{t("worktreeRecommended")}</option><option value="local">{t("localExecution")}</option></select></label>
           <label className="flex items-center gap-2 pt-5 text-xs text-fg-muted"><input type="checkbox" checked={enabled} onChange={(e) => setEnabled(e.target.checked)} /> {t("enableAfterSave")}</label>
         </div>
       </div>
@@ -1296,10 +1351,11 @@ function AutomationForm({ bot, automation, projects, groups, onCancel, onSubmit,
   );
 }
 
-function WebhookSecretCard({ secret, onClose, onCopy }: {
+function WebhookSecretCard({ secret, nativeGitHub, onClose, onCopy }: {
+  nativeGitHub: boolean;
   secret: { automationId: string; url: string; key: string }; onClose: () => void; onCopy: (text: string) => void;
 }) {
-  const { t } = useBotText();
+  const { t, lang } = useBotText();
   const [showKey, setShowKey] = React.useState(false);
   return (
     <div className="mt-4 rounded-xl border border-amber/30 bg-amber-bg/60 p-4">
@@ -1311,7 +1367,13 @@ function WebhookSecretCard({ secret, onClose, onCopy }: {
       </div>
       <details className="mt-3 text-[11px] text-fg-muted">
         <summary className="cursor-pointer">{t("signatureRequirements")}</summary>
-        <pre className="mt-2 overflow-x-auto rounded-lg bg-surface p-3 font-code text-[10.5px] leading-5 text-fg-muted">{`POST ${secret.url}\nContent-Type: application/json\nX-MyAgent-Timestamp: <Unix ms>\nX-MyAgent-Signature: sha256=<HMAC_SHA256(secret, timestamp + "." + rawBody)>\nX-MyAgent-Delivery-Id: <unique-delivery-id>`}</pre>
+        {nativeGitHub ? (
+          <p className="mt-2 leading-5">{lang === "en"
+            ? "Configure a GitHub repository webhook for Check runs, select application/json and set the signing key above as the webhook secret. Use an HTTPS delivery URL."
+            : "在 GitHub 仓库 Webhook 中选择 Check runs 和 application/json，将上方签名密钥填入 Secret。投递地址需使用可访问的 HTTPS 地址。"}</p>
+        ) : (
+          <pre className="mt-2 overflow-x-auto rounded-lg bg-surface p-3 font-code text-[10.5px] leading-5 text-fg-muted">{`POST ${secret.url}\nContent-Type: application/json\nX-MyAgent-Timestamp: <Unix ms>\nX-MyAgent-Signature: sha256=<HMAC_SHA256(secret, timestamp + "." + rawBody)>\nX-MyAgent-Delivery-Id: <unique-delivery-id>`}</pre>
+        )}
       </details>
       <div className="mt-3 text-right"><button className={BTN} onClick={onClose}>{t("done")}</button></div>
     </div>
@@ -1357,7 +1419,7 @@ export function RunHistory({ runs, onOpenTask, onCancel, onRetry, onReview }: {
                       </span>
                       <span className="min-w-0 flex-1 text-[10.5px] text-fg-faint">{formatTime(lang, run.createdAt)} · {duration(t, run)}</span>
                       {isBotRunActive(run.status) && <button className={ICON} title={t("cancelRun")} onClick={() => onCancel(run.id)}><Square size={13} /></button>}
-                      {!reviewable && TERMINAL.has(run.status) && <button className={ICON} title={t("retryRun")} onClick={() => onRetry(run.id)}><RotateCcw size={13} /></button>}
+                      {!run.gitHubCheck && !reviewable && TERMINAL.has(run.status) && <button className={ICON} title={t("retryRun")} onClick={() => onRetry(run.id)}><RotateCcw size={13} /></button>}
                       {run.taskId && <button className={BTN} onClick={() => onOpenTask(run.taskId!)}><ExternalLink size={12} /> {t("openTask")}</button>}
                     </div>
                     <button type="button" aria-expanded={expanded === run.id}
@@ -1366,6 +1428,17 @@ export function RunHistory({ runs, onOpenTask, onCancel, onRetry, onReview }: {
                       <ChevronRight size={12} className={expanded === run.id ? "shrink-0 rotate-90" : "shrink-0"} />
                       <span className={expanded === run.id ? "break-words" : "truncate"}>{run.prompt}</span>
                     </button>
+                    {run.gitHubCheck && (
+                      <div className="mt-2 flex flex-wrap items-center gap-2 text-[11.5px]">
+                        <a className="inline-flex items-center gap-1 font-medium text-blue hover:underline"
+                          href={run.gitHubCheck.pullUrl} target="_blank" rel="noopener noreferrer"
+                          onClick={e => { e.preventDefault(); void openExternal(e.currentTarget.href); }}>
+                          <ExternalLink size={12} />{run.gitHubCheck.repository}#{run.gitHubCheck.pullNumber}
+                        </a>
+                        <code title={run.gitHubCheck.headSha} className="text-fg-muted">{run.gitHubCheck.headSha.slice(0, 10)}</code>
+                        <span className="break-all text-fg-muted">{run.gitHubCheck.checkName}</span>
+                      </div>
+                    )}
                     {run.checkpoint && <p className="mt-1 break-words text-[11px] leading-5 text-fg-muted">{botProgressLabel(lang, run)}</p>}
                     {run.status === "waiting_approval" && <p className="mt-2 rounded-md bg-amber-bg px-2.5 py-1.5 text-[11px] text-amber">{t("approvalWaiting")}</p>}
                     {showResult && (
