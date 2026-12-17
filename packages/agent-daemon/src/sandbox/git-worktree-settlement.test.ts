@@ -1,0 +1,174 @@
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterAll, beforeAll, expect, it, vi } from "vitest";
+import { commitWorktreeChanges, createWorktree, inspectWorktreeCommit, reviewWorktree } from "./git-worktree.js";
+
+const settings = vi.hoisted(() => ({ worktrees: { root: "" }, git: { branchTemplate: "task/{taskId}" } }));
+vi.mock("../system/settings.js", () => ({ engineSettings: { get: () => settings } }));
+
+const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "ocira git ")));
+const repo = path.join(root, "repo");
+const git = (cwd: string, ...args: string[]) =>
+  execFileSync("git", args, { cwd, encoding: "utf8", stdio: "pipe" }).trim();
+const task = (id: string) => createWorktree(repo, id);
+const head = (cwd: string) => git(cwd, "rev-parse", "HEAD");
+
+beforeAll(() => {
+  for (const role of ["AUTHOR", "COMMITTER"]) {
+    vi.stubEnv(`GIT_${role}_NAME`, "Ocira Test");
+    vi.stubEnv(`GIT_${role}_EMAIL`, "fixture@example.invalid");
+  }
+  fs.mkdirSync(path.join(repo, "sub"), { recursive: true });
+  git(repo, "init", "-q");
+  fs.writeFileSync(path.join(repo, "sub/file.txt"), "original\n");
+  git(repo, "add", ".");
+  git(repo, "commit", "-qm", "base");
+}, 30_000);
+
+afterAll(() => {
+  vi.unstubAllEnvs();
+  fs.rmSync(root, { recursive: true, force: true, maxRetries: 3 });
+});
+
+// Count only Git processes launched by the daemon. Git's own helper processes and
+// wall-clock times vary across operating systems and filesystems.
+function measure<T>(name: string, run: () => T) {
+  const trace = path.join(root, name + ".jsonl");
+  const previous = process.env.GIT_TRACE2_EVENT;
+  process.env.GIT_TRACE2_EVENT = trace.replaceAll("\\", "/");
+  try {
+    const result = run();
+    const commands = fs.readFileSync(trace, "utf8").trim().split("\n")
+      .map(line => JSON.parse(line))
+      .filter(event => event.event === "start" && !event.sid.includes("/"))
+      .map(event => event.argv.slice(1).join(" "));
+    expect(commands.length).toBeGreaterThan(0);
+    return { result, commands };
+  } finally {
+    if (previous === undefined) delete process.env.GIT_TRACE2_EVENT;
+    else process.env.GIT_TRACE2_EVENT = previous;
+  }
+}
+
+it("resolves a nested project and the shared Git directory in one probe", () => {
+  const { result: info, commands } = measure("create", () => createWorktree(path.join(repo, "sub"), "nested"));
+  expect(path.resolve(info.repoRoot)).toBe(repo);
+  expect(info.worktreePath).toBe(path.join(repo, ".git", "myagent-worktrees", "nested"));
+  expect(info.baseRef).toBe(head(repo));
+  expect(commands.length, commands.join("\n")).toBeLessThanOrEqual(2);
+  const linked = createWorktree(path.join(info.worktreePath, "sub"), "linked");
+  expect(path.dirname(linked.worktreePath)).toBe(path.dirname(info.worktreePath));
+  expect(linked.baseRef).toBe(head(info.worktreePath));
+}, 30_000);
+
+it("preserves non-repo and unborn HEAD errors and honors the configured root", () => {
+  const empty = path.join(root, "empty");
+  fs.mkdirSync(empty);
+  expect(() => createWorktree(empty, "no-git")).toThrow(/不是 Git 仓库/);
+  git(empty, "init", "-q");
+  expect(() => createWorktree(empty, "unborn")).toThrow(/初始提交/);
+  settings.worktrees.root = path.join(root, "custom");
+  try {
+    expect(task("custom").worktreePath).toBe(path.join(settings.worktrees.root, "custom"));
+  } finally {
+    settings.worktrees.root = "";
+  }
+}, 30_000);
+
+it("persists a clean revision and validates it without repeating the snapshot and diff", () => {
+  const info = task("clean");
+  const reviewed = reviewWorktree(info);
+  const prepare = vi.fn(() => "operation");
+  const { result, commands } = measure("settle", () =>
+    commitWorktreeChanges(info, "empty", { id: "attempt", reviewed, prepare }));
+  expect(prepare).toHaveBeenCalledExactlyOnceWith(reviewed, false);
+  expect(result).toEqual({ commitSha: info.baseRef, hasChanges: false, changedFiles: 0, diffStat: "" });
+  expect(inspectWorktreeCommit(info, reviewed, "operation")).toEqual(result);
+  expect(commands.length, commands.join("\n")).toBeLessThanOrEqual(9);
+}, 30_000);
+
+it.each(["untracked", "staged", "branch", "commit"] as const)(
+  "rejects %s drift while recording clean intent without overwriting the index", drift => {
+    const info = task(drift);
+    const cwd = info.worktreePath;
+    const reviewed = reviewWorktree(info);
+    const prepare = () => {
+      if (drift === "branch") git(cwd, "checkout", "-qb", "another-branch");
+      if (drift === "commit") git(cwd, "commit", "--allow-empty", "-qm", "unrelated", "-m", "Ocira-Operation: operation");
+      if (drift === "untracked") fs.writeFileSync(path.join(cwd, "later.txt"), "after review\n");
+      if (drift === "staged") {
+        const file = path.join(cwd, "sub/file.txt");
+        fs.writeFileSync(file, "keep staged\n");
+        git(cwd, "add", "sub/file.txt");
+        fs.writeFileSync(file, "original\n");
+      }
+      return "operation";
+    };
+    expect(() => commitWorktreeChanges(info, "empty", { id: "attempt", reviewed, prepare })).toThrow();
+    expect(git(cwd, "diff", "--cached", "--name-only")).toBe(drift === "staged" ? "sub/file.txt" : "");
+    if (drift === "untracked") expect(git(cwd, "status", "--porcelain")).toBe("?? later.txt");
+    if (drift === "staged") expect(git(cwd, "show", ":sub/file.txt")).toBe("keep staged");
+  }, 30_000
+);
+
+it.each(["content", "index", "branch", "untracked"] as const)(
+  "does not stage an existing draft if %s changes during prepare", drift => {
+    const info = task("draft-" + drift);
+    const cwd = info.worktreePath;
+    const file = path.join(cwd, "sub/file.txt");
+    fs.writeFileSync(file, "reviewed draft\n");
+    const reviewed = reviewWorktree(info);
+    const prepare = () => {
+      if (drift === "content") fs.writeFileSync(file, "later edit\n");
+      if (drift === "branch") git(cwd, "checkout", "-qb", "draft-moved");
+      if (drift === "untracked") fs.writeFileSync(path.join(cwd, "extra.txt"), "later file\n");
+      if (drift === "index") {
+        fs.writeFileSync(file, "preserve me\n");
+        git(cwd, "add", "sub/file.txt");
+        fs.writeFileSync(file, "reviewed draft\n");
+      }
+      return "operation";
+    };
+    expect(() => commitWorktreeChanges(info, "stale", { id: "attempt", reviewed, prepare })).toThrow();
+    expect(head(cwd)).toBe(info.baseRef);
+    expect(git(cwd, "show", ":sub/file.txt")).toBe(drift === "index" ? "preserve me" : "original");
+    expect(git(cwd, "diff", "--cached", "--name-only")).toBe(drift === "index" ? "sub/file.txt" : "");
+  }, 30_000
+);
+
+it("reports earlier commits when the current round has no new changes", () => {
+  const info = task("prior");
+  const file = path.join(info.worktreePath, "sub/file.txt");
+  fs.writeFileSync(file, "changed\n");
+  const first = commitWorktreeChanges(info, "first", { id: "one", prepare: () => "receipt-one" });
+  expect(first).toMatchObject({ hasChanges: true, changedFiles: 1 });
+  expect(first.commitSha).not.toBe(info.baseRef);
+  const second = commitWorktreeChanges(info, "none", { id: "two", prepare: () => "two" });
+  expect(second).toEqual(first);
+  expect(second.diffStat).toContain("sub/file.txt");
+}, 30_000);
+
+it("batches ignore checks for a monorepo and links only ignored dependency directories", () => {
+  const project = path.join(root, "monorepo");
+  const packages = ["apps/frontend", "apps/backend", "packages/shared"];
+  for (const folder of packages) {
+    fs.mkdirSync(path.join(project, folder, "node_modules"), { recursive: true });
+    fs.writeFileSync(path.join(project, folder, "entry.ts"), "export {};\n");
+  }
+  fs.writeFileSync(path.join(project, ".gitignore"), "/apps/*/node_modules/\n");
+  git(project, "init", "-q");
+  git(project, "add", ".");
+  git(project, "commit", "-qm", "packages");
+  // Creating directory symlinks may require extra privileges on Windows.
+  const link = vi.spyOn(fs, "symlinkSync").mockImplementation(() => {});
+  try {
+    const { result, commands } = measure("ignore", () => createWorktree(project, "mono"));
+    const linked = link.mock.calls.map(([, target]) => path.relative(result.worktreePath, String(target)));
+    expect(linked.sort()).toEqual(["apps/backend", "apps/frontend"].map(dir => path.join(dir, "node_modules")));
+    expect(commands.filter(command => command.startsWith("check-ignore"))).toHaveLength(1);
+  } finally {
+    link.mockRestore();
+  }
+}, 30_000);
