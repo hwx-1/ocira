@@ -7,9 +7,9 @@
  * 群聊派发 → 每 bot 一个 worker（强制独立 worktree）→ 指令队列（追加 / requestId 幂等）
  * → 覆盖改写（作废排队与执行中指令、审计留痕、自动接上新回合）→ 游标读取 → wait
  * → 最小邮箱（worker_done / question / reply / requestShow）→ 打断与恢复 → 生命周期
- * → followUp 转发 → 二期能力返回 not_implemented。
+ * → followUp 转发 → Run 失败隔离 → CLI 显式验收。
  *
- * 运行：pnpm --filter @myagent/daemon exec tsx scripts/worker-loopback.mjs
+ * 运行：在仓库根目录构建协议 SDK 后执行 node scripts/worker-loopback.mjs
  */
 import { spawn, execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -17,12 +17,15 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { createRequire } from "node:module";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const requireDaemon = createRequire(path.join(ROOT, "packages/agent-daemon/package.json"));
 const { WebSocket } = requireDaemon("ws");
 const Database = requireDaemon("better-sqlite3");
+const loader = pathToFileURL(requireDaemon.resolve("tsx")).href;
+await import(loader);
+const { windowsTestHome } = await import("../packages/agent-daemon/src/testing/windows-environment.ts");
 
 const DAEMON_PORT = Number(process.env.LOOPBACK_DAEMON_PORT ?? 9540);
 const MOCK_PORT = Number(process.env.LOOPBACK_MOCK_PORT ?? 9740);
@@ -132,13 +135,15 @@ git(["config", "user.name", "loopback"]);
 git(["add", "-A"]);
 git(["commit", "-q", "-m", "init"]);
 
-const children = [];
+// 直接启动引擎以便准确核对 PID 和退出状态，且不继承开发机凭据。
+let daemon;
 function startDaemon() {
-  const child = spawn("pnpm", ["--filter", "@myagent/daemon", "exec", "tsx", "src/index.ts"], {
-    cwd: ROOT,
-    detached: true,
+  const child = spawn(process.execPath, ["--import", loader, "src/index.ts"], {
+    cwd: path.join(ROOT, "packages/agent-daemon"),
+    windowsHide: true,
     env: {
-      ...process.env,
+      PATH: process.env.PATH, HOME: TMP, TMPDIR: TMP, ...windowsTestHome(TMP),
+      LANG: process.env.LANG, NODE_ENV: "test",
       MYAGENT_HOME: HOME,
       DAEMON_DB_PATH: DB_PATH,
       EXPERTS_DIR,
@@ -146,37 +151,38 @@ function startDaemon() {
       DAEMON_PORT: String(DAEMON_PORT),
       BOT_WEBHOOK_ENABLED: "0",
       APPROVAL_TIMEOUT_MS: "5000",
-      // 联调：关掉节点级自愈重试，让「Run 级重试链 + 3 次熔断」在可控时间内跑完
+      // 只验证 Run 层的任务执行次数，关闭节点级修复。
       DAG_MAX_FIX_RETRIES: "0"
     },
     stdio: ["ignore", "pipe", "pipe"]
   });
   const stream = fs.createWriteStream(DAEMON_LOG, { flags: "a" });
-  child.stdout.pipe(stream);
-  child.stderr.pipe(stream);
-  children.push(child);
-  return child;
+  child.stdout.pipe(stream, { end: false });
+  child.stderr.pipe(stream, { end: false });
+  const closed = new Promise(resolve => child.once("close", () => stream.end(resolve)));
+  daemon = { child, closed };
 }
-function stopDaemons() {
-  for (const child of children.splice(0)) {
-    try {
-      // detached ⇒ 整个进程组一起收，避免 pnpm 包装层留下孤儿引擎占住端口与引擎锁
-      process.kill(-child.pid, "SIGTERM");
-    } catch {
-      try {
-        child.kill("SIGTERM");
-      } catch {
-        /* 已退出 */
-      }
-    }
+
+async function stopDaemon() {
+  if (!daemon) return;
+  const { child, closed } = daemon;
+  if (child.exitCode === null && !child.signalCode) child.kill("SIGTERM");
+  const timer = setTimeout(() => child.kill("SIGKILL"), 3000);
+  try {
+    await closed;
+  } finally {
+    clearTimeout(timer);
+    daemon = undefined;
   }
 }
 
 async function waitForHealth() {
   for (let i = 0; i < 120; i++) {
+    const { child } = daemon;
+    if (child.exitCode !== null || child.signalCode) return false;
     try {
       const res = await fetch(`http://127.0.0.1:${DAEMON_PORT}/health`);
-      if (res.ok) return true;
+      if (res.ok && (await res.json()).pid === child.pid) return true;
     } catch {
       /* 还没起来 */
     }
@@ -185,30 +191,13 @@ async function waitForHealth() {
   return false;
 }
 
-async function waitForDown() {
-  for (let i = 0; i < 60; i++) {
-    try {
-      await fetch(`http://127.0.0.1:${DAEMON_PORT}/health`);
-    } catch {
-      return true;
-    }
-    await sleep(300);
-  }
-  return false;
-}
-
-// 先起一次建 schema，再把 mock 模型写进 SQLite（跳过 addPersonal 的连通性探针），重启后模型池从库里恢复
+// 先起一次建表。等待引擎释放文件锁后再写入临时模型数据。
 startDaemon();
 if (!(await waitForHealth())) {
-  console.error(`daemon 未能启动，日志：${DAEMON_LOG}`);
-  process.exit(1);
+  await stopDaemon();
+  throw new Error(`daemon 未能启动，日志在 ${DAEMON_LOG}`);
 }
-stopDaemons();
-if (!(await waitForDown())) {
-  console.error(`首个 daemon 未能退出，日志：${DAEMON_LOG}`);
-  process.exit(1);
-}
-await sleep(500);
+await stopDaemon();
 {
   const db = new Database(DB_PATH);
   const now = Date.now();
@@ -222,8 +211,8 @@ await sleep(500);
 }
 startDaemon();
 if (!(await waitForHealth())) {
-  console.error(`daemon 重启失败，日志：${DAEMON_LOG}`);
-  process.exit(1);
+  await stopDaemon();
+  throw new Error(`daemon 重启失败，日志在 ${DAEMON_LOG}`);
 }
 
 // ---------------------------------------------------------------- RPC 客户端
@@ -295,6 +284,21 @@ async function expectError(name, method, params, code) {
   }
 }
 
+// 不消费无关审批。每一步只接受本次测试创建的任务、动作和内容。
+async function pendingApproval(taskId, action, matches) {
+  if (!taskId) throw new Error(`找不到 ${action} 审批对应的任务`);
+  const found = await poll(async () => (await client.request("approval.list")).find(item =>
+    item.taskId === taskId && item.actionType === action && matches(item.payload)
+  ));
+  if (!found) throw new Error(`未收到预期的 ${action} 审批，任务 ${taskId}`);
+  return found;
+}
+
+async function approve({ approvalId }) {
+  const result = await client.request("approval.resolve", { approvalId, approved: true });
+  if (!result.resolved) throw new Error(`审批已失效 ${approvalId}`);
+}
+
 let exitCode = 0;
 try {
   // ---------------------------------------------------------------- 基础环境
@@ -351,14 +355,13 @@ try {
   const directTask = await client.request("bot.task.create", {
     botId: bot.id, sessionId: chat.sessionId, projectPath: PROJECT, prompt: "检查键盘导航回归"
   });
-  const pendingPlan = await poll(async () => (await client.request("approval.list"))
-    .find((approval) => approval.taskId === directTask.taskId && approval.actionType === "plan.review"), 10_000);
+  const pendingPlan = await pendingApproval(directTask.taskId, "plan.review", payload => payload.round === 1);
   const approvalChat = await client.request("chat.history", { sessionId: chat.sessionId });
   const pendingWorker = (await client.request("worker.show", { workerId: directTask.workerId })).worker;
   check("Bot 无须创建自动化即可派发，审批前不建工作树",
     Boolean(pendingPlan) && !pendingWorker.worktreePath &&
     approvalChat.messages.some((m) => m.task?.id === directTask.taskId && m.task.status === "waiting_approval"));
-  if (pendingPlan) await client.request("approval.resolve", { approvalId: pendingPlan.approvalId, approved: true });
+  await approve(pendingPlan);
   const resultChat = await poll(async () => {
     const { messages } = await client.request("chat.history", { sessionId: chat.sessionId });
     return messages.find((m) => m.task?.id === directTask.taskId && m.task.status === "completed");
@@ -381,9 +384,8 @@ try {
   const { messages: roomHistory } = await client.request("group.messages", { groupId: group.id });
   check("群聊自动化使用群项目并写入群消息", groupAuto.groupId === group.id && groupRun.projectPath === group.projectPath &&
     roomHistory.some((m) => m.taskId === groupRun.taskId && m.meta?.runId === groupRun.id));
-  const groupPlan = await poll(async () => (await client.request("approval.list"))
-    .find((approval) => approval.taskId === groupRun.taskId && approval.actionType === "plan.review"), 10_000);
-  if (groupPlan) await client.request("approval.resolve", { approvalId: groupPlan.approvalId, approved: true });
+  const groupPlan = await pendingApproval(groupRun.taskId, "plan.review", payload => payload.round === 1);
+  await approve(groupPlan);
   const groupResult = await poll(async () => (await client.request("group.messages", { groupId: group.id })).messages
     .find((message) => message.kind === "result" && message.taskId === groupRun.taskId), 10_000);
   check("群聊自动化交付任务结果", groupResult?.meta?.result?.includes("mock done"));
@@ -409,8 +411,19 @@ try {
   const workerId = dispatch.workerId;
 
   const workers = await client.request("worker.list", { groupId: group.id, includeReleased: true });
-  const worker = workers.find((w) => w.id === workerId);
-  check("worker.list 返回该 worker", Boolean(worker), `state=${worker?.state} round=${worker?.round}`);
+  const initial = workers.find(w => w.id === workerId);
+  check("worker.list 返回该 worker", Boolean(initial), `state=${initial?.state} round=${initial?.round}`);
+  const taskId = dispatch.taskId;
+  const plan = round => pendingApproval(taskId, "plan.review", payload => payload.round === round);
+  const firstPlan = await plan(1);
+  const before = (await client.request("worker.show", { workerId })).worker;
+  check("群任务审批前不创建工作树", before.state === "awaiting_approval" && !before.worktreePath && !before.branchName);
+  await client.request("worker.keepOpen", { workerId, keepOpen: true });
+  await approve(firstPlan);
+  const worker = await poll(async () => {
+    const { worker } = await client.request("worker.show", { workerId });
+    return worker.worktreePath && worker.state === "running" ? worker : null;
+  });
   check("worker 强制独立 worktree", Boolean(worker?.worktreePath) && fs.existsSync(worker.worktreePath), worker?.worktreePath);
   const branches = git(["branch", "--list", worker?.branchName ?? "___"]);
   check("worker 分支已创建", branches.includes(worker?.branchName ?? "___"), worker?.branchName);
@@ -418,9 +431,6 @@ try {
     "worker.created 事件已广播",
     client.events.some((e) => e.type === "worker.created" && e.worker?.id === workerId)
   );
-
-  // 默认完成后自动释放：先开 keepOpen，保证后续用例有活着的 worker
-  await client.request("worker.keepOpen", { workerId, keepOpen: true });
 
   // ---------------------------------------------------------------- 指令队列：追加 + requestId 幂等
   const first = await client.request("worker.instruct", { workerId, prompt: "第 2 轮：补充细节", requestId: "req-1" });
@@ -450,6 +460,7 @@ try {
     return show.worker.round >= 2 ? show : null;
   });
   check("覆盖后自动接上新回合", Boolean(round2), `round=${round2?.worker?.round}`);
+  await approve(await plan(2));
   // 后续回合用短延迟，避免联调等待
   await fetch(`http://127.0.0.1:${MOCK_PORT}/__control`, {
     method: "POST",
@@ -478,12 +489,12 @@ try {
 
   // ---------------------------------------------------------------- wait
   const waited = await client.request("worker.wait", { workerId, for: "turn_complete", timeoutMs: 20_000 });
-  check("worker.wait 等待回合结束", ["turn_complete", "timed_out"].includes(waited.outcome), `outcome=${waited.outcome} state=${waited.state}`);
+  check("worker.wait 等待指定回合完成", waited.outcome === "turn_complete" && waited.round === 2, `outcome=${waited.outcome} state=${waited.state}`);
   if (waited.outcome === "timed_out") await dumpTranscript("wait 超时");
 
   // ---------------------------------------------------------------- 最小邮箱：worker_done / reply / requestShow
   const mailbox = await poll(async () => {
-    const res = await client.request("mailbox.check", { to: "coordinator" });
+    const res = await client.request("mailbox.check", { to: "coordinator", workerId });
     return res.messages.some((m) => m.type === "worker_done") ? res : null;
   });
   const doneMsg = mailbox?.messages.find((m) => m.type === "worker_done");
@@ -509,6 +520,7 @@ try {
     body: JSON.stringify({ delayMs: 3000 })
   });
   await client.request("worker.instruct", { workerId, prompt: "第 3 轮：会被打断" });
+  await approve(await plan(3));
   const running = await poll(async () => {
     const show = await client.request("worker.show", { workerId });
     return show.worker.state === "running" ? show : null;
@@ -532,10 +544,11 @@ try {
     return show.worker.round >= 4 ? show : null;
   }, 15_000);
   check("instruct 恢复队列并续跑", Boolean(resumed), `round=${resumed?.worker?.round}`);
-
+  await approve(await plan(4));
   // ---------------------------------------------------------------- followUp 转发
   const forwarded = await client.request("task.followUp", { taskId: worker.taskId ?? dispatch.taskId, prompt: "第 5 轮：走 followUp" });
   check("task.followUp 转发到 worker 指令队列", forwarded.forwarded === true && forwarded.workerId === workerId, JSON.stringify(forwarded));
+  await approve(await plan(5));
 
   // ---------------------------------------------------------------- 邮箱：类型与幂等（二期完整邮箱）
   const statusMsg = await client.request("mailbox.send", { workerId, to: "coordinator", type: "status", body: "进度同步" });
@@ -594,19 +607,19 @@ try {
   const bRow = dagDone?.tasks.find((t) => t.id === taskB.id);
   check("下游任务拿到自己的 worker", Boolean(bRow?.workerId), bRow?.workerId);
 
-  // 失败重试链 + 3 次熔断 + 下游 blocked
-  const run2 = await client.request("run.create", { objective: "联调熔断", projectPath: PROJECT });
+  // 执行失败可能已经产生外部副作用。失败后应保留单次尝试并阻止下游。
+  const run2 = await client.request("run.create", { objective: "验证失败不重放", projectPath: PROJECT });
   const failTask = await client.request("run.taskCreate", { runId: run2.id, spec: "FORCE_FAIL 任务", preferredModelId: "mock-model" });
   const downTask = await client.request("run.taskCreate", { runId: run2.id, spec: "下游：依赖失败任务", deps: [failTask.id], preferredModelId: "mock-model" });
   const broken = await poll(async () => {
     const d = await client.request("run.taskList", { runId: run2.id });
     const f = d.tasks.find((t) => t.id === failTask.id);
-    return f?.status === "failed" && (f.note ?? "").includes("circuit_broken") ? d : null;
-  }, 180_000);
+    return f?.status === "failed" && d.tasks.find(t => t.id === downTask.id)?.status === "blocked" ? d : null;
+  }, 40_000);
   const fRow = broken?.tasks.find((t) => t.id === failTask.id);
-  check("同一链连续 3 次失败触发熔断", Boolean(fRow) && fRow.attempts >= 3, `attempts=${fRow?.attempts} note=${fRow?.note}`);
+  check("失败后不会自动启动另一轮任务", fRow?.attempts === 1 && Boolean(fRow.workerId) && fRow.workerId === failTask.workerId, `attempts=${fRow?.attempts}`);
   const dRow = broken?.tasks.find((t) => t.id === downTask.id);
-  check("上游熔断后下游 blocked", dRow?.status === "blocked", dRow?.status);
+  check("上游失败后下游被阻止且未派发", dRow?.status === "blocked" && !dRow.workerId, dRow?.status);
   check("Run 终态为 failed", broken?.run?.status === "failed", broken?.run?.status);
 
   const manual = await client.request("run.taskUpdate", { id: downTask.id, status: "completed", note: "人工确认完成" });
@@ -615,7 +628,7 @@ try {
   const runs = await client.request("run.list", {});
   check("run.list 返回全部 Run", Array.isArray(runs) && runs.length >= 2, `count=${runs?.length}`);
 
-  // 上一段故意熔断了模拟模型，显式探活后再验证需要存活 worker 的邮箱流程。
+  // 上一段故意令模拟模型失败，显式探活后再验证需要存活 worker 的邮箱流程。
   const reprobed = await client.request("models.probeEndpoint", { endpointId: "ep-mock-model" });
   check("失败链验证后恢复模拟通道", reprobed.ok, reprobed.message);
 
@@ -651,16 +664,13 @@ try {
   );
 
   const busyB = bAfterStatus.worker.state;
-  if (busyB === "running" || busyB === "queued" || busyB === "awaiting_approval") {
-    await expectError(
-      "immediate 对忙 worker 拒发",
-      "mailbox.send",
-      { workerId: wA, to: `worker:${wB}`, type: "question", body: "急问", delivery: "immediate" },
-      -32603
-    );
-  } else {
-    check("immediate 对忙 worker 拒发（本次 worker 空闲，跳过）", true, `state=${busyB}`);
-  }
+  check("手动审批组的收件人仍然忙碌", ["running", "queued", "awaiting_approval"].includes(busyB), busyB);
+  await expectError(
+    "immediate 对忙 worker 拒发",
+    "mailbox.send",
+    { workerId: wA, to: `worker:${wB}`, type: "question", body: "急问", delivery: "immediate" },
+    -32603
+  );
 
   const allMsg = await client.request("mailbox.send", { workerId: wA, to: "@all", type: "status", body: "全员同步" });
   check(
@@ -669,11 +679,14 @@ try {
     `count=${allMsg.messages.length}`
   );
 
+  const mailboxPlan = await pendingApproval(sentA.dispatches[0].taskId, "plan.review", payload => payload.round === 1);
+
   // ---------------------------------------------------------------- cli 运行时（二期阶段 3）：PTY / 屏幕帧 / tui-idle / 注入 / 打断 / 退出
   const fakeCli = path.join(TMP, "fake-agent.mjs");
   fs.writeFileSync(
     fakeCli,
-    String.raw`process.on("SIGINT", () => { process.stdout.write("^C interrupted\n> "); });
+    String.raw`if (process.stdin.isTTY) process.stdin.setRawMode(true);
+process.on("SIGINT", () => { buf = ""; process.stdout.write("^C interrupted\n> "); });
 process.stdout.write("FAKE-AGENT ready\n");
 const i = process.argv.indexOf("--");
 const spec = i >= 0 ? (process.argv[i + 1] ?? "") : "";
@@ -699,16 +712,6 @@ process.stdin.on("data", (chunk) => {
 `
   );
 
-  const seenApprovals = new Set();
-  const autoApprove = async () => {
-    for (const ev of client.events) {
-      if (ev.type === "approval.required" && !seenApprovals.has(ev.approvalId)) {
-        seenApprovals.add(ev.approvalId);
-        await client.request("approval.resolve", { approvalId: ev.approvalId, approved: true }).catch(() => undefined);
-      }
-    }
-  };
-
   const cliStarted = await client.request("worker.start", {
     spec: "首条指令：argv 槽位",
     command: [process.execPath, fakeCli],
@@ -720,6 +723,7 @@ process.stdin.on("data", (chunk) => {
   const cliWorkers = await client.request("worker.list", { includeReleased: true });
   const cliWorker = cliWorkers.find((w) => w.id === cliWorkerId);
   check("cli worker 标记 agentKind=cli 且有终端句柄", cliWorker?.agentKind === "cli" && Boolean(cliWorker.terminalId), `agent=${cliWorker?.agent}`);
+  if (!cliWorker?.worktreePath) throw new Error("CLI worker 工作树未就绪");
 
   // PTY 启动需要一点时间：轮询到 agent 横幅出现
   const screen1 = await poll(async () => {
@@ -735,6 +739,23 @@ process.stdin.on("data", (chunk) => {
   const idle = await client.request("worker.wait", { workerId: cliWorkerId, for: "tui-idle", idleMs: 800, timeoutMs: 20_000 });
   check("wait --for tui-idle 判定回合空闲", idle.outcome === "tui_idle", `outcome=${idle.outcome}`);
 
+  const approveInput = async command => approve(await pendingApproval(
+    cliStarted.taskId, "terminal.input", payload => payload.command === command
+  ));
+  const completion = async round => {
+    const { worker } = await client.request("worker.show", { workerId: cliWorkerId });
+    const tree = git(["rev-parse", "HEAD^{tree}"], cliWorker.worktreePath);
+    return pendingApproval(cliStarted.taskId, "terminal.complete", payload =>
+      payload.workerId === cliWorkerId && payload.round === round &&
+      payload.instructionId === worker.currentInstructionId &&
+      payload.branch === cliWorker.branchName && payload.tree === tree &&
+      payload.parent === cliWorker.baseRef
+    );
+  };
+  const review = await completion(1);
+  const beforeReview = await client.request("mailbox.check", { to: "coordinator", workerId: cliWorkerId });
+  check("CLI 仅静默时不投递完成消息", !beforeReview.messages.some(message => message.type === "worker_done"));
+  await approve(review);
   const cliDone = await poll(async () => {
     const res = await client.request("mailbox.check", { to: "coordinator", workerId: cliWorkerId });
     return res.messages.some((m) => m.type === "worker_done") ? res : null;
@@ -742,16 +763,16 @@ process.stdin.on("data", (chunk) => {
   check("cli 回合结束投递 worker_done", Boolean(cliDone));
 
   await client.request("worker.instruct", { workerId: cliWorkerId, prompt: "第二条指令：注入测试" });
+  await approveInput("第二条指令：注入测试");
   const injected = await poll(async () => {
-    await autoApprove();
     const read = await client.request("worker.read", { workerId: cliWorkerId, source: "screen" });
     return String(read.screen ?? "").includes("ECHO: 第二条指令：注入测试") ? read : null;
   }, 30_000);
   check("bracketed paste 注入生效（屏幕出现回显）", Boolean(injected));
 
   await client.request("worker.override", { workerId: cliWorkerId, prompt: "覆盖后的指令", reason: "联调覆盖" });
+  await approveInput("覆盖后的指令");
   const cliOverridden = await poll(async () => {
-    await autoApprove();
     const read = await client.request("worker.read", { workerId: cliWorkerId, source: "screen" });
     return String(read.screen ?? "").includes("ECHO: 覆盖后的指令") ? read : null;
   }, 30_000);
@@ -759,16 +780,19 @@ process.stdin.on("data", (chunk) => {
   const cliAudit = await client.request("worker.audit", { workerId: cliWorkerId });
   check("cli 覆盖写入审计", cliAudit.some((a) => a.action === "override"), `audit=${cliAudit.length}`);
 
+  await approve(await completion(3));
   await client.request("worker.instruct", { workerId: cliWorkerId, prompt: "QUIT" });
+  await approveInput("QUIT");
   const exited = await poll(async () => {
-    await autoApprove();
     return client.events.some((e) => e.type === "worker.exit" && e.workerId === cliWorkerId) ? true : null;
   }, 30_000);
   check("cli 进程退出广播 worker.exit", Boolean(exited));
+  const remaining = await client.request("approval.list");
+  check("CLI 联调保留无关群任务的待审批计划", remaining.some(item => item.approvalId === mailboxPlan.approvalId));
 } catch (err) {
   check("联调脚本执行", false, err instanceof Error ? `${err.message}\n${err.stack}` : String(err));
 } finally {
-  stopDaemons();
+  await stopDaemon();
   mockServer.close();
   client.ws.close();
 }
@@ -779,5 +803,7 @@ if (failed.length > 0) {
   console.log(`失败项：${failed.map((f) => f.name).join("、")}`);
   console.log(`daemon 日志：${DAEMON_LOG}`);
   exitCode = 1;
+} else {
+  await fs.promises.rm(TMP, { recursive: true, force: true, maxRetries: 3 });
 }
 process.exit(exitCode);
