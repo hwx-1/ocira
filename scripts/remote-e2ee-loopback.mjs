@@ -5,7 +5,7 @@
  * 自起隔离的 cloud-relay + agent-daemon（+ mock 上游），用 Web 端同款 noble/WebCrypto 客户端实现跑通：
  * 固定向量 → v2 握手 → 密文鉴权 → 业务 RPC → 快照/行增量 → 事件流 ack → v1 回落 → latch → 各类拒绝路径。
  *
- * 运行：pnpm --filter @myagent/daemon exec tsx scripts/remote-e2ee-loopback.mjs
+ * 运行：在仓库根目录构建协议 SDK 后执行 node scripts/remote-e2ee-loopback.mjs
  */
 import { spawn } from "node:child_process";
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
@@ -19,9 +19,12 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const requireDaemon = createRequire(path.join(ROOT, "packages/agent-daemon/package.json"));
 const { WebSocket } = requireDaemon("ws");
 
-const sdk = await import(pathToFileURL(path.join(ROOT, "packages/protocol-sdk/dist/index.js")).href);
+const loader = pathToFileURL(requireDaemon.resolve("tsx")).href;
+await import(loader);
+const { windowsTestHome } = await import("../packages/agent-daemon/src/testing/windows-environment.ts");
+const sdk = await import("../packages/protocol-sdk/dist/index.js");
 const hostE2ee = await import(pathToFileURL(path.join(ROOT, "packages/agent-daemon/src/system/remote-e2ee.ts")).href);
-const webE2ee = await import(pathToFileURL(path.join(ROOT, "apps/web/src/lib/remote-e2ee.ts")).href);
+const webE2ee = createRequire(import.meta.url)("../apps/web/src/lib/remote-e2ee.ts");
 
 const RELAY_PORT = Number(process.env.LOOPBACK_RELAY_PORT ?? 9620);
 const DAEMON_PORT = Number(process.env.LOOPBACK_DAEMON_PORT ?? 9530);
@@ -85,23 +88,35 @@ const vectors = JSON.parse(fs.readFileSync(path.join(ROOT, "scripts/remote-e2ee-
 // ---------------------------------------------------------------- 起服务
 
 const children = [];
-function startProcess(cmd, args, env, logFile) {
-  const child = spawn(cmd, args, { cwd: ROOT, env: { ...process.env, ...env }, stdio: ["ignore", "pipe", "pipe"] });
+// 直接持有实际服务进程，避免 Windows 的 pnpm.cmd 和 watch 包装层遗留子进程。
+// 限定测试环境，避免继承开发机的数据库、邮箱、模型或 Webhook 凭据。
+function startProcess(args, env, logFile, cwd = ROOT) {
+  const child = spawn(process.execPath, args, {
+    cwd, windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
+    env: {
+      PATH: process.env.PATH, HOME: TMP, TMPDIR: TMP, ...windowsTestHome(TMP),
+      LANG: process.env.LANG, NODE_ENV: "test", ...env
+    }
+  });
   const stream = fs.createWriteStream(logFile, { flags: "a" });
-  child.stdout.pipe(stream);
-  child.stderr.pipe(stream);
-  children.push(child);
+  child.stdout.pipe(stream, { end: false });
+  child.stderr.pipe(stream, { end: false });
+  const closed = new Promise(resolve => child.once("close", () => stream.end(resolve)));
+  children.push({ child, closed });
   return child;
 }
 
-function stopAll() {
-  for (const child of children) {
+async function stopAll() {
+  await Promise.all(children.map(async ({ child, closed }) => {
+    if (child.exitCode !== null || child.signalCode) return closed;
+    child.kill("SIGTERM");
+    const timer = setTimeout(() => child.kill("SIGKILL"), 3000);
     try {
-      child.kill("SIGTERM");
-    } catch {
-      /* 已退出 */
+      await closed;
+    } finally {
+      clearTimeout(timer);
     }
-  }
+  }));
 }
 
 const officialModels = path.join(TMP, "official-models.json");
@@ -124,30 +139,35 @@ fs.writeFileSync(
 fs.mkdirSync(path.join(TMP, "daemon-home/experts"), { recursive: true });
 fs.mkdirSync(path.join(TMP, "workspace"), { recursive: true });
 
-startProcess("node", ["scripts/mock-model-server.mjs"], {}, path.join(TMP, "mock.log"));
-startProcess(
-  "pnpm",
-  ["--filter", "@myagent/cloud-relay", "dev"],
-  { CLOUD_RELAY_HOME: path.join(TMP, "relay-home"), OFFICIAL_MODELS_CONFIG: officialModels, CLOUD_RELAY_PORT: String(RELAY_PORT) },
-  RELAY_LOG
-);
-startProcess(
-  "pnpm",
-  ["--filter", "@myagent/daemon", "dev"],
-  {
+function startServices() {
+  startProcess(["scripts/mock-model-server.mjs"], {}, path.join(TMP, "mock.log"));
+  const relay = startProcess(["--import", loader, "src/index.ts"], {
+    CLOUD_RELAY_HOME: path.join(TMP, "relay-home"),
+    CLOUD_RELAY_HOST: "127.0.0.1",
+    CLOUD_RELAY_PORT: String(RELAY_PORT),
+    CLOUD_RELAY_PUBLIC_URL: RELAY,
+    WEB_APP_URL: RELAY,
+    OFFICIAL_MODELS_CONFIG: officialModels
+  }, RELAY_LOG, path.join(ROOT, "apps/cloud-relay"));
+  const daemon = startProcess(["--import", loader, "src/index.ts"], {
     MYAGENT_HOME: path.join(TMP, "daemon-home"),
     DAEMON_DB_PATH: path.join(TMP, "daemon-home/agent-daemon.db"),
     EXPERTS_DIR: path.join(TMP, "daemon-home/experts"),
-    DAEMON_PORT: String(DAEMON_PORT)
-  },
-  DAEMON_LOG
-);
+    DAEMON_HOST: "127.0.0.1",
+    DAEMON_PORT: String(DAEMON_PORT),
+    BOT_WEBHOOK_ENABLED: "0"
+  }, DAEMON_LOG, path.join(ROOT, "packages/agent-daemon"));
+  return { relay, daemon };
+}
 
-async function waitForRelay() {
+async function waitForServices({ relay, daemon }) {
   for (let i = 0; i < 120; i++) {
+    if (children.some(({ child }) => child.exitCode !== null || child.signalCode)) return false;
     try {
       const res = await fetch(`${RELAY}/healthz`);
-      if (res.ok) return true;
+      await res.body?.cancel();
+      const health = await fetch(`http://127.0.0.1:${DAEMON_PORT}/health`);
+      if (res.ok && relay.exitCode === null && health.ok && (await health.json()).pid === daemon.pid) return true;
     } catch {
       /* 还没起来 */
     }
@@ -384,7 +404,7 @@ class V1Client {
 
 let exitCode = 0;
 try {
-  if (!(await waitForRelay())) throw new Error(`中继未启动：${fs.readFileSync(RELAY_LOG, "utf8").slice(-400)}`);
+  if (!(await waitForServices(startServices()))) throw new Error(`本机测试服务未就绪，日志位于 ${TMP}`);
 
   const email = `loopback-${Date.now()}@myagent.dev`;
   await relayJson("POST", "/v1/auth/email-code/send", { email });
@@ -408,13 +428,15 @@ try {
   const status0 = await daemon.send("remote.status");
   check(
     "status 暴露协议版本与能力位",
-    status0.protocolVersion === 2 && status0.minClientProtocolVersion === 2 && Array.isArray(status0.capabilities),
+    status0.protocolVersion === sdk.REMOTE_PROTOCOL_VERSION &&
+      status0.minClientProtocolVersion === sdk.REMOTE_MIN_CLIENT_PROTOCOL_VERSION &&
+      sdk.REMOTE_CAPABILITIES.every(capability => status0.capabilities?.includes(capability)),
     JSON.stringify({ protocolVersion: status0.protocolVersion, capabilities: status0.capabilities })
   );
 
   // ---- v2 配对 + 握手
   const pair2 = await daemon.send("remote.pair");
-  check("v2 配对链接使用 #pk= 长期公钥", pair2.offerVersion === 2 && /#pk=/.test(pair2.url) && !/#k=/.test(pair2.url), pair2.url);
+  check("v2 配对链接使用 #pk= 长期公钥", pair2.offerVersion === 2 && /#pk=/.test(pair2.url) && !/#k=/.test(pair2.url));
   const pinnedFromLink = /#pk=([A-Za-z0-9_-]+)/.exec(pair2.url)?.[1] ?? "";
   const pinnedB64 = Buffer.from(pinnedFromLink, "base64url").toString("base64");
   const claim2 = await relayJson("POST", "/v1/remote/pairings/claim", { code: pair2.code, clientName: "loopback" }, session.accessToken);
@@ -617,7 +639,10 @@ try {
   console.error("联调中断：", err);
   exitCode = 1;
 } finally {
-  stopAll();
+  await stopAll();
+  if (!exitCode && results.every(result => result.ok)) {
+    await fs.promises.rm(TMP, { recursive: true, force: true, maxRetries: 3 });
+  }
 }
 
 const failed = results.filter((item) => !item.ok);

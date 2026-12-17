@@ -104,6 +104,12 @@ out="$(mktemp -d)"
 node scripts/diagnostics/mobile-parity.mjs "$out"
 ```
 
+### 远控握手兼容性
+
+在仓库根目录和移动端安装依赖并构建协议 SDK 后，运行 `node --test scripts/diagnostics/remote-e2ee-vectors.test.mjs`。测试会先核对 v2 固定样例能否原样生成，再用 SDK 当前公布的全部能力验证宿主、Web、移动端的握手和首帧。新增能力时保留原始样例，避免旧客户端的兼容性回归被覆盖。
+
+运行 `node scripts/remote-e2ee-loopback.mjs` 可继续验证本机中继、引擎和 Web 客户端之间的配对、加密 RPC、终端输入授权、降级与重放拒绝。脚本使用临时账号和本机模拟模型，默认使用本机端口 9620、9530 和 9700。
+
 ### 手机验收与电脑重启
 
 在仓库根目录、移动端和鸿蒙 Web 端安装各自依赖并构建协议 SDK 后，运行 `node --test scripts/diagnostics/mobile-bot-review.mjs`。使用项目支持的 Node 版本和 Git。该测试启动仅监听本机的中继、模型和引擎，创建临时账号、仓库与 SQLite 数据库，使用实际移动端连接与快照代码。GitHub 请求由本地测试数据响应，不需要线上 Webhook、邮箱或模型凭据。

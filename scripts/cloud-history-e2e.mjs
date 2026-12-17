@@ -1,15 +1,21 @@
 /**
  * Daemon ↔ cloud-relay 云历史端到端联调（临时目录 + 随机端口 + 真实 SQLite/PGlite）。
- * 运行：node --import tsx scripts/cloud-history-e2e.mjs
+ * 运行：node scripts/cloud-history-e2e.mjs
  */
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
+import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
+
+const requireDaemon = createRequire(new URL("../packages/agent-daemon/package.json", import.meta.url));
+await import(pathToFileURL(requireDaemon.resolve("tsx")).href);
 
 const relayHome = await fs.mkdtemp(path.join(os.tmpdir(), "myagent-e2e-relay-"));
 const daemonHome = await fs.mkdtemp(path.join(os.tmpdir(), "myagent-e2e-daemon-"));
 process.env.CLOUD_RELAY_HOME = relayHome;
+process.env.DATABASE_URL = ""; // 本机临时 PGlite，不能接入开发者的数据库。
 process.env.MYAGENT_HOME = daemonHome;
 process.env.DAEMON_DB_PATH = path.join(daemonHome, "agent-daemon.db");
 process.env.AUTH_JWT_SECRET = "e2e-secret-".padEnd(80, "y");
@@ -185,9 +191,9 @@ const afterDelete2 = await fetch(`${cloudUrl}/v1/history/conversations?archived=
 assert.equal(afterDelete2.conversations.length, 0);
 ok("本地删除传播到云端，重复扫描不复活");
 
-console.log(`\n端到端联调通过：${checks} 组检查`);
-
 await new Promise((resolve) => server.close(resolve));
 await relayDb.close();
+daemonDb.db.close(); // Windows 需要先释放 SQLite 的 WAL 和共享内存文件。
 await fs.rm(relayHome, { recursive: true, force: true });
 await fs.rm(daemonHome, { recursive: true, force: true });
+console.log(`\n端到端联调通过：${checks} 组检查`);
