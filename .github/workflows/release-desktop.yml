@@ -80,18 +80,25 @@ jobs:
           args: ${{ matrix.args }}
 
   publish-release:
-    # 两个平台都构建成功后才转正 Release：
-    # updater 端点走 releases/latest/download/latest.json，草稿不算 latest
+    # 各版本可并行构建。仅串行发布，避免较早的版本晚完工时覆盖客户端的 Latest。
     needs: build-desktop
     runs-on: ubuntu-latest
+    concurrency:
+      group: publish-desktop-release
+      queue: max
     permissions:
       contents: write
     steps:
-      - name: Publish release (draft -> latest)
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ">=22.18.0 <23"
+      - name: Test desktop release selection
+        run: node --test scripts/diagnostics/desktop-release-publish.test.mjs
+      - name: Publish release without regressing Latest
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          TAG="${GITHUB_REF_NAME}"
-          gh release edit "$TAG" --draft=false
-          echo "Published https://github.com/${GH_REPO}/releases/tag/${TAG}"
+        run: node scripts/publish-desktop-release.mjs
