@@ -967,7 +967,7 @@ function TurnSection({
 
       {/* 本轮用了临时多 Agent 协同才出现；本轮没用就不出现，历史轮次留在各自那一轮里回看 */}
       {swarm && (swarm.agents.length > 0 || swarm.tasks.length > 0) && (
-        <EphemeralSwarmCard swarm={swarm} detail={detail} />
+        <EphemeralSwarmCard taskId={task.id} swarm={swarm} detail={detail} />
       )}
 
       {/* The dock handles these requests; keep the dedicated computer/plugin review UI. */}

@@ -1428,6 +1428,11 @@ export function RunHistory({ runs, onOpenTask, onCancel, onRetry, onReview }: {
                       <ChevronRight size={12} className={expanded === run.id ? "shrink-0 rotate-90" : "shrink-0"} />
                       <span className={expanded === run.id ? "break-words" : "truncate"}>{run.prompt}</span>
                     </button>
+                    {run.scheduledAt != null && run.scheduledTimezone && (
+                      <p className="mt-1 text-[11px] text-fg-muted">
+                        {lang === "en" ? "Scheduled for" : "原定时间"} {new Date(run.scheduledAt).toLocaleString(lang === "en" ? "en-US" : "zh-CN", { timeZone: run.scheduledTimezone })} · {run.scheduledTimezone}
+                      </p>
+                    )}
                     {run.gitHubCheck && (
                       <div className="mt-2 flex flex-wrap items-center gap-2 text-[11.5px]">
                         <a className="inline-flex items-center gap-1 font-medium text-blue hover:underline"
@@ -1452,6 +1457,11 @@ export function RunHistory({ runs, onOpenTask, onCancel, onRetry, onReview }: {
                       <div className="mt-1.5 break-all font-code text-[10px] text-fg-faint">
                         {run.projectPath && <p>{run.projectPath}</p>}
                         <p>{run.id}{run.taskId ? ` · ${run.taskId}` : ""}{run.workerId ? ` · ${run.workerId}` : ""}{run.deliveryId ? ` · delivery ${run.deliveryId}` : ""}</p>
+                        {run.reminderIssue && <p className="font-sans text-amber" role="status">
+                          {run.reminderIssue === "unknown"
+                            ? lang === "en" ? "Notification unconfirmed. Check this task; no automatic resend." : "提醒送达待核对，请以此处任务为准，不会自动重发。"
+                            : lang === "en" ? "Notification attempts exhausted. Check this task." : "提醒重试已停止，请以此处任务为准。"}
+                        </p>}
                         {run.checkpoint?.commitSha && <p>{run.checkpoint.commitSha}</p>}
                         {run.review?.decidedAt && <p>{botResultLabel(lang, run)} · {formatTime(lang, run.review.decidedAt)}</p>}
                       </div>

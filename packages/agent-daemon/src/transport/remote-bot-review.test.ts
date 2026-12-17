@@ -123,7 +123,8 @@ it("only returns a minimal current receipt to an opted-in client, including read
   expect(row).toEqual({ taskId: input.taskId, attemptId: input.attemptId, round: 1, state: "pending", botName: "QA",
     delivery: "workspace", passedChecks: 1, totalChecks: 1, canReview: false, canFollowUp: false });
   await expect(rpc(reviewMethod, input)).rejects.toThrow(/验收/);
-  for (const method of ["bot.run.review", "bot.run.list", "bot.run.get", "bot.run.retry"]) {
+  for (const method of ["bot.run.review", "bot.run.list", "bot.run.get", "bot.run.retry",
+    "bot.reminder.claim", "bot.reminder.confirm", "bot.reminder.finish"]) {
     expect(scope(method, input)).toMatch(/未开放/);
   }
 });
@@ -217,4 +218,20 @@ it("keeps older unresolved results visible without displacing recent tasks or le
   expect(db.getTask(pending.taskId)?.lastConversationAt).toBe(before.lastConversationAt);
   link.protocol = 1;
   expect(await rpc("task.list", args)).toEqual(await rpc("task.list", { limit: 50 }));
+});
+
+it("competing desktop and phone decisions cannot both win while the phone is revalidating", async () => {
+  const input = complete("concurrent");
+  db.db.prepare("INSERT INTO github_check_sources(run_id, automation_id, task_id, source) VALUES (?, ?, ?, ?)").run(
+    "run-concurrent", "automation", input.taskId, JSON.stringify({ repository: "demo/test", pullNumber: 2, headSha: "c".repeat(40) }));
+  recheck.mockImplementationOnce(async () => {
+    expect(runtime.review("run-concurrent", input.attemptId, "returned").review?.state).toBe("returned");
+  });
+  await expect(rpc(reviewMethod, input)).rejects.toThrow();
+  const fresh = await receipt(input.taskId);
+  expect(fresh?.state).toBe("returned");
+  expect(await rpc(reviewMethod, { ...input, decision: "returned" })).toEqual(fresh);
+  expect(db.db.prepare("SELECT decision FROM bot_run_receipts WHERE run_id='run-concurrent'").all()).toEqual([{ decision: "returned" }]);
+  expect(emit).toHaveBeenCalledOnce();
+  expect(dispatch).not.toHaveBeenCalled();
 });

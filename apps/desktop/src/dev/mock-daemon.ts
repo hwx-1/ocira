@@ -17,6 +17,7 @@ import {
   deepMerge,
   resolveEngineSettings,
   routeGroupTargets,
+  formatMemorySummaryInsight, type MemoryCandidate, type MemorySummaryInsight, type MemorySummarySource,
   type EngineSettingsOverrides
 } from "@myagent/protocol-sdk";
 
@@ -25,7 +26,7 @@ import {
   type ProjectConversationArchive, type ProjectConversationSnapshot
 } from "@myagent/protocol-sdk";
 import { createMockEditorMigration } from "./mock-editor-migration";
-import type { ManagedMemory } from "../lib/memory-manager";
+import { replacementOptions, type ManagedMemory } from "../lib/memory-manager";
 
 type Listener = ((ev: { data?: string }) => void) | null;
 
@@ -62,6 +63,18 @@ interface MockTask {
 }
 
 const now = Date.now();
+const stopFixtureChildren = {
+  bt_stoppable: "检查改动边界", bt_peer: "并行验证引用", bt_already_done: "并发完成样例",
+  bt_steer: "纠偏样例", bt_steer_drop: "未交付纠偏样例"
+} as const;
+type StopFixtureChild = keyof typeof stopFixtureChildren;
+const stopFixtureStates = new Map<StopFixtureChild, "stopping" | "cancelled" | "completed">();
+type SteerFixtureReceipt = { requestId: string; phase: "queued" | "delivered" | "dropped"; createdAt: number; seq: number };
+const steerFixtureReceipts = new Map<StopFixtureChild, SteerFixtureReceipt[]>();
+let steerFixtureSeq = 20;
+function isStopFixtureChild(value: unknown): value is StopFixtureChild {
+  return typeof value === "string" && Object.hasOwn(stopFixtureChildren, value);
+}
 
 const DIFF_SAMPLE = [
   "--- a/src/lib/api.test.ts",
@@ -450,6 +463,7 @@ const projects: { path: string; name: string; createdAt: number }[] = [
   { path: "/Users/dev/projects/agent-platform", name: "agent-platform", createdAt: now - 86_400_000 }
 ];
 
+const projectGuidance = new Map<string, { enabled: boolean; revision: string }>();
 const attachments = new Map<string, AttachmentInfo & { dataUrl: string }>();
 
 function mockAttachmentMetadata(ids: unknown): AttachmentInfo[] {
@@ -470,6 +484,73 @@ const memories: ManagedMemory[] = [
     content: "使用 pnpm，提交前运行单元测试。", source: "automatic", pinned: false,
     sourceTaskId: "task_demo", createdAt: now - 2_600_000, updatedAt: now - 2_600_000 }
 ];
+
+// Demo only. Production proposals and thread preferences are owned by the sidecar.
+const memoryCandidates: MemoryCandidate[] = [
+  { id: "memcand_fixture1", revision: 1, scope: "project", projectPath: projects[0].path,
+    content: "修改现有工作流后，运行 pnpm test 核对回归。", sourceTaskId: "task_demo", sourceRound: 1,
+    evidence: { kind: "verification-command", check: "pnpm test" }, createdAt: now },
+  { id: "memcand_fixture2", revision: 1, scope: "project", projectPath: projects[1].path,
+    content: "先运行项目的类型检查。", sourceTaskId: "task_fixture", sourceRound: 2,
+    evidence: { kind: "verification-command", check: "npm run typecheck" }, createdAt: now }
+];
+// A preselected, synthetic project for mock.html?memorySummaries=1 only.
+// These fixtures do not read any workspace, user messages or real task output.
+const summaryProject = projects[0].path;
+const enabledSummaryProjects = new Set<string>();
+// Synthetic pairs for the optional conflict smoke. Do not infer claims from user text.
+const conflictDemo = new Map<string, { prior: ManagedMemory; topic: string; saved?: ManagedMemory }>();
+function refreshMockConflict(old: ManagedMemory) {
+  for (const [id, pair] of conflictDemo) {
+    if (pair.prior !== old && pair.saved !== old) continue;
+    const pending = memoryCandidates.find(row => row.id === id);
+    const live = (row: ManagedMemory) => memories.includes(row) && !row.provenance?.edited && !row.provenance?.supersededAt;
+    if (pending?.evidence.kind === "session-summary") {
+      pending.revision++;
+      pending.evidence.conflicts = live(pair.prior) ? [{ id: pair.prior.id, updatedAt: pair.prior.updatedAt }] : undefined;
+    }
+    if (pair.saved) {
+      const conflict = live(pair.saved) && live(pair.prior) ? { topic: pair.topic, state: "unresolved" as const } : undefined;
+      for (const row of [pair.prior, pair.saved]) row.provenance = { ...row.provenance, conflict };
+    }
+  }
+}
+let summaryDemo = new URLSearchParams(window.location.search).get("memorySummaries") === "1";
+if (summaryDemo) {
+  enabledSummaryProjects.add(summaryProject);
+  const first: MemorySummarySource = { kind: "task", id: "task_deps", turn: 2, completedAt: now - 86_400_000 };
+  const second: MemorySummarySource = { kind: "task", id: "task_ci", turn: 5, completedAt: now - 7_200_000 };
+  const chat: MemorySummarySource = { kind: "chat", id: "cs_choice", turn: 12, completedAt: now - 3_600_000 };
+  const examples: MemorySummaryInsight[] = [
+    { kind: "decision", topic: "依赖管理", choice: "pnpm", rationale: "节省磁盘空间" },
+    { kind: "ruled-out", topic: "测试工具", choice: "Jest", reason: "与现有配置不兼容" },
+    { kind: "verification", check: "pnpm run typecheck", purpose: "类型检查" },
+    { kind: "incident", topic: "对话上下文", symptom: "8K 首轮报错", cause: "工具定义过大", remedy: "按需加载工具" }
+  ];
+  for (const insight of examples) memoryCandidates.push({
+    id: "mems_" + crypto.randomUUID(), revision: 1, scope: "project", projectPath: summaryProject, createdAt: now,
+    content: formatMemorySummaryInsight(insight),
+    evidence: { kind: "session-summary", sources: insight.kind === "incident" ? [chat] : insight.kind === "verification" ? [first, second] : [first, chat], insight }
+  });
+  if (new URLSearchParams(window.location.search).get("memoryConflicts") === "1") {
+    for (const row of memoryCandidates) {
+      if (row.evidence.kind !== "session-summary") continue;
+      const insight = row.evidence.insight;
+      if (insight?.kind !== "decision" && insight?.kind !== "ruled-out") continue;
+      const pinned = insight.kind === "ruled-out";
+      const prior: ManagedMemory = {
+        id: "mem_prior_" + insight.kind, scope: "project", projectPath: summaryProject, botId: null,
+        content: formatMemorySummaryInsight({ kind: "decision", topic: insight.topic, choice: pinned ? "Jest" : "npm",
+          rationale: "与现有配置兼容" }), source: "manual", pinned, provenance: { sources: [first, second] },
+        createdAt: now - 99_000, updatedAt: now - 99_000
+      };
+      memories.push(prior);
+      conflictDemo.set(row.id, { prior, topic: insight.topic });
+      refreshMockConflict(prior);
+    }
+  }
+}
+const threadMemory = new Map<string, { read: boolean; contribute: boolean }>();
 
 interface MockChatSession { id: string; title: string; createdAt: number; updatedAt: number; archivedAt?: number | null; botId?: string; projectPath: string | null }
 const chatSessions: MockChatSession[] = [
@@ -939,6 +1020,88 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
       }
       task.archivedAt = method === "task.archive" ? Date.now() : null;
       return { taskId: task.id, archived: method === "task.archive", updated: true };
+    }
+    case "task.delegation.read": {
+      const { taskId, boardTaskId, beforeSeq } = params;
+      const fixture = new URLSearchParams(window.location.search);
+      if (!fixture.has("delegate") || taskId !== "task_done01") return null;
+      if (fixture.has("delegateStop") && isStopFixtureChild(boardTaskId)) {
+        const status = stopFixtureStates.get(boardTaskId) ?? "running";
+        return {
+          taskId, boardTaskId, attemptId: "attempt_" + boardTaskId, round: 1, title: stopFixtureChildren[boardTaskId],
+          status, canStop: status === "running",
+          ...(fixture.has("delegateSteer") && { canSteer: status === "running" && ["bt_steer", "bt_steer_drop"].includes(boardTaskId) }),
+          agentId: "ea_" + boardTaskId, agentName: "验证协作者", historyIncomplete: false,
+          events: [
+            { seq: 11, kind: "published", createdAt: now - 500 },
+            { seq: 12, kind: "started", createdAt: now - 400 },
+            ...(["stopping", "cancelled"].includes(status) ? [{ seq: 13, kind: "stop_requested", createdAt: now }] : []),
+            ...(steerFixtureReceipts.get(boardTaskId) ?? []).map(({ phase, ...event }) => ({
+              ...event, kind: "steer_" + phase,
+              // Intentionally polluted fixture: receipt cards must ignore a backend text/phase by contract.
+              ...(fixture.has("delegateRedaction") && { text: "__PRIVATE_FIXTURE_TEXT__", phase: "__PRIVATE_FIXTURE_PHASE__" })
+            })),
+            ...(status === "cancelled" || status === "completed"
+              ? [{ seq: steerFixtureReceipts.has(boardTaskId) ? 10_000 : 14, kind: "finished", createdAt: Date.now(), status }] : [])
+          ],
+          nextBeforeSeq: null
+        };
+      }
+      if (boardTaskId !== "bt_demo") return null;
+      return {
+        taskId, boardTaskId, attemptId: "attempt_demo", round: 1, title: "检查文档链接",
+        status: "completed", agentId: "ea_writer", agentName: "文档协作者", historyIncomplete: false,
+        events: beforeSeq === 4
+          ? [{ seq: 1, kind: "published", createdAt: now - 600, text: "检查 README 内部链接" }]
+          : [{ seq: 4, kind: "started", createdAt: now - 500 }, { seq: 6, kind: "progress", createdAt: now - 300, text: "本轮扫描 12 个链接" },
+            { seq: 9, kind: "finished", createdAt: now - 100, status: "completed", text: "12 个链接已通过" }],
+        nextBeforeSeq: beforeSeq === 4 ? null : 4
+      };
+    }
+    case "task.delegation.stop": {
+      const { taskId, boardTaskId, attemptId } = params;
+      const fixture = new URLSearchParams(window.location.search);
+      if (!fixture.has("delegateStop") || taskId !== "task_done01" || !isStopFixtureChild(boardTaskId)
+          || attemptId !== "attempt_" + boardTaskId) return { status: "not_active" };
+      const status = stopFixtureStates.get(boardTaskId);
+      if (status === "stopping") return { status: "already_requested" };
+      if (status === "cancelled" || status === "completed") return { status: "not_active" };
+      if (boardTaskId === "bt_already_done") {
+        stopFixtureStates.set(boardTaskId, "completed");
+        broadcast({ type: "ephemeral.task_finished", taskId, boardTaskId, status: "completed" });
+        return { status: "not_active" };
+      }
+      stopFixtureStates.set(boardTaskId, "stopping");
+      window.setTimeout(() => {
+        stopFixtureStates.set(boardTaskId, "cancelled");
+        broadcast({ type: "ephemeral.task_finished", taskId, boardTaskId, status: "cancelled" });
+      }, 1800);
+      return { status: "requested" };
+    }
+    case "task.delegation.steer": {
+      const { taskId, boardTaskId, attemptId, requestId, text } = params;
+      const fixture = new URLSearchParams(window.location.search);
+      if (!fixture.has("delegateSteer") || taskId !== "task_done01" || !isStopFixtureChild(boardTaskId)
+          || !["bt_steer", "bt_steer_drop"].includes(boardTaskId)
+          || attemptId !== "attempt_" + boardTaskId || stopFixtureStates.has(boardTaskId)) {
+        return { status: "not_active" };
+      }
+      if (typeof requestId !== "string" || typeof text !== "string" || !text.trim() || text.trim().length > 600) {
+        throw new Error("无效的测试纠偏请求");
+      }
+      const receipts = steerFixtureReceipts.get(boardTaskId) ?? [];
+      if (receipts.some(item => item.requestId === requestId)) return { status: "duplicate" };
+      receipts.push({ requestId, seq: ++steerFixtureSeq, phase: "queued", createdAt: Date.now() });
+      steerFixtureReceipts.set(boardTaskId, receipts);
+      window.setTimeout(() => {
+        const dropped = boardTaskId === "bt_steer_drop";
+        receipts.push({ requestId, seq: ++steerFixtureSeq, phase: dropped ? "dropped" : "delivered", createdAt: Date.now() });
+        if (dropped) {
+          stopFixtureStates.set(boardTaskId, "completed");
+          broadcast({ type: "ephemeral.task_finished", taskId, boardTaskId, status: "completed" });
+        }
+      }, 1750);
+      return { status: "queued" };
     }
     case "task.events": {
       const taskId = String(params.taskId ?? "");
@@ -1451,6 +1614,19 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
         binary: false, truncated: false, additions: 3, deletions: 2, oldLineCount: 5, newLineCount: 6
       };
     }
+    case "project.guidance.get":
+    case "project.guidance.update": {
+      const projectPath = String(params.projectPath ?? "");
+      if (!projects.some(p => p.path === projectPath)) throw new Error("请选择已登记的本机项目");
+      let status = projectGuidance.get(projectPath) ?? { enabled: false, revision: "0".repeat(64) };
+      if (method === "project.guidance.update") {
+        if (params.revision !== status.revision || (params.enabled && !params.confirmed)) throw new Error("项目已变化");
+        status = { enabled: params.enabled === true, revision: Date.now().toString().padStart(64, "0") };
+        projectGuidance.set(projectPath, status);
+      }
+      return { projectPath, ...status, ...(status.enabled ? { root: projectPath } : {}),
+        files: status.enabled ? [{ path: "AGENTS.md", bytes: 120 }] : [] };
+    }
     case "project.conversations.export":
     case "project.conversations.preview":
     case "project.conversations.import":
@@ -1536,6 +1712,7 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
       const p = String(params.path ?? "");
       const idx = projects.findIndex((x) => x.path === p);
       if (idx >= 0) projects.splice(idx, 1);
+      projectGuidance.delete(p);
       broadcast({ type: "project.removed", path: p });
       return { removed: idx >= 0 };
     }
@@ -1625,6 +1802,88 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
       broadcast({ type: "plugin.uninstalled", pluginId: id, expertIds: removed.expertIds });
       return { uninstalled: true, expertIds: removed.expertIds };
     }
+    case "memory.summaries.get":
+    case "memory.summaries.set":
+    case "memory.summaries.run": {
+      const projectPath = String(params.projectPath);
+      if (!projects.some(item => item.path === projectPath)) throw new Error("未知项目");
+      const memoryEnabled = resolveEngineSettings(mockSettings).personalization.memoryEnabled;
+      if (method === "memory.summaries.set") {
+        if (params.enabled && memoryEnabled) enabledSummaryProjects.add(projectPath);
+        else if (params.enabled === false) {
+          enabledSummaryProjects.delete(projectPath);
+          if (projectPath === summaryProject) summaryDemo = false;
+          for (let i = memoryCandidates.length - 1; i >= 0; i--) {
+            const row = memoryCandidates[i];
+            if (row.projectPath === projectPath && row.evidence.kind === "session-summary") memoryCandidates.splice(i, 1);
+          }
+        }
+        broadcast({ type: "memory.updated" });
+      }
+      const selected = projectPath === summaryProject && summaryDemo;
+      return { projectPath, enabled: enabledSummaryProjects.has(projectPath), memoryEnabled,
+        optedIn: selected ? 3 : 0, idle: selected ? 3 : 0, lastScan: selected ? now : null,
+        pending: memoryCandidates.filter(row => row.projectPath === projectPath && row.evidence.kind === "session-summary").length };
+    }
+    case "memory.candidates.list":
+      return memoryCandidates;
+    case "memory.candidates.approve":
+    case "memory.candidates.reject": {
+      const i = memoryCandidates.findIndex(item => item.id === params.candidateId && item.revision === params.expectedRevision);
+      if (i < 0) throw new Error("建议已变化");
+      if (method === "memory.candidates.reject") {
+        memoryCandidates.splice(i, 1);
+        broadcast({ type: "memory.updated" });
+        return { rejected: true };
+      }
+      const content = typeof params.content === "string" ? params.content.trim() : "";
+      if (!content || content.length > 500) throw new Error("无效的记忆内容");
+      const candidate = memoryCandidates[i];
+      const prior = replacementOptions(memories, candidate.projectPath)
+        .find(row => row.id === params.supersedesId && row.updatedAt === params.supersedesUpdatedAt);
+      if ((params.supersedesId !== undefined || params.supersedesUpdatedAt !== undefined) && !prior) throw new Error("旧记忆已变化");
+      const sources = "sourceTaskId" in candidate ? [
+        { kind: "task" as const, id: candidate.sourceTaskId, turn: candidate.sourceRound, completedAt: candidate.createdAt }
+      ] : candidate.evidence.sources;
+      const historicalCheck = candidate.evidence.kind === "verification-command" ? candidate.evidence.check
+        : candidate.evidence.insight?.kind === "verification" ? candidate.evidence.insight.check : undefined;
+      memoryCandidates.splice(i, 1);
+      const entry: ManagedMemory = {
+        id: "mem_" + crypto.randomUUID(), scope: "project", projectPath: candidate.projectPath, botId: null,
+        provenance: { sources, historicalCheck, edited: content !== candidate.content },
+        content, source: "manual", sourceTaskId: "sourceTaskId" in candidate ? candidate.sourceTaskId : null,
+        pinned: false, createdAt: now, updatedAt: now
+      };
+      if (prior) prior.provenance = { ...prior.provenance, supersededAt: Date.now(), supersededBy: entry.id };
+      memories.push(entry);
+      const pair = conflictDemo.get(candidate.id);
+      if (pair) pair.saved = entry;
+      refreshMockConflict(entry);
+      if (prior) refreshMockConflict(prior);
+      broadcast({ type: "memory.updated" });
+      return entry;
+    }
+    case "memory.thread.get":
+    case "memory.thread.update": {
+      const { kind } = params;
+      const id = typeof params.id === "string" ? params.id : "";
+      const found = kind === "task" ? tasks.some(task => task.id === id) && !groupTaskMap.has(id)
+        : kind === "chat" && chatSessions.some(session => session.id === id && !session.archivedAt);
+      if (!found) throw new Error("会话不支持本地记忆设置");
+      const key = kind + ":" + id;
+      const contributionMode = kind === "task" && !botRuns.some(run => run.taskId === id) ? "candidate" : "explicit";
+      const current = threadMemory.get(key) ?? { read: true, contribute: contributionMode === "explicit" };
+      if (method === "memory.thread.update") {
+        if (typeof params.read === "boolean") current.read = params.read;
+        if (typeof params.contribute === "boolean") current.contribute = params.contribute;
+        threadMemory.set(key, current);
+        broadcast({ type: "memory.thread_updated", kind, id });
+      }
+      const { personalization } = resolveEngineSettings(mockSettings);
+      return { kind, id, ...current, contributionMode, effectiveRead: current.read && personalization.memoryEnabled,
+        effectiveContribute: current.contribute && personalization.memoryEnabled &&
+          (contributionMode === "candidate" || personalization.memoryAutoGenerate) };
+    }
     case "memory.list":
       return memories.filter(memory => !params.projectPath && !params.botId || memory.scope === "global" ||
         memory.scope === "project" && memory.projectPath === params.projectPath ||
@@ -1650,19 +1909,25 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
     }
     case "memory.update": {
       const m = memories.find((x) => x.id === String(params.id ?? ""));
-      if (!m) throw new Error("记忆条目不存在");
+      if (!m || m.provenance?.supersededAt) throw new Error("记忆已替代或不存在");
       if (typeof params.content === "string") {
         if (!params.content.trim()) throw new Error("记忆内容不能为空");
+        if (m.provenance && m.content !== params.content.trim()) m.provenance.edited = true;
         m.content = params.content.trim();
       }
       if (typeof params.pinned === "boolean") m.pinned = params.pinned;
       m.updatedAt = Date.now();
+      refreshMockConflict(m);
       broadcast({ type: "memory.updated" });
       return { updated: true };
     }
     case "memory.delete": {
       const idx = memories.findIndex((x) => x.id === String(params.id ?? ""));
-      if (idx >= 0) memories.splice(idx, 1);
+      if (idx >= 0) {
+        const [deleted] = memories.splice(idx, 1);
+        refreshMockConflict(deleted);
+        for (const old of memories) if (old.provenance && old.provenance.supersededBy === params.id) old.provenance.supersededBy = null;
+      }
       broadcast({ type: "memory.updated" });
       return { deleted: idx >= 0 };
     }
@@ -1800,9 +2065,13 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
       const session = previous ?? createMockChatSession(text.trim().slice(0, 40) || "新对话", botId, bot?.projectPath ?? requestedProject);
       const sessionId = session.id;
       const documents = mockAttachmentMetadata(params.attachmentIds);
-      chatMessages.push({ id: ++chatMsgSeq, sessionId, role: "user", content: text,
-        images: images.length ? images : undefined, attachments: documents.length ? documents : undefined, createdAt: Date.now() });
-      const reply = documents.length ? `已附上 ${documents.map((file) => file.name).join("、")}。这是演示回复。` : images.length > 0
+      const savedUser = { id: ++chatMsgSeq, sessionId, role: "user" as const, content: text,
+        images: images.length ? images : undefined, attachments: documents.length ? documents : undefined, createdAt: Date.now() };
+      chatMessages.push(savedUser);
+      const performanceFixture = new URLSearchParams(window.location.search).get("perf") === "1";
+      const reply = performanceFixture
+        ? "这是可回放的长回复。\n\n".repeat(320) + "流式正文已经完整保存。"
+        : documents.length ? `已附上 ${documents.map((file) => file.name).join("、")}。这是演示回复。` : images.length > 0
         ? `我看到了 ${images.length} 张图片。这是一张界面截图：顶部为导航栏，中部是卡片列表，底部有主操作按钮。建议按以下顺序处理：1) 提取配色与间距规格；2) 对照现有组件库实现；3) 补充响应式断点。需要派发工程任务的话，把图片作为附件提交即可。`
         : `${bot ? `我是${bot.name}。` : ""}收到（${text.slice(0, 30)}${text.length > 30 ? "…" : ""}）。这是本机引擎的演示回复。`;
       const ids = { chatId, sessionId, requestId: params.requestId };
@@ -1810,15 +2079,24 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
       const finish = () => {
         clearInterval(timer);
         chatStops.delete(chatId);
-        if (offset) chatMessages.push({ id: ++chatMsgSeq, sessionId, role: "assistant", content: reply.slice(0, offset), createdAt: Date.now() });
+        const savedAssistant = offset ? { id: ++chatMsgSeq, sessionId, role: "assistant" as const, content: reply.slice(0, offset), createdAt: Date.now() } : null;
+        if (savedAssistant) chatMessages.push(savedAssistant);
         session.updatedAt = Date.now();
-        sendTo(socket, { type: "chat.done", ...ids, logicalModelId: "claude-sonnet", endpointId: "mock", fellBack: false });
+        if (performanceFixture && text === "模拟断线回放") {
+          socket.close();
+          return;
+        }
+        sendTo(socket, { type: "chat.done", ...ids, logicalModelId: "claude-sonnet", endpointId: "mock", fellBack: false,
+          ...(performanceFixture ? { messageId: savedAssistant?.id, committedTurn: { user: savedUser, assistant: savedAssistant } } : {}) });
       };
       const timer = setInterval(() => {
-        sendTo(socket, { type: "chat.delta", ...ids, delta: reply.slice(offset, offset + 6) });
-        offset += 6;
+        const batch = performanceFixture ? 8 : 1;
+        for (let index = 0; index < batch && offset < reply.length; index++) {
+          sendTo(socket, { type: "chat.delta", ...ids, delta: reply.slice(offset, offset + 6) });
+          offset += 6;
+        }
         if (offset >= reply.length) finish();
-      }, 65);
+      }, performanceFixture ? 25 : 65);
       chatStops.set(chatId, finish);
       return { chatId, sessionId, status: "accepted" };
     }
@@ -2545,6 +2823,22 @@ export function installMockDaemon() {
   Object.assign(Patched, { CONNECTING: 0, OPEN: 1, CLOSING: 2, CLOSED: 3 });
   window.WebSocket = Patched;
   if (new URLSearchParams(window.location.search).get("review") === "1") scheduleReviewFixture();
+  if (new URLSearchParams(window.location.search).has("delegate")) {
+    const task = tasks.find(row => row.id === "task_done01")!;
+    for (const [boardTaskId, title] of [["bt_demo", "检查文档链接"], ["bt_legacy", "旧版任务"]]) {
+      task.events.push(ev(task.id, { type: "ephemeral.task_published", boardTaskId, title, publisherAgentId: "step_1" }));
+      task.events.push(ev(task.id, { type: "ephemeral.task_claimed", boardTaskId, agentId: "ea_writer", agentName: "文档协作者" }));
+      task.events.push(ev(task.id, { type: "ephemeral.task_finished", boardTaskId, status: "completed", outputSummary: "已检查" }));
+    }
+    if (new URLSearchParams(window.location.search).has("delegateStop")) {
+      for (const [boardTaskId, title] of Object.entries(stopFixtureChildren)) {
+        if (boardTaskId.startsWith("bt_steer") && !new URLSearchParams(window.location.search).has("delegateSteer")) continue;
+        task.events.push(ev(task.id, { type: "ephemeral.task_published", boardTaskId, title, publisherAgentId: "step_1" }));
+        task.events.push(ev(task.id, { type: "ephemeral.task_claimed", boardTaskId, agentId: "ea_" + boardTaskId, agentName: "验证协作者" }));
+        task.events.push(ev(task.id, { type: "ephemeral.task_started", boardTaskId, agentId: "ea_" + boardTaskId, agentName: "验证协作者" }));
+      }
+    }
+  }
 
   // 预置云账户会话，跳过登录页直达工作台（?login=1 保留登录页用于冒烟）
   if (!new URLSearchParams(window.location.search).has("login")) {

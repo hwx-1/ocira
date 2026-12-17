@@ -56,6 +56,9 @@ test("remote scope enforces dispatch, approvals and projects", async () => {
   assert.equal(check("attachment.upload", {}), null);
   // 远程对话：纯文本对话不写盘照常放行，带 projectPath 时素材落盘目录必须在开放项目内。
   assert.equal(check("chat.send", {}), null);
+  for (const method of ["chat.send", "task.start", "task.enqueue", "task.followUp"]) {
+    assert.match(check(method, { taskId: "allowed_task", workspace: project, skillIds: ["local"] }) ?? "", /Skill/);
+  }
   assert.equal(check("chat.send", { projectPath: project }), null);
   assert.match(check("chat.send", { projectPath: other }) ?? "", /不在远程开放范围/);
   for (const operation of ["export", "preview", "import", "list", "read", "delete"]) {

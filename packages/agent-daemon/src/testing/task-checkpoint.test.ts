@@ -152,6 +152,18 @@ it("persists a returned Bot result through restart and accepts only the reviewed
       return read();
     };
     const first = await waitForReview(1);
+    const claim = () => daemon!.rpc<{ token?: string; kind?: string }>("bot.reminder.claim");
+    const reminder = await claim();
+    expect(reminder).toMatchObject({ token: expect.any(String), kind: "review" });
+    expect(await claim()).toEqual({ retryAfterMs: null });
+    const confirm = () => daemon!.rpc("bot.reminder.confirm", { token: reminder.token, focused: false });
+    expect(await confirm()).toBe(true);
+    expect(await confirm()).toBe(false);
+    // Simulate an OS submission with no ACK: restart must not repeat the alert.
+    await daemon.stop();
+    daemon = await start();
+    expect(await claim()).toEqual({ retryAfterMs: null });
+    expect(await read()).toMatchObject({ reminderIssue: "unknown", review: { state: "pending" } });
     expect(first.result).toContain("已整理接口约定");
     const decide = (attemptId: string, decision: string) =>
       daemon!.rpc<BotRun>("bot.run.review", { runId: run.id, attemptId, decision });
@@ -171,11 +183,16 @@ it("persists a returned Bot result through restart and accepts only the reviewed
     const forwarded = await followUp();
     expect(forwarded.workerId).not.toBe(run.workerId);
     const next = await waitForReview(2);
+    expect(next.reminderIssue).toBeUndefined();
+    const followUpReminder = await claim();
+    expect(followUpReminder.kind).toBe("review");
+    expect(followUpReminder.token).not.toBe(reminder.token);
     expect(next.workerId).toBe(forwarded.workerId);
     expect(next.review?.attemptId).not.toBe(first.review!.attemptId);
     await expect(decide(first.review!.attemptId, "accepted")).rejects.toThrow();
     const accepted = await decide(next.review!.attemptId, "accepted");
     expect(accepted.review?.state).toBe("accepted");
+    expect(await daemon.rpc("bot.reminder.confirm", { token: followUpReminder.token, focused: false })).toBe(false);
     expect(await decide(next.review!.attemptId, "accepted")).toEqual(accepted);
     expect(requests).toHaveLength(2);
   } finally {

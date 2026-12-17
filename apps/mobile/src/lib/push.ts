@@ -171,9 +171,13 @@ export async function setupPush(): Promise<PushState> {
 }
 
 /** 立即弹一条本地通知（app 在后台但仍连着桌面端时使用） */
-export async function notifyLocal(title: string, body: string, data?: Record<string, unknown>): Promise<void> {
+export async function notifyLocal(title: string, body: string, data?: Record<string, unknown>,
+  stillCurrent?: () => boolean): Promise<void> {
   try {
-    await ensureTaskChannel();
+    if (stillCurrent) {
+      // A task cue may outlive a pairing switch or permission revocation.
+      if ((await readPushPermission()) !== "granted" || !stillCurrent()) return;
+    } else await ensureTaskChannel();
     await Notifications.scheduleNotificationAsync({
       content: { title, body, data: data ?? {} },
       trigger: Platform.OS === "android" ? { channelId: TASK_CHANNEL } : null

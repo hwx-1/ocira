@@ -1,0 +1,97 @@
+import type { ThreadMemoryPolicy, ThreadMemoryTarget } from "@myagent/protocol-sdk";
+import { daemonDb } from "../db/sqlite.js";
+import { engineSettings } from "./settings.js";
+import { historySync } from "./history-sync.js";
+
+type StoredPolicy = { read_memory: 0 | 1; contribute: 0 | 1 | null; contribution_version: number };
+const DEFAULT = { read_memory: 1, contribute: null, contribution_version: 0 } as const;
+const tableFor = (kind: ThreadMemoryTarget["kind"]) => kind === "task"
+  ? { table: "task_memory_policy", key: "task_id" } as const
+  : { table: "chat_memory_policy", key: "session_id" } as const;
+
+function stored({ kind, id }: ThreadMemoryTarget): StoredPolicy {
+  const { table, key } = tableFor(kind);
+  return (daemonDb.db.prepare("SELECT read_memory,contribute,contribution_version FROM " + table + " WHERE " + key + "=?")
+    .get(id) as StoredPolicy | undefined) ?? DEFAULT;
+}
+
+function ownerThread({ kind, id }: ThreadMemoryTarget): boolean {
+  if (kind === "chat") {
+    const session = daemonDb.getChatSession(id);
+    return Boolean(session && !session.groupId && !session.archivedAt && historySync.canUseConversation(id, session.createdAt));
+  }
+  const task = daemonDb.getTask(id);
+  return Boolean(task && !task.groupId && !task.workerId && !task.parentTaskId && !task.untrustedEvent && !task.archivedAt
+    && historySync.canUseTask(id, task.createdAt) && !daemonDb.getTaskRound(task.id, task.round)?.disableDocumentOutput);
+}
+
+export function readThreadMemoryPolicy(input: ThreadMemoryTarget): ThreadMemoryPolicy {
+  if (!ownerThread(input)) throw new Error("当前会话不支持本机记忆权限设置");
+  const policy = stored(input);
+  const { memoryEnabled: enabled, memoryAutoGenerate } = engineSettings.get().personalization;
+  const mode = input.kind === "task" && !daemonDb.getTask(input.id)?.botId ? "candidate" : "explicit";
+  const contribute = mode === "candidate" ? policy.contribute === 1 : policy.contribute !== 0;
+  return {
+    kind: input.kind, id: input.id, read: policy.read_memory === 1, contribute, contributionMode: mode,
+    effectiveRead: enabled && policy.read_memory === 1,
+    effectiveContribute: enabled && contribute && (mode === "candidate" || memoryAutoGenerate)
+  };
+}
+
+export function updateThreadMemoryPolicy(input: ThreadMemoryTarget & { read?: boolean; contribute?: boolean }): ThreadMemoryPolicy {
+  return daemonDb.db.transaction(() => {
+    if (!ownerThread(input)) throw new Error("当前会话不支持本机记忆权限设置");
+    const { table, key } = tableFor(input.kind);
+    const prior = stored(input);
+    const read = input.read === undefined ? prior.read_memory : Number(input.read);
+    const contribute = input.contribute === undefined ? prior.contribute : Number(input.contribute);
+    const version = prior.contribution_version + Number(prior.contribute !== contribute);
+    daemonDb.db.prepare("INSERT INTO " + table + "(" + key + ",read_memory,contribute,contribution_version) VALUES (?,?,?,?)"
+      + " ON CONFLICT(" + key + ") DO UPDATE SET read_memory=excluded.read_memory,contribute=excluded.contribute,"
+      + "contribution_version=excluded.contribution_version").run(input.id, read, contribute, version);
+    return readThreadMemoryPolicy(input);
+  })();
+}
+
+/** Apply the authoritative task ancestry, never a model-provided scope. */
+export function canReadTaskMemory(taskId: string): boolean {
+  let currentId: string | undefined = taskId;
+  const visited = new Set<string>();
+  while (currentId && visited.size < 16) {
+    if (visited.has(currentId) || !canReadThreadMemory({ kind: "task", id: currentId })) return false;
+    visited.add(currentId);
+    const task = daemonDb.getTask(currentId);
+    if (!task || task.untrustedEvent || task.archivedAt) return false;
+    currentId = task?.parentTaskId ?? undefined;
+  }
+  return !currentId;
+}
+
+/** The originating route still controls scope, group and remote access. */
+export function canReadThreadMemory(input: ThreadMemoryTarget): boolean {
+  return stored(input).read_memory === 1;
+}
+
+/** An accepted contribution never survives disabling and re-enabling the
+ * setting mid-run. Project identity and ownership are still checked by the
+ * capture layer before any candidate is saved. */
+export function taskMemoryContributionRevision(taskId: string): number | undefined {
+  const input = { kind: "task", id: taskId } as const;
+  if (!engineSettings.get().personalization.memoryEnabled || !ownerThread(input) || daemonDb.getTask(taskId)?.botId) return;
+  const policy = stored(input);
+  return policy.contribute === 1 ? policy.contribution_version : undefined;
+}
+
+export function canContributeTaskMemory(taskId: string, acceptedRevision?: number): boolean {
+  const live = taskMemoryContributionRevision(taskId);
+  return live !== undefined && (acceptedRevision === undefined || live === acceptedRevision);
+}
+
+/** Preserve explicit 'remember' behavior in legacy threads until the owner
+ * explicitly disables this thread's contribution. This is user text only,
+ * not automatic candidate extraction, and it still obeys the master setting. */
+export function explicitMemoryRevision(input: ThreadMemoryTarget): number | undefined {
+  if (!ownerThread(input)) return;
+  const policy = stored(input);
+  return policy.contribute === 0 ? undefined : policy.contribution_version;
+}

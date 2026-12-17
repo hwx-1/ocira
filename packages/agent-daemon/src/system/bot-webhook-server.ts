@@ -208,23 +208,27 @@ class BotWebhookServer {
       }
       const eventName = eventNameOf(payload, headers);
       const deliveryId = target ? String(headers["x-github-delivery"] ?? "") : deliveryIdOf(payload, headers);
-      const check = target && checkFromEvent(target, payload);
-      if (target && (!check || !/^[a-zA-Z0-9-]{1,160}$/.test(deliveryId))) {
-        this.send(res, 202, { runId: null, status: "ignored", reason: "不属于当前目标的检查失败" });
+      if (target && !/^[a-zA-Z0-9-]{1,160}$/.test(deliveryId)) {
+        this.send(res, 202, { runId: null, status: "ignored", reason: "无效投递编号" });
         return;
       }
+      // Separate transport replay detection from content identity: a valid retry can
+      // carry a new signature timestamp, but must not change the event or body.
+      const contentHash = createHmac("sha256", automation.webhook_signing_key)
+        .update(JSON.stringify([eventName])).update(bytes).digest("hex");
+      const check = target && checkFromEvent(target, payload);
       // Native events can be redelivered under another ID, including a fresh check run for the same commit.
       const requestHash = check ? checkKey(check) : automation.require_signature
         ? createHmac("sha256", automation.webhook_signing_key).update(`${timestamp}.${rawBody}`).digest("hex")
         : null;
-      if (!webhookMatches(filter, payload, eventName)) {
-        daemonDb.recordBotWebhookDelivery({ automationId: automation.id, deliveryId, status: "ignored" });
-        this.send(res, 202, { runId: null, status: "ignored", reason: "事件不符合过滤条件" });
-        return;
-      }
       const replyToDuplicate = () => {
         const receipt = daemonDb.getBotWebhookReceipt(automation.id, deliveryId, requestHash);
         if (!receipt) return false;
+        if (receipt.delivery_id === deliveryId && (receipt.content_hash
+          ? receipt.content_hash !== contentHash : !!target || !requestHash || receipt.request_hash !== requestHash)) {
+          this.send(res, 409, { runId: null, status: "ignored", reason: "投递编号的内容已变化或缺少可核对的原始指纹" });
+          return true;
+        }
         const existing = receipt.run_id
           ? daemonDb.getBotRun(receipt.run_id)
           : daemonDb.getBotRunByDelivery(automation.id, receipt.delivery_id);
@@ -234,6 +238,15 @@ class BotWebhookServer {
           // its history was pruned. Never redispatch an operation with an unknown outcome.
           this.send(res, 409, { runId: null, status: "ignored", reason: "旧投递缺少运行回执，请人工核对原任务" });
         } else {
+          if (receipt.delivery_id !== deliveryId) {
+            // Remember aliases too: replaying an already-deduped delivery ID
+            // with different content must not create a second operation.
+            if (!daemonDb.recordBotWebhookDelivery({ automationId: automation.id, deliveryId, contentHash,
+                requestHash, runId, status: receipt.status === "ignored" ? "ignored" : "alias" })) {
+              this.send(res, 409, { runId: null, status: "ignored", reason: "投递编号已登记，请核对原事件" });
+              return true;
+            }
+          }
           this.send(res, 200, {
             runId, status: existing?.status ?? (receipt.status === "ignored" ? "ignored" : "duplicate"), duplicate: true
           });
@@ -241,6 +254,15 @@ class BotWebhookServer {
         return true;
       };
       if (replyToDuplicate()) return;
+      if (target && !check) {
+        this.send(res, 202, { runId: null, status: "ignored", reason: "不属于当前目标的检查失败" });
+        return;
+      }
+      if (!webhookMatches(filter, payload, eventName)) {
+        daemonDb.recordBotWebhookDelivery({ automationId: automation.id, deliveryId, contentHash, status: "ignored" });
+        this.send(res, 202, { runId: null, status: "ignored", reason: "事件不符合过滤条件" });
+        return;
+      }
       if (check) {
         if (!await checkIsCurrent(check)) {
           this.send(res, 202, { runId: null, status: "ignored", reason: "已过期的 PR 或检查结果" });
@@ -276,7 +298,7 @@ class BotWebhookServer {
           automationId: automation.id,
           source: "webhook",
           deliveryId,
-          requestHash,
+          requestHash, contentHash,
           eventName,
           gitHubCheck: check,
           externalEvent: buildExternalEventBlock({

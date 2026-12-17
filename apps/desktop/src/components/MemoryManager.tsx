@@ -1,12 +1,18 @@
 import React, { useMemo, useRef, useState } from "react";
-import { Pencil, Pin, PinOff, Plus, RefreshCw, Search, Trash2 } from "lucide-react";
+import { Pencil, Pin, PinOff, Plus, RefreshCw, Search, Trash2, TriangleAlert } from "lucide-react";
+import { MEMORY_SUMMARY_LABELS } from "@myagent/protocol-sdk";
 import {
-  filterMemories, MEMORY_CONTENT_LIMIT, memoryOwner, memorySource,
+  activeConflict, filterMemories, MEMORY_CONTENT_LIMIT, memoryOwner, memorySource,
   type ManagedMemory, type MemoryPatch, type MemoryScopeFilter, type MemorySourceFilter
 } from "../lib/memory-manager";
 import type { BotInfo, ProjectInfo } from "../lib/workspace-types";
 import { useI18n } from "../lib/i18n";
+import { ProjectGuidanceControls } from "./ProjectGuidanceControls";
 import { Button, Note, Select, TextArea } from "./settings/primitives";
+import { projectEvidence } from "../lib/memory-evidence";
+import { MemoryEvidenceDetails } from "./MemoryEvidenceDetails";
+import { MemoryCandidateReview } from "./MemoryCandidateReview";
+import { MemorySummarySettings } from "./MemorySummarySettings";
 
 export interface MemoryManagerProps {
   memories: readonly ManagedMemory[];
@@ -26,11 +32,12 @@ const PAGE_SIZE = 30;
 const ICON_BUTTON = "oc-button oc-button--icon size-7 shrink-0 disabled:opacity-50";
 
 export function MemoryManager({ memories, projects, bots, connected, ready, loadError, onRefresh, onAdd, onUpdate, onDelete, allowClear }: MemoryManagerProps) {
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
   const [query, setQuery] = useState("");
   const [scope, setScope] = useState<MemoryScopeFilter>("all");
   const [source, setSource] = useState<MemorySourceFilter>("all");
   const [pinned, setPinned] = useState(false);
+  const [conflictsOnly, setConflictsOnly] = useState(false);
   const [limit, setLimit] = useState(PAGE_SIZE);
   const [add, setAdd] = useState<{
     content: string; scope: ManagedMemory["scope"]; projectPath: string; botId: string;
@@ -47,8 +54,11 @@ export function MemoryManager({ memories, projects, bots, connected, ready, load
     projects: new Map(projects.map(project => [project.path, project.name])),
     bots: new Map(bots.map(bot => [bot.id, bot.name]))
   }), [projects, bots]);
-  const filtered = useMemo(() => filterMemories(memories, { query, scope, source, pinned }, owners),
-    [memories, query, scope, source, pinned, owners]);
+  const conflicts = useMemo(() => connected && ready && !loadError ? memories.filter(activeConflict) : [],
+    [memories, connected, ready, loadError]);
+  const showConflicts = conflictsOnly && conflicts.length > 0;
+  const filtered = useMemo(() => filterMemories(showConflicts ? conflicts : memories, { query, scope, source, pinned }, owners),
+    [memories, conflicts, showConflicts, query, scope, source, pinned, owners]);
   const canMutate = connected && ready && busy === null;
   const message = error ?? loadError;
   const hasPin = memories.some(memory => typeof memory.pinned === "boolean");
@@ -62,6 +72,9 @@ export function MemoryManager({ memories, projects, bots, connected, ready, load
   const scopeLabel = (value: ManagedMemory["scope"]) => t(`personalization.scope.${value}`);
   const sourceLabel = (value: Exclude<MemorySourceFilter, "all">) => t(`memory.source.${value}`);
   const goFirst = () => setLimit(PAGE_SIZE);
+  const resetFilters = (onlyConflicts: boolean) => {
+    setQuery(""); setScope("all"); setSource("all"); setPinned(false); setConflictsOnly(onlyConflicts); goFirst();
+  };
 
   async function perform(key: string, action: () => Promise<void>) {
     if (!connected || running.current) return;
@@ -110,8 +123,22 @@ export function MemoryManager({ memories, projects, bots, connected, ready, load
 
   return (
     <section aria-label={t("personalization.memories")} className="flex min-w-0 flex-col gap-2" data-memory-manager>
+      <ProjectGuidanceControls projects={projects} connected={connected} />
       <p className="m-0 text-xs leading-relaxed text-fg-muted">{t("memory.scopeHelp")}</p>
+      <MemoryCandidateReview connected={connected} projects={projects} onMemorySaved={onRefresh}
+        memories={ready && !loadError ? memories : []} />
+      {connected && projects.length > 0 && <MemorySummarySettings projects={projects} />}
       {!connected && <Note>{t("memory.offline")}</Note>}
+      {conflicts.length > 0 && <div data-memory-conflict-notice className="flex flex-wrap items-start gap-2 rounded-lg bg-amber-bg px-2.5 py-2 text-xs leading-relaxed">
+        <TriangleAlert size={14} className="mt-0.5 text-amber" aria-hidden />
+        <div className="min-w-0 flex-1 basis-52">
+          <span className="font-medium text-amber">{t("memory.conflict.count", { count: conflicts.length })}</span>
+          <p className="m-0">{t("memory.conflict.help")}</p>
+        </div>
+        <Button onClick={() => resetFilters(!showConflicts)}>
+          {t(showConflicts ? "memory.conflict.showAll" : "memory.conflict.filter")}
+        </Button>
+      </div>}
       <div className="flex flex-wrap gap-1.5">
         <label className="oc-field flex min-w-40 flex-1 items-center gap-2 px-2.5">
           <Search size={14} className="shrink-0 text-fg-faint" aria-hidden />
@@ -163,37 +190,47 @@ export function MemoryManager({ memories, projects, bots, connected, ready, load
             onClick={() => void perform("add", async () => {
               await onAdd(add.content.trim(), add.scope, add.scope === "project" ? add.projectPath : undefined,
                 add.scope === "bot" ? add.botId : undefined);
-              setAdd(null); setQuery(""); setScope("all"); setSource("all"); setPinned(false); goFirst();
+              setAdd(null); resetFilters(false);
               setStatus(t("memory.saved"));
             })}>{t("common.save")}</Button>
         </div>
+        {add.scope === "project" && <Note>{t("memory.projectRuleHelp")}</Note>}
       </div>}
       {message && <p className="m-0 break-words text-xs text-red" role="alert">{message}</p>}
       {status && <p className="m-0 text-xs text-green" role="status">{status}</p>}
       {ready && filtered.length === 0 && <Note>{t(memories.length === 0 ? "memory.empty" : "memory.noResults")}</Note>}
       <ul className="m-0 list-none p-0">
         {filtered.slice(0, limit).map(memory => {
-          const editing = edit?.id === memory.id;
+          const evidence = connected && ready && !loadError && memory.scope === "project" && memory.projectPath && memory.botId === null
+            ? projectEvidence(memory.provenance) : undefined;
+          const topic = evidence?.conflict?.topic;
+          const superseded = Boolean(evidence?.supersededAt);
+          const editing = !superseded && edit?.id === memory.id;
           const owner = memoryOwner(memory, owners);
           const origin = memory.sourceTaskId ? t("memory.sourceTask", { id: memory.sourceTaskId })
             : memory.sourceSessionId ? t("memory.sourceSession", { id: memory.sourceSessionId }) : "";
           const pinLabel = t(memory.pinned ? "memory.unpin" : "memory.pin");
           return (
             <li key={memory.id} data-memory-scope={memory.scope} data-memory-source={memorySource(memory)}
-              className="grid min-w-0 gap-1 rounded-lg px-2.5 py-2.5 hover:bg-subtle">
+              className="grid min-w-0 grid-cols-1 gap-1 rounded-lg px-2.5 py-2.5 hover:bg-subtle">
               <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-[11px] text-fg-muted">
                 <span className="font-semibold">{scopeLabel(memory.scope)}</span>
                 {owner && <span className="max-w-[18rem] truncate" title={memory.projectPath ?? owner}>{owner}</span>}
                 <span className="rounded-md bg-active px-1.5 py-0.5">{sourceLabel(memorySource(memory))}</span>
+                {topic && <span data-memory-conflict className="rounded-md bg-amber-bg px-1.5 py-0.5 font-medium text-amber">
+                  {t("memory.conflict.paused", { topic: lang === "en" ? MEMORY_SUMMARY_LABELS[topic] ?? topic : topic })}
+                </span>}
+                {superseded && <span data-memory-superseded className="rounded-md bg-subtle px-1.5 py-0.5 font-medium"
+                  title={t("memory.proof.inactive")}>{t("memory.proof.superseded")}</span>}
                 {memory.pinned === true && <span className="flex items-center gap-1 text-blue"><Pin size={10} aria-hidden />{t("memory.pinned")}</span>}
                 <span className="flex-1" />
-                {typeof memory.pinned === "boolean" && <button type="button" title={pinLabel} aria-label={pinLabel}
+                {!superseded && typeof memory.pinned === "boolean" && <button type="button" title={pinLabel} aria-label={pinLabel}
                   aria-pressed={memory.pinned} className={ICON_BUTTON} disabled={!canMutate}
                   onClick={() => void perform(memory.id, async () => {
                     await onUpdate(memory.id, { pinned: !memory.pinned });
                     setStatus(t(memory.pinned ? "memory.unpinned" : "memory.pinned"));
                   })}>{memory.pinned ? <PinOff size={13} /> : <Pin size={13} />}</button>}
-                {!editing && <button type="button" title={t("memory.edit")} aria-label={t("memory.edit")}
+                {!superseded && !editing && <button type="button" title={t("memory.edit")} aria-label={t("memory.edit")}
                   className={ICON_BUTTON} disabled={!canMutate}
                   onClick={() => { setAdd(null); setDeleting(null); setEdit({ id: memory.id, content: memory.content }); }}>
                   <Pencil size={13} />
@@ -206,6 +243,7 @@ export function MemoryManager({ memories, projects, bots, connected, ready, load
                 <>
                   <TextArea aria-label={t("memory.edit")} rows={3} value={edit.content} autoFocus disabled={!canMutate}
                     onChange={event => setEdit({ ...edit, content: event.target.value })} />
+                  {topic && <Note>{t("memory.conflict.edited")}</Note>}
                   <div className="flex items-center justify-end gap-2">
                     <span className={`mr-auto text-xs tabular-nums ${lengthOf(edit.content) > MEMORY_CONTENT_LIMIT ? "text-red" : "text-fg-muted"}`}>
                       {lengthOf(edit.content)}/{MEMORY_CONTENT_LIMIT}
@@ -218,8 +256,9 @@ export function MemoryManager({ memories, projects, bots, connected, ready, load
                       })}>{t("common.save")}</Button>
                   </div>
                 </>
-              ) : <p className="m-0 whitespace-pre-wrap break-words text-[13px] leading-relaxed text-fg">{memory.content}</p>}
-              {origin && <span className="break-all text-[10.5px] text-fg-muted">{origin}</span>}
+              ) : <p className="m-0 whitespace-pre-wrap text-[13px] leading-relaxed text-fg [overflow-wrap:anywhere]">{memory.content}</p>}
+              {evidence && <MemoryEvidenceDetails evidence={evidence} />}
+              {!evidence?.sources && origin && <span className="break-all text-[10.5px] text-fg-muted">{origin}</span>}
               {deleting === memory.id && <div className="flex flex-wrap items-center justify-end gap-2" onKeyDown={event => {
                 if (event.key === "Escape") { event.stopPropagation(); setDeleting(null); }
               }}>

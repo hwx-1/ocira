@@ -65,6 +65,7 @@ jobs:
         run: pnpm build:sidecar
 
       - name: Build Tauri Installer (.dmg & -setup.exe)
+        id: tauri
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -78,6 +79,14 @@ jobs:
           releaseDraft: true
           prerelease: false
           args: ${{ matrix.args }}
+
+      - name: Exercise installed Windows app, sidecar and crash recovery
+        if: runner.os == 'Windows'
+        timeout-minutes: 10
+        shell: pwsh
+        env:
+          TAURI_ARTIFACT_PATHS: ${{ steps.tauri.outputs.artifactPaths }}
+        run: ./scripts/diagnostics/windows-installer-smoke.ps1
 
   publish-release:
     # 各版本可并行构建。仅串行发布，避免较早的版本晚完工时覆盖客户端的 Latest。

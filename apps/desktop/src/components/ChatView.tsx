@@ -57,6 +57,7 @@ import { clearDraft, loadDraft, saveDraft } from "../lib/draft-store";
 import { COMPOSER_ATTACHMENT_ACCEPT, COMPOSER_ATTACHMENT_HINT, COMPOSER_ATTACHMENT_LABEL, MAX_COMPOSER_ATTACHMENTS,
   isImageAttachment, prepareComposerFiles, type ComposerAttachment } from "../lib/document-attachments";
 import { DocumentCards, DocumentDraftChip } from "./thread/DocumentCards";
+import { ThreadMemoryControls } from "./ThreadMemoryControls";
 
 const EMPTY_FILES: ComposerAttachment[] = [];
 
@@ -465,6 +466,8 @@ export function ChatView({ chat, teamRequest, onTeamRequestHandled, agentProfile
   const viewingCloudId = cloud.selectedId;
   const viewingCloud = viewingCloudId ? cloud.allItems.find((item) => item.id === viewingCloudId) : null;
   const showingCloud = Boolean(viewingCloudId);
+  const memoryControl = !showingCloud && visible && chat.activeId
+    ? <ThreadMemoryControls target={{ kind: "chat", id: chat.activeId }} disabled={disabled} /> : null;
   const agentMode = Boolean(!bot && !showingCloud && agentProfiles);
   const address = agentMode ? parseAgentAddress(draft, bots) : null;
   const targeted = agentMode && Boolean(agentId || address);
@@ -1092,11 +1095,12 @@ export function ChatView({ chat, teamRequest, onTeamRequestHandled, agentProfile
             >
               <PanelRight size={14} />
             </button>
+            {memoryControl}
             {toolbar}
           </header>
         )}
-        {!bot && toolbar && (
-          <header className="flex h-[48px] shrink-0 items-center justify-end gap-2 px-3.5">{toolbar}</header>
+        {!bot && (toolbar || memoryControl) && (
+          <header className="flex h-[48px] shrink-0 items-center justify-end gap-2 px-3.5">{memoryControl}{toolbar}</header>
         )}
         <div className="relative flex min-h-0 flex-1 flex-col">
         <div className={`${chatScrollColumn(dockOpen)} flex min-h-0 flex-1 flex-col gap-3.5 overflow-y-auto px-5 pt-6 pb-3`} ref={scrollRef}>

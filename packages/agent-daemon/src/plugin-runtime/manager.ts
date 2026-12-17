@@ -3,7 +3,8 @@ import path from "node:path";
 import type { CoreTool } from "ai";
 import type { PluginRecordView, PluginRuntimeState } from "@myagent/protocol-sdk/plugin-kernel";
 import { daemonDb } from "../db/sqlite.js";
-import { listEnabledSkills, buildPinnedSkillContext, buildSkillIndex, readSkill, readSkillResource, type SkillDefinition } from "../skills/catalog.js";
+import { listEnabledSkills, buildSkillSources, visibleSkillRecord, skillPage, readSkill, readSkillResource, type SkillDefinition } from "../skills/catalog.js";
+import { fitContextSources } from "../model-pool/context-sources.js";
 import { McpManager } from "../mcp/registry.js";
 import { providerRegistry } from "../model-provider-runtime/global.js";
 import { dshRuntime } from "../dsh/runtime.js";
@@ -319,14 +320,15 @@ export class PluginRuntimeManager {
     return records.map((record) => this.decorate(record));
   }
 
+  public skillSources(projectPath?: string, records = daemonDb.pluginRegistry.list()) {
+    return buildSkillSources(listEnabledSkills(records.filter(record => visibleSkillRecord(record, projectPath))));
+  }
+
   public skillPrompt(records = daemonDb.pluginRegistry.list()): string {
-    const skills = listEnabledSkills(records);
-    const index = buildSkillIndex(skills);
-    const pinned = buildPinnedSkillContext(skills);
-    const skipped = pinned.skipped.length
-      ? `\n【固定 Skill 未注入】${pinned.skipped.map((s) => `${s.name}: ${s.reason}`).join("；")}`
-      : "";
-    return [index, pinned.text, skipped].filter(Boolean).join("\n\n");
+    const sources = this.skillSources(undefined, records);
+    return sources.length ? fitContextSources({
+      sources, system: "", window: 8192, messages: [], tools: []
+    }).system : "";
   }
 
   public readSkill(pluginId: string, name: string): { content: string; path: string } {
@@ -375,41 +377,51 @@ export class PluginRuntimeManager {
   }
 
   /** Skill 读取工具本身是内置插件工具；任何任务都可调用，但只能读已启用项。 */
-  public skillTools(taskId: string): Record<string, CoreTool> {
+  public skillTools(taskId: string, projectPath?: string): Record<string, CoreTool> {
+    const check = (pluginId: string, name: string) => {
+      const record = daemonDb.pluginRegistry.get(pluginId);
+      if (!record || !visibleSkillRecord(record, projectPath)) {
+        const error = new Error("当前任务无权读取此 Skill");
+        this.auditSkillDenial(pluginId, name, error);
+        throw error;
+      }
+    };
     // 使用动态注册表统一转换，避免每个执行入口各写一套 schema。
     const registry = new DynamicToolRegistry();
     registry.register({
       id: "skill:host:read",
       name: "skill.read",
-      description: "读取一个已启用 Skill 的完整 SKILL.md。参数：pluginId、name。",
+      description: "分页读取已启用 Skill。用返回的 nextOffset 续读，null 表示结束；不可擅自运行脚本。",
       inputSchema: jsonSchemaToZod({
         type: "object",
-        properties: { pluginId: { type: "string" }, name: { type: "string" } },
+        properties: { pluginId: { type: "string" }, name: { type: "string" }, offset: { type: "integer" } },
         required: ["pluginId", "name"]
       }),
       source: "skill",
       pluginId: "host",
       execute: async (args, context) => {
-        const input = args as { pluginId: string; name: string };
+        const input = args as { pluginId: string; name: string; offset?: number };
+        check(input.pluginId, input.name);
         this.recordDynamicToolCall(context.taskId, "skill.read");
-        return this.readSkill(String(input.pluginId), String(input.name));
+        return skillPage(this.readSkill(String(input.pluginId), String(input.name)), input.offset);
       }
     });
     registry.register({
       id: "skill:host:readResource",
       name: "skill.readResource",
-      description: "读取已启用 Skill 包内的参考文本资源；resource 必须是包内相对路径。",
+      description: "分页读取 Skill 包内参考文本；resource 为包内相对路径，使用 nextOffset 续读。",
       inputSchema: jsonSchemaToZod({
         type: "object",
-        properties: { pluginId: { type: "string" }, name: { type: "string" }, resource: { type: "string" } },
+        properties: { pluginId: { type: "string" }, name: { type: "string" }, resource: { type: "string" }, offset: { type: "integer" } },
         required: ["pluginId", "name", "resource"]
       }),
       source: "skill",
       pluginId: "host",
       execute: async (args, context) => {
-        const input = args as { pluginId: string; name: string; resource: string };
+        const input = args as { pluginId: string; name: string; resource: string; offset?: number };
+        check(input.pluginId, input.name);
         this.recordDynamicToolCall(context.taskId, "skill.readResource");
-        return this.readSkillResource(String(input.pluginId), String(input.name), String(input.resource));
+        return skillPage(this.readSkillResource(String(input.pluginId), String(input.name), String(input.resource)), input.offset);
       }
     });
     return registry.toCoreTools(taskId);

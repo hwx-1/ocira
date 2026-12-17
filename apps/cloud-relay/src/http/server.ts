@@ -363,36 +363,46 @@ export function createHttpServer(
     }),
     route("GET", "/v1/chat/memories", async (ctx) => {
       const userId = await requireUser(ctx);
-      sendJson(ctx.res, 200, {
-        memories: await chat.listMemories(userId),
-        memoryEnabled: await chat.isMemoryEnabled(userId)
-      });
+      ctx.res.setHeader("Cache-Control", "private, no-store");
+      sendJson(ctx.res, 200, await chat.memory.list(userId));
     }),
     route("DELETE", "/v1/chat/memories/:id", async (ctx) => {
       const userId = await requireUser(ctx);
-      const deleted = await chat.deleteMemory(userId, ctx.params.id);
+      const deleted = await chat.memory.remove(userId, { id: ctx.params.id });
       if (!deleted) throw new CloudApiError(-32602, 404, "记忆不存在或已删除");
       sendJson(ctx.res, 200, { deleted: true });
     }),
     route("DELETE", "/v1/chat/memories", async (ctx) => {
-      const userId = await requireUser(ctx);
-      await chat.clearMemories(userId);
+      await chat.memory.remove(await requireUser(ctx), "memories");
       sendJson(ctx.res, 200, { cleared: true });
     }),
     route("GET", "/v1/chat/prefs", async (ctx) => {
       const userId = await requireUser(ctx);
-      sendJson(ctx.res, 200, { memoryEnabled: await chat.isMemoryEnabled(userId) });
+      ctx.res.setHeader("Cache-Control", "private, no-store");
+      sendJson(ctx.res, 200, await chat.memory.getPreferences(userId));
     }),
+    // Preserve the old combined switch. New clients use PATCH so an older
+    // relay cannot silently turn a read-only choice into a write permission.
     route("PUT", "/v1/chat/prefs", async (ctx) => {
       const userId = await requireUser(ctx);
-      const enabled = ctx.body.memoryEnabled;
-      if (typeof enabled !== "boolean") throw new CloudApiError(-32602, 400, "memoryEnabled 必须是布尔值");
-      await chat.setMemoryEnabled(userId, enabled);
-      sendJson(ctx.res, 200, { memoryEnabled: enabled });
+      const enabled = ctx.body?.memoryEnabled;
+      if (typeof enabled !== "boolean" || Object.keys(ctx.body).length !== 1) {
+        throw new CloudApiError(-32602, 400, "旧版接口只接受 memoryEnabled 布尔值");
+      }
+      sendJson(ctx.res, 200, await chat.memory.setPreferences(userId, enabled, enabled));
+    }),
+    route("PATCH", "/v1/chat/prefs", async (ctx) => {
+      const userId = await requireUser(ctx);
+      const { memoryEnabled, memoryAutoGenerate, memoryRevision } = ctx.body ?? {};
+      if (typeof memoryEnabled !== "boolean" || typeof memoryAutoGenerate !== "boolean"
+          || (!memoryEnabled && memoryAutoGenerate) || typeof memoryRevision !== "string"
+          || !/^[0-9]{1,19}$/.test(memoryRevision) || Object.keys(ctx.body).length !== 3) {
+        throw new CloudApiError(-32602, 400, "请提交有效的记忆开关和版本号");
+      }
+      sendJson(ctx.res, 200, await chat.memory.setPreferences(userId, memoryEnabled, memoryAutoGenerate, memoryRevision));
     }),
     route("DELETE", "/v1/chat/data", async (ctx) => {
-      const userId = await requireUser(ctx);
-      await chat.clearAll(userId);
+      await chat.memory.remove(await requireUser(ctx), "all");
       sendJson(ctx.res, 200, { cleared: true });
     }),
 
@@ -607,7 +617,7 @@ export function createHttpServer(
       } else if (err instanceof Error && err.name === "ZodError") {
         sendError(res, 400, -32602, `参数不合法: ${err.message}`);
       } else {
-        console.error("[CloudRelay] HTTP 处理异常:", err);
+        console.error("[CloudRelay] HTTP 处理异常:", err instanceof Error ? err.name : "unknown");
         sendError(res, 500, -32603, "服务内部错误");
       }
     }

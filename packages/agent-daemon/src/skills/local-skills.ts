@@ -4,7 +4,7 @@ import path from "node:path";
 import matter from "gray-matter";
 import type { LocalSkillScope, LocalSkillView } from "@myagent/protocol-sdk";
 import type { PluginRecordView } from "@myagent/protocol-sdk/plugin-kernel";
-import { listEnabledSkills } from "./catalog.js";
+import { listEnabledSkills, visibleSkillRecord } from "./catalog.js";
 
 const MAX_SKILL_BYTES = 1024 * 1024;
 const SCAN_PREFIX_BYTES = 16 * 1024;
@@ -233,6 +233,16 @@ function makeSkillId(spec: SkillRootSpec, name: string): string {
   return `${spec.source}:${slug}`;
 }
 
+// A project or Bot cannot import text from another directory by linking it
+// into its skills tree. Keep user-managed symlink installations compatible.
+function insideScopedSkillRoot(spec: SkillRootSpec, real: string) {
+  if (spec.scope === "user") return true;
+  const root = safeRealpath(spec.scope === "project" ? spec.projectPath! : path.dirname(spec.dir));
+  if (!root) return false;
+  const relative = path.relative(root, real);
+  return !path.isAbsolute(relative) && relative !== ".." && !relative.startsWith(".." + path.sep);
+}
+
 function walkSkillRoot(
   spec: SkillRootSpec,
   dir: string,
@@ -244,7 +254,7 @@ function walkSkillRoot(
 ): void {
   if (depth > MAX_WALK_DEPTH) return;
   const realDir = safeRealpath(dir);
-  if (!realDir || visitedDirs.has(realDir)) return;
+  if (!realDir || visitedDirs.has(realDir) || !insideScopedSkillRoot(spec, realDir)) return;
   let stat: fs.Stats;
   try {
     stat = fs.statSync(realDir);
@@ -266,7 +276,7 @@ function walkSkillRoot(
   if (skillEntry) {
     const filePath = path.join(dir, skillEntry.name);
     const realFile = safeRealpath(filePath);
-    if (realFile && !seenFiles.has(realFile)) {
+    if (realFile && !seenFiles.has(realFile) && insideScopedSkillRoot(spec, realFile)) {
       const meta = parseSkillMetadata(realFile, false);
       if (meta) {
         const nameKey = meta.name.toLowerCase();
@@ -297,7 +307,7 @@ function walkSkillRoot(
       if (entry.name.startsWith(".") || !entry.name.toLowerCase().endsWith(".md")) continue;
       const filePath = path.join(dir, entry.name);
       const realFile = safeRealpath(filePath);
-      if (!realFile || seenFiles.has(realFile)) continue;
+      if (!realFile || seenFiles.has(realFile) || !insideScopedSkillRoot(spec, realFile)) continue;
       const meta = parseSkillMetadata(realFile, true);
       if (!meta) continue;
       const nameKey = meta.name.toLowerCase();
@@ -411,16 +421,17 @@ export function readLocalSkillByIdOrName(
 
 /**
  * 将用户通过 `/` 召唤的 Skill 列表解析为可直接注入系统/任务上下文的规范块。
- * 未找到或读取失败的条目不中断主流程，写入 missing 列表便于诊断。
+ * 预览可返回 missing。模型调用入口应使用 requireSummonedSkillsPrompt，避免半份规范上线。
  */
 export function buildSummonedSkillsPrompt(
   skillIds: string[] | undefined,
-  options: LocalSkillScanOptions = {}
+  options: LocalSkillScanOptions = {},
+  required = false
 ): { prompt: string; resolved: LocalSkillView[]; missing: string[] } {
   const requested = [...new Set((skillIds ?? []).map((item) => item.trim()).filter(Boolean))];
   if (requested.length === 0) return { prompt: "", resolved: [], missing: [] };
 
-  const catalog = scanLocalSkills(options);
+  const catalog = scanLocalSkills(required ? scopedSkillOptions(options) : options);
   const resolved: LocalSkillView[] = [];
   const missing: string[] = [];
   const blocks: string[] = [];
@@ -440,23 +451,23 @@ export function buildSummonedSkillsPrompt(
     }
     if (resolved.some((item) => item.filePath === skill.filePath)) continue;
     try {
-      let body = readLocalSkillContent(skill).trim();
-      if (body.length > MAX_SINGLE_SUMMONED_CHARS) {
-        body = `${body.slice(0, MAX_SINGLE_SUMMONED_CHARS)}\n\n[Skill 正文已按预算截断；如需完整参考文件请直接读取 ${skill.rootDir}]`;
-      }
+      const body = readLocalSkillContent(skill).trim();
       const block = `### Skill: /${skill.name}（来源：${skill.sourceLabel} · 目录：${skill.rootDir}）\n${body}`;
-      if (usedChars + block.length > MAX_SUMMONED_TOTAL_CHARS && blocks.length > 0) {
-        blocks.push(`### Skill: /${skill.name}（超出单轮上下文预算，仅保留路径提示）\n请按需读取文件：${skill.filePath}`);
-      } else {
-        blocks.push(block);
-        usedChars += block.length;
+      if (body.length > MAX_SINGLE_SUMMONED_CHARS || usedChars + block.length > MAX_SUMMONED_TOTAL_CHARS) {
+        if (required) throw new RangeError("显式 Skill 超出长度限制（单项 28000 字符、合计 48000 字符），请缩短正文或分开调用。");
+        missing.push(key);
+        continue;
       }
+      blocks.push(block);
+      usedChars += block.length;
       resolved.push(skill);
-    } catch {
+    } catch (error) {
+      if (required && error instanceof RangeError) throw error;
       missing.push(key);
     }
   }
 
+  if (required && missing.length) throw new Error("显式 Skill 不存在、不可读取或不属于当前项目，请检查后重新选择。");
   if (blocks.length === 0) {
     return { prompt: "", resolved: [], missing };
   }
@@ -467,4 +478,17 @@ export function buildSummonedSkillsPrompt(
     resolved,
     missing
   };
+}
+
+/** A slash selection is a user requirement, not a request to best-effort load
+ * a similarly named skill from another project. */
+export function scopedSkillOptions(options: LocalSkillScanOptions): LocalSkillScanOptions {
+  return {
+    ...options, projectPaths: [],
+    pluginRecords: options.pluginRecords?.filter(record => visibleSkillRecord(record, options.workspacePath))
+  };
+}
+
+export function requireSummonedSkillsPrompt(skillIds: string[] | undefined, options: LocalSkillScanOptions = {}) {
+  return buildSummonedSkillsPrompt(skillIds, options, true);
 }

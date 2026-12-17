@@ -1,3 +1,5 @@
+mod engine_startup;
+
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -27,6 +29,8 @@ const HEALTHY_RESET_SECS: u64 = 15;
 /// 引擎由桌面端自己拉起，走 stdio 传输：请求写 stdin、响应与事件读 stdout，
 /// 全程不监听端口，也不需要单实例端口守卫（引擎侧用 engine.lock 兜底）。
 struct EngineState {
+    // Serialize generation validation + state transitions. Never held over an await.
+    lifecycle: Mutex<()>,
     child: Mutex<Option<CommandChild>>,
     pending: Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>,
     next_id: AtomicU64,
@@ -39,8 +43,10 @@ struct EngineState {
     restart_attempts: AtomicU32,
     /// 当前阶段：starting | restarting | open | failed | closed
     phase: Mutex<String>,
-    /// 最近一次错误（spawn 失败或退出前最后一条 stderr）
+    /// 最近一次固定错误提示（不包含原始 stderr）
     last_error: Mutex<Option<String>>,
+    diagnostic: Mutex<Option<&'static str>>,
+    exit_code: Mutex<Option<i32>>,
     /// 引擎 stderr 与宿主生命周期日志环形缓冲（供离线页「查看引擎日志」展示）
     logs: Mutex<VecDeque<String>>,
 }
@@ -48,6 +54,7 @@ struct EngineState {
 impl Default for EngineState {
     fn default() -> Self {
         Self {
+            lifecycle: Mutex::new(()),
             child: Mutex::new(None),
             pending: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(0),
@@ -57,6 +64,8 @@ impl Default for EngineState {
             restart_attempts: AtomicU32::new(0),
             phase: Mutex::new("starting".to_string()),
             last_error: Mutex::new(None),
+            diagnostic: Mutex::new(None),
+            exit_code: Mutex::new(None),
             logs: Mutex::new(VecDeque::with_capacity(MAX_LOG_LINES)),
         }
     }
@@ -82,12 +91,15 @@ fn set_engine_phase(
     reason: Option<String>,
     attempt: Option<u32>,
     code: Option<i32>,
+    diagnostic: Option<&'static str>,
 ) {
     let state = app.state::<EngineState>();
     *state.phase.lock().unwrap() = phase.to_string();
+    *state.diagnostic.lock().unwrap() = diagnostic;
+    *state.exit_code.lock().unwrap() = code;
     if let Some(ref msg) = reason {
         *state.last_error.lock().unwrap() = Some(msg.clone());
-    } else if phase == "open" {
+    } else if phase == "open" || phase == "starting" {
         *state.last_error.lock().unwrap() = None;
     }
     let payload = json!({
@@ -95,6 +107,7 @@ fn set_engine_phase(
         "attempt": attempt.unwrap_or_else(|| state.restart_attempts.load(Ordering::SeqCst)),
         "maxAttempts": MAX_AUTO_RESTARTS,
         "code": code,
+        "diagnostic": diagnostic,
         "reason": state.last_error.lock().unwrap().clone(),
     });
     let _ = app.emit("daemon-state", payload);
@@ -113,7 +126,7 @@ fn reject_all_pending(app: &AppHandle, reason: &str) {
     }
 }
 
-/// 内部 JSON-RPC 调用（供宿主就绪探测使用）
+/// Shared JSON-RPC transport for native invocations and the readiness probe.
 async fn call_engine_rpc(
     app: &AppHandle,
     method: &str,
@@ -121,6 +134,10 @@ async fn call_engine_rpc(
     timeout: Duration,
 ) -> Result<Value, String> {
     let state = app.state::<EngineState>();
+    let generation = state.generation.load(Ordering::SeqCst);
+    if method != "system.ping" && !*state.alive.lock().unwrap() {
+        return Err("本机引擎尚未就绪，本次请求未发送".to_string());
+    }
     let id = state.next_id.fetch_add(1, Ordering::SeqCst) + 1;
     let payload = json!({
         "jsonrpc": "2.0",
@@ -133,6 +150,10 @@ async fn call_engine_rpc(
     state.pending.lock().unwrap().insert(id, tx);
     {
         let mut guard = state.child.lock().unwrap();
+        if state.generation.load(Ordering::SeqCst) != generation {
+            state.pending.lock().unwrap().remove(&id);
+            return Err("引擎已重新启动，本次请求未发送".to_string());
+        }
         let Some(child) = guard.as_mut() else {
             state.pending.lock().unwrap().remove(&id);
             return Err("本机引擎未运行".to_string());
@@ -156,33 +177,47 @@ async fn call_engine_rpc(
 /// 启动后做一次 system.ping 握手作为真实就绪信号，替代前端盲等定时器。
 fn spawn_ready_probe(app: AppHandle, gen: u64) {
     tauri::async_runtime::spawn(async move {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(READY_PROBE_TIMEOUT_SECS);
+        let started = tokio::time::Instant::now();
+        let deadline = started + Duration::from_secs(READY_PROBE_TIMEOUT_SECS);
+        push_engine_log(&app, "[host] stage=host.ping phase=begin timeoutMs=25000");
+        let mut invalid_reply = false;
         while tokio::time::Instant::now() < deadline {
             let state = app.state::<EngineState>();
             if state.generation.load(Ordering::SeqCst) != gen
                 || state.shutting_down.load(Ordering::SeqCst)
+                || state.child.lock().unwrap().is_none()
             {
                 return;
             }
-            match call_engine_rpc(&app, "system.ping", json!({}), Duration::from_secs(2)).await {
-                Ok(_) => {
-                    if state.generation.load(Ordering::SeqCst) != gen {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match call_engine_rpc(&app, "system.ping", json!({}), remaining.min(Duration::from_secs(2))).await {
+                Ok(value) if value.get("status").and_then(Value::as_str) == Some("alive") => {
+                    let _guard = state.lifecycle.lock().unwrap();
+                    if state.generation.load(Ordering::SeqCst) != gen
+                        || state.shutting_down.load(Ordering::SeqCst)
+                        || state.child.lock().unwrap().is_none()
+                    {
                         return;
                     }
                     set_alive(&app, true);
-                    push_engine_log(&app, "[host] 引擎就绪握手通过 (system.ping)");
-                    set_engine_phase(&app, "open", None, None, None);
+                    push_engine_log(&app, format!("[host] stage=host.ping phase=ok elapsedMs={}", started.elapsed().as_millis()));
+                    set_engine_phase(&app, "open", None, None, None, None);
 
                     // 稳定运行 15 秒后重置连续重启计数，避免数小时后偶发崩溃直接熔断
                     let stable_app = app.clone();
                     tauri::async_runtime::spawn(async move {
                         tokio::time::sleep(Duration::from_secs(HEALTHY_RESET_SECS)).await;
                         let s = stable_app.state::<EngineState>();
+                        let _guard = s.lifecycle.lock().unwrap();
                         if s.generation.load(Ordering::SeqCst) == gen && *s.alive.lock().unwrap() {
                             s.restart_attempts.store(0, Ordering::SeqCst);
                         }
                     });
                     return;
+                }
+                Ok(_) => {
+                    invalid_reply = true;
+                    break;
                 }
                 Err(_) => {
                     tokio::time::sleep(Duration::from_millis(250)).await;
@@ -191,10 +226,19 @@ fn spawn_ready_probe(app: AppHandle, gen: u64) {
         }
 
         let state = app.state::<EngineState>();
-        if state.generation.load(Ordering::SeqCst) == gen && !*state.alive.lock().unwrap() {
-            let msg = "引擎启动超过 25 秒仍未响应就绪握手".to_string();
-            push_engine_log(&app, format!("[host] {msg}"));
-            set_engine_phase(&app, "failed", Some(msg), None, None);
+        let _guard = state.lifecycle.lock().unwrap();
+        if state.generation.load(Ordering::SeqCst) == gen
+            && !state.shutting_down.load(Ordering::SeqCst)
+            && state.child.lock().unwrap().is_some()
+            && !*state.alive.lock().unwrap()
+        {
+            let (msg, diagnostic) = if invalid_reply {
+                ("引擎就绪握手返回不兼容的响应", "handshake_invalid")
+            } else {
+                ("引擎启动超过 25 秒仍未响应就绪握手", "handshake_timeout")
+            };
+            push_engine_log(&app, format!("[host] stage=host.ping phase=failed category={diagnostic} elapsedMs={}", started.elapsed().as_millis()));
+            set_engine_phase(&app, "failed", Some(msg.to_string()), None, None, Some(diagnostic));
         }
     });
 }
@@ -207,7 +251,7 @@ fn handle_engine_line(app: &AppHandle, line: &str) {
     }
     let Ok(msg) = serde_json::from_str::<Value>(line) else {
         // 协议外的输出不应出现（stdout 已专用于 RPC），保留日志便于排查
-        eprintln!("[engine:stdout] {line}");
+        push_engine_log(app, "[host] 引擎返回无效的协议帧");
         return;
     };
 
@@ -241,6 +285,14 @@ fn handle_engine_line(app: &AppHandle, line: &str) {
 
 /// 拉起引擎子进程（stdio 传输），接通事件循环、就绪握手与崩溃自动重启。
 fn spawn_engine(app: &AppHandle) -> Result<(), String> {
+    let state = app.state::<EngineState>();
+    let _guard = state.lifecycle.lock().unwrap();
+    spawn_engine_locked(app)
+}
+
+fn spawn_engine_locked(app: &AppHandle) -> Result<(), String> {
+    let started = std::time::Instant::now();
+    push_engine_log(app, "[host] stage=host.spawn phase=begin");
     let gen = {
         let state = app.state::<EngineState>();
         state.generation.fetch_add(1, Ordering::SeqCst) + 1
@@ -248,15 +300,23 @@ fn spawn_engine(app: &AppHandle) -> Result<(), String> {
     let attempt = app.state::<EngineState>().restart_attempts.load(Ordering::SeqCst);
     let starting_phase = if attempt > 0 { "restarting" } else { "starting" };
     set_alive(app, false);
-    set_engine_phase(app, starting_phase, None, Some(attempt), None);
+    let (previous_exit, previous_diagnostic) = {
+        let state = app.state::<EngineState>();
+        let code = *state.exit_code.lock().unwrap();
+        let diagnostic = *state.diagnostic.lock().unwrap();
+        (code, diagnostic)
+    };
+    set_engine_phase(app, starting_phase, None, Some(attempt),
+        if attempt > 0 { previous_exit } else { None },
+        if attempt > 0 { previous_diagnostic } else { None });
 
     let app_version = app.package_info().version.to_string();
     let command = match app.shell().sidecar("agent-daemon") {
         Ok(cmd) => cmd,
-        Err(e) => {
-            let msg = format!("未找到内置引擎: {e}");
-            push_engine_log(app, format!("[host] {msg}"));
-            set_engine_phase(app, "failed", Some(msg.clone()), Some(attempt), None);
+        Err(_) => {
+            let msg = "未找到内置引擎".to_string();
+            push_engine_log(app, format!("[host] stage=host.spawn phase=failed category=sidecar_missing elapsedMs={}", started.elapsed().as_millis()));
+            set_engine_phase(app, "failed", Some(msg.clone()), Some(attempt), None, Some("sidecar_missing"));
             return Err(msg);
         }
     };
@@ -267,14 +327,23 @@ fn spawn_engine(app: &AppHandle) -> Result<(), String> {
     let (mut rx, child) = match command.spawn() {
         Ok(pair) => pair,
         Err(e) => {
-            let msg = format!("引擎拉起失败: {e}");
-            push_engine_log(app, format!("[host] {msg}"));
-            set_engine_phase(app, "failed", Some(msg.clone()), Some(attempt), None);
+            let msg = "引擎拉起失败".to_string();
+            let system_error = e.to_string().to_ascii_lowercase();
+            let denied = system_error.contains("permission denied") || system_error.contains("access is denied")
+                || (cfg!(windows) && system_error.contains("(os error 5)"))
+                || (cfg!(unix) && (system_error.contains("(os error 13)") || system_error.contains("(os error 1)")));
+            let diagnostic = if denied {
+                "spawn_permission"
+            } else {
+                "spawn_failed"
+            };
+            push_engine_log(app, format!("[host] stage=host.spawn phase=failed category={diagnostic} elapsedMs={}", started.elapsed().as_millis()));
+            set_engine_phase(app, "failed", Some(msg.clone()), Some(attempt), None, Some(diagnostic));
             return Err(msg);
         }
     };
 
-    push_engine_log(app, format!("[host] 已拉起引擎子进程 (gen={gen}, attempt={attempt})"));
+    push_engine_log(app, format!("[host] stage=host.spawn phase=ok elapsedMs={} gen={gen} attempt={attempt}", started.elapsed().as_millis()));
     {
         let state = app.state::<EngineState>();
         *state.child.lock().unwrap() = Some(child);
@@ -282,48 +351,49 @@ fn spawn_engine(app: &AppHandle) -> Result<(), String> {
 
     let handle = app.clone();
     tauri::async_runtime::spawn(async move {
-        let mut last_stderr: Option<String> = None;
+        let mut lock_marker = None;
         while let Some(event) = rx.recv().await {
+            let state = handle.state::<EngineState>();
+            let _guard = state.lifecycle.lock().unwrap();
+            if state.generation.load(Ordering::SeqCst) != gen {
+                return;
+            }
             match event {
                 CommandEvent::Stdout(bytes) => {
                     handle_engine_line(&handle, &String::from_utf8_lossy(&bytes));
                 }
                 CommandEvent::Stderr(bytes) => {
-                    let line = String::from_utf8_lossy(&bytes).trim_end().to_string();
-                    if !line.is_empty() {
-                        eprintln!("[engine] {line}");
-                        push_engine_log(&handle, format!("[stderr] {line}"));
-                        last_stderr = Some(line);
+                    for line in String::from_utf8_lossy(&bytes).lines() {
+                        if let Some(safe) = engine_startup::startup_log(line) {
+                            push_engine_log(&handle, format!("[engine] {safe}"));
+                        } else if let Some(marker) = engine_startup::lock_marker(line) {
+                            lock_marker = Some(marker);
+                            push_engine_log(&handle, format!("[engine] {marker}"));
+                        }
                     }
                 }
-                CommandEvent::Error(err) => {
-                    let msg = format!("进程错误: {err}");
-                    eprintln!("[engine] {msg}");
-                    push_engine_log(&handle, format!("[host] {msg}"));
-                    last_stderr = Some(msg);
+                CommandEvent::Error(_) => {
+                    push_engine_log(&handle, "[host] 引擎进程通信错误");
                 }
                 CommandEvent::Terminated(payload) => {
-                    let state = handle.state::<EngineState>();
-                    // 旧实例退出不再干扰已经重新拉起的新实例
-                    if state.generation.load(Ordering::SeqCst) != gen {
-                        return;
-                    }
+                    let was_ready = *state.alive.lock().unwrap();
                     set_alive(&handle, false);
                     *state.child.lock().unwrap() = None;
                     reject_all_pending(&handle, "本机引擎已退出");
-                    let exit_msg = last_stderr.clone().unwrap_or_else(|| {
-                        format!("引擎进程意外退出（exit code={:?}）", payload.code)
-                    });
+                    let exit_msg = format!("引擎进程已退出（exit code={:?}）", payload.code);
+                    let diagnostic = engine_startup::exit_diagnostic(was_ready, payload.code, lock_marker);
                     push_engine_log(&handle, format!("[host] 进程退出: code={:?}", payload.code));
                     eprintln!("[engine] 进程退出: code={:?}", payload.code);
 
                     if state.shutting_down.load(Ordering::SeqCst) {
-                        set_engine_phase(&handle, "closed", None, None, payload.code);
+                        set_engine_phase(&handle, "closed", None, None, payload.code, None);
                         return;
                     }
 
-                    let next_attempt = state.restart_attempts.fetch_add(1, Ordering::SeqCst) + 1;
-                    if next_attempt <= MAX_AUTO_RESTARTS {
+                    let attempts = state.restart_attempts.load(Ordering::SeqCst);
+                    if engine_startup::can_auto_restart(was_ready, state.shutting_down.load(Ordering::SeqCst), attempts, MAX_AUTO_RESTARTS) {
+                        let next_attempt = attempts + 1;
+                        state.restart_attempts.store(next_attempt, Ordering::SeqCst);
                         let backoff_ms = (500u64.saturating_mul(1u64 << (next_attempt - 1))).min(8_000);
                         push_engine_log(
                             &handle,
@@ -331,41 +401,40 @@ fn spawn_engine(app: &AppHandle) -> Result<(), String> {
                                 "[host] 将在 {backoff_ms}ms 后自动重启引擎（第 {next_attempt}/{MAX_AUTO_RESTARTS} 次）"
                             ),
                         );
-                        let locked = exit_msg.contains("ENGINE_LOCKED");
                         set_engine_phase(
                             &handle,
                             "restarting",
                             Some(exit_msg),
                             Some(next_attempt),
                             payload.code,
+                            Some(diagnostic),
                         );
                         let retry_handle = handle.clone();
                         tauri::async_runtime::spawn(async move {
                             tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
                             let s = retry_handle.state::<EngineState>();
+                            let _guard = s.lifecycle.lock().unwrap();
                             if s.generation.load(Ordering::SeqCst) != gen
                                 || s.shutting_down.load(Ordering::SeqCst)
                             {
                                 return;
                             }
-                            if locked {
-                                reclaim_stale_engine_lock(&retry_handle);
-                            }
-                            if let Err(err) = spawn_engine(&retry_handle) {
+                            if let Err(err) = spawn_engine_locked(&retry_handle) {
                                 eprintln!("[engine] 自动重启失败: {err}");
                             }
                         });
                     } else {
                         push_engine_log(
                             &handle,
-                            format!("[host] 连续失败超过 {MAX_AUTO_RESTARTS} 次，已停止自动重启"),
+                            format!("[host] category={diagnostic} 已停止自动重启，等待手动重试"),
                         );
                         set_engine_phase(
                             &handle,
                             "failed",
                             Some(exit_msg),
-                            Some(next_attempt),
+                            Some(attempts),
                             payload.code,
+                            Some(diagnostic),
                         );
                     }
                     return;
@@ -380,6 +449,12 @@ fn spawn_engine(app: &AppHandle) -> Result<(), String> {
 }
 
 fn stop_engine(app: &AppHandle, shutting_down: bool) {
+    let state = app.state::<EngineState>();
+    let _guard = state.lifecycle.lock().unwrap();
+    stop_engine_locked(app, shutting_down);
+}
+
+fn stop_engine_locked(app: &AppHandle, shutting_down: bool) {
     let state = app.state::<EngineState>();
     if shutting_down {
         state.shutting_down.store(true, Ordering::SeqCst);
@@ -396,40 +471,13 @@ fn stop_engine(app: &AppHandle, shutting_down: bool) {
 #[tauri::command]
 async fn daemon_rpc(
     app: AppHandle,
-    state: tauri::State<'_, EngineState>,
     method: String,
     params: Option<Value>,
 ) -> Result<Value, String> {
-    let id = state.next_id.fetch_add(1, Ordering::SeqCst) + 1;
     if std::env::var("MYAGENT_RPC_TRACE").is_ok() {
         eprintln!("[engine:rpc] {method}");
     }
-    let payload = json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "method": method,
-        "params": params.unwrap_or_else(|| json!({}))
-    });
-
-    let (tx, rx) = oneshot::channel();
-    state.pending.lock().unwrap().insert(id, tx);
-    {
-        let mut guard = state.child.lock().unwrap();
-        let child = guard.as_mut().ok_or_else(|| "本机引擎未运行".to_string())?;
-        child
-            .write(format!("{payload}\n").as_bytes())
-            .map_err(|e| format!("写入引擎失败: {e}"))?;
-    }
-
-    match tokio::time::timeout(Duration::from_secs(120), rx).await {
-        Ok(Ok(result)) => result,
-        Ok(Err(_)) => Err("本机引擎连接已断开".to_string()),
-        Err(_) => {
-            state.pending.lock().unwrap().remove(&id);
-            let _ = app.emit("daemon-state", json!({ "state": "timeout" }));
-            Err("引擎响应超时".to_string())
-        }
-    }
+    call_engine_rpc(&app, &method, params.unwrap_or_else(|| json!({})), Duration::from_secs(120)).await
 }
 
 /// 引擎是否在运行（保留向后兼容）
@@ -449,12 +497,15 @@ fn daemon_state(state: tauri::State<'_, EngineState>) -> String {
 /// 引擎详细状态（阶段、自动重启次数、最近一次错误原因）
 #[tauri::command]
 fn daemon_status(state: tauri::State<'_, EngineState>) -> Value {
+    let _guard = state.lifecycle.lock().unwrap();
     json!({
         "state": state.phase.lock().unwrap().clone(),
         "alive": *state.alive.lock().unwrap(),
         "attempt": state.restart_attempts.load(Ordering::SeqCst),
         "maxAttempts": MAX_AUTO_RESTARTS,
         "reason": state.last_error.lock().unwrap().clone(),
+        "code": *state.exit_code.lock().unwrap(),
+        "diagnostic": *state.diagnostic.lock().unwrap(),
     })
 }
 
@@ -468,63 +519,21 @@ fn daemon_logs(state: tauri::State<'_, EngineState>) -> Vec<String> {
 #[tauri::command]
 fn daemon_restart(app: AppHandle) -> Result<(), String> {
     let state = app.state::<EngineState>();
-    state.shutting_down.store(false, Ordering::SeqCst);
+    let _guard = state.lifecycle.lock().unwrap();
+    let phase = state.phase.lock().unwrap().clone();
+    if !engine_startup::can_retry_manually(&phase, state.shutting_down.load(Ordering::SeqCst)) {
+        return Ok(());
+    }
     state.restart_attempts.store(0, Ordering::SeqCst);
-    stop_engine(&app, false);
-    spawn_engine(&app)
+    stop_engine_locked(&app, false);
+    spawn_engine_locked(&app)
 }
 
-/// 清理残留的 engine.lock 与孤儿引擎进程（兼容纯 PID 文本与 JSON 格式）
-fn reclaim_stale_engine_lock(app: &AppHandle) {
-    let Some(home) = dirs::home_dir() else {
-        return;
-    };
-    let lock_file = home.join(".myagent").join("engine.lock");
-    if !lock_file.exists() {
-        return;
-    }
-    if let Ok(raw) = std::fs::read_to_string(&lock_file) {
-        let trimmed = raw.trim();
-        let pid = trimmed
-            .parse::<u64>()
-            .ok()
-            .or_else(|| {
-                serde_json::from_str::<Value>(trimmed)
-                    .ok()
-                    .and_then(|v| v.get("pid").and_then(Value::as_u64))
-            });
-        if let Some(pid) = pid {
-            if pid > 0 && pid != u64::from(std::process::id()) {
-                #[cfg(unix)]
-                {
-                    let _ = std::process::Command::new("kill")
-                        .args(["-TERM", &pid.to_string()])
-                        .status();
-                }
-                #[cfg(windows)]
-                {
-                    let _ = std::process::Command::new("taskkill")
-                        .args(["/PID", &pid.to_string(), "/F"])
-                        .status();
-                }
-                push_engine_log(app, format!("[host] 已清理残留引擎进程 pid={pid}"));
-                std::thread::sleep(Duration::from_millis(120));
-            }
-        }
-    }
-    let _ = std::fs::remove_file(&lock_file);
-    push_engine_log(app, "[host] 已清理残留 engine.lock");
-}
-
-/// 清理残留 lock 文件与旧进程后重新拉起引擎
+/// Keep the legacy command for older frontends, but never trust a PID read
+/// from a writable lock file. Only restart the child this host owns.
 #[tauri::command]
 fn daemon_cleanup(app: AppHandle) -> Result<(), String> {
-    let state = app.state::<EngineState>();
-    state.shutting_down.store(false, Ordering::SeqCst);
-    state.restart_attempts.store(0, Ordering::SeqCst);
-    stop_engine(&app, false);
-    reclaim_stale_engine_lock(&app);
-    spawn_engine(&app)
+    daemon_restart(app)
 }
 
 /// 前端诊断日志出口（webview 控制台在发行版不可见，统一转到终端）
@@ -948,9 +957,8 @@ pub fn run() {
             browser_get_download_dir
         ])
         .setup(|app| {
-            // 1. 启动前自动接管/清理上次异常退出遗留的 engine.lock，再拉起本机引擎（stdio，零端口）
+            // 1. 拉起本机引擎，由守护进程核对本数据目录的单实例锁。
             let app_handle = app.handle().clone();
-            reclaim_stale_engine_lock(&app_handle);
             if let Err(err) = spawn_engine(&app_handle) {
                 println!("[Tauri] {err}");
             }

@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { Check, Loader2, Plus, RefreshCw, RotateCw, Workflow } from "lucide-react";
 import type { CollabApi } from "../hooks/useCollab";
-import { baseName, relativeTime, type ProjectInfo, type RunTaskStatus } from "../lib/workspace-types";
+import { baseName, relativeTime, type ProjectInfo, type RunTaskInfo, type RunTaskStatus } from "../lib/workspace-types";
 
 const STATUS_LABEL: Record<RunTaskStatus, string> = {
   pending: "等待依赖",
@@ -31,6 +31,48 @@ const PRIMARY_BTN =
 const SECONDARY_BTN =
   "oc-button oc-button--compact oc-button--subtle px-3 py-1.5";
 
+const MODES = { ordinary: "普通任务", interface: "接口约定", candidate: "隔离候选", integration: "组合验收" };
+type Mode = keyof typeof MODES;
+const lines = (text: string) => [...new Set(text.split(/\r?\n/).map(s => s.trim()).filter(Boolean))];
+
+export function runContractDraft(mode: Mode, paths: string, commands: string, deps: RunTaskInfo[]) {
+  const checks = lines(commands);
+  const writePaths = lines(paths);
+  if (mode === "ordinary") return {};
+  if (mode === "interface") return { contract: { kind: mode } as const };
+  if (mode === "candidate") {
+    if (deps.length !== 1 || deps[0].contract?.kind !== "interface") return { reason: "请选择一份已确认的接口约定" };
+    if (!writePaths.length || !checks.length) return { reason: "请填入可写路径和至少一条检查命令" };
+    if (writePaths.length > 16 || checks.length > 8) return { reason: "最多 16 个目标、8 项检查" };
+    return { contract: { kind: mode, writePaths, checks } };
+  }
+  if (deps.length < 2 || deps.length > 8 || deps.some(t => t.contract?.kind !== "candidate")) {
+    return { reason: "请选择 2 到 8 个同一接口下的候选" };
+  }
+  if (new Set(deps.map(t => t.deps[0])).size !== 1) return { reason: "候选需要使用同一份接口约定" };
+  const inherited = [...new Set(deps.flatMap(t => t.contract?.kind === "candidate" ? t.contract.checks : []))];
+  return { contract: { kind: mode, checks }, inherited };
+}
+
+export function RunReceipt({ task }: { task: RunTaskInfo }) {
+  const { contract, evidence } = task;
+  if (!contract || contract.kind === "interface") return null;
+  return <details className="mt-1 text-[11px] text-fg-muted">
+    <summary className="cursor-pointer">
+      {contract.kind === "candidate" ? "交付范围" : "验收清单"} · {evidence?.passedChecks ?? 0}/{contract.checks.length} 项通过
+      {evidence?.commitSha && <code title={evidence.commitSha}> · {evidence.commitSha.slice(0, 10)}</code>}
+      {evidence?.delivery === "applied" ? " · 已应用" :
+        evidence?.delivery === "task_branch" && (contract.kind === "integration" ? " · 待审阅，尚未应用" : " · 仅在任务分支")}
+    </summary>
+    {contract.kind === "candidate" && <p className="m-0 mt-1 break-words">只写入：{contract.writePaths.join("、")}</p>}
+    {evidence && <>
+      <div title={evidence.baseRef}>原始提交：{evidence.baseRef.slice(0, 10)}</div>
+      <div>直接输入：{evidence.inputs.map(i => <code key={i.id} className="mr-2" title={i.version}>{i.id} · {i.version.slice(0, 10)}</code>)}</div>
+    </>}
+    <pre className="m-0 mt-1 whitespace-pre-wrap break-words font-code">{contract.checks.join("\n")}</pre>
+  </details>;
+}
+
 interface RunsPanelProps {
   collab: CollabApi;
   projects: ProjectInfo[];
@@ -41,6 +83,9 @@ export function RunsPanel({ collab, projects }: RunsPanelProps) {
   const [objective, setObjective] = useState("");
   const [projectPath, setProjectPath] = useState(projects[0]?.path ?? "");
   const [spec, setSpec] = useState("");
+  const [mode, setMode] = useState<Mode>("ordinary");
+  const [paths, setPaths] = useState("");
+  const [commands, setCommands] = useState("");
   const [deps, setDeps] = useState<string[]>([]);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -49,11 +94,18 @@ export function RunsPanel({ collab, projects }: RunsPanelProps) {
 
   const run = collab.runDetail?.run ?? null;
   const tasks = collab.runDetail?.tasks ?? [];
+  const choices = tasks.filter(t => mode === "ordinary" ||
+    (mode === "candidate" && t.contract?.kind === "interface" && t.status === "completed") ||
+    (mode === "integration" && t.contract?.kind === "candidate"));
+  const draft = runContractDraft(mode, paths, commands, choices.filter(t => deps.includes(t.id)));
   const doneCount = tasks.filter((task) => task.status === "completed").length;
   const reviewCount = tasks.filter((task) => task.status === "failed" || task.status === "blocked").length;
   useEffect(() => {
     setDeps([]);
     setConfirm(undefined);
+    setMode("ordinary");
+    setCommands("");
+    setPaths("");
     setSpec("");
   }, [run?.id]);
 
@@ -156,39 +208,65 @@ export function RunsPanel({ collab, projects }: RunsPanelProps) {
               </button>
             </div>
 
-            <div className="flex flex-col gap-1.5 bg-subtle px-4 py-2.5">
+            <div className="flex max-h-[52%] shrink-0 flex-col gap-1.5 overflow-auto bg-subtle px-4 py-2.5">
+              <div role="group" aria-label="交付方式" className="flex flex-wrap items-center gap-1">
+                {(Object.keys(MODES) as Mode[]).map(kind =>
+                  <button type="button" key={kind} aria-pressed={mode === kind} disabled={busy !== null}
+                    className={CHIP + (mode === kind ? " bg-active text-fg" : " text-fg-muted hover:bg-hover")}
+                    onClick={() => { setMode(kind); setDeps([]); setPaths(""); setCommands(""); setError(null); }}>
+                    {MODES[kind]}
+                  </button>)}
+              </div>
               <textarea
                 rows={2}
                 className="oc-field w-full resize-none rounded-lg px-2 py-1.5 text-xs leading-[1.6] text-fg"
-                placeholder="新任务指令（可勾选依赖；无依赖立即派发）"
+                aria-label={mode === "interface" ? "负责人确认的接口约定" : "新任务指令"}
+                placeholder={mode === "interface" ? "填写接口、字段、空值与失败示例。确认后作为固定版本，不启动执行者。" :
+                  mode === "integration" ? "填写组合验收标准，例：验证正常、空值和失败输入" : "新任务指令（可勾选依赖；无依赖立即派发）"}
                 value={spec}
                 onChange={(e) => setSpec(e.target.value)}
               />
+              {mode === "candidate" && <textarea rows={2} aria-label="可写范围" className={INPUT} value={paths}
+                onChange={e => setPaths(e.target.value)} placeholder="主项目相对文件或目录，每行一项，例如 src/export" />}
+              {(mode === "candidate" || mode === "integration") && <textarea rows={2} aria-label="验收命令" className={INPUT}
+                value={commands} onChange={e => setCommands(e.target.value)}
+                placeholder={mode === "candidate" ? "检查命令，每行一条，例如 npm test" : "额外检查（可选），将自动重跑所有上游检查"} />}
+              {mode === "integration" && <div className="text-[11px] text-fg-muted">
+                只在临时工作树组合并复验。通过后需另行审阅和应用。
+                {draft.inherited?.length ? <div className="break-words">自动复验：{draft.inherited.join("、")}</div> : null}
+              </div>}
+              {draft.reason && <span className="text-[11px] text-fg-muted" role="status">{draft.reason}</span>}
               <div className="flex flex-wrap items-center gap-1.5">
-                {tasks.map((t) => (
+                {choices.map((t) => (
                   <label key={t.id} className="flex items-center gap-1 rounded-full bg-surface px-2 py-0.5 text-[11px] text-fg-muted">
                     <input
-                      type="checkbox"
+                      type={mode === "candidate" ? "radio" : "checkbox"}
+                      name="run-dependencies"
                       checked={deps.includes(t.id)}
-                      onChange={(e) => setDeps((prev) => (e.target.checked ? [...prev, t.id] : prev.filter((id) => id !== t.id)))}
+                      onChange={(e) => {
+                        const checked = e.target.checked;
+                        setDeps(prev => mode === "candidate" ? [t.id] : checked ? [...prev, t.id] : prev.filter(id => id !== t.id));
+                      }}
                     />
-                    <span className="max-w-[140px] truncate">{t.spec}</span>
+                    <span title={t.spec} className="max-w-[180px] truncate">{mode !== "ordinary" && t.id + " · "}{t.spec}</span>
                   </label>
                 ))}
                 <div className="flex-1" />
                 <button
                   type="button"
                   className={PRIMARY_BTN}
-                  disabled={run.status === "cancelled" || !spec.trim() || busy !== null}
+                  disabled={run.status === "cancelled" || !spec.trim() || !!draft.reason || busy !== null}
                   onClick={() =>
                     void withBusy("task", async () => {
-                      await collab.createRunTask({ runId: run.id, spec: spec.trim(), deps });
+                      await collab.createRunTask({ runId: run.id, spec: spec.trim(), deps, contract: draft.contract });
+                      setPaths("");
+                      setCommands("");
                       setSpec("");
                       setDeps([]);
                     })
                   }
                 >
-                  {busy === "task" ? <Loader2 size={13} className="animate-spin" /> : <Plus size={13} />} 添加任务
+                  {busy === "task" ? <Loader2 size={13} className="animate-spin" /> : <Plus size={13} />} {mode === "interface" ? "确认接口版本" : mode === "integration" ? "创建组合验收" : "添加任务"}
                 </button>
               </div>
             </div>
@@ -200,6 +278,7 @@ export function RunsPanel({ collab, projects }: RunsPanelProps) {
                   <div key={t.id} className="py-2.5">
                     <div className="flex items-center gap-1.5 text-[11px] text-fg-faint">
                       <span>{t.id}</span>
+                      {t.contract && <span>{MODES[t.contract.kind]}</span>}
                       <span className={`${CHIP} ${STATUS_CHIP[t.status]}`}>{STATUS_LABEL[t.status]}</span>
                       {t.attempts > 0 && <span className={CHIP + " bg-active"}>失败 {t.attempts} 次</span>}
                       {t.workerId && (
@@ -208,13 +287,14 @@ export function RunsPanel({ collab, projects }: RunsPanelProps) {
                           className="underline hover:text-fg"
                           onClick={() => void collab.openWorker(t.workerId!)}
                         >
-                          {t.workerId}
+                          {t.contract ? "审阅工作树" : t.workerId}
                         </button>
                       )}
                       <span className="ml-auto">{relativeTime(t.updatedAt)}</span>
                     </div>
                     <div className="mt-1 text-xs leading-[1.6] break-words whitespace-pre-wrap text-fg">{t.spec}</div>
                     {t.deps.length > 0 && <div className="mt-1 text-[11px] text-fg-faint">依赖：{t.deps.join("、")}</div>}
+                    <RunReceipt task={t} />
                     {t.note && <div className="mt-1 text-[11px] text-amber">备注：{t.note}</div>}
                     {t.result && <details className="mt-1 text-[11px] text-fg-muted">
                       <summary className="cursor-pointer">查看交接结果</summary>
@@ -239,10 +319,10 @@ export function RunsPanel({ collab, projects }: RunsPanelProps) {
                             onClick={() => setConfirm({ id: t.id, action: "retry" })}>
                             <RotateCw size={12} /> 重试
                           </button>}
-                          <button type="button" className={SECONDARY_BTN} disabled={busy !== null}
+                          {!t.contract && <button type="button" className={SECONDARY_BTN} disabled={busy !== null}
                             onClick={() => setConfirm({ id: t.id, action: "complete" })}>
                             <Check size={12} /> 人工确认完成
-                          </button>
+                          </button>}
                         </>}
                       </div>
                     )}

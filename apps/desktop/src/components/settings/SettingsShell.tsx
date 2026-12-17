@@ -12,14 +12,6 @@ import { GROUPS, SECTIONS, type SectionId } from "./registry";
 import { findSettings, moveSetting, resolveSettingRoute } from "./settings-navigation";
 import { settingAliases, settingsText } from "./settings-shell-i18n";
 
-export const OPEN_SETTINGS_EVENT = "myagent:open-settings";
-export interface OpenSettingsDetail { section?: SectionId }
-
-/** Workspace is the only owner of this event and its route nonce. */
-export function openSettings(section?: SectionId) {
-  window.dispatchEvent(new CustomEvent<OpenSettingsDetail>(OPEN_SETTINGS_EVENT, { detail: { section } }));
-}
-
 export interface SettingsShellProps {
   connected: boolean;
   memoryManager?: MemoryManagerProps;

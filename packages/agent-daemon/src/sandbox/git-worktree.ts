@@ -340,7 +340,7 @@ export function applicationTarget(root: string) {
   try { mergeHead = git(root, ["rev-parse", "--verify", "MERGE_HEAD"]); } catch { /* no merge */ }
   const index = createHash("sha256").update(git(root, ["ls-files", "--stage", "-z"])).digest("hex");
   const dirty = !!git(root, ["status", "--porcelain", "--untracked-files=normal"]);
-  git(root, ["diff", "--quiet", "--no-ext-diff"]);
+  if (!dirty) git(root, ["diff", "--quiet", "--no-ext-diff"]);
   return { branch, head, index, mergeHead: mergeHead ?? null, dirty };
 }
 
@@ -355,13 +355,13 @@ export interface WorktreeApplyResult {
  * - squash：合并成一个暂存变更（不提交），与原行为一致；
  * - merge：--no-commit --no-ff，保留分支历史但停在暂存态，由用户审查后自行 commit；
  * - rebase：在工作树内把任务分支重放到主工作区 HEAD，主工作区再快进（会在主分支产生提交）。
- * 前置校验主工作区必须干净，冲突时回滚到应用前状态。
+ * 先检查冲突，不以 reset 或 clean 清除可能属于用户的并发改动。
  */
 export function applyWorktreeToWorkspace(
   info: WorktreeInfo,
   commitMessage: string,
   strategy: MergeStrategy = engineSettings.get().git.mergeStrategy,
-  operation?: { id: string; reviewed: WorktreeRevision }
+  operation?: { id: string; reviewed: WorktreeRevision; before?: ReturnType<typeof applicationTarget>; pinned?: string }
 ): WorktreeApplyResult {
   const { repoRoot, worktreePath, branch } = info;
   const dirty = git(repoRoot, ["status", "--porcelain"]);
@@ -375,26 +375,21 @@ export function applyWorktreeToWorkspace(
     return { applied: false, changedFiles: 0, message: "任务没有产生任何代码变更" };
   }
 
-  const rollback = () => {
-    // 应用前已确认工作区干净：冲突回滚只会清除本次合并写入的内容
-    try {
-      git(repoRoot, ["merge", "--abort"]);
-    } catch {
-      /* 没有进行中的合并时 --abort 会报错，忽略 */
-    }
-    try {
-      git(repoRoot, ["reset", "--hard", "HEAD"]);
-      git(repoRoot, ["clean", "-fd"]);
-    } catch {
-      /* 回滚尽力而为 */
+  const target = operation?.before;
+  const assertTarget = () => {
+    if (target && JSON.stringify(applicationTarget(repoRoot)) !== JSON.stringify(target)) {
+      throw new Error("本地分支、暂存区或工作区已变化，未应用。");
     }
   };
+  const source = summary.commitSha ?? git(worktreePath, ["rev-parse", "HEAD"]);
+  if (operation?.pinned && source !== operation.pinned) throw new Error("候选版本已变化，请重新验收");
+  assertTarget();
 
   if (strategy === "rebase") {
     const mainHead = git(repoRoot, ["rev-parse", "HEAD"]);
     try {
       // 任务分支被工作树检出，rebase 必须在工作树内做
-      git(worktreePath, ["rebase", "--onto", mainHead, info.baseRef]);
+      if (!operation?.pinned) git(worktreePath, ["rebase", "--onto", mainHead, info.baseRef]);
     } catch (err) {
       try {
         git(worktreePath, ["rebase", "--abort"]);
@@ -404,7 +399,9 @@ export function applyWorktreeToWorkspace(
       throw new Error(`任务变更与本地代码冲突（rebase），已中止。请手动处理分支 ${branch}。原始错误: ${String(err).slice(0, 300)}`);
     }
     try {
-      git(repoRoot, ["merge", "--ff-only", branch]);
+      const tip = operation?.pinned ?? git(worktreePath, ["rev-parse", "HEAD"]);
+      assertTarget();
+      git(repoRoot, ["merge", "--no-overwrite-ignore", "--ff-only", tip]);
     } catch (err) {
       throw new Error(`rebase 后快进失败，主工作区未改动。原始错误: ${String(err).slice(0, 300)}`);
     }
@@ -416,11 +413,15 @@ export function applyWorktreeToWorkspace(
   }
 
   try {
-    if (strategy === "merge") git(repoRoot, ["merge", "--no-commit", "--no-ff", branch]);
-    else git(repoRoot, ["merge", "--squash", branch]);
+    // A divergent history must merge cleanly in memory before touching the checkout.
+    if (git(repoRoot, ["rev-parse", "HEAD"]) !== info.baseRef) {
+      git(repoRoot, ["merge-tree", "--write-tree", "HEAD", source]);
+    }
+    assertTarget();
+    if (strategy === "merge") git(repoRoot, ["merge", "--no-overwrite-ignore", "--no-commit", "--no-ff", source]);
+    else git(repoRoot, ["merge", "--no-overwrite-ignore", "--squash", source]);
   } catch (err) {
-    rollback();
-    throw new Error(`任务变更与本地代码冲突，已回滚。请手动合并分支 ${branch}。原始错误: ${String(err).slice(0, 300)}`);
+    throw new Error(`应用中止，未强制清理任何文件。请核对工作区和分支 ${branch}。原始错误: ${String(err).slice(0, 300)}`);
   }
   return {
     applied: true,

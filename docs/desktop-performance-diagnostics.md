@@ -74,3 +74,67 @@ node scripts/diagnostics/workspace-snapshot.mjs
 每个场景输出一行 JSON。`calls` 为模拟模型调用次数，`ms` 为各事件距起点的毫秒数，`outcome` 为编排器回调状态，`completedTools` 为完成的工具回执数，`writes` 为样例文件实际写入次数。这些断言只覆盖本地编排器。跨进程重启和 SQLite 落盘需另跑引擎测试。
 
 `--snapshots` 另测 1,000、5,000 和 10,000 个文件，分别输出 5 次耗时和中位数。`workspace-snapshot.mjs` 用当前提交的本地副本核对 5 次指纹一致性。
+
+### 受控执行评测和基线对比
+
+以下命令在仓库根目录、同一台机器、同一版本 Node 24（24.2+）和锁定依赖下运行。输出放在仓库外；不会读用户记忆、请求模型、调用外部编辑器或上传报告。
+
+```sh
+node --test scripts/diagnostics/execution-eval.test.mjs
+node scripts/diagnostics/task-performance.mjs --eval --repeat 3 > /tmp/ocira-before.json
+# 保留相同的评测脚本和环境，只切换待测的执行器版本，再运行一次
+node scripts/diagnostics/task-performance.mjs --eval --repeat 3 > /tmp/ocira-after.json
+node scripts/diagnostics/execution-eval.mjs /tmp/ocira-after.json
+node scripts/diagnostics/execution-eval.mjs /tmp/ocira-before.json /tmp/ocira-after.json
+```
+
+`--eval` 输出单份 JSON，默认 1 轮，最多 10 轮，不能混用单独输出 JSONL 的 `--snapshots`。每轮前 7 项为单节点、直达、短答、图片、三轮工具、并行依赖、文件改写；再检查待澄清、写后断流、自动补交成功和补交耗尽。后两项让模型第一轮仅返回文字，观察真实编排器是否因工作区无变化触发 `delivery_retry`，核对工具回执与文件字节。补交仍无变化时须由工作区核验拒绝；写后断流则**不能**再次执行写入。断言不符直接非零退出，不生成看似完整的报告。
+
+**验收通过和任务完成是两个概念。** 11 项均符合预期时，每轮记录 8 项完成、1 项等待、2 项按设计失败。成功率是完成数除以完成加失败数（8/10），等待和取消另列。恢复率是恢复完成的任务数除以实际触发恢复的任务数（1/2），不是按工具轮次计数。无分母时为 `null`。这些比例由故障注入组合决定，不能代表线上可用性或竞品表现。
+
+- `firstTextMs` 从准备开始到编排器首个正文事件，不是首个推理片段、最终交付或 UI 绘制。`totalMs` 包含准备到完成或拒绝。各场景分别报告样本量、中位数、P95（最近秩，小样本只作排查参考）。
+- `stagesMs` 按墙钟拆成准备（含图片）、规划模型、其余执行前开销（含可能的前置快照）、执行与结果核验（含并行、补交及后置快照）。不重复累加并行节点。失败按问题阶段统计，恢复成功不计入终态失败。
+- 离线时间包含模拟等待；`calls` 是模拟模型调用次数。`usage:null` 表示缺少真实用量，不等于 0 token。供应商计量和估算不混加，不推算真实账单。
+
+#### 可选：导入已获授权的同条件实测数据
+
+单文件命令读取一份报告，双文件按「第二份减第一份」输出分场景差值。仅接收规范化 JSON，不直接读取会话、数据库、厂商日志或命令行历史。下例只说明格式，**不是实测数据**：
+
+```json
+{
+  "schema": "ocira-execution-v1",
+  "kind": "observed",
+  "profile": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "samples": [{
+    "caseId": "short", "outcome": "completed", "issuePhase": null,
+    "recoveryAttempts": 0, "calls": 1, "completedTools": 0, "writes": 0,
+    "totalMs": 150, "firstTextMs": 80, "stagesMs": null,
+    "usage": { "source": "provider", "input": 42, "output": 8 }
+  }]
+}
+```
+
+1. 采集方必须先固定同一项目快照、各场景提示词、模型版本和推理档位、工具/权限、缓存冷热和设备环境。用该实验清单的 SHA-256 小写十六进制值作为 `profile`（不含被比较的产品或执行器版本）。勿使用示例值、密钥、账号、路径或原始提示词。采集方对来源和任务验收负责，指纹匹配不是来源认证。离线指纹由评测脚本、Node 版本、系统和架构自动生成。
+2. `caseId` 取 `single/direct/short/vision/tools/dag/edit/clarify/interrupted/recovered/exhausted`。终态取 `completed/failed/waiting_input/cancelled`。发生失败或尝试恢复必须提供 `issuePhase`，取 `prepare/plan/model/stream/tool/verify/delivery/unknown`，不要复制错误详情。未收到正文、缺少分段测量或缺少完整 token 用量时，对应字段填 `null`；时间为非负整数毫秒，分段之和等于总时间。仅完整的供应商用量填 `provider`，估算填 `estimate`。
+3. 每份最多 256 KiB、256 条样本。只保留白名单字段，忽略传入汇总并重算。禁止离线与实测混比，环境指纹、场景集合或每个场景样本量不一致时拒绝对比。终态分布不同时不计算耗时及 token 差值；部分缺测时不算该项差值；token 只对两边都有完整供应商计量的场景做差。不要把失败变快或少发正文误报为提速。
+
+## 登录前资源预算
+
+登录、引擎诊断和恢复界面先加载，认证后才拉取工作区入口。云端同依赖构建的未压缩入口 JS 为 5,387,971 → 537,875 字节；工作区仍有约 4.85 MB 的独立块，所以这不是总包体降低，也不是原生冷启动时间的实测值。工作区下载失败可只重载 UI，不重启本机引擎。
+
+运行 `pnpm --dir apps/desktop exec vite build --manifest` 后，在根目录执行 `node scripts/diagnostics/desktop-entry-budget.mjs`。它校验工作区不在静态依赖链上，并限制首屏静态 JS 总计不超过 850,000 字节；桌面 CI 的 macOS 槽已接入该检查。实际冷启动仍需要分别记录可交互、引擎可用、认证完成和工作区可交互四个时间点。
+
+## 登录后首个工作区和工具挂载
+
+同一 Linux 工具链、同一生产 Vite 配置下，按 manifest 静态依赖闭包去重统计（不包含 CSS、Worker、压缩或 WebView 开销）：
+
+| 路径 | 上轮候选 | 本轮拆分 |
+|---|---:|---:|
+| 登录与引擎诊断入口 | 537,875 B | 539,752 B |
+| 打开空任务工作区的累计 JS | 5,382,689 B | 1,116,449 B |
+
+编辑器、浏览器、终端、Bot 管理等按工具加载。终端及浏览器独立拆分，单纯打开浏览器不会初始化终端。工具加载失败只影响对应视图。折叠右侧面板保留已经打开的会话；显式关闭标签释放视图与会话，重开时创建新会话。分屏与停靠区仍使用不同会话标识。
+
+`node scripts/diagnostics/desktop-entry-budget.mjs` 核对静态入口及 1.5 MB 工作区预算；`node scripts/diagnostics/desktop-deferred-tools-ui.mjs` 针对本地 Vite 和模拟引擎验证首次打开、20 次折叠/展开、显式关闭和模块加载故障。上述数据不能代替打包 Windows/macOS WebView 上的启动、工具 P95 或内存趋势。
+
+浏览器长回复回放还发现：连接短暂中断时，根组件原先会卸载工作区，导致重连后不再指向原对话。修正后，握手期间工作区隐藏且不可操作，只对同一已认证账号恢复；退出、解锁或不同账号均不保留旧视图。聊天重读已落库历史，不自动重发失联消息。 `node scripts/diagnostics/desktop-long-chat-ui.mjs` 对照正常终态与丢失终态后重连，两条长回复均与模拟数据库的全文一致，且没有重复。

@@ -280,7 +280,12 @@ export function useChat(enabled: boolean, botId?: string, options?: { fixedSessi
     if (!enabled) {
       agentAck.current = null;
       if (pending.current) {
-        if (pending.current.kind === "chat") pending.current.stream.cancel();
+        if (pending.current.kind === "chat") {
+          pending.current.stream.cancel();
+          pending.current.timing.finish("error");
+        }
+        // Uncertain delivery is reconciled by reading history after auth, never by resending.
+        immediateNextRef.current = null;
         pending.current = null;
         setSending(null);
         setMessages((prev) => prev.filter((message) => message.id >= 0));

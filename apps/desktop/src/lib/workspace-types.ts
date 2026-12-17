@@ -683,10 +683,17 @@ export function applyTaskEvent(detail: TaskDetail, ev: Record<string, unknown>):
       const existing = cur.tasks.find((t) => t.id === boardTaskId);
       if (!existing || ["completed", "failed", "cancelled"].includes(existing.status)) break;
       const agentName = String(ev.agentName || existing.claimedByName || agentId);
-      const title = existing?.title ?? boardTaskId;
+      const title = existing.title;
+      // A queued dependency may fail with an assignee but without a claim. It does
+      // not release the unrelated job that the assignee is actually running.
+      const claimant = existing.claimedByAgentId;
+      const releaseAgent = claimant && agentId === claimant && !cur.tasks.some(t =>
+        t.id !== boardTaskId && t.claimedByAgentId === claimant && (t.status === "claimed" || t.status === "running"));
       let swarm: EphemeralSwarmView = {
         ...cur,
-        agents: cur.agents.map((a) => (a.id === agentId && a.status !== "destroyed" ? { ...a, status: "idle" } : a)),
+        agents: releaseAgent
+          ? cur.agents.map(a => a.id === claimant && a.status === "busy" ? { ...a, status: "idle" } : a)
+          : cur.agents,
         tasks: cur.tasks.map((t) =>
           t.id === boardTaskId
             ? {

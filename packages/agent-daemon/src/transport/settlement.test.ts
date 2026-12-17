@@ -287,3 +287,35 @@ it("reports true pruning separately from sparse task sequence numbers", () => {
   expect(after.snapshot).toMatchObject({taskId: id, status: "completed", round: 1});
   expect(after.events.map(r=>r.event.type)).toEqual(["task.finished"]);
 });
+
+it("records one Bot alert for the approval and its companion plan, and invalidates it on resolution", async () => {
+  const { beginAttempt } = await import("../system/task-settlement.js");
+  const { claimDesktopReminder, confirmDesktopReminder } = await import("../system/bot-reminders.js");
+  const id = "bot_plan_reminder";
+  const { hub, events, instruction, cwd } = setup(id);
+  db.createBot({ id: "qa-owner", name: "QA", avatar: "Q", expertId: "test", persona: "",
+    preferredModelId: null, directory: path.join(root, "bots", "qa"), projectPath: cwd });
+  db.createBotAutomation({ id, botId: "qa-owner", name: id, prompt: "check", enabled: true, triggerType: "manual",
+    projectPath: cwd, isolation: "local", schedule: null, timezone: "UTC", nextRunAt: null,
+    webhookToken: null, webhookSigningKey: null, webhookFilter: {}, requireSignature: true });
+  db.db.prepare("UPDATE tasks SET bot_id='qa-owner' WHERE id=?").run(id);
+  db.createBotRun({ id, automationId: id, botId: "qa-owner", triggerType: "manual", projectPath: cwd, prompt: "check" });
+  db.updateBotRun(id, { status: "running", taskId: id });
+  hub.activeTasks.get(id).attemptId = beginAttempt(id, 1, instruction.id);
+  const request = () => hub.requestApproval({ taskId: id, approvalId: "qa-plan", actionType: "plan.review", riskLevel: "high",
+    summary: "private command", payload: { round: 1, plan: { goalSummary: "g", nodes: [] } } });
+  db.db.exec("CREATE TEMP TRIGGER reject_reminder BEFORE INSERT ON bot_reminders BEGIN SELECT RAISE(ABORT,'outbox failed'); END");
+  try { expect(request).toThrow("outbox failed"); } finally { db.db.exec("DROP TRIGGER reject_reminder"); }
+  expect(db.getApproval("qa-plan")).toBeUndefined();
+  expect(db.getBotRun(id)?.status).toBe("running");
+  expect(events).toHaveLength(0);
+  const decision = request();
+  expect(events.filter(e => e.botReminder === true).map(e => e.type)).toEqual(["approval.required", "plan.review_required"]);
+  expect(db.db.prepare("SELECT source_seq,kind FROM bot_reminders WHERE run_id=?").all(id))
+    .toEqual([{ kind: "approval", source_seq: events[0].seq }]);
+  const claimed = claimDesktopReminder();
+  expect(claimed).toMatchObject({ kind: "approval", token: expect.any(String) });
+  expect(hub.resolveApproval("qa-plan", false, "client")).toBe(true);
+  expect(await decision).toMatchObject({ approved: false });
+  expect(confirmDesktopReminder(claimed.token!, false)).toBe(false);
+});

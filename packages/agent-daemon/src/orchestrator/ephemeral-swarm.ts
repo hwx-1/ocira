@@ -1,9 +1,12 @@
+import { preflightWriteScope, requireScopedDelivery, scopesOverlap, scopeTools, type WriteScope } from "../sandbox/write-scope.js";
 import { createHash, randomUUID } from "node:crypto";
 import { tool, type CoreTool } from "ai";
 import { z } from "zod";
 import {
   expandExpertCapabilities,
   type ExpertCapability,
+  type DelegatedTaskStopResult,
+  type DelegatedTaskSteerResult,
   type SystemToolName
 } from "@myagent/protocol-sdk";
 import { excerptHandoff, formatDependencyHandoffs, type ToolLedgerEntry } from "./dependency-handoff.js";
@@ -27,6 +30,7 @@ export interface EphemeralAgentRecord {
   depth: number;
   systemPrompt: string;
   capabilities: ExpertCapability[];
+  systemToolCeiling?: ReadonlySet<string>;
   status: EphemeralAgentStatus;
   currentTaskId?: string;
   createdAt: number;
@@ -44,6 +48,7 @@ export interface BoardTaskRecord {
   assigneeAgentId?: string;
   requiredRole?: EphemeralAgentRole;
   dependsOn: string[];
+  writePaths?: string[];
   status: BoardTaskStatus;
   claimedByAgentId?: string;
   claimedByName?: string;
@@ -66,7 +71,10 @@ export interface EphemeralSubagentRunnerInput {
   abortSignal: AbortSignal;
 }
 
+type SteerReceipt = { requestId: string; text?: string; state: "queued" | "selected" | "delivered" | "dropped" };
+
 export interface EphemeralSwarmOptions {
+  workspaceRoot?: string;
   taskId: string;
   broadcast: (event: Record<string, unknown>) => void;
   /** 构建子 Agent 可用的工作区系统工具（不含动态 swarm 工具，swarm 工具由本模块按层级注入） */
@@ -74,6 +82,7 @@ export interface EphemeralSwarmOptions {
   /** 实际驱动单个临时子 Agent 执行所认领任务的函数（可由单测注入 mock） */
   runSubagent: (input: EphemeralSubagentRunnerInput) => Promise<string | EphemeralWorkerResult>;
   parentAbortSignal?: AbortSignal;
+  allowSteering?: () => boolean;
   maxDepth?: number;
   maxAgents?: number;
   maxConcurrentPerDepth?: number;
@@ -91,8 +100,16 @@ const ALLOWED_SUBAGENT_CAPABILITIES = ["read", "code", "terminal", "git", "brows
  */
 export class EphemeralAgentSwarm {
   private readonly agents = new Map<string, EphemeralAgentRecord>();
+  private readonly steering = new Map<string, Map<string, SteerReceipt>>();
+  private readonly steeringEnabled = new Set<string>();
+  private readonly steeringClosed = new Set<string>();
+  private readonly stopping = new Set<string>();
+  private readonly boardJobs = new Map<string, Promise<void>>();
   private readonly agentControllers = new Map<string, AbortController>();
   private readonly tasks = new Map<string, BoardTaskRecord>();
+  private readonly claims = new Map<string, WriteScope>();
+  private readonly jobs = new Set<Promise<void>>();
+  private publisherWrites = 0;
   private readonly activePerDepth = new Map<number, number>();
   private readonly closedPublishers = new Set<string>();
   private dispatching = false;
@@ -117,7 +134,7 @@ export class EphemeralAgentSwarm {
     const agent = this.agents.get(id);
     if (agent && (agent.status !== "busy" || !agent.currentTaskId ||
         (activeBoardTaskId && agent.currentTaskId !== activeBoardTaskId) ||
-        this.tasks.get(agent.currentTaskId)?.status !== "running")) {
+        (this.stopping.has(agent.currentTaskId) || this.tasks.get(agent.currentTaskId)?.status !== "running"))) {
       throw new Error("当前子任务已结束，禁止继续操作任务板");
     }
   }
@@ -149,6 +166,7 @@ export class EphemeralAgentSwarm {
         publisherAgentId: t.publisherAgentId,
         assigneeAgentId: t.assigneeAgentId,
         dependsOn: [...t.dependsOn],
+        writePaths: t.writePaths?.slice(),
         status: t.status,
         claimedByAgentId: t.claimedByAgentId,
         claimedByName: t.claimedByName,
@@ -164,6 +182,7 @@ export class EphemeralAgentSwarm {
     role?: EphemeralAgentRole;
     systemPrompt: string;
     capabilities?: ExpertCapability[];
+    systemToolCeiling?: ReadonlySet<string>;
     parentAgentId: string;
     parentDepth: number;
   }): EphemeralAgentRecord {
@@ -192,6 +211,7 @@ export class EphemeralAgentSwarm {
       depth: nextDepth,
       systemPrompt: params.systemPrompt.trim(),
       capabilities,
+      systemToolCeiling: params.systemToolCeiling,
       status: "idle",
       createdAt: Date.now()
     };
@@ -219,10 +239,14 @@ export class EphemeralAgentSwarm {
     assigneeAgentId?: string;
     requiredRole?: EphemeralAgentRole;
     dependsOn?: string[];
+    writePaths?: string[];
   }): BoardTaskRecord {
     this.assertPublisherOpen(params.publisherAgentId);
     const publisherBoardTaskId = this.agents.get(params.publisherAgentId)?.currentTaskId;
-    const dependsOn = [...new Set((params.dependsOn ?? []).filter(Boolean))];
+    const dependsOn = [...(params.dependsOn ?? [])];
+    if (new Set(dependsOn).size !== dependsOn.length) throw new Error("临时任务包含重复依赖");
+    if (params.writePaths?.length && !this.options.workspaceRoot) throw new Error("缺少主项目，不能核对写入范围");
+    const writePaths = params.writePaths && preflightWriteScope(this.options.workspaceRoot ?? "", params.writePaths);
     if (dependsOn.length > 12) throw new Error("每个临时子任务最多 12 项直接依赖，请拆分交接阶段");
     for (const depId of dependsOn) {
       const dep = this.tasks.get(depId);
@@ -239,10 +263,11 @@ export class EphemeralAgentSwarm {
       if (!target || target.status === "destroyed" || target.parentAgentId !== params.publisherAgentId) {
         throw new Error(`指定的临时 Agent 不在本主控的下级或已销毁: ${params.assigneeAgentId}`);
       }
+      if (writePaths?.length && !target.capabilities.includes("code")) throw new Error("指定 Agent 没有写入能力");
       if (params.requiredRole && target.role !== params.requiredRole) throw new Error("指定 Agent 与任务要求的角色不一致");
     }
 
-    const id = `bt_${randomUUID().slice(0, 8)}`;
+    const id = `bt_${randomUUID()}`;
     const record: BoardTaskRecord = {
       id,
       title: params.title.trim(),
@@ -251,6 +276,7 @@ export class EphemeralAgentSwarm {
       publisherBoardTaskId,
       assigneeAgentId: params.assigneeAgentId,
       requiredRole: params.requiredRole,
+      writePaths,
       dependsOn,
       status: "open",
       progress: [],
@@ -266,6 +292,7 @@ export class EphemeralAgentSwarm {
       publisherAgentId: record.publisherAgentId,
       assigneeAgentId: record.assigneeAgentId,
       dependsOn: record.dependsOn,
+      writePaths: record.writePaths,
       timestamp: record.createdAt
     });
 
@@ -284,7 +311,7 @@ export class EphemeralAgentSwarm {
     const agent = this.agents.get(params.agentId);
     if (!task) throw new Error(`任务不存在: ${params.boardTaskId}`);
     if (!agent) throw new Error(`临时 Agent 不存在: ${params.agentId}`);
-    if (task.status !== "running" || task.claimedByAgentId !== agent.id || agent.currentTaskId !== task.id) {
+    if (task.status !== "running" || this.stopping.has(task.id) || task.claimedByAgentId !== agent.id || agent.currentTaskId !== task.id) {
       throw new Error("仅允许当前执行者汇报正在执行的任务");
     }
 
@@ -312,6 +339,8 @@ export class EphemeralAgentSwarm {
 
   private finishTask(task: BoardTaskRecord, status: "completed" | "failed" | "cancelled", detail: string): void {
     if (TERMINAL_TASK_STATES.has(task.status)) return;
+    this.closeSteering(task.id);
+    const stopped = this.stopping.delete(task.id);
     task.status = status;
     task.completedAt = Date.now();
     if (status === "completed") task.output = detail;
@@ -320,12 +349,131 @@ export class EphemeralAgentSwarm {
       type: "ephemeral.task_finished",
       taskId: this.options.taskId,
       boardTaskId: task.id,
-      agentId: task.claimedByAgentId ?? task.assigneeAgentId ?? "",
-      agentName: task.claimedByName ?? this.agents.get(task.assigneeAgentId ?? "")?.name ?? "",
+      agentId: task.claimedByAgentId ?? (stopped ? "" : task.assigneeAgentId ?? ""),
+      agentName: task.claimedByName ?? (stopped ? "" : this.agents.get(task.assigneeAgentId ?? "")?.name ?? ""),
       status,
       outputSummary: task.output?.slice(-600),
       error: task.error
     });
+  }
+
+  public canSteerTask(boardTaskId: string): boolean {
+    const task = this.tasks.get(boardTaskId);
+    return (this.options.allowSteering?.() ?? true) && this.canStopTask(boardTaskId) && task?.status === "running" && this.steeringEnabled.has(boardTaskId) && !this.steeringClosed.has(boardTaskId);
+  }
+
+  public setSteerSupported(boardTaskId: string, supported: boolean): void {
+    if (supported) this.steeringEnabled.add(boardTaskId);
+    else {
+      if (this.steeringEnabled.has(boardTaskId)) this.closeSteering(boardTaskId);
+      this.steeringEnabled.delete(boardTaskId);
+    }
+  }
+
+  public steerTask(boardTaskId: string, requestId: string, value: string): DelegatedTaskSteerResult {
+    const entries = this.steering.get(boardTaskId) ?? new Map<string, SteerReceipt>();
+    if (entries.has(requestId)) return { status: "duplicate" };
+    const text = value.trim();
+    if (!this.canSteerTask(boardTaskId) || !text || text.length > 600) return { status: "not_active" };
+    // Bound both live model input and the completed IDs retained for idempotency.
+    if (entries.size >= 8 || [...entries.values()].filter(item => item.state === "queued" || item.state === "selected").length >= 3) {
+      return { status: "queue_full" };
+    }
+    this.steering.set(boardTaskId, entries);
+    entries.set(requestId, { requestId, text, state: "queued" });
+    this.steerEvent(boardTaskId, requestId, "queued");
+    return { status: "queued" };
+  }
+
+  private steerEvent(boardTaskId: string, requestId: string, status: "queued" | "delivered" | "dropped"): void {
+    this.options.broadcast({ type: "ephemeral.task_steer_" + status, taskId: this.options.taskId, boardTaskId, requestId });
+  }
+
+  public hasSteerInput(boardTaskId: string): boolean {
+    return this.canSteerTask(boardTaskId) && [...(this.steering.get(boardTaskId)?.values() ?? [])].some(item => item.state === "queued");
+  }
+
+  public takeSteerInput(boardTaskId: string): Array<{ requestId: string; text: string }> {
+    if (!this.canSteerTask(boardTaskId)) return [];
+    return [...(this.steering.get(boardTaskId)?.values() ?? [])].flatMap(item => {
+      if (item.state !== "queued" || !item.text) return [];
+      const text = item.text;
+      item.state = "selected";
+      delete item.text;
+      return [{ requestId: item.requestId, text }];
+    });
+  }
+
+  public markSteerDelivered(boardTaskId: string, requestIds: readonly string[]): void {
+    if (!this.canStopTask(boardTaskId)) return;
+    const entries = this.steering.get(boardTaskId);
+    for (const id of requestIds) {
+      const item = entries?.get(id);
+      if (!item || item.state !== "selected") continue;
+      item.state = "delivered";
+      this.steerEvent(boardTaskId, id, "delivered");
+    }
+  }
+
+  public revokeSteering(): void {
+    for (const task of this.tasks.values()) {
+      // A selected instruction may be in a pending model request, or still
+      // part of later model context. Never carry it across account changes.
+      const used = [...(this.steering.get(task.id)?.values() ?? [])]
+        .some(item => item.state === "selected" || item.state === "delivered");
+      if (used) this.stopTask(task.id);
+      else this.closeSteering(task.id);
+    }
+  }
+
+  public closeSteering(boardTaskId: string): void {
+    this.steeringClosed.add(boardTaskId);
+    this.steeringEnabled.delete(boardTaskId);
+    for (const item of this.steering.get(boardTaskId)?.values() ?? []) {
+      if (item.state !== "queued" && item.state !== "selected") continue;
+      item.state = "dropped";
+      delete item.text;
+      this.steerEvent(boardTaskId, item.requestId, "dropped");
+    }
+  }
+
+  public canStopTask(boardTaskId: string): boolean {
+    const task = this.tasks.get(boardTaskId);
+    return !this.destroyed && !this.stopping.has(boardTaskId) && !!task && !TERMINAL_TASK_STATES.has(task.status);
+  }
+
+  /** Stop the exact board claim and its own descendants, not the reusable worker or its siblings. */
+  public stopTask(boardTaskId: string): DelegatedTaskStopResult {
+    const task = this.tasks.get(boardTaskId);
+    if (this.destroyed || !task || TERMINAL_TASK_STATES.has(task.status)) return { status: "not_active" };
+    if (this.stopping.has(boardTaskId)) return { status: "already_requested" };
+    this.requestTaskStop(task);
+    this.dispatchReadyTasks();
+    this.notifyWaiters();
+    return { status: "requested" };
+  }
+
+  private requestTaskStop(task: BoardTaskRecord): void {
+    if (this.stopping.has(task.id) || TERMINAL_TASK_STATES.has(task.status)) return;
+    this.stopping.add(task.id);
+    this.closeSteering(task.id);
+    this.options.broadcast({ type: "ephemeral.task_stop_requested", taskId: this.options.taskId, boardTaskId: task.id });
+    const agent = this.agents.get(task.claimedByAgentId ?? "");
+    const ownsClaim = agent?.currentTaskId === task.id;
+    const controller = ownsClaim && agent ? this.agentControllers.get(agent.id) : undefined;
+    for (const child of this.tasks.values()) {
+      if (child.publisherBoardTaskId === task.id) this.requestTaskStop(child);
+    }
+    if (controller) {
+      // The adapter may still be draining. Keep its slot and write claim until finally.
+      controller.abort();
+    } else {
+      if (ownsClaim && agent && agent.status !== "destroyed") {
+        agent.status = "idle";
+        agent.currentTaskId = undefined;
+      }
+      this.finishTask(task, "cancelled", "用户停止了此子任务");
+    }
   }
 
   private retireAgents(ids: Set<string>, reason: string, cancelPublished: (task: BoardTaskRecord) => boolean): number {
@@ -341,7 +489,7 @@ export class EphemeralAgentSwarm {
     }
     // Set terminal states before aborting I/O; late results can't claim, advance or settle these tasks again.
     for (const task of this.tasks.values()) {
-      if (cancelPublished(task) || (task.claimedByAgentId && ids.has(task.claimedByAgentId))) {
+      if (!this.stopping.has(task.id) && (cancelPublished(task) || (task.claimedByAgentId && ids.has(task.claimedByAgentId)))) {
         this.finishTask(task, "cancelled", reason);
       }
     }
@@ -498,8 +646,36 @@ export class EphemeralAgentSwarm {
       (agent.status === "idle" || (includeBusy && agent.status === "busy")) &&
       agent.parentAgentId === task.publisherAgentId &&
       (!task.assigneeAgentId || agent.id === task.assigneeAgentId) &&
+      (!task.writePaths?.length || agent.capabilities.includes("code")) &&
       (!task.requiredRole || agent.role === task.requiredRole)
     );
+  }
+
+  /** Parent and children can receive tool calls from the same model step. */
+  public guardPublisherTools(catalog: Record<string, CoreTool>, readOnly: (name: string) => boolean): Record<string, CoreTool> {
+    const result = { ...catalog };
+    for (const [name, entry] of Object.entries(catalog)) {
+      if (readOnly(name) || !entry.execute) continue;
+      const execute = entry.execute;
+      result[name] = {
+        ...entry,
+        execute: async (args, context) => {
+          if (this.destroyed) return { error: "临时团队已结束" };
+          if (Array.from(this.claims.values()).some((scope) => scope?.length !== 0)) {
+            return { error: "子任务正在写入，请先用 agent.waitTasks 等待交付" };
+          }
+          this.publisherWrites++;
+          try { return await execute(args, context); }
+          finally { this.publisherWrites--; this.dispatchReadyTasks(); }
+        }
+      };
+    }
+    return result;
+  }
+
+  /** A cancelled claim is still consuming its slot until its adapter returns. */
+  public async drain(): Promise<void> {
+    while (this.jobs.size) await Promise.allSettled([...this.jobs]);
   }
 
   private dispatchReadyTasks(): void {
@@ -509,6 +685,7 @@ export class EphemeralAgentSwarm {
       // Insertion order gives FIFO at each depth, and lets predecessor failures cascade in one pass.
       for (const task of this.tasks.values()) {
         if (this.destroyed) break;
+        if (this.stopping.has(task.id)) continue;
         if (task.status === "open") {
           const failedDep = task.dependsOn.map((id) => this.tasks.get(id))
             .find((dep) => dep?.status === "failed" || dep?.status === "cancelled");
@@ -544,10 +721,24 @@ export class EphemeralAgentSwarm {
         const active = this.activePerDepth.get(agent.depth) ?? 0;
         if (active >= this.maxConcurrentPerDepth) continue;
 
+        // A coordinating lead only gets reads + delegation, so children never
+        // wait behind the lead that is itself waiting for those children.
+        const scope = task.writePaths ?? (agent.role === "lead" ||
+          !agent.capabilities.some((c) => c === "code" || c === "terminal") ? [] : undefined);
+        if (scope?.length !== 0) {
+          const writers = [...this.claims.values()].filter((s) => s?.length !== 0);
+          if (this.publisherWrites || writers.length >= Math.min(2, this.maxConcurrentPerDepth)
+            || writers.some((other) => scopesOverlap(scope, other))) continue;
+        }
         const controller = new AbortController();
+        this.claims.set(task.id, scope);
         this.activePerDepth.set(agent.depth, active + 1);
         this.agentControllers.set(agent.id, controller);
-        void this.executeClaimedTask(agent, task, controller);
+        const job = this.executeClaimedTask(agent, task, controller);
+        this.jobs.add(job);
+        this.boardJobs.set(task.id, job);
+        const clear = () => { this.jobs.delete(job); this.boardJobs.delete(task.id); };
+        void job.then(clear, clear);
       }
     } finally {
       this.dispatching = false;
@@ -556,6 +747,8 @@ export class EphemeralAgentSwarm {
   }
 
   private async executeClaimedTask(agent: EphemeralAgentRecord, task: BoardTaskRecord, controller: AbortController): Promise<void> {
+    const toolJobs = new Set<Promise<unknown>>();
+    let acceptingTools = true;
     // Don't begin I/O while the claim's publishing tool is still on the stack.
     await Promise.resolve();
     try {
@@ -576,15 +769,36 @@ export class EphemeralAgentSwarm {
         return [{ id: dep.id, title: dep.title, deliverable: dep.deliverable ?? dep.output, receipts: dep.receipts }];
       }));
 
-      const baseTools = this.options.resolveScopedTools(agent, controller.signal);
+      const offeredTools = this.options.resolveScopedTools(agent, controller.signal);
+      const baseTools = agent.systemToolCeiling
+        ? Object.fromEntries(Object.entries(offeredTools).filter(([name]) => agent.systemToolCeiling?.has(name)))
+        : offeredTools;
       const swarmTools = this.createToolsForAgent({
         agentId: agent.id,
         depth: agent.depth,
         canDelegate: agent.role === "lead" && agent.depth < this.maxDepth,
+        capabilityCeiling: agent.capabilities,
+        systemToolCeiling: agent.systemToolCeiling,
         activeBoardTaskId: task.id,
         signal: controller.signal
       });
-      const mergedTools = { ...baseTools, ...swarmTools };
+      const root = this.options.workspaceRoot ?? "";
+      const mergedTools = task.writePaths
+        ? scopeTools({ ...baseTools, ...swarmTools }, root, task.writePaths)
+        : { ...scopeTools(baseTools, root, this.claims.get(task.id)), ...swarmTools };
+
+      // An adapter that emits a late tool call must not start another side effect after stop.
+      for (const [name, entry] of Object.entries(mergedTools)) {
+        if (!entry.execute) continue;
+        const execute = entry.execute;
+        mergedTools[name] = { ...entry, execute: async (args, context) => {
+          controller.signal.throwIfAborted();
+          if (!acceptingTools) throw new Error("子任务已结束");
+          const invocation = Promise.resolve(execute(args, context));
+          toolJobs.add(invocation);
+          try { return await invocation; } finally { toolJobs.delete(invocation); }
+        } };
+      }
 
       const output = await this.options.runSubagent({
         agent,
@@ -603,6 +817,8 @@ export class EphemeralAgentSwarm {
         abortSignal: controller.signal
       });
 
+      acceptingTools = false;
+      if (toolJobs.size) await Promise.allSettled([...toolJobs]);
       if (!controller.signal.aborted) {
         const unfinishedChild = Array.from(this.tasks.values()).find((child) =>
           child.publisherBoardTaskId === task.id && child.status !== "completed"
@@ -612,10 +828,11 @@ export class EphemeralAgentSwarm {
           task.deliverable = output.deliverable;
           task.receipts = output.receipts;
         }
+        requireScopedDelivery(task.writePaths, task.receipts);
         this.finishTask(task, "completed", typeof output === "string" ? output : output.output);
       }
     } catch (err) {
-      if (!TERMINAL_TASK_STATES.has(task.status)) {
+      if (!this.stopping.has(task.id) && !TERMINAL_TASK_STATES.has(task.status)) {
         const reason = err instanceof Error ? err.message : String(err);
         const ids = this.descendantsOf(agent.id);
         ids.delete(agent.id);
@@ -623,6 +840,19 @@ export class EphemeralAgentSwarm {
         this.finishTask(task, controller.signal.aborted ? "cancelled" : "failed", reason);
       }
     } finally {
+      acceptingTools = false;
+      // Some adapters stop streaming before their current tool promise settles.
+      // Keep the write lock until all already-admitted tools are done.
+      if (toolJobs.size) await Promise.allSettled([...toolJobs]);
+      if (this.stopping.has(task.id)) {
+        // A coordinating lead is not stopped until its own direct children have drained.
+        const childJobs = [...this.tasks.values()]
+          .filter(child => child.publisherBoardTaskId === task.id)
+          .flatMap(child => this.boardJobs.get(child.id) ?? []);
+        if (childJobs.length) await Promise.allSettled(childJobs);
+        this.finishTask(task, "cancelled", "用户停止了此子任务");
+      }
+      this.claims.delete(task.id);
       this.agentControllers.delete(agent.id);
       if (agent.status !== "destroyed") {
         agent.status = "idle";
@@ -640,6 +870,8 @@ export class EphemeralAgentSwarm {
     agentId: string;
     depth: number;
     canDelegate: boolean;
+    capabilityCeiling?: readonly ExpertCapability[];
+    systemToolCeiling?: ReadonlySet<string>;
     activeBoardTaskId?: string;
     signal?: AbortSignal;
   }): Record<string, CoreTool> {
@@ -658,23 +890,30 @@ export class EphemeralAgentSwarm {
     };
 
     if (context.canDelegate && context.depth < this.maxDepth) {
+      const ceiling = context.capabilityCeiling;
+      const permitted = ALLOWED_SUBAGENT_CAPABILITIES.filter(capability => !ceiling || ceiling.includes(capability));
+      const capabilityType = permitted.length ? z.enum([permitted[0], ...permitted.slice(1)]) : z.never();
       tools["agent.create"] = tool({
         description:
-          "动态创建一个个性化临时子 Agent（仅本次任务有效，结束后自动销毁）。" +
-          "支持一主多子（role='worker'）和多主多子（role='lead'，子组长可继续创建自己的下级执行者并分配子任务）。",
+          "创建本轮子 Agent。worker 执行，lead 可继续分派。能力上限：" + permitted.join(",") + "。",
         parameters: z.object({
-          name: z.string().min(1).max(60).describe("个性化角色名，如「鉴权排查员」「前端改造组长」「单测补齐员」"),
-          role: z.enum(["worker", "lead"]).default("worker").describe("worker=直接执行子任务；lead=子主控，可进一步拆解并创建下级子 Agent（多主多子）"),
-          systemPrompt: z.string().min(1).max(8000).describe("为该临时 Agent 定制的个性化角色指令、工作范围与输出要求"),
-          capabilities: z.array(z.enum(ALLOWED_SUBAGENT_CAPABILITIES)).optional().describe("授予该 Agent 的最小权限能力包，默认 ['read', 'code']")
+          name: z.string().min(1).max(60),
+          role: z.enum(["worker", "lead"]).default("worker"),
+          systemPrompt: z.string().min(1).max(8000).describe("职责与交付要求"),
+          capabilities: z.array(capabilityType).max(permitted.length).optional()
         }),
         execute: async ({ name, role, systemPrompt, capabilities }, { toolCallId }) =>
           replayOnce("create", toolCallId, [name, role, systemPrompt, capabilities], () => {
+            const selected = capabilities?.length ? capabilities : (["read", "code"] as const).filter(cap => permitted.includes(cap));
+            if (!selected.length || selected.some(cap => !permitted.includes(cap))) {
+              return { error: "子 Agent 能力超出发布者授权范围" };
+            }
             const created = this.createAgent({
               name,
               role,
               systemPrompt,
-              capabilities,
+              capabilities: [...selected],
+              systemToolCeiling: context.systemToolCeiling,
               parentAgentId: context.agentId,
               parentDepth: context.depth
             });
@@ -691,23 +930,24 @@ export class EphemeralAgentSwarm {
 
       tools["agent.publishTask"] = tool({
         description:
-          "向共享任务板发布一个子任务。空闲的子 Agent 会自动认领并并发执行，同时阶段性汇报进度。" +
-          "可指定 assigneeAgentId 定向指派，或留空由空闲子 Agent 自动认领；可通过 dependsOn 声明任务依赖。",
+          "发布子任务；空闲子 Agent 自动认领。用依赖保证执行顺序。",
         parameters: z.object({
           title: z.string().min(1).max(120).describe("任务简短标题"),
           instruction: z.string().min(1).max(12_000).describe("自包含的任务执行指令与交付标准"),
           assigneeAgentId: z.string().optional().describe("可选：定向指派给指定临时 Agent ID；留空由空闲子 Agent 自动认领"),
           requiredRole: z.enum(["worker", "lead"]).optional().describe("可选：限定认领角色"),
+          writePaths: z.array(z.string().min(1).max(512)).max(16).optional().describe("并行编辑须给出独立相对文件/目录；空数组只读；省略按独占写入。声明后禁用终端及转派。"),
           dependsOn: z.array(z.string()).optional().describe("可选：本主控发布的前置依赖，或其他主控已结束的任务 ID")
         }),
-        execute: async ({ title, instruction, assigneeAgentId, requiredRole, dependsOn }, { toolCallId }) =>
-          replayOnce("publishTask", toolCallId, [title, instruction, assigneeAgentId, requiredRole, dependsOn], () => {
+        execute: async ({ title, instruction, assigneeAgentId, requiredRole, dependsOn, writePaths }, { toolCallId }) =>
+          replayOnce("publishTask", toolCallId, [title, instruction, assigneeAgentId, requiredRole, dependsOn, writePaths], () => {
             const published = this.publishTask({
               title,
               instruction,
               publisherAgentId: context.agentId,
               assigneeAgentId,
               requiredRole,
+              writePaths,
               dependsOn
             });
             return {

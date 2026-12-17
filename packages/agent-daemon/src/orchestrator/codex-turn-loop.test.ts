@@ -12,6 +12,7 @@ const state = vi.hoisted(() => ({
   memories: vi.fn()
 }));
 
+vi.mock("../system/thread-memory.js", () => ({ canReadTaskMemory: () => true }));
 vi.mock("../db/sqlite.js", () => ({
   daemonDb: {
     getTask: state.task,
@@ -316,10 +317,65 @@ describe("自动路由与依赖调度", () => {
     state.stream.mockImplementation(() => answer("使用项目锁文件。"));
     await engine.executeTask("t", "解释 pnpm 用法", "/tmp/isolated-worktree");
     expect(state.memories).toHaveBeenCalledOnce();
-    expect(state.memories).toHaveBeenCalledWith(projectPath, undefined, { projectOnly: false });
-    expect(state.stream.mock.calls[0][0].system).toContain("当前项目采用 pnpm");
+    expect(state.memories).toHaveBeenCalledWith(projectPath, undefined, { projectOnly: false, query: "解释 pnpm 用法" });
+    expect(state.stream.mock.calls[0][0].contextSources).toEqual([{ kind: "memory", text: expect.stringContaining("当前项目采用 pnpm") }]);
+    expect(state.stream.mock.calls[0][0].system).not.toContain("当前项目采用 pnpm");
     expect(JSON.stringify(state.stream.mock.calls[0][0].messages)).not.toContain("当前项目采用 pnpm");
     expect(JSON.stringify(state.upsertDagNode.mock.calls)).not.toContain("当前项目采用 pnpm");
+  });
+
+  it("按认领内容独立召回项目规则和相关记忆，不继承父级私有资料、历史入口或越权工具", async () => {
+    vi.stubEnv("MYAGENT_ORCHESTRATOR_MODE", "single");
+    const projectPath = path.resolve("/tmp/project-root");
+    const rawPrompt = "请并行派发子任务，只读检查。";
+    state.task.mockReturnValue({ workspacePath: projectPath });
+    state.turn.mockReturnValue({ rawPrompt });
+    const shared = { scope: "project", projectPath, botId: null, updatedAt: 1 };
+    state.memories.mockReturnValue([
+      { ...shared, id: "g", scope: "global", projectPath: null, content: "PARENT_GLOBAL", source: "manual", pinned: true },
+      { ...shared, id: "p", content: "项目规则：保留现有 API 设计", source: "manual", pinned: true },
+      { ...shared, id: "v", content: "vitest 只测试 src 目录", source: "automatic", pinned: false },
+      { ...shared, id: "b", scope: "bot", botId: "alien", projectPath: null, content: "BOT_PRIVATE", source: "manual", pinned: true }
+    ]);
+    state.stream.mockImplementation(() => answer("本次已完成静态检查，没有改动文件。"));
+    const engine = new MultiExpertDagOrchestrator({
+      broadcast: vi.fn(),
+      getAllSystemTools: () => ({ "fs.writeFile": {}, "fs.readFile": {}, "pty.execCommand": {} } as never),
+      getExtraTools: () => ({ "history.readRound": {} } as never),
+      getProjectGuidance: (_id, _round, cwd) => [{ kind: "project-policy", origin: "agents", text: "Rules in " + cwd }],
+      runAgentLoop: async input => {
+        const tools = input.tools as Record<string, any>;
+        expect(input.prompt).toContain("PARENT_ATTACHMENT");
+        expect(input.allowWrite).toBe(false);
+        expect(tools.history_readRound).toBeDefined();
+        expect(JSON.stringify(input.contextSources)).toContain("PARENT_GLOBAL");
+        expect(JSON.stringify(input.contextSources)).toContain("Rules in /tmp/isolated-worktree");
+        await expect(tools.agent_create.execute({ name: "越权", role: "worker", systemPrompt: "复核实现",
+          capabilities: ["read", "code", "terminal"] }, { toolCallId: "forbidden" })).resolves.toHaveProperty("error");
+        const agent = await tools.agent_create.execute({ name: "审查", role: "worker", systemPrompt: "复核实现",
+          capabilities: ["read"] }, { toolCallId: "create" });
+        const task = await tools.agent_publishTask.execute({ title: "vitest", instruction: "核对 vitest",
+          assigneeAgentId: agent.agentId }, { toolCallId: "publish" });
+        await tools.agent_waitTasks.execute({ taskIds: [task.boardTaskId] }, { toolCallId: "wait" });
+        const text = "检查结果已经汇总，并未执行修改。";
+        return { fullOutput: text, finalText: text, continuedBody: "", finishReason: "stop" };
+      }
+    });
+    await engine.executeTask("t", rawPrompt, "/tmp/isolated-worktree", undefined, undefined, undefined, 1, [],
+      async () => ({ promptPrefix: "PARENT_ATTACHMENT" }));
+    expect(state.memories).toHaveBeenCalledTimes(2);
+    expect(state.memories).toHaveBeenLastCalledWith(projectPath, undefined, { projectOnly: true, query: "vitest\n核对 vitest" });
+    expect(state.stream).toHaveBeenCalledOnce();
+    const child = state.stream.mock.calls[0][0];
+    expect(child.contextSources).toEqual([
+      { kind: "project-policy", text: expect.stringContaining("保留现有 API 设计") },
+      { kind: "memory", text: expect.stringContaining("vitest 只测试 src 目录") },
+      { kind: "project-policy", origin: "agents", text: "Rules in /tmp/isolated-worktree" }
+    ]);
+    expect(child.allowWrite).toBe(false);
+    expect(child.tools).toHaveProperty("fs_readFile");
+    for (const name of ["fs_writeFile", "history_readRound", "pty_execCommand"]) expect(child.tools).not.toHaveProperty(name);
+    expect(JSON.stringify(child)).not.toMatch(/PARENT_ATTACHMENT|PARENT_GLOBAL|BOT_PRIVATE|\[object Object\]/);
   });
 
   it("真正的开场白只提醒一次，不能无限重放，也不能误报完成", async () => {

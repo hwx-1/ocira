@@ -2,6 +2,7 @@ export * from "./model-pool.js";
 export * from "./expert.js";
 export * from "./dag.js";
 export * from "./rpc.js";
+export * from "./memory-insights.js";
 export * from "./task-replay.js";
 export * from "./auth.js";
 export * from "./billing.js";

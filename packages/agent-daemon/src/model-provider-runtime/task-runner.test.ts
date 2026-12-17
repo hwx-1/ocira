@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
+import type { CoreTool } from "ai";
 
 const { generateMock, recordUsageMock } = vi.hoisted(() => ({
   generateMock: vi.fn(),
@@ -246,4 +247,34 @@ describe("Provider 任务工具循环", () => {
     await expect(runProviderTask({ logicalModelId: "p", system: "", prompt: "问题", taskId: "t", onText: () => undefined, tools: {} })).rejects.toThrow(/内容过滤/);
   });
 
+  it("Provider 只执行当前模型步骤已公开的工具；选择器不允许同一步绕过快照", async () => {
+    const gates: string[] = [];
+    const edit = vi.fn(async () => "原执行器检查权限");
+    let opened = false;
+    const select = { parameters: z.object({ profile: z.literal("edit") }), execute: async () => { opened = true; return "next"; } };
+    const write = { parameters: z.object({}), execute: edit };
+    const inputs: Array<{ tools: { name: string }[]; messages: ProviderMessage[] }> = [];
+    generateMock.mockImplementation(async (_id: string, request: typeof inputs[number], emit: (event: unknown) => void) => {
+      inputs.push(request);
+      if (inputs.length === 1) {
+        emit({ type: "tool-call", id: "select", name: "tools_select", arguments: '{"profile":"edit"}' });
+        emit({ type: "tool-call", id: "early", name: "fs_editFile", arguments: "{}" });
+      } else if (inputs.length === 2) {
+        emit({ type: "tool-call", id: "approved-path", name: "fs_editFile", arguments: "{}" });
+      } else emit({ type: "text-delta", text: "done" });
+      emit({ type: "finish", finishReason: inputs.length < 3 ? "tool-calls" : "stop" });
+      return { providerId: "fixture" };
+    });
+    const getStepTools = (): Record<string, CoreTool> => opened ? { tools_select: select, fs_editFile: write } : { tools_select: select };
+    await expect(runProviderTask({ logicalModelId: "p", system: "", prompt: "fixture", taskId: "profile",
+      onText: () => undefined, tools: getStepTools(), getStepTools, onToolEvent(event) {
+        if (event.type === "tool-result") gates.push(`${event.toolCallId}:${JSON.stringify(event.result)}`);
+      }
+    })).resolves.toBe("done");
+    expect(inputs[0].tools.map(tool => tool.name)).toEqual(["tools_select"]);
+    expect(inputs[1].tools.map(tool => tool.name)).toEqual(["tools_select", "fs_editFile"]);
+    expect(edit).toHaveBeenCalledExactlyOnceWith({}, expect.objectContaining({ toolCallId: "approved-path" }));
+    expect(gates[1]).toContain("未知工具");
+    expect(inputs[1].messages.some(message => message.toolCallId === "early" && message.content.includes("未知工具"))).toBe(true);
+  });
 });

@@ -1,3 +1,4 @@
+import { validateRunCandidate } from "./run-candidates.js";
 import { createHash, randomUUID } from "node:crypto";
 import type { TaskInput, TaskCheckReceipt } from "@myagent/protocol-sdk";
 import { assessOutcome } from "../orchestrator/assess-outcome.js";
@@ -7,6 +8,7 @@ import {
 } from "../sandbox/git-worktree.js";
 import { boardFor, groupDelivery, persistOutcome, type TaskEvent, type TaskOutcome } from "./task-outcomes.js";
 import { openCheckpoint, readCheckpoint, receiptSummary } from "./task-checkpoint.js";
+import { recordBotReminder } from "./bot-reminders.js";
 import { recordBotReceipt, resumeReturnedRun } from "./bot-review.js";
 
 interface Attempt {
@@ -25,6 +27,7 @@ interface Intent {
   continueNext?: boolean;
   discardQueued?: boolean;
   revision?: WorktreeRevision;
+  checkedCommit?: boolean;
   operationId?: string;
   evidence?: "executor" | "user_review";
   checks?: TaskCheckReceipt[];
@@ -47,7 +50,7 @@ function current(taskId: string) {
 }
 
 /** Round numbers can be reused after editing history. Executor callbacks must hold the unique attempt id. */
-export function beginAttempt(taskId: string, round: number, instructionId?: number) {
+export function beginAttempt(taskId: string, round: number, instructionId?: number, desktopOwner?: string) {
   const id = randomUUID();
   db.db.transaction(() => {
     // Re-claiming a queued slot or overriding an instruction invalidates its old callbacks.
@@ -56,7 +59,7 @@ export function beginAttempt(taskId: string, round: number, instructionId?: numb
       WHERE task_id = ? AND status = 'running' AND intent IS NULL`).run(Date.now(), taskId);
     db.db.prepare("INSERT INTO task_attempts(id, task_id, round, instruction_id, updated_at) VALUES (?,?,?,?,?)")
       .run(id, taskId, round, instructionId ?? null, Date.now());
-    openCheckpoint(taskId, round, id);
+    openCheckpoint(taskId, round, id, desktopOwner);
     resumeReturnedRun(taskId, round);
   })();
   return id;
@@ -123,14 +126,16 @@ function finalize(task: TaskRow, attempt: Attempt, intent: Intent, committed?: V
     };
     // Retain compact evidence independently of editable conversation history. No prompts, tool output or questions.
     const proof = { status, evidence, ...operation, revision: intent.revision, checks: intent.checks,
-      commitSha: committed?.commitSha, delivery: receipt.delivery };
+      commitSha: committed?.commitSha, checkedCommit: !!(committed && intent.checkedCommit), delivery: receipt.delivery };
     db.db.prepare("UPDATE task_attempts SET receipt_json = ?, intent = NULL WHERE id = ?")
       .run(JSON.stringify(proof), attempt.id);
     const checkpoint = readCheckpoint(taskId);
     if (!intent.continueNext) {
       recordBotReceipt(projections.botRunId, checkpoint);
-      const seq = append({ ...receipt, checkpoint, receiptSummary: receiptSummary(checkpoint) });
+      const seq = append({ ...receipt, checkpoint, receiptSummary: receiptSummary(checkpoint),
+        ...(projections.botRunId && { botReminder: true }) });
       db.db.prepare("UPDATE task_attempts SET receipt_seq = ? WHERE id = ?").run(seq, attempt.id);
+      recordBotReminder(projections.botRunId, taskId, seq);
     }
     return { task, status, pending, ...projections, instructionId: attempt.instructionId,
       continueNext: !!intent.continueNext, unverifiable: !!intent.unverifiable, error };
@@ -163,6 +168,14 @@ export function settleAttempt(task: TaskRow, options: Settlement): TaskReceipt |
     discardQueued: options.discardQueued
   };
   let committed: VerifiedCommit | undefined;
+  if (intent.status === "completed" && task.workerId) {
+    try {
+      validateRunCandidate(task, options.commit && !options.reviewed ? options.checkedRevision : undefined, options.checks);
+    } catch (error) {
+      intent = { status: "failed", unverifiable: true, transcript: intent.transcript, checks: intent.checks,
+        error: "候选未通过：" + (error instanceof Error ? error.message.split("\n")[0].slice(0, 160) : "未取得验收凭据") };
+    }
+  }
   if (intent.status === "completed" && options.commit && task.isolation === "worktree") {
     try {
       const result = commitWorktreeChanges(worktree(task), `myagent(${task.id}): ${task.prompt.slice(0, 60)}`, {
@@ -171,7 +184,9 @@ export function settleAttempt(task: TaskRow, options: Settlement): TaskReceipt |
           const { branch, parent, tree } = revision;
           const operationId = willCommit ? createHash("sha256")
             .update(JSON.stringify(["git.commit", task.id, branch, parent, tree])).digest("hex") : undefined;
-          const prepared = { ...intent, revision, operationId };
+          const checked = options.checkedRevision;
+          const checkedCommit = !!checked && checked.branch === branch && checked.parent === parent && checked.tree === tree;
+          const prepared = { ...intent, revision, operationId, checkedCommit };
           prepare(attempt, prepared);
           intent = prepared;
           return operationId ?? attempt.id;
@@ -198,6 +213,7 @@ export function prepareRecovery(task: TaskRow, retryId?: string) {
     try {
       const plan = JSON.parse(saved.intent) as Intent;
       if (plan.revision && plan.status === "completed") {
+        if (task.workerId) validateRunCandidate(task, plan.revision, plan.checks);
         committed = inspectWorktreeCommit(worktree(task), plan.revision, plan.operationId ?? saved.id);
       }
       intent = plan;

@@ -1,7 +1,9 @@
-import React, { useEffect, useState } from "react";
+import React, { lazy, useEffect, useState } from "react";
 import { useShell } from "../store/shell";
-import { TerminalPane } from "./shell/TerminalPane";
-import { BrowserPane, type BrowserNavigationRequest } from "./shell/BrowserPane";
+import type { BrowserNavigationRequest } from "./shell/BrowserPane";
+
+const TerminalPane = lazy(() => import("./shell/TerminalPane").then(m => ({ default: m.TerminalPane })));
+const BrowserPane = lazy(() => import("./shell/BrowserPane").then(m => ({ default: m.BrowserPane })));
 
 /**
  * RightDock 自己的单例会话。

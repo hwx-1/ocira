@@ -58,6 +58,7 @@ const TABLE_ORDER = [
   "chat_messages",
   "chat_memories",
   "chat_prefs",
+  "chat_memory_tombstones",
   "cloud_devices",
   "cloud_sync_tombstones",
   "cloud_attachments",
@@ -72,7 +73,7 @@ const MIGRATIONS_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url))
 
 async function main() {
   console.log(`源: PGlite ${sourceDir}`);
-  console.log(`目标: ${targetUrl.replace(/:\/\/([^:]+):[^@]+@/, "://$1:***@")}`);
+  console.log("目标: 外部 Postgres");
 
   const pglite = new PGlite({ dataDir: sourceDir });
   const sql = postgres(targetUrl, { prepare: false, max: 4, idle_timeout: 30, connect_timeout: 20 });
@@ -114,6 +115,11 @@ async function main() {
         )
       ).rows.map((row) => row.column_name);
       const rows = (await pglite.query(`SELECT * FROM "${table}"`)).rows;
+      // A pre-011 source has only the explicitly saved combined switch.
+      if (table === "chat_prefs" && !columns.includes("memory_auto_generate")) {
+        columns.push("memory_auto_generate");
+        for (const row of rows) row.memory_auto_generate = row.memory_enabled === true;
+      }
       let copied = 0;
       for (const row of rows) {
         const values = columns.map((column) => row[column]);

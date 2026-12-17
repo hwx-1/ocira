@@ -251,3 +251,230 @@ test("named agent RPCs reject network clients, even on an open personal daemon",
     }
   } finally { await app.stop(); }
 }, 30_000);
+
+
+test("desktop thread read policy changes actual outgoing model requests and survives restart; WS cannot edit it", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ocira-thread-policy-"));
+  const wire: string[] = [];
+  const relay = createServer(async (req, res) => {
+    if (req.url !== "/v1/chat/completions") {
+      res.writeHead(200, { "content-type": "application/json" }).end('{"data":[]}');
+      return;
+    }
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(Buffer.from(chunk));
+    wire.push(Buffer.concat(chunks).toString());
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    const emit = (delta: object, finish_reason: string | null) => {
+      const choices = [{ index: 0, delta, finish_reason }];
+      const frame = { id: "thread", object: "chat.completion.chunk", created: 1, model: "fixture", choices };
+      res.write("data: " + JSON.stringify(frame) + "\n\n");
+    };
+    emit({ role: "assistant", content: "已收到请求。" }, null);
+    emit({}, "stop");
+    res.end("data: [DONE]\n\n");
+  });
+  relay.listen(0, "127.0.0.1");
+  await once(relay, "listening");
+  const base = "http://127.0.0.1:" + (relay.address() as { port: number }).port;
+  let app = desktop(home);
+  try {
+    const model = "fixture";
+    await app.rpc("models.createLogicalModel", { id: model, displayName: "Fixture", capabilities: ["reasoning", "fast"] });
+    await app.rpc("models.addEndpoint", { logicalModelId: model, providerType: "openai-compatible", baseUrl: base + "/v1",
+      actualModelName: model, apiKey: "fixture-key" });
+    await app.rpc("settings.update", { patch: { personalization: { memoryEnabled: true, memoryAutoGenerate: true } } });
+    await app.rpc("memory.add", { content: "RECALL_BOUNDARY_TOKEN", scope: "global", pinned: true });
+    async function send(text: string, sessionId?: string, projectPath?: string) {
+      const reply = await app.rpc("chat.send", { messages: [{ role: "user", content: text }], sessionId,
+        projectPath, preferredModelId: model, strict: true });
+      while (true) {
+        const evt = await app.read();
+        if (evt.params?.chatId !== reply.chatId) continue;
+        if (evt.params.type === "chat.error") throw new Error(JSON.stringify(evt.params));
+        if (evt.params.type === "chat.done") return reply.sessionId as string;
+      }
+    }
+    const id = await send("第一轮原始对话会留存。");
+    expect(wire.at(-1)).toContain("RECALL_BOUNDARY_TOKEN");
+    const target = { kind: "chat", id };
+    const defaults = await app.rpc("memory.thread.get", target);
+    expect(defaults).toMatchObject({ read: true, contribute: true, effectiveRead: true, contributionMode: "explicit" });
+    await expect(app.rpc("memory.thread.update", { ...target, contribute: "yes" })).rejects.toThrow();
+    await expect(app.rpc("memory.thread.update", { ...target, projectPath: home, read: false })).rejects.toThrow();
+    await expect(app.rpc("memory.thread.update", { ...target, read: false })).resolves.toMatchObject({ read: false, contribute: true });
+    expect(await app.read()).toMatchObject({ params: { type: "memory.thread_updated", ...target } });
+    await send("第二轮不使用任何长期记忆。", id);
+    expect(wire.at(-1)).not.toContain("RECALL_BOUNDARY_TOKEN");
+    expect(wire.at(-1)).toContain("第一轮原始对话会留存");
+    expect((await app.rpc("memory.list")).map((row: { content: string }) => row.content)).toContain("RECALL_BOUNDARY_TOKEN");
+    await app.stop();
+    app = desktop(home);
+    expect(await app.rpc("memory.thread.get", target)).toMatchObject({ read: false, effectiveRead: false });
+    await app.rpc("memory.thread.update", { ...target, read: true });
+    await send("已重新启用。", id);
+    expect(wire.at(-1)).toContain("RECALL_BOUNDARY_TOKEN");
+
+    // Two independent owner-local threads, no extra model requests. Only age the
+    // isolated fixture after shutdown, never expose a force/clock RPC in prod.
+    const projectPath = path.join(home, "project");
+    fs.mkdirSync(projectPath);
+    await app.rpc("project.add", { path: projectPath });
+    await app.rpc("settings.update", { patch: { personalization: { memoryAutoGenerate: false } } });
+    const a = await send("这个项目统一使用 pnpm，因为能节省磁盘空间。", undefined, projectPath);
+    const b = await send("This project uses pnpm because it saves disk space.", undefined, projectPath);
+    await send("本项目放弃全量加载，因为首屏卡顿。", a);
+    await send("This project dropped loading all items due to sluggish initial load.", b);
+    const incidentProject = path.join(home, "incident");
+    fs.mkdirSync(incidentProject);
+    await app.rpc("project.add", { path: incidentProject });
+    const incidentScope = { projectPath: incidentProject };
+    await app.rpc("memory.summaries.set", { ...incidentScope, enabled: true });
+    const incidentText = "本项目已查明 ContextBudgetError，根因是工具定义过大，修复方式是按需加载工具。";
+    const incidentThread = await send(incidentText, undefined, incidentProject);
+    await app.rpc("memory.thread.update", { kind: "chat", id: incidentThread, summarize: true });
+    expect(await app.rpc("memory.summaries.run", incidentScope)).toMatchObject({ optedIn: 1, idle: 0, pending: 0 });
+    const before = wire.length;
+    const scope = { projectPath };
+    await expect(app.rpc("memory.summaries.set", { ...scope, enabled: true, owner: "another" })).rejects.toThrow();
+    expect(await app.rpc("memory.summaries.get", scope)).toMatchObject({ enabled: false, optedIn: 0, pending: 0 });
+    await expect(app.rpc("memory.thread.update", { kind: "chat", id: a, summarize: true })).rejects.toThrow();
+    await app.rpc("memory.summaries.set", { ...scope, enabled: true });
+    for (const chat of [a, b]) {
+      expect(await app.rpc("memory.thread.update", { kind: "chat", id: chat, summarize: true }))
+        .toMatchObject({ summarize: true, summaryProjectEnabled: true });
+    }
+    expect(await app.rpc("memory.summaries.run", scope)).toMatchObject({ idle: 0, optedIn: 2, pending: 0 });
+    await app.stop();
+    const fixture = new Database(path.join(home, "test.db"));
+    try {
+      const ago = Date.now() - 2 * 3600_000;
+      fixture.prepare("UPDATE chat_sessions SET created_at=?,updated_at=? WHERE project_path=?").run(ago, ago, projectPath);
+      fixture.prepare("UPDATE projects SET created_at=? WHERE path=?").run(ago - 1, projectPath);
+      fixture.prepare("UPDATE memory_summary_projects SET born=? WHERE path=?").run(ago - 1, projectPath);
+      fixture.prepare("UPDATE memory_summary_sources SET born=?,touched=?,turns=json_set(turns,'$[0].completedAt',?,'$[1].completedAt',?) WHERE path=?")
+        .run(ago - 1, ago, ago, ago, projectPath);
+      fixture.prepare("UPDATE chat_messages SET created_at=? WHERE session_id IN (?,?)").run(ago, a, b);
+      fixture.prepare("UPDATE chat_sessions SET created_at=?,updated_at=? WHERE id=?").run(ago, ago, incidentThread);
+      fixture.prepare("UPDATE projects SET created_at=? WHERE path=?").run(ago - 1, incidentProject);
+      fixture.prepare("UPDATE memory_summary_projects SET born=? WHERE path=?").run(ago - 1, incidentProject);
+      fixture.prepare("UPDATE memory_summary_sources SET born=?,touched=?,turns=json_set(turns,'$[0].completedAt',?) WHERE path=?")
+        .run(ago - 1, ago, ago, incidentProject);
+    } finally { fixture.close(); }
+    app = desktop(home);
+    expect(await app.rpc("memory.summaries.run", scope)).toMatchObject({ idle: 2, pending: 2 });
+    const pending = await app.rpc("memory.candidates.list", scope);
+    const candidate = pending.find((c: import("@myagent/protocol-sdk").SummaryCandidate) => c.evidence.insight?.kind === "decision");
+    expect(candidate.evidence.insight).toEqual({ kind: "decision", topic: "依赖管理", choice: "pnpm", rationale: "节省磁盘空间" });
+    expect(candidate).toMatchObject({ projectPath, evidence: { kind: "session-summary" } });
+    expect(candidate.evidence.sources.map((ref: { id: string }) => ref.id).sort()).toEqual([a, b].sort());
+    expect(candidate.content).toContain("pnpm");
+    expect(JSON.stringify(candidate)).not.toContain("安装依赖");
+    expect(wire).toHaveLength(before);
+    expect(await app.rpc("memory.list")).toHaveLength(1);
+    await app.rpc("memory.thread.update", { kind: "chat", id: a, contribute: false });
+    expect(await app.rpc("memory.candidates.list", scope)).toEqual([]);
+    await expect(app.rpc("memory.candidates.approve", {
+      candidateId: candidate.id, expectedRevision: candidate.revision, content: "stale"
+    })).rejects.toThrow();
+    await app.rpc("memory.thread.update", { kind: "chat", id: a, contribute: true, summarize: true });
+    await app.rpc("memory.summaries.run", scope);
+    const freshItems = await app.rpc("memory.candidates.list", scope);
+    const fresh = freshItems.find((c: import("@myagent/protocol-sdk").SummaryCandidate) => c.evidence.insight?.kind === "decision");
+    const abandoned = freshItems.find((c: import("@myagent/protocol-sdk").SummaryCandidate) => c.evidence.insight?.kind === "ruled-out");
+    expect(abandoned.evidence.insight).toEqual({ kind: "ruled-out", topic: "列表加载", choice: "全量加载", reason: "首屏卡顿" });
+    expect(wire).toHaveLength(before);
+    const question = "回顾依赖管理的选择依据和列表加载的经验。";
+    await send(question, undefined, projectPath);
+    expect(wire.at(-1)).not.toMatch(/节省磁盘空间|全量加载|首屏卡顿|sluggish initial load/u);
+    await app.rpc("memory.candidates.approve", {
+      candidateId: abandoned.id, expectedRevision: abandoned.revision, content: abandoned.content
+    });
+    expect(fresh.id).not.toBe(candidate.id);
+    expect(await app.rpc("memory.candidates.approve", {
+      candidateId: fresh.id, expectedRevision: fresh.revision, content: fresh.content
+    })).toMatchObject({ content: fresh.content, source: "manual", projectPath, pinned: false });
+    expect(await app.rpc("memory.summaries.run", scope)).toMatchObject({ pending: 0 });
+    expect(wire).toHaveLength(before + 1);
+    await send(question, undefined, projectPath);
+    expect(wire.at(-1)).toContain(fresh.content);
+    expect(wire.at(-1)).toContain(abandoned.content);
+    expect(wire.at(-1)).not.toMatch(/sluggish initial load|saves disk space|用户显式置顶的项目规则/u);
+    await send(question);
+    expect(wire.at(-1)).not.toMatch(/节省磁盘空间|首屏卡顿/u);
+    const fixtureRequests = wire.length;
+    expect(await app.rpc("memory.summaries.run", incidentScope)).toMatchObject({ idle: 1, pending: 1 });
+    expect(wire).toHaveLength(fixtureRequests);
+    const [incident] = await app.rpc("memory.candidates.list", incidentScope);
+    expect(incident.evidence).toMatchObject({ insight: { kind: "incident" }, sources: [{ id: incidentThread }] });
+    const query = "那个 8K 一开聊就报错";
+    await send(query, undefined, incidentProject);
+    expect(wire.at(-1)).not.toContain("按需加载工具");
+    const old = await app.rpc("memory.add", { scope: "project", ...incidentScope, content: "ContextBudgetError 的旧结论：LEGACY_GUESS" });
+    for (let i = 0; i < 40; ++i) {
+      await app.rpc("memory.add", { scope: "project", ...incidentScope, content: "构建编号 " + i });
+    }
+    const saved = await app.rpc("memory.candidates.approve", {
+      candidateId: incident.id, expectedRevision: incident.revision, content: incident.content,
+      supersedesId: old.id, supersedesUpdatedAt: old.updatedAt
+    });
+    expect(saved.provenance).toMatchObject({ sources: [{ kind: "chat", id: incidentThread }], edited: false });
+    expect((await app.rpc("memory.list", incidentScope)).find((x: {id: string}) => x.id === old.id).provenance)
+      .toMatchObject({ supersededBy: saved.id });
+    await send(query, undefined, incidentProject);
+    expect(wire.at(-1)).toContain("按需加载工具");
+    expect(wire.at(-1)).not.toContain("LEGACY_GUESS");
+    expect(wire.at(-1)).not.toContain(incidentThread);
+    await send(query, undefined, projectPath);
+    expect(wire.at(-1)).not.toMatch(/按需加载工具|LEGACY_GUESS/u);
+    const laterThread = await send("本项目已查明 8K 首轮报错，根因是模型窗口配置错误，修复方式是校正模型窗口。", undefined, incidentProject);
+    await app.rpc("memory.thread.update", { kind: "chat", id: laterThread, summarize: true });
+    await app.stop();
+    const aged = new Database(path.join(home, "test.db"));
+    try {
+      const ago = Date.now() - 3600_000;
+      aged.prepare("UPDATE chat_sessions SET updated_at=? WHERE id=?").run(ago, laterThread);
+      aged.prepare("UPDATE memory_summary_sources SET touched=?,turns=json_set(turns,'$[0].completedAt',?) WHERE id=?")
+        .run(ago, ago, laterThread);
+    } finally { aged.close(); }
+    app = desktop(home);
+    expect(await app.rpc("memory.summaries.run", incidentScope)).toMatchObject({ idle: 2, pending: 1 });
+    const [contradiction] = await app.rpc("memory.candidates.list", incidentScope);
+    expect(contradiction.evidence.conflicts).toEqual([{ id: saved.id, updatedAt: saved.updatedAt }]);
+    const second = await app.rpc("memory.candidates.approve", {
+      candidateId: contradiction.id, expectedRevision: contradiction.revision, content: contradiction.content
+    });
+    expect(second.provenance.conflict).toMatchObject({ topic: "对话上下文", state: "unresolved" });
+    await send(query, undefined, incidentProject);
+    expect(wire.at(-1)).not.toMatch(/按需加载工具|校正模型窗口|LEGACY_GUESS/u);
+    expect(wire.at(-1)).toMatch(/冲突/u);
+    await send("介绍项目名称与配色", undefined, incidentProject);
+    expect(wire.at(-1)).not.toMatch(/按需加载工具|校正模型窗口|项目记忆.{0,6}冲突/u);
+    await send(query, undefined, projectPath);
+    expect(wire.at(-1)).not.toMatch(/按需加载工具|校正模型窗口|项目记忆.{0,6}冲突/u);
+    expect(await app.rpc("memory.delete", { id: second.id })).toEqual({ deleted: true });
+    await send(query, undefined, incidentProject);
+    expect(wire.at(-1)).toContain("按需加载工具");
+    await app.rpc("chat.recallMessage", { sessionId: incidentThread, messageId: incident.evidence.sources[0].turn });
+    const recalled = (await app.rpc("memory.list", incidentScope)).find((x: { id: string }) => x.id === saved.id);
+    expect(recalled.provenance.sources).toEqual([]);
+    expect(recalled.content).toBe(saved.content);
+
+  } finally {
+    await app.stop();
+    relay.closeAllConnections();
+    relay.close();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+
+  const ws = await startIsolatedDaemon({ env: { BOT_WEBHOOK_ENABLED: "0" } });
+  try {
+    await expect(ws.rpc("memory.thread.get", { kind: "chat", id: "unknown" })).rejects.toThrow(/本机桌面端/);
+    await expect(ws.rpc("memory.thread.update", { kind: "task", id: "unknown", read: false })).rejects.toThrow(/本机桌面端/);
+    for (const method of ["memory.summaries.get", "memory.summaries.set", "memory.summaries.run"]) {
+      await expect(ws.rpc(method, { projectPath: "/tmp" })).rejects.toThrow(/本机桌面端/);
+    }
+  } finally {
+    await ws.stop();
+  }
+}, 45_000);

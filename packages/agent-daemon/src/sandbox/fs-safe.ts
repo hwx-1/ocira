@@ -1,3 +1,4 @@
+import { checkWriteTarget } from "./write-scope.js";
 import fs from "node:fs";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
@@ -14,7 +15,7 @@ type ApprovalRequester = (params: {
   actionType: "fs.writeFile";
   summary: string;
   payload: { filePath: string; unifiedDiff: string; rootPath?: string; rootName?: string };
-}) => Promise<ApprovalDecision>;
+}) => Promise<ApprovalDecision & { onApplied?: () => void }>;
 
 /**
  * 多根工作区：primary = 主目录（终端 cwd / 工作树基准），extra = 附加根
@@ -547,6 +548,8 @@ export function createWorkspaceTools(
 
         const finalContent = typeof decision.content === "string" ? decision.content : applied.nextContent;
         return withFileLock(fullPath, () => {
+          if (abortSignal?.aborted) return { status: "cancelled", message: "任务已取消，写入未执行" };
+          checkWriteTarget(entry.path, fullPath);
           const currentContent = fs.existsSync(fullPath) ? fs.readFileSync(fullPath, "utf8") : "";
           if (currentContent !== oldContent) {
             return {
@@ -556,6 +559,7 @@ export function createWorkspaceTools(
             };
           }
           fs.writeFileSync(fullPath, finalContent, "utf8");
+          decision.onApplied?.();
           return { status: "applied", filePath, root: entry.name, editsApplied: applied.replacements };
         });
       }
@@ -599,6 +603,8 @@ export function createWorkspaceTools(
         const finalContent = typeof decision.content === "string" ? decision.content : newContent;
 
         return withFileLock(fullPath, () => {
+          if (abortSignal?.aborted) return { status: "cancelled", message: "任务已取消，写入未执行" };
+          checkWriteTarget(entry.path, fullPath);
           const currentContent = fs.existsSync(fullPath) ? fs.readFileSync(fullPath, "utf8") : "";
           if (currentContent !== oldContent) {
             return {
@@ -609,6 +615,7 @@ export function createWorkspaceTools(
           }
           fs.mkdirSync(path.dirname(fullPath), { recursive: true });
           fs.writeFileSync(fullPath, finalContent, "utf8");
+          decision.onApplied?.();
           return { status: "applied", filePath, root: entry.name };
         });
       }
@@ -687,6 +694,8 @@ export function createWorkspaceTools(
         if (abortSignal?.aborted) return { status: "cancelled", message: "任务已取消，写入未执行" };
 
         return withFileLock(fullPath, () => {
+          if (abortSignal?.aborted) return { status: "cancelled", message: "任务已取消，写入未执行" };
+          checkWriteTarget(entry.path, fullPath);
           // 审批期间同路径文件被其他节点/任务改写时阻止写入，避免不知不觉覆盖已有素材
           if (snapshot() !== before) {
             return {
@@ -697,6 +706,7 @@ export function createWorkspaceTools(
           }
           fs.mkdirSync(path.dirname(fullPath), { recursive: true });
           fs.writeFileSync(fullPath, buffer);
+          decision.onApplied?.();
           return { status: "applied", filePath, root: entry.name, bytes: buffer.length, mimeType: mime };
         });
       }

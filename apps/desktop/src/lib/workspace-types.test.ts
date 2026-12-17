@@ -235,6 +235,26 @@ describe("workspace-types task timeline reducer", () => {
     ]);
   });
 
+  it("does not release a busy Agent for a failed queued assignment or any other outstanding claim", () => {
+    let detail = emptyDetail(true);
+    for (const event of [
+      { type: "ephemeral.agent_created", agentId: "a1" },
+      { type: "ephemeral.task_published", boardTaskId: "active" },
+      { type: "ephemeral.task_claimed", boardTaskId: "active", agentId: "a1" },
+      { type: "ephemeral.task_started", boardTaskId: "active", agentId: "a1" },
+      { type: "ephemeral.task_published", boardTaskId: "queued", assigneeAgentId: "a1" },
+      { type: "ephemeral.task_finished", boardTaskId: "queued", status: "failed", agentId: "a1" },
+      { type: "ephemeral.task_published", boardTaskId: "other" },
+      { type: "ephemeral.task_claimed", boardTaskId: "other", agentId: "a1" },
+      { type: "ephemeral.task_finished", boardTaskId: "active", status: "cancelled", agentId: "a1" }
+    ]) detail = applyTaskEvent(detail, event);
+
+    expect(detail.swarm?.agents[0]?.status).toBe("busy");
+    expect(detail.swarm?.tasks.map(task => task.status)).toEqual(["cancelled", "failed", "claimed"]);
+    detail = applyTaskEvent(detail, { type: "ephemeral.task_finished", boardTaskId: "other", status: "cancelled", agentId: "a1" });
+    expect(detail.swarm?.agents[0]?.status).toBe("idle");
+  });
+
   it("preserves an interrupted turn when replaying daemon restart recovery", () => {
     const detail = applyTaskEvent(emptyDetail(true), {
       type: "task.finished", taskId: "alpha", status: "interrupted", reason: "daemon-restart", seq: 1

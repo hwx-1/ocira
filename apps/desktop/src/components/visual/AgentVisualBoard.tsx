@@ -383,7 +383,7 @@ export function AgentVisualBoard({
         <div ref={viewportRef} className={`min-h-0 flex-1 overflow-auto ${viewMode === "agents" ? "bg-surface" : "bg-subtle/65"}`}>
           {!floating && viewMode !== "agents" && detail?.swarm && detail.swarm.tasks.length > 0 && (
             <div className="px-3 pt-3">
-              <EphemeralSwarmCard key={task.id} swarm={detail.swarm} detail={detail} defaultOpen />
+              <EphemeralSwarmCard key={task.id} taskId={task.id} swarm={detail.swarm} detail={detail} defaultOpen />
             </div>
           )}
           {!detail?.loaded ? (

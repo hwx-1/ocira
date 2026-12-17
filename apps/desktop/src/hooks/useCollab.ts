@@ -438,7 +438,7 @@ export function useCollab(enabled: boolean) {
   );
 
   const createRunTask = useCallback(
-    async (params: { runId: string; spec: string; deps?: string[]; expertId?: string; preferredModelId?: string }) => {
+    async (params: { runId: string; spec: string; deps?: string[]; contract?: RunTaskInfo["contract"]; expertId?: string; preferredModelId?: string }) => {
       const task = await daemonRpc.request<RunTaskInfo>("run.taskCreate", params);
       await refreshRunDetail(params.runId);
       return task;

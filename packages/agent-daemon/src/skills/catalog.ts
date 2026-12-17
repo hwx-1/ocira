@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import matter from "gray-matter";
+import type { ContextSource } from "../model-pool/context-sources.js";
 import type { PluginRecordView } from "@myagent/protocol-sdk/plugin-kernel";
 
 export interface SkillDefinition {
@@ -30,6 +31,7 @@ const MAX_PINNED_CHARS = 24_000;
 const DEFAULT_CONTEXT_BUDGET_CHARS = 32_000;
 
 function parseSkillFile(file: string): { name: string; description: string } {
+  file = assertInsideRoot(path.dirname(file), file);
   const stat = fs.statSync(file);
   if (!stat.isFile() || stat.size > MAX_SKILL_BYTES) throw new Error("SKILL.md 超过 1MB 或不是普通文件");
   const parsed = matter(fs.readFileSync(file, "utf8"));
@@ -58,6 +60,8 @@ export function skillFromRecord(record: PluginRecordView): SkillDefinition | und
   for (const hint of hints) {
     const candidate = path.isAbsolute(hint) ? hint : path.resolve(sourceRoot, hint);
     if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+      // Never read metadata through a package-relative escape or symlink.
+      assertInsideRoot(fs.statSync(sourceRoot).isDirectory() ? sourceRoot : path.dirname(sourceRoot), candidate);
       entryFile = candidate;
       break;
     }
@@ -95,13 +99,63 @@ export function listEnabledSkills(records: PluginRecordView[]): SkillDefinition[
 export function buildSkillIndex(skills: SkillDefinition[]): string {
   if (skills.length === 0) return "";
   const lines = skills.map((skill) =>
-    `- ${skill.name} [plugin:${skill.pluginId}]${skill.pinned ? "（已固定全文）" : ""}: ${skill.description}`
+    `- ${skill.name} [plugin:${skill.pluginId}]${skill.pinned ? "（优先加载，是否含全文以正文为准）" : ""}: ${skill.description}`
   );
   return [
     "【可用 Skills】以下仅为目录索引，不代表全文已注入。",
     "需要某项技能时调用 skill.read，参数使用 pluginId 与 name；不要执行 Skill 中提到的脚本，除非另行获得命令审批。",
     ...lines
   ].join("\n");
+}
+
+/** Only host-authorized sources can reach a particular project. An enabled
+ * record from another workspace is neither discoverable nor readable here. */
+export function visibleSkillRecord(record: PluginRecordView, projectPath?: string): boolean {
+  return record.enabled && record.trusted && skillInScope(record, projectPath);
+}
+
+/** Scope only, for refusal audit after a formerly visible tool is disabled.
+ * Never use this predicate alone to grant access. */
+export function skillInScope(record: PluginRecordView, projectPath?: string): boolean {
+  if (!record.manifest.kinds.includes("skill")) return false;
+  const roots = [record.projectPath, record.source.projectPath].filter((p): p is string => !!p);
+  if (!roots.length) return !record.source.kind.startsWith("project-");
+  return !!projectPath && roots.every(root => path.resolve(root) === path.resolve(projectPath));
+}
+
+/** New model-facing catalog. Keep name and plugin id together (names need
+ * not be unique); a pinned body is all-or-nothing and never implied by a pin.
+ * Limit in-memory body inventory even before resolving the physical route. */
+export function buildSkillSources(skills: readonly SkillDefinition[]): ContextSource[] {
+  let remaining = DEFAULT_CONTEXT_BUDGET_CHARS;
+  return skills.map(skill => {
+    const label = JSON.stringify({ pluginId: skill.pluginId, name: skill.name });
+    const index = "- " + label + (skill.pinned ? "（已固定，本步未载入全文）" : "")
+      + ": " + JSON.stringify(skill.description.slice(0, 240));
+    let full: string | undefined;
+    if (skill.pinned && remaining > 0) {
+      try {
+        const body = readSkill(skill).content;
+        if (body.length <= Math.min(MAX_PINNED_CHARS, remaining)) {
+          full = "### Skill（已载入全文）: " + label + "\n" + body;
+          remaining -= body.length;
+        }
+      } catch { /* Preserve the index; never send an OS error or host path. */ }
+    }
+    return { kind: "skill", index, pinned: skill.pinned, full };
+  });
+}
+
+/** Use UTF-16 offsets, matching JS file slices. Never break a surrogate pair.
+ * Tool reads are paged to keep a deferred large skill from immediately
+ * overflowing the next step. Direct editor/API reads stay lossless. */
+export function skillPage(file: { content: string; path: string }, offset = 0) {
+  if (!Number.isSafeInteger(offset) || offset < 0 || offset > file.content.length
+      || (file.content.charCodeAt(offset) & 0xfc00) === 0xdc00) throw new Error("Skill 分页偏移量无效");
+  let end = Math.min(offset + 1200, file.content.length);
+  if ((file.content.charCodeAt(end) & 0xfc00) === 0xdc00) end--;
+  return { path: file.path, content: file.content.slice(offset, end), offset,
+    nextOffset: end < file.content.length ? end : null, totalChars: file.content.length };
 }
 
 /** 固定全文预算：按优先级顺序装入；超出的固定项回退为索引并明确报告。 */

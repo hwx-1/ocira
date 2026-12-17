@@ -21,12 +21,33 @@ describe("local reply measurements", () => {
 
   it("retains only numeric context budgets, never the prompt, tool names or receipts", () => {
     recordEngineTiming({ type: "inference.timing", kind: "task", status: "error", timing: {
-      engineMs: 91, contextEstimatedTokens: 7020, contextWindow: 8192,
+      engineMs: 91, contextEstimatedTokens: 7020, contextWindow: 8192, contextInputLimit: 6553,
+      contextSystemTokens: 850, contextToolsTokens: 6050, contextMessageTokens: 120, contextProjectedAssistantMessages: 0,
       contextRejections: 1, contextCompactions: 2, contextOmittedDetails: 3, contextOmittedMessages: -1,
       system: "private", detail: "private", toolName: "private", toolResult: "private"
     } });
     expect(replyTimings.getSnapshot()).toEqual([{ kind: "task", status: "error", engineMs: 91,
-      contextEstimatedTokens: 7020, contextWindow: 8192, contextRejections: 1, contextCompactions: 2, contextOmittedDetails: 3 }]);
+      contextInputLimit: 6553, contextSystemTokens: 850, contextToolsTokens: 6050, contextMessageTokens: 120,
+      contextProjectedAssistantMessages: 0, contextEstimatedTokens: 7020, contextWindow: 8192, contextRejections: 1, contextCompactions: 2, contextOmittedDetails: 3 }]);
+  });
+
+  it("only accepts numeric source counts, never policies, skill names, paths or memory text", () => {
+    startReplyTiming(() => 100).finish("done", {
+      contextPolicyBlocks: 1, contextMemoryBlocks: 2, contextMemoryOmitted: 0, contextSkillBodies: 3,
+      contextSkillDeferred: 4, contextSkillIndexesOmitted: 5, memory: "private", skill: "private", path: "/private"
+    });
+    expect(replyTimings.getSnapshot()).toEqual([{ kind: "chat", status: "done", totalMs: 0,
+      contextPolicyBlocks: 1, contextMemoryBlocks: 2, contextMemoryOmitted: 0, contextSkillBodies: 3,
+      contextSkillDeferred: 4, contextSkillIndexesOmitted: 5 }]);
+  });
+
+  it("drops malformed context fields for chat replies and never stores route labels", () => {
+    startReplyTiming(() => 123).finish("done", {
+      contextInputLimit: "6553", contextSystemTokens: -1, contextToolsTokens: Number.NaN,
+      contextMessageTokens: 123.4, contextProjectedAssistantMessages: Number.MAX_SAFE_INTEGER + 1,
+      contextSource: "https://private.example", contextRoute: "secret", contextWindow: 8192
+    });
+    expect(replyTimings.getSnapshot()).toEqual([{ kind: "chat", status: "done", totalMs: 0, contextWindow: 8192 }]);
   });
 
   it("handles terminal-before-commit and a later visible frame without double counting", () => {

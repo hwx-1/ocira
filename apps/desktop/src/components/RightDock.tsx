@@ -126,8 +126,13 @@ export function RightDock(props: RightDockProps) {
   }, [open, menuOpen, onMenuOpenChange]);
   useEffect(() => {
     if (!open) setMenuOpen(false);
-    if (open && active) setVisited((prev) => prev.has(active) ? prev : new Set(prev).add(active));
-  }, [open, active]);
+    // Collapse and tab switches keep live panes; an explicitly closed tab must release them.
+    setVisited((previous) => {
+      const next = new Set([...previous].filter(id => tabs.includes(id)));
+      if (open && active) next.add(active);
+      return next.size === previous.size && [...next].every(id => previous.has(id)) ? previous : next;
+    });
+  }, [open, active, tabs]);
   useLayoutEffect(() => {
     if (open && active) {
       const list = tabList.current;
@@ -378,7 +383,7 @@ export function RightDock(props: RightDockProps) {
             <div key={id} role="tabpanel" id={`dock-pane-${id}`} aria-labelledby={`dock-tab-${id}`}
               className={open && active === id ? "h-full min-h-0" : "hidden"}
               hidden={!open || active !== id}>
-              {visited.has(id) || (open && active === id) ? panes[id] : null}
+              {tabs.includes(id) && (visited.has(id) || (open && active === id)) ? panes[id] : null}
             </div>
           ))}
         </div>

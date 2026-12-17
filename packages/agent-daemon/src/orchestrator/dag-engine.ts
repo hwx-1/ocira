@@ -1,3 +1,5 @@
+import { runContractTools, type ProtectedRun } from "./run-contract.js";
+import { preflightWriteScope, requireScopedDelivery, scopeDescription, scopesOverlap, scopeTools } from "../sandbox/write-scope.js";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { tool, type CoreMessage } from "ai";
@@ -18,6 +20,8 @@ import { daemonConfig } from "../config.js";
 import { daemonDb } from "../db/sqlite.js";
 import { expertRegistry, rankExperts, resolveExpertCandidate, hasCapability } from "../experts/loader.js";
 import { modelPool } from "../model-pool/gateway.js";
+import { sanitizeModelToolNames } from "../model-pool/tool-names.js";
+import { keepDelegatedFollowUp } from "../model-pool/context-compaction.js";
 import { ModelConnectionError, type RetryListener } from "../model-pool/model-retry.js";
 import { ThinkStreamSplitter } from "../model-pool/think-stream.js";
 import {
@@ -30,7 +34,9 @@ import {
 } from "../model-pool/tool-arg-repair.js";
 import { loadBotPrompt, loadGroupBotRole } from "../system/bot-store.js";
 import { taskGroupHandoff } from "../system/group-handoff.js";
-import { buildMemoryContext } from "../system/memory-context.js";
+import { buildScopedMemorySources } from "../system/memory-context.js";
+import { canReadTaskMemory } from "../system/thread-memory.js";
+import type { ContextSource } from "../model-pool/context-sources.js";
 import { engineSettings } from "../system/settings.js";
 import { buildDirectives } from "../system/directives.js";
 import { pluginRuntime } from "../plugin-runtime/manager.js";
@@ -51,6 +57,7 @@ import { snapshotWorkspace } from "./workspace-evidence.js";
 import { EXECUTION_GUIDE, INTERACTIVE_CLARIFICATION_CONSTRAINT, isDirectTask, resolveTurnIntent, type TaskTurnIntent } from "./prompt-intent.js";
 
 import { captureObservedReceipt, isReadOnlyTool, retryStatus, runAgentLoop, type TaskModelSelection } from "./agent-loop.js";
+import { createOrdinaryToolProfile, taskToolRestrictions } from "./tool-profile.js";
 export type { TaskModelSelection } from "./agent-loop.js";
 
 function summarizeToolLedger(entries: ToolLedgerEntry[]): string {
@@ -129,7 +136,15 @@ export interface DagEngineHooks {
   runAgentLoop?: typeof runAgentLoop;
   onNodeProgress?: (taskId: string, signal: AbortSignal | undefined, nodes: Iterable<RuntimeDagNode>) => void;
   broadcast: (event: Record<string, unknown>) => void;
+  getDelegationAttempt?: (taskId: string, signal: AbortSignal | undefined) => string | undefined;
+  delegationMaySteer?: (taskId: string, signal: AbortSignal | undefined) => boolean;
+  registerDelegation?: (taskId: string, signal: AbortSignal | undefined, swarm: EphemeralAgentSwarm) => (() => void) | undefined;
+  getRunContract?: (taskId: string) => ProtectedRun | undefined;
   getTurnIntent?: (taskId: string, round: number) => TaskTurnIntent | undefined;
+  /** Same host-only continuation as the executing root. Never used for routing or authorisation. */
+  getResumeContext?: (taskId: string, round: number) => string | undefined;
+  /** Local desktop origin checked by the host, independent of historical memory. */
+  getProjectGuidance?: (taskId: string, round: number, cwd: string) => readonly ContextSource[];
   /** 可选：为多轮续跑提供结构化的历史 user/assistant 消息数组（对标 Codex 线程上下文） */
   getConversationMessages?: (taskId: string, round: number, currentTurnPrompt: string) => CoreMessage[] | undefined;
   /** 可选：每轮结束（含 waiting_input / failed）时持久化本轮助手回复与工具账本 */
@@ -144,7 +159,7 @@ export interface DagEngineHooks {
   }) => void;
   /** 可选：在工具步之间拉取用户实时纠偏（steer）消息，不中断当前推理上下文 */
   consumeSteeringMessages?: (taskId: string) => string[];
-  getAllSystemTools: (roots: TaskRoots, taskId: string, abortSignal?: AbortSignal) => Record<SystemToolName, any>;
+  getAllSystemTools: (roots: TaskRoots, taskId: string, abortSignal?: AbortSignal, options?: { delegated?: boolean }) => Record<SystemToolName, any>;
   /** 可选：与专家能力包无关的任务级附加工具（如群任务板的认领 / 汇报），所有节点都会拿到 */
   getExtraTools?: (taskId: string) => Record<string, any>;
   /** 可选：计划人工审批；未提供时保持旧的自动执行行为 */
@@ -174,6 +189,9 @@ function describeRoots(primary: string, extra: string[]): string {
 }
 
 /** 未选择任何专家时的默认通用执行身份：不注入专家库提示词，按常规通用助手模式执行。 */
+const NO_DELEGATION = /(?:不(?:要|用|得|能)|禁止|无需|(?<!分)别)[^，。；！？,.;!?\n]{0,20}(?:并行|分工|派发|子智能体|子\s*agent)|\b(?:do not|don't|never|without)\s+(?:delegate|spawn)\b/iu;
+const COMPACT_GENERAL_ROLE = "你是务实的工程助手。先核实代码与任务现状；局部修改优先精准编辑，修改后运行针对性检查。只按当前任务和授权行事，不重复已确认的决定，不编造工具回执。工具、审批和执行结果以宿主为准。";
+
 const GENERAL_ASSISTANT_EXPERT: ExpertConfig = {
   id: DEFAULT_GENERAL_EXPERT_ID,
   name: "通用助手",
@@ -228,7 +246,7 @@ export class MultiExpertDagOrchestrator {
     onRetry?: RetryListener,
     onStructuredPlan?: () => void,
     round = 1,
-    memoryContext = "",
+    memoryContext: readonly ContextSource[] = [],
     groupHandoff?: ReturnType<typeof taskGroupHandoff>,
     groupBotPrompt = ""
   ) {
@@ -289,13 +307,23 @@ export class MultiExpertDagOrchestrator {
       !taskRecord?.untrustedEvent && !taskRecord?.groupId && extraRoots.length === 0 &&
       !userPrompt.includes("【用户通过 / 显式召唤的 Skill") &&
       isDirectTask(rawPrompt, intent);
-    const needsStructuredDag = Boolean(taskRecord?.requirePlanApproval) || (orchestratorMode !== "single" && !direct);
+    // When the user explicitly asks to delegate, the live coordinator already
+    // owns decomposition. In Auto, skip a second model-generated DAG before
+    // the same agent.create / publish sequence. Explicit DAG and approvals win.
+    const nativeDelegation = (!orchestratorMode || orchestratorMode === "auto")
+      && !taskRecord?.untrustedEvent && !taskRecord?.groupId && !taskRecord?.workerId
+      && !taskRecord?.parentTaskId && !taskRecord?.botId && !this.hooks.getRunContract?.(taskId)
+      && !userPrompt.includes("【用户通过 / 显式召唤的 Skill")
+      && !/^(?:如何|怎么|为什么|请问|how\b|why\b|what\b)/iu.test(rawPrompt.trim())
+      && !NO_DELEGATION.test(rawPrompt)
+      && /(?:并行分工|多智能体协作|(?:派发|交给|分配给|启动|创建|调用).{0,18}(?:子智能体|子\s*agent)|\b(?:delegate|spawn subagents)\b)/iu.test(rawPrompt);
+    const needsStructuredDag = Boolean(taskRecord?.requirePlanApproval) || (orchestratorMode !== "single" && !direct && !nativeDelegation);
     if (!needsStructuredDag) {
       const autoExperts = typeof expertRegistry.listAutoRoutableExperts === "function"
         ? expertRegistry.listAutoRoutableExperts()
         : expertRegistry.listExperts().filter((expert) => expert.invocationMode === "auto");
       const topMatch = autoExperts.length > 0 ? rankExperts(autoExperts, rawPrompt, 1)[0] : undefined;
-      const selectedExpertId = topMatch && topMatch.score > 0 ? topMatch.expert.id : DEFAULT_GENERAL_EXPERT_ID;
+      const selectedExpertId = !nativeDelegation && topMatch && topMatch.score > 0 ? topMatch.expert.id : DEFAULT_GENERAL_EXPERT_ID;
       const title = intent === "edit" ? "分析需求并完成修改与验证" : "处理当前任务";
       const goalSummary = intent === "edit" ? "核实代码现状、落实修改并运行验证" : "围绕用户目标直接分析并处理任务";
       return {
@@ -320,6 +348,7 @@ export class MultiExpertDagOrchestrator {
     onStructuredPlan?.();
     const plannerDirectives = [
       EXECUTION_GUIDE,
+      "并行实现节点应在 writePaths 声明互不重叠的主项目相对文件或目录，仅可用文件工具；纯阅读可填 []。需要命令、转派或集成验收的节点省略此字段，作为独占写入执行。",
       intent === "edit" ? "本轮要求修改项目。计划必须包含实际实现和验证，不能只安排调研或问题清单。" : "",
       buildDirectives()
     ].filter(Boolean).join("\n");
@@ -394,8 +423,10 @@ ${expertsCatalogText}
       onRetry,
       schema: DagExecutionPlanSchema,
       ...(groupHandoff ? { groupHandoff } : {}),
-      system: [plannerSystem, groupBotPrompt, memoryContext].filter(Boolean).join("\n\n"),
-      prompt: `${describeRoots(workspaceRoot, extraRoots)}\n用户需求: ${userPrompt}`
+      system: [plannerSystem, groupBotPrompt].filter(Boolean).join("\n\n"),
+      contextSources: memoryContext,
+      prompt: [describeRoots(workspaceRoot, extraRoots), this.hooks.getResumeContext?.(taskId, round),
+        "用户需求: " + userPrompt].filter(Boolean).join("\n")
     });
 
     return plan;
@@ -415,6 +446,7 @@ ${expertsCatalogText}
   ) {
     const nid = (id: string) => (round > 1 ? `r${round}_${id}` : id);
     let swarm: EphemeralAgentSwarm | undefined;
+    let detachDelegation: (() => void) | undefined;
     try {
       this.throwIfAborted(abortSignal);
       let structured = false;
@@ -433,10 +465,13 @@ ${expertsCatalogText}
       const memoryTask = daemonDb.getTask(taskId);
       const memoryRound = daemonDb.getTaskRound?.(taskId, round);
       const memoryQuery = memoryRound?.rawPrompt ?? memoryTask?.prompt;
-      const memoryContext = memoryTask && !memoryTask.untrustedEvent
-        ? buildMemoryContext(memoryTask.workspacePath, memoryTask.botId ?? undefined, memoryQuery,
-            { projectOnly: Boolean(memoryTask.groupId || memoryRound?.disableDocumentOutput) })
-        : "";
+      const scopedMemory = memoryTask && !memoryTask.untrustedEvent && canReadTaskMemory(taskId)
+        ? buildScopedMemorySources(memoryTask.workspacePath, memoryTask.botId ?? undefined, memoryQuery,
+            { projectOnly: Boolean(memoryTask.groupId || memoryRound?.disableDocumentOutput || memoryTask.parentTaskId || memoryTask.workerId) })
+        : [];
+      const planningRoot = workspaceRoot;
+      const guidanceForRoot = () => this.hooks.getProjectGuidance?.(taskId, round, workspaceRoot) ?? [];
+      let guidance = guidanceForRoot();
       // Resolve against the authoritative group + stable root before planning, never a worktree.
       // Capture one immutable revision per execution. Later turns re-read the current sheet.
       const publicHandoff = taskGroupHandoff(memoryTask, memoryRound?.groupBeforeMessageId);
@@ -455,12 +490,18 @@ ${expertsCatalogText}
       const groupHandoff = role
         ? { core: publicHandoff?.core ?? "", details: [...role.details, ...(publicHandoff?.details ?? [])] }
         : publicHandoff;
-      const rawPlan = await this.planDag(taskId, userPrompt, workspaceRoot, forcedExpertId, modelSelection, abortSignal, extraRoots, intent,
+      // A durable Run already owns the graph and the exact host-validated boundary.
+      const contract = this.hooks.getRunContract?.(taskId);
+      const rawPlan = contract ? {
+        goalSummary: contract.kind === "candidate" ? "生成并验证隔离候选" : "在隔离工作树复验组合结果",
+        nodes: [{ id: "step_1", title: contract.kind === "candidate" ? "交付候选" : "组合验收",
+          instruction: userPrompt, expertId: forcedExpertId ?? DEFAULT_GENERAL_EXPERT_ID, dependsOn: [], isVerificationStep: false }]
+      } : await this.planDag(taskId, userPrompt, workspaceRoot, forcedExpertId, modelSelection, abortSignal, extraRoots, intent,
         (event) => this.hooks.broadcast({
           type: "dag.node_update", taskId, nodeId: nid("planner"), expertId: "system-orchestrator",
           title: "主控调度器", status: "running", chunkKind: "status", outputChunk: retryStatus(event),
           modelRetry: event, timestamp: Date.now()
-        }), onStructuredPlan, round, memoryContext, groupHandoff, groupBotPrompt);
+        }), onStructuredPlan, round, [...scopedMemory, ...guidance], groupHandoff, groupBotPrompt);
       const normalizedPlan = DagExecutionPlanSchema.parse(rawPlan);
       validateDagDependencies(normalizedPlan);
       const routeNotes = this.normalizePlanRoutes(normalizedPlan, userPrompt, forcedExpertId);
@@ -546,8 +587,13 @@ ${expertsCatalogText}
         executionContextPrefix = [executionContextPrefix, beforeToolsResult.promptPrefix].filter(Boolean).join("\n\n");
       }
       this.throwIfAborted(abortSignal);
+      // An approved plan may only now have acquired its isolated worktree.
+      // Do not forward an uncommitted rule from the original checkout into it.
+      for (const source of guidance) if (source.kind === "project-policy") source.assertActive?.();
+      if (workspaceRoot !== planningRoot) guidance = guidanceForRoot();
+      const memoryContext = [...scopedMemory, ...guidance];
       const evidenceRoots = [workspaceRoot, ...extraRoots];
-      const evidenceBefore = intent === "edit" || intent === "resume_edit"
+      const evidenceBefore = !contract && (intent === "edit" || intent === "resume_edit")
         ? await snapshotWorkspace(evidenceRoots, abortSignal) : undefined;
       const allSystemTools = this.hooks.getAllSystemTools({ primary: workspaceRoot, extra: extraRoots }, taskId, abortSignal);
       // 模型侧工具名必须是 ASCII 安全名（OpenAI/Anthropic/Gemini 只接受 ^[a-zA-Z0-9_-]+$）。
@@ -555,27 +601,54 @@ ${expertsCatalogText}
       // 会让带点号的工具名（fs.readFile 等）直接发到官方接口并触发 AI_APICallError。
       const normalizeToolNames = true;
       const maxConcurrent = Math.max(4, engineSettings.get().execution.maxNodesPerTask * 2);
+      const turn = { userPrompt, intent, limits: taskToolRestrictions(memoryQuery ?? userPrompt) };
+      for (const node of nodeMap.values()) {
+        if (node.writePaths) node.writePaths = preflightWriteScope(workspaceRoot, node.writePaths);
+      }
+      const hasDeclarations = [...nodeMap.values()].some((n) => n.writePaths !== undefined);
+      const hasWriters = hasDeclarations || Object.keys(allSystemTools).some((name) => !isReadOnlyTool(name));
+      // Snapshot the host execution identity once; late events cannot inherit a newer attempt.
+      const delegationAttemptId = this.hooks.getDelegationAttempt?.(taskId, abortSignal);
       swarm = new EphemeralAgentSwarm({
+        workspaceRoot,
         taskId,
-        broadcast: this.hooks.broadcast,
+        broadcast: (event) => this.hooks.broadcast({
+          ...event, round, ...(delegationAttemptId ? { attemptId: delegationAttemptId } : {})
+        }),
         parentAbortSignal: abortSignal,
-        maxConcurrentPerDepth: maxConcurrent,
+        allowSteering: () => this.hooks.delegationMaySteer?.(taskId, abortSignal) ?? false,
+        maxConcurrentPerDepth: Math.min(maxConcurrent, Math.max(1, engineSettings.get().execution.maxNodesPerTask)),
         resolveScopedTools: (agent, signal) => EphemeralAgentSwarm.filterSystemTools(
-          agent.capabilities,
-          this.hooks.getAllSystemTools({ primary: workspaceRoot, extra: extraRoots }, taskId, signal)
+          agent.capabilities.flatMap(capability => {
+            if (turn.limits.noWrite && capability === "code") return ["read" as const];
+            if (turn.limits.noTerminal && capability === "terminal") return [];
+            return [capability];
+          }),
+          this.hooks.getAllSystemTools({ primary: workspaceRoot, extra: extraRoots }, taskId, signal, { delegated: true })
         ),
         runSubagent: async ({ agent, boardTask, upstreamContext, handoffIndex, tools: rawTools, abortSignal: subSignal }) => {
           // Share only the read-only group source lookup, never the parent worker's
           // board-write tools or private transcript, with a temporary subagent.
           const groupSource = publicHandoff && this.hooks.getExtraTools?.(taskId)?.["group.readSource"];
           const scopedTools = groupSource ? { ...rawTools, "group.readSource": groupSource } : rawTools;
-          const tools = normalizeToolNames
-            ? Object.fromEntries(Object.entries(scopedTools).map(([name, entry]) => [name.replaceAll(".", "_"), entry]))
-            : scopedTools;
-          const toolNames = Object.keys(scopedTools);
+          const tools = normalizeToolNames ? sanitizeModelToolNames(scopedTools) ?? {} : scopedTools;
+          const childToolProfile = createOrdinaryToolProfile({
+            catalog: tools,
+            userRequest: turn.limits.noWrite ? "只读" : turn.limits.noTerminal ? "禁止执行命令。" : "",
+            nodeInstruction: `${boardTask.title}\n${boardTask.instruction}`,
+            compact: true,
+            signal: subSignal
+          });
           const roleHint = agent.role === "lead"
             ? "你是本次协同的子主控（lead）：如需并发拆解，可用 agent.create(role='worker') 创建下级个性化执行者，用 agent.publishTask 发布任务，用 agent.waitTasks 等待汇报并汇总结果。"
             : "你是本次协同的临时执行者（worker）：请专注完成认领的子任务。";
+          // One fresh project-only retrieval per claim, never the parent's Bot,
+          // private memories, attachment analysis, private Skill or transcript.
+          // Keep these typed: every actual route fits optional evidence separately.
+          const subMemory = memoryTask?.workspacePath && !memoryTask.untrustedEvent && canReadTaskMemory(taskId)
+            ? buildScopedMemorySources(memoryTask.workspacePath, undefined,
+                [boardTask.title, boardTask.instruction].join("\n"), { projectOnly: true })
+            : [];
           const subSystem = [
             agent.systemPrompt,
             roleHint,
@@ -583,15 +656,15 @@ ${expertsCatalogText}
             describeRoots(workspaceRoot, extraRoots),
             "调用工具时，工具名称中的点对应下划线；mcp:source:tool 对应 mcp_source_tool。",
             buildDirectives(),
-            memoryContext
+            turn.limits.noWrite ? "本轮用户限定为只读，不得修改、执行命令或委派其他成员绕过限制。"
+              : turn.limits.noTerminal ? "本轮用户禁止执行命令，不得委派其他成员绕过限制。" : ""
           ]
             .filter(Boolean)
             .join("\n\n");
           const subPrompt = [
-            executionContextPrefix,
             `【认领任务】${boardTask.title}`,
             `【执行指令】${boardTask.instruction}`,
-            `【可用工具】${toolNames.join(", ") || "无系统工具"}`,
+            scopeDescription(boardTask.writePaths),
             "【交付要求】完成后输出简洁清晰的结果摘要、修改/检查的文件与剩余风险。"
           ]
             .filter(Boolean)
@@ -617,7 +690,36 @@ ${expertsCatalogText}
           let ordinaryContinuations = 0;
           const maxToolSegments = daemonConfig.taskNodeMaxSteps * 4;
           let toolArgSelfRepairs = 0;
+          let noWrite = turn.limits.noWrite;
+          let noTerminal = turn.limits.noTerminal;
+          let pendingSteerReceipts: string[] = [];
           for (let segment = 0; segment < maxToolSegments; segment++) {
+            subSignal.throwIfAborted();
+            const steering = swarm?.takeSteerInput(boardTask.id) ?? [];
+            if (steering.length) {
+              pendingSteerReceipts.push(...steering.map(input => input.requestId));
+              const text = steering.map(input => input.text).join("\n");
+              childToolProfile.steer(steering.map(input => input.text));
+              const limits = steering.map(input => taskToolRestrictions(input.text));
+              noWrite ||= limits.some(limit => limit.noWrite);
+              noTerminal ||= noWrite || limits.some(limit => limit.noTerminal);
+              messages.push(keepDelegatedFollowUp({ role: "user", content:
+                "【本机用户追加指令】仅调整此子任务后续工作。保留已完成的结果；不得重做已完成或结果不明的操作，不扩大原有权限或写入范围。\n" + text }));
+              // Only the most recent answer after the follow-up constitutes the new final delivery.
+              fullOutput = "";
+              continuedDeliverable = "";
+              ordinaryContinuations = 0;
+            }
+            const getSegmentTools = () => {
+              const current = childToolProfile.snapshot();
+              return noWrite || noTerminal ? Object.fromEntries(Object.entries(current).filter(([name]) => {
+                const canonical = name.replaceAll("_", ".");
+                if (noWrite && (canonical.startsWith("fs.write") || canonical === "fs.editFile" ||
+                  ["agent.create", "agent.publishTask"].includes(canonical))) return false;
+                return !noTerminal || canonical !== "pty.execCommand";
+              })) : current;
+            };
+            const segmentTools = getSegmentTools();
             let stepStart = fullOutput.length;
             const capture = new StreamContinuationCapture();
             const stream = modelPool.streamWithFallback({
@@ -629,11 +731,21 @@ ${expertsCatalogText}
               endpointId: route?.endpointId ?? (modelSelection?.strict === false ? undefined : modelSelection?.endpointId),
               actualModelName: route || modelSelection?.strict === false ? undefined : modelSelection?.actualModelName,
               source: route ? undefined : modelSelection?.source,
-              onRoute: (info) => { route = info; },
+              onRoute: (info) => {
+                route = info;
+                // The SDK path yields between tool steps. A local CLI or
+                // Provider-v1 runner owns its internal loop; don't promise a
+                // per-step steer there based only on tool event visibility.
+                const supported = info.toolEventsObservable === true && !info.endpointId.startsWith("provider:");
+                swarm?.setSteerSupported(boardTask.id, supported);
+              },
               onRetry: (event) => swarm?.reportProgress({
                 boardTaskId: boardTask.id, agentId: agent.id, phase: "自动重试", summary: retryStatus(event)
               }),
-              temperature: 0.2, cwd: workspaceRoot, allowWrite: true, system: subSystem, messages, tools,
+              temperature: 0.2, cwd: workspaceRoot,
+              allowWrite: !boardTask.writePaths && agent.role !== "lead" && !noWrite && Object.keys(segmentTools).some(name =>
+                ["fs_writeFile", "fs_editFile", "fs_writeAsset"].includes(name) || (!noTerminal && name === "pty_execCommand")),
+              system: subSystem, contextSources: [...subMemory, ...guidance], messages, tools: segmentTools, getStepTools: getSegmentTools,
               ...(subHandoff ? { groupHandoff: subHandoff } : {}),
               maxSteps: daemonConfig.taskNodeMaxSteps, contextManagedSteps: true, lastInputTokens,
               onContextCompacted: () => { lastInputTokens = undefined; }, abortSignal: subSignal
@@ -645,7 +757,13 @@ ${expertsCatalogText}
             const pending = new Map<string, { toolName: string; target?: string }>();
             try {
               for await (const part of stream.fullStream) {
+                subSignal.throwIfAborted();
                 if (part.type === "error") throw part.error instanceof Error ? part.error : new Error(String(part.error));
+                if (pendingSteerReceipts.length &&
+                  (part.type === "tool-call" || (part.type === "text-delta" && part.textDelta) || part.type === "finish")) {
+                  swarm?.markSteerDelivered(boardTask.id, pendingSteerReceipts);
+                  pendingSteerReceipts = [];
+                }
                 if (part.type === "tool-call") {
                   capture.addCall(part.toolCallId, part.toolName, part.args);
                   if (typeof part.toolCallId === "string" && typeof part.toolName === "string") {
@@ -693,12 +811,13 @@ ${expertsCatalogText}
               const tail = subSplitter.flush().text;
               if (tail) { fullOutput += tail; capture.addText(tail); }
             } catch (err) {
+              subSignal.throwIfAborted();
               // 工具调用写错（参数不合 schema / 工具名不存在）是模型自己的失误：把错误 + 正确参数结构回灌给它自己改，而不是把子任务打挂。
               if (isToolCallFormatError(err) && toolArgSelfRepairs < MAX_TOOL_ARG_SELF_REPAIR_ROUNDS) {
                 toolArgSelfRepairs++;
                 // 已完成的工具结果原样保留、未拿到结果的补「未执行」，避免模型重放已完成的操作
                 messages.push(...capture.closeUnfinishedStep(TOOL_CALL_NOT_EXECUTED_RESULT));
-                appendToolArgSelfRepairInstruction(messages, buildToolArgSelfRepairMessage({ error: err, tools }));
+                appendToolArgSelfRepairInstruction(messages, buildToolArgSelfRepairMessage({ error: err, tools: segmentTools }));
                 swarm?.reportProgress({
                   boardTaskId: boardTask.id, agentId: agent.id, phase: "自动纠错",
                   summary: `工具调用写错（参数或工具名），已回灌错误与参数结构并重试（${toolArgSelfRepairs}/${MAX_TOOL_ARG_SELF_REPAIR_ROUNDS}）`
@@ -722,6 +841,11 @@ ${expertsCatalogText}
               } else continuedDeliverable = "";
               continue;
             }
+            if (finishReason === "stop" && segment + 1 < maxToolSegments && swarm?.hasSteerInput(boardTask.id)) {
+              messages.push(...capture.messages);
+              continue;
+            }
+            swarm?.closeSteering(boardTask.id);
             if (!assessNodeOutput(capture.lastText, { finishReason }).ok) throw new Error(`子 Agent「${agent.name}」未产出有效结果或已达到执行上限`);
             if (agent.role === "lead") {
               const children = await swarm?.waitTasks({ publisherAgentId: agent.id, signal: subSignal, requireClaimant: true });
@@ -734,6 +858,7 @@ ${expertsCatalogText}
           throw new Error(`子 Agent「${agent.name}」达到执行上限，未完成`);
         }
       });
+      detachDelegation = this.hooks.registerDelegation?.(taskId, abortSignal, swarm);
       // A work-conserving scheduler: awaken on the first settlement, not the
       // slowest sibling. Re-read the map after each settlement because a failed
       // verification can insert repair + re-verification nodes at runtime.
@@ -772,6 +897,10 @@ ${expertsCatalogText}
           for (const node of pending) {
             if (active.size >= concurrency) break;
             if (node.status !== "pending" || !node.dependsOn.every((id) => settledDependency(id)?.status === "completed")) continue;
+            if (hasWriters && !node.clarification && node.writePaths?.length !== 0) {
+              const writers = [...active.keys()].map((id) => nodeMap.get(id)!.writePaths).filter((s) => s?.length !== 0);
+              if (writers.length >= 2 || writers.some((other) => scopesOverlap(node.writePaths, other))) continue;
+            }
             this.throwIfAborted(abortSignal);
             const prefix = [executionContextPrefix, node.instruction.includes(userPrompt) ? "" : userPrompt].filter(Boolean).join("\n\n");
             // Reserve before invoking any adapter/hook; a predecessor event can
@@ -780,7 +909,7 @@ ${expertsCatalogText}
             const job = Promise.resolve().then(async () => {
               this.throwIfAborted(abortSignal);
               await this.runSingleExpertNode(taskId, node, nodeMap, workspaceRoot, allSystemTools, modelSelection,
-                abortSignal, extraRoots, prefix, swarm, round, memoryContext, groupHandoff, groupBotPrompt);
+                abortSignal, extraRoots, prefix, swarm, round, memoryContext, groupHandoff, groupBotPrompt, turn);
               return node.id;
             });
             active.set(node.id, job);
@@ -854,6 +983,7 @@ ${expertsCatalogText}
           }
         } else {
           if (evidenceBefore.digest === evidenceAfter.digest && workNodes.every((node) => node.toolEventsObservable === true && !node.mayHaveSideEffects)) {
+            if (hasDeclarations) throw new Error("声明范围内未观察到实际修改，不扩大写入权限重试");
             // Allow one delivery attempt after known local reads. Shell, writes, plugins and opaque CLI calls are never replayed.
             const priorOutput = workNodes.map((node) => `【${node.title}】${node.output ?? ""}`).join("\n").slice(-8000);
             const retry: RuntimeDagNode = {
@@ -864,7 +994,7 @@ ${expertsCatalogText}
             nodeMap.set(retry.id, retry);
             workNodes.push(retry);
             this.emitNodeStatus(taskId, retry, "\n↪ [继续执行] 本轮尚未产生实际改动，将在原权限范围内再尝试一次。\n");
-            await this.runSingleExpertNode(taskId, retry, nodeMap, workspaceRoot, allSystemTools, modelSelection, abortSignal, extraRoots, executionContextPrefix, swarm, round, memoryContext, groupHandoff, groupBotPrompt);
+            await this.runSingleExpertNode(taskId, retry, nodeMap, workspaceRoot, allSystemTools, modelSelection, abortSignal, extraRoots, executionContextPrefix, swarm, round, memoryContext, groupHandoff, groupBotPrompt, turn);
             this.throwIfAborted(abortSignal);
             if (retry.status !== "completed") throw new Error("尝试继续执行后仍未完成，请检查节点错误和权限");
             if (retry.requestedUserInput) {
@@ -936,7 +1066,9 @@ ${expertsCatalogText}
       throw err;
     } finally {
       // A swarm may have queued work and an abort listener even before any Agent exists.
+      detachDelegation?.();
       swarm?.destroyAll(abortSignal?.aborted ? "任务已取消，自动销毁临时 Agent" : "任务结束，自动销毁临时 Agent");
+      await swarm?.drain();
     }
   }
 
@@ -1009,9 +1141,10 @@ ${expertsCatalogText}
     contextPrefix = "",
     swarm?: EphemeralAgentSwarm,
     round = 1,
-    memoryContext = "",
+    memoryContext: readonly ContextSource[] = [],
     groupHandoff?: ReturnType<typeof taskGroupHandoff>,
-    groupBotPrompt = ""
+    groupBotPrompt = "",
+    turn?: { userPrompt: string; intent: TaskTurnIntent; limits?: ReturnType<typeof taskToolRestrictions> }
   ) {
     const expert = node.expertId === DEFAULT_GENERAL_EXPERT_ID
       ? GENERAL_ASSISTANT_EXPERT
@@ -1037,26 +1170,45 @@ ${expertsCatalogText}
       }];
     }));
 
-    // Skill 读取是所有节点的基础能力；MCP/插件工具仍必须出现在专家 allowedTools 中。
+    // A public/remote worker must not even have a path back to private skill
+    // files. An explicitly summoned slash skill is already part of the request.
+    const memoryRound = daemonDb.getTaskRound?.(taskId, round);
+    const privateSkills = !taskRecord?.groupId && !taskRecord?.untrustedEvent && !taskRecord?.workerId
+      && !taskRecord?.parentTaskId && !memoryRound?.disableDocumentOutput && !groupHandoff && !groupBotPrompt;
+    const projectPath = taskRecord?.workspacePath ?? workspaceRoot;
+    // Empty catalogs have nothing to read. Avoid advertising and budgeting two
+    // unusable function schemas on every step of ordinary / small-window jobs.
+    const skillSources = privateSkills ? pluginRuntime.skillSources?.(projectPath) ?? [] : [];
     // 同上：工具名规范化与具体通道无关，始终开启（网关侧 sanitizeModelToolNames 也会兜底）。
-    const normalizeModelNames = true;
     const resolvedTools = resolveTaskTools({
       taskId,
       expert,
-      allSystemTools,
-      normalizeModelNames
+      allSystemTools, projectPath, includeSkills: skillSources.length > 0,
+      normalizeModelNames: false
     });
-    const canSwarmDelegate = Boolean(!node.clarification && swarm && (expert.capabilities?.includes("delegate") || expert.capabilities?.includes("all")));
+    const contract = this.hooks.getRunContract?.(taskId);
+    let noDelegation = NO_DELEGATION.test(memoryRound?.rawPrompt ?? taskRecord?.prompt ?? turn?.userPrompt ?? "");
+    const canSwarmDelegate = Boolean(!noDelegation && !contract && !node.writePaths && !node.clarification && swarm && (expert.capabilities?.includes("delegate") || expert.capabilities?.includes("all")));
+    const capabilityCeiling = (["read", "code", "terminal", "git", "browser"] as const).filter(cap => {
+      if (turn?.limits?.noWrite && cap === "code" || turn?.limits?.noTerminal && cap === "terminal") return false;
+      return expert.capabilities?.includes("all") || expert.capabilities?.includes(cap) || cap === "read" && expert.capabilities?.includes("code");
+    });
     const rawSwarmTools = canSwarmDelegate && swarm
-      ? swarm.createToolsForAgent({ agentId: node.id, depth: 0, canDelegate: true })
+      ? swarm.createToolsForAgent({ agentId: node.id, depth: 0, canDelegate: true, capabilityCeiling, systemToolCeiling: new Set(Object.keys(resolvedTools.scopedSystemTools ?? {})) })
       : {};
-    const swarmTools = normalizeModelNames
-      ? Object.fromEntries(Object.entries(rawSwarmTools).map(([name, entry]) => [name.replaceAll(".", "_"), entry]))
-      : rawSwarmTools;
-    const rawExtraTools = this.hooks.getExtraTools?.(taskId) ?? {};
-    const extraTools = normalizeModelNames
-      ? Object.fromEntries(Object.entries(rawExtraTools).map(([name, entry]) => [name.replaceAll(".", "_"), entry]))
-      : rawExtraTools;
+    const swarmTools = rawSwarmTools;
+    const ordinary = turn && expert.id === DEFAULT_GENERAL_EXPERT_ID && !node.clarification
+      && !taskRecord?.groupId && !taskRecord?.workerId && !taskRecord?.parentTaskId
+      && !taskRecord?.untrustedEvent && !taskRecord?.botId && !taskRecord?.expertId
+      && !groupHandoff && !groupBotPrompt && !turn.userPrompt.includes("【用户通过 / 显式召唤的 Skill");
+    const rootHistory = !node.id.includes("delivery_retry") && !node.id.startsWith("fix_")
+      && !node.id.startsWith("reverify") && node.dependsOn.length === 0;
+    const rawExtraTools = { ...this.hooks.getExtraTools?.(taskId) };
+    // The private history reader is for the originating user turn only.
+    if (!ordinary || !rootHistory || memoryRound?.disableDocumentOutput || memoryRound?.expertId) {
+      delete rawExtraTools["history.readRound"];
+    }
+    const extraTools = rawExtraTools;
 
     // 对标 Codex update_plan + request_user_input：为执行节点提供原生的实时计划更新与主动向用户提问能力。
     const rawInteractiveTools: Record<string, any> = {};
@@ -1089,17 +1241,35 @@ ${expertsCatalogText}
         }
       });
     }
-    const interactiveTools = normalizeModelNames
-      ? Object.fromEntries(Object.entries(rawInteractiveTools).map(([name, entry]) => [name.replaceAll(".", "_"), entry]))
-      : rawInteractiveTools;
+    const interactiveTools = rawInteractiveTools;
 
-    const tools = node.clarification
+    const scopedTools = contract
+      ? runContractTools(resolvedTools.tools, workspaceRoot, contract)
+      : scopeTools({ ...resolvedTools.tools, ...extraTools }, workspaceRoot, node.writePaths);
+    if (noDelegation) {
+      for (const name of Object.keys(scopedTools)) if (/^(?:task[._]spawn|worker[._]message)$/u.test(name)) delete scopedTools[name];
+    }
+    const rawNodeTools = node.clarification
       ? {
           ...Object.fromEntries(Object.entries(resolvedTools.tools).filter(([name]) => isReadOnlyTool(name) || name === "browser.fetch" || name === "browser_fetch")),
           ...interactiveTools
         }
-      : { ...resolvedTools.tools, ...swarmTools, ...extraTools, ...interactiveTools };
-    const toolNames = node.clarification
+      : { ...(canSwarmDelegate && swarm ? swarm.guardPublisherTools(scopedTools, isReadOnlyTool) : scopedTools),
+          ...swarmTools, ...interactiveTools };
+    const allNodeTools = sanitizeModelToolNames(rawNodeTools) ?? {};
+    const toolProfile = ordinary && turn
+      ? createOrdinaryToolProfile({
+          catalog: allNodeTools,
+          compact: true,
+          userRequest: memoryRound?.rawPrompt ?? taskRecord?.prompt ?? turn.userPrompt,
+          nodeInstruction: `${node.title}\n${node.instruction}`,
+          edit: turn.intent === "edit" || turn.intent === "resume_edit",
+          verify: node.isVerificationStep,
+          signal: abortSignal
+        })
+      : undefined;
+    const tools = toolProfile?.snapshot() ?? allNodeTools;
+    const toolNames = contract || node.clarification || node.writePaths
       ? Object.keys(tools)
       : [...resolvedTools.toolNames, ...Object.keys(rawSwarmTools), ...Object.keys(rawExtraTools), ...Object.keys(rawInteractiveTools)];
 
@@ -1107,10 +1277,11 @@ ${expertsCatalogText}
       n.isVerificationStep && n.dependsOn.includes(node.id));
     const promptWithContext = [
       contextPrefix,
+      scopeDescription(node.writePaths),
       dedicatedVerification ? "【验证分工】独立验证节点将执行集成检查。此处仅做必要的局部检查，交接已运行命令及结果，不重复运行集成验证。" : "",
       `【当前子任务目标】${node.title}`,
       `【详细执行指令】${node.instruction}`,
-      `【本节点可用工具】${toolNames.length > 0 ? toolNames.join(", ") : "无系统工具，只能基于已有上下文输出"}`,
+      toolProfile ? "" : `【本节点可用工具】${toolNames.length > 0 ? toolNames.join(", ") : "无系统工具，只能基于已有上下文输出"}`,
       expert.verification.length > 0
         ? `【交付验收清单】\n${expert.verification.map((item, index) => `${index + 1}. ${item}`).join("\n")}`
         : "",
@@ -1126,40 +1297,53 @@ ${expertsCatalogText}
       .filter(Boolean)
       .join("\n\n");
 
-    const swarmGuide = canSwarmDelegate
+    const swarmGuide = toolProfile && canSwarmDelegate
+      ? "\n需要并行时，按 agent_create → agent_publishTask → agent_waitTasks 协作；简单任务直接完成。"
+      : canSwarmDelegate
       ? "\n\n【多 Agent 并发协同指引】简单任务请直接完成；当需求包含多个可并行的独立子模块或需要多角色分工时，可用 agent.create 创建个性化临时子 Agent（一主多子用 role='worker'，多主多子用 role='lead' 让子组长再带下级执行者），用 agent.publishTask 发布任务让子 Agent 并发认领并阶段性汇报进度，最后用 agent.waitTasks 收集汇总结果。任务完成后系统会自动销毁全部临时 Agent。"
       : "";
-    const memoryRound = daemonDb.getTaskRound?.(taskId, round);
+    const contextSources: ContextSource[] = [...memoryContext];
     const botPersonaPrompt = groupBotPrompt || (bot ? loadBotPrompt(bot, {
+      contextSources,
       projectPath: taskRecord?.workspacePath ?? workspaceRoot,
       includeStructuredMemory: false,
-      includeMemory: !taskRecord?.untrustedEvent && !taskRecord?.groupId && !memoryRound?.disableDocumentOutput,
+      includeMemory: privateSkills && canReadTaskMemory(taskId),
       memoryQuery: memoryRound?.rawPrompt ?? taskRecord?.prompt
     }) : "");
     const systemPrompt = (botPersonaPrompt
       ? `${botPersonaPrompt}\n\n【底层能力角色参考（仅工具权限与交付风格参考，优先遵循上述 Bot 身份与职责）】\n${expert.systemPrompt}`
-      : expert.systemPrompt)
-      + (memoryContext ? `\n\n${memoryContext}` : "")
+      : toolProfile ? COMPACT_GENERAL_ROLE : expert.systemPrompt)
       + `${swarmGuide}\n\n${describeRoots(workspaceRoot, extraRoots)}`
-      + (() => {
-          const skillContext = pluginRuntime.skillPrompt();
-          return skillContext ? `\n\n${skillContext}` : "";
-        })()
-      + "\n调用工具时，工具名称中的点对应下划线；mcp:source:tool 对应 mcp_source_tool。"
+      + (toolProfile ? "" : "\n调用工具时，工具名称中的点对应下划线；mcp:source:tool 对应 mcp_source_tool。")
       + (() => {
           const directives = buildDirectives();
           return directives ? `\n\n${directives}` : "";
         })();
 
     try {
-      const structuredHistory = !node.id.includes("delivery_retry") && !node.id.startsWith("fix_") && !node.id.startsWith("reverify") && node.dependsOn.length === 0
+      contextSources.push(...skillSources);
+      const structuredHistory = rootHistory
         ? this.hooks.getConversationMessages?.(taskId, round, promptWithContext)
         : undefined;
       const execute = this.hooks.runAgentLoop ?? runAgentLoop;
       const { fullOutput, finalText, continuedBody, finishReason } = await execute({
         taskId, round, node, expert, modelSelection, workspaceRoot, signal: abortSignal, prompt: promptWithContext,
-        allowWrite: !node.clarification && (hasCapability(expert, "code") || hasCapability(expert, "terminal")),
-        systemPrompt, structuredHistory, groupHandoff, tools,
+        allowWrite: !contract && !node.writePaths && !node.clarification && !turn?.limits?.noWrite && (hasCapability(expert, "code") || hasCapability(expert, "terminal")),
+        systemPrompt, contextSources, structuredHistory, groupHandoff, tools,
+        ...(toolProfile ? { getStepTools: () => {
+          const current = toolProfile.snapshot();
+          return noDelegation ? Object.fromEntries(Object.entries(current).filter(([name]) =>
+            !/^(?:agent[._](?:create|publishTask)|task[._]spawn|worker[._]message)$/u.test(name))) : current;
+        } } : {}),
+        onSteering: (updates) => {
+          noDelegation ||= updates.some(update => NO_DELEGATION.test(update));
+          toolProfile?.steer(updates);
+          if (turn?.limits) for (const update of updates) {
+            const limits = taskToolRestrictions(update);
+            turn.limits.noWrite ||= limits.noWrite;
+            turn.limits.noTerminal ||= limits.noTerminal;
+          }
+        },
         broadcast: this.hooks.broadcast,
         consumeSteeringMessages: this.hooks.consumeSteeringMessages,
         progress: (chunk, retry) => this.emitNodeStatus(taskId, node, chunk, retry)
@@ -1180,6 +1364,7 @@ ${expertsCatalogText}
         return;
       }
 
+      if (!node.requestedUserInput) requireScopedDelivery(node.writePaths, node.toolLedger);
       if (node.isVerificationStep && !node.requestedUserInput) {
         const verdict = assessVerification(finalText, node.instruction, node.toolLedger ?? []);
         if (!verdict.passed) {
@@ -1189,7 +1374,7 @@ ${expertsCatalogText}
           this.emitNodeStatus(taskId, node, `\n⚠️ [验证未通过] 节点 ${node.id} ${node.error}。\n`);
           // Only observed check failures, not unsupported/stale prose or absent
           // results, can trigger a fix and re-verification.
-          if (verdict.recoverableFailure) this.spawnAutoFixLoop(taskId, node, finalText, nodeMap);
+          if (verdict.recoverableFailure && ![...nodeMap.values()].some((n) => n.writePaths)) this.spawnAutoFixLoop(taskId, node, finalText, nodeMap);
           return;
         }
         node.verification = verdict.evidence;

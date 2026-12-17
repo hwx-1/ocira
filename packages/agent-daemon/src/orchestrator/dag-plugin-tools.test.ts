@@ -72,6 +72,7 @@ import type { ProviderMessage } from "../model-provider-runtime/protocol.js";
 /** DAG 只消费 fullStream；这里用真实 Provider Agent 循环驱动同一组工具与消息断言。 */
 function providerStream(params: {
   system: string;
+  contextSources?: import("../model-pool/context-sources.js").ContextSource[];
   prompt: string;
   tools: Record<string, never>;
   abortSignal?: AbortSignal;
@@ -83,6 +84,7 @@ function providerStream(params: {
   void runProviderTask({
     logicalModelId: "provider:dGVzdA==.bW9jaw==",
     system: params.system,
+    contextSources: params.contextSources,
     prompt: params.prompt,
     tools: params.tools,
     taskId: "dag-test",
@@ -322,6 +324,32 @@ describe("DAG 中的 Skill 与动态工具", () => {
     expect(requests[1].messages.some((m) => m.role === "tool" && m.content.includes("用户拒绝"))).toBe(true);
     pluginRuntime.mcp.stopServer("mcp-allowed");
     pluginRuntime.mcpApprovalHandler = undefined;
+  });
+
+  it("目录和两种分页工具绑定同一项目，读取前重新验证启用和信任状态", async () => {
+    const local = { ...record, projectPath: tmp };
+    state.records = [local];
+    fs.appendFileSync(path.join(tmp, "SKILL.md"), "技".repeat(6000));
+    fs.writeFileSync(path.join(tmp, "notes.md"), "资".repeat(1350));
+    const other = path.join(tmp, "unrelated");
+    expect(pluginRuntime.skillSources(other)).toHaveLength(0);
+    expect(pluginRuntime.skillSources(tmp)).toHaveLength(1);
+    const tools = pluginRuntime.skillTools("task-pager", tmp);
+    const args = { pluginId: record.id, name: "dag-demo" };
+    const ctx = { toolCallId: "read", messages: [] };
+    const first = await tools.skill_host_read.execute!(args, ctx);
+    expect(first).toMatchObject({ offset: 0, nextOffset: 1200 });
+    expect(await tools.skill_host_read.execute!({ ...args, offset: 1200 }, ctx))
+      .toMatchObject({ content: "技".repeat(1200), offset: 1200, nextOffset: 2400 });
+    expect(await tools.skill_host_readResource.execute!({ ...args, resource: "notes.md", offset: 1200 }, ctx))
+      .toMatchObject({ content: "资".repeat(150), nextOffset: null });
+    await expect(pluginRuntime.skillTools("task-other", other).skill_host_read.execute!(args, ctx)).rejects.toThrow(/无权/);
+    for (const changes of [{ enabled: false }, { trusted: false }]) {
+      state.records = [{ ...local, ...changes }];
+      await expect(tools.skill_host_read.execute!(args, ctx)).rejects.toThrow(/无权/);
+      await expect(tools.skill_host_readResource.execute!({ ...args, resource: "notes.md" }, ctx)).rejects.toThrow(/无权/);
+    }
+    expect(state.audit).toHaveBeenCalledWith(expect.objectContaining({ pluginId: record.id, decision: "denied" }));
   });
 
   it("停用后 skillPrompt 与读取都拒绝，且不再注入索引并记录拒绝审计", () => {

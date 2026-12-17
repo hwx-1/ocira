@@ -82,3 +82,139 @@ it("rolls back checkpoint completion with the event and never transfers a pendin
   expect(checkpoints.readCheckpoint(id)).toMatchObject({ status: "completed", delivery: "workspace" });
   expect(checkpoints.recordNodeProgress(id, attemptId, progress)).toBe(false);
 });
+
+it("binds read-only pages to one live attempt and its historical host receipts, never another scope", async () => {
+  const { createTaskHistoryReader } = await import("./task-history-reader.js");
+  const { estimateContextTokens } = await import("../model-pool/context-compaction.js");
+  const id = "archive";
+  let attemptId = create(id);
+  for (let round = 1; round <= 9; round++) {
+    const failed = round === 2;
+    const transcript = { content: failed ? "FAILED_RESPONSE_DO_NOT_REPLAY" : "正文".repeat(900) + "结论",
+      toolSummary: "password=should_not_escape" };
+    checkpoints.recordNodeProgress(id, attemptId, progress);
+    attempts.settleAttempt(db.getTask(id)!, { status: failed ? "failed" : "completed", attemptId, transcript });
+    db.queueTaskFollowUp(id, round, { prompt: "private-injection", rawPrompt: "第" + (round + 1) + "轮", attachmentIds: [] });
+    db.updateTaskStatus(id, "running");
+    attemptId = attempts.beginAttempt(id, round + 1);
+  }
+  // Add an eleventh round: 2 and 3 are outside the recent 7, but still inspectable.
+  attempts.settleAttempt(db.getTask(id)!, { status: "completed", attemptId });
+  db.queueTaskFollowUp(id, 10, { prompt: "继续", rawPrompt: "继续", attachmentIds: [] });
+  db.updateTaskStatus(id, "running");
+  const active = attempts.beginAttempt(id, 11);
+  const signal = new AbortController();
+  const tool = createTaskHistoryReader(db.getTask(id)!, active, signal.signal)!;
+  expect(tool.parameters.safeParse({ round: 2, taskId: "another" }).success).toBe(false);
+  const read = (round: number, offset = 0) => tool.execute!({ round, offset }, { toolCallId: "check", messages: [] });
+  const failed = await read(2);
+  expect(failed).toMatchObject({ available: true, host: { status: "failed", possibleChanges: true } });
+  expect(JSON.stringify(failed)).not.toContain("FAILED_RESPONSE");
+  const old = await read(3);
+  expect(old).toMatchObject({ available: true, host: { status: "completed", nodes: [1, 2] } });
+  expect(estimateContextTokens(old)).toBeLessThanOrEqual(800);
+  expect(JSON.stringify(old)).not.toMatch(/private-injection|should_not_escape/);
+  expect("nextOffset" in old && old.nextOffset).toBeGreaterThan(0);
+  if ("nextOffset" in old && typeof old.nextOffset === "number") expect(await read(3, old.nextOffset)).toMatchObject({ available: true });
+  for (const r of [1, 4, 11, 99]) expect(await read(r)).toEqual({ available: false });
+  db.appendTaskTranscript({ taskId: id, round: 3, role: "assistant", content: "unbound reply", status: "completed" });
+  expect(await read(3)).not.toHaveProperty("text");
+  expect(await read(3, 1)).toEqual({ available: false });
+  db.db.prepare("UPDATE tasks SET archived_at=123 WHERE id=?").run(id);
+  expect(await read(3)).toEqual({ available: false });
+  db.db.prepare("UPDATE tasks SET archived_at=NULL, group_id='different' WHERE id=?").run(id);
+  expect(await read(3)).toEqual({ available: false });
+  db.db.prepare("UPDATE tasks SET group_id=NULL WHERE id=?").run(id);
+  attempts.beginAttempt(id, 11);
+  expect(await read(3)).toEqual({ available: false });
+  signal.abort();
+  await expect(read(3)).rejects.toThrow();
+});
+
+it("carries only bounded current-generation references over short follow-ups, never authority or command text", async () => {
+  const id = "local-chain", owner = "desktop-owner";
+  const execution = (rawPrompt: string) => ({ prompt: "INJECTED", rawPrompt, attachmentIds: [] });
+  db.createTask({ id, prompt: "private", workspacePath: home, status: "running", execution: execution("初始目标") });
+  let attemptId = attempts.beginAttempt(id, 1, undefined, owner);
+  const advance = (from: number, prompt: string, as = owner) => {
+    db.queueTaskFollowUp(id, from, execution(prompt));
+    db.updateTaskStatus(id, "running");
+    return attempts.beginAttempt(id, from + 1, undefined, as);
+  };
+  attempts.settleAttempt(db.getTask(id)!, { status: "completed", attemptId,
+    checks: [{ key: "hidden", runner: "INTERNAL_COMMAND", status: "passed", exitCode: 0 }] });
+  attemptId = advance(1, "切换目标");
+  const replaced = attemptId;
+  db.createApproval({ id: "replaced", taskId: id, attemptId, actionType: "fs.writeFile", summary: "PRIVATE", payload: {} });
+  db.resolveApproval("replaced", false);
+  attemptId = attempts.beginAttempt(id, 2, undefined, owner);
+  expect(checkpoints.recordPossibleChanges(id, replaced)).toBe(false);
+  expect(checkpoints.recordPossibleChanges(id, attemptId)).toBe(true);
+  checkpoints.recordNodeProgress(id, attemptId, [{ status: "running" }]);
+  db.createApproval({ id: "lost", taskId: id, attemptId, actionType: "fs.writeFile",
+    summary: "PRIVATE", payload: { content: "RAW_APPROVAL_PAYLOAD" } });
+  const { recoverInterruptedTaskEvents } = await import("./startup-recovery.js");
+  recoverInterruptedTaskEvents();
+  for (let round = 3; round <= 15; round++) {
+    attemptId = advance(round - 1, "继续");
+    const text = checkpoints.resumeContext(id, round, { owner, attemptId })!;
+    expect(text).toContain("第 1 轮当时检查通过 1/1");
+    expect(text).toContain("过期1");
+    expect(text).toContain("未结目标参见第 2 轮");
+    expect(text).toContain("副作用");
+    expect(text).not.toMatch(/拒绝|PRIVATE|RAW_|INTERNAL_|INJECTED|desktop-owner|切换目标/);
+    expect(text.length).toBeLessThan(300);
+    expect(checkpoints.resumeContext(id, round, { owner: "another", attemptId })).toBeUndefined();
+    expect(checkpoints.resumeContext(id, round, { owner, attemptId: replaced })).toBeUndefined();
+    expect(checkpoints.resumeContext(id, round)).toBeUndefined();
+    attempts.settleAttempt(db.getTask(id)!, { status: "failed", attemptId });
+  }
+  db.rewindTask(id, 2, 0, execution("重写"));
+  db.updateTaskStatus(id, "running");
+  attemptId = attempts.beginAttempt(id, 2, undefined, owner);
+  expect(checkpoints.resumeContext(id, 2, { owner, attemptId })).not.toMatch(/过期|副作用|未结目标/);
+  attempts.settleAttempt(db.getTask(id)!, { status: "failed", attemptId });
+  attemptId = advance(2, "继续", "another");
+  expect(checkpoints.resumeContext(id, 3, { owner: "another", attemptId })).toBeUndefined();
+});
+
+it("ties file receipts to an approved, live host invocation, never an approval or a later attempt alone", () => {
+  const id = "file-receipt";
+  const attemptId = create(id);
+  const record = (approvalId: string, actionType = "fs.writeFile") => {
+    db.createApproval({ id: approvalId, taskId: id, attemptId, actionType,
+      summary: "private path", payload: { filePath: "private.txt", unifiedDiff: "secret" } });
+  };
+  expect(checkpoints.recordPossibleChanges(id, attemptId)).toBe(true);
+  record("write-1");
+  expect(checkpoints.recordFileWrite(id, attemptId, "write-1")).toBe(false);
+  db.resolveApproval("write-1", true);
+  expect(checkpoints.readCheckpoint(id)).not.toHaveProperty("appliedFileWrites");
+  expect(checkpoints.recordFileWrite(id, attemptId, "write-1")).toBe(true);
+  expect(checkpoints.recordFileWrite(id, attemptId, "write-1")).toBe(false);
+  record("cmd", "pty.execCommand");
+  db.resolveApproval("cmd", true);
+  expect(checkpoints.recordFileWrite(id, attemptId, "cmd")).toBe(false);
+  record("write-2");
+  db.resolveApproval("write-2", true);
+  const point = checkpoints.readCheckpoint(id);
+  expect(point).toMatchObject({ appliedFileWrites: 1, possibleChanges: true, totalChecks: 0, completed: 0 });
+  expect(checkpoints.receiptSummary(point)).toContain("文件工具已写入 1 次");
+  expect(JSON.stringify(point)).not.toMatch(/private|secret|write-1/);
+  const next = attempts.beginAttempt(id, 1);
+  expect(checkpoints.recordFileWrite(id, attemptId, "write-2")).toBe(false);
+  expect(checkpoints.recordFileWrite(id, next, "write-2")).toBe(false);
+  expect(checkpoints.readCheckpoint(id)).not.toHaveProperty("appliedFileWrites");
+});
+
+it("prefers the actual delivery over the starting Git revision and never claims a clean worktree", async () => {
+  const { gitResumeNotice, sampleTaskGit } = await import("./task-git-checkpoint.js");
+  const head = "1".repeat(40), start = "2".repeat(40);
+  expect(gitResumeNotice(head, start, { head, index: "changed" })).toMatch(/上轮交付提交一致.*有差异.*未核对工作区/);
+  expect(gitResumeNotice(start, head, { head })).toMatch(/上轮交付提交不同.*暂存区未核对/);
+  expect(gitResumeNotice(head)).toBe("当前 Git 版本未核对。");
+  expect(gitResumeNotice("invalid revision", start, { head })).toBe("");
+  // This directory is nested inside the checkout. It is not itself a Git root.
+  expect(await sampleTaskGit(path.resolve("src"), true, new AbortController().signal)).toBeUndefined();
+  expect(await sampleTaskGit(path.resolve("../.."), true, AbortSignal.abort())).toBeUndefined();
+});

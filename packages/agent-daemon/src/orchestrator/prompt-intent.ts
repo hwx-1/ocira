@@ -51,7 +51,7 @@ export function requiresWorkspaceChangeEvidence(prompt: string): boolean {
 }
 
 // Short replies may select an earlier proposal. Never infer permission from an assistant message.
-function isDecisionReply(input: string): boolean {
+export function isDecisionReply(input: string): boolean {
   if (input.length > 160) return false;
   const reply = input.trim().replace(/[，。！,.!、？?/\s]+/g, "");
   return /^(?:好的?|行|可以|同意|确认|请|那就|嗯)?(?:全部|全都|都|就|直接)?(?:按照?|根据|采纳|用)(?:你的?|上述|上面|这个|这版)?(?:推荐|建议|方案|默认|说的)?(?:的?方案|选项|办)?(?:来|进行|去)?(?:开始|直接)?(?:动手)?(?:修改|执行|做|实施|实现|改代码|写代码|落地|推荐|吧)?$/.test(reply)

@@ -27,6 +27,8 @@ export interface TaskCheckpoint {
   failed: number;
   verified: number;
   possibleChanges: boolean;
+  /** Host-observed workspace file writes. Missing means no proof, not no changes. */
+  appliedFileWrites?: number;
   totalChecks: number;
   passedChecks: number;
   delivery?: "task_branch" | "workspace" | "draft" | "applied";
@@ -62,6 +64,54 @@ export const TaskBotReviewParamsSchema = z.object({
 }).strict();
 export type TaskBotReviewParams = z.infer<typeof TaskBotReviewParamsSchema>;
 
+export const DelegatedTaskReadParamsSchema = z.object({
+  taskId: z.string().min(1).max(160).regex(/^\S+$/u),
+  boardTaskId: z.string().min(1).max(160).regex(/^\S+$/u),
+  beforeSeq: z.number().int().positive().max(Number.MAX_SAFE_INTEGER).optional(),
+  limit: z.number().int().positive().max(50).optional()
+}).strict();
+export type DelegatedTaskReadParams = z.infer<typeof DelegatedTaskReadParamsSchema>;
+
+export const DelegatedTaskStopParamsSchema = DelegatedTaskReadParamsSchema
+  .pick({ taskId: true, boardTaskId: true }).extend({ attemptId: BotReviewAttemptIdSchema }).strict();
+export type DelegatedTaskStopParams = z.infer<typeof DelegatedTaskStopParamsSchema>;
+export type DelegatedTaskStopResult = { status: "requested" | "already_requested" | "not_active" };
+
+export const DelegatedTaskSteerParamsSchema = DelegatedTaskStopParamsSchema.extend({
+  requestId: z.string().uuid(),
+  text: z.string().trim().min(1).max(600)
+}).strict();
+export type DelegatedTaskSteerParams = z.infer<typeof DelegatedTaskSteerParamsSchema>;
+export type DelegatedTaskSteerResult = { status: "queued" | "duplicate" | "not_active" | "queue_full" };
+
+export interface DelegatedTaskEvent {
+  seq: number;
+  createdAt: number;
+  kind: "published" | "claimed" | "started" | "progress" | "stop_requested" | "steer_queued" | "steer_delivered" | "steer_dropped" | "finished";
+  requestId?: string;
+  text?: string;
+  phase?: string;
+  percent?: number;
+  status?: "completed" | "failed" | "cancelled";
+}
+
+/** Read-only projection of a temporary worker's saved public activity, not a model transcript. */
+export interface DelegatedTaskDetail {
+  taskId: string;
+  boardTaskId: string;
+  attemptId: string | null;
+  round: number | null;
+  title: string | null;
+  status: "open" | "claimed" | "running" | "stopping" | "completed" | "failed" | "cancelled" | "interrupted" | "unknown";
+  canStop?: boolean;
+  canSteer?: boolean;
+  agentId: string | null;
+  agentName: string | null;
+  events: DelegatedTaskEvent[];
+  nextBeforeSeq: number | null;
+  historyIncomplete: boolean;
+}
+
 export const RpcRequestSchema = z.object({
   jsonrpc: z.literal("2.0"),
   id: z.union([z.string(), z.number()]),
@@ -70,6 +120,9 @@ export const RpcRequestSchema = z.object({
     "task.cancel",
     "task.list",
     "task.events",
+    "task.delegation.read",
+    "task.delegation.stop",
+    "task.delegation.steer",
     "task.reviewBotResult",
     "task.artifacts",
     "task.followUp",
@@ -159,6 +212,8 @@ export const RpcRequestSchema = z.object({
     "project.add",
     "project.remove",
     "project.list",
+    "project.guidance.get",
+    "project.guidance.update",
     "project.conversations.export",
     "project.conversations.preview",
     "project.conversations.import",
@@ -196,10 +251,18 @@ export const RpcRequestSchema = z.object({
     "pluginV2.provider.setEnabled",
     "skills.list",
     "skills.read",
+    "memory.thread.get",
+    "memory.thread.update",
     "memory.list",
     "memory.add",
     "memory.update",
     "memory.delete",
+    "memory.candidates.list",
+    "memory.candidates.approve",
+    "memory.candidates.reject",
+    "memory.summaries.get",
+    "memory.summaries.set",
+    "memory.summaries.run",
     "bot.create",
     "bot.update",
     "bot.delete",
@@ -231,6 +294,9 @@ export const RpcRequestSchema = z.object({
     "bot.run.cancel",
     "bot.run.retry",
     "bot.run.review",
+    "bot.reminder.claim",
+    "bot.reminder.confirm",
+    "bot.reminder.finish",
     "group.create",
     "group.rename",
     "group.delete",
@@ -462,7 +528,24 @@ export type DaemonEvent = (
       timestamp?: number;
     }
   | {
-      /** 临时多 Agent 协同：子任务完成或失败 */
+      /** User requested stop; the claim can still be draining. */
+      type: "ephemeral.task_stop_requested";
+      taskId: string;
+      boardTaskId: string;
+      attemptId?: string;
+      round?: number;
+    }
+  | {
+      /** Metadata only; instruction content belongs to the live claim. */
+      type: "ephemeral.task_steer_queued" | "ephemeral.task_steer_delivered" | "ephemeral.task_steer_dropped";
+      taskId: string;
+      boardTaskId: string;
+      requestId: string;
+      attemptId?: string;
+      round?: number;
+    }
+  | {
+      /** 临时多 Agent 协同：子任务完成、失败或取消 */
       type: "ephemeral.task_finished";
       taskId: string;
       boardTaskId: string;
@@ -540,6 +623,8 @@ export type DaemonEvent = (
     }
   | {
       type: "task.finished";
+      botReminder?: boolean;
+      botReminderSilent?: boolean;
       taskId: string;
       round?: number;
       attemptId?: string;
@@ -587,6 +672,8 @@ export type DaemonEvent = (
   | {
       /** 计划已生成并等待人工决定；plan 与 dag.plan_created 一致 */
       type: "plan.review_required";
+      botReminder?: boolean;
+      botReminderSilent?: boolean;
       taskId: string;
       approvalId: string;
       round: number;
@@ -664,6 +751,8 @@ export type DaemonEvent = (
     }
   | {
       type: "approval.required";
+      botReminder?: boolean;
+      botReminderSilent?: boolean;
       approvalId: string;
       taskId: string;
       riskLevel: "medium" | "high";
@@ -814,6 +903,7 @@ export type DaemonEvent = (
   | {
       type: "memory.updated";
     }
+  | { type: "memory.thread_updated"; kind: ThreadMemoryTarget["kind"]; id: string }
   | { type: "task.artifact_created"; taskId: string; round?: number; artifact: AttachmentInfo }
   | {
       type: "task.vision_analyzed";
@@ -1166,6 +1256,17 @@ export interface ProjectInfo {
   createdAt: number;
 }
 
+/** Only metadata travels back to the local desktop. Never return file contents. */
+export const ProjectGuidanceStatusSchema = z.object({
+  projectPath: z.string().min(1),
+  revision: z.string().min(1),
+  enabled: z.boolean(),
+  root: z.string().min(1).optional(),
+  files: z.array(z.object({ path: z.string().min(1), bytes: z.number().int().nonnegative() })),
+  issue: z.enum(["unsafe", "oversize", "sensitive", "encoding", "unavailable", "changed"]).optional()
+});
+export type ProjectGuidanceStatus = z.infer<typeof ProjectGuidanceStatusSchema>;
+
 /** 本机上传附件或生成文件；字节通过 attachment.get 按需读取。 */
 export interface AttachmentInfo {
   kind?: "image" | "document" | "artifact";
@@ -1189,6 +1290,40 @@ export interface PluginInfo {
   /** 是否启用：停用后其专家不参与路由 */
   enabled: boolean;
   createdAt: number;
+}
+
+export const ThreadMemoryTargetSchema = z.object({
+  kind: z.enum(["task", "chat"]),
+  id: z.string().min(1).max(160)
+}).strict();
+
+export const ThreadMemoryUpdateSchema = ThreadMemoryTargetSchema.extend({
+  read: z.boolean().optional(),
+  contribute: z.boolean().optional(),
+  summarize: z.boolean().optional()
+}).refine(input => input.read !== undefined || input.contribute !== undefined || input.summarize !== undefined, "至少设置一个记忆开关");
+
+export type ThreadMemoryTarget = z.infer<typeof ThreadMemoryTargetSchema>;
+
+export interface ThreadMemoryPolicy extends ThreadMemoryTarget {
+  read: boolean;
+  contributionMode: "candidate" | "explicit";
+  contribute: boolean;
+  effectiveRead: boolean;
+  effectiveContribute: boolean;
+  /** Present only on a project thread with attested, owner-local turns. Never implied by contribute. */
+  summarize?: boolean;
+  summaryProjectEnabled?: boolean;
+}
+
+export interface MemorySummaryStatus {
+  projectPath: string;
+  enabled: boolean;
+  memoryEnabled: boolean;
+  optedIn: number;
+  idle: number;
+  lastScan: number | null;
+  pending: number;
 }
 
 /** 持久化对话会话（chat.sessions） */
@@ -1245,6 +1380,17 @@ export interface ChatMessageView {
   createdAt: number;
 }
 
+/** Local desktop review metadata. Never inject source identifiers into prompts. */
+export interface ProjectMemoryProvenance {
+  sources?: MemorySummarySource[];
+  historicalCheck?: string;
+  supersededAt?: number;
+  supersededBy?: string | null;
+  edited?: boolean;
+  /** Computed for active reviewed experience in the exact same project. */
+  conflict?: { topic: string; state: "unresolved" };
+}
+
 /** 记忆条目：global = 跨项目用户偏好；project = 指定项目约定；bot = 指定机器人经验（memory.list） */
 export interface MemoryEntry {
   id: string;
@@ -1259,7 +1405,31 @@ export interface MemoryEntry {
   pinned?: boolean;
   sourceTaskId?: string | null;
   sourceSessionId?: string | null;
+  provenance?: ProjectMemoryProvenance;
 }
+
+/** Pending, owner-local evidence. This is not a usable memory until reviewed. */
+interface MemoryCandidateFields {
+  id: string;
+  scope: "project";
+  projectPath: string;
+  content: string;
+  createdAt: number;
+  revision: number;
+}
+
+export interface VerificationCandidate extends MemoryCandidateFields {
+  sourceTaskId: string;
+  sourceRound: number;
+  evidence: { kind: "verification-command"; check: string };
+}
+
+export type MemorySummarySource = ThreadMemoryTarget & { turn: number; completedAt: number; verifiedRevision?: string };
+export interface SummaryCandidate extends MemoryCandidateFields {
+  evidence: { kind: "session-summary"; sources: MemorySummarySource[]; insight?: import("./memory-insights.js").MemorySummaryInsight;
+    conflicts?: Array<{ id: string; updatedAt: number }> };
+}
+export type MemoryCandidate = VerificationCandidate | SummaryCandidate;
 
 /** 群聊房间：多个 Bot 在同一项目下并行工作 */
 export interface GroupInfo {
@@ -1550,7 +1720,22 @@ export interface RunInfo {
 /** pending = 依赖未满足；ready = 可派发；dispatched = 已起 worker；blocked = 上游失败/熔断 */
 export type RunTaskStatus = "pending" | "ready" | "dispatched" | "completed" | "failed" | "blocked";
 
+/** A confirmed interface is immutable input; candidates never write into the user's checkout. */
+export type RunTaskContract =
+  | { kind: "interface" }
+  | { kind: "candidate"; writePaths: string[]; checks: string[] }
+  | { kind: "integration"; checks: string[] };
+
 export interface RunTaskInfo {
+  contract?: RunTaskContract;
+  evidence?: {
+    baseRef: string;
+    commitSha?: string;
+    passedChecks: number;
+    totalChecks: number;
+    delivery?: TaskCheckpoint["delivery"];
+    inputs: Array<{ id: string; version: string }>;
+  };
   id: string;
   runId: string;
   spec: string;

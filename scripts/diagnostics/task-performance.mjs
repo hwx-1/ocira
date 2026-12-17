@@ -1,6 +1,7 @@
 // Offline coordinator benchmark. Run at the repository root using Node 24.x after installing deps.
 // No real DB, model, plugins, shell tools, personal data, or app settings.
 // --outcomes adds a clarification and an interrupted stream after a simulated write.
+// --eval adds verified recovery and exhaustion; emit one portable, redacted report.
 import { registerHooks, stripTypeScriptTypes } from 'node:module';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { resolve, join } from 'node:path';
@@ -9,6 +10,16 @@ import { tmpdir } from 'node:os';
 import { execFileSync } from 'node:child_process';
 import { setTimeout as pause } from 'node:timers/promises';
 import assert from 'node:assert/strict';
+import { parseArgs } from 'node:util';
+import { fixtureReport } from './execution-eval.mjs';
+
+const { values: flags } = parseArgs({options: {
+  outcomes: {type:'boolean'}, snapshots: {type:'boolean'}, eval: {type:'boolean'},
+  repeat: {type:'string',default:'1'}
+}});
+assert.ok(/^(?:[1-9]|10)$/.test(flags.repeat) && (flags.eval || flags.repeat==='1'), '--repeat 1..10 requires --eval');
+assert.ok(!(flags.eval && flags.snapshots), '--snapshots outputs JSONL and cannot be mixed with --eval');
+const samples=[];
 
 const dir=pathToFileURL(resolve('packages/agent-daemon/src')+'/').href;
 const sdk=pathToFileURL(resolve('packages/protocol-sdk/src')+'/').href;
@@ -18,6 +29,8 @@ const mocks=new Map(Object.entries({
   'experts/loader.ts':'export const expertRegistry={ listAutoRoutableExperts:()=>[] }; export const rankExperts=()=>[], resolveExpertCandidate=()=>{}, hasCapability=()=>true;',
   'model-pool/gateway.ts':'export const modelPool=globalThis.__benchModel;',
   'system/settings.ts':'export const engineSettings={get:()=>({execution:{maxNodesPerTask:4}})};',
+  'system/thread-memory.ts':'export const canReadTaskMemory=()=>false;',
+  'system/history-sync.ts':'export const historySync={};',
   'system/directives.ts':'export const buildDirectives=()=>"";',
   'system/bot-store.ts':`
     function unexpectedBotAccess() { throw new Error("The benchmark has no Bot or group"); }
@@ -63,13 +76,15 @@ function populate(start,end){
 }
 const plannerDelay=120, visionDelay=120, executorDelay=120;
 const step=(id,dependsOn=[])=>({id,title:'node_'+id,instruction:'read fixture',expertId:'general-assistant',dependsOn,isVerificationStep:false});
-async function run({single=false,picture=false,edit=false,dag=false,tools=0,short=false,waiting=false,interrupted=false}={}) {
+async function run(caseId,{single=false,picture=false,edit=false,dag=false,tools=0,short=false,waiting=false,interrupted=false,recovery=false,exhausted=false}) {
   if(single) process.env.MYAGENT_ORCHESTRATOR_MODE='single';
   else delete process.env.MYAGENT_ORCHESTRATOR_MODE;
   const track={};
-  const outcomes=[], completedTools=[];
+  const outcomes=[], completedTools=[], deliveries=[];
   let calls=0, count=0, writes=0;
   const target=join(root,'0','0.ts');
+  // Same project contents at the start of each case and each repetition.
+  writeFileSync(target,payload);
   const t0=performance.now();
   const mark=label=>{track[label]??=Math.round(performance.now()-t0)};
   globalThis.__benchModel.generateStructuredWithFallback=async()=>{
@@ -83,14 +98,20 @@ async function run({single=false,picture=false,edit=false,dag=false,tools=0,shor
     const id=vision?'vision':(messages[0].content.match(/node_([ABC])/u)?.[1]??'A');
     const index=++count;
     calls++;mark(id+'_start');
+    if(!vision)mark('executor_start');
     return {fullStream:(async function* () {
       await pause(vision?visionDelay:dag?({A:60,B:300,C:160})[id]:executorDelay);
       mark(id+'_delta');
-      if((edit||interrupted)&&!vision) {
+      if((edit||interrupted)&&!vision&&(!recovery||(!exhausted&&index===2))) {
+        if(recovery)assert.ok(track.retry_start!==undefined);
         const action={toolCallId:'write_'+index,toolName:'fs_writeFile'};
-        if(interrupted) yield {type:'tool-call',...action,args:{filePath:'0/0.ts'}};
+        if(interrupted||recovery) yield {type:'tool-call',...action,args:{filePath:'0/0.ts'}};
         writes++;
         writeFileSync(target,Buffer.alloc(4096,interrupted?'w':'v'));
+        if(recovery) {
+          yield {type:'tool-result',...action,result:{status:'applied'}};
+          yield {type:'step-finish'};
+        }
         if(interrupted) {
           yield {type:'tool-result',...action,result:'fixture'};
           yield {type:'text-delta',textDelta:'partial output'};
@@ -115,35 +136,70 @@ async function run({single=false,picture=false,edit=false,dag=false,tools=0,shor
   const prepared=await prepareTaskExecution({prompt,defer:false,executionRoot:root,
     prepareEnvironment:()=>{},syncPlugins:async()=>{},analyzeImages:async()=>picture?
       analyzeImages([{filePath:img,name:'pic.png',mimeType:'image/png'}],prompt,ctrl.signal):''});
+  mark('prepared');
   const runner=new MultiExpertDagOrchestrator({
     broadcast:event=>{
       if(event.chunkKind==='text')mark('first_text_event');
+      if(event.nodeId==='delivery_retry'&&event.status==='running')mark('retry_start');
+      if(event.nodeId==='orchestrator-error'&&event.status==='failed')mark('orchestrator_error');
       if(event.toolStatus==='completed')completedTools.push(event.toolCallId);
     },
     getAllSystemTools:()=>({}),getTurnIntent:()=>waiting?'clarify':edit?'edit':'default',
-    onTurnCompleted:turn=>outcomes.push(turn.status),
+    onTurnCompleted:turn=>{
+      outcomes.push(turn.status);
+      if(turn.status==='completed') {
+        mark('delivery');
+        deliveries.push(turn.assistantOutput);
+      }
+    },
   });
   const execute=()=>runner.executeTask('fixture',prepared.prompt,root,undefined,undefined,ctrl.signal);
-  if(interrupted) await assert.rejects(execute);
+  if(exhausted) await assert.rejects(execute,/未检测到本轮工作区的文件改动/);
+  else if(interrupted) await assert.rejects(execute);
   else await execute();
   mark('done');
-  assert.equal(calls,((dag||edit)&&!single?1:0)+(picture?1:0)+(dag?3:1)+tools);
+  assert.equal(calls,((dag||edit)&&!single?1:0)+(picture?1:0)+(dag?3:1)+tools+Number(recovery));
   if(dag) assert.ok(track.C_start>=track.A_end && track.C_start<track.B_end);
   if(short) assert.equal(calls,1);
-  assert.deepEqual(outcomes,[interrupted?'failed':waiting?'waiting_input':'completed']);
-  assert.deepEqual(completedTools,interrupted?['write_1']:Array.from({length:tools},(_,i)=>'call_'+(i+1)));
-  assert.equal(writes,edit||interrupted?1:0);
-  if(writes) assert.deepEqual(readFileSync(target),Buffer.alloc(4096,interrupted?'w':'v'));
+  assert.equal(track.retry_start!==undefined,recovery);
+  // Exhaustion rejects at workspace verification, before onTurnCompleted.
+  if(exhausted)assert.ok(track.orchestrator_error!==undefined);
+  assert.deepEqual(outcomes,exhausted?[]:[interrupted?'failed':waiting?'waiting_input':'completed']);
+  assert.deepEqual(completedTools,interrupted?['write_1']:recovery&&!exhausted?['write_2']:Array.from({length:tools},(_,i)=>'call_'+(i+1)));
+  assert.equal(writes,(edit&&!exhausted)||interrupted?1:0);
+  assert.ok(readFileSync(target).equals(writes?Buffer.alloc(4096,interrupted?'w':'v'):payload),caseId);
+  // Check callback content in addition to the terminal status, exact write count, bytes and tool ledger.
+  const delivered=outcomes[0]==='completed';
+  assert.equal(deliveries.length,Number(delivered));
+  if(delivered) assert.ok(deliveries[0].includes(short?'使用紧凑视图':'sample result'),caseId);
+  if(flags.eval) {
+    const planMs=(track.planner_end??0)-(track.planner_start??0);
+    samples.push({caseId,outcome:outcomes[0]??'failed',
+      issuePhase:interrupted?'stream':recovery?'delivery':null,
+      recoveryAttempts:Number(track.retry_start!==undefined),
+      calls,completedTools:completedTools.length,writes,
+      totalMs:track.done,firstTextMs:track.first_text_event??null,
+      stagesMs:{prepare:track.prepared,plan:planMs,beforeExecution:track.executor_start-track.prepared-planMs,
+        executionAndVerification:track.done-track.executor_start},
+      // One fixed operation key per scenario. A delivery retry is not an interrupted-session recovery.
+      quality:{verification:delivered?'passed':'unknown',duplicateActions:Math.max(0,writes-1),
+        recovery:interrupted?'must_check':'none',deliveryMs:track.delivery??null,
+        failureKind:interrupted?'transport':exhausted?'verification':'unknown'},
+      usage:null});
+    return;
+  }
   console.log(JSON.stringify({single,picture,edit,dag,tools,short,waiting,interrupted,calls,ms:track,
     outcome:outcomes[0],completedTools:completedTools.length,writes}));
 }
 populate(0,1000);
-for (const options of [{single:true},{},{short:true},{picture:true},{tools:3},{dag:true},{edit:true}]) await run(options);
-if(process.argv.includes('--outcomes')) {
-  await run({waiting:true});
-  await run({interrupted:true});
+const cases={single:{single:true},direct:{},short:{short:true},vision:{picture:true},tools:{tools:3},dag:{dag:true},edit:{edit:true}};
+if(flags.outcomes||flags.eval)Object.assign(cases,{clarify:{waiting:true},interrupted:{interrupted:true}});
+if(flags.eval)Object.assign(cases,{recovered:{edit:true,recovery:true},exhausted:{edit:true,recovery:true,exhausted:true}});
+for(let i=0;i<Number(flags.repeat);i++) {
+  for(const [caseId,options] of Object.entries(cases))await run(caseId,options);
 }
-if(process.argv.includes('--snapshots')){
+if(flags.eval)console.log(JSON.stringify(fixtureReport(samples,readFileSync(fileURLToPath(import.meta.url),'utf8'))));
+if(flags.snapshots){
 let n=1000;
 for (const size of [1000,5000,10000]){
   populate(n,size);n=size;

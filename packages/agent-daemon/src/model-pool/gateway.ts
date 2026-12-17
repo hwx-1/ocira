@@ -1,5 +1,7 @@
+import { sanitizeModelToolNames } from "./tool-names.js";
+export { modelSafeToolName, sanitizeModelToolNames } from "./tool-names.js";
 import { timing } from "./turn-timing.js";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { createOpenAI } from "@ai-sdk/openai";
@@ -12,13 +14,16 @@ import {
   generateText,
   streamText,
   wrapLanguageModel,
+  zodSchema,
   type CoreMessage,
   type LanguageModelV1,
   type CoreTool
 } from "ai";
 import { z } from "zod";
 import { zodToJsonSchema } from "zod-to-json-schema";
-import { ContextSummaryError, estimateContextTokens, isContextBudgetError } from "./context-compaction.js";
+import { ContextSummaryError, estimateContextTokens, isContextBudgetError, providerContextMessage, WindowAdmissionError } from "./context-compaction.js";
+import { copyTaskHistoryMessage } from "./context-history-projection.js";
+import { fitContextSources, requiredSystem, sourceCounts, withPolicyDiagnostic, type ContextSource } from "./context-sources.js";
 import { prepareContextStep } from "./step-budget.js";
 import { budgetGroupHandoff, handoffWindow, HandoffBudgetError, type GroupHandoff } from "./handoff-budget.js";
 import { ContextSummaryCache, type SummaryScope } from "./context-summary-cache.js";
@@ -118,6 +123,7 @@ function streamFinishUsage(part: ModelStreamPart): ModelUsage | undefined {
 interface StreamWithFallbackParams {
   /** Internal only: typed mandatory handoff and optional route-sized supporting context. */
   groupHandoff?: GroupHandoff;
+  contextSources?: readonly ContextSource[];
   /** Host-only: named agent jobs never dispatch plugins, editor integrations or CLI processes. */
   isolatedTextOnly?: boolean;
   reasoningEffort?: ReasoningEffort;
@@ -136,6 +142,8 @@ interface StreamWithFallbackParams {
   messages?: CoreMessage[];
   temperature?: number;
   tools?: Record<string, CoreTool>;
+  /** Internal Provider loop takes a new immutable, already-authorized tool snapshot each model step. */
+  getStepTools?: () => Record<string, CoreTool>;
   maxSteps?: number;
   abortSignal?: AbortSignal;
   /** 本机 CLI 执行工作目录（任务节点传入 workspaceRoot/worktreePath） */
@@ -170,10 +178,11 @@ function isProviderRoute(ep: CandidateEndpoint): ep is ProviderRouteEndpoint {
   return "providerModel" in ep;
 }
 
-/** Only a handoff rejected before any call can try another Auto route. Never
- * turn a local compaction failure into a model transport retry. */
-function terminalBudgetFailure(error: unknown) {
-  return isContextBudgetError(error) && !(error instanceof HandoffBudgetError);
+/** Eligibility comes from host-side preflight and the original route choice,
+ * never from provider error text. Explicit physical routes remain pinned. */
+function terminalBudgetFailure(error: unknown, route?: { strict?: boolean; endpointId?: string }) {
+  if (!isContextBudgetError(error) || error instanceof HandoffBudgetError) return false;
+  return !(error instanceof WindowAdmissionError && route?.strict === false && !route.endpointId);
 }
 
 function maskApiKey(key: string): string {
@@ -201,38 +210,6 @@ function extractJsonFromText(text: string): unknown {
     return JSON.parse(candidate.slice(start, end + 1));
   }
   return JSON.parse(candidate);
-}
-
-/** 官方接口（OpenAI / Anthropic / Gemini）要求 function.name 匹配 ^[a-zA-Z0-9_-]+$，点号、冒号都会被直接拒绝 */
-export function modelSafeToolName(name: string): string {
-  return name.replaceAll(".", "_").replace(/[^a-zA-Z0-9_-]/g, "_");
-}
-
-/**
- * 把工具名统一成模型侧安全名（幂等，无变化时原样返回同一对象）。
- * 兜底所有调用方（DAG 节点、临时协同 Agent、群任务板、插件动态工具），
- * 避免带点号/冒号的工具名被上游接口拒绝（AI_APICallError: Invalid 'tools[0].function.name'）。
- */
-export function sanitizeModelToolNames(tools?: Record<string, CoreTool>): Record<string, CoreTool> | undefined {
-  if (!tools) return tools;
-  const entries = Object.entries(tools);
-  if (entries.length === 0) return tools;
-  let changed = false;
-  const used = new Set<string>();
-  const next: Record<string, CoreTool> = {};
-  for (const [name, entry] of entries) {
-    let safe = modelSafeToolName(name);
-    if (safe !== name) changed = true;
-    if (used.has(safe)) {
-      let index = 2;
-      while (used.has(`${safe}_${index}`)) index += 1;
-      safe = `${safe}_${index}`;
-      changed = true;
-    }
-    used.add(safe);
-    next[safe] = entry;
-  }
-  return changed ? next : tools;
 }
 
 export class ModelPoolGateway {
@@ -1474,7 +1451,9 @@ export class ModelPoolGateway {
       cwd: params.cwd,
       allowWrite: params.allowWrite,
       ephemeral,
-      ociraSessionId: ephemeral ? undefined : params.ociraSessionId,
+      // OpenClaw also treats a fallback --session-id as a resume. Never reuse
+      // the public chat ID when the host rejected its cached policy fingerprint.
+      ociraSessionId: ephemeral ? undefined : cliKind === "openclaw" && params.getCliSessionId ? randomUUID() : params.ociraSessionId,
       cliSessionId: ephemeral ? undefined : params.getCliSessionId?.(sessionKey),
       onSessionId: ephemeral ? undefined : (sid: string) => params.onCliSessionId?.(sessionKey, sid)
     };
@@ -1490,26 +1469,32 @@ export class ModelPoolGateway {
     return handoffWindow(model.contextWindow);
   }
 
-  /** Must run after resolving an actual physical route, including every fallback.
-   * Never resume a local CLI session for this path: several CLIs silently ignore
-   * the new system text on resume. Their internal model state is not observable. */
-  private prepareHandoff(ep: ProviderEndpoint, handoff: GroupHandoff, system: string, messages: CoreMessage[], tools: unknown) {
-    const cli = ep.providerType === "local-cli";
-    const stdin = cli && (ep.extraConfig?.cliKind === "codex" ||
-      (ep.extraConfig?.cliKind === "antigravity" && isAntigravityCli(ep.extraConfig.cliPath ?? "")));
+  /** Resolve the physical route first. Never resume group handoffs. Direct chat
+   * may resume only with the same host fingerprint and identical fitted sources. */
+  private prepareCliContext(ep: ProviderEndpoint, handoff: GroupHandoff | undefined, system: string, messages: CoreMessage[],
+      sources?: readonly ContextSource[]) {
+    const stdin = ep.extraConfig?.cliKind === "codex" ||
+      (ep.extraConfig?.cliKind === "antigravity" && isAntigravityCli(ep.extraConfig.cliPath ?? ""));
     const window = this.routeWindow(ep);
-    const schema = cli ? [] : tools;
+    const maxPromptBytes = !stdin ? (process.platform === "win32" ? 22_000 : 96_000) : undefined;
     try {
-      const result = budgetGroupHandoff(handoff, {
-        window, opaqueCli: cli,
-        maxPromptBytes: cli && !stdin ? (process.platform === "win32" ? 22_000 : 96_000) : undefined
-      }, system, messages, schema);
-      timing()?.context(window, estimateContextTokens([result.system, schema, result.messages]),
-        (handoff.details?.length ?? 0) - result.includedDetails, result.omitted, "fit");
-      return result;
+      const result = budgetGroupHandoff(handoff ?? { core: "" }, {
+        window, opaqueCli: true, maxPromptBytes
+      }, requiredSystem(system, sources), messages, []);
+      const fitted = fitContextSources({
+        sources, system: result.system, messages: result.messages, window, tools: [],
+        maxPromptBytes, allowIndex: false, group: true
+      });
+      timing()?.sources(sources?.length ? fitted.counts : undefined);
+      timing()?.context(window, estimateContextTokens([fitted.system, [], result.messages]),
+        (handoff?.details?.length ?? 0) - result.includedDetails, result.omitted, "fit");
+      return { ...result, system: fitted.system };
     } catch (error) {
-      if (isContextBudgetError(error)) timing()?.context(window, error.estimatedTokens, 0, 0, "rejected");
-      throw error;
+      if (isContextBudgetError(error)) {
+        timing()?.sources(sources?.length ? sourceCounts(sources) : undefined);
+        timing()?.context(window, error.estimatedTokens, 0, 0, "rejected");
+      }
+      throw withPolicyDiagnostic(error, sources);
     }
   }
 
@@ -1566,6 +1551,7 @@ export class ModelPoolGateway {
     messages?: CoreMessage[];
     temperature?: number;
     tools?: Record<string, CoreTool>;
+    getStepTools?: () => Record<string, CoreTool>;
     maxSteps?: number;
     abortSignal?: AbortSignal;
     traceId: string;
@@ -1579,12 +1565,13 @@ export class ModelPoolGateway {
     startedAt?: number;
     summaryScope?: SummaryScope;
     groupHandoff?: GroupHandoff;
+    contextSources?: readonly ContextSource[];
   }): Promise<{ text: string; usage: { inputTokens: number; outputTokens: number; cachedInputTokens: number }; sawUsage: boolean }> {
     const providerMessages = params.messages
-      ? params.messages.map((message) => ({
+      ? params.messages.map(message => providerContextMessage(message, copyTaskHistoryMessage(message, {
           role: message.role,
           content: typeof message.content === "string" ? message.content : JSON.stringify(message.content)
-        })) as Array<{ role: "system" | "user" | "assistant" | "tool"; content: string }>
+        })))
       : undefined;
     const usage = { inputTokens: 0, outputTokens: 0, cachedInputTokens: 0 };
     let sawUsage = false;
@@ -1594,6 +1581,7 @@ export class ModelPoolGateway {
       prompt: params.prompt ?? "",
       ...(providerMessages ? { messages: providerMessages } : {}),
       tools: params.tools ?? {},
+      getStepTools: params.getStepTools,
       temperature: params.temperature,
       taskId: params.traceId,
       abortSignal: params.abortSignal,
@@ -1603,6 +1591,7 @@ export class ModelPoolGateway {
       onStepFinish: params.onStepFinish,
       onToolEvent: params.onToolEvent,
       contextWindow: this.routeWindow(ep),
+      contextSources: params.contextSources,
       groupHandoff: params.groupHandoff,
       summaryScope: params.summaryScope,
       onCompactingChange: params.onCompactingChange,
@@ -1634,6 +1623,7 @@ export class ModelPoolGateway {
 
   public async generateStructuredWithFallback<T>(params: {
     groupHandoff?: GroupHandoff;
+    contextSources?: readonly ContextSource[];
     onRetry?: RetryListener;
     endpointId?: string;
     actualModelName?: string;
@@ -1676,16 +1666,19 @@ export class ModelPoolGateway {
       const startTime = Date.now();
       try {
         const textSchema = isProviderRoute(ep) || ep.providerType === "local-cli";
-        const schema = textSchema || params.groupHandoff ? zodToJsonSchema(params.schema as never, { target: "openAi" }) : undefined;
+        const schema = textSchema
+          ? zodToJsonSchema(params.schema as never, { target: "openAi" })
+          : zodSchema(params.schema).jsonSchema;
         const prompt = textSchema
           ? `${params.prompt}\n\n请只输出一个符合以下 JSON Schema 的 JSON 对象，不要输出解释、Markdown 代码块或任何其他文本：\n${JSON.stringify(schema)}`
           : params.prompt;
-        const prepared = !isProviderRoute(ep) && params.groupHandoff ? this.prepareHandoff(ep, params.groupHandoff, params.system,
-          [{ role: "user", content: prompt }], textSchema ? [] : schema) : undefined;
+        const prepared = !isProviderRoute(ep) && ep.providerType === "local-cli" && (params.groupHandoff || params.contextSources?.length)
+          ? this.prepareCliContext(ep, params.groupHandoff, params.system, [{ role: "user", content: prompt }], params.contextSources)
+          : undefined;
         const system = prepared?.system ?? params.system;
         if (isProviderRoute(ep)) {
           const providerResult = await this.runProviderCandidate(ep, {
-            system, prompt, groupHandoff: params.groupHandoff,
+            system, prompt, groupHandoff: params.groupHandoff, contextSources: params.contextSources,
             temperature: 0.1,
             tools: {},
             maxSteps: 1,
@@ -1721,12 +1714,22 @@ export class ModelPoolGateway {
           });
           return { object: object as T, usedEndpoint: ep.endpointId };
         }
+        // The ordinary SDK planner has a fixed request too: count the output
+        // schema even when the SDK sends it as JSON mode or a synthetic tool.
+        // Provider planners go through the same admission in runProviderTask;
+        // there their schema is already included in the literal user prompt.
+        const admission = await prepareContextStep({
+          system, contextSources: params.contextSources, toolsDescription: schema, messages: [{ role: "user", content: prompt }],
+          contextWindow: this.routeWindow(ep), groupHandoff: params.groupHandoff, signal: params.abortSignal,
+          summarize: async () => { throw new Error("规划请求没有可摘要的历史"); }
+        });
+        params.abortSignal?.throwIfAborted();
         const model = this.createLanguageModel(ep, params.reasoningEffort);
         const res = await generateObject({
           model: withModelRetries(model, params.onRetry),
           maxRetries: 0,
           schema: params.schema,
-          system, prompt,
+          system: admission.system, prompt,
           temperature: 0.1,
           abortSignal: params.abortSignal
         });
@@ -1745,7 +1748,7 @@ export class ModelPoolGateway {
         return { object: res.object as T, usedEndpoint: ep.endpointId };
       } catch (err) {
         // 用户取消：立即上抛，不再降级尝试其他通道，也不计入通道故障
-        if (params.abortSignal?.aborted || terminalBudgetFailure(err)) throw err;
+        if (params.abortSignal?.aborted || terminalBudgetFailure(err, params)) throw err;
         lastError = err;
         this.markFailure(ep, err);
       } finally { finishPlanning?.(); }
@@ -1960,7 +1963,7 @@ export class ModelPoolGateway {
         } catch (error) {
           // 工具调用写错（参数不合 schema / 工具名不存在）是模型自己的失误，不是通道故障：
           // 换通道再问一遍只会白花 N 次模型调用，直接抛回上层，由编排器把「参数结构 + 校验错误」回灌给模型自愈重试。
-          if (isToolCallFormatError(error) || terminalBudgetFailure(error)) {
+          if (isToolCallFormatError(error) || terminalBudgetFailure(error, params)) {
             rejectUsage(error);
             throw error;
           }
@@ -1996,7 +1999,7 @@ export class ModelPoolGateway {
             }
             return;
           } catch (error) {
-            if (isToolCallFormatError(error) || terminalBudgetFailure(error)) {
+            if (isToolCallFormatError(error) || terminalBudgetFailure(error, params)) {
               rejectUsage(error);
               throw error;
             }
@@ -2020,17 +2023,31 @@ export class ModelPoolGateway {
     }
 
     const ep = candidates[0];
-    if (params.groupHandoff && !isProviderRoute(ep) && ep.providerType === "local-cli") {
+    if ((params.groupHandoff || params.contextSources?.length) && !isProviderRoute(ep) && ep.providerType === "local-cli") {
       try {
-        const prepared = this.prepareHandoff(ep, params.groupHandoff, params.system,
-          params.messages ?? [{ role: "user", content: params.prompt ?? "" }], []);
-        params = { ...params, system: prepared.system, ephemeral: true,
+        const prepared = this.prepareCliContext(ep, params.groupHandoff, params.system,
+          params.messages ?? [{ role: "user", content: params.prompt ?? "" }], params.contextSources);
+        const { getCliSessionId, onCliSessionId } = params;
+        const resumeChat = !params.groupHandoff && params.contextOwner?.[0] === "chat"
+          && !params.ephemeral && getCliSessionId && onCliSessionId;
+        // Capacity may change even when the source list is identical. An old
+        // CLI thread may keep data that did not fit this step. Compare the
+        // actual fitted suffix too, using a single stored slot per CLI.
+        const prefix = createHash("sha256").update(prepared.system.slice(params.system.length)).digest("hex") + ":";
+        params = { ...params, system: prepared.system, ephemeral: !resumeChat,
+          ...(resumeChat && {
+            getCliSessionId: (key: string) => {
+              const cached = getCliSessionId(key);
+              return cached?.startsWith(prefix) ? cached.slice(prefix.length) : undefined;
+            },
+            onCliSessionId: (key: string, id: string) => onCliSessionId(key, prefix + id)
+          }),
           messages: params.messages ? prepared.messages : undefined };
       } catch (error) {
         // The first route is constructed synchronously by the Auto wrapper.
         // Return the error as a stream event so it can consider another allowed
         // route before any model/tool/process starts, as on transport failures.
-        if (!(error instanceof HandoffBudgetError)) throw error;
+        if (!isContextBudgetError(error)) throw error;
         const usage = Promise.reject<ModelUsage>(error);
         usage.catch(() => undefined);
         return {
@@ -2055,13 +2072,14 @@ export class ModelPoolGateway {
         messages: params.messages,
         temperature: params.temperature,
         tools: params.tools,
+        getStepTools: params.getStepTools && (() => sanitizeModelToolNames(params.getStepTools?.()) ?? {}),
         maxSteps: params.maxSteps,
         abortSignal: params.abortSignal,
         traceId: params.traceId,
         expertId: params.expertId,
         startedAt: startTime,
         summaryScope: this.summaryScope(ep, params),
-        groupHandoff: params.groupHandoff,
+        groupHandoff: params.groupHandoff, contextSources: params.contextSources,
         onText: (delta) => {
           params.onCandidateCommit?.();
           queue.push({ type: "text-delta", textDelta: delta });
@@ -2071,7 +2089,13 @@ export class ModelPoolGateway {
         onCompactingChange: params.onCompactingChange,
         onContextCompacted: params.onContextCompacted,
         onToolEvent: (event) => { queue.push(event); notify(); },
-        onStepFinish: (replacement) => { queue.push({ type: "step-finish", replacement }); notify(); }
+        onStepFinish: (replacement) => {
+          // A provider can return only an authoritative replacement at the end
+          // of a truncated step. Fence its continuation before the next budget check.
+          params.onCandidateCommit?.();
+          queue.push({ type: "step-finish", replacement });
+          notify();
+        }
       }).then((result) => {
         queue.push({
           type: "finish",
@@ -2257,7 +2281,7 @@ export class ModelPoolGateway {
     let adoptCompaction: (() => void) | undefined;
     const contextPolicy = {
       summaryScope: this.summaryScope(ep, params),
-      system: params.system, toolsDescription, contextWindow, groupHandoff: params.groupHandoff,
+      system: params.system, toolsDescription, contextWindow, groupHandoff: params.groupHandoff, contextSources: params.contextSources,
       onCompactingChange: params.onCompactingChange,
       fallbackOnSummaryError: true, signal: params.abortSignal,
       summarize: async (prompt: string) => {

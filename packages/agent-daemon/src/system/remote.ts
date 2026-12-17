@@ -1,4 +1,4 @@
-import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
+import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -756,6 +756,8 @@ class RemoteManager {
     }
     if (DISPATCH_METHODS.has(method)) {
       if (!scope.allowDispatch) return "桌面端未开放远程下发任务";
+      // Remote dispatch does not imply permission to read local Skill files.
+      if (Array.isArray(params.skillIds) && params.skillIds.length) return "本机 Skill 只能从桌面端显式调用";
       if (scope.allowedProjects.length > 0) {
         if (method === "task.start" || method === "task.enqueue") {
           // 项目外任务由引擎单独分配目录，不能借助 cwd 或用户主目录通过项目范围检查。
@@ -939,6 +941,32 @@ class RemoteManager {
       pairing && !pairing.revoked && link?.attached && link.peerOnline &&
       Object.is(link.client, client) &&
       (!requireV2 || (link.protocol === 2 && link.session?.isReady)));
+  }
+
+  public botEventAllowed(task: TaskRow) {
+    const scope = engineSettings.get().remote;
+    const cloud = cloudSession.status();
+    return scope.enabled && cloud.linked && !!cloud.email && cloud.email === this.store.account &&
+      !this.reviewScopeDenial(task, scope.allowedProjects);
+  }
+
+  /** Snapshot only already registered, offline destinations. Never register a
+   * recipient, persist a push token in SQLite or retarget after a token/account change. */
+  public botPushTargets(task: TaskRow, approval: boolean) {
+    const result = new Map<string, string>();
+    const scope = engineSettings.get().remote;
+    if (!scope.enabled || (approval && !scope.allowApprovals)) return result;
+    const cloud = cloudSession.status();
+    if (!this.botEventAllowed(task)) return result;
+    for (const [id, pairing] of Object.entries(this.store.pairings)) {
+      if (pairing.revoked || this.links.get(id)?.peerOnline) continue;
+      const registration = pushManager.registrationKey(id);
+      if (registration) {
+        const key = createHash("sha256").update(JSON.stringify([cloud.userId, id, pairing.createdAt, registration])).digest("hex");
+        result.set("phone:" + key, id);
+      }
+    }
+    return result;
   }
 
   /** 事件触发推送：只推给「已注册推送凭证且当前不在线」的配对（在线时手机自己弹本地通知） */

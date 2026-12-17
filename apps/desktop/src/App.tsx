@@ -1,14 +1,48 @@
-import React, { useLayoutEffect } from "react";
+import React, { lazy, Suspense, useLayoutEffect, useState } from "react";
 import { ConnectingScreen } from "./components/ConnectingScreen";
 import { LocalUnlockPage } from "./components/LocalUnlockPage";
 import { LoginPage } from "./components/LoginPage";
-import { Workspace } from "./components/Workspace";
 import { UpdateBanner } from "./components/UpdateBanner";
 import { useDesktopAuth } from "./hooks/useDesktopAuth";
 import { applyPrefs, loadPrefs, watchSystemTheme } from "./lib/prefs";
 
+// Keep the native handshake, recovery and auth screens runnable without
+// downloading/parsing the workspace editor and visualization modules.
+const Workspace = lazy(() => import("./components/Workspace").then(module => ({ default: module.Workspace })));
+
+class WorkspaceLoadBoundary extends React.Component<{ children: React.ReactNode }, { failed: boolean }> {
+  state = { failed: false };
+  static getDerivedStateFromError() { return { failed: true }; }
+  render() {
+    if (!this.state.failed) return this.props.children;
+    return <div role="alert" className="flex h-full flex-col items-center justify-center gap-3 bg-surface px-4 text-sm text-fg">
+      工作区未能加载。重新加载界面不会重启引擎。
+      <button type="button" className="oc-button oc-button--primary" onClick={() => window.location.reload()}>重新加载界面</button>
+    </div>;
+  }
+}
+
 export function App() {
   const auth = useDesktopAuth();
+  // Keep UI-only state through a transport interruption, but never through
+  // logout, unlock, or an account switch. Offline and re-auth paths hide it.
+  const currentOwner = auth.session?.user.id
+    ? JSON.stringify([auth.session.user.id, auth.session.user.email])
+    : null;
+  const activeOwner = auth.phase === "authenticated" ? currentOwner : null;
+  const [lastAuthenticated, setLastAuthenticated] = useState<typeof auth.session>(null);
+  useLayoutEffect(() => {
+    if (auth.phase === "authenticated") setLastAuthenticated(auth.session);
+    if (auth.phase === "unlock" || auth.phase === "login" ||
+      (auth.phase !== "authenticated" && !auth.session)) setLastAuthenticated(null);
+  }, [auth.phase, auth.session]);
+
+  const previousOwner = lastAuthenticated?.user.id
+    ? JSON.stringify([lastAuthenticated.user.id, lastAuthenticated.user.email])
+    : null;
+  const workspaceVisible = auth.phase === "authenticated" && !!activeOwner;
+  const mayKeepWorkspace = (auth.phase === "connecting" || auth.phase === "offline") &&
+    lastAuthenticated !== null && currentOwner === previousOwner;
 
   // 个性化偏好（主题 / 强调色 / 字号）启动即生效，跟随系统时监听系统切换
   useLayoutEffect(() => {
@@ -17,13 +51,12 @@ export function App() {
   }, []);
 
   let screen: React.ReactNode;
-  if (auth.phase === "connecting" || auth.phase === "offline") {
+  if (auth.phase === "connecting" || auth.phase === "offline" || (auth.phase === "authenticated" && !activeOwner)) {
     screen = (
       <ConnectingScreen
         offline={auth.phase === "offline"}
         detail={auth.connDetail}
         onRetry={auth.retryConnect}
-        onCleanup={auth.cleanupAndRetry}
         onLoadLogs={auth.loadEngineLogs}
       />
     );
@@ -40,14 +73,24 @@ export function App() {
         onCancelBrowser={auth.cancelBrowserLogin}
       />
     );
-  } else {
-    screen = <Workspace session={auth.session} busy={auth.busy} onLogout={auth.logout} />;
   }
 
   return (
     <div className="flex h-screen flex-col overflow-hidden">
       <UpdateBanner />
-      <div className="min-h-0 flex-1">{screen}</div>
+      <div className="relative min-h-0 flex-1">
+        {!workspaceVisible && <div className="absolute inset-0">{screen}</div>}
+        {(workspaceVisible || mayKeepWorkspace) && (
+          <div className="h-full" hidden={!workspaceVisible} inert={!workspaceVisible}>
+            <WorkspaceLoadBoundary key={activeOwner ?? previousOwner}>
+              <Suspense fallback={<div role="status" className="grid h-full place-items-center bg-surface text-sm text-fg-muted">正在加载工作区…</div>}>
+                <Workspace session={workspaceVisible ? auth.session : lastAuthenticated} busy={auth.busy}
+                  authenticated={workspaceVisible} onLogout={auth.logout} />
+              </Suspense>
+            </WorkspaceLoadBoundary>
+          </div>
+        )}
+      </div>
     </div>
   );
 }

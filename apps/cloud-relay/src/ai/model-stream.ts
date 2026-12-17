@@ -8,6 +8,8 @@ export interface ModelUsage {
   outputChars: number;
   /** 拼接后的正文（对话落库用；通道重试时会重置） */
   text?: string;
+  /** Only explicit normal completion permits a memory write, not [DONE] by itself. */
+  completedText?: boolean;
 }
 
 interface ModelReply {
@@ -15,7 +17,7 @@ interface ModelReply {
   status?: string;
   choices?: {
     delta?: Record<string, unknown>;
-    message?: { content?: unknown };
+    message?: { content?: unknown; tool_calls?: unknown; function_call?: unknown; refusal?: unknown };
     finish_reason?: string | null;
   }[];
   output?: unknown[];
@@ -61,6 +63,9 @@ export function readModelReply(value: unknown, usage: ModelUsage, protocol: Offi
   const output = protocol === "responses" ? reply.output : protocol === "gemini" ? reply.candidates : reply.choices;
   if (reply.error || reply.status === "failed" || !Array.isArray(output)) throw new Error("上游返回的推理结果不完整");
   if (protocol === "chat-completions") {
+    const choice = reply.choices?.length === 1 ? reply.choices[0] : undefined;
+    usage.completedText = choice?.finish_reason === "stop"
+      && !choice.message?.tool_calls && !choice.message?.function_call && !choice.message?.refusal;
     for (const choice of reply.choices ?? []) {
       if (typeof choice.message?.content === "string") appendText(usage, choice.message.content);
     }
@@ -134,6 +139,8 @@ function readFrame(frame: string, usage: ModelUsage, protocol: OfficialModelProt
       appendText(usage, delta.content);
     }
     if (delta.tool_calls) usage.outputChars += JSON.stringify(delta.tool_calls).length;
+    if (choice.finish_reason) usage.completedText = choice.finish_reason === "stop" && usage.completedText !== false;
+    if (delta.tool_calls || delta.function_call || delta.refusal || (chunk.choices?.length ?? 0) > 1) usage.completedText = false;
     finished ||= Boolean(choice.finish_reason);
     output ||= Boolean(
       delta.content ||

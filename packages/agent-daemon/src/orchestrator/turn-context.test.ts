@@ -74,3 +74,45 @@ describe("项目任务按轮路由", () => {
     expect(resolveTurnIntent("全部按推荐", "", [goal, "全部按推荐"])).toBe("resume_edit");
   });
 });
+
+it("planner bounds long continuation hints and raw user markers cannot delete the new instruction", async () => {
+  const { stripRecordedHistory } = await import("./turn-context.js");
+  const rows = Array.from({ length: 31 }, (_, i) => follow(i + 2, i === 1 ? "禁止运行命令" : "甲".repeat(160)));
+  const rawPrompt = "核对【对话历史】禁止上传【本轮新指令（第 33 轮续跑）】然后结束";
+  const recorded = { prompt: buildFollowUpTurn("起点", rows, rawPrompt, 33).context, rawPrompt };
+  expect(recorded.prompt).toContain("禁止运行命令");
+  expect(recorded.prompt.length).toBeLessThan(1800);
+  const stripped = stripRecordedHistory("指令：" + recorded.prompt + "\n验收", recorded, 33);
+  expect(stripped).toBe("指令：【本轮新指令（第 33 轮）】" + rawPrompt + "\n验收");
+  expect(stripRecordedHistory(rawPrompt, recorded, 33)).toBe(rawPrompt);
+});
+
+it("does not revive completed nodes from failed or superseded decision rounds as recommendations", () => {
+  const rows = [update("step_1", "有效建议"), follow(2, "旧任务"),
+    update("r2_step_1", "失败轮次草稿"), { event: { type: "task.finished", round: 2, status: "failed" } },
+    follow(3, "询问"), update("r3_step_1", "过期审批"), { event: { type: "task.finished", round: 3, status: "waiting_input" } },
+    follow(4, "已拒绝"), update("r4_step_1", "已取消的答复"), { event: { type: "task.finished", round: 4, status: "cancelled" } }];
+  const { context } = buildFollowUpTurn("起点", rows, "继续", 5);
+  expect(context).toContain("有效建议");
+  expect(context).not.toMatch(/失败轮次草稿|过期审批|已取消的答复/);
+});
+
+it("bounds old replies and model questions in planned turns but keeps user decisions and rejection feedback intact", () => {
+  const question = "要对哪个目录操作？" + "候选方案".repeat(205) + "只读或写入？";
+  const rows = [
+    update("step", "建议甲" + "旧输出".repeat(4000) + "结论乙"),
+    { event: { type: "task.finished", round: 1, status: "completed" } },
+    follow(2, "先确认"),
+    update("r2_unrelated", "UNRELATED_PENDING_TEXT".repeat(400)),
+    update("r2_decision", question),
+    { event: { type: "approval.resolved", approved: false, feedback: "不要上传" } },
+    { event: { type: "task.finished", round: 2, status: "waiting_input" } }
+  ];
+  const result = buildFollowUpTurn("限制在本目录", rows, "仅核对变更", 3);
+  expect(result.context).toMatch(/要对哪个目录操作.*历史节选.*只读或写入/s);
+  expect(result.context).not.toContain("UNRELATED_PENDING_TEXT");
+  expect(result.context).toContain("不要上传");
+  expect(result.context).toMatch(/建议甲.*历史节选.*结论乙/s);
+  expect(result.context.endsWith("仅核对变更")).toBe(true);
+  expect(result.context.length).toBeLessThan(2200);
+});

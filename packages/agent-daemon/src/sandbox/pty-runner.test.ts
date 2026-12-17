@@ -19,3 +19,27 @@ describe("PTY approval cancellation", () => {
     expect(foreground).not.toHaveBeenCalled();
   });
 });
+
+it("rejects detached jobs before approval when running as a temporary child", async () => {
+  const request = vi.fn(async () => ({ approved: true }));
+  const runner = new PtySandboxRunner(() => undefined, request);
+  const tool = runner.createExecTool(".", "task", undefined, new AbortController().signal, [], false);
+  expect(await tool.execute!({ command: "echo test", reason: "fixture", background: true }, { toolCallId: "cmd", messages: [] }))
+    .toHaveProperty("error");
+  expect(request).not.toHaveBeenCalled();
+});
+
+it.skipIf(process.platform === "win32")("signals the foreground command and only reports cancellation after exit", async () => {
+  const signal = new AbortController();
+  vi.stubEnv("SHELL", "/bin/sh");
+  try {
+    const runner = new PtySandboxRunner((_task, output) => {
+      if (output.includes("fixture-ready")) signal.abort();
+    }, async () => ({ approved: true }));
+    const result = await runner.runCommand(process.cwd(), "fixture", "printf 'fixture-ready\\n'; sleep 5", 2_000, signal.signal, [], true);
+    expect(signal.signal.aborted).toBe(true);
+    expect(result).toMatchObject({ exitCode: -1, output: expect.stringContaining("[Cancelled]") });
+  } finally {
+    vi.unstubAllEnvs();
+  }
+}, 10_000);
