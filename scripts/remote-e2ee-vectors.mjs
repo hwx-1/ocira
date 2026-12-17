@@ -3,7 +3,7 @@
  * remote-e2ee-vectors.mjs — 远控端到端加密 v2 的跨实现固定向量。
  *
  * 用 protocol-sdk 的纯编码器（转录 / 帧头 / IV）+ node:crypto（SHA-256 / HKDF / AES-256-GCM）
- * 生成一份确定性向量，写入 scripts/remote-e2ee-vectors.json。
+ * 生成固定的四项能力样例，写入 scripts/remote-e2ee-vectors.json。当前 SDK 的能力列表另行测试。
  * 宿主（node:crypto）、Web 与移动端（noble）三端都跑同一份向量，保证字节级一致。
  *
  * 运行：node scripts/remote-e2ee-vectors.mjs
@@ -18,11 +18,8 @@ const sdk = await import(pathToFileURL(path.join(ROOT, "packages/protocol-sdk/di
 const { x25519 } = await import(pathToFileURL(path.join(ROOT, "apps/mobile/node_modules/@noble/curves/ed25519.js")).href);
 
 const {
-  REMOTE_CAPABILITIES,
   REMOTE_E2EE_INFO_LABEL,
   REMOTE_E2EE_SALT_LABEL,
-  REMOTE_MIN_CLIENT_PROTOCOL_VERSION,
-  REMOTE_PROTOCOL_VERSION,
   encodeBase64,
   encodeRemoteE2eeHeader,
   encodeRemoteE2eeIv,
@@ -43,7 +40,15 @@ const concat = (parts) => {
 };
 const sha256 = (input) => Uint8Array.from(createHash("sha256").update(input).digest());
 
-export function buildVectors() {
+// v2 握手会把版本及能力逐字写入转录。不要随 SDK 新增能力改写历史样例。
+const originalCapabilities = [
+  "remote.e2ee.v2",
+  "remote.tasks.snapshot.v1",
+  "remote.events.ack.v1",
+  "remote.stream.resume.v1"
+];
+
+export function buildVectors(capabilities = originalCapabilities) {
   const clientSecretKey = bytes(11, 32);
   const clientPublicKey = x25519.getPublicKey(clientSecretKey);
   const hostSecretKey = bytes(23, 32);
@@ -65,7 +70,7 @@ export function buildVectors() {
     clientPublicKeyB64: encodeBase64(clientPublicKey),
     clientNonceB64: encodeBase64(clientNonce),
     capabilities: { framing: [2], payloadKinds: ["text", "binary"] },
-    clientProtocolVersion: REMOTE_PROTOCOL_VERSION,
+    clientProtocolVersion: 2,
     context
   };
 
@@ -76,9 +81,9 @@ export function buildVectors() {
     clientNonceB64: hello.clientNonceB64,
     desktopNonceB64: encodeBase64(desktopNonce),
     selection: { framing: 2, payloadKinds: ["text", "binary"] },
-    hostProtocolVersion: REMOTE_PROTOCOL_VERSION,
-    minClientProtocolVersion: REMOTE_MIN_CLIENT_PROTOCOL_VERSION,
-    capabilities: [...REMOTE_CAPABILITIES],
+    hostProtocolVersion: 2,
+    minClientProtocolVersion: 2,
+    capabilities: [...capabilities],
     context
   };
 
