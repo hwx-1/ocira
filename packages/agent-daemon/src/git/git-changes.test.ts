@@ -48,6 +48,98 @@ afterEach(() => {
 });
 
 describe("git changes", () => {
+  it("protects staged descendants even after the new directory has gone from disk", () => {
+    git("rm", "-q", "delete.txt");
+    write("delete.txt/pending.txt", "only staged copy\n");
+    git("add", "delete.txt/pending.txt");
+    fs.unlinkSync(path.join(repo, "delete.txt/pending.txt"));
+    fs.rmdirSync(path.join(repo, "delete.txt"));
+    const index = git("write-tree");
+    expect(() => gitDiscard(repo, { paths: ["delete.txt"] })).toThrow();
+    expect(git("write-tree")).toBe(index);
+    expect(git("show", ":delete.txt/pending.txt")).toBe("only staged copy");
+  }, 20_000);
+
+  it("does not confuse a staged deletion with a new untracked file of the same name", () => {
+    git("rm", "-q", "delete.txt");
+    write("delete.txt", "personal\n");
+    expect(() => gitDiscard(repo, { paths: ["delete.txt"] })).toThrow();
+    expect(read("delete.txt")).toBe("personal\n");
+    expect(git("diff", "--cached", "--name-only")).toBe("delete.txt");
+  }, 20_000);
+
+  it("refuses to discard an obsolete file selection that now names a directory", () => {
+    write("notes/one.txt", "original\n");
+    git("add", "notes");
+    git("commit", "-qm", "notes");
+    write("notes/one.txt", "private edit\n");
+    write("tracked.txt", "also edited\n");
+    expect(() => gitDiscard(repo, { paths: ["tracked.txt", "notes"] })).toThrow();
+    expect(read("tracked.txt")).toBe("also edited\n");
+    expect(read("notes/one.txt")).toBe("private edit\n");
+    expect(gitFileDiff(repo, { path: "notes" }).patch).toBe("");
+  }, 20_000);
+
+  it("does not restore a whole directory of staged deletions by a stale file path", () => {
+    write("notes/one.txt", "original\n");
+    git("add", "notes");
+    git("commit", "-qm", "notes");
+    git("rm", "-q", "notes/one.txt");
+    expect(() => gitDiscard(repo, { paths: ["notes"] })).toThrow();
+    expect(git("diff", "--cached", "--name-only")).toBe("notes/one.txt");
+    expect(fs.existsSync(path.join(repo, "notes/one.txt"))).toBe(false);
+  }, 20_000);
+
+  it("preserves a new file at the original name when discarding a rename", () => {
+    git("mv", "old name.txt", "renamed.txt");
+    write("old name.txt", "new notes\n");
+    const index = git("write-tree");
+    expect(() => gitDiscard(repo, { paths: ["renamed.txt"] })).toThrow();
+    expect(read("old name.txt")).toBe("new notes\n");
+    expect(read("renamed.txt").trimEnd()).toBe("rename me");
+    expect(git("write-tree")).toBe(index);
+  }, 20_000);
+
+  it("checks ignored replacement files before restoring staged deletions", () => {
+    git("rm", "-q", "delete.txt");
+    write("delete.txt", "scratch\n");
+    write(".git/info/exclude", "delete.txt\n");
+    expect(() => gitDiscard(repo, { paths: ["delete.txt"] })).toThrow();
+    expect(read("delete.txt")).toBe("scratch\n");
+    expect(git("diff", "--cached", "--name-only")).toBe("delete.txt");
+  }, 20_000);
+
+  it("does not overwrite a directory that replaced a deleted file, even for discard all", () => {
+    git("rm", "-q", "delete.txt");
+    write("delete.txt/notes.txt", "unsaved\n");
+    write("tracked.txt", "personal\n");
+    expect(() => gitDiscard(repo, { all: true })).toThrow();
+    expect(read("delete.txt/notes.txt")).toBe("unsaved\n");
+    expect(read("tracked.txt")).toBe("personal\n");
+    expect(git("diff", "--cached", "--name-only")).toBe("delete.txt");
+  }, 20_000);
+
+  it("does not overwrite a parent file to restore a deleted descendant", () => {
+    write("notes/one.txt", "original\n");
+    git("add", "notes");
+    git("commit", "-qm", "notes");
+    git("rm", "-q", "notes/one.txt");
+    write("notes", "private edit\n");
+    expect(() => gitDiscard(repo, { paths: ["notes/one.txt"] })).toThrow();
+    expect(read("notes")).toBe("private edit\n");
+    expect(git("diff", "--cached", "--name-only")).toBe("notes/one.txt");
+  }, 20_000);
+
+  it("still restores ordinary renames and staged deletions in one request", () => {
+    git("mv", "old name.txt", "renamed.txt");
+    git("rm", "-q", "delete.txt");
+    gitDiscard(repo, { paths: ["renamed.txt", "delete.txt"] });
+    expect(read("old name.txt").trimEnd()).toBe("rename me");
+    expect(read("delete.txt").trimEnd()).toBe("delete me");
+    expect(fs.existsSync(path.join(repo, "renamed.txt"))).toBe(false);
+    expect(git("status", "--porcelain")).toBe("");
+  }, 20_000);
+
   it("reports only the index when a staged file is edited again", () => {
     write("tracked.txt", "one\ntwo\nstaged\n");
     git("add", "tracked.txt");

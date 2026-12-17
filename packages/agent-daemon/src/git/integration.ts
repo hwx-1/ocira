@@ -167,14 +167,14 @@ function countTextLines(text: string): number {
   return text.endsWith("\n") ? text.slice(0, -1).split("\n").length : text.split("\n").length;
 }
 
-// Git 把目录符号链接视为单个条目。预览和文件操作都不应穿过它访问目标目录。
-function hasLinkedParent(repoRoot: string, relPath: string): boolean {
+// Git 恢复子文件时可能用目录替换已有文件。不要跨过链接或覆盖父路径上的文件。
+function hasBlockedParent(repoRoot: string, relPath: string): boolean {
   let parent = repoRoot;
   for (const name of relPath.split("/").slice(0, -1)) {
     parent = path.join(parent, name);
     const stat = fs.lstatSync(parent, { throwIfNoEntry: false });
     if (!stat) break;
-    if (stat.isSymbolicLink()) return true;
+    if (stat.isSymbolicLink() || !stat.isDirectory()) return true;
   }
   return false;
 }
@@ -183,7 +183,7 @@ function readWorktreeText(repoRoot: string, relPath: string): { text: string; bi
   const absolute = path.resolve(repoRoot, ...relPath.split("/"));
   const relative = path.relative(repoRoot, absolute);
   if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) throw new Error(`路径越出仓库: ${relPath}`);
-  if (hasLinkedParent(repoRoot, relPath)) return { text: "", binary: false, truncated: true };
+  if (hasBlockedParent(repoRoot, relPath)) return { text: "", binary: false, truncated: true };
   const stat = fs.lstatSync(absolute, { throwIfNoEntry: false });
   if (stat?.isSymbolicLink()) return { text: fs.readlinkSync(absolute), binary: false, truncated: false };
   if (!stat?.isFile()) return { text: "", binary: false, truncated: false };
@@ -427,7 +427,8 @@ export function gitFileDiff(cwd: string, input: { path: string; scope?: GitDiffS
   const truncated = oldRead.truncated || newRead.truncated;
   const patchPath = oldPath ?? relPath;
   let patch = "";
-  if (!binary && !truncated) {
+  // 即使开启 literal-pathspecs，目录名仍会选中其下全部路径。
+  if (file && !binary && !truncated) {
     try {
       patch = gitText(repoRoot, ["--literal-pathspecs", "diff", ...revision.args, "-M", "--", ...paths]);
     } catch (err) {
@@ -477,7 +478,7 @@ function normalizeOperationPaths(paths: string[] | undefined, all?: boolean): st
 
 function checkOperationPaths(repoRoot: string, paths: string[]): void {
   for (const file of paths) {
-    if (hasLinkedParent(repoRoot, file)) throw new Error(`拒绝通过目录链接操作文件: ${file}`);
+    if (hasBlockedParent(repoRoot, file)) throw new Error(`上级路径是文件或目录链接，拒绝操作: ${file}`);
   }
 }
 
@@ -517,7 +518,14 @@ export function gitDiscard(cwd: string, input: { paths?: string[]; all?: boolean
   const requested = normalizeOperationPaths(input.paths, input.all);
   const all = Boolean(input.all);
   const before = gitStatus(repoRoot);
-  const candidates = all ? before.files : requested.map((p) => before.files.find((f) => f.path === p) ?? { path: p, status: " M", conflict: false });
+  const selected = new Set(requested);
+  const candidates = all ? before.files : before.files.filter(file => selected.has(file.path));
+  const unique = new Set(candidates.map(file => file.path));
+  const originalNames = candidates.flatMap(file => file.oldPath ? [file.oldPath] : []);
+  checkOperationPaths(repoRoot, [...(all ? unique : selected), ...originalNames]);
+  if ((all && before.truncated) || (!all && unique.size !== selected.size) || unique.size !== candidates.length) {
+    throw new Error("选中的变更已失效、存在同名文件或列表不完整，请刷新后逐项处理");
+  }
   if (candidates.some((file) => file.conflict)) throw new Error("存在合并冲突，请先手工解决后再丢弃");
   const tracked: string[] = [];
   const added: string[] = [];
@@ -531,10 +539,25 @@ export function gitDiscard(cwd: string, input: { paths?: string[]; all?: boolean
       if (file.oldPath) tracked.push(file.oldPath);
     }
   }
-  checkOperationPaths(repoRoot, [...tracked, ...added, ...untracked]);
+  // 先核对整个批次。恢复删除或重命名可能覆盖同名的新文件，即使它已被忽略。
+  const destinations = new Set(tracked);
+  for (const file of candidates) {
+    const stat = fs.lstatSync(path.join(repoRoot, file.path), { throwIfNoEntry: false });
+    if ((file.indexStatus === "D" && stat) ||
+        (file.oldPath && fs.lstatSync(path.join(repoRoot, file.oldPath), { throwIfNoEntry: false }))) {
+      throw new Error(`原路径已有内容，请先移走再恢复: ${file.oldPath ?? file.path}`);
+    }
+    if (stat?.isDirectory()) {
+      throw new Error(`拒绝按目录丢弃变更: ${file.path}`);
+    }
+  }
   if (tracked.length > 0) {
+    const indexed = gitText(repoRoot, ["--literal-pathspecs", "ls-files", "-z", "--", ...destinations]);
+    if (indexed.split("\0").some(name => name && !destinations.has(name))) {
+      throw new Error("恢复会覆盖未选择的暂存文件，请刷新后逐项处理");
+    }
     // 同时恢复 index 与 worktree，确保「丢弃」不会留下已暂存的旧版本。
-    runPathGit(repoRoot, ["restore", "--source=HEAD", "--staged", "--worktree"], [...new Set(tracked)]);
+    runPathGit(repoRoot, ["restore", "--source=HEAD", "--staged", "--worktree"], [...destinations]);
   }
   if (added.length > 0) {
     // HEAD 中不存在的新增文件无法 restore：移出 index 并删除工作区文件。
