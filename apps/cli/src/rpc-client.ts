@@ -1,6 +1,7 @@
 import WebSocket from "ws";
 import {
   AUTH_RPC_ERRORS,
+  drainTaskEvents,
   type AuthSession,
   type AuthStatusResult,
   type AuthVerifyResult
@@ -39,6 +40,7 @@ export class CliRpcClient {
   private reconnectTimer: NodeJS.Timeout | null = null;
   /** 已消费的最大事件序号：断线重连后据此向 daemon 补拉错过的事件 */
   private lastSeq = 0;
+  private replayBuffer?: CliDaemonEvent[];
   private resyncing = false;
 
   constructor(private url: string) {}
@@ -46,9 +48,11 @@ export class CliRpcClient {
   public connect() {
     if (this.ws) {
       this.ws.removeAllListeners();
+      this.disconnect();
       this.ws.close();
     }
 
+    if (this.lastSeq > 0) this.replayBuffer = [];
     this.ws = new WebSocket(this.url);
 
     this.ws.on("open", () => {
@@ -57,6 +61,7 @@ export class CliRpcClient {
     });
 
     this.ws.on("close", () => {
+      this.disconnect();
       this.connHandlers.forEach((fn) => fn(false));
       this.scheduleReconnect();
     });
@@ -87,8 +92,24 @@ export class CliRpcClient {
     });
   }
 
-  /** 按 seq 去重后分发事件（回放与实时广播可能重叠） */
+  private disconnect() {
+    this.resyncing = false;
+    this.replayBuffer = undefined;
+    this.authenticating = false;
+    for (const { reject } of this.pending.values()) reject(new Error("Daemon 连接已断开"));
+    this.pending.clear();
+  }
+
   private consumeEvent(ev: CliDaemonEvent) {
+    if (this.replayBuffer) {
+      this.replayBuffer.push(ev);
+      return;
+    }
+    this.dispatchEvent(ev);
+  }
+
+  /** 回放先于实时事件，避免新的 seq 使较早的一整页被跳过。 */
+  private dispatchEvent(ev: CliDaemonEvent) {
     const seq = (ev as { seq?: number }).seq;
     if (typeof seq === "number") {
       if (seq <= this.lastSeq) return;
@@ -101,34 +122,49 @@ export class CliRpcClient {
   private async resync() {
     if (this.resyncing) return;
     this.resyncing = true;
+    const socket = this.ws;
+    const current = () => socket === this.ws && this.resyncing;
+    const buffer = this.replayBuffer ??= [];
     try {
       if (this.lastSeq > 0) {
-        const { events } = await this.call<{ events: PersistedTaskEvent[] }>("task.events", {
-          sinceSeq: this.lastSeq,
-          limit: 2000
+        const cursor = await drainTaskEvents<PersistedTaskEvent>({
+          after: this.lastSeq, limit: 2000, shouldContinue: current,
+          fetch: (sinceSeq, limit) => this.call("task.events", { sinceSeq, limit }),
+          onEvent: row => this.dispatchEvent({ ...row.event, seq: row.seq } as CliDaemonEvent)
         });
-        for (const row of events) {
-          this.consumeEvent({ ...row.event, seq: row.seq } as CliDaemonEvent);
-        }
+        if (!current()) return;
+        this.lastSeq = cursor;
       }
+      this.replayBuffer = undefined;
+      for (const event of buffer) this.dispatchEvent(event);
       const pending = await this.call<PendingApprovalRow[]>("approval.list");
+      if (!current()) return;
       for (const row of pending) {
         this.eventHandlers.forEach((fn) =>
           fn({
             type: "approval.required",
             approvalId: row.approvalId,
             taskId: row.taskId,
-            riskLevel: row.actionType === "pty.execCommand" ? "high" : "medium",
-            actionType: row.actionType as "pty.execCommand" | "fs.writeFile",
+            riskLevel: ["pty.execCommand", "terminal.complete"].includes(row.actionType) ? "high" : "medium",
+            actionType: row.actionType as "pty.execCommand" | "fs.writeFile" | "terminal.complete",
             summary: row.summary,
             payload: row.payload
           })
         );
       }
-    } catch {
-      // daemon 尚未就绪或旧版本不支持回放接口：静默降级为纯实时模式
+    } catch (error) {
+      if (!current()) return;
+      if (this.replayBuffer === buffer) {
+        // 中途断线时保留最后一次实际消费的位置，重连后重新拉取剩余分页。
+        this.replayBuffer = undefined;
+        if ((error as {code?: number})?.code === -32601) {
+          for (const event of buffer) this.dispatchEvent(event);
+        } else {
+          socket?.close();
+        }
+      }
     } finally {
-      this.resyncing = false;
+      if (current()) this.resyncing = false;
     }
   }
 

@@ -137,6 +137,36 @@ function clipResult(value: string | null): string | null {
   return text.length > RESULT_MAX ? `${text.slice(-RESULT_MAX)}\n…（结果已截断）` : text;
 }
 
+/** Keep a Bot's waiting state in the same transaction as the decision and its event. */
+export function persistBotApproval(taskId: string, type: string) {
+  const run = daemonDb.getBotRunByTask(taskId);
+  if (!run || TERMINAL.has(run.status)) return;
+  if (type !== "approval.required" && (type !== "approval.resolved" || run.status !== "waiting_approval")) return;
+  const waiting = type === "approval.required" || daemonDb.listPendingApprovals().some(a => a.taskId === taskId);
+  const status = waiting ? "waiting_approval" : "running";
+  if (run.status !== status) daemonDb.updateBotRun(run.id, { status });
+  return { type: "bot.run.updated", botId: run.bot_id, runId: run.id, taskId, status };
+}
+
+/** Used both by live event consumers and the transactional recovery path. */
+export function persistBotOutcome(taskId: string, status: string | undefined, notifications: Record<string, unknown>[]) {
+  const row = daemonDb.getBotRunByTask(taskId);
+  if (!row || TERMINAL.has(row.status)) return;
+  const next: BotRunStatus = status === "waiting_input" || status === "completed" || status === "cancelled" ||
+    status === "interrupted" ? status : "failed";
+  const error = next === "failed" ? "任务执行失败，请打开任务查看节点错误。" : next === "cancelled" ? "运行已取消" :
+    next === "interrupted" ? "执行已中断，请核对现有结果后决定是否继续。" : null;
+  const result = next === "completed" ? clipResult(daemonDb.getLatestTaskOutput(taskId)) : null;
+  if (!daemonDb.updateBotRun(row.id, { status: next, result, error })) return;
+  const run = { botId: row.bot_id, runId: row.id, status: next, taskId };
+  if (next !== "waiting_input") {
+    daemonDb.updateBotAutomation(row.automation_id, { lastRunAt: row.created_at, lastRunStatus: next });
+    notifications.push({ type: "bot.automation.updated", botId: row.bot_id, automationId: row.automation_id });
+    if (next !== "interrupted") notifications.push({ type: "bot.run.finished", ...run, error });
+  }
+  notifications.push({ type: "bot.run.updated", ...run });
+}
+
 /** 通用事件过滤：只支持声明式字段比较，不执行外部表达式。 */
 export function webhookMatches(filter: BotWebhookFilter, payload: unknown, eventName?: string | null): boolean {
   if (filter.events?.length && (!eventName || !filter.events.includes(eventName))) return false;
@@ -361,30 +391,15 @@ export class BotRuntime {
       this.emitRun(runRow.id, runRow.bot_id);
       return;
     }
-    if (eventType === "approval.required") {
-      daemonDb.updateBotRun(runRow.id, { status: "waiting_approval" });
-      this.emitRun(runRow.id, runRow.bot_id);
-      return;
-    }
-    if (eventType === "approval.resolved" && runRow.status === "waiting_approval") {
-      const stillWaiting = daemonDb.listPendingApprovals().some((a) => a.taskId === taskId);
-      daemonDb.updateBotRun(runRow.id, { status: stillWaiting ? "waiting_approval" : "running" });
-      this.emitRun(runRow.id, runRow.bot_id);
+    if (eventType === "approval.required" || eventType === "approval.resolved") {
+      const update = persistBotApproval(taskId, eventType);
+      if (update) this.hooks.emit(update);
       return;
     }
     if (eventType !== "task.finished") return;
-    const status = payload?.status;
-    if (status === "waiting_input") {
-      daemonDb.updateBotRun(runRow.id, { status });
-      this.emitRun(runRow.id, runRow.bot_id);
-      return;
-    }
-    const next: BotRunStatus = status === "completed" ? "completed" : status === "cancelled" ? "cancelled" : "failed";
-    const result = next === "completed" ? clipResult(daemonDb.getLatestTaskOutput(taskId)) : null;
-    const error = next === "failed" ? "任务执行失败，请打开任务查看节点错误。" : next === "cancelled" ? "运行已取消" : null;
-    daemonDb.updateBotRun(runRow.id, { status: next, result, error });
-    this.finishAutomation(runRow, next, { result, error });
-    this.emitRun(runRow.id, runRow.bot_id);
+    const notifications: Record<string, unknown>[] = [];
+    persistBotOutcome(taskId, payload?.status, notifications);
+    for (const event of notifications) this.hooks.emit(event);
   }
 
   private finishAutomation(run: BotRunRow, status: BotRunStatus, extra: { result?: string | null; error?: string | null }) {

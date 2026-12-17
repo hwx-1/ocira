@@ -1,33 +1,31 @@
 import type { DaemonEvent } from "@myagent/protocol-sdk";
 import { daemonDb } from "../db/sqlite.js";
+import { pendingRecoveryTasks, prepareRecovery } from "./task-settlement.js";
+import { prepareApplicationRecovery } from "./worktree-delivery.js";
 
-/**
- * 进程重启后让失联任务/审批进入终局，并写入可回放事件。
- * 只处理 running（queued 积压仍可恢复）；远程电脑审批没有任务事件归属，不伪造任务时间线。
- */
-export function recoverInterruptedTaskEvents(): { expiredApprovals: number; interruptedTasks: number } {
-  const staleApprovals = daemonDb.expireStaleApprovalRecords();
-  const runningTaskIds = daemonDb.listRunningTaskIds();
-  const interruptedTasks = daemonDb.markRunningTasksInterrupted();
-
-  for (const approval of staleApprovals) {
-    if (!approval.taskId || approval.taskId.startsWith("remote_")) continue;
-    const { taskId, approvalId, actionType, payload } = approval;
-    const expired = { taskId, approvalId, reason: "daemon-restart" } as const;
-    const event: DaemonEvent = actionType === "plan.review"
-      ? { ...expired, type: "plan.review_expired", actionType, ...(typeof payload.round === "number" && { round: payload.round }) }
-      : { ...expired, type: "approval.expired", actionType };
-    daemonDb.appendTaskEvent(taskId, event);
-  }
-
-  for (const taskId of runningTaskIds) {
-    daemonDb.appendTaskEvent(taskId, {
-      type: "task.finished",
-      taskId,
-      status: "interrupted",
-      reason: "daemon-restart"
-    } satisfies DaemonEvent);
-  }
-
-  return { expiredApprovals: staleApprovals.length, interruptedTasks };
+/** Only stranded executions and automation queues are interrupted. Shared queue jobs keep their place. */
+export function recoverInterruptedTaskEvents() {
+  const recoveries = pendingRecoveryTasks().map(task => prepareRecovery(task));
+  const deliveries = prepareApplicationRecovery();
+  return daemonDb.db.transaction(() => {
+    for (const record of deliveries) record();
+    const staleApprovals = daemonDb.expireStaleApprovalRecords();
+    for (const approval of staleApprovals) {
+      if (!approval.taskId || approval.taskId.startsWith("remote_")) continue;
+      const { taskId, approvalId, actionType, payload } = approval;
+      const expired = { taskId, approvalId, reason: "daemon-restart" } as const;
+      const event: DaemonEvent = actionType === "plan.review"
+        ? { ...expired, type: "plan.review_expired", actionType, ...(typeof payload.round === "number" && { round: payload.round }) }
+        : { ...expired, type: "approval.expired", actionType };
+      daemonDb.appendTaskEvent(taskId, event);
+    }
+    let interruptedTasks = 0, reconciledTasks = 0;
+    for (const recover of recoveries) {
+      const receipt = recover?.();
+      if (receipt?.status === "interrupted") interruptedTasks++;
+      else if (receipt) reconciledTasks++;
+    }
+    daemonDb.db.prepare("UPDATE tasks SET claimed_by = NULL, updated_at = ? WHERE status = 'queued' AND claimed_by IS NOT NULL").run(Date.now());
+    return { expiredApprovals: staleApprovals.length, interruptedTasks, reconciledTasks };
+  })();
 }

@@ -1353,6 +1353,8 @@ export function ApprovalCard({
     </div>
   );
   const actionLabel =
+    approval.actionType === "terminal.complete" ? "复核 CLI 本轮结果" :
+    approval.actionType === "terminal.input" ? "发送终端指令" :
     approval.actionType === "fs.writeFile"
       ? "写入文件"
       : approval.actionType === "plan.review"
@@ -1406,7 +1408,7 @@ export function ApprovalCard({
             onClick={() => onResolve(approval.approvalId, true)}
           >
             {busy === "approve" ? <Loader2 size={13} className="animate-spin" /> : <Check size={13} />}
-            允许执行
+            {approval.actionType === "terminal.complete" ? "确认并提交" : "允许执行"}
           </button>
           <button
             type="button"
@@ -1421,7 +1423,7 @@ export function ApprovalCard({
             }}
           >
             {busy === "reject" ? <Loader2 size={13} className="animate-spin" /> : <X size={13} />}
-            拒绝
+            {approval.actionType === "terminal.complete" ? "保留草稿" : "拒绝"}
           </button>
         </div>
       )}

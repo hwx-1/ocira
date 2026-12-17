@@ -8,7 +8,7 @@ export type Decision = { key: string; task: DecisionTask; round: number } & (
 );
 
 const pending = new Set(["running", "awaiting_approval", "waiting_approval", "queued"]);
-const supported = new Set(["fs.writeFile", "plan.review", "pty.execCommand"]);
+const supported = new Set(["fs.writeFile", "plan.review", "pty.execCommand", "terminal.complete"]);
 export const isDockApproval = (approval: ApprovalItem) => supported.has(approval.actionType);
 
 /** Source of truth: live pending approvals, or an explicit waiting_input event for the visible task.
@@ -42,6 +42,11 @@ export function decisionQueue(tasks: DecisionTask[], details: Record<string, Tas
 export function reviewable({ actionType, payload }: ApprovalItem) {
   if (actionType === "fs.writeFile") return Boolean(payload.filePath?.trim() && payload.unifiedDiff?.trim());
   if (actionType === "plan.review") return Boolean(payload.plan?.nodes?.length && payload.plan.goalSummary?.trim());
+  if (actionType === "terminal.complete") {
+    const hash = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
+    return Boolean(payload.workerId && payload.branch && payload.round && payload.instructionId &&
+      hash.test(payload.parent ?? "") && hash.test(payload.tree ?? ""));
+  }
   return actionType === "pty.execCommand" && Boolean(payload.command?.trim());
 }
 

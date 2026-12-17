@@ -49,6 +49,7 @@ export function App({ wsUrl, workspace, isolation, initialPrompt }: AppProps) {
   const [approvals, setApprovals] = useState<PendingApproval[]>([]);
 
   const currentApproval = approvals[0];
+  const deciding = useRef<string | null>(null);
 
   useEffect(() => {
     const client = new CliRpcClient(wsUrl);
@@ -156,14 +157,16 @@ export function App({ wsUrl, workspace, isolation, initialPrompt }: AppProps) {
       return;
     }
 
-    if (currentApproval && clientRef.current) {
-      if (char.toLowerCase() === "y") {
-        clientRef.current.resolveApproval(currentApproval.approvalId, true);
-        setApprovals((prev) => prev.slice(1));
-      } else if (char.toLowerCase() === "n") {
-        clientRef.current.resolveApproval(currentApproval.approvalId, false);
-        setApprovals((prev) => prev.slice(1));
-      }
+    if (currentApproval && clientRef.current && !deciding.current && /^[yn]$/i.test(char)) {
+      const { approvalId } = currentApproval;
+      deciding.current = approvalId;
+      void clientRef.current.resolveApproval(approvalId, char.toLowerCase() === "y")
+        .then(result => {
+          setApprovals(prev => prev.filter(row => row.approvalId !== approvalId));
+          if (!result.resolved) setStreamLog(prev => (prev + "审批已失效，请检查最新任务状态。\n").slice(-6000));
+        })
+        .catch(() => setStreamLog(prev => (prev + "审批未确认，请重试或检查连接。\n").slice(-6000)))
+        .finally(() => { deciding.current = null; });
     }
   });
 
@@ -375,7 +378,7 @@ export function App({ wsUrl, workspace, isolation, initialPrompt }: AppProps) {
       ) : currentApproval ? (
         <Box flexDirection="column" borderStyle="double" borderColor="yellow" paddingX={1} marginTop={1}>
           <Text bold color="yellow">
-            ⚠️ 待审批高危操作 (按 Y 放行 / N 拒绝)
+            {currentApproval.actionType === "terminal.complete" ? "复核 CLI 本轮结果（Y 确认并提交 / N 保留草稿）" : "⚠️ 待审批高危操作 (按 Y 放行 / N 拒绝)"}
           </Text>
           <Text>[{currentApproval.actionType}] {currentApproval.summary}</Text>
           {currentApproval.payload.command && (

@@ -1,0 +1,246 @@
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterAll, beforeAll, expect, it, vi } from "vitest";
+
+const root = fs.mkdtempSync(path.join(os.tmpdir(), "ocira-settle-"));
+let db: typeof import("../db/sqlite.js").daemonDb;
+let Hub: typeof import("./ws-server.js").DaemonControlHub;
+let recover: typeof import("../system/startup-recovery.js").recoverInterruptedTaskEvents;
+
+beforeAll(async () => {
+  vi.stubEnv("MYAGENT_HOME", root);
+  vi.stubEnv("DAEMON_DB_PATH", path.join(root, "isolated.db"));
+  vi.stubEnv("GIT_CONFIG_GLOBAL", path.join(root, "gitconfig"));
+  vi.stubEnv("GIT_CONFIG_NOSYSTEM", "1");
+  ({ daemonDb: db } = await import("../db/sqlite.js"));
+  ({ DaemonControlHub: Hub } = await import("./ws-server.js"));
+  ({ recoverInterruptedTaskEvents: recover } = await import("../system/startup-recovery.js"));
+  const { remoteManager } = await import("../system/remote.js");
+  vi.spyOn(remoteManager, "notifyEvent").mockResolvedValue(undefined);
+}, 30_000);
+
+afterAll(() => {
+  db?.db.close();
+  vi.restoreAllMocks();
+  vi.unstubAllEnvs();
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+function setup(id: string, gitTask = false) {
+  const events: Record<string, unknown>[] = [];
+  const cwd = path.join(root, id);
+  const git = (...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8", stdio: "pipe" }).trim();
+  fs.mkdirSync(cwd);
+  if (gitTask) {
+    git("init", "-q", "-b", "fixture");
+    git("config", "user.name", "Ocira Tests");
+    git("config", "user.email", "tests@invalid");
+    git("commit", "-qm", "base", "--allow-empty");
+    fs.writeFileSync(path.join(cwd, "draft"), "verified\n");
+  }
+  const workerId = "worker_" + id;
+  db.createWorker({ id: workerId, taskId: id, projectPath: cwd, agentKind: "builtin" });
+  db.createTask({ id, prompt: "test", workerId, workspacePath: cwd, ...(gitTask ? {
+    isolation: "worktree", worktreePath: cwd, branchName: "fixture", baseRef: git("rev-parse", "HEAD"), worktreeState: "active"
+  } as const : {}) });
+  const { instruction } = db.enqueueWorkerInstruction(workerId, { prompt: "test" });
+  db.markWorkerInstruction(instruction.id, { state: "running", round: 1 });
+  const hub = Object.assign(Object.create(Hub.prototype), {
+    activeTasks: new Map([[id, { started: true, preparationStarted: gitTask }]]),
+    workerCurrentInstruction: new Map([[workerId, instruction.id]]),
+    pendingApprovals: new Map(), workerWaiters: new Map(), eventCountSincePrune: 0,
+    keepAwake: { release: vi.fn() }, hasOnlineClients: () => true,
+    emit: (e: Record<string, unknown>) => events.push(e),
+    scheduleRowsChanged() {}, relayGroupEvent() {}, relayWorkerEvent() {}, emitWorkerStatus() {}
+  });
+  return { hub, events, git, instruction, cwd,
+    replay: () => db.getTaskEvents({ taskId: id }).filter(r => r.event.type === "task.finished"),
+    done: () => hub.finishTask(id, "completed") };
+}
+
+// Fail only after all earlier writes in the transaction have been attempted.
+function rejectFinal(fn: () => void) {
+  db.db.exec("CREATE TEMP TRIGGER fault BEFORE INSERT ON task_events WHEN json_extract(NEW.event_json,'$.type')='task.finished' BEGIN SELECT RAISE(ABORT,'simulated event failure'); END");
+  try { fn(); } finally { db.db.exec("DROP TRIGGER fault"); }
+}
+
+it("rolls back plan requests and leaves a rejected decision retryable until both events persist", async () => {
+  const id = "approval_atomic";
+  const { hub, events } = setup(id);
+  const approvalId = "ap_" + id;
+  const request = () => hub.requestApproval({ taskId: id, approvalId, actionType: "plan.review", riskLevel: "high",
+    summary: "review", payload: { round: 2, plan: { goalSummary: "g", nodes: [] } } });
+  const fault = (type: string, act: () => void) => {
+    db.db.exec(`CREATE TEMP TRIGGER fault BEFORE INSERT ON task_events WHEN json_extract(NEW.event_json,'$.type')='${type}' BEGIN SELECT RAISE(ABORT,'event failed'); END`);
+    try { expect(act).toThrow("event failed"); } finally { db.db.exec("DROP TRIGGER fault"); }
+  };
+  fault("approval.required", request);
+  expect(db.getApproval(approvalId)).toBeUndefined();
+  expect(hub.pendingApprovals.size).toBe(0);
+  expect(events).toHaveLength(0);
+  const decision = request();
+  const reject = () => hub.resolveApproval(approvalId, false, "client", undefined, "补测试");
+  fault("plan.review_resolved", reject);
+  expect(db.getApproval(approvalId)?.status).toBe("pending");
+  expect(hub.pendingApprovals.has(approvalId)).toBe(true);
+  expect(events.map(e => e.type)).toEqual(["approval.required", "plan.review_required"]);
+  expect(reject()).toBe(true);
+  expect(reject()).toBe(false);
+  expect(await decision).toMatchObject({approved: false, feedback: "补测试"});
+  expect(db.getApproval(approvalId)?.status).toBe("rejected");
+  const replay = db.getTaskEvents({ taskId: id });
+  expect(events.map(e => e.type)).toEqual(["approval.required", "plan.review_required", "approval.resolved", "plan.review_resolved"]);
+  expect(events.map(e => e.seq)).toEqual(replay.map(r => r.seq));
+  expect(replay.at(-1)?.event).toMatchObject({round: 2, approved: false, feedback: "补测试"});
+});
+
+it("atomically records terminal state, instruction, mailbox and replay before publication", () => {
+  const id = "settle_atomic";
+  const { done, instruction, events, replay } = setup(id);
+  rejectFinal(done);
+  expect.soft(db.getTask(id)?.status).toBe("running");
+  expect.soft(db.getWorkerInstruction(instruction.id)?.state).toBe("running");
+  expect.soft(db.findMailboxByRequestId("worker_done:" + instruction.id, "coordinator")).toBeUndefined();
+  expect.soft(events).toHaveLength(0);
+  expect(replay()).toHaveLength(0);
+  recover();
+  expect(db.getTask(id)?.status).toBe("completed");
+  expect(db.getWorkerInstruction(instruction.id)?.state).toBe("done");
+  expect(replay().map(r => r.event.status)).toEqual(["completed"]);
+  recover();
+  expect(replay()).toHaveLength(1);
+});
+
+it("retries a rolled-back Git receipt while running without re-executing Git or dispatching twice", async () => {
+  const id = "live_retry";
+  const { hub, events, git, replay, done } = setup(id, true);
+  hub.receiptTimers = new Map();
+  hub.continueWorkerInstructions = vi.fn();
+  rejectFinal(done);
+  expect(events).toEqual([]);
+  expect(hub.continueWorkerInstructions).not.toHaveBeenCalled();
+  expect(hub.receiptTimers.size).toBe(1);
+  const head = git("rev-parse", "HEAD");
+  await vi.waitFor(() => expect(replay()).toHaveLength(1), {timeout: 20_000});
+  expect(git("rev-list", "--count", "HEAD")).toBe("2");
+  expect(git("rev-parse", "HEAD")).toBe(head);
+  expect(hub.receiptTimers.size).toBe(0);
+  expect(events.filter(e => e.type === "task.finished")).toHaveLength(1);
+  expect(hub.continueWorkerInstructions).toHaveBeenCalledTimes(1);
+  expect(replay()[0].event).toMatchObject({status: "completed", commitSha: head});
+}, 45_000);
+
+it("rejects an earlier callback for a reused round even if the prompt and instruction match", async () => {
+  const { beginAttempt, settleAttempt } = await import("../system/task-settlement.js");
+  const id = "same_round";
+  const { instruction, replay } = setup(id);
+  const task = db.getTask(id)!;
+  const old = beginAttempt(id, 1, instruction.id);
+  const fresh = beginAttempt(id, 1, instruction.id);
+  expect(settleAttempt(task, {status: "completed", attemptId: old})).toBeUndefined();
+  expect(replay()).toEqual([]);
+  expect(settleAttempt(task, {status: "failed", attemptId: fresh})?.status).toBe("failed");
+  expect(settleAttempt(task, {status: "completed", attemptId: old})).toBeUndefined();
+  expect(replay().map(r => r.event.attemptId)).toEqual([fresh]);
+});
+
+it("publishes one sequenced receipt even if finish is called twice", () => {
+  const { done, events, replay } = setup("once");
+  done();
+  done();
+  const live = events.filter(e => e.type === "task.finished");
+  expect(live).toHaveLength(1);
+  expect(replay()).toHaveLength(1);
+  expect(live[0]).toMatchObject({ status: "completed", seq: replay()[0].seq, attemptId: expect.any(String) });
+  expect(replay()[0].event.attemptId).toBe(live[0].attemptId);
+});
+
+it.each([false, true])("reconciles the exact Git result without replaying git commit (drift=%s)", drift => {
+  const id = "settle_git_" + drift;
+  const { git, events, replay, done, cwd } = setup(id, true);
+  rejectFinal(done);
+  const head = git("rev-parse", "HEAD");
+  expect(git("rev-list", "--count", "HEAD")).toBe("2");
+  expect.soft(db.getTask(id)?.status).toBe("running");
+  expect.soft(events.some(e => e.type === "task.finished" || e.type === "worktree.committed")).toBe(false);
+  if (drift) fs.appendFileSync(path.join(cwd, "draft"), "later edit\n");
+  recover();
+  recover();
+  expect(git("rev-parse", "HEAD")).toBe(head);
+  expect(git("rev-list", "--count", "HEAD")).toBe("2");
+  expect(replay()).toHaveLength(1);
+  expect(replay()[0].event.status).toBe(drift ? "interrupted" : "completed");
+  const committed = db.getTaskEvents({taskId: id}).filter(r => r.event.type === "worktree.committed");
+  if (!drift) {
+    expect(committed).toHaveLength(1);
+    expect(committed[0].event.commitSha).toBe(head);
+    expect(committed[0].seq).toBeLessThan(replay()[0].seq);
+    const receipt = replay()[0].event;
+    expect(receipt.operationId).toMatch(/^[a-f0-9]{64}$/);
+    expect(receipt.operationId).not.toEqual(receipt.attemptId);
+    expect(git("show", "-s", "--format=%B", "HEAD")).toContain("Ocira-Operation: " + receipt.operationId);
+    db.rewindTask(id, 1, 0, { prompt: "edit", attachmentIds: [] });
+    const saved = db.db.prepare("SELECT receipt_json FROM task_attempts WHERE id = ?").get(receipt.attemptId) as {receipt_json: string};
+    expect(JSON.parse(saved.receipt_json)).toMatchObject({operationId: receipt.operationId, commitSha: head});
+    expect(db.getTaskEvents({taskId: id}).filter(r => r.event.type === "task.finished")).toEqual([]);
+  } else {
+    expect(fs.readFileSync(path.join(cwd, "draft"), "utf8")).toContain("later edit");
+    expect(replay()[0].event.error).toMatch(/核对|检查/);
+  }
+}, 45_000);
+
+it("rolls back startup expiry and interruptions with their replay entries", () => {
+  const id = "startup_fault";
+  const { replay, instruction } = setup(id);
+  db.createApproval({ id: "startup_approve", taskId: id, actionType: "terminal.input", summary: "test", payload: {} });
+  rejectFinal(() => expect(() => recover()).toThrow(/simulated event failure/));
+  expect.soft(db.getTask(id)?.status).toBe("running");
+  expect.soft(db.getApproval("startup_approve")?.status).toBe("pending");
+  expect.soft(db.getTaskEvents({ taskId: id })).toHaveLength(0);
+  recover();
+  expect(replay().map(r => r.event.status)).toEqual(["interrupted"]);
+  expect(db.getWorkerInstruction(instruction.id)?.state).not.toBe("running");
+});
+
+it("cannot wait forever when an executor claims to need input but supplied no question", () => {
+  const id = "empty_question";
+  const { hub, replay } = setup(id);
+  hub.finishTask(id, "waiting_input");
+  expect(db.getTask(id)?.status).toBe("failed");
+  expect(replay()[0].event.error).toMatch(/问题/);
+});
+
+it("preserves an actionable question and the latest receipt across replay pruning", () => {
+  const id = "prune";
+  const { hub, replay } = setup(id);
+  hub.activeTasks.get(id).input = { requestId: "e6b7a21e-8c22-49e9-a572-fcf302ca63ce", round: 1,
+      sections: [{ nodeId: "node", questions: [{question: "选择哪一个目录？"}] }] };
+  hub.finishTask(id, "waiting_input");
+  const receiptSeq = replay()[0].seq;
+  for (let i=0; i<8; i++) db.appendTaskEvent("another_task", { type: "pty.stdout", chunk: String(i) });
+  db.pruneTaskEvents(3);
+  expect(db.lastInputEvent(id)).toMatchObject({status: "waiting_input", input: hub.activeTasks.get(id).input});
+  expect(db.getTaskEvents({taskId: id, sinceSeq: receiptSeq})).toHaveLength(0);
+  expect(db.getTaskEvents({taskId: "another_task"})).toHaveLength(3);
+});
+
+it("reports true pruning separately from sparse task sequence numbers", () => {
+  const id = "gap-window";
+  const { done } = setup(id);
+  const before = db.appendTaskEvent(id, { type: "task.started" });
+  db.appendTaskEvent("other", { type: "task.started" });
+  db.appendTaskEvent(id, { type: "pty.stdout", chunk: "text" });
+  done();
+  const page = db.getTaskEventWindow({ taskId: id, sinceSeq: before, limit: 1 });
+  expect(page.historyPruned).toBe(false);
+  expect(page.hasMore).toBe(true);
+  expect(page.nextSinceSeq).toBe(before + 2);
+  db.appendTaskEvent("other", { type: "pty.stdout", chunk: "noise" });
+  db.pruneTaskEvents(1);
+  const after = db.getTaskEventWindow({taskId: id,sinceSeq: before,limit: 1});
+  expect(after.historyPruned).toBe(true);
+  expect(after.snapshot).toMatchObject({taskId: id, status: "completed", round: 1});
+  expect(after.events.map(r=>r.event.type)).toEqual(["task.finished"]);
+});

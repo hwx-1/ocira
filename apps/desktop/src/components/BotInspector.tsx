@@ -9,7 +9,8 @@ import {
   Settings,
   Webhook
 } from "lucide-react";
-import type { BotAutomation, BotInfo, BotRun } from "@myagent/protocol-sdk";
+import { isBotRunActive, type BotAutomation, type BotInfo, type BotRun } from "@myagent/protocol-sdk";
+import { botRunClass, botRunLabel } from "../lib/bot-run-status";
 import { daemonRpc } from "../lib/daemon-rpc";
 import { useI18n } from "../lib/i18n";
 import { BotAvatar } from "./BotAvatar";
@@ -41,7 +42,7 @@ export function BotInspector({
   const [fileContent, setFileContent] = useState<string>("");
   const [loadingFile, setLoadingFile] = useState(false);
 
-  const activeRuns = runs.filter((r) => r.status === "running" || r.status === "queued" || r.status === "waiting_approval");
+  const activeRuns = runs.filter((r) => isBotRunActive(r.status));
   const recentRuns = runs.slice(0, 5);
 
   useEffect(() => {
@@ -144,10 +145,8 @@ export function BotInspector({
                   >
                     <div className="flex items-center justify-between gap-2 text-[11.5px] font-medium text-fg">
                       <span className="truncate">{run.prompt}</span>
-                      <span className={`shrink-0 rounded-full px-1.5 py-0.5 text-[10px] ${
-                        run.status === "waiting_approval" ? "bg-amber-bg text-amber" : "bg-subtle text-fg-muted"
-                      }`}>
-                        {run.status === "waiting_approval" ? (isEn ? "Approval" : "待审批") : (isEn ? "Running" : "执行中")}
+                      <span className={`shrink-0 rounded-full px-1.5 py-0.5 text-[10px] ${botRunClass(run.status)}`}>
+                        {botRunLabel(lang, run.status)}
                       </span>
                     </div>
                   </button>
@@ -257,7 +256,7 @@ export function BotInspector({
                       className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left text-[11.5px] text-fg-muted hover:bg-hover hover:text-fg"
                     >
                       <span className="truncate">{run.prompt}</span>
-                      <span className="shrink-0 text-[10px] text-fg-faint">{run.status}</span>
+                      <span className="shrink-0 text-[10px] text-fg-faint">{botRunLabel(lang, run.status)}</span>
                     </button>
                   ))}
                 </div>

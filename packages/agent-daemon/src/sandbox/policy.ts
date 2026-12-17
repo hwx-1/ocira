@@ -65,7 +65,7 @@ export interface ApprovalOutcome {
 
 /** 电脑操控、计划审查等动作不受“从不询问”策略影响，必须人工确认。 */
 export function isForcedManualApproval(actionType: string): boolean {
-  return actionType.startsWith("computer.") || actionType === "plan.review";
+  return actionType.startsWith("computer.") || actionType === "plan.review" || actionType === "terminal.complete";
 }
 
 export function decideApproval(params: {

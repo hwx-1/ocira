@@ -62,6 +62,10 @@ function ReviewDetails({ approval, en }: { approval: ApprovalItem; en: boolean }
   return (
     <div className="mb-2 grid min-w-0 gap-1.5 text-xs leading-5">
       {payload.rootPath && <div className="break-all text-fg-muted">{payload.rootPath}</div>}
+      {actionType === "terminal.complete" && <div className="break-all rounded-lg bg-subtle p-2 font-code">
+        {payload.workerId} · {payload.branch}<br />
+        {en ? "Parent" : "父提交"} {payload.parent?.slice(0, 12)} · {en ? "Tree" : "文件树"} {payload.tree?.slice(0, 12)}
+      </div>}
       {actionType === "plan.review" && payload.plan && <ol className="m-0 list-decimal pl-5">
         {payload.plan.nodes.map((node, i) => <li key={i}>
           <strong>{node.title}</strong> · {node.expertId}
@@ -110,6 +114,7 @@ function CardBody({ decision, state, count, en, onReceipt }: {
   const answer = answers[index];
   const custom = answer && "text" in answer;
   const plan = approval?.actionType === "plan.review";
+  const cli = approval?.actionType === "terminal.complete";
   const showFeedback = approval && approved === false;
   const ready = state.connected && (input ? state.details[task.id]?.loaded : state.approvalsReady);
   const blocked = !ready || busy || !!(approval && state.busy[approval.approvalId]);
@@ -118,7 +123,7 @@ function CardBody({ decision, state, count, en, onReceipt }: {
     : cancel || (completeAnswer(answer) && (next || questions.every((_, i) => completeAnswer(answers[i]))));
   const action = cancel ? (en ? "Stop task" : "确认停止") :
     next ? (en ? "Next" : "下一题") : approval
-      ? approved === true ? (en ? "Allow once" : "仅允许本次") : approved === false ? (en ? "Confirm rejection" : "确认拒绝") : (en ? "Confirm" : "确认选择")
+      ? approved === true && cli ? (en ? "Confirm and commit" : "确认并提交") : approved === true ? (en ? "Allow once" : "仅允许本次") : approved === false ? (en ? "Confirm rejection" : "确认拒绝") : (en ? "Confirm" : "确认选择")
       : (en ? "Submit answers" : "提交回答");
   const update = (value: Answer) => {
     setError("");
@@ -169,7 +174,7 @@ function CardBody({ decision, state, count, en, onReceipt }: {
       <span className="min-w-0 flex-1 whitespace-pre-wrap">{label}</span>
     </label>
   );
-  const kind = approval ? en ? "Approval required" : "需要审批" : en ? "Your input" : "需要你决定";
+  const kind = cli ? (en ? "Review CLI result" : "复核 CLI 本轮结果") : approval ? en ? "Approval required" : "需要审批" : en ? "Your input" : "需要你决定";
   return (
     <section className="oc-decision" data-decision={decision.kind} data-collapsed={collapsed}
       role="dialog" aria-modal="false" aria-labelledby={title} aria-busy={busy}
@@ -215,9 +220,9 @@ function CardBody({ decision, state, count, en, onReceipt }: {
             {approval && <ReviewDetails approval={approval} en={en} />}
             <div role="radiogroup" aria-label={kind}>
               {approval ? <>
-                {choice(0, plan ? (en ? "Approve this plan" : "通过本轮计划") : (en ? "Allow this action once" : "仅允许这一次操作"),
+                {choice(0, cli ? (en ? "I checked the result. Commit to the task branch." : "已核对结果，提交到任务分支") : plan ? (en ? "Approve this plan" : "通过本轮计划") : (en ? "Allow this action once" : "仅允许这一次操作"),
                   approved === true, () => { setApproved(true); setError(""); }, !reviewable(approval))}
-                {choice(1, plan ? (en ? "Request changes" : "驳回并说明原因") : (en ? "Decline" : "拒绝本次操作"),
+                {choice(1, cli ? (en ? "Keep the draft and pause" : "保留草稿，暂停后续任务") : plan ? (en ? "Request changes" : "驳回并说明原因") : (en ? "Decline" : "拒绝本次操作"),
                   approved === false, () => { setApproved(false); setError(""); })}
               </> : <>
                 {q.options?.map((option, i) => choice(i, option, !!answer && "choice" in answer && answer.choice === i,

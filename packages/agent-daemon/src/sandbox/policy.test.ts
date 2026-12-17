@@ -3,6 +3,10 @@ import { EngineSettingsSchema } from "@myagent/protocol-sdk";
 import { engineSettings } from "../system/settings.js";
 import { decideApproval, isForcedManualApproval, isSafeReadOnlyCommand } from "./policy.js";
 
+it("always requires manual review of interactive CLI completion", () => {
+  expect(isForcedManualApproval("terminal.complete")).toBe(true);
+});
+
 describe("强制人工审批边界", () => {
   it("所有电脑动作与计划审查始终强制；普通工具仍可走全局策略", () => {
     for (const action of [

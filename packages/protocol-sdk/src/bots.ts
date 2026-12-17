@@ -257,6 +257,14 @@ export type BotRunStatus =
   | "interrupted"
   | "skipped";
 
+export function botRunNeedsAttention(status: BotRunStatus): boolean {
+  return status === "waiting_approval" || status === "waiting_input";
+}
+
+export function isBotRunActive(status: BotRunStatus): boolean {
+  return status === "running" || status === "queued" || botRunNeedsAttention(status);
+}
+
 export type BotEventFilterOp = "equals" | "contains" | "in";
 
 export interface BotEventFilterRule {

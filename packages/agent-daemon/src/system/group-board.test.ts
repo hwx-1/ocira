@@ -98,10 +98,14 @@ describe("群任务板：发布 → 各自认领 → 汇报 → 结算", () => {
     expect(db.getGroupBoardTask("bt_a")?.progress[0]).toMatchObject({ phase: "核心实现", percent: 60 });
 
     const finished = await worker.call("group.completeTask", { output: "单测全部通过" });
-    expect(finished).toMatchObject({ finished: true, status: "submitted" });
+    expect(finished).toMatchObject({ submitted: true, finished: false, status: "submitted" });
+    db.createGroupBoardTask({ id: "spare", groupId: GROUP_ID, title: "另一个任务", instruction: "等待下一轮" });
+    expect(await worker.call("group.claimTask", { boardTaskId: "spare" })).toMatchObject({ claimed: false });
+    expect(db.getGroupBoardTask("spare")?.status).toBe("open");
+    db.finishGroupBoardTask("spare", "cancelled");
     expect(db.getGroupBoardTask("bt_a")).toMatchObject({ status: "submitted", output: "单测全部通过" });
 
-    // 终态条目不会被重复结算覆盖
+    // 同一轮已提交的产出不能被覆盖
     const twice = await worker.call("group.completeTask", { output: "覆盖产出" });
     expect(twice.finished).toBe(false);
     expect(db.getGroupBoardTask("bt_a")?.output).toBe("单测全部通过");

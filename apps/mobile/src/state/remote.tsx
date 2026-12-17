@@ -140,7 +140,7 @@ export function RemoteProvider({ children }: { children: ReactNode }) {
   const snapshots = useMemo(() => createRemoteSnapshots(), []);
   const pushAttempt = useRef(0);
   /** 事件流续订状态：token 绑定当前配对，跨重连复用 */
-  const streamRef = useRef<{ pairingId?: string; token?: string; lastSeq: number; unacked: number }>({
+  const streamRef = useRef<{ pairingId?: string; token?: string; ready?: boolean; pendingHead?: number; lastSeq: number; unacked: number }>({
     lastSeq: 0,
     unacked: 0
   });
@@ -188,41 +188,14 @@ export function RemoteProvider({ children }: { children: ReactNode }) {
   const flushAck = useCallback(async (force = false) => {
     const client = clientRef.current;
     const stream = streamRef.current;
-    if (!stream.token || !client?.connected) return;
-    if (stream.unacked === 0 && !force) return;
+    const token = stream.token;
+    if (!token || !client?.connected || (!force && (stream.unacked === 0 || stream.pendingHead !== undefined))) return;
     stream.unacked = 0;
     try {
-      await client.request("remote.ack", { streamToken: stream.token, seq: stream.lastSeq });
+      const response = await client.request<{ catchUpTo?: number }>("remote.ack", { streamToken: token, seq: stream.lastSeq });
+      return response?.catchUpTo;
     } catch {
-      // token 失效（宿主重启 / 配对撤销）：下次连接重新订阅
-      stream.token = undefined;
-    }
-  }, []);
-
-  const ensureSubscription = useCallback(async () => {
-    const client = clientRef.current;
-    if (!client || !client.connected) return;
-    if (!client.capabilities.includes("remote.events.ack.v1")) return;
-    const stream = streamRef.current;
-    const token = stream.token;
-    try {
-      const result = await client.request<RemoteSubscribeResult>(
-        "remote.subscribe",
-        token ? { resume: { streamToken: token, lastSeq: stream.lastSeq } } : {}
-      );
-      if (streamRef.current === stream && client.connected) stream.token = result.streamToken;
-    } catch {
-      if (streamRef.current !== stream || !client.connected) return;
-      stream.token = undefined;
-      if (!token) return;
-      // A restarted desktop may no longer know the token from the prior
-      // process. Mint a subscription on the freshly authenticated connection.
-      try {
-        const result = await client.request<RemoteSubscribeResult>("remote.subscribe", {});
-        if (streamRef.current === stream && client.connected) stream.token = result.streamToken;
-      } catch {
-        // The connection may have dropped again; retry on the next handshake.
-      }
+      if (stream.token === token) stream.token = undefined;
     }
   }, []);
 
@@ -230,33 +203,69 @@ export function RemoteProvider({ children }: { children: ReactNode }) {
   const backfill = useCallback(async (fromSeq: number, targetSeq?: number) => {
     const client = clientRef.current;
     const stream = streamRef.current;
-    if (!client || !client.connected || backfillRunningRef.current === stream) return;
+    if (!client?.connected) return;
+    stream.pendingHead = Math.max(stream.pendingHead ?? 0, targetSeq ?? 0);
+    if (backfillRunningRef.current === stream) return;
     backfillRunningRef.current = stream;
     try {
       // 大缺口必须循环补完：宿主在收到 gapTo 的 ack 前会保持 paused，单次 500 条会永久卡住。
-      await drainEventGap({
+      const result = await drainEventGap({
         fromSeq,
         toSeq: targetSeq,
         pageSize: EVENT_PAGE_SIZE,
         shouldContinue: () => streamRef.current === stream && clientRef.current === client && client.connected,
         fetchPage: (cursor, limit) =>
           client.request<TaskEventsResult>("task.events", { sinceSeq: cursor, limit }),
+        onPruned: () => setResyncedAt(Date.now()),
         onRecord: (record) => {
           handleEventRef.current({ ...record.event, seq: record.seq }, { replay: true });
         },
-        onAck: (cursor) => {
-          // 即使记录已在实时流中见过，也要推进到实际返回位置，才能解除宿主 paused。
+        onAck: async cursor => {
           if (streamRef.current !== stream) return;
           stream.lastSeq = Math.max(stream.lastSeq, cursor);
-          return flushAck(true);
+          const head = await flushAck(true);
+          return Math.max(head ?? 0, stream.pendingHead ?? 0);
         }
       });
+      if (streamRef.current === stream && result.completed) scheduleRefresh();
     } catch {
       // 保留当前 lastSeq；下一次 gap / 重连 / 手动刷新会继续，不推进未收到的事件。
     } finally {
       if (backfillRunningRef.current === stream) backfillRunningRef.current = null;
+      stream.pendingHead = undefined;
     }
-  }, [flushAck]);
+  }, [flushAck, scheduleRefresh]);
+
+  const ensureSubscription = useCallback(async () => {
+    const client = clientRef.current;
+    if (!client?.connected || !client.capabilities.includes("remote.events.ack.v1")) return;
+    const stream = streamRef.current;
+    const current = () => streamRef.current === stream && clientRef.current === client && client.connected;
+    const { token, lastSeq } = stream;
+    stream.pendingHead = lastSeq;
+    try {
+      let result: RemoteSubscribeResult;
+      try {
+        result = await client.request<RemoteSubscribeResult>("remote.subscribe",
+          token ? { resume: { streamToken: token, lastSeq } } : {});
+      } catch {
+        if (!token || !current()) return;
+        // The host may have restarted. A fresh token must not erase our local cursor.
+        result = await client.request<RemoteSubscribeResult>("remote.subscribe", {});
+      }
+      if (!current()) return;
+      stream.token = result.streamToken;
+      const start = stream.ready ? Math.min(lastSeq, result.headSeq) : result.resumedFromSeq;
+      const head = Math.max(result.headSeq, stream.pendingHead ?? 0);
+      stream.ready = true;
+      stream.lastSeq = start;
+      if (head > start) await backfill(start + 1, head);
+    } catch {
+      if (current()) stream.token = undefined;
+    } finally {
+      if (current() && backfillRunningRef.current !== stream) stream.pendingHead = undefined;
+    }
+  }, [backfill]);
 
   /** Revoke only the currently authenticated pairing, and don't delay removing local keys. */
   const releasePush = useCallback(async (pairingId: string | undefined) => {
@@ -325,9 +334,13 @@ export function RemoteProvider({ children }: { children: ReactNode }) {
       if (seq > 0) {
         if (seq > seqRef.current) seqRef.current = seq;
         const stream = streamRef.current;
-        stream.lastSeq = Math.max(stream.lastSeq, seq);
-        stream.unacked += 1;
-        if (!replay && stream.unacked >= ACK_BATCH) void flushAck();
+        if (stream.pendingHead !== undefined) {
+          stream.pendingHead = Math.max(stream.pendingHead, seq);
+        } else {
+          stream.lastSeq = Math.max(stream.lastSeq, seq);
+          stream.unacked += 1;
+          if (!replay && stream.unacked >= ACK_BATCH) void flushAck();
+        }
       }
       if (duplicate) return;
       // 新补拉事件仍交给任务详情归并；replay 标记用于抑制命令列表等附加请求。
@@ -404,6 +417,7 @@ export function RemoteProvider({ children }: { children: ReactNode }) {
         setCapabilities([...client.capabilities]);
       }
       if (next !== "connected") {
+        if (streamRef.current.ready) streamRef.current = { ...streamRef.current, pendingHead: undefined };
         setCapabilities([]);
       }
     });

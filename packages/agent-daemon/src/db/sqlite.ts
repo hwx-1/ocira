@@ -280,6 +280,32 @@ export class DaemonDatabase {
         created_at INTEGER NOT NULL
       );
 
+      CREATE TABLE IF NOT EXISTS task_attempts (
+        id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+        round INTEGER NOT NULL,
+        instruction_id INTEGER,
+        status TEXT NOT NULL DEFAULT 'running',
+        intent TEXT,
+        receipt_seq INTEGER,
+        operation_id TEXT UNIQUE,
+        receipt_json TEXT,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_live_attempt ON task_attempts(task_id) WHERE status = 'running';
+      CREATE INDEX IF NOT EXISTS idx_attempt_history ON task_attempts(task_id, round);
+      CREATE TABLE IF NOT EXISTS worktree_applications (
+        task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+        operation_id TEXT NOT NULL UNIQUE,
+        request TEXT NOT NULL,
+        result TEXT,
+        receipt_seq INTEGER
+      );
+      CREATE TABLE IF NOT EXISTS task_event_watermarks (
+        task_id TEXT PRIMARY KEY,
+        pruned_to INTEGER NOT NULL
+      );
+
       CREATE TABLE IF NOT EXISTS task_rounds (
         task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
         round INTEGER NOT NULL,
@@ -487,7 +513,6 @@ export class DaemonDatabase {
       );
 
       CREATE INDEX IF NOT EXISTS idx_group_board_tasks_group ON group_board_tasks(group_id, created_at);
-
       CREATE TABLE IF NOT EXISTS task_followups (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         task_id TEXT NOT NULL,
@@ -1162,9 +1187,9 @@ export class DaemonDatabase {
 
   public resolveApproval(id: string, approved: boolean, resolvedBy = "user") {
     const stmt = this.db.prepare(`
-      UPDATE approvals SET status = ?, resolved_by = ?, resolved_at = ? WHERE id = ?
+      UPDATE approvals SET status = ?, resolved_by = ?, resolved_at = ? WHERE id = ? AND status = 'pending'
     `);
-    stmt.run(approved ? "approved" : "rejected", resolvedBy, Date.now(), id);
+    return stmt.run(approved ? "approved" : "rejected", resolvedBy, Date.now(), id).changes === 1;
   }
 
   // ---------- 任务生命周期 & 断线续传回放缓冲 ----------
@@ -1341,6 +1366,23 @@ export class DaemonDatabase {
     }));
   }
 
+  /** Publish the edit only after the replacement transcript and replay boundary have committed. */
+  public editTaskTurn(taskId: string, round: number, boundary: number, execution: TaskRoundExecution) {
+    return this.db.transaction(() => {
+      const prompt = execution.rawPrompt ?? execution.prompt;
+      this.rewindTask(taskId, round, boundary, execution, round === 1 ? prompt : undefined);
+      this.appendTaskTranscript({ taskId, round, role: "user", content: prompt });
+      const task = this.getTask(taskId)!;
+      const events: Record<string, unknown>[] = [];
+      if (round === 1 && task.isolation === "worktree" && task.worktreePath && task.branchName && task.baseRef) {
+        events.push({ type: "worktree.created", taskId, worktreePath: task.worktreePath, branch: task.branchName, baseRef: task.baseRef });
+      }
+      if (round > 1) events.push({ type: "task.follow_up", taskId, prompt, round, attachmentIds: execution.attachmentIds });
+      events.push({ type: "task.turn_edited", taskId, round });
+      return events.map(event => ({ event, seq: this.appendTaskEvent(taskId, event) }));
+    })();
+  }
+
   /**
    * 编辑某一轮：删除该轮及之后的轮次、事件与对话记录，把任务回退到这一轮重新执行。
    * `eventBoundarySeq` 是该轮起始事件的 seq（第 1 轮传 0）；第 1 轮同时更新任务原文。
@@ -1360,6 +1402,11 @@ export class DaemonDatabase {
         .run(round, prompt ?? null, Date.now(), id);
       if (!changed.changes) throw new Error("任务状态已变化，请刷新后再编辑");
       this.db.prepare("DELETE FROM task_rounds WHERE task_id = ? AND round >= ?").run(id, round);
+      // Editing chat must never erase proof of an already executed Git operation.
+      if (this.db.prepare("SELECT 1 FROM task_attempts WHERE task_id = ? AND status = 'running' AND intent IS NOT NULL").get(id)) {
+        throw new Error("任务结算尚未完成，请先核对结果");
+      }
+      this.resetGroupBoardSubmission(id);
       this.db.prepare("DELETE FROM task_transcript WHERE task_id = ? AND round >= ?").run(id, round);
       this.db.prepare("DELETE FROM task_events WHERE task_id = ? AND seq >= ?").run(id, eventBoundarySeq);
       this.db.prepare("DELETE FROM task_followups WHERE task_id = ?").run(id);
@@ -1384,6 +1431,7 @@ export class DaemonDatabase {
         "UPDATE tasks SET round = round + 1, status = 'queued', claimed_by = NULL, updated_at = ? WHERE id = ? AND round = ? AND status NOT IN ('running', 'queued')"
       ).run(Date.now(), id, previousRound);
       if (!changed.changes) throw new Error("任务状态已变化，请刷新后续跑");
+      this.resetGroupBoardSubmission(id);
       const round = previousRound + 1;
       this.saveTaskRound(id, round, execution);
       return round;
@@ -1680,11 +1728,48 @@ export class DaemonDatabase {
     return all;
   }
 
-  /** 裁剪回放缓冲：只保留最近 maxRows 条，防止长期运行后无限膨胀 */
+  /** A filtered-out event still consumes its cursor. Only an explicit pruning watermark indicates a gap. */
+  public getTaskEventWindow(params: { taskId?: string; sinceSeq?: number; limit?: number }) {
+    const sinceSeq = Math.max(0, Math.trunc(params.sinceSeq || 0));
+    const limit = Math.max(1, Math.min(Math.trunc(params.limit || 500), 2000));
+    const rows = this.getTaskEvents({ ...params, sinceSeq, limit });
+    const nextSinceSeq = rows.at(-1)?.seq ?? sinceSeq;
+    const hasMore = rows.length === limit && this.getTaskEvents({ taskId: params.taskId, sinceSeq: nextSinceSeq, limit: 1 }).length > 0;
+    const watermark = (params.taskId
+      ? this.db.prepare("SELECT pruned_to AS floor FROM task_event_watermarks WHERE task_id = ?").get(params.taskId)
+      : this.db.prepare("SELECT MAX(pruned_to) AS floor FROM task_event_watermarks").get()) as { floor: number | null } | undefined;
+    const historyPruned = sinceSeq < (watermark?.floor ?? 0);
+    const task = historyPruned && params.taskId ? this.getTask(params.taskId) : undefined;
+    return { events: rows, hasMore, nextSinceSeq, historyPruned,
+      snapshot: task ? { taskId: task.id, status: task.status, round: task.round, headSeq: this.getMaxTaskEventSeq() } : undefined };
+  }
+
+  /** Bound stream text without dropping the current question, terminal receipt, or unresolved approval. */
   public pruneTaskEvents(maxRows: number) {
-    this.db
-      .prepare("DELETE FROM task_events WHERE seq <= (SELECT MAX(seq) FROM task_events) - ?")
-      .run(maxRows);
+    this.db.transaction(() => {
+      const cutoff = this.getMaxTaskEventSeq() - Math.max(1, maxRows);
+      if (cutoff < 1) return;
+      this.db.exec("CREATE TEMP TABLE IF NOT EXISTS prune_events(seq INTEGER PRIMARY KEY, task_id TEXT NOT NULL)");
+      this.db.prepare(`INSERT INTO prune_events(seq,task_id)
+        SELECT seq,task_id FROM task_events WHERE seq <= ?
+          AND seq NOT IN (
+            SELECT MAX(e.seq) FROM task_events e JOIN tasks t ON t.id = e.task_id
+            WHERE json_extract(e.event_json,'$.type') IN (
+              'task.finished','task.started','task.follow_up','task.turn_edited','task.round_recalled',
+              'worktree.committed','worktree.applied','worktree.discarded')
+            GROUP BY e.task_id, CASE json_extract(e.event_json,'$.type')
+              WHEN 'task.turn_edited' THEN 'edit' WHEN 'task.round_recalled' THEN 'recall'
+              WHEN 'worktree.committed' THEN 'commit' WHEN 'worktree.applied' THEN 'delivery'
+              WHEN 'worktree.discarded' THEN 'delivery' ELSE 'state' END
+          )
+          AND NOT EXISTS (SELECT 1 FROM approvals a WHERE a.id = json_extract(task_events.event_json,'$.approvalId')
+            AND a.status = 'pending')`).run(cutoff);
+      this.db.exec(`INSERT INTO task_event_watermarks(task_id, pruned_to)
+          SELECT task_id,MAX(seq) FROM prune_events GROUP BY task_id
+          ON CONFLICT(task_id) DO UPDATE SET pruned_to = MAX(pruned_to,excluded.pruned_to);
+        DELETE FROM task_events WHERE seq IN (SELECT seq FROM prune_events);
+        DELETE FROM prune_events;`);
+    })();
   }
 
   /** 当前回放缓冲的最大 seq（远控订阅返回 headSeq 用；空表为 0） */
@@ -2809,10 +2894,20 @@ export class DaemonDatabase {
 
   /** Publish a model's proposed output without treating it as a worker receipt.
    * Worktree commit, cancellation, approval or validation can still fail. */
-  public submitGroupBoardOutput(id: string, taskId: string, output: string) {
-    const changed = this.db.prepare(`UPDATE group_board_tasks SET status='submitted', output=?, updated_at=?
-      WHERE id=? AND task_id=? AND status='claimed'`).run(output, Date.now(), id, taskId);
+  public submitGroupBoardOutput(id: string, taskId: string, output: string, error: string | null = null) {
+    const changed = this.db.prepare(`UPDATE group_board_tasks SET status='submitted', output=?, error=?, updated_at=?
+      WHERE id=? AND task_id=? AND status='claimed'
+        AND EXISTS (SELECT 1 FROM tasks t WHERE t.id = group_board_tasks.task_id AND t.status = 'running'
+          AND t.bot_id = group_board_tasks.claimed_by_bot_id AND t.group_id = group_board_tasks.group_id)`)
+      .run(output, error, Date.now(), id, taskId);
     return changed.changes === 1 ? this.getGroupBoardTask(id) : undefined;
+  }
+
+  /** A question, edit or follow-up invalidates the draft, while retaining ownership. */
+  public resetGroupBoardSubmission(taskId: string) {
+    const changed = this.db.prepare(`UPDATE group_board_tasks SET status='claimed', output=NULL, error=NULL, updated_at=?
+      WHERE task_id=? AND status='submitted'`).run(Date.now(), taskId);
+    return changed.changes ? this.findGroupBoardTaskByTaskId(taskId) : undefined;
   }
 
   /** Resolve waiting descendants, including a chain blocked by a failed parent.
@@ -2846,13 +2941,13 @@ export class DaemonDatabase {
   /** Reconcile durable claims after startup recovery; never relaunch orphaned work. */
   public recoverGroupBoardClaims(groupId: string) {
     return this.db.transaction(() => {
-      const rows = this.db.prepare(`SELECT b.id, t.status, b.task_id AS taskId, b.output
+      const rows = this.db.prepare(`SELECT b.id, t.status, b.task_id AS taskId, b.output, b.error
         FROM group_board_tasks b LEFT JOIN tasks t ON t.id=b.task_id AND t.group_id=b.group_id AND t.bot_id=b.claimed_by_bot_id
         WHERE b.group_id=? AND b.status IN ('claimed','submitted')
           AND (t.id IS NULL OR t.status IN ('interrupted','failed','cancelled','completed'))`).all(groupId) as
-          { id: string; status: string | null; taskId: string; output: string | null }[];
+          { id: string; status: string | null; taskId: string; output: string | null; error: string | null }[];
       const changed = rows.flatMap(row => {
-        const output = row.status === "completed" ? row.output || this.getLatestTaskOutput(row.taskId)?.slice(-6000) : null;
+        const output = row.status === "completed" && !row.error ? row.output || this.getLatestTaskOutput(row.taskId)?.slice(-6000) : null;
         const ok = Boolean(output?.trim());
         const item = this.finishGroupBoardTask(row.id, ok ? "completed" : "failed",
           ok ? output : null,
@@ -3105,9 +3200,7 @@ export class DaemonDatabase {
     }
   ): { instruction: WorkerInstructionRow; position: number; duplicated: boolean } {
     if (input.requestId) {
-      const existing = this.db
-        .prepare("SELECT * FROM worker_instructions WHERE worker_id = ? AND request_id = ?")
-        .get(workerId, input.requestId) as WorkerInstructionRow | undefined;
+      const existing = this.workerInstructionForRequest(workerId, input.requestId);
       if (existing) {
         return { instruction: this.instructionRow(existing), position: this.countQueuedWorkerInstructions(workerId), duplicated: true };
       }
@@ -3135,6 +3228,11 @@ export class DaemonDatabase {
 
   public getWorkerInstruction(id: number): WorkerInstructionRow | undefined {
     return this.db.prepare("SELECT * FROM worker_instructions WHERE id = ?").get(id) as WorkerInstructionRow | undefined;
+  }
+
+  public workerInstructionForRequest(workerId: string, requestId: string): WorkerInstructionRow | undefined {
+    return this.db.prepare("SELECT * FROM worker_instructions WHERE worker_id = ? AND request_id = ?")
+      .get(workerId, requestId) as WorkerInstructionRow | undefined;
   }
 
   /** 按幂等键查指令（mailbox.requestShow 用；跨 worker 查最新一条） */

@@ -85,6 +85,25 @@ describe("按轮编辑与图片分析持久化", () => {
     expect(db.getTaskRound(taskId, 1)).toMatchObject({ rawPrompt: "新的首轮需求" });
   });
 
+  it("编辑记录与新指令原子落盘，旧设备可以按原游标收到覆盖通知", () => {
+    const taskId = "rewind_rollback";
+    db.createTask({ id: taskId, prompt: "first", workspacePath: tempRoot });
+    db.updateTaskStatus(taskId, "completed");
+    const prior = db.appendTaskEvent(taskId, { type: "task.finished", status: "completed" });
+    const edit = () => db.editTaskTurn(taskId, 1, 0, {prompt:"new", rawPrompt:"new", attachmentIds:[]});
+    db.db.exec("CREATE TEMP TRIGGER fault BEFORE INSERT ON task_events WHEN json_extract(NEW.event_json,'$.type')='task.turn_edited' BEGIN SELECT RAISE(ABORT,'edit failed'); END");
+    try { expect(edit).toThrow("edit failed"); } finally { db.db.exec("DROP TRIGGER fault"); }
+    expect(db.getTask(taskId)).toMatchObject({prompt:"first", status:"completed"});
+    expect(db.listTaskTranscript(taskId)).toHaveLength(0);
+    expect(db.getAllTaskEvents(taskId).map(r => r.seq)).toEqual([prior]);
+    const result = edit();
+    expect(db.getTask(taskId)).toMatchObject({prompt:"new", status:"queued"});
+    expect(db.listTaskTranscript(taskId).map(r => r.content)).toEqual(["new"]);
+    const records = db.getTaskEventWindow({taskId,sinceSeq:prior}).events;
+    expect(records.map(r => r.event.type)).toEqual(["task.turn_edited"]);
+    expect(records[0].seq).toBe(result[0].seq);
+  });
+
   it("同一轮的图片分析重跑时覆盖旧值，不产生重复记录", () => {
     const taskId = "task_vision_upsert";
     db.createTask({

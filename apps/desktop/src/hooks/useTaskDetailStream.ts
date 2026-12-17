@@ -8,13 +8,12 @@ import {
   type TaskDetail
 } from "../lib/workspace-types";
 
-interface TaskEventsResult {
-  events?: Array<{ seq: number; createdAt: number; event: Record<string, unknown> }>;
-}
+import { readTaskDetail, type TaskEventsResult } from "../lib/task-detail-replay";
 
 const detailCache = new Map<string, TaskDetail>();
 const listeners = new Map<string, Set<() => void>>();
 const notifyTimers = new Map<string, number>();
+const subscriptions = new Map<string, () => void>();
 /** 与群聊流式事件同节奏合批：任务事件逐 token 推送，但订阅组件每 80ms 才刷新一次 */
 const NOTIFY_INTERVAL_MS = 80;
 
@@ -33,6 +32,44 @@ function scheduleNotify(taskId: string) {
   notifyTimers.set(taskId, timer);
 }
 
+function subscribe(taskId: string): () => void {
+  let buffer: Record<string, unknown>[] | undefined;
+  function reload() {
+    const live: Record<string, unknown>[] = [];
+    buffer = live;
+    const current = () => buffer === live;
+    void readTaskDetail(taskId,
+      (sinceSeq, limit) => daemonRpc.request<TaskEventsResult>("task.events", { taskId, sinceSeq, limit }),
+      current, live).then(detail => {
+        if (!current() || !detail) return;
+        detailCache.set(taskId, detail);
+        notifyTask(taskId);
+      }).catch(() => {
+        if (current() && !detailCache.has(taskId)) {
+          detailCache.set(taskId, emptyDetail(false));
+          notifyTask(taskId);
+        }
+      }).finally(() => { if (current()) buffer = undefined; });
+  }
+  const offState = daemonRpc.onState(state => {
+    if (state === "open") reload();
+    else buffer = undefined;
+  });
+  const offEvent = daemonRpc.onEvent(ev => {
+    if (ev.taskId !== taskId) return;
+    if (ev.type === "task.turn_edited" || ev.type === "task.round_recalled") {
+      reload();
+      return;
+    }
+    const event = { ...ev, timestamp: typeof ev.timestamp === "number" ? ev.timestamp : Date.now() };
+    buffer?.push(event);
+    detailCache.set(taskId, applyTaskEvent(detailCache.get(taskId) ?? emptyDetail(true), event));
+    scheduleNotify(taskId);
+  });
+  if (daemonRpc.getState() === "open") reload();
+  return () => { buffer = undefined; offState(); offEvent(); };
+}
+
 /**
  * 按需加载并实时订阅单个任务的完整结构化事件流（TaskDetail）：
  * 用于 BotSandboxDrawer 与群聊任务卡片，将底层流式事件折叠为干净的 Codex 过程流（思考 / 工具调用 / 阶段说明），
@@ -43,7 +80,6 @@ export function useTaskDetailStream(taskId: string | null | undefined): TaskDeta
 
   useEffect(() => {
     if (!taskId) return;
-    let cancelled = false;
     const onUpdate = () => setTick((t) => t + 1);
     let set = listeners.get(taskId);
     if (!set) {
@@ -52,60 +88,15 @@ export function useTaskDetailStream(taskId: string | null | undefined): TaskDeta
     }
     set.add(onUpdate);
 
-    // 首次加载（或未标记 loaded）时分页拉取历史事件并折叠为 TaskDetail
-    const existing = detailCache.get(taskId);
-    if (!existing?.loaded) {
-      void (async () => {
-        try {
-          let sinceSeq = 0;
-          let detail = emptyDetail(true);
-          const PAGE_LIMIT = 500;
-          for (let page = 0; page < 8; page++) {
-            const res = await daemonRpc.request<TaskEventsResult>("task.events", {
-              taskId,
-              sinceSeq,
-              limit: PAGE_LIMIT
-            });
-            const rows = res?.events ?? [];
-            for (const row of rows) {
-              const evTs = (row.event as Record<string, unknown>).timestamp;
-              const timestamp = typeof evTs === "number" ? evTs : row.createdAt;
-              detail = applyTaskEvent(detail, { ...row.event, seq: row.seq, timestamp });
-            }
-            if (rows.length < PAGE_LIMIT) break;
-            const nextSeq = rows[rows.length - 1]?.seq ?? sinceSeq;
-            if (nextSeq <= sinceSeq) break;
-            sinceSeq = nextSeq;
-          }
-          if (!cancelled) {
-            detailCache.set(taskId, detail);
-            notifyTask(taskId);
-          }
-        } catch {
-          if (!cancelled && !detailCache.has(taskId)) {
-            detailCache.set(taskId, emptyDetail(true));
-            notifyTask(taskId);
-          }
-        }
-      })();
-    }
-
-    // 订阅实时事件，保持思考过程 / 工具调用 / 正文同步更新
-    const unsub = daemonRpc.onEvent((ev) => {
-      if (ev.taskId !== taskId) return;
-      const cur = detailCache.get(taskId) ?? emptyDetail(true);
-      const next = applyTaskEvent(cur, { ...ev, timestamp: typeof ev.timestamp === "number" ? ev.timestamp : Date.now() });
-      detailCache.set(taskId, next);
-      scheduleNotify(taskId);
-    });
+    if (!subscriptions.has(taskId)) subscriptions.set(taskId, subscribe(taskId));
 
     return () => {
-      cancelled = true;
-      unsub();
       const remaining = listeners.get(taskId);
       remaining?.delete(onUpdate);
       if (remaining && remaining.size === 0) {
         listeners.delete(taskId);
+        subscriptions.get(taskId)?.();
+        subscriptions.delete(taskId);
         const timer = notifyTimers.get(taskId);
         if (timer !== undefined) {
           window.clearTimeout(timer);

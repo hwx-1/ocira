@@ -19,9 +19,9 @@ test("approval resolves once and rejection feedback reaches next round context",
   const broadcasts: Array<Record<string, unknown>> = [];
   const fake = {
     pendingApprovals,
-    broadcast: (event: Record<string, unknown>) => {
-      broadcasts.push(event);
-      if (typeof event.taskId === "string") daemonDb.appendTaskEvent(event.taskId, event);
+    broadcast: (event: Record<string, unknown>, seq?: number) => {
+      assert.equal(typeof seq, "number");
+      broadcasts.push({ ...event, seq });
     },
     hasOnlineClients: () => true
   };

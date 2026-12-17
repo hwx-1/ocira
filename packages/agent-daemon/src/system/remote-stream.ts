@@ -86,7 +86,8 @@ class RemoteStreamRegistry {
     const subscription = this.byToken.get(streamToken);
     if (!subscription || subscription.pairingId !== pairingId) return null;
     if (!this.verifyToken(streamToken, subscription)) return null;
-    subscription.lastAckedSeq = Math.max(subscription.lastAckedSeq, lastSeq);
+    if (!Number.isSafeInteger(lastSeq) || lastSeq < 0) return null;
+    subscription.lastAckedSeq = Math.min(headSeq, Math.max(subscription.lastAckedSeq, lastSeq));
     subscription.lastSentSeq = Math.max(subscription.lastSentSeq, subscription.lastAckedSeq);
     subscription.paused = false;
     subscription.gapTo = 0;
@@ -99,15 +100,19 @@ class RemoteStreamRegistry {
     };
   }
 
-  public ack(streamToken: string, seq: number): { streamToken: string; lastAckedSeq: number } | null {
+  public ack(streamToken: string, seq: number, pairingId?: string): { streamToken: string; lastAckedSeq: number; catchUpTo?: number } | null {
     const subscription = this.byToken.get(streamToken);
-    if (!subscription) return null;
+    if (!subscription || (pairingId !== undefined && subscription.pairingId !== pairingId)) return null;
+    if (!Number.isSafeInteger(seq) || seq < 0) return null;
+    const catchUpTo = subscription.paused ? subscription.lastSentSeq : 0;
     subscription.lastAckedSeq = Math.max(subscription.lastAckedSeq, seq);
     if (subscription.paused && subscription.lastAckedSeq >= subscription.gapTo) {
       subscription.paused = false;
       subscription.gapTo = 0;
     }
-    return { streamToken, lastAckedSeq: subscription.lastAckedSeq };
+    // Include the last event withheld while a short page was in flight. Never ACK it on the client's behalf.
+    return { streamToken, lastAckedSeq: subscription.lastAckedSeq,
+      ...(catchUpTo > subscription.lastAckedSeq ? { catchUpTo } : {}) };
   }
 
   public unsubscribe(streamToken: string): boolean {

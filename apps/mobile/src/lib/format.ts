@@ -237,6 +237,10 @@ export function actionTypeLabel(actionType: string): string {
   switch (actionType) {
     case "pty.execCommand":
       return "执行命令";
+    case "terminal.complete":
+      return "复核 CLI 本轮结果";
+    case "terminal.input":
+      return "发送终端指令";
     case "fs.writeFile":
       return "写入文件";
     case "computer.screenshot":

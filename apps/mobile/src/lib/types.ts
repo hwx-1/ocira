@@ -374,6 +374,8 @@ export interface TaskEventRecord {
 export interface TaskEventsResult {
   events: TaskEventRecord[];
   hasMore?: boolean;
+  nextSinceSeq?: number;
+  historyPruned?: boolean;
   nextBeforeSeq?: number | null;
   firstSeq?: number | null;
   lastSeq?: number | null;

@@ -9,6 +9,7 @@
   "scripts": {
     "start": "tsx src/index.tsx",
     "build": "tsc",
+    "test": "node --import tsx --test test/*.test.ts",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
