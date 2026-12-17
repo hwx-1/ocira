@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -58,7 +59,7 @@ describe("resolveSafePathInRoots", () => {
 
   it("软链接逃逸被拒绝", () => {
     const link = path.join(primary, "escape");
-    if (!fs.existsSync(link)) fs.symlinkSync(outside, link, "dir");
+    if (!fs.existsSync(link)) fs.symlinkSync(outside, link, process.platform === "win32" ? "junction" : "dir");
     expect(() => resolveSafePathInRoots(roots(), undefined, "escape/secret.txt")).toThrow(/拒绝访问工作区之外的路径/);
   });
 
@@ -249,6 +250,25 @@ describe("createWorkspaceTools 多根", () => {
     );
     expect(rejected).toMatchObject({ status: "rejected" });
     expect(fs.existsSync(path.join(primary, "assets", "denied.svg"))).toBe(false);
+  });
+
+  it("嵌套检索在 Git 和普通目录都使用稳定的相对路径，限定子目录与匹配模式", async () => {
+    const repo = path.join(base, "nested");
+    fs.mkdirSync(path.join(repo, "agent", "src"), { recursive: true });
+    for (const name of ["agent/src/file.ts", "agent/src/data.txt", "other.ts"]) {
+      fs.writeFileSync(path.join(repo, name), "search-nested");
+    }
+    const tools = createWorkspaceTools({ primary: repo, extra: [] }, "nested", async () => ({ approved: true }));
+    const search = async (options: { dir?: string; filePattern: string }) => {
+      const result = await tools["fs.searchCode"].execute!(
+        { query: "search-nested", ...options } as never, {} as never
+      ) as { matches: string };
+      expect(result.matches).toBe("agent/src/file.ts:1:search-nested");
+    };
+    await search({ filePattern: "agent/src/*.ts" });
+    execFileSync("git", ["init", "-q"], { cwd: repo });
+    execFileSync("git", ["add", "."], { cwd: repo });
+    await search({ dir: "agent/src", filePattern: "*.ts" });
   });
 
   it("fs.listDir 跳过 node_modules 并返回清晰目录树，fs.searchCode 在非 Git 目录可检索", async () => {

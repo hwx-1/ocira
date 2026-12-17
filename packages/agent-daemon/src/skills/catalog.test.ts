@@ -84,8 +84,16 @@ describe("Skill 索引与按需读取", () => {
     const [skill] = listEnabledSkills([record]);
     expect(() => readSkillResource(skill, "../outside.md")).toThrow(/越界|相对路径/);
     expect(() => readSkillResource(skill, path.join(tmp, "outside.md"))).toThrow(/相对路径/);
-    fs.symlinkSync(path.join(tmp, "outside.md"), path.join(skill.rootDir, "references/link.md"));
-    expect(() => readSkillResource(skill, "references/link.md")).toThrow(/越界/);
+    const windows = process.platform === "win32";
+    const target = windows ? path.join(tmp, "external") : path.join(tmp, "outside.md");
+    if (windows) {
+      fs.mkdirSync(target);
+      fs.writeFileSync(path.join(target, "outside.md"), "outside-secret");
+    }
+    fs.symlinkSync(target, path.join(skill.rootDir, "references/link.md"), windows ? "junction" : "file");
+    const resource = windows ? "references/link.md/outside.md" : "references/link.md";
+    expect(fs.readFileSync(path.join(skill.rootDir, resource), "utf8")).toBe("outside-secret");
+    expect(() => readSkillResource(skill, resource)).toThrow(/越界/);
   });
 
   it("拒绝二进制和超过大小上限的资源", () => {

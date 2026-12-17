@@ -40,7 +40,7 @@ describe("scanLocalSkills 本机已安装 Skills 发现", () => {
     );
     // 模拟 npx skills add 常见的符号链接安装方式：~/.claude/skills/frontend-design -> ~/.agents/skills/frontend-design
     fs.mkdirSync(path.join(homeDir, ".claude", "skills"), { recursive: true });
-    fs.symlinkSync(sharedDir, path.join(homeDir, ".claude", "skills", "frontend-design"));
+    fs.symlinkSync(sharedDir, path.join(homeDir, ".claude", "skills", "frontend-design"), process.platform === "win32" ? "junction" : "dir");
 
     // 符号链接指向外部独立目录，仅存在于 ~/.cursor/skills 中也应可被发现
     const externalSkill = path.join(tempDir, "external-pack", "icon-design");
@@ -49,7 +49,7 @@ describe("scanLocalSkills 本机已安装 Skills 发现", () => {
       "---\nname: icon-design\ndescription: Use when: building feature sections or navigation\n---\n\nPick Lucide icons.\n"
     );
     fs.mkdirSync(path.join(homeDir, ".cursor", "skills"), { recursive: true });
-    fs.symlinkSync(externalSkill, path.join(homeDir, ".cursor", "skills", "icon-design"));
+    fs.symlinkSync(externalSkill, path.join(homeDir, ".cursor", "skills", "icon-design"), process.platform === "win32" ? "junction" : "dir");
 
     write(
       path.join(homeDir, ".gemini", "antigravity", "skills", "antigravity-helper", "SKILL.md"),

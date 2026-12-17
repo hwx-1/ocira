@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { createRequire } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { windowsTestHome } from "./windows-environment.js";
 import { WebSocket, type RawData } from "ws";
 
 /**
@@ -81,6 +82,7 @@ export async function startIsolatedDaemon(options: IsolatedDaemonOptions = {}): 
   const env: Record<string, string> = {
     PATH: process.env.PATH ?? "/usr/bin:/bin",
     HOME: parent,
+    ...windowsTestHome(parent),
     TMPDIR: os.tmpdir(),
     LANG: process.env.LANG ?? "en_US.UTF-8",
     MYAGENT_HOME: home,

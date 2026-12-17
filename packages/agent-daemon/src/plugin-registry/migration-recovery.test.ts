@@ -6,6 +6,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import Database from "better-sqlite3";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import { restorePluginMigrationBackup } from "./backup.js";
+import { assertPrivatePaths } from "../testing/private-permissions.js";
 
 const originalEnv = {
   MYAGENT_HOME: process.env.MYAGENT_HOME,
@@ -306,11 +307,7 @@ describe("Task 16 旧库原地迁移真实副本演练", () => {
       const backupDatabasePath = path.join(backupDirectory, "agent-daemon.db");
       const backupSettingsPath = path.join(backupDirectory, "settings.json");
       const manifestPath = path.join(backupDirectory, "backup.json");
-      expect(fs.statSync(backupDirectory).mode & 0o777).toBe(0o700);
-      expect(fs.statSync(backupDatabasePath).mode & 0o777).toBe(0o600);
-      expect(fs.statSync(backupSettingsPath).mode & 0o777).toBe(0o600);
-      expect(fs.statSync(manifestPath).mode & 0o777).toBe(0o600);
-      expect(fs.statSync(settingsPath).mode & 0o777).toBe(0o600);
+      assertPrivatePaths([backupDatabasePath, backupSettingsPath, manifestPath, settingsPath], [backupDirectory]);
 
       const backupDb = new Database(backupDatabasePath, { readonly: true });
       try {

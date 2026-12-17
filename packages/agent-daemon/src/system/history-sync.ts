@@ -16,6 +16,7 @@ import type {
 import { daemonDb, type TaskRow } from "../db/sqlite.js";
 import { cloudSession, type CloudSessionStatus } from "./cloud-session.js";
 import { daemonConfig } from "../config.js";
+import { restrictPrivatePath } from "./private-files.js";
 
 /**
  * 云端历史上行管理器。
@@ -394,6 +395,7 @@ function safeErrorMessage(err: unknown): string {
 
 export class HistorySyncManager {
   private readonly stateFile: string;
+  private writeDirectory?: string;
   private readonly db: typeof daemonDb;
   private readonly cloud: CloudSessionLike;
   private state: HistorySyncState;
@@ -480,20 +482,31 @@ export class HistorySyncManager {
     return state;
   }
 
+  private stateWriteDirectory(): string {
+    const home = path.dirname(this.stateFile);
+    if (process.platform !== "win32") return home;
+    // Set the ACL once, before writing any data. Same-volume renames preserve the file's ACL.
+    // This keeps synchronous subprocesses off the frequent history sync path.
+    const folder = path.join(home, ".history-sync-tmp");
+    if (!this.writeDirectory || !fs.existsSync(folder)) {
+      fs.mkdirSync(folder, { recursive: true });
+      restrictPrivatePath(folder);
+      this.writeDirectory = folder;
+    }
+    if (!fs.lstatSync(folder).isDirectory()) throw new Error("历史同步暂存目录异常");
+    return folder;
+  }
+
   private saveState(state = this.state): void {
-    const temporary = `${this.stateFile}.${process.pid}.tmp`;
+    let temporary: string | undefined;
     try {
-      fs.writeFileSync(temporary, JSON.stringify(state), { encoding: "utf8", mode: 0o600 });
+      temporary = path.join(this.stateWriteDirectory(), randomUUID() + ".tmp");
+      fs.writeFileSync(temporary, JSON.stringify(state), { encoding: "utf8", mode: 0o600, flag: "wx" });
       fs.renameSync(temporary, this.stateFile);
-      try {
-        fs.chmodSync(this.stateFile, 0o600);
-      } catch {
-        // Windows 不支持 POSIX mode；写入时的 0600 已尽量限制权限。
-      }
     } catch (err) {
       console.error(`[HistorySync] 状态落盘失败: ${safeErrorMessage(err)}`);
       try {
-        fs.rmSync(temporary, { force: true });
+        if (temporary) fs.rmSync(temporary, { force: true });
       } catch {
         // ignore
       }

@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createRequire } from "node:module";
+import { restrictPrivatePath } from "../system/private-files.js";
 
 const nodeRequire = createRequire(import.meta.url);
 
@@ -17,7 +18,7 @@ function escapeSqlString(value: string): string {
 
 function secureCopy(source: string, destination: string): void {
   fs.copyFileSync(source, destination);
-  fs.chmodSync(destination, 0o600);
+  restrictPrivatePath(destination);
 }
 
 /**
@@ -46,9 +47,11 @@ export function createPluginMigrationBackup(options: {
   if (!fs.existsSync(options.dbPath)) return undefined;
   const stamp = new Date(options.now?.() ?? Date.now()).toISOString().replace(/[:.]/g, "-");
   const directory = path.join(options.homeDir, "backups", `plugin-kernel-${stamp}`);
-  fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+  fs.mkdirSync(path.dirname(directory), { recursive: true, mode: 0o700 });
+  // A timestamp collision must never clean up a previously completed backup.
+  fs.mkdirSync(directory, { mode: 0o700 });
   try {
-    fs.chmodSync(directory, 0o700);
+    restrictPrivatePath(directory);
     const databasePath = path.join(directory, "agent-daemon.db");
     const db = openBackupSourceDb(options.dbPath);
     try {
@@ -56,14 +59,14 @@ export function createPluginMigrationBackup(options: {
     } finally {
       db.close();
     }
-    fs.chmodSync(databasePath, 0o600);
+    restrictPrivatePath(databasePath);
 
     const settingsSource = path.join(options.homeDir, "settings.json");
     let settingsPath: string | undefined;
     if (fs.existsSync(settingsSource)) {
       settingsPath = path.join(directory, "settings.json");
       // 备份不会改变设置内容；同时收紧原文件，避免历史宽松权限继续暴露配置。
-      fs.chmodSync(settingsSource, 0o600);
+      restrictPrivatePath(settingsSource);
       secureCopy(settingsSource, settingsPath);
     }
     const manifestPath = path.join(directory, "backup.json");
@@ -74,6 +77,7 @@ export function createPluginMigrationBackup(options: {
       database: path.basename(databasePath),
       settings: settingsPath ? path.basename(settingsPath) : undefined
     }, null, 2), { mode: 0o600 });
+    restrictPrivatePath(manifestPath);
     return { directory, databasePath, settingsPath, manifestPath };
   } catch (error) {
     // 备份失败时清理半成品，调用方应中止迁移；不删除原数据库。

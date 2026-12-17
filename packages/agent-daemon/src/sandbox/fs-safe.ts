@@ -196,6 +196,11 @@ function applyFileEdits(
   return { ok: true, nextContent: current, replacements: totalReplacements };
 }
 
+// Tool output and Git pathspecs use / on every host. Filesystem access still uses native absolute paths.
+function relativeToolPath(root: string, file: string): string {
+  return path.relative(root, file).split(path.sep).join("/");
+}
+
 function searchNonGitDirectory(
   baseRoot: string,
   startDir: string,
@@ -235,7 +240,7 @@ function searchNonGitDirectory(
       }
       if (!entry.isFile()) continue;
       visitedFiles++;
-      const rel = path.relative(baseRoot, full);
+      const rel = relativeToolPath(baseRoot, full);
       if (pathMatcher && !pathMatcher(rel)) continue;
       let stat: fs.Stats;
       try { stat = fs.statSync(full); } catch { continue; }
@@ -366,7 +371,7 @@ export function createWorkspaceTools(
             if (items.length >= itemCap) { truncated = true; return; }
             if (dirent.isDirectory() && DEFAULT_IGNORED_DIRS.has(dirent.name)) continue;
             const child = path.join(dir, dirent.name);
-            const rel = path.relative(entry.path, child) || dirent.name;
+            const rel = relativeToolPath(entry.path, child) || dirent.name;
             if (dirent.isDirectory()) {
               items.push({ path: `${rel}/`, type: "dir" });
               if (depth < depthCap) walk(child, depth + 1);
@@ -398,7 +403,7 @@ export function createWorkspaceTools(
           if (root?.trim() && !path.isAbsolute(root.trim())) {
             const sub = resolveSafePathInRoots(roots, undefined, root.trim());
             entry = sub.root;
-            searchRelDir = path.relative(entry.path, sub.fullPath) || ".";
+            searchRelDir = relativeToolPath(entry.path, sub.fullPath) || ".";
           } else if (err instanceof UnknownRootError) {
             return { error: `${err.message}。请用 fs.listRoots 确认项目根目录，子目录写入 dir。` };
           } else {
@@ -413,7 +418,7 @@ export function createWorkspaceTools(
             return { root: entry.name, matches: `目录不存在: ${searchRelDir}` };
           }
           targetFull = resolvedSub.fullPath;
-          targetRel = path.relative(entry.path, resolvedSub.fullPath);
+          targetRel = relativeToolPath(entry.path, resolvedSub.fullPath);
         }
         let inGitRepo = false;
         try {
@@ -424,7 +429,7 @@ export function createWorkspaceTools(
         }
         if (inGitRepo) {
           try {
-            const args = ["grep", "-n", "-I", "--", query];
+            const args = ["grep", "-n", "-I", "-e", query];
             const pathspecs: string[] = [];
             if (targetRel && filePattern?.trim()) pathspecs.push(`${targetRel}/${filePattern.trim()}`);
             else if (targetRel) pathspecs.push(targetRel);

@@ -17,7 +17,6 @@ beforeEach(() => {
   fs.mkdirSync(outside);
   fs.writeFileSync(path.join(allowed, "a.txt"), "allowed-content");
   fs.writeFileSync(path.join(outside, "secret.txt"), "outside-secret");
-  fs.symlinkSync(path.join(outside, "secret.txt"), path.join(allowed, "link.txt"));
 });
 
 afterEach(() => fs.rmSync(tmp, { recursive: true, force: true }));
@@ -57,7 +56,13 @@ describe("CapabilityBroker 文件与环境权限", () => {
 
     await expect(broker.request(readCtx, { method: "fs.readFile", params: { path: path.join(outside, "secret.txt") } }))
       .rejects.toThrow(/PATH_ESCAPE|授权根/);
-    await expect(broker.request(readCtx, { method: "fs.readFile", params: { path: path.join(allowed, "link.txt") } }))
+    // Windows junctions exercise a real linked parent without requiring Developer Mode.
+    const link = path.join(allowed, "link");
+    const windows = process.platform === "win32";
+    fs.symlinkSync(windows ? outside : path.join(outside, "secret.txt"), link, windows ? "junction" : "file");
+    const linkedFile = windows ? path.join(link, "secret.txt") : link;
+    expect(fs.readFileSync(linkedFile, "utf8")).toBe("outside-secret");
+    await expect(broker.request(readCtx, { method: "fs.readFile", params: { path: linkedFile } }))
       .rejects.toThrow(/PATH_ESCAPE|realpath/);
     await expect(broker.request(readCtx, { method: "process.spawn", params: { command: "echo" } }))
       .rejects.toThrow(/未开放|未声明/);

@@ -8,7 +8,11 @@ process.env.MYAGENT_HOME = home;
 
 let store: typeof import("./bot-store.js");
 beforeAll(async () => { store = await import("./bot-store.js"); });
-afterAll(() => fs.rmSync(home, { recursive: true, force: true }));
+afterAll(async () => {
+  const { daemonDb } = await import("../db/sqlite.js");
+  daemonDb.db.close();
+  fs.rmSync(home, { recursive: true, force: true });
+});
 
 const row = (id = "bot_test", directory = path.join(home, "bots", "test")) => ({
   id,
@@ -56,7 +60,7 @@ describe("Bot Markdown 文件", () => {
     fs.mkdirSync(root, { recursive: true });
     const link = path.join(root, "bot_escape");
     try { fs.unlinkSync(link); } catch { /* absent */ }
-    fs.symlinkSync(outside, link, "dir");
+    fs.symlinkSync(outside, link, process.platform === "win32" ? "junction" : "dir");
     expect(() => store.ensureBotFiles(row("bot_escape", link))).toThrow(/越出/);
     fs.rmSync(outside, { recursive: true, force: true });
   });
