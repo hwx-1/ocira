@@ -248,19 +248,123 @@ test("speech events and document picker reach the shared composer and upload", a
   await page.waitForFunction(() => window.calls.some(c => c.method === "http.start" && c.params.body?.includes("文档测试内容")));
 });
 
-async function pairedPage(t) {
+async function pairedPage(t, reviewMode = null, options = {}) {
   const peer = buildSync({
     absWorkingDir: fileURLToPath(new URL("..", import.meta.url)),
     entryPoints: ["test/desktop.ts"], bundle: true, write: false,
     alias: Object.fromEntries(["curves", "hashes", "ciphers"].map(name => ["@noble/" + name, "./node_modules/@noble/" + name]))
   }).outputFiles[0].text;
-  const page = await launch(t, { loggedIn: true, actions: { "ws.validate": true } }, {}, peer);
+  const page = await launch(t, { loggedIn: true, actions: { "ws.validate": true } }, options,
+    `window.reviewMode = ${JSON.stringify(reviewMode)};\n${peer}`);
   await page.getByLabel("跳过欢迎动画").tap();
   await text(page, "连接电脑").tap();
   await text(page, "扫码配对").tap();
   await text(page, "已连接 · 端到端加密 v2").waitFor();
   return page;
 }
+
+async function openReview(t, mode, width) {
+  const page = await pairedPage(t, mode, { reducedMotion: "reduce", viewport: { width, height: 780 } });
+  await tab(page, "任务");
+  await page.getByRole("radio", { name: "待验收" }).tap();
+  await text(page, "核对接口变更").tap();
+  await route(page, "/task/[id]");
+  await page.getByText("任务分支 · 命令检查通过 2/2").waitFor();
+  return page;
+}
+
+const reviewOperations = page => page.evaluate(() => window.mockRpc
+  .filter(r => /^(task\.reviewBotResult|task\.followUp|approval\.resolve|worktree\.(apply|discard)|bot\.)/.test(r.method))
+  .map(({ method, params }) => ({ method, params })));
+
+test("mobile receipt accepts only after confirmation and exposes the reviewed version on small screens", async t => {
+  const page = await openReview(t, "allowed", 320);
+  await page.getByText(/e912dc3fa60c/).first().waitFor();
+  await page.getByText(/example\/demo #16/).first().waitFor();
+  for (const width of [320, 768, 1024, 1440, 320]) {
+    await page.setViewportSize({ width, height: 780 });
+    const action = page.getByLabel("接受结果", { exact: true });
+    await action.waitFor();
+    const rect = await action.boundingBox();
+    assert.ok(rect && rect.x >= 0 && rect.x + rect.width <= width + 1 && rect.height >= 44);
+  }
+  await page.getByLabel("接受结果", { exact: true }).tap();
+  const version = page.getByText(/^e912dc3fa60c[0-9a-f]{28}$/);
+  await version.waitFor();
+  const bounds = await version.boundingBox();
+  assert.ok(bounds && bounds.height <= 22 && bounds.x >= 0 && bounds.x + bounds.width <= 320);
+  await page.getByLabel("取消", { exact: true }).last().tap();
+  assert.deepEqual(await reviewOperations(page), []);
+  await page.getByLabel("接受结果", { exact: true }).tap();
+  await page.getByLabel("确认接受", { exact: true }).tap();
+  await text(page, "已接受").waitFor();
+  assert.deepEqual(await reviewOperations(page), [{ method: "task.reviewBotResult",
+    params: { taskId: "bot-task", attemptId: "attempt-one", decision: "accepted" } }]);
+});
+
+test("mobile receipt return waits for explicit instructions and read-only mode never submits", async t => {
+  const page = await openReview(t, "allowed", 390);
+  await page.getByLabel("退回补充", { exact: true }).tap();
+  await page.getByLabel("确认退回", { exact: true }).tap();
+  await text(page, "已退回").waitFor();
+  assert.deepEqual(await reviewOperations(page), [{ method: "task.reviewBotResult",
+    params: { taskId: "bot-task", attemptId: "attempt-one", decision: "returned" } }]);
+  await page.locator("textarea:visible").fill("请补充边界测试");
+  await page.getByLabel("发送", { exact: true }).tap();
+  await page.waitForFunction(() => window.mockRpc.some(r => r.method === "task.followUp"));
+  const operations = await reviewOperations(page);
+  assert.equal(operations.length, 2);
+  assert.equal(operations[1].params.taskId, "bot-task");
+  assert.equal(operations[1].params.prompt, "请补充边界测试");
+  assert.equal(operations[1].params.returnAttemptId, "attempt-one");
+
+  const view = await openReview(t, "readonly", 375);
+  await view.getByText(/允许手机验收 Bot 结果/).waitFor();
+  assert.equal(await view.getByLabel("接受结果", { exact: true }).count(), 0);
+  assert.deepEqual(await reviewOperations(view), []);
+});
+
+test("changing the reviewed round preserves the draft but requires another edit", async t => {
+  const page = await openReview(t, "stale", 390);
+  await page.evaluate(() => window.updateMockReview("returned"));
+  await page.getByText(/待补充 · project/).waitFor();
+  const editor = page.locator("textarea:visible");
+  await editor.fill("上一轮草稿");
+  await page.evaluate(() => window.updateMockReview("new-return"));
+  await page.getByText(/任务轮次已变化/).waitFor();
+  assert.equal(await editor.inputValue(), "上一轮草稿");
+  assert.equal(await page.getByLabel("发送", { exact: true }).isDisabled(), true);
+  assert.deepEqual(await reviewOperations(page), []);
+  await editor.fill("按新结果补充用例");
+  await page.getByLabel("发送", { exact: true }).tap();
+  await page.waitForFunction(() => window.mockRpc.some(r => r.method === "task.followUp"));
+  assert.deepEqual(await reviewOperations(page), [{ method: "task.followUp",
+    params: { taskId: "bot-task", prompt: "按新结果补充用例", returnAttemptId: "attempt-two" } }]);
+  await back(page);
+  await route(page, "/(tabs)/tasks");
+  await page.getByRole("radio", { name: "进行中" }).tap();
+  await page.getByText(/待补充 · task/).waitFor();
+  await page.getByRole("radio", { name: "已结束" }).tap();
+  await page.getByText("没有符合筛选条件的会话").waitFor();
+});
+
+test("desktop decisions, permission changes and lost connectivity close a pending mobile confirmation", async t => {
+  for (const update of ["accepted", "revoked", "offline"]) {
+    const page = await openReview(t, "stale", 390);
+    await page.getByLabel("接受结果", { exact: true }).tap();
+    await page.getByLabel("确认接受", { exact: true }).waitFor();
+    await page.evaluate(value => window.updateMockReview(value), update);
+    await page.getByLabel("确认接受", { exact: true }).waitFor({ state: "hidden" });
+    if (update !== "offline") {
+      await page.waitForFunction(() => window.mockRpc.some(r => r.method === "task.list" &&
+        r.params.includeBotReview && r.params.acceptRowDelta && r.params.afterSnapshotId === "active-pending-true-attempt-one"));
+    }
+    if (update === "accepted") await text(page, "已接受").waitFor();
+    else if (update === "revoked") await page.getByText(/允许手机验收 Bot 结果/).waitFor();
+    else await page.getByText(/桌面端当前离线/).waitFor();
+    assert.deepEqual(await reviewOperations(page), []);
+  }
+});
 
 test("quick dispatch and the new task sheet default to worktree and local is a one-time choice", async t => {
   const page = await pairedPage(t);

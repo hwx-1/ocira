@@ -20,6 +20,7 @@ import {
   routeGroupTargets,
   type GroupSendResult,
   RpcRequestSchema,
+  BotReviewAttemptIdSchema,
   TaskModelChoiceSchema,
   TaskInputSchema,
   TaskInputKeySchema,
@@ -209,6 +210,7 @@ import { cloudSession } from "../system/cloud-session.js";
 import { historySync } from "../system/history-sync.js";
 import { engineSettings } from "../system/settings.js";
 import { remoteManager } from "../system/remote.js";
+import { mobileReviewRows, reviewFromPhone } from "./task-bot-review.js";
 import { remoteStream } from "../system/remote-stream.js";
 import { terminalLeases } from "../system/terminal-lease.js";
 import { pushManager } from "../system/push.js";
@@ -223,7 +225,7 @@ import { BotRuntime, persistBotApproval, automationView, botRequiresManualApprov
 import { botWebhookServer, webhookPublicBaseUrl } from "../system/bot-webhook-server.js";
 import { parseGitHubCheckTarget } from "@myagent/protocol-sdk";
 import { checkForTask, linkCheckTask, validateCheckTask, requireCheckPolicy } from "../system/github-check.js";
-import { prepareReturn } from "../system/bot-review.js";
+import { currentReturnAttempt, prepareReturn } from "../system/bot-review.js";
 
 interface PendingApproval {
   resolve: (decision: ApprovalDecision) => void;
@@ -979,7 +981,14 @@ export class DaemonControlHub {
     const initialSettings = engineSettings.get();
     let queueAutoDispatch = initialSettings.execution.queueAutoDispatch;
     let queueSlots = initialSettings.execution.maxConcurrentTasks;
+    let remoteScope = JSON.stringify(initialSettings.remote);
     engineSettings.onChange((settings) => {
+      const nextScope = JSON.stringify(settings.remote);
+      if (remoteScope !== nextScope) {
+        remoteScope = nextScope;
+        // Invalidate mobile receipt actions without sending settings over the event stream.
+        this.scheduleRowsChanged();
+      }
       const dispatch = settings.execution.queueAutoDispatch &&
         (!queueAutoDispatch || settings.execution.maxConcurrentTasks > queueSlots);
       queueAutoDispatch = settings.execution.queueAutoDispatch;
@@ -1294,9 +1303,8 @@ export class DaemonControlHub {
   }
 
   /** 合并 250ms 内的任务行变化，下发一条 remote.rows_changed（只是提示，权威仍是快照行） */
-  private scheduleRowsChanged(taskId: string, removed: boolean) {
-    if (removed) this.pendingRemovedIds.add(taskId);
-    else this.pendingChangedIds.add(taskId);
+  private scheduleRowsChanged(taskId?: string, removed = false) {
+    if (taskId) (removed ? this.pendingRemovedIds : this.pendingChangedIds).add(taskId);
     if (this.rowsChangedTimer) return;
     this.rowsChangedTimer = setTimeout(() => {
       this.rowsChangedTimer = null;
@@ -4494,7 +4502,12 @@ export class DaemonControlHub {
           } else if (method === "approval.list") {
             // 重连补拉：当前仍在等待人工决策的审批（含其他客户端触发的）
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: daemonDb.listPendingApprovals() }));
+          } else if (method === "task.reviewBotResult") {
+            const receipt = await reviewFromPhone(this.botRuntime, this.remotePairingIds.get(ws), ws, params);
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: receipt }));
           } else if (method === "task.list") {
+            const reviewPairing = params.includeBotReview === true && !params.archived ? this.remotePairingIds.get(ws) : undefined;
+            const desktopReview = params.includeBotReview === true && !params.archived && !this.remotePairingIds.has(ws);
             const limit = Number(params.limit || 50);
             const includeGroupTasks = params.includeGroupTasks === true;
             const rawRows = (params.archived ? daemonDb.listArchivedTasks(limit) : daemonDb.listTasks(limit)) as (TaskRow & {
@@ -4502,11 +4515,15 @@ export class DaemonControlHub {
             })[];
             // 群聊派活任务归属群聊内「任务会话框」展示，默认不混入项目主会话列表
             const rows = includeGroupTasks ? rawRows : rawRows.filter((r) => !r.groupId);
+            const reviews = reviewPairing ? mobileReviewRows(rows, reviewPairing, ws,
+              rawRows.length >= limit ? params.reviewLimit : undefined) : undefined;
             const tasks = rows.map((r) => {
               const execution = daemonDb.getTaskRound(r.id, r.round);
               const { attachmentIdsJson, extraRootsJson, ...rest } = r;
               return {
                 ...rest,
+                ...(reviews && { botReview: reviews.get(r.id) }),
+                ...(desktopReview && { returnAttemptId: currentReturnAttempt(r) }),
                 requirePlanApproval: Boolean(r.requirePlanApproval),
                 attachmentIds: attachmentIdsJson ? (JSON.parse(attachmentIdsJson) as string[]) : [],
                 extraRoots: extraRootsJson ? (JSON.parse(extraRootsJson) as string[]) : [],
@@ -4902,6 +4919,8 @@ export class DaemonControlHub {
             }
             const task = daemonDb.getTask(taskId);
             if (!task) throw new Error(`任务不存在: ${taskId}`);
+            const returnAttemptId = params.returnAttemptId === undefined ? undefined : BotReviewAttemptIdSchema.parse(params.returnAttemptId);
+            if (returnAttemptId && !task.workerId) throw new Error("任务与退回记录不匹配，请刷新后核对");
             // A card reply is never queued as a new instruction, and cannot change agent, tools or model.
             if (params.inputReply !== undefined && Object.keys(params).some(k => k !== "taskId" && k !== "inputReply")) {
               throw new Error("请单独提交本轮回答");
@@ -4915,6 +4934,7 @@ export class DaemonControlHub {
               const forwarded = await this.instructWorker(task.workerId, {
                 prompt,
                 followUpTaskId: task.id,
+                returnAttemptId,
                 source: "user",
                 requestId: params.requestId ? String(params.requestId) : null,
                 expertId: params.expertId ? String(params.expertId) : undefined,
@@ -6543,6 +6563,7 @@ export class DaemonControlHub {
     input: {
       prompt: string;
       followUpTaskId?: string;
+      returnAttemptId?: string;
       source?: "user" | "coordinator" | "run";
       requestId?: string | null;
       expertId?: string;
@@ -6552,22 +6573,39 @@ export class DaemonControlHub {
     }
   ): Promise<{ instruction: WorkerInstruction; position: number; duplicated: boolean }> {
     const worker = this.requireWorker(workerId);
-    const replace = worker.released_at && input.followUpTaskId && input.source === "user"
-      ? prepareReturn(worker, input.followUpTaskId, input.requestId) : undefined;
-    if (worker.released_at && !replace) throw new Error("worker 已释放，无法追加指令（请重新派发，或在释放前开启 keepOpen）");
     const prompt = input.prompt.trim();
     if (!prompt) throw new Error("指令内容不能为空");
     // 缺省沿用 worker 所属 bot 的专家：续跑轮次与首轮保持同一条执行路径（不退回主控规划器）
     const bot = worker.bot_id ? daemonDb.getBot(worker.bot_id) : undefined;
     const attachmentIds = parseTaskAttachmentIds(input.attachmentIds);
+    const expertId = input.expertId ?? bot?.expert_id ?? null;
+    const source = input.source ?? "user";
+    const task = input.followUpTaskId && source === "user" ? daemonDb.getTask(input.followUpTaskId) : undefined;
+    const currentReturn = task && currentReturnAttempt(task);
+    const returnAttemptId = input.returnAttemptId ?? currentReturn;
+    if (returnAttemptId) {
+      if (!task || task.archivedAt || task.workerId !== worker.id || task.id !== worker.task_id || task.botId !== worker.bot_id) {
+        throw new Error("任务与退回记录不匹配，请刷新后核对");
+      }
+      // A lost reply can be retried after the replacement worker has finished or the daemon restarted.
+      const previous = daemonDb.workerInstructionForReturn(worker.id, returnAttemptId);
+      if (previous) {
+        if (previous.prompt !== prompt || previous.source !== source || previous.expert_id !== expertId ||
+            previous.attachment_ids !== JSON.stringify(attachmentIds) ||
+            previous.model_choice !== (input.modelChoice ? JSON.stringify(input.modelChoice) : null)) {
+          throw new Error("本轮退回已收到不同的补充要求，内容不一致，请刷新后核对");
+        }
+        return { instruction: this.instructionView(previous), position: daemonDb.countQueuedWorkerInstructions(worker.id), duplicated: true };
+      }
+      if (currentReturn !== returnAttemptId) throw new Error("退回记录已变化，请刷新后核对");
+    }
+    const replace = worker.released_at && task ? prepareReturn(worker, task.id, input.requestId) : undefined;
+    if (worker.released_at && !replace) throw new Error("worker 已释放，无法追加指令（请重新派发，或在释放前开启 keepOpen）");
     const { instruction, position, duplicated } = daemonDb.db.transaction(() => {
       if (replace) workerId = replace();
       return daemonDb.enqueueWorkerInstruction(workerId, {
-        prompt,
-        source: input.source ?? "user",
+        prompt, source, expertId, attachmentIds, returnAttemptId,
         requestId: input.requestId ?? null,
-        expertId: input.expertId ?? bot?.expert_id ?? null,
-        attachmentIds,
         modelChoice: input.modelChoice
       });
     })();

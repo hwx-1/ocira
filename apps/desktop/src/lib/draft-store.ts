@@ -42,19 +42,27 @@ export function loadDraft(scope: string): string {
   return memoryDrafts.get(scope) ?? "";
 }
 
-export function saveDraft(scope: string, value: string): void {
+// Keep the existing text-only storage format. Older drafts must be rechecked on a returned task.
+const returnKey = (scope: string) => `bot-return:${scope}`;
+
+export function draftMatchesReturn(scope: string, attemptId?: string): boolean {
+  return !loadDraft(scope).trim() || memoryDrafts.get(returnKey(scope)) === attemptId;
+}
+
+export function saveDraft(scope: string, value: string, returnAttemptId?: string): void {
   hydrate();
   if (value.length > 0) {
     memoryDrafts.set(scope, value);
   } else {
     memoryDrafts.delete(scope);
   }
+  if (value.trim() && returnAttemptId) memoryDrafts.set(returnKey(scope), returnAttemptId);
+  else memoryDrafts.delete(returnKey(scope));
   persist();
 }
 
 export function clearDraft(scope: string): void {
   hydrate();
-  if (memoryDrafts.delete(scope)) {
-    persist();
-  }
+  const clearedReturn = memoryDrafts.delete(returnKey(scope));
+  if (memoryDrafts.delete(scope) || clearedReturn) persist();
 }

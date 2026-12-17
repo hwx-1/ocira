@@ -4,6 +4,7 @@ import { DEFAULT_ENGINE_SETTINGS, type ModelPoolSnapshot } from "@myagent/protoc
 import { describe, expect, it, vi } from "vitest";
 import { DEFAULT_PREFS } from "../../../lib/prefs";
 import { GeneralSection } from "./GeneralSection";
+import { ConnectionSection } from "./ConnectionSection";
 import { SettingsProvider, type SettingsContextValue } from "../context";
 import { executionPreset, updateVisibility, visibilityRows, visibilityState } from "./runtime-settings";
 
@@ -70,4 +71,21 @@ describe("runtime settings", () => {
     expect(html).toMatch(/<select[^>]*aria-label="同时运行的任务"[^>]*disabled=""[^>]*>/);
   });
 
+  it("keeps review and pairing controls distinct and never offers to downgrade v2-only devices", () => {
+    const render = (e2eeV2: "off" | "only", enabled = true) => {
+      const remote = { ...DEFAULT_ENGINE_SETTINGS.remote, enabled, e2eeV2 };
+      const value = { connected: true, prefs: DEFAULT_PREFS,
+        daemon: { settings: { ...DEFAULT_ENGINE_SETTINGS, remote }, loading: false, update: vi.fn() }
+      } as unknown as SettingsContextValue;
+      return renderToStaticMarkup(<SettingsProvider value={value}><ConnectionSection /></SettingsProvider>);
+    };
+    expect(render("off", false)).not.toContain("允许手机验收 Bot 结果");
+    const active = render("off");
+    expect(active).toContain("新配对使用 v2");
+    expect(active).toContain("允许手机验收 Bot 结果");
+    expect(active).toContain("重新配对");
+    expect(active).toContain("允许处理审批");
+    expect(render("only")).not.toContain("新配对使用 v2");
+    expect(render("only")).toContain("允许手机验收 Bot 结果");
+  });
 });

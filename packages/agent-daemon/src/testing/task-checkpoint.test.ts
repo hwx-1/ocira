@@ -184,6 +184,62 @@ it("persists a returned Bot result through restart and accepts only the reviewed
   }
 }, 100_000);
 
+it("claims one returned attempt across simultaneous follow-ups, conflicts and a lost reply after restart", async () => {
+  const { workspace, requests, start, address, dispose, file } = await modelFixture();
+  let daemon: IsolatedDaemon | undefined;
+  try {
+    daemon = await start();
+    const bot = await createFixtureBot(daemon, workspace, address.port);
+    const { automation } = await daemon.rpc<{ automation: { id: string } }>("bot.automation.create", {
+      botId: bot.id, name: "验收重试", prompt: "列出接口约定的重点。", triggerType: "manual", projectPath: workspace, isolation: "local"
+    });
+    const { run } = await daemon.rpc<{ run: BotRun }>("bot.automation.runNow", { automationId: automation.id });
+    const read = () => daemon!.rpc<BotRun>("bot.run.get", { runId: run.id });
+    const pending = async (round: number) => {
+      await expect.poll(async () => {
+        const row = await read();
+        return row.checkpoint?.round === round && row.review?.state;
+      }, { timeout: 25_000, interval: 200 }).toBe("pending");
+      return (await read()).review!.attemptId;
+    };
+    const first = await pending(1);
+    const send = (extra = {}) => daemon!.rpc<{ workerId: string; instructionId: number; duplicated: boolean }>("task.followUp", {
+      taskId: run.taskId, prompt: "请补充边界用例。", returnAttemptId: first, ...extra
+    });
+    await daemon.rpc("bot.run.review", { runId: run.id, attemptId: first, decision: "returned" });
+    const replies = await Promise.all([send(), send()]);
+    expect(replies.map(x => x.duplicated).sort()).toEqual([false, true]);
+    expect(replies[0].instructionId).toBe(replies[1].instructionId);
+    expect(replies[0].workerId).toBe(replies[1].workerId);
+    await expect(send({ prompt: "另一台电脑的新要求" })).rejects.toThrow(/不一致/);
+    await expect(send({ modelChoice: { mode: "auto" } })).rejects.toThrow(/不一致/);
+    const second = await pending(2);
+    expect(second).not.toBe(first);
+    await daemon.stop();
+    daemon = undefined;
+    daemon = await start();
+    expect(await send()).toMatchObject({ duplicated: true, instructionId: replies[0].instructionId });
+    await expect(send({ returnAttemptId: second })).rejects.toThrow(/退回/);
+    await daemon.rpc("bot.run.review", { runId: run.id, attemptId: second, decision: "returned" });
+    const desktop = await daemon.rpc<{ id: string; returnAttemptId?: string }[]>("task.list", { includeBotReview: true });
+    expect(desktop.find(row => row.id === run.taskId)?.returnAttemptId).toBe(second);
+    await expect(send({ returnAttemptId: "other-attempt" })).rejects.toThrow(/退回/);
+    await expect(send({ returnAttemptId: "" })).rejects.toThrow();
+    const next = await send({ returnAttemptId: second });
+    expect(next.duplicated).toBe(false);
+    await pending(3);
+    await expect(send()).rejects.toThrow(/退回/);
+    expect(requests).toHaveLength(3);
+    const db = new Database(file, { readonly: true });
+    try {
+      expect(db.prepare("SELECT count(*) FROM worker_instructions WHERE return_attempt_id IS NOT NULL").pluck().get()).toBe(2);
+    } finally { db.close(); }
+  } finally {
+    await daemon?.stop();
+    dispose();
+  }
+}, 100_000);
+
 it("accepts a failed webhook registration once across restarts without bypassing approval", async () => {
   const { workspace, requests, start, address, dispose, file } = await modelFixture();
   let daemon: IsolatedDaemon | undefined;

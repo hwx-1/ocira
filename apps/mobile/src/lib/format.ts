@@ -1,3 +1,4 @@
+import { currentBotReview } from "./bot-review";
 import type { CloudModel, DaemonEvent, TaskStatus, TaskSummary } from "./types";
 
 export type Tone = "neutral" | "green" | "red" | "amber" | "blue";
@@ -45,9 +46,13 @@ export function isTaskActive(status: TaskStatus): boolean {
 
 /** 运行中的任务可能实际阻塞在人工决策点；列表与详情共用这一展示状态。 */
 export function taskAttentionLabel(
-  task: Pick<TaskSummary, "id" | "status">,
+  task: Pick<TaskSummary, "id" | "status" | "botReview" | "archivedAt"> & { round?: number },
   approvals: Array<{ taskId: string; actionType: string }>
 ): string | null {
+  const decision = currentBotReview(task)?.state;
+  if (decision === "pending") return "待验收";
+  if (decision === "returned") return "待补充";
+  if (decision === "superseded") return "已过期";
   if (!isTaskActive(task.status)) return null;
   const pending = approvals.filter((approval) => approval.taskId === task.id);
   if (pending.some((approval) => approval.actionType === "plan.review")) return "待批准计划";

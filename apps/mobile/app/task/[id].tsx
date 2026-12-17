@@ -20,6 +20,7 @@ import {
   Trash2
 } from "lucide-react-native";
 import { AttachmentPicker } from "@/components/AttachmentPicker";
+import { BotReviewCard } from "@/components/BotReviewCard";
 import { CircleButton, PillComposer, SectionLabel, TopBar } from "@/components/ChatChrome";
 import { DiffView } from "@/components/DiffView";
 import { FollowUpQueue } from "@/components/FollowUpQueue";
@@ -39,6 +40,7 @@ import {
   toneColors
 } from "@/components/ui";
 import { ensureUploadedImages, type PickedImage } from "@/lib/attachments";
+import { currentBotReview } from "@/lib/bot-review";
 import {
   basename,
   formatRelativeTime,
@@ -81,6 +83,7 @@ export default function TaskDetailScreen() {
   const taskId = Array.isArray(params.id) ? params.id[0] : params.id ?? "";
 
   const {
+    active,
     tasks,
     archivedTasks,
     approvals,
@@ -131,7 +134,12 @@ export default function TaskDetailScreen() {
   const [changesLoaded, setChangesLoaded] = useState(false);
   const [loadingChanges, setLoadingChanges] = useState(false);
 
-  const [prompt, setPrompt] = useState("");
+  const receipt = task && currentBotReview(task);
+  const returnAttemptId = receipt?.state === "returned" ? receipt.attemptId : undefined;
+  const [{ text: prompt, attemptId: draftAttemptId }, setDraft] = useState<{ text: string; attemptId?: string }>({ text: "" });
+  const setPrompt = useCallback((text: string) => {
+    setDraft({ text, attemptId: text.trim() ? returnAttemptId : undefined });
+  }, [returnAttemptId]);
   const [images, setImages] = useState<PickedImage[]>([]);
   const [followModelId, setFollowModelId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -360,9 +368,11 @@ export default function TaskDetailScreen() {
     }
   };
 
+  const canFollowUp = peerOnline && !busy && (!receipt || (receipt.canFollowUp && receipt.state === "returned"));
+  const staleDraft = Boolean(prompt.trim() && draftAttemptId !== returnAttemptId);
   const handleFollowUp = async () => {
     const text = prompt.trim();
-    if (!task || !text || busy) return;
+    if (!task || !text || !canFollowUp || staleDraft) return;
     setBusy(true);
     setError(null);
     try {
@@ -371,7 +381,8 @@ export default function TaskDetailScreen() {
           ? { ...image, uploadState: "uploaded", attachment, error: undefined }
           : image));
       });
-      await followUp(task.id, text, followModelId ? { mode: "manual", modelId: followModelId } : undefined, attachmentIds);
+      await followUp(task.id, text, followModelId ? { mode: "manual", modelId: followModelId } : undefined,
+        attachmentIds, draftAttemptId);
       setPrompt("");
       setImages([]);
       await loadQueue();
@@ -541,6 +552,10 @@ export default function TaskDetailScreen() {
             onResolvePlan={(id, approved, feedback) => void handleResolve(id, approved, feedback)}
           />
 
+          {receipt ? (
+            <BotReviewCard key={JSON.stringify([active?.pairingId, task.id, receipt.attemptId])} receipt={receipt} busy={busy} />
+          ) : null}
+
           {queue.length > 0 ? (
             <>
               <SectionLabel>{`待执行追问（${queue.length}）`}</SectionLabel>
@@ -609,21 +624,27 @@ export default function TaskDetailScreen() {
 
         </ScrollView>
 
+        {staleDraft && canFollowUp ? <Banner text="任务轮次已变化。请核对最新进展，编辑补充要求后再发送。" tone="amber" /> : null}
         <PillComposer
           value={prompt}
           onChangeText={setPrompt}
-          placeholder={activeTask ? "执行中：输入后按回车键排队，本轮结束后续跑（按钮为停止）" : "给电脑发指令…"}
+          placeholder={receipt?.canFollowUp === false ? "电脑未开放远程下发任务" :
+            receipt?.state === "pending" ? "退回结果后可补充要求" :
+            receipt?.state === "accepted" ? "本轮已验收" :
+            receipt?.state === "superseded" ? "本轮已过期" :
+            receipt?.state === "returned" ? "补充要求，发送后继续处理…" :
+            activeTask ? "执行中：输入后按回车键排队，本轮结束后续跑（按钮为停止）" : "给电脑发指令…"}
           streaming={Boolean(activeTask)}
           onStop={confirmCancel}
           submitOnEnter={Boolean(activeTask)}
-          disabled={!peerOnline || busy}
-          canSend={peerOnline && Boolean(prompt.trim()) && !busy && !voice.listening}
+          disabled={!canFollowUp}
+          canSend={canFollowUp && !staleDraft && Boolean(prompt.trim()) && !voice.listening}
           onSend={() => {
             if (voice.listening) voice.stop();
             void handleFollowUp();
           }}
           onPressPlus={() => setAttachOpen(true)}
-          onPressVoice={peerOnline && !busy ? voice.toggle : undefined}
+          onPressVoice={canFollowUp ? voice.toggle : undefined}
           voiceListening={voice.listening}
           voiceElapsedSec={voice.elapsedSec}
           voiceLevel={voice.level}

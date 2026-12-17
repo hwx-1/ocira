@@ -37,6 +37,31 @@ export interface TaskCheckpoint {
   gitHubCheck?: import("./bots.js").GitHubCheckSource;
 }
 
+/** Small task-scoped view. The host resolves the owning Bot run and the current execution. */
+export interface TaskBotReview {
+  taskId: string;
+  attemptId: string;
+  round: number;
+  botName: string;
+  state: "pending" | "accepted" | "returned" | "superseded";
+  decidedAt?: number;
+  canReview: boolean;
+  canFollowUp: boolean;
+  passedChecks: number;
+  totalChecks: number;
+  delivery?: "task_branch" | "workspace" | "draft" | "applied";
+  commitSha?: string;
+  pullRequest?: { repository: string; pullNumber: number; headSha: string };
+}
+
+export const BotReviewAttemptIdSchema = z.string().min(1).max(160).regex(/^\S+$/);
+export const TaskBotReviewParamsSchema = z.object({
+  taskId: z.string().min(1).max(160).regex(/^\S+$/),
+  attemptId: BotReviewAttemptIdSchema,
+  decision: z.enum(["accepted", "returned"])
+}).strict();
+export type TaskBotReviewParams = z.infer<typeof TaskBotReviewParamsSchema>;
+
 export const RpcRequestSchema = z.object({
   jsonrpc: z.literal("2.0"),
   id: z.union([z.string(), z.number()]),
@@ -45,6 +70,7 @@ export const RpcRequestSchema = z.object({
     "task.cancel",
     "task.list",
     "task.events",
+    "task.reviewBotResult",
     "task.artifacts",
     "task.followUp",
     "task.editTurn",
@@ -946,6 +972,10 @@ export type DaemonEvent = (
 /** task.list 返回的任务摘要（共享队列字段供 Web 队列卡片 / CLI /queue 使用） */
 export interface TaskSummary {
   id: string;
+  /** Only populated for explicitly requested, in-scope Bot receipts. */
+  botReview?: TaskBotReview;
+  /** Local task.list opt-in. Echo this in task.followUp to claim just this returned result. */
+  returnAttemptId?: string;
   prompt: string;
   /** 用户可改的展示标题；缺省/null 时使用 prompt */
   title?: string | null;

@@ -81,7 +81,8 @@ interface RemoteContextValue {
     taskId: string,
     prompt: string,
     modelChoice?: { mode: "auto" } | { mode: "manual"; modelId: string },
-    attachmentIds?: string[]
+    attachmentIds?: string[],
+    returnAttemptId?: string
   ) => Promise<{ queued?: boolean; round?: number }>;
   cancelTask: (taskId: string) => Promise<void>;
   resolveApproval: (approvalId: string, approved: boolean, feedback?: string) => Promise<void>;
@@ -387,6 +388,7 @@ export function RemoteProvider({ children }: { children: ReactNode }) {
         (type === "plan.review_required" ||
           type === "plan.review_resolved" ||
           type.startsWith("task.") ||
+          type === "bot.run.updated" ||
           type.startsWith("approval.") ||
           type.startsWith("worktree.") ||
           type.startsWith("job.") ||
@@ -625,16 +627,21 @@ export function RemoteProvider({ children }: { children: ReactNode }) {
       taskId: string,
       prompt: string,
       modelChoice?: { mode: "auto" } | { mode: "manual"; modelId: string },
-      attachmentIds?: string[]
+      attachmentIds?: string[],
+      returnAttemptId?: string
     ) => {
-      const result = await request<{ queued?: boolean; round?: number }>("task.followUp", {
-        taskId,
-        prompt: prompt.trim(),
-        ...(modelChoice ? { modelChoice } : {}),
-        ...(attachmentIds?.length ? { attachmentIds } : {})
-      });
-      await refresh();
-      return result;
+      try {
+        return await request<{ queued?: boolean; round?: number }>("task.followUp", {
+          taskId,
+          prompt: prompt.trim(),
+          ...(modelChoice ? { modelChoice } : {}),
+          ...(attachmentIds?.length ? { attachmentIds } : {}),
+          ...(returnAttemptId && { returnAttemptId })
+        });
+      } finally {
+        // If a reply was lost, get the current round. Never auto-resend the prompt.
+        await refresh();
+      }
     },
     [request, refresh]
   );

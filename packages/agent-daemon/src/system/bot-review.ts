@@ -80,22 +80,40 @@ export function decideBotRun(runId: string, attemptId: string, decision: unknown
       WHERE run_id=? AND attempt_id=? AND decision IS NULL`).run(decision, now, runId, attemptId);
     if (result.changes !== 1) throw new Error("运行回执已变化，请刷新后核对");
     db.db.prepare("UPDATE bot_runs SET updated_at=? WHERE id=?").run(now, runId);
+    // Keep a just-reviewed task reachable after it leaves the pending window.
+    // This is task activity, not a new message or execution round.
+    db.db.prepare("UPDATE tasks SET updated_at=MAX(updated_at, ?) WHERE id=?").run(now, row.task_id);
     return { row: db.getBotRun(runId)!, changed: true };
   })();
+}
+
+/** A return can only resume its original task, worker and checkpoint. */
+function currentReturn(task: TaskRow) {
+  if (task.status !== "completed" || task.archivedAt || !task.workerId || !task.botId) return;
+  const run = db.getBotRunByTask(task.id);
+  if (!run || run.status !== "completed" || run.bot_id !== task.botId || run.worker_id !== task.workerId) return;
+  const receipt = latest(run.id);
+  if (!receipt || receipt.decision !== "returned" || receipt.superseded) return;
+  const point = readCheckpoint(task.id);
+  if (point?.attemptId === receipt.attempt_id && point.round === task.round && point.ownerBotId === task.botId) {
+    return { run, attemptId: receipt.attempt_id };
+  }
+}
+
+export function currentReturnAttempt(task: TaskRow) {
+  return currentReturn(task)?.attemptId;
 }
 
 /** A new explicit instruction can replace a drained built-in worker, never a live or abandoned one. */
 export function prepareReturn(worker: WorkerRow, taskId: string, requestId?: string | null) {
   const task = db.getTask(taskId);
-  const run = db.getBotRunByTask(taskId);
-  const receipt = run && latest(run.id);
-  if (!task || task.status !== "completed" || task.archivedAt || !task.botId || !run || run.status !== "completed" ||
-    run.bot_id !== task.botId || run.worker_id !== worker.id || worker.id !== task.workerId || worker.task_id !== taskId ||
+  const returned = task && currentReturn(task);
+  if (!task?.botId || !returned || worker.id !== task.workerId || worker.task_id !== taskId ||
     worker.bot_id !== task.botId || worker.agent_kind !== "builtin" || !worker.released_at || worker.paused ||
-    worker.run_id || worker.run_task_id || receipt?.decision !== "returned" || receipt.superseded ||
-    receipt.attempt_id !== readCheckpoint(taskId)?.attemptId) {
+    worker.run_id || worker.run_task_id) {
     throw new Error("执行器已释放，请先核对任务和本轮退回记录");
   }
+  const { run, attemptId } = returned;
   const bot = db.getBot(task.botId);
   const automation = db.getBotAutomation(run.automation_id);
   if (!bot?.enabled || !automation?.enabled || automation.bot_id !== bot.id) throw new Error("Bot 或自动化已停用，无法接续");
@@ -112,7 +130,7 @@ export function prepareReturn(worker: WorkerRow, taskId: string, requestId?: str
       (bot.approval_mode === "manual" && !task.requirePlanApproval)) {
     throw new Error("Bot 目标或权限已变化，请按当前范围重新派发");
   }
-  if (task.isolation === "worktree") verifyBranch(task, receipt.attempt_id);
+  if (task.isolation === "worktree") verifyBranch(task, attemptId);
   return () => {
     // The caller binds this replacement and its first instruction in one transaction.
     const id = `worker_${randomUUID().slice(0, 8)}`;

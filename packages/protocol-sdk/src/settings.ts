@@ -176,6 +176,8 @@ export const EngineSettingsSchema = z.object({
     allowDispatch: z.boolean().default(true),
     /** 允许远端处理审批（关闭后审批只能在桌面端处理） */
     allowApprovals: z.boolean().default(true),
+    /** 只允许确认或退回一份 Bot 结果。下发任务、审批和应用改动仍各自受控。 */
+    allowBotReview: z.boolean().default(false),
     /** 开放给远端的工作区（留空 = 全部已注册项目） */
     allowedProjects: z.array(z.string()).default([]),
     /** 允许远端镜像交互终端并（凭输入租约）写入 */
