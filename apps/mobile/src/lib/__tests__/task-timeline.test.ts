@@ -15,6 +15,16 @@ import {
   type TaskTimelineState
 } from "../task-timeline";
 
+test("keeps the checkpoint receipt attached to its round", () => {
+  const receiptSummary = "检查通过 2/2 · 任务分支 a1f5bee9";
+  const ev = event(5, "task.finished", { round: 1, status: "completed", receiptSummary });
+  const replay = applyTaskEvents(createEmptyTimeline(), [ev, ev]);
+  assert.equal(replay.items.length, 1);
+  const row = replay.items[0];
+  assert.ok(row.kind === "finished");
+  assert.equal(row.receiptSummary, receiptSummary);
+});
+
 function event(
   seq: number,
   type: string,

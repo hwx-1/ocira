@@ -11,7 +11,7 @@ function deps(): CoreExtensionDeps {
     storage: { kind: "sqlite", listPluginRecords: () => [] },
     sandbox: { mode: "workspace-write" },
     approvals: { request: async () => ({ approved: false }) },
-    loop: { run: async () => ({ ok: true }) },
+    loop: { run: async () => ({ fullOutput: "ok", finalText: "ok", continuedBody: "", finishReason: "stop" }) },
     dag: { executeTask: async () => ({ ok: true }) },
     scheduler: {},
     transport: { kind: "ws", broadcast: () => undefined },

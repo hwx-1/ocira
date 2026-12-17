@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { createRequire } from "node:module";
 import { afterEach, describe, expect, it } from "vitest";
 import { PLUGIN_MANIFEST_SCHEMA_VERSION, type PluginManifest } from "@myagent/protocol-sdk/plugin-kernel";
@@ -11,7 +11,7 @@ import { PluginProcessHost } from "./host.js";
 const hosts: PluginProcessHost[] = [];
 const here = path.dirname(fileURLToPath(import.meta.url));
 const entry = path.join(here, "fixtures/echo-plugin.mjs");
-const tsxImport = createRequire(import.meta.url).resolve("tsx");
+const tsxImport = pathToFileURL(createRequire(import.meta.url).resolve("tsx")).href;
 const nodeArgs = ["--import", tsxImport];
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "myagent-host-"));
 

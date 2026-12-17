@@ -97,6 +97,7 @@ import {
   type WorktreeInfo
 } from "../sandbox/git-worktree.js";
 import { beginAttempt, pendingAttemptId, prepareRecovery, settleAttempt, type TaskReceipt } from "../system/task-settlement.js";
+import { readCheckpoint, recordNodeProgress, resumeContext } from "../system/task-checkpoint.js";
 import { WorkspaceChecks } from "../orchestrator/workspace-checks.js";
 import { persistRunOutcome } from "../system/task-outcomes.js";
 import { PtySandboxRunner } from "../sandbox/pty-runner.js";
@@ -131,6 +132,8 @@ import { installPlugin, listPlugins, setPluginEnabled, uninstallPlugin } from ".
 import { PluginCenterService } from "../plugin-registry/service.js";
 import { createCoreHarness } from "../plugin-kernel/defaults.js";
 import type { Harness } from "../plugin-kernel/harness.js";
+import type { AgentLoopExtension } from "../plugin-kernel/extensions.js";
+import { runAgentLoop } from "../orchestrator/agent-loop.js";
 import { taskExecutionKernelMode } from "../plugin-kernel/switch.js";
 import { buildPluginDiagnosticsExport } from "../plugin-registry/diagnostics.js";
 import { syncLegacyPlugins } from "../plugin-registry/legacy.js";
@@ -496,6 +499,7 @@ export class DaemonControlHub {
   private kernelError?: string;
   /** 仅统计真正经内核 dag 扩展分派的任务，用于证明切换生效。 */
   private kernelTaskDispatches = 0;
+  private kernelNodeDispatches = 0;
   private pluginRuntimeReady: Promise<{ started: string[]; errors: Array<{ pluginId: string; error: string }> } | { error: string }> = Promise.resolve({ started: [], errors: [] });
   private pluginApprovalInitialized = false;
   private pluginScanner = new PluginScanner({
@@ -598,6 +602,8 @@ export class DaemonControlHub {
                 mode: taskExecutionKernelMode(),
                 dagReady: Boolean(this.coreKernel?.getDefault("dag")),
                 dispatchedTasks: this.kernelTaskDispatches,
+                loopReady: Boolean(this.coreKernel?.getDefault("agent-loop")),
+                dispatchedNodes: this.kernelNodeDispatches,
                 ...(this.coreKernel
                   ? {
                       harness: (() => {
@@ -655,6 +661,17 @@ export class DaemonControlHub {
     );
     this.orchestrator = new MultiExpertDagOrchestrator({
       broadcast: (event) => this.broadcast(event),
+      runAgentLoop: async (input) => {
+        if (taskExecutionKernelMode() === "legacy") return runAgentLoop(input);
+        const loop = this.coreKernel?.getDefault<AgentLoopExtension>("agent-loop");
+        if (!loop) throw new Error("插件内核 agent-loop 扩展不可用，节点未执行");
+        this.kernelNodeDispatches++;
+        return loop.run(input);
+      },
+      onNodeProgress: (taskId, signal, nodes) => {
+        const active = this.activeTasks.get(taskId);
+        if (active && signal === active.controller.signal) recordNodeProgress(taskId, active.attemptId, nodes);
+      },
       getTurnIntent: (taskId, round) => daemonDb.getTaskRound(taskId, round)?.turnIntent,
       getConversationMessages: (taskId, round, currentTurnPrompt) => {
         if (round <= 1) return undefined;
@@ -670,6 +687,7 @@ export class DaemonControlHub {
           transcript: daemonDb.listTaskTranscript(taskId),
           events: daemonDb.getAllTaskEvents(taskId),
           currentRound: round,
+          currentTurnPrefix: resumeContext(taskId, round),
           currentPrompt: stripped
         });
       },
@@ -847,10 +865,15 @@ export class DaemonControlHub {
             }
           })
         } as Record<string, any>;
+        const task = daemonDb.getTask(taskId);
+        if (!task?.workerId) {
+          // These mailbox tools cannot address a sender or inbox outside a worker task.
+          delete tools["worker.message"];
+          delete tools["worker.inbox"];
+        }
         // Bind host-side check results to this execution; no model-generated output can create a receipt.
         const entry = this.activeTasks.get(taskId);
         if (entry && entry.controller.signal === abortSignal && !entry.checks) {
-          const task = daemonDb.getTask(taskId);
           const intent = task && daemonDb.getTaskRound(taskId, task.round)?.turnIntent;
           if (task?.isolation === "worktree" || intent === "edit" || intent === "resume_edit") {
             entry.checks = new WorkspaceChecks([primary, ...extra], abortSignal);
@@ -932,27 +955,7 @@ export class DaemonControlHub {
           );
         }
       },
-      loop: {
-        run: async ({ taskId, prompt, signal }) => {
-          const task = daemonDb.getTask(taskId);
-          if (!task) throw new Error(`任务不存在: ${taskId}`);
-          return this.orchestrator.executeTask(
-            taskId,
-            prompt,
-            task.workspacePath,
-            task.expertId ?? undefined,
-            undefined,
-            signal,
-            task.round ?? 1,
-            (() => {
-              try {
-                const roots = JSON.parse(task.extraRootsJson ?? "[]") as unknown;
-                return Array.isArray(roots) ? roots.map(String) : [];
-              } catch { return []; }
-            })()
-          );
-        }
-      },
+      loop: { run: runAgentLoop },
       transport: { kind: transport, broadcast: (event) => this.broadcast(event) },
       scheduler: { sync: async () => this.pumpQueue() }
     }).then((booted) => {
@@ -3276,15 +3279,18 @@ export class DaemonControlHub {
             const kernel = await this.coreKernelReady.catch(() => undefined);
             const configured = taskExecutionKernelMode();
             const dagReady = Boolean(kernel?.getDefault("dag"));
+            const loopReady = Boolean(kernel?.getDefault("agent-loop"));
             const harnessInfo = kernel?.inspect();
             const result = buildPluginDiagnosticsExport({
               plugins: records,
               audits: this.pluginCenter.audit(auditLimit, pluginId),
               kernel: {
                 taskExecution: configured,
-                effective: configured === "legacy" ? "legacy" : dagReady ? "v2" : "unavailable",
+                effective: configured === "legacy" ? "legacy" : dagReady && loopReady ? "v2" : "unavailable",
                 dagExtension: dagReady,
                 dispatchedTasks: this.kernelTaskDispatches,
+                loopExtension: loopReady,
+                dispatchedNodes: this.kernelNodeDispatches,
                 ...(this.kernelError ? { error: this.kernelError } : {}),
                 ...(harnessInfo
                   ? {
@@ -4774,7 +4780,7 @@ export class DaemonControlHub {
               const result = this.remotePairingIds.has(ws)
                 ? { ...page, events: page.events.filter(({ event }) => event.type !== "task.artifact_created") }
                 : page;
-              ws.send(JSON.stringify({ jsonrpc: "2.0", id, result }));
+              ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { ...result, checkpoint: readCheckpoint(taskId) } }));
               return;
             }
             // 断线续传：按全局 seq 补拉错过的事件；taskId 可选（不传则拉全部任务）
@@ -4783,7 +4789,9 @@ export class DaemonControlHub {
               sinceSeq: Number(params.sinceSeq || 0),
               limit: Number(params.limit || 500)
             });
-            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { ...page, events: this.remotePairingIds.has(ws)
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { ...page,
+              checkpoint: params.taskId ? readCheckpoint(String(params.taskId)) : undefined,
+              events: this.remotePairingIds.has(ws)
               ? page.events.filter(({ event }) => event.type !== "task.artifact_created") : page.events } }));
           } else if (method === "task.start") {
             const taskId = `task_${randomUUID().slice(0, 8)}`;

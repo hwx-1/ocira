@@ -45,7 +45,7 @@ export function assessNodeOutput(
   if (finishReason === "tool-calls") return { ok: false, problem: "step-limit" };
   if (finishReason === "length") return { ok: false, problem: "length" };
   if (finishReason === "content-filter") return { ok: false, problem: "content-filter" };
-  if (finishReason === "interrupted" || finishReason === "unknown") return { ok: false, problem: "interrupted" };
+  if (finishReason !== undefined && finishReason !== "stop") return { ok: false, problem: "interrupted" };
   if (isIntroOnlyOutput(trimmed)) return { ok: false, problem: "intro-only" };
   return { ok: true };
 }

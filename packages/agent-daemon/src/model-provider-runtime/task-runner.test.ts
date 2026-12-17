@@ -77,6 +77,8 @@ describe("Provider 任务工具循环", () => {
     const first = calls[0][0] as { tools: Array<{ name: string; parameters: Record<string, unknown> }> };
     expect(first.tools[0].name).toBe("skill_read");
     expect(first.tools[0].parameters).toMatchObject({ type: "object", required: ["pluginId", "name"] });
+    expect(first.tools[0].parameters).not.toHaveProperty("$schema");
+    expect(first.tools[0].parameters).toHaveProperty("properties.pluginId.type", "string");
     const second = calls[1][0] as {
       messages: Array<{ role: string; content: string; toolCallId?: string; toolCalls?: unknown[] }>;
     };

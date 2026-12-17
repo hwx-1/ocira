@@ -2,6 +2,15 @@ import { describe, expect, it } from "vitest";
 import { applyTaskEvent, emptyDetail, getNodeResultText, isSystemNodeId, stripStatusBanners, swarmForRound } from "./workspace-types";
 
 describe("workspace-types task timeline reducer", () => {
+  it("preserves the host receipt once across reconnects, and supports older daemons", () => {
+    const summary = "检查通过 2/2 · 任务分支 a1f5bee9";
+    const event = { type: "task.finished", seq: 2, status: "completed", receiptSummary: summary };
+    const result = applyTaskEvent(applyTaskEvent(emptyDetail(), event), event);
+    expect(result.items).toEqual([{ kind: "finished", status: "completed", receiptSummary: summary }]);
+    expect(applyTaskEvent(emptyDetail(), { type: "task.finished", status: "cancelled" }).items)
+      .toEqual([{ kind: "finished", status: "cancelled" }]);
+  });
+
   it("keeps a single transient compaction state and clears it on resume or cancellation", () => {
     const base = { type: "dag.node_update", nodeId: "step", status: "running", chunkKind: "status" };
     const start = { ...base, contextCompacting: true };

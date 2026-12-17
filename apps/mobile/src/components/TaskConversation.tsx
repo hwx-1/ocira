@@ -421,6 +421,10 @@ function TurnSection({
         </View>
       ) : null}
 
+      {finishItem?.receiptSummary ? (
+        <Text style={[styles.finishedText, { color: theme.textTertiary }]} selectable>{finishItem.receiptSummary}</Text>
+      ) : null}
+
       {/* 本轮结束状态行 */}
       {turnStatus === "waiting_input" ? (
         <Text style={[styles.finishedText, { color: theme.textTertiary }]}>{isLastTurn ? "等待你的回答" : "已提出问题"}</Text>

@@ -6,6 +6,7 @@ import {
   commitWorktreeChanges, inspectWorktreeCommit, type WorktreeInfo, type WorktreeRevision
 } from "../sandbox/git-worktree.js";
 import { boardFor, groupDelivery, persistOutcome, type TaskEvent, type TaskOutcome } from "./task-outcomes.js";
+import { openCheckpoint, readCheckpoint, receiptSummary } from "./task-checkpoint.js";
 
 interface Attempt {
   id: string;
@@ -54,6 +55,7 @@ export function beginAttempt(taskId: string, round: number, instructionId?: numb
       WHERE task_id = ? AND status = 'running' AND intent IS NULL`).run(Date.now(), taskId);
     db.db.prepare("INSERT INTO task_attempts(id, task_id, round, instruction_id, updated_at) VALUES (?,?,?,?,?)")
       .run(id, taskId, round, instructionId ?? null, Date.now());
+    openCheckpoint(taskId, round, id);
   })();
   return id;
 }
@@ -117,12 +119,16 @@ function finalize(task: TaskRow, attempt: Attempt, intent: Intent, committed?: V
       delivery: committed ? "task_branch" : status === "completed" ? "workspace" : "draft",
       ...(status === "interrupted" && { reason: "daemon-restart" })
     };
-    const seq = intent.continueNext ? null : append(receipt);
     // Retain compact evidence independently of editable conversation history. No prompts, tool output or questions.
     const proof = { status, evidence, ...operation, revision: intent.revision, checks: intent.checks,
       commitSha: committed?.commitSha, delivery: receipt.delivery };
-    db.db.prepare("UPDATE task_attempts SET receipt_seq = ?, receipt_json = ?, intent = NULL WHERE id = ?")
-      .run(seq, JSON.stringify(proof), attempt.id);
+    db.db.prepare("UPDATE task_attempts SET receipt_json = ?, intent = NULL WHERE id = ?")
+      .run(JSON.stringify(proof), attempt.id);
+    const checkpoint = readCheckpoint(taskId);
+    if (!intent.continueNext) {
+      const seq = append({ ...receipt, checkpoint, receiptSummary: receiptSummary(checkpoint) });
+      db.db.prepare("UPDATE task_attempts SET receipt_seq = ? WHERE id = ?").run(seq, attempt.id);
+    }
     return { task, status, pending, ...projections, instructionId: attempt.instructionId,
       continueNext: !!intent.continueNext, unverifiable: !!intent.unverifiable, error };
   })();

@@ -1,6 +1,7 @@
 import type { CoreMessage, CoreTool } from "ai";
 import type { PluginRecordView } from "@myagent/protocol-sdk/plugin-kernel";
 import type { PluginKernel } from "./kernel.js";
+import type { AgentLoopInput, AgentLoopResult } from "../orchestrator/agent-loop.js";
 
 /** 十一类核心能力的版本化接口。默认适配器只包装既有实现，不改变 RPC/DB 语义。 */
 export interface ModelProviderExtension {
@@ -63,7 +64,7 @@ export interface ApprovalExtension {
 }
 
 export interface AgentLoopExtension {
-  run(input: { taskId: string; prompt: string; signal?: AbortSignal }): Promise<unknown>;
+  run(input: AgentLoopInput): Promise<AgentLoopResult>;
 }
 
 export interface DagSchedulerExtension {

@@ -2,7 +2,7 @@ import http from "node:http";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { createRequire } from "node:module";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
@@ -15,7 +15,7 @@ import { redactProviderText } from "./protocol.js";
 const here = path.dirname(fileURLToPath(import.meta.url));
 const openaiEntry = path.join(here, "fixtures/openai-provider.ts");
 const envEntry = path.join(here, "fixtures/env-provider.mjs");
-const tsxImport = createRequire(import.meta.url).resolve("tsx");
+const tsxImport = pathToFileURL(createRequire(import.meta.url).resolve("tsx")).href;
 const nodeArgs = ["--import", tsxImport];
 const children: ProviderChild[] = [];
 let server: http.Server;

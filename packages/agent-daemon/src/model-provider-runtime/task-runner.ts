@@ -54,6 +54,8 @@ export async function runProviderTask(params: ProviderTaskRunnerParams): Promise
       const parameters = tool.parameters
         ? zodToJsonSchema(tool.parameters as never, { target: "openAi" }) as Record<string, unknown>
         : { type: "object", properties: {} };
+      // The provider already receives an OpenAI function schema. Omit the repeated draft URI only.
+      delete parameters.$schema;
       return [{ name, description: tool.description, parameters }];
     } catch {
       // 不可序列化的工具不能假装可用；其余工具继续，模型收到明确缺失而不是崩溃。
