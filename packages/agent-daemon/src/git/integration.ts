@@ -65,17 +65,17 @@ const MAX_STATUS_FILES = 5_000;
 const MAX_FILE_BYTES = 1024 * 1024;
 const MAX_FILE_DIFF_CHARS = 2 * 1024 * 1024;
 
-function gitBuffer(cwd: string, args: string[], timeoutMs = GIT_TIMEOUT_MS): Buffer {
+function gitBuffer(cwd: string, args: string[], maxBuffer = 32 * 1024 * 1024): Buffer {
   return execFileSync("git", args, {
     cwd,
-    timeout: timeoutMs,
-    maxBuffer: 32 * 1024 * 1024,
+    timeout: GIT_TIMEOUT_MS,
+    maxBuffer,
     stdio: ["ignore", "pipe", "pipe"]
   });
 }
 
-function gitText(cwd: string, args: string[], timeoutMs = GIT_TIMEOUT_MS): string {
-  return gitBuffer(cwd, args, timeoutMs).toString("utf8");
+function gitText(cwd: string, args: string[]): string {
+  return gitBuffer(cwd, args).toString("utf8");
 }
 
 /** 仓库相对路径校验：拒绝绝对路径、.. 逃逸、NUL 与反斜杠绕过（Git 路径统一用 /） */
@@ -85,7 +85,7 @@ export function normalizeRepoPath(input: string): string {
     throw new Error(`非法的仓库相对路径: ${input}`);
   }
   const normalized = path.posix.normalize(raw);
-  if (normalized === "." || normalized === ".." || normalized.startsWith("../")) {
+  if (normalized === "." || normalized === "./" || normalized === ".." || normalized.startsWith("../")) {
     throw new Error(`路径必须位于仓库内: ${input}`);
   }
   return normalized;
@@ -167,64 +167,59 @@ function countTextLines(text: string): number {
   return text.endsWith("\n") ? text.slice(0, -1).split("\n").length : text.split("\n").length;
 }
 
+// Git 把目录符号链接视为单个条目。预览和文件操作都不应穿过它访问目标目录。
+function hasLinkedParent(repoRoot: string, relPath: string): boolean {
+  let parent = repoRoot;
+  for (const name of relPath.split("/").slice(0, -1)) {
+    parent = path.join(parent, name);
+    const stat = fs.lstatSync(parent, { throwIfNoEntry: false });
+    if (!stat) break;
+    if (stat.isSymbolicLink()) return true;
+  }
+  return false;
+}
+
 function readWorktreeText(repoRoot: string, relPath: string): { text: string; binary: boolean; truncated: boolean } {
   const absolute = path.resolve(repoRoot, ...relPath.split("/"));
   const relative = path.relative(repoRoot, absolute);
-  if (relative.startsWith("..") || path.isAbsolute(relative)) throw new Error(`路径越出仓库: ${relPath}`);
-  let stat: fs.Stats;
-  try {
-    stat = fs.statSync(absolute);
-  } catch {
-    return { text: "", binary: false, truncated: false };
-  }
-  if (!stat.isFile()) return { text: "", binary: false, truncated: false };
+  if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) throw new Error(`路径越出仓库: ${relPath}`);
+  if (hasLinkedParent(repoRoot, relPath)) return { text: "", binary: false, truncated: true };
+  const stat = fs.lstatSync(absolute, { throwIfNoEntry: false });
+  if (stat?.isSymbolicLink()) return { text: fs.readlinkSync(absolute), binary: false, truncated: false };
+  if (!stat?.isFile()) return { text: "", binary: false, truncated: false };
+  if (stat.size > MAX_FILE_BYTES) return { text: "", binary: false, truncated: true };
   const buffer = fs.readFileSync(absolute);
   const binary = buffer.includes(0);
   const truncated = buffer.length > MAX_FILE_BYTES;
-  return {
-    text: binary || truncated ? "" : buffer.toString("utf8"),
-    binary,
-    truncated
-  };
+  return { text: binary || truncated ? "" : buffer.toString("utf8"), binary, truncated };
 }
 
 function readRevisionText(repoRoot: string, revision: string, relPath: string): { text: string; binary: boolean; truncated: boolean } {
   try {
-    const buffer = gitBuffer(repoRoot, ["show", `${revision}:${relPath}`]);
+    const buffer = gitBuffer(repoRoot, ["cat-file", "blob", `${revision}:${relPath}`], MAX_FILE_BYTES);
     const binary = buffer.includes(0);
     const truncated = buffer.length > MAX_FILE_BYTES;
     return { text: binary || truncated ? "" : buffer.toString("utf8"), binary, truncated };
-  } catch {
-    return { text: "", binary: false, truncated: false };
+  } catch (error) {
+    const truncated = (error as NodeJS.ErrnoException).code === "ENOBUFS";
+    return { text: "", binary: false, truncated };
   }
 }
 
-function hasHead(repoRoot: string): boolean {
+function resolveHead(repoRoot: string): string | null {
   try {
-    git(repoRoot, ["rev-parse", "--verify", "HEAD"]);
-    return true;
+    return git(repoRoot, ["rev-parse", "--verify", "HEAD"]);
   } catch {
-    return false;
+    return null;
   }
 }
 
-function currentBranch(repoRoot: string): { branch: string; unborn: boolean; headSha: string | null } {
-  const unborn = !hasHead(repoRoot);
-  let branch = "HEAD";
+function currentBranch(repoRoot: string): string {
   try {
-    branch = git(repoRoot, ["symbolic-ref", "--short", "-q", "HEAD"]) || "HEAD";
+    return git(repoRoot, ["symbolic-ref", "--short", "-q", "HEAD"]) || "HEAD";
   } catch {
-    /* detached HEAD */
+    return "HEAD";
   }
-  let headSha: string | null = null;
-  if (!unborn) {
-    try {
-      headSha = git(repoRoot, ["rev-parse", "HEAD"]);
-    } catch {
-      /* ignore */
-    }
-  }
-  return { branch, unborn, headSha };
 }
 
 /**
@@ -261,34 +256,71 @@ function parseStatusPorcelainZ(output: string): GitFileChange[] {
   return files;
 }
 
-function attachStats(repoRoot: string, files: GitFileChange[], scope: GitDiffScope, baseRef?: string): void {
-  const byPath = new Map(files.map((file) => [file.path, file]));
-  const apply = (entry: NumstatEntry) => {
-    let file = byPath.get(entry.path);
-    // 重命名统计可能以旧路径为 key；用 oldPath 兜底匹配。
-    if (!file && entry.oldPath) file = files.find((candidate) => candidate.oldPath === entry.oldPath || candidate.path === entry.path);
-    if (!file) return;
-    file.additions = (file.additions ?? 0) + entry.additions;
-    file.deletions = (file.deletions ?? 0) + entry.deletions;
-    file.binary = Boolean(file.binary || entry.binary);
-    if (entry.oldPath && !file.oldPath) file.oldPath = entry.oldPath;
-  };
-  try {
-    if (scope === "base" && baseRef) {
-      for (const entry of parseNumstat(gitText(repoRoot, ["diff", "--numstat", "-M", "-z", baseRef, "--"]))) apply(entry);
-    } else if (scope === "staged") {
-      const args = hasHead(repoRoot) ? ["diff", "--cached", "--numstat", "-M", "-z", "HEAD", "--"] : ["diff", "--cached", "--numstat", "-M", "-z", "--"];
-      for (const entry of parseNumstat(gitText(repoRoot, args))) apply(entry);
-    } else {
-      // HEAD → 工作区的累计 diff 已包含暂存与未暂存；无 HEAD 时分别统计 index 与工作区。
-      if (hasHead(repoRoot)) {
-        for (const entry of parseNumstat(gitText(repoRoot, ["diff", "--numstat", "-M", "-z", "HEAD", "--"]))) apply(entry);
-      } else {
-        for (const entry of parseNumstat(gitText(repoRoot, ["diff", "--cached", "--numstat", "-M", "-z", "--"]))) apply(entry);
+interface DiffRevision {
+  oldRev: string | null;
+  args: string[];
+}
+
+function resolveDiffRevision(repoRoot: string, scope: GitDiffScope, baseRef?: string): DiffRevision {
+  if (scope === "base") {
+    if (!baseRef?.trim()) throw new Error("base 范围必须提供 baseRef");
+    const oldRev = resolveRevision(repoRoot, baseRef);
+    return { oldRev, args: [oldRev] };
+  }
+  const oldRev = resolveHead(repoRoot);
+  if (scope === "staged") {
+    return { oldRev, args: oldRev ? ["--cached", oldRev] : ["--cached"] };
+  }
+  // 首次提交前以空树为基线。由仓库自己的对象格式计算，不写入对象库。
+  const tree = oldRev ?? git(repoRoot, ["hash-object", "-t", "tree", "--stdin"]);
+  return { oldRev, args: [tree] };
+}
+
+function scopeFiles(repoRoot: string, scope: GitDiffScope, revision: DiffRevision): GitFileChange[] {
+  const untracked = scope === "staged" ? "--untracked-files=no" : "--untracked-files=all";
+  const status = parseStatusPorcelainZ(gitRaw(repoRoot, ["status", "--porcelain=v1", "-z", "-M", untracked]));
+  if (scope === "staged") return status.filter(file => file.staged);
+  if (scope === "working") return status;
+
+  // 先找基线以来的重命名，再限定路径。只查询新文件名会把重命名误判为新增。
+  const entries = parseNameStatus(gitText(repoRoot, ["diff", "--name-status", "-M", "-z", ...revision.args, "--"]));
+  const byPath = new Map(status.map(file => [file.path, file]));
+  const files: GitFileChange[] = entries.map(entry => {
+    const existing = byPath.get(entry.path);
+    return {
+      ...entry,
+      indexStatus: entry.status.slice(0, 1),
+      worktreeStatus: existing?.worktreeStatus,
+      staged: true,
+      unstaged: existing?.unstaged ?? false,
+      untracked: false,
+      conflict: existing?.conflict ?? false
+    };
+  });
+  const known = new Set(files.map(file => file.path));
+  for (const file of status) {
+    if (file.untracked && !known.has(file.path)) files.push(file);
+  }
+  return files;
+}
+
+function attachStats(repoRoot: string, files: GitFileChange[], revision: DiffRevision, paths: string[] = []): void {
+  const byPath = new Map(files.map(file => [file.path, file]));
+  const byOldPath = new Map(files.filter(file => file.oldPath).map(file => [file.oldPath, file]));
+  if (files.some(file => !file.untracked)) {
+    try {
+      const output = gitText(repoRoot, ["--literal-pathspecs", "diff", "--numstat", "-M", "-z", ...revision.args, "--", ...paths]);
+      for (const entry of parseNumstat(output)) {
+        const file = byPath.get(entry.path) ?? byOldPath.get(entry.path);
+        if (!file) continue;
+        file.additions = (file.additions ?? 0) + entry.additions;
+        file.deletions = (file.deletions ?? 0) + entry.deletions;
+        file.binary = Boolean(file.binary || entry.binary);
+        if (entry.oldPath) file.oldPath ??= entry.oldPath;
       }
+    } catch {
+      /* 统计失败不影响状态与逐文件读取 */
     }
-  } catch {
-    /* 统计失败不影响状态与逐文件读取 */
   }
   for (const file of files) {
     if (file.untracked && (file.additions === undefined || file.deletions === undefined)) {
@@ -303,14 +335,20 @@ function attachStats(repoRoot: string, files: GitFileChange[], scope: GitDiffSco
   }
 }
 
+function listChanges(repoRoot: string, scope: GitDiffScope, revision: DiffRevision) {
+  const changes = scopeFiles(repoRoot, scope, revision);
+  const files = changes.slice(0, MAX_STATUS_FILES);
+  attachStats(repoRoot, files, revision);
+  return { files, truncated: changes.length > MAX_STATUS_FILES };
+}
+
 export function gitStatus(cwd: string): GitStatusResult {
   const repoRoot = requireRepo(cwd);
-  const { branch, unborn, headSha } = currentBranch(repoRoot);
-  const raw = gitRaw(repoRoot, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]);
-  let files = parseStatusPorcelainZ(raw);
-  const truncated = files.length > MAX_STATUS_FILES;
-  if (truncated) files = files.slice(0, MAX_STATUS_FILES);
-  attachStats(repoRoot, files, "working");
+  const branch = currentBranch(repoRoot);
+  const revision = resolveDiffRevision(repoRoot, "working");
+  const headSha = revision.oldRev;
+  const unborn = !headSha;
+  const { files, truncated } = listChanges(repoRoot, "working", revision);
   let remoteUrl: string | null = null;
   try {
     remoteUrl = git(repoRoot, ["remote", "get-url", "origin"]) || null;
@@ -346,48 +384,18 @@ export function gitStatus(cwd: string): GitStatusResult {
 export function gitChanges(cwd: string, options?: { scope?: GitDiffScope; baseRef?: string }): GitChangesResult {
   const repoRoot = requireRepo(cwd);
   const scope = options?.scope ?? "working";
-  if (scope === "base" && !options?.baseRef?.trim()) throw new Error("base 范围必须提供 baseRef");
-  const resolvedBase = scope === "base" ? resolveRevision(repoRoot, options!.baseRef!) : undefined;
-  const status = gitStatus(repoRoot);
-  let files = status.files;
-  if (scope === "staged") files = files.filter((file) => file.staged);
-  if (scope === "base" && options?.baseRef) {
-    const baseRef = resolvedBase!;
-    const entries = parseNameStatus(gitText(repoRoot, ["diff", "--name-status", "-M", "-z", baseRef, "--"]));
-    files = entries.map((entry) => {
-      const existing = status.files.find((file) => file.path === entry.path || file.oldPath === entry.path);
-      return {
-        status: entry.status,
-        indexStatus: entry.status.slice(0, 1),
-        worktreeStatus: existing?.worktreeStatus,
-        path: entry.path,
-        oldPath: entry.oldPath ?? existing?.oldPath,
-        staged: true,
-        unstaged: existing?.unstaged ?? false,
-        untracked: false,
-        conflict: false
-      };
-    });
-    // 相对 base 的未跟踪文件也要出现（worktree 中通常已自动提交，但任务执行中可能存在）。
-    const known = new Set(files.map((file) => file.path));
-    for (const file of status.files) {
-      if (file.untracked && !known.has(file.path)) files.push({ ...file, staged: false });
-    }
-    attachStats(repoRoot, files, "base", baseRef);
-  } else if (scope === "working") {
-    // status 已带统计
-  }
-  files = files.slice(0, MAX_STATUS_FILES);
+  const revision = resolveDiffRevision(repoRoot, scope, options?.baseRef);
+  const { files, truncated } = listChanges(repoRoot, scope, revision);
   return {
     repoRoot,
-    branch: status.branch,
-    baseRef: scope === "base" ? resolvedBase : undefined,
+    branch: currentBranch(repoRoot),
+    baseRef: scope === "base" ? revision.oldRev ?? undefined : undefined,
     scope,
     files,
     totalAdditions: files.reduce((sum, file) => sum + (file.additions ?? 0), 0),
     totalDeletions: files.reduce((sum, file) => sum + (file.deletions ?? 0), 0),
     generatedAt: Date.now(),
-    truncated: status.truncated || files.length >= MAX_STATUS_FILES
+    truncated
   };
 }
 
@@ -398,69 +406,30 @@ function resolveRevision(repoRoot: string, revision: string): string {
   return git(repoRoot, ["rev-parse", "--verify", `${raw}^{commit}`]);
 }
 
-function resolveDiffRevision(repoRoot: string, scope: GitDiffScope, baseRef?: string): { oldRev: string | null; newSource: "worktree" | "index"; args: string[] } {
-  if (scope === "base") {
-    if (!baseRef?.trim()) throw new Error("base 范围必须提供 baseRef");
-    const resolved = resolveRevision(repoRoot, baseRef);
-    return { oldRev: resolved, newSource: "worktree", args: [resolved] };
-  }
-  if (scope === "staged") {
-    return { oldRev: hasHead(repoRoot) ? "HEAD" : null, newSource: "index", args: hasHead(repoRoot) ? ["--cached", "HEAD"] : ["--cached"] };
-  }
-  return { oldRev: hasHead(repoRoot) ? "HEAD" : null, newSource: "worktree", args: hasHead(repoRoot) ? ["HEAD"] : [] };
-}
-
-/** 读取单个变更文件的旧/新文本与 patch；路径必须来自仓库状态，不接受任意命令参数 */
+/** 单文件的文本、统计和补丁使用同一基线，且不加载其他文件的内容。 */
 export function gitFileDiff(cwd: string, input: { path: string; scope?: GitDiffScope; baseRef?: string }): GitFileDiffResult {
   const repoRoot = requireRepo(cwd);
   const relPath = normalizeRepoPath(input.path);
   const scope = input.scope ?? "working";
   const revision = resolveDiffRevision(repoRoot, scope, input.baseRef);
-  const status = gitStatus(repoRoot);
-  let file = status.files.find((item) => item.path === relPath || item.oldPath === relPath);
-  let resolvedStats: NumstatEntry | undefined;
-  if (scope === "base" && revision.oldRev) {
-    // 已提交到任务分支的文件不会出现在工作区 status 里：从 base diff 补 oldPath 与统计。
-    const entries = parseNameStatus(gitText(repoRoot, ["diff", "--name-status", "-M", "-z", revision.oldRev, "--", relPath]));
-    const match = entries.find((entry) => entry.path === relPath);
-    if (match) {
-      file = {
-        status: match.status,
-        indexStatus: match.status.slice(0, 1),
-        path: match.path,
-        oldPath: match.oldPath,
-        staged: true,
-        unstaged: false
-      };
-    }
-    const pathspec = match?.oldPath ? [match.oldPath, relPath] : [relPath];
-    resolvedStats = parseNumstat(gitText(repoRoot, ["diff", "--numstat", "-M", "-z", revision.oldRev, "--", ...pathspec]))[0];
-  }
+  // 只从索引读取暂存版本。磁盘上的同名文件可能已经再次编辑、变成二进制或被删除。
+  const file = scopeFiles(repoRoot, scope, revision).find(item => item.path === relPath);
   const oldPath = file?.oldPath;
+  const paths = oldPath ? [oldPath, relPath] : [relPath];
   const oldRead = revision.oldRev
     ? readRevisionText(repoRoot, revision.oldRev, oldPath ?? relPath)
     : { text: "", binary: false, truncated: false };
-  let newRead: { text: string; binary: boolean; truncated: boolean };
-  if (revision.newSource === "worktree") {
-    newRead = readWorktreeText(repoRoot, relPath);
-  } else {
-    try {
-      const buffer = gitBuffer(repoRoot, ["show", `:${relPath}`]);
-      const binary = buffer.includes(0);
-      const truncated = buffer.length > MAX_FILE_BYTES;
-      newRead = { text: binary || truncated ? "" : buffer.toString("utf8"), binary, truncated };
-    } catch {
-      newRead = { text: "", binary: false, truncated: false };
-    }
-  }
+  const newRead = scope === "staged"
+    ? readRevisionText(repoRoot, ":0", relPath)
+    : readWorktreeText(repoRoot, relPath);
+  if (file && !file.untracked) attachStats(repoRoot, [file], revision, paths);
   const binary = oldRead.binary || newRead.binary || Boolean(file?.binary);
   const truncated = oldRead.truncated || newRead.truncated;
   const patchPath = oldPath ?? relPath;
   let patch = "";
   if (!binary && !truncated) {
     try {
-      const pathspec = oldPath ? [oldPath, relPath] : [relPath];
-      patch = gitText(repoRoot, ["diff", ...revision.args, "-M", "--", ...pathspec], GIT_TIMEOUT_MS);
+      patch = gitText(repoRoot, ["--literal-pathspecs", "diff", ...revision.args, "-M", "--", ...paths]);
     } catch (err) {
       // git diff 正常返回 0；这里不因为单文件 patch 失败而丢掉已读到的文本。
       const stdout = (err as { stdout?: Buffer | string }).stdout;
@@ -477,8 +446,8 @@ export function gitFileDiff(cwd: string, input: { path: string; scope?: GitDiffS
   if (patch.length > MAX_FILE_DIFF_CHARS) {
     patch = `${patch.slice(0, MAX_FILE_DIFF_CHARS)}\n\n[diff truncated after ${MAX_FILE_DIFF_CHARS} characters]\n`;
   }
-  const additions = resolvedStats?.additions ?? file?.additions ?? countTextLines(newRead.text);
-  const deletions = resolvedStats?.deletions ?? file?.deletions ?? countTextLines(oldRead.text);
+  const additions = file?.additions ?? (file?.untracked ? countTextLines(newRead.text) : 0);
+  const deletions = file?.deletions ?? 0;
   return {
     repoRoot,
     path: relPath,
@@ -500,46 +469,52 @@ export function gitFileDiff(cwd: string, input: { path: string; scope?: GitDiffS
   };
 }
 
-function normalizeOperationPaths(repoRoot: string, paths: string[] | undefined, all?: boolean): string[] {
+function normalizeOperationPaths(paths: string[] | undefined, all?: boolean): string[] {
   if (all) return [];
   if (!Array.isArray(paths) || paths.length === 0) throw new Error("请选择至少一个文件");
   return [...new Set(paths.map(normalizeRepoPath))];
 }
 
-function runPathGit(repoRoot: string, args: string[], paths: string[], all: boolean): string[] {
-  const fullArgs = [...args, "--", ...(all ? [] : paths)];
-  git(repoRoot, fullArgs, 60_000);
-  return paths;
+function checkOperationPaths(repoRoot: string, paths: string[]): void {
+  for (const file of paths) {
+    if (hasLinkedParent(repoRoot, file)) throw new Error(`拒绝通过目录链接操作文件: ${file}`);
+  }
+}
+
+function runPathGit(repoRoot: string, args: string[], paths: string[]): void {
+  // -- 只结束选项解析，文件名里的 [ ] 等仍会被解释为 Git 路径模式。
+  git(repoRoot, ["--literal-pathspecs", ...args, "--", ...paths], 60_000);
 }
 
 export function gitStage(cwd: string, input: { paths?: string[]; all?: boolean }): GitPathOperationResult {
   const repoRoot = requireRepo(cwd);
-  const paths = normalizeOperationPaths(repoRoot, input.paths, input.all);
+  const paths = normalizeOperationPaths(input.paths, input.all);
   const all = Boolean(input.all);
   const affected = all ? gitStatus(repoRoot).files.filter((file) => !file.conflict).map((file) => file.path) : paths;
   if (affected.length === 0) return { ok: true, affected, status: gitStatus(repoRoot) };
-  runPathGit(repoRoot, ["add"], affected, false);
+  checkOperationPaths(repoRoot, affected);
+  runPathGit(repoRoot, ["add"], affected);
   return { ok: true, affected, status: gitStatus(repoRoot) };
 }
 
 export function gitUnstage(cwd: string, input: { paths?: string[]; all?: boolean }): GitPathOperationResult {
   const repoRoot = requireRepo(cwd);
-  const paths = normalizeOperationPaths(repoRoot, input.paths, input.all);
+  const paths = normalizeOperationPaths(input.paths, input.all);
   const all = Boolean(input.all);
   const affected = all ? gitStatus(repoRoot).files.filter((file) => file.staged).map((file) => file.path) : paths;
   if (affected.length === 0) return { ok: true, affected, status: gitStatus(repoRoot) };
-  const args = hasHead(repoRoot) ? ["restore", "--staged"] : ["rm", "--cached", "-f"];
-  runPathGit(repoRoot, args, affected, false);
+  checkOperationPaths(repoRoot, affected);
+  const args = resolveHead(repoRoot) ? ["restore", "--staged"] : ["rm", "--cached", "-f"];
+  runPathGit(repoRoot, args, affected);
   return { ok: true, affected, status: gitStatus(repoRoot) };
 }
 
 /**
- * 丢弃工作区改动：已跟踪文件 restore；未跟踪文件只删除明确指定的文件/目录。
- * 不处理暂存区（先 unstage 再丢弃由 UI 分两步显式执行），冲突文件拒绝自动处理。
+ * 恢复选中的已跟踪文件和暂存区，移除指定的新增文件。拒绝自动处理冲突文件。
  */
 export function gitDiscard(cwd: string, input: { paths?: string[]; all?: boolean }): GitPathOperationResult {
   const repoRoot = requireRepo(cwd);
-  const requested = normalizeOperationPaths(repoRoot, input.paths, input.all);
+  const requested = normalizeOperationPaths(input.paths, input.all);
   const all = Boolean(input.all);
   const before = gitStatus(repoRoot);
   const candidates = all ? before.files : requested.map((p) => before.files.find((f) => f.path === p) ?? { path: p, status: " M", conflict: false });
@@ -547,7 +522,7 @@ export function gitDiscard(cwd: string, input: { paths?: string[]; all?: boolean
   const tracked: string[] = [];
   const added: string[] = [];
   const untracked: string[] = [];
-  const headExists = hasHead(repoRoot);
+  const headExists = !before.unborn;
   for (const file of candidates) {
     if (file.untracked) untracked.push(file.path);
     else if (!headExists || file.indexStatus === "A") added.push(file.path);
@@ -556,13 +531,14 @@ export function gitDiscard(cwd: string, input: { paths?: string[]; all?: boolean
       if (file.oldPath) tracked.push(file.oldPath);
     }
   }
+  checkOperationPaths(repoRoot, [...tracked, ...added, ...untracked]);
   if (tracked.length > 0) {
     // 同时恢复 index 与 worktree，确保「丢弃」不会留下已暂存的旧版本。
-    runPathGit(repoRoot, ["restore", "--source=HEAD", "--staged", "--worktree"], [...new Set(tracked)], false);
+    runPathGit(repoRoot, ["restore", "--source=HEAD", "--staged", "--worktree"], [...new Set(tracked)]);
   }
   if (added.length > 0) {
     // HEAD 中不存在的新增文件无法 restore：移出 index 并删除工作区文件。
-    runPathGit(repoRoot, ["rm", "-f"], added, false);
+    runPathGit(repoRoot, ["rm", "-f"], added);
   }
   if (untracked.length > 0) {
     for (const relPath of untracked) {

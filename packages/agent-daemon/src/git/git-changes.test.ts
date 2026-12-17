@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -48,6 +48,168 @@ afterEach(() => {
 });
 
 describe("git changes", () => {
+  it("reports only the index when a staged file is edited again", () => {
+    write("tracked.txt", "one\ntwo\nstaged\n");
+    git("add", "tracked.txt");
+    write("tracked.txt", "one\ntwo\nstaged\nlocal only\n");
+    write("untracked.txt", "not in the index\n");
+    expect(git("diff", "--cached", "--numstat", "--", "tracked.txt")).toBe("1\t0\ttracked.txt");
+    const staged = gitChanges(repo, { scope: "staged" });
+    expect(staged).toMatchObject({ totalAdditions: 1, totalDeletions: 0 });
+    expect(staged.files).toHaveLength(1);
+    expect(staged.files[0]).toMatchObject({ path: "tracked.txt", staged: true, unstaged: true, additions: 1 });
+    const index = gitFileDiff(repo, { path: "tracked.txt", scope: "staged" });
+    expect(index).toMatchObject({ additions: 1, deletions: 0 });
+    expect(index.newText).toContain("staged");
+    expect(index.patch).not.toContain("local only");
+    expect(gitFileDiff(repo, { path: "tracked.txt" })).toMatchObject({ additions: 2, deletions: 0 });
+    expect(gitChanges(repo)).toMatchObject({ totalAdditions: 3, totalDeletions: 0 });
+  }, 20_000);
+
+  it("ignores worktree binary content when reviewing a text change in the index", () => {
+    write("tracked.txt", "staged text\n");
+    git("add", "tracked.txt");
+    fs.writeFileSync(path.join(repo, "tracked.txt"), Buffer.from([0, 1, 2]));
+    const diff = gitFileDiff(repo, { path: "tracked.txt", scope: "staged" });
+    expect(diff).toMatchObject({ additions: 1, deletions: 2, binary: false });
+    expect(diff.patch).toContain("+staged text");
+    expect(gitFileDiff(repo, { path: "tracked.txt" }).binary).toBe(true);
+  }, 20_000);
+
+  it("keeps the old name when reviewing a rename already committed since the base", () => {
+    const baseRef = git("rev-parse", "HEAD");
+    git("mv", "old name.txt", "renamed.txt");
+    git("commit", "-qm", "rename");
+    const diff = gitFileDiff(repo, { path: "renamed.txt", scope: "base", baseRef });
+    expect(diff).toMatchObject({ oldPath: "old name.txt", additions: 0, deletions: 0 });
+    expect(diff.oldText.trim()).toBe("rename me");
+    expect(diff.patch).toContain("rename from old name.txt");
+  }, 20_000);
+
+  it("reports no staged changes for a path only modified on disk", () => {
+    write("tracked.txt", "only on disk\n");
+    const file = gitFileDiff(repo, { path: "tracked.txt", scope: "staged" });
+    expect(file).toMatchObject({ patch: "", additions: 0, deletions: 0 });
+    expect(file.oldText).toBe(file.newText);
+    expect(gitChanges(repo, { scope: "staged" }).files).toHaveLength(0);
+  }, 20_000);
+
+  it("treats pathspec characters literally in file previews", () => {
+    write("[x].txt", "brackets\n");
+    write("x.txt", "other\n");
+    git("add", ".");
+    git("commit", "-qm", "names");
+    write("[x].txt", "requested\n");
+    write("x.txt", "other edit\n");
+    const file = gitFileDiff(repo, { path: "[x].txt" });
+    expect(file.patch).toContain("+requested");
+    expect(file.patch).not.toContain("other edit");
+  }, 20_000);
+
+  it.each(["stage", "unstage", "discard"] as const)("limits %s to the selected literal path", action => {
+    write("[x].txt", "requested\n");
+    write("x.txt", "sibling\n");
+    git("add", ".");
+    git("commit", "-qm", "literal filenames");
+    write("[x].txt", "requested edit\n");
+    write("x.txt", "sibling edit\n");
+    const input = { paths: ["[x].txt"] };
+    if (action === "stage") gitStage(repo, input);
+    if (action === "unstage") {
+      git("add", ".");
+      gitUnstage(repo, input);
+    }
+    if (action === "discard") gitDiscard(repo, input);
+    expect(read("x.txt")).toBe("sibling edit\n");
+    expect(read("[x].txt").trim()).toBe(action === "discard" ? "requested" : "requested edit");
+    const expectedIndex = action === "stage" ? "[x].txt" : action === "unstage" ? "x.txt" : "";
+    expect(git("diff", "--cached", "--name-only")).toBe(expectedIndex);
+  }, 20_000);
+
+  it("keeps staged and working counts separate before the first commit", () => {
+    const cwd = path.join(repo, "unborn");
+    fs.mkdirSync(cwd);
+    const file = path.join(cwd, "new.txt");
+    git("-C", cwd, "init", "-q");
+    fs.writeFileSync(file, "first\n");
+    git("-C", cwd, "add", "new.txt");
+    fs.appendFileSync(file, "next\n");
+    expect(gitChanges(cwd, { scope: "staged" }).totalAdditions).toBe(1);
+    expect(gitFileDiff(cwd, { path: "new.txt", scope: "staged" })).toMatchObject({ additions: 1, deletions: 0 });
+    expect(gitChanges(cwd).totalAdditions).toBe(2);
+    expect(gitFileDiff(cwd, { path: "new.txt" })).toMatchObject({ additions: 2, deletions: 0 });
+  }, 20_000);
+
+  it("does not read unrelated untracked files to preview one change", () => {
+    write("tracked.txt", "pending\n");
+    write("unrelated local file.txt", "not in the patch\n");
+    const reads = vi.spyOn(fs, "readFileSync");
+    try {
+      const file = gitFileDiff(repo, { path: "tracked.txt" });
+      expect(file.patch).toContain("+pending");
+      expect(reads.mock.calls.some(([file]) => String(file).endsWith("unrelated local file.txt"))).toBe(false);
+    } finally {
+      reads.mockRestore();
+    }
+  }, 20_000);
+
+  it("checks the size limit before loading an oversized worktree file", () => {
+    write("big.txt", "z".repeat(1_100_000));
+    const reads = vi.spyOn(fs, "readFileSync");
+    try {
+      expect(gitFileDiff(repo, { path: "big.txt" })).toMatchObject({ truncated: true, newText: "", patch: "" });
+      expect(reads.mock.calls.some(([file]) => String(file).endsWith("big.txt"))).toBe(false);
+    } finally {
+      reads.mockRestore();
+    }
+  }, 20_000);
+
+  it("rejects a file selection that normalizes to the repository root", () => {
+    write("tracked.txt", "local edit\n");
+    expect(() => gitStage(repo, { paths: ["folder/../"] })).toThrow();
+    expect(git("diff", "--cached", "--name-only")).toBe("");
+  }, 20_000);
+
+  it("marks an oversized staged blob as truncated even beyond the Git output buffer", () => {
+    write("big.bin", "");
+    fs.truncateSync(path.join(repo, "big.bin"), 33 * 1024 * 1024);
+    git("add", "big.bin");
+    expect(gitFileDiff(repo, { path: "big.bin", scope: "staged" })).toMatchObject({
+      truncated: true, newText: "", patch: ""
+    });
+  }, 20_000);
+
+  function withLinkedDirectory(check: (child: string) => void) {
+    const child = path.join(repo, "child");
+    fs.mkdirSync(child);
+    git("-C", child, "init", "-q");
+    write("sibling/example.txt", "unrelated\n");
+    const link = path.join(child, "linked");
+    fs.symlinkSync(path.join(repo, "sibling"), link, process.platform === "win32" ? "junction" : "dir");
+    try {
+      check(child);
+    } finally {
+      fs.unlinkSync(link);
+    }
+  }
+
+  it("does not follow a directory link outside the selected repository for a preview", () => {
+    withLinkedDirectory(child => {
+      const preview = gitFileDiff(child, { path: "linked/example.txt" });
+      expect(preview).toMatchObject({ newText: "", patch: "" });
+    });
+  }, 20_000);
+
+  it("refuses file operations through a linked parent directory", () => {
+    withLinkedDirectory(child => {
+      const input = { paths: ["linked/example.txt"] };
+      for (const operation of [gitStage, gitUnstage, gitDiscard]) {
+        expect(() => operation(child, input)).toThrow(/链接/);
+      }
+      expect(read("sibling/example.txt")).toBe("unrelated\n");
+    });
+  }, 20_000);
+
   it("parses staged, unstaged, untracked, rename and delete paths with stats", () => {
     write("tracked.txt", "staged change\n");
     git("add", "tracked.txt");
