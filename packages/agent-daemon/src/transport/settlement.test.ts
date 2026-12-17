@@ -60,6 +60,29 @@ function setup(id: string, gitTask = false) {
     done: () => hub.finishTask(id, "completed") };
 }
 
+it("rejects a stale Bot acceptance when a verified branch changes, preserving both draft and receipt", async () => {
+  const { runView } = await import("../system/bot-runtime.js");
+  const { decideBotRun } = await import("../system/bot-review.js");
+  const id = "review-branch";
+  const { done, git, cwd } = setup(id, true);
+  db.db.prepare("UPDATE tasks SET bot_id='owner' WHERE id=?").run(id);
+  db.createBotRun({ id, automationId: "qa", botId: "owner", triggerType: "manual", projectPath: cwd, prompt: "check" });
+  db.updateBotRun(id, { status: "running", taskId: id });
+  done();
+  const view = () => runView(db.getBotRun(id)!);
+  const { attemptId } = view().review!;
+  const sha = git("rev-parse", "HEAD");
+  expect(view().checkpoint?.commitSha).toBe(sha);
+  fs.writeFileSync(path.join(cwd, "draft"), "manual edit\n");
+  expect(() => decideBotRun(id, attemptId, "accepted")).toThrow();
+  expect(view().review?.state).toBe("pending");
+  expect(fs.readFileSync(path.join(cwd, "draft"), "utf8")).toBe("manual edit\n");
+  fs.writeFileSync(path.join(cwd, "draft"), "verified\n");
+  expect(decideBotRun(id, attemptId, "accepted").changed).toBe(true);
+  expect(git("rev-parse", "HEAD")).toBe(sha);
+  expect(git("rev-list", "--count", "HEAD")).toBe("2");
+}, 45_000);
+
 // Fail only after all earlier writes in the transaction have been attempted.
 function rejectFinal(fn: () => void) {
   db.db.exec("CREATE TEMP TRIGGER fault BEFORE INSERT ON task_events WHEN json_extract(NEW.event_json,'$.type')='task.finished' BEGIN SELECT RAISE(ABORT,'simulated event failure'); END");

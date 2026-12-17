@@ -4,6 +4,7 @@
  */
 
 import type { ReasoningEffort } from "./model-pool.js";
+import type { TaskCheckpoint } from "./rpc.js";
 
 export type BotApprovalMode = "manual" | "policy";
 export type BotFileKind = "SOUL.md" | "MEMORY.md";
@@ -265,6 +266,23 @@ export function isBotRunActive(status: BotRunStatus): boolean {
   return status === "running" || status === "queued" || botRunNeedsAttention(status);
 }
 
+export type BotReviewDecision = "accepted" | "returned";
+export interface BotRunReview {
+  attemptId: string;
+  state: "pending" | "superseded" | BotReviewDecision;
+  decidedAt?: number;
+}
+
+export const botRunBuckets = ["decision", "tracking", "review", "history"] as const;
+export type BotRunBucket = typeof botRunBuckets[number];
+
+export function botRunBucket(run: Pick<BotRun, "status" | "review">): BotRunBucket {
+  if (botRunNeedsAttention(run.status)) return "decision";
+  if (isBotRunActive(run.status)) return "tracking";
+  if (run.status === "completed" && run.review?.state === "pending") return "review";
+  return "history";
+}
+
 export type BotEventFilterOp = "equals" | "contains" | "in";
 
 export interface BotEventFilterRule {
@@ -341,6 +359,10 @@ export interface BotWebhookSecret {
 }
 
 export interface BotRun {
+  /** Current progress or the immutable receipt of this run. Older runs may lack proof. */
+  checkpoint?: TaskCheckpoint;
+  /** A user decision about the recorded result. It never authorizes a tool or a merge. */
+  review?: BotRunReview;
   id: string;
   automationId: string;
   botId: string;

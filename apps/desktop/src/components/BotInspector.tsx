@@ -9,8 +9,8 @@ import {
   Settings,
   Webhook
 } from "lucide-react";
-import { isBotRunActive, type BotAutomation, type BotInfo, type BotRun } from "@myagent/protocol-sdk";
-import { botRunClass, botRunLabel } from "../lib/bot-run-status";
+import { botRunBucket, botRunBuckets, type BotAutomation, type BotInfo, type BotRun } from "@myagent/protocol-sdk";
+import { botBucketLabel, botProgressLabel, botResultLabel, botRunClass } from "../lib/bot-run-status";
 import { daemonRpc } from "../lib/daemon-rpc";
 import { useI18n } from "../lib/i18n";
 import { BotAvatar } from "./BotAvatar";
@@ -42,8 +42,9 @@ export function BotInspector({
   const [fileContent, setFileContent] = useState<string>("");
   const [loadingFile, setLoadingFile] = useState(false);
 
-  const activeRuns = runs.filter((r) => isBotRunActive(r.status));
-  const recentRuns = runs.slice(0, 5);
+  const groups = botRunBuckets.map(bucket => ({ bucket, items: runs.filter(r => botRunBucket(r) === bucket) }));
+  const active = groups.filter(g => g.bucket !== "history" && g.items.length);
+  const recentRuns = groups.find(g => g.bucket === "history")!.items.slice(0, 5);
 
   useEffect(() => {
     if (tab !== "files") return;
@@ -119,7 +120,7 @@ export function BotInspector({
         {tab === "home" && (
           <div className="space-y-6">
             {/* 当前事项 */}
-            {activeRuns.length === 0 ? (
+            {active.length === 0 ? (
               <div className="py-6 text-center">
                 <ListChecks size={18} className="mx-auto text-fg-faint" />
                 <div className="mt-2 text-[12.5px] font-medium text-fg">
@@ -132,11 +133,11 @@ export function BotInspector({
                 </p>
               </div>
             ) : (
-              <div className="space-y-2">
+              active.map(({ bucket, items }) => <div key={bucket} className="space-y-2">
                 <div className="text-[11px] font-medium text-fg-faint">
-                  {isEn ? "Active" : "进行中"}
+                  {botBucketLabel(lang, bucket)}
                 </div>
-                {activeRuns.map((run) => (
+                {items.map((run) => (
                   <button
                     key={run.id}
                     type="button"
@@ -146,12 +147,14 @@ export function BotInspector({
                     <div className="flex items-center justify-between gap-2 text-[11.5px] font-medium text-fg">
                       <span className="truncate">{run.prompt}</span>
                       <span className={`shrink-0 rounded-full px-1.5 py-0.5 text-[10px] ${botRunClass(run.status)}`}>
-                        {botRunLabel(lang, run.status)}
+                        {botResultLabel(lang, run)}
                       </span>
                     </div>
+                    {run.checkpoint && <div className="mt-1 truncate text-[10.5px] text-fg-muted">{botProgressLabel(lang, run)}</div>}
+                    {run.status === "waiting_input" && run.result && <p className="mt-1 line-clamp-2 text-[11px] text-amber">{run.result}</p>}
                   </button>
                 ))}
-              </div>
+              </div>)
             )}
 
             {/* 自动化摘要 */}
@@ -256,7 +259,7 @@ export function BotInspector({
                       className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left text-[11.5px] text-fg-muted hover:bg-hover hover:text-fg"
                     >
                       <span className="truncate">{run.prompt}</span>
-                      <span className="shrink-0 text-[10px] text-fg-faint">{botRunLabel(lang, run.status)}</span>
+                      <span className="shrink-0 text-[10px] text-fg-faint">{botResultLabel(lang, run)}</span>
                     </button>
                   ))}
                 </div>

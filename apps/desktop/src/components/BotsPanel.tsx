@@ -5,8 +5,8 @@ import {
   Trash2, Upload, Webhook, X
 } from "lucide-react";
 import type { BotMemoryTopicView, BotSkillView, CreateBotAutomationInput, ExpertConfig, GroupInfo, LogicalModel, TaskModelOption } from "@myagent/protocol-sdk";
-import { botRunNeedsAttention, isBotRunActive } from "@myagent/protocol-sdk";
-import { botRunClass, botRunLabel } from "../lib/bot-run-status";
+import { botRunBucket, botRunBuckets, botRunNeedsAttention, isBotRunActive, type BotReviewDecision } from "@myagent/protocol-sdk";
+import { botBucketLabel, botProgressLabel, botResultLabel, botRunClass, botRunLabel } from "../lib/bot-run-status";
 import type { BotInfo, BotAutomation, BotRun, ProjectInfo } from "../lib/workspace-types";
 import type { CollabApi } from "../hooks/useCollab";
 import { useI18n, type Language } from "../lib/i18n";
@@ -32,7 +32,7 @@ type BotCollab = Pick<CollabApi,
   "listBotMemoryTopics" | "saveBotMemoryTopic" | "deleteBotMemoryTopic" |
   "exportBotBundle" | "importBotBundle" |
   "createAutomation" | "updateAutomation" | "deleteAutomation" | "runAutomation" |
-  "rotateWebhook" | "getWebhookSecret" | "cancelBotRun" | "retryBotRun" | "webhookStatus" | "groups"
+  "rotateWebhook" | "getWebhookSecret" | "cancelBotRun" | "retryBotRun" | "reviewBotRun" | "refreshBotRuns" | "webhookStatus" | "groups"
 >;
 type Tab = "home" | "automations" | "runs";
 
@@ -253,7 +253,18 @@ export function BotsPanel({
   const selected = bots.find((b) => b.id === selectedId) ?? null;
   const botAutomations = automations.filter((a) => a.botId === selected?.id);
   const botRuns = runs.filter((r) => r.botId === selected?.id);
-  const needsAttention = botRuns.filter((r) => botRunNeedsAttention(r.status)).length;
+  const needsAttention = botRuns.filter((r) => botRunNeedsAttention(r.status) || botRunBucket(r) === "review").length;
+
+  const tracking = botRuns.some(r => r.status === "running" || r.status === "queued");
+  const { refreshBotRuns } = collab;
+  React.useEffect(() => {
+    if (!selectedId || tab !== "runs") return;
+    const refresh = () => { if (!document.hidden) void refreshBotRuns(selectedId).catch(() => undefined); };
+    refresh();
+    if (!tracking) return;
+    const interval = window.setInterval(refresh, 8000);
+    return () => window.clearInterval(interval);
+  }, [refreshBotRuns, selectedId, tab, tracking]);
 
   const { refreshBotTemplates } = collab;
   React.useEffect(() => {
@@ -579,6 +590,14 @@ export function BotsPanel({
                       runs={botRuns}
                       onOpenTask={onOpenTask}
                       onCancel={async (id) => { try { await collab.cancelBotRun(id); } catch (err) { setError(messageOf(err)); } }}
+                      onReview={async (run, decision) => {
+                        if (!run.review || !run.taskId) return;
+                        try {
+                          const updated = await collab.reviewBotRun(run.id, run.review.attemptId, decision);
+                          if (decision === "returned" && updated.taskId) onOpenTask(updated.taskId);
+                          else setNotice(lang === "en" ? "Result accepted" : "已接受本轮结果");
+                        } catch (err) { setError(messageOf(err)); }
+                      }}
                       onRetry={async (id) => {
                         try { await collab.retryBotRun(id); setNotice(t("retryCreated")); }
                         catch (err) { setError(messageOf(err)); }
@@ -1299,38 +1318,92 @@ function WebhookSecretCard({ secret, onClose, onCopy }: {
   );
 }
 
-function RunHistory({ runs, onOpenTask, onCancel, onRetry }: {
+export function RunHistory({ runs, onOpenTask, onCancel, onRetry, onReview }: {
   runs: BotRun[]; onOpenTask: (taskId: string) => void; onCancel: (id: string) => void; onRetry: (id: string) => void;
+  onReview: (run: BotRun, decision: BotReviewDecision) => Promise<void>;
 }) {
   const { lang, t } = useBotText();
   const [expanded, setExpanded] = React.useState<string | null>(null);
+  const [saving, setSaving] = React.useState<string | null>(null);
+  async function decide(run: BotRun, decision: BotReviewDecision) {
+    if (saving || run.review?.state !== "pending") return;
+    setSaving(run.id);
+    try { await onReview(run, decision); }
+    finally { setSaving(null); }
+  }
   if (runs.length === 0) {
     return <div className={`${CARD} py-12 text-center text-xs text-fg-muted`}>{t("noRuns")}</div>;
   }
   return (
-    <div className="space-y-2">
-      {runs.map((run) => (
-        <div key={run.id} className={CARD}>
-          <div className="flex items-center gap-2.5">
-            <span className={`rounded-full px-2 py-1 text-[10.5px] font-medium ${botRunClass(run.status)}`}>{botRunLabel(lang, run.status)}</span>
-            <span className="rounded bg-active px-1.5 py-0.5 text-[10px] text-fg-faint">{run.triggerType === "schedule" ? t("triggerSchedule") : run.triggerType === "webhook" ? "Webhook" : t("triggerManual")}</span>
-            <button className="min-w-0 flex-1 truncate text-left text-[11.5px] text-fg-muted hover:text-fg" onClick={() => setExpanded(expanded === run.id ? null : run.id)}>{run.prompt}</button>
-            <span className="shrink-0 text-[10.5px] text-fg-faint">{formatTime(lang, run.createdAt)} · {duration(t, run)}</span>
-            {isBotRunActive(run.status) && <button className={ICON} title={t("cancelRun")} onClick={() => onCancel(run.id)}><Square size={13} /></button>}
-            {TERMINAL.has(run.status) && <button className={ICON} title={t("retryRun")} onClick={() => onRetry(run.id)}><RotateCcw size={13} /></button>}
-            {run.taskId && <button className={BTN} onClick={() => onOpenTask(run.taskId!)}><ExternalLink size={12} /> {t("openTask")}</button>}
-          </div>
-          {run.status === "waiting_approval" && <p className="mt-2 rounded-md bg-amber-bg px-2.5 py-1.5 text-[11px] text-amber">{t("approvalWaiting")}</p>}
-          {(expanded === run.id || run.error) && (
-            <div className="mt-2 border-t border-line pt-2">
-              {run.error && <p className="whitespace-pre-wrap text-[11px] leading-5 text-red">{run.error}</p>}
-              {run.result && <p className="max-h-64 overflow-y-auto whitespace-pre-wrap text-[11px] leading-5 text-fg-muted">{run.result}</p>}
-              {!run.result && !run.error && <p className="text-[11px] text-fg-faint">{t("noFinalResult")}</p>}
-              <p className="mt-1.5 font-code text-[10px] text-fg-faint">{run.id}{run.taskId ? ` · ${run.taskId}` : ""}{run.deliveryId ? ` · delivery ${run.deliveryId}` : ""}</p>
+    <div className="space-y-5">
+      {botRunBuckets.map(bucket => {
+        const items = runs.filter(r => botRunBucket(r) === bucket);
+        if (!items.length) return null;
+        return (
+          <section key={bucket} aria-label={botBucketLabel(lang, bucket)}>
+            <h3 className="border-b border-line pb-1.5 text-xs font-semibold text-fg">
+              {botBucketLabel(lang, bucket)} <span className="ml-1 font-normal text-fg-faint">{items.length}</span>
+            </h3>
+            <div className="divide-y divide-line">
+              {items.map(run => {
+                const reviewable = bucket === "review";
+                const showResult = expanded === run.id || !!run.error || reviewable || run.status === "waiting_input";
+                return (
+                  <article key={run.id} className={CARD}>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className={`rounded-full px-2 py-1 text-[10.5px] font-medium ${botRunClass(run.status)}`}>{botResultLabel(lang, run)}</span>
+                      <span className="rounded bg-active px-1.5 py-0.5 text-[10px] text-fg-faint">
+                        {run.triggerType === "schedule" ? t("triggerSchedule") : run.triggerType === "webhook" ? "Webhook" : t("triggerManual")}
+                      </span>
+                      <span className="min-w-0 flex-1 text-[10.5px] text-fg-faint">{formatTime(lang, run.createdAt)} · {duration(t, run)}</span>
+                      {isBotRunActive(run.status) && <button className={ICON} title={t("cancelRun")} onClick={() => onCancel(run.id)}><Square size={13} /></button>}
+                      {!reviewable && TERMINAL.has(run.status) && <button className={ICON} title={t("retryRun")} onClick={() => onRetry(run.id)}><RotateCcw size={13} /></button>}
+                      {run.taskId && <button className={BTN} onClick={() => onOpenTask(run.taskId!)}><ExternalLink size={12} /> {t("openTask")}</button>}
+                    </div>
+                    <button type="button" aria-expanded={expanded === run.id}
+                      className="mt-1.5 flex w-full items-center gap-1 text-left text-xs font-medium text-fg hover:underline"
+                      onClick={() => setExpanded(expanded === run.id ? null : run.id)}>
+                      <ChevronRight size={12} className={expanded === run.id ? "shrink-0 rotate-90" : "shrink-0"} />
+                      <span className={expanded === run.id ? "break-words" : "truncate"}>{run.prompt}</span>
+                    </button>
+                    {run.checkpoint && <p className="mt-1 break-words text-[11px] leading-5 text-fg-muted">{botProgressLabel(lang, run)}</p>}
+                    {run.status === "waiting_approval" && <p className="mt-2 rounded-md bg-amber-bg px-2.5 py-1.5 text-[11px] text-amber">{t("approvalWaiting")}</p>}
+                    {showResult && (
+                      <div className="mt-1.5 break-words text-[11.5px] leading-5">
+                        {run.error && <p className="whitespace-pre-wrap text-red">{run.error}</p>}
+                        {run.result && <p className="max-h-64 overflow-y-auto whitespace-pre-wrap text-fg-muted">{run.result}</p>}
+                        {!run.result && !run.error && <p className="text-fg-faint">{t("noFinalResult")}</p>}
+                      </div>
+                    )}
+                    {expanded === run.id && (
+                      <div className="mt-1.5 break-all font-code text-[10px] text-fg-faint">
+                        {run.projectPath && <p>{run.projectPath}</p>}
+                        <p>{run.id}{run.taskId ? ` · ${run.taskId}` : ""}{run.workerId ? ` · ${run.workerId}` : ""}{run.deliveryId ? ` · delivery ${run.deliveryId}` : ""}</p>
+                        {run.checkpoint?.commitSha && <p>{run.checkpoint.commitSha}</p>}
+                        {run.review?.decidedAt && <p>{botResultLabel(lang, run)} · {formatTime(lang, run.review.decidedAt)}</p>}
+                      </div>
+                    )}
+                    {reviewable && run.taskId && (
+                      <div className="mt-2.5 flex flex-wrap items-center gap-2">
+                        <button className={PRIMARY} disabled={!!saving} onClick={() => void decide(run, "accepted")}>
+                          {saving === run.id ? <Loader2 className="animate-spin" size={12} /> : <Check size={12} />}
+                          {lang === "en" ? "Accept result" : "接受结果"}
+                        </button>
+                        <button className={BTN} disabled={!!saving} onClick={() => void decide(run, "returned")}>
+                          {lang === "en" ? "Return and follow up" : "退回并补充"}
+                        </button>
+                        <p className="text-[10.5px] text-fg-faint">{lang === "en"
+                          ? "Records your decision only. Applying changes is a separate action."
+                          : "仅记录本轮验收决定。应用改动需单独操作。"}</p>
+                      </div>
+                    )}
+                  </article>
+                );
+              })}
             </div>
-          )}
-        </div>
-      ))}
+          </section>
+        );
+      })}
     </div>
   );
 }

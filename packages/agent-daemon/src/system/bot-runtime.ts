@@ -13,6 +13,7 @@ import { daemonDb, type BotAutomationRow, type BotRow, type BotRunRow, type Task
 import { buildDirectives } from "./directives.js";
 import { composeBotTaskInput, loadBotPrompt } from "./bot-store.js";
 import { nextRunAt, parseSchedule, scheduleKey } from "./bot-schedule.js";
+import { decideBotRun, runEvidence } from "./bot-review.js";
 
 export interface BotDispatchRequest {
   runId: string;
@@ -110,6 +111,7 @@ export function requireBotAutomationGroup(groupId: string, botId: string) {
 
 export function runView(row: BotRunRow): BotRun {
   return {
+    ...runEvidence(row),
     id: row.id,
     automationId: row.automation_id,
     botId: row.bot_id,
@@ -149,14 +151,18 @@ export function persistBotApproval(taskId: string, type: string) {
 }
 
 /** Used both by live event consumers and the transactional recovery path. */
-export function persistBotOutcome(taskId: string, status: string | undefined, notifications: Record<string, unknown>[]) {
+export function persistBotOutcome(taskId: string, status: string | undefined, notifications: Record<string, unknown>[],
+  details?: { result?: string; error?: string }) {
   const row = daemonDb.getBotRunByTask(taskId);
   if (!row || TERMINAL.has(row.status)) return;
   const next: BotRunStatus = status === "waiting_input" || status === "completed" || status === "cancelled" ||
     status === "interrupted" ? status : "failed";
-  const error = next === "failed" ? "任务执行失败，请打开任务查看节点错误。" : next === "cancelled" ? "运行已取消" :
-    next === "interrupted" ? "执行已中断，请核对现有结果后决定是否继续。" : null;
-  const result = next === "completed" ? clipResult(daemonDb.getLatestTaskOutput(taskId)) : null;
+  const error = next === "failed" ? clipResult(details?.error ?? null) || "任务执行失败，请打开任务查看节点错误。" :
+    next === "cancelled" ? "运行已取消" : next === "interrupted"
+      ? clipResult(details?.error ?? null) || "执行已中断，请核对现有结果后决定是否继续。" : null;
+  // Only legacy event-only callers lack a settlement. Never reuse earlier DAG output for a new receipt.
+  const result = next === "completed" || next === "waiting_input"
+    ? clipResult(details ? details.result ?? null : daemonDb.getLatestTaskOutput(taskId)) : null;
   if (!daemonDb.updateBotRun(row.id, { status: next, result, error })) return;
   const run = { botId: row.bot_id, runId: row.id, status: next, taskId };
   if (next !== "waiting_input") {
@@ -165,6 +171,7 @@ export function persistBotOutcome(taskId: string, status: string | undefined, no
     if (next !== "interrupted") notifications.push({ type: "bot.run.finished", ...run, error });
   }
   notifications.push({ type: "bot.run.updated", ...run });
+  return row.id;
 }
 
 /** 通用事件过滤：只支持声明式字段比较，不执行外部表达式。 */
@@ -387,7 +394,7 @@ export class BotRuntime {
     const runRow = daemonDb.getBotRunByTask(taskId);
     if (!runRow || TERMINAL.has(runRow.status)) return;
     if (eventType === "task.started" && (runRow.status === "queued" || runRow.status === "waiting_input")) {
-      daemonDb.updateBotRun(runRow.id, { status: "running", startedAt: runRow.started_at ?? Date.now() });
+      daemonDb.updateBotRun(runRow.id, { status: "running", result: null, startedAt: runRow.started_at ?? Date.now() });
       this.emitRun(runRow.id, runRow.bot_id);
       return;
     }
@@ -426,6 +433,12 @@ export class BotRuntime {
     const row = daemonDb.getBotRun(runId);
     if (!row) return;
     this.hooks.emit({ type: "bot.run.updated", botId, runId, status: row.status, taskId: row.task_id });
+  }
+
+  public review(runId: string, attemptId: string, decision: unknown): BotRun {
+    const { row, changed } = decideBotRun(runId, attemptId, decision);
+    if (changed) this.emitRun(row.id, row.bot_id);
+    return runView(row);
   }
 
   public cancel(runId: string): BotRun {

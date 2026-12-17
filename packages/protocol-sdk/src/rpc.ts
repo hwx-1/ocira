@@ -203,6 +203,7 @@ export const RpcRequestSchema = z.object({
     "bot.run.get",
     "bot.run.cancel",
     "bot.run.retry",
+    "bot.run.review",
     "group.create",
     "group.rename",
     "group.delete",

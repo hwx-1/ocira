@@ -20,6 +20,16 @@ function run(status: BotRun["status"]): BotRun {
 }
 
 describe("BotInspector 当前事项", () => {
+  it("待验收交付独立可见，当前事项和最近历史不重复", () => {
+    const task: BotRun = { ...run("completed"), review: { attemptId: "id", state: "pending" } };
+    const markup = renderToStaticMarkup(
+      <BotInspector bot={bot} automations={[]} runs={[task]} onManage={vi.fn()} onOpenTask={vi.fn()} />
+    );
+    expect(markup).toContain("可验收");
+    expect(markup.split(task.prompt)).toHaveLength(2);
+    expect(markup).not.toContain("还没有事项");
+  });
+
   it("仅有一项待回答任务时仍显示可打开的任务卡片", () => {
     const task = run("waiting_input");
     const onOpenTask = vi.fn();

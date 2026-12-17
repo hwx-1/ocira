@@ -7,6 +7,7 @@ import {
 } from "../sandbox/git-worktree.js";
 import { boardFor, groupDelivery, persistOutcome, type TaskEvent, type TaskOutcome } from "./task-outcomes.js";
 import { openCheckpoint, readCheckpoint, receiptSummary } from "./task-checkpoint.js";
+import { recordBotReceipt, resumeReturnedRun } from "./bot-review.js";
 
 interface Attempt {
   id: string;
@@ -56,6 +57,7 @@ export function beginAttempt(taskId: string, round: number, instructionId?: numb
     db.db.prepare("INSERT INTO task_attempts(id, task_id, round, instruction_id, updated_at) VALUES (?,?,?,?,?)")
       .run(id, taskId, round, instructionId ?? null, Date.now());
     openCheckpoint(taskId, round, id);
+    resumeReturnedRun(taskId, round);
   })();
   return id;
 }
@@ -126,6 +128,7 @@ function finalize(task: TaskRow, attempt: Attempt, intent: Intent, committed?: V
       .run(JSON.stringify(proof), attempt.id);
     const checkpoint = readCheckpoint(taskId);
     if (!intent.continueNext) {
+      recordBotReceipt(projections.botRunId, checkpoint);
       const seq = append({ ...receipt, checkpoint, receiptSummary: receiptSummary(checkpoint) });
       db.db.prepare("UPDATE task_attempts SET receipt_seq = ? WHERE id = ?").run(seq, attempt.id);
     }

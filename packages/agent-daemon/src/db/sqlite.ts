@@ -178,6 +178,18 @@ interface FollowUpRow {
   created_at: number;
 }
 
+// The first page and history pruning use the same definition of unresolved work.
+const BOT_RUN_PRIORITY = `CASE
+  WHEN status IN ('waiting_input','waiting_approval') THEN 0
+  WHEN status IN ('running','queued') THEN 1
+  WHEN status='completed' AND EXISTS (
+    SELECT 1 FROM bot_run_receipts r
+    JOIN task_checkpoints c ON c.attempt_id=r.attempt_id
+    JOIN tasks t ON t.id=c.task_id AND t.round=c.round
+    WHERE r.run_id=bot_runs.id AND r.decision IS NULL AND t.status='completed'
+      AND t.id=bot_runs.task_id AND t.bot_id=bot_runs.bot_id
+  ) THEN 2 ELSE 3 END`;
+
 export class DaemonDatabase {
   public db: Database.Database;
 
@@ -705,6 +717,16 @@ export class DaemonDatabase {
         ON bot_runs(automation_id, scheduled_key) WHERE scheduled_key IS NOT NULL;
       CREATE UNIQUE INDEX IF NOT EXISTS idx_bot_runs_delivery
         ON bot_runs(automation_id, delivery_id) WHERE delivery_id IS NOT NULL;
+
+      CREATE TABLE IF NOT EXISTS bot_run_receipts (
+        id INTEGER PRIMARY KEY,
+        run_id TEXT NOT NULL REFERENCES bot_runs(id) ON DELETE CASCADE,
+        attempt_id TEXT NOT NULL UNIQUE,
+        checkpoint TEXT NOT NULL,
+        decision TEXT CHECK(decision IN ('accepted', 'returned')),
+        decided_at INTEGER
+      );
+      CREATE INDEX IF NOT EXISTS idx_bot_run_receipts_run ON bot_run_receipts(run_id, id DESC);
 
       CREATE TABLE IF NOT EXISTS bot_webhook_deliveries (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -2663,7 +2685,7 @@ export class DaemonDatabase {
     return this.db.prepare("SELECT * FROM bot_runs WHERE automation_id = ? AND delivery_id = ?").get(automationId, deliveryId) as BotRunRow | undefined;
   }
 
-  public listBotRuns(params: { botId?: string; automationId?: string; limit?: number; offset?: number } = {}): { runs: BotRunRow[]; total: number } {
+  public listBotRuns(params: { botId?: string; automationId?: string; limit?: number; offset?: number; prioritizeOpen?: boolean } = {}): { runs: BotRunRow[]; total: number } {
     const where: string[] = [];
     const args: unknown[] = [];
     if (params.botId) { where.push("bot_id = ?"); args.push(params.botId); }
@@ -2672,7 +2694,8 @@ export class DaemonDatabase {
     const limit = Math.min(200, Math.max(1, params.limit ?? 50));
     const offset = Math.max(0, params.offset ?? 0);
     const total = (this.db.prepare(`SELECT COUNT(*) as n FROM bot_runs ${clause}`).get(...args) as { n: number }).n;
-    const runs = this.db.prepare(`SELECT * FROM bot_runs ${clause} ORDER BY created_at DESC LIMIT ? OFFSET ?`).all(...args, limit, offset) as BotRunRow[];
+    const priority = params.prioritizeOpen ? BOT_RUN_PRIORITY + ", " : "";
+    const runs = this.db.prepare(`SELECT * FROM bot_runs ${clause} ORDER BY ${priority}created_at DESC, id DESC LIMIT ? OFFSET ?`).all(...args, limit, offset) as BotRunRow[];
     return { runs, total };
   }
 
@@ -2749,7 +2772,7 @@ export class DaemonDatabase {
   }
 
   public pruneBotRuns(automationId: string, keep = 200) {
-    this.db.prepare(`DELETE FROM bot_runs WHERE automation_id = ? AND id IN (
+    this.db.prepare(`DELETE FROM bot_runs WHERE automation_id = ? AND (${BOT_RUN_PRIORITY})=3 AND id IN (
       SELECT id FROM bot_runs WHERE automation_id = ? ORDER BY created_at DESC LIMIT -1 OFFSET ?
     )`).run(automationId, automationId, keep);
   }
