@@ -57,10 +57,10 @@ function sanitizeBranch(raw: string): string {
 }
 
 /** 工作树根目录：设置页配置优先，否则落在 git 公共目录下的 myagent-worktrees */
-export function worktreeRootOf(repoRoot: string): string {
+export function worktreeRootOf(repoRoot: string, commonDir?: string): string {
   const configured = engineSettings.get().worktrees.root.trim();
   if (configured) return path.resolve(configured);
-  const gitCommonDir = path.resolve(repoRoot, git(repoRoot, ["rev-parse", "--git-common-dir"]));
+  const gitCommonDir = commonDir ?? path.resolve(repoRoot, git(repoRoot, ["rev-parse", "--git-common-dir"]));
   return path.join(gitCommonDir, "myagent-worktrees");
 }
 
@@ -84,19 +84,27 @@ function linkIgnoredNodeModules(repoRoot: string, worktreePath: string): void {
       // 忽略不可读目录
     }
   }
-  for (const rel of candidates) {
-    const src = path.join(repoRoot, rel);
+  const present = candidates.filter(rel => {
     const dst = path.join(worktreePath, rel);
-    if (!fs.existsSync(src) || fs.existsSync(dst)) continue;
-    if (!fs.existsSync(path.dirname(dst))) continue;
+    return fs.existsSync(path.join(repoRoot, rel)) && !fs.existsSync(dst) && fs.existsSync(path.dirname(dst));
+  }).map(rel => rel.split(path.sep).join("/"));
+  if (!present.length) return;
+
+  // NUL framing keeps spaces and newlines literal. Only link paths present in both lists.
+  let ignored: Set<string>;
+  try {
+    const matched = execFileSync("git", ["check-ignore", "-z", "--stdin"], {
+      cwd: repoRoot, input: present.join("\0") + "\0", encoding: "utf8",
+      timeout: 5_000, stdio: ["pipe", "pipe", "ignore"]
+    });
+    ignored = new Set(matched.split("\0"));
+  } catch {
+    return; // Git also exits non-zero if none of the candidates are ignored.
+  }
+  for (const rel of present) {
+    if (!ignored.has(rel)) continue;
     try {
-      // 仅当 .gitignore 明确忽略该路径时才软链，防止被 git add -A 提交
-      execFileSync("git", ["check-ignore", "-q", rel], {
-        cwd: repoRoot,
-        stdio: ["ignore", "ignore", "ignore"],
-        timeout: 5_000
-      });
-      fs.symlinkSync(src, dst, "dir");
+      fs.symlinkSync(path.join(repoRoot, rel), path.join(worktreePath, rel), "dir");
     } catch {
       // 非忽略目录或软链失败时静默跳过
     }
@@ -126,20 +134,27 @@ export function createWorktree(workspacePath: string, taskId: string, pin?: Pinn
   if (!fs.existsSync(workspacePath)) {
     throw new Error(`项目目录不存在: ${workspacePath}`);
   }
-  if (!isGitRepo(workspacePath)) {
+  // --revs-only omits HEAD on a new branch. The common directory may be relative
+  // to the supplied workspace, which can be below a linked worktree's root.
+  let metadata: string[];
+  try {
+    metadata = git(workspacePath, [
+      "rev-parse", "--is-inside-work-tree", "--show-toplevel", "--git-common-dir", "--revs-only", "HEAD"
+    ]).split(/\r?\n/);
+  } catch {
     throw new Error("该项目不是 Git 仓库，无法使用工作树隔离。请切换为「本地目录」模式，或先 git init 并提交一次。");
   }
-  const repoRoot = git(workspacePath, ["rev-parse", "--show-toplevel"]);
-  const pinned = pin && verifyProjectCommit(repoRoot, pin);
-  let baseRef: string;
-  try {
-    baseRef = pinned ?? git(repoRoot, ["rev-parse", "HEAD"]);
-  } catch {
+  const [inside, repoRoot, common, head] = metadata;
+  if (inside !== "true" || !repoRoot || !common || metadata.length > 4 || (head && !/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(head))) {
+    throw new Error("无法确定 Git 仓库根目录或基线，请核对项目路径。");
+  }
+  const baseRef = pin ? verifyProjectCommit(repoRoot, pin) : head;
+  if (!baseRef) {
     throw new Error("Git 仓库还没有任何提交，无法创建工作树。请先完成一次初始提交。");
   }
 
-  // submodule / linked worktree 场景下 .git 是文件，用 git-common-dir 定位真实 git 目录
-  const worktreePath = path.join(worktreeRootOf(repoRoot), taskId);
+  const commonDir = path.resolve(fs.realpathSync(workspacePath), common);
+  const worktreePath = path.join(worktreeRootOf(repoRoot, commonDir), taskId);
   const branch = sanitizeBranch(engineSettings.get().git.branchTemplate.replace(/\{taskId\}/g, taskId));
 
   fs.mkdirSync(path.dirname(worktreePath), { recursive: true });
@@ -172,13 +187,21 @@ function requireBranch(info: WorktreeInfo) {
 /** Capture exactly the content being offered for manual review, without changing the user's index. */
 export function reviewWorktree(info: WorktreeInfo): WorktreeRevision {
   requireBranch(info);
-  const parent = git(info.worktreePath, ["rev-parse", "HEAD"]);
+  return withSnapshot(info, git(info.worktreePath, ["rev-parse", "HEAD"]), revision => revision);
+}
+
+function withSnapshot<T>(
+  info: WorktreeInfo,
+  parent: string,
+  use: (revision: WorktreeRevision, indexEnv: NodeJS.ProcessEnv) => T
+): T {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), "ocira-review-"));
   const env = { ...process.env, GIT_INDEX_FILE: path.join(temp, "index") };
   try {
     git(info.worktreePath, ["read-tree", parent], GIT_TIMEOUT_MS, env);
     git(info.worktreePath, ["add", "-A", ...paths], GIT_TIMEOUT_MS, env);
-    return { branch: info.branch, parent, tree: git(info.worktreePath, ["write-tree"], GIT_TIMEOUT_MS, env) };
+    const tree = git(info.worktreePath, ["write-tree"], GIT_TIMEOUT_MS, env);
+    return use({ branch: info.branch, parent, tree }, env);
   } finally {
     fs.rmSync(temp, { recursive: true, force: true });
   }
@@ -189,15 +212,34 @@ export function inspectWorktreeCommit(info: WorktreeInfo, revision: WorktreeRevi
   requireBranch(info);
   const { worktreePath, branch, baseRef } = info;
   const [commitSha, parents, tree, ...text] = git(worktreePath, ["show", "-s", "--format=%H%n%P%n%T%n%B", "HEAD"]).split("\n");
-  const originalTree = git(worktreePath, ["rev-parse", revision.parent + "^{tree}"]);
+  const originalTree = commitSha === revision.parent ? tree : git(worktreePath, ["rev-parse", revision.parent + "^{tree}"]);
   const matches = originalTree === revision.tree
     ? commitSha === revision.parent
     : parents === revision.parent && text.at(-1) === `Ocira-Operation: ${operationId}`;
-  if (branch !== revision.branch || !matches || tree !== revision.tree ||
-      git(worktreePath, ["status", "--porcelain", "--untracked-files=normal", ...paths])) {
-    throw new Error("工作树与已核验的结果不一致，请核对任务分支");
+  const mismatch = "工作树与已核验的结果不一致，请核对任务分支";
+  if (branch !== revision.branch || !matches || tree !== revision.tree) throw new Error(mismatch);
+
+  // Only a completely clean checkout at the original base has an empty cumulative diff.
+  // The summary historically includes paths excluded from the task's commit, so check all paths first.
+  const status = ["status", "--porcelain", "--untracked-files=normal"];
+  if (commitSha === baseRef && !git(worktreePath, status)) {
+    return { commitSha, hasChanges: false, changedFiles: 0, diffStat: "" };
   }
+  if (git(worktreePath, [...status, ...paths])) throw new Error(mismatch);
   return { ...summarizeDiff(worktreePath, baseRef), commitSha };
+}
+
+// Porcelain v2 includes the real index object IDs. Include individual untracked paths
+// and keep status read-only while the caller persists the intent.
+function checkoutState(info: WorktreeInfo, parent: string): string {
+  const state = git(info.worktreePath, [
+    "--no-optional-locks", "status", "--porcelain=v2", "--branch", "--no-ahead-behind",
+    "-z", "--untracked-files=all", ...paths
+  ]);
+  if (!state.startsWith(`# branch.oid ${parent}\0# branch.head ${info.branch}\0`)) {
+    throw new Error("分支已变化，请重新核对");
+  }
+  return state;
 }
 
 /** Persist the exact staged tree before Git can advance the branch. */
@@ -208,30 +250,39 @@ export function commitWorktreeChanges(info: WorktreeInfo, message: string, attem
 }): WorktreeCommitResult & { commitSha?: string } {
   requireBranch(info);
   const { worktreePath, branch, baseRef } = info;
-  const parent = git(worktreePath, ["rev-parse", "HEAD"]);
+  const [parent, previousTree] = git(worktreePath, ["rev-parse", "HEAD", "HEAD^{tree}"]).split(/\r?\n/);
   if (attempt?.reviewed && (parent !== attempt.reviewed.parent || branch !== attempt.reviewed.branch)) {
     throw new Error("分支已变化，请重新核对");
   }
-  // Capture the input without staging in the real index. The intent must be durable before Git mutates it.
-  const snapshot = attempt ? reviewWorktree(info) : undefined;
-  if (snapshot && (snapshot.parent !== parent || (attempt?.reviewed && snapshot.tree !== attempt.reviewed.tree))) {
-    throw new Error("内容已变化，请重新核对");
+  const prepared = attempt && withSnapshot(info, parent, (snapshot, indexEnv) => {
+    if (attempt.reviewed && snapshot.tree !== attempt.reviewed.tree) throw new Error("内容已变化，请重新核对");
+    const willCommit = snapshot.tree !== previousTree;
+    const before = willCommit ? checkoutState(info, parent) : undefined;
+    const operationId = attempt.prepare(snapshot, willCommit);
+    // Status detects changes to the index and new paths. Compare the files against the
+    // temporary index too, since editing an already modified file can leave status unchanged.
+    if (willCommit && (checkoutState(info, parent) !== before ||
+        git(worktreePath, ["diff", "--name-only", "-z", ...paths], GIT_TIMEOUT_MS, indexEnv))) {
+      throw new Error("内容已变化，请重新核对");
+    }
+    return { snapshot, operationId };
+  });
+  if (prepared && prepared.snapshot.tree === previousTree) {
+    return inspectWorktreeCommit(info, prepared.snapshot, prepared.operationId);
   }
-  const previousTree = git(worktreePath, ["rev-parse", "HEAD^{tree}"]);
-  const operationId = snapshot && attempt ? attempt.prepare(snapshot, snapshot.tree !== previousTree) : undefined;
-  if (git(worktreePath, ["status", "--porcelain", ...paths])) git(worktreePath, ["add", "-A", ...paths]);
+  if (prepared || git(worktreePath, ["status", "--porcelain", ...paths])) git(worktreePath, ["add", "-A", ...paths]);
   const tree = git(worktreePath, ["write-tree"]);
-  if (snapshot && tree !== snapshot.tree) throw new Error("暂存内容已变化，请重新核对");
+  if (prepared && tree !== prepared.snapshot.tree) throw new Error("暂存内容已变化，请重新核对");
   const revision = { branch, parent, tree };
   if (tree !== previousTree) {
     requireBranch(info);
     if (parent !== git(worktreePath, ["rev-parse", "HEAD"]) || tree !== git(worktreePath, ["write-tree"])) {
       throw new Error("工作树在提交前发生变化");
     }
-    const trailer = attempt ? ["-m", `Ocira-Attempt: ${attempt.id}\nOcira-Operation: ${operationId}`] : [];
+    const trailer = attempt && prepared ? ["-m", `Ocira-Attempt: ${attempt.id}\nOcira-Operation: ${prepared.operationId}`] : [];
     git(worktreePath, ["commit", "-m", message, ...trailer, "--no-verify"]);
   }
-  return attempt ? inspectWorktreeCommit(info, revision, operationId ?? attempt.id) : summarizeDiff(worktreePath, baseRef);
+  return prepared ? inspectWorktreeCommit(info, revision, prepared.operationId) : summarizeDiff(worktreePath, baseRef);
 }
 
 /** 工作树相对基线的完整 Diff（已提交 + 未提交），供变更面板展示 */
