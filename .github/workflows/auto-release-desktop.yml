@@ -60,7 +60,4 @@ jobs:
             exit 0
           fi
           git commit -m "chore(release): v${VERSION} [auto]"
-          git push origin HEAD:main
-          git tag "v${VERSION}"
-          git push origin "v${VERSION}"
-          echo "Tagged v${VERSION} — release-desktop.yml will build & publish."
+          node scripts/push-desktop-version.mjs "$VERSION"
