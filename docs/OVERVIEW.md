@@ -371,9 +371,11 @@ verification: [类型检查通过, 关键交互已验证, 无控制台错误]
 
 | 工作流 | 触发 | 职责 |
 | :--- | :--- | :--- |
-| `auto-release-desktop.yml` | main 上 `apps/desktop/**` 或 `packages/protocol-sdk/**` 变更 | 四处版本号 patch bump → 提交回 main → 打 `v*` tag（PAT 推送，防循环） |
-| `release-desktop.yml` | `v*` tag | macOS universal `.dmg` + Windows NSIS `-setup.exe` 矩阵构建（Bun 单文件 sidecar，串行以避免 updater manifest 互相覆盖） |
+| `auto-release-desktop.yml` | main 上桌面端、协议 SDK 或引擎变更 | 更新四处补丁版本号，用 PAT 原子推送版本提交和标签。提交消息含 `chore(release):` 时跳过自动升版 |
+| `release-desktop.yml` | `v*` 标签 | 每个版本串行构建 macOS universal `.dmg` 和 Windows NSIS `-setup.exe`，以便合并更新清单。不同版本可以并行构建，发布步骤跨版本排队 |
 | `deploy.yml` | main 推送（忽略 docs / 桌面 / iOS / CLI / 引擎） | runner 上构建 → rsync 产物到服务器 → 重启 systemd（服务器不参与构建） |
+
+桌面端通过 `releases/latest/download/latest.json` 获取更新。两端构建成功后，发布任务逐页检查正式版，按 `v主版本.次版本.补丁版本` 的数字大小比较。若较旧版本晚完成，仍会发布供直接下载，并保留较高版本的 Latest 标记。重跑任务不会修改已经公开的版本。手动触发时应选择对应的正式版标签。可在仓库根目录运行 `node --test scripts/diagnostics/desktop-release-publish.test.mjs` 离线验证，无需 GitHub 凭据。
 
 ---
 
