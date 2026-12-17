@@ -14,6 +14,59 @@ const FALLBACK_EXCLUDED = new Set([...EXCLUDED, ".cache", ".next", ".venv", "ven
 
 type Snapshot = { ok: true; digest: string; fileCount: number } | { ok: false; reason: string };
 
+async function gitFiles(root: string, signal?: AbortSignal): Promise<string | undefined> {
+  try {
+    // Without --full-name Git limits the listing to this directory and returns paths relative to it.
+    const { stdout } = await exec("git", ["-C", root, "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--"], {
+      signal, timeout: 20_000, maxBuffer: 16 * 1024 * 1024, windowsHide: true
+    });
+    return stdout;
+  } catch (error) {
+    signal?.throwIfAborted();
+    const code = (error as { code?: string | number }).code;
+    if (code === "ENOENT") return;
+    if (code !== 128) throw error;
+    // Probe only on failure. A broken index in a repository must not silently change the file set.
+    try {
+      await exec("git", ["-C", root, "rev-parse", "--show-toplevel"], { signal, timeout: 10_000, windowsHide: true });
+    } catch {
+      signal?.throwIfAborted();
+      return;
+    }
+    throw error;
+  }
+}
+
+async function lstatIfPresent(file: string) {
+  try { return await fs.lstat(file); } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+}
+
+// The index may still contain paths under a directory replaced by a file or link.
+// Inspect each parent once per snapshot, from the root down, before visiting a child.
+function entryResolver(root: string, signal?: AbortSignal) {
+  const parents = new Map<string, Promise<string | undefined>>();
+  async function blockingParent(dir: string): Promise<string | undefined> {
+    if (dir === root) return;
+    const pending = parents.get(dir);
+    if (pending) return pending;
+    const inspect = async () => {
+      const parent = path.dirname(dir);
+      if (parent === dir) throw new Error("文件路径越出工作区");
+      const blocked = await blockingParent(parent);
+      if (blocked) return blocked;
+      signal?.throwIfAborted();
+      const stat = await lstatIfPresent(dir);
+      return stat?.isDirectory() && !stat.isSymbolicLink() ? undefined : dir;
+    };
+    const result = inspect();
+    parents.set(dir, result);
+    return result;
+  }
+  return async (file: string) => (await blockingParent(path.dirname(file))) ?? file;
+}
+
 /**
  * Hash effective on-disk contents, not git status/HEAD. This distinguishes this
  * round's work from changes that were already present or committed earlier.
@@ -40,17 +93,10 @@ export async function snapshotWorkspace(roots: string[], signal?: AbortSignal): 
       signal?.throwIfAborted();
       const rootStat = await fs.stat(root);
       if (!rootStat.isDirectory()) throw new Error("工作区不是目录");
-      let repo: string | undefined;
-      try {
-        repo = (await exec("git", ["-C", root, "rev-parse", "--show-toplevel"], { signal, timeout: 10_000, maxBuffer: 1024 * 1024 })).stdout.trim();
-      } catch {
-        signal?.throwIfAborted();
-        // Not a repository (or Git unavailable): use bounded traversal instead.
-      }
+      const listed = await gitFiles(root, signal);
       let files: string[];
-      if (repo) {
-        const listed = (await exec("git", ["-C", root, "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--full-name"], { signal, timeout: 20_000, maxBuffer: 16 * 1024 * 1024 })).stdout;
-        files = [...new Set(listed.split("\0").filter(Boolean).map((f) => path.resolve(repo!, f)))].filter((f) => {
+      if (listed !== undefined) {
+        files = [...new Set(listed.split("\0").filter(Boolean).map((f) => path.resolve(root, f)))].filter((f) => {
           const rel = path.relative(root, f);
           return rel !== "" && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel) && !rel.split(path.sep).some((p) => EXCLUDED.has(p));
         });
@@ -69,23 +115,20 @@ export async function snapshotWorkspace(roots: string[], signal?: AbortSignal): 
         await walk(root);
       }
       hash.update(JSON.stringify(["root", root]));
-      count += files.length;
-      if (count > MAX_FILES) throw new Error("文件数量超过核验上限");
+      if (count + files.length > MAX_FILES) throw new Error("文件数量超过核验上限");
       // Parallelize *reads*, never the order of the aggregate hash. File contents
       // are still hashed on both passes even when length and mtime are identical.
       // Eight reusable buffers, eight open handles at most, no full-file buffering.
-      files.sort();
-      const records = new Array<string>(files.length);
+      const resolveEntry = entryResolver(root, signal);
+      const records = new Map<string, string | undefined>();
       let cursor = 0;
       let failure: { cause: unknown } | undefined;
-      async function readEntry(file: string, buffer: Buffer): Promise<string> {
+      async function readEntry(file: string, buffer: Buffer): Promise<string | undefined> {
         signal?.throwIfAborted();
         const relative = path.relative(root, file);
-        let stat;
-        try { stat = await fs.lstat(file); } catch (error) {
-          if ((error as NodeJS.ErrnoException).code === "ENOENT") return JSON.stringify([relative, "missing"]);
-          throw error;
-        }
+        const stat = await lstatIfPresent(file);
+        // Staging a prior deletion or a file-to-directory replacement must not change the digest.
+        if (!stat || stat.isDirectory()) return;
         if (stat.isSymbolicLink()) return JSON.stringify([relative, "link", await fs.readlink(file)]);
         if (!stat.isFile()) return JSON.stringify([relative, "other", stat.mode]);
         bytes += stat.size;
@@ -109,14 +152,23 @@ export async function snapshotWorkspace(roots: string[], signal?: AbortSignal): 
       await Promise.all(Array.from({ length: Math.min(files.length, HASH_CONCURRENCY) }, async () => {
         const buffer = Buffer.allocUnsafe(64 * 1024);
         while (!failure && cursor < files.length) {
-          const index = cursor++;
-          try { records[index] = await readEntry(files[index], buffer); }
-          catch (cause) { failure ??= { cause }; }
+          const candidate = files[cursor++];
+          try {
+            const file = await resolveEntry(candidate);
+            if (records.has(file)) continue;
+            records.set(file, undefined); // Reserve a shared parent before awaiting its read.
+            records.set(file, await readEntry(file, buffer));
+          } catch (cause) { failure ??= { cause }; }
         }
       }));
       // Wait for all handles to close, including on cancellation or a size limit.
       if (failure) throw failure.cause;
-      for (const record of records) hash.update(record);
+      for (const file of [...records.keys()].sort()) {
+        const record = records.get(file);
+        if (record === undefined) continue;
+        hash.update(record);
+        count++;
+      }
     }
     signal?.throwIfAborted();
     return { ok: true, digest: hash.digest("hex"), fileCount: count };
