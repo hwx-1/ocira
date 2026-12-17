@@ -60,11 +60,17 @@
 
 ## 离线复现
 
-在仓库根目录安装锁定依赖后使用 Node 24：
+在仓库根目录安装锁定依赖后，用 Node 24 运行下面的命令。
 
 ```sh
-node scripts/diagnostics/task-performance.mjs --snapshots
+node scripts/diagnostics/task-performance.mjs --outcomes --snapshots
 node scripts/diagnostics/workspace-snapshot.mjs
 ```
 
-脚本使用临时项目、固定模型等待和模拟工具，不发送真实模型请求。
+调度基准直接加载工作区的协议 SDK 源码，使用临时项目、固定模型等待和模拟工具，不发送真实模型请求。默认运行 7 个成功场景，逐一核对模型调用次数、终态回调和工具回执。编辑场景还要核对磁盘内容。
+
+加上 `--outcomes` 后会再跑两个对照。需要澄清时，回调应为 `waiting_input`，文件写入次数为 0。模拟写入成功后，模型在没有结束标志的情况下断流，回调应为 `failed`，只有 1 次写入和 1 条对应的工具回执。该行的失败状态是预期结果。若执行器行为偏离预期，脚本会以非零状态退出。
+
+每个场景输出一行 JSON。`calls` 为模拟模型调用次数，`ms` 为各事件距起点的毫秒数，`outcome` 为编排器回调状态，`completedTools` 为完成的工具回执数，`writes` 为样例文件实际写入次数。这些断言只覆盖本地编排器。跨进程重启和 SQLite 落盘需另跑引擎测试。
+
+`--snapshots` 另测 1,000、5,000 和 10,000 个文件，分别输出 5 次耗时和中位数。`workspace-snapshot.mjs` 用当前提交的本地副本核对 5 次指纹一致性。
