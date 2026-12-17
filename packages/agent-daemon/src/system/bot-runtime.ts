@@ -43,6 +43,8 @@ export interface BotRuntimeHooks {
   webhookStatus?: () => BotWebhookStatus;
 }
 
+export class DuplicateWebhookDelivery extends Error {}
+
 export interface TriggerBotRunInput {
   automationId: string;
   source: BotTriggerType;
@@ -348,7 +350,17 @@ export class BotRuntime {
         projectPath: automation.project_path || bot.project_path,
         prompt: input.prompt || automation.prompt
       });
-      if (check && !result.duplicated) daemonDb.db.prepare(
+      if (result.duplicated) return result;
+      // The run insertion holds the write lock. Reserve the delivery and its original run
+      // together, before any external dispatch. A conflicting receipt rolls back this run.
+      if (input.source === "webhook" && deliveryId) {
+        const existing = daemonDb.getBotWebhookReceipt(automation.id, deliveryId, input.requestHash);
+        if (existing || !daemonDb.recordBotWebhookDelivery({
+          automationId: automation.id, deliveryId, requestHash: input.requestHash,
+          runId: result.run.id, status: check ? "github-check" : "received"
+        })) throw new DuplicateWebhookDelivery("投递记录已存在");
+      }
+      if (check) daemonDb.db.prepare(
         "INSERT INTO github_check_sources (run_id, automation_id, source) VALUES (?, ?, ?)"
       ).run(result.run.id, automation.id, JSON.stringify(check));
       return result;

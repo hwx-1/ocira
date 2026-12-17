@@ -2771,15 +2771,15 @@ export class DaemonDatabase {
     })();
   }
 
-  /** Webhook 签名原文幂等：即使调用方更换 delivery ID，同一请求在时间窗内也只能派发一次。 */
-  public findBotWebhookRequest(automationId: string, requestHash: string): { run_id: string | null; status: string } | undefined {
-    return this.db.prepare(`SELECT run_id, status FROM bot_webhook_deliveries
-      WHERE automation_id = ? AND request_hash = ? ORDER BY id DESC LIMIT 1`).get(automationId, requestHash) as { run_id: string | null; status: string } | undefined;
-  }
-
-  public updateBotWebhookDeliveryRun(automationId: string, requestHash: string, runId: string): void {
-    this.db.prepare(`UPDATE bot_webhook_deliveries SET run_id = ?
-      WHERE automation_id = ? AND request_hash = ?`).run(runId, automationId, requestHash);
+  /** Read the original delivery ID as well, so pre-upgrade receipts can be linked to their run. */
+  public getBotWebhookReceipt(automationId: string, deliveryId: string, requestHash?: string | null) {
+    const query = "SELECT delivery_id, run_id, status FROM bot_webhook_deliveries WHERE automation_id = ?";
+    if (requestHash) {
+      const byHash = this.db.prepare(query + " AND request_hash = ? ORDER BY id DESC LIMIT 1")
+        .get(automationId, requestHash) as BotWebhookReceipt | undefined;
+      if (byHash) return byHash;
+    }
+    return this.db.prepare(query + " AND delivery_id = ?").get(automationId, deliveryId) as BotWebhookReceipt | undefined;
   }
 
   public pruneBotRuns(automationId: string, keep = 200) {
@@ -3865,6 +3865,12 @@ export interface BotAutomationRow {
   require_signature: number;
   created_at: number;
   updated_at: number;
+}
+
+interface BotWebhookReceipt {
+  delivery_id: string;
+  run_id: string | null;
+  status: string;
 }
 
 export interface BotRunRow {
