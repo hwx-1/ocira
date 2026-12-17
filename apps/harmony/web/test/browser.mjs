@@ -145,6 +145,7 @@ test("tab drafts, usage sheet, memories, project groups, cloud detail, history a
   const page = await launch(t, {
     loggedIn: true,
     api: {
+      "/v1/chat/memories": { memories: [], memoryEnabled: false, memoryAutoGenerate: false, memoryRevision: "0" },
       "/v1/history/tasks": { tasks: [task] },
       "/v1/history/tasks/d/t": { task, rounds: [], followUps: [], approvals: [] }
     }

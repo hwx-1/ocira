@@ -185,6 +185,26 @@ describe("通用 Webhook HTTP", () => {
     db.updateBotAutomation("auto_hook_http", { webhookFilter: {} });
   });
 
+  it("不同签名时间的原文可重投，内容改变不能借已登记或别名编号复用回执", async () => {
+    const delivery = "bound-content";
+    const timestamp = String(Date.now() - 2000);
+    const body = JSON.stringify({ text: "test request A" });
+    const first = await post(body, { delivery, timestamp });
+    expect(first.status).toBe(202);
+    const count = dispatched.length;
+    const again = await post(body, { delivery });
+    expect(again.json).toMatchObject({ duplicate: true, runId: first.json.runId });
+    const alias = await post(body, { delivery: "alias-id", timestamp });
+    expect(alias.json.runId).toBe(first.json.runId);
+    for (const id of [delivery, "alias-id"]) {
+      const result = await post('{"text":"test request B"}', { delivery: id });
+      expect(result.status).toBe(409);
+      expect(result.json.runId).toBeNull();
+    }
+    expect(dispatched).toHaveLength(count);
+    db.updateBotRun(first.json.runId!, { status: "completed" });
+  });
+
   it("停用后旧 URL 返回 401，超大请求返回 413", async () => {
     const large = JSON.stringify({ data: "x".repeat(256 * 1024) });
     const tooLarge = await post(large, { delivery: "large-1" });
@@ -329,6 +349,14 @@ describe("GitHub PR 检查事件", () => {
     expect(() => runtime.trigger({ automationId: target, source: "manual" })).toThrow();
     db.updateBotRun(run.id, { status: "failed" });
     expect(() => runtime.retry(run.id)).toThrow();
+  });
+
+  it("原生投递号绑定已签名内容，PR 相同也不能掩盖冲突", async () => {
+    const first = await deliver();
+    expect(first.httpStatus).toBe(202);
+    const changed = await deliver({ ...event, check_run: { ...check, id: 3030 } });
+    expect(changed).toMatchObject({ httpStatus: 409, runId: null });
+    expect(dispatched).toHaveLength(1);
   });
 
   it("签名模式互不替代，不能通过取消签名要求绕开", async () => {

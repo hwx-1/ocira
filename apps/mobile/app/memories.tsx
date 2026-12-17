@@ -6,7 +6,7 @@ import { Brain, RefreshCw, Trash2 } from "lucide-react-native";
 import { CircleButton, TopBar } from "@/components/ChatChrome";
 import { Banner, Button, EmptyState, PressableScale, Screen, Sheet, Toggle } from "@/components/ui";
 import { formatRelativeTime } from "@/lib/format";
-import type { ChatMemoryItem } from "@/lib/types";
+import type { ChatMemoryItem, ChatMemoryPreferences } from "@/lib/types";
 import { useSession } from "@/state/session";
 import { useTheme } from "@/theme/ThemeProvider";
 import { pressScale, spacing, typeScale } from "@/theme/tokens";
@@ -14,12 +14,21 @@ import { pressScale, spacing, typeScale } from "@/theme/tokens";
 type Deletion = { kind: "one"; memory: ChatMemoryItem } | { kind: "all" };
 
 export default function MemoriesScreen() {
+  const { api, session } = useSession();
+  const owner = session?.user.id;
+  if (!owner) return null;
+  return <AccountMemories key={api.getServerUrl() + ":" + owner} owner={owner} />;
+}
+
+function AccountMemories({ owner }: { owner: string }) {
   const router = useRouter();
   const insets = useSafeAreaInsets();
   const { theme } = useTheme();
   const { api } = useSession();
   const [memories, setMemories] = useState<ChatMemoryItem[]>([]);
-  const [enabled, setEnabled] = useState<boolean | null>(null);
+  const [preferences, setPreferences] = useState<ChatMemoryPreferences | null>(null);
+  const enabled = preferences?.memoryEnabled ?? null;
+  const automatic = preferences?.memoryAutoGenerate === true;
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -31,13 +40,13 @@ export default function MemoriesScreen() {
   // Read and write requests are serialized so an old refresh cannot put a
   // removed memory back on screen or undo a recently changed preference.
   const load = useCallback(async () => {
-    if (pending.current) return;
+    if (pending.current || api.getSession()?.user.id !== owner) return;
     pending.current = true;
     setLoading(true);
     try {
       const result = await api.fetchMemories();
       setMemories(result.memories);
-      setEnabled(result.memoryEnabled);
+      setPreferences(result.preferences);
       setError(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -45,23 +54,27 @@ export default function MemoriesScreen() {
       pending.current = false;
       setLoading(false);
     }
-  }, [api]);
+  }, [api, owner]);
 
   useEffect(() => {
     void load();
   }, [load]);
 
-  const toggle = async (next: boolean) => {
-    if (pending.current || enabled === null) return;
+  const toggle = async (useMemory: boolean, learn: boolean) => {
+    if (pending.current || !preferences || api.getSession()?.user.id !== owner) return;
     pending.current = true;
     setBusy(true);
     setError(null);
-    setEnabled(next);
     try {
-      setEnabled(await api.setMemoryEnabled(next));
+      setPreferences(await api.updateMemoryPreferences({
+        memoryEnabled: useMemory,
+        memoryAutoGenerate: useMemory && learn,
+        memoryRevision: preferences.memoryRevision
+      }));
     } catch (err) {
-      setEnabled(enabled);
-      setError(err instanceof Error ? err.message : String(err));
+      setPreferences(null);
+      setMemories([]);
+      setError(err instanceof Error ? err.message : "未能确认最新设置，请刷新后重试。");
     } finally {
       pending.current = false;
       setBusy(false);
@@ -82,7 +95,7 @@ export default function MemoriesScreen() {
   };
 
   const submitDelete = async () => {
-    if (!confirming || !target || pending.current) return;
+    if (!confirming || !target || pending.current || api.getSession()?.user.id !== owner) return;
     pending.current = true;
     setBusy(true);
     setError(null);
@@ -96,6 +109,9 @@ export default function MemoriesScreen() {
         setMemories([]);
       }
       setConfirming(false);
+      setPreferences(null);
+      pending.current = false;
+      await load();
     } catch (err) {
       setDeleteError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -132,12 +148,23 @@ export default function MemoriesScreen() {
               <>
                 <View style={styles.switchRow}>
                   <View style={styles.flex}>
-                    <Text style={[styles.switchLabel, { color: theme.text }]}>自动记忆</Text>
+                    <Text style={[styles.switchLabel, { color: theme.text }]}>使用云端记忆</Text>
                     <Text style={[styles.hint, { color: theme.textSecondary }]}>
-                      {enabled ? "云端会提炼你的偏好，用于后续对话。" : "不再提炼或使用偏好，已有记忆仍会保留。"}
+                      网页和手机共用，不同步桌面本地记忆。关闭会停用自动记忆，但保留已有记录。
                     </Text>
                   </View>
-                  <Toggle accessibilityLabel="自动记忆" value={enabled} disabled={blocked} onValueChange={(next) => void toggle(next)} />
+                  <Toggle accessibilityLabel="使用云端记忆" value={enabled} disabled={blocked}
+                    onValueChange={(next) => void toggle(next, false)} />
+                </View>
+                <View style={styles.switchRow}>
+                  <View style={styles.flex}>
+                    <Text style={[styles.switchLabel, { color: theme.text }]}>自动记忆</Text>
+                    <Text style={[styles.hint, { color: theme.textSecondary }]}>
+                      只从成功完成的纯文字云端对话中识别“我偏好简短回答”等长期偏好，不扫描历史。
+                    </Text>
+                  </View>
+                  <Toggle accessibilityLabel="自动记忆" value={automatic} disabled={blocked || !enabled}
+                    onValueChange={(next) => void toggle(true, next)} />
                 </View>
                 {memories.length > 0 ? (
                   <View style={styles.listHeader}>
@@ -158,14 +185,14 @@ export default function MemoriesScreen() {
             ) : null}
           </View>
         }
-        renderItem={({ item }) => (
+        renderItem={({ item, index }) => (
           <View style={styles.memoryRow}>
             <View style={styles.flex}>
               <Text selectable style={[typeScale.body, { color: theme.text }]}>{item.content}</Text>
               <Text style={[styles.memoryMeta, { color: theme.textSecondary }]}>{formatRelativeTime(item.createdAt)}</Text>
             </View>
             <PressableScale
-              accessibilityLabel={`删除记忆：${item.content}`}
+              accessibilityLabel={`删除第 ${index + 1} 条记忆`}
               disabled={blocked}
               onPress={() => confirm({ kind: "one", memory: item })}
               scaleTo={pressScale.strong}
@@ -179,7 +206,7 @@ export default function MemoriesScreen() {
           loading ? <ActivityIndicator style={styles.loading} color={theme.textSecondary} /> : enabled === null ? (
             <Button label="重新加载" variant="ghost" onPress={() => void load()} />
           ) : (
-            <EmptyState icon={Brain} title="还没有记忆" subtitle={enabled ? "记下的偏好会出现在这里。" : "开启自动记忆后，新偏好会出现在这里。"} />
+            <EmptyState icon={Brain} title="还没有记忆" subtitle={automatic ? "记下的偏好会出现在这里。" : "开启自动记忆后，新偏好会出现在这里。"} />
           )
         }
       />
@@ -187,7 +214,7 @@ export default function MemoriesScreen() {
         <ScrollView contentContainerStyle={styles.sheet}>
           {target?.kind === "one" ? <Text style={[typeScale.body, { color: theme.text }]}>{target.memory.content}</Text> : null}
           <Text style={[typeScale.callout, { color: theme.textSecondary }]}>
-            {clearAll ? "所有已保存的记忆都将永久删除，" : "这条记忆将永久删除，"}对话历史不受影响。
+            {clearAll ? "所有已保存的记忆都将永久删除，" : "这条记忆将永久删除，"}对话历史不受影响。保留内容指纹以防止相同内容被自动记回。
           </Text>
           {deleteError ? <Banner text={deleteError} tone="red" /> : null}
           <View style={styles.actions}>

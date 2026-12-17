@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   buildSummonedSkillsPrompt,
+  requireSummonedSkillsPrompt,
   readLocalSkillByIdOrName,
   scanLocalSkills
 } from "./local-skills.js";
@@ -102,6 +103,23 @@ describe("scanLocalSkills 本机已安装 Skills 发现", () => {
     expect(built.missing).toEqual(["non-existent"]);
     expect(built.prompt).toContain("PROJECT_BODY_OVERRIDE");
     expect(built.prompt).toContain("/deploy-check");
+  });
+
+  it("显式要求必须完整满足，仅允许当前项目；不能借其它已登记项目或外链跨界", () => {
+    const options = { home: homeDir, myagentHome, workspacePath: projectDir, projectPaths: [path.join(tempDir, "other")] };
+    const skillFile = (root: string, name: string) => path.join(root, ".agents", "skills", name, "SKILL.md");
+    const skill = (name: string, size: number) => "---\nname: " + name + "\ndescription: fixture\n---\n" + "技".repeat(size);
+    write(skillFile(projectDir, "allowed"), skill("allowed", 6000));
+    write(skillFile(options.projectPaths[0], "forbidden"), skill("forbidden", 10));
+    expect(requireSummonedSkillsPrompt(["allowed"], options).prompt).toContain("技".repeat(6000));
+    expect(() => requireSummonedSkillsPrompt(["allowed", "forbidden"], options)).toThrow(/当前项目/);
+    fs.symlinkSync(path.dirname(skillFile(options.projectPaths[0], "forbidden")),
+      path.dirname(skillFile(projectDir, "linked")), process.platform === "win32" ? "junction" : "dir");
+    expect(() => requireSummonedSkillsPrompt(["forbidden"], options)).toThrow(/当前项目/);
+    write(skillFile(projectDir, "huge"), skill("huge", 28001));
+    expect(() => requireSummonedSkillsPrompt(["huge"], options)).toThrow(/28000/);
+    for (const name of ["one", "two"]) write(skillFile(projectDir, name), skill(name, 24500));
+    expect(() => requireSummonedSkillsPrompt(["one", "two"], options)).toThrow(/48000/);
   });
 
   it("支持 Bot 专属 skills 目录并以最高优先级排在列表前部", () => {

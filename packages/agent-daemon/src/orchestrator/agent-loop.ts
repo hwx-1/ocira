@@ -11,10 +11,12 @@ import {
   describeToolArgSelfRepairFailure,
   isToolCallFormatError
 } from "../model-pool/tool-arg-repair.js";
+import type { ContextSource } from "../model-pool/context-sources.js";
 import type { GroupHandoff } from "../model-pool/handoff-budget.js";
 import { classifyToolReceipt, toolTargetFromArgs, type ToolLedgerEntry } from "./dependency-handoff.js";
 import { isIntroOnlyOutput } from "./output-guards.js";
 import { StreamContinuationCapture } from "./stream-continuation.js";
+import { SELECT_TOOL_PROFILE } from "./tool-profile.js";
 
 /** 用户在客户端显式选择的模型（覆盖专家默认偏好）；strict=true 时故障不降级 */
 export interface TaskModelSelection {
@@ -39,10 +41,13 @@ export interface AgentLoopInput {
   systemPrompt: string;
   structuredHistory?: CoreMessage[];
   groupHandoff?: GroupHandoff;
+  contextSources?: readonly ContextSource[];
   modelSelection?: TaskModelSelection;
   expert: Pick<ExpertConfig, "id" | "modelPreference">;
   allowWrite: boolean;
   tools: Record<string, CoreTool>;
+  getStepTools?: () => Record<string, CoreTool>;
+  onSteering?: (updates: string[]) => void;
   node: {
     id: string;
     title: string;
@@ -73,6 +78,8 @@ const READ_ONLY_TOOLS = new Set<string>([
   ...expandExpertCapabilities(["read", "git"]),
   "fs.listDir",
   "plan.update",
+  "history.readRound",
+  SELECT_TOOL_PROFILE,
   "user.ask",
   "skill_host_read",
   "skill_host_readResource"
@@ -115,6 +122,7 @@ function describeToolCall(toolName: string, args: unknown): string {
   if (normalized.includes("listDir") || normalized.includes("list.dir")) {
     return shortTarget ? `浏览目录 ${shortTarget}` : "浏览目录";
   }
+  if (toolName === SELECT_TOOL_PROFILE) return "按需加载工具";
   if (normalized.includes("plan.update")) {
     return "更新执行计划";
   }
@@ -171,6 +179,7 @@ export async function runAgentLoop(input: AgentLoopInput): Promise<AgentLoopResu
     let stepStart = fullOutput.length;
     finishReason = undefined;
     const capture = new StreamContinuationCapture();
+    const stepTools = forceFinalSummary ? {} : input.getStepTools?.() ?? tools;
     const stream = modelPool.streamWithFallback({
       traceId: taskId,
       expertId: expert.id,
@@ -196,9 +205,11 @@ export async function runAgentLoop(input: AgentLoopInput): Promise<AgentLoopResu
       allowWrite: input.allowWrite,
       temperature: expert.modelPreference.temperature,
       system: systemPrompt,
+      contextSources: input.contextSources,
       ...(groupHandoff ? { groupHandoff } : {}),
       messages,
-      tools: forceFinalSummary ? {} : tools,
+      tools: stepTools,
+      getStepTools: forceFinalSummary ? undefined : input.getStepTools,
       maxSteps,
       contextManagedSteps: true,
       lastInputTokens,
@@ -384,7 +395,7 @@ export async function runAgentLoop(input: AgentLoopInput): Promise<AgentLoopResu
         // 已完成执行的工具结果继续留在上下文里（含结果），没拿到结果的补「未执行」——
         // 不能因为一个参数写错就丢掉前面已做的工作，否则模型会重放有副作用的操作。
         messages.push(...capture.closeUnfinishedStep(TOOL_CALL_NOT_EXECUTED_RESULT));
-        appendToolArgSelfRepairInstruction(messages, buildToolArgSelfRepairMessage({ error: err, tools }));
+        appendToolArgSelfRepairInstruction(messages, buildToolArgSelfRepairMessage({ error: err, tools: stepTools }));
         progress(`\n🔧 [自动纠错 ${toolArgSelfRepairs}/${MAX_TOOL_ARG_SELF_REPAIR_ROUNDS}] 模型自己把工具调用写错了（参数或工具名），已把错误与正确的参数结构回灌给它，由它修正后重试。\n`);
         continue;
       }
@@ -415,6 +426,7 @@ export async function runAgentLoop(input: AgentLoopInput): Promise<AgentLoopResu
       // 对标 Codex 实时纠偏（steer）：在工具步之间将用户新补充直接注入当前对话，保留全部已读与已改上下文。
       const steered = consumeSteeringMessages?.(taskId) ?? [];
       if (steered.length > 0) {
+        input.onSteering?.(steered);
         const steerText = steered.map((s) => s.trim()).filter(Boolean).join("\n");
         if (steerText) {
           messages.push({ role: "user", content: `【用户实时纠偏指令】请在保留已完成工作的前提下立即调整后续步骤：\n${steerText}` });

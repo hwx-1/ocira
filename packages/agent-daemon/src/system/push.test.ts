@@ -162,3 +162,28 @@ test("iOS and Android stay on Expo; Android receives the local channel ID; unreg
   assert.equal(manager.unregister("ios"), true);
   assert.equal(await manager.send("ios", message), false);
 });
+
+test("only a definitive temporary provider rejection can be retried; transport loss is ambiguous", async () => {
+  const manager = new PushManager(path.join(home, "provider-status.json"), {});
+  assert.equal(manager.register("fixture", { platform: "ios", token: expo }).registered, true);
+  post.mockRejectedValueOnce(new Error("response lost"));
+  assert.equal(await manager.submit("fixture", message), "unknown");
+  post.mockResolvedValueOnce(Response.json({ data: { status: "error", details: { error: "MessageRateExceeded" } } }));
+  assert.equal(await manager.submit("fixture", message), "transient");
+  post.mockResolvedValueOnce(Response.json({ data: { status: "error", details: { error: "DeviceNotRegistered" } } }));
+  assert.equal(await manager.submit("fixture", message), "cancelled");
+  assert.equal(await manager.submit("fixture", message), "cancelled");
+  assert.equal(post.mock.calls.length, 3);
+});
+
+test("revoking and re-registering the same token invalidates the original reminder destination", () => {
+  const manager = new PushManager(path.join(home, "registration-key.json"), {});
+  vi.spyOn(Date, "now").mockReturnValue(1000);
+  manager.register("fixture", { platform: "ios", token: expo });
+  const key = manager.registrationKey("fixture");
+  assert.ok(key);
+  manager.unregister("fixture");
+  assert.equal(manager.registrationKey("fixture"), undefined);
+  manager.register("fixture", { platform: "ios", token: expo });
+  assert.notDeepEqual(manager.registrationKey("fixture"), key);
+});

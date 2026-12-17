@@ -37,3 +37,20 @@ export function explicitMemoryFrom(raw: string): ExplicitMemory | undefined {
     content
   };
 }
+
+/** Screening for the on-device summary classifier, not permission to persist
+ * the original prose. The downstream classifier emits only allowlisted facts. */
+export function isSafeSummaryText(raw: string): boolean {
+  return isSafeSummarySource(raw) && durable.test(raw.normalize("NFKC").trim());
+}
+
+/** A host check may be useful even for a short task without a preference.
+ * This gate is not permission to extract user text as an enduring fact. */
+export function isSafeSummarySource(raw: string): boolean {
+  if (!raw || raw.length > 260 || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(raw)) return false;
+  const text = raw.normalize("NFKC").trim();
+  return text.length <= 260 && !prefix.test(text) && !temporary.test(text)
+    && !sensitive.test(text) && !unsafeAuthority.test(text) && !credentialLike.test(text)
+    && !correction.test(text) && !/[\x60"'“”‘’«»「」『』<>\[\]{}@/\\=|$;&#]/u.test(text)
+    && !/[。！？!?；;]/u.test(text.slice(0, -1)) && !/\.\s+\S/u.test(text);
+}

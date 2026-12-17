@@ -2,8 +2,10 @@ import type { CoreTool } from "ai";
 import { zodToJsonSchema } from "zod-to-json-schema";
 import { daemonDb } from "../db/sqlite.js";
 import { providerRegistry } from "./global.js";
+import { skillInScope } from "../skills/catalog.js";
 import { ContextSummaryError } from "../model-pool/context-compaction.js";
 import type { GroupHandoff } from "../model-pool/handoff-budget.js";
+import type { ContextSource } from "../model-pool/context-sources.js";
 import { prepareContextStep } from "../model-pool/step-budget.js";
 import type { SummaryScope } from "../model-pool/context-summary-cache.js";
 import type { RetryListener } from "../model-pool/model-retry.js";
@@ -14,6 +16,7 @@ export interface ProviderTaskRunnerParams {
   system: string;
   prompt: string;
   tools: Record<string, CoreTool>;
+  getStepTools?: () => Record<string, CoreTool>;
   temperature?: number;
   taskId: string;
   abortSignal?: AbortSignal;
@@ -28,6 +31,7 @@ export interface ProviderTaskRunnerParams {
   contextWindow?: number;
   /** Immutable sidecar; combine with the raw system against each live step. */
   groupHandoff?: GroupHandoff;
+  contextSources?: readonly ContextSource[];
   summaryScope?: SummaryScope;
   onCompactingChange?: (active: boolean) => void;
   onContextCompacted?: (estimatedTokens: number) => void;
@@ -49,7 +53,7 @@ export async function runProviderTask(params: ProviderTaskRunnerParams): Promise
   const seenCalls = new Set(messages.flatMap(m => m.toolCalls?.map(call => call.id) ?? []));
   let fullOutput = "";
   const maxSteps = params.maxSteps ?? 10;
-  const tools = Object.entries(params.tools).flatMap(([name, tool]): ProviderTool[] => {
+  const describeTools = (active: Record<string, CoreTool>) => Object.entries(active).flatMap(([name, tool]): ProviderTool[] => {
     try {
       const parameters = tool.parameters
         ? zodToJsonSchema(tool.parameters as never, { target: "openAi" }) as Record<string, unknown>
@@ -63,12 +67,15 @@ export async function runProviderTask(params: ProviderTaskRunnerParams): Promise
     }
   });
 
+  const fixedTools = params.getStepTools ? undefined : describeTools(params.tools);
   let lastInputTokens: number | undefined;
   let summaryIndex = 0;
   for (let step = 0; step < maxSteps; step++) {
     if (params.abortSignal?.aborted) throw new Error("任务已取消");
+    const activeTools = params.getStepTools?.() ?? params.tools;
+    const tools = fixedTools ?? describeTools(activeTools);
     const compacted = await prepareContextStep({
-      groupHandoff: params.groupHandoff, maxSystemChars: 200_000,
+      groupHandoff: params.groupHandoff, contextSources: params.contextSources, maxSystemChars: 200_000,
       summaryScope: params.summaryScope,
       system: params.system, toolsDescription: tools, messages, contextWindow: params.contextWindow, lastInputTokens,
       onCompactingChange: params.onCompactingChange,
@@ -184,12 +191,30 @@ export async function runProviderTask(params: ProviderTaskRunnerParams): Promise
     });
     for (const call of toolCalls) {
       params.abortSignal?.throwIfAborted();
-      const tool = params.tools[call.name] ?? params.tools[call.name.replaceAll("_", ".")];
+      const alternate = call.name.replaceAll("_", ".");
+      const tool = Object.hasOwn(activeTools, call.name) ? activeTools[call.name]
+        : Object.hasOwn(activeTools, alternate) ? activeTools[alternate] : undefined;
       let args: unknown;
       try { args = JSON.parse(call.arguments || "{}"); } catch { args = call.arguments; }
       params.onToolEvent?.({ type: "tool-call", toolCallId: call.id, toolName: call.name, args });
       let result: unknown;
       if (!tool?.execute) {
+        // A provider may still send an old id after revocation removed the
+        // schema. Audit the denied attempt, never restore/read the tool or
+        // reveal whether that target exists in this or another workspace.
+        if ((call.name === "skill_host_read" || call.name === "skill_host_readResource")
+            && args && typeof args === "object" && "pluginId" in args
+            && typeof args.pluginId === "string" && args.pluginId.length <= 512) {
+          try {
+            const task = daemonDb.getTask(params.taskId);
+            const target = task && !task.groupId && !task.untrustedEvent && !task.workerId && !task.parentTaskId
+              ? daemonDb.pluginRegistry.get(args.pluginId) : undefined;
+            if (task && target && skillInScope(target, task.workspacePath)) daemonDb.pluginRegistry.audit({
+              pluginId: target.id, action: "tool_called", decision: "denied",
+              summary: "Provider 请求当前步骤未开放的 Skill 读取工具，未执行。"
+            });
+          } catch { /* An unavailable audit sink must never permit a read. */ }
+        }
         result = { error: `未知工具 ${call.name}` };
       } else if (typeof args === "string") {
         result = { error: "工具参数不是合法 JSON 对象" };

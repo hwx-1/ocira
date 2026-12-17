@@ -19,6 +19,7 @@ test("approval resolves once and rejection feedback reaches next round context",
   const broadcasts: Array<Record<string, unknown>> = [];
   const fake = {
     pendingApprovals,
+    activeTasks: new Map(),
     broadcast: (event: Record<string, unknown>, seq?: number) => {
       assert.equal(typeof seq, "number");
       broadcasts.push({ ...event, seq });

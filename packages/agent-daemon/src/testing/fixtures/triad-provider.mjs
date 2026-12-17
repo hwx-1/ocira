@@ -73,7 +73,8 @@ rl.on("line", (line) => {
           event({ type: "tool-call", id: "triad-mcp-call", name: mcpTool.name, arguments: JSON.stringify({ text: "triad-mcp" }) });
         } else {
           const skillText = String(toolResults[0]?.content ?? "");
-          event({ type: "text-delta", text: `triad-ok skill=${skillText.includes(config.skillMarker ?? "__never__")} mcp=missing` });
+          const exposed = tools.some(tool => tool.name?.startsWith("skill_host_"));
+          event({ type: "text-delta", text: `triad-ok skill=${skillText.includes(config.skillMarker ?? "__never__")} mcp=missing skillSchema=${exposed}` });
         }
       } else {
         const marker = config.skillMarker ?? "__never__";

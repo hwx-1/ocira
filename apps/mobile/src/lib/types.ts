@@ -184,6 +184,12 @@ export interface CloudTaskEventPage {
   lastSeq: number | null;
 }
 
+export interface ChatMemoryPreferences {
+  memoryEnabled: boolean;
+  memoryAutoGenerate: boolean;
+  memoryRevision: string;
+}
+
 export interface ChatMemoryItem {
   id: string;
   content: string;

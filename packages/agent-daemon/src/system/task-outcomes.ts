@@ -16,6 +16,9 @@ export function persistRunOutcome(worker: WorkerRow, status: RunOutcome, opts: {
     db.updateRunTask(node.id, { status, result: result?.slice(-6_000) ?? null, note: null });
   } else if (status === "cancelled") {
     db.updateRunTask(node.id, { status: "failed", note: "worker 被取消（不自动重试）" });
+  } else if (node.contract_json && opts.detail) {
+    db.updateRunTask(node.id, { status: "failed", attempts: node.attempts + 1,
+      note: opts.detail.split("\n")[0].slice(0, 180) + "（草稿已保留）" });
   } else if (opts.unverifiable || status === "interrupted") {
     db.updateRunTask(node.id, { status: "failed", note: "unverifiable：未确认执行结果，未自动重跑。请核对工作树与执行记录。" });
   } else {
@@ -26,7 +29,7 @@ export function persistRunOutcome(worker: WorkerRow, status: RunOutcome, opts: {
 }
 
 function persistWorker(task: TaskRow, instructionId: number | null, status: TaskOutcome,
-  unverifiable: boolean, notifications: TaskEvent[]) {
+  unverifiable: boolean, notifications: TaskEvent[], error?: string) {
   const worker = task.workerId ? db.getWorker(task.workerId) : undefined;
   if (!worker || worker.task_id !== task.id) return;
   const current = instructionId == null ? undefined : db.getWorkerInstruction(instructionId);
@@ -44,7 +47,7 @@ function persistWorker(task: TaskRow, instructionId: number | null, status: Task
     }
   }
   if (unverifiable || status === "interrupted") db.setWorkerFlags(worker.id, { paused: true });
-  const runTask = status === "waiting_input" ? undefined : persistRunOutcome(worker, status, { unverifiable });
+  const runTask = status === "waiting_input" ? undefined : persistRunOutcome(worker, status, { unverifiable, detail: status === "completed" ? undefined : error });
   return { mailbox, runTask };
 }
 
@@ -94,7 +97,7 @@ function persistGroup(task: TaskRow, status: TaskOutcome, error: string | undefi
 export function persistOutcome(task: TaskRow, instructionId: number | null, status: TaskOutcome,
   options: { error?: string; input?: TaskInput; unverifiable?: boolean; continueNext?: boolean; transcript?: { content: string } }) {
   const notifications: TaskEvent[] = [];
-  const worker = persistWorker(task, instructionId, status, !!options.unverifiable, notifications);
+  const worker = persistWorker(task, instructionId, status, !!options.unverifiable, notifications, options.error);
   const board = options.continueNext
     ? (task.groupId ? db.resetGroupBoardSubmission(task.id) : undefined)
     : persistGroup(task, status, options.error, notifications, options.transcript?.content);

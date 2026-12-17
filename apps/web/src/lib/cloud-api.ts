@@ -59,7 +59,37 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
   return data;
 }
 
+export interface CloudMemoryPreferences {
+  memoryEnabled: boolean;
+  memoryAutoGenerate: boolean;
+  memoryRevision: string;
+}
+export interface CloudMemoryView extends CloudMemoryPreferences {
+  memories: { id: string; content: string; createdAt: number }[];
+}
+
+// Never let stale settings act on a different account (including another tab).
+async function memoryRequest<T>(owner: string, path: string, options: Omit<RequestOptions, "token"> = {}) {
+  const assertOwner = () => {
+    if (!owner || loadCloudSession()?.user.id !== owner) throw new CloudApiError(-33006, "登录状态已变化");
+  };
+  assertOwner();
+  const token = await ensureAccessToken();
+  assertOwner();
+  const result = await request<T>(path, { ...options, token });
+  assertOwner();
+  return result;
+}
+
 export const cloudApi = {
+  memoryView: (owner: string) => memoryRequest<CloudMemoryView>(owner, "/v1/chat/memories"),
+  updateMemory: (owner: string, preferences: CloudMemoryPreferences) =>
+    memoryRequest<CloudMemoryPreferences>(owner, "/v1/chat/prefs", { method: "PATCH", body: preferences }),
+  deleteMemory: (owner: string, id: string) =>
+    memoryRequest<{deleted: true}>(owner, "/v1/chat/memories/" + encodeURIComponent(id), { method: "DELETE" }),
+  clearMemories: (owner: string) =>
+    memoryRequest<{cleared: true}>(owner, "/v1/chat/memories", { method: "DELETE" }),
+
   /** 邮箱验证码免密登录：发送验证码（60s 限频） */
   sendEmailCode: (email: string) => request<{ sent: boolean }>("/v1/auth/email-code/send", { body: { email } }),
 
@@ -198,6 +228,9 @@ export async function ensureAccessToken(): Promise<string> {
   if (refreshInFlight?.refreshToken === session.refreshToken) return refreshInFlight.promise;
 
   const promise = cloudApi.refresh(session.refreshToken).then((next) => {
+    if (loadCloudSession()?.refreshToken !== session.refreshToken || next.user.id !== session.user.id) {
+      throw new CloudApiError(-33006, "登录状态已变化");
+    }
     saveCloudSession(next);
     return next.accessToken;
   });
@@ -207,7 +240,8 @@ export async function ensureAccessToken(): Promise<string> {
     return await promise;
   } catch (err) {
     // 网络错误、限流或服务端故障不代表凭证失效；只有明确的 refresh token 错误才清除会话。
-    if (err instanceof CloudApiError && err.code === CLOUD_ERRORS.INVALID_REFRESH_TOKEN) {
+    if (err instanceof CloudApiError && err.code === CLOUD_ERRORS.INVALID_REFRESH_TOKEN
+        && loadCloudSession()?.refreshToken === session.refreshToken) {
       clearCloudSession();
       notifyCloudSessionChanged(); // 会话彻底失效：工作台回到访客态并提示重新登录
     }

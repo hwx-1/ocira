@@ -1,0 +1,157 @@
+import { tool } from "ai";
+import { expect, test, vi } from "vitest";
+import { z } from "zod";
+import { createOrdinaryToolProfile, taskToolRestrictions, SELECT_TOOL_PROFILE } from "./tool-profile.js";
+
+const wrapped = (execute = vi.fn(async () => "called")) => tool({ parameters: z.object({}), execute });
+const catalog = {
+  fs_readFile: wrapped(), fs_editFile: wrapped(), fs_writeFile: wrapped(),
+  pty_execCommand: wrapped(), job_output: wrapped(), browser_fetch: wrapped(), browser_open: wrapped(),
+  agent_create: wrapped(), agent_publishTask: wrapped(), agent_waitTasks: wrapped(),
+  group_readSource: wrapped(), create_document: wrapped()
+};
+const step = { toolCallId: "select-id", messages: [] };
+
+test("普通诊断隐藏无关能力，实际实现和同步 main 提前装载必要工具", () => {
+  const diagnosis = createOrdinaryToolProfile({ catalog, userRequest: "定位失败原因，给出最小修复方案和复现步骤",
+    nodeInstruction: "定位 ContextBudgetError；给出最小修复，不执行修改" });
+  expect(Object.keys(diagnosis.snapshot()).sort()).toEqual([
+    "create_document", "fs_readFile", "group_readSource", SELECT_TOOL_PROFILE
+  ].sort());
+  const edit = createOrdinaryToolProfile({ catalog, userRequest: "修复设置页代码，不要修改无关文件，不要执行全量测试", nodeInstruction: "更新设置", edit: true });
+  expect(edit.snapshot()).toMatchObject({ fs_editFile: catalog.fs_editFile, pty_execCommand: catalog.pty_execCommand });
+  expect(edit.snapshot()).not.toHaveProperty("browser_open");
+  const sync = createOrdinaryToolProfile({ catalog, userRequest: "同步本地 main", nodeInstruction: "同步 my-agent-platform" });
+  expect(sync.snapshot()).toHaveProperty("pty_execCommand");
+  expect(sync.snapshot()).not.toHaveProperty("agent_create");
+});
+
+test("显式工具保留；选择器仅能启用已授权的组且不执行工具", async () => {
+  const profile = createOrdinaryToolProfile({ catalog: { fs_readFile: catalog.fs_readFile, fs_writeFile: catalog.fs_writeFile,
+    browser_fetch: catalog.browser_fetch, browser_open: catalog.browser_open },
+    userRequest: "请用 browser.fetch 核对", nodeInstruction: "核对事实" });
+  const before = profile.snapshot();
+  expect(before).toHaveProperty("browser_fetch", catalog.browser_fetch);
+  expect(before).not.toHaveProperty("browser_open");
+  const choose = before[SELECT_TOOL_PROFILE];
+  expect(choose.parameters.safeParse({ profile: "agents" }).success).toBe(false);
+  expect(choose.parameters.safeParse({ profile: "computer" }).success).toBe(false);
+  expect(choose.parameters.safeParse({ profile: "edit", command: "not an action" }).success).toBe(false);
+  await choose.execute!({ profile: "edit" }, step);
+  expect(before).not.toHaveProperty("fs_writeFile");
+  expect(profile.snapshot()).toHaveProperty("fs_writeFile", catalog.fs_writeFile);
+  expect(catalog.fs_writeFile.execute).not.toHaveBeenCalled();
+  await choose.execute!({ profile: "none" }, step);
+  expect(profile.snapshot()).not.toHaveProperty("fs_writeFile");
+});
+
+test("并行协作保留，由宿主继续结算；真实纠偏可加载后续步骤所需工具", async () => {
+  const parallel = createOrdinaryToolProfile({ catalog, userRequest: "请并行分工，派发给子智能体", nodeInstruction: "核对" });
+  expect(parallel.canDelegate()).toBe(true);
+  expect(parallel.snapshot()).toMatchObject({ agent_create: catalog.agent_create, agent_waitTasks: catalog.agent_waitTasks });
+  const deferred = createOrdinaryToolProfile({ catalog, userRequest: "列出文件", nodeInstruction: "核对" });
+  expect(deferred.canDelegate()).toBe(false);
+  await deferred.snapshot()[SELECT_TOOL_PROFILE].execute!({ profile: "agents" }, step);
+  await deferred.snapshot()[SELECT_TOOL_PROFILE].execute!({ profile: "none" }, step);
+  expect(deferred.canDelegate()).toBe(true);
+  deferred.steer(["请运行构建"]);
+  expect(deferred.snapshot()).toHaveProperty("pty_execCommand", catalog.pty_execCommand);
+});
+
+
+test("用户明确禁止某类操作时，即使计划提议或模型试图启用也不会公开", async () => {
+  const profile = createOrdinaryToolProfile({ catalog: { ...catalog, "agent_test[scope]": wrapped() },
+    userRequest: "不要运行命令，请核对 agent.test[scope]", nodeInstruction: "运行构建然后发结论", verify: true });
+  const before = profile.snapshot();
+  expect(before).not.toHaveProperty("pty_execCommand");
+  expect(before["agent_test[scope]"]).toBeDefined();
+  const selector = before[SELECT_TOOL_PROFILE];
+  expect(selector.parameters.safeParse({ profile: "terminal" }).success).toBe(false);
+  await expect(selector.execute!({ profile: "terminal" }, step)).resolves.toHaveProperty("error");
+  expect(profile.snapshot()).not.toHaveProperty("pty_execCommand");
+});
+
+test("分别 is not a prohibition on child writing or command execution", () => {
+  expect(taskToolRestrictions("分别写入 A.txt 和 B.txt。分别运行 命令。")).toMatchObject({ noWrite: false, noTerminal: false });
+  expect(taskToolRestrictions("分别写入 A.txt，但别运行 命令。")).toMatchObject({ noWrite: false, noTerminal: true });
+  expect(taskToolRestrictions("分别运行，但别写入 文件。")).toMatchObject({ noWrite: true, noTerminal: true });
+  expect(taskToolRestrictions("这部分别写入 文件。")).toMatchObject({ noWrite: true, noTerminal: true });
+  expect(taskToolRestrictions("禁止分别执行 命令。")).toMatchObject({ noWrite: false, noTerminal: true });
+});
+
+
+const compactCatalog = {
+  ...catalog, fs_listDir: wrapped(), fs_searchCode: wrapped(), fs_listRoots: wrapped(),
+  user_ask: wrapped(), git_status: wrapped(), computer_click: wrapped(), history_readRound: wrapped(),
+  agent_boardStatus: wrapped(), agent_destroy: wrapped(), worker_message: wrapped(), task_spawn: wrapped()
+};
+
+test("轻量协调者只预载协作闭环与必要读工具，精确加载不改变旧快照", async () => {
+  const profile = createOrdinaryToolProfile({ catalog: compactCatalog, compact: true, edit: true,
+    userRequest: "请并行分工，分配给两个子智能体修改文件并运行命令", nodeInstruction: "派发" });
+  const before = profile.snapshot();
+  expect(Object.keys(before).sort()).toEqual([
+    "agent_create", "agent_publishTask", "agent_waitTasks", "fs_readFile", "group_readSource", "history_readRound", SELECT_TOOL_PROFILE
+  ].sort());
+  const select = before[SELECT_TOOL_PROFILE];
+  await expect(select.execute!({ name: "fs.listRoots" }, step)).resolves.toEqual({ loaded: ["fs_listRoots"] });
+  expect(before).not.toHaveProperty("fs_listRoots");
+  expect(profile.snapshot().fs_listRoots).toBe(compactCatalog.fs_listRoots);
+  expect(compactCatalog.fs_listRoots.execute).not.toHaveBeenCalled();
+  await select.execute!({ profile: "terminal" }, step);
+  expect(profile.snapshot()).not.toHaveProperty("fs_listRoots");
+  expect(profile.snapshot().pty_execCommand).toBe(catalog.pty_execCommand);
+  await select.execute!({ profile: "none" }, step);
+  expect(Object.keys(profile.snapshot())).toEqual(Object.keys(before));
+  expect(profile.canDelegate()).toBe(true);
+});
+
+test("仅检索有权工具；纠偏收回后旧选择器、模糊匹配、精确名和未知参数均不能绕过", async () => {
+  const controller = new AbortController();
+  const profile = createOrdinaryToolProfile({ compact: true, catalog: { ...compactCatalog, mcp_custom_push: wrapped() },
+    signal: controller.signal, userRequest: "定位 Agent 模块并发问题，给出方案", nodeInstruction: "" });
+  expect(profile.snapshot()).not.toHaveProperty("agent_create");
+  expect(profile.snapshot().fs_searchCode).toBe(compactCatalog.fs_searchCode);
+  const select = profile.snapshot()[SELECT_TOOL_PROFILE];
+  await select.execute!({ profile: "edit" }, step);
+  expect(profile.snapshot().fs_writeFile).toBe(catalog.fs_writeFile);
+  profile.steer(["只读检查。"]);
+  for (const name of ["fs_writeFile", "pty_execCommand", "mcp_custom_push", "worker_message", "task_spawn", "computer_click", "create_document", "constructor"]) {
+    for (const args of [{ name }, { query: name }]) await expect(select.execute!(args, step)).resolves.toHaveProperty("error");
+    expect(Object.hasOwn(profile.snapshot(), name)).toBe(false);
+  }
+  for (const args of [{ profile: "edit" }, { query: "git", name: "git_status" }, { name: "git_status", command: "other" }, {}, { query: " " }]) {
+    await expect(select.execute!(args, step)).resolves.toHaveProperty("error");
+  }
+  const current = profile.snapshot()[SELECT_TOOL_PROFILE];
+  expect(current.parameters.safeParse({ profile: "terminal" }).success).toBe(false);
+  controller.abort();
+  await expect(current.execute!({ name: "git_status" }, step)).rejects.toThrow();
+});
+
+test("未知扩展默认延迟；目录检索有界且不会序列化未选 schema；超大定义留待明确选择及网关准入", async () => {
+  const lazy = vi.fn(() => z.object({}));
+  const plugins = Object.fromEntries(Array.from({ length: 100 }, (_, i) =>
+    ["mcp_files_" + i, { ...wrapped(), get parameters() { return lazy(); } }]));
+  const huge = tool({ description: "大表".repeat(1500), parameters: z.object({}), execute: vi.fn(async () => "called") });
+  const profile = createOrdinaryToolProfile({ compact: true, catalog: { ...plugins, mcp_huge: huge },
+    userRequest: "读取 mcp_huge", nodeInstruction: "" });
+  expect(Object.keys(profile.snapshot())).toEqual([SELECT_TOOL_PROFILE]);
+  const select = profile.snapshot()[SELECT_TOOL_PROFILE];
+  const result = await select.execute!({ query: "mcp_files" }, step);
+  expect(result.matches).toHaveLength(5);
+  expect(Object.keys(profile.snapshot())).toEqual([SELECT_TOOL_PROFILE]);
+  expect(lazy).not.toHaveBeenCalled();
+  await expect(select.execute!({ query: "mcp_files_9" }, step)).resolves.toEqual({ loaded: ["mcp_files_9"] });
+  expect(Object.keys(profile.snapshot())).toEqual(["mcp_files_9", SELECT_TOOL_PROFILE]);
+  await select.execute!({ name: "mcp_huge" }, step);
+  expect(profile.snapshot().mcp_huge).toBe(huge);
+  expect(huge.execute).not.toHaveBeenCalled();
+});
+
+test("子任务启用必要交接读取和写入，不预载进度、私有历史或上级协作工具", () => {
+  const worker = createOrdinaryToolProfile({ compact: true, userRequest: "", nodeInstruction: "写入 A.txt",
+    catalog: { fs_readFile: wrapped(), fs_writeFile: wrapped(), agent_reportProgress: wrapped(), agent_readHandoff: wrapped() } });
+  expect(Object.keys(worker.snapshot()).sort()).toEqual(["agent_readHandoff", "fs_readFile", "fs_writeFile", SELECT_TOOL_PROFILE].sort());
+  expect(worker.canDelegate()).toBe(false);
+});

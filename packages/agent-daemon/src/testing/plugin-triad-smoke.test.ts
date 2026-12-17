@@ -204,6 +204,8 @@ describe("三来源插件 smoke（Skill + MCP + Provider）", () => {
       expect(secondRun.status, JSON.stringify(await taskOutput(daemon, second.taskId))).toBe("completed");
       const secondOutput = await taskOutput(daemon, second.taskId);
       expect(secondOutput.output).toContain("triad-ok skill=false mcp=missing");
+      expect(secondOutput.output).toContain("skillSchema=false");
+      expect(secondOutput.output).not.toContain(SKILL_MARKER);
       const skillAudit = await daemon.rpc<Array<{ action: string; decision?: string }>>("pluginV2.audit.list", {
         pluginId: skill!.id,
         limit: 100

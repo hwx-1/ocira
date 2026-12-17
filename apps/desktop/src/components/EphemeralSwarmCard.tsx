@@ -1,9 +1,20 @@
-import React, { useState } from "react";
-import { Bot, CheckCircle2, ChevronDown, ChevronRight, Hand, Loader2, Network, Send, Trash2, XCircle } from "lucide-react";
+import React, { useContext, useEffect, useState } from "react";
+import { Bot, CheckCircle2, ChevronDown, ChevronRight, Hand, Loader2, Network, PanelRightOpen, Send, Trash2, XCircle } from "lucide-react";
+import { DelegatedTaskDrawer } from "./DelegatedTaskDrawer";
+import { DelegatedOverlayAllowed } from "../lib/delegated-overlay";
+import { useI18n } from "../lib/i18n";
 import type { EphemeralSwarmView, TaskDetail } from "../lib/workspace-types";
 
 /** 临时多 Agent 协同面板：实时展示一主多子 / 多主多子创建、任务认领、阶段性汇报及任务结束后的自动销毁状态 */
-export function EphemeralSwarmCard({ swarm, detail, defaultOpen }: { swarm: EphemeralSwarmView; detail?: TaskDetail; defaultOpen?: boolean }) {
+export function EphemeralSwarmCard({ swarm, detail, defaultOpen, taskId }: {
+  swarm: EphemeralSwarmView; detail?: TaskDetail; defaultOpen?: boolean; taskId?: string;
+}) {
+  const { lang } = useI18n();
+  const zh = lang === "zh";
+  const [selected, setSelected] = useState<string>();
+  const overlayAllowed = useContext(DelegatedOverlayAllowed);
+  useEffect(() => { if (!overlayAllowed) setSelected(undefined); }, [overlayAllowed]);
+  const inspected = swarm.tasks.find(task => task.id === selected);
   const [open, setOpen] = useState(defaultOpen ?? !swarm.destroyed);
   const isMultiLead = swarm.agents.some((a) => a.role === "lead" || a.depth >= 2);
   const runningTasks = swarm.tasks.filter((t) => t.status === "running").length;
@@ -158,9 +169,15 @@ export function EphemeralSwarmCard({ swarm, detail, defaultOpen }: { swarm: Ephe
                             认领者：{task.claimedByName}
                           </span>
                         )}
-                        {latest?.percent !== undefined && (
-                          <span className="ml-auto font-code text-[11px] text-fg-faint">{latest.percent}%</span>
-                        )}
+                        <div className="ml-auto flex items-center gap-1.5">
+                          {latest?.percent !== undefined && <span className="font-code text-[11px] text-fg-faint">{latest.percent}%</span>}
+                          {taskId && overlayAllowed && <button type="button" className="oc-button oc-button--icon oc-button--compact"
+                            aria-label={zh ? `打开子任务记录：${task.title}` : `Open delegated task: ${task.title}`}
+                            title={zh ? "打开子任务记录" : "Open delegated task"}
+                            onClick={() => setSelected(task.id)}>
+                            <PanelRightOpen size={13} aria-hidden />
+                          </button>}
+                        </div>
                       </div>
                       <div className="mt-1.5 break-words text-[11px] text-fg-muted">
                         派发：{actorName(task.publisherAgentId)} → {task.claimedByName ?? (task.assigneeAgentId ? actorName(task.assigneeAgentId) : "空闲协作者自动认领")}
@@ -204,6 +221,9 @@ export function EphemeralSwarmCard({ swarm, detail, defaultOpen }: { swarm: Ephe
           )}
         </div>
       )}
+      {open && overlayAllowed && taskId && inspected &&
+        <DelegatedTaskDrawer key={taskId + ":" + inspected.id} taskId={taskId}
+          boardTaskId={inspected.id} title={inspected.title} onClose={() => setSelected(undefined)} />}
     </div>
   );
 }

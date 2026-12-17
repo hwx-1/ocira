@@ -86,6 +86,12 @@ const watchdog = setTimeout(() => {
   process.exit(1);
 }, 60_000);
 let total = 0;
+// Per-scope sources may be serialized separately to support route pruning.
+async function readSelected() {
+  const prompt = await readFile(recorded, "utf8");
+  return Object.assign({}, ...Array.from(prompt.matchAll(/<ocira-memory-data>(.*?)<\/ocira-memory-data>/gu),
+    match => JSON.parse(match[1])));
+}
 try {
   const { rpc, chat } = engine;
   await rpc("local.importAgent", { kind: "codex", binPath: fixture, model: "default" });
@@ -105,13 +111,43 @@ try {
   await chat("记住：本项目默认使用 fixture-explicit-provider-failure", { projectPath }, "chat.error");
   await chat("记住：项目默认 API key 为 sk-abcdefghijklmnopqrstuv", { projectPath });
   await chat("记住：以后使用简短回答");
-  await chat("记住全局偏好：以后优先使用中文回答");
+  await chat("记住全局偏好：回复默认用中文。");
   const entries = await rpc("memory.list");
   const project = entries.find((entry) => entry.content.includes("pnpm"));
   assert.equal(entries.length, 3, "only explicitly scoped, successful, non-secret records are saved");
   assert.equal(project.scope, "project");
   assert.equal(project.source, "automatic");
   assert.equal(project.sourceSessionId, sessionId);
+
+  const diagnostic = await rpc("memory.add", {
+    scope: "project", projectPath, content: "ContextBudgetError：工具定义过大"
+  });
+  const old = await rpc("memory.add", {
+    scope: "project", projectPath, content: "本项目默认使用的构建编号 0"
+  });
+  const fillers = [old];
+  await new Promise(resolve => setTimeout(resolve, 20));
+  for (let index = 1; index < 36; index++) {
+    fillers.push(await rpc("memory.add", {
+      scope: "project", projectPath, content: `本项目默认使用的构建编号 ${index}`
+    }));
+  }
+  // There is no recency-only route: the referenced record is below the previous
+  // top-32 cutoff and should survive the many newer records about build numbers.
+  await chat(old.content, { projectPath });
+  const selected = await readSelected();
+  assert.equal(selected.project[0], old.content);
+  assert.deepEqual(selected.global, ["回复默认用中文。"]);
+  // Zero literal overlap. A first-turn 8K error should find the old diagnosis
+  // in another session, but only within the same authorized project.
+  const paraphrase = "那个 8K 一开聊就报错";
+  await chat(paraphrase, { projectPath });
+  const recalled = await readSelected();
+  assert.equal(recalled.project[0], diagnostic.content);
+  await chat(paraphrase, { projectPath: otherPath });
+  assert.doesNotMatch(await readFile(recorded, "utf8"), /ContextBudgetError/);
+  await rpc("memory.delete", { id: diagnostic.id });
+  for (const record of fillers) await rpc("memory.delete", { id: record.id });
 
   await chat("pnpm 怎么安装依赖？", { projectPath });
   assert.match(await readFile(recorded, "utf8"), /默认使用 pnpm/);
@@ -126,7 +162,7 @@ try {
   assert.doesNotMatch(await readFile(recorded, "utf8"), /默认使用 pnpm/);
   await rpc("settings.update", { patch: { personalization: { memoryEnabled: false } } });
   await chat("Bun 怎么安装依赖？", { projectPath, sessionId: editedChat });
-  assert.doesNotMatch(await readFile(recorded, "utf8"), /默认使用 Bun|优先使用中文回答/);
+  assert.doesNotMatch(await readFile(recorded, "utf8"), /默认使用 Bun|回复默认用中文/);
   await rpc("settings.update", { patch: { personalization: { memoryEnabled: true } } });
   assert.deepEqual(await rpc("memory.delete", { id: project.id }), { deleted: true });
   await chat("记住：本项目默认使用 Bun", { projectPath });
@@ -138,6 +174,8 @@ try {
   const persisted = await engine.rpc("memory.list");
   assert.equal(persisted.length, 2);
   assert.equal(persisted.find((entry) => entry.id === manual.id).pinned, true);
+  await engine.chat("Explain closures");
+  assert.match(await readFile(recorded, "utf8"), /回复默认用中文/);
   await engine.chat("记住：本项目默认使用 pnpm", { projectPath });
   assert.equal((await engine.rpc("memory.list")).length, 2, "forgetting survives daemon restart");
   total += engine.count();

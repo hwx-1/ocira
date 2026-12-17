@@ -11,8 +11,13 @@ import { relayConfig } from "../config.js";
  * - 开发：内嵌 PGlite（WASM 真 Postgres），零外部依赖跑通全部 SQL 语义。
  * 上层业务只依赖 query()，迁移 Supabase ↔ 自建 Postgres 无需改业务代码。
  */
-export interface RelayDb {
+export interface RelayQuery {
   query<T = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<T[]>;
+}
+
+export interface RelayDb extends RelayQuery {
+  /** Callback always uses one driver-owned, pinned connection. */
+  transaction<T>(run: (tx: RelayQuery) => Promise<T>): Promise<T>;
   close(): Promise<void>;
 }
 
@@ -22,6 +27,14 @@ class PgliteDb implements RelayDb {
   async query<T>(sql: string, params: unknown[] = []): Promise<T[]> {
     const res = await this.pg.query<T>(sql, params);
     return res.rows;
+  }
+
+  transaction<T>(run: (tx: RelayQuery) => Promise<T>): Promise<T> {
+    return this.pg.transaction((tx) => run({
+      async query<Row>(sql: string, params: unknown[] = []) {
+        return (await tx.query<Row>(sql, params)).rows;
+      }
+    }));
   }
 
   async close() {
@@ -36,6 +49,14 @@ class SupabaseDb implements RelayDb {
     // unsafe + prepare:false：兼容 Supabase Transaction Pooler（6543 端口不支持 prepared statement）
     const rows = await this.sql.unsafe(sql, params as never[]);
     return rows as unknown as T[];
+  }
+
+  transaction<T>(run: (tx: RelayQuery) => Promise<T>): Promise<T> {
+    return this.sql.begin((tx) => run({
+      async query<Row>(sql: string, params: unknown[] = []) {
+        return await tx.unsafe(sql, params as never[]) as unknown as Row[];
+      }
+    })) as Promise<T>;
   }
 
   async close() {

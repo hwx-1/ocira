@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import {
   ArrowLeft,
+  Brain,
   Check,
   Keyboard,
   Loader2,
@@ -13,6 +14,7 @@ import {
   UserRound,
   type LucideIcon
 } from "lucide-react";
+import { CloudMemorySettings } from "./CloudMemorySettings";
 import { cloudApi } from "@/lib/cloud-api";
 import { CLOUD_SESSION_EVENT, loadCloudSession, saveCloudSession } from "@/lib/cloud-session";
 import type { FontSizePref, SendShortcutPref, ThemePref, WebPrefs } from "@/lib/prefs";
@@ -61,10 +63,11 @@ const SEND_SHORTCUTS: {
   }
 ];
 
-const SECTIONS: { id: "profile" | "appearance" | "conversation"; label: string; icon: LucideIcon }[] = [
+const SECTIONS: { id: "profile" | "appearance" | "conversation" | "memory"; label: string; icon: LucideIcon }[] = [
   { id: "profile", label: "个人资料", icon: UserRound },
   { id: "appearance", label: "外观", icon: Palette },
-  { id: "conversation", label: "对话", icon: Keyboard }
+  { id: "conversation", label: "对话", icon: Keyboard },
+  { id: "memory", label: "云端记忆", icon: Brain }
 ];
 
 function SettingsSection({
@@ -113,7 +116,11 @@ export function SettingsPanel({ prefs, signedIn, onSavePrefs, onLogin, onGoAccou
     const syncSession = () => setSessionUser(signedIn ? loadCloudSession()?.user ?? null : null);
     syncSession();
     window.addEventListener(CLOUD_SESSION_EVENT, syncSession);
-    return () => window.removeEventListener(CLOUD_SESSION_EVENT, syncSession);
+    window.addEventListener("storage", syncSession);
+    return () => {
+      window.removeEventListener(CLOUD_SESSION_EVENT, syncSession);
+      window.removeEventListener("storage", syncSession);
+    };
   }, [signedIn]);
 
   useEffect(() => {
@@ -219,7 +226,7 @@ export function SettingsPanel({ prefs, signedIn, onSavePrefs, onLogin, onGoAccou
       <header className="mb-5 flex flex-wrap items-start justify-between gap-3">
         <div>
           <h1 className="text-xl font-semibold tracking-tight">个人设置</h1>
-          <p className="mt-1 text-caption text-muted-foreground">只调整当前浏览器中的显示与输入方式</p>
+          <p className="mt-1 text-caption text-muted-foreground">管理个人资料、显示方式、对话与云端记忆</p>
         </div>
         <Button variant="outline" size="sm" onClick={onGoAccount} className="gap-1.5">
           <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
@@ -500,8 +507,16 @@ export function SettingsPanel({ prefs, signedIn, onSavePrefs, onLogin, onGoAccou
             </fieldset>
           </SettingsSection>
 
+          <SettingsSection id="memory" title="云端记忆" description="同一账号的网页和手机云端对话共用。与桌面端本地记忆相互独立。">
+            {signedIn && sessionUser?.id ? (
+              <CloudMemorySettings key={sessionUser.id} owner={sessionUser.id} />
+            ) : (
+              <Button size="sm" variant="outline" onClick={onLogin}>登录后管理记忆</Button>
+            )}
+          </SettingsSection>
+
           <p className="px-1 pb-2 text-caption leading-5 text-muted-foreground">
-            以上偏好保存在当前浏览器的 localStorage 中；清除网站数据后会恢复默认设置。
+            外观和发送快捷键只保存在当前浏览器，清除网站数据不会删除云端记忆。
           </p>
         </div>
       </div>

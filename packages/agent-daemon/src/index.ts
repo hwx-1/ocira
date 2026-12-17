@@ -1,17 +1,11 @@
 import "./stdio-log.js";
 import fs from "node:fs";
 import path from "node:path";
-import { daemonConfig } from "./config.js";
-import { recoverInterruptedTaskEvents } from "./system/startup-recovery.js";
-import { modelPool } from "./model-pool/gateway.js";
-import { DaemonControlHub } from "./transport/ws-server.js";
-import { remoteManager } from "./system/remote.js";
-import { historySync } from "./system/history-sync.js";
-import { pluginRuntime } from "./plugin-runtime/manager.js";
-import { providerRegistry } from "./model-provider-runtime/global.js";
+import { engineLockState } from "./system/engine-lock-state.js";
+import { setStartupTracing, startupPhase, startupStep, StartupFailure, type StartupStage } from "./system/startup-diagnostic.js";
 
-const pidFile = path.join(daemonConfig.homeDir, "daemon.pid");
-const lockFile = path.join(daemonConfig.homeDir, "engine.lock");
+let pidFile: string;
+let lockFile: string;
 /** stdio 模式 = 桌面端持有的子进程（零端口）；否则为独立服务（WS + 端口单实例守卫） */
 const transport = process.env.MYAGENT_TRANSPORT === "stdio" ? "stdio" : "ws";
 
@@ -33,43 +27,38 @@ function cleanupPidFile() {
   }
 }
 
-function pidAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-/**
- * 引擎单实例锁：stdio 模式没有端口做守卫，两个引擎同时写同一个 SQLite 会重复执行队列任务。
- * 锁文件记录 pid；pid 已死则视为残留锁并覆盖。
- */
+/** Stdio uses a per-profile process lock; never signal an unowned process. */
 function acquireEngineLock(): boolean {
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       fs.writeFileSync(lockFile, String(process.pid), { flag: "wx" });
       return true;
-    } catch {
-      let holder = 0;
-      try {
-        holder = Number(fs.readFileSync(lockFile, "utf8").trim());
-      } catch {
-        // 锁文件读不到（可能刚被删除）：重试一次
-      }
-      if (pidAlive(holder)) {
-        console.error(`[Daemon] ENGINE_LOCKED 本机已有引擎在运行（pid ${holder}），本进程退出`);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== "EEXIST") {
+        console.error(`[Daemon] ENGINE_LOCK_UNAVAILABLE 无法创建引擎锁（${code ?? "unknown"}）`);
         return false;
       }
       try {
+        const before = fs.lstatSync(lockFile);
+        const raw = before.isFile() && before.size <= 64 ? fs.readFileSync(lockFile, "utf8") : "";
+        if (engineLockState(raw) !== "stale") {
+          console.error("[Daemon] ENGINE_LOCKED 数据目录已被占用或无法安全确认锁归属");
+          return false;
+        }
+        const current = fs.lstatSync(lockFile);
+        if (before.ino !== current.ino || before.dev !== current.dev || before.mtimeMs !== current.mtimeMs ||
+            fs.readFileSync(lockFile, "utf8") !== raw) continue;
         fs.unlinkSync(lockFile);
-      } catch {
-        // ignore
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === "ENOENT") continue;
+        console.error(`[Daemon] ENGINE_LOCK_UNAVAILABLE 无法核验引擎锁（${code ?? "unknown"}）`);
+        return false;
       }
     }
   }
+  console.error("[Daemon] ENGINE_LOCKED 数据目录当前不可用");
   return false;
 }
 
@@ -83,43 +72,56 @@ function releaseEngineLock() {
   }
 }
 
-async function bootstrap() {
-  if (!acquireEngineLock()) {
-    process.exit(1);
+async function load<T>(stage: StartupStage, start: () => Promise<T>) {
+  const phase = startupPhase(stage, stage === "startup.database" ? "sqlite" : "daemon");
+  try {
+    const loaded = await start();
+    phase.ok();
+    return loaded;
+  } catch (error) {
+    throw phase.fail(error);
   }
+}
+
+async function bootstrap() {
+  setStartupTracing(true);
+  const { daemonConfig } = await load("startup.config", () => import("./config.js"));
+  pidFile = path.join(daemonConfig.homeDir, "daemon.pid");
+  lockFile = path.join(daemonConfig.homeDir, "engine.lock");
+  if (!acquireEngineLock()) process.exit(1);
+  process.on("exit", () => {
+    cleanupPidFile();
+    releaseEngineLock();
+  });
+
+  // The SQLite singleton runs migrations during module evaluation. Never
+  // evaluate it (including via transitive runtime imports) before taking the
+  // lock. Capture early failures without printing SQLite or command details.
+  await load("startup.database", () => import("./db/sqlite.js"));
+  const { recoverInterruptedTaskEvents, DaemonControlHub, modelPool, remoteManager, historySync, pluginRuntime, providerRegistry }
+    = await load("startup.runtime", () => import("./startup-runtime.js"));
 
   // 上次进程非正常退出时遗留的挂起审批 / 运行中任务已无对应执行体，统一标记失效，
   // 避免客户端重连后看到永远无法被处理的“僵尸审批”。
-  const recovered = recoverInterruptedTaskEvents();
+  const recovered = startupStep("startup.recovery", "daemon", recoverInterruptedTaskEvents);
   if (recovered.expiredApprovals > 0 || recovered.interruptedTasks > 0) {
     console.log(`[Daemon] 启动清理: ${recovered.expiredApprovals} 条遗留审批已过期, ${recovered.interruptedTasks} 个遗留任务标记为中断`);
   }
 
-  const hub = new DaemonControlHub(transport);
-  // 远程操作：把 hub 交给远程管理器（设置页开关打开时它才会连中继）
-  remoteManager.attachHub(hub);
-  const started = await hub.ready;
-  if (!started) {
-    // 端口已被占用：已有 daemon 实例在运行，本进程静默退出（单实例保护）
-    releaseEngineLock();
-    process.exit(0);
-  }
-
-  writePidFile();
-
-  if (transport === "stdio") {
-    hub.attachStdio();
-  }
+  await load("startup.ready", async () => {
+    const hub = new DaemonControlHub(transport);
+    remoteManager.attachHub(hub);
+    if (!(await hub.ready)) process.exit(0);
+    writePidFile();
+    if (transport === "stdio") hub.attachStdio();
+  });
+  setStartupTracing(false);
 
   // 云账号已登录时，把云网关官方模型目录同步进模型池（平台 Key 不落本地）
   void modelPool.syncCloudModels();
   // 历史上行仅在 Daemon 主进程显式启动；登录态由 cloudSession 提供，未登录时零网络请求。
   historySync.start();
 
-  process.on("exit", () => {
-    cleanupPidFile();
-    releaseEngineLock();
-  });
   let shuttingDown = false;
   const gracefulShutdown = () => {
     if (shuttingDown) return;
@@ -144,4 +146,10 @@ async function bootstrap() {
   }
 }
 
-bootstrap();
+bootstrap().catch((error: unknown) => {
+  // The parent uses reserved pre-handshake exit codes as a fallback even if
+  // its last stderr frame is lost. Never forward a command, stack or path.
+  if (error instanceof StartupFailure && error.diagnostic.stage.startsWith("backup.")) process.exit(73);
+  if (!(error instanceof StartupFailure)) startupPhase("startup.runtime", "daemon").fail(error);
+  process.exit(78);
+});

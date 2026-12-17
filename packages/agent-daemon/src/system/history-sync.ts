@@ -571,6 +571,16 @@ export class HistorySyncManager {
     return !!account && this.canClaim(createdAt, account);
   }
 
+  /** Reading a task for memory review must not claim it for the active account. */
+  public canUseTask(id: string, createdAt: number): boolean {
+    const owner = this.state.owners.tasks[id];
+    const { userId } = this.cloud.status();
+    if (owner) return owner === userId;
+    if (!userId) return true;
+    const account = this.state.accounts[userId];
+    return !!account && this.canClaim(createdAt, account);
+  }
+
   /** cloud.session 写入前调用：把已产生但尚未扫描的无主数据留给旧账号。 */
   public beforeCloudSessionChange(): void {
     const current = this.cloud.status();

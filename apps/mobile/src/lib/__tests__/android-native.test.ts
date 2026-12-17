@@ -317,3 +317,16 @@ test("Harmony and iOS: preserve text preview and metadata-only binary behavior",
   assert.equal((await readPickedDocument(asset, true)).textContent, "文档");
   assert.equal((await readPickedDocument(asset, false)).textContent, undefined);
 });
+
+test("Bot cue rechecks system permission and current pairing, without prompting or fetching tokens", async () => {
+  const denied = loadPush("ios", {}, false);
+  await denied.notifyLocal("Bot", "检查", {}, () => true);
+  assert.deepEqual(denied.calls, ["read"]);
+  assert.equal(denied.content.length, 0);
+  const enabled = loadPush("android", {}, true);
+  await enabled.notifyLocal("Bot", "检查", {}, () => false);
+  assert.equal(enabled.content.length, 0);
+  await enabled.notifyLocal("Bot", "检查", {}, () => true);
+  assert.deepEqual(enabled.calls, ["channel:ocira-tasks", "read", "read"]);
+  assert.equal(enabled.content.length, 1);
+});

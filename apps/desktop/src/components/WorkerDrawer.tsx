@@ -80,6 +80,8 @@ export function WorkerDrawer({ collab, workerId, onClose, onOpenTask }: WorkerDr
   const detail = collab.workerDetail && collab.workerDetail.worker.id === workerId ? collab.workerDetail : null;
   const worker = detail?.worker ?? collab.workers.find((w) => w.id === workerId) ?? null;
 
+  const runNode = collab.runDetail?.tasks.find(t => t.workerId === workerId && t.taskId === worker?.taskId);
+  const [confirmApply, setConfirmApply] = useState(false);
   const [prompt, setPrompt] = useState("");
   const [overrideMode, setOverrideMode] = useState(false);
   const [reason, setReason] = useState("");
@@ -97,6 +99,7 @@ export function WorkerDrawer({ collab, workerId, onClose, onOpenTask }: WorkerDr
     setReason("");
     setError(null);
     setDiff(null);
+    setConfirmApply(false);
     setReplyDrafts({});
     setSource("transcript");
     setScreen("");
@@ -143,6 +146,7 @@ export function WorkerDrawer({ collab, workerId, onClose, onOpenTask }: WorkerDr
   const loadDiff = useCallback(async () => {
     if (!worker?.taskId) return;
     const res = await daemonRpc.request<WorktreeDiffView & { taskId: string }>("worktree.diff", { taskId: worker.taskId });
+    setConfirmApply(false);
     setDiff({ branch: res.branch, state: res.state, changedFiles: res.changedFiles, diffStat: res.diffStat, diff: res.diff });
   }, [worker?.taskId]);
 
@@ -151,7 +155,8 @@ export function WorkerDrawer({ collab, workerId, onClose, onOpenTask }: WorkerDr
     await daemonRpc.request("worktree.apply", { taskId: worker.taskId });
     await loadDiff();
     await collab.refreshWorkerDetail(workerId);
-  }, [worker?.taskId, loadDiff, collab, workerId]);
+    if (runNode && collab.openRunId === runNode.runId) await collab.openRun(runNode.runId);
+  }, [worker?.taskId, loadDiff, collab, workerId, runNode]);
 
   const transcript = useMemo(() => (detail?.transcript ?? []).slice(-300), [detail?.transcript]);
   const pendingQuestions = useMemo(
@@ -286,9 +291,28 @@ export function WorkerDrawer({ collab, workerId, onClose, onOpenTask }: WorkerDr
                     {diff.branch} · {diff.changedFiles} 个文件 · {diff.state}
                   </div>
                   <pre className="max-h-[160px] overflow-auto font-code text-[11px] leading-[1.5] whitespace-pre-wrap text-fg-faint">{diff.diffStat || diff.diff.slice(0, 2000) || "（无变更）"}</pre>
-                  <button type="button" className={`${SECONDARY_BTN} mt-1.5`} disabled={busy !== null || diff.state !== "active"} onClick={() => void run("apply", applyDiff)}>
-                    {busy === "apply" ? <Loader2 size={12} className="animate-spin" /> : <Check size={12} />} 应用回主工作区
-                  </button>
+                  {diff.diff && <details className="mt-1 text-xs text-fg-muted">
+                    <summary className="cursor-pointer">查看变更内容</summary>
+                    <pre className="max-h-[260px] overflow-auto whitespace-pre font-code text-[11px]">{diff.diff}</pre>
+                  </details>}
+                  {runNode?.contract?.kind === "candidate" ? (
+                    <p className="mt-1 text-xs text-fg-muted">单项候选仅供审阅，请先在 Run 中创建组合验收。</p>
+                  ) : runNode?.contract?.kind === "integration" && runNode.status !== "completed" ? (
+                    <p className="mt-1 text-xs text-fg-muted">尚未通过组合验收，不能应用。</p>
+                  ) : diff.state === "active" && (
+                    <div className="mt-1.5 flex flex-wrap items-center gap-2">
+                      {confirmApply && <span role="status" className="text-[11px] text-fg-muted">
+                        确认将 {diff.changedFiles} 个文件的改动应用到主工作区？将按 Git 设置暂存或快进提交。
+                      </span>}
+                      <button type="button" className={SECONDARY_BTN} disabled={busy !== null || !diff.changedFiles}
+                        onClick={() => confirmApply ? void run("apply", applyDiff) : setConfirmApply(true)}>
+                        {busy === "apply" ? <Loader2 size={12} className="animate-spin" /> : <Check size={12} />}
+                        {confirmApply ? "确认应用" : "应用回主工作区"}
+                      </button>
+                      {confirmApply && <button type="button" className={SECONDARY_BTN} disabled={busy !== null}
+                        onClick={() => setConfirmApply(false)}>取消</button>}
+                    </div>
+                  )}
                 </>
               )}
             </div>

@@ -170,3 +170,60 @@ describe("confirmed capture and scope", () => {
     expect(db.listMemories(projectPath).some((row) => row.sourceTaskId === "local" && row.scope === "project")).toBe(true);
   });
 });
+
+describe("locally enforced per-thread memory controls", () => {
+  it("defaults read on and implicit candidate collection off for legacy tasks; separates scopes and revokes in-flight runs", async () => {
+    allowCapture();
+    const policy = await import("./thread-memory.js");
+    const projectPath = project("candidate-thread");
+    db.createTask({ id: "policy-task", workspacePath: projectPath, prompt: "check", status: "queued", isolation: "local" });
+    db.createTask({ id: "policy-child", workspacePath: projectPath, prompt: "sub", status: "queued", isolation: "local", parentTaskId: "policy-task" });
+    db.appendChatTurn({ sessionId: "policy-task", newTitle: "same identifier", messages: [] });
+    const task = { kind: "task", id: "policy-task" } as const;
+    const chat = { kind: "chat", id: "policy-task" } as const;
+    expect(policy.readThreadMemoryPolicy(task)).toMatchObject({
+      read: true, contribute: false, contributionMode: "candidate", effectiveRead: true, effectiveContribute: false
+    });
+    expect(policy.readThreadMemoryPolicy(chat)).toMatchObject({ contributionMode: "explicit", contribute: true });
+    const explicit = policy.explicitMemoryRevision(task);
+    expect(explicit).toBe(0);
+    expect(policy.taskMemoryContributionRevision(task.id)).toBeUndefined();
+    policy.updateThreadMemoryPolicy({ ...task, contribute: true });
+    const accepted = policy.taskMemoryContributionRevision(task.id);
+    expect(accepted).toBe(1);
+    policy.updateThreadMemoryPolicy({ ...task, read: false });
+    expect(policy.canContributeTaskMemory(task.id, accepted)).toBe(true);
+    expect(policy.canReadTaskMemory(task.id)).toBe(false);
+    expect(policy.canReadTaskMemory("policy-child")).toBe(false);
+    expect(() => policy.updateThreadMemoryPolicy({ kind: "task", id: "policy-child", contribute: true })).toThrow(/不支持/);
+    expect(policy.canReadThreadMemory(chat)).toBe(true);
+    policy.updateThreadMemoryPolicy({ ...task, contribute: false });
+    expect(policy.canContributeTaskMemory(task.id)).toBe(false);
+    expect(policy.explicitMemoryRevision(task)).toBeUndefined();
+    policy.updateThreadMemoryPolicy({ ...task, contribute: true });
+    expect(policy.canContributeTaskMemory(task.id, accepted)).toBe(false);
+    expect(policy.taskMemoryContributionRevision(task.id)).toBe(3);
+    const { historySync } = await import("./history-sync.js");
+    const access = vi.spyOn(historySync, "canUseTask").mockReturnValue(false);
+    expect(() => policy.readThreadMemoryPolicy(task)).toThrow(/不支持/);
+    expect(policy.canContributeTaskMemory(task.id)).toBe(false);
+    expect(policy.explicitMemoryRevision(task)).toBeUndefined();
+    access.mockRestore();
+    allowCapture(false, true);
+    expect(policy.readThreadMemoryPolicy(task)).toMatchObject({ contribute: true, effectiveContribute: false });
+    expect(policy.canContributeTaskMemory(task.id)).toBe(false);
+  });
+
+  it("discards a genuine explicit chat contribution disabled mid-turn, even if later re-enabled", async () => {
+    allowCapture();
+    const policy = await import("./thread-memory.js");
+    const input = chat("explicit-revocation", "记住全局偏好：以后默认用单位公里。");
+    const target = { kind: "chat", id: input.sessionId } as const;
+    const old = policy.explicitMemoryRevision(target);
+    policy.updateThreadMemoryPolicy({ ...target, contribute: false });
+    expect(capture.captureChatMemories({ ...input, revision: old })).toBe(0);
+    policy.updateThreadMemoryPolicy({ ...target, contribute: true });
+    expect(capture.captureChatMemories({ ...input, revision: old })).toBe(0);
+    expect(capture.captureChatMemories({ ...input, revision: policy.explicitMemoryRevision(target) })).toBe(1);
+  });
+});

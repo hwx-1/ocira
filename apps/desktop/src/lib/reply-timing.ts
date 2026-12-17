@@ -3,7 +3,9 @@ const fields = [
   "engineMs", "queueMs", "preparedMs", "firstAttemptMs", "firstSignalMs", "firstTextMs",
   "calls", "attempts", "retries", "fallbacks", "retryWaitMs", "summaries", "compactionMs",
   "contextWindow", "contextEstimatedTokens", "contextOmittedDetails", "contextOmittedMessages",
-  "contextCompactions", "contextRejections",
+  "contextInputLimit", "contextSystemTokens", "contextToolsTokens", "contextMessageTokens",
+  "contextProjectedAssistantMessages", "contextCompactions", "contextRejections",
+  "contextPolicyBlocks", "contextMemoryBlocks", "contextMemoryOmitted", "contextSkillBodies", "contextSkillDeferred", "contextSkillIndexesOmitted",
   "plans", "planMs", "relayPrepareMs", "relayFirstMs", "relayAttempts"
 ] as const;
 type Metrics = Partial<Record<typeof fields[number] | "acceptedMs" | "bridgeMs" | "commitMs" | "frameMs" | "totalMs", number>>;

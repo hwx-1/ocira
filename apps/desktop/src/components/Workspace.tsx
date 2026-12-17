@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentProps } from "react";
+import React, { lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentProps } from "react";
 import type { CloudSession, SandboxMode, TaskModelChoice } from "@myagent/protocol-sdk";
 import { useExecutionActivity } from "./visual/execution-activity";
 import { useWorkspace } from "../hooks/useWorkspace";
@@ -17,29 +17,16 @@ import { rewriteProgress } from "./editor/rewrite-progress";
 import { TaskThread } from "./TaskThread";
 import { taskPrediction } from "../lib/prompt-prediction";
 import { NewThread } from "./NewThread";
-import { BotChatView, ChatView } from "./ChatView";
-import { GroupChatView } from "./GroupChatView";
 // 编辑器（Monaco ~3MB）按需加载：只有第一次进「编辑器」才拉产物，不拖慢启动
 const FilesView = lazy(() => import("./FilesView").then((m) => ({ default: m.FilesView })));
-import { OPEN_SETTINGS_EVENT, SettingsShell, type OpenSettingsDetail } from "./settings/SettingsShell";
 import type { SectionId } from "./settings/registry";
-import { ChangesPanel, type WorktreeDiffState } from "./ChangesPanel";
-import { ShellWorkspace } from "./shell/ShellWorkspace";
-import { DockBrowserPane, DockTerminalPane } from "./DockToolPanes";
-import { WorktreesView, type DispatchJob } from "./worktrees/WorktreesView";
-import { GitPanel } from "./git/GitPanel";
-import { TaskChangesView } from "./changes/TaskChangesView";
 import { dockLayout } from "../lib/dock-layout";
 import { useShell, type PaneInit } from "../store/shell";
 import { Composer, type PendingAttachment } from "./Composer";
+import { ThreadMemoryControls } from "./ThreadMemoryControls";
 import { FullAccessConfirmDialog } from "./FullAccessConfirmDialog";
 import { canMigrateEditors } from "../lib/editor-migration";
 import { finishMigrationOnboarding, migrationOnboardingPending } from "../lib/migration-onboarding";
-import { ProjectArchiveDialog } from "./ProjectArchiveDialog";
-import { MemoryPanel, ModelsPanel, PluginsPanel } from "./LibraryPanels";
-import { AgentTeamPanel } from "./AgentTeamPanel";
-import { BotsPanel } from "./BotsPanel";
-import { BotQuickCreateModal } from "./BotCreateFlow";
 import { BROWSER_ANNOTATE_EVENT, type BrowserAnnotationPayload } from "../lib/browser";
 import { loadPrefs, notifyPrefsChanged, savePrefs } from "../lib/prefs";
 import { taskRouteRequest } from "../lib/task-models";
@@ -49,11 +36,36 @@ import { seedAttachmentPreviews } from "../lib/attachment-cache";
 import { clearDraft, draftMatchesReturn, loadDraft, saveDraft } from "../lib/draft-store";
 import { baseName, formatCount, isAbsolutePath, joinPath, type AccountOverview, type FileProposal, type ChatMessageView, type TaskSummary } from "../lib/workspace-types";
 import { emptyTaskUnreadState, syncTaskUnread, type TaskUnreadState } from "../lib/task-activity";
+import { DELEGATED_OVERLAY_EVENT, DelegatedOverlayAllowed } from "../lib/delegated-overlay";
 import { daemonRpc } from "../lib/daemon-rpc";
 import { useShortcuts } from "../lib/shortcuts";
 import { useVoiceInput } from "../hooks/useVoiceInput";
 import { subscribeVoice } from "../lib/voice";
 import { PetOverlay } from "./PetOverlay";
+
+import { DeferredWorkspaceView } from "./DeferredWorkspaceView";
+import { OPEN_SETTINGS_EVENT, type OpenSettingsDetail } from "./settings/settings-open-event";
+import type { WorktreeDiffState } from "./ChangesPanel";
+import type { DispatchJob } from "./worktrees/WorktreesView";
+
+const GroupChatView = lazy(() => import("./GroupChatView").then(m => ({ default: m.GroupChatView })));
+const ChatView = lazy(() => import("./ChatView").then(m => ({ default: m.ChatView })));
+const BotChatView = lazy(() => import("./ChatView").then(m => ({ default: m.BotChatView })));
+const SettingsShell = lazy(() => import("./settings/SettingsShell").then(m => ({ default: m.SettingsShell })));
+const ChangesPanel = lazy(() => import("./ChangesPanel").then(m => ({ default: m.ChangesPanel })));
+const ShellWorkspace = lazy(() => import("./shell/ShellWorkspace").then(m => ({ default: m.ShellWorkspace })));
+const DockTerminalPane = lazy(() => import("./DockToolPanes").then(m => ({ default: m.DockTerminalPane })));
+const DockBrowserPane = lazy(() => import("./DockToolPanes").then(m => ({ default: m.DockBrowserPane })));
+const WorktreesView = lazy(() => import("./worktrees/WorktreesView").then(m => ({ default: m.WorktreesView })));
+const GitPanel = lazy(() => import("./git/GitPanel").then(m => ({ default: m.GitPanel })));
+const TaskChangesView = lazy(() => import("./changes/TaskChangesView").then(m => ({ default: m.TaskChangesView })));
+const ProjectArchiveDialog = lazy(() => import("./ProjectArchiveDialog").then(m => ({ default: m.ProjectArchiveDialog })));
+const MemoryPanel = lazy(() => import("./LibraryPanels").then(m => ({ default: m.MemoryPanel })));
+const ModelsPanel = lazy(() => import("./LibraryPanels").then(m => ({ default: m.ModelsPanel })));
+const PluginsPanel = lazy(() => import("./LibraryPanels").then(m => ({ default: m.PluginsPanel })));
+const AgentTeamPanel = lazy(() => import("./AgentTeamPanel").then(m => ({ default: m.AgentTeamPanel })));
+const BotsPanel = lazy(() => import("./BotsPanel").then(m => ({ default: m.BotsPanel })));
+const BotQuickCreateModal = lazy(() => import("./BotCreateFlow").then(m => ({ default: m.BotQuickCreateModal })));
 
 const MigrationModal = lazy(() => import("./MigrationWizard").then(m => ({ default: m.MigrationModal })));
 
@@ -79,13 +91,15 @@ function loadExtraRoots(): string[] {
 interface WorkspaceProps {
   session: CloudSession | null;
   busy: boolean;
+  authenticated: boolean;
   onLogout: () => void;
 }
 
 /** 登录后的 Codex 式工作台：左侧任务线程 + 中央对话流（支持同任务续跑）+ 右侧变更面板 */
-export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
+export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceProps) {
   const { t, lang } = useI18n();
-  const ws = useWorkspace(true);
+  const transport = useWorkspace(authenticated);
+  const ws = authenticated ? transport : { ...transport, connState: "closed" as const };
   // 权限档位同时显示在 Composer；设置页复用同一份状态，避免两处各读一份
   const daemonSettings = useDaemonSettings(ws.connState === "open");
   const hiddenModelsKey = JSON.stringify([...daemonSettings.settings.models.hiddenIds].sort());
@@ -140,6 +154,12 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
   const [groupCreation, setGroupCreation] = useState<{ botId?: string } | null>(null);
   const [teamRequest, setTeamRequest] = useState<{ botId: string; sessionId: string | null } | null>(null);
   const [agentDialogOpen, setAgentDialogOpen] = useState(false);
+  const [delegatedOverlayOpen, setDelegatedOverlayOpen] = useState(false);
+  useEffect(() => {
+    const onChange = (event: Event) => setDelegatedOverlayOpen((event as CustomEvent).detail === true);
+    window.addEventListener(DELEGATED_OVERLAY_EVENT, onChange);
+    return () => window.removeEventListener(DELEGATED_OVERLAY_EVENT, onChange);
+  }, []);
   const [quickCreateBusy, setQuickCreateBusy] = useState(false);
   const dockOpen = useShell((state) => state.dockOpen);
   const dockTab = useShell((state) => state.dockTab);
@@ -225,7 +245,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
     : view === "groups" ? groupProjectPath
     : effectiveWorkspace) || effectiveWorkspace;
   // 语音输入热键（全局）：识别结果通过事件注入当前输入框
-  useVoiceInput(true);
+  useVoiceInput(authenticated);
   const [voiceError, setVoiceError] = useState<string | null>(null);
   useEffect(
     () => subscribeVoice((state, message) => setVoiceError(state === "error" ? message ?? "语音输入失败" : null)),
@@ -543,7 +563,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
       notifyPrefsChanged();
       return true;
     }
-  }, !migrationOpen);
+  }, authenticated && !migrationOpen);
 
   /** 文件登记在引擎中，任务只引用附件 ID；只保留缩略图字节在输入框里。 */
   const handleAttach = useCallback(async (files: File[]) => {
@@ -913,7 +933,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
     onRefresh: ws.refreshMemories, onAdd: ws.addMemory, onUpdate: ws.updateMemory, onDelete: ws.deleteMemory
   };
 
-  const dockVisible = dockOpen;
+  const dockVisible = authenticated && dockOpen;
   const focusedTools = dockVisible && toolsLayout.focused;
   const primaryHidden = focusedTools || view === "workspace";
   const dockTask = view === "tasks" ? selectedTask : null;
@@ -925,6 +945,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
   };
 
   return (
+    <DelegatedOverlayAllowed.Provider value={authenticated}>
     <DecisionContext.Provider value={{
       details: ws.details, approvals: ws.approvals, connected: ws.connState === "open",
       approvalsReady: ws.approvalsReady, busy: approvalBusy, ensureDetail: ws.ensureDetail,
@@ -1006,42 +1027,46 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
         </div>
       )}
       {view === "groups" ? (
-        <GroupChatView
-          collab={collab}
-          skills={ws.skills}
-          onRefreshSkills={() => void ws.refreshSkills(effectiveWorkspace || undefined)}
-          creation={groupCreation}
-          setCreation={setGroupCreation}
-          projects={ws.projects}
-          approvals={ws.approvals}
-          approvalBusy={approvalBusy}
-          onResolve={(id, approved) => void handleResolve(id, approved)}
-          onOpenTask={handleSelect}
-          disabled={ws.connState !== "open"}
-          dockOpen={dockSplit}
-          toolbar={<DockToolsButton compact />}
-          onProjectPathChange={setGroupProjectPath}
-        />
+        <DeferredWorkspaceView>
+          <GroupChatView
+            collab={collab}
+            skills={ws.skills}
+            onRefreshSkills={() => void ws.refreshSkills(effectiveWorkspace || undefined)}
+            creation={groupCreation}
+            setCreation={setGroupCreation}
+            projects={ws.projects}
+            approvals={ws.approvals}
+            approvalBusy={approvalBusy}
+            onResolve={(id, approved) => void handleResolve(id, approved)}
+            onOpenTask={handleSelect}
+            disabled={ws.connState !== "open"}
+            dockOpen={dockSplit}
+            toolbar={<DockToolsButton compact />}
+            onProjectPathChange={setGroupProjectPath}
+          />
+        </DeferredWorkspaceView>
       ) : view === "chat" ? (
-        <ChatView
-          chat={chat}
-          teamRequest={teamRequest}
-          onTeamRequestHandled={() => setTeamRequest(null)}
-          agentProfiles={{ create: collab.createBot, update: collab.updateBot, onModalChange: setAgentDialogOpen }}
-          models={ws.models}
-          taskModels={ws.taskModels}
-          experts={enabledExperts}
-          bots={collab.bots}
-          skills={ws.skills}
-          onRefreshSkills={() => void ws.refreshSkills(effectiveWorkspace || undefined)}
-          workspacePath={effectiveWorkspace}
-          disabled={ws.connState !== "open"}
-          dockOpen={dockSplit}
-          toolbar={<DockToolsButton />}
-          onInspectExecution={loadChatExecution}
-          renderExecution={renderChatExecution}
-          executionTasks={executionTasks}
-        />
+        <DeferredWorkspaceView>
+          <ChatView
+            chat={chat}
+            teamRequest={teamRequest}
+            onTeamRequestHandled={() => setTeamRequest(null)}
+            agentProfiles={{ create: collab.createBot, update: collab.updateBot, onModalChange: setAgentDialogOpen }}
+            models={ws.models}
+            taskModels={ws.taskModels}
+            experts={enabledExperts}
+            bots={collab.bots}
+            skills={ws.skills}
+            onRefreshSkills={() => void ws.refreshSkills(effectiveWorkspace || undefined)}
+            workspacePath={effectiveWorkspace}
+            disabled={ws.connState !== "open"}
+            dockOpen={dockSplit}
+            toolbar={<DockToolsButton />}
+            onInspectExecution={loadChatExecution}
+            renderExecution={renderChatExecution}
+            executionTasks={executionTasks}
+          />
+        </DeferredWorkspaceView>
       ) : selectedTask ? (
         <TaskThread
           task={selectedTask}
@@ -1053,7 +1078,10 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
           onRefresh={handleRefresh}
           onOpenWeb={() => window.open(WEB_WORKBENCH_URL, "_blank", "noreferrer")}
           changesOpen={dockSplit}
-          toolbar={<DockToolsButton compact />}
+          toolbar={<>
+            {!selectedTask.workerId && <ThreadMemoryControls target={{ kind: "task", id: selectedTask.id }} disabled={ws.connState !== "open"} />}
+            <DockToolsButton compact />
+          </>}
           onOpenChanges={(filePath?: string) => {
             if (filePath) setFocusChangeFile({ path: filePath, nonce: Date.now() });
             setDockTab("changes");
@@ -1097,35 +1125,37 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
           data-titlebar-inset="pane"
           data-tauri-drag-region
         >
-          <BotChatView
-            key={chatBot.id}
-            bot={chatBot}
-            dockOpen={dockSplit}
-            toolbar={<DockToolsButton compact />}
-            visible={botChatVisible && !primaryHidden && !panel && !quickCreateBotMode}
-            autoKickoff={kickoffBotId === chatBot.id}
-            onKickoffConsumed={() => setKickoffBotId((cur) => (cur === chatBot.id ? null : cur))}
-            projects={ws.projects}
-            models={ws.models}
-            taskModels={ws.taskModels}
-            bots={collab.bots}
-            skills={ws.skills}
-            onRefreshSkills={() => void ws.refreshSkills(chatBot.projectPath || effectiveWorkspace || undefined)}
-            automations={collab.automations.filter((a) => a.botId === chatBot.id)}
-            botRuns={collab.botRuns.filter((r) => r.botId === chatBot.id)}
-            disabled={ws.connState !== "open"}
-            onManage={() => openBotSettings(chatBot.id)}
-            onOpenTask={openBotTask}
-            onInspectExecution={loadChatExecution}
-            renderExecution={renderChatExecution}
-            executionTasks={executionTasks}
-            onUpdateBotModel={async (botId, preferredModelId, reasoningEffort) => {
-              await collab.updateBot(botId, { preferredModelId, reasoningEffort });
-            }}
-            onRunAutomation={async (automationId) => {
-              await collab.runAutomation(automationId);
-            }}
-          />
+          <DeferredWorkspaceView>
+            <BotChatView
+              key={chatBot.id}
+              bot={chatBot}
+              dockOpen={dockSplit}
+              toolbar={<DockToolsButton compact />}
+              visible={botChatVisible && !primaryHidden && !panel && !quickCreateBotMode}
+              autoKickoff={kickoffBotId === chatBot.id}
+              onKickoffConsumed={() => setKickoffBotId((cur) => (cur === chatBot.id ? null : cur))}
+              projects={ws.projects}
+              models={ws.models}
+              taskModels={ws.taskModels}
+              bots={collab.bots}
+              skills={ws.skills}
+              onRefreshSkills={() => void ws.refreshSkills(chatBot.projectPath || effectiveWorkspace || undefined)}
+              automations={collab.automations.filter((a) => a.botId === chatBot.id)}
+              botRuns={collab.botRuns.filter((r) => r.botId === chatBot.id)}
+              disabled={ws.connState !== "open"}
+              onManage={() => openBotSettings(chatBot.id)}
+              onOpenTask={openBotTask}
+              onInspectExecution={loadChatExecution}
+              renderExecution={renderChatExecution}
+              executionTasks={executionTasks}
+              onUpdateBotModel={async (botId, preferredModelId, reasoningEffort) => {
+                await collab.updateBot(botId, { preferredModelId, reasoningEffort });
+              }}
+              onRunAutomation={async (automationId) => {
+                await collab.runAutomation(automationId);
+              }}
+            />
+          </DeferredWorkspaceView>
         </div>
       )}
 
@@ -1143,7 +1173,9 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
             <DockToolsButton compact />
           </div>
           <div className="min-h-0 flex-1">
-            <ShellWorkspace defaultCwd={contextProjectPath} connected={ws.connState === "open"} tasks={ws.tasks} visible={view === "workspace" && !focusedTools} />
+            <DeferredWorkspaceView>
+              <ShellWorkspace defaultCwd={contextProjectPath} connected={ws.connState === "open"} tasks={ws.tasks} visible={authenticated && view === "workspace" && !focusedTools} />
+            </DeferredWorkspaceView>
           </div>
         </div>
       )}
@@ -1151,123 +1183,135 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
 
 
       {panel === "experts" && (
-        <AgentTeamPanel
-          bots={collab.bots}
-          profiles={{ create: collab.createBot, update: collab.updateBot }}
-          groups={collab.groups}
-          models={ws.models}
-          taskModels={ws.taskModels}
-          projects={ws.projects}
-          chatProject={chat.activeId ? chat.activeProjectPath ?? "" : effectiveWorkspace}
-          chatBusy={chat.loadingHistory || chat.dispatching || chat.streaming}
-          onSync={syncTeam}
-          onUseAgent={botId => {
-            setTeamRequest({ botId, sessionId: chat.activeId });
-            setPanel(null);
-            openConversationView("chat");
-          }}
-          onChat={openBotChat}
-          onManage={openBotSettings}
-          experts={ws.experts}
-          connected={ws.connState === "open"}
-          onClose={() => setPanel(null)}
-          onRefresh={ws.refreshExperts}
-          onSave={ws.saveExpert}
-          onDelete={ws.deleteExpert}
-          onSetEnabled={ws.setExpertEnabled}
-          onDuplicate={ws.duplicateExpert}
-          onResetBuiltin={ws.resetBuiltinExpert}
-          onExport={ws.exportExperts}
-          onImport={ws.importExperts}
-        />
+        <DeferredWorkspaceView onClose={() => setPanel(null)}>
+          <AgentTeamPanel
+            bots={collab.bots}
+            profiles={{ create: collab.createBot, update: collab.updateBot }}
+            groups={collab.groups}
+            models={ws.models}
+            taskModels={ws.taskModels}
+            projects={ws.projects}
+            chatProject={chat.activeId ? chat.activeProjectPath ?? "" : effectiveWorkspace}
+            chatBusy={chat.loadingHistory || chat.dispatching || chat.streaming}
+            onSync={syncTeam}
+            onUseAgent={botId => {
+              setTeamRequest({ botId, sessionId: chat.activeId });
+              setPanel(null);
+              openConversationView("chat");
+            }}
+            onChat={openBotChat}
+            onManage={openBotSettings}
+            experts={ws.experts}
+            connected={ws.connState === "open"}
+            onClose={() => setPanel(null)}
+            onRefresh={ws.refreshExperts}
+            onSave={ws.saveExpert}
+            onDelete={ws.deleteExpert}
+            onSetEnabled={ws.setExpertEnabled}
+            onDuplicate={ws.duplicateExpert}
+            onResetBuiltin={ws.resetBuiltinExpert}
+            onExport={ws.exportExperts}
+            onImport={ws.importExperts}
+          />
+        </DeferredWorkspaceView>
       )}
       {panel === "models" && (
-        <ModelsPanel
-          models={ws.models} taskModels={ws.taskModels} onAddPersonal={ws.addPersonalModel} onUpdatePersonal={ws.updatePersonalModel}
-          onLoadRemoteModels={ws.loadRemoteModels}
-          onToggle={ws.toggleModel} onClose={() => setPanel(null)} onRefresh={ws.refreshModels}
-        />
+        <DeferredWorkspaceView onClose={() => setPanel(null)}>
+          <ModelsPanel
+            models={ws.models} taskModels={ws.taskModels} onAddPersonal={ws.addPersonalModel} onUpdatePersonal={ws.updatePersonalModel}
+            onLoadRemoteModels={ws.loadRemoteModels}
+            onToggle={ws.toggleModel} onClose={() => setPanel(null)} onRefresh={ws.refreshModels}
+          />
+        </DeferredWorkspaceView>
       )}
       {panel === "plugins" && (
-        <PluginsPanel
-          plugins={ws.plugins}
-          onClose={() => setPanel(null)}
-          onRefresh={ws.refreshPlugins}
-          onInstall={(source) => ws.installPlugin(source)}
-          onUninstall={(id) => ws.uninstallPlugin(id)}
-        />
+        <DeferredWorkspaceView onClose={() => setPanel(null)}>
+          <PluginsPanel
+            plugins={ws.plugins}
+            onClose={() => setPanel(null)}
+            onRefresh={ws.refreshPlugins}
+            onInstall={(source) => ws.installPlugin(source)}
+            onUninstall={(id) => ws.uninstallPlugin(id)}
+          />
+        </DeferredWorkspaceView>
       )}
       {panel === "memory" && (
-        <MemoryPanel
-          {...memoryManager}
-          onClose={() => setPanel(null)}
-          onOpenSettings={() => {
-            setPanel(null);
-            showSettings("personalization");
-          }}
-        />
+        <DeferredWorkspaceView onClose={() => setPanel(null)}>
+          <MemoryPanel
+            {...memoryManager}
+            onClose={() => setPanel(null)}
+            onOpenSettings={() => {
+              setPanel(null);
+              showSettings("personalization");
+            }}
+          />
+        </DeferredWorkspaceView>
       )}
       {panel === "bots" && (
-        <BotsPanel
-          bots={collab.bots}
-          automations={collab.automations}
-          botRuns={collab.botRuns}
-          projects={ws.projects}
-          experts={ws.experts}
-          models={ws.models}
-          taskModels={ws.taskModels}
-          collab={collab}
-          initialBotId={manageBotId}
-          onClose={() => setPanel(null)}
-          onRefresh={async () => {
-            await Promise.all([collab.refreshBots(), collab.refreshAutomations(), collab.refreshBotRuns(), ws.refreshModels(), ws.refreshExperts()]);
-          }}
-          onOpenChat={openBotChat}
-          onOpenTask={openBotTask}
-        />
+        <DeferredWorkspaceView onClose={() => setPanel(null)}>
+          <BotsPanel
+            bots={collab.bots}
+            automations={collab.automations}
+            botRuns={collab.botRuns}
+            projects={ws.projects}
+            experts={ws.experts}
+            models={ws.models}
+            taskModels={ws.taskModels}
+            collab={collab}
+            initialBotId={manageBotId}
+            onClose={() => setPanel(null)}
+            onRefresh={async () => {
+              await Promise.all([collab.refreshBots(), collab.refreshAutomations(), collab.refreshBotRuns(), ws.refreshModels(), ws.refreshExperts()]);
+            }}
+            onOpenChat={openBotChat}
+            onOpenTask={openBotTask}
+          />
+        </DeferredWorkspaceView>
       )}
 
       {quickCreateBotMode && (
-        <BotQuickCreateModal
-          open
-          templates={collab.botTemplates}
-          loadingTemplates={false}
-          initialMode={quickCreateBotMode}
-          experts={ws.experts}
-          models={ws.models}
-          taskModels={ws.taskModels}
-          projects={ws.projects}
-          existingBotCount={collab.bots.length}
-          busy={quickCreateBusy}
-          onCancel={() => setQuickCreateBotMode(null)}
-          onSubmit={async (input, options) => {
-            setQuickCreateBusy(true);
-            try {
-              const bot = await collab.createBot(input);
-              // 本机导入已触发 models.updated，首次对话无需等待云端目录刷新。
-              setQuickCreateBotMode(null);
-              if (options.startFirstRun) openBotChat(bot.id, { kickoff: true });
-              else openBotChat(bot.id);
-            } catch (err) {
-              setSubmitError(err instanceof Error ? err.message : String(err));
-            } finally {
-              setQuickCreateBusy(false);
-            }
-          }}
-          onImport={async (input, options) => {
-            setQuickCreateBusy(true);
-            try {
-              const bot = await collab.importBotBundle(input);
-              setQuickCreateBotMode(null);
-              if (options.startFirstRun) openBotChat(bot.id, { kickoff: true });
-              else openBotChat(bot.id);
-            } catch (err) {
-              setSubmitError(err instanceof Error ? err.message : String(err));
-            } finally {
-              setQuickCreateBusy(false);
-            }
-          }}
-        />
+        <DeferredWorkspaceView onClose={() => setQuickCreateBotMode(null)}>
+          <BotQuickCreateModal
+            open
+            templates={collab.botTemplates}
+            loadingTemplates={false}
+            initialMode={quickCreateBotMode}
+            experts={ws.experts}
+            models={ws.models}
+            taskModels={ws.taskModels}
+            projects={ws.projects}
+            existingBotCount={collab.bots.length}
+            busy={quickCreateBusy}
+            onCancel={() => setQuickCreateBotMode(null)}
+            onSubmit={async (input, options) => {
+              setQuickCreateBusy(true);
+              try {
+                const bot = await collab.createBot(input);
+                // 本机导入已触发 models.updated，首次对话无需等待云端目录刷新。
+                setQuickCreateBotMode(null);
+                if (options.startFirstRun) openBotChat(bot.id, { kickoff: true });
+                else openBotChat(bot.id);
+              } catch (err) {
+                setSubmitError(err instanceof Error ? err.message : String(err));
+              } finally {
+                setQuickCreateBusy(false);
+              }
+            }}
+            onImport={async (input, options) => {
+              setQuickCreateBusy(true);
+              try {
+                const bot = await collab.importBotBundle(input);
+                setQuickCreateBotMode(null);
+                if (options.startFirstRun) openBotChat(bot.id, { kickoff: true });
+                else openBotChat(bot.id);
+              } catch (err) {
+                setSubmitError(err instanceof Error ? err.message : String(err));
+              } finally {
+                setQuickCreateBusy(false);
+              }
+            }}
+          />
+        </DeferredWorkspaceView>
       )}
 
       <RightDock
@@ -1290,7 +1334,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
           />
         }
         filesPane={
-          <Suspense fallback={<div className="flex h-full items-center justify-center text-xs text-fg-muted">正在加载编辑器…</div>}>
+          <DeferredWorkspaceView>
             <FilesView
               hidden={false}
               docked={!toolsLayout.focused}
@@ -1315,153 +1359,165 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
               onManageModels={() => setPanel("models")}
               onOpenTask={handleSelect}
             />
-          </Suspense>
+          </DeferredWorkspaceView>
         }
         changesPane={
           dockTask ? (
             <div className="flex h-full min-h-0 flex-col">
               <div className="min-h-0 flex-1">
-                <TaskChangesView
-                  task={dockTask}
-                  worktreePathOverride={detail?.worktree?.worktreePath}
-                  baseRefOverride={detail?.worktree?.baseRef}
-                  compact={!toolsLayout.focused}
-                  connected={ws.connState === "open"}
-                  active={dockVisible && dockTab === "changes"}
-                  focusFileRequest={focusChangeFile}
-                  onExpand={() => setDockMaximized(true)}
-                  onFollowUp={async (taskId, prompt) => {
-                    await ws.followUp(taskId, prompt, { attachmentIds: [] });
-                  }}
-                  onOpenFile={openFileInDock}
-                  onApply={handleApplyWorktree}
-                  onDiscard={handleDiscardWorktree}
-                  worktreeBusy={worktreeBusy}
-                  worktreeMessage={worktreeMessage}
-                />
+                <DeferredWorkspaceView>
+                  <TaskChangesView
+                    task={dockTask}
+                    worktreePathOverride={detail?.worktree?.worktreePath}
+                    baseRefOverride={detail?.worktree?.baseRef}
+                    compact={!toolsLayout.focused}
+                    connected={ws.connState === "open"}
+                    active={dockVisible && dockTab === "changes"}
+                    focusFileRequest={focusChangeFile}
+                    onExpand={() => setDockMaximized(true)}
+                    onFollowUp={async (taskId, prompt) => {
+                      await ws.followUp(taskId, prompt, { attachmentIds: [] });
+                    }}
+                    onOpenFile={openFileInDock}
+                    onApply={handleApplyWorktree}
+                    onDiscard={handleDiscardWorktree}
+                    worktreeBusy={worktreeBusy}
+                    worktreeMessage={worktreeMessage}
+                  />
+                </DeferredWorkspaceView>
               </div>
               {dockPendingApprovals.length > 0 && (
                 <div className="max-h-[34%] shrink-0 overflow-y-auto border-t border-line p-2">
                   <div className="px-1 pb-1 text-[11px] font-medium text-fg-muted">
                     待处理审批 · {dockPendingApprovals.length}
                   </div>
-                  <ChangesPanel
-                    approvalsOnly
-                    task={dockTask}
-                    detail={detail}
-                    pendingApprovals={dockPendingApprovals}
-                    approvalBusy={approvalBusy}
-                    onResolve={(id, approved, feedback) => void handleResolve(id, approved, undefined, feedback)}
-                    worktreeDiff={worktreeDiff}
-                    onRefreshDiff={() => void refreshWorktreeDiff()}
-                    onApply={() => void handleApplyWorktree()}
-                    onDiscard={() => void handleDiscardWorktree()}
-                    worktreeBusy={worktreeBusy}
-                    worktreeMessage={worktreeMessage}
-                  />
+                  <DeferredWorkspaceView>
+                    <ChangesPanel
+                      approvalsOnly
+                      task={dockTask}
+                      detail={detail}
+                      pendingApprovals={dockPendingApprovals}
+                      approvalBusy={approvalBusy}
+                      onResolve={(id, approved, feedback) => void handleResolve(id, approved, undefined, feedback)}
+                      worktreeDiff={worktreeDiff}
+                      onRefreshDiff={() => void refreshWorktreeDiff()}
+                      onApply={() => void handleApplyWorktree()}
+                      onDiscard={() => void handleDiscardWorktree()}
+                      worktreeBusy={worktreeBusy}
+                      worktreeMessage={worktreeMessage}
+                    />
+                  </DeferredWorkspaceView>
                 </div>
               )}
             </div>
           ) : (
+            <DeferredWorkspaceView>
+              <GitPanel
+                reviewOnly
+                defaultPath={contextProjectPath}
+                active={dockVisible && dockTab === "changes"}
+                connected={ws.connState === "open"}
+                projects={ws.projects}
+                tasks={ws.tasks}
+                selectedTaskId={null}
+                compact={!toolsLayout.focused}
+                onExpand={() => setDockMaximized(true)}
+                onFollowUp={async (taskId, prompt) => { await ws.followUp(taskId, prompt, { attachmentIds: [] }); }}
+                onOpenFile={openFileInDock}
+              />
+            </DeferredWorkspaceView>
+          )
+        }
+        terminalPane={<DeferredWorkspaceView><DockTerminalPane cwd={contextProjectPath} connected={ws.connState === "open"} /></DeferredWorkspaceView>}
+        browserPane={<DeferredWorkspaceView><DockBrowserPane navigationRequest={browserRequest} overlayOpen={!authenticated || delegatedOverlayOpen || agentDialogOpen || (view === "tasks" && execution.mode === "board") || dockMenuOpen || Boolean(panel) || Boolean(quickCreateBotMode) || Boolean(groupCreation) || settingsOpen || migrationOpen || fullAccessConfirmOpen} /></DeferredWorkspaceView>}
+        gitPane={
+          <DeferredWorkspaceView>
             <GitPanel
-              reviewOnly
-              defaultPath={contextProjectPath}
-              active={dockVisible && dockTab === "changes"}
               connected={ws.connState === "open"}
               projects={ws.projects}
               tasks={ws.tasks}
-              selectedTaskId={null}
+              selectedTaskId={dockTask?.id ?? null}
+              defaultPath={contextProjectPath}
+              active={dockVisible && dockTab === "git"}
               compact={!toolsLayout.focused}
               onExpand={() => setDockMaximized(true)}
-              onFollowUp={async (taskId, prompt) => { await ws.followUp(taskId, prompt, { attachmentIds: [] }); }}
+              onFollowUp={async (taskId, prompt) => {
+                await ws.followUp(taskId, prompt, { attachmentIds: [] });
+              }}
               onOpenFile={openFileInDock}
             />
-          )
-        }
-        terminalPane={<DockTerminalPane cwd={contextProjectPath} connected={ws.connState === "open"} />}
-        browserPane={<DockBrowserPane navigationRequest={browserRequest} overlayOpen={agentDialogOpen || (view === "tasks" && execution.mode === "board") || dockMenuOpen || Boolean(panel) || Boolean(quickCreateBotMode) || Boolean(groupCreation) || settingsOpen || migrationOpen || fullAccessConfirmOpen} />}
-        gitPane={
-          <GitPanel
-            connected={ws.connState === "open"}
-            projects={ws.projects}
-            tasks={ws.tasks}
-            selectedTaskId={dockTask?.id ?? null}
-            defaultPath={contextProjectPath}
-            active={dockVisible && dockTab === "git"}
-            compact={!toolsLayout.focused}
-            onExpand={() => setDockMaximized(true)}
-            onFollowUp={async (taskId, prompt) => {
-              await ws.followUp(taskId, prompt, { attachmentIds: [] });
-            }}
-            onOpenFile={openFileInDock}
-          />
+          </DeferredWorkspaceView>
         }
         worktreesPane={
-          <WorktreesView
-            tasks={ws.tasks}
-            details={ws.details}
-            projects={ws.projects}
-            taskModels={ws.taskModels}
-            experts={ws.experts}
-            connected={ws.connState === "open"}
-            onDispatch={handleDispatchWorktrees}
-            onOpenTask={(taskId, openChanges) => {
-              handleSelect(taskId);
-              if (openChanges) setDockTab("changes");
-            }}
-            onApply={async (taskId) => {
-              await ws.applyWorktree(taskId);
-            }}
-            onDiscard={async (taskId) => {
-              await ws.discardWorktree(taskId);
-            }}
-            onCancel={async (taskId) => {
-              await ws.cancelTask(taskId);
-            }}
-            onEnsureDetail={(taskId) => void ws.ensureDetail(taskId)}
-          />
+          <DeferredWorkspaceView>
+            <WorktreesView
+              tasks={ws.tasks}
+              details={ws.details}
+              projects={ws.projects}
+              taskModels={ws.taskModels}
+              experts={ws.experts}
+              connected={ws.connState === "open"}
+              onDispatch={handleDispatchWorktrees}
+              onOpenTask={(taskId, openChanges) => {
+                handleSelect(taskId);
+                if (openChanges) setDockTab("changes");
+              }}
+              onApply={async (taskId) => {
+                await ws.applyWorktree(taskId);
+              }}
+              onDiscard={async (taskId) => {
+                await ws.discardWorktree(taskId);
+              }}
+              onCancel={async (taskId) => {
+                await ws.cancelTask(taskId);
+              }}
+              onEnsureDetail={(taskId) => void ws.ensureDetail(taskId)}
+            />
+          </DeferredWorkspaceView>
         }
       />
 
       {settingsOpen && (
-        <SettingsShell
-          connected={ws.connState === "open"}
-          daemon={daemonSettings}
-          memoryManager={memoryManager}
-          onOpenProjectArchive={() => setProjectArchive({ path: "" })}
-          onMigrationChanged={refreshMigratedProjects}
-          onOpenMigratedProject={(path) => {
-            setSettingsOpen(false);
-            startNewThread(path);
-          }}
-          overview={account}
-          session={session}
-          initialSection={settingsRoute.section}
-          routeNonce={settingsRoute.nonce}
-          onSectionChange={(section) => setSettingsRoute((prev) => ({ ...prev, section }))}
-          onBack={() => setSettingsOpen(false)}
-          onRefreshLocal={refreshAccount}
-          onManageModels={() => {
-            setSettingsOpen(false);
-            setPanel("models");
-          }}
-          onLogout={() => {
-            setSettingsOpen(false);
-            onLogout();
-          }}
-          onOpenWeb={() => window.open(WEB_WORKBENCH_URL, "_blank", "noreferrer")}
-        />
+        <DeferredWorkspaceView onClose={() => setSettingsOpen(false)}>
+          <SettingsShell
+            connected={ws.connState === "open"}
+            daemon={daemonSettings}
+            memoryManager={memoryManager}
+            onOpenProjectArchive={() => setProjectArchive({ path: "" })}
+            onMigrationChanged={refreshMigratedProjects}
+            onOpenMigratedProject={(path) => {
+              setSettingsOpen(false);
+              startNewThread(path);
+            }}
+            overview={account}
+            session={session}
+            initialSection={settingsRoute.section}
+            routeNonce={settingsRoute.nonce}
+            onSectionChange={(section) => setSettingsRoute((prev) => ({ ...prev, section }))}
+            onBack={() => setSettingsOpen(false)}
+            onRefreshLocal={refreshAccount}
+            onManageModels={() => {
+              setSettingsOpen(false);
+              setPanel("models");
+            }}
+            onLogout={() => {
+              setSettingsOpen(false);
+              onLogout();
+            }}
+            onOpenWeb={() => window.open(WEB_WORKBENCH_URL, "_blank", "noreferrer")}
+          />
+        </DeferredWorkspaceView>
       )}
 
-      {projectArchive && <ProjectArchiveDialog projects={ws.projects}
+      {projectArchive && <DeferredWorkspaceView onClose={() => setProjectArchive(null)}><ProjectArchiveDialog projects={ws.projects}
         initialProjectPath={projectArchive.path} connected={ws.connState === "open"}
-        onClose={() => setProjectArchive(null)} />}
+        onClose={() => setProjectArchive(null)} /></DeferredWorkspaceView>}
 
       <PetOverlay tasks={ws.tasks} />
 
-      <RemoteComputerApproval />
+      {authenticated && <RemoteComputerApproval />}
 
-      {migrationOpen && <Suspense fallback={null}>
+      {migrationOpen && <DeferredWorkspaceView onClose={() => setMigrationOpen(false)}>
         <MigrationModal
           open={migrationOpen}
           connected={ws.connState === "open"}
@@ -1470,7 +1526,7 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
           onOpenProject={startNewThread}
           onOpenArchive={() => setProjectArchive({ path: "" })}
         />
-      </Suspense>}
+      </DeferredWorkspaceView>}
 
       <FullAccessConfirmDialog
         open={fullAccessConfirmOpen}
@@ -1492,5 +1548,6 @@ export function Workspace({ session, busy, onLogout }: WorkspaceProps) {
     </div>
     </ComputerUseContext.Provider>
     </DecisionContext.Provider>
+    </DelegatedOverlayAllowed.Provider>
   );
 }

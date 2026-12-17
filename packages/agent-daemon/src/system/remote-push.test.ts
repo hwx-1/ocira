@@ -8,11 +8,12 @@ import { afterAll, afterEach, beforeAll, test, vi } from "vitest";
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "ocira-remote-push-"));
 const project = path.join(home, "allowed");
-const account = { linked: true, email: "test@example.invalid" };
+const account = { linked: true, userId: "fixture", email: "test@example.invalid" };
 const scope = { enabled: true, allowApprovals: true, allowedProjects: [project] };
 const getTask = vi.fn(() => ({ workspacePath: project, extraRootsJson: "[]" }));
 const send = vi.fn(async (_id: string, _message: unknown) => true);
 const unregister = vi.fn();
+const registrationKey = vi.fn(() => ({ token: "test", generation: 1 }));
 vi.mock("ws", () => ({ WebSocket: class extends EventEmitter { static OPEN = 1 } }));
 vi.mock("./cloud-session.js", () => ({
   cloudSession: {
@@ -21,7 +22,7 @@ vi.mock("./cloud-session.js", () => ({
 }));
 vi.mock("./settings.js", () => ({ engineSettings: { get: () => ({ remote: scope }), onChange: vi.fn() } }));
 vi.mock("../db/sqlite.js", () => ({ daemonDb: { getTask } }));
-vi.mock("./push.js", () => ({ pushManager: { tokenOf: () => "test", send, unregister } }));
+vi.mock("./push.js", () => ({ pushManager: { tokenOf: () => "test", send, unregister, registrationKey } }));
 
 let manager: typeof import("./remote.js").remoteManager;
 const client = { disconnect: vi.fn() } as unknown as WebSocket;
@@ -98,6 +99,22 @@ test("disabled remote, sign-out, account switches and excluded project roots blo
   await manager.notifyEvent(task);
   getTask.mockReturnValueOnce({ workspacePath: project, extraRootsJson: JSON.stringify([home]) });
   await manager.notifyEvent(task);
+  assert.equal(send.mock.calls.length, 0);
+});
+
+test("Bot alerts snapshot only permitted offline pairings; permissions and registrations are rechecked", () => {
+  const row = getTask() as Parameters<typeof manager.botPushTargets>[0];
+  const targets = manager.botPushTargets(row, true);
+  assert.deepEqual([...targets.values()], ["active"]);
+  const [first] = [...targets.keys()];
+  assert.match(first, /^phone:[0-9a-f]{64}$/);
+  registrationKey.mockReturnValueOnce({ token: "test", generation: 2 });
+  assert.equal(manager.botPushTargets(row, true).has(first), false);
+  scope.allowApprovals = false;
+  assert.equal(manager.botPushTargets(row, true).size, 0);
+  assert.equal(manager.botPushTargets({ ...row, workspacePath: home }, false).size, 0);
+  account.email = "other@example.invalid";
+  assert.equal(manager.botPushTargets(row, false).size, 0);
   assert.equal(send.mock.calls.length, 0);
 });
 

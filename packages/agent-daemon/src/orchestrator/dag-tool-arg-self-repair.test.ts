@@ -21,7 +21,7 @@ vi.mock("../plugin-runtime/task-tools.js", async () => {
     reason: z.string()
   });
   const writeTool = { description: "写入文件", parameters: writeFileSchema };
-  return { resolveTaskTools: () => ({ tools: { fs_writeFile: writeTool }, toolNames: ["fs_writeFile"] }) };
+  return { resolveTaskTools: () => ({ tools: { "fs.writeFile": writeTool }, scopedSystemTools: { "fs.writeFile": writeTool }, toolNames: ["fs.writeFile"] }) };
 });
 import { MultiExpertDagOrchestrator } from "./dag-engine.js";
 import { MAX_TOOL_ARG_SELF_REPAIR_ROUNDS, TOOL_CALL_NOT_EXECUTED_RESULT } from "../model-pool/tool-arg-repair.js";

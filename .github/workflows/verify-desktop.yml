@@ -8,9 +8,63 @@ on:
       - "packages/agent-daemon/**"
       - "packages/protocol-sdk/**"
       - ".github/workflows/verify-desktop.yml"
+      - ".github/workflows/release-desktop.yml"
+      - "scripts/diagnostics/desktop-*.mjs"
+      - "scripts/diagnostics/execution-eval*.mjs"
+      - "scripts/diagnostics/task-performance.mjs"
+      - "scripts/diagnostics/run-integration-ui.mjs"
+      - "scripts/diagnostics/stdio-engine-smoke*.mjs"
+      - "scripts/diagnostics/windows-installer-smoke.ps1"
+  pull_request:
+    branches: [main]
+    paths:
+      - "apps/desktop/**"
+      - "packages/agent-daemon/**"
+      - "packages/protocol-sdk/**"
+      - ".github/workflows/verify-desktop.yml"
+      - ".github/workflows/release-desktop.yml"
+      - "scripts/diagnostics/desktop-*.mjs"
+      - "scripts/diagnostics/execution-eval*.mjs"
+      - "scripts/diagnostics/task-performance.mjs"
+      - "scripts/diagnostics/run-integration-ui.mjs"
+      - "scripts/diagnostics/stdio-engine-smoke*.mjs"
+      - "scripts/diagnostics/windows-installer-smoke.ps1"
   workflow_dispatch:
 
 jobs:
+  execution-fixtures:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @myagent/protocol-sdk build
+      - run: node --test scripts/diagnostics/execution-eval.test.mjs scripts/diagnostics/desktop-entry-budget.test.mjs
+      - name: Test deferred tools and reconnection with the local browser fixture
+        timeout-minutes: 6
+        shell: bash
+        run: |
+          npm install --prefix "$RUNNER_TEMP/ocira-browser" --no-save --ignore-scripts playwright-core@1.56.1
+          export PLAYWRIGHT_MODULE="$RUNNER_TEMP/ocira-browser/node_modules/playwright-core"
+          node "$PLAYWRIGHT_MODULE/cli.js" install --with-deps chromium
+          cd apps/desktop
+          ./node_modules/.bin/vite --host 127.0.0.1 --port 1420 >"$RUNNER_TEMP/ocira-preview.log" 2>&1 &
+          server=$!
+          trap 'kill "$server" 2>/dev/null || true' EXIT
+          curl --fail --silent --show-error --retry 20 --retry-connrefused --retry-delay 1 http://127.0.0.1:1420/mock.html >/dev/null
+          cd ../..
+          node scripts/diagnostics/desktop-deferred-tools-ui.mjs
+          node scripts/diagnostics/desktop-long-chat-ui.mjs
+          node scripts/diagnostics/desktop-delegation-ui.mjs
+          node scripts/diagnostics/run-integration-ui.mjs
+
   build-desktop:
     permissions:
       contents: read
@@ -44,6 +98,10 @@ jobs:
           node-version: 22
           cache: pnpm
 
+      - name: Test Windows engine diagnostic failure paths
+        if: runner.os == 'Windows'
+        run: node --test scripts/diagnostics/stdio-engine-smoke.test.mjs
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -60,6 +118,12 @@ jobs:
       - name: Build protocol SDK (desktop 依赖其 dist 产物)
         run: pnpm --filter @myagent/protocol-sdk build
 
+      - name: Check the static login entry budget and deferred workspace
+        if: runner.os == 'macOS'
+        run: |
+          pnpm --dir apps/desktop exec vite build --manifest
+          node scripts/diagnostics/desktop-entry-budget.mjs
+
       - name: Setup Bun (编译单文件 Sidecar)
         uses: oven-sh/setup-bun@v2
 
@@ -74,6 +138,12 @@ jobs:
         run: |
           node -e "require('node:fs').writeFileSync('src-tauri/tauri.verify.json', JSON.stringify({bundle:{createUpdaterArtifacts:false}}))"
           pnpm exec tauri build ${{ matrix.args }} --config src-tauri/tauri.verify.json
+
+      - name: Exercise installed Windows app, sidecar and crash recovery
+        if: runner.os == 'Windows'
+        timeout-minutes: 10
+        shell: pwsh
+        run: ./scripts/diagnostics/windows-installer-smoke.ps1
 
       - name: Keep the installer as an Actions artifact
         uses: actions/upload-artifact@v4

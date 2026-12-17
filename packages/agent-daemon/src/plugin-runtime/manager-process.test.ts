@@ -19,8 +19,9 @@ vi.mock("../db/sqlite.js", () => ({
 }));
 vi.mock("../skills/catalog.js", () => ({
   listEnabledSkills: () => [],
-  buildPinnedSkillContext: () => ({ text: "", skipped: [] }),
-  buildSkillIndex: () => "",
+  buildSkillSources: () => [],
+  visibleSkillRecord: () => false,
+  skillPage: vi.fn(),
   readSkill: vi.fn(),
   readSkillResource: vi.fn()
 }));

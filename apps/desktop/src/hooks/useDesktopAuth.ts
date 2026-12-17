@@ -233,13 +233,15 @@ export function useDesktopAuth() {
 
   const retryConnect = useCallback(() => {
     setPhase("connecting");
+    setError(null);
+    if (daemonRpc.getState() === "open") {
+      // A failed auth handshake is not a dead sidecar. Recheck auth without
+      // killing a healthy engine or losing its still-running tasks.
+      void bootstrap();
+      return;
+    }
     daemonRpc.retryNow();
-  }, []);
-
-  const cleanupAndRetry = useCallback(() => {
-    setPhase("connecting");
-    void daemonRpc.cleanupAndRestart();
-  }, []);
+  }, [bootstrap]);
 
   const loadEngineLogs = useCallback(() => daemonRpc.getLogs(), []);
 
@@ -297,7 +299,6 @@ export function useDesktopAuth() {
     unlock,
     logout,
     retryConnect,
-    cleanupAndRetry,
     loadEngineLogs,
     browserWaiting,
     browserError,

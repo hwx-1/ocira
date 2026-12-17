@@ -1,3 +1,4 @@
+import { validatedApplication } from "./run-candidates.js";
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import type { MergeStrategy } from "@myagent/protocol-sdk";
@@ -35,6 +36,7 @@ export function applyTaskWorktree(task: TaskRow, info: WorktreeInfo, strategy: M
   if (db.db.prepare("SELECT 1 FROM worktree_applications WHERE task_id = ?").get(taskId)) {
     throw new Error("此前已有应用操作，请先核对本地分支和暂存区，未重复应用。");
   }
+  const pinned = validatedApplication(task);
   const before = applicationTarget(info.repoRoot);
   if (before.dirty || before.mergeHead) throw new Error("本地工作区存在未完成的变更，请先核对。");
   const reviewed = reviewWorktree(info);
@@ -44,7 +46,7 @@ export function applyTaskWorktree(task: TaskRow, info: WorktreeInfo, strategy: M
   let result: WorktreeApplyResult;
   const clear = () => db.db.prepare("DELETE FROM worktree_applications WHERE operation_id = ? AND result IS NULL").run(id);
   try {
-    result = applyWorktreeToWorkspace(info, `myagent(${task.id}): ${task.prompt.slice(0, 60)}`, strategy, { id, reviewed });
+    result = applyWorktreeToWorkspace(info, `myagent(${task.id}): ${task.prompt.slice(0, 60)}`, strategy, { id, reviewed, before, pinned });
   } catch (err) {
     // Only a confirmed untouched target can be retried by a later explicit request.
     try { if (isDeepStrictEqual(applicationTarget(info.repoRoot), before)) clear(); } catch { /* retain uncertain operation */ }

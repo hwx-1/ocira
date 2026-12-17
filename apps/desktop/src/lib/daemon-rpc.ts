@@ -1,3 +1,4 @@
+import { normalizeEngineDiagnostic, type EngineDiagnostic } from "./engine-diagnostic";
 import { recordEngineTiming, replyTimings } from "./reply-timing";
 /**
  * 桌面端与本机引擎的 JSON-RPC 2.0 客户端。
@@ -20,6 +21,8 @@ export interface ConnectionDetail {
   attempt?: number;
   maxAttempts?: number;
   reason?: string | null;
+  diagnostic?: EngineDiagnostic;
+  exitCode?: number;
 }
 
 function normalizeNativeState(raw?: string): ConnectionState {
@@ -35,6 +38,18 @@ function normalizeNativeState(raw?: string): ConnectionState {
     default:
       return "connecting";
   }
+}
+
+export function nativeConnectionDetail(status: {
+  state?: string; alive?: boolean; attempt?: number; maxAttempts?: number; reason?: string | null;
+  diagnostic?: unknown; code?: unknown;
+}): ConnectionDetail {
+  return {
+    state: status.alive === true ? "open" : normalizeNativeState(status.state),
+    attempt: status.attempt, maxAttempts: status.maxAttempts, reason: status.reason ?? null,
+    diagnostic: normalizeEngineDiagnostic(status.diagnostic),
+    exitCode: typeof status.code === "number" && Number.isSafeInteger(status.code) ? status.code : undefined
+  };
 }
 
 export class RpcError extends Error {
@@ -75,6 +90,7 @@ class DaemonRpcClient {
   private reconnectDelay = RECONNECT_INTERVAL_MS;
   private unlisteners: UnlistenFn[] = [];
   private started = false;
+  private retryGeneration = 0;
 
   public start() {
     if (this.started) return;
@@ -113,19 +129,6 @@ class DaemonRpcClient {
     }
   }
 
-  public async cleanupAndRestart(): Promise<void> {
-    if (!isTauri) {
-      this.retryNow();
-      return;
-    }
-    this.setDetail({ state: "connecting", reason: null });
-    try {
-      await invoke("daemon_cleanup");
-    } catch (err) {
-      this.setDetail({ state: "failed", reason: typeof err === "string" ? err : String(err) });
-    }
-  }
-
   public onEvent(listener: (event: Record<string, unknown>) => void): () => void {
     this.eventListeners.add(listener);
     return () => this.eventListeners.delete(listener);
@@ -135,9 +138,13 @@ class DaemonRpcClient {
   public retryNow() {
     if (this.state === "open") return;
     if (isTauri) {
+      if (this.state === "connecting") return;
+      const generation = ++this.retryGeneration;
       this.setDetail({ state: "connecting", reason: null });
-      void invoke("daemon_restart").catch((err) => {
-        this.setDetail({ state: "failed", reason: typeof err === "string" ? err : String(err) });
+      void invoke("daemon_restart").catch(() => {
+        if (generation === this.retryGeneration && this.getState() === "connecting") {
+          this.setDetail({ state: "failed", reason: "本机引擎重启失败，请重试。" });
+        }
       });
       return;
     }
@@ -195,6 +202,7 @@ class DaemonRpcClient {
   /** Tauri 壳内：先订阅引擎状态事件，再同步初始状态（避免错过首帧 open / failed） */
   private async startNative() {
     this.setDetail({ state: "connecting" });
+    let liveStatusReceived = false;
 
     try {
       const offEvent = await listen<Record<string, unknown>>("daemon-event", (ev) => {
@@ -205,15 +213,14 @@ class DaemonRpcClient {
         attempt?: number;
         maxAttempts?: number;
         reason?: string | null;
+        diagnostic?: unknown;
+        code?: unknown;
       }>("daemon-state", (ev) => {
         const p = ev.payload;
         if (!p?.state || p.state === "timeout") return;
-        this.setDetail({
-          state: normalizeNativeState(p.state),
-          attempt: p.attempt,
-          maxAttempts: p.maxAttempts,
-          reason: p.reason ?? null
-        });
+        liveStatusReceived = true;
+        this.retryGeneration++;
+        this.setDetail(nativeConnectionDetail(p));
       });
       this.unlisteners.push(offEvent, offState);
     } catch (err) {
@@ -221,23 +228,12 @@ class DaemonRpcClient {
     }
 
     try {
-      const status = await invoke<{
-        state?: string;
-        alive?: boolean;
-        attempt?: number;
-        maxAttempts?: number;
-        reason?: string | null;
-      }>("daemon_status");
-      const mapped = status.alive ? "open" : normalizeNativeState(status.state);
-      this.setDetail({
-        state: mapped,
-        attempt: status.attempt,
-        maxAttempts: status.maxAttempts,
-        reason: status.reason ?? null
-      });
+      const status = await invoke<Parameters<typeof nativeConnectionDetail>[0]>("daemon_status");
+      // A delayed initial snapshot must not overwrite a newer subscribed event.
+      if (!liveStatusReceived) this.setDetail(nativeConnectionDetail(status));
     } catch {
       const state = await invoke<string>("daemon_state").catch(() => "failed");
-      this.setDetail({ state: normalizeNativeState(state) });
+      if (!liveStatusReceived) this.setDetail({ state: normalizeNativeState(state) });
     }
   }
 

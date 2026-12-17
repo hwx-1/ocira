@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
+import { zodSchema } from "ai";
 
 const state = vi.hoisted(() => {
   const providerModel = {
@@ -22,6 +23,7 @@ const state = vi.hoisted(() => {
     recordFailure: vi.fn(),
     recordUsage: vi.fn(),
     generateText: vi.fn(),
+    generateObject: vi.fn(),
   streamText: vi.fn()
   };
 });
@@ -29,7 +31,7 @@ const state = vi.hoisted(() => {
 vi.mock("ai", async (original) => ({
   ...await original<typeof import("ai")>(),
   generateText: state.generateText,
-  generateObject: vi.fn(),
+  generateObject: state.generateObject,
   streamText: (...args: unknown[]) => state.streamText(...args)
 }));
 
@@ -60,8 +62,9 @@ vi.mock("../system/cloud-session.js", () => ({
 
 import * as cli from "./local-cli-runner.js";
 import { TurnTiming } from "./turn-timing.js";
-import { isContextBudgetError } from "./context-compaction.js";
+import { estimateContextTokens, isContextBudgetError } from "./context-compaction.js";
 import { ModelPoolGateway, sanitizeModelToolNames } from "./gateway.js";
+import { buildTurnConversationMessages } from "../orchestrator/turn-history.js";
 
 const providerId = state.providerModel.logicalModelId;
 
@@ -100,6 +103,7 @@ describe("模型池：第三方 Provider 路由", () => {
     state.recordFailure.mockReset();
     state.recordUsage.mockReset();
     state.generateText.mockReset();
+    state.generateObject.mockReset();
     state.generateText.mockRejectedValue(new Error("mock upstream unavailable"));
     state.streamText.mockReset();
     state.streamText.mockImplementation(() => {
@@ -109,6 +113,31 @@ describe("模型池：第三方 Provider 路由", () => {
         textStream: (async function* () { throw error; })()
       };
     });
+  });
+
+  it("真实 SDK 到 Provider 回退重新装配固定 Skill，两个请求都完整保留规则", async () => {
+    const gateway = new ModelPoolGateway();
+    state.routable.mockImplementation(() => [{ ...state.providerModel, contextWindow: 64000 }]);
+    state.generate.mockImplementation(async (_id, _params, onEvent) => {
+      onEvent({ type: "text-delta", text: "接手" }); onEvent({ type: "finish", finishReason: "stop" });
+      return { providerId: "plugin-provider" };
+    });
+    gateway.registerLogicalModel({ id: "first", displayName: "small", capabilities: ["coding", "tool_use"], contextWindow: 8192, fallbackIds: [] });
+    gateway.registerEndpoint({ endpointId: "small", logicalModelId: "first", providerType: "openai-compatible", actualModelName: "small",
+      apiKey: "fixture", weight: 10, enabled: true, circuitOpenUntil: 0, consecutiveFailures: 0 });
+    const full = "大技能正文" + "技".repeat(6000);
+    const stream = gateway.streamWithFallback({ traceId: "t", expertId: "bot", endpointId: "small", preferredModelId: "first", strict: false,
+      system: "role", messages: [{ role: "user", content: "继续" }], tools: { skill_host_read: { parameters: z.object({}) } },
+      contextSources: [{ kind: "project-policy", text: "项目规则：禁止发版" }, { kind: "skill", pinned: true, index: "仅有目录", full }] });
+    expect(await collect(stream)).toEqual({ text: "接手", error: undefined });
+    const first = state.streamText.mock.calls[0][0];
+    expect(first.system).toContain("项目规则：禁止发版");
+    expect(first.system).toContain("仅有目录");
+    expect(first.system).not.toContain("大技能正文");
+    const next = state.generate.mock.calls[0][1];
+    expect(next.system).toContain("项目规则：禁止发版");
+    expect(next.system).toContain(full);
+    expect(next.system).not.toContain("仅有目录");
   });
 
   it("同一份交接经失败切换重新按实际 Provider 窗口装配，不继承另一模型的删减", async () => {
@@ -185,6 +214,95 @@ describe("模型池：第三方 Provider 路由", () => {
     expect(state.recordUsage).not.toHaveBeenCalled();
   });
 
+  it("Auto 可在首个请求前按备选窗口重算规划与执行，不能把必需消息送入摘要或修改原历史", async () => {
+    const gateway = new ModelPoolGateway();
+    gateway.registerLogicalModel({ id: "tiny", displayName: "tiny", capabilities: ["coding", "reasoning"], contextWindow: 1024, fallbackIds: [] });
+    gateway.registerEndpoint({ endpointId: "tiny", logicalModelId: "tiny", providerType: "openai-compatible", actualModelName: "small",
+      apiKey: "fixture", weight: 1, enabled: true, circuitOpenUntil: 0, consecutiveFailures: 0 });
+    state.generate.mockImplementation(async (_id, _params, emit) => {
+      emit({ type: "text-delta", text: '{"ok":true}' });
+      emit({ type: "finish", finishReason: "stop" });
+      return { providerId: "plugin-provider" };
+    });
+    const params = { traceId: "t", expertId: "e", preferredModelId: "tiny", strict: false, system: "只改导出模块，禁止上传" };
+    const prompt = "当前必要请求".repeat(180);
+    const messages = Array.from({ length: 7 }, (_, i) => ({
+      role: i % 2 ? "assistant" as const : "user" as const, content: i === 6 ? prompt : "旧材料"
+    }));
+    const original = structuredClone(messages);
+    expect(await collect(gateway.streamWithFallback({ ...params, messages }))).toEqual({ text: '{"ok":true}', error: undefined });
+    expect(state.generate.mock.calls[0][1]).toMatchObject({ system: params.system, messages: original });
+    expect(messages).toEqual(original);
+    await expect(gateway.generateStructuredWithFallback({ ...params, prompt, schema: z.object({ ok: z.boolean() }) }))
+      .resolves.toMatchObject({ object: { ok: true } });
+    expect(state.generate.mock.calls[1][1].messages[0].content).toContain(prompt);
+    expect(state.generate).toHaveBeenCalledTimes(2);
+    expect(state.generateObject).not.toHaveBeenCalled();
+    expect(state.generateText).not.toHaveBeenCalled();
+    expect(state.streamText).not.toHaveBeenCalled();
+  });
+
+  it("Auto 不改道绕过错误工具历史或摘要后的预算失败", async () => {
+    const gateway = new ModelPoolGateway();
+    gateway.registerLogicalModel({ id: "tiny", displayName: "tiny", capabilities: ["coding"], contextWindow: 1024, fallbackIds: [] });
+    gateway.registerEndpoint({ endpointId: "tiny", logicalModelId: "tiny", providerType: "openai-compatible", actualModelName: "small",
+      apiKey: "fixture", weight: 1, enabled: true, circuitOpenUntil: 0, consecutiveFailures: 0 });
+    const params = { traceId: "t", expertId: "e", preferredModelId: "tiny", strict: false, system: "角色" };
+    const history = [{ role: "user" as const, content: "任务" }, { role: "assistant" as const, content: "日志".repeat(800) }];
+    const bad = gateway.streamWithFallback({ ...params, messages: [...history, { role: "tool", content: [
+      { type: "tool-result", toolCallId: "missing", toolName: "write", result: "applied" }
+    ] }] });
+    expect(String((await collect(bad).catch(error => ({ error }))).error)).toContain("未配对");
+    expect(state.generateText).not.toHaveBeenCalled();
+    const postSummary = gateway.streamWithFallback({ ...params, messages: [...history,
+      { role: "user", content: "问题" }, { role: "assistant", content: "不可省略的近况".repeat(140) },
+      { role: "user", content: "继续" }, { role: "assistant", content: "中断" }, { role: "user", content: "现在接手" }] });
+    expect(isContextBudgetError((await collect(postSummary).catch(error => ({ error }))).error)).toBe(true);
+    expect(state.generateText).toHaveBeenCalledOnce();
+    expect(state.generate).not.toHaveBeenCalled();
+    expect(state.streamText).not.toHaveBeenCalled();
+  });
+
+  it("Provider v1 仅保留真实图片输入：正文协议不变，换图重算，摘要不含图片字节", async () => {
+    const gateway = new ModelPoolGateway();
+    state.routable.mockImplementation(() => [{ ...state.providerModel, capabilities: ["vision"], contextWindow: 8192 }]);
+    const summaries: string[] = [], turns: Array<{ content: string }[]> = [];
+    state.generate.mockImplementation(async (_id, params, emit) => {
+      const summary = params.requestId.includes("-compact-");
+      if (summary) summaries.push(JSON.stringify(params.messages));
+      else turns.push(params.messages);
+      emit({ type: "text-delta", text: summary ? "摘要" : "完成" });
+      emit({ type: "finish", finishReason: "stop" });
+      return { providerId: "plugin-provider" };
+    });
+    const parts = (data: string) => [{ type: "text", text: "同名 export.gif" },
+      { type: "image", image: "data:image/gif;base64," + data }];
+    const send = async (data: string, pasted = false) => {
+      const messages = [
+        { role: "user", content: "只改导出模块，禁止上传" }, { role: "assistant", content: "日志".repeat(3500) },
+        { role: "user", content: pasted ? JSON.stringify(parts(data)) : parts(data) }, { role: "assistant", content: "收到" },
+        { role: "user", content: "核对" }, { role: "assistant", content: "完成" }, { role: "user", content: "继续" }
+      ];
+      expect(await collect(textStream(gateway, { messages, tier: "vision", ociraSessionId: "same" })))
+        .toMatchObject({ text: "完成" });
+      expect(turns.at(-1)?.some(message => message.content === JSON.stringify(parts(data)))).toBe(!pasted);
+    };
+    const a = "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==";
+    const b = "R0lGODlhAQABAIAAAAAAEP///ywAAAAAAQABAAACAUwAOw==";
+    await send(a);
+    const cold = summaries.length;
+    expect(cold).toBeGreaterThan(0);
+    await send(a);
+    expect(summaries).toHaveLength(cold);
+    await send(b);
+    expect(summaries.length).toBeGreaterThan(cold);
+    expect(summaries.every(raw => !raw.includes(a) && !raw.includes(b))).toBe(true);
+    expect(JSON.stringify(turns.at(-1))).not.toContain(a);
+    const beforePaste = summaries.length;
+    await send(b, true);
+    expect(summaries.length).toBeGreaterThan(beforePaste); // the wire strings are equal, their trusted types are not
+  });
+
   it("个人模型旧占位 128k 不当作容量；显式声明后普通对话和群聊使用同一窗口", async () => {
     const gateway = new ModelPoolGateway();
     const id = "personal-test";
@@ -208,6 +326,26 @@ describe("模型池：第三方 Provider 路由", () => {
       expect(result.text).toBe("完成");
     }
     expect(state.streamText).toHaveBeenCalledTimes(2);
+  });
+
+  it("Provider 仅交付截断替换帧后，下一步即使发生窗口拒绝也不能透明换模型", async () => {
+    const gateway = new ModelPoolGateway();
+    gateway.registerLogicalModel({ id: "backup", displayName: "large", capabilities: ["coding"], contextWindow: 32000, fallbackIds: [] });
+    gateway.registerEndpoint({ endpointId: "backup", logicalModelId: "backup", providerType: "openai-compatible", actualModelName: "large",
+      apiKey: "fixture", weight: 1, enabled: true, circuitOpenUntil: 0, consecutiveFailures: 0 });
+    // Some providers return the replacement only at completion, with no text delta at all.
+    state.generate.mockImplementation(async (_id, _request, emit) => {
+      emit({ type: "finish", finishReason: "length" });
+      return { providerId: "plugin-provider", replacement: "必须保留的内容".repeat(1600) };
+    });
+    const stream = textStream(gateway, {
+      strict: false, endpointId: undefined, actualModelName: undefined, preferredModelId: providerId, tier: "coding"
+    });
+    const result = await collect(stream).catch(error => ({ error }));
+    expect(isContextBudgetError(result.error)).toBe(true);
+    expect(state.generate).toHaveBeenCalledOnce();
+    expect(state.streamText).not.toHaveBeenCalled();
+    expect(state.generateText).not.toHaveBeenCalled();
   });
 
   it("Provider 已接收工具后不能因固定审批回执超限而降级、重放或发起摘要", async () => {
@@ -248,6 +386,108 @@ describe("模型池：第三方 Provider 路由", () => {
     expect(state.generate).toHaveBeenCalledTimes(1);
   });
 
+  it("普通 SDK 规划按选中的实际路由入场，schema 计入预算且不计熔断", async () => {
+    const gateway = new ModelPoolGateway();
+    const logical = { id: "personal-planner", displayName: "自定义规划模型", capabilities: ["reasoning" as const], contextWindow: 128000, fallbackIds: [] };
+    const ep = { endpointId: "personal-planner-ep", logicalModelId: logical.id, providerType: "openai-compatible" as const,
+      actualModelName: "my-alias", apiKey: "fixture", weight: 1, enabled: true, circuitOpenUntil: 0, consecutiveFailures: 0 };
+    gateway.registerLogicalModel(logical);
+    gateway.registerEndpoint(ep);
+    const params = { endpointId: ep.endpointId, preferredModelId: logical.id, strict: true,
+      traceId: "normal-planner", expertId: "system-orchestrator", system: "只规划", prompt: "本轮需求不能被裁剪",
+      schema: z.object({ ok: z.boolean().describe("响应的固定结构".repeat(1000)) }) };
+    const marks = new TurnTiming();
+    await expect(marks.run(() => gateway.generateStructuredWithFallback(params))).rejects.toMatchObject({
+      code: "CONTEXT_BUDGET_EXCEEDED", contextWindow: 8192, breakdown: { toolsTokens: expect.any(Number) }
+    });
+    expect(marks.snapshot()).toMatchObject({ contextWindow: 8192, contextInputLimit: 6553, contextRejections: 1, plans: 1, attempts: 0 });
+    expect(state.generate).not.toHaveBeenCalled();
+    expect(state.generateObject).not.toHaveBeenCalled();
+    expect(state.recordUsage).not.toHaveBeenCalled();
+    expect(ep.consecutiveFailures).toBe(0);
+
+    gateway.registerEndpoint({ ...ep, extraConfig: { personalWindowDeclared: true } });
+    state.generateObject.mockResolvedValue({ object: { ok: true }, usage: { promptTokens: 50, completionTokens: 10 } });
+    await expect(gateway.generateStructuredWithFallback(params)).resolves.toEqual({ object: { ok: true }, usedEndpoint: ep.endpointId });
+    expect(state.generateObject).toHaveBeenCalledOnce();
+    expect(state.generateObject.mock.calls[0][0]).toMatchObject({ schema: params.schema, system: params.system, prompt: params.prompt });
+  });
+
+  it("SDK 规划按 SDK 展开的复用 schema 而非链接引用估算，超预算时不发请求", async () => {
+    const gateway = new ModelPoolGateway();
+    const logical = { id: "structured-sdk", displayName: "SDK", capabilities: ["reasoning" as const], contextWindow: 8192, fallbackIds: [] };
+    const ep = { endpointId: "structured-sdk", logicalModelId: logical.id, providerType: "openai-compatible" as const,
+      actualModelName: "sdk-fixture", apiKey: "fixture", weight: 1, enabled: true, circuitOpenUntil: 0, consecutiveFailures: 0 };
+    gateway.registerLogicalModel(logical);
+    gateway.registerEndpoint(ep);
+    const reused = z.string().describe("复用约束".repeat(500));
+    const params = { endpointId: ep.endpointId, strict: true, traceId: "exact-schema", expertId: "system-orchestrator",
+      system: "角色", prompt: "任务", schema: z.object({ one: reused, two: reused, three: reused }) };
+    const actualSchemaTokens = estimateContextTokens(zodSchema(params.schema).jsonSchema);
+    expect(actualSchemaTokens).toBeGreaterThan(6553);
+    await expect(gateway.generateStructuredWithFallback(params)).rejects.toMatchObject({
+      code: "CONTEXT_BUDGET_EXCEEDED", breakdown: { toolsTokens: actualSchemaTokens }
+    });
+    expect(state.generateObject).not.toHaveBeenCalled();
+  });
+
+  it("普通 Provider 规划采用注册窗口，失败于本地而不是插件；放宽后仍原样校验 JSON", async () => {
+    const gateway = new ModelPoolGateway();
+    const params = { traceId: "provider-planner", expertId: "system-orchestrator", endpointId: providerId,
+      preferredModelId: providerId, strict: true, schema: z.object({ ok: z.boolean() }),
+      system: "专业角色规范".repeat(1200), prompt: "用户请求" };
+    await expect(gateway.generateStructuredWithFallback(params)).rejects.toMatchObject({
+      code: "CONTEXT_BUDGET_EXCEEDED", contextWindow: 8192
+    });
+    expect(state.generate).not.toHaveBeenCalled();
+    expect(state.recordFailure).not.toHaveBeenCalled();
+    state.routable.mockImplementation(() => [{ ...state.providerModel, contextWindow: 32_768 }]);
+    state.generate.mockImplementation(async (_id, _request, emit) => {
+      emit({ type: "text-delta", text: '{"ok":true}' });
+      emit({ type: "finish", finishReason: "stop" });
+      return { providerId: "plugin-provider" };
+    });
+    await expect(gateway.generateStructuredWithFallback(params)).resolves.toEqual({ object: { ok: true }, usedEndpoint: providerId });
+    expect(state.generate).toHaveBeenCalledOnce();
+    expect(state.generate.mock.calls[0][1]).toMatchObject({ system: params.system,
+      messages: [{ role: "user", content: expect.stringMatching(/^用户请求.*JSON Schema/s) }] });
+  });
+
+  it("普通任务的 8K 长答续跑可在 SDK 与 Provider 上使用同一份原始历史和当前指令", async () => {
+    const gateway = new ModelPoolGateway();
+    const ep = { endpointId: "sdk-followup", logicalModelId: "sdk-followup", providerType: "openai-compatible" as const,
+      actualModelName: "deepseek-alias", apiKey: "fixture", weight: 1, enabled: true, circuitOpenUntil: 0, consecutiveFailures: 0 };
+    gateway.registerLogicalModel({ id: ep.logicalModelId, displayName: "8K", capabilities: ["coding"], contextWindow: 8192, fallbackIds: [] });
+    gateway.registerEndpoint(ep);
+    state.generate.mockImplementation(async (_id, _request, emit) => {
+      emit({ type: "text-delta", text: "Provider 完成" });
+      emit({ type: "finish", finishReason: "stop" });
+      return { providerId: "plugin-provider" };
+    });
+    state.streamText.mockImplementation(() => ({ fullStream: (async function* () {
+      yield { type: "text-delta", textDelta: "SDK 完成" };
+    })() }));
+    const messages = buildTurnConversationMessages({ originalPrompt: "只检查，禁止修改", transcript: [
+      { id: 1, taskId: "t", round: 1, role: "user", content: "只检查，禁止修改", createdAt: 1 },
+      { id: 2, taskId: "t", round: 1, role: "assistant", content: "完整内容".repeat(3000), status: "completed", createdAt: 2 }
+    ], events: [], currentRound: 2, currentPrompt: "继续定位原因" });
+    const before = structuredClone(messages);
+    const provider = await collect(textStream(gateway, { messages: [...messages] }));
+    const sdk = await collect(textStream(gateway, { endpointId: ep.endpointId, actualModelName: ep.actualModelName, source: undefined,
+      logicalModelId: ep.logicalModelId, preferredModelId: ep.logicalModelId, messages: [...messages] }));
+    expect(provider.text).toBe("Provider 完成");
+    expect(sdk.text).toBe("SDK 完成");
+    for (const request of [state.generate.mock.calls[0][1], state.streamText.mock.calls[0][0]]) {
+      expect(request.messages).toEqual([
+        messages[0], { role: "assistant", content: expect.stringMatching(/答复节选/) }, messages[2]
+      ]);
+    }
+    expect(messages).toEqual(before);
+    expect(state.generate).toHaveBeenCalledOnce();
+    expect(state.streamText).toHaveBeenCalledOnce();
+    expect(state.generateText).not.toHaveBeenCalled();
+  });
+
   it("原生 CLI 强制无痕携带本轮完整交接，拒绝先前会话；超限时不会启动可写进程", async () => {
     const gateway = new ModelPoolGateway();
     const core = "<ocira-group-handoff>交接 V7</ocira-group-handoff>";
@@ -275,6 +515,47 @@ describe("模型池：第三方 Provider 路由", () => {
       expect(String(rejected.error)).toContain("未截断");
       expect(commit).not.toHaveBeenCalled();
       expect(run).toHaveBeenCalledTimes(1);
+    } finally { run.mockRestore(); }
+  });
+
+  it("OpenClaw 同一份约定可续接，变更或撤销后绝不回落到原始会话 ID", async () => {
+    const gateway = new ModelPoolGateway();
+    gateway.registerLogicalModel({ id: "openclaw-test", displayName: "OpenClaw", capabilities: ["coding"], contextWindow: 8192, fallbackIds: [] });
+    gateway.registerEndpoint({ endpointId: "openclaw-ep", logicalModelId: "openclaw-test", providerType: "local-cli", actualModelName: "mock",
+      apiKey: "", weight: 1, enabled: true, circuitOpenUntil: 0, consecutiveFailures: 0, extraConfig: { cliKind: "openclaw", cliPath: "/fixture/openclaw" } });
+    const sessions: string[] = [];
+    const run = vi.spyOn(cli, "runLocalCliStream").mockImplementation((input) => {
+      const args = cli.buildLocalCliCommand(input).args;
+      expect(args).toContain("--session-id");
+      const id = args[args.indexOf("--session-id") + 1];
+      sessions.push(id);
+      input.onSessionId?.(id);
+      return { textStream: (async function* () { yield "完成"; })(), usage: Promise.resolve({ promptTokens: 50, completionTokens: 2 }) };
+    });
+    let cached: string | undefined;
+    const send = async (text?: string) => {
+      const response = await collect(gateway.streamWithFallback({
+        traceId: "t", expertId: "user-chat", endpointId: "openclaw-ep", preferredModelId: "openclaw-test", strict: true,
+        system: "system", prompt: "为什么？", ephemeral: false, ociraSessionId: "shared-chat-id", contextOwner: ["chat", "id", "", "desktop"],
+        getCliSessionId: () => cached, onCliSessionId: (_key, id) => { cached = id; },
+        contextSources: text ? [{ kind: "project-policy", origin: "agents", text }] : []
+      }));
+      expect(response.text).toBe("完成");
+    };
+    try {
+      await send("rule-one");
+      await send("rule-one");
+      await send("rule-two");
+      cached = undefined; // the desktop's outer fingerprint rejected the stale entry
+      await send();
+      await send();
+      expect(sessions).not.toContain("shared-chat-id");
+      expect(sessions[0]).toBe(sessions[1]);
+      expect(sessions[3]).toBe(sessions[4]);
+      expect(new Set(sessions).size).toBe(3);
+      expect(run.mock.calls[1][0].cliSessionId).toBe(sessions[0]);
+      expect(run.mock.calls[2][0].cliSessionId).toBeUndefined();
+      expect(run.mock.calls[3][0].cliSessionId).toBeUndefined();
     } finally { run.mockRestore(); }
   });
 

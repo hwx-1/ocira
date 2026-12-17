@@ -400,6 +400,11 @@ export interface BotRun {
   triggerType: BotTriggerType;
   status: BotRunStatus;
   scheduledKey: string | null;
+  /** Original instant and cycle timezone, not the current automation's settings. */
+  scheduledAt?: number;
+  scheduledTimezone?: string;
+  /** Submission is not a delivery receipt. Only unresolved delivery problems are exposed here. */
+  reminderIssue?: "unknown" | "exhausted";
   deliveryId: string | null;
   eventName: string | null;
   taskId: string | null;

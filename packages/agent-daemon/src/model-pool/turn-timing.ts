@@ -1,4 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import type { SourceCounts } from "./context-sources.js";
+import type { ContextBudgetBreakdown } from "./context-compaction.js";
 
 /**
  * A single volatile scope per answer, not per account/model. Never retain messages, IDs,
@@ -12,7 +14,10 @@ export class TurnTiming {
   private readonly start: number;
   private readonly metrics: Partial<Record<"queueMs" | "preparedMs" | "firstAttemptMs" | "firstSignalMs" |
     "contextWindow" | "contextEstimatedTokens" | "contextOmittedDetails" | "contextOmittedMessages" |
+    "contextInputLimit" | "contextSystemTokens" | "contextToolsTokens" | "contextMessageTokens" | "contextProjectedAssistantMessages" |
     "firstTextMs" | "relayPrepareMs" | "relayFirstMs" | "relayAttempts", number>> = {};
+  private loadedSources?: SourceCounts;
+  sources(counts?: SourceCounts) { this.loadedSources = counts; }
   private readonly counts = { calls: 0, attempts: 0, retries: 0, retryWaitMs: 0, fallbacks: 0,
     contextCompactions: 0, contextRejections: 0, summaries: 0, plans: 0, planMs: 0, compactionMs: 0 };
   private compactSince?: number;
@@ -25,10 +30,19 @@ export class TurnTiming {
     this.metrics[stage] ??= this.elapsed();
   }
   /** Latest step of this answer, never a sum of unrelated model windows. */
-  context(window: number, estimate: number | undefined, details: number, messages: number, outcome: "fit" | "compacted" | "rejected") {
+  context(window: number, estimate: number | undefined, details: number, messages: number, outcome: "fit" | "compacted" | "rejected",
+    split?: ContextBudgetBreakdown, inputLimit?: number) {
     this.metrics.contextWindow = window;
-    if (estimate !== undefined && Number.isSafeInteger(estimate) && estimate >= 0) this.metrics.contextEstimatedTokens = estimate;
-    else delete this.metrics.contextEstimatedTokens;
+    const set = (key: keyof typeof this.metrics, value: number | undefined) => {
+      if (value !== undefined && Number.isSafeInteger(value) && value >= 0) this.metrics[key] = value;
+      else delete this.metrics[key];
+    };
+    set("contextEstimatedTokens", estimate);
+    set("contextInputLimit", inputLimit);
+    set("contextSystemTokens", split?.systemTokens);
+    set("contextToolsTokens", split?.toolsTokens);
+    set("contextMessageTokens", split?.messageTokens);
+    set("contextProjectedAssistantMessages", split?.projectedAssistantMessages);
     this.metrics.contextOmittedDetails = details;
     this.metrics.contextOmittedMessages = messages;
     if (outcome === "compacted") this.counts.contextCompactions++;
@@ -65,5 +79,5 @@ export class TurnTiming {
     this.metrics.relayFirstMs = Number(match[2]);
     this.metrics.relayAttempts = Number(match[3]);
   }
-  snapshot() { return { ...this.counts, ...this.metrics, engineMs: this.elapsed() }; }
+  snapshot() { return { ...this.counts, ...this.metrics, ...this.loadedSources, engineMs: this.elapsed() }; }
 }

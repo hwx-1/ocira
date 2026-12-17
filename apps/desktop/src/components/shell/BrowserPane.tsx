@@ -43,7 +43,7 @@ import { daemonRpc } from "../../lib/daemon-rpc";
 import { openExternal } from "../../lib/cloud-client";
 import { t, useI18n } from "../../lib/i18n";
 import { relativeTime } from "../../lib/workspace-types";
-import { openSettings } from "../settings/SettingsShell";
+import { openSettings } from "../settings/settings-open-event";
 
 /**
  * 内置浏览器 pane（对齐 Codex 内置浏览器能力）：

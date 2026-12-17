@@ -429,6 +429,142 @@ it("ships a stable direct-dependency index and paginates only authorized handoff
       length: 1704, revision: expect.stringMatching(/^[a-f0-9]{64}$/) }] });
     expect(recovered).toBe(delivery);
     expect(rejectedUnrelated).toBe(true);
-    await expect(readAfterCompletion!()).rejects.toThrow("直接依赖范围");
+    await expect(readAfterCompletion!()).rejects.toThrow("子任务已结束");
   } finally { swarm.destroyAll(); }
+});
+
+it("cancels an unstarted claim without retiring the agent, and a lead drains only its own child", async () => {
+  let release!: () => void;
+  const hold = new Promise<void>(resolve => { release = resolve; });
+  const entered = new Map<string, AbortSignal>();
+  const swarm = new EphemeralAgentSwarm({
+    taskId: "parent", maxConcurrentPerDepth: 2, broadcast: () => {},
+    resolveScopedTools: () => ({}),
+    runSubagent: async ({ agent, boardTask, abortSignal }) => {
+      entered.set(boardTask.title, abortSignal);
+      if (boardTask.title === "lead") {
+        const worker = create("child", agent.id, 1);
+        publish("child", worker.id, agent.id);
+      }
+      if (["child", "sibling"].includes(boardTask.title)) await hold;
+      if (boardTask.title === "lead") await new Promise<void>(resolve => abortSignal.addEventListener("abort", () => resolve(), { once: true }));
+      return "ok";
+    },
+  });
+  const create = (name: string, parentAgentId = "root", parentDepth = 0, role: "lead"|"worker" = "worker") =>
+    swarm.createAgent({name, parentAgentId, parentDepth, role, capabilities: ["read"], systemPrompt: name});
+  const publish = (title: string, assigneeAgentId: string, publisherAgentId = "root") =>
+    swarm.publishTask({ title, assigneeAgentId, publisherAgentId, instruction: title });
+  const lead = publish("lead", create("lead", "root", 0, "lead").id);
+  const sibling = publish("sibling", create("sibling").id);
+  const queuedWorker = create("queued");
+  const queued = publish("queued", queuedWorker.id);
+  expect(queued.status).toBe("claimed");
+  expect(swarm.stopTask(queued.id).status).toBe("requested");
+  expect(queued.status).toBe("cancelled");
+  const next = publish("next", queuedWorker.id);
+  for (let spin = 0; spin < 20 && !entered.has("child"); spin++) await Promise.resolve();
+  expect(entered.has("child")).toBe(true);
+  expect(swarm.stopTask(lead.id).status).toBe("requested");
+  expect(entered.get("child")?.aborted).toBe(true);
+  expect(entered.get("sibling")?.aborted).toBe(false);
+  await Promise.resolve();
+  expect(lead.status).toBe("running");
+  release();
+  await swarm.drain();
+  const child = swarm.snapshot().tasks.find(task => task.title === "child");
+  expect(child?.status).toBe("cancelled");
+  expect([lead.status, sibling.status, next.status]).toEqual(["cancelled", "completed", "completed"]);
+  expect(entered.has("queued")).toBe(false);
+});
+
+it("bounds, deduplicates and drops target-only steer envelopes without recording their text", async () => {
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const events: Array<Record<string, unknown>> = [];
+  const swarm = new EphemeralAgentSwarm({
+    taskId: "parent", broadcast: event => events.push(event), resolveScopedTools: () => ({}),
+    runSubagent: async () => { await gate; return "done"; }
+  });
+  const post = (title: string) => {
+    const worker = swarm.createAgent({name: title, parentAgentId: "root", parentDepth: 0, capabilities: ["read"], systemPrompt: title});
+    return swarm.publishTask({ title, instruction: title, assigneeAgentId: worker.id, publisherAgentId: "root" });
+  };
+  try {
+    const a = post("A"), b = post("B");
+    await Promise.resolve();
+    expect(swarm.steerTask(a.id, "a", "private instruction").status).toBe("not_active");
+    swarm.setSteerSupported(a.id, true);
+    expect(swarm.steerTask(a.id, "a", "private instruction").status).toBe("queued");
+    expect(swarm.steerTask(a.id, "a", "different").status).toBe("duplicate");
+    expect(swarm.steerTask(a.id, "b", "another private instruction").status).toBe("queued");
+    expect(swarm.steerTask(a.id, "c", "third").status).toBe("queued");
+    expect(swarm.steerTask(a.id, "d", "overflow").status).toBe("queue_full");
+    expect(swarm.takeSteerInput(b.id)).toEqual([]);
+    expect(swarm.takeSteerInput(a.id)).toEqual([
+      {requestId:"a",text:"private instruction"},{requestId:"b",text:"another private instruction"}, {requestId:"c",text:"third"}
+    ]);
+    expect(swarm.takeSteerInput(a.id)).toEqual([]);
+    swarm.markSteerDelivered(a.id, ["a"]);
+    expect(swarm.stopTask(a.id).status).toBe("requested");
+    swarm.markSteerDelivered(a.id, ["b"]);
+    expect(events.filter(event => String(event.type).includes("_steer_")).map(event => [event.type, event.requestId]))
+      .toEqual([
+        ["ephemeral.task_steer_queued","a"],["ephemeral.task_steer_queued","b"],["ephemeral.task_steer_queued","c"],
+        ["ephemeral.task_steer_delivered","a"],["ephemeral.task_steer_dropped","b"],["ephemeral.task_steer_dropped","c"]
+      ]);
+    expect(JSON.stringify(events)).not.toContain("private instruction");
+  } finally { release(); await swarm.drain(); swarm.destroyAll(); }
+});
+
+it("on owner change drops pending inputs and stops only branches which already loaded them", async () => {
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const signals = new Map<string, AbortSignal>();
+  let authorized = true;
+  const swarm = new EphemeralAgentSwarm({ taskId: "parent", allowSteering: () => authorized,
+    broadcast: () => {}, resolveScopedTools: () => ({}),
+    runSubagent: async ({ boardTask, abortSignal }) => { signals.set(boardTask.title, abortSignal); await gate; return "ok"; }
+  });
+  try {
+    const post = (title: string) => {
+      const worker = swarm.createAgent({ name: title, parentAgentId: "root", parentDepth: 0, capabilities: ["read"], systemPrompt: title });
+      return swarm.publishTask({ title, instruction: title, assigneeAgentId: worker.id, publisherAgentId: "root" });
+    };
+    const a = post("A"), b = post("B");
+    await Promise.resolve();
+    swarm.setSteerSupported(a.id, true);
+    swarm.setSteerSupported(b.id, true);
+    expect(swarm.steerTask(a.id, "first", "owner text").status).toBe("queued");
+    expect(swarm.takeSteerInput(a.id)).toHaveLength(1);
+    expect(swarm.steerTask(b.id, "second", "pending old text").status).toBe("queued");
+    authorized = false;
+    expect(swarm.takeSteerInput(b.id)).toEqual([]);
+    swarm.revokeSteering();
+    expect(signals.get("A")?.aborted).toBe(true);
+    expect(signals.get("B")?.aborted).toBe(false);
+    authorized = true;
+    expect(swarm.takeSteerInput(b.id)).toEqual([]);
+  } finally { release(); await swarm.drain(); swarm.destroyAll(); }
+});
+
+it("rejects capabilities beyond the publisher and inherits its exact tool whitelist into a child", async () => {
+  const available = { "fs.readFile": {} as never, "fs.searchCode": {} as never, "pty.execCommand": {} as never };
+  const seen: string[][] = [];
+  const swarm = new EphemeralAgentSwarm({ taskId: "scope", broadcast: () => {}, resolveScopedTools: () => available,
+    runSubagent: async ({ tools }) => { seen.push(Object.keys(tools)); return "checked"; }
+  });
+  const tools = swarm.createToolsForAgent({ agentId: "root", depth: 0, canDelegate: true,
+    capabilityCeiling: ["read"], systemToolCeiling: new Set(["fs.readFile"]) });
+  const create = tools["agent.create"];
+  const call = { toolCallId: "t", messages: [] };
+  expect(create.parameters.safeParse({ name: "Worker", systemPrompt: "check", capabilities: ["terminal"] }).success).toBe(false);
+  expect(await create.execute!({ name: "Worker", systemPrompt: "check", capabilities: ["terminal"] }, call)).toHaveProperty("error");
+  const worker = await create.execute!({ name: "Reader", systemPrompt: "check", capabilities: ["read"] }, call) as { agentId: string };
+  swarm.publishTask({ title: "check", instruction: "read", publisherAgentId: "root", assigneeAgentId: worker.agentId });
+  await swarm.drain();
+  expect(seen).toHaveLength(1);
+  expect(seen[0]).toContain("fs.readFile");
+  expect(seen[0]).not.toContain("fs.searchCode");
+  expect(seen[0]).not.toContain("pty.execCommand");
 });

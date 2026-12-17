@@ -10,6 +10,7 @@ import {
   configureNotificationHandler,
   getPushState,
   notifyLocal,
+  readPushPermission,
   setupPush,
   type PushState
 } from "../lib/push";
@@ -291,7 +292,11 @@ export function RemoteProvider({ children }: { children: ReactNode }) {
     const update = (state: PushState) => {
       if (pushAttempt.current === attempt && client === clientRef.current) setPushState(state);
     };
-    if (!next.remote || !next.token) { update(next); return; }
+    if (!next.remote || !next.token) {
+      update(next);
+      if (next.permission !== "granted") await releasePush(client?.activePairingId);
+      return;
+    }
     const offline = (remoteMessage: string) => update({ ...next, remote: false, remoteMessage });
     if (!client?.connected) { offline("桌面端未连接；连接后再注册离线通知"); return; }
     const harmony = (Platform.OS as string) === "harmony";
@@ -317,13 +322,14 @@ export function RemoteProvider({ children }: { children: ReactNode }) {
     } catch {
       offline("离线通知注册失败，仍可使用在线通知");
     }
-  }, []);
+  }, [releasePush]);
 
   /** 用户主动开启：申请通知权限 + 尝试离线推送（没有 APNs 凭证时降级为仅在线通知） */
   const enablePush = useCallback(async () => {
     const stream = streamRef.current;
+    const attempt = ++pushAttempt.current;
     const next = await setupPush();
-    if (streamRef.current === stream) await applyPushState(next);
+    if (attempt === pushAttempt.current && streamRef.current === stream) await applyPushState(next);
   }, [applyPushState]);
 
   const handleEvent = useCallback(
@@ -365,15 +371,19 @@ export function RemoteProvider({ children }: { children: ReactNode }) {
       }
       const type = event.type;
       // 手机在线但 app 在后台：宿主不会推（避免重复），这里自己弹本地通知
-      if (!replay && (type === "approval.required" || type === "plan.review_required" || type === "task.finished") && AppState.currentState !== "active") {
+      if (!replay && (event.botReminder !== true || (event.botReminderSilent === false && type !== "plan.review_required"))
+          && (type === "approval.required" || type === "plan.review_required" || type === "task.finished") && AppState.currentState !== "active") {
+        const stream = streamRef.current;
         const needsDecision = type !== "task.finished";
         const waitingInput = event.status === "waiting_input";
         void notifyLocal(
           type === "plan.review_required" ? "等待批准执行计划" : needsDecision ? "需要审批" : waitingInput ? "等待你的回答" : "任务已结束",
-          needsDecision
+          event.botReminder === true ? "请打开 Ocira 查看任务" : needsDecision
             ? String(event.summary ?? (type === "plan.review_required" ? "请查看计划并决定是否执行" : "桌面端等待你的确认"))
             : waitingInput ? "请查看问题并回复" : `状态：${String(event.status ?? "")}`,
-          { type, taskId: String(event.taskId ?? ""), approvalId: String(event.approvalId ?? "") }
+          { type, taskId: String(event.taskId ?? ""), approvalId: String(event.approvalId ?? "") },
+          event.botReminder === true ? () => streamRef.current === stream && !!clientRef.current?.connected
+            && AppState.currentState !== "active" : undefined
         );
       }
       if (type === "remote.stream_gap") {
@@ -519,10 +529,28 @@ export function RemoteProvider({ children }: { children: ReactNode }) {
     if (state !== "connected") return;
     let current = true;
     const stream = streamRef.current;
+    const attempt = ++pushAttempt.current;
     void getPushState().then(next => {
-      if (current && streamRef.current === stream) return applyPushState(next);
+      if (current && attempt === pushAttempt.current && streamRef.current === stream) return applyPushState(next);
     });
     return () => { current = false; };
+  }, [state, applyPushState]);
+
+  // Returning from OS settings must revoke an opted-out phone even if the connection
+  // survived. This is a permission read only; never request a token just for resuming.
+  useEffect(() => {
+    if (state !== "connected") return;
+    let current = true;
+    const sub = AppState.addEventListener("change", status => {
+      if (status !== "active") return;
+      const stream = streamRef.current;
+      const attempt = pushAttempt.current;
+      void readPushPermission().catch(() => "undetermined" as const).then(permission => {
+        if (permission === "granted" || !current || streamRef.current !== stream || pushAttempt.current !== attempt) return;
+        return applyPushState({ permission, remote: false, remoteMessage: null });
+      });
+    });
+    return () => { current = false; sub.remove(); };
   }, [state, applyPushState]);
 
   // 定时把未确认的事件推进给宿主

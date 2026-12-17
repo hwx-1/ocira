@@ -36,7 +36,8 @@ function loadPty(): { spawn: typeof import("node-pty").spawn } | null {
 }
 
 function spawnWithPipes(file: string, args: string[], opts: { cwd: string; env: Record<string, string> }): SpawnedProcess {
-  const child = spawn(file, args, { cwd: opts.cwd, env: opts.env });
+  const ownGroup = process.platform !== "win32";
+  const child = spawn(file, args, { cwd: opts.cwd, env: opts.env, detached: ownGroup });
   return {
     onData(cb) {
       child.stdout?.on("data", (d: Buffer) => cb(d.toString()));
@@ -47,6 +48,9 @@ function spawnWithPipes(file: string, args: string[], opts: { cwd: string; env: 
       child.on("close", (code) => cb({ exitCode: code ?? -1 }));
     },
     kill() {
+      if (ownGroup && child.pid) {
+        try { process.kill(-child.pid, "SIGKILL"); return; } catch { /* shell may already have exited */ }
+      }
       child.kill("SIGKILL");
     }
   };
@@ -60,7 +64,7 @@ type CommandApprovalRequester = (params: {
   actionType: "pty.execCommand";
   summary: string;
   payload: { command: string };
-}) => Promise<ApprovalDecision>;
+}, signal?: AbortSignal) => Promise<ApprovalDecision>;
 
 /**
  * 传给子 shell 的环境变量白名单：
@@ -100,7 +104,8 @@ export class PtySandboxRunner {
     command: string,
     timeoutMs = 60_000,
     abortSignal?: AbortSignal,
-    extraRoots: string[] = []
+    extraRoots: string[] = [],
+    scopedChild = false
   ): Promise<{ exitCode: number; output: string }> {
     return new Promise((resolve) => {
       if (abortSignal?.aborted) {
@@ -127,7 +132,9 @@ export class PtySandboxRunner {
       let output = "";
       const spawnFile = sandboxed ? sandboxed.file : shell;
       const spawnArgs = sandboxed ? sandboxed.args : shellArgs;
-      const ptyMod = loadPty();
+      // Scoped POSIX commands get their own process group; node-pty's default
+      // kill only signals the shell and can leave its writer children alive.
+      const ptyMod = scopedChild && process.platform !== "win32" ? null : loadPty();
       const ptyProcess: SpawnedProcess = ptyMod
         ? ptyMod.spawn(spawnFile, spawnArgs, {
             name: "xterm-color",
@@ -139,10 +146,15 @@ export class PtySandboxRunner {
         : spawnWithPipes(spawnFile, spawnArgs, { cwd: workspaceRoot, env: buildChildEnv() });
 
       let settled = false;
-      const onAbort = () => {
-        ptyProcess.kill();
-        finish({ exitCode: -1, output: output + "\n[Cancelled] 任务已取消，命令被终止" });
+      let termination: "cancelled" | "timeout" | undefined;
+      // Sending a kill is not an exit receipt. The caller keeps its write claim
+      // until the process adapter confirms exit (or a spawn failure).
+      const terminate = (reason: "cancelled" | "timeout") => {
+        if (settled || termination) return;
+        termination = reason;
+        try { ptyProcess.kill(); } catch { /* continue waiting for exit */ }
       };
+      const onAbort = () => terminate("cancelled");
       const finish = (result: { exitCode: number; output: string }) => {
         if (settled) return;
         settled = true;
@@ -153,10 +165,7 @@ export class PtySandboxRunner {
       };
       abortSignal?.addEventListener("abort", onAbort, { once: true });
 
-      const timer = setTimeout(() => {
-        ptyProcess.kill();
-        finish({ exitCode: -1, output: output + "\n[Timeout] 命令执行超时已强制终止" });
-      }, timeoutMs);
+      const timer = setTimeout(() => terminate("timeout"), timeoutMs);
 
       ptyProcess.onData((data) => {
         output += data;
@@ -168,7 +177,9 @@ export class PtySandboxRunner {
         const trimmed = output.length <= limit
           ? output
           : `${output.slice(0, 8_000)}\n…[输出过长，已省略中间 ${output.length - limit} 字符]…\n${output.slice(-16_000)}`;
-        finish({ exitCode, output: trimmed });
+        const suffix = termination === "cancelled" ? "\n[Cancelled] 任务已取消，命令已退出"
+          : termination === "timeout" ? "\n[Timeout] 命令执行超时，进程已退出" : "";
+        finish({ exitCode: termination ? -1 : exitCode, output: trimmed + suffix });
       });
     });
   }
@@ -178,13 +189,14 @@ export class PtySandboxRunner {
     taskId: string,
     jobManager?: BackgroundJobManager,
     abortSignal?: AbortSignal,
-    extraRoots: string[] = []
+    extraRoots: string[] = [],
+    allowDetached = true
   ) {
     return tool({
       description:
         "在项目目录下执行 Shell 终端命令（用于运行测试、构建、安装依赖或检查环境）。" +
-        "预计超过 1 分钟的长命令（完整构建、训练、大型依赖安装等）请传 background=true，" +
-        "命令会在后台持续运行并返回 jobId，之后用 job.status / job.output 查询进度与输出，用 job.kill 终止。",
+        (allowDetached ? "长命令可传 background=true，返回 jobId 供 job.status / job.output / job.kill 使用。"
+          : "子任务只允许前台命令；请用 timeoutSec 设置所需的超时时间。"),
       parameters: z.object({
         command: z.string().describe("要执行的完整 Shell 命令"),
         reason: z.string().describe("执行该命令的目的"),
@@ -195,6 +207,7 @@ export class PtySandboxRunner {
         if (abortSignal?.aborted) {
           return { exitCode: -1, status: "cancelled", output: "任务已取消，命令未执行" };
         }
+        if (background && !allowDetached) return { error: "子任务不能启动脱离当前执行的后台命令" };
         // 是否需要人工确认由审批策略（设置页「构成」）统一判定：只读白名单 / 免审前缀自动放行并留审计
         const decision = await this.requestApproval({
           taskId,
@@ -202,7 +215,7 @@ export class PtySandboxRunner {
           actionType: "pty.execCommand",
           summary: `${background ? "后台执行" : "执行"}终端命令: ${command} (${reason})`,
           payload: { command }
-        });
+        }, abortSignal);
         if (!decision.approved) {
           return {
             exitCode: -1,
@@ -222,7 +235,7 @@ export class PtySandboxRunner {
           return { status: "running", jobId, pid, hint: "使用 job.status / job.output 查询进度与输出；注意：后台 job 独立于任务生命周期，任务取消后仍继续运行，可用 job.kill 终止" };
         }
         const timeoutMs = Math.min(Math.max((timeoutSec ?? 60) * 1000, 1000), 600_000);
-        const res = await this.runCommand(workspaceRoot, taskId, command, timeoutMs, abortSignal, extraRoots);
+        const res = await this.runCommand(workspaceRoot, taskId, command, timeoutMs, abortSignal, extraRoots, !allowDetached);
         return res;
       }
     });

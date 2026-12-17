@@ -2,17 +2,21 @@ import type Database from "better-sqlite3";
 import { createHash, randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import path from "node:path";
-import type { ProjectConversation, ProjectConversationSnapshot, ProjectConversationSummary, ProjectConversationMessage,
-  ProjectConversationImportResult } from "@myagent/protocol-sdk";
+import type { RunTaskContract, ProjectConversation, ProjectConversationSnapshot, ProjectConversationSummary, ProjectConversationMessage,
+  ProjectConversationImportResult, ProjectMemoryProvenance, MemorySummaryInsight } from "@myagent/protocol-sdk";
 import type { GroupBoardProposal, GroupBoardTaskView, GroupBoardTaskProgress, GroupBoardTaskStatus, GroupSendResult } from "@myagent/protocol-sdk";
 export type { GroupBoardTaskStatus, GroupBoardTaskProgress } from "@myagent/protocol-sdk";
 import type { NamedAgentRun, ReasoningEffort, BotApprovalMode, BotRunStatus, BotTriggerType, BotWebhookFilter, ChatSessionInfo, TaskModelChoice } from "@myagent/protocol-sdk";
+import { formatMemorySummaryInsight, isMemorySummaryInsight, memorySummaryFactText, MEMORY_SUMMARY_CHOICES, MEMORY_SUMMARY_INCIDENTS, MEMORY_SUMMARY_RATIONALES, MEMORY_SUMMARY_REASONS } from "@myagent/protocol-sdk";
 import { daemonConfig } from "../config.js";
 import type { TaskTurnIntent } from "../orchestrator/prompt-intent.js";
 import { wasLegacyDefault } from "../system/bot-identity.js";
 import type { TaskModelSelection } from "../orchestrator/dag-engine.js";
 import { PluginRegistryStore } from "../plugin-registry/store.js";
 import { createPluginMigrationBackup } from "../plugin-registry/backup.js";
+import {
+  MAX_PROJECT_MEMORY_RULES, MEMORY_PROJECT_RULE_KEY, MEMORY_REPLY_KEY, MEMORY_SEARCH_BUCKET, memoryIndexKeys, memorySearchQuery
+} from "../system/memory-search.js";
 
 const nodeRequire = createRequire(import.meta.url);
 
@@ -157,7 +161,9 @@ export interface TaskVisionEntry {
 /** 执行中追问的排队记录（本轮结束后按入队顺序自动续跑） */
 export interface QueuedFollowUp {
   /** Internal only. Do not expose expanded prompts in user messages or queue RPCs. */
-  context?: { botPrompt?: string; skillPrompt?: string; disableDocumentOutput?: boolean; modelSelection?: TaskModelSelection };
+  context?: { botPrompt?: string; skillPrompt?: string; disableDocumentOutput?: boolean; modelSelection?: TaskModelSelection;
+    /** Local desktop only. Not derived from prompts or from client-supplied options. */
+    guidanceOwner?: string };
   id: number;
   taskId: string;
   prompt: string;
@@ -196,13 +202,20 @@ export class DaemonDatabase {
 
   constructor(dbPath: string) {
     this.db = openDatabase(dbPath);
-    this.db.pragma("journal_mode = WAL");
-    const pluginTable = this.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='plugin_v2_records'").get();
-    if (!pluginTable) {
-      const backup = createPluginMigrationBackup({ dbPath, homeDir: daemonConfig.homeDir });
-      if (backup) console.log(`[Plugins] 首次迁移前已备份数据库: ${backup.directory}`);
+    try {
+      const pluginTable = this.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='plugin_v2_records'").get();
+      if (!pluginTable) {
+        const backup = createPluginMigrationBackup({ dbPath, homeDir: daemonConfig.homeDir });
+        if (backup) console.log("[Plugins] 首次迁移前已备份数据库");
+      }
+      // Changing journal mode writes to the source DB. A failed backup must
+      // leave even a legacy rollback-journal database untouched.
+      this.db.pragma("journal_mode = WAL");
+      this.initSchema();
+    } catch (error) {
+      try { this.db.close(); } catch { /* preserve the migration error */ }
+      throw error;
     }
-    this.initSchema();
   }
 
   private initSchema() {
@@ -363,6 +376,10 @@ export class DaemonDatabase {
       );
 
       CREATE INDEX IF NOT EXISTS idx_task_events_task ON task_events(task_id, seq);
+      CREATE INDEX IF NOT EXISTS idx_task_events_delegation
+        ON task_events(task_id, CASE WHEN json_valid(event_json) THEN json_extract(event_json, '$.boardTaskId') END, seq)
+        WHERE CASE WHEN json_valid(event_json) THEN
+          (json_extract(event_json, '$.type') GLOB 'ephemeral.task_*' OR json_extract(event_json, '$.type') = 'ephemeral.progress') ELSE 0 END;
 
       CREATE TABLE IF NOT EXISTS auth_credential (
         id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -432,6 +449,20 @@ export class DaemonDatabase {
         title TEXT NOT NULL DEFAULT '新对话',
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS task_memory_policy (
+        task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+        read_memory INTEGER NOT NULL DEFAULT 1 CHECK(read_memory IN (0,1)),
+        contribute INTEGER CHECK(contribute IN (0,1)),
+        contribution_version INTEGER NOT NULL DEFAULT 0 CHECK(contribution_version >= 0)
+      );
+
+      CREATE TABLE IF NOT EXISTS chat_memory_policy (
+        session_id TEXT PRIMARY KEY REFERENCES chat_sessions(id) ON DELETE CASCADE,
+        read_memory INTEGER NOT NULL DEFAULT 1 CHECK(read_memory IN (0,1)),
+        contribute INTEGER CHECK(contribute IN (0,1)),
+        contribution_version INTEGER NOT NULL DEFAULT 0 CHECK(contribution_version >= 0)
       );
 
       CREATE TABLE IF NOT EXISTS chat_messages (
@@ -645,7 +676,15 @@ export class DaemonDatabase {
         updated_at INTEGER NOT NULL
       );
 
+      CREATE TABLE IF NOT EXISTS run_candidate_manifests (
+        task_id TEXT PRIMARY KEY,
+        run_task_id TEXT NOT NULL,
+        manifest TEXT NOT NULL
+      );
+
       CREATE TABLE IF NOT EXISTS run_tasks (
+        contract_json TEXT,
+        baseline_json TEXT,
         id TEXT PRIMARY KEY,
         run_id TEXT NOT NULL,
         spec TEXT NOT NULL,
@@ -698,6 +737,8 @@ export class DaemonDatabase {
         trigger_type TEXT NOT NULL,
         status TEXT NOT NULL DEFAULT 'queued',
         scheduled_key TEXT,
+        scheduled_at INTEGER,
+        scheduled_timezone TEXT,
         delivery_id TEXT,
         event_name TEXT,
         task_id TEXT,
@@ -729,6 +770,30 @@ export class DaemonDatabase {
       );
       CREATE INDEX IF NOT EXISTS idx_bot_run_receipts_run ON bot_run_receipts(run_id, id DESC);
 
+      -- No lock-screen content, command, push token or account details are copied here.
+      CREATE TABLE IF NOT EXISTS bot_reminders (
+        id INTEGER PRIMARY KEY,
+        run_id TEXT NOT NULL REFERENCES bot_runs(id) ON DELETE CASCADE,
+        task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+        attempt_id TEXT NOT NULL REFERENCES task_attempts(id) ON DELETE CASCADE,
+        source_seq INTEGER NOT NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('approval','input','review','failure','interrupted')),
+        approval_id TEXT,
+        owner TEXT NOT NULL,
+        channel TEXT NOT NULL,
+        state TEXT NOT NULL CHECK (state IN ('pending','reserved','sending','submitted','unknown','cancelled','exhausted')),
+        tries INTEGER NOT NULL DEFAULT 0,
+        claim TEXT,
+        next_at INTEGER NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        UNIQUE (run_id, attempt_id, kind, source_seq, channel)
+      );
+      CREATE INDEX IF NOT EXISTS idx_bot_reminders_due ON bot_reminders(channel, next_at) WHERE state='pending';
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_bot_reminders_claim ON bot_reminders(claim) WHERE claim IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_bot_reminders_run ON bot_reminders(run_id, attempt_id, source_seq);
+      CREATE INDEX IF NOT EXISTS idx_bot_reminders_pending ON bot_reminders(next_at) WHERE state='pending';
+
       CREATE TABLE IF NOT EXISTS github_check_sources (
         run_id TEXT PRIMARY KEY,
         automation_id TEXT NOT NULL,
@@ -742,6 +807,7 @@ export class DaemonDatabase {
         automation_id TEXT NOT NULL,
         delivery_id TEXT NOT NULL,
         request_hash TEXT,
+        content_hash TEXT,
         run_id TEXT,
         status TEXT NOT NULL,
         received_at INTEGER NOT NULL,
@@ -751,6 +817,10 @@ export class DaemonDatabase {
 
     // 老任务保持 open / claimed 语义；不回扫历史聊天，也不把老任务自动转成待派发任务。
     for (const [table, columns] of [
+      ["bot_runs", ["scheduled_timezone"]],
+      ["bot_webhook_deliveries", ["content_hash"]],
+      ["approvals", ["attempt_id", "file_result"]],
+      ["task_checkpoints", ["continuity"]],
       ["group_messages", ["request_id", "send_result"]],
       ["worker_instructions", ["return_attempt_id"]],
       ["group_board_tasks", ["proposal", "proposal_key", "prerequisite_id", "assignee_bot_id"]]
@@ -761,6 +831,7 @@ export class DaemonDatabase {
       }
     }
     this.db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_attempt_approvals ON approvals(attempt_id) WHERE attempt_id IS NOT NULL;
       CREATE UNIQUE INDEX IF NOT EXISTS idx_group_send_request ON group_messages(group_id, request_id) WHERE request_id IS NOT NULL;
       CREATE UNIQUE INDEX IF NOT EXISTS idx_worker_return_attempt ON worker_instructions(return_attempt_id) WHERE return_attempt_id IS NOT NULL;
       CREATE UNIQUE INDEX IF NOT EXISTS idx_group_proposal_source
@@ -852,6 +923,7 @@ export class DaemonDatabase {
     const legacyMemories = this.db.prepare("SELECT id, content FROM memories WHERE content_key IS NULL").all() as { id: string; content: string }[];
     const setContentKey = this.db.prepare("UPDATE memories SET content_key = ? WHERE id = ?");
     for (const row of legacyMemories) setContentKey.run(memoryContentKey(row.content), row.id);
+    this.initMemorySearch();
     // 极旧/受损副本可能只有 id/trace_id；逐列补齐，避免 models.snapshot 的用量查询令 Daemon 启动崩溃。
     // 旧行没有的计量字段使用 0/unknown，不虚构 token 或费用。
     const usageCols = new Set(
@@ -1006,6 +1078,11 @@ export class DaemonDatabase {
       this.db.exec("ALTER TABLE runs ADD COLUMN project_path TEXT");
     }
     const runTaskCols = this.db.prepare("PRAGMA table_info(run_tasks)").all() as { name: string }[];
+    for (const column of ["contract_json", "baseline_json"]) {
+      if (runTaskCols.length > 0 && !runTaskCols.some(c => c.name === column)) {
+        this.db.exec("ALTER TABLE run_tasks ADD COLUMN " + column + " TEXT");
+      }
+    }
     if (runTaskCols.length > 0 && !runTaskCols.some((c) => c.name === "expert_id")) {
       this.db.exec("ALTER TABLE run_tasks ADD COLUMN expert_id TEXT");
     }
@@ -1025,6 +1102,22 @@ export class DaemonDatabase {
     for (const [name, decl] of botAdditions) {
       if (!botCols.some((c) => c.name === name)) this.db.exec(`ALTER TABLE bots ADD COLUMN ${name} ${decl}`);
     }
+    // Re-enabling an automation must not resurrect old, unsent lock-screen alerts.
+    // An in-flight submission can already have reached the OS: never reset its key.
+    this.db.exec(`
+      CREATE TRIGGER IF NOT EXISTS mute_bot_alerts AFTER UPDATE OF enabled ON bots
+      WHEN NEW.enabled=0 AND OLD.enabled<>0 BEGIN
+        UPDATE bot_reminders SET state='cancelled',claim=NULL,updated_at=NEW.updated_at
+          WHERE state IN ('pending','reserved') AND run_id IN (SELECT id FROM bot_runs WHERE bot_id=NEW.id);
+      END;
+      CREATE TRIGGER IF NOT EXISTS mute_automation_alerts AFTER UPDATE OF enabled ON bot_automations
+      WHEN NEW.enabled=0 AND OLD.enabled<>0 BEGIN
+        UPDATE bot_reminders SET state='cancelled',claim=NULL,updated_at=NEW.updated_at
+          WHERE state IN ('pending','reserved') AND run_id IN (SELECT id FROM bot_runs WHERE automation_id=NEW.id);
+      END;
+    `);
+    const botRunCols = this.db.prepare("PRAGMA table_info(bot_runs)").all() as { name: string }[];
+    if (!botRunCols.some(c => c.name === "scheduled_at")) this.db.exec("ALTER TABLE bot_runs ADD COLUMN scheduled_at INTEGER");
     const automationCols = this.db.prepare("PRAGMA table_info(bot_automations)").all() as { name: string }[];
     if (!automationCols.some((c) => c.name === "group_id")) {
       this.db.exec("ALTER TABLE bot_automations ADD COLUMN group_id TEXT");
@@ -1225,12 +1318,12 @@ export class DaemonDatabase {
     this.db.prepare("INSERT INTO tool_calls (task_id, tool_name, created_at) VALUES (?, ?, ?)").run(taskId, toolName, Date.now());
   }
 
-  public createApproval(record: { id: string; taskId: string; actionType: string; summary: string; payload: unknown }) {
+  public createApproval(record: { id: string; taskId: string; attemptId?: string; actionType: string; summary: string; payload: unknown }) {
     const stmt = this.db.prepare(`
-      INSERT INTO approvals (id, task_id, action_type, summary, payload, status, created_at)
-      VALUES (?, ?, ?, ?, ?, 'pending', ?)
+      INSERT INTO approvals (id, task_id, attempt_id, action_type, summary, payload, status, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)
     `);
-    stmt.run(record.id, record.taskId, record.actionType, record.summary, JSON.stringify(record.payload), Date.now());
+    stmt.run(record.id, record.taskId, record.attemptId ?? null, record.actionType, record.summary, JSON.stringify(record.payload), Date.now());
   }
 
   public resolveApproval(id: string, approved: boolean, resolvedBy = "user") {
@@ -1576,7 +1669,9 @@ export class DaemonDatabase {
       this.db.prepare("DELETE FROM task_followups WHERE task_id = ?").run(taskId);
       return this.enqueueFollowUp(taskId, {
         prompt: mergedPrompt,
-        context: latest.context,
+        // Merging a remote or differently owned message never upgrades it to a private desktop turn.
+        context: latest.context && items.some(item => item.context?.guidanceOwner !== latest.context?.guidanceOwner)
+          ? { ...latest.context, guidanceOwner: undefined } : latest.context,
         expertId: latest.expertId,
         attachmentIds: mergedAttachments,
         modelChoice: latest.modelChoice
@@ -2329,6 +2424,124 @@ export class DaemonDatabase {
     }
   }
 
+  private initMemorySearch() {
+    // Standard SQLite (including the packaged Bun driver); SQL never needs to
+    // understand CJK or special characters. Index keys are versioned separately
+    // from original rows and are derived, not another copy of memory prose.
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS project_memory_provenance (
+        memory_id TEXT PRIMARY KEY, evidence TEXT, evidence_owner TEXT, superseded_at INTEGER, superseded_by TEXT
+      );
+      CREATE TABLE IF NOT EXISTS project_memory_claims (
+        memory_id TEXT PRIMARY KEY, path TEXT NOT NULL, group_key TEXT NOT NULL, topic TEXT NOT NULL,
+        kind TEXT NOT NULL, value TEXT NOT NULL, fact_key TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS project_memory_claims_migrations (version INTEGER PRIMARY KEY);
+      CREATE INDEX IF NOT EXISTS idx_project_memory_claims_scope ON project_memory_claims(path, group_key, kind, value);
+      CREATE TRIGGER IF NOT EXISTS project_memory_claims_delete AFTER DELETE ON memories BEGIN
+        DELETE FROM project_memory_claims WHERE memory_id=OLD.id;
+      END;
+      CREATE TRIGGER IF NOT EXISTS project_memory_claims_project_remove AFTER DELETE ON projects BEGIN
+        DELETE FROM project_memory_claims WHERE path=OLD.path;
+      END;
+      CREATE INDEX IF NOT EXISTS idx_project_memory_successor ON project_memory_provenance(superseded_by) WHERE superseded_by IS NOT NULL;
+      CREATE TRIGGER IF NOT EXISTS project_memory_provenance_delete AFTER DELETE ON memories BEGIN
+        DELETE FROM project_memory_provenance WHERE memory_id=OLD.id;
+        UPDATE project_memory_provenance SET superseded_by=NULL WHERE superseded_by=OLD.id;
+      END;
+      CREATE TRIGGER IF NOT EXISTS project_memory_provenance_project_remove AFTER DELETE ON projects BEGIN
+        UPDATE memories SET source_task_id=NULL
+        WHERE scope='project' AND project_path=OLD.path AND id IN (SELECT memory_id FROM project_memory_provenance);
+        UPDATE project_memory_provenance SET evidence=CASE WHEN json_extract(evidence,'$.historicalCheck') IS NOT NULL
+          THEN json_remove(evidence,'$.sources') END, evidence_owner=NULL
+        WHERE memory_id IN (SELECT id FROM memories WHERE scope='project' AND project_path=OLD.path);
+      END;
+      CREATE TABLE IF NOT EXISTS memory_search_terms (
+        scope TEXT NOT NULL,
+        scope_id TEXT NOT NULL,
+        term TEXT NOT NULL,
+        memory_id TEXT NOT NULL,
+        PRIMARY KEY (scope, scope_id, term, memory_id)
+      ) WITHOUT ROWID;
+      CREATE INDEX IF NOT EXISTS idx_memory_search_row ON memory_search_terms(memory_id);
+      CREATE TABLE IF NOT EXISTS memory_search_rows (memory_id TEXT PRIMARY KEY, version INTEGER NOT NULL);
+
+      CREATE TRIGGER IF NOT EXISTS memory_search_delete AFTER DELETE ON memories BEGIN
+        DELETE FROM memory_search_terms WHERE memory_id = OLD.id;
+        DELETE FROM memory_search_rows WHERE memory_id = OLD.id;
+      END;
+      CREATE TRIGGER IF NOT EXISTS memory_search_invalidate
+        AFTER UPDATE OF id, scope, project_path, bot_id, content, source, pinned ON memories BEGIN
+        DELETE FROM memory_search_terms WHERE memory_id = OLD.id;
+        DELETE FROM memory_search_rows WHERE memory_id = OLD.id;
+      END;
+    `);
+    this.backfillProjectMemoryClaims();
+    const unindexed = "NOT EXISTS (SELECT 1 FROM memory_search_rows s WHERE s.memory_id = memories.id AND s.version = ?)";
+    const first = this.db.prepare(`${MEMORY_SELECT} WHERE ${unindexed} ORDER BY id LIMIT 128`);
+    const next = this.db.prepare(`${MEMORY_SELECT} WHERE id > ? AND ${unindexed} ORDER BY id LIMIT 128`);
+    const index = this.memoryIndexer();
+    let cursor: string | null = null;
+    while (true) {
+      const batch = (cursor === null
+        ? first.all(MEMORY_SEARCH_INDEX_VERSION)
+        : next.all(cursor, MEMORY_SEARCH_INDEX_VERSION)) as StoredMemoryRow[];
+      if (!batch.length) break;
+      for (const row of batch) index(parseMemoryRow(row));
+      cursor = batch[batch.length - 1].id;
+    }
+  }
+
+  /** Upgrade already-reviewed entries only. An exact canonical generated
+   * sentence, approved provenance and no user edits are all required. */
+  private backfillProjectMemoryClaims() {
+    this.db.transaction(() => {
+      if (this.db.prepare("SELECT 1 FROM project_memory_claims_migrations WHERE version=1").get()) return;
+      const vocabulary = projectMemoryVocabulary();
+      const rows = this.db.prepare(`SELECT m.id,m.project_path AS path,m.content
+        FROM project_memory_provenance p JOIN memories m ON m.id=p.memory_id
+        JOIN projects pr ON pr.path=m.project_path
+        WHERE m.scope='project' AND m.bot_id IS NULL AND p.evidence_owner IS NOT NULL
+          AND json_type(p.evidence,'$.edited')='false' AND json_array_length(p.evidence,'$.sources')>0
+          AND json_type(p.evidence,'$.historicalCheck') IS NULL AND p.memory_id>?
+        ORDER BY p.memory_id LIMIT 128`);
+      const insert = this.db.prepare("INSERT OR IGNORE INTO project_memory_claims(memory_id,path,group_key,topic,kind,value,fact_key) VALUES (?,?,?,?,?,?,?)");
+      // Only local generated facts; never inspect conversations or logs here.
+      let cursor = "";
+      for (;;) {
+        const batch = rows.all(cursor) as { id: string; path: string; content: string }[];
+        if (!batch.length) break;
+        for (const row of batch) {
+          const insight = vocabulary.get(row.content);
+          if (!insight) continue;
+          const claim = projectMemoryClaim(insight)!;
+          insert.run(row.id, row.path, claim.group, claim.topic, claim.kind, claim.value, claim.factKey);
+        }
+        cursor = batch[batch.length - 1].id;
+      }
+      this.db.prepare("INSERT INTO project_memory_claims_migrations(version) VALUES (1)").run();
+    }).immediate();
+  }
+
+  private memoryIndexer() {
+    const remove = this.db.prepare("DELETE FROM memory_search_terms WHERE memory_id = ?");
+    const register = this.db.prepare(`
+      INSERT INTO memory_search_rows (memory_id, version) VALUES (?, ?)
+      ON CONFLICT (memory_id) DO UPDATE SET version = excluded.version`);
+    const insert = this.db.prepare("INSERT INTO memory_search_terms (scope, scope_id, term, memory_id) VALUES (?, ?, ?, ?)");
+    return (row: MemoryRow) => {
+      remove.run(row.id);
+      register.run(row.id, MEMORY_SEARCH_INDEX_VERSION);
+      let identity: MemoryIdentity;
+      try { identity = memoryIdentity(row); } catch { return; }
+      // Malformed legacy scopes remain manageable but must never be searched.
+      if (identity.projectPath !== row.projectPath || identity.botId !== row.botId) return;
+      for (const key of memoryIndexKeys({ ...row, pinned: row.pinned ? 1 : 0 })) {
+        insert.run(identity.scope, identity.scopeId, key, row.id);
+      }
+    };
+  }
+
   public getMemory(id: string): MemoryRow | undefined {
     const row = this.db.prepare(`${MEMORY_SELECT} WHERE id = ?`).get(id) as StoredMemoryRow | undefined;
     return row && parseMemoryRow(row);
@@ -2344,7 +2557,38 @@ export class DaemonDatabase {
         INSERT INTO memories (id, scope, project_path, bot_id, content, content_key, pinned, created_at, updated_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(row.id, identity.scope, identity.projectPath, identity.botId, content, memoryContentKey(content), row.pinned === true ? 1 : 0, now, now);
-      return this.getMemory(row.id)!;
+      const saved = this.getMemory(row.id)!;
+      this.memoryIndexer()(saved);
+      return saved;
+    }).immediate();
+  }
+
+  /** Atomic with approval: archive only a same-project active, unpinned record.
+   * An archived record is still visible locally but never goes back into recall. */
+  public attachProjectMemoryProvenance(id: string, owner: string, evidence: ProjectMemoryProvenance, replaces?: { id: string; updatedAt: number }, insight?: MemorySummaryInsight): MemoryRow {
+    return this.db.transaction(() => {
+      const current = this.getMemory(id);
+      if (current?.scope !== "project" || !current.projectPath || current.pinned || current.provenance) {
+        throw new Error("该项目记忆不可附加审核来源");
+      }
+      if (replaces) {
+        const prior = this.getMemory(replaces.id);
+        if (!prior || prior.id === id || prior.scope !== "project" || prior.projectPath !== current.projectPath ||
+            prior.botId !== null || prior.pinned || prior.updatedAt !== replaces.updatedAt || prior.provenance?.supersededAt !== undefined ||
+            this.db.prepare("SELECT 1 FROM project_memory_provenance WHERE memory_id=? AND evidence_owner!=?").get(prior.id, owner)) {
+          throw new Error("仅可替代同项目未置顶且仍生效的记忆，请刷新后重试");
+        }
+        this.db.prepare(`INSERT INTO project_memory_provenance(memory_id,superseded_at,superseded_by) VALUES (?,?,?)
+          ON CONFLICT(memory_id) DO UPDATE SET superseded_at=excluded.superseded_at,superseded_by=excluded.superseded_by`)
+          .run(prior.id, Date.now(), id);
+        this.suppressMemoryCapture(prior);
+      }
+      this.db.prepare("INSERT INTO project_memory_provenance(memory_id,evidence,evidence_owner) VALUES (?,?,?)").run(id, JSON.stringify(evidence), owner);
+      const claim = evidence.edited === false && isMemorySummaryInsight(insight) &&
+        current.content === formatMemorySummaryInsight(insight) ? projectMemoryClaim(insight) : undefined;
+      if (claim) this.db.prepare("INSERT INTO project_memory_claims(memory_id,path,group_key,topic,kind,value,fact_key) VALUES (?,?,?,?,?,?,?)")
+        .run(id, current.projectPath, claim.group, claim.topic, claim.kind, claim.value, claim.factKey);
+      return this.getMemory(id)!;
     }).immediate();
   }
 
@@ -2378,11 +2622,18 @@ export class DaemonDatabase {
         INSERT INTO memories (id, scope, project_path, bot_id, content, content_key, source, source_task_id, source_session_id, created_at, updated_at)
         VALUES (?, ?, ?, ?, ?, ?, 'automatic', ?, ?, ?, ?)
       `);
+      const index = this.memoryIndexer();
       let count = 0;
       for (const content of contents) {
         const key = memoryContentKey(content);
         if (alreadyExists.get(identity.scope, identity.projectPath, identity.botId, key, identity.scope, identity.scopeId, key)) continue;
-        insert.run(`mem_${randomUUID()}`, identity.scope, identity.projectPath, identity.botId, content, key, row.sourceTaskId ?? null, row.sourceSessionId ?? null, now, now);
+        const id = `mem_${randomUUID()}`;
+        insert.run(id, identity.scope, identity.projectPath, identity.botId, content, key, row.sourceTaskId ?? null, row.sourceSessionId ?? null, now, now);
+        index({
+          id, scope: identity.scope, projectPath: identity.projectPath, botId: identity.botId,
+          content, createdAt: now, updatedAt: now, source: "automatic", pinned: false,
+          sourceTaskId: row.sourceTaskId ?? null, sourceSessionId: row.sourceSessionId ?? null
+        });
         count++;
       }
       return count;
@@ -2397,14 +2648,19 @@ export class DaemonDatabase {
     if (content === undefined && pin === undefined) return false;
     return this.db.transaction(() => {
       const before = this.getMemory(id);
-      if (!before) return false;
-      if (content !== undefined && memoryContentKey(content) !== memoryContentKey(before.content)) {
-        this.suppressMemoryCapture(before);
+      if (!before || before.provenance?.supersededAt !== undefined) return false;
+      if (content !== undefined && content !== before.content) {
+        if (memoryContentKey(content) !== memoryContentKey(before.content)) this.suppressMemoryCapture(before);
+        this.db.prepare("DELETE FROM project_memory_claims WHERE memory_id=?").run(id);
+        if (before.provenance) this.db.prepare(`UPDATE project_memory_provenance SET evidence=json_set(evidence,'$.edited',json('true'))
+          WHERE memory_id=? AND evidence IS NOT NULL`).run(id);
       }
-      return this.db.prepare(`
+      const updated = this.db.prepare(`
         UPDATE memories SET content = COALESCE(?, content), content_key = COALESCE(?, content_key),
           pinned = COALESCE(?, pinned), updated_at = ? WHERE id = ?
-      `).run(content ?? null, content === undefined ? null : memoryContentKey(content), pin ?? null, Date.now(), id).changes > 0;
+      `).run(content ?? null, content === undefined ? null : memoryContentKey(content), pin ?? null, Math.max(Date.now(), before.updatedAt + 1), id).changes > 0;
+      if (updated) this.memoryIndexer()(this.getMemory(id)!);
+      return updated;
     }).immediate();
   }
 
@@ -2437,6 +2693,37 @@ export class DaemonDatabase {
     return this.db.prepare("DELETE FROM memories WHERE scope = 'bot' AND bot_id = ?").run(botId).changes;
   }
 
+  public projectMemoryHasReviewedClaim(projectPath: string, owner: string, insight: MemorySummaryInsight): boolean {
+    const claim = projectMemoryClaim(insight);
+    if (!claim) return false;
+    return Boolean(this.db.prepare(`SELECT 1 FROM project_memory_claims c
+      JOIN project_memory_provenance p ON p.memory_id=c.memory_id
+      WHERE c.path=? AND c.group_key=? AND c.fact_key=? AND p.evidence_owner=? LIMIT 1`)
+      .get(projectPath, claim.group, claim.factKey, owner));
+  }
+
+  public projectMemoryConflicts(projectPath: string, owner: string, insight?: MemorySummaryInsight) {
+    const claim = projectMemoryClaim(insight);
+    if (!claim) return [];
+    return this.db.prepare(`SELECT m.id, m.updated_at AS updatedAt
+      FROM project_memory_claims c JOIN memories m ON m.id=c.memory_id
+      JOIN project_memory_provenance p ON p.memory_id=c.memory_id
+      WHERE c.path=? AND c.group_key=? AND m.scope='project' AND m.project_path=c.path AND m.bot_id IS NULL
+        AND p.evidence_owner=? AND p.superseded_at IS NULL AND (
+          (?='incident' AND c.kind='incident' AND c.value!=?) OR
+          (?='decision' AND c.kind='decision' AND c.value!=?) OR
+          (?='decision' AND c.kind='ruled-out' AND c.value=?) OR
+          (?='ruled-out' AND c.kind='decision' AND c.value=?))
+      ORDER BY m.updated_at DESC,m.id LIMIT 4`).all(projectPath, claim.group, owner,
+        claim.kind, claim.value, claim.kind, claim.value, claim.kind, claim.value, claim.kind, claim.value) as { id: string; updatedAt: number }[];
+  }
+
+  public memoryEvidenceOwners(): ReadonlyMap<string, string> {
+    const rows = this.db.prepare("SELECT memory_id AS id,evidence_owner AS owner FROM project_memory_provenance WHERE evidence_owner IS NOT NULL")
+      .all() as { id: string; owner: string }[];
+    return new Map(rows.map(row => [row.id, row.owner]));
+  }
+
   public listMemories(projectPath?: string, botId?: string): MemoryRow[] {
     if (projectPath === undefined && botId === undefined) {
       return (this.db.prepare(`${MEMORY_SELECT} ORDER BY created_at, id`).all() as StoredMemoryRow[]).map(parseMemoryRow);
@@ -2448,18 +2735,50 @@ export class DaemonDatabase {
       .sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
   }
 
-  /** Indexed, separately bounded buckets prevent automatic facts from hiding manual/pinned memories. */
-  public memoryContextCandidates(projectPath?: string, botId?: string, options?: { projectOnly?: boolean }): MemoryRow[] {
-    const where = "WHERE scope = ? AND project_path IS ? AND bot_id IS ?";
-    const pinned = this.db.prepare(`${MEMORY_SELECT} ${where} AND pinned = 1 ORDER BY updated_at DESC, id LIMIT 32`);
-    const unpinned = this.db.prepare(`${MEMORY_SELECT} ${where} AND pinned = 0 AND source = ? ORDER BY updated_at DESC, id LIMIT 32`);
+  /** Each scope ranks all term hits before applying its independent limits. */
+  public memoryContextCandidates(projectPath?: string, botId?: string, options?: { projectOnly?: boolean; query?: string }): MemoryRow[] {
+    const active = "NOT EXISTS (SELECT 1 FROM project_memory_provenance e WHERE e.memory_id=memories.id AND e.superseded_at IS NOT NULL)";
+    const where = "WHERE scope = ? AND project_path IS ? AND bot_id IS ? AND " + active;
     const identities = memoryContextIdentities(projectPath, botId)
       .filter(({ scope }) => !options?.projectOnly || scope === "project");
-    return identities.flatMap(({ scope, projectPath, botId }) => [
-      ...pinned.all(scope, projectPath, botId),
-      ...unpinned.all(scope, projectPath, botId, "manual"),
-      ...unpinned.all(scope, projectPath, botId, "automatic")
-    ] as StoredMemoryRow[]).map(parseMemoryRow);
+    if (!identities.length) return [];
+    const pinned = this.db.prepare(`${MEMORY_SELECT} ${where} AND pinned = 1 ORDER BY updated_at DESC, id LIMIT ${MEMORY_SEARCH_BUCKET}`);
+    const unpinned = this.db.prepare(`${MEMORY_SELECT} ${where} AND pinned = 0 AND source = ? ORDER BY updated_at DESC, id LIMIT ${MEMORY_SEARCH_BUCKET}`);
+    const special = this.db.prepare(`
+      ${MEMORY_SELECT} ${where}
+        AND id IN (SELECT memory_id FROM memory_search_terms WHERE scope = ? AND scope_id = ? AND term = ?)
+      ORDER BY updated_at DESC, id LIMIT ?`);
+    const keys = memorySearchQuery(options?.query).keys;
+    const ranked = keys.length ? this.db.prepare(`
+      WITH hits AS (
+        SELECT t.memory_id, SUM(CAST(json_extract(q.value, '$[1]') AS INTEGER)) AS relevance
+        FROM json_each(?) q JOIN memory_search_terms t
+          ON t.scope = ? AND t.scope_id = ? AND t.term = json_extract(q.value, '$[0]')
+        GROUP BY t.memory_id
+      ), ranked AS (
+        SELECT m.id, ROW_NUMBER() OVER (
+          PARTITION BY m.pinned, CASE WHEN m.pinned = 0 THEN m.source END
+          ORDER BY hits.relevance DESC, m.updated_at DESC, m.id
+        ) ordinal
+        FROM hits JOIN memories m ON m.id = hits.memory_id
+        WHERE m.scope = ? AND m.project_path IS ? AND m.bot_id IS ?
+          AND NOT EXISTS (SELECT 1 FROM project_memory_provenance e WHERE e.memory_id=m.id AND e.superseded_at IS NOT NULL)
+      )
+      ${MEMORY_SELECT} ${where} AND id IN (SELECT id FROM ranked WHERE ordinal <= ${MEMORY_SEARCH_BUCKET})
+    `) : undefined;
+    const query = JSON.stringify(keys);
+    return identities.flatMap(({ scope, scopeId, projectPath, botId }) => {
+      const args = [scope, projectPath, botId] as const;
+      const rows = [
+        ...(scope === "project" ? special.all(...args, scope, scopeId, MEMORY_PROJECT_RULE_KEY, MAX_PROJECT_MEMORY_RULES + 1) : []),
+        ...(scope === "global" ? special.all(...args, scope, scopeId, MEMORY_REPLY_KEY, 8) : []),
+        ...(ranked?.all(query, scope, scopeId, ...args, ...args) ?? []),
+        ...pinned.all(...args),
+        ...unpinned.all(...args, "manual"),
+        ...unpinned.all(...args, "automatic")
+      ] as StoredMemoryRow[];
+      return [...new Map(rows.map(row => [row.id, parseMemoryRow(row)])).values()];
+    });
   }
 
 
@@ -2667,6 +2986,8 @@ export class DaemonDatabase {
     triggerType: BotTriggerType;
     status?: BotRunStatus;
     scheduledKey?: string | null;
+    scheduledAt?: number;
+    scheduledTimezone?: string;
     deliveryId?: string | null;
     eventName?: string | null;
     projectPath: string | null;
@@ -2675,12 +2996,12 @@ export class DaemonDatabase {
     const now = Date.now();
     try {
       this.db.prepare(`INSERT INTO bot_runs
-        (id, automation_id, bot_id, trigger_type, status, scheduled_key, delivery_id, event_name,
+        (id, automation_id, bot_id, trigger_type, status, scheduled_key, scheduled_at, scheduled_timezone, delivery_id, event_name,
          project_path, prompt, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
         .run(
           row.id, row.automationId, row.botId, row.triggerType, row.status ?? "queued",
-          row.scheduledKey ?? null, row.deliveryId ?? null, row.eventName ?? null,
+          row.scheduledKey ?? null, row.scheduledAt ?? null, row.scheduledTimezone ?? null, row.deliveryId ?? null, row.eventName ?? null,
           row.projectPath, row.prompt, now, now
         );
       return { run: this.getBotRun(row.id)!, duplicated: false };
@@ -2786,13 +3107,17 @@ export class DaemonDatabase {
 
   /** Read the original delivery ID as well, so pre-upgrade receipts can be linked to their run. */
   public getBotWebhookReceipt(automationId: string, deliveryId: string, requestHash?: string | null) {
-    const query = "SELECT delivery_id, run_id, status FROM bot_webhook_deliveries WHERE automation_id = ?";
+    const query = "SELECT delivery_id, request_hash, content_hash, run_id, status FROM bot_webhook_deliveries WHERE automation_id = ?";
+    // Delivery identity takes priority: another event with a matching fingerprint
+    // must never mask the caller reusing a delivery ID for different content.
+    const byId = this.db.prepare(query + " AND delivery_id = ?").get(automationId, deliveryId) as BotWebhookReceipt | undefined;
+    if (byId) return byId;
     if (requestHash) {
       const byHash = this.db.prepare(query + " AND request_hash = ? ORDER BY id DESC LIMIT 1")
         .get(automationId, requestHash) as BotWebhookReceipt | undefined;
       if (byHash) return byHash;
     }
-    return this.db.prepare(query + " AND delivery_id = ?").get(automationId, deliveryId) as BotWebhookReceipt | undefined;
+    return undefined;
   }
 
   public pruneBotRuns(automationId: string, keep = 200) {
@@ -2801,11 +3126,11 @@ export class DaemonDatabase {
     )`).run(automationId, automationId, keep);
   }
 
-  public recordBotWebhookDelivery(row: { automationId: string; deliveryId: string; requestHash?: string | null; runId?: string | null; status: string }): boolean {
+  public recordBotWebhookDelivery(row: { automationId: string; deliveryId: string; requestHash?: string | null; contentHash?: string | null; runId?: string | null; status: string }): boolean {
     try {
       this.db.prepare(`INSERT INTO bot_webhook_deliveries
-        (automation_id, delivery_id, request_hash, run_id, status, received_at) VALUES (?, ?, ?, ?, ?, ?)`)
-        .run(row.automationId, row.deliveryId, row.requestHash ?? null, row.runId ?? null, row.status, Date.now());
+        (automation_id, delivery_id, request_hash, content_hash, run_id, status, received_at) VALUES (?, ?, ?, ?, ?, ?, ?)`)
+        .run(row.automationId, row.deliveryId, row.requestHash ?? null, row.contentHash ?? null, row.runId ?? null, row.status, Date.now());
       return true;
     } catch (err) {
       const code = (err as { code?: string }).code;
@@ -3569,6 +3894,8 @@ export class DaemonDatabase {
   }
 
   public createRunTask(row: {
+    contract?: RunTaskContract;
+    baseline?: string;
     id: string;
     runId: string;
     spec: string;
@@ -3583,8 +3910,8 @@ export class DaemonDatabase {
     const now = Date.now();
     this.db
       .prepare(
-        `INSERT INTO run_tasks (id, run_id, spec, deps, status, expert_id, preferred_model_id, worker_id, task_id, retry_of, attempts, note, result, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, NULL, ?, ?)`
+        `INSERT INTO run_tasks (id, run_id, spec, deps, status, expert_id, preferred_model_id, worker_id, task_id, retry_of, attempts, note, result, created_at, updated_at, contract_json, baseline_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, NULL, ?, ?, ?, ?)`
       )
       .run(
         row.id,
@@ -3598,7 +3925,9 @@ export class DaemonDatabase {
         row.attempts ?? 0,
         row.note ?? null,
         now,
-        now
+        now,
+        row.contract ? JSON.stringify(row.contract) : null,
+        row.baseline ?? null
       );
   }
 
@@ -3780,10 +4109,24 @@ const PROJECT_CONVERSATION_SELECT = `SELECT id, kind, title, created_at AS creat
   archived, message_count AS messageCount, imported_at AS importedAt, rowid AS cursor`;
 type StoredProjectConversation = Omit<ProjectConversationSummary, "archived"> & { archived: number };
 
+const MEMORY_SEARCH_INDEX_VERSION = 2; // Rebuild hashed postings for diagnostic aliases and exact code/module matches.
 const MEMORY_SELECT = `
   SELECT id, scope, project_path AS projectPath, bot_id AS botId, content,
     created_at AS createdAt, updated_at AS updatedAt, source, pinned,
-    source_task_id AS sourceTaskId, source_session_id AS sourceSessionId
+    source_task_id AS sourceTaskId, source_session_id AS sourceSessionId,
+    (SELECT evidence FROM project_memory_provenance WHERE memory_id=memories.id) AS evidenceJson,
+    (SELECT superseded_at FROM project_memory_provenance WHERE memory_id=memories.id) AS supersededAt,
+    (SELECT superseded_by FROM project_memory_provenance WHERE memory_id=memories.id) AS supersededBy,
+    (SELECT c.topic FROM project_memory_claims c JOIN project_memory_provenance cp ON cp.memory_id=c.memory_id
+      JOIN project_memory_claims other ON other.path=c.path AND other.group_key=c.group_key AND other.memory_id!=c.memory_id
+      JOIN project_memory_provenance op ON op.memory_id=other.memory_id
+      JOIN memories om ON om.id=other.memory_id AND om.scope='project' AND om.project_path=c.path AND om.bot_id IS NULL
+      WHERE c.memory_id=memories.id AND memories.scope='project' AND memories.project_path=c.path AND memories.bot_id IS NULL
+        AND cp.superseded_at IS NULL AND op.superseded_at IS NULL AND (
+          (c.kind='incident' AND other.kind='incident' AND c.value!=other.value) OR
+          (c.kind='decision' AND other.kind='decision' AND c.value!=other.value) OR
+          (c.kind='decision' AND other.kind='ruled-out' AND c.value=other.value) OR
+          (c.kind='ruled-out' AND other.kind='decision' AND c.value=other.value)) LIMIT 1) AS conflictTopic
   FROM memories`;
 
 export interface MemoryRow {
@@ -3798,14 +4141,57 @@ export interface MemoryRow {
   pinned: boolean;
   sourceTaskId: string | null;
   sourceSessionId: string | null;
+  provenance?: ProjectMemoryProvenance;
 }
 
-type StoredMemoryRow = Omit<MemoryRow, "pinned"> & { pinned: number };
+type StoredMemoryRow = Omit<MemoryRow, "pinned"> & { pinned: number; evidenceJson: string | null; supersededAt: number | null; supersededBy: string | null; conflictTopic: string | null };
 type MemoryScopeInput = Pick<MemoryRow, "scope"> & Partial<Pick<MemoryRow, "projectPath" | "botId">>;
 type MemoryIdentity = Pick<MemoryRow, "scope" | "projectPath" | "botId"> & { scopeId: string };
 
-function parseMemoryRow(row: StoredMemoryRow): MemoryRow {
-  return { ...row, pinned: row.pinned === 1 };
+function projectMemoryVocabulary() {
+  const byContent = new Map<string, MemorySummaryInsight>();
+  const add = (insight: MemorySummaryInsight) => byContent.set(formatMemorySummaryInsight(insight), insight);
+  for (const [topic, choices] of Object.entries(MEMORY_SUMMARY_CHOICES)) {
+    for (const choice of choices) {
+      for (const rationale of MEMORY_SUMMARY_RATIONALES) {
+        add({ kind: "decision", topic, choice, rationale });
+        add({ kind: "decision", topic, choice, rationale, confirmed: true });
+      }
+      for (const reason of MEMORY_SUMMARY_REASONS) add({ kind: "ruled-out", topic, choice, reason });
+    }
+  }
+  for (const item of MEMORY_SUMMARY_INCIDENTS) add({ kind: "incident", ...item });
+  return byContent;
+}
+
+function projectMemoryClaim(insight?: MemorySummaryInsight) {
+  if (!isMemorySummaryInsight(insight) || insight.kind === "verification") return;
+  const { kind, topic } = insight;
+  const factKey = createHash("sha256").update(memorySummaryFactText(insight)).digest("hex");
+  if (insight.kind === "incident") {
+    const signature = topic === "对话上下文" ? "context-budget-error" : insight.symptom;
+    return { kind, topic, factKey, group: `incident:${topic}:${signature}`, value: factKey };
+  }
+  // Domains like frontend languages and storage can coexist in a project. A
+  // differing positive choice alone is not a reliable conflict for those.
+  const exclusive = new Set(["依赖管理", "回复语言", "列表加载", "消息更新"]);
+  if (!exclusive.has(topic)) {
+    if (kind === "decision" || kind === "ruled-out") return { kind, topic, factKey, group: `choice:${topic}:${insight.choice}`, value: insight.choice };
+  }
+  return { kind, topic, factKey, group: `choice:${topic}`, value: insight.choice };
+}
+
+function parseMemoryRow({ evidenceJson, supersededAt, supersededBy, conflictTopic, ...row }: StoredMemoryRow): MemoryRow {
+  let provenance: ProjectMemoryProvenance = {};
+  if (evidenceJson && row.scope === "project") {
+    try {
+      const parsed = JSON.parse(evidenceJson);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) provenance = parsed;
+    } catch { /* malformed historical metadata does not affect the memory body */ }
+  }
+  if (supersededAt !== null) Object.assign(provenance, { supersededAt, supersededBy });
+  if (conflictTopic) provenance.conflict = { topic: conflictTopic, state: "unresolved" };
+  return { ...row, pinned: row.pinned === 1, ...(Object.keys(provenance).length ? { provenance } : {}) };
 }
 
 function memoryIdentity(row: MemoryScopeInput): MemoryIdentity {
@@ -3890,6 +4276,8 @@ export interface BotAutomationRow {
 
 interface BotWebhookReceipt {
   delivery_id: string;
+  request_hash: string | null;
+  content_hash: string | null;
   run_id: string | null;
   status: string;
 }
@@ -3901,6 +4289,8 @@ export interface BotRunRow {
   trigger_type: BotTriggerType;
   status: BotRunStatus;
   scheduled_key: string | null;
+  scheduled_at: number | null;
+  scheduled_timezone: string | null;
   delivery_id: string | null;
   event_name: string | null;
   task_id: string | null;
@@ -3967,6 +4357,8 @@ export interface RunRow {
 }
 
 export interface RunTaskRow {
+  contract_json?: string | null;
+  baseline_json?: string | null;
   id: string;
   run_id: string;
   spec: string;

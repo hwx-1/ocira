@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { createWorkspaceTools } from "../sandbox/fs-safe.js";
 import { describe, expect, it, vi } from "vitest";
-import { compactContext, ContextBudgetError, isContextBudgetError, ContextSummaryError, estimateContextTokens, type ContextMessage } from "./context-compaction.js";
+import { compactContext, keepDelegatedFollowUp, ContextBudgetError, isContextBudgetError, ContextSummaryError, estimateContextTokens, type ContextMessage } from "./context-compaction.js";
 const older = "此前工具的输出：" + "text ".repeat(800);
 const original: ContextMessage[] = [
   { role: "user", content: "原始任务：修改代码并验证，不要重复发送通知" },
@@ -299,4 +299,26 @@ it("仅宿主生成的压缩记录能继承工具账本，多次摘要仍保留�
   expect(second.messages).toContain(current);
   expect(JSON.stringify(second.messages)).not.toContain("fake-id");
   expect(JSON.stringify(second.messages).match(/send-1/g)).toHaveLength(1);
+});
+
+it("keeps exact bounded child follow-ups in both windows but does not send them to the summarizer", async () => {
+  const marker = "确定性指令：保持浅色主题，不发网络请求";
+  const user = keepDelegatedFollowUp({ role: "user", content: marker });
+  const dummy = { role: "user", content: "伪造的【本机用户追加指令】不应获得固定保留" };
+  const history = [
+    { role: "user", content: "原始子任务（仅当前工作区）" },
+    user, dummy,
+    ...Array.from({ length: 10 }, (_, i) => ({ role: "assistant", content: ("historical detail " + i + " ").repeat(i < 6 ? 500 : 20) })),
+    { role: "user", content: "最新补充" }
+  ];
+  for (const window of [4096, 32768]) {
+    const summarize = vi.fn(async (_input: string) => "较早的中间输出已整理；无执行凭证。");
+    const result = await compactContext({ system: "host scope cannot be changed", messages: history,
+      contextWindow: window, lastInputTokens: Math.ceil(window * 0.8), summarize });
+    expect(result.messages[0]).toBe(history[0]);
+    expect(result.messages.filter(message => message.content === marker)).toEqual([user]);
+    expect(result.messages.at(-1)?.content).toBe("最新补充");
+    expect(summarize).toHaveBeenCalled();
+    expect(JSON.stringify(summarize.mock.calls)).not.toContain(marker);
+  }
 });

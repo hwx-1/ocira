@@ -1,11 +1,13 @@
-import React, { useRef } from "react";
+import React, { lazy, useRef } from "react";
 import { Columns2, Rows2, X } from "lucide-react";
 import { useShell, type SplitNode } from "../../store/shell";
 import type { TaskSummary } from "../../lib/workspace-types";
-import { BrowserPane } from "./BrowserPane";
-import { DiffPane } from "./DiffPane";
-import { EditorPane } from "./EditorPane";
-import { TerminalPane } from "./TerminalPane";
+import { DeferredWorkspaceView } from "../DeferredWorkspaceView";
+
+const BrowserPane = lazy(() => import("./BrowserPane").then(m => ({ default: m.BrowserPane })));
+const DiffPane = lazy(() => import("./DiffPane").then(m => ({ default: m.DiffPane })));
+const EditorPane = lazy(() => import("./EditorPane").then(m => ({ default: m.EditorPane })));
+const TerminalPane = lazy(() => import("./TerminalPane").then(m => ({ default: m.TerminalPane })));
 
 interface PaneTreeProps {
   tabId: string;
@@ -119,12 +121,12 @@ function PaneHeader({ paneId }: { paneId: string }) {
 function PaneBody({ paneId, visible, tasks }: { paneId: string; visible: boolean; tasks: TaskSummary[] }) {
   const pane = useShell((state) => state.panes[paneId]);
   if (!pane) return null;
-  if (pane.kind === "editor") return <EditorPane paneId={paneId} filePath={pane.filePath} visible={visible} />;
-  if (pane.kind === "browser") return <BrowserPane paneId={paneId} url={pane.url} visible={visible} />;
+  if (pane.kind === "editor") return <DeferredWorkspaceView><EditorPane paneId={paneId} filePath={pane.filePath} visible={visible} /></DeferredWorkspaceView>;
+  if (pane.kind === "browser") return <DeferredWorkspaceView><BrowserPane paneId={paneId} url={pane.url} visible={visible} /></DeferredWorkspaceView>;
   if (pane.kind === "diff") {
-    return <DiffPane paneId={paneId} taskId={pane.taskId} task={tasks.find((task) => task.id === pane.taskId)} visible={visible} />;
+    return <DeferredWorkspaceView><DiffPane paneId={paneId} taskId={pane.taskId} task={tasks.find((task) => task.id === pane.taskId)} visible={visible} /></DeferredWorkspaceView>;
   }
-  return <TerminalPane paneId={paneId} cwd={pane.cwd} visible={visible} />;
+  return <DeferredWorkspaceView><TerminalPane paneId={paneId} cwd={pane.cwd} visible={visible} /></DeferredWorkspaceView>;
 }
 
 /** 递归渲染分屏树：叶子按 kind 渲染终端 / 编辑器 / 变更审阅，分割节点按 sizes 分配比例 */

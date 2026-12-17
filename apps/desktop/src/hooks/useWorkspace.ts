@@ -356,7 +356,9 @@ export function useWorkspace(enabled: boolean) {
       }
     });
 
-    if (daemonRpc.getState() === "open") void loadBasics();
+    const currentState = daemonRpc.getState();
+    setConnState(currentState);
+    if (currentState === "open") void loadBasics();
     const modelsTimer = window.setInterval(() => {
       if (daemonRpc.getState() === "open") void refreshModels().catch(() => undefined);
     }, 30_000);

@@ -8,7 +8,7 @@ import { createUtf8StreamDecoder } from "./bytes";
 import { withLoginTimeout } from "./login-flow";
 import { createSseParser, parseChatStreamPayload } from "./sse";
 import { prefs, secure } from "./storage";
-import { CLOUD_ERRORS, type ChatBillingOverview, type ChatConversationSummary, type ChatHistoryMessage, type ChatMemoryItem, type CloudConversationPage, type CloudMessagePage, type CloudModel, type CloudSession, type CloudTaskDetail, type CloudTaskEventPage, type CloudTaskPage, type CloudUser } from "./types";
+import { CLOUD_ERRORS, type ChatBillingOverview, type ChatConversationSummary, type ChatHistoryMessage, type ChatMemoryItem, type ChatMemoryPreferences, type CloudConversationPage, type CloudMessagePage, type CloudModel, type CloudSession, type CloudTaskDetail, type CloudTaskEventPage, type CloudTaskPage, type CloudUser } from "./types";
 
 /**
  * 云网关客户端：账号 REST（/v1/auth/*）+ OpenAI 兼容云网关（/v1/ai/*）。
@@ -616,12 +616,24 @@ export class CloudApi {
 
   // ---------- 云端记忆 ----------
 
-  public async fetchMemories(): Promise<{ memories: ChatMemoryItem[]; memoryEnabled: boolean }> {
-    const json = await this.authedRequest<{ memories?: ChatMemoryItem[]; memoryEnabled?: boolean }>(
-      "GET",
-      "/v1/chat/memories"
+  private memoryPreferences(data: Partial<ChatMemoryPreferences>): ChatMemoryPreferences {
+    if (typeof data.memoryEnabled !== "boolean" || typeof data.memoryAutoGenerate !== "boolean"
+        || typeof data.memoryRevision !== "string" || !/^\d{1,19}$/.test(data.memoryRevision)) {
+      throw new RpcError(-32603, "当前中继尚不支持独立记忆开关，请升级后刷新。");
+    }
+    return {
+      memoryEnabled: data.memoryEnabled,
+      memoryAutoGenerate: data.memoryEnabled && data.memoryAutoGenerate,
+      memoryRevision: data.memoryRevision
+    };
+  }
+
+  public async fetchMemories(): Promise<{ memories: ChatMemoryItem[]; preferences: ChatMemoryPreferences }> {
+    const result = await this.authedRequest<Partial<ChatMemoryPreferences> & { memories?: ChatMemoryItem[] }>(
+      "GET", "/v1/chat/memories"
     );
-    return { memories: json.memories ?? [], memoryEnabled: json.memoryEnabled !== false };
+    if (!Array.isArray(result.memories)) throw new RpcError(-32603, "记忆列表返回不完整");
+    return { memories: result.memories, preferences: this.memoryPreferences(result) };
   }
 
   public async deleteMemory(memoryId: string): Promise<void> {
@@ -633,11 +645,11 @@ export class CloudApi {
     await this.authedRequest("DELETE", "/v1/chat/memories");
   }
 
-  public async setMemoryEnabled(enabled: boolean): Promise<boolean> {
-    const json = await this.authedRequest<{ memoryEnabled?: boolean }>("PUT", "/v1/chat/prefs", {
-      body: { memoryEnabled: enabled }
+  public async updateMemoryPreferences(preferences: ChatMemoryPreferences): Promise<ChatMemoryPreferences> {
+    const result = await this.authedRequest<Partial<ChatMemoryPreferences>>("PATCH", "/v1/chat/prefs", {
+      body: preferences
     });
-    return json.memoryEnabled !== false;
+    return this.memoryPreferences(result);
   }
 
   /** 清空该账号在云端的全部会话与记忆 */

@@ -14,6 +14,7 @@ import { daemonDb, type BotAutomationRow, type BotRow, type BotRunRow, type Task
 import { buildDirectives } from "./directives.js";
 import { composeBotTaskInput, loadBotPrompt } from "./bot-store.js";
 import { nextRunAt, parseSchedule, scheduleKey } from "./bot-schedule.js";
+import { reminderIssue } from "./bot-reminders.js";
 import { decideBotRun, runEvidence } from "./bot-review.js";
 import { checkForRun, requireCheckPolicy } from "./github-check.js";
 import { parseGitHubCheckTarget } from "@myagent/protocol-sdk";
@@ -41,6 +42,7 @@ export interface BotRuntimeHooks {
   cancelTask: (taskId: string) => void;
   emit: (event: Record<string, unknown>) => void;
   webhookStatus?: () => BotWebhookStatus;
+  sweepReminders?: () => void;
 }
 
 export class DuplicateWebhookDelivery extends Error {}
@@ -54,6 +56,7 @@ export interface TriggerBotRunInput {
   deliveryId?: string | null;
   eventName?: string | null;
   requestHash?: string | null;
+  contentHash?: string | null;
   gitHubCheck?: GitHubCheckSource;
   /** false 时只创建 skipped 记录（如重叠执行），不调用派发器 */
   allowOverlap?: boolean;
@@ -117,8 +120,11 @@ export function requireBotAutomationGroup(groupId: string, botId: string) {
 }
 
 export function runView(row: BotRunRow): BotRun {
+  const evidence = runEvidence(row);
+  const issue = reminderIssue(row.id, evidence.checkpoint?.attemptId);
   return {
-    ...runEvidence(row),
+    ...evidence,
+    ...(issue && { reminderIssue: issue }),
     ...(row.trigger_type === "webhook" && { gitHubCheck: checkForRun(row.id) }),
     id: row.id,
     automationId: row.automation_id,
@@ -126,6 +132,8 @@ export function runView(row: BotRunRow): BotRun {
     triggerType: row.trigger_type,
     status: row.status,
     scheduledKey: row.scheduled_key,
+    ...(row.scheduled_at != null && { scheduledAt: row.scheduled_at }),
+    ...(row.scheduled_timezone && { scheduledTimezone: row.scheduled_timezone }),
     deliveryId: row.delivery_id,
     eventName: row.event_name,
     taskId: row.task_id,
@@ -221,6 +229,7 @@ export class BotRuntime {
   private timer: NodeJS.Timeout | null = null;
   private ticking = false;
   private started = false;
+  private startupCutoff = -1;
 
   public constructor(private readonly hooks: BotRuntimeHooks) {}
 
@@ -229,33 +238,13 @@ export class BotRuntime {
     this.started = true;
     const interrupted = daemonDb.interruptOrphanedBotRuns();
     if (interrupted > 0) console.log(`[Bots] ${interrupted} 个重启前未结束的运行已标记 interrupted`);
-    // 启动时把缺失/过期的 nextRunAt 推到未来；过期周期不补跑。
-    const now = Date.now();
+    // Preserve the startup cutoff even if storage is briefly unavailable. A retry
+    // must never turn a missed cycle into a live dispatch.
+    this.startupCutoff = Date.now();
     for (const automation of daemonDb.listBotAutomations()) {
-      if (automation.enabled && automation.trigger_type === "schedule" && automation.schedule) {
-        if (!automation.next_run_at || automation.next_run_at <= now) {
-          try {
-            if (automation.next_run_at && automation.next_run_at < now - 60_000) {
-              // 只记录最近一个过期点，避免把停机期间的所有历史周期刷成运行记录；唯一键保证重启不重复记录。
-              const missed = daemonDb.createBotRun({
-                id: `run_missed_${randomUUID().slice(0, 10)}`,
-                automationId: automation.id,
-                botId: automation.bot_id,
-                triggerType: "schedule",
-                scheduledKey: scheduleKey(automation.next_run_at),
-                projectPath: automation.project_path,
-                prompt: automation.prompt
-              });
-              if (!missed.duplicated) {
-                daemonDb.updateBotRun(missed.run.id, { status: "skipped", error: "停机期间错过该调度周期，未补跑。" });
-              }
-            }
-            const next = nextRunAt(automation.schedule, automation.timezone, now);
-            daemonDb.updateBotAutomation(automation.id, { nextRunAt: next });
-          } catch (err) {
-            console.error(`[Bots] 自动化 ${automation.id} 的调度无效: ${String(err)}`);
-          }
-        }
+      if (automation.enabled && automation.trigger_type === "schedule" &&
+          (automation.next_run_at === null || automation.next_run_at <= this.startupCutoff)) {
+        this.advanceSchedule(automation, this.startupCutoff);
       }
     }
     this.timer = setInterval(() => void this.tick(), 15_000);
@@ -273,31 +262,53 @@ export class BotRuntime {
     if (this.ticking) return;
     this.ticking = true;
     try {
-      for (const automation of daemonDb.listDueBotAutomations(now)) {
-        const due = automation.next_run_at ?? now;
-        // 先推进 nextRunAt，再创建运行：即使进程在派发中崩溃，也不会在下一 tick 重放旧周期。
-        try {
-          // 总是从当前时间计算下一次：停机或长时间阻塞错过的多个周期不集中补跑。
-          const next = nextRunAt(automation.schedule!, automation.timezone, now);
-          daemonDb.updateBotAutomation(automation.id, { nextRunAt: next });
-        } catch (err) {
-          daemonDb.updateBotAutomation(automation.id, { enabled: false, nextRunAt: null });
-          console.error(`[Bots] 停用无效调度 ${automation.id}: ${String(err)}`);
-          continue;
-        }
-        try {
-          this.trigger({
-            automationId: automation.id,
-            source: "schedule",
-            scheduledAt: due,
-            deliveryId: null
-          });
-        } catch (err) {
-          console.error(`[Bots] 调度触发失败 ${automation.id}: ${String(err)}`);
-        }
-      }
+      this.hooks.sweepReminders?.();
+      for (const automation of daemonDb.listDueBotAutomations(now)) this.advanceSchedule(automation, now);
     } finally {
       this.ticking = false;
+    }
+  }
+
+  /** Claim one occurrence. No filesystem operation, event or dispatch runs before COMMIT. */
+  private advanceSchedule(snapshot: BotAutomationRow, now: number) {
+    const due = snapshot.next_run_at;
+    let next: number | null = null;
+    try {
+      next = nextRunAt(snapshot.schedule ?? "", snapshot.timezone, now);
+    } catch {
+      // Only invalid expressions are disabled. A transient SQLite failure leaves the cursor intact.
+      console.error(`[Bots] 停用无效调度 ${snapshot.id}`);
+    }
+    try {
+      const reservation = daemonDb.db.transaction(() => {
+        const claimed = daemonDb.db.prepare(`UPDATE bot_automations SET next_run_at=?, enabled=?, updated_at=?
+          WHERE id=? AND enabled=1 AND trigger_type='schedule' AND next_run_at IS ?
+            AND schedule IS ? AND timezone=? AND bot_id=?`)
+          .run(next, next === null ? 0 : 1, Date.now(), snapshot.id, due, snapshot.schedule, snapshot.timezone, snapshot.bot_id);
+        if (!claimed.changes || next === null || due === null) return;
+        const automation = daemonDb.getBotAutomation(snapshot.id)!;
+        const bot = daemonDb.getBot(automation.bot_id);
+        const { run, duplicated } = daemonDb.createBotRun({
+          id: `run_${randomUUID().slice(0, 10)}`, automationId: automation.id, botId: automation.bot_id,
+          triggerType: "schedule", scheduledKey: scheduleKey(due), scheduledAt: due, scheduledTimezone: automation.timezone,
+          projectPath: automation.project_path || bot?.project_path || null, prompt: automation.prompt
+        });
+        if (duplicated) return;
+        const expired = due <= this.startupCutoff || now - due >= 60_000;
+        if (expired || !bot?.enabled || parseFilter(automation.webhook_filter).gitHubCheck) {
+          const error = expired ? "停机或长时间阻塞期间错过该调度周期，未补跑。" : "Bot 已暂停或自动化配置已变化。";
+          daemonDb.updateBotRun(run.id, { status: "skipped", error });
+          daemonDb.updateBotAutomation(automation.id, { lastRunAt: run.created_at, lastRunStatus: "skipped" });
+          return { run, automation };
+        }
+        return { run, bot, automation };
+      })();
+      if (!reservation) return;
+      const { run, bot, automation } = reservation;
+      if (!bot) return this.emitRun(run.id, run.bot_id);
+      this.dispatchRegistered({ automationId: automation.id, source: "schedule", scheduledAt: due! }, automation, bot, run);
+    } catch (err) {
+      console.error(`[Bots] 调度登记或派发失败 ${snapshot.id}: ${String(err)}`);
     }
   }
 
@@ -335,7 +346,8 @@ export class BotRuntime {
         check.pullNumber !== target.pullNumber) throw new Error("此任务仅接收已核对的 GitHub 检查事件");
     }
 
-    const scheduledKey = input.source === "schedule" ? scheduleKey(input.scheduledAt ?? Date.now()) : null;
+    const scheduledAt = input.source === "schedule" ? input.scheduledAt ?? Date.now() : undefined;
+    const scheduledKey = scheduledAt === undefined ? null : scheduleKey(scheduledAt);
     const deliveryId = input.deliveryId ? input.deliveryId.slice(0, 160) : null;
     const created = daemonDb.db.transaction(() => {
       const result = daemonDb.createBotRun({
@@ -344,19 +356,22 @@ export class BotRuntime {
         botId: bot.id,
         triggerType: input.source,
         status: "queued",
-        scheduledKey,
+        scheduledKey, scheduledAt, scheduledTimezone: scheduledKey ? automation.timezone : undefined,
         deliveryId,
         eventName: input.eventName ?? null,
         projectPath: automation.project_path || bot.project_path,
         prompt: input.prompt || automation.prompt
       });
-      if (result.duplicated) return result;
+      if (result.duplicated) {
+        if (input.source === "webhook") throw new DuplicateWebhookDelivery("投递记录已存在");
+        return result;
+      }
       // The run insertion holds the write lock. Reserve the delivery and its original run
       // together, before any external dispatch. A conflicting receipt rolls back this run.
       if (input.source === "webhook" && deliveryId) {
         const existing = daemonDb.getBotWebhookReceipt(automation.id, deliveryId, input.requestHash);
         if (existing || !daemonDb.recordBotWebhookDelivery({
-          automationId: automation.id, deliveryId, requestHash: input.requestHash,
+          automationId: automation.id, deliveryId, requestHash: input.requestHash, contentHash: input.contentHash,
           runId: result.run.id, status: check ? "github-check" : "received"
         })) throw new DuplicateWebhookDelivery("投递记录已存在");
       }
@@ -368,7 +383,11 @@ export class BotRuntime {
     if (created.duplicated) {
       return { run: runView(created.run), duplicated: true };
     }
-    const run = created.run;
+    return this.dispatchRegistered(input, automation, bot, created.run);
+  }
+
+  private dispatchRegistered(input: TriggerBotRunInput, automation: BotAutomationRow, bot: BotRow, run: BotRunRow) {
+    const check = input.gitHubCheck;
     const emitUpdate = () => {
       const current = daemonDb.getBotRun(run.id);
       if (current) this.hooks.emit({ type: "bot.run.updated", botId: bot.id, runId: run.id, status: current.status, taskId: current.task_id });
@@ -402,15 +421,23 @@ export class BotRuntime {
         gitHubCheck: check,
         hasUntrustedEvent: Boolean(input.externalEvent)
       });
-      const queued = dispatched.status === "queued";
-      daemonDb.updateBotRun(run.id, {
-        status: queued ? "queued" : "running",
-        taskId: dispatched.taskId,
-        workerId: dispatched.workerId,
-        projectPath,
-        startedAt: queued ? null : Date.now()
-      });
-      daemonDb.updateBotAutomation(automation.id, { lastRunAt: Date.now(), lastRunStatus: queued ? "queued" : "running" });
+      // A synchronous launch failure or approval can settle before dispatch returns.
+      // Never replace that newer state with the launcher's initial status.
+      const state = daemonDb.getBotRun(run.id);
+      if (state?.status === "queued") {
+        const queued = dispatched.status === "queued";
+        daemonDb.updateBotRun(run.id, {
+          status: queued ? "queued" : "running",
+          taskId: dispatched.taskId,
+          workerId: dispatched.workerId,
+          projectPath,
+          startedAt: queued ? null : Date.now()
+        });
+      }
+      const latest = daemonDb.getBotRun(run.id);
+      if (latest && !TERMINAL.has(latest.status)) {
+        daemonDb.updateBotAutomation(automation.id, { lastRunAt: Date.now(), lastRunStatus: latest.status });
+      }
       emitUpdate();
       daemonDb.pruneBotRuns(automation.id, 200);
       return { run: runView(daemonDb.getBotRun(run.id)!) };

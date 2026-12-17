@@ -1,4 +1,4 @@
-import { constants, createPrivateKey, sign, type KeyObject } from "node:crypto";
+import { constants, createPrivateKey, randomUUID, sign, type KeyObject } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { daemonConfig } from "../config.js";
@@ -17,8 +17,11 @@ interface PushEntry {
   platform: "ios" | "android" | "web" | "harmony";
   clientName?: string;
   updatedAt: number;
+  registrationId?: string;
   projectId?: string;
 }
+
+export type PushSubmission = "submitted" | "cancelled" | "transient" | "unknown";
 
 export interface PushMessage {
   title: string;
@@ -151,6 +154,7 @@ export class PushManager {
       token,
       clientName: typeof params.clientName === "string" ? params.clientName.slice(0, 128) : undefined,
       updatedAt: Date.now(),
+      registrationId: randomUUID(),
       projectId: platform === "harmony" ? this.harmony?.projectId : undefined
     };
     if (!validEntry(entry)) return { registered: false, reason: "invalid_registration" };
@@ -168,9 +172,21 @@ export class PushManager {
     return this.tokens.get(pairingId)?.token ?? null;
   }
 
-  public async send(pairingId: string, message: PushMessage): Promise<boolean> {
+  /** Invalidate old queued destinations even if a revoked phone registers the same token again. */
+  public registrationKey(pairingId: string) {
     const entry = this.tokens.get(pairingId);
-    if (!entry) return false;
+    if (!entry || !Number.isSafeInteger(entry.updatedAt)) return;
+    return { token: entry.token, generation: entry.registrationId ?? entry.updatedAt, platform: entry.platform };
+  }
+
+  public async send(pairingId: string, message: PushMessage): Promise<boolean> {
+    return await this.submit(pairingId, message) === "submitted";
+  }
+
+  /** Do not equate a missing response with a definitive rejection. */
+  public async submit(pairingId: string, message: PushMessage): Promise<PushSubmission> {
+    const entry = this.tokens.get(pairingId);
+    if (!entry) return "cancelled";
     // 网络返回期间可能已换 token，旧凭证失效不能清除新凭证。
     const invalidate = () => {
       if (this.tokens.get(pairingId) === entry) this.unregister(pairingId);
@@ -179,7 +195,7 @@ export class PushManager {
       if (entry.platform === "harmony") {
         const account = this.harmony;
         const notification = harmonyNotification(message);
-        if (!account || account.projectId !== entry.projectId || !notification) return false;
+        if (!account || account.projectId !== entry.projectId || !notification) return "cancelled";
         const res = await fetch(`https://push-api.cloud.huawei.com/v3/${account.projectId}/messages:send`, {
           method: "POST",
           redirect: "error",
@@ -193,8 +209,8 @@ export class PushManager {
         });
         // https://developer.huawei.com/consumer/en/doc/harmonyos-references/push-scenariozed-api-response/
         const result = await res.json() as { code?: string };
-        if (result.code === "80300007") invalidate();
-        return res.ok && result.code === "80000000";
+        if (result.code === "80300007") { invalidate(); return "cancelled"; }
+        return res.ok && result.code === "80000000" ? "submitted" : "unknown";
       }
 
       const res = await fetch(EXPO_PUSH_URL, {
@@ -214,11 +230,12 @@ export class PushManager {
       type Ticket = { status?: string; details?: { error?: string } };
       const json = await res.json() as { data?: Ticket | Ticket[] };
       const ticket = Array.isArray(json.data) ? json.data[0] : json.data;
-      if (ticket?.details?.error === "DeviceNotRegistered") invalidate();
-      return res.ok && ticket?.status === "ok";
+      if (ticket?.details?.error === "DeviceNotRegistered") { invalidate(); return "cancelled"; }
+      if (ticket?.status === "error" && ticket.details?.error === "MessageRateExceeded") return "transient";
+      return res.ok && ticket?.status === "ok" ? "submitted" : "unknown";
     } catch {
       console.warn("[Push] 离线通知发送失败");
-      return false;
+      return "unknown";
     }
   }
 }

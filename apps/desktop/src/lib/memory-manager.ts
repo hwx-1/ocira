@@ -1,4 +1,5 @@
 import type { MemoryEntry } from "./workspace-types";
+import { projectEvidence } from "./memory-evidence";
 
 export const MEMORY_CONTENT_LIMIT = 500;
 
@@ -13,6 +14,25 @@ export type MemoryPatch = { content: string } | { pinned: boolean };
 export type MemoryScopeFilter = "all" | ManagedMemory["scope"];
 export type MemorySourceFilter = "all" | NonNullable<ManagedMemory["source"]> | "unknown";
 export type MemoryOwners = { projects?: ReadonlyMap<string, string>; bots?: ReadonlyMap<string, string> };
+
+export type ReplacementTarget = Pick<ManagedMemory, "id" | "updatedAt">;
+export function validReplacementTarget(value: ReplacementTarget): boolean {
+  return Boolean(value && typeof value.id === "string" && value.id.length && value.id.length <= 128 &&
+    value.id === value.id.trim() && Number.isSafeInteger(value.updatedAt) && value.updatedAt > 0);
+}
+
+export function replacementOptions(memories: readonly ManagedMemory[], projectPath: string, conflicts: readonly ReplacementTarget[] = []) {
+  return memories.filter(row => row.scope === "project" && row.projectPath === projectPath && row.botId === null
+    && row.pinned === false && row.provenance?.supersededAt == null && !row.provenance?.supersededBy && validReplacementTarget(row)
+    // A stale conflict reference may not reappear as an ordinary selectable row.
+    && !conflicts.some(ref => ref.id === row.id && ref.updatedAt !== row.updatedAt))
+    .sort((a, b) => b.updatedAt - a.updatedAt || a.id.localeCompare(b.id));
+}
+
+export function activeConflict(memory: ManagedMemory) {
+  if (memory.scope !== "project" || !memory.projectPath || memory.botId !== null) return;
+  return projectEvidence(memory.provenance)?.conflict;
+}
 
 export function memoryOwner(memory: ManagedMemory, owners: MemoryOwners): string {
   if (memory.scope === "bot" && memory.botId) return owners.bots?.get(memory.botId) ?? memory.botId;
@@ -38,9 +58,12 @@ export function filterMemories(
     if (source !== "all" && source !== memorySource(memory)) return false;
     if (pinned && memory.pinned !== true) return false;
     if (!terms.length) return true;
-    const haystack = normalize([memory.content, memoryOwner(memory, owners), memory.projectPath, memory.botId,
-      memory.sourceTaskId, memory.sourceSessionId].filter(Boolean).join(" "));
+    const provenance = memory.scope === "project" ? projectEvidence(memory.provenance) : undefined;
+    const haystack = normalize([memory.id, memory.content, memoryOwner(memory, owners), memory.projectPath, memory.botId,
+      memory.sourceTaskId, memory.sourceSessionId, provenance?.historicalCheck, provenance?.supersededBy, provenance?.conflict?.topic,
+      ...(provenance?.sources ?? []).flatMap(ref => [ref.id, ref.verifiedRevision])].filter(Boolean).join(" "));
     return terms.every(term => haystack.includes(term));
-  }).sort((a, b) => Number(b.pinned === true) - Number(a.pinned === true)
+  }).sort((a, b) => Number(!!a.provenance?.supersededAt) - Number(!!b.provenance?.supersededAt)
+    || Number(b.pinned === true) - Number(a.pinned === true)
     || b.updatedAt - a.updatedAt || a.id.localeCompare(b.id));
 }

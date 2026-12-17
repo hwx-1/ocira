@@ -19,6 +19,7 @@ export function resolveTaskTools(options: {
   /** Provider 等 OpenAI 兼容模型要求把点替换为下划线；旧路径保持原名。 */
   normalizeModelNames?: boolean;
   includeSkills?: boolean;
+  projectPath?: string;
 }): {
   tools: Record<string, CoreTool>;
   toolNames: string[];
@@ -29,7 +30,7 @@ export function resolveTaskTools(options: {
     options.expert as { id: string; allowedTools: SystemToolName[] },
     options.allSystemTools
   );
-  const skillTools = options.includeSkills === false ? {} : pluginRuntime.skillTools(options.taskId);
+  const skillTools = options.includeSkills === false ? {} : pluginRuntime.skillTools(options.taskId, options.projectPath);
   const allowedDynamic = (options.expert.allowedTools ?? []).filter((name) => name.includes(":"));
   const dynamicTools = pluginRuntime.dynamicCoreTools(options.taskId, allowedDynamic);
   const merged = { ...scopedSystemTools, ...skillTools, ...dynamicTools };

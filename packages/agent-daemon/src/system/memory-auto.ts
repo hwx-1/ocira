@@ -3,6 +3,7 @@ import path from "node:path";
 import { daemonDb } from "../db/sqlite.js";
 import { explicitMemoryFrom } from "./memory-capture-policy.js";
 import { engineSettings } from "./settings.js";
+import { explicitMemoryRevision } from "./thread-memory.js";
 
 /** Both switches must be on when accepting a local owner turn and again at
  * successful completion. Capture never loads outputs, tools or another model. */
@@ -23,6 +24,7 @@ interface ChatMemoryCapture {
   userMessageId: number;
   assistantMessageId: number;
   rawUserMessage: string;
+  revision?: number;
   projectPath?: string;
   botId?: string;
 }
@@ -33,6 +35,8 @@ export function captureChatMemories(input: ChatMemoryCapture): number {
   if (!memoryCaptureEnabled()) return 0;
   const candidate = explicitMemoryFrom(input.rawUserMessage);
   if (!candidate) return 0;
+  const live = explicitMemoryRevision({ kind: "chat", id: input.sessionId });
+  if (live === undefined || (input.revision !== undefined && input.revision !== live)) return 0;
   const session = daemonDb.getChatSession(input.sessionId);
   if (!session || session.groupId || session.archivedAt || (session.botId ?? undefined) !== input.botId) return 0;
   if (!daemonDb.hasCompletedChatTextPair(input.sessionId, input.userMessageId, input.assistantMessageId, input.rawUserMessage)) return 0;
@@ -56,10 +60,12 @@ export function captureChatMemories(input: ChatMemoryCapture): number {
 /** This entrypoint requires positive in-memory provenance from owner-local
  * dispatch. A persisted rawPrompt alone is not sufficient: synthetic tasks,
  * retries after restart, group runs, and webhooks are not eligible. */
-export function captureTaskMemories(input: { taskId: string; round: number; rawUserMessage: string }): number {
+export function captureTaskMemories(input: { taskId: string; round: number; rawUserMessage: string; revision?: number }): number {
   if (!memoryCaptureEnabled()) return 0;
   const candidate = explicitMemoryFrom(input.rawUserMessage);
   if (!candidate || candidate.global) return 0;
+  const live = explicitMemoryRevision({ kind: "task", id: input.taskId });
+  if (live === undefined || (input.revision !== undefined && input.revision !== live)) return 0;
   const task = daemonDb.getTask(input.taskId);
   if (!task || task.status !== "completed" || task.round !== input.round || task.groupId
       || task.workerId || task.parentTaskId || task.untrustedEvent || task.archivedAt) return 0;
