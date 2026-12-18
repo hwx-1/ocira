@@ -39,6 +39,7 @@ import { SCROLL_PIN_THRESHOLD_PX, useScrollAnchor } from "../lib/scroll-anchor";
 import { useRepoChanges, type ChangesSource } from "../lib/useRepoChanges";
 import {
   baseName,
+  getFinalAnswer,
   getNodeResultText,
   isSystemNodeId,
   swarmForRound,
@@ -666,16 +667,34 @@ function TurnSection({
   // 每个业务节点拆出「过程步骤」与「最终回答」：最后一次工具调用之后的正文即回答
   const nodeSplits = useMemo(() => {
     const map = new Map<string, { processSteps: NodeStep[]; finalText: string }>();
+    const daemonAnswer = getFinalAnswer(detail, turn.round);
+    // 有了收口答案后，只把产出该答案的节点正文从过程里挑走；
+    // 其余节点的正文仍留在过程区，避免多节点场景下只看到一份答案、其余内容彻底丢失。
+    let answerSource = detail?.finalAnswers?.[turn.round]?.sourceNodeId;
+    if (daemonAnswer && !answerSource) {
+      const matched = workNodes.find((node) => {
+        const steps = node.steps ?? [];
+        const text = (splitFinalAnswer(steps).finalText || getNodeResultText(node)).trim();
+        return Boolean(text) && text === daemonAnswer;
+      });
+      answerSource = matched?.nodeId;
+    }
     for (const node of workNodes) {
       const steps = node.steps ?? [];
       const split = splitFinalAnswer(steps);
       const fallback = getNodeResultText(node);
-      map.set(node.nodeId, split.finalText ? split : { processSteps: steps, finalText: fallback });
+      const resolved = split.finalText ? split : { processSteps: steps, finalText: fallback };
+      const keepInProcess = Boolean(daemonAnswer) && node.nodeId !== answerSource;
+      map.set(node.nodeId, keepInProcess ? { processSteps: steps, finalText: resolved.finalText } : resolved);
     }
     return map;
-  }, [workNodes]);
+  }, [workNodes, detail, turn.round]);
 
   const finalResult = useMemo(() => {
+    // 优先用 daemon 收口的唯一答案（Codex 语义：一轮一份干净 Markdown，不带节点标题）
+    const fromDaemon = getFinalAnswer(detail, turn.round);
+    if (fromDaemon) return fromDaemon;
+    // 回退（老 daemon / 历史回放）：按节点正文拼接
     const sections = workNodes
       .map((node) => ({
         title: node.title,
@@ -684,7 +703,7 @@ function TurnSection({
       .filter((s) => s.content);
     if (sections.length <= 1) return sections[0]?.content ?? "";
     return sections.map((s) => `### ${s.title}\n\n${s.content}`).join("\n\n");
-  }, [workNodes, nodeSplits]);
+  }, [detail, turn.round, workNodes, nodeSplits]);
   // 最终答复里如果带「已生成素材」清单，同样渲染成可打开 / 可预览的卡片（落在任务工作目录）
   const { body: finalResultBody, assets: finalResultAssets } = useMemo(
     () => parseGeneratedAssets(finalResult),
@@ -979,7 +998,8 @@ function TurnSection({
       {(artifacts.length > 0 || (isFinished && finalResult)) && (
         <AssistantReply body={isFinished ? finalResultBody : ""} copyText={isFinished ? finalResult : undefined}
           state={turnStatus === "completed" ? "final" : "partial"}
-          label={turnStatus === "completed" ? "最终回复" : turnStatus === "waiting_input" ? "等待你的回答" : "已有输出"}>
+          ariaLabel={turnStatus === "completed" ? "最终回复" : turnStatus === "waiting_input" ? "等待你的回答" : "已有输出"}
+          label={turnStatus === "completed" ? undefined : turnStatus === "waiting_input" ? "等待你的回答" : "已有输出"}>
           <DocumentCards files={artifacts} />
           {finalResultAssets.length > 0 && (
             <GeneratedAssetCards assets={finalResultAssets} projectPath={task.workspacePath} />

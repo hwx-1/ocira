@@ -25,6 +25,15 @@ describe("assistant reply", () => {
     expect(final).toContain("value");
   });
 
+  it("renders a final answer as bare Markdown while keeping the accessible name", () => {
+    const html = renderToStaticMarkup(<AssistantReply body={"## 结论\n\n- 已完成"} state="final"
+      ariaLabel="最终回复" copyText={"## 结论\n\n- 已完成"} />);
+    // 无「最终回复」装饰标签，正文直接呈现
+    expect(html).not.toContain("最终回复</div>");
+    expect(html).toContain('aria-label="最终回复"');
+    expect(html).toMatch(/<li[^>]*>已完成<\/li>/);
+  });
+
   it("does not show an empty placeholder or offer a copy control mid-stream", () => {
     expect(renderToStaticMarkup(<AssistantReply body="" state="streaming" />)).toBe("");
     const html = renderToStaticMarkup(<AssistantReply body="正在输出" state="streaming" copyText="正在输出" codeCursor />);

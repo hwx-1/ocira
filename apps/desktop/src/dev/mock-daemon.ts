@@ -296,6 +296,50 @@ const snapshot = {
   usageSummary: { totalCalls: 0, totalInputTokens: 0, totalOutputTokens: 0 }
 };
 
+/**
+ * dev 预览用的「最终答案」样例（对齐 Codex 呈现）：覆盖标题 / 列表 / 行内代码 /
+ * 带语言标识的代码块 / 表格 / 引用，方便直接看渲染效果。
+ */
+const DEMO_FINAL_ANSWERS = [
+  [
+    "## 结论",
+    "",
+    "已补齐 `src/lib/api.ts` 的重试与超时处理，并覆盖 6 个用例。",
+    "",
+    "### 改动",
+    "",
+    "1. `src/lib/api.ts`：统一错误封装，超时抛 `ApiTimeoutError`",
+    "2. `src/lib/api.test.ts`：新增超时 / 重试用例",
+    "   - 重试次数上限 3",
+    "   - 退避间隔 200ms",
+    "",
+    "```ts",
+    "export async function request(path: string) {",
+    "  const res = await fetch(path, { signal: AbortSignal.timeout(5_000) });",
+    "  if (!res.ok) throw new ApiError(res.status);",
+    "  return res.json();",
+    "}",
+    "```",
+    "",
+    "| 验证项 | 命令 | 结果 |",
+    "| --- | --- | --- |",
+    "| 单测 | `pnpm test` | 6 passed |",
+    "| 类型 | `pnpm typecheck` | 通过 |",
+    "",
+    "> 遗留风险：重试间隔仍为固定值，后续可改为指数退避。"
+  ].join("\n"),
+  [
+    "## 本轮追加",
+    "",
+    "按新指令把重试改为指数退避，并补了一条回归用例：",
+    "",
+    "- `retryDelay(n) = 200 * 2 ** n`，上限 5s",
+    "- 新增 `backoff.test.ts`，覆盖 0/1/2 次重试",
+    "",
+    "`pnpm test` 全部通过。"
+  ].join("\n")
+];
+
 function broadcast(event: Record<string, unknown>) {
   const withSeq = { ...event, seq: ++seq };
   const taskId = typeof event.taskId === "string" ? event.taskId : null;
@@ -1420,6 +1464,8 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
             if (owner.isolation === "worktree") {
               broadcast({ type: "worktree.committed", taskId: owner.id, branch: owner.branchName, changedFiles: 2, diffStat: "src/lib/api.ts | 6 +++++-\nsrc/lib/api.test.ts | 42 ++++++++++", hasChanges: true });
             }
+            broadcast({ type: "task.final_answer", taskId: owner.id, round: owner.round, status: "completed",
+              finalAnswer: DEMO_FINAL_ANSWERS[0], sourceNodeId: "step_3", timestamp: Date.now() });
             broadcast({ type: "task.finished", taskId: owner.id, status: "completed" });
             owner.status = "completed";
           }, 3200);
@@ -1530,6 +1576,8 @@ function handleRpc(method: string, params: Record<string, unknown>, socket: Fake
         if (task.isolation === "worktree") {
           broadcast({ type: "worktree.committed", taskId, branch: task.branchName, changedFiles: 3, diffStat: "3 files changed", hasChanges: true });
         }
+        broadcast({ type: "task.final_answer", taskId, round, status: "completed",
+          finalAnswer: DEMO_FINAL_ANSWERS[round % DEMO_FINAL_ANSWERS.length], sourceNodeId: `r${round}_step_1`, timestamp: Date.now() });
         broadcast({ type: "task.finished", taskId, status: "completed" });
         task.status = "completed";
       }, 3000);

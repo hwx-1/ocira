@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { applyTaskEvent, emptyDetail, getNodeResultText, isSystemNodeId, stripStatusBanners, swarmForRound } from "./workspace-types";
+import { applyTaskEvent, emptyDetail, getFinalAnswer, getNodeResultText, isSystemNodeId, stripStatusBanners, swarmForRound } from "./workspace-types";
 
 describe("workspace-types task timeline reducer", () => {
   it("preserves the host receipt once across reconnects, and supports older daemons", () => {
@@ -310,5 +310,42 @@ describe("workspace-types task timeline reducer", () => {
     expect(detail.nodes.step_1.status).toBe("completed");
     expect(detail.nodes.step_1.completedAt).toBe(2000);
     expect(detail.nodes.step_1.steps?.[0]?.endedAt).toBe(2000);
+  });
+
+  it("keeps one final answer per turn and replaces instead of appending", () => {
+    let detail = emptyDetail(true);
+    // 同一轮下发两次（实时 + 重放）：只保留最后一份，不叠加
+    detail = applyTaskEvent(detail, { seq: 1, type: "task.final_answer", round: 1, status: "completed", finalAnswer: "## 结论\n\n先看代码。" });
+    detail = applyTaskEvent(detail, { seq: 2, type: "task.final_answer", round: 1, status: "completed", finalAnswer: "## 结论\n\n最终答案。" });
+    expect(getFinalAnswer(detail, 1)).toBe("## 结论\n\n最终答案。");
+    expect(getFinalAnswer(detail, 2)).toBe("");
+
+    // 跟进轮次各自一份，不互相覆盖
+    detail = applyTaskEvent(detail, { seq: 3, type: "task.follow_up", prompt: "再改一处", round: 2 });
+    detail = applyTaskEvent(detail, { seq: 4, type: "task.final_answer", round: 2, status: "completed", finalAnswer: "已改完。" });
+    expect(getFinalAnswer(detail, 1)).toBe("## 结论\n\n最终答案。");
+    expect(getFinalAnswer(detail, 2)).toBe("已改完。");
+  });
+
+  it("falls back to the terminal finalAnswer copy for daemons without task.final_answer", () => {
+    const detail = applyTaskEvent(emptyDetail(true), {
+      seq: 7, type: "task.finished", status: "completed", round: 1, finalAnswer: "已完成修复。[VERIFY_PASSED]"
+    });
+    expect(getFinalAnswer(detail, 1)).toBe("已完成修复。");
+    // cancelled / interrupted 不带答案，不能凭空造出一份
+    const cancelled = applyTaskEvent(emptyDetail(true), { seq: 8, type: "task.finished", status: "cancelled", finalAnswer: "半成品" });
+    expect(getFinalAnswer(cancelled, 1)).toBe("");
+  });
+
+  it("drops superseded final answers when a turn is edited or recalled", () => {
+    let detail = emptyDetail(true);
+    detail = applyTaskEvent(detail, { seq: 1, type: "task.final_answer", round: 1, status: "completed", finalAnswer: "第一轮" });
+    detail = applyTaskEvent(detail, { seq: 2, type: "task.follow_up", prompt: "继续", round: 2 });
+    detail = applyTaskEvent(detail, { seq: 3, type: "task.final_answer", round: 2, status: "completed", finalAnswer: "第二轮" });
+    detail = applyTaskEvent(detail, { seq: 4, type: "task.round_recalled", round: 2 });
+    expect(getFinalAnswer(detail, 1)).toBe("第一轮");
+    expect(getFinalAnswer(detail, 2)).toBe("");
+    detail = applyTaskEvent(detail, { seq: 5, type: "task.turn_edited", round: 1 });
+    expect(getFinalAnswer(detail, 1)).toBe("");
   });
 });

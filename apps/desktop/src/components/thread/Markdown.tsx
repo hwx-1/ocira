@@ -378,21 +378,23 @@ function renderBlocks(blocks: Block[], keyBase: string, offset = 0): React.React
       case "code":
         return <CodeBlock key={key} lang={block.lang} content={block.content} open={block.open} />;
       case "heading": {
+        // Codex 式层级：正文 14px，H1 仅作模板兼容（答案契约从 ## 起）
         const cls =
           block.level === 1
-            ? "mt-2 text-[17px] font-semibold"
+            ? "mt-3 text-[18px] font-semibold"
             : block.level === 2
-              ? "mt-2 text-[15.5px] font-semibold"
+              ? "mt-3 text-[16px] font-semibold"
               : block.level === 3
-                ? "mt-1 text-[14px] font-semibold"
-                : "mt-1 text-[13.5px] font-semibold";
+                ? "mt-2 text-[14.5px] font-semibold"
+                : "mt-2 text-[13.5px] font-semibold";
         return <div key={key} className={`${cls} leading-snug text-fg`}>{renderInline(block.text, key)}</div>;
       }
       case "hr":
         return <hr key={key} className="my-1 border-0 border-t border-line" />;
       case "quote":
+        // 左侧竖线式引用（Codex / GitHub 观感），不用色块包裹
         return (
-          <blockquote key={key} className="m-0 rounded-lg bg-subtle/60 px-3.5 py-2 text-fg-muted">
+          <blockquote key={key} className="m-0 border-l-2 border-line pl-3 text-fg-muted">
             <div className="flex flex-col gap-2">{renderBlocks(parseBlocks(block.text), key)}</div>
           </blockquote>
         );

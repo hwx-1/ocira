@@ -214,6 +214,31 @@ export function getNodeResultText(node: NodeState): string {
   return stripStatusBanners(node.output);
 }
 
+/** 验证节点的结论标记属于内部证据，不进用户答案 */
+const VERIFY_MARKER_RE = /\[VERIFY_(?:PASSED|FAILED)\]/g;
+
+/**
+ * 取某一轮对话的最终答案（Codex 语义：一轮一份，直接是 Markdown 正文）。
+ * 没有收到 daemon 的最终答案时返回空串，调用方回退到节点正文拼接（兼容老 daemon / 历史回放）。
+ */
+export function getFinalAnswer(detail: TaskDetail | undefined, round: number): string {
+  const entry = detail?.finalAnswers?.[round];
+  if (!entry) return "";
+  return entry.text.replace(VERIFY_MARKER_RE, "").trim();
+}
+
+/**
+ * 一轮对话的唯一最终答案（对齐 Codex 呈现）：干净 Markdown，已剔除内部编排元信息。
+ * 只在收口时下发一次，客户端「替换」而不是追加到节点正文。
+ */
+export interface FinalAnswerView {
+  round: number;
+  text: string;
+  status: "completed" | "failed" | "waiting_input";
+  /** 产出该答案的节点（内部字段：只用于渲染时去重，不得展示给用户） */
+  sourceNodeId?: string;
+}
+
 export type TurnEndStatus = Exclude<TaskSummary["status"], "running" | "queued">;
 
 export function turnEndStatus(value: unknown): TurnEndStatus {
@@ -354,6 +379,8 @@ export interface TaskDetail {
   swarm?: EphemeralSwarmView;
   computerActions?: ComputerActionEntry[];
   computerRound?: number;
+  /** 按对话轮次存一份最终答案（daemon 的 task.final_answer / task.finished.finalAnswer） */
+  finalAnswers?: Record<number, FinalAnswerView>;
 }
 
 export function emptyDetail(loaded = false): TaskDetail {
@@ -383,6 +410,19 @@ function currentRound(detail: TaskDetail): number {
   let round = 1;
   for (const item of detail.items) if (item.kind === "follow_up") round += 1;
   return round;
+}
+
+/** 某一轮被编辑 / 撤回覆盖后，丢弃该轮及之后的最终答案（旧答案已不对应当前时间线） */
+function dropAnswersFrom(
+  answers: Record<number, FinalAnswerView> | undefined,
+  round: unknown
+): Record<number, FinalAnswerView> | undefined {
+  if (!answers) return answers;
+  const from = typeof round === "number" && round > 0 ? round : 1;
+  const kept = Object.entries(answers).filter(([key]) => Number(key) < from);
+  if (kept.length === Object.keys(answers).length) return answers;
+  if (kept.length === 0) return undefined;
+  return Object.fromEntries(kept) as Record<number, FinalAnswerView>;
 }
 
 /** 记录一条临时 Agent 协调动作；同一任务/Agent 的同一动作只保留一次（重放与实时共用）。 */
@@ -828,7 +868,18 @@ export function applyTaskEvent(detail: TaskDetail, ev: Record<string, unknown>):
     case "task.round_recalled":
     case "task.turn_edited":
       next.input = undefined;
+      next.finalAnswers = dropAnswersFrom(next.finalAnswers, ev.round);
       break;
+    case "task.final_answer": {
+      // 一轮只下一份答案，按轮次替换（重放/重连不会重复追加，也不会闪烁）
+      const text = typeof ev.finalAnswer === "string" ? ev.finalAnswer.trim() : "";
+      if (!text) break;
+      const round = typeof ev.round === "number" && ev.round > 0 ? ev.round : currentRound(next);
+      const status = ev.status === "failed" || ev.status === "waiting_input" ? ev.status : "completed";
+      const sourceNodeId = typeof ev.sourceNodeId === "string" && ev.sourceNodeId ? ev.sourceNodeId : undefined;
+      next.finalAnswers = { ...(next.finalAnswers ?? {}), [round]: { round, text, status, sourceNodeId } };
+      break;
+    }
     case "task.started":
       next.input = undefined;
       next.finished = undefined;
@@ -918,6 +969,14 @@ export function applyTaskEvent(detail: TaskDetail, ev: Record<string, unknown>):
       const status = turnEndStatus(ev.status);
       const ts = typeof ev.timestamp === "number" ? ev.timestamp : Date.now();
       next.finished = status;
+      // 终态副本（老客户端 / 只回放终态事件）：本轮没有单独的 task.final_answer 时补上
+      const terminalAnswer = typeof ev.finalAnswer === "string" ? ev.finalAnswer.trim() : "";
+      if (terminalAnswer && (status === "completed" || status === "failed" || status === "waiting_input")) {
+        const round = typeof ev.round === "number" && ev.round > 0 ? ev.round : currentRound(next);
+        if (!next.finalAnswers?.[round]) {
+          next.finalAnswers = { ...(next.finalAnswers ?? {}), [round]: { round, text: terminalAnswer, status } };
+        }
+      }
       // Older recordings may have a terminal event without individual expiry events.
       next.items = next.items.map(item => item.kind === "approval" && !item.resolved && !item.expired
         ? { ...item, expired: true } : item);
