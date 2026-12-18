@@ -65,14 +65,23 @@ test("approval resolves once and rejection feedback reaches next round context",
   assert.equal(resolved.length, 1);
   assert.equal(resolved[0].feedback, "先补测试");
 
-  engineSettings.update({ sandbox: { mode: "full-access" }, approval: { policy: "by-risk" } });
+  engineSettings.update({ sandbox: { mode: "workspace-write" }, approval: { policy: "by-risk" } });
   const stillAsks = requestApproval.call(fake, {
-    approvalId: "full_access_policy", taskId, actionType: "pty.execCommand", riskLevel: "high",
-    summary: "需要审批的命令", payload: { command: "pnpm test" }
+    approvalId: "restricted_policy", taskId, actionType: "pty.execCommand", riskLevel: "high",
+    summary: "受限档位需要审批的命令", payload: { command: "pnpm test" }
   }, controller.signal, "shell");
-  assert.equal(pendingApprovals.has("full_access_policy"), true);
-  assert.equal(resolveApproval.call(fake, "full_access_policy", false), true);
+  assert.equal(pendingApprovals.has("restricted_policy"), true);
+  assert.equal(resolveApproval.call(fake, "restricted_policy", false), true);
   assert.equal((await stillAsks).approved, false);
+
+  // 旧版本保存的「完全访问 + 按风险」按完全访问生效，不再弹出人工同意。
+  engineSettings.update({ sandbox: { mode: "full-access" }, approval: { policy: "by-risk" } });
+  const inheritedFullAccess = await requestApproval.call(fake, {
+    approvalId: "full_access_policy", taskId, actionType: "pty.execCommand", riskLevel: "high",
+    summary: "完全访问下的本机命令", payload: { command: "pnpm test" }
+  }, controller.signal, "shell");
+  assert.equal(inheritedFullAccess.approved, true);
+  assert.equal(pendingApprovals.has("full_access_policy"), false);
 
   engineSettings.reset("approval");
   const trustedShell = await requestApproval.call(fake, {

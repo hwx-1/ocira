@@ -141,7 +141,17 @@ test.skipIf(process.platform === "win32")("desktop shell runs the legacy preset 
     expect(outputs[0]).toContain("first-legacy");
     expect(outputs[0]).toContain("second-legacy");
 
+    // 旧版本保存的「完全访问 + 按风险」仍按完全访问生效，不弹人工同意。
     await app.rpc("settings.update", { patch: { approval: { policy: "by-risk" } } });
+    const inherited = await start("inherited");
+    expect((await app.wait(inherited, "task.finished")).status).toBe("completed");
+    const inheritedEvents = (await app.rpc("task.events", { taskId: inherited })).events;
+    expect(inheritedEvents.filter(({ event }: { event: Event }) => event.type.startsWith("approval.")))
+      .toEqual([expect.objectContaining({ event: expect.objectContaining({
+        type: "approval.resolved", approved: true, auto: true, resolvedBy: "policy:local-auto"
+      }) })]);
+
+    await app.rpc("settings.update", { patch: { sandbox: { mode: "workspace-write" }, approval: { policy: "by-risk" } } });
     const other = await start("other");
     const blocked = await app.wait(other, "approval.required", "pty.execCommand");
     const selected = await start("selected");
@@ -152,8 +162,8 @@ test.skipIf(process.platform === "win32")("desktop shell runs the legacy preset 
       approvalId: pending.approvalId, auto: true, approved: true, resolvedBy: "policy:local-auto"
     });
     expect((await app.wait(selected, "task.finished")).status).toBe("completed");
-    expect(outputs).toHaveLength(2);
-    expect(outputs[1]).toContain("second-selected");
+    expect(outputs).toHaveLength(3);
+    expect(outputs[2]).toContain("second-selected");
     expect(await app.rpc("approval.list", {})).toEqual([expect.objectContaining({ approvalId: blocked.approvalId })]);
     expect(await app.rpc("approval.resolve", { approvalId: pending.approvalId, approved: true })).toEqual({ resolved: false });
   } finally {

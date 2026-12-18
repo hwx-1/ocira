@@ -861,7 +861,7 @@ export const zh: Record<string, string> = {
   "permission.approval.localReviewed": "本地规则已允许",
   "configuration.policyDesc": "决定哪些受控操作需要确认，不会修改文件或网络的访问边界。",
   "configuration.policy.localAutoInactive": "当前不是完全访问。本地免审不生效，按风险审批。",
-  "configuration.policy.localAutoActive": "已启用「完全访问」。本机普通任务的内置终端命令和文件操作免逐项确认。另选下方策略会切换为自定义权限。",
+  "configuration.policy.localAutoActive": "已启用「完全访问」。本机普通任务的内置终端命令和文件操作免逐项确认；只有显式选择「全部询问」才重新逐项确认。",
   "configuration.policy.workspaceAuto": "工作区内自动",
   "configuration.policy.localAuto": "本地操作免逐项确认",
   "configuration.policy.always": "全部询问",

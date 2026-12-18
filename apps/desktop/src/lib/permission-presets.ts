@@ -14,10 +14,10 @@ export const approvalLabelKey: Record<ApprovalPolicy, string> = {
   never: "configuration.policy.never"
 };
 
-/** Match the engine's resolved pair. Older engines may still report by-risk
- * with an unrestricted shell. Only an explicit preset selection changes it. */
+/** Match the engine's effective policy. Full access is itself the automatic
+ * preset, so only an explicit "ask everything" policy stays custom. */
 export function activePermissionPreset(mode: SandboxMode, policy: ApprovalPolicy): SandboxMode | "" {
-  if (mode === "full-access") return policy === "local-auto" ? mode : "";
+  if (mode === "full-access") return policy === "always" ? "" : mode;
   if (mode === "workspace-write") return policy === "workspace-auto" ? mode : "";
   return policy === "local-auto" || policy === "workspace-auto" ? "" : mode;
 }

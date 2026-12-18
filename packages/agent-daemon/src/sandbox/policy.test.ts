@@ -1,6 +1,9 @@
 import { describe, expect, it, vi, afterEach } from "vitest";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { EngineSettingsSchema, resolveEngineSettings } from "@myagent/protocol-sdk";
-import { engineSettings } from "../system/settings.js";
+import { engineSettings, EngineSettingsStore } from "../system/settings.js";
 import { decideApproval, fullAccessAutoApproval, isAllowedWritePath, isForcedManualApproval, isSafeReadOnlyCommand } from "./policy.js";
 
 it("always requires manual review of interactive CLI completion", () => {
@@ -56,7 +59,7 @@ describe("decideApproval", () => {
     vi.restoreAllMocks();
   });
 
-  it("resolves a legacy desktop selection but preserves explicit custom policies", () => {
+  it("resolves a legacy desktop selection and lets the full-access mode override inherited policies", () => {
     const settings = vi.spyOn(engineSettings, "get");
     const sandbox = { mode: "full-access" };
     const operation = { actionType: "pty.execCommand", localOrigin: "shell" as const,
@@ -66,11 +69,40 @@ describe("decideApproval", () => {
     expect(fullAccessAutoApproval(legacy)).toBe(true);
     expect(decideApproval(operation)).toMatchObject({ decision: "allow", policy: "local-auto" });
     expect(decideApproval({ ...operation, localOrigin: undefined }).decision).toBe("ask");
-    for (const policy of ["by-risk", "always", "workspace-auto"]) {
-      const custom = resolveEngineSettings({ sandbox, approval: { policy } });
-      settings.mockReturnValue(custom);
-      expect(fullAccessAutoApproval(custom)).toBe(false);
-      expect(decideApproval(operation).decision).toBe("ask");
+    for (const policy of ["by-risk", "workspace-auto"]) {
+      const inherited = resolveEngineSettings({ sandbox, approval: { policy } });
+      settings.mockReturnValue(inherited);
+      expect(fullAccessAutoApproval(inherited), policy).toBe(true);
+      expect(decideApproval(operation), policy).toMatchObject({ decision: "allow", policy: "local-auto" });
+    }
+    const always = resolveEngineSettings({ sandbox, approval: { policy: "always" } });
+    settings.mockReturnValue(always);
+    expect(fullAccessAutoApproval(always)).toBe(false);
+    expect(decideApproval(operation).decision).toBe("ask");
+  });
+
+  it("keeps full access exempt after a cold start from the persisted settings file", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ocira-full-access-start-"));
+    const file = path.join(dir, "settings.json");
+    const command = { actionType: "pty.execCommand", command: "pnpm test", localOrigin: "shell" as const };
+    const write = { actionType: "fs.writeFile", filePath: "src/index.ts", localOrigin: "file" as const };
+    try {
+      for (const policy of ["by-risk", "workspace-auto"] as const) {
+        fs.writeFileSync(file, JSON.stringify({ sandbox: { mode: "full-access" }, approval: { policy } }));
+        const store = new EngineSettingsStore(file);
+        vi.spyOn(engineSettings, "get").mockReturnValue(store.get());
+        expect(fullAccessAutoApproval(store.get()), policy).toBe(true);
+        expect(decideApproval(command), policy).toMatchObject({ decision: "allow", policy: "local-auto" });
+        expect(decideApproval(write), policy).toMatchObject({ decision: "allow", policy: "local-auto" });
+        expect(decideApproval({ ...command, localOrigin: undefined }).decision).toBe("ask");
+        vi.restoreAllMocks();
+      }
+      fs.writeFileSync(file, JSON.stringify({ sandbox: { mode: "full-access" }, approval: { policy: "always" } }));
+      vi.spyOn(engineSettings, "get").mockReturnValue(new EngineSettingsStore(file).get());
+      expect(decideApproval(command).decision).toBe("ask");
+    } finally {
+      vi.restoreAllMocks();
+      fs.rmSync(dir, { recursive: true, force: true });
     }
   });
 

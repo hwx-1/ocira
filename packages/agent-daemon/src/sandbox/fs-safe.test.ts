@@ -120,7 +120,9 @@ describe("createWorkspaceTools 多根", () => {
         tools["fs.writeAsset"].execute!({ filePath: "revoked.svg", text: "<svg/>", reason: "fixture" }, call)
       ];
       expect(approve).toHaveBeenCalledTimes(3);
-      settings.mockReturnValue(EngineSettingsSchema.parse({ sandbox: { mode }, approval: { policy: "by-risk" } }));
+      settings.mockReturnValue(EngineSettingsSchema.parse({
+        sandbox: { mode }, approval: { policy: mode === "full-access" ? "always" : "by-risk" }
+      }));
       for (const result of await Promise.all(writes)) expect(result).toMatchObject({ status: "denied", code: "PERMISSIONS_CHANGED" });
       expect(fs.readFileSync(path.join(primary, "a.txt"), "utf8")).toBe("primary-a");
       for (const name of ["revoked.txt", "revoked.svg"]) expect(fs.existsSync(path.join(primary, name))).toBe(false);

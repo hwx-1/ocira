@@ -9,8 +9,14 @@ describe("desktop permission presets", () => {
     expect(permissionPresetPatch("full-access", sandbox.mode, approval.policy)).toBeUndefined();
   });
 
-  it.each(["by-risk", "always", "never", "workspace-auto"] as const)("keeps a reported %s policy custom until the preset is selected", policy => {
+  it.each(["by-risk", "never", "workspace-auto"] as const)("treats full access with a reported %s policy as the active preset", policy => {
     const { sandbox, approval } = resolveEngineSettings({ sandbox: { mode: "full-access" }, approval: { policy } });
+    expect(activePermissionPreset(sandbox.mode, approval.policy)).toBe("full-access");
+    expect(permissionPresetPatch("full-access", sandbox.mode, approval.policy)).toBeUndefined();
+  });
+
+  it("keeps an explicit ask-everything policy custom until the preset is selected", () => {
+    const { sandbox, approval } = resolveEngineSettings({ sandbox: { mode: "full-access" }, approval: { policy: "always" } });
     expect(activePermissionPreset(sandbox.mode, approval.policy)).toBe("");
     expect(permissionPresetPatch("full-access", sandbox.mode, approval.policy)).toEqual({
       sandbox: { mode: "full-access" }, approval: { policy: "local-auto" }

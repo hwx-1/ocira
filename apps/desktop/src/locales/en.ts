@@ -861,7 +861,7 @@ export const en: Record<string, string> = {
   "permission.approval.localReviewed": "Allowed by local review",
   "configuration.policyDesc": "Controls when guarded operations ask for confirmation. It does not change filesystem or network boundaries.",
   "configuration.policy.localAutoInactive": "Full access is not active. Local tools use the by-risk rules.",
-  "configuration.policy.localAutoActive": "Full access is active. Built-in commands and file operations skip prompts for ordinary local tasks. Selecting a policy below switches to custom permissions.",
+  "configuration.policy.localAutoActive": "Full access is active. Built-in commands and file operations skip prompts for ordinary local tasks; only an explicit “Ask for everything” policy prompts again.",
   "configuration.policy.workspaceAuto": "Auto inside workspace",
   "configuration.policy.localAuto": "No per-action prompts for local tools",
   "configuration.policy.always": "Always ask",

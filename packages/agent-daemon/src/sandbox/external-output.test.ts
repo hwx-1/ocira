@@ -163,10 +163,11 @@ it.each([".myagent", "custom-home"])("allows only the exact %s/settings.json for
     const restricted = createWorkspaceTools(project, "remote", approval, undefined, () => false);
     expect(await restricted["fs.readFile"].execute!({ filePath: settingsFile }, context)).toMatchObject(deniedRead);
     expect(await restricted["fs.writeFile"].execute!(input(settingsFile), context)).toMatchObject({ code: "WORKSPACE_WRITE_PATH_DENIED" });
-    for (const policy of ["by-risk", "always"] as const) {
-      settings.mockReturnValue(resolveEngineSettings({ sandbox: { mode: "full-access" }, approval: { policy } }));
-      expect(await read()).toMatchObject(deniedRead);
-    }
+    // 旧版本保存的「完全访问 + 按风险」按完全访问生效；显式「全部询问」仍不越界读取。
+    settings.mockReturnValue(resolveEngineSettings({ sandbox: { mode: "full-access" }, approval: { policy: "by-risk" } }));
+    expect(await read()).toMatchObject({ content: text });
+    settings.mockReturnValue(resolveEngineSettings({ sandbox: { mode: "full-access" }, approval: { policy: "always" } }));
+    expect(await read()).toMatchObject(deniedRead);
     expect(approval).toHaveBeenCalledTimes(2);
   } finally { daemonConfig.homeDir = originalHome; }
 });
