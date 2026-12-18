@@ -6,7 +6,7 @@ on:
 jobs:
   linux-acceptance:
     if: github.ref == 'refs/heads/ci/native-sandbox-acceptance'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-22.04
     timeout-minutes: 15
     permissions:
       contents: read
@@ -19,6 +19,12 @@ jobs:
         with:
           node-version: 24
       - run: sudo apt-get update && sudo apt-get install -y bubblewrap
+      - name: Verify runner supports the required namespaces before tests
+        shell: bash
+        run: |
+          /usr/bin/bwrap --version
+          /usr/bin/bwrap --unshare-user --disable-userns --unshare-pid --ro-bind / / -- /bin/true
+          /usr/bin/bwrap --unshare-user --disable-userns --unshare-pid --unshare-net --ro-bind / / -- /bin/true
       - run: pnpm install --frozen-lockfile --filter @myagent/daemon...
       - run: pnpm --filter @myagent/protocol-sdk build
       - run: pnpm --filter @myagent/daemon exec vitest run src/sandbox
