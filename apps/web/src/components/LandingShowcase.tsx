@@ -110,7 +110,7 @@ export function LandingShowcase() {
             </Link>
           </Button>
           <Button size="lg" variant="outline" asChild className="gap-2 w-full sm:w-auto">
-            <a href={webConfig.downloads.macUniversal}>
+            <a href="/download">
               <Download className="h-4 w-4" />
               macOS (.dmg)
             </a>
@@ -123,7 +123,7 @@ export function LandingShowcase() {
           </Button>
         </div>
         <p className="mt-3 text-caption text-muted-foreground">
-          桌面端始终下载最新版 · macOS 支持 Intel 与 Apple Silicon · 安装后支持应用内自动更新
+          桌面端始终下载最新版 · macOS 按芯片提供 Apple Silicon 与 Intel 安装包 · 安装后支持应用内自动更新
         </p>
 
         {/* ==================== 工作台实机预览 ==================== */}

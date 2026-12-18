@@ -1298,6 +1298,7 @@ export const en: Record<string, string> = {
   "update.available": "New version v{version} available",
   "update.download": "Download and install",
   "update.downloading": "Downloading and installing v{version}…",
+  "update.progress": "{done} / {total} downloaded · {speed} · about {eta} left",
   "update.ready": "v{version} installed",
   "update.readyHint": "Restart to finish updating",
   "update.restart": "Restart now",

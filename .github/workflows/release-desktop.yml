@@ -18,11 +18,17 @@ jobs:
       matrix:
         include:
           - platform: macos-latest
-            args: "--target universal-apple-darwin"
-            sidecarTarget: universal-apple-darwin
+            args: "--target aarch64-apple-darwin"
+            sidecarTarget: aarch64-apple-darwin
+            rustTargets: "aarch64-apple-darwin"
+          - platform: macos-latest
+            args: "--target x86_64-apple-darwin"
+            sidecarTarget: x86_64-apple-darwin
+            rustTargets: "x86_64-apple-darwin"
           - platform: windows-latest
             args: "--bundles nsis"
             sidecarTarget: x86_64-pc-windows-msvc
+            rustTargets: "x86_64-pc-windows-msvc"
 
     runs-on: ${{ matrix.platform }}
 
@@ -42,7 +48,14 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || 'x86_64-pc-windows-msvc' }}
+          targets: ${{ matrix.rustTargets }}
+
+      # 可选：在仓库 Variables 里配置 UPDATE_MIRROR_LATEST_JSON 后，构建出的客户端
+      # 会优先从镜像读取更新清单，镜像不可达时回退到 GitHub Releases。
+      - name: Prefer optional update mirror
+        env:
+          UPDATE_MIRROR_LATEST_JSON: ${{ vars.UPDATE_MIRROR_LATEST_JSON }}
+        run: node scripts/apply-update-mirror.mjs
 
       - name: Rust cache
         uses: swatinem/rust-cache@v2
@@ -75,7 +88,7 @@ jobs:
           projectPath: apps/desktop
           tagName: v__VERSION__
           releaseName: "Ocira Desktop v__VERSION__"
-          releaseBody: "跨平台原生桌面安装包：macOS (.dmg，universal) 与 Windows 安装向导 (-setup.exe)。内置本机 Agent 执行引擎（Sidecar），可读写本机项目文件，账号与 Web / 手机端互通，支持应用内自动更新。"
+          releaseBody: "跨平台原生桌面安装包：macOS 按芯片提供 Apple Silicon (.dmg) 与 Intel (.dmg)，Windows 提供 x64 安装向导 (-setup.exe)。内置本机 Agent 执行引擎（Sidecar），可读写本机项目文件，账号与 Web / 手机端互通，支持应用内自动更新。"
           releaseDraft: true
           prerelease: false
           args: ${{ matrix.args }}

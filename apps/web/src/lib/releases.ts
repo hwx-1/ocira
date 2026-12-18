@@ -15,6 +15,13 @@ export interface LatestRelease {
   assets: ReleaseAsset[];
 }
 
+export type MacArch = "arm64" | "x64" | "universal";
+
+const MAC_ARCH_TOKENS: Record<Exclude<MacArch, "universal">, readonly string[]> = {
+  arm64: ["aarch64", "arm64"],
+  x64: ["x64", "x86_64", "intel"]
+};
+
 /** GitHub API 不可用（限流 / 超时）时返回 null，调用方各自兜底 */
 export async function fetchLatestRelease(): Promise<LatestRelease | null> {
   try {
@@ -43,10 +50,38 @@ export async function fetchLatestRelease(): Promise<LatestRelease | null> {
   }
 }
 
-export function pickAsset(assets: ReleaseAsset[], platform: string): ReleaseAsset | undefined {
+/** 下载链接里的芯片参数归一化；无法识别时返回 undefined（沿用通用包 / 旧行为） */
+export function normalizeMacArch(value: string | null | undefined): MacArch | undefined {
+  const normalized = (value ?? "").trim().toLowerCase();
+  if (!normalized) return undefined;
+  if (["arm64", "aarch64", "apple-silicon", "apple_silicon"].includes(normalized)) return "arm64";
+  if (["x64", "x86_64", "intel"].includes(normalized)) return "x64";
+  if (normalized === "universal") return "universal";
+  return undefined;
+}
+
+/**
+ * macOS 安装包选择：指定芯片时优先对应架构的 .dmg，缺失时回退到 universal；
+ * 未指定芯片时只接受 universal（避免把某一个架构的包发给了另一种芯片的机器）。
+ */
+export function pickMacAsset(assets: ReleaseAsset[], arch?: MacArch): ReleaseAsset | undefined {
+  const dmgs = assets.filter((asset) => asset.name.endsWith(".dmg"));
+  const universal = dmgs.find((asset) => asset.name.includes("universal"));
+  if (!arch || arch === "universal") return universal;
+  const tokens = MAC_ARCH_TOKENS[arch];
+  return dmgs.find((asset) => {
+    const name = asset.name.toLowerCase();
+    return tokens.some((token) => name.includes(token));
+  }) ?? universal;
+}
+
+export function pickAsset(
+  assets: ReleaseAsset[],
+  platform: string,
+  arch?: MacArch
+): ReleaseAsset | undefined {
   if (platform === "mac" || platform === "macos" || platform === "darwin") {
-    const dmgs = assets.filter((a) => a.name.endsWith(".dmg"));
-    return dmgs.find((a) => a.name.includes("universal")) ?? dmgs[0];
+    return pickMacAsset(assets, arch);
   }
   if (platform === "win" || platform === "windows") {
     return assets.find((a) => a.name.endsWith("-setup.exe"));

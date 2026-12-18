@@ -74,7 +74,7 @@
 ### 阶段 1 · 多端外壳与工程化（v0.2.0 – v0.2.2）
 
 - Web（Next.js 15）、CLI（Ink 5）、桌面端（Tauri 2）三壳并行接入同一协议。
-- 落地安装包流水线：macOS universal `.dmg` + Windows NSIS `-setup.exe`，Bun 编译单文件 sidecar。
+- 落地安装包流水线：macOS Apple Silicon / Intel `.dmg` + Windows NSIS `-setup.exe`，Bun 编译单文件 sidecar。
 - 应用内更新（Tauri Updater）+ 推送 main 自动 patch bump 与打 tag 发版。
 
 ### 阶段 2 · 商业化底座（v0.2.3 – v0.2.6）
@@ -372,10 +372,12 @@ verification: [类型检查通过, 关键交互已验证, 无控制台错误]
 | 工作流 | 触发 | 职责 |
 | :--- | :--- | :--- |
 | `auto-release-desktop.yml` | main 上桌面端、协议 SDK 或引擎变更 | 更新四处补丁版本号，用 PAT 原子推送版本提交和标签。提交消息含 `chore(release):` 时跳过自动升版 |
-| `release-desktop.yml` | `v*` 标签 | 每个版本串行构建 macOS universal `.dmg` 和 Windows NSIS `-setup.exe`，以便合并更新清单。不同版本可以并行构建，发布步骤跨版本排队 |
+| `release-desktop.yml` | `v*` 标签 | 每个版本串行构建 macOS Apple Silicon / Intel `.dmg` 和 Windows NSIS `-setup.exe`，以便合并更新清单。不同版本可以并行构建，发布步骤跨版本排队 |
 | `deploy.yml` | main 推送（忽略 docs / 桌面 / iOS / CLI / 引擎） | runner 上构建 → rsync 产物到服务器 → 重启 systemd（服务器不参与构建） |
 
-桌面端通过 `releases/latest/download/latest.json` 获取更新。两端构建成功后，发布任务逐页检查正式版，按 `v主版本.次版本.补丁版本` 的数字大小比较。若较旧版本晚完成，仍会发布供直接下载，并保留较高版本的 Latest 标记。重跑任务不会修改已经公开的版本。手动触发时应选择对应的正式版标签。可在仓库根目录运行 `node --test scripts/diagnostics/desktop-release-publish.test.mjs` 离线验证，无需 GitHub 凭据。
+桌面端通过 `releases/latest/download/latest.json` 获取更新。macOS 按芯片分别构建，客户端只下载本机架构的 `.app.tar.gz`，体积约为 universal 更新包的一半；更新清单同时保留 `darwin-aarch64` 与 `darwin-x86_64` 条目。两端构建成功后，发布任务逐页检查正式版，按 `v主版本.次版本.补丁版本` 的数字大小比较。若较旧版本晚完成，仍会发布供直接下载，并保留较高版本的 Latest 标记。重跑任务不会修改已经公开的版本。手动触发时应选择对应的正式版标签。可在仓库根目录运行 `node --test scripts/diagnostics/desktop-release-publish.test.mjs` 离线验证，无需 GitHub 凭据。
+
+如需镜像更新源，在仓库 Variables 配置 `UPDATE_MIRROR_LATEST_JSON`（HTTPS 地址，内容为与 Release 同步的 `latest.json`）。构建出的客户端会优先读取镜像清单，镜像不可达时自动回退到 GitHub Releases。镜像需自行同步每个版本的更新清单与安装包。
 
 ---
 

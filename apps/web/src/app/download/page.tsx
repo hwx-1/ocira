@@ -11,7 +11,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 
 export const metadata: Metadata = {
   title: "下载桌面端 — Ocira",
-  description: "下载 Ocira 桌面端：macOS 通用包（Apple Silicon 与 Intel）与 Windows 安装向导，安装后支持应用内自动更新。"
+  description: "下载 Ocira 桌面端：macOS 按芯片提供 Apple Silicon 与 Intel 安装包，Windows 提供安装向导，安装后支持应用内自动更新。"
 };
 
 const PLATFORMS = [
@@ -19,10 +19,12 @@ const PLATFORMS = [
     key: "mac",
     icon: Apple,
     name: "macOS",
-    detail: "通用包（Universal）· 同时支持 Apple Silicon 与 Intel",
+    detail: "按芯片下载 · Apple Silicon（M 系列）与 Intel 分别提供安装包，体积更小",
     requirement: "macOS 12 及以上",
-    href: webConfig.downloads.macUniversal,
-    cta: "下载 .dmg"
+    downloads: [
+      { label: "Apple Silicon (.dmg)", href: webConfig.downloads.macAppleSilicon },
+      { label: "Intel (.dmg)", href: webConfig.downloads.macIntel }
+    ]
   },
   {
     key: "windows",
@@ -30,8 +32,7 @@ const PLATFORMS = [
     name: "Windows",
     detail: "x64 安装向导（NSIS）· 支持应用内自动更新",
     requirement: "Windows 10 及以上",
-    href: webConfig.downloads.winX64,
-    cta: "下载 .exe"
+    downloads: [{ label: "下载 .exe", href: webConfig.downloads.winX64 }]
   }
 ];
 
@@ -69,7 +70,7 @@ export default async function DownloadPage() {
         </div>
 
         <div className="mt-10 grid gap-4 md:grid-cols-2">
-          {PLATFORMS.map(({ key, icon: Icon, name, detail, requirement, href, cta }) => (
+          {PLATFORMS.map(({ key, icon: Icon, name, detail, requirement, downloads }) => (
             <Card key={key} className="flex flex-col">
               <CardHeader>
                 <CardTitle className="flex items-center gap-2 text-title-sm">
@@ -80,12 +81,16 @@ export default async function DownloadPage() {
               </CardHeader>
               <CardContent className="flex flex-1 flex-col gap-4">
                 <p className="text-caption text-muted-foreground">系统要求：{requirement}</p>
-                <Button asChild className="mt-auto w-full gap-2">
-                  <a href={href}>
-                    <Download className="h-4 w-4" />
-                    {cta}
-                  </a>
-                </Button>
+                <div className="mt-auto flex flex-col gap-2">
+                  {downloads.map(({ label, href }) => (
+                    <Button key={href} asChild className="w-full justify-center gap-2">
+                      <a href={href}>
+                        <Download className="h-4 w-4" />
+                        {label}
+                      </a>
+                    </Button>
+                  ))}
+                </div>
               </CardContent>
             </Card>
           ))}

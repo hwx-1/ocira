@@ -12,7 +12,7 @@ Ocira 把对话、代码编辑、终端和 Git 工作树放在同一个项目里
 
 ## 第一次使用
 
-1. **安装并登录。** 在 Releases 选择 macOS 通用版 `.dmg` 或 Windows x64 的 `-setup.exe`。安装包自带执行引擎，无需另装 Node.js、Bun 或启动服务。桌面端通过系统浏览器登录，入口取决于网关启用的 GitHub 或 Google 授权。
+1. **安装并登录。** 在 Releases 按芯片选择 macOS Apple Silicon 或 Intel 的 `.dmg`，或 Windows x64 的 `-setup.exe`。安装包自带执行引擎，无需另装 Node.js、Bun 或启动服务。桌面端通过系统浏览器登录，入口取决于网关启用的 GitHub 或 Google 授权。
 2. **添加一个项目。** 首次进入可从 VS Code、Cursor 或 Codex 迁移，也可以跳过。在侧栏「项目」旁点 **+**，先选一个已有提交、工作区干净的 Git 仓库。
 3. **选择模型。** 在「新建任务」的模型选择器中选择可用模型。没有合适的模型时，点「管理模型 → 添加模型」，填入供应商或协议、API 地址、模型 ID 和自己的 API Key。先确认该模型支持工具调用。提交真实代码前，了解[哪些数据会离开电脑](#架构与数据边界)。
 4. **选择执行位置与权限。** 第一次建议选「工作树隔离」和只读权限。把下面这段发给 Agent：
@@ -74,7 +74,7 @@ Ocira 把对话、代码编辑、终端和 Git 工作树放在同一个项目里
 
 | 平台 | 实现与用途 | 获取方式 |
 | --- | --- | --- |
-| macOS / Windows | Tauri 2 + React；本机执行引擎、编辑器、终端、Git 与 Bot 协作 | [桌面发布页](https://github.com/hwx-1/ocira/releases)。macOS 为 Apple 芯片和 Intel 通用包；Windows 为 x64 安装向导 |
+| macOS / Windows | Tauri 2 + React；本机执行引擎、编辑器、终端、Git 与 Bot 协作 | [桌面发布页](https://github.com/hwx-1/ocira/releases)。macOS 按芯片提供 Apple Silicon 与 Intel 安装包；Windows 为 x64 安装向导 |
 | Web | Next.js；账号、云端会话、历史及配对后的远程操作 | [工作台源码](./apps/web/src/app/app) · [远程入口](./apps/web/src/app/remote) |
 | iOS | Expo / React Native；共享页面与业务状态 | [Xcode 构建与签名](./apps/mobile/IOS.md) |
 | Android | Expo / React Native；系统选择器、原生文档读取与通知渠道 | [开发包、内测 APK 与商店 AAB](./apps/mobile/ANDROID.md) |

@@ -1298,6 +1298,7 @@ export const zh: Record<string, string> = {
   "update.available": "发现新版本 v{version}",
   "update.download": "下载并更新",
   "update.downloading": "正在下载并安装 v{version}…",
+  "update.progress": "已下载 {done} / {total} · {speed} · 约剩 {eta}",
   "update.ready": "v{version} 已安装",
   "update.readyHint": "重启后生效",
   "update.restart": "立即重启",

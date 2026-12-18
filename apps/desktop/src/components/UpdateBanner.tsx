@@ -5,6 +5,7 @@ import { relaunch } from "@tauri-apps/plugin-process";
 import { ArrowUpCircle, CheckCircle2, Loader2, RefreshCw, X } from "lucide-react";
 import { t, useI18n } from "../lib/i18n";
 import { loadPrefs } from "../lib/prefs";
+import { computeTransferProgress, formatBytes, formatDuration } from "../lib/update-progress";
 
 /** Tauri 壳内才走真实更新器；mock.html 预览走演示后端；纯 web 部署隐藏 */
 const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -59,6 +60,7 @@ export function UpdateBanner() {
   const [update, setUpdate] = useState<UpdateLike | null>(null);
   const [current, setCurrent] = useState("");
   const [percent, setPercent] = useState(0);
+  const [transfer, setTransfer] = useState<{ done: number; total: number; speed: number; etaSeconds: number | null } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [dismissed, setDismissed] = useState(false);
   /** 下载安装期间不允许重新触发检查，否则会丢掉正在进行的下载 */
@@ -126,15 +128,31 @@ export function UpdateBanner() {
     installingRef.current = true;
     setPhase("downloading");
     setPercent(0);
+    setTransfer(null);
     let total = 0;
     let done = 0;
+    let startedAt = Date.now();
     try {
       await update.downloadAndInstall((ev) => {
-        if (ev.event === "Started") total = ev.data?.contentLength ?? 0;
-        else if (ev.event === "Progress") {
+        if (ev.event === "Started") {
+          total = ev.data?.contentLength ?? 0;
+          startedAt = Date.now();
+        } else if (ev.event === "Progress") {
           done += ev.data?.chunkLength ?? 0;
-          if (total > 0) setPercent(Math.min(99, Math.round((done / total) * 100)));
-        } else if (ev.event === "Finished") setPercent(100);
+          const progress = computeTransferProgress(done, total, Date.now() - startedAt);
+          setPercent(Math.min(99, progress.percent));
+          if (total > 0) {
+            setTransfer({
+              done,
+              total,
+              speed: progress.speedBytesPerSecond,
+              etaSeconds: progress.etaSeconds
+            });
+          }
+        } else if (ev.event === "Finished") {
+          setPercent(100);
+          setTransfer(null);
+        }
       });
       setPhase("ready");
     } catch (err) {
@@ -218,6 +236,16 @@ export function UpdateBanner() {
                 </span>
                 <span className="shrink-0 text-[11.5px] text-fg-faint">{percent}%</span>
               </div>
+              {transfer && transfer.total > 0 && (
+                <div className="mt-1.5 text-[11.5px] leading-[1.5] text-fg-faint">
+                  {t("update.progress", {
+                    done: formatBytes(transfer.done),
+                    total: formatBytes(transfer.total),
+                    speed: `${formatBytes(transfer.speed)}/s`,
+                    eta: transfer.etaSeconds == null ? "—" : formatDuration(transfer.etaSeconds)
+                  })}
+                </div>
+              )}
             </>
           )}
 

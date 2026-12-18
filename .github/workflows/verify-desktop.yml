@@ -75,15 +75,23 @@ jobs:
       matrix:
         include:
           - platform: macos-latest
-            artifact: macos-dmg
+            artifact: macos-arm64-dmg
             installer: "**/*.dmg"
-            args: "--target universal-apple-darwin"
-            sidecarTarget: universal-apple-darwin
+            args: "--target aarch64-apple-darwin"
+            sidecarTarget: aarch64-apple-darwin
+            rustTargets: "aarch64-apple-darwin"
+          - platform: macos-latest
+            artifact: macos-x64-dmg
+            installer: "**/*.dmg"
+            args: "--target x86_64-apple-darwin"
+            sidecarTarget: x86_64-apple-darwin
+            rustTargets: "x86_64-apple-darwin"
           - platform: windows-latest
             artifact: windows-nsis
             installer: "**/*-setup.exe"
             args: "--bundles nsis"
             sidecarTarget: x86_64-pc-windows-msvc
+            rustTargets: "x86_64-pc-windows-msvc"
 
     runs-on: ${{ matrix.platform }}
 
@@ -107,7 +115,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || 'x86_64-pc-windows-msvc' }}
+          targets: ${{ matrix.rustTargets }}
 
       - name: Rust cache
         uses: swatinem/rust-cache@v2
@@ -121,7 +129,7 @@ jobs:
         run: pnpm --filter @myagent/protocol-sdk build
 
       - name: Check the static login entry budget and deferred workspace
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && matrix.sidecarTarget == 'aarch64-apple-darwin'
         run: |
           pnpm --dir apps/desktop exec vite build --manifest
           node scripts/diagnostics/desktop-entry-budget.mjs
