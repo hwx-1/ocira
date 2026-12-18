@@ -18,7 +18,7 @@ export interface DaemonSettingsState {
   ready?: boolean;
   saving?: boolean;
   replaceSupported?: boolean;
-  update: (patch: unknown, options?: { replace?: boolean }) => Promise<void>;
+  update: (patch: unknown, options?: { replace?: boolean; resumeTaskId?: string }) => Promise<void>;
   reset: (scope?: string) => Promise<void>;
   refresh: () => Promise<void>;
 }
@@ -88,7 +88,14 @@ export function useDaemonSettings(connected: boolean): DaemonSettingsState {
       if (current()) setState(prev => ({ ...prev, loading: false, error: messageOf(err) }));
     }
   }, []);
-  useEffect(() => { if (connected) void refresh(); }, [connected, refresh]);
+  useEffect(() => {
+    if (!connected) return;
+    const off = daemonRpc.onEvent(event => {
+      if (event.type === "permissions.changed") void refresh();
+    });
+    void refresh();
+    return off;
+  }, [connected, refresh]);
 
   const mutate = useCallback(async (method: "settings.update" | "settings.reset", params: Record<string, unknown>) => {
     const here = connection.current;
@@ -125,8 +132,9 @@ export function useDaemonSettings(connected: boolean): DaemonSettingsState {
     }
   }, [refresh]);
 
-  const update = useCallback((patch: unknown, options?: { replace?: boolean }) =>
-    mutate("settings.update", { patch, ...(options?.replace ? { replace: true } : {}) }), [mutate]);
+  const update = useCallback((patch: unknown, options?: { replace?: boolean; resumeTaskId?: string }) =>
+    mutate("settings.update", { patch, ...(options?.replace && { replace: true }),
+      ...(options?.resumeTaskId && { resumeTaskId: options.resumeTaskId }) }), [mutate]);
   const reset = useCallback((scope?: string) => mutate("settings.reset", scope ? { scope } : {}), [mutate]);
   return { ...state, connected, update, reset, refresh };
 }

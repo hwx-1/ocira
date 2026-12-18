@@ -1,14 +1,29 @@
 import { describe, expect, it } from "vitest";
+import { resolveEngineSettings } from "@myagent/protocol-sdk";
 import { activePermissionPreset, permissionPresetPatch } from "./permission-presets";
 
 describe("desktop permission presets", () => {
-  it("does not label legacy full access as the new opt-in preset", () => {
-    expect(activePermissionPreset("full-access", "by-risk")).toBe("");
-    expect(activePermissionPreset("full-access", "always")).toBe("");
-    expect(permissionPresetPatch("full-access", "full-access", "by-risk")).toEqual({
+  it("recognizes migrated sandbox-only settings without writing them back", () => {
+    const { sandbox, approval } = resolveEngineSettings({ sandbox: { mode: "full-access" } });
+    expect(activePermissionPreset(sandbox.mode, approval.policy)).toBe("full-access");
+    expect(permissionPresetPatch("full-access", sandbox.mode, approval.policy)).toBeUndefined();
+  });
+
+  it.each(["by-risk", "always", "never", "workspace-auto"] as const)("keeps a reported %s policy custom until the preset is selected", policy => {
+    const { sandbox, approval } = resolveEngineSettings({ sandbox: { mode: "full-access" }, approval: { policy } });
+    expect(activePermissionPreset(sandbox.mode, approval.policy)).toBe("");
+    expect(permissionPresetPatch("full-access", sandbox.mode, approval.policy)).toEqual({
       sandbox: { mode: "full-access" }, approval: { policy: "local-auto" }
     });
-    expect(permissionPresetPatch("full-access", "full-access", "local-auto")).toBeUndefined();
+  });
+
+  it.each(["by-risk", "always", "never"] as const)("replaces %s when explicitly selecting either automatic preset", policy => {
+    expect(permissionPresetPatch("full-access", "workspace-write", policy)).toEqual({
+      sandbox: { mode: "full-access" }, approval: { policy: "local-auto" }
+    });
+    expect(permissionPresetPatch("workspace-write", "full-access", policy)).toEqual({
+      sandbox: { mode: "workspace-write" }, approval: { policy: "workspace-auto" }
+    });
   });
 
   it("removes its exemption when narrowing and preserves explicit advanced policies", () => {

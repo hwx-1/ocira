@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { tryResolveRealPath } from "./real-path.js";
 import { checkWriteTarget } from "./write-scope.js";
 
 export type ExternalOutput = { root: string; target: string };
@@ -43,43 +44,59 @@ export function checkExternalOutput({ root, target }: ExternalOutput): void {
   if (fs.lstatSync(target, { throwIfNoEntry: false })) throw new Error("单次导出不覆盖已有文件");
 }
 
-/** Full access can address a regular file explicitly, without turning a parent
- * directory into a workspace root or traversing user-controlled aliases. */
-export function fullAccessFileTarget(raw: string, protectedRoots: readonly string[]): ExternalOutput | undefined {
+const isRoot = (value: string) => value === path.parse(value).root;
+const inside = (root: string, target: string) => {
+  const tail = path.relative(root, target);
+  return tail === "" || !path.isAbsolute(tail) && tail !== ".." && !tail.startsWith(".." + path.sep);
+};
+// macOS volumes commonly ignore case and Unicode normalization. Fold only
+// for exclusions so this cannot grant access to another root.
+const protectedName = (value: string) => process.platform === "darwin" ? value.normalize("NFC").toLowerCase() : value;
+const hostilePart = (part: string) => !part || part.endsWith(".") || part.trim() !== part ||
+  /[<>:"\\|?*]/u.test(part) || /^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)/i.test(part);
+
+// 仅展开系统临时目录的已知别名。先对目标 realpath 会丢掉调用方传入的
+// 软链接，让后续 checkWriteTarget 无法识别重定向。
+function nativePath(raw: string): string {
+  const absolute = path.resolve(raw);
+  return process.platform === "darwin" && /^\/(?:tmp|var\/folders)(?:\/|$)/.test(absolute)
+    ? "/private" + absolute : absolute;
+}
+
+/** A named regular file, never a new workspace root or a directory grant. */
+export function fullAccessFileTarget(
+  raw: string,
+  config: { homeDir: string; dbPath: string; expertsDir: string },
+  kind: "file" | "asset" = "file"
+): ExternalOutput | undefined {
   if (!path.isAbsolute(raw) || raw.length > 1024 || /[\x00-\x1f\x7f]/u.test(raw)) return;
-  const parsed = path.parse(raw);
-  const parts = raw.slice(parsed.root.length).split(process.platform === "win32" ? /[\\/]/ : "/");
-  if (!parts.length || parts.some(part => !part || part.startsWith(".") || part.endsWith(".") ||
-      part.trim() !== part || /[<>:"\\|?*]/u.test(part) || /^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)/i.test(part))) return;
-  const normalized = path.resolve(raw);
-  if (process.platform === "win32" && !/^[A-Za-z]:[\\/]/.test(normalized)) return;
-  const inside = (root: string, target: string) => {
-    const tail = path.relative(root, target);
-    return tail === "" || !path.isAbsolute(tail) && tail !== ".." && !tail.startsWith(".." + path.sep);
-  };
-  const systemTemps = process.platform === "win32" ? [] : ["/tmp"];
-  if (process.platform === "darwin") {
-    systemTemps.push("/private/tmp");
-    if (os.tmpdir().startsWith("/var/folders/")) systemTemps.push("/private" + os.tmpdir());
+  if (process.platform === "win32" && !/^[A-Za-z]:[\\/]/.test(raw)) return;
+  const parts = raw.slice(path.parse(raw).root.length).split(process.platform === "win32" ? /[\\/]/ : "/");
+  if (parts.some(hostilePart)) return; // Reject "." and ".." before path.resolve folds them.
+
+  const target = nativePath(raw);
+  const home = nativePath(config.homeDir);
+  let root: string | undefined;
+  if (kind === "file" && target === path.join(home, "settings.json")) {
+    // Only this exact file is addressable, including when MYAGENT_HOME is hidden.
+    root = home;
+  } else {
+    if (parts.some(part => part.startsWith("."))) return;
+    const protectedRoots = [home, path.dirname(config.dbPath), config.expertsDir];
+    const name = protectedName(target);
+    if (protectedRoots.some(dir => {
+      const nominal = nativePath(dir);
+      return inside(protectedName(nominal), name) ||
+        inside(protectedName(tryResolveRealPath(process.cwd(), dir) ?? nominal), name);
+    })) return;
+    const roots = [...(process.platform === "win32" ? [] : ["/tmp"]), os.tmpdir(), os.homedir()];
+    root = roots.map(nativePath).find(dir => !isRoot(dir) && dir !== target && inside(dir, target));
   }
-  const roots = [...systemTemps, os.tmpdir(), os.homedir()];
-  for (const nominal of roots.map(dir => path.resolve(dir))) {
-    if (nominal === path.parse(nominal).root || nominal === normalized || !inside(nominal, normalized)) continue;
-    try {
-      const root = fs.realpathSync(nominal);
-      if (root !== nominal && !(process.platform === "darwin" &&
-          (nominal === "/tmp" && root === "/private/tmp" ||
-           nominal.startsWith("/var/folders/") && root === "/private" + nominal))) return;
-      const target = path.join(root, path.relative(nominal, normalized));
-      if (protectedRoots.some(dir => {
-        const protectedRoot = path.resolve(dir);
-        try { return inside(fs.realpathSync(protectedRoot), target) || inside(protectedRoot, target); }
-        catch { return inside(protectedRoot, target); }
-      })) return;
-      checkWriteTarget(root, target);
-      const stat = fs.lstatSync(target, { throwIfNoEntry: false });
-      if (stat && !stat.isFile()) return;
-      return { root, target };
-    } catch { return; }
-  }
+  if (!root || isRoot(root)) return;
+  try {
+    checkWriteTarget(root, target);
+    const stat = fs.lstatSync(target, { throwIfNoEntry: false });
+    if (stat && !stat.isFile()) return;
+    return { root, target };
+  } catch { return; }
 }

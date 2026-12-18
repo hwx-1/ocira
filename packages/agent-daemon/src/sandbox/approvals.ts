@@ -6,6 +6,8 @@
  */
 export interface ApprovalDecision {
   approved: boolean;
+  /** This operation depends on the local full-access preset remaining active. */
+  autoLocal?: true;
   /** No human granted this external file operation. Full access must still match at write time. */
   autoExternal?: true;
   /** Exact unconfined command was reviewed by a person. */

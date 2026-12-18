@@ -106,6 +106,27 @@ describe("createWorkspaceTools 多根", () => {
     } finally { settings.mockRestore(); }
   });
 
+  it.each(["workspace-write", "full-access"])("revokes in-flight local writes when switching to %s with risk checks", async mode => {
+    const settings = vi.spyOn(engineSettings, "get").mockReturnValue(EngineSettingsSchema.parse({
+      sandbox: { mode: "full-access" }, approval: { policy: "local-auto" }
+    }));
+    try {
+      const approve = vi.fn(async () => ({ approved: true, autoLocal: true as const }));
+      const tools = createWorkspaceTools(roots(), "revoked", approve);
+      const call = { toolCallId: "mode-changed", messages: [] };
+      const writes = [
+        tools["fs.writeFile"].execute!({ filePath: "revoked.txt", newContent: "new", reason: "fixture" }, call),
+        tools["fs.editFile"].execute!({ filePath: "a.txt", oldText: "primary-a", newText: "new", reason: "fixture" }, call),
+        tools["fs.writeAsset"].execute!({ filePath: "revoked.svg", text: "<svg/>", reason: "fixture" }, call)
+      ];
+      expect(approve).toHaveBeenCalledTimes(3);
+      settings.mockReturnValue(EngineSettingsSchema.parse({ sandbox: { mode }, approval: { policy: "by-risk" } }));
+      for (const result of await Promise.all(writes)) expect(result).toMatchObject({ status: "denied", code: "PERMISSIONS_CHANGED" });
+      expect(fs.readFileSync(path.join(primary, "a.txt"), "utf8")).toBe("primary-a");
+      for (const name of ["revoked.txt", "revoked.svg"]) expect(fs.existsSync(path.join(primary, name))).toBe(false);
+    } finally { settings.mockRestore(); }
+  });
+
   it("fs.readFile 可按 root 读取附加根文件", async () => {
     const tools = createWorkspaceTools(roots(), "task_test", async () => ({ approved: true }));
     const read = tools["fs.readFile"];
@@ -119,7 +140,10 @@ describe("createWorkspaceTools 多根", () => {
     const result = await read.execute!({ root: outside, filePath: "secret.txt" }, {} as never);
     expect(result).toMatchObject({ error: expect.stringContaining("fs.listRoots") });
     expect(result).not.toHaveProperty("content");
-    await expect(read.execute!({ filePath: "../outside/secret.txt" }, {} as never)).rejects.toThrow(/拒绝访问/);
+    expect(await read.execute!({ filePath: "../outside/secret.txt" }, {} as never)).toMatchObject({
+      status: "denied", code: "WORKSPACE_READ_PATH_DENIED", error: expect.stringContaining("拒绝访问")
+    });
+    expect(await read.execute!({ filePath: "a.txt" }, {} as never)).toMatchObject({ content: "primary-a" });
     const write = await tools["fs.writeFile"].execute!({ root: outside, filePath: "a.txt", newContent: "bad", reason: "test" }, {} as never);
     expect(write).toMatchObject({ error: expect.stringContaining("未知的根目录") });
     expect(fs.readFileSync(path.join(primary, "a.txt"), "utf8")).toBe("primary-a");
@@ -216,7 +240,7 @@ describe("createWorkspaceTools 多根", () => {
     expect(res).toMatchObject({ root: "primary" });
     await expect(
       tools["fs.searchCode"].execute!({ query: "secret", root: "../outside" } as never, {} as never)
-    ).rejects.toThrow(/拒绝访问工作区之外的路径/);
+    ).resolves.toMatchObject({ status: "denied", code: "WORKSPACE_READ_PATH_DENIED" });
   });
 
   it("fs.readFile 支持行号分段读取大文件并提示下一页", async () => {

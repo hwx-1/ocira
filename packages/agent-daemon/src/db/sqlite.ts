@@ -126,6 +126,8 @@ export interface PersistedLogicalModelRow {
 
 export interface TaskRoundExecution {
   prompt: string;
+  /** Daemon-only provenance for resuming a question from the same desktop owner. Never an approval. */
+  desktopOwner?: string;
   /** Clean user input for this round (without injected memory/directives/history). */
   rawPrompt?: string;
   /** Daemon-owned public message boundary, never derived from model output. */
@@ -161,7 +163,7 @@ export interface TaskVisionEntry {
 /** 执行中追问的排队记录（本轮结束后按入队顺序自动续跑） */
 export interface QueuedFollowUp {
   /** Internal only. Do not expose expanded prompts in user messages or queue RPCs. */
-  context?: { botPrompt?: string; skillPrompt?: string; disableDocumentOutput?: boolean; modelSelection?: TaskModelSelection;
+  context?: Pick<TaskRoundExecution, "desktopOwner"> & { botPrompt?: string; skillPrompt?: string; disableDocumentOutput?: boolean; modelSelection?: TaskModelSelection;
     /** Local desktop only. Not derived from prompts or from client-supplied options. */
     guidanceOwner?: string };
   id: number;
@@ -1664,14 +1666,20 @@ export class DaemonDatabase {
       const items = this.listQueuedFollowUps(taskId);
       if (items.length <= 1) return items[0];
       const latest = items[items.length - 1];
+      // Never let the last local message upgrade an earlier remote, Bot, or differently owned prompt.
+      const context = latest.context && { ...latest.context };
+      if (context && items.some(item => item.context?.guidanceOwner !== context.guidanceOwner)) {
+        delete context.guidanceOwner;
+      }
+      if (context && items.some(item => item.context?.desktopOwner !== context.guidanceOwner)) {
+        delete context.desktopOwner;
+      }
       const mergedPrompt = items.map((item) => item.prompt.trim()).filter(Boolean).join("\n\n");
       const mergedAttachments = [...new Set(items.flatMap((item) => item.attachmentIds ?? []))].slice(0, 4);
       this.db.prepare("DELETE FROM task_followups WHERE task_id = ?").run(taskId);
       return this.enqueueFollowUp(taskId, {
         prompt: mergedPrompt,
-        // Merging a remote or differently owned message never upgrades it to a private desktop turn.
-        context: latest.context && items.some(item => item.context?.guidanceOwner !== latest.context?.guidanceOwner)
-          ? { ...latest.context, guidanceOwner: undefined } : latest.context,
+        context,
         expertId: latest.expertId,
         attachmentIds: mergedAttachments,
         modelChoice: latest.modelChoice

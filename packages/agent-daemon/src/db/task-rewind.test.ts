@@ -19,6 +19,20 @@ afterAll(() => {
 });
 
 describe("按轮编辑与图片分析持久化", () => {
+  it("合并追问只在全部来源都是同一桌面账号时保留本机权限来源", () => {
+    const id = "queue_trust";
+    db.createTask({ id, prompt: "fixture", workspacePath: tempRoot });
+    const local = { desktopOwner: "alice", guidanceOwner: "alice" };
+    for (const context of [undefined, { disableDocumentOutput: true },
+      { guidanceOwner: "alice", botPrompt: "Bot" }, { guidanceOwner: "bob", desktopOwner: "bob" }, local]) {
+      db.enqueueFollowUp(id, { prompt: "first", context, attachmentIds: [] });
+      db.enqueueFollowUp(id, { prompt: "last", context: local, attachmentIds: [] });
+      const merged = db.collapseQueuedFollowUps(id);
+      expect(merged?.context?.desktopOwner).toBe(context === local ? "alice" : undefined);
+      db.clearQueuedFollowUps(id);
+    }
+  });
+
   it("最近对话取文字记录，不被工具摘要、改名、状态或归档时间改写", () => {
     const taskId = "task_recency";
     db.createTask({ id: taskId, prompt: "原始需求", workspacePath: tempRoot, status: "running" });

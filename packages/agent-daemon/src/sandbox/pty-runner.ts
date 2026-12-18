@@ -6,6 +6,7 @@ import { tool } from "ai";
 import { z } from "zod";
 import { daemonConfig } from "../config.js";
 import { engineSettings } from "../system/settings.js";
+import { fullAccessAutoApproval } from "./policy.js";
 import { isGuardianInspectionCommand } from "./approval-reviewer.js";
 import { isSeatbeltAvailable, wrapWithSeatbelt } from "./seatbelt.js";
 import { isLinuxSandboxAvailable, linuxSandboxEnv, wrapWithLinuxSandbox } from "./linux-sandbox.js";
@@ -165,15 +166,22 @@ export class PtySandboxRunner {
       // kill only signals the shell and can leave its writer children alive.
       const env = useLinux ? linuxSandboxEnv() : buildChildEnv();
       const ptyMod = useLinux || scopedChild && process.platform !== "win32" ? null : loadPty();
-      const ptyProcess: SpawnedProcess = ptyMod
-        ? ptyMod.spawn(spawnFile, spawnArgs, {
-            name: "xterm-color",
-            cols: 120,
-            rows: 30,
-            cwd: workspaceRoot,
-            env
-          })
-        : spawnWithPipes(spawnFile, spawnArgs, { cwd: workspaceRoot, env });
+      let ptyProcess: SpawnedProcess;
+      try {
+        ptyProcess = ptyMod
+          ? ptyMod.spawn(spawnFile, spawnArgs, { name: "xterm-color", cols: 120, rows: 30, cwd: workspaceRoot, env })
+          : spawnWithPipes(spawnFile, spawnArgs, { cwd: workspaceRoot, env });
+      } catch (error) {
+        // Some macOS installs ship node-pty's spawn-helper without its executable bit.
+        // Only this pre-launch error can safely retry. Keep the exact sandbox wrapper.
+        if (ptyMod && process.platform === "darwin" && error instanceof Error && error.message === "posix_spawnp failed.") {
+          ptyProcess = spawnWithPipes(spawnFile, spawnArgs, { cwd: workspaceRoot, env });
+        } else {
+          sandboxed?.cleanup();
+          resolve({ exitCode: -1, output: `[Error] 终端启动失败：${String(error)}` });
+          return;
+        }
+      }
 
       let settled = false;
       let termination: "cancelled" | "timeout" | undefined;
@@ -271,8 +279,9 @@ export class PtySandboxRunner {
           return { exitCode: -1, status: "cancelled", output: "任务已取消，命令未执行" };
         }
         const live = engineSettings.get();
-        if (workspacePreset && (live.sandbox.mode !== "workspace-write" || live.approval.policy !== "workspace-auto" ||
-            !confined && !decision.humanReviewed)) {
+        if (decision.autoLocal ? !fullAccessAutoApproval(live) :
+            workspacePreset && (live.sandbox.mode !== "workspace-write" || live.approval.policy !== "workspace-auto" ||
+              !confined && !decision.humanReviewed)) {
           return { exitCode: -1, status: "rejected", output: "[Security] 未获得当前权限档位所需的终端隔离或单次审批，命令未执行" };
         }
         if (decision.reviewedConfinedTerminal && (!guardianTerminal || background)) {

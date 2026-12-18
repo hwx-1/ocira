@@ -363,6 +363,7 @@ test("纯函数递归脱敏、限制图片 dataURL 与未知轮次字段", () =>
 
   const round = sanitizeTaskRoundExecution({
     prompt: "p",
+    desktopOwner: "local-only",
     expertId: "e",
     unknownSecret: "remove-me",
     modelSelection: { logicalModelId: "m", actualModelName: "actual", apiKey: "key" },

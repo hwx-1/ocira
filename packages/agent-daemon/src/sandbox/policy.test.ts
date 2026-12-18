@@ -1,7 +1,7 @@
 import { describe, expect, it, vi, afterEach } from "vitest";
-import { EngineSettingsSchema } from "@myagent/protocol-sdk";
+import { EngineSettingsSchema, resolveEngineSettings } from "@myagent/protocol-sdk";
 import { engineSettings } from "../system/settings.js";
-import { decideApproval, isAllowedWritePath, isForcedManualApproval, isSafeReadOnlyCommand } from "./policy.js";
+import { decideApproval, fullAccessAutoApproval, isAllowedWritePath, isForcedManualApproval, isSafeReadOnlyCommand } from "./policy.js";
 
 it("always requires manual review of interactive CLI completion", () => {
   expect(isForcedManualApproval("terminal.complete")).toBe(true);
@@ -56,16 +56,37 @@ describe("decideApproval", () => {
     vi.restoreAllMocks();
   });
 
-  it("keeps approval and containment independent in full-access", () => {
-    vi.spyOn(engineSettings, "get").mockReturnValue(EngineSettingsSchema.parse({
-      sandbox: { mode: "full-access" }, approval: { policy: "by-risk" }
-    }));
-    expect(decideApproval({ actionType: "pty.execCommand", command: "pnpm test" }).decision).toBe("ask");
-    expect(decideApproval({ actionType: "fs.writeFile", filePath: "src/index.ts" }).decision).toBe("ask");
-    expect(decideApproval({ actionType: "terminal.input" }).decision).toBe("ask");
-    expect(decideApproval({ actionType: "mcp.tool" }).decision).toBe("ask");
-    expect(decideApproval({ actionType: "mcp.tool", readOnlyMcp: true }).decision).toBe("allow");
-    expect(decideApproval({ actionType: "pty.execCommand", command: "git status" }).decision).toBe("allow");
+  it("resolves a legacy desktop selection but preserves explicit custom policies", () => {
+    const settings = vi.spyOn(engineSettings, "get");
+    const sandbox = { mode: "full-access" };
+    const operation = { actionType: "pty.execCommand", localOrigin: "shell" as const,
+      command: "cd /project && sed -n 1247,1253p zh.ts && echo ---- && sed -n 1247,1253p en.ts" };
+    const legacy = resolveEngineSettings({ sandbox });
+    settings.mockReturnValue(legacy);
+    expect(fullAccessAutoApproval(legacy)).toBe(true);
+    expect(decideApproval(operation)).toMatchObject({ decision: "allow", policy: "local-auto" });
+    expect(decideApproval({ ...operation, localOrigin: undefined }).decision).toBe("ask");
+    for (const policy of ["by-risk", "always", "workspace-auto"]) {
+      const custom = resolveEngineSettings({ sandbox, approval: { policy } });
+      settings.mockReturnValue(custom);
+      expect(fullAccessAutoApproval(custom)).toBe(false);
+      expect(decideApproval(operation).decision).toBe("ask");
+    }
+  });
+
+  it("受限档位仍需人工同意：工作区可写与只读下的文件/命令均需逐项确认", () => {
+    const settings = vi.spyOn(engineSettings, "get");
+    settings.mockReturnValue(EngineSettingsSchema.parse({ sandbox: { mode: "workspace-write" }, approval: { policy: "by-risk" } }));
+    expect(decideApproval({ actionType: "fs.writeFile", filePath: "src/index.ts", localOrigin: "file" }).decision).toBe("ask");
+    expect(decideApproval({ actionType: "pty.execCommand", command: "pnpm test", localOrigin: "shell" }).decision).toBe("ask");
+    expect(decideApproval({ actionType: "mcp.tool", localOrigin: "file" }).decision).toBe("ask");
+    // 工作区可写 + local-auto 不生效（预置只在完全访问生效）
+    settings.mockReturnValue(EngineSettingsSchema.parse({ sandbox: { mode: "workspace-write" }, approval: { policy: "local-auto" } }));
+    expect(decideApproval({ actionType: "fs.writeFile", filePath: "src/index.ts", localOrigin: "file" }).decision).toBe("ask");
+    expect(decideApproval({ actionType: "pty.execCommand", command: "pnpm test", localOrigin: "shell" }).decision).toBe("ask");
+    settings.mockReturnValue(EngineSettingsSchema.parse({ sandbox: { mode: "read-only" }, approval: { policy: "local-auto" } }));
+    expect(decideApproval({ actionType: "fs.writeFile", filePath: "src/index.ts", localOrigin: "file" }).decision).toBe("deny");
+    expect(decideApproval({ actionType: "pty.execCommand", command: "pnpm test", localOrigin: "shell" }).decision).toBe("ask");
   });
 
   it("only exempts matching built-in shell and file calls under the explicitly enabled full preset", () => {
@@ -78,7 +99,10 @@ describe("decideApproval", () => {
       expect(decideApproval({ ...operation, requireHuman: true }).decision).toBe("ask");
       expect(decideApproval({ ...operation, localOrigin: undefined }).decision).toBe("ask");
     }
-    for (const actionType of ["mcp.tool", "terminal.input", "terminal.complete", "plan.review", "computer.click", "unknown.action"]) {
+    for (const actionType of ["terminal.complete", "plan.review", "computer.click", "unknown.action"]) {
+      expect(decideApproval({ actionType, localOrigin: "shell" }).decision, actionType).toBe("ask");
+    }
+    for (const actionType of ["mcp.tool", "terminal.input"]) {
       expect(decideApproval({ actionType, localOrigin: "shell" }).decision, actionType).toBe("ask");
     }
     expect(decideApproval({ actionType: "mcp.tool", readOnlyMcp: true })).toMatchObject({ decision: "allow", policy: "by-risk" });

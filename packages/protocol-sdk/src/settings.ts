@@ -238,5 +238,14 @@ export function resolveEngineSettings(
   overrides: unknown,
   defaults: EngineSettings = DEFAULT_ENGINE_SETTINGS
 ): EngineSettings {
-  return EngineSettingsSchema.parse(deepMerge(defaults, overrides ?? {}));
+  const settings = EngineSettingsSchema.parse(deepMerge(defaults, overrides ?? {}));
+  // Early desktop versions saved just the sandbox selection. Only infer the
+  // local preset while the policy is absent. A resolved settings snapshot
+  // from an older daemon (or an explicit advanced rule) stays authoritative.
+  if (settings.sandbox.mode === "full-access" && settings.approval.policy === "by-risk" &&
+      isPlainObject(overrides) && isPlainObject(overrides.sandbox) && overrides.sandbox.mode === "full-access" &&
+      (!isPlainObject(overrides.approval) || overrides.approval.policy === undefined)) {
+    settings.approval.policy = "local-auto";
+  }
+  return settings;
 }

@@ -3,6 +3,7 @@ import { FileText, RefreshCw } from "lucide-react";
 import type { ApprovalPolicy, ModelPoolSnapshot } from "@myagent/protocol-sdk";
 import { daemonRpc } from "../../../lib/daemon-rpc";
 import { t, useI18n } from "../../../lib/i18n";
+import { activePermissionPreset, approvalLabelKey } from "../../../lib/permission-presets";
 import { useSettings } from "../context";
 import { Button, Card, DangerConfirm, Loading, Note, Row, SectionHeader, Segmented, Select, Switch, TextArea, TextInput } from "../primitives";
 import { updateVisibility, useRuntimeSettingsWrite, visibilityRows, visibilityState } from "./runtime-settings";
@@ -149,7 +150,10 @@ export function ConfigurationSection() {
       {write.error && <div role="alert"><Note tone="err">{write.error}</Note></div>}
 
       <Card title={t("configuration.approval")}>
-        {approval.policy === "workspace-auto" && <Note>{t("configuration.policy.workspaceAuto")}</Note>}
+        {daemon.settings.sandbox.mode === "full-access" && !activePermissionPreset(daemon.settings.sandbox.mode, approval.policy) && (
+          <Note tone="warn">{t("composer.permission.customShellHint", { policy: t(approvalLabelKey[approval.policy]) })}</Note>
+        )}
+        {approval.policy === "workspace-auto" && daemon.settings.sandbox.mode === "workspace-write" && <Note>{t("configuration.policy.workspaceAuto")}</Note>}
         {approval.policy === "local-auto" && <Note>{t(daemon.settings.sandbox.mode === "full-access"
           ? "configuration.policy.localAutoActive" : "configuration.policy.localAutoInactive")}</Note>}
         <Row label={t("configuration.policy")} desc={t("configuration.policyDesc")}>

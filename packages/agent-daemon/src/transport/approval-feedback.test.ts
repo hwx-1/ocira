@@ -24,9 +24,15 @@ test("approval resolves once and rejection feedback reaches next round context",
 
   const pendingApprovals = new Map<string, unknown>();
   const broadcasts: Array<Record<string, unknown>> = [];
+  const { namedAgentOwner } = await import("./named-agent-runtime.js");
+  const { beginAttempt } = await import("../system/task-settlement.js");
+  const controller = new AbortController();
+  const entry = { controller, delegationOwner: namedAgentOwner(), attemptId: beginAttempt(taskId, 1), externalOutput: true };
   const fake = {
+    __proto__: DaemonControlHub.prototype,
+    delegatedSignals: new WeakMap(),
     pendingApprovals,
-    activeTasks: new Map(),
+    activeTasks: new Map([[taskId, entry]]),
     broadcast: (event: Record<string, unknown>, seq?: number) => {
       assert.equal(typeof seq, "number");
       broadcasts.push({ ...event, seq });
@@ -63,14 +69,25 @@ test("approval resolves once and rejection feedback reaches next round context",
   const stillAsks = requestApproval.call(fake, {
     approvalId: "full_access_policy", taskId, actionType: "pty.execCommand", riskLevel: "high",
     summary: "需要审批的命令", payload: { command: "pnpm test" }
-  });
+  }, controller.signal, "shell");
   assert.equal(pendingApprovals.has("full_access_policy"), true);
   assert.equal(resolveApproval.call(fake, "full_access_policy", false), true);
   assert.equal((await stillAsks).approved, false);
 
+  engineSettings.reset("approval");
+  const trustedShell = await requestApproval.call(fake, {
+    approvalId: "full_access_trusted_shell", taskId, actionType: "pty.execCommand", riskLevel: "high",
+    summary: "完全访问下的本机命令", payload: { command: "pnpm test" }
+  }, controller.signal, "shell");
+  assert.equal(trustedShell.approved, true);
+  assert.equal(pendingApprovals.has("full_access_trusted_shell"), false);
+  assert.equal(broadcasts.some(e => e.approvalId === "full_access_trusted_shell" && e.type === "approval.required"), false);
+  assert.deepEqual(daemonDb.db.prepare("SELECT resolved_by FROM approvals WHERE id = ?").get("full_access_trusted_shell"),
+    { resolved_by: "policy:local-auto" });
+
   engineSettings.update({ sandbox: { mode: "full-access" }, approval: { policy: "local-auto" } });
   const local = { taskId, actionType: "pty.execCommand", riskLevel: "high", summary: "运行测试", payload: { command: "pnpm test" } };
-  assert.equal((await requestApproval.call(fake, { ...local, approvalId: "local_preset" }, undefined, "shell")).approved, true);
+  assert.equal((await requestApproval.call(fake, { ...local, approvalId: "local_preset" }, controller.signal, "shell")).approved, true);
   assert.equal(pendingApprovals.has("local_preset"), false);
   assert.deepEqual(daemonDb.db.prepare("SELECT resolved_by FROM approvals WHERE id = ?").get("local_preset"), { resolved_by: "policy:local-auto" });
   assert.equal(broadcasts.some(e => e.approvalId === "local_preset" && e.type === "approval.required"), false);
@@ -80,7 +97,7 @@ test("approval resolves once and rejection feedback reaches next round context",
   const project = path.join(home, "project");
   fs.mkdirSync(project);
   const workspaceTools = createWorkspaceTools({ primary: project, extra: [] }, taskId, req =>
-    requestApproval.call(fake, { ...req, approvalId: "local_file" }, undefined, "file"));
+    requestApproval.call(fake, { ...req, approvalId: "local_file" }, controller.signal, "file"));
   const writeFile = workspaceTools["fs.writeFile"].execute!;
   const context = { toolCallId: "file", messages: [] };
   assert.match(JSON.stringify(await writeFile({ filePath: "../outside.txt", newContent: "blocked", reason: "fixture" }, context)), /工作区/);
@@ -90,17 +107,30 @@ test("approval resolves once and rejection feedback reaches next round context",
   assert.equal(fs.readFileSync(path.join(project, "inside.txt"), "utf8"), "applied");
   assert.equal(broadcasts.some(e => e.approvalId === "local_file" && e.type === "approval.required"), false);
 
+  // Legacy settings contain only the full-access mode.
+  const trustedTools = createWorkspaceTools({ primary: project, extra: [] }, taskId, req =>
+    requestApproval.call(fake, { ...req, approvalId: "full_access_file" }, controller.signal, "file"), undefined, () => true);
+  const settingsFile = path.join(process.env.MYAGENT_HOME!, "settings.json");
+  fs.writeFileSync(settingsFile, JSON.stringify({ sandbox: { mode: "full-access" } }));
+  assert.equal((await trustedTools["fs.writeFile"].execute!({ filePath: "trusted.txt", newContent: "ok", reason: "fixture" }, context) as { status: string }).status, "applied");
+  assert.equal(pendingApprovals.has("full_access_file"), false);
+  assert.equal(fs.readFileSync(path.join(project, "trusted.txt"), "utf8"), "ok");
+  const readSettings = await trustedTools["fs.readFile"].execute!({ filePath: settingsFile }, context) as { content?: string; error?: string };
+  assert.match(readSettings.content ?? readSettings.error ?? "", /full-access/);
+  assert.equal(readSettings.error, undefined);
+  engineSettings.update({ sandbox: { mode: "full-access" }, approval: { policy: "local-auto" } });
+
   const external = { taskId, actionType: "fs.writeFile", riskLevel: "medium", summary: "新建外部文件",
     payload: { filePath: "/tmp/report.txt", externalOutput: true } };
-  assert.deepEqual(await requestApproval.call(fake, { ...external, approvalId: "external_full" }, undefined, "file"),
-    { approved: true, autoExternal: true });
+  assert.deepEqual(await requestApproval.call(fake, { ...external, approvalId: "external_full" }, controller.signal, "file"),
+    { approved: true, autoLocal: true, autoExternal: true });
   assert.equal(pendingApprovals.has("external_full"), false);
   for (const policy of ["workspace-auto", "never"] as const) {
     engineSettings.update({ sandbox: { mode: "workspace-write" }, approval: { policy } });
     const outputApproval = requestApproval.call(fake, {
       taskId, approvalId: `external_${policy}`, actionType: "fs.writeFile", riskLevel: "medium",
       summary: "确认导出", payload: { filePath: "/tmp/report.txt", externalOutput: true }
-    }, undefined, "file");
+    }, controller.signal, "file");
     assert.equal(pendingApprovals.has(`external_${policy}`), true);
     assert.equal(resolveApproval.call(fake, `external_${policy}`, true, "client", "ignored"), true);
     assert.deepEqual(await outputApproval, { approved: true, humanReviewed: true });
@@ -113,15 +143,35 @@ test("approval resolves once and rejection feedback reaches next round context",
     ["external_mcp", { actionType: "mcp.tool" }, undefined],
     ["must_review", { requireHuman: true }, "shell"]
   ] as const) {
-    const result = requestApproval.call(fake, { ...local, approvalId, ...overrides }, undefined, origin);
+    const result = requestApproval.call(fake, { ...local, approvalId, ...overrides }, controller.signal, origin);
     assert.equal(pendingApprovals.has(approvalId), true);
     assert.equal(resolveApproval.call(fake, approvalId, false), true);
     assert.equal((await result).approved, false);
   }
 
+  const staleSignal = new AbortController().signal;
+  const stale = requestApproval.call(fake, { ...local, approvalId: "stale" }, staleSignal, "shell");
+  assert.equal(resolveApproval.call(fake, "stale", true, "policy:local-auto"), false);
+  assert.equal(resolveApproval.call(fake, "stale", false), true);
+  assert.equal((await stale).approved, false);
+
+  engineSettings.update({ approval: { policy: "always" } });
+  const pending = requestApproval.call(fake, { ...local, approvalId: "upgraded" }, controller.signal, "shell");
+  const forced = requestApproval.call(fake, { ...local, approvalId: "forced", requireHuman: true }, controller.signal, "shell");
+  engineSettings.update({ approval: { policy: "local-auto" } });
+  assert.equal(resolveApproval.call(fake, "forced", true, "policy:local-auto"), false);
+  assert.equal(resolveApproval.call(fake, "forced", false), true);
+  assert.equal((await forced).approved, false);
+  entry.externalOutput = false;
+  assert.equal(resolveApproval.call(fake, "upgraded", true, "policy:local-auto"), false);
+  entry.externalOutput = true;
+  assert.equal(resolveApproval.call(fake, "upgraded", true, "policy:local-auto"), true);
+  assert.deepEqual(await pending, { approved: true, autoLocal: true });
+  assert.equal(broadcasts.some(e => e.approvalId === "upgraded" && e.type === "approval.resolved" && e.auto === true), true);
+
   engineSettings.update({ sandbox: { mode: "workspace-write" }, approval: { policy: "by-risk", reviewer: "codex-guardian" } });
   const reviewTools = createWorkspaceTools({ primary: project, extra: [] }, taskId, (req, bytes) =>
-    requestApproval.call(fake, { ...req, approvalId: "review_new_doc" }, undefined, "file", undefined, bytes));
+    requestApproval.call(fake, { ...req, approvalId: "review_new_doc" }, controller.signal, "file", undefined, bytes));
   const { modelPool } = await import("../model-pool/gateway.js");
   const guardian = vi.spyOn(modelPool, "generateStructuredWithFallback").mockResolvedValue({
     object: { risk_level: "low", user_authorization: "high", outcome: "allow", rationale: "fixture" }, usedEndpoint: "official-fixture"
@@ -145,11 +195,10 @@ test("approval resolves once and rejection feedback reaches next round context",
   const gated = await requestApproval.call(fake, {
     taskId, approvalId: "guardian_block", actionType: "fs.writeFile", riskLevel: "medium",
     summary: "fixture", payload: { policyPath: "docs/blocked.md", unifiedDiff: "+new" }
-  }, undefined, "file", undefined, 8);
+  }, controller.signal, "file", undefined, 8);
   assert.equal(gated.approved, false);
   assert.equal(pendingApprovals.has("guardian_block"), false);
   assert.deepEqual(broadcasts.filter(e => e.approvalId === "guardian_block").map(e => e.reviewStatus), ["inProgress", "denied"]);
-  const controller = new AbortController();
   guardian.mockImplementationOnce(() => {
     controller.abort();
     return new Promise(() => {});
@@ -161,9 +210,8 @@ test("approval resolves once and rejection feedback reaches next round context",
   assert.equal(aborted.approved, false);
   assert.equal(pendingApprovals.has("guardian_aborted"), false);
   assert.deepEqual(broadcasts.filter(e => e.approvalId === "guardian_aborted").map(e => e.reviewStatus), ["inProgress", "aborted"]);
-  const { namedAgentOwner } = await import("./named-agent-runtime.js");
   const terminal = new AbortController();
-  fake.activeTasks.set(taskId, { controller: terminal, delegationOwner: namedAgentOwner(), externalOutput: true });
+  fake.activeTasks.set(taskId, { ...entry, controller: terminal });
   engineSettings.update({ sandbox: { allowNetwork: false } });
   const terminalRequest = { taskId, approvalId: "guardian_terminal", actionType: "pty.execCommand", riskLevel: "high",
     summary: "inspect", payload: { command: "/usr/bin/stat docs/notes.md" } };

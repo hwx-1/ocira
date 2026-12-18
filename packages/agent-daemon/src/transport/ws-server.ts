@@ -207,7 +207,7 @@ import { canReadThreadMemory, explicitMemoryRevision, readThreadMemoryPolicy, up
 import { transcribeAudio, voiceChannelStatus } from "../system/voice.js";
 import { runHooks } from "../system/hooks.js";
 import { runProjectEnv } from "../system/project-env.js";
-import { decideApproval } from "../sandbox/policy.js";
+import { decideApproval, fullAccessAutoApproval } from "../sandbox/policy.js";
 import {
   captureRemoteScreenFrameAsync,
   createComputerUseTools,
@@ -252,6 +252,8 @@ import { currentReturnAttempt, prepareReturn } from "../system/bot-review.js";
 
 interface PendingApproval {
   resolve: (decision: ApprovalDecision) => void;
+  /** Only a live built-in tool can supply this proof. Never reconstructed from persisted payloads. */
+  canResumeLocally?: () => boolean;
   taskId: string;
   planRound?: number;
   localOnly?: boolean;
@@ -487,6 +489,7 @@ export class DaemonControlHub {
   private pendingChangedIds = new Set<string>();
   private pendingRemovedIds = new Set<string>();
   private pendingApprovals = new Map<string, PendingApproval>();
+  private delegatedSignals = new WeakMap<AbortSignal, AbortSignal>();
   private activeChats = new Map<string, ActiveChat>();
   private readonly namedAgents = new NamedAgentRuntime((sessionId) =>
     [...this.activeChats.values()].some((chat) => chat.sessionId === sessionId));
@@ -856,23 +859,21 @@ export class DaemonControlHub {
       getAllSystemTools: (roots, taskId, abortSignal, options) => {
         const { primary, extra } = roots;
         const entry = this.activeTasks.get(taskId);
+        if (entry && options?.delegated && abortSignal) {
+          this.delegatedSignals.set(abortSignal, entry.controller.signal);
+        }
         const canRequestExternalOutput = () => {
-          const task = daemonDb.getTask(taskId);
-          const { sandbox, approval } = engineSettings.get();
+          const settings = engineSettings.get();
+          const { sandbox, approval } = settings;
           const explicitPreset = sandbox.mode === "workspace-write" && approval.policy === "workspace-auto"
-            || sandbox.mode === "full-access" && approval.policy === "local-auto";
-          return Boolean(entry?.externalOutput && !options?.delegated && this.activeTasks.get(taskId) === entry &&
-            !entry.controller.signal.aborted && entry.delegationOwner === namedAgentOwner() && task?.status === "running" && !task.archivedAt &&
-            !task.botId && !task.workerId && !task.groupId && !task.parentTaskId && !task.untrustedEvent &&
-            explicitPreset);
+            || fullAccessAutoApproval(settings);
+          return explicitPreset && !options?.delegated && this.isDesktopAttempt(daemonDb.getTask(taskId), abortSignal);
         };
         const fsTools = createWorkspaceTools(roots, taskId, async (req, newTextBytes) => {
           const approvalId = `app_${randomUUID()}`;
           if (req.payload.externalOutput && !canRequestExternalOutput()) return { approved: false };
-          const trustedDesktop = entry?.externalOutput && !options?.delegated && this.activeTasks.get(taskId) === entry &&
-            entry.delegationOwner === namedAgentOwner();
           const decision = await this.requestApproval({ ...req, approvalId }, abortSignal, "file", undefined,
-            trustedDesktop ? newTextBytes : undefined);
+            options?.delegated ? undefined : newTextBytes);
           if (!decision.approved || !entry) return decision;
           // Bind the receipt to this invocation, never to model text or a later attempt.
           return { ...decision, onApplied: () => recordFileWrite(taskId, entry.attemptId, approvalId) };
@@ -1097,7 +1098,15 @@ export class DaemonControlHub {
     let queueAutoDispatch = initialSettings.execution.queueAutoDispatch;
     let queueSlots = initialSettings.execution.maxConcurrentTasks;
     let remoteScope = JSON.stringify(initialSettings.remote);
+    let permissionMode = [initialSettings.sandbox.mode, initialSettings.approval.policy].join("/");
     engineSettings.onChange((settings) => {
+      const nextMode = [settings.sandbox.mode, settings.approval.policy].join("/");
+      if (permissionMode !== nextMode) {
+        permissionMode = nextMode;
+        for (const client of this.clients) {
+          if (this.agentOwner(client) && this.isAuthed(client)) this.sendTo(client, { type: "permissions.changed" });
+        }
+      }
       if (!settings.personalization.memoryEnabled) this.summaries?.invalidate();
       try {
         cancelDisabledReminders(settings.notifications.onApprovalNeeded, settings.notifications.onTaskComplete,
@@ -2414,6 +2423,15 @@ export class DaemonControlHub {
     }
   }
 
+  private isDesktopAttempt(task: TaskRow | undefined, signal?: AbortSignal, allowDelegated = false): boolean {
+    if (!task || task.status !== "running" || task.archivedAt || task.botId || task.workerId ||
+        task.groupId || task.parentTaskId || task.untrustedEvent || !signal || signal.aborted) return false;
+    const entry = this.activeTasks.get(task.id);
+    if (!entry?.externalOutput || entry.controller.signal.aborted || entry.delegationOwner !== namedAgentOwner()) return false;
+    return (entry.controller.signal === signal || allowDelegated && this.delegatedSignals.get(signal) === entry.controller.signal)
+      && entry.attemptId === pendingAttemptId(task.id);
+  }
+
   public async requestApproval(params: {
     /** 调用方需要在广播前关联计划等业务对象时可指定；普通审批自动生成 */
     approvalId?: string;
@@ -2438,16 +2456,18 @@ export class DaemonControlHub {
 
     const task = daemonDb.getTask(params.taskId);
     const localOnly = localOrigin === "file" && params.actionType === "fs.writeFile" && params.payload.externalOutput === true;
-    const outcome = decideApproval({
+    const trustedDesktop = this.isDesktopAttempt(task, signal, !localOnly);
+    const request = {
       actionType: params.actionType,
       command: params.payload.command,
       filePath: params.payload.policyPath,
       readOnlyMcp: params.readOnlyMcp,
-      localOrigin: task && !task.untrustedEvent ? localOrigin : undefined,
+      localOrigin: trustedDesktop ? localOrigin : undefined,
       shellConfined: localOrigin === "shell" && shellConfined,
       externalOutput: localOnly,
       requireHuman: params.requireHuman || botRequiresManualApproval(task)
-    });
+    };
+    const outcome = decideApproval(request);
     const reviewSettings = engineSettings.get();
     const reviewAttempt = this.activeTasks.get(params.taskId);
     const terminalReview = localOrigin === "shell" && guardianTerminal === true && Boolean(reviewAttempt?.externalOutput &&
@@ -2455,8 +2475,7 @@ export class DaemonControlHub {
     const reviewTarget = terminalReview ? params.payload.command : params.payload.policyPath;
     const eligible = outcome.decision === "ask" && (localOrigin === "file" || terminalReview) && reviewLocalApproval(reviewSettings, {
       actionType: params.actionType,
-      trustedDesktop: Boolean(task?.status === "running" && !task.archivedAt && !task.botId &&
-        !task.workerId && !task.groupId && !task.parentTaskId && !task.untrustedEvent),
+      trustedDesktop,
       requiresHuman: Boolean(params.requireHuman || task?.requirePlanApproval),
       externalOutput: localOnly,
       target: params.payload.policyPath,
@@ -2526,7 +2545,9 @@ export class DaemonControlHub {
       for (const { event, seq } of stored) this.broadcast(event, seq);
       if (update) this.emit(update);
       return Promise.resolve(approved
-        ? { approved: true, ...(localOnly && { autoExternal: true as const }), ...(reviewed && (terminalReview ? { reviewedConfinedTerminal: true as const } : { reviewedNewFile: true as const })) }
+        ? { approved: true, ...(localOnly && { autoExternal: true as const }),
+          ...(resolvedBy === "policy:local-auto" && { autoLocal: true as const }),
+          ...(reviewed && (terminalReview ? { reviewedConfinedTerminal: true as const } : { reviewedNewFile: true as const })) }
         : { approved: false, feedback: outcome.reason, blockedByPolicy: true });
     }
 
@@ -2538,6 +2559,15 @@ export class DaemonControlHub {
     const { stored, update } = recordApprovalChange(params.taskId, events, create);
     const decision = new Promise<ApprovalDecision>((resolve) => {
       const pending: PendingApproval = { resolve, taskId: params.taskId, planRound, localOnly };
+      if (trustedDesktop && localOrigin && !request.requireHuman) {
+        pending.canResumeLocally = () => {
+          const current = daemonDb.getTask(params.taskId);
+          if (this.activeTasks.get(params.taskId) !== reviewAttempt || !this.isDesktopAttempt(current, signal, !localOnly)
+              || botRequiresManualApproval(current)) return false;
+          const next = decideApproval(request);
+          return next.decision === "allow" && next.policy === "local-auto";
+        };
+      }
       // 中风险审批超时自动拒绝，避免后台任务被永久卡死；高风险始终等待人工决策
       const approvalTimeoutMs = engineSettings.get().approval.timeoutMs;
       if (params.riskLevel === "medium" && approvalTimeoutMs > 0) {
@@ -2579,9 +2609,11 @@ export class DaemonControlHub {
   public resolveApproval(approvalId: string, approved: boolean, resolvedBy = "client", content?: string, feedback?: string) {
     const pending = this.pendingApprovals.get(approvalId);
     if (!pending || (approved && pending.invalidated)) return false;
+    const auto = resolvedBy === "policy:local-auto";
+    if (auto && !pending.canResumeLocally?.()) return false;
     const events: Record<string, unknown>[] = [{
       type: "approval.resolved", approvalId, taskId: pending.taskId, approved, reason: resolvedBy,
-      ...(feedback ? { feedback } : {}), resolvedBy
+      ...(feedback ? { feedback } : {}), ...(auto && { auto: true }), resolvedBy
     }];
     if (pending.planRound !== undefined) {
       events.push({ type: "plan.review_resolved", taskId: pending.taskId, approvalId,
@@ -2594,7 +2626,8 @@ export class DaemonControlHub {
     if (pending.timer) clearTimeout(pending.timer);
     pending.resolve({
       approved,
-      ...(approved && { humanReviewed: true as const }),
+      ...(approved && !auto && { humanReviewed: true as const }),
+      ...(auto && { autoLocal: true as const, ...(pending.localOnly && { autoExternal: true as const }) }),
       ...(approved && !pending.localOnly && typeof content === "string" ? { content } : {}),
       ...(feedback ? { feedback } : {})
     });
@@ -2937,9 +2970,22 @@ export class DaemonControlHub {
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: engineSettings.snapshot() }));
           } else if (method === "settings.update") {
             if (params.replace !== undefined && typeof params.replace !== "boolean") throw new Error("replace 必须是布尔值");
+            const patch = params.patch as { sandbox?: { mode?: unknown }; approval?: { policy?: unknown } } | undefined;
+            if (params.resumeTaskId !== undefined && (!this.agentOwner(ws) || typeof params.resumeTaskId !== "string" ||
+                params.replace || patch?.sandbox?.mode !== "full-access" || patch.approval?.policy !== "local-auto")) {
+              throw new Error("仅可在本机对话确认开启完全访问时继续本轮操作");
+            }
             if (params.replace === true) engineSettings.replace(params.patch);
             else engineSettings.update(params.patch);
             const { settings, overrides, error } = engineSettings.snapshot();
+            // Never replay old approvals on startup, import, or a settings file change.
+            if (params.resumeTaskId && fullAccessAutoApproval(settings)) {
+              for (const [approvalId, pending] of this.pendingApprovals) {
+                if (pending.taskId === params.resumeTaskId && pending.canResumeLocally) {
+                  this.resolveApproval(approvalId, true, "policy:local-auto");
+                }
+              }
+            }
             if (!settings.personalization.memoryEnabled) this.cancelPendingMemoryCandidates();
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { settings, overrides, error } }));
           } else if (method === "settings.reset") {
@@ -5284,6 +5330,7 @@ export class DaemonControlHub {
               ? page.events.filter(({ event }) => event.type !== "task.artifact_created") : page.events } }));
           } else if (method === "task.start") {
             const taskId = `task_${randomUUID().slice(0, 8)}`;
+            const owner = this.agentOwner(ws);
             const prompt = String(params.prompt || "");
             const summonedBot = params.botId ? this.requireBot(String(params.botId)) : undefined;
             if (summonedBot && !summonedBot.enabled) throw new Error("Bot 已暂停，请先启用");
@@ -5338,7 +5385,8 @@ export class DaemonControlHub {
               expertId,
               botId: summonedBot?.id,
               requirePlanApproval,
-              execution: { prompt: effectivePrompt, rawPrompt: prompt, turnIntent: resolveTurnIntent(prompt, summonedSkills.prompt), expertId, attachmentIds, modelChoice, modelSelection, disableDocumentOutput: this.remotePairingIds.has(ws) }
+              execution: { prompt: effectivePrompt, rawPrompt: prompt, turnIntent: resolveTurnIntent(prompt, summonedSkills.prompt), expertId, attachmentIds, modelChoice, modelSelection,
+                desktopOwner: summonedBot ? undefined : owner, disableDocumentOutput: this.remotePairingIds.has(ws) }
             });
             daemonDb.appendTaskTranscript({ taskId, round: 1, role: "user", content: prompt });
             if (worktree) {
@@ -5351,8 +5399,7 @@ export class DaemonControlHub {
               });
             }
             const status = this.launchTask(taskId, effectivePrompt, worktree?.worktreePath ?? workspace, expertId, modelSelection, 1, attachmentIds, extraRoots, {
-              collaboratorOwner: this.agentOwner(ws), guidanceOwner: project ? this.agentOwner(ws) : undefined,
-              externalOutput: ws instanceof StdioClient && !this.remotePairingIds.has(ws),
+              collaboratorOwner: owner, guidanceOwner: project ? owner : undefined,
               summaryOwner: project && !extraRoots.length && !attachmentIds.length && !summonedBot && !skillIds.length
                 && engineSettings.get().personalization.memoryEnabled ? this.agentOwner(ws) : undefined,
               remember: ws instanceof StdioClient && !this.remotePairingIds.has(ws) && typeof params.workspace === "string"
@@ -5421,6 +5468,9 @@ export class DaemonControlHub {
             const summonedBotBlock = summonedBot && summonedBot.id !== task.botId
               ? loadBotPrompt(summonedBot, { projectPath: path.resolve(task.workspacePath), includeMemory: false })
               : "";
+            const guidanceOwner = this.agentOwner(ws);
+            const desktopOwner = summonedBot || task.botId || task.groupId || task.workerId || task.parentTaskId || task.untrustedEvent
+              ? undefined : guidanceOwner;
             const choice = params.modelChoice !== undefined ? TaskModelChoiceSchema.parse(params.modelChoice) : undefined;
             const override: TaskModelSelection | undefined = !choice && params.preferredModelId
               ? { preferredModelId: String(params.preferredModelId), strict: Boolean(params.strict) }
@@ -5434,15 +5484,15 @@ export class DaemonControlHub {
               }
               const expertId = params.expertId ? String(params.expertId) : summonedBot?.expert_id ?? undefined;
               const attachmentIds = followUpAttachmentIds;
-              const guidanceOwner = this.agentOwner(ws);
               const queued = daemonDb.enqueueFollowUp(taskId, {
                 prompt, expertId, attachmentIds, modelChoice: choice,
                 context: guidanceOwner || summonedBotBlock || summonedSkills.prompt || this.remotePairingIds.has(ws) || override
-                  ? { guidanceOwner, botPrompt: summonedBotBlock, skillPrompt: summonedSkills.prompt, disableDocumentOutput: this.remotePairingIds.has(ws), modelSelection: override } : undefined
+                  ? { guidanceOwner, desktopOwner, botPrompt: summonedBotBlock, skillPrompt: summonedSkills.prompt, disableDocumentOutput: this.remotePairingIds.has(ws), modelSelection: override } : undefined
               });
-              // A new model or Bot cannot be applied inside an in-flight generation.
+              // A different model, Bot or desktop source needs a separate turn.
               const steered = followUpMode === "steer" && Boolean(taskEntry?.started) && attachmentIds.length === 0
                 && (!taskEntry?.guidanceOwner || taskEntry.guidanceOwner === guidanceOwner)
+                && (taskEntry?.externalOutput ? taskEntry.delegationOwner : undefined) === desktopOwner
                 && !override && choice?.mode !== "manual" && !summonedBotBlock;
               if (steered && taskEntry) {
                 daemonDb.prioritizeQueuedFollowUp(taskId, queued.id);
@@ -5478,6 +5528,7 @@ export class DaemonControlHub {
             const round = daemonDb.queueTaskFollowUp(taskId, task.round, {
               prompt: effectivePrompt, rawPrompt: prompt, turnIntent: input ? "default" : turnIntent,
               expertId, attachmentIds, modelChoice, modelSelection,
+              desktopOwner: !input || previous?.desktopOwner === desktopOwner ? desktopOwner : undefined,
               disableDocumentOutput: this.remotePairingIds.has(ws) || Boolean(input && previous?.disableDocumentOutput)
             });
             daemonDb.appendTaskTranscript({ taskId, round, role: "user", content: prompt });
@@ -5498,8 +5549,7 @@ export class DaemonControlHub {
               ? taskMemoryContributionRevision(task.id) : undefined;
             const candidateProject = candidateRevision !== undefined ? daemonDb.getProject(task.workspacePath) : undefined;
             const status = this.launchTask(taskId, effectivePrompt, executionRoot, expertId, modelSelection, round, attachmentIds, task.extraRootsJson ? JSON.parse(task.extraRootsJson) as string[] : [], {
-              guidanceOwner: this.agentOwner(ws),
-              externalOutput: !input && !summonedBot && ws instanceof StdioClient && !this.remotePairingIds.has(ws),
+              guidanceOwner,
               summaryOwner: !input && !summonedBot && !task.botId && !task.groupId && !task.workerId && !task.parentTaskId
                 && !task.untrustedEvent && !attachmentIds.length && !skillIds.length
                 && engineSettings.get().personalization.memoryEnabled ? this.agentOwner(ws) : undefined,
@@ -5556,7 +5606,9 @@ export class DaemonControlHub {
                 }
               : this.buildFollowUpContext(task, prompt, round);
             // 覆盖本轮：删除该轮及之后的事件/对话记录，再用新内容重新执行同一轮。
+            const guidanceOwner = this.agentOwner(ws);
             const edited = daemonDb.editTaskTurn(taskId, round, boundary, {
+              desktopOwner: guidanceOwner,
               prompt: effectivePrompt,
               rawPrompt: prompt,
               disableDocumentOutput: this.remotePairingIds.has(ws),
@@ -5576,7 +5628,7 @@ export class DaemonControlHub {
               previous.modelSelection,
               round,
               attachmentIds,
-              task.extraRootsJson ? JSON.parse(task.extraRootsJson) as string[] : [], { guidanceOwner: this.agentOwner(ws) }
+              task.extraRootsJson ? JSON.parse(task.extraRootsJson) as string[] : [], { guidanceOwner }
             );
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { taskId, round, status } }));
           } else if (method === "worktree.diff") {
@@ -5974,19 +6026,27 @@ export class DaemonControlHub {
     round = 1,
     attachmentIds: string[] = [],
     extraRoots: string[] = [],
-    options?: { bypassQueue?: boolean; collaboratorOwner?: string; guidanceOwner?: string; summaryOwner?: string; externalOutput?: boolean; remember?: { round: number; text: string };
+    options?: { bypassQueue?: boolean; collaboratorOwner?: string; guidanceOwner?: string; summaryOwner?: string; remember?: { round: number; text: string };
       memoryCandidate?: { revision: number; owner: string; projectCreatedAt: number } }
   ): "queued" | "accepted" {
     const controller = new AbortController();
     const trace = new TurnTiming();
-    const workerId = daemonDb.getTask(taskId)?.workerId;
+    const task = daemonDb.getTask(taskId);
+    const workerId = task?.workerId;
+    // Only an ordinary desktop turn can carry local provenance. A saved round alone
+    // cannot grant it to a shared-queue retry, an automated task or another account.
+    const delegationOwner = namedAgentOwner();
+    const collaboratorOwner = options?.collaboratorOwner ?? options?.guidanceOwner;
+    const externalOutput = Boolean(collaboratorOwner === delegationOwner && task && task.round === round &&
+      !task.archivedAt && !task.botId && !task.groupId && !task.workerId && !task.parentTaskId && !task.untrustedEvent &&
+      historySync.canUseTask(task.id, task.createdAt) && daemonDb.getTaskRound(taskId, round)?.desktopOwner === delegationOwner);
     const attemptId = beginAttempt(taskId, round, workerId ? this.workerCurrentInstruction.get(workerId) : undefined,
       options?.guidanceOwner);
     const explicitRevision = options?.remember ? explicitMemoryRevision({ kind: "task", id: taskId }) : undefined;
     const acceptedMemory = options?.remember && explicitRevision !== undefined
       ? { ...options.remember, revision: explicitRevision } : undefined;
-    this.activeTasks.set(taskId, { controller, attemptId, started: false, delegationOwner: namedAgentOwner(), guidanceOwner: options?.guidanceOwner,
-      collaboratorOwner: options?.collaboratorOwner ?? options?.guidanceOwner, externalOutput: options?.externalOutput,
+    this.activeTasks.set(taskId, { controller, attemptId, started: false, delegationOwner, guidanceOwner: options?.guidanceOwner,
+      collaboratorOwner, externalOutput,
       summaryOwner: options?.summaryOwner, remember: acceptedMemory, memoryCandidate: options?.memoryCandidate });
     const bypassQueue = options?.bypassQueue === true;
     const willQueue = !bypassQueue && this.taskSemaphore.available <= 0;
@@ -6629,6 +6689,7 @@ export class DaemonControlHub {
         prompt: effectivePrompt, rawPrompt: next.prompt, turnIntent,
         expertId: next.expertId,
         attachmentIds,
+        desktopOwner: next.context?.desktopOwner,
         disableDocumentOutput: next.context?.disableDocumentOutput,
         modelChoice,
         modelSelection

@@ -1,4 +1,5 @@
 import path from "node:path";
+import type { EngineSettings } from "@myagent/protocol-sdk";
 import { engineSettings } from "../system/settings.js";
 
 type Segment = readonly string[];
@@ -95,6 +96,11 @@ export function isForcedManualApproval(actionType: string): boolean {
   return actionType.startsWith("computer.") || actionType === "plan.review" || actionType === "terminal.complete";
 }
 
+/** Settings resolution has already distinguished legacy presets from custom policies. */
+export function fullAccessAutoApproval({ sandbox, approval }: Pick<EngineSettings, "sandbox" | "approval">): boolean {
+  return sandbox.mode === "full-access" && approval.policy === "local-auto";
+}
+
 const READ_ONLY_WRITE_DENIED = "当前工作区为只读模式，文件写入已阻止。不能通过审批扩大写入权限。";
 
 export function readOnlyWriteDenial(): string | undefined {
@@ -117,7 +123,9 @@ export function decideApproval(params: {
   shellConfined?: boolean;
   externalOutput?: boolean;
 }): ApprovalOutcome {
-  const { approval, sandbox } = engineSettings.get();
+  const settings = engineSettings.get();
+  const { approval, sandbox } = settings;
+  const policy = approval.policy;
   if (sandbox.mode === "read-only" && params.actionType === "fs.writeFile") {
     return { decision: "deny", reason: READ_ONLY_WRITE_DENIED };
   }
@@ -127,26 +135,24 @@ export function decideApproval(params: {
   if (!["pty.execCommand", "fs.writeFile", "mcp.tool", "terminal.input"].includes(params.actionType)) {
     return { decision: "ask", reason: "未知动作，未授权自动运行" };
   }
-  if (params.externalOutput && !(sandbox.mode === "full-access" && approval.policy === "local-auto" &&
+  if (params.externalOutput && !(fullAccessAutoApproval(settings) &&
       params.localOrigin === "file" && params.actionType === "fs.writeFile")) {
     return { decision: "ask", reason: "工作区之外的新建文件需本机单次授权" };
   }
-  if (approval.policy === "always") return { decision: "ask", reason: "审批策略：全部询问" };
-  if (approval.policy === "never") return { decision: "allow", reason: "审批策略：从不询问（保留沙箱限制）", policy: "never" };
+  if (policy === "always") return { decision: "ask", reason: "审批策略：全部询问" };
+  if (policy === "never") return { decision: "allow", reason: "审批策略：从不询问（保留沙箱限制）", policy: "never" };
 
-  if (sandbox.mode === "workspace-write" && approval.policy === "workspace-auto" &&
-      ((params.localOrigin === "file" && params.actionType === "fs.writeFile") ||
-       (params.localOrigin === "shell" && params.actionType === "pty.execCommand" && params.shellConfined))) {
+  const localShell = params.localOrigin === "shell" && params.actionType === "pty.execCommand";
+  const localFile = params.localOrigin === "file" && params.actionType === "fs.writeFile";
+  if (fullAccessAutoApproval(settings) && (localShell || localFile)) {
+    return { decision: "allow", reason: "完全访问：本机终端和文件操作免逐项确认", policy: "local-auto" };
+  }
+  if (policy === "workspace-auto" && sandbox.mode === "workspace-write" &&
+      (localFile || localShell && params.shellConfined)) {
     return { decision: "allow", reason: "工作区预设：在授权边界内执行", policy: "workspace-auto" };
   }
-  if (sandbox.mode === "workspace-write" && approval.policy === "workspace-auto" &&
-      params.actionType === "pty.execCommand" && params.localOrigin === "shell") {
+  if (policy === "workspace-auto" && sandbox.mode === "workspace-write" && localShell) {
     return { decision: "ask", reason: "缺少可核验的系统终端隔离，需要本次人工审批" };
-  }
-  if (sandbox.mode === "full-access" && approval.policy === "local-auto" &&
-      ((params.localOrigin === "shell" && params.actionType === "pty.execCommand") ||
-       (params.localOrigin === "file" && params.actionType === "fs.writeFile"))) {
-    return { decision: "allow", reason: "完全访问预设：本地终端或工作区文件操作免逐项确认", policy: "local-auto" };
   }
 
   switch (params.actionType) {

@@ -8,13 +8,14 @@ import { approvalLabelKey } from "../lib/permission-presets";
 export interface FullAccessConfirmDialogProps {
   open: boolean;
   policy: ApprovalPolicy;
+  resumeCurrentTask?: boolean;
   confirmDisabled?: boolean;
   onCancel: () => void;
   onConfirm: () => void;
 }
 
 /** 切换至「完全访问」权限档位时的风险确认弹窗 */
-export function FullAccessConfirmDialog({ open, policy, confirmDisabled, onCancel, onConfirm }: FullAccessConfirmDialogProps) {
+export function FullAccessConfirmDialog({ open, policy, resumeCurrentTask, confirmDisabled, onCancel, onConfirm }: FullAccessConfirmDialogProps) {
   const { t } = useI18n();
   const titleId = useId();
   const introId = useId();
@@ -62,6 +63,7 @@ export function FullAccessConfirmDialog({ open, policy, confirmDisabled, onCance
         <div className="px-6 pt-3.5 pb-5">
           <p id={introId} className="m-0 text-[13px] leading-[1.65] text-fg-muted">
             {t("composer.permission.fullAccessDialogIntro")}
+            {resumeCurrentTask && <> {t("composer.permission.fullAccessDialogResume")}</>}
           </p>
           <ul className="mt-3 mb-0 space-y-2 rounded-lg bg-amber-bg px-4 py-3 text-[12.5px] leading-[1.6] text-fg">
             <li>• {t("composer.permission.fullAccessDialogRisk1")}</li>

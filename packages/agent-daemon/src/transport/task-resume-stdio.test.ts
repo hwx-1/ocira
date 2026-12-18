@@ -7,21 +7,22 @@ import path from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { expect, test } from "vitest";
+import { TaskInputSchema } from "@myagent/protocol-sdk";
 import { estimateContextTokens } from "../model-pool/context-compaction.js";
 import { windowsTestHome } from "../testing/windows-environment.js";
 
 type Wire = { model: string; stream?: boolean; tools?: { function: { name: string } }[];
   response_format?: unknown; messages: { role: string; content: string }[] };
-type Event = { type: string; taskId?: string; status?: string; actionType?: string; approvalId?: string };
+type Event = { type: string; taskId?: string; status?: string; actionType?: string; approvalId?: string; input?: unknown };
 
-function launch(home: string) {
+function launch(home: string, mode = "auto") {
   const engine = spawn(process.execPath, ["--import", "tsx", "src/index.ts"], {
     cwd: fileURLToPath(new URL("../../", import.meta.url)), stdio: ["pipe", "pipe", "pipe"],
     env: {
       ...windowsTestHome(home), PATH: [path.dirname(process.execPath), process.env.PATH].join(path.delimiter),
       MYAGENT_HOME: home, HOME: home, DAEMON_DB_PATH: path.join(home, "test.db"),
       EXPERTS_DIR: path.join(home, "experts"), TASK_QUEUE_AUTO: "0", BOT_WEBHOOK_ENABLED: "0",
-      SANDBOX_MODE: "workspace-write", MYAGENT_TRANSPORT: "stdio", MYAGENT_ORCHESTRATOR_MODE: "auto",
+      SANDBOX_MODE: "workspace-write", MYAGENT_TRANSPORT: "stdio", MYAGENT_ORCHESTRATOR_MODE: mode,
       GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: os.devNull
     }
   });
@@ -72,6 +73,143 @@ function launch(home: string) {
   }
   return { rpc, wait, chat, cursor: () => events.length, stop: async () => { engine.kill("SIGKILL"); await closed; } };
 }
+
+// Script only the model. The daemon runs the actual permission store, DAG, tools and SQLite audit.
+function permissionModel(model: string, respond: (last: Wire["messages"][number]) =>
+  Promise<{ name: string; arguments: string } | undefined>) {
+  let step = 0;
+  const relay = createServer(async (req, res) => {
+    if (req.url !== "/v1/chat/completions") return void res.end('{"data":[]}');
+    const parts: Buffer[] = [];
+    for await (const chunk of req) parts.push(Buffer.from(chunk));
+    const wire = JSON.parse(Buffer.concat(parts).toString()) as Wire;
+    const last = wire.messages.at(-1)!;
+    const call = await respond(last);
+    const delta = call ? { tool_calls: [{ id: "step-" + ++step + call.name, index: 0, type: "function", function: call }] }
+      : { content: "已核对配置。" };
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    for (const [content, reason] of [[{ role: "assistant" }, null], [delta, null], [{}, call ? "tool_calls" : "stop"]]) {
+      res.write("data: " + JSON.stringify({ id: "s", model, created: 1, object: "chat.completion.chunk",
+        choices: [{ index: 0, delta: content, finish_reason: reason }] }) + "\n\n");
+    }
+    res.end("data: [DONE]\n\n");
+  });
+  const connect = async (app: ReturnType<typeof launch>) => {
+    relay.listen(0, "127.0.0.1");
+    await once(relay, "listening");
+    const baseUrl = "http://127.0.0.1:" + (relay.address() as { port: number }).port + "/v1";
+    await app.rpc("models.createLogicalModel", { id: model, displayName: model, capabilities: ["tool_use", "coding"] });
+    await app.rpc("models.addEndpoint", { logicalModelId: model, providerType: "openai-compatible",
+      baseUrl, actualModelName: model, apiKey: "fixture" });
+  };
+  return { relay, connect };
+}
+
+test.skipIf(process.platform === "win32")("desktop shell runs the legacy preset and only resumes requests from the selected conversation", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ocira-permission-shell-"));
+  const model = "permission-shell";
+  const outputs: string[] = [];
+  const { relay, connect } = permissionModel(model, async last => {
+    if (last.role === "tool") {
+      outputs.push(last.content);
+      return;
+    }
+    return { name: "pty_execCommand", arguments: JSON.stringify({
+      command: "cd . && sed -n 1,2p zh.ts && echo ---- && sed -n 1,2p en.ts", reason: "查看权限文案"
+    }) };
+  });
+  fs.writeFileSync(path.join(home, "settings.json"), JSON.stringify({ sandbox: { mode: "full-access" } }));
+  const app = launch(home, "single");
+  const start = async (name: string) => {
+    const workspace = path.join(home, name);
+    fs.mkdirSync(workspace);
+    fs.writeFileSync(path.join(workspace, "zh.ts"), "first-" + name);
+    fs.writeFileSync(path.join(workspace, "en.ts"), "second-" + name);
+    return (await app.rpc("task.start", { workspace, preferredModelId: model, strict: true,
+      prompt: "运行终端命令检查中英文文案。" })).taskId;
+  };
+  try {
+    await connect(app);
+    const legacy = await start("legacy");
+    const done = await app.wait(legacy, "task.finished");
+    expect(done.status, JSON.stringify({ done, outputs })).toBe("completed");
+    const { events } = await app.rpc("task.events", { taskId: legacy });
+    expect(events.filter(({ event }: { event: Event }) => event.type.startsWith("approval.")))
+      .toEqual([expect.objectContaining({ event: expect.objectContaining({
+        type: "approval.resolved", approved: true, auto: true, resolvedBy: "policy:local-auto"
+      }) })]);
+    expect(outputs[0]).toContain("first-legacy");
+    expect(outputs[0]).toContain("second-legacy");
+
+    await app.rpc("settings.update", { patch: { approval: { policy: "by-risk" } } });
+    const other = await start("other");
+    const blocked = await app.wait(other, "approval.required", "pty.execCommand");
+    const selected = await start("selected");
+    const pending = await app.wait(selected, "approval.required", "pty.execCommand");
+    const patch = { sandbox: { mode: "full-access" }, approval: { policy: "local-auto" } };
+    await app.rpc("settings.update", { patch, resumeTaskId: selected });
+    expect(await app.wait(selected, "approval.resolved")).toMatchObject({
+      approvalId: pending.approvalId, auto: true, approved: true, resolvedBy: "policy:local-auto"
+    });
+    expect((await app.wait(selected, "task.finished")).status).toBe("completed");
+    expect(outputs).toHaveLength(2);
+    expect(outputs[1]).toContain("second-selected");
+    expect(await app.rpc("approval.list", {})).toEqual([expect.objectContaining({ approvalId: blocked.approvalId })]);
+    expect(await app.rpc("approval.resolve", { approvalId: pending.approvalId, approved: true })).toEqual({ resolved: false });
+  } finally {
+    await app.stop();
+    relay.closeAllConnections();
+    relay.close();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+}, 30_000);
+
+test("桌面完全访问可在首轮、回答问题、排队追问、编辑重跑和直接追问读取工作区外文件", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ocira-permission-turns-"));
+  const workspace = path.join(home, "project");
+  fs.mkdirSync(workspace);
+  const filePath = path.join(home, "settings.json");
+  const model = "permission-turns";
+  const replies: string[] = [];
+  let release!: () => void;
+  const hold = new Promise<void>(resolve => { release = resolve; });
+  const { relay, connect } = permissionModel(model, async last => {
+    const read = last.role !== "tool";
+    if (read) await hold;
+    else replies.push(last.content);
+    return read ? { name: "fs_readFile", arguments: JSON.stringify({ filePath }) }
+      : replies.length === 1 ? { name: "user_ask", arguments: JSON.stringify({
+        summary: "输出格式", questions: [{ question: "展示方式？", options: ["表格", "列表"] }]
+      }) } : undefined;
+  });
+  const app = launch(home, "single");
+  try {
+    await connect(app);
+    await app.rpc("settings.update", { patch: { sandbox: { mode: "full-access" }, followUp: { mode: "queue" } } });
+    const { taskId } = await app.rpc("task.start", { workspace, isolation: "local",
+      preferredModelId: model, strict: true, prompt: "查看配置，再询问展示方式。" });
+    const finish = () => app.wait(taskId, "task.finished", undefined, app.cursor());
+    expect(await app.rpc("task.followUp", { taskId, prompt: "再核对设置。" })).toMatchObject({ queued: true });
+    release();
+    const { requestId, round } = TaskInputSchema.parse((await finish()).input);
+    await app.rpc("task.followUp", { taskId, inputReply: { requestId, round, answers: [{ choice: 0 }] } });
+    // The reply drains the queued turn before publishing one terminal receipt.
+    expect((await finish()).status).toBe("completed");
+    expect(replies).toHaveLength(3);
+    await app.rpc("task.editTurn", { taskId, round: 3, prompt: "只读核对设置。" });
+    expect((await finish()).status).toBe("completed");
+    await app.rpc("task.followUp", { taskId, prompt: "最后检查配置。" });
+    expect((await finish()).status).toBe("completed");
+    expect(replies).toHaveLength(5);
+    for (const reply of replies) expect(reply).toContain("full-access");
+  } finally {
+    release();
+    await app.stop();
+    relay.closeAllConnections();
+    relay.close();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+}, 30_000);
 
 test.each([false, true])("桌面 stdio：中断前已真实写入=%s，重启不重放，换到 8K 后规划与执行看到同一份接续事实", async applied => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "ocira-resume-"));

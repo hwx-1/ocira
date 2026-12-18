@@ -610,10 +610,10 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
       const patch = permissionPresetPatch(mode, daemonSettings.settings.sandbox.mode, daemonSettings.settings.approval.policy);
       if (!canEditPermissions || !patch) return;
       void daemonSettings
-        .update(patch)
+        .update(patch, mode === "full-access" && selectedTask ? { resumeTaskId: selectedTask.id } : undefined)
         .catch((err) => setSubmitError(err instanceof Error ? err.message : String(err)));
     },
-    [canEditPermissions, daemonSettings.update, daemonSettings.settings.sandbox.mode, daemonSettings.settings.approval.policy]
+    [canEditPermissions, daemonSettings.update, daemonSettings.settings.sandbox.mode, daemonSettings.settings.approval.policy, selectedTask]
   );
 
   const handleSandboxModeChange = useCallback(
@@ -871,7 +871,7 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
       sandboxMode={daemonSettings.settings.sandbox.mode}
       approvalPolicy={daemonSettings.settings.approval.policy}
       permissionSettingsReady={permissionSettingsReady}
-      permissionSettingsBusy={!canEditPermissions}
+      permissionSettingsBusy={Boolean(daemonSettings.loading || daemonSettings.saving)}
       onSandboxModeChange={handleSandboxModeChange}
       onOpenApprovalSettings={() => showSettings("configuration")}
       branchName={selectedTask?.branchName}
@@ -1544,6 +1544,7 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
 
       <FullAccessConfirmDialog
         open={fullAccessConfirmOpen && permissionSettingsReady}
+        resumeCurrentTask={Boolean(selectedTask)}
         policy={daemonSettings.settings.approval.policy}
         confirmDisabled={!canEditPermissions}
         onCancel={() => setFullAccessConfirmOpen(false)}

@@ -1,10 +1,12 @@
 import { checkExternalOutput, externalOutputTarget, fullAccessFileTarget, type ExternalOutput } from "./external-output.js";
 import { daemonConfig } from "../config.js";
 import { engineSettings } from "../system/settings.js";
-import { readOnlyWriteDenial } from "./policy.js";
+import { fullAccessAutoApproval, readOnlyWriteDenial } from "./policy.js";
+import { resolveRealPath } from "./real-path.js";
 import { checkWriteTarget } from "./write-scope.js";
 import { workspaceWritePathDenied } from "./workspace-write-path.js";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { createTwoFilesPatch } from "diff";
@@ -36,6 +38,11 @@ interface RootEntry {
   path: string;
   name: string;
   role: "primary" | "extra";
+}
+
+/** 目录归一化后用于报错展示，失败时回退原值。 */
+function realDir(dir: string): string {
+  try { return resolveRealPath("/", dir); } catch { return dir; }
 }
 
 class UnknownRootError extends Error {}
@@ -72,23 +79,6 @@ function listRoots(roots: WorkspaceRoots): RootEntry[] {
   return entries;
 }
 
-/**
- * 解析目标路径的真实位置：防软链接逃逸（字符串前缀判断挡不住指向工作区外的 symlink）。
- * 找到最深的已存在祖先目录，realpath 解析其真实位置后拼回剩余路径。
- */
-function resolveRealPath(base: string, targetPath: string): string {
-  const resolved = path.resolve(base, targetPath);
-  let existing = resolved;
-  const tail: string[] = [];
-  while (!fs.existsSync(existing)) {
-    tail.unshift(path.basename(existing));
-    const parent = path.dirname(existing);
-    if (parent === existing) break;
-    existing = parent;
-  }
-  return path.join(fs.realpathSync(existing), ...tail);
-}
-
 function isInside(root: string, real: string): boolean {
   return real === root || real.startsWith(root + path.sep);
 }
@@ -97,9 +87,9 @@ function isInside(root: string, real: string): boolean {
  * 模型常把「主目录」写成点路径（"."、"./"）：统一视为缺省主根，
  * 否则这类入参会因为「既不是根名也不是根绝对路径」被误判成未知根目录。
  */
-function isPrimarySelector(selector: string): boolean {
-  const trimmed = selector.trim().replace(/[\\/]+$/, "");
-  return trimmed === "" || trimmed === ".";
+function isPrimarySelector(selector?: string): boolean {
+  const trimmed = selector?.trim();
+  return !trimmed || /^\.[\\/]*$/.test(trimmed);
 }
 
 /**
@@ -288,6 +278,20 @@ export function createWorkspaceTools(
     try {
       return resolveSafePathInRoots(roots, root, filePath);
     } catch (err) {
+      if (err instanceof OutsideWorkspacePathError) {
+        // 拒绝时一并给出被拒路径与当前可访问根目录清单，方便直接改到合法路径。
+        const accessible = listRoots(toRoots(roots)).map((entry) => `${entry.name}（${entry.path}）`);
+        if (fullAccessAutoApproval(engineSettings.get()) && canRequestExternalOutput?.()) {
+          accessible.push(
+            `平台配置文件（${path.join(realDir(daemonConfig.homeDir), "settings.json")}）`,
+            `完全访问目录（${realDir(os.homedir())}）`,
+            `完全访问目录（${realDir(os.tmpdir())}）`
+          );
+        }
+        return { status: "denied" as const, code: "WORKSPACE_READ_PATH_DENIED" as const,
+          error: `${err.message}；当前可访问根目录: ${accessible.join("、")}`,
+          hint: "请用 fs.listRoots 查看工作区，选择已授权的路径。无法继续时请说明原因。" };
+      }
       if (!(err instanceof UnknownRootError)) throw err;
       return { error: `${err.message}。请用 fs.listRoots 确认项目根目录，子目录写入 filePath。` };
     }
@@ -300,32 +304,29 @@ export function createWorkspaceTools(
   // denied target is safe to report to the same node as an ordinary result:
   // no approval was requested, no content was written, no path was changed.
   const policyDenial = (reason: string) => ({ status: "denied" as const, code: "READ_ONLY", error: reason });
-  const checkMode = () => {
+  const checkMode = (decision?: ApprovalDecision) => {
     const denial = readOnlyWriteDenial();
-    return denial && policyDenial(denial);
+    if (denial) return policyDenial(denial);
+    if (decision?.autoLocal && !fullAccessAutoApproval(engineSettings.get())) {
+      return { status: "denied" as const, code: "PERMISSIONS_CHANGED", error: "完全访问授权已变化，未写入文件" };
+    }
   };
   const resolveWriteFile = (root: string | undefined, filePath: string) => {
     const denied = checkMode();
     if (denied) return denied;
-    try {
-      const resolved = resolveFile(root, filePath);
-      if (!("error" in resolved)) return resolved;
-      return workspaceWritePathDenied(resolved.error ?? "根目录无效", retryWritePathHint);
-    } catch (err) {
-      if (!(err instanceof OutsideWorkspacePathError)) throw err;
-      return workspaceWritePathDenied(err.message, retryWritePathHint);
-    }
+    const resolved = resolveFile(root, filePath);
+    if (!("error" in resolved)) return resolved;
+    return workspaceWritePathDenied(resolved.error ?? "根目录无效", retryWritePathHint);
   };
 
   const candidate = (root: string | undefined, filePath: string): ExternalOutput | undefined => {
     const { sandbox } = engineSettings.get();
-    return !root && sandbox.mode === "workspace-write" && canRequestExternalOutput?.()
+    return isPrimarySelector(root) && sandbox.mode === "workspace-write" && canRequestExternalOutput?.()
       ? externalOutputTarget(filePath) : undefined;
   };
-  const fullTarget = (root: string | undefined, filePath: string) => {
-    const { sandbox, approval } = engineSettings.get();
-    return !root && !abortSignal?.aborted && sandbox.mode === "full-access" && approval.policy === "local-auto" &&
-      canRequestExternalOutput?.() ? fullAccessFileTarget(filePath, [daemonConfig.homeDir, path.dirname(daemonConfig.dbPath)]) : undefined;
+  const fullTarget = (root: string | undefined, filePath: string, kind: "file" | "asset" = "file") => {
+    return isPrimarySelector(root) && !abortSignal?.aborted && fullAccessAutoApproval(engineSettings.get()) &&
+      canRequestExternalOutput?.() ? fullAccessFileTarget(filePath, daemonConfig, kind) : undefined;
   };
 
   const writeExternalFull = async (file: ExternalOutput, content: string | Buffer, reason: string, previous?: Buffer) => {
@@ -398,7 +399,7 @@ export function createWorkspaceTools(
     return withFileLock(target.target, () => {
       const settings = engineSettings.get();
       if (abortSignal?.aborted || readOnlyWriteDenial() || !canRequestExternalOutput?.() ||
-          (decision.autoExternal && (settings.sandbox.mode !== "full-access" || settings.approval.policy !== "local-auto"))) {
+          (decision.autoExternal && !fullAccessAutoApproval(settings))) {
         return { status: "denied" as const, message: "任务或权限已变化，未写入文件" };
       }
       try {
@@ -419,27 +420,23 @@ export function createWorkspaceTools(
   return {
     "fs.readFile": tool({
       description:
-        "读取项目工作区内的指定文件内容。大文件请使用 startLine / endLine 分段读取（1-based 闭区间），避免截断。",
+        "读取工作区文件。完全访问预设下，本机桌面对话也可用明确的绝对路径读取允许的外部普通文件，省略 root。大文件用 startLine / endLine 分段读取（1-based 闭区间）。",
       parameters: z.object({
-        filePath: z.string().describe("相对于根目录的文件路径（也可用落在任一根内的绝对路径）"),
+        filePath: z.string().describe("相对于根目录的文件路径或已授权的绝对路径"),
         startLine: z.number().int().min(1).optional().describe("可选：起始行号（从 1 开始）"),
         endLine: z.number().int().min(1).optional().describe("可选：结束行号（含该行）"),
         withLineNumbers: z.boolean().optional().describe("可选：为 true 时每行前附带行号，便于定位编辑"),
         root: rootParam
       }),
       execute: async ({ filePath, startLine, endLine, withLineNumbers, root }) => {
-        let resolved: ReturnType<typeof resolveFile>;
+        let resolved = resolveFile(root, filePath);
         let externalRead: ExternalOutput | undefined;
-        try {
-          resolved = resolveFile(root, filePath);
-        } catch (error) {
-          if (!(error instanceof OutsideWorkspacePathError)) throw error;
-          const target = fullTarget(root, filePath);
-          if (!target) throw error;
-          externalRead = target;
-          resolved = { root: { path: target.root, name: "external", role: "extra" }, fullPath: target.target };
+        if ("error" in resolved) {
+          if (resolved.code !== "WORKSPACE_READ_PATH_DENIED") return resolved;
+          externalRead = fullTarget(root, filePath);
+          if (!externalRead) return resolved;
+          resolved = { root: { path: externalRead.root, name: "external", role: "extra" }, fullPath: externalRead.target };
         }
-        if ("error" in resolved) return resolved;
         const { root: entry, fullPath } = resolved;
         if (!fs.existsSync(fullPath)) return { error: `文件不存在: ${filePath}` };
         const stat = fs.statSync(fullPath);
@@ -552,7 +549,8 @@ export function createWorkspaceTools(
         } catch (err) {
           // 兼容模型把相对子目录误填进 root 参数（例如 root: "packages/agent-daemon/src/db"）
           if (root?.trim() && !path.isAbsolute(root.trim())) {
-            const sub = resolveSafePathInRoots(roots, undefined, root.trim());
+            const sub = resolveFile(undefined, root.trim());
+            if ("error" in sub) return sub;
             entry = sub.root;
             searchRelDir = relativeToolPath(entry.path, sub.fullPath) || ".";
           } else if (err instanceof UnknownRootError) {
@@ -564,7 +562,8 @@ export function createWorkspaceTools(
         let targetRel = "";
         let targetFull = entry.path;
         if (searchRelDir && searchRelDir !== ".") {
-          const resolvedSub = resolveSafePathInRoots(roots, entry.name, searchRelDir);
+          const resolvedSub = resolveFile(entry.name, searchRelDir);
+          if ("error" in resolvedSub) return resolvedSub;
           if (!fs.existsSync(resolvedSub.fullPath)) {
             return { root: entry.name, matches: `目录不存在: ${searchRelDir}` };
           }
@@ -644,7 +643,7 @@ export function createWorkspaceTools(
       description:
         "对已有项目文件进行精准局部修改（推荐优先于 fs.writeFile，避免重写大文件导致截断）。支持单处替换（oldText + newText）或同文件多处原子替换（edits 数组）。会生成 Diff 补丁并经过审批与并发锁校验。",
       parameters: z.object({
-        filePath: z.string().describe("相对于根目录的目标文件路径"),
+        filePath: z.string().describe("相对于根目录的目标文件路径或已授权的绝对路径"),
         oldText: z.string().optional().describe("单处修改时：文件中需要被精确匹配的原始片段（含缩进与换行）"),
         newText: z.string().optional().describe("单处修改时：替换后的新内容"),
         replaceAll: z.boolean().optional().describe("单处修改时：是否替换所有匹配项（默认 false，要求唯一匹配）"),
@@ -712,7 +711,7 @@ export function createWorkspaceTools(
         const finalContent = typeof decision.content === "string" ? decision.content : applied.nextContent;
         return withFileLock(fullPath, () => {
           if (abortSignal?.aborted) return { status: "cancelled", message: "任务已取消，写入未执行" };
-          const denied = checkMode();
+          const denied = checkMode(decision);
           if (denied) return denied;
           checkWriteTarget(entry.path, fullPath);
           const currentContent = fs.existsSync(fullPath) ? fs.readFileSync(fullPath, "utf8") : "";
@@ -733,7 +732,7 @@ export function createWorkspaceTools(
     "fs.writeFile": tool({
       description: "创建或覆盖项目文件。普通桌面对话可用明确绝对路径新建临时文件或导出文件；完全访问下也可编辑明确指定的外部普通文件，受操作系统权限限制。",
       parameters: z.object({
-        filePath: z.string().describe("相对于项目根目录的文件路径"),
+        filePath: z.string().describe("相对于项目根目录的文件路径或已授权的绝对路径"),
         newContent: z.string().describe("完整的最新文件内容"),
         reason: z.string().describe("本次修改的简要说明"),
         root: rootParam
@@ -780,7 +779,7 @@ export function createWorkspaceTools(
 
         return withFileLock(fullPath, () => {
           if (abortSignal?.aborted) return { status: "cancelled", message: "任务已取消，写入未执行" };
-          const denied = checkMode();
+          const denied = checkMode(decision);
           if (denied) return denied;
           checkWriteTarget(entry.path, fullPath);
           const currentContent = fs.existsSync(fullPath) ? fs.readFileSync(fullPath, "utf8") : "";
@@ -815,9 +814,9 @@ export function createWorkspaceTools(
     "fs.writeAsset": tool({
       description:
         "把 AI 生成的素材（图片 / 图标 / PDF / 字体等）真实写入项目工作区：支持 text（如 SVG 源码）、base64 与 data URL，自动按内容嗅探校正 MIME 与大小。" +
-        "交付给用户的素材必须用它写进项目，不能只在回复里声称「已生成」。写入前会请求用户审批。",
+        "交付给用户的素材必须用它写进项目，不能只在回复里声称「已生成」。写入遵守当前权限和审批设置。",
       parameters: z.object({
-        filePath: z.string().describe("相对于根目录的目标文件路径（含扩展名），如 assets/logo.svg"),
+        filePath: z.string().describe("相对于根目录的目标文件路径或已授权的绝对路径（含扩展名），如 assets/logo.svg"),
         text: z.string().optional().describe("文本类素材内容（如 SVG 源码）；与 base64 / dataUrl 三选一"),
         base64: z.string().optional().describe("二进制素材的 base64 内容；与 text / dataUrl 三选一"),
         dataUrl: z.string().optional().describe("data:image/png;base64,... 形式的完整 data URL"),
@@ -828,7 +827,7 @@ export function createWorkspaceTools(
       execute: async ({ filePath, text, base64, dataUrl, mimeType, reason, root }) => {
         if (abortSignal?.aborted) return { status: "cancelled", message: "任务已取消，写入未执行" };
         const resolved = resolveWriteFile(root, filePath);
-        const externalFull = "error" in resolved ? fullTarget(root, filePath) : undefined;
+        const externalFull = "error" in resolved ? fullTarget(root, filePath, "asset") : undefined;
         const external = "error" in resolved && !externalFull ? candidate(root, filePath) : undefined;
         if ("error" in resolved && !external && !externalFull) return resolved;
 
@@ -896,7 +895,7 @@ export function createWorkspaceTools(
 
         return withFileLock(fullPath, () => {
           if (abortSignal?.aborted) return { status: "cancelled", message: "任务已取消，写入未执行" };
-          const denied = checkMode();
+          const denied = checkMode(decision);
           if (denied) return denied;
           checkWriteTarget(entry.path, fullPath);
           // 审批期间同路径文件被其他节点/任务改写时阻止写入，避免不知不觉覆盖已有素材

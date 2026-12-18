@@ -23,10 +23,12 @@ export function ExecutionPermissions({ mode, approval, ready, disabled, roots, f
   const trigger = useRef<HTMLButtonElement>(null);
   const keepFocus = useRef(false);
   const [open, setOpen] = useState(false);
-  const label = ready ? t(`general.permission.${permissionPresets.find(([value]) => value === mode)?.[1] ?? "workspaceWrite"}`)
-    : t("composer.permission.unavailable");
-  const policy = t(approvalLabelKey[approval]);
   const selected = activePermissionPreset(mode, approval);
+  const customShell = mode === "full-access" && !selected;
+  const label = !ready ? t("composer.permission.unavailable")
+    : customShell ? t("composer.permission.customShell")
+    : t(`general.permission.${permissionPresets.find(([value]) => value === mode)?.[1] ?? "workspaceWrite"}`);
+  const policy = t(approvalLabelKey[approval]);
   const labelText = ready && !selected ? t("composer.permission.custom", { mode: label, policy }) : label;
   useEffect(() => {
     if (!ready) setOpen(false);
@@ -65,6 +67,9 @@ export function ExecutionPermissions({ mode, approval, ready, disabled, roots, f
           <div className="px-2 pt-1 pb-2">
             <h3 className="m-0 text-[13px] font-semibold text-fg">{t("composer.permissionTitle")}</h3>
             <p className="m-0 mt-0.5 text-[11px] leading-relaxed text-fg-muted">{t("composer.permissionHint")}</p>
+            {customShell && <p className="m-0 mt-1 text-[11px] leading-relaxed text-amber">
+              {t("composer.permission.customShellHint", { policy })}
+            </p>}
           </div>
           <div role="group" aria-label={t("general.mode")}>
             {permissionPresets.map(([value, key]) => (

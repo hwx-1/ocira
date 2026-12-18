@@ -27,11 +27,19 @@ describe("engine settings persistence", () => {
     expect(fs.existsSync(file)).toBe(false);
   });
 
-  it("saves the full-access preset together without migrating older settings", () => {
+  it("resolves legacy full access without changing the file or overriding explicit approval rules", () => {
     const file = path.join(home, "permission-preset.json");
     const store = new Store(file);
     store.update({ sandbox: { mode: "full-access" }, approval: { allowedWritePaths: ["docs/"] } });
-    expect(new Store(file).get().approval.policy).toBe("by-risk");
+    expect(new Store(file).get().approval.policy).toBe("local-auto");
+    expect(store.export().overrides.approval).toEqual({ allowedWritePaths: ["docs/"] });
+    for (const policy of ["by-risk", "always", "never"]) {
+      store.update({ approval: { policy } });
+      expect(new Store(file).get().approval.policy).toBe(policy);
+    }
+    store.update({ approval: { policy: null } });
+    expect(store.get().approval.policy).toBe("local-auto");
+    expect(store.update({ sandbox: { mode: "read-only" } }).approval.policy).toBe("by-risk");
     store.update({ sandbox: { mode: "full-access" }, approval: { policy: "local-auto" } });
     const reopened = new Store(file);
     expect(reopened.get()).toMatchObject({

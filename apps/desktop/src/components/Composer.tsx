@@ -259,6 +259,7 @@ export function Composer(props: ComposerProps) {
   const canQueue = mode === "followUp" && Boolean(running) && Boolean(queueWhileRunning);
   const canSend =
     !disabled &&
+    !permissionSettingsBusy &&
     !submitting &&
     !attaching &&
     !modelIssue &&

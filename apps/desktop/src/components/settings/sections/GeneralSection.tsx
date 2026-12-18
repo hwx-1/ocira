@@ -60,6 +60,7 @@ export function GeneralSection() {
   const { daemon, prefs, updatePrefs, connected, onNavigate } = useSettings();
   const sandbox = daemon.settings.sandbox;
   const policy = daemon.settings.approval.policy;
+  const permissionPreset = activePermissionPreset(sandbox.mode, policy);
   const execution = daemon.settings.execution;
   const wakeSupported = typeof navigator !== "undefined" && /Macintosh|Linux/.test(navigator.userAgent);
   const modifier = formatKeys("Mod");
@@ -99,12 +100,15 @@ export function GeneralSection() {
       <Card title={t("general.permission")}>
         <Row label={t("general.mode")} desc={t("general.modeDesc")}>
           <Segmented<SandboxMode | "">
-            value={activePermissionPreset(sandbox.mode, policy)}
+            value={permissionPreset}
             disabled={write.blocked}
             options={permissionPresets.map(([value, key]) => [value, t(`general.permission.${key}`)])}
             onChange={(mode) => { if (mode) setSandboxMode(mode); }}
           />
         </Row>
+        {sandbox.mode === "full-access" && !permissionPreset && (
+          <Note tone="warn">{t("composer.permission.customShellHint", { policy: t(approvalLabelKey[policy]) })}</Note>
+        )}
         <FullAccessConfirmDialog open={armedFullAccess && connected} policy={daemon.settings.approval.policy}
           confirmDisabled={write.blocked} onCancel={() => setArmedFullAccess(false)}
           onConfirm={() => {

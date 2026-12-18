@@ -14,22 +14,25 @@ export const approvalLabelKey: Record<ApprovalPolicy, string> = {
   never: "configuration.policy.never"
 };
 
-/** The conservative presets preserve user rules. Leaving the full-access
- * preset removes its approval exception in the same settings transaction. */
+/** Match the engine's resolved pair. Older engines may still report by-risk
+ * with an unrestricted shell. Only an explicit preset selection changes it. */
+export function activePermissionPreset(mode: SandboxMode, policy: ApprovalPolicy): SandboxMode | "" {
+  if (mode === "full-access") return policy === "local-auto" ? mode : "";
+  if (mode === "workspace-write") return policy === "workspace-auto" ? mode : "";
+  return policy === "local-auto" || policy === "workspace-auto" ? "" : mode;
+}
+
+/** Write both parts of automatic presets together. Read-only revokes either
+ * automatic policy and preserves separately selected approval settings. */
 export function permissionPresetPatch(
   preset: SandboxMode,
   mode: SandboxMode,
   policy: ApprovalPolicy
 ): EngineSettingsOverrides | undefined {
-  const nextPolicy = preset === "full-access" ? "local-auto"
-    : preset === "workspace-write" ? "workspace-auto"
-    : policy === "local-auto" || policy === "workspace-auto" ? "by-risk" : policy;
-  if (mode === preset && policy === nextPolicy) return undefined;
-  return { sandbox: { mode: preset }, ...(nextPolicy !== policy && { approval: { policy: nextPolicy } }) };
-}
-
-export function activePermissionPreset(mode: SandboxMode, policy: ApprovalPolicy): SandboxMode | "" {
-  if (mode === "full-access") return policy === "local-auto" ? mode : "";
-  if (mode === "workspace-write") return policy === "workspace-auto" ? mode : "";
-  return policy === "local-auto" || policy === "workspace-auto" ? "" : mode;
+  if (activePermissionPreset(mode, policy) === preset) return;
+  const sandbox = { mode: preset };
+  if (preset === "full-access") return { sandbox, approval: { policy: "local-auto" } };
+  if (preset === "workspace-write") return { sandbox, approval: { policy: "workspace-auto" } };
+  if (policy === "local-auto" || policy === "workspace-auto") return { sandbox, approval: { policy: "by-risk" } };
+  return { sandbox };
 }

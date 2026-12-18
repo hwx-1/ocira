@@ -17,32 +17,49 @@ try {
   await page.route("**/*", route => route.request().url().startsWith(origin + "/") ? route.continue() : route.abort());
   await page.goto(origin + "/mock.html?legacyPermissions=1");
   await page.getByText("梳理项目结构并生成 README", { exact: true }).first().click();
+  const trigger = page.locator("[data-execution-permissions]");
+  const menu = page.getByRole("dialog", { name: "执行权限", exact: true });
+  const settings = page.locator("[data-settings-shell]");
+  const fullMode = menu.getByRole("button", { name: /^完全访问/ });
+  // A sandbox-only legacy setting resolves to the preset. Once an engine
+  // explicitly reports by-risk the UI must show the custom policy instead.
+  await trigger.getByText("完全访问", { exact: true }).waitFor();
+  await trigger.click();
+  assert.equal(await fullMode.getAttribute("aria-pressed"), "true");
+  await menu.getByRole("button", { name: /^审批：本地操作免逐项确认/ }).click();
+  await settings.getByRole("button", { name: "按风险", exact: true }).click();
+  await settings.getByText(/当前使用自定义权限/).waitFor();
+  await page.keyboard.press("Escape");
+  await settings.waitFor({ state: "detached" });
   await page.evaluate(async () => {
     const { daemonRpc } = await import("/src/lib/daemon-rpc.ts");
     const request = daemonRpc.request.bind(daemonRpc);
-    window.permissionsFixture = { changes: [], get: () => daemonRpc.request("settings.get", {}) };
-    daemonRpc.request = (method, params) => {
-      if (method === "settings.update") window.permissionsFixture.changes.push(params.patch);
+    const fixture = window.permissionsFixture = { changes: [], resumes: [], submissions: [], get: () => daemonRpc.request("settings.get", {}) };
+    daemonRpc.request = async (method, params) => {
+      if (method === "settings.update") {
+        fixture.changes.push(params.patch);
+        if (params.resumeTaskId) fixture.resumes.push(params.resumeTaskId);
+        if (fixture.changes.length === 1) await new Promise(resolve => { fixture.release = resolve; });
+      }
+      if (method === "task.start" || method === "task.followUp") fixture.submissions.push(method);
       return request(method, params);
     };
   });
 
-  const trigger = page.locator("[data-execution-permissions]");
-  const menu = page.getByRole("dialog", { name: "执行权限", exact: true });
   const dialog = page.getByRole("dialog", { name: /确认开启全局/ });
-  const fullMode = menu.getByRole("button", { name: /^完全访问/ });
   const mode = async () => (await page.evaluate(() => window.permissionsFixture.get())).settings.sandbox.mode;
   const policy = async () => (await page.evaluate(() => window.permissionsFixture.get())).settings.approval.policy;
   const changes = () => page.evaluate(() => window.permissionsFixture.changes);
   const focused = locator => locator.evaluate(element => document.activeElement === element);
 
-  await trigger.getByText("完全访问 · 按风险", { exact: true }).waitFor();
+  await trigger.getByText("自定义（无终端沙箱） · 按风险", { exact: true }).waitFor();
   await trigger.focus();
   await page.keyboard.press("Enter");
   await menu.getByText("任务可使用的项目目录", { exact: true }).waitFor();
   await menu.getByText("/Users/dev/projects/fitness-tracker", { exact: true }).waitFor();
   assert.match(await menu.textContent(), /边界外新建文件需确认/);
   assert.match(await menu.textContent(), /Linux.*Windows/);
+  assert.equal(await fullMode.getAttribute("aria-pressed"), "false");
   await fullMode.click();
   await dialog.waitFor();
   const cancel = dialog.getByRole("button", { name: "取消", exact: true });
@@ -50,6 +67,8 @@ try {
   assert.match(await dialog.textContent(), /各项任务/);
   assert.match(await dialog.textContent(), /将当前「按风险」切换为「本地操作免逐项确认」/);
   assert.match(await dialog.textContent(), /有外部副作用的 MCP/);
+  assert.match(await dialog.textContent(), /本对话中正在等待审批/);
+  assert.match(await dialog.textContent(), /settings\.json/);
   assert.deepEqual(await changes(), []);
   await page.keyboard.press("Escape");
   await dialog.waitFor({ state: "detached" });
@@ -59,7 +78,18 @@ try {
   await trigger.click();
   await fullMode.click();
   await dialog.getByRole("button", { name: "开启完全访问", exact: true }).click();
+  await page.waitForFunction(() => Boolean(window.permissionsFixture.release));
+  const prompt = page.getByRole("textbox", { name: /^继续任务/ });
+  const send = page.getByRole("button", { name: "续跑任务", exact: true });
+  await prompt.fill("测试权限写入期间的追问");
+  assert(await send.isDisabled());
+  await prompt.press("Enter");
+  assert.deepEqual(await page.evaluate(() => window.permissionsFixture.submissions), []);
+  await page.evaluate(() => window.permissionsFixture.release());
   await trigger.getByText("完全访问", { exact: true }).waitFor();
+  await send.and(page.locator(":enabled")).waitFor();
+  assert.equal(await prompt.inputValue(), "测试权限写入期间的追问");
+  await prompt.fill("");
   assert.equal(await mode(), "full-access");
   assert.equal(await policy(), "local-auto");
   const fullPatch = { sandbox: { mode: "full-access" }, approval: { policy: "local-auto" } };
@@ -67,7 +97,6 @@ try {
 
   await trigger.click();
   await menu.getByRole("button", { name: /^审批：本地操作免逐项确认/ }).click();
-  const settings = page.locator("[data-settings-shell]");
   await settings.locator('[data-settings-route="configuration"][aria-current="page"]').waitFor();
   await settings.getByText("高级审批例外", { exact: true }).click();
   assert(await settings.getByLabel("免审命令前缀", { exact: true }).isEnabled());
@@ -81,11 +110,13 @@ try {
   assert.deepEqual(await changes(), [fullPatch, { approval: { policy: "always" } }]);
   await settings.getByRole("button", { name: "管理权限预设" }).click();
   await settings.locator('[data-settings-route="general"][aria-current="page"]').waitFor();
+  await settings.getByText(/当前使用自定义权限/).waitFor();
   await settings.getByRole("button", { name: "工作区可写", exact: true }).click();
   await settings.getByRole("button", { name: "工作区可写", exact: true }).and(settings.locator('[aria-pressed="true"]')).waitFor();
   await settings.getByRole("button", { name: "完全访问", exact: true }).click();
   await dialog.waitFor();
   assert.match(await dialog.textContent(), /将当前「工作区内自动」切换为「本地操作免逐项确认」/);
+  assert.doesNotMatch(await dialog.textContent(), /本对话中正在等待审批/);
   assert(await focused(cancel));
   await cancel.click();
   assert.equal(await mode(), "workspace-write");
@@ -98,6 +129,7 @@ try {
   await settings.getByRole("button", { name: "工作区可写", exact: true }).and(settings.locator('[aria-pressed="true"]')).waitFor();
   assert.equal(await policy(), "workspace-auto");
   assert.deepEqual((await changes()).slice(-2), [fullPatch, { sandbox: { mode: "workspace-write" }, approval: { policy: "workspace-auto" } }]);
+  assert.deepEqual(await page.evaluate(() => window.permissionsFixture.resumes), ["task_done01"]);
   await settings.getByRole("button", { name: "工作区内自动", exact: true }).click();
   await settings.locator('[data-settings-route="configuration"][aria-current="page"]').waitFor();
   await settings.getByRole("button", { name: "按风险", exact: true }).click();
