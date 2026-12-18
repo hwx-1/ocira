@@ -207,7 +207,7 @@ import { canReadThreadMemory, explicitMemoryRevision, readThreadMemoryPolicy, up
 import { transcribeAudio, voiceChannelStatus } from "../system/voice.js";
 import { runHooks } from "../system/hooks.js";
 import { runProjectEnv } from "../system/project-env.js";
-import { decideApproval, isForcedManualApproval } from "../sandbox/policy.js";
+import { decideApproval } from "../sandbox/policy.js";
 import {
   captureRemoteScreenFrameAsync,
   createComputerUseTools,
@@ -516,6 +516,7 @@ export class DaemonControlHub {
     memoryCandidate?: { revision: number; owner: string; projectCreatedAt: number };
     summaryOwner?: string;
     delegationOwner: string;
+    collaboratorOwner?: string;
     delegation?: EphemeralAgentSwarm;
     transcript?: { content: string; toolSummary?: string };
     reported?: "completed" | "waiting_input" | "failed";
@@ -589,6 +590,7 @@ export class DaemonControlHub {
           taskId: request.taskId,
           riskLevel: request.riskLevel ?? (request.readOnly ? "medium" : "high"),
           actionType: "mcp.tool",
+          readOnlyMcp: request.readOnly === true,
           summary: `MCP 工具请求：${request.serverName}/${request.toolName}`,
           payload: { filePath: `mcp://${request.serverName}/${request.toolName}`, args: request.args, pluginId: request.pluginId }
         });
@@ -605,6 +607,7 @@ export class DaemonControlHub {
           taskId: String(request.params.taskId),
           riskLevel: request.permission === "computer.use" ? "high" : "medium",
           actionType: request.permission === "computer.use" ? "terminal.input" : "mcp.tool",
+          requireHuman: request.permission === "computer.use",
           summary: `插件能力请求：${request.pluginId}/${request.permission}`,
           payload: { pluginId: request.pluginId, permission: request.permission, ...request.params }
         });
@@ -733,6 +736,13 @@ export class DaemonControlHub {
         return this.projectGuidance.sources(owner, task.workspacePath, () =>
           this.activeTasks.get(taskId)?.guidanceOwner === owner && owner === namedAgentOwner()
           && historySync.canUseTask(task.id, task.createdAt), task);
+      },
+      getCollaboratorOwner: (taskId, signal) => {
+        const active = this.activeTasks.get(taskId);
+        const owner = active?.collaboratorOwner;
+        const task = owner && daemonDb.getTask(taskId);
+        return task && active?.controller.signal === signal && owner === namedAgentOwner() && historySync.canUseTask(taskId, task.createdAt)
+          ? owner : undefined;
       },
       getDelegationAttempt: (taskId, signal) => {
         const active = this.activeTasks.get(taskId);
@@ -2392,7 +2402,9 @@ export class DaemonControlHub {
     riskLevel: "medium" | "high";
     actionType: "pty.execCommand" | "fs.writeFile" | "terminal.input" | "terminal.complete" | "plan.review" | "mcp.tool" | "computer.session" | ComputerActionType;
     summary: string;
-    payload: { command?: string; filePath?: string; unifiedDiff?: string; [key: string]: unknown };
+    payload: { command?: string; filePath?: string; policyPath?: string; unifiedDiff?: string; [key: string]: unknown };
+    readOnlyMcp?: boolean;
+    requireHuman?: boolean;
   }, signal?: AbortSignal): Promise<ApprovalDecision> {
     if (signal?.aborted) return Promise.resolve({ approved: false });
     const approvalId = params.approvalId ?? `app_${randomUUID().slice(0, 8)}`;
@@ -2405,37 +2417,28 @@ export class DaemonControlHub {
       payload: params.payload
     });
 
-    // 电脑操控、计划审查与外部触发的自动 Bot 任务一律强制人工确认。
     const task = daemonDb.getTask(params.taskId);
-    const forced =
-      isForcedManualApproval(params.actionType) ||
-      // 仅标记 requirePlanApproval 的 Bot 任务强制人工；选择 policy 时沿用全局策略。
-      botRequiresManualApproval(task);
-    // 审批策略（设置页「构成」）：自动放行也要落审计并广播结论，客户端不弹审批卡片
-    const outcome = forced
-      ? { decision: "ask" as const, reason: "该操作或自动任务要求人工审批" }
-      : decideApproval({
-          actionType: params.actionType as "pty.execCommand" | "fs.writeFile" | "terminal.input" | "mcp.tool",
-          riskLevel: params.riskLevel,
-          command: params.payload.command,
-          filePath: params.payload.filePath
-        });
-    if (outcome.decision === "allow") {
-      const currentSettings = engineSettings.get();
-      const resolvedBy =
-        currentSettings.approval.policy === "by-risk" && currentSettings.sandbox.mode === "full-access"
-          ? "sandbox:full-access"
-          : `policy:${currentSettings.approval.policy}`;
+    const outcome = decideApproval({
+      actionType: params.actionType,
+      command: params.payload.command,
+      filePath: params.payload.policyPath,
+      readOnlyMcp: params.readOnlyMcp,
+      requireHuman: params.requireHuman || botRequiresManualApproval(task)
+    });
+    // Hard policy denials are never sent as actionable approval cards.
+    if (outcome.decision !== "ask") {
+      const approved = outcome.decision === "allow";
+      const resolvedBy = approved ? `policy:${engineSettings.get().approval.policy}` : "policy:denied";
       const { stored, update } = recordApprovalChange(params.taskId, [{
         type: "approval.resolved", approvalId, taskId: params.taskId,
-        approved: true, auto: true, reason: outcome.reason
+        approved, auto: true, reason: outcome.reason
       }], () => {
         create();
-        daemonDb.resolveApproval(approvalId, true, resolvedBy);
+        daemonDb.resolveApproval(approvalId, approved, resolvedBy);
       });
       for (const { event, seq } of stored) this.broadcast(event, seq);
       if (update) this.emit(update);
-      return Promise.resolve({ approved: true });
+      return Promise.resolve(approved ? { approved: true } : { approved: false, feedback: outcome.reason, blockedByPolicy: true });
     }
 
     const events: Record<string, unknown>[] = [{ ...params, type: "approval.required", approvalId }];
@@ -4678,6 +4681,7 @@ export class DaemonControlHub {
             const previousMemoryOwner = namedAgentOwner();
             cloudSession.set(String(params.cloudUrl ?? ""), params.session ?? null);
             if (previousMemoryOwner !== namedAgentOwner()) {
+              this.orchestrator.clearCollaborators();
               for (const active of this.activeTasks.values()) {
                 if (active.delegationOwner === previousMemoryOwner) active.delegation?.revokeSteering();
               }
@@ -5251,7 +5255,7 @@ export class DaemonControlHub {
               });
             }
             const status = this.launchTask(taskId, effectivePrompt, worktree?.worktreePath ?? workspace, expertId, modelSelection, 1, attachmentIds, extraRoots, {
-              guidanceOwner: project ? this.agentOwner(ws) : undefined,
+              collaboratorOwner: this.agentOwner(ws), guidanceOwner: project ? this.agentOwner(ws) : undefined,
               summaryOwner: project && !extraRoots.length && !attachmentIds.length && !summonedBot && !skillIds.length
                 && engineSettings.get().personalization.memoryEnabled ? this.agentOwner(ws) : undefined,
               remember: ws instanceof StdioClient && !this.remotePairingIds.has(ws) && typeof params.workspace === "string"
@@ -5464,6 +5468,7 @@ export class DaemonControlHub {
               modelChoice: previous.modelChoice,
               modelSelection: previous.modelSelection
             });
+            this.orchestrator.clearCollaborators(taskId);
             for (const { event, seq } of edited) this.broadcast(event, seq);
             const status = this.launchTask(
               taskId,
@@ -5871,7 +5876,7 @@ export class DaemonControlHub {
     round = 1,
     attachmentIds: string[] = [],
     extraRoots: string[] = [],
-    options?: { bypassQueue?: boolean; guidanceOwner?: string; summaryOwner?: string; remember?: { round: number; text: string };
+    options?: { bypassQueue?: boolean; collaboratorOwner?: string; guidanceOwner?: string; summaryOwner?: string; remember?: { round: number; text: string };
       memoryCandidate?: { revision: number; owner: string; projectCreatedAt: number } }
   ): "queued" | "accepted" {
     const controller = new AbortController();
@@ -5883,6 +5888,7 @@ export class DaemonControlHub {
     const acceptedMemory = options?.remember && explicitRevision !== undefined
       ? { ...options.remember, revision: explicitRevision } : undefined;
     this.activeTasks.set(taskId, { controller, attemptId, started: false, delegationOwner: namedAgentOwner(), guidanceOwner: options?.guidanceOwner,
+      collaboratorOwner: options?.collaboratorOwner ?? options?.guidanceOwner,
       summaryOwner: options?.summaryOwner, remember: acceptedMemory, memoryCandidate: options?.memoryCandidate });
     const bypassQueue = options?.bypassQueue === true;
     const willQueue = !bypassQueue && this.taskSemaphore.available <= 0;

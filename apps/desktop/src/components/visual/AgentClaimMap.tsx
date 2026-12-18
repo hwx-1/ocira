@@ -1,7 +1,7 @@
 import React, { useId, useState } from "react";
 import {
   Bot, CheckCircle2, ChevronRight, Circle, CircleAlert, CircleX, Clock3, GitFork, Hand,
-  Network, PauseCircle, PlayCircle, ShieldAlert
+  ListTree, Network, PauseCircle, PlayCircle, ShieldAlert
 } from "lucide-react";
 import { buildClaimForest, type ClaimBranch, type ClaimHub, type ClaimOptions } from "./claim-forest";
 import "./agent-claim-map.css";
@@ -80,15 +80,17 @@ function Branch({ branch, first, onSelectNode, selectedNodeId }: Pick<ClaimMapPr
   const live = branch.state === "running";
   const [stateLabel, Icon] = STATUS[branch.state];
   const clickable = Boolean(branch.task || (branch.nodeId && onSelectNode));
+  const headline = branch.step ? branch.title : branch.agent;
+  const caption = branch.step ? `计划步骤 ${branch.step} · ${branch.agent}` : branch.title;
   const body = <>
     <span className="oc-claim-who">
-      {branch.role === "lead" ? <GitFork size={13} aria-label="子主控" /> : <Bot size={13} aria-hidden />}
-      <b title={branch.agent}>{branch.agent}</b>
+      {branch.step ? <ListTree size={13} aria-label="计划步骤" /> : branch.role === "lead" ? <GitFork size={13} aria-label="子主控" /> : <Bot size={13} aria-hidden />}
+      <b title={headline}>{headline}</b>
       <span className="oc-claim-state"><Icon size={12} aria-hidden />{stateLabel}</span>
       {branch.percent !== undefined && <span className="oc-claim-percent">{branch.percent}%</span>}
       {clickable && <ChevronRight className="oc-claim-chevron" size={12} aria-hidden />}
     </span>
-    <span className="oc-claim-title" title={branch.title}>{branch.title}</span>
+    <span className="oc-claim-title" title={caption}>{caption}</span>
     {branch.note && stateLabel !== branch.note && (
       <span className="oc-claim-output" title={branch.note}>
         <span key={live ? branch.note : undefined}>{branch.note}</span>

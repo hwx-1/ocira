@@ -108,6 +108,26 @@ describe("Agent claim map", () => {
     expect(output).not.toContain("%");
   });
 
+  it("labels DAG work as numbered steps rather than manufacturing agents from the repeated role", () => {
+    const detail = replay({ type: "dag.plan_created", plan: { goalSummary: "分析", nodes: ["检查导航", "检查配色"].map((title, i) =>
+      ({ id: "step_" + i, title, expertId: "general-assistant", dependsOn: [], instruction: "" })) } });
+    const output = renderToStaticMarkup(<AgentClaimMap task={task} detail={detail}
+      overview={buildTaskVisualOverview(detail, [], task.status)} />);
+    expect(output).toContain('<b title="检查导航">检查导航</b>');
+    expect(output).toContain("计划步骤 1 · 通用助手");
+    expect(output).toContain("计划步骤 2 · 通用助手");
+    expect(output).not.toContain("general-assistant");
+  });
+  it("distinguishes historical equal names while keeping repeat assignments and reclaimed identities stable", () => {
+    const events = [["a", "identity"], ["b", undefined], ["a2", "identity"]].map(([id, collaboratorId]) =>
+      ({ type: "ephemeral.agent_created", agentId: id, collaboratorId, name: "设计", parentAgentId: "lead" }));
+    const detail = replay(...events, ...["a", "b", "a", "a2"].flatMap((id, i) => [
+      { ...publish, boardTaskId: "b" + i, assigneeAgentId: id }, { ...claim, boardTaskId: "b" + i, agentId: id, agentName: "设计" }
+    ]));
+    expect(buildClaimForest({ swarm: detail.swarm }).groups[0].branches.map(b => b.agent))
+      .toEqual(["设计", "设计 · 2", "设计", "设计"]);
+  });
+
   it("opens the map in a floating board for current delegated work but not old rounds", () => {
     const render = (detail: TaskDetail) => renderToStaticMarkup(<AgentVisualBoard floating task={task}
       detail={detail} experts={[]} pendingApprovals={[]} />);

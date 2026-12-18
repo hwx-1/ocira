@@ -1,7 +1,7 @@
 import { describe, expect, it, vi, afterEach } from "vitest";
 import { EngineSettingsSchema } from "@myagent/protocol-sdk";
 import { engineSettings } from "../system/settings.js";
-import { decideApproval, isForcedManualApproval, isSafeReadOnlyCommand } from "./policy.js";
+import { decideApproval, isAllowedWritePath, isForcedManualApproval, isSafeReadOnlyCommand } from "./policy.js";
 
 it("always requires manual review of interactive CLI completion", () => {
   expect(isForcedManualApproval("terminal.complete")).toBe(true);
@@ -44,6 +44,10 @@ describe("isSafeReadOnlyCommand", () => {
     expect(isSafeReadOnlyCommand("git status > /tmp/out")).toBe(false);
     expect(isSafeReadOnlyCommand("git log $(whoami)")).toBe(false);
     expect(isSafeReadOnlyCommand("lsof -i :3000")).toBe(false);
+    // Commands with argument-dependent effects are not classified by their name alone.
+    for (const cmd of ["git branch new-branch", "git branch --foo", "git diff --unknown", "rg --unknown src", "tsc --noEmit"]) {
+      expect(isSafeReadOnlyCommand(cmd), cmd).toBe(false);
+    }
   });
 });
 
@@ -52,29 +56,46 @@ describe("decideApproval", () => {
     vi.restoreAllMocks();
   });
 
-  it("auto-allows commands and writes when sandbox mode is full-access under by-risk policy", () => {
-    vi.spyOn(engineSettings, "get").mockReturnValue(
-      EngineSettingsSchema.parse({
-        sandbox: { mode: "full-access" },
-        approval: { policy: "by-risk" }
-      })
-    );
+  it("keeps approval and containment independent in full-access", () => {
+    vi.spyOn(engineSettings, "get").mockReturnValue(EngineSettingsSchema.parse({
+      sandbox: { mode: "full-access" }, approval: { policy: "by-risk" }
+    }));
+    expect(decideApproval({ actionType: "pty.execCommand", command: "pnpm test" }).decision).toBe("ask");
+    expect(decideApproval({ actionType: "fs.writeFile", filePath: "src/index.ts" }).decision).toBe("ask");
+    expect(decideApproval({ actionType: "terminal.input" }).decision).toBe("ask");
+    expect(decideApproval({ actionType: "mcp.tool" }).decision).toBe("ask");
+    expect(decideApproval({ actionType: "mcp.tool", readOnlyMcp: true }).decision).toBe("allow");
+    expect(decideApproval({ actionType: "pty.execCommand", command: "git status" }).decision).toBe("allow");
+  });
 
-    expect(
-      decideApproval({
-        actionType: "pty.execCommand",
-        riskLevel: "high",
-        command: "pnpm test"
-      }).decision
-    ).toBe("allow");
+  it.each(["always", "by-risk", "never"] as const)("hard-denies read-only writes before the %s policy", policy => {
+    vi.spyOn(engineSettings, "get").mockReturnValue(EngineSettingsSchema.parse({
+      sandbox: { mode: "read-only" }, approval: { policy, allowedWritePaths: ["src/"] }
+    }));
+    expect(decideApproval({ actionType: "fs.writeFile", filePath: "src/index.ts", requireHuman: true }).decision).toBe("deny");
+    expect(decideApproval({ actionType: "computer.click" }).decision).toBe("ask");
+    expect(decideApproval({ actionType: "plan.review" }).decision).toBe("ask");
+  });
 
-    expect(
-      decideApproval({
-        actionType: "fs.writeFile",
-        riskLevel: "medium",
-        filePath: "src/index.ts"
-      }).decision
-    ).toBe("allow");
+  it("a prefix allow applies to complete words, and applies independently to every segment", () => {
+    vi.spyOn(engineSettings, "get").mockReturnValue(EngineSettingsSchema.parse({
+      approval: { policy: "by-risk", allowedCommandPrefixes: ["pnpm   test", "node --version"] }
+    }));
+    const op = (command: string) => decideApproval({ actionType: "pty.execCommand", command }).decision;
+    expect(op("pnpm test")).toBe("allow");
+    expect(op("git status && pnpm test --filter sample")).toBe("allow");
+    for (const command of ["pnpm tester", "pnpm test && pnpm lint", "pnpm test; pwd", "pnpm test | cat", "pnpm test > log.txt",
+      "pnpm test &&", "pnpm test # comment", 'pnpm test "file name"', "pnpm test\npwd"]) expect(op(command), command).toBe("ask");
+  });
+
+  it("directory and glob rules use canonical relative path boundaries", () => {
+    expect(isAllowedWritePath("docs/a/file.md", ["docs/"])).toBe(true);
+    expect(isAllowedWritePath("docs/file.md", ["docs/*.md"])).toBe(true);
+    expect(isAllowedWritePath("docs-file.md", ["docs/"])).toBe(false);
+    expect(isAllowedWritePath("docs/a/file.md", ["docs/*.md"])).toBe(false);
+    expect(isAllowedWritePath("docs", ["docs/"])).toBe(false);
+    expect(isAllowedWritePath("../docs/file.md", ["docs/"])).toBe(false);
+    expect(isAllowedWritePath("/docs/file.md", ["docs/"])).toBe(false);
   });
 
   it("still asks when approval policy is explicitly set to always even in full-access", () => {
@@ -88,7 +109,6 @@ describe("decideApproval", () => {
     expect(
       decideApproval({
         actionType: "pty.execCommand",
-        riskLevel: "high",
         command: "git status"
       }).decision
     ).toBe("ask");
@@ -105,7 +125,6 @@ describe("decideApproval", () => {
     expect(
       decideApproval({
         actionType: "pty.execCommand",
-        riskLevel: "high",
         command: "git log -1 --oneline && git branch --show-current"
       }).decision
     ).toBe("allow");
@@ -113,7 +132,6 @@ describe("decideApproval", () => {
     expect(
       decideApproval({
         actionType: "pty.execCommand",
-        riskLevel: "high",
         command: "pnpm test"
       }).decision
     ).toBe("ask");

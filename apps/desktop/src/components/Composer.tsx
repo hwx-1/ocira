@@ -2,8 +2,8 @@ import { PromptTextarea } from "./PromptTextarea";
 import type { PromptPrediction } from "../lib/prompt-prediction";
 import { TaskModelPicker } from "./TaskModelPicker";
 import React, { useEffect, useRef, useState } from "react";
-import { ArrowUp, Bot, Folder, FolderPlus, GitBranch, Paperclip, Loader2, Mic, Monitor, ShieldAlert, ShieldCheck, Sparkles, Square, X } from "lucide-react";
-import type { BotInfo, ExpertConfig, LocalSkillView, LogicalModel, SandboxMode, TaskModelOption, UsageStats } from "@myagent/protocol-sdk";
+import { ArrowUp, Bot, Folder, FolderPlus, GitBranch, Paperclip, Loader2, Mic, Monitor, Sparkles, Square, X } from "lucide-react";
+import type { ApprovalPolicy, BotInfo, ExpertConfig, LocalSkillView, LogicalModel, SandboxMode, TaskModelOption, UsageStats } from "@myagent/protocol-sdk";
 import { modelUnavailableReason, taskModelName } from "../lib/task-models";
 import { usePrefs } from "../hooks/usePrefs";
 import { daemonRpc } from "../lib/daemon-rpc";
@@ -24,6 +24,7 @@ import { chatColumnMax } from "../lib/layout-column";
 import { ProjectPickerDialog } from "./ProjectPickerDialog";
 import { SummonMenu, TurnBotBadge, TurnSkillBadges } from "./SummonMenu";
 import { MenuItem, Picker } from "./Picker";
+import { ExecutionPermissions } from "./ExecutionPermissions";
 
 import { COMPOSER_ATTACHMENT_ACCEPT, COMPOSER_ATTACHMENT_HINT, COMPOSER_ATTACHMENT_LABEL, MAX_COMPOSER_ATTACHMENTS, isImageAttachment, type ComposerAttachment } from "../lib/document-attachments";
 import { DocumentDraftChip } from "./thread/DocumentCards";
@@ -74,7 +75,11 @@ export interface ComposerProps {
   onIsolationChange: (v: "local" | "worktree") => void;
   /** 当前沙箱权限档位（引擎全局设置，对后续任务与命令立即生效） */
   sandboxMode: SandboxMode;
+  approvalPolicy: ApprovalPolicy;
+  permissionSettingsReady: boolean;
+  permissionSettingsBusy: boolean;
   onSandboxModeChange: (mode: SandboxMode) => void;
+  onOpenApprovalSettings: () => void;
   branchName?: string | null;
   /** followUp 模式下任务是否执行中：执行中显示停止键 */
   running?: boolean;
@@ -126,7 +131,11 @@ export function Composer(props: ComposerProps) {
     isolation,
     onIsolationChange,
     sandboxMode,
+    approvalPolicy,
+    permissionSettingsReady,
+    permissionSettingsBusy,
     onSandboxModeChange,
+    onOpenApprovalSettings,
     branchName,
     running,
     onStop,
@@ -423,13 +432,6 @@ export function Composer(props: ComposerProps) {
   const modelLabel = modelId
     ? (selectedModel ? taskModelName(selectedModel) : models.find((m) => m.id === modelId)?.displayName ?? modelName ?? "已选模型")
     : "Auto";
-  const permissionOptions: Array<{ value: SandboxMode; label: string; desc: string }> = [
-    { value: "read-only", label: t("general.permission.readOnly"), desc: t("composer.permission.readOnlyDesc") },
-    { value: "workspace-write", label: t("general.permission.workspaceWrite"), desc: t("composer.permission.workspaceWriteDesc") },
-    { value: "full-access", label: t("general.permission.fullAccess"), desc: t("composer.permission.fullAccessDesc") }
-  ];
-  const permissionLabel = permissionOptions.find((option) => option.value === sandboxMode)?.label ?? t("general.permission.workspaceWrite");
-
   // 路径 chip 收敛：附加目录不再逐个铺成一行 chip，只在主目录后标注「+N 目录」，
   // 明细与增删/设为主目录都在「项目目录」菜单里完成，避免多根工作区把输入框顶部堆满。
   const extraRootCount = extraRoots.length;
@@ -517,9 +519,10 @@ export function Composer(props: ComposerProps) {
           >
             <Folder size={13} className="shrink-0" />
             <span className="truncate">
-              {isolation === "worktree" ? branchName ?? baseName(workspace) : baseName(workspace)}
+              {workspace.trim() ? (isolation === "worktree" ? branchName ?? baseName(workspace) : baseName(workspace))
+                : t("composer.permission.noActiveRoot")}
             </span>
-            {extraRootCount > 0 && <span className="shrink-0 text-[11px] text-fg-faint">{rootsBadge}</span>}
+            {workspace.trim() && extraRootCount > 0 && <span className="shrink-0 text-[11px] text-fg-faint">{rootsBadge}</span>}
           </span>
         ) : (
           <Picker
@@ -741,35 +744,11 @@ export function Composer(props: ComposerProps) {
         onPaste={handlePaste}
       />
       <div className="mt-1.5 flex items-center gap-1">
-        <Picker
-          icon={sandboxMode === "full-access" ? <ShieldAlert size={13} /> : <ShieldCheck size={13} />}
-          label={permissionLabel}
-          title={t("composer.permissionTitle")}
-          disabled={disabled}
-          warning={sandboxMode === "full-access"}
-          menuClassName="min-w-[280px]"
-        >
-          {(close) => (
-            <>
-              <div className="px-2 pt-1 pb-1.5 text-[11px] text-fg-faint">{t("composer.permissionHint")}</div>
-              {permissionOptions.map((option) => (
-                <MenuItem
-                  key={option.value}
-                  icon={option.value === "full-access"
-                    ? <ShieldAlert size={13} className="shrink-0 text-amber" />
-                    : <ShieldCheck size={13} className="shrink-0 text-fg-faint" />}
-                  primary={option.label}
-                  sub={option.desc}
-                  selected={option.value === sandboxMode}
-                  onClick={() => {
-                    onSandboxModeChange(option.value);
-                    close();
-                  }}
-                />
-              ))}
-            </>
-          )}
-        </Picker>
+        <ExecutionPermissions mode={sandboxMode} approval={approvalPolicy}
+          ready={permissionSettingsReady} disabled={Boolean(disabled || permissionSettingsBusy)}
+          roots={workspace.trim() ? [...new Set(rootPaths)] : []}
+          followUp={mode === "followUp"}
+          onChange={onSandboxModeChange} onOpenApprovalSettings={onOpenApprovalSettings} />
 
         <div className="flex-1" />
 

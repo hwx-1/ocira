@@ -6,6 +6,7 @@ import { createWorkspaceTools } from "../sandbox/fs-safe.js";
 import { preflightWriteScope, scopesOverlap, scopeTools } from "../sandbox/write-scope.js";
 import { EphemeralAgentSwarm } from "./ephemeral-swarm.js";
 import { classifyToolReceipt } from "./dependency-handoff.js";
+import { WORKSPACE_WRITE_PATH_DENIED } from "../sandbox/workspace-write-path.js";
 
 const roots: string[] = [];
 function workspace() {
@@ -55,8 +56,12 @@ it("enforces declared scope before approval and rechecks under the file lock", a
   expect(tools["agent.create"]).toBeUndefined();
   expect(scopeTools(all, root, [])["fs.editFile"]).toBeUndefined();
   const write = tools["fs.writeFile"]!.execute!;
-  expect(await write({ ...input, root: other }, call)).toHaveProperty("error");
-  expect(await write({ ...input, filePath: "src-other/a" }, call)).toHaveProperty("error");
+  for (const wrongTarget of [{ root: other }, { filePath: "src-other/a" }, { filePath: path.join(other, "replay-check.mts") }]) {
+    expect(await write({ ...input, ...wrongTarget }, call)).toMatchObject({
+      error: expect.any(String), code: WORKSPACE_WRITE_PATH_DENIED,
+      hint: expect.stringContaining('相对 filePath 后重试：["src"]')
+    });
+  }
   expect(approval).not.toHaveBeenCalled();
   await expect(write(input, call)).rejects.toThrow(/链接/);
   expect(fs.existsSync(path.join(other, "a"))).toBe(false);

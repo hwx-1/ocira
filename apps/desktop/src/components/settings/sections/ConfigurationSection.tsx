@@ -57,8 +57,8 @@ type ModelLoad = { busy: boolean; snapshot?: ModelPoolSnapshot; error?: string }
 export function ConfigurationSection() {
   const { lang } = useI18n();
   const isEn = lang === "en";
-  const { daemon, connected, onManageModels } = useSettings();
-  const { approval, sandbox, models: { hiddenIds } } = daemon.settings;
+  const { daemon, connected, onManageModels, onNavigate } = useSettings();
+  const { approval, models: { hiddenIds } } = daemon.settings;
   const write = useRuntimeSettingsWrite(connected && !daemon.loading && daemon.ready !== false && !daemon.saving);
   const [armedNever, setArmedNever] = useState(false);
   const cancelNever = useRef<HTMLButtonElement>(null);
@@ -133,7 +133,7 @@ export function ConfigurationSection() {
       setCheckBusy(false);
     }
   };
-  const editableExceptions = !write.blocked && !armedNever && approval.policy === "by-risk" && sandbox.mode !== "full-access";
+  const editableExceptions = !write.blocked && !armedNever && approval.policy === "by-risk";
 
   return (
     <div>
@@ -173,9 +173,9 @@ export function ConfigurationSection() {
             </div>
           </Row>
         </div>}
-        {sandbox.mode === "full-access" && approval.policy === "by-risk" && <Note tone="warn">{isEn
-          ? "Full access can bypass risk-based prompts. Use Always ask to require confirmation."
-          : "完全访问模式可能跳过按风险审批。选择「全部询问」可要求确认。"}</Note>}
+        <Row label={t("general.mode")} desc={t("general.modeDesc")}>
+          <Button disabled={write.blocked} onClick={() => onNavigate("general")}>{t("configuration.openSandbox")}</Button>
+        </Row>
         <Row label={t("configuration.timeout")} desc={t("configuration.timeoutDesc")}>
           <Select label={t("configuration.timeout")} value={String(approval.timeoutMs)} options={timeoutOptions}
             disabled={write.blocked || armedNever}
@@ -186,15 +186,15 @@ export function ConfigurationSection() {
             {isEn ? "Advanced approval exceptions" : "高级审批例外"}
           </summary>
           <Row label={t("configuration.allowedPrefixes")} stacked desc={isEn
-            ? "One prefix per line. Matching commands can skip approval when using By risk. Leave empty if unsure."
-            : "每行一个前缀。按风险模式下，命中的命令可以免审。不确定时请留空。"}>
+            ? "One literal command prefix per line. Matching commands skip prompts only under By risk. This does not add filesystem access."
+            : "每行一个命令前缀。仅在「按风险」下匹配的命令会跳过审批，不会扩大文件访问范围。"}>
             <ListEditor key={`commands-${resetVersion}`} label={t("configuration.allowedPrefixes")} items={approval.allowedCommandPrefixes}
               placeholder={isEn ? "One prefix per line" : "每行一个前缀"} disabled={!editableExceptions}
               save={(allowedCommandPrefixes) => write.run(() => daemon.update({ approval: { allowedCommandPrefixes } }))} />
           </Row>
           <Row label={t("configuration.allowedWritePaths")} stacked desc={isEn
-            ? "One workspace-relative path per line. Matching writes can skip approval when using By risk."
-            : "每行一个相对工作区的路径。按风险模式下，命中的写入可以免审。"}>
+            ? "One workspace-relative path per line. These exceptions only skip prompts for writes the sandbox already permits."
+            : "每行一个相对工作区的路径。仅豁免已被沙箱允许的写入，不会开放新目录。"}>
             <ListEditor key={`paths-${resetVersion}`} label={t("configuration.allowedWritePaths")} items={approval.allowedWritePaths}
               placeholder={isEn ? "One relative path per line" : "每行一个相对路径"} disabled={!editableExceptions}
               save={(allowedWritePaths) => write.run(() => daemon.update({ approval: { allowedWritePaths } }))} />

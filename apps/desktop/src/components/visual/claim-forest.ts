@@ -16,6 +16,7 @@ export interface ClaimBranch {
   task?: EphemeralBoardTaskView;
   history?: EphemeralSwarmAction[];
   nodeId?: string;
+  step?: number;
   dependencies?: string[];
 }
 
@@ -65,7 +66,23 @@ export function buildClaimForest(options: ClaimOptions) {
     history.set(action.boardTaskId, list);
   }
   const activeActors = new Set<string>();
-  const name = (id: string) => agents.get(id)?.name || detail?.nodes[id]?.title || (id === "root" ? "主控" : id) || "主控";
+  // Old runs may give two independent actors the same nickname. Resolve once
+  // per actor, before filtering; a second assignment must keep the same label.
+  const labels = new Map<string, string>();
+  const taken = new Set<string>();
+  const allocate = (id: string, raw: string) => {
+    if (labels.has(id)) return;
+    const base = raw.trim() || "协作者";
+    let label = base;
+    for (let i = 2; taken.has(label); i++) label = base + " · " + i;
+    labels.set(id, label);
+    taken.add(label);
+  };
+  for (const a of agents.values()) allocate(a.collaboratorId || a.id, a.name);
+  for (const t of tasks.values()) if (t.claimedByAgentId && !agents.has(t.claimedByAgentId) && t.claimedByName) {
+    allocate(t.claimedByAgentId, t.claimedByName);
+  }
+  const name = (id: string) => labels.get(agents.get(id)?.collaboratorId || id) || detail?.nodes[id]?.title || (id === "root" ? "主控" : id) || "主控";
   const add = (index: number, publisherId: string, branch: ClaimBranch) => {
     rounds.add(index);
     const command = branch.nodeId !== undefined;
@@ -94,7 +111,7 @@ export function buildClaimForest(options: ClaimOptions) {
       (target && agents.get(target)?.status === "destroyed");
     const state = expired && ["running", "open", "claimed"].includes(t.status) ? "unconfirmed" : t.status;
     const agent = owner
-      ? t.claimedByName && t.claimedByName !== owner ? t.claimedByName : name(owner)
+      ? name(owner)
       : state === "open" ? target ? `待 ${name(target)} 认领` : "尚未认领"
         : target ? `指派给 ${name(target)}` : "无认领记录";
     const dependency = dependencyState(t.dependsOn, id => tasks.get(id));
@@ -121,16 +138,19 @@ export function buildClaimForest(options: ClaimOptions) {
     const state = agent.status === "destroyed" ? "destroyed"
       : agent.status === "idle" && isLiveRound(index, current, task, detail) ? "idle" : "unconfirmed";
     add(index, agent.parentAgentId, {
-      key: "agent:" + agent.id, agent: agent.name, title: agent.role === "lead" ? "子主控" : "协作者",
+      key: "agent:" + agent.id, agent: name(agent.id), title: agent.role === "lead" ? "子主控" : "协作者",
       role: agent.role, state
     });
   }
   // Pure DAG sessions have no explicit claim event. Keep scheduled and running nodes distinct.
+  const stepByRound = new Map<number, number>();
   if (overview) for (const node of overview.nodes) {
+    const step = (stepByRound.get(node.round) ?? 0) + 1;
+    stepByRound.set(node.round, step);
     const state = !isLiveRound(node.round, current, task, detail) && ["running", "pending", "waiting_approval"].includes(node.status)
       ? "unconfirmed" : node.status;
     add(node.round, "", {
-      key: "node:" + node.nodeId, agent: node.agentName, nodeId: node.nodeId, title: node.title, state,
+      key: "node:" + node.nodeId, step, agent: node.agentName, nodeId: node.nodeId, title: node.title, state,
       note: state === "unconfirmed" ? "未收到节点终态" : nodeActivity(node, overview.nodeMap)
     });
   }

@@ -60,11 +60,22 @@ describe("next actions use only the selected task and current round", () => {
     expect(html).toContain("查看并处理");
     expect(html).toContain("审批真实计划");
     expect(html).toContain("确认此方案");
-    expect(html).toContain("允许执行");
+    expect(html).toContain("仅允许本次");
+    expect(html).toContain("只批准此处显示的操作，不更改沙箱设置，也不自动允许后续请求。");
     expect(html).toContain("拒绝");
     expect(html).not.toContain("隔离其他任务");
     expect(html).not.toContain('role="progressbar"');
     expect(html).not.toContain("15%");
+  });
+
+  it("discloses the exact file and workspace supplied by the daemon", () => {
+    const html = renderToStaticMarkup(<AgentVisualBoard task={current} detail={emptyDetail(true)} experts={[]} onResolve={() => {}}
+      pendingApprovals={[{ approvalId: "write", taskId: current.id, actionType: "fs.writeFile", summary: "验证文件",
+        payload: { filePath: ".ocira/verify/replay-check.mts", rootPath: "/demo/.worktrees/P", unifiedDiff: "+check" } }]} />);
+    expect(html).toContain("/demo/.worktrees/P");
+    expect(html).toContain(".ocira/verify/replay-check.mts");
+    expect(html).toContain("仅允许本次");
+    expect(html).not.toContain("始终允许");
   });
 
   it("shows a route back to provide input, without a leftover running or completed node claim", () => {

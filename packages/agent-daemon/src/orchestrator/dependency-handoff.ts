@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type { DagExecutionPlan } from "@myagent/protocol-sdk";
+import { isWorkspaceWriteTool, WORKSPACE_WRITE_PATH_DENIED } from "../sandbox/workspace-write-path.js";
 
 export interface ToolLedgerEntry {
   toolName: string;
@@ -10,6 +11,8 @@ export interface ToolLedgerEntry {
   evidence?: "source-read" | "validation-command";
   checkKey?: string;
   executionBlocked?: boolean;
+  workspaceWritePathDenied?: boolean;
+  workspaceWriteApplied?: boolean;
 }
 
 export interface DependencyHandoff {
@@ -71,7 +74,13 @@ export function classifyToolReceipt(toolName: string, target: string | undefined
   const sanitized = command
     ? (marker === "validation-command" ? command.match(/^[-./\w]+/u)?.[0] : undefined)
     : /^(?:fs\.(?:readFile|editFile|writeFile|listDir)|git\.fileDiff)$/u.test(name) ? visibleTarget : undefined;
-  return { toolName, ...(sanitized ? { target: sanitized } : {}), status, ...(marker ? { evidence: marker } : {}), ...(checkKey ? { checkKey } : {}), ...(executionBlocked ? { executionBlocked: true } : {}) };
+  const workspaceWrite = isWorkspaceWriteTool(name);
+  const workspaceWritePathDenied = failed && workspaceWrite && obj?.code === WORKSPACE_WRITE_PATH_DENIED;
+  const workspaceWriteApplied = workspaceWrite && status === "ok" && statusLabel === "applied";
+  return { toolName, ...(sanitized && !workspaceWritePathDenied ? { target: sanitized } : {}), status, ...(marker ? { evidence: marker } : {}),
+    ...(checkKey ? { checkKey } : {}), ...(executionBlocked ? { executionBlocked: true } : {}),
+    ...(workspaceWritePathDenied ? { workspaceWritePathDenied: true } : {}),
+    ...(workspaceWriteApplied ? { workspaceWriteApplied: true } : {}) };
 }
 
 export function validateDagDependencies(plan: DagExecutionPlan): void {
@@ -136,17 +145,41 @@ export function assessVerification(result: string, instruction: string, entries:
   const line = result.trim().split("\n").at(-1) ?? "";
   const marker = STATUS_LINE.exec(line.trim())?.[1];
   const checks = entries.filter((entry) => entry.evidence === "validation-command");
+  let lastDeniedWrite = -1;
+  let correctedWrite = -1;
+  for (const [index, entry] of entries.entries()) {
+    if (entry.workspaceWritePathDenied) {
+      lastDeniedWrite = index;
+      correctedWrite = -1;
+    } else if (lastDeniedWrite >= 0 && entry.workspaceWriteApplied) {
+      correctedWrite = index;
+    }
+  }
+  if (lastDeniedWrite >= 0 && correctedWrite < 0) {
+    return {
+      passed: false,
+      reason: "验证文件写入被工作区路径限制拒绝。若任务允许，改用本节点允许的工作区内相对路径并重新验证",
+      recoverableFailure: false
+    };
+  }
+  const checksAfterCorrection = correctedWrite < 0 ? checks : entries.slice(correctedWrite + 1)
+    .filter((entry) => entry.evidence === "validation-command");
+  const checkedAfterCorrection = checksAfterCorrection.some((entry) => entry.status === "ok");
+  if (correctedWrite >= 0 && checksAfterCorrection.length === 0) {
+    return { passed: false, reason: "已改用工作区内路径写入验证文件，但未观察到写入后的验证命令", recoverableFailure: false };
+  }
   const latestChecks = new Map(checks.map((entry) => [entry.checkKey ?? entry.target, entry]));
   const hadFailures = [...latestChecks.values()].some((entry) => entry.status === "error" && !entry.executionBlocked);
   const outstanding = [...latestChecks.values()].some((entry) => entry.status === "rejected" || entry.status === "pending" || entry.executionBlocked);
   if (marker === "VERIFY_FAILED") {
     return {
       passed: false, reason: hadFailures ? "验证命令失败" : "报告验证失败，但未观察到对应的失败命令",
-      recoverableFailure: hadFailures && !outstanding
+      recoverableFailure: hadFailures && !outstanding &&
+        checksAfterCorrection.some((entry) => entry.status === "error" && !entry.executionBlocked)
     };
   }
   if (marker !== "VERIFY_PASSED") return { passed: false, reason: "缺少独立的验证结果标记" };
-  if (latestChecks.size > 0 && !hadFailures && !outstanding) return { passed: true, evidence: "command" };
+  if (checkedAfterCorrection && !hadFailures && !outstanding) return { passed: true, evidence: "command" };
   if (latestChecks.size === 0 && STATIC_ONLY.test(instruction) && entries.some((entry) => entry.evidence === "source-read") &&
     !entries.some((entry) => entry.status !== "ok" || /^(?:fs[_.](?:editFile|writeFile)|pty[_.]execCommand)$/u.test(entry.toolName))) {
     return { passed: true, evidence: "static" };

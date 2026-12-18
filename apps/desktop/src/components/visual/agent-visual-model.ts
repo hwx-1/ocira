@@ -85,6 +85,11 @@ export function nodeRoundOf(nodeId: string): number {
 // Do not promote that unknown outcome to contractual completion or failure.
 export type VisualNodeStatus = DagNodeStatus | "unconfirmed";
 
+export function expertDisplayName(id: string, catalogName?: string) {
+  if (catalogName?.trim() && catalogName !== id) return catalogName;
+  return id === "general-assistant" ? "通用助手" : catalogName || id || "主控 Agent";
+}
+
 export interface VisualNodeItem {
   node: NodeState;
   nodeId: string;
@@ -305,7 +310,7 @@ export function buildTaskVisualOverview(
   for (const { round, stage, indexInRound, nodes } of stagePlan) {
     const stageItems: VisualNodeItem[] = nodes.map((n, rowIdx) => {
       const exp = expertMap.get(n.expertId);
-      const agentName = exp?.name ?? (n.expertId || "主控 Agent");
+      const agentName = expertDisplayName(n.expertId, exp?.name);
       // 任务本身已处于终态（如已完成/中断/取消或历史事件被裁剪）时，不允许子节点继续显示「执行中」
       const effectiveStatus: VisualNodeStatus =
         (isTerminalTask || taskStatus === "waiting_input") &&

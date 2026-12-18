@@ -5,6 +5,7 @@ import { useI18n } from "../../lib/i18n";
 import { completeAnswer, decisionQueue, reviewable, type Answer, type Decision, type DecisionTask } from "../../lib/decision-queue";
 import type { ApprovalItem, TaskDetail } from "../../lib/workspace-types";
 import { DiffView } from "../DiffView";
+import { ApprovalBoundary, ApprovalOnceNote } from "./ApprovalBoundary";
 import "./decision-card.css";
 
 interface DecisionState {
@@ -61,7 +62,7 @@ function ReviewDetails({ approval, en }: { approval: ApprovalItem; en: boolean }
   const { payload, actionType } = approval;
   return (
     <div className="mb-2 grid min-w-0 gap-1.5 text-xs leading-5">
-      {payload.rootPath && <div className="break-all text-fg-muted">{payload.rootPath}</div>}
+      <ApprovalBoundary approval={approval} />
       {actionType === "terminal.complete" && <div className="break-all rounded-lg bg-subtle p-2 font-code">
         {payload.workerId} · {payload.branch}<br />
         {en ? "Parent" : "父提交"} {payload.parent?.slice(0, 12)} · {en ? "Tree" : "文件树"} {payload.tree?.slice(0, 12)}
@@ -246,7 +247,7 @@ function CardBody({ decision, state, count, en, onReceipt }: {
           </button>}
           <div className="min-w-0 flex-1 pl-1 text-[11px] leading-4 text-fg-muted" role="status">
             {!ready ? state.connected ? <button type="button" className={secondary} onClick={() => void state.refresh(task.id)}>{en ? "Refresh" : "重新同步"}</button> : (en ? "Offline" : "等待重连")
-              : !cancel && (approval ? (en ? "One action only" : "只对本次请求生效") : (en ? "This does not grant permissions" : "回答不代表授权"))}
+              : !cancel && (approval ? <ApprovalOnceNote /> : (en ? "This does not grant permissions" : "回答不代表授权"))}
           </div>
           {cancel || index > 0 ? <button className={secondary} type="button" disabled={busy} onClick={() => {
             if (cancel) { setCancel(false); setError(""); } else move(index - 1);

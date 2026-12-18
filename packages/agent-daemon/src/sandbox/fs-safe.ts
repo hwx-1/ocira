@@ -1,4 +1,6 @@
+import { readOnlyWriteDenial } from "./policy.js";
 import { checkWriteTarget } from "./write-scope.js";
+import { workspaceWritePathDenied } from "./workspace-write-path.js";
 import fs from "node:fs";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
@@ -14,7 +16,7 @@ type ApprovalRequester = (params: {
   riskLevel: "medium" | "high";
   actionType: "fs.writeFile";
   summary: string;
-  payload: { filePath: string; unifiedDiff: string; rootPath?: string; rootName?: string };
+  payload: { filePath: string; policyPath: string; unifiedDiff: string; rootPath?: string; rootName?: string };
 }) => Promise<ApprovalDecision & { onApplied?: () => void }>;
 
 /**
@@ -34,6 +36,11 @@ interface RootEntry {
 }
 
 class UnknownRootError extends Error {}
+class OutsideWorkspacePathError extends Error {
+  constructor(targetPath: string) {
+    super(`[Security] 拒绝访问工作区之外的路径: ${JSON.stringify(targetPath.slice(0, 512))}`);
+  }
+}
 
 export interface ResolvedPath {
   root: RootEntry;
@@ -121,7 +128,7 @@ export function resolveSafePathInRoots(
     }
     const fullPath = resolveRealPath(entry.path, targetPath);
     if (!isInside(entry.path, fullPath)) {
-      throw new Error(`[Security] 拒绝访问工作区之外的路径: ${targetPath}`);
+      throw new OutsideWorkspacePathError(targetPath);
     }
     return { root: entry, fullPath };
   }
@@ -130,7 +137,7 @@ export function resolveSafePathInRoots(
     const real = resolveRealPath(entries[0].path, targetPath);
     const hits = entries.filter((e) => isInside(e.path, real)).sort((a, b) => b.path.length - a.path.length);
     if (hits.length === 0) {
-      throw new Error(`[Security] 拒绝访问工作区之外的路径: ${targetPath}`);
+      throw new OutsideWorkspacePathError(targetPath);
     }
     return { root: hits[0], fullPath: real };
   }
@@ -138,7 +145,7 @@ export function resolveSafePathInRoots(
   const primary = entries[0];
   const fullPath = resolveRealPath(primary.path, targetPath);
   if (!isInside(primary.path, fullPath)) {
-    throw new Error(`[Security] 拒绝访问工作区之外的路径: ${targetPath}`);
+    throw new OutsideWorkspacePathError(targetPath);
   }
   return { root: primary, fullPath };
 }
@@ -279,6 +286,30 @@ export function createWorkspaceTools(
     } catch (err) {
       if (!(err instanceof UnknownRootError)) throw err;
       return { error: `${err.message}。请用 fs.listRoots 确认项目根目录，子目录写入 filePath。` };
+    }
+  };
+  const retryWritePathHint =
+    "原调用未执行。仅当当前任务允许改用项目内路径时，明确改用根目录内的相对 filePath 并重新调用同一工具；" +
+    "主根省略 root，附加根只能使用 fs.listRoots 列出的根。临时验证文件可选项目内新路径（如 .ocira/verify/<唯一文件名>），" +
+    "验证命令也使用同一相对路径。不得改用终端写工作区外、扩大权限或重试原越界路径；无法改用项目内路径时报告阻塞。";
+  // AI SDK treats thrown tool execution errors as a fatal stream error. A
+  // denied target is safe to report to the same node as an ordinary result:
+  // no approval was requested, no content was written, no path was changed.
+  const policyDenial = (reason: string) => ({ status: "denied" as const, code: "READ_ONLY", error: reason });
+  const checkMode = () => {
+    const denial = readOnlyWriteDenial();
+    return denial && policyDenial(denial);
+  };
+  const resolveWriteFile = (root: string | undefined, filePath: string) => {
+    const denied = checkMode();
+    if (denied) return denied;
+    try {
+      const resolved = resolveFile(root, filePath);
+      if (!("error" in resolved)) return resolved;
+      return workspaceWritePathDenied(resolved.error ?? "根目录无效", retryWritePathHint);
+    } catch (err) {
+      if (!(err instanceof OutsideWorkspacePathError)) throw err;
+      return workspaceWritePathDenied(err.message, retryWritePathHint);
     }
   };
 
@@ -513,7 +544,7 @@ export function createWorkspaceTools(
       }),
       execute: async ({ filePath, oldText, newText, replaceAll, edits, reason, root }) => {
         if (abortSignal?.aborted) return { status: "cancelled", message: "任务已取消，修改未执行" };
-        const resolved = resolveFile(root, filePath);
+        const resolved = resolveWriteFile(root, filePath);
         if ("error" in resolved) return resolved;
         const { root: entry, fullPath } = resolved;
         if (!fs.existsSync(fullPath)) {
@@ -534,8 +565,9 @@ export function createWorkspaceTools(
           riskLevel: "medium",
           actionType: "fs.writeFile",
           summary: multiRoot ? `[${entry.name}] 编辑文件 ${filePath}: ${reason}` : `编辑文件 ${filePath}: ${reason}`,
-          payload: { filePath, unifiedDiff, rootPath: entry.path, rootName: entry.name }
+          payload: { filePath, policyPath: path.relative(entry.path, fullPath), unifiedDiff, rootPath: entry.path, rootName: entry.name }
         });
+        if (decision.blockedByPolicy) return policyDenial(decision.feedback ?? "执行策略已阻止文件写入");
         if (!decision.approved) {
           return {
             status: "rejected",
@@ -549,6 +581,8 @@ export function createWorkspaceTools(
         const finalContent = typeof decision.content === "string" ? decision.content : applied.nextContent;
         return withFileLock(fullPath, () => {
           if (abortSignal?.aborted) return { status: "cancelled", message: "任务已取消，写入未执行" };
+          const denied = checkMode();
+          if (denied) return denied;
           checkWriteTarget(entry.path, fullPath);
           const currentContent = fs.existsSync(fullPath) ? fs.readFileSync(fullPath, "utf8") : "";
           if (currentContent !== oldContent) {
@@ -568,14 +602,14 @@ export function createWorkspaceTools(
     "fs.writeFile": tool({
       description: "创建新文件或整文件覆盖修改项目文件（修改已有大文件时优先用 fs.editFile；会先生成 Diff 补丁并请求用户审批）",
       parameters: z.object({
-        filePath: z.string().describe("相对于根目录的目标文件路径"),
+        filePath: z.string().describe("相对于项目根目录的文件路径"),
         newContent: z.string().describe("完整的最新文件内容"),
         reason: z.string().describe("本次修改的简要说明"),
         root: rootParam
       }),
       execute: async ({ filePath, newContent, reason, root }) => {
         if (abortSignal?.aborted) return { status: "cancelled", message: "任务已取消，写入未执行" };
-        const resolved = resolveFile(root, filePath);
+        const resolved = resolveWriteFile(root, filePath);
         if ("error" in resolved) return resolved;
         const { root: entry, fullPath } = resolved;
         const oldContent = fs.existsSync(fullPath) ? fs.readFileSync(fullPath, "utf8") : "";
@@ -585,8 +619,9 @@ export function createWorkspaceTools(
           riskLevel: "medium",
           actionType: "fs.writeFile",
           summary: multiRoot ? `[${entry.name}] 修改文件 ${filePath}: ${reason}` : `修改文件 ${filePath}: ${reason}`,
-          payload: { filePath, unifiedDiff, rootPath: entry.path, rootName: entry.name }
+          payload: { filePath, policyPath: path.relative(entry.path, fullPath), unifiedDiff, rootPath: entry.path, rootName: entry.name }
         });
+        if (decision.blockedByPolicy) return policyDenial(decision.feedback ?? "执行策略已阻止文件写入");
         if (!decision.approved) {
           return {
             status: "rejected",
@@ -604,6 +639,8 @@ export function createWorkspaceTools(
 
         return withFileLock(fullPath, () => {
           if (abortSignal?.aborted) return { status: "cancelled", message: "任务已取消，写入未执行" };
+          const denied = checkMode();
+          if (denied) return denied;
           checkWriteTarget(entry.path, fullPath);
           const currentContent = fs.existsSync(fullPath) ? fs.readFileSync(fullPath, "utf8") : "";
           if (currentContent !== oldContent) {
@@ -636,7 +673,7 @@ export function createWorkspaceTools(
       }),
       execute: async ({ filePath, text, base64, dataUrl, mimeType, reason, root }) => {
         if (abortSignal?.aborted) return { status: "cancelled", message: "任务已取消，写入未执行" };
-        const resolved = resolveFile(root, filePath);
+        const resolved = resolveWriteFile(root, filePath);
         if ("error" in resolved) return resolved;
         const { root: entry, fullPath } = resolved;
 
@@ -681,8 +718,9 @@ export function createWorkspaceTools(
           riskLevel: "medium",
           actionType: "fs.writeFile",
           summary: multiRoot ? `[${entry.name}] 写入素材 ${filePath}: ${reason}` : `写入素材 ${filePath}: ${reason}`,
-          payload: { filePath, unifiedDiff, rootPath: entry.path, rootName: entry.name }
+          payload: { filePath, policyPath: path.relative(entry.path, fullPath), unifiedDiff, rootPath: entry.path, rootName: entry.name }
         });
+        if (decision.blockedByPolicy) return policyDenial(decision.feedback ?? "执行策略已阻止文件写入");
         if (!decision.approved) {
           return {
             status: "rejected",
@@ -695,6 +733,8 @@ export function createWorkspaceTools(
 
         return withFileLock(fullPath, () => {
           if (abortSignal?.aborted) return { status: "cancelled", message: "任务已取消，写入未执行" };
+          const denied = checkMode();
+          if (denied) return denied;
           checkWriteTarget(entry.path, fullPath);
           // 审批期间同路径文件被其他节点/任务改写时阻止写入，避免不知不觉覆盖已有素材
           if (snapshot() !== before) {

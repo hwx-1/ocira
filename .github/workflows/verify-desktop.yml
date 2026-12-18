@@ -62,6 +62,7 @@ jobs:
           curl --fail --silent --show-error --retry 20 --retry-connrefused --retry-delay 1 http://127.0.0.1:1420/mock.html >/dev/null
           cd ../..
           node scripts/diagnostics/desktop-deferred-tools-ui.mjs
+          node scripts/diagnostics/desktop-permission-ui.mjs
           node scripts/diagnostics/desktop-long-chat-ui.mjs
           node scripts/diagnostics/desktop-delegation-ui.mjs
           node scripts/diagnostics/run-integration-ui.mjs

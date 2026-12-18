@@ -1,5 +1,7 @@
 import { isDockApproval } from "../lib/decision-queue";
 import { DecisionCard } from "./visual/DecisionCard";
+import { ApprovalBoundary, ApprovalOnceNote } from "./visual/ApprovalBoundary";
+import { useI18n } from "../lib/i18n";
 import { ComputerApproval, ComputerUseMiniWindow, ComputerUseRecap, formatActionLabel } from "./visual/ComputerUseMiniWindow";
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
@@ -10,7 +12,6 @@ import {
   CircleCheck,
   CircleSlash,
   CircleX,
-  ExternalLink,
   FileDiff,
   GitBranch,
   GitMerge,
@@ -20,7 +21,6 @@ import {
   Network,
   Pencil,
   RotateCcw,
-  RotateCw,
   ShieldAlert,
   ShieldCheck,
   Terminal,
@@ -51,7 +51,7 @@ import {
   type TimelineItem
 } from "../lib/workspace-types";
 import { DiffView } from "./DiffView";
-import { TaskCloudHistory } from "./TaskCloudHistory";
+import { ThreadActions } from "./thread/ThreadActions";
 import { EphemeralSwarmCard } from "./EphemeralSwarmCard";
 import { ActivityLog, type FileChangeStat } from "./thread/ActivityLog";
 import { GeneratedAssetCards } from "./thread/GeneratedAssetCards";
@@ -83,6 +83,7 @@ interface TaskThreadProps {
   onOpenWeb: () => void;
   changesOpen: boolean;
   toolbar?: React.ReactNode;
+  memoryDisabled?: boolean;
   onOpenChanges: (filePath?: string) => void;
   onOpenFiles?: () => void;
   onDiscardWorktree?: () => void;
@@ -108,8 +109,6 @@ interface TurnGroup {
   items: TimelineItem[];
 }
 
-const ICON_BTN =
-  "flex h-[26px] w-[26px] shrink-0 items-center justify-center rounded-md text-fg-muted hover:bg-hover hover:text-fg disabled:opacity-40";
 const CHIP = "inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium whitespace-nowrap";
 const CHIP_GRAY = `${CHIP} bg-active text-fg-muted`;
 const CHIP_GREEN = `${CHIP} bg-green-bg text-green`;
@@ -397,20 +396,20 @@ export function TaskThread(props: TaskThreadProps) {
   };
 
   return (
-    <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-surface">
-      <header className="flex h-[48px] shrink-0 items-center gap-2.5 px-4">
+    <div className="@container/thread flex min-h-0 min-w-0 flex-1 flex-col bg-surface">
+      <header data-thread-header className="flex h-12 min-w-0 shrink-0 items-center gap-1 px-2 @min-[480px]/thread:gap-2 @min-[480px]/thread:px-4">
         <span className="min-w-0 truncate text-[13.5px] font-semibold text-fg" title={task.prompt}>
           {task.prompt}
         </span>
         {(baseName(task.workspacePath) || task.modelName) && (
-          <span className="hidden min-w-0 shrink truncate text-[11.5px] text-fg-faint md:inline">
+          <span className="hidden min-w-0 shrink truncate text-[11.5px] text-fg-faint @min-[680px]/thread:inline">
             {[baseName(task.workspacePath), task.modelName].filter(Boolean).join(" · ")}
           </span>
         )}
         {task.status === "running" && (
           <span className="inline-flex shrink-0 items-center gap-1 text-[11.5px] text-blue">
-            <Loader2 size={11} className="animate-spin" />
-            <span className="hidden sm:inline">执行中</span>
+            <Loader2 size={11} aria-hidden className="animate-spin" />
+            <span className="sr-only @min-[500px]/thread:not-sr-only">执行中</span>
           </span>
         )}
         {task.status === "queued" && <span className="shrink-0 text-[11.5px] text-fg-faint">排队中</span>}
@@ -418,7 +417,7 @@ export function TaskThread(props: TaskThreadProps) {
           <button
             type="button"
             onClick={() => onOpenChanges()}
-            className="hidden shrink-0 items-center gap-1.5 rounded-full bg-subtle px-2.5 py-0.5 font-code text-[11px] font-medium tabular-nums transition-colors hover:bg-hover lg:inline-flex"
+            className="hidden shrink-0 items-center gap-1.5 rounded-full bg-subtle px-2.5 py-0.5 font-code text-[11px] font-medium tabular-nums transition-colors hover:bg-hover @min-[760px]/thread:inline-flex"
             title={`${fileStats.length} 个文件变更 · 点击打开右侧代码变更`}
           >
             <GitBranch size={11} className="text-fg-faint" />
@@ -426,7 +425,7 @@ export function TaskThread(props: TaskThreadProps) {
             <span className="text-red">-{totalDeletions}</span>
           </button>
         )}
-        <div className="flex-1" />
+        <div className="min-w-0 flex-1" />
         {/* 在当前对话内切换悬浮执行视图 */}
         <div className="inline-flex shrink-0 items-center gap-0.5 rounded-lg bg-subtle p-0.5 text-[11.5px]">
           <button
@@ -451,13 +450,9 @@ export function TaskThread(props: TaskThreadProps) {
             )}
           </button>
         </div>
-        <TaskCloudHistory taskId={task.id} localLastSeq={detail?.lastSeq ?? 0} />
-        <button type="button" className={ICON_BTN} onClick={onRefresh} title="刷新任务事件">
-          <RotateCw size={14} />
-        </button>
-        <button type="button" className={ICON_BTN} onClick={onOpenWeb} title="打开 Web 完整工作台">
-          <ExternalLink size={14} />
-        </button>
+        <ThreadActions key={task.id} taskId={task.id} localLastSeq={detail?.lastSeq ?? 0}
+          showMemory={!task.workerId} memoryDisabled={props.memoryDisabled}
+          onRefresh={onRefresh} onOpenWeb={onOpenWeb} />
         {toolbar}
       </header>
 
@@ -1349,6 +1344,7 @@ export function ApprovalCard({
   onResolve: (approvalId: string, approved: boolean, feedback?: string) => void;
 }) {
   const { approval, resolved, approved } = item;
+  const { t } = useI18n();
   const [rejectingPlan, setRejectingPlan] = React.useState(false);
   const [planFeedback, setPlanFeedback] = React.useState("");
   const isResolved = resolved || item.expired || !pending;
@@ -1380,6 +1376,7 @@ export function ApprovalCard({
         )}
       </div>
       <div className="mb-2 text-[12.5px] leading-[1.6] break-words text-fg-muted">{approval.summary}</div>
+      <ApprovalBoundary approval={approval} />
       {approval.payload.plan ? (
         <div className="mb-2 rounded-lg bg-surface/80 p-2.5">
           <div className="mb-2 text-[12px] leading-[1.6] text-fg">{approval.payload.plan.goalSummary}</div>
@@ -1406,6 +1403,7 @@ export function ApprovalCard({
       {approval.payload.unifiedDiff && (
         <DiffView diffText={approval.payload.unifiedDiff} filePath={approval.payload.filePath} />
       )}
+      {!isResolved && <ApprovalOnceNote />}
       {!isResolved && (
         <div className="mt-2.5 flex gap-2">
           <button
@@ -1415,7 +1413,7 @@ export function ApprovalCard({
             onClick={() => onResolve(approval.approvalId, true)}
           >
             {busy === "approve" ? <Loader2 size={13} className="animate-spin" /> : <Check size={13} />}
-            {approval.actionType === "terminal.complete" ? "确认并提交" : "允许执行"}
+            {approval.actionType === "terminal.complete" ? "确认并提交" : t("permission.approval.once")}
           </button>
           <button
             type="button"

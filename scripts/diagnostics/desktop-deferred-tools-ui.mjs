@@ -45,10 +45,64 @@ try {
   const show = visible => page.evaluate(visible => window.deferredFixture.showDock(visible), visible);
 
   assert.deepEqual(await terminals(), []);
-  await select("browser");
+  // Click the actual task thread, rather than driving the store to simulate its controls.
+  await page.getByText("梳理项目结构并生成 README", { exact: true }).first().click();
+  const header = page.locator("[data-thread-header]");
+  const actions = header.getByRole("button", { name: "会话操作", exact: true });
+  const opener = header.getByRole("button", { name: "打开右侧工作面板" });
+  const dock = page.getByRole("complementary", { name: "右侧工作面板" });
+  const closeDock = dock.getByRole("button", { name: "收起右侧工作面板" });
+  const noOverlap = async () => {
+    const geometry = await header.evaluate(el => {
+      const rect = el.getBoundingClientRect();
+      const visible = [...el.querySelectorAll("button")].map(b => b.getBoundingClientRect())
+        .filter(box => box.width && box.height).sort((a, b) => a.left - b.left);
+      return rect.width >= 1 && el.scrollWidth <= el.clientWidth + 1
+        && visible.every((box, i) => box.left >= rect.left - 1 && box.right <= rect.right + 1 &&
+          (!i || box.left >= visible[i - 1].right - 1));
+    });
+    assert(geometry, "task header controls overlap or extend outside their pane");
+  };
+  for (const width of [1440, 1024, 820]) {
+    await page.setViewportSize({ width, height: 900 });
+    await noOverlap();
+  }
+  await page.setViewportSize(contextOptions.viewport);
+  assert.equal(await header.getByRole("button", { name: /打开浏览器|打开代码审查|查看云端历史|刷新任务事件|打开 Web/ }).count(), 0);
+  await actions.focus();
+  await page.keyboard.press("Enter");
+  const menu = page.getByRole("dialog", { name: "会话操作" });
+  await menu.getByRole("button", { name: "云端历史" }).click();
+  await menu.getByText(/当前任务的云端同步|当前引擎不支持云端历史/).waitFor();
+  await menu.getByRole("button", { name: "会话操作" }).click();
+  await menu.getByRole("button", { name: "本会话记忆" }).click();
+  await menu.locator("[data-thread-memory]").waitFor();
+  await page.keyboard.press("Escape");
+  await actions.waitFor();
+  await page.waitForFunction(() => document.activeElement?.getAttribute("aria-label") === "会话操作");
+  await actions.click();
+  await menu.getByRole("button", { name: "刷新任务事件" }).click();
+  await menu.waitFor({ state: "hidden" });
+  await opener.click();
+  await dock.waitFor();
+  assert.equal(await header.getByRole("button", { name: /工作面板/ }).count(), 0);
+  await noOverlap();
+  await page.setViewportSize({ width: 1040, height: 820 });
+  await noOverlap();
+  await page.setViewportSize(contextOptions.viewport);
+  await dock.getByRole("button", { name: "添加功能标签" }).click();
+  await dock.getByRole("group", { name: "所有工具" }).getByRole("button", { name: "代码审查" }).click();
+  await dock.getByRole("tab", { name: "代码审查" }).waitFor();
+  await closeDock.click();
+  await opener.waitFor();
+  await page.waitForFunction(() => document.activeElement?.getAttribute("aria-label") === "打开右侧工作面板");
+  await opener.click();
+  await dock.getByRole("button", { name: "添加功能标签" }).click();
+  await dock.getByRole("group", { name: "所有工具" }).getByRole("button", { name: "浏览器" }).click();
   await page.locator("#dock-pane-browser").waitFor();
   assert(!requests.some(url => /TerminalPane/.test(url)));
   assert.deepEqual(await terminals(), []);
+  console.log("PASS task header, keyboard actions, split pane bounds, dock navigation, focus return");
 
   await select("terminal");
   await page.waitForFunction(async () => (await window.deferredFixture.terminals()).length === 1);

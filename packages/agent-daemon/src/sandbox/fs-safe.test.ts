@@ -2,8 +2,11 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { EngineSettingsSchema } from "@myagent/protocol-sdk";
+import { engineSettings } from "../system/settings.js";
 import { createWorkspaceTools, resolveSafePathInRoots } from "./fs-safe.js";
+import { WORKSPACE_WRITE_PATH_DENIED } from "./workspace-write-path.js";
 
 let base: string;
 let primary: string;
@@ -70,6 +73,39 @@ describe("resolveSafePathInRoots", () => {
 });
 
 describe("createWorkspaceTools 多根", () => {
+  it("hard denies file mutations without asking in read-only and keeps reads available", async () => {
+    const settings = vi.spyOn(engineSettings, "get").mockReturnValue(EngineSettingsSchema.parse({ sandbox: { mode: "read-only" } }));
+    try {
+      const approve = vi.fn(async () => ({ approved: true }));
+      const tools = createWorkspaceTools(roots(), "readonly_test", approve);
+      const call = { toolCallId: "read-only", messages: [] };
+      expect(await tools["fs.readFile"].execute!({ filePath: "a.txt" }, call)).toHaveProperty("content", "primary-a");
+      expect(await tools["fs.writeFile"].execute!({ filePath: "guarded.txt", newContent: "new", reason: "fixture" }, call))
+        .toMatchObject({ status: "denied", code: "READ_ONLY" });
+      expect(await tools["fs.editFile"].execute!({ filePath: "a.txt", oldText: "primary-a", newText: "new", reason: "fixture" }, call))
+        .toMatchObject({ status: "denied", code: "READ_ONLY" });
+      expect(approve).not.toHaveBeenCalled();
+      expect(fs.existsSync(path.join(primary, "guarded.txt"))).toBe(false);
+    } finally { settings.mockRestore(); }
+  });
+
+  it("uses canonical target for path policies and rechecks read-only after an approval", async () => {
+    const settings = vi.spyOn(engineSettings, "get").mockReturnValue(EngineSettingsSchema.parse({ sandbox: { mode: "workspace-write" } }));
+    try {
+      let answer!: (decision: { approved: boolean }) => void;
+      const approval = vi.fn((_req: unknown) => new Promise<{ approved: boolean }>(resolve => { answer = resolve; }));
+      const tools = createWorkspaceTools(roots(), "guarded", approval);
+      const result = tools["fs.writeFile"].execute!({
+        filePath: path.join(primary, "guarded.txt"), newContent: "new", reason: "fixture"
+      }, { toolCallId: "mode-changed", messages: [] });
+      expect(approval).toHaveBeenCalledWith(expect.objectContaining({ payload: expect.objectContaining({ policyPath: "guarded.txt" }) }));
+      settings.mockReturnValue(EngineSettingsSchema.parse({ sandbox: { mode: "read-only" } }));
+      answer({ approved: true });
+      expect(await result).toMatchObject({ status: "denied", code: "READ_ONLY" });
+      expect(fs.existsSync(path.join(primary, "guarded.txt"))).toBe(false);
+    } finally { settings.mockRestore(); }
+  });
+
   it("fs.readFile 可按 root 读取附加根文件", async () => {
     const tools = createWorkspaceTools(roots(), "task_test", async () => ({ approved: true }));
     const read = tools["fs.readFile"];
@@ -87,6 +123,47 @@ describe("createWorkspaceTools 多根", () => {
     const write = await tools["fs.writeFile"].execute!({ root: outside, filePath: "a.txt", newContent: "bad", reason: "test" }, {} as never);
     expect(write).toMatchObject({ error: expect.stringContaining("未知的根目录") });
     expect(fs.readFileSync(path.join(primary, "a.txt"), "utf8")).toBe("primary-a");
+  });
+
+  it("returns actionable write errors for external, escaping, and symlinked targets without approving or remapping", async () => {
+    const approval = vi.fn(async () => ({ approved: true }));
+    const tools = createWorkspaceTools(roots(), "task_test", approval);
+    const call = { toolCallId: "test", messages: [] };
+    const escape = path.join(primary, "write-escape");
+    fs.symlinkSync(outside, escape, process.platform === "win32" ? "junction" : "dir");
+    const externalFile = path.join(outside, "r4-verify", "replay-check.mts");
+    const initialWrite = { filePath: externalFile, newContent: "safe fixture", reason: "test" };
+    const denied = {
+      code: WORKSPACE_WRITE_PATH_DENIED,
+      error: expect.stringContaining("拒绝访问工作区之外的路径"),
+      hint: expect.stringContaining("相对 filePath")
+    };
+    expect(await tools["fs.writeFile"].execute!(initialWrite, call)).toMatchObject(denied);
+    expect(await tools["fs.writeFile"].execute!({ ...initialWrite, filePath: "../outside/secret.txt" }, call)).toMatchObject(denied);
+    expect(await tools["fs.editFile"].execute!({
+      filePath: path.join(outside, "secret.txt"), oldText: "top-secret", newText: "changed", reason: "test"
+    }, call)).toMatchObject(denied);
+    expect(await tools["fs.writeAsset"].execute!({
+      filePath: "write-escape/asset.svg", text: "<svg />", reason: "test"
+    }, call)).toMatchObject(denied);
+    expect(await tools["fs.writeFile"].execute!({
+      ...initialWrite, root: "extra", filePath: path.join(primary, "a.txt")
+    }, call)).toMatchObject(denied);
+    expect(await tools["fs.writeFile"].execute!({ ...initialWrite, root: outside }, call)).toMatchObject({
+      code: WORKSPACE_WRITE_PATH_DENIED, error: expect.stringContaining("可用根目录")
+    });
+    expect(approval).not.toHaveBeenCalled();
+    expect(fs.existsSync(externalFile)).toBe(false);
+    expect(fs.existsSync(path.join(primary, ".ocira"))).toBe(false);
+    expect(fs.readFileSync(path.join(outside, "secret.txt"), "utf8")).toBe("top-secret");
+
+    const inside = ".ocira/verify/replay-check.mts";
+    expect(await tools["fs.writeFile"].execute!({ ...initialWrite, filePath: inside }, call)).toMatchObject({
+      status: "applied", filePath: inside, root: "primary"
+    });
+    expect(approval).toHaveBeenCalledTimes(1);
+    expect(fs.readFileSync(path.join(primary, inside), "utf8")).toBe(initialWrite.newContent);
+    expect(fs.existsSync(externalFile)).toBe(false);
   });
 
   it("fs.listRoots 返回主根与附加根", async () => {

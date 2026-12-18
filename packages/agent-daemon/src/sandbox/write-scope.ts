@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { CoreTool } from "ai";
+import { isWorkspaceWriteTool, workspaceWritePathDenied } from "./workspace-write-path.js";
 
 /** Undefined takes an exclusive writer slot. [] is a strictly read-only claim. */
 export type WriteScope = readonly string[] | undefined;
@@ -69,7 +70,6 @@ const readTools = new Set([
   "fs.readFile", "fs.listDir", "fs.searchCode", "fs.listRoots", "git.diff", "git.status",
   "agent.reportProgress", "agent.readHandoff", "plan.update", "user.ask", "history.readRound"
 ]);
-const writeTools = new Set(["fs.writeFile", "fs.editFile", "fs.writeAsset"]);
 const normalized = (name: string) => name.replaceAll("_", ".");
 
 export function scopeDescription(scope: WriteScope): string {
@@ -81,20 +81,25 @@ export function scopeDescription(scope: WriteScope): string {
 /** Apply after combining every source (including dynamically supplied tools), before profile selection. */
 export function scopeTools(catalog: Record<string, CoreTool>, root: string, scope: WriteScope): Record<string, CoreTool> {
   if (!scope) return catalog;
+  const scopedDenial = (error: string) => workspaceWritePathDenied(error,
+    `原调用未执行。省略 root，并在本节点已声明的写入范围内选择相对 filePath 后重试：${JSON.stringify(scope)}。` +
+    "如果这些路径不能满足任务，报告阻塞，不要改用其他工具或擅自扩大写入范围。");
   const output: Record<string, CoreTool> = {};
   for (const [key, entry] of Object.entries(catalog)) {
     const name = normalized(key);
     if (readTools.has(name)) output[key] = entry;
-    if (!scope.length || !writeTools.has(name) || !entry.execute) continue;
+    if (!scope.length || !isWorkspaceWriteTool(name) || !entry.execute) continue;
     const execute = entry.execute;
     output[key] = {
       ...entry,
       execute: async (args, context) => {
-        if (args.root != null && args.root !== "" && args.root !== ".") return { error: "只允许写入主项目" };
+        if (args.root != null && args.root !== "" && args.root !== ".") {
+          return scopedDenial("只允许写入主项目");
+        }
         try {
           args = { ...args, root: undefined, filePath: assertScopedPath(root, scope, args.filePath) };
         } catch (e) {
-          return { error: e instanceof Error ? e.message : "写入范围无效" };
+          return scopedDenial(e instanceof Error ? e.message : "写入范围无效");
         }
         return execute(args, context);
       }
@@ -105,6 +110,6 @@ export function scopeTools(catalog: Record<string, CoreTool>, root: string, scop
 
 export function requireScopedDelivery(scope: WriteScope, receipts?: readonly { toolName: string; status: string }[]): void {
   if (!scope?.length) return;
-  const writes = receipts?.filter((entry) => writeTools.has(normalized(entry.toolName)));
+  const writes = receipts?.filter((entry) => isWorkspaceWriteTool(entry.toolName));
   if (!writes?.length || writes.at(-1)?.status !== "ok") throw new Error("未取得范围内的成功写入回执，不放行依赖任务");
 }

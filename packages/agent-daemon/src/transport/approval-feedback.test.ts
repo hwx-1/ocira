@@ -11,6 +11,7 @@ test("approval resolves once and rejection feedback reaches next round context",
   process.env.DAEMON_DB_PATH = path.join(home, "approval.db");
   const { DaemonControlHub } = await import("./ws-server.js");
   const { daemonDb } = await import("../db/sqlite.js");
+  const { engineSettings } = await import("../system/settings.js");
 
   const taskId = "task_approval_test";
   daemonDb.createTask({ id: taskId, prompt: "原始需求", workspacePath: home, status: "running" });
@@ -51,6 +52,27 @@ test("approval resolves once and rejection feedback reaches next round context",
   const resolved = broadcasts.filter((event) => event.type === "approval.resolved");
   assert.equal(resolved.length, 1);
   assert.equal(resolved[0].feedback, "先补测试");
+
+  engineSettings.update({ sandbox: { mode: "full-access" }, approval: { policy: "by-risk" } });
+  const stillAsks = requestApproval.call(fake, {
+    approvalId: "full_access_policy", taskId, actionType: "pty.execCommand", riskLevel: "high",
+    summary: "需要审批的命令", payload: { command: "pnpm test" }
+  });
+  assert.equal(pendingApprovals.has("full_access_policy"), true);
+  assert.equal(resolveApproval.call(fake, "full_access_policy", false), true);
+  assert.equal((await stillAsks).approved, false);
+
+  engineSettings.update({ sandbox: { mode: "read-only" }, approval: { policy: "never" } });
+  const denied = await requestApproval.call(fake, {
+    approvalId: "readonly_policy", taskId, actionType: "fs.writeFile", riskLevel: "medium",
+    summary: "当前档位不允许写入", payload: { filePath: "example.txt", policyPath: "example.txt" }
+  });
+  assert.equal(denied.approved, false);
+  assert.match(denied.feedback ?? "", /只读/);
+  assert.equal(pendingApprovals.has("readonly_policy"), false);
+  assert.equal(broadcasts.some(e => e.approvalId === "readonly_policy" && e.type === "approval.required"), false);
+  assert.equal(broadcasts.some(e => e.approvalId === "readonly_policy" && e.type === "approval.resolved" && e.approved === false), true);
+  assert.equal(daemonDb.getApproval("readonly_policy")?.status, "rejected");
 
   daemonDb.appendTaskEvent(taskId, { type: "task.follow_up", prompt: "本轮新指令", round: 2 });
   const build = (DaemonControlHub.prototype as unknown as {

@@ -23,7 +23,6 @@ import type { SectionId } from "./settings/registry";
 import { dockLayout } from "../lib/dock-layout";
 import { useShell, type PaneInit } from "../store/shell";
 import { Composer, type PendingAttachment } from "./Composer";
-import { ThreadMemoryControls } from "./ThreadMemoryControls";
 import { FullAccessConfirmDialog } from "./FullAccessConfirmDialog";
 import { canMigrateEditors } from "../lib/editor-migration";
 import { finishMigrationOnboarding, migrationOnboardingPending } from "../lib/migration-onboarding";
@@ -191,6 +190,11 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
   const [quickOpenNonce, setQuickOpenNonce] = useState(0);
   const [dockMenuOpen, setDockMenuOpen] = useState(false);
   const [fullAccessConfirmOpen, setFullAccessConfirmOpen] = useState(false);
+  const permissionSettingsReady = daemonSettings.connected && daemonSettings.ready === true;
+  const canEditPermissions = permissionSettingsReady && !daemonSettings.loading && !daemonSettings.saving;
+  useEffect(() => {
+    if (!permissionSettingsReady) setFullAccessConfirmOpen(false);
+  }, [permissionSettingsReady]);
   // Never inspect another editor at launch. The invitation only opens the wizard.
   const [migrationOpen, setMigrationOpen] = useState(false);
   const mayOfferMigration = useRef(canMigrateEditors && migrationOnboardingPending());
@@ -602,22 +606,24 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
 
   const applySandboxMode = useCallback(
     (mode: SandboxMode) => {
+      if (!canEditPermissions || mode === daemonSettings.settings.sandbox.mode) return;
       void daemonSettings
         .update({ sandbox: { mode } })
         .catch((err) => setSubmitError(err instanceof Error ? err.message : String(err)));
     },
-    [daemonSettings.update]
+    [canEditPermissions, daemonSettings.update, daemonSettings.settings.sandbox.mode]
   );
 
   const handleSandboxModeChange = useCallback(
     (mode: SandboxMode) => {
-      if (mode === "full-access" && daemonSettings.settings.sandbox.mode !== "full-access") {
+      if (!canEditPermissions || mode === daemonSettings.settings.sandbox.mode) return;
+      if (mode === "full-access") {
         setFullAccessConfirmOpen(true);
         return;
       }
       applySandboxMode(mode);
     },
-    [applySandboxMode, daemonSettings.settings.sandbox.mode]
+    [applySandboxMode, canEditPermissions, daemonSettings.settings.sandbox.mode]
   );
 
   const enabledExperts = useMemo(() => ws.experts.filter((expert) => expert.enabled), [ws.experts]);
@@ -830,10 +836,14 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
             : "继续任务…（/ 召唤 Skill · @ 召唤 Bot）"
           : "描述任务…（/ 召唤 Skill · @ 召唤 Bot）"
       }
-      workspace={effectiveWorkspace}
+      workspace={selectedTask
+        ? (detail?.worktree?.state ?? selectedTask.worktreeState) === "discarded"
+          ? ""
+          : detail?.worktree?.worktreePath || selectedTask.worktreePath || selectedTask.workspacePath
+        : effectiveWorkspace}
       onWorkspaceChange={handleWorkspaceChange}
       onRegisterProject={(p, name) => ws.addProject(p, name)}
-      extraRoots={extraRoots}
+      extraRoots={selectedTask ? selectedTask.extraRoots ?? [] : extraRoots}
       onExtraRootsChange={handleExtraRootsChange}
       recentWorkspaces={recentWorkspaces}
       experts={enabledExperts}
@@ -857,7 +867,11 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
       isolation={selectedTask ? selectedTask.isolation ?? "local" : isolation}
       onIsolationChange={handleIsolationChange}
       sandboxMode={daemonSettings.settings.sandbox.mode}
+      approvalPolicy={daemonSettings.settings.approval.policy}
+      permissionSettingsReady={permissionSettingsReady}
+      permissionSettingsBusy={!canEditPermissions}
       onSandboxModeChange={handleSandboxModeChange}
+      onOpenApprovalSettings={() => showSettings("configuration")}
       branchName={selectedTask?.branchName}
       running={Boolean(taskRunning)}
       onStop={() => void handleStop()}
@@ -1041,7 +1055,7 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
             onOpenTask={handleSelect}
             disabled={ws.connState !== "open"}
             dockOpen={dockSplit}
-            toolbar={<DockToolsButton compact />}
+            toolbar={<DockToolsButton />}
             onProjectPathChange={setGroupProjectPath}
           />
         </DeferredWorkspaceView>
@@ -1078,10 +1092,8 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
           onRefresh={handleRefresh}
           onOpenWeb={() => window.open(WEB_WORKBENCH_URL, "_blank", "noreferrer")}
           changesOpen={dockSplit}
-          toolbar={<>
-            {!selectedTask.workerId && <ThreadMemoryControls target={{ kind: "task", id: selectedTask.id }} disabled={ws.connState !== "open"} />}
-            <DockToolsButton compact />
-          </>}
+          memoryDisabled={ws.connState !== "open"}
+          toolbar={<DockToolsButton />}
           onOpenChanges={(filePath?: string) => {
             if (filePath) setFocusChangeFile({ path: filePath, nonce: Date.now() });
             setDockTab("changes");
@@ -1130,7 +1142,7 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
               key={chatBot.id}
               bot={chatBot}
               dockOpen={dockSplit}
-              toolbar={<DockToolsButton compact />}
+              toolbar={<DockToolsButton />}
               visible={botChatVisible && !primaryHidden && !panel && !quickCreateBotMode}
               autoKickoff={kickoffBotId === chatBot.id}
               onKickoffConsumed={() => setKickoffBotId((cur) => (cur === chatBot.id ? null : cur))}
@@ -1170,7 +1182,7 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
         >
           <div className="flex shrink-0 items-center justify-between gap-2 border-b border-line px-3 py-1.5">
             <button type="button" className="rounded-lg px-2 py-1 text-xs text-fg-muted hover:bg-hover hover:text-fg" onClick={() => setView("tasks")}>返回任务</button>
-            <DockToolsButton compact />
+            <DockToolsButton />
           </div>
           <div className="min-h-0 flex-1">
             <DeferredWorkspaceView>
@@ -1529,9 +1541,12 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
       </DeferredWorkspaceView>}
 
       <FullAccessConfirmDialog
-        open={fullAccessConfirmOpen}
+        open={fullAccessConfirmOpen && permissionSettingsReady}
+        policy={daemonSettings.settings.approval.policy}
+        confirmDisabled={!canEditPermissions}
         onCancel={() => setFullAccessConfirmOpen(false)}
         onConfirm={() => {
+          if (!canEditPermissions) return;
           setFullAccessConfirmOpen(false);
           applySandboxMode("full-access");
         }}

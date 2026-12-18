@@ -20,10 +20,15 @@ type WireRequest = {
 type Event = { type: string; taskId?: string; status?: string; nodeId?: string; chunkKind?: string;
   approvalId?: string; actionType?: string; plan?: unknown; checkpoint?: unknown };
 
-test("桌面 stdio：8192 窗口下创建双节点计划，经审批执行同步并独立核验一次", async () => {
+test.each(["static", "corrected", "unresolved"] as const)("桌面 stdio：8192 窗口下双节点执行与验证（%s）", async (scenario) => {
+  const staticOnly = scenario === "static";
+  const corrected = scenario === "corrected";
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "ocira-planned-8k-"));
   const workspace = path.join(home, "fixture");
   const marker = path.join(workspace, "sync-marker.md");
+  const outsidePath = path.join(home, "r4-verify", "replay-check.mts");
+  const relativePath = ".ocira/verify/replay-check.mts";
+  const insidePath = path.join(workspace, relativePath);
   const content = "SYNC_MAIN_FIXTURE_V2\n";
   const model = "planned-short-window-fixture";
   const plan = {
@@ -32,7 +37,8 @@ test("桌面 stdio：8192 窗口下创建双节点计划，经审批执行同步
       { id: "sync", title: "同步本地版本", expertId: "general-assistant",
         instruction: "更新 sync-marker.md 为当前 main 的版本标记，不连接远端。", dependsOn: [], isVerificationStep: false },
       { id: "verify", title: "独立核对版本", expertId: "general-assistant",
-        instruction: "仅静态核查 sync-marker.md 中落盘的版本标记，不修改任何文件，也不需要命令或网络。", dependsOn: ["sync"], isVerificationStep: true }
+        instruction: staticOnly ? "仅静态核查 sync-marker.md 中落盘的版本标记，不修改任何文件，也不需要命令或网络。"
+          : "写入临时回归验证文件，为其运行 npm test，并报告测试结果。", dependsOn: ["sync"], isVerificationStep: true }
     ]
   };
   const bodies: WireRequest[] = [];
@@ -58,11 +64,18 @@ test("桌面 stdio：8192 窗口下创建双节点计划，经审批执行同步
       return;
     }
     const step = bodies.length;
-    const call = step === 2 ? { name: "fs_writeFile", arguments: JSON.stringify({
-      filePath: "sync-marker.md", newContent: content, reason: "同步测试版本标记"
-    }) } : step === 4 ? { name: "fs_readFile", arguments: '{"filePath":"sync-marker.md"}' } : undefined;
+    const writeFile = (filePath: string, newContent: string, reason: string) =>
+      ({ name: "fs_writeFile", arguments: JSON.stringify({ filePath, newContent, reason }) });
+    const call = step === 2 ? writeFile("sync-marker.md", content, "同步测试版本标记")
+      : step === 4 ? staticOnly ? { name: "fs_readFile", arguments: '{"filePath":"sync-marker.md"}' }
+        : writeFile(outsidePath, "fixture", "临时回归验证文件")
+      : corrected && step === 5 ? writeFile(relativePath, "fixture", "改用工作区内路径")
+      : corrected && step === 6 ? { name: "pty_execCommand", arguments: '{"command":"npm test","reason":"检查验证文件"}' }
+      : undefined;
     const text = step === 3 ? "已同步版本标记，交付 SYNC_HANDOFF_V2。"
-      : step === 5 ? "已独立读取落盘标记，仅作静态核查。\n[VERIFY_PASSED]" : "意外的测试请求。";
+      : staticOnly && step === 5 ? "已独立读取落盘标记，仅作静态核查。\n[VERIFY_PASSED]"
+      : corrected && step === 7 ? "已执行回归测试，确认工作区内的验证文件有效。\n[VERIFY_PASSED]"
+      : !corrected && step === 5 ? "仅声明验证通过，并未完成验证。\n[VERIFY_PASSED]" : "意外的测试请求。";
     res.writeHead(200, { "content-type": "text/event-stream" });
     const emit = (delta: object, finish_reason: string | null) => {
       const choices = [{ index: 0, delta, finish_reason }];
@@ -83,10 +96,16 @@ test("桌面 stdio：8192 窗口下创建双节点计划，经审批执行同步
   try {
     fs.mkdirSync(workspace);
     fs.writeFileSync(marker, "SYNC_MAIN_FIXTURE_V1\n");
+    if (corrected) {
+      fs.writeFileSync(path.join(workspace, "package.json"), '{"scripts":{"test":"node verify-fixture.cjs"}}');
+      fs.writeFileSync(path.join(workspace, "verify-fixture.cjs"),
+        `require('node:assert/strict').equal(require('node:fs').readFileSync(${JSON.stringify(relativePath)}, 'utf8'), 'fixture');`);
+    }
     const env = {
       ...windowsTestHome(home),
       PATH: [path.dirname(process.execPath), process.env.PATH].join(path.delimiter),
       HOME: home, MYAGENT_HOME: home, DAEMON_DB_PATH: path.join(home, "test.db"),
+      ...(process.platform !== "win32" ? { SHELL: "/bin/sh" } : {}),
       EXPERTS_DIR: path.join(home, "experts"), TASK_QUEUE_AUTO: "0", BOT_WEBHOOK_ENABLED: "0",
       SANDBOX_MODE: "workspace-write", MYAGENT_TRANSPORT: "stdio", MYAGENT_ORCHESTRATOR_MODE: "auto",
       GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: os.devNull
@@ -155,22 +174,46 @@ test("桌面 stdio：8192 窗口下创建双节点计划，经审批执行同步
     expect(fs.readFileSync(marker, "utf8")).toBe("SYNC_MAIN_FIXTURE_V1\n");
     expect(await rpc("approval.resolve", { approvalId: write.approvalId, approved: true })).toEqual({ resolved: true });
 
+    if (corrected) {
+      const retry = await waitFor(e => e.type === "approval.required" && e.actionType === "fs.writeFile" && e.approvalId !== write.approvalId);
+      expect(bodies).toHaveLength(5);
+      expect(fs.existsSync(insidePath)).toBe(false);
+      expect(fs.existsSync(outsidePath)).toBe(false);
+      expect(await rpc("approval.resolve", { approvalId: retry.approvalId, approved: true })).toEqual({ resolved: true });
+      const check = await waitFor(e => e.type === "approval.required" && e.actionType === "pty.execCommand");
+      expect(await rpc("approval.resolve", { approvalId: check.approvalId, approved: true })).toEqual({ resolved: true });
+    }
+
     const finish = await waitFor(e => e.type === "task.finished");
-    expect(finish.status, JSON.stringify(events) + stderr).toBe("completed");
-    expect(finish.checkpoint).toMatchObject({ total: 2, completed: 2, verified: 1, failed: 0 });
+    const succeeded = staticOnly || corrected;
+    expect(finish.status, JSON.stringify(events) + stderr).toBe(succeeded ? "completed" : "failed");
+    expect(finish.checkpoint).toMatchObject({ total: 2, completed: succeeded ? 2 : 1, verified: succeeded ? 1 : 0, failed: succeeded ? 0 : 1 });
     expect(events.filter(e => e.taskId === taskId && e.type === "approval.required").map(e => e.actionType))
-      .toEqual(["plan.review", "fs.writeFile"]);
-    expect(bodies.map(body => Boolean(body.stream))).toEqual([false, true, true, true, true]);
+      .toEqual(["plan.review", "fs.writeFile", ...(corrected ? ["fs.writeFile", "pty.execCommand"] : [])]);
+    expect(bodies.map(body => Boolean(body.stream))).toEqual([false, true, true, true, true, ...(corrected ? [true, true] : [])]);
     expect(bodies[1].tools?.map(t => t.function.name)).toEqual(expect.arrayContaining(["fs_writeFile", "pty_execCommand"]));
     expect(bodies[1].tools?.map(t => t.function.name)).not.toContain("agent_create");
     const checks = events.filter(e => e.taskId === taskId && e.type === "dag.node_update" &&
       (e.nodeId === "sync" || e.nodeId === "verify") && e.chunkKind === "status")
       .map(e => [e.nodeId, e.status]);
-    expect(checks).toEqual([["sync", "running"], ["sync", "completed"], ["verify", "running"], ["verify", "completed"]]);
+    expect(checks).toEqual([["sync", "running"], ["sync", "completed"], ["verify", "running"], ["verify", succeeded ? "completed" : "failed"]]);
     expect(fs.readFileSync(marker, "utf8")).toBe(content);
     expect(bodies[2].messages.some(m => m.role === "tool" && m.content.includes('"status":"applied"'))).toBe(true);
     expect(JSON.stringify(bodies[3].messages)).toContain("SYNC_HANDOFF_V2");
-    expect(bodies[4].messages.some(m => m.role === "tool" && m.content.includes("SYNC_MAIN_FIXTURE_V2"))).toBe(true);
+    if (staticOnly) {
+      expect(bodies[4].messages.some(m => m.role === "tool" && m.content.includes("SYNC_MAIN_FIXTURE_V2"))).toBe(true);
+    } else {
+      expect(bodies[4].messages.find(m => m.role === "tool")?.content).toContain("WORKSPACE_WRITE_PATH_DENIED");
+      expect(bodies[4].messages.find(m => m.role === "tool")?.content).toContain("相对 filePath");
+      expect(fs.existsSync(outsidePath)).toBe(false);
+      if (corrected) {
+        expect(fs.readFileSync(insidePath, "utf8")).toBe("fixture");
+        expect(bodies[6].messages.some(m => m.role === "tool" && m.content.includes('"exitCode":0'))).toBe(true);
+      } else {
+        expect(JSON.stringify(events)).toContain("工作区路径限制");
+        expect(fs.existsSync(insidePath)).toBe(false);
+      }
+    }
     for (const body of bodies) {
       expect(body.model).toBe(model);
       expect(estimateContextTokens([body.messages, body.tools ?? [], body.response_format ?? null])).toBeLessThan(6554);

@@ -251,6 +251,7 @@ export interface WorktreeView {
 
 export interface EphemeralAgentView {
   id: string;
+  collaboratorId?: string;
   name: string;
   role: "lead" | "worker";
   parentAgentId: string;
@@ -541,6 +542,7 @@ export function applyTaskEvent(detail: TaskDetail, ev: Record<string, unknown>):
             ...cur.agents,
             {
               id: agentId,
+              collaboratorId: typeof ev.collaboratorId === "string" ? ev.collaboratorId : undefined,
               name: agentName,
               role,
               parentAgentId: String(ev.parentAgentId ?? ""),

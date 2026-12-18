@@ -6,6 +6,7 @@ export type ToolReceipt = {
   fields?: Record<string, unknown>;
   protected: boolean;
   readFile: boolean;
+  delegated?: { id: string; status: string; text: string }[];
 };
 
 const controlKeys = ["approved", "approval", "approvalId", "permissions", "permission", "decision", "feedback"];
@@ -33,8 +34,16 @@ export function inspectReceipt(name: string, value: unknown, isError = false): T
     if (key === "error" && v && typeof v === "object") fields.isError = true;
   }
   if (isError) fields.isError = true;
+  const delegated = /^agent[._]waitTasks$/.test(name) && Array.isArray(data?.tasks) && data.tasks.length <= 64
+    ? data.tasks.flatMap((task: unknown) => {
+        if (!task || typeof task !== "object") return [];
+        const { id, status, output, error } = task as Record<string, unknown>;
+        if (typeof id !== "string" || typeof status !== "string") return [];
+        return [{ id: id.slice(0, 100), status: status.slice(0, 30),
+          text: typeof error === "string" ? error : typeof output === "string" ? output : "" }];
+      }) : undefined;
   return {
-    raw, encoded,
+    raw, encoded, delegated,
     fields: Object.keys(fields).length ? fields : undefined,
     readFile: /^fs[._]readFile$/.test(name),
     // Decisions, including rejected edits and user review feedback, and the
@@ -57,6 +66,31 @@ function excerpt(raw: string, chars: number) {
  * from appearing to be the complete file or a new authorization. */
 export function receiptPreview(receipt: ToolReceipt, chars: number, older: boolean): unknown {
   const { raw, encoded, fields, readFile } = receipt;
+  if (receipt.delegated?.length) {
+    // Cap the complete envelope as well as the excerpts: field names and IDs
+    // alone can exhaust a small route when many children report at once.
+    const limit = Math.max(360, chars + 220);
+    const cap = Math.max(40, Math.floor(chars / receipt.delegated.length));
+    const tasks = receipt.delegated.map(t =>
+      ({ id: t.id, status: t.status, excerpt: t.text.length <= cap ? t.text : excerpt(t.text, cap) }));
+    const result = { ...fields, truncated: true, tasks };
+    if (JSON.stringify(result).length <= limit) return encoded ? JSON.stringify(result) : result;
+    const counts: Record<string, number> = {};
+    for (const t of tasks) {
+      const key = ["completed", "failed", "cancelled", "running", "open", "claimed"].includes(t.status) ? t.status : "unknown";
+      counts[key] = (counts[key] ?? 0) + 1;
+    }
+    // waitTasks is a read-only lookup. An omitted worker did not disappear
+    // or succeed by implication; callers can fetch individual task receipts.
+    const smaller = { truncated: true, counts, omitted: tasks.length, tasks: [] as typeof tasks,
+      next: "用已发布的 taskIds 分批调用 agent.waitTasks 查询其余结果" };
+    for (const t of [...tasks].sort((a, b) => Number(b.status === "failed") - Number(a.status === "failed"))) {
+      smaller.tasks.push(t);
+      smaller.omitted--;
+      if (JSON.stringify(smaller).length > limit) { smaller.tasks.pop(); smaller.omitted++; break; }
+    }
+    return encoded ? JSON.stringify(smaller) : smaller;
+  }
   const marker = older ? "较早工具输出已折叠" : "工具结果过长，工具输出已折叠";
   const note = "[" + marker + " · 原长 " + raw.length + " 字符，仅首尾摘录，不代表成功或授权，勿重放有副作用的操作"
     + (readFile ? "；按需用 startLine/endLine 分段读取" : "") + "]";

@@ -41,6 +41,7 @@ import { engineSettings } from "../system/settings.js";
 import { buildDirectives } from "../system/directives.js";
 import { pluginRuntime } from "../plugin-runtime/manager.js";
 import { resolveTaskTools } from "../plugin-runtime/task-tools.js";
+import { ConversationCollaborators } from "./conversation-collaborators.js";
 import { EphemeralAgentSwarm } from "./ephemeral-swarm.js";
 import {
   assessNodeOutput,
@@ -136,6 +137,7 @@ export interface DagEngineHooks {
   runAgentLoop?: typeof runAgentLoop;
   onNodeProgress?: (taskId: string, signal: AbortSignal | undefined, nodes: Iterable<RuntimeDagNode>) => void;
   broadcast: (event: Record<string, unknown>) => void;
+  getCollaboratorOwner?: (taskId: string, signal: AbortSignal | undefined) => string | undefined;
   getDelegationAttempt?: (taskId: string, signal: AbortSignal | undefined) => string | undefined;
   delegationMaySteer?: (taskId: string, signal: AbortSignal | undefined) => boolean;
   registerDelegation?: (taskId: string, signal: AbortSignal | undefined, swarm: EphemeralAgentSwarm) => (() => void) | undefined;
@@ -225,6 +227,8 @@ const GENERAL_ASSISTANT_EXPERT: ExpertConfig = {
 };
 
 export class MultiExpertDagOrchestrator {
+  private readonly collaborators = new ConversationCollaborators();
+  clearCollaborators(taskId?: string) { this.collaborators.clear(taskId); }
   private maxFixRetries = Number(process.env.DAG_MAX_FIX_RETRIES ?? 2);
 
   constructor(private hooks: DagEngineHooks) {}
@@ -609,7 +613,16 @@ ${expertsCatalogText}
       const hasWriters = hasDeclarations || Object.keys(allSystemTools).some((name) => !isReadOnlyTool(name));
       // Snapshot the host execution identity once; late events cannot inherit a newer attempt.
       const delegationAttemptId = this.hooks.getDelegationAttempt?.(taskId, abortSignal);
+      const owner = this.hooks.getCollaboratorOwner?.(taskId, abortSignal);
+      const eligible = owner && !contract && !groupBotPrompt && !groupHandoff && !forcedExpertId
+        && !userPrompt.includes("【用户通过 / 显式召唤的 Skill") && memoryTask && memoryTask.round === round
+        && !memoryTask.archivedAt && !memoryTask.untrustedEvent
+        && !memoryTask.parentTaskId && !memoryTask.workerId && !memoryTask.groupId && !memoryTask.botId && !memoryRound?.disableDocumentOutput;
+      const collaborators = eligible ? this.collaborators.begin(taskId, JSON.stringify([
+        owner, memoryTask.createdAt, workspaceRoot, extraRoots, forcedExpertId, modelSelection, turn.limits
+      ]), round, () => !abortSignal?.aborted && this.hooks.getCollaboratorOwner?.(taskId, abortSignal) === owner) : undefined;
       swarm = new EphemeralAgentSwarm({
+        collaborators, round,
         workspaceRoot,
         taskId,
         broadcast: (event) => this.hooks.broadcast({
@@ -1289,6 +1302,7 @@ ${expertsCatalogText}
       upstreamContext ? "只执行当前节点职责；不要重复已经交付的前置节点工作。对影响本步的接口或未通过的检查按需核对。" : "",
       node.isVerificationStep
         ? "【验证规范】确认待验证的改动后运行本节点所需的集成测试、类型检查或构建，不重复与验收无关的命令。" +
+          "临时脚本也须使用获准的工作区相对路径；没有写权限时使用现有只读验证，不改用其他工具绕过限制。" +
           "若明确要求仅做静态核查，须实际读取相关源码并注明未运行测试。后台检查须等到结果明确。" +
           "请在结论末尾单独一行输出 [VERIFY_PASSED] 或 [VERIFY_FAILED]；不得把声明代替真实工具回执。"
         : node.clarification ? ""
@@ -1298,9 +1312,9 @@ ${expertsCatalogText}
       .join("\n\n");
 
     const swarmGuide = toolProfile && canSwarmDelegate
-      ? "\n需要并行时，按 agent_create → agent_publishTask → agent_waitTasks 协作；简单任务直接完成。"
+      ? "\n简单任务直接完成。续派优先复用 agentId，跨轮查 agent_boardStatus；create → publishTask → waitTasks。"
       : canSwarmDelegate
-      ? "\n\n【多 Agent 并发协同指引】简单任务请直接完成；当需求包含多个可并行的独立子模块或需要多角色分工时，可用 agent.create 创建个性化临时子 Agent（一主多子用 role='worker'，多主多子用 role='lead' 让子组长再带下级执行者），用 agent.publishTask 发布任务让子 Agent 并发认领并阶段性汇报进度，最后用 agent.waitTasks 收集汇总结果。任务完成后系统会自动销毁全部临时 Agent。"
+      ? "\n\n【多 Agent 并发协同指引】简单任务请直接完成。同职责续派先查 agent.boardStatus；同轮直接给已有 agentId 派新任务，跨轮用 previousCollaborators 的 ID 重新取得本轮 agentId，不要假设继承旧对话。当需求包含多个可并行的独立子模块或需要多角色分工时，可用 agent.create 创建个性化临时子 Agent（一主多子用 role='worker'，多主多子用 role='lead' 让子组长再带下级执行者），用 agent.publishTask 发布任务让子 Agent 并发认领并阶段性汇报进度，最后用 agent.waitTasks 收集汇总结果。任务完成后系统会自动销毁全部临时 Agent。"
       : "";
     const contextSources: ContextSource[] = [...memoryContext];
     const botPersonaPrompt = groupBotPrompt || (bot ? loadBotPrompt(bot, {

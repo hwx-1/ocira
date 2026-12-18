@@ -148,7 +148,7 @@ export class McpManager {
     const tool = this.listTools().find((candidate) => candidate.qualifiedId === qualifiedId);
     if (!tool) throw new Error(`MCP 工具未启用或已消失: ${qualifiedId}`);
     const entry = this.servers.get(tool.pluginId)!;
-    const readOnly = tool.annotations?.readOnlyHint === true;
+    const readOnly = tool.annotations?.readOnlyHint === true && tool.annotations?.destructiveHint !== true;
     const startedAt = Date.now();
     const taskId = context.taskId;
     const eventBase = {

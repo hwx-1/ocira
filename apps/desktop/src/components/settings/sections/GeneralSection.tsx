@@ -1,9 +1,11 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useState } from "react";
 import { ShieldAlert } from "lucide-react";
 import { SPEED_PRESETS, type SandboxMode, type Speed } from "@myagent/protocol-sdk";
 import { t, useI18n } from "../../../lib/i18n";
 import { formatKeys } from "../../../lib/shortcuts";
 import { useSettings } from "../context";
+import { FullAccessConfirmDialog } from "../../FullAccessConfirmDialog";
+import { approvalLabelKey } from "../../ExecutionPermissions";
 import { Button, Card, Note, Row, SectionHeader, Segmented, Select, Switch, TextInput } from "../primitives";
 import { executionPreset, useRuntimeSettingsWrite } from "./runtime-settings";
 
@@ -55,17 +57,15 @@ function CommitInput({ value, onCommit, placeholder, disabled, label }: {
 export function GeneralSection() {
   const { lang } = useI18n();
   const isEn = lang === "en";
-  const { daemon, prefs, updatePrefs, connected } = useSettings();
+  const { daemon, prefs, updatePrefs, connected, onNavigate } = useSettings();
   const sandbox = daemon.settings.sandbox;
   const execution = daemon.settings.execution;
   const wakeSupported = typeof navigator !== "undefined" && /Macintosh|Linux/.test(navigator.userAgent);
   const modifier = formatKeys("Mod");
   const [armedFullAccess, setArmedFullAccess] = useState(false);
-  const cancelFullAccess = useRef<HTMLButtonElement>(null);
   const write = useRuntimeSettingsWrite(connected && !daemon.loading && daemon.ready !== false && !daemon.saving);
   const preset = executionPreset(execution);
   useEffect(() => { if (!connected) setArmedFullAccess(false); }, [connected]);
-  useEffect(() => { if (armedFullAccess) cancelFullAccess.current?.focus(); }, [armedFullAccess]);
 
   const setSpeed = (speed: Speed) => {
     if (speed !== preset) void write.run(() => daemon.update({ execution: { speed, ...SPEED_PRESETS[speed] } }));
@@ -107,26 +107,19 @@ export function GeneralSection() {
             onChange={setSandboxMode}
           />
         </Row>
-        {armedFullAccess && (
-          <div role="group" aria-label={t("general.permission.fullAccessWarn")}
-            onKeyDown={(event) => {
-              if (event.key === "Escape") { event.stopPropagation(); setArmedFullAccess(false); }
-            }}>
-          <Row label={t("general.permission.fullAccessWarn")}>
-            <Button buttonRef={cancelFullAccess} onClick={() => setArmedFullAccess(false)}>{t("common.cancel")}</Button>
-            <Button
-              variant="danger"
-              disabled={write.blocked}
-              onClick={() => {
-                setArmedFullAccess(false);
-                void write.run(() => daemon.update({ sandbox: { mode: "full-access" } }));
-              }}
-            >
-              {t("general.permission.fullAccessConfirm")}
-            </Button>
-          </Row>
-          </div>
-        )}
+        <FullAccessConfirmDialog open={armedFullAccess && connected} policy={daemon.settings.approval.policy}
+          confirmDisabled={write.blocked} onCancel={() => setArmedFullAccess(false)}
+          onConfirm={() => {
+            if (write.blocked) return;
+            setArmedFullAccess(false);
+            void write.run(() => daemon.update({ sandbox: { mode: "full-access" } }));
+          }} />
+        <Row label={t("configuration.policy")} desc={t("configuration.policyDesc")}>
+          <Button disabled={write.blocked} onClick={() => onNavigate("configuration")}>
+            {t(approvalLabelKey[daemon.settings.approval.policy])}
+          </Button>
+        </Row>
+        <Note>{t("composer.permission.platformLimits")}</Note>
         <Row label={t("general.allowNetwork")} desc={t("general.allowNetworkDesc")}>
           <Switch
             label={t("general.allowNetwork")}

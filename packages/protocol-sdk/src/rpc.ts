@@ -482,6 +482,7 @@ export type DaemonEvent = (
       type: "ephemeral.agent_created";
       taskId: string;
       agentId: string;
+      collaboratorId?: string;
       name: string;
       role: "lead" | "worker";
       parentAgentId: string;

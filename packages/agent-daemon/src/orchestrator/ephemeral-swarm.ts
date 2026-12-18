@@ -1,3 +1,4 @@
+import { distinctNickname, type CollaboratorLease } from "./conversation-collaborators.js";
 import { preflightWriteScope, requireScopedDelivery, scopesOverlap, scopeTools, type WriteScope } from "../sandbox/write-scope.js";
 import { createHash, randomUUID } from "node:crypto";
 import { tool, type CoreTool } from "ai";
@@ -24,6 +25,9 @@ export interface BoardTaskProgress {
 
 export interface EphemeralAgentRecord {
   id: string;
+  collaboratorId: string;
+  /** This is a new runtime, even when a previous conversation identity is reacquired. */
+  resumed?: boolean;
   name: string;
   role: EphemeralAgentRole;
   parentAgentId: string;
@@ -75,6 +79,8 @@ type SteerReceipt = { requestId: string; text?: string; state: "queued" | "selec
 
 export interface EphemeralSwarmOptions {
   workspaceRoot?: string;
+  collaborators?: CollaboratorLease;
+  round?: number;
   taskId: string;
   broadcast: (event: Record<string, unknown>) => void;
   /** 构建子 Agent 可用的工作区系统工具（不含动态 swarm 工具，swarm 工具由本模块按层级注入） */
@@ -99,6 +105,9 @@ const ALLOWED_SUBAGENT_CAPABILITIES = ["read", "code", "terminal", "git", "brows
  * - 任务/对话结束时自动销毁全部临时 Agent，不留僵尸状态
  */
 export class EphemeralAgentSwarm {
+  private readonly authorities = new Map<string, string>();
+  private readonly signatures = new Map<string, string>();
+  private readonly reusable = new Set<string>();
   private readonly agents = new Map<string, EphemeralAgentRecord>();
   private readonly steering = new Map<string, Map<string, SteerReceipt>>();
   private readonly steeringEnabled = new Set<string>();
@@ -152,6 +161,7 @@ export class EphemeralAgentSwarm {
       destroyed: this.destroyed,
       agents: Array.from(this.agents.values()).map((a) => ({
         id: a.id,
+        collaboratorId: a.collaboratorId,
         name: a.name,
         role: a.role,
         parentAgentId: a.parentAgentId,
@@ -177,8 +187,15 @@ export class EphemeralAgentSwarm {
     };
   }
 
+  private publisherScope(id: string) {
+    const round = this.options.round ?? 1;
+    const prefix = "r" + round + "_";
+    return round > 1 && id.startsWith(prefix) ? id.slice(prefix.length) : id;
+  }
+
   public createAgent(params: {
     name: string;
+    reuseCollaboratorId?: string;
     role?: EphemeralAgentRole;
     systemPrompt: string;
     capabilities?: ExpertCapability[];
@@ -187,9 +204,7 @@ export class EphemeralAgentSwarm {
     parentDepth: number;
   }): EphemeralAgentRecord {
     this.assertPublisherOpen(params.parentAgentId);
-    if (this.agents.size >= this.maxAgents) {
-      throw new Error(`单次任务最多创建 ${this.maxAgents} 个临时 Agent，请复用已有 Agent`);
-    }
+
     const nextDepth = params.parentDepth + 1;
     if (nextDepth > this.maxDepth) {
       throw new Error(`已达到最大协同层级（${this.maxDepth} 层），禁止继续嵌套创建子 Agent`);
@@ -202,25 +217,54 @@ export class EphemeralAgentSwarm {
       ? [...new Set([...baseCaps, "delegate" as const])]
       : [...new Set(baseCaps.filter((c) => c !== "delegate"))];
 
-    const id = `ea_${randomUUID().slice(0, 8)}`;
+    const preferred = params.name.trim() || "临时助手";
+    const systemPrompt = params.systemPrompt.trim();
+    const publisher = this.publisherScope(params.parentAgentId);
+    const authority = createHash("sha256").update(JSON.stringify([publisher, nextDepth, preferred, role,
+      [...capabilities].sort(), params.systemToolCeiling ? [...params.systemToolCeiling].sort() : null])).digest("hex");
+    const signature = createHash("sha256").update(JSON.stringify([authority, systemPrompt])).digest("hex");
+    const reserved = new Set([...this.tasks.values()].filter(t => !TERMINAL_TASK_STATES.has(t.status)).map(t => t.assigneeAgentId));
+    const existing = [...this.agents.values()].find(a => a.parentAgentId === params.parentAgentId &&
+      a.status === "idle" && !a.currentTaskId && !reserved.has(a.id) && this.reusable.has(a.id) &&
+      this.authorities.get(a.id) === authority && (params.reuseCollaboratorId
+        ? params.reuseCollaboratorId === a.collaboratorId : this.signatures.get(a.id) === signature));
+    if (existing) {
+      this.reusable.delete(existing.id); // reserve once; two concurrent acquisitions cannot claim the same idle slot
+      existing.systemPrompt = systemPrompt;
+      this.signatures.set(existing.id, signature);
+      return existing;
+    }
+    if (this.agents.size >= this.maxAgents) {
+      throw new Error(`单次任务最多创建 ${this.maxAgents} 个临时 Agent，请复用已有 Agent`);
+    }
+    const names = new Set([...this.agents.values()].map(a => a.name));
+    const identity = nextDepth === 1 ? this.options.collaborators?.acquire(signature, { publisher, preferred, role, capabilities, authority }, names, params.reuseCollaboratorId) : undefined;
+    if (params.reuseCollaboratorId && !identity) throw new Error("指定协作者不存在、忙碌，或与本次职责及权限不匹配");
+    let id: string;
+    do { id = "ea_" + randomUUID().slice(0, 8); } while (this.agents.has(id));
     const record: EphemeralAgentRecord = {
       id,
-      name: params.name.trim() || `临时助手-${this.agents.size + 1}`,
+      name: identity?.name ?? distinctNickname(preferred, names),
+      collaboratorId: identity?.id ?? id,
+      resumed: identity?.resumed,
       role,
       parentAgentId: params.parentAgentId,
       depth: nextDepth,
-      systemPrompt: params.systemPrompt.trim(),
+      systemPrompt,
       capabilities,
       systemToolCeiling: params.systemToolCeiling,
       status: "idle",
       createdAt: Date.now()
     };
     this.agents.set(id, record);
+    this.signatures.set(id, signature);
+    this.authorities.set(id, authority);
 
     this.options.broadcast({
       type: "ephemeral.agent_created",
       taskId: this.options.taskId,
       agentId: record.id,
+      collaboratorId: record.collaboratorId,
       name: record.name,
       role: record.role,
       parentAgentId: record.parentAgentId,
@@ -343,6 +387,12 @@ export class EphemeralAgentSwarm {
     const stopped = this.stopping.delete(task.id);
     task.status = status;
     task.completedAt = Date.now();
+    const worker = task.claimedByAgentId && this.agents.get(task.claimedByAgentId);
+    if (worker) {
+      if (status === "completed") this.reusable.add(worker.id);
+      else this.reusable.delete(worker.id);
+      this.options.collaborators?.settle(worker.collaboratorId, status === "completed");
+    }
     if (status === "completed") task.output = detail;
     else task.error = detail;
     this.options.broadcast({
@@ -519,6 +569,7 @@ export class EphemeralAgentSwarm {
     const agent = this.agents.get(agentId);
     if (!agent || agent.status === "destroyed") return false;
     const ids = this.descendantsOf(agentId);
+    for (const id of ids) { const a = this.agents.get(id); if (a) this.options.collaborators?.forget(a.collaboratorId); }
     this.retireAgents(ids, reason, (task) => ids.has(task.publisherAgentId));
     return true;
   }
@@ -895,21 +946,23 @@ export class EphemeralAgentSwarm {
       const capabilityType = permitted.length ? z.enum([permitted[0], ...permitted.slice(1)]) : z.never();
       tools["agent.create"] = tool({
         description:
-          "创建本轮子 Agent。worker 执行，lead 可继续分派。能力上限：" + permitted.join(",") + "。",
+          "获取或复用子 Agent；按 agentId 派任务。能力：" + permitted.join(",") + "。",
         parameters: z.object({
           name: z.string().min(1).max(60),
+          reuseCollaboratorId: z.string().min(1).max(100).optional().describe("boardStatus 返回的协作者 ID；同名同权限续派"),
           role: z.enum(["worker", "lead"]).default("worker"),
           systemPrompt: z.string().min(1).max(8000).describe("职责与交付要求"),
           capabilities: z.array(capabilityType).max(permitted.length).optional()
         }),
-        execute: async ({ name, role, systemPrompt, capabilities }, { toolCallId }) =>
-          replayOnce("create", toolCallId, [name, role, systemPrompt, capabilities], () => {
+        execute: async ({ name, role, systemPrompt, capabilities, reuseCollaboratorId }, { toolCallId }) =>
+          replayOnce("create", toolCallId, [name, role, systemPrompt, capabilities, reuseCollaboratorId], () => {
             const selected = capabilities?.length ? capabilities : (["read", "code"] as const).filter(cap => permitted.includes(cap));
             if (!selected.length || selected.some(cap => !permitted.includes(cap))) {
               return { error: "子 Agent 能力超出发布者授权范围" };
             }
             const created = this.createAgent({
               name,
+              reuseCollaboratorId,
               role,
               systemPrompt,
               capabilities: [...selected],
@@ -961,9 +1014,13 @@ export class EphemeralAgentSwarm {
       });
 
       tools["agent.boardStatus"] = tool({
-        description: "查看当前任务板上全部临时 Agent 的状态、各任务认领情况及阶段性汇报进度。",
+        description: "查看当前任务、进展及本主控同一对话以前交付过的可复用协作者。续派已有成员优先使用返回的 ID。",
         parameters: z.object({}),
-        execute: async () => this.snapshot()
+        execute: async () => {
+          this.assertPublisherOpen(context.agentId, context.activeBoardTaskId);
+          return { ...this.snapshot(), previousCollaborators: context.depth === 0
+            ? this.options.collaborators?.list(this.publisherScope(context.agentId)) ?? [] : [] };
+        }
       });
 
       tools["agent.waitTasks"] = tool({

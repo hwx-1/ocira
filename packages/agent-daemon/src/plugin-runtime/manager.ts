@@ -217,12 +217,12 @@ export class PluginRuntimeManager {
               inputSchema: jsonSchemaToZod(tool.inputSchema),
               source: "mcp",
               pluginId: record.id,
-              readOnly: tool.annotations?.readOnlyHint,
+              readOnly: tool.annotations?.readOnlyHint === true && tool.annotations?.destructiveHint !== true,
               execute: async (args, context) => {
                 this.recordDynamicToolCall(context.taskId, tool.modelFunctionName);
                 const result = await this.mcp.callTool(tool.qualifiedId, args, {
                   taskId: context.taskId,
-                  riskLevel: tool.annotations?.readOnlyHint === true ? "medium" : "high",
+                  riskLevel: tool.annotations?.readOnlyHint === true && tool.annotations?.destructiveHint !== true ? "medium" : "high",
                   abortSignal: context.abortSignal
                 });
                 return result;

@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { createWorkspaceTools } from "../sandbox/fs-safe.js";
 import { describe, expect, it, vi } from "vitest";
+import { inspectReceipt, receiptPreview } from "./context-tool-receipts.js";
 import { compactContext, keepDelegatedFollowUp, ContextBudgetError, isContextBudgetError, ContextSummaryError, estimateContextTokens, type ContextMessage } from "./context-compaction.js";
 const older = "此前工具的输出：" + "text ".repeat(800);
 const original: ContextMessage[] = [
@@ -15,6 +16,34 @@ const original: ContextMessage[] = [
   { role: "user", content: "继续步骤 B" }
 ];
 describe("80% 上下文管理", () => {
+  it("compacts wait receipts per child without losing a middle worker or manufacturing success", () => {
+    const tasks = [
+      { id: "a", status: "completed", output: "A".repeat(4000) + "FIRST" },
+      { id: "b", status: "failed", error: "MIDDLE_ERROR" },
+      { id: "c", status: "running" },
+      { id: "d", status: "completed", output: "D".repeat(4000) + "LAST" }
+    ];
+    for (const input of [{ tasks, timedOut: true }, JSON.stringify({ tasks, timedOut: true })]) {
+      const preview = receiptPreview(inspectReceipt("agent_waitTasks", input), 32, false);
+      const projected = typeof preview === "string" ? JSON.parse(preview) : preview;
+      expect(projected).toMatchObject({ truncated: true, timedOut: true, tasks: [
+        { id: "a", status: "completed", excerpt: expect.stringContaining("FIRST") },
+        { id: "b", status: "failed", excerpt: "MIDDLE_ERROR" },
+        { id: "c", status: "running", excerpt: "" },
+        { id: "d", status: "completed", excerpt: expect.stringContaining("LAST") }
+      ] });
+    }
+  });
+  it("keeps a 64-worker wait within a tiny receipt allocation and reports omitted workers explicitly", () => {
+    const tasks = Array.from({ length: 64 }, (_, i) => ({ id: "bt_" + String(i).padStart(36, "0"),
+      status: i === 63 ? "failed" : "completed", output: "x".repeat(1000), error: i === 63 ? "DO_NOT_ASSUME_SUCCESS" : undefined }));
+    const projected = JSON.parse(String(receiptPreview(inspectReceipt("agent.waitTasks", JSON.stringify({ tasks })), 32, false)));
+    expect(JSON.stringify(projected).length).toBeLessThanOrEqual(360);
+    expect(projected.counts).toEqual({ completed: 63, failed: 1 });
+    expect(projected.tasks[0].excerpt).toBe("DO_NOT_ASSUME_SUCCESS");
+    expect(projected.omitted).toBe(64 - projected.tasks.length);
+    expect(projected.next).toContain("taskIds");
+  });
   it("摘要开始时只通知一次，失败、取消或自动回退都清除等待状态", async () => {
     for (const mode of ["fail", "cancel", "fallback"]) {
       const controller = new AbortController();

@@ -10,7 +10,7 @@ import {
 } from "lucide-react";
 import type { ExpertConfig } from "@myagent/protocol-sdk";
 import type { NodeState } from "../../lib/workspace-types";
-import { estimateNodeProgress, getAgentAccent } from "./agent-visual-model";
+import { estimateNodeProgress, getAgentAccent, expertDisplayName } from "./agent-visual-model";
 
 interface AgentCollabStripProps {
   workNodes: NodeState[];
@@ -82,7 +82,7 @@ export function AgentCollabStrip({ workNodes, experts, onOpenVisual }: AgentColl
       <div className="grid grid-cols-1 gap-2 p-2.5 sm:grid-cols-2">
         {workNodes.map((node) => {
           const exp = expertMap.get(node.expertId);
-          const agentName = exp?.name ?? (node.expertId || "主控 Agent");
+          const agentName = expertDisplayName(node.expertId, exp?.name);
           const accent = getAgentAccent(node.expertId || "default-agent");
           const pct = estimateNodeProgress(node);
           const latestPhase = node.phases[node.phases.length - 1] ?? "";

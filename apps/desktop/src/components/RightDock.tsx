@@ -41,38 +41,21 @@ function Badge({ count }: { count?: number }) {
   return <span className="min-w-4 shrink-0 rounded-full bg-amber-bg px-1 text-center text-[10px] leading-4 font-medium text-amber">{count > 99 ? "99+" : count}</span>;
 }
 
-/** 每个对话入口共用右上角快捷操作，不离开当前对话。 */
-export function DockToolsButton({ compact = false }: { compact?: boolean }) {
+/** One doorway to the dock. Once open, the dock header owns closing it. */
+export function DockToolsButton() {
   const open = useShell((s) => s.dockOpen);
-  const active = useShell((s) => s.dockTab);
-  const toggle = useShell((s) => s.toggleDock);
-  const openTab = useShell((s) => s.openDockTab);
-  const rememberOpener = (control: HTMLButtonElement) => {
-    if (control.closest("[data-tools-primary]")) {
-      document.querySelectorAll<HTMLElement>("[data-tools-opener]").forEach((node) => delete node.dataset.toolsOpener);
-      control.dataset.toolsOpener = "true";
-    }
-  };
+  const setOpen = useShell((s) => s.setDockOpen);
   return (
-    <div className="inline-flex shrink-0 items-center gap-0.5" role="group" aria-label="工作台快捷操作">
-      {(["browser", "changes"] as const).map((id) => {
-        const { icon: Icon, label } = FEATURE_BY_ID[id];
-        const selected = open && active === id;
-        return <button key={id} type="button" className={`${ICON_BTN} ${selected ? "bg-active text-fg" : ""}`}
-          title={`打开${label}`} aria-label={`打开${label}`} aria-pressed={selected} onClick={(e) => { rememberOpener(e.currentTarget); openTab(id); }}>
-          <Icon size={14} aria-hidden />
-        </button>;
-      })}
-      <span className="mx-0.5 h-3.5 w-px bg-line" aria-hidden />
-      <button type="button"
-        className={`${ICON_BTN} ${compact ? "" : "w-auto gap-1.5 px-2 text-xs"}`}
-        title={open ? "收起右侧工作面板" : "打开右侧工作面板"}
-        aria-label={open ? "收起右侧工作面板" : "打开右侧工作面板"}
-        aria-expanded={open} aria-controls="right-tools-dock" onClick={(e) => { rememberOpener(e.currentTarget); toggle(); }}>
-        {open ? <PanelRightClose size={14} aria-hidden /> : <PanelRightOpen size={14} aria-hidden />}
-        {!compact && <span className="whitespace-nowrap">工具面板</span>}
-      </button>
-    </div>
+    <button type="button" className={ICON_BTN} style={open ? { display: "none" } : undefined}
+      aria-controls="right-tools-dock" aria-expanded={open}
+      aria-label="打开右侧工作面板" title="打开右侧工作面板"
+      onClick={(e) => {
+        document.querySelectorAll<HTMLElement>("[data-tools-opener]").forEach(node => delete node.dataset.toolsOpener);
+        e.currentTarget.dataset.toolsOpener = "true";
+        setOpen(true);
+      }}>
+      <PanelRightOpen size={15} aria-hidden />
+    </button>
   );
 }
 
@@ -174,7 +157,7 @@ export function RightDock(props: RightDockProps) {
     if (opener) delete opener.dataset.toolsOpener;
     if (opener || (current instanceof HTMLElement && current.closest("[data-tools-primary]"))) {
       returnFocus.current = opener ?? current as HTMLElement;
-      if (layout.focused && (opener || !current?.closest("#right-tools-dock"))) (active ? tabRefs.current[active] : menuButton.current)?.focus();
+      if (opener || (layout.focused && !current?.closest("#right-tools-dock"))) (active ? tabRefs.current[active] : menuButton.current)?.focus();
     }
   }, [open, layout.focused, active]);
   const collapse = () => {
@@ -183,7 +166,7 @@ export function RightDock(props: RightDockProps) {
     returnFocus.current = null;
     requestAnimationFrame(() => {
       const opener = previous?.isConnected && previous.getClientRects().length
-        ? previous : document.querySelector<HTMLElement>('[data-tools-primary]:not([hidden]) [aria-controls="right-tools-dock"]');
+        ? previous : Array.from(document.querySelectorAll<HTMLElement>('[data-tools-primary] [aria-controls="right-tools-dock"]')).find(node => node.getClientRects().length);
       opener?.focus();
     });
   };
@@ -301,7 +284,6 @@ export function RightDock(props: RightDockProps) {
             </div>
           ) : (
             <div className="flex min-w-0 flex-1 items-center gap-2 pl-1 text-[13px] font-semibold text-fg">
-              <PanelRightOpen size={15} aria-hidden className="shrink-0 text-fg-muted" />
               <span className="truncate">工具面板</span>
             </div>
           )}
@@ -343,7 +325,7 @@ export function RightDock(props: RightDockProps) {
           {!layout.narrow && <button type="button" className={ICON_BTN}
             title={layout.focused ? "恢复分栏视图" : "最大化工作面板"} aria-label={layout.focused ? "恢复分栏视图" : "最大化工作面板"}
             onClick={toggleMaximized}>{layout.focused ? <Minimize2 size={14} /> : <Maximize2 size={14} />}</button>}
-          {!layout.focused && <button type="button" className={ICON_BTN} title="收起面板" aria-label="收起面板" onClick={collapse}>
+          {!layout.focused && <button type="button" className={ICON_BTN} title="收起右侧工作面板" aria-label="收起右侧工作面板" onClick={collapse}>
             <PanelRightClose size={15} />
           </button>}
         </header>
