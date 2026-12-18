@@ -623,6 +623,21 @@ export type DaemonEvent = (
       modelId?: string;
     }
   | {
+      /**
+       * 本轮唯一的用户可见最终答案（干净 Markdown，已剔除节点 ID / step 序号 / 事件类型 / 工具流水 / 过程旁白）。
+       * 只在收口时下发一次；客户端应「替换」答案区域，不得追加到节点正文。
+       * 老客户端忽略该事件即可，仍可按 dag.node_update 自行降级渲染。
+       */
+      type: "task.final_answer";
+      taskId: string;
+      round?: number;
+      status: "completed" | "failed" | "waiting_input";
+      finalAnswer: string;
+      /** 产出该答案的节点 ID：内部诊断字段，客户端不得展示。 */
+      sourceNodeId?: string;
+      timestamp: number;
+    }
+  | {
       type: "task.finished";
       botReminder?: boolean;
       botReminderSilent?: boolean;
@@ -641,6 +656,11 @@ export type DaemonEvent = (
       reason?: "daemon-restart";
       /** 可直接展示的结算失败说明。 */
       error?: string;
+      /**
+       * 与本轮最终答案等价的权威副本（来自 task.final_answer，方便只回放终态事件的客户端）：
+       * 干净 Markdown，不含内部编排元信息；多节点场景下只有一份答案，不是节点输出拼接。
+       */
+      finalAnswer?: string;
       input?: TaskInput;
     }
   | {

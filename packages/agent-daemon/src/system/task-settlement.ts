@@ -121,6 +121,8 @@ function finalize(task: TaskRow, attempt: Attempt, intent: Intent, committed?: V
       ...(error && { error }), ...(committed && { commitSha: committed.commitSha }),
       ...(intent.checks?.length && { checks: intent.checks }),
       ...operation,
+      // 终态回执带上本轮唯一一份最终答案（干净 Markdown），供只消费终态的客户端直接展示。
+      ...(intent.transcript?.content.trim() && { finalAnswer: intent.transcript.content.trim() }),
       delivery: committed ? "task_branch" : status === "completed" ? "workspace" : "draft",
       ...(status === "interrupted" && { reason: "daemon-restart" })
     };

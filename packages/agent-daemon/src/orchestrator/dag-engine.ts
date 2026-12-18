@@ -53,9 +53,10 @@ import {
   validateDagDependencies, type ToolLedgerEntry
 } from "./dependency-handoff.js";
 export type { ToolLedgerEntry } from "./dependency-handoff.js";
+import { composeFinalAnswer } from "./final-answer.js";
 import { StreamContinuationCapture } from "./stream-continuation.js";
 import { snapshotWorkspace } from "./workspace-evidence.js";
-import { EXECUTION_GUIDE, INTERACTIVE_CLARIFICATION_CONSTRAINT, isDirectTask, resolveTurnIntent, type TaskTurnIntent } from "./prompt-intent.js";
+import { ANSWER_CONTRACT, EXECUTION_GUIDE, INTERACTIVE_CLARIFICATION_CONSTRAINT, isDirectTask, resolveTurnIntent, type TaskTurnIntent } from "./prompt-intent.js";
 
 import { captureObservedReceipt, isReadOnlyTool, retryStatus, runAgentLoop, type TaskModelSelection } from "./agent-loop.js";
 import { createOrdinaryToolProfile, taskToolRestrictions } from "./tool-profile.js";
@@ -155,6 +156,7 @@ export interface DagEngineHooks {
     taskId: string;
     round: number;
     status: "completed" | "waiting_input" | "failed";
+    /** 本轮唯一的用户可见最终答案（干净 Markdown，已剔除内部编排元信息） */
     assistantOutput: string;
     input?: TaskInput;
     toolSummary?: string;
@@ -952,31 +954,39 @@ ${expertsCatalogText}
         return sections.length ? { requestId: randomUUID(), round, sections } : undefined;
       };
       const collectTurnRecord = () => {
-        const assistantOutput = workNodes
-          .map((n) => (n.output?.trim() || n.askedQuestionsText?.trim() || ""))
-          .filter(Boolean)
-          .join("\n\n");
+        // 用户只看到一份收口答案：取「收口节点」最后一步的正文并清洗编排元信息，
+        // 不再把所有节点 output 拼接给用户（过程仍在节点时间线里可查）。
+        const answer = composeFinalAnswer(workNodes);
         const ledger = workNodes.flatMap((n) => n.toolLedger ?? []);
-        return { assistantOutput, toolSummary: summarizeToolLedger(ledger) };
+        return {
+          assistantOutput: answer.finalAnswer,
+          finalAnswerNodeId: answer.sourceNodeId,
+          toolSummary: summarizeToolLedger(ledger)
+        };
       };
       const failed = workNodes.filter((node) => node.status === "failed" &&
         !(node.recoveredBy && nodeMap.get(node.recoveredBy)?.status === "completed"));
       if (failed.length > 0) {
         const rec = collectTurnRecord();
         const cause = failed.find((n) => n.error)?.error;
+        const failureAnswer = rec.assistantOutput || (cause ? `执行失败：${cause}` : "本轮执行未完成");
         this.hooks.onTurnCompleted?.({
           taskId, signal: abortSignal,
           round,
           status: "failed",
-          assistantOutput: rec.assistantOutput || (cause ? `执行失败：${cause}` : "本轮执行未完成"),
+          assistantOutput: failureAnswer,
           toolSummary: rec.toolSummary
         });
-        if (failed.length === 1 && failed[0].connectionError) throw failed[0].connectionError;
-        this.hooks.broadcast({
-          type: "dag.node_update", taskId, nodeId: nid("orchestrator-failed"),
-          expertId: "system-orchestrator", title: "本轮未完成", status: "failed",
-          outputChunk: `\n❌ [本轮未完成] ${failed.length} 个节点失败或被跳过：${failed.map((n) => n.title).join("、")}\n`
-        });
+        const connectionError = failed.length === 1 ? failed[0].connectionError : undefined;
+        if (!connectionError) {
+          this.hooks.broadcast({
+            type: "dag.node_update", taskId, nodeId: nid("orchestrator-failed"),
+            expertId: "system-orchestrator", title: "本轮未完成", status: "failed",
+            outputChunk: `\n❌ [本轮未完成] ${failed.length} 个节点失败或被跳过：${failed.map((n) => n.title).join("、")}\n`
+          });
+        }
+        this.emitFinalAnswer(taskId, round, "failed", failureAnswer, rec.finalAnswerNodeId);
+        if (connectionError) throw connectionError;
         throw new Error(`本轮存在未完成节点（${failed.length} 个）：${failed.map((n) => n.title).join("、")}${cause ? "。原因：" + cause.slice(0, 500) : ""}`);
       }
 
@@ -1022,6 +1032,7 @@ ${expertsCatalogText}
                 status: "completed",
                 outputChunk: "\n等待用户回答。\n"
               });
+              this.emitFinalAnswer(taskId, round, "waiting_input", rec.assistantOutput, rec.finalAnswerNodeId);
               return "waiting_input" as const;
             }
             evidenceAfter = await snapshotWorkspace(evidenceRoots, abortSignal);
@@ -1050,6 +1061,14 @@ ${expertsCatalogText}
         status: "completed",
         outputChunk: waitingForUser ? "\n等待用户回答。\n" : "\n🏁 [任务执行完毕]\n"
       });
+      // 时序：流式增量 →（节点状态横幅）→ 唯一一份最终答案 → 终态事件（task.finished）。
+      this.emitFinalAnswer(
+        taskId,
+        round,
+        waitingForUser ? "waiting_input" : "completed",
+        finalRecord.assistantOutput,
+        finalRecord.finalAnswerNodeId
+      );
       if (waitingForUser) return "waiting_input" as const;
     } catch (err) {
       if (abortSignal?.aborted) {
@@ -1306,7 +1325,7 @@ ${expertsCatalogText}
           "若明确要求仅做静态核查，须实际读取相关源码并注明未运行测试。后台检查须等到结果明确。" +
           "请在结论末尾单独一行输出 [VERIFY_PASSED] 或 [VERIFY_FAILED]；不得把声明代替真实工具回执。"
         : node.clarification ? ""
-          : "【完成要求】完成后简要说明实际做了什么、验证了什么、还有哪些风险；不要声称调用过不可用的工具。" + EXECUTION_GUIDE
+          : "【完成要求】完成后简要说明实际做了什么、验证了什么、还有哪些风险；不要声称调用过不可用的工具。" + EXECUTION_GUIDE + "\n" + ANSWER_CONTRACT
     ]
       .filter(Boolean)
       .join("\n\n");
@@ -1515,6 +1534,33 @@ ${expertsCatalogText}
       expertId: fixerExpert.id,
       status: "pending",
       outputChunk: `\n🔄 [触发自动修复闭环] 已动态插入修复节点 (${fixNodeId}) -> 复测节点 (${reverifyNodeId})\n`
+    });
+  }
+
+  /**
+   * 下发本轮唯一一份最终答案。
+   *
+   * 语义（对齐 Codex 终态替换）：只在收口时下发一次，携带完整正文；客户端应「替换」答案区域，
+   * 不得把它追加进节点正文（节点自己的流式增量仍走 dag.node_update/chunkKind=text）。
+   * 空答案不下发，客户端继续沿用既有回退逻辑，因此老客户端完全不受影响。
+   */
+  private emitFinalAnswer(
+    taskId: string,
+    round: number,
+    status: "completed" | "failed" | "waiting_input",
+    finalAnswer: string,
+    sourceNodeId?: string
+  ) {
+    const content = finalAnswer.trim();
+    if (!content) return;
+    this.hooks.broadcast({
+      type: "task.final_answer",
+      taskId,
+      round,
+      status,
+      finalAnswer: content,
+      ...(sourceNodeId ? { sourceNodeId } : {}),
+      timestamp: Date.now()
     });
   }
 

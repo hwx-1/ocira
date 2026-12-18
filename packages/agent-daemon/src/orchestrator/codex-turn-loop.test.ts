@@ -288,6 +288,14 @@ describe("自动路由与依赖调度", () => {
     expect(events.some((ev) => ev.type === "dag.plan_created")).toBe(true);
     expect(JSON.stringify([events, completed.mock.calls])).not.toContain("fixture-private");
     expect(completed).toHaveBeenCalledWith(expect.objectContaining({ assistantOutput: result }));
+    // 最终答案：单独一次终态事件下发（客户端替换而非追加），流式增量仍只有一份
+    const answers = events.filter((ev) => ev.type === "task.final_answer");
+    expect(answers).toHaveLength(1);
+    expect(answers[0]).toMatchObject({ taskId: "t", round: 2, status: "completed", finalAnswer: result });
+    expect(JSON.stringify(events).split(result).length - 1).toBe(2);
+    expect(String(answers[0].finalAnswer)).not.toMatch(/step_|dag\.node_update|node_update|\[启动节点/);
+    // 节点提示词携带最终答复契约（结论先行 / 不外泄编排元信息）
+    expect(String(state.stream.mock.calls[0][0].messages[0].content)).toContain("【最终答复】");
   });
 
   it("简单请求也不能跳过计划审批、工具门和不可信事件规划", async () => {
@@ -389,7 +397,8 @@ describe("自动路由与依赖调度", () => {
   });
 
   it("只等直接依赖：A 完成便释放 C，不等无关 B；B 完成前整轮不结束", async () => {
-    const engine = new MultiExpertDagOrchestrator({ broadcast: vi.fn(), getAllSystemTools: noop });
+    const broadcast = vi.fn();
+    const engine = new MultiExpertDagOrchestrator({ broadcast, getAllSystemTools: noop });
     state.planStructured.mockResolvedValue({ object: { goalSummary: "parallel", nodes: [node("A"), node("B"), node("C", ["A"])] } });
     let release!: () => void;
     const gate = new Promise<void>((resolve) => { release = resolve; });
@@ -413,5 +422,11 @@ describe("自动路由与依赖调度", () => {
     } finally { release(); }
     await task;
     expect(finished).toBe(true);
+    // 多节点只收口一份答案：取收口节点（C），不拼接 A/B 的节点输出
+    const events = broadcast.mock.calls.map(([event]) => event);
+    const answers = events.filter((ev) => ev.type === "task.final_answer");
+    expect(answers).toHaveLength(1);
+    expect(answers[0].finalAnswer).toBe("done C");
+    expect(answers[0].finalAnswer).not.toContain("done A");
   });
 });
