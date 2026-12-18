@@ -4,17 +4,7 @@ import { Check, ChevronDown, Settings2, ShieldAlert, ShieldCheck } from "lucide-
 import { Popover } from "radix-ui";
 import { useI18n } from "../lib/i18n";
 
-const sandboxModes = [
-  ["read-only", "readOnly"],
-  ["workspace-write", "workspaceWrite"],
-  ["full-access", "fullAccess"]
-] as const satisfies readonly (readonly [SandboxMode, string])[];
-
-export const approvalLabelKey: Record<ApprovalPolicy, string> = {
-  always: "configuration.policy.always",
-  "by-risk": "configuration.policy.byRisk",
-  never: "configuration.policy.never"
-};
+import { activePermissionPreset, approvalLabelKey, permissionPresets } from "../lib/permission-presets";
 
 interface Props {
   mode: SandboxMode;
@@ -27,16 +17,17 @@ interface Props {
   onOpenApprovalSettings: () => void;
 }
 
-/** Display settings separately from task scope; the picker never grants a folder
- * or changes an approval policy. */
+/** Display settings separately from task scope; presets never grant additional project roots. */
 export function ExecutionPermissions({ mode, approval, ready, disabled, roots, followUp, onChange, onOpenApprovalSettings }: Props) {
   const { t } = useI18n();
   const trigger = useRef<HTMLButtonElement>(null);
   const keepFocus = useRef(false);
   const [open, setOpen] = useState(false);
-  const label = ready ? t(`general.permission.${sandboxModes.find(([value]) => value === mode)?.[1] ?? "workspaceWrite"}`)
+  const label = ready ? t(`general.permission.${permissionPresets.find(([value]) => value === mode)?.[1] ?? "workspaceWrite"}`)
     : t("composer.permission.unavailable");
   const policy = t(approvalLabelKey[approval]);
+  const selected = activePermissionPreset(mode, approval);
+  const labelText = ready && !selected ? t("composer.permission.custom", { mode: label, policy }) : label;
   useEffect(() => {
     if (!ready) setOpen(false);
   }, [ready]);
@@ -54,11 +45,11 @@ export function ExecutionPermissions({ mode, approval, ready, disabled, roots, f
       <Popover.Trigger ref={trigger} type="button" disabled={!ready || disabled}
         data-execution-permissions aria-label={ready ? t("composer.permission.trigger", { mode: label, policy }) : label}
         title={ready ? `${t("general.mode")}: ${label} · ${t("configuration.policy")}: ${policy}` : label}
-        className={`flex h-7 min-w-0 max-w-[220px] items-center gap-1.5 rounded-full px-2 text-xs disabled:opacity-50 ${
+        className={`flex h-7 min-w-0 max-w-[240px] items-center gap-1.5 rounded-full px-2 text-xs disabled:opacity-50 ${
           ready && mode === "full-access" ? "text-amber hover:bg-amber-bg" : "text-fg-muted hover:bg-hover"
         }`}>
         {ready && mode === "full-access" ? <ShieldAlert size={13} aria-hidden /> : <ShieldCheck size={13} aria-hidden />}
-        <span className="truncate">{label}</span>
+        <span className="truncate">{labelText}</span>
         <ChevronDown size={12} className="shrink-0" aria-hidden />
       </Popover.Trigger>
       <Popover.Portal>
@@ -72,21 +63,21 @@ export function ExecutionPermissions({ mode, approval, ready, disabled, roots, f
           }}
           className="oc-dialog-surface z-[80] w-80 max-w-[calc(100vw-16px)] max-h-[var(--radix-popover-content-available-height)] overflow-y-auto p-2">
           <div className="px-2 pt-1 pb-2">
-            <h3 className="m-0 text-[13px] font-semibold text-fg">{t("general.mode")}</h3>
+            <h3 className="m-0 text-[13px] font-semibold text-fg">{t("composer.permissionTitle")}</h3>
             <p className="m-0 mt-0.5 text-[11px] leading-relaxed text-fg-muted">{t("composer.permissionHint")}</p>
           </div>
           <div role="group" aria-label={t("general.mode")}>
-            {sandboxModes.map(([value, key]) => (
-              <button type="button" key={value} disabled={disabled} aria-pressed={mode === value}
+            {permissionPresets.map(([value, key]) => (
+              <button type="button" key={value} disabled={disabled} aria-pressed={selected === value}
                 onClick={() => go(() => onChange(value))}
-                className={`flex w-full items-start gap-2 rounded-lg px-2 py-1.5 text-left text-fg ${mode === value ? "bg-active" : "hover:bg-hover"}`}>
+                className={`flex w-full items-start gap-2 rounded-lg px-2 py-1.5 text-left text-fg ${selected === value ? "bg-active" : "hover:bg-hover"}`}>
                 {value === "full-access" ? <ShieldAlert className="mt-0.5 shrink-0 text-amber" size={14} aria-hidden />
                   : <ShieldCheck className="mt-0.5 shrink-0 text-fg-muted" size={14} aria-hidden />}
                 <span className="min-w-0 flex-1">
                   <span className="block text-[12.5px] font-medium">{t(`general.permission.${key}`)}</span>
                   <span className="block text-[11px] leading-relaxed text-fg-muted">{t(`composer.permission.${key}Desc`)}</span>
                 </span>
-                {mode === value && <Check className="mt-0.5 shrink-0" size={14} aria-hidden />}
+                {selected === value && <Check className="mt-0.5 shrink-0" size={14} aria-hidden />}
               </button>
             ))}
           </div>

@@ -87,10 +87,9 @@ export function isAllowedWritePath(filePath: string, allowed: readonly string[])
   });
 }
 
-export interface ApprovalOutcome {
-  decision: "deny" | "ask" | "allow";
-  reason: string;
-}
+export type ApprovalOutcome =
+  | { decision: "allow"; reason: string; policy: "local-auto" | "workspace-auto" | "by-risk" | "never" }
+  | { decision: "deny" | "ask"; reason: string };
 
 export function isForcedManualApproval(actionType: string): boolean {
   return actionType.startsWith("computer.") || actionType === "plan.review" || actionType === "terminal.complete";
@@ -112,6 +111,11 @@ export function decideApproval(params: {
   /** Server metadata is not authorization unless passed through the MCP adapter. */
   readOnlyMcp?: boolean;
   requireHuman?: boolean;
+  /** Out-of-band trusted host provenance; never inferred from a plugin action name. */
+  localOrigin?: "shell" | "file";
+  /** Captured separately by the trusted terminal adapter for this launch. */
+  shellConfined?: boolean;
+  externalOutput?: boolean;
 }): ApprovalOutcome {
   const { approval, sandbox } = engineSettings.get();
   if (sandbox.mode === "read-only" && params.actionType === "fs.writeFile") {
@@ -123,22 +127,41 @@ export function decideApproval(params: {
   if (!["pty.execCommand", "fs.writeFile", "mcp.tool", "terminal.input"].includes(params.actionType)) {
     return { decision: "ask", reason: "未知动作，未授权自动运行" };
   }
+  if (params.externalOutput && !(sandbox.mode === "full-access" && approval.policy === "local-auto" &&
+      params.localOrigin === "file" && params.actionType === "fs.writeFile")) {
+    return { decision: "ask", reason: "工作区之外的新建文件需本机单次授权" };
+  }
   if (approval.policy === "always") return { decision: "ask", reason: "审批策略：全部询问" };
-  if (approval.policy === "never") return { decision: "allow", reason: "审批策略：从不询问（保留沙箱限制）" };
+  if (approval.policy === "never") return { decision: "allow", reason: "审批策略：从不询问（保留沙箱限制）", policy: "never" };
+
+  if (sandbox.mode === "workspace-write" && approval.policy === "workspace-auto" &&
+      ((params.localOrigin === "file" && params.actionType === "fs.writeFile") ||
+       (params.localOrigin === "shell" && params.actionType === "pty.execCommand" && params.shellConfined))) {
+    return { decision: "allow", reason: "工作区预设：在授权边界内执行", policy: "workspace-auto" };
+  }
+  if (sandbox.mode === "workspace-write" && approval.policy === "workspace-auto" &&
+      params.actionType === "pty.execCommand" && params.localOrigin === "shell") {
+    return { decision: "ask", reason: "缺少可核验的系统终端隔离，需要本次人工审批" };
+  }
+  if (sandbox.mode === "full-access" && approval.policy === "local-auto" &&
+      ((params.localOrigin === "shell" && params.actionType === "pty.execCommand") ||
+       (params.localOrigin === "file" && params.actionType === "fs.writeFile"))) {
+    return { decision: "allow", reason: "完全访问预设：本地终端或工作区文件操作免逐项确认", policy: "local-auto" };
+  }
 
   switch (params.actionType) {
     case "pty.execCommand": {
       const command = params.command ?? "";
-      if (isSafeReadOnlyCommand(command)) return { decision: "allow", reason: "已识别的只读命令" };
+      if (isSafeReadOnlyCommand(command)) return { decision: "allow", reason: "已识别的只读命令", policy: "by-risk" };
       if (rulesAllowCommand(command, approval.allowedCommandPrefixes)) {
-        return { decision: "allow", reason: "每段命令均命中只读或完整参数前缀规则" };
+        return { decision: "allow", reason: "每段命令均命中只读或完整参数前缀规则", policy: "by-risk" };
       }
       return { decision: "ask", reason: "命令或语法未命中免审规则" };
     }
     case "fs.writeFile": return params.filePath && isAllowedWritePath(params.filePath, approval.allowedWritePaths)
-      ? { decision: "allow", reason: "命中工作区相对路径免审规则" } : { decision: "ask", reason: "文件写入" };
+      ? { decision: "allow", reason: "命中工作区相对路径免审规则", policy: "by-risk" } : { decision: "ask", reason: "文件写入" };
     case "mcp.tool": return params.readOnlyMcp
-      ? { decision: "allow", reason: "MCP 工具声明只读且未声明破坏性" }
+      ? { decision: "allow", reason: "MCP 工具声明只读且未声明破坏性", policy: "by-risk" }
       : { decision: "ask", reason: "MCP/插件工具可能产生外部副作用" };
     case "terminal.input": return { decision: "ask", reason: "向 worker 终端注入指令" };
     default: return { decision: "ask", reason: "未知动作，未授权自动运行" };

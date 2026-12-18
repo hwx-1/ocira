@@ -245,6 +245,8 @@ import {
 } from "../system/bot-reminders.js";
 import { botWebhookServer, webhookPublicBaseUrl } from "../system/bot-webhook-server.js";
 import { parseGitHubCheckTarget } from "@myagent/protocol-sdk";
+import { guardianDecision, reviewWithGuardian } from "../sandbox/guardian-review.js";
+import { reviewLocalApproval } from "../sandbox/approval-reviewer.js";
 import { checkForTask, linkCheckTask, validateCheckTask, requireCheckPolicy } from "../system/github-check.js";
 import { currentReturnAttempt, prepareReturn } from "../system/bot-review.js";
 
@@ -252,6 +254,7 @@ interface PendingApproval {
   resolve: (decision: ApprovalDecision) => void;
   taskId: string;
   planRound?: number;
+  localOnly?: boolean;
   invalidated?: string;
   timer?: NodeJS.Timeout;
 }
@@ -517,6 +520,7 @@ export class DaemonControlHub {
     summaryOwner?: string;
     delegationOwner: string;
     collaboratorOwner?: string;
+    externalOutput?: boolean;
     delegation?: EphemeralAgentSwarm;
     transcript?: { content: string; toolSummary?: string };
     reported?: "completed" | "waiting_input" | "failed";
@@ -700,7 +704,7 @@ export class DaemonControlHub {
     }
     this.ptyRunner = new PtySandboxRunner(
       (taskId, chunk) => this.broadcast({ type: "pty.stdout", taskId, chunk }),
-      (req, signal) => this.requestApproval(req, signal)
+      (req, signal, confined, guardianTerminal) => this.requestApproval(req, signal, "shell", confined, undefined, guardianTerminal)
     );
     // 交互式终端：输出以事件流广播；进程退出时兜底清理，避免遗留 PTY 子进程
     this.terminals = new TerminalManager((event) => this.broadcast(event));
@@ -852,13 +856,27 @@ export class DaemonControlHub {
       getAllSystemTools: (roots, taskId, abortSignal, options) => {
         const { primary, extra } = roots;
         const entry = this.activeTasks.get(taskId);
-        const fsTools = createWorkspaceTools(roots, taskId, async req => {
+        const canRequestExternalOutput = () => {
+          const task = daemonDb.getTask(taskId);
+          const { sandbox, approval } = engineSettings.get();
+          const explicitPreset = sandbox.mode === "workspace-write" && approval.policy === "workspace-auto"
+            || sandbox.mode === "full-access" && approval.policy === "local-auto";
+          return Boolean(entry?.externalOutput && !options?.delegated && this.activeTasks.get(taskId) === entry &&
+            !entry.controller.signal.aborted && entry.delegationOwner === namedAgentOwner() && task?.status === "running" && !task.archivedAt &&
+            !task.botId && !task.workerId && !task.groupId && !task.parentTaskId && !task.untrustedEvent &&
+            explicitPreset);
+        };
+        const fsTools = createWorkspaceTools(roots, taskId, async (req, newTextBytes) => {
           const approvalId = `app_${randomUUID()}`;
-          const decision = await this.requestApproval({ ...req, approvalId }, abortSignal);
+          if (req.payload.externalOutput && !canRequestExternalOutput()) return { approved: false };
+          const trustedDesktop = entry?.externalOutput && !options?.delegated && this.activeTasks.get(taskId) === entry &&
+            entry.delegationOwner === namedAgentOwner();
+          const decision = await this.requestApproval({ ...req, approvalId }, abortSignal, "file", undefined,
+            trustedDesktop ? newTextBytes : undefined);
           if (!decision.approved || !entry) return decision;
           // Bind the receipt to this invocation, never to model text or a later attempt.
           return { ...decision, onApplied: () => recordFileWrite(taskId, entry.attemptId, approvalId) };
-        }, abortSignal);
+        }, abortSignal, canRequestExternalOutput);
         const tools = {
           ...fsTools,
           "pty.execCommand": this.ptyRunner.createExecTool(primary, taskId, this.jobManager, abortSignal, extra, !options?.delegated),
@@ -1416,7 +1434,8 @@ export class DaemonControlHub {
     this.emit(outbound);
     // 手机不在线时由宿主直接推一次（在线时手机自己弹本地通知，避免重复）
     const eventType = String(event.type ?? "");
-    if (eventType === "approval.required" || eventType === "plan.review_required" || eventType === "task.finished") {
+    if ((eventType === "approval.required" && !(event.payload as { externalOutput?: boolean } | undefined)?.externalOutput)
+      || eventType === "plan.review_required" || eventType === "task.finished") {
       void remoteManager.notifyEvent(event);
     }
   }
@@ -1465,7 +1484,7 @@ export class DaemonControlHub {
       if (client.readyState !== WebSocket.OPEN || !this.isAuthed(client)) continue;
       const pairingId = this.remotePairingIds.get(client);
       if (pairingId) {
-        if (type === "task.artifact_created") continue;
+        if (type === "task.artifact_created" || (type === "approval.required" && (event.payload as { externalOutput?: boolean } | undefined)?.externalOutput)) continue;
         // 远控只收到自己 attach 的终端输出，其他终端内容不外泄
         if (terminalEvent && !this.remoteTerminals.get(client)?.has(terminalId)) continue;
         remoteStream.deliver(pairingId, client, payload, seq);
@@ -2395,7 +2414,7 @@ export class DaemonControlHub {
     }
   }
 
-  public requestApproval(params: {
+  public async requestApproval(params: {
     /** 调用方需要在广播前关联计划等业务对象时可指定；普通审批自动生成 */
     approvalId?: string;
     taskId: string;
@@ -2405,7 +2424,7 @@ export class DaemonControlHub {
     payload: { command?: string; filePath?: string; policyPath?: string; unifiedDiff?: string; [key: string]: unknown };
     readOnlyMcp?: boolean;
     requireHuman?: boolean;
-  }, signal?: AbortSignal): Promise<ApprovalDecision> {
+  }, signal?: AbortSignal, localOrigin?: "shell" | "file", shellConfined?: boolean, newTextBytes?: number, guardianTerminal?: boolean): Promise<ApprovalDecision> {
     if (signal?.aborted) return Promise.resolve({ approved: false });
     const approvalId = params.approvalId ?? `app_${randomUUID().slice(0, 8)}`;
     const create = () => daemonDb.createApproval({
@@ -2418,27 +2437,97 @@ export class DaemonControlHub {
     });
 
     const task = daemonDb.getTask(params.taskId);
+    const localOnly = localOrigin === "file" && params.actionType === "fs.writeFile" && params.payload.externalOutput === true;
     const outcome = decideApproval({
       actionType: params.actionType,
       command: params.payload.command,
       filePath: params.payload.policyPath,
       readOnlyMcp: params.readOnlyMcp,
+      localOrigin: task && !task.untrustedEvent ? localOrigin : undefined,
+      shellConfined: localOrigin === "shell" && shellConfined,
+      externalOutput: localOnly,
       requireHuman: params.requireHuman || botRequiresManualApproval(task)
     });
+    const reviewSettings = engineSettings.get();
+    const reviewAttempt = this.activeTasks.get(params.taskId);
+    const terminalReview = localOrigin === "shell" && guardianTerminal === true && Boolean(reviewAttempt?.externalOutput &&
+      reviewAttempt.controller.signal === signal && reviewAttempt.delegationOwner === namedAgentOwner());
+    const reviewTarget = terminalReview ? params.payload.command : params.payload.policyPath;
+    const eligible = outcome.decision === "ask" && (localOrigin === "file" || terminalReview) && reviewLocalApproval(reviewSettings, {
+      actionType: params.actionType,
+      trustedDesktop: Boolean(task?.status === "running" && !task.archivedAt && !task.botId &&
+        !task.workerId && !task.groupId && !task.parentTaskId && !task.untrustedEvent),
+      requiresHuman: Boolean(params.requireHuman || task?.requirePlanApproval),
+      externalOutput: localOnly,
+      target: params.payload.policyPath,
+      confinedTerminal: terminalReview,
+      command: params.payload.command,
+      newTextBytes
+    });
+    let reviewed = false;
+    if (eligible && task) {
+      const round = daemonDb.getTaskRound(task.id, task.round);
+      const model = round?.modelSelection;
+      // Use only the exact existing API endpoint. No local CLI or fallback
+      // provider may receive this data; default and legacy opt-ins stay manual.
+      if (model?.endpointId && model.source === "official" && round?.rawPrompt && !round.attachmentIds.length) {
+        const recordReview = (event: Record<string, unknown>, change: () => void) => {
+          const { stored, update } = recordApprovalChange(params.taskId, [{
+            taskId: params.taskId, approvalId, reviewer: "codex-guardian",
+            reviewedPath: reviewTarget, round: task.round, ...event
+          }], change);
+          for (const { event, seq } of stored) this.broadcast(event, seq);
+          if (update) this.emit(update);
+        };
+        // This event contains only the canonical relative path, not the patch
+        // or user prompt; it never enters the interactive approval queue.
+        recordReview({ type: "approval.review_started", reviewStatus: "inProgress" }, () => {});
+        const deadline = AbortSignal.timeout(12_000);
+        const reviewSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
+        const verdict = await reviewWithGuardian({
+          userRequest: round.rawPrompt,
+          ...(terminalReview ? { command: params.payload.command ?? "" } : {
+            path: params.payload.policyPath ?? "", patch: params.payload.unifiedDiff ?? ""
+          })
+        }, reviewSignal, async input => (await modelPool.generateStructuredWithFallback({
+          traceId: approvalId, expertId: "system-guardian-review", endpointId: model.endpointId,
+          actualModelName: model.actualModelName, source: "official", strict: true, exactEndpoint: true,
+          schema: guardianDecision, system: input.system, prompt: input.prompt, abortSignal: input.signal
+        })).object);
+        const current = daemonDb.getTask(params.taskId);
+        const invalidated = signal?.aborted || this.activeTasks.get(params.taskId) !== reviewAttempt ||
+          !current || current.status !== "running" || current.round !== task.round || current.archivedAt;
+        if (invalidated || verdict !== "allowed" || engineSettings.get() !== reviewSettings) {
+          const reviewStatus = invalidated ? "aborted" : deadline.aborted ? "timedOut"
+            : verdict === "denied" ? "denied" : "aborted";
+          const reason = reviewStatus === "timedOut" ? "Guardian 审阅超时，未执行"
+            : reviewStatus === "denied" ? "Guardian 未批准此操作"
+            : "Guardian 审阅取消、不可用或权限已变化，未执行";
+          const resolvedBy = `reviewer:guardian-${reviewStatus}`;
+          recordReview({ type: "approval.resolved", approved: false, auto: true, reason, reviewStatus, resolvedBy },
+            () => { create(); daemonDb.resolveApproval(approvalId, false, resolvedBy); });
+          return { approved: false, blockedByPolicy: true, feedback: reason };
+        }
+        reviewed = true;
+      }
+    }
     // Hard policy denials are never sent as actionable approval cards.
-    if (outcome.decision !== "ask") {
-      const approved = outcome.decision === "allow";
-      const resolvedBy = approved ? `policy:${engineSettings.get().approval.policy}` : "policy:denied";
+    if (outcome.decision !== "ask" || reviewed) {
+      const approved = reviewed || outcome.decision === "allow";
+      const resolvedBy = reviewed ? "reviewer:codex-guardian" : outcome.decision === "allow" ? `policy:${outcome.policy}` : "policy:denied";
       const { stored, update } = recordApprovalChange(params.taskId, [{
         type: "approval.resolved", approvalId, taskId: params.taskId,
-        approved, auto: true, reason: outcome.reason
+        approved, auto: true, reason: reviewed ? "Codex Guardian 审阅已批准此操作" : outcome.reason,
+        ...(reviewed && { reviewer: "codex-guardian", reviewedPath: reviewTarget, round: task?.round, reviewStatus: "approved" }), resolvedBy
       }], () => {
         create();
         daemonDb.resolveApproval(approvalId, approved, resolvedBy);
       });
       for (const { event, seq } of stored) this.broadcast(event, seq);
       if (update) this.emit(update);
-      return Promise.resolve(approved ? { approved: true } : { approved: false, feedback: outcome.reason, blockedByPolicy: true });
+      return Promise.resolve(approved
+        ? { approved: true, ...(localOnly && { autoExternal: true as const }), ...(reviewed && (terminalReview ? { reviewedConfinedTerminal: true as const } : { reviewedNewFile: true as const })) }
+        : { approved: false, feedback: outcome.reason, blockedByPolicy: true });
     }
 
     const events: Record<string, unknown>[] = [{ ...params, type: "approval.required", approvalId }];
@@ -2448,7 +2537,7 @@ export class DaemonControlHub {
     }
     const { stored, update } = recordApprovalChange(params.taskId, events, create);
     const decision = new Promise<ApprovalDecision>((resolve) => {
-      const pending: PendingApproval = { resolve, taskId: params.taskId, planRound };
+      const pending: PendingApproval = { resolve, taskId: params.taskId, planRound, localOnly };
       // 中风险审批超时自动拒绝，避免后台任务被永久卡死；高风险始终等待人工决策
       const approvalTimeoutMs = engineSettings.get().approval.timeoutMs;
       if (params.riskLevel === "medium" && approvalTimeoutMs > 0) {
@@ -2505,7 +2594,8 @@ export class DaemonControlHub {
     if (pending.timer) clearTimeout(pending.timer);
     pending.resolve({
       approved,
-      ...(approved && typeof content === "string" ? { content } : {}),
+      ...(approved && { humanReviewed: true as const }),
+      ...(approved && !pending.localOnly && typeof content === "string" ? { content } : {}),
       ...(feedback ? { feedback } : {})
     });
 
@@ -4797,6 +4887,10 @@ export class DaemonControlHub {
             );
           } else if (method === "approval.resolve") {
             if (typeof params.approved !== "boolean") throw new Error("审批决定必须为布尔值");
+            const pending = this.pendingApprovals.get(String(params.approvalId));
+            if (pending?.localOnly && (!(ws instanceof StdioClient) || this.remotePairingIds.has(ws))) {
+              throw new Error("工作区外导出只能在本机桌面端确认");
+            }
             const approval = params.approved && daemonDb.getApproval(String(params.approvalId));
             // Plans are checked in prepareExecution so a stale plan stops the task before any project hook runs.
             if (approval && approval.status === "pending" && approval.actionType !== "plan.review" && checkForTask(approval.taskId)) {
@@ -4813,7 +4907,9 @@ export class DaemonControlHub {
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { resolved: ok } }));
           } else if (method === "approval.list") {
             // 重连补拉：当前仍在等待人工决策的审批（含其他客户端触发的）
-            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: daemonDb.listPendingApprovals() }));
+            const approvals = daemonDb.listPendingApprovals();
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: this.agentOwner(ws) ? approvals
+              : approvals.filter(item => !this.pendingApprovals.get(item.approvalId)?.localOnly) }));
           } else if (method === "task.reviewBotResult") {
             const receipt = await reviewFromPhone(this.botRuntime, this.remotePairingIds.get(ws), ws, params);
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: receipt }));
@@ -5256,6 +5352,7 @@ export class DaemonControlHub {
             }
             const status = this.launchTask(taskId, effectivePrompt, worktree?.worktreePath ?? workspace, expertId, modelSelection, 1, attachmentIds, extraRoots, {
               collaboratorOwner: this.agentOwner(ws), guidanceOwner: project ? this.agentOwner(ws) : undefined,
+              externalOutput: ws instanceof StdioClient && !this.remotePairingIds.has(ws),
               summaryOwner: project && !extraRoots.length && !attachmentIds.length && !summonedBot && !skillIds.length
                 && engineSettings.get().personalization.memoryEnabled ? this.agentOwner(ws) : undefined,
               remember: ws instanceof StdioClient && !this.remotePairingIds.has(ws) && typeof params.workspace === "string"
@@ -5402,6 +5499,7 @@ export class DaemonControlHub {
             const candidateProject = candidateRevision !== undefined ? daemonDb.getProject(task.workspacePath) : undefined;
             const status = this.launchTask(taskId, effectivePrompt, executionRoot, expertId, modelSelection, round, attachmentIds, task.extraRootsJson ? JSON.parse(task.extraRootsJson) as string[] : [], {
               guidanceOwner: this.agentOwner(ws),
+              externalOutput: !input && !summonedBot && ws instanceof StdioClient && !this.remotePairingIds.has(ws),
               summaryOwner: !input && !summonedBot && !task.botId && !task.groupId && !task.workerId && !task.parentTaskId
                 && !task.untrustedEvent && !attachmentIds.length && !skillIds.length
                 && engineSettings.get().personalization.memoryEnabled ? this.agentOwner(ws) : undefined,
@@ -5876,7 +5974,7 @@ export class DaemonControlHub {
     round = 1,
     attachmentIds: string[] = [],
     extraRoots: string[] = [],
-    options?: { bypassQueue?: boolean; collaboratorOwner?: string; guidanceOwner?: string; summaryOwner?: string; remember?: { round: number; text: string };
+    options?: { bypassQueue?: boolean; collaboratorOwner?: string; guidanceOwner?: string; summaryOwner?: string; externalOutput?: boolean; remember?: { round: number; text: string };
       memoryCandidate?: { revision: number; owner: string; projectCreatedAt: number } }
   ): "queued" | "accepted" {
     const controller = new AbortController();
@@ -5888,7 +5986,7 @@ export class DaemonControlHub {
     const acceptedMemory = options?.remember && explicitRevision !== undefined
       ? { ...options.remember, revision: explicitRevision } : undefined;
     this.activeTasks.set(taskId, { controller, attemptId, started: false, delegationOwner: namedAgentOwner(), guidanceOwner: options?.guidanceOwner,
-      collaboratorOwner: options?.collaboratorOwner ?? options?.guidanceOwner,
+      collaboratorOwner: options?.collaboratorOwner ?? options?.guidanceOwner, externalOutput: options?.externalOutput,
       summaryOwner: options?.summaryOwner, remember: acceptedMemory, memoryCandidate: options?.memoryCandidate });
     const bypassQueue = options?.bypassQueue === true;
     const willQueue = !bypassQueue && this.taskSemaphore.available <= 0;

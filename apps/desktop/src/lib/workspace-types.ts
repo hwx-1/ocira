@@ -43,6 +43,8 @@ export interface ApprovalItem {
     unifiedDiff?: string;
     rootPath?: string;
     rootName?: string;
+    externalOutput?: true;
+    outputBytes?: number;
     plan?: DagExecutionPlan;
     round?: number;
     workerId?: string;
@@ -249,7 +251,8 @@ export type TimelineItem =
   | { kind: "plan"; plan: DagExecutionPlan }
   | { kind: "node"; nodeId: string }
   | { kind: "terminal"; id: string; text: string }
-  | { kind: "approval"; approval: ApprovalItem; resolved?: boolean; expired?: boolean; approved?: boolean; feedback?: string }
+  | { kind: "guardian-review"; approvalId: string; round: number; path: string; status: "inProgress" | "approved" | "denied" | "timedOut" | "aborted" }
+  | { kind: "approval"; approval: ApprovalItem; resolved?: boolean; expired?: boolean; approved?: boolean; feedback?: string; reviewer?: "local-rules" | "codex-guardian" }
   | { kind: "job"; jobId: string; command: string; status: string; exitCode: number | null }
   | { kind: "follow_up"; prompt: string; round: number; attachmentIds?: string[] }
   | { kind: "vision"; summary: string; attachmentIds: string[] }
@@ -830,11 +833,39 @@ export function applyTaskEvent(detail: TaskDetail, ev: Record<string, unknown>):
           ? { ...item, expired: true } : item);
       break;
     }
+    case "approval.review_started": {
+      if (typeof ev.approvalId !== "string" || typeof ev.reviewedPath !== "string" ||
+          !Number.isSafeInteger(ev.round) || next.items.some(it => it.kind === "guardian-review" && it.approvalId === ev.approvalId)) break;
+      next.items.push({ kind: "guardian-review", approvalId: ev.approvalId, path: ev.reviewedPath,
+        round: Number(ev.round), status: next.finished ? "aborted" : "inProgress" });
+      break;
+    }
     case "plan.review_resolved":
     case "approval.resolved": {
+      if (ev.reviewer === "codex-guardian" && typeof ev.approvalId === "string" &&
+          typeof ev.reviewedPath === "string" && Number.isSafeInteger(ev.round) &&
+          (ev.reviewStatus === "approved" || ev.reviewStatus === "denied" ||
+           ev.reviewStatus === "timedOut" || ev.reviewStatus === "aborted")) {
+        const review: Extract<TimelineItem, { kind: "guardian-review" }> = { kind: "guardian-review", approvalId: ev.approvalId, path: ev.reviewedPath,
+          round: Number(ev.round), status: ev.reviewStatus };
+        const slot = next.items.findIndex(it => it.kind === "guardian-review" && it.approvalId === ev.approvalId);
+        if (slot < 0) next.items.push(review);
+        else {
+          const prior = next.items[slot];
+          if (prior.kind === "guardian-review" && prior.status === "inProgress") next.items[slot] = review;
+        }
+        break;
+      }
       const idx = next.items.findIndex(
         (it) => it.kind === "approval" && it.approval.approvalId === ev.approvalId
       );
+      if (idx < 0 && (ev.reviewer === "local-rules" || ev.reviewer === "codex-guardian") && typeof ev.approved === "boolean" &&
+          typeof ev.approvalId === "string" && typeof ev.reviewedPath === "string") {
+        next.items.push({ kind: "approval", resolved: true, approved: ev.approved, reviewer: ev.reviewer, approval: {
+          approvalId: ev.approvalId, taskId: String(ev.taskId), actionType: "fs.writeFile",
+          summary: ev.reviewedPath, payload: {}
+        } });
+      }
       if (idx >= 0) {
         const item = next.items[idx] as Extract<TimelineItem, { kind: "approval" }>;
         if (item.expired) break;
@@ -966,6 +997,8 @@ export function applyTaskEvent(detail: TaskDetail, ev: Record<string, unknown>):
       break;
     }
     case "task.finished": {
+      next.items = next.items.map(item => item.kind === "guardian-review" && item.status === "inProgress"
+        ? { ...item, status: "aborted" as const } : item);
       const status = turnEndStatus(ev.status);
       const ts = typeof ev.timestamp === "number" ? ev.timestamp : Date.now();
       next.finished = status;

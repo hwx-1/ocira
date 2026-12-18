@@ -98,7 +98,7 @@ describe("createWorkspaceTools 多根", () => {
       const result = tools["fs.writeFile"].execute!({
         filePath: path.join(primary, "guarded.txt"), newContent: "new", reason: "fixture"
       }, { toolCallId: "mode-changed", messages: [] });
-      expect(approval).toHaveBeenCalledWith(expect.objectContaining({ payload: expect.objectContaining({ policyPath: "guarded.txt" }) }));
+      expect(approval).toHaveBeenCalledWith(expect.objectContaining({ payload: expect.objectContaining({ policyPath: "guarded.txt" }) }), 3);
       settings.mockReturnValue(EngineSettingsSchema.parse({ sandbox: { mode: "read-only" } }));
       answer({ approved: true });
       expect(await result).toMatchObject({ status: "denied", code: "READ_ONLY" });

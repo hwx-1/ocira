@@ -119,7 +119,8 @@ it("rolls back plan requests and leaves a rejected decision retryable until both
     db.db.exec(`CREATE TEMP TRIGGER fault BEFORE INSERT ON task_events WHEN json_extract(NEW.event_json,'$.type')='${type}' BEGIN SELECT RAISE(ABORT,'event failed'); END`);
     try { expect(act).toThrow("event failed"); } finally { db.db.exec("DROP TRIGGER fault"); }
   };
-  fault("approval.required", request);
+  db.db.exec("CREATE TEMP TRIGGER fault BEFORE INSERT ON task_events WHEN json_extract(NEW.event_json,'$.type')='approval.required' BEGIN SELECT RAISE(ABORT,'event failed'); END");
+  try { await expect(request()).rejects.toThrow("event failed"); } finally { db.db.exec("DROP TRIGGER fault"); }
   expect(db.getApproval(approvalId)).toBeUndefined();
   expect(hub.pendingApprovals.size).toBe(0);
   expect(events).toHaveLength(0);
@@ -305,7 +306,7 @@ it("records one Bot alert for the approval and its companion plan, and invalidat
   const request = () => hub.requestApproval({ taskId: id, approvalId: "qa-plan", actionType: "plan.review", riskLevel: "high",
     summary: "private command", payload: { round: 1, plan: { goalSummary: "g", nodes: [] } } });
   db.db.exec("CREATE TEMP TRIGGER reject_reminder BEFORE INSERT ON bot_reminders BEGIN SELECT RAISE(ABORT,'outbox failed'); END");
-  try { expect(request).toThrow("outbox failed"); } finally { db.db.exec("DROP TRIGGER reject_reminder"); }
+  try { await expect(request()).rejects.toThrow("outbox failed"); } finally { db.db.exec("DROP TRIGGER reject_reminder"); }
   expect(db.getApproval("qa-plan")).toBeUndefined();
   expect(db.getBotRun(id)?.status).toBe("running");
   expect(events).toHaveLength(0);

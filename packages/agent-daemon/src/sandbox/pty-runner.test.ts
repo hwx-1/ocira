@@ -1,4 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
+import { EngineSettingsSchema } from "@myagent/protocol-sdk";
+import { engineSettings } from "../system/settings.js";
 import { PtySandboxRunner } from "./pty-runner.js";
 import type { ApprovalDecision } from "./approvals.js";
 import type { BackgroundJobManager } from "./background-jobs.js";
@@ -43,3 +45,78 @@ it.skipIf(process.platform === "win32")("signals the foreground command and only
     vi.unstubAllEnvs();
   }
 }, 10_000);
+
+it("fails closed when a launch approved as confined no longer has a workspace sandbox", async () => {
+  const settings = vi.spyOn(engineSettings, "get").mockReturnValue(EngineSettingsSchema.parse({
+    sandbox: { mode: "full-access" }, approval: { policy: "local-auto" }
+  }));
+  try {
+    const output = vi.fn();
+    const runner = new PtySandboxRunner(output, async () => ({ approved: true }));
+    await expect(runner.runCommand(process.cwd(), "fixture", "echo must-not-run", 1_000, undefined, [], true, true))
+      .resolves.toMatchObject({ exitCode: -1, output: expect.stringContaining("命令未执行") });
+    expect(output).not.toHaveBeenCalled();
+  } finally {
+    settings.mockRestore();
+  }
+});
+
+it.skipIf(process.platform === "linux")("never runs an unconfined workspace background process from automatic approval alone", async () => {
+  const settings = vi.spyOn(engineSettings, "get").mockReturnValue(EngineSettingsSchema.parse({
+    sandbox: { mode: "workspace-write" }, approval: { policy: "workspace-auto" }
+  }));
+  try {
+    const create = vi.fn(() => ({ jobId: "fixture", pid: 42 }));
+    const approval = vi.fn(async (): Promise<ApprovalDecision> => ({ approved: true }));
+    const runner = new PtySandboxRunner(() => undefined, approval);
+    const tool = runner.createExecTool(".", "fixture", { start: create } as unknown as BackgroundJobManager);
+    const args = { command: "echo fixture", reason: "check", background: true };
+    const context = { toolCallId: "cmd", messages: [] };
+    expect(await tool.execute!(args, context)).toMatchObject({ status: "rejected" });
+    expect(create).not.toHaveBeenCalled();
+    approval.mockResolvedValueOnce({ approved: true, humanReviewed: true });
+    expect(await tool.execute!(args, context)).toMatchObject({ status: "running", jobId: "fixture" });
+    expect(create).toHaveBeenCalledOnce();
+  } finally { settings.mockRestore(); }
+});
+
+it.skipIf(process.platform !== "linux")("launches approved Linux workspace commands through real isolation", async () => {
+  const { isLinuxSandboxAvailable } = await import("./linux-sandbox.js");
+  const available = isLinuxSandboxAvailable(true);
+  if (!available && !process.env.OCIRA_REQUIRE_LINUX_SANDBOX) return;
+  expect(available).toBe(true);
+  const fs = await import("node:fs");
+  const os = await import("node:os");
+  const path = await import("node:path");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "ocira-linux-runner-"));
+  const settings = vi.spyOn(engineSettings, "get").mockReturnValue(EngineSettingsSchema.parse({
+    sandbox: { mode: "workspace-write", allowNetwork: true }, approval: { policy: "workspace-auto" }
+  }));
+  try {
+    const approval = vi.fn(async (_req: unknown, _signal?: AbortSignal, confined?: boolean) => ({ approved: confined === true }));
+    const runner = new PtySandboxRunner(() => undefined, approval);
+    const tool = runner.createExecTool(root, "fixture");
+    const result = await tool.execute!({ command: "printf ready > receipt", reason: "verify Linux sandbox" },
+      { toolCallId: "linux-cmd", messages: [] });
+    expect(result).toMatchObject({ exitCode: 0 });
+    expect(approval.mock.calls[0][2]).toBe(true);
+    expect(fs.readFileSync(path.join(root, "receipt"), "utf8")).toBe("ready");
+  } finally {
+    settings.mockRestore();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it("does not launch a Guardian-reviewed terminal command without the required network isolation", async () => {
+  const guard = vi.spyOn(engineSettings, "get").mockReturnValue(EngineSettingsSchema.parse({
+    sandbox: { mode: "workspace-write", allowNetwork: true },
+    approval: { policy: "by-risk", reviewer: "codex-guardian" }
+  }));
+  try {
+    const emit = vi.fn();
+    const runner = new PtySandboxRunner(emit, async () => ({ approved: true }));
+    const result = await runner.runCommand(process.cwd(), "fixture", "/usr/bin/stat README.md", 1_000, undefined, [], false, false, true);
+    expect(result).toMatchObject({ exitCode: -1, output: expect.stringContaining("未执行") });
+    expect(emit).not.toHaveBeenCalled();
+  } finally { guard.mockRestore(); }
+});

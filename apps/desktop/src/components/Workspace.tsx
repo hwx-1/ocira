@@ -23,6 +23,7 @@ import type { SectionId } from "./settings/registry";
 import { dockLayout } from "../lib/dock-layout";
 import { useShell, type PaneInit } from "../store/shell";
 import { Composer, type PendingAttachment } from "./Composer";
+import { permissionPresetPatch } from "../lib/permission-presets";
 import { FullAccessConfirmDialog } from "./FullAccessConfirmDialog";
 import { canMigrateEditors } from "../lib/editor-migration";
 import { finishMigrationOnboarding, migrationOnboardingPending } from "../lib/migration-onboarding";
@@ -308,7 +309,7 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
   /** 待审阅的引擎文件改动：fs.writeFile 审批 → 编辑器内联 diff（绝对路径按任务工作区还原） */
   const fileProposals = useMemo<FileProposal[]>(() => {
     return ws.approvals
-      .filter((a) => a.actionType === "fs.writeFile" && Boolean(a.payload.filePath))
+      .filter((a) => a.actionType === "fs.writeFile" && !a.payload.externalOutput && Boolean(a.payload.filePath))
       .map((a) => {
         const relPath = String(a.payload.filePath);
         const task = ws.tasks.find((t) => t.id === a.taskId);
@@ -606,24 +607,25 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
 
   const applySandboxMode = useCallback(
     (mode: SandboxMode) => {
-      if (!canEditPermissions || mode === daemonSettings.settings.sandbox.mode) return;
+      const patch = permissionPresetPatch(mode, daemonSettings.settings.sandbox.mode, daemonSettings.settings.approval.policy);
+      if (!canEditPermissions || !patch) return;
       void daemonSettings
-        .update({ sandbox: { mode } })
+        .update(patch)
         .catch((err) => setSubmitError(err instanceof Error ? err.message : String(err)));
     },
-    [canEditPermissions, daemonSettings.update, daemonSettings.settings.sandbox.mode]
+    [canEditPermissions, daemonSettings.update, daemonSettings.settings.sandbox.mode, daemonSettings.settings.approval.policy]
   );
 
   const handleSandboxModeChange = useCallback(
     (mode: SandboxMode) => {
-      if (!canEditPermissions || mode === daemonSettings.settings.sandbox.mode) return;
+      if (!canEditPermissions || !permissionPresetPatch(mode, daemonSettings.settings.sandbox.mode, daemonSettings.settings.approval.policy)) return;
       if (mode === "full-access") {
         setFullAccessConfirmOpen(true);
         return;
       }
       applySandboxMode(mode);
     },
-    [applySandboxMode, canEditPermissions, daemonSettings.settings.sandbox.mode]
+    [applySandboxMode, canEditPermissions, daemonSettings.settings.sandbox.mode, daemonSettings.settings.approval.policy]
   );
 
   const enabledExperts = useMemo(() => ws.experts.filter((expert) => expert.enabled), [ws.experts]);

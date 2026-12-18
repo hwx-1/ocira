@@ -25,6 +25,13 @@ describe("verification requires observed evidence", () => {
     expect(assessVerification("[VERIFY_PASSED]", "测试", [running]).passed).toBe(false);
     expect(assessVerification("[VERIFY_PASSED]", "测试", [running, done]).passed).toBe(true);
   });
+  it("does not count one-shot external exports as project writes", () => {
+    const exported = classifyToolReceipt("fs_writeFile", "/tmp/report.txt", { status: "applied", externalOutput: true });
+    expect(exported.status).toBe("ok");
+    expect(exported).not.toHaveProperty("workspaceWriteApplied");
+    expect(exported).not.toHaveProperty("target");
+    expect(classifyToolReceipt("fs_writeFile", "/tmp/report.txt", { status: "denied", message: "not written" }).status).toBe("error");
+  });
   it("keeps denied scratch writes out of verification evidence and requires a fresh successful check", () => {
     const result = workspaceWritePathDenied("out of workspace", "choose an explicitly permitted relative path");
     const denied = classifyToolReceipt("fs_writeFile", "/tmp/r4-verify/replay-check.mts", result);

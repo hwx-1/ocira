@@ -1,3 +1,6 @@
+import { checkExternalOutput, externalOutputTarget, fullAccessFileTarget, type ExternalOutput } from "./external-output.js";
+import { daemonConfig } from "../config.js";
+import { engineSettings } from "../system/settings.js";
 import { readOnlyWriteDenial } from "./policy.js";
 import { checkWriteTarget } from "./write-scope.js";
 import { workspaceWritePathDenied } from "./workspace-write-path.js";
@@ -16,8 +19,8 @@ type ApprovalRequester = (params: {
   riskLevel: "medium" | "high";
   actionType: "fs.writeFile";
   summary: string;
-  payload: { filePath: string; policyPath: string; unifiedDiff: string; rootPath?: string; rootName?: string };
-}) => Promise<ApprovalDecision & { onApplied?: () => void }>;
+  payload: { filePath: string; policyPath: string; unifiedDiff: string; rootPath?: string; rootName?: string; externalOutput?: true; outputBytes?: number };
+}, newTextBytes?: number) => Promise<ApprovalDecision & { onApplied?: () => void }>;
 
 /**
  * 多根工作区：primary = 主目录（终端 cwd / 工作树基准），extra = 附加根
@@ -274,7 +277,8 @@ export function createWorkspaceTools(
   roots: WorkspaceRoots | string,
   taskId: string,
   requestApproval: ApprovalRequester,
-  abortSignal?: AbortSignal
+  abortSignal?: AbortSignal,
+  canRequestExternalOutput?: () => boolean
 ) {
   const multiRoot = toRoots(roots).extra.length > 0;
   const rootParam = z.string().optional().describe("仅限 fs.listRoots 列出的根目录，主目录请省略。子目录写入 filePath 或 dir");
@@ -313,6 +317,105 @@ export function createWorkspaceTools(
     }
   };
 
+  const candidate = (root: string | undefined, filePath: string): ExternalOutput | undefined => {
+    const { sandbox } = engineSettings.get();
+    return !root && sandbox.mode === "workspace-write" && canRequestExternalOutput?.()
+      ? externalOutputTarget(filePath) : undefined;
+  };
+  const fullTarget = (root: string | undefined, filePath: string) => {
+    const { sandbox, approval } = engineSettings.get();
+    return !root && !abortSignal?.aborted && sandbox.mode === "full-access" && approval.policy === "local-auto" &&
+      canRequestExternalOutput?.() ? fullAccessFileTarget(filePath, [daemonConfig.homeDir, path.dirname(daemonConfig.dbPath)]) : undefined;
+  };
+
+  const writeExternalFull = async (file: ExternalOutput, content: string | Buffer, reason: string, previous?: Buffer) => {
+    const decision = await requestApproval({
+      taskId, riskLevel: "medium", actionType: "fs.writeFile",
+      summary: `工作区外文件：${file.target} · ${reason}`,
+      payload: { filePath: file.target, rootPath: file.root, policyPath: "", unifiedDiff: "", externalOutput: true,
+        outputBytes: typeof content === "string" ? Buffer.byteLength(content) : content.length }
+    });
+    if (!decision.approved || !decision.autoExternal) return { status: "rejected" as const, message: "完全访问不再有效，未写入文件" };
+    return withFileLock(file.target, () => {
+      const live = fullTarget(undefined, file.target);
+      if (!live || live.target !== file.target || live.root !== file.root) return { status: "denied" as const, message: "权限或路径已变化" };
+      try {
+        const stat = fs.lstatSync(file.target, { throwIfNoEntry: false });
+        if (previous ? !stat || stat.size !== previous.length || !externalContents(file)?.equals(previous) : Boolean(stat)) {
+          return { status: "conflict" as const, message: "外部文件已变化，未覆盖文件" };
+        }
+        if (!previous) {
+          fs.mkdirSync(path.dirname(file.target), { recursive: true });
+          checkExternalOutput(file);
+          fs.writeFileSync(file.target, content, { flag: "wx", mode: 0o600 });
+        } else {
+          // Replace atomically so an interrupted write cannot truncate an existing file.
+          const parent = path.dirname(file.target);
+          const staging = fs.mkdtempSync(path.join(parent, ".ocira-file-"));
+          try {
+            const temp = path.join(staging, "replacement");
+            fs.writeFileSync(temp, content, { flag: "wx", mode: stat!.mode & 0o777 });
+            const rechecked = fullTarget(undefined, file.target);
+            const latest = fs.lstatSync(file.target);
+            if (!rechecked || latest.ino !== stat!.ino || latest.dev !== stat!.dev ||
+                latest.size !== previous.length || !externalContents(file)?.equals(previous)) {
+              return { status: "conflict" as const, message: "外部文件已变化，未覆盖文件" };
+            }
+            fs.renameSync(temp, file.target);
+          } finally { fs.rmSync(staging, { recursive: true, force: true }); }
+        }
+        return { status: "applied" as const, filePath: file.target, externalOutput: true };
+      } catch {
+        return { status: "denied" as const, message: "系统拒绝写入或文件路径已变化" };
+      }
+    });
+  };
+
+  const externalContents = (target: ExternalOutput) => {
+    const before = fs.lstatSync(target.target, { throwIfNoEntry: false });
+    if (!before) return undefined;
+    if (!before.isFile() || before.nlink !== 1 || before.size > MAX_ASSET_BYTES) throw new Error("外部文件超限或不是普通文件");
+    const fd = fs.openSync(target.target, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
+    try {
+      const stat = fs.fstatSync(fd);
+      if (!stat.isFile() || stat.nlink !== 1 || stat.dev !== before.dev || stat.ino !== before.ino ||
+          stat.size > MAX_ASSET_BYTES) throw new Error("外部文件已变化");
+      const buffer = Buffer.alloc(stat.size + 1);
+      const count = fs.readSync(fd, buffer, 0, buffer.length, 0);
+      if (count !== stat.size || fs.fstatSync(fd).mtimeMs !== stat.mtimeMs) throw new Error("外部文件已变化");
+      return buffer.subarray(0, count);
+    } finally { fs.closeSync(fd); }
+  };
+
+  const exportOnce = async (target: ExternalOutput, content: string | Buffer, reason: string) => {
+    const bytes = typeof content === "string" ? Buffer.byteLength(content) : content.length;
+    const decision = await requestApproval({
+      taskId, riskLevel: "medium", actionType: "fs.writeFile",
+      summary: `申请在工作区外新建文件（仅本次）：${target.target} · ${reason}`,
+      payload: { filePath: target.target, rootPath: target.root, policyPath: "", unifiedDiff: "", externalOutput: true, outputBytes: bytes }
+    });
+    if (!decision.approved) return { status: "rejected" as const, message: decision.feedback ?? "工作区外导出未获授权，未写入文件" };
+    return withFileLock(target.target, () => {
+      const settings = engineSettings.get();
+      if (abortSignal?.aborted || readOnlyWriteDenial() || !canRequestExternalOutput?.() ||
+          (decision.autoExternal && (settings.sandbox.mode !== "full-access" || settings.approval.policy !== "local-auto"))) {
+        return { status: "denied" as const, message: "任务或权限已变化，未写入文件" };
+      }
+      try {
+        checkExternalOutput(target);
+        fs.mkdirSync(path.dirname(target.target), { recursive: true });
+        checkExternalOutput(target);
+        // Exclusive creation: never overwrite an existing file, including a
+        // file or link that appears after the approval is shown.
+        fs.writeFileSync(target.target, content, { flag: "wx", mode: 0o600 });
+        // This output is not a project edit and earns no project write receipt.
+        return { status: "applied" as const, filePath: target.target, externalOutput: true };
+      } catch {
+        return { status: "denied" as const, message: "导出路径变化、文件已存在或系统拒绝写入。未覆盖任何文件。" };
+      }
+    });
+  };
+
   return {
     "fs.readFile": tool({
       description:
@@ -325,13 +428,29 @@ export function createWorkspaceTools(
         root: rootParam
       }),
       execute: async ({ filePath, startLine, endLine, withLineNumbers, root }) => {
-        const resolved = resolveFile(root, filePath);
+        let resolved: ReturnType<typeof resolveFile>;
+        let externalRead: ExternalOutput | undefined;
+        try {
+          resolved = resolveFile(root, filePath);
+        } catch (error) {
+          if (!(error instanceof OutsideWorkspacePathError)) throw error;
+          const target = fullTarget(root, filePath);
+          if (!target) throw error;
+          externalRead = target;
+          resolved = { root: { path: target.root, name: "external", role: "extra" }, fullPath: target.target };
+        }
         if ("error" in resolved) return resolved;
         const { root: entry, fullPath } = resolved;
         if (!fs.existsSync(fullPath)) return { error: `文件不存在: ${filePath}` };
         const stat = fs.statSync(fullPath);
         if (stat.isDirectory()) return { error: `${filePath} 是目录，请改用 fs.listDir 查看目录内容` };
-        const raw = fs.readFileSync(fullPath, "utf8");
+        if (externalRead && (!stat.isFile() || stat.size > MAX_ASSET_BYTES)) return { error: "外部文件超过大小上限或不是普通文件" };
+        let raw: string;
+        try { raw = externalRead ? externalContents(externalRead)?.toString("utf8") ?? "" : fs.readFileSync(fullPath, "utf8"); }
+        catch (error) {
+          if (!externalRead) throw error;
+          return { error: "无法读取外部文件或文件已变化" };
+        }
         const lines = raw.split(/\r?\n/);
         const totalLines = lines.length;
         const hasRange = startLine !== undefined || endLine !== undefined;
@@ -545,16 +664,28 @@ export function createWorkspaceTools(
       execute: async ({ filePath, oldText, newText, replaceAll, edits, reason, root }) => {
         if (abortSignal?.aborted) return { status: "cancelled", message: "任务已取消，修改未执行" };
         const resolved = resolveWriteFile(root, filePath);
-        if ("error" in resolved) return resolved;
-        const { root: entry, fullPath } = resolved;
-        if (!fs.existsSync(fullPath)) {
-          return { error: `文件不存在: ${filePath}。若需创建新文件请改用 fs.writeFile` };
-        }
+        const external = "error" in resolved ? fullTarget(root, filePath) : undefined;
+        if ("error" in resolved && !external) return resolved;
         const patchList: FileEditPatch[] = edits && edits.length > 0
           ? edits
           : oldText !== undefined && newText !== undefined
             ? [{ oldText, newText, replaceAll }]
             : [];
+        if (external) {
+          try {
+            const previous = externalContents(external);
+            if (!previous) return { error: "外部文件不存在" };
+            const old = previous.toString("utf8");
+            if (old.includes("\0") || !Buffer.from(old).equals(previous)) return { error: "外部文件不是 UTF-8 文本" };
+            const updated = applyFileEdits(old, patchList);
+            if (!updated.ok) return { error: updated.error };
+            if (Buffer.byteLength(updated.nextContent) > MAX_ASSET_BYTES) return { error: "外部文件超过大小上限" };
+            return writeExternalFull(external, updated.nextContent, reason, previous);
+          } catch { return { error: "无法读取外部文件或文件超过大小上限" }; }
+        }
+        if ("error" in resolved) return resolved;
+        const { root: entry, fullPath } = resolved;
+        if (!fs.existsSync(fullPath)) return { error: `文件不存在: ${filePath}。若需创建新文件请改用 fs.writeFile` };
         const oldContent = fs.readFileSync(fullPath, "utf8");
         const applied = applyFileEdits(oldContent, patchList);
         if (!applied.ok) return { error: applied.error };
@@ -600,7 +731,7 @@ export function createWorkspaceTools(
     }),
 
     "fs.writeFile": tool({
-      description: "创建新文件或整文件覆盖修改项目文件（修改已有大文件时优先用 fs.editFile；会先生成 Diff 补丁并请求用户审批）",
+      description: "创建或覆盖项目文件。普通桌面对话可用明确绝对路径新建临时文件或导出文件；完全访问下也可编辑明确指定的外部普通文件，受操作系统权限限制。",
       parameters: z.object({
         filePath: z.string().describe("相对于项目根目录的文件路径"),
         newContent: z.string().describe("完整的最新文件内容"),
@@ -610,9 +741,19 @@ export function createWorkspaceTools(
       execute: async ({ filePath, newContent, reason, root }) => {
         if (abortSignal?.aborted) return { status: "cancelled", message: "任务已取消，写入未执行" };
         const resolved = resolveWriteFile(root, filePath);
-        if ("error" in resolved) return resolved;
+        if ("error" in resolved) {
+          if (Buffer.byteLength(newContent) > MAX_ASSET_BYTES) return resolved;
+          const full = fullTarget(root, filePath);
+          if (full) {
+            try { return writeExternalFull(full, newContent, reason, externalContents(full)); }
+            catch { return { error: "无法读取外部文件或文件超过大小上限" }; }
+          }
+          const target = candidate(root, filePath);
+          return target ? exportOnce(target, newContent, reason) : resolved;
+        }
         const { root: entry, fullPath } = resolved;
-        const oldContent = fs.existsSync(fullPath) ? fs.readFileSync(fullPath, "utf8") : "";
+        const existed = fs.existsSync(fullPath);
+        const oldContent = existed ? fs.readFileSync(fullPath, "utf8") : "";
         const unifiedDiff = createTwoFilesPatch(filePath, filePath, oldContent, newContent);
         const decision = await requestApproval({
           taskId,
@@ -620,7 +761,7 @@ export function createWorkspaceTools(
           actionType: "fs.writeFile",
           summary: multiRoot ? `[${entry.name}] 修改文件 ${filePath}: ${reason}` : `修改文件 ${filePath}: ${reason}`,
           payload: { filePath, policyPath: path.relative(entry.path, fullPath), unifiedDiff, rootPath: entry.path, rootName: entry.name }
-        });
+        }, !existed && entry.role === "primary" && !newContent.includes("\0") ? Buffer.byteLength(newContent) : undefined);
         if (decision.blockedByPolicy) return policyDenial(decision.feedback ?? "执行策略已阻止文件写入");
         if (!decision.approved) {
           return {
@@ -650,8 +791,21 @@ export function createWorkspaceTools(
               message: "文件在审批期间已被其他并发节点或任务修改，本次写入已阻止。请重新 fs.readFile 获取最新内容，合并你的修改后重试。"
             };
           }
-          fs.mkdirSync(path.dirname(fullPath), { recursive: true });
-          fs.writeFileSync(fullPath, finalContent, "utf8");
+          if (decision.reviewedNewFile) {
+            const { sandbox, approval } = engineSettings.get();
+            if (sandbox.mode !== "workspace-write" || approval.policy !== "by-risk" || approval.reviewer !== "codex-guardian") {
+              return { status: "denied", error: "Guardian 审阅设置已改变，未创建文件" };
+            }
+            try {
+              fs.mkdirSync(path.dirname(fullPath), { recursive: true });
+              checkWriteTarget(entry.path, fullPath);
+              fs.writeFileSync(fullPath, newContent, { flag: "wx", mode: 0o600 });
+            }
+            catch { return { status: "conflict", error: "新文件目标已存在或无法创建；未覆盖文件" }; }
+          } else {
+            fs.mkdirSync(path.dirname(fullPath), { recursive: true });
+            fs.writeFileSync(fullPath, finalContent, "utf8");
+          }
           decision.onApplied?.();
           return { status: "applied", filePath, root: entry.name };
         });
@@ -674,8 +828,9 @@ export function createWorkspaceTools(
       execute: async ({ filePath, text, base64, dataUrl, mimeType, reason, root }) => {
         if (abortSignal?.aborted) return { status: "cancelled", message: "任务已取消，写入未执行" };
         const resolved = resolveWriteFile(root, filePath);
-        if ("error" in resolved) return resolved;
-        const { root: entry, fullPath } = resolved;
+        const externalFull = "error" in resolved ? fullTarget(root, filePath) : undefined;
+        const external = "error" in resolved && !externalFull ? candidate(root, filePath) : undefined;
+        if ("error" in resolved && !external && !externalFull) return resolved;
 
         let buffer: Buffer | undefined;
         let declaredMime = mimeType;
@@ -699,6 +854,14 @@ export function createWorkspaceTools(
           return { error: `素材过大（${buffer.length} 字节），单文件上限 ${MAX_ASSET_BYTES} 字节` };
         }
         const mime = resolveAssetMime(buffer, declaredMime, filePath);
+
+        if (externalFull) {
+          try { return writeExternalFull(externalFull, buffer, reason, externalContents(externalFull)); }
+          catch { return { error: "无法读取外部文件或文件超过大小上限" }; }
+        }
+        if (external) return exportOnce(external, buffer, reason);
+        if ("error" in resolved) return resolved;
+        const { root: entry, fullPath } = resolved;
 
         const snapshot = () => {
           try {

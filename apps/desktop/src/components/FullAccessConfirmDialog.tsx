@@ -3,7 +3,7 @@ import type { ApprovalPolicy } from "@myagent/protocol-sdk";
 import { useDialogFocus } from "../lib/dialog-focus";
 import { ShieldAlert, X } from "lucide-react";
 import { useI18n } from "../lib/i18n";
-import { approvalLabelKey } from "./ExecutionPermissions";
+import { approvalLabelKey } from "../lib/permission-presets";
 
 export interface FullAccessConfirmDialogProps {
   open: boolean;
@@ -65,7 +65,8 @@ export function FullAccessConfirmDialog({ open, policy, confirmDisabled, onCance
           </p>
           <ul className="mt-3 mb-0 space-y-2 rounded-lg bg-amber-bg px-4 py-3 text-[12.5px] leading-[1.6] text-fg">
             <li>• {t("composer.permission.fullAccessDialogRisk1")}</li>
-            <li>• {t("composer.permission.fullAccessDialogPolicy", { policy: t(approvalLabelKey[policy]) })}</li>
+            <li>• {t("composer.permission.fullAccessDialogPolicy")}</li>
+            {policy !== "local-auto" && <li>• {t("composer.permission.fullAccessDialogReplace", { policy: t(approvalLabelKey[policy]) })}</li>}
             <li>• {t("composer.permission.fullAccessDialogRisk3")}</li>
           </ul>
         </div>

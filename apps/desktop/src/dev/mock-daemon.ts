@@ -186,7 +186,11 @@ const tasks: MockTask[] = [
     status: "running", createdAt: now - 600_000, updatedAt: now - 120_000,
     events: [ev("task_demo_approval", { type: "dag.plan_created", plan }), ev("task_demo_approval", {
       type: "approval.required", approvalId: "app_bot_demo", riskLevel: "medium", actionType: "fs.writeFile",
-      summary: "Bot 自动任务等待人工确认：修改界面样式", payload: { filePath: "src/index.css", unifiedDiff: DIFF_SAMPLE }
+      ...(typeof window !== "undefined" && new URLSearchParams(window.location.search).has("externalOutput")
+        ? { summary: "申请在工作区外新建文件（仅本次）", payload: {
+          filePath: "/tmp/r4-verify/replay-check.mts", rootPath: "/tmp", externalOutput: true, outputBytes: 140
+        } }
+        : { summary: "Bot 自动任务等待人工确认：修改界面样式", payload: { filePath: "src/index.css", unifiedDiff: DIFF_SAMPLE } })
     })],
     isolation: "worktree", branchName: "myagent/task_demo_approval", worktreePath: "/tmp/task_demo_approval", baseRef: "main", worktreeState: "active", round: 1
   },
@@ -697,7 +701,9 @@ let mockCloud: { linked: boolean; cloudUrl: string; email?: string; displayName?
 };
 
 /** 引擎设置（settings.* RPC）的预览态：只在内存里保存用户改过的键 */
-let mockSettings: EngineSettingsOverrides = {};
+let mockSettings: EngineSettingsOverrides = new URLSearchParams(window.location.search).has("legacyPermissions")
+  ? { sandbox: { mode: "full-access" } }
+  : {};
 
 function mockCloudStatus() {
   return { ...mockCloud };

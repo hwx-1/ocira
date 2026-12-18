@@ -124,7 +124,7 @@ export function TaskSummaryPane({
 
     if (detail) {
       for (const item of detail.items) {
-        if (item.kind === "approval" && item.approval.payload.filePath) {
+        if (item.kind === "approval" && item.approval.payload.filePath && !item.approval.payload.externalOutput) {
           push(
             item.approval.payload.filePath,
             item.expired ? "已失效" : item.resolved ? (item.approved ? "已批准" : "已拒绝") : "待审阅",

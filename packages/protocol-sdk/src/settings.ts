@@ -7,8 +7,8 @@ import { z } from "zod";
  */
 
 export const SandboxModeSchema = z.enum(["read-only", "workspace-write", "full-access"]);
-/** 审批策略：always = 全部询问；by-risk = 只读免审、其余按风险询问；never = 全部自动允许（仍写审计） */
-export const ApprovalPolicySchema = z.enum(["always", "by-risk", "never"]);
+/** Automatic presets apply only to trusted built-in local tools at their matching boundary. */
+export const ApprovalPolicySchema = z.enum(["always", "by-risk", "workspace-auto", "local-auto", "never"]);
 /** 执行节奏预设：只决定并发与节点上限，与模型选择/推理强度无关 */
 export const SpeedSchema = z.enum(["slow", "standard", "fast"]);
 export const OutputVerbositySchema = z.enum(["concise", "default", "detailed"]);
@@ -42,6 +42,7 @@ export const EngineSettingsSchema = z.object({
 
   approval: z.object({
     policy: ApprovalPolicySchema.default("by-risk"),
+    reviewer: z.enum(["human", "local-rules", "codex-guardian"]).default("human"),
     /** 中风险审批挂起超时（0 = 不超时）；高风险始终等待人工 */
     timeoutMs: z.number().int().min(0).max(2_147_483_647).default(30 * 60_000),
     /** by-risk 档下免审的命令前缀（只读白名单之外的补充） */

@@ -2,6 +2,21 @@ import { describe, expect, it } from "vitest";
 import { applyTaskEvent, emptyDetail, getFinalAnswer, getNodeResultText, isSystemNodeId, stripStatusBanners, swarmForRound } from "./workspace-types";
 
 describe("workspace-types task timeline reducer", () => {
+  it("replays a Guardian review as a single non-interactive item and settles interrupted reviews", () => {
+    const base = { taskId: "t", approvalId: "g1", reviewedPath: "docs/notes.md", round: 1, reviewer: "codex-guardian" };
+    const started = { ...base, type: "approval.review_started", reviewStatus: "inProgress", seq: 1 };
+    let state = applyTaskEvent(emptyDetail(true), started);
+    expect(state.items).toEqual([{ kind: "guardian-review", approvalId: "g1", path: "docs/notes.md", round: 1, status: "inProgress" }]);
+    expect(applyTaskEvent(state, { type: "task.finished", seq: 2, status: "interrupted" }).items[0]).toMatchObject({ status: "aborted" });
+    const timeout = { ...base, type: "approval.resolved", seq: 3, approved: false, reviewStatus: "timedOut" };
+    state = applyTaskEvent(state, timeout);
+    expect(state.items).toHaveLength(1);
+    expect(state.items[0]).toMatchObject({ kind: "guardian-review", status: "timedOut" });
+    state = applyTaskEvent(state, { ...started, seq: 4 });
+    expect(state.items).toHaveLength(1);
+    expect(state.items[0]).toMatchObject({ status: "timedOut" });
+  });
+
   it("preserves the host receipt once across reconnects, and supports older daemons", () => {
     const summary = "检查通过 2/2 · 任务分支 a1f5bee9";
     const event = { type: "task.finished", seq: 2, status: "completed", receiptSummary: summary };

@@ -68,7 +68,42 @@ describe("decideApproval", () => {
     expect(decideApproval({ actionType: "pty.execCommand", command: "git status" }).decision).toBe("allow");
   });
 
-  it.each(["always", "by-risk", "never"] as const)("hard-denies read-only writes before the %s policy", policy => {
+  it("only exempts matching built-in shell and file calls under the explicitly enabled full preset", () => {
+    const settings = vi.spyOn(engineSettings, "get");
+    settings.mockReturnValue(EngineSettingsSchema.parse({ sandbox: { mode: "full-access" }, approval: { policy: "local-auto" } }));
+    const shell = { actionType: "pty.execCommand", command: "pnpm test && pnpm build", localOrigin: "shell" as const };
+    const file = { actionType: "fs.writeFile", filePath: ".ocira/verify/a.mts", localOrigin: "file" as const };
+    for (const operation of [shell, file]) {
+      expect(decideApproval(operation)).toMatchObject({ decision: "allow", policy: "local-auto" });
+      expect(decideApproval({ ...operation, requireHuman: true }).decision).toBe("ask");
+      expect(decideApproval({ ...operation, localOrigin: undefined }).decision).toBe("ask");
+    }
+    for (const actionType of ["mcp.tool", "terminal.input", "terminal.complete", "plan.review", "computer.click", "unknown.action"]) {
+      expect(decideApproval({ actionType, localOrigin: "shell" }).decision, actionType).toBe("ask");
+    }
+    expect(decideApproval({ actionType: "mcp.tool", readOnlyMcp: true })).toMatchObject({ decision: "allow", policy: "by-risk" });
+    expect(decideApproval({ ...shell, localOrigin: "file" }).decision).toBe("ask");
+    settings.mockReturnValue(EngineSettingsSchema.parse({ sandbox: { mode: "workspace-write" }, approval: { policy: "local-auto" } }));
+    expect(decideApproval(shell).decision).toBe("ask");
+    expect(decideApproval(file).decision).toBe("ask");
+    settings.mockReturnValue(EngineSettingsSchema.parse({ sandbox: { mode: "full-access" }, approval: { policy: "always" } }));
+    expect(decideApproval(shell).decision).toBe("ask");
+  });
+
+  it("separates trusted workspace writes from external requests and unconfined shell", () => {
+    const settings = vi.spyOn(engineSettings, "get");
+    settings.mockReturnValue(EngineSettingsSchema.parse({ sandbox: { mode: "workspace-write" }, approval: { policy: "workspace-auto" } }));
+    const file = { actionType: "fs.writeFile", filePath: "src/a.ts", localOrigin: "file" as const };
+    expect(decideApproval(file)).toMatchObject({ decision: "allow", policy: "workspace-auto" });
+    expect(decideApproval({ ...file, externalOutput: true }).decision).toBe("ask");
+    expect(decideApproval({ ...file, localOrigin: undefined }).decision).toBe("ask");
+    expect(decideApproval({ actionType: "pty.execCommand", localOrigin: "shell", command: "pnpm test", shellConfined: false }).decision).toBe("ask");
+    settings.mockReturnValue(EngineSettingsSchema.parse({ sandbox: { mode: "full-access" }, approval: { policy: "local-auto" } }));
+    expect(decideApproval({ ...file, externalOutput: true }).decision).toBe("allow");
+    expect(decideApproval({ ...file, externalOutput: true, requireHuman: true }).decision).toBe("ask");
+  });
+
+  it.each(["always", "by-risk", "local-auto", "never"] as const)("hard-denies read-only writes before the %s policy", policy => {
     vi.spyOn(engineSettings, "get").mockReturnValue(EngineSettingsSchema.parse({
       sandbox: { mode: "read-only" }, approval: { policy, allowedWritePaths: ["src/"] }
     }));

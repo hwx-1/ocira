@@ -996,7 +996,7 @@ ${expertsCatalogText}
         const ledgerHadAppliedEdit = workNodes.some((n) =>
           (n.toolLedger ?? []).some((e) => {
             const normalized = e.toolName.replaceAll("_", ".");
-            return (normalized === "fs.editFile" || normalized === "fs.writeFile") && e.status === "ok";
+            return (normalized === "fs.editFile" || normalized === "fs.writeFile") && e.workspaceWriteApplied === true;
           })
         );
         if (!evidenceBefore.ok || !evidenceAfter.ok) {

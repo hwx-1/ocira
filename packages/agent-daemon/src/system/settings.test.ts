@@ -27,6 +27,22 @@ describe("engine settings persistence", () => {
     expect(fs.existsSync(file)).toBe(false);
   });
 
+  it("saves the full-access preset together without migrating older settings", () => {
+    const file = path.join(home, "permission-preset.json");
+    const store = new Store(file);
+    store.update({ sandbox: { mode: "full-access" }, approval: { allowedWritePaths: ["docs/"] } });
+    expect(new Store(file).get().approval.policy).toBe("by-risk");
+    store.update({ sandbox: { mode: "full-access" }, approval: { policy: "local-auto" } });
+    const reopened = new Store(file);
+    expect(reopened.get()).toMatchObject({
+      sandbox: { mode: "full-access" }, approval: { policy: "local-auto", allowedWritePaths: ["docs/"] }
+    });
+    reopened.update({ sandbox: { mode: "workspace-write" }, approval: { policy: "by-risk" } });
+    expect(store.get()).toMatchObject({
+      sandbox: { mode: "workspace-write" }, approval: { policy: "by-risk", allowedWritePaths: ["docs/"] }
+    });
+  });
+
   it("merges only updated fields, replaces lists, keeps project siblings, and drops nulls back to defaults", () => {
     const file = path.join(home, "merge.json");
     const store = new Store(file);

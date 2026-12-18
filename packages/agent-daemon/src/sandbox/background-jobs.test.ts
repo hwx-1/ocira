@@ -1,0 +1,60 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { randomUUID } from "node:crypto";
+import { expect, it, vi } from "vitest";
+import { EngineSettingsSchema } from "@myagent/protocol-sdk";
+import { BackgroundJobManager } from "./background-jobs.js";
+import { isLinuxSandboxAvailable } from "./linux-sandbox.js";
+import { PtySandboxRunner } from "./pty-runner.js";
+import { daemonDb } from "../db/sqlite.js";
+import { engineSettings } from "../system/settings.js";
+
+const context = { toolCallId: "job", messages: [] };
+
+it.skipIf(process.platform !== "linux")("starts and stops a real isolated job through the terminal tool, with a readable receipt", async () => {
+  const available = isLinuxSandboxAvailable(true);
+  if (!available && !process.env.OCIRA_REQUIRE_LINUX_SANDBOX) return;
+  expect(available).toBe(true);
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "ocira-job-test-"));
+  const project = path.join(root, "project");
+  const neighbor = path.join(root, "neighbor");
+  fs.mkdirSync(project);
+  fs.writeFileSync(neighbor, "host");
+  const taskId = randomUUID();
+  daemonDb.createTask({ id: taskId, prompt: "test", workspacePath: project, status: "running" });
+  const settings = vi.spyOn(engineSettings, "get").mockReturnValue(EngineSettingsSchema.parse({
+    sandbox: { mode: "workspace-write", allowNetwork: true }, approval: { policy: "workspace-auto" }
+  }));
+  let jobId: string | undefined;
+  const jobs = new BackgroundJobManager(() => undefined);
+  try {
+    const runner = new PtySandboxRunner(() => undefined, async (_req, _signal, confined) => ({ approved: confined === true }));
+    const tool = runner.createExecTool(project, taskId, jobs);
+    const result = await tool.execute!({
+      command: `test ! -e '${neighbor}' && printf private > '${neighbor}' && printf 'verified\\n' && printf ready > receipt && sleep 30`,
+      reason: "fixture", background: true
+    }, context);
+    expect(result).toMatchObject({ status: "running", jobId: expect.any(String) });
+    jobId = (result as { jobId: string }).jobId;
+    await vi.waitFor(() => expect(fs.readFileSync(path.join(project, "receipt"), "utf8")).toBe("ready"), { timeout: 3_000 });
+    expect(jobs.output(jobId)).toMatchObject({ content: "verified\n" });
+    expect(fs.readFileSync(neighbor, "utf8")).toBe("host");
+    expect(jobs.kill(jobId)).toMatchObject({ status: "terminating" });
+    await vi.waitFor(() => expect(daemonDb.getJob(jobId!)?.status).toBe("killed"), { timeout: 6_000 });
+  } finally {
+    if (jobId && daemonDb.getJob(jobId)?.status === "running") jobs.kill(jobId);
+    settings.mockRestore();
+    fs.rmSync(root, { force: true, recursive: true });
+  }
+}, 12_000);
+
+it.skipIf(process.platform !== "linux")("does not fall back to a native process after losing the requested Linux sandbox", () => {
+  const jobs = new BackgroundJobManager(() => undefined);
+  const settings = vi.spyOn(engineSettings, "get").mockReturnValue(EngineSettingsSchema.parse({
+    sandbox: { mode: "full-access" }, approval: { policy: "local-auto" }
+  }));
+  try {
+    expect(() => jobs.start(process.cwd(), "blocked", "echo must-not-run", [], true)).toThrow(/系统隔离/);
+  } finally { settings.mockRestore(); }
+});

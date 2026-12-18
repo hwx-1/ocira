@@ -6,6 +6,12 @@
  */
 export interface ApprovalDecision {
   approved: boolean;
+  /** No human granted this external file operation. Full access must still match at write time. */
+  autoExternal?: true;
+  /** Exact unconfined command was reviewed by a person. */
+  humanReviewed?: true;
+  reviewedNewFile?: true;
+  reviewedConfinedTerminal?: true;
   /** A hard policy denial is not a denial by the owner or a prompt to try an escape. */
   blockedByPolicy?: boolean;
   /** 插件工具授权范围；普通内置工具不使用。缺省按 once 处理。 */

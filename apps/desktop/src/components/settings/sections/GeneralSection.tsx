@@ -5,7 +5,7 @@ import { t, useI18n } from "../../../lib/i18n";
 import { formatKeys } from "../../../lib/shortcuts";
 import { useSettings } from "../context";
 import { FullAccessConfirmDialog } from "../../FullAccessConfirmDialog";
-import { approvalLabelKey } from "../../ExecutionPermissions";
+import { activePermissionPreset, approvalLabelKey, permissionPresetPatch, permissionPresets } from "../../../lib/permission-presets";
 import { Button, Card, Note, Row, SectionHeader, Segmented, Select, Switch, TextInput } from "../primitives";
 import { executionPreset, useRuntimeSettingsWrite } from "./runtime-settings";
 
@@ -59,6 +59,7 @@ export function GeneralSection() {
   const isEn = lang === "en";
   const { daemon, prefs, updatePrefs, connected, onNavigate } = useSettings();
   const sandbox = daemon.settings.sandbox;
+  const policy = daemon.settings.approval.policy;
   const execution = daemon.settings.execution;
   const wakeSupported = typeof navigator !== "undefined" && /Macintosh|Linux/.test(navigator.userAgent);
   const modifier = formatKeys("Mod");
@@ -72,13 +73,14 @@ export function GeneralSection() {
   };
 
   const setSandboxMode = (mode: SandboxMode) => {
-    if (write.blocked || mode === sandbox.mode) return;
-    if (mode === "full-access" && sandbox.mode !== "full-access") {
+    const patch = permissionPresetPatch(mode, sandbox.mode, policy);
+    if (write.blocked || !patch) return;
+    if (mode === "full-access") {
       setArmedFullAccess(true);
       return;
     }
     setArmedFullAccess(false);
-    void write.run(() => daemon.update({ sandbox: { mode } }));
+    void write.run(() => daemon.update(patch));
   };
 
   return (
@@ -96,23 +98,20 @@ export function GeneralSection() {
 
       <Card title={t("general.permission")}>
         <Row label={t("general.mode")} desc={t("general.modeDesc")}>
-          <Segmented
-            value={sandbox.mode}
+          <Segmented<SandboxMode | "">
+            value={activePermissionPreset(sandbox.mode, policy)}
             disabled={write.blocked}
-            options={[
-              ["read-only", t("general.permission.readOnly")],
-              ["workspace-write", t("general.permission.workspaceWrite")],
-              ["full-access", t("general.permission.fullAccess")]
-            ]}
-            onChange={setSandboxMode}
+            options={permissionPresets.map(([value, key]) => [value, t(`general.permission.${key}`)])}
+            onChange={(mode) => { if (mode) setSandboxMode(mode); }}
           />
         </Row>
         <FullAccessConfirmDialog open={armedFullAccess && connected} policy={daemon.settings.approval.policy}
           confirmDisabled={write.blocked} onCancel={() => setArmedFullAccess(false)}
           onConfirm={() => {
-            if (write.blocked) return;
+            const patch = permissionPresetPatch("full-access", sandbox.mode, policy);
+            if (write.blocked || !patch) return;
             setArmedFullAccess(false);
-            void write.run(() => daemon.update({ sandbox: { mode: "full-access" } }));
+            void write.run(() => daemon.update(patch));
           }} />
         <Row label={t("configuration.policy")} desc={t("configuration.policyDesc")}>
           <Button disabled={write.blocked} onClick={() => onNavigate("configuration")}>

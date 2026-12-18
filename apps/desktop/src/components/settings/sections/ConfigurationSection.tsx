@@ -4,7 +4,7 @@ import type { ApprovalPolicy, ModelPoolSnapshot } from "@myagent/protocol-sdk";
 import { daemonRpc } from "../../../lib/daemon-rpc";
 import { t, useI18n } from "../../../lib/i18n";
 import { useSettings } from "../context";
-import { Button, Card, DangerConfirm, Loading, Note, Row, SectionHeader, Segmented, Select, TextArea, TextInput } from "../primitives";
+import { Button, Card, DangerConfirm, Loading, Note, Row, SectionHeader, Segmented, Select, Switch, TextArea, TextInput } from "../primitives";
 import { updateVisibility, useRuntimeSettingsWrite, visibilityRows, visibilityState } from "./runtime-settings";
 
 interface Diagnostics {
@@ -99,7 +99,7 @@ export function ConfigurationSection() {
   }, [connected, loadModels]);
 
   const changePolicy = (policy: ApprovalPolicy) => {
-    if (write.blocked || policy === approval.policy) return;
+    if (write.blocked || policy === approval.policy || (policy === "local-auto" || policy === "workspace-auto")) return;
     if (policy === "never") { setArmedNever(true); return; }
     setArmedNever(false);
     void write.run(() => daemon.update({ approval: { policy } }));
@@ -133,7 +133,7 @@ export function ConfigurationSection() {
       setCheckBusy(false);
     }
   };
-  const editableExceptions = !write.blocked && !armedNever && approval.policy === "by-risk";
+  const editableExceptions = !write.blocked && !armedNever && (approval.policy === "by-risk" || approval.policy === "local-auto" || approval.policy === "workspace-auto");
 
   return (
     <div>
@@ -149,6 +149,9 @@ export function ConfigurationSection() {
       {write.error && <div role="alert"><Note tone="err">{write.error}</Note></div>}
 
       <Card title={t("configuration.approval")}>
+        {approval.policy === "workspace-auto" && <Note>{t("configuration.policy.workspaceAuto")}</Note>}
+        {approval.policy === "local-auto" && <Note>{t(daemon.settings.sandbox.mode === "full-access"
+          ? "configuration.policy.localAutoActive" : "configuration.policy.localAutoInactive")}</Note>}
         <Row label={t("configuration.policy")} desc={t("configuration.policyDesc")}>
           <Segmented<ApprovalPolicy>
             value={approval.policy} disabled={write.blocked}
@@ -173,6 +176,11 @@ export function ConfigurationSection() {
             </div>
           </Row>
         </div>}
+        <Row label={t("configuration.reviewer")} desc={t("configuration.reviewerDesc")}>
+          <Switch label={t("configuration.reviewer")} checked={approval.reviewer === "codex-guardian"}
+            disabled={write.blocked || ((approval.policy !== "by-risk" || daemon.settings.sandbox.mode !== "workspace-write") && approval.reviewer !== "codex-guardian")}
+            onChange={(enabled) => void write.run(() => daemon.update({ approval: { reviewer: enabled ? "codex-guardian" : "human" } }))} />
+        </Row>
         <Row label={t("general.mode")} desc={t("general.modeDesc")}>
           <Button disabled={write.blocked} onClick={() => onNavigate("general")}>{t("configuration.openSandbox")}</Button>
         </Row>
@@ -186,8 +194,8 @@ export function ConfigurationSection() {
             {isEn ? "Advanced approval exceptions" : "高级审批例外"}
           </summary>
           <Row label={t("configuration.allowedPrefixes")} stacked desc={isEn
-            ? "One literal command prefix per line. Matching commands skip prompts only under By risk. This does not add filesystem access."
-            : "每行一个命令前缀。仅在「按风险」下匹配的命令会跳过审批，不会扩大文件访问范围。"}>
+            ? "One literal command prefix per line. Matching commands skip prompts when the approval policy uses risk rules. This does not add filesystem access."
+            : "每行一个命令前缀。按风险判定时，匹配的命令会跳过审批，不会扩大文件访问范围。"}>
             <ListEditor key={`commands-${resetVersion}`} label={t("configuration.allowedPrefixes")} items={approval.allowedCommandPrefixes}
               placeholder={isEn ? "One prefix per line" : "每行一个前缀"} disabled={!editableExceptions}
               save={(allowedCommandPrefixes) => write.run(() => daemon.update({ approval: { allowedCommandPrefixes } }))} />

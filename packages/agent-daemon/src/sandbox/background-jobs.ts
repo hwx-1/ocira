@@ -10,13 +10,14 @@ import { engineSettings } from "../system/settings.js";
 import { daemonDb, type JobRow } from "../db/sqlite.js";
 import { buildChildEnv } from "./pty-runner.js";
 import { wrapWithSeatbelt } from "./seatbelt.js";
+import { isLinuxSandboxAvailable, linuxSandboxEnv, wrapWithLinuxSandbox } from "./linux-sandbox.js";
 
 /**
  * 后台长命令 Job 系统：
  * - detached 启动（独立进程组），不受前台 60s 超时限制，daemon 的 WS 断开也不影响执行
  * - stdout/stderr 落盘日志文件，模型通过 job.output 增量拉取
  * - pid 持久化到 SQLite；daemon 重启后探活恢复：存活则继续轮询，死亡则标记 exited
- * - Seatbelt 沙箱与环境变量白名单与前台命令完全一致
+ * - Linux 工作区作业与前台使用同一沙箱；关闭引擎会终止其命名空间
  */
 
 type Broadcaster = (event: Record<string, unknown>) => void;
@@ -81,33 +82,38 @@ export class BackgroundJobManager {
     }
   }
 
-  public start(workspaceRoot: string, taskId: string, command: string, extraRoots: string[] = []): { jobId: string; pid: number | null; logPath: string } {
-    const jobId = `job_${randomUUID().slice(0, 8)}`;
-    const jobsLogDir = path.join(daemonConfig.logsDir, "jobs");
-    fs.mkdirSync(jobsLogDir, { recursive: true });
-    const logPath = path.join(jobsLogDir, `${jobId}.log`);
-    const logFd = fs.openSync(logPath, "a");
-
+  public start(workspaceRoot: string, taskId: string, command: string, extraRoots: string[] = [], requireLinuxSandbox = false): { jobId: string; pid: number | null; logPath: string } {
+    const { sandbox, approval } = engineSettings.get();
+    const linuxPreset = process.platform === "linux" && sandbox.mode === "workspace-write" && approval.policy === "workspace-auto";
+    if ((requireLinuxSandbox || linuxPreset) && (!linuxPreset || !isLinuxSandboxAvailable(sandbox.allowNetwork))) {
+      throw new Error("Linux 后台作业缺少当前档位所需的系统隔离");
+    }
     const shell = os.platform() === "win32" ? "powershell.exe" : process.env.SHELL || "/bin/zsh";
     const shellArgs = os.platform() === "win32" ? ["-Command", command] : ["-lc", command];
-    const sandbox = engineSettings.get().sandbox;
-    const sandboxed = wrapWithSeatbelt(shell, shellArgs, {
-      workspaceRoot,
-      extraRoots,
-      mode: sandbox.mode,
-      allowNetwork: sandbox.allowNetwork
+    const sandboxed = linuxPreset ? wrapWithLinuxSandbox(command, {
+      workspaceRoot, extraRoots, mode: "workspace-write", allowNetwork: sandbox.allowNetwork,
+      protectedRoots: [daemonConfig.homeDir, daemonConfig.dbPath]
+    }) : wrapWithSeatbelt(shell, shellArgs, {
+      workspaceRoot, extraRoots, mode: sandbox.mode, allowNetwork: sandbox.allowNetwork
     });
-
+    const jobId = `job_${randomUUID().slice(0, 8)}`;
+    const jobsLogDir = path.join(daemonConfig.logsDir, "jobs");
+    const logPath = path.join(jobsLogDir, `${jobId}.log`);
     let child: ChildProcess;
     try {
-      child = spawn(sandboxed ? sandboxed.file : shell, sandboxed ? sandboxed.args : shellArgs, {
-        cwd: workspaceRoot,
-        env: buildChildEnv(),
-        detached: true,
-        stdio: ["ignore", logFd, logFd]
-      });
-    } finally {
-      fs.closeSync(logFd);
+      fs.mkdirSync(jobsLogDir, { recursive: true });
+      const logFd = fs.openSync(logPath, "ax", 0o600);
+      try {
+        child = spawn(sandboxed ? sandboxed.file : shell, sandboxed ? sandboxed.args : shellArgs, {
+          cwd: workspaceRoot,
+          env: linuxPreset ? linuxSandboxEnv() : buildChildEnv(),
+          detached: true,
+          stdio: ["ignore", logFd, logFd]
+        });
+      } finally { fs.closeSync(logFd); }
+    } catch (error) {
+      sandboxed?.cleanup();
+      throw error;
     }
 
     daemonDb.createJob({ id: jobId, taskId, workspacePath: workspaceRoot, command, pid: child.pid ?? null, logPath });
@@ -185,7 +191,8 @@ export class BackgroundJobManager {
     }
     // 宽限期后仍存活则强杀
     setTimeout(() => {
-      if (job.pid && pidAlive(job.pid)) {
+      const current = daemonDb.getJob(jobId);
+      if (current?.status === "terminating" && job.pid && current.pid === job.pid && pidAlive(job.pid)) {
         try { process.kill(target, "SIGKILL"); } catch { /* ignore */ }
       }
     }, KILL_GRACE_MS).unref();

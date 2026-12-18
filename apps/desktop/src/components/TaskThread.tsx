@@ -139,7 +139,7 @@ function groupTimelineTurns(initialPrompt: string, initialAttachmentIds: string[
           if (!current.attachmentIds.includes(id)) current.attachmentIds.push(id);
         }
       }
-      const owner = item.kind === "artifact" && item.round ? [...turns].reverse().find((turn) => turn.round === item.round) : undefined;
+      const owner = (item.kind === "artifact" || item.kind === "guardian-review") && item.round ? [...turns].reverse().find((turn) => turn.round === item.round) : undefined;
       (owner ?? current).items.push(item);
     }
   }
@@ -755,7 +755,7 @@ function TurnSection({
   const hasVisibleProcess = useMemo(() => {
     if (multiStep) return true;
     for (const item of processItems) {
-      if (item.kind === "terminal" || item.kind === "approval" || item.kind === "job" || item.kind === "worktree") {
+      if (item.kind === "terminal" || item.kind === "approval" || item.kind === "guardian-review" || item.kind === "job" || item.kind === "worktree") {
         return true;
       }
       if (item.kind === "plan" && item.plan.goalSummary.trim()) return true;
@@ -820,7 +820,7 @@ function TurnSection({
       )}
       {processItems.map((item, i) => (
         <ProcessItemView
-          key={i}
+          key={item.kind === "guardian-review" ? `guardian-${item.approvalId}` : i}
           item={item}
           detail={detail}
           multiStep={multiStep}
@@ -1083,6 +1083,7 @@ function ProcessItemView({
   onOpenChanges: (filePath?: string) => void;
   onOpenVisual: (nodeId?: string) => void;
 }) {
+  const { t } = useI18n();
   switch (item.kind) {
     case "plan":
       // 多步骤计划由顶部计划清单承载；单步骤计划只留一行说明
@@ -1119,11 +1120,19 @@ function ProcessItemView({
     }
     case "terminal":
       return <TerminalBlock text={item.text} defaultOpen={false} />;
+    case "guardian-review":
+      return <div className="flex min-w-0 items-center gap-2 py-[3px] text-[12.5px] text-fg-muted" role="status">
+        {item.status === "inProgress" ? <Loader2 size={13} className="shrink-0 animate-spin" />
+          : item.status === "approved" ? <ShieldCheck size={13} className="shrink-0 text-green" />
+            : <ShieldAlert size={13} className="shrink-0 text-amber" />}
+        <span className="shrink-0">{t(`permission.guardian.status.${item.status}`)}</span>
+        <span className="min-w-0 truncate text-fg-faint" title={item.path}>{item.path}</span>
+      </div>;
     case "approval":
       return (
         <div className="flex min-w-0 items-center gap-2 py-[3px] text-[12.5px] text-fg-muted" title={item.approval.actionType.startsWith("computer.") ? formatActionLabel(item.approval.actionType) : item.approval.summary}>
           {item.approved ? <ShieldCheck size={13} className="shrink-0 text-green" /> : <ShieldAlert size={13} className="shrink-0 text-red" />}
-          <span className="shrink-0">{item.resolved ? (item.approved ? "已允许" : "已拒绝") : "审批已失效"}</span>
+          <span className="shrink-0">{item.resolved ? (item.reviewer === "codex-guardian" ? t(item.approved ? "permission.guardian.allowed" : "permission.guardian.denied") : item.reviewer ? t("permission.approval.localReviewed") : item.approved ? "已允许" : "已拒绝") : "审批已失效"}</span>
           <span className="min-w-0 truncate text-fg-faint">{item.approval.actionType.startsWith("computer.") ? formatActionLabel(item.approval.actionType) : item.approval.summary}</span>
           {item.feedback && !item.approval.actionType.startsWith("computer.") && <span className="min-w-0 truncate text-fg-faint">· {item.feedback}</span>}
         </div>

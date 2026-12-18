@@ -40,7 +40,7 @@ export function decisionQueue(tasks: DecisionTask[], details: Record<string, Tas
 }
 
 export function reviewable({ actionType, payload }: ApprovalItem) {
-  if (actionType === "fs.writeFile") return Boolean(payload.filePath?.trim() && payload.unifiedDiff?.trim());
+  if (actionType === "fs.writeFile") return Boolean(payload.filePath?.trim() && (payload.externalOutput ? payload.rootPath?.trim() : payload.unifiedDiff?.trim()));
   if (actionType === "plan.review") return Boolean(payload.plan?.nodes?.length && payload.plan.goalSummary?.trim());
   if (actionType === "terminal.complete") {
     const hash = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;

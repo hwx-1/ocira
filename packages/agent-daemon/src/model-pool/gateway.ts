@@ -1626,6 +1626,7 @@ export class ModelPoolGateway {
     contextSources?: readonly ContextSource[];
     onRetry?: RetryListener;
     endpointId?: string;
+    exactEndpoint?: boolean;
     actualModelName?: string;
     source?: TaskModelOption["source"];
     traceId: string;
@@ -1648,7 +1649,7 @@ export class ModelPoolGateway {
       preferredModelId: params.preferredModelId,
       logicalModelId: params.logicalModelId,
       strict: params.strict
-    }), params.reasoningEffort);
+    }).filter(ep => !params.exactEndpoint || (ep.endpointId === params.endpointId && !isProviderRoute(ep) && ep.providerType !== "local-cli")), params.reasoningEffort);
     if (candidates.length === 0) {
       throw new Error(
         params.endpointId

@@ -1,3 +1,4 @@
+import type { GuardianApprovalReviewStatus } from "./vendor/GuardianApprovalReviewStatus.js";
 import { z } from "zod";
 import type { TaskInput } from "./task-input.js";
 import type { DagExecutionPlan, DagNodeStatus } from "./dag.js";
@@ -794,7 +795,16 @@ export type DaemonEvent = (
         /** MCP/插件工具调用：payload.pluginId/toolName/args 提供摘要，不伪装成 shell 或文件写入。 */
         | "mcp.tool";
       summary: string;
-      payload: { command?: string; filePath?: string; unifiedDiff?: string; plan?: DagExecutionPlan; round?: number; workerId?: string; instructionId?: number; branch?: string; parent?: string; tree?: string };
+      payload: { command?: string; filePath?: string; rootPath?: string; externalOutput?: true; outputBytes?: number; unifiedDiff?: string; plan?: DagExecutionPlan; round?: number; workerId?: string; instructionId?: number; branch?: string; parent?: string; tree?: string };
+    }
+  | {
+      type: "approval.review_started";
+      taskId: string;
+      approvalId: string;
+      round: number;
+      reviewer: "codex-guardian";
+      reviewedPath: string;
+      reviewStatus: "inProgress";
     }
   | {
       /** 审批已出结论：人工决策，或被审批策略自动放行 / 超时拒绝（auto = 非人工） */
@@ -803,6 +813,9 @@ export type DaemonEvent = (
       taskId: string;
       approved: boolean;
       auto?: boolean;
+      reviewer?: "local-rules" | "codex-guardian";
+      reviewedPath?: string;
+      reviewStatus?: Exclude<GuardianApprovalReviewStatus, "inProgress">;
       reason?: string;
       /** 人工拒绝时填写的审阅意见（随事件持久化，供下一轮续跑上下文使用） */
       feedback?: string;

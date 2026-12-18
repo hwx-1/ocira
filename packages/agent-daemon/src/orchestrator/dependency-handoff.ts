@@ -45,7 +45,7 @@ export function toolTargetFromArgs(args: unknown): string | undefined {
 
 const clean = (value: string) => value.replace(/[\u0000-\u001F\u007F]/gu, " ").trim();
 const sourceReads = new Set(["fs.readFile", "git.fileDiff", "git.diff"]);
-const BAD_STATUS = new Set(["rejected", "conflict", "cancelled", "failed", "terminated", "killed", "interrupted"]);
+const BAD_STATUS = new Set(["rejected", "denied", "conflict", "cancelled", "failed", "terminated", "killed", "interrupted"]);
 export function classifyToolReceipt(toolName: string, target: string | undefined, result: unknown, trackedJobCommand?: string): ToolLedgerEntry {
   const name = normalizeName(toolName);
   const obj = result && typeof result === "object" ? result as Record<string, unknown> : undefined;
@@ -76,8 +76,8 @@ export function classifyToolReceipt(toolName: string, target: string | undefined
     : /^(?:fs\.(?:readFile|editFile|writeFile|listDir)|git\.fileDiff)$/u.test(name) ? visibleTarget : undefined;
   const workspaceWrite = isWorkspaceWriteTool(name);
   const workspaceWritePathDenied = failed && workspaceWrite && obj?.code === WORKSPACE_WRITE_PATH_DENIED;
-  const workspaceWriteApplied = workspaceWrite && status === "ok" && statusLabel === "applied";
-  return { toolName, ...(sanitized && !workspaceWritePathDenied ? { target: sanitized } : {}), status, ...(marker ? { evidence: marker } : {}),
+  const workspaceWriteApplied = workspaceWrite && obj?.externalOutput !== true && status === "ok" && statusLabel === "applied";
+  return { toolName, ...(sanitized && !workspaceWritePathDenied && obj?.externalOutput !== true ? { target: sanitized } : {}), status, ...(marker ? { evidence: marker } : {}),
     ...(checkKey ? { checkKey } : {}), ...(executionBlocked ? { executionBlocked: true } : {}),
     ...(workspaceWritePathDenied ? { workspaceWritePathDenied: true } : {}),
     ...(workspaceWriteApplied ? { workspaceWriteApplied: true } : {}) };
