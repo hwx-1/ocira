@@ -194,6 +194,12 @@ export const EngineSettingsSchema = z.object({
 export type EngineSettings = z.infer<typeof EngineSettingsSchema>;
 export type SandboxMode = z.infer<typeof SandboxModeSchema>;
 export type ApprovalPolicy = z.infer<typeof ApprovalPolicySchema>;
+
+/** Full access is the trusted-local preset, not a blanket approval of guarded
+ * capabilities. Keep persisted legacy values intact; resolve once per use. */
+export function effectiveApprovalPolicy(mode: SandboxMode, configured: ApprovalPolicy): ApprovalPolicy {
+  return mode === "full-access" && configured !== "always" ? "local-auto" : configured;
+}
 export type Speed = z.infer<typeof SpeedSchema>;
 export type PersonalityTone = z.infer<typeof PersonalityToneSchema>;
 export type BrowserSearchEngine = z.infer<typeof BrowserSearchEngineSchema>;

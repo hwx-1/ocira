@@ -4,12 +4,12 @@ import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
 import { tool } from "ai";
 import { z } from "zod";
-import { daemonConfig } from "../config.js";
 import { engineSettings } from "../system/settings.js";
 import { fullAccessAutoApproval } from "./policy.js";
 import { isGuardianInspectionCommand } from "./approval-reviewer.js";
-import { isSeatbeltAvailable, wrapWithSeatbelt } from "./seatbelt.js";
-import { isLinuxSandboxAvailable, linuxSandboxEnv, wrapWithLinuxSandbox } from "./linux-sandbox.js";
+import { isLinuxSandboxAvailable } from "./linux-sandbox.js";
+import { sameTerminalProfile, terminalIsolation, terminalIsolationUnavailableMessage } from "./terminal-isolation.js";
+import { prepareTerminalLaunch, type TerminalLaunch } from "./terminal-launch.js";
 import type { BackgroundJobManager } from "./background-jobs.js";
 
 const nodeRequire = createRequire(import.meta.url);
@@ -69,31 +69,7 @@ type CommandApprovalRequester = (params: {
   payload: { command: string };
 }, signal?: AbortSignal, shellConfined?: boolean, guardianTerminal?: boolean) => Promise<ApprovalDecision>;
 
-/**
- * 传给子 shell 的环境变量白名单：
- * daemon 进程环境里持有模型 API Key 等敏感凭据，不能整体透传给任意命令。
- */
-const ENV_WHITELIST = new Set([
-  "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "LC_CTYPE",
-  "TERM", "TMPDIR", "TZ", "PWD", "OLDPWD", "SHLVL", "_",
-  "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY",
-  "http_proxy", "https_proxy", "no_proxy", "all_proxy",
-  "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME",
-  "npm_config_registry", "PNPM_HOME", "NVM_DIR", "VOLTA_HOME", "BUN_INSTALL"
-]);
-
-function buildChildEnv(): Record<string, string> {
-  const env: Record<string, string> = {};
-  for (const [key, value] of Object.entries(process.env)) {
-    if (typeof value === "string" && ENV_WHITELIST.has(key)) env[key] = value;
-  }
-  env.TERM = "xterm-color";
-  return env;
-}
-
-export { buildChildEnv };
-
-let sandboxFallbackWarned = false;
+export { buildChildEnv } from "./terminal-launch.js";
 
 export class PtySandboxRunner {
   constructor(
@@ -117,55 +93,25 @@ export class PtySandboxRunner {
         resolve({ exitCode: -1, output: "[Cancelled] 任务已取消，命令未执行" });
         return;
       }
-      const shell = os.platform() === "win32" ? "powershell.exe" : process.env.SHELL || "/bin/zsh";
-      const shellArgs = os.platform() === "win32" ? ["-Command", command] : ["-lc", command];
-
-      // OS 级沙箱：macOS Seatbelt 包装；其他平台回退到策略层（白名单 + 审批）
-      // 档位每次执行都读设置：设置页切换后立即对后续命令生效
       const { sandbox, approval } = engineSettings.get();
-      const linuxPreset = process.platform === "linux" && sandbox.mode === "workspace-write" && approval.policy === "workspace-auto";
-      if (requireGuardian && (process.platform !== "linux" || sandbox.mode !== "workspace-write" || sandbox.allowNetwork ||
+      const isolation = terminalIsolation(sandbox);
+      if (requireGuardian && (isolation !== "linux" || sandbox.mode !== "workspace-write" || sandbox.allowNetwork ||
           approval.policy !== "by-risk" || approval.reviewer !== "codex-guardian" || !isGuardianInspectionCommand(command, workspaceRoot))) {
-        resolve({ exitCode: -1, output: "[Security] Guardian 终端授权已失效，命令未执行" });
+        resolve({ exitCode: -1, output: "[Security] Guardian 终端授权或断网隔离已失效，命令未执行" });
         return;
       }
-      const useLinux = (linuxPreset || requireGuardian) && isLinuxSandboxAvailable(sandbox.allowNetwork);
-      if (requireGuardian && !useLinux) {
-        resolve({ exitCode: -1, output: "[Security] Guardian 所需的断网隔离不可用，命令未执行" });
-        return;
-      }
-      if (requireConfinement && (sandbox.mode !== "workspace-write" || (!isSeatbeltAvailable() && !useLinux))) {
-        resolve({ exitCode: -1, output: "[Security] 工作区终端隔离不可用或权限已变化，命令未执行" });
-        return;
-      }
-      let sandboxed: ReturnType<typeof wrapWithSeatbelt>;
+      let launch: TerminalLaunch;
       try {
-        sandboxed = useLinux ? wrapWithLinuxSandbox(command, {
-          workspaceRoot, extraRoots, mode: "workspace-write", allowNetwork: sandbox.allowNetwork,
-          protectedRoots: [daemonConfig.homeDir, daemonConfig.dbPath]
-        }) : wrapWithSeatbelt(shell, shellArgs, {
-          workspaceRoot, extraRoots, mode: sandbox.mode, allowNetwork: sandbox.allowNetwork
-        });
+        launch = prepareTerminalLaunch(isolation, sandbox, workspaceRoot, extraRoots, command, requireConfinement);
       } catch (error) {
-        resolve({ exitCode: -1, output: `[Security] 终端隔离配置失败，命令未执行：${String(error)}` });
+        resolve({ exitCode: -1, output: String(error instanceof Error ? error.message : error) });
         return;
-      }
-      if ((requireConfinement || linuxPreset) && !sandboxed) {
-        resolve({ exitCode: -1, output: "[Security] 工作区终端隔离未启动，命令未执行" });
-        return;
-      }
-      if (!sandboxed && sandbox.mode !== "full-access" && !isSeatbeltAvailable() && !sandboxFallbackWarned) {
-        sandboxFallbackWarned = true;
-        console.warn(`[Sandbox] 当前平台（${os.platform()}）暂不支持 OS 级沙箱，已回退到策略层审批防护`);
       }
 
       let output = "";
-      const spawnFile = sandboxed ? sandboxed.file : shell;
-      const spawnArgs = sandboxed ? sandboxed.args : shellArgs;
-      // Scoped POSIX commands get their own process group; node-pty's default
-      // kill only signals the shell and can leave its writer children alive.
-      const env = useLinux ? linuxSandboxEnv() : buildChildEnv();
-      const ptyMod = useLinux || scopedChild && process.platform !== "win32" ? null : loadPty();
+      const { file: spawnFile, args: spawnArgs, env } = launch;
+      // Scoped POSIX commands get their own process group.
+      const ptyMod = launch.pipeOnly || scopedChild && process.platform !== "win32" ? null : loadPty();
       let ptyProcess: SpawnedProcess;
       try {
         ptyProcess = ptyMod
@@ -175,9 +121,15 @@ export class PtySandboxRunner {
         // Some macOS installs ship node-pty's spawn-helper without its executable bit.
         // Only this pre-launch error can safely retry. Keep the exact sandbox wrapper.
         if (ptyMod && process.platform === "darwin" && error instanceof Error && error.message === "posix_spawnp failed.") {
-          ptyProcess = spawnWithPipes(spawnFile, spawnArgs, { cwd: workspaceRoot, env });
+          try {
+            ptyProcess = spawnWithPipes(spawnFile, spawnArgs, { cwd: workspaceRoot, env });
+          } catch (pipeError) {
+            launch.cleanup();
+            resolve({ exitCode: -1, output: `[Error] 终端启动失败：${String(pipeError)}` });
+            return;
+          }
         } else {
-          sandboxed?.cleanup();
+          launch.cleanup();
           resolve({ exitCode: -1, output: `[Error] 终端启动失败：${String(error)}` });
           return;
         }
@@ -198,7 +150,7 @@ export class PtySandboxRunner {
         settled = true;
         clearTimeout(timer);
         abortSignal?.removeEventListener("abort", onAbort);
-        sandboxed?.cleanup();
+        launch.cleanup();
         resolve(result);
       };
       abortSignal?.addEventListener("abort", onAbort, { once: true });
@@ -248,12 +200,11 @@ export class PtySandboxRunner {
         if (background && !allowDetached) return { error: "子任务不能启动脱离当前执行的后台命令" };
         // 是否需要人工确认由审批策略（设置页「构成」）统一判定：只读白名单 / 免审前缀自动放行并留审计
         const settings = engineSettings.get();
-        const workspacePreset = settings.sandbox.mode === "workspace-write" && settings.approval.policy === "workspace-auto";
-        const linuxConfined = workspacePreset && process.platform === "linux" && isLinuxSandboxAvailable(settings.sandbox.allowNetwork);
-        if (workspacePreset && process.platform === "linux" && !linuxConfined) {
-          return { exitCode: -1, status: "rejected", output: "[Security] Linux 工作区需要可用的 bubblewrap 隔离；没有执行命令。" };
+        const isolation = terminalIsolation(settings.sandbox);
+        if (isolation === "unavailable") {
+          return { exitCode: -1, status: "rejected", output: terminalIsolationUnavailableMessage(settings.sandbox) };
         }
-        const confined = workspacePreset && (linuxConfined || !background && isSeatbeltAvailable());
+        const confined = isolation !== "unrestricted";
         const guardianTerminal = !background && allowDetached && process.platform === "linux" &&
           settings.sandbox.mode === "workspace-write" && !settings.sandbox.allowNetwork &&
           settings.approval.policy === "by-risk" && settings.approval.reviewer === "codex-guardian" &&
@@ -269,7 +220,9 @@ export class PtySandboxRunner {
           return {
             exitCode: -1,
             status: "rejected",
-            output: decision.feedback
+            output: decision.blockedByPolicy
+              ? `[Security] ${decision.feedback ?? "当前权限策略拒绝执行此终端命令"}`
+              : decision.feedback
               ? `用户拒绝执行此终端命令，并给出以下审阅意见：\n${decision.feedback}`
               : "用户拒绝执行此终端命令"
           };
@@ -279,10 +232,10 @@ export class PtySandboxRunner {
           return { exitCode: -1, status: "cancelled", output: "任务已取消，命令未执行" };
         }
         const live = engineSettings.get();
-        if (decision.autoLocal ? !fullAccessAutoApproval(live) :
-            workspacePreset && (live.sandbox.mode !== "workspace-write" || live.approval.policy !== "workspace-auto" ||
-              !confined && !decision.humanReviewed)) {
-          return { exitCode: -1, status: "rejected", output: "[Security] 未获得当前权限档位所需的终端隔离或单次审批，命令未执行" };
+        if (!sameTerminalProfile(settings.sandbox, live.sandbox) ||
+            settings.approval.policy !== live.approval.policy && !decision.autoLocal ||
+            decision.autoLocal && !fullAccessAutoApproval(live)) {
+          return { exitCode: -1, status: "rejected", output: "[Security] 等待审批期间权限已变化，请在当前档位重新发起命令" };
         }
         if (decision.reviewedConfinedTerminal && (!guardianTerminal || background)) {
           return { exitCode: -1, status: "rejected", output: "[Security] Guardian 终端授权与此次请求不匹配" };
@@ -290,9 +243,9 @@ export class PtySandboxRunner {
         if (background) {
           if (!jobManager) return { error: "当前环境未启用后台 job 系统" };
           try {
-            const { jobId, pid } = jobManager.start(workspaceRoot, taskId, command, extraRoots, linuxConfined);
-            return { status: "running", jobId, pid, hint: linuxConfined
-              ? "用 job.status / job.output 查看进度；关闭引擎会终止隔离作业，也可用 job.kill 停止。"
+            const { jobId, pid } = jobManager.start(workspaceRoot, taskId, command, extraRoots, confined);
+            return { status: "running", jobId, pid, hint: isolation === "linux" || isolation === "windows"
+              ? "用 job.status / job.output 查看进度；也可用 job.kill 请求停止。"
               : "使用 job.status / job.output 查询进度与输出；注意：后台 job 独立于任务生命周期，任务取消后仍继续运行，可用 job.kill 终止" };
           } catch {
             return { exitCode: -1, status: "rejected", output: "[Security] 无法在当前权限下启动后台作业，命令未执行" };

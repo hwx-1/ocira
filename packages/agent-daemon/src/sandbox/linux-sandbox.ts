@@ -3,8 +3,10 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import type { SandboxMode } from "../config.js";
 import type { SandboxedSpawn } from "./seatbelt.js";
+import { PROJECT_CONTROL_PATHS } from "./project-control-paths.js";
 
 const BWRAP = "/usr/bin/bwrap";
+
 
 type LinuxOptions = {
   workspaceRoot?: string;
@@ -52,13 +54,28 @@ export function linuxSandboxArgs(options: LinuxOptions, command: readonly string
     const protectedRoots = (options.protectedRoots ?? []).map(root => {
       try { return fs.realpathSync(root); } catch { return path.resolve(root); }
     });
+    const metadata = [...new Set(roots)].flatMap(root => PROJECT_CONTROL_PATHS.map(leaf => path.join(root, leaf)));
     for (const dir of new Set(roots)) {
+      if (metadata.some(entry => inside(entry, dir))) throw new Error("不能把受保护项目元数据作为终端根目录");
       const blocked = ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/proc", "/dev", "/run", "/sys", "/etc", "/tmp/ocira-home", ...protectedRoots];
       if (!fs.statSync(dir).isDirectory() || ["/", "/home", "/tmp", "/var", "/var/tmp", "/opt", "/mnt", "/media", "/root"].includes(dir)
         || blocked.some(p => inside(p, dir) || inside(dir, p))) {
         throw new Error("工作区与系统或引擎保护目录重叠，不能启用终端隔离");
       }
       args.push(options.mode === "read-only" ? "--ro-bind" : "--bind", dir, dir);
+    }
+    if (options.mode === "workspace-write") {
+      for (const dir of new Set(roots)) {
+        for (const leaf of PROJECT_CONTROL_PATHS) {
+          const entry = path.join(dir, leaf);
+          const stat = fs.lstatSync(entry, { throwIfNoEntry: false });
+          if (!stat) continue;
+          if (stat.isSymbolicLink() || !(stat.isDirectory() || stat.isFile())) {
+            throw new Error("工作区保护元数据必须为普通文件或目录");
+          }
+          args.push("--ro-bind", entry, entry);
+        }
+      }
     }
     args.push("--chdir", roots[0]);
   }

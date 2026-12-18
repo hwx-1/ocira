@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { FileText, RefreshCw } from "lucide-react";
-import type { ApprovalPolicy, ModelPoolSnapshot } from "@myagent/protocol-sdk";
+import { effectiveApprovalPolicy, type ApprovalPolicy, type ModelPoolSnapshot } from "@myagent/protocol-sdk";
 import { daemonRpc } from "../../../lib/daemon-rpc";
 import { t, useI18n } from "../../../lib/i18n";
 import { activePermissionPreset, approvalLabelKey } from "../../../lib/permission-presets";
@@ -154,10 +154,9 @@ export function ConfigurationSection() {
           <Note tone="warn">{t("composer.permission.customShellHint", { policy: t(approvalLabelKey[approval.policy]) })}</Note>
         )}
         {approval.policy === "workspace-auto" && daemon.settings.sandbox.mode === "workspace-write" && <Note>{t("configuration.policy.workspaceAuto")}</Note>}
-        {approval.policy === "local-auto" && <Note>{t(daemon.settings.sandbox.mode === "full-access"
-          ? "configuration.policy.localAutoActive" : "configuration.policy.localAutoInactive")}</Note>}
-        {daemon.settings.sandbox.mode === "full-access" && (approval.policy === "by-risk" || approval.policy === "workspace-auto") && (
-          <Note>{t("configuration.policy.localAutoActive")}</Note>
+        {effectiveApprovalPolicy(daemon.settings.sandbox.mode, approval.policy) === "local-auto" && (
+          <Note>{t(daemon.settings.sandbox.mode === "full-access"
+            ? "configuration.policy.localAutoActive" : "configuration.policy.localAutoInactive")}</Note>
         )}
         <Row label={t("configuration.policy")} desc={t("configuration.policyDesc")}>
           <Segmented<ApprovalPolicy>

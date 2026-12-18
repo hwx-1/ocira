@@ -1,5 +1,5 @@
 import path from "node:path";
-import type { ApprovalPolicy, EngineSettings } from "@myagent/protocol-sdk";
+import { effectiveApprovalPolicy, type EngineSettings } from "@myagent/protocol-sdk";
 import { engineSettings } from "../system/settings.js";
 
 type Segment = readonly string[];
@@ -89,25 +89,16 @@ export function isAllowedWritePath(filePath: string, allowed: readonly string[])
 }
 
 export type ApprovalOutcome =
-  | { decision: "allow"; reason: string; policy: "local-auto" | "workspace-auto" | "by-risk" | "never" }
+  | { decision: "allow"; reason: string; policy: "local-auto" | "workspace-auto" | "by-risk" }
   | { decision: "deny" | "ask"; reason: string };
 
 export function isForcedManualApproval(actionType: string): boolean {
   return actionType.startsWith("computer.") || actionType === "plan.review" || actionType === "terminal.complete";
 }
 
-/** 「完全访问」档位本身就是免逐项确认（对齐 Codex 的完全访问），不要求审批策略
- * 也恰好是 local-auto：旧版本保存过的「完全访问 + 按风险 / 工作区自动」按完全访问
- * 生效。显式「全部询问」仍逐项确认；显式「从不询问」保持原有的宽松语义。 */
-export function effectiveApprovalPolicy({ sandbox, approval }: Pick<EngineSettings, "sandbox" | "approval">): ApprovalPolicy {
-  return sandbox.mode === "full-access" && (approval.policy === "by-risk" || approval.policy === "workspace-auto")
-    ? "local-auto"
-    : approval.policy;
-}
-
-/** Settings resolution has already distinguished legacy presets from custom policies. */
 export function fullAccessAutoApproval(settings: Pick<EngineSettings, "sandbox" | "approval">): boolean {
-  return settings.sandbox.mode === "full-access" && effectiveApprovalPolicy(settings) === "local-auto";
+  return effectiveApprovalPolicy(settings.sandbox.mode, settings.approval.policy) === "local-auto"
+    && settings.sandbox.mode === "full-access";
 }
 
 const READ_ONLY_WRITE_DENIED = "当前工作区为只读模式，文件写入已阻止。不能通过审批扩大写入权限。";
@@ -134,7 +125,11 @@ export function decideApproval(params: {
 }): ApprovalOutcome {
   const settings = engineSettings.get();
   const { approval, sandbox } = settings;
-  const policy = effectiveApprovalPolicy(settings);
+  const policy = effectiveApprovalPolicy(sandbox.mode, approval.policy);
+  const neverAsk = approval.policy === "never";
+  const ask = (reason: string): ApprovalOutcome => neverAsk
+    ? { decision: "deny", reason: `审批策略「从不询问」：此操作需要审批，已拒绝（${reason}）` }
+    : { decision: "ask", reason };
   if (sandbox.mode === "read-only" && params.actionType === "fs.writeFile") {
     return { decision: "deny", reason: READ_ONLY_WRITE_DENIED };
   }
@@ -142,14 +137,13 @@ export function decideApproval(params: {
     return { decision: "ask", reason: "该操作或自动任务要求人工审批" };
   }
   if (!["pty.execCommand", "fs.writeFile", "mcp.tool", "terminal.input"].includes(params.actionType)) {
-    return { decision: "ask", reason: "未知动作，未授权自动运行" };
+    return ask("未知动作，未授权自动运行");
   }
   if (params.externalOutput && !(fullAccessAutoApproval(settings) &&
       params.localOrigin === "file" && params.actionType === "fs.writeFile")) {
-    return { decision: "ask", reason: "工作区之外的新建文件需本机单次授权" };
+    return ask("工作区之外的新建文件需本机单次授权");
   }
   if (policy === "always") return { decision: "ask", reason: "审批策略：全部询问" };
-  if (policy === "never") return { decision: "allow", reason: "审批策略：从不询问（保留沙箱限制）", policy: "never" };
 
   const localShell = params.localOrigin === "shell" && params.actionType === "pty.execCommand";
   const localFile = params.localOrigin === "file" && params.actionType === "fs.writeFile";
@@ -161,7 +155,7 @@ export function decideApproval(params: {
     return { decision: "allow", reason: "工作区预设：在授权边界内执行", policy: "workspace-auto" };
   }
   if (policy === "workspace-auto" && sandbox.mode === "workspace-write" && localShell) {
-    return { decision: "ask", reason: "缺少可核验的系统终端隔离，需要本次人工审批" };
+    return ask("缺少可核验的系统终端隔离，需要本次人工审批");
   }
 
   switch (params.actionType) {
@@ -171,14 +165,14 @@ export function decideApproval(params: {
       if (rulesAllowCommand(command, approval.allowedCommandPrefixes)) {
         return { decision: "allow", reason: "每段命令均命中只读或完整参数前缀规则", policy: "by-risk" };
       }
-      return { decision: "ask", reason: "命令或语法未命中免审规则" };
+      return ask("命令或语法未命中免审规则");
     }
     case "fs.writeFile": return params.filePath && isAllowedWritePath(params.filePath, approval.allowedWritePaths)
-      ? { decision: "allow", reason: "命中工作区相对路径免审规则", policy: "by-risk" } : { decision: "ask", reason: "文件写入" };
+      ? { decision: "allow", reason: "命中工作区相对路径免审规则", policy: "by-risk" } : ask("文件写入");
     case "mcp.tool": return params.readOnlyMcp
       ? { decision: "allow", reason: "MCP 工具声明只读且未声明破坏性", policy: "by-risk" }
-      : { decision: "ask", reason: "MCP/插件工具可能产生外部副作用" };
-    case "terminal.input": return { decision: "ask", reason: "向 worker 终端注入指令" };
-    default: return { decision: "ask", reason: "未知动作，未授权自动运行" };
+      : ask("MCP/插件工具可能产生外部副作用");
+    case "terminal.input": return ask("向 worker 终端注入指令");
+    default: return ask("未知动作，未授权自动运行");
   }
 }

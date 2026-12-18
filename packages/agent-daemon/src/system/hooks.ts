@@ -1,7 +1,5 @@
-import { spawnSync } from "node:child_process";
-import os from "node:os";
 import type { HookEvent } from "@myagent/protocol-sdk";
-import { buildChildEnv } from "../sandbox/pty-runner.js";
+import { runConfiguredCommand } from "../sandbox/configured-command.js";
 import { engineSettings } from "./settings.js";
 
 /**
@@ -20,35 +18,18 @@ export interface HookRunResult {
 
 const MAX_OUTPUT_CHARS = 4000;
 
-function shellOf(): { file: string; args: (command: string) => string[] } {
-  if (os.platform() === "win32") {
-    return { file: "powershell.exe", args: (command) => ["-Command", command] };
-  }
-  return { file: process.env.SHELL || "/bin/zsh", args: (command) => ["-lc", command] };
-}
-
 export function runHooks(event: HookEvent, ctx: { taskId: string; cwd: string; toolName?: string }): HookRunResult {
-  const { hooks } = engineSettings.get();
+  const { hooks, sandbox } = engineSettings.get();
   if (!hooks.enabled) return { ok: true, output: "" };
   const rules = hooks.events.filter((rule) => rule.event === event);
   if (rules.length === 0) return { ok: true, output: "" };
 
-  const shell = shellOf();
   const outputs: string[] = [];
   for (const rule of rules) {
-    const res = spawnSync(shell.file, shell.args(rule.command), {
-      cwd: ctx.cwd,
-      env: buildChildEnv(),
-      timeout: rule.timeoutMs,
-      encoding: "utf8",
-      maxBuffer: 8 * 1024 * 1024
-    });
-    const text = `${res.stdout ?? ""}${res.stderr ?? ""}`.trim();
-    if (text) outputs.push(`$ ${rule.command}\n${text}`);
-    if (res.error || res.status !== 0) {
-      const reason = res.error
-        ? String((res.error as Error).message ?? res.error)
-        : `退出码 ${res.status}${res.signal ? `（信号 ${res.signal}）` : ""}`;
+    const res = runConfiguredCommand(sandbox, ctx.cwd, rule.command, rule.timeoutMs);
+    if (res.output) outputs.push(`$ ${rule.command}\n${res.output}`);
+    if (!res.ok) {
+      const reason = res.reason ?? "未能执行钩子";
       console.error(`[Hooks] ${event} 钩子失败（任务 ${ctx.taskId}${ctx.toolName ? ` · ${ctx.toolName}` : ""}）: ${rule.command} → ${reason}`);
       return {
         ok: false,

@@ -1,4 +1,4 @@
-import type { ApprovalPolicy, EngineSettingsOverrides, SandboxMode } from "@myagent/protocol-sdk";
+import { effectiveApprovalPolicy, type ApprovalPolicy, type EngineSettingsOverrides, type SandboxMode } from "@myagent/protocol-sdk";
 
 export const permissionPresets = [
   ["read-only", "readOnly"],
@@ -17,7 +17,7 @@ export const approvalLabelKey: Record<ApprovalPolicy, string> = {
 /** Match the engine's effective policy. Full access is itself the automatic
  * preset, so only an explicit "ask everything" policy stays custom. */
 export function activePermissionPreset(mode: SandboxMode, policy: ApprovalPolicy): SandboxMode | "" {
-  if (mode === "full-access") return policy === "always" ? "" : mode;
+  if (mode === "full-access") return effectiveApprovalPolicy(mode, policy) === "local-auto" ? mode : "";
   if (mode === "workspace-write") return policy === "workspace-auto" ? mode : "";
   return policy === "local-auto" || policy === "workspace-auto" ? "" : mode;
 }

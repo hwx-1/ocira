@@ -1,0 +1,72 @@
+name: Verify native terminal sandboxes
+on:
+  workflow_dispatch:
+  push:
+    branches: [ci/native-sandbox-acceptance]
+jobs:
+  linux-acceptance:
+    if: github.ref == 'refs/heads/ci/native-sandbox-acceptance'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: sudo apt-get update && sudo apt-get install -y bubblewrap
+      - run: pnpm install --frozen-lockfile --filter @myagent/daemon...
+      - run: pnpm --filter @myagent/protocol-sdk build
+      - run: pnpm --filter @myagent/daemon exec vitest run src/sandbox
+        env:
+          MYAGENT_HOME: ${{ runner.temp }}/ocira-native-linux-${{ github.run_id }}-${{ github.run_attempt }}
+          OCIRA_REQUIRE_LINUX_SANDBOX: '1'
+          OCIRA_REQUIRE_LINUX_NETWORK_NAMESPACE: '1'
+
+  linux:
+    if: github.ref == 'refs/heads/main'
+    # Dedicated host with unprivileged user/network namespaces and bubblewrap enabled.
+    runs-on: [self-hosted, Linux, ocira-native-sandbox]
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: pnpm install --frozen-lockfile --filter @myagent/daemon...
+      - run: pnpm --filter @myagent/protocol-sdk build
+      - run: pnpm --filter @myagent/daemon exec vitest run src/sandbox
+        env:
+          MYAGENT_HOME: ${{ runner.temp }}/ocira-native-linux-${{ github.run_id }}-${{ github.run_attempt }}
+          OCIRA_REQUIRE_LINUX_SANDBOX: '1'
+          OCIRA_REQUIRE_LINUX_NETWORK_NAMESPACE: '1'
+  windows:
+    if: github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/ci/native-sandbox-acceptance')
+    # Dedicated host with the trusted official Codex sandbox runtime preconfigured.
+    runs-on: [self-hosted, Windows, ocira-native-sandbox]
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: pnpm install --frozen-lockfile --filter @myagent/daemon...
+      - run: pnpm --filter @myagent/protocol-sdk build
+      - run: pnpm --filter @myagent/daemon exec vitest run src/sandbox/windows-sandbox.test.ts
+        env:
+          MYAGENT_HOME: ${{ runner.temp }}/ocira-native-win-${{ github.run_id }}-${{ github.run_attempt }}
+          OCIRA_REQUIRE_WINDOWS_SANDBOX: '1'

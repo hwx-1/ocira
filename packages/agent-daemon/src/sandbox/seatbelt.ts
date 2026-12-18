@@ -13,7 +13,7 @@ import type { SandboxMode } from "../config.js";
  * - workspace-write  工作区可写（默认）：仅允许写工作区 + 系统临时目录
  * - full-access      完全访问：不启用 OS 沙箱，仅保留策略层审批
  *
- * 非 macOS 平台自动回退到策略层防护（返回 null）。
+ * 不支持的平台返回 null；受限档位的调用方必须拒绝启动。
  */
 
 const SANDBOX_EXEC = "/usr/bin/sandbox-exec";

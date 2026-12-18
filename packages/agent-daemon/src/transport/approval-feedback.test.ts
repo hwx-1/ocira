@@ -7,6 +7,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test, vi } from "vitest";
+import type { ApprovalDecision } from "../sandbox/approvals.js";
 
 /** 审批中心的一次性决策与拒绝反馈续跑上下文（不启动 HTTP/WS）。 */
 test("approval resolves once and rejection feedback reaches next round context", async () => {
@@ -40,7 +41,7 @@ test("approval resolves once and rejection feedback reaches next round context",
     hasOnlineClients: () => true
   };
   const requestApproval = (DaemonControlHub.prototype as unknown as {
-    requestApproval: (this: unknown, params: Record<string, unknown>, signal?: AbortSignal, origin?: "shell" | "file", confined?: boolean, bytes?: number, guardianTerminal?: boolean) => Promise<{ approved: boolean; feedback?: string }>;
+    requestApproval: (this: unknown, params: Record<string, unknown>, signal?: AbortSignal, origin?: "shell" | "file", confined?: boolean, bytes?: number, guardianTerminal?: boolean) => Promise<ApprovalDecision>;
   }).requestApproval;
   const resolveApproval = (DaemonControlHub.prototype as unknown as {
     resolveApproval: (this: unknown, id: string, approved: boolean, by?: string, content?: string, feedback?: string) => boolean;
@@ -134,17 +135,19 @@ test("approval resolves once and rejection feedback reaches next round context",
   assert.deepEqual(await requestApproval.call(fake, { ...external, approvalId: "external_full" }, controller.signal, "file"),
     { approved: true, autoLocal: true, autoExternal: true });
   assert.equal(pendingApprovals.has("external_full"), false);
-  for (const policy of ["workspace-auto", "never"] as const) {
-    engineSettings.update({ sandbox: { mode: "workspace-write" }, approval: { policy } });
-    const outputApproval = requestApproval.call(fake, {
-      taskId, approvalId: `external_${policy}`, actionType: "fs.writeFile", riskLevel: "medium",
-      summary: "确认导出", payload: { filePath: "/tmp/report.txt", externalOutput: true }
-    }, controller.signal, "file");
-    assert.equal(pendingApprovals.has(`external_${policy}`), true);
-    assert.equal(resolveApproval.call(fake, `external_${policy}`, true, "client", "ignored"), true);
-    assert.deepEqual(await outputApproval, { approved: true, humanReviewed: true });
-  }
-  engineSettings.update({ sandbox: { mode: "full-access" }, approval: { policy: "local-auto" } });
+  engineSettings.update({ sandbox: { mode: "workspace-write" }, approval: { policy: "workspace-auto" } });
+  const outputApproval = requestApproval.call(fake, { ...external, approvalId: "external_workspace" }, controller.signal, "file");
+  assert.equal(pendingApprovals.has("external_workspace"), true);
+  assert.equal(resolveApproval.call(fake, "external_workspace", true, "client", "ignored"), true);
+  assert.deepEqual(await outputApproval, { approved: true, humanReviewed: true });
+  engineSettings.update({ approval: { policy: "never" } });
+  const deniedOutput = await requestApproval.call(fake, { ...external, approvalId: "external_never" }, controller.signal, "file");
+  assert.equal(deniedOutput.blockedByPolicy, true);
+  assert.equal(pendingApprovals.has("external_never"), false);
+  engineSettings.update({ sandbox: { mode: "full-access" }, approval: { policy: "never" } });
+  assert.deepEqual(await requestApproval.call(fake, { ...external, approvalId: "external_full_never" }, controller.signal, "file"),
+    { approved: true, autoLocal: true, autoExternal: true });
+  engineSettings.update({ approval: { policy: "local-auto" } });
   daemonDb.createTask({ id: "untrusted", prompt: "external event", workspacePath: home, status: "running", untrustedEvent: true });
   for (const [approvalId, overrides, origin] of [
     ["fake_origin", { localOrigin: "shell" }, undefined],
@@ -242,6 +245,16 @@ test("approval resolves once and rejection feedback reaches next round context",
   assert.equal(pendingApprovals.has("review_outside"), true);
   assert.equal(resolveApproval.call(fake, "review_outside", false), true);
   assert.equal((await manual).approved, false);
+
+  engineSettings.update({ sandbox: { mode: "workspace-write" }, approval: { policy: "never" } });
+  const blockedMcp = await requestApproval.call(fake, {
+    approvalId: "never_mcp", taskId, actionType: "mcp.tool", riskLevel: "high",
+    summary: "MCP with external effects", payload: {}
+  });
+  assert.equal(blockedMcp.blockedByPolicy, true);
+  assert.equal(pendingApprovals.has("never_mcp"), false);
+  assert.equal(broadcasts.some(e => e.approvalId === "never_mcp" && e.type === "approval.required"), false);
+  assert.equal(daemonDb.getApproval("never_mcp")?.status, "rejected");
 
   engineSettings.update({ sandbox: { mode: "read-only" }, approval: { policy: "never" } });
   const denied = await requestApproval.call(fake, {
