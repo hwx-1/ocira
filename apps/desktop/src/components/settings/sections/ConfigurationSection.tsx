@@ -156,7 +156,7 @@ export function ConfigurationSection() {
         {approval.policy === "workspace-auto" && daemon.settings.sandbox.mode === "workspace-write" && <Note>{t("configuration.policy.workspaceAuto")}</Note>}
         {approval.policy === "local-auto" && <Note>{t(daemon.settings.sandbox.mode === "full-access"
           ? "configuration.policy.localAutoActive" : "configuration.policy.localAutoInactive")}</Note>}
-        {daemon.settings.sandbox.mode === "full-access" && approval.policy === "by-risk" && (
+        {daemon.settings.sandbox.mode === "full-access" && (approval.policy === "by-risk" || approval.policy === "workspace-auto") && (
           <Note>{t("configuration.policy.localAutoActive")}</Note>
         )}
         <Row label={t("configuration.policy")} desc={t("configuration.policyDesc")}>
