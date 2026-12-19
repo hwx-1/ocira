@@ -6,6 +6,7 @@
 import type { RetryNotice } from "./reply-progress";
 import type { GroupChatStreamItem } from "../hooks/useCollab";
 import { parseGeneratedAssets } from "./generated-assets";
+import { hideDispatchBlocks } from "./group-dispatch";
 import type { BotInfo, GroupMessageView } from "./workspace-types";
 
 export interface GroupDiscussionParticipant {
@@ -144,7 +145,7 @@ export function buildDiscussionGroups({
           botId,
           botName: bots.get(botId)?.name ?? "机器人",
           status: message?.meta?.incomplete === true || entry.error ? ("failed" as const) : message ? ("completed" as const) : ("streaming" as const),
-          content: message?.content ?? stream?.content ?? "",
+          content: hideDispatchBlocks(message?.content ?? stream?.content ?? ""),
           thinking: metaString(message, "thinking") || metaNumber(message, "thinkingDurationMs") !== undefined || stream?.thinking ? "推理" : "",
           retry: stream?.retry,
           compacting: stream?.compacting,

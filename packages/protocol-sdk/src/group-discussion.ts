@@ -47,6 +47,8 @@ export interface GroupSendInput {
   mode?: "chat" | "task" | "board";
   replyToId?: number;
   skillIds?: string[];
+  /** 一次性多选的目标成员：显式给出时优先于正文里的 @ 解析，仅派发给已启用成员。 */
+  targetBotIds?: string[];
   /** 同一次发送重试必须沿用此值。 */
   requestId?: string;
 }
@@ -69,9 +71,40 @@ export interface DiscussionContext {
   tasks: BoardItem[];
 }
 
-const decision = /(?:^|[。！\n，,])\s*(?:(?:我们|大家|那就|现在)\s*)?(?:(?:最终|讨论|会议|任务|明确|达成的)?结论|(?:最终|一致)?决定|已达成一致|达成共识|最终方案|确定方案|就这么定了?|定稿|确认执行|行动项|决定如下|decision|action items?)(?:如下)?\s*[：:,，。!！\s-]*/i;
+const decision = /(?:^|[。！\n，,])\s*(?:(?:我们|大家|那就|现在)\s*)?(?:(?:最终|讨论|会议|任务|明确|达成的)?结论|(?:最终|一致)?决定|已达成一致|达成共识|最终方案|确定方案|实施方案|执行方案|分工方案|分工如下|就这么定了?|定稿|确认执行|行动项|决定如下|decision|action items?)(?:如下)?\s*[：:,，。!！\s-]*/i;
 const action = /实现|开发|修复|解决|优化|新增|添加|补充|补齐|补上|完成|修改|更新|调整|重构|迁移|接入|改[成为造]|编写|写[一出好份个]|整理|交付|输出|生成|制作|设计|搭建|创建|上线|发布|部署|验证|测试|回归|检查|审查|排查|分析|调研|移除|删除|支持|替换|适配|集成|构建|提供|导出|提交|落地|推进|\b(?:implement|build|add|fix|write|test|update|deliver|deploy|create|remove|refactor)\b/i;
-const tentative = /[？?]|(?:暂不|先不|不再|不要|别|无需|不用|禁止|取消|暂停)(?:自动)?(?:建单|创建任务|执行|下发|派发|做|改|开发|实现|动手|落实)|尚未确定|没有结论|未达成|还没定|待讨论|待确认|仅讨论|只[是做]?讨论|如果|假如|是否|要不要|可以考虑|建议先讨论|纯属举例|举个例子|例如[：:]|\b(?:maybe|what if|do not|don't)\b/i;
+
+/** 明确的暂缓、拒绝或未定案语气（无论出现在哪里都禁止自动派活）。 */
+const explicitDeferral = /(?:暂不|先不|先别|不再|不要|别|无需|不用|禁止|取消|暂停)(?:自动)?(?:建单|创建任务|执行|下发|派发|派活|开工|做|改|开发|实现|动手|落实)|尚未确定|没有结论|未达成|还没定|待讨论|待确认|仅讨论|只[是做]?讨论|建议先讨论|纯属举例|\b(?:do not execute|don't implement|discussion only)\b/i;
+
+/** 真正要求用户做决定或暂停确认的疑问句（不再因技术说明里的“如果/例如”误杀）。 */
+const blockingQuestion = /(?:要不要|是否(?:需要|现在|直接|立刻|先)?(?:动手|开工|执行|改|实现|派发|派活|继续)|行吗|可以吗|同意吗|确认一下|你觉得呢|你怎么看|请确认|需要先讨论吗)[？?]?|(?:^|\n)[^\n]*[？?]\s*$/i;
+
+/** 用户在对话中明确发出“开工/按方案落地”指令。 */
+const userExecutionGoAhead = /(?:^|[\s，,。!！])(?:开始(?:做|改|干|执行|实现|开发|动手|落实|重构|修复|开工)|直接(?:开工|执行|实现|开发|修改|改吧|派活|动手|落地)|按(?:这个|上面|刚才|讨论的|此)?(?:方案|结论|计划)?(?:开始|直接)?(?:做|改|执行|实现|开工|落地)|就这么(?:定|做|改|办)|可以开工了|开工吧?|执行吧|落实吧|落地吧|去改吧|开始派活|自动派活|帮我(?:直接)?(?:改|修复|实现|重构|开发|优化|补齐))(?:$|[\s，,。!！～~吧了呀啊])/i;
+
+/** 匹配 Bot 回复中显式输出的结构化派活代码块：```dispatch ... ``` */
+const DISPATCH_BLOCK_RE = /```(?:dispatch|group-dispatch)\s*\n([\s\S]*?)```/gi;
+
+/** 匹配 Bot 回复中显式输出的 A/B/C/D 方案选项代码块：```options ... ``` */
+const OPTIONS_BLOCK_RE = /```(?:options|choices|group-options)\s*\n([\s\S]*?)```/gi;
+
+export interface GroupPlanOption {
+  /** 选项编号，如 A / B / C / D */
+  key: string;
+  title: string;
+  summary?: string;
+  recommended?: boolean;
+  /** 选定该方案后建议派发的成员名或 ID（支持多人并行） */
+  bots?: string[];
+  /** 选定该方案后用于直接派活的详细执行说明 */
+  instruction?: string;
+}
+
+export interface GroupPlanOptionsProposal {
+  question?: string;
+  options: GroupPlanOption[];
+}
 
 /** 只把查询进度的短句当作查询，避免把“实现进度查询功能”误判为查询。 */
 export function isGroupProgressQuery(content: string): boolean {
@@ -80,8 +113,150 @@ export function isGroupProgressQuery(content: string): boolean {
     || /^(?:.{1,64}(?:进度如何|进展如何|进度怎么样了?|处理得怎么样了|做到哪一步了|做完了吗|完成了吗|有进展吗)|(?:status|progress)(?: update)?)$/i.test(text);
 }
 
+/** 判定用户本轮发言是否是明确拍板/要求开工执行的信号（排除疑问句与暂缓语气）。 */
+export function isUserExecutionGoAhead(content: string): boolean {
+  const trimmed = content.trim();
+  if (!trimmed || isGroupProgressQuery(trimmed)) return false;
+  if (explicitDeferral.test(trimmed) || /[？?]\s*$/.test(trimmed)) return false;
+  return userExecutionGoAhead.test(trimmed);
+}
+
 export function allowsGroupConclusion(content: string): boolean {
-  return !tentative.test(content) && !isGroupProgressQuery(content);
+  if (isGroupProgressQuery(content)) return false;
+  if (explicitDeferral.test(content)) return false;
+  if (blockingQuestion.test(content.trim())) return false;
+  return true;
+}
+
+/** 从展示文本中移除 ```dispatch / ```options 机读块（保留人类可读的正文；若全文仅代码块则保留原文避免空消息）。 */
+export function stripGroupDispatchBlocks(content: string): string {
+  const stripped = content
+    .replace(DISPATCH_BLOCK_RE, "")
+    .replace(OPTIONS_BLOCK_RE, "")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+  return stripped || content.trim();
+}
+
+const OPTION_KEYS = ["A", "B", "C", "D", "E", "F"] as const;
+const CN_NUM_TO_INDEX: Record<string, number> = { "一": 0, "二": 1, "三": 2, "四": 3, "五": 4, "六": 5 };
+
+/**
+ * 从 Bot 讨论回复中提取 A/B/C/D 备选方案卡片：
+ * 1. 优先解析显式 ```options JSON 块；
+ * 2. 回退识别 Markdown 中的「方案 A / 方案 B」「方案一 / 方案二」「A. / B.」等结构化选项（至少 2 项、最多 6 项）。
+ */
+export function extractGroupPlanOptions(content: string): GroupPlanOptionsProposal | null {
+  const blockMatches = [...content.matchAll(OPTIONS_BLOCK_RE)];
+  for (const match of blockMatches) {
+    const rawJson = match[1]?.trim();
+    if (!rawJson) continue;
+    try {
+      const parsed = JSON.parse(rawJson) as unknown;
+      const question = parsed && typeof parsed === "object" && !Array.isArray(parsed) && typeof (parsed as { question?: unknown }).question === "string"
+        ? (parsed as { question: string }).question.trim()
+        : undefined;
+      const rawList = Array.isArray(parsed)
+        ? parsed
+        : parsed && typeof parsed === "object" && Array.isArray((parsed as { options?: unknown }).options)
+          ? (parsed as { options: unknown[] }).options
+          : [];
+      const options: GroupPlanOption[] = [];
+      for (const item of rawList) {
+        if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+        const obj = item as Record<string, unknown>;
+        const title = typeof obj.title === "string" ? obj.title.trim()
+          : typeof obj.label === "string" ? obj.label.trim() : "";
+        if (!title) continue;
+        const rawKey = typeof obj.key === "string" ? obj.key.trim().toUpperCase() : "";
+        const key = /^[A-F]$/.test(rawKey) ? rawKey : OPTION_KEYS[options.length] ?? String(options.length + 1);
+        const summary = typeof obj.summary === "string" ? obj.summary.trim()
+          : typeof obj.description === "string" ? obj.description.trim() : undefined;
+        const instruction = typeof obj.instruction === "string" ? obj.instruction.trim()
+          : typeof obj.work === "string" ? obj.work.trim() : undefined;
+        const rawBots = Array.isArray(obj.bots) ? obj.bots
+          : typeof obj.bot === "string" ? [obj.bot] : [];
+        const bots = rawBots.filter((b): b is string => typeof b === "string" && b.trim().length > 0).map((b) => b.trim());
+        options.push({
+          key,
+          title: title.slice(0, 140),
+          ...(summary ? { summary: summary.slice(0, 320) } : {}),
+          ...(obj.recommended === true ? { recommended: true } : {}),
+          ...(bots.length > 0 ? { bots } : {}),
+          ...(instruction ? { instruction: instruction.slice(0, 2000) } : {})
+        });
+        if (options.length >= OPTION_KEYS.length) break;
+      }
+      if (options.length >= 2) return { ...(question ? { question } : {}), options };
+    } catch {
+      continue;
+    }
+  }
+
+  // 自然语言回退：识别 Markdown 中的「方案 A / 方案 B」「选项 A / 选项 B」「方案一 / 方案二」「A. / B.」
+  const withoutCode = content.replace(/```[\s\S]*?```/g, "");
+  const lines = withoutCode.split(/\r?\n/);
+  const headingRe = /^\s*(?:#{1,6}\s+|[-*•]\s+)?\*{0,2}(?:(?:方案|选项|路径|策略|Option)\s*([A-F]|[1-6]|[一二三四五六])|([A-F])\s*[.、)])\*{0,2}\s*[：:.\-—]?\s*(.+?)\s*$/i;
+  const parsed: Array<{ idx: number; key: string; title: string; summaryLines: string[]; recommended: boolean }> = [];
+  let current: { idx: number; key: string; title: string; summaryLines: string[]; recommended: boolean } | null = null;
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    const m = headingRe.exec(trimmed);
+    if (m) {
+      const token = (m[1] ?? m[2] ?? "").toUpperCase();
+      let keyIndex = -1;
+      if (/^[A-F]$/.test(token)) keyIndex = token.charCodeAt(0) - 65;
+      else if (/^[1-6]$/.test(token)) keyIndex = Number(token) - 1;
+      else if (token in CN_NUM_TO_INDEX) keyIndex = CN_NUM_TO_INDEX[token];
+      if (keyIndex >= 0 && keyIndex < OPTION_KEYS.length) {
+        const rawTitle = m[3].replace(/^\*{1,2}|\*{1,2}$/g, "").replace(/[：:]\s*$/, "").trim();
+        if (rawTitle.length >= 2 && rawTitle.length <= 160) {
+          const recommended = /(?:^|[\s(（【\[])推荐(?:[\s)）】\]]|$)/.test(rawTitle);
+          const cleanTitle = rawTitle.replace(/\s*[(（【\[]\s*推荐\s*[)）】\]]/g, "").trim();
+          current = {
+            idx: keyIndex,
+            key: OPTION_KEYS[keyIndex],
+            title: cleanTitle || rawTitle,
+            summaryLines: [],
+            recommended
+          };
+          parsed.push(current);
+          continue;
+        }
+      }
+    }
+    if (current) {
+      if (!trimmed) {
+        if (current.summaryLines.length > 0) current = null;
+        continue;
+      }
+      if (/^#{1,6}\s+/.test(trimmed) || /^(?:总结|建议|结论|请(?:选择|回复|确认))/.test(trimmed)) {
+        current = null;
+        continue;
+      }
+      if (current.summaryLines.length < 2) {
+        const clean = trimmed.replace(/^[-*•]\s+/, "").replace(/\*\*/g, "").trim();
+        if (clean) current.summaryLines.push(clean);
+      }
+    }
+  }
+
+  // 必须至少有 A、B 两个不同选项，且从 A（索引 0）起步，避免把随机编号误判为方案选择
+  const unique = new Map<string, GroupPlanOption>();
+  for (const item of parsed) {
+    if (unique.has(item.key)) continue;
+    const summary = item.summaryLines.join(" ").trim();
+    unique.set(item.key, {
+      key: item.key,
+      title: item.title.slice(0, 140),
+      ...(summary ? { summary: summary.slice(0, 260) } : {}),
+      ...(item.recommended ? { recommended: true } : {})
+    });
+  }
+  if (unique.size < 2 || !unique.has("A") || !unique.has("B")) return null;
+  const ordered = OPTION_KEYS.map((k) => unique.get(k)).filter((item): item is GroupPlanOption => Boolean(item));
+  return { options: ordered };
 }
 
 function plain(text: string) {
@@ -123,12 +298,48 @@ function resolveDependencies(raw: string, tasks: BoardItem[]) {
   }))];
 }
 
+function resolveExplicitBots(explicit: string, members: Member[]): Member[] {
+  const tokens = explicit
+    .split(/[、,，;；/\s]+/)
+    .map((s) => s.replace(/^@/, "").trim())
+    .filter(Boolean);
+  const sorted = [...members].sort((a, b) => b.name.length - a.name.length);
+  const matched: Member[] = [];
+  const seen = new Set<string>();
+  // 优先整段匹配（兼容含空格的 Bot 名称，如 "review.c++ pro"）
+  const wholeClean = explicit.replace(/^@/, "").trim();
+  const wholeHit = sorted.find((bot) => bot.name === wholeClean || bot.id === wholeClean);
+  if (wholeHit) return [wholeHit];
+
+  for (const token of tokens) {
+    const hit = sorted.find((bot) => bot.name === token || bot.id === token);
+    if (hit && !seen.has(hit.id)) {
+      seen.add(hit.id);
+      matched.push(hit);
+    }
+  }
+  if (matched.length > 0) return matched;
+  // 再按子串顺序命中（兼容 "由研发和质检协作" 等自然语言写法）
+  for (const bot of sorted) {
+    if (bot.name && explicit.includes(bot.name) && !seen.has(bot.id)) {
+      seen.add(bot.id);
+      matched.push(bot);
+    }
+  }
+  return matched;
+}
+
 function suggestBot(explicit: string | undefined, text: string, members: Member[]) {
   const enabled = members.filter(bot => bot.enabled);
+  if (explicit) {
+    const hits = resolveExplicitBots(explicit, members);
+    if (hits.length > 0) return hits.find((bot) => bot.enabled)?.id ?? null;
+    return null;
+  }
   const named = [...members].sort((a, b) => b.name.length - a.name.length).find(bot =>
-    explicit ? [bot.name, bot.id].includes(explicit.replace(/^@/, "").trim()) : text.includes("@" + bot.name) || text.includes(bot.name + "负责")
+    text.includes("@" + bot.name) || text.includes(bot.name + "负责")
   );
-  if (named || explicit) return named?.enabled ? named.id : null;
+  if (named) return named.enabled ? named.id : null;
   const roles = [/测试|回归|QA/i, /前端|界面|UI/i, /后端|数据库|API/i, /文档|写作|文案/i, /设计|视觉/i, /运维|部署/i];
   for (const role of roles) {
     if (!role.test(text)) continue;
@@ -138,27 +349,171 @@ function suggestBot(explicit: string | undefined, text: string, members: Member[
   return enabled[0]?.id ?? null;
 }
 
-/** 只读最终文本，不解析思考流、引用或示例代码。机器人需要给出可核对的交付或验收项。 */
-export function extractGroupConclusion(content: string, context: DiscussionContext, fromBot = false): GroupBoardPlan | null {
+const DEFAULT_DELIVERABLES = "与目标对应的实际成果及变更说明";
+const DEFAULT_ACCEPTANCE = "逐项核对工作内容，提供可复核的验证步骤和结果";
+
+/** 解析 Bot 回复中的 ```dispatch ... ``` 结构化派活清单（支持单条或多人并行）。 */
+export function extractStructuredDispatchPlans(content: string, context: DiscussionContext): GroupBoardPlan[] {
+  const results: GroupBoardPlan[] = [];
+  const matches = [...content.matchAll(DISPATCH_BLOCK_RE)];
+  if (matches.length === 0) return results;
+
+  for (const match of matches) {
+    const rawJson = match[1]?.trim();
+    if (!rawJson) continue;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawJson);
+    } catch {
+      continue;
+    }
+    const rawItems = Array.isArray(parsed)
+      ? parsed
+      : parsed && typeof parsed === "object" && Array.isArray((parsed as { tasks?: unknown }).tasks)
+        ? (parsed as { tasks: unknown[] }).tasks
+        : parsed && typeof parsed === "object"
+          ? [parsed]
+          : [];
+    for (const item of rawItems) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+      const obj = item as Record<string, unknown>;
+      const pickStr = (...keys: string[]) => {
+        for (const key of keys) {
+          if (typeof obj[key] === "string" && obj[key].trim()) return obj[key].trim();
+        }
+        return "";
+      };
+      const goal = pickStr("goal", "title", "task");
+      const work = pickStr("work", "instruction", "details", "description") || goal;
+      if (!goal || work.length < 2) continue;
+      const deliverables = pickStr("deliverables", "deliverable", "output") || DEFAULT_DELIVERABLES;
+      const acceptanceCriteria = pickStr("acceptanceCriteria", "acceptance", "verification") || DEFAULT_ACCEPTANCE;
+      const explicitBot = pickStr("bot", "botId", "suggestedBotId", "assignee", "member");
+      const rawDeps = Array.isArray(obj.dependsOn)
+        ? obj.dependsOn.filter((d): d is string => typeof d === "string").join(",")
+        : pickStr("dependsOn");
+      const validated = GroupBoardPlanSchema.safeParse({
+        goal,
+        work,
+        deliverables,
+        acceptanceCriteria,
+        suggestedBotId: suggestBot(explicitBot || undefined, `${goal}\n${work}`, context.members),
+        dependsOn: resolveDependencies(rawDeps, context.tasks)
+      });
+      if (validated.success) results.push(validated.data);
+    }
+  }
+  return results;
+}
+
+/** 识别多成员分工列表（如 `- @前端主程：重构输入区` / `1. 后端主程负责：修复接口`）。 */
+function extractPerMemberPlans(body: string, context: DiscussionContext): GroupBoardPlan[] {
+  const sortedMembers = [...context.members].filter((m) => m.name).sort((a, b) => b.name.length - a.name.length);
+  if (sortedMembers.length < 2) return [];
+  const escaped = sortedMembers.map((m) => m.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  const lineRe = new RegExp(
+    `^\\s*(?:(?:[-*•]|\\d+[.、)])\\s*)?@?(${escaped.join("|")})(?:\\s*(?:负责|处理|执行|来))?\\s*[：:]\\s*(.+)$`,
+    "u"
+  );
+  const plans: GroupBoardPlan[] = [];
+  const seenBots = new Set<string>();
+  for (const rawLine of body.split(/\r?\n/)) {
+    const cleanLine = rawLine.replace(/\*\*|[【】`]/g, "").trim();
+    const m = lineRe.exec(cleanLine);
+    if (!m) continue;
+    const member = sortedMembers.find((bot) => bot.name === m[1]);
+    const taskText = m[2].trim().replace(/[。；;]+$/, "");
+    if (!member || !member.enabled || seenBots.has(member.id) || taskText.length < 4 || !action.test(taskText)) continue;
+    seenBots.add(member.id);
+    const goal = taskText.split(/[，,。；;]/)[0]?.trim() || taskText;
+    const validated = GroupBoardPlanSchema.safeParse({
+      goal: goal.slice(0, 120),
+      work: taskText,
+      deliverables: DEFAULT_DELIVERABLES,
+      acceptanceCriteria: DEFAULT_ACCEPTANCE,
+      suggestedBotId: member.id,
+      dependsOn: []
+    });
+    if (validated.success) plans.push(validated.data);
+  }
+  return plans.length >= 2 ? plans : [];
+}
+
+/** 只读最终文本，不解析思考流、引用或示例代码。机器人需要给出明确结论或结构化派活块。 */
+export function extractGroupConclusion(
+  content: string,
+  context: DiscussionContext,
+  fromBot = false,
+  options?: { userConfirmedExecution?: boolean }
+): GroupBoardPlan | null {
+  const structured = extractStructuredDispatchPlans(content, context);
+  if (structured.length > 0 && allowsGroupConclusion(plain(content))) return structured[0];
+
   const text = plain(content);
   const marker = decision.exec(text);
   const body = marker ? text.slice(marker.index + marker[0].length).trim() : text;
   if (!allowsGroupConclusion(body) || (!fromBot && !allowsGroupConclusion(text))) return null;
   const { intro, values } = splitFields(body);
-  if (!marker && !(values.goal && values.work && (values.deliverables || values.acceptanceCriteria))) return null;
-  if (fromBot && !values.deliverables && !values.acceptanceCriteria) return null;
+  const userConfirmed = options?.userConfirmedExecution === true;
+  if (!marker && !userConfirmed && !(values.goal && values.work && (values.deliverables || values.acceptanceCriteria))) return null;
+  if (fromBot && !values.deliverables && !values.acceptanceCriteria && !marker && !userConfirmed) return null;
   const work = values.work || intro || values.goal || "";
   const goal = values.goal || intro.split(/[。\n；;]/)[0] || work.split(/[。\n；;]/)[0];
   if (!goal || work.length < 3 || /^(?:建议|考虑|也许|可能|可以先|可选|比如)/.test(work)) return null;
   if (!action.test(goal + " " + work) && !(values.work && values.deliverables && values.acceptanceCriteria)) return null;
   const plan = GroupBoardPlanSchema.safeParse({
     goal, work,
-    deliverables: values.deliverables || "与目标对应的实际成果及变更说明",
-    acceptanceCriteria: values.acceptanceCriteria || "逐项核对工作内容，提供可复核的验证步骤和结果",
+    deliverables: values.deliverables || DEFAULT_DELIVERABLES,
+    acceptanceCriteria: values.acceptanceCriteria || DEFAULT_ACCEPTANCE,
     suggestedBotId: suggestBot(values.suggestedBotId, text, context.members),
     dependsOn: resolveDependencies(values.dependsOn || "", context.tasks)
   });
   return plan.success ? plan.data : null;
+}
+
+/**
+ * 提取一轮回复中所有可自动派活的任务（支持 1 到多位成员并行派活）：
+ * 1. 优先读取 ```dispatch ... ``` 结构化块；
+ * 2. 其次识别多成员分工列表（每位成员一条独立任务）；
+ * 3. 最后走单条结论提取（若建议执行机器人点了多位成员，则展开为并行任务）。
+ */
+export function extractGroupDispatchPlans(
+  content: string,
+  context: DiscussionContext,
+  fromBot = false,
+  options?: { userConfirmedExecution?: boolean }
+): GroupBoardPlan[] {
+  const text = plain(content);
+  if (!allowsGroupConclusion(text)) return [];
+
+  const structured = extractStructuredDispatchPlans(content, context);
+  if (structured.length > 0) return structured;
+
+  // 若回复显式给出了 A/B/C/D 备选方案块且没有 dispatch 块，说明正等待用户点选方案，不抢先自动派活
+  if (OPTIONS_BLOCK_RE.test(content)) {
+    OPTIONS_BLOCK_RE.lastIndex = 0;
+    return [];
+  }
+
+  const marker = decision.exec(text);
+  const body = marker ? text.slice(marker.index + marker[0].length).trim() : text;
+  if (marker || options?.userConfirmedExecution) {
+    const perMember = extractPerMemberPlans(body, context);
+    if (perMember.length >= 2) return perMember;
+  }
+
+  const single = extractGroupConclusion(content, context, fromBot, options);
+  if (!single) return [];
+
+  // 单个结论若显式指定了多位成员（例如「建议执行机器人：前端、后端」），自动展开并行派活
+  const { values } = splitFields(body);
+  if (values.suggestedBotId) {
+    const multi = resolveExplicitBots(values.suggestedBotId, context.members).filter((m) => m.enabled);
+    if (multi.length >= 2) {
+      return multi.map((member) => ({ ...single, suggestedBotId: member.id }));
+    }
+  }
+  return [single];
 }
 
 /** 明确指定的字段覆盖旧值，其余意见作为补充要求进入可编辑草稿。 */
@@ -190,6 +545,8 @@ export function routeGroupTargets<T extends { id: string; name: string; enabled:
   mode: GroupSendInput["mode"],
   options: {
     replyBotId?: string;
+    /** 界面一次性选中的目标成员；给出非空列表时以它为准，忽略正文里的 @ */
+    targetIds?: readonly string[];
     busyIds?: ReadonlySet<string>;
     boardSlots?: number;
     boardItems?: readonly { status: string; assigneeBotId?: string | null }[];
@@ -207,7 +564,10 @@ export function routeGroupTargets<T extends { id: string; name: string; enabled:
     : new Set<string>();
 
   const enabled = members.filter((bot) => bot.enabled);
-  const targets = enabled.filter((bot) => mentionAll || !mentions.size || mentions.has(bot.name));
+  const explicit = options.targetIds?.length ? new Set(options.targetIds) : null;
+  const targets = explicit
+    ? enabled.filter((bot) => explicit.has(bot.id))
+    : enabled.filter((bot) => mentionAll || !mentions.size || mentions.has(bot.name));
   if (mode === "board") {
     const idle = targets.filter(bot => !options.busyIds?.has(bot.id) && !options.claimingIds?.has(bot.id));
     const cap = Math.max(0, options.boardSlots ?? 0);
@@ -222,7 +582,7 @@ export function routeGroupTargets<T extends { id: string; name: string; enabled:
     const shared = idle.filter(bot => !reserved.has(bot.id)).slice(0, Math.max(0, free));
     return [...directed, ...shared].slice(0, cap);
   }
-  if (mentionAll || mentions.size) return targets;
+  if (explicit || mentionAll || mentions.size) return targets;
   const replyBot = targets.find((bot) => bot.id === options.replyBotId);
   return replyBot ? [replyBot] : targets.slice(0, 1);
 }

@@ -414,7 +414,7 @@ export function BotSandboxDrawer({
                 </div>
               ) : (
                 <div className="rounded-xl bg-surface/70 px-3 py-3 text-[11.5px] text-fg-faint">
-                  该 Bot 尚未启动独立沙箱任务（在「并行派活」或「任务板认领」模式下会自动为其创建隔离 Git worktree 沙箱）。
+                  该 Bot 尚未启动独立沙箱任务（自动派活、立即开工或任务板认领时会自动为其创建隔离 Git worktree 沙箱）。
                 </div>
               )}
             </section>
@@ -482,7 +482,7 @@ export function BotSandboxDrawer({
           <div className="flex flex-col gap-3">
             {!worker?.taskId ? (
               <div className="rounded-xl bg-subtle/50 px-3 py-4 text-center text-xs text-fg-faint">
-                该 Bot 还没有独立工作树分支。切到「并行派活」让它改代码后，可在此检视沙箱 Diff 并一键合并。
+                该 Bot 还没有独立工作树分支。在群聊自动派活或立即开工让它改代码后，可在此检视沙箱 Diff 并一键合并。
               </div>
             ) : (
               <>

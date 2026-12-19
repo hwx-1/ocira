@@ -27,7 +27,7 @@ import {
   X,
   Zap
 } from "lucide-react";
-import type { LocalSkillView } from "@myagent/protocol-sdk";
+import type { GroupPlanOption, LocalSkillView } from "@myagent/protocol-sdk";
 import type { CollabApi, GroupChatStreamItem } from "../hooks/useCollab";
 import { clearDraft, loadDraft, saveDraft } from "../lib/draft-store";
 import { usePrefs } from "../hooks/usePrefs";
@@ -35,6 +35,15 @@ import { shouldSendPrompt } from "../lib/shortcuts";
 import { detectSummonTrigger, rankSummonSkills, resolveInlineSummons, stripSummonTrigger } from "../lib/summon-invocation";
 import { buildBatchItems, cleanGroupSummary, type GroupBatchDispatch } from "../lib/group-batch";
 import { buildDiscussionGroups } from "../lib/group-discussion";
+import {
+  hideDispatchBlocks,
+  pruneDispatchTargets,
+  resolveDispatchTargetIds,
+  toggleAllDispatchTargets,
+  toggleDispatchTarget,
+  type GroupDispatchCandidate
+} from "../lib/group-dispatch";
+import { useDaemonSettings } from "../hooks/useDaemonSettings";
 import { isUnconfirmedGroupSendError } from "../lib/group-recovery";
 import { chatColumnMax, chatScrollColumn } from "../lib/layout-column";
 import { useScrollAnchor } from "../lib/scroll-anchor";
@@ -51,6 +60,9 @@ import { GroupTeamOverview } from "./group/GroupTeamOverview";
 import { deriveTeamProgress } from "../lib/group-team-progress";
 import { GroupBatchSplit } from "./group/GroupBatchSplit";
 import { GroupDiscussionSplit } from "./group/GroupDiscussionSplit";
+import { GroupDispatchTargetBar } from "./group/GroupDispatchTargetBar";
+import { GroupPlanOptionsCard } from "./group/GroupPlanOptionsCard";
+import { buildPlanOptionPrompt, findLatestPendingPlanOptions } from "../lib/group-plan-options";
 import { BotSandboxDrawer } from "./BotSandboxDrawer";
 import { WorkerDrawer } from "./WorkerDrawer";
 import { RunsPanel } from "./RunsPanel";
@@ -215,7 +227,7 @@ function GroupStreamingMessageCard({
   bot?: BotInfo;
   onInspectBot?: () => void;
 }) {
-  const shown = item.content;
+  const shown = hideDispatchBlocks(item.content);
   return (
     <div className="group flex w-full items-start gap-2.5">
       <button
@@ -261,10 +273,23 @@ function GroupStreamingMessageCard({
 /** Orca Bot Group 式群聊：支持「轻量多 Bot 并发讨论」与「独立 worktree 并行派活」双模式 */
 export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, setCreation, projects, approvals, approvalBusy, onResolve, onOpenTask, disabled, dockOpen, toolbar, onProjectPathChange }: GroupChatViewProps) {
   const { prefs } = usePrefs();
+  const daemonSettings = useDaemonSettings(!disabled);
+  const autoDispatchEnabled = daemonSettings.settings?.execution.groupChatAutoDispatch ?? true;
+  const toggleAutoDispatch = () => {
+    const next = !autoDispatchEnabled;
+    void daemonSettings.update({ execution: { groupChatAutoDispatch: next } }).catch((err) => {
+      setSendError(err instanceof Error ? err.message : String(err));
+    });
+  };
   const [activeId, setActiveId] = useState<string | null>(null);
   const [mode, setMode] = useState<"chat" | "runs">("chat");
   const [groupView, setGroupView] = useState<"messages" | "visual" | "board">("messages");
-  const [sendMode, setSendMode] = useState<"chat" | "task" | "board">("chat");
+  // 统一输入区：默认讨论，讨论结论由 daemon 自动派活；「立即开工」开关可跳过讨论直接并行派活。
+  const [sendMode, setSendMode] = useState<"chat" | "task">("chat");
+  /** 一次性多选的成员（讨论与开工都生效）；空 = 沿用 @ 或默认路由 */
+  const [dispatchTargets, setDispatchTargets] = useState<string[]>([]);
+  const [targetsOpen, setTargetsOpen] = useState(false);
+  const [dismissedPlanMsgId, setDismissedPlanMsgId] = useState<number | null>(null);
   const [showProgress, setShowProgress] = useState(true);
   const [progressExpanded, setProgressExpanded] = useState(true);
   const [workersOpen, setWorkersOpen] = useState(false);
@@ -336,6 +361,17 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
     () => (active ? active.memberIds.map((id) => botOf.get(id)).filter((b): b is BotInfo => Boolean(b)) : []),
     [active, botOf]
   );
+  const dispatchMembers = useMemo<GroupDispatchCandidate[]>(
+    () => activeBots.map((bot) => ({ id: bot.id, name: bot.name, enabled: bot.enabled })),
+    [activeBots]
+  );
+  // 换群或成员停用后清掉无效选择（保持原有选择顺序，避免无意义的重渲染）。
+  useEffect(() => {
+    setDispatchTargets((prev) => {
+      const next = pruneDispatchTargets(prev, dispatchMembers);
+      return next.length === prev.length && next.every((id, idx) => id === prev[idx]) ? prev : next;
+    });
+  }, [dispatchMembers]);
 
   const teamRows = useMemo(
     () => deriveTeamProgress(activeBots, statuses, groupWorkers, streamingList, collab.groupTaskStreams),
@@ -454,6 +490,8 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
     setWorkspaceExpanded(false);
     setWorkspaceTab("work");
     setOpenedPrivateBots([]);
+    setTargetsOpen(false);
+    setDismissedPlanMsgId(null);
     collab.closeWorker();
     if (activeId) {
       void collab.openGroup(activeId).catch(() => undefined);
@@ -550,6 +588,81 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
     }
   };
 
+  const pendingPlanOptions = useMemo(
+    () => (streamingList.length > 0 ? null : findLatestPendingPlanOptions(messages)),
+    [messages, streamingList.length]
+  );
+
+  const sendSelectedPlanOption = async (
+    option: GroupPlanOption,
+    mode: "task" | "chat",
+    note: string,
+    targetBotIds?: string[]
+  ) => {
+    if (!activeId || !pendingPlanOptions || sendingRef.current || disabled) return;
+    sendingRef.current = true;
+    setSending(true);
+    setSendError(null);
+    setSendNotice(null);
+    try {
+      const prompt = buildPlanOptionPrompt(option, note, mode);
+      const result = await collab.sendGroupMessage(activeId, prompt, {
+        mode,
+        replyToId: pendingPlanOptions.messageId,
+        ...(targetBotIds && targetBotIds.length > 0 ? { targetBotIds } : {})
+      });
+      if (mode === "task") void collab.refreshWorkers().catch(() => undefined);
+      if (shownGroupRef.current !== activeId) return;
+      setDismissedPlanMsgId(pendingPlanOptions.messageId);
+      if (result.dispatchUnknown) {
+        setSendNotice("方案选择已保存，但派发结果未确认。请核对群聊记录和工作区；系统未重复派发。");
+      } else if (result.dispatches.some(({ status }) => status === "failed")) {
+        setSendNotice("部分或全部 Bot 未能启动，请查看群内的派发结果。");
+      }
+      jump.jumpToLatest("auto");
+    } catch (err) {
+      if (shownGroupRef.current === activeId) {
+        setSendError(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      sendingRef.current = false;
+      setSending(false);
+    }
+  };
+
+  const dispatchFromReply = async (params: { botId: string; botName: string; messageId?: number; content: string }) => {
+    if (!activeId || sendingRef.current || disabled) return;
+    sendingRef.current = true;
+    setSending(true);
+    setSendError(null);
+    setSendNotice(null);
+    try {
+      const selected = pruneDispatchTargets(dispatchTargets, dispatchMembers);
+      const targetBotIds = selected.length > 0 ? selected : [params.botId];
+      const prompt = `【按群聊方案直接派活】\n请基于以下讨论方案立即落地执行并验证：\n\n${params.content.trim().slice(0, 6000)}`;
+      const result = await collab.sendGroupMessage(activeId, prompt, {
+        mode: "task",
+        replyToId: params.messageId,
+        targetBotIds
+      });
+      void collab.refreshWorkers().catch(() => undefined);
+      if (shownGroupRef.current !== activeId) return;
+      if (result.dispatchUnknown) {
+        setSendNotice("派活指令已保存，但派发结果未确认。请核对群聊记录和工作区；系统未重复派发。");
+      } else if (result.dispatches.some(({ status }) => status === "failed")) {
+        setSendNotice("部分或全部 Bot 未能启动，请查看群内的派发结果。");
+      }
+      jump.jumpToLatest("auto");
+    } catch (err) {
+      if (shownGroupRef.current === activeId) {
+        setSendError(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      sendingRef.current = false;
+      setSending(false);
+    }
+  };
+
   const submit = async () => {
     if (!activeId || !text.trim() || sendingRef.current || disabled) return;
     sendingRef.current = true;
@@ -561,12 +674,14 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
       const inline = resolveInlineSummons(draftAtSend.trim(), { skills });
       const skillIds = [...new Set([...turnSkillIds, ...inline.skills.map((s) => s.id)])];
       const content = inline.skills.length > 0 ? inline.cleanedText : draftAtSend.trim();
-      const key = JSON.stringify([content, sendMode, replyTo?.id, skillIds]);
+      const targetBotIds = resolveDispatchTargetIds(sendMode, dispatchTargets, dispatchMembers);
+      const key = JSON.stringify([content, sendMode, replyTo?.id, skillIds, targetBotIds]);
       const pending = pendingGroupSends.current.get(activeId);
       const requestId = pending?.key === key ? pending.requestId : globalThis.crypto.randomUUID();
       pendingGroupSends.current.set(activeId, { key, requestId });
       const result = await collab.sendGroupMessage(activeId, content, {
-        mode: sendMode, replyToId: replyTo?.id, skillIds, requestId
+        mode: sendMode, replyToId: replyTo?.id, skillIds, requestId,
+        ...(targetBotIds.length > 0 ? { targetBotIds } : {})
       });
       pendingGroupSends.current.delete(activeId);
       // A receipt can arrive after switching rooms. Never clear another room or a newer draft.
@@ -699,6 +814,7 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
               projectPath={active?.projectPath}
               onReply={(author, snippet, messageId) => setReplyTo({ id: messageId, author, snippet })}
               onAppendMention={appendMention}
+              onDispatchFromReply={(params) => void dispatchFromReply(params)}
             />
           )}
         </React.Fragment>
@@ -756,6 +872,21 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
                 >
                   <Reply size={11} /> 回复
                 </button>
+                {bot && m.meta?.mode === "chat" && m.content.trim() && (
+                  <button
+                    type="button"
+                    className="inline-flex items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[10.5px] font-medium text-accent hover:bg-accent/10"
+                    title="无需切模式或 @，直接按此方案派活开工"
+                    onClick={() => void dispatchFromReply({
+                      botId: bot.id,
+                      botName: bot.name,
+                      messageId: m.id,
+                      content: m.content
+                    })}
+                  >
+                    <Zap size={11} /> 派活
+                  </button>
+                )}
                 {bot && (
                   <button
                     type="button"
@@ -1317,7 +1448,7 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
                       </span>
                       <h3 className="m-0 text-base font-semibold text-fg">群聊已就绪</h3>
                       <p className="m-0 max-w-[420px] text-[12px] leading-[1.7]">
-                        默认由一位 Bot 回应。输入 <code className="rounded bg-active px-1">@</code> 可指定成员，或用 <code className="rounded bg-active px-1">@all</code> 邀请全体；派活模式为每位受邀成员提供独立工作树。
+                        直接说需求即可：成员先讨论，形成结论后自动派活（可多人并行，每人独立工作树）。输入 <code className="rounded bg-active px-1">@</code> 指定成员，或开启「立即开工」跳过讨论。
                       </p>
                     </div>
                   )}
@@ -1385,6 +1516,20 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
 
               {groupView === "messages" && (
                 <div className={`mx-auto w-[calc(100%-40px)] ${chatColumnMax(dockOpen)}`}>
+                  {pendingPlanOptions && dismissedPlanMsgId !== pendingPlanOptions.messageId && (
+                    <GroupPlanOptionsCard
+                      key={pendingPlanOptions.messageId}
+                      pending={pendingPlanOptions}
+                      authorName={(pendingPlanOptions.botId ? botOf.get(pendingPlanOptions.botId)?.name : undefined) ?? "成员"}
+                      members={dispatchMembers}
+                      selectedTargets={dispatchTargets}
+                      busy={sending}
+                      disabled={disabled}
+                      onDispatchOption={(option, targetBotIds, note) => void sendSelectedPlanOption(option, "task", note, targetBotIds)}
+                      onReplyOption={(option, note) => void sendSelectedPlanOption(option, "chat", note, pendingPlanOptions.botId ? [pendingPlanOptions.botId] : undefined)}
+                      onDismiss={() => setDismissedPlanMsgId(pendingPlanOptions.messageId)}
+                    />
+                  )}
                   <DecisionCard key={active.id} tasks={[
                     ...statuses.flatMap(row => row.taskId
                       ? [{ id: row.taskId, status: row.status, label: botOf.get(row.botId)?.name }] : []),
@@ -1450,6 +1595,20 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
                       />
                     </div>
                   )}
+                  {(targetsOpen || dispatchTargets.length > 0) && (
+                    <GroupDispatchTargetBar
+                      members={dispatchMembers}
+                      selected={dispatchTargets}
+                      mode={sendMode}
+                      disabled={disabled || sending}
+                      onToggle={(botId) =>
+                        setDispatchTargets((prev) => toggleDispatchTarget(prev, botId, dispatchMembers))
+                      }
+                      onToggleAll={() =>
+                        setDispatchTargets((prev) => toggleAllDispatchTargets(prev, dispatchMembers))
+                      }
+                    />
+                  )}
                   {replyTo && (
                     <div className="mb-2 flex items-center gap-2 rounded-lg border-l-2 border-accent bg-subtle/70 px-2.5 py-1.5 text-[11.5px] text-fg-muted">
                       <Reply size={12} className="shrink-0 text-accent" />
@@ -1472,10 +1631,8 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
                     className="max-h-[200px] w-full resize-none oc-field-inner px-1 py-0.5 text-[13px] leading-[1.6] text-fg placeholder:text-fg-faint disabled:opacity-50"
                     placeholder={
                       sendMode === "chat"
-                        ? "发起讨论，默认一位 Bot 回应；输入 @ 指定成员…"
-                        : sendMode === "board"
-                          ? "让群内 Bot 各自从任务板认领一条任务并执行（输入 / 可召唤本机 Skill）…"
-                          : "默认派给一位 Bot；输入 @ 指定成员或 @all 派给全体…"
+                        ? "说说你的想法或需求；讨论出结论后会自动派给合适的成员开工，输入 @ 可指定成员…"
+                        : "描述要完成的任务；将跳过讨论，直接并行派给所选成员（未选时按 @ 或首位成员）…"
                     }
                     value={text}
                     disabled={disabled || sending}
@@ -1544,50 +1701,57 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
                   />
 
                   <div className="mt-1.5 flex items-center gap-1.5">
-                    {/* 三模式切换胶囊 */}
-                    <div className="inline-flex shrink-0 items-center rounded-full bg-hover/70 p-0.5 text-[11px] whitespace-nowrap">
+                    {/* 统一输入：默认「讨论 → 结论自动派活」；「立即开工」跳过讨论直接并行派活 */}
+                    <button
+                      type="button"
+                      className={`inline-flex h-7 shrink-0 items-center gap-1 rounded-full px-2.5 text-[11.5px] font-medium whitespace-nowrap transition-colors ${
+                        sendMode === "task" ? "bg-accent/15 text-accent" : "text-fg-muted hover:bg-hover hover:text-fg"
+                      }`}
+                      title={sendMode === "task"
+                        ? "立即开工已开启：跳过讨论，直接并行派给所选成员（每人独立工作树）"
+                        : "默认先讨论，结论出来后自动派活；开启后跳过讨论直接开工"}
+                      aria-pressed={sendMode === "task"}
+                      onClick={() => setSendMode((mode) => (mode === "task" ? "chat" : "task"))}
+                    >
+                      <Zap size={12} />
+                      <span>立即开工</span>
+                    </button>
+                    {sendMode === "chat" && (
                       <button
                         type="button"
-                        className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-medium transition-colors ${
-                          sendMode === "chat"
-                            ? "bg-surface text-fg shadow-2xs"
-                            : "text-fg-muted hover:text-fg"
+                        className={`inline-flex h-7 shrink-0 items-center gap-1 rounded-full px-2 text-[11px] whitespace-nowrap transition-colors ${
+                          autoDispatchEnabled ? "bg-green-bg/60 text-green" : "text-fg-faint hover:bg-hover hover:text-fg-muted"
                         }`}
-                        title="快速讨论：默认一位 Bot 回应，明确 @ 多位时并发回复"
-                        onClick={() => setSendMode("chat")}
+                        title={autoDispatchEnabled
+                          ? "自动派活已开启：讨论形成结论后自动派给合适成员并行开工（点击暂停）"
+                          : "自动派活已暂停：仅进行讨论，不自动开工（点击开启）"}
+                        aria-pressed={autoDispatchEnabled}
+                        disabled={daemonSettings.saving}
+                        onClick={toggleAutoDispatch}
                       >
-                        <MessageSquare size={11} />
-                        <span>讨论</span>
+                        <span className={`h-1.5 w-1.5 rounded-full ${autoDispatchEnabled ? "bg-green" : "bg-fg-faint/50"}`} />
+                        <span>自动派活</span>
                       </button>
+                    )}
+                    {dispatchMembers.filter((member) => member.enabled).length > 1 && (
                       <button
                         type="button"
-                        className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-medium transition-colors ${
-                          sendMode === "task"
-                            ? "bg-surface text-fg shadow-2xs"
-                            : "text-fg-muted hover:text-fg"
+                        className={`inline-flex h-7 shrink-0 items-center gap-1 rounded-full px-2.5 text-[11.5px] whitespace-nowrap transition-colors ${
+                          targetsOpen || dispatchTargets.length > 0 ? "bg-subtle text-fg" : "text-fg-muted hover:bg-hover hover:text-fg"
                         }`}
-                        title="并行派活：每个目标 Bot 启动独立 Git worktree Worker 写代码/跑命令"
-                        onClick={() => setSendMode("task")}
+                        title="选择参与成员：讨论时只让所选成员回应，开工时并行派给所选成员"
+                        aria-expanded={targetsOpen || dispatchTargets.length > 0}
+                        onClick={() => {
+                          if (targetsOpen || dispatchTargets.length > 0) {
+                            setTargetsOpen(false);
+                            setDispatchTargets([]);
+                          } else setTargetsOpen(true);
+                        }}
                       >
-                        <Zap size={11} />
-                        <span>派活</span>
+                        <Users size={12} />
+                        <span>{dispatchTargets.length > 0 ? `成员 ${dispatchTargets.length}` : "成员"}</span>
                       </button>
-                      <button
-                        type="button"
-                        className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-medium transition-colors ${
-                          sendMode === "board"
-                            ? "bg-surface text-fg shadow-2xs"
-                            : "text-fg-muted hover:text-fg"
-                        }`}
-                        aria-label="发送方式：任务板认领"
-                        aria-pressed={sendMode === "board"}
-                        title="让 Bot 从任务板认领并汇报进展"
-                        onClick={() => setSendMode("board")}
-                      >
-                        <ListChecks size={11} />
-                        <span>任务板</span>
-                      </button>
-                    </div>
+                    )}
 
                     <div className="flex-1" />
 
@@ -1619,7 +1783,7 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
                       className="flex h-[30px] w-[30px] shrink-0 items-center justify-center rounded-full bg-accent text-accent-contrast hover:opacity-90 disabled:bg-active disabled:text-fg-faint"
                       disabled={!text.trim() || sending || disabled}
                       title={
-                        sendMode === "chat" ? "发送群聊讨论" : sendMode === "board" ? "让 Bot 认领任务板任务" : "派发并行任务"
+                        sendMode === "chat" ? "发送（讨论后自动派活）" : "立即并行开工"
                       }
                       onClick={() => void submit()}
                     >

@@ -78,6 +78,8 @@ export const EngineSettingsSchema = z.object({
     maxConcurrentTasks: z.number().int().min(1).max(16).default(3),
     maxNodesPerTask: z.number().int().min(1).max(16).default(4),
     queueAutoDispatch: z.boolean().default(true),
+    /** 群聊讨论回合结束并形成可执行结论时，自动把结论派给空闲成员开工；关闭后仍需手动派活 */
+    groupChatAutoDispatch: z.boolean().default(true),
     /** 是否加入云端跨多台开发机分布式共享任务队列（带租约认领与故障转移） */
     distributedQueueEnabled: z.boolean().default(false),
     /** 分布式队列任务租约时长（毫秒，默认 30s，每 1/3 周期自动续租） */

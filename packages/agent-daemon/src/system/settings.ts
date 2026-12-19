@@ -35,7 +35,8 @@ function envDefaults(): EngineSettings {
       speed,
       maxConcurrentTasks,
       maxNodesPerTask: boundedInteger(daemonConfig.maxNodesPerTask, 1, 16, base.execution.maxNodesPerTask),
-      queueAutoDispatch: daemonConfig.queueAutoDispatch
+      queueAutoDispatch: daemonConfig.queueAutoDispatch,
+      groupChatAutoDispatch: daemonConfig.groupChatAutoDispatch
     }
   };
 }

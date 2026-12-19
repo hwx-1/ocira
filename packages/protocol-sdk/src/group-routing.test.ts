@@ -1,5 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { routeGroupTargets } from "./group-discussion.js";
+import {
+  extractGroupConclusion,
+  extractGroupDispatchPlans,
+  extractGroupPlanOptions,
+  isUserExecutionGoAhead,
+  routeGroupTargets,
+  stripGroupDispatchBlocks
+} from "./group-discussion.js";
 
 const bots = [
   { id: "disabled", name: "休眠", enabled: false },
@@ -49,5 +56,121 @@ describe("group message routing", () => {
     expect(routeGroupTargets(bots, "@all 认领", "board", { busyIds: new Set(["lead"]), boardSlots: 1 }).map(x => x.id))
       .toEqual(["review"]);
     expect(routeGroupTargets(bots, "@all 认领", "board", { boardSlots: -1 })).toEqual([]);
+  });
+
+  it("honors an explicit multi-selection before text mentions, in member order", () => {
+    expect(routeGroupTargets(bots, "派活", "task", { targetIds: ["review", "lead"] }).map(x => x.id))
+      .toEqual(["lead", "review"]);
+    // 显式选择不再叠加正文里的 @：停用成员不会因为被 @ 而复活
+    expect(routeGroupTargets(bots, "@休眠 修复", "task", { targetIds: ["disabled", "review"] }).map(x => x.id))
+      .toEqual(["review"]);
+    // 空选择保持旧行为（按 @ 或默认成员路由）
+    expect(routeGroupTargets(bots, "@all 看一下", "chat", { targetIds: [] })).toHaveLength(3);
+    expect(routeGroupTargets(bots, "仅默认", "task", { targetIds: ["not-a-member"] })).toEqual([]);
+    const items = [{ status: "open", assigneeBotId: "" }, { status: "open", assigneeBotId: "" }];
+    expect(routeGroupTargets(bots, "", "board", { targetIds: ["review", "lead"], busyIds: new Set(["lead"]), boardItems: items, boardSlots: 4 }).map(x => x.id))
+      .toEqual(["review"]);
+  });
+});
+
+describe("group conclusion and multi-bot dispatch extraction", () => {
+  const ctx = {
+    members: [
+      { id: "fe", name: "前端主程", enabled: true, persona: "负责界面与交互" },
+      { id: "be", name: "后端主程", enabled: true, persona: "负责接口与守护进程" },
+      { id: "off", name: "休眠", enabled: false }
+    ],
+    tasks: []
+  };
+
+  it("extracts multi-member parallel tasks from ```dispatch JSON block and strips it for display", () => {
+    const raw = [
+      "讨论达成一致，下面按分工并行开工：",
+      "```dispatch",
+      JSON.stringify([
+        { bot: "前端主程", goal: "统一群聊输入区", work: "合并成员多选与立即开工开关" },
+        { bot: "后端主程", goal: "支持多成员自动派活", work: "解析结构化 dispatch 块并并行创建 worktree" }
+      ]),
+      "```"
+    ].join("\n");
+
+    const plans = extractGroupDispatchPlans(raw, ctx, true);
+    expect(plans).toHaveLength(2);
+    expect(plans[0]).toMatchObject({ suggestedBotId: "fe", goal: "统一群聊输入区" });
+    expect(plans[1]).toMatchObject({ suggestedBotId: "be", goal: "支持多成员自动派活" });
+    expect(stripGroupDispatchBlocks(raw)).toBe("讨论达成一致，下面按分工并行开工：");
+  });
+
+  it("does not falsely reject conclusions containing technical '如果' or '例如：'", () => {
+    const reply = [
+      "结论：",
+      "任务目标：修复群聊自动派活误杀",
+      "具体工作：如果回复包含技术说明（例如：处理边界条件），不再误判为暂缓。",
+      "交付物：代码与单测",
+      "验收要求：vitest 通过",
+      "建议执行机器人：后端主程"
+    ].join("\n");
+    const plan = extractGroupConclusion(reply, ctx, true);
+    expect(plan).toMatchObject({ goal: "修复群聊自动派活误杀", suggestedBotId: "be" });
+  });
+
+  it("extracts per-member breakdown lists into parallel dispatch plans", () => {
+    const reply = [
+      "分工如下：",
+      "- @前端主程：重构群聊输入区并增加一键派活按钮",
+      "- @后端主程：升级自动派活引擎支持多成员并行开工"
+    ].join("\n");
+    const plans = extractGroupDispatchPlans(reply, ctx, true);
+    expect(plans).toHaveLength(2);
+    expect(plans.map((p) => p.suggestedBotId)).toEqual(["fe", "be"]);
+  });
+
+  it("detects explicit user go-ahead signals while ignoring questions and deferrals", () => {
+    expect(isUserExecutionGoAhead("好，按这个方案开始做吧")).toBe(true);
+    expect(isUserExecutionGoAhead("直接开工")).toBe(true);
+    expect(isUserExecutionGoAhead("要不要现在开工？")).toBe(false);
+    expect(isUserExecutionGoAhead("先别开工，继续讨论")).toBe(false);
+  });
+
+  it("extracts A/B/C/D plan options from ```options block and waits for user selection before auto-dispatching", () => {
+    const raw = [
+      "我整理了三个方案供选择：",
+      "```options",
+      JSON.stringify({
+        question: "请选择要落地的重构方案",
+        options: [
+          { key: "A", title: "统一输入区 + 自动派活", summary: "保留单一入口，讨论出结论自动开工", recommended: true, bots: ["前端主程", "后端主程"] },
+          { key: "B", title: "仅修复自动派活识别", summary: "改动最小，保留原有切换按钮", bots: ["后端主程"] },
+          { key: "C", title: "全部走任务板审批", summary: "每步人工审批后再执行" }
+        ]
+      }),
+      "```"
+    ].join("\n");
+
+    const proposal = extractGroupPlanOptions(raw);
+    expect(proposal?.question).toBe("请选择要落地的重构方案");
+    expect(proposal?.options.map((o) => o.key)).toEqual(["A", "B", "C"]);
+    expect(proposal?.options[0]).toMatchObject({ recommended: true, bots: ["前端主程", "后端主程"] });
+    expect(stripGroupDispatchBlocks(raw)).toBe("我整理了三个方案供选择：");
+    // 有备选方案块且没有 dispatch 块时，等待用户点选 A/B/C，不抢先自动派活
+    expect(extractGroupDispatchPlans(raw, ctx, true)).toEqual([]);
+  });
+
+  it("extracts A/B/C/D options from natural Markdown headings (方案 A / 方案 B / 方案一 / 方案二)", () => {
+    const md = [
+      "### 方案 A：渐进式重构（推荐）",
+      "复用现有事件流，先统一输入区和自动派活。",
+      "",
+      "### 方案 B：推倒重写",
+      "重写群聊状态机与持久化表结构。"
+    ].join("\n");
+    const proposal = extractGroupPlanOptions(md);
+    expect(proposal?.options).toHaveLength(2);
+    expect(proposal?.options[0]).toMatchObject({ key: "A", title: "渐进式重构", recommended: true });
+    expect(proposal?.options[1]).toMatchObject({ key: "B", title: "推倒重写" });
+
+    const cn = "方案一：最小修复\n只改正则。\n方案二：彻底重构\n引入结构化协议。";
+    const cnProposal = extractGroupPlanOptions(cn);
+    expect(cnProposal?.options.map((o) => o.key)).toEqual(["A", "B"]);
   });
 });

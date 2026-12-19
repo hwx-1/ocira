@@ -196,6 +196,13 @@ import {
 } from "../system/bot-store.js";
 import { BOT_TEMPLATES, buildBotFirstRunRules, buildStructuredSoul, findBotTemplate } from "../system/bot-templates.js";
 import { GROUP_BOARD_PROMPT_MARK, buildGroupBoardPrompt, createGroupBoardTools } from "../system/group-board.js";
+import {
+  GROUP_AUTO_DISPATCH_MAX_PER_WINDOW,
+  GROUP_AUTO_DISPATCH_WINDOW_MS,
+  groupGoalKey,
+  planDiscussionAutoDispatch,
+  type GroupDiscussionReply
+} from "../system/group-auto-dispatch.js";
 import { buildDirectives } from "../system/directives.js";
 import { canSaveChatAssets, formatGeneratedAssetsNotice, ingestGeneratedAssets } from "../system/generated-assets.js";
 import { continueTextStream, publicTextStream, replaceTextStep } from "../model-pool/text-continuation.js";
@@ -203,7 +210,7 @@ import { createEntry, deleteEntry, listDir, openExternal, readFile, renameEntry,
 import { buildAccountOverview } from "../system/account.js";
 import { buildUsageStats } from "../system/usage.js";
 import { captureChatMemories, captureTaskMemories, memoryCaptureEnabled } from "../system/memory-auto.js";
-import { ThreadMemoryTargetSchema, ThreadMemoryUpdateSchema } from "@myagent/protocol-sdk";
+import { ThreadMemoryTargetSchema, ThreadMemoryUpdateSchema, extractGroupPlanOptions, stripGroupDispatchBlocks } from "@myagent/protocol-sdk";
 import { MemoryCandidateStore, recipeKey } from "../system/memory-candidates.js";
 import { MemorySummaries } from "../system/memory-summaries.js";
 import { canReadThreadMemory, explicitMemoryRevision, readThreadMemoryPolicy, updateThreadMemoryPolicy, canContributeTaskMemory, taskMemoryContributionRevision } from "../system/thread-memory.js";
@@ -394,8 +401,12 @@ const GROUP_CHAT_SYSTEM_PROMPT = [
   "你正在一个多 Bot 协作群聊中参与讨论。请严格立足你的角色（SOUL.md）发言：",
   "- 先仔细阅读【当前项目工作区概览】与群聊历史中其他成员的契约与观点，严格基于真实项目目录与技术栈作答，禁止编造不存在的接口或路径。",
   "- 回复采用清晰的 Markdown 排版（简短标题、要点列表、必要时表格），直接给出总结好的结论与建议，简洁精炼，不重复他人已说过的内容。",
-  "- 需要真正修改代码或运行命令时，明确提示用户切换到「并行派活」模式或 @ 你派发任务。",
-  "- 不要伪造其他成员的发言，只以你自己的身份回复。"
+  "- 本群聊已支持「对话完成后自动派活（含多成员并行派活）」：禁止要求用户手动切到「派活」模式或重新 @ 你派发任务。",
+  "- 当提出 2～4 个具体备选方案需要用户拍板时，请在自然语言说明末尾附上一个 ```options JSON 块（用 A/B/C/D 编号），前端会自动渲染为可点击的 A/B/C/D 选项卡片，用户点选后直接派活开工：",
+  '  ```options\n  {"question":"请选择要执行的方案","options":[{"key":"A","title":"方案标题","summary":"一句话说明收益与范围","recommended":true,"bots":["成员名称"],"instruction":"选定该方案后的具体执行步骤"}]}\n  ```',
+  "- 当讨论达成唯一可执行结论，或用户明确要求开工/按方案落地时，请在自然语言总结末尾附上一个 ```dispatch JSON 块（数组，支持给 1 位或多位空闲成员各自派发独立并行任务），系统会在你回复结束后自动启动对应成员的独立 worktree 开工；若仍在头脑风暴、有待用户拍板的疑问或明确暂不执行，则不要输出 dispatch 块：",
+  '  ```dispatch\n  [{"bot":"成员名称","goal":"简明任务目标","work":"具体改造内容与关键文件","deliverables":"代码与测试产物","acceptanceCriteria":"需要通过的检查或单测"}]\n  ```',
+  "- 也可使用「结论：/ 任务目标：/ 具体工作：/ 交付物：/ 验收要求：/ 建议执行机器人：」写出可执行结论；不要伪造其他成员的发言，只以你自己的身份回复。"
 ].join("\n");
 
 /** 从对话消息 content（字符串或多模态 parts）提取纯文本 */
@@ -549,6 +560,8 @@ export class DaemonControlHub {
   private boardAutoDispatchTimers = new Map<string, NodeJS.Timeout>();
   /** 群任务板自动认领：群 -> 最近一次派发的待认领集合签名与轮次（防止无人认领时空转） */
   private boardAutoDispatchState = new Map<string, { signature: string; attempts: number; warned?: boolean }>();
+  /** 群聊对话结论自动派活：群 -> 最近派发时间窗口（冷却与上限，避免连环派活） */
+  private discussionAutoDispatchState = new Map<string, { lastDispatchedAt?: number; dispatchedAt: number[] }>();
   /** worker 当前执行中的指令 id（回合结算时据此落指令状态并投递 worker_done） */
   private workerCurrentInstruction = new Map<string, number>();
   /** worker 起轮互斥标记：避免并发 instruct / continue 重复起轮 */
@@ -2291,6 +2304,8 @@ export class DaemonControlHub {
         core: snapshot.core + (dialogue.gap ? "\n部分较旧的群消息未包含；依据不足时请用户引用原文。" : ""),
         historyLength: groupHistory.length
       };
+      // 本轮讨论成功落库的回复：全部目标结算后据此判断「对话 → 自动派活」。
+      const settledReplies: GroupDiscussionReply[] = [];
       // 并发唤醒所有目标 Bot，实时流式推送思考过程与正文，避免排队阻塞
       await Promise.all(
         options.targets.map((bot) => new TurnTiming().run(async () => {
@@ -2321,7 +2336,13 @@ export class DaemonControlHub {
           let routedModelId = "";
           let routedEndpointId = "";
           try {
-            const roleDirective = `【并发群聊分工提醒】你是群内成员「${freshBot.name}」。请严格基于你的身份与职责视角并发作答，聚焦你最擅长的部分，不要机械复读其他成员的视角。`;
+            const rosterNames = daemonDb
+              .listGroupMembers(options.groupId)
+              .map((id) => daemonDb.getBot(id))
+              .filter((member): member is BotRow => Boolean(member && member.enabled))
+              .map((member) => member.name);
+            const rosterHint = rosterNames.length > 0 ? `当前群内可并行派活的启用成员：${rosterNames.join("、")}。` : "";
+            const roleDirective = `【并发群聊分工提醒】你是群内成员「${freshBot.name}」。${rosterHint}请严格基于你的身份与职责视角并发作答，聚焦你最擅长的部分，不要机械复读其他成员的视角。`;
             const saveAssets = Boolean(options.projectPath) && canSaveChatAssets(engineSettings.get().sandbox);
             const role = loadGroupBotRole(freshBot);
             const contextSources = buildScopedMemorySources(options.projectPath, freshBot.id, options.userContent, { projectOnly: true });
@@ -2408,7 +2429,9 @@ export class DaemonControlHub {
             const ingested = ingestGeneratedAssets({
               text: finalText, projectPath: options.projectPath, sandbox: saveAssets ? engineSettings.get().sandbox : undefined
             });
-            const content = ingested.assets.length > 0 ? ingested.text : finalText;
+            const rawContent = ingested.assets.length > 0 ? ingested.text : finalText;
+            const planOptions = extractGroupPlanOptions(rawContent);
+            const content = stripGroupDispatchBlocks(rawContent);
             if (ingested.assets.length > 0) {
               emitText(`\n\n${formatGeneratedAssetsNotice(ingested.assets)}`);
             }
@@ -2423,6 +2446,7 @@ export class DaemonControlHub {
                 mode: "chat",
                 modelId: routedModelId || undefined,
                 replyToId: options.replyToId,
+                ...(planOptions ? { planOptions } : {}),
                 ...(thinkingDurationMs !== undefined ? { thinkingDurationMs } : {})
               }
             });
@@ -2439,6 +2463,7 @@ export class DaemonControlHub {
             this.emit({ type: "group.message", groupId: options.groupId, message: msg });
             this.emit({ type: "group.member_status", groupId: options.groupId, botId: freshBot.id, taskId: null, status: "completed" });
             this.publishTiming("group", trace, "done");
+            settledReplies.push({ messageId: msg.id, botId: freshBot.id, botName: freshBot.name, content: rawContent });
           } catch (err) {
             const errMsg = err instanceof Error ? err.message : String(err);
             if (replyText.trim()) {
@@ -2473,6 +2498,20 @@ export class DaemonControlHub {
           }
         }))
       );
+      // 讨论回合全部结算后再判定一次自动派活：失败或中断的回复不会进入 settledReplies（不产生半成品派发）。
+      if (settledReplies.length > 0) {
+        try {
+          this.maybeAutoDispatchFromDiscussion({
+            groupId: options.groupId,
+            projectPath: options.projectPath,
+            sourceMessageId: options.replyToId,
+            userContent: options.userContent,
+            replies: settledReplies
+          });
+        } catch (err) {
+          console.error(`[Daemon] 群聊结论自动派活失败: ${String(err)}`);
+        }
+      }
     } finally {
       this.keepAwake.release();
     }
@@ -4371,10 +4410,18 @@ export class DaemonControlHub {
             const replyToId = typeof params.replyToId === "number" && Number.isSafeInteger(params.replyToId)
               ? params.replyToId : null;
             const skillIds = this.parseSkillIds(params.skillIds);
+            // 界面上一次性多选的派活对象：优先于正文里的 @ 解析，仅命中已启用的群成员。
+            const targetBotIds = params.targetBotIds === undefined ? undefined
+              : z.array(z.string().min(1).max(128)).max(50).parse(params.targetBotIds);
             const requestId = params.requestId === undefined ? undefined
               : z.string().min(1).max(128).regex(/^[a-zA-Z0-9_-]+$/).parse(params.requestId);
             const requestHash = requestId
-              ? createHash("sha256").update(JSON.stringify([mode, content, replyToId, skillIds])).digest("hex")
+              ? createHash("sha256")
+                .update(JSON.stringify([
+                  mode, content, replyToId, skillIds,
+                  ...(targetBotIds && targetBotIds.length > 0 ? [targetBotIds] : [])
+                ]))
+                .digest("hex")
               : undefined;
             if (requestId && requestHash) {
               const replay = daemonDb.replayGroupSend(groupId, requestId, requestHash);
@@ -4398,6 +4445,7 @@ export class DaemonControlHub {
             }
             const targets = routeGroupTargets(bots, content, mode, {
               replyBotId: replyTarget?.botId ?? undefined,
+              targetIds: targetBotIds,
               boardSlots: MAX_BOARD_AUTO_DISPATCH_BOTS,
               boardItems,
               claimingIds: boardItems ? this.boardClaimingBotIds(groupId) : undefined,
@@ -4405,7 +4453,9 @@ export class DaemonControlHub {
             });
             if (targets.length === 0) throw new Error(mode === "board"
               ? "任务已有成员在处理，或指定成员不在群内、已暂停或正在忙"
-              : "这条消息的 Bot 已暂停，请先启用");
+              : targetBotIds && targetBotIds.length > 0
+                ? "所选成员不在群内或已暂停，请重新选择后重试"
+                : "这条消息的 Bot 已暂停，请先启用");
 
             const replyAuthor = replyTarget
               ? replyTarget.sender === "user"
@@ -7172,6 +7222,151 @@ export class DaemonControlHub {
     });
     this.emit({ type: "group.message", groupId, message });
     return active.length;
+  }
+
+  /**
+   * 群聊「对话 → 自动派活」：讨论回合结束后，若回复里形成可执行结论，自动把结论派给成员开工。
+   * 触发条件：设置开启、该用户消息尚未自动派发过、同一结论未派发过、冷却与窗口上限未触发、目标成员已启用且空闲。
+   * 失败或不可派时只落一条系统消息说明，不创建半成品 worker；手动派活与任务板自动认领路径不受影响。
+   */
+  private maybeAutoDispatchFromDiscussion(params: {
+    groupId: string;
+    projectPath: string;
+    /** 触发本轮讨论的用户消息 id，也是幂等键 */
+    sourceMessageId: number;
+    /** 触发本轮讨论的用户发言原文 */
+    userContent?: string;
+    replies: GroupDiscussionReply[];
+  }) {
+    if (!engineSettings.get().execution.groupChatAutoDispatch) return;
+    const group = daemonDb.getGroup(params.groupId);
+    if (!group) return;
+    const members = daemonDb
+      .listGroupMembers(params.groupId)
+      .map((id) => daemonDb.getBot(id))
+      .filter((bot): bot is BotRow => Boolean(bot));
+    if (members.length === 0) return;
+
+    // 幂等事实来自持久化群消息（daemon 重启后仍然成立），限流窗口来自内存。
+    const dispatchedSourceIds = new Set<number>();
+    const dispatchedGoals = new Set<string>();
+    for (const message of daemonDb.getGroupMessages(params.groupId, 500)) {
+      if (message.meta?.autoDispatchFromChat !== true) continue;
+      if (typeof message.meta.sourceMessageId === "number") dispatchedSourceIds.add(message.meta.sourceMessageId);
+      if (typeof message.meta.goal === "string") dispatchedGoals.add(groupGoalKey(message.meta.goal));
+      if (Array.isArray(message.meta.goals)) {
+        for (const goal of message.meta.goals) {
+          if (typeof goal === "string") dispatchedGoals.add(groupGoalKey(goal));
+        }
+      }
+    }
+    const decision = planDiscussionAutoDispatch({
+      sourceMessageId: params.sourceMessageId,
+      userContent: params.userContent,
+      replies: params.replies,
+      members,
+      busyBotIds: this.busyGroupBotIds(params.groupId),
+      boardTasks: daemonDb.listGroupBoardTasks(params.groupId).map((task) => ({ id: task.id, title: task.title })),
+      dispatchedSourceIds,
+      dispatchedGoals,
+      now: Date.now(),
+      window: this.discussionAutoDispatchState.get(params.groupId)
+    });
+
+    if (decision.kind === "skip") {
+      // 只有「结论存在但撞上窗口上限」才提示用户，其余跳过原因保持安静。
+      if (decision.reason === "window-cap" && !dispatchedSourceIds.has(params.sourceMessageId)) {
+        const message = daemonDb.appendGroupMessage({
+          groupId: params.groupId,
+          sender: "system",
+          botId: null,
+          kind: "text",
+          content: `自动派活已暂停：${Math.round(GROUP_AUTO_DISPATCH_WINDOW_MS / 60_000)} 分钟内已自动派活 ${GROUP_AUTO_DISPATCH_MAX_PER_WINDOW} 次，请手动派活或稍后再试。`,
+          taskId: null,
+          meta: { autoDispatchFromChat: true, stopped: true, sourceMessageId: params.sourceMessageId }
+        });
+        this.emit({ type: "group.message", groupId: params.groupId, message });
+      }
+      return;
+    }
+
+    // 支持单成员或多成员并行自动派活：每位成员按各自独立指令创建独立 worktree，合并展示在同一个批次卡片中。
+    const dispatches: GroupSendResult["dispatches"] = [];
+    const launchedGoals: string[] = [];
+    const prompts: string[] = [];
+    for (const item of decision.items) {
+      const target = members.find((bot) => bot.id === item.botId);
+      if (!target) continue;
+      const content = `【依据群聊讨论结论自动派活】\n${item.instruction}`;
+      const batch = this.dispatchGroupWork({
+        groupId: params.groupId,
+        projectPath: params.projectPath,
+        content,
+        mode: "task",
+        targets: [target],
+        sourceMessageId: params.sourceMessageId
+      });
+      dispatches.push(...batch);
+      if (batch.some((d) => Boolean(d.taskId))) {
+        launchedGoals.push(item.plan.goal);
+        prompts.push(`${item.botName}：${item.plan.goal}`);
+      }
+    }
+
+    const active = dispatches.filter((item) => Boolean(item.taskId));
+    if (active.length === 0) {
+      const failed = daemonDb.appendGroupMessage({
+        groupId: params.groupId,
+        sender: "system",
+        botId: null,
+        kind: "text",
+        content: `自动派活未能启动：${decision.plan.goal}（请检查成员配置与项目目录）`,
+        taskId: null,
+        meta: {
+          autoDispatchFromChat: true,
+          failed: true,
+          sourceMessageId: params.sourceMessageId,
+          goal: decision.plan.goal
+        }
+      });
+      this.emit({ type: "group.message", groupId: params.groupId, message: failed });
+      return;
+    }
+
+    const now = Date.now();
+    const state = this.discussionAutoDispatchState.get(params.groupId);
+    const goalSummary = launchedGoals.length > 1
+      ? `${launchedGoals[0]} 等 ${launchedGoals.length} 项并行任务`
+      : decision.plan.goal;
+    const batchPrompt = decision.items.length === 1
+      ? `【依据群聊讨论结论自动派活】\n${decision.instruction}`
+      : `【依据群聊讨论结论自动并行派活】\n${prompts.join("\n")}`;
+    const message = daemonDb.appendGroupMessage({
+      groupId: params.groupId,
+      sender: "system",
+      botId: null,
+      kind: "text",
+      content: `根据群聊结论自动派活：${active.map((item) => item.botName).join("、")} 开始执行「${goalSummary}」`,
+      taskId: null,
+      meta: {
+        autoDispatchFromChat: true,
+        sourceMessageId: params.sourceMessageId,
+        goal: decision.plan.goal,
+        goals: launchedGoals,
+        // 复用并行协作分屏：单人或多人自动派活统一以「批次」展示过程与结论。
+        taskSessionBatch: true,
+        mode: "task",
+        prompt: batchPrompt,
+        replyToId: params.sourceMessageId,
+        dispatches
+      }
+    });
+    this.emit({ type: "group.message", groupId: params.groupId, message });
+    this.discussionAutoDispatchState.set(params.groupId, {
+      lastDispatchedAt: now,
+      dispatchedAt: [...(state?.dispatchedAt ?? []), now]
+        .filter((at) => now - at < GROUP_AUTO_DISPATCH_WINDOW_MS)
+    });
   }
 
   /** daemon 启动恢复：任务板上仍有待认领任务时补一次自动派发（覆盖重启前已发布、重启后无人认领的情况） */

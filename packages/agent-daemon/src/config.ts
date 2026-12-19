@@ -62,6 +62,12 @@ export const daemonConfig = {
    */
   groupBoardAutoDispatch: process.env.GROUP_BOARD_AUTO !== "0",
 
+  /**
+   * 群聊对话结论自动派活：讨论回合结束且回复里形成可执行结论时，自动把结论派给合适的空闲成员开工。
+   * 0 关闭（仍需手动切到派活并选人）；单次派发还受冷却、窗口上限和幂等约束。
+   */
+  groupChatAutoDispatch: process.env.GROUP_CHAT_AUTO !== "0",
+
   /** 登录会话 Token 有效期（默认 30 天），到期后客户端需重新登录 */
   authTokenTtlMs: Number(process.env.AUTH_TOKEN_TTL_MS || 30 * 24 * 3600_000),
 

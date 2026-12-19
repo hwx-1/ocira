@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { AtSign, ChevronUp, CircleX, Loader2, Maximize2, MessageSquare, Reply } from "lucide-react";
+import { AtSign, ChevronUp, CircleX, Loader2, Maximize2, MessageSquare, Reply, Zap } from "lucide-react";
 import { relativeTime, type BotInfo } from "../../lib/workspace-types";
 import {
   discussionPreview,
@@ -21,6 +21,7 @@ export interface GroupDiscussionSplitProps {
   projectPath?: string;
   onReply: (author: string, snippet: string, messageId: number) => void;
   onAppendMention: (botName: string) => void;
+  onDispatchFromReply?: (params: { botId: string; botName: string; messageId?: number; content: string }) => void;
 }
 
 const CHIP = "inline-flex shrink-0 items-center gap-1 rounded-full px-1.5 py-px text-[10px] font-medium whitespace-nowrap";
@@ -47,7 +48,7 @@ function DiscussionChip({ status }: { status: GroupDiscussionParticipant["status
  * 群聊并发讨论分屏：一轮 @多位 Bot 的讨论按 Bot 分栏并排展示，
  * 运行中默认展开实时看各自生成；全部回复后自动收起为结果速览，点卡片可展开读全文。
  */
-export function GroupDiscussionSplit({ thread, bots, projectPath, onReply, onAppendMention }: GroupDiscussionSplitProps) {
+export function GroupDiscussionSplit({ thread, bots, projectPath, onReply, onAppendMention, onDispatchFromReply }: GroupDiscussionSplitProps) {
   const [manualOpen, setManualOpen] = useState<boolean | null>(null);
   const [focusedBotId, setFocusedBotId] = useState<string | null>(null);
   const panelRef = useRef<HTMLDivElement>(null);
@@ -163,6 +164,7 @@ export function GroupDiscussionSplit({ thread, bots, projectPath, onReply, onApp
                 }}
                 onReply={onReply}
                 onAppendMention={onAppendMention}
+                onDispatchFromReply={onDispatchFromReply}
               />
             ))}
           </div>
@@ -237,7 +239,8 @@ function DiscussionPane({
   focused,
   onRegister,
   onReply,
-  onAppendMention
+  onAppendMention,
+  onDispatchFromReply
 }: {
   participant: GroupDiscussionParticipant;
   bot?: BotInfo;
@@ -246,6 +249,7 @@ function DiscussionPane({
   onRegister: (el: HTMLElement | null) => void;
   onReply: (author: string, snippet: string, messageId: number) => void;
   onAppendMention: (botName: string) => void;
+  onDispatchFromReply?: (params: { botId: string; botName: string; messageId?: number; content: string }) => void;
 }) {
   const name = bot?.name ?? participant.botName;
   const streaming = participant.status === "streaming";
@@ -346,6 +350,21 @@ function DiscussionPane({
             onClick={() => onReply(name, participant.content.slice(0, 120), participant.messageId!)}
           >
             <Reply size={10} /> 引用回复
+          </button>
+        )}
+        {onDispatchFromReply && participant.status === "completed" && participant.content.trim() && (
+          <button
+            type="button"
+            className="inline-flex shrink-0 items-center gap-0.5 rounded px-1.5 py-0.5 text-[10.5px] font-medium text-accent transition-colors hover:bg-accent/10"
+            title="无需切模式或 @，直接按此方案派活开工"
+            onClick={() => onDispatchFromReply({
+              botId: participant.botId,
+              botName: name,
+              messageId: participant.messageId,
+              content: participant.content
+            })}
+          >
+            <Zap size={10} /> 派活
           </button>
         )}
         <button

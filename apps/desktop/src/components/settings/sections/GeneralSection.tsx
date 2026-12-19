@@ -249,6 +249,17 @@ export function GeneralSection() {
             onChange={(queueAutoDispatch) => void write.run(() => daemon.update({ execution: { queueAutoDispatch } }))}
           />
         </Row>
+        <Row label={isEn ? "Auto-dispatch from group conclusions" : "对话结论自动派活"}
+          desc={isEn
+            ? "When a group discussion round ends with an actionable conclusion, dispatch it to the matching idle member automatically. Manual dispatch and approval rules are unchanged."
+            : "群聊讨论回合结束并给出可执行结论时，自动把结论派给合适的空闲成员开工；手动派活与审批规则不变。"}>
+          <Switch
+            label={isEn ? "Auto-dispatch from group conclusions" : "对话结论自动派活"}
+            checked={execution.groupChatAutoDispatch}
+            disabled={write.blocked}
+            onChange={(groupChatAutoDispatch) => void write.run(() => daemon.update({ execution: { groupChatAutoDispatch } }))}
+          />
+        </Row>
         <Row
           label={isEn ? "Join cross-host distributed task queue" : "加入跨多机分布式共享队列"}
           desc={isEn
