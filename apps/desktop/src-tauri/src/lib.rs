@@ -1,9 +1,10 @@
 mod engine_startup;
+mod window_state;
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
@@ -12,13 +13,19 @@ use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     webview::{DownloadEvent, NewWindowResponse, PageLoadEvent},
-    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, RunEvent, WebviewBuilder, WebviewUrl, WindowEvent,
+    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, PhysicalPosition, PhysicalSize,
+    RunEvent, WebviewBuilder, WebviewUrl, WebviewWindow, WindowEvent,
 };
 use tauri_plugin_shell::{
     process::{CommandChild, CommandEvent},
     ShellExt,
 };
 use tokio::sync::oneshot;
+
+use window_state::{
+    parse_state, resolve_normal_bounds, resolve_placement, serialize_state, MonitorInfo, Placement,
+    SavedWindowState, DEFAULT_WINDOW_SIZE, MIN_WINDOW_SIZE,
+};
 
 const MAX_AUTO_RESTARTS: u32 = 5;
 const MAX_LOG_LINES: usize = 120;
@@ -925,6 +932,162 @@ fn browser_get_download_dir(custom: Option<String>) -> Result<String, String> {
     Ok(dir.to_string_lossy().to_string())
 }
 
+// ---------------------------------------------------------------------------
+// 主窗口状态持久化（默认最大化 + 记住用户上次退出时的窗口状态）
+// 单一实现点就在 Rust 侧，前端不参与，避免两套逻辑互相覆盖。
+// 文件位置：<appDataDir>/window-state.json
+// ---------------------------------------------------------------------------
+
+const MAIN_WINDOW_LABEL: &str = "main";
+const WINDOW_STATE_FILE: &str = "window-state.json";
+/// 拖动/缩放窗口时的高频事件节流，退出/隐藏时仍会全量落盘。
+const WINDOW_STATE_THROTTLE: Duration = Duration::from_millis(800);
+
+/// 窗口状态落盘的节流记录。
+#[derive(Default)]
+struct WindowStateTracker {
+    last_write: Mutex<Option<Instant>>,
+}
+
+fn window_state_path(app: &AppHandle) -> Option<std::path::PathBuf> {
+    app.path()
+        .app_data_dir()
+        .ok()
+        .map(|dir| dir.join(WINDOW_STATE_FILE))
+}
+
+/// 读取已保存状态；文件缺失/损坏/字段非法时返回 None（调用方回退到默认最大化）。
+fn load_window_state(app: &AppHandle) -> Option<SavedWindowState> {
+    let path = window_state_path(app)?;
+    let text = std::fs::read_to_string(path).ok()?;
+    parse_state(&text)
+}
+
+/// 原子写入：先写 .tmp 再 rename，避免写到一半崩溃留下损坏文件。
+fn write_window_state(app: &AppHandle, state: &SavedWindowState) {
+    let Some(path) = window_state_path(app) else {
+        return;
+    };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, serialize_state(state)).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+/// 采集当前窗口状态。
+/// 最大化/全屏时的外框就是屏幕尺寸，不能当普通边界存，否则取消最大化后窗口会变成满屏；
+/// 此时只记录标记，边界沿用上一次保存的普通窗口值。
+fn capture_window_state(window: &WebviewWindow, app: &AppHandle) -> SavedWindowState {
+    let maximized = window.is_maximized().unwrap_or(false);
+    let fullscreen = window.is_fullscreen().unwrap_or(false);
+    if !maximized && !fullscreen {
+        if let (Ok(position), Ok(size)) = (window.outer_position(), window.inner_size()) {
+            if size.width > 0 && size.height > 0 {
+                let scale = window.scale_factor().unwrap_or(1.0);
+                return SavedWindowState::new(maximized, fullscreen).with_bounds(
+                    position.x,
+                    position.y,
+                    size.width,
+                    size.height,
+                    scale,
+                );
+            }
+        }
+    }
+    // 最大化/全屏时外框就是屏幕尺寸，不能当普通边界存，否则取消最大化后窗口会变成满屏；
+    // 此时只记录标记，边界沿用上一次保存的普通窗口值。
+    let mut state = SavedWindowState::new(maximized, fullscreen);
+    if let Some(prev) = load_window_state(app) {
+        state.x = prev.x;
+        state.y = prev.y;
+        state.width = prev.width;
+        state.height = prev.height;
+        state.scale_factor = prev.scale_factor;
+    }
+    state
+}
+
+/// 立即落盘（退出、隐藏到托盘时调用）。
+fn save_window_state_now(app: &AppHandle) {
+    let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) else {
+        return;
+    };
+    if let Ok(mut last) = app.state::<WindowStateTracker>().last_write.lock() {
+        *last = Some(Instant::now());
+    }
+    write_window_state(app, &capture_window_state(&window, app));
+}
+
+/// 拖动/缩放期间的节流落盘；进程被强杀时也能保留最近一次的位置。
+fn save_window_state_throttled(app: &AppHandle) {
+    let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) else {
+        return;
+    };
+    {
+        let tracker = app.state::<WindowStateTracker>();
+        let mut last = match tracker.last_write.lock() {
+            Ok(guard) => guard,
+            Err(_) => return,
+        };
+        if let Some(instant) = *last {
+            if instant.elapsed() < WINDOW_STATE_THROTTLE {
+                return;
+            }
+        }
+        *last = Some(Instant::now());
+    }
+    write_window_state(app, &capture_window_state(&window, app));
+}
+
+/// 首次启动（无状态）→ 最大化；有状态 → 恢复上次的最大化/全屏或尺寸与位置。
+/// 恢复的几何数据交给 resolve_* 校验，落在可见显示器内，越界则 clamp 或回主屏居中。
+fn restore_window_state(window: &WebviewWindow, app: &AppHandle) {
+    let monitors: Vec<MonitorInfo> = window
+        .available_monitors()
+        .unwrap_or_default()
+        .iter()
+        .map(|monitor| MonitorInfo {
+            x: monitor.position().x,
+            y: monitor.position().y,
+            width: monitor.size().width,
+            height: monitor.size().height,
+            scale_factor: monitor.scale_factor(),
+        })
+        .collect();
+    let saved = load_window_state(app);
+    let placement = resolve_placement(
+        saved.as_ref(),
+        &monitors,
+        DEFAULT_WINDOW_SIZE,
+        MIN_WINDOW_SIZE,
+    );
+
+    // 先铺普通边界（最大化/全屏时也铺）：用户取消最大化后会回到上次的尺寸，
+    // 而不是 tauri.conf.json 里的默认 1200x800。
+    if let Some((x, y, width, height)) = resolve_normal_bounds(
+        saved.as_ref(),
+        &monitors,
+        DEFAULT_WINDOW_SIZE,
+        MIN_WINDOW_SIZE,
+    ) {
+        let _ = window.set_size(PhysicalSize::new(width, height));
+        let _ = window.set_position(PhysicalPosition::new(x, y));
+    }
+
+    match placement {
+        Placement::Maximized => {
+            let _ = window.maximize();
+        }
+        Placement::Fullscreen => {
+            let _ = window.set_fullscreen(true);
+        }
+        Placement::Window { .. } => {}
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
@@ -936,6 +1099,7 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_dialog::init())
         .manage(EngineState::default())
+        .manage(WindowStateTracker::default())
         .invoke_handler(tauri::generate_handler![
             daemon_rpc,
             daemon_state,
@@ -957,8 +1121,15 @@ pub fn run() {
             browser_get_download_dir
         ])
         .setup(|app| {
-            // 1. 拉起本机引擎，由守护进程核对本数据目录的单实例锁。
+            // 0. 恢复主窗口状态（默认最大化）；窗口在 tauri.conf.json 里以 visible=false 创建，
+            //    摆好位置再显示，避免先闪一下默认尺寸。
             let app_handle = app.handle().clone();
+            if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+                restore_window_state(&window, &app_handle);
+                let _ = window.show();
+            }
+
+            // 1. 拉起本机引擎，由守护进程核对本数据目录的单实例锁。
             if let Err(err) = spawn_engine(&app_handle) {
                 println!("[Tauri] {err}");
             }
@@ -980,7 +1151,8 @@ pub fn run() {
                         }
                     }
                     "quit" => {
-                        // 彻底退出前优雅清理引擎子进程
+                        // 彻底退出前先记住当前窗口状态，再优雅清理引擎子进程
+                        save_window_state_now(app);
                         stop_engine(app, true);
                         app.exit(0);
                     }
@@ -1006,9 +1178,24 @@ pub fn run() {
         })
         // 3. 拦截窗口关闭按钮：隐藏至系统托盘而不杀死本机 Agent 引擎
         .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
-                let _ = window.hide();
-                api.prevent_close();
+            match event {
+                WindowEvent::CloseRequested { api, .. } => {
+                    let _ = window.hide();
+                    api.prevent_close();
+                    // 用户点关闭后可能直接从托盘退出，先落盘
+                    if window.label() == MAIN_WINDOW_LABEL {
+                        save_window_state_now(window.app_handle());
+                    }
+                }
+                // 拖动/缩放过程节流落盘（退出时还会再存一次，保证最终状态正确）
+                WindowEvent::Resized(_) | WindowEvent::Moved(_) => {
+                    if window.label() == MAIN_WINDOW_LABEL
+                        && !window.is_minimized().unwrap_or(false)
+                    {
+                        save_window_state_throttled(window.app_handle());
+                    }
+                }
+                _ => {}
             }
         })
         .build(tauri::generate_context!())
@@ -1016,7 +1203,12 @@ pub fn run() {
 
     // 4. 应用真正退出时回收引擎；macOS 点击 Dock 图标时立刻唤起主窗口
     app.run(|app_handle, event| match event {
+        // 更新器重启（app.restart）与正常退出都会走这里，先把窗口状态落盘
+        RunEvent::ExitRequested { .. } => {
+            save_window_state_now(app_handle);
+        }
         RunEvent::Exit => {
+            save_window_state_now(app_handle);
             stop_engine(app_handle, true);
         }
         #[cfg(target_os = "macos")]
