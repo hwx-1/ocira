@@ -70,6 +70,61 @@ jobs:
           MYAGENT_HOME: ${{ runner.temp }}/ocira-native-linux-${{ github.run_id }}-${{ github.run_attempt }}
           OCIRA_REQUIRE_LINUX_SANDBOX: '1'
           OCIRA_REQUIRE_LINUX_NETWORK_NAMESPACE: '1'
+  windows-acceptance:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/ci/native-sandbox-acceptance'
+    runs-on: windows-2025
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    env:
+      MYAGENT_HOME: ${{ runner.temp }}/ocira-native-win-${{ github.run_id }}-${{ github.run_attempt }}
+      OCIRA_REQUIRE_WINDOWS_SANDBOX: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Verify and install official Codex runtime on disposable runner
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = 'rust-v0.169.0'
+          $root = Join-Path $env:RUNNER_TEMP 'ocira-codex-runtime'
+          New-Item -ItemType Directory -Path $root | Out-Null
+          $pins = [ordered]@{
+            'codex' = '5382754ba12c6bc7934c25fb09c25b62d1bb156a6c92489ddbdb609cd5847791'
+            'codex-command-runner' = '085a44bd0e9e3c7b8da5e72108d08143505443000612fb46d96b66f7d21f7fd5'
+            'codex-windows-sandbox-service' = 'f35fca1060795d08dabeab8493b3f71295f6e226f1d4fffe9d7389deaed2efc2'
+            'codex-windows-sandbox-setup' = '340cfc05e939e7081d66c8110aa966a6f1e9c78edffb96684dbc50c34ad65d80'
+          }
+          foreach ($name in $pins.Keys) {
+            $asset = "$name-x86_64-pc-windows-msvc.exe.zip"
+            $archive = Join-Path $root $asset
+            Invoke-WebRequest "https://github.com/openai/codex/releases/download/$version/$asset" -OutFile $archive
+            if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $pins[$name]) {
+              throw "Official Codex asset checksum mismatch: $asset"
+            }
+            $unpack = Join-Path $root $name
+            Expand-Archive -LiteralPath $archive -DestinationPath $unpack
+            $exe = @(Get-ChildItem -LiteralPath $unpack -Recurse -File -Filter '*.exe')
+            if ($exe.Count -ne 1) { throw "Expected exactly one executable in $asset" }
+            Copy-Item -LiteralPath $exe[0].FullName -Destination (Join-Path $root "$name.exe")
+          }
+          $runtime = Join-Path $root 'codex.exe'
+          $env:CODEX_HOME = Join-Path $env:RUNNER_TEMP 'ocira-codex-provision'
+          New-Item -ItemType Directory -Path $env:CODEX_HOME | Out-Null
+          & $runtime sandbox setup --elevated --current-user
+          if ($LASTEXITCODE -ne 0) { throw "Official sandbox setup failed: $LASTEXITCODE" }
+          Add-Content -Path $env:GITHUB_ENV -Value "OCIRA_WINDOWS_CODEX_EXE=$runtime"
+          $hash = (Get-FileHash -LiteralPath $runtime -Algorithm SHA256).Hash
+          Add-Content -Path $env:GITHUB_ENV -Value "OCIRA_WINDOWS_CODEX_SHA256=$hash"
+      - run: pnpm install --frozen-lockfile --filter @myagent/daemon...
+      - run: pnpm --filter @myagent/protocol-sdk build
+      - run: pnpm --filter @myagent/daemon exec vitest run src/sandbox/windows-sandbox.test.ts
+
   windows:
     if: github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/ci/native-sandbox-acceptance')
     # Dedicated host with the trusted official Codex sandbox runtime preconfigured.
