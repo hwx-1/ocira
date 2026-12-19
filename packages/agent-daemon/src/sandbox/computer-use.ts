@@ -664,8 +664,9 @@ export function createComputerUseTools(
       description:
         "截取当前屏幕，返回文件路径、画面描述与（支持的模型可直接看到的）截图内容。" +
         "需要看画面时先截屏再决定点哪里；画面描述由视觉通道生成，所有模型都能读到。",
-      parameters: z.object({ reason: z.string().describe("为什么要截屏") }),
-      execute: async ({ reason }) => {
+      parameters: z.object({ reason: z.string().optional().default("查看当前屏幕").describe("为什么要截屏（可选）") }),
+      execute: async ({ reason: rawReason }) => {
+        const reason = rawReason?.trim() || "查看当前屏幕";
         guard();
         const frontApp = assertFrontAppAllowed();
         const actionId = nextActionId();
@@ -739,9 +740,10 @@ export function createComputerUseTools(
       parameters: z.object({
         x: z.number().describe("横坐标"),
         y: z.number().describe("纵坐标"),
-        reason: z.string().describe("为什么要点这里")
+        reason: z.string().optional().default("点击界面元素").describe("为什么要点这里（可选）")
       }),
-      execute: async ({ x, y, reason }) => {
+      execute: async ({ x, y, reason: rawReason }) => {
+        const reason = rawReason?.trim() || "点击界面元素";
         guard();
         const frontApp = assertFrontAppAllowed();
         const actionId = nextActionId();
@@ -766,9 +768,10 @@ export function createComputerUseTools(
       description: "在当前焦点输入框里输入一段文本",
       parameters: z.object({
         text: z.string().describe("要输入的文本"),
-        reason: z.string().describe("为什么要输入")
+        reason: z.string().optional().default("输入文本").describe("为什么要输入（可选）")
       }),
-      execute: async ({ text, reason }) => {
+      execute: async ({ text, reason: rawReason }) => {
+        const reason = rawReason?.trim() || "输入文本";
         guard();
         const frontApp = assertFrontAppAllowed();
         const actionId = nextActionId();
@@ -794,9 +797,10 @@ export function createComputerUseTools(
         "发送组合键，例如 cmd+c、cmd+shift+p、return、escape、tab、up/down/left/right、pagedown、pageup",
       parameters: z.object({
         keys: z.string().describe("按键组合，用 + 连接"),
-        reason: z.string().describe("为什么要按这个组合键")
+        reason: z.string().optional().default("发送组合键").describe("为什么要按这个组合键（可选）")
       }),
-      execute: async ({ keys, reason }) => {
+      execute: async ({ keys, reason: rawReason }) => {
+        const reason = rawReason?.trim() || "发送组合键";
         guard();
         const frontApp = assertFrontAppAllowed();
         const actionId = nextActionId();
@@ -823,9 +827,10 @@ export function createComputerUseTools(
       parameters: z.object({
         direction: z.enum(["up", "down"]),
         amount: z.number().int().min(1).max(50).default(5),
-        reason: z.string().describe("为什么要滚动")
+        reason: z.string().optional().default("滚动窗口").describe("为什么要滚动（可选）")
       }),
-      execute: async ({ direction, amount, reason }) => {
+      execute: async ({ direction, amount, reason: rawReason }) => {
+        const reason = rawReason?.trim() || "滚动窗口";
         guard();
         const frontApp = assertFrontAppAllowed();
         const actionId = nextActionId();

@@ -25,11 +25,10 @@ import { keepDelegatedFollowUp } from "../model-pool/context-compaction.js";
 import { ModelConnectionError, type RetryListener } from "../model-pool/model-retry.js";
 import { ThinkStreamSplitter } from "../model-pool/think-stream.js";
 import {
-  MAX_TOOL_ARG_SELF_REPAIR_ROUNDS,
   TOOL_CALL_NOT_EXECUTED_RESULT,
+  ToolArgSelfRepairTracker,
   appendToolArgSelfRepairInstruction,
   buildToolArgSelfRepairMessage,
-  describeToolArgSelfRepairFailure,
   isToolCallFormatError
 } from "../model-pool/tool-arg-repair.js";
 import { loadBotPrompt, loadGroupBotRole } from "../system/bot-store.js";
@@ -704,7 +703,7 @@ ${expertsCatalogText}
           let route: { endpointId: string; logicalModelId: string } | undefined;
           let ordinaryContinuations = 0;
           const maxToolSegments = daemonConfig.taskNodeMaxSteps * 4;
-          let toolArgSelfRepairs = 0;
+          const toolArgRepairTracker = new ToolArgSelfRepairTracker();
           let noWrite = turn.limits.noWrite;
           let noTerminal = turn.limits.noTerminal;
           let pendingSteerReceipts: string[] = [];
@@ -828,20 +827,21 @@ ${expertsCatalogText}
             } catch (err) {
               subSignal.throwIfAborted();
               // 工具调用写错（参数不合 schema / 工具名不存在）是模型自己的失误：把错误 + 正确参数结构回灌给它自己改，而不是把子任务打挂。
-              if (isToolCallFormatError(err) && toolArgSelfRepairs < MAX_TOOL_ARG_SELF_REPAIR_ROUNDS) {
-                toolArgSelfRepairs++;
+              if (isToolCallFormatError(err)) {
+                const budget = toolArgRepairTracker.tryConsume(err);
+                if (!budget.allowed) throw budget.failure;
                 // 已完成的工具结果原样保留、未拿到结果的补「未执行」，避免模型重放已完成的操作
-                messages.push(...capture.closeUnfinishedStep(TOOL_CALL_NOT_EXECUTED_RESULT));
+                messages.push(...capture.messages, ...capture.closeUnfinishedStep(TOOL_CALL_NOT_EXECUTED_RESULT));
                 appendToolArgSelfRepairInstruction(messages, buildToolArgSelfRepairMessage({ error: err, tools: segmentTools }));
                 swarm?.reportProgress({
                   boardTaskId: boardTask.id, agentId: agent.id, phase: "自动纠错",
-                  summary: `工具调用写错（参数或工具名），已回灌错误与参数结构并重试（${toolArgSelfRepairs}/${MAX_TOOL_ARG_SELF_REPAIR_ROUNDS}）`
+                  summary: `工具调用写错（参数或工具名），已回灌校验原因与参数结构并重试（${budget.consecutive}/${budget.maxConsecutive}）`
                 });
                 continue;
               }
-              if (isToolCallFormatError(err)) throw describeToolArgSelfRepairFailure(err, toolArgSelfRepairs);
               throw err;
             }
+            toolArgRepairTracker.recordSuccess();
             capture.finishStep();
             if (!capture.safe) throw new Error("子 Agent 工具结果不完整，禁止重放");
             if (capture.lastStepHadTools && finishReason === "stop") finishReason = "tool-calls";

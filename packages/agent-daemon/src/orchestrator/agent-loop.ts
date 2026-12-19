@@ -4,11 +4,10 @@ import { daemonConfig } from "../config.js";
 import { modelPool } from "../model-pool/gateway.js";
 import { ThinkStreamSplitter } from "../model-pool/think-stream.js";
 import {
-  MAX_TOOL_ARG_SELF_REPAIR_ROUNDS,
   TOOL_CALL_NOT_EXECUTED_RESULT,
+  ToolArgSelfRepairTracker,
   appendToolArgSelfRepairInstruction,
   buildToolArgSelfRepairMessage,
-  describeToolArgSelfRepairFailure,
   isToolCallFormatError
 } from "../model-pool/tool-arg-repair.js";
 import type { ContextSource } from "../model-pool/context-sources.js";
@@ -165,7 +164,7 @@ export async function runAgentLoop(input: AgentLoopInput): Promise<AgentLoopResu
   let ordinaryContinuations = 0;
   let introRetried = false;
   let toolContinuations = 0;
-  let toolArgSelfRepairs = 0;
+  const toolArgRepairTracker = new ToolArgSelfRepairTracker();
   let forceFinalSummary = false;
   let lastInputTokens: number | undefined;
   const pendingToolTargets = new Map<string, { toolName: string; target?: string }>();
@@ -390,21 +389,22 @@ export async function runAgentLoop(input: AgentLoopInput): Promise<AgentLoopResu
       // 工具调用写错是模型自己的失误（例如 content ↔ newContent、工具名拼写错）：把错误与正确的参数结构
       // 回灌给模型，让它在同一轮内自行改好，而不是让整个节点/整轮任务失败、等用户重新发消息。
       // 与第三方进程 Provider 通道（task-runner 把校验错误当工具结果回传）保持一致。
-      if (isToolCallFormatError(err) && toolArgSelfRepairs < MAX_TOOL_ARG_SELF_REPAIR_ROUNDS) {
-        toolArgSelfRepairs++;
+      if (isToolCallFormatError(err)) {
+        const budget = toolArgRepairTracker.tryConsume(err);
+        if (!budget.allowed) throw budget.failure;
         // 已完成执行的工具结果继续留在上下文里（含结果），没拿到结果的补「未执行」——
         // 不能因为一个参数写错就丢掉前面已做的工作，否则模型会重放有副作用的操作。
-        messages.push(...capture.closeUnfinishedStep(TOOL_CALL_NOT_EXECUTED_RESULT));
+        messages.push(...capture.messages, ...capture.closeUnfinishedStep(TOOL_CALL_NOT_EXECUTED_RESULT));
         appendToolArgSelfRepairInstruction(messages, buildToolArgSelfRepairMessage({ error: err, tools: stepTools }));
-        progress(`\n🔧 [自动纠错 ${toolArgSelfRepairs}/${MAX_TOOL_ARG_SELF_REPAIR_ROUNDS}] 模型自己把工具调用写错了（参数或工具名），已把错误与正确的参数结构回灌给它，由它修正后重试。\n`);
+        progress(`\n🔧 [自动纠错 ${budget.consecutive}/${budget.maxConsecutive}] 模型自己把工具调用写错了（参数或工具名），已把校验原因与正确的参数结构回灌给它，由它修正后重试。\n`);
         continue;
       }
-      if (isToolCallFormatError(err)) throw describeToolArgSelfRepairFailure(err, toolArgSelfRepairs);
       throw err;
     } finally {
       flushBuffers();
     }
 
+    toolArgRepairTracker.recordSuccess();
     capture.finishStep();
     if (!sawFinish || !capture.safe) finishReason = "interrupted";
     if (capture.lastStepHadTools && finishReason === "stop") finishReason = "tool-calls";

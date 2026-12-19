@@ -2251,14 +2251,20 @@ export class ModelPoolGateway {
           if (!repaired || !(repaired in params.tools)) return null;
           toolName = repaired;
         }
-        // 参数写错（例如 content 写成 newContent、缺必填字段）：能确定性修好就直接修，
-        // 修不好返回 null 交回上层把参数结构回灌给模型自我纠正，而不是整轮直接失败。
+        // 参数写错（例如 content 写成 newContent、old_string 写成 oldText、edits 嵌套字段漂移）：
+        // 能确定性修好就直接修；若是工具名刚被归一化，也顺手尝试对齐参数，避免二次校验失败。
         if (isInvalidToolArgumentsError(error)) {
           const repairedArgs = repairToolCallArgs(params.tools[toolName]?.parameters, toolCall.args);
           if (repairedArgs === undefined) return null;
           return { ...toolCall, toolName, args: JSON.stringify(repairedArgs) };
         }
-        return toolName === toolCall.toolName ? null : { ...toolCall, toolName };
+        if (toolName !== toolCall.toolName) {
+          const repairedArgs = repairToolCallArgs(params.tools[toolName]?.parameters, toolCall.args);
+          return repairedArgs === undefined
+            ? { ...toolCall, toolName }
+            : { ...toolCall, toolName, args: JSON.stringify(repairedArgs) };
+        }
+        return null;
       },
       onFinish: ({ usage }) => {
         if (failed || params.abortSignal?.aborted) return;

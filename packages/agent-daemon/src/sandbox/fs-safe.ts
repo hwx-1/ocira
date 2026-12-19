@@ -657,10 +657,11 @@ export function createWorkspaceTools(
           )
           .optional()
           .describe("同文件多处顺序替换列表（与 oldText/newText 二选一）"),
-        reason: z.string().describe("本次修改的简要说明"),
+        reason: z.string().optional().default("局部编辑文件").describe("本次修改的简要说明（可选）"),
         root: rootParam
       }),
-      execute: async ({ filePath, oldText, newText, replaceAll, edits, reason, root }) => {
+      execute: async ({ filePath, oldText, newText, replaceAll, edits, reason: rawReason, root }) => {
+        const reason = rawReason?.trim() || "局部编辑文件";
         if (abortSignal?.aborted) return { status: "cancelled", message: "任务已取消，修改未执行" };
         const resolved = resolveWriteFile(root, filePath);
         const external = "error" in resolved ? fullTarget(root, filePath) : undefined;
@@ -734,10 +735,11 @@ export function createWorkspaceTools(
       parameters: z.object({
         filePath: z.string().describe("相对于项目根目录的文件路径或已授权的绝对路径"),
         newContent: z.string().describe("完整的最新文件内容"),
-        reason: z.string().describe("本次修改的简要说明"),
+        reason: z.string().optional().default("写入文件").describe("本次修改的简要说明（可选）"),
         root: rootParam
       }),
-      execute: async ({ filePath, newContent, reason, root }) => {
+      execute: async ({ filePath, newContent, reason: rawReason, root }) => {
+        const reason = rawReason?.trim() || "写入文件";
         if (abortSignal?.aborted) return { status: "cancelled", message: "任务已取消，写入未执行" };
         const resolved = resolveWriteFile(root, filePath);
         if ("error" in resolved) {
@@ -821,10 +823,11 @@ export function createWorkspaceTools(
         base64: z.string().optional().describe("二进制素材的 base64 内容；与 text / dataUrl 三选一"),
         dataUrl: z.string().optional().describe("data:image/png;base64,... 形式的完整 data URL"),
         mimeType: z.string().optional().describe("素材 MIME，如 image/png；缺省按扩展名与内容嗅探推断"),
-        reason: z.string().describe("本次写入的简要说明"),
+        reason: z.string().optional().default("写入素材文件").describe("本次写入的简要说明（可选）"),
         root: rootParam
       }),
-      execute: async ({ filePath, text, base64, dataUrl, mimeType, reason, root }) => {
+      execute: async ({ filePath, text, base64, dataUrl, mimeType, reason: rawReason, root }) => {
+        const reason = rawReason?.trim() || "写入素材文件";
         if (abortSignal?.aborted) return { status: "cancelled", message: "任务已取消，写入未执行" };
         const resolved = resolveWriteFile(root, filePath);
         const externalFull = "error" in resolved ? fullTarget(root, filePath, "asset") : undefined;

@@ -105,7 +105,7 @@ describe("模型写错工具调用时的自动纠错循环", () => {
     expect(String(last.content)).toContain("fs_writeFile");
     expect(String(last.content)).toContain("newContent");
     expect(String(last.content)).toContain("重新调用同一个工具");
-    expect(JSON.stringify(broadcast.mock.calls)).toContain("自动纠错 1/2");
+    expect(JSON.stringify(broadcast.mock.calls)).toContain(`自动纠错 1/${MAX_TOOL_ARG_SELF_REPAIR_ROUNDS}`);
   });
 
   it("调用不存在的工具同样按模型自身失误自愈，并给出可用工具清单", async () => {
@@ -213,5 +213,38 @@ describe("模型写错工具调用时的自动纠错循环", () => {
     expect(String(instruction.content)).toContain("【工具参数自愈】");
     expect(JSON.stringify(subMessages)).toContain(TOOL_CALL_NOT_EXECUTED_RESULT);
     expect(JSON.stringify(broadcast.mock.calls)).toContain("自动纠错");
+  });
+
+  it("多步长任务中，中间步骤正常成功后重置连续纠错计数，不被分散的偶发拼写失误误杀", async () => {
+    const failedStep = (id: string) => ({
+      fullStream: (async function* () {
+        yield { type: "tool-call", toolCallId: id, toolName: "fs_writeFile", args: { content: "x" } };
+        throw invalidToolArgsError();
+      })()
+    });
+    const okToolStep = (id: string) => streamOf([
+      { type: "tool-call", toolCallId: id, toolName: "fs_writeFile", args: { filePath: "a.ts", newContent: "x", reason: "r" } },
+      { type: "tool-result", toolCallId: id, toolName: "fs_writeFile", result: { status: "ok" } },
+      { type: "step-finish" },
+      { type: "finish", finishReason: "tool-calls" }
+    ]);
+
+    // 4 次分散的偶发参数写错（超过了连续上限 3），但每次之间都有正常完成的工具步：不应触发「连续失败」中断
+    state.stream
+      .mockImplementationOnce(() => failedStep("f1"))
+      .mockImplementationOnce(() => okToolStep("ok1"))
+      .mockImplementationOnce(() => failedStep("f2"))
+      .mockImplementationOnce(() => okToolStep("ok2"))
+      .mockImplementationOnce(() => failedStep("f3"))
+      .mockImplementationOnce(() => okToolStep("ok3"))
+      .mockImplementationOnce(() => failedStep("f4"))
+      .mockImplementationOnce(() => streamOf([
+        { type: "text-delta", textDelta: "所有步骤均已按正确参数完成。" },
+        { type: "finish", finishReason: "stop" }
+      ]));
+
+    const { orchestrator } = setup();
+    await expect(orchestrator.executeTask("t", "需求", "/tmp", "coder", selected)).resolves.toBeUndefined();
+    expect(state.stream).toHaveBeenCalledTimes(8);
   });
 });

@@ -392,4 +392,27 @@ describe("createWorkspaceTools 多根", () => {
     expect(searched.matches).toContain("src/feature.ts:1:");
     expect(searched.matches).not.toContain("node_modules");
   });
+
+  it("fs.editFile 与 fs.writeFile 省略 reason 时仍通过参数校验并使用默认说明", async () => {
+    const approvals: Array<{ summary: string }> = [];
+    const tools = createWorkspaceTools(roots(), "task_test", async (req) => {
+      approvals.push({ summary: req.summary });
+      return { approved: true };
+    });
+
+    const writeParsed = (tools["fs.writeFile"].parameters as { safeParse: (v: unknown) => { success: boolean; data?: Record<string, unknown> } })
+      .safeParse({ filePath: "no-reason.txt", newContent: "hello\n" });
+    expect(writeParsed.success).toBe(true);
+    const writeRes = await tools["fs.writeFile"].execute!(writeParsed.data as never, {} as never);
+    expect(writeRes).toMatchObject({ status: "applied", filePath: "no-reason.txt" });
+
+    const editParsed = (tools["fs.editFile"].parameters as { safeParse: (v: unknown) => { success: boolean; data?: Record<string, unknown> } })
+      .safeParse({ filePath: "no-reason.txt", oldText: "hello", newText: "world" });
+    expect(editParsed.success).toBe(true);
+    const editRes = await tools["fs.editFile"].execute!(editParsed.data as never, {} as never);
+    expect(editRes).toMatchObject({ status: "applied", filePath: "no-reason.txt", editsApplied: 1 });
+    expect(fs.readFileSync(path.join(primary, "no-reason.txt"), "utf8")).toBe("world\n");
+    expect(approvals[0].summary).toContain("写入文件");
+    expect(approvals[1].summary).toContain("局部编辑文件");
+  });
 });

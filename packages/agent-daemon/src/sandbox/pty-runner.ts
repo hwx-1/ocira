@@ -273,11 +273,12 @@ export class PtySandboxRunner {
           : "子任务只允许前台命令；请用 timeoutSec 设置所需的超时时间。"),
       parameters: z.object({
         command: z.string().describe("要执行的完整 Shell 命令"),
-        reason: z.string().describe("执行该命令的目的"),
+        reason: z.string().optional().default("执行终端命令").describe("执行该命令的目的（可选）"),
         background: z.boolean().optional().describe("长命令请设为 true：后台运行，立即返回 jobId，不受前台超时限制"),
         timeoutSec: z.number().optional().describe("前台命令超时秒数，默认 60，最大 600；background=true 时忽略")
       }),
-      execute: async ({ command, reason, background, timeoutSec }) => {
+      execute: async ({ command, reason: rawReason, background, timeoutSec }) => {
+        const reason = rawReason?.trim() || "执行终端命令";
         if (abortSignal?.aborted) {
           return { exitCode: -1, status: "cancelled", output: "任务已取消，命令未执行" };
         }

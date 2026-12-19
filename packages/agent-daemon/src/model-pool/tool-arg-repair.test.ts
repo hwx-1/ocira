@@ -2,9 +2,12 @@ import { describe, expect, it } from "vitest";
 import { z } from "zod";
 import {
   MAX_TOOL_ARG_SELF_REPAIR_ROUNDS,
+  MAX_TOOL_ARG_TOTAL_SELF_REPAIRS,
+  ToolArgSelfRepairTracker,
   buildToolArgSelfRepairMessage,
   describeToolArgSelfRepairFailure,
   describeToolArgsSchema,
+  extractToolCallValidationSummary,
   isInvalidToolArgumentsError,
   repairToolCallArgs
 } from "./tool-arg-repair.js";
@@ -16,12 +19,29 @@ const writeFileSchema = z.object({
   root: z.string().optional()
 });
 
-const invalidArgsError = (toolName: string, toolArgs: string) =>
-  Object.assign(new Error(`Invalid arguments for tool ${toolName}: Type validation failed`), {
-    name: "AI_InvalidToolArgumentsError",
-    toolName,
-    toolArgs
-  });
+const editFileSchema = z.object({
+  filePath: z.string(),
+  oldText: z.string().optional(),
+  newText: z.string().optional(),
+  replaceAll: z.boolean().optional(),
+  edits: z.array(z.object({
+    oldText: z.string(),
+    newText: z.string(),
+    replaceAll: z.boolean().optional()
+  })).optional(),
+  reason: z.string().optional().default("局部编辑文件")
+});
+
+const invalidArgsError = (toolName: string, toolArgs: string, cause?: unknown, message?: string) =>
+  Object.assign(
+    new Error(message ?? `Invalid arguments for tool ${toolName}: Type validation failed`),
+    {
+      name: "AI_InvalidToolArgumentsError",
+      toolName,
+      toolArgs,
+      ...(cause ? { cause } : {})
+    }
+  );
 
 describe("工具参数自愈：确定性修复", () => {
   it("把 content 这类命名漂移字段改名回 schema 要求的新字段", () => {
@@ -38,6 +58,40 @@ describe("工具参数自愈：确定性修复", () => {
       .toEqual({ filePath: "b.ts", newContent: "x", reason: "r" });
     expect(repairToolCallArgs(writeFileSchema, JSON.stringify({ filePath: "b.ts", newContent: "x", reason: "r" })))
       .toEqual({ filePath: "b.ts", newContent: "x", reason: "r" });
+  });
+
+  it("支持 fs.editFile 常见同义别名、嵌套 edits 数组对齐与省略可选 reason", () => {
+    expect(repairToolCallArgs(editFileSchema, {
+      path: "src/window_state.rs",
+      old_string: "let a = 1;",
+      new_string: "let a = 2;",
+      replace_all: "false"
+    })).toEqual({
+      filePath: "src/window_state.rs",
+      oldText: "let a = 1;",
+      newText: "let a = 2;",
+      replaceAll: false,
+      reason: "局部编辑文件"
+    });
+
+    expect(repairToolCallArgs(editFileSchema, {
+      filePath: "src/window_state.rs",
+      edits: JSON.stringify([{ old_str: "foo", new_str: "bar", replace_all: "true" }])
+    })).toEqual({
+      filePath: "src/window_state.rs",
+      edits: [{ oldText: "foo", newText: "bar", replaceAll: true }],
+      reason: "局部编辑文件"
+    });
+  });
+
+  it("兼容双重 JSON 编码、markdown 围栏与尾逗号，但不破坏字符串内部的逗号", () => {
+    const doubleEncoded = JSON.stringify(JSON.stringify({ filePath: "a.ts", newContent: "x, }", reason: "r" }));
+    expect(repairToolCallArgs(writeFileSchema, doubleEncoded))
+      .toEqual({ filePath: "a.ts", newContent: "x, }", reason: "r" });
+
+    const fencedWithTrailingComma = "```json\n{\"filePath\":\"a.ts\",\"newContent\":\"fn(a, b,)\",\"reason\":\"r\",}\n```";
+    expect(repairToolCallArgs(writeFileSchema, fencedWithTrailingComma))
+      .toEqual({ filePath: "a.ts", newContent: "fn(a, b,)", reason: "r" });
   });
 
   it("缺必填字段修不了时返回 undefined，交给模型自我纠正", () => {
@@ -66,12 +120,72 @@ describe("工具参数自愈：确定性修复", () => {
   });
 });
 
-describe("工具参数自愈：错误识别与纠错指令", () => {
+describe("工具参数自愈：错误识别、精准摘要与纠错指令", () => {
   it("按 name 识别 AI_InvalidToolArgumentsError（含 cause 嵌套）", () => {
     expect(isInvalidToolArgumentsError(invalidArgsError("fs.writeFile", "{}"))).toBe(true);
     expect(isInvalidToolArgumentsError(new Error("wrapper", { cause: invalidArgsError("fs.writeFile", "{}") }))).toBe(true);
     expect(isInvalidToolArgumentsError(new Error("普通错误"))).toBe(false);
     expect(isInvalidToolArgumentsError(undefined)).toBe(false);
+  });
+
+  it("当参数含超长代码片段时，精准提取 Zod 缺失字段而不被 Value 正文截断（真实事故回归）", () => {
+    const hugeCode = "let monitors = vec![monitor(0, 0, 3840, 2160, 1.0)];\n".repeat(40);
+    const parsed = writeFileSchema.safeParse({ filePath: "window_state.rs", newContent: hugeCode });
+    expect(parsed.success).toBe(false);
+    const zodErr = parsed.success ? undefined : parsed.error;
+    const rawArgs = JSON.stringify({ filePath: "window_state.rs", newContent: hugeCode });
+    const typeValErr = Object.assign(
+      new Error(`Type validation failed: Value: ${rawArgs}.\nError message: ${zodErr?.message}`),
+      { name: "AI_TypeValidationError", value: { filePath: "window_state.rs", newContent: hugeCode }, cause: zodErr }
+    );
+    const err = invalidArgsError(
+      "fs_writeFile",
+      rawArgs,
+      typeValErr,
+      `Invalid arguments for tool fs_writeFile: ${typeValErr.message}`
+    );
+
+    const summary = extractToolCallValidationSummary(err);
+    expect(summary).toContain('字段 "reason" 缺失');
+    expect(summary).not.toContain("let monitors = vec!");
+
+    const message = buildToolArgSelfRepairMessage({
+      error: err,
+      tools: { "fs.writeFile": { parameters: writeFileSchema } }
+    });
+    expect(message).toContain('字段 "reason" 缺失');
+    expect(message).toContain("缺少必填字段：reason");
+    expect(message).toContain("你提交的字段：filePath, newContent");
+
+    const failure = describeToolArgSelfRepairFailure(err, MAX_TOOL_ARG_SELF_REPAIR_ROUNDS);
+    expect(failure.message.length).toBeLessThan(460);
+    expect(failure.message).toContain('字段 "reason" 缺失');
+  });
+
+  it("即使只有字符串错误（无 cause 对象），也能剥离超长 Value 正文保留 Error message", () => {
+    const huge = "x".repeat(1500);
+    const err = invalidArgsError(
+      "fs_editFile",
+      `{"filePath":"a.rs","oldText":"${huge}"}`,
+      undefined,
+      `Invalid arguments for tool fs_editFile: Type validation failed: Value: {"filePath":"a.rs","oldText":"${huge}"}.\nError message: [{"path":["reason"],"message":"Required"}]`
+    );
+    const summary = extractToolCallValidationSummary(err);
+    expect(summary).toContain("Required");
+    expect(summary).not.toContain("x".repeat(200));
+  });
+
+  it("JSON 语法解析失败时给出头尾片段与拆分局部编辑提示", () => {
+    const truncated = `{"filePath":"a.rs","oldText":"${"line();\n".repeat(100)}`;
+    const jsonErr = Object.assign(new Error("Unexpected end of JSON input"), { name: "AI_JSONParseError" });
+    const err = invalidArgsError("fs_editFile", truncated, jsonErr, "Invalid arguments for tool fs_editFile: JSON parsing failed");
+    const message = buildToolArgSelfRepairMessage({
+      error: err,
+      tools: { "fs.editFile": { parameters: editFileSchema } }
+    });
+    expect(message).toContain("JSON 解析失败");
+    expect(message).toContain("拆分为多次较小的局部替换");
+    expect(message).toContain("edits: array<{ oldText: string, newText: string, replaceAll?: boolean }>（可选）");
   });
 
   it("纠错指令说明是模型自己写错了参数，并附上目标工具的参数结构与必填项", () => {
@@ -84,6 +198,7 @@ describe("工具参数自愈：错误识别与纠错指令", () => {
     expect(message).toContain("Type validation failed");
     expect(message).toContain("- newContent: string（必填）");
     expect(message).toContain("- root: string（可选）");
+    expect(message).toContain("未定义字段（请改名或移除）：content");
     expect(message).toContain("重新调用同一个工具");
   });
 
@@ -102,6 +217,22 @@ describe("工具参数自愈：错误识别与纠错指令", () => {
   it("自愈重试预算是有限值，避免模型反复写错导致死循环", () => {
     expect(MAX_TOOL_ARG_SELF_REPAIR_ROUNDS).toBeGreaterThan(0);
     expect(MAX_TOOL_ARG_SELF_REPAIR_ROUNDS).toBeLessThanOrEqual(3);
+    expect(MAX_TOOL_ARG_TOTAL_SELF_REPAIRS).toBeGreaterThanOrEqual(MAX_TOOL_ARG_SELF_REPAIR_ROUNDS);
+  });
+
+  it("ToolArgSelfRepairTracker 在步骤成功后重置连续计数，同时保留单节点总上限", () => {
+    const tracker = new ToolArgSelfRepairTracker(2, 4);
+    const err = invalidArgsError("fs.writeFile", "{}");
+    expect(tracker.tryConsume(err)).toMatchObject({ allowed: true, consecutive: 1, total: 1 });
+    expect(tracker.tryConsume(err)).toMatchObject({ allowed: true, consecutive: 2, total: 2 });
+    // 正常完成后清零连续计数，允许后续步骤再遇到偶发拼写失误
+    tracker.recordSuccess();
+    expect(tracker.tryConsume(err)).toMatchObject({ allowed: true, consecutive: 1, total: 3 });
+    expect(tracker.tryConsume(err)).toMatchObject({ allowed: true, consecutive: 2, total: 4 });
+    tracker.recordSuccess();
+    const blocked = tracker.tryConsume(err);
+    expect(blocked.allowed).toBe(false);
+    if (!blocked.allowed) expect(blocked.failure.message).toContain("累计 4 次");
   });
 
   it("预算用尽后的错误说明「模型反复写错参数」，且仍能被识别为参数错误", () => {
