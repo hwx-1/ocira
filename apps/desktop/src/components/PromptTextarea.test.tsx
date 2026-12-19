@@ -19,7 +19,8 @@ describe("inline suggestion and draft separation", () => {
     expect(html).toContain("测试与类型检查");
     expect(html).toContain('aria-describedby="task-help ');
     expect(html).toContain('aria-label="描述任务"');
-    expect(html).toMatch(/<button type="button".+>Tab<\/button>/);
+    // Tab 提示徽章紧跟在预测文本后面（处于同一 data-prompt-prediction 容器内）
+    expect(html).toMatch(/data-prompt-prediction[\s\S]*测试与类型检查[\s\S]*<button type="button"[^>]*>Tab<\/button>/);
   });
   it("restores the original placeholder and hint when disabled or unrelated", () => {
     for (const html of [render("", true), render("我的草稿"), render("@"), render("/")]) {

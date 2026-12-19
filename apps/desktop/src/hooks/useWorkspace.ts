@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { AddPersonalModelInput, UpdatePersonalModelInput, ExpertConfig, LocalSkillView, LogicalModel, ModelPoolSnapshot, TaskModelChoice, TaskModelOption, WorktreeDiffResult } from "@myagent/protocol-sdk";
+import { simplifyTaskTitle, type AddPersonalModelInput, type UpdatePersonalModelInput, type ExpertConfig, type LocalSkillView, type LogicalModel, type ModelPoolSnapshot, type TaskModelChoice, type TaskModelOption, type WorktreeDiffResult } from "@myagent/protocol-sdk";
 import { t } from "../lib/i18n";
 import type { ManagedMemory, MemoryPatch } from "../lib/memory-manager";
 import { daemonRpc, type ConnectionState } from "../lib/daemon-rpc";
@@ -332,6 +332,10 @@ export function useWorkspace(enabled: boolean) {
           ? { ...t, modelName: String(ev.modelName), modelSource: ev.modelSource as TaskSummary["modelSource"] }
           : t));
       }
+      if (type === "task.renamed") {
+        const nextTitle = typeof ev.title === "string" ? ev.title.trim() || null : null;
+        setTasks((prev) => prev.map((t) => (t.id === taskId ? { ...t, title: nextTitle } : t)));
+      }
       if (type === "worktree.applied" || type === "worktree.discarded") {
         const worktreeState = type === "worktree.applied" ? "applied" : "discarded";
         setTasks((prev) => prev.map((t) => (t.id === taskId ? { ...t, worktreeState } : t)));
@@ -387,7 +391,7 @@ export function useWorkspace(enabled: boolean) {
       attachmentIds?: string[];
     }) => {
       const res = await daemonRpc.request<Pick<TaskSummary, "modelChoice" | "modelName" | "modelSource" | "isolation" | "extraRoots"> & {
-        taskId: string; status: string; workspacePath?: string; branch?: string
+        taskId: string; title?: string; status: string; workspacePath?: string; branch?: string
       }>(
         "task.start",
         {
@@ -408,6 +412,7 @@ export function useWorkspace(enabled: boolean) {
       const summary: TaskSummary = {
         id: res.taskId,
         prompt: params.prompt,
+        title: res.title ?? (simplifyTaskTitle(params.prompt) || null),
         workspacePath: res.workspacePath ?? params.workspace,
         extraRoots: res.extraRoots ?? params.extraRoots,
         status: res.status === "queued" ? "queued" : "running",

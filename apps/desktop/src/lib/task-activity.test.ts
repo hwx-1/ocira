@@ -79,3 +79,29 @@ test("returns the same object when nothing changed", () => {
   const second = run(first, [{ id: "t1", status: "completed" }], null);
   expect(second).toBe(first);
 });
+
+test("failed tasks become unread when finishing off-screen and clear on click", () => {
+  let state = run(emptyTaskUnreadState(), [{ id: "t1", status: "running" }]);
+  state = run(state, [{ id: "t1", status: "failed" }], null);
+  expect([...state.unread]).toEqual(["t1"]);
+  // 点击进入失败会话后红点立即消失
+  state = run(state, [{ id: "t1", status: "failed" }], "t1");
+  expect([...state.unread]).toEqual([]);
+});
+
+test("simplifyTaskTitle and displayTaskTitle distill verbose prompts into concise titles", async () => {
+  const { simplifyTaskTitle, displayTaskTitle } = await import("@myagent/protocol-sdk");
+  expect(
+    simplifyTaskTitle(
+      "本轮存在未完成节点（3 个）：核对现状与定位审批闸门代码、修复完全访问模式仍弹手动同意的问题、运行真实测试与静态检查验证修复。原因：AI_ToolExecutionError: Error executing tool fs_readFile"
+    )
+  ).toBe("核对现状与定位审批闸门代码");
+  expect(simplifyTaskTitle("请帮我查看一下 /Users/hhhwenxin/XORE/my-agent-platform/src/app.ts 的结构吧。")).toBe(
+    "查看一下 app.ts 的结构"
+  );
+  expect(simplifyTaskTitle("Please help me fix the login bug in auth.ts")).toBe("fix the login bug in auth.ts");
+  expect(displayTaskTitle({ title: "自定义标题", prompt: "很长的原始提示词" })).toBe("自定义标题");
+  expect(displayTaskTitle({ title: null, prompt: "你现在查看所有分支工作树，然后把所有修改进行合并提交推送到远端" })).toBe(
+    "查看所有分支工作树"
+  );
+});

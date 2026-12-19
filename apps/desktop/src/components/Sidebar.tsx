@@ -29,7 +29,7 @@ import {
   Users,
   X
 } from "lucide-react";
-import type { BotInfo } from "@myagent/protocol-sdk";
+import { displayTaskTitle, type BotInfo } from "@myagent/protocol-sdk";
 import type { ConnectionState } from "../lib/daemon-rpc";
 import { t, useI18n } from "../lib/i18n";
 import { baseName, relativeTime, type ApprovalItem, type ProjectInfo, type TaskSummary } from "../lib/workspace-types";
@@ -200,12 +200,12 @@ export function Sidebar(props: SidebarProps) {
       return <span className="h-1.5 w-1.5 rounded-full bg-amber" title="等待审批" />;
     }
     if (t.status === "running" || t.status === "queued") return <Loader2 size={12} className="animate-spin text-fg-faint" />;
-    if (t.status === "failed") return <span className="h-1.5 w-1.5 rounded-full bg-red" title="执行失败" />;
-    if (t.status === "cancelled") return <span className="h-1.5 w-1.5 rounded-full bg-fg-faint" title="已取消" />;
     if (t.status === "waiting_input") return <span className="h-1.5 w-1.5 rounded-full bg-amber" title="等待你的回答" />;
-    if (t.status === "interrupted") return <span className="h-1.5 w-1.5 rounded-full bg-fg-faint" title="已中断" />;
-    // 跑完时用户不在这个会话：蓝点提示有结果待查看（进入会话即清除）
+    // 任务在后台结束时提示未读圆点（失败红点 / 完成蓝点），用户点进会话后自动消失
     if (unreadTaskIds?.has(t.id)) {
+      if (t.status === "failed") {
+        return <span className="h-1.5 w-1.5 rounded-full bg-red" title={isEn ? "Execution failed" : "执行失败"} />;
+      }
       return <span className="h-1.5 w-1.5 rounded-full bg-blue" title={isEn ? "New result" : "有新结果"} />;
     }
     if (t.isolation === "worktree" && t.worktreeState === "active") {
@@ -476,7 +476,7 @@ export function Sidebar(props: SidebarProps) {
                       }
                     >
                       <span className="flex w-3 shrink-0 items-center justify-center">{renderStatus(task)}</span>
-                      <span className="min-w-0 flex-1 truncate">{task.prompt}</span>
+                      <span className="min-w-0 flex-1 truncate">{displayTaskTitle(task)}</span>
                       <span className="shrink-0 text-[11px] text-fg-faint group-hover:hidden">
                         {relativeTime(taskActivityTime(task))}
                       </span>

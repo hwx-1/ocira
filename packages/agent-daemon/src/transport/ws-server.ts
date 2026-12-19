@@ -31,6 +31,7 @@ import {
   TaskInputSchema,
   TaskInputKeySchema,
   formatTaskInputReply,
+  simplifyTaskTitle,
   type TaskInput,
   type TaskCheckReceipt,
   type AttachmentInfo,
@@ -1941,7 +1942,7 @@ export class DaemonControlHub {
     ].filter(Boolean).join("\n\n");
     const defaultTitle = isFirstRunKickoff
       ? "初始化向导"
-      : chatTextOf(firstUser?.content).trim().slice(0, 40) || attachmentTitle(attached) || "新对话";
+      : simplifyTaskTitle(chatTextOf(firstUser?.content)) || attachmentTitle(attached) || "新对话";
     const appended = daemonDb.appendChatTurn({
       sessionId,
       botId: bot?.id,
@@ -1955,7 +1956,7 @@ export class DaemonControlHub {
       }])
     });
     if ((existing?.title === "新对话" || existing?.title === "初始化向导") && lastText && !isFirstRunKickoff) {
-      daemonDb.renameChatSession(sessionId, lastText.slice(0, 40));
+      daemonDb.renameChatSession(sessionId, simplifyTaskTitle(lastText) || lastText.slice(0, 40));
     }
     historySync.poke();
     // Fast reconciliation is opt-in, local-only, and never repeats image data
@@ -5435,9 +5436,11 @@ export class DaemonControlHub {
             if (isolation === "worktree" && !requirePlanApproval) {
               worktree = createWorktree(workspace, taskId);
             }
+            const initialTitle = simplifyTaskTitle(prompt) || undefined;
             daemonDb.createTask({
               id: taskId,
               prompt,
+              title: initialTitle,
               status: "queued",
               workspacePath: workspace,
               extraRoots,
@@ -5472,7 +5475,7 @@ export class DaemonControlHub {
                 ? { round: 1, text: prompt } : undefined
             });
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: {
-              taskId, status, workspacePath: workspace, isolation, extraRoots, branch: worktree?.branch, modelChoice,
+              taskId, title: initialTitle, status, workspacePath: workspace, isolation, extraRoots, branch: worktree?.branch, modelChoice,
               modelName: modelSelection?.displayName, modelSource: modelSelection?.source
             } }));
           } else if (method === "task.followUp") {
@@ -5844,7 +5847,7 @@ export class DaemonControlHub {
             const claimMode = params.claimMode === "manual" ? "manual" : "auto";
             const expertId = params.expertId ? String(params.expertId) : undefined;
             daemonDb.createTask({
-              id: taskId, prompt, workspacePath: workspace, isolation, extraRoots, status: "queued", priority, claimMode, expertId,
+              id: taskId, prompt, title: simplifyTaskTitle(prompt) || undefined, workspacePath: workspace, isolation, extraRoots, status: "queued", priority, claimMode, expertId,
               ...(this.remotePairingIds.has(ws) ? { execution: { prompt, rawPrompt: prompt, attachmentIds: [], expertId, disableDocumentOutput: true } } : {})
             });
             this.broadcast({ type: "task.enqueued", taskId, prompt, priority, claimMode });

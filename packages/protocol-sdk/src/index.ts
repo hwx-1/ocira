@@ -23,4 +23,5 @@ export * from "./project-conversations.js";
 
 export * from "./editor-migration.js";
 export * from "./task-input.js";
+export * from "./task-title.js";
 export * from "./distributed-queue.js";

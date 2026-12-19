@@ -27,7 +27,7 @@ import {
   Undo2,
   X
 } from "lucide-react";
-import { DEFAULT_GENERAL_EXPERT_ID, type ExpertConfig } from "@myagent/protocol-sdk";
+import { DEFAULT_GENERAL_EXPERT_ID, displayTaskTitle, type ExpertConfig } from "@myagent/protocol-sdk";
 import { DocumentCards } from "./thread/DocumentCards";
 import { isImageAttachment, type AttachmentDisplay } from "../lib/document-attachments";
 import { useAttachmentPreviews, type AttachmentPreview } from "../lib/attachment-cache";
@@ -411,7 +411,7 @@ export function TaskThread(props: TaskThreadProps) {
     <div className="@container/thread flex min-h-0 min-w-0 flex-1 flex-col bg-surface">
       <header data-thread-header className="flex h-12 min-w-0 shrink-0 items-center gap-1 px-2 @min-[480px]/thread:gap-2 @min-[480px]/thread:px-4">
         <span className="min-w-0 truncate text-[13.5px] font-semibold text-fg" title={task.prompt}>
-          {task.prompt}
+          {displayTaskTitle(task)}
         </span>
         {(baseName(task.workspacePath) || task.modelName) && (
           <span className="hidden min-w-0 shrink truncate text-[11.5px] text-fg-faint @min-[680px]/thread:inline">

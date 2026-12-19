@@ -59,10 +59,8 @@ try {
   await trigger.getByText("自定义（无终端沙箱） · 全部询问", { exact: true }).waitFor();
   await trigger.focus();
   await page.keyboard.press("Enter");
-  await menu.getByText("任务可使用的项目目录", { exact: true }).waitFor();
   await menu.getByText("/Users/dev/projects/fitness-tracker", { exact: true }).waitFor();
-  assert.match(await menu.textContent(), /边界外新建文件需确认/);
-  assert.match(await menu.textContent(), /Linux.*Windows/);
+  assert.match(await menu.textContent(), /工作区内自动写入/);
   assert.equal(await fullMode.getAttribute("aria-pressed"), "false");
   await fullMode.click();
   await dialog.waitFor();

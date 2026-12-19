@@ -37,7 +37,7 @@ export function PromptTextarea({ fieldRef, prediction, value, onAccept, classNam
   };
 
   return (
-    <div className="grid min-w-0 flex-1 grid-cols-[minmax(0,1fr)_auto] items-start">
+    <div className="grid min-w-0 flex-1 items-start">
       <textarea
         {...props}
         ref={ref}
@@ -66,24 +66,41 @@ export function PromptTextarea({ fieldRef, prediction, value, onAccept, classNam
         }}
       />
       {prompt && (
-        <>
-          <div id={descriptionId} data-prompt-prediction
-            className="pointer-events-none col-start-1 row-start-1 min-w-0 select-none truncate py-0.5 pl-1 text-[13px] leading-[1.6] text-fg-muted">
-            <span aria-hidden><span className="invisible whitespace-pre">{value}</span><span className="whitespace-pre">{prompt.slice(value.length)}</span></span>
-            <span className="sr-only">{t("prediction.help", { prompt })}</span>
-          </div>
-          <div className="col-start-2 row-start-1 flex items-center gap-0.5 pl-1 text-fg-muted">
-            <button type="button" title={t("prediction.accept", { prompt })} aria-label={t("prediction.accept", { prompt })}
-              className="h-6 rounded-md bg-hover px-1.5 text-[11px] font-medium hover:bg-active hover:text-fg"
-              onMouseDown={event => event.preventDefault()} onClick={accept}>Tab</button>
-            {candidates.length > 1 && <button type="button" title={t("prediction.cycle")} aria-label={t("prediction.cycle")}
-              className="grid size-6 place-items-center rounded-md hover:bg-active hover:text-fg"
-              onMouseDown={event => event.preventDefault()}
-              onClick={() => setChoice({ turn, index: (index + 1) % candidates.length })}>
-              <RefreshCw size={12} aria-hidden />
-            </button>}
-          </div>
-        </>
+        <div
+          id={descriptionId}
+          data-prompt-prediction
+          className="pointer-events-none col-start-1 row-start-1 flex min-w-0 max-w-full items-center gap-1.5 overflow-hidden select-none py-0.5 pl-1 text-[13px] leading-[1.6] text-fg-muted"
+        >
+          <span aria-hidden className="min-w-0 truncate">
+            <span className="invisible whitespace-pre">{value}</span>
+            <span className="whitespace-pre">{prompt.slice(value.length)}</span>
+          </span>
+          <span className="sr-only">{t("prediction.help", { prompt })}</span>
+          <span className="pointer-events-auto inline-flex shrink-0 items-center gap-0.5">
+            <button
+              type="button"
+              title={t("prediction.accept", { prompt })}
+              aria-label={t("prediction.accept", { prompt })}
+              className="inline-flex h-5 items-center rounded border border-line/80 bg-hover/90 px-1.5 text-[10.5px] font-medium leading-none text-fg-muted hover:bg-active hover:text-fg"
+              onMouseDown={(event) => event.preventDefault()}
+              onClick={accept}
+            >
+              Tab
+            </button>
+            {candidates.length > 1 && (
+              <button
+                type="button"
+                title={t("prediction.cycle")}
+                aria-label={t("prediction.cycle")}
+                className="inline-flex size-5 items-center justify-center rounded text-fg-faint hover:bg-active hover:text-fg"
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={() => setChoice({ turn, index: (index + 1) % candidates.length })}
+              >
+                <RefreshCw size={11} aria-hidden />
+              </button>
+            )}
+          </span>
+        </div>
       )}
     </div>
   );

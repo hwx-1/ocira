@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { ApprovalPolicy, SandboxMode } from "@myagent/protocol-sdk";
-import { Check, ChevronDown, Settings2, ShieldAlert, ShieldCheck } from "lucide-react";
+import { Check, ChevronDown, Folder, Settings2, ShieldAlert, ShieldCheck } from "lucide-react";
 import { Popover } from "radix-ui";
 import { useI18n } from "../lib/i18n";
 
@@ -64,15 +64,19 @@ export function ExecutionPermissions({ mode, approval, ready, disabled, roots, f
               keepFocus.current = false;
             }
           }}
-          className="oc-dialog-surface z-[80] w-80 max-w-[calc(100vw-16px)] max-h-[var(--radix-popover-content-available-height)] overflow-y-auto p-2">
-          <div className="px-2 pt-1 pb-2">
-            <h3 className="m-0 text-[13px] font-semibold text-fg">{t("composer.permissionTitle")}</h3>
-            <p className="m-0 mt-0.5 text-[11px] leading-relaxed text-fg-muted">{t("composer.permissionHint")}</p>
-            {customShell && <p className="m-0 mt-1 text-[11px] leading-relaxed text-amber">
-              {t("composer.permission.customShellHint", { policy })}
-            </p>}
+          className="oc-dialog-surface z-[80] w-72 max-w-[calc(100vw-16px)] max-h-[var(--radix-popover-content-available-height)] overflow-y-auto p-1.5">
+          <div className="flex items-center justify-between gap-2 px-2 pt-1 pb-1.5">
+            <h3 className="m-0 text-[12.5px] font-semibold text-fg">{t("composer.permissionTitle")}</h3>
+            <span className="text-[10.5px] text-fg-faint" title={t("composer.permissionHint")}>
+              {t("composer.permissionGlobalTag")}
+            </span>
           </div>
-          <div role="group" aria-label={t("general.mode")}>
+          {customShell && (
+            <p className="m-0 px-2 pb-1.5 text-[11px] leading-snug text-amber">
+              {t("composer.permission.customShellHint", { policy })}
+            </p>
+          )}
+          <div role="group" aria-label={t("general.mode")} className="flex flex-col gap-0.5">
             {permissionPresets.map(([value, key]) => (
               <button type="button" key={value} disabled={disabled} aria-pressed={selected === value}
                 onClick={() => go(() => onChange(value))}
@@ -80,8 +84,8 @@ export function ExecutionPermissions({ mode, approval, ready, disabled, roots, f
                 {value === "full-access" ? <ShieldAlert className="mt-0.5 shrink-0 text-amber" size={14} aria-hidden />
                   : <ShieldCheck className="mt-0.5 shrink-0 text-fg-muted" size={14} aria-hidden />}
                 <span className="min-w-0 flex-1">
-                  <span className="block text-[12.5px] font-medium">{t(`general.permission.${key}`)}</span>
-                  <span className="block text-[11px] leading-relaxed text-fg-muted">
+                  <span className="block text-[12.5px] font-medium leading-tight">{t(`general.permission.${key}`)}</span>
+                  <span className="mt-0.5 block text-[11px] leading-snug text-fg-muted">
                     {value === "full-access" && selected === value && canResumeWithFullAccess
                       ? t("composer.permission.resumePending") : t(`composer.permission.${key}Desc`)}
                   </span>
@@ -90,20 +94,27 @@ export function ExecutionPermissions({ mode, approval, ready, disabled, roots, f
               </button>
             ))}
           </div>
-          <div className="px-2 pt-2 pb-1">
-            <div className="text-[11px] font-medium text-fg">{t("composer.permission.fileScope")}</div>
-            {roots.length ? <ul className="m-0 mt-0.5 max-h-20 list-none overflow-y-auto p-0 text-[11px] leading-relaxed text-fg-muted">
-              {roots.map(path => <li key={path} className="break-all" dir="auto">{path}</li>)}
-            </ul> : <p className="m-0 text-[11px] text-fg-muted">{t(followUp ? "composer.permission.noActiveRoot" : "composer.permission.noRoot")}</p>}
-            <p className="m-0 mt-1 text-[11px] leading-relaxed text-fg-muted">{t("composer.permission.platformLimits")}</p>
+          <div className="mt-1.5 border-t border-line/60 pt-1.5">
+            <div
+              className="flex min-w-0 items-center gap-1.5 px-2 py-1 text-[11px] text-fg-muted"
+              title={roots.length ? roots.join("\n") : t(followUp ? "composer.permission.noActiveRoot" : "composer.permission.noRoot")}
+            >
+              <Folder size={12} className="shrink-0 text-fg-faint" aria-hidden />
+              <span className="min-w-0 flex-1 truncate" dir="auto">
+                {roots.length
+                  ? roots[0]
+                  : t(followUp ? "composer.permission.noActiveRoot" : "composer.permission.noRoot")}
+              </span>
+              {roots.length > 1 && <span className="shrink-0 text-[10.5px] text-fg-faint">+{roots.length - 1}</span>}
+            </div>
+            <button type="button" onClick={() => go(onOpenApprovalSettings)}
+              aria-label={t("composer.permission.editApproval", { policy })}
+              className="flex w-full min-w-0 items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[12px] text-fg hover:bg-hover">
+              <Settings2 size={13.5} className="shrink-0 text-fg-muted" aria-hidden />
+              <span className="flex-1 text-fg-muted">{t("configuration.policy")}</span>
+              <span className="truncate font-medium">{policy}</span>
+            </button>
           </div>
-          <button type="button" onClick={() => go(onOpenApprovalSettings)}
-            aria-label={t("composer.permission.editApproval", { policy })}
-            className="mt-1 flex w-full min-w-0 items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[12px] text-fg hover:bg-hover">
-            <Settings2 size={14} className="shrink-0 text-fg-muted" aria-hidden />
-            <span className="flex-1">{t("configuration.policy")}</span>
-            <span className="font-medium">{policy}</span>
-          </button>
         </Popover.Content>
       </Popover.Portal>
     </Popover.Root>
