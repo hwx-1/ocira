@@ -1,7 +1,5 @@
-import { spawnSync } from "node:child_process";
-import os from "node:os";
 import path from "node:path";
-import { buildChildEnv } from "../sandbox/pty-runner.js";
+import { runConfiguredCommand } from "../sandbox/configured-command.js";
 import { engineSettings } from "./settings.js";
 
 /**
@@ -23,7 +21,7 @@ export interface ProjectEnvResult {
 const MAX_OUTPUT_CHARS = 4000;
 
 export function runProjectEnv(cwd: string, projectRoot = cwd): ProjectEnvResult {
-  const projects = engineSettings.get().environment.projects;
+  const { sandbox, environment: { projects } } = engineSettings.get();
   const project = path.resolve(projectRoot);
   const match = Object.keys(projects)
     .map((key) => path.resolve(key))
@@ -35,20 +33,11 @@ export function runProjectEnv(cwd: string, projectRoot = cwd): ProjectEnvResult 
   const command = config.setup.trim();
   if (!command) return { ok: true, projectPath: match, output: "" };
 
-  const file = os.platform() === "win32" ? "powershell.exe" : process.env.SHELL || "/bin/zsh";
-  const args = os.platform() === "win32" ? ["-Command", command] : ["-lc", command];
-  const res = spawnSync(file, args, {
-    cwd: path.resolve(cwd),
-    env: buildChildEnv(),
-    timeout: config.timeoutMs,
-    encoding: "utf8",
-    maxBuffer: 8 * 1024 * 1024
-  });
-  const output = `${res.stdout ?? ""}${res.stderr ?? ""}`.trim().slice(-MAX_OUTPUT_CHARS);
-  if (res.error || res.status !== 0) {
-    const reason = res.error ? String((res.error as Error).message ?? res.error) : `退出码 ${res.status}`;
-    console.error(`[Env] 项目初始化脚本失败（${match}）: ${reason}`);
-    return { ok: false, projectPath: match, output, reason };
+  const result = runConfiguredCommand(sandbox, path.resolve(cwd), command, config.timeoutMs);
+  const output = result.output.slice(-MAX_OUTPUT_CHARS);
+  if (!result.ok) {
+    console.error(`[Env] 项目初始化脚本失败（${match}）: ${result.reason}`);
+    return { ok: false, projectPath: match, output, reason: result.reason };
   }
   return { ok: true, projectPath: match, output };
 }

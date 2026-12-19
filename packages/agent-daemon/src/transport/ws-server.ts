@@ -210,6 +210,7 @@ import { transcribeAudio, voiceChannelStatus } from "../system/voice.js";
 import { runHooks } from "../system/hooks.js";
 import { runProjectEnv } from "../system/project-env.js";
 import { decideApproval, fullAccessAutoApproval } from "../sandbox/policy.js";
+import { sameTerminalProfile } from "../sandbox/terminal-isolation.js";
 import {
   captureRemoteScreenFrameAsync,
   createComputerUseTools,
@@ -2622,6 +2623,7 @@ export class DaemonControlHub {
           const current = daemonDb.getTask(params.taskId);
           if (this.activeTasks.get(params.taskId) !== reviewAttempt || !this.isDesktopAttempt(current, signal, !localOnly)
               || botRequiresManualApproval(current)) return false;
+          if (localOrigin === "shell" && !sameTerminalProfile(reviewSettings.sandbox, engineSettings.get().sandbox)) return false;
           const next = decideApproval(request);
           return next.decision === "allow" && next.policy === "local-auto";
         };

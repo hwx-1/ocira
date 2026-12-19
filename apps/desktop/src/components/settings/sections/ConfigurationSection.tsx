@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { FileText, RefreshCw } from "lucide-react";
-import type { ApprovalPolicy, ModelPoolSnapshot } from "@myagent/protocol-sdk";
+import { effectiveApprovalPolicy, type ApprovalPolicy, type ModelPoolSnapshot } from "@myagent/protocol-sdk";
 import { daemonRpc } from "../../../lib/daemon-rpc";
 import { t, useI18n } from "../../../lib/i18n";
 import { activePermissionPreset, approvalLabelKey } from "../../../lib/permission-presets";

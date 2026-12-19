@@ -201,21 +201,25 @@ export function wrapCommandInOsSandbox(params: WrapOsSandboxParams): SandboxedSp
   }
 
   if (platform === "win32") {
-    return wrapWithWindowsSandbox(params.command, {
-      workspaceRoot: params.workspaceRoot,
-      extraRoots: params.extraRoots,
-      extraWritableRoots,
-      mode,
-      allowNetwork: effectiveAllowNetwork,
-      networkMode,
-      managedProxyUrl: params.managedProxyUrl,
-      protectedRoots,
-      protectGitDir,
-      denySensitiveReads,
-      excludeTmpdirEnvVar,
-      backend: windowsBackend,
-      helperCacheDir: daemonConfig.homeDir
-    });
+    try {
+      return wrapWithWindowsSandbox(params.command, {
+        workspaceRoot: params.workspaceRoot,
+        extraRoots: params.extraRoots,
+        extraWritableRoots,
+        mode,
+        allowNetwork: effectiveAllowNetwork,
+        networkMode,
+        managedProxyUrl: params.managedProxyUrl,
+        protectedRoots,
+        protectGitDir,
+        denySensitiveReads,
+        excludeTmpdirEnvVar,
+        backend: windowsBackend,
+        helperCacheDir: daemonConfig.homeDir
+      });
+    } catch {
+      return null;
+    }
   }
 
   return null;

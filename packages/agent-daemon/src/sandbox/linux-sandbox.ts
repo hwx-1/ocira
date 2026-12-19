@@ -6,6 +6,7 @@ import type { SandboxMode } from "../config.js";
 import type { SandboxedSpawn } from "./seatbelt.js";
 import { buildSandboxEnv } from "./env-policy.js";
 import { openSeccompBpfFd, resolveSeccompArch } from "./linux-seccomp.js";
+import { PROJECT_CONTROL_PATHS } from "./project-control-paths.js";
 import { collectProtectedSubpaths, isPathInside, realpathOrResolve } from "./protected-subpaths.js";
 
 const BWRAP = "/usr/bin/bwrap";
@@ -74,7 +75,11 @@ export function linuxSandboxArgs(options: LinuxOptions, command: readonly string
     );
     const protectedRoots = (options.protectedRoots ?? []).map((root) => realpathOrResolve(root));
     const uniqueRoots = [...new Set(roots)];
+    const metadata = uniqueRoots.flatMap((root) => PROJECT_CONTROL_PATHS.map((leaf) => path.join(root, leaf)));
     for (const dir of uniqueRoots) {
+      if (metadata.some((entry) => isPathInside(entry, dir))) {
+        throw new Error("不能把受保护项目元数据作为终端根目录");
+      }
       const blocked = ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/proc", "/dev", "/run", "/sys", "/etc", "/tmp/ocira-home", ...protectedRoots];
       if (!fs.statSync(dir).isDirectory() || ["/", "/home", "/tmp", "/var", "/var/tmp", "/opt", "/mnt", "/media", "/root"].includes(dir)
         || blocked.some((p) => isPathInside(p, dir) || isPathInside(dir, p))) {
@@ -82,20 +87,34 @@ export function linuxSandboxArgs(options: LinuxOptions, command: readonly string
       }
       args.push(options.mode === "read-only" ? "--ro-bind" : "--bind", dir, dir);
     }
-
-    // 对标 Codex bwrap：在 workspace-write 下把 .git / .myagent / .ocira / .codex / .agents 覆写挂载为只读
+    // 对标 Codex bwrap：在 workspace-write 下把 .git / .myagent / .ocira / .codex / .agents 覆写挂载为只读，并拒绝符号链接伪造
     if (options.mode === "workspace-write") {
+      const roMounted = new Set<string>();
+      for (const dir of uniqueRoots) {
+        for (const leaf of PROJECT_CONTROL_PATHS) {
+          const entry = path.join(dir, leaf);
+          const stat = fs.lstatSync(entry, { throwIfNoEntry: false });
+          if (!stat) continue;
+          if (stat.isSymbolicLink() || !(stat.isDirectory() || stat.isFile())) {
+            throw new Error("工作区保护元数据必须为普通文件或目录");
+          }
+          if (!roMounted.has(entry)) {
+            roMounted.add(entry);
+            args.push("--ro-bind", entry, entry);
+          }
+        }
+      }
       const protectedInfo = collectProtectedSubpaths({
         writableRoots: uniqueRoots,
         protectGitDir: options.protectGitDir
       });
       for (const subpath of protectedInfo.existingPaths) {
-        if (uniqueRoots.some((root) => isPathInside(root, subpath) && subpath !== root)) {
+        if (!roMounted.has(subpath) && uniqueRoots.some((root) => isPathInside(root, subpath) && subpath !== root)) {
+          roMounted.add(subpath);
           args.push("--ro-bind", subpath, subpath);
         }
       }
     }
-
     args.push("--chdir", roots[0]);
   }
   return [...args, "--", ...command];

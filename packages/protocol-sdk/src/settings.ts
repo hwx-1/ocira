@@ -222,6 +222,9 @@ export type SandboxMode = z.infer<typeof SandboxModeSchema>;
 export type SandboxNetworkMode = z.infer<typeof SandboxNetworkModeSchema>;
 export type WindowsSandboxBackend = z.infer<typeof WindowsSandboxBackendSchema>;
 export type ApprovalPolicy = z.infer<typeof ApprovalPolicySchema>;
+
+/** Full access is the trusted-local preset, not a blanket approval of guarded
+ * capabilities. Keep persisted legacy values intact; resolve once per use. */
 export type Speed = z.infer<typeof SpeedSchema>;
 export type PersonalityTone = z.infer<typeof PersonalityToneSchema>;
 export type BrowserSearchEngine = z.infer<typeof BrowserSearchEngineSchema>;
@@ -262,10 +265,17 @@ export function deepMerge<T>(base: T, overrides: unknown): T {
 }
 
 /** 旧版可能只写入沙箱档位，或保留上一个档位的审批策略。只转换生效值，保留磁盘原值。 */
-export function effectiveApprovalPolicy({ sandbox, approval }: Pick<EngineSettings, "sandbox" | "approval">): ApprovalPolicy {
-  return sandbox.mode === "full-access" && (approval.policy === "by-risk" || approval.policy === "workspace-auto")
+export function effectiveApprovalPolicy(settings: Pick<EngineSettings, "sandbox" | "approval">): ApprovalPolicy;
+export function effectiveApprovalPolicy(mode: SandboxMode, configured: ApprovalPolicy): ApprovalPolicy;
+export function effectiveApprovalPolicy(
+  first: Pick<EngineSettings, "sandbox" | "approval"> | SandboxMode,
+  second?: ApprovalPolicy
+): ApprovalPolicy {
+  const mode = typeof first === "string" ? first : first.sandbox.mode;
+  const configured = typeof first === "string" ? second! : first.approval.policy;
+  return mode === "full-access" && (configured === "by-risk" || configured === "workspace-auto")
     ? "local-auto"
-    : approval.policy;
+    : configured;
 }
 
 /** 有效设置 = 默认值 + overrides，校验后统一解析权限预设。 */

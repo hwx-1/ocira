@@ -7,7 +7,6 @@ const { spawnSync, getSettings } = vi.hoisted(() => ({
 }));
 vi.mock("node:child_process", () => ({ spawnSync }));
 vi.mock("./settings.js", () => ({ engineSettings: { get: getSettings } }));
-vi.mock("../sandbox/pty-runner.js", () => ({ buildChildEnv: () => ({}) }));
 import { runProjectEnv } from "./project-env.js";
 
 const root = path.resolve("registered");
@@ -18,6 +17,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   spawnSync.mockReturnValue({ stdout: "ready", stderr: "", status: 0 });
   getSettings.mockReturnValue({
+    sandbox: { mode: "full-access", allowNetwork: true },
     environment: { projects: {
       [root]: { setup: "root setup", timeoutMs: 5000 },
       [nested]: { setup: "frontend setup", timeoutMs: 7000 }

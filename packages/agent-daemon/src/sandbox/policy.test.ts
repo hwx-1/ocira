@@ -87,14 +87,14 @@ describe("decideApproval", () => {
     const command = { actionType: "pty.execCommand", command: "pnpm test", localOrigin: "shell" as const };
     const write = { actionType: "fs.writeFile", filePath: "src/index.ts", localOrigin: "file" as const };
     try {
-      for (const policy of ["by-risk", "workspace-auto"] as const) {
+      for (const policy of ["by-risk", "workspace-auto", "never"] as const) {
         fs.writeFileSync(file, JSON.stringify({ sandbox: { mode: "full-access" }, approval: { policy } }));
         const store = new EngineSettingsStore(file);
         vi.spyOn(engineSettings, "get").mockReturnValue(store.get());
         expect(fullAccessAutoApproval(store.get()), policy).toBe(true);
         expect(decideApproval(command), policy).toMatchObject({ decision: "allow", policy: "local-auto" });
         expect(decideApproval(write), policy).toMatchObject({ decision: "allow", policy: "local-auto" });
-        expect(decideApproval({ ...command, localOrigin: undefined }).decision).toBe("ask");
+        expect(decideApproval({ ...command, localOrigin: undefined }).decision).toBe(policy === "never" ? "deny" : "ask");
         vi.restoreAllMocks();
       }
       fs.writeFileSync(file, JSON.stringify({ sandbox: { mode: "full-access" }, approval: { policy: "always" } }));
@@ -158,6 +158,25 @@ describe("decideApproval", () => {
     expect(decideApproval({ ...file, externalOutput: true }).decision).toBe("allow");
     expect(decideApproval({ ...file, externalOutput: true, requireHuman: true }).decision).toBe("ask");
   });
+
+  it.each(["workspace-write", "full-access"] as const)(
+    "makes Never ask non-interactive without granting extra capabilities in %s",
+    mode => {
+      vi.spyOn(engineSettings, "get").mockReturnValue(resolveEngineSettings({
+        sandbox: { mode }, approval: { policy: "never" }
+      }));
+      expect(decideApproval({ actionType: "pty.execCommand", command: "git status" }).decision).toBe("allow");
+      expect(decideApproval({ actionType: "pty.execCommand", command: "pnpm test" }).decision).toBe("deny");
+      expect(decideApproval({ actionType: "mcp.tool" }).decision).toBe("deny");
+      expect(decideApproval({ actionType: "terminal.input" }).decision).toBe("deny");
+      expect(decideApproval({ actionType: "computer.click" }).decision).toBe("ask");
+      expect(decideApproval({ actionType: "plan.review" }).decision).toBe("ask");
+      expect(decideApproval({ actionType: "fs.writeFile", externalOutput: true }).decision).toBe("deny");
+      const localOutput = decideApproval({ actionType: "fs.writeFile", localOrigin: "file", externalOutput: true });
+      expect(localOutput.decision).toBe(mode === "full-access" ? "allow" : "deny");
+      if (mode === "full-access") expect(localOutput).toMatchObject({ policy: "local-auto" });
+    }
+  );
 
   it.each(["always", "by-risk", "local-auto", "never"] as const)("hard-denies read-only writes before the %s policy", policy => {
     vi.spyOn(engineSettings, "get").mockReturnValue(EngineSettingsSchema.parse({

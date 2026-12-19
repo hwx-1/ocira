@@ -9,13 +9,15 @@ Ocira 的权限设计参考 [Codex 的权限分层](https://learn.chatgpt.com/do
 
 ## 预设与现有配置
 
-对话输入框和设置页共用同一套预设。选择「完全访问」会保存 `sandbox.mode = full-access`；该档位本身就是免逐项确认（对齐 Codex 的完全访问），引擎会在 `packages/agent-daemon/src/sandbox/policy.ts` 的 `effectiveApprovalPolicy` 里集中判定，不要求审批策略也恰好是 `local-auto`。因此旧版本保存过的「完全访问 + 按风险 / 从不询问」会自动按完全访问生效，不必重新选择。唯一例外是用户显式选择了「全部询问」（`always`），或者强制人工边界（见下）。此设置为引擎全局设置；无终端沙箱时，命令可能在系统账户权限内访问外部文件和网络。
+对话输入框和设置页共用同一套预设。选择「完全访问」会保存 `sandbox.mode = full-access`；该档位本身就是免逐项确认（对齐 Codex 的完全访问），桌面和引擎共用 `packages/protocol-sdk/src/settings.ts` 的 `effectiveApprovalPolicy` 判定，不要求审批策略也恰好是 `local-auto`。因此旧版本保存过的「完全访问 + 按风险 / 工作区自动 / 从不询问」会自动按完全访问生效，不必重新选择。唯一例外是用户显式选择了「全部询问」（`always`），或者强制人工边界（见下）。此设置为引擎全局设置；无终端沙箱时，命令可能在系统账户权限内访问外部文件和网络。
 
-设置页可单独更改审批策略；显式选择「工作区可写」会保存 `workspace-write + workspace-auto`，内置工作区文件操作自动执行；实际具备隔离的命令可享受此免审，包括 Linux 前后台作业。Linux 隔离测试失败时拒绝启动；Windows 不具备等效隔离，仍须人工审批。切到只读会撤销预设免审，保留高级规则。`local-auto` 只在完全访问生效，`workspace-auto` 只在工作区可写生效；仅凭导入、编辑文件或热重载不会在其他档位变成免审。
+设置页可单独更改审批策略；显式选择「工作区可写」会保存 `workspace-write + workspace-auto`，内置工作区文件操作自动执行；实际具备隔离的命令可享受此免审，包括 Linux 前后台作业。所选档位的系统隔离不可用时直接拒绝终端命令，不用人工审批替代。Windows 可由宿主显式配置官方 Codex Windows 隔离运行时；未配置时仅内置文件工具正常使用，受限终端不会启动。切到只读会撤销预设免审，保留高级规则。`local-auto` 只在完全访问生效，`workspace-auto` 只在工作区可写生效；仅凭导入、编辑文件或热重载不会在其他档位变成免审。
 
 ## 审批顺序
 
 工作区或任务的硬限制先于审批；电脑操控、计划审阅、交互终端完成等强制人工确认。其余才由审批策略决定。完全访问下，宿主确认来源（本机桌面会话）的内置工具——`fs.readFile` / `fs.editFile` / `fs.writeFile` / 命令执行——免逐项确认，并照常记入审计；不再弹出人工同意。向外部 worker 终端注入指令（`terminal.input`）、插件 MCP 工具与插件能力请求没有可核验的本机来源，仍按风险判定；不扩大不可信自动事件（远端下发、群聊/自动任务、标为不可信来源的任务）的授权。其余动作按风险处理。按风险模式下，复杂或不明确的 shell 语法会询问，多个简单命令须逐段达到免审条件。可写路径例外针对实际项目相对路径，不以模型输入的路径别名为准。MCP 服务的只读标记只是其声明，不能替代 OS 隔离；同时声明破坏性的工具不按只读处理。
+
+「从不询问」不授予额外权限：已授权的操作照常执行，原本需要工具审批的操作直接拒绝，不弹出审批卡，也不会交给 Guardian。计划、电脑操控、外部会话的强制确认仍是独立的产品边界。旧设置里的 `never` 现在按此语义执行；不改写设置文件。「完全访问」中的可信本机操作仍按该预设免审。参考 [Codex 审批与沙箱](https://learn.chatgpt.com/docs/agent-approvals-security) 与 [Craft Anything 的 Codex 适配说明](https://github.com/storytold/craft-anything/blob/main/docs/codex.md)。
 
 ## 处理一个越界的临时验证文件
 
@@ -26,7 +28,13 @@ Ocira 的权限设计参考 [Codex 的权限分层](https://learn.chatgpt.com/do
 
 ## 平台边界
 
-macOS 使用 Seatbelt，Linux 使用系统 `/usr/bin/bwrap`，Windows 支持原生受限 Token + 低完整性级别 + Job Object（断网启用无网络能力位 AppContainer）或 WSL2 + bwrap 双后端（设置项 `sandbox.windowsBackend`）。三端在 `read-only` 与 `workspace-write` 档位下均统一经探针验证后启用隔离，并在 `workspace-write` 下默认将 `.git`（含 worktree `gitdir`）、`.myagent`、`.ocira`、`.codex`、`.agents` 保护为只读（对标 Codex）。Linux 挂载授权项目、系统运行时和独立临时目录，不挂载用户家目录；关闭联网时必须成功创建独立网络命名空间，不会回退。后台作业可查询日志或终止；引擎关闭会终止 Linux 沙箱作业，不承诺跨引擎重启继续运行。Windows 原生与 WSL2 后端在真实 Windows 宿主运行探针通过后才宣称隔离；探针未通过或缺少对应环境时 fail-closed，仍须人工审批。工作区文件工具的路径检查和人工审批仍独立执行。没有合适环境时，不应把未验证的原生边界标成通过。
+macOS 使用 Seatbelt；Linux 使用系统 `/usr/bin/bwrap`（支持 Seccomp-BPF 过滤与独立网络命名空间）；Windows 支持官方 `codex sandbox windows` 原生运行时（`OCIRA_WINDOWS_CODEX_EXE` + `OCIRA_WINDOWS_CODEX_SHA256`）以及原生受限 Token + 低完整性级别 + Job Object / WSL2 后端。只读和工作区可写都为内置终端的前台与后台作业启用系统沙箱，与审批策略无关，并在 `workspace-write` 下将 `.git`（含 worktree `gitdir`）、`.myagent`、`.ocira`、`.codex`、`.agents` 保护为只读。
+
+「只读」在 Linux 以只读方式挂载工作区，私有临时目录仍可写；工作区可写只授予项目根目录及沙箱临时空间写入能力。Linux 不挂载用户家目录，使用系统 PATH；关闭联网时必须成功创建独立网络命名空间（受限联网可通过本地回环过滤代理控制域名白名单）。缺少隔离时不启动、不静默降级。等待审批时若档位或联网配置变化，此次命令必须重新发起；审批策略变化仅允许已重新授权且沙箱不变的本机操作继续。完全访问仍是显式的无沙箱档位。前台终端、后台作业、用户配置的项目初始化脚本和任务钩子共用同一启动边界。
+
+### Windows 官方运行时与原生验收
+
+受限命令在配置官方 `codex sandbox windows` 时，必须在启动时由可信宿主提供 `OCIRA_WINDOWS_CODEX_EXE`（官方发行物中的绝对 exe 路径）和 `OCIRA_WINDOWS_CODEX_SHA256`（64 位十六进制 SHA-256），不自动下载、不从 PATH 探测、不读取个人 Codex 配置或凭据。原生验收工作流（`.github/workflows/verify-native-sandboxes.yml`）覆盖 Linux（含 `OCIRA_REQUIRE_LINUX_NETWORK_NAMESPACE=1`）与手动触发的 Windows 原生 runner（`OCIRA_REQUIRE_WINDOWS_SANDBOX=1`）。
 
 「设置 → 构成 → Codex Guardian 审阅」默认关闭。使用固定提交的 Codex 开源 Guardian 模板和策略（Apache-2.0，来源见 third_party/codex-guardian），启用后的首次审阅从官方公开地址获取并校验 SHA-256，不打包策略全文，不移植 Rust 审阅运行时。先支持普通本机桌面对话的新建小型文档：仅调用本轮已选定的官方端点，不跨端点回退；发送本轮原始用户请求与拟写入补丁，不附带附件或整段历史。开关默认关闭，旧本地规则配置不会升级为联网审阅。拒绝、超时和无效输出不运行操作。
 

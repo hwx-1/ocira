@@ -1,11 +1,17 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { EngineSettingsSchema } from "@myagent/protocol-sdk";
 import { engineSettings } from "../system/settings.js";
 import { PtySandboxRunner } from "./pty-runner.js";
 import type { ApprovalDecision } from "./approvals.js";
+import { isLinuxSandboxAvailable } from "./linux-sandbox.js";
+import * as isolation from "./terminal-isolation.js";
 import type { BackgroundJobManager } from "./background-jobs.js";
 
 describe("PTY approval cancellation", () => {
+  const fullAccess = () => EngineSettingsSchema.parse({ sandbox: { mode: "full-access" } });
+  beforeEach(() => { vi.spyOn(engineSettings, "get").mockImplementation(fullAccess); });
+  afterEach(() => { vi.restoreAllMocks(); });
+
   it.each([true, false])("does not start a pending command after cancellation (background=%s)", async (background) => {
     const controller = new AbortController();
     let approve!: (decision: ApprovalDecision) => void;
@@ -34,6 +40,7 @@ it("rejects detached jobs before approval when running as a temporary child", as
 it.skipIf(process.platform === "win32")("signals the foreground command and only reports cancellation after exit", async () => {
   const signal = new AbortController();
   vi.stubEnv("SHELL", "/bin/sh");
+  const settings = vi.spyOn(engineSettings, "get").mockReturnValue(EngineSettingsSchema.parse({ sandbox: { mode: "full-access" } }));
   try {
     const runner = new PtySandboxRunner((_task, output) => {
       if (output.includes("fixture-ready")) signal.abort();
@@ -43,6 +50,7 @@ it.skipIf(process.platform === "win32")("signals the foreground command and only
     expect(result).toMatchObject({ exitCode: -1, output: expect.stringContaining("[Cancelled]") });
   } finally {
     vi.unstubAllEnvs();
+    settings.mockRestore();
   }
 }, 10_000);
 
@@ -61,23 +69,44 @@ it("fails closed when a launch approved as confined no longer has a workspace sa
   }
 });
 
-it.skipIf(process.platform === "linux")("never runs an unconfined workspace background process from automatic approval alone", async () => {
-  const settings = vi.spyOn(engineSettings, "get").mockReturnValue(EngineSettingsSchema.parse({
-    sandbox: { mode: "workspace-write" }, approval: { policy: "workspace-auto" }
+it.each(["read-only", "workspace-write"] as const)("fails closed before approval and at launch in %s", async mode => {
+  const get = vi.spyOn(engineSettings, "get").mockReturnValue(EngineSettingsSchema.parse({
+    sandbox: { mode }, approval: { policy: "always" }
+  }));
+  const backend = vi.spyOn(isolation, "terminalIsolation").mockReturnValue("unavailable");
+  try {
+    const approval = vi.fn(async (): Promise<ApprovalDecision> => ({ approved: true, humanReviewed: true }));
+    const start = vi.fn();
+    const emit = vi.fn();
+    const runner = new PtySandboxRunner(emit, approval);
+    const tool = runner.createExecTool(".", "fixture", { start } as unknown as BackgroundJobManager);
+    for (const background of [false, true]) {
+      expect(await tool.execute!({ command: "echo fixture", reason: "check", background }, { toolCallId: "cmd", messages: [] }))
+        .toMatchObject({ status: "rejected", output: expect.stringContaining("系统终端沙箱") });
+    }
+    const direct = await runner.runCommand(process.cwd(), "fixture", "echo fixture");
+    expect(direct).toMatchObject({ exitCode: -1, output: expect.stringContaining("系统终端沙箱") });
+    expect(approval).not.toHaveBeenCalled();
+    expect(start).not.toHaveBeenCalled();
+    expect(emit).not.toHaveBeenCalled();
+  } finally { backend.mockRestore(); get.mockRestore(); }
+});
+
+it("does not use an approval obtained before a sandbox or network change", async () => {
+  const get = vi.spyOn(engineSettings, "get").mockReturnValue(EngineSettingsSchema.parse({
+    sandbox: { mode: "full-access", allowNetwork: false }
   }));
   try {
-    const create = vi.fn(() => ({ jobId: "fixture", pid: 42 }));
-    const approval = vi.fn(async (): Promise<ApprovalDecision> => ({ approved: true }));
-    const runner = new PtySandboxRunner(() => undefined, approval);
-    const tool = runner.createExecTool(".", "fixture", { start: create } as unknown as BackgroundJobManager);
-    const args = { command: "echo fixture", reason: "check", background: true };
-    const context = { toolCallId: "cmd", messages: [] };
-    expect(await tool.execute!(args, context)).toMatchObject({ status: "rejected" });
-    expect(create).not.toHaveBeenCalled();
-    approval.mockResolvedValueOnce({ approved: true, humanReviewed: true });
-    expect(await tool.execute!(args, context)).toMatchObject({ status: "running", jobId: "fixture" });
-    expect(create).toHaveBeenCalledOnce();
-  } finally { settings.mockRestore(); }
+    const runner = new PtySandboxRunner(() => undefined, async () => {
+      get.mockReturnValue(EngineSettingsSchema.parse({ sandbox: { mode: "full-access", allowNetwork: true } }));
+      return { approved: true, humanReviewed: true };
+    });
+    const launch = vi.spyOn(runner, "runCommand");
+    const tool = runner.createExecTool(".", "fixture");
+    expect(await tool.execute!({ command: "echo fixture", reason: "check" }, { toolCallId: "cmd", messages: [] }))
+      .toMatchObject({ status: "rejected", output: expect.stringContaining("权限已变化") });
+    expect(launch).not.toHaveBeenCalled();
+  } finally { get.mockRestore(); }
 });
 
 it.skipIf(process.platform !== "linux")("launches approved Linux workspace commands through real isolation", async () => {
@@ -119,4 +148,64 @@ it("does not launch a Guardian-reviewed terminal command without the required ne
     expect(result).toMatchObject({ exitCode: -1, output: expect.stringContaining("未执行") });
     expect(emit).not.toHaveBeenCalled();
   } finally { guard.mockRestore(); }
+});
+
+it.skipIf(process.platform !== "linux" || !process.env.OCIRA_REQUIRE_LINUX_SANDBOX)(
+  "enforces read-only projects and permits isolated scratch with an explicit always-ask policy",
+  async () => {
+    const fs = await import("node:fs");
+    const os = await import("node:os");
+    const path = await import("node:path");
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "ocira-readonly-runner-"));
+    fs.writeFileSync(path.join(root, "original"), "original");
+    const settings = vi.spyOn(engineSettings, "get").mockReturnValue(EngineSettingsSchema.parse({
+      sandbox: { mode: "read-only", allowNetwork: true }, approval: { policy: "always" }
+    }));
+    try {
+      const runner = new PtySandboxRunner(() => undefined, async () => ({ approved: true, humanReviewed: true }));
+      const tool = runner.createExecTool(root, "fixture");
+      const result = await tool.execute!({
+        command: "test -r original && test ! -w original && printf scratch > /tmp/ocira-receipt && test -s /tmp/ocira-receipt",
+        reason: "Check read-only mount and private scratch"
+      }, { toolCallId: "readonly", messages: [] });
+      expect(result).toMatchObject({ exitCode: 0 });
+      expect(fs.readFileSync(path.join(root, "original"), "utf8")).toBe("original");
+    } finally {
+      settings.mockRestore();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }
+);
+
+
+it.skipIf(process.platform !== "linux" || isLinuxSandboxAvailable(false))(
+  "blocks an offline restricted command before approval when the kernel cannot enforce it",
+  async () => {
+    const settings = vi.spyOn(engineSettings, "get").mockReturnValue(EngineSettingsSchema.parse({
+      sandbox: { mode: "workspace-write", allowNetwork: false },
+      approval: { policy: "always" }
+    }));
+    try {
+      const approve = vi.fn(async () => ({ approved: true }));
+      const runner = new PtySandboxRunner(() => undefined, approve);
+      const tool = runner.createExecTool(".", "offline-check");
+      expect(await tool.execute!({ command: "echo must-not-run", reason: "native fixture" },
+        { toolCallId: "check", messages: [] })).toMatchObject({ status: "rejected" });
+      expect(approve).not.toHaveBeenCalled();
+    } finally { settings.mockRestore(); }
+  }
+);
+
+
+it.skipIf(process.platform !== "linux")("runs explicit full access from a Linux GUI environment without SHELL", async () => {
+  vi.stubEnv("SHELL", undefined);
+  const settings = vi.spyOn(engineSettings, "get").mockReturnValue(EngineSettingsSchema.parse({ sandbox: { mode: "full-access" } }));
+  try {
+    const runner = new PtySandboxRunner(() => undefined, async () => ({ approved: true }));
+    await expect(runner.runCommand(process.cwd(), "fixture", "printf ocira-shell-fixture", 2_000, undefined, [], true))
+      .resolves.toEqual({ exitCode: 0, output: "ocira-shell-fixture" });
+  } finally {
+    vi.unstubAllEnvs();
+    settings.mockRestore();
+  }
 });

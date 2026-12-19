@@ -153,7 +153,8 @@ test.skipIf(process.platform === "win32")("desktop shell runs the legacy preset 
         type: "approval.resolved", approved: true, auto: true, resolvedBy: "policy:local-auto"
       }) })]);
 
-    await app.rpc("settings.update", { patch: { sandbox: { mode: "workspace-write" }, approval: { policy: "by-risk" } } });
+    // A same-sandbox approval change can resume only the selected conversation.
+    await app.rpc("settings.update", { patch: { sandbox: { mode: "full-access" }, approval: { policy: "always" } } });
     const other = await start("other");
     const blocked = await app.wait(other, "approval.required", "pty.execCommand");
     const selected = await start("selected");

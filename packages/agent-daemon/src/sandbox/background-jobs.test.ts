@@ -55,6 +55,35 @@ it.skipIf(process.platform !== "linux")("does not fall back to a native process 
     sandbox: { mode: "full-access" }, approval: { policy: "local-auto" }
   }));
   try {
-    expect(() => jobs.start(process.cwd(), "blocked", "echo must-not-run", [], true)).toThrow(/系统隔离/);
+    expect(() => jobs.start(process.cwd(), "blocked", "echo must-not-run", [], true)).toThrow(/系统终端沙箱/);
   } finally { settings.mockRestore(); }
+});
+
+it("does not expose another task's job or signal a PID recovered from a previous engine", async () => {
+  const id = randomUUID();
+  const taskId = randomUUID();
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "ocira-job-ownership-"));
+  const logPath = path.join(root, "output");
+  fs.writeFileSync(logPath, "fixture logs");
+  daemonDb.createTask({ id: taskId, prompt: "fixture", workspacePath: root, status: "running" });
+  daemonDb.createJob({ id, taskId, workspacePath: root, command: "fixture", pid: process.pid, logPath });
+  const signal = vi.spyOn(process, "kill");
+  try {
+    const jobs = new BackgroundJobManager(() => undefined);
+    signal.mockClear();
+    const other = jobs.createTools(root, "another-task");
+    const local = jobs.createTools(root, taskId);
+    expect(await other["job.status"].execute!({ jobId: id }, context)).toHaveProperty("error");
+    expect(await other["job.output"].execute!({ jobId: id }, context)).toHaveProperty("error");
+    expect(await other["job.kill"].execute!({ jobId: id }, context)).toHaveProperty("error");
+    expect(await local["job.output"].execute!({ jobId: id }, context))
+      .toMatchObject({ content: "fixture logs", nextOffset: 12 });
+    expect(jobs.output(id, -3, -1, taskId)).toMatchObject({ content: "", nextOffset: 0 });
+    expect(await local["job.kill"].execute!({ jobId: id }, context)).toHaveProperty("error");
+    expect(signal).not.toHaveBeenCalled();
+  } finally {
+    signal.mockRestore();
+    daemonDb.updateJob(id, "interrupted", null);
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });

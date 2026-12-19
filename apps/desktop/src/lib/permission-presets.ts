@@ -1,4 +1,4 @@
-import type { ApprovalPolicy, EngineSettingsOverrides, SandboxMode } from "@myagent/protocol-sdk";
+import { type ApprovalPolicy, type EngineSettingsOverrides, type SandboxMode } from "@myagent/protocol-sdk";
 
 export const permissionPresets = [
   ["read-only", "readOnly"],

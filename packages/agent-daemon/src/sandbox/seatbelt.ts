@@ -25,6 +25,8 @@ import {
  *   - `full`：`(allow network*)`
  *   - `restricted`：仅放行 `(allow network-outbound (remote ip "localhost:<proxyPort>"))`，内核强制所有出站流量经过托管过滤代理
  *   - `off`：完全断网（不放行任何 network 规则）。
+ *
+ * 不支持的平台返回 null；受限档位的调用方必须拒绝启动。
  */
 
 const SANDBOX_EXEC = "/usr/bin/sandbox-exec";
