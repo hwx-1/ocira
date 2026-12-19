@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import {
   DEFAULT_ENGINE_SETTINGS,
+  EngineSettingsSchema,
   resolveEngineSettings,
   type EngineSettings,
   type EngineSettingsOverrides
@@ -30,6 +31,7 @@ function envDefaults(): EngineSettings {
       timeoutMs: boundedInteger(daemonConfig.approvalTimeoutMs, 0, 2_147_483_647, base.approval.timeoutMs)
     },
     execution: {
+      ...base.execution,
       speed,
       maxConcurrentTasks,
       maxNodesPerTask: boundedInteger(daemonConfig.maxNodesPerTask, 1, 16, base.execution.maxNodesPerTask),
@@ -113,8 +115,9 @@ export class EngineSettingsStore {
   private listeners = new Set<(settings: EngineSettings) => void>();
 
   constructor(public readonly filePath = SETTINGS_FILE, defaults: EngineSettings = envDefaults()) {
-    this.defaults = resolveEngineSettings({}, defaults);
-    this.effective = this.defaults;
+    // Merge overrides before resolving the preset, including when the environment defaults to full access.
+    this.defaults = EngineSettingsSchema.parse(defaults);
+    this.effective = resolveEngineSettings({}, this.defaults);
     this.reload();
   }
 
@@ -143,7 +146,7 @@ export class EngineSettingsStore {
         this.stamp = null;
         this.rejectedStamp = null;
         this.overrides = {};
-        this.effective = this.defaults;
+        if (changed) this.effective = resolveEngineSettings({}, this.defaults);
         this.lastError = null;
         if (changed) this.emit();
       } else {

@@ -29,7 +29,10 @@ export const REMOTE_CAPABILITIES = [
   "remote.computer.v1",
   "remote.computer.live.v1",
   "remote.attachments.v1",
-  "remote.task-review.v1"
+  "remote.task-review.v1",
+  "remote.offline-queue.v1",
+  "remote.cloud-fallback.v1",
+  "queue.distributed-lease.v1"
 ] as const;
 export type RemoteCapability = (typeof REMOTE_CAPABILITIES)[number];
 
@@ -37,6 +40,9 @@ export const REMOTE_E2EE_PROTOCOL_ID = "myagent-remote";
 export const REMOTE_E2EE_TRANSCRIPT_DOMAIN = "myagent-remote-e2ee/v2/transcript";
 export const REMOTE_E2EE_SALT_LABEL = "myagent-remote-e2ee/v2/salt\0";
 export const REMOTE_E2EE_INFO_LABEL = "myagent-remote-e2ee/v2/session\0";
+/** 离线封包（非交互式 X25519 临时-静态 ECDH）域分隔常量 */
+export const REMOTE_E2EE_OFFLINE_SALT_LABEL = "myagent-remote-e2ee/offline-v1/salt\0";
+export const REMOTE_E2EE_OFFLINE_INFO_LABEL = "myagent-remote-e2ee/offline-v1/box\0";
 
 /** 帧 v2 布局常量 */
 export const REMOTE_E2EE_FRAME_VERSION = 2;

@@ -100,7 +100,7 @@ export function captureObservedReceipt(toolName: string, target: string | undefi
 
 const CONTINUATION_NUDGE =
   "上一段只有开场白。请沿用已取得的工具结果，继续完成本节点任务，不要重复有副作用的操作。" +
-  "完成后给出完整结论（实际做了什么、验证了什么、还有哪些风险）。不要只回复打算做什么。";
+  "完成后直接给出精炼结论（有改动/验证时简述结果，无则省略）。不要只回复打算做什么。";
 
 /** 把工具调用转换成可读的阶段性进展文案，供桌面端实时汇报 */
 function describeToolCall(toolName: string, args: unknown): string {
@@ -438,7 +438,7 @@ export async function runAgentLoop(input: AgentLoopInput): Promise<AgentLoopResu
         forceFinalSummary = true;
         messages.push({
           role: "user",
-          content: "本轮已接近工具步数上限。请停止调用新工具，立即基于已有结果输出清晰总结：已完成改动、验证结果、尚未完成项与建议下一步。"
+          content: "本轮已接近工具步数上限。请停止调用新工具，立即基于已有结果简明总结：已完成项、验证结果（如有）以及尚未完成的下一步。"
         });
         progress("\n⏱ [步数接近上限] 正在汇总当前进展与验证结果...\n");
         continue;

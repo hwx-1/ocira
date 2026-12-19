@@ -378,7 +378,9 @@ function assetToBuffer(asset: ExtractedGeneratedAsset): Buffer | undefined {
   return undefined;
 }
 
-export function canSaveChatAssets(sandbox?: EngineSettings["sandbox"]): boolean {
+export function canSaveChatAssets(
+  sandbox?: Pick<EngineSettings["sandbox"], "mode" | "allowNetwork" | "autoSaveChatAssets">
+): boolean {
   return sandbox?.autoSaveChatAssets === true && (sandbox.mode === "workspace-write" || sandbox.mode === "full-access");
 }
 
@@ -467,7 +469,7 @@ function escapeRegExp(value: string): string {
  */
 export function ingestGeneratedAssets(options: {
   text: string;
-  sandbox?: EngineSettings["sandbox"];
+  sandbox?: Pick<EngineSettings["sandbox"], "mode" | "allowNetwork" | "autoSaveChatAssets">;
   projectPath?: string | null;
   dirName?: string;
 }): { text: string; assets: PersistedGeneratedAsset[]; dropped: number } {

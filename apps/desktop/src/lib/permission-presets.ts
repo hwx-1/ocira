@@ -14,10 +14,10 @@ export const approvalLabelKey: Record<ApprovalPolicy, string> = {
   never: "configuration.policy.never"
 };
 
-/** Match the engine's effective policy. Full access is itself the automatic
- * preset, so only an explicit "ask everything" policy stays custom. */
+/** Use the effective policy reported by the engine. Older engines that still
+ * report by-risk need an explicit preset write before they stop prompting. */
 export function activePermissionPreset(mode: SandboxMode, policy: ApprovalPolicy): SandboxMode | "" {
-  if (mode === "full-access") return policy === "always" ? "" : mode;
+  if (mode === "full-access") return policy === "local-auto" || policy === "never" ? mode : "";
   if (mode === "workspace-write") return policy === "workspace-auto" ? mode : "";
   return policy === "local-auto" || policy === "workspace-auto" ? "" : mode;
 }
@@ -27,9 +27,10 @@ export function activePermissionPreset(mode: SandboxMode, policy: ApprovalPolicy
 export function permissionPresetPatch(
   preset: SandboxMode,
   mode: SandboxMode,
-  policy: ApprovalPolicy
+  policy: ApprovalPolicy,
+  resumePending = false
 ): EngineSettingsOverrides | undefined {
-  if (activePermissionPreset(mode, policy) === preset) return;
+  if (activePermissionPreset(mode, policy) === preset && !(preset === "full-access" && resumePending)) return;
   const sandbox = { mode: preset };
   if (preset === "full-access") return { sandbox, approval: { policy: "local-auto" } };
   if (preset === "workspace-write") return { sandbox, approval: { policy: "workspace-auto" } };

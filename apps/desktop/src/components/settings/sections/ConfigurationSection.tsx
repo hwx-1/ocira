@@ -4,6 +4,7 @@ import type { ApprovalPolicy, ModelPoolSnapshot } from "@myagent/protocol-sdk";
 import { daemonRpc } from "../../../lib/daemon-rpc";
 import { t, useI18n } from "../../../lib/i18n";
 import { activePermissionPreset, approvalLabelKey } from "../../../lib/permission-presets";
+import { FullAccessConfirmDialog } from "../../FullAccessConfirmDialog";
 import { useSettings } from "../context";
 import { Button, Card, DangerConfirm, Loading, Note, Row, SectionHeader, Segmented, Select, Switch, TextArea, TextInput } from "../primitives";
 import { updateVisibility, useRuntimeSettingsWrite, visibilityRows, visibilityState } from "./runtime-settings";
@@ -18,6 +19,8 @@ interface Diagnostics {
   settingsPath: string;
   settingsError: string | null;
   sandbox: { mode: string; allowNetwork: boolean };
+  sandboxCapabilities?: { backend: string; confined: boolean; networkIsolation: boolean; detail: string };
+  distributedQueue?: { enabled: boolean; running: boolean; activeLeases: unknown[] };
   approvalPolicy: string;
   counts: { tasks: number; archivedTasks: number; memories: number; plugins: number; projects: number };
   endpoints: Array<{ endpointId: string; logicalModelId: string; providerType: string; enabled: boolean; status: string }>;
@@ -59,11 +62,14 @@ export function ConfigurationSection() {
   const { lang } = useI18n();
   const isEn = lang === "en";
   const { daemon, connected, onManageModels, onNavigate } = useSettings();
-  const { approval, models: { hiddenIds } } = daemon.settings;
+  const { approval, sandbox, models: { hiddenIds } } = daemon.settings;
+  const fullAccess = sandbox.mode === "full-access";
   const write = useRuntimeSettingsWrite(connected && !daemon.loading && daemon.ready !== false && !daemon.saving);
-  const [armedNever, setArmedNever] = useState(false);
+  const [pendingPolicy, setPendingPolicy] = useState<"never" | "local-auto" | null>(null);
+  const armedNever = pendingPolicy === "never";
   const cancelNever = useRef<HTMLButtonElement>(null);
   const [resetVersion, setResetVersion] = useState(0);
+  useEffect(() => { setPendingPolicy(null); }, [connected, sandbox.mode, approval.policy]);
   useEffect(() => { if (armedNever) cancelNever.current?.focus(); }, [armedNever]);
   const [catalog, setCatalog] = useState<ModelLoad>({ busy: false });
   const [filter, setFilter] = useState("");
@@ -88,7 +94,6 @@ export function ConfigurationSection() {
 
   useEffect(() => {
     if (!connected) {
-      setArmedNever(false);
       setCatalog({ busy: false });
       setDiagnostics(null);
       setDiagnosticError(null);
@@ -100,9 +105,12 @@ export function ConfigurationSection() {
   }, [connected, loadModels]);
 
   const changePolicy = (policy: ApprovalPolicy) => {
-    if (write.blocked || policy === approval.policy || (policy === "local-auto" || policy === "workspace-auto")) return;
-    if (policy === "never") { setArmedNever(true); return; }
-    setArmedNever(false);
+    if (write.blocked || policy === approval.policy || policy === "workspace-auto") return;
+    if (policy === "never" || policy === "local-auto") {
+      setPendingPolicy(policy);
+      return;
+    }
+    setPendingPolicy(null);
     void write.run(() => daemon.update({ approval: { policy } }));
   };
 
@@ -150,34 +158,38 @@ export function ConfigurationSection() {
       {write.error && <div role="alert"><Note tone="err">{write.error}</Note></div>}
 
       <Card title={t("configuration.approval")}>
-        {daemon.settings.sandbox.mode === "full-access" && !activePermissionPreset(daemon.settings.sandbox.mode, approval.policy) && (
+        {fullAccess && !activePermissionPreset(sandbox.mode, approval.policy) && (
           <Note tone="warn">{t("composer.permission.customShellHint", { policy: t(approvalLabelKey[approval.policy]) })}</Note>
         )}
-        {approval.policy === "workspace-auto" && daemon.settings.sandbox.mode === "workspace-write" && <Note>{t("configuration.policy.workspaceAuto")}</Note>}
-        {approval.policy === "local-auto" && <Note>{t(daemon.settings.sandbox.mode === "full-access"
+        {approval.policy === "workspace-auto" && sandbox.mode === "workspace-write" && <Note>{t("configuration.policy.workspaceAuto")}</Note>}
+        {approval.policy === "local-auto" && <Note>{t(fullAccess
           ? "configuration.policy.localAutoActive" : "configuration.policy.localAutoInactive")}</Note>}
-        {daemon.settings.sandbox.mode === "full-access" && (approval.policy === "by-risk" || approval.policy === "workspace-auto") && (
-          <Note>{t("configuration.policy.localAutoActive")}</Note>
-        )}
         <Row label={t("configuration.policy")} desc={t("configuration.policyDesc")}>
           <Segmented<ApprovalPolicy>
             value={approval.policy} disabled={write.blocked}
             options={[
               ["always", t("configuration.policy.always")],
-              ["by-risk", t("configuration.policy.byRisk")],
+              fullAccess ? ["local-auto", t("configuration.policy.localAuto")] : ["by-risk", t("configuration.policy.byRisk")],
               ["never", t("configuration.policy.never")]
             ]}
             onChange={changePolicy}
           />
         </Row>
+        <FullAccessConfirmDialog open={pendingPolicy === "local-auto" && fullAccess && connected}
+          policy={approval.policy} confirmDisabled={write.blocked} onCancel={() => setPendingPolicy(null)}
+          onConfirm={() => {
+            if (write.blocked || !fullAccess) return;
+            setPendingPolicy(null);
+            void write.run(() => daemon.update({ sandbox: { mode: "full-access" }, approval: { policy: "local-auto" } }));
+          }} />
         {armedNever && <div role="group" aria-label={t("configuration.policy.neverWarn")} onKeyDown={(event) => {
-          if (event.key === "Escape") { event.stopPropagation(); setArmedNever(false); }
+          if (event.key === "Escape") { event.stopPropagation(); setPendingPolicy(null); }
         }}>
           <Row label={t("configuration.policy.neverWarn")} stacked>
             <div className="flex flex-wrap gap-2">
-              <Button buttonRef={cancelNever} onClick={() => setArmedNever(false)}>{t("common.cancel")}</Button>
+              <Button buttonRef={cancelNever} onClick={() => setPendingPolicy(null)}>{t("common.cancel")}</Button>
               <Button variant="danger" disabled={write.blocked} onClick={() => {
-                setArmedNever(false);
+                setPendingPolicy(null);
                 void write.run(() => daemon.update({ approval: { policy: "never" } }));
               }}>{t("configuration.policy.neverConfirm")}</Button>
             </div>
@@ -278,7 +290,7 @@ export function ConfigurationSection() {
           <DangerConfirm label={t("common.reset")} confirmLabel={t("configuration.resetConfirm")}
             disabled={write.blocked} onConfirm={() => {
               void write.run(() => daemon.reset()).then((ok) => {
-                if (ok) { setArmedNever(false); setResetVersion((version) => version + 1); }
+                if (ok) { setPendingPolicy(null); setResetVersion((version) => version + 1); }
               });
             }} />
         </Row>
@@ -294,7 +306,7 @@ export function ConfigurationSection() {
           {[
             ["configuration.diag.version", `${diagnostics.daemonVersion} · ${diagnostics.appVersion}`],
             ["configuration.diag.platform", `${diagnostics.platform} · Node ${diagnostics.node}`],
-            ["configuration.diag.sandbox", `${diagnostics.sandbox.mode} · ${diagnostics.approvalPolicy}`],
+            ["configuration.diag.sandbox", `${diagnostics.sandbox.mode} · ${diagnostics.approvalPolicy}${diagnostics.sandboxCapabilities ? ` · ${diagnostics.sandboxCapabilities.backend} (${diagnostics.sandboxCapabilities.detail})` : ""}`],
             ["configuration.diag.home", diagnostics.homeDir],
             ["configuration.diag.db", diagnostics.dbPath],
             ["configuration.diag.counts", Object.values(diagnostics.counts).join(" / ")]

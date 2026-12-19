@@ -35,6 +35,18 @@ describe("thread activity model", () => {
       activeVerb: "正在编辑",
       target: "src/index.ts"
     });
+    expect(classifyToolLabel("精准编辑 src/app.ts")).toEqual({
+      category: "edit",
+      doneVerb: "编辑",
+      activeVerb: "正在编辑",
+      target: "src/app.ts"
+    });
+    expect(classifyToolLabel("写入文件 src/new.ts")).toEqual({
+      category: "edit",
+      doneVerb: "编辑",
+      activeVerb: "正在编辑",
+      target: "src/new.ts"
+    });
     expect(classifyToolLabel("调用工具 custom_tool（foo）")).toEqual({
       category: "other",
       doneVerb: "调用 custom_tool",

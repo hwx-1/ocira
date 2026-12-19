@@ -26,10 +26,13 @@ const BROWSE = /(?:网页|网址|浏览器|联网|上网|线上文档|官方网�
 const DIAGNOSIS = /^(?:请(?:先|你)?\s*)?(?:定位|排查).{0,60}(?:方案|建议|复现步骤)(?:\s|[。！!]|$)/u;
 const DELEGATE = /(?:多智能体|子智能体|并发|并行|派发|分工|子\s*(?:agent|任务)|多\s*agent|智能体团队|(?<![\w./-])(?:agent|agents|delegate|swarm|parallel)(?![\w./-]))/iu;
 
+const PHASED_EDIT_OR_RUN = /(?:随后|然后|之后|接着|最后|再).{0,24}(?:修改|修复|实现|重构|改写|落实|改动|运行|执行|验证|测试|typecheck|vitest|pytest|build)/iu;
+
 /** Derive negative limits only from the real user turn, never a worker brief.
  * A shell is not a read-only escape hatch when writes are prohibited. */
 export function taskToolRestrictions(request: string) {
-  const noWrite = READ_ONLY.test(request) || NO_WRITE.test(request);
+  const globalReadOnly = READ_ONLY.test(request) && !PHASED_EDIT_OR_RUN.test(request);
+  const noWrite = globalReadOnly || NO_WRITE.test(request);
   return { noWrite, noTerminal: noWrite || NO_TERMINAL.test(request) };
 }
 
@@ -85,11 +88,14 @@ function compactProfile(options: ToolProfileOptions) {
     // Delegation requests describe the children's tasks, not tools their parent needs.
     const initial: string[] = [...explicit];
     if (!delegated) {
-      initial.push("user_ask");
       const diagnosis = DIAGNOSIS.test(user.trim());
       const editing = !diagnosis && (edit || WRITE.test(text) || /改成|改为|更改|创建文件/u.test(text));
+      const needsTerminal = !diagnosis && (edit || verify || RUN.test(text));
+      // 验证与编辑核心工具排在前面，避免被 user_ask 或 5 个工具上限挤掉
+      if (verify && needsTerminal) initial.push("pty_execCommand", "job_status", "job_output");
       if (editing) initial.push("fs_editFile", "fs_writeFile");
-      if (!diagnosis && (edit || verify || RUN.test(text))) initial.push("pty_execCommand");
+      if (!verify && needsTerminal) initial.push("pty_execCommand");
+      initial.push("user_ask");
       if (BROWSE.test(text)) initial.push(/打开|open\b/iu.test(text) ? "browser_open" : "browser_fetch");
       if (/(?:生成|导出|创建|制作|generate|export).{0,42}(?:word|docx?|pdf|pptx?|文档|幻灯片)/iu.test(text)) initial.push("create_document");
       if (/(?:git\s+status|工作区状态|仓库状态)/iu.test(text)) initial.push("git_status");
@@ -116,6 +122,10 @@ function compactProfile(options: ToolProfileOptions) {
       }
       ordinary.push(name);
       if (ordinary.length === 5) break;
+    }
+    // 验证节点若允许终端且预算已满，仍强制保底保留 pty_execCommand（否则验证节点必然无法运行检查）
+    if (verify && !delegated && permitted("pty_execCommand") && !ordinary.includes("pty_execCommand")) {
+      ordinary.unshift("pty_execCommand");
     }
   };
   update(options.userRequest, options.nodeInstruction, options.edit, options.verify);

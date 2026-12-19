@@ -223,6 +223,7 @@ live.events.push(
   ev(live.id, {
     type: "approval.required",
     approvalId: "app_mock001",
+    canResumeWithFullAccess: true,
     riskLevel: "high",
     actionType: "fs.writeFile",
     summary: "写入 src/lib/api.test.ts：补真实断言与 5xx 用例",
@@ -654,7 +655,8 @@ function pendingApprovals() {
       if (e.type === "approval.required") {
         const resolved = t.events.some((r) => r.type === "approval.resolved" && r.approvalId === e.approvalId);
         if (!resolved) {
-          items.push({ approvalId: e.approvalId, taskId: t.id, actionType: e.actionType, summary: e.summary, payload: e.payload, createdAt: now });
+          items.push({ approvalId: e.approvalId, taskId: t.id, actionType: e.actionType, summary: e.summary, payload: e.payload,
+            canResumeWithFullAccess: e.canResumeWithFullAccess, createdAt: now });
         }
       }
     }
@@ -701,8 +703,9 @@ let mockCloud: { linked: boolean; cloudUrl: string; email?: string; displayName?
 };
 
 /** 引擎设置（settings.* RPC）的预览态：只在内存里保存用户改过的键 */
-let mockSettings: EngineSettingsOverrides = new URLSearchParams(window.location.search).has("legacyPermissions")
-  ? { sandbox: { mode: "full-access" } }
+const legacyPermissions = new URLSearchParams(window.location.search).get("legacyPermissions");
+let mockSettings: EngineSettingsOverrides = legacyPermissions !== null
+  ? { sandbox: { mode: "full-access" }, ...(legacyPermissions === "by-risk" && { approval: { policy: "by-risk" } }) }
   : {};
 
 function mockCloudStatus() {

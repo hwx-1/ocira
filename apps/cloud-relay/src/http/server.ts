@@ -10,6 +10,9 @@ import { ChatService } from "../chat/service.js";
 import { relayConfig } from "../config.js";
 import { RemoteHub } from "../remote/hub.js";
 import { RemoteService } from "../remote/service.js";
+import { OfflineCommandService } from "../remote/offline-queue.js";
+import { CloudFallbackExecutor } from "../remote/cloud-executor.js";
+import { DistributedQueueService } from "../queue/service.js";
 import { applyCors } from "./cors.js";
 import { HistoryService } from "../history/service.js";
 import { AttachmentService } from "../attachments/service.js";
@@ -136,8 +139,29 @@ export function createHttpServer(
   chat: ChatService,
   history: HistoryService,
   attachments: AttachmentService,
-  profiles: ProfileService
+  profiles: ProfileService,
+  extras?: {
+    offlineCommands?: OfflineCommandService;
+    cloudExecutor?: CloudFallbackExecutor;
+    distributedQueue?: DistributedQueueService;
+  }
 ): { server: Server; remoteHub: RemoteHub } {
+  const requireHost = async (ctx: RequestContext) => {
+    const token = String(ctx.req.headers["x-host-token"] ?? "");
+    const host = await remote.authHostToken(token);
+    if (!host) {
+      throw new CloudApiError(CLOUD_ERRORS.UNAUTHORIZED, 401, "宿主凭证缺失或无效");
+    }
+    return host;
+  };
+  const requireUserOrHost = async (ctx: RequestContext): Promise<{ userId: string; hostId?: string }> => {
+    const hostToken = String(ctx.req.headers["x-host-token"] ?? "");
+    if (hostToken) {
+      const host = await remote.authHostToken(hostToken);
+      if (host) return { userId: host.userId, hostId: host.hostId };
+    }
+    return { userId: await requireUser(ctx) };
+  };
   const routes: Route[] = [
     route("GET", "/healthz", async (ctx) => sendJson(ctx.res, 200, { status: "alive", ts: Date.now() })),
 
@@ -564,6 +588,125 @@ export function createHttpServer(
       target.searchParams.set("relay", relayConfig.publicUrl);
       ctx.res.writeHead(302, { Location: target.toString() });
       ctx.res.end();
+    }),
+
+    // ---------- 离线远控指令邮箱（桌面离线排队，恢复在线自动投递执行） ----------
+    route("POST", "/v1/remote/offline-commands", async (ctx) => {
+      if (!extras?.offlineCommands) throw new CloudApiError(-32601, 501, "离线指令邮箱未启用");
+      const userId = await requireUser(ctx);
+      const res = await extras.offlineCommands.enqueue(userId, ctx.body);
+      if (res.command.status === "pending") {
+        remoteHub.notifyHost(res.command.hostId, { sys: "offline_commands_ready", commandId: res.command.id });
+      }
+      sendJson(ctx.res, 200, res);
+    }, { bodyLimit: 512 * 1024 }),
+    route("GET", "/v1/remote/offline-commands", async (ctx) => {
+      if (!extras?.offlineCommands) throw new CloudApiError(-32601, 501, "离线指令邮箱未启用");
+      const userId = await requireUser(ctx);
+      const url = new URL(ctx.req.url ?? "/", "http://localhost");
+      const commands = await extras.offlineCommands.listForUser(userId, {
+        hostId: url.searchParams.get("hostId") ?? undefined,
+        status: url.searchParams.get("status") ?? undefined,
+        limit: queryLimit(ctx.req, 50)
+      });
+      sendJson(ctx.res, 200, { commands });
+    }),
+    route("DELETE", "/v1/remote/offline-commands/:id", async (ctx) => {
+      if (!extras?.offlineCommands) throw new CloudApiError(-32601, 501, "离线指令邮箱未启用");
+      const userId = await requireUser(ctx);
+      sendJson(ctx.res, 200, await extras.offlineCommands.cancelForUser(userId, ctx.params.id));
+    }),
+    route("POST", "/v1/remote/host/offline-commands/pull", async (ctx) => {
+      if (!extras?.offlineCommands) throw new CloudApiError(-32601, 501, "离线指令邮箱未启用");
+      const host = await requireHost(ctx);
+      const limit = Number(ctx.body.limit ?? 20);
+      const commands = await extras.offlineCommands.pullForHost(host.hostId, Number.isFinite(limit) ? limit : 20);
+      sendJson(ctx.res, 200, { commands });
+    }),
+    route("POST", "/v1/remote/host/offline-commands/:id/ack", async (ctx) => {
+      if (!extras?.offlineCommands) throw new CloudApiError(-32601, 501, "离线指令邮箱未启用");
+      const host = await requireHost(ctx);
+      const command = await extras.offlineCommands.ackFromHost(host.hostId, ctx.params.id, ctx.body);
+      if (command.pairingId) {
+        remoteHub.notifyClient(command.pairingId, {
+          sys: "offline_command_updated",
+          commandId: command.id,
+          status: command.status
+        });
+      }
+      sendJson(ctx.res, 200, { command });
+    }, { bodyLimit: 512 * 1024 }),
+
+    // ---------- 云端自主回退执行（无桌面宿主在线时直接执行任务并落入 cloud_tasks） ----------
+    route("POST", "/v1/remote/cloud-tasks", async (ctx) => {
+      if (!extras?.cloudExecutor) throw new CloudApiError(-32601, 501, "云端回退执行器未启用");
+      const userId = await requireUser(ctx);
+      sendJson(ctx.res, 200, await extras.cloudExecutor.runTask(userId, ctx.body));
+    }, { bodyLimit: 256 * 1024 }),
+
+    // ---------- 跨宿主分布式共享任务队列与租约机制 ----------
+    route("POST", "/v1/queue/tasks", async (ctx) => {
+      if (!extras?.distributedQueue) throw new CloudApiError(-32601, 501, "分布式任务队列未启用");
+      const identity = await requireUserOrHost(ctx);
+      const res = await extras.distributedQueue.enqueue(identity.userId, ctx.body);
+      // 唤醒有权限且在线的开发机尽快认领
+      const hosts = await remote.listHosts(identity.userId);
+      for (const h of hosts) {
+        if (h.online && (!res.task.targetHostId || res.task.targetHostId === h.id)) {
+          remoteHub.notifyHost(h.id, { sys: "distributed_queue_ready", taskId: res.task.id });
+        }
+      }
+      sendJson(ctx.res, 200, res);
+    }, { bodyLimit: 256 * 1024 }),
+    route("GET", "/v1/queue/tasks", async (ctx) => {
+      if (!extras?.distributedQueue) throw new CloudApiError(-32601, 501, "分布式任务队列未启用");
+      const identity = await requireUserOrHost(ctx);
+      const url = new URL(ctx.req.url ?? "/", "http://localhost");
+      const tasks = await extras.distributedQueue.listForUser(identity.userId, {
+        status: url.searchParams.get("status") ?? undefined,
+        limit: queryLimit(ctx.req, 50)
+      });
+      sendJson(ctx.res, 200, { tasks });
+    }),
+    route("GET", "/v1/queue/tasks/:id", async (ctx) => {
+      if (!extras?.distributedQueue) throw new CloudApiError(-32601, 501, "分布式任务队列未启用");
+      const identity = await requireUserOrHost(ctx);
+      sendJson(ctx.res, 200, { task: await extras.distributedQueue.getForUser(identity.userId, ctx.params.id) });
+    }),
+    route("DELETE", "/v1/queue/tasks/:id", async (ctx) => {
+      if (!extras?.distributedQueue) throw new CloudApiError(-32601, 501, "分布式任务队列未启用");
+      const identity = await requireUserOrHost(ctx);
+      sendJson(ctx.res, 200, await extras.distributedQueue.cancel(identity.userId, ctx.params.id));
+    }),
+    route("POST", "/v1/queue/host/heartbeat", async (ctx) => {
+      if (!extras?.distributedQueue) throw new CloudApiError(-32601, 501, "分布式任务队列未启用");
+      const host = await requireHost(ctx);
+      sendJson(ctx.res, 200, await extras.distributedQueue.heartbeatHost(host.hostId, ctx.body));
+    }),
+    route("POST", "/v1/queue/host/claim", async (ctx) => {
+      if (!extras?.distributedQueue) throw new CloudApiError(-32601, 501, "分布式任务队列未启用");
+      const host = await requireHost(ctx);
+      sendJson(ctx.res, 200, await extras.distributedQueue.claim(host.hostId, host.userId, ctx.body));
+    }),
+    route("POST", "/v1/queue/host/tasks/:id/renew", async (ctx) => {
+      if (!extras?.distributedQueue) throw new CloudApiError(-32601, 501, "分布式任务队列未启用");
+      const host = await requireHost(ctx);
+      sendJson(ctx.res, 200, await extras.distributedQueue.renewLease(host.hostId, ctx.params.id, ctx.body));
+    }),
+    route("POST", "/v1/queue/host/tasks/:id/running", async (ctx) => {
+      if (!extras?.distributedQueue) throw new CloudApiError(-32601, 501, "分布式任务队列未启用");
+      const host = await requireHost(ctx);
+      sendJson(ctx.res, 200, { task: await extras.distributedQueue.markRunning(host.hostId, ctx.params.id, ctx.body) });
+    }),
+    route("POST", "/v1/queue/host/tasks/:id/complete", async (ctx) => {
+      if (!extras?.distributedQueue) throw new CloudApiError(-32601, 501, "分布式任务队列未启用");
+      const host = await requireHost(ctx);
+      sendJson(ctx.res, 200, { task: await extras.distributedQueue.complete(host.hostId, ctx.params.id, ctx.body) });
+    }),
+    route("POST", "/v1/queue/host/tasks/:id/release", async (ctx) => {
+      if (!extras?.distributedQueue) throw new CloudApiError(-32601, 501, "分布式任务队列未启用");
+      const host = await requireHost(ctx);
+      sendJson(ctx.res, 200, { task: await extras.distributedQueue.release(host.hostId, ctx.params.id, ctx.body) });
     }),
 
     // ---------- 管理端（ADMIN_API_KEY） ----------

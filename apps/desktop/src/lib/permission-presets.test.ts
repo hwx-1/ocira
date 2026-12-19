@@ -11,8 +11,23 @@ describe("desktop permission presets", () => {
 
   it.each(["by-risk", "never", "workspace-auto"] as const)("treats full access with a reported %s policy as the active preset", policy => {
     const { sandbox, approval } = resolveEngineSettings({ sandbox: { mode: "full-access" }, approval: { policy } });
+    expect(approval.policy).toBe(policy === "never" ? "never" : "local-auto");
     expect(activePermissionPreset(sandbox.mode, approval.policy)).toBe("full-access");
     expect(permissionPresetPatch("full-access", sandbox.mode, approval.policy)).toBeUndefined();
+  });
+
+  it("can reapply full access for a live approval without changing other presets", () => {
+    expect(permissionPresetPatch("full-access", "full-access", "local-auto", true)).toEqual({
+      sandbox: { mode: "full-access" }, approval: { policy: "local-auto" }
+    });
+    expect(permissionPresetPatch("workspace-write", "workspace-write", "workspace-auto", true)).toBeUndefined();
+  });
+
+  it("allows fixing a still-running old engine reporting an effective by-risk policy", () => {
+    expect(activePermissionPreset("full-access", "by-risk")).toBe("");
+    expect(permissionPresetPatch("full-access", "full-access", "by-risk")).toEqual({
+      sandbox: { mode: "full-access" }, approval: { policy: "local-auto" }
+    });
   });
 
   it("keeps an explicit ask-everything policy custom until the preset is selected", () => {

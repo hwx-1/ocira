@@ -155,3 +155,17 @@ test("子任务启用必要交接读取和写入，不预载进度、私有历�
   expect(Object.keys(worker.snapshot()).sort()).toEqual(["agent_readHandoff", "fs_readFile", "fs_writeFile", SELECT_TOOL_PROFILE].sort());
   expect(worker.canDelegate()).toBe(false);
 });
+
+test("分阶段任务中先只读排查再修复验证不会触发全局只读禁令；验证节点始终保留 pty_execCommand", () => {
+  const phased = "先在只读状态下排查审批逻辑，随后修复代码并运行 typecheck 与 vitest 验证";
+  expect(taskToolRestrictions(phased)).toEqual({ noWrite: false, noTerminal: false });
+
+  const verifyProfile = createOrdinaryToolProfile({
+    compact: true,
+    verify: true,
+    catalog: compactCatalog,
+    userRequest: "列出目录、搜索代码、检查 git status 和 git diff 并确认修复",
+    nodeInstruction: "运行真实 typecheck 与测试验证"
+  });
+  expect(verifyProfile.snapshot()).toHaveProperty("pty_execCommand", compactCatalog.pty_execCommand);
+});

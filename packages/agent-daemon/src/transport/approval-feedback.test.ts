@@ -167,6 +167,8 @@ test("approval resolves once and rejection feedback reaches next round context",
   engineSettings.update({ approval: { policy: "always" } });
   const pending = requestApproval.call(fake, { ...local, approvalId: "upgraded" }, controller.signal, "shell");
   const forced = requestApproval.call(fake, { ...local, approvalId: "forced", requireHuman: true }, controller.signal, "shell");
+  assert.equal(broadcasts.find(e => e.approvalId === "upgraded")?.canResumeWithFullAccess, true);
+  assert.equal(broadcasts.find(e => e.approvalId === "forced")?.canResumeWithFullAccess, undefined);
   engineSettings.update({ approval: { policy: "local-auto" } });
   assert.equal(resolveApproval.call(fake, "forced", true, "policy:local-auto"), false);
   assert.equal(resolveApproval.call(fake, "forced", false), true);

@@ -52,6 +52,41 @@ describe("最终答案清洗（对齐 Codex 呈现规范）", () => {
     expect(sanitizeFinalAnswer("✅ [节点完成 step_1]\n🏁 [任务执行完毕]")).toBe("");
     expect(sanitizeFinalAnswer("")).toBe("");
   });
+
+  it("剥离包装标题、空洞模板小节与客套收尾，同时保留实质风险与代码块", () => {
+    const raw = [
+      "## 最终回答",
+      "",
+      "`src/auth.ts` 通过 JWT 中间件校验请求头中的 Bearer Token。",
+      "",
+      "## 验证结果",
+      "- 纯问答，未修改代码",
+      "",
+      "## 剩余风险",
+      "- 无",
+      "",
+      "---",
+      "如果你还需要我继续排查其他模块，随时告诉我！"
+    ].join("\n");
+    expect(sanitizeFinalAnswer(raw)).toBe("`src/auth.ts` 通过 JWT 中间件校验请求头中的 Bearer Token。");
+
+    const withRealRisk = [
+      "已更新 `src/auth.ts` 的校验规则。",
+      "",
+      "## 剩余风险",
+      "- 旧版客户端若未升级会收到 401。",
+      "",
+      "**待办事项**：暂无"
+    ].join("\n");
+    expect(sanitizeFinalAnswer(withRealRisk)).toBe(
+      ["已更新 `src/auth.ts` 的校验规则。", "", "## 剩余风险", "- 旧版客户端若未升级会收到 401。"].join("\n")
+    );
+
+    // 真正的简短答案与代码块内内容不得被误删
+    expect(sanitizeFinalAnswer("无")).toBe("无");
+    const fenced = ["结论如下：", "```md", "## 剩余风险", "无", "```"].join("\n");
+    expect(sanitizeFinalAnswer(fenced)).toBe(fenced);
+  });
 });
 
 describe("最终答案收口", () => {

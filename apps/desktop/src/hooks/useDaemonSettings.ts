@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
-  DEFAULT_ENGINE_SETTINGS, resolveEngineSettings, type EngineSettings, type EngineSettingsOverrides
+  DEFAULT_ENGINE_SETTINGS, EngineSettingsSchema, type EngineSettings, type EngineSettingsOverrides
 } from "@myagent/protocol-sdk";
 import { daemonRpc } from "../lib/daemon-rpc";
 import { syncBrowserSettingsSnapshot } from "../lib/browser";
@@ -77,10 +77,12 @@ export function useDaemonSettings(connected: boolean): DaemonSettingsState {
     try {
       const res = await daemonRpc.request<SettingsGetResult>("settings.get", {});
       if (!current()) return;
-      const settings = resolveEngineSettings(res.settings);
+      // Validate the daemon's effective values without applying a newer client's
+      // migration to a still-running older engine.
+      const settings = EngineSettingsSchema.parse(res.settings);
       operation.current.replaceSupported = res.replaceSupported === true;
       setState(prev => ({
-        ...prev, settings, overrides: res.overrides ?? {}, defaults: resolveEngineSettings(res.defaults),
+        ...prev, settings, overrides: res.overrides ?? {}, defaults: EngineSettingsSchema.parse(res.defaults ?? {}),
         path: res.path, loading: false, ready: true, error: res.error ?? null, replaceSupported: res.replaceSupported === true
       }));
       emitSettings(settings);
@@ -112,7 +114,7 @@ export function useDaemonSettings(connected: boolean): DaemonSettingsState {
         if (params.replace === true && !op.replaceSupported) throw unsupported();
         const res = await daemonRpc.request<MutationResult>(method, params);
         if (!current()) throw offline();
-        const settings = resolveEngineSettings(res.settings);
+        const settings = EngineSettingsSchema.parse(res.settings);
         setState(prev => ({ ...prev, settings, overrides: res.overrides ?? {}, error: res.error ?? null }));
         emitSettings(settings);
         refreshSupport = !op.replaceSupported;

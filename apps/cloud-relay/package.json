@@ -11,6 +11,7 @@
     "start": "node --env-file-if-exists=.env dist/index.js",
     "smoke": "node scripts/smoke-account.mjs",
     "test:memory": "node --import tsx --test scripts/test-cloud-memory.mjs",
+    "test:distributed": "node --import tsx --test scripts/test-distributed-offline.mjs",
     "smoke:billing": "node scripts/smoke-billing.mjs",
     "check:prod": "node --env-file-if-exists=.env scripts/preflight.mjs"
   },

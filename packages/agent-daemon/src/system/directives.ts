@@ -17,9 +17,11 @@ export function buildDirectives(): string {
     parts.push("【沟通风格】保持极简直接的工程风格，减少客套与铺垫，直奔结论与代码。");
   }
   if (personalization.outputVerbosity === "concise") {
-    parts.push("【输出详细度】回答尽量精简：先给结论，只保留必要步骤与关键信息。");
+    parts.push("【输出详细度】回答极度精简：结论先行，只给关键事实、必要步骤或代码，不铺垫、不复述问题、不加客套收尾。");
   } else if (personalization.outputVerbosity === "detailed") {
     parts.push("【输出详细度】回答需要充分展开：给出推理依据、执行步骤、风险与注意事项。");
+  } else if (personalization.tone !== "friendly") {
+    parts.push("【输出规范】结论先行、简洁直给，篇幅与问题复杂度匹配；不复述用户问题，不重复界面已展示的过程细节，省略空洞小节与客套开场/收尾。");
   }
   return parts.join("\n\n");
 }

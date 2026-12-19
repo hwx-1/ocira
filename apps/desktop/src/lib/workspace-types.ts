@@ -33,6 +33,7 @@ export interface TaskSummary {
 
 export interface ApprovalItem {
   approvalId: string;
+  canResumeWithFullAccess?: true;
   taskId: string;
   riskLevel?: "medium" | "high";
   actionType: string;

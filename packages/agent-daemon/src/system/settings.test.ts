@@ -27,17 +27,20 @@ describe("engine settings persistence", () => {
     expect(fs.existsSync(file)).toBe(false);
   });
 
-  it("resolves legacy full access without changing the file or overriding explicit approval rules", () => {
+  it("resolves legacy full access without rewriting the stored policy or explicit always/never rules", () => {
     const file = path.join(home, "permission-preset.json");
     const store = new Store(file);
     store.update({ sandbox: { mode: "full-access" }, approval: { allowedWritePaths: ["docs/"] } });
     expect(new Store(file).get().approval.policy).toBe("local-auto");
     expect(store.export().overrides.approval).toEqual({ allowedWritePaths: ["docs/"] });
-    for (const policy of ["by-risk", "always", "never"]) {
-      store.update({ approval: { policy } });
-      expect(new Store(file).get().approval.policy).toBe(policy);
+    for (const policy of ["by-risk", "workspace-auto", "always", "never"]) {
+      store.update({ sandbox: { mode: "full-access" }, approval: { policy } });
+      const reopened = new Store(file);
+      expect(reopened.get().approval.policy).toBe(["always", "never"].includes(policy) ? policy : "local-auto");
+      expect(reopened.getOverrides().approval?.policy).toBe(policy);
+      expect(store.update({ sandbox: { mode: "workspace-write" } }).approval.policy).toBe(policy);
     }
-    store.update({ approval: { policy: null } });
+    store.update({ sandbox: { mode: "full-access" }, approval: { policy: null } });
     expect(store.get().approval.policy).toBe("local-auto");
     expect(store.update({ sandbox: { mode: "read-only" } }).approval.policy).toBe("by-risk");
     store.update({ sandbox: { mode: "full-access" }, approval: { policy: "local-auto" } });
@@ -49,6 +52,16 @@ describe("engine settings persistence", () => {
     expect(store.get()).toMatchObject({
       sandbox: { mode: "workspace-write" }, approval: { policy: "by-risk", allowedWritePaths: ["docs/"] }
     });
+  });
+
+  it("resolves full-access environment defaults only after applying the active sandbox", () => {
+    const file = path.join(home, "full-env.json");
+    const store = new Store(file, deepMerge(DEFAULT_ENGINE_SETTINGS, { sandbox: { mode: "full-access" } }));
+    expect(store.get().approval.policy).toBe("local-auto");
+    expect(store.update({ sandbox: { mode: "read-only" } }).approval.policy).toBe("by-risk");
+    fs.unlinkSync(file);
+    expect(store.get().approval.policy).toBe("local-auto");
+    expect(store.get()).toBe(store.get());
   });
 
   it("merges only updated fields, replaces lists, keeps project siblings, and drops nulls back to defaults", () => {

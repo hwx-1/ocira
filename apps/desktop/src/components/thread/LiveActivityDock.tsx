@@ -46,6 +46,8 @@ export interface LiveActivityDockProps {
   detail: TaskDetail | undefined;
   /** 仅当前一轮的时间线：本轮没用到的操作不再残留显示 */
   items?: TimelineItem[];
+  /** 上方已有独立悬浮计划进度卡时，不在抽屉里重复渲染多步骤清单 */
+  hidePlanNodes?: boolean;
   onOpenChanges: () => void;
   onOpenVisual: (nodeId?: string) => void;
 }
@@ -56,7 +58,7 @@ export interface LiveActivityDockProps {
  * - 收起态：单行极简展示当前正在执行或最近编辑的文件（如「✎ 已编辑 agent-model-smoke.mjs」）；
  * - 展开态：展示多步骤任务清单 + 实时文件编辑/命令列表，并支持直达变更 Diff 或编程视图。
  */
-export function LiveActivityDock({ task, detail, items, onOpenChanges, onOpenVisual }: LiveActivityDockProps) {
+export function LiveActivityDock({ task, detail, items, hidePlanNodes = false, onOpenChanges, onOpenVisual }: LiveActivityDockProps) {
   const [expanded, setExpanded] = useState(false);
   const listRef = useRef<HTMLDivElement>(null);
 
@@ -204,7 +206,7 @@ export function LiveActivityDock({ task, detail, items, onOpenChanges, onOpenVis
   })();
 
   return (
-    <div className="w-full">
+    <div className="mb-2 w-full">
       <div className="overflow-hidden rounded-xl bg-subtle/80 py-1.5">
         {/* 头部单行摘要（无负边距、无溢出胶囊，不与上方卡片或下方输入框重叠） */}
         <div className="flex min-w-0 items-center gap-2 px-3 py-0.5 text-[12px]">
@@ -253,7 +255,7 @@ export function LiveActivityDock({ task, detail, items, onOpenChanges, onOpenVis
         {/* 展开态：完整进行列表（多步骤任务清单 + 工具/文件编辑流） */}
         {expanded && (
           <div ref={listRef} className="thread-enter mt-1.5 max-h-[248px] space-y-3 overflow-y-auto px-3.5 pt-2 pb-1">
-            {workNodes.length > 1 && (
+            {!hidePlanNodes && workNodes.length > 1 && (
               <div>
                 <div className="mb-1.5 flex items-center justify-between text-[11px] font-medium text-fg-faint">
                   <span>任务进度</span>

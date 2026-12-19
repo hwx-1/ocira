@@ -51,6 +51,7 @@ function fixture(kind: "builtin" | "cli", taskId: string, run?: { runId: string;
   const events: Record<string, unknown>[] = [];
   const record = (event: Record<string, unknown>) => events.push(event);
   const hub = Object.assign(Object.create(DaemonControlHub.prototype), {
+    distributedTaskCallbacks: new Map(),
     activeTasks: new Map([[taskId, { started: true, preparationStarted: true }]]),
     workerCurrentInstruction: new Map([[workerId, instruction.id]]),
     pendingApprovals: new Map(), workerWaiters: new Map(),

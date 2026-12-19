@@ -16,7 +16,6 @@ import {
   GitBranch,
   GitMerge,
   Image as ImageIcon,
-  ListChecks,
   Loader2,
   Network,
   Pencil,
@@ -356,6 +355,18 @@ export function TaskThread(props: TaskThreadProps) {
   // 撤回的轮次不再参与展示（同时作为「本轮」判定的基准，避免已撤回轮次的残留继续显示）
   const visibleTurns = useMemo(() => turns.filter((turn) => !recalledKeys.has(turn.key)), [turns, recalledKeys]);
   const currentRoundItems = visibleTurns[visibleTurns.length - 1]?.items ?? [];
+  const activePlan = useMemo(() => {
+    const latestTurn = visibleTurns[visibleTurns.length - 1];
+    if (!latestTurn || !detail) return null;
+    const nodes = collectTurnNodes(latestTurn.items, detail).filter((n) => !isSystemNodeId(n.nodeId));
+    if (nodes.length <= 1) return null;
+    const planItem = latestTurn.items.find((it): it is Extract<TimelineItem, { kind: "plan" }> => it.kind === "plan");
+    return {
+      round: latestTurn.round,
+      nodes,
+      goal: planItem?.plan.goalSummary?.trim() || undefined
+    };
+  }, [visibleTurns, detail]);
   const visibleTurnCount = visibleTurns.length;
   const jump = useJumpToLatest({
     ref: scrollRef,
@@ -516,7 +527,7 @@ export function TaskThread(props: TaskThreadProps) {
           />
         </div>
 
-      <div className={`${chatScrollColumn(narrowChat)} shrink-0 px-5 pt-2 pb-4`}>
+      <div className={`${chatScrollColumn(narrowChat)} relative z-20 shrink-0 px-5 pt-2 pb-4`}>
         {/* 等待处理消息栏：支持编辑排队消息、撤回、一键发送（停止当前未完成任务并立刻执行最新队列） */}
         {queuedFollowUps.length > 0 && (
           <WaitingQueueBar
@@ -554,8 +565,20 @@ export function TaskThread(props: TaskThreadProps) {
             task={task}
             detail={detail}
             items={currentRoundItems}
+            hidePlanNodes={Boolean(activePlan)}
             onOpenChanges={() => onOpenChanges()}
             onOpenVisual={openVisualForNode}
+          />
+        )}
+        {/* 悬浮式计划进度卡片：位于对话框上方，独立于对话页滚动流 */}
+        {activePlan && (
+          <PlanChecklist
+            key={`${task.id}:${activePlan.round}`}
+            nodes={activePlan.nodes}
+            expertName={expertName}
+            onOpenNode={openVisualForNode}
+            goal={activePlan.goal}
+            variant="floating"
           />
         )}
         <DecisionCard key={task.id} tasks={[{ ...task, label: task.title || task.prompt }]} />
@@ -676,6 +699,9 @@ function TurnSection({
         const steps = node.steps ?? [];
         const text = (splitFinalAnswer(steps).finalText || getNodeResultText(node)).trim();
         return Boolean(text) && text === daemonAnswer;
+      }) ?? [...workNodes].reverse().find((node) => {
+        const steps = node.steps ?? [];
+        return Boolean((splitFinalAnswer(steps).finalText || getNodeResultText(node)).trim());
       });
       answerSource = matched?.nodeId;
     }
@@ -749,7 +775,6 @@ function TurnSection({
   });
   // 图片分析属于结论，不做折叠；执行步骤单独折叠为一行。
   const visionItems = turn.items.filter((it): it is Extract<TimelineItem, { kind: "vision" }> => it.kind === "vision");
-  const planItem = processItems.find((it): it is Extract<TimelineItem, { kind: "plan" }> => it.kind === "plan");
 
   // 仅当执行过程里确实有可展开的内容时才展示折叠条，避免纯文本直出回合出现空折叠区
   const hasVisibleProcess = useMemo(() => {
@@ -758,7 +783,6 @@ function TurnSection({
       if (item.kind === "terminal" || item.kind === "approval" || item.kind === "guardian-review" || item.kind === "job" || item.kind === "worktree") {
         return true;
       }
-      if (item.kind === "plan" && item.plan.goalSummary.trim()) return true;
       if (item.kind === "node" && detail) {
         const node = detail.nodes[item.nodeId];
         if (!node) continue;
@@ -815,9 +839,6 @@ function TurnSection({
 
   const flow = detail ? (
     <div className="flex min-w-0 flex-col gap-1.5">
-      {multiStep && (
-        <PlanChecklist nodes={workNodes} expertName={expertName} onOpenNode={(id) => onOpenVisual(id)} goal={planItem?.plan.goalSummary} />
-      )}
       {processItems.map((item, i) => (
         <ProcessItemView
           key={item.kind === "guardian-review" ? `guardian-${item.approvalId}` : i}
@@ -1014,7 +1035,7 @@ function TurnSection({
         </div>
       )}
 
-      {finishItem?.receiptSummary && (
+      {finishItem?.receiptSummary && (turnStatus !== "completed" || !hasVisibleProcess || /PR |任务分支|请先核对|请检查/.test(finishItem.receiptSummary)) && (
         <div className="select-text break-words text-[12px] tabular-nums text-fg-muted">{finishItem.receiptSummary}</div>
       )}
 
@@ -1086,15 +1107,8 @@ function ProcessItemView({
   const { t } = useI18n();
   switch (item.kind) {
     case "plan":
-      // 多步骤计划由顶部计划清单承载；单步骤计划只留一行说明
-      if (multiStep || !item.plan.goalSummary.trim()) return null;
-      return (
-        <div className="flex min-w-0 items-center gap-2 py-[3px] text-[12.5px] text-fg-muted">
-          <ListChecks size={13} className="shrink-0 text-fg-faint" />
-          <span className="shrink-0">已制定计划</span>
-          <span className="min-w-0 truncate text-fg-faint" title={item.plan.goalSummary}>{item.plan.goalSummary}</span>
-        </div>
-      );
+      // 多步骤计划由顶部计划清单承载；单步骤直出不渲染“已制定计划”样板行（对齐 Codex 简洁呈现）
+      return null;
     case "node": {
       const node = detail.nodes[item.nodeId];
       if (!node) return null;

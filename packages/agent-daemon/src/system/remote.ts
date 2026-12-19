@@ -8,6 +8,7 @@ import {
   REMOTE_MIN_CLIENT_PROTOCOL_VERSION,
   REMOTE_PROTOCOL_VERSION,
   remoteE2eeRejectCode,
+  type OfflineCommandView,
   type RemoteCreatePairingResult,
   type RemotePairing,
   type RemotePairingView,
@@ -24,6 +25,7 @@ import {
   HostSession,
   frameEnvelope,
   loadOrCreateHostKey,
+  openOfflineCommand,
   parseFrameEnvelope,
   readHostKeyFingerprint
 } from "./remote-e2ee.js";
@@ -243,6 +245,9 @@ class RemoteManager {
   private connected = false;
   private lastError: string | null = null;
   private starting = false;
+  private offlineDrainTimer: NodeJS.Timeout | null = null;
+  private drainingOffline = false;
+  private distributedWakeListeners = new Set<() => void>();
 
   constructor() {
     this.store = this.readStore();
@@ -357,6 +362,178 @@ class RemoteManager {
     return true;
   }
 
+  /** 为分布式队列/离线邮箱提供当前宿主凭证（已登录云账号时自动注册宿主，不依赖配对码） */
+  public async getHostCredentials(): Promise<{ cloudUrl: string; hostId: string; hostToken: string } | null> {
+    if (!this.syncAccount()) return null;
+    const cloudUrl = cloudSession.getCloudUrl();
+    if (!cloudUrl) return null;
+    try {
+      await this.ensureHostRegistered();
+      if (!this.store.hostId || !this.store.hostToken) return null;
+      return { cloudUrl, hostId: this.store.hostId, hostToken: this.store.hostToken };
+    } catch {
+      return null;
+    }
+  }
+
+  public onDistributedQueueWake(listener: () => void): () => void {
+    this.distributedWakeListeners.add(listener);
+    return () => {
+      this.distributedWakeListeners.delete(listener);
+    };
+  }
+
+  private startOfflineDrainLoop() {
+    if (this.offlineDrainTimer) return;
+    this.offlineDrainTimer = setInterval(() => {
+      void this.drainOfflineCommands();
+    }, 20_000);
+    this.offlineDrainTimer.unref();
+  }
+
+  private stopOfflineDrainLoop() {
+    if (this.offlineDrainTimer) {
+      clearInterval(this.offlineDrainTimer);
+      this.offlineDrainTimer = null;
+    }
+  }
+
+  private async dispatchLocalRemoteRpc(
+    method: string,
+    params: Record<string, unknown>,
+    pairingId?: string | null
+  ): Promise<{ ok: true; result: Record<string, unknown> } | { ok: false; error: string }> {
+    if (!this.hub) return { ok: false, error: "本地引擎尚未就绪" };
+    return new Promise((resolve) => {
+      const reqId = `off_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      let settled = false;
+      const done = (out: { ok: true; result: Record<string, unknown> } | { ok: false; error: string }) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        client.disconnect();
+        resolve(out);
+      };
+      const client = new RemoteVirtualClient((raw) => {
+        try {
+          const msg = JSON.parse(raw) as { id?: string; result?: Record<string, unknown>; error?: { message?: string } };
+          if (msg.id !== reqId) return;
+          if (msg.error) done({ ok: false, error: msg.error.message || "远控执行失败" });
+          else done({ ok: true, result: msg.result && typeof msg.result === "object" ? msg.result : { value: msg.result } });
+        } catch {
+          // ignore non-response event frames
+        }
+      });
+      const timer = setTimeout(() => done({ ok: false, error: "离线指令本地派发超时" }), 20_000);
+      timer.unref();
+      this.hub!.attachClient(client as unknown as WebSocket, {
+        trusted: true,
+        remoteAddress: "remote",
+        ...(pairingId ? { pairingId } : {})
+      });
+      client.deliver(JSON.stringify({ jsonrpc: "2.0", id: reqId, method, params }));
+    });
+  }
+
+  /**
+   * 拉取并消费桌面离线期间积压在云端邮箱中的远控指令（支持 E2EE 零知识密文信封与权限边界复核）。
+   */
+  public async drainOfflineCommands(fetchImpl: typeof fetch = fetch): Promise<{ processed: number; completed: number; rejected: number; failed: number }> {
+    if (this.drainingOffline || !this.hub) return { processed: 0, completed: 0, rejected: 0, failed: 0 };
+    if (!engineSettings.get().remote.enabled) return { processed: 0, completed: 0, rejected: 0, failed: 0 };
+    const creds = await this.getHostCredentials();
+    if (!creds) return { processed: 0, completed: 0, rejected: 0, failed: 0 };
+
+    this.drainingOffline = true;
+    const stats = { processed: 0, completed: 0, rejected: 0, failed: 0 };
+    try {
+      const pullRes = await fetchImpl(`${creds.cloudUrl.replace(/\/$/, "")}/v1/remote/host/offline-commands/pull`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-host-token": creds.hostToken },
+        body: JSON.stringify({ limit: 20 }),
+        signal: AbortSignal.timeout(12_000)
+      });
+      if (!pullRes.ok) return stats;
+      const pulled = (await pullRes.json()) as { commands?: OfflineCommandView[] };
+      const commands = pulled.commands ?? [];
+      if (commands.length === 0) return stats;
+
+      const hostKey = loadOrCreateHostKey(daemonConfig.homeDir);
+
+      for (const cmd of commands) {
+        stats.processed += 1;
+        let method: string = cmd.actionType;
+        let params: Record<string, unknown> = {};
+
+        if (cmd.sealedEnvelope) {
+          const decrypted = openOfflineCommand(hostKey, cmd.sealedEnvelope, cmd.pairingId ?? undefined);
+          if (!decrypted) {
+            stats.rejected += 1;
+            await this.ackOfflineCommand(creds, cmd.id, { status: "rejected", errorMessage: "离线 E2EE 密文解密或配对绑定校验失败" }, fetchImpl);
+            continue;
+          }
+          try {
+            const parsed = JSON.parse(decrypted) as { method?: string; params?: Record<string, unknown> };
+            if (typeof parsed.method === "string" && parsed.method) method = parsed.method;
+            if (parsed.params && typeof parsed.params === "object" && !Array.isArray(parsed.params)) {
+              params = parsed.params;
+            }
+          } catch {
+            stats.rejected += 1;
+            await this.ackOfflineCommand(creds, cmd.id, { status: "rejected", errorMessage: "离线 E2EE 解密后载荷不是合法 JSON" }, fetchImpl);
+            continue;
+          }
+        } else if (cmd.payload && typeof cmd.payload === "object") {
+          params = cmd.payload;
+        }
+
+        // 离线指令不得绕过桌面设置页的同步范围权限边界（allowDispatch / allowApprovals / allowedProjects / allowBotReview）
+        const denial = this.checkScope(method, params);
+        if (denial) {
+          stats.rejected += 1;
+          await this.ackOfflineCommand(creds, cmd.id, { status: "rejected", errorMessage: denial }, fetchImpl);
+          continue;
+        }
+
+        const execRes = await this.dispatchLocalRemoteRpc(method, params, cmd.pairingId);
+        if (execRes.ok) {
+          stats.completed += 1;
+          await this.ackOfflineCommand(creds, cmd.id, { status: "completed", result: execRes.result }, fetchImpl);
+        } else {
+          stats.failed += 1;
+          await this.ackOfflineCommand(creds, cmd.id, { status: "failed", errorMessage: execRes.error }, fetchImpl);
+        }
+      }
+      return stats;
+    } catch (err) {
+      console.error(`[Remote] 拉取离线远控指令失败: ${String(err)}`);
+      return stats;
+    } finally {
+      this.drainingOffline = false;
+    }
+  }
+
+  private async ackOfflineCommand(
+    creds: { cloudUrl: string; hostToken: string },
+    commandId: string,
+    body: { status: "completed" | "failed" | "rejected"; result?: Record<string, unknown>; errorMessage?: string },
+    fetchImpl: typeof fetch
+  ): Promise<void> {
+    try {
+      await fetchImpl(
+        `${creds.cloudUrl.replace(/\/$/, "")}/v1/remote/host/offline-commands/${encodeURIComponent(commandId)}/ack`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "x-host-token": creds.hostToken },
+          body: JSON.stringify(body),
+          signal: AbortSignal.timeout(10_000)
+        }
+      );
+    } catch {
+      // ACK 失败时中继会在超时后重投；本地操作幂等或在下次重试处理
+    }
+  }
+
   // ---------- 生命周期 ----------
 
   public async start(): Promise<void> {
@@ -374,6 +551,8 @@ class RemoteManager {
       for (const [pairingId, pairing] of Object.entries(this.store.pairings)) {
         if (!pairing.revoked) this.connectPairing(pairingId, pairing);
       }
+      this.startOfflineDrainLoop();
+      void this.drainOfflineCommands();
     } catch (err) {
       this.lastError = err instanceof Error ? err.message : String(err);
       console.error(`[Remote] 启动失败: ${this.lastError}`);
@@ -390,6 +569,7 @@ class RemoteManager {
   }
 
   public stop(): void {
+    this.stopOfflineDrainLoop();
     for (const link of this.links.values()) this.closeLink(link);
     this.links.clear();
     this.connected = false;
@@ -526,6 +706,14 @@ class RemoteManager {
   private handleControlFrame(pairingId: string, link: PairingLink, frame: RelayFrame) {
     if (frame.sys === "error") {
       this.lastError = frame.message ?? "中继拒绝了本次连接";
+      return;
+    }
+    if (frame.sys === "offline_commands_ready") {
+      void this.drainOfflineCommands();
+      return;
+    }
+    if (frame.sys === "distributed_queue_ready") {
+      for (const listener of this.distributedWakeListeners) listener();
       return;
     }
     if (frame.sys !== "peer") return;

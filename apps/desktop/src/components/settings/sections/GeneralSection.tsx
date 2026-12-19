@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { ShieldAlert } from "lucide-react";
-import { SPEED_PRESETS, type SandboxMode, type Speed } from "@myagent/protocol-sdk";
+import { SPEED_PRESETS, type SandboxMode, type SandboxNetworkMode, type Speed, type WindowsSandboxBackend } from "@myagent/protocol-sdk";
 import { t, useI18n } from "../../../lib/i18n";
 import { formatKeys } from "../../../lib/shortcuts";
 import { useSettings } from "../context";
@@ -62,7 +62,8 @@ export function GeneralSection() {
   const policy = daemon.settings.approval.policy;
   const permissionPreset = activePermissionPreset(sandbox.mode, policy);
   const execution = daemon.settings.execution;
-  const wakeSupported = typeof navigator !== "undefined" && /Macintosh|Linux/.test(navigator.userAgent);
+  const wakeSupported = typeof navigator !== "undefined" && /Macintosh|Linux|Windows/.test(navigator.userAgent);
+  const isWindows = typeof navigator !== "undefined" && /Windows/.test(navigator.userAgent);
   const modifier = formatKeys("Mod");
   const [armedFullAccess, setArmedFullAccess] = useState(false);
   const write = useRuntimeSettingsWrite(connected && !daemon.loading && daemon.ready !== false && !daemon.saving);
@@ -123,14 +124,72 @@ export function GeneralSection() {
           </Button>
         </Row>
         <Note>{t("composer.permission.platformLimits")}</Note>
-        <Row label={t("general.allowNetwork")} desc={t("general.allowNetworkDesc")}>
-          <Switch
-            label={t("general.allowNetwork")}
-            checked={sandbox.allowNetwork}
+        <Row
+          label={isEn ? "Network access" : "沙箱网络策略"}
+          desc={isEn
+            ? "Full allows direct outbound traffic; Restricted routes through the local domain-filtering proxy; Off disables network in the sandbox."
+            : "完全放行允许直连；受限代理仅经本地托管域名白名单过滤（防 SSRF）；完全断网在内核层阻断联网。"}
+        >
+          <Segmented<SandboxNetworkMode>
+            value={sandbox.networkMode ?? (sandbox.allowNetwork ? "full" : "off")}
             disabled={write.blocked || armedFullAccess || sandbox.mode === "full-access"}
-            onChange={(allowNetwork) => void write.run(() => daemon.update({ sandbox: { allowNetwork } }))}
+            options={[
+              ["full", isEn ? "Full" : "放行"],
+              ["restricted", isEn ? "Filtered proxy" : "受限代理"],
+              ["off", isEn ? "Off" : "断网"]
+            ]}
+            onChange={(networkMode) =>
+              void write.run(() =>
+                daemon.update({ sandbox: { networkMode, allowNetwork: networkMode !== "off" } })
+              )
+            }
           />
         </Row>
+        <Row
+          label={isEn ? "Block sensitive credential reads" : "阻断读取敏感凭据目录"}
+          desc={isEn
+            ? "Deny sandboxed commands from reading ~/.ssh, ~/.aws, ~/.gnupg, ~/.kube, and engine credential files."
+            : "禁止沙箱子进程读取 ~/.ssh、~/.aws、~/.gnupg、~/.kube 与引擎凭据文件（对标 Codex 凭据保护）。"}
+        >
+          <Switch
+            label={isEn ? "Block sensitive credential reads" : "阻断读取敏感凭据目录"}
+            checked={sandbox.denySensitiveReads !== false}
+            disabled={write.blocked || armedFullAccess || sandbox.mode === "full-access"}
+            onChange={(denySensitiveReads) => void write.run(() => daemon.update({ sandbox: { denySensitiveReads } }))}
+          />
+        </Row>
+        <Row
+          label={isEn ? "Protect .git & agent config" : "保护 .git 与代理配置目录"}
+          desc={isEn
+            ? "Keep .git, .myagent, and .ocira read-only inside Workspace write sandboxes (Codex parity)."
+            : "在「工作区可写」沙箱内将 .git、.myagent 与 .ocira 保持只读保护（对标 Codex 边界）。"}
+        >
+          <Switch
+            label={isEn ? "Protect .git & agent config" : "保护 .git 与代理配置目录"}
+            checked={sandbox.protectGitDir !== false}
+            disabled={write.blocked || armedFullAccess || sandbox.mode === "full-access"}
+            onChange={(protectGitDir) => void write.run(() => daemon.update({ sandbox: { protectGitDir } }))}
+          />
+        </Row>
+        {isWindows && (
+          <Row
+            label={isEn ? "Windows sandbox backend" : "Windows 沙箱后端"}
+            desc={isEn
+              ? "Auto uses Restricted Token + Job Object (and prefers WSL2/AppContainer when network is off)."
+              : "自动模式默认使用受限 Token + Job Object，断网时优先 WSL2 / AppContainer 隔离。"}
+          >
+            <Segmented<WindowsSandboxBackend>
+              value={sandbox.windowsBackend ?? "auto"}
+              disabled={write.blocked || armedFullAccess || sandbox.mode === "full-access"}
+              options={[
+                ["auto", isEn ? "Auto" : "自动"],
+                ["restricted-token", isEn ? "Restricted Token" : "受限令牌"],
+                ["wsl2", "WSL2"]
+              ]}
+              onChange={(windowsBackend) => void write.run(() => daemon.update({ sandbox: { windowsBackend } }))}
+            />
+          </Row>
+        )}
         <Row label={t("general.autoSaveChatAssets")} desc={t("general.autoSaveChatAssetsDesc")}>
           <Switch
             label={t("general.autoSaveChatAssets")}
@@ -188,6 +247,19 @@ export function GeneralSection() {
             checked={execution.queueAutoDispatch}
             disabled={write.blocked}
             onChange={(queueAutoDispatch) => void write.run(() => daemon.update({ execution: { queueAutoDispatch } }))}
+          />
+        </Row>
+        <Row
+          label={isEn ? "Join cross-host distributed task queue" : "加入跨多机分布式共享队列"}
+          desc={isEn
+            ? "Claim cloud-queued tasks across multiple developer machines using lease renewal and fencing failover."
+            : "经云端租约机制在多台开发机间自动认领共享任务；掉线超时自动故障转移，脑裂自动中止。"}
+        >
+          <Switch
+            label={isEn ? "Join cross-host distributed task queue" : "加入跨多机分布式共享队列"}
+            checked={execution.distributedQueueEnabled === true}
+            disabled={write.blocked}
+            onChange={(distributedQueueEnabled) => void write.run(() => daemon.update({ execution: { distributedQueueEnabled } }))}
           />
         </Row>
         <Row label={t("general.followUp")} desc={isEn

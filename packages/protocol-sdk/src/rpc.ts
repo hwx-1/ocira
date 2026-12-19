@@ -131,6 +131,14 @@ export const RpcRequestSchema = z.object({
     "task.enqueue",
     "task.claim",
     "task.release",
+    "task.renewLease",
+    "queue.distributed.enqueue",
+    "queue.distributed.list",
+    "queue.distributed.claim",
+    "queue.distributed.release",
+    "queue.distributed.cancel",
+    "queue.distributed.status",
+    "remote.offlineQueue.drain",
     "task.archive",
     "task.unarchive",
     "task.rename",
@@ -599,6 +607,21 @@ export type DaemonEvent = (
       type: "task.claimed";
       taskId: string;
       workerId: string;
+      leaseEpoch?: number;
+      leaseExpiresAt?: number;
+    }
+  | {
+      type: "task.lease_renewed";
+      taskId: string;
+      workerId: string;
+      leaseEpoch: number;
+      leaseExpiresAt: number;
+    }
+  | {
+      type: "task.lease_expired";
+      taskId: string;
+      previousWorkerId: string | null;
+      leaseEpoch: number;
     }
   | {
       type: "task.released";
@@ -773,6 +796,8 @@ export type DaemonEvent = (
     }
   | {
       type: "approval.required";
+      /** UI hint only. The daemon rechecks the live attempt before resuming it. */
+      canResumeWithFullAccess?: true;
       botReminder?: boolean;
       botReminderSilent?: boolean;
       approvalId: string;
@@ -1112,6 +1137,8 @@ export interface TaskSummary {
   status: "queued" | "running" | "completed" | "failed" | "cancelled" | "interrupted" | "waiting_input";
   priority: number;
   claimedBy: string | null;
+  leaseExpiresAt?: number | null;
+  leaseEpoch?: number;
   parentTaskId: string | null;
   claimMode: "auto" | "manual";
   expertId: string | null;

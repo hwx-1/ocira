@@ -13,7 +13,7 @@ import { windowsTestHome } from "../testing/windows-environment.js";
 
 type Wire = { model: string; stream?: boolean; tools?: { function: { name: string } }[];
   response_format?: unknown; messages: { role: string; content: string }[] };
-type Event = { type: string; taskId?: string; status?: string; actionType?: string; approvalId?: string; input?: unknown };
+type Event = { type: string; taskId?: string; status?: string; actionType?: string; approvalId?: string; input?: unknown; canResumeWithFullAccess?: boolean };
 
 function launch(home: string, mode = "auto") {
   const engine = spawn(process.execPath, ["--import", "tsx", "src/index.ts"], {
@@ -142,7 +142,9 @@ test.skipIf(process.platform === "win32")("desktop shell runs the legacy preset 
     expect(outputs[0]).toContain("second-legacy");
 
     // 旧版本保存的「完全访问 + 按风险」仍按完全访问生效，不弹人工同意。
-    await app.rpc("settings.update", { patch: { approval: { policy: "by-risk" } } });
+    const updated = await app.rpc("settings.update", { patch: { approval: { policy: "by-risk" } } });
+    expect(updated.settings.approval.policy).toBe("local-auto");
+    expect(updated.overrides.approval.policy).toBe("by-risk");
     const inherited = await start("inherited");
     expect((await app.wait(inherited, "task.finished")).status).toBe("completed");
     const inheritedEvents = (await app.rpc("task.events", { taskId: inherited })).events;
@@ -156,7 +158,14 @@ test.skipIf(process.platform === "win32")("desktop shell runs the legacy preset 
     const blocked = await app.wait(other, "approval.required", "pty.execCommand");
     const selected = await start("selected");
     const pending = await app.wait(selected, "approval.required", "pty.execCommand");
+    expect(pending.canResumeWithFullAccess).toBe(true);
     const patch = { sandbox: { mode: "full-access" }, approval: { policy: "local-auto" } };
+    // Enabling the preset globally must leave both conversations paused.
+    await app.rpc("settings.update", { patch });
+    expect(await app.rpc("approval.list", {})).toEqual(expect.arrayContaining([
+      expect.objectContaining({ approvalId: blocked.approvalId }),
+      expect.objectContaining({ approvalId: pending.approvalId, canResumeWithFullAccess: true })
+    ]));
     await app.rpc("settings.update", { patch, resumeTaskId: selected });
     expect(await app.wait(selected, "approval.resolved")).toMatchObject({
       approvalId: pending.approvalId, auto: true, approved: true, resolvedBy: "policy:local-auto"

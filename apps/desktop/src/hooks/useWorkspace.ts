@@ -278,6 +278,7 @@ export function useWorkspace(enabled: boolean) {
       if (type === "approval.required") {
         const item: ApprovalItem = {
           approvalId: String(ev.approvalId),
+          ...(ev.canResumeWithFullAccess === true && { canResumeWithFullAccess: true }),
           taskId: String(ev.taskId),
           riskLevel: ev.riskLevel as ApprovalItem["riskLevel"],
           actionType: String(ev.actionType),

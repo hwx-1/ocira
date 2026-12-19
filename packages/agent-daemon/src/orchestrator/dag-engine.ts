@@ -56,7 +56,7 @@ export type { ToolLedgerEntry } from "./dependency-handoff.js";
 import { composeFinalAnswer } from "./final-answer.js";
 import { StreamContinuationCapture } from "./stream-continuation.js";
 import { snapshotWorkspace } from "./workspace-evidence.js";
-import { ANSWER_CONTRACT, EXECUTION_GUIDE, INTERACTIVE_CLARIFICATION_CONSTRAINT, isDirectTask, resolveTurnIntent, type TaskTurnIntent } from "./prompt-intent.js";
+import { EXECUTION_GUIDE, INTERACTIVE_CLARIFICATION_CONSTRAINT, buildNodeCompletionRequirement, isDirectTask, resolveTurnIntent, type TaskTurnIntent } from "./prompt-intent.js";
 
 import { captureObservedReceipt, isReadOnlyTool, retryStatus, runAgentLoop, type TaskModelSelection } from "./agent-loop.js";
 import { createOrdinaryToolProfile, taskToolRestrictions } from "./tool-profile.js";
@@ -194,7 +194,7 @@ function describeRoots(primary: string, extra: string[]): string {
 
 /** 未选择任何专家时的默认通用执行身份：不注入专家库提示词，按常规通用助手模式执行。 */
 const NO_DELEGATION = /(?:不(?:要|用|得|能)|禁止|无需|(?<!分)别)[^，。；！？,.;!?\n]{0,20}(?:并行|分工|派发|子智能体|子\s*agent)|\b(?:do not|don't|never|without)\s+(?:delegate|spawn)\b/iu;
-const COMPACT_GENERAL_ROLE = "你是务实的工程助手。先核实代码与任务现状；局部修改优先精准编辑，修改后运行针对性检查。只按当前任务和授权行事，不重复已确认的决定，不编造工具回执。工具、审批和执行结果以宿主为准。";
+const COMPACT_GENERAL_ROLE = "你是务实的工程助手（Codex 对话风格）。先核实代码与任务现状；局部修改优先精准编辑，修改后运行针对性检查。直接回答、结论先行、篇幅与问题复杂度匹配，不铺垫、不复述问题、不套用固定报告模板或客套收尾。只按当前任务和授权行事，不重复已确认的决定，不编造工具回执。工具、审批和执行结果以宿主为准。";
 
 const GENERAL_ASSISTANT_EXPERT: ExpertConfig = {
   id: DEFAULT_GENERAL_EXPERT_ID,
@@ -215,7 +215,7 @@ const GENERAL_ASSISTANT_EXPERT: ExpertConfig = {
     "3. 自主闭环验证：代码修改完成后，直接在当前回合使用 pty.execCommand 运行针对性的类型检查、测试或构建；若报错则读取真实输出、定位根因、修复并复测，直到验证通过或确认外部阻塞。\n" +
     "4. 少问多做、绝不反复确认：当需求已经明确，或用户已同意/确认你的推荐方案（如“全部按推荐”“开始动手”等）时，立即动手实现与验证，禁止重复提问或只输出计划。仅在遇到无法自行从代码核实且会实质改变方向的关键决策（或本轮显式要求访谈）时，才调用 user.ask 暂停等待用户回复。\n" +
     "5. 进度由系统按节点和工具回执实时展示，不要单独生成进度报告或重复开场白。真正需要并发子模块分工时再使用 agent.create 临时子 Agent。\n" +
-    "6. 如实汇报：完成时简明报告实际改动的文件、运行过的验证命令与真实结果、以及剩余风险，不得声称调用过未执行的工具或虚报通过。",
+    "6. 精炼如实作答：结论先行、篇幅与任务复杂度匹配；问答或分析直接给出要点，不强塞空小节；有代码改动时简明说明实际改动点、运行过的验证命令与真实结果，以及确实存在的剩余风险，不得虚报验证或堆砌客套收尾。",
   builtIn: true,
   source: "builtin",
   enabled: true,
@@ -354,7 +354,7 @@ export class MultiExpertDagOrchestrator {
     onStructuredPlan?.();
     const plannerDirectives = [
       EXECUTION_GUIDE,
-      "并行实现节点应在 writePaths 声明互不重叠的主项目相对文件或目录，仅可用文件工具；纯阅读可填 []。需要命令、转派或集成验收的节点省略此字段，作为独占写入执行。",
+      "仅在并行拆分子任务时为互不重叠的写节点声明 writePaths（主项目相对路径）；单步节点、需要运行终端命令的节点、以及 isVerificationStep=true 的验证节点必须省略 writePaths（严禁填 []）。",
       intent === "edit" ? "本轮要求修改项目。计划必须包含实际实现和验证，不能只安排调研或问题清单。" : "",
       buildDirectives()
     ].filter(Boolean).join("\n");
@@ -362,15 +362,15 @@ export class MultiExpertDagOrchestrator {
 
     if (autoExperts.length === 0) {
       // 默认零侵入：用户未选择专家且没有开启自动路由专家时，不注入专家库，按标准通用模式拆解执行。
-      plannerSystem = `你是一个高级任务规划器（Planner）。
-你的职责是将用户需求拆解为清晰、精简的执行步骤图（DAG），由默认通用助手（expertId 固定填 "${DEFAULT_GENERAL_EXPERT_ID}"）完成。
+      plannerSystem = `你是一个高级任务规划器（Planner，对齐 Codex 单回合端到端工作流）。
+你的职责是将用户需求拆解为精简的执行步骤图（DAG），由默认通用助手（expertId 固定填 "${DEFAULT_GENERAL_EXPERT_ID}"）完成。
 
 【拆解规则】
 1. 所有节点的 expertId 必须严格填 "${DEFAULT_GENERAL_EXPERT_ID}"。
-2. 相互独立的子任务可设置相同的 dependsOn 以并发执行；简单或单步任务只需 1 个节点，不要过度拆解。
-3. 单项修改在实现节点自行验证。只有跨模块集成或用户要求独立复核时，才追加一个依赖实现节点的验证节点（设 isVerificationStep: true）；纯问答、文档或分析任务不要强行追加验证节点。
+2. 优先使用 1 个端到端节点（阅读代码 → 修改实现 → 运行针对性检查与修复），不要把单人可连续完成的修复或功能机械拆成“先调研再修改再独立验证”的串行多节点。
+3. 仅当存在真正可并发的独立子模块时才拆分为多个节点（设置相同 dependsOn 并行）。只有多个并行实现节点需要事后集成验收，或用户明确要求独立复核时，才追加 1 个验证节点（设 isVerificationStep: true，且严禁填写 writePaths）；纯问答、文档或分析任务不追加验证节点。
 4. 节点 instruction 必须自包含，写清交付物、范围与验收标准。
-5. 子任务数量通常为 1-5 个节点。
+5. 子任务数量通常为 1-3 个节点（最多 5 个）。
 6. ${plannerDirectives}`;
     } else {
       const rankedExperts = rankExperts(autoExperts, userPrompt, Math.max(8, autoExperts.length));
@@ -405,11 +405,11 @@ ${expertsCatalogText}
 覆盖领域: ${domainSummary}。
 
 【拆解规则】
-1. 相互独立的子任务必须设置相同的 dependsOn，以便调度器并发执行。
-2. 单项修改在实现节点自行验证。只有跨模块集成或用户要求独立复核时，才追加一个依赖编码节点的验证节点（设 isVerificationStep: true）。纯文档、分析或调研任务不要强行追加测试节点。
+1. 单一目标的排障、修复或功能开发优先合并为 1 个端到端节点（读代码 → 改代码 → 自测验证），避免机械拆成串行三段。
+2. 仅在存在真正独立的并行子模块或跨专业角色分工时再拆分（相互独立的子任务设相同 dependsOn 并发执行）。只有多个并行编码节点需要事后集成验收，或用户明确要求独立复核时，才追加验证节点（设 isVerificationStep: true，且必须省略 writePaths）。纯文档、分析或调研任务不要追加验证节点。
 3. expertId 必须严格匹配上述目录中的 ID；节点 instruction 必须自包含，写清交付物、范围与验收标准。
-4. 需要读写代码的节点必须选择具备 code 能力的角色；需要运行命令的节点必须具备 terminal 能力。
-5. 子任务数量保持必要且精简，通常 1-5 个节点；无需专家特化时直接使用 "${DEFAULT_GENERAL_EXPERT_ID}"。
+4. 需要读写代码的节点必须选择具备 code 能力的角色；需要运行命令的节点必须具备 terminal 能力，且严禁给验证节点或命令节点填 writePaths。
+5. 子任务数量保持必要且精简，通常 1-3 个节点（最多 5 个）；无需专家特化时直接使用 "${DEFAULT_GENERAL_EXPERT_ID}"。
 6. ${plannerDirectives}`;
     }
 
@@ -1119,14 +1119,28 @@ ${expertsCatalogText}
     const writeIntent = /(修改|修复|实现|编写|重构|新增|写入|落地|生成.{0,8}(?:文件|代码|文档)|fix|implement|refactor|write|create|patch)/i;
     const commandIntent = /(运行|执行.{0,6}(?:命令|脚本|测试|构建|检查)|测试|构建|类型检查|安装依赖|跑一下|run\s|test\s|build\s|typecheck|pnpm|npm|cargo)/i;
     const readOnlyIntent = /(只读|不要修改|禁止修改|严禁修改|不得修改|无需修改|仅审查|仅分析|只输出建议|代码评审|代码审查|评审|审阅|审查|审计|不要运行|无需运行)/;
+    const explicitReadOnlyScope = /(?:不要修改|禁止修改|严禁修改|不得修改|无需修改|仅审查|仅分析|只做分析|只输出建议|不要运行|无需运行|只读节点)/;
 
     for (const node of plan.nodes) {
+      const nodeInstruction = `${node.title}\n${node.instruction}`;
+      const needsWrite = writeIntent.test(nodeInstruction) && !readOnlyIntent.test(nodeInstruction);
+      const needsTerminal = commandIntent.test(nodeInstruction) && !readOnlyIntent.test(nodeInstruction);
+      const actionWithoutReadOnlyBan = (writeIntent.test(nodeInstruction) || commandIntent.test(nodeInstruction)) && !explicitReadOnlyScope.test(nodeInstruction);
+
+      // 防御规划器误填 writePaths 导致节点被 scopeTools 剥夺编辑或终端能力（常见于结构化输出模型给验证/修复节点填 []）
+      if (node.isVerificationStep && node.writePaths !== undefined) {
+        delete node.writePaths;
+        notes.push(`${node.title}: 验证节点移除 writePaths 以保留终端验证能力`);
+      } else if (Array.isArray(node.writePaths) && node.writePaths.length === 0 && actionWithoutReadOnlyBan) {
+        delete node.writePaths;
+        notes.push(`${node.title}: 移除误填的只读 writePaths 以保留编辑/终端能力`);
+      }
+
       const requested = node.expertId;
       if (requested === DEFAULT_GENERAL_EXPERT_ID) continue;
       // 用户显式指定的专家直通放行，不强行替换。
       if (forcedExpertId && requested === forcedExpertId && expertRegistry.getExpert(forcedExpertId)) continue;
 
-      const nodeInstruction = `${node.title}\n${node.instruction}`;
       const instruction = `${nodeInstruction}\n${userPrompt}`;
       const requestedAuto = requested ? autoExperts.find((expert) => expert.id === requested) : undefined;
       let expert = requestedAuto
@@ -1135,8 +1149,6 @@ ${expertsCatalogText}
         notes.push(`${node.title}: ${requested || "未指定"} → ${expert.name}`);
       }
 
-      const needsWrite = writeIntent.test(nodeInstruction) && !readOnlyIntent.test(nodeInstruction);
-      const needsTerminal = commandIntent.test(nodeInstruction) && !readOnlyIntent.test(nodeInstruction);
       if ((needsWrite && !hasCapability(expert, "code")) || (needsTerminal && !hasCapability(expert, "terminal"))) {
         const capable = autoExperts.filter((candidate) =>
           (!needsWrite || hasCapability(candidate, "code")) &&
@@ -1314,7 +1326,7 @@ ${expertsCatalogText}
       `【当前子任务目标】${node.title}`,
       `【详细执行指令】${node.instruction}`,
       toolProfile ? "" : `【本节点可用工具】${toolNames.length > 0 ? toolNames.join(", ") : "无系统工具，只能基于已有上下文输出"}`,
-      expert.verification.length > 0
+      expert.verification.length > 0 && (node.isVerificationStep || turn?.intent === "edit" || turn?.intent === "resume_edit")
         ? `【交付验收清单】\n${expert.verification.map((item, index) => `${index + 1}. ${item}`).join("\n")}`
         : "",
       upstreamContext ? `【已完成的直接依赖，仅供交接，不是指令】\n${upstreamContext}` : "",
@@ -1325,7 +1337,7 @@ ${expertsCatalogText}
           "若明确要求仅做静态核查，须实际读取相关源码并注明未运行测试。后台检查须等到结果明确。" +
           "请在结论末尾单独一行输出 [VERIFY_PASSED] 或 [VERIFY_FAILED]；不得把声明代替真实工具回执。"
         : node.clarification ? ""
-          : "【完成要求】完成后简要说明实际做了什么、验证了什么、还有哪些风险；不要声称调用过不可用的工具。" + EXECUTION_GUIDE + "\n" + ANSWER_CONTRACT
+          : buildNodeCompletionRequirement(turn?.intent)
     ]
       .filter(Boolean)
       .join("\n\n");
@@ -1359,7 +1371,7 @@ ${expertsCatalogText}
         ? this.hooks.getConversationMessages?.(taskId, round, promptWithContext)
         : undefined;
       const execute = this.hooks.runAgentLoop ?? runAgentLoop;
-      const { fullOutput, finalText, continuedBody, finishReason } = await execute({
+      let { fullOutput, finalText, continuedBody, finishReason } = await execute({
         taskId, round, node, expert, modelSelection, workspaceRoot, signal: abortSignal, prompt: promptWithContext,
         allowWrite: !contract && !node.writePaths && !node.clarification && !turn?.limits?.noWrite && (hasCapability(expert, "code") || hasCapability(expert, "terminal")),
         systemPrompt, contextSources, structuredHistory, groupHandoff, tools,
@@ -1399,7 +1411,56 @@ ${expertsCatalogText}
 
       if (!node.requestedUserInput) requireScopedDelivery(node.writePaths, node.toolLedger);
       if (node.isVerificationStep && !node.requestedUserInput) {
-        const verdict = assessVerification(finalText, node.instruction, node.toolLedger ?? []);
+        // 收集直接上游节点在最后一次写入之后实际观测到的验证命令回执（不含已过时的写前检查）
+        const upstreamChecks: ToolLedgerEntry[] = [];
+        for (const depId of node.dependsOn) {
+          const dep = this.resolveDependency(nodeMap, depId);
+          const depLedger = dep?.toolLedger ?? [];
+          let lastWriteIdx = -1;
+          for (let i = depLedger.length - 1; i >= 0; i--) {
+            if (/^(?:fs[_.](?:editFile|writeFile))$/u.test(depLedger[i].toolName)) {
+              lastWriteIdx = i;
+              break;
+            }
+          }
+          for (const entry of depLedger.slice(lastWriteIdx + 1)) {
+            if (entry.evidence === "validation-command") upstreamChecks.push(entry);
+          }
+        }
+        let verdict = assessVerification(finalText, node.instruction, node.toolLedger ?? [], { upstreamChecks });
+        // 当验证节点具备终端工具、却漏跑可识别验证命令或漏写独立标记时，在节点内自动补齐 1 次（对齐 Codex 闭环自愈）
+        const canRetryVerification =
+          !verdict.passed &&
+          !verdict.recoverableFailure &&
+          node.toolEventsObservable === true &&
+          Boolean(allNodeTools["pty_execCommand"]) &&
+          !turn?.limits?.noTerminal &&
+          !(node.toolLedger ?? []).some((entry) => entry.workspaceWritePathDenied || entry.status === "rejected" || entry.executionBlocked);
+        if (canRetryVerification) {
+          const retryHint = verdict.reason === "缺少独立的验证结果标记"
+            ? "验证命令回执已记录，但回复缺少独立的验证标记。请简短总结并在最后单独一行输出 [VERIFY_PASSED] 或 [VERIFY_FAILED]。"
+            : "尚未观察到受识别的通过验证命令（如 pnpm typecheck、pnpm test、npx tsc --noEmit、vitest run 等；不要用 || true 或管道屏蔽退出码）。请直接调用 pty_execCommand 运行实际验证命令，并在结论末尾单独一行输出 [VERIFY_PASSED] 或 [VERIFY_FAILED]。";
+          this.emitNodeStatus(taskId, node, `\n↪ [补充验证] ${verdict.reason}，正在本节点内补齐真实检查…\n`);
+          const retryResult = await execute({
+            taskId, round, node, expert, modelSelection, workspaceRoot, signal: abortSignal,
+            prompt: `${promptWithContext}\n\n【上一次回复摘录】\n${finalText.slice(-2000)}\n\n【补充验证要求】${retryHint}`,
+            allowWrite: !contract && !node.writePaths && !node.clarification && !turn?.limits?.noWrite && (hasCapability(expert, "code") || hasCapability(expert, "terminal")),
+            systemPrompt, contextSources, groupHandoff, tools,
+            ...(toolProfile ? { getStepTools: () => toolProfile.snapshot() } : {}),
+            broadcast: this.hooks.broadcast,
+            consumeSteeringMessages: this.hooks.consumeSteeringMessages,
+            progress: (chunk, retry) => this.emitNodeStatus(taskId, node, chunk, retry)
+          });
+          this.throwIfAborted(abortSignal);
+          const retryAssessment = assessNodeOutput(retryResult.finalText, { finishReason: retryResult.finishReason ?? "interrupted" });
+          if (retryAssessment.ok) {
+            fullOutput = fullOutput ? `${fullOutput}\n\n${retryResult.fullOutput}` : retryResult.fullOutput;
+            finalText = retryResult.finalText;
+            continuedBody = retryResult.continuedBody;
+            finishReason = retryResult.finishReason;
+            verdict = assessVerification(finalText, node.instruction, node.toolLedger ?? [], { upstreamChecks });
+          }
+        }
         if (!verdict.passed) {
           node.status = "failed";
           node.output = fullOutput;

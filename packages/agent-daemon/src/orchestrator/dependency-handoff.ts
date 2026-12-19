@@ -24,13 +24,65 @@ export interface DependencyHandoff {
 }
 
 const normalizeName = (name: string) => name.replaceAll("_", ".");
-const CHECK_COMMAND = /^(?:npm|pnpm|yarn|bun)(?:\s+(?:--(?:filter[=\s]\S+|silent|quiet)|-[wq]))*\s+(?:run\s+)?(?:test(?=[:\s]|$)|lint(?=[:\s]|$)|typecheck(?=[:\s]|$)|check(?=[:\s]|$)|build(?=[:\s]|$)|exec\s+(?:tsc|vitest|jest|eslint)\b|(?:vitest|jest|tsc|eslint)\b)|^(?:npx|bunx)\s+(?:--no-install\s+)?(?:tsc|vitest|jest|eslint|biome)\b|^(?:\.\/node_modules\/\.bin\/)?(?:tsc|vitest|jest|eslint|pytest|swiftlint)\b|^(?:python(?:3|\.\d+)?\s+-m\s+(?:pytest|unittest|mypy|ruff)\b|(?:cargo|go)\s+(?:test|check|build|vet|clippy)\b|swift\s+(?:test|build)\b|xcodebuild\s+.*\b(?:build|test|build-for-testing)\b|git\s+diff\b.*\s--check\b|(?:make|just)\s+(?:test|check|lint|build)\b)/i;
+const ENV_ASSIGNMENT_PREFIX = /^(?:[A-Za-z_][A-Za-z0-9_]*=(?:'[^']*'|"[^"$`\\]*"|[^\s"'`$;&|<>]+)\s+)+/u;
+const SAFE_CD_SEGMENT = /^cd\s+(?:--\s+)?(?:'[^'\r\n;&|<>`$]+'|"[^"\r\n;&|<>`$]+"|[^\s'"\r\n;&|<>`$]+)$/u;
+const TRAILING_STDERR_REDIRECT = /(?:\s+(?:2>&1|1>&2))+$/u;
+const PKG_MANAGER_FLAGS = "(?:--(?:filter(?:=|\\s+)\\S+|dir(?:=|\\s+)\\S+|prefix(?:=|\\s+)\\S+|cwd(?:=|\\s+)\\S+|workspace(?:=|\\s+)\\S+|silent|quiet|recursive)|-[CF](?:\\s+\\S+)?|-[wqr])";
+const CHECK_RUNNER_BIN = "(?:tsc|vue-tsc|svelte-check|vitest|jest|eslint|biome|oxlint|mocha|ava|playwright|cypress|prettier|pytest|mypy|ruff|flake8|pylint|pyright|swiftlint)";
+const CHECK_COMMAND = new RegExp(
+  [
+    // npm / pnpm / yarn / bun scripts & exec
+    `^(?:npm|pnpm|yarn|bun)(?:\\s+${PKG_MANAGER_FLAGS})*\\s+(?:run\\s+)?(?:(?:test|lint|typecheck|type-check|check|build|verify|smoke|format:check)(?=[:\\s]|$)|exec\\s+(?:${CHECK_RUNNER_BIN}\\b|(?:tsx|node)\\s+--test\\b|astro\\s+check\\b)|dlx\\s+${CHECK_RUNNER_BIN}\\b|${CHECK_RUNNER_BIN}\\b)`,
+    // npx / bunx / pnpx
+    `^(?:npx|bunx|pnpx)\\s+(?:--(?:no-install|yes)\\s+|-[yn]\\s+)*(?:${CHECK_RUNNER_BIN}\\b|tsx\\s+--test\\b|astro\\s+check\\b)`,
+    // Direct test / lint / typecheck binaries
+    `^(?:\\.\\/node_modules\\/\\.bin\\/)?${CHECK_RUNNER_BIN}\\b`,
+    // Node / tsx / Deno built-in test & check runners
+    `^(?:node|tsx)\\s+--test\\b`,
+    `^deno\\s+(?:test|check|lint)\\b`,
+    // Python / Rust / Go / Swift / Xcode / JVM / .NET / Dart / Make / Git
+    `^python(?:3|\\.\\d+)?\\s+-m\\s+(?:pytest|unittest|mypy|ruff|flake8|py_compile|compileall)\\b`,
+    `^(?:cargo|go)\\s+(?:test|check|build|vet|clippy)\\b`,
+    `^swift\\s+(?:test|build)\\b`,
+    `^xcodebuild\\s+.*\\b(?:build|test|build-for-testing)\\b`,
+    `^git\\s+diff\\b.*\\s--check\\b`,
+    `^(?:make|just)\\s+(?:test|check|lint|build|verify)\\b`,
+    `^(?:(?:\\.\\/)?gradlew?|mvn|\\.\\/mvnw)\\s+(?:test|check|verify|compile|build)\\b`,
+    `^(?:dotnet|flutter|dart)\\s+(?:test|build|analyze)\\b`
+  ].join("|"),
+  "i"
+);
 
-/** Reject trivial shell success masks and arbitrary commands as verification evidence. */
+function isSingleValidationSegment(rawSegment: string): boolean {
+  const cleaned = rawSegment.trim().replace(TRAILING_STDERR_REDIRECT, "").trim();
+  if (!cleaned) return false;
+  if (/[<>|;`\r\n]|\$\(/u.test(cleaned)) return false;
+  if (/(?:^|\s)(?:--(?:help|version|listTests|list|showConfig|init|dry-run|noEmitOnError=false)(?:\s|$|=)|-h(?:\s|$))/iu.test(cleaned)) {
+    return false;
+  }
+  const withoutEnv = cleaned.replace(ENV_ASSIGNMENT_PREFIX, "").trim();
+  return CHECK_COMMAND.test(withoutEnv);
+}
+
+/**
+ * Reject trivial shell success masks (`|| true`, `;`, pipelines) and arbitrary commands as verification evidence,
+ * while accepting real-world `&&`-chained validation commands, leading `cd <dir>`, env prefixes, and safe `2>&1`.
+ */
 export function isValidationCommand(command?: string): boolean {
-  return Boolean(command && !/[\r\n;&|<>`]|\$\(/u.test(command) &&
-    !/(?:^|\s)(?:--(?:help|version|listTests|list|showConfig|init|dry-run|noEmitOnError=false)(?:\s|$|=)|-h(?:\s|$))/iu.test(command) &&
-    CHECK_COMMAND.test(command.trim()));
+  if (!command) return false;
+  const trimmed = command.trim();
+  if (!trimmed) return false;
+  // Disallow newlines, semicolons, OR-chains, pipes, backticks, subshells, and background `&` (only `&&` allowed).
+  if (/[\r\n;|`]|\$\(|\|\||(?<![&>])&(?!&)/u.test(trimmed)) return false;
+  const segments = trimmed.split(/\s*&&\s*/u).map((s) => s.trim());
+  if (segments.some((s) => !s)) return false;
+  let sawCheck = false;
+  for (const segment of segments) {
+    if (SAFE_CD_SEGMENT.test(segment)) continue;
+    if (!isSingleValidationSegment(segment)) return false;
+    sawCheck = true;
+  }
+  return sawCheck;
 }
 
 export function toolTargetFromArgs(args: unknown): string | undefined {
@@ -72,7 +124,9 @@ export function classifyToolReceipt(toolName: string, target: string | undefined
   // Do not forward command arguments, search queries or URLs to other workers:
   // these may contain credentials. A known validation runner is enough for a downstream check.
   const sanitized = command
-    ? (marker === "validation-command" ? command.match(/^[-./\w]+/u)?.[0] : undefined)
+    ? (marker === "validation-command"
+      ? command.replace(/^(?:cd\s+\S+\s*&&\s*)*/u, "").replace(ENV_ASSIGNMENT_PREFIX, "").match(/^[-./\w]+/u)?.[0]
+      : undefined)
     : /^(?:fs\.(?:readFile|editFile|writeFile|listDir)|git\.fileDiff)$/u.test(name) ? visibleTarget : undefined;
   const workspaceWrite = isWorkspaceWriteTool(name);
   const workspaceWritePathDenied = failed && workspaceWrite && obj?.code === WORKSPACE_WRITE_PATH_DENIED;
@@ -138,12 +192,32 @@ export function formatDependencyHandoffs(records: readonly DependencyHandoff[]):
 const STATUS_LINE = /^(?:\s*(?:\*\*)?)\[(VERIFY_PASSED|VERIFY_FAILED)\](?:\*\*)?(?:$|[\s:：])/u;
 const STATIC_ONLY = /(?:仅|只做|只进行)(?:做|进行)?(?:静态|源码审查|代码审查)|(?:静态(?:核[查验]|审[核查计]|分析)|只读审查)(?:为主|即可|，不运行|，无需构建)|\bstatic[- ](?:only|review|analysis)\b|\bread[- ]only (?:audit|review)\b/iu;
 
+function extractVerificationMarker(result: string): "VERIFY_PASSED" | "VERIFY_FAILED" | undefined {
+  let fenced = false;
+  let found: "VERIFY_PASSED" | "VERIFY_FAILED" | undefined;
+  for (const rawLine of result.replace(/\r\n?/gu, "\n").split("\n")) {
+    const trimmed = rawLine.trim();
+    if (/^```/u.test(trimmed)) {
+      fenced = !fenced;
+      continue;
+    }
+    if (fenced || !trimmed) continue;
+    const match = STATUS_LINE.exec(trimmed);
+    if (match) found = match[1] as "VERIFY_PASSED" | "VERIFY_FAILED";
+  }
+  return found;
+}
+
 /** Evidence gates command-based verification but never asserts the test suite is exhaustive. */
-export function assessVerification(result: string, instruction: string, entries: readonly ToolLedgerEntry[]): {
+export function assessVerification(
+  result: string,
+  instruction: string,
+  entries: readonly ToolLedgerEntry[],
+  options?: { upstreamChecks?: readonly ToolLedgerEntry[] }
+): {
   passed: boolean; evidence?: "command" | "static"; recoverableFailure?: boolean; reason?: string;
 } {
-  const line = result.trim().split("\n").at(-1) ?? "";
-  const marker = STATUS_LINE.exec(line.trim())?.[1];
+  const marker = extractVerificationMarker(result);
   const checks = entries.filter((entry) => entry.evidence === "validation-command");
   let lastDeniedWrite = -1;
   let correctedWrite = -1;
@@ -180,6 +254,23 @@ export function assessVerification(result: string, instruction: string, entries:
   }
   if (marker !== "VERIFY_PASSED") return { passed: false, reason: "缺少独立的验证结果标记" };
   if (checkedAfterCorrection && !hadFailures && !outstanding) return { passed: true, evidence: "command" };
+  // 本节点未改写文件且无失败工具时，若直接上游节点在最后一次写入之后已观察到全部通过的验证命令，
+  // 且本节点完成了源码/差异核对并确认 [VERIFY_PASSED]，沿用真实已观测的命令证据。
+  if (
+    latestChecks.size === 0 &&
+    !entries.some((entry) => entry.status !== "ok" || /^(?:fs[_.](?:editFile|writeFile))$/u.test(entry.toolName)) &&
+    options?.upstreamChecks?.length
+  ) {
+    const upstreamLatest = new Map(
+      options.upstreamChecks
+        .filter((entry) => entry.evidence === "validation-command")
+        .map((entry) => [entry.checkKey ?? entry.target, entry])
+    );
+    const upstreamPassed = upstreamLatest.size > 0 && [...upstreamLatest.values()].every((entry) => entry.status === "ok");
+    if (upstreamPassed && entries.some((entry) => entry.evidence === "source-read")) {
+      return { passed: true, evidence: "command" };
+    }
+  }
   if (latestChecks.size === 0 && STATIC_ONLY.test(instruction) && entries.some((entry) => entry.evidence === "source-read") &&
     !entries.some((entry) => entry.status !== "ok" || /^(?:fs[_.](?:editFile|writeFile)|pty[_.]execCommand)$/u.test(entry.toolName))) {
     return { passed: true, evidence: "static" };

@@ -728,6 +728,87 @@ export class CloudApi {
     for (const listener of this.listeners) listener(session);
   }
 
+  // ---------- 离线远控指令邮箱 / 云端回退执行 / 跨宿主分布式队列 ----------
+
+  public async enqueueOfflineCommand(input: {
+    hostId: string;
+    pairingId?: string;
+    clientCommandId?: string;
+    actionType:
+      | "task.start"
+      | "task.enqueue"
+      | "task.followUp"
+      | "task.cancel"
+      | "approval.resolve"
+      | "task.reviewBotResult"
+      | "worktree.apply"
+      | "worktree.discard";
+    targetTaskId?: string;
+    payload?: Record<string, unknown>;
+    sealedEnvelope?: {
+      v: 1;
+      ephemeralPublicKeyB64: string;
+      ivB64: string;
+      ciphertextB64: string;
+      pairingId: string;
+    };
+    ttlMs?: number;
+  }): Promise<{ command: Record<string, unknown>; deduplicated: boolean }> {
+    return this.authedRequest("POST", "/v1/remote/offline-commands", { body: input });
+  }
+
+  public async listOfflineCommands(params: { hostId?: string; status?: string; limit?: number } = {}): Promise<{
+    commands: Array<Record<string, unknown>>;
+  }> {
+    return this.authedRequest("GET", `/v1/remote/offline-commands${historyQuery(params)}`);
+  }
+
+  public async cancelOfflineCommand(commandId: string): Promise<{ cancelled: boolean }> {
+    return this.authedRequest("DELETE", `/v1/remote/offline-commands/${encodeURIComponent(commandId)}`);
+  }
+
+  public async runCloudFallbackTask(input: {
+    prompt: string;
+    title?: string;
+    model?: string;
+    taskId?: string;
+    mode?: "cloud-only" | "fallback";
+  }): Promise<{
+    taskId: string;
+    deviceId: string;
+    round: number;
+    status: "running" | "completed" | "failed";
+    answer?: string;
+    model?: string;
+    createdAt: number;
+    updatedAt: number;
+  }> {
+    return this.authedRequest("POST", "/v1/remote/cloud-tasks", { body: input });
+  }
+
+  public async enqueueDistributedTask(input: {
+    prompt: string;
+    workspaceHint?: string;
+    requiredCapabilities?: string[];
+    targetHostId?: string;
+    priority?: number;
+    claimMode?: "auto" | "manual";
+    expertId?: string;
+    idempotencyKey?: string;
+  }): Promise<{ task: Record<string, unknown>; deduplicated: boolean }> {
+    return this.authedRequest("POST", "/v1/queue/tasks", { body: input });
+  }
+
+  public async listDistributedTasks(params: { status?: string; limit?: number } = {}): Promise<{
+    tasks: Array<Record<string, unknown>>;
+  }> {
+    return this.authedRequest("GET", `/v1/queue/tasks${historyQuery(params)}`);
+  }
+
+  public async cancelDistributedTask(taskId: string): Promise<{ cancelled: boolean }> {
+    return this.authedRequest("DELETE", `/v1/queue/tasks/${encodeURIComponent(taskId)}`);
+  }
+
   // ---------- HTTP 基建 ----------
 
   private async rawRequest<T>(method: string, path: string, options: RequestOptions = {}, baseUrl = this.baseUrl): Promise<T> {

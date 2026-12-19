@@ -82,9 +82,17 @@ export type TimelineItem =
   | { kind: "vision"; key: string; summary: string; attachmentIds: string[]; seq: number }
   | { kind: "finished"; key: string; status: string; error?: string; receiptSummary?: string; seq: number };
 
+export interface TimelineFinalAnswer {
+  round: number;
+  text: string;
+  status: string;
+  sourceNodeId?: string;
+}
+
 export interface TaskTimelineState {
   items: TimelineItem[];
   nodes: Record<string, TimelineNode>;
+  finalAnswers?: Record<number, TimelineFinalAnswer>;
   lastSeq: number;
   loaded: boolean;
   finished?: string;
@@ -118,6 +126,7 @@ const HANDLED_TYPES = new Set([
   "approval.expired",
   "job.started",
   "job.finished",
+  "task.final_answer",
   "task.finished",
   "task.follow_up",
   "task.follow_up_queued",
@@ -140,6 +149,11 @@ export function getNodeResultText(node: TimelineNode): string {
   const direct = node.resultText.trim();
   if (direct) return direct;
   return stripStatusBanners(node.output);
+}
+
+/** 读取本轮由 daemon 收口的唯一最终答案（无则返回空串，由调用方回退到旧节点提取） */
+export function getFinalAnswer(state: TaskTimelineState | undefined, round: number): string {
+  return state?.finalAnswers?.[round]?.text.trim() ?? "";
 }
 
 /**
@@ -287,7 +301,8 @@ export function applyTaskEvents(state: TaskTimelineState, events: RemoteDaemonEv
       draft = {
         ...state,
         items: [...state.items],
-        nodes: { ...state.nodes }
+        nodes: { ...state.nodes },
+        ...(state.finalAnswers ? { finalAnswers: { ...state.finalAnswers } } : {})
       };
     }
     return draft;
@@ -529,11 +544,32 @@ export function applyTaskEvents(state: TaskTimelineState, events: RemoteDaemonEv
       continue;
     }
 
+    if (type === "task.final_answer") {
+      const round = readRound(event.round) ?? latestRound(current.items) ?? 1;
+      const text = readString(event.finalAnswer).trim();
+      const status = readString(event.status) || "completed";
+      const sourceNodeId = readString(event.sourceNodeId) || undefined;
+      if (text) {
+        current.finalAnswers = {
+          ...(current.finalAnswers ?? {}),
+          [round]: { round, text, status, ...(sourceNodeId ? { sourceNodeId } : {}) }
+        };
+      }
+      continue;
+    }
+
     if (type === "task.finished") {
       const status = readString(event.status) || "completed";
       const error = readString(event.error) || undefined;
       const receiptSummary = readString(event.receiptSummary) || undefined;
       const round = readRound(event.round) ?? latestRound(current.items) ?? 1;
+      const terminalAnswer = readString(event.finalAnswer).trim();
+      if (terminalAnswer && !current.finalAnswers?.[round]) {
+        current.finalAnswers = {
+          ...(current.finalAnswers ?? {}),
+          [round]: { round, text: terminalAnswer, status }
+        };
+      }
       const key = `finished:${round}`;
       const idx = current.items.findIndex((it) => it.kind === "finished" && it.key === key);
       if (idx >= 0) {

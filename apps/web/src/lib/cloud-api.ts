@@ -12,7 +12,14 @@ import {
   type CloudTaskDetail,
   type CloudTaskEventPage,
   type CloudTaskSummary,
-  type CloudUserProfile
+  type CloudUserProfile,
+  type CloudFallbackTaskInput,
+  type CloudFallbackTaskResult,
+  type DistributedTaskEnqueueInput,
+  type DistributedTaskView,
+  type EnqueueOfflineCommandInput,
+  type OfflineCommandView,
+  type RemoteHost
 } from "@myagent/protocol-sdk";
 import { webConfig } from "./app-config";
 import { clearCloudSession, loadCloudSession, notifyCloudSessionChanged, saveCloudSession } from "./cloud-session";
@@ -210,7 +217,58 @@ export const cloudApi = {
 
   billingRedeem: (token: string, code: string) => request<BillingRedeemResult>("/v1/billing/redeem", { body: { code }, token }),
 
-  billingOrders: (token: string) => request<{ orders: BillingOrder[] }>("/v1/billing/orders", { token })
+  billingOrders: (token: string) => request<{ orders: BillingOrder[] }>("/v1/billing/orders", { token }),
+
+  // ---------- 离线远控指令邮箱 / 云端回退执行 / 跨宿主分布式队列 ----------
+
+  listRemoteHosts: () => requestAuth<{ hosts: RemoteHost[] }>("/v1/remote/hosts"),
+
+  enqueueOfflineCommand: (input: EnqueueOfflineCommandInput) =>
+    requestAuth<{ command: OfflineCommandView; deduplicated: boolean }>("/v1/remote/offline-commands", {
+      method: "POST",
+      body: input
+    }),
+
+  listOfflineCommands: (opts?: { hostId?: string; status?: string; limit?: number }) => {
+    const qs = new URLSearchParams();
+    if (opts?.hostId) qs.set("hostId", opts.hostId);
+    if (opts?.status) qs.set("status", opts.status);
+    if (opts?.limit) qs.set("limit", String(opts.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return requestAuth<{ commands: OfflineCommandView[] }>(`/v1/remote/offline-commands${suffix}`);
+  },
+
+  cancelOfflineCommand: (commandId: string) =>
+    requestAuth<{ cancelled: boolean; command?: OfflineCommandView }>(
+      `/v1/remote/offline-commands/${encodeURIComponent(commandId)}`,
+      { method: "DELETE" }
+    ),
+
+  runCloudFallbackTask: (input: CloudFallbackTaskInput) =>
+    requestAuth<CloudFallbackTaskResult>("/v1/remote/cloud-tasks", {
+      method: "POST",
+      body: input
+    }),
+
+  enqueueDistributedTask: (input: Partial<DistributedTaskEnqueueInput> & { prompt: string }) =>
+    requestAuth<{ task: DistributedTaskView; deduplicated: boolean }>("/v1/queue/tasks", {
+      method: "POST",
+      body: input
+    }),
+
+  listDistributedTasks: (opts?: { status?: string; limit?: number }) => {
+    const qs = new URLSearchParams();
+    if (opts?.status) qs.set("status", opts.status);
+    if (opts?.limit) qs.set("limit", String(opts.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return requestAuth<{ tasks: DistributedTaskView[] }>(`/v1/queue/tasks${suffix}`);
+  },
+
+  cancelDistributedTask: (taskId: string) =>
+    requestAuth<{ cancelled: boolean; task?: DistributedTaskView }>(
+      `/v1/queue/tasks/${encodeURIComponent(taskId)}`,
+      { method: "DELETE" }
+    )
 };
 
 async function requestAuth<T>(path: string, options: Omit<RequestOptions, "token"> = {}): Promise<T> {

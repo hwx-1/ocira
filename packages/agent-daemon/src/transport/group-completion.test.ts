@@ -60,6 +60,7 @@ async function reportedTask(key: string, report: "completed" | "failed" | "none"
   // Keep the actual tool, task settlement, broadcast and group projection. No server or dispatcher.
   const updates: string[] = [];
   const hub = Object.assign(Object.create(DaemonControlHub.prototype), {
+    distributedTaskCallbacks: new Map(),
     activeTasks: new Map([[taskId, { started: true, preparationStarted: false }]]),
     groupTasks: new Map(), groupTaskStartedNodes: new Map(), eventCountSincePrune: 0,
     keepAwake: { release() {} }, hasOnlineClients: () => true,

@@ -873,6 +873,14 @@ export class DaemonDatabase {
         ALTER TABLE tasks ADD COLUMN claim_mode TEXT NOT NULL DEFAULT 'auto';
       `);
     }
+    // 迁移：本地任务认领租约字段（租约令牌 / 过期时间 / 单调 fencing epoch）
+    if (!taskCols.some((c) => c.name === "lease_token")) {
+      this.db.exec(`
+        ALTER TABLE tasks ADD COLUMN lease_token TEXT;
+        ALTER TABLE tasks ADD COLUMN lease_expires_at INTEGER;
+        ALTER TABLE tasks ADD COLUMN lease_epoch INTEGER NOT NULL DEFAULT 0;
+      `);
+    }
     // 迁移：定向派发的子任务需持久化指定专家，派发泵启动时才能按指定专家执行
     if (!taskCols.some((c) => c.name === "expert_id")) {
       this.db.exec("ALTER TABLE tasks ADD COLUMN expert_id TEXT");
@@ -1773,14 +1781,27 @@ export class DaemonDatabase {
 
   /**
    * 原子认领下一个可执行任务（单条 UPDATE 的条件即互斥锁，better-sqlite3 同步执行保证无竞态）。
-   * excludeIds：已在内存调度中的任务（如 task.start 直接排队的），避免重复派发。
-   * onlyAuto：派发泵只认领 auto 模式任务；worker 显式认领时不限。
+   * 若指定 leaseTtlMs，则为本次认领授予租约与递增 lease_epoch（到期自动可被重新认领）。
    */
-  public claimNextTask(workerId: string, excludeIds: string[], onlyAuto: boolean): TaskRow | undefined {
+  public claimNextTask(
+    workerId: string,
+    excludeIds: string[],
+    onlyAuto: boolean,
+    leaseOpts?: { leaseToken?: string; leaseTtlMs?: number }
+  ): TaskRow | undefined {
     const placeholders = excludeIds.map(() => "?").join(",");
     const notIn = excludeIds.length > 0 ? `AND id NOT IN (${placeholders})` : "";
     const modeCond = onlyAuto ? "AND claim_mode = 'auto'" : "";
+    const now = Date.now();
+    const leaseToken = leaseOpts?.leaseToken ?? null;
+    const leaseExpiresAt = leaseOpts?.leaseTtlMs ? now + leaseOpts.leaseTtlMs : null;
     const tx = this.db.transaction((): TaskRow | undefined => {
+      // 先回收已过期但尚未开跑的本地认领租约
+      this.db
+        .prepare(
+          "UPDATE tasks SET claimed_by = NULL, lease_token = NULL, lease_expires_at = NULL, updated_at = ? WHERE status = 'queued' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?"
+        )
+        .run(now, now);
       const next = this.db
         .prepare(
           `SELECT id FROM tasks WHERE status = 'queued' AND claimed_by IS NULL ${modeCond} ${notIn}
@@ -1789,25 +1810,85 @@ export class DaemonDatabase {
         .get(...excludeIds) as { id: string } | undefined;
       if (!next) return undefined;
       const changed = this.db
-        .prepare("UPDATE tasks SET claimed_by = ?, updated_at = ? WHERE id = ? AND status = 'queued' AND claimed_by IS NULL")
-        .run(workerId, Date.now(), next.id).changes;
+        .prepare(
+          "UPDATE tasks SET claimed_by = ?, lease_token = ?, lease_expires_at = ?, lease_epoch = lease_epoch + 1, updated_at = ? WHERE id = ? AND status = 'queued' AND claimed_by IS NULL"
+        )
+        .run(workerId, leaseToken, leaseExpiresAt, now, next.id).changes;
       return changed === 1 ? this.getTask(next.id) : undefined;
     });
     return tx();
   }
 
   /** 定向认领指定任务（Web 队列卡片点选认领），条件更新保证原子性 */
-  public claimTaskById(id: string, workerId: string): boolean {
+  public claimTaskById(
+    id: string,
+    workerId: string,
+    leaseOpts?: { leaseToken?: string; leaseTtlMs?: number }
+  ): boolean {
+    const now = Date.now();
+    const leaseToken = leaseOpts?.leaseToken ?? null;
+    const leaseExpiresAt = leaseOpts?.leaseTtlMs ? now + leaseOpts.leaseTtlMs : null;
     return (
       this.db
-        .prepare("UPDATE tasks SET claimed_by = ?, updated_at = ? WHERE id = ? AND status = 'queued' AND claimed_by IS NULL")
-        .run(workerId, Date.now(), id).changes === 1
+        .prepare(
+          `UPDATE tasks
+           SET claimed_by = ?, lease_token = ?, lease_expires_at = ?, lease_epoch = lease_epoch + 1, updated_at = ?
+           WHERE id = ? AND status = 'queued'
+             AND (claimed_by IS NULL OR (lease_expires_at IS NOT NULL AND lease_expires_at <= ?))`
+        )
+        .run(workerId, leaseToken, leaseExpiresAt, now, id, now).changes === 1
     );
+  }
+
+  /** 本地租约续租（fencing 校验 leaseToken，防过期认领者误续） */
+  public renewTaskLease(id: string, leaseToken: string, leaseTtlMs: number): { renewed: boolean; leaseExpiresAt?: number; leaseEpoch?: number } {
+    const now = Date.now();
+    const nextExpiresAt = now + leaseTtlMs;
+    const changed = this.db
+      .prepare(
+        `UPDATE tasks
+         SET lease_expires_at = ?, updated_at = ?
+         WHERE id = ? AND lease_token = ? AND status IN ('queued', 'running')
+           AND (lease_expires_at IS NULL OR lease_expires_at > ?)`
+      )
+      .run(nextExpiresAt, now, id, leaseToken, now).changes;
+    if (changed !== 1) return { renewed: false };
+    const row = this.getTask(id);
+    return { renewed: true, leaseExpiresAt: nextExpiresAt, leaseEpoch: row?.leaseEpoch ?? 0 };
+  }
+
+  /** 回收所有过期的本地 queued 认领租约，返回被回收的任务列表 */
+  public reapExpiredLocalLeases(now = Date.now()): Array<{ id: string; previousWorkerId: string | null; leaseEpoch: number }> {
+    const tx = this.db.transaction(() => {
+      const expired = this.db
+        .prepare(
+          `SELECT id, claimed_by as previousWorkerId, lease_epoch as leaseEpoch
+           FROM tasks
+           WHERE status = 'queued' AND claimed_by IS NOT NULL
+             AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?`
+        )
+        .all(now) as Array<{ id: string; previousWorkerId: string | null; leaseEpoch: number }>;
+      if (expired.length === 0) return [];
+      this.db
+        .prepare(
+          `UPDATE tasks
+           SET claimed_by = NULL, lease_token = NULL, lease_expires_at = NULL, updated_at = ?
+           WHERE status = 'queued' AND claimed_by IS NOT NULL
+             AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?`
+        )
+        .run(now, now);
+      return expired;
+    });
+    return tx();
   }
 
   /** 释放认领回队列（仅限尚未开跑的 queued 任务） */
   public releaseClaim(id: string): boolean {
-    return this.db.prepare("UPDATE tasks SET claimed_by = NULL, updated_at = ? WHERE id = ? AND status = 'queued' AND claimed_by IS NOT NULL").run(Date.now(), id).changes === 1;
+    return this.db
+      .prepare(
+        "UPDATE tasks SET claimed_by = NULL, lease_token = NULL, lease_expires_at = NULL, updated_at = ? WHERE id = ? AND status = 'queued' AND claimed_by IS NOT NULL"
+      )
+      .run(Date.now(), id).changes === 1;
   }
 
   /** 某任务派生的子任务列表（task.query 无参时按父任务聚合） */
@@ -4020,7 +4101,7 @@ export class DaemonDatabase {
 }
 
 const TASK_SELECT =
-  "SELECT id, prompt, title, require_plan_approval as requirePlanApproval, untrusted_event as untrustedEvent, workspace_path as workspacePath, status, isolation, worktree_path as worktreePath, branch_name as branchName, base_ref as baseRef, worktree_state as worktreeState, round, priority, claimed_by as claimedBy, parent_task_id as parentTaskId, claim_mode as claimMode, expert_id as expertId, attachment_ids as attachmentIdsJson, group_id as groupId, bot_id as botId, worker_id as workerId, extra_roots as extraRootsJson, archived_at as archivedAt, created_at as createdAt, updated_at as updatedAt, MAX(created_at, COALESCE((SELECT created_at FROM task_transcript WHERE task_id = tasks.id AND content <> '' ORDER BY created_at DESC LIMIT 1), created_at)) as lastConversationAt FROM tasks";
+  "SELECT id, prompt, title, require_plan_approval as requirePlanApproval, untrusted_event as untrustedEvent, workspace_path as workspacePath, status, isolation, worktree_path as worktreePath, branch_name as branchName, base_ref as baseRef, worktree_state as worktreeState, round, priority, claimed_by as claimedBy, lease_token as leaseToken, lease_expires_at as leaseExpiresAt, lease_epoch as leaseEpoch, parent_task_id as parentTaskId, claim_mode as claimMode, expert_id as expertId, attachment_ids as attachmentIdsJson, group_id as groupId, bot_id as botId, worker_id as workerId, extra_roots as extraRootsJson, archived_at as archivedAt, created_at as createdAt, updated_at as updatedAt, MAX(created_at, COALESCE((SELECT created_at FROM task_transcript WHERE task_id = tasks.id AND content <> '' ORDER BY created_at DESC LIMIT 1), created_at)) as lastConversationAt FROM tasks";
 
 // Shared SQL for directed and automatic claim. Recheck the authoritative
 // predecessor at UPDATE time, even if a stale client thought the item was open.
@@ -4084,6 +4165,9 @@ export interface TaskRow {
   round: number;
   priority: number;
   claimedBy: string | null;
+  leaseToken?: string | null;
+  leaseExpiresAt?: number | null;
+  leaseEpoch?: number;
   parentTaskId: string | null;
   claimMode: "auto" | "manual";
   expertId: string | null;

@@ -243,6 +243,10 @@ export class RemoteEngineClient {
   private session: import("./remote-e2ee").ClientSession | null = null;
   private pairing: RemotePairing | null = null;
   private authenticated = false;
+  private peerOnline = false;
+  private manualClose = false;
+  private reconnectAttempts = 0;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private hostCapabilities: string[] = [];
   private handshakeTimer: ReturnType<typeof setTimeout> | null = null;
   private pending = new Map<string, { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> }>();
@@ -281,6 +285,8 @@ export class RemoteEngineClient {
 
   public async connect(pairing: RemotePairing): Promise<void> {
     this.disconnect();
+    this.manualClose = false;
+    this.reconnectAttempts = 0;
     this.pairing = pairing;
     if (this.protocol === 2) {
       this.key = null;
@@ -288,6 +294,10 @@ export class RemoteEngineClient {
       if (!pairing.key) throw new Error("旧版配对缺少端到端密钥，请重新配对");
       this.key = await importKey(pairing.key);
     }
+    await this.openSocket(pairing);
+  }
+
+  private async openSocket(pairing: RemotePairing): Promise<void> {
     this.emitState("connecting");
 
     const url = `${pairing.relay.replace(/^http/, "ws").replace(/\/+$/, "")}/v1/remote/ws?role=client&token=${encodeURIComponent(pairing.clientToken)}&protocol=${this.protocol}`;
@@ -307,10 +317,13 @@ export class RemoteEngineClient {
     });
 
     if (this.ws !== ws) return; // 已被 disconnect 取代
+    this.reconnectAttempts = 0;
 
     ws.addEventListener("message", (ev) => void this.onFrame(String(ev.data)));
-    ws.addEventListener("close", () => {
+    ws.addEventListener("close", (ev) => {
+      if (this.ws !== ws) return;
       this.clearHandshakeTimer();
+      this.peerOnline = false;
       for (const listener of this.peerListeners) listener(false);
       for (const [, entry] of this.pending) {
         clearTimeout(entry.timer);
@@ -320,27 +333,57 @@ export class RemoteEngineClient {
       this.session = null;
       this.authenticated = false;
       this.hostCapabilities = [];
+      // 4001/4401/4402 表示配对被撤销或凭证/版本非法，不自动重连；其余网络抖动按指数退避重连
+      if (!this.manualClose && ev.code !== 4001 && ev.code !== 4401 && ev.code !== 4402) {
+        this.scheduleReconnect();
+      }
     });
 
-    if (this.protocol === 2) {
-      const { ClientSession } = await import("./remote-e2ee");
-      this.session = ClientSession.create({
-        pinnedHostPublicKeyB64: pairing.hostPublicKeyB64 as string,
-        transport: "relay",
-        relayHostId: pairing.hostId
-      });
-      this.emitState("handshaking");
-      this.handshakeTimer = setTimeout(() => {
-        this.handshakeTimer = null;
-        this.fail("端到端握手超时");
-      }, HANDSHAKE_TIMEOUT_MS);
-      ws.send(JSON.stringify(this.session.hello));
-      return;
+    // v2 协议等待中继下发 {"sys":"peer","online":true} 后再发起 e2ee_hello，
+    // 避免桌面宿主离线时在 10s 后误判握手超时并断开监听。
+    if (this.protocol === 1) {
+      this.emitState("connected");
     }
-    this.emitState("connected");
+  }
+
+  private scheduleReconnect() {
+    if (this.manualClose || this.reconnectTimer || !this.pairing) return;
+    const delay = Math.min(1000 * 2 ** this.reconnectAttempts, 30_000);
+    this.reconnectAttempts += 1;
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (this.manualClose || !this.pairing) return;
+      void this.openSocket(this.pairing).catch(() => {
+        this.scheduleReconnect();
+      });
+    }, delay);
+  }
+
+  private async startV2Handshake(): Promise<void> {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.pairing?.hostPublicKeyB64) return;
+    this.clearHandshakeTimer();
+    const { ClientSession } = await import("./remote-e2ee");
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.peerOnline) return;
+    this.session = ClientSession.create({
+      pinnedHostPublicKeyB64: this.pairing.hostPublicKeyB64,
+      transport: "relay",
+      relayHostId: this.pairing.hostId
+    });
+    this.authenticated = false;
+    this.emitState("handshaking");
+    this.handshakeTimer = setTimeout(() => {
+      this.handshakeTimer = null;
+      this.fail("端到端握手超时");
+    }, HANDSHAKE_TIMEOUT_MS);
+    this.ws.send(JSON.stringify(this.session.hello));
   }
 
   public disconnect() {
+    this.manualClose = true;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
     this.clearHandshakeTimer();
     if (this.ws) {
       this.ws.close();
@@ -349,6 +392,7 @@ export class RemoteEngineClient {
     this.key = null;
     this.session = null;
     this.authenticated = false;
+    this.peerOnline = false;
     this.hostCapabilities = [];
     for (const [, entry] of this.pending) {
       clearTimeout(entry.timer);
@@ -386,8 +430,30 @@ export class RemoteEngineClient {
       return;
     }
     if (frame.sys) {
-      if (frame.sys === "peer") for (const listener of this.peerListeners) listener(Boolean(frame.online));
-      else if (frame.sys === "error") this.fail(frame.message ?? "远程操作凭证无效或配对已撤销");
+      if (frame.sys === "peer") {
+        const online = Boolean(frame.online);
+        this.peerOnline = online;
+        if (this.protocol === 2) {
+          if (online) {
+            void this.startV2Handshake();
+          } else {
+            this.clearHandshakeTimer();
+            this.session = null;
+            this.authenticated = false;
+            this.hostCapabilities = [];
+            for (const [, entry] of this.pending) {
+              clearTimeout(entry.timer);
+              entry.reject(new Error("桌面端已离线，指令可转入云端离线队列"));
+            }
+            this.pending.clear();
+          }
+        }
+        for (const listener of this.peerListeners) listener(online);
+      } else if (frame.sys === "offline_command_updated") {
+        for (const listener of this.eventListeners) listener(frame as unknown as Record<string, unknown>);
+      } else if (frame.sys === "error") {
+        this.fail(frame.message ?? "远程操作凭证无效或配对已撤销");
+      }
       return;
     }
     if (frame.type === "e2ee_reject") {

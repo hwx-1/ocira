@@ -281,8 +281,55 @@ export class CliRpcClient {
     return this.call<{ taskId: string; status: string; priority: number; claimMode: string; isolation?: "local" | "worktree" }>("task.enqueue", params);
   }
 
-  public claimTask(params: { workerId?: string; taskId?: string } = {}) {
-    return this.call<{ claimed: boolean; taskId?: string; status?: string; prompt?: string; message?: string }>("task.claim", params);
+  public claimTask(params: { workerId?: string; taskId?: string; leaseTtlMs?: number } = {}) {
+    return this.call<{
+      claimed: boolean;
+      taskId?: string;
+      status?: string;
+      prompt?: string;
+      leaseToken?: string;
+      leaseEpoch?: number;
+      leaseExpiresAt?: number;
+      message?: string;
+    }>("task.claim", params);
+  }
+
+  public renewTaskLease(params: { taskId: string; leaseToken: string; leaseTtlMs?: number }) {
+    return this.call<{ renewed: boolean; leaseExpiresAt?: number; leaseEpoch?: number }>("task.renewLease", params);
+  }
+
+  public releaseTask(taskId: string) {
+    return this.call<{ released: boolean; taskId?: string; message?: string }>("task.release", { taskId });
+  }
+
+  public enqueueDistributedTask(params: {
+    prompt: string;
+    workspaceHint?: string;
+    requiredCapabilities?: string[];
+    targetHostId?: string;
+    priority?: number;
+    claimMode?: "auto" | "manual";
+    expertId?: string;
+  }) {
+    return this.call<{ task: Record<string, unknown>; deduplicated: boolean }>("queue.distributed.enqueue", params);
+  }
+
+  public listDistributedTasks(params: { status?: string; limit?: number } = {}) {
+    return this.call<{ tasks: Array<Record<string, unknown>> }>("queue.distributed.list", params);
+  }
+
+  public cancelDistributedTask(taskId: string) {
+    return this.call<{ cancelled: boolean }>("queue.distributed.cancel", { taskId });
+  }
+
+  public distributedQueueStatus() {
+    return this.call<{ enabled: boolean; running: boolean; activeLeases: unknown[]; lastHeartbeatAt: number | null; lastError: string | null }>(
+      "queue.distributed.status"
+    );
+  }
+
+  public drainOfflineCommands() {
+    return this.call<{ processed: number; completed: number; rejected: number; failed: number }>("remote.offlineQueue.drain");
   }
 
   public resolveApproval(approvalId: string, approved: boolean) {

@@ -36,13 +36,26 @@ export class KeepAwake {
 
   private ensureHolding() {
     const platform = os.platform();
-    if (this.inhibitor || (platform !== "darwin" && platform !== "linux")) return;
+    if (this.inhibitor || (platform !== "darwin" && platform !== "linux" && platform !== "win32")) return;
     try {
       const child = platform === "darwin"
         ? spawn("caffeinate", ["-i", "-w", String(process.pid)], { stdio: "ignore" })
-        : spawn("systemd-inhibit", ["--what=idle", "--who=Ocira", "--why=Agent is running", "--mode=block", "cat"], {
-            stdio: ["pipe", "ignore", "ignore"]
-          });
+        : platform === "linux"
+          ? spawn("systemd-inhibit", ["--what=idle", "--who=Ocira", "--why=Agent is running", "--mode=block", "cat"], {
+              stdio: ["pipe", "ignore", "ignore"]
+            })
+          : spawn(
+              "powershell.exe",
+              [
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                "Add-Type -Namespace Ocira -Name Power -MemberDefinition '[DllImport(\"kernel32.dll\")] public static extern uint SetThreadExecutionState(uint esFlags);'; [Ocira.Power]::SetThreadExecutionState(0x80000001) | Out-Null; [Console]::In.ReadToEnd() | Out-Null; [Ocira.Power]::SetThreadExecutionState(0x80000000) | Out-Null"
+              ],
+              { stdio: ["pipe", "ignore", "ignore"] }
+            );
       const clear = () => { if (this.inhibitor === child) this.inhibitor = null; };
       child.on("error", clear);
       child.on("exit", clear);

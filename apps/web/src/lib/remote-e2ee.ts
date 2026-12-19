@@ -550,3 +550,63 @@ export class ClientSession {
     return plaintext;
   }
 }
+
+const OFFLINE_SALT_LABEL = "myagent-remote-e2ee/offline-v1/salt\0";
+const OFFLINE_INFO_LABEL = "myagent-remote-e2ee/offline-v1/box\0";
+
+export interface OfflineSealedEnvelopeWeb {
+  v: 1;
+  ephemeralPublicKeyB64: string;
+  ivB64: string;
+  ciphertextB64: string;
+  pairingId: string;
+}
+
+/**
+ * 离线零知识封包（WebCrypto + noble X25519，与宿主 node:crypto openOfflineCommand 逐字节一致）。
+ */
+export async function sealOfflineCommandWeb(
+  hostPublicKeyB64: string,
+  pairingId: string,
+  plaintextJson: string
+): Promise<OfflineSealedEnvelopeWeb> {
+  const hostPub = decodeCanonicalBase64(hostPublicKeyB64, KEY_LENGTH);
+  if (!hostPub) throw new Error("宿主长期公钥格式非法");
+  const ephPriv = x25519.utils.randomSecretKey();
+  const ephPub = x25519.getPublicKey(ephPriv);
+  const shared = x25519.getSharedSecret(ephPriv, hostPub);
+
+  const enc = new TextEncoder();
+  const saltPrefix = enc.encode(OFFLINE_SALT_LABEL);
+  const salt = new Uint8Array(saltPrefix.length + ephPub.length + hostPub.length);
+  salt.set(saltPrefix, 0);
+  salt.set(ephPub, saltPrefix.length);
+  salt.set(hostPub, saltPrefix.length + ephPub.length);
+
+  const infoPrefix = enc.encode(OFFLINE_INFO_LABEL);
+  const pairingBytes = enc.encode(pairingId);
+  const info = new Uint8Array(infoPrefix.length + pairingBytes.length);
+  info.set(infoPrefix, 0);
+  info.set(pairingBytes, infoPrefix.length);
+
+  const keyBytes = hkdf(sha256, shared, salt, info, KEY_LENGTH);
+  const iv = crypto.getRandomValues(new Uint8Array(IV_LENGTH));
+  const aad = new Uint8Array(pairingBytes.length + ephPub.length + hostPub.length);
+  aad.set(pairingBytes, 0);
+  aad.set(ephPub, pairingBytes.length);
+  aad.set(hostPub, pairingBytes.length + ephPub.length);
+
+  const key = await crypto.subtle.importKey("raw", keyBytes as unknown as BufferSource, { name: "AES-GCM" }, false, ["encrypt"]);
+  const cipherBuf = await crypto.subtle.encrypt(
+    { name: "AES-GCM", iv: iv as unknown as BufferSource, additionalData: aad as unknown as BufferSource },
+    key,
+    enc.encode(plaintextJson) as unknown as BufferSource
+  );
+  return {
+    v: 1,
+    ephemeralPublicKeyB64: encodeBase64(ephPub),
+    ivB64: encodeBase64(iv),
+    ciphertextB64: encodeBase64(new Uint8Array(cipherBuf)),
+    pairingId
+  };
+}

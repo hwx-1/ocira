@@ -1,5 +1,5 @@
 import path from "node:path";
-import type { ApprovalPolicy, EngineSettings } from "@myagent/protocol-sdk";
+import { effectiveApprovalPolicy, type EngineSettings } from "@myagent/protocol-sdk";
 import { engineSettings } from "../system/settings.js";
 
 type Segment = readonly string[];
@@ -96,18 +96,10 @@ export function isForcedManualApproval(actionType: string): boolean {
   return actionType.startsWith("computer.") || actionType === "plan.review" || actionType === "terminal.complete";
 }
 
-/** 「完全访问」档位本身就是免逐项确认（对齐 Codex 的完全访问），不要求审批策略
- * 也恰好是 local-auto：旧版本保存过的「完全访问 + 按风险 / 工作区自动」按完全访问
- * 生效。显式「全部询问」仍逐项确认；显式「从不询问」保持原有的宽松语义。 */
-export function effectiveApprovalPolicy({ sandbox, approval }: Pick<EngineSettings, "sandbox" | "approval">): ApprovalPolicy {
-  return sandbox.mode === "full-access" && (approval.policy === "by-risk" || approval.policy === "workspace-auto")
-    ? "local-auto"
-    : approval.policy;
-}
-
-/** Settings resolution has already distinguished legacy presets from custom policies. */
+/** File access and command approval use the same preset, including explicit never-ask. */
 export function fullAccessAutoApproval(settings: Pick<EngineSettings, "sandbox" | "approval">): boolean {
-  return settings.sandbox.mode === "full-access" && effectiveApprovalPolicy(settings) === "local-auto";
+  const policy = effectiveApprovalPolicy(settings);
+  return settings.sandbox.mode === "full-access" && (policy === "local-auto" || policy === "never");
 }
 
 const READ_ONLY_WRITE_DENIED = "当前工作区为只读模式，文件写入已阻止。不能通过审批扩大写入权限。";

@@ -98,7 +98,7 @@ async function bootstrap() {
   // evaluate it (including via transitive runtime imports) before taking the
   // lock. Capture early failures without printing SQLite or command details.
   await load("startup.database", () => import("./db/sqlite.js"));
-  const { recoverInterruptedTaskEvents, DaemonControlHub, modelPool, remoteManager, historySync, pluginRuntime, providerRegistry }
+  const { recoverInterruptedTaskEvents, DaemonControlHub, modelPool, remoteManager, historySync, pluginRuntime, providerRegistry, distributedQueueWorker }
     = await load("startup.runtime", () => import("./startup-runtime.js"));
 
   // 上次进程非正常退出时遗留的挂起审批 / 运行中任务已无对应执行体，统一标记失效，
@@ -131,7 +131,11 @@ async function bootstrap() {
     // 先终止 MCP/Provider 子进程，再退出；设置硬上限避免清理异常拖住 Daemon。
     const forceExit = setTimeout(() => process.exit(0), 2500);
     forceExit.unref();
-    void Promise.allSettled([pluginRuntime.shutdown(), providerRegistry.shutdown()]).then(() => {
+    void Promise.allSettled([
+      distributedQueueWorker.releaseAllOnShutdown(),
+      pluginRuntime.shutdown(),
+      providerRegistry.shutdown()
+    ]).then(() => {
       clearTimeout(forceExit);
       process.exit(0);
     });

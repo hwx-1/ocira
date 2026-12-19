@@ -52,6 +52,114 @@ const NODE_ID_TAG =
 /** 验证节点的结论标记：属于内部证据，不进用户答案 */
 const VERIFY_MARKER = /\s*\[VERIFY_(?:PASSED|FAILED)\]\s*/gu;
 
+/** 纯元信息包装标题（如 "## 最终回答"）：仅在正文前出现且后有内容时剥离 */
+const LEADING_META_HEADING = /^#{1,3}\s*(?:最终回[复答]|最终答[复案]|最终输出|任务回[复答]|回[复答]|Final\s+Answer)\s*$/iu;
+
+/** 常见报告模板小节标题：仅在整节都是“无/暂无/未修改”等空内容时剥离 */
+const BOILERPLATE_SECTION_TITLE =
+  "(?:剩余风险|风险与待办|风险提示|风险与注意事项|潜在风险|注意事项|验证结果|验证情况|测试与验证|改动摘要|变更摘要|代码改动|修改文件|后续建议|下一步建议|待办事项|Risks?(?:\\s*(?:&|and)\\s*(?:Next\\s*Steps|Caveats|Follow-?ups?))?|Verification|Changes|Caveats|Follow-?ups?)";
+
+const BOILERPLATE_HEADING_RE = new RegExp(`^#{2,4}\\s*${BOILERPLATE_SECTION_TITLE}\\s*[：:]?\\s*$`, "iu");
+const BOILERPLATE_INLINE_RE = new RegExp(
+  `^(?:[-*•]\\s+)?(?:\\*\\*)?${BOILERPLATE_SECTION_TITLE}(?:\\*\\*)?\\s*[：:]\\s*(.+)$`,
+  "iu"
+);
+
+/** 空洞占位值：单独占据整个小节体时说明该小节无实质信息 */
+const NOOP_BODY_LINE_RE =
+  /^(?:[-*•]\s+)?(?:无|暂无|无风险|无新增风险|暂无风险|无已知风险|无明显风险|无待办|暂无待办|无其他风险|未修改(?:任何)?(?:代码|文件)|无(?:代码|文件)?改动|无需修改|无需验证|未运行(?:任何)?(?:测试|验证|命令)|纯问答(?:[，,、；;]?\s*(?:未修改(?:代码|文件)|无需验证))?|本次为纯问答(?:[，,、；;]?\s*(?:未修改(?:代码|文件)|无需验证))?|不适用|none|n\/a|no\s+(?:risks?|changes?|edits?|files?\s+modified|verification\s+(?:needed|run)|caveats?|follow-?ups?)|nothing\s+to\s+report)(?:\s*[（(][^）)]{0,32}[）)])?[。.！!；;]*$/iu;
+
+/** 末尾寒暄/客套收尾行（如“如果你还需要…随时告诉我”） */
+const TRAILING_SIGNOFF_RE =
+  /^(?:如果(?:你|您)?(?:还|有)?需要.{0,60}(?:告诉我|随时说|可以继续|我可以(?:帮你|继续)|欢迎)|如需(?:进一步|继续|更多).{0,60}(?:告诉我|联系|提出|沟通|我可以)|如有(?:任何|其他)?(?:问题|疑问|需要|想法).{0,50}(?:随时|请)(?:告诉我|联系|提出|沟通|反馈)|(?:Let me know if you|If you(?:'d like| need| want)|Feel free to (?:ask|let me know)).{0,90})[。.！!]*$/iu;
+
+const DECORATIVE_RULE_RE = /^(?:---+|\*\*\*+|___+)$/u;
+
+function isNoopSectionBody(lines: readonly string[]): boolean {
+  const meaningful = lines.map((l) => l.trim()).filter(Boolean);
+  if (meaningful.length === 0) return true;
+  if (meaningful.length > 2) return false;
+  return meaningful.every((line) => NOOP_BODY_LINE_RE.test(line));
+}
+
+/** 剥离末尾空洞的报告模板小节、装饰分隔线与客套收尾（代码块内原样保留，绝不清空实质答案） */
+function trimBoilerplateScaffolding(lines: string[], unclosedFence: boolean): string[] {
+  let result = [...lines];
+
+  // 1) 剥离首行纯包装标题（如 "## 最终回答"）和首尾装饰分隔线
+  while (result.length > 0 && (!result[0].trim() || DECORATIVE_RULE_RE.test(result[0].trim()))) {
+    result.shift();
+  }
+  if (result.length > 1 && LEADING_META_HEADING.test(result[0].trim())) {
+    const rest = result.slice(1).filter((l) => l.trim().length > 0);
+    if (rest.length > 0) result = result.slice(1);
+  }
+
+  // 2) 循环剥离末尾客套收尾行、装饰线、单行空模板（如 "**剩余风险**：无"）和空模板小节
+  const hasFenceInTail = (start: number): boolean => {
+    for (let i = start; i < result.length; i++) {
+      if (/^```/u.test(result[i].trim())) return true;
+    }
+    return false;
+  };
+  const hasSubstantiveBefore = (idx: number): boolean =>
+    result.slice(0, idx).some((l) => {
+      const t = l.trim();
+      return t.length > 0 && !DECORATIVE_RULE_RE.test(t);
+    });
+
+  if (unclosedFence) return result;
+
+  for (;;) {
+    while (result.length > 0 && (!result[result.length - 1].trim() || DECORATIVE_RULE_RE.test(result[result.length - 1].trim()))) {
+      result.pop();
+    }
+    if (result.length === 0) break;
+
+    const lastIdx = result.length - 1;
+    const lastLine = result[lastIdx].trim();
+    if (/^```/u.test(lastLine)) break;
+
+    // 末尾单行客套收尾
+    if (lastLine.length <= 120 && TRAILING_SIGNOFF_RE.test(lastLine) && hasSubstantiveBefore(lastIdx)) {
+      result.pop();
+      continue;
+    }
+
+    // 末尾单行空模板（如 "**风险与待办**：无"）
+    const inlineMatch = BOILERPLATE_INLINE_RE.exec(lastLine);
+    if (inlineMatch && NOOP_BODY_LINE_RE.test(inlineMatch[1].trim()) && hasSubstantiveBefore(lastIdx)) {
+      result.pop();
+      continue;
+    }
+
+    // 末尾空模板小节（如 "## 剩余风险\n- 无"）
+    let headingIdx = -1;
+    for (let i = lastIdx; i >= 0; i--) {
+      const t = result[i].trim();
+      if (/^```/u.test(t)) break;
+      if (/^#{2,4}\s+\S/u.test(t)) {
+        headingIdx = i;
+        break;
+      }
+    }
+    if (
+      headingIdx >= 0 &&
+      !hasFenceInTail(headingIdx) &&
+      BOILERPLATE_HEADING_RE.test(result[headingIdx].trim()) &&
+      isNoopSectionBody(result.slice(headingIdx + 1)) &&
+      hasSubstantiveBefore(headingIdx)
+    ) {
+      result = result.slice(0, headingIdx);
+      continue;
+    }
+
+    break;
+  }
+
+  return result;
+}
+
 interface BannerPrefixStrip {
   rest: string;
   sawPrefix: boolean;
@@ -115,7 +223,7 @@ export function sanitizeFinalAnswer(raw: string | undefined | null): string {
     const body = (sawPrefix ? rest : cleaned).replace(/^#\s+\S/u, (match) => `#${match}`).replace(/\s+$/u, "");
     kept.push(body);
   }
-  return kept
+  return trimBoilerplateScaffolding(kept, fenced)
     .join("\n")
     .replace(/\n{3,}/gu, "\n\n")
     .trim();

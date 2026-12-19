@@ -30,6 +30,13 @@ interface HostRow {
   platform: string;
   created_at: number;
   last_online_at: number | null;
+  sandbox_backend?: string | null;
+  sandbox_confined?: boolean | null;
+  max_concurrent_tasks?: number | null;
+  active_tasks?: number | null;
+  capabilities_json?: string | null;
+  workspaces_json?: string | null;
+  heartbeat_at?: number | null;
 }
 
 interface PairingRow {
@@ -60,14 +67,38 @@ function parseCapabilities(raw: string | null): string[] | undefined {
   }
 }
 
-function hostView(row: HostRow, online: boolean): RemoteHost {
+const HOST_HEARTBEAT_TTL_MS = 60_000;
+
+function parseJsonArray<T>(raw: string | null | undefined): T[] {
+  if (!raw) return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as T[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function hostView(row: HostRow, wsOnline: boolean): RemoteHost {
+  const heartbeatAt = row.heartbeat_at === null || row.heartbeat_at === undefined ? null : Number(row.heartbeat_at);
+  const heartbeatFresh = heartbeatAt !== null && Date.now() - heartbeatAt <= HOST_HEARTBEAT_TTL_MS;
+  const maxConcurrentTasks = row.max_concurrent_tasks === null || row.max_concurrent_tasks === undefined ? 3 : Number(row.max_concurrent_tasks);
+  const activeTasks = row.active_tasks === null || row.active_tasks === undefined ? 0 : Number(row.active_tasks);
   return {
     id: row.id,
     deviceName: row.device_name,
     platform: row.platform,
-    online,
+    online: wsOnline || heartbeatFresh,
     createdAt: Number(row.created_at),
-    lastOnlineAt: row.last_online_at === null ? null : Number(row.last_online_at)
+    lastOnlineAt: row.last_online_at === null ? null : Number(row.last_online_at),
+    sandboxBackend: row.sandbox_backend ?? "none",
+    sandboxConfined: Boolean(row.sandbox_confined),
+    maxConcurrentTasks,
+    activeTasks,
+    availableSlots: Math.max(0, maxConcurrentTasks - activeTasks),
+    heartbeatAt,
+    capabilities: parseJsonArray<string>(row.capabilities_json),
+    workspaces: parseJsonArray<{ name: string; path: string; gitRemote?: string }>(row.workspaces_json)
   };
 }
 
@@ -102,18 +133,24 @@ export interface RemoteSocketAuth {
 }
 
 export class RemoteService {
-  /** 在线宿主 id 集合（由 WS 中枢维护，用于列表展示） */
-  private onlineHosts = new Set<string>();
+  /** 在线宿主连接引用计数（同一宿主可能有多个配对 WS，关闭单条连接不能误标离线） */
+  private onlineHostCounts = new Map<string, number>();
 
   constructor(private db: RelayDb) {}
 
   public setHostOnline(hostId: string, online: boolean) {
-    if (online) this.onlineHosts.add(hostId);
-    else this.onlineHosts.delete(hostId);
+    const prev = this.onlineHostCounts.get(hostId) ?? 0;
+    if (online) {
+      this.onlineHostCounts.set(hostId, prev + 1);
+    } else if (prev <= 1) {
+      this.onlineHostCounts.delete(hostId);
+    } else {
+      this.onlineHostCounts.set(hostId, prev - 1);
+    }
   }
 
   public isHostOnline(hostId: string): boolean {
-    return this.onlineHosts.has(hostId);
+    return (this.onlineHostCounts.get(hostId) ?? 0) > 0;
   }
 
   // ---------- 宿主 ----------
@@ -133,10 +170,13 @@ export class RemoteService {
 
   public async listHosts(userId: string): Promise<RemoteHost[]> {
     const rows = await this.db.query<HostRow>(
-      "SELECT id, user_id, device_name, platform, created_at, last_online_at FROM remote_hosts WHERE user_id = $1 ORDER BY created_at DESC",
+      `SELECT id, user_id, device_name, platform, created_at, last_online_at,
+              sandbox_backend, sandbox_confined, max_concurrent_tasks, active_tasks,
+              capabilities_json, workspaces_json, heartbeat_at
+       FROM remote_hosts WHERE user_id = $1 ORDER BY created_at DESC`,
       [userId]
     );
-    return rows.map((row) => hostView(row, this.onlineHosts.has(row.id)));
+    return rows.map((row) => hostView(row, this.isHostOnline(row.id)));
   }
 
   public async revokeHost(userId: string, hostId: string): Promise<{ revoked: boolean }> {
@@ -144,8 +184,33 @@ export class RemoteService {
       "DELETE FROM remote_hosts WHERE id = $1 AND user_id = $2 RETURNING id",
       [hostId, userId]
     );
-    this.onlineHosts.delete(hostId);
+    this.onlineHostCounts.delete(hostId);
     return { revoked: rows.length > 0 };
+  }
+
+  /** 通过宿主的长期 hostToken 鉴权（用于分布式队列心跳/认领与离线指令拉取，无需绑定单个配对） */
+  public async authHostToken(token: string): Promise<{ hostId: string; userId: string; deviceName: string; platform: string } | null> {
+    if (!token) return null;
+    const rows = await this.db.query<HostRow>(
+      `SELECT id, user_id, device_name, platform, created_at, last_online_at
+       FROM remote_hosts WHERE host_token_hash = $1`,
+      [sha256(token)]
+    );
+    const host = rows[0];
+    if (!host) return null;
+    return { hostId: host.id, userId: host.user_id, deviceName: host.device_name, platform: host.platform };
+  }
+
+  public async getHostForUser(userId: string, hostId: string): Promise<RemoteHost | null> {
+    const rows = await this.db.query<HostRow>(
+      `SELECT id, user_id, device_name, platform, created_at, last_online_at,
+              sandbox_backend, sandbox_confined, max_concurrent_tasks, active_tasks,
+              capabilities_json, workspaces_json, heartbeat_at
+       FROM remote_hosts WHERE id = $1 AND user_id = $2`,
+      [hostId, userId]
+    );
+    const row = rows[0];
+    return row ? hostView(row, this.isHostOnline(row.id)) : null;
   }
 
   /** 某宿主名下全部配对 id（宿主被撤销时用于断开中继上的连接） */

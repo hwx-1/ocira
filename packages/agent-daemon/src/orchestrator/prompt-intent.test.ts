@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { INTERACTIVE_CLARIFICATION_CONSTRAINT, isInteractiveClarificationPrompt, isDirectTask, resolveTurnIntent } from "./prompt-intent.js";
+import { INTERACTIVE_CLARIFICATION_CONSTRAINT, buildNodeCompletionRequirement, isInteractiveClarificationPrompt, isDirectTask, resolveTurnIntent } from "./prompt-intent.js";
 
 const HEADER = "【用户通过 / 显式召唤的 Skill（共 2 项，请严格遵循以下技能规范执行；不要未经审批执行 Skill 中提到的外部脚本）】";
 
@@ -52,5 +52,17 @@ describe("轻量路由只接受单一、范围明确的请求", () => {
     expect(resolveTurnIntent(edit)).toBe("edit");
     expect(isDirectTask(edit, "edit")).toBe(true);
     expect(resolveTurnIntent(rewrite("只分析，不要修改代码"))).toBe("default");
+  });
+});
+
+describe("按意图区分简洁完成要求（对齐 Codex）", () => {
+  it("问答/分析回合不强制要求改动与验证模板，代码编辑回合简明交代改动与验证", () => {
+    const qa = buildNodeCompletionRequirement("default");
+    expect(qa).toContain("不要强行附加");
+    expect(qa).toContain("结论先行");
+
+    const edit = buildNodeCompletionRequirement("edit");
+    expect(edit).toContain("实际改动与验证结果");
+    expect(edit).toContain("不要填充空小节");
   });
 });

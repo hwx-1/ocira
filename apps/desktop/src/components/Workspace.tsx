@@ -191,11 +191,15 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
   const [quickOpenNonce, setQuickOpenNonce] = useState(0);
   const [dockMenuOpen, setDockMenuOpen] = useState(false);
   const [fullAccessConfirmOpen, setFullAccessConfirmOpen] = useState(false);
+  const resumeTaskId = selectedTask && ws.approvals.some(
+    item => item.taskId === selectedTask.id && item.canResumeWithFullAccess
+  ) ? selectedTask.id : undefined;
   const permissionSettingsReady = daemonSettings.connected && daemonSettings.ready === true;
   const canEditPermissions = permissionSettingsReady && !daemonSettings.loading && !daemonSettings.saving;
+  // Do not carry a pending confirmation over to a different task or turn.
   useEffect(() => {
-    if (!permissionSettingsReady) setFullAccessConfirmOpen(false);
-  }, [permissionSettingsReady]);
+    setFullAccessConfirmOpen(false);
+  }, [permissionSettingsReady, selectedId, selectedTask?.round, resumeTaskId]);
   // Never inspect another editor at launch. The invitation only opens the wizard.
   const [migrationOpen, setMigrationOpen] = useState(false);
   const mayOfferMigration = useRef(canMigrateEditors && migrationOnboardingPending());
@@ -605,27 +609,32 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
     localStorage.setItem(ISOLATION_STORAGE_KEY, v);
   };
 
+  const presetPatch = useCallback(
+    (mode: SandboxMode) => permissionPresetPatch(mode, daemonSettings.settings.sandbox.mode,
+      daemonSettings.settings.approval.policy, Boolean(resumeTaskId)),
+    [daemonSettings.settings.sandbox.mode, daemonSettings.settings.approval.policy, resumeTaskId]
+  );
   const applySandboxMode = useCallback(
     (mode: SandboxMode) => {
-      const patch = permissionPresetPatch(mode, daemonSettings.settings.sandbox.mode, daemonSettings.settings.approval.policy);
+      const patch = presetPatch(mode);
       if (!canEditPermissions || !patch) return;
       void daemonSettings
-        .update(patch, mode === "full-access" && selectedTask ? { resumeTaskId: selectedTask.id } : undefined)
+        .update(patch, mode === "full-access" && resumeTaskId ? { resumeTaskId } : undefined)
         .catch((err) => setSubmitError(err instanceof Error ? err.message : String(err)));
     },
-    [canEditPermissions, daemonSettings.update, daemonSettings.settings.sandbox.mode, daemonSettings.settings.approval.policy, selectedTask]
+    [canEditPermissions, daemonSettings.update, presetPatch, resumeTaskId]
   );
 
   const handleSandboxModeChange = useCallback(
     (mode: SandboxMode) => {
-      if (!canEditPermissions || !permissionPresetPatch(mode, daemonSettings.settings.sandbox.mode, daemonSettings.settings.approval.policy)) return;
+      if (!canEditPermissions || !presetPatch(mode)) return;
       if (mode === "full-access") {
         setFullAccessConfirmOpen(true);
         return;
       }
       applySandboxMode(mode);
     },
-    [applySandboxMode, canEditPermissions, daemonSettings.settings.sandbox.mode, daemonSettings.settings.approval.policy]
+    [applySandboxMode, canEditPermissions, presetPatch]
   );
 
   const enabledExperts = useMemo(() => ws.experts.filter((expert) => expert.enabled), [ws.experts]);
@@ -871,6 +880,7 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
       sandboxMode={daemonSettings.settings.sandbox.mode}
       approvalPolicy={daemonSettings.settings.approval.policy}
       permissionSettingsReady={permissionSettingsReady}
+      canResumeWithFullAccess={Boolean(resumeTaskId)}
       permissionSettingsBusy={Boolean(daemonSettings.loading || daemonSettings.saving)}
       onSandboxModeChange={handleSandboxModeChange}
       onOpenApprovalSettings={() => showSettings("configuration")}
@@ -1544,7 +1554,7 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
 
       <FullAccessConfirmDialog
         open={fullAccessConfirmOpen && permissionSettingsReady}
-        resumeCurrentTask={Boolean(selectedTask)}
+        resumeCurrentTask={Boolean(resumeTaskId)}
         policy={daemonSettings.settings.approval.policy}
         confirmDisabled={!canEditPermissions}
         onCancel={() => setFullAccessConfirmOpen(false)}

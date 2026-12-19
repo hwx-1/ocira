@@ -26,7 +26,7 @@ Ocira 的权限设计参考 [Codex 的权限分层](https://learn.chatgpt.com/do
 
 ## 平台边界
 
-macOS 使用 Seatbelt。Linux 的「工作区可写」预设使用系统 /usr/bin/bwrap，验证命名空间可用后才启动前台终端或后台作业。只挂载授权项目、系统运行时和独立临时目录，不挂载用户家目录；仅使用系统 PATH，因此需要用户目录里的版本管理器时可能无法运行。关闭联网时必须成功创建独立网络命名空间，不会回退。后台作业可查询日志或终止；引擎关闭会终止 Linux 沙箱作业，不承诺跨引擎重启继续运行。只读、自定义旧策略和 Windows 不宣称具有等效隔离。工作区文件工具的路径检查和人工审批仍独立执行。没有合适环境时，不应把未验证的原生边界标成通过。
+macOS 使用 Seatbelt，Linux 使用系统 `/usr/bin/bwrap`，Windows 支持原生受限 Token + 低完整性级别 + Job Object（断网启用无网络能力位 AppContainer）或 WSL2 + bwrap 双后端（设置项 `sandbox.windowsBackend`）。三端在 `read-only` 与 `workspace-write` 档位下均统一经探针验证后启用隔离，并在 `workspace-write` 下默认将 `.git`（含 worktree `gitdir`）、`.myagent`、`.ocira`、`.codex`、`.agents` 保护为只读（对标 Codex）。Linux 挂载授权项目、系统运行时和独立临时目录，不挂载用户家目录；关闭联网时必须成功创建独立网络命名空间，不会回退。后台作业可查询日志或终止；引擎关闭会终止 Linux 沙箱作业，不承诺跨引擎重启继续运行。Windows 原生与 WSL2 后端在真实 Windows 宿主运行探针通过后才宣称隔离；探针未通过或缺少对应环境时 fail-closed，仍须人工审批。工作区文件工具的路径检查和人工审批仍独立执行。没有合适环境时，不应把未验证的原生边界标成通过。
 
 「设置 → 构成 → Codex Guardian 审阅」默认关闭。使用固定提交的 Codex 开源 Guardian 模板和策略（Apache-2.0，来源见 third_party/codex-guardian），启用后的首次审阅从官方公开地址获取并校验 SHA-256，不打包策略全文，不移植 Rust 审阅运行时。先支持普通本机桌面对话的新建小型文档：仅调用本轮已选定的官方端点，不跨端点回退；发送本轮原始用户请求与拟写入补丁，不附带附件或整段历史。开关默认关闭，旧本地规则配置不会升级为联网审阅。拒绝、超时和无效输出不运行操作。
 

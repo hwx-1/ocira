@@ -11,6 +11,7 @@ import type { RemoteService } from "./service.js";
  */
 
 interface PairingLink {
+  hostId: string;
   host: WebSocket | null;
   client: WebSocket | null;
 }
@@ -42,6 +43,29 @@ export class RemoteHub {
   public isClientOnline(pairingId: string): boolean {
     const link = this.links.get(pairingId);
     return Boolean(link?.client && link.client.readyState === WebSocket.OPEN);
+  }
+
+  /** 向某台在线宿主推送轻量中继控制帧（如离线指令到达 / 分布式任务到达唤醒） */
+  public notifyHost(hostId: string, frame: Record<string, unknown>): boolean {
+    const payload = JSON.stringify(frame);
+    let delivered = false;
+    for (const link of this.links.values()) {
+      if (link.hostId === hostId && link.host && link.host.readyState === WebSocket.OPEN) {
+        link.host.send(payload);
+        delivered = true;
+      }
+    }
+    return delivered;
+  }
+
+  /** 向某配对在线客户端推送控制帧（如离线指令执行状态更新） */
+  public notifyClient(pairingId: string, frame: Record<string, unknown>): boolean {
+    const link = this.links.get(pairingId);
+    if (link?.client && link.client.readyState === WebSocket.OPEN) {
+      link.client.send(JSON.stringify(frame));
+      return true;
+    }
+    return false;
   }
 
   /** 撤销配对 / 宿主时主动断开该配对上的所有连接 */
@@ -83,18 +107,21 @@ export class RemoteHub {
 
     let link = this.links.get(auth.pairingId);
     if (!link) {
-      link = { host: null, client: null };
+      link = { hostId: auth.hostId, host: null, client: null };
       this.links.set(auth.pairingId, link);
     }
     // 同一角色重连：旧连接直接让位，避免两条宿主连接互相抢帧
     const previous = link[auth.role];
+    const replacedSameHost = auth.role === "host" && Boolean(previous && previous !== ws);
     if (previous && previous !== ws && previous.readyState === WebSocket.OPEN) {
       previous.close(4000, "replaced");
     }
     link[auth.role] = ws;
 
     if (auth.role === "host") {
-      this.remote.setHostOnline(auth.hostId, true);
+      if (!replacedSameHost) {
+        this.remote.setHostOnline(auth.hostId, true);
+      }
       void this.remote.touchHostOnline(auth.hostId).catch(() => undefined);
     }
 

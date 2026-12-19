@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { assessVerification, classifyToolReceipt, formatDependencyHandoffs } from "./dependency-handoff.js";
+import { assessVerification, classifyToolReceipt, formatDependencyHandoffs, isValidationCommand } from "./dependency-handoff.js";
 import { workspaceWritePathDenied } from "../sandbox/workspace-write-path.js";
 
 const cmd = (command: string, exitCode: number) => classifyToolReceipt("pty_execCommand", command, { exitCode });
@@ -61,5 +61,48 @@ describe("verification requires observed evidence", () => {
     for (const rec of many) expect(text).toContain(rec.title);
     expect(text.length).toBeLessThanOrEqual(8000);
     expect(text.match(/前置节点 0/g)).toHaveLength(1);
+  });
+
+  it("recognizes env prefixes, cd && chains, node/tsx --test, and safe 2>&1 while still rejecting masked shell commands", () => {
+    for (const ok of [
+      "MYAGENT_HOME=/tmp/t pnpm --filter @myagent/daemon exec vitest run src/foo.test.ts",
+      "pnpm --filter @myagent/desktop typecheck && pnpm --filter @myagent/desktop test",
+      "cd apps/mobile && npx tsc --noEmit && npx tsx --test src/lib/__tests__/task-timeline.test.ts",
+      "node --test tests/smoke.test.mjs",
+      "pnpm -C apps/desktop typecheck 2>&1"
+    ]) {
+      expect(isValidationCommand(ok), ok).toBe(true);
+    }
+    for (const bad of [
+      "pnpm test || true",
+      "pnpm test; echo ok",
+      "pnpm test | tail -n 20",
+      "pnpm test && echo ok",
+      "cd apps/mobile && echo ok",
+      "pnpm test --help"
+    ]) {
+      expect(isValidationCommand(bad), bad).toBe(false);
+    }
+  });
+
+  it("recognizes standalone [VERIFY_PASSED] even with trailing summary text and accepts verified upstream checks", () => {
+    const read = classifyToolReceipt("fs_readFile", "src/x.ts", { content: "source" });
+    expect(
+      assessVerification("验证完成。\n[VERIFY_PASSED]\n已确认全部测试通过。", "测试", [cmd("pnpm typecheck && pnpm test", 0)])
+    ).toEqual({ passed: true, evidence: "command" });
+
+    // 上游编码节点已跑完通过的验证命令，验证节点只做代码核对也能认可真实已观测的命令证据
+    expect(
+      assessVerification("已核对改动。\n[VERIFY_PASSED]", "运行测试并核查", [read], {
+        upstreamChecks: [cmd("pnpm typecheck", 0)]
+      })
+    ).toEqual({ passed: true, evidence: "command" });
+
+    // 上游命令未通过时绝不能放行
+    expect(
+      assessVerification("[VERIFY_PASSED]", "运行测试并核查", [read], {
+        upstreamChecks: [cmd("pnpm typecheck", 1)]
+      }).passed
+    ).toBe(false);
   });
 });

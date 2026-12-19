@@ -562,3 +562,58 @@ export class ClientSession {
     return plaintext;
   }
 }
+
+const OFFLINE_SALT_LABEL = "myagent-remote-e2ee/offline-v1/salt\0";
+const OFFLINE_INFO_LABEL = "myagent-remote-e2ee/offline-v1/box\0";
+
+export interface OfflineSealedEnvelopeMobile {
+  v: 1;
+  ephemeralPublicKeyB64: string;
+  ivB64: string;
+  ciphertextB64: string;
+  pairingId: string;
+}
+
+/**
+ * 移动端离线零知识封包（noble X25519 + HKDF-SHA256 + AES-256-GCM，与宿主 openOfflineCommand 逐字节一致）：
+ * 桌面宿主离线时无需交互式握手，仅凭配对时 pin 的宿主公钥即可加密任务/审批/工作树操作入云端邮箱。
+ */
+export function sealOfflineCommandMobile(
+  hostPublicKeyB64: string,
+  pairingId: string,
+  plaintextJson: string
+): OfflineSealedEnvelopeMobile {
+  const hostPub = decodeCanonicalBase64(hostPublicKeyB64, KEY_LENGTH);
+  if (!hostPub) throw new Error("宿主长期公钥格式非法");
+  const ephPriv = randomBytes(KEY_LENGTH);
+  const ephPub = x25519.getPublicKey(ephPriv);
+  const shared = x25519.getSharedSecret(ephPriv, hostPub);
+
+  const saltPrefix = utf8Encode(OFFLINE_SALT_LABEL);
+  const salt = new Uint8Array(saltPrefix.length + ephPub.length + hostPub.length);
+  salt.set(saltPrefix, 0);
+  salt.set(ephPub, saltPrefix.length);
+  salt.set(hostPub, saltPrefix.length + ephPub.length);
+
+  const infoPrefix = utf8Encode(OFFLINE_INFO_LABEL);
+  const pairingBytes = utf8Encode(pairingId);
+  const info = new Uint8Array(infoPrefix.length + pairingBytes.length);
+  info.set(infoPrefix, 0);
+  info.set(pairingBytes, infoPrefix.length);
+
+  const key = hkdf(sha256, shared, salt, info, KEY_LENGTH);
+  const iv = randomBytes(IV_LENGTH);
+  const aad = new Uint8Array(pairingBytes.length + ephPub.length + hostPub.length);
+  aad.set(pairingBytes, 0);
+  aad.set(ephPub, pairingBytes.length);
+  aad.set(hostPub, pairingBytes.length + ephPub.length);
+
+  const ciphertext = gcm(key, iv, aad).encrypt(utf8Encode(plaintextJson));
+  return {
+    v: 1,
+    ephemeralPublicKeyB64: encodeBase64(ephPub),
+    ivB64: encodeBase64(iv),
+    ciphertextB64: encodeBase64(ciphertext),
+    pairingId
+  };
+}

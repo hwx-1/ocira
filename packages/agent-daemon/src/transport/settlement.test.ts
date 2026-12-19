@@ -48,6 +48,7 @@ function setup(id: string, gitTask = false) {
   const { instruction } = db.enqueueWorkerInstruction(workerId, { prompt: "test" });
   db.markWorkerInstruction(instruction.id, { state: "running", round: 1 });
   const hub = Object.assign(Object.create(Hub.prototype), {
+    distributedTaskCallbacks: new Map(),
     activeTasks: new Map([[id, { started: true, preparationStarted: gitTask }]]),
     workerCurrentInstruction: new Map([[workerId, instruction.id]]),
     pendingApprovals: new Map(), workerWaiters: new Map(), eventCountSincePrune: 0,

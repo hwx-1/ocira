@@ -9,8 +9,8 @@ import { daemonConfig } from "../config.js";
 import { engineSettings } from "../system/settings.js";
 import { daemonDb, type JobRow } from "../db/sqlite.js";
 import { buildChildEnv } from "./pty-runner.js";
-import { wrapWithSeatbelt } from "./seatbelt.js";
-import { isLinuxSandboxAvailable, linuxSandboxEnv, wrapWithLinuxSandbox } from "./linux-sandbox.js";
+import { isLinuxSandboxAvailable } from "./linux-sandbox.js";
+import { wrapCommandInOsSandbox } from "./os-sandbox.js";
 
 /**
  * 后台长命令 Job 系统：
@@ -83,19 +83,26 @@ export class BackgroundJobManager {
   }
 
   public start(workspaceRoot: string, taskId: string, command: string, extraRoots: string[] = [], requireLinuxSandbox = false): { jobId: string; pid: number | null; logPath: string } {
-    const { sandbox, approval } = engineSettings.get();
+    const settings = engineSettings.get();
+    const { sandbox, approval } = settings;
     const linuxPreset = process.platform === "linux" && sandbox.mode === "workspace-write" && approval.policy === "workspace-auto";
     if ((requireLinuxSandbox || linuxPreset) && (!linuxPreset || !isLinuxSandboxAvailable(sandbox.allowNetwork))) {
       throw new Error("Linux 后台作业缺少当前档位所需的系统隔离");
     }
     const shell = os.platform() === "win32" ? "powershell.exe" : process.env.SHELL || "/bin/zsh";
     const shellArgs = os.platform() === "win32" ? ["-Command", command] : ["-lc", command];
-    const sandboxed = linuxPreset ? wrapWithLinuxSandbox(command, {
-      workspaceRoot, extraRoots, mode: "workspace-write", allowNetwork: sandbox.allowNetwork,
+    const sandboxed = wrapCommandInOsSandbox({
+      command,
+      shell,
+      shellArgs,
+      workspaceRoot,
+      extraRoots,
+      settings,
       protectedRoots: [daemonConfig.homeDir, daemonConfig.dbPath]
-    }) : wrapWithSeatbelt(shell, shellArgs, {
-      workspaceRoot, extraRoots, mode: sandbox.mode, allowNetwork: sandbox.allowNetwork
     });
+    if ((requireLinuxSandbox || linuxPreset) && !sandboxed) {
+      throw new Error("后台作业缺少当前档位所需的系统隔离");
+    }
     const jobId = `job_${randomUUID().slice(0, 8)}`;
     const jobsLogDir = path.join(daemonConfig.logsDir, "jobs");
     const logPath = path.join(jobsLogDir, `${jobId}.log`);
@@ -104,11 +111,14 @@ export class BackgroundJobManager {
       fs.mkdirSync(jobsLogDir, { recursive: true });
       const logFd = fs.openSync(logPath, "ax", 0o600);
       try {
+        const stdio = typeof sandboxed?.extraFd === "number"
+          ? (["ignore", logFd, logFd, sandboxed.extraFd] as const)
+          : (["ignore", logFd, logFd] as const);
         child = spawn(sandboxed ? sandboxed.file : shell, sandboxed ? sandboxed.args : shellArgs, {
           cwd: workspaceRoot,
-          env: linuxPreset ? linuxSandboxEnv() : buildChildEnv(),
+          env: sandboxed?.envOverride ?? buildChildEnv(),
           detached: true,
-          stdio: ["ignore", logFd, logFd]
+          stdio: [...stdio]
         });
       } finally { fs.closeSync(logFd); }
     } catch (error) {

@@ -167,8 +167,39 @@ pnpm service status | start | stop | restart | uninstall
 - 队列综合冒烟 23/23：auto 入队即派发 ✅ manual 不被自动派发 ✅ 槽位满积压 ✅ 槽位满仍可认领排队 ✅ 并发抢同一任务互斥 ✅ 主动释放回队列 ✅ 断线自动释放 ✅ 槽位空出积压自动接力 ✅ 积压直接取消 ✅ 子任务父关联/优先级继承/指定专家 ✅ task.query 两种形态 ✅ 重启三种恢复语义 ✅
 - 回归：并发/锁/取消 16/16、后台 job 15/15；五包 typecheck、daemon 构建、Web `next build` 全部通过。
 
-## 八、后续规划（未实现）
-- Windows OS 级隔离（受限 Token + Job Object 或 WSL2）：需 Windows 实机开发验证，当前 Windows 保持策略层审批防护。
-- Windows 防休眠（SetThreadExecutionState 原生调用）与 toast 通知。
-- Windows 服务化脚本（`pnpm service:win`）实机验证。
-- 跨机器多 daemon 实例共享队列：当前队列/认领在单 daemon 内闭环（多客户端抢任务）；跨实例同步与租约机制待有真实多机场景再设计。
+## 八、第六批落地（2026-12-19）：三端 OS 沙箱对标 Codex / 离线远控邮箱与云端回退 / 跨多机分布式租约队列
+
+### 1. 跨操作系统 OS 沙箱统一补齐（对标 Codex）
+- 统一调度层 `sandbox/os-sandbox.ts` + 只读保护子路径 `sandbox/protected-subpaths.ts`：
+  - **三端统一启用**：在 `read-only` 与 `workspace-write` 模式下，macOS / Linux / Windows **无论审批策略为何**均自动启用经探针验证的 OS 级沙箱，失败时 fail-closed 不宣称隔离。
+  - **保护子路径对标 Codex**：`workspace-write` 模式下默认将 `.git`（含 Git worktree `gitdir:` 指向目标）、`.myagent`、`.ocira`、`.codex`、`.agents` 以及引擎数据目录锁定为只读，防止子进程篡改仓库元数据或权限配置。
+  - **macOS (`sandbox/seatbelt.ts`)**：`sandbox-exec` 探针验证 + `require-not` 与尾部显式 `deny file-write*` 保护子路径 + `deny file-read-data` 敏感凭据读阻断（`~/.ssh` / `~/.aws` / `~/.gnupg` / `~/.kube` / 引擎密钥与 DB）+ 禁剪贴板/辅助功能 Mach 服务 + 三档网络（`full` / `restricted` 内核锁定 `localhost:<proxyPort>` / `off`）+ `extraWritableRoots` / `excludeTmpdirEnvVar` / `excludeSlashTmp`。
+  - **Linux (`sandbox/linux-sandbox.ts` + `sandbox/linux-seccomp.ts`)**：`/usr/bin/bwrap` 覆盖 `read-only` 与 `workspace-write` 全审批策略，`--ro-bind` 覆写保护子路径，`--unshare-net` 强制断网；新增纯 TypeScript 生成的 `x86_64` / `aarch64` **Seccomp-BPF** 过滤器经 `bwrap --seccomp 3` 注入内核，阻断 `ptrace` / `io_uring_*` / `bpf` / `userfaultfd` / `perf_event_open` / `mount` / `setns` / `unshare` 及断网下的非 `AF_UNIX` 套接字。
+  - **Windows (`sandbox/windows-sandbox.ts`)**：双后端（`sandbox.windowsBackend`: `auto | restricted-token | wsl2`）+ Win32 设备命名空间（`\\?\` / `\\.\`）与 DOS 保留设备名（`NUL`/`CON`/`COM1`）拦截：
+    1. 原生 `windows-restricted-token`：内置纯 C# Win32 启动器（`.NET csc.exe` 原子编译缓存），实现 `CreateRestrictedToken(DISABLE_MAX_PRIVILEGE | LUA_TOKEN + 禁用 Administrators S-1-5-32-544)`、低完整性级别（`S-1-16-4096` MIC + 退出 `finally` 自动恢复中完整性避免污染 ACL + 保护子路径与 `--deny-read` 敏感目录保护）、`Job Object`（`KILL_ON_JOB_CLOSE` + `ACTIVE_PROCESS=64` + `JOB_MEMORY=4GiB` + `BasicUIRestrictions` 禁剪贴板/桌面逃逸）与断网模式下的无网络能力位 `AppContainer`；
+    2. `windows-wsl2`：`wsl.exe --exec /usr/bin/bwrap` 映射盘符路径并构建完整命名空间与 `--unshare-net` 隔离；
+    - ⚠️ Windows 实机内核运行验证仍需在 Windows 宿主上执行，未实机验证前探针会自动按结果 fail-closed。
+  - **托管网络过滤代理 (`sandbox/network-proxy.ts`) + 环境变量策略 (`sandbox/env-policy.ts`) + 拦截分类器 (`sandbox/denial-detector.ts`)**：
+    - `networkMode="restricted"` 时启动每会话独立鉴权的 `127.0.0.1` HTTP/HTTPS `CONNECT` 过滤代理，支持 `allowedDomains` / `blockedDomains` 通配匹配、DNS 级 SSRF/私网/云元数据（`169.254.169.254` / `127.0.0.0/8` / RFC1918 / `::1`）阻断与审计记录；
+    - 统一环境变量清洗强制剥离一切密钥/令牌变量并注入 `OCIRA_SANDBOX*` 标识；命令遭沙箱拒绝时自动标注 `sandboxDenied` / `denialCategory`（`filesystem-write | filesystem-read | network | syscall`）与非绕过提示。
+  - 同步补齐 Windows `SetThreadExecutionState` 防休眠（`system/keep-awake.ts`）与 WinRT Toast 通知（`system/notify.ts`）。
+
+### 2. 解除桌面宿主在线依赖（离线指令邮箱 + 云端回退执行）
+- **离线远控指令邮箱（`apps/cloud-relay/src/remote/offline-queue.ts` + 迁移 `012_distributed_queue_and_offline.sql`）**：
+  - 桌面离线时，移动端/Web 可提交 `task.start` / `task.enqueue` / `task.followUp` / `task.cancel` / `approval.resolve` / `task.reviewBotResult` / `worktree.apply` / `worktree.discard` 到 `POST /v1/remote/offline-commands`（支持 `clientCommandId` 幂等、查询与执行前取消）；
+  - v2 配对客户端支持非交互式 X25519 + HKDF-SHA256 + AES-256-GCM 离线零知识封包（`sealOfflineCommandWeb` / `sealOfflineCommandMobile` → 宿主 `openOfflineCommand`），中继全程不可见业务明文；
+  - 桌面宿主上线后 `RemoteManager.drainOfflineCommands()` 自动拉取、解密、复核 `checkScope()` 权限边界后本地派发并 ACK，同时修复 Web 端 v2 客户端离线时误触发握手超时与缺失自动重连的问题。
+- **云端自主回退执行器（`apps/cloud-relay/src/remote/cloud-executor.ts`）**：
+  - 全部桌面宿主离线时，支持调用 `POST /v1/remote/cloud-tasks` 直接在云端执行任务与多轮追问，结果按标准 `cloud_tasks` / `cloud_task_rounds` / `cloud_task_events`（`device_id = "cloud-runner"`）落库，三端历史视图零特殊逻辑即可统一查阅。
+
+### 3. 跨多台开发机的分布式共享任务队列与租约机制
+- **云端分布式队列与租约状态机（`apps/cloud-relay/src/queue/service.ts`）**：
+  - 复用 `remote_hosts` 扩展宿主心跳、沙箱能力、工作区清单与并发槽位（并修复 `onlineHosts` 多配对引用计数）；
+  - `distributed_tasks` 表以 Postgres 事务条件更新实现跨开发机互斥认领，每次认领签发唯一 `leaseToken` 并递增单调 `lease_epoch`（fencing token）；
+  - 支持能力/工作区/目标宿主亲和路由、`renewLease` 续租、`markRunning` / `complete` / `release` 强 fencing 校验、超时自动回收故障转移与超 `max_attempts` 转入 `dead_letter`。
+- **宿主分布式队列守护（`packages/agent-daemon/src/system/distributed-queue.ts`）与本地 SQLite 租约**：
+  - 与本机 `taskSemaphore` 共享并发槽位，每 `ttl / 3` 自动续租；一旦续租返回 `lease_lost` / `task_cancelled` 立即中止本地执行防脑裂；优雅停机自动释放租约实现零等待转移；
+  - 本地 SQLite `tasks` 表同步补齐 `lease_token / lease_expires_at / lease_epoch` 与 `task.renewLease` RPC，RPC 新增 `queue.distributed.*` 与 `remote.offlineQueue.drain`。
+
+## 九、待实机验证项
+- Windows 原生受限 Token + Job Object + AppContainer 及 WSL2 沙箱、Windows 防休眠/Toast 与 `pnpm service:win` 需在真实 Windows 10/11 宿主环境执行实机冒烟验证。

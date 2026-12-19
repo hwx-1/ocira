@@ -13,12 +13,13 @@ interface Props {
   disabled: boolean;
   roots: readonly string[];
   followUp: boolean;
+  canResumeWithFullAccess?: boolean;
   onChange: (mode: SandboxMode) => void;
   onOpenApprovalSettings: () => void;
 }
 
 /** Display settings separately from task scope; presets never grant additional project roots. */
-export function ExecutionPermissions({ mode, approval, ready, disabled, roots, followUp, onChange, onOpenApprovalSettings }: Props) {
+export function ExecutionPermissions({ mode, approval, ready, disabled, roots, followUp, canResumeWithFullAccess, onChange, onOpenApprovalSettings }: Props) {
   const { t } = useI18n();
   const trigger = useRef<HTMLButtonElement>(null);
   const keepFocus = useRef(false);
@@ -80,7 +81,10 @@ export function ExecutionPermissions({ mode, approval, ready, disabled, roots, f
                   : <ShieldCheck className="mt-0.5 shrink-0 text-fg-muted" size={14} aria-hidden />}
                 <span className="min-w-0 flex-1">
                   <span className="block text-[12.5px] font-medium">{t(`general.permission.${key}`)}</span>
-                  <span className="block text-[11px] leading-relaxed text-fg-muted">{t(`composer.permission.${key}Desc`)}</span>
+                  <span className="block text-[11px] leading-relaxed text-fg-muted">
+                    {value === "full-access" && selected === value && canResumeWithFullAccess
+                      ? t("composer.permission.resumePending") : t(`composer.permission.${key}Desc`)}
+                  </span>
                 </span>
                 {selected === value && <Check className="mt-0.5 shrink-0" size={14} aria-hidden />}
               </button>

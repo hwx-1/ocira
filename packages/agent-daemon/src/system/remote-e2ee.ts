@@ -19,10 +19,13 @@ import {
   REMOTE_E2EE_KEY_LENGTH,
   REMOTE_E2EE_KEY_SCHEDULE_LENGTH,
   REMOTE_E2EE_NONCE_LENGTH,
+  REMOTE_E2EE_OFFLINE_INFO_LABEL,
+  REMOTE_E2EE_OFFLINE_SALT_LABEL,
   REMOTE_E2EE_SALT_LABEL,
   REMOTE_E2EE_TAG_LENGTH,
   REMOTE_PROTOCOL_VERSION,
   REMOTE_MIN_CLIENT_PROTOCOL_VERSION,
+  OfflineSealedEnvelopeSchema,
   RemoteE2eeAuthSchema,
   RemoteE2eeAuthenticatedSchema,
   RemoteE2eeHelloSchema,
@@ -33,6 +36,7 @@ import {
   encodeRemoteE2eeIv,
   encodeRemoteE2eeTranscript,
   validateRemoteE2eeHandshake,
+  type OfflineSealedEnvelope,
   type RemoteE2eeAuth,
   type RemoteE2eeAuthenticated,
   type RemoteE2eeDirection,
@@ -374,6 +378,95 @@ export function parseFrameEnvelope(raw: unknown): Uint8Array | null {
   if (value.v !== 2 || typeof value.f !== "string") return null;
   try {
     return Uint8Array.from(Buffer.from(value.f, "base64"));
+  } catch {
+    return null;
+  }
+}
+
+function deriveOfflineBoxKey(
+  sharedSecret: Uint8Array,
+  ephemeralPublicKey: Uint8Array,
+  hostPublicKey: Uint8Array,
+  pairingId: string
+): Uint8Array {
+  const salt = Buffer.concat([
+    Buffer.from(REMOTE_E2EE_OFFLINE_SALT_LABEL, "utf8"),
+    Buffer.from(ephemeralPublicKey),
+    Buffer.from(hostPublicKey)
+  ]);
+  const info = Buffer.concat([
+    Buffer.from(REMOTE_E2EE_OFFLINE_INFO_LABEL, "utf8"),
+    Buffer.from(pairingId, "utf8")
+  ]);
+  return new Uint8Array(hkdfSync("sha256", sharedSecret, salt, info, REMOTE_E2EE_KEY_LENGTH));
+}
+
+function offlineBoxAad(pairingId: string, ephemeralPublicKey: Uint8Array, hostPublicKey: Uint8Array): Buffer {
+  return Buffer.concat([
+    Buffer.from(pairingId, "utf8"),
+    Buffer.from(ephemeralPublicKey),
+    Buffer.from(hostPublicKey)
+  ]);
+}
+
+/**
+ * 离线零知识封包（非交互式 X25519 临时-静态 ECDH + HKDF-SHA256 + AES-256-GCM）：
+ * 无需桌面宿主在线握手，仅凭配对时 pin 下的宿主长期公钥即可加密离线指令；中继全程不可见明文。
+ */
+export function sealOfflineCommand(
+  hostPublicKeyB64: string,
+  pairingId: string,
+  plaintextJson: string
+): OfflineSealedEnvelope {
+  const hostPub = decodeCanonicalBase64(hostPublicKeyB64, REMOTE_E2EE_KEY_LENGTH);
+  if (!hostPub) throw new Error("宿主长期公钥格式非法");
+  const eph = generateKeyPairSync("x25519");
+  const ephJwk = eph.publicKey.export({ format: "jwk" }) as { x?: string };
+  if (!ephJwk.x) throw new Error("生成临时 X25519 密钥失败");
+  const ephPub = Uint8Array.from(Buffer.from(ephJwk.x, "base64url"));
+  const shared = diffieHellman({ privateKey: eph.privateKey, publicKey: publicKeyFromRaw(hostPub) });
+  const key = deriveOfflineBoxKey(shared, ephPub, hostPub, pairingId);
+  const iv = randomBytes(REMOTE_E2EE_IV_LENGTH);
+  const cipher = createCipheriv("aes-256-gcm", key, iv);
+  cipher.setAAD(offlineBoxAad(pairingId, ephPub, hostPub));
+  const body = Buffer.concat([cipher.update(plaintextJson, "utf8"), cipher.final()]);
+  const ct = Buffer.concat([body, cipher.getAuthTag()]);
+  return {
+    v: 1,
+    ephemeralPublicKeyB64: encodeBase64(ephPub),
+    ivB64: encodeBase64(iv),
+    ciphertextB64: encodeBase64(ct),
+    pairingId
+  };
+}
+
+/**
+ * 宿主侧解封离线零知识信封：校验配对绑定、AAD 与认证标签，篡改或错配对立即返回 null。
+ */
+export function openOfflineCommand(
+  hostKey: HostKey,
+  rawEnvelope: unknown,
+  expectedPairingId?: string
+): string | null {
+  const parsed = OfflineSealedEnvelopeSchema.safeParse(rawEnvelope);
+  if (!parsed.success) return null;
+  const envelope = parsed.data;
+  if (expectedPairingId && envelope.pairingId !== expectedPairingId) return null;
+
+  const ephPub = decodeCanonicalBase64(envelope.ephemeralPublicKeyB64, REMOTE_E2EE_KEY_LENGTH);
+  const iv = decodeCanonicalBase64(envelope.ivB64, REMOTE_E2EE_IV_LENGTH);
+  const raw = decodeCanonicalBase64(envelope.ciphertextB64);
+  if (!ephPub || !iv || !raw || raw.length < REMOTE_E2EE_TAG_LENGTH) return null;
+
+  try {
+    const shared = diffieHellman({ privateKey: hostKey.privateKey, publicKey: publicKeyFromRaw(ephPub) });
+    const key = deriveOfflineBoxKey(shared, ephPub, hostKey.publicKey, envelope.pairingId);
+    const body = raw.subarray(0, raw.length - REMOTE_E2EE_TAG_LENGTH);
+    const tag = raw.subarray(raw.length - REMOTE_E2EE_TAG_LENGTH);
+    const decipher = createDecipheriv("aes-256-gcm", key, iv);
+    decipher.setAAD(offlineBoxAad(envelope.pairingId, ephPub, hostKey.publicKey));
+    decipher.setAuthTag(tag);
+    return Buffer.concat([decipher.update(body), decipher.final()]).toString("utf8");
   } catch {
     return null;
   }

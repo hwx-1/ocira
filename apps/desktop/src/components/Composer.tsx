@@ -77,6 +77,7 @@ export interface ComposerProps {
   sandboxMode: SandboxMode;
   approvalPolicy: ApprovalPolicy;
   permissionSettingsReady: boolean;
+  canResumeWithFullAccess?: boolean;
   permissionSettingsBusy: boolean;
   onSandboxModeChange: (mode: SandboxMode) => void;
   onOpenApprovalSettings: () => void;
@@ -133,6 +134,7 @@ export function Composer(props: ComposerProps) {
     sandboxMode,
     approvalPolicy,
     permissionSettingsReady,
+    canResumeWithFullAccess,
     permissionSettingsBusy,
     onSandboxModeChange,
     onOpenApprovalSettings,
@@ -746,6 +748,7 @@ export function Composer(props: ComposerProps) {
       />
       <div className="mt-1.5 flex items-center gap-1">
         <ExecutionPermissions mode={sandboxMode} approval={approvalPolicy}
+          canResumeWithFullAccess={canResumeWithFullAccess}
           ready={permissionSettingsReady} disabled={Boolean(disabled || permissionSettingsBusy)}
           roots={workspace.trim() ? [...new Set(rootPaths)] : []}
           followUp={mode === "followUp"}

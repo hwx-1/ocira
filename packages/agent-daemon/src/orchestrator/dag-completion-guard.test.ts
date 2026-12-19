@@ -330,4 +330,90 @@ describe("DAG 交接与失败条件", () => {
     expect(handoff).not.toContain("不得交接这个无关任务结论");
     expect(handoff.length).toBeLessThan(3100);
   });
+
+  it("规划器误给验证节点或修改节点填 writePaths: [] 时自动移除，保留终端与编辑能力", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "verify-scope-")); tempDirs.push(dir);
+    const seenTools: Record<string, string[]> = {};
+    const orchestrator = new MultiExpertDagOrchestrator({
+      broadcast: vi.fn(),
+      getAllSystemTools: () => ({}) as never,
+      getExtraTools: () => ({
+        "fs.readFile": { execute: vi.fn() } as never,
+        "fs.editFile": { execute: vi.fn() } as never,
+        "pty.execCommand": { execute: vi.fn() } as never
+      }),
+      runAgentLoop: async ({ node: n, tools }) => {
+        seenTools[n.id] = Object.keys(tools);
+        if (n.id === "step_2") {
+          n.toolLedger?.push({ toolName: "pty_execCommand", target: "pnpm", status: "ok", evidence: "validation-command", checkKey: "k1" });
+          return { fullOutput: "ok\n[VERIFY_PASSED]", finalText: "ok\n[VERIFY_PASSED]", continuedBody: "", finishReason: "stop" };
+        }
+        return { fullOutput: "已修复", finalText: "已修复", continuedBody: "", finishReason: "stop" };
+      }
+    });
+    vi.spyOn(orchestrator, "planDag").mockResolvedValue({
+      goalSummary: "修复并验证",
+      nodes: [
+        { ...node, id: "step_1", title: "修复权限判定逻辑", instruction: "修改代码修复 bug", writePaths: [], dependsOn: [], isVerificationStep: false },
+        { ...node, id: "step_2", title: "运行真实测试与静态检查", instruction: "运行 pnpm typecheck 与 vitest", writePaths: [], dependsOn: ["step_1"], isVerificationStep: true }
+      ]
+    } as never);
+    await expect(orchestrator.executeTask("t", "修复问题", dir, "coder", selected)).resolves.toBeUndefined();
+    expect(seenTools.step_1).toContain("fs_editFile");
+    expect(seenTools.step_2).toContain("pty_execCommand");
+  });
+
+  it("上游编码节点已在修改后通过验证命令时，验证节点核查源码并输出 [VERIFY_PASSED] 可直接通过", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "verify-upstream-")); tempDirs.push(dir);
+    const orchestrator = new MultiExpertDagOrchestrator({
+      broadcast: vi.fn(),
+      getAllSystemTools: () => ({}) as never,
+      runAgentLoop: async ({ node: n }) => {
+        if (n.id === "step_1") {
+          n.toolLedger?.push(
+            { toolName: "fs_editFile", target: "src/a.ts", status: "ok", workspaceWriteApplied: true },
+            { toolName: "pty_execCommand", target: "pnpm", status: "ok", evidence: "validation-command", checkKey: "tc" }
+          );
+          return { fullOutput: "已修改并验证通过。", finalText: "已修改并验证通过。", continuedBody: "", finishReason: "stop" };
+        }
+        n.toolLedger?.push({ toolName: "fs_readFile", target: "src/a.ts", status: "ok", evidence: "source-read" });
+        return { fullOutput: "已复核修改内容。\n[VERIFY_PASSED]", finalText: "已复核修改内容。\n[VERIFY_PASSED]", continuedBody: "", finishReason: "stop" };
+      }
+    });
+    vi.spyOn(orchestrator, "planDag").mockResolvedValue({
+      goalSummary: "实现与复核",
+      nodes: [
+        { ...node, id: "step_1", title: "实现修复", dependsOn: [], isVerificationStep: false },
+        { ...node, id: "step_2", title: "复核验证", dependsOn: ["step_1"], isVerificationStep: true }
+      ]
+    } as never);
+    await expect(orchestrator.executeTask("t", "核查项目", dir, "coder", selected)).resolves.toBeUndefined();
+  });
+
+  it("验证节点具备终端工具但首次漏跑验证命令时，在节点内自动补齐 1 次真实检查后通过", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "verify-retry-")); tempDirs.push(dir);
+    let calls = 0;
+    const orchestrator = new MultiExpertDagOrchestrator({
+      broadcast: vi.fn(),
+      getAllSystemTools: () => ({}) as never,
+      getExtraTools: () => ({
+        "pty.execCommand": { execute: vi.fn() } as never
+      }),
+      runAgentLoop: async ({ node: n }) => {
+        calls += 1;
+        n.toolEventsObservable = true;
+        if (calls === 1) {
+          return { fullOutput: "看上去没问题。\n[VERIFY_PASSED]", finalText: "看上去没问题。\n[VERIFY_PASSED]", continuedBody: "", finishReason: "stop" };
+        }
+        n.toolLedger?.push({ toolName: "pty_execCommand", target: "pnpm", status: "ok", evidence: "validation-command", checkKey: "retry-tc" });
+        return { fullOutput: "已补跑 pnpm typecheck 通过。\n[VERIFY_PASSED]", finalText: "已补跑 pnpm typecheck 通过。\n[VERIFY_PASSED]", continuedBody: "", finishReason: "stop" };
+      }
+    });
+    vi.spyOn(orchestrator, "planDag").mockResolvedValue({
+      goalSummary: "独立验证",
+      nodes: [{ ...node, id: "verify_only", title: "运行测试与静态检查", isVerificationStep: true }]
+    } as never);
+    await expect(orchestrator.executeTask("t", "核查项目", dir, "coder", selected)).resolves.toBeUndefined();
+    expect(calls).toBe(2);
+  });
 });

@@ -34,7 +34,13 @@ export const REMOTE_ERRORS = {
   /** streamToken 无效或不属于本配对 */
   STREAM_TOKEN_INVALID: -34014,
   /** 请求的能力位宿主不支持 */
-  CAPABILITY_UNSUPPORTED: -34015
+  CAPABILITY_UNSUPPORTED: -34015,
+  /** 离线指令不存在或不属于当前账号 */
+  OFFLINE_COMMAND_NOT_FOUND: -34016,
+  /** 分布式任务不存在或不属于当前账号 */
+  DISTRIBUTED_TASK_NOT_FOUND: -34017,
+  /** 分布式任务租约已失效、被抢占或任务已终止（fencing 拦截） */
+  LEASE_LOST: -34018
 } as const;
 
 export type RemoteErrorCode = (typeof REMOTE_ERRORS)[keyof typeof REMOTE_ERRORS];
@@ -48,7 +54,20 @@ export const RemoteHostSchema = z.object({
   /** 宿主当前是否连着中继 */
   online: z.boolean(),
   createdAt: z.number(),
-  lastOnlineAt: z.number().nullable()
+  lastOnlineAt: z.number().nullable(),
+  /** 分布式队列心跳扩展字段（旧中继可省略） */
+  sandboxBackend: z.string().optional(),
+  sandboxConfined: z.boolean().optional(),
+  maxConcurrentTasks: z.number().int().optional(),
+  activeTasks: z.number().int().optional(),
+  availableSlots: z.number().int().optional(),
+  heartbeatAt: z.number().nullable().optional(),
+  capabilities: z.array(z.string()).optional(),
+  workspaces: z.array(z.object({
+    name: z.string(),
+    path: z.string(),
+    gitRemote: z.string().optional()
+  })).optional()
 });
 export type RemoteHost = z.infer<typeof RemoteHostSchema>;
 

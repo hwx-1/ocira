@@ -18,6 +18,7 @@ import {
 import {
   extractTurnError,
   extractTurnResult,
+  getFinalAnswer,
   getNodeResultText,
   groupTimelineTurns,
   isSystemNodeId,
@@ -166,7 +167,10 @@ function TurnSection({
   }, [timeline, turn.items]);
 
   const workNodes = useMemo(() => allNodes.filter((n) => !isSystemNodeId(n.id)), [allNodes]);
-  const { plain: finalResult } = useMemo(() => extractTurnResult(workNodes), [workNodes]);
+  const finalResult = useMemo(
+    () => getFinalAnswer(timeline, turn.round) || extractTurnResult(workNodes).plain,
+    [timeline, turn.round, workNodes]
+  );
   const errorSummary = useMemo(
     () => (rawStatus === "failed" ? finishItem?.error || extractTurnError(allNodes) : ""),
     [allNodes, rawStatus, finishItem]
@@ -270,7 +274,19 @@ function TurnSection({
     return parts.join(" · ");
   }, [allNodes.length, allPhases.length, completedWorkCount, isFinished, readOnly, turnStatus, workNodes.length]);
 
-  const showProcessBlock = isRunning || processItems.length > 0 || (!timeline.loaded && isLastTurn);
+  const hasSubstantiveProcess = useMemo(() => {
+    if (workNodes.length > 1) return true;
+    if (allPhases.length > 0 || Boolean(activeThinking)) return true;
+    for (const item of processItems) {
+      if (item.kind === "approval" || item.kind === "job" || item.kind === "worktree" || item.kind === "vision") {
+        return true;
+      }
+      if (item.kind === "plan" && item.reviewStatus) return true;
+    }
+    return allNodes.some((n) => n.status === "failed" && Boolean(n.output.trim()));
+  }, [workNodes.length, allPhases.length, activeThinking, processItems, allNodes]);
+
+  const showProcessBlock = isRunning || hasSubstantiveProcess || (!timeline.loaded && isLastTurn);
 
   return (
     <View style={styles.turn}>
@@ -421,7 +437,7 @@ function TurnSection({
         </View>
       ) : null}
 
-      {finishItem?.receiptSummary ? (
+      {finishItem?.receiptSummary && (turnStatus !== "completed" || !showProcessBlock || /PR |任务分支|请先核对|请检查/.test(finishItem.receiptSummary)) ? (
         <Text style={[styles.finishedText, { color: theme.textTertiary }]} selectable>{finishItem.receiptSummary}</Text>
       ) : null}
 

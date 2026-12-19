@@ -7,6 +7,10 @@ import { z } from "zod";
  */
 
 export const SandboxModeSchema = z.enum(["read-only", "workspace-write", "full-access"]);
+/** 沙箱网络访问模式（对标 Codex）：full 放行；restricted 仅经托管域名过滤代理；off 完全断网 */
+export const SandboxNetworkModeSchema = z.enum(["full", "restricted", "off"]);
+/** Windows 沙箱实现后端：auto（自动优先受限令牌/断网优先 WSL2）、restricted-token（受限 Token + Job Object）、wsl2（WSL2 + bwrap） */
+export const WindowsSandboxBackendSchema = z.enum(["auto", "restricted-token", "wsl2"]);
 /** Automatic presets apply only to trusted built-in local tools at their matching boundary. */
 export const ApprovalPolicySchema = z.enum(["always", "by-risk", "workspace-auto", "local-auto", "never"]);
 /** 执行节奏预设：只决定并发与节点上限，与模型选择/推理强度无关 */
@@ -36,8 +40,26 @@ export const EngineSettingsSchema = z.object({
   sandbox: z.object({
     mode: SandboxModeSchema.default("workspace-write"),
     allowNetwork: z.boolean().default(true),
+    /** 精细网络模式（对标 Codex Managed Network Proxy）；未显式指定时跟随 allowNetwork */
+    networkMode: SandboxNetworkModeSchema.optional(),
+    /** networkMode="restricted" 时允许访问的域名白名单（支持 *.example.com） */
+    allowedDomains: z.array(z.string()).default([]),
+    /** networkMode="restricted" 时强制拦截的域名黑名单（优先于白名单） */
+    blockedDomains: z.array(z.string()).default([]),
     /** 允许项目对话和群聊将内联素材写到原项目。只读模式始终禁止。 */
-    autoSaveChatAssets: z.boolean().default(false)
+    autoSaveChatAssets: z.boolean().default(false),
+    /** Windows OS 沙箱后端选择（对标 Codex：受限 Token + Job Object 或 WSL2 + bwrap） */
+    windowsBackend: WindowsSandboxBackendSchema.default("auto"),
+    /** 工作区可写模式下将 .git / .myagent / .ocira 挂载/标记为只读保护（对标 Codex） */
+    protectGitDir: z.boolean().default(true),
+    /** 禁止沙箱子进程读取本机敏感凭据目录（~/.ssh / ~/.aws / ~/.gnupg / ~/.kube / 引擎凭据） */
+    denySensitiveReads: z.boolean().default(true),
+    /** 附加可写根目录（对标 Codex writable_roots，如包管理器缓存目录） */
+    extraWritableRoots: z.array(z.string()).default([]),
+    /** 是否将 $TMPDIR 排除出工作区可写范围（对标 Codex exclude_tmpdir_env_var） */
+    excludeTmpdirEnvVar: z.boolean().default(false),
+    /** 是否将 /tmp 排除出工作区可写范围（对标 Codex exclude_slash_tmp） */
+    excludeSlashTmp: z.boolean().default(false)
   }).default({}),
 
   approval: z.object({
@@ -55,7 +77,11 @@ export const EngineSettingsSchema = z.object({
     speed: SpeedSchema.default("standard"),
     maxConcurrentTasks: z.number().int().min(1).max(16).default(3),
     maxNodesPerTask: z.number().int().min(1).max(16).default(4),
-    queueAutoDispatch: z.boolean().default(true)
+    queueAutoDispatch: z.boolean().default(true),
+    /** 是否加入云端跨多台开发机分布式共享任务队列（带租约认领与故障转移） */
+    distributedQueueEnabled: z.boolean().default(false),
+    /** 分布式队列任务租约时长（毫秒，默认 30s，每 1/3 周期自动续租） */
+    distributedLeaseTtlMs: z.number().int().min(10_000).max(300_000).default(30_000)
   }).default({}),
 
   followUp: z.object({
@@ -193,6 +219,8 @@ export const EngineSettingsSchema = z.object({
 
 export type EngineSettings = z.infer<typeof EngineSettingsSchema>;
 export type SandboxMode = z.infer<typeof SandboxModeSchema>;
+export type SandboxNetworkMode = z.infer<typeof SandboxNetworkModeSchema>;
+export type WindowsSandboxBackend = z.infer<typeof WindowsSandboxBackendSchema>;
 export type ApprovalPolicy = z.infer<typeof ApprovalPolicySchema>;
 export type Speed = z.infer<typeof SpeedSchema>;
 export type PersonalityTone = z.infer<typeof PersonalityToneSchema>;
@@ -233,19 +261,19 @@ export function deepMerge<T>(base: T, overrides: unknown): T {
   return target as T;
 }
 
-/** 有效设置 = 默认值 + overrides（结果再过一遍 schema，非法值直接报错而不是静默丢弃） */
+/** 旧版可能只写入沙箱档位，或保留上一个档位的审批策略。只转换生效值，保留磁盘原值。 */
+export function effectiveApprovalPolicy({ sandbox, approval }: Pick<EngineSettings, "sandbox" | "approval">): ApprovalPolicy {
+  return sandbox.mode === "full-access" && (approval.policy === "by-risk" || approval.policy === "workspace-auto")
+    ? "local-auto"
+    : approval.policy;
+}
+
+/** 有效设置 = 默认值 + overrides，校验后统一解析权限预设。 */
 export function resolveEngineSettings(
   overrides: unknown,
   defaults: EngineSettings = DEFAULT_ENGINE_SETTINGS
 ): EngineSettings {
   const settings = EngineSettingsSchema.parse(deepMerge(defaults, overrides ?? {}));
-  // Early desktop versions saved just the sandbox selection. Only infer the
-  // local preset while the policy is absent. A resolved settings snapshot
-  // from an older daemon (or an explicit advanced rule) stays authoritative.
-  if (settings.sandbox.mode === "full-access" && settings.approval.policy === "by-risk" &&
-      isPlainObject(overrides) && isPlainObject(overrides.sandbox) && overrides.sandbox.mode === "full-access" &&
-      (!isPlainObject(overrides.approval) || overrides.approval.policy === undefined)) {
-    settings.approval.policy = "local-auto";
-  }
+  settings.approval.policy = effectiveApprovalPolicy(settings);
   return settings;
 }

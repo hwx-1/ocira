@@ -6,6 +6,7 @@ import {
   applyTaskEvents,
   createEmptyTimeline,
   extractTurnResult,
+  getFinalAnswer,
   groupTimelineTurns,
   isSystemNodeId,
   isTurnFinished,
@@ -23,6 +24,20 @@ test("keeps the checkpoint receipt attached to its round", () => {
   const row = replay.items[0];
   assert.ok(row.kind === "finished");
   assert.equal(row.receiptSummary, receiptSummary);
+});
+
+test("consumes task.final_answer and falls back to task.finished.finalAnswer", () => {
+  let state = applyTaskEvents(createEmptyTimeline(), [
+    event(1, "task.final_answer", { round: 1, status: "completed", finalAnswer: "收口答案", sourceNodeId: "step_2" }),
+    event(2, "task.finished", { round: 1, status: "completed", finalAnswer: "兜底答案" })
+  ]);
+  assert.equal(getFinalAnswer(state, 1), "收口答案");
+
+  state = applyTaskEvents(state, [
+    event(3, "task.follow_up", { round: 2, prompt: "继续" }),
+    event(4, "task.finished", { round: 2, status: "completed", finalAnswer: "第二轮兜底答案" })
+  ]);
+  assert.equal(getFinalAnswer(state, 2), "第二轮兜底答案");
 });
 
 function event(

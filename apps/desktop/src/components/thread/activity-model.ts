@@ -24,7 +24,7 @@ const LABEL_RULES: Array<{ re: RegExp; category: ToolCategory; doneVerb: string;
   { re: /^读取文件\s*(.*)$/, category: "read", doneVerb: "读取", activeVerb: "正在读取" },
   { re: /^浏览目录\s*(.*)$/, category: "list", doneVerb: "浏览", activeVerb: "正在浏览" },
   { re: /^检索(?:内容|代码与文件)\s*(.*)$/, category: "search", doneVerb: "检索", activeVerb: "正在检索" },
-  { re: /^修改文件\s*(.*)$/, category: "edit", doneVerb: "编辑", activeVerb: "正在编辑" },
+  { re: /^(?:修改文件|精准编辑(?:文件)?|写入文件)\s*(.*)$/, category: "edit", doneVerb: "编辑", activeVerb: "正在编辑" },
   { re: /^执行(?:命令|终端命令)\s*(.*)$/, category: "command", doneVerb: "运行", activeVerb: "正在运行" },
   { re: /^(?:检查 Git 状态|执行 Git 操作)\s*\(?([^)]*)\)?$/, category: "git", doneVerb: "Git", activeVerb: "正在执行 Git" },
   { re: /^加载技能(?:说明)?\s*(.*)$/, category: "skill", doneVerb: "加载技能", activeVerb: "正在加载技能" }
