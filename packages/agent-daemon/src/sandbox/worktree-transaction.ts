@@ -1,0 +1,278 @@
+/**
+ * 工作树原子提交事务框架（Snapshot → Clean Stage & Commit → Receipt Verify）。
+ *
+ * 将「只读快照核验」「非交互安全提交」「提交后凭据复核」拆成清晰的三阶段事务，
+ * 并统一错误分类（WorktreeCommitError），避免上层结算逻辑吞掉底层 Git 失败原因。
+ */
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import type { WorktreeInfo } from "./git-worktree.js";
+
+const GIT_TIMEOUT_MS = 30_000;
+const LOCK_RETRY_DELAY_MS = 150;
+
+export const WORKTREE_COMMIT_PATHS = ["--", ".", ":(exclude)node_modules", ":(exclude)**/node_modules"] as const;
+
+export interface WorktreeCommitResult {
+  hasChanges: boolean;
+  changedFiles: number;
+  diffStat: string;
+}
+
+export interface WorktreeRevision {
+  branch: string;
+  parent: string;
+  tree: string;
+}
+
+export interface WorktreeVerifiedCommit extends WorktreeCommitResult {
+  commitSha: string;
+}
+
+export type WorktreeCommitErrorCode =
+  | "WORKTREE_MISSING"
+  | "BRANCH_MISMATCH"
+  | "CONTENT_DRIFT"
+  | "GIT_LOCKED"
+  | "GIT_COMMIT_FAILED"
+  | "VERIFICATION_FAILED";
+
+export class WorktreeCommitError extends Error {
+  constructor(
+    readonly code: WorktreeCommitErrorCode,
+    message: string,
+    readonly detail?: string
+  ) {
+    super(message);
+    this.name = "WorktreeCommitError";
+  }
+
+  /** 面向用户与日志的精简错误描述（保留具体原因，不含敏感路径堆叠）。 */
+  userMessage(): string {
+    const reason = (this.detail || this.message).split(/\r?\n/)[0].trim().slice(0, 140);
+    return `工作树自动提交失败（${reason}），请检查任务分支和 Git 状态，审阅改动后再手动应用。`;
+  }
+}
+
+function runGit(cwd: string, args: readonly string[], timeoutMs = GIT_TIMEOUT_MS, env?: NodeJS.ProcessEnv): string {
+  return execFileSync("git", [...args], {
+    cwd,
+    env,
+    encoding: "utf8",
+    timeout: timeoutMs,
+    maxBuffer: 16 * 1024 * 1024,
+    stdio: ["ignore", "pipe", "pipe"]
+  }).trim();
+}
+
+function extractGitErrorDetail(err: unknown): string {
+  if (err && typeof err === "object") {
+    const stderr = (err as { stderr?: unknown }).stderr;
+    if (typeof stderr === "string" && stderr.trim()) return stderr.trim();
+    if (Buffer.isBuffer(stderr) && stderr.length > 0) return stderr.toString("utf8").trim();
+  }
+  return err instanceof Error ? err.message : String(err);
+}
+
+function isGitLockError(detail: string): boolean {
+  return /\.lock['"]?\s*:|Unable to create .*\.lock|Another git process seems to be running/i.test(detail);
+}
+
+function sleepSync(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+function hasGitConfig(cwd: string, key: string): boolean {
+  try {
+    return Boolean(runGit(cwd, ["config", "--get", key]));
+  } catch {
+    return false;
+  }
+}
+
+export function summarizeWorktreeDiff(worktreePath: string, baseRef: string): WorktreeCommitResult {
+  try {
+    const names = runGit(worktreePath, ["diff", "--name-only", baseRef]);
+    const untracked = runGit(worktreePath, ["ls-files", "--others", "--exclude-standard"]);
+    const files = new Set([...names.split("\n"), ...untracked.split("\n")].filter(Boolean));
+    const diffStat = runGit(worktreePath, ["diff", "--stat", baseRef]);
+    return { hasChanges: files.size > 0, changedFiles: files.size, diffStat: diffStat.slice(0, 4000) };
+  } catch {
+    return { hasChanges: false, changedFiles: 0, diffStat: "" };
+  }
+}
+
+function assertWorktreeBranch(info: WorktreeInfo): void {
+  if (!info.worktreePath || !fs.existsSync(info.worktreePath)) {
+    throw new WorktreeCommitError("WORKTREE_MISSING", "任务工作树已不存在");
+  }
+  const headRef = runGit(info.worktreePath, ["symbolic-ref", "--quiet", "HEAD"]);
+  if (headRef !== `refs/heads/${info.branch}`) {
+    throw new WorktreeCommitError("BRANCH_MISMATCH", "工作树当前分支与任务分支不一致");
+  }
+}
+
+function readCheckoutFingerprint(info: WorktreeInfo, parent: string): string {
+  const state = runGit(info.worktreePath, [
+    "--no-optional-locks", "status", "--porcelain=v2", "--branch", "--no-ahead-behind",
+    "-z", "--untracked-files=all", ...WORKTREE_COMMIT_PATHS
+  ]);
+  if (!state.startsWith(`# branch.oid ${parent}\0# branch.head ${info.branch}\0`)) {
+    throw new WorktreeCommitError("BRANCH_MISMATCH", "分支已变化，请重新核对");
+  }
+  return state;
+}
+
+/** 在隔离临时索引中计算精确树哈希，完全不污染工作树真实索引。 */
+function withIsolatedSnapshot<T>(
+  info: WorktreeInfo,
+  parent: string,
+  use: (revision: WorktreeRevision, indexEnv: NodeJS.ProcessEnv) => T
+): T {
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), "ocira-review-"));
+  const env = { ...process.env, GIT_INDEX_FILE: path.join(temp, "index") };
+  try {
+    runGit(info.worktreePath, ["read-tree", parent], GIT_TIMEOUT_MS, env);
+    runGit(info.worktreePath, ["add", "-A", ...WORKTREE_COMMIT_PATHS], GIT_TIMEOUT_MS, env);
+    const tree = runGit(info.worktreePath, ["write-tree"], GIT_TIMEOUT_MS, env);
+    return use({ branch: info.branch, parent, tree }, env);
+  } finally {
+    fs.rmSync(temp, { recursive: true, force: true });
+  }
+}
+
+/** Phase 1（只读）：抓取待人工审阅的精确工作树快照。 */
+export function reviewWorktree(info: WorktreeInfo): WorktreeRevision {
+  assertWorktreeBranch(info);
+  return withIsolatedSnapshot(info, runGit(info.worktreePath, ["rev-parse", "HEAD"]), (revision) => revision);
+}
+
+/** Phase 3（只读）：核验工作树 HEAD、父提交、树哈希与 Ocira-Operation 凭据。 */
+export function inspectWorktreeCommit(
+  info: WorktreeInfo,
+  revision: WorktreeRevision,
+  operationId: string
+): WorktreeVerifiedCommit {
+  assertWorktreeBranch(info);
+  const { worktreePath, branch, baseRef } = info;
+  const [commitSha, parents, tree, ...text] = runGit(
+    worktreePath,
+    ["show", "-s", "--format=%H%n%P%n%T%n%B", "HEAD"]
+  ).split("\n");
+  const originalTree = commitSha === revision.parent
+    ? tree
+    : runGit(worktreePath, ["rev-parse", `${revision.parent}^{tree}`]);
+  const matches = originalTree === revision.tree
+    ? commitSha === revision.parent
+    : parents === revision.parent && text.at(-1) === `Ocira-Operation: ${operationId}`;
+  const mismatch = "工作树与已核验的结果不一致，请核对任务分支";
+  if (branch !== revision.branch || !matches || tree !== revision.tree) {
+    throw new WorktreeCommitError("VERIFICATION_FAILED", mismatch);
+  }
+
+  const status = ["status", "--porcelain", "--untracked-files=normal"];
+  if (commitSha === baseRef && !runGit(worktreePath, status)) {
+    return { commitSha, hasChanges: false, changedFiles: 0, diffStat: "" };
+  }
+  if (runGit(worktreePath, [...status, ...WORKTREE_COMMIT_PATHS])) {
+    throw new WorktreeCommitError("VERIFICATION_FAILED", mismatch);
+  }
+  return { ...summarizeWorktreeDiff(worktreePath, baseRef), commitSha };
+}
+
+function buildSafeCommitArgs(cwd: string, message: string, trailer: readonly string[]): string[] {
+  const configArgs = ["-c", "commit.gpgsign=false", "-c", "gc.auto=0"];
+  if (!hasGitConfig(cwd, "user.name")) configArgs.push("-c", "user.name=Ocira");
+  if (!hasGitConfig(cwd, "user.email")) configArgs.push("-c", "user.email=ocira@local");
+  return [...configArgs, "commit", "-m", message, ...trailer, "--no-verify"];
+}
+
+function commitWithLockRetry(cwd: string, args: readonly string[]): void {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      runGit(cwd, args);
+      return;
+    } catch (err) {
+      const detail = extractGitErrorDetail(err);
+      if (isGitLockError(detail)) {
+        if (attempt === 0) {
+          sleepSync(LOCK_RETRY_DELAY_MS);
+          continue;
+        }
+        throw new WorktreeCommitError("GIT_LOCKED", "Git 锁文件占用，无法完成自动提交", detail);
+      }
+      throw new WorktreeCommitError("GIT_COMMIT_FAILED", "Git 提交失败", detail);
+    }
+  }
+}
+
+/**
+ * 执行完整三阶段原子提交事务：
+ * 1. 隔离快照 + 人工审阅校验 + 持久化 prepare 意图；
+ * 2. 将真实工作树索引干净对齐到 parent 后暂存并执行非交互安全提交（自动防 GPG/gc/缺省身份与短暂锁冲突）；
+ * 3. 只读复核 HEAD 凭据，确保落盘结果与快照字节级一致。
+ */
+export function commitWorktreeChanges(
+  info: WorktreeInfo,
+  message: string,
+  attempt?: {
+    id: string;
+    reviewed?: WorktreeRevision;
+    prepare: (revision: WorktreeRevision, willCommit: boolean) => string;
+  }
+): WorktreeCommitResult & { commitSha?: string } {
+  assertWorktreeBranch(info);
+  const { worktreePath, branch, baseRef } = info;
+  const [parent, previousTree] = runGit(worktreePath, ["rev-parse", "HEAD", "HEAD^{tree}"]).split(/\r?\n/);
+  if (attempt?.reviewed && (parent !== attempt.reviewed.parent || branch !== attempt.reviewed.branch)) {
+    throw new WorktreeCommitError("BRANCH_MISMATCH", "分支已变化，请重新核对");
+  }
+
+  const prepared = attempt && withIsolatedSnapshot(info, parent, (snapshot, indexEnv) => {
+    if (attempt.reviewed && snapshot.tree !== attempt.reviewed.tree) {
+      throw new WorktreeCommitError("CONTENT_DRIFT", "内容已变化，请重新核对");
+    }
+    const willCommit = snapshot.tree !== previousTree;
+    const before = willCommit ? readCheckoutFingerprint(info, parent) : undefined;
+    const operationId = attempt.prepare(snapshot, willCommit);
+    if (
+      willCommit &&
+      (readCheckoutFingerprint(info, parent) !== before ||
+        runGit(worktreePath, ["diff", "--name-only", "-z", ...WORKTREE_COMMIT_PATHS], GIT_TIMEOUT_MS, indexEnv))
+    ) {
+      throw new WorktreeCommitError("CONTENT_DRIFT", "内容已变化，请重新核对");
+    }
+    return { snapshot, operationId };
+  });
+
+  if (prepared && prepared.snapshot.tree === previousTree) {
+    return inspectWorktreeCommit(info, prepared.snapshot, prepared.operationId);
+  }
+
+  if (prepared || runGit(worktreePath, ["status", "--porcelain", ...WORKTREE_COMMIT_PATHS])) {
+    if (prepared) runGit(worktreePath, ["read-tree", parent]);
+    runGit(worktreePath, ["add", "-A", ...WORKTREE_COMMIT_PATHS]);
+  }
+  const tree = runGit(worktreePath, ["write-tree"]);
+  if (prepared && tree !== prepared.snapshot.tree) {
+    throw new WorktreeCommitError("CONTENT_DRIFT", "暂存内容已变化，请重新核对");
+  }
+
+  const revision: WorktreeRevision = { branch, parent, tree };
+  if (tree !== previousTree) {
+    assertWorktreeBranch(info);
+    if (parent !== runGit(worktreePath, ["rev-parse", "HEAD"]) || tree !== runGit(worktreePath, ["write-tree"])) {
+      throw new WorktreeCommitError("CONTENT_DRIFT", "工作树在提交前发生变化");
+    }
+    const trailer = attempt && prepared
+      ? ["-m", `Ocira-Attempt: ${attempt.id}\nOcira-Operation: ${prepared.operationId}`]
+      : [];
+    commitWithLockRetry(worktreePath, buildSafeCommitArgs(worktreePath, message, trailer));
+  }
+
+  return prepared
+    ? inspectWorktreeCommit(info, revision, prepared.operationId)
+    : summarizeWorktreeDiff(worktreePath, baseRef);
+}

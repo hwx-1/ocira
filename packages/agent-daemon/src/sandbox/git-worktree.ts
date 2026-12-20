@@ -11,6 +11,28 @@ import os from "node:os";
 import path from "node:path";
 import type { MergeStrategy } from "@myagent/protocol-sdk";
 import { engineSettings } from "../system/settings.js";
+import {
+  commitWorktreeChanges,
+  inspectWorktreeCommit,
+  reviewWorktree,
+  summarizeWorktreeDiff,
+  WorktreeCommitError,
+  type WorktreeCommitErrorCode,
+  type WorktreeCommitResult,
+  type WorktreeRevision,
+  type WorktreeVerifiedCommit
+} from "./worktree-transaction.js";
+
+export {
+  commitWorktreeChanges,
+  inspectWorktreeCommit,
+  reviewWorktree,
+  WorktreeCommitError,
+  type WorktreeCommitErrorCode,
+  type WorktreeCommitResult,
+  type WorktreeRevision,
+  type WorktreeVerifiedCommit
+};
 
 const GIT_TIMEOUT_MS = 30_000;
 const MAX_DIFF_CHARS = 200_000;
@@ -163,135 +185,13 @@ export function createWorktree(workspacePath: string, taskId: string, pin?: Pinn
   return { worktreePath, branch, baseRef, repoRoot };
 }
 
-export interface WorktreeCommitResult {
-  hasChanges: boolean;
-  changedFiles: number;
-  diffStat: string;
-}
-
-const paths = ["--", ".", ":(exclude)node_modules", ":(exclude)**/node_modules"];
-
-export interface WorktreeRevision {
-  branch: string;
-  parent: string;
-  tree: string;
-}
-
-function requireBranch(info: WorktreeInfo) {
-  if (!info.worktreePath || !fs.existsSync(info.worktreePath)) throw new Error("任务工作树已不存在");
-  if (git(info.worktreePath, ["symbolic-ref", "--quiet", "HEAD"]) !== `refs/heads/${info.branch}`) {
-    throw new Error("工作树当前分支与任务分支不一致");
-  }
-}
-
-/** Capture exactly the content being offered for manual review, without changing the user's index. */
-export function reviewWorktree(info: WorktreeInfo): WorktreeRevision {
-  requireBranch(info);
-  return withSnapshot(info, git(info.worktreePath, ["rev-parse", "HEAD"]), revision => revision);
-}
-
-function withSnapshot<T>(
-  info: WorktreeInfo,
-  parent: string,
-  use: (revision: WorktreeRevision, indexEnv: NodeJS.ProcessEnv) => T
-): T {
-  const temp = fs.mkdtempSync(path.join(os.tmpdir(), "ocira-review-"));
-  const env = { ...process.env, GIT_INDEX_FILE: path.join(temp, "index") };
-  try {
-    git(info.worktreePath, ["read-tree", parent], GIT_TIMEOUT_MS, env);
-    git(info.worktreePath, ["add", "-A", ...paths], GIT_TIMEOUT_MS, env);
-    const tree = git(info.worktreePath, ["write-tree"], GIT_TIMEOUT_MS, env);
-    return use({ branch: info.branch, parent, tree }, env);
-  } finally {
-    fs.rmSync(temp, { recursive: true, force: true });
-  }
-}
-
-/** Recovery is read-only. A different commit with similar files is not a receipt. */
-export function inspectWorktreeCommit(info: WorktreeInfo, revision: WorktreeRevision, operationId: string) {
-  requireBranch(info);
-  const { worktreePath, branch, baseRef } = info;
-  const [commitSha, parents, tree, ...text] = git(worktreePath, ["show", "-s", "--format=%H%n%P%n%T%n%B", "HEAD"]).split("\n");
-  const originalTree = commitSha === revision.parent ? tree : git(worktreePath, ["rev-parse", revision.parent + "^{tree}"]);
-  const matches = originalTree === revision.tree
-    ? commitSha === revision.parent
-    : parents === revision.parent && text.at(-1) === `Ocira-Operation: ${operationId}`;
-  const mismatch = "工作树与已核验的结果不一致，请核对任务分支";
-  if (branch !== revision.branch || !matches || tree !== revision.tree) throw new Error(mismatch);
-
-  // Only a completely clean checkout at the original base has an empty cumulative diff.
-  // The summary historically includes paths excluded from the task's commit, so check all paths first.
-  const status = ["status", "--porcelain", "--untracked-files=normal"];
-  if (commitSha === baseRef && !git(worktreePath, status)) {
-    return { commitSha, hasChanges: false, changedFiles: 0, diffStat: "" };
-  }
-  if (git(worktreePath, [...status, ...paths])) throw new Error(mismatch);
-  return { ...summarizeDiff(worktreePath, baseRef), commitSha };
-}
-
-// Porcelain v2 includes the real index object IDs. Include individual untracked paths
-// and keep status read-only while the caller persists the intent.
-function checkoutState(info: WorktreeInfo, parent: string): string {
-  const state = git(info.worktreePath, [
-    "--no-optional-locks", "status", "--porcelain=v2", "--branch", "--no-ahead-behind",
-    "-z", "--untracked-files=all", ...paths
-  ]);
-  if (!state.startsWith(`# branch.oid ${parent}\0# branch.head ${info.branch}\0`)) {
-    throw new Error("分支已变化，请重新核对");
-  }
-  return state;
-}
-
-/** Persist the exact staged tree before Git can advance the branch. */
-export function commitWorktreeChanges(info: WorktreeInfo, message: string, attempt?: {
-  id: string;
-  reviewed?: WorktreeRevision;
-  prepare: (revision: WorktreeRevision, willCommit: boolean) => string;
-}): WorktreeCommitResult & { commitSha?: string } {
-  requireBranch(info);
-  const { worktreePath, branch, baseRef } = info;
-  const [parent, previousTree] = git(worktreePath, ["rev-parse", "HEAD", "HEAD^{tree}"]).split(/\r?\n/);
-  if (attempt?.reviewed && (parent !== attempt.reviewed.parent || branch !== attempt.reviewed.branch)) {
-    throw new Error("分支已变化，请重新核对");
-  }
-  const prepared = attempt && withSnapshot(info, parent, (snapshot, indexEnv) => {
-    if (attempt.reviewed && snapshot.tree !== attempt.reviewed.tree) throw new Error("内容已变化，请重新核对");
-    const willCommit = snapshot.tree !== previousTree;
-    const before = willCommit ? checkoutState(info, parent) : undefined;
-    const operationId = attempt.prepare(snapshot, willCommit);
-    // Status detects changes to the index and new paths. Compare the files against the
-    // temporary index too, since editing an already modified file can leave status unchanged.
-    if (willCommit && (checkoutState(info, parent) !== before ||
-        git(worktreePath, ["diff", "--name-only", "-z", ...paths], GIT_TIMEOUT_MS, indexEnv))) {
-      throw new Error("内容已变化，请重新核对");
-    }
-    return { snapshot, operationId };
-  });
-  if (prepared && prepared.snapshot.tree === previousTree) {
-    return inspectWorktreeCommit(info, prepared.snapshot, prepared.operationId);
-  }
-  if (prepared || git(worktreePath, ["status", "--porcelain", ...paths])) git(worktreePath, ["add", "-A", ...paths]);
-  const tree = git(worktreePath, ["write-tree"]);
-  if (prepared && tree !== prepared.snapshot.tree) throw new Error("暂存内容已变化，请重新核对");
-  const revision = { branch, parent, tree };
-  if (tree !== previousTree) {
-    requireBranch(info);
-    if (parent !== git(worktreePath, ["rev-parse", "HEAD"]) || tree !== git(worktreePath, ["write-tree"])) {
-      throw new Error("工作树在提交前发生变化");
-    }
-    const trailer = attempt && prepared ? ["-m", `Ocira-Attempt: ${attempt.id}\nOcira-Operation: ${prepared.operationId}`] : [];
-    git(worktreePath, ["commit", "-m", message, ...trailer, "--no-verify"]);
-  }
-  return prepared ? inspectWorktreeCommit(info, revision, prepared.operationId) : summarizeDiff(worktreePath, baseRef);
-}
-
 /** 工作树相对基线的完整 Diff（已提交 + 未提交），供变更面板展示 */
 export function worktreeDiff(info: WorktreeInfo): WorktreeCommitResult & { diff: string } {
   const { worktreePath, baseRef } = info;
   if (!fs.existsSync(worktreePath)) {
     return { hasChanges: false, changedFiles: 0, diffStat: "", diff: "" };
   }
-  const summary = summarizeDiff(worktreePath, baseRef);
+  const summary = summarizeWorktreeDiff(worktreePath, baseRef);
   let diff = "";
   try {
     // 先固化未提交变更到临时索引视图：diff baseRef 直接对比工作区（含未提交）
@@ -318,18 +218,6 @@ export function worktreeDiff(info: WorktreeInfo): WorktreeCommitResult & { diff:
     diff = "";
   }
   return { ...summary, diff: diff.slice(0, MAX_DIFF_CHARS) };
-}
-
-function summarizeDiff(worktreePath: string, baseRef: string): WorktreeCommitResult {
-  try {
-    const names = git(worktreePath, ["diff", "--name-only", baseRef]);
-    const untracked = git(worktreePath, ["ls-files", "--others", "--exclude-standard"]);
-    const files = new Set([...names.split("\n"), ...untracked.split("\n")].filter(Boolean));
-    const diffStat = git(worktreePath, ["diff", "--stat", baseRef]);
-    return { hasChanges: files.size > 0, changedFiles: files.size, diffStat: diffStat.slice(0, 4000) };
-  } catch {
-    return { hasChanges: false, changedFiles: 0, diffStat: "" };
-  }
 }
 
 /** Read-only fingerprint of the receiving repository, including staged and merge states. */

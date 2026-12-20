@@ -2,10 +2,11 @@ import { contextDigest, type SummaryScope } from "./context-summary-cache.js";
 import { inspectReceipt, receiptPreview, type ToolReceipt } from "./context-tool-receipts.js";
 import { timing } from "./turn-timing.js";
 import { exposableTaskHistoryProseLength, isTaskHistoryMessage, projectTaskHistoryProse, wasTaskHistoryProjected } from "./context-history-projection.js";
+import { fitCompactedBudget, type CompactionLedgerEntry } from "./context-budget-fitter.js";
 
 /** Runtime-only compaction. Original messages are never deleted from storage. */
 export type ContextMessage = { role: string; content: unknown; toolCallId?: string; toolCalls?: Array<{ id: string; name: string; arguments: string }> };
-type LedgerEntry = { id: string; name: string; arguments: string; result: string; evidence?: Record<string, unknown>; pinned?: boolean };
+type LedgerEntry = CompactionLedgerEntry;
 const MARKER = "[上下文压缩记录 v1]\n";
 const LIMIT_RATIO = 0.8;
 export function contextInputLimit(window: number) { return Math.ceil(window * LIMIT_RATIO) - 1; }
@@ -515,31 +516,18 @@ export async function compactContext<T extends ContextMessage>(params: {
   // Once an async summary has run, drop the per-attempt measurement memo;
   // do not assume the caller kept every object immutable across an await.
   const outputMeasure = transcript ? measureWindow<T>(params.system, params.toolsDescription) : measure;
-  let compacted = buildCompacted(summary, ledger);
-  let resultEstimate = outputMeasure.tokens(compacted);
-  if (resultEstimate >= window * LIMIT_RATIO && ledger.length > 0) {
-    // Trim verbose ledger arguments/results while preserving every tool id & name.
-    const slimLedger = ledger.map((entry) => entry.pinned ? entry : ({
-      ...entry,
-      arguments: entry.arguments.slice(0, 120),
-      result: entry.result.slice(0, 160)
-    }));
-    const slimCompacted = buildCompacted(summary, slimLedger);
-    const slimEstimate = outputMeasure.tokens(slimCompacted);
-    if (slimEstimate < resultEstimate) {
-      compacted = slimCompacted;
-      resultEstimate = slimEstimate;
-    }
-  }
-  if (resultEstimate >= limit) {
-    // An oversized recent result can also coexist with a long older dialog.
-    // The summary and its ledger are fixed; re-fit remaining paired receipts.
-    const fitted = fitToolResults(compacted, receipts, 0, outputMeasure, window);
-    if (fitted) {
-      compacted = fitted.messages;
-      resultEstimate = fitted.estimatedTokens;
-    }
-  }
+  const fitted = fitCompactedBudget({
+    limit,
+    window,
+    summary,
+    ledger,
+    buildMessages: (summaryText, entries) => buildCompacted(summaryText, entries),
+    measureTokens: (candidate) => outputMeasure.tokens(candidate),
+    refitReceipts: (candidate) => fitToolResults(candidate, receipts, 0, outputMeasure, window)
+  });
+  const compacted = fitted.messages;
+  const resultEstimate = fitted.estimatedTokens;
+  summary = fitted.summary;
   if (alreadyFits && (resultEstimate >= limit || compacted.length >= 1800)) {
     return withBreakdown(messages, false, estimate);
   }

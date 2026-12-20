@@ -4,7 +4,7 @@ import type { TaskInput, TaskCheckReceipt } from "@myagent/protocol-sdk";
 import { assessOutcome } from "../orchestrator/assess-outcome.js";
 import { daemonDb as db, type TaskRow } from "../db/sqlite.js";
 import {
-  commitWorktreeChanges, inspectWorktreeCommit, type WorktreeInfo, type WorktreeRevision
+  WorktreeCommitError, commitWorktreeChanges, inspectWorktreeCommit, type WorktreeInfo, type WorktreeRevision
 } from "../sandbox/git-worktree.js";
 import { boardFor, groupDelivery, persistOutcome, type TaskEvent, type TaskOutcome } from "./task-outcomes.js";
 import { openCheckpoint, readCheckpoint, receiptSummary } from "./task-checkpoint.js";
@@ -146,6 +146,52 @@ function finalize(task: TaskRow, attempt: Attempt, intent: Intent, committed?: V
 
 export type TaskReceipt = NonNullable<ReturnType<typeof finalize>>;
 
+function settleWorktreeCommit(
+  task: TaskRow,
+  attempt: Attempt,
+  initialIntent: Intent,
+  options: Pick<Settlement, "reviewed" | "checkedRevision">
+): { intent: Intent; committed?: VerifiedCommit } {
+  let intent = initialIntent;
+  try {
+    const subject = task.prompt.replace(/\s+/g, " ").trim().slice(0, 60) || "完成任务改动";
+    const result = commitWorktreeChanges(worktree(task), `myagent(${task.id}): ${subject}`, {
+      id: attempt.id,
+      reviewed: options.reviewed ?? options.checkedRevision,
+      prepare: (revision, willCommit) => {
+        const { branch, parent, tree } = revision;
+        const operationId = willCommit
+          ? createHash("sha256").update(JSON.stringify(["git.commit", task.id, branch, parent, tree])).digest("hex")
+          : undefined;
+        const checked = options.checkedRevision;
+        const checkedCommit = !!checked && checked.branch === branch && checked.parent === parent && checked.tree === tree;
+        const prepared = { ...intent, revision, operationId, checkedCommit };
+        prepare(attempt, prepared);
+        intent = prepared;
+        return operationId ?? attempt.id;
+      }
+    });
+    if (!result.commitSha) throw new WorktreeCommitError("VERIFICATION_FAILED", "没有可核对的提交");
+    return { intent, committed: { ...result, commitSha: result.commitSha } };
+  } catch (err) {
+    console.error(`[Daemon] 任务 ${task.id} 工作树自动提交失败`, err);
+    const error = err instanceof WorktreeCommitError
+      ? err.userMessage()
+      : new WorktreeCommitError("GIT_COMMIT_FAILED", err instanceof Error ? err.message : String(err)).userMessage();
+    return {
+      intent: {
+        operationId: intent.operationId,
+        revision: intent.revision,
+        checks: intent.checks,
+        transcript: intent.transcript,
+        status: "failed",
+        unverifiable: true,
+        error
+      }
+    };
+  }
+}
+
 export function settleAttempt(task: TaskRow, options: Settlement): TaskReceipt | undefined {
   if (task.status !== "running" && task.status !== "queued" &&
       !(task.status === "waiting_input" && options.status === "cancelled") && !options.betweenRounds) return;
@@ -179,27 +225,9 @@ export function settleAttempt(task: TaskRow, options: Settlement): TaskReceipt |
     }
   }
   if (intent.status === "completed" && options.commit && task.isolation === "worktree") {
-    try {
-      const result = commitWorktreeChanges(worktree(task), `myagent(${task.id}): ${task.prompt.slice(0, 60)}`, {
-        id: attempt.id, reviewed: options.reviewed ?? options.checkedRevision,
-        prepare: (revision, willCommit) => {
-          const { branch, parent, tree } = revision;
-          const operationId = willCommit ? createHash("sha256")
-            .update(JSON.stringify(["git.commit", task.id, branch, parent, tree])).digest("hex") : undefined;
-          const checked = options.checkedRevision;
-          const checkedCommit = !!checked && checked.branch === branch && checked.parent === parent && checked.tree === tree;
-          const prepared = { ...intent, revision, operationId, checkedCommit };
-          prepare(attempt, prepared);
-          intent = prepared;
-          return operationId ?? attempt.id;
-        }
-      });
-      if (!result.commitSha) throw new Error("没有可核对的提交");
-      committed = { ...result, commitSha: result.commitSha };
-    } catch (err) {
-      console.error(`[Daemon] 任务 ${task.id} 工作树自动提交失败`, err);
-      intent = { operationId: intent.operationId, revision: intent.revision, checks: intent.checks, transcript: intent.transcript, status: "failed", unverifiable: true, error: "工作树自动提交失败，请检查任务分支和 Git 状态，审阅改动后再手动应用。" };
-    }
+    const settled = settleWorktreeCommit(task, attempt, intent, options);
+    intent = settled.intent;
+    committed = settled.committed;
   }
   if (!committed) prepare(attempt, intent);
   return finalize(task, attempt, intent, committed);
