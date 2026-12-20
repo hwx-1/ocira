@@ -1,5 +1,5 @@
 import React, { useRef, useState } from "react";
-import { ArrowUp, ArrowUpRight, Ban, Bot, ListChecks, Loader2, Play, Plus, Trash2, UserRound, X } from "lucide-react";
+import { ArrowUp, ArrowUpRight, Ban, Bot, Check, ListChecks, Loader2, Play, Plus, RotateCcw, Trash2, UserRound, X } from "lucide-react";
 import { useDialogFocus } from "../lib/dialog-focus";
 import { formatKeys } from "../lib/shortcuts";
 import { relativeTime, type BotInfo, type GroupBoardTaskView } from "../lib/workspace-types";
@@ -46,6 +46,7 @@ interface GroupBoardPanelProps {
   onCreate: (tasks: { title: string; instruction: string; prerequisiteId?: string; assigneeBotId?: string }[]) => Promise<void>;
   onCancel: (boardTaskId: string) => Promise<void>;
   onDelete: (boardTaskId: string) => Promise<void>;
+  onReview?: (boardTaskId: string, decision: "approved" | "revising", note?: string) => Promise<void>;
   /** 让群内 Bot 各自认领一条任务并开工（发送任务板模式消息） */
   onDispatch: () => Promise<void>;
   onOpenTask: (taskId: string) => void;
@@ -54,7 +55,7 @@ interface GroupBoardPanelProps {
 }
 
 /** 自动认领由 daemon 调度，只有仍有待认领任务时才提供手动派发。 */
-export function GroupBoardPanel({ tasks, bots, disabled, onCreate, onCancel, onDelete, onDispatch, onOpenTask, dockOpen }: GroupBoardPanelProps) {
+export function GroupBoardPanel({ tasks, bots, disabled, onCreate, onCancel, onDelete, onReview, onDispatch, onOpenTask, dockOpen }: GroupBoardPanelProps) {
   const [composing, setComposing] = useState(false);
   const [title, setTitle] = useState("");
   const [instruction, setInstruction] = useState("");
@@ -321,6 +322,28 @@ export function GroupBoardPanel({ tasks, bots, disabled, onCreate, onCancel, onD
             )}
             {task.error && !(task.status === "cancelled" && task.error === "用户取消") && (
               <p className="m-0 mt-2 text-xs text-red">{task.error}</p>
+            )}
+            {onReview && (task.status === "pending_approval" || task.status === "submitted") && (
+              <div className="mt-2.5 flex items-center gap-2">
+                <button
+                  type="button"
+                  className="inline-flex items-center gap-1 rounded-full bg-accent px-2.5 py-1 text-[11px] font-medium text-accent-contrast hover:opacity-90 disabled:opacity-50"
+                  disabled={locked}
+                  onClick={() => void run(() => onReview(task.id, "approved"))}
+                >
+                  <Check size={11} aria-hidden="true" />
+                  <span>审批通过</span>
+                </button>
+                <button
+                  type="button"
+                  className="oc-button oc-button--compact oc-button--subtle inline-flex items-center gap-1 px-2.5 py-1 text-[11px] text-amber"
+                  disabled={locked}
+                  onClick={() => void run(() => onReview(task.id, "revising", "请按群聊最新要求复核并修订"))}
+                >
+                  <RotateCcw size={11} aria-hidden="true" />
+                  <span>退回修订</span>
+                </button>
+              </div>
             )}
           </article>
         );

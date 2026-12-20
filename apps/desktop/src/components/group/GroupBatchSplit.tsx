@@ -543,6 +543,16 @@ function BatchPane({
               <Reply size={10} /> 引用接力
             </button>
           )}
+          {item.status === "failed" && item.workerId && (
+            <button
+              type="button"
+              className="inline-flex shrink-0 items-center gap-0.5 rounded px-1.5 py-0.5 text-[10.5px] font-medium text-amber transition-colors hover:bg-amber-bg/60"
+              title="查看并恢复该 Bot 沙箱工作树中保留的代码草稿"
+              onClick={onInspect}
+            >
+              <GitBranch size={10} /> 检视沙箱草稿
+            </button>
+          )}
           <button
             type="button"
             className="ml-auto inline-flex shrink-0 items-center gap-0.5 rounded px-1 py-0.5 text-[10.5px] text-fg-faint transition-colors hover:bg-hover hover:text-fg"

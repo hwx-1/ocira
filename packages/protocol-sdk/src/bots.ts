@@ -8,7 +8,10 @@ import type { TaskCheckpoint } from "./rpc.js";
 
 export type BotApprovalMode = "manual" | "policy";
 export type BotFileKind = "SOUL.md" | "MEMORY.md";
-export type BotTriggerType = "manual" | "schedule" | "webhook";
+export type BotTriggerType = "manual" | "schedule" | "once" | "webhook";
+export type BotAgentRunner = "builtin" | "codex" | "claude" | "gemini" | "kimi";
+export type BotConnectorProvider = "github" | "slack" | "feishu" | "linear";
+export type BotConnectorIdentityMode = "owner" | "bot";
 export type BotTemplateCategory = "coding" | "releases" | "support" | "planning" | "ops" | "personal";
 
 /** 只有手动选择的专家参与执行。旧版默认值只用于提示用户恢复，不参与路由。 */
@@ -157,8 +160,34 @@ export type BotChatActionProposal =
       prompt: string;
       triggerType: BotTriggerType;
       schedule?: string | null;
+      runAt?: number | null;
+      precheckCommand?: string | null;
+      precheckTimeoutSec?: number;
       isolation?: "worktree" | "local";
       enabled?: boolean;
+    }
+  | {
+      /** 对标 Orca `orca bot create --offer`：由现有 Bot 提议新建专业 Bot，经所有者确认后创建 */
+      type: "propose_bot";
+      title?: string;
+      summary?: string;
+      name: string;
+      purpose: string;
+      persona?: string;
+      avatar?: string;
+      templateId?: string | null;
+      preferredModelId?: string | null;
+      addToGroupId?: string | null;
+    }
+  | {
+      /** 对标 Orca `orca bot connectors --offer <provider>`：向所有者弹出外部连接器授权接入卡片 */
+      type: "offer_connector";
+      title?: string;
+      summary?: string;
+      provider: BotConnectorProvider;
+      workspace?: string;
+      channelOrRepo?: string;
+      reason?: string;
     };
 
 const BOT_ACTION_FENCE_RE = /```myagent-bot-action\s*\n([\s\S]*?)```/g;
@@ -202,7 +231,9 @@ function normalizeProposal(raw: unknown): BotChatActionProposal | null {
     obj.prompt.trim()
   ) {
     const triggerType: BotTriggerType =
-      obj.triggerType === "schedule" || obj.triggerType === "webhook" ? obj.triggerType : "manual";
+      obj.triggerType === "schedule" || obj.triggerType === "once" || obj.triggerType === "webhook"
+        ? obj.triggerType
+        : "manual";
     return {
       type,
       title,
@@ -211,8 +242,52 @@ function normalizeProposal(raw: unknown): BotChatActionProposal | null {
       prompt: obj.prompt.trim(),
       triggerType,
       schedule: typeof obj.schedule === "string" ? obj.schedule.trim() : null,
+      runAt: typeof obj.runAt === "number" && Number.isFinite(obj.runAt) ? obj.runAt : null,
+      precheckCommand: typeof obj.precheckCommand === "string" && obj.precheckCommand.trim() ? obj.precheckCommand.trim() : null,
+      precheckTimeoutSec:
+        typeof obj.precheckTimeoutSec === "number" && Number.isFinite(obj.precheckTimeoutSec)
+          ? Math.max(5, Math.min(300, Math.round(obj.precheckTimeoutSec)))
+          : undefined,
       isolation: obj.isolation === "local" ? "local" : "worktree",
       enabled: obj.enabled !== false
+    };
+  }
+  if (
+    type === "propose_bot" &&
+    typeof obj.name === "string" &&
+    obj.name.trim() &&
+    typeof obj.purpose === "string" &&
+    obj.purpose.trim()
+  ) {
+    return {
+      type,
+      title,
+      summary,
+      name: obj.name.trim().slice(0, 60),
+      purpose: obj.purpose.trim().slice(0, 300),
+      persona: typeof obj.persona === "string" && obj.persona.trim() ? obj.persona.trim().slice(0, 4000) : undefined,
+      avatar: typeof obj.avatar === "string" && obj.avatar.trim() ? obj.avatar.trim().slice(0, 8) : undefined,
+      templateId: typeof obj.templateId === "string" && obj.templateId.trim() ? obj.templateId.trim() : null,
+      preferredModelId:
+        typeof obj.preferredModelId === "string" && obj.preferredModelId.trim() ? obj.preferredModelId.trim() : null,
+      addToGroupId: typeof obj.addToGroupId === "string" && obj.addToGroupId.trim() ? obj.addToGroupId.trim() : null
+    };
+  }
+  if (
+    type === "offer_connector" &&
+    (obj.provider === "github" || obj.provider === "slack" || obj.provider === "feishu" || obj.provider === "linear")
+  ) {
+    return {
+      type,
+      title,
+      summary,
+      provider: obj.provider,
+      workspace: typeof obj.workspace === "string" && obj.workspace.trim() ? obj.workspace.trim().slice(0, 120) : undefined,
+      channelOrRepo:
+        typeof obj.channelOrRepo === "string" && obj.channelOrRepo.trim()
+          ? obj.channelOrRepo.trim().slice(0, 160)
+          : undefined,
+      reason: typeof obj.reason === "string" && obj.reason.trim() ? obj.reason.trim().slice(0, 300) : undefined
     };
   }
   return null;
@@ -256,7 +331,8 @@ export type BotRunStatus =
   | "failed"
   | "cancelled"
   | "interrupted"
-  | "skipped";
+  | "skipped"
+  | "skipped_precheck";
 
 export function botRunNeedsAttention(status: BotRunStatus): boolean {
   return status === "waiting_approval" || status === "waiting_input";
@@ -337,6 +413,8 @@ export interface BotInfo extends BotExpertSelection {
   persona: string;
   preferredModelId: string | null;
   reasoningEffort?: ReasoningEffort;
+  /** Bot 执行引擎：builtin（内置模型池）或本机异构 CLI（codex / claude / gemini / kimi） */
+  agentRunner?: BotAgentRunner;
   /** Bot 文件目录（绝对路径） */
   directory: string;
   /** 默认代码项目；null = 由自动化单独指定或回退首个项目 */
@@ -371,6 +449,12 @@ export interface BotAutomation {
   /** 5 段 cron，或 hourly/daily/weekdays/weekly 预设 */
   schedule: string | null;
   timezone: string;
+  /** 一次性提醒触发时间戳（triggerType === "once"） */
+  runAt?: number | null;
+  /** 定时运行前的零 Token 条件守卫命令（退出码 0 才唤醒模型，否则记 skipped_precheck） */
+  precheckCommand?: string | null;
+  /** precheck 超时秒数（默认 60） */
+  precheckTimeoutSec?: number;
   nextRunAt: number | null;
   lastRunAt: number | null;
   lastRunStatus: BotRunStatus | null;
@@ -445,6 +529,7 @@ export interface CreateBotInput {
   persona?: string;
   preferredModelId?: string;
   reasoningEffort?: ReasoningEffort;
+  agentRunner?: BotAgentRunner;
   projectPath?: string | null;
   enabled?: boolean;
   approvalMode?: BotApprovalMode;
@@ -473,6 +558,7 @@ export interface UpdateBotInput {
   persona?: string;
   preferredModelId?: string | null;
   reasoningEffort?: ReasoningEffort;
+  agentRunner?: BotAgentRunner;
   projectPath?: string | null;
   enabled?: boolean;
   approvalMode?: BotApprovalMode;
@@ -508,12 +594,113 @@ export interface CreateBotAutomationInput {
   isolation?: "worktree" | "local";
   schedule?: string | null;
   timezone?: string;
+  runAt?: number | null;
+  precheckCommand?: string | null;
+  precheckTimeoutSec?: number;
   webhookFilter?: BotWebhookFilter;
   requireSignature?: boolean;
 }
 
 export interface UpdateBotAutomationInput extends Partial<Omit<CreateBotAutomationInput, "botId">> {
   automationId: string;
+}
+
+/** 单 Bot 专属 MCP 服务器配置（保存在 ~/.myagent/bots/<id>/mcp.json，对标 Orca `bot tools`） */
+export interface BotMcpServerConfig {
+  id: string;
+  name: string;
+  transport: "stdio" | "http";
+  command?: string | null;
+  args?: string[];
+  url?: string | null;
+  enabled: boolean;
+  description?: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface SaveBotMcpServerInput {
+  botId: string;
+  id?: string;
+  name: string;
+  transport: "stdio" | "http";
+  command?: string | null;
+  args?: string[];
+  url?: string | null;
+  enabled?: boolean;
+  description?: string;
+}
+
+/** 单 Bot 多会话列表条目（Home Chat + 专题 Chat，对标 Orca `bot chats`） */
+export interface BotChatThreadInfo {
+  sessionId: string;
+  botId: string;
+  title: string;
+  isHome: boolean;
+  messageCount: number;
+  lastMessageSnippet: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+/** 外部协作平台连接器视图（凭证永不回传前端，仅返回脱敏状态与尾号） */
+export interface BotConnectorView {
+  id: string;
+  botId: string;
+  provider: BotConnectorProvider;
+  name: string;
+  /** owner = 以所有者身份操作（GitHub/Linear）；bot = 以机器人独立身份发言（Slack/飞书） */
+  identityMode: BotConnectorIdentityMode;
+  workspace?: string | null;
+  channelOrRepo?: string | null;
+  replyMode: "thread" | "chat";
+  enabled: boolean;
+  configured: boolean;
+  tokenHint?: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface SaveBotConnectorInput {
+  botId: string;
+  id?: string;
+  provider: BotConnectorProvider;
+  name?: string;
+  workspace?: string | null;
+  channelOrRepo?: string | null;
+  token?: string | null;
+  webhookUrl?: string | null;
+  replyMode?: "thread" | "chat";
+  enabled?: boolean;
+}
+
+export interface RemoteHostProjectSetup {
+  projectId: string;
+  path: string;
+  displayName: string;
+  kind: "git" | "folder";
+  setupState: "ready" | "uninitialized" | "missing";
+}
+
+export interface RemoteHostInfo {
+  id: string;
+  name: string;
+  kind: "local" | "paired_server";
+  online: boolean;
+  platform?: string;
+  endpoint?: string | null;
+  projects: RemoteHostProjectSetup[];
+  lastSeenAt: number;
+}
+
+export interface WorkPlacementDecision {
+  kind: "selected" | "ambiguous" | "unavailable" | "unchecked";
+  hostId?: string;
+  hostName?: string;
+  projectPath?: string;
+  reason: string;
+  candidates?: Array<{ hostId: string; hostName: string; projectPath: string }>;
+  uncheckedHosts?: Array<{ hostId: string; hostName: string }>;
 }
 
 export interface BotRunListResult {

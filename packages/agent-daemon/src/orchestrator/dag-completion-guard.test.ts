@@ -265,6 +265,53 @@ describe("DAG 续跑与完成判定", () => {
     expect(await fs.readFile(path.join(dir, "app.ts"), "utf8")).toBe("after");
   });
 
+  it("真实执行只读核查工具并明确给出无需修改依据时，允许以 0 文件改动正常完成（对齐 Codex）", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "delivery-nochange-")); tempDirs.push(dir);
+    await fs.writeFile(path.join(dir, "app.ts"), "export const ready = true;\n");
+    state.stream.mockImplementationOnce((params) => {
+      params.onRoute({ endpointId: "p", logicalModelId: "p", toolEventsObservable: true });
+      return streamOf([
+        { type: "tool-call", toolCallId: "r1", toolName: "fs_readFile", args: { filePath: "app.ts" } },
+        { type: "tool-result", toolCallId: "r1", toolName: "fs_readFile", result: { content: "export const ready = true;\n" } },
+        { type: "step-finish" },
+        { type: "text-delta", textDelta: "已读取 app.ts，当前代码已满足需求，本轮为只读核查结论：无需修改代码。" },
+        { type: "finish", finishReason: "stop" }
+      ]);
+    });
+    const { orchestrator } = setup();
+    await expect(orchestrator.executeTask("t", "核对并按需修复 app.ts", dir, "coder", selected)).resolves.toBeUndefined();
+    expect(state.stream).toHaveBeenCalledTimes(1);
+  });
+
+  it("未调用任何核查工具却空口声称无需修改，或写入工具失败时，仍然严格拦截", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "delivery-hallucinate-")); tempDirs.push(dir);
+    await fs.writeFile(path.join(dir, "app.ts"), "export const ready = false;\n");
+    state.stream.mockImplementation((params) => {
+      params.onRoute({ endpointId: "p", logicalModelId: "p", toolEventsObservable: true });
+      return streamOf([
+        { type: "text-delta", textDelta: "已经满足需求，无需修改。" },
+        { type: "finish", finishReason: "stop" }
+      ]);
+    });
+    const { orchestrator } = setup();
+    await expect(orchestrator.executeTask("t", "请修复项目代码", dir, "coder", selected)).rejects.toThrow(/未检测到本轮/);
+
+    state.stream.mockReset();
+    state.stream.mockImplementation((params) => {
+      params.onRoute({ endpointId: "p", logicalModelId: "p", toolEventsObservable: true });
+      return streamOf([
+        { type: "tool-call", toolCallId: "r1", toolName: "fs_readFile", args: { filePath: "app.ts" } },
+        { type: "tool-result", toolCallId: "r1", toolName: "fs_readFile", result: { content: "export const ready = false;\n" } },
+        { type: "tool-call", toolCallId: "w1", toolName: "fs_editFile", args: { filePath: "app.ts" } },
+        { type: "tool-result", toolCallId: "w1", toolName: "fs_editFile", result: { error: "permission denied" } },
+        { type: "step-finish" },
+        { type: "text-delta", textDelta: "经核查无需修改。" },
+        { type: "finish", finishReason: "stop" }
+      ]);
+    });
+    await expect(orchestrator.executeTask("t2", "请修复项目代码", dir, "coder", selected)).rejects.toThrow(/未检测到本轮/);
+  });
+
 });
 
 describe("DAG 交接与失败条件", () => {

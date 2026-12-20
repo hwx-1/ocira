@@ -508,3 +508,62 @@ export interface TaskModelChoice {
   mode: "auto" | "manual";
   modelId?: string;
 }
+
+export interface MobileBotInfo {
+  id: string;
+  name: string;
+  avatar: string;
+  enabled: boolean;
+}
+
+export interface MobileGroupInfo {
+  id: string;
+  name: string;
+  projectPath: string;
+  isolation: "local" | "worktree";
+  groupSoul?: string;
+  memberIds: string[];
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface MobileGroupMemberStatus {
+  botId: string;
+  taskId: string | null;
+  status: string;
+  updatedAt: number;
+}
+
+export interface MobileDecisionGateOption {
+  key: string;
+  label: string;
+  description?: string;
+}
+
+export interface MobileDecisionGateView {
+  id: string;
+  groupId: string;
+  taskId: string | null;
+  boardTaskId: string | null;
+  botId: string | null;
+  question: string;
+  options: MobileDecisionGateOption[];
+  status: "pending" | "resolved" | "rejected" | "cancelled";
+  selectedOption: string | null;
+  note: string | null;
+  resolvedBy: string | null;
+  createdAt: number;
+  resolvedAt: number | null;
+}
+
+export interface MobileGroupMessageView {
+  id: number;
+  groupId: string;
+  sender: "user" | "bot" | "system";
+  botId: string | null;
+  kind: "text" | "progress" | "result" | "approval" | "board" | "collab" | "gate";
+  content: string;
+  taskId: string | null;
+  meta: Record<string, unknown> | null;
+  createdAt: number;
+}

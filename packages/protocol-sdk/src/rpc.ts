@@ -152,6 +152,7 @@ export const RpcRequestSchema = z.object({
     "worktree.diff",
     "worktree.fileDiff",
     "worktree.apply",
+    "worktree.commit",
     "worktree.discard",
     "worktree.list",
     "worktree.prune",
@@ -283,6 +284,20 @@ export const RpcRequestSchema = z.object({
     "bot.skills.list",
     "bot.skills.save",
     "bot.skills.delete",
+    "bot.mcp.list",
+    "bot.mcp.save",
+    "bot.mcp.delete",
+    "bot.chats.list",
+    "bot.chats.create",
+    "bot.connectors.list",
+    "bot.connectors.save",
+    "bot.connectors.delete",
+    "bot.connectors.test",
+    "bot.connectors.reply",
+    "host.list",
+    "host.register",
+    "host.remove",
+    "host.resolvePlacement",
     "bot.memory.topics",
     "bot.memory.topic.get",
     "bot.memory.topic.save",
@@ -316,10 +331,15 @@ export const RpcRequestSchema = z.object({
     "group.messages",
     "group.handoff.read",
     "group.handoff.edit",
+    "group.soul.get",
+    "group.soul.save",
+    "group.gate.list",
+    "group.gate.resolve",
     "group.members",
     "group.botChat.open",
     "group.board.list",
     "group.board.create",
+    "group.board.review",
     "group.board.cancel",
     "group.board.delete",
     "worker.list",
@@ -1012,6 +1032,12 @@ export type DaemonEvent = (
       task: GroupBoardTaskView;
     }
   | {
+      /** 群内决策门创建或决断（对标 Orca gate-create / gate-resolve） */
+      type: "group.gate.updated";
+      groupId: string;
+      gate: DecisionGateView;
+    }
+  | {
       /** 新 worker 建立（群聊派发 / worker.start） */
       type: "worker.created";
       worker: WorkerInfo;
@@ -1499,9 +1525,37 @@ export interface GroupInfo {
   projectPath: string;
   /** 群内派发任务的隔离模式（worktree = 每个 Bot 独立工作树，互不踩踏） */
   isolation: TaskIsolation;
+  /** 群级共享宪章（GROUP_SOUL.md）：对本群全部 Bot 生效的编码规范、分支策略与协作红线 */
+  groupSoul?: string;
   memberIds: string[];
   createdAt: number;
   updatedAt: number;
+}
+
+/** 决策门可选项（对标 Orca orchestration gate-create --options） */
+export interface DecisionGateOption {
+  key: string;
+  label: string;
+  description?: string;
+}
+
+export type DecisionGateStatus = "pending" | "resolved" | "rejected" | "cancelled";
+
+/** 群内决策门记录（挂起等待人工或协调者拍板，决断后自动唤醒对应 Bot） */
+export interface DecisionGateView {
+  id: string;
+  groupId: string;
+  taskId: string | null;
+  boardTaskId: string | null;
+  botId: string | null;
+  question: string;
+  options: DecisionGateOption[];
+  status: DecisionGateStatus;
+  selectedOption: string | null;
+  note: string | null;
+  resolvedBy: string | null;
+  createdAt: number;
+  resolvedAt: number | null;
 }
 
 /** 群成员实时状态（group.members / group.member_status） */
@@ -1612,6 +1666,23 @@ export interface GroupMessageMeta {
     taskId: string;
     status: string;
   }>;
+  /** Bot 间自主协作邮箱事件（对标 Orca orchestration send/reply） */
+  collabKind?: "mail" | "mail_reply" | "status";
+  mailId?: number;
+  mailType?: "question" | "handoff" | "status";
+  fromBotId?: string;
+  toBotId?: string;
+  subject?: string;
+  replyToMailId?: number;
+  /** 决策门交互卡片（对标 Orca gate-create / gate-resolve） */
+  gateId?: string;
+  gateQuestion?: string;
+  gateOptions?: DecisionGateOption[];
+  gateStatus?: DecisionGateStatus;
+  selectedOption?: string | null;
+  gateNote?: string | null;
+  /** 派发熔断标记（连续 3 次启动失败触发 circuit_broken） */
+  circuitBroken?: boolean;
 }
 
 /** 群内单条消息（group.messages / group.message） */
@@ -1620,7 +1691,7 @@ export interface GroupMessageView {
   groupId: string;
   sender: "user" | "bot" | "system";
   botId: string | null;
-  kind: "text" | "progress" | "result" | "approval" | "board";
+  kind: "text" | "progress" | "result" | "approval" | "board" | "collab" | "gate";
   content: string;
   taskId: string | null;
   meta: GroupMessageMeta | null;

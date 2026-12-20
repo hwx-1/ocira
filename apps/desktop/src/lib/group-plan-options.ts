@@ -83,14 +83,35 @@ export function resolveOptionTargetBotIds(
   return enabled[0] ? [enabled[0].id] : [];
 }
 
-/** 构造选定 A/B/C/D 方案后发送给 daemon 的清晰指令正文。 */
+export const MAX_DISPATCH_DETAIL_CHARS = 1_200;
+
+function trimDispatchDetail(raw: string, messageId?: number): string {
+  const clean = raw.replace(/\n{3,}/g, "\n\n").trim();
+  if (clean.length <= MAX_DISPATCH_DETAIL_CHARS) return clean;
+  const ref = messageId ? `（完整讨论见群消息 #${messageId}，可按需读取）` : "（已精简，避免超长输入挤占上下文预算）";
+  return `${clean.slice(0, MAX_DISPATCH_DETAIL_CHARS).trimEnd()}…\n${ref}`;
+}
+
+/** 构造「一键从 Bot 讨论回复派活」的精简任务单，避免把数千字讨论原文硬塞进不可压缩的 prompt。 */
+export function buildReplyDispatchPrompt(content: string, messageId?: number): string {
+  const brief = trimDispatchDetail(content, messageId);
+  return [
+    "【按群聊方案直接派活】",
+    "请基于以下方案要点落地修改并完成验证；若核查后确认代码已满足需求无需改动，请给出核查证据并说明结论：",
+    brief
+  ].join("\n\n");
+}
+
+/** 构造选定 A/B/C/D 方案后发送给 daemon 的清晰精简指令正文。 */
 export function buildPlanOptionPrompt(
   option: GroupPlanOption,
   note: string,
-  mode: "task" | "chat"
+  mode: "task" | "chat",
+  messageId?: number
 ): string {
   const header = `选择方案 ${option.key}：${option.title}`;
-  const detail = option.instruction || option.summary || "";
+  const rawDetail = option.instruction || option.summary || "";
+  const detail = rawDetail ? trimDispatchDetail(rawDetail, messageId) : "";
   const trimmedNote = note.trim();
   if (mode === "chat") {
     return [
@@ -104,6 +125,6 @@ export function buildPlanOptionPrompt(
     `目标方案：${option.title}`,
     detail ? `执行要求：${detail}` : "",
     trimmedNote ? `用户补充：${trimmedNote}` : "",
-    "请按该方案直接落地修改并完成验证。"
+    "请按该方案直接落地修改并完成验证；若核查后确认无需改动代码，请给出具体检查证据。"
   ].filter(Boolean).join("\n");
 }

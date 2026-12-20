@@ -2,7 +2,9 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { GroupPlanOptionsCard } from "./GroupPlanOptionsCard";
 import {
+  MAX_DISPATCH_DETAIL_CHARS,
   buildPlanOptionPrompt,
+  buildReplyDispatchPrompt,
   findLatestPendingPlanOptions,
   resolveOptionTargetBotIds
 } from "../../lib/group-plan-options";
@@ -80,5 +82,23 @@ describe("群聊 A/B/C/D 方案选择卡片", () => {
 
     expect(buildPlanOptionPrompt(options[0], "补齐单测", "task")).toContain("【已选定方案 A 并立即派活】");
     expect(buildPlanOptionPrompt(options[0], "补齐单测", "chat")).toContain("我选择方案 A：全栈联动方案");
+  });
+
+  it("派活提示词严格控长并保留消息编号引用，避免把整段长讨论塞进不可裁剪任务提示词", () => {
+    const hugeDiscussion = "这是一段超长的架构与排查讨论上下文。".repeat(400);
+    const dispatchPrompt = buildReplyDispatchPrompt(hugeDiscussion, 88);
+    expect(dispatchPrompt).toContain("#88");
+    expect(dispatchPrompt).toContain("无需改动");
+    expect(dispatchPrompt.length).toBeLessThan(MAX_DISPATCH_DETAIL_CHARS + 400);
+
+    const longOptionPrompt = buildPlanOptionPrompt(
+      { key: "A", title: "精简重构方案", summary: hugeDiscussion },
+      "注意边界测试",
+      "task",
+      88
+    );
+    expect(longOptionPrompt).toContain("#88");
+    expect(longOptionPrompt).toContain("注意边界测试");
+    expect(longOptionPrompt.length).toBeLessThan(MAX_DISPATCH_DETAIL_CHARS + 500);
   });
 });

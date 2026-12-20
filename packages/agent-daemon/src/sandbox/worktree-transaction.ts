@@ -272,7 +272,9 @@ export function commitWorktreeChanges(
     commitWithLockRetry(worktreePath, buildSafeCommitArgs(worktreePath, message, trailer));
   }
 
-  return prepared
-    ? inspectWorktreeCommit(info, revision, prepared.operationId)
-    : summarizeWorktreeDiff(worktreePath, baseRef);
+  if (prepared) {
+    return inspectWorktreeCommit(info, revision, prepared.operationId);
+  }
+  const summary = summarizeWorktreeDiff(worktreePath, baseRef);
+  return { ...summary, commitSha: runGit(worktreePath, ["rev-parse", "HEAD"]) };
 }

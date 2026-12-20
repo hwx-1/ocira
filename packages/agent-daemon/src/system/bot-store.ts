@@ -7,6 +7,8 @@ import type { ContextSource } from "../model-pool/context-sources.js";
 import { buildMemoryContext } from "./memory-context.js";
 import { engineSettings } from "./settings.js";
 import { assertNoSecretInMemory } from "./memory-privacy.js";
+import { formatBotMcpPrompt } from "./bot-mcp.js";
+import { formatBotConnectorsPrompt } from "./bot-connectors.js";
 export { assertNoSecretInMemory } from "./memory-privacy.js";
 
 export const BOT_FILE_MAX_BYTES = 64 * 1024;
@@ -575,7 +577,7 @@ export function loadBotPrompt(bot: BotRow, options: {
     && engineSettings.get().personalization.memoryEnabled;
   const includeFileMemory = enableMemory && !options.projectMemoryOnly;
   const query = options.memoryQuery ?? options.instruction;
-  return composeBotPrompt({
+  const basePrompt = composeBotPrompt({
     ...options,
     bot,
     soul: readBotFileFromDirectory(bot.id, directory, "SOUL.md").content,
@@ -586,6 +588,9 @@ export function loadBotPrompt(bot: BotRow, options: {
       ? buildMemoryContext(options.projectPath ?? undefined, bot.id, query, { projectOnly: options.projectMemoryOnly })
       : ""
   });
+  const mcpSummary = formatBotMcpPrompt(bot);
+  const connectorsSummary = formatBotConnectorsPrompt(bot);
+  return [basePrompt, mcpSummary, connectorsSummary].filter(Boolean).join("\n\n");
 }
 
 /** Group turns pin the complete role, including boundaries at the end of SOUL.

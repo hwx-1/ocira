@@ -14,6 +14,7 @@ import { daemonDb, type BotAutomationRow, type BotRow, type BotRunRow, type Task
 import { buildDirectives } from "./directives.js";
 import { composeBotTaskInput, loadBotPrompt } from "./bot-store.js";
 import { nextRunAt, parseSchedule, scheduleKey } from "./bot-schedule.js";
+import { runAutomationPrecheck } from "./bot-precheck.js";
 import { reminderIssue } from "./bot-reminders.js";
 import { decideBotRun, runEvidence } from "./bot-review.js";
 import { checkForRun, requireCheckPolicy } from "./github-check.js";
@@ -62,7 +63,7 @@ export interface TriggerBotRunInput {
   allowOverlap?: boolean;
 }
 
-const TERMINAL = new Set<BotRunStatus>(["completed", "failed", "cancelled", "interrupted", "skipped"]);
+const TERMINAL = new Set<BotRunStatus>(["completed", "failed", "cancelled", "interrupted", "skipped", "skipped_precheck"]);
 const RESULT_MAX = 16 * 1024;
 
 function parseFilter(raw: string): BotWebhookFilter {
@@ -87,6 +88,9 @@ export function automationView(row: BotAutomationRow): BotAutomation {
     isolation: row.isolation,
     schedule: row.schedule,
     timezone: row.timezone,
+    runAt: row.run_at ?? null,
+    precheckCommand: row.precheck_command ?? null,
+    precheckTimeoutSec: row.precheck_timeout_sec ?? 60,
     nextRunAt: row.next_run_at,
     lastRunAt: row.last_run_at,
     lastRunStatus: row.last_run_status,
@@ -263,14 +267,83 @@ export class BotRuntime {
     this.ticking = true;
     try {
       this.hooks.sweepReminders?.();
-      for (const automation of daemonDb.listDueBotAutomations(now)) this.advanceSchedule(automation, now);
+      for (const automation of daemonDb.listDueBotAutomations(now)) {
+        if (automation.trigger_type === "once") {
+          await this.advanceOnce(automation, now);
+        } else {
+          await this.advanceSchedule(automation, now);
+        }
+      }
     } finally {
       this.ticking = false;
     }
   }
 
+  /** 执行一次性提醒（trigger_type === "once"）：原子抢占并自动停用，永不重复触发。 */
+  private async advanceOnce(snapshot: BotAutomationRow, now: number) {
+    const due = snapshot.run_at ?? null;
+    if (due === null) return;
+    try {
+      const reservation = daemonDb.db.transaction(() => {
+        const claimed = daemonDb.db.prepare(`UPDATE bot_automations SET enabled=0, next_run_at=NULL, updated_at=?
+          WHERE id=? AND enabled=1 AND trigger_type='once' AND run_at IS ? AND bot_id=?`)
+          .run(Date.now(), snapshot.id, due, snapshot.bot_id);
+        if (!claimed.changes) return;
+        const automation = daemonDb.getBotAutomation(snapshot.id)!;
+        const bot = daemonDb.getBot(automation.bot_id);
+        const { run, duplicated } = daemonDb.createBotRun({
+          id: `run_${randomUUID().slice(0, 10)}`,
+          automationId: automation.id,
+          botId: automation.bot_id,
+          triggerType: "once",
+          scheduledKey: `once:${due}`,
+          scheduledAt: due,
+          scheduledTimezone: automation.timezone,
+          projectPath: automation.project_path || bot?.project_path || null,
+          prompt: automation.prompt
+        });
+        if (duplicated) return;
+        if (!bot?.enabled) {
+          const error = "Bot 已暂停，一次性提醒未执行。";
+          daemonDb.updateBotRun(run.id, { status: "skipped", error });
+          daemonDb.updateBotAutomation(automation.id, { lastRunAt: run.created_at, lastRunStatus: "skipped" });
+          return { run, automation };
+        }
+        return { run, bot, automation };
+      })();
+      if (!reservation) return;
+      const { run, bot, automation } = reservation;
+      this.hooks.emit({ type: "bot.automation.updated", botId: automation.bot_id, automationId: automation.id });
+      if (!bot) return this.emitRun(run.id, run.bot_id);
+      if (await this.blockedByPrecheck(automation, bot, run)) return;
+      this.dispatchRegistered({ automationId: automation.id, source: "once", scheduledAt: due }, automation, bot, run);
+    } catch (err) {
+      console.error(`[Bots] 一次性提醒派发失败 ${snapshot.id}: ${String(err)}`);
+    }
+  }
+
+  /** 对标 Orca `--precheck`：仅在定时/一次性自动触发时运行，非 0 退出直接记 `skipped_precheck`（零 Token 消耗）。 */
+  private async blockedByPrecheck(automation: BotAutomationRow, bot: BotRow, run: BotRunRow): Promise<boolean> {
+    const cmd = automation.precheck_command?.trim();
+    if (!cmd) return false;
+    let cwd: string | null = null;
+    try {
+      cwd = this.resolveProject(bot, automation);
+    } catch {
+      cwd = automation.project_path || bot.project_path || null;
+    }
+    const res = await runAutomationPrecheck(cmd, cwd, automation.precheck_timeout_sec);
+    if (res.ok) return false;
+    const error = res.reason || "precheck 未通过，跳过本轮执行";
+    daemonDb.updateBotRun(run.id, { status: "skipped_precheck", error });
+    daemonDb.updateBotAutomation(automation.id, { lastRunAt: run.created_at, lastRunStatus: "skipped_precheck" });
+    this.hooks.emit({ type: "bot.automation.updated", botId: bot.id, automationId: automation.id });
+    this.emitRun(run.id, bot.id);
+    return true;
+  }
+
   /** Claim one occurrence. No filesystem operation, event or dispatch runs before COMMIT. */
-  private advanceSchedule(snapshot: BotAutomationRow, now: number) {
+  private async advanceSchedule(snapshot: BotAutomationRow, now: number) {
     const due = snapshot.next_run_at;
     let next: number | null = null;
     try {
@@ -306,13 +379,26 @@ export class BotRuntime {
       if (!reservation) return;
       const { run, bot, automation } = reservation;
       if (!bot) return this.emitRun(run.id, run.bot_id);
+      if (await this.blockedByPrecheck(automation, bot, run)) return;
       this.dispatchRegistered({ automationId: automation.id, source: "schedule", scheduledAt: due! }, automation, bot, run);
     } catch (err) {
       console.error(`[Bots] 调度登记或派发失败 ${snapshot.id}: ${String(err)}`);
     }
   }
 
-  public validateSchedule(expression: string | null | undefined, timezone: string, enabled: boolean, trigger: BotTriggerType) {
+  public validateSchedule(
+    expression: string | null | undefined,
+    timezone: string,
+    enabled: boolean,
+    trigger: BotTriggerType,
+    runAt?: number | null
+  ) {
+    if (trigger === "once") {
+      if (typeof runAt !== "number" || !Number.isFinite(runAt) || runAt <= 0) {
+        throw new Error("一次性提醒必须指定有效的触发时间（runAt）");
+      }
+      return { nextRunAt: enabled ? runAt : null };
+    }
     if (trigger !== "schedule") return { nextRunAt: null };
     if (!expression?.trim()) throw new Error("定时自动化必须填写 cron 或预设");
     const descriptor = parseSchedule(expression, timezone);

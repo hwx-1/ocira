@@ -12,6 +12,7 @@ import {
   FileDiff,
   GitBranch,
   Loader2,
+  MessageSquarePlus,
   Pause,
   Play,
   RefreshCw,
@@ -35,6 +36,11 @@ import {
 } from "../lib/workspace-types";
 import { BotAvatar } from "./BotAvatar";
 import { botVisualStateFromRuntime } from "../lib/bot-avatar-state";
+import {
+  formatDiffAnnotationsPrompt,
+  parseUnifiedDiff,
+  type DiffLineAnnotation
+} from "../lib/unified-diff";
 import { ActivityLog } from "./thread/ActivityLog";
 import { ThinkingRow } from "./thread/ThreadPrimitives";
 
@@ -115,9 +121,18 @@ export function BotSandboxDrawer({
   const [diffLoading, setDiffLoading] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const [prompt, setPrompt] = useState("");
   const [overrideMode, setOverrideMode] = useState(false);
   const [rawLogsOpen, setRawLogsOpen] = useState(false);
+  const [annotations, setAnnotations] = useState<DiffLineAnnotation[]>([]);
+  const [activeAnnotateTarget, setActiveAnnotateTarget] = useState<{
+    filePath: string;
+    line: number;
+    snippet: string;
+  } | null>(null);
+  const [annotateDraft, setAnnotateDraft] = useState("");
+  const [collapsedFiles, setCollapsedFiles] = useState<Record<string, boolean>>({});
 
   // 切换 Bot 或外部指定 worker 时同步选中
   useEffect(() => {
@@ -125,6 +140,10 @@ export function BotSandboxDrawer({
     setSelectedWorkerId((previous) => initialWorkerId ?? previous ?? nextWorker);
     setDiff(null);
     setError(null);
+    setNotice(null);
+    setAnnotations([]);
+    setActiveAnnotateTarget(null);
+    setAnnotateDraft("");
     setTab("process");
   }, [bot.id, initialWorkerId]);
 
@@ -238,6 +257,7 @@ export function BotSandboxDrawer({
   const runAction = async (key: string, fn: () => Promise<void>) => {
     setBusy(key);
     setError(null);
+    setNotice(null);
     try {
       await fn();
     } catch (err) {
@@ -250,6 +270,23 @@ export function BotSandboxDrawer({
   const effectiveState: WorkerState = worker?.state ?? memberStatus ?? "idle";
   const isBusyRound = effectiveState === "running" || effectiveState === "queued" || effectiveState === "awaiting_approval";
   const isReleased = worker?.state === "released";
+  const parsedDiffFiles = useMemo(() => (diff?.diff ? parseUnifiedDiff(diff.diff) : []), [diff?.diff]);
+
+  const addAnnotation = () => {
+    if (!activeAnnotateTarget || !annotateDraft.trim()) return;
+    setAnnotations((prev) => [
+      ...prev,
+      {
+        id: `${activeAnnotateTarget.filePath}:${activeAnnotateTarget.line}:${Date.now()}`,
+        filePath: activeAnnotateTarget.filePath,
+        line: activeAnnotateTarget.line,
+        snippet: activeAnnotateTarget.snippet,
+        comment: annotateDraft.trim()
+      }
+    ]);
+    setActiveAnnotateTarget(null);
+    setAnnotateDraft("");
+  };
 
   return (
     <div className={embedded ? "flex min-h-0 min-w-0 flex-1 flex-col bg-sidebar" : "flex w-[440px] shrink-0 flex-col bg-sidebar max-[1100px]:w-[360px]"}>
@@ -350,6 +387,11 @@ export function BotSandboxDrawer({
       {error && (
         <div className="mx-3 mt-2 rounded-lg bg-red-bg px-2.5 py-1.5 text-[11.5px] text-red">
           {error}
+        </div>
+      )}
+      {notice && (
+        <div className="mx-3 mt-2 rounded-lg bg-green-bg px-2.5 py-1.5 text-[11.5px] text-green">
+          {notice}
         </div>
       )}
 
@@ -486,7 +528,12 @@ export function BotSandboxDrawer({
               </div>
             ) : (
               <>
-                <div className="flex items-center gap-2">
+                {worker.state === "failed" && diff && diff.changedFiles > 0 && diff.state === "active" && (
+                  <div className="rounded-lg border border-amber-border/70 bg-amber-bg/50 px-2.5 py-2 text-[11.5px] leading-[1.55] text-amber">
+                    本轮任务未能自动收尾，但沙箱工作树草稿仍完整保留。你可以先提交到任务分支保存快照，或直接应用到主工作区。
+                  </div>
+                )}
+                <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
                     className="oc-button oc-button--compact oc-button--subtle px-2.5 py-1 text-[11.5px]"
@@ -496,24 +543,102 @@ export function BotSandboxDrawer({
                     {diffLoading ? <Loader2 size={11} className="animate-spin" /> : <RefreshCw size={11} />}
                     <span>刷新 Diff</span>
                   </button>
-                  {diff && diff.changedFiles > 0 && (
-                    <button
-                      type="button"
-                      className="inline-flex items-center gap-1 rounded-full bg-accent px-3 py-1 text-[11.5px] font-medium text-accent-contrast hover:opacity-90 disabled:opacity-50"
-                      disabled={busy !== null}
-                      onClick={() =>
-                        void runAction("apply", async () => {
-                          await daemonRpc.request("worktree.apply", { taskId: worker.taskId });
-                          await loadDiff();
-                          await collab.refreshWorkerDetail(worker.id);
-                        })
-                      }
-                    >
-                      {busy === "apply" ? <Loader2 size={11} className="animate-spin" /> : <Check size={11} />}
-                      <span>应用到主工作区 ({diff.changedFiles} 文件)</span>
-                    </button>
+                  {diff && diff.changedFiles > 0 && diff.state === "active" && (
+                    <>
+                      <button
+                        type="button"
+                        className="oc-button oc-button--compact oc-button--subtle px-2.5 py-1 text-[11.5px]"
+                        disabled={busy !== null}
+                        onClick={() =>
+                          void runAction("commit", async () => {
+                            const res = await daemonRpc.request<{ branch?: string; commitSha?: string | null }>(
+                              "worktree.commit",
+                              { taskId: worker.taskId }
+                            );
+                            await loadDiff();
+                            await collab.refreshWorkerDetail(worker.id);
+                            const shortSha = res?.commitSha ? ` (${res.commitSha.slice(0, 7)})` : "";
+                            setNotice(`已提交到任务分支 ${res?.branch ?? diff.branch ?? ""}${shortSha}`);
+                          })
+                        }
+                      >
+                        {busy === "commit" ? <Loader2 size={11} className="animate-spin" /> : <GitBranch size={11} />}
+                        <span>提交到任务分支</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="inline-flex items-center gap-1 rounded-full bg-accent px-3 py-1 text-[11.5px] font-medium text-accent-contrast hover:opacity-90 disabled:opacity-50"
+                        disabled={busy !== null}
+                        onClick={() =>
+                          void runAction("apply", async () => {
+                            await daemonRpc.request("worktree.apply", { taskId: worker.taskId });
+                            await loadDiff();
+                            await collab.refreshWorkerDetail(worker.id);
+                            setNotice("已将沙箱改动应用到主工作区");
+                          })
+                        }
+                      >
+                        {busy === "apply" ? <Loader2 size={11} className="animate-spin" /> : <Check size={11} />}
+                        <span>应用到主工作区 ({diff.changedFiles} 文件)</span>
+                      </button>
+                    </>
+                  )}
+                  {diff && diff.state === "applied" && (
+                    <span className="inline-flex items-center gap-1 rounded-full bg-green-bg px-2.5 py-1 text-[11px] font-medium text-green">
+                      <Check size={11} />
+                      已应用到主工作区
+                    </span>
                   )}
                 </div>
+
+                {annotations.length > 0 && (
+                  <div className="rounded-xl border border-line/70 bg-surface p-2.5">
+                    <div className="mb-1.5 flex items-center justify-between gap-2">
+                      <span className="text-[11.5px] font-medium text-fg">
+                        待回发的行级批注（{annotations.length} 条）
+                      </span>
+                      <button
+                        type="button"
+                        className="inline-flex items-center gap-1 rounded-full bg-accent px-2.5 py-1 text-[11px] font-medium text-accent-contrast hover:opacity-90 disabled:opacity-50"
+                        disabled={busy !== null || isReleased}
+                        title={isReleased ? "该沙箱已释放，无法继续接收修订指令" : "把行级批注发回该 Bot 工作树继续修订"}
+                        onClick={() =>
+                          void runAction("send-notes", async () => {
+                            const feedbackPrompt = formatDiffAnnotationsPrompt(annotations);
+                            await collab.instructWorker(worker.id, feedbackPrompt);
+                            setAnnotations([]);
+                            setNotice("已将行级批注发回 Bot 工作树继续修订");
+                            setTab("process");
+                          })
+                        }
+                      >
+                        {busy === "send-notes" ? <Loader2 size={11} className="animate-spin" /> : <Send size={11} />}
+                        <span>发回 Bot 定向修订</span>
+                      </button>
+                    </div>
+                    <ul className="m-0 flex list-none flex-col gap-1 p-0">
+                      {annotations.map((item) => (
+                        <li
+                          key={item.id}
+                          className="flex items-start gap-1.5 rounded-lg bg-subtle/60 px-2 py-1 text-[11px]"
+                        >
+                          <span className="shrink-0 font-code text-fg-muted">
+                            {item.filePath}:{item.line}
+                          </span>
+                          <span className="min-w-0 flex-1 break-words text-fg">{item.comment}</span>
+                          <button
+                            type="button"
+                            className="shrink-0 text-fg-faint hover:text-red"
+                            aria-label="删除此条批注"
+                            onClick={() => setAnnotations((prev) => prev.filter((a) => a.id !== item.id))}
+                          >
+                            <X size={11} />
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
 
                 {diff ? (
                   <div className="rounded-xl bg-subtle/45 p-3">
@@ -527,9 +652,119 @@ export function BotSandboxDrawer({
                         {diff.diffStat}
                       </pre>
                     )}
-                    <pre className="max-h-[420px] overflow-auto rounded-lg bg-subtle/50 p-2 font-code text-[11px] leading-[1.55] whitespace-pre-wrap text-fg-muted">
-                      {diff.diff || "（沙箱工作树当前无代码变更）"}
-                    </pre>
+                    {parsedDiffFiles.length > 0 ? (
+                      <div className="flex max-h-[440px] flex-col gap-2 overflow-y-auto pr-0.5">
+                        {parsedDiffFiles.map((file) => {
+                          const collapsed = collapsedFiles[file.path] === true;
+                          return (
+                            <div key={file.path} className="overflow-hidden rounded-lg border border-line/60 bg-surface">
+                              <button
+                                type="button"
+                                className="flex w-full items-center gap-1.5 bg-subtle/60 px-2.5 py-1.5 text-left text-[11px] hover:bg-hover/60"
+                                onClick={() =>
+                                  setCollapsedFiles((prev) => ({ ...prev, [file.path]: !collapsed }))
+                                }
+                              >
+                                {collapsed ? <ChevronRight size={11} /> : <ChevronDown size={11} />}
+                                <span className="min-w-0 flex-1 truncate font-code font-medium text-fg" title={file.path}>
+                                  {file.path}
+                                </span>
+                                {file.additions > 0 && <span className="font-code text-green">+{file.additions}</span>}
+                                {file.deletions > 0 && <span className="font-code text-red">-{file.deletions}</span>}
+                              </button>
+                              {!collapsed && (
+                                <div className="overflow-x-auto font-code text-[11px] leading-[1.55]">
+                                  {file.lines.map((line, idx) => {
+                                    const targetLine = line.newLine ?? line.oldLine;
+                                    const canComment = line.kind !== "meta" && targetLine !== null && !isReleased;
+                                    const isAnnotatingHere =
+                                      activeAnnotateTarget?.filePath === file.path &&
+                                      activeAnnotateTarget?.line === targetLine &&
+                                      line.kind !== "del";
+                                    const rowTone =
+                                      line.kind === "add"
+                                        ? "bg-green-bg/35 text-fg"
+                                        : line.kind === "del"
+                                          ? "bg-red-bg/35 text-fg-muted"
+                                          : line.kind === "meta"
+                                            ? "bg-subtle/70 text-fg-faint"
+                                            : "text-fg-muted";
+                                    return (
+                                      <React.Fragment key={`${file.path}_${idx}`}>
+                                        <div className={`group/line flex items-start px-1.5 ${rowTone}`}>
+                                          <span className="w-8 shrink-0 select-none pr-1.5 text-right text-[10px] tabular-nums text-fg-faint">
+                                            {targetLine ?? ""}
+                                          </span>
+                                          {canComment ? (
+                                            <button
+                                              type="button"
+                                              className="mr-1 mt-0.5 flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded text-fg-faint opacity-0 transition-opacity group-hover/line:opacity-100 hover:bg-active hover:text-fg"
+                                              title={`批注 ${file.path}:${targetLine}`}
+                                              aria-label={`批注 ${file.path}:${targetLine}`}
+                                              onClick={() => {
+                                                setActiveAnnotateTarget({
+                                                  filePath: file.path,
+                                                  line: targetLine!,
+                                                  snippet: line.text
+                                                });
+                                                setAnnotateDraft("");
+                                              }}
+                                            >
+                                              <MessageSquarePlus size={10} />
+                                            </button>
+                                          ) : (
+                                            <span className="mr-1 w-3.5 shrink-0" />
+                                          )}
+                                          <span className="w-3 shrink-0 select-none text-center text-fg-faint">
+                                            {line.kind === "add" ? "+" : line.kind === "del" ? "-" : " "}
+                                          </span>
+                                          <span className="min-w-0 flex-1 break-all whitespace-pre-wrap">{line.text}</span>
+                                        </div>
+                                        {isAnnotatingHere && (
+                                          <div className="flex items-center gap-1.5 border-y border-line/60 bg-subtle/80 px-2.5 py-1.5 font-sans">
+                                            <input
+                                              type="text"
+                                              autoFocus
+                                              className="oc-field min-w-0 flex-1 rounded-md px-2 py-1 text-[11.5px] text-fg"
+                                              placeholder={`对 ${file.path}:${targetLine} 提出修改意见…`}
+                                              value={annotateDraft}
+                                              onChange={(e) => setAnnotateDraft(e.target.value)}
+                                              onKeyDown={(e) => {
+                                                if (e.key === "Enter") addAnnotation();
+                                                if (e.key === "Escape") setActiveAnnotateTarget(null);
+                                              }}
+                                            />
+                                            <button
+                                              type="button"
+                                              className="rounded-full bg-accent px-2.5 py-1 text-[11px] font-medium text-accent-contrast disabled:opacity-50"
+                                              disabled={!annotateDraft.trim()}
+                                              onClick={addAnnotation}
+                                            >
+                                              添加
+                                            </button>
+                                            <button
+                                              type="button"
+                                              className="rounded-md px-1.5 py-1 text-[11px] text-fg-muted hover:bg-hover"
+                                              onClick={() => setActiveAnnotateTarget(null)}
+                                            >
+                                              取消
+                                            </button>
+                                          </div>
+                                        )}
+                                      </React.Fragment>
+                                    );
+                                  })}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    ) : (
+                      <pre className="max-h-[420px] overflow-auto rounded-lg bg-subtle/50 p-2 font-code text-[11px] leading-[1.55] whitespace-pre-wrap text-fg-muted">
+                        {diff.diff || "（沙箱工作树当前无代码变更）"}
+                      </pre>
+                    )}
                   </div>
                 ) : (
                   <div className="py-6 text-center text-xs text-fg-faint">

@@ -1736,6 +1736,9 @@ export function ChatView({ chat, teamRequest, onTeamRequestHandled, agentProfile
           onManage={botChat.onManage}
           onRunAutomation={botChat.onRunAutomation}
           onOpenTask={botChat.onOpenTask}
+          onOpenChatSession={(sessionId) => {
+            chat.selectSession(sessionId);
+          }}
         />
       )}
     </div>

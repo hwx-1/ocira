@@ -10,7 +10,8 @@ const labels = {
   failed: { zh: "失败", en: "Failed" },
   cancelled: { zh: "已取消", en: "Cancelled" },
   interrupted: { zh: "已中断", en: "Interrupted" },
-  skipped: { zh: "已跳过", en: "Skipped" }
+  skipped: { zh: "已跳过", en: "Skipped" },
+  skipped_precheck: { zh: "预检跳过", en: "Precheck skipped" }
 } satisfies Record<BotRunStatus, Record<Language, string>>;
 
 export function botRunLabel(lang: Language, status: BotRunStatus | null) {

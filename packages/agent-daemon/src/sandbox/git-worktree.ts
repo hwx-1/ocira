@@ -152,6 +152,25 @@ export function verifyProjectCommit(workspacePath: string, pin: PinnedCommit) {
   throw new Error("本机尚无该 PR 的提交，请同步后再试");
 }
 
+function hasStaleWorktreeMetadata(commonDir: string): boolean {
+  const metaDir = path.join(commonDir, "worktrees");
+  if (!fs.existsSync(metaDir)) return false;
+  try {
+    for (const entry of fs.readdirSync(metaDir, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const gitdirFile = path.join(metaDir, entry.name, "gitdir");
+      if (!fs.existsSync(gitdirFile)) return true;
+      const targetGitFile = fs.readFileSync(gitdirFile, "utf8").trim();
+      if (!targetGitFile || !fs.existsSync(path.dirname(targetGitFile))) {
+        return true;
+      }
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
 export function createWorktree(workspacePath: string, taskId: string, pin?: PinnedCommit): WorktreeInfo {
   if (!fs.existsSync(workspacePath)) {
     throw new Error(`项目目录不存在: ${workspacePath}`);
@@ -180,6 +199,14 @@ export function createWorktree(workspacePath: string, taskId: string, pin?: Pinn
   const branch = sanitizeBranch(engineSettings.get().git.branchTemplate.replace(/\{taskId\}/g, taskId));
 
   fs.mkdirSync(path.dirname(worktreePath), { recursive: true });
+  // 仅在检测到失效的悬挂 worktree 元数据时预先安全 prune（正常路径零额外 git 开销，且避免 worktree add 失败时半创建分支）
+  if (hasStaleWorktreeMetadata(commonDir)) {
+    try {
+      git(repoRoot, ["worktree", "prune"]);
+    } catch {
+      // 忽略 prune 失败，保留真实 worktree add 错误
+    }
+  }
   git(repoRoot, ["worktree", "add", "-b", branch, worktreePath, baseRef]);
   if (!pin) linkIgnoredNodeModules(repoRoot, worktreePath);
   return { worktreePath, branch, baseRef, repoRoot };

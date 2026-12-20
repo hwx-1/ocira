@@ -95,6 +95,8 @@ import type { ApprovalDecision } from "../sandbox/approvals.js";
 import { APP_VERSION, DAEMON_VERSION } from "../version.js";
 import { applyTaskWorktree } from "../system/worktree-delivery.js";
 import {
+  WorktreeCommitError,
+  commitWorktreeChanges,
   reviewWorktree,
   type WorktreeRevision,
   createWorktree,
@@ -195,7 +197,14 @@ import {
   saveBotSkill
 } from "../system/bot-store.js";
 import { BOT_TEMPLATES, buildBotFirstRunRules, buildStructuredSoul, findBotTemplate } from "../system/bot-templates.js";
+import { deleteBotMcpServer, listBotMcpServers, saveBotMcpServer } from "../system/bot-mcp.js";
+import { deleteBotConnector, listBotConnectors, saveBotConnector, sendConnectorReply } from "../system/bot-connectors.js";
+import { listRemoteHosts, registerRemoteHost, removeRemoteHost, resolveWorkPlacement } from "../system/remote-hosts.js";
+import { clampPrecheckTimeoutSec } from "../system/bot-precheck.js";
 import { GROUP_BOARD_PROMPT_MARK, buildGroupBoardPrompt, createGroupBoardTools } from "../system/group-board.js";
+import { createGroupCollabTools, decisionGateView } from "../system/group-collab-tools.js";
+import { formatGroupSoulPrompt, normalizeGroupSoul } from "../system/group-soul.js";
+import { WorkerCircuitBreaker } from "../system/worker-circuit-breaker.js";
 import {
   GROUP_AUTO_DISPATCH_MAX_PER_WINDOW,
   GROUP_AUTO_DISPATCH_WINDOW_MS,
@@ -562,6 +571,10 @@ export class DaemonControlHub {
   private boardAutoDispatchState = new Map<string, { signature: string; attempts: number; warned?: boolean }>();
   /** 群聊对话结论自动派活：群 -> 最近派发时间窗口（冷却与上限，避免连环派活） */
   private discussionAutoDispatchState = new Map<string, { lastDispatchedAt?: number; dispatchedAt: number[] }>();
+  /** 群聊派发连续失败熔断器（对标 Orca 3-failure Dispatch circuit breaker） */
+  private dispatchBreaker = new WorkerCircuitBreaker();
+  /** 跨 Bot 自主协作调用链跳数（防循环调用） */
+  private taskCollabDepth = new Map<string, number>();
   /** worker 当前执行中的指令 id（回合结算时据此落指令状态并投递 worker_done） */
   private workerCurrentInstruction = new Map<string, number>();
   /** worker 起轮互斥标记：避免并发 instruct / continue 重复起轮 */
@@ -1045,8 +1058,57 @@ export class DaemonControlHub {
             execute: async ({ messageId, offset }) => groupSourceDetail(taskId, messageId, offset)
           })
         };
-        if (!this.isGroupBoardTask(taskId)) return { ...localTools, ...handoffTools };
-        return { ...localTools, ...handoffTools, ...createGroupBoardTools({
+        const collabTools = createGroupCollabTools({
+          taskId,
+          groupId,
+          botId: bot.id,
+          botName: bot.name,
+          workerId: task.workerId ?? null,
+          hopDepth: this.taskCollabDepth.get(taskId) ?? 0,
+          isBotBusy: (peerId) => this.busyGroupBotIds(groupId).has(peerId),
+          appendGroupMessage: (row) => {
+            const msg = daemonDb.appendGroupMessage({ groupId, ...row });
+            this.emit({ type: "group.message", groupId, message: msg });
+          },
+          emitMailboxMessage: (row) => this.emit({ type: "mailbox.message", message: this.mailboxView(row) }),
+          emitGateUpdated: (gate) => this.emit({ type: "group.gate.updated", groupId, gate }),
+          emitBoardUpdated: (boardTask) => this.emitBoardUpdated(boardTask),
+          wakeTargetBot: ({ groupId: gid, mail, fromBot, toBot, nextHopDepth }) => {
+            const bodyClean = mail.body.replace(/^\[from_bot:[^\n]+\n/, "").trim();
+            const wakePrompt = [
+              `【群内同事协作邮件 #${mail.id}（${mail.type === "handoff" ? "子任务转交" : "协作提问"}）】`,
+              `发件人：${fromBot.name}（${fromBot.id}）`,
+              `主题：${mail.subject}`,
+              "",
+              bodyClean,
+              "",
+              `请处理以上请求后，调用 collab.replyMail({ mailId: ${mail.id}, body: "..." }) 回复 ${fromBot.name}，以便系统自动唤醒对方继续推进。`
+            ].join("\n");
+            return this.wakeGroupBot(gid, toBot, wakePrompt, {
+              actor: `bot:${fromBot.id}`,
+              hopDepth: nextHopDepth
+            });
+          },
+          wakeAskingBot: ({ groupId: gid, originalMail, replyMail, replierBot, askingBot }) => {
+            const bodyClean = replyMail.body.replace(/^\[from_bot:[^\n]+\n/, "").trim();
+            const wakePrompt = [
+              `【收到同事回信（原邮件 #${originalMail.id}）】`,
+              `回复人：${replierBot.name}（${replierBot.id}）`,
+              `主题：${originalMail.subject}`,
+              "",
+              bodyClean,
+              "",
+              "请结合以上回信继续推进你此前的任务。"
+            ].join("\n");
+            const res = this.wakeGroupBot(gid, askingBot, wakePrompt, {
+              actor: `bot:${replierBot.id}`,
+              hopDepth: this.taskCollabDepth.get(taskId) ?? 0
+            });
+            return { woken: res.queued, taskId: res.taskId, reason: res.reason };
+          }
+        });
+        if (!this.isGroupBoardTask(taskId)) return { ...localTools, ...handoffTools, ...collabTools };
+        return { ...localTools, ...handoffTools, ...collabTools, ...createGroupBoardTools({
           taskId,
           groupId,
           botId: bot.id,
@@ -2347,9 +2409,11 @@ export class DaemonControlHub {
             const roleDirective = `【并发群聊分工提醒】你是群内成员「${freshBot.name}」。${rosterHint}请严格基于你的身份与职责视角并发作答，聚焦你最擅长的部分，不要机械复读其他成员的视角。`;
             const saveAssets = Boolean(options.projectPath) && canSaveChatAssets(engineSettings.get().sandbox);
             const role = loadGroupBotRole(freshBot);
+            const groupSoulBlock = formatGroupSoulPrompt(daemonDb.getGroup(options.groupId)?.group_soul);
             const contextSources = buildScopedMemorySources(options.projectPath, freshBot.id, options.userContent, { projectOnly: true });
             const system = [
               role.system,
+              groupSoulBlock,
               roleDirective,
               options.skillsPrompt,
               GROUP_CHAT_SYSTEM_PROMPT,
@@ -2851,7 +2915,6 @@ export class DaemonControlHub {
           }
 
           if (!RpcRequestSchema.shape.method.safeParse(method).success) {
-            if (method === "group.board.review") throw new NotImplementedError("群任务板审批暂未开放");
             const message = retiredMigrations.has(method)
               ? "旧版迁移接口已停用，请在本机设置中重新选择来源并预览后应用"
               : "Method not found";
@@ -3959,6 +4022,9 @@ export class DaemonControlHub {
               persona: personaText,
               preferredModelId: params.preferredModelId ? String(params.preferredModelId) : null,
               reasoningEffort: ReasoningEffortSchema.optional().parse(params.reasoningEffort),
+              agentRunner: (["builtin", "codex", "claude", "gemini", "kimi"] as const).includes(params.agentRunner as "builtin")
+                ? (params.agentRunner as "builtin" | "codex" | "claude" | "gemini" | "kimi")
+                : "builtin",
               directory,
               projectPath: this.validateBotProject(params.projectPath),
               enabled: params.enabled !== false,
@@ -4038,6 +4104,7 @@ export class DaemonControlHub {
             const patch: {
               name?: string; avatar?: string; expertId?: string; persona?: string; preferredModelId?: string | null;
               reasoningEffort?: ReasoningEffort;
+              agentRunner?: "builtin" | "codex" | "claude" | "gemini" | "kimi";
               projectPath?: string | null; enabled?: boolean; approvalMode?: "manual" | "policy";
             } = {};
             if (params.name !== undefined) {
@@ -4054,6 +4121,13 @@ export class DaemonControlHub {
             if (params.persona !== undefined) patch.persona = String(params.persona).slice(0, 2000);
             if (params.preferredModelId !== undefined) patch.preferredModelId = params.preferredModelId ? String(params.preferredModelId) : null;
             if (params.reasoningEffort !== undefined) patch.reasoningEffort = ReasoningEffortSchema.parse(params.reasoningEffort);
+            if (params.agentRunner !== undefined) {
+              const runner = String(params.agentRunner);
+              if (!["builtin", "codex", "claude", "gemini", "kimi"].includes(runner)) {
+                throw new Error(`不支持的 Bot 运行器: ${runner}`);
+              }
+              patch.agentRunner = runner as "builtin" | "codex" | "claude" | "gemini" | "kimi";
+            }
             if (params.projectPath !== undefined) {
               patch.projectPath = params.projectPath ? path.resolve(String(params.projectPath)) : null;
               if (patch.projectPath && (!fs.existsSync(patch.projectPath) || !fs.statSync(patch.projectPath).isDirectory())) {
@@ -4177,6 +4251,116 @@ export class DaemonControlHub {
             const deleted = deleteBotSkill(bot, String(params.skillId || ""));
             if (deleted) this.emit({ type: "bot.updated", botId: bot.id });
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { deleted } }));
+          } else if (method === "bot.mcp.list") {
+            const bot = this.requireBot(String(params.botId || ""));
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { botId: bot.id, servers: listBotMcpServers(bot) } }));
+          } else if (method === "bot.mcp.save") {
+            const bot = this.requireBot(String(params.botId || ""));
+            const server = saveBotMcpServer(bot, {
+              botId: bot.id,
+              id: typeof params.id === "string" ? params.id : undefined,
+              name: String(params.name ?? ""),
+              transport: params.transport === "http" ? "http" : "stdio",
+              command: typeof params.command === "string" ? params.command : null,
+              args: Array.isArray(params.args) ? params.args.map((a) => String(a)) : undefined,
+              url: typeof params.url === "string" ? params.url : null,
+              enabled: params.enabled !== false,
+              description: typeof params.description === "string" ? params.description : undefined
+            });
+            this.emit({ type: "bot.updated", botId: bot.id });
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: server }));
+          } else if (method === "bot.mcp.delete") {
+            const bot = this.requireBot(String(params.botId || ""));
+            const deleted = deleteBotMcpServer(bot, String(params.id || ""));
+            if (deleted) this.emit({ type: "bot.updated", botId: bot.id });
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { deleted } }));
+          } else if (method === "bot.chats.list") {
+            const bot = this.requireBot(String(params.botId || ""));
+            const chats = daemonDb.listBotChats(bot.id, Number(params.limit || 50));
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { botId: bot.id, chats } }));
+          } else if (method === "bot.chats.create") {
+            const bot = this.requireBot(String(params.botId || ""));
+            const title = String(params.title || "").trim() || `${bot.name} · 专题对话`;
+            const sessionId = `cs_${randomUUID()}`;
+            const created = daemonDb.createBotChatSession(bot.id, title, sessionId, bot.project_path);
+            this.emit({ type: "chat.updated", sessionId });
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: created }));
+          } else if (method === "bot.connectors.list") {
+            const bot = this.requireBot(String(params.botId || ""));
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { botId: bot.id, connectors: listBotConnectors(bot) } }));
+          } else if (method === "bot.connectors.save") {
+            const bot = this.requireBot(String(params.botId || ""));
+            const provider = String(params.provider ?? "") as "github" | "slack" | "feishu" | "linear";
+            const saved = saveBotConnector(bot, {
+              botId: bot.id,
+              id: typeof params.id === "string" ? params.id : undefined,
+              provider,
+              name: typeof params.name === "string" ? params.name : undefined,
+              workspace: typeof params.workspace === "string" ? params.workspace : undefined,
+              channelOrRepo: typeof params.channelOrRepo === "string" ? params.channelOrRepo : undefined,
+              token: typeof params.token === "string" ? params.token : undefined,
+              webhookUrl: typeof params.webhookUrl === "string" ? params.webhookUrl : undefined,
+              replyMode: params.replyMode === "chat" ? "chat" : "thread",
+              enabled: params.enabled === undefined ? undefined : params.enabled !== false
+            });
+            this.emit({ type: "bot.updated", botId: bot.id });
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: saved }));
+          } else if (method === "bot.connectors.delete") {
+            const bot = this.requireBot(String(params.botId || ""));
+            const deleted = deleteBotConnector(bot, String(params.id || ""));
+            if (deleted) this.emit({ type: "bot.updated", botId: bot.id });
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { deleted } }));
+          } else if (method === "bot.connectors.test") {
+            const bot = this.requireBot(String(params.botId || ""));
+            const connectorId = String(params.connectorId || params.id || "");
+            const connector = listBotConnectors(bot).find((c) => c.id === connectorId);
+            if (!connector) throw new Error(`未找到连接器: ${connectorId}`);
+            ws.send(JSON.stringify({
+              jsonrpc: "2.0",
+              id,
+              result: {
+                ok: connector.configured && connector.enabled,
+                connector,
+                message: !connector.enabled
+                  ? "连接器已停用"
+                  : connector.configured
+                    ? `配置就绪（${connector.provider} · 身份=${connector.identityMode}）`
+                    : "尚未填写凭证 Token 或 Webhook URL"
+              }
+            }));
+          } else if (method === "bot.connectors.reply") {
+            const bot = this.requireBot(String(params.botId || ""));
+            const res = await sendConnectorReply(bot, {
+              connectorId: String(params.connectorId || ""),
+              target: String(params.target || ""),
+              text: String(params.text || ""),
+              threadId: typeof params.threadId === "string" ? params.threadId : undefined,
+              requestedBy: typeof params.requestedBy === "string" ? params.requestedBy : undefined,
+              isOwner: params.isOwner !== false
+            });
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: res }));
+          } else if (method === "host.list") {
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { hosts: listRemoteHosts() } }));
+          } else if (method === "host.register") {
+            const host = registerRemoteHost({
+              id: String(params.id || ""),
+              name: String(params.name || ""),
+              endpoint: typeof params.endpoint === "string" ? params.endpoint : null,
+              platform: typeof params.platform === "string" ? params.platform : undefined,
+              online: params.online !== false,
+              projects: Array.isArray(params.projects) ? (params.projects as Parameters<typeof registerRemoteHost>[0]["projects"]) : []
+            });
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: host }));
+          } else if (method === "host.remove") {
+            const removed = removeRemoteHost(String(params.id || ""));
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { removed } }));
+          } else if (method === "host.resolvePlacement") {
+            const decision = resolveWorkPlacement(
+              listRemoteHosts(),
+              String(params.projectHint || ""),
+              typeof params.preferredHost === "string" ? params.preferredHost : null
+            );
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: decision }));
           } else if (method === "bot.memory.topics") {
             const bot = this.requireBot(String(params.botId || ""));
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: listBotMemoryTopics(bot) }));
@@ -4356,6 +4540,102 @@ export class DaemonControlHub {
               ? readGroupHandoff(z.string().min(1).max(128).parse(params.groupId))
               : editGroupHandoff(params);
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result }));
+          } else if (method === "group.soul.get") {
+            const groupId = String(params.groupId || "");
+            const group = daemonDb.getGroup(groupId);
+            if (!group) throw new Error("群聊不存在");
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { groupId, content: group.group_soul ?? "" } }));
+          } else if (method === "group.soul.save") {
+            const groupId = String(params.groupId || "");
+            if (!daemonDb.getGroup(groupId)) throw new Error("群聊不存在");
+            const content = normalizeGroupSoul(String(params.content ?? ""));
+            daemonDb.updateGroupSoul(groupId, content);
+            this.emit({ type: "group.updated", groupId });
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { groupId, content } }));
+          } else if (method === "group.gate.list") {
+            const groupId = String(params.groupId || "");
+            if (!daemonDb.getGroup(groupId)) throw new Error("群聊不存在");
+            const gates = daemonDb.listDecisionGates(groupId).map(decisionGateView);
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { groupId, gates } }));
+          } else if (method === "group.gate.resolve") {
+            const gateId = String(params.gateId || "");
+            const existing = daemonDb.getDecisionGate(gateId);
+            if (!existing) throw new Error("决策门不存在");
+            if (existing.status !== "pending") throw new Error("该决策门已处理，请勿重复操作");
+            const status = params.status === "rejected" ? "rejected" : params.status === "cancelled" ? "cancelled" : "resolved";
+            const selectedOption = typeof params.selectedOption === "string" && params.selectedOption.trim()
+              ? params.selectedOption.trim().slice(0, 64)
+              : null;
+            const note = typeof params.note === "string" && params.note.trim()
+              ? params.note.trim().slice(0, 2000)
+              : null;
+            const resolved = daemonDb.resolveDecisionGate({
+              id: gateId,
+              status,
+              selectedOption,
+              note,
+              resolvedBy: "user"
+            });
+            if (!resolved) throw new Error("决策门状态已变化，请刷新后重试");
+            const view = decisionGateView(resolved);
+            this.emit({ type: "group.gate.updated", groupId: view.groupId, gate: view });
+
+            if (view.boardTaskId) {
+              const boardDecision = status === "resolved" ? "approved" : "revising";
+              const updatedBoard = daemonDb.reviewGroupBoardTask(
+                view.boardTaskId,
+                boardDecision,
+                [selectedOption ? `选项 ${selectedOption}` : null, note].filter(Boolean).join(" · ") || undefined
+              );
+              if (updatedBoard) this.emitBoardUpdated(updatedBoard);
+            }
+
+            const chosenObj = selectedOption ? view.options.find((opt) => opt.key === selectedOption) : undefined;
+            const decisionSummary = status === "resolved"
+              ? `群主已拍板${chosenObj ? `【${chosenObj.key}. ${chosenObj.label}】` : selectedOption ? `【${selectedOption}】` : ""}${note ? `：${note}` : ""}`
+              : status === "rejected"
+                ? `群主已驳回决策门${note ? `：${note}` : ""}`
+                : "群主已取消决策门";
+            const receiptMsg = daemonDb.appendGroupMessage({
+              groupId: view.groupId,
+              sender: "system",
+              botId: view.botId,
+              kind: "gate",
+              content: decisionSummary,
+              taskId: view.taskId,
+              meta: {
+                gateId: view.id,
+                gateQuestion: view.question,
+                gateOptions: view.options,
+                gateStatus: view.status,
+                selectedOption: view.selectedOption,
+                gateNote: view.note,
+                boardTaskId: view.boardTaskId ?? undefined
+              }
+            });
+            this.emit({ type: "group.message", groupId: view.groupId, message: receiptMsg });
+
+            let wokenTaskId: string | null = null;
+            if (status !== "cancelled" && view.botId) {
+              const targetBot = daemonDb.getBot(view.botId);
+              if (targetBot && targetBot.enabled) {
+                const wakePrompt = [
+                  `【决策门已决断（${view.id}）】`,
+                  `原问题：${view.question}`,
+                  `结果：${decisionSummary}`,
+                  "",
+                  status === "resolved"
+                    ? "请严格按照群主选定方案继续完成剩余改动与验证。"
+                    : "请根据群主的驳回说明调整方案或修订代码。"
+                ].join("\n");
+                const wake = this.wakeGroupBot(view.groupId, targetBot, wakePrompt, {
+                  actor: "user",
+                  preferredTaskId: view.taskId ?? undefined
+                });
+                wokenTaskId = wake.taskId ?? null;
+              }
+            }
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { gate: view, wokenTaskId } }));
           } else if (method === "group.messages") {
             const groupId = String(params.groupId || "");
             if (!daemonDb.getGroup(groupId)) throw new Error("群聊不存在");
@@ -4407,6 +4687,48 @@ export class DaemonControlHub {
               this.emitBoardUpdated(task);
             }
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { tasks: created.map(task => this.boardTaskView(task)) } }));
+          } else if (method === "group.board.review") {
+            const boardTaskId = String(params.boardTaskId || "");
+            const existing = daemonDb.getGroupBoardTask(boardTaskId);
+            if (!existing) throw new Error("任务不存在");
+            const decision = params.decision === "revising" ? "revising" : "approved";
+            const note = typeof params.note === "string" && params.note.trim() ? params.note.trim().slice(0, 2000) : null;
+            const reviewed = daemonDb.reviewGroupBoardTask(boardTaskId, decision, note);
+            if (!reviewed) throw new Error("当前任务状态不支持审批操作");
+            this.appendGroupBoardMessage({
+              groupId: reviewed.groupId,
+              sender: "system",
+              botId: reviewed.claimedByBotId ?? reviewed.assigneeBotId ?? null,
+              content: decision === "approved"
+                ? `审批通过：${reviewed.title}${note ? `（${note}）` : ""}`
+                : `退回修订：${reviewed.title}${note ? `（${note}）` : ""}`,
+              taskId: reviewed.taskId,
+              meta: {
+                boardTaskId: reviewed.id,
+                boardAction: decision === "approved" ? "approved" : "revising",
+                boardTitle: reviewed.title
+              }
+            });
+            this.emitBoardUpdated(reviewed);
+
+            let wokenTaskId: string | null = null;
+            const targetBotId = reviewed.claimedByBotId ?? reviewed.assigneeBotId;
+            if (decision === "revising" && targetBotId) {
+              const targetBot = daemonDb.getBot(targetBotId);
+              if (targetBot && targetBot.enabled) {
+                const wakePrompt = [
+                  `【群任务板退回修订】任务：${reviewed.title}（${reviewed.id}）`,
+                  note ? `审核反馈：${note}` : "请按群主反馈复核并修订实现。",
+                  "修订完成后请调用 group.report 汇报进展并重新验证。"
+                ].join("\n");
+                const wake = this.wakeGroupBot(reviewed.groupId, targetBot, wakePrompt, {
+                  actor: "user",
+                  preferredTaskId: reviewed.taskId ?? undefined
+                });
+                wokenTaskId = wake.taskId ?? null;
+              }
+            }
+            ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: { task: this.boardTaskView(reviewed), wokenTaskId } }));
           } else if (method === "group.board.cancel") {
             const boardTaskId = String(params.boardTaskId || "");
             const existing = daemonDb.getGroupBoardTask(boardTaskId);
@@ -4544,7 +4866,7 @@ export class DaemonControlHub {
                 skillsPrompt: summonedSkills.prompt || undefined
               });
             } else {
-              const dispatches = this.dispatchGroupWork({
+              const dispatches = await this.dispatchGroupWork({
                 groupId,
                 projectPath: group.project_path,
                 content,
@@ -5838,6 +6160,40 @@ export class DaemonControlHub {
               }
             }
             ws.send(JSON.stringify({ jsonrpc: "2.0", id, result: res }));
+          } else if (method === "worktree.commit") {
+            const task = this.requireWorktreeTask(String(params.taskId || ""));
+            if (task.status === "running" || task.status === "queued" || this.activeTasks.has(task.id) || this.resumingFollowUps.has(task.id)) {
+              throw new Error("任务仍在执行中，请等待完成后再提交到任务分支");
+            }
+            if (task.worktreeState !== "active") {
+              throw new Error(task.worktreeState === "applied" ? "变更已应用过，无需再提交" : "工作树已丢弃，无可提交变更");
+            }
+            const info = this.worktreeInfoOf(task);
+            const customMessage = typeof params.message === "string" ? params.message.trim() : "";
+            const subject = (customMessage || task.prompt || task.id).replace(/\s+/g, " ").slice(0, 72);
+            try {
+              const res = commitWorktreeChanges(info, customMessage || `myagent(${task.id}): ${subject}`);
+              ws.send(
+                JSON.stringify({
+                  jsonrpc: "2.0",
+                  id,
+                  result: {
+                    taskId: task.id,
+                    branch: info.branch,
+                    commitSha: res.commitSha ?? null,
+                    hasChanges: res.hasChanges,
+                    changedFiles: res.changedFiles,
+                    diffStat: res.diffStat
+                  }
+                })
+              );
+            } catch (err) {
+              if (err instanceof WorktreeCommitError) {
+                const detail = err.detail ? err.detail.split(/\r?\n/)[0].trim().slice(0, 140) : "";
+                throw new Error(detail ? `${err.message}：${detail}` : err.message);
+              }
+              throw err;
+            }
           } else if (method === "worktree.list") {
             const repoRoot = repoRootOf(String(params.cwd || ""));
             const tasks = daemonDb.listTaskWorktrees();
@@ -6498,15 +6854,25 @@ export class DaemonControlHub {
     const prompt = String(params.prompt || "").trim();
     if (!name) throw new Error("自动化名称不能为空");
     if (!prompt) throw new Error("任务提示词不能为空");
-    const triggerType = params.triggerType === "schedule" || params.triggerType === "webhook" ? params.triggerType : "manual";
+    const triggerType =
+      params.triggerType === "schedule" || params.triggerType === "once" || params.triggerType === "webhook"
+        ? params.triggerType
+        : "manual";
     const timezone = String(params.timezone || "Asia/Shanghai");
     const schedule = params.schedule ? String(params.schedule) : null;
+    const runAt = typeof params.runAt === "number" && Number.isFinite(params.runAt) ? params.runAt : null;
+    const precheckCommand = typeof params.precheckCommand === "string" && params.precheckCommand.trim()
+      ? params.precheckCommand.trim().slice(0, 1000)
+      : null;
+    const precheckTimeoutSec = clampPrecheckTimeoutSec(
+      typeof params.precheckTimeoutSec === "number" ? params.precheckTimeoutSec : undefined
+    );
     const webhookFilter = this.parseBotWebhookFilter(params.webhookFilter);
     const enabled = webhookFilter.gitHubCheck ? params.enabled === true : params.enabled !== false;
     const groupId = params.groupId ? requireBotAutomationGroup(String(params.groupId), bot.id).id : null;
     const projectPath = groupId ? null : this.validateBotProject(params.projectPath);
     const isolation = params.isolation === "local" ? "local" : "worktree";
-    const scheduleState = this.botRuntime.validateSchedule(schedule, timezone, enabled, triggerType);
+    const scheduleState = this.botRuntime.validateSchedule(schedule, timezone, enabled, triggerType, runAt);
     if (webhookFilter.gitHubCheck) requireCheckPolicy({ trigger_type: triggerType, group_id: groupId, isolation,
       project_path: projectPath, require_signature: Number(params.requireSignature !== false) });
     const id = `auto_${randomUUID().slice(0, 10)}`;
@@ -6514,7 +6880,9 @@ export class DaemonControlHub {
     const signingKey = triggerType === "webhook" ? randomBytes(32).toString("base64url") : null;
     const row = daemonDb.createBotAutomation({
       id, botId: bot.id, name: name.slice(0, 80), prompt: prompt.slice(0, 20_000), enabled,
-      triggerType, projectPath, groupId, isolation, schedule, timezone, nextRunAt: scheduleState.nextRunAt,
+      triggerType, projectPath, groupId, isolation, schedule, timezone,
+      runAt, precheckCommand, precheckTimeoutSec,
+      nextRunAt: scheduleState.nextRunAt,
       webhookToken, webhookSigningKey: signingKey, webhookFilter,
       requireSignature: params.requireSignature !== false
     });
@@ -6527,15 +6895,31 @@ export class DaemonControlHub {
     const enabled = params.enabled === undefined ? current.enabled !== 0 : params.enabled !== false;
     const schedule = params.schedule === undefined ? current.schedule : params.schedule ? String(params.schedule) : null;
     const timezone = params.timezone === undefined ? current.timezone : String(params.timezone || "Asia/Shanghai");
-    const scheduleState = this.botRuntime.validateSchedule(schedule, timezone, enabled, triggerType);
+    const runAt = params.runAt === undefined
+      ? (current.run_at ?? null)
+      : (typeof params.runAt === "number" && Number.isFinite(params.runAt) ? params.runAt : null);
+    const scheduleState = this.botRuntime.validateSchedule(schedule, timezone, enabled, triggerType, runAt);
     const patch: Parameters<typeof daemonDb.updateBotAutomation>[1] = {
       enabled,
       schedule,
       timezone,
+      runAt,
       nextRunAt: triggerType === "schedule"
         ? (enabled ? (scheduleState.nextRunAt ?? (current.next_run_at && current.next_run_at > Date.now() ? current.next_run_at : null)) : null)
-        : null
+        : triggerType === "once"
+          ? (enabled ? runAt : null)
+          : null
     };
+    if (params.precheckCommand !== undefined) {
+      patch.precheckCommand = typeof params.precheckCommand === "string" && params.precheckCommand.trim()
+        ? params.precheckCommand.trim().slice(0, 1000)
+        : null;
+    }
+    if (params.precheckTimeoutSec !== undefined) {
+      patch.precheckTimeoutSec = clampPrecheckTimeoutSec(
+        typeof params.precheckTimeoutSec === "number" ? params.precheckTimeoutSec : undefined
+      );
+    }
     // 修改 cron 后必须总是重新计算；validateSchedule 返回新的未来时间。
     if (triggerType === "schedule" && enabled) patch.nextRunAt = scheduleState.nextRunAt;
     if (params.name !== undefined) {
@@ -6617,6 +7001,7 @@ export class DaemonControlHub {
       persona: row.persona,
       preferredModelId: row.preferred_model_id,
       reasoningEffort: row.reasoning_effort ?? "default",
+      agentRunner: row.agent_runner ?? "builtin",
       directory: row.directory,
       projectPath: row.project_path,
       enabled: row.enabled !== 0,
@@ -6633,6 +7018,7 @@ export class DaemonControlHub {
       name: row.name,
       projectPath: row.project_path,
       isolation: row.isolation,
+      groupSoul: row.group_soul ?? "",
       memberIds: daemonDb.listGroupMembers(row.id),
       createdAt: row.created_at,
       updatedAt: row.updated_at
@@ -7070,7 +7456,7 @@ export class DaemonControlHub {
    * board 模式会把任务板快照拼进提示词，Bot 据此用 group.claimTask 认领任务。
    * 用户手动派发与任务板自动派发共用同一条路径，保证两种入口行为一致。
    */
-  private dispatchGroupWork(params: {
+  private async dispatchGroupWork(params: {
     groupId: string;
     projectPath: string;
     content: string;
@@ -7080,7 +7466,9 @@ export class DaemonControlHub {
     sourceMessageId?: number;
     skillPrompt?: string;
     quoteBlock?: string;
-  }): GroupSendResult["dispatches"] {
+    /** true 表示由自动认领/自动派活触发（受 3 次失败熔断器保护）；false 表示用户人工显式派发（会解除熔断并开启新序列） */
+    auto?: boolean;
+  }): Promise<GroupSendResult["dispatches"]> {
     const { groupId, projectPath, content, mode, targets } = params;
     const quoteBlock = params.quoteBlock ?? "";
     const skillPrompt = params.skillPrompt ?? "";
@@ -7093,7 +7481,42 @@ export class DaemonControlHub {
       .filter(Boolean).join("\n\n");
     const dispatches: GroupSendResult["dispatches"] = [];
     for (const bot of targets) {
+      const breakerKey = `group:${groupId}:bot:${bot.id}`;
+      if (!params.auto) {
+        this.dispatchBreaker.reopen(breakerKey);
+      } else if (this.dispatchBreaker.isBroken(breakerKey)) {
+        const error = `已触发派发熔断（连续失败 ${this.dispatchBreaker.inspect(breakerKey).consecutiveFailures} 次），自动派发已暂停，请人工检查后手动重新派活。`;
+        dispatches.push({ botId: bot.id, botName: bot.name, workerId: "", taskId: "", status: "failed", error });
+        continue;
+      }
       try {
+        // BYOS 异构 CLI Bot（codex / claude / gemini / kimi）：直接在独立 worktree + 真 PTY 中运行
+        const runner = bot.agent_runner ?? "builtin";
+        if (runner !== "builtin") {
+          const groupSoul = formatGroupSoulPrompt(daemonDb.getGroup(groupId)?.group_soul);
+          const cliSpec = [
+            loadBotPrompt(bot, { projectPath, instruction: content, includeMemory: false }),
+            groupSoul,
+            effectivePrompt
+          ].filter(Boolean).join("\n\n");
+          const cliDispatched = await this.startCliWorker({
+            agent: runner,
+            spec: cliSpec,
+            projectPath,
+            groupId,
+            botId: bot.id,
+            keepOpen: true
+          });
+          this.dispatchBreaker.recordSuccess(breakerKey);
+          dispatches.push({
+            botId: bot.id,
+            botName: bot.name,
+            workerId: cliDispatched.workerId,
+            taskId: cliDispatched.taskId,
+            status: cliDispatched.state
+          });
+          continue;
+        }
         // 每个 bot 一个 worker：强制独立 worktree（不共享、不落主工作区），首条指令即第 1 轮
         const dispatched = this.createWorkerAndLaunch({
           groupId,
@@ -7110,12 +7533,16 @@ export class DaemonControlHub {
           // 不再因定时自动化默认的 approval_mode="manual" 退化为逐项手动审批。
           requirePlanApproval: false
         });
+        this.dispatchBreaker.recordSuccess(breakerKey);
         dispatches.push({ botId: bot.id, botName: bot.name, workerId: dispatched.workerId, taskId: dispatched.taskId, status: dispatched.status });
-      } catch {
-        // 单个机器人派发失败不阻断其他成员：失败原因作为系统消息落群
+      } catch (err) {
+        // 单个机器人派发失败不阻断其他成员：失败原因作为系统消息落群，并计入 3 次失败熔断器
+        const cb = this.dispatchBreaker.recordFailure(breakerKey, err instanceof Error ? err.message : String(err));
         // A thrown provider error can contain credentials or local paths.
         // Publish only a safe actionable status; keep it in the batch on replay.
-        const error = "未能创建任务，请检查成员配置和项目目录后重试。";
+        const error = cb.broken
+          ? "连续 3 次派发失败，已自动触发熔断暂停自动派活；请排查成员配置或工作区状态后由人工重新派发。"
+          : "未能创建任务，请检查成员配置和项目目录后重试。";
         const message = daemonDb.appendGroupMessage({
           groupId,
           sender: "system",
@@ -7123,13 +7550,68 @@ export class DaemonControlHub {
           kind: "text",
           content: `派发 ${bot.name} 失败：${error}`,
           taskId: null,
-          meta: { error }
+          meta: { error, ...(cb.broken ? { circuitBroken: true } : {}) }
         });
         this.emit({ type: "group.message", groupId, message });
         dispatches.push({ botId: bot.id, botName: bot.name, workerId: "", taskId: "", status: "failed", error });
       }
     }
     return dispatches;
+  }
+
+  /**
+   * 群内事件驱动唤醒指定 Bot（用于 Bot 间提问/回信、决策门拍板、任务板退回修订）：
+   * 优先复用该 Bot 在本群内尚未释放的活跃 worker（延续同一 worktree），否则自动新建独立 worktree worker。
+   */
+  private wakeGroupBot(
+    groupId: string,
+    bot: BotRow,
+    prompt: string,
+    options: { actor: string; hopDepth?: number; preferredTaskId?: string }
+  ): { queued: boolean; taskId?: string; reason?: string } {
+    const group = daemonDb.getGroup(groupId);
+    if (!group || !bot.enabled || !daemonDb.listGroupMembers(groupId).includes(bot.id)) {
+      return { queued: false, reason: "目标成员不可用或已不在群内" };
+    }
+    const workers = daemonDb
+      .listWorkers({ groupId, limit: 200 })
+      .filter((w) => w.bot_id === bot.id && !w.released_at);
+    const preferred = options.preferredTaskId
+      ? workers.find((w) => w.task_id === options.preferredTaskId)
+      : undefined;
+    const reusable = preferred ?? workers[0];
+    if (reusable) {
+      if (reusable.task_id && options.hopDepth !== undefined) {
+        this.taskCollabDepth.set(reusable.task_id, options.hopDepth);
+      }
+      void this.instructWorker(reusable.id, {
+        prompt,
+        source: "coordinator",
+        actor: options.actor
+      }).catch((err) => {
+        console.error(`[GroupCollab] 唤醒已有 worker 失败 (${reusable.id}):`, err);
+      });
+      return { queued: true, taskId: reusable.task_id ?? undefined };
+    }
+    try {
+      const dispatched = this.createWorkerAndLaunch({
+        groupId,
+        groupBoardMode: false,
+        botId: bot.id,
+        projectPath: group.project_path,
+        prompt: `[${bot.name}] ${prompt.slice(0, 160)}`,
+        effectivePrompt: composeBotTaskInput({ instruction: prompt }),
+        expertId: bot.expert_id ?? undefined,
+        modelSelection: modelPool.selectBotModel(bot.preferred_model_id, bot.reasoning_effort),
+        requirePlanApproval: false
+      });
+      if (options.hopDepth !== undefined) {
+        this.taskCollabDepth.set(dispatched.taskId, options.hopDepth);
+      }
+      return { queued: true, taskId: dispatched.taskId };
+    } catch (err) {
+      return { queued: false, reason: err instanceof Error ? err.message : "无法启动目标 Bot" };
+    }
   }
 
   /** 群内正在跑（running / queued）群任务的 Bot：任务板自动派发时据此挑空闲成员，避免重复派发 */
@@ -7167,11 +7649,9 @@ export class DaemonControlHub {
     if (existing) clearTimeout(existing);
     const timer = setTimeout(() => {
       this.boardAutoDispatchTimers.delete(groupId);
-      try {
-        this.autoDispatchBoardTasks(groupId, reason);
-      } catch (err) {
+      void this.autoDispatchBoardTasks(groupId, reason).catch((err) => {
         console.error(`[Daemon] 群任务板自动派发失败: ${String(err)}`);
-      }
+      });
     }, delayMs);
     timer.unref?.();
     this.boardAutoDispatchTimers.set(groupId, timer);
@@ -7183,7 +7663,7 @@ export class DaemonControlHub {
    * - 群内 Bot 全忙时不派发，等任务结算事件再次触发（形成认领闭环）。
    * - 同一批待认领任务连续多轮派发仍无人认领时停止并提示，避免空转烧模型。
    */
-  private autoDispatchBoardTasks(groupId: string, reason: string): number {
+  private async autoDispatchBoardTasks(groupId: string, reason: string): Promise<number> {
     if (!daemonConfig.groupBoardAutoDispatch) return 0;
     const group = daemonDb.getGroup(groupId);
     if (!group) return 0;
@@ -7225,12 +7705,13 @@ export class DaemonControlHub {
 
     this.boardAutoDispatchState.set(groupId, { signature, attempts: attempts + 1 });
 
-    const dispatches = this.dispatchGroupWork({
+    const dispatches = await this.dispatchGroupWork({
       groupId,
       projectPath: group.project_path,
       content: BOARD_AUTO_CLAIM_PROMPT,
       mode: "board",
-      targets
+      targets,
+      auto: true
     });
     const active = dispatches.filter((dispatched) => Boolean(dispatched.taskId));
     const message = daemonDb.appendGroupMessage({
@@ -7264,7 +7745,7 @@ export class DaemonControlHub {
    * 触发条件：设置开启、该用户消息尚未自动派发过、同一结论未派发过、冷却与窗口上限未触发、目标成员已启用且空闲。
    * 失败或不可派时只落一条系统消息说明，不创建半成品 worker；手动派活与任务板自动认领路径不受影响。
    */
-  private maybeAutoDispatchFromDiscussion(params: {
+  private async maybeAutoDispatchFromDiscussion(params: {
     groupId: string;
     projectPath: string;
     /** 触发本轮讨论的用户消息 id，也是幂等键 */
@@ -7333,13 +7814,14 @@ export class DaemonControlHub {
       const target = members.find((bot) => bot.id === item.botId);
       if (!target) continue;
       const content = `【依据群聊讨论结论自动派活】\n${item.instruction}`;
-      const batch = this.dispatchGroupWork({
+      const batch = await this.dispatchGroupWork({
         groupId: params.groupId,
         projectPath: params.projectPath,
         content,
         mode: "task",
         targets: [target],
-        sourceMessageId: params.sourceMessageId
+        sourceMessageId: params.sourceMessageId,
+        auto: true
       });
       dispatches.push(...batch);
       if (batch.some((d) => Boolean(d.taskId))) {

@@ -92,3 +92,85 @@ export function buildToolTranscript(
   }
   return lines.join("\n\n");
 }
+
+export interface NoChangeCandidateNode {
+  id?: string;
+  status: string;
+  output?: string;
+  deliverable?: string;
+  toolEventsObservable?: boolean;
+  toolLedger?: Array<{
+    toolName: string;
+    status: string;
+    workspaceWriteApplied?: boolean;
+  }>;
+}
+
+const INSPECTION_TOOL_NAMES = new Set([
+  "fs.readFile",
+  "fs.listDir",
+  "fs.searchCode",
+  "git.status",
+  "git.diff",
+  "pty.execCommand"
+]);
+
+const WRITE_TOOL_NAMES = new Set([
+  "fs.editFile",
+  "fs.writeFile",
+  "fs.writeAsset"
+]);
+
+const COORDINATION_TOOL_NAMES = new Set([
+  "collab.createGate",
+  "collab.askBot",
+  "collab.replyMail"
+]);
+
+const NO_CHANGE_CONCLUSION_RE =
+  /(?:无需(?:修改|改动|变更|调整|代码改动|再次修改)|不需要(?:修改|改动|变更|调整)|已(?:经)?(?:满足|实现|具备|对齐|存在|一致)|本轮(?:为)?只读(?:核查|核对|排查|巡检|验收)|只读(?:核查|核对|确认|分析)(?:完成|结果|结论)|未发现需要修改|无代码改动|确认无需|no (?:code )?changes? (?:are )?(?:needed|required)|already (?:implemented|satisfied|aligned|in place)|nothing to change|read-only (?:check|audit|verification) (?:complete|completed|done))/i;
+
+const FALSE_EDIT_CLAIM_RE =
+  /(?:已完成(?:全部)?(?:代码)?(?:修改|修复|重构|改动)|已(?:修改|重写|新增|更新)了?(?:以下)?文件|modified files?:|updated the following files)/i;
+
+/**
+ * Codex 对齐的无改动核验放行判定：
+ * 1) 群聊协作挂起：已真实成功调用决策门/跨 Bot 协作工具（`collab.createGate` / `collab.askBot` / `collab.replyMail`）
+ *    且无失败/被拒写入时，允许 0 文件改动自然结束本轮等待唤醒；
+ * 2) 只读核查结案：全部工作节点正常完成、工具事件可观测、至少执行过真实只读核查工具、不存在失败/被拒的写入尝试，
+ *    且最终结论明确基于核查证据说明「无需修改 / 已满足 / 只读核查完成」（且未虚报已改文件）时，
+ *    允许以 0 文件改动正常完成；对零工具空口声称或写入被拒的情况继续严格拦截。
+ */
+export function isVerifiedNoChangeCompletion(nodes: NoChangeCandidateNode[]): boolean {
+  if (nodes.length === 0) return false;
+  let hasObservedInspection = false;
+  let hasCoordinationYield = false;
+  for (const node of nodes) {
+    if (node.status !== "completed") return false;
+    if (node.toolEventsObservable === false) return false;
+    for (const entry of node.toolLedger ?? []) {
+      const normalized = entry.toolName.replaceAll("_", ".");
+      if (WRITE_TOOL_NAMES.has(normalized) && entry.status !== "ok") {
+        return false;
+      }
+      if (INSPECTION_TOOL_NAMES.has(normalized) && entry.status === "ok") {
+        hasObservedInspection = true;
+      }
+      if (COORDINATION_TOOL_NAMES.has(normalized) && entry.status === "ok") {
+        hasCoordinationYield = true;
+      }
+    }
+  }
+  if (hasCoordinationYield) return true;
+  if (!hasObservedInspection) return false;
+
+  const lastNode = nodes[nodes.length - 1];
+  const verdictNodes = lastNode?.id?.startsWith("delivery_retry") ? [lastNode] : nodes;
+  const combined = verdictNodes
+    .map((n) => (n.deliverable ?? n.output ?? "").trim())
+    .filter(Boolean)
+    .join("\n");
+  if (!combined) return false;
+  if (FALSE_EDIT_CLAIM_RE.test(combined)) return false;
+  return NO_CHANGE_CONCLUSION_RE.test(combined);
+}

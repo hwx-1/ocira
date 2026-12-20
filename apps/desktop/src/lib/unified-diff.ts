@@ -238,3 +238,117 @@ export function buildReviewFeedback(notes: ReviewNote[]): string {
   lines.push("", "改完后重新提交，等待审批。");
   return lines.join("\n");
 }
+
+export type DiffLineKind = "add" | "del" | "ctx" | "meta";
+
+export interface ParsedDiffLine {
+  kind: DiffLineKind;
+  oldLine: number | null;
+  newLine: number | null;
+  text: string;
+}
+
+export interface ParsedDiffFile {
+  path: string;
+  additions: number;
+  deletions: number;
+  lines: ParsedDiffLine[];
+}
+
+export interface DiffLineAnnotation {
+  id: string;
+  filePath: string;
+  line: number;
+  snippet: string;
+  comment: string;
+}
+
+const SANDBOX_HUNK_RE = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/;
+
+function normalizeDiffFilePath(raw: string): string {
+  return raw.trim().replace(/^"|"$/g, "").replace(/^[ab]\//, "");
+}
+
+/** 按文件分组解析 unified diff，供群聊沙箱抽屉展示可折叠文件卡片与行级批注。 */
+export function parseUnifiedDiff(diffText: string): ParsedDiffFile[] {
+  if (!diffText.trim()) return [];
+  const rawLines = diffText.replace(/\r\n/g, "\n").split("\n");
+  const files: ParsedDiffFile[] = [];
+  let current: ParsedDiffFile | null = null;
+  let oldNum = 0;
+  let newNum = 0;
+
+  const ensureFile = (filePath: string) => {
+    const cleaned = normalizeDiffFilePath(filePath);
+    if (!current || current.path !== cleaned) {
+      current = { path: cleaned, additions: 0, deletions: 0, lines: [] };
+      files.push(current);
+    }
+    return current;
+  };
+
+  for (const line of rawLines) {
+    if (line.startsWith("diff --git ")) {
+      const match = /^diff --git (?:"?a\/(.+?)"?|\/dev\/null) (?:"?b\/(.+?)"?|\/dev\/null)$/.exec(line);
+      const nextPath = match?.[2] || match?.[1] || line.slice("diff --git ".length);
+      current = { path: normalizeDiffFilePath(nextPath), additions: 0, deletions: 0, lines: [] };
+      files.push(current);
+      continue;
+    }
+    if (line.startsWith("+++ ")) {
+      const target = line.slice(4).trim();
+      if (target && target !== "/dev/null") {
+        if (!current) ensureFile(target);
+        else current.path = normalizeDiffFilePath(target);
+      }
+      continue;
+    }
+    if (line.startsWith("--- ") || line.startsWith("index ") || line.startsWith("new file mode") || line.startsWith("deleted file mode")) {
+      continue;
+    }
+
+    const hunk = SANDBOX_HUNK_RE.exec(line);
+    if (hunk) {
+      if (!current) ensureFile("(未命名文件)");
+      oldNum = Number(hunk[1]);
+      newNum = Number(hunk[2]);
+      current!.lines.push({ kind: "meta", oldLine: null, newLine: null, text: line });
+      continue;
+    }
+
+    if (!current) continue;
+
+    if (line.startsWith("+")) {
+      current.additions += 1;
+      current.lines.push({ kind: "add", oldLine: null, newLine: newNum, text: line.slice(1) });
+      newNum += 1;
+    } else if (line.startsWith("-")) {
+      current.deletions += 1;
+      current.lines.push({ kind: "del", oldLine: oldNum, newLine: null, text: line.slice(1) });
+      oldNum += 1;
+    } else if (line.startsWith(" ")) {
+      current.lines.push({ kind: "ctx", oldLine: oldNum, newLine: newNum, text: line.slice(1) });
+      oldNum += 1;
+      newNum += 1;
+    } else if (line.startsWith("\\ No newline")) {
+      current.lines.push({ kind: "meta", oldLine: null, newLine: null, text: line });
+    }
+  }
+
+  return files.filter((f) => f.lines.length > 0);
+}
+
+/** 将行级批注列表格式化为可直接驱动 Bot 工作树定向修订的指令（Orca `path:line` 风格）。 */
+export function formatDiffAnnotationsPrompt(annotations: readonly DiffLineAnnotation[]): string {
+  if (annotations.length === 0) return "";
+  const items = annotations.map((item, idx) => {
+    const codeHint = item.snippet.trim() ? `  代码行：\`${item.snippet.trim().slice(0, 120)}\`\n` : "";
+    return `${idx + 1}. \`${item.filePath}:${item.line}\`\n${codeHint}  修改意见：${item.comment.trim()}`;
+  });
+  return [
+    "【行级 Diff 审阅批注 · 请在当前工作树定向修订】",
+    "请逐条处理以下行级审阅意见，改完后运行相关类型检查/单测验证并汇报结果：",
+    "",
+    ...items
+  ].join("\n");
+}

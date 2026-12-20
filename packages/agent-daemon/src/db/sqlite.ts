@@ -572,6 +572,24 @@ export class DaemonDatabase {
       );
 
       CREATE INDEX IF NOT EXISTS idx_group_board_tasks_group ON group_board_tasks(group_id, created_at);
+
+      CREATE TABLE IF NOT EXISTS decision_gates (
+        id TEXT PRIMARY KEY,
+        group_id TEXT NOT NULL,
+        task_id TEXT,
+        board_task_id TEXT,
+        bot_id TEXT,
+        question TEXT NOT NULL,
+        options TEXT NOT NULL DEFAULT '[]',
+        status TEXT NOT NULL DEFAULT 'pending',
+        selected_option TEXT,
+        note TEXT,
+        resolved_by TEXT,
+        created_at INTEGER NOT NULL,
+        resolved_at INTEGER
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_decision_gates_group ON decision_gates(group_id, created_at);
       CREATE TABLE IF NOT EXISTS task_followups (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         task_id TEXT NOT NULL,
@@ -982,6 +1000,24 @@ export class DaemonDatabase {
     if (!chatCols.some((c) => c.name === "project_path")) {
       // Historical chat ownership cannot be inferred from the user's latest workspace or a mutable Bot profile.
       this.db.exec("ALTER TABLE chat_sessions ADD COLUMN project_path TEXT");
+    }
+    const groupCols = this.db.prepare("PRAGMA table_info(groups)").all() as { name: string }[];
+    if (!groupCols.some((c) => c.name === "group_soul")) {
+      this.db.exec("ALTER TABLE groups ADD COLUMN group_soul TEXT NOT NULL DEFAULT ''");
+    }
+    const autoCols = this.db.prepare("PRAGMA table_info(bot_automations)").all() as { name: string }[];
+    if (!autoCols.some((c) => c.name === "precheck_command")) {
+      this.db.exec("ALTER TABLE bot_automations ADD COLUMN precheck_command TEXT");
+    }
+    if (!autoCols.some((c) => c.name === "precheck_timeout_sec")) {
+      this.db.exec("ALTER TABLE bot_automations ADD COLUMN precheck_timeout_sec INTEGER NOT NULL DEFAULT 60");
+    }
+    if (!autoCols.some((c) => c.name === "run_at")) {
+      this.db.exec("ALTER TABLE bot_automations ADD COLUMN run_at INTEGER");
+    }
+    const botRunnerCols = this.db.prepare("PRAGMA table_info(bots)").all() as { name: string }[];
+    if (!botRunnerCols.some((c) => c.name === "agent_runner")) {
+      this.db.exec("ALTER TABLE bots ADD COLUMN agent_runner TEXT NOT NULL DEFAULT 'builtin'");
     }
     this.db.exec(`
       CREATE INDEX IF NOT EXISTS idx_chat_sessions_project ON chat_sessions(project_path, id) WHERE group_id IS NULL;
@@ -2882,6 +2918,7 @@ export class DaemonDatabase {
     persona: string;
     preferredModelId: string | null;
     reasoningEffort?: ReasoningEffort;
+    agentRunner?: "builtin" | "codex" | "claude" | "gemini" | "kimi";
     directory: string;
     projectPath?: string | null;
     enabled?: boolean;
@@ -2891,11 +2928,12 @@ export class DaemonDatabase {
     const now = Date.now();
     this.db
       .prepare(`INSERT INTO bots
-        (id, name, avatar, expert_id, legacy_expert_id, persona, preferred_model_id, reasoning_effort, directory, project_path, enabled, approval_mode, created_by, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        (id, name, avatar, expert_id, legacy_expert_id, persona, preferred_model_id, reasoning_effort, agent_runner, directory, project_path, enabled, approval_mode, created_by, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
       .run(
         row.id, row.name, row.avatar, row.expertId?.trim() || "", row.expertId?.trim() ? null : row.legacyExpertId || null,
         row.persona, row.preferredModelId, row.preferredModelId ? row.reasoningEffort ?? "default" : "default",
+        row.agentRunner ?? "builtin",
         row.directory, row.projectPath ?? null, row.enabled === false ? 0 : 1,
         row.approvalMode ?? "manual", row.createdBy ?? "owner", now, now
       );
@@ -2921,6 +2959,7 @@ export class DaemonDatabase {
     persona?: string;
     preferredModelId?: string | null;
     reasoningEffort?: ReasoningEffort;
+    agentRunner?: "builtin" | "codex" | "claude" | "gemini" | "kimi";
     projectPath?: string | null;
     enabled?: boolean;
     approvalMode?: BotApprovalMode;
@@ -2932,7 +2971,7 @@ export class DaemonDatabase {
       ? patch.reasoningEffort ?? (modelId === cur.preferred_model_id ? cur.reasoning_effort : undefined)
       : undefined;
     this.db
-      .prepare(`UPDATE bots SET name = ?, avatar = ?, expert_id = ?, legacy_expert_id = ?, persona = ?, preferred_model_id = ?, reasoning_effort = ?,
+      .prepare(`UPDATE bots SET name = ?, avatar = ?, expert_id = ?, legacy_expert_id = ?, persona = ?, preferred_model_id = ?, reasoning_effort = ?, agent_runner = ?,
         project_path = ?, enabled = ?, approval_mode = ?, updated_at = ? WHERE id = ?`)
       .run(
         patch.name ?? cur.name,
@@ -2941,6 +2980,7 @@ export class DaemonDatabase {
         patch.expertId === undefined ? cur.legacy_expert_id : null,
         patch.persona ?? cur.persona,
         modelId, effort ?? "default",
+        patch.agentRunner ?? cur.agent_runner ?? "builtin",
         patch.projectPath === undefined ? cur.project_path : patch.projectPath,
         patch.enabled === undefined ? cur.enabled : patch.enabled ? 1 : 0,
         patch.approvalMode ?? cur.approval_mode,
@@ -2979,6 +3019,9 @@ export class DaemonDatabase {
     isolation: "worktree" | "local";
     schedule: string | null;
     timezone: string;
+    runAt?: number | null;
+    precheckCommand?: string | null;
+    precheckTimeoutSec?: number;
     nextRunAt: number | null;
     webhookToken: string | null;
     webhookSigningKey: string | null;
@@ -2988,11 +3031,12 @@ export class DaemonDatabase {
     const now = Date.now();
     this.db.prepare(`INSERT INTO bot_automations
       (id, bot_id, name, prompt, enabled, trigger_type, project_path, group_id, isolation, schedule, timezone,
-       next_run_at, webhook_token, webhook_signing_key, webhook_filter, require_signature, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+       run_at, precheck_command, precheck_timeout_sec, next_run_at, webhook_token, webhook_signing_key, webhook_filter, require_signature, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
       .run(
         row.id, row.botId, row.name, row.prompt, row.enabled ? 1 : 0, row.triggerType,
-        row.projectPath, row.groupId ?? null, row.isolation, row.schedule, row.timezone, row.nextRunAt,
+        row.projectPath, row.groupId ?? null, row.isolation, row.schedule, row.timezone,
+        row.runAt ?? null, row.precheckCommand ?? null, row.precheckTimeoutSec ?? 60, row.nextRunAt,
         row.webhookToken, row.webhookSigningKey, JSON.stringify(row.webhookFilter),
         row.requireSignature ? 1 : 0, now, now
       );
@@ -3015,8 +3059,11 @@ export class DaemonDatabase {
 
   public listDueBotAutomations(now: number): BotAutomationRow[] {
     return this.db.prepare(`SELECT * FROM bot_automations
-      WHERE enabled = 1 AND trigger_type = 'schedule' AND next_run_at IS NOT NULL AND next_run_at <= ?
-      ORDER BY next_run_at ASC LIMIT 50`).all(now) as BotAutomationRow[];
+      WHERE enabled = 1 AND (
+        (trigger_type = 'schedule' AND next_run_at IS NOT NULL AND next_run_at <= ?)
+        OR (trigger_type = 'once' AND run_at IS NOT NULL AND run_at <= ?)
+      )
+      ORDER BY COALESCE(next_run_at, run_at) ASC LIMIT 50`).all(now, now) as BotAutomationRow[];
   }
 
   public updateBotAutomation(id: string, patch: {
@@ -3028,6 +3075,9 @@ export class DaemonDatabase {
     isolation?: "worktree" | "local";
     schedule?: string | null;
     timezone?: string;
+    runAt?: number | null;
+    precheckCommand?: string | null;
+    precheckTimeoutSec?: number;
     nextRunAt?: number | null;
     webhookToken?: string | null;
     webhookSigningKey?: string | null;
@@ -3040,6 +3090,7 @@ export class DaemonDatabase {
     if (!cur) return false;
     this.db.prepare(`UPDATE bot_automations SET
       name = ?, prompt = ?, enabled = ?, project_path = ?, group_id = ?, isolation = ?, schedule = ?, timezone = ?,
+      run_at = ?, precheck_command = ?, precheck_timeout_sec = ?,
       next_run_at = ?, webhook_token = ?, webhook_signing_key = ?, webhook_filter = ?, require_signature = ?,
       last_run_at = ?, last_run_status = ?, updated_at = ? WHERE id = ?`)
       .run(
@@ -3051,6 +3102,9 @@ export class DaemonDatabase {
         patch.isolation ?? cur.isolation,
         patch.schedule === undefined ? cur.schedule : patch.schedule,
         patch.timezone ?? cur.timezone,
+        patch.runAt === undefined ? (cur.run_at ?? null) : patch.runAt,
+        patch.precheckCommand === undefined ? (cur.precheck_command ?? null) : patch.precheckCommand,
+        patch.precheckTimeoutSec === undefined ? (cur.precheck_timeout_sec ?? 60) : patch.precheckTimeoutSec,
         patch.nextRunAt === undefined ? cur.next_run_at : patch.nextRunAt,
         patch.webhookToken === undefined ? cur.webhook_token : patch.webhookToken,
         patch.webhookSigningKey === undefined ? cur.webhook_signing_key : patch.webhookSigningKey,
@@ -3061,6 +3115,66 @@ export class DaemonDatabase {
         Date.now(), id
       );
     return true;
+  }
+
+  /** 列出指定 Bot 的全部独立会话（Home Chat + 专题 Chat，对标 Orca `orca bot chats`）。 */
+  public listBotChats(botId: string, limit = 50): Array<{
+    sessionId: string;
+    botId: string;
+    title: string;
+    isHome: boolean;
+    messageCount: number;
+    lastMessageSnippet: string;
+    createdAt: number;
+    updatedAt: number;
+  }> {
+    const rows = this.db.prepare(`
+      SELECT s.id, s.title, s.created_at, s.updated_at,
+        (SELECT COUNT(1) FROM chat_messages m WHERE m.session_id = s.id) AS msg_count,
+        (SELECT content FROM chat_messages m WHERE m.session_id = s.id ORDER BY m.id DESC LIMIT 1) AS last_content
+      FROM chat_sessions s
+      WHERE s.bot_id = ? AND s.group_id IS NULL AND s.archived_at IS NULL
+      ORDER BY s.updated_at DESC, s.created_at DESC
+      LIMIT ?
+    `).all(botId, limit) as Array<{
+      id: string;
+      title: string;
+      created_at: number;
+      updated_at: number;
+      msg_count: number;
+      last_content: string | null;
+    }>;
+    const oldestId = rows.length > 0
+      ? rows.reduce((min, cur) => (cur.created_at < min.created_at ? cur : min), rows[0]).id
+      : null;
+    return rows.map((r) => ({
+      sessionId: r.id,
+      botId,
+      title: r.title,
+      isHome: r.id === oldestId,
+      messageCount: Number(r.msg_count ?? 0),
+      lastMessageSnippet: (r.last_content ?? "").replace(/\s+/g, " ").trim().slice(0, 120),
+      createdAt: r.created_at,
+      updatedAt: r.updated_at
+    }));
+  }
+
+  /** 为 Bot 新建一条命名专题会话（对标 Orca `--chat new`）。 */
+  public createBotChatSession(botId: string, title: string, sessionId: string, projectPath?: string | null) {
+    const now = Date.now();
+    this.db
+      .prepare("INSERT INTO chat_sessions (id, title, bot_id, group_id, project_path, created_at, updated_at) VALUES (?, ?, ?, NULL, ?, ?, ?)")
+      .run(sessionId, title.trim().slice(0, 80) || "新专题对话", botId, projectPath ?? null, now, now);
+    return {
+      sessionId,
+      botId,
+      title: title.trim().slice(0, 80) || "新专题对话",
+      isHome: false,
+      messageCount: 0,
+      lastMessageSnippet: "",
+      createdAt: now,
+      updatedAt: now
+    };
   }
 
   public deleteBotAutomation(id: string): boolean {
@@ -3250,10 +3364,15 @@ export class DaemonDatabase {
     return this.db.prepare("UPDATE groups SET name = ?, updated_at = ? WHERE id = ?").run(name, Date.now(), id).changes > 0;
   }
 
+  public updateGroupSoul(id: string, groupSoul: string): boolean {
+    return this.db.prepare("UPDATE groups SET group_soul = ?, updated_at = ? WHERE id = ?").run(groupSoul, Date.now(), id).changes > 0;
+  }
+
   public deleteGroup(id: string): boolean {
     return this.db.transaction(() => {
       this.db.prepare("DELETE FROM chat_messages WHERE session_id IN (SELECT id FROM chat_sessions WHERE group_id = ?)").run(id);
       this.db.prepare("DELETE FROM chat_sessions WHERE group_id = ?").run(id);
+      this.db.prepare("DELETE FROM decision_gates WHERE group_id = ?").run(id);
       this.db.prepare("DELETE FROM group_handoffs WHERE group_id = ?").run(id);
       this.db.prepare("DELETE FROM group_messages WHERE group_id = ?").run(id);
       this.db.prepare("DELETE FROM group_members WHERE group_id = ?").run(id);
@@ -3285,7 +3404,7 @@ export class DaemonDatabase {
     requestId?: string;
     sender: "user" | "bot" | "system";
     botId: string | null;
-    kind: "text" | "progress" | "result" | "approval" | "board";
+    kind: "text" | "progress" | "result" | "approval" | "board" | "collab" | "gate";
     content: string;
     taskId: string | null;
     meta?: Record<string, unknown> | null;
@@ -3539,6 +3658,107 @@ export class DaemonDatabase {
     const progress = [...row.progress, entry];
     this.db.prepare("UPDATE group_board_tasks SET progress = ?, updated_at = ? WHERE id = ? AND status IN ('claimed','running')").run(JSON.stringify(progress), Date.now(), id);
     return this.getGroupBoardTask(id);
+  }
+
+  public setGroupBoardTaskPendingApproval(id: string, summary: string): GroupBoardTaskRow | undefined {
+    const row = this.getGroupBoardTask(id);
+    if (!row || ["completed", "cancelled", "failed"].includes(row.status)) return undefined;
+    const now = Date.now();
+    const progress = [...row.progress, { phase: "decision_gate", summary, timestamp: now }];
+    this.db
+      .prepare("UPDATE group_board_tasks SET status = 'pending_approval', progress = ?, updated_at = ? WHERE id = ?")
+      .run(JSON.stringify(progress), now, id);
+    return this.getGroupBoardTask(id);
+  }
+
+  public reviewGroupBoardTask(
+    id: string,
+    decision: "approved" | "revising",
+    note?: string | null
+  ): GroupBoardTaskRow | undefined {
+    const row = this.getGroupBoardTask(id);
+    if (!row) return undefined;
+    if (!["pending_approval", "submitted", "claimed", "running", "completed", "failed", "revising"].includes(row.status)) {
+      return undefined;
+    }
+    const now = Date.now();
+    const summary = decision === "approved"
+      ? (note?.trim() ? `审核通过：${note.trim()}` : "审核通过")
+      : (note?.trim() ? `退回修订：${note.trim()}` : "退回修订");
+    const progress = [...row.progress, { phase: decision === "approved" ? "approved" : "revising", summary, timestamp: now }];
+    const nextStatus = decision === "approved" ? "approved" : "revising";
+    this.db
+      .prepare("UPDATE group_board_tasks SET status = ?, progress = ?, updated_at = ? WHERE id = ?")
+      .run(nextStatus, JSON.stringify(progress), now, id);
+    return this.getGroupBoardTask(id);
+  }
+
+  // ---------- 群聊决策门（对标 Orca gate-create / gate-resolve） ----------
+
+  public createDecisionGate(input: {
+    id: string;
+    groupId: string;
+    taskId?: string | null;
+    boardTaskId?: string | null;
+    botId?: string | null;
+    question: string;
+    options: Array<{ key: string; label: string; description?: string }>;
+  }): DecisionGateRow {
+    const now = Date.now();
+    this.db
+      .prepare(
+        `INSERT INTO decision_gates (id, group_id, task_id, board_task_id, bot_id, question, options, status, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)`
+      )
+      .run(
+        input.id,
+        input.groupId,
+        input.taskId ?? null,
+        input.boardTaskId ?? null,
+        input.botId ?? null,
+        input.question,
+        JSON.stringify(input.options),
+        now
+      );
+    return this.getDecisionGate(input.id)!;
+  }
+
+  public getDecisionGate(id: string): DecisionGateRow | undefined {
+    const raw = this.db.prepare("SELECT * FROM decision_gates WHERE id = ?").get(id) as DecisionGateRaw | undefined;
+    return raw ? parseDecisionGate(raw) : undefined;
+  }
+
+  public listDecisionGates(groupId: string, limit = 100): DecisionGateRow[] {
+    const rows = this.db
+      .prepare("SELECT * FROM decision_gates WHERE group_id = ? ORDER BY created_at DESC LIMIT ?")
+      .all(groupId, limit) as DecisionGateRaw[];
+    return rows.map(parseDecisionGate);
+  }
+
+  public resolveDecisionGate(input: {
+    id: string;
+    status: "resolved" | "rejected" | "cancelled";
+    selectedOption?: string | null;
+    note?: string | null;
+    resolvedBy?: string;
+  }): DecisionGateRow | undefined {
+    const now = Date.now();
+    const changed = this.db
+      .prepare(
+        `UPDATE decision_gates
+         SET status = ?, selected_option = ?, note = ?, resolved_by = ?, resolved_at = ?
+         WHERE id = ? AND status = 'pending'`
+      )
+      .run(
+        input.status,
+        input.selectedOption ?? null,
+        input.note ?? null,
+        input.resolvedBy ?? "user",
+        now,
+        input.id
+      ).changes;
+    if (changed !== 1) return undefined;
+    return this.getDecisionGate(input.id);
   }
 
   /** 审批前只允许取消，运行结果仅能结算一次。 */
@@ -4323,7 +4543,8 @@ function memoryContentKey(content: string): string {
 
 // 旧表 expert_id 有 NOT NULL 约束。空串仅存在于 SQLite，业务层统一使用 null。
 const BOT_SELECT = `SELECT id, name, avatar, NULLIF(expert_id, '') AS expert_id, legacy_expert_id, persona,
-  preferred_model_id, reasoning_effort, directory, project_path, enabled, approval_mode, created_by, created_at, updated_at FROM bots`;
+  preferred_model_id, reasoning_effort, COALESCE(NULLIF(agent_runner, ''), 'builtin') AS agent_runner,
+  directory, project_path, enabled, approval_mode, created_by, created_at, updated_at FROM bots`;
 
 export interface BotRow {
   id: string;
@@ -4334,6 +4555,7 @@ export interface BotRow {
   persona: string;
   preferred_model_id: string | null;
   reasoning_effort?: ReasoningEffort;
+  agent_runner?: "builtin" | "codex" | "claude" | "gemini" | "kimi";
   directory: string;
   project_path: string | null;
   enabled: number;
@@ -4355,6 +4577,9 @@ export interface BotAutomationRow {
   isolation: "worktree" | "local";
   schedule: string | null;
   timezone: string;
+  run_at?: number | null;
+  precheck_command?: string | null;
+  precheck_timeout_sec?: number;
   next_run_at: number | null;
   last_run_at: number | null;
   last_run_status: BotRunStatus | null;
@@ -4402,6 +4627,7 @@ export interface GroupRow {
   name: string;
   project_path: string;
   isolation: "local" | "worktree";
+  group_soul?: string;
   created_at: number;
   updated_at: number;
 }
@@ -4411,11 +4637,66 @@ export interface GroupMessageRow {
   groupId: string;
   sender: "user" | "bot" | "system";
   botId: string | null;
-  kind: "text" | "progress" | "result" | "approval" | "board";
+  kind: "text" | "progress" | "result" | "approval" | "board" | "collab" | "gate";
   content: string;
   taskId: string | null;
   meta: Record<string, unknown> | null;
   createdAt: number;
+}
+
+interface DecisionGateRaw {
+  id: string;
+  group_id: string;
+  task_id: string | null;
+  board_task_id: string | null;
+  bot_id: string | null;
+  question: string;
+  options: string;
+  status: "pending" | "resolved" | "rejected" | "cancelled";
+  selected_option: string | null;
+  note: string | null;
+  resolved_by: string | null;
+  created_at: number;
+  resolved_at: number | null;
+}
+
+export interface DecisionGateRow {
+  id: string;
+  groupId: string;
+  taskId: string | null;
+  boardTaskId: string | null;
+  botId: string | null;
+  question: string;
+  options: Array<{ key: string; label: string; description?: string }>;
+  status: "pending" | "resolved" | "rejected" | "cancelled";
+  selectedOption: string | null;
+  note: string | null;
+  resolvedBy: string | null;
+  createdAt: number;
+  resolvedAt: number | null;
+}
+
+function parseDecisionGate(raw: DecisionGateRaw): DecisionGateRow {
+  let options: Array<{ key: string; label: string; description?: string }> = [];
+  try {
+    const parsed = JSON.parse(raw.options);
+    if (Array.isArray(parsed)) options = parsed;
+  } catch { /* ignore */ }
+  return {
+    id: raw.id,
+    groupId: raw.group_id,
+    taskId: raw.task_id,
+    boardTaskId: raw.board_task_id,
+    botId: raw.bot_id,
+    question: raw.question,
+    options,
+    status: raw.status,
+    selectedOption: raw.selected_option,
+    note: raw.note,
+    resolvedBy: raw.resolved_by,
+    createdAt: raw.created_at,
+    resolvedAt: raw.resolved_at
+  };
 }
 
 export interface WorkerRow {

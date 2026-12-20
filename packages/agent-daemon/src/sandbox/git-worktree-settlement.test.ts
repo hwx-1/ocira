@@ -172,3 +172,22 @@ it("batches ignore checks for a monorepo and links only ignored dependency direc
     link.mockRestore();
   }
 }, 30_000);
+
+it("commits draft changes manually without an attempt receipt and returns commitSha", () => {
+  const info = task("manual-commit");
+  fs.writeFileSync(path.join(info.worktreePath, "sub/file.txt"), "recovered draft\n");
+  const res = commitWorktreeChanges(info, "myagent(manual-commit): recover draft");
+  expect(res).toMatchObject({ hasChanges: true, changedFiles: 1 });
+  expect(res.commitSha).toMatch(/^[a-f0-9]{40}$/);
+  expect(res.commitSha).not.toBe(info.baseRef);
+  expect(head(info.worktreePath)).toBe(res.commitSha);
+}, 30_000);
+
+it("self-heals stale worktree metadata via prune when recreating a removed worktree", () => {
+  const stale = task("stale-meta");
+  fs.rmSync(stale.worktreePath, { recursive: true, force: true });
+  git(stale.repoRoot, "update-ref", "-d", `refs/heads/${stale.branch}`);
+  const recreated = createWorktree(stale.repoRoot, "stale-meta");
+  expect(fs.existsSync(recreated.worktreePath)).toBe(true);
+  expect(recreated.branch).toBe(stale.branch);
+}, 30_000);

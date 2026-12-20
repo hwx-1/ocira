@@ -26,6 +26,7 @@ import type {
   GroupBoardTaskView,
   GroupMemberStatus,
   GroupMessageView,
+  DecisionGateView,
   MailboxMessage,
   RunDetail,
   RunInfo,
@@ -102,6 +103,7 @@ export function useCollab(enabled: boolean) {
   const [groupTaskStreams, setGroupTaskStreams] = useState<Record<string, GroupTaskStreamItem>>({});
   const [statuses, setStatuses] = useState<Record<string, GroupMemberStatus[]>>({});
   const [boardTasks, setBoardTasks] = useState<Record<string, GroupBoardTaskView[]>>({});
+  const [gates, setGates] = useState<Record<string, DecisionGateView[]>>({});
   const [workers, setWorkers] = useState<WorkerInfo[]>([]);
   const [openWorkerId, setOpenWorkerId] = useState<string | null>(null);
   const [workerDetail, setWorkerDetail] = useState<WorkerDetail | null>(null);
@@ -270,7 +272,10 @@ export function useCollab(enabled: boolean) {
       }),
       daemonRpc.request<GroupBoardTaskView[]>("group.board.list", { groupId }).then((board) => {
         if (loadedRef.current.has(groupId)) setBoardTasks((prev) => ({ ...prev, [groupId]: board }));
-      })
+      }),
+      daemonRpc.request<{ groupId: string; gates: DecisionGateView[] }>("group.gate.list", { groupId }).then((res) => {
+        if (loadedRef.current.has(groupId)) setGates((prev) => ({ ...prev, [groupId]: res.gates }));
+      }).catch(() => undefined)
     ]);
   }, [refreshGroupMessages]);
 
@@ -720,6 +725,18 @@ export function useCollab(enabled: boolean) {
         });
         return;
       }
+      if (type === "group.gate.updated") {
+        const groupId = String(ev.groupId ?? "");
+        const gate = ev.gate as DecisionGateView;
+        setGates((prev) => {
+          const list = prev[groupId] ?? [];
+          const next = list.some((g) => g.id === gate.id)
+            ? list.map((g) => (g.id === gate.id ? gate : g))
+            : [gate, ...list];
+          return { ...prev, [groupId]: next };
+        });
+        return;
+      }
       if (type === "worker.created" || type === "worker.released") {
         void refreshWorkers().catch(() => undefined);
         const workerId = String(ev.workerId ?? "");
@@ -977,6 +994,57 @@ export function useCollab(enabled: boolean) {
     [refreshBoard]
   );
 
+  const reviewBoardTask = useCallback(
+    async (groupId: string, boardTaskId: string, decision: "approved" | "revising", note?: string) => {
+      const result = await daemonRpc.request<{ task: GroupBoardTaskView; wokenTaskId?: string | null }>(
+        "group.board.review",
+        { boardTaskId, decision, note }
+      );
+      await refreshBoard(groupId);
+      void refreshWorkers().catch(() => undefined);
+      return result;
+    },
+    [refreshBoard, refreshWorkers]
+  );
+
+  const saveGroupSoul = useCallback(
+    async (groupId: string, content: string) => {
+      await daemonRpc.request<{ groupId: string; content: string }>("group.soul.save", { groupId, content });
+      await refreshGroups();
+    },
+    [refreshGroups]
+  );
+
+  const resolveGroupGate = useCallback(
+    async (input: {
+      groupId: string;
+      gateId: string;
+      status: "resolved" | "rejected" | "cancelled";
+      selectedOption?: string;
+      note?: string;
+    }) => {
+      const result = await daemonRpc.request<{ gate: DecisionGateView; wokenTaskId?: string | null }>(
+        "group.gate.resolve",
+        {
+          gateId: input.gateId,
+          status: input.status,
+          selectedOption: input.selectedOption,
+          note: input.note
+        }
+      );
+      setGates((prev) => {
+        const list = prev[input.groupId] ?? [];
+        const next = list.some((g) => g.id === result.gate.id)
+          ? list.map((g) => (g.id === result.gate.id ? result.gate : g))
+          : [result.gate, ...list];
+        return { ...prev, [input.groupId]: next };
+      });
+      void refreshWorkers().catch(() => undefined);
+      return result;
+    },
+    [refreshWorkers]
+  );
+
   return {
     bots,
     botTemplates,
@@ -1012,6 +1080,7 @@ export function useCollab(enabled: boolean) {
     groupTaskStreams,
     statuses,
     boardTasks,
+    gates,
     workers,
     openWorkerId,
     workerDetail,
@@ -1051,7 +1120,10 @@ export function useCollab(enabled: boolean) {
     sendGroupMessage,
     createBoardTasks,
     cancelBoardTask,
-    deleteBoardTask
+    deleteBoardTask,
+    reviewBoardTask,
+    saveGroupSoul,
+    resolveGroupGate
   };
 }
 

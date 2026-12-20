@@ -5,6 +5,7 @@ import { ComputerApproval, ComputerUseMiniWindow, ComputerUseRecap, formatAction
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   AtSign,
+  BookText,
   Bot,
   Check,
   ChevronDown,
@@ -15,6 +16,7 @@ import {
   LayoutGrid,
   ListChecks,
   Loader2,
+  Mail,
   MessageSquare,
   Maximize2,
   Minimize2,
@@ -57,7 +59,9 @@ import { GeneratedAssetCards } from "./thread/GeneratedAssetCards";
 import { parseGeneratedAssets } from "../lib/generated-assets";
 import { ReplyProgressRow } from "./thread/ReplyProgressRow";
 import { GroupBotPrivateChat } from "./group/GroupBotPrivateChat";
+import { GroupGateCard } from "./group/GroupGateCard";
 import { GroupHandoffDialog } from "./group/GroupHandoffDialog";
+import { GroupSoulDialog } from "./group/GroupSoulDialog";
 import { GroupTeamOverview } from "./group/GroupTeamOverview";
 import { deriveTeamProgress } from "../lib/group-team-progress";
 import { ExecutionPermissions } from "./ExecutionPermissions";
@@ -65,7 +69,7 @@ import { GroupBatchSplit } from "./group/GroupBatchSplit";
 import { GroupDiscussionSplit } from "./group/GroupDiscussionSplit";
 import { GroupDispatchTargetBar } from "./group/GroupDispatchTargetBar";
 import { GroupPlanOptionsCard } from "./group/GroupPlanOptionsCard";
-import { buildPlanOptionPrompt, findLatestPendingPlanOptions } from "../lib/group-plan-options";
+import { buildPlanOptionPrompt, buildReplyDispatchPrompt, findLatestPendingPlanOptions } from "../lib/group-plan-options";
 import { BotSandboxDrawer } from "./BotSandboxDrawer";
 import { WorkerDrawer } from "./WorkerDrawer";
 import { RunsPanel } from "./RunsPanel";
@@ -312,6 +316,7 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
   const workspaceCloseRef = useRef<HTMLButtonElement>(null);
   const workspaceReturnFocus = useRef<HTMLElement | null>(null);
   const [handoff, setHandoff] = useState<{ groupId: string; initial?: GroupMessageView }>();
+  const [soulDialogOpen, setSoulDialogOpen] = useState(false);
   const [membersOpen, setMembersOpen] = useState(false);
   const [renaming, setRenaming] = useState(false);
   const [renameDraft, setRenameDraft] = useState("");
@@ -503,6 +508,7 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
 
   useEffect(() => {
     setHandoff(undefined);
+    setSoulDialogOpen(false);
     setReplyTo(null);
     setRenaming(false);
     setSendError(null);
@@ -626,7 +632,7 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
     setSendError(null);
     setSendNotice(null);
     try {
-      const prompt = buildPlanOptionPrompt(option, note, mode);
+      const prompt = buildPlanOptionPrompt(option, note, mode, pendingPlanOptions.messageId);
       const result = await collab.sendGroupMessage(activeId, prompt, {
         mode,
         replyToId: pendingPlanOptions.messageId,
@@ -660,7 +666,7 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
     try {
       const selected = pruneDispatchTargets(dispatchTargets, dispatchMembers);
       const targetBotIds = selected.length > 0 ? selected : [params.botId];
-      const prompt = `【按群聊方案直接派活】\n请基于以下讨论方案立即落地执行并验证：\n\n${params.content.trim().slice(0, 6000)}`;
+      const prompt = buildReplyDispatchPrompt(params.content, params.messageId);
       const result = await collab.sendGroupMessage(activeId, prompt, {
         mode: "task",
         replyToId: params.messageId,
@@ -782,6 +788,73 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
     const bot = m.botId ? botOf.get(m.botId) : undefined;
     const authorName = m.sender === "user" ? "我" : bot?.name ?? "系统";
     const metaReply = m.meta?.replyTo as { id?: number; author?: string; snippet?: string } | undefined;
+
+    if (m.kind === "collab") {
+      const collabKind = m.meta?.collabKind;
+      const fromBot = m.meta?.fromBotId ? botOf.get(m.meta.fromBotId) : bot;
+      const toBot = m.meta?.toBotId ? botOf.get(m.meta.toBotId) : undefined;
+      const badge =
+        collabKind === "mail_reply"
+          ? "协作回信"
+          : collabKind === "status"
+            ? "非打扰进展"
+            : m.meta?.mailType === "handoff"
+              ? "子任务转交"
+              : "同事提问";
+      return (
+        <div
+          key={m.id}
+          className="my-1 flex w-full items-start gap-2 rounded-xl border border-line/60 bg-subtle/40 px-3 py-2 text-[12px]"
+        >
+          <span className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-active text-fg-muted">
+            <Mail size={11} />
+          </span>
+          <div className="min-w-0 flex-1">
+            <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-fg-faint">
+              <span className="rounded-full bg-active px-1.5 py-px font-medium text-fg-muted">{badge}</span>
+              {fromBot && <span className="font-medium text-fg">{fromBot.name}</span>}
+              {toBot && (
+                <>
+                  <span>→</span>
+                  <span className="font-medium text-fg">{toBot.name}</span>
+                </>
+              )}
+              {typeof m.meta?.mailId === "number" && <span className="font-code">#{m.meta.mailId}</span>}
+              <span className="ml-auto">{relativeTime(m.createdAt)}</span>
+            </div>
+            <div className="mt-1 leading-[1.6] break-words whitespace-pre-wrap text-fg-muted">{m.content}</div>
+          </div>
+        </div>
+      );
+    }
+
+    if (m.kind === "gate" && typeof m.meta?.gateId === "string") {
+      const gateId = m.meta.gateId;
+      const groupGates = active ? collab.gates[active.id] ?? [] : [];
+      const liveGate = groupGates.find((g) => g.id === gateId);
+      const isReceiptDuplicate =
+        m.sender === "system" &&
+        messages.some((other) => other.id < m.id && other.kind === "gate" && other.meta?.gateId === gateId);
+      if (isReceiptDuplicate) return null;
+      return (
+        <GroupGateCard
+          key={m.id}
+          gateId={gateId}
+          question={m.meta.gateQuestion || m.content.replace(/^【决策门】/, "")}
+          options={Array.isArray(m.meta.gateOptions) ? m.meta.gateOptions : []}
+          liveGate={liveGate}
+          fallbackStatus={m.meta.gateStatus}
+          fallbackSelected={m.meta.selectedOption}
+          fallbackNote={m.meta.gateNote}
+          authorName={bot?.name}
+          disabled={disabled}
+          onResolve={async (input) => {
+            if (!active) return;
+            await collab.resolveGroupGate({ groupId: active.id, ...input });
+          }}
+        />
+      );
+    }
 
     if (m.kind === "text" && m.sender === "user") {
       const msgMode = m.meta?.mode === "chat" ? "chat" : m.meta?.mode === "task" ? "task" : m.meta?.mode === "board" ? "board" : null;
@@ -1314,6 +1387,30 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
                   </button>
                 </div>
 
+                <button
+                  type="button"
+                  className={`${ICON_BTN} relative`}
+                  aria-label="群规范 (GROUP_SOUL.md)"
+                  title="编辑群级共享规范（GROUP_SOUL.md），对群内全部 Bot 生效"
+                  disabled={disabled}
+                  onClick={() => setSoulDialogOpen(true)}
+                >
+                  <BookText size={15} />
+                  {Boolean(active.groupSoul?.trim()) && (
+                    <span className="absolute top-1 right-1 h-1.5 w-1.5 rounded-full bg-accent" aria-hidden />
+                  )}
+                </button>
+                {soulDialogOpen && (
+                  <GroupSoulDialog
+                    key={active.id}
+                    groupId={active.id}
+                    groupName={active.name}
+                    initialContent={active.groupSoul ?? ""}
+                    onSave={collab.saveGroupSoul}
+                    onClose={() => setSoulDialogOpen(false)}
+                  />
+                )}
+
                 <button type="button" className={ICON_BTN} aria-label="群交接" title="群交接" disabled={disabled}
                   onClick={() => setHandoff({ groupId: active.id })}><FileText size={15} /></button>
                 {handoff?.groupId === active.id && <GroupHandoffDialog key={active.id} groupId={active.id} bots={botOf}
@@ -1443,6 +1540,9 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
                   }}
                   onDelete={async (boardTaskId) => {
                     await collab.deleteBoardTask(active.id, boardTaskId);
+                  }}
+                  onReview={async (boardTaskId, decision, note) => {
+                    await collab.reviewBoardTask(active.id, boardTaskId, decision, note);
                   }}
                   dockOpen={dockOpen}
                   onDispatch={async () => {

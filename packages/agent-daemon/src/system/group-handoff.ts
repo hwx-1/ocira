@@ -6,6 +6,7 @@ import {
 } from "@myagent/protocol-sdk";
 import { daemonDb, type GroupMessageRow, type TaskRow } from "../db/sqlite.js";
 import { describeProjectWorkspace } from "./bot-store.js";
+import { formatGroupSoulPrompt } from "./group-soul.js";
 import { assertNoSecretInMemory, sensitiveMemoryReason } from "./memory-privacy.js";
 
 const beforeEnd = Number.MAX_SAFE_INTEGER;
@@ -180,7 +181,8 @@ export function taskGroupHandoff(task: TaskRow | undefined, before?: number) {
   });
   const peers = daemonDb.db.prepare(`SELECT b.id, b.name FROM group_members m JOIN bots b ON b.id=m.bot_id
     WHERE m.group_id=? AND m.bot_id<>? ORDER BY m.added_at, m.rowid LIMIT 32`).all(group.id, task.botId);
-  return { core: snapshot.core, details: [
+  const groupSoulBlock = formatGroupSoulPrompt(group.group_soul);
+  return { core: [groupSoulBlock, snapshot.core].filter(Boolean).join("\n\n"), details: [
     ...snapshot.details,
     ...(peers.length ? ["本群其他成员（仅供分工参考）：" + data(peers)] : []),
     ...groupReferenceDetails(group.id, group.project_path, before),

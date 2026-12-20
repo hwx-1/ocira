@@ -1,0 +1,160 @@
+/**
+ * 单 Bot 专属 MCP 服务器配置存储（对标 Orca `orca bot tools add/rm/list`）。
+ *
+ * 保存在每个 Bot 独立目录的 `mcp.json`（`~/.myagent/bots/<safeId>/mcp.json`），
+ * 与全局 MCP 配置解耦，支持按 Bot 独立启用/停用与增删，且严格禁止在配置中明文保存密钥。
+ */
+import { randomUUID } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import type { BotMcpServerConfig, SaveBotMcpServerInput } from "@myagent/protocol-sdk";
+import type { BotRow } from "../db/sqlite.js";
+import { assertNoSecretInMemory } from "./memory-privacy.js";
+import { resolveBotDirectory } from "./bot-store.js";
+
+export const MAX_MCP_SERVERS_PER_BOT = 16;
+
+function mcpFilePath(bot: Pick<BotRow, "id" | "directory">): string {
+  const dir = resolveBotDirectory(bot);
+  const file = path.resolve(dir, "mcp.json");
+  if (path.dirname(file) !== dir) throw new Error("非法 Bot MCP 路径");
+  try {
+    const stat = fs.lstatSync(file);
+    if (stat.isSymbolicLink() || !stat.isFile()) throw new Error("Bot MCP 配置不能是符号链接");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+  }
+  return file;
+}
+
+function readRawList(file: string): BotMcpServerConfig[] {
+  if (!fs.existsSync(file)) return [];
+  try {
+    const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (item): item is BotMcpServerConfig =>
+        Boolean(item && typeof item === "object" && typeof (item as BotMcpServerConfig).id === "string")
+    );
+  } catch {
+    return [];
+  }
+}
+
+function atomicWriteJson(file: string, data: unknown): void {
+  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n", { encoding: "utf8", mode: 0o600, flag: "wx" });
+    fs.renameSync(tmp, file);
+  } finally {
+    if (fs.existsSync(tmp)) {
+      try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+    }
+  }
+}
+
+function validateServerInput(input: SaveBotMcpServerInput): {
+  name: string;
+  transport: "stdio" | "http";
+  command: string | null;
+  args: string[];
+  url: string | null;
+  enabled: boolean;
+  description: string;
+} {
+  const name = String(input.name ?? "").trim().slice(0, 64);
+  if (!name) throw new Error("MCP 服务器名称不能为空");
+  const transport = input.transport === "http" ? "http" : "stdio";
+  const description = String(input.description ?? "").trim().slice(0, 240);
+  const enabled = input.enabled !== false;
+
+  if (transport === "http") {
+    const rawUrl = String(input.url ?? "").trim();
+    if (!rawUrl) throw new Error("HTTP MCP 服务器必须填写有效 URL");
+    let parsed: URL;
+    try {
+      parsed = new URL(rawUrl);
+    } catch {
+      throw new Error("MCP URL 格式无效");
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      throw new Error("MCP URL 仅支持 http:// 或 https:// 协议");
+    }
+    if (parsed.username || parsed.password) {
+      throw new Error("请勿在 MCP URL 中嵌入账号或密码");
+    }
+    assertNoSecretInMemory(`${rawUrl}\n${description}`);
+    return { name, transport, command: null, args: [], url: rawUrl, enabled, description };
+  }
+
+  const command = String(input.command ?? "").trim();
+  if (!command || /[\0\r\n]/.test(command)) {
+    throw new Error("stdio MCP 服务器必须填写有效可执行命令");
+  }
+  const args = Array.isArray(input.args)
+    ? input.args.map((a) => String(a ?? "").trim()).filter(Boolean).slice(0, 32)
+    : [];
+  assertNoSecretInMemory(`${command}\n${args.join(" ")}\n${description}`);
+  return { name, transport, command, args, url: null, enabled, description };
+}
+
+export function listBotMcpServers(bot: Pick<BotRow, "id" | "directory">): BotMcpServerConfig[] {
+  return readRawList(mcpFilePath(bot));
+}
+
+export function saveBotMcpServer(
+  bot: Pick<BotRow, "id" | "directory">,
+  input: SaveBotMcpServerInput
+): BotMcpServerConfig {
+  const file = mcpFilePath(bot);
+  const list = readRawList(file);
+  const validated = validateServerInput(input);
+  const now = Date.now();
+  const existingIdx = input.id
+    ? list.findIndex((item) => item.id === input.id)
+    : list.findIndex((item) => item.name.toLowerCase() === validated.name.toLowerCase());
+
+  if (existingIdx === -1 && list.length >= MAX_MCP_SERVERS_PER_BOT) {
+    throw new Error(`单个 Bot 最多配置 ${MAX_MCP_SERVERS_PER_BOT} 个专属 MCP 工具`);
+  }
+
+  const record: BotMcpServerConfig =
+    existingIdx >= 0
+      ? {
+          ...list[existingIdx],
+          ...validated,
+          updatedAt: now
+        }
+      : {
+          id: `bmcp_${randomUUID().slice(0, 8)}`,
+          ...validated,
+          createdAt: now,
+          updatedAt: now
+        };
+
+  const next = existingIdx >= 0
+    ? list.map((item, idx) => (idx === existingIdx ? record : item))
+    : [...list, record];
+  atomicWriteJson(file, next);
+  return record;
+}
+
+export function deleteBotMcpServer(bot: Pick<BotRow, "id" | "directory">, id: string): boolean {
+  const file = mcpFilePath(bot);
+  const list = readRawList(file);
+  const next = list.filter((item) => item.id !== id);
+  if (next.length === list.length) return false;
+  atomicWriteJson(file, next);
+  return true;
+}
+
+/** 供 Bot 系统提示词感知其专属已启用 MCP 工具清单（只读摘要）。 */
+export function formatBotMcpPrompt(bot: Pick<BotRow, "id" | "directory">): string {
+  const enabled = listBotMcpServers(bot).filter((item) => item.enabled);
+  if (enabled.length === 0) return "";
+  const lines = enabled.map((item) => {
+    const target = item.transport === "http" ? item.url : [item.command, ...(item.args ?? [])].filter(Boolean).join(" ");
+    return `- **${item.name}** (${item.transport}): ${item.description || target}`;
+  });
+  return `【Bot 专属 MCP 工具（mcp.json）】\n${lines.join("\n")}`;
+}

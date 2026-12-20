@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import { BookOpen, Brain, Check, ChevronDown, ChevronRight, Clock3, FileText, Loader2, Zap } from "lucide-react";
+import { BookOpen, Bot, Brain, Check, ChevronDown, ChevronRight, Clock3, FileText, Link2, Loader2, Zap } from "lucide-react";
 import type { BotChatActionProposal } from "@myagent/protocol-sdk";
 import { daemonRpc } from "../lib/daemon-rpc";
 import { useI18n } from "../lib/i18n";
@@ -26,6 +26,10 @@ function SingleBotActionCard({ botId, proposal }: { botId: string; proposal: Bot
   const [status, setStatus] = useState<"idle" | "applying" | "applied">("idle");
   const [error, setError] = useState<string | null>(null);
   const [expanded, setExpanded] = useState(false);
+  const [connectorCredential, setConnectorCredential] = useState("");
+  const [connectorTarget, setConnectorTarget] = useState(
+    proposal.type === "offer_connector" ? (proposal.channelOrRepo ?? "") : ""
+  );
 
   const meta = (() => {
     switch (proposal.type) {
@@ -75,10 +79,35 @@ function SingleBotActionCard({ botId, proposal }: { botId: string; proposal: Bot
           title: proposal.title || (isEn ? `Create automation: ${proposal.name}` : `新建自动化：${proposal.name}`),
           subtitle:
             proposal.summary ||
-            `${proposal.triggerType}${proposal.schedule ? ` · ${proposal.schedule}` : ""} · ${proposal.isolation ?? "worktree"}`,
+            `${proposal.triggerType}${proposal.schedule ? ` · ${proposal.schedule}` : ""}${proposal.precheckCommand ? " · precheck" : ""} · ${proposal.isolation ?? "worktree"}`,
           cta: isEn ? "Create automation" : "创建自动化",
           preview: proposal.prompt
         };
+      case "propose_bot":
+        return {
+          icon: <Bot size={13} className="text-blue" />,
+          title: proposal.title || (isEn ? `Create Bot: ${proposal.name}` : `新建专属 Bot：${proposal.name}`),
+          subtitle: proposal.summary || proposal.purpose,
+          cta: isEn ? "Create Bot" : "同意并创建 Bot",
+          preview: proposal.persona || proposal.purpose
+        };
+      case "offer_connector": {
+        const providerLabel =
+          proposal.provider === "github"
+            ? "GitHub"
+            : proposal.provider === "slack"
+              ? "Slack"
+              : proposal.provider === "feishu"
+                ? "飞书"
+                : "Linear";
+        return {
+          icon: <Link2 size={13} className="text-green" />,
+          title: proposal.title || (isEn ? `Connect ${providerLabel}` : `接入外部连接器：${providerLabel}`),
+          subtitle: proposal.summary || proposal.reason || (isEn ? "Authorize this Bot to connect externally" : "为该 Bot 配置双向事件与原帖回写能力"),
+          cta: isEn ? "Connect" : "连接并保存",
+          preview: ""
+        };
+      }
     }
   })();
 
@@ -114,10 +143,45 @@ function SingleBotActionCard({ botId, proposal }: { botId: string; proposal: Bot
             prompt: proposal.prompt,
             triggerType: proposal.triggerType,
             schedule: proposal.schedule ?? undefined,
+            runAt: proposal.runAt ?? undefined,
+            precheckCommand: proposal.precheckCommand ?? undefined,
+            precheckTimeoutSec: proposal.precheckTimeoutSec,
             isolation: proposal.isolation ?? "worktree",
             enabled: proposal.enabled !== false
           });
           break;
+        case "propose_bot": {
+          const created = await daemonRpc.request<{ id?: string }>("bot.create", {
+            name: proposal.name,
+            avatar: proposal.avatar,
+            persona: proposal.persona || proposal.purpose,
+            watches: proposal.purpose,
+            templateId: proposal.templateId ?? undefined,
+            preferredModelId: proposal.preferredModelId ?? undefined
+          });
+          if (proposal.addToGroupId && created?.id) {
+            await daemonRpc.request("group.addMember", {
+              groupId: proposal.addToGroupId,
+              botId: created.id
+            });
+          }
+          break;
+        }
+        case "offer_connector": {
+          const cred = connectorCredential.trim();
+          if (!cred) throw new Error(proposal.provider === "feishu" ? "请先填写飞书 Webhook URL" : "请先填写访问 Token / Webhook URL");
+          const isUrl = /^https?:\/\//i.test(cred);
+          await daemonRpc.request("bot.connectors.save", {
+            botId,
+            provider: proposal.provider,
+            workspace: proposal.workspace,
+            channelOrRepo: connectorTarget.trim() || undefined,
+            ...(isUrl ? { webhookUrl: cred } : { token: cred }),
+            replyMode: "thread",
+            enabled: true
+          });
+          break;
+        }
       }
       setStatus("applied");
     } catch (err) {
@@ -161,6 +225,32 @@ function SingleBotActionCard({ botId, proposal }: { botId: string; proposal: Bot
           <span>{status === "applied" ? (isEn ? "Applied" : "已应用") : meta.cta}</span>
         </button>
       </div>
+      {proposal.type === "offer_connector" && status !== "applied" && (
+        <div className="flex flex-wrap items-center gap-1.5 px-3 pb-2.5">
+          <input
+            type="password"
+            className="oc-field min-w-[160px] flex-1 rounded-lg px-2 py-1 text-[11.5px] text-fg"
+            placeholder={
+              proposal.provider === "feishu"
+                ? "飞书机器人 Webhook URL (https://open.feishu.cn/...)"
+                : proposal.provider === "github"
+                  ? "GitHub Token (ghp_...)"
+                  : proposal.provider === "slack"
+                    ? "Slack Bot Token (xoxb-...) 或 Webhook URL"
+                    : "Linear API Key (lin_api_...)"
+            }
+            value={connectorCredential}
+            onChange={(e) => setConnectorCredential(e.target.value)}
+          />
+          <input
+            type="text"
+            className="oc-field w-[140px] rounded-lg px-2 py-1 font-code text-[11px] text-fg"
+            placeholder={proposal.provider === "github" ? "owner/repo" : "频道 / 团队"}
+            value={connectorTarget}
+            onChange={(e) => setConnectorTarget(e.target.value)}
+          />
+        </div>
+      )}
       {expanded && meta.preview && (
         <pre className="max-h-48 overflow-auto px-3 pt-1 pb-2.5 font-code text-[11px] leading-relaxed whitespace-pre-wrap text-fg-muted">
           {meta.preview}

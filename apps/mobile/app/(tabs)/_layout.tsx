@@ -1,5 +1,5 @@
 import { Tabs } from "expo-router/js-tabs";
-import { ListChecks, MessageCircle, Settings2 } from "lucide-react-native";
+import { ListChecks, MessageCircle, Settings2, Users } from "lucide-react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useRemote } from "@/state/remote";
 import { useTheme } from "@/theme/ThemeProvider";
@@ -52,6 +52,10 @@ export default function TabsLayout() {
         title: "任务",
         tabBarIcon: ({ focused }) => <TabIcon icon={ListChecks} focused={focused} />,
         tabBarBadge: approvals.length > 99 ? "99+" : approvals.length || undefined
+      }} />
+      <Tabs.Screen name="groups" options={{
+        title: "群聊",
+        tabBarIcon: ({ focused }) => <TabIcon icon={Users} focused={focused} />
       }} />
       {/* Retain terminal deep links and return navigation without a top-level tab. */}
       <Tabs.Screen name="terminals" options={{ href: null }} />
