@@ -661,7 +661,24 @@ export function useCollab(enabled: boolean) {
       }
       if (type === "group.message") {
         const groupId = String(ev.groupId ?? "");
-        acceptMessage(groupId, ev.message as GroupMessageView | undefined);
+        const msg = ev.message as GroupMessageView | undefined;
+        acceptMessage(groupId, msg);
+        // 兜底同步：结果消息落群时，若对应成员状态仍停留在 running/queued，立即收敛为终态，避免底部「正在处理请求…」残留。
+        if (msg && msg.kind === "result" && msg.botId && msg.taskId) {
+          const terminal = typeof msg.meta?.status === "string" ? (msg.meta.status as GroupMemberStatus["status"]) : "completed";
+          const now = Date.now();
+          setStatuses((prev) => {
+            const list = prev[groupId];
+            if (!list) return prev;
+            const cur = list.find((s) => s.botId === msg.botId);
+            if (!cur || cur.taskId !== msg.taskId) return prev;
+            if (cur.status !== "running" && cur.status !== "queued" && cur.status !== "awaiting_approval") return prev;
+            return {
+              ...prev,
+              [groupId]: list.map((s) => (s.botId === msg.botId ? { ...s, status: terminal, updatedAt: now } : s))
+            };
+          });
+        }
         return;
       }
       if (type === "group.member_status") {
@@ -672,11 +689,19 @@ export function useCollab(enabled: boolean) {
           if (!loadedRef.current.has(groupId) || !botId) return prev;
           const list = prev[groupId] ?? [];
           const taskId = typeof ev.taskId === "string" ? ev.taskId : null;
+          const status = ev.status as GroupMemberStatus["status"];
           const current = list.find((member) => member.botId === botId);
-          // Text-only discussion reports no task ID. It must not overwrite an independent
-          // job's status; discussion frames maintain the speaking indicator separately.
-          if (!taskId && current?.taskId) return prev;
-          const next: GroupMemberStatus = { botId, taskId, status: ev.status as GroupMemberStatus["status"], updatedAt: now };
+          // 仅讨论帧（无 taskId 且非终态）不覆盖正在执行的独立任务状态；
+          // 终态通知（completed/failed/cancelled/interrupted）必须能收敛旧状态，避免卡死在「正在处理请求…」。
+          const currentActive = current && (current.status === "running" || current.status === "queued" || current.status === "awaiting_approval");
+          const incomingTerminal = status === "completed" || status === "failed" || status === "cancelled" || status === "interrupted";
+          if (!taskId && current?.taskId && currentActive && !incomingTerminal) return prev;
+          const next: GroupMemberStatus = {
+            botId,
+            taskId: taskId ?? (incomingTerminal ? current?.taskId ?? null : null),
+            status,
+            updatedAt: now
+          };
           return { ...prev, [groupId]: list.some((s) => s.botId === botId)
             ? list.map((s) => (s.botId === botId ? next : s)) : [...list, next] };
         });

@@ -76,7 +76,7 @@ function persistGroup(task: TaskRow, status: TaskOutcome, error: string | undefi
   const content = waiting ? latest || labels[status] : detail ? labels[status] + "：" + detail.split("\n")[0].slice(0, 160) : labels[status];
   const message = db.appendGroupMessage({ groupId, sender: "bot", botId, taskId, kind: waiting ? "progress" : "result",
     content, meta: { status, ...(result && { result }), ...(detail && { error: detail }) } });
-  notifications.push({ type: "group.member_status", groupId, botId, status }, { type: "group.message", groupId, message });
+  notifications.push({ type: "group.member_status", groupId, botId, taskId, status }, { type: "group.message", groupId, message });
   if (!board) return;
   if (waiting) return db.resetGroupBoardSubmission(taskId);
   const settled = db.finishGroupBoardTask(board.id, status === "interrupted" ? "failed" : status, result ?? null,

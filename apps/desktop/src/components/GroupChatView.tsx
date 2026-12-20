@@ -408,10 +408,19 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
   const runningBots = useMemo(
     () =>
       statuses
-        .filter((s) => s.status === "running" || s.status === "queued")
+        .filter((s) => {
+          if (s.status !== "running" && s.status !== "queued") return false;
+          if (s.taskId) {
+            const worker = groupWorkers.find((w) => w.taskId === s.taskId);
+            if (worker && (worker.state === "completed" || worker.state === "failed" || worker.state === "cancelled" || worker.state === "released")) {
+              return false;
+            }
+          }
+          return true;
+        })
         .map((s) => botOf.get(s.botId))
         .filter((b): b is BotInfo => Boolean(b)),
-    [statuses, botOf]
+    [statuses, groupWorkers, botOf]
   );
 
   const activeWorkers = useMemo(
