@@ -13,7 +13,7 @@
 | worker 终态后待认领角标递减，任务仍留在板上 | 通过 | `group-board-state.test.ts` 与 `GroupBoardPanel.test.tsx`（`让 Bot 认领并开工（N 条待认领）`） |
 | 「新建任务」手动入口保留为兜底 | 通过 | `GroupBoardPanel.test.tsx`：空态单按钮、有任务时仍存在 `aria-label="新建任务"` |
 | 标题与执行指令按纯文本渲染 | 通过 | `GroupBoardPanel.test.tsx`：`<script>` / `<img onerror>` 被转义，仅用文本节点渲染 |
-| 自动派发 / 手动 @bot 派发的任务落在任务板 | **前端就绪，端到端未通过** | 见下方阻塞 |
+| 自动派发 / 手动 @bot 派发的任务落在任务板 | 已落地并通过单测（端到端点击未做） | daemon 侧 `publishBoardTaskForDispatch`，见下方 |
 
 ## 验证命令
 
@@ -22,8 +22,14 @@ pnpm --filter @myagent/desktop typecheck   # 通过
 pnpm --filter @myagent/desktop test        # 98 文件 / 528 用例全绿
 ```
 
-## 阻塞（不在前端范围）
+## 阻塞项（已由 daemon 侧补上）
 
-基线 `430f307` 上，写入 `group_board_tasks` 的入口只有两处：RPC `group.board.create`（`ws-server.ts:4665`）与 Bot 工具发布。
-`maybeAutoDispatchFromDiscussion`（`ws-server.ts:7748`）与 `group.send`（`mode=task`）仍只创建 task + worker，不写任务板行、不发 `group.board.updated`。
-因此「打开群后任务板可见自动派发的任务」在当前基线上无法端到端通过；前端侧只要有 `group.board.list` / `group.board.updated` 数据即可正确展示，待 daemon 侧补上落板写入后即可复验。
+基线 `430f307` 上，写入 `group_board_tasks` 的入口只有两处：RPC `group.board.create`（`ws-server.ts:4665`）与 Bot 工具发布，
+`maybeAutoDispatchFromDiscussion` 与 `group.send`（`mode=task`）只创建 task + worker。本轮已在 daemon 侧补齐：
+
+- `db/sqlite.ts`：`createDispatchedBoardTask()` 直接写入 `claimed` + `claimed_by_bot_id` + `task_id` 的任务板行，同 `taskId` 幂等。
+- `system/group-board.ts`：`publishBoardTaskForDispatch()`（校验成员归属与启用状态、标题 120 / 指令 8000 截断、返回 `created`）。
+- `transport/ws-server.ts`：自动派活（`publisher` = 目标 botId）与手动 `@bot` 派活（`publisher` = `user`）两处落板并广播 `group.board.updated`，均包 try/catch，写板失败不影响派发与冷却状态。
+- 终态回写复用 `task-outcomes.ts` 的 `boardFor()`：落板形态正是 `claimed` + 命中 `task_id`，worker 结束即回写 `completed` / `failed` 并广播。
+
+验证：`pnpm --filter @myagent/daemon typecheck` 通过；`pnpm exec vitest run --dir src` 1068 通过 / 10 失败，10 条失败在基线 `40b588d` 上同样失败（`rpc-contract`、`editor-migration`、`bot-store`、`delegated-steer-stdio`、`discussion-auto-dispatch`），非本轮回归；新增用例 `system/group-board.test.ts` 4 例与 `transport/group-completion.test.ts` 2 例全绿。

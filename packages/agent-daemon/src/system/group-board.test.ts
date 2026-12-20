@@ -219,3 +219,66 @@ describe("任务板前置依赖", () => {
     expect(db.claimNextGroupBoardTask(group, "server", "back_task")?.id).toBe("back");
   });
 });
+
+describe("派活落板：publishBoardTaskForDispatch", () => {
+  const DISPATCH_GROUP = "grp_dispatch";
+
+  function dispatchGroup(groupId: string) {
+    db.createGroup({ id: groupId, name: "派活群", projectPath: tempRoot, isolation: "local" });
+    for (const id of ["bot_dispatch", "bot_outsider"]) {
+      if (!db.getBot(id)) {
+        db.createBot({ id, name: id, avatar: "", persona: "p", preferredModelId: null, directory: tempRoot });
+      }
+    }
+    db.addGroupMember(groupId, "bot_dispatch");
+    return groupId;
+  }
+
+  it("自动派活落板为 claimed，并绑定 task_id 与 claimed_by_bot_id", () => {
+    const groupId = dispatchGroup(DISPATCH_GROUP);
+    const published = board.publishBoardTaskForDispatch({
+      groupId, botId: "bot_dispatch", botName: "Dispatch", taskId: "task_dispatch_1",
+      publisher: "bot_dispatch", title: "  补齐\n鉴权  单测 ", instruction: "为鉴权中间件补单测"
+    });
+    expect(published?.created).toBe(true);
+    expect(published?.task).toMatchObject({
+      groupId, status: "claimed", taskId: "task_dispatch_1", claimedByBotId: "bot_dispatch",
+      publisher: "bot_dispatch", title: "补齐 鉴权 单测", instruction: "为鉴权中间件补单测"
+    });
+    expect(db.findGroupBoardTaskByTaskId("task_dispatch_1")?.id).toBe(published!.task.id);
+  });
+
+  it("同一 taskId 二次调用不重复落库", () => {
+    const groupId = dispatchGroup("grp_dispatch_idem");
+    const input = {
+      groupId, botId: "bot_dispatch", botName: "Dispatch", taskId: "task_dispatch_2",
+      publisher: "user", title: "手动派活", instruction: "修复登录页对比度"
+    };
+    const first = board.publishBoardTaskForDispatch(input);
+    const second = board.publishBoardTaskForDispatch(input);
+    expect(first?.created).toBe(true);
+    expect(second).toMatchObject({ created: false });
+    expect(second?.task.id).toBe(first!.task.id);
+    expect(db.listGroupBoardTasks(groupId)).toHaveLength(1);
+  });
+
+  it("非群成员的 Bot 拒绝落板且不写库", () => {
+    const groupId = dispatchGroup("grp_dispatch_outsider");
+    expect(board.publishBoardTaskForDispatch({
+      groupId, botId: "bot_outsider", botName: "Outsider", taskId: "task_dispatch_3",
+      publisher: "user", title: "越权派活", instruction: "不应落库"
+    })).toBeUndefined();
+    expect(db.listGroupBoardTasks(groupId)).toEqual([]);
+    expect(db.findGroupBoardTaskByTaskId("task_dispatch_3")).toBeUndefined();
+  });
+
+  it("instruction 超过 8000 字与 title 超过 120 字都被截断", () => {
+    const groupId = dispatchGroup("grp_dispatch_clip");
+    const published = board.publishBoardTaskForDispatch({
+      groupId, botId: "bot_dispatch", botName: "Dispatch", taskId: "task_dispatch_4",
+      publisher: "bot_dispatch", title: "标".repeat(200), instruction: "X".repeat(9000)
+    });
+    expect(published?.task.instruction).toBe(`${"X".repeat(8000)}\n…（内容已截断）`);
+    expect(published?.task.title).toBe(`${"标".repeat(120)}\n…（内容已截断）`);
+  });
+});

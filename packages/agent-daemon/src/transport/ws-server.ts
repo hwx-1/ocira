@@ -201,7 +201,7 @@ import { deleteBotMcpServer, listBotMcpServers, saveBotMcpServer } from "../syst
 import { deleteBotConnector, listBotConnectors, saveBotConnector, sendConnectorReply } from "../system/bot-connectors.js";
 import { listRemoteHosts, registerRemoteHost, removeRemoteHost, resolveWorkPlacement } from "../system/remote-hosts.js";
 import { clampPrecheckTimeoutSec } from "../system/bot-precheck.js";
-import { GROUP_BOARD_PROMPT_MARK, buildGroupBoardPrompt, createGroupBoardTools } from "../system/group-board.js";
+import { GROUP_BOARD_PROMPT_MARK, buildGroupBoardPrompt, createGroupBoardTools, publishBoardTaskForDispatch } from "../system/group-board.js";
 import { createGroupCollabTools, decisionGateView } from "../system/group-collab-tools.js";
 import { formatGroupSoulPrompt, normalizeGroupSoul } from "../system/group-soul.js";
 import { WorkerCircuitBreaker } from "../system/worker-circuit-breaker.js";
@@ -4877,6 +4877,22 @@ export class DaemonControlHub {
                 quoteBlock: replyTarget && replySnippet ? `【用户引用了 ${replyAuthor} 的消息】\n${replySnippet}` : ""
               });
               const activeDispatches = dispatches.filter((d) => Boolean(d.taskId));
+              for (const d of activeDispatches) {
+                try {
+                  const published = publishBoardTaskForDispatch({
+                    groupId,
+                    botId: d.botId,
+                    botName: d.botName,
+                    taskId: d.taskId,
+                    publisher: "user",
+                    title: content.replace(/\s+/g, " ").trim().slice(0, 120),
+                    instruction: content
+                  });
+                  if (published?.created) this.emitBoardUpdated(published.task);
+                } catch (err) {
+                  console.warn(`[Daemon] 手动派活写任务板失败：${d.taskId}`, err);
+                }
+              }
               if (dispatches.length > 0) {
                 const batchMsg = daemonDb.appendGroupMessage({
                   groupId,
@@ -7824,6 +7840,23 @@ export class DaemonControlHub {
         auto: true
       });
       dispatches.push(...batch);
+      for (const d of batch) {
+        if (!d.taskId) continue;
+        try {
+          const published = publishBoardTaskForDispatch({
+            groupId: params.groupId,
+            botId: d.botId,
+            botName: d.botName,
+            taskId: d.taskId,
+            publisher: d.botId,
+            title: item.plan.goal,
+            instruction: item.instruction
+          });
+          if (published?.created) this.emitBoardUpdated(published.task);
+        } catch (err) {
+          console.warn(`[Daemon] 自动派活写任务板失败：${d.taskId}`, err);
+        }
+      }
       if (batch.some((d) => Boolean(d.taskId))) {
         launchedGoals.push(item.plan.goal);
         prompts.push(`${item.botName}：${item.plan.goal}`);

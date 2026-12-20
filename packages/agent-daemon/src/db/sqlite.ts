@@ -3486,6 +3486,26 @@ export class DaemonDatabase {
     })();
   }
 
+  /** 派活桥接：task/worker 已创建后直接落一条已认领的任务板记录（同 taskId 幂等）。 */
+  public createDispatchedBoardTask(row: {
+    id: string; groupId: string; title: string; instruction: string;
+    publisher: string; botId: string; taskId: string;
+  }): GroupBoardTaskRow {
+    return this.db.transaction(() => {
+      const existing = this.findGroupBoardTaskByTaskId(row.taskId);
+      if (existing) return existing;
+      if (!this.listGroupMembers(row.groupId).includes(row.botId) || !this.getBot(row.botId)?.enabled) {
+        throw new Error("指定成员不在本群或已停用");
+      }
+      const now = Date.now();
+      this.db.prepare(`INSERT INTO group_board_tasks
+        (id, group_id, title, instruction, publisher, status, claimed_by_bot_id, task_id, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, 'claimed', ?, ?, ?, ?)`)
+        .run(row.id, row.groupId, row.title, row.instruction, row.publisher, row.botId, row.taskId, now, now);
+      return this.getGroupBoardTask(row.id)!;
+    })();
+  }
+
   /** Publish a model's proposed output without treating it as a worker receipt.
    * Worktree commit, cancellation, approval or validation can still fail. */
   public submitGroupBoardOutput(id: string, taskId: string, output: string, error: string | null = null) {

@@ -34,6 +34,34 @@ function clip(text: string, max: number): string {
   return text.length > max ? `${text.slice(0, max)}\n…（内容已截断）` : text;
 }
 
+/**
+ * 派活落板：群内派发（自动派活 / 手动 @bot 派活）已创建 task+worker 后，
+ * 同步写一条已认领的任务板条目，让任务板与派活记录对齐。
+ * 不走 createGroupBoardTask（落不成 claimed/task_id，会被自动派发反复重派），
+ * 也不落 boardAction:"published" 的群消息（会自触发自动派发）。
+ */
+export function publishBoardTaskForDispatch(input: {
+  groupId: string; botId: string; botName: string;
+  taskId: string; publisher: string; title: string; instruction: string;
+}): { task: GroupBoardTaskRow; created: boolean } | undefined {
+  if (!daemonDb.listGroupMembers(input.groupId).includes(input.botId) || !daemonDb.getBot(input.botId)?.enabled) {
+    console.warn(`[Daemon] 拒绝写任务板：${input.botId} 不是群 ${input.groupId} 的启用成员`);
+    return undefined;
+  }
+  const existing = daemonDb.findGroupBoardTaskByTaskId(input.taskId);
+  if (existing) return { task: existing, created: false };
+  const task = daemonDb.createDispatchedBoardTask({
+    id: `bt_${randomUUID().slice(0, 8)}`,
+    groupId: input.groupId,
+    title: clip(input.title.replace(/\s+/g, " ").trim() || input.botName, 120),
+    instruction: clip(input.instruction, 8000),
+    publisher: input.publisher,
+    botId: input.botId,
+    taskId: input.taskId
+  });
+  return { task, created: true };
+}
+
 /** 任务板提示词标记，仅用于显示和兼容旧版派发。新任务由后台记录派发模式。 */
 export const GROUP_BOARD_PROMPT_MARK = "【群任务板】";
 
