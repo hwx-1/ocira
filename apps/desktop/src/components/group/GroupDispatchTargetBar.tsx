@@ -33,14 +33,16 @@ export function GroupDispatchTargetBar({
   const allSelected = current.length === enabled.length;
 
   return (
-    <div className="mb-1.5 flex flex-wrap items-center gap-1.5 text-[11px] text-fg-muted" role="group" aria-label="参与成员">
+    <div className="mb-2 flex flex-wrap items-center gap-1.5 border-b border-line/45 pb-2 text-[11px] text-fg-muted" role="group" aria-label="参与成员">
       <span className="shrink-0 font-medium text-fg-faint">交给</span>
       <button
         type="button"
         aria-pressed={allSelected}
         disabled={disabled}
-        className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 transition-colors disabled:opacity-50 ${
-          allSelected ? "bg-accent/15 font-medium text-accent" : "bg-subtle hover:bg-hover"
+        className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 transition-colors disabled:opacity-50 ${
+          allSelected
+            ? "border-fg bg-fg font-medium text-surface"
+            : "border-line/70 bg-surface text-fg-muted hover:border-line-strong hover:text-fg"
         }`}
         onClick={onToggleAll}
       >
@@ -56,8 +58,10 @@ export function GroupDispatchTargetBar({
             aria-pressed={on}
             aria-label={`选择 ${member.name}`}
             disabled={disabled}
-            className={`rounded-full px-2 py-0.5 transition-colors disabled:opacity-50 ${
-              on ? "bg-accent/15 font-medium text-accent" : "bg-subtle hover:bg-hover"
+            className={`rounded-full border px-2 py-0.5 transition-colors disabled:opacity-50 ${
+              on
+                ? "border-fg bg-fg font-medium text-surface"
+                : "border-line/70 bg-surface text-fg-muted hover:border-line-strong hover:text-fg"
             }`}
             onClick={() => onToggle(member.id)}
           >

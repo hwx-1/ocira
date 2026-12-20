@@ -134,9 +134,10 @@ export function useDaemonSettings(connected: boolean): DaemonSettingsState {
     }
   }, [refresh]);
 
-  const update = useCallback((patch: unknown, options?: { replace?: boolean; resumeTaskId?: string }) =>
+  const update = useCallback((patch: unknown, options?: { replace?: boolean; resumeTaskId?: string; resumeTaskIds?: string[] }) =>
     mutate("settings.update", { patch, ...(options?.replace && { replace: true }),
-      ...(options?.resumeTaskId && { resumeTaskId: options.resumeTaskId }) }), [mutate]);
+      ...(options?.resumeTaskId && { resumeTaskId: options.resumeTaskId }),
+      ...(options?.resumeTaskIds && options.resumeTaskIds.length > 0 && { resumeTaskIds: options.resumeTaskIds }) }), [mutate]);
   const reset = useCallback((scope?: string) => mutate("settings.reset", scope ? { scope } : {}), [mutate]);
   return { ...state, connected, update, reset, refresh };
 }

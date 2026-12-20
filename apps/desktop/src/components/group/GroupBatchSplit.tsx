@@ -151,7 +151,7 @@ export function GroupBatchSplit({
 
   return (
     <section
-      className="my-2 w-full rounded-2xl bg-subtle/40 p-2.5 sm:p-3"
+      className="my-2 w-full rounded-2xl border border-line/65 bg-subtle/25 p-2.5 sm:p-3"
       aria-label={prompt ? `多 Bot 并行协作：${prompt}` : "多 Bot 并行协作"}
     >
       <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 px-0.5">
@@ -162,25 +162,25 @@ export function GroupBatchSplit({
         <span className="shrink-0 text-[11px] text-fg-faint">{total} 个 Bot</span>
 
         {runningCount > 0 && (
-          <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-green-bg px-1.5 py-px text-[10px] font-medium text-green">
-            <Loader2 size={9} className="animate-spin" />
+          <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-line/60 bg-surface px-1.5 py-px text-[10px] font-medium text-fg-muted">
+            <Loader2 size={9} className="animate-spin text-blue" />
             {runningCount} 进行中
           </span>
         )}
         {waitingCount > 0 && (
-          <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-amber-bg px-1.5 py-px text-[10px] font-medium text-amber">
+          <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-amber/30 bg-amber-bg/50 px-1.5 py-px text-[10px] font-medium text-amber">
             <span className="h-1.5 w-1.5 rounded-full bg-amber" />
             {waitingCount} 待处理
           </span>
         )}
         {doneCount > 0 && (
-          <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-green-bg px-1.5 py-px text-[10px] font-medium text-green">
+          <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-line/60 bg-surface px-1.5 py-px text-[10px] font-medium text-fg-muted">
             <span className="h-1.5 w-1.5 rounded-full bg-green" />
             {doneCount} 已完成
           </span>
         )}
         {failedCount > 0 && (
-          <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-red-bg px-1.5 py-px text-[10px] font-medium text-red">
+          <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-red/25 bg-red-bg/50 px-1.5 py-px text-[10px] font-medium text-red">
             <span className="h-1.5 w-1.5 rounded-full bg-red" />
             {failedCount} 失败
           </span>

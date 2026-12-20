@@ -278,4 +278,67 @@ test("approval resolves once and rejection feedback reaches next round context",
   assert.match(prompt, /原始需求/);
   assert.match(prompt, /先补测试/);
   assert.match(prompt, /本轮新指令/);
+
+  // 群聊 / Bot 交互任务遵循全局执行权限预设（工作区可写 / 完全访问），不再逐项弹审批；
+  // 但携带不可信事件（untrustedEvent）或越界外部写入仍强制人工审批。
+  const groupTaskId = "task_group_perm";
+  daemonDb.createTask({
+    id: groupTaskId, prompt: "群聊派活任务", workspacePath: process.cwd(),
+    botId: "bot_fe", groupId: "grp_1", requirePlanApproval: false, untrustedEvent: false
+  });
+  daemonDb.updateTaskStatus(groupTaskId, "running");
+  const groupController = new AbortController();
+  fake.activeTasks.set(groupTaskId, {
+    controller: groupController,
+    delegationOwner: namedAgentOwner(),
+    attemptId: beginAttempt(groupTaskId, 1),
+    externalOutput: false
+  });
+
+  engineSettings.update({ sandbox: { mode: "workspace-write" }, approval: { policy: "workspace-auto" } });
+  const groupWrite = await requestApproval.call(fake, {
+    approvalId: "grp_ws_write", taskId: groupTaskId, actionType: "fs.writeFile", riskLevel: "medium",
+    summary: "群聊 Bot 修改工作区文件", payload: { filePath: "src/app.ts", policyPath: "src/app.ts" }
+  }, groupController.signal, "file");
+  assert.equal(groupWrite.approved, true);
+  assert.equal(pendingApprovals.has("grp_ws_write"), false);
+
+  engineSettings.update({ sandbox: { mode: "full-access" }, approval: { policy: "local-auto" } });
+  const groupShell = await requestApproval.call(fake, {
+    approvalId: "grp_full_shell", taskId: groupTaskId, actionType: "pty.execCommand", riskLevel: "high",
+    summary: "群聊 Bot 运行测试", payload: { command: "pnpm test" }
+  }, groupController.signal, "shell");
+  assert.equal(groupShell.approved, true);
+  assert.equal(pendingApprovals.has("grp_full_shell"), false);
+
+  // 越界外部输出对群聊/Bot 仍不允许自动放行
+  const groupExternal = requestApproval.call(fake, {
+    approvalId: "grp_ext_write", taskId: groupTaskId, actionType: "fs.writeFile", riskLevel: "medium",
+    summary: "越界写入", payload: { filePath: "/tmp/out.txt", policyPath: "/tmp/out.txt", externalOutput: true }
+  }, groupController.signal, "file");
+  assert.equal(pendingApprovals.has("grp_ext_write"), true);
+  assert.equal(resolveApproval.call(fake, "grp_ext_write", false), true);
+  assert.equal((await groupExternal).approved, false);
+
+  // 不可信事件（webhook 等）的 Bot 任务仍强制人工审批
+  const untrustedTaskId = "task_bot_untrusted";
+  daemonDb.createTask({
+    id: untrustedTaskId, prompt: "Webhook 事件", workspacePath: process.cwd(),
+    botId: "bot_fe", requirePlanApproval: false, untrustedEvent: true
+  });
+  daemonDb.updateTaskStatus(untrustedTaskId, "running");
+  const untrustedController = new AbortController();
+  fake.activeTasks.set(untrustedTaskId, {
+    controller: untrustedController,
+    delegationOwner: namedAgentOwner(),
+    attemptId: beginAttempt(untrustedTaskId, 1),
+    externalOutput: false
+  });
+  const untrustedShell = requestApproval.call(fake, {
+    approvalId: "bot_untrusted_shell", taskId: untrustedTaskId, actionType: "pty.execCommand", riskLevel: "high",
+    summary: "不可信事件终端命令", payload: { command: "pnpm test" }
+  }, untrustedController.signal, "shell");
+  assert.equal(pendingApprovals.has("bot_untrusted_shell"), true);
+  assert.equal(resolveApproval.call(fake, "bot_untrusted_shell", false), true);
+  assert.equal((await untrustedShell).approved, false);
 }, 15_000);

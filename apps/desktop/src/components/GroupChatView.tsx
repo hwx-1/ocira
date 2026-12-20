@@ -8,6 +8,8 @@ import {
   Bot,
   Check,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   Cpu,
   FileText,
   LayoutGrid,
@@ -27,7 +29,7 @@ import {
   X,
   Zap
 } from "lucide-react";
-import type { GroupPlanOption, LocalSkillView } from "@myagent/protocol-sdk";
+import type { ApprovalPolicy, GroupPlanOption, LocalSkillView, SandboxMode } from "@myagent/protocol-sdk";
 import type { CollabApi, GroupChatStreamItem } from "../hooks/useCollab";
 import { clearDraft, loadDraft, saveDraft } from "../lib/draft-store";
 import { usePrefs } from "../hooks/usePrefs";
@@ -58,6 +60,7 @@ import { GroupBotPrivateChat } from "./group/GroupBotPrivateChat";
 import { GroupHandoffDialog } from "./group/GroupHandoffDialog";
 import { GroupTeamOverview } from "./group/GroupTeamOverview";
 import { deriveTeamProgress } from "../lib/group-team-progress";
+import { ExecutionPermissions } from "./ExecutionPermissions";
 import { GroupBatchSplit } from "./group/GroupBatchSplit";
 import { GroupDiscussionSplit } from "./group/GroupDiscussionSplit";
 import { GroupDispatchTargetBar } from "./group/GroupDispatchTargetBar";
@@ -175,6 +178,15 @@ interface GroupChatViewProps {
   dockOpen?: boolean;
   toolbar?: React.ReactNode;
   onProjectPathChange?: (path: string | null) => void;
+  permissions?: {
+    mode: SandboxMode;
+    approval: ApprovalPolicy;
+    ready: boolean;
+    disabled: boolean;
+    canResumeWithFullAccess?: boolean;
+    onChange: (mode: SandboxMode) => void;
+    onOpenApprovalSettings: () => void;
+  };
 }
 
 /** 叠放群成员头像组（仿 Orca BotGroupFaces） */
@@ -271,7 +283,7 @@ function GroupStreamingMessageCard({
 }
 
 /** Orca Bot Group 式群聊：支持「轻量多 Bot 并发讨论」与「独立 worktree 并行派活」双模式 */
-export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, setCreation, projects, approvals, approvalBusy, onResolve, onOpenTask, disabled, dockOpen, toolbar, onProjectPathChange }: GroupChatViewProps) {
+export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, setCreation, projects, approvals, approvalBusy, onResolve, onOpenTask, disabled, dockOpen, toolbar, onProjectPathChange, permissions }: GroupChatViewProps) {
   const { prefs } = usePrefs();
   const daemonSettings = useDaemonSettings(!disabled);
   const autoDispatchEnabled = daemonSettings.settings?.execution.groupChatAutoDispatch ?? true;
@@ -1060,36 +1072,53 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
         {approval ? <ComputerApproval key={approvalId} item={approval} /> : formatActionLabel(actionType) + " · 无待处理请求"}
       </div>
     );
+    if (!pending) {
+      const compactSummary = m.content.replace(/\s+/g, " ").trim();
+      const commandPreview = typeof m.meta?.command === "string" ? m.meta.command.replace(/\s+/g, " ").trim() : "";
+      return (
+        <div
+          className="my-0.5 flex w-full items-center gap-2 rounded-lg border border-line/55 bg-subtle/30 px-3 py-1.5 text-[11.5px] text-fg-muted"
+          key={m.id}
+          title={commandPreview ? `${compactSummary}\n$ ${commandPreview}` : compactSummary}
+        >
+          <BotAvatar avatar={bot?.avatar} size="xs" />
+          <span className="shrink-0 font-medium text-fg">{bot?.name ?? "机器人"}</span>
+          <span className="min-w-0 flex-1 truncate text-fg-muted">
+            {compactSummary || commandPreview}
+          </span>
+          <span className="shrink-0 rounded-full border border-line/60 bg-surface px-1.5 py-px text-[10px] text-fg-faint">
+            已处理
+          </span>
+          <span className="shrink-0 text-[10.5px] text-fg-faint">{relativeTime(m.createdAt)}</span>
+        </div>
+      );
+    }
     return (
       <div
-        className={`w-full my-1.5 rounded-xl p-3.5 ${pending ? "bg-amber-bg" : "bg-subtle/50"}`}
+        className="my-1.5 w-full rounded-xl border border-amber/35 bg-amber-bg/45 p-3.5"
         key={m.id}
       >
         <div className="mb-1.5 flex items-center gap-1.5">
           <BotAvatar avatar={bot?.avatar} size="sm" />
           <span className="flex-none font-semibold text-fg">{bot?.name ?? "机器人"}</span>
-          <span className={`${CHIP} bg-surface ${pending ? "text-amber" : "text-fg-faint"}`}>
-            {pending ? "等待人工审批" : "审批已处理"}
+          <span className={`${CHIP} border border-amber/30 bg-surface text-amber`}>
+            等待人工审批
           </span>
           <div className="flex-1" />
           <span className="shrink-0 text-[11px] text-fg-faint">{relativeTime(m.createdAt)}</span>
         </div>
         <div className="text-xs leading-[1.6] whitespace-pre-wrap text-fg-muted">{m.content}</div>
-        {m.meta?.command && <code className="mt-1.5 block rounded-md bg-surface/80 px-2 py-1 font-code text-[11.5px] text-fg-muted">$ {m.meta.command}</code>}
-        {pending ? (
-          <div className="mt-2 flex gap-1.5">
-            <button type="button" className={PRIMARY_BTN} disabled={Boolean(busy)} onClick={() => onResolve(approvalId, true)}>
-              {busy === "approve" ? <Loader2 size={13} className="animate-spin" /> : <Check size={13} />}
-              允许执行
-            </button>
-            <button type="button" className={SECONDARY_BTN} disabled={Boolean(busy)} onClick={() => onResolve(approvalId, false)}>
-              {busy === "reject" ? <Loader2 size={13} className="animate-spin" /> : <X size={13} />}
-              拒绝
-            </button>
-          </div>
-        ) : (
-          <div className="mt-1.5 text-xs text-fg-faint">审批已处理</div>
-        )}
+        {m.meta?.command && <code className="mt-1.5 block rounded-lg border border-line/60 bg-surface/90 px-2.5 py-1.5 font-code text-[11.5px] text-fg-muted">$ {m.meta.command}</code>}
+        <div className="mt-2.5 flex gap-1.5">
+          <button type="button" className={PRIMARY_BTN} disabled={Boolean(busy)} onClick={() => onResolve(approvalId, true)}>
+            {busy === "approve" ? <Loader2 size={13} className="animate-spin" /> : <Check size={13} />}
+            允许执行
+          </button>
+          <button type="button" className={SECONDARY_BTN} disabled={Boolean(busy)} onClick={() => onResolve(approvalId, false)}>
+            {busy === "reject" ? <Loader2 size={13} className="animate-spin" /> : <X size={13} />}
+            拒绝
+          </button>
+        </div>
       </div>
     );
   };
@@ -1102,7 +1131,7 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
         aria-hidden={listCollapsed}
         inert={listCollapsed}
         className={`shrink-0 overflow-hidden transition-[width] duration-200 ease-out ${
-          listCollapsed ? "w-0" : "w-[clamp(196px,16vw,232px)]"
+          listCollapsed ? "w-0" : "w-[clamp(196px,16vw,232px)] border-r border-line/60"
         }`}
       >
         <div className="flex h-full w-[clamp(196px,16vw,232px)] flex-col bg-sidebar">
@@ -1175,21 +1204,19 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
 
       <div className="@container relative flex min-h-0 min-w-0 flex-1">
         <div className="flex min-h-0 min-w-0 flex-1 flex-col" inert={workspaceVisible && workspaceExpanded}>
-        {/* 悬浮把手：贴在聊天区左边缘、竖直居中；>>> 展开，<<< 收起 */}
+        {/* 折叠/展开群聊列表把手 */}
         <button
           type="button"
-          className={`absolute top-1/2 z-30 flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded-full bg-surface text-fg-muted shadow-[0_2px_10px_rgba(15,23,42,0.14)] transition-colors hover:bg-hover hover:text-fg ${
-            listCollapsed ? "left-1.5" : "-left-3.5"
+          className={`absolute top-1/2 z-30 flex h-7 w-5 -translate-y-1/2 items-center justify-center rounded-full border border-line/75 bg-surface text-fg-muted shadow-xs transition-colors hover:border-line-strong hover:bg-hover hover:text-fg ${
+            listCollapsed ? "left-1.5" : "-left-2.5"
           }`}
-          title={listCollapsed ? "展开群聊列表（>>>）" : "收起群聊列表（<<<）"}
+          title={listCollapsed ? "展开群聊列表" : "收起群聊列表"}
           aria-label={listCollapsed ? "展开群聊列表" : "收起群聊列表"}
           aria-expanded={!listCollapsed}
           aria-controls="group-list-panel"
           onClick={toggleGroupList}
         >
-          <span className="select-none font-code text-[10px] leading-none font-semibold tracking-tight">
-            {listCollapsed ? ">>>" : "<<<"}
-          </span>
+          {listCollapsed ? <ChevronRight size={12} aria-hidden /> : <ChevronLeft size={12} aria-hidden />}
         </button>
 
         {mode === "runs" || !active ? toolbar && <div className="absolute top-2 right-3 z-20">{toolbar}</div> : null}
@@ -1200,7 +1227,7 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
           {active ? (
             <>
               {/* 顶部 Header */}
-              <div className="flex flex-wrap items-center gap-2 px-4 py-2.5">
+              <div className="flex flex-wrap items-center gap-2 border-b border-line/60 bg-surface px-4 py-2">
                 <GroupFaces memberIds={active.memberIds} botOf={botOf} />
                 {renaming ? (
                   <input
@@ -1231,11 +1258,11 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
                 )}
                 <span className="hidden shrink-0 truncate text-xs text-fg-faint xl:inline">{baseName(active.projectPath)}</span>
                 <div className="flex-1" />
-                <div className="inline-flex shrink-0 items-center gap-0.5 rounded-lg bg-subtle p-0.5 text-[11.5px] whitespace-nowrap">
+                <div className="inline-flex shrink-0 items-center gap-0.5 rounded-lg border border-line/60 bg-subtle/60 p-0.5 text-[11.5px] whitespace-nowrap">
                   <button
                     type="button"
-                    className={`inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-0.5 whitespace-nowrap transition-colors ${
-                      groupView === "messages" ? "bg-surface font-medium text-fg" : "text-fg-muted hover:text-fg"
+                    className={`inline-flex shrink-0 items-center gap-1 rounded-md px-2.5 py-0.5 whitespace-nowrap transition-colors ${
+                      groupView === "messages" ? "bg-surface font-medium text-fg shadow-2xs" : "text-fg-muted hover:text-fg"
                     }`}
                     aria-label="消息"
                     aria-pressed={groupView === "messages"}
@@ -1247,8 +1274,8 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
                   </button>
                   <button
                     type="button"
-                    className={`inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-0.5 whitespace-nowrap transition-colors ${
-                      groupView === "visual" ? "bg-surface font-medium text-fg" : "text-fg-muted hover:text-fg"
+                    className={`inline-flex shrink-0 items-center gap-1 rounded-md px-2.5 py-0.5 whitespace-nowrap transition-colors ${
+                      groupView === "visual" ? "bg-surface font-medium text-fg shadow-2xs" : "text-fg-muted hover:text-fg"
                     }`}
                     aria-label="协作"
                     aria-pressed={groupView === "visual"}
@@ -1260,8 +1287,8 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
                   </button>
                   <button
                     type="button"
-                    className={`inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-0.5 whitespace-nowrap transition-colors ${
-                      groupView === "board" ? "bg-surface font-medium text-fg" : "text-fg-muted hover:text-fg"
+                    className={`inline-flex shrink-0 items-center gap-1 rounded-md px-2.5 py-0.5 whitespace-nowrap transition-colors ${
+                      groupView === "board" ? "bg-surface font-medium text-fg shadow-2xs" : "text-fg-muted hover:text-fg"
                     }`}
                     aria-label="任务板"
                     aria-pressed={groupView === "board"}
@@ -1271,7 +1298,7 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
                     <ListChecks size={11} />
                     <span>任务板</span>
                     {boardTasks.some((t) => t.status === "open") && (
-                      <span className="rounded-full bg-accent/15 px-1 text-[10px] text-accent">
+                      <span className="rounded-full bg-active px-1.5 text-[10px] font-medium text-fg">
                         {boardTasks.filter((t) => t.status === "open").length}
                       </span>
                     )}
@@ -1287,17 +1314,17 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
                   <div className="relative shrink-0" ref={workersMenuRef}>
                     <button
                       type="button"
-                      className={`inline-flex h-7 items-center gap-1 rounded-lg px-2 text-[11.5px] whitespace-nowrap transition-colors ${
-                        activeWorkers.length > 0
-                          ? "bg-green-bg/70 text-green"
-                          : "bg-subtle text-fg-muted hover:bg-hover hover:text-fg"
-                      }`}
+                      className="inline-flex h-7 items-center gap-1.5 rounded-lg border border-line/65 bg-surface px-2.5 text-[11.5px] whitespace-nowrap text-fg-muted transition-colors hover:border-line-strong hover:bg-hover/60 hover:text-fg"
                       onClick={() => setWorkersOpen((v) => !v)}
                       title="查看各 Bot 的独立沙箱运行过程与代码变更"
                     >
-                      <Cpu size={12} />
-                      <span>{activeWorkers.length > 0 ? `沙箱 ${activeWorkers.length}` : `沙箱 (${groupWorkers.length})`}</span>
-                      <ChevronDown size={11} />
+                      {activeWorkers.length > 0 ? (
+                        <span className="h-1.5 w-1.5 rounded-full bg-blue" aria-hidden />
+                      ) : (
+                        <Cpu size={12} />
+                      )}
+                      <span>{activeWorkers.length > 0 ? `沙箱 ${activeWorkers.length}` : `沙箱 ${groupWorkers.length}`}</span>
+                      <ChevronDown size={11} className="text-fg-faint" />
                     </button>
                     {workersOpen && (
                       <div className="absolute top-full right-0 z-30 mt-1.5 w-[280px] oc-popover rounded-2xl p-1.5">
@@ -1348,7 +1375,7 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
 
                 <button
                   type="button"
-                  className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg bg-subtle px-2 text-[11.5px] font-medium whitespace-nowrap text-fg-muted hover:bg-hover hover:text-fg"
+                  className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border border-line/65 bg-surface px-2 text-[11.5px] font-medium whitespace-nowrap text-fg-muted transition-colors hover:border-line-strong hover:bg-hover/60 hover:text-fg"
                   onClick={() => setMembersOpen(true)}
                   title="管理群成员"
                 >
@@ -1586,7 +1613,7 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
                   />
                 )}
 
-                <div className="rounded-[22px] oc-field px-3.5 pt-3 pb-2.5">
+                <div className="rounded-2xl border border-line/80 bg-surface px-3.5 pt-3 pb-2.5 shadow-[0_2px_12px_rgba(15,23,42,0.04)] transition-colors focus-within:border-line-strong">
                   {turnSkills.length > 0 && (
                     <div className="mb-1.5 flex flex-wrap items-center gap-1.5">
                       <TurnSkillBadges
@@ -1700,12 +1727,30 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
                     }}
                   />
 
-                  <div className="mt-1.5 flex items-center gap-1.5">
+                  <div className="mt-2 flex flex-wrap items-center gap-1 border-t border-line/45 pt-2">
+                    {permissions && (
+                      <>
+                        <ExecutionPermissions
+                          mode={permissions.mode}
+                          approval={permissions.approval}
+                          ready={permissions.ready}
+                          disabled={permissions.disabled || sending}
+                          roots={active ? [active.projectPath] : []}
+                          followUp={false}
+                          canResumeWithFullAccess={permissions.canResumeWithFullAccess}
+                          onChange={permissions.onChange}
+                          onOpenApprovalSettings={permissions.onOpenApprovalSettings}
+                        />
+                        <span className="mx-0.5 h-3.5 w-px bg-line/70" aria-hidden />
+                      </>
+                    )}
                     {/* 统一输入：默认「讨论 → 结论自动派活」；「立即开工」跳过讨论直接并行派活 */}
                     <button
                       type="button"
                       className={`inline-flex h-7 shrink-0 items-center gap-1 rounded-full px-2.5 text-[11.5px] font-medium whitespace-nowrap transition-colors ${
-                        sendMode === "task" ? "bg-accent/15 text-accent" : "text-fg-muted hover:bg-hover hover:text-fg"
+                        sendMode === "task"
+                          ? "bg-fg text-surface"
+                          : "text-fg-muted hover:bg-hover hover:text-fg"
                       }`}
                       title={sendMode === "task"
                         ? "立即开工已开启：跳过讨论，直接并行派给所选成员（每人独立工作树）"
@@ -1719,8 +1764,10 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
                     {sendMode === "chat" && (
                       <button
                         type="button"
-                        className={`inline-flex h-7 shrink-0 items-center gap-1 rounded-full px-2 text-[11px] whitespace-nowrap transition-colors ${
-                          autoDispatchEnabled ? "bg-green-bg/60 text-green" : "text-fg-faint hover:bg-hover hover:text-fg-muted"
+                        className={`inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full px-2.5 text-[11.5px] whitespace-nowrap transition-colors ${
+                          autoDispatchEnabled
+                            ? "text-fg-muted hover:bg-hover hover:text-fg"
+                            : "text-fg-faint hover:bg-hover hover:text-fg-muted"
                         }`}
                         title={autoDispatchEnabled
                           ? "自动派活已开启：讨论形成结论后自动派给合适成员并行开工（点击暂停）"
@@ -1729,7 +1776,7 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
                         disabled={daemonSettings.saving}
                         onClick={toggleAutoDispatch}
                       >
-                        <span className={`h-1.5 w-1.5 rounded-full ${autoDispatchEnabled ? "bg-green" : "bg-fg-faint/50"}`} />
+                        <span className={`h-1.5 w-1.5 rounded-full ${autoDispatchEnabled ? "bg-green" : "bg-fg-faint/45"}`} />
                         <span>自动派活</span>
                       </button>
                     )}

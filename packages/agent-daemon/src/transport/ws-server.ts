@@ -1359,7 +1359,9 @@ export class DaemonControlHub {
       skillPrompt: summonedSkills.prompt,
       expertId: bot.expert_id ?? undefined,
       modelSelection: modelPool.selectBotModel(bot.preferred_model_id, bot.reasoning_effort),
-      requirePlanApproval: bot.approval_mode === "manual",
+      // 交互式桌面 Bot 对话跟随全局执行权限预设（只读 / 工作区可写 / 完全访问），
+      // 不再被定时自动化的默认 approval_mode="manual" 强行锁死为逐项人工审批。
+      requirePlanApproval: false,
       hasUntrustedEvent,
       attachmentIds
     });
@@ -2526,6 +2528,22 @@ export class DaemonControlHub {
       && entry.attemptId === pendingAttemptId(task.id);
   }
 
+  /**
+   * 本机可信工作区任务：包括普通桌面任务，以及本机发起、未携带不可信事件且未强制人工审批的群聊 / Bot 交互任务。
+   * 仅用于工作区/worktree 内的权限预设（只读 / 工作区可写 / 完全访问）；越界外部输出仍只允许 isDesktopAttempt。
+   */
+  private isTrustedLocalWorkspaceAttempt(task: TaskRow | undefined, signal?: AbortSignal, allowDelegated = false): boolean {
+    if (this.isDesktopAttempt(task, signal, allowDelegated)) return true;
+    if (!task || task.status !== "running" || task.archivedAt || task.untrustedEvent ||
+        botRequiresManualApproval(task) || !(task.botId || task.groupId) || !signal || signal.aborted) {
+      return false;
+    }
+    const entry = this.activeTasks.get(task.id);
+    if (!entry || entry.controller.signal.aborted || entry.delegationOwner !== namedAgentOwner()) return false;
+    return (entry.controller.signal === signal || allowDelegated && this.delegatedSignals.get(signal) === entry.controller.signal)
+      && entry.attemptId === pendingAttemptId(task.id);
+  }
+
   public async requestApproval(params: {
     /** 调用方需要在广播前关联计划等业务对象时可指定；普通审批自动生成 */
     approvalId?: string;
@@ -2551,12 +2569,13 @@ export class DaemonControlHub {
     const task = daemonDb.getTask(params.taskId);
     const localOnly = localOrigin === "file" && params.actionType === "fs.writeFile" && params.payload.externalOutput === true;
     const trustedDesktop = this.isDesktopAttempt(task, signal, !localOnly);
+    const trustedLocalWorkspace = localOnly ? trustedDesktop : this.isTrustedLocalWorkspaceAttempt(task, signal, true);
     const request = {
       actionType: params.actionType,
       command: params.payload.command,
       filePath: params.payload.policyPath,
       readOnlyMcp: params.readOnlyMcp,
-      localOrigin: trustedDesktop ? localOrigin : undefined,
+      localOrigin: trustedLocalWorkspace ? localOrigin : undefined,
       shellConfined: localOrigin === "shell" && shellConfined,
       externalOutput: localOnly,
       requireHuman: params.requireHuman || botRequiresManualApproval(task)
@@ -2645,7 +2664,7 @@ export class DaemonControlHub {
         : { approved: false, feedback: outcome.reason, blockedByPolicy: true });
     }
 
-    const resumable = trustedDesktop && !request.requireHuman && (
+    const resumable = trustedLocalWorkspace && !request.requireHuman && (
       localOrigin === "shell" && params.actionType === "pty.execCommand" ||
       localOrigin === "file" && params.actionType === "fs.writeFile"
     );
@@ -2661,7 +2680,10 @@ export class DaemonControlHub {
       if (resumable) {
         pending.canResumeLocally = () => {
           const current = daemonDb.getTask(params.taskId);
-          if (this.activeTasks.get(params.taskId) !== reviewAttempt || !this.isDesktopAttempt(current, signal, !localOnly)
+          const stillTrusted = localOnly
+            ? this.isDesktopAttempt(current, signal, false)
+            : this.isTrustedLocalWorkspaceAttempt(current, signal, true);
+          if (this.activeTasks.get(params.taskId) !== reviewAttempt || !stillTrusted
               || botRequiresManualApproval(current)) return false;
           if (localOrigin === "shell" && !sameTerminalProfile(reviewSettings.sandbox, engineSettings.get().sandbox)) return false;
           const next = decideApproval(request);
@@ -3079,13 +3101,24 @@ export class DaemonControlHub {
                 params.replace || patch?.sandbox?.mode !== "full-access" || patch.approval?.policy !== "local-auto")) {
               throw new Error("仅可在本机对话确认开启完全访问时继续本轮操作");
             }
+            if (params.resumeTaskIds !== undefined && (!this.agentOwner(ws) || !Array.isArray(params.resumeTaskIds) ||
+                params.resumeTaskIds.some((id) => typeof id !== "string") ||
+                params.replace || patch?.sandbox?.mode !== "full-access" || patch.approval?.policy !== "local-auto")) {
+              throw new Error("仅可在本机对话确认开启完全访问时继续本轮操作");
+            }
             if (params.replace === true) engineSettings.replace(params.patch);
             else engineSettings.update(params.patch);
             const { settings, overrides, error } = engineSettings.snapshot();
             // Never replay old approvals on startup, import, or a settings file change.
-            if (params.resumeTaskId && fullAccessAutoApproval(settings)) {
+            const resumeIds = new Set<string>([
+              ...(typeof params.resumeTaskId === "string" && params.resumeTaskId ? [params.resumeTaskId] : []),
+              ...(Array.isArray(params.resumeTaskIds)
+                ? params.resumeTaskIds.filter((id): id is string => typeof id === "string" && id.length > 0)
+                : [])
+            ]);
+            if (resumeIds.size > 0 && fullAccessAutoApproval(settings)) {
               for (const [approvalId, pending] of this.pendingApprovals) {
-                if (pending.taskId === params.resumeTaskId && pending.canResumeLocally) {
+                if (resumeIds.has(pending.taskId) && pending.canResumeLocally) {
                   this.resolveApproval(approvalId, true, "policy:local-auto");
                 }
               }
@@ -7073,7 +7106,9 @@ export class DaemonControlHub {
           skillPrompt,
           expertId: bot.expert_id ?? undefined,
           modelSelection: modelPool.selectBotModel(bot.preferred_model_id, bot.reasoning_effort),
-          requirePlanApproval: bot.approval_mode === "manual"
+          // 群聊交互派活遵循群聊输入框所选的全局执行权限预设（只读 / 工作区可写 / 完全访问），
+          // 不再因定时自动化默认的 approval_mode="manual" 退化为逐项手动审批。
+          requirePlanApproval: false
         });
         dispatches.push({ botId: bot.id, botName: bot.name, workerId: dispatched.workerId, taskId: dispatched.taskId, status: dispatched.status });
       } catch {

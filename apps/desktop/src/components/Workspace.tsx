@@ -191,9 +191,19 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
   const [quickOpenNonce, setQuickOpenNonce] = useState(0);
   const [dockMenuOpen, setDockMenuOpen] = useState(false);
   const [fullAccessConfirmOpen, setFullAccessConfirmOpen] = useState(false);
-  const resumeTaskId = selectedTask && ws.approvals.some(
-    item => item.taskId === selectedTask.id && item.canResumeWithFullAccess
-  ) ? selectedTask.id : undefined;
+  const resumeTaskIds = useMemo(() => {
+    if (view === "tasks") {
+      return selectedTask && ws.approvals.some(
+        (item) => item.taskId === selectedTask.id && item.canResumeWithFullAccess
+      ) ? [selectedTask.id] : [];
+    }
+    if (view === "groups" || view === "bot" || view === "chat") {
+      return [...new Set(ws.approvals.filter((item) => item.canResumeWithFullAccess).map((item) => item.taskId))];
+    }
+    return [];
+  }, [view, selectedTask, ws.approvals]);
+  const resumeTaskId = resumeTaskIds.length === 1 ? resumeTaskIds[0] : undefined;
+  const hasResumableApprovals = resumeTaskIds.length > 0;
   const permissionSettingsReady = daemonSettings.connected && daemonSettings.ready === true;
   const canEditPermissions = permissionSettingsReady && !daemonSettings.loading && !daemonSettings.saving;
   // Do not carry a pending confirmation over to a different task or turn.
@@ -611,18 +621,21 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
 
   const presetPatch = useCallback(
     (mode: SandboxMode) => permissionPresetPatch(mode, daemonSettings.settings.sandbox.mode,
-      daemonSettings.settings.approval.policy, Boolean(resumeTaskId)),
-    [daemonSettings.settings.sandbox.mode, daemonSettings.settings.approval.policy, resumeTaskId]
+      daemonSettings.settings.approval.policy, hasResumableApprovals),
+    [daemonSettings.settings.sandbox.mode, daemonSettings.settings.approval.policy, hasResumableApprovals]
   );
   const applySandboxMode = useCallback(
     (mode: SandboxMode) => {
       const patch = presetPatch(mode);
       if (!canEditPermissions || !patch) return;
+      const resumeOpts = mode === "full-access" && hasResumableApprovals
+        ? (resumeTaskId ? { resumeTaskId } : { resumeTaskIds })
+        : undefined;
       void daemonSettings
-        .update(patch, mode === "full-access" && resumeTaskId ? { resumeTaskId } : undefined)
+        .update(patch, resumeOpts)
         .catch((err) => setSubmitError(err instanceof Error ? err.message : String(err)));
     },
-    [canEditPermissions, daemonSettings.update, presetPatch, resumeTaskId]
+    [canEditPermissions, daemonSettings.update, hasResumableApprovals, presetPatch, resumeTaskId, resumeTaskIds]
   );
 
   const handleSandboxModeChange = useCallback(
@@ -1069,6 +1082,15 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
             dockOpen={dockSplit}
             toolbar={<DockToolsButton />}
             onProjectPathChange={setGroupProjectPath}
+            permissions={{
+              mode: daemonSettings.settings.sandbox.mode,
+              approval: daemonSettings.settings.approval.policy,
+              ready: permissionSettingsReady,
+              disabled: !canEditPermissions,
+              canResumeWithFullAccess: hasResumableApprovals,
+              onChange: handleSandboxModeChange,
+              onOpenApprovalSettings: () => showSettings("configuration")
+            }}
           />
         </DeferredWorkspaceView>
       ) : view === "chat" ? (
@@ -1091,6 +1113,15 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
             onInspectExecution={loadChatExecution}
             renderExecution={renderChatExecution}
             executionTasks={executionTasks}
+            permissions={{
+              mode: daemonSettings.settings.sandbox.mode,
+              approval: daemonSettings.settings.approval.policy,
+              ready: permissionSettingsReady,
+              disabled: !canEditPermissions,
+              canResumeWithFullAccess: hasResumableApprovals,
+              onChange: handleSandboxModeChange,
+              onOpenApprovalSettings: () => showSettings("configuration")
+            }}
           />
         </DeferredWorkspaceView>
       ) : selectedTask ? (
@@ -1177,6 +1208,15 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
               }}
               onRunAutomation={async (automationId) => {
                 await collab.runAutomation(automationId);
+              }}
+              permissions={{
+                mode: daemonSettings.settings.sandbox.mode,
+                approval: daemonSettings.settings.approval.policy,
+                ready: permissionSettingsReady,
+                disabled: !canEditPermissions,
+                canResumeWithFullAccess: hasResumableApprovals,
+                onChange: handleSandboxModeChange,
+                onOpenApprovalSettings: () => showSettings("configuration")
               }}
             />
           </DeferredWorkspaceView>
@@ -1554,7 +1594,7 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
 
       <FullAccessConfirmDialog
         open={fullAccessConfirmOpen && permissionSettingsReady}
-        resumeCurrentTask={Boolean(resumeTaskId)}
+        resumeCurrentTask={hasResumableApprovals}
         policy={daemonSettings.settings.approval.policy}
         confirmDisabled={!canEditPermissions}
         onCancel={() => setFullAccessConfirmOpen(false)}
