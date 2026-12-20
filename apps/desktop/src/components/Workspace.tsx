@@ -1069,6 +1069,7 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
         <DeferredWorkspaceView>
           <GroupChatView
             collab={collab}
+            viewScope={{ accountId: session?.user.id ?? null, workspace: effectiveWorkspace || null }}
             skills={ws.skills}
             onRefreshSkills={() => void ws.refreshSkills(effectiveWorkspace || undefined)}
             creation={groupCreation}

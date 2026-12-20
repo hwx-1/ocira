@@ -98,6 +98,8 @@ export function useCollab(enabled: boolean) {
   const [botRuns, setBotRuns] = useState<BotRun[]>([]);
   const [webhookStatus, setWebhookStatus] = useState<BotWebhookStatus | null>(null);
   const [groups, setGroups] = useState<GroupInfo[]>([]);
+  /** 首轮 group.list 已经有结果（成败均算）：页面据此才决定默认选中项，避免闪回 */
+  const [groupsLoaded, setGroupsLoaded] = useState(false);
   const [messages, setMessages] = useState<Record<string, GroupMessageView[]>>({});
   const [streamingMessages, setStreamingMessages] = useState<Record<string, GroupChatStreamItem[]>>({});
   const [groupTaskStreams, setGroupTaskStreams] = useState<Record<string, GroupTaskStreamItem>>({});
@@ -193,29 +195,33 @@ export function useCollab(enabled: boolean) {
   }, []);
 
   const refreshGroups = useCallback(async () => {
-    const list = await daemonRpc.request<GroupInfo[]>("group.list");
-    setGroups(list);
-    // 群被删除后清理本地缓存
-    const alive = new Set(list.map((g) => g.id));
-    for (const id of [...loadedRef.current]) {
-      if (!alive.has(id)) {
-        loadedRef.current.delete(id);
-        setMessages((prev) => {
-          const next = { ...prev };
-          delete next[id];
-          return next;
-        });
-        setStatuses((prev) => {
-          const next = { ...prev };
-          delete next[id];
-          return next;
-        });
-        setBoardTasks((prev) => {
-          const next = { ...prev };
-          delete next[id];
-          return next;
-        });
+    try {
+      const list = await daemonRpc.request<GroupInfo[]>("group.list");
+      setGroups(list);
+      // 群被删除后清理本地缓存
+      const alive = new Set(list.map((g) => g.id));
+      for (const id of [...loadedRef.current]) {
+        if (!alive.has(id)) {
+          loadedRef.current.delete(id);
+          setMessages((prev) => {
+            const next = { ...prev };
+            delete next[id];
+            return next;
+          });
+          setStatuses((prev) => {
+            const next = { ...prev };
+            delete next[id];
+            return next;
+          });
+          setBoardTasks((prev) => {
+            const next = { ...prev };
+            delete next[id];
+            return next;
+          });
+        }
       }
+    } finally {
+      setGroupsLoaded(true);
     }
   }, []);
 
@@ -1075,6 +1081,7 @@ export function useCollab(enabled: boolean) {
     retryBotRun,
     reviewBotRun,
     groups,
+    groupsLoaded,
     messages,
     streamingMessages,
     groupTaskStreams,
