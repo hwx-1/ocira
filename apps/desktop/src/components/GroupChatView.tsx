@@ -34,6 +34,13 @@ import {
 import type { ApprovalPolicy, GroupPlanOption, LocalSkillView, SandboxMode } from "@myagent/protocol-sdk";
 import type { CollabApi, GroupChatStreamItem } from "../hooks/useCollab";
 import { clearDraft, loadDraft, saveDraft } from "../lib/draft-store";
+import {
+  loadGroupListCollapsed,
+  loadLastGroupId,
+  resolveInitialGroupId,
+  saveGroupListCollapsed,
+  saveLastGroupId
+} from "../lib/group-view-prefs";
 import { usePrefs } from "../hooks/usePrefs";
 import { shouldSendPrompt } from "../lib/shortcuts";
 import { detectSummonTrigger, rankSummonSkills, resolveInlineSummons, stripSummonTrigger } from "../lib/summon-invocation";
@@ -140,31 +147,10 @@ const PRIMARY_BTN =
 const SECONDARY_BTN =
   "flex items-center justify-center gap-1.5 rounded-full bg-subtle px-3 py-1.5 text-[12.5px] font-medium text-fg-muted hover:bg-hover hover:text-fg disabled:opacity-50";
 
-/** 群聊列表折叠状态：手动选择持久化；窗口变窄时自动收起，保证右侧分屏有足够宽度 */
-const GROUP_LIST_COLLAPSED_KEY = "myagent.desktop.groupListCollapsed";
-const GROUP_LIST_AUTO_COLLAPSE_PX = 1120;
-
 /** 用户气泡最大宽度：与单聊一致，超过后换行，不再撑满整栏 */
 const GROUP_USER_BUBBLE_MAX = "max-w-[85%]";
 /** 气泡本体不设百分比宽度：百分比相对收窄后的外层才生效（见下方 wrapper） */
 const GROUP_USER_BUBBLE = "max-w-full";
-
-function loadGroupListCollapsed(): boolean | null {
-  try {
-    const raw = localStorage.getItem(GROUP_LIST_COLLAPSED_KEY);
-    return raw === null ? null : raw === "1";
-  } catch {
-    return null;
-  }
-}
-
-function saveGroupListCollapsed(collapsed: boolean) {
-  try {
-    localStorage.setItem(GROUP_LIST_COLLAPSED_KEY, collapsed ? "1" : "0");
-  } catch {
-    /* noop */
-  }
-}
 
 interface GroupChatViewProps {
   collab: CollabApi;
@@ -182,6 +168,8 @@ interface GroupChatViewProps {
   dockOpen?: boolean;
   toolbar?: React.ReactNode;
   onProjectPathChange?: (path: string | null) => void;
+  /** 账号作用域：上次打开的群聊与折叠态按账号隔离存储 */
+  accountKey?: string | null;
   permissions?: {
     mode: SandboxMode;
     approval: ApprovalPolicy;
@@ -287,7 +275,7 @@ function GroupStreamingMessageCard({
 }
 
 /** Orca Bot Group 式群聊：支持「轻量多 Bot 并发讨论」与「独立 worktree 并行派活」双模式 */
-export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, setCreation, projects, approvals, approvalBusy, onResolve, onOpenTask, disabled, dockOpen, toolbar, onProjectPathChange, permissions }: GroupChatViewProps) {
+export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, setCreation, projects, approvals, approvalBusy, onResolve, onOpenTask, disabled, dockOpen, toolbar, onProjectPathChange, accountKey = null, permissions }: GroupChatViewProps) {
   const { prefs } = usePrefs();
   const daemonSettings = useDaemonSettings(!disabled);
   const autoDispatchEnabled = daemonSettings.settings?.execution.groupChatAutoDispatch ?? true;
@@ -321,11 +309,8 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
   const [renaming, setRenaming] = useState(false);
   const [renameDraft, setRenameDraft] = useState("");
   const [replyTo, setReplyTo] = useState<{ id: number; author: string; snippet: string } | null>(null);
-  const [listCollapsed, setListCollapsed] = useState<boolean>(() => {
-    const saved = loadGroupListCollapsed();
-    if (typeof window !== "undefined" && window.innerWidth < GROUP_LIST_AUTO_COLLAPSE_PX) return true;
-    return saved ?? false;
-  });
+  // 列表面板只认用户手动切换的结果：没有任何记录时默认展开
+  const [listCollapsed, setListCollapsed] = useState<boolean>(() => loadGroupListCollapsed(accountKey) ?? false);
 
   const groupDraftKey = activeId ? `group:${activeId}` : "group:none";
   const shownGroupRef = useRef(activeId);
@@ -444,15 +429,6 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
     return () => document.removeEventListener("mousedown", onDown);
   }, [workersOpen]);
 
-  // 跨过断点时自动收起/展开一次；用户在同一宽度区间内仍可手动覆盖
-  useEffect(() => {
-    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
-    const query = window.matchMedia(`(max-width: ${GROUP_LIST_AUTO_COLLAPSE_PX - 1}px)`);
-    const onChange = (event: MediaQueryListEvent) => setListCollapsed(event.matches);
-    query.addEventListener("change", onChange);
-    return () => query.removeEventListener("change", onChange);
-  }, []);
-
   // 解析光标前的 @xxx 触发 Bot 自动补全，以及 /xxx 触发本机 Skill 召唤
   const mentionQuery = useMemo(() => {
     const before = text.slice(0, cursorPos);
@@ -502,9 +478,22 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
     setSkillIdx(0);
   }, [skillTrigger?.query]);
 
+  // 进入群聊页：优先回到上次打开的群聊；记录失效（群聊已删除）或当前群聊被移除时回退列表第一项
   useEffect(() => {
-    if (!activeId && collab.groups.length > 0) setActiveId(collab.groups[0].id);
-  }, [collab.groups, activeId]);
+    if (collab.groups.length === 0) return;
+    const ids = collab.groups.map((g) => g.id);
+    if (activeId && ids.includes(activeId)) return;
+    setActiveId(resolveInitialGroupId(ids, activeId ?? loadLastGroupId(accountKey)));
+  }, [collab.groups, activeId, accountKey]);
+
+  /** 切换群聊的唯一入口：状态与「上次打开的群聊」记忆同步落盘 */
+  const selectGroup = React.useCallback(
+    (groupId: string | null) => {
+      saveLastGroupId(groupId, accountKey);
+      setActiveId(groupId);
+    },
+    [accountKey]
+  );
 
   useEffect(() => {
     setHandoff(undefined);
@@ -521,6 +510,7 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
     setDismissedPlanMsgId(null);
     collab.closeWorker();
     if (activeId) {
+      saveLastGroupId(activeId, accountKey);
       void collab.openGroup(activeId).catch(() => undefined);
       void collab.refreshWorkers().catch(() => undefined);
     }
@@ -598,7 +588,7 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
   const toggleGroupList = () => {
     setListCollapsed((prev) => {
       const next = !prev;
-      saveGroupListCollapsed(next);
+      saveGroupListCollapsed(next, accountKey);
       return next;
     });
   };
@@ -1263,7 +1253,7 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
                 className={`mb-1 flex w-full items-center gap-2 rounded-xl px-2.5 py-2 text-left text-[12.5px] transition-colors ${
                   g.id === activeId ? "bg-active font-semibold text-fg" : "text-fg hover:bg-hover"
                 }`}
-                onClick={() => setActiveId(g.id)}
+                onClick={() => selectGroup(g.id)}
               >
                 <GroupFaces memberIds={g.memberIds} botOf={botOf} />
                 <div className="min-w-0 flex-1">
@@ -1496,7 +1486,9 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
                     if (!window.confirm(`确定删除群聊「${active.name}」吗？群消息、群交接和群内单聊会删除，Bot 与历史任务会保留。`)) return;
                     const deletingId = active.id;
                     void collab.deleteGroup(deletingId)
-                      .then(() => setActiveId((current) => current === deletingId ? null : current))
+                      .then(() => {
+                        if (shownGroupRef.current === deletingId) selectGroup(null);
+                      })
                       .catch((error) => setSendError(error instanceof Error ? error.message : String(error)));
                   }}
                 >
@@ -2046,7 +2038,7 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
             setMode("chat");
             setGroupView("messages");
             setSendMode("chat");
-            setActiveId(g.id);
+            selectGroup(g.id);
           }}
         />
       )}

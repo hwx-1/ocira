@@ -1082,6 +1082,7 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
             dockOpen={dockSplit}
             toolbar={<DockToolsButton />}
             onProjectPathChange={setGroupProjectPath}
+            accountKey={session?.user.id ?? session?.user.email ?? null}
             permissions={{
               mode: daemonSettings.settings.sandbox.mode,
               approval: daemonSettings.settings.approval.policy,
