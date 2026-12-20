@@ -191,3 +191,49 @@ it("self-heals stale worktree metadata via prune when recreating a removed workt
   expect(fs.existsSync(recreated.worktreePath)).toBe(true);
   expect(recreated.branch).toBe(stale.branch);
 }, 30_000);
+
+it("commits cleanly when ignored node_modules symlinks exist in the worktree (no git add ignored-pathspec exit 1)", () => {
+  const project = path.join(root, "node-symlink-repo");
+  fs.mkdirSync(path.join(project, "node_modules/pkg"), { recursive: true });
+  fs.mkdirSync(path.join(project, "src"), { recursive: true });
+  fs.writeFileSync(path.join(project, ".gitignore"), "node_modules\nnode_modules/\n");
+  fs.writeFileSync(path.join(project, "src/index.ts"), "export const v = 1;\n");
+  fs.writeFileSync(path.join(project, "node_modules/pkg/index.js"), "module.exports = 1;\n");
+  git(project, "init", "-q");
+  git(project, "add", ".");
+  git(project, "commit", "-qm", "init");
+
+  const info = createWorktree(project, "with-nm-symlink");
+  // Real worktree now contains symlinked ignored `node_modules`
+  expect(fs.lstatSync(path.join(info.worktreePath, "node_modules")).isSymbolicLink()).toBe(true);
+
+  fs.writeFileSync(path.join(info.worktreePath, "src/index.ts"), "export const v = 2;\n");
+  fs.writeFileSync(path.join(info.worktreePath, "src/extra.ts"), "export const extra = true;\n");
+
+  const reviewed = reviewWorktree(info);
+  const committed = commitWorktreeChanges(info, "update src", {
+    id: "attempt-nm",
+    reviewed,
+    prepare: () => "op-nm"
+  });
+  expect(committed.hasChanges).toBe(true);
+  expect(committed.changedFiles).toBe(2);
+  expect(committed.commitSha).toMatch(/^[a-f0-9]{40}$/);
+  const committedFiles = git(info.worktreePath, "diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD").split("\n");
+  expect(committedFiles.sort()).toEqual(["src/extra.ts", "src/index.ts"]);
+}, 30_000);
+
+it("excludes unignored node_modules directories without failing staging", () => {
+  const info = task("unignored-nm");
+  fs.mkdirSync(path.join(info.worktreePath, "node_modules/foo"), { recursive: true });
+  fs.writeFileSync(path.join(info.worktreePath, "node_modules/foo/bar.js"), "ignored\n");
+  fs.writeFileSync(path.join(info.worktreePath, "sub/file.txt"), "clean change\n");
+
+  const committed = commitWorktreeChanges(info, "clean change", {
+    id: "attempt-unignored-nm",
+    prepare: () => "op-unignored-nm"
+  });
+  expect(committed.commitSha).toMatch(/^[a-f0-9]{40}$/);
+  const committedFiles = git(info.worktreePath, "diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD").split("\n");
+  expect(committedFiles).toEqual(["sub/file.txt"]);
+}, 30_000);

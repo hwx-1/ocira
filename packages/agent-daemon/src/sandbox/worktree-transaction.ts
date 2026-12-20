@@ -67,13 +67,101 @@ function runGit(cwd: string, args: readonly string[], timeoutMs = GIT_TIMEOUT_MS
   }).trim();
 }
 
-function extractGitErrorDetail(err: unknown): string {
+function runGitRaw(
+  cwd: string,
+  args: readonly string[],
+  options: { timeoutMs?: number; env?: NodeJS.ProcessEnv; input?: Buffer } = {}
+): string {
+  return execFileSync("git", [...args], {
+    cwd,
+    env: options.env,
+    input: options.input,
+    encoding: "utf8",
+    timeout: options.timeoutMs ?? GIT_TIMEOUT_MS,
+    maxBuffer: 16 * 1024 * 1024,
+    stdio: [options.input ? "pipe" : "ignore", "pipe", "pipe"]
+  });
+}
+
+export function extractGitErrorDetail(err: unknown): string {
   if (err && typeof err === "object") {
     const stderr = (err as { stderr?: unknown }).stderr;
     if (typeof stderr === "string" && stderr.trim()) return stderr.trim();
     if (Buffer.isBuffer(stderr) && stderr.length > 0) return stderr.toString("utf8").trim();
   }
   return err instanceof Error ? err.message : String(err);
+}
+
+function hasNodeModulesSegment(filePath: string): boolean {
+  return filePath.split(/[\\/]/).includes("node_modules");
+}
+
+/**
+ * 解析 `git status --porcelain=v1 -z --untracked-files=all` 原始输出（不可 trim，首字符可能为空格）。
+ * 自动过滤任何位于 `node_modules` 下的路径，既避免把未忽略的依赖目录提交入库，
+ * 也彻底规避 Git 在 `git add -A -- . :(exclude)node_modules` 下遇到 `.gitignore` 忽略符号链接时以 exit 1 报错的已知缺陷。
+ */
+export function parsePorcelainV1Paths(raw: string): string[] {
+  if (!raw) return [];
+  const tokens = raw.split("\0");
+  const seen = new Set<string>();
+  const paths: string[] = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const entry = tokens[i];
+    if (entry.length < 4) continue;
+    const xy = entry.slice(0, 2);
+    const currentPath = entry.slice(3);
+    if (currentPath && !hasNodeModulesSegment(currentPath) && !seen.has(currentPath)) {
+      seen.add(currentPath);
+      paths.push(currentPath);
+    }
+    if (xy.includes("R") || xy.includes("C")) {
+      const origPath = tokens[++i];
+      if (origPath && !hasNodeModulesSegment(origPath) && !seen.has(origPath)) {
+        seen.add(origPath);
+        paths.push(origPath);
+      }
+    }
+  }
+  return paths;
+}
+
+/**
+ * 安全暂存工作树改动：先用 `status --porcelain=v1 -z` 列出真实非忽略改动并剔除 `node_modules`，
+ * 再通过 `--literal-pathspecs add -A --pathspec-from-file=- --pathspec-file-nul` 精确暂存。
+ * 彻底绕开 Git 对 `:(exclude)node_modules` 触发「The following paths are ignored: node_modules (exit 1)」的缺陷，
+ * 并内置锁冲突重试与真实 stderr 透出。
+ */
+function stageWorktreeChanges(worktreePath: string, env?: NodeJS.ProcessEnv): void {
+  const statusRaw = runGitRaw(
+    worktreePath,
+    ["--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=all", ...WORKTREE_COMMIT_PATHS],
+    { env }
+  );
+  const paths = parsePorcelainV1Paths(statusRaw);
+  if (paths.length === 0) return;
+
+  const payload = Buffer.from(`${paths.join("\0")}\0`, "utf8");
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      runGitRaw(
+        worktreePath,
+        ["--literal-pathspecs", "add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"],
+        { env, input: payload }
+      );
+      return;
+    } catch (err) {
+      const detail = extractGitErrorDetail(err);
+      if (isGitLockError(detail)) {
+        if (attempt === 0) {
+          sleepSync(LOCK_RETRY_DELAY_MS);
+          continue;
+        }
+        throw new WorktreeCommitError("GIT_LOCKED", "Git 索引锁被占用，无法暂存改动", detail);
+      }
+      throw new WorktreeCommitError("GIT_COMMIT_FAILED", "暂存工作树改动失败", detail);
+    }
+  }
 }
 
 function isGitLockError(detail: string): boolean {
@@ -135,7 +223,7 @@ function withIsolatedSnapshot<T>(
   const env = { ...process.env, GIT_INDEX_FILE: path.join(temp, "index") };
   try {
     runGit(info.worktreePath, ["read-tree", parent], GIT_TIMEOUT_MS, env);
-    runGit(info.worktreePath, ["add", "-A", ...WORKTREE_COMMIT_PATHS], GIT_TIMEOUT_MS, env);
+    stageWorktreeChanges(info.worktreePath, env);
     const tree = runGit(info.worktreePath, ["write-tree"], GIT_TIMEOUT_MS, env);
     return use({ branch: info.branch, parent, tree }, env);
   } finally {
@@ -253,7 +341,7 @@ export function commitWorktreeChanges(
 
   if (prepared || runGit(worktreePath, ["status", "--porcelain", ...WORKTREE_COMMIT_PATHS])) {
     if (prepared) runGit(worktreePath, ["read-tree", parent]);
-    runGit(worktreePath, ["add", "-A", ...WORKTREE_COMMIT_PATHS]);
+    stageWorktreeChanges(worktreePath);
   }
   const tree = runGit(worktreePath, ["write-tree"]);
   if (prepared && tree !== prepared.snapshot.tree) {
