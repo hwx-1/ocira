@@ -56,6 +56,7 @@ import {
 } from "../lib/group-dispatch";
 import { useDaemonSettings } from "../hooks/useDaemonSettings";
 import { isUnconfirmedGroupSendError } from "../lib/group-recovery";
+import { countOpenBoardTasks } from "../lib/group-board-state";
 import { chatColumnMax, chatScrollColumn } from "../lib/layout-column";
 import { useScrollAnchor } from "../lib/scroll-anchor";
 import { SummonMenu, TurnSkillBadges } from "./SummonMenu";
@@ -350,6 +351,7 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
   const streamingList = activeId ? collab.streamingMessages[activeId] ?? [] : [];
   const statuses = activeId ? collab.statuses[activeId] ?? [] : [];
   const boardTasks = activeId ? collab.boardTasks[activeId] ?? [] : [];
+  const boardOpenCount = countOpenBoardTasks(boardTasks);
   const groupWorkers = useMemo(
     () => (activeId ? collab.workers.filter((w) => w.groupId === activeId) : []),
     [collab.workers, activeId]
@@ -1365,13 +1367,17 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
                     aria-label="任务板"
                     aria-pressed={groupView === "board"}
                     title="任务板"
-                    onClick={() => setGroupView("board")}
+                    onClick={() => {
+                      setGroupView("board");
+                      // 进入任务板时对齐一次快照：断线或列表请求在途时事件可能已被丢弃。
+                      void collab.refreshBoard(active.id).catch(() => undefined);
+                    }}
                   >
                     <ListChecks size={11} />
                     <span>任务板</span>
-                    {boardTasks.some((t) => t.status === "open") && (
+                    {boardOpenCount > 0 && (
                       <span className="rounded-full bg-active px-1.5 text-[10px] font-medium text-fg">
-                        {boardTasks.filter((t) => t.status === "open").length}
+                        {boardOpenCount}
                       </span>
                     )}
                   </button>

@@ -5,6 +5,7 @@ import { formatKeys } from "../lib/shortcuts";
 import { relativeTime, type BotInfo, type GroupBoardTaskView } from "../lib/workspace-types";
 import { BotAvatar } from "./BotAvatar";
 import { chatScrollColumn } from "../lib/layout-column";
+import { countOpenBoardTasks } from "../lib/group-board-state";
 
 const STATUS_LABEL: Record<GroupBoardTaskView["status"], string> = {
   open: "待认领",
@@ -80,7 +81,7 @@ export function GroupBoardPanel({ tasks, bots, disabled, onCreate, onCancel, onD
   const blockedDeletion = new Set(tasks.flatMap(task => task.prerequisiteId
     && !["failed", "cancelled", "completed"].includes(task.status) ? [task.prerequisiteId] : []));
   const empty = tasks.length === 0;
-  const openCount = tasks.filter((task) => task.status === "open").length;
+  const openCount = countOpenBoardTasks(tasks);
   const completed = tasks.filter((task) => task.status === "completed").length;
   const locked = disabled || busy;
   const canPublish = !locked && !assignedUnavailable && !predecessorUnavailable && Boolean(title.trim() && instruction.trim());

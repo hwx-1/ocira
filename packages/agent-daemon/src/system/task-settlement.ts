@@ -6,6 +6,7 @@ import { daemonDb as db, type TaskRow } from "../db/sqlite.js";
 import {
   WorktreeCommitError, commitWorktreeChanges, inspectWorktreeCommit, type WorktreeInfo, type WorktreeRevision
 } from "../sandbox/git-worktree.js";
+import { extractGitErrorDetail } from "../sandbox/worktree-transaction.js";
 import { boardFor, groupDelivery, persistOutcome, type TaskEvent, type TaskOutcome } from "./task-outcomes.js";
 import { openCheckpoint, readCheckpoint, receiptSummary } from "./task-checkpoint.js";
 import { recordBotReminder } from "./bot-reminders.js";
@@ -177,7 +178,7 @@ function settleWorktreeCommit(
     console.error(`[Daemon] 任务 ${task.id} 工作树自动提交失败`, err);
     const error = err instanceof WorktreeCommitError
       ? err.userMessage()
-      : new WorktreeCommitError("GIT_COMMIT_FAILED", err instanceof Error ? err.message : String(err)).userMessage();
+      : new WorktreeCommitError("GIT_COMMIT_FAILED", "Git 提交失败", extractGitErrorDetail(err)).userMessage();
     return {
       intent: {
         operationId: intent.operationId,
