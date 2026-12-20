@@ -1375,7 +1375,11 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
                     aria-label="任务板"
                     aria-pressed={groupView === "board"}
                     title="任务板"
-                    onClick={() => setGroupView("board")}
+                    onClick={() => {
+                      setGroupView("board");
+                      // 进入任务板时对齐一次快照：事件在断线或列表请求在途时可能被丢弃。
+                      void collab.refreshBoard(active.id).catch(() => undefined);
+                    }}
                   >
                     <ListChecks size={11} />
                     <span>任务板</span>

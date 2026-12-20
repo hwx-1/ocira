@@ -111,6 +111,9 @@ export function useCollab(enabled: boolean) {
   const [openRunId, setOpenRunId] = useState<string | null>(null);
   const [runDetail, setRunDetail] = useState<RunDetail | null>(null);
   const loadedRef = useRef<Set<string>>(new Set());
+  /** 镜像 boardTasks，供事件回调同步判断该群任务板是否已有快照（不依赖闭包 state） */
+  const boardTasksRef = useRef<Record<string, GroupBoardTaskView[]>>({});
+  boardTasksRef.current = boardTasks;
   /** 转录游标（事件驱动的增量拉取要读到最新值，不能依赖闭包里的 state） */
   const cursorRef = useRef<Record<string, number>>({});
   const openWorkerRef = useRef<string | null>(null);
@@ -468,6 +471,16 @@ export function useCollab(enabled: boolean) {
     /** 把当前窗口内累积的高频流式事件一次性写入状态（同一轮事件走一次 React 更新） */
     let runRefreshTimer: number | undefined;
     let runListDirty = false;
+    /** 事件落在「该群任务板列表还没返回」的窗口里时去抖补拉一次全量，避免事件被丢弃后长期停在旧快照 */
+    const boardResyncTimers = new Map<string, number>();
+    const scheduleBoardResync = (groupId: string) => {
+      if (!groupId || boardResyncTimers.has(groupId)) return;
+      const timer = window.setTimeout(() => {
+        boardResyncTimers.delete(groupId);
+        void refreshBoard(groupId).catch(() => undefined);
+      }, 300);
+      boardResyncTimers.set(groupId, timer);
+    };
     let runDetailDirty: string | undefined;
     const scheduleRunRefresh = (runId: string, refreshList: boolean) => {
       runListDirty ||= refreshList;
@@ -715,6 +728,8 @@ export function useCollab(enabled: boolean) {
       if (type === "group.board.updated") {
         const groupId = String(ev.groupId ?? "");
         const task = ev.task as GroupBoardTaskView;
+        // 列表还没返回时上一版会直接把事件丢弃。只在已打开该群（列表请求在途或失败）时补拉全量。
+        if (loadedRef.current.has(groupId) && !boardTasksRef.current[groupId]) scheduleBoardResync(groupId);
         setBoardTasks((prev) => {
           const list = prev[groupId];
           if (!list) return prev;
@@ -784,6 +799,8 @@ export function useCollab(enabled: boolean) {
       unsubState();
       unsubEvent();
       if (runRefreshTimer !== undefined) window.clearTimeout(runRefreshTimer);
+      for (const timer of boardResyncTimers.values()) window.clearTimeout(timer);
+      boardResyncTimers.clear();
       runRequest.current++;
       pendingGroupChatRef.current.clear();
       pendingGroupTaskRef.current.clear();
@@ -792,7 +809,7 @@ export function useCollab(enabled: boolean) {
         streamFlushTimerRef.current = null;
       }
     };
-  }, [enabled, refreshBots, refreshAutomations, refreshBotRuns, refreshGroups, refreshWorkers, refreshRuns, openGroup, refreshStatuses, refreshWorkerDetail, refreshRunDetail, acceptGroupMessages]);
+  }, [enabled, refreshBots, refreshAutomations, refreshBotRuns, refreshGroups, refreshWorkers, refreshRuns, openGroup, refreshStatuses, refreshWorkerDetail, refreshRunDetail, acceptGroupMessages, refreshBoard]);
 
   // ---------- 机器人 ----------
 
