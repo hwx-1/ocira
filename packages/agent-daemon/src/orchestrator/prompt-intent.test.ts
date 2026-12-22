@@ -65,4 +65,12 @@ describe("按意图区分简洁完成要求（对齐 Codex）", () => {
     expect(edit).toContain("实际改动与验证结果");
     expect(edit).toContain("不要填充空小节");
   });
+
+  it("诊断定位与产出补丁/修复方案类请求不误判为强制改文件，真正要求修改代码时仍识别为 edit", () => {
+    expect(resolveTurnIntent("任务目标：定位 dispatch 派活未写入任务板的链路断点，给出修复建议")).toBe("default");
+    expect(resolveTurnIntent("核对群聊消息发送者头像字段在三层的真实提供情况并产出补丁方案")).toBe("default");
+    expect(resolveTurnIntent("只读核查后端鉴权代码")).toBe("default");
+    expect(resolveTurnIntent("先给修改方案，然后直接修复项目代码")).toBe("edit");
+    expect(resolveTurnIntent("核对并按需修复 app.ts 项目代码")).toBe("edit");
+  });
 });

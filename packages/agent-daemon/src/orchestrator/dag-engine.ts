@@ -43,10 +43,10 @@ import { resolveTaskTools } from "../plugin-runtime/task-tools.js";
 import { ConversationCollaborators } from "./conversation-collaborators.js";
 import { EphemeralAgentSwarm } from "./ephemeral-swarm.js";
 import {
+  assessNoChangeDelivery,
   assessNodeOutput,
   describeNodeOutputProblem,
-  isIntroOnlyOutput,
-  isVerifiedNoChangeCompletion
+  isIntroOnlyOutput
 } from "./output-guards.js";
 import {
   assessVerification, formatDependencyHandoffs, toolTargetFromArgs,
@@ -104,6 +104,7 @@ export interface RuntimeDagNode extends PlannedDagNode {
   askedQuestionsText?: string;
   inputSections?: TaskInput["sections"];
   mayHaveSideEffects?: boolean;
+  canWriteWorkspace?: boolean;
   toolEventsObservable?: boolean;
   toolLedger?: ToolLedgerEntry[];
 }
@@ -992,7 +993,8 @@ ${expertsCatalogText}
       }
 
       const waitingForUser = intent === "clarify" || workNodes.some((node) => node.requestedUserInput === true);
-      if (evidenceBefore && !waitingForUser) {
+      const hasWriteCapableNode = workNodes.some((node) => node.canWriteWorkspace !== false);
+      if (evidenceBefore && !waitingForUser && hasWriteCapableNode) {
         let evidenceAfter = await snapshotWorkspace(evidenceRoots, abortSignal);
         const ledgerHadAppliedEdit = workNodes.some((n) =>
           (n.toolLedger ?? []).some((e) => {
@@ -1005,44 +1007,49 @@ ${expertsCatalogText}
           if (!ledgerHadAppliedEdit) {
             throw new Error("无法核验本轮工作区的文件改动（目录不可读或超过核验上限），未将任务标记为完成；请检查工作区后重试");
           }
-        } else {
-          if (evidenceBefore.digest === evidenceAfter.digest && !isVerifiedNoChangeCompletion(workNodes)) {
-            if (workNodes.every((node) => node.toolEventsObservable === true && !node.mayHaveSideEffects)) {
-              if (hasDeclarations) throw new Error("声明范围内未观察到实际修改，不扩大写入权限重试");
-              // Allow one delivery attempt after known local reads. Shell, writes, plugins and opaque CLI calls are never replayed.
-              const priorOutput = workNodes.map((node) => `【${node.title}】${node.output ?? ""}`).join("\n").slice(-8000);
-              const retry: RuntimeDagNode = {
-                id: nid("delivery_retry"), title: "继续执行并交付实际修改", expertId: forcedExpertId ?? workNodes[0]?.expertId ?? DEFAULT_GENERAL_EXPERT_ID,
-                instruction: `原始任务：${userPrompt}\n\n此前的输出：${priorOutput}\n\n系统未观察到本轮文件改动。请沿用已查明的事实和已确认的选择，避免重复提问。请实际使用可用工具（优先 fs.editFile / fs.writeFile）完成用户要求，不要只输出计划。如果确实需要用户拍板决策，请调用 user.ask；如果需求已满足或缺少权限，请明确给出证据，不得虚报完成。`,
-                dependsOn: [], isVerificationStep: false, status: "pending", retryCount: 0
-              };
-              nodeMap.set(retry.id, retry);
-              workNodes.push(retry);
-              this.emitNodeStatus(taskId, retry, "\n↪ [继续执行] 本轮尚未产生实际改动，将在原权限范围内再尝试一次。\n");
-              await this.runSingleExpertNode(taskId, retry, nodeMap, workspaceRoot, allSystemTools, modelSelection, abortSignal, extraRoots, executionContextPrefix, swarm, round, memoryContext, groupHandoff, groupBotPrompt, turn);
-              this.throwIfAborted(abortSignal);
-              if (retry.status !== "completed") throw new Error("尝试继续执行后仍未完成，请检查节点错误和权限");
-              if (retry.requestedUserInput) {
-                const rec = collectTurnRecord();
-                this.hooks.onTurnCompleted?.({ taskId, round, signal: abortSignal, status: "waiting_input", input: pendingInput(), assistantOutput: rec.assistantOutput, toolSummary: rec.toolSummary });
-                this.hooks.broadcast({
-                  type: "dag.node_update",
-                  taskId,
-                  nodeId: nid("summary"),
-                  expertId: "system-orchestrator",
-                  title: "编排汇总",
-                  status: "completed",
-                  outputChunk: "\n等待用户回答。\n"
-                });
-                this.emitFinalAnswer(taskId, round, "waiting_input", rec.assistantOutput, rec.finalAnswerNodeId);
-                return "waiting_input" as const;
-              }
-              evidenceAfter = await snapshotWorkspace(evidenceRoots, abortSignal);
-              if (!evidenceAfter.ok) throw new Error("继续执行后无法核验工作区改动，未将任务标记为完成");
+        } else if (evidenceBefore.digest === evidenceAfter.digest) {
+          let noChangeVerdict = assessNoChangeDelivery(workNodes);
+          if (noChangeVerdict.decision === "retry" && workNodes.every((node) => node.toolEventsObservable === true && !node.mayHaveSideEffects)) {
+            if (hasDeclarations) throw new Error("声明范围内未观察到实际修改，不扩大写入权限重试");
+            // Allow one delivery attempt after known local reads. Shell, writes, plugins and opaque CLI calls are never replayed.
+            const priorOutput = workNodes.map((node) => `【${node.title}】${node.output ?? ""}`).join("\n").slice(-8000);
+            const retry: RuntimeDagNode = {
+              id: nid("delivery_retry"), title: "继续执行并交付实际修改", expertId: forcedExpertId ?? workNodes[0]?.expertId ?? DEFAULT_GENERAL_EXPERT_ID,
+              instruction: `原始任务：${userPrompt}\n\n此前的输出：${priorOutput}\n\n系统未观察到本轮文件改动。请沿用已查明的事实和已确认的选择，避免重复提问。请实际使用可用工具（优先 fs.editFile / fs.writeFile）完成用户要求，不要只输出计划。如果确实需要用户拍板决策，请调用 user.ask；如果需求已满足或缺少权限，请明确给出证据，不得虚报完成。`,
+              dependsOn: [], isVerificationStep: false, status: "pending", retryCount: 0
+            };
+            nodeMap.set(retry.id, retry);
+            workNodes.push(retry);
+            this.emitNodeStatus(taskId, retry, "\n↪ [继续执行] 本轮尚未产生实际改动，将在原权限范围内再尝试一次。\n");
+            await this.runSingleExpertNode(taskId, retry, nodeMap, workspaceRoot, allSystemTools, modelSelection, abortSignal, extraRoots, executionContextPrefix, swarm, round, memoryContext, groupHandoff, groupBotPrompt, turn);
+            this.throwIfAborted(abortSignal);
+            if (retry.status !== "completed") throw new Error("尝试继续执行后仍未完成，请检查节点错误和权限");
+            if (retry.requestedUserInput) {
+              const rec = collectTurnRecord();
+              this.hooks.onTurnCompleted?.({ taskId, round, signal: abortSignal, status: "waiting_input", input: pendingInput(), assistantOutput: rec.assistantOutput, toolSummary: rec.toolSummary });
+              this.hooks.broadcast({
+                type: "dag.node_update",
+                taskId,
+                nodeId: nid("summary"),
+                expertId: "system-orchestrator",
+                title: "编排汇总",
+                status: "completed",
+                outputChunk: "\n等待用户回答。\n"
+              });
+              this.emitFinalAnswer(taskId, round, "waiting_input", rec.assistantOutput, rec.finalAnswerNodeId);
+              return "waiting_input" as const;
             }
-            if (evidenceBefore.digest === evidenceAfter.digest && !isVerifiedNoChangeCompletion(workNodes)) {
-              throw new Error("未检测到本轮工作区的文件改动，不能仅凭文字标记任务完成；若原代码已满足需求，请提供检查证据并与用户确认");
-            }
+            evidenceAfter = await snapshotWorkspace(evidenceRoots, abortSignal);
+            if (!evidenceAfter.ok) throw new Error("继续执行后无法核验工作区改动，未将任务标记为完成");
+            noChangeVerdict = assessNoChangeDelivery(workNodes);
+          }
+          if (evidenceBefore.digest === evidenceAfter.digest && noChangeVerdict.decision !== "allow") {
+            const detail = noChangeVerdict.reason === "write-failed"
+              ? "写入工具执行失败或被拒绝，且未检测到本轮工作区的文件改动"
+              : noChangeVerdict.reason === "false-edit-claim"
+                ? "未检测到本轮工作区的文件改动，不能声称已完成文件修改"
+                : "未检测到本轮工作区的文件改动，不能仅凭文字标记任务完成；若原代码已满足需求，请提供检查证据并与用户确认";
+            throw new Error(detail);
           }
         }
       }
@@ -1373,10 +1380,22 @@ ${expertsCatalogText}
       const structuredHistory = rootHistory
         ? this.hooks.getConversationMessages?.(taskId, round, promptWithContext)
         : undefined;
+      const sandboxReadOnly = engineSettings.get().sandbox?.mode === "read-only";
+      const expertCanWrite = hasCapability(expert, "code") || hasCapability(expert, "terminal");
+      const hasWritableTool =
+        Object.keys(allSystemTools).length === 0
+          ? expertCanWrite
+          : Object.keys(allNodeTools).some((name) => {
+              const canonical = name.replaceAll("_", ".");
+              return canonical === "fs.editFile" || canonical === "fs.writeFile" || canonical === "fs.writeAsset" || canonical === "pty.execCommand";
+            });
+      const allowWrite = !contract && !sandboxReadOnly && !node.writePaths && !node.clarification && !turn?.limits?.noWrite && expertCanWrite && hasWritableTool;
+      const scopedWriteAllowed = Array.isArray(node.writePaths) && node.writePaths.length > 0 && !sandboxReadOnly && !node.clarification && !turn?.limits?.noWrite && hasWritableTool;
+      node.canWriteWorkspace = allowWrite || scopedWriteAllowed;
       const execute = this.hooks.runAgentLoop ?? runAgentLoop;
       let { fullOutput, finalText, continuedBody, finishReason } = await execute({
         taskId, round, node, expert, modelSelection, workspaceRoot, signal: abortSignal, prompt: promptWithContext,
-        allowWrite: !contract && !node.writePaths && !node.clarification && !turn?.limits?.noWrite && (hasCapability(expert, "code") || hasCapability(expert, "terminal")),
+        allowWrite,
         systemPrompt, contextSources, structuredHistory, groupHandoff, tools,
         ...(toolProfile ? { getStepTools: () => {
           const current = toolProfile.snapshot();

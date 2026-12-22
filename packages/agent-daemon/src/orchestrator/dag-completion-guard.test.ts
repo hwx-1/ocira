@@ -3,14 +3,26 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import os from "node:os";
 
-const state = vi.hoisted(() => ({ stream: vi.fn(), upsertDagNode: vi.fn() }));
+const state = vi.hoisted(() => ({ stream: vi.fn(), upsertDagNode: vi.fn(), sandboxMode: "workspace-write" as "read-only" | "workspace-write" | "full-access" }));
 vi.mock("../db/sqlite.js", () => ({ daemonDb: { getTask: () => undefined, getBot: () => undefined, upsertDagNode: state.upsertDagNode, recordUsage: vi.fn(), recordToolCall: vi.fn() } }));
 vi.mock("../experts/loader.js", () => {
-  const expert = { id: "coder", name: "Coder", systemPrompt: "expert-system", allowedTools: [], verification: [], capabilities: ["code"], modelPreference: { temperature: 0, tier: "coding", preferredModelId: "m1" } };
-  return { expertRegistry: { getExpert: (id: string) => id === "coder" ? expert : undefined, listExperts: () => [expert], listAutoRoutableExperts: () => [], filterToolsForExpert: () => ({}) }, rankExperts: () => [{ expert, score: 1 }], resolveExpertCandidate: () => expert, hasCapability: () => true };
+  const expert = { id: "coder", name: "Coder", systemPrompt: "expert-system", allowedTools: [] as string[], verification: [] as string[], capabilities: ["code"], modelPreference: { temperature: 0, tier: "coding", preferredModelId: "m1" } };
+  const auditor = { id: "expert-security-auditor", name: "Security Auditor", systemPrompt: "仅审查，不修改文件。", allowedTools: ["fs.readFile", "fs.searchCode", "git.status"], verification: [] as string[], capabilities: ["read", "git"], modelPreference: { temperature: 0.1, tier: "reasoning", preferredModelId: "m1" } };
+  const map: Record<string, typeof expert> = { coder: expert, "expert-security-auditor": auditor };
+  return {
+    expertRegistry: {
+      getExpert: (id: string) => map[id],
+      listExperts: () => [expert, auditor],
+      listAutoRoutableExperts: () => [],
+      filterToolsForExpert: () => ({})
+    },
+    rankExperts: () => [{ expert, score: 1 }],
+    resolveExpertCandidate: () => expert,
+    hasCapability: (exp: { capabilities?: string[] }, cap: string) => Boolean(exp.capabilities?.includes("all") || exp.capabilities?.includes(cap))
+  };
 });
 vi.mock("../model-pool/gateway.js", () => ({ modelPool: { streamWithFallback: state.stream } }));
-vi.mock("../system/settings.js", () => ({ engineSettings: { get: () => ({ execution: { maxNodesPerTask: 1 } }) } }));
+vi.mock("../system/settings.js", () => ({ engineSettings: { get: () => ({ execution: { maxNodesPerTask: 1 }, sandbox: { mode: state.sandboxMode } }) } }));
 vi.mock("../system/directives.js", () => ({ buildDirectives: () => "" }));
 vi.mock("../system/bot-store.js", () => ({ loadBotPrompt: () => "" }));
 vi.mock("../model-provider-runtime/global.js", () => ({ providerRegistry: { generate: vi.fn() } }));
@@ -29,7 +41,7 @@ function setup(nodes = [node]) {
 const selected = { endpointId: "provider:cDE=.eA==", source: "byok" as const, strict: true };
 const tempDirs: string[] = [];
 afterEach(async () => { await Promise.all(tempDirs.splice(0).map((dir) => fs.rm(dir, { recursive: true, force: true }))); });
-beforeEach(() => { state.stream.mockReset(); state.upsertDagNode.mockReset(); });
+beforeEach(() => { state.stream.mockReset(); state.upsertDagNode.mockReset(); state.sandboxMode = "workspace-write"; });
 
 describe("DAG 续跑与完成判定", () => {
   it("DAG 只向每个节点派发一次循环，依赖仅收到前一节点的交付", async () => {
@@ -310,6 +322,77 @@ describe("DAG 续跑与完成判定", () => {
       ]);
     });
     await expect(orchestrator.executeTask("t2", "请修复项目代码", dir, "coder", selected)).rejects.toThrow(/未检测到本轮/);
+  });
+
+  it("只读专家（如安全审计官）收到含修改词汇的任务时，不误触发无改动报错或写文件重试", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "delivery-readonly-expert-")); tempDirs.push(dir);
+    await fs.writeFile(path.join(dir, "app.ts"), "export const ok = true;\n");
+    state.stream.mockImplementationOnce((params) => {
+      params.onRoute({ endpointId: "p", logicalModelId: "p", toolEventsObservable: true });
+      return streamOf([
+        { type: "tool-call", toolCallId: "r1", toolName: "fs_readFile", args: { filePath: "app.ts" } },
+        { type: "tool-result", toolCallId: "r1", toolName: "fs_readFile", result: { content: "export const ok = true;\n" } },
+        { type: "step-finish" },
+        { type: "text-delta", textDelta: "已完成链路定位与安全审计，发现 1 处越权风险，建议由后端节点修复。\n[VERIFY_PASSED]" },
+        { type: "finish", finishReason: "stop" }
+      ]);
+    });
+    const auditNode = { ...node, expertId: "expert-security-auditor", title: "安全审计与定位" };
+    const { orchestrator } = setup([auditNode]);
+    await expect(
+      orchestrator.executeTask("t-audit", "定位并解决项目权限代码问题", dir, "expert-security-auditor", selected)
+    ).resolves.toBeUndefined();
+    expect(state.stream).toHaveBeenCalledTimes(1);
+  });
+
+  it("全局沙箱为只读模式时，不要求工作区文件改动", async () => {
+    state.sandboxMode = "read-only";
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "delivery-readonly-sandbox-")); tempDirs.push(dir);
+    await fs.writeFile(path.join(dir, "app.ts"), "export const ok = true;\n");
+    state.stream.mockImplementationOnce((params) => {
+      params.onRoute({ endpointId: "p", logicalModelId: "p", toolEventsObservable: true });
+      return streamOf([
+        { type: "tool-call", toolCallId: "r1", toolName: "fs_readFile", args: { filePath: "app.ts" } },
+        { type: "tool-result", toolCallId: "r1", toolName: "fs_readFile", result: { content: "export const ok = true;\n" } },
+        { type: "step-finish" },
+        { type: "text-delta", textDelta: "当前处于只读沙箱，已核查 app.ts 并给出修改方案。" },
+        { type: "finish", finishReason: "stop" }
+      ]);
+    });
+    const { orchestrator } = setup();
+    await expect(orchestrator.executeTask("t-ro", "请修复项目代码", dir, "coder", selected)).resolves.toBeUndefined();
+    expect(state.stream).toHaveBeenCalledTimes(1);
+  });
+
+  it("有写权限节点完成真实核查并给出有据自然语言结论（不含特定口令词）时，允许 0 改动结案；虚报已修改则继续拦截", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "delivery-grounded-report-")); tempDirs.push(dir);
+    await fs.writeFile(path.join(dir, "app.ts"), "export const avatar = true;\n");
+    state.stream.mockImplementationOnce((params) => {
+      params.onRoute({ endpointId: "p", logicalModelId: "p", toolEventsObservable: true });
+      return streamOf([
+        { type: "tool-call", toolCallId: "r1", toolName: "fs_readFile", args: { filePath: "app.ts" } },
+        { type: "tool-result", toolCallId: "r1", toolName: "fs_readFile", result: { content: "export const avatar = true;\n" } },
+        { type: "step-finish" },
+        { type: "text-delta", textDelta: "已核对 app.ts 第 1 行，本次是链路定位和安全审查，没有修改文件。[VERIFY_PASSED]" },
+        { type: "finish", finishReason: "stop" }
+      ]);
+    });
+    const { orchestrator } = setup();
+    await expect(orchestrator.executeTask("t-grounded", "排查并修复项目代码", dir, "coder", selected)).resolves.toBeUndefined();
+    expect(state.stream).toHaveBeenCalledTimes(1);
+
+    state.stream.mockReset();
+    state.stream.mockImplementation((params) => {
+      params.onRoute({ endpointId: "p", logicalModelId: "p", toolEventsObservable: true });
+      return streamOf([
+        { type: "tool-call", toolCallId: "r1", toolName: "fs_readFile", args: { filePath: "app.ts" } },
+        { type: "tool-result", toolCallId: "r1", toolName: "fs_readFile", result: { content: "export const avatar = true;\n" } },
+        { type: "step-finish" },
+        { type: "text-delta", textDelta: "已完成全部代码修复，已修改以下文件：app.ts。" },
+        { type: "finish", finishReason: "stop" }
+      ]);
+    });
+    await expect(orchestrator.executeTask("t-fake-claim", "排查并修复项目代码", dir, "coder", selected)).rejects.toThrow(/未检测到本轮/);
   });
 
 });

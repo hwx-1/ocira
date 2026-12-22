@@ -98,6 +98,8 @@ export interface NoChangeCandidateNode {
   status: string;
   output?: string;
   deliverable?: string;
+  /** 该节点实际是否具备工作区写入能力；只读专家/只读沙箱/noWrite 节点为 false。 */
+  canWriteWorkspace?: boolean;
   toolEventsObservable?: boolean;
   toolLedger?: Array<{
     toolName: string;
@@ -106,13 +108,45 @@ export interface NoChangeCandidateNode {
   }>;
 }
 
+export type NoChangeDeliveryDecision = "allow" | "retry" | "reject";
+
+export interface NoChangeDeliveryVerdict {
+  decision: NoChangeDeliveryDecision;
+  reason:
+    | "empty-nodes"
+    | "incomplete-node"
+    | "read-only-scope"
+    | "coordination-yield"
+    | "grounded-inspection"
+    | "opaque-tool-events"
+    | "write-failed"
+    | "no-observed-inspection"
+    | "false-edit-claim"
+    | "stalling-question"
+    | "hollow-completion";
+}
+
 const INSPECTION_TOOL_NAMES = new Set([
   "fs.readFile",
   "fs.listDir",
   "fs.searchCode",
+  "fs.glob",
   "git.status",
   "git.diff",
-  "pty.execCommand"
+  "git.fileDiff",
+  "git.log",
+  "git.show",
+  "pty.execCommand",
+  "group.readSource",
+  "group.boardStatus",
+  "history.readRound",
+  "web.fetch",
+  "web.search",
+  "browser.fetch",
+  "skill.host.read",
+  "skill.host.readResource",
+  "collab.listBots",
+  "collab.listHosts"
 ]);
 
 const WRITE_TOOL_NAMES = new Set([
@@ -124,36 +158,59 @@ const WRITE_TOOL_NAMES = new Set([
 const COORDINATION_TOOL_NAMES = new Set([
   "collab.createGate",
   "collab.askBot",
-  "collab.replyMail"
+  "collab.replyMail",
+  "collab.postStatus",
+  "group.publishTask",
+  "group.createTask",
+  "group.report",
+  "group.completeTask",
+  "agent.publishTask"
 ]);
 
-const NO_CHANGE_CONCLUSION_RE =
-  /(?:无需(?:修改|改动|变更|调整|代码改动|再次修改)|不需要(?:修改|改动|变更|调整)|已(?:经)?(?:满足|实现|具备|对齐|存在|一致)|本轮(?:为)?只读(?:核查|核对|排查|巡检|验收)|只读(?:核查|核对|确认|分析)(?:完成|结果|结论)|未发现需要修改|无代码改动|确认无需|no (?:code )?changes? (?:are )?(?:needed|required)|already (?:implemented|satisfied|aligned|in place)|nothing to change|read-only (?:check|audit|verification) (?:complete|completed|done))/i;
+function isInspectionToolName(normalized: string): boolean {
+  return INSPECTION_TOOL_NAMES.has(normalized) || normalized.startsWith("mcp.");
+}
 
 const FALSE_EDIT_CLAIM_RE =
-  /(?:已完成(?:全部)?(?:代码)?(?:修改|修复|重构|改动)|已(?:修改|重写|新增|更新)了?(?:以下)?文件|modified files?:|updated the following files)/i;
+  /(?<![未没有并未尚未不曾无需不需要])(?:已完成(?:全部|本轮)?(?:代码)?(?:修改|修复|重构|改动|改造)|已(?:修改|重写|新增|更新)了?(?:以下|相关)?文件)|\b(?:modified|updated|edited) the following files\b|\bmodified files?:/i;
+
+const STALLING_CONFIRMATION_RE =
+  /(?:(?:是否|要(?:不要)?|需要|可以|能否)我?(?:按|根据|继续|现在|直接)?[^。\n]{0,28}(?:修改|改动|执行|实现|修复|继续|开始|动手|推进|应用|重构|改代码|写代码)[吗嘛]?[？?]|(?:should i|shall i|would you like me to|do you want me to)\s+[^.\n]{0,60}(?:proceed|apply|edit|modify|fix|implement|make (?:the |these )?changes?)\??)\s*$/i;
+
+const HOLLOW_COMPLETION_RE =
+  /^(?:已(?:经)?(?:完成|处理|解决|搞定|结束|修改|修复)(?:了)?|完成了?|搞定了?|好的|ok|done|completed|finished|all set)[。！!.~\s]*$/i;
 
 /**
- * Codex 对齐的无改动核验放行判定：
- * 1) 群聊协作挂起：已真实成功调用决策门/跨 Bot 协作工具（`collab.createGate` / `collab.askBot` / `collab.replyMail`）
- *    且无失败/被拒写入时，允许 0 文件改动自然结束本轮等待唤醒；
- * 2) 只读核查结案：全部工作节点正常完成、工具事件可观测、至少执行过真实只读核查工具、不存在失败/被拒的写入尝试，
- *    且最终结论明确基于核查证据说明「无需修改 / 已满足 / 只读核查完成」（且未虚报已改文件）时，
- *    允许以 0 文件改动正常完成；对零工具空口声称或写入被拒的情况继续严格拦截。
+ * Codex 对齐的无改动交付判定（结构化 verdict，不再依赖脆性关键词白名单）：
+ * 1) 只读执行域（read-only-scope）：本轮所有节点均无工作区写入能力（如只读审计专家、只读沙箱、noWrite 限制），
+ *    天然不可能产生文件改动，直接放行；
+ * 2) 协作挂起（coordination-yield）：已成功调用决策门/跨 Bot 协作/任务板派发工具且无失败写入，直接放行；
+ * 3) 有据核查结案（grounded-inspection）：工具事件可观测、存在真实核查工具成功回执、无失败/被拒写入、
+ *    未虚报已改文件、未发出敷衍空话或停滞式确认反问，即视为合法的 0 改动交付并放行；
+ * 4) 写入失败或工具不可观测直接 reject（不盲目重试）；零工具/虚报/停滞反问交由调用方按安全条件决定是否单次重试。
  */
-export function isVerifiedNoChangeCompletion(nodes: NoChangeCandidateNode[]): boolean {
-  if (nodes.length === 0) return false;
+export function assessNoChangeDelivery(nodes: NoChangeCandidateNode[]): NoChangeDeliveryVerdict {
+  if (nodes.length === 0) return { decision: "reject", reason: "empty-nodes" };
+  if (nodes.some((node) => node.status !== "completed")) {
+    return { decision: "reject", reason: "incomplete-node" };
+  }
+  if (nodes.every((node) => node.canWriteWorkspace === false)) {
+    return { decision: "allow", reason: "read-only-scope" };
+  }
+
   let hasObservedInspection = false;
   let hasCoordinationYield = false;
+  let hasFailedWrite = false;
   for (const node of nodes) {
-    if (node.status !== "completed") return false;
-    if (node.toolEventsObservable === false) return false;
+    if (node.toolEventsObservable === false) {
+      return { decision: "reject", reason: "opaque-tool-events" };
+    }
     for (const entry of node.toolLedger ?? []) {
       const normalized = entry.toolName.replaceAll("_", ".");
       if (WRITE_TOOL_NAMES.has(normalized) && entry.status !== "ok") {
-        return false;
+        hasFailedWrite = true;
       }
-      if (INSPECTION_TOOL_NAMES.has(normalized) && entry.status === "ok") {
+      if (isInspectionToolName(normalized) && entry.status === "ok") {
         hasObservedInspection = true;
       }
       if (COORDINATION_TOOL_NAMES.has(normalized) && entry.status === "ok") {
@@ -161,16 +218,32 @@ export function isVerifiedNoChangeCompletion(nodes: NoChangeCandidateNode[]): bo
       }
     }
   }
-  if (hasCoordinationYield) return true;
-  if (!hasObservedInspection) return false;
+  if (hasFailedWrite) return { decision: "reject", reason: "write-failed" };
+  if (hasCoordinationYield) return { decision: "allow", reason: "coordination-yield" };
 
   const lastNode = nodes[nodes.length - 1];
-  const verdictNodes = lastNode?.id?.startsWith("delivery_retry") ? [lastNode] : nodes;
+  const verdictNodes = lastNode?.id?.includes("delivery_retry") ? [lastNode] : nodes;
   const combined = verdictNodes
     .map((n) => (n.deliverable ?? n.output ?? "").trim())
     .filter(Boolean)
     .join("\n");
-  if (!combined) return false;
-  if (FALSE_EDIT_CLAIM_RE.test(combined)) return false;
-  return NO_CHANGE_CONCLUSION_RE.test(combined);
+
+  if (!combined || HOLLOW_COMPLETION_RE.test(combined)) {
+    return { decision: "retry", reason: "hollow-completion" };
+  }
+  if (FALSE_EDIT_CLAIM_RE.test(combined)) {
+    return { decision: "retry", reason: "false-edit-claim" };
+  }
+  if (!hasObservedInspection) {
+    return { decision: "retry", reason: "no-observed-inspection" };
+  }
+  if (STALLING_CONFIRMATION_RE.test(combined)) {
+    return { decision: "retry", reason: "stalling-question" };
+  }
+  return { decision: "allow", reason: "grounded-inspection" };
+}
+
+/** 兼容入口：返回本轮 0 文件改动是否满足 Codex 对齐的核验放行条件。 */
+export function isVerifiedNoChangeCompletion(nodes: NoChangeCandidateNode[]): boolean {
+  return assessNoChangeDelivery(nodes).decision === "allow";
 }

@@ -10,7 +10,8 @@ export function isInteractiveClarificationPrompt(skillBlock: string): boolean {
   return /^### Skill: \/(?:grill-me|grilling)(?:[（\s]|$)|\binterview the user\b|\bwait for the user['’]s answers?\b|等待用户回答|(?:访谈|盘问)用户/im.test(spec);
 }
 
-const READ_ONLY = /(?:不要|不许|不能|无需|不需要|禁止|不得|先不|暂不|不用|别|仅供|只需|只做|仅做).{0,12}(?:修改|改动|更改|写入|实现|代码|执行|动手|改|写)|(?:只|仅)(?:做|进行|给|输出)?(?:分析|审查|评审|解释|讨论|建议|方案|计划|看看|提问)|\b(?:do not|don't|without)\s+(?:modify|edit|change|implement|write)\b|\b(?:review|explain|analy[sz]e|plan|read)[ -]only\b/i;
+const READ_ONLY = /(?:不要|不许|不能|无需|不需要|禁止|不得|先不|暂不|不用|别|仅供|只需|只做|仅做).{0,12}(?:修改|改动|更改|写入|实现|代码|执行|动手|改|写)|(?:只|仅)(?:做|进行|给|输出)?(?:分析|审查|审计|评审|核查|核对|定位|排查|解释|讨论|建议|方案|计划|看看|提问)|只读(?:核查|核对|审查|审计|排查|验收|检查)|\b(?:do not|don't|without)\s+(?:modify|edit|change|implement|write)\b|\b(?:review|explain|analy[sz]e|plan|read)[ -]only\b/i;
+const PROPOSAL_NOUN_RE = /(?:修改|修复|实现|重构|优化|改造|改动|补丁)(?:建议|方案|思路|计划|报告|清单|说明)/g;
 const QUESTION = /^(?:(?:请问|如何|怎么|为什么|能否解释)|(?:what|how|why)\b)/i;
 
 // The editor wraps a single file instruction with negative constraints ("不要顺带
@@ -45,9 +46,11 @@ export function requiresWorkspaceChangeEvidence(prompt: string): boolean {
   const rewrite = inlineEditRequest(prompt);
   if (rewrite !== undefined) return Boolean(rewrite && !READ_ONLY.test(rewrite) && !QUESTION.test(rewrite));
   if (isInteractiveClarificationPrompt(prompt) || READ_ONLY.test(prompt) || QUESTION.test(prompt.trim())) return false;
-  const action = /(修改|修复|实现|重构|新增|编写|完善|改造|解决|优化|改代码|写代码|改成|改为|打通|落地|fix|implement|refactor|patch|modify|edit|build|add)/i;
+  // 剥离“修复建议 / 补丁方案 / 优化方案”等名词短语，避免把纯诊断/审计/出方案任务误判为必须改文件。
+  const normalized = prompt.replace(PROPOSAL_NOUN_RE, "");
+  const action = /(修改|修复|实现|重构|新增|编写|完善|改造|解决|优化|改代码|写代码|改成|改为|打通|落地|\b(?:fix|implement|refactor|patch|modify|edit|build|add)\b)/i;
   const scope = /(代码|源码|程序|项目|工程|仓库|功能|组件|按钮|界面|页面|布局|弹窗|接口|记忆|菜单|面板|列表|架构|逻辑|链路|工具|模型|配置|设置|bug|code|software|project|repo|feature|component|app|application|memory|tool|panel|modal)/i;
-  return action.test(prompt) && scope.test(prompt);
+  return action.test(normalized) && scope.test(normalized);
 }
 
 // Short replies may select an earlier proposal. Never infer permission from an assistant message.

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  assessNoChangeDelivery,
   assessNodeOutput,
   buildToolTranscript,
   describeNodeOutputProblem,
@@ -79,5 +80,68 @@ describe("buildToolTranscript", () => {
     );
     expect(transcript).toContain("已截断");
     expect(transcript.length).toBeLessThanOrEqual(400 + 200);
+  });
+});
+
+describe("assessNoChangeDelivery", () => {
+  it("只读执行域直接放行，不依赖特定关键词", () => {
+    expect(
+      assessNoChangeDelivery([
+        { status: "completed", canWriteWorkspace: false, output: "已完成安全审计，发现 1 处风险。" }
+      ])
+    ).toEqual({ decision: "allow", reason: "read-only-scope" });
+  });
+
+  it("真实核查后的自然语言报告放行，停滞反问、敷衍空话、虚报修改与写入失败按规则拦截", () => {
+    expect(
+      assessNoChangeDelivery([
+        {
+          status: "completed",
+          canWriteWorkspace: true,
+          toolEventsObservable: true,
+          toolLedger: [{ toolName: "group_readSource", status: "ok" }],
+          output: "本次是链路定位和安全审查，没有修改文件。[VERIFY_PASSED]"
+        }
+      ])
+    ).toEqual({ decision: "allow", reason: "grounded-inspection" });
+
+    expect(
+      assessNoChangeDelivery([
+        {
+          status: "completed",
+          canWriteWorkspace: true,
+          toolEventsObservable: true,
+          toolLedger: [{ toolName: "fs_readFile", status: "ok" }],
+          output: "是否按推荐进行修改？"
+        }
+      ])
+    ).toEqual({ decision: "retry", reason: "stalling-question" });
+
+    expect(
+      assessNoChangeDelivery([
+        {
+          status: "completed",
+          canWriteWorkspace: true,
+          toolEventsObservable: true,
+          toolLedger: [{ toolName: "fs_readFile", status: "ok" }],
+          output: "已完成。"
+        }
+      ])
+    ).toEqual({ decision: "retry", reason: "hollow-completion" });
+
+    expect(
+      assessNoChangeDelivery([
+        {
+          status: "completed",
+          canWriteWorkspace: true,
+          toolEventsObservable: true,
+          toolLedger: [
+            { toolName: "fs_readFile", status: "ok" },
+            { toolName: "fs_editFile", status: "error" }
+          ],
+          output: "排查完毕，无改动。"
+        }
+      ])
+    ).toEqual({ decision: "reject", reason: "write-failed" });
   });
 });
