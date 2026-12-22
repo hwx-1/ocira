@@ -28,7 +28,7 @@ test("approval resolves once and rejection feedback reaches next round context",
   const { namedAgentOwner } = await import("./named-agent-runtime.js");
   const { beginAttempt } = await import("../system/task-settlement.js");
   const controller = new AbortController();
-  const entry = { controller, delegationOwner: namedAgentOwner(), attemptId: beginAttempt(taskId, 1), externalOutput: true };
+  const entry = { controller, delegationOwner: namedAgentOwner(), attemptId: beginAttempt(taskId, 1), localWorkspace: true, externalOutput: true };
   const fake = {
     __proto__: DaemonControlHub.prototype,
     delegatedSignals: new WeakMap(),
@@ -72,6 +72,7 @@ test("approval resolves once and rejection feedback reaches next round context",
     summary: "受限档位需要审批的命令", payload: { command: "pnpm test" }
   }, controller.signal, "shell");
   assert.equal(pendingApprovals.has("restricted_policy"), true);
+  assert.equal(broadcasts.find(e => e.approvalId === "restricted_policy")?.canResumeWithFullAccess, undefined);
   assert.equal(resolveApproval.call(fake, "restricted_policy", false), true);
   assert.equal((await stillAsks).approved, false);
 
@@ -287,13 +288,21 @@ test("approval resolves once and rejection feedback reaches next round context",
     botId: "bot_fe", groupId: "grp_1", requirePlanApproval: false, untrustedEvent: false
   });
   daemonDb.updateTaskStatus(groupTaskId, "running");
+  daemonDb.createChatSession("chat-1", "local");
+  daemonDb.appendChatMessage({ sessionId: "chat-1", role: "assistant", content: "task", taskId });
+  assert.equal(daemonDb.taskInConversation(taskId, "chat", "chat-1"), true);
+  assert.equal(daemonDb.taskInConversation(groupTaskId, "chat", "chat-1"), false);
+  assert.equal(daemonDb.taskInConversation(groupTaskId, "group", "grp_1"), true);
+  assert.equal(daemonDb.taskInConversation(taskId, "group", "grp_1"), false);
   const groupController = new AbortController();
-  fake.activeTasks.set(groupTaskId, {
+  const groupEntry = {
     controller: groupController,
     delegationOwner: namedAgentOwner(),
     attemptId: beginAttempt(groupTaskId, 1),
+    localWorkspace: true,
     externalOutput: false
-  });
+  };
+  fake.activeTasks.set(groupTaskId, groupEntry);
 
   engineSettings.update({ sandbox: { mode: "workspace-write" }, approval: { policy: "workspace-auto" } });
   const groupWrite = await requestApproval.call(fake, {
@@ -310,6 +319,18 @@ test("approval resolves once and rejection feedback reaches next round context",
   }, groupController.signal, "shell");
   assert.equal(groupShell.approved, true);
   assert.equal(pendingApprovals.has("grp_full_shell"), false);
+
+  // An identical Bot task from remote dispatch or an automatic trigger has no desktop provenance.
+  groupEntry.localWorkspace = false;
+  const noSource = requestApproval.call(fake, {
+    ...local, approvalId: "grp_nonlocal", taskId: groupTaskId
+  }, groupController.signal, "shell");
+  assert.equal(pendingApprovals.has("grp_nonlocal"), true);
+  assert.equal(broadcasts.find(e => e.approvalId === "grp_nonlocal")?.canResumeWithFullAccess, undefined);
+  assert.equal(resolveApproval.call(fake, "grp_nonlocal", true, "policy:local-auto"), false);
+  assert.equal(resolveApproval.call(fake, "grp_nonlocal", false), true);
+  assert.equal((await noSource).approved, false);
+  groupEntry.localWorkspace = true;
 
   // 越界外部输出对群聊/Bot 仍不允许自动放行
   const groupExternal = requestApproval.call(fake, {
@@ -332,6 +353,7 @@ test("approval resolves once and rejection feedback reaches next round context",
     controller: untrustedController,
     delegationOwner: namedAgentOwner(),
     attemptId: beginAttempt(untrustedTaskId, 1),
+    localWorkspace: true,
     externalOutput: false
   });
   const untrustedShell = requestApproval.call(fake, {

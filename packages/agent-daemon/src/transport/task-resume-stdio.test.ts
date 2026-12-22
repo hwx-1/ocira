@@ -161,6 +161,13 @@ test.skipIf(process.platform === "win32")("desktop shell runs the legacy preset 
     const pending = await app.wait(selected, "approval.required", "pty.execCommand");
     expect(pending.canResumeWithFullAccess).toBe(true);
     const patch = { sandbox: { mode: "full-access" }, approval: { policy: "local-auto" } };
+    // Reject stale clients that send all waiting tasks, even before the settings write.
+    await expect(app.rpc("settings.update", { patch, resumeTaskIds: [selected, other] })).rejects.toThrow(/当前对话/);
+    await expect(app.rpc("settings.update", { patch, resumeTaskIds: [selected, other],
+      resumeScope: { kind: "group", id: "different-group" } })).rejects.toThrow(/当前对话/);
+    await expect(app.rpc("settings.update", { patch, resumeTaskId: selected, resumeTaskIds: [other] }))
+      .rejects.toThrow(/单个任务/);
+    expect((await app.rpc("settings.get", {})).settings.approval.policy).toBe("always");
     // Enabling the preset globally must leave both conversations paused.
     await app.rpc("settings.update", { patch });
     expect(await app.rpc("approval.list", {})).toEqual(expect.arrayContaining([
@@ -176,6 +183,16 @@ test.skipIf(process.platform === "win32")("desktop shell runs the legacy preset 
     expect(outputs[2]).toContain("second-selected");
     expect(await app.rpc("approval.list", {})).toEqual([expect.objectContaining({ approvalId: blocked.approvalId })]);
     expect(await app.rpc("approval.resolve", { approvalId: pending.approvalId, approved: true })).toEqual({ resolved: false });
+    // An outstanding command must never run under a different sandbox, even with an old approval card.
+    await app.rpc("settings.update", { patch: { sandbox: { mode: "read-only" } } });
+    expect(await app.wait(other, "approval.resolved")).toMatchObject({
+      approvalId: blocked.approvalId, auto: true, approved: false, resolvedBy: "policy:terminal-profile-changed"
+    });
+    expect(await app.rpc("approval.list", {})).toEqual([]);
+    expect(await app.rpc("approval.resolve", { approvalId: blocked.approvalId, approved: true })).toEqual({ resolved: false });
+    await app.wait(other, "task.finished");
+    expect(outputs.at(-1)).toContain("旧命令未执行");
+    expect(outputs.join("")).not.toContain("second-other");
   } finally {
     await app.stop();
     relay.closeAllConnections();

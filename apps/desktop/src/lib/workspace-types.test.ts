@@ -284,6 +284,16 @@ describe("workspace-types task timeline reducer", () => {
     expect(detail.items).toEqual([{ kind: "finished", status: "failed", error }]);
   });
 
+  it("shows a withdrawn command as expired rather than a user rejection", () => {
+    const requested = applyTaskEvent(emptyDetail(true), {
+      type: "approval.required", approvalId: "cmd", taskId: "alpha", actionType: "pty.execCommand"
+    });
+    const detail = applyTaskEvent(requested, { type: "approval.resolved", approvalId: "cmd",
+      approved: false, auto: true, resolvedBy: "policy:terminal-profile-changed" });
+    expect(detail.items[0]).toMatchObject({ expired: true });
+    expect(detail.items[0]).not.toHaveProperty("approved");
+  });
+
   it("expires only unanswered approvals if a recording ends without expiry events", () => {
     let detail = emptyDetail(true);
     for (const approvalId of ["a", "b"]) {

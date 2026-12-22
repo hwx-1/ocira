@@ -1,6 +1,7 @@
 import React, { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Check, Copy } from "lucide-react";
 import { openSmartUrl } from "../../lib/browser";
+import { highlightCode, SYNTAX_TOKEN_CLASS } from "../../lib/code-highlight";
 
 /**
  * 轻量 Markdown 渲染（零依赖，流式安全）：
@@ -259,7 +260,10 @@ function renderInline(text: string, keyBase = "i"): React.ReactNode[] {
     const key = `${keyBase}_${idx++}`;
     if (token.startsWith("`")) {
       out.push(
-        <code key={key} className="rounded-[5px] bg-active px-[5px] py-[1px] font-code text-[0.88em] text-fg">
+        <code
+          key={key}
+          className="rounded-[5px] border border-[var(--syn-inline-border)] bg-[var(--syn-inline-bg)] px-[5px] py-[0.5px] font-code text-[0.87em] text-[var(--syn-inline-fg)]"
+        >
           {token.slice(1, -1)}
         </code>
       );
@@ -352,9 +356,10 @@ export function CopyButton({ text, className = "", label }: { text: string; clas
 }
 
 function CodeBlock({ lang, content, open }: { lang: string; content: string; open: boolean }) {
+  const tokens = useMemo(() => highlightCode(content, lang), [content, lang]);
   return (
-    <div className="group/code overflow-hidden rounded-xl bg-subtle">
-      <div className="flex h-8 items-center justify-between pr-2 pl-3.5 font-code text-[11px] text-fg-faint">
+    <div className="group/code overflow-hidden rounded-xl border border-line/70 bg-subtle/90">
+      <div className="flex h-8 items-center justify-between border-b border-line/50 bg-subtle px-3.5 pr-2 font-code text-[11px] text-fg-faint">
         <span className="lowercase">{lang || "code"}</span>
         {content.trim().length > 0 && (
           <CopyButton
@@ -364,8 +369,18 @@ function CodeBlock({ lang, content, open }: { lang: string; content: string; ope
           />
         )}
       </div>
-      <pre className="m-0 overflow-x-auto px-3.5 pt-0.5 pb-3 font-code text-[12px] leading-[1.65] text-fg">
-        <code>{content}</code>
+      <pre className="m-0 overflow-x-auto px-3.5 py-2.5 font-code text-[12px] leading-[1.68] text-fg">
+        <code>
+          {tokens.map((tok, idx) =>
+            tok.kind === "plain" ? (
+              <React.Fragment key={idx}>{tok.text}</React.Fragment>
+            ) : (
+              <span key={idx} className={SYNTAX_TOKEN_CLASS[tok.kind]}>
+                {tok.text}
+              </span>
+            )
+          )}
+        </code>
       </pre>
     </div>
   );

@@ -41,6 +41,7 @@ import {
   parseUnifiedDiff,
   type DiffLineAnnotation
 } from "../lib/unified-diff";
+import { highlightCode, inferHighlightLangFromPath, SYNTAX_TOKEN_CLASS } from "../lib/code-highlight";
 import { ActivityLog } from "./thread/ActivityLog";
 import { ThinkingRow } from "./thread/ThreadPrimitives";
 
@@ -718,7 +719,19 @@ export function BotSandboxDrawer({
                                           <span className="w-3 shrink-0 select-none text-center text-fg-faint">
                                             {line.kind === "add" ? "+" : line.kind === "del" ? "-" : " "}
                                           </span>
-                                          <span className="min-w-0 flex-1 break-all whitespace-pre-wrap">{line.text}</span>
+                                          <span className="min-w-0 flex-1 break-all whitespace-pre-wrap">
+                                            {line.kind === "meta"
+                                              ? line.text
+                                              : highlightCode(line.text, inferHighlightLangFromPath(file.path)).map((tok, tIdx) =>
+                                                  tok.kind === "plain" ? (
+                                                    <React.Fragment key={tIdx}>{tok.text}</React.Fragment>
+                                                  ) : (
+                                                    <span key={tIdx} className={SYNTAX_TOKEN_CLASS[tok.kind]}>
+                                                      {tok.text}
+                                                    </span>
+                                                  )
+                                                )}
+                                          </span>
                                         </div>
                                         {isAnnotatingHere && (
                                           <div className="flex items-center gap-1.5 border-y border-line/60 bg-subtle/80 px-2.5 py-1.5 font-sans">

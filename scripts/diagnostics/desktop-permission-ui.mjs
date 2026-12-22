@@ -16,8 +16,10 @@ try {
   page.setDefaultTimeout(20_000);
   await page.route("**/*", route => route.request().url().startsWith(origin + "/") ? route.continue() : route.abort());
   await page.goto(origin + "/mock.html?legacyPermissions=by-risk");
-  await page.getByText("梳理项目结构并生成 README", { exact: true }).first().click();
-  const trigger = page.locator("[data-execution-permissions]");
+  // Sidebar labels are abbreviated. Their titles retain the prompt and optional branch.
+  const openApprovalTask = target => target.getByTitle(/^继续检查并修复发现的问题。/).click();
+  await page.getByTitle("梳理项目结构并生成 README", { exact: true }).click();
+  const trigger = page.locator("[data-execution-permissions]:visible");
   const menu = page.getByRole("dialog", { name: "执行权限", exact: true });
   const settings = page.locator("[data-settings-shell]");
   const fullMode = menu.getByRole("button", { name: /^完全访问/ });
@@ -43,6 +45,7 @@ try {
       if (method === "settings.update") {
         fixture.changes.push(params.patch);
         if (params.resumeTaskId) fixture.resumes.push(params.resumeTaskId);
+        if (params.resumeTaskIds) fixture.resumes.push(...params.resumeTaskIds);
         if (fixture.changes.length === 1) await new Promise(resolve => { fixture.release = resolve; });
       }
       if (method === "task.start" || method === "task.followUp") fixture.submissions.push(method);
@@ -51,6 +54,8 @@ try {
   });
 
   const dialog = page.getByRole("dialog", { name: /确认开启全局/ });
+  const resumeNotice = /本对话中[^。]*继续/;
+  const resumeHint = /重新选择并确认后/;
   const mode = async () => (await page.evaluate(() => window.permissionsFixture.get())).settings.sandbox.mode;
   const policy = async () => (await page.evaluate(() => window.permissionsFixture.get())).settings.approval.policy;
   const changes = () => page.evaluate(() => window.permissionsFixture.changes);
@@ -69,7 +74,7 @@ try {
   assert.match(await dialog.textContent(), /各项任务/);
   assert.match(await dialog.textContent(), /将当前「全部询问」切换为「本地操作免逐项确认」/);
   assert.match(await dialog.textContent(), /有外部副作用的 MCP/);
-  assert.doesNotMatch(await dialog.textContent(), /本对话中正在等待审批/);
+  assert.doesNotMatch(await dialog.textContent(), resumeNotice);
   assert.match(await dialog.textContent(), /settings\.json/);
   assert.deepEqual(await changes(), []);
   await page.keyboard.press("Escape");
@@ -112,7 +117,7 @@ try {
   assert.deepEqual(await changes(), [fullPatch, { approval: { policy: "always" } }]);
   await localAuto.click();
   await dialog.waitFor();
-  assert.doesNotMatch(await dialog.textContent(), /本对话中正在等待审批/);
+  assert.doesNotMatch(await dialog.textContent(), resumeNotice);
   await cancel.click();
   assert.equal(await policy(), "always");
   await localAuto.click();
@@ -130,7 +135,7 @@ try {
   await settings.getByRole("button", { name: "完全访问", exact: true }).click();
   await dialog.waitFor();
   assert.match(await dialog.textContent(), /将当前「工作区内自动」切换为「本地操作免逐项确认」/);
-  assert.doesNotMatch(await dialog.textContent(), /本对话中正在等待审批/);
+  assert.doesNotMatch(await dialog.textContent(), resumeNotice);
   assert(await focused(cancel));
   await cancel.click();
   assert.equal(await mode(), "workspace-write");
@@ -153,7 +158,7 @@ try {
   assert.equal((await page.evaluate(() => window.permissionsFixture.get())).settings.approval.reviewer, "codex-guardian");
   await page.keyboard.press("Escape");
   await settings.waitFor({ state: "detached" });
-  await page.getByText("继续检查并修复发现的问题。", { exact: true }).first().click();
+  await openApprovalTask(page);
   await trigger.click();
   await menu.getByText("/tmp/task_demo_approval", { exact: true }).waitFor();
   assert.equal(await menu.getByText("/Users/dev/projects/fitness-tracker", { exact: true }).count(), 0);
@@ -165,17 +170,33 @@ try {
   await trigger.click();
   await fullMode.click();
   await dialog.waitFor();
-  assert.doesNotMatch(await dialog.textContent(), /本对话中正在等待审批/);
+  assert.doesNotMatch(await dialog.textContent(), resumeNotice);
   await dialog.getByRole("button", { name: "开启完全访问", exact: true }).click();
   await trigger.getByText("完全访问", { exact: true }).waitFor();
   assert.deepEqual(await page.evaluate(() => window.permissionsFixture.resumes), []);
-  await page.getByText("为登录接口补充错误处理与单元测试，并修复 CI 中的类型报错", { exact: true }).first().click();
+  // The project task is still paused. Other conversations must neither offer nor request its resume.
+  for (const view of [/^群聊$/, /^对话$/, /^前端审查官/]) {
+    await page.getByRole("button", { name: view }).first().click();
+    await trigger.click();
+    await fullMode.waitFor();
+    assert.doesNotMatch(await fullMode.textContent(), resumeHint, String(view));
+    await menu.getByRole("button", { name: /^工作区可写/ }).click();
+    await trigger.getByText("工作区可写", { exact: true }).waitFor();
+    await trigger.click();
+    await fullMode.click();
+    await dialog.waitFor();
+    assert.doesNotMatch(await dialog.textContent(), resumeNotice, String(view));
+    await dialog.getByRole("button", { name: "开启完全访问", exact: true }).click();
+    await trigger.getByText("完全访问", { exact: true }).waitFor();
+    assert.deepEqual(await page.evaluate(() => window.permissionsFixture.resumes), [], String(view));
+  }
+  await page.getByTitle(/^为登录接口补充错误处理与单元测试，并修复 CI 中的类型报错/).click();
   await trigger.click();
-  await fullMode.getByText(/重新选择并确认后/).waitFor();
+  await fullMode.getByText(resumeHint).waitFor();
   assert.equal(await fullMode.getAttribute("aria-pressed"), "true");
   await fullMode.click();
   await dialog.waitFor();
-  assert.match(await dialog.textContent(), /本对话中正在等待审批/);
+  assert.match(await dialog.textContent(), resumeNotice);
   await dialog.getByRole("button", { name: "开启完全访问", exact: true }).click();
   await page.waitForFunction(() => window.permissionsFixture.resumes.length > 0);
   assert.deepEqual(await page.evaluate(() => window.permissionsFixture.resumes), ["task_live001"]);
@@ -200,7 +221,7 @@ daemonRpc.request = (method, params) => method === "settings.get"
   const exportPage = await browser.newPage({ locale: "zh-CN", viewport: { width: 1180, height: 850 } });
   await exportPage.route("**/*", route => route.request().url().startsWith(origin + "/") ? route.continue() : route.abort());
   await exportPage.goto(origin + "/mock.html?externalOutput=1");
-  await exportPage.getByText("继续检查并修复发现的问题。", { exact: true }).first().click();
+  await openApprovalTask(exportPage);
   await exportPage.getByText("工作区外：仅在本机新建这一个文件，不授权其文件夹，也不覆盖已有文件。").first().waitFor();
   await exportPage.getByText("/tmp/r4-verify/replay-check.mts", { exact: true }).first().waitFor();
   await exportPage.getByText("140 B", { exact: true }).first().waitFor();

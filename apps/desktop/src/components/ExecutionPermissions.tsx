@@ -4,7 +4,7 @@ import { Check, ChevronDown, Folder, Settings2, ShieldAlert, ShieldCheck } from 
 import { Popover } from "radix-ui";
 import { useI18n } from "../lib/i18n";
 
-import { activePermissionPreset, approvalLabelKey, permissionPresets } from "../lib/permission-presets";
+import { type PermissionConversation, activePermissionPreset, approvalLabelKey, permissionPresets } from "../lib/permission-presets";
 
 interface Props {
   mode: SandboxMode;
@@ -17,6 +17,10 @@ interface Props {
   onChange: (mode: SandboxMode) => void;
   onOpenApprovalSettings: () => void;
 }
+
+export type ConversationPermissions = (
+  scope: PermissionConversation | null, tasks: readonly string[]
+) => Omit<Props, "roots" | "followUp">;
 
 /** Display settings separately from task scope; presets never grant additional project roots. */
 export function ExecutionPermissions({ mode, approval, ready, disabled, roots, followUp, canResumeWithFullAccess, onChange, onOpenApprovalSettings }: Props) {

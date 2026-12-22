@@ -1,6 +1,6 @@
 import { PromptTextarea } from "./PromptTextarea";
 import { chatPrediction } from "../lib/prompt-prediction";
-import { ExecutionPermissions } from "./ExecutionPermissions";
+import { ExecutionPermissions, type ConversationPermissions } from "./ExecutionPermissions";
 import { DecisionCard } from "./visual/DecisionCard";
 import { AgentActivity, AgentPicker, NamedAgentCard, type AgentProfiles } from "./NamedAgents";
 import { activeAgent, agentAvailable, appendAgentQuote, parseAgentAddress } from "../lib/named-agent";
@@ -86,15 +86,7 @@ interface ChatViewProps {
   onInspectExecution?: (taskId: string) => void;
   renderExecution?: (message: ChatMessageView, open: boolean, onClose: () => void, onInspect?: () => void) => React.ReactNode;
   executionTasks?: ReadonlyMap<string, ActivityTask>;
-  permissions?: {
-    mode: import("@myagent/protocol-sdk").SandboxMode;
-    approval: import("@myagent/protocol-sdk").ApprovalPolicy;
-    ready: boolean;
-    disabled: boolean;
-    canResumeWithFullAccess?: boolean;
-    onChange: (mode: import("@myagent/protocol-sdk").SandboxMode) => void;
-    onOpenApprovalSettings: () => void;
-  };
+  permissions?: ConversationPermissions;
 }
 
 interface BotChatProps extends Omit<ChatViewProps, "chat"> {
@@ -370,7 +362,7 @@ function ChatTaskCard({ task, projectPath, onOpen, onInspect, executionOpen, art
 }
 
 /** 多轮对话视图：会话管理（新建 / 切换 / 重命名 / 删除）+ 流式消息 + 图片识图 */
-export function ChatView({ chat, teamRequest, onTeamRequestHandled, agentProfiles, models, taskModels, experts = [], bots = [], skills = [], onRefreshSkills, disabled, dockOpen, toolbar, workspacePath, botChat, onInspectExecution, renderExecution, executionTasks, permissions }: ChatViewProps & { botChat?: BotChatProps }) {
+export function ChatView({ chat, teamRequest, onTeamRequestHandled, agentProfiles, models, taskModels, experts = [], bots = [], skills = [], onRefreshSkills, disabled, dockOpen, toolbar, workspacePath, botChat, onInspectExecution, renderExecution, executionTasks, permissions: permissionsFor }: ChatViewProps & { botChat?: BotChatProps }) {
   const draftKey = botChat?.bot.id
     ? `bot:${botChat.bot.id}:${chat.activeId ?? "new"}`
     : `chat:${chat.activeId ?? "new"}`;
@@ -527,6 +519,8 @@ export function ChatView({ chat, teamRequest, onTeamRequestHandled, agentProfile
     () => chatExecutionTasks(executionScope, chat.messages, executionTasks),
     [executionScope, chat.messages, executionTasks]
   );
+  const permissions = permissionsFor?.(executionScope ? { kind: "chat", id: executionScope } : null,
+    localTasks.map(task => task.id));
   const execution = useExecutionActivity(executionScope, localTasks);
   const executionId = execution.mode !== "closed" ? execution.current?.id : undefined;
   const executionMessage = executionId ? chat.messages.find(item =>
@@ -1635,15 +1629,10 @@ export function ChatView({ chat, teamRequest, onTeamRequestHandled, agentProfile
             )}
             {permissions && (
               <ExecutionPermissions
-                mode={permissions.mode}
-                approval={permissions.approval}
-                ready={permissions.ready}
-                disabled={permissions.disabled || composerDisabled}
+                {...permissions}
+                disabled={permissions.disabled || disabled || chat.loadingHistory}
                 roots={projectPath ? [projectPath] : workspacePath ? [workspacePath] : []}
                 followUp={false}
-                canResumeWithFullAccess={permissions.canResumeWithFullAccess}
-                onChange={permissions.onChange}
-                onOpenApprovalSettings={permissions.onOpenApprovalSettings}
               />
             )}
             <div className="flex-1" />

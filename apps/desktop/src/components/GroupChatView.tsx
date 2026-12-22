@@ -12,11 +12,11 @@ import {
   ChevronLeft,
   ChevronRight,
   Cpu,
+  FileDiff,
   FileText,
   LayoutGrid,
   ListChecks,
   Loader2,
-  Mail,
   MessageSquare,
   Maximize2,
   Minimize2,
@@ -31,7 +31,7 @@ import {
   X,
   Zap
 } from "lucide-react";
-import type { ApprovalPolicy, GroupPlanOption, LocalSkillView, SandboxMode } from "@myagent/protocol-sdk";
+import type { GroupPlanOption, LocalSkillView } from "@myagent/protocol-sdk";
 import type { CollabApi, GroupChatStreamItem } from "../hooks/useCollab";
 import { clearDraft, loadDraft, saveDraft } from "../lib/draft-store";
 import { usePrefs } from "../hooks/usePrefs";
@@ -59,12 +59,15 @@ import { GeneratedAssetCards } from "./thread/GeneratedAssetCards";
 import { parseGeneratedAssets } from "../lib/generated-assets";
 import { ReplyProgressRow } from "./thread/ReplyProgressRow";
 import { GroupBotPrivateChat } from "./group/GroupBotPrivateChat";
+import { GroupChangesPanel } from "./group/GroupChangesPanel";
+import { GroupCollabMessageCard } from "./group/GroupCollabMessageCard";
 import { GroupGateCard } from "./group/GroupGateCard";
+import { useGroupChanges } from "../hooks/useGroupChanges";
 import { GroupHandoffDialog } from "./group/GroupHandoffDialog";
 import { GroupSoulDialog } from "./group/GroupSoulDialog";
 import { GroupTeamOverview } from "./group/GroupTeamOverview";
 import { deriveTeamProgress } from "../lib/group-team-progress";
-import { ExecutionPermissions } from "./ExecutionPermissions";
+import { ExecutionPermissions, type ConversationPermissions } from "./ExecutionPermissions";
 import { GroupBatchSplit } from "./group/GroupBatchSplit";
 import { GroupDiscussionSplit } from "./group/GroupDiscussionSplit";
 import { GroupDispatchTargetBar } from "./group/GroupDispatchTargetBar";
@@ -182,15 +185,7 @@ interface GroupChatViewProps {
   dockOpen?: boolean;
   toolbar?: React.ReactNode;
   onProjectPathChange?: (path: string | null) => void;
-  permissions?: {
-    mode: SandboxMode;
-    approval: ApprovalPolicy;
-    ready: boolean;
-    disabled: boolean;
-    canResumeWithFullAccess?: boolean;
-    onChange: (mode: SandboxMode) => void;
-    onOpenApprovalSettings: () => void;
-  };
+  permissions?: ConversationPermissions;
 }
 
 /** 叠放群成员头像组（仿 Orca BotGroupFaces） */
@@ -287,7 +282,7 @@ function GroupStreamingMessageCard({
 }
 
 /** Orca Bot Group 式群聊：支持「轻量多 Bot 并发讨论」与「独立 worktree 并行派活」双模式 */
-export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, setCreation, projects, approvals, approvalBusy, onResolve, onOpenTask, disabled, dockOpen, toolbar, onProjectPathChange, permissions }: GroupChatViewProps) {
+export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, setCreation, projects, approvals, approvalBusy, onResolve, onOpenTask, disabled, dockOpen, toolbar, onProjectPathChange, permissions: permissionsFor }: GroupChatViewProps) {
   const { prefs } = usePrefs();
   const daemonSettings = useDaemonSettings(!disabled);
   const autoDispatchEnabled = daemonSettings.settings?.execution.groupChatAutoDispatch ?? true;
@@ -299,7 +294,7 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
   };
   const [activeId, setActiveId] = useState<string | null>(null);
   const [mode, setMode] = useState<"chat" | "runs">("chat");
-  const [groupView, setGroupView] = useState<"messages" | "visual" | "board">("messages");
+  const [groupView, setGroupView] = useState<"messages" | "visual" | "board" | "changes">("messages");
   // 统一输入区：默认讨论，讨论结论由 daemon 自动派活；「立即开工」开关可跳过讨论直接并行派活。
   const [sendMode, setSendMode] = useState<"chat" | "task">("chat");
   /** 一次性多选的成员（讨论与开工都生效）；空 = 沿用 @ 或默认路由 */
@@ -369,8 +364,19 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
     () => (activeId ? collab.workers.filter((w) => w.groupId === activeId) : []),
     [collab.workers, activeId]
   );
+  const permissions = permissionsFor?.(active ? { kind: "group", id: active.id } : null, [
+    ...statuses.flatMap(row => row.taskId ? [row.taskId] : []),
+    ...groupWorkers.flatMap(worker => worker.taskId ? [worker.taskId] : []),
+    ...messages.flatMap(message => message.kind === "approval" && message.taskId ? [message.taskId] : [])
+  ]);
   const groupWorkersById = useMemo(() => new Map(groupWorkers.map((worker) => [worker.id, worker])), [groupWorkers]);
   const botOf = useMemo(() => new Map(collab.bots.map((b) => [b.id, b])), [collab.bots]);
+  const groupChanges = useGroupChanges({
+    groupId: active?.id ?? null,
+    workers: groupWorkers,
+    bots: botOf,
+    enabled: !disabled && mode === "chat"
+  });
   const pendingApprovalIds = useMemo(() => new Set(approvals.map((a) => a.approvalId)), [approvals]);
   const pendingApprovalTaskIds = useMemo(() => new Set(approvals.map((a) => a.taskId)), [approvals]);
 
@@ -790,41 +796,16 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
     const metaReply = m.meta?.replyTo as { id?: number; author?: string; snippet?: string } | undefined;
 
     if (m.kind === "collab") {
-      const collabKind = m.meta?.collabKind;
       const fromBot = m.meta?.fromBotId ? botOf.get(m.meta.fromBotId) : bot;
       const toBot = m.meta?.toBotId ? botOf.get(m.meta.toBotId) : undefined;
-      const badge =
-        collabKind === "mail_reply"
-          ? "协作回信"
-          : collabKind === "status"
-            ? "非打扰进展"
-            : m.meta?.mailType === "handoff"
-              ? "子任务转交"
-              : "同事提问";
       return (
-        <div
+        <GroupCollabMessageCard
           key={m.id}
-          className="my-1 flex w-full items-start gap-2 rounded-xl border border-line/60 bg-subtle/40 px-3 py-2 text-[12px]"
-        >
-          <span className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-active text-fg-muted">
-            <Mail size={11} />
-          </span>
-          <div className="min-w-0 flex-1">
-            <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-fg-faint">
-              <span className="rounded-full bg-active px-1.5 py-px font-medium text-fg-muted">{badge}</span>
-              {fromBot && <span className="font-medium text-fg">{fromBot.name}</span>}
-              {toBot && (
-                <>
-                  <span>→</span>
-                  <span className="font-medium text-fg">{toBot.name}</span>
-                </>
-              )}
-              {typeof m.meta?.mailId === "number" && <span className="font-code">#{m.meta.mailId}</span>}
-              <span className="ml-auto">{relativeTime(m.createdAt)}</span>
-            </div>
-            <div className="mt-1 leading-[1.6] break-words whitespace-pre-wrap text-fg-muted">{m.content}</div>
-          </div>
-        </div>
+          message={m}
+          fromBot={fromBot}
+          toBot={toBot}
+          onInspectBot={(botId) => inspectBot(botId)}
+        />
       );
     }
 
@@ -1068,7 +1049,9 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
               {percent && <span className="shrink-0 text-[10.5px] text-fg-faint">{percent}</span>}
               <span className="ml-auto shrink-0 text-[10.5px] text-fg-faint">{relativeTime(m.createdAt)}</span>
             </div>
-            <div className="mt-0.5 whitespace-pre-wrap break-words text-fg-muted">{m.content}</div>
+            <div className="mt-1">
+              <Markdown text={m.content} className="text-[12.5px] leading-6 text-fg-muted" />
+            </div>
             {output && (
               <div className="mt-1.5 max-h-48 overflow-y-auto rounded-lg bg-surface/80 px-2.5 py-1.5">
                 {outputBody.trim() && (
@@ -1385,6 +1368,31 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
                       </span>
                     )}
                   </button>
+                  <button
+                    type="button"
+                    className={`inline-flex shrink-0 items-center gap-1 rounded-md px-2.5 py-0.5 whitespace-nowrap transition-colors ${
+                      groupView === "changes" ? "bg-surface font-medium text-fg shadow-2xs" : "text-fg-muted hover:text-fg"
+                    }`}
+                    aria-label="变更文件"
+                    aria-pressed={groupView === "changes"}
+                    title={
+                      groupChanges.activeSummary.totalFiles > 0
+                        ? `集中查看本群 ${groupChanges.activeSummary.totalFiles} 个待应用修改文件（+${groupChanges.activeSummary.totalAdditions} -${groupChanges.activeSummary.totalDeletions}）`
+                        : "集中查看本群各 Bot 沙箱的修改文件与 Diff"
+                    }
+                    onClick={() => {
+                      setGroupView("changes");
+                      void groupChanges.refresh();
+                    }}
+                  >
+                    <FileDiff size={11} />
+                    <span>变更</span>
+                    {groupChanges.activeSummary.totalFiles > 0 && (
+                      <span className="rounded-full bg-green-bg px-1.5 text-[10px] font-medium text-green">
+                        {groupChanges.activeSummary.totalFiles}
+                      </span>
+                    )}
+                  </button>
                 </div>
 
                 <button
@@ -1506,12 +1514,56 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
               </div>
 
               {groupView === "messages" && (
-                <GroupTeamOverview key={active.id} rows={teamRows} selectedBotId={focusedBot?.id}
-                  onOpen={(botId, workerId) => inspectBot(botId, { workerId })} />
+                <>
+                  <GroupTeamOverview key={active.id} rows={teamRows} selectedBotId={focusedBot?.id}
+                    onOpen={(botId, workerId) => inspectBot(botId, { workerId })} />
+                  {groupChanges.activeSummary.totalFiles > 0 && (
+                    <div className="flex items-center gap-2 border-b border-line/50 bg-subtle/35 px-4 py-1.5 text-[11.5px]">
+                      <FileDiff size={13} className="shrink-0 text-green" />
+                      <span className="font-medium text-fg">
+                        本群待应用变更：{groupChanges.activeSummary.totalFiles} 个文件
+                      </span>
+                      <span className="font-code text-[11px]">
+                        <span className="text-green">+{groupChanges.activeSummary.totalAdditions}</span>{" "}
+                        <span className="text-red">-{groupChanges.activeSummary.totalDeletions}</span>
+                      </span>
+                      <span className="hidden truncate text-fg-faint sm:inline">
+                        · {groupChanges.activeSummary.files.slice(0, 3).map((f) => f.path.split("/").pop()).join("、")}
+                        {groupChanges.activeSummary.files.length > 3 ? ` 等 ${groupChanges.activeSummary.files.length} 项` : ""}
+                      </span>
+                      {groupChanges.activeSummary.conflictFileCount > 0 && (
+                        <span className="rounded-full bg-amber-bg px-1.5 py-px text-[10.5px] font-medium text-amber">
+                          {groupChanges.activeSummary.conflictFileCount} 处同文件冲突
+                        </span>
+                      )}
+                      <button
+                        type="button"
+                        className="ml-auto shrink-0 rounded-full bg-surface px-2.5 py-0.5 text-[11px] font-medium text-fg ring-1 ring-line transition-colors hover:bg-hover hover:ring-line-strong"
+                        onClick={() => {
+                          setGroupView("changes");
+                          void groupChanges.refresh();
+                        }}
+                      >
+                        集中审阅 Diff →
+                      </button>
+                    </div>
+                  )}
+                </>
               )}
 
-              {/* 消息流 / 协作可视化视图 / 任务板 */}
-              {groupView === "visual" ? (
+              {/* 消息流 / 协作可视化视图 / 任务板 / 集中变更文件 */}
+              {groupView === "changes" ? (
+                <GroupChangesPanel
+                  snapshots={groupChanges.snapshots}
+                  loading={groupChanges.loading}
+                  bots={botOf}
+                  disabled={disabled}
+                  onRefresh={groupChanges.refresh}
+                  onInspectSandbox={(botId, workerId) => inspectBot(botId, { workerId })}
+                  onOpenTask={onOpenTask}
+                  onRefreshWorkers={() => collab.refreshWorkers(active.id)}
+                />
+              ) : groupView === "visual" ? (
                 <GroupVisualBoard
                   group={active}
                   bots={collab.bots}
@@ -1840,15 +1892,10 @@ export function GroupChatView({ collab, skills = [], onRefreshSkills, creation, 
                     {permissions && (
                       <>
                         <ExecutionPermissions
-                          mode={permissions.mode}
-                          approval={permissions.approval}
-                          ready={permissions.ready}
+                          {...permissions}
                           disabled={permissions.disabled || sending}
                           roots={active ? [active.projectPath] : []}
                           followUp={false}
-                          canResumeWithFullAccess={permissions.canResumeWithFullAccess}
-                          onChange={permissions.onChange}
-                          onOpenApprovalSettings={permissions.onOpenApprovalSettings}
                         />
                         <span className="mx-0.5 h-3.5 w-px bg-line/70" aria-hidden />
                       </>

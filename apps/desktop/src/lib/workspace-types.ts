@@ -870,6 +870,10 @@ export function applyTaskEvent(detail: TaskDetail, ev: Record<string, unknown>):
       if (idx >= 0) {
         const item = next.items[idx] as Extract<TimelineItem, { kind: "approval" }>;
         if (item.expired) break;
+        if (ev.resolvedBy === "policy:terminal-profile-changed") {
+          next.items[idx] = { ...item, expired: true };
+          break;
+        }
         next.items[idx] = {
           ...item,
           resolved: true,

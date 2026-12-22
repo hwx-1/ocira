@@ -842,7 +842,7 @@ export class DaemonDatabase {
       ["approvals", ["attempt_id", "file_result"]],
       ["task_checkpoints", ["continuity"]],
       ["group_messages", ["request_id", "send_result"]],
-      ["worker_instructions", ["return_attempt_id"]],
+      ["worker_instructions", ["return_attempt_id", "desktop_owner"]],
       ["group_board_tasks", ["proposal", "proposal_key", "prerequisite_id", "assignee_bot_id"]]
     ] as const) {
       const existing = this.db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
@@ -1447,6 +1447,15 @@ export class DaemonDatabase {
 
   public getTask(id: string): TaskRow | undefined {
     return this.db.prepare(`${TASK_SELECT} WHERE id = ?`).get(id) as TaskRow | undefined;
+  }
+
+  /** Batch approval may only target tasks linked to this conversation by the daemon. */
+  public taskInConversation(taskId: string, kind: "chat" | "group", id: string): boolean {
+    if (kind === "group") return this.getTask(taskId)?.groupId === id;
+    return Boolean(this.db.prepare(`
+      SELECT 1 FROM chat_messages m JOIN chat_sessions s ON m.session_id = s.id
+      WHERE s.id = ? AND s.archived_at IS NULL AND s.group_id IS NULL AND m.task_id = ? LIMIT 1
+    `).get(id, taskId));
   }
 
   public setTaskWorktreeState(id: string, state: "active" | "applied" | "discarded") {
@@ -3888,6 +3897,8 @@ export class DaemonDatabase {
     input: {
       prompt: string;
       source?: "user" | "coordinator" | "run";
+      /** Daemon-side desktop identity, never inferred from the user-facing source label. */
+      desktopOwner?: string;
       requestId?: string | null;
       returnAttemptId?: string;
       expertId?: string | null;
@@ -3904,13 +3915,14 @@ export class DaemonDatabase {
     }
     this.db
       .prepare(
-        `INSERT INTO worker_instructions (worker_id, prompt, source, state, request_id, return_attempt_id, expert_id, attachment_ids, model_choice, round, created_at)
-         VALUES (?, ?, ?, 'queued', ?, ?, ?, ?, ?, NULL, ?)`
+        `INSERT INTO worker_instructions (worker_id, prompt, source, desktop_owner, state, request_id, return_attempt_id, expert_id, attachment_ids, model_choice, round, created_at)
+         VALUES (?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, NULL, ?)`
       )
       .run(
         workerId,
         input.prompt,
         input.source ?? "user",
+        input.source === "user" ? input.desktopOwner ?? null : null,
         input.requestId ?? null,
         input.returnAttemptId ?? null,
         input.expertId ?? null,
@@ -4752,6 +4764,7 @@ export interface RunTaskRow {
 export interface WorkerInstructionRow {
   id: number;
   worker_id: string;
+  desktop_owner: string | null;
   prompt: string;
   source: string;
   state: string;

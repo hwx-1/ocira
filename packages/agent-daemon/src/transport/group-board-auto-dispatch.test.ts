@@ -214,7 +214,11 @@ emit({ type: "turn.completed", usage: { input_tokens: 11, output_tokens: 3 } });
     expect(dispatch.dispatches).toHaveLength(3);
     const logs = new Database(db, { readonly: true });
     try {
+      const roundOwner = logs.prepare("SELECT json_extract(execution, '$.desktopOwner') FROM task_rounds WHERE task_id=? AND round=1").pluck();
+      expect(roundOwner.get(first.meta.dispatches[0].taskId)).toBeNull();
+      expect(roundOwner.get(receipt.taskId)).toBeNull();
       for (const item of dispatch.dispatches) {
+        expect(roundOwner.get(item.taskId)).toBe("desktop");
         const result = await waitForMessage(batch.id, m => m.kind === "result" && m.taskId === item.taskId, 15_000);
         expect(result?.meta?.status, JSON.stringify(result) + log.slice(-500)).toBe("completed");
         const execution = logs.prepare("SELECT execution FROM task_rounds WHERE task_id=?").pluck().get(item.taskId);

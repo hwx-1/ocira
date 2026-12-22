@@ -37,3 +37,24 @@ export function permissionPresetPatch(
   if (policy === "local-auto" || policy === "workspace-auto") return { sandbox, approval: { policy: "by-risk" } };
   return { sandbox };
 }
+
+export interface PermissionConversation {
+  kind: "chat" | "group";
+  id: string;
+}
+
+export type ResumeOptions =
+  | { resumeTaskId: string }
+  | { resumeTaskIds: string[]; resumeScope: PermissionConversation };
+
+/** Only tasks visible in the originating local conversation are eligible. */
+export function conversationResumeOptions(
+  scope: PermissionConversation | null,
+  visibleTaskIds: readonly string[],
+  approvals: readonly { taskId: string; canResumeWithFullAccess?: boolean }[]
+): ResumeOptions | undefined {
+  if (!scope?.id) return;
+  const visible = new Set(visibleTaskIds);
+  const ids = new Set(approvals.filter(a => a.canResumeWithFullAccess && visible.has(a.taskId)).map(a => a.taskId));
+  if (ids.size) return { resumeTaskIds: [...ids], resumeScope: scope };
+}

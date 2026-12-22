@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react
 import {
   DEFAULT_ENGINE_SETTINGS, EngineSettingsSchema, type EngineSettings, type EngineSettingsOverrides
 } from "@myagent/protocol-sdk";
+import type { ResumeOptions } from "../lib/permission-presets";
 import { daemonRpc } from "../lib/daemon-rpc";
 import { syncBrowserSettingsSnapshot } from "../lib/browser";
 import { getLanguage } from "../lib/i18n";
@@ -18,7 +19,7 @@ export interface DaemonSettingsState {
   ready?: boolean;
   saving?: boolean;
   replaceSupported?: boolean;
-  update: (patch: unknown, options?: { replace?: boolean; resumeTaskId?: string }) => Promise<void>;
+  update: (patch: unknown, options?: { replace?: boolean } | ResumeOptions) => Promise<void>;
   reset: (scope?: string) => Promise<void>;
   refresh: () => Promise<void>;
 }
@@ -134,10 +135,8 @@ export function useDaemonSettings(connected: boolean): DaemonSettingsState {
     }
   }, [refresh]);
 
-  const update = useCallback((patch: unknown, options?: { replace?: boolean; resumeTaskId?: string; resumeTaskIds?: string[] }) =>
-    mutate("settings.update", { patch, ...(options?.replace && { replace: true }),
-      ...(options?.resumeTaskId && { resumeTaskId: options.resumeTaskId }),
-      ...(options?.resumeTaskIds && options.resumeTaskIds.length > 0 && { resumeTaskIds: options.resumeTaskIds }) }), [mutate]);
+  const update = useCallback((patch: unknown, options?: { replace?: boolean } | ResumeOptions) =>
+    mutate("settings.update", { patch, ...options }), [mutate]);
   const reset = useCallback((scope?: string) => mutate("settings.reset", scope ? { scope } : {}), [mutate]);
   return { ...state, connected, update, reset, refresh };
 }

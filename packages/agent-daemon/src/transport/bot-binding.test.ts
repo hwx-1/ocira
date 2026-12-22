@@ -36,7 +36,7 @@ function fixture(id: string) {
     emit, workerView: vi.fn(), emitWorkerStatus: vi.fn(), workerCurrentInstruction: new Map(), launchTask
   });
   const once = () => hub.createWorkerAndLaunch({
-    botId: "owner", botRunId: id, projectPath: root, prompt: id, effectivePrompt: id, isolation: "local"
+    botId: "owner", botRunId: id, projectPath: root, prompt: id, effectivePrompt: id, isolation: "local", desktopOwner: "desktop"
   });
   return { once, emit, launchTask };
 }
@@ -49,12 +49,46 @@ it("atomically binds a queued task to its Bot cycle before dispatch and interrup
   expect(db.db.prepare("SELECT id FROM workers").all()).toEqual([]);
   expect(emit).not.toHaveBeenCalled();
   const { taskId } = once();
+  expect(db.getTaskRound(taskId, 1)?.desktopOwner).toBeUndefined();
   expect(once).toThrow(/已关联/);
   expect(launchTask).toHaveBeenCalledTimes(1);
   db.interruptOrphanedBotRuns();
   expect(db.getTask(taskId)?.status).toBe("interrupted");
   expect(db.getBotRun("bind")?.status).toBe("interrupted");
   expect(once).toThrow(/已关联/);
+});
+
+it("binds desktop provenance to each queued instruction and never upgrades duplicate or automatic work", () => {
+  const workerId = "worker_identity";
+  const enqueue = (requestId: string, source: "user" | "coordinator" | "run", desktopOwner?: string) =>
+    db.enqueueWorkerInstruction(workerId, { requestId, prompt: "check", source, desktopOwner }).instruction;
+  expect(enqueue("remote", "user").desktop_owner).toBeNull();
+  expect(enqueue("remote", "user", "desktop").desktop_owner).toBeNull();
+  expect(enqueue("automatic", "coordinator", "desktop").desktop_owner).toBeNull();
+  expect(enqueue("workflow", "run", "desktop").desktop_owner).toBeNull();
+  const local = enqueue("local", "user", "desktop");
+  expect(db.getWorkerInstruction(local.id)?.desktop_owner).toBe("desktop");
+});
+
+it.each([
+  ["desktop", "desktop", true],
+  [undefined, "desktop", false],
+  ["desktop", undefined, false],
+  ["old-account", "desktop", false],
+  [undefined, undefined, false]
+] as const)("checks Bot dispatch owner %s against round owner %s before local workspace access", (workspaceOwner, desktopOwner, expected) => {
+  const id = `bot_${workspaceOwner}_${desktopOwner}`;
+  db.createTask({ id, botId: "owner", prompt: "fixture", workspacePath: root,
+    execution: { desktopOwner, prompt: "fixture", attachmentIds: [] } });
+  // Exercise the real launch and provenance check without ever starting the model.
+  const hub = Object.assign(Object.create(Hub.prototype), {
+    activeTasks: new Map(), keepAwake: { acquire: vi.fn() },
+    taskSemaphore: { available: 1, acquire: () => new Promise(() => {}) }
+  });
+  hub.launchTask(id, "fixture", root, undefined, undefined, 1, [], [], { workspaceOwner });
+  const signal = hub.activeTasks.get(id).controller.signal;
+  expect(hub.isTrustedLocalWorkspaceAttempt(db.getTask(id), signal)).toBe(expected);
+  expect(hub.isDesktopAttempt(db.getTask(id), signal)).toBe(false);
 });
 
 it("stopping between registration and launch cannot leave dispatchable work", () => {

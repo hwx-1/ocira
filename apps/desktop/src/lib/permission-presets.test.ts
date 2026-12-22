@@ -1,8 +1,21 @@
 import { describe, expect, it } from "vitest";
 import { resolveEngineSettings } from "@myagent/protocol-sdk";
-import { activePermissionPreset, permissionPresetPatch } from "./permission-presets";
+import { activePermissionPreset, conversationResumeOptions, permissionPresetPatch } from "./permission-presets";
 
 describe("desktop permission presets", () => {
+  it.each(["chat", "group"] as const)("only resumes eligible visible tasks in the active %s", kind => {
+    const scope = { kind, id: "here" };
+    const pending = [
+      { taskId: "other", canResumeWithFullAccess: true }, { taskId: "forced" },
+      { taskId: "first", canResumeWithFullAccess: true }, { taskId: "second", canResumeWithFullAccess: true },
+      { taskId: "first", canResumeWithFullAccess: true }
+    ];
+    expect(conversationResumeOptions(scope, ["first", "forced", "second"], pending))
+      .toEqual({ resumeTaskIds: ["first", "second"], resumeScope: scope });
+    expect(conversationResumeOptions(null, ["first"], pending)).toBeUndefined();
+    expect(conversationResumeOptions(scope, ["forced"], pending)).toBeUndefined();
+  });
+
   it("recognizes migrated sandbox-only settings without writing them back", () => {
     const { sandbox, approval } = resolveEngineSettings({ sandbox: { mode: "full-access" } });
     expect(activePermissionPreset(sandbox.mode, approval.policy)).toBe("full-access");
