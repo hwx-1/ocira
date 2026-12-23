@@ -702,6 +702,7 @@ export function Sheet({
             styles.sheet,
             {
               backgroundColor: theme.bgElevated,
+              borderTopColor: theme.border,
               opacity: progress,
               paddingBottom: keyboard.paddingBottom,
               maxHeight: keyboard.maxHeight,
@@ -709,6 +710,9 @@ export function Sheet({
             }
           ]}
         >
+          <View style={styles.grabberWrap} accessible={false}>
+            <View style={[styles.grabber, { backgroundColor: theme.borderStrong }]} />
+          </View>
           <View style={styles.sheetHeader}>
             <Text accessibilityRole="header" style={[styles.sheetTitle, { color: theme.text }]}>{title}</Text>
             <View style={styles.headerRight}>
@@ -828,7 +832,18 @@ const styles = StyleSheet.create({
   sheetRoot: { flex: 1, justifyContent: "flex-end" },
   sheet: {
     borderTopLeftRadius: radius.xl,
-    borderTopRightRadius: radius.xl
+    borderTopRightRadius: radius.xl,
+    borderTopWidth: StyleSheet.hairlineWidth
+  },
+  grabberWrap: {
+    alignItems: "center",
+    paddingTop: spacing.s + 2,
+    paddingBottom: 2
+  },
+  grabber: {
+    width: 36,
+    height: 4,
+    borderRadius: radius.pill
   },
   sheetHeader: {
     flexShrink: 0,
@@ -836,7 +851,7 @@ const styles = StyleSheet.create({
     alignItems: "center",
     gap: spacing.s,
     paddingHorizontal: spacing.l,
-    paddingTop: spacing.m,
+    paddingTop: spacing.s,
     paddingBottom: spacing.s
   },
   sheetTitle: { flex: 1, ...typeScale.headline },

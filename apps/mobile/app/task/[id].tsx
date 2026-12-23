@@ -11,6 +11,9 @@ import {
 import {
   Archive,
   ArchiveRestore,
+  ChevronRight,
+  FileCode,
+  GitBranch,
   ListChecks,
   Monitor,
   MoreHorizontal,
@@ -23,8 +26,8 @@ import { AttachmentPicker } from "@/components/AttachmentPicker";
 import { BotReviewCard } from "@/components/BotReviewCard";
 import { CircleButton, PillComposer, SectionLabel, TopBar } from "@/components/ChatChrome";
 import { DiffView } from "@/components/DiffView";
+import { FloatingApprovalDock } from "@/components/FloatingApprovalDock";
 import { FollowUpQueue } from "@/components/FollowUpQueue";
-import { PlanReviewCard } from "@/components/PlanReviewCard";
 import { TaskConversation } from "@/components/TaskConversation";
 import { TaskModelPicker } from "@/components/TaskModelPicker";
 import {
@@ -33,6 +36,7 @@ import {
   EmptyState,
   Field,
   Pill,
+  PressableScale,
   Screen,
   Sheet,
   StatusDot,
@@ -70,7 +74,7 @@ import type {
 } from "@/lib/types";
 import { useRemote } from "@/state/remote";
 import { useTheme } from "@/theme/ThemeProvider";
-import { monoFont, radius, spacing, typeScale } from "@/theme/tokens";
+import { monoFont, pressScale, radius, spacing, typeScale } from "@/theme/tokens";
 
 const PAGE_SIZE = 160;
 const MAX_JOB_OUTPUT_BYTES = 8000;
@@ -466,12 +470,17 @@ export default function TaskDetailScreen() {
   const displayedTitle = task.title?.trim() || task.prompt;
   const metaTone = attention ? "amber" : taskStatusTone(task.status);
   const metaDotColor = metaTone === "neutral" ? theme.textTertiary : toneColors(theme, metaTone).fg;
+  const pendingTaskApprovals = useMemo(
+    () => (activeTask ? taskApprovals.filter((item) => !item.status || item.status === "pending") : []),
+    [activeTask, taskApprovals]
+  );
 
   return (
     <Screen>
       <TopBar
         title={displayedTitle}
         onBack={goBack}
+        bordered
         right={
           <CircleButton icon={MoreHorizontal} label="更多操作" onPress={() => setManageOpen(true)} />
         }
@@ -497,25 +506,35 @@ export default function TaskDetailScreen() {
           {!peerOnline ? <Banner text="桌面端当前离线，显示已同步内容；上线后会自动刷新。" tone="amber" /> : null}
           {error ? <Banner text={error} tone="red" onDismiss={() => setError(null)} /> : null}
 
-          <View style={styles.metaBar}>
-            <StatusDot color={metaDotColor} pulse={activeTask} size={8} />
-            <Text style={[styles.metaLine, { color: theme.textSecondary }]} numberOfLines={1}>
-              {[attention ?? taskStatusLabel(task.status), basename(task.workspacePath), task.branchName]
-                .filter(Boolean)
-                .join(" · ")}
-            </Text>
-          </View>
-
-          <View style={styles.toolsRow}>
-            <View style={styles.flex}>
-              <TaskModelPicker models={taskModels} value={followModelId} onChange={chooseFollowModel} title="本轮模型" />
+          <View style={[styles.metaHeader, { borderBottomColor: theme.border }]}>
+            <View style={styles.metaBar}>
+              <StatusDot color={metaDotColor} pulse={activeTask} size={8} />
+              <Text style={[styles.metaStatus, { color: theme.text }]} numberOfLines={1}>
+                {attention ?? taskStatusLabel(task.status)}
+              </Text>
+              <Text style={[styles.metaDot, { color: theme.textTertiary }]}>·</Text>
+              <Text style={[styles.metaLine, { color: theme.textSecondary }]} numberOfLines={1}>
+                {basename(task.workspacePath)}
+              </Text>
+              {task.branchName ? (
+                <View style={[styles.branchChip, { backgroundColor: theme.bgSubtle }]}>
+                  <GitBranch size={11} color={theme.textSecondary} strokeWidth={2} />
+                  <Text style={[styles.branchText, { color: theme.textSecondary }]} numberOfLines={1}>
+                    {task.branchName}
+                  </Text>
+                </View>
+              ) : null}
             </View>
-            <Text style={[styles.roundMeta, { color: theme.textTertiary }]}>
-              第 {task.round} 轮 · {formatRelativeTime(task.updatedAt)}
-            </Text>
-          </View>
 
-          <SectionLabel style={styles.firstSection}>执行进展</SectionLabel>
+            <View style={styles.toolsRow}>
+              <View style={styles.flex}>
+                <TaskModelPicker models={taskModels} value={followModelId} onChange={chooseFollowModel} title="本轮模型" />
+              </View>
+              <Text style={[styles.roundMeta, { color: theme.textTertiary }]}>
+                第 {task.round} 轮 · {formatRelativeTime(task.updatedAt)}
+              </Text>
+            </View>
+          </View>
 
           {hasMore ? (
             <Button
@@ -530,17 +549,6 @@ export default function TaskDetailScreen() {
             <Text style={[styles.centerHint, { color: theme.textTertiary }]}>正在回放最近事件…</Text>
           ) : null}
 
-          {taskApprovals.filter((approval) => approval.actionType === "plan.review" && !timeline.items.some((item) => item.kind === "plan" && item.approvalId === approval.approvalId)).map((approval) => (
-            <PlanReviewCard
-              key={approval.approvalId}
-              plan={approval.payload.plan!}
-              round={approval.payload.round}
-              status={activeTask ? "pending" : "expired"}
-              busy={busy}
-              onResolve={(approved, feedback) => void handleResolve(approval.approvalId, approved, feedback)}
-            />
-          ))}
-
           <TaskConversation
             initialPrompt={task.prompt}
             taskStatus={task.status}
@@ -548,6 +556,7 @@ export default function TaskDetailScreen() {
             approvals={taskApprovals}
             busy={busy}
             taskTerminal={!activeTask}
+            floatingApprovals
             onResolveApproval={(id, approved, feedback) => void handleResolve(id, approved, feedback)}
             onResolvePlan={(id, approved, feedback) => void handleResolve(id, approved, feedback)}
           />
@@ -587,21 +596,33 @@ export default function TaskDetailScreen() {
             </>
           ) : null}
 
-          <SectionLabel
-            actionLabel="查看"
-            onAction={() => {
+          <PressableScale
+            accessibilityLabel="查看文件变更"
+            onPress={() => {
               setChangesOpen(true);
               if (!changesLoaded && !loadingChanges && peerOnline) void loadChanges();
             }}
+            scaleTo={pressScale.subtle}
+            style={[styles.changesCard, { backgroundColor: theme.bgSubtle, borderColor: theme.border }]}
           >
-            文件变更
-          </SectionLabel>
+            <FileCode size={17} color={theme.textSecondary} strokeWidth={1.9} />
+            <Text style={[styles.changesCardTitle, { color: theme.text }]}>
+              文件变更
+              {worktreeDiff
+                ? ` (${worktreeDiff.changedFiles} 个文件)`
+                : gitStatus?.files
+                  ? ` (${gitStatus.files.length} 个文件)`
+                  : ""}
+            </Text>
+            <Text style={[styles.changesCardAction, { color: theme.textSecondary }]}>查看</Text>
+            <ChevronRight size={16} color={theme.textTertiary} strokeWidth={1.9} />
+          </PressableScale>
 
           {jobs.length > 0 ? (
             <>
               <SectionLabel>后台命令</SectionLabel>
               {jobs.map((job) => (
-                <View key={job.id} style={[styles.jobRow, { borderColor: theme.border }]}>
+                <View key={job.id} style={[styles.jobRow, { borderColor: theme.border, backgroundColor: theme.bgSubtle }]}>
                   <Text style={[styles.jobCommand, { color: theme.text }]} numberOfLines={3}>{job.command}</Text>
                   <View style={styles.metaRow}>
                     <Pill label={jobStatusLabel(job.status)} tone={job.status === "completed" ? "green" : job.status === "failed" ? "red" : "neutral"} />
@@ -625,6 +646,14 @@ export default function TaskDetailScreen() {
         </ScrollView>
 
         {staleDraft && canFollowUp ? <Banner text="任务轮次已变化。请核对最新进展，编辑补充要求后再发送。" tone="amber" /> : null}
+        {pendingTaskApprovals.length > 0 ? (
+          <FloatingApprovalDock
+            approvals={pendingTaskApprovals}
+            busy={busy}
+            disabled={!peerOnline}
+            onResolve={(id, approved, feedback) => void handleResolve(id, approved, feedback)}
+          />
+        ) : null}
         <PillComposer
           value={prompt}
           onChangeText={setPrompt}
@@ -852,11 +881,39 @@ export default function TaskDetailScreen() {
 const styles = StyleSheet.create({
   flex: { flex: 1 },
   content: { paddingHorizontal: spacing.l, paddingTop: spacing.xs, paddingBottom: spacing.xl, gap: spacing.m },
-  metaBar: { flexDirection: "row", alignItems: "center", gap: spacing.s },
-  metaLine: { ...typeScale.footnote, flex: 1 },
+  metaHeader: {
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    paddingBottom: spacing.xs,
+    gap: 2
+  },
+  metaBar: { flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "nowrap" },
+  metaStatus: { ...typeScale.footnote, fontWeight: "600" },
+  metaDot: { ...typeScale.footnote },
+  metaLine: { ...typeScale.footnote, flexShrink: 1 },
+  branchChip: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: radius.xs,
+    maxWidth: "42%"
+  },
+  branchText: { fontFamily: monoFont, fontSize: 11, fontWeight: "500" },
   toolsRow: { flexDirection: "row", alignItems: "center", gap: spacing.s },
-  roundMeta: { ...typeScale.caption, fontWeight: "400" },
-  firstSection: { marginTop: spacing.xs },
+  roundMeta: { ...typeScale.caption, fontWeight: "400", fontVariant: ["tabular-nums"] },
+  changesCard: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: spacing.s + 2,
+    minHeight: 48,
+    paddingHorizontal: spacing.m + 2,
+    paddingVertical: spacing.s + 2,
+    borderRadius: radius.m,
+    borderWidth: StyleSheet.hairlineWidth
+  },
+  changesCardTitle: { ...typeScale.callout, fontWeight: "500", flex: 1 },
+  changesCardAction: { ...typeScale.footnote, fontWeight: "500" },
   centerHint: { ...typeScale.footnote, textAlign: "center", paddingVertical: spacing.l },
   changesBlock: { gap: spacing.s },
   metaRow: { flexDirection: "row", alignItems: "center", gap: spacing.s, flexWrap: "wrap" },

@@ -9,7 +9,7 @@ import { formatRelativeTime } from "@/lib/format";
 import type { ChatMemoryItem, ChatMemoryPreferences } from "@/lib/types";
 import { useSession } from "@/state/session";
 import { useTheme } from "@/theme/ThemeProvider";
-import { pressScale, spacing, typeScale } from "@/theme/tokens";
+import { pressScale, radius, spacing, typeScale } from "@/theme/tokens";
 
 type Deletion = { kind: "one"; memory: ChatMemoryItem } | { kind: "all" };
 
@@ -146,25 +146,27 @@ function AccountMemories({ owner }: { owner: string }) {
             {error ? <Banner text={error} tone="red" onDismiss={enabled === null ? undefined : () => setError(null)} /> : null}
             {enabled !== null ? (
               <>
-                <View style={styles.switchRow}>
-                  <View style={styles.flex}>
-                    <Text style={[styles.switchLabel, { color: theme.text }]}>使用云端记忆</Text>
-                    <Text style={[styles.hint, { color: theme.textSecondary }]}>
-                      网页和手机共用，不同步桌面本地记忆。关闭会停用自动记忆，但保留已有记录。
-                    </Text>
+                <View style={[styles.prefCard, { backgroundColor: theme.bgSubtle, borderColor: theme.border }]}>
+                  <View style={[styles.switchRow, { borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.border }]}>
+                    <View style={styles.flex}>
+                      <Text style={[styles.switchLabel, { color: theme.text }]}>使用云端记忆</Text>
+                      <Text style={[styles.hint, { color: theme.textSecondary }]}>
+                        网页和手机共用，不同步桌面本地记忆。关闭会停用自动记忆，但保留已有记录。
+                      </Text>
+                    </View>
+                    <Toggle accessibilityLabel="使用云端记忆" value={enabled} disabled={blocked}
+                      onValueChange={(next) => void toggle(next, false)} />
                   </View>
-                  <Toggle accessibilityLabel="使用云端记忆" value={enabled} disabled={blocked}
-                    onValueChange={(next) => void toggle(next, false)} />
-                </View>
-                <View style={styles.switchRow}>
-                  <View style={styles.flex}>
-                    <Text style={[styles.switchLabel, { color: theme.text }]}>自动记忆</Text>
-                    <Text style={[styles.hint, { color: theme.textSecondary }]}>
-                      只从成功完成的纯文字云端对话中识别“我偏好简短回答”等长期偏好，不扫描历史。
-                    </Text>
+                  <View style={styles.switchRow}>
+                    <View style={styles.flex}>
+                      <Text style={[styles.switchLabel, { color: theme.text }]}>自动记忆</Text>
+                      <Text style={[styles.hint, { color: theme.textSecondary }]}>
+                        只从成功完成的纯文字云端对话中识别“我偏好简短回答”等长期偏好，不扫描历史。
+                      </Text>
+                    </View>
+                    <Toggle accessibilityLabel="自动记忆" value={automatic} disabled={blocked || !enabled}
+                      onValueChange={(next) => void toggle(true, next)} />
                   </View>
-                  <Toggle accessibilityLabel="自动记忆" value={automatic} disabled={blocked || !enabled}
-                    onValueChange={(next) => void toggle(true, next)} />
                 </View>
                 {memories.length > 0 ? (
                   <View style={styles.listHeader}>
@@ -186,10 +188,10 @@ function AccountMemories({ owner }: { owner: string }) {
           </View>
         }
         renderItem={({ item, index }) => (
-          <View style={styles.memoryRow}>
+          <View style={[styles.memoryRow, { backgroundColor: theme.bg, borderColor: theme.border }]}>
             <View style={styles.flex}>
               <Text selectable style={[typeScale.body, { color: theme.text }]}>{item.content}</Text>
-              <Text style={[styles.memoryMeta, { color: theme.textSecondary }]}>{formatRelativeTime(item.createdAt)}</Text>
+              <Text style={[styles.memoryMeta, { color: theme.textTertiary }]}>{formatRelativeTime(item.createdAt)}</Text>
             </View>
             <PressableScale
               accessibilityLabel={`删除第 ${index + 1} 条记忆`}
@@ -235,14 +237,29 @@ function AccountMemories({ owner }: { owner: string }) {
 
 const styles = StyleSheet.create({
   flex: { flex: 1 },
-  content: { paddingHorizontal: spacing.l, paddingTop: spacing.m },
-  headerBlock: { gap: spacing.m },
-  switchRow: { flexDirection: "row", alignItems: "center", gap: spacing.l },
+  content: { paddingHorizontal: spacing.l, paddingTop: spacing.m, gap: spacing.s },
+  headerBlock: { gap: spacing.m, marginBottom: spacing.xs },
+  prefCard: {
+    borderRadius: radius.l,
+    borderWidth: StyleSheet.hairlineWidth,
+    paddingHorizontal: spacing.l,
+    overflow: "hidden"
+  },
+  switchRow: { flexDirection: "row", alignItems: "center", gap: spacing.l, paddingVertical: spacing.m },
   switchLabel: { ...typeScale.body, fontWeight: "600" },
   hint: { ...typeScale.footnote, marginTop: spacing.xs },
-  listHeader: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginTop: spacing.s },
+  listHeader: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginTop: spacing.xs },
   listTitle: { ...typeScale.footnote, fontWeight: "500" },
-  memoryRow: { flexDirection: "row", alignItems: "flex-start", gap: spacing.m, paddingVertical: spacing.m },
+  memoryRow: {
+    flexDirection: "row",
+    alignItems: "flex-start",
+    gap: spacing.m,
+    paddingLeft: spacing.l,
+    paddingRight: spacing.s,
+    paddingVertical: spacing.m,
+    borderRadius: radius.m,
+    borderWidth: StyleSheet.hairlineWidth
+  },
   memoryMeta: { ...typeScale.caption, fontWeight: "400", marginTop: spacing.xs },
   clear: { minHeight: 44, justifyContent: "center", paddingHorizontal: spacing.xs },
   removeButton: { width: 44, height: 44, alignItems: "center", justifyContent: "center" },

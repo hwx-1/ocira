@@ -196,7 +196,7 @@ export default function TerminalMirrorScreen() {
       />
       <KeyboardAvoidingView style={styles.body} behavior={Platform.OS === "ios" ? "padding" : undefined}>
         {error ? <Banner text={error} tone="red" onDismiss={() => setError(null)} /> : null}
-        <View style={styles.leaseBar}>
+        <View style={[styles.leaseBar, { backgroundColor: theme.bgSubtle, borderBottomColor: theme.border }]}>
           {busy ? <ActivityIndicator color={theme.textSecondary} /> :
             canWrite ? <SquareTerminal size={16} color={theme.green} /> : <Lock size={15} color={theme.textSecondary} />}
           <Text accessibilityLiveRegion="polite" numberOfLines={2} style={[styles.status, { color: theme.textSecondary }]}>
@@ -205,7 +205,8 @@ export default function TerminalMirrorScreen() {
           {ready ? (
             <Button
               label={canWrite ? "释放输入权" : "申请输入权"}
-              variant="ghost"
+              size="sm"
+              variant={canWrite ? "danger" : "secondary"}
               onPress={() => void changeLease()}
               loading={changingLease}
               disabled={sending}
@@ -230,7 +231,7 @@ export default function TerminalMirrorScreen() {
           </ScrollView>
         </ScrollView>
         {canWrite ? (
-          <View style={[styles.controls, { paddingBottom: Math.max(insets.bottom, spacing.s) }]}>
+          <View style={[styles.controls, { backgroundColor: theme.bgElevated, borderTopColor: theme.border, paddingBottom: Math.max(insets.bottom, spacing.s) }]}>
             <View style={styles.quickRow}>
               {QUICK_KEYS.map((key) => (
                 <PressableScale
@@ -241,13 +242,19 @@ export default function TerminalMirrorScreen() {
                   scaleTo={pressScale.strong}
                   haptic={Haptics.ImpactFeedbackStyle.Light}
                   containerStyle={styles.flex}
-                  style={(pressed) => [styles.keycap, { backgroundColor: pressed ? theme.bgHover : "transparent" }]}
+                  style={(pressed) => [
+                    styles.keycap,
+                    {
+                      backgroundColor: pressed ? theme.bgHover : theme.bgSubtle,
+                      borderColor: theme.borderStrong
+                    }
+                  ]}
                 >
                   <Text style={[styles.keycapText, { color: theme.text }]}>{key.label}</Text>
                 </PressableScale>
               ))}
             </View>
-            <View style={[styles.inputRow, { backgroundColor: theme.bgSubtle }]}>
+            <View style={[styles.inputRow, { backgroundColor: theme.bgSubtle, borderColor: theme.border }]}>
               <TextInput
                 accessibilityLabel="终端输入"
                 value={input}
@@ -287,16 +294,41 @@ export default function TerminalMirrorScreen() {
 const styles = StyleSheet.create({
   flex: { flex: 1 },
   body: { flex: 1 },
-  leaseBar: { flexDirection: "row", alignItems: "center", gap: spacing.s, minHeight: 48, paddingHorizontal: spacing.l },
+  leaseBar: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: spacing.s,
+    minHeight: 48,
+    paddingHorizontal: spacing.l,
+    paddingVertical: spacing.xs,
+    borderBottomWidth: StyleSheet.hairlineWidth
+  },
   status: { ...typeScale.footnote, flex: 1 },
   terminal: { flex: 1 },
   outputContent: { padding: spacing.l, paddingBottom: spacing.xxl },
-  output: { fontFamily: monoFont, fontSize: 13, lineHeight: 19 },
-  controls: { paddingHorizontal: spacing.l },
-  quickRow: { flexDirection: "row", gap: spacing.xs },
-  keycap: { minHeight: 44, alignItems: "center", justifyContent: "center", borderRadius: radius.s },
-  keycapText: { fontFamily: monoFont, fontSize: 13, fontWeight: "500" },
-  inputRow: { flexDirection: "row", alignItems: "center", gap: spacing.s, borderRadius: radius.m },
+  output: { fontFamily: monoFont, fontSize: 12.5, lineHeight: 19 },
+  controls: {
+    paddingHorizontal: spacing.m,
+    paddingTop: spacing.s,
+    gap: spacing.s,
+    borderTopWidth: StyleSheet.hairlineWidth
+  },
+  quickRow: { flexDirection: "row", gap: 6 },
+  keycap: {
+    minHeight: 38,
+    alignItems: "center",
+    justifyContent: "center",
+    borderRadius: radius.xs + 2,
+    borderWidth: StyleSheet.hairlineWidth
+  },
+  keycapText: { fontFamily: monoFont, fontSize: 12.5, fontWeight: "500" },
+  inputRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: spacing.s,
+    borderRadius: radius.m,
+    borderWidth: StyleSheet.hairlineWidth
+  },
   input: { flex: 1, minHeight: 46, paddingLeft: spacing.m, fontSize: 15 },
   sendButton: { width: 44, height: 44, alignItems: "center", justifyContent: "center" }
 });

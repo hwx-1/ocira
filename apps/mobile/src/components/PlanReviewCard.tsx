@@ -4,8 +4,8 @@ import { GitBranch, ListChecks, ShieldCheck } from "lucide-react-native";
 import type { TimelinePlan } from "../lib/task-timeline";
 import type { DagPlan } from "../lib/types";
 import { useTheme } from "../theme/ThemeProvider";
-import { spacing, typeScale } from "../theme/tokens";
-import { Button, Field, Sheet } from "./ui";
+import { radius, spacing, typeScale } from "../theme/tokens";
+import { Button, Field, Pill, Sheet } from "./ui";
 
 type ReviewPlan = DagPlan | TimelinePlan;
 
@@ -61,13 +61,15 @@ export function PlanReviewCard({
   const pending = status === "pending";
   const actionable = pending && !readOnly;
   const label = pending ? (readOnly ? "待审批 · 只读" : "待审批") : status === "approved" ? "已允许" : status === "expired" ? "已失效" : status === "rejected" ? "已驳回" : "仅展示";
-  const tint = pending ? theme.amber : status === "approved" ? theme.green : theme.textSecondary;
+  const tone = pending ? "amber" : status === "approved" ? "green" : status === "rejected" ? "red" : "neutral";
+  const tint = pending ? theme.amber : status === "approved" ? theme.green : status === "rejected" ? theme.red : theme.textSecondary;
   return (
-    <View style={styles.container}>
+    <View style={[styles.container, { backgroundColor: theme.bgSubtle, borderColor: pending ? theme.amberBorder : theme.border }]}>
+      <View style={[styles.rail, { backgroundColor: tint }]} />
       <View style={styles.header}>
-        <ShieldCheck size={18} color={tint} strokeWidth={2} />
+        <ShieldCheck size={17} color={tint} strokeWidth={2} />
         <Text style={[styles.title, { color: theme.text }]}>执行计划{round ? ` · 第 ${round} 轮` : ""}</Text>
-        <Text style={[styles.detail, { color: tint }]}>{label}</Text>
+        <Pill label={label} tone={tone} />
       </View>
       <PlanSteps plan={plan} />
       {feedback ? <Text style={[styles.detail, { color: theme.textSecondary }]}>审阅意见：{feedback}</Text> : null}
@@ -93,7 +95,22 @@ export function PlanReviewCard({
 }
 
 const styles = StyleSheet.create({
-  container: { gap: spacing.m, paddingVertical: spacing.s },
+  container: {
+    gap: spacing.m,
+    paddingLeft: spacing.m + 4,
+    paddingRight: spacing.m,
+    paddingVertical: spacing.m,
+    borderRadius: radius.l,
+    borderWidth: StyleSheet.hairlineWidth,
+    overflow: "hidden"
+  },
+  rail: {
+    position: "absolute",
+    left: 0,
+    top: 0,
+    bottom: 0,
+    width: 3
+  },
   flex: { flex: 1 },
   header: { flexDirection: "row", alignItems: "center", gap: spacing.s },
   title: { ...typeScale.body, flex: 1, fontWeight: "600" },

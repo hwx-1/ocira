@@ -1,6 +1,6 @@
 import * as Haptics from "expo-haptics";
 import { useState, type ReactNode } from "react";
-import { StyleSheet, Text, TextInput, View, type StyleProp, type ViewStyle } from "react-native";
+import { ScrollView, StyleSheet, Text, TextInput, View, type StyleProp, type ViewStyle } from "react-native";
 import { ArrowUp, AudioLines, Camera, Check, ChevronLeft, ChevronRight, Image as ImageIcon, Paperclip, Plus, Square, X } from "lucide-react-native";
 import { useTheme } from "../theme/ThemeProvider";
 import { pressScale, radius, spacing, typeScale } from "../theme/tokens";
@@ -47,24 +47,45 @@ export function PillGroup({ children }: { children: ReactNode }) {
 export function TopBar({
   left,
   title,
+  subtitle,
+  titleNode,
   right,
-  onBack
+  onBack,
+  bordered = false
 }: {
   left?: ReactNode;
   title?: string;
+  subtitle?: string;
+  titleNode?: ReactNode;
   right?: ReactNode;
   onBack?: () => void;
+  bordered?: boolean;
 }) {
   const { theme } = useTheme();
   return (
-    <View style={styles.topBar}>
+    <View
+      style={[
+        styles.topBar,
+        { backgroundColor: theme.bgGlass },
+        bordered && { borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.border }
+      ]}
+    >
       <View style={styles.topSideLeft}>
         {onBack ? <CircleButton icon={ChevronLeft} label="返回" onPress={onBack} /> : left}
       </View>
-      {title ? (
-        <Text accessibilityRole="header" style={[styles.topTitle, { color: theme.text }]} numberOfLines={1}>
-          {title}
-        </Text>
+      {titleNode ? (
+        <View style={styles.topCenter}>{titleNode}</View>
+      ) : title ? (
+        <View style={styles.topCenter}>
+          <Text accessibilityRole="header" style={[styles.topTitle, { color: theme.text }]} numberOfLines={1}>
+            {title}
+          </Text>
+          {subtitle ? (
+            <Text style={[styles.topSubtitle, { color: theme.textTertiary }]} numberOfLines={1}>
+              {subtitle}
+            </Text>
+          ) : null}
+        </View>
       ) : (
         <View style={styles.flex} />
       )}
@@ -195,50 +216,74 @@ export function SectionLabel({
   );
 }
 
-/** 胶囊筛选标签组（全部 / 进行中 / 已结束 / 外观等） */
+/** 胶囊筛选标签组（全部 / 进行中 / 已结束 / 外观等），支持单行横向滚动与计数角标 */
 export function FilterChips<T extends string>({
   options,
   value,
   groupLabel,
   onChange,
-  disabled = false
+  disabled = false,
+  horizontal = false
 }: {
-  options: Array<{ value: T; label: string }>;
+  options: Array<{ value: T; label: string; count?: number }>;
   value: T;
   groupLabel?: string;
   onChange: (next: T) => void;
   disabled?: boolean;
+  horizontal?: boolean;
 }) {
   const { theme } = useTheme();
+  const content = options.map((option) => {
+    const active = option.value === value;
+    return (
+      <PressableScale
+        key={option.value}
+        accessibilityLabel={option.count !== undefined ? `${option.label}，${option.count}` : option.label}
+        accessibilityState={{ checked: active, disabled }}
+        disabled={disabled}
+        accessibilityRole="radio"
+        onPress={() => {
+          void Haptics.selectionAsync().catch(() => undefined);
+          onChange(option.value);
+        }}
+        scaleTo={pressScale.subtle}
+        style={[
+          styles.chip,
+          {
+            backgroundColor: active ? theme.accent : theme.bgSubtle,
+            borderColor: active ? theme.accent : theme.border
+          }
+        ]}
+      >
+        <Text style={[styles.chipText, { fontWeight: active ? "600" : "500", color: active ? theme.accentContrast : theme.textSecondary }]}>
+          {option.label}
+        </Text>
+        {option.count !== undefined ? (
+          <Text style={[styles.chipCount, { color: active ? theme.accentContrast : theme.textTertiary }]}>
+            {option.count}
+          </Text>
+        ) : null}
+      </PressableScale>
+    );
+  });
+
+  if (horizontal) {
+    return (
+      <ScrollView
+        horizontal
+        showsHorizontalScrollIndicator={false}
+        accessibilityRole="radiogroup"
+        accessibilityLabel={groupLabel}
+        contentContainerStyle={styles.chipsHorizontal}
+      >
+        {content}
+      </ScrollView>
+    );
+  }
+
   return (
     <View accessibilityRole="radiogroup" accessibilityLabel={groupLabel} style={styles.chips}>
-      {options.map((option) => {
-        const active = option.value === value;
-        return (
-          <PressableScale
-            key={option.value}
-            accessibilityLabel={option.label}
-            accessibilityState={{ checked: active, disabled }}
-            disabled={disabled}
-            accessibilityRole="radio"
-            onPress={() => {
-              void Haptics.selectionAsync().catch(() => undefined);
-              onChange(option.value);
-            }}
-            scaleTo={pressScale.subtle}
-            style={[
-              styles.chip,
-              {
-                backgroundColor: active ? theme.bgActive : "transparent"
-              }
-            ]}
-          >
-            <Text style={[styles.chipText, { fontWeight: active ? "600" : "400", color: active ? theme.text : theme.textSecondary }]}>
-              {option.label}
-            </Text>
-          </PressableScale>
-        );
-      })}
+      {content}
     </View>
   );
 }
@@ -317,7 +362,7 @@ export function PillComposer({
           styles.composerCard,
           {
             backgroundColor: theme.bgSubtle,
-            borderColor: voiceListening ? theme.red : focused ? theme.borderStrong : "transparent"
+            borderColor: voiceListening ? theme.red : focused ? theme.borderStrong : theme.border
           }
         ]}
       >
@@ -538,11 +583,21 @@ const styles = StyleSheet.create({
   },
   topSideLeft: { minWidth: 42, flexDirection: "row", alignItems: "center" },
   topSideRight: { minWidth: 42, flexDirection: "row", alignItems: "center", justifyContent: "flex-end" },
-  topTitle: {
+  topCenter: {
     flex: 1,
+    minWidth: 0,
+    alignItems: "center",
+    justifyContent: "center"
+  },
+  topTitle: {
     textAlign: "center",
     ...typeScale.headline,
     fontWeight: "600"
+  },
+  topSubtitle: {
+    ...typeScale.caption,
+    fontWeight: "400",
+    marginTop: 1
   },
   circleBtn: {
     width: 44,
@@ -617,26 +672,39 @@ const styles = StyleSheet.create({
     gap: spacing.s,
     marginVertical: spacing.xs
   },
+  chipsHorizontal: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: spacing.s,
+    paddingVertical: spacing.xs
+  },
   chip: {
-    minHeight: 44,
+    minHeight: 36,
+    flexDirection: "row",
+    gap: 5,
     borderRadius: radius.pill,
-    paddingHorizontal: 12,
+    borderWidth: StyleSheet.hairlineWidth,
+    paddingHorizontal: 13,
     alignItems: "center",
     justifyContent: "center"
   },
   chipText: {
-    ...typeScale.callout,
+    ...typeScale.footnote,
     fontWeight: "500"
   },
+  chipCount: {
+    ...typeScale.caption,
+    fontVariant: ["tabular-nums"]
+  },
   composerWrap: {
-    paddingHorizontal: spacing.l,
+    paddingHorizontal: spacing.m,
     paddingTop: spacing.xs,
     paddingBottom: spacing.s,
     gap: spacing.xs
   },
   composerCard: {
-    borderRadius: 22,
-    borderWidth: 1,
+    borderRadius: radius.xl,
+    borderWidth: StyleSheet.hairlineWidth,
     paddingHorizontal: spacing.m,
     paddingTop: spacing.s + 2,
     paddingBottom: spacing.s,

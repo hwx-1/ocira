@@ -6,22 +6,24 @@ import { ChevronRight, Search, Settings2, SquarePen, X } from "lucide-react-nati
 import { formatRelativeTime } from "../lib/format";
 import { useChat } from "../state/chat";
 import { useDrawer } from "../state/drawer";
+import { useRemote } from "../state/remote";
 import { useSession } from "../state/session";
 import { useTheme } from "../theme/ThemeProvider";
-import { motion, pressScale, radius, spacing, typeScale } from "../theme/tokens";
+import { monoFont, motion, pressScale, radius, spacing, typeScale } from "../theme/tokens";
 import { CircleButton } from "./ChatChrome";
-import { PressableScale, useReducedMotion } from "./ui";
+import { PressableScale, StatusDot, useReducedMotion } from "./ui";
 
 /** 只负责快速切换。归档、搜索和管理共用 /chats，不再重复底部导航。 */
 export function HistoryDrawer() {
   const router = useRouter();
   const insets = useSafeAreaInsets();
   const { width } = useWindowDimensions();
-  const panelWidth = Math.min(width * 0.86, 368 + insets.left);
+  const panelWidth = Math.min(width * 0.84, 344 + insets.left);
   const { theme } = useTheme();
   const reduced = useReducedMotion();
   const { isOpen, closeDrawer } = useDrawer();
   const { session } = useSession();
+  const { active, peerOnline, protocol } = useRemote();
   const { conversations, activeId, open, refresh, refreshing, error } = useChat();
   const [mounted, setMounted] = useState(isOpen);
   const pendingDestination = useRef<(() => void) | null>(null);
@@ -60,6 +62,7 @@ export function HistoryDrawer() {
   useEffect(() => {
     if (!mounted && Platform.OS !== "ios") navigateAfterDismiss();
   }, [mounted]);
+
   const leave = (navigate: () => void) => {
     if (!isOpen || pendingDestination.current) return;
     pendingDestination.current = navigate;
@@ -75,7 +78,8 @@ export function HistoryDrawer() {
   const openHistory = (search = false) => {
     leave(() => router.push(search ? { pathname: "/chats", params: { search: "1" } } : "/chats"));
   };
-  const displayName = session?.user.displayName || session?.user.email || "账号与设置";
+  const displayName = session?.user.displayName || session?.user.email?.split("@")[0] || "账号与设置";
+  const email = session?.user.email || "";
 
   return (
     <Modal visible={mounted} transparent animationType="none" onRequestClose={closeDrawer} onDismiss={navigateAfterDismiss}>
@@ -90,6 +94,7 @@ export function HistoryDrawer() {
             {
               width: panelWidth,
               backgroundColor: theme.bgSidebar,
+              borderRightColor: theme.border,
               paddingLeft: spacing.l + insets.left,
               paddingTop: insets.top + spacing.s,
               paddingBottom: Math.max(insets.bottom, spacing.s),
@@ -98,19 +103,45 @@ export function HistoryDrawer() {
           ]}
         >
           <View style={styles.header}>
-            <CircleButton flat icon={X} label="关闭侧栏" onPress={closeDrawer} />
-            <Text accessibilityRole="header" style={[styles.heading, { color: theme.text }]}>最近对话</Text>
-            <CircleButton flat icon={SquarePen} label="新建对话" onPress={() => openConversation(null)} />
+            <View style={styles.brand}>
+              <View style={[styles.brandBadge, { backgroundColor: theme.accent }]}>
+                <Text style={[styles.brandLetter, { color: theme.accentContrast }]}>O</Text>
+              </View>
+              <Text accessibilityRole="header" style={[styles.heading, { color: theme.text }]}>对话</Text>
+            </View>
+            <View style={styles.headerActions}>
+              <CircleButton flat icon={SquarePen} label="新建对话" onPress={() => openConversation(null)} />
+              <CircleButton flat icon={X} label="关闭侧栏" onPress={closeDrawer} />
+            </View>
           </View>
+
           <PressableScale
             accessibilityLabel="搜索对话"
             onPress={() => openHistory(true)}
             scaleTo={pressScale.subtle}
-            style={[styles.search, { backgroundColor: theme.bgSubtle }]}
+            style={[styles.search, { backgroundColor: theme.bgSubtle, borderColor: theme.border }]}
           >
-            <Search size={17} color={theme.textSecondary} strokeWidth={1.8} />
+            <Search size={16} color={theme.textSecondary} strokeWidth={1.8} />
             <Text style={[typeScale.callout, { color: theme.textSecondary }]}>搜索对话</Text>
           </PressableScale>
+
+          {active ? (
+            <PressableScale
+              accessibilityLabel={`桌面设备 ${active.hostName}，${peerOnline ? "在线" : "离线"}`}
+              onPress={() => leave(() => router.navigate("/(tabs)/tasks"))}
+              scaleTo={pressScale.subtle}
+              style={[styles.deviceBadge, { backgroundColor: theme.bgSubtle, borderColor: theme.border }]}
+            >
+              <StatusDot color={peerOnline ? theme.green : theme.textTertiary} pulse={peerOnline} size={7} />
+              <Text style={[styles.deviceName, { color: theme.text }]} numberOfLines={1}>{active.hostName}</Text>
+              <Text style={[styles.deviceProto, { color: theme.textTertiary }]}>
+                {peerOnline ? `E2EE v${protocol}` : "离线"}
+              </Text>
+            </PressableScale>
+          ) : null}
+
+          <Text style={[styles.sectionHint, { color: theme.textTertiary }]}>最近对话</Text>
+
           <FlatList
             data={conversations.slice(0, 12)}
             extraData={activeId}
@@ -126,12 +157,15 @@ export function HistoryDrawer() {
                   accessibilityState={{ selected }}
                   onPress={() => openConversation(item.id)}
                   scaleTo={pressScale.subtle}
-                  style={(pressed) => [styles.row, { backgroundColor: selected || pressed ? theme.bgSubtle : "transparent" }]}
+                  style={(pressed) => [
+                    styles.row,
+                    { backgroundColor: selected ? theme.bgActive : pressed ? theme.bgHover : "transparent" }
+                  ]}
                 >
                   <Text style={[styles.title, { color: theme.text, fontWeight: selected ? "600" : "400" }]} numberOfLines={1}>
                     {title}
                   </Text>
-                  <Text style={[styles.time, { color: theme.textSecondary }]} numberOfLines={1}>
+                  <Text style={[styles.time, { color: theme.textTertiary }]} numberOfLines={1}>
                     {formatRelativeTime(item.updatedAt)}
                   </Text>
                 </PressableScale>
@@ -149,23 +183,30 @@ export function HistoryDrawer() {
                 accessibilityLabel="全部对话与归档"
                 onPress={() => openHistory()}
                 scaleTo={pressScale.subtle}
-                style={styles.row}
+                style={[styles.footerLink, { borderTopColor: theme.border }]}
               >
                 <Text style={[styles.title, { color: theme.textSecondary }]}>全部对话与归档</Text>
-                <ChevronRight size={16} color={theme.textSecondary} />
+                <ChevronRight size={16} color={theme.textTertiary} />
               </PressableScale>
             }
           />
+
           <PressableScale
             accessibilityLabel={`账号与设置：${displayName}`}
             onPress={() => leave(() => router.navigate("/(tabs)/settings"))}
             scaleTo={pressScale.subtle}
-            style={styles.row}
+            style={[styles.accountRow, { borderTopColor: theme.border }]}
           >
-            <Settings2 size={19} color={theme.textSecondary} strokeWidth={1.8} />
-            <Text style={[styles.title, { color: theme.text, fontWeight: "500" }]} numberOfLines={1}>
-              {displayName}
-            </Text>
+            <View style={[styles.avatar, { backgroundColor: theme.accent }]}>
+              <Text style={[styles.avatarInitial, { color: theme.accentContrast }]}>
+                {Array.from(displayName)[0]?.toUpperCase() || "O"}
+              </Text>
+            </View>
+            <View style={styles.accountCopy}>
+              <Text style={[styles.accountName, { color: theme.text }]} numberOfLines={1}>{displayName}</Text>
+              {email ? <Text style={[styles.accountEmail, { color: theme.textTertiary }]} numberOfLines={1}>{email}</Text> : null}
+            </View>
+            <Settings2 size={18} color={theme.textSecondary} strokeWidth={1.8} />
           </PressableScale>
         </Animated.View>
       </View>
@@ -175,18 +216,126 @@ export function HistoryDrawer() {
 
 const styles = StyleSheet.create({
   root: { flex: 1 },
-  panel: { flex: 1, paddingRight: spacing.l },
-  header: { flexDirection: "row", alignItems: "center", minHeight: 48, marginBottom: spacing.s },
-  heading: { ...typeScale.headline, flex: 1, textAlign: "center" },
+  panel: {
+    flex: 1,
+    paddingRight: spacing.l,
+    borderRightWidth: StyleSheet.hairlineWidth
+  },
+  header: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    minHeight: 48,
+    marginBottom: spacing.s
+  },
+  brand: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: spacing.s
+  },
+  brandBadge: {
+    width: 26,
+    height: 26,
+    borderRadius: 7,
+    alignItems: "center",
+    justifyContent: "center"
+  },
+  brandLetter: {
+    fontSize: 13,
+    fontWeight: "700"
+  },
+  heading: { ...typeScale.headline },
+  headerActions: {
+    flexDirection: "row",
+    alignItems: "center"
+  },
   search: {
-    flexDirection: "row", alignItems: "center", gap: spacing.s, minHeight: 44,
-    borderRadius: radius.m, paddingHorizontal: spacing.m, marginBottom: spacing.m
+    flexDirection: "row",
+    alignItems: "center",
+    gap: spacing.s,
+    minHeight: 42,
+    borderRadius: radius.m,
+    borderWidth: StyleSheet.hairlineWidth,
+    paddingHorizontal: spacing.m,
+    marginBottom: spacing.s
+  },
+  deviceBadge: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: spacing.s,
+    paddingHorizontal: spacing.m,
+    paddingVertical: 9,
+    borderRadius: radius.m,
+    borderWidth: StyleSheet.hairlineWidth,
+    marginBottom: spacing.m
+  },
+  deviceName: {
+    ...typeScale.footnote,
+    fontWeight: "600",
+    flex: 1
+  },
+  deviceProto: {
+    fontFamily: monoFont,
+    fontSize: 11
+  },
+  sectionHint: {
+    ...typeScale.caption,
+    paddingHorizontal: spacing.s,
+    marginBottom: spacing.xs
   },
   row: {
-    flexDirection: "row", alignItems: "center", minHeight: 48, gap: spacing.s,
-    paddingVertical: spacing.s, paddingHorizontal: spacing.s, borderRadius: radius.s
+    flexDirection: "row",
+    alignItems: "center",
+    minHeight: 44,
+    gap: spacing.s,
+    paddingVertical: spacing.s,
+    paddingHorizontal: spacing.s,
+    borderRadius: radius.s,
+    marginBottom: 2
   },
   title: { ...typeScale.callout, flex: 1 },
-  time: { ...typeScale.caption, fontWeight: "400", maxWidth: "42%" },
-  empty: { ...typeScale.footnote, paddingVertical: spacing.l, textAlign: "center" }
+  time: { ...typeScale.caption, fontWeight: "400", maxWidth: "42%", fontVariant: ["tabular-nums"] },
+  empty: { ...typeScale.footnote, paddingVertical: spacing.l, textAlign: "center" },
+  footerLink: {
+    flexDirection: "row",
+    alignItems: "center",
+    minHeight: 46,
+    gap: spacing.s,
+    marginTop: spacing.s,
+    paddingTop: spacing.s,
+    paddingHorizontal: spacing.s,
+    borderTopWidth: StyleSheet.hairlineWidth
+  },
+  accountRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: spacing.m,
+    minHeight: 56,
+    paddingTop: spacing.m,
+    paddingHorizontal: spacing.xs,
+    borderTopWidth: StyleSheet.hairlineWidth
+  },
+  avatar: {
+    width: 34,
+    height: 34,
+    borderRadius: radius.pill,
+    alignItems: "center",
+    justifyContent: "center"
+  },
+  avatarInitial: {
+    fontSize: 14,
+    fontWeight: "700"
+  },
+  accountCopy: {
+    flex: 1,
+    minWidth: 0
+  },
+  accountName: {
+    ...typeScale.callout,
+    fontWeight: "600"
+  },
+  accountEmail: {
+    ...typeScale.caption,
+    fontWeight: "400"
+  }
 });

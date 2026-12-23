@@ -66,8 +66,10 @@ export function BotReviewCard({ receipt, busy }: { receipt: TaskBotReview; busy:
 
   const evidence = reviewEvidence(current);
   const title = `${current.botName} · 第 ${current.round} 轮`;
+  const railColor = current.state === "accepted" ? theme.green : current.state === "pending" ? theme.amber : current.state === "returned" ? theme.red : theme.textTertiary;
   return (
-    <View style={[styles.card, { borderColor: theme.border, backgroundColor: theme.bgSubtle }]}>
+    <View style={[styles.card, { borderColor: current.state === "pending" ? theme.amberBorder : theme.border, backgroundColor: theme.bgSubtle }]}>
+      <View style={[styles.rail, { backgroundColor: railColor }]} />
       <View style={styles.row}>
         <Text style={[styles.title, { color: theme.text }]} numberOfLines={2}>{title}</Text>
         <Pill label={labels[current.state]} tone={current.state === "accepted" ? "green" : current.state === "pending" ? "amber" : "neutral"} />
@@ -111,7 +113,22 @@ export function BotReviewCard({ receipt, busy }: { receipt: TaskBotReview; busy:
 }
 
 const styles = StyleSheet.create({
-  card: { gap: spacing.s, padding: spacing.m, borderRadius: radius.m, borderWidth: StyleSheet.hairlineWidth },
+  card: {
+    gap: spacing.s,
+    paddingLeft: spacing.m + 4,
+    paddingRight: spacing.m,
+    paddingVertical: spacing.m,
+    borderRadius: radius.l,
+    borderWidth: StyleSheet.hairlineWidth,
+    overflow: "hidden"
+  },
+  rail: {
+    position: "absolute",
+    left: 0,
+    top: 0,
+    bottom: 0,
+    width: 3
+  },
   row: { flexDirection: "row", gap: spacing.s, alignItems: "center", flexWrap: "wrap" },
   title: { ...typeScale.body, fontWeight: "600", flex: 1, minWidth: 0 },
   sha: { ...typeScale.footnote, fontFamily: monoFont },

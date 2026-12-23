@@ -181,18 +181,18 @@ function CodeBlock({ lang, text }: { lang: string; text: string }) {
   };
 
   return (
-    <View style={[styles.codeBlock, { backgroundColor: theme.terminal }]}>
-      <View style={styles.codeHeader}>
+    <View style={[styles.codeBlock, { backgroundColor: theme.terminal, borderColor: "rgba(255,255,255,0.08)" }]}>
+      <View style={[styles.codeHeader, { backgroundColor: theme.terminalHeader }]}>
         <Text style={styles.codeLang}>{lang || "code"}</Text>
         <PressableScale accessibilityLabel="复制代码" onPress={() => void copy()} hitSlop={8} scaleTo={pressScale.strong}>
           {copied ? (
             <Check size={14} color="#34d399" strokeWidth={2.4} />
           ) : (
-            <Copy size={14} color="#8e8e8e" strokeWidth={2} />
+            <Copy size={14} color="#8c93a0" strokeWidth={2} />
           )}
         </PressableScale>
       </View>
-      <ScrollView horizontal showsHorizontalScrollIndicator={false}>
+      <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.codeScrollBody}>
         <Text style={[styles.codeText, { color: theme.terminalText }]} selectable>
           {text}
         </Text>
@@ -308,12 +308,22 @@ const styles = StyleSheet.create({
   italic: { fontStyle: "italic" },
   heading: { fontWeight: "700", marginTop: spacing.xs },
   codeBlock: {
-    borderRadius: radius.l,
-    padding: spacing.m + 2,
-    gap: spacing.s
+    borderRadius: radius.m,
+    borderWidth: StyleSheet.hairlineWidth,
+    overflow: "hidden"
   },
-  codeHeader: { flexDirection: "row", alignItems: "center", justifyContent: "space-between" },
-  codeLang: { fontSize: 11, fontWeight: "600", textTransform: "lowercase", color: "#8e8e8e" },
+  codeHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    paddingHorizontal: spacing.m,
+    paddingVertical: spacing.s
+  },
+  codeScrollBody: {
+    paddingHorizontal: spacing.m,
+    paddingVertical: spacing.m - 2
+  },
+  codeLang: { fontFamily: monoFont, fontSize: 11, fontWeight: "600", textTransform: "lowercase", color: "#8c93a0" },
   codeText: { fontFamily: monoFont, fontSize: 12.5, lineHeight: 19 },
   table: {
     borderWidth: StyleSheet.hairlineWidth,

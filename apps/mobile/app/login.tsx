@@ -10,7 +10,7 @@ import { loginCodeTicket, loginDigits, loginEmail, retrySeconds, type LoginCodeT
 import { CLOUD_ERRORS } from "@/lib/types";
 import { useSession } from "@/state/session";
 import { useTheme } from "@/theme/ThemeProvider";
-import { spacing, typeScale } from "@/theme/tokens";
+import { radius, spacing, typeScale } from "@/theme/tokens";
 
 const PROVIDERS: { id: OAuthProvider; name: string }[] = [
   { id: "google", name: "Google" },
@@ -184,22 +184,37 @@ export default function LoginScreen() {
               disabled={busy}
             />
             {configured.length > 0 ? (
-              <Appear style={styles.row} offset={4}>
-                {configured.map(({ id, name }) => (
-                  <PressableScale
-                    key={id}
-                    accessibilityLabel={`使用 ${name} 登录`}
-                    accessibilityState={{ busy: pending === id, disabled: busy }}
-                    disabled={busy}
-                    onPress={() => void run(id, () => loginWithProvider(id))}
-                    style={[styles.provider, { opacity: busy && pending !== id ? 0.45 : 1 }]}
-                  >
-                    {pending === id ? <ActivityIndicator color={theme.text} /> : id === "google" ? (
-                      <GoogleIcon size={19} />
-                    ) : <GitHubIcon size={19} color={theme.text} />}
-                    <Text style={[styles.providerName, { color: theme.text }]}>{name}</Text>
-                  </PressableScale>
-                ))}
+              <Appear style={styles.oauthWrap} offset={4}>
+                <View style={styles.oauthDivider}>
+                  <View style={[styles.oauthLine, { backgroundColor: theme.border }]} />
+                  <Text style={[styles.oauthDividerText, { color: theme.textTertiary }]}>或使用以下方式</Text>
+                  <View style={[styles.oauthLine, { backgroundColor: theme.border }]} />
+                </View>
+                <View style={styles.row}>
+                  {configured.map(({ id, name }) => (
+                    <PressableScale
+                      key={id}
+                      accessibilityLabel={`使用 ${name} 登录`}
+                      accessibilityState={{ busy: pending === id, disabled: busy }}
+                      disabled={busy}
+                      onPress={() => void run(id, () => loginWithProvider(id))}
+                      containerStyle={styles.providerContainer}
+                      style={[
+                        styles.provider,
+                        {
+                          backgroundColor: theme.bgSubtle,
+                          borderColor: theme.border,
+                          opacity: busy && pending !== id ? 0.45 : 1
+                        }
+                      ]}
+                    >
+                      {pending === id ? <ActivityIndicator color={theme.text} /> : id === "google" ? (
+                        <GoogleIcon size={18} />
+                      ) : <GitHubIcon size={18} color={theme.text} />}
+                      <Text style={[styles.providerName, { color: theme.text }]}>{name}</Text>
+                    </PressableScale>
+                  ))}
+                </View>
               </Appear>
             ) : null}
             {!visible && error ? (
@@ -333,9 +348,23 @@ const styles = StyleSheet.create({
   title: { ...typeScale.largeTitle, marginTop: spacing.m, textAlign: "center" },
   subtitle: { ...typeScale.callout, textAlign: "center" },
   methods: { gap: spacing.m },
-  row: { flexDirection: "row", justifyContent: "center", flexWrap: "wrap", columnGap: spacing.l },
-  provider: { minHeight: 48, flexDirection: "row", alignItems: "center", paddingHorizontal: spacing.m, gap: spacing.s },
-  providerName: { ...typeScale.body, fontWeight: "500" },
+  oauthWrap: { gap: spacing.m },
+  oauthDivider: { flexDirection: "row", alignItems: "center", gap: spacing.m },
+  oauthLine: { flex: 1, height: StyleSheet.hairlineWidth },
+  oauthDividerText: { ...typeScale.caption, fontWeight: "400" },
+  row: { flexDirection: "row", gap: spacing.s },
+  providerContainer: { flex: 1 },
+  provider: {
+    minHeight: 46,
+    borderRadius: radius.m,
+    borderWidth: StyleSheet.hairlineWidth,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    paddingHorizontal: spacing.m,
+    gap: spacing.s
+  },
+  providerName: { ...typeScale.callout, fontWeight: "600" },
   footer: { alignItems: "center", maxWidth: 460, width: "100%" },
   server: { flexDirection: "row", alignItems: "center", gap: spacing.s, minHeight: 44 },
   serverUrl: { ...typeScale.footnote, flexShrink: 1 },

@@ -37,7 +37,6 @@ import {
   MoreHorizontal,
   RefreshCw,
   Share2,
-  ShieldCheck,
   Terminal,
   SquarePen,
   X
@@ -51,6 +50,7 @@ import {
   PillGroup,
   TopBar
 } from "@/components/ChatChrome";
+import { FloatingApprovalDock } from "@/components/FloatingApprovalDock";
 import { Markdown } from "@/components/Markdown";
 import { NewTaskSheet } from "@/components/NewTaskSheet";
 import { ThinkingBlock, TypewriterCursor } from "@/components/ThinkingBlock";
@@ -160,7 +160,7 @@ export default function HomeChatScreen() {
   const reducedMotion = useReducedMotion();
   const { openDrawer } = useDrawer();
   const { activeId, openSeq, open, bind, conversations, refresh: refreshConversations } = useChat();
-  const { active, peerOnline, protocol, tasks, approvals, projects, capabilities, request, subscribeEvents, startTask, uploadAttachment } = useRemote();
+  const { active, peerOnline, protocol, tasks, approvals, projects, capabilities, request, subscribeEvents, startTask, uploadAttachment, resolveApproval } = useRemote();
 
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState("");
@@ -195,6 +195,7 @@ export default function HomeChatScreen() {
   const [toolsOpen, setToolsOpen] = useState(false);
   const [keyboardOpen, setKeyboardOpen] = useState(false);
   const [approvalSheetOpen, setApprovalSheetOpen] = useState(false);
+  const [approvalBusy, setApprovalBusy] = useState(false);
   const [newTaskOpen, setNewTaskOpen] = useState(false);
 
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -1114,7 +1115,7 @@ export default function HomeChatScreen() {
     if (item.role === "user") {
       return (
         <Appear offset={6} style={styles.userRow}>
-          <View style={[styles.userBubble, { backgroundColor: theme.userBubble }]}>
+          <View style={[styles.userBubble, { backgroundColor: theme.userBubble, borderColor: theme.userBubbleBorder }]}>
             {item.images && item.images.length > 0 ? (
               <View style={styles.bubbleImages}>
                 {item.images.map((uri, i) => (
@@ -1278,27 +1279,24 @@ export default function HomeChatScreen() {
                 今天想完成什么？
               </Text>
             </Appear>
-            <Appear offset={6} delay={70} style={styles.quickActions}>
-              {approvals.length > 0 ? (
-                <ListRow icon={ShieldCheck} iconColor={theme.amber}
-                  title={`${approvals.length} 项操作等待审批`} subtitle={approvals[0].summary}
-                  chevron onPress={() => setApprovalSheetOpen(true)} />
-              ) : null}
+            <Appear offset={6} delay={70} style={[styles.quickActionsCard, { backgroundColor: theme.bgSubtle, borderColor: theme.border }]}>
               {active ? (
                 <>
                   <ListRow icon={Laptop} title={active.hostName}
                     subtitle={peerOnline ? `已连接 · 端到端加密 v${protocol}` : "已离线 · 查看上次同步的进度"}
-                    right={<StatusDot color={peerOnline ? theme.green : theme.textTertiary} size={7} />}
+                    hideBorder={runningTasks.length === 0 && !peerOnline}
+                    right={<StatusDot color={peerOnline ? theme.green : theme.textTertiary} pulse={peerOnline} size={7} />}
                     onPress={() => showPanel("more")} />
                   {runningTasks.length > 0 ? (
-                    <ListRow icon={ListChecks} title={`${runningTasks.length} 项任务进行中`}
+                    <ListRow icon={ListChecks} iconColor={theme.blue} title={`${runningTasks.length} 项任务进行中`}
                       subtitle={runningTasks[0].title || runningTasks[0].prompt}
+                      hideBorder={!peerOnline}
                       chevron onPress={() => router.navigate("/(tabs)/tasks")} />
                   ) : null}
-                  {peerOnline ? <ListRow icon={FileEdit} title="新建电脑任务" chevron onPress={() => setNewTaskOpen(true)} /> : null}
+                  {peerOnline ? <ListRow icon={FileEdit} title="新建电脑任务" hideBorder chevron onPress={() => setNewTaskOpen(true)} /> : null}
                 </>
               ) : (
-                <ListRow icon={Laptop} title="连接电脑" subtitle="扫码配对后，远程派发任务和处理审批。" chevron onPress={() => router.push("/pair")} />
+                <ListRow icon={Laptop} title="连接电脑" subtitle="扫码配对后，远程派发任务和处理审批。" hideBorder chevron onPress={() => router.push("/pair")} />
               )}
             </Appear>
           </ScrollView>
@@ -1347,6 +1345,26 @@ export default function HomeChatScreen() {
           ) : null}
           </View>
         )}
+
+        {approvals.length > 0 ? (
+          <FloatingApprovalDock
+            approvals={approvals}
+            busy={approvalBusy}
+            disabled={!peerOnline}
+            onOpenAll={() => setApprovalSheetOpen(true)}
+            onResolve={(approvalId, approved, feedback) => {
+              const targetApproval = approvals.find((item) => item.approvalId === approvalId);
+              if (!approved && targetApproval?.actionType === "plan.review" && !feedback?.trim()) {
+                setApprovalSheetOpen(true);
+                return;
+              }
+              setApprovalBusy(true);
+              void resolveApproval(approvalId, approved, feedback)
+                .catch((err) => setError(err instanceof Error ? err.message : String(err)))
+                .finally(() => setApprovalBusy(false));
+            }}
+          />
+        ) : null}
 
         <PillComposer
           value={input}
@@ -1482,11 +1500,11 @@ export default function HomeChatScreen() {
               disabled={routeLocked}
               onPress={() => showPanel("destination")}
               containerStyle={styles.targetWrap}
-              style={styles.contextChip}
+              style={[styles.contextChip, { backgroundColor: theme.bgHover }]}
             >
-              {target === "cloud" ? <Cloud size={17} color={theme.textSecondary} /> : <Laptop size={17} color={theme.textSecondary} />}
+              {target === "cloud" ? <Cloud size={15} color={theme.textSecondary} /> : <Laptop size={15} color={theme.textSecondary} />}
               <Text style={[styles.contextChipText, { color: theme.textSecondary }]} numberOfLines={1}>{targetLabel}</Text>
-              {!routeLocked ? <ChevronDown size={15} color={theme.textSecondary} /> : null}
+              {!routeLocked ? <ChevronDown size={13} color={theme.textSecondary} /> : null}
             </PressableScale>
           }
         />
@@ -1581,7 +1599,12 @@ const styles = StyleSheet.create({
   greeting: { gap: spacing.s, paddingBottom: spacing.xl },
   greetingTitle: { ...typeScale.largeTitle, letterSpacing: -0.5 },
   greetingSub: { ...typeScale.body },
-  quickActions: { gap: spacing.xs },
+  quickActionsCard: {
+    borderRadius: radius.l,
+    borderWidth: StyleSheet.hairlineWidth,
+    paddingHorizontal: spacing.m,
+    overflow: "hidden"
+  },
   jumpWrap: { position: "absolute", bottom: spacing.s, alignSelf: "center" },
   jump: { width: 44, height: 44, borderRadius: radius.pill, alignItems: "center", justifyContent: "center" },
   chatContent: {
@@ -1607,9 +1630,11 @@ const styles = StyleSheet.create({
   },
   userBubble: {
     maxWidth: "82%",
-    borderRadius: 20,
-    paddingHorizontal: spacing.m + 4,
-    paddingVertical: spacing.m - 1
+    borderRadius: 18,
+    borderBottomRightRadius: radius.xs,
+    borderWidth: StyleSheet.hairlineWidth,
+    paddingHorizontal: spacing.m + 2,
+    paddingVertical: spacing.s + 2
   },
   userText: {
     ...typeScale.body,
@@ -1676,8 +1701,16 @@ const styles = StyleSheet.create({
     marginTop: -spacing.xs
   },
   targetWrap: { flexShrink: 1, minWidth: 0 },
-  contextChip: { flexDirection: "row", alignItems: "center", gap: 6, minHeight: 44, minWidth: 0 },
-  contextChipText: { ...typeScale.footnote, fontWeight: "500", flexShrink: 1 },
+  contextChip: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    minHeight: 32,
+    paddingHorizontal: 10,
+    borderRadius: radius.pill,
+    minWidth: 0
+  },
+  contextChipText: { ...typeScale.caption, fontWeight: "600", flexShrink: 1 },
   topSlotStack: {
     gap: spacing.s
   },

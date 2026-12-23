@@ -2,10 +2,10 @@ import { useEffect, useRef, useState } from "react";
 import { ActivityIndicator, Animated, StyleSheet, Text, View } from "react-native";
 import { ChevronDown, ChevronUp, Sparkles } from "lucide-react-native";
 import { useTheme } from "../theme/ThemeProvider";
-import { pressScale, spacing, typeScale } from "../theme/tokens";
+import { pressScale, radius, spacing, typeScale } from "../theme/tokens";
 import { Appear, PressableScale, useReducedMotion } from "./ui";
 
-/** 折叠后只显示进度，用户主动展开时才显示过程原文。 */
+/** 折叠后只显示进度，用户主动展开时才显示过程原文（对齐 Codex 思考折叠条）。 */
 export function ThinkingBlock({
   content,
   active,
@@ -54,18 +54,18 @@ export function ThinkingBlock({
       <PressableScale
         accessibilityLabel={label}
         accessibilityState={{ expanded, disabled: !hasBody }}
-        accessibilityHint={hasBody ? expanded ? "收起思考过程" : "展开思考过程" : undefined}
+        accessibilityHint={hasBody ? (expanded ? "收起思考过程" : "展开思考过程") : undefined}
         disabled={!hasBody}
         onPress={() => setExpanded((prev) => !prev)}
         scaleTo={pressScale.subtle}
         style={styles.pill}
       >
         {active ? (
-          <ActivityIndicator size="small" color={theme.textSecondary} style={styles.spinner} />
+          <ActivityIndicator size="small" color={theme.thinkingAccent} style={styles.spinner} />
         ) : (
-          <Sparkles size={13} color={theme.textSecondary} strokeWidth={2} />
+          <Sparkles size={13} color={theme.thinkingAccent} strokeWidth={2} />
         )}
-        <Text style={[styles.pillText, { color: theme.textSecondary }]}>{label}</Text>
+        <Text style={[styles.pillText, { color: active ? theme.thinkingAccent : theme.textSecondary }]}>{label}</Text>
         {hasBody ? (
           expanded ? (
             <ChevronUp size={14} color={theme.textTertiary} strokeWidth={2} />
@@ -76,7 +76,7 @@ export function ThinkingBlock({
       </PressableScale>
 
       {hasBody && expanded ? (
-        <Appear offset={4} style={styles.bodyRow}>
+        <Appear offset={4} style={[styles.bodyCard, { backgroundColor: theme.thinkingBg, borderLeftColor: theme.thinkingAccent }]}>
           <Text style={[styles.bodyText, { color: theme.textSecondary }]} selectable>
             {trimmed}
           </Text>
@@ -86,7 +86,7 @@ export function ThinkingBlock({
   );
 }
 
-/** 回应打字机末尾闪烁光标 */
+/** 回应打字机末尾柔和呼吸竖条光标 */
 export function TypewriterCursor() {
   const { theme } = useTheme();
   const opacity = useRef(new Animated.Value(1)).current;
@@ -96,7 +96,7 @@ export function TypewriterCursor() {
     if (reduced) { opacity.setValue(1); return; }
     const loop = Animated.loop(
       Animated.sequence([
-        Animated.timing(opacity, { toValue: 0.15, duration: 420, useNativeDriver: true }),
+        Animated.timing(opacity, { toValue: 0.18, duration: 420, useNativeDriver: true }),
         Animated.timing(opacity, { toValue: 1, duration: 420, useNativeDriver: true })
       ])
     );
@@ -109,7 +109,7 @@ export function TypewriterCursor() {
       style={[
         styles.cursor,
         {
-          backgroundColor: theme.textSecondary,
+          backgroundColor: theme.text,
           opacity
         }
       ]}
@@ -119,31 +119,37 @@ export function TypewriterCursor() {
 
 const styles = StyleSheet.create({
   wrap: {
-    gap: spacing.s
+    gap: spacing.xs
   },
   pill: {
     alignSelf: "flex-start",
     flexDirection: "row",
     alignItems: "center",
     gap: 6,
-    minHeight: 44,
-    paddingVertical: 6
+    minHeight: 36,
+    paddingVertical: 4
   },
   spinner: {
     transform: [{ scale: 0.72 }]
   },
   pillText: {
     ...typeScale.footnote,
-    fontWeight: "500"
+    fontWeight: "500",
+    fontVariant: ["tabular-nums"]
   },
-  bodyRow: { paddingLeft: spacing.xl },
+  bodyCard: {
+    borderRadius: radius.s,
+    borderLeftWidth: 2,
+    paddingHorizontal: spacing.m,
+    paddingVertical: spacing.s + 2
+  },
   bodyText: {
     fontSize: 13,
     lineHeight: 20
   },
   cursor: {
-    width: 7,
-    height: 15,
+    width: 2.5,
+    height: 16,
     borderRadius: 2,
     marginTop: 2
   }

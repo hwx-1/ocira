@@ -10,7 +10,7 @@ function TabIcon({ icon: Icon, focused }: { icon: IconComponent; focused: boolea
   const { theme } = useTheme();
   return (
     <View style={styles.icon}>
-      <Icon size={21} color={focused ? theme.text : theme.textSecondary} strokeWidth={focused ? 2.4 : 1.75} />
+      <Icon size={21} color={focused ? theme.text : theme.textSecondary} strokeWidth={focused ? 2.25 : 1.75} />
     </View>
   );
 }
@@ -26,18 +26,18 @@ export default function TabsLayout() {
         tabBarActiveTintColor: theme.text,
         tabBarInactiveTintColor: theme.textSecondary,
         tabBarHideOnKeyboard: true,
-        tabBarLabelStyle: { fontSize: 11, fontWeight: "600" },
+        tabBarLabelStyle: { fontSize: 10.5, fontWeight: "600" },
         tabBarStyle: {
-          backgroundColor: theme.bg,
+          backgroundColor: theme.bgGlass,
           borderTopColor: theme.border,
           borderTopWidth: StyleSheet.hairlineWidth,
-          height: 56 + insets.bottom,
+          height: 52 + insets.bottom,
           paddingTop: 4,
           paddingBottom: insets.bottom
         },
         tabBarBadgeStyle: {
-          backgroundColor: theme.accent,
-          color: theme.accentContrast,
+          backgroundColor: theme.amber,
+          color: "#ffffff",
           fontSize: 10,
           fontWeight: "700"
         },
@@ -68,5 +68,5 @@ export default function TabsLayout() {
 }
 
 const styles = StyleSheet.create({
-  icon: { width: 44, height: 26, alignItems: "center", justifyContent: "center" }
+  icon: { width: 44, height: 24, alignItems: "center", justifyContent: "center" }
 });

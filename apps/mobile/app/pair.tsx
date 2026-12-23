@@ -193,7 +193,9 @@ export default function PairScreen() {
               <ScanFrame />
             </View>
           ) : (
-            <QrCode size={72} strokeWidth={1.35} color={theme.text} />
+            <View style={[styles.qrBadge, { backgroundColor: theme.bgSubtle, borderColor: theme.border }]}>
+              <QrCode size={46} strokeWidth={1.45} color={theme.text} />
+            </View>
           )}
           <Text accessibilityRole="header" style={[styles.title, { color: theme.text }]}>
             {scanning ? "将二维码放入框内" : "连接你的电脑"}
@@ -257,9 +259,17 @@ const styles = StyleSheet.create({
   title: { ...typeScale.title, textAlign: "center" },
   description: { ...typeScale.body, textAlign: "center", maxWidth: 320 },
   actions: { gap: spacing.s, paddingBottom: spacing.l },
+  qrBadge: {
+    width: 92,
+    height: 92,
+    borderRadius: radius.xl,
+    borderWidth: StyleSheet.hairlineWidth,
+    alignItems: "center",
+    justifyContent: "center"
+  },
   cameraBox: {
     width: "100%", maxWidth: 340, aspectRatio: 1, borderRadius: radius.xl, overflow: "hidden",
-    alignItems: "center", justifyContent: "center", backgroundColor: "#111111"
+    alignItems: "center", justifyContent: "center", backgroundColor: "#0b0d10"
   },
   frame: { width: "74%", aspectRatio: 1 },
   scanLine: { position: "absolute", top: 0, left: 10, right: 10, height: 2, borderRadius: 2, backgroundColor: "#ffffff", opacity: 0.85 },

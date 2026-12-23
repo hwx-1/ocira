@@ -8,7 +8,7 @@ import { basename } from "@/lib/format";
 import type { TerminalInfo } from "@/lib/types";
 import { useRemote } from "@/state/remote";
 import { useTheme } from "@/theme/ThemeProvider";
-import { spacing, typeScale } from "@/theme/tokens";
+import { monoFont, radius, spacing, typeScale } from "@/theme/tokens";
 
 export default function TerminalsScreen() {
   const router = useRouter();
@@ -76,20 +76,23 @@ export default function TerminalsScreen() {
           />
         ) : (
           <>
-            <View style={styles.device}>
-              <StatusDot color={peerOnline ? theme.green : theme.textSecondary} size={7} />
+            <View style={[styles.device, { backgroundColor: theme.bgSubtle, borderColor: theme.border }]}>
+              <StatusDot color={peerOnline ? theme.green : theme.textSecondary} pulse={peerOnline} size={7} />
               <Text numberOfLines={1} style={[styles.deviceName, { color: theme.text }]}>{active.hostName}</Text>
-              <Text style={[typeScale.footnote, { color: theme.textSecondary }]}>{peerOnline ? "在线 · 端到端加密" : "离线"}</Text>
+              <Text style={[typeScale.caption, { color: theme.textSecondary }]}>{peerOnline ? "在线 · 端到端加密" : "离线"}</Text>
             </View>
             {peerOnline && computerSupported ? (
-              <ListRow
-                icon={Monitor}
-                title="查看电脑屏幕"
-                subtitle="点击与按键需在桌面端确认"
-                hideBorder
-                chevron
-                onPress={() => router.push("/computer")}
-              />
+              <View style={[styles.cardGroup, { backgroundColor: theme.bgSubtle, borderColor: theme.border }]}>
+                <ListRow
+                  icon={Monitor}
+                  iconColor={theme.blue}
+                  title="查看电脑屏幕"
+                  subtitle="点击与按键需在桌面端确认"
+                  hideBorder
+                  chevron
+                  onPress={() => router.push("/computer")}
+                />
+              </View>
             ) : null}
             {!peerOnline ? (
               <EmptyState icon={Terminal} title="等待电脑上线" subtitle="重新连接后会自动刷新终端。" />
@@ -104,17 +107,20 @@ export default function TerminalsScreen() {
                 ) : (
                   <>
                     <SectionLabel>正在运行</SectionLabel>
-                    {terminals.map((terminal) => (
-                      <ListRow
-                        key={terminal.terminalId}
-                        icon={Terminal}
-                        title={basename(terminal.cwd.replace(/\\/g, "/"))}
-                        subtitle={`${terminal.shell} · ${terminal.cols}×${terminal.rows} · PID ${terminal.pid}`}
-                        chevron
-                        hideBorder
-                        onPress={() => router.push({ pathname: "/terminal/[id]", params: { id: terminal.terminalId } })}
-                      />
-                    ))}
+                    <View style={[styles.cardGroup, { backgroundColor: theme.bgSubtle, borderColor: theme.border }]}>
+                      {terminals.map((terminal, idx) => (
+                        <ListRow
+                          key={terminal.terminalId}
+                          icon={Terminal}
+                          iconColor={theme.green}
+                          title={basename(terminal.cwd.replace(/\\/g, "/"))}
+                          subtitle={`${terminal.shell} · ${terminal.cols}×${terminal.rows} · PID ${terminal.pid}`}
+                          chevron
+                          hideBorder={idx === terminals.length - 1}
+                          onPress={() => router.push({ pathname: "/terminal/[id]", params: { id: terminal.terminalId } })}
+                        />
+                      ))}
+                    </View>
                     <View style={styles.note}>
                       <Lock size={14} color={theme.textSecondary} strokeWidth={1.9} />
                       <Text style={[styles.noteText, { color: theme.textSecondary }]}>打开后默认只读。需要发送命令时，可申请输入权。</Text>
@@ -131,10 +137,24 @@ export default function TerminalsScreen() {
 }
 
 const styles = StyleSheet.create({
-  content: { paddingHorizontal: spacing.l, paddingBottom: spacing.xxl },
-  device: { flexDirection: "row", alignItems: "center", gap: spacing.s, minHeight: 48 },
-  deviceName: { ...typeScale.body, fontWeight: "600", flex: 1 },
+  content: { paddingHorizontal: spacing.l, paddingTop: spacing.s, paddingBottom: spacing.xxl, gap: spacing.m },
+  device: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: spacing.s,
+    minHeight: 46,
+    paddingHorizontal: spacing.m,
+    borderRadius: radius.m,
+    borderWidth: StyleSheet.hairlineWidth
+  },
+  deviceName: { ...typeScale.callout, fontWeight: "600", flex: 1 },
+  cardGroup: {
+    borderRadius: radius.l,
+    borderWidth: StyleSheet.hairlineWidth,
+    paddingHorizontal: spacing.m,
+    overflow: "hidden"
+  },
   loading: { paddingVertical: spacing.xl },
-  note: { flexDirection: "row", alignItems: "flex-start", gap: spacing.s, marginTop: spacing.l },
-  noteText: { ...typeScale.footnote, flex: 1 }
+  note: { flexDirection: "row", alignItems: "flex-start", gap: spacing.s, paddingHorizontal: 4 },
+  noteText: { ...typeScale.footnote, fontFamily: monoFont, fontSize: 12, flex: 1 }
 });

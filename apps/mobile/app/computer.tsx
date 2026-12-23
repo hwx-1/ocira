@@ -328,19 +328,24 @@ export default function ComputerScreenPage() {
         ) : null}
 
         {ready && session.active ? (
-          <View style={styles.controls}>
+          <View style={[styles.hudCard, { backgroundColor: theme.bgSubtle, borderColor: theme.border }]}>
             <View style={styles.status}>
               <StatusDot color={session.streaming && !streamWarning ? theme.green : theme.amber} pulse={Boolean(session.streaming && !streamWarning)} />
               <Text style={[styles.statusText, { color: theme.text }]}>
-                {session.mode === "control" ? "查看并操控" : "仅查看"} · {session.streaming ? "实时" : "已暂停"} {remainingText}
+                {session.mode === "control" ? "查看并操控" : "仅查看"} · {session.streaming ? "实时" : "已暂停"}
               </Text>
-              <Button icon={Power} label="结束授权" variant="danger" onPress={stopSession} disabled={Boolean(busy)} />
+              {remainingText ? (
+                <View style={[styles.timerPill, { backgroundColor: theme.bgActive }]}>
+                  <Text style={[styles.timerText, { color: theme.text }]}>{remainingText}</Text>
+                </View>
+              ) : null}
+              <Button icon={Power} label="结束" size="sm" variant="danger" onPress={stopSession} disabled={Boolean(busy)} />
             </View>
             <View style={styles.row}>
-              <Button label={session.streaming ? "暂停画面" : "继续画面"} variant="ghost"
+              <Button label={session.streaming ? "暂停画面" : "继续画面"} size="sm" variant="secondary"
                 icon={session.streaming ? Pause : Play} onPress={toggleStream} disabled={Boolean(busy)} />
-              <Button label={`${fps} fps`} accessibilityLabel={`帧率每秒 ${fps} 帧，切换帧率`}
-                variant="ghost" onPress={toggleFps} disabled={Boolean(busy)} />
+              <Button label={`${fps} fps`} size="sm" accessibilityLabel={`帧率每秒 ${fps} 帧，切换帧率`}
+                variant="secondary" onPress={toggleFps} disabled={Boolean(busy)} />
             </View>
           </View>
         ) : null}
@@ -380,7 +385,7 @@ export default function ComputerScreenPage() {
                 accessibilityRole="image"
                 accessibilityLabel={canControl ? "桌面画面，轻点发送鼠标点击，拖动仅移动画面" : "桌面画面，仅查看"}
                 disabled={!canControl || Boolean(busy)}
-                style={[styles.frame, { width: frameWidth, height: frameHeight, backgroundColor: theme.terminal }]}
+                style={[styles.frame, { width: frameWidth, height: frameHeight, backgroundColor: theme.terminal, borderColor: theme.borderStrong }]}
                 onLayout={(event) => {
                   const { width, height } = event.nativeEvent.layout;
                   frameSize.current = { width, height };
@@ -494,12 +499,24 @@ export default function ComputerScreenPage() {
 const styles = StyleSheet.create({
   body: { width: "100%", alignSelf: "center", maxWidth: 880, paddingHorizontal: spacing.l, paddingBottom: spacing.xxl + spacing.xl, gap: spacing.l },
   controls: { gap: spacing.s },
+  hudCard: {
+    borderRadius: radius.m,
+    borderWidth: StyleSheet.hairlineWidth,
+    padding: spacing.m,
+    gap: spacing.s
+  },
   status: { flexDirection: "row", alignItems: "center", gap: spacing.s },
-  statusText: { ...typeScale.callout, fontWeight: "600", flex: 1, fontVariant: ["tabular-nums"] },
+  statusText: { ...typeScale.footnote, fontWeight: "600", flex: 1 },
+  timerPill: {
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: radius.pill
+  },
+  timerText: { fontSize: 11.5, fontWeight: "600", fontVariant: ["tabular-nums"] },
   row: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: spacing.s },
   empty: { alignItems: "center", justifyContent: "center", gap: spacing.l, paddingVertical: spacing.xxl + spacing.l },
   centeredHint: { ...typeScale.body, textAlign: "center", maxWidth: 340 },
-  frame: { overflow: "hidden", borderRadius: radius.m },
+  frame: { overflow: "hidden", borderRadius: radius.m, borderWidth: 1 },
   ripple: { position: "absolute", width: 28, height: 28, borderRadius: 14, borderWidth: 2, opacity: 0.75 },
   zoom: { flexDirection: "row", alignItems: "center", minHeight: 44, minWidth: 58, gap: spacing.xs, justifyContent: "center" },
   keys: { flexDirection: "row", flexWrap: "wrap", gap: spacing.s },

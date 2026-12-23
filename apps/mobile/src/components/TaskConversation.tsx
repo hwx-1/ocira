@@ -48,6 +48,7 @@ export function TaskConversation({
   busy,
   taskTerminal = false,
   readOnly = false,
+  floatingApprovals = false,
   onResolveApproval,
   onResolvePlan
 }: {
@@ -60,6 +61,8 @@ export function TaskConversation({
   taskTerminal?: boolean;
   /** Snapshot routes must never expose a live decision or imply an active connection. */
   readOnly?: boolean;
+  /** 为 true 时待审批项交由页面底部 FloatingApprovalDock 悬浮展示，不再穿插在滚动对话流里。 */
+  floatingApprovals?: boolean;
   onResolveApproval: (id: string, approved: boolean, feedback?: string) => void;
   onResolvePlan: (approvalId: string, approved: boolean, feedback?: string) => void;
 }) {
@@ -86,6 +89,7 @@ export function TaskConversation({
           busy={busy}
           taskTerminal={taskTerminal}
           readOnly={readOnly}
+          floatingApprovals={floatingApprovals}
           onResolveApproval={onResolveApproval}
           onResolvePlan={onResolvePlan}
         />
@@ -117,6 +121,7 @@ function TurnSection({
   busy,
   taskTerminal,
   readOnly,
+  floatingApprovals,
   onResolveApproval,
   onResolvePlan
 }: {
@@ -128,6 +133,7 @@ function TurnSection({
   busy: boolean;
   taskTerminal: boolean;
   readOnly: boolean;
+  floatingApprovals: boolean;
   onResolveApproval: (id: string, approved: boolean, feedback?: string) => void;
   onResolvePlan: (approvalId: string, approved: boolean, feedback?: string) => void;
 }) {
@@ -307,14 +313,14 @@ function TurnSection({
             accessibilityHint={processOpen ? "收起执行过程" : "查看执行过程"}
             onPress={() => setManualProcessOpen(!processOpen)}
             scaleTo={pressScale.subtle}
-            style={styles.processHeader}
+            style={[styles.processHeader, { backgroundColor: theme.bgSubtle, borderColor: theme.border }]}
           >
             {isRunning ? (
-              <ActivityIndicator size="small" color={theme.textSecondary} style={styles.spinner} />
+              <ActivityIndicator size="small" color={theme.thinkingAccent} style={styles.spinner} />
             ) : (
               <Brain size={14} color={theme.textSecondary} strokeWidth={2} />
             )}
-            <Text style={[styles.processTitle, { color: theme.text }]} numberOfLines={1}>
+            <Text style={[styles.processTitle, { color: isRunning ? theme.thinkingAccent : theme.text }]} numberOfLines={1}>
               {isRunning ? liveStatusLabel : collapsedSummaryLabel}
             </Text>
             {workNodes.length > 0 && isRunning ? (
@@ -337,7 +343,7 @@ function TurnSection({
           </PressableScale>
 
           {processOpen ? (
-            <Appear offset={4} style={styles.processBody}>
+            <Appear offset={4} style={[styles.processBody, { borderLeftColor: theme.borderStrong }]}>
               {/* 实时思考过程 */}
               {isRunning && activeThinking ? (
                 <View style={styles.subPanel}>
@@ -405,8 +411,8 @@ function TurnSection({
         </View>
       ) : null}
 
-      {/* 待审批项：始终暴露在主对话流中，不受过程折叠影响 */}
-      {pendingItems.map((item) => (
+      {/* 待审批项：启用悬浮 Dock 时交由底部悬浮卡片展示，否则内联暴露在主对话流中 */}
+      {!floatingApprovals ? pendingItems.map((item) => (
         <ProcessTimelineItem
           key={item.key}
           item={item}
@@ -418,7 +424,7 @@ function TurnSection({
           onResolveApproval={onResolveApproval}
           onResolvePlan={onResolvePlan}
         />
-      ))}
+      )) : null}
 
       {/* 最终结果区域：Markdown 渲染 */}
       {isFinished && finalResult ? (
@@ -579,7 +585,7 @@ function UserBubble({ text, meta }: { text: string; meta?: string }) {
   return (
     <View style={styles.userWrap}>
       {meta ? <Text style={[styles.userMeta, { color: theme.textTertiary }]}>{meta}</Text> : null}
-      <View style={[styles.userBubble, { backgroundColor: theme.userBubble }]}>
+      <View style={[styles.userBubble, { backgroundColor: theme.userBubble, borderColor: theme.userBubbleBorder }]}>
         <Text style={[styles.userText, { color: theme.userBubbleText }]} selectable>
           {text}
         </Text>
@@ -843,18 +849,22 @@ const styles = StyleSheet.create({
   userMeta: { ...typeScale.caption, fontWeight: "400" },
   userBubble: {
     maxWidth: "86%",
-    borderRadius: 20,
+    borderRadius: 18,
     borderBottomRightRadius: radius.xs,
-    paddingHorizontal: spacing.m + 4,
-    paddingVertical: spacing.m - 1
+    borderWidth: StyleSheet.hairlineWidth,
+    paddingHorizontal: spacing.m + 2,
+    paddingVertical: spacing.s + 2
   },
   userText: { ...typeScale.body, lineHeight: 22 },
   processHeader: {
     flexDirection: "row",
     alignItems: "center",
     gap: spacing.s,
-    minHeight: 44,
-    paddingVertical: spacing.s
+    minHeight: 40,
+    paddingHorizontal: spacing.m,
+    paddingVertical: spacing.s,
+    borderRadius: radius.m,
+    borderWidth: StyleSheet.hairlineWidth
   },
   processTitle: {
     ...typeScale.footnote,
@@ -862,8 +872,10 @@ const styles = StyleSheet.create({
     flexShrink: 1
   },
   countBadgeText: {
-    fontSize: 10.5,
-    fontWeight: "600"
+    fontFamily: monoFont,
+    fontSize: 11,
+    fontWeight: "600",
+    fontVariant: ["tabular-nums"]
   },
   processToggle: {
     marginLeft: "auto",
@@ -875,7 +887,14 @@ const styles = StyleSheet.create({
     fontSize: 11.5,
     fontWeight: "500"
   },
-  processBody: { gap: spacing.m, paddingBottom: spacing.s },
+  processBody: {
+    gap: spacing.m,
+    marginTop: spacing.s,
+    marginLeft: spacing.s + 2,
+    paddingLeft: spacing.m,
+    paddingBottom: spacing.xs,
+    borderLeftWidth: 1.5
+  },
   subPanel: { gap: spacing.s },
   subPanelHead: {
     flexDirection: "row",

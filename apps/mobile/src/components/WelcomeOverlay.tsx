@@ -80,7 +80,7 @@ export function WelcomeOverlay({ running, onFinish }: { running: boolean; onFini
   }, [foreground, ready, fallback, reduced, clock, time, complete]);
 
   return (
-    <View accessibilityViewIsModal style={[StyleSheet.absoluteFill, styles.screen, { backgroundColor: dark ? "#15141a" : "#fcf9f3" }]}>
+    <View accessibilityViewIsModal style={[StyleSheet.absoluteFill, styles.screen, { backgroundColor: dark ? "#111216" : "#faf9f5" }]}>
       {fallback ? (
         <Text accessibilityRole="header" style={[styles.fallback, { color: theme.text }]}>{"welcome\nto\norica"}</Text>
       ) : Artwork && preference !== null ? (

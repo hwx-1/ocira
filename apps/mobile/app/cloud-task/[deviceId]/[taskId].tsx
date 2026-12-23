@@ -19,7 +19,7 @@ import type {
 } from "@/lib/types";
 import { useSession } from "@/state/session";
 import { useTheme } from "@/theme/ThemeProvider";
-import { monoFont, spacing, typeScale } from "@/theme/tokens";
+import { monoFont, radius, spacing, typeScale } from "@/theme/tokens";
 
 const PAGE_SIZE = 200;
 
@@ -164,7 +164,7 @@ function CloudRecord({ deviceId, taskId, goBack }: { deviceId: string; taskId: s
           </Text>
         ) : (
           <>
-            <View style={styles.titleBlock}>
+            <View style={[styles.titleBlock, { backgroundColor: theme.bgSubtle, borderColor: theme.border }]}>
               <Text accessibilityRole="header" style={[styles.title, { color: theme.text }]}>{title}</Text>
               <View style={styles.metaRow}>
                 <StatusDot color={dotColor} size={8} />
@@ -176,9 +176,11 @@ function CloudRecord({ deviceId, taskId, goBack }: { deviceId: string; taskId: s
               <Text style={[styles.meta, { color: theme.textTertiary }]} numberOfLines={2}>
                 {task.workspaceName || basename(taskProjectPath(task.workspacePath)) || "未归类项目"} · 第 {task.round ?? 0} 轮 · 更新于 {formatRelativeTime(task.updatedAt)}
               </Text>
-              <Text style={[styles.meta, { color: theme.textSecondary }]}>
-                这是上次同步的记录。要追问、审批或停止任务，请打开对应电脑的实时会话。
-              </Text>
+              <View style={[styles.readonlyDivider, { borderTopColor: theme.border }]}>
+                <Text style={[styles.meta, { color: theme.textSecondary }]}>
+                  这是上次同步的记录。要追问、审批或停止任务，请打开对应电脑的实时会话。
+                </Text>
+              </View>
             </View>
 
             <View style={styles.promptBlock}>
@@ -283,7 +285,16 @@ function CloudRecord({ deviceId, taskId, goBack }: { deviceId: string; taskId: s
 const styles = StyleSheet.create({
   content: { paddingHorizontal: spacing.l, paddingBottom: spacing.xxl, gap: spacing.m },
   centerHint: { ...typeScale.footnote, textAlign: "center", paddingVertical: spacing.xl },
-  titleBlock: { gap: spacing.s, paddingTop: spacing.xs },
+  titleBlock: {
+    gap: spacing.s,
+    padding: spacing.l,
+    borderRadius: radius.l,
+    borderWidth: StyleSheet.hairlineWidth
+  },
+  readonlyDivider: {
+    borderTopWidth: StyleSheet.hairlineWidth,
+    paddingTop: spacing.s
+  },
   title: { ...typeScale.headline, fontWeight: "700", lineHeight: 27 },
   metaRow: { flexDirection: "row", alignItems: "center", gap: spacing.s, flexWrap: "wrap" },
   meta: { ...typeScale.footnote, flexShrink: 1 },
