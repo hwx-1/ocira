@@ -33,6 +33,11 @@ on:
 
 jobs:
   execution-fixtures:
+    # The automatic version commit only updates metadata. Its tag runs the release build.
+    if: >-
+      github.event_name != 'push' ||
+      !startsWith(github.event.head_commit.message, 'chore(release): v') ||
+      !contains(github.event.head_commit.message, '[auto]')
     # Keep the pinned Playwright release on a supported distribution.
     runs-on: ubuntu-24.04
     permissions:
@@ -47,7 +52,11 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm --filter @myagent/protocol-sdk build
-      - run: node --test scripts/diagnostics/execution-eval.test.mjs scripts/diagnostics/desktop-entry-budget.test.mjs
+      - run: node --test scripts/diagnostics/execution-eval.test.mjs scripts/diagnostics/desktop-entry-budget.test.mjs scripts/diagnostics/stdio-engine-smoke.test.mjs
+      - name: Check the static login entry budget and deferred workspace
+        run: |
+          pnpm --dir apps/desktop exec vite build --manifest
+          node scripts/diagnostics/desktop-entry-budget.mjs
       - name: Test deferred tools and reconnection with the local browser fixture
         timeout-minutes: 6
         shell: bash
@@ -68,6 +77,8 @@ jobs:
           node scripts/diagnostics/run-integration-ui.mjs
 
   build-desktop:
+    # On main, release-desktop.yml builds the installers once from the version tag.
+    if: github.event_name != 'push' || github.ref != 'refs/heads/main'
     permissions:
       contents: read
     strategy:
@@ -127,12 +138,6 @@ jobs:
 
       - name: Build protocol SDK (desktop 依赖其 dist 产物)
         run: pnpm --filter @myagent/protocol-sdk build
-
-      - name: Check the static login entry budget and deferred workspace
-        if: runner.os == 'macOS' && matrix.sidecarTarget == 'aarch64-apple-darwin'
-        run: |
-          pnpm --dir apps/desktop exec vite build --manifest
-          node scripts/diagnostics/desktop-entry-budget.mjs
 
       - name: Setup Bun (编译单文件 Sidecar)
         uses: oven-sh/setup-bun@v2

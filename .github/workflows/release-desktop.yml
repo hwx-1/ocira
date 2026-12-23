@@ -45,6 +45,10 @@ jobs:
           node-version: 22
           cache: pnpm
 
+      - name: Test Windows engine diagnostic failure paths
+        if: runner.os == 'Windows'
+        run: node --test scripts/diagnostics/stdio-engine-smoke.test.mjs
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
