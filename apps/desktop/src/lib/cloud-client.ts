@@ -3,8 +3,15 @@
  * Tauri 壳内走 plugin-http（绕过 WebView CORS）；mock.html 预览走演示数据；纯 web 开发走 fetch。
  * 会话双 Token 存 localStorage，accessToken 临期自动 refresh。
  */
-import { BillingOverviewSchema, BillingRedeemResultSchema, CloudSessionSchema, type BillingOverview, type BillingRedeemResult, type CloudSession } from "@myagent/protocol-sdk";
+import { BillingOverviewSchema, BillingRedeemResultSchema, CloudSessionSchema, maskCloudPhone, type BillingOverview, type BillingRedeemResult, type CloudSession } from "@myagent/protocol-sdk";
 import { daemonRpc } from "./daemon-rpc";
+
+export class CloudHttpError extends Error {
+  constructor(message: string, public readonly code?: number, public readonly status?: number) {
+    super(message);
+    this.name = "CloudHttpError";
+  }
+}
 
 const SESSION_KEY = "myagent.cloud.session";
 const CACHE_KEY = "myagent.cloud.overview";
@@ -94,7 +101,8 @@ async function request<T>(base: string, path: string, opts: { method?: string; b
   const json = (await res.json().catch(() => ({}))) as Record<string, any>;
   if (!res.ok) {
     const message = json?.error?.message ?? json?.message ?? `云端请求失败（HTTP ${res.status}）`;
-    throw new Error(String(message));
+    const code = typeof json?.error?.code === "number" ? json.error.code : undefined;
+    throw new CloudHttpError(String(message), code, res.status);
   }
   return json as T;
 }
@@ -198,6 +206,69 @@ export async function cloudLogout(base: string, session: CloudSession): Promise<
   clearCloudSession();
 }
 
+// ---------- 邮箱 / 手机号验证码免密登录（未注册自动建号） ----------
+
+export async function sendEmailLoginCode(base: string, email: string): Promise<void> {
+  if (isMockPreview) return;
+  await request<{ sent: boolean }>(base, "/v1/auth/email-code/send", {
+    method: "POST",
+    body: { email: email.trim().toLowerCase() }
+  });
+}
+
+export async function loginWithEmailCode(
+  base: string,
+  email: string,
+  code: string,
+  deviceName = "Ocira 桌面端"
+): Promise<CloudSession> {
+  if (isMockPreview) {
+    return {
+      ...demoSession,
+      user: { ...demoSession.user, email: email.trim().toLowerCase(), displayName: email.trim().split("@")[0] || "演示用户" }
+    };
+  }
+  const raw = await request<CloudSession>(base, "/v1/auth/email-code/login", {
+    method: "POST",
+    body: { email: email.trim().toLowerCase(), code: code.trim(), deviceName }
+  });
+  return CloudSessionSchema.parse(raw);
+}
+
+export async function sendPhoneLoginCode(base: string, phone: string): Promise<void> {
+  if (isMockPreview) return;
+  await request<{ sent: boolean }>(base, "/v1/auth/phone-code/send", {
+    method: "POST",
+    body: { phone: phone.trim() }
+  });
+}
+
+export async function loginWithPhoneCode(
+  base: string,
+  phone: string,
+  code: string,
+  deviceName = "Ocira 桌面端"
+): Promise<CloudSession> {
+  if (isMockPreview) {
+    return {
+      ...demoSession,
+      user: {
+        ...demoSession.user,
+        email: "",
+        emailVerified: false,
+        phone: phone.trim(),
+        phoneVerified: true,
+        displayName: maskCloudPhone(phone.trim())
+      }
+    };
+  }
+  const raw = await request<CloudSession>(base, "/v1/auth/phone-code/login", {
+    method: "POST",
+    body: { phone: phone.trim(), code: code.trim(), deviceName }
+  });
+  return CloudSessionSchema.parse(raw);
+}
+
 // ---------- 浏览器授权（Codex 式：relay 中介 + 桌面轮询） ----------
 
 export interface OAuthProviderInfo {
@@ -219,7 +290,13 @@ export interface DesktopFlowStart {
 export async function startDesktopOAuth(base: string, provider: string): Promise<DesktopFlowStart> {
   if (isMockPreview) {
     mockFlowStartedAt = Date.now();
-    return { flowId: "mock-desktop-flow-0001", authUrl: "https://github.com/login/oauth/authorize?demo=ocira" };
+    return {
+      flowId: "mock-desktop-flow-0001",
+      authUrl: provider === "web" ? "https://app.hwxzi.top/login?desktop_flow=mock-desktop-flow-0001" : "https://github.com/login/oauth/authorize?demo=ocira"
+    };
+  }
+  if (provider === "web") {
+    return request<DesktopFlowStart>(base, "/v1/auth/desktop-flow/start", { method: "POST", body: {} });
   }
   return request<DesktopFlowStart>(base, "/v1/auth/oauth/desktop-start", { method: "POST", body: { provider } });
 }

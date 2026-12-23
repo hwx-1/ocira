@@ -398,7 +398,7 @@ export default function HomeChatScreen() {
     }
   }, [activeId, loadingHistory, messages, openSeq]);
 
-  const displayName = session?.user.displayName || session?.user.email.split("@")[0] || "";
+  const displayName = session?.user.displayName || (session?.user.email ? session.user.email.split("@")[0] : session?.user.phone ?? "") || "";
   const runningTasks = useMemo(() => tasks.filter((t) => isTaskActive(t.status)), [tasks]);
 
   // The selected cloud model is separate from remote task models.

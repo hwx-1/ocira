@@ -9,6 +9,8 @@ export interface CloudUser {
   id: string;
   email: string;
   emailVerified: boolean;
+  phone?: string | null;
+  phoneVerified?: boolean;
   displayName: string;
   createdAt: number;
 }
@@ -31,7 +33,9 @@ export const CLOUD_ERRORS = {
   RATE_LIMITED: -33005,
   UNAUTHORIZED: -33006,
   OAUTH_NOT_CONFIGURED: -33008,
-  INVALID_REFRESH_TOKEN: -33009
+  INVALID_REFRESH_TOKEN: -33009,
+  PHONE_TAKEN: -33010,
+  SMS_NOT_CONFIGURED: -33011
 } as const;
 
 // ---------- 云网关模型目录（/v1/ai/models） ----------

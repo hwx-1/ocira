@@ -332,16 +332,20 @@ export function SettingsPanel({ prefs, signedIn, onSavePrefs, onLogin, onGoAccou
                     <dd className="min-w-0 break-words font-medium text-foreground">{sessionUser?.displayName || "云端用户"}</dd>
                   </div>
                   <div className="flex flex-col gap-0.5 sm:flex-row sm:items-center sm:gap-4">
-                    <dt className="w-20 shrink-0 text-muted-foreground">邮箱</dt>
-                    <dd className="min-w-0 break-all text-foreground-secondary">{sessionUser?.email || "—"}</dd>
+                    <dt className="w-20 shrink-0 text-muted-foreground">{sessionUser?.email ? "邮箱" : "手机号"}</dt>
+                    <dd className="min-w-0 break-all text-foreground-secondary">
+                      {sessionUser?.email || sessionUser?.phone || "—"}
+                    </dd>
                   </div>
                   <div className="flex flex-col gap-0.5 sm:flex-row sm:items-center sm:gap-4">
                     <dt className="w-20 shrink-0 text-muted-foreground">验证状态</dt>
                     <dd>
                       {sessionUser?.emailVerified ? (
                         <Badge variant="success">邮箱已验证</Badge>
+                      ) : sessionUser?.phoneVerified ? (
+                        <Badge variant="success">手机已验证</Badge>
                       ) : (
-                        <Badge variant="warning">邮箱未验证</Badge>
+                        <Badge variant="warning">未验证</Badge>
                       )}
                     </dd>
                   </div>

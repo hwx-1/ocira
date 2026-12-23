@@ -289,6 +289,18 @@ export function useDesktopAuth() {
     if (flowId) void cancelDesktopOAuth(loadPrefs().cloudRelayUrl, flowId);
   }, []);
 
+  /** 桌面端内邮箱 / 手机号验证码登录成功：取消未完成浏览器轮询并同步给本机引擎 */
+  const completeCodeLogin = useCallback((nextSession: CloudSession) => {
+    const flowId = browserFlowRef.current;
+    browserFlowRef.current = null;
+    setBrowserWaiting(null);
+    setBrowserError(null);
+    setError(null);
+    if (flowId) void cancelDesktopOAuth(loadPrefs().cloudRelayUrl, flowId);
+    saveCloudSession(nextSession);
+    notifyCloudChanged();
+  }, []);
+
   return {
     phase,
     connState,
@@ -303,6 +315,7 @@ export function useDesktopAuth() {
     browserWaiting,
     browserError,
     startBrowserLogin,
-    cancelBrowserLogin
+    cancelBrowserLogin,
+    completeCodeLogin
   };
 }

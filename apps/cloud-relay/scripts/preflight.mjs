@@ -88,7 +88,15 @@ console.log("▶ 可选项（缺省则对应功能降级）");
 
 if (env.SMTP_HOST && env.SMTP_USER && env.SMTP_PASS) ok("SMTP 发信", `${env.SMTP_USER} @ ${env.SMTP_HOST}:${env.SMTP_PORT || 465}`);
 else if (env.RESEND_API_KEY) ok("Resend 发信", env.EMAIL_FROM ? `发件人 ${env.EMAIL_FROM}` : "建议同时配置 EMAIL_FROM");
-else warn("发信通道", "SMTP 与 Resend 均未配置：验证码将打印到服务端控制台，生产用户无法收到邮件！");
+else warn("邮箱发信通道", "SMTP 与 Resend 均未配置：验证码将打印到服务端控制台，生产用户无法收到邮件！");
+
+if (env.SMS_ALIYUN_ACCESS_KEY_ID && env.SMS_ALIYUN_ACCESS_KEY_SECRET && env.SMS_ALIYUN_SIGN_NAME && env.SMS_ALIYUN_TEMPLATE_CODE) {
+  ok("阿里云短信", `签名 ${env.SMS_ALIYUN_SIGN_NAME} / 模板 ${env.SMS_ALIYUN_TEMPLATE_CODE}`);
+} else if (env.SMS_WEBHOOK_URL) {
+  ok("短信 Webhook", env.SMS_WEBHOOK_URL);
+} else {
+  warn("短信发信通道", "阿里云短信与 Webhook 均未配置：开发模式打印控制台，生产环境手机号验证码会报错");
+}
 
 if (env.GITHUB_OAUTH_CLIENT_ID && env.GITHUB_OAUTH_CLIENT_SECRET) ok("GitHub OAuth");
 else warn("GitHub OAuth", "未配置：账号页 GitHub 登录按钮将提示未开通");

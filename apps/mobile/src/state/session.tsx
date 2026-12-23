@@ -12,6 +12,8 @@ interface SessionContextValue {
   api: CloudApi;
   sendCode: (email: string) => Promise<void>;
   login: (email: string, code: string) => Promise<void>;
+  sendPhoneCode: (phone: string) => Promise<void>;
+  loginWithPhone: (phone: string, code: string) => Promise<void>;
   /** 唤起系统浏览器完成 GitHub / Google 授权，成功后自动落盘会话 */
   loginWithProvider: (provider: OAuthProvider) => Promise<void>;
   logout: () => Promise<void>;
@@ -42,6 +44,13 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   const login = useCallback(
     async (email: string, code: string) => {
       await api.loginWithEmailCode(email, code);
+    },
+    [api]
+  );
+  const sendPhoneCode = useCallback((phone: string) => api.sendPhoneCode(phone), [api]);
+  const loginWithPhone = useCallback(
+    async (phone: string, code: string) => {
+      await api.loginWithPhoneCode(phone, code);
     },
     [api]
   );
@@ -104,8 +113,8 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   );
 
   const value = useMemo<SessionContextValue>(
-    () => ({ ready, session, api, sendCode, login, loginWithProvider, logout }),
-    [ready, session, api, sendCode, login, loginWithProvider, logout]
+    () => ({ ready, session, api, sendCode, login, sendPhoneCode, loginWithPhone, loginWithProvider, logout }),
+    [ready, session, api, sendCode, login, sendPhoneCode, loginWithPhone, loginWithProvider, logout]
   );
 
   return <SessionContext.Provider value={value}>{children}</SessionContext.Provider>;

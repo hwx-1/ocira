@@ -43,9 +43,11 @@ export const relayConfig = {
   accessTokenTtlMs: Number(process.env.ACCESS_TOKEN_TTL_MS || 15 * 60_000),
   /** refreshToken 有效期（默认 30 天），每次刷新旋转 */
   refreshTokenTtlMs: Number(process.env.REFRESH_TOKEN_TTL_MS || 30 * 24 * 3600_000),
-  /** 邮箱验证码有效期与试错上限 */
+  /** 邮箱 / 手机验证码有效期与试错上限 */
   emailCodeTtlMs: Number(process.env.EMAIL_CODE_TTL_MS || 10 * 60_000),
   emailCodeMaxAttempts: Number(process.env.EMAIL_CODE_MAX_ATTEMPTS || 5),
+  phoneCodeTtlMs: Number(process.env.PHONE_CODE_TTL_MS || 10 * 60_000),
+  phoneCodeMaxAttempts: Number(process.env.PHONE_CODE_MAX_ATTEMPTS || 5),
 
   /** 登录 / 注册限流：单 IP 滑动窗口 */
   authRateWindowMs: Number(process.env.AUTH_RATE_WINDOW_MS || 60_000),
@@ -62,6 +64,22 @@ export const relayConfig = {
   },
   resendApiKey: process.env.RESEND_API_KEY || "",
   emailFrom: process.env.EMAIL_FROM || (process.env.SMTP_USER ? `MyAgent <${process.env.SMTP_USER}>` : "MyAgent <noreply@myagent.dev>"),
+
+  /** 短信验证码发送优先级：阿里云短信 > 通用 HTTP Webhook > 控制台打印（开发模式） */
+  sms: {
+    aliyun: {
+      accessKeyId: process.env.SMS_ALIYUN_ACCESS_KEY_ID || "",
+      accessKeySecret: process.env.SMS_ALIYUN_ACCESS_KEY_SECRET || "",
+      signName: process.env.SMS_ALIYUN_SIGN_NAME || "",
+      templateCode: process.env.SMS_ALIYUN_TEMPLATE_CODE || "",
+      endpoint: (process.env.SMS_ALIYUN_ENDPOINT || "https://dysmsapi.aliyuncs.com/").trim(),
+      regionId: (process.env.SMS_ALIYUN_REGION_ID || "cn-hangzhou").trim()
+    },
+    webhook: {
+      url: (process.env.SMS_WEBHOOK_URL || "").trim(),
+      token: process.env.SMS_WEBHOOK_TOKEN || ""
+    }
+  },
 
   oauth: {
     github: {

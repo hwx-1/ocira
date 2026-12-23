@@ -165,7 +165,7 @@ export function SettingsShell(props: SettingsShellProps) {
   }), [daemon, prefs, update, props.connected, props.memoryManager, props.onOpenProjectArchive,
     props.onMigrationChanged, props.onOpenMigratedProject, props.overview, props.session, props.onRefreshLocal, props.onManageModels, props.onLogout, props.onOpenWeb, select]);
 
-  const displayName = prefs.nickname.trim() || props.session?.user.displayName || props.session?.user.email || props.overview?.device.name || "Ocira";
+  const displayName = prefs.nickname.trim() || props.session?.user.displayName || props.session?.user.email || props.session?.user.phone || props.overview?.device.name || "Ocira";
   const avatarText = Array.from(displayName)[0]?.toUpperCase() ?? "O";
   const shellError = retryError || daemon.error;
   const status = !props.connected ? copy("offline") : daemon.saving ? copy("applying") : (daemon.loading || daemon.ready === false) ? copy("loading") : null;

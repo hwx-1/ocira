@@ -165,7 +165,7 @@ export function createHttpServer(
   const routes: Route[] = [
     route("GET", "/healthz", async (ctx) => sendJson(ctx.res, 200, { status: "alive", ts: Date.now() })),
 
-    // ---------- 邮箱验证码免密登录（Web / 桌面端主入口） ----------
+    // ---------- 邮箱验证码免密登录（Web / 桌面 / 手机通用） ----------
     route("POST", "/v1/auth/email-code/send", async (ctx) => {
       assertRateLimit(ctx.req);
       sendJson(ctx.res, 200, await accounts.sendLoginCode(ctx.body));
@@ -173,6 +173,16 @@ export function createHttpServer(
     route("POST", "/v1/auth/email-code/login", async (ctx) => {
       assertRateLimit(ctx.req);
       sendJson(ctx.res, 200, await accounts.loginWithEmailCode(ctx.body));
+    }),
+
+    // ---------- 手机号短信验证码免密登录（Web / 桌面 / 手机通用） ----------
+    route("POST", "/v1/auth/phone-code/send", async (ctx) => {
+      assertRateLimit(ctx.req);
+      sendJson(ctx.res, 200, await accounts.sendPhoneLoginCode(ctx.body));
+    }),
+    route("POST", "/v1/auth/phone-code/login", async (ctx) => {
+      assertRateLimit(ctx.req);
+      sendJson(ctx.res, 200, await accounts.loginWithPhoneCode(ctx.body));
     }),
 
     // ---------- 注册 / 验证 / 密码登录（历史客户端兼容） ----------
@@ -239,21 +249,39 @@ export function createHttpServer(
       }
     }),
 
-    // ---------- OAuth ----------
+    // ---------- OAuth & 桌面端浏览器统一授权 ----------
     route("GET", "/v1/auth/oauth/providers", async (ctx) => {
       sendJson(ctx.res, 200, {
-        providers: (["github", "google"] as const).map((id) => ({ id, configured: accounts.oauthConfigured(id) }))
+        providers: (["github", "google"] as const).map((id) => ({ id, configured: accounts.oauthConfigured(id) })),
+        methods: { email: true, phone: true }
       });
     }),
     route("GET", "/v1/auth/oauth/:provider/start", async (ctx) => {
-      const { authorizeUrl } = await accounts.oauthStart(ctx.params.provider, relayConfig.publicUrl);
+      const url = new URL(ctx.req.url ?? "/", relayConfig.publicUrl);
+      const desktopFlowId = url.searchParams.get("desktop_flow") || undefined;
+      const { authorizeUrl } = await accounts.oauthStart(ctx.params.provider, relayConfig.publicUrl, desktopFlowId, {
+        validateWebFlow: Boolean(desktopFlowId)
+      });
       ctx.res.writeHead(302, { Location: authorizeUrl });
       ctx.res.end();
     }),
-    // ---------- 桌面端 Codex 式浏览器授权 ----------
+    // ---------- 桌面端 Codex 式浏览器授权（OAuth / Web 统一登录页） ----------
+    route("POST", "/v1/auth/desktop-flow/start", async (ctx) => {
+      assertRateLimit(ctx.req);
+      sendJson(ctx.res, 200, await accounts.startDesktopWebFlow());
+    }),
+    route("POST", "/v1/auth/desktop-flow/complete", async (ctx) => {
+      assertRateLimit(ctx.req);
+      const userId = await requireUser(ctx);
+      sendJson(ctx.res, 200, await accounts.completeDesktopWebFlow(userId, ctx.body));
+    }),
     route("POST", "/v1/auth/oauth/desktop-start", async (ctx) => {
       assertRateLimit(ctx.req);
       const provider = String((ctx.body as Record<string, unknown>)?.provider ?? "github");
+      if (provider === "web") {
+        sendJson(ctx.res, 200, await accounts.startDesktopWebFlow());
+        return;
+      }
       sendJson(ctx.res, 200, await accounts.startDesktopFlow(provider, relayConfig.publicUrl));
     }),
     route("GET", "/v1/auth/oauth/desktop-poll", async (ctx) => {
@@ -758,7 +786,9 @@ export function createHttpServer(
       if (err instanceof CloudApiError) {
         sendError(res, err.httpStatus, err.code, err.message);
       } else if (err instanceof Error && err.name === "ZodError") {
-        sendError(res, 400, -32602, `参数不合法: ${err.message}`);
+        const issues = (err as { issues?: Array<{ message?: string }> }).issues;
+        const detail = issues?.[0]?.message || err.message;
+        sendError(res, 400, -32602, `参数不合法: ${detail}`);
       } else {
         console.error("[CloudRelay] HTTP 处理异常:", err instanceof Error ? err.name : "unknown");
         sendError(res, 500, -32603, "服务内部错误");

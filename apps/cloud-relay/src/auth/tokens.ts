@@ -56,11 +56,14 @@ const jwtKey = new TextEncoder().encode(relayConfig.jwtSecret);
 export interface AccessTokenClaims {
   sub: string;
   email: string;
+  phone?: string;
 }
 
-export async function signAccessToken(userId: string, email: string): Promise<{ token: string; expiresAt: number }> {
+export async function signAccessToken(userId: string, email: string, phone?: string | null): Promise<{ token: string; expiresAt: number }> {
   const expiresAt = Date.now() + relayConfig.accessTokenTtlMs;
-  const token = await new SignJWT({ email })
+  const payload: Record<string, string> = { email };
+  if (phone) payload.phone = phone;
+  const token = await new SignJWT(payload)
     .setProtectedHeader({ alg: "HS256" })
     .setSubject(userId)
     .setIssuer("myagent-cloud-relay")
@@ -74,7 +77,8 @@ export async function verifyAccessToken(token: string): Promise<AccessTokenClaim
   try {
     const { payload } = await jwtVerify(token, jwtKey, { issuer: "myagent-cloud-relay" });
     if (!payload.sub || typeof payload.email !== "string") return null;
-    return { sub: payload.sub, email: payload.email };
+    const phone = typeof payload.phone === "string" && payload.phone ? payload.phone : undefined;
+    return { sub: payload.sub, email: payload.email, ...(phone ? { phone } : {}) };
   } catch {
     return null;
   }

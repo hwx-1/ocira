@@ -1,14 +1,18 @@
 import {
   CLOUD_ERRORS,
+  CloudDesktopFlowCompleteInputSchema,
   CloudEmailCodeLoginInputSchema,
   CloudEmailCodeSendInputSchema,
   CloudForgotPasswordInputSchema,
   CloudLoginInputSchema,
   CloudOAuthProviderSchema,
+  CloudPhoneCodeLoginInputSchema,
+  CloudPhoneCodeSendInputSchema,
   CloudRegisterInputSchema,
   CloudResendCodeInputSchema,
   CloudResetPasswordInputSchema,
   CloudVerifyEmailInputSchema,
+  maskCloudPhone,
   type CloudOAuthProvider,
   type CloudSession,
   type CloudUserProfile
@@ -16,6 +20,7 @@ import {
 import { relayConfig } from "../config.js";
 import type { RelayDb } from "../db/index.js";
 import { sendVerificationEmail } from "../email/mailer.js";
+import { sendVerificationSms, SmsNotConfiguredError } from "../sms/sender.js";
 import {
   hashPassword,
   newSalt,
@@ -37,10 +42,12 @@ export class CloudApiError extends Error {
 
 interface UserRow {
   id: string;
-  email: string;
+  email: string | null;
+  phone: string | null;
   password_hash: string | null;
   password_salt: string | null;
   email_verified: boolean;
+  phone_verified: boolean;
   display_name: string;
   status: string;
   created_at: number;
@@ -59,8 +66,10 @@ interface SessionRow {
 function toProfile(row: UserRow): CloudUserProfile {
   return {
     id: row.id,
-    email: row.email,
-    emailVerified: row.email_verified,
+    email: row.email ?? "",
+    emailVerified: Boolean(row.email_verified),
+    phone: row.phone ?? null,
+    phoneVerified: Boolean(row.phone_verified),
     displayName: row.display_name,
     createdAt: Number(row.created_at)
   };
@@ -112,6 +121,88 @@ export class AccountService {
     }
     await this.db.query("UPDATE users SET last_login_at = $1 WHERE id = $2", [Date.now(), user.id]);
     return this.issueSession(user, input.deviceName ?? "Web 工作台");
+  }
+
+  // ---------- 手机号短信验证码免密登录（桌面 / 手机 / Web 通用） ----------
+
+  /** 发送短信登录验证码：不区分注册/登录（不暴露手机号是否已注册）；60s 限频 */
+  public async sendPhoneLoginCode(raw: unknown): Promise<{ sent: boolean }> {
+    const input = CloudPhoneCodeSendInputSchema.parse(raw);
+    const rows = await this.db.query<{ created_at: number }>(
+      "SELECT created_at FROM phone_codes WHERE phone = $1 AND purpose = $2",
+      [input.phone, "login"]
+    );
+    if (rows[0] && Date.now() - Number(rows[0].created_at) < 60_000) {
+      throw new CloudApiError(CLOUD_ERRORS.RATE_LIMITED, 429, "发送过于频繁，请 1 分钟后再试");
+    }
+    await this.issuePhoneCode(input.phone, "login");
+    return { sent: true };
+  }
+
+  /** 短信验证码登录：证明手机号所有权即登录；未注册手机号自动建号（免密、手机号已验证） */
+  public async loginWithPhoneCode(raw: unknown): Promise<CloudSession> {
+    const input = CloudPhoneCodeLoginInputSchema.parse(raw);
+    await this.consumePhoneCode(input.phone, input.code, "login");
+    let user = await this.findUserByPhone(input.phone);
+    if (!user) {
+      const id = randomId("usr");
+      await this.db.query(
+        "INSERT INTO users (id, email, phone, email_verified, phone_verified, display_name, created_at) VALUES ($1, NULL, $2, FALSE, TRUE, $3, $4)",
+        [id, input.phone, maskCloudPhone(input.phone), Date.now()]
+      );
+      user = await this.mustFindUserById(id);
+    } else if (!user.phone_verified) {
+      await this.db.query("UPDATE users SET phone_verified = TRUE WHERE id = $1", [user.id]);
+      user = await this.mustFindUserById(user.id);
+    }
+    if (user.status !== "active") {
+      throw new CloudApiError(CLOUD_ERRORS.UNAUTHORIZED, 403, "账号已被禁用");
+    }
+    await this.db.query("UPDATE users SET last_login_at = $1 WHERE id = $2", [Date.now(), user.id]);
+    return this.issueSession(user, input.deviceName ?? "Web 工作台");
+  }
+
+  private async issuePhoneCode(phone: string, purpose: "login" | "register") {
+    const code = randomNumericCode(6);
+    const now = Date.now();
+    await this.db.query(
+      `INSERT INTO phone_codes (phone, purpose, code_hash, expires_at, attempts, created_at)
+       VALUES ($1, $2, $3, $4, 0, $5)
+       ON CONFLICT (phone, purpose) DO UPDATE SET code_hash = EXCLUDED.code_hash, expires_at = EXCLUDED.expires_at, attempts = 0, created_at = EXCLUDED.created_at`,
+      [phone, purpose, sha256(code), now + relayConfig.phoneCodeTtlMs, now]
+    );
+    try {
+      await sendVerificationSms(phone, code, purpose);
+    } catch (err) {
+      // 发送失败不保留冷却记录，避免用户被无谓限频 60 秒
+      await this.db.query("DELETE FROM phone_codes WHERE phone = $1 AND purpose = $2 AND created_at = $3", [phone, purpose, now]).catch(() => undefined);
+      if (err instanceof SmsNotConfiguredError) {
+        throw new CloudApiError(CLOUD_ERRORS.SMS_NOT_CONFIGURED, 503, err.message);
+      }
+      throw err;
+    }
+  }
+
+  private async consumePhoneCode(phone: string, code: string, purpose: "login" | "register") {
+    const rows = await this.db.query<{ code_hash: string; expires_at: number; attempts: number }>(
+      "SELECT code_hash, expires_at, attempts FROM phone_codes WHERE phone = $1 AND purpose = $2",
+      [phone, purpose]
+    );
+    const record = rows[0];
+    if (!record || Number(record.expires_at) <= Date.now()) {
+      throw new CloudApiError(CLOUD_ERRORS.INVALID_CODE, 400, "验证码不存在或已过期，请重新获取");
+    }
+    if (record.attempts >= relayConfig.phoneCodeMaxAttempts) {
+      throw new CloudApiError(CLOUD_ERRORS.RATE_LIMITED, 429, "试错次数过多，请重新获取验证码");
+    }
+    if (sha256(code) !== record.code_hash) {
+      await this.db.query("UPDATE phone_codes SET attempts = attempts + 1 WHERE phone = $1 AND purpose = $2", [
+        phone,
+        purpose
+      ]);
+      throw new CloudApiError(CLOUD_ERRORS.INVALID_CODE, 400, "验证码错误");
+    }
+    await this.db.query("DELETE FROM phone_codes WHERE phone = $1 AND purpose = $2", [phone, purpose]);
   }
 
   // ---------- 注册与邮箱验证（历史客户端兼容） ----------
@@ -306,7 +397,7 @@ export class AccountService {
       "INSERT INTO auth_sessions (token_hash, user_id, device_name, expires_at, created_at, last_seen_at) VALUES ($1, $2, $3, $4, $5, $5)",
       [sha256(refreshToken), user.id, deviceName, refreshExpiresAt, now]
     );
-    const access = await signAccessToken(user.id, user.email);
+    const access = await signAccessToken(user.id, user.email ?? "", user.phone ?? null);
     return {
       accessToken: access.token,
       refreshToken,
@@ -323,7 +414,12 @@ export class AccountService {
     return Boolean(conf.clientId && conf.clientSecret);
   }
 
-  public async oauthStart(rawProvider: string, publicUrl: string, desktopFlowId?: string): Promise<{ authorizeUrl: string }> {
+  public async oauthStart(
+    rawProvider: string,
+    publicUrl: string,
+    desktopFlowId?: string,
+    options?: { validateWebFlow?: boolean }
+  ): Promise<{ authorizeUrl: string }> {
     const provider = CloudOAuthProviderSchema.parse(rawProvider);
     if (!this.oauthConfigured(provider)) {
       throw new CloudApiError(CLOUD_ERRORS.OAUTH_NOT_CONFIGURED, 503, `服务端尚未配置 ${provider} OAuth 应用`);
@@ -332,9 +428,20 @@ export class AccountService {
     if (desktopFlowId !== undefined && !/^[A-Za-z0-9_-]{16,64}$/.test(desktopFlowId)) {
       throw new CloudApiError(CLOUD_ERRORS.UNAUTHORIZED, 400, "桌面授权 flowId 非法");
     }
+    if (desktopFlowId !== undefined && options?.validateWebFlow) {
+      const flows = await this.db.query<{ expires_at: number; consumed: boolean }>(
+        "SELECT expires_at, consumed FROM desktop_web_flows WHERE flow_id = $1",
+        [desktopFlowId]
+      );
+      const flow = flows[0];
+      if (!flow || flow.consumed || Number(flow.expires_at) <= Date.now()) {
+        throw new CloudApiError(CLOUD_ERRORS.UNAUTHORIZED, 400, "桌面授权请求无效或已过期，请回到桌面端重新发起");
+      }
+    }
     const state = desktopFlowId === undefined ? randomToken(24) : `df.${desktopFlowId}`;
     await this.db.query(
-      "INSERT INTO oauth_flows (state, provider, expires_at, created_at) VALUES ($1, $2, $3, $4)",
+      `INSERT INTO oauth_flows (state, provider, expires_at, created_at) VALUES ($1, $2, $3, $4)
+       ON CONFLICT (state) DO UPDATE SET provider = EXCLUDED.provider, otc_hash = NULL, user_id = NULL, expires_at = EXCLUDED.expires_at, consumed = FALSE, created_at = EXCLUDED.created_at`,
       [state, provider, Date.now() + 10 * 60_000, Date.now()]
     );
     const redirectUri = `${publicUrl}/v1/auth/oauth/${provider}/callback`;
@@ -378,11 +485,57 @@ export class AccountService {
     return { flowId, authUrl: authorizeUrl };
   }
 
+  /** 桌面授权发起（统一 Web 登录页）：生成 flowId 与 Web 登录地址（支持邮箱/手机号/OAuth） */
+  public async startDesktopWebFlow(): Promise<{ flowId: string; authUrl: string }> {
+    const flowId = randomToken(24);
+    const now = Date.now();
+    await this.db.query(
+      "INSERT INTO desktop_web_flows (flow_id, expires_at, consumed, created_at) VALUES ($1, $2, FALSE, $3)",
+      [flowId, now + 5 * 60_000, now]
+    );
+    return { flowId, authUrl: `${relayConfig.webAppUrl}/login?desktop_flow=${encodeURIComponent(flowId)}` };
+  }
+
+  /** Web 侧完成桌面授权：核验已登录用户身份与未消费 flowId，签发独立桌面端会话供轮询取走 */
+  public async completeDesktopWebFlow(userId: string, raw: unknown): Promise<{ completed: boolean }> {
+    const input = CloudDesktopFlowCompleteInputSchema.parse(raw);
+    const rows = await this.db.query<{ expires_at: number; consumed: boolean }>(
+      "SELECT expires_at, consumed FROM desktop_web_flows WHERE flow_id = $1",
+      [input.flowId]
+    );
+    const flow = rows[0];
+    if (!flow || flow.consumed || Number(flow.expires_at) <= Date.now()) {
+      throw new CloudApiError(CLOUD_ERRORS.UNAUTHORIZED, 400, "桌面授权请求无效或已过期，请回到桌面端重新发起");
+    }
+    const consumed = await this.db.query<{ flow_id: string }>(
+      "UPDATE desktop_web_flows SET consumed = TRUE WHERE flow_id = $1 AND consumed = FALSE RETURNING flow_id",
+      [input.flowId]
+    );
+    if (consumed.length === 0) {
+      throw new CloudApiError(CLOUD_ERRORS.UNAUTHORIZED, 400, "桌面授权请求已完成，请回到桌面端查看");
+    }
+    const user = await this.mustFindUserById(userId);
+    if (user.status !== "active") {
+      throw new CloudApiError(CLOUD_ERRORS.UNAUTHORIZED, 403, "账号已被禁用");
+    }
+    const session = await this.issueSession(user, "Ocira 桌面端");
+    await this.db.query(
+      `INSERT INTO desktop_auth_pending (flow_id, session_json, expires_at, consumed, created_at)
+       VALUES ($1, $2, $3, FALSE, $4)
+       ON CONFLICT (flow_id) DO UPDATE SET session_json = EXCLUDED.session_json, expires_at = EXCLUDED.expires_at, consumed = FALSE, created_at = EXCLUDED.created_at`,
+      [input.flowId, JSON.stringify(session), Date.now() + 5 * 60_000, Date.now()]
+    );
+    return { completed: true };
+  }
+
   /** 回调侧：otc 立即兑换会话并暂存（5 分钟、单次消费），浏览器展示完成页 */
   public async completeDesktopFlow(flowId: string, otc: string): Promise<void> {
     const session = await this.oauthExchange(otc, "Ocira 桌面端");
+    await this.db.query("UPDATE desktop_web_flows SET consumed = TRUE WHERE flow_id = $1", [flowId]);
     await this.db.query(
-      "INSERT INTO desktop_auth_pending (flow_id, session_json, expires_at, consumed, created_at) VALUES ($1, $2, $3, FALSE, $4)",
+      `INSERT INTO desktop_auth_pending (flow_id, session_json, expires_at, consumed, created_at)
+       VALUES ($1, $2, $3, FALSE, $4)
+       ON CONFLICT (flow_id) DO UPDATE SET session_json = EXCLUDED.session_json, expires_at = EXCLUDED.expires_at, consumed = FALSE, created_at = EXCLUDED.created_at`,
       [flowId, JSON.stringify(session), Date.now() + 5 * 60_000, Date.now()]
     );
   }
@@ -394,17 +547,32 @@ export class AccountService {
       [flowId]
     );
     const row = rows[0];
-    if (!row || row.consumed) return { status: "pending" };
-    if (Number(row.expires_at) <= Date.now()) return { status: "expired" };
-    await this.db.query("UPDATE desktop_auth_pending SET consumed = TRUE WHERE flow_id = $1", [flowId]);
-    return { status: "success", session: JSON.parse(row.session_json) as CloudSession };
+    if (row) {
+      if (row.consumed) return { status: "pending" };
+      if (Number(row.expires_at) <= Date.now()) return { status: "expired" };
+      await this.db.query("UPDATE desktop_auth_pending SET consumed = TRUE WHERE flow_id = $1", [flowId]);
+      return { status: "success", session: JSON.parse(row.session_json) as CloudSession };
+    }
+    const webFlows = await this.db.query<{ expires_at: number; consumed: boolean }>(
+      "SELECT expires_at, consumed FROM desktop_web_flows WHERE flow_id = $1",
+      [flowId]
+    );
+    if (webFlows[0] && (webFlows[0].consumed || Number(webFlows[0].expires_at) <= Date.now())) {
+      return { status: "expired" };
+    }
+    return { status: "pending" };
   }
 
   public async cancelDesktopFlow(flowId: string): Promise<boolean> {
-    const rows = await this.db.query<{ flow_id: string }>("SELECT flow_id FROM desktop_auth_pending WHERE flow_id = $1", [flowId]);
-    if (rows.length === 0) return false;
-    await this.db.query("UPDATE desktop_auth_pending SET consumed = TRUE WHERE flow_id = $1", [flowId]);
-    return true;
+    const pending = await this.db.query<{ flow_id: string }>(
+      "UPDATE desktop_auth_pending SET consumed = TRUE WHERE flow_id = $1 AND consumed = FALSE RETURNING flow_id",
+      [flowId]
+    );
+    const web = await this.db.query<{ flow_id: string }>(
+      "UPDATE desktop_web_flows SET consumed = TRUE WHERE flow_id = $1 AND consumed = FALSE RETURNING flow_id",
+      [flowId]
+    );
+    return pending.length > 0 || web.length > 0;
   }
 
   /** Web 端凭 otc 一次性兑换双 Token 会话（otc 走 URL，短时效 + 单次消费防截获复用） */
@@ -511,6 +679,11 @@ export class AccountService {
 
   private async findUserByEmail(email: string): Promise<UserRow | null> {
     const rows = await this.db.query<UserRow>("SELECT * FROM users WHERE email = $1", [email]);
+    return rows[0] ?? null;
+  }
+
+  private async findUserByPhone(phone: string): Promise<UserRow | null> {
+    const rows = await this.db.query<UserRow>("SELECT * FROM users WHERE phone = $1", [phone]);
     return rows[0] ?? null;
   }
 

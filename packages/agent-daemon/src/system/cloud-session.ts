@@ -23,6 +23,7 @@ export interface CloudSessionStatus {
   cloudUrl: string;
   userId?: string;
   email?: string;
+  phone?: string | null;
   displayName?: string;
   accessExpiresAt?: number;
 }
@@ -79,6 +80,7 @@ export class CloudSessionStore {
       cloudUrl,
       userId: session.user.id,
       email: session.user.email,
+      phone: session.user.phone ?? null,
       displayName: session.user.displayName,
       accessExpiresAt: session.accessExpiresAt
     };

@@ -347,16 +347,16 @@ class RemoteManager {
   private syncAccount(): boolean {
     const cloud = cloudSession.status();
     if (!cloud.linked) return false;
-    const email = cloud.email ?? "";
-    if (!email) return false;
-    if (this.store.account && this.store.account !== email) {
+    const account = cloud.email || cloud.phone || "";
+    if (!account) return false;
+    if (this.store.account && this.store.account !== account) {
       this.stop();
       for (const id of Object.keys(this.store.pairings)) pushManager.unregister(id);
-      this.store = { ...this.store, hostId: null, hostToken: null, account: email, pairings: {} };
+      this.store = { ...this.store, hostId: null, hostToken: null, account, pairings: {} };
       this.writeStore();
-      console.log(`[Remote] 云账号已切换为 ${email}，旧配对已作废`);
+      console.log(`[Remote] 云账号已切换为 ${account}，旧配对已作废`);
     } else if (!this.store.account) {
-      this.store.account = email;
+      this.store.account = account;
       this.writeStore();
     }
     return true;
@@ -1125,7 +1125,8 @@ class RemoteManager {
     const pairing = this.store.pairings[pairingId];
     const link = this.links.get(pairingId);
     const cloud = cloudSession.status();
-    return Boolean(engineSettings.get().remote.enabled && cloud.linked && cloud.email === this.store.account &&
+    const account = cloud.email || cloud.phone || "";
+    return Boolean(engineSettings.get().remote.enabled && cloud.linked && account && account === this.store.account &&
       pairing && !pairing.revoked && link?.attached && link.peerOnline &&
       Object.is(link.client, client) &&
       (!requireV2 || (link.protocol === 2 && link.session?.isReady)));
@@ -1134,7 +1135,8 @@ class RemoteManager {
   public botEventAllowed(task: TaskRow) {
     const scope = engineSettings.get().remote;
     const cloud = cloudSession.status();
-    return scope.enabled && cloud.linked && !!cloud.email && cloud.email === this.store.account &&
+    const account = cloud.email || cloud.phone || "";
+    return scope.enabled && cloud.linked && !!account && account === this.store.account &&
       !this.reviewScopeDenial(task, scope.allowedProjects);
   }
 
@@ -1182,7 +1184,8 @@ class RemoteManager {
       // 上一次异步推送期间可能已换号、关闭远控、收紧项目范围或撤销配对。
       const scope = engineSettings.get().remote;
       const cloud = cloudSession.status();
-      if (!scope.enabled || !cloud.linked || cloud.email !== this.store.account) return;
+      const account = cloud.email || cloud.phone || "";
+      if (!scope.enabled || !cloud.linked || !account || account !== this.store.account) return;
       if (type !== "task.finished" && !scope.allowApprovals) return;
       if (scope.allowedProjects.length) {
         try {

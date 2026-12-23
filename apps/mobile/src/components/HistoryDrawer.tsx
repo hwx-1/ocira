@@ -5,6 +5,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { ChevronRight, Search, Settings2, SquarePen, X } from "lucide-react-native";
 import { formatRelativeTime } from "../lib/format";
 import { useChat } from "../state/chat";
+import { userAccountLabel } from "../lib/login-flow";
 import { useDrawer } from "../state/drawer";
 import { useRemote } from "../state/remote";
 import { useSession } from "../state/session";
@@ -78,8 +79,8 @@ export function HistoryDrawer() {
   const openHistory = (search = false) => {
     leave(() => router.push(search ? { pathname: "/chats", params: { search: "1" } } : "/chats"));
   };
-  const displayName = session?.user.displayName || session?.user.email?.split("@")[0] || "账号与设置";
-  const email = session?.user.email || "";
+  const email = userAccountLabel(session?.user);
+  const displayName = session?.user.displayName || (session?.user.email ? session.user.email.split("@")[0] : email) || "账号与设置";
 
   return (
     <Modal visible={mounted} transparent animationType="none" onRequestClose={closeDrawer} onDismiss={navigateAfterDismiss}>

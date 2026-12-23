@@ -17,7 +17,7 @@ import {
   Wallet,
   XCircle
 } from "lucide-react";
-import type { BillingOverview, CloudUserProfile } from "@myagent/protocol-sdk";
+import { formatCloudPhone, type BillingOverview, type CloudUserProfile } from "@myagent/protocol-sdk";
 import { cloudApi, ensureAccessToken } from "@/lib/cloud-api";
 import { clearCloudSession, loadCloudSession, notifyCloudSessionChanged } from "@/lib/cloud-session";
 import { rpcErrorMessage } from "@/lib/workspace-tabs";
@@ -43,7 +43,7 @@ function errorMessage(err: unknown): string {
 }
 
 function avatarText(user: CloudUserProfile | null, nickname?: string): string {
-  const name = nickname?.trim() || user?.displayName || user?.email;
+  const name = nickname?.trim() || user?.displayName || user?.email || user?.phone;
   return name ? Array.from(name)[0]?.toUpperCase() || "U" : "U";
 }
 
@@ -192,14 +192,21 @@ export function AccountPanel({ signedIn, nickname = "", onLogin, onGoBilling, on
                           <CheckCircle2 className="h-3 w-3" aria-hidden="true" />
                           邮箱已验证
                         </Badge>
+                      ) : user.phoneVerified ? (
+                        <Badge variant="success" className="gap-1">
+                          <CheckCircle2 className="h-3 w-3" aria-hidden="true" />
+                          手机已验证
+                        </Badge>
                       ) : (
                         <Badge variant="warning" className="gap-1">
                           <XCircle className="h-3 w-3" aria-hidden="true" />
-                          邮箱未验证
+                          未验证
                         </Badge>
                       ))}
                   </div>
-                  <p className="mt-1 break-all text-body text-muted-foreground">{user?.email || "正在读取账户信息…"}</p>
+                  <p className="mt-1 break-all text-body text-muted-foreground">
+                    {user?.email || (user?.phone ? formatCloudPhone(user.phone) : "正在读取账户信息…")}
+                  </p>
                   <p className="mt-2 text-caption leading-5 text-muted-foreground">
                     {nickname ? `本机昵称：${nickname}。` : "本机昵称未设置。"}
                     昵称仅用于当前浏览器，不会同步到云端或其他设备。

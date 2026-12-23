@@ -10,7 +10,7 @@
 | 问题 | 决策 | 理由 |
 | :--- | :--- | :--- |
 | 数据存哪 | **Supabase 云 Postgres**（生产）；开发期内嵌 **PGlite** 自动兜底 | 同一份 `migrations/*.sql` 驱动两种环境，零外部依赖即可本地跑通；后续迁自建 Postgres 只改 `DATABASE_URL`，业务代码零改动 |
-| 用什么注册登录 | **邮箱验证码免密登录**（未注册邮箱自动建号）+ **GitHub / Google OAuth** | 无密码体系，邮箱通道零成本先行（开发期验证码打控制台，上线接 SMTP/Resend）；OAuth 走标准授权码流程，凭证配好即生效。旧密码接口仅为历史客户端兼容保留 |
+| 用什么注册登录 | **邮箱验证码 + 手机号短信验证码免密登录**（未注册自动建号）+ **GitHub / Google OAuth** | 无密码体系，邮箱通道支持 SMTP/Resend，短信通道支持阿里云短信 / 通用 Webhook（开发期验证码均打控制台）；OAuth 走标准授权码流程，桌面端同时支持应用内验证码与 Web 浏览器统一回传 |
 | 三端怎么打通 | **只共享账号，不接入设备**：一个账号在 Web / 桌面端 / 手机端各自登录，各自直连云网关 `/v1/ai/*` | 账号与额度互通即可；读写本机文件只有桌面端能做，不需要任何设备注册、设备凭证或云端路由 |
 
 云端**没有**「设备」概念：没有设备注册表、没有 deviceToken、没有跨端消息中继、没有离线推送。
@@ -39,7 +39,7 @@
 - 登录限流：单 IP 滑动窗口（默认 60s / 20 次）
 
 ### REST 接口（前缀 `/v1`）
-`auth/email-code/send` · `auth/email-code/login` · `auth/refresh` · `auth/logout` · `auth/me` · `auth/oauth/providers` · `auth/oauth/:provider/start|callback` · `auth/oauth/exchange` · `auth/oauth/desktop-start|desktop-poll|desktop-cancel`（桌面端浏览器授权）
+`auth/email-code/send` · `auth/email-code/login` · `auth/phone-code/send` · `auth/phone-code/login` · `auth/refresh` · `auth/logout` · `auth/me` · `auth/oauth/providers` · `auth/oauth/:provider/start|callback` · `auth/oauth/exchange` · `auth/desktop-flow/start|complete` · `auth/oauth/desktop-start|desktop-poll|desktop-cancel`（桌面端浏览器授权）
 
 历史客户端兼容（Web / 桌面端已不再调用）：`auth/register` · `auth/verify-email` · `auth/resend-code` · `auth/login` · `auth/forgot-password` · `auth/reset-password`
 
@@ -105,4 +105,4 @@ docker run -d --name cloud-relay -p 9600:9600 --env-file apps/cloud-relay/.env m
 
 - 云网关当前单实例（用量账本靠 Postgres 行级原子性）；横向扩展无需额外改造
 - 桌面端本机引擎只在开机/启动桌面端时可用；本机文件读写能力不跨端
-- 手机号短信登录、微信扫码登录未实现（需服务商资质，契约层预留扩展位）
+- 微信扫码登录未实现（需服务商资质，契约层预留扩展位）；手机号短信登录已内置阿里云短信、通用 HTTP Webhook 与开发模式控制台通道

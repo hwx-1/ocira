@@ -5,6 +5,8 @@ export interface UserProfile {
   id: string;
   email: string;
   emailVerified: boolean;
+  phone?: string | null;
+  phoneVerified?: boolean;
   displayName: string;
   createdAt: number;
   avatarKey?: string | null;
@@ -27,8 +29,10 @@ export class ProfileValidationError extends Error {
 
 interface ProfileRow {
   id: string;
-  email: string;
+  email: string | null;
   email_verified: boolean;
+  phone: string | null;
+  phone_verified: boolean;
   display_name: string;
   created_at: number | string;
   avatar_object_key: string | null;
@@ -36,7 +40,7 @@ interface ProfileRow {
 }
 
 const PROFILE_SELECT = `
-  SELECT id, email, email_verified, display_name, created_at,
+  SELECT id, email, email_verified, phone, phone_verified, display_name, created_at,
          avatar_object_key, profile_updated_at
   FROM users
 `;
@@ -44,8 +48,10 @@ const PROFILE_SELECT = `
 function toProfile(row: ProfileRow): UserProfile {
   return {
     id: row.id,
-    email: row.email,
+    email: row.email ?? "",
     emailVerified: Boolean(row.email_verified),
+    phone: row.phone ?? null,
+    phoneVerified: Boolean(row.phone_verified),
     displayName: row.display_name,
     createdAt: Number(row.created_at),
     avatarKey: row.avatar_object_key ?? null,

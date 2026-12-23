@@ -134,6 +134,70 @@ async function main() {
   const reused = await api("/v1/auth/email-code/login", { body: { email: codeEmail, code: loginCode } });
   assert(reused.status === 400, "验证码单次消费，重复使用被拒");
 
+  // ---------- 手机号短信验证码免密登录（未注册手机号自动建号） ----------
+  const rawPhone = `138${String(Date.now()).slice(-8)}`;
+  const normalizedPhone = `+86${rawPhone}`;
+  const badPhone = await api("/v1/auth/phone-code/send", { body: { phone: "12345" } });
+  assert(badPhone.status === 400, "非法手机号被拒");
+
+  relayLog = "";
+  const smsSent = await api("/v1/auth/phone-code/send", { body: { phone: rawPhone } });
+  assert(smsSent.status === 200 && smsSent.data.sent, "发送短信验证码（自动补全 +86）");
+  const smsCode = await captureCode(normalizedPhone);
+  const phoneLogin = await api("/v1/auth/phone-code/login", {
+    body: { phone: rawPhone, code: smsCode, deviceName: "smoke-desktop" }
+  });
+  assert(
+    phoneLogin.status === 200 &&
+      phoneLogin.data.user.phone === normalizedPhone &&
+      phoneLogin.data.user.phoneVerified === true &&
+      phoneLogin.data.user.email === "" &&
+      phoneLogin.data.user.displayName.includes("****"),
+    "手机号验证码免密登录（自动注册 + 脱敏昵称）"
+  );
+  const reusedSms = await api("/v1/auth/phone-code/login", { body: { phone: normalizedPhone, code: smsCode } });
+  assert(reusedSms.status === 400, "短信验证码单次消费，重复使用被拒");
+
+  const phoneMe = await api("/v1/auth/me", { token: phoneLogin.data.accessToken });
+  assert(phoneMe.status === 200 && phoneMe.data.phone === normalizedPhone && phoneMe.data.phoneVerified === true, "手机号账号 GET /v1/auth/me 正常");
+  const phoneModels = await api("/v1/ai/models", { token: phoneLogin.data.accessToken });
+  assert(phoneModels.status === 200 && Array.isArray(phoneModels.data.data), "手机号账号直连云网关模型目录");
+
+  // ---------- 桌面端 Web 统一浏览器授权回传（Codex 式） ----------
+  const webFlow = await api("/v1/auth/desktop-flow/start", { body: {} });
+  assert(
+    webFlow.status === 200 &&
+      typeof webFlow.data.flowId === "string" &&
+      webFlow.data.authUrl.includes(`/login?desktop_flow=${webFlow.data.flowId}`),
+    "发起桌面端 Web 统一浏览器授权"
+  );
+  const pendingPoll = await api(`/v1/auth/oauth/desktop-poll?flow_id=${encodeURIComponent(webFlow.data.flowId)}`);
+  assert(pendingPoll.status === 200 && pendingPoll.data.status === "pending", "完成前轮询返回 pending");
+  const completed = await api("/v1/auth/desktop-flow/complete", {
+    body: { flowId: webFlow.data.flowId },
+    token: phoneLogin.data.accessToken
+  });
+  assert(completed.status === 200 && completed.data.completed === true, "Web 侧提交桌面端授权完成");
+  const successPoll = await api(`/v1/auth/oauth/desktop-poll?flow_id=${encodeURIComponent(webFlow.data.flowId)}`);
+  assert(
+    successPoll.status === 200 &&
+      successPoll.data.status === "success" &&
+      successPoll.data.session?.user?.phone === normalizedPhone &&
+      successPoll.data.session?.refreshToken !== phoneLogin.data.refreshToken,
+    "桌面端轮询一次性取走独立会话"
+  );
+  const reComplete = await api("/v1/auth/desktop-flow/complete", {
+    body: { flowId: webFlow.data.flowId },
+    token: phoneLogin.data.accessToken
+  });
+  assert(reComplete.status === 400, "已消费的桌面授权 flowId 不可重复完成");
+
+  const cancelFlow = await api("/v1/auth/desktop-flow/start", { body: {} });
+  const cancelled = await api("/v1/auth/oauth/desktop-cancel", { body: { flowId: cancelFlow.data.flowId } });
+  assert(cancelled.status === 200 && cancelled.data.cancelled === true, "取消未完成的桌面 Web 授权");
+  const afterCancel = await api(`/v1/auth/oauth/desktop-poll?flow_id=${encodeURIComponent(cancelFlow.data.flowId)}`);
+  assert(afterCancel.status === 200 && afterCancel.data.status === "expired", "取消后轮询返回 expired");
+
   // ---------- 找回密码 ----------
   relayLog = "";
   const forgot = await api("/v1/auth/forgot-password", { body: { email } });

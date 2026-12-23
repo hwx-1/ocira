@@ -4,7 +4,7 @@ import { z } from "zod";
  * 云端账号契约（唯一真源）。
  *
  * 身份体系（apps/cloud-relay）：
- * - 注册登录：邮箱验证码免密登录（未注册邮箱验证通过即自动建号）与 GitHub / Google OAuth；
+ * - 注册登录：邮箱验证码免密登录、手机号短信验证码免密登录（未注册自动建号）与 GitHub / Google OAuth；
  *   邮箱 + 密码旧接口仅为兼容历史客户端保留，Web / 桌面端已不再使用；
  * - 凭证：短期 accessToken（JWT）+ 长期 refreshToken（旋转式，服务端只存哈希）；
  * - 数据：Supabase 云 Postgres（users / oauth_accounts / auth_sessions 等表）。
@@ -18,10 +18,76 @@ import { z } from "zod";
 export const CloudEmailSchema = z.string().trim().toLowerCase().email().max(254);
 export const CloudPasswordSchema = z.string().min(8).max(128);
 
+const E164_RE = /^\+[1-9]\d{6,14}$/;
+const CN_MOBILE_RE = /^\+861[3-9]\d{9}$/;
+
+/**
+ * 规范化手机号为 E.164 格式（例如 +8613800138000 / +14155550100）。
+ * 支持全角数字/加号、空格、短横线、括号及 00 国际前缀；中国大陆号码（+86）校验 11 位号段。
+ */
+export function normalizeCloudPhone(raw: string, defaultCountryCode = "+86"): string | null {
+  const ascii = raw
+    .replace(/[０-９]/g, (ch) => String(ch.charCodeAt(0) - 0xff10))
+    .replace(/＋/g, "+")
+    .trim();
+  if (!ascii) return null;
+
+  let cleaned = ascii.replace(/[\s\-().]/g, "");
+  if (cleaned.startsWith("00")) {
+    cleaned = `+${cleaned.slice(2)}`;
+  } else if (!cleaned.startsWith("+")) {
+    if (!/^\d+$/.test(cleaned)) return null;
+    const prefix = defaultCountryCode.trim().replace(/[^\d+]/g, "");
+    const cc = prefix.startsWith("+") ? prefix : `+${prefix}`;
+    if (!/^\+[1-9]\d{0,3}$/.test(cc)) return null;
+    cleaned = `${cc}${cleaned}`;
+  }
+
+  if (!E164_RE.test(cleaned)) return null;
+  if (cleaned.startsWith("+86") && !CN_MOBILE_RE.test(cleaned)) return null;
+  return cleaned;
+}
+
+/** 手机号脱敏显示（用作新手机号账号默认昵称，避免完整手机号外露） */
+export function maskCloudPhone(phone: string): string {
+  const normalized = normalizeCloudPhone(phone) ?? phone.trim();
+  if (normalized.startsWith("+86") && normalized.length === 14) {
+    const local = normalized.slice(3);
+    return `${local.slice(0, 3)}****${local.slice(7)}`;
+  }
+  if (normalized.length > 6) {
+    return `${normalized.slice(0, 3)}****${normalized.slice(-4)}`;
+  }
+  return normalized;
+}
+
+/** 手机号友好展示（例如 +86 138 0013 8000） */
+export function formatCloudPhone(phone: string): string {
+  const normalized = normalizeCloudPhone(phone) ?? phone.trim();
+  if (normalized.startsWith("+86") && normalized.length === 14) {
+    const local = normalized.slice(3);
+    return `+86 ${local.slice(0, 3)} ${local.slice(3, 7)} ${local.slice(7)}`;
+  }
+  return normalized;
+}
+
+export const CloudPhoneSchema = z
+  .string()
+  .transform((value, ctx) => {
+    const normalized = normalizeCloudPhone(value);
+    if (!normalized) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: "请输入有效的手机号" });
+      return z.NEVER;
+    }
+    return normalized;
+  });
+
 export const CloudUserProfileSchema = z.object({
   id: z.string(),
-  email: CloudEmailSchema,
+  email: z.union([CloudEmailSchema, z.literal("")]),
   emailVerified: z.boolean(),
+  phone: CloudPhoneSchema.nullable().optional(),
+  phoneVerified: z.boolean().optional(),
   displayName: z.string(),
   createdAt: z.number(),
   avatarKey: z.string().nullable().optional(),
@@ -29,6 +95,11 @@ export const CloudUserProfileSchema = z.object({
   profileUpdatedAt: z.number().optional()
 });
 export type CloudUserProfile = z.infer<typeof CloudUserProfileSchema>;
+
+/** 返回用户的稳定账号标识（优先邮箱，其次手机号，最后 userId） */
+export function cloudUserIdentity(user: Pick<CloudUserProfile, "id" | "email" | "phone">): string {
+  return user.email || user.phone || user.id;
+}
 
 /** 邮箱验证码免密登录：发送登录验证码（60s 限频，不暴露邮箱是否已注册） */
 export const CloudEmailCodeSendInputSchema = z.object({ email: CloudEmailSchema });
@@ -41,6 +112,24 @@ export const CloudEmailCodeLoginInputSchema = z.object({
   deviceName: z.string().min(1).max(64).optional()
 });
 export type CloudEmailCodeLoginInput = z.infer<typeof CloudEmailCodeLoginInputSchema>;
+
+/** 手机号短信验证码免密登录：发送 6 位验证码（60s 限频，不暴露手机号是否已注册） */
+export const CloudPhoneCodeSendInputSchema = z.object({ phone: CloudPhoneSchema });
+export type CloudPhoneCodeSendInput = z.infer<typeof CloudPhoneCodeSendInputSchema>;
+
+/** 手机号短信验证码免密登录：核验通过即登录，未注册手机号自动创建账号 */
+export const CloudPhoneCodeLoginInputSchema = z.object({
+  phone: CloudPhoneSchema,
+  code: z.string().regex(/^\d{6}$/),
+  deviceName: z.string().min(1).max(64).optional()
+});
+export type CloudPhoneCodeLoginInput = z.infer<typeof CloudPhoneCodeLoginInputSchema>;
+
+/** 桌面端浏览器统一授权完成：Web 侧已登录用户把新签发会话交付给指定 flowId */
+export const CloudDesktopFlowCompleteInputSchema = z.object({
+  flowId: z.string().regex(/^[A-Za-z0-9_-]{16,64}$/)
+});
+export type CloudDesktopFlowCompleteInput = z.infer<typeof CloudDesktopFlowCompleteInputSchema>;
 
 /** @deprecated 邮箱密码注册已下线（Web / 桌面端），仅为历史客户端兼容保留 */
 export const CloudRegisterInputSchema = z.object({
@@ -125,7 +214,11 @@ export const CLOUD_ERRORS = {
   /** 服务端未配置该 OAuth 渠道 */
   OAUTH_NOT_CONFIGURED: -33008,
   /** refreshToken 无效或已被旋转作废 */
-  INVALID_REFRESH_TOKEN: -33009
+  INVALID_REFRESH_TOKEN: -33009,
+  /** 手机号已被绑定或注册 */
+  PHONE_TAKEN: -33010,
+  /** 服务端未配置短信验证码通道 */
+  SMS_NOT_CONFIGURED: -33011
 } as const;
 
 export type CloudErrorCode = (typeof CLOUD_ERRORS)[keyof typeof CLOUD_ERRORS];

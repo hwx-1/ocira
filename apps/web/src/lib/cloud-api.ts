@@ -104,6 +104,23 @@ export const cloudApi = {
   loginWithEmailCode: (email: string, code: string, deviceName?: string) =>
     request<CloudSession>("/v1/auth/email-code/login", { body: { email, code, deviceName } }),
 
+  /** 手机号短信验证码免密登录：发送 6 位验证码（60s 限频） */
+  sendPhoneCode: (phone: string) => request<{ sent: boolean }>("/v1/auth/phone-code/send", { body: { phone } }),
+
+  /** 手机号短信验证码免密登录：核验即登录，未注册手机号自动创建账号 */
+  loginWithPhoneCode: (phone: string, code: string, deviceName?: string) =>
+    request<CloudSession>("/v1/auth/phone-code/login", { body: { phone, code, deviceName } }),
+
+  /** 完成桌面端浏览器统一授权：将当前已验证账号签发独立桌面端会话并交付指定 flowId */
+  completeDesktopFlow: async (flowId: string, token?: string) => {
+    const accessToken = token ?? (await ensureAccessToken());
+    return request<{ completed: boolean }>("/v1/auth/desktop-flow/complete", {
+      method: "POST",
+      body: { flowId },
+      token: accessToken
+    });
+  },
+
   refresh: (refreshToken: string) => request<CloudSession>("/v1/auth/refresh", { body: { refreshToken } }),
 
   logout: (refreshToken: string) => request<{ revoked: boolean }>("/v1/auth/logout", { body: { refreshToken } }),
@@ -310,6 +327,7 @@ export async function ensureAccessToken(): Promise<string> {
 }
 
 /** OAuth 入口：整页跳转到云服务的 start 端点（由云服务 302 到 GitHub / Google） */
-export function startOAuth(provider: "github" | "google") {
-  window.location.href = `${webConfig.cloudApiUrl}/v1/auth/oauth/${provider}/start`;
+export function startOAuth(provider: "github" | "google", desktopFlowId?: string) {
+  const qs = desktopFlowId ? `?desktop_flow=${encodeURIComponent(desktopFlowId)}` : "";
+  window.location.href = `${webConfig.cloudApiUrl}/v1/auth/oauth/${provider}/start${qs}`;
 }

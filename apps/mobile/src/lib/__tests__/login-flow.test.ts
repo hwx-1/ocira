@@ -1,6 +1,18 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { loginCodeTicket, loginDigits, loginEmail, retrySeconds, withLoginTimeout, oauthBrowserLifecycle } from "../login-flow";
+import {
+  formatPhoneDisplay,
+  loginCodeTicket,
+  loginDigits,
+  loginEmail,
+  loginPhone,
+  loginPhoneCodeTicket,
+  oauthBrowserLifecycle,
+  phoneRetrySeconds,
+  retrySeconds,
+  userAccountLabel,
+  withLoginTimeout
+} from "../login-flow";
 
 test("邮箱匹配服务端规范，保留别名并拒绝不完整、超长地址", () => {
   assert.equal(loginEmail("  User+Work@Example.TEST "), "user+work@example.test");
@@ -49,4 +61,26 @@ test("Android Custom Tabs final poll starts only after returning to the app", ()
   const returned = oauthBrowserLifecycle(opened, "active", 8000);
   assert.deepEqual(returned, { leftApp: false, returnDeadline: 11000 });
   assert.deepEqual(oauthBrowserLifecycle(returned, "background", 9000), opened);
+});
+
+test("手机号规范化支持中国大陆默认区号、全角数字和国际号码，拒绝非法号码", () => {
+  assert.equal(loginPhone("138 0013 8000", "+86"), "+8613800138000");
+  assert.equal(loginPhone("１３８-００１３-８０００", "+86"), "+8613800138000");
+  assert.equal(loginPhone("+8613900139000", "+1"), "+8613900139000");
+  assert.equal(loginPhone("415-555-0100", "+1"), "+14155550100");
+  assert.equal(loginPhone("00447911123456", "+86"), "+447911123456");
+  for (const invalid of ["", "12345", "12800138000", "1380013800", "+8612345678901", "abc"]) {
+    assert.equal(loginPhone(invalid, "+86"), null);
+  }
+  assert.equal(formatPhoneDisplay("+8613800138000"), "+86 138 0013 8000");
+  assert.equal(userAccountLabel({ email: "", phone: "+8613800138000" }), "+86 138 0013 8000");
+  assert.equal(userAccountLabel({ email: "a@b.com", phone: "+8613800138000" }), "a@b.com");
+});
+
+test("手机号验证码冷却按规范化号码与真实时钟计算", () => {
+  const ticket = loginPhoneCodeTicket("+8613800138000", 20_000);
+  assert.equal(phoneRetrySeconds(ticket, "138 0013 8000", "+86", 20_000), 60);
+  assert.equal(phoneRetrySeconds(ticket, "13900139000", "+86", 20_001), 0);
+  assert.equal(phoneRetrySeconds(ticket, "+8613800138000", "+1", 79_999), 1);
+  assert.equal(phoneRetrySeconds(ticket, "13800138000", "+86", 80_000), 0);
 });

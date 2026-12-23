@@ -21,6 +21,7 @@ import {
 import { CircleButton, ListRow, SectionLabel, TopBar } from "@/components/ChatChrome";
 import { Appear, Banner, Button, Field, PressableScale, Screen, Sheet, StatusDot } from "@/components/ui";
 import { formatRelativeTime } from "@/lib/format";
+import { userAccountLabel } from "@/lib/login-flow";
 import { openPushSettings, readPushPermission, type PushPermission } from "@/lib/push";
 import { useChat } from "@/state/chat";
 import { useDrawer } from "@/state/drawer";
@@ -72,7 +73,8 @@ export default function ProfileScreen() {
   const [permission, setPermission] = useState<PushPermission>(pushState.permission);
 
   const user = session?.user;
-  const displayName = user?.displayName || user?.email.split("@")[0] || "Ocira";
+  const accountLabel = userAccountLabel(user);
+  const displayName = user?.displayName || (user?.email ? user.email.split("@")[0] : accountLabel) || "Ocira";
   const version = Constants.expoConfig?.version ?? "0.1.0";
   const online = state === "connected" && peerOnline;
   const device = pairings.find((item) => item.pairingId === forgetId);
@@ -193,7 +195,7 @@ export default function ProfileScreen() {
         <Appear style={styles.stack}>
           {/* Personal Profile Card */}
           <PressableScale
-            accessibilityLabel={`${displayName}，${user.email}，修改昵称`}
+            accessibilityLabel={`${displayName}，${accountLabel}，修改昵称`}
             onPress={() => show("profile")}
             scaleTo={pressScale.subtle}
             style={[styles.profileCard, { backgroundColor: theme.bgSubtle, borderColor: theme.border }]}
@@ -205,7 +207,7 @@ export default function ProfileScreen() {
             </View>
             <View style={styles.profileCopy}>
               <Text style={[typeScale.headline, { color: theme.text }]} numberOfLines={1}>{displayName}</Text>
-              <Text style={[typeScale.footnote, { color: theme.textSecondary }]} numberOfLines={1}>{user.email}</Text>
+              <Text style={[typeScale.footnote, { color: theme.textSecondary }]} numberOfLines={1}>{accountLabel}</Text>
             </View>
             <View style={[styles.editBadge, { backgroundColor: theme.bgHover }]}>
               <Pencil size={15} color={theme.textSecondary} strokeWidth={1.9} />

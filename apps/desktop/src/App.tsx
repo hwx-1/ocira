@@ -1,4 +1,5 @@
 import React, { lazy, Suspense, useLayoutEffect, useState } from "react";
+import { cloudUserIdentity } from "@myagent/protocol-sdk";
 import { ConnectingScreen } from "./components/ConnectingScreen";
 import { LocalUnlockPage } from "./components/LocalUnlockPage";
 import { LoginPage } from "./components/LoginPage";
@@ -27,7 +28,7 @@ export function App() {
   // Keep UI-only state through a transport interruption, but never through
   // logout, unlock, or an account switch. Offline and re-auth paths hide it.
   const currentOwner = auth.session?.user.id
-    ? JSON.stringify([auth.session.user.id, auth.session.user.email])
+    ? JSON.stringify([auth.session.user.id, cloudUserIdentity(auth.session.user)])
     : null;
   const activeOwner = auth.phase === "authenticated" ? currentOwner : null;
   const [lastAuthenticated, setLastAuthenticated] = useState<typeof auth.session>(null);
@@ -38,7 +39,7 @@ export function App() {
   }, [auth.phase, auth.session]);
 
   const previousOwner = lastAuthenticated?.user.id
-    ? JSON.stringify([lastAuthenticated.user.id, lastAuthenticated.user.email])
+    ? JSON.stringify([lastAuthenticated.user.id, cloudUserIdentity(lastAuthenticated.user)])
     : null;
   const workspaceVisible = auth.phase === "authenticated" && !!activeOwner;
   const mayKeepWorkspace = (auth.phase === "connecting" || auth.phase === "offline") &&
@@ -71,6 +72,7 @@ export function App() {
         browserError={auth.browserError}
         onBrowserLogin={(provider) => void auth.startBrowserLogin(provider)}
         onCancelBrowser={auth.cancelBrowserLogin}
+        onCodeLoginSuccess={auth.completeCodeLogin}
       />
     );
   }

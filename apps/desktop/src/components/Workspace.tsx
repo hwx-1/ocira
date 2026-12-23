@@ -1031,7 +1031,7 @@ export function Workspace({ session, busy, authenticated, onLogout }: WorkspaceP
         groupsActive={view === "groups"}
         settingsActive={settingsOpen}
         connState={ws.connState}
-        accountName={session?.user.displayName || session?.user.email || "云端账户"}
+        accountName={session?.user.displayName || session?.user.email || session?.user.phone || "云端账户"}
         nickname={nickname}
         accountChip={accountChip}
         busy={busy}

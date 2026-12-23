@@ -14,6 +14,7 @@ import {
   Settings2,
   Sparkles
 } from "lucide-react";
+import { formatCloudPhone } from "@myagent/protocol-sdk";
 import { cloudRequiresEngine } from "../../../lib/cloud-client";
 import { daemonRpc } from "../../../lib/daemon-rpc";
 import { t, useI18n } from "../../../lib/i18n";
@@ -84,9 +85,10 @@ export function AccountSection() {
 
   useEffect(() => setNickname(prefs.nickname), [prefs.nickname]);
 
-  const displayName = prefs.nickname.trim() || session?.user.displayName || session?.user.email || overview?.device.name || "M";
+  const contact = session?.user.email || (session?.user.phone ? formatCloudPhone(session.user.phone) : undefined);
+  const displayName = prefs.nickname.trim() || session?.user.displayName || contact || overview?.device.name || "M";
   const avatar = displayName.slice(0, 1).toUpperCase();
-  const email = session?.user.email;
+  const isVerified = Boolean(session?.user.emailVerified || session?.user.phoneVerified);
   const nicknameDirty = nickname.trim() !== prefs.nickname;
   const usage = overview?.usage30d;
   const totalTokens = usage ? usage.inputTokens + usage.outputTokens : 0;
@@ -127,7 +129,7 @@ export function AccountSection() {
           <div className="min-w-0 flex-1">
             <div className="flex flex-wrap items-center gap-2">
               <h3 className="m-0 max-w-full truncate text-[17px] font-semibold tracking-[-0.02em] text-fg">{displayName}</h3>
-              {session?.user.emailVerified && (
+              {isVerified && (
                 <span className="inline-flex items-center gap-1 rounded-full bg-green-bg px-2 py-0.5 text-[10.5px] font-medium text-green">
                   <BadgeCheck size={11} />
                   {t("account.verified")}
@@ -140,7 +142,7 @@ export function AccountSection() {
               )}
             </div>
             <div className="mt-0.5 truncate text-[12px] text-fg-muted">
-              {email ?? t("account.notLoggedIn")}
+              {contact ?? t("account.notLoggedIn")}
               {overview ? ` · ${overview.device.name}` : ""}
             </div>
           </div>
@@ -310,7 +312,7 @@ export function AccountSection() {
 
       {/* 账号与设备：与图三底部完全对齐的纯行样式 */}
       <Card title={t("account.cloudAndDevice")}>
-        <Row label={t("account.cloud")} desc={email ?? t("account.notLoggedIn")}>
+        <Row label={t("account.cloud")} desc={contact ?? t("account.notLoggedIn")}>
           <Cloud size={15} className="text-fg-muted" />
         </Row>
         <Row

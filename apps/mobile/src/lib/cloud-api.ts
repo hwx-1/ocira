@@ -114,8 +114,12 @@ export class CloudApi {
       if (parsed && typeof parsed.accessToken === "string" && parsed.accessToken
         && typeof parsed.refreshToken === "string" && parsed.refreshToken
         && Number.isFinite(parsed.accessExpiresAt) && Number.isFinite(parsed.refreshExpiresAt)
-        && typeof parsed.user?.id === "string" && typeof parsed.user.email === "string") {
-        this.session = parsed;
+        && typeof parsed.user?.id === "string"
+        && (typeof parsed.user.email === "string" || typeof parsed.user.phone === "string")) {
+        this.session = {
+          ...parsed,
+          user: { ...parsed.user, email: typeof parsed.user.email === "string" ? parsed.user.email : "" }
+        };
       } else {
         await secure.remove(SESSION_KEY);
       }
@@ -159,6 +163,24 @@ export class CloudApi {
     const session = await withLoginTimeout((signal) =>
       this.rawRequest<CloudSession>("POST", "/v1/auth/email-code/login", {
         signal, body: { email: email.trim().toLowerCase(), code: code.trim(), deviceName: mobileDeviceName() }
+      })
+    );
+    await this.persist(session);
+    return session;
+  }
+
+  /** 手机号短信验证码免密登录：发送 6 位短信验证码（60s 限频） */
+  public async sendPhoneCode(phone: string): Promise<void> {
+    await withLoginTimeout((signal) =>
+      this.rawRequest("POST", "/v1/auth/phone-code/send", { signal, body: { phone: phone.trim() } })
+    );
+  }
+
+  /** 核验短信验证码即登录；未注册手机号自动建号 */
+  public async loginWithPhoneCode(phone: string, code: string): Promise<CloudSession> {
+    const session = await withLoginTimeout((signal) =>
+      this.rawRequest<CloudSession>("POST", "/v1/auth/phone-code/login", {
+        signal, body: { phone: phone.trim(), code: code.trim(), deviceName: mobileDeviceName() }
       })
     );
     await this.persist(session);
