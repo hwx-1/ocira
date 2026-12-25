@@ -17,11 +17,12 @@ jobs:
       max-parallel: 1
       matrix:
         include:
-          - platform: macos-latest
+          # ARM64 托管机曾连续排队超时。使用 Intel 宿主，Rust、Tauri 和 Bun 仍按目标架构构建。
+          - platform: macos-26-intel
             args: "--target aarch64-apple-darwin"
             sidecarTarget: aarch64-apple-darwin
             rustTargets: "aarch64-apple-darwin"
-          - platform: macos-latest
+          - platform: macos-26-intel
             args: "--target x86_64-apple-darwin"
             sidecarTarget: x86_64-apple-darwin
             rustTargets: "x86_64-apple-darwin"

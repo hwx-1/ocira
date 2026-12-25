@@ -85,13 +85,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - platform: macos-latest
+          # 与 release-desktop.yml 保持一致，在 Intel 宿主上验证两个 macOS 目标。
+          - platform: macos-26-intel
             artifact: macos-arm64-dmg
             installer: "**/*.dmg"
             args: "--target aarch64-apple-darwin"
             sidecarTarget: aarch64-apple-darwin
             rustTargets: "aarch64-apple-darwin"
-          - platform: macos-latest
+          - platform: macos-26-intel
             artifact: macos-x64-dmg
             installer: "**/*.dmg"
             args: "--target x86_64-apple-darwin"

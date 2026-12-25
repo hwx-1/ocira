@@ -1,4 +1,4 @@
-import { execSync } from "node:child_process";
+import { execFileSync, execSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -68,6 +68,11 @@ function compileOne(triple) {
     `bun build ${entry} ${pdfWorkerEntry} --compile --target=${bunTarget} --outfile "${outputFile}"`,
     { stdio: "inherit" }
   );
+  // Cross-built binaries cannot always run on the build host. Check the Mach-O slice before packaging.
+  if (process.platform === "darwin" && triple.endsWith("-apple-darwin")) {
+    const arch = triple.startsWith("aarch64-") ? "arm64" : "x86_64";
+    execFileSync("lipo", ["-verify_arch", arch, outputFile], { stdio: "inherit" });
+  }
   return outputFile;
 }
 
