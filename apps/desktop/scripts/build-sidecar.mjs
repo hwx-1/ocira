@@ -71,7 +71,8 @@ function compileOne(triple) {
   // Cross-built binaries cannot always run on the build host. Check the Mach-O slice before packaging.
   if (process.platform === "darwin" && triple.endsWith("-apple-darwin")) {
     const arch = triple.startsWith("aarch64-") ? "arm64" : "x86_64";
-    execFileSync("lipo", ["-verify_arch", arch, outputFile], { stdio: "inherit" });
+    // Xcode 26 treats all trailing arguments to -verify_arch as architecture names.
+    execFileSync("lipo", [outputFile, "-verify_arch", arch], { stdio: "inherit" });
   }
   return outputFile;
 }
